@@ -1,5 +1,4 @@
 // Small helpers shared by the IR files.
-import { closestName } from '../core/index.mjs';
 
 export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
 
@@ -11,11 +10,6 @@ export function clone(v) {
   const out = {};
   for (const k of Object.keys(v)) if (v[k] !== undefined) out[k] = clone(v[k]);
   return out;
-}
-
-export function didYouMean(word, candidates) {
-  const near = closestName(word, candidates);
-  return near ? ` (did you mean "${near}"?)` : '';
 }
 
 /** One finding about a document or a scene. `fixHint` says what to change. */

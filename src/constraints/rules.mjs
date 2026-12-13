@@ -1,7 +1,7 @@
 // One row per rule type: what it points at, which options it takes, how it turns and places its subject, and how
 // the result is checked. The solver, the IR and the linter all read this table.
 
-import { clamp, vec3 } from '../core/index.mjs';
+import { clamp, didYouMean, vec3 } from '../core/index.mjs';
 import { obbDistance, topNormal } from './boxes.mjs';
 import { groundUnder } from './contact.mjs';
 import {
@@ -10,7 +10,7 @@ import {
 } from './frames.mjs';
 import { computeGearRatioAngle, computeTangentGearPose } from './gears.mjs';
 import {
-  BOOLEAN, NOT_NEGATIVE, NUMBER, POSITIVE, STRING, VEC2, VEC3, checkOptions, didYouMean, isNumber, listOf, oneOf,
+  BOOLEAN, NOT_NEGATIVE, NUMBER, POSITIVE, STRING, VEC2, VEC3, checkOptions, isNumber, listOf, oneOf,
   resolveReference,
 } from './options.mjs';
 

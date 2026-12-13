@@ -215,6 +215,7 @@ scene.add('leaves', leaves, { id: 'leaf', color: '#4c7a36', roughness: 0.7, doub
 const count = 2000, positions = new Float32Array(count * 3), rotY = new Float32Array(count);
 for (let i = 0; i < count; i++) { positions.set([rng.signed() * 12, 0, rng.signed() * 12], i * 3); rotY[i] = rng.range(0, 6.28); }
 scene.addScatter('grass', clump, { id: 'grass', color: '#6a8f3f', roughness: 0.8, wind: 0.6, sss: 0.3 }, packCompactScatterFlat({ count, positions, rotY }), count);
+// Later: viewer.updateMaterial('grass', { color: '#8a7f3a' }) takes the id of a scatter layer like that of an object.
 ```
 
 ### 13. Raised lettering
@@ -344,6 +345,7 @@ await view.whenTexturesReady();
 ```
 - Meshopt, quantized and KTX2 files load as they are. Draco needs `dracoDecoder: async (bytes, ext, prim, json) => ({ positions, normals, uvs, indices })`, and Basis textures need `ktx2Transcoder: async (ktx2) => ({ width, height, rgba })`, both as options of `loadGLB`.
 - A material has one texture transform. When a file gives its textures different ones, the colour texture's is used and a warning says so.
+- A picture that uses the second set of texture coordinates (`texCoord: 1`) reads `mesh.uvs1`. Recipe 34 does it by hand.
 - `asset.scene.environment` is null, so the viewer's `environment` option lights it.
 - `maxDecodedBytes` limits the memory a file from a stranger may use. The default is 64 MiB plus 256 times the file's data.
 
@@ -390,7 +392,7 @@ const runtime = attachMeshletRuntime(viewer, {
 });
 if (runtime.supported) console.log(await runtime.readStats()); // how many groups were drawn and skipped
 ```
-Cut a large terrain into tiles first with `buildTiledMeshletAssets(terrain, { tiles: 4 })`.
+Cut a large terrain into tiles first with `buildTiledMeshletAssets(terrain, { tiles: 4 })`. `evaluateMeshletCutCPU(asset, instances, camera, { errorThresholdPx: 1.5 })` makes the same choice without a graphics card: compare `visibleTriangles` with `lod0Triangles` to pick a threshold.
 
 ### 26. Walk around, cast rays, save and restore
 ```js
@@ -406,6 +408,7 @@ const hit = world.raycast([0, 1.5, 0], [0, -1, 0], 20);
 const saved = world.snapshot();
 world.restore(saved); // exactly the same state
 ```
+To replay a game, save a snapshot and an array with the input of every step, then restore it and step through the array again. `createPRNG(seed).state` saves and restores the random numbers.
 
 ### 27. Falling and bouncing, with Rapier
 Install `@dimforge/rapier3d-compat`. The built-in world above has no falling bodies.
@@ -454,9 +457,84 @@ await fs.writeFile('proof.png', encodePNG(still.rgba, still.width, still.height)
 ```
 In a live viewer:
 ```js
+import { geom } from '@gelatin/engine';
 await viewer.advance(0.5); // move the clock and draw, for the same picture every time
-const { warnings } = viewer.inspect();
+const seen = viewer.inspect();
+if (!seen.drawn) console.log('no frame was drawn, so these numbers describe nothing');
+console.log(seen.warnings, seen.unknown); // `unknown` says why a value is null: { pixels: '...' }
 const point = viewer.project('hero');
-const hit = await viewer.pickAt(point.x, point.y);
+const hit = await viewer.pickAt(point.x, point.y); // in pixels of the canvas; { space: 'css' } takes pointer positions
+if (hit.reason) console.log(hit.reason); // a miss that means nothing: there was no picture to look at
 const png = await viewer.capturePNG();
+if (png.reason) console.log(`drawn with ${png.backend}: ${png.reason}`); // software stepped in
+if (!viewer.add({ id: 'ball', mesh: geom.sphere(0.2), material: 'paint' })) console.log('not added; the warning says why');
+await viewer.whenTexturesReady();
 ```
+- `viewer.add` gives `false` when the id is taken, the mesh is missing or the material is unknown.
+- **A new kind of material shows up a little later.** Its shader is built in the background, and the object is left out of the picture until then. `whenTexturesReady()` waits for pictures and shaders. `capturePNG()` and `setScene()` wait by themselves.
+
+## Part 5: more ways to look
+
+### 30. Lines: a path, an outline, loose pieces
+WebGPU and WebGL 2. Software draws no lines: it warns, and `drawLines` gives `false`.
+```js
+const points = [[-1, 0.02, -1], [1, 0.02, -1], [1, 0.02, 1], [-1, 0.02, 1]];
+viewer.drawLines('border', points, { color: '#ffcc33', closed: true }); // last point joined to the first
+viewer.drawLines('marks', [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]], { color: '#33ccff', pairs: true }); // two points per line
+viewer.drawLines('border', points.slice(0, 3)); // the same id again replaces the lines
+viewer.remove('marks');
+```
+Lines are one pixel wide and have no light on them. For a thick line use `geom.tubeSpline`.
+
+### 31. Two views in one canvas. **WebGPU only**
+Elsewhere `setViews` warns, gives `false`, and the main camera stays.
+```js
+if (viewer.backend === 'webgpu') {
+  viewer.setViews([
+    { rect: [0, 0, 1, 1] }, // x, y, width, height from 0 to 1, from the top left. No camera: the one the pointer moves
+    { rect: [0.7, 0.05, 0.25, 0.25], camera: { eye: [0, 8, 0.01], target: [0, 0, 0] } }, // a map in the corner, drawn on top
+  ]);
+  const hit = await viewer.pickAt(10, 10); // hit.view is 0 or 1: the view that was hit
+  viewer.setViews([]); // back to one view
+}
+```
+
+### 32. A screen in the scene that shows another camera
+```js
+import { geom } from '@gelatin/engine';
+viewer.add({ id: 'screen', mesh: geom.plane(1.6, 0.9), material: { id: 'screen', unlit: true }, transform: { pos: [0, 1.2, -1], rot: [Math.PI / 2, 0, 0] } }); // faces +z
+const from = { eye: [3, 2, 3], target: [0, 0.5, 0] };
+let picture = viewer.renderToTexture(from, { width: 256, height: 144 });
+viewer.setTexture('screen', 'baseColorTexture', picture);
+// When the picture should change, for example every tenth frame, draw over it and set it again:
+picture = viewer.renderToTexture(from, { width: 256, height: 144, texture: picture });
+viewer.setTexture('screen', 'baseColorTexture', picture);
+```
+On WebGL 2 and software the picture is drawn on the processor, so keep it small there.
+
+### 33. Move hundreds of objects every frame
+One call does what one `updateTransform` for each would do. Objects that share a mesh are drawn together.
+```js
+import { createScene, geom, mountViewer } from '@gelatin/engine';
+const scene = createScene({ preset: 'studio' }), cube = geom.bevelBox(0.2, 0.2, 0.2);
+const ids = Array.from({ length: 400 }, (_, i) => `cube-${i}`);
+for (const id of ids) scene.add(id, cube, { id: 'blue', color: '#3366cc' });
+await mountViewer('#stage', scene, {
+  autoFrame: true,
+  onTick(dt, time, view) { // updateTransforms gives how many moved
+    view.updateTransforms(ids.map((id, i) => ({ id, pos: [(i % 20) * 0.3 - 3, Math.sin(time + i * 0.1) * 0.3 + 0.5, Math.floor(i / 20) * 0.3 - 3] })));
+  },
+});
+```
+For grass, stones and anything else in the tens of thousands, use a scatter layer (recipe 12).
+
+### 34. Two sets of texture coordinates
+Pictures read `mesh.uvs`, or `mesh.uvs1` when they say `texCoord: 1`. Software and WebGL 2 draw only the colour picture, with either set.
+```js
+import { geom } from '@gelatin/engine';
+const plate = geom.plane(2, 2);
+const mesh = { ...plate, uvs1: plate.uvs.map((v) => v * 4) }; // the second set repeats four times
+const checks = { rgba: new Uint8Array([255, 255, 255, 255, 40, 40, 40, 255, 40, 40, 40, 255, 255, 255, 255, 255]), width: 2, height: 2 };
+viewer.add({ id: 'plate', mesh, material: { id: 'checks', baseColorTexture: { ...checks, texCoord: 1 } }, transform: { pos: [0, 0.01, 2] } });
+```
+An image can also be `{ url: '/checks.png', texCoord: 1 }`.

@@ -6,7 +6,7 @@
  * first-class optional `@dimforge/rapier3d-compat` rigid-body physics adapter.
  */
 
-import type { MeshData, NumericArray, PRNG, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
+import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
 export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
@@ -56,13 +56,12 @@ export interface HeightfieldBounds {
 export interface HeightfieldShapeSpec {
   type?: 'heightfield';
   heights?: NumericArray;
-  data?: NumericArray;
+  /** Left out, the grid is square. */
   cols?: number;
   rows?: number;
-  side?: number;
+  /** Metres along x; left out, one metre a cell. `sizeZ` is the same as `sizeX` when left out. */
   sizeX?: number;
   sizeZ?: number;
-  size?: number | readonly [number, number];
   originX?: number;
   originZ?: number;
   heightAt?: (x: number, z: number) => number;
@@ -87,9 +86,9 @@ export interface HeightfieldCollider {
 
 export type ShapeSpecObject =
   | { type: 'sphere'; radius?: number }
-  | { type: 'box'; halfExtents?: Vec3Input | number; size?: Vec3Input | number }
-  | { type: 'capsule'; radius?: number; halfHeight?: number; height?: number }
-  | { type: 'cylinder'; radius?: number; halfHeight?: number; height?: number }
+  | { type: 'box'; halfExtents?: Vec3Input | number }
+  | { type: 'capsule'; radius?: number; halfHeight?: number }
+  | { type: 'cylinder'; radius?: number; halfHeight?: number }
   | ({ type: 'heightfield' } & HeightfieldShapeSpec)
   | { type: 'trimesh'; mesh?: MeshData | TrimeshBVH; positions?: NumericArray; indices?: NumericArray };
 
@@ -103,19 +102,13 @@ export interface SpatialBodyDesc {
   radius?: number;
   /** Box half-extents `[hx, hy, hz]` (or uniform scalar) in metres. */
   halfExtents?: Vec3Input | number;
-  /** Full box size `[sx, sy, sz]` (or uniform scalar), or heightfield world span in metres. */
-  size?: Vec3Input | number;
-  /** Capsule half-segment length or cylinder half-height in metres. */
+  /** Half the height of a cylinder, or half the straight part of a capsule: total height / 2 - radius. */
   halfHeight?: number;
-  /** Capsule or cylinder total height in metres. */
-  height?: number;
   /** Heightfield data, `HeightfieldCollider`, or analytic sampler when `shape === 'heightfield'`. */
-  heightfield?: HeightfieldShapeSpec | HeightfieldCollider | readonly unknown[];
+  heightfield?: HeightfieldShapeSpec | HeightfieldCollider;
   heights?: NumericArray;
-  data?: NumericArray;
   cols?: number;
   rows?: number;
-  side?: number;
   sizeX?: number;
   sizeZ?: number;
   originX?: number;
@@ -128,13 +121,11 @@ export interface SpatialBodyDesc {
   positions?: NumericArray;
   indices?: NumericArray;
   pos?: Vec3Input;
-  position?: Vec3Input;
-  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
-  quat?: Vec3Input | QuatInput;
-  rotation?: Vec3Input | QuatInput;
+  /** Wins over `rot`. */
+  quat?: QuatInput;
+  /** Euler angles in radians, as on a scene object, or a quaternion. */
   rot?: Vec3Input | QuatInput;
   linVel?: Vec3Input;
-  velocity?: Vec3Input;
   angVel?: Vec3Input;
   /** Bits naming the layers this body is in (default 1). 32 in `createSpatialWorld()`; Rapier has 16, and a higher bit throws. */
   layer?: number;
@@ -153,10 +144,8 @@ export interface BodyDesc extends Omit<SpatialBodyDesc, 'type'> {
   canSleep?: boolean;
   /** Enable Continuous Collision Detection (CCD) on dynamic Rapier bodies to prevent fast-body tunneling. */
   ccd?: boolean;
-  enableCcd?: boolean;
   /** Create collider as a non-solid sensor/trigger volume. */
   sensor?: boolean;
-  isSensor?: boolean;
   lockRotation?: boolean | readonly [boolean, boolean, boolean];
 }
 
@@ -191,7 +180,7 @@ export interface BodyState {
   mass: number;
   friction: number;
   restitution: number;
-  isSensor: boolean;
+  sensor: boolean;
   layer: number;
   mask: number;
 }
@@ -201,13 +190,11 @@ export interface TriggerDesc {
   id?: string | number;
   shape?: 'box' | 'sphere';
   pos?: Vec3Input;
-  position?: Vec3Input;
-  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
-  quat?: Vec3Input | QuatInput;
-  rotation?: Vec3Input | QuatInput;
+  /** Wins over `rot`. */
+  quat?: QuatInput;
+  /** Euler angles in radians, as on a scene object, or a quaternion. */
   rot?: Vec3Input | QuatInput;
   halfExtents?: Vec3Input | number;
-  size?: Vec3Input | number;
   radius?: number;
   mask?: number;
   includeStatic?: boolean;
@@ -336,24 +323,10 @@ export interface SpatialWorldOptions {
   maxBodies?: number;
 }
 
-export interface PhysicsSyncViewerLike {
-  updateTransform(idOrIndex: string | number, transformOrMatrix: NumericArray | Record<string, unknown>): unknown;
+/** The part of a viewer that `syncToScene()` uses. */
+export interface TransformSink {
+  updateTransforms(edits: ReadonlyArray<{ id: string; pos: Vec3; quat: Quat }>): unknown;
 }
-
-export interface PhysicsSyncSceneLike {
-  objects?: Array<{
-    id?: string;
-    /** Written instead of the fields below when present. A null `quat`, as scene.add() leaves it, gets a new quaternion. */
-    transform?: { pos?: Vec3; rot?: Vec3; quat?: Quat | null; scale?: Vec3 };
-    pos?: Vec3;
-    quat?: Quat | null;
-    scale?: Vec3;
-    matrix?: Float32Array | number[];
-  }>;
-}
-
-export type SyncSceneTarget = PhysicsSyncSceneLike | PhysicsSyncSceneLike['objects'];
-export type SyncSceneOptions = number | PhysicsSyncViewerLike | { alpha?: number; viewer?: PhysicsSyncViewerLike | null };
 
 /** Zero-dependency spatial query, BVH, heightfield, kinematic, trigger, and swept-capsule world (no rigid-body solver). */
 export interface SpatialWorld {
@@ -382,7 +355,11 @@ export interface SpatialWorld {
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
-  syncToScene(scene: SyncSceneTarget, alphaOrViewer?: SyncSceneOptions, viewer?: PhysicsSyncViewerLike | null): number;
+  /**
+   * Puts every scene object where the body with its id is, and moves it on screen when the viewer is given.
+   * `alpha` from 0 to 1 is how far between the last two steps. Returns how many objects were placed.
+   */
+  syncToScene(scene: Pick<GelatinScene, 'objects'>, alpha?: number, viewer?: TransformSink | null): number;
   snapshot(): SpatialSnapshot;
   restore(snap: SpatialSnapshot): void;
   dispose(): void;
@@ -427,15 +404,14 @@ export interface PhysicsWorld {
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
-  syncToScene(scene: SyncSceneTarget, alphaOrViewer?: SyncSceneOptions, viewer?: PhysicsSyncViewerLike | null): number;
+  /**
+   * Puts every scene object where the body with its id is, and moves it on screen when the viewer is given.
+   * `alpha` from 0 to 1 is how far between the last two steps. Returns how many objects were placed.
+   */
+  syncToScene(scene: Pick<GelatinScene, 'objects'>, alpha?: number, viewer?: TransformSink | null): number;
   snapshot(): RapierSnapshot;
   restore(snap: RapierSnapshot): void;
   dispose(): void;
-}
-
-export interface AttachedRapierPhysicsWorld extends PhysicsWorld {
-  /** Sync all bodies into the bound scene (and live viewer GPU transforms if attached). */
-  sync(alpha?: number): number;
 }
 
 export interface CharacterControllerOptions {
@@ -454,7 +430,6 @@ export interface CharacterControllerOptions {
   ignore?: BodyRef | Iterable<BodyRef> | null;
   /** Optional kinematic proxy body ID updated each `move()` so the character activates world triggers (automatically excluded from self-collision). */
   syncBody?: BodyRef | null;
-  position?: Vec3Input;
   pos?: Vec3Input;
 }
 
@@ -526,35 +501,6 @@ export declare class FixedTimestepLoop {
   restore(snap: FixedLoopSnapshot): void;
 }
 
-export interface SeededRngSnapshot {
-  schema: 'gelatin.sim.v1';
-  kind: 'rng';
-  state: number;
-}
-
-/** Core's `PRNG` with the same snapshot and restore as everything else here. */
-export interface SeededRng extends PRNG {
-  snapshot(): SeededRngSnapshot;
-  restore(snap: SeededRngSnapshot): void;
-}
-
-export interface ReplayData<T = unknown> {
-  schema: 'gelatin.sim.v1';
-  kind: 'replay';
-  meta: Record<string, unknown>;
-  frames: Array<{ tick: number; input: T }>;
-}
-
-export interface ReplayRecorder<T = unknown> {
-  readonly length: number;
-  record(tick: number, input: T): void;
-  getInput(tick: number): T | null;
-  hasTick(tick: number): boolean;
-  reset(): void;
-  export(): ReplayData<T>;
-  import(data: ReplayData<T>): void;
-}
-
 export interface InputPointerState {
   x: number;
   y: number;
@@ -594,23 +540,16 @@ export interface InputManager {
   dispose(): void;
 }
 
-export interface RapierPhysicsWorldOptions {
+export interface PhysicsWorldOptions {
+  /** Initialized `@dimforge/rapier3d-compat` module (call `await RAPIER.init()` first). */
+  rapier: unknown;
   gravity?: Vec3Input;
   fixedDt?: number;
   maxSubSteps?: number;
 }
 
-export interface CreatePhysicsWorldOptions extends RapierPhysicsWorldOptions {
-  /** Initialized `@dimforge/rapier3d-compat` module (call `await RAPIER.init()` first). */
-  rapier?: unknown;
-  RAPIER?: unknown;
-}
-
 /** Build a flat spatial-midpoint BVH over static triangle geometry for fast trimesh raycasts and sweeps. */
 export declare function buildTrimeshBVH(positions: NumericArray, indices?: NumericArray | null): TrimeshBVH;
-
-/** Alias for `buildTrimeshBVH`. */
-export declare const createBVH: typeof buildTrimeshBVH;
 
 /** Build a standalone heightfield collider supporting exact 2D-DDA raycasts and height/normal sampling. */
 export declare function createHeightfieldCollider(desc: HeightfieldShapeSpec): HeightfieldCollider;
@@ -637,12 +576,6 @@ export declare function sphereCast(
 /** Create a deterministic fixed-timestep simulation loop. */
 export declare function createFixedLoop(opts?: FixedLoopOptions | number): FixedTimestepLoop;
 
-/** Create a deterministic, snapshot-capable PRNG (Mulberry32). */
-export declare function createSeededRng(seed?: number | string): SeededRng;
-
-/** Create a per-tick input replay recorder with JSON-serializable export/import. */
-export declare function createReplayRecorder<T = unknown>(opts?: { meta?: Record<string, unknown> }): ReplayRecorder<T>;
-
 /** Create a headless-safe keyboard/pointer input manager with action bindings and snapshot/restore. */
 export declare function createInputManager(target?: EventTarget | null, opts?: InputManagerOptions): InputManager;
 
@@ -655,20 +588,8 @@ export declare function createCharacterController(
   opts?: CharacterControllerOptions,
 ): CharacterController;
 
-/** Wrap an initialized `@dimforge/rapier3d-compat` module behind Gelatin's ergonomic `PhysicsWorld` API. */
-export declare function createRapierPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
-
 /**
  * Create a Rapier-backed rigid-body `PhysicsWorld`.
  * Throws an actionable error if an initialized `@dimforge/rapier3d-compat` module is not provided.
  */
-export declare function createPhysicsWorld(opts?: CreatePhysicsWorldOptions): PhysicsWorld;
-export declare function createPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
-
-/** Create a Rapier physics world bound to a Gelatin scene and optional viewer, adding `world.sync(alpha?)`. */
-export declare function attachRapierPhysics(
-  RAPIER: unknown,
-  scene: SyncSceneTarget | ({ scene?: SyncSceneTarget; viewer?: PhysicsSyncViewerLike | null } & RapierPhysicsWorldOptions),
-  viewerOrOpts?: PhysicsSyncViewerLike | RapierPhysicsWorldOptions | null,
-  opts?: RapierPhysicsWorldOptions,
-): AttachedRapierPhysicsWorld;
+export declare function createPhysicsWorld(opts: PhysicsWorldOptions): PhysicsWorld;

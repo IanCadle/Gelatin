@@ -7,11 +7,11 @@
 // planPatch, applyPatch, evaluateIR, the linter and scene building all go through the same steps (document.mjs, then
 // scene.mjs), so an edit that is approved here also passes a later check.
 
-import { canonicalJsonHash, stableStringify, vec3 } from '../core/index.mjs';
+import { canonicalJsonHash, didYouMean, stableStringify, vec3 } from '../core/index.mjs';
 import { resolveReference, validateConstraint } from '../constraints/index.mjs';
 import { IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
 import { asConflicts, checkContext, solveIR, solveWork } from './scene.mjs';
-import { clone, didYouMean, isObject } from './util.mjs';
+import { clone, isObject } from './util.mjs';
 
 export { IR_SCHEMA };
 export { materializeIRToScene } from './scene.mjs';
@@ -68,7 +68,7 @@ const OTHER_NAMES = {
 };
 const suggest = (word, names) => {
   const name = word === 'id' && names.includes('pinId') ? 'pinId' : OTHER_NAMES[word];
-  return names.includes(name) ? `; write it as "${name}"` : didYouMean(word, names);
+  return names.includes(name) ? ` Write it as "${name}".` : didYouMean(word, names);
 };
 /** Every patch operation, by name. */
 export const IR_PATCH_OPS = Object.freeze(Object.keys(OP_KEYS));
@@ -77,13 +77,13 @@ const PATCH_KEYS = ['id', 'baseRevision', 'description', 'ops'];
 function readOps(patch) {
   if (!isObject(patch) || (patch.ops === undefined && patch.op === undefined)) {
     const keys = isObject(patch) ? Object.keys(patch) : [];
-    const hint = keys.includes('operations') ? ' (did you mean "ops"?)' : didYouMean(keys[0] ?? '', PATCH_KEYS);
-    throw new TypeError(`A patch needs "ops" (an array of operations) or a single "op"${keys.length ? `; received: ${keys.join(', ')}${hint}` : ''}`);
+    const hint = keys.includes('operations') ? ' Did you mean "ops"?' : didYouMean(keys[0] ?? '', PATCH_KEYS);
+    throw new TypeError(`A patch needs "ops" (an array of operations) or a single "op"${keys.length ? `; received: ${keys.join(', ')}.${hint}` : ''}`);
   }
   let ops;
   if (patch.ops !== undefined) {
     for (const k of Object.keys(patch)) {
-      if (!PATCH_KEYS.includes(k)) throw new TypeError(`Unknown patch key "${k}"${didYouMean(k, PATCH_KEYS)}. Allowed keys: ${PATCH_KEYS.join(', ')}`);
+      if (!PATCH_KEYS.includes(k)) throw new TypeError(`Unknown patch key "${k}".${didYouMean(k, PATCH_KEYS)} Allowed keys: ${PATCH_KEYS.join(', ')}`);
     }
     if (!Array.isArray(patch.ops) || patch.ops.length === 0) throw new TypeError('Patch "ops" must be a non-empty array of operations');
     ops = patch.ops;
@@ -94,10 +94,10 @@ function readOps(patch) {
   return ops.map((op, i) => {
     const keys = isObject(op) && Object.hasOwn(OP_KEYS, op.op) ? OP_KEYS[op.op] : null;
     if (!keys) {
-      throw new TypeError(`Unsupported IR patch op ${JSON.stringify(op?.op)} at ops[${i}]${suggest(op?.op, IR_PATCH_OPS)}. Valid ops: ${IR_PATCH_OPS.join(', ')}`);
+      throw new TypeError(`Unsupported IR patch op ${JSON.stringify(op?.op)} at ops[${i}].${suggest(op?.op, IR_PATCH_OPS)} Valid ops: ${IR_PATCH_OPS.join(', ')}`);
     }
     for (const k of Object.keys(op)) {
-      if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}"${suggest(k, keys)}. Allowed keys: ${keys.join(', ')}`);
+      if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}".${suggest(k, keys)} Allowed keys: ${keys.join(', ')}`);
     }
     return clone(op);
   });
@@ -107,7 +107,7 @@ function entryOf(ir, op) {
   const id = op.target;
   if (id === undefined) throw new TypeError(`${op.op} needs a "target", the id of the object to change`);
   if (typeof id !== 'string' || !Object.hasOwn(ir.base, id)) {
-    throw new Error(`${op.op}: "${id}" does not exist in the IR base layer${didYouMean(id ?? '', Object.keys(ir.base))}`);
+    throw new Error(`${op.op}: "${id}" does not exist in the IR base layer.${didYouMean(id ?? '', Object.keys(ir.base))}`);
   }
   return ir.base[id];
 }
@@ -182,7 +182,7 @@ function runOp(ir, op) {
     case 'restore_tombstone': {
       const id = op.target;
       const snapshot = Object.hasOwn(ir.tombstones, id ?? '') ? ir.tombstones[id].snapshot : null;
-      if (!isObject(snapshot)) throw new Error(`No tombstone with a snapshot found for "${id}"${didYouMean(id ?? '', Object.keys(ir.tombstones))}`);
+      if (!isObject(snapshot)) throw new Error(`No tombstone with a snapshot found for "${id}".${didYouMean(id ?? '', Object.keys(ir.tombstones))}`);
       ir.base[id] = snapshot;
       delete ir.tombstones[id];
       return;
@@ -211,7 +211,7 @@ function runOp(ir, op) {
     }
     case 'remove_pin': {
       const { pinId } = op;
-      if (!Object.hasOwn(ir.pins, pinId ?? '')) throw new Error(`remove_pin: no pin "${pinId}"${didYouMean(pinId ?? '', Object.keys(ir.pins))}`);
+      if (!Object.hasOwn(ir.pins, pinId ?? '')) throw new Error(`remove_pin: no pin "${pinId}".${didYouMean(pinId ?? '', Object.keys(ir.pins))}`);
       delete ir.pins[pinId];
     }
   }

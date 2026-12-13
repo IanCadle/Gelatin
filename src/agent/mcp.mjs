@@ -9,13 +9,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONSTRAINT_RULES } from '../constraints/index.mjs';
-import { encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '../core/index.mjs';
+import { didYouMean, encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '../core/index.mjs';
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
 import { isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { cameraProblems } from '../ir/scene.mjs';
-import { didYouMean, isObject } from '../ir/util.mjs';
+import { isObject } from '../ir/util.mjs';
 import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
@@ -450,7 +450,7 @@ function validateSchemaValue(val, schema, pathLabel) {
         if (!Object.hasOwn(props, k)) {
           throw new SandboxError(
             'INVALID_PARAMS',
-            `Unknown argument "${pathLabel}.${k}"${didYouMean(k, allowed)}. Allowed: ${allowed.length > 0 ? allowed.join(', ') : '(none)'}`
+            `Unknown argument "${pathLabel}.${k}".${didYouMean(k, allowed)} Allowed: ${allowed.length > 0 ? allowed.join(', ') : '(none)'}`
           );
         }
       }
@@ -758,7 +758,7 @@ export async function handleMcpRequest(rawReq, opts = {}) {
 
 async function callTool(id, name, args, context) {
   if (typeof name !== 'string') return jsonRpcError(id, -32602, 'tools/call requires params.name');
-  if (!Object.hasOwn(TOOLS, name)) return jsonRpcError(id, -32601, `Unknown tool "${name}"${didYouMean(name, Object.keys(TOOLS))}. Tools: ${Object.keys(TOOLS).join(', ')}`);
+  if (!Object.hasOwn(TOOLS, name)) return jsonRpcError(id, -32601, `Unknown tool "${name}".${didYouMean(name, Object.keys(TOOLS))} Tools: ${Object.keys(TOOLS).join(', ')}`);
   try {
     validateSchemaValue(args, TOOL_BY_NAME.get(name).inputSchema, name);
     const { data, imageBase64 } = await TOOLS[name](args, context);

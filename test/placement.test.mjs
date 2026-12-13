@@ -192,12 +192,12 @@ test('names that Windows changes or reserves are refused', { skip: process.platf
 test('each patch operation and key has one name, and the old ones point to it', () => {
   const d = { base: { a: box(1, 1, 1) } };
   for (const [patch, hint] of [
-    [{ op: 'update_base', target: 'a', pos: [0, 1, 0] }, /"update_base".*write it as "set_param"/],
-    [{ op: 'tombstone', target: 'a' }, /write it as "delete_base"/],
-    [{ op: 'rebind_pin', pinId: 'p' }, /write it as "set_pin"/],
-    [{ ops: [{ op: 'delete_base', id: 'a' }] }, /"id".*write it as "target"/],
-    [{ ops: [{ op: 'remove_pin', id: 'a' }] }, /"id".*write it as "pinId"/],
-    [{ op: 'add_base', target: 'b', entry: box(1, 1, 1) }, /"entry".*write it as "node"/],
+    [{ op: 'update_base', target: 'a', pos: [0, 1, 0] }, /"update_base".*Write it as "set_param"/],
+    [{ op: 'tombstone', target: 'a' }, /Write it as "delete_base"/],
+    [{ op: 'rebind_pin', pinId: 'p' }, /Write it as "set_pin"/],
+    [{ ops: [{ op: 'delete_base', id: 'a' }] }, /"id".*Write it as "target"/],
+    [{ ops: [{ op: 'remove_pin', id: 'a' }] }, /"id".*Write it as "pinId"/],
+    [{ op: 'add_base', target: 'b', entry: box(1, 1, 1) }, /"entry".*Write it as "node"/],
     [{ op: 'add_base', target: 'b', node: { ...box(1, 1, 1), id: 'c' } }, /give one of them/],
     [{ op: 'set_param', id: 'a', pos: [0, 1, 0] }, /needs a "target"/],
   ]) assert.throws(() => planPatch(d, patch), hint);

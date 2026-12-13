@@ -1,7 +1,7 @@
 // @gelatin/engine/fx — Zero-dependency ergonomic GPU Particles & 3D HRTF Spatial Audio.
 // 100% baseline WebGPU 1.0 compatible, safe in headless/Node and non-Audio browsers.
 
-import { closestName, createPRNG, parseColorLinear, seedToU32, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { createPRNG, didYouMean, parseColorLinear, seedToU32, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 
 // Exact offset-matched prefix of Gelatin FrameUniforms ([0..399] bytes) — zero dependency on src/gpu!
 const FX_FRAME_UNIFORMS_WGSL = /* wgsl */ `
@@ -159,17 +159,15 @@ function validatePresetName(preset) {
   if (typeof preset === 'string' && Object.prototype.hasOwnProperty.call(PARTICLE_PRESETS, preset)) {
     return preset;
   }
-  const sug = closestName(preset, VALID_PRESETS);
   throw new Error(
-    `Unknown particle preset "${preset}". Valid presets: ${VALID_PRESETS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
+    `Unknown particle preset "${preset}". Valid presets: ${VALID_PRESETS.join(', ')}.${didYouMean(preset, VALID_PRESETS)}`,
   );
 }
 
 function validateBlendMode(blend) {
   if (typeof blend === 'string' && VALID_BLENDS.includes(blend)) return blend;
-  const sug = closestName(blend, VALID_BLENDS);
   throw new Error(
-    `Unknown particle blend mode "${blend}". Valid blend modes: ${VALID_BLENDS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
+    `Unknown particle blend mode "${blend}". Valid blend modes: ${VALID_BLENDS.join(', ')}.${didYouMean(blend, VALID_BLENDS)}`,
   );
 }
 

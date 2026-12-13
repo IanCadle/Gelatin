@@ -1,14 +1,14 @@
 // @gelatin/engine/viewer — `mountViewer`: a scene in a page element, drawn with WebGPU, WebGL 2 or in software, with picking,
 // live edits, a clock that can be stepped, and answers about what is on screen. Also the `<gelatin-viewer>` element.
 import {
-  closestName, computeBounds, encodePNG, ENVIRONMENT_KEYS, findMaterial, findObject, MATERIAL_KEYS, normalizeTransform, REMOVED_ENVIRONMENT_KEYS,
+  computeBounds, didYouMean, encodePNG, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, normalizeTransform, REMOVED_ENVIRONMENT_KEYS,
   REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
 import { renderSoftware, SoftwareRenderer } from './software.mjs';
 
-export { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds } from './camera.mjs';
+export { OrbitCameraController, AOV_HOTKEY_MODES, resolveBounds } from './camera.mjs';
 export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
 export { renderSoftware, analyzeCoverage } from './software.mjs';
 export { WebGl2FallbackRenderer } from './webgl2.mjs';
@@ -44,7 +44,7 @@ function readScene(input) {
   const raw = input ?? {};
   let scene = raw;
   if (Array.isArray(raw)) scene = { objects: raw };
-  else if (raw.positions) scene = { objects: [{ id: raw.id ?? 'mesh_0', mesh: raw.indices ? raw : { ...raw, indices: Uint32Array.from({ length: raw.positions.length / 3 }, (_, i) => i) } }] };
+  else if (raw.positions) scene = { objects: [{ id: raw.id ?? 'mesh_0', mesh: raw }] };
   if (scene.objects && !scene.objects.every(Boolean)) scene.objects = scene.objects.filter(Boolean);
   const objects = (scene.objects ??= []), used = new Set(objects.map((o) => o.pickId));
   scene.materials ??= [];
@@ -54,24 +54,6 @@ function readScene(input) {
     if (Object.isExtensible(o)) Object.assign(o, { id, pickId }); else objects[i] = { ...o, id, pickId };
   });
   return scene;
-}
-
-/**
- * Make `o` an entry like those of `createScene()`: with the material itself, listed in the scene, and a whole transform. The fallback
- * renderers draw and edit only such entries; the WebGPU renderer does this on its own. Throws with the reason when it cannot.
- */
-function completeEntry(scene, o) {
-  const { materials } = scene, ref = o.material, want = ref ?? o.materialIndex;
-  const m = ref && typeof ref === 'object' ? ref : findMaterial({ materials }, want ?? 0) ?? (want == null ? {} : null);
-  if (!m) {
-    const near = closestName(want, materials.flatMap((x) => [x.id, x.name]).filter(Boolean));
-    throw new Error(`[Gelatin4] unknown material "${want}".${near ? ` Did you mean "${near}"?` : ''}`);
-  }
-  const at = materials.indexOf(m);
-  o.material = m; o.materialIndex = at < 0 ? materials.push(m) - 1 : at;
-  if (o.transform && o.matrix) return;
-  const { matrix, ...parts } = normalizeTransform({ ...(o.transform ?? { pos: o.pos, rot: o.rot, quat: o.quat, scale: o.scale }), ...(o.matrix ? { matrix: o.matrix } : {}) }, null, `object "${o.id}"`);
-  o.transform = parts; o.matrix = matrix;
 }
 
 function resolveContainer(c) {
@@ -124,8 +106,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const oneOf = (value, names, what) => {
     const found = names.find((n) => n.toLowerCase() === String(value).toLowerCase());
     if (found) return found;
-    const near = closestName(value, names);
-    note(`Unknown ${what} "${value}" (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+    note(`Unknown ${what} "${value}" (valid: ${names.join(', ')}).${didYouMean(value, names)}`);
     return null;
   };
   const readAov = (mode) => (Number.isInteger(mode) && AOV_HOTKEY_MODES[mode]) || oneOf(mode, AOV_HOTKEY_MODES, 'AOV mode');
@@ -287,9 +268,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const loaded = readScene(given);
       for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
       checkEnvironment(loaded.environment);
-      if (backend !== 'webgpu') loaded.objects = loaded.objects.filter((o) => {
-        try { completeEntry(loaded, o); return true; } catch (e) { note(`Object "${o.id}" is not drawn: ${e.message}`); return false; }
-      });
       // Edits made while the shaders compile already belong to the new scene.
       scene = loaded;
       const ready = renderer.setScene(scene);
@@ -304,29 +282,13 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     // Edits. `ref` is an object's or material's id or name. A number is a pick id for an object, and for a material its index.
-    add(object) {
-      if (backend === 'webgpu' || disposed) return call('addObject', false)(object);
-      const refuse = (why) => { note(`add("${object?.id ?? ''}"): ${why}`); return false; };
-      if (!object?.mesh?.positions?.length) return refuse('it needs a mesh with positions.');
-      if (object.id != null && scene.objects.some((o) => o.id === String(object.id))) return refuse('the scene already has an object with this id. Remove it first, or use another id.');
-      let id = String(object.id ?? `obj_${scene.objects.length}`);
-      for (let n = 2; scene.objects.some((o) => o.id === id); n++) id = `obj_${scene.objects.length}#${n}`;
-      const entry = { ...object, id, pickId: resolveUniquePickId(id, new Set(scene.objects.map((o) => o.pickId)), object.pickId ?? null) };
-      try { completeEntry(scene, entry); } catch (e) { return refuse(e.message); }
-      const done = call('addObject', false)(entry);
-      return done !== false && done !== -1;
-    },
+    add: call('addObject', false),
     remove: call('removeObject', false),
     setVisible: call('setVisible', false),
     setMesh: call('setMesh', false),
-    updateTransform(ref, transform) {
-      try { return call('updateTransform', false)(ref, transform); } catch (e) { note(`${e.message} The object was not moved.`); return false; }
-    },
+    updateTransform: call('updateTransform', false),
     /** Move many objects: `[{ id, pos, rot, quat, scale, matrix }]`. Returns how many were moved. */
-    updateTransforms(list) {
-      if (renderer.updateTransforms) return call('updateTransforms', 0)(list);
-      return list.reduce((n, t) => n + Number(handle.updateTransform(t.id, t.matrix ?? t)), 0);
-    },
+    updateTransforms: call('updateTransforms', 0),
     updateMaterial(ref, patch) {
       if (!patch || typeof patch !== 'object') { note(`updateMaterial("${ref}") needs an object with the settings to change.`); return false; }
       checkMaterial(patch, `updateMaterial("${ref}")`);
@@ -384,7 +346,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
      */
     drawLines(id, points, { color = '#ffffff', closed = false, pairs = false } = {}) {
       if (disposed) return false;
-      if (backend === 'software') { note('drawLines() needs WebGPU or WebGL 2; this viewer draws with software, so the lines are not shown.'); return false; }
       const positions = Float32Array.from(Array.isArray(points) ? points.flat() : points ?? []), n = positions.length / 3;
       if (!Number.isInteger(n) || n < 2 || (pairs && n % 2) || !positions.every(Number.isFinite)) { note(`drawLines("${id}") needs at least two points of three numbers${pairs ? ', two for every line' : ''}.`); return false; }
       const count = pairs ? n : (closed ? n : n - 1) * 2;
@@ -466,7 +427,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const t = renderer.getTelemetry();
       return {
         ...t, ...times.stats(), backend, quality, aovMode: aov, width: size.backingW, height: size.backingH, dpr: size.dpr,
-        paused: !(onScreen && pageShown), reducedMotion: camera.reducedMotion, deviceLost: Boolean(t.deviceLost ?? t.contextLost),
+        paused: !(onScreen && pageShown), reducedMotion: camera.reducedMotion, deviceLost: t.deviceLost,
       };
     },
 
@@ -499,8 +460,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       else if (!drawn) unknown.pixels = whyNotDrawn();
       else try { pixels = samplePixels(); } catch (e) { unknown.pixels = `the canvas could not be read: ${e.message}`; }
       if (tel.fps === null) unknown.fps = 'fewer than two frames were drawn in a row';
-      const shadowKnown = renderer.isInShadowRange?.(state.target) ?? null;
-      if (shadowKnown === null) unknown.inShadowRange = renderer.isInShadowRange ? 'the last frame had no sun shadow' : `the ${backend} renderer does not report it`;
+      const shadowKnown = renderer.isInShadowRange(state.target);
+      if (shadowKnown === null) unknown.inShadowRange = 'the last frame had no sun shadow';
       const objects = scene.objects.map((o) => {
         const at = p.object(o), center = worldBounds(o)?.center ?? [...worldMatrix(o).slice(12, 15)], b = at.bboxPx, part = (from, to, lo, length) => Math.max(0, Math.min(to, lo + length) - Math.max(from, lo));
         const area = at.visible && b ? part(b.minX, b.maxX, p.x0, p.w) * part(b.minY, b.maxY, p.y0, p.h) : 0;
@@ -514,8 +475,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         backend, width: size.backingW, height: size.backingH, dpr: size.dpr, time: round(elapsed, 4), drawn,
         camera: { eye: state.eye.map((v) => round(v, 3)), target: state.target.map((v) => round(v, 3)), fovDeg: round((state.fovY * 180) / Math.PI, 2), near: state.near, far: state.far },
         telemetry: { drawCalls: tel.drawCalls, triangles: tel.triangles, frameMsP50: tel.frameMsP50, vramMB: tel.vramEstimateMB ?? null, fps: tel.fps, aovMode: aov },
-        objectCount: objects.length, materialCount: scene.materials.length, lightCount: renderer.lightCount ?? 0,
-        warnings: [...warnings], loadErrors: renderer.getLoadErrors?.() ?? [], ...pixels, objects, unknown,
+        objectCount: objects.length, materialCount: scene.materials.length, lightCount: renderer.lightCount,
+        warnings: [...warnings], loadErrors: renderer.getLoadErrors(), ...pixels, objects, unknown,
       };
     },
 

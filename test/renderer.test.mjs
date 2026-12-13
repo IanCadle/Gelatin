@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canvas, devices, install, log, memory } from './helpers/fake-gpu.mjs';
 import { difference, drawnObjects, frameOf } from './helpers/drawn.mjs';
-import { createPRNG, createScene, defineMaterial, editMaterial, geom, normalizeMaterial, packCompactScatter, stablePickId } from '../src/index.mjs';
+import { createPRNG, createScene, defineMaterial, geom, normalizeMaterial, packCompactScatter, stablePickId } from '../src/index.mjs';
 import { packMaterialGpu, WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
 
@@ -128,28 +128,20 @@ test('a material edit by object id gives that object its own copy', async () => 
   r.dispose();
 });
 
-test('material edits leave the scene as editMaterial() in core does', async () => {
-  const make = () => {
-    const s = createScene('studio'), red = s.addMaterial({ id: 'red', color: '#f00' }), blue = s.addMaterial({ id: 'blue', color: '#00f', name: 'sky' });
-    for (const id of ['a', 'b', 'c']) s.add(id, BOX, red);
-    s.addScatter('grass', BALL, red, packCompactScatter(Array.from({ length: 3 }, (_, i) => ({ pos: [i, 0, 0], archetypeId: 0, materialId: red }))), 3);
-    s.add('alone', BALL, blue);
-    return s;
-  };
-  const edits = [['a', { roughness: 0.2 }], ['grass', { color: '#0f0' }], ['red', { opacity: 0.5 }], ['alone', { metallic: 1, id: 'new', name: 'sea' }], ['sea', { roughness: 0.7 }], ['a', { transmission: 0.9 }], [2, { color: '#123' }]];
-  const live = make(), plain = make(), r = await open(live);
-  for (const [ref, patch] of edits) {
-    assert.equal(r.updateMaterial(ref, patch), true, String(ref)); editMaterial(plain, ref, patch);
-    const told = (s) => ({ materials: s.materials, worn: [...s.objects, ...s.scatterLayers].map((o) => [o.id, o.materialIndex, o.material.id, o.layer]), records: [...new Uint32Array(s.scatterLayers[0].records)] });
-    assert.deepEqual(told(live), told(plain), `after ${ref}`);
-  }
-  const whole = await open(plain);
+test('a material edit changes the scene itself, and loading that scene anew draws the same', async () => {
+  const s = createScene('studio'), red = s.addMaterial({ id: 'red', color: '#f00' }), blue = s.addMaterial({ id: 'blue', color: '#00f', name: 'sky' });
+  for (const id of ['a', 'b', 'c']) s.add(id, BOX, red);
+  s.addScatter('grass', BALL, red, packCompactScatter(Array.from({ length: 3 }, (_, i) => ({ pos: [i, 0, 0], archetypeId: 0, materialId: red })), 3));
+  s.add('alone', BALL, blue);
+  const r = await open(s), worn = (id) => [...s.objects, ...s.scatterLayers].find((o) => o.id === id);
+  const edits = [['a', { roughness: 0.2 }], ['grass', { color: '#0f0' }], ['red', { opacity: 0.5 }], ['alone', { metallic: 1, id: 'new', name: 'sea' }], ['sea', { roughness: 0.7 }], ['a', { transmission: 0.9 }], [0, { color: '#123' }]];
+  for (const [ref, patch] of edits) assert.equal(r.updateMaterial(ref, patch), true, String(ref));
+  assert.deepEqual([worn('a').material.id, worn('a').layer, worn('a').material.color, worn('grass').material.id], ['red/a', 'glass', '#f00', 'red/grass']);
+  assert.deepEqual([worn('b').material, worn('c').material], [s.materials[0], s.materials[0]]);
+  assert.deepEqual([worn('alone').material, s.materials[1].roughness], [s.materials[1], 0.7], 'the only wearer needs no copy');
+  const whole = await open(s);
   assert.equal(difference(await drawn(r), await drawn(whole)), '');
   assert.deepEqual(log.errors, []);
-  // The copy goes with its object on the card, but its name in the scene keeps working.
-  r.removeObject('a');
-  assert.equal(r.addObject({ id: 'd', mesh: BOX, material: 'red/a' }), true);
-  assert.equal(live.objects.at(-1).material.roughness, 0.2);
   r.dispose(); whole.dispose();
 });
 

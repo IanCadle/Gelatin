@@ -8,6 +8,7 @@ This file is for **changing** the engine.
 ```bash
 npm test                                      # all tests, without a graphics card
 npm run check:types                           # the type declarations, and the code in the docs against them
+npm run check:rules                           # unused public names, silent catches, one module in another's private fields
 npm run build                                 # bundles, and their size limits
 npm run test:shared                           # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu                            # real pixels in Chrome, on the graphics card
@@ -34,4 +35,4 @@ Each folder in `src/` is one import, and `types/` has a file of the same name.
 - Never fail silently: throw, or warn once and say what to write instead.
 - One name per setting, and one place that owns it.
 - No demo content in `src/`. Scenes go in `examples/`, test models in `test/helpers/`.
-- A fix comes with a test that failed before it. When you change an option, change `types/`, and the docs where they mention it; `test/docs.test.mjs` runs them.
+- A fix comes with a test that failed before it. When you change an option, change `types/`, and the docs where they mention it; `test/docs.test.mjs` runs them. What breaks old code also gets a line in `CHANGELOG.md`.

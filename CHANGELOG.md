@@ -1,0 +1,102 @@
+# What breaks in old code
+
+For code written against commit `6fdca40`. Change the names in the first two sections, then read "Same name, other meaning": many of those give no error.
+An old setting name warns in the console and says what to write; a removed function is simply missing.
+
+## 1. Settings
+
+| Old | Write |
+| :--- | :--- |
+| **Materials** | |
+| `baseColor`, `albedo`, `baseColorFactor` | `color` |
+| `metalness`, `metallicFactor` / `roughnessFactor` | `metallic` / `roughness` |
+| `emissiveFactor` / `emissiveStrength` | `emissive` / `emissiveIntensity` |
+| `clearcoatFactor` / `clearcoatRough`, `clearcoatRoughnessFactor` | `clearcoat` / `clearcoatRoughness` |
+| `transmissionFactor` | `transmission` |
+| `alpha` / `alphaCutout` / `transparent: true` | `opacity` / `alphaCutoff` / `alphaMode: 'BLEND'` |
+| `kind: 'water'`, `kind: 'glass'` | `layer: 'water'`, `layer: 'glass'` |
+| `depthWrite` | remove it; the layer decides |
+| `textureLayer`, `pbrLayer` / `albedoTexture` | `texture` / `baseColorTexture` |
+| `ormTexture` | the same image in `metallicRoughnessTexture` and `occlusionTexture` |
+| `tiling` / `uvTransform` | `uvScale` / `uvOffset`, `uvScale` and `uvRotation` |
+| `triplanarWeight` / `bumpStrength` / `ao` | `triplanar` / `normalStrength` / `aoStrength` |
+| `edgeWearStrength`, `curvatureWear` / `edgeColor`, `wearColor` | `edgeWear` / `edgeWearColor` |
+| `cavityDarkening`, `cavityStrength`, `cavityAO` | `cavityDarken` |
+| `anisotropyMode`, `brushedMode` / `anisoAngleRad`, `anisotropyRotation` | `anisoMode` / `anisoAngle` |
+| `beerLambert`, `tint`, `absorptionColor` | `absorption` |
+| `attenuationColor`, `attenuationDistance` | `absorption: -ln(attenuationColor) / attenuationDistance`, per channel |
+| `sssWrap`, `subsurface` / `windAmp` | `sss` / `wind` |
+| `moss`, `mossTop`, `mossAmount`, `shorelineWetness`, `wetness` | `defineMaterial()`; cookbook recipes 4 and 9 |
+| `bakePreset`, `sheen`, `iridescence`, `specular` and the like | remove them; nothing draws them |
+| **Environment** | |
+| `mode`, `modeName` | `preset` |
+| `sunDirection` / `sunPower` | `sunDir` / `sunIntensity` |
+| `zenithColor` / `horizonColor`, `fogColor` | `skyZenith` / `skyHorizon` |
+| `wind`, `windStrength` / `windDirection` | `windSpeed`, in metres per second / `windDir` |
+| `bloomIntensity` | `bloomStrength` |
+| `intensity`, `rotation`, `background` | `hdriIntensity`, `hdriRotation`, `hdriBackground` |
+| `lights` | `scene.addLight()` |
+| `cyclorama` | `preset: 'studio'` |
+| **Scene** | |
+| `position`, `translation` / `rotation` / `quaternion` | `pos` / `rot` / `quat`. The old names throw |
+| `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
+| `addScatter(..., { maxDrawDist })` | `maxDistance` |
+| `addScatter(..., { alphaCutoff, alphaCutout })` | `alphaCutoff` on the material |
+| **Placing** | |
+| `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
+| `angle` of `tangent` | `theta` |
+| pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
+| **Physics** | |
+| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)` |
+
+## 2. Functions
+
+| Old | Write |
+| :--- | :--- |
+| `createAnimationMixer(createSkeleton(asset.skins[0].joints))` + `addClip` + `updateSkinMatrices` | `const mixer = createAnimationMixer(asset)`, then `mixer.update(dt, viewer)` every frame |
+| `solveTwoBoneIK` | `applyTwoBoneIK` |
+| `sampleTrack`, `quatNormalize`, `quatSlerp` from `/anim`; `parseColorLinear` from `/gpu`; `parseHexToLinearRgb` | `sampleTrack`, `quatNormalize`, `quatSlerp`, `parseColorLinear` from `/core` |
+| `buildInvoluteGearWasm` | `involuteGear` |
+| `packSdfOps`, `SDF_OP`, `SDF_PRIM` | a list of `{ prim, combine, pos, rot, params, smoothK }`, as in `sdfMesh(sdfFromOps(shapes), { bounds, resolution })` |
+| `sampleHeightWasm` | `sampleHeight(x, z)` of what `erodeHeightfieldWasm` returns |
+| `checkOverlapsWasm` / `capsuleSweepHeightfieldWasm` | `testObbOverlap` / `checkReachability` |
+| `triangulatePolygon2D` | `extrude2D(points, { holes })`, which fills its ends |
+| `extractAnchors(nodes)` | `evaluateIR(ir).anchors` |
+| `validateIRDocument` / `materializeIRToScene` from `/agent` | `lintScene(ir)` from `/agent` / `materializeIRToScene` from `/ir` |
+| `createDeterministicRNG`, `createSeededRng` | `createPRNG(seed)`; read and write its `state` to save it |
+| `createReplayRecorder` | an array with the input of every step |
+| `createRapierAdapter` / `attachRapierPhysics(RAPIER, scene, viewer)` | `createPhysicsWorld({ rapier: RAPIER })` / the same, then `world.syncToScene(scene, 1, viewer)` |
+| `createBVH` | `buildTrimeshBVH` |
+| `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
+| `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
+| `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
+| `analyzeThreeSource`, `node gelatin.mjs port` | gone |
+| `selectExecutionBackend`, `bakeShoreMapWasm`, `quantizeHeightfieldWasm`, `skinMeshCPU`, `createArticulatedRigFixture` | gone |
+
+## 3. Same name, other meaning
+
+| What | Before | Now |
+| :--- | :--- | :--- |
+| Scene without a preset | `coastal`, with sea at height 0 | `outdoor`, no sea |
+| A number in `updateTransform(0, ...)`, `setVisible`, `remove` | position in the list | pick id. Pass the object's `id` |
+| A number in `updateMaterial(0, ...)` | tried as several things | the index `scene.addMaterial()` returned |
+| `updateMaterial('ball', ...)`, `setUniform`, `setTexture` with the id of an object | changed every object with that material | changes that object only. Pass the material's id to change all |
+| `updateMaterial` on a `defineMaterial()` material | gave `true` and changed nothing | warns: the graph decides colour and roughness. Use `uniform()` and `setUniform` |
+| `addMaterial` with a used id and other values | the new values were lost | kept under a free id, with a warning |
+| `viewer.add` with a used id or an unknown material | added it anyway | warns and gives `false` |
+| A whole number as a colour | hex | 0 to 100 is grey brightness, above that hex. Write `'#000033'`, not `0x000033` |
+| `[255, 128, 0]` as a colour | bytes | brightness, very bright. Write `[1, 0.2, 0]` (linear) or text |
+| A new kind of material | froze the page while its shader was built | the object shows up when the shader is ready. `whenTexturesReady()` waits |
+| `layer` left out | always opaque in some places | follows from `transmission`, `alphaMode`, `alphaCutoff` and `opacity` |
+| `pickAt()` | had `depth`, `normal`, `worldPos` | has `id`, `layer`, `instanceIndex`, `view`, and `reason` when there was no picture |
+| `inspect()` | numbers even when nothing was measured | null, with the reason in `unknown`; `drawn` says whether there was a frame |
+| Scatter from `loadGLB` | hidden beyond 220 m | always shown |
+| NaN or unknown options in a physics body | ignored | throws |
+| Order of placement rules | mattered | does not |
+| `side` and `offset` of `against` | world axes | the target's own faces |
+| World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
+| Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |
+| Checker: floors, and things that hang in the air | guessed from names | say `isGround: true` or `floatingAllowed: true` |
+| `world.applyForce` | stayed on | lasts one step. Call it every step |
+| `world.setBodyPosition` | jumped at once | arrives during the next step. `{ teleport: true }` jumps |
+| Saved snapshots of a simulation / `poissonScatterWasm` with the same seed | | do not load / other points |

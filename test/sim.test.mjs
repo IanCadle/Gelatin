@@ -1,25 +1,17 @@
 // Spatial world and Rapier world, checked against the real Rapier and against plain brute-force geometry.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { createPRNG, createScene, geom } from '../src/index.mjs';
+import RAPIER from '@dimforge/rapier3d-compat';
+import { drawnObjects } from './helpers/drawn.mjs';
+import { install, log } from './helpers/fake-gpu.mjs';
+import { openPage, stage } from './helpers/page.mjs';
+import { createPRNG, createScene, geom, mat4, mountViewer } from '../src/index.mjs';
 import {
-  attachRapierPhysics, buildTrimeshBVH, createCharacterController, createFixedLoop, createHeightfieldCollider, createInputManager,
-  createPhysicsWorld, createReplayRecorder, createSeededRng, createSpatialWorld, raycast,
+  buildTrimeshBVH, createCharacterController, createFixedLoop, createHeightfieldCollider, createInputManager,
+  createPhysicsWorld, createSpatialWorld, raycast,
 } from '../src/sim/index.mjs';
 
-async function loadRapier() {
-  const at = process.env.GELATIN_RAPIER; // folder of an unpacked @dimforge/rapier3d-compat, for checkouts without it
-  const mod = await import('@dimforge/rapier3d-compat').catch((cause) => {
-    if (!at) throw new Error('test/sim.test.mjs needs the real Rapier: run `npm install`, or set GELATIN_RAPIER to an unpacked @dimforge/rapier3d-compat folder.', { cause });
-    return import(pathToFileURL(resolve(at, 'dist/rapier.mjs')).href);
-  });
-  const R = mod.default ?? mod;
-  await R.init();
-  return R;
-}
-const RAPIER = await loadRapier();
+await RAPIER.init();
 
 const DT = 1 / 60;
 const spatial = (o = {}) => createSpatialWorld(o);
@@ -85,7 +77,7 @@ function terrain(seed, n, size, bump) {
     }
     return null;
   };
-  return { desc: { id: 'g', type: 'static', shape: 'heightfield', heights, cols: n, rows: n, size }, tris, heightAt };
+  return { desc: { id: 'g', type: 'static', shape: 'heightfield', heights, cols: n, rows: n, sizeX: size }, tris, heightAt };
 }
 
 // ------------------------------------------------------------------ Rapier: motion
@@ -167,19 +159,45 @@ test('sim: Rapier that was never initialised is refused with the fix', () => {
   assert.throws(() => createPhysicsWorld(), /@dimforge\/rapier3d-compat/);
 });
 
-test('sim: a crate settles, and sync() moves the scene object and the viewer', () => {
-  const scene = createScene();
-  scene.add('crate', geom.bevelBox(1, 1, 1), { color: '#aa6633' }, { pos: [0, 4, 0] });
-  let n = 0;
-  const w = attachRapierPhysics(RAPIER, scene, { updateTransform() { n++; } });
-  floor(w);
-  w.addBody({ id: 'crate', shape: 'box', pos: [0, 4, 0], mass: 2 });
-  run(w, 180);
-  near(w.getBodyState('crate').pos[1], 0.5, 2e-3);
-  assert.equal(w.sync(), 1);
-  assert.equal(n, 1);
-  near((scene.objects[0].transform ?? scene.objects[0]).pos[1], 0.5, 2e-3);
-  w.dispose();
+test('sim: syncToScene() moves the scene and what is on screen, on every backend', async () => {
+  openPage(); install();
+  for (const backend of ['webgpu', 'software']) {
+    const scene = createScene('studio'), w = rapier();
+    scene.add('ground', geom.bevelBox(8, 1, 8), { id: 'grey' }, { pos: [0, -0.5, 0] });
+    scene.add('crate', geom.bevelBox(1, 1, 1), { id: 'wood' }, { pos: [0, 4, 0], scale: [1, 2, 1] });
+    scene.add('tree', geom.bevelBox(1, 1, 1), { id: 'leaf' }, { pos: [9, 0, 0] });
+    floor(w);
+    w.addBody({ id: 'box', objectId: 'crate', shape: 'box', halfExtents: [0.5, 1, 0.5], pos: [0, 4, 0], rot: [0, 0.6, 0], mass: 2 });
+    w.addBody({ id: 'ghost', type: 'static', pos: [50, 0, 0] });
+    run(w, 180);
+    const body = w.getBodyState('box'), want = mat4.compose(body.pos, body.quat, [1, 2, 1]), viewer = await mountViewer(stage(), scene, { preferredBackend: backend, strictBackend: true, continuous: false });
+    try {
+      let count;
+      const said = warnings(() => { count = w.syncToScene(scene, 1, viewer); });
+      assert.deepEqual([count, said], [1, []], backend);
+      const crate = scene.objects[1];
+      near(body.pos[1], 1, 2e-3);
+      near(crate.transform.pos, body.pos, 1e-6);
+      near(crate.transform.rot, [0, 0.6, 0], 1e-2);
+      near([...crate.matrix], [...want], 1e-5);
+      if (backend === 'webgpu') {
+        log.calls.length = 0;
+        await viewer.advance(DT);
+        const { looks } = drawnObjects(log.calls)[crate.pickId];
+        for (const look of looks) near(look.matrix, [0, 1, 2].flatMap((row) => [0, 4, 8, 12].map((column) => want[column + row])), 1e-4, 'on the graphics card');
+        assert.deepEqual(log.errors, []);
+      }
+    } finally { viewer.dispose(); w.dispose(); }
+  }
+});
+
+test('sim: syncToScene() says what is wrong with its arguments', () => {
+  const w = spatial();
+  w.addBody({ id: 'a' });
+  assert.throws(() => w.syncToScene(null), /first argument must be the scene/);
+  assert.throws(() => w.syncToScene({ objects: [] }, NaN), /alpha/);
+  assert.throws(() => w.syncToScene({ objects: [] }, 1, {}), /third argument must be the viewer/);
+  assert.throws(() => w.syncToScene({ objects: [{ id: 'a' }] }), /object "a" has no transform/);
 });
 
 // ------------------------------------------------------------------ triggers
@@ -333,7 +351,7 @@ test('sim: terrain sits at its origin, and both worlds and the bodies on it agre
     assert.ok(hits > 10);
   }
   const w = rapier();
-  w.addBody({ id: 'g', shape: 'heightfield', heights: new Array(9).fill(1), cols: 3, rows: 3, size: 10, originX: 20, originZ: 20 });
+  w.addBody({ id: 'g', shape: 'heightfield', heights: new Array(9).fill(1), cols: 3, rows: 3, sizeX: 10, originX: 20, originZ: 20 });
   w.addBody({ id: 'on', shape: 'box', pos: [25, 3, 25] });
   w.addBody({ id: 'off', shape: 'box', pos: [0, 3, 0] });
   run(w, 120);
@@ -667,22 +685,49 @@ test('sim: number ids work everywhere a text id does', () => {
     w.step(DT);
     near(w.getBodyState(7).pos, [5 + DT, 0.9, 5], 1e-5);
     assert.equal(c.id, '4');
-    assert.equal(w.syncToScene({ objects: [{ id: 7, pos: [0, 0, 0], quat: [0, 0, 0, 1] }] }), 1);
+    const scene = createScene();
+    scene.add('7', geom.bevelBox(1, 1, 1), { id: 'm' });
+    assert.equal(w.syncToScene(scene), 1);
     assert.ok(w.removeBody(7));
     assert.equal(w.hasBody(7), false);
   }
 });
 
+test('sim: every setting has one name, and another name for it is refused with the right one', () => {
+  const other = [
+    ['box', 'position', [0, 1, 0], 'pos'], ['box', 'rotation', [0, 1, 0], 'rot'], ['box', 'quaternion', [0, 0, 0, 1], 'quat'],
+    ['box', 'velocity', [1, 0, 0], 'linVel'], ['box', 'size', 1, 'halfExtents", half of it'],
+    ['capsule', 'height', 2, 'halfHeight", half of its straight part'], ['cylinder', 'height', 2, 'halfHeight", half of its straight part'],
+    ['heightfield', 'data', [0, 0, 0, 0], 'heights'], ['heightfield', 'side', 2, 'cols'], ['heightfield', 'size', 2, 'sizeX'],
+  ];
+  const says = (key, name) => (error) => error instanceof TypeError && error.message.includes(`unknown key "${key}" (did you mean "${name}${name.includes('"') ? '' : '"'}?)`);
+  for (const [name, make] of BOTH) {
+    const w = make();
+    for (const [shape, key, value, right] of other) {
+      assert.throws(() => w.addBody({ type: 'static', shape, [key]: value }), says(key, right), `${name} ${shape} ${key}`);
+      if (shape === 'box' && key !== 'velocity') assert.throws(() => w.addTrigger({ [key]: value }), says(key, right), `${name} trigger ${key}`);
+    }
+    assert.equal(w.bodyCount, 0);
+    assert.throws(() => createCharacterController(w, { position: [0, 1, 0] }), says('position', 'pos'));
+  }
+  for (const [key, right] of [['enableCcd', 'ccd'], ['isSensor', 'sensor']]) assert.throws(() => rapier().addBody({ [key]: true }), says(key, right));
+  assert.throws(() => createPhysicsWorld({ rapier: RAPIER, RAPIER }), says('RAPIER', 'rapier'));
+  assert.throws(() => createPhysicsWorld(RAPIER), /createPhysicsWorld\(\{ rapier: RAPIER \}\)/);
+  const w = rapier();
+  w.addBody({ id: 'zone', type: 'static', sensor: true });
+  assert.equal(w.getBodyState('zone').sensor, true);
+});
+
 test('sim: bad body, trigger and player descriptions are refused the same way by both worlds', () => {
   const tri = { shape: 'trimesh', positions: [0, 0, 0, 1, 0, 0, 0, 0, 1], type: 'static' }, hf = { shape: 'heightfield', type: 'static', cols: 2, rows: 2 };
   const cases = [
-    [{ pos: [NaN, 0, 0] }, /pos must be 3 finite numbers, got \[NaN, 0, 0\]/], [{ pos: [0, 0] }, /pos/], [{ pos: ['1', 0, 0] }, /pos/], [{ pos: 3 }, /pos/], [{ position: [Infinity, 0, 0] }, /pos/],
-    [{ quat: [NaN, 0, 0, 1] }, /rotation/], [{ quat: [0, 0, 0, 0] }, /all zeros/], [{ rot: [1, 2] }, /rotation/], [{ rotation: [0, NaN, 0] }, /rotation/],
+    [{ pos: [NaN, 0, 0] }, /pos must be 3 finite numbers, got \[NaN, 0, 0\]/], [{ pos: [0, 0] }, /pos/], [{ pos: ['1', 0, 0] }, /pos/], [{ pos: 3 }, /pos/], [{ pos: [Infinity, 0, 0] }, /pos/],
+    [{ quat: [NaN, 0, 0, 1] }, /quat must be 4/], [{ quat: [0, 0, 0] }, /quat must be 4/], [{ quat: [0, 0, 0, 0] }, /all zeros/], [{ rot: [1, 2] }, /rot must be/], [{ rot: [0, NaN, 0] }, /rot must be/],
     [{ linVel: [0, NaN, 0] }, /linVel/], [{ angVel: [0, 0] }, /angVel/], [{ layer: 1.5 }, /layer/], [{ layer: NaN }, /layer/], [{ mask: 2 ** 32 }, /mask/],
-    [{ shape: 'sphere', radius: NaN }, /radius/], [{ shape: 'sphere', radius: -1 }, /radius/], [{ halfExtents: [1, 1] }, /halfExtents/], [{ size: 0 }, /size/],
-    [{ shape: 'capsule', height: NaN }, /height/], [{ shape: 'cylinder', height: NaN }, /height/i], [{ shape: 'cylinder', halfHeight: 0 }, /halfHeight/],
+    [{ shape: 'sphere', radius: NaN }, /radius/], [{ shape: 'sphere', radius: -1 }, /radius/], [{ halfExtents: [1, 1] }, /halfExtents/], [{ halfExtents: 0 }, /halfExtents/],
+    [{ shape: 'capsule', halfHeight: NaN }, /halfHeight/], [{ shape: 'cylinder', halfHeight: NaN }, /halfHeight/], [{ shape: 'cylinder', halfHeight: 0 }, /halfHeight/],
     [{ ...tri, positions: [0, 0, 0, 1, NaN, 0, 0, 0, 1] }, /positions\[4\]/], [{ ...tri, indices: [0, 1, 9] }, /indices\[2\].*below 3/], [{ ...tri, positions: [] }, /positions/], [{ ...tri, indices: [0, 1] }, /multiple of 3/],
-    [{ ...hf, heights: [0, 0, NaN, 0] }, /heights\[2\]/], [{ ...hf, heights: [0, 0, 0] }, /do not fill a grid/], [{ ...hf, heights: [0, 0, 0, 0], size: -1 }, /sizeX/], [{ ...hf, heights: [0, 0, 0, 0], originX: NaN }, /originX/],
+    [{ ...hf, heights: [0, 0, NaN, 0] }, /heights\[2\]/], [{ ...hf, heights: [0, 0, 0] }, /do not fill a grid/], [{ ...hf, heights: [0, 0, 0, 0], sizeX: -1 }, /sizeX/], [{ ...hf, heights: [0, 0, 0, 0], originX: NaN }, /originX/],
     [{ shape: 'Box' }, /unknown shape "Box" \(valid: sphere/], [{ shape: 'constructor' }, /unknown shape/], [{ type: 'fixed' }, /unknown body type "fixed"/], [{ ...tri, type: 'dynamic' }, /dynamic/],
     [{ raduis: 2, shape: 'sphere' }, /addBody\("crate"\): unknown key "raduis" \(did you mean "radius"\?\)/], [{ shape: 'sphere', halfExtents: 1 }, /unknown key "halfExtents"/], [{ shape: { type: 'box', radius: 1 } }, /unknown key "radius"/], [null, /object/],
   ];
@@ -737,11 +782,11 @@ test('sim: editing a body that is not there says so once, with the closest id', 
   }
 });
 
-// ------------------------------------------------------------------ saving, seeds
+// ------------------------------------------------------------------ saving
 
 test('sim: a snapshot of one kind never loads as another', () => {
-  const s = spatial(), r = weightless(), rec = createReplayRecorder();
-  const all = { spatial: s, rapier: r, loop: createFixedLoop(), rng: createSeededRng(1), character: createCharacterController(s), input: createInputManager(null), replay: { snapshot: rec.export, restore: rec.import } };
+  const s = spatial(), r = weightless();
+  const all = { spatial: s, rapier: r, loop: createFixedLoop(), character: createCharacterController(s), input: createInputManager(null) };
   s.addBody({ id: 'keep' });
   r.addBody({ id: 'keep' });
   for (const from in all) for (const to in all) {
@@ -805,22 +850,8 @@ test('sim: automatic ids step around ids already taken', () => {
   for (const [, make] of BOTH) { const w = make(); w.addBody({ id: 'body_0' }); assert.equal(w.addBody(), 'body_1'); }
 });
 
-test('sim: the seeded generator is the engine one, so every seed counts', () => {
-  const take = (r) => Array.from({ length: 5 }, r.next);
-  for (const seed of ['a', 'b', 'forest', 0, 1, 0.5, 0.25, -3]) assert.deepEqual(take(createSeededRng(seed)), take(createPRNG(seed)), String(seed));
-  const r = createSeededRng('forest');
-  r.next();
-  r.int(1, 6);
-  const s = JSON.parse(JSON.stringify(r.snapshot())), a = take(r), other = createSeededRng(9);
-  r.restore(s);
-  assert.deepEqual(take(r), a);
-  other.restore(s);
-  assert.deepEqual(take(other), a);
-  assert.equal(r.pick([]), undefined);
-});
-
 test('sim: standalone terrain answers the same as terrain in a world', () => {
-  const t = terrain(8, 9, 8, 1), f = createHeightfieldCollider({ heights: t.desc.heights, cols: 9, rows: 9, size: 8 }), w = spatial(), { U } = chance(1);
+  const t = terrain(8, 9, 8, 1), f = createHeightfieldCollider({ heights: t.desc.heights, cols: 9, rows: 9, sizeX: 8 }), w = spatial(), { U } = chance(1);
   w.addBody({ id: 'g', shape: 'heightfield', heightfield: f });
   for (let i = 0; i < 200; i++) {
     const o = [U(-3.9, 3.9), 5, U(-3.9, 3.9)], a = f.raycast(o, [0, -1, 0]), b = w.raycast(o, [0, -1, 0]);

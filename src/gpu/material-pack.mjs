@@ -1,6 +1,5 @@
 // A resolved material (what normalizeMaterial() returns) -> the numbers the shaders read.
-import { resolveTextureLayer } from '../core/index.mjs';
-import { TEXTURE_SLOTS } from './material-textures.mjs';
+import { resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
 
 /**
  * Write the 160 bytes of `m` at `out[o]`. `images` says where its pictures are: `{ layer, flags }`, with flags 1 pictures,

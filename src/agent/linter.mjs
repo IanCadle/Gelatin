@@ -4,7 +4,7 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  computeBounds, didYouMean, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
@@ -15,7 +15,7 @@ import { IR_SCHEMA, isIRDocument, readIR } from '../ir/document.mjs';
 import { environmentProblems, layerOf, materialProblems } from '../ir/material.mjs';
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { cameraProblems, checkContext, partProblems, sceneFromSolved, solveIR } from '../ir/scene.mjs';
-import { didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
+import { isObject, nonFinitePath, problem } from '../ir/util.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 
 const DEFAULT_BUDGETS = Object.freeze({ maxParts: 512, maxTriangles: 2_000_000, hoistThreshold: 20 });
@@ -48,7 +48,7 @@ function tagOf(tag, id, kind) {
  */
 export function lintScene(scene, opts = {}) {
   for (const k of Object.keys(opts)) {
-    if (!OPTION_KEYS.includes(k)) throw new TypeError(`Unknown lintScene option "${k}"${didYouMean(k, OPTION_KEYS)}. Options: ${OPTION_KEYS.join(', ')}`);
+    if (!OPTION_KEYS.includes(k)) throw new TypeError(`Unknown lintScene option "${k}".${didYouMean(k, OPTION_KEYS)} Options: ${OPTION_KEYS.join(', ')}`);
   }
   const lint = {
     opts,
@@ -554,10 +554,10 @@ function checkLights({ scene, objects }, lint) {
       return;
     }
     for (const k of Object.keys(light)) {
-      if (!k.startsWith('_') && !LIGHT_KEYS.includes(k)) bad('UNKNOWN', `has an unknown property "${k}"${didYouMean(k, LIGHT_KEYS)}`, `Known properties: ${LIGHT_KEYS.join(', ')}`, 'warn');
+      if (!k.startsWith('_') && !LIGHT_KEYS.includes(k)) bad('UNKNOWN', `has an unknown property "${k}".${didYouMean(k, LIGHT_KEYS)}`, `Known properties: ${LIGHT_KEYS.join(', ')}`, 'warn');
     }
     if (light.type !== undefined && !LIGHT_TYPES.includes(light.type)) {
-      bad('INVALID_LIGHT', `has the unknown type "${light.type}"${didYouMean(light.type, LIGHT_TYPES)}`, `Use one of: ${LIGHT_TYPES.join(', ')}`);
+      bad('INVALID_LIGHT', `has the unknown type "${light.type}".${didYouMean(light.type, LIGHT_TYPES)}`, `Use one of: ${LIGHT_TYPES.join(', ')}`);
     }
     for (const k of LIGHT_VECTORS) {
       if (light[k] !== undefined && !isVec3(light[k])) bad('NON_FINITE_VALUE', `needs three finite numbers in "${k}", got [${[light[k]].flat().map(String).join(', ')}]`, `Set ${k}: [x, y, z]`);

@@ -167,16 +167,16 @@ test('fallbacks: a number is the pick id of an object, never a place in a list',
 
 test('fallbacks: adding, moving, reshaping and removing an object all show', () => both(twins, ({ r, scene, colours, canvas }) => {
   const extra = { id: 'extra', mesh: geom.sphere(0.4), material: { color: BLUE }, transform: { pos: [0, 1, 0] }, pickId: 77 };
-  assert.equal(r.addObject(extra), 2);
+  assert.equal(r.addObject(extra), true);
   assert.deepEqual(colours().extra, BLUE);
   r.updateTransform('extra', { pos: [0, 100, 0] });
   if (canvas) { colours(); assert.equal(canvas.draws.find((d) => d.pid === 77).W[13], 100); } else assert.equal(colours().extra, undefined);
-  assert.equal(r.updateMesh('left', geom.sphere(0.5)), true);
+  assert.equal(r.setMesh('left', geom.sphere(0.5)), true);
   assert.equal(r.removeObject('extra'), true);
   assert.deepEqual(Object.keys(colours()), ['left', 'right']);
   assert.equal(scene.objects.length, 2);
   const { list } = warnings(() => r.updateTransform(canvas ? 'lefft' : 'leftt', { pos: [0, 0, 0] })); // each warning is printed once
-  assert.match(list.join(), /no object "lef+t+".*Did you mean "left"/);
+  assert.match(list.join(), /Unknown object "lef+t+".*Did you mean "left"/);
 }));
 
 test('fallbacks: say once what they leave out, whether it comes with the scene or later', () => both(() => createScene('studio'), ({ backend, r }) => {
@@ -282,11 +282,11 @@ test('webgl2: a picture that arrives late is shown, and one that does not arrive
 test('webgl2: live edits survive a lost context, and nothing that was deleted is drawn', async () => {
   const sc = twins(), { canvas, r, drawn } = await webgl2(sc);
   r.updateMaterial('left', { color: BLUE });
-  r.updateMesh('right', geom.sphere(0.3));
+  r.setMesh('right', geom.sphere(0.3));
   assert.ok(canvas.calls.some(([name]) => name === 'deleteVertexArray') === false, 'the old mesh is still worn by the other object');
   canvas.listeners.webglcontextlost({ preventDefault() {} });
   assert.equal(r.render(r._camera, 0), false);
-  assert.equal(r.getTelemetry().contextLost, true);
+  assert.equal(r.getTelemetry().deviceLost, true);
   canvas.draws.length = 0;
   canvas.listeners.webglcontextrestored();
   assert.deepEqual([...drawn('left').at(-1).M.slice(0, 3)], BLUE);
@@ -377,8 +377,8 @@ test('software: glass is what a click hits, at its own distance, and does not hi
   r.render(looking(), 0);
   const hit = await r.pickAt(160, 120);
   assert.equal(hit.id, 'pane');
-  assert.ok(Math.abs(hit.worldPos[2] - 0.1) < 0.01 && Math.abs(hit.worldPos[0]) < 0.02, String(hit.worldPos));
   const i = (120 * 320 + 160) * 4;
+  assert.ok(Math.abs(r.frame.depth[i / 4] - 3.9) < 0.01, `${r.frame.depth[i / 4]} m away`);
   assert.ok(r.frame.rgba[i] > r.frame.rgba[i + 1] * 1.3, 'the red wall shows through');
 });
 
