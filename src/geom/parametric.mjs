@@ -277,28 +277,6 @@ function pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, eps = 1e-12) {
 }
 
 /**
- * Triangulate a 2D simple polygon (CCW) with optional holes (CW) into triangle vertex indices
- * referencing the flat combined array `allPts = [...outer, ...hole0, ...hole1, ...]`.
- * @returns {{ vertices: Array<[number, number]>, triangles: number[] }}
- */
-export function triangulatePolygon2D(outerRaw, holesRaw = []) {
-  const outer = cleanPolygon2D(outerRaw);
-  if (outer.length < 3) return { vertices: outer, triangles: [] };
-  if (polygonArea(outer) < 0) outer.reverse();
-
-  const holes = [];
-  for (const hRaw of holesRaw) {
-    const h = cleanPolygon2D(hRaw);
-    if (h.length < 3) continue;
-    if (polygonArea(h) > 0) h.reverse(); // holes must be CW
-    holes.push(h);
-  }
-
-  const contours = [outer, ...holes];
-  return { vertices: contours.flat(), triangles: triangulateContours(contours) };
-}
-
-/**
  * Triangulate contours[0] (CCW) minus the other contours (CW) without dropping a point.
  * Returns CCW triangles that index the concatenated contour points.
  */
