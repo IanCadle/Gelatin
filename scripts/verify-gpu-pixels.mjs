@@ -834,14 +834,14 @@ const HEAVY = ['3A', '3B', '3C', '8', '12A', '12B'];
 const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
 for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
 console.log(`\n=== Gelatin 4: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
-let failed = 0, adapter;
+let failed = 0, drawnWith;
 for (const [id, what, run] of TESTS) {
   if (!only.includes(id)) continue;
   const label = `[${id} ${what}]`.padEnd(38);
   try {
     chrome = await openChrome({ cpu: CPU, width: WIDTH, height: HEIGHT });
-    const name = await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
-    if (name !== adapter) console.log(`  Drawing with: ${adapter = name}`);
+    await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
+    if (!drawnWith) console.log('  Drawing with:', drawnWith = chrome.adapters);
     const line = await run(), surprises = chrome.logs.filter((l) => !l.text.includes(FALLBACK));
     must(!surprises.length, surprises.map((l) => `${l.type}: ${l.text}`).join('\n    '));
     console.log(`  PASS ${label} ${line}`);

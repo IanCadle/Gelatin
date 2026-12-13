@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Gelatin 4 vs Three.js r180 — Fair, Reproducible Head-to-Head Benchmark
+// Gelatin 4 vs Three.js — Fair, Reproducible Head-to-Head Benchmark
 // Measures:
 //   1. Wire Download Size (esbuild browser ESM minify + Brotli q11)
 //   2. Scene Construction & GPU Packing (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)
@@ -715,7 +715,7 @@ const report = {
     node: process.version,
     platform: process.platform,
     arch: process.arch,
-    threeVersion: THREE.REVISION ? `r${THREE.REVISION}` : 'r180',
+    threeVersion: `r${THREE.REVISION}`,
     wasmLoaded: wasmState,
   },
   wireSize: wire,

@@ -293,9 +293,11 @@ const TIERS = {
 
 // Keep active state so the Node driver can snap screenshots cleanly between views!
 let activeCleanup = null;
+/** Cleaning up after a failed test. What fails here only follows from the failure that is reported. */
+async function cleanUp(...steps) { for (const step of steps) await Promise.resolve().then(step).catch(() => null); }
 function clearActive() {
   if (activeCleanup) {
-    try { activeCleanup(); } catch {}
+    activeCleanup();
     activeCleanup = null;
   }
   stage.innerHTML = '';
@@ -627,10 +629,8 @@ window.__bench = {
         views: viewsResult,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try { meshletRt?.dispose(); } catch {}
-      try { renderer.dispose(); } catch {}
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => meshletRt?.dispose(), () => renderer.dispose());
       return {
         ok: false,
         error: e?.message || String(e),
@@ -841,9 +841,8 @@ window.__bench = {
         views: viewsResult,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try { instMesh?.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); } catch {}
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => { instMesh?.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); });
       return {
         ok: false,
         error: e?.message || String(e),
@@ -1104,16 +1103,15 @@ window.__bench = {
         drawCalls,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try {
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => {
         renderPipeline?.dispose();
         terrainGeo.dispose(); terrainMat.dispose();
         rockGeo.dispose(); rockMat.dispose();
         grassGeo.dispose(); grassMat.dispose();
         rockInst?.dispose(); grassInst.dispose();
         renderer.dispose();
-      } catch {}
+      });
       return {
         ok: false,
         error: e?.message || String(e),
