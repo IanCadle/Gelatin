@@ -1,7 +1,7 @@
 # What breaks in old code
 
 For code written against commit `6fdca40`. Change the names in the first two sections, then read "Same name, other meaning": many of those give no error.
-An old setting name warns in the console and says what to write; a removed function is simply missing.
+An old setting name warns in the console and says what to write (in physics and in object transforms it throws); a removed function is simply missing.
 
 ## 1. Settings
 
@@ -47,7 +47,12 @@ An old setting name warns in the console and says what to write; a removed funct
 | `angle` of `tangent` | `theta` |
 | pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
 | **Physics** | |
-| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)` |
+| `position` / `rotation` / `velocity` | `pos` / `rot` / `linVel` |
+| `quat` with three angles | `rot`, in radians. `quat` takes four numbers |
+| `size` / `height` of a body | `halfExtents` / `halfHeight`, half of it; on a capsule, half of the straight part |
+| `enableCcd` / `isSensor` / `RAPIER` | `ccd` / `sensor` / `rapier` |
+| `data` / `side` / `size` of terrain | `heights` / `cols` / `sizeX` and `sizeZ` |
+| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)`: `alpha` comes second, then the viewer |
 
 ## 2. Functions
 
@@ -65,7 +70,8 @@ An old setting name warns in the console and says what to write; a removed funct
 | `validateIRDocument` / `materializeIRToScene` from `/agent` | `lintScene(ir)` from `/agent` / `materializeIRToScene` from `/ir` |
 | `createDeterministicRNG`, `createSeededRng` | `createPRNG(seed)`; read and write its `state` to save it |
 | `createReplayRecorder` | an array with the input of every step |
-| `createRapierAdapter` / `attachRapierPhysics(RAPIER, scene, viewer)` | `createPhysicsWorld({ rapier: RAPIER })` / the same, then `world.syncToScene(scene, 1, viewer)` |
+| `createRapierAdapter`, `createRapierPhysicsWorld`, `createPhysicsWorld(RAPIER, opts)` | `createPhysicsWorld({ rapier: RAPIER, ...opts })` |
+| `attachRapierPhysics(RAPIER, scene, viewer)` | the same, then `world.syncToScene(scene, 1, viewer)` |
 | `createBVH` | `buildTrimeshBVH` |
 | `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
