@@ -11,7 +11,7 @@ import { renderSoftware, SoftwareRenderer } from './software.mjs';
 export { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds } from './camera.mjs';
 export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
 export { renderSoftware, analyzeCoverage } from './software.mjs';
-export { WebGl2FallbackRenderer, WEBGL2_AOV_MODES } from './webgl2.mjs';
+export { WebGl2FallbackRenderer } from './webgl2.mjs';
 
 const PROFILES = {
   mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
@@ -150,6 +150,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const rendererOptions = Object.fromEntries(RENDERER_OPTIONS.map((k) => [k, opts[k] ?? profile[k]]).filter(([, v]) => v !== undefined));
   rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
   rendererOptions.onDeviceRestored = () => { dirty = true; opts.onDeviceRestored?.(); schedule(); };
+
+  rendererOptions.onNeedsFrame = () => { dirty = true; };
 
   const make = {
     async webgpu() {
@@ -519,9 +521,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
     /**
      * A picture of the current view as PNG bytes. `backend` on the result says what drew it: the software renderer steps in
-     * when the canvas cannot be drawn or read, and then `reason` says why.
+     * when the canvas cannot be drawn or read, and then `reason` says why. Waits for pictures and shaders that are on their way.
      */
     async capturePNG(o = {}) {
+      if (!disposed) await renderer.whenTexturesReady();
       if (disposed) throw new Error('[Gelatin4] capturePNG: the viewer is disposed.');
       commitResize();
       const width = Math.max(1, Math.round(o.width || size.backingW)), height = Math.max(1, Math.round(o.height || size.backingH));

@@ -6,8 +6,6 @@ import { OCEAN_WAVES } from '../gpu/shaders.mjs';
 import { resolveBounds } from './camera.mjs';
 import { describe, FallbackRenderer, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter } from './fallback.mjs';
 
-export { AOV_MODES as WEBGL2_AOV_MODES };
-
 const glf = (n) => (Number.isInteger(n) ? `${n}.` : String(n));
 
 // E holds the frame (see packFrame), M the material (see packMaterial). Formulas are those of src/gpu/pbr-include.mjs.

@@ -22,7 +22,7 @@ const KINDS = ['compute', 'render', 'shadow', 'pick'];
 const KNOWN_OPTIONS = new Set([
   'quality', 'shadowSize', 'softwareMaxDim', 'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa',
   'shadows', 'pbrTexSize', 'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'width', 'height', 'onDeviceLost',
-  'onDeviceRestored', 'picking', 'debug', 'maxDpr',
+  'onDeviceRestored', 'onNeedsFrame', 'picking', 'debug', 'maxDpr',
 ]);
 
 const warn = (text) => { warnOnce(text); return false; };
@@ -194,16 +194,16 @@ export class WebGpuCinemaRenderer {
     this._sunSlices = this._slices(this._sunShadow, 2); this._localShadowSlices = null;
     this._lightsDirty = true; this._localShadows = 0; this._rt = {}; this._prevViewProj = null;
 
-    this._pipes = new Pipelines(d, { msaa: s.msaa, swapFormat: this.swapFormat });
+    this._pipes = new Pipelines(d, { msaa: s.msaa, swapFormat: this.swapFormat, onReady: () => this.opts.onNeedsFrame?.() });
     const first = ['sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp', ...(this.opts.prewarmPipelines ?? []).filter((k) => k in this._pipes.described)];
     if (s.shadows) first.push('shO');
-    if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa)) first.push('dRes');
+    if (s.msaa > 1) first.push('dRes');
     if (s.ssao || s.ssgi) first.push('sGen', 'sBlr');
     if (s.ssr) first.push('ssr');
     if (s.taa) first.push('taa');
     const [baker] = await Promise.all([baking, this._pipes.ensure([...new Set(first)])]);
     this.pbrBaker = baker;
-    this._textures = new MaterialTextures(d, baker, { lazyBase: Array.isArray(this.opts.pbrLayers), onReady: () => { this._world.texturesDirty = true; } });
+    this._textures = new MaterialTextures(d, baker, { lazyBase: Array.isArray(this.opts.pbrLayers), onReady: () => { this._world.texturesDirty = true; this.opts.onNeedsFrame?.(); } });
     this.resize(width, height);
   }
 
@@ -211,7 +211,7 @@ export class WebGpuCinemaRenderer {
     return new GpuScene(scene, {
       device: this.device, layouts: this._pipes.layouts, baker: this.pbrBaker, textures: this._textures,
       fieldPipes: (graph, mode, label) => this._pipes.field(graph, mode, label, () => this._world?.regroup()),
-      ensurePipes: (names) => this._pipes.ensure(names),
+      startPipes: (names) => this._pipes.start(names),
     });
   }
 
@@ -283,23 +283,25 @@ export class WebGpuCinemaRenderer {
   }
   whenHdriReady() { return this._hdriReady; }
 
-  _setPost(name, on, pipe) {
+  _setPost(name, on) {
     this._settings[name] = Boolean(on);
     if (!on || !this._rt.h) return Promise.resolve();
     this._makePostTargets(); this._bind(); this._taaReset = true;
-    return this._pipes.ensure(this._settings.msaa > 1 ? [pipe, 'dRes'] : [pipe]);
+    return this._pipes.ensure([name]);
   }
-  setTAA(enabled) { return this._setPost('taa', enabled, 'taa'); }
+  /** Whether a frame uses 'taa' or 'ssr': not for a data view, and not before its shader is there. */
+  _has(name) { return this._settings[name] && this._settings.aov === 0 && this._pipes.use(name) !== null; }
+  setTAA(enabled) { return this._setPost('taa', enabled); }
   setSSR(enabled, strength) {
     if (strength !== undefined) this.setEnvironment({ ssrStrength: strength });
-    return this._setPost('ssr', enabled, 'ssr');
+    return this._setPost('ssr', enabled);
   }
 
   setLights(lights = []) {
     const list = Array.isArray(lights) ? lights : [];
     if (list.length > MAX_CLUSTER_LIGHTS) warnOnce(`The scene has ${list.length} lights; the first ${MAX_CLUSTER_LIGHTS} are used.`);
     this._settings.lights = list.slice(0, MAX_CLUSTER_LIGHTS); this._lightsDirty = true;
-    if (list.length > MAX_UNIFORM_LIGHTS) this._pipes?.ensure(['cl']).catch((e) => console.error('[Gelatin4]', e));
+    if (list.length > MAX_UNIFORM_LIGHTS) this._pipes?.start(['cl']);
   }
   /** Change light `index`, or add one at the end of the list. */
   updateLight(index, patch) {
@@ -341,10 +343,11 @@ export class WebGpuCinemaRenderer {
     return all;
   }
 
+  /** Resolves when every picture and shader the scene needs is there. */
   whenTexturesReady() {
-    if (!this._world) return Promise.resolve();
+    if (!this._world || this.deviceLost) return Promise.resolve();
     const loading = this._sync();
-    return Promise.all([loading, this._textures.ready]).then(() => { if (!this.disposed) this._sync(); });
+    return Promise.all([loading, this._textures.ready, this._pipes.idle()]).then(() => { if (!this.disposed) this._sync(); });
   }
   getLoadErrors() {
     if (this.initialized) this._sync();
@@ -589,7 +592,7 @@ export class WebGpuCinemaRenderer {
     const s = this._settings, e = s.environment, eye = cam.pos ?? cam.position ?? cam.eye ?? [0, 3, 10], target = cam.target ?? cam.lookAt ?? [0, 0, 0], camUp = cam.up ?? [0, 1, 0];
     const given = cam.fovY ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given;
     const aspect = Math.max(1, viewport?.[2] ?? this.width) / Math.max(1, viewport?.[3] ?? this.height), near = cam.near ?? 0.05, far = cam.far ?? 1500;
-    const steady = this._steadyViewProj, vp = this._viewProj, taa = s.taa && s.aov === 0 && !viewport;
+    const steady = this._steadyViewProj, vp = this._viewProj, taa = this._has('taa') && !viewport;
     this._prevViewProj?.set(steady);
     const whole = cam.viewProjReversedZ ?? cam.viewProj;
     if (whole) steady.set(whole);
@@ -610,18 +613,12 @@ export class WebGpuCinemaRenderer {
 
     // Two sun shadow maps: a sharp one near what the camera looks at, and a wide one over the scene or, when that is large, over the view.
     const { center, radius } = this._shadowSphere(), distance = Math.max(0.2, vec3.dist(eye, target));
-    let nearR, farR, focus, farCenter = center;
-    if (e.shadowRange > 0) {
-      farR = Math.max(0.08, e.shadowRange * 1.4); nearR = Math.max(0.05, e.shadowRange * 0.5);
-      focus = Math.min(distance, distance <= farR * 1.6 ? Math.max(nearR * 0.72, distance - nearR * 0.35) : nearR * 0.72);
-    } else if (radius <= 120 && vec3.dist(eye, center) + distance <= 145) {
-      farR = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4), 0.08);
-      nearR = farR > 2.5 ? Math.min(farR * 0.5, Math.max(10, distance * 0.6)) : farR * 0.45;
-      focus = Math.min(distance, Math.max(nearR * 0.72, distance - nearR * 0.35));
-    } else {
-      farR = clamp(distance * 1.85, 70, 180); nearR = clamp(distance * 0.45, 10, 38);
-      focus = Math.min(distance, nearR * 0.75); farCenter = along(Math.min(distance, farR * 0.65));
-    }
+    // `full` reaches all that casts a shadow and what the camera looks at. `most` is how far the wide map may reach before it gets
+    // too coarse for this distance. Between one and two times that, its centre moves from the scene to the view.
+    const full = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4));
+    const most = e.shadowRange > 0 ? Math.max(0.08, e.shadowRange * 1.4) : clamp(distance * 1.85, 70, 180), farR = e.shadowRange > 0 ? most : Math.min(full, most);
+    const nearR = Math.min(farR * 0.5, e.shadowRange > 0 ? e.shadowRange * 0.5 : clamp(distance * 0.6, 10, 38));
+    const focus = Math.min(distance, farR * 0.65, Math.max(nearR * 0.72, distance - nearR * 0.35)), farCenter = vec3.lerp(center, along(Math.min(distance, farR * 0.65)), clamp(full / most - 1, 0, 1));
     const [sun0, sun1] = this._sunMatrices;
     this._shadowArea = shadow > 0.001 ? { center: farCenter, radius: farR } : null;
     if (this._shadowArea) {
@@ -654,7 +651,7 @@ export class WebGpuCinemaRenderer {
     f.set(this._prevViewProj, 296);
     f.set([
       hdri ? e.hdriIntensity : 0, e.hdriRotation, hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : 0, hdri ? (e.hdriBackground ? 2 : 1) : 0,
-      s.ssr && smooth ? e.ssrStrength : 0, taa ? (this._taaReset ? 1 : 0.1) : 0, jx, jy,
+      this._has('ssr') ? e.ssrStrength : 0, taa ? (this._taaReset ? 1 : 0.1) : 0, jx, jy,
     ], 312);
     this.device.queue.writeBuffer(this._frameBuffer, 0, this._frameData);
     this._farTexel = (2 * farR) / Math.max(this._shadowSize, 256);
@@ -686,12 +683,14 @@ export class WebGpuCinemaRenderer {
     for (const it of items) {
       if (it.sk !== skinned) {
         skinned = it.sk;
-        if (skinned) { pass.setVertexBuffer(1, w.skinBuffer); pass.setVertexBuffer(2, w.colorBuffer); } else { pass.setVertexBuffer(1, w.colorBuffer); pass.setBindGroup(1, this._bg.mi); }
+        if (skinned) { pass.setVertexBuffer(1, w.skinBuffer); pass.setVertexBuffer(2, w.extraBuffer); } else { pass.setVertexBuffer(1, w.extraBuffer); pass.setBindGroup(1, this._bg.mi); }
       }
       if (skinned) pass.setBindGroup(1, it.r.skinGroup);
       if (it.uniforms) pass.setBindGroup(2, it.uniforms);
       for (const p of it.back ? [it.back, it.pipe] : [it.pipe]) {
-        if (p !== pipe) { pipe = p; pass.setPipeline(typeof p === 'string' ? this._pipes.get(p) : p); }
+        const made = this._pipes.use(p);
+        if (!made) continue;
+        if (p !== pipe) { pipe = p; pass.setPipeline(made); }
         pass.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first); calls++;
       }
     }
@@ -702,10 +701,10 @@ export class WebGpuCinemaRenderer {
     const w = this._world;
     let calls = 0;
     for (const s of w.scatter) {
-      const p = pipeOf(s);
+      const name = pipeOf(s), p = name && this._pipes.use(name);
       if (!p) continue;
-      if (!calls) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setIndexBuffer(w.indexBuffer, 'uint32'); }
-      pass.setPipeline(typeof p === 'string' ? this._pipes.get(p) : p); draw(s); calls++;
+      if (!calls) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setVertexBuffer(1, w.extraBuffer); pass.setIndexBuffer(w.indexBuffer, 'uint32'); }
+      pass.setPipeline(p); draw(s); calls++;
     }
     return calls;
   }
@@ -777,21 +776,24 @@ export class WebGpuCinemaRenderer {
       else p.dispatchWorkgroups(...(typeof c.workgroups === 'function' ? c.workgroups(own) : c.workgroups));
       p.end();
     }
-    if (s.lights.length > MAX_UNIFORM_LIGHTS) {
-      const p = enc.beginComputePass(); p.setPipeline(pipes.get('cl')); p.setBindGroup(0, bg.cl); p.dispatchWorkgroups(36, 1, 1); p.end();
+    const sortLights = s.lights.length > MAX_UNIFORM_LIGHTS && pipes.use('cl'), cull = w.scatter.length > 0 && pipes.use('cull');
+    if (sortLights) {
+      const p = enc.beginComputePass(); p.setPipeline(sortLights); p.setBindGroup(0, bg.cl); p.dispatchWorkgroups(36, 1, 1); p.end();
     }
     if (w.scatter.length) {
       for (const c of w.scatter) enc.copyBufferToBuffer(c.drawReset, 0, c.draw, 0, 20);
-      const p = enc.beginComputePass(); p.setPipeline(pipes.get('cull'));
-      for (const c of w.scatter) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
-      p.end();
+      if (cull) {
+        const p = enc.beginComputePass(); p.setPipeline(cull);
+        for (const c of w.scatter) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
+        p.end();
+      }
     }
 
     if (this._shadowArea) this._sunSlices.forEach((view, k) => { calls += this._drawShadow(enc, k, view, ctx); });
     for (let k = 0; k < this._localShadows; k++) calls += this._drawShadow(enc, 2 + k, this._localShadowSlices[k], ctx);
 
     const smooth = s.aov === 0, msaa = s.msaa > 1, seeThrough = lists.water.length + lists.glass.length + lists.blend.length > 0 || custom.some((c) => c.stage === 'transparent');
-    const ao = (s.ssao || s.ssgi) && smooth, ssr = s.ssr && smooth, taa = s.taa && smooth && !viewport;
+    const ao = (s.ssao || s.ssgi) && smooth, ssr = this._has('ssr'), taa = this._has('taa') && !viewport;
     const needsDepth = seeThrough || ao || ssr || taa || this._depthRequests > 0;
     const drawCustom = (pass, stage, depthWrite) => {
       for (const c of custom) {
@@ -928,7 +930,7 @@ export class WebGpuCinemaRenderer {
     const blocked = () => (this.disposed ? 'the renderer is disposed' : this.deviceLost ? 'the graphics card is lost' : !this.initialized ? 'the renderer is not ready' : this._frame === 0 ? 'no frame was drawn yet' : null);
     if (blocked()) return miss(blocked());
     this._sync();
-    await this._pipes.ensure([...new Set([...this._world.lists.pick.map((it) => it.pipe), ...this._world.scatter.map((s) => s.pick)])]);
+    await this._pipes.start([...new Set([...this._world.lists.pick.map((it) => it.pipe), ...this._world.scatter.map((s) => s.pick)])]);
     if (blocked()) return miss(blocked());
     this._sync();
     const d = this.device, rt = this._rt, w = this._world, buffer = this._pickBuffer;

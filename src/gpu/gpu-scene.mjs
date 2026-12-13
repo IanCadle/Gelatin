@@ -65,11 +65,16 @@ function packMorph(weights, mesh, f32, u32, at) {
   return on.length;
 }
 
-function byteColors(mesh, vc) {
-  const c = mesh.colors, out = new Uint8Array(vc * 4).fill(255);
-  if (!c?.length) return out;
-  const n = c.length >= vc * 4 ? 4 : 3;
-  for (let v = 0; v < vc; v++) for (let k = 0; k < n; k++) out[v * 4 + k] = clamp(Math.round((c[v * n + k] ?? 1) * 255), 0, 255);
+/** Colour and second UV set of every vertex. A mesh without a second set uses its first. */
+const EXTRA_BYTES = 12;
+function packExtras(mesh, vc) {
+  const out = new Float32Array(vc * 3), bytes = new Uint8Array(out.buffer), c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, n = c?.length >= vc * 4 ? 4 : 3;
+  for (let v = 0; v < vc; v++) {
+    const o = v * EXTRA_BYTES;
+    bytes[o] = bytes[o + 1] = bytes[o + 2] = bytes[o + 3] = 255;
+    if (c?.length) for (let k = 0; k < n; k++) bytes[o + k] = clamp(Math.round((c[v * n + k] ?? 1) * 255), 0, 255);
+    if (uv) { out[v * 3 + 1] = uv[v * 2]; out[v * 3 + 2] = uv[v * 2 + 1]; }
+  }
   return out;
 }
 
@@ -80,12 +85,12 @@ const jointsOf = (skin) => (ArrayBuffer.isView(skin) ? skin : skin.jointMatrices
 
 export class GpuScene {
   /**
-   * `fieldPipes(fieldGraph, mode, label)` compiles a defineMaterial() shader and returns its pipelines or null;
-   * `ensurePipes(names)` starts building the pipelines a new draw needs.
+   * `fieldPipes(fieldGraph, mode, label)` describes the pipelines of a defineMaterial() shader, or returns null when it is broken;
+   * `startPipes(names)` starts building the pipelines a new draw needs.
    */
-  constructor(scene, { device, layouts, baker, textures, fieldPipes, ensurePipes }) {
+  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes }) {
     this.scene = scene; this.device = device; this.layouts = layouts; this.baker = baker;
-    this.textures = textures; this.fieldPipes = fieldPipes; this.ensurePipes = ensurePipes;
+    this.textures = textures; this.fieldPipes = fieldPipes; this.startPipes = startPipes;
     const { VERTEX, INDEX, STORAGE, UNIFORM, COPY_DST, COPY_SRC } = GPUBufferUsage;
     this.vertexUsage = VERTEX | COPY_DST | COPY_SRC; this.indexUsage = INDEX | COPY_DST | COPY_SRC; this.storageUsage = STORAGE | COPY_DST | COPY_SRC;
     const list = (scene.objects ??= []), scatter = scene.scatterLayers ?? [];
@@ -97,11 +102,11 @@ export class GpuScene {
     this.indices = new RangeAllocator(Math.max(16384, Math.ceil(n * 1.5) + 4096));
     this.morphs = new RangeAllocator(0);
     this.vertexBuffer = this.makeBuffer(this.verts.size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-    this.colorBuffer = this.makeBuffer(this.verts.size * 4, this.vertexUsage);
+    this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, this.vertexUsage);
     this.indexBuffer = this.makeBuffer(this.indices.size * 4, this.indexUsage);
     this.skinBuffer = this.morphBuffer = null;
     // Thousands of small uploads are slow: while loading, geometry is gathered here and sent once.
-    this.staging = new Map([[this.vertexBuffer, Math.ceil(v) * VERTEX_STRIDE_BYTES], [this.colorBuffer, Math.ceil(v) * 4], [this.indexBuffer, Math.ceil(n) * 4]].map(([b, size]) => [b, new Uint8Array(size)]));
+    this.staging = new Map([[this.vertexBuffer, Math.ceil(v) * VERTEX_STRIDE_BYTES], [this.extraBuffer, Math.ceil(v) * EXTRA_BYTES], [this.indexBuffer, Math.ceil(n) * 4]].map(([b, size]) => [b, new Uint8Array(size)]));
 
     const room = Math.max(8, (scene.materials?.length ?? 0) * 2);
     this.bySource = new Map(); this.materialIds = new Index(); this.materialNames = new Index(); this.declared = [];
@@ -174,7 +179,7 @@ export class GpuScene {
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-      this.colorBuffer = this.grown(this.colorBuffer, size * 4, this.vertexUsage);
+      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage);
       if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage);
     });
     e.firstIndex = this.reserve(this.indices, ic, (size) => { this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage); });
@@ -187,7 +192,7 @@ export class GpuScene {
       if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; } else data[d + 9] = data[d + 11] = 1;
     }
     this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, data);
-    this.put(this.colorBuffer, e.baseVertex * 4, byteColors(m, vc));
+    this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(m, vc));
     this.put(this.indexBuffer, e.firstIndex * 4, ix instanceof Uint32Array ? ix.subarray(0, ic) : Uint32Array.from({ length: ic }, (_, i) => (ix ? ix[i] : i)));
     const b = computeBounds(pos);
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
@@ -667,7 +672,7 @@ export class GpuScene {
       if (kind === 'blend') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? 'C' : `O${cw}`}`;
       const own = m.look.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own[variant + cw]; g.uniforms = m.uniformGroup; key = `${own.id}${variant}${cw}${g.uniforms ? m.slot : ''}`; }
+      if (own) { g.pipe = own.name(variant + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
     }
     if (!g.single) {
       key = `${mesh.id} ${key} ${g.shadow} ${g.pick}`;
@@ -681,7 +686,7 @@ export class GpuScene {
   }
 
   /** Start building these pipelines, given by name. */
-  need(...pipes) { const names = pipes.filter((p) => typeof p === 'string'); if (names.length) this.waits.add(this.ensurePipes(names)); }
+  need(...pipes) { this.waits.add(this.startPipes(pipes.filter(Boolean))); }
 
   ownPipes(m, mode) {
     const own = this.fieldPipes(m.look.fieldGraph, mode, m.label);
@@ -693,7 +698,7 @@ export class GpuScene {
     const m = s.material.look, { kind, cut } = classify(s.layer ?? m.layer, m);
     if (kind !== 'opaque' && kind !== 'cutout') warn(`Scatter layer "${s.id}" cannot be drawn as "${kind === 'blend' ? 'wboit' : kind}"; it is drawn opaque.`);
     const own = m.fieldGraph?.wgsl ? this.ownPipes(s.material, 'scatter') : null;
-    s.pipe = own ? own[cut ? 'cutout' : 'opaque'] : cut ? 'pScC' : 'pScO'; s.uniformGroup = own ? s.material.uniformGroup : null;
+    s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : cut ? 'pScC' : 'pScO'; s.uniformGroup = own ? s.material.uniformGroup : null;
     s.shadow = s.castShadow ? (cut ? 'shScC' : 'shScO') : null; s.pick = cut ? 'pkScC' : 'pkScO';
     this.need('cull', s.pipe, s.shadow);
   }
@@ -773,7 +778,7 @@ export class GpuScene {
   get instanceCount() { return this.scatter.reduce((a, s) => a + s.count, this.records.size); }
 
   buffers() {
-    return [this.vertexBuffer, this.colorBuffer, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
+    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
       ...this.scatter.flatMap(scatterBuffers)].filter(Boolean);
   }
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }

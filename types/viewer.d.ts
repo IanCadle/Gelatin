@@ -18,7 +18,6 @@ export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
 
 export declare const AOV_HOTKEY_MODES: readonly AOVModeName[];
-export declare const WEBGL2_AOV_MODES: Readonly<Record<AOVModeName, number>>;
 
 export interface CameraState {
   eye: Vec3;

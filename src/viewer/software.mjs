@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/software: draws a scene on the processor, for Node, tests, agents and browsers without a GPU.
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
-import { AOV_MODES, clamp, linearToSrgb, MATERIAL_KEYS, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
+import { AOV_MODES, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { OCEAN_WAVES } from '../gpu/shaders.mjs';
 import { OrbitCameraController } from './camera.mjs';
 import { aovName, asScene, FallbackRenderer, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
@@ -428,10 +428,3 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.frame = this._context = this._small = null;
   }
 }
-
-// viewer/index.mjs still imports these from here; they belong to core.
-export {
-  ENVIRONMENT_KEYS as KNOWN_ENV_KEYS, ENVIRONMENT_PRESETS, encodePNG, normalizeEnvironment, normalizeMaterial,
-  resolveTextureLayer as resolveProceduralFallback,
-} from '../core/index.mjs';
-export const KNOWN_MATERIAL_KEYS = /* @__PURE__ */ new Set([...MATERIAL_KEYS, 'kind', 'height', 'hash', 'isDynamic', 'estimatedCost']);

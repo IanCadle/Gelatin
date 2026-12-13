@@ -360,3 +360,100 @@ test('meshlets load textures of their own with the loader of the scene, and surv
   rt.dispose(); r.dispose();
   assert.deepEqual(memory(devices.at(-1)), { buffers: 0, textures: 0, bytes: 0 });
 });
+
+// --- shaders that are still being compiled, and what they read ---
+
+test('a new kind of material is compiled once, in the background, and left out until it is there', async () => {
+  const r = await open({ objects: [{ id: 'a', mesh: BOX, material: { id: 'red', color: '#c00' } }] }), d = devices.at(-1);
+  const made = [], now = [], asked = d.createRenderPipelineAsync, sync = d.createRenderPipeline;
+  d.createRenderPipelineAsync = (x) => { made.push(x); return asked(x); };
+  d.createRenderPipeline = (x) => { now.push(x); return sync(x); };
+  let wanted = 0;
+  r.opts.onNeedsFrame = () => { wanted++; };
+  assert.equal(r.addObject({ id: 'leaf', mesh: BALL, material: { id: 'leaf', alphaCutoff: 0.5 } }), true);
+  assert.equal(r.addObject({ id: 'own', mesh: BALL, material: { ...glow(), id: 'own' } }), true);
+  const seen = () => { log.calls.length = 0; frame(r); return Object.keys(drawnObjects(log.calls.filter((c) => c.pass.colorAttachments.length))).map(Number); };
+  const ids = ['a', 'leaf', 'own'].map(stablePickId);
+  assert.deepEqual(seen(), [ids[0]]);
+  assert.deepEqual(seen(), [ids[0]], 'a second frame does not start them again');
+  await r.whenTexturesReady();
+  assert.deepEqual(seen().sort(), [...ids].sort());
+  assert.ok(wanted > 0, 'the owner is told to draw again');
+  assert.equal(now.length, 0, 'nothing is compiled in the middle of a frame');
+  assert.equal(new Set(made.map((x) => JSON.stringify([x.vertex.module.code, x.vertex.entryPoint, x.fragment?.entryPoint, x.primitive, x.depthStencil]))).size, made.length);
+  assert.ok(made.length <= 5, `${made.length} pipelines for two materials`);
+  r.dispose();
+});
+
+test('a shader that does not compile is reported once, and the rest is drawn', async () => {
+  const r = await open({ objects: [{ id: 'a', mesh: BOX, material: { id: 'red', color: '#c00' } }] }), d = devices.at(-1), asked = d.createRenderPipelineAsync;
+  const errors = [], error = console.error;
+  console.error = (...a) => { errors.push(a.join(' ')); };
+  try {
+    d.createRenderPipelineAsync = async (x) => { if (x.vertex.entryPoint === 'vs_glass') throw new Error('no room'); return asked(x); };
+    r.addObject({ id: 'pane', mesh: BALL, material: { id: 'pane', transmission: 1 } });
+    for (let i = 0; i < 4; i++) { frame(r); await r.whenTexturesReady(); }
+    assert.equal(errors.filter((e) => /The shader "g[FB]" does not compile, so what it draws is left out: no room/.test(e)).length, 2);
+    log.calls.length = 0; frame(r);
+    assert.deepEqual(Object.keys(drawnObjects(log.calls)).map(Number), [stablePickId('a')]);
+  } finally { console.error = error; }
+  r.dispose();
+});
+
+test('the reach of the sun shadows changes smoothly with the size of the scene and the distance', async () => {
+  const at = (x) => ({ id: 'far', mesh: BOX, transform: { pos: [x, 0, 0] } });
+  const r = await open({ objects: [{ id: 'a', mesh: BOX }, at(0)] });
+  const look = (x, distance) => {
+    r.updateTransform('far', { pos: [x, 0, 0] });
+    r.render({ eye: [0, 0, distance], target: [0, 0, 0] }, 0, { force: true });
+    assert.equal(r.isInShadowRange([0, 0, 0]), true, `what the camera looks at has a shadow (scene ${x}, distance ${distance})`);
+    const { center, radius } = r._shadowArea;
+    return [...center, radius];
+  };
+  const smooth = (name, values, f) => { let last = null; for (const v of values) { const now = f(v); if (last) assert.ok(Math.hypot(...now.map((n, k) => n - last[k])) < 3, `${name} ${v}: ${last.map(Math.round)} -> ${now.map(Math.round)}`); last = now; } };
+  const steps = (from, to, by) => Array.from({ length: (to - from) / by + 1 }, (_, i) => from + i * by);
+  for (const distance of [4, 30, 100]) smooth(`scene, seen from ${distance},`, steps(0, 500, 1), (x) => look(x, distance));
+  for (const x of [0, 100, 220, 400]) smooth(`distance, scene ${x},`, steps(1, 110, 0.2), (distance) => look(x, distance));
+  r.setEnvironment({ shadowRange: 20 });
+  look(400, 10);
+  r.dispose();
+});
+
+test('pictures can use the second UV set, and scatter has vertex colours', async () => {
+  const n = BOX.positions.length / 3, uvs1 = Float32Array.from({ length: n * 2 }, (_, i) => i + 0.5), mesh = { ...BOX, uvs1, colors: new Float32Array(n * 3).fill(0.2) };
+  const r = await open({
+    materials: [{ id: 'm', baseColorTexture: picture(9), occlusionTexture: { ...picture(8), texCoord: 1 }, emissiveTexture: { ...picture(7), texCoord: 1 } }],
+    objects: [{ id: 'a', mesh, material: 'm' }, { id: 'b', mesh: BALL, material: 'm' }],
+    scatterLayers: [{ id: 'grass', mesh, material: 'm', count: 1, records: packCompactScatter([{ pos: [0, 0, 0] }]), maxDistance: 12 }],
+  });
+  log.calls.length = 0; frame(r);
+  const main = log.calls.filter((c) => c.pipeline.d.fragment?.entryPoint === 'fs_pbr');
+  assert.equal(main.length, 3);
+  const extras = (c, v) => { const { buffer, offset } = c.vertexBuffers[1], at = offset + (v + (c.args[3] ?? 0)) * 12; return new DataView(buffer.mem.buffer, at, 12); };
+  const a = main.find((c) => c.kind === 'drawIndexed' && extras(c, 0).getUint8(0) === 51);
+  assert.deepEqual([extras(a, 3).getFloat32(4, true), extras(a, 3).getFloat32(8, true)], [6.5, 7.5]);
+  const b = main.find((c) => c.kind === 'drawIndexed' && c !== a);
+  assert.deepEqual([extras(b, 5).getFloat32(4, true), extras(b, 5).getUint8(0)], [Math.fround(BALL.uvs[10]), 255], 'a mesh without a second set uses its first');
+  const ext = main[0].groups[0].entries.find((e) => e.binding === 17).resource.buffer;
+  assert.equal(new Float32Array(ext.mem.buffer)[7], 8 | 16);
+
+  const grass = main.find((c) => c.kind === 'drawIndexedIndirect');
+  assert.equal(extras({ ...grass, args: [] }, 0).getUint8(0), 51);
+  const shadow = log.calls.find((c) => c.pipeline.d.vertex.entryPoint === 'vs_shadow_scatter'), cull = shadow.groups[1].entries[1].resource.buffer;
+  assert.equal(new Float32Array(cull.mem.buffer)[31], 12, 'the shadow pass knows how far away the layer ends');
+  assert.match(shadow.pipeline.d.vertex.module.code, /u_cull\.cam\.w>0\.0&&distance\(/);
+  r.dispose();
+});
+
+test('meshlets say which settings of a material they cannot follow', async () => {
+  const r = await open({ materials: [{ id: 'm', baseColorTexture: { ...picture(9), texCoord: 1 } }], objects: [{ id: 'a', mesh: BOX, material: 'm' }] });
+  const asset = buildMeshletHierarchy(geom.sphere(1, 24, 16)), instances = [{ id: 'x', asset: 0, pos: [0, 0, 0] }];
+  const scenes = attachMeshletRuntime(r, asset, { id: 'of-scene', instances }), own = attachMeshletRuntime(r, asset, { id: 'of-own', instances, materials: [{ id: 'turned', uvRotation: 1 }] });
+  warned(/"of-scene": material "m" reads the second UV set/);
+  warned(/"of-own": material "turned" moves, turns or clamps/);
+  log.calls.length = 0; frame(r);
+  const code = log.calls.find((c) => c.pipeline.d.fragment?.entryPoint === 'fs_meshlet').pipeline.d.fragment.module.code;
+  assert.match(code, /return matUv\(uv,us,mid/, 'a scene material is turned and wrapped as on other objects');
+  scenes.dispose(); own.dispose();
+  r.dispose();
+});

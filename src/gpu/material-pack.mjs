@@ -1,5 +1,6 @@
 // A resolved material (what normalizeMaterial() returns) -> the numbers the shaders read.
 import { resolveTextureLayer } from '../core/index.mjs';
+import { TEXTURE_SLOTS } from './material-textures.mjs';
 
 /**
  * Write the 160 bytes of `m` at `out[o]`. `images` says where its pictures are: `{ layer, flags }`, with flags 1 pictures,
@@ -28,7 +29,6 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
   out[o + 23] = Math.max(-0.95, Math.min(0.95, m.anisotropy));
   out[o + 24] = m.anisoMode;
   out[o + 25] = m.anisoAngle;
-  out[o + 26] = out[o + 27] = 0;
   out[o + 28] = m.transmission;
   out[o + 29] = Math.max(0.001, m.thickness);
   out[o + 30] = Math.min(0.18, m.dispersion);
@@ -42,11 +42,11 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
   return out;
 }
 
-/** Write the texture transform and wrap modes of `m`: 32 bytes at `out[o]`. */
+/** Write the texture transform of `m`, its wrap modes and which pictures read `mesh.uvs1`: 32 bytes at `out[o]`. */
 export function packMaterialExt(m, out, o = 0) {
   out.set(m.uvOffset, o);
   out.set(m.uvScale, o + 2);
   out[o + 4] = Math.cos(m.uvRotation); out[o + 5] = Math.sin(m.uvRotation);
-  out[o + 6] = m.wrapS | (m.wrapT << 2); out[o + 7] = 0;
+  out[o + 6] = m.wrapS | (m.wrapT << 2); out[o + 7] = TEXTURE_SLOTS.reduce((bits, k, i) => bits | (Number(m[k]?.texCoord === 1) << i), 0);
   return out;
 }

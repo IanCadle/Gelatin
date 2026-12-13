@@ -16,9 +16,9 @@ const VB_STD = Object.freeze({
     { shaderLocation: 3, offset: 32, format: 'float32x4' },
   ],
 });
-const VB_COL = Object.freeze({
-  arrayStride: 4, stepMode: 'vertex',
-  attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }],
+const colorUv = (shaderLocation) => Object.freeze({
+  arrayStride: 12, stepMode: 'vertex',
+  attributes: [{ shaderLocation, offset: 0, format: 'unorm8x4' }, { shaderLocation: shaderLocation + 1, offset: 4, format: 'float32x2' }],
 });
 const VB_SKIN = Object.freeze({
   arrayStride: 24, stepMode: 'vertex',
@@ -26,10 +26,6 @@ const VB_SKIN = Object.freeze({
     { shaderLocation: 4, offset: 0, format: 'uint16x4' },
     { shaderLocation: 5, offset: 8, format: 'float32x4' },
   ],
-});
-const VB_COL_SK = Object.freeze({
-  arrayStride: 4, stepMode: 'vertex',
-  attributes: [{ shaderLocation: 6, offset: 0, format: 'unorm8x4' }],
 });
 
 export const BLEND = {
@@ -73,7 +69,7 @@ function createLayouts(device) {
 /** Name -> a function that describes the pipeline. CW: mirrored objects. S: skinned. Sc: scatter. C: cutout. Tr: see-through. DS: both sides. */
 function describePipelines(device, layouts, msaa, swapFormat) {
   const d = device, samples = { count: msaa };
-  const vb1 = [VB_STD], vbC = [VB_STD, VB_COL], vbS = [VB_STD, VB_SKIN], vbSC = [VB_STD, VB_SKIN, VB_COL_SK];
+  const vb1 = [VB_STD], vbC = [VB_STD, colorUv(4)], vbSC = [VB_STD, VB_SKIN, colorUv(6)];
   const mods = new Map(), mod = (code) => { let m = mods.get(code); if (!m) { m = d.createShaderModule({ code }); mods.set(code, m); } return m; };
   const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts;
   const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plShSc = pl(b.sh, b.ss);
@@ -98,14 +94,14 @@ function describePipelines(device, layouts, msaa, swapFormat) {
   const cp = (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } });
 
   return {
-    shO: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vb1, c: 'back', ds: dsSh }),
-    shOCW: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vb1, c: 'back', ff: 'cw', ds: dsSh }),
-    shC: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
-    shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ds: dsSh }),
-    shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ff: 'cw', ds: dsSh }),
-    shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbS, t: [], ds: dsSh }),
-    shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vb1, c: 'back', ds: dsSh }),
-    shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
+    shO: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ds: dsSh }),
+    shOCW: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsSh }),
+    shC: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
+    shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ds: dsSh }),
+    shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ff: 'cw', ds: dsSh }),
+    shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbSC, t: [], ds: dsSh }),
+    shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, c: 'back', ds: dsSh }),
+    shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
     sky: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky', { ds: dsEq, m: 1 }),
     pO: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
     pOCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
@@ -123,8 +119,8 @@ function describePipelines(device, layouts, msaa, swapFormat) {
     pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
     pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 1 }),
     pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
-    pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, c: 'back', ds: dsM, m: 1 }),
-    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, ds: dsM, m: 1 }),
+    pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
+    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
     pLine: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-list', ds: dsM, m: 1 }),
     pLineStrip: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-strip', ds: dsM, m: 1 }),
     pPoint: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'point-list', ds: dsM, m: 1 }),
@@ -154,8 +150,8 @@ function describePipelines(device, layouts, msaa, swapFormat) {
     pkS: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', t: pkT, ds: dsM }),
     pkSCW: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
     pkSC: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick_cutout', { vb: vbSC, t: pkT, ds: dsM }),
-    pkScO: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vb1, c: 'back', t: pkT, ds: dsM }),
-    pkScC: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vb1, t: pkT, ds: dsM }),
+    pkScO: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
+    pkScC: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
   };
 }
 
@@ -176,33 +172,50 @@ fn g4_default_uniforms()->G4FieldUniforms{return G4FieldUniforms(${fields.map((f
 }
 
 export class Pipelines {
-  constructor(device, { msaa, swapFormat }) {
-    this.device = device; this.msaa = msaa; this.swapFormat = swapFormat;
+  /** `onReady` runs when a pipeline that a frame can use has been compiled. */
+  constructor(device, { msaa, swapFormat, onReady = () => {} }) {
+    this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat;
     this.layouts = createLayouts(device); this.described = describePipelines(device, this.layouts, msaa, swapFormat);
-    this.ready = new Map(); this.building = new Map(); this.composites = new Map(); this.fields = new Map();
+    this.ready = new Map(); this.building = new Map(); this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
-  /** Compile these in the background. */
+  /** Compile these in the background. Rejects when one fails, after saying so. */
   ensure(names) {
     return Promise.all(names.filter((k) => !this.ready.has(k)).map((k) => {
       let p = this.building.get(k);
       if (!p) {
         const { _c: compute, ...desc } = this.described[k]();
-        p = (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc)).then((made) => { this.ready.set(k, made); }).finally(() => this.building.delete(k));
+        p = (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc)).then((made) => {
+          this.ready.set(k, made); this.building.delete(k); this.onReady();
+        }, async (e) => {
+          // It stays in `building`, so it is not tried again in every frame.
+          const own = this.ownerOf.get(k);
+          if (own) { await own.ready; own.fail(e.message); } else console.error(`[Gelatin4] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
+          throw e;
+        });
         this.building.set(k, p);
       }
       return p;
     })).then(() => undefined);
   }
 
-  /** The pipeline called `k`, compiled on the spot when it is not there yet. */
+  /** The same for what can be left out of a frame: never rejects. */
+  start(names) { return Promise.all(names.map((k) => this.ensure([k]).catch(() => { /* ensure() has said so */ }))).then(() => undefined); }
+
+  /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
+  use(k) {
+    const p = this.ready.get(k);
+    if (!p && !this.building.has(k)) this.start([k]);
+    return p ?? null;
+  }
+
+  /** Resolves when nothing is being compiled any more. */
+  async idle() { while (this.building.size) { const now = [...this.building.values()]; await Promise.allSettled(now); if (now.length === this.building.size) return; } }
+
+  /** The pipeline called `k` for a step that no frame can do without. Compiled on the spot when it is not there yet. */
   get(k) {
     let p = this.ready.get(k);
-    if (!p) {
-      const { _c: compute, ...desc } = this.described[k]();
-      p = compute ? this.device.createComputePipeline(desc) : this.device.createRenderPipeline(desc);
-      this.ready.set(k, p);
-    }
+    if (!p) { p = this.device.createRenderPipeline(this.described[k]()); this.ready.set(k, p); }
     return p;
   }
 
@@ -219,38 +232,37 @@ export class Pipelines {
   }
 
   /**
-   * The pipelines of a defineMaterial() shader for 'mesh', 'skinned' or 'scatter', or null when it is broken.
-   * A shader is checked in the background; `onBroken` runs when that fails, and from then on the answer is null.
+   * A defineMaterial() shader for 'mesh', 'skinned' or 'scatter': `name(variant)` is what its pipelines are called. Null when it is
+   * broken. It is checked in the background; `onBroken` runs when that fails, and from then on the answer is null.
    */
   // ponytail: kept for as long as the renderer lives; drop unused ones if a page ever makes thousands of different shaders.
   field(graph, mode, label, onBroken) {
-    const key = `${mode}:${graph.hash ?? graph.wgsl}`, known = this.fields.get(key);
+    const id = `${mode}:${graph.hash ?? graph.wgsl}`, known = this.fields.get(id);
     if (known) return known.broken ? null : known;
-    const made = { id: key, broken: false, ready: null }, d = this.device;
-    const fail = (why) => { made.broken = true; console.error(`[Gelatin4] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); };
-    this.fields.set(key, made);
+    const made = {
+      broken: false, ready: null, name: (variant) => `${id} ${variant}`,
+      fail(why) { if (made.broken) return; made.broken = true; console.error(`[Gelatin4] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); onBroken(); },
+    };
+    this.fields.set(id, made);
+    const d = this.device, l = this.layouts, fields = extractFieldUniforms(graph);
     d.pushErrorScope?.('validation');
-    let module;
-    try {
-      const fields = extractFieldUniforms(graph), l = this.layouts;
-      module = d.createShaderModule({ code: buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, { ast: graph.ast }) });
-      const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
-      const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]]();
-      const build = (entryPoint, target, depthWriteEnabled, cullMode, frontFace) => d.createRenderPipeline({
-        ...like, layout, vertex: { ...like.vertex, module }, fragment: { module, entryPoint, targets: [target] },
-        primitive: { topology: 'triangle-list', cullMode, frontFace }, depthStencil: { ...like.depthStencil, depthWriteEnabled },
-      });
-      const hdr = { format: 'rgba16float' }, see = { ...hdr, blend: BLEND.alpha };
-      for (const [suffix, face] of [['', 'ccw'], ['CW', 'cw']]) {
-        made[`opaque${suffix}`] = build('fs_pbr', hdr, true, 'back', face);
-        made[`cutout${suffix}`] = build('fs_pbr', hdr, true, 'none', face);
-        made[`blend${suffix}`] = build('fs_pbr_blend', see, false, 'back', face);
-        made[`blendDS${suffix}`] = build('fs_pbr_blend', see, false, 'none', face);
-      }
-    } catch (e) {
-      fail(e.message);
+    const module = d.createShaderModule({ code: buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, { ast: graph.ast }) });
+    made.ready = shaderProblem(d, module).then((why) => { if (why) made.fail(why); });
+    const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
+    const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]], hdr = { format: 'rgba16float' }, see = { ...hdr, blend: BLEND.alpha };
+    for (const [variant, entryPoint, target, depthWriteEnabled, cullMode] of [
+      ['opaque', 'fs_pbr', hdr, true, 'back'], ['cutout', 'fs_pbr', hdr, true, 'none'], ['blend', 'fs_pbr_blend', see, false, 'back'], ['blendDS', 'fs_pbr_blend', see, false, 'none'],
+    ]) for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {
+      const k = made.name(variant + suffix);
+      this.ownerOf.set(k, made);
+      this.described[k] = () => {
+        const base = like();
+        return {
+          ...base, layout, vertex: { ...base.vertex, module }, fragment: { module, entryPoint, targets: [target] },
+          primitive: { topology: 'triangle-list', cullMode, frontFace }, depthStencil: { ...base.depthStencil, depthWriteEnabled },
+        };
+      };
     }
-    made.ready = shaderProblem(d, module).then((why) => { if (why && !made.broken) { fail(why); onBroken(); } });
-    return made.broken ? null : made;
+    return made;
   }
 }
