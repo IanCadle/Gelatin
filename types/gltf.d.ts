@@ -118,6 +118,7 @@ export interface GltfImage {
   name: string;
   mimeType: string;
   bytes: Uint8Array | null;
+  /** Where the picture is, when `bytes` is null. */
   uri: string | null;
   width?: number;
   height?: number;
@@ -131,6 +132,7 @@ export interface GltfTexture {
   name: string;
   mimeType: string;
   bytes: Uint8Array | null;
+  /** Where the picture is, when `bytes` is null. */
   uri: string | null;
   imageIndex: number | null;
   sampler: Record<string, unknown> | null;

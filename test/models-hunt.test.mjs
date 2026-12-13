@@ -1,10 +1,11 @@
 // Faults found by comparing import, export and playback with three.js, and by feeding the loader broken files.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAnimationClip, createAnimationMixer, createSkeleton } from '../src/anim/index.mjs';
-import { createScene, mat4, packCompactScatter } from '../src/core/index.mjs';
+import { applyTwoBoneIK, createAnimationClip, createAnimationMixer, createSkeleton } from '../src/anim/index.mjs';
+import { createScene, mat4, packCompactScatter, transformBounds } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
-import { exportGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
+import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
+import { resolveExternalTexSource } from '../src/gpu/pbr-baker.mjs';
 import { TRIANGLE, UP, channel, glbBuilder, near, warningsOf } from './helpers/glb.mjs';
 
 const box = geom.bevelBox(1, 1, 1, 0);
@@ -178,4 +179,38 @@ test('a scene can be animated by the ids of its objects', () => {
   mixer.play('open');
   mixer.update(0.5);
   near(at(door.matrix), [1, 0, 0]);
+});
+
+test('a picture beside a .gltf file is loaded once, from where the file is', async (t) => {
+  const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+  const model = JSON.stringify({ asset: { version: '2.0' }, images: [{ uri: 'skin.png' }], textures: [{ source: 0 }], materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }] });
+  const asked = [], real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = async (url) => { asked.push(String(url)); return new Response(String(url).endsWith('.png') ? png : model, { headers: { 'content-type': String(url).endsWith('.png') ? 'image/png' : 'model/gltf+json' } }); };
+  const asset = await loadGLB('https://models.test/car/car.gltf');
+  assert.deepEqual(asked, ['https://models.test/car/car.gltf', 'https://models.test/car/skin.png']);
+  const source = resolveExternalTexSource(asset.scene.materials[0].baseColorTexture, asset.scene);
+  assert.deepEqual([source.bytes.length, source.url], [png.length, null]);
+});
+
+test('the matrix and mesh of a skinned object give its real place and size, whatever node holds it', () => {
+  const b = glbBuilder(), holder = 0.01;
+  const joints = b.accessor(new Uint16Array(12), 'VEC4'), weights = b.floats([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], 'VEC4');
+  // As from Mixamo: the mesh is in metres, its node and its bones stand under a scale that the bind matrix takes out again
+  const bind = b.accessor(mat4.fromTRS([0, 0, 0], [0, 0, 0], 1 / holder), 'MAT4');
+  const { objects: [object] } = parseGLB(b.finish({
+    nodes: [{ scale: [holder, holder, holder], children: [1, 2] }, { mesh: 0, skin: 0 }, { translation: [500, 0, 0] }], skins: [{ joints: [2], inverseBindMatrices: bind }],
+    scenes: [{ nodes: [0] }], scene: 0,
+    meshes: [{ primitives: [{ attributes: { POSITION: b.floats(TRIANGLE), NORMAL: b.floats(UP), JOINTS_0: joints, WEIGHTS_0: weights } }] }],
+  }));
+  const box = transformBounds(object.mesh.bounds, object.matrix);
+  near([...box.min, ...box.max], [5, 0, 0, 6, 1, 0]);
+});
+
+test('inverse kinematics refuses a target that is no place and joints that are no chain', () => {
+  const leg = () => createSkeleton([{ name: 'hip', parent: -1, pos: [0, 1, 0] }, { name: 'knee', parent: 'hip', pos: [0, -0.4, 0] }, { name: 'foot', parent: 'knee', pos: [0, -0.4, 0] }]);
+  for (const bad of [undefined, [NaN, 0, 0], [1, 2], { x: 1, y: 0, z: 0 }]) assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', bad), /targetPos must be \[x, y, z\]/);
+  assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', [0.2, 0.4, 0], [0, NaN, 0]), /polePos must be/);
+  assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'foot', 'knee', [0.2, 0.4, 0]), /must hang below/);
+  assert.equal(applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', [0.2, 0.4, 0]).reached, true);
 });

@@ -1263,6 +1263,11 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
   if (a < 0 || b < 0 || c < 0) {
     throw new Error(`applyTwoBoneIK: unresolved joint(s) (${rootJoint}, ${midJoint}, ${endJoint})`);
   }
+  const below = (j, top) => { do j = skeleton.parents[j]; while (j >= 0 && j !== top); return j === top; };
+  if (!below(b, a) || !below(c, b)) throw new Error(`applyTwoBoneIK: each joint must hang below the one before it, such as hip, knee, foot; got ${rootJoint}, ${midJoint}, ${endJoint}`);
+  for (const [name, p] of [['targetPos', targetPos], ['polePos', polePos ?? [0, 0, 0]]]) {
+    if (p?.length !== 3 || !Array.prototype.every.call(p, Number.isFinite)) throw new TypeError(`applyTwoBoneIK: ${name} must be [x, y, z] with finite numbers, got ${p}`);
+  }
 
   skeleton.update();
   const rootPos = skeleton.getJointWorldPosition(a);

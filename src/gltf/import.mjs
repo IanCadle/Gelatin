@@ -470,7 +470,8 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       name: img.name ?? `image_${i}`,
       mimeType,
       bytes,
-      uri,
+      // Relative to the model, not to the page, so a renderer must not load it again
+      uri: bytes ? null : uri,
     };
 
     if (!bytes) {
@@ -839,8 +840,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
   }
 
   // 6. Parse skins. glTF places a skinned mesh by its joints alone, ignoring the node that holds it.
-  // Every object of a skin is put at one placement, the world matrix of the first node that uses the
-  // skin, and the joint matrices undo it: placement * jointMatrix = jointWorld * inverseBind.
+  // Every object of a skin is put at one placement, where its first joint takes the mesh at rest, so
+  // that the object's matrix and mesh give its real place and size. The joint matrices undo it:
+  // placement * jointMatrix = jointWorld * inverseBind.
   const skins = (json.skins ?? []).map((glSkin, si) => {
     const name = glSkin.name ?? `skin_${si}`;
     const where = `glTF skin[${si}] ("${name}")`;
@@ -865,10 +867,8 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       for (let j = 0; j < jointCount; j++) mat4.identity(inverseBindMatrices.subarray(j * 16, j * 16 + 16));
     }
 
-    const meshNode = nodes.find((n) => n.skinIndex === si && n.meshIndex !== null);
-    const invMeshMatrix = meshNode && !isNearIdentityMatrix(meshNode.worldMatrix)
-      ? invertOrNull(meshNode.worldMatrix)
-      : null;
+    const placement = mat4.multiply(nodes[jointNodeIndices[0]].worldMatrix, inverseBindMatrices.subarray(0, 16));
+    const invMeshMatrix = isNearIdentityMatrix(placement) ? null : invertOrNull(placement);
 
     const jointMatrices = new Float32Array(jointCount * 16);
     const joints = jointNodeIndices.map((ni, j) => {
