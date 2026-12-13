@@ -465,3 +465,29 @@ test('scatter records read back as they were packed, also from the middle of a l
   }
   assert.deepEqual(core.unpackCompactScatter(new Uint8Array(31)), []);
 });
+
+test('didYouMean: a whole sentence for a likely typo, and nothing for anything else', () => {
+  assert.equal(core.didYouMean('wodo', ['wood', null, 'stone']), ' Did you mean "wood"?');
+  for (const name of ['zzzzzz', 7, undefined, null, {}]) assert.equal(core.didYouMean(name, ['wood', '7']), '');
+});
+
+test('wornMaterial: the object itself, then materialIndex, then an id, name or index, then the first of the scene', () => {
+  const [red, blue] = [{ id: 'red' }, { id: 'b', name: 'blue' }], s = { materials: [red, blue] }, own = { color: 'lime' };
+  const worn = (entry) => core.wornMaterial(s, entry);
+  assert.deepEqual([worn({ material: own, materialIndex: 1 }), worn({ materialIndex: 1 }), worn({ material: 'blue' }), worn({ material: 1 }), worn({})], [own, blue, blue, blue, red]);
+  assert.deepEqual([worn({ material: 'nope' }), worn({ materialIndex: 9 }), core.wornMaterial({}, {})], [null, null, null]);
+});
+
+test('uniformProblem: names what a graph cannot take, and lets the rest through', () => {
+  const { fieldGraph } = defineMaterial(({ uniform, vec3 }) => ({ color: vec3(uniform('heat', 1), 0, 0), emissive: uniform('tint', [1, 0, 0]) }));
+  assert.equal(core.uniformProblem(fieldGraph, { heat: 2, tint: [0, 1, 0] }), null);
+  assert.match(core.uniformProblem(fieldGraph, { heet: 2 }), /no uniform "heet".*Did you mean "heat"/);
+  assert.match(core.uniformProblem(fieldGraph, { heat: NaN }), /"heat" takes a finite number, got NaN/);
+  assert.match(core.uniformProblem(fieldGraph, { tint: [0, 1] }), /"tint" takes 3 finite numbers, got \[0,1\]/);
+  assert.match(core.uniformProblem(undefined, { heat: 1 }), /it has: none/);
+});
+
+test('aovName: a name in any case or a number, else null with the list', () => {
+  assert.deepEqual([core.aovName('PICKID'), core.aovName(1), core.aovName('beauty')], ['pickId', 'albedo', 'beauty']);
+  assert.match(warnings(() => assert.equal(core.aovName('normle'), null))[0], /Unknown AOV mode "normle" \(valid: beauty.*Did you mean "normal"/);
+});
