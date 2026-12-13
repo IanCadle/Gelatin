@@ -485,6 +485,62 @@ test('sim: ray hits on cylinders report the true distance and outward direction 
   assert.ok(side > 500 && cap > 300, `${side} ${cap}`);
 });
 
+test('sim: near misses that Rapier calls hits are misses', () => {
+  // From 80,000 random queries against Rapier, every one the two disagreed on. `gap` is the true clearance, worked out in double precision.
+  const casts = [
+    ['box', 0.0001047, { shape: 'box', halfExtents: [1.254963, 1.271425, 0.314269], pos: [0.362087, -0.99693, -0.149629], quat: [-0.700221, 0.354508, -0.07945, -0.614574] }, [-2.853577, 1.4297, -3.742283], [0.634071, -0.323122, 0.702529], 0.332036],
+    ['cylinder', 0.0001681, { shape: 'cylinder', radius: 0.320837, halfHeight: 0.722444, pos: [0.354606, 0.233393, 0.364143], quat: [0.488147, -0.571051, -0.174459, -0.636535] }, [3.239797, 5.05296, 0.899744], [-0.420784, -0.907127, -0.007854], 0],
+    ['triangle', 0.0020569, { shape: 'trimesh', positions: [-0.763592, -0.198392, -0.628464, -1.551441, 0.233586, -1.327317, -0.606142, 0.586316, -0.795589], pos: [0.606676, -0.659133, -0.882277], quat: [-0.278918, -0.159983, 0.84917, 0.418952] }, [-1.899494, -4.913925, 2.277271], [0.444629, 0.598583, -0.666335], 0.309553],
+    ['triangle', 0.0037406, { shape: 'trimesh', positions: [0.608389, -0.055607, -0.048413, 0.539967, -0.675516, 0.011261, 0.127842, 0.557032, 0.105173], pos: [0.790691, -0.906519, 0.470505], quat: [0.69884, 0.188224, -0.579345, -0.374906] }, [-0.550563, -0.209933, 6.235737], [0.271688, 0.056966, -0.960698], 0.208236],
+  ];
+  for (const [name, gap, desc, o, d, r] of casts) {
+    const w = spatial(); w.addBody({ type: 'static', ...desc });
+    assert.equal((r ? w.sphereCast(o, d, r, 100) : w.raycast(o, d, 100)).hit, false, name);
+    assert.equal(w.sphereCast(o, d, r + gap * 0.8, 100).hit, false, `${name}, a little thicker`);
+    assert.equal(w.sphereCast(o, d, r + gap * 1.2, 100).hit, true, `${name}, thick enough`);
+  }
+  const capsule = (grow) => {
+    const w = spatial();
+    w.addBody({ type: 'static', shape: 'capsule', radius: 0.7626827577361838 + grow, halfHeight: 1.458273859648034, pos: [-0.32771261176094413, -0.17614477826282382, -0.539708009455353], quat: [-0.7872059080750372, -0.2500670179607317, -0.4928379218839292, -0.2736496438388204] });
+    return w.overlapBox([-0.4488815658260137, 0.24366573966108263, 1.8750607268884778], [0.6273631254909561, 0.9006223559612409, 0.922005188674666]).length;
+  };
+  assert.deepEqual([0, 0.8, 1.2].map((k) => capsule(k * 0.0000366)), [0, 0, 1]);
+});
+
+test('sim: many bodies give the same answers as each body on its own', () => {
+  const { U, unit, vec } = chance('many'), w = spatial(), alone = new Map();
+  const put = (id, d) => { w.addBody({ ...d, id }); const one = spatial(); one.addBody({ ...d, id }); alone.set(id, one); };
+  const shapes = [() => ({ shape: 'sphere', radius: U(0.2, 1.5) }), () => ({ shape: 'box', halfExtents: [U(0.1, 2), U(0.1, 2), U(0.1, 2)] }), () => ({ shape: 'capsule', radius: U(0.1, 0.6), halfHeight: U(0.1, 1) }), () => ({ shape: 'cylinder', radius: U(0.1, 1), halfHeight: U(0.1, 1) })];
+  put('ground', terrain('many', 12, 40, 1.5).desc);
+  for (let i = 0; i < 200; i++) put(`b${i}`, { ...shapes[i % 4](), type: i % 9 ? 'static' : 'kinematic', pos: vec(18), quat: unit(4) });
+  const ask = (c = vec(18)) => {
+    const d = unit(3), o = add(c, d, -U(0, 20)), r = U(0.05, 0.8), he = [U(0.1, 3), U(0.1, 3), U(0.1, 3)], ids = (f) => [...alone.values()].flatMap(f);
+    for (const cast of [(x) => x.raycast(o, d, 60), (x) => x.sphereCast(o, d, r, 60)]) {
+      const g = cast(w); let best = Infinity;
+      for (const x of alone.values()) best = Math.min(best, cast(x).distance);
+      assert.equal(g.distance, best);
+      if (g.hit) assert.deepEqual(cast(alone.get(g.bodyId)), g);
+    }
+    assert.deepEqual(w.overlapBox(c, he).sort(), ids((x) => x.overlapBox(c, he)).sort());
+    assert.deepEqual(w.overlapSphere(c, r * 4).sort(), ids((x) => x.overlapSphere(c, r * 4)).sort());
+  };
+  const where = (id) => w.getBodyState(id).pos, move = (id, p, how) => { for (const x of [w, alone.get(id)]) x.setBodyPosition(id, p, null, how); return p; };
+  const changes = [ // each returns where to look next
+    (k) => { const p = where(`b${k}`); w.removeBody(`b${k}`); alone.delete(`b${k}`); return p; },
+    (k) => { put(`new${k}`, { ...shapes[k % 4](), type: 'static', pos: vec(18), quat: unit(4) }); return where(`new${k}`); },
+    (k) => move(`b${40 + k}`, vec(18)),
+    () => move('b9', vec(18), { teleport: true }),
+    () => w.restore(JSON.parse(JSON.stringify(w.snapshot()))),
+  ];
+  const all = () => w.overlapBox([0, 0, 0], [12, 12, 12]);
+  for (let k = 1; k <= 15; k++) {
+    for (let i = 0; i < 12; i++) ask();
+    const p = changes[k % 5](k), order = all();
+    for (let i = 0; i < 12; i++) ask(p);
+    assert.deepEqual(all(), order, 'the order does not depend on how often you ask');
+  }
+});
+
 // ------------------------------------------------------------------ the player
 
 test('sim: the player is pushed out along the true surface direction, the same way in both worlds', () => {

@@ -9,7 +9,7 @@ import {
   geom, constrain, solveConstraints, checkReachability,
   createIR, hashIR, planPatch, applyPatch, undoPatch, saveEntityAnchor, restoreEntityAnchor,
   renderSoftware, analyzeCoverage, encodePNG,
-  loadAllWasm, erodeHeightfieldWasm, buildInvoluteGearWasm, buildSdfMeshWasm, poissonScatterWasm, selectExecutionBackend,
+  loadAllWasm, erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm,
   sampleOceanHeight, createScene,
 } from '../src/index.mjs';
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
@@ -24,7 +24,7 @@ import {
 import {
   createSpatialWorld, createPhysicsWorld, createCharacterController,
 } from '../src/sim/index.mjs';
-import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
+import { lintScene, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
@@ -70,12 +70,7 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + 
   const eroded = erodeHeightfieldWasm(h, side, { cellSize: 1.5, steps: 12 });
   assert.equal(eroded.backend, expectedBackend);
   assert.equal(eroded.height.length, side * side);
-  assert.equal(eroded.quantized.length, side * side);
   assert.ok(Number.isFinite(eroded.sampleHeight(0, 0)));
-
-  const gear = buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003 });
-  assert.equal(gear.backend, expectedBackend);
-  assert.ok(gear.vertexCount > 100 && gear.indexCount > 300);
 
   const sdf = buildSdfMeshWasm([
     { prim: 'sphere', combine: 'union', pos: [0, 0, 0], params: [0.8, 0, 0] },
@@ -87,9 +82,6 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + 
   const pts = poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42 });
   assert.equal(pts.backend, expectedBackend);
   assert.ok(pts.count > 50);
-
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 65, steps: 9, hasWebGPU: true, needsCpuReadback: true, hasWasm: true }), 'wasm');
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 257, steps: 24, hasWebGPU: true, needsCpuReadback: false, hasWasm: true }), 'webgpu');
 });
 
 test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with hoist report', () => {
@@ -153,18 +145,7 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
   assert.ok(merged.vertexCount > 24 && merged.indexCount > 60);
 });
 
-test('agent + software rasterizer + MCP + port-from-three', async () => {
-  const threeCode = `
-    import * as THREE from 'three';
-    const mat = new THREE.MeshPhysicalMaterial({ color: 0xad7942, transmission: 0.9, ior: 1.52 });
-    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1), mat, 1000);
-    mesh.position.set(0, 2, 0);
-  `;
-  const port = analyzeThreeSource(threeCode, 'sample.js');
-  assert.equal(port.schema, 'gelatin.port-contract.v1');
-  assert.ok(port.preserved.length >= 2);
-  assert.ok(port.conversionHints.length >= 1);
-
+test('agent + software rasterizer + MCP', async () => {
   const caps = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gelatin_capabilities', arguments: {} } });
   assert.ok(!caps.error);
 

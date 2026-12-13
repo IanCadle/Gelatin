@@ -2,33 +2,20 @@
 // Clean, watertight, beveled 3D vector glyphs (A-Z, a-z small-caps, 0-9, common punctuation)
 // with kerning, multi-line layout, alignment, outward CCW normals, UVs, and surface derivatives.
 
-import { mat4 } from '../core/index.mjs';
+import { clamp, mat4, polygonArea } from '../core/index.mjs';
 import { buildMeshData, computeSurfaceDerivatives, mergeMeshes, transformMesh } from './derivatives.mjs';
 import { extrude2D } from './parametric.mjs';
+import { validateOpts } from './util.mjs';
 
 const SW = 0.142; // Standard stroke width relative to cap height (1.0)
 const HW = SW * 0.5;
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-function signedArea2(poly) {
-  let a = 0;
-  for (let i = 0, n = poly.length; i < n; i++) {
-    const p = poly[i];
-    const q = poly[(i + 1) % n];
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a * 0.5;
-}
-
 function ensureCCW(poly) {
-  return signedArea2(poly) < 0 ? poly.slice().reverse() : poly;
+  return polygonArea(poly) < 0 ? poly.slice().reverse() : poly;
 }
 
 function ensureCW(poly) {
-  return signedArea2(poly) > 0 ? poly.slice().reverse() : poly;
+  return polygonArea(poly) > 0 ? poly.slice().reverse() : poly;
 }
 
 function cleanLoop(pts, eps = 1e-5) {
@@ -283,8 +270,7 @@ function buildGlyphDefs() {
     const ir = r - s;
     const hole = cleanLoop([
       [s, s],
-      [cx, s],
-      ...arcPts(cx, 0.5, ir, ir, -Math.PI * 0.5, Math.PI * 0.5, 12, false),
+      ...arcPts(cx, 0.5, ir, ir, -Math.PI * 0.5, Math.PI * 0.5, 12, false).slice(0, -1),
       [s, 1.0 - s],
     ]);
     g.D = { advance: w + 0.08, shapes: [{ outer: ensureCCW(outer), holes: [ensureCW(hole)] }] };
@@ -334,8 +320,8 @@ function buildGlyphDefs() {
       [cx + rx, spurY],
       [spurX, spurY],
       [spurX, spurY - s * 0.92],
-      [cx + irx, spurY - s * 0.92],
-      ...arcPts(cx, 0.5, irx, iry, Math.PI * 2 - 0.28, aStart, 18, true),
+      // The inner curve starts where it meets the underside of the spur
+      ...arcPts(cx, 0.5, irx, iry, Math.PI * 2 - Math.asin((s * 0.92) / iry), aStart, 18, true),
     ];
     g.G = { advance: w + 0.07, shapes: [{ outer: ensureCCW(cleanLoop(outerPts)) }] };
   }
@@ -875,7 +861,6 @@ function buildGlyphDefs() {
   {
     const w = 0.72;
     const outer = cleanLoop([
-      [0.24, 0.0],
       ...arcPts(0.27, 0.26, 0.27, 0.26, -Math.PI * 0.5, -Math.PI * 0.14, 5, false),
       [0.54, 0.0], [0.71, 0.0],
       [0.55, 0.22],
@@ -1112,7 +1097,7 @@ const KERNING = Object.freeze({
   '7.': -0.07, '7,': -0.07, '74': -0.05, '47': -0.03, '11': -0.02,
 });
 
-const TEXT3D_OPTS = new Set([
+export const TEXT3D_OPTS = new Set([
   'size', 'depth', 'bevel', 'bevelSize', 'bevelSegs', 'align',
   'verticalAlign', 'letterSpacing', 'lineHeight', 'smallCapsScale', 'centerZ',
 ]);
@@ -1137,13 +1122,8 @@ function resolveGlyph(ch, smallCapsScale, unsupported) {
  * Supports all 94 printable ASCII characters (U+0020–U+007E) plus multi-line `\n` breaks.
  */
 export function text3D(text, opts = {}) {
-  if (opts && typeof opts === 'object') {
-    for (const k of Object.keys(opts)) {
-      if (!TEXT3D_OPTS.has(k)) {
-        throw new TypeError(`text3D: unknown option "${k}". Valid options: ${[...TEXT3D_OPTS].join(', ')}`);
-      }
-    }
-  }
+  validateOpts('text3D', opts, TEXT3D_OPTS);
+  opts = opts ?? {};
   const str = String(text ?? '');
   const rawSize = opts.size ?? 1.0;
   const rawDepth = opts.depth ?? 0.18;
