@@ -143,5 +143,6 @@ export function normalizeEnvironment(input = null, current = null, report = null
   // Every preset has the usual boxes, so that naming "studio" later finds them; only other ones are worth a word.
   if (e.softboxes?.length && out.preset !== 'studio' && plain(out.softboxes) !== plain(read(base.softboxes))) tell(at('softboxes'), 'UNUSED', 'are drawn by the "studio" preset only.');
   else if (boxes.length > 3) tell(at('softboxes'), 'UNUSED', `has ${boxes.length} boxes; only the first 3 are drawn.`);
+  if (out.preset === 'studio' && out.fogDensity > 0 && out.fogDensity !== base.fogDensity) tell(at('fogDensity'), 'UNUSED', 'does nothing in the "studio" preset.');
   return out;
 }

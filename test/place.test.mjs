@@ -174,3 +174,9 @@ test('softboxes outside the studio are named as unused, the ones every preset ha
   assert.deepEqual(told({ preset: 'outdoor', softboxes: [{ dir: [0, 1, 0], intensity: 9 }] }), ['UNUSED softboxes']);
   assert.deepEqual([told({ preset: 'studio', softboxes: [{ dir: [0, 1, 0] }] }), told('outdoor'), told(normalizeEnvironment('dusk'))], [[], [], []]);
 });
+
+test('fog in the studio, where no backend draws it, is named as unused', () => {
+  const told = (env, current) => { const list = []; normalizeEnvironment(env, current, (p) => list.push(`${p.code} ${p.key}`)); return list; };
+  assert.deepEqual(told({ preset: 'studio', fogDensity: 0.05 }), ['UNUSED fogDensity']);
+  assert.deepEqual([told({ preset: 'studio', fogDensity: 0 }), told({ preset: 'outdoor', fogDensity: 0.05 }), told(normalizeEnvironment('studio'))], [[], [], []]);
+});
