@@ -102,11 +102,11 @@ export type {
 export {
   mountViewer,
   defineGelatinElement,
-  renderSoftware,
-  analyzeCoverage,
   OrbitCameraController,
 } from './viewer.js';
+export { renderSoftware, analyzeCoverage } from './software.js';
 export type {
+  WebGl2FallbackRenderer,
   ViewerBackend,
   ViewerQuality,
   MountViewerOptions,

@@ -175,7 +175,7 @@ const keys = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.fr
 if (isMainThread) test('inspect(), telemetry and load errors have one shape', async () => {
   const seen = {};
   for (const backend of BACKENDS) {
-    const { v, inspect, telemetry } = await play(backend, { bad: (w, id) => w.setTexture(id('b'), { index: 5 }), ready: (w) => w.whenTexturesReady() });
+    const { v, inspect, telemetry } = await play(backend, { bad: (w, id) => w.setTexture(id('b'), 'data:,x'), ready: (w) => w.whenTexturesReady() });
     seen[backend] = { inspect: keys(inspect), telemetry, errors: v.inspect().loadErrors };
     v.dispose();
   }
@@ -192,6 +192,55 @@ if (isMainThread) test('inspect(), telemetry and load errors have one shape', as
     assert.deepEqual(errors.map((e) => [Object.keys(e).sort(), e.slot]), seen.webgpu.errors.map((e) => [Object.keys(e).sort(), e.slot]));
   }
   assert.equal(seen.webgpu.errors.length, 1);
+});
+
+if (isMainThread) test('every form of picture is shown, and what is not one is refused, by every renderer', async () => {
+  const names = ['fetch', 'createImageBitmap', 'OffscreenCanvas', 'ImageBitmap', 'HTMLImageElement'], real = names.map((n) => globalThis[n]), decoded = [];
+  class Drawable { constructor(width = 2, height = 2) { Object.assign(this, { width, height, data: new Uint8ClampedArray(width * height * 4).fill(9) }); } getContext() { return { drawImage() {}, getImageData: () => new Drawable() }; } }
+  class Img extends Drawable { complete = false; naturalWidth = 0; naturalHeight = 0; async decode() { Object.assign(this, { complete: true, naturalWidth: 2, naturalHeight: 2 }); decoded.push(this); } }
+  Object.assign(globalThis, {
+    OffscreenCanvas: Drawable, HTMLImageElement: Img, ImageBitmap: class extends Drawable { close() { this.width = this.height = 0; } },
+    fetch: async (url) => ({ ok: url.startsWith('https://pictures.test/'), status: 404, blob: async () => new Blob(['png']) }),
+    createImageBitmap: async (blob) => { assert.equal(await blob.text(), 'png'); decoded.push(blob); return new ImageBitmap(); },
+  });
+  const png = () => new TextEncoder().encode('png'), blob = () => new Blob(['png'], { type: 'image/png' }), rgba = () => new Uint8Array(16).fill(7), closed = new ImageBitmap(), url = 'https://pictures.test/a.png?';
+  closed.close();
+  // [what to give, whether it has to be decoded]
+  const good = {
+    url: [(b) => `${url}${b}1`, 1], URL: [(b) => new URL(`${url}${b}2`), 1], 'url in an object': [(b) => ({ url: `${url}${b}3` }), 1],
+    Blob: [blob, 1], File: [() => new File(['png'], 'a.png'), 1], 'Blob as bytes': [() => ({ bytes: blob() }), 1], 'File as image': [() => ({ image: new File(['png'], 'a.png') }), 1],
+    Uint8Array: [png, 1], ArrayBuffer: [() => png().buffer, 1], bytes: [() => ({ bytes: png(), mimeType: 'image/png' }), 1], 'an <img> that is loading': [() => new Img(), 1],
+    pixels: [() => ({ rgba: rgba(), width: 2, height: 2 })], 'pixels as numbers': [() => ({ rgba: [...rgba()], width: 2, height: 2 })], ImageData: [() => new ImageData(new Uint8ClampedArray(16), 2, 2)],
+    'ImageData as image': [() => ({ image: new ImageData(new Uint8ClampedArray(16), 2, 2) })], canvas: [() => new OffscreenCanvas(2, 2)], ImageBitmap: [() => new ImageBitmap()], bitmap: [() => ({ bitmap: new ImageBitmap() })],
+    'a number': [() => 0], 'an index': [() => ({ index: 0 })], 'an image index': [() => ({ imageIndex: 0 })],
+  };
+  const bad = {
+    'a video': [{ videoWidth: 4, width: 0 }, /not a picture: give a URL, a File or Blob/], 'an empty URL': [' ', /URL is empty/], 'a closed bitmap': [closed, /was closed/], 'too few pixels': [{ rgba: rgba(), width: 4, height: 4 }, /4 x 4 pixels need 64 bytes, and it has 16/],
+    'pixels without a size': [{ rgba: rgba() }, /need a width and a height/], 'pixels that are not bytes': [{ rgba: new Float32Array(16), width: 2, height: 2 }, /not bytes/], 'an index that is not there': [{ index: 9 }, /no texture 9/], 'a KTX2 file': [new File(['x'], 'a.ktx2'), /ktx2Transcoder/],
+  };
+  try {
+    for (const backend of BACKENDS) {
+      const scene = world(`pictures_${backend}`), id = `b_pictures_${backend}`, said = [], warn = console.warn, error = console.error;
+      scene.textures = [{ rgba: rgba(), width: 2, height: 2 }]; scene.images = scene.textures;
+      const v = await mountViewer(CANVAS[backend](), scene, { preferredBackend: backend, strictBackend: true, ...STILL });
+      console.warn = console.error = (...a) => said.push(a.join(' '));
+      try {
+        for (const [name, [make, decodes = 0]] of Object.entries(good)) {
+          decoded.length = said.length = 0;
+          assert.equal(v.setTexture(id, make(backend)), true, `${backend}: ${name}`);
+          await v.whenTexturesReady(); await v.advance(0);
+          assert.deepEqual([said, v.inspect().loadErrors, decoded.length], [[], [], decodes], `${backend}: ${name}`);
+        }
+        for (const [name, [source, why]] of Object.entries(bad)) {
+          const before = scene.objects[1].material.baseColorTexture;
+          said.length = 0;
+          assert.equal(v.setTexture(id, 'normalTexture', source), false, `${backend}: ${name}`);
+          assert.match(said.join(), why); assert.match(said.join(), /normalTexture.*Nothing was changed/);
+          assert.deepEqual([scene.objects[1].material.baseColorTexture, scene.objects[1].material.normalTexture ?? null], [before, null]);
+        }
+      } finally { console.warn = warn; console.error = error; v.dispose(); }
+    }
+  } finally { names.forEach((n, i) => { globalThis[n] = real[i]; }); }
 });
 
 if (isMainThread) test('a pick has one shape, and a miss that means nothing says why', async () => {

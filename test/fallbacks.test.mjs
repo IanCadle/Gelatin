@@ -9,6 +9,7 @@ import { MATERIAL_TEXTURE_LAYERS } from '../src/gpu/pbr-baker.mjs';
 import * as software from '../src/viewer/software.mjs';
 import { WebGl2FallbackRenderer } from '../src/viewer/webgl2.mjs';
 import { OrbitCameraController, resolveBounds } from '../src/viewer/camera.mjs';
+import { shadowSphere, sunAreas } from '../src/gpu/sun-shadow.mjs';
 
 /** Run `fn` and return its result with every console warning it printed. */
 function warnings(fn) {
@@ -198,14 +199,65 @@ test('fallbacks: an unknown AOV name is refused, with the list', () => both(twin
   assert.match(list.join(), /beauty, albedo, normal/);
 }));
 
-test('fallbacks: a colour texture that cannot be shown is named, and the object is still drawn', () => both(twins, ({ backend, r, colours }) => {
-  const { list } = warnings(() => { r.updateMaterial('left', { baseColorTexture: { index: 40 + backend.length } }); r.updateMaterial('right', { baseColorTexture: Uint8Array.of(0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a) }); colours(); });
-  assert.match(list.join('\n'), /texture of "left" cannot be shown.*not an image/);
+test('fallbacks: a colour texture that cannot be shown is named, and the object is still drawn', () => both(twins, ({ backend, r, scene, colours }) => {
+  const ktx2 = Uint8Array.of(0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a);
+  for (const [i, baseColorTexture] of [{ index: 40 + backend.length }, ktx2].entries()) scene.objects[i].material = scene.materials[scene.addMaterial({ ...scene.materials[0], id: `bad ${i}`, baseColorTexture })];
+  const { list } = warnings(() => { r.setScene(scene); colours(); });
+  assert.match(list.join('\n'), /texture of "left" cannot be shown.*the scene has no texture/);
   assert.match(list.join('\n'), /texture of "right" cannot be shown.*KTX2/);
   assert.deepEqual(colours(), { left: RED, right: RED });
 }));
 
+test('fallbacks: whenTexturesReady() loads pictures before anything is drawn, and getLoadErrors() lists those that failed', () => both(twins, async ({ backend, r, scene }) => {
+  const real = [globalThis.fetch, globalThis.createImageBitmap, globalThis.OffscreenCanvas], warn = console.warn, asked = [];
+  console.warn = () => {};
+  globalThis.createImageBitmap = async () => ({ width: 2, height: 2 });
+  globalThis.fetch = async (url) => { asked.push(url); return { ok: !url.startsWith('gone'), status: 404, blob: async () => ({}) }; };
+  globalThis.OffscreenCanvas = class { getContext() { return { drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(16).fill(128) }) }; } };
+  try {
+    scene.addMaterial({ id: 'b', name: 'label', baseColorTexture: `gone-${backend}.png` });
+    Object.assign(scene.objects[1], { material: scene.materials[1], materialIndex: 1 });
+    scene.materials[0].baseColorTexture = `ok-${backend}.png`;
+    r.setScene(scene);
+    await r.whenTexturesReady();
+    assert.deepEqual(asked.sort(), [`gone-${backend}.png`, `ok-${backend}.png`]);
+    const [error, ...more] = r.getLoadErrors();
+    assert.deepEqual([error.materialId, error.slot, error.url, more], ['label', 'baseColorTexture', `gone-${backend}.png`, []]);
+    assert.match(error.error, /HTTP 404/);
+    r.setScene(createScene('studio'));
+    assert.deepEqual(r.getLoadErrors(), [], 'another scene starts without errors');
+  } finally { [globalThis.fetch, globalThis.createImageBitmap, globalThis.OffscreenCanvas] = real; console.warn = warn; }
+}));
+
 // --- WebGL 2 ---
+
+test('webgl2: the sun shadow covers the wide area of the WebGPU renderer, for a near and a far camera and a set range', async () => {
+  const sc = twins();
+  sc.add('far', sc.objects[0].mesh, 0, { pos: [400, 0, 0] });
+  const { r, canvas } = await webgl2(sc);
+  for (const [eye, range] of [[[0, 0, 4], 0], [[0, 90, 160], 0], [[0, 0, 4], 12]]) {
+    const camera = looking(eye);
+    r.setEnvironment({ shadowRange: range });
+    canvas.draws.length = 0;
+    r.render(camera, 0);
+    const wide = sunAreas(shadowSphere({ lo: [-1.3, -0.5, -0.5], hi: [400.5, 0.5, 0.5] }), camera.eye, camera.target, range)[1], LM = canvas.draws.at(-1).LM;
+    // The length of a row of the matrix is one over the half width of the map.
+    assert.ok(Math.abs(1 / Math.hypot(LM[0], LM[4], LM[8]) - wide.radius) < wide.radius * 1e-3, `${eye}, ${range}`);
+    for (const x of [0, wide.radius * 0.5, wide.radius * 3]) {
+      const p = [wide.center[0] + x, wide.center[1], wide.center[2]], at = [0, 1].map((k) => LM[k] * p[0] + LM[k + 4] * p[1] + LM[k + 8] * p[2] + LM[k + 12]);
+      assert.equal(r.isInShadowRange(p), Math.hypot(...at) < 0.95, `${x} m from the middle, for ${eye}, ${range}`);
+    }
+  }
+});
+
+test('webgl2: a mesh changed in place and given again shows its new shape on everything that wears it', async () => {
+  const sc = twins(), { mesh } = sc.objects[0], { canvas, r, camera, drawn } = await webgl2(sc);
+  mesh.positions.fill(0.25);
+  assert.equal(r.setMesh('left', mesh), true);
+  canvas.draws.length = 0;
+  r.render(camera, 0);
+  for (const id of ['left', 'right']) assert.equal(drawn(id).at(-1).vao.at[0].data[0], 0.25, id);
+});
 
 async function webgl2(scene, time = 0, camera = looking()) {
   const canvas = fakeCanvas(), r = new WebGl2FallbackRenderer(canvas, {});
@@ -401,3 +453,12 @@ test('camera: a scene of scattered things only is framed around them', () => {
   sc.addScatter('sea', geom.plane(500, 500), { layer: 'water' }, [{ pos: [0, 0, 0] }], 1);
   assert.equal(resolveBounds(sc, { excludeWater: true }).radius, b.radius);
 });
+
+test('fallbacks: moving 10,000 objects does not read the whole list for each', () => both(() => createScene('studio'), ({ backend, r }) => {
+  const sc = createScene('studio'), mesh = geom.bevelBox(1, 1, 1);
+  for (let i = 0; i < 10000; i++) sc.add(`o${i}`, mesh, i ? 0 : {}, { pos: [i, 0, 0] });
+  r.setScene(sc);
+  let best = Infinity;
+  for (let n = 0; n < 6; n++) { const start = performance.now(); for (const o of sc.objects) r.updateTransform(o.id, { pos: [n, 0, 0] }); best = Math.min(best, performance.now() - start); }
+  assert.ok(best < 500, `${backend}: ${best.toFixed(1)} ms`); // 1,800 ms and more when each move reads the list
+}));

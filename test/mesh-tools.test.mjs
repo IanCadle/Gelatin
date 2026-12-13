@@ -48,7 +48,7 @@ test('raw keeps colours, and names a broken list', () => {
   const positions = [0, 0, 0, 1, 0, 0, 0, 1, 0], colors = [1, 0, 0, 0, 1, 0, 0, 0, 1];
   assert.deepEqual([...geom.raw({ positions, colors }).colors], colors);
   for (const [parts, message] of [
-    [{ colour: colors }, /"colour" \(did you mean "colors"\?\)/], [{ indices: [0, 1, 7] }, /indices\[2\] is 7, but the mesh has 3 vertices/],
+    [{ colour: colors }, /"colour"\. Did you mean "colors"\?/], [{ indices: [0, 1, 7] }, /indices\[2\] is 7, but the mesh has 3 vertices/],
     [{ indices: [0, 1] }, /multiple of 3/], [{ uvs: [0, 0, 1] }, /uvs must have 2 numbers for each of the 3 vertices, got 3/],
     [{ normals: [0, 0, 1] }, /normals must have 3 numbers/], [{ colors: [1, 2, 3, NaN, 1, 1, 1, 1, 1] }, /colors\[3\] is NaN/],
   ]) assert.throws(() => geom.raw({ positions, ...parts }), message);

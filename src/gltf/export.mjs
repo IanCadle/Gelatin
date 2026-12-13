@@ -1,6 +1,8 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
-import { encodePNG, eulerToQuat, findMaterial, mat4, normalizeMaterial, parseColorLinear, quatNormalize, readLight, unpackCompactScatter, vec3, warnUnknownKeys } from '../core/index.mjs';
+import {
+  encodePNG, entryTransform, eulerToQuat, findMaterial, mat4, normalizeLight, normalizeMaterial, quatNormalize, unpackCompactScatter, vec3, warnOnce, warnUnknownKeys,
+} from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
 import { isKTX2, toUint8View } from './ktx2.mjs';
@@ -353,7 +355,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       }
       console.warn('[Gelatin4/gltf] exportGLB: unable to rasterize inline drawable texture (no 2D canvas available in this runtime).');
     }
-    return null;
+    return srcObj.image && !drawable ? resolveInlineTextureBytes(srcObj.image) : null;
   }
 
   function embedInlineTexture(ref) {
@@ -468,9 +470,12 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // A glTF texture slot for `ref`, or null when its image cannot be written.
   function textureSlot(ref, m, extra = {}) {
-    if (!ref || typeof ref !== 'object') return null;
+    if (!ref) return null;
     const index = textureIndexRemap.get(ref.index) ?? embedInlineTexture(ref);
-    if (index == null) return null;
+    if (index == null) {
+      warnOnce(`exportGLB: a picture of material "${m.name ?? m.id}" is left out. It can write the bytes of a file, pixels { rgba, width, height }, an image or a canvas; load a URL or a Blob first.`);
+      return null;
+    }
     if (m.wrapS + m.wrapT > 0 && glTextures[index].sampler === undefined) {
       glTextures[index].sampler = glSamplers.push({ wrapS: WRAP_CODES[m.wrapS], wrapT: WRAP_CODES[m.wrapT] }) - 1;
     }
@@ -817,18 +822,13 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return obj.mesh.joints && inputSkins.length === 1 ? 0 : undefined;
   }
 
-  function matrixOf({ matrix, transform: t }) {
-    return matrix ?? mat4.fromTRS(t?.pos, t?.rot, t?.scale, t?.quat);
-  }
-
   // A node of its own for one object. `local` replaces the object's placement when it gets a parent.
   function addObjectNode({ obj, matIdx }, local = null) {
     const name = obj.id ?? obj.name ?? `node_${glNodes.length}`;
     const glNode = { name, mesh: addMesh(name, [{ obj, matIdx }]) };
-    const t = local ? {} : obj.transform ?? {};
     writeTransformToGltfNode(
       glNode,
-      { pos: t.pos, rot: t.rot, quat: t.quat, scale: t.scale, matrix: local ?? obj.matrix },
+      local ? { matrix: local } : entryTransform(obj),
       animatedNodeSet.has(glNodes.length),
     );
     const skin = skinIndexOf(obj);
@@ -843,7 +843,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // glTF puts a skinned mesh where its joints are and ignores the node that holds it, so the joints have to carry the placement.
   const skinPlacement = new Map();
   function placeSkin(index, obj) {
-    const skin = inputSkins[index], world = matrixOf(obj);
+    const skin = inputSkins[index], world = entryTransform(obj).matrix;
     const matrix = skin?.invMeshMatrix ? mat4.multiply(world, skin.invMeshMatrix) : world;
     if (!skinPlacement.has(index)) skinPlacement.set(index, matrix);
     else if (!matricesClose(skinPlacement.get(index), matrix)) {
@@ -873,7 +873,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const inPlace = onNode[i].filter((entry) => {
       const { obj } = entry;
       const skin = inputSkins[obj.skinIndex];
-      const world = matrixOf(obj);
+      const world = entryTransform(obj).matrix;
       if (skin) {
         if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
           console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
@@ -1136,35 +1136,23 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
   const glLights = [];
-  inputLights.forEach((described, li) => {
-    if (!described || described.enabled === false) return;
-    const light = readLight(described, li);
-    // The names and defaults are those of the renderer, in src/gpu/light-pack.mjs.
-    const name = light.id ?? light.name ?? `light_${li}`;
-    const given = light.dir;
-    const type = light.type ? String(light.type).toLowerCase() : given ? 'spot' : 'point';
-    if (!['directional', 'point', 'spot'].includes(type)) {
-      console.warn(`[Gelatin4/gltf] exportGLB: light "${name}" has the unsupported type "${light.type}" and is left out.`);
-      return;
-    }
+  inputLights.forEach((light, li) => {
+    const l = normalizeLight(light, li);
+    if (!l) return;
+    const { type, pos } = l, name = light.id ?? light.name ?? `light_${li}`;
     const lightDef = {
       name,
       type,
-      color: parseColorLinear(light.color, [1, 0.85, 0.55], `light "${name}"`),
-      intensity: light.intensity ?? 10,
-      ...(light.range > 0 && Number.isFinite(light.range) && type !== 'directional' ? { range: light.range } : {}),
+      color: l.color,
+      intensity: l.intensity,
+      ...(l.range && type !== 'directional' ? { range: l.range } : {}),
     };
-    if (type === 'spot') {
-      const outer = light.outerCone ?? 0.45;
-      const inner = light.innerCone ?? outer * 0.65;
-      lightDef.spot = { innerConeAngle: inner, outerConeAngle: outer };
-    }
+    if (type === 'spot') lightDef.spot = { innerConeAngle: l.innerCone, outerConeAngle: l.outerCone };
     extensionsUsed.add('KHR_lights_punctual');
     const extension = { light: glLights.push(lightDef) - 1 };
 
     // An imported light stays on its node for as long as it is still where that node puts it. glTF lights shine along -Z.
-    const pos = Array.from(light.pos ?? [0, 5, 0]);
-    const dir = quatFromToUnit([0, 0, -1], vec3.normalize(given ?? [0, -1, 0]));
+    const dir = quatFromToUnit([0, 0, -1], l.dir);
     const placement = mat4.compose(pos, type === 'point' ? [0, 0, 0, 1] : dir, [1, 1, 1]);
     const shines = (m) => (type === 'point' ? [0, 0, 0] : vec3.normalize([m[8], m[9], m[10]]));
     const here = (m) => [0, 0, 0, 0, 0, 0, 0, 0, ...shines(m), 0, m[12], m[13], m[14], 1];

@@ -1,6 +1,7 @@
 // @gelatin/engine/gpu/pbr-baker — GPU Compute Procedural PBR Texture Array Baker
 import { BUILTIN_TEXTURES, resolveTextureLayer } from '../core/index.mjs';
 import { extractFieldUniforms } from './field-uniforms.mjs';
+import { pictureSize } from './texture-source.mjs';
 
 export { resolveTextureLayer };
 export const PBR_TEX_SIZE = 512;
@@ -181,7 +182,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
   const tD1 = now();
   let destroyed = false;
   if (bakedBase.size === PBR_BASE_LAYER_COUNT) {
-    device.queue.onSubmittedWorkDone().then(() => { if (!destroyed) { try { bakeBuf.destroy(); normBuf.destroy(); } catch {} } });
+    device.queue.onSubmittedWorkDone().then(() => { if (!destroyed) { try { bakeBuf.destroy(); normBuf.destroy(); } catch { /* went with the device */ } } });
   }
 
   let ensureChain = Promise.resolve();
@@ -206,7 +207,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
       });
       return ensureChain;
     },
-    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
+    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch { /* went with the device */ } },
   };
   return baker;
 }
@@ -241,16 +242,15 @@ function upTex2D(device, src, temps, cache) {
   let bm = (cache && src.key != null ? cache.get(src.key) : null) ?? src.bitmap ?? null;
   if (bm && typeof HTMLImageElement !== 'undefined' && bm instanceof HTMLImageElement && (!bm.complete || !bm.naturalWidth)) bm = null;
   if (bm) {
-    const w = Math.max(1, (bm.width || bm.naturalWidth || 1) | 0), h = Math.max(1, (bm.height || bm.naturalHeight || 1) | 0);
+    const [w, h] = pictureSize(bm);
     const t = device.createTexture({ size: [w, h, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
     device.queue.copyExternalImageToTexture({ source: bm, flipY: false }, { texture: t }, [w, h]);
     temps.push(t); return t.createView();
   }
-  if (src.rgba && src.width > 0 && src.height > 0) {
-    const w = Math.max(1, src.width | 0), h = Math.max(1, src.height | 0);
-    const u8 = ArrayBuffer.isView(src.rgba) ? new Uint8Array(src.rgba.buffer, src.rgba.byteOffset, Math.min(src.rgba.byteLength, w * h * 4)) : new Uint8Array(src.rgba);
+  if (src.rgba) {
+    const w = src.width, h = src.height;
     const t = device.createTexture({ size: [w, h, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-    device.queue.writeTexture({ texture: t }, u8, { bytesPerRow: w * 4, rowsPerImage: h }, [w, h, 1]);
+    device.queue.writeTexture({ texture: t }, src.rgba, { bytesPerRow: w * 4, rowsPerImage: h }, [w, h, 1]);
     temps.push(t); return t.createView();
   }
   return null;
@@ -263,23 +263,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const baseCount = includeBase ? baker.layerCount : 0;
   const cache = opts.decodedCache ?? null;
 
-  let reqSz = Number(opts.size);
-  if (!Number.isFinite(reqSz) || reqSz <= 0) {
-    let mx = 0;
-    for (const s of extSpecs) {
-      for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans]) {
-        if (!src) continue;
-        const cb = cache && src.key != null ? cache.get(src.key) : null;
-        const w = (cb?.width || src.width || src.bitmap?.width || src.bitmap?.naturalWidth || 0) | 0;
-        const h = (cb?.height || src.height || src.bitmap?.height || src.bitmap?.naturalHeight || 0) | 0;
-        if (w > mx) mx = w;
-        if (h > mx) mx = h;
-      }
-    }
-    if (mx <= 0) reqSz = baker.size;
-    else { let p2 = 64; while (p2 < mx && p2 < maxDim) p2 <<= 1; reqSz = Math.min(p2, maxDim); }
-  }
-  const size = Math.max(64, Math.min(maxDim, reqSz | 0));
+  const size = Math.max(64, Math.min(maxDim, opts.size | 0));
   const mipCount = Math.floor(Math.log2(size)) + 1;
 
   const neededExt = extSpecs.reduce((a, s) => a + (s.hasEmissive ? 2 : 1), 0);
@@ -382,7 +366,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     }
   }
   const t0 = []; runSpecs(enc, extSpecs, t0); device.queue.submit([enc.finish()]);
-  if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch {} });
+  if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch { /* went with the device */ } });
 
   let dead = false;
   return {
@@ -392,9 +376,9 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     updateSpec(spec) {
       if (dead || !spec || spec.baseLayer >= totalLayers) return false;
       const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], tp); device.queue.submit([e.finish()]);
-      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
+      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch { /* went with the device */ } });
       return true;
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch {} },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
   };
 }

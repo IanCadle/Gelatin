@@ -1,6 +1,6 @@
 import { extrude2D } from './parametric.mjs';
 import { clamp, warnOnce } from '../core/index.mjs';
-import { validateOpts } from './util.mjs';
+import { checkAmount, MAX_OUTLINE, validateOpts } from './util.mjs';
 
 export const GEAR_OPTS = new Set([
   'teeth', 'module', 'thickness', 'boreRadius', 'spokes', 'rimWidth',
@@ -86,6 +86,7 @@ export function involuteGear(opts = {}) {
 
   // Bigger gears have straighter flanks: this keeps the chord error near 0.002 modules.
   const toothSteps = read('toothSteps', Math.max(3, Math.ceil(46 / Math.sqrt(teeth))), (v) => Number.isInteger(v) && v >= 2, 'an integer >= 2');
+  checkAmount('involuteGear', { teeth, toothSteps }, teeth * (2 * toothSteps + 15), MAX_OUTLINE, 'outline points');
 
   // One flank from root to tip as [radius, half angle]
   const flank = [];

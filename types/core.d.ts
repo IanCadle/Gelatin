@@ -224,7 +224,11 @@ export declare function unpackCompactScatter(records: ArrayBuffer | ArrayBufferV
 /** Zero-allocation typed-array fast path packing 32-byte GPU `CompactScatterRecord`s. */
 export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions): ArrayBuffer;
 
-/** An image, URL or glTF texture reference, with the glTF per-slot strengths where they apply. */
+/**
+ * A picture for a material's texture slot: a URL (string or `URL`); a PNG, JPEG, WebP or AVIF file as a `File`, `Blob`, `ArrayBuffer`,
+ * `Uint8Array` or `{ bytes, mimeType }`; raw pixels `{ rgba, width, height }` or an `ImageData`; an `<img>`, a canvas or an `ImageBitmap`;
+ * or `{ index }`, a place in the `textures` of the scene. WebGPU also takes a `GPUTexture`. A glTF reference can add the strengths of its slot.
+ */
 export type TextureInput = string | object;
 
 /** Material settings. Everything is optional; `normalizeMaterial` holds the defaults. */
@@ -419,7 +423,7 @@ export interface TransformInput {
   /** Wins over `rot`. */
   quat?: QuatInput | null;
   scale?: Vec3Input | number;
-  /** Column-major. Wins over everything else. */
+  /** Column-major. Wins over everything but `pos`, which moves it. */
   matrix?: NumericArray;
 }
 /** A complete transform. `quat` is null when the turn was given as angles; `rot` is always filled. */
@@ -461,8 +465,12 @@ export interface SceneObjectEntry {
   mesh: MeshData;
   material: MaterialInput;
   materialIndex: number;
-  transform: Omit<ResolvedTransform, 'matrix'>;
-  matrix: Float32Array;
+  /**
+   * Where it is: `{ pos, rot, scale }`, or `{ matrix }` for a skewed matrix. Nothing else holds the place. Set it, or a part of it, before
+   * the scene is shown or give the scene to `viewer.setScene` again; `viewer.updateTransform` moves it on screen and here.
+   * `entryTransform(entry)` gives the complete one, with its matrix.
+   */
+  transform: TransformInput;
   layer: RenderLayer;
   castShadow: boolean;
   receiveShadow: boolean;
@@ -527,8 +535,9 @@ export interface GelatinScene {
   lights: LightDesc[];
   /** Returns the material's index. The same id with the same settings returns the first index; with other settings it warns and gets a free id. */
   addMaterial(desc: MaterialInput): number;
-  add(id: string, mesh: MeshData, material: MaterialInput | number, opts?: SceneAddOptions): SceneObjectEntry;
-  addScatter(id: string, mesh: MeshData, material: MaterialInput | number, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
+  /** `material` is its settings, or the index or id of one that was added. */
+  add(id: string, mesh: MeshData, material: MaterialInput | number | string, opts?: SceneAddOptions): SceneObjectEntry;
+  addScatter(id: string, mesh: MeshData, material: MaterialInput | number | string, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
   addLight(light: LightDesc): number;
 }
 

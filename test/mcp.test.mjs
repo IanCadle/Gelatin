@@ -162,6 +162,7 @@ test('images can only be written as .png files inside the root folder', async (t
     ['notes.png', 'REFUSED_OVERWRITE'],
     ['still.txt', 'INVALID_PATH'],
     ['still', 'INVALID_PATH'],
+    ['hard.png/new/still.png', 'INVALID_PATH'],
     ['', 'INVALID_PATH'],
     ['a\0.png', 'INVALID_PATH'],
     ...(process.platform === 'win32' ? [['notes.png:hidden.png', 'INVALID_PATH'], ['sub/NUL.png', 'INVALID_PATH'], ['..\\escaped.png', 'PATH_OUTSIDE_SANDBOX']] : []),

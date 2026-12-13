@@ -55,12 +55,18 @@ export const mat4 = {
   // `quat` wins over `rot` when both are given. It need not be unit length.
   fromTRS(pos = null, rot = null, scale = null, quat = null, out = new Float32Array(16)) {
     const s = typeof scale === 'number' ? [scale, scale, scale] : scale ?? [1, 1, 1];
+    if (pos && !quat && !(rot && (rot[0] || rot[1] || rot[2]))) {
+      // Not turned, like most of what moves: no sines to work out.
+      out[0] = s[0] ?? 1; out[5] = s[1] ?? 1; out[10] = s[2] ?? 1; out[12] = pos[0] ?? 0; out[13] = pos[1] ?? 0; out[14] = pos[2] ?? 0; out[15] = 1;
+      out[1] = out[2] = out[3] = out[4] = out[6] = out[7] = out[8] = out[9] = out[11] = 0;
+      return out;
+    }
     return mat4.compose(pos ?? [0, 0, 0], quat ?? eulerToQuat(rot?.[0] ?? 0, rot?.[1] ?? 0, rot?.[2] ?? 0), s, out);
   },
   /** Position, quaternion and scale to a matrix. Offsets address packed joint or instance arrays. */
   compose(pos, quat, scale, out = new Float32Array(16), pOff = 0, qOff = 0, sOff = 0, outOff = 0) {
     let qx = quat[qOff], qy = quat[qOff + 1], qz = quat[qOff + 2], qw = quat[qOff + 3];
-    const len = Math.hypot(qx, qy, qz, qw);
+    const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw); // faster than hypot(), and it runs for every object that moves
     if (len > 1e-12) { qx /= len; qy /= len; qz /= len; qw /= len; } else { qx = qy = qz = 0; qw = 1; }
     const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
     const xx = qx * x2, xy = qx * y2, xz = qx * z2;

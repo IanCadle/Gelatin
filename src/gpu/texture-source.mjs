@@ -2,9 +2,15 @@
 // shaders a page without WebGPU should not download.
 const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
 const isGpuTex = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
-const toU8 = (v) => (v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null);
+const toU8 = (v) => {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer || Array.isArray(v)) return new Uint8Array(v);
+  return ArrayBuffer.isView(v) && !(v.BYTES_PER_ELEMENT > 1) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null;
+};
+/** Width and height of the picture itself: the `width` of an <img> is its size on the page. */
+export const pictureSize = (p) => [(p.naturalWidth ?? p.width) | 0, (p.naturalHeight ?? p.height) | 0];
 
-function sniffImageDimensions(bytes) {
+export function sniffImageDimensions(bytes) {
   const u = toU8(bytes);
   if (!u || u.length < 12) return { width: 0, height: 0, isKtx2: false };
   // KTX2 magic: AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A
@@ -43,77 +49,59 @@ function sniffImageDimensions(bytes) {
   return { width: 0, height: 0, isKtx2: false };
 }
 
-function mergeTexMeta(base, ref) {
-  if (!base || !ref || typeof ref !== 'object') return base;
-  const out = { ...base };
-  if (ref.scale !== undefined) out.scale = ref.scale;
-  if (ref.strength !== undefined) out.strength = ref.strength;
-  if (ref.srgb !== undefined) out.srgb = ref.srgb;
-  if (ref.texCoord !== undefined) out.texCoord = ref.texCoord;
-  const wS = ref.wrapS ?? ref.sampler?.wrapS;
-  const wT = ref.wrapT ?? ref.sampler?.wrapT;
-  if (wS !== undefined && out.wrapS === undefined) out.wrapS = wS;
-  if (wT !== undefined && out.wrapT === undefined) out.wrapT = wT;
-  return out;
-}
+const KTX2 = 'a KTX2 picture can only be shown from a GLB, loaded with loadGLB(file, { ktx2Transcoder })';
 
-export function resolveExternalTexSource(ref, scene) {
-  if (ref == null) return null;
-  if (typeof ref === 'number') { const s = scene?.textures?.[ref] ?? scene?.images?.[ref]; return s ? resolveExternalTexSource(s, scene) : null; }
-  if (typeof ref === 'string') {
-    const url = ref.trim();
-    return url ? { url, bitmap: null, rgba: null, bytes: null, gpuTexture: null, width: 0, height: 0, key: `url:${url}` } : null;
-  }
-  if (typeof ref !== 'object') return null;
-  if (isDrawable(ref)) {
-    const w = (ref.width || ref.naturalWidth || 0) | 0, h = (ref.height || ref.naturalHeight || 0) | 0;
-    return { bitmap: ref, rgba: null, bytes: null, gpuTexture: null, url: null, width: w, height: h, key: ref };
-  }
-  if (isGpuTex(ref)) {
-    return { gpuTexture: ref, bitmap: null, rgba: null, bytes: null, url: null, width: ref.width | 0, height: ref.height | 0, key: ref };
-  }
-  if (ref instanceof ArrayBuffer || ArrayBuffer.isView(ref)) {
-    const bytes = toU8(ref);
-    const sn = sniffImageDimensions(bytes);
-    return { bytes, bitmap: null, rgba: null, gpuTexture: null, url: null, mimeType: 'image/png', width: sn.width, height: sn.height, isKtx2: sn.isKtx2, key: ref };
-  }
+/**
+ * The picture behind a material's texture slot, in one form for every renderer: pixels (`rgba`), a `bitmap` to copy, a `gpuTexture`,
+ * or a file to decode (`bytes`, which can be a Blob, or `url`). `key` is the same for everything that uses the same picture.
+ * Null when there is none to be had, after `refuse` is told why.
+ */
+export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(`A material's texture is left out: ${why}.`)) {
+  const no = (why) => { refuse(why); return null; };
+  const source = (key, parts) => ({ bitmap: null, rgba: null, bytes: null, gpuTexture: null, url: null, width: 0, height: 0, key, ...parts });
+  const listed = (entry, name) => (entry && entry !== ref ? resolveExternalTexSource(entry, scene, refuse) : no(`the scene has no ${name}`));
+  const textureAt = (i) => listed(scene?.textures?.[i] ?? scene?.images?.[i], `texture ${i}`);
+  const web = (url) => (url ? source(`url:${url}`, { url }) : no('its URL is empty'));
+  const drawn = (bitmap) => {
+    const [width, height] = pictureSize(bitmap);
+    // An <img> has no size until it has loaded.
+    return width > 0 && height > 0 || typeof bitmap.decode === 'function' ? source(bitmap, { bitmap, width, height }) : no('the picture is 0 pixels wide or high, or was closed');
+  };
+  const file = (data, type) => {
+    if (data instanceof Blob) {
+      return type === 'image/ktx2' || data.type === 'image/ktx2' || /\.ktx2$/i.test(data.name) ? no(KTX2) : source(data, { bytes: data, mimeType: type ?? (data.type || 'image/png') });
+    }
+    const bytes = toU8(data), { width, height, isKtx2 } = sniffImageDimensions(bytes);
+    if (!bytes?.length) return no('its bytes are not those of a file: give a Blob, an ArrayBuffer or a Uint8Array');
+    return isKtx2 || type === 'image/ktx2' ? no(KTX2) : source(data, { bytes, mimeType: type ?? 'image/png', width, height });
+  };
 
-  if (ref.texture && isGpuTex(ref.texture)) {
-    return mergeTexMeta({ gpuTexture: ref.texture, bitmap: null, rgba: null, bytes: null, url: null, width: ref.texture.width | 0, height: ref.texture.height | 0, key: ref.texture }, ref);
-  }
+  if (typeof ref === 'number') return textureAt(ref);
+  if (typeof ref === 'string' || ref instanceof URL) return web(String(ref).trim());
+  if (!ref || typeof ref !== 'object') return no(`${ref} is not a picture`);
+  if (isDrawable(ref)) return drawn(ref);
+  if (isGpuTex(ref)) return source(ref, { gpuTexture: ref, width: ref.width, height: ref.height });
+  if (ref instanceof ArrayBuffer || ArrayBuffer.isView(ref) || ref instanceof Blob) return file(ref);
 
-  const raw = ref.rgba || ref.bytes || ref.bitmap || ref.image || ref.data || ref.url || ref.uri;
-  if (!raw && typeof ref.index === 'number') {
-    const e = scene?.textures?.[ref.index] ?? scene?.images?.[ref.index];
-    const r = e && e !== ref ? resolveExternalTexSource(e, scene) : null;
-    return r ? mergeTexMeta(r, ref) : null;
-  }
-  if (!raw && typeof ref.imageIndex === 'number') {
-    const im = scene?.images?.[ref.imageIndex];
-    const r = im && im !== ref ? resolveExternalTexSource(im, scene) : null;
-    return r ? mergeTexMeta(r, ref) : null;
-  }
-  if (ref.image && !ref.rgba && !ref.bytes && !ref.bitmap) {
-    const r = resolveExternalTexSource(ref.image, scene);
-    return r ? mergeTexMeta(r, ref) : null;
-  }
-
-  const rgba = ref.rgba ?? (ref.data && ref.width > 0 && ref.height > 0 ? ref.data : null);
-  const rawBytes = ref.bytes ?? (!rgba && ref.data ? ref.data : null);
-  const bytes = rawBytes ? toU8(rawBytes) : null;
-  const url = typeof ref.url === 'string' ? ref.url.trim() : (typeof ref.uri === 'string' ? ref.uri.trim() : null);
-
-  if (rgba || bytes || ref.bitmap || url) {
-    const sn = bytes && !(ref.width > 0 && ref.height > 0) ? sniffImageDimensions(bytes) : { width: 0, height: 0, isKtx2: false };
-    const bm = ref.bitmap ?? null;
-    const w = (ref.width || (bm ? (bm.width || bm.naturalWidth || 0) : 0) || sn.width || 0) | 0;
-    const h = (ref.height || (bm ? (bm.height || bm.naturalHeight || 0) : 0) || sn.height || 0) | 0;
-    const key = bm ?? rgba ?? rawBytes ?? (url ? `url:${url}` : ref);
-    return mergeTexMeta({
-      bitmap: bm, rgba, bytes, gpuTexture: null, url: url || null,
-      mimeType: ref.mimeType ?? 'image/png', width: w, height: h,
-      isKtx2: sn.isKtx2 || ref.mimeType === 'image/ktx2', key,
-    }, ref);
-  }
-  return null;
+  const pixels = ref.rgba ?? (ref.width > 0 && ref.height > 0 ? ref.data : null), bytes = ref.bytes ?? ref.data, url = ref.url ?? ref.uri;
+  const found = () => {
+    if (isGpuTex(ref.texture)) return source(ref.texture, { gpuTexture: ref.texture, width: ref.texture.width, height: ref.texture.height });
+    if (pixels) {
+      const rgba = toU8(pixels), width = ref.width | 0, height = ref.height | 0, needs = width * height * 4;
+      if (!rgba) return no('its pixels are not bytes: give a Uint8Array with red, green, blue and alpha from 0 to 255');
+      if (!(width > 0 && height > 0)) return no('its pixels need a width and a height');
+      return rgba.length < needs ? no(`${width} x ${height} pixels need ${needs} bytes, and it has ${rgba.length}`) : source(pixels, { rgba, width, height });
+    }
+    if (bytes) return file(bytes, ref.mimeType);
+    if (ref.bitmap) return drawn(ref.bitmap);
+    if (ref.image) return resolveExternalTexSource(ref.image, scene, refuse);
+    if (ref.ktx2) return no(KTX2);
+    if (url) return web(String(url).trim());
+    if (typeof ref.index === 'number') return textureAt(ref.index);
+    if (typeof ref.imageIndex === 'number') return listed(scene?.images?.[ref.imageIndex], `image ${ref.imageIndex}`);
+    return no('it is not a picture: give a URL, a File or Blob, the bytes of a file, { rgba, width, height }, an image, a canvas or a texture');
+  };
+  const picture = found();
+  if (picture && ref.srgb !== undefined) picture.srgb = ref.srgb;
+  return picture;
 }

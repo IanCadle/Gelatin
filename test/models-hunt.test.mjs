@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyTwoBoneIK, createAnimationClip, createAnimationMixer, createSkeleton } from '../src/anim/index.mjs';
-import { createScene, mat4, packCompactScatter, transformBounds } from '../src/core/index.mjs';
+import { createScene, entryTransform, mat4, packCompactScatter, transformBounds } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
 import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
 import { resolveExternalTexSource } from '../src/gpu/texture-source.mjs';
@@ -178,7 +178,7 @@ test('a scene can be animated by the ids of its objects', () => {
   mixer.addClip(createAnimationClip('open', [{ target: 'door', path: 'translation', times: [0, 1], values: [0, 0, 0, 2, 0, 0] }]));
   mixer.play('open');
   mixer.update(0.5);
-  near(at(door.matrix), [1, 0, 0]);
+  near(at(entryTransform(door).matrix), [1, 0, 0]);
 });
 
 test('a picture beside a .gltf file is loaded once, from where the file is', async (t) => {
@@ -203,7 +203,7 @@ test('the matrix and mesh of a skinned object give its real place and size, what
     scenes: [{ nodes: [0] }], scene: 0,
     meshes: [{ primitives: [{ attributes: { POSITION: b.floats(TRIANGLE), NORMAL: b.floats(UP), JOINTS_0: joints, WEIGHTS_0: weights } }] }],
   }));
-  const box = transformBounds(object.mesh.bounds, object.matrix);
+  const box = transformBounds(object.mesh.bounds, entryTransform(object).matrix);
   near([...box.min, ...box.max], [5, 0, 0, 6, 1, 0]);
 });
 
@@ -213,4 +213,14 @@ test('inverse kinematics refuses a target that is no place and joints that are n
   assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', [0.2, 0.4, 0], [0, NaN, 0]), /polePos must be/);
   assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'foot', 'knee', [0.2, 0.4, 0]), /must hang below/);
   assert.equal(applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', [0.2, 0.4, 0]).reached, true);
+});
+
+test('exportGLB writes the pixels behind `image`, and names the material whose picture it cannot read', () => {
+  const rgba = new Uint8Array(16).fill(200), used = (baseColorTexture) => ({ objects: [{ id: 'a', mesh: box, material: 'm' }], materials: [{ id: 'm', baseColorTexture }] });
+  assert.equal(parseGLB(quietly(() => exportGLB(used({ image: { rgba, width: 2, height: 2 } })))).textures.length, 1);
+  for (const [i, picture] of [new Blob([rgba]), { url: 'https://example.com/a.png' }].entries()) {
+    const scene = used(picture);
+    scene.materials[0].id = scene.objects[0].material = `paint${i}`;
+    assert.match(warningsOf(() => exportGLB(scene)).join(), new RegExp(`picture of material "paint${i}" is left out`));
+  }
 });

@@ -1,7 +1,8 @@
 // Where real shapes meet. The solver thinks in boxes; here a node's own triangles say how far it can move before it
 // touches, how high its surface is at a point, and how far a turned shape really reaches.
 
-import { mat4, transformBounds, vec3 } from '../core/index.mjs';
+import { computeBounds, mat4, transformBounds, vec3 } from '../core/index.mjs';
+import { buildBVH, walkBVH } from '../sim/bvh.mjs';
 import { moveToGap, obbTopYAt } from './boxes.mjs';
 import { unit } from './frames.mjs';
 
@@ -12,33 +13,25 @@ const LINEAR = [0, 1, 2, 4, 5, 6, 8, 9, 10];
 const turnKey = (m) => LINEAR.map((k) => m[k]).join();
 const isUnturned = (m) => [1, 2, 4, 6, 8, 9].every((k) => Math.abs(m[k]) < 1e-12);
 
-const reaches = new WeakMap(); // mesh -> bounds by turn, around the origin
+const reaches = new WeakMap(); // node -> its bounds around its own origin, for the turn it had last
 
 /** World bounds of a node: around the shape itself, not around its turned box, which a leaning cylinder does not fill. */
 export function boundsOf(n) {
   const mesh = meshOf(n), m = n.matrix;
   if (!mesh || isUnturned(m)) return transformBounds(n.localBounds, m);
-  if (!reaches.has(mesh)) reaches.set(mesh, new Map());
-  const known = reaches.get(mesh), key = turnKey(m);
-  if (!known.has(key)) {
-    if (known.size >= 256) known.clear();
-    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity], p = mesh.positions;
-    for (let i = 0; i + 2 < p.length; i += 3) {
-      for (let k = 0; k < 3; k++) {
-        const v = m[k] * p[i] + m[k + 4] * p[i + 1] + m[k + 8] * p[i + 2];
-        if (v < min[k]) min[k] = v;
-        if (v > max[k]) max[k] = v;
-      }
-    }
-    known.set(key, { min, max });
+  const key = turnKey(m);
+  if (reaches.get(n)?.key !== key) {
+    const p = mesh.positions, turned = new Float64Array(p.length);
+    for (let i = 0; i < p.length; i++) { const at = i - (i % 3), k = i % 3; turned[i] = m[k] * p[at] + m[k + 4] * p[at + 1] + m[k + 8] * p[at + 2]; }
+    reaches.set(n, { key, ...computeBounds(turned) });
   }
-  const { min, max } = known.get(key), at = [m[12], m[13], m[14]];
+  const { min, max } = reaches.get(n), at = [m[12], m[13], m[14]];
   return transformBounds({ min: vec3.add(min, at), max: vec3.add(max, at) }, mat4.identity());
 }
 
 /**
  * The triangles of a mesh seen along `way`. A corner is [u, v, h]: h along it, u and v across it, from the node's
- * origin. Triangles seen edge-on are left out. The rest are in a grid over u and v, highest first.
+ * origin. Triangles seen edge-on are left out. The rest are listed highest first, and in a tree.
  */
 function project({ positions: p, indices }, m, way) {
   const right = vec3.normalize(vec3.cross(unit(Math.abs(way[1]) > 0.9 ? 0 : 1), way));
@@ -58,14 +51,17 @@ function project({ positions: p, indices }, m, way) {
     if (Math.abs(area) > 1e-12 * width * width) tris.push({ t: area > 0 ? t : [t[0], t[2], t[1]], u: span(t, 0), v: span(t, 1), h: span(t, 2) });
   }
   tris.sort((a, b) => b.h[1] - a.h[1]);
-  const n = Math.max(1, Math.min(64, Math.round(Math.sqrt(tris.length / 4)))), cell = width / n || 1;
-  const cells = Array.from({ length: n * n }, () => []);
-  const index = (x, from) => Math.max(0, Math.min(n - 1, Math.floor((x - from) / cell)));
-  /** Visit each list of triangles in the grid that may touch a rectangle, until one visit returns true. */
-  const search = (u, v, visit) => {
-    for (let i = index(u[0], u0); i <= index(u[1], u0); i++) for (let j = index(v[0], v0); j <= index(v[1], v0); j++) if (visit(cells[i * n + j])) return;
-  };
-  for (const tri of tris) search(tri.u, tri.v, (list) => void list.push(tri));
+  const tree = buildBVH({ positions: tris.flatMap((tri) => tri.t.flat()), indices: Uint32Array.from({ length: tris.length * 3 }, (_, i) => i) });
+  const { bvhMin: lo, bvhMax: hi, triOrder } = tree, slack = 1e-6 * Math.max(width, ...hi.subarray(0, 3).map(Math.abs)); // the boxes are rounded
+  /** Visit the triangles that may be over a rectangle and reach above `floor()`, the higher ones first. */
+  const search = (u, v, floor, visit) => walkBVH(
+    tree,
+    (node) => {
+      const i = node * 3;
+      return lo[i] - slack > u[1] || hi[i] + slack < u[0] || lo[i + 1] - slack > v[1] || hi[i + 1] + slack < v[0] || hi[i + 2] + slack <= floor() ? -1 : Math.max(0, hi[2] - hi[i + 2]);
+    },
+    (start, end) => { for (let k = start; k < end; k++) visit(tris[triOrder[k]]); },
+  );
   return { axes, tris, width, search };
 }
 
@@ -116,13 +112,9 @@ export function createSurfaces() {
       const low = tri.h[0] + dh;
       if (a.tris.length === 0 || a.tris[0].h[1] - low <= best) continue;
       const moved = tri.t.map((c) => [c[0] + du, c[1] + dv]);
-      a.search(u, v, (list) => {
-        for (const other of list) {
-          if (other.h[1] - low <= best) return false;
-          if (other.u[0] > u[1] || other.u[1] < u[0] || other.v[0] > v[1] || other.v[1] < v[0]) continue;
-          for (const p of shared(moved, other.t, seam) ?? []) best = Math.max(best, heightOver(other, p) - heightOver(tri, [p[0] - du, p[1] - dv]) - dh);
-        }
-        return false;
+      a.search(u, v, () => best + low, (other) => {
+        if (other.h[1] - low <= best || other.u[0] > u[1] || other.u[1] < u[0] || other.v[0] > v[1] || other.v[1] < v[0]) return;
+        for (const p of shared(moved, other.t, seam) ?? []) best = Math.max(best, heightOver(other, p) - heightOver(tri, [p[0] - du, p[1] - dv]) - dh);
       });
     }
     return best === -Infinity ? null : best;
@@ -144,15 +136,12 @@ export function createSurfaces() {
       if (!a?.tris.length) return obbTopYAt(node.obb, x, z);
       const from = origin(node, a), world = [a.axes[0][0] * x + a.axes[0][2] * z, a.axes[1][0] * x + a.axes[1][2] * z];
       const p = [world[0] - from[0], world[1] - from[1]];
-      let best = null;
-      a.search([p[0], p[0]], [p[1], p[1]], (list) => {
-        for (const tri of list) {
-          if (best !== null && tri.h[1] <= best) break;
-          const [q, r, s] = tri.t, slack = -1e-9 * a.width * a.width;
-          if (cross(q, r, p) >= slack && cross(r, s, p) >= slack && cross(s, q, p) >= slack) best = Math.max(best ?? -Infinity, heightOver(tri, p));
-        }
+      let best = -Infinity;
+      a.search([p[0], p[0]], [p[1], p[1]], () => best, (tri) => {
+        const [q, r, s] = tri.t, slack = -1e-9 * a.width * a.width;
+        if (cross(q, r, p) >= slack && cross(r, s, p) >= slack && cross(s, q, p) >= slack) best = Math.max(best, heightOver(tri, p));
       });
-      return best === null ? null : best + from[2];
+      return best === -Infinity ? null : best + from[2];
     },
   };
 }

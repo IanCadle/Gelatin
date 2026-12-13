@@ -1,4 +1,4 @@
-import { closestName } from '../core/index.mjs';
+import { didYouMean } from '../core/index.mjs';
 
 /**
  * Throw when `opts` is not an options object, has a key the function does not know, a number that
@@ -16,7 +16,16 @@ export function validateOpts(fnName, opts, allowed, choices = {}, limits = []) {
       throw new RangeError(`${fnName}: ${k} must be ${choices[k].map((c) => `'${c}'`).join(' or ')}, got ${JSON.stringify(opts[k])}`);
     }
     if (allowed.has(k)) continue;
-    const near = closestName(k, allowed);
-    throw new TypeError(`${fnName}: unknown option "${k}"${near ? ` (did you mean "${near}"?)` : ''}. Valid options: ${[...allowed].join(', ')}`);
+    throw new TypeError(`${fnName}: unknown option "${k}".${didYouMean(k, allowed)} Valid options: ${[...allowed].join(', ')}`);
   }
+}
+
+const MAX_VERTICES = 4194304; // about 8 million triangles, and seconds of work
+export const MAX_OUTLINE = 65536; // filling an outline takes time with the square of its points
+
+/** Throw when the named settings ask for more `what` than a page can make without freezing: mostly a typo. */
+export function checkAmount(fnName, settings, amount, limit = MAX_VERTICES, what = 'vertices') {
+  if (amount <= limit) return;
+  const given = Object.entries(settings).map(([k, v]) => `${k} ${v}`).join(' and ');
+  throw new RangeError(`${fnName}: ${given} would make about ${amount} ${what}, and the limit is ${limit}. Use less detail, or split the shape into several meshes.`);
 }

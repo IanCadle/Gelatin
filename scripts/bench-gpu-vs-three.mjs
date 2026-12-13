@@ -1,21 +1,20 @@
 #!/usr/bin/env node
 // Gelatin 4 vs Three.js r187 — Real Hardware RTX 3060 WebGPU Head-to-Head Benchmark
 // Runs uncapped GPU-synchronized (`device.queue.onSubmittedWorkDone()`) benchmarks in live headless Chrome:
-//   1. Wire Size (esbuild browser ESM minify + Brotli q11)
-//   2. Cold Meshlet + Multi-LOD Preprocess Build Time on identical 125,440-tri sculpture mesh
-//   3. Benchmark 1 — Multi-Scale Nanite Stress Ladder:
+//   1. Cold Meshlet + Multi-LOD Preprocess Build Time on identical 125,440-tri sculpture mesh
+//   2. Benchmark 1 — Multi-Scale Nanite Stress Ladder:
 //      - Tier 1:   2.0M tris (   16 instances, 4x4 gallery — Close / Mid / Far + side-by-side Beauty & Cluster PNGs)
 //      - Tier 2:  25.1M tris (  200 instances, 20x10 sculptural field)
 //      - Tier 3: 100.4M tris (  800 instances, 40x20 sculptural expanse)
 //      - Tier 4: 501.8M tris (4,000 instances, 64x64 megalith city)
 //      Three.js r187 WebGPURenderer + MeshletDrawingPipeline + static BundleGroup
 //      vs Gelatin 4 WebGpuCinemaRenderer + @gelatin/engine/meshlet
-//   4. Benchmark 2 — Matched Scene (129x129 Terrain + 400 Rocks + 25,000 Grass Blades, 1280x720):
+//   3. Benchmark 2 — Matched Scene (129x129 Terrain + 400 Rocks + 25,000 Grass Blades, 1280x720):
 //      - Gelatin 4 WebGPU (400 naive scene.add rocks -> GPU auto-instanced + 25K compact scatter grass)
 //      - Three.js r187 WebGPURenderer (tuned: InstancedMesh rocks + InstancedMesh grass)
 //      - Three.js r187 WebGPURenderer (untuned: 400 separate Mesh rocks + InstancedMesh grass)
 //      Tested BOTH With Post Effects ON and No Post Effects.
-//   5. Benchmark 3 (shadowed, textured meshlets) and Benchmark 4 (Hi-Z occlusion)
+//   4. Benchmark 3 (shadowed, textured meshlets) and Benchmark 4 (Hi-Z occlusion)
 //
 // Every timed frame is forced and counted (scripts/frames.mjs): a frame that is not drawn stops the run.
 //   --only build,ladder,scene2,shadows,city   run some parts (default: all; with --cpu: scene2)
@@ -24,7 +23,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { build } from 'esbuild';
 import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
 
@@ -34,91 +32,11 @@ const PARTS = new Set(option('--only', CPU ? 'scene2' : 'build,ladder,scene2,sha
 const DIST_DIR = path.join(ROOT, 'dist');
 const SHOTS_DIR = path.join(DIST_DIR, 'shots');
 
-const kb = (bytes) => Number((bytes / 1024).toFixed(2));
-
-function brotliSize(buf) {
-  return brotliCompressSync(buf, {
-    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length;
-}
-
 // ============================================================================
-// 1. Measure Wire Sizes (Brotli q11) & Build In-Memory Three.js r187 Bundle
+// Three.js r187 with its add-ons, as one module for the page (sizes of downloads: scripts/build-bundle.mjs)
 // ============================================================================
-async function buildWireSizesAndBrowserBundle() {
-  const wireTargets = [
-    {
-      key: 'gelatin4_webgpu_meshlet',
-      label: 'Gelatin 4 WebGPU + @gelatin/engine/meshlet',
-      stdin: `export * from './src/gpu/index.mjs'; export * from './src/meshlet/index.mjs';`,
-    },
-    {
-      key: 'gelatin4_viewer_meshlet',
-      label: 'Gelatin 4 Viewer + @gelatin/engine/meshlet',
-      stdin: `export * from './src/viewer/index.mjs'; export * from './src/meshlet/index.mjs';`,
-    },
-    {
-      key: 'three_r187_webgpu_meshlet',
-      label: 'Three.js r187 WebGPU + MeshletDrawingPipeline (+ meshopt WASM)',
-      stdin: `
-        export {
-          WebGPURenderer, Scene, PerspectiveCamera, BufferGeometry, BufferAttribute,
-          Float32BufferAttribute, Mesh, BundleGroup, MeshStandardMaterial,
-          DirectionalLight, HemisphereLight, Color, Vector3, AgXToneMapping,
-        } from 'three/webgpu';
-        export { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
-        export { createMeshlets, ready as clusterProcessingReady } from 'three/addons/utils/MeshletGeometryUtils.js';
-      `,
-    },
-    {
-      key: 'three_r187_webgpu_post',
-      label: 'Three.js r187 WebGPU + RenderPipeline (GTAO + Bloom)',
-      stdin: `
-        export {
-          WebGPURenderer, RenderPipeline, Scene, PerspectiveCamera, BufferGeometry, BufferAttribute,
-          Mesh, InstancedMesh, MeshStandardMaterial, DirectionalLight, HemisphereLight,
-          Color, Vector3, Quaternion, Euler, Matrix4, AgXToneMapping, PCFShadowMap, DoubleSide,
-        } from 'three/webgpu';
-        export { pass, vec4 } from 'three/tsl';
-        export { bloom } from 'three/addons/tsl/display/BloomNode.js';
-        export { ao } from 'three/addons/tsl/display/GTAONode.js';
-      `,
-    },
-  ];
-
-  const wireSizes = {};
-  for (const t of wireTargets) {
-    const out = await build({
-      stdin: { contents: t.stdin, resolveDir: ROOT, loader: 'js' },
-      bundle: true,
-      minify: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      target: 'es2022',
-      external: ['node:*'],
-    });
-    const raw = out.outputFiles[0].contents;
-    const br = brotliSize(raw);
-    wireSizes[t.key] = {
-      label: t.label,
-      rawBytes: raw.length,
-      rawKB: kb(raw.length),
-      brotliBytes: br,
-      brotliKB: kb(br),
-    };
-  }
-  wireSizes.ratios = {
-    threeMeshletVsGelatinWebgpuMeshlet: Number(
-      (wireSizes.three_r187_webgpu_meshlet.brotliBytes / wireSizes.gelatin4_webgpu_meshlet.brotliBytes).toFixed(2),
-    ),
-    threeMeshletVsGelatinViewerMeshlet: Number(
-      (wireSizes.three_r187_webgpu_meshlet.brotliBytes / wireSizes.gelatin4_viewer_meshlet.brotliBytes).toFixed(2),
-    ),
-  };
-
-  // In-memory browser bundle for the headless Chrome WebGPU benchmark harness (zero files written to repo!)
-  const browserBundleResult = await build({
+async function bundleThree() {
+  const { outputFiles } = await build({
     stdin: {
       contents: `
         export * as THREE from 'three/webgpu';
@@ -138,8 +56,7 @@ async function buildWireSizesAndBrowserBundle() {
     platform: 'browser',
     target: 'es2022',
   });
-  const threeBundleJs = Buffer.from(browserBundleResult.outputFiles[0].contents);
-  return { wireSizes, threeBundleJs };
+  return Buffer.from(outputFiles[0].contents);
 }
 
 // ============================================================================
@@ -1154,7 +1071,7 @@ window.__benchReady = true;
 // ============================================================================
 // 3. Ephemeral HTTP Server + Headless Chrome CDP Harness
 // ============================================================================
-const { wireSizes, threeBundleJs } = await buildWireSizesAndBrowserBundle();
+const threeBundleJs = await bundleThree();
 
 const server = await serve({ pages: { '/__bench.html': BENCH_HTML, '/__three_r187.mjs': threeBundleJs } });
 const chrome = await openChrome({ cpu: CPU });
@@ -1226,7 +1143,6 @@ try {
     timestamp: new Date().toISOString(),
     resolution: '1280x720',
     gpu: gpuInfo,
-    wireSizes,
     softwareRendering: CPU,
     preprocessBuild: preprocess,
     benchmark1_naniteLadder: ladder,
@@ -1251,15 +1167,8 @@ try {
   console.log(`  GPU: ${gpuInfo.vendor} / ${gpuInfo.architecture} / ${gpuInfo.description || gpuInfo.device}`);
   console.log(hr);
 
-  console.log('\n1. WIRE SIZE (esbuild browser ESM minify + Brotli q11)');
-  for (const k of ['gelatin4_webgpu_meshlet', 'gelatin4_viewer_meshlet', 'three_r187_webgpu_meshlet', 'three_r187_webgpu_post']) {
-    const w = wireSizes[k];
-    console.log(`   ${w.label.padEnd(64)} raw=${String(w.rawKB).padStart(7)} KB  brotli=${String(w.brotliKB).padStart(6)} KB`);
-  }
-  console.log(`   -> Three.js r187 Meshlet vs Gelatin 4 WebGPU+Meshlet: ${wireSizes.ratios.threeMeshletVsGelatinWebgpuMeshlet}x smaller on Gelatin 4`);
-
   if (preprocess) {
-  console.log(`\n2. COLD MESHLET + MULTI-LOD PREPROCESS BUILD (${preprocess.sourceTriangles.toLocaleString()} tris, identical sculpture mesh)`);
+  console.log(`\n1. COLD MESHLET + MULTI-LOD PREPROCESS BUILD (${preprocess.sourceTriangles.toLocaleString()} tris, identical sculpture mesh)`);
   console.log(`   Gelatin 4 buildMeshletHierarchy (${preprocess.gelatin4.lodLevels} LODs, ${preprocess.gelatin4.totalMeshlets} clusters): cold=${preprocess.gelatin4.coldMs} ms  median=${preprocess.gelatin4.medianMs} ms`);
   console.log(`   Three.js r187 createMeshlets    (${preprocess.threejs.lodLevels} LODs, ${preprocess.threejs.totalMeshlets} clusters): cold=${preprocess.threejs.coldMs} ms  median=${preprocess.threejs.medianMs} ms`);
   console.log(`   -> Gelatin 4 is ${preprocess.coldSpeedup}x faster cold (${preprocess.medianSpeedup}x faster warm median)`);
@@ -1267,7 +1176,7 @@ try {
   }
 
   if (PARTS.has('ladder')) {
-  console.log(`\n3. BENCHMARK 1 — MULTI-SCALE NANITE STRESS LADDER (4x MSAA, lodThreshold=1.5, uncapped onSubmittedWorkDone)`);
+  console.log(`\n2. BENCHMARK 1 — MULTI-SCALE NANITE STRESS LADDER (4x MSAA, lodThreshold=1.5, uncapped onSubmittedWorkDone)`);
   console.log(sub);
   console.log(`   [Tier 1 — 2,007,040 Tris (16 instances, 4x4 gallery)]`);
   console.log(`   ${'View'.padEnd(10)} ${'Gelatin4 Direct'.padStart(18)} ${'Gelatin4 Cinema'.padStart(18)} ${'Three r187 OccON'.padStart(18)} ${'Three r187 OccOFF'.padStart(18)} ${'G4 Cull %'.padStart(12)}`);
@@ -1308,7 +1217,7 @@ try {
   }
 
   if (scene2) {
-  console.log(`\n4. BENCHMARK 2 — MATCHED SCENE (129x129 Terrain + ${CPU ? '20 Rocks + 500' : '400 Rocks + 25,000'} Grass = ${scene2.withPostEffects.gelatin4.sceneStats?.totalTris.toLocaleString()} Tris)`);
+  console.log(`\n3. BENCHMARK 2 — MATCHED SCENE (129x129 Terrain + ${CPU ? '20 Rocks + 500' : '400 Rocks + 25,000'} Grass = ${scene2.withPostEffects.gelatin4.sceneStats?.totalTris.toLocaleString()} Tris)`);
   console.log(sub);
   for (const [label, grp] of [['WITH POST EFFECTS ON', scene2.withPostEffects], ['NO POST EFFECTS', scene2.noPostEffects]]) {
     console.log(`   [${label}]`);
@@ -1329,7 +1238,7 @@ try {
 
   if (shadows) {
   const { gelatin4: b3Gelatin, threejs: b3Three } = shadows;
-  console.log(`\n5. BENCHMARK 3 — SHADOWED + TEXTURED PBR MESHLETS (25.1M Tris, Shadows + PBR Textures ON on BOTH)`);
+  console.log(`\n4. BENCHMARK 3 — SHADOWED + TEXTURED PBR MESHLETS (25.1M Tris, Shadows + PBR Textures ON on BOTH)`);
   console.log(sub);
   const g3v = b3Gelatin.ok ? b3Gelatin.views?.overview : null;
   const t3v = b3Three.ok ? b3Three.views?.overview : null;
@@ -1340,7 +1249,7 @@ try {
 
   if (city) {
   const { hizOff: b4Off, hizOn: b4On } = city;
-  console.log(`\n6. BENCHMARK 4 — OCCLUDED CITY (25.1M Tris behind foreground wall · GPU Hi-Z Occlusion Culling)`);
+  console.log(`\n5. BENCHMARK 4 — OCCLUDED CITY (25.1M Tris behind foreground wall · GPU Hi-Z Occlusion Culling)`);
   console.log(sub);
   console.log(`   Gelatin 4 Hi-Z OFF                                ${b4Off.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4Off.uncappedFps)}fps)  visClusters=${b4Off.stats.visibleClusters}  occluded=${b4Off.stats.culledOcclusion}`);
   console.log(`   Gelatin 4 Hi-Z ON                                 ${b4On.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4On.uncappedFps)}fps)  visClusters=${b4On.stats.visibleClusters}  occluded=${b4On.stats.culledOcclusion}`);

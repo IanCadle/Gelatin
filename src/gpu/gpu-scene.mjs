@@ -186,7 +186,7 @@ export class GpuScene extends LiveScene {
     e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
     const d = new Float32Array(e.targets.length * vc * 8);
     e.targets.forEach((t, k) => {
-      const dp = t?.positions ?? t?.positionDeltas ?? t, dn = t?.normals ?? t?.normalDeltas;
+      const dp = t?.positions, dn = t?.normals;
       for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = dp?.[v * 3 + c] ?? 0; d[o + 4] = dn?.[v * 3 + c] ?? 0; }
     });
     this.put(this.morphBuffer, e.morphAt * 16, d);

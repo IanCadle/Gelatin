@@ -30,14 +30,16 @@ The names listed for core, field, geom, constraints, ir, viewer and wasm also co
 - `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `sdfFromOps`, `terrainMesh`, `text3D`, `raw`, `mergeMeshes`, `transformMesh`. Also grouped as `geom`. After moving vertices yourself: `computeNormals`, then `computeSurfaceDerivatives` for curvature and cavity.
 - `@gelatin/engine/constraints`: `constrain`, `solveConstraints`, `checkReachability`, `testObbOverlap` (two turned boxes), `computeGearRatioAngle` (where the second gear stands).
 - `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor`, `materializeIRToScene` (makes it drawable), `hashIR` (the same for the same content). A scene as JSON, with edits that can be checked first and undone.
-- `@gelatin/engine/viewer`: `mountViewer`, `renderSoftware`, `analyzeCoverage`, `OrbitCameraController` (for a frame loop of your own), `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
+- `@gelatin/engine/viewer`: `mountViewer`, `OrbitCameraController` (for a frame loop of your own), `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
+- `@gelatin/engine`: `renderSoftware`, `analyzeCoverage` (only here). A still picture without a page.
 - `@gelatin/engine/gpu`: `createProceduralStudioHDRI`, `sampleOceanHeight`, `sampleOceanState` (slope and drift too), `COMMON_WGSL` (shader helpers for passes of your own), and `WebGpuCinemaRenderer`, which is behind the viewer.
 - `@gelatin/engine/gltf`: `loadGLB`, `loadGLTF` (a JSON document and its buffers), `exportGLB`. `parseGLB` and `parseGLTF` answer at once, without files that need a decoder.
 - `@gelatin/engine/anim`: `createAnimationMixer`, `createAnimationClip(name, tracks)`, `createSkeleton`, `applyTwoBoneIK`.
 - `@gelatin/engine/sim`: `createSpatialWorld`, `createCharacterController`, `createInputManager` (keys and pointer as named actions), `createFixedLoop` (steps of equal length) need nothing; `createPhysicsWorld` needs Rapier. Without a world: `raycast` and `sphereCast` against `buildTrimeshBVH(positions, indices)`, and `createHeightfieldCollider` for the height of terrain.
 - `@gelatin/engine/fx`: `createParticleSystem` (WebGPU only), `createSpatialAudio`.
 - `@gelatin/engine/meshlet`: `buildMeshletHierarchy`, `buildTiledMeshletAssets` (terrain, in tiles), `attachMeshletRuntime` (WebGPU only), for meshes of 500,000 triangles and more.
-- `@gelatin/engine/wasm`: `loadAllWasm`, or only one of `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`; `isWasmLoaded`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`. Optional; each has a JavaScript copy.
+- `@gelatin/engine/wasm`: `loadAllWasm`, or only one of `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`; `isWasmLoaded`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`, `buildSdfMeshWasm`. Optional; each has a JavaScript copy.
+- Which mesher for distance fields: `geom.sdfMesh` (any function and box, best normals), or `buildSdfMeshWasm` when a list of `sdfFromOps` shapes is meshed again and again, as in an editor (several times faster).
 - `@gelatin/engine/agent`: `lintScene`, `formatCompactResult`, `startMcpServer`.
 
 ## 4. The viewer
@@ -80,6 +82,7 @@ if (conflicts.length) throw new Error(conflicts[0].message);
 const { matrix } = resolvedNodes.lamp; // scene.add('lamp', lamp, material, { matrix })
 ```
 Rules: `on`, `against`, `span`, `ground`, `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`. Gears are cookbook recipe 11.
+`ground` stands a thing on the terrain or `isGround: true` floor under it, or at height 0 when there is none. `on` and `against` let the real shapes touch; a subject with its own `pos` keeps that place across the target, one without goes to the middle.
 
 ### An animated model
 ```js

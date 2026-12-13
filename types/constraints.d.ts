@@ -37,8 +37,8 @@ export interface OnConstraintOptions {
   alignToNormal?: boolean;
 }
 /**
- * The subject rests where the real shapes meet. Across the target it keeps its own `pos` when it has one, and goes to the
- * middle when it has none. `uv`, `socket` or a sideways `offset` decides instead when given.
+ * The subject rests where the real shapes meet. Across the target it keeps its own `pos` when it has one. When it has none,
+ * its middle (for a gear its axle) goes over the middle of the target. `uv`, `socket` or a sideways `offset` decides instead when given.
  */
 export interface OnConstraint extends OnConstraintOptions {
   kind: 'on';
@@ -78,6 +78,7 @@ export interface SpanConstraintOptions {
 export interface SpanConstraint extends SpanConstraintOptions {
   kind: 'span';
   subject: string;
+  /** The top of the deck starts here: a point, a socket, or a node id, which stands for the origin of the node, often inside it. */
   from: AnchorRef;
   to: AnchorRef;
 }
@@ -371,6 +372,8 @@ export interface ConstraintConflict {
   errorMeters?: number;
   errorDegrees?: number;
   nodeId?: string;
+  /** OBB_OVERLAP: too many parts were close together, so only the boxes of these two were compared, not their shapes. */
+  boxesOnly?: boolean;
   /** Every node in a circle of rules. */
   nodes?: string[];
   /** Option or field that was not accepted. */

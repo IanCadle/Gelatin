@@ -4,7 +4,7 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, didYouMean, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  computeBounds, didYouMean, entryTransform, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
@@ -156,7 +156,7 @@ function viewOfDocument(raw, context, lint) {
   return {
     scene,
     solved: true,
-    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, pos: o.transform.pos })),
+    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, ...entryTransform(o) })),
     constraints: ir.layout.constraints,
     pins: Object.values(ir.pins),
     camera: lint.opts.camera ?? scene.camera,
@@ -167,6 +167,7 @@ function viewOfDocument(raw, context, lint) {
 // Notes of the solver about rules that hold, but may look wrong.
 const LAYOUT_HINTS = {
   against_not_flush: 'Set alignYaw: true on the constraint, or turn the object, so that the two faces meet flat',
+  span_end_inside: 'Give the object a socket on its top and span to "id.socket", span to a point, or set elevationOffset on the span',
   span_abutment_delta_y: 'Set slopePitch: true on the span, or bring both ends to the same height',
 };
 
@@ -176,17 +177,21 @@ function fromConflict(c) {
   if (c.code === 'PIN_CLEARANCE_VIOLATION') {
     return problem(c.code, c.offenderId, c.message, `Move "${c.offenderId}" at least ${c.requiredClearance}m away from "${c.pinNodeId}"; planPatch() suggests how`, severity);
   }
-  if (c.code === 'OBB_OVERLAP') return overlapProblem(c.nodeA, c.nodeB, c, c.coincident);
+  if (c.code === 'OBB_OVERLAP') return overlapProblem(c.nodeA, c.nodeB, c, c.coincident ? 'coincident' : c.boxesOnly ? 'unknown' : 'cross');
   const id = c.subject ?? c.nodeId ?? c.gearA ?? c.nodeA;
   return problem(c.code, typeof id === 'string' ? id : null, c.message, c.fixHint ?? 'Change or remove the constraint, or move one of the objects', severity);
 }
 
-function overlapProblem(a, b, { penetrationDepth, penetrationVector }, coincident) {
+const OVERLAP_KINDS = {
+  coincident: 'Two copies in the same place', cross: 'Overlap', unknown: 'Overlap of boxes; too many parts are close together to compare the shapes of them all',
+};
+
+function overlapProblem(a, b, { penetrationDepth, penetrationVector }, result) {
   return problem(
     'OBB_INTERPENETRATION', a,
-    `${coincident ? 'Two copies in the same place' : 'Overlap'}: "${a}" and "${b}" (depth=${penetrationDepth.toFixed(4)}m)`,
+    `${OVERLAP_KINDS[result]}: "${a}" and "${b}" (depth=${penetrationDepth.toFixed(4)}m)`,
     `Move "${b}" by [${fixed(penetrationVector)}], or set allowOverlap: true if this is intended`,
-    coincident ? 'error' : 'hint',
+    result === 'coincident' ? 'error' : 'hint',
   );
 }
 
@@ -247,10 +252,10 @@ function viewOfScene(input, context, lint) {
 /** The transform of an object, read as the engine does, or null after reporting why it cannot be read. */
 function readTransform(raw, name, id, sourceTag, lint) {
   try {
-    return normalizeTransform(raw.matrix ? { matrix: raw.matrix } : raw.transform ?? raw, null, name);
+    return entryTransform(raw, name);
   } catch (err) {
     const t = raw.transform ?? raw;
-    const broken = nonFinitePath([raw.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
+    const broken = nonFinitePath([t.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
     lint.add('error', broken ? 'NON_FINITE_VALUE' : 'INVALID_TRANSFORM', id, broken ? `${name} has NaN/Infinity in its transform` : err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians, scale: a number or [x, y, z]', sourceTag);
     return null;
   }
@@ -343,7 +348,7 @@ function checkOverlaps({ objects }, { contact }, crowded, lint) {
       const boxes = testObbOverlap(a.obb, b.obb, tolerance);
       if (!boxes.overlaps) continue;
       const result = test(a, b);
-      if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result === 'coincident'), a.sourceTag);
+      if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result), a.sourceTag);
     }
   }
 }

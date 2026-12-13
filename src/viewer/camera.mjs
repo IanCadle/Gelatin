@@ -2,7 +2,7 @@
 // prefers-reduced-motion support, automatic bounds framing, and dual WebGPU Reversed-Z / WebGL 2 matrices.
 
 import {
-  ANYTHING, AOV_MODES, clamp, computeBounds, DIRECTION, mat4, numberFrom, readOptions, transformBounds, TRIPLE, unpackCompactScatter, vec3, warnOnce,
+  ANYTHING, AOV_MODES, clamp, computeBounds, DIRECTION, entryTransform, mat4, numberFrom, readOptions, transformBounds, TRIPLE, unpackCompactScatter, vec3, warnOnce,
 } from '../core/index.mjs';
 
 /** Keys 0 to 7 pick these, in order. */
@@ -60,7 +60,7 @@ export function resolveBounds(input, { excludeWater = false } = {}) {
     }
   };
   const placed = ({ pos, rot, scale, quat }) => mat4.fromTRS(pos, rot, scale, quat);
-  for (const o of Array.isArray(input) ? input : input?.mesh ? [input] : input?.objects ?? []) include(o, () => [o.matrix ?? (o.transform ? placed(o.transform) : null)]);
+  for (const o of Array.isArray(input) ? input : input?.mesh ? [input] : input?.objects ?? []) include(o, () => [o.mesh ? entryTransform(o).matrix : null]);
   for (const s of input?.scatterLayers ?? []) include(s, ({ records }) => (Array.isArray(records) ? records : unpackCompactScatter(records)).map(placed));
   const corners = land.length ? land : water;
   if (corners.length) {
@@ -278,7 +278,7 @@ export class OrbitCameraController {
   }
 
   _fit(b, opts) {
-    const radius = Math.max(b.radius || 0, 0.05);
+    const radius = b.radius > 0 ? Math.max(b.radius, 1e-4) : 0.05;
     const aspect = opts.aspect ?? this.aspect;
     const halfV = this.fovY * 0.5;
     const halfH = Math.atan(Math.tan(halfV) * aspect);

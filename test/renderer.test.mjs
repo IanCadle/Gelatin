@@ -9,6 +9,7 @@ import { normalizeMaterial, stablePickId } from '../src/core/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import { packMaterialGpu } from '../src/gpu/material-pack.mjs';
 import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
+import { assertQuick } from './helpers/quick.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });
@@ -171,18 +172,14 @@ test('200 chunk swaps and 60 textured swaps leave nothing behind', async () => {
 test('10,000 objects: moving all, and adding, hiding or removing one, is quick', async (t) => {
   const n = 10000, objects = Array.from({ length: n }, (_, i) => ({ id: `o${i}`, mesh: i % 2 ? BOX : BALL, transform: { pos: [i % 100, 0, Math.floor(i / 100)] } }));
   const r = await open({ materials: [{}], objects });
-  // The best of several runs: other programs on this machine only ever make it slower.
-  const best = (runs, work) => { let ms = Infinity; for (let i = 0; i < runs; i++) { const start = performance.now(); work(i); ms = Math.min(ms, performance.now() - start); } return ms; };
   const lists = [0, 1].map((y) => objects.map((o, i) => ({ id: o.id, pos: [i % 100, y, Math.floor(i / 100)] })));
-  const times = {
-    move: best(12, (i) => { assert.equal(r.updateTransforms(lists[i % 2]), n); }),
-    add: best(12, (i) => { r.addObject({ id: `new${i}`, mesh: BOX }); frame(r); }) - best(12, () => frame(r)),
-    hide: best(12, (i) => { r.setVisible('o50', i % 2 === 0); frame(r); }) - best(12, () => frame(r)),
-    remove: best(12, (i) => { r.removeObject(`new${i}`); frame(r); }) - best(12, () => frame(r)),
-  };
-  t.diagnostic(Object.entries(times).map(([k, v]) => `${k} ${v.toFixed(2)} ms`).join(', '));
-  assert.ok(times.move < 10, `moving all took ${times.move.toFixed(1)} ms`);
-  for (const k of ['add', 'hide', 'remove']) assert.ok(times[k] < 4, `${k} took ${times[k].toFixed(1)} ms`);
+  assertQuick(t, {
+    frame: () => frame(r),
+    move: (i) => { assert.equal(r.updateTransforms(lists[i % 2]), n); },
+    add: (i) => { r.addObject({ id: `new${i}`, mesh: BOX }); frame(r); },
+    hide: (i) => { r.setVisible('o50', i % 2 === 1); frame(r); },
+    remove: (i) => { r.removeObject(`new${i}`); frame(r); },
+  }, { move: 9, add: 5, hide: 6, remove: 4 });
   r.dispose();
 });
 

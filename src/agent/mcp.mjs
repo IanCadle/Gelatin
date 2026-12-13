@@ -200,10 +200,14 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
     );
   }
 
-  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, and names such as NUL.png are devices. A
-  // folder whose name ends in a dot or a space can be made, but hardly ever opened or deleted again.
-  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => part.includes(':') || /[. ]$|^(con|prn|aux|nul|conin\$|conout\$|com[\d¹²³]|lpt[\d¹²³]) *(\.|$)/i.test(part))) {
-    throw new SandboxError('INVALID_PATH', `outPath "${userPath}" is not a regular file name on Windows`);
+  if (path.relative(rootReal, candidate).split(path.sep).some((part) => Buffer.byteLength(part) > 255)) {
+    throw new SandboxError('INVALID_PATH', 'outPath has a name longer than 255 bytes');
+  }
+
+  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, names such as NUL.png are devices, and some signs
+  // are not allowed. A folder whose name ends in a dot or a space can be made, but hardly ever opened or deleted again.
+  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => /[<>:"|?*\x01-\x1f]|[. ]$|^(con|prn|aux|nul|conin\$|conout\$|com[\d¹²³]|lpt[\d¹²³]) *(\.|$)/i.test(part))) {
+    throw new SandboxError('INVALID_PATH', `outPath "${userPath}" is not a regular file name on Windows. Use letters, digits, "-" and "_"`);
   }
 
   // A parent folder may be a link that leads out of the root.
@@ -213,6 +217,10 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
       'PATH_OUTSIDE_SANDBOX',
       `outPath "${userPath}" parent directory resolves outside sandbox root via symlink`
     );
+  }
+
+  if (!(await fs.stat(ancestorReal)).isDirectory()) {
+    throw new SandboxError('INVALID_PATH', `outPath "${userPath}" goes through "${path.basename(ancestorReal)}", which is a file, not a folder`);
   }
 
   // Only overwrite plain PNG files. A second hard link could belong to a file outside the root.

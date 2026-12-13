@@ -1,4 +1,5 @@
 // Spatial world and Rapier world, checked against the real Rapier and against plain brute-force geometry.
+import { entryTransform } from '../src/core/index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import RAPIER from '@dimforge/rapier3d-compat';
@@ -179,7 +180,7 @@ test('sim: syncToScene() moves the scene and what is on screen, on every backend
       near(body.pos[1], 1, 2e-3);
       near(crate.transform.pos, body.pos, 1e-6);
       near(crate.transform.rot, [0, 0.6, 0], 1e-2);
-      near([...crate.matrix], [...want], 1e-5);
+      near([...entryTransform(crate).matrix], [...want], 1e-5);
       if (backend === 'webgpu') {
         log.calls.length = 0;
         await viewer.advance(DT);
@@ -197,7 +198,9 @@ test('sim: syncToScene() says what is wrong with its arguments', () => {
   assert.throws(() => w.syncToScene(null), /first argument must be the scene/);
   assert.throws(() => w.syncToScene({ objects: [] }, NaN), /alpha/);
   assert.throws(() => w.syncToScene({ objects: [] }, 1, {}), /third argument must be the viewer/);
-  assert.throws(() => w.syncToScene({ objects: [{ id: 'a' }] }), /object "a" has no transform/);
+  const plain = { id: 'a' };
+  assert.equal(w.syncToScene({ objects: [plain] }), 1);
+  assert.deepEqual(plain.transform.scale, [1, 1, 1], 'plain data gets its place too');
 });
 
 // ------------------------------------------------------------------ triggers

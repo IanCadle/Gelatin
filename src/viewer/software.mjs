@@ -3,6 +3,7 @@
 import { AOV_MODES, aovName, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { asScene } from '../gpu/live-scene.mjs';
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
+import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
 import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
@@ -26,8 +27,8 @@ function imageOf(scene, item, loading, errors) {
     const image = { srgb };
     IMAGES.set(source.key, image);
     const read = (bitmap) => {
-      const canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(bitmap.width, bitmap.height) : document.createElement('canvas');
-      Object.assign(canvas, { width: bitmap.width, height: bitmap.height });
+      const [w, h] = pictureSize(bitmap), canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas');
+      Object.assign(canvas, { width: w, height: h });
       const context = canvas.getContext('2d', { willReadFrequently: true });
       context.drawImage(bitmap, 0, 0);
       Object.assign(image, { rgba: context.getImageData(0, 0, canvas.width, canvas.height).data, width: canvas.width, height: canvas.height });

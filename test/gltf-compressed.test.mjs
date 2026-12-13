@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { entryTransform } from '../src/core/index.mjs';
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 
@@ -509,7 +510,7 @@ test('KHR_mesh_quantization: SHORT normalized POSITION/NORMAL, UNSIGNED_SHORT UV
   const m1 = loaded.objects[1].mesh;
   assert.ok(m1.positions instanceof Float32Array);
   assert.deepEqual(Array.from(m1.positions), [0, 0, 0, 100, 0, 0, 0, 200, 0]);
-  assert.ok(Math.abs(loaded.objects[1].matrix[0] - 0.01) < 1e-6);
+  assert.ok(Math.abs(entryTransform(loaded.objects[1]).matrix[0] - 0.01) < 1e-6);
 });
 
 // ============================================================================

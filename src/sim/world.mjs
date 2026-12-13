@@ -1,11 +1,11 @@
 // The half of a world that does not depend on the backend: ids, input checks, triggers, queries, stepping, saving.
 
-import { closestName, quatToEuler, warnOnce } from '../core/index.mjs';
+import { closestName, moveEntry, warnOnce } from '../core/index.mjs';
 import { ALL_LAYERS, TRIGGER_KEYS, readBody, readHalfExtents } from './bodies.mjs';
 import { hitResult, noHit } from './casts.mjs';
 import { checkBits, checkKeys, checkNumber, checkPositive, checkRay, checkVector, idOf, idSet, readPose, readRotation } from './checks.mjs';
 import { FixedTimestepLoop } from './loop.mjs';
-import { NO_TURN, TURN_A, WORLD_AXES, max, quatToAxes, write } from './math.mjs';
+import { NO_TURN, WORLD_AXES, max, quatToAxes, write } from './math.mjs';
 import { checkSnapshot, stamp } from './snapshot.mjs';
 
 const NO_EVENTS = Object.freeze([]);
@@ -30,15 +30,8 @@ function syncToScene(bodies, scene, alpha, viewer) {
   bodies.each((id, objectId) => {
     const obj = byId.get(objectId);
     if (!obj) return;
-    const { transform, matrix } = obj;
-    if (!transform || !matrix) throw new TypeError(`syncToScene(): object "${obj.id}" has no transform. Add it with scene.add().`);
-    const { pos, quat } = bodies.transform(id, alpha, transform);
-    transform.rot = quatToEuler(quat);
-    quatToAxes(quat, 0, TURN_A, 0);
-    for (let axis = 0; axis < 3; axis++) {
-      for (let k = 0; k < 3; k++) matrix[axis * 4 + k] = TURN_A[axis * 3 + k] * transform.scale[axis];
-      matrix[12 + axis] = pos[axis];
-    }
+    const { pos, quat } = bodies.transform(id, alpha);
+    moveEntry(obj, { pos, quat });
     edits.push({ id: obj.id, pos, quat });
   });
 

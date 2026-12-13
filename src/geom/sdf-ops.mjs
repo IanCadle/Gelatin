@@ -1,7 +1,7 @@
 // Declarative signed distance fields: a list of plain objects becomes one distance function.
 // sdfMesh, the WASM kernel and its JavaScript fallback all read shapes through this file.
 
-import { closestName, mat4 } from '../core/index.mjs';
+import { didYouMean, mat4 } from '../core/index.mjs';
 import { validateOpts } from './util.mjs';
 
 /** Sizes each shape takes in `params`, with the defaults used when `params` is left out. */
@@ -22,8 +22,7 @@ export const SDF_OP_STRIDE = 18;
 function nameIndex(value, names, what, where) {
   const i = names.indexOf(value);
   if (i >= 0) return i;
-  const near = typeof value === 'string' ? closestName(value, names) : null;
-  throw new RangeError(`${where}: unknown ${what} ${JSON.stringify(value)}${near ? ` (did you mean "${near}"?)` : ''}. Valid: ${names.join(', ')}`);
+  throw new RangeError(`${where}: unknown ${what} ${JSON.stringify(value)}.${didYouMean(value, names)} Valid: ${names.join(', ')}`);
 }
 
 function vector(value, where) {

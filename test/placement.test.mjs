@@ -8,8 +8,10 @@ import { test } from 'node:test';
 
 import { lintScene } from '../src/agent/index.mjs';
 import { handleMcpRequest } from '../src/agent/mcp.mjs';
+import { entryTransform } from '../src/core/index.mjs';
 import { solveConstraints } from '../src/constraints/index.mjs';
 import { evaluateIR, materializeIRToScene, planPatch } from '../src/ir/index.mjs';
+import { createOverlapTest } from '../src/ir/mesh-check.mjs';
 
 const box = (width, height, length, more) => ({ generator: 'bevelBox', params: { width, height, length, bevel: 0 }, ...more });
 const ball = (radius, more) => ({ generator: 'sphere', params: { radius }, ...more });
@@ -17,9 +19,10 @@ const rule = (kind, subject, target, more) => ({ kind, subject, target, ...more 
 const doc = (base, ...constraints) => ({ base, layout: { constraints } });
 const near = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, `${what ?? ''} expected ${b}, got ${a}`);
 
+const matrixOf = (o) => entryTransform(o).matrix;
 /** World corners of an object. */
 function corners(o) {
-  const p = o.mesh.positions, m = o.matrix, out = [];
+  const p = o.mesh.positions, m = matrixOf(o), out = [];
   for (let i = 0; i < p.length; i += 3) out.push([0, 1, 2].map((k) => m[k] * p[i] + m[k + 4] * p[i + 1] + m[k + 8] * p[i + 2] + m[k + 12]));
   return out;
 }
@@ -45,7 +48,7 @@ test('ground() stands on the terrain or the floor of the document, not on y = 0'
   const hills = { generator: 'terrainMesh', params: { size: 40, resolution: 33, amplitude: 4, seed: 3 } };
   const scene = drawn(doc({ land: hills, post: ball(0.5, { pos: [6, 0, 5] }) }, rule('ground', 'post')));
   const post = scene.get('post');
-  near(bottom(post), topAt(scene.get('land'), post.matrix[12], post.matrix[14]), 0.2, 'post on the hill');
+  near(bottom(post), topAt(scene.get('land'), matrixOf(post)[12], matrixOf(post)[14]), 0.2, 'post on the hill');
 
   const room = drawn(doc({ slab: box(6, 0.4, 6, { pos: [0, 0.2, 0], isGround: true }), chair: box(1, 1, 1, { pos: [1, 5, 1] }) }, rule('ground', 'chair')));
   near(bottom(room.get('chair')), 0.4, 1e-6, 'chair on the slab');
@@ -57,7 +60,7 @@ test('on() and against() keep a position that was given, and use the middle when
     { table, a: box(0.2, 0.2, 0.2, { pos: [0.6, 0, -0.5] }), b: box(0.2, 0.2, 0.2), chair: box(0.4, 0.4, 0.4, { pos: [9, 0.2, 0.7] }) },
     rule('on', 'a', 'table'), rule('on', 'b', 'table'), rule('against', 'chair', 'table', { side: '+x' }),
   ));
-  const at = (id) => [12, 13, 14].map((k) => +scene.get(id).matrix[k].toFixed(6));
+  const at = (id) => [12, 13, 14].map((k) => +matrixOf(scene.get(id))[k].toFixed(6));
   assert.deepEqual([at('a'), at('b'), at('chair')], [[0.6, 1.1, -0.5], [0, 1.1, 0], [1.2, 0.2, 0.7]]);
   const d = doc({ table, a: box(0.2, 0.2, 0.2, { pos: [0.6, 0, 0] }) }, rule('on', 'a', 'table'));
   const plan = planPatch(d, { op: 'set_param', target: 'a', pos: [-0.6, 0, 0] });
@@ -68,12 +71,23 @@ test('on() and against() touch the real shape, not its box', () => {
   const angle = Math.PI / 6;
   // A ball of radius r rests on a slope with its middle r / cos(angle) above the surface, measured straight down.
   const ramp = drawn(doc({ ramp: box(6, 0.5, 4, { rot: [0, 0, angle] }), ball: ball(0.5) }, rule('on', 'ball', 'ramp')));
-  const m = ramp.get('ball').matrix;
+  const m = matrixOf(ramp.get('ball'));
   near(m[13] - topAt(ramp.get('ramp'), m[12], m[14]), 0.5 / Math.cos(angle), 5e-3, 'ball above the ramp');
   // Two round posts side by side touch where their middles are two radii apart. Off centre, that is less along x.
   const round = { generator: 'cylinder', params: { radius: 1, height: 1, segs: 96 } };
   const cups = drawn(doc({ a: round, b: { ...round, pos: [5, 0, 1] } }, rule('against', 'b', 'a', { side: '+x' })));
-  near(cups.get('b').matrix[12], Math.sqrt(3), 5e-3, 'post beside a post');
+  near(matrixOf(cups.get('b'))[12], Math.sqrt(3), 5e-3, 'post beside a post');
+});
+
+test('text sits in the middle of a board, and a deck that ends inside its supports is pointed out', () => {
+  const word = { generator: 'text3D', params: { text: 'STOP', size: 0.2, depth: 0.02 } }; // drawn from its bottom edge
+  const sign = drawn(doc({ board: box(2, 1, 0.1, { pos: [1, 2, 0] }), word }, rule('against', 'word', 'board', { side: '+z' })));
+  const middle = (o) => [0, 1].map((k) => { const c = corners(o).map((p) => p[k]); return (Math.min(...c) + Math.max(...c)) / 2; });
+  middle(sign.get('word')).forEach((v, k) => near(v, [1, 2][k], 1e-6, 'middle of the word'));
+
+  const posts = { a: box(1, 2, 1, { pos: [-5, 1, 0] }), b: box(1, 2, 1, { pos: [5, 1, 0] }), deck: box(1, 0.2, 1) };
+  const hints = (more) => codes(lintScene(doc(posts, { kind: 'span', subject: 'deck', from: 'a', to: 'b', ...more }))).filter((c) => c === 'SPAN_END_INSIDE').length;
+  assert.deepEqual([hints(), hints({ elevationOffset: 1 }), hints({ from: [-5, 2, 0], to: [5, 2, 0] })], [2, 0, 0]);
 });
 
 test('a thing that would land beside its target is an error that says what to do', () => {
@@ -91,6 +105,22 @@ test('overlaps are found at every size, and in boxes whose faces share a plane',
   // Two planks in a cross, flush at top and bottom: no edge of one goes through a face of the other.
   const cross = { base: { a: box(4, 1, 1), b: box(1, 1, 4) } };
   assert.ok(codes(lintScene(cross)).includes('OBB_INTERPENETRATION'));
+});
+
+test('hundreds of parts in one place are all compared by shape, and when there are too many the answer says so', () => {
+  const placed = (entries) => materializeIRToScene({ base: Object.fromEntries(entries.map((e, i) => [`p${i}`, e])) }).objects.map((o) => ({ ...o, matrix: matrixOf(o) }));
+  const answers = (objects, test) => objects.flatMap((a, i) => objects.slice(i + 1).map((b) => test(a, b)));
+  const pile = placed(Array.from({ length: 300 }, (_, i) => ball(0.5, { pos: [i * 1e-4, 0, 0] })));
+  assert.deepEqual([...new Set(answers(pile, createOverlapTest()))].sort(), ['coincident', 'cross']);
+
+  const ring = (majorR) => ({ generator: 'torus', params: { majorR, minorR: 0.01 } });
+  const rings = placed([ring(1), ring(1.03), ring(1.06)]);
+  assert.deepEqual(answers(rings, createOverlapTest()), ['none', 'none', 'none']);
+  assert.deepEqual(answers(rings, createOverlapTest(1)).at(-1), 'unknown');
+  const many = { base: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`r${i}`, ring(1 + i * 0.03)])) };
+  const [first] = evaluateIR(many).conflicts;
+  assert.equal(first.boxesOnly, true);
+  assert.match(first.message, /Too many parts are close together/);
 });
 
 test('rules that can never settle end with an answer', () => {
@@ -150,7 +180,7 @@ test('the checker measures the ground where an object stands', () => {
 test('an object moved after the scene was built is checked where it is now', () => {
   const scene = materializeIRToScene({ base: { a: box(1, 1, 1, { pos: [0, 0.5, 0] }) } });
   assert.ok(!codes(lintScene(scene)).includes('FLOATING_GEOMETRY'));
-  scene.objects[0].matrix[13] = 50;
+  scene.objects[0].transform.pos[1] = 50;
   assert.ok(codes(lintScene(scene)).includes('FLOATING_GEOMETRY'));
 });
 
@@ -183,10 +213,12 @@ test('an answer lists a hundred problems at most, the worst first, and counts th
 test('names that Windows changes or reserves are refused', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-names-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const outPath of ['sub./y.png', 'sub /y.png', 'CONIN$.png', 'COM\u00b9.png']) {
+  for (const outPath of ['sub./y.png', 'sub /y.png', 'CONIN$.png', 'COM\u00b9.png', 'a?.png', 'a|b.png', 'sub*/y.png', 'a\n.png']) {
     const answer = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath }, { root: dir, sandboxRoot: dir, cwd: dir });
     assert.match(answer.error?.message ?? 'written', /not a regular file name/, outPath);
   }
+  const long = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath: `${'x'.repeat(300)}.png` }, { root: dir, sandboxRoot: dir, cwd: dir });
+  assert.match(long.error?.message ?? 'written', /longer than 255 bytes/);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 

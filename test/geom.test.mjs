@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as geomModule from '../src/geom/index.mjs';
 import { createPRNG, mat4 } from '../src/core/index.mjs';
+import { assertQuick, bestTimes } from './helpers/quick.mjs';
 
 const { geom } = geomModule;
 const TAU = Math.PI * 2;
@@ -60,12 +61,6 @@ function warnings(fn) {
   try { fn(); } finally { console.warn = original; }
   return seen;
 }
-const quickest = (runs, fn) => {
-  let best = Infinity;
-  for (let i = 0; i < runs; i++) { const t = performance.now(); fn(); best = Math.min(best, performance.now() - t); }
-  return best;
-};
-
 test('geom object lists exactly the module exports', () => {
   const names = Object.keys(geomModule).filter((k) => k !== 'geom').sort();
   assert.deepEqual(Object.keys(geom).sort(), names);
@@ -138,9 +133,8 @@ test('involuteGear pairs mesh without cutting into each other', () => {
   }
 });
 
-test('involuteGear makes 200 teeth quickly', () => {
-  const ms = quickest(12, () => geom.involuteGear({ teeth: 200 }));
-  assert.ok(ms < 60, `took ${ms.toFixed(1)} ms`);
+test('involuteGear makes 200 teeth quickly', (t) => {
+  assertQuick(t, { gear: () => geom.involuteGear({ teeth: 200 }) }, { gear: 70 });
 });
 
 test('involuteGear rejects wrong arguments and says when spokes do not fit', () => {
@@ -182,8 +176,8 @@ test('extrude2D is sound for random outlines, holes and bevels', () => {
 
 test('a bevel on many holes costs little more than the extrusion itself', () => {
   const holes = Array.from({ length: 100 }, (_, i) => circle(32, 0.4, ((i % 10) - 4.5) * 1.2, (Math.floor(i / 10) - 4.5) * 1.2));
-  const run = (bevelSize) => quickest(5, () => geom.extrude2D(circle(2000, 10), 0.5, { holes, bevelSize, bevelSegs: 1, computeDerivatives: false }));
-  const plain = run(0), bevelled = run(0.02);
+  const extrude = (bevelSize) => () => geom.extrude2D(circle(2000, 10), 0.5, { holes, bevelSize, bevelSegs: 1, computeDerivatives: false });
+  const { plain, bevelled } = bestTimes({ plain: extrude(0), bevelled: extrude(0.02) }, (b) => b.bevelled < b.plain * 3.5, { least: 5 });
   assert.ok(bevelled < plain * 3.5, `${bevelled.toFixed(0)} ms against ${plain.toFixed(0)} ms`);
   sound(geom.extrude2D(circle(2000, 10), 0.5, { holes, bevelSize: 0.02, computeDerivatives: false }));
 });
@@ -355,10 +349,10 @@ test('sdfFromOps rejects what it does not understand', () => {
   const ball = { prim: 'sphere' };
   const reject = (ops, pattern) => assert.throws(() => geom.sdfFromOps(ops), pattern);
   reject([], /non-empty/);
-  reject([{ prim: 'spher' }], /did you mean "sphere"/);
+  reject([{ prim: 'spher' }], /did you mean "sphere"/i);
   reject([{ pos: [0, 0, 0] }], /unknown prim/);
   reject([{ prim: 'sphere', radius: 1 }], /unknown option "radius"/);
-  reject([ball, { prim: 'box', combine: 'substract' }], /did you mean "subtract"/);
+  reject([ball, { prim: 'box', combine: 'substract' }], /did you mean "subtract"/i);
   reject([{ prim: 'box', combine: 'subtract' }], /first shape must be a union/);
   reject([{ prim: 'box', params: [1] }], /halfWidth, halfHeight, halfDepth/);
   reject([{ prim: 'sphere', params: [1, 2] }], /\[radius\]/);

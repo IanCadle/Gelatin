@@ -6,7 +6,8 @@ import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
   TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
-import { Index, moveRecord, placeRecord, SceneRecords, showTransform } from './scene-records.mjs';
+import { Index, moveRecord, placeRecord, SceneRecords } from './scene-records.mjs';
+import { resolveExternalTexSource } from './texture-source.mjs';
 
 /** Warn, and answer false: what a refused edit returns. */
 export const refuse = (text) => { warnOnce(text.replace('[Gelatin4] ', '')); return false; };
@@ -87,7 +88,7 @@ export class LiveScene {
   openGeometry(e) {
     const m = e.source, b = computeBounds(m.positions);
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
-    e.targets = m.morphTargets ?? m.targets ?? [];
+    e.targets = m.morphTargets ?? [];
     e.deforms = Boolean(m.joints || e.targets.length);
     // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
     const n = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
@@ -199,6 +200,10 @@ export class LiveScene {
     if (!patch || typeof patch !== 'object') return refuse(`${call}("${ref}") needs an object with the settings to change.`);
     const bad = patch.uniforms && !patch.fieldGraph && uniformProblem(found.look.fieldGraph, patch.uniforms);
     if (bad) return refuse(`${call}, material "${found.label}": ${bad} Nothing was changed.`);
+    for (const slot of TEXTURE_SLOTS) {
+      let why = '';
+      if (patch[slot] != null && !resolveExternalTexSource(patch[slot], this.scene, (reason) => { why = reason; })) return refuse(`${call}, material "${found.label}", ${slot}: ${why}. Nothing was changed.`);
+    }
     const { id: _, uniforms, ...rest } = patch;
     for (const key of warnUnknownKeys(rest, materialKeysFor(patch), `${call}("${ref}")`, REMOVED_MATERIAL_KEYS)) delete rest[key];
     if (found.look.fieldGraph && !patch.fieldGraph) {
@@ -325,8 +330,7 @@ export class LiveScene {
     const at = this.declared.indexOf(m);
     Object.assign(obj, { name: r.name, pickId: r.pickId, material: m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
     if (at < 0) delete obj.materialIndex;
-    for (const k of ['pos', 'rot', 'quat', 'scale']) delete obj[k];
-    showTransform(r);
+    moveRecord(r, obj.transform ?? obj);
     list.push(obj);
     this.added(r);
     return true;

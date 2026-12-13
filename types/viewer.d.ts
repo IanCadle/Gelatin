@@ -1,8 +1,7 @@
 /**
  * @module @gelatin/engine/viewer
  * Unified interactive 3D viewer (`mountViewer`), `<gelatin-viewer>` Shadow-DOM Custom Element,
- * accessible `OrbitCameraController`, WebGL 2 fallback renderer, and zero-GPU deterministic
- * software rasterizer (`renderSoftware`, `analyzeCoverage`).
+ * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
 import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
@@ -386,6 +385,7 @@ export interface ViewerHandle extends SceneEdits {
   /**
    * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
    * it again. On WebGL 2 and software it is drawn in software, so keep it small there. Null when nothing was drawn.
+   * After the graphics card was lost the picture is gone: draw it and set it again.
    */
   renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;
   runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
@@ -518,7 +518,7 @@ export interface FallbackTelemetry {
   deviceLost: boolean;
 }
 
-/** WebGL 2 fallback renderer. What it does not draw is named once in a warning. */
+/** What `viewer.renderer` is on WebGL 2. What it does not draw is named once in a warning. */
 export interface WebGl2FallbackRenderer extends SceneEdits {
   canvas: HTMLCanvasElement | null;
   backend: 'webgl2';
@@ -560,16 +560,3 @@ export declare function mountViewer(
 
 /** Register the `<gelatin-viewer>` Shadow-DOM Custom Element (safe no-op in SSR/Node). */
 export declare function defineGelatinElement(tagName?: string): (new () => GelatinViewerElement) | null;
-/** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */
-export declare function renderSoftware(
-  scene: RenderSceneInput | null,
-  camera?: RenderCameraInput | CameraState | null,
-  opts?: RenderSoftwareOptions,
-): SoftwareRenderResult;
-
-/** Compute per-object viewport pixel coverage, occlusion, and edge-clipping diagnostics from `pickIds`. */
-export declare function analyzeCoverage(
-  pickIds: Uint32Array,
-  idMap?: Map<number, unknown> | RenderSceneInput | readonly unknown[] | Record<string, unknown> | null,
-  opts?: CoverageAnalysisOptions,
-): CoverageReport;

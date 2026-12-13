@@ -1,7 +1,7 @@
 // Animation: whole imported models, skeletons, plain targets, clip checks.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mat4 } from '../src/core/index.mjs';
+import { entryTransform, eulerToQuat, mat4 } from '../src/core/index.mjs';
 import { createAnimationClip, createAnimationMixer, createSkeleton } from '../src/anim/index.mjs';
 import { parseGLB } from '../src/gltf/index.mjs';
 import { TRIANGLE, UP, channel, fakeViewer, glbBuilder, near, warningsOf } from './helpers/glb.mjs';
@@ -40,16 +40,16 @@ test('a clip moves rigid parts and their children, in the scene and in the viewe
   mixer.update(0.5, viewer); // a quarter turn: the blade is now above the hub
 
   const blade = asset.objects.find((o) => o.id === 'blade');
-  near(at(blade.matrix), [0, 5, 0], 1e-5, 'blade matrix');
+  near(at(entryTransform(blade).matrix), [0, 5, 0], 1e-5, 'blade matrix');
   near(blade.transform.pos, [0, 5, 0], 1e-5, 'blade transform');
   near(at(viewer.calls.transforms.get('blade')), [0, 5, 0], 1e-5, 'blade on screen');
-  near(asset.objects.find((o) => o.id === 'hub').transform.quat, [0, 0, HALF, HALF], 1e-5, 'hub turn');
+  near(eulerToQuat(...asset.objects.find((o) => o.id === 'hub').transform.rot), [0, 0, HALF, HALF], 1e-5, 'hub turn');
 
   // The node hierarchy, not the clip alone, decides where a part is.
   mixer.setRootMatrix(mat4.fromTRS([10, 0, 0]));
   mixer.update(0, viewer);
-  near(at(blade.matrix), [10, 5, 0], 1e-5, 'moved model');
-  near(at(asset.objects.find((o) => o.id === 'base').matrix), [10, -1, 0], 1e-5, 'part without a track');
+  near(at(entryTransform(blade).matrix), [10, 5, 0], 1e-5, 'moved model');
+  near(at(entryTransform(asset.objects.find((o) => o.id === 'base')).matrix), [10, -1, 0], 1e-5, 'part without a track');
 
   const before = viewer.calls.count;
   mixer.update(0, viewer);
@@ -61,7 +61,7 @@ test('clips blend with each other and with the rest pose', () => {
   const mixer = createAnimationMixer(asset.scene);
   mixer.play('Slide', { loop: 'once', weight: 0.5 });
   mixer.update(1);
-  near(at(asset.objects[0].matrix), [0, 3, 0], 1e-5, 'half of y 4 and half of the rest y 2');
+  near(at(entryTransform(asset.objects[0]).matrix), [0, 3, 0], 1e-5, 'half of y 4 and half of the rest y 2');
 });
 
 // One skin used by two meshes under different nodes. glTF ignores where those nodes are.
@@ -90,7 +90,7 @@ test('every mesh of a shared skin follows the joints, wherever its node is', () 
   const asset = parseGLB(skinned());
   const viewer = fakeViewer();
   const mixer = createAnimationMixer(asset);
-  const where = (obj) => apply(obj.matrix, skinPositions(obj.mesh, asset.skins[0].jointMatrices).slice(0, 3));
+  const where = (obj) => apply(entryTransform(obj).matrix, skinPositions(obj.mesh, asset.skins[0].jointMatrices).slice(0, 3));
   for (const obj of asset.objects) near(where(obj), [0, 0, 0], 1e-5, `${obj.id} at rest`);
   mixer.play('Walk', { loop: 'once' });
   mixer.update(1, viewer);

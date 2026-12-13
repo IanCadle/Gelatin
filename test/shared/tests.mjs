@@ -234,7 +234,7 @@ export const tests = {
   },
   async device_lost(E) {
     await E.scene({ env: flat, objects: [O('a', sphere(1), C.red)] }); E.cam(V([0, 0, 5])); await E.shot(3); const heard = [], w = console.error, q = console.warn; console.error = console.warn = (...a) => heard.push(a.join(' ').slice(0, 90));
-    E.device().destroy(); await new Promise((r) => setTimeout(r, 1500)); let s, err = ''; try { s = await Promise.race([E.shot(3), new Promise((_, r) => setTimeout(() => r(new Error('hangs')), 3000))]); } catch (e) { err = e.message.slice(0, 80); } console.error = w; console.warn = q;
+    E.device().destroy(); await new Promise((r) => setTimeout(r, SLOW ? 6000 : 1500)); let s, err = ''; try { s = await Promise.race([E.shot(3), new Promise((_, r) => setTimeout(() => r(new Error('hangs')), 3000))]); } catch (e) { err = e.message.slice(0, 80); } console.error = w; console.warn = q;
     const ok = !!s && isRed(...mid(s)); return { ok, why: ok ? 'recovered by itself' : `no picture; ${err || 'draw returns normally'}; page was told: ${heard[0] ?? 'nothing'}` };
   },
 

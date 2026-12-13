@@ -172,6 +172,8 @@ scene.add('b', gB, { id: 'steel', texture: 'titanium', metallic: 0.98, roughness
 ```
 Notes on the rules (all options are in `types/constraints.d.ts`):
 - `against(subject, target, { side: '+z' })` uses the target's own front, wherever it points once turned. A subject with no rotation of its own turns to stand flush.
+- With `on` and `against`, a subject that has a `pos` keeps it across the target, so four cups on one table stay apart. Leave `pos` out to put it in the middle.
+- `ground` uses the `isGround: true` nodes, so things stand on terrain and upper floors. Without any, the ground is at height 0.
 - `on(subject, target)` keeps the subject upright on a slope. Add `alignToNormal: true` to lay it flat.
 - `clearance` and `avoid` only report unless you pass `mode: 'resolve'`.
 - `theta` in `tangent` says where around the target the gear sits. Gears from `involuteGear` know their own teeth.
@@ -245,6 +247,8 @@ const { pos } = restoreEntityAnchor(anchor, evaluateIR(applied.ir).anchors, { cl
 const undone = applied.ok ? undoPatch(applied.ir, applied.inversePatch) : null; // exactly the document you started with
 ```
 - Things must stand on something. Terrain and water count as ground; give any other floor `isGround: true`, and anything that hangs in the air `floatingAllowed: true`.
+- `meta: { environment: 'dusk', camera: { eye, target, fovDeg } }` in the document sets the light and the view of `stills` and `check`.
+- Patch operations: `set_param` (`target`, then `params`, `pos`, `rot`, `scale` or `material`), `set_material`, `add_base` (`target`, `node`), `delete_base`, `restore_tombstone`, `add_constraint` (`constraint`), `update_constraint` (`index` or `subject`, `changes`), `remove_constraint`, `set_pin` and `remove_pin` (`pinId`). Several at once: `{ ops: [...] }`.
 - Two objects that run into each other are only a hint in `check`, but stop a patch that causes it. Use `allowOverlap: true` when it is meant.
 
 ## Part 3: light and looks
@@ -476,7 +480,7 @@ await viewer.whenTexturesReady();
 ## Part 5: more ways to look
 
 ### 30. Lines: a path, an outline, loose pieces
-WebGPU and WebGL 2. Software draws no lines: it warns, and `drawLines` gives `false`.
+WebGPU and WebGL 2. Software keeps them in the scene but does not show them, and says so once.
 ```js
 const points = [[-1, 0.02, -1], [1, 0.02, -1], [1, 0.02, 1], [-1, 0.02, 1]];
 viewer.drawLines('border', points, { color: '#ffcc33', closed: true }); // last point joined to the first
@@ -510,7 +514,7 @@ viewer.setTexture('screen', 'baseColorTexture', picture);
 picture = viewer.renderToTexture(from, { width: 256, height: 144, texture: picture });
 viewer.setTexture('screen', 'baseColorTexture', picture);
 ```
-On WebGL 2 and software the picture is drawn on the processor, so keep it small there.
+On WebGL 2 and software the picture is drawn on the processor, so keep it small there. After a loss of the graphics card, draw and set it again.
 
 ### 33. Move hundreds of objects every frame
 One call does what one `updateTransform` for each would do. Objects that share a mesh are drawn together.

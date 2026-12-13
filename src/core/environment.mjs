@@ -132,12 +132,16 @@ export function normalizeEnvironment(input = null, current = null, report = null
   out.hdriBackground = Boolean(e.hdriBackground ?? base.hdriBackground);
 
   const boxes = check('softboxes', base.softboxes, Array.isArray, 'an array');
-  if (boxes.length > 3) tell(at('softboxes'), 'UNUSED', `has ${boxes.length} boxes; only the first 3 are drawn.`);
-  out.softboxes = boxes.slice(0, 3).map((b) => ({
+  const read = (list) => list.slice(0, 3).map((b) => ({
     dir: vec3.normalize(b.dir ?? [0, 1, 0]),
     color: parseColorLinear(b.color, [1, 1, 1], at('softboxes')),
     intensity: b.intensity ?? 2,
     width: b.width ?? 0.28,
   }));
+  const plain = (list) => JSON.stringify(list, (_, v) => (typeof v === 'number' ? Number(v.toFixed(4)) : v));
+  out.softboxes = read(boxes);
+  // Every preset has the usual boxes, so that naming "studio" later finds them; only other ones are worth a word.
+  if (e.softboxes?.length && out.preset !== 'studio' && plain(out.softboxes) !== plain(read(base.softboxes))) tell(at('softboxes'), 'UNUSED', 'are drawn by the "studio" preset only.');
+  else if (boxes.length > 3) tell(at('softboxes'), 'UNUSED', `has ${boxes.length} boxes; only the first 3 are drawn.`);
   return out;
 }

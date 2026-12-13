@@ -47,16 +47,29 @@ An old setting name warns in the console and says what to write (in physics and 
 | `mountViewer(..., { picking })` | remove it; picking always works |
 | `attachMeshletRuntime(viewer, { asset })` | `assets: [asset]` |
 | `vizMode: 'meshlets'`, `'nanite'` / `'heatmap'` | `'clusters'` / `'lod'` |
-| `exportGLB(scene, { copyright })` | remove it; it was never written |
 | **Scene** | |
 | `position`, `translation` / `rotation` / `quaternion` | `pos` / `rot` / `quat`. The old names throw |
 | `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
 | `addScatter(..., { maxDrawDist })` | `maxDistance` |
 | `addScatter(..., { alphaCutoff, alphaCutout })` | `alphaCutoff` on the material |
+| **Animation** | |
+| `path` of a clip's track: `pos`, `position`, `rot`, `quat`, `morphWeights` | `translation`, `rotation`, `weights`. The old names throw |
+| poses of joints and targets: `translation`, `rotation`, `quaternion` | `pos`, `rot`, `quat`, `scale`. The old names throw |
+| `loop: 'clamp'` | `loop: 'once'` |
+| mixer settings `objects` / `morphTargetCount` | `targets` / `morphWeights` |
+| morph targets: `mesh.targets`, `positionDeltas`, `normalDeltas` | `mesh.morphTargets`, a list of `{ positions, normals, tangents }` |
+| **Text** | |
+| `text3D` with `bevelSize` / `verticalAlign: 'middle'` | `bevel` / `verticalAlign: 'center'` |
 | **Placing** | |
 | `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
 | `angle` of `tangent` | `theta` |
 | pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
+| **Patches of a scene document** (the old names throw) | |
+| `update_base` / `tombstone` / `rebind_pin` | `set_param` / `delete_base` / `set_pin` |
+| `id` in an operation | `target`; for a pin `pinId` |
+| `key` and `value` in `set_param` | `params: { key: value }`, or `pos`, `rot`, `scale` by themselves |
+| `entry` in `add_base` / `constraint` in `update_constraint` | `node` / `changes` |
+| `pin: { ... }` in `set_pin` | its fields, next to `pinId` |
 | **Physics** | |
 | `position` / `rotation` / `velocity` | `pos` / `rot` / `linVel` |
 | `quat` with three angles | `rot`, in radians. `quat` takes four numbers |
@@ -71,6 +84,7 @@ An old setting name warns in the console and says what to write (in physics and 
 | :--- | :--- |
 | `createAnimationMixer(createSkeleton(asset.skins[0].joints))` + `addClip` + `updateSkinMatrices` | `const mixer = createAnimationMixer(asset)`, then `mixer.update(dt, viewer)` every frame |
 | `solveTwoBoneIK` | `applyTwoBoneIK` |
+| `skeleton.getJointIndex(name)` | `skeleton.resolveJoint(name)` |
 | `sampleTrack`, `quatNormalize`, `quatSlerp` from `/anim`; `parseColorLinear` from `/gpu`; `parseHexToLinearRgb` | `sampleTrack`, `quatNormalize`, `quatSlerp`, `parseColorLinear` from `/core` |
 | `buildInvoluteGearWasm` | `involuteGear` |
 | `packSdfOps`, `SDF_OP`, `SDF_PRIM` | a list of `{ prim, combine, pos, rot, params, smoothK }`, as in `sdfMesh(sdfFromOps(shapes), { bounds, resolution })` |
@@ -87,12 +101,13 @@ An old setting name warns in the console and says what to write (in physics and 
 | `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
 | `viewer.addObject`, `removeObject`, `updateMesh`, `updateTexture`, `updateObjectTransform`, `pick` | `viewer.add`, `remove`, `setMesh`, `setTexture`, `updateTransform`, `pickAt` |
 | `field`, `compileField`, `float`, `fvec3`, `fbm`, `sdfBox` and every other field function as an import | the argument of the callback: `defineMaterial(({ pos, fbm, vec3 }) => ...)` |
-| `buildSdfMeshWasm(shapes)` | `sdfMesh(sdfFromOps(shapes), opts)` |
 | `encodePNG`, `ENVIRONMENT_PRESETS` from `/viewer`; `ENVIRONMENT_PRESETS` from `/gpu` | the same from `/core` |
 | `geom.buildMeshData` | `geom.raw` |
 | `FixedTimestepLoop` | `createFixedLoop` |
 | `packSceneV2`, `normalizeMaterial`, `normalizeEnvironment`, `stablePickId`, `warnOnce`, `AOV_MODES`, `WebGl2FallbackRenderer`, the shader texts, the byte sizes and other parts of the inside | gone, or no longer public |
+| `object.matrix` | `object.transform`, with `pos`, `quat` and `scale`; `mat4.fromTRS` from `/core` makes a matrix of it |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
+| `renderSoftware`, `analyzeCoverage` from `/viewer` | the same names from `@gelatin/engine` |
 | `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
 | `analyzeThreeSource`, `node gelatin.mjs port` | gone |
 | `selectExecutionBackend`, `bakeShoreMapWasm`, `quantizeHeightfieldWasm`, `skinMeshCPU`, `createArticulatedRigFixture` | gone |
@@ -117,8 +132,18 @@ An old setting name warns in the console and says what to write (in physics and 
 | Scatter from `loadGLB` | hidden beyond 220 m | always shown |
 | NaN or unknown options in a physics body | ignored | throws |
 | Images on shapes | upside down, except on `plane` | upright: v = 0 is the top row. Remove `uvScale: [1, -1]`, and turn v around (`1 - v`) where you use `uv` of a shape in `defineMaterial()` |
+| Triplanar materials | pictures upside down or mirrored, bumps lit as dents, `uvOffset` and `uvRotation` ignored | like the UVs of a box: upright from every side |
+| Bad input to shapes, `raw`, `mergeMeshes`, `transformMesh`, `terrainMesh`, erosion, scatter, animation and `exportGLB` | NaN, unknown words and wrong list lengths went through | throws and names the setting; unknown options of animation and glTF warn |
+| Detail settings far too large, such as `segs: 1e9` | froze the page | throws above about 4 million vertices |
+| `poissonScatterWasm` height and slope limits without a `mask` | ignored | throws |
+| The matrix of a skinned object from `loadGLB` | that of its node, often 1/100 of the size | where the character really stands, in its real size |
 | Order of placement rules | mattered | does not |
 | `side` and `offset` of `against` | world axes | the target's own faces |
+| `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |
+| `on` and `against` for a subject with a `pos` | moved it to the middle of the target | keep its place across the target. Leave `pos` out for the middle |
+| Distance of `on` and `against` | between boxes | between the real shapes |
+| `on` and `against` for a shape drawn from a corner, such as text | put its origin in the middle of the target | puts its middle there |
+| `meta.camera` with `position`, `lookAt` or `fov` | ignored | warns. Write `eye`, `target`, `fovDeg` |
 | World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
 | Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |
 | Checker: floors, and things that hang in the air | guessed from names | say `isGround: true` or `floatingAllowed: true` |
