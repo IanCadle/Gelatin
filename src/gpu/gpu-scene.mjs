@@ -10,7 +10,7 @@ import { RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-r
 
 const EXT_BYTES = 32, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
 const LINES = { 'line-list': 'pLine', 'line-strip': 'pLineStrip', 'point-list': 'pPoint' };
-const SHORT = { opaque: 'O', cutout: 'C', blend: 'Tr', blendDS: 'TrDS' };
+const SHORT = { opaque: 'O', cutout: 'C', both: 'D', blend: 'Tr', blendDS: 'TrDS' };
 
 /** A GPU buffer with a copy in memory. Edits change the copy; `flush` uploads everything that changed at once. */
 class Mirror {
@@ -40,10 +40,10 @@ class Mirror {
   destroy() { this.buffer?.destroy(); this.buffer = null; }
 }
 
-/** How an object of render layer `layer` is drawn. `cut`: shadows and picking look at its alpha or at both sides. */
+/** How an object of render layer `layer` is drawn. `cut`: it has holes or shows both sides; `holes`: its picture cuts parts away. */
 function classify(layer, look) {
-  const twoSided = look.doubleSided, kind = layer === 'wboit' ? 'blend' : layer === 'opaque' && twoSided ? 'cutout' : layer;
-  return { kind, twoSided, cut: kind === 'cutout' || twoSided || look.alphaCutoff > 0 };
+  const twoSided = look.doubleSided, holes = look.alphaCutoff > 0, kind = layer === 'wboit' ? 'blend' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
+  return { kind, twoSided, holes, cut: kind === 'cutout' || twoSided || holes };
 }
 const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0}`;
 
@@ -351,9 +351,9 @@ export class GpuScene extends LiveScene {
   /** Objects that one instanced draw can cover share a group. Sorted and deforming ones have a group each. */
   groupOf(r) {
     if (r.group && !r.group.dead) return r.group;
-    const { material: m, mesh } = r, { kind, twoSided, cut } = classify(r.layer ?? m.look.layer, m.look);
+    const { material: m, mesh } = r, { kind, twoSided, holes, cut } = classify(r.layer ?? m.look.layer, m.look);
     const line = LINES[r.topology], sk = mesh.deforms && !line, cw = r.mirrored ? 'CW' : '', S = sk ? 'S' : '';
-    const variant = kind === 'blend' ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? 'cutout' : 'opaque';
+    const variant = kind === 'blend' ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? (holes ? 'cutout' : 'both') : 'opaque';
     const g = { dead: false, single: sk, mesh, sk, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [] };
     let key = g.pipe;
     if (m.look.fieldGraph?.wgsl && (line || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
@@ -363,9 +363,9 @@ export class GpuScene extends LiveScene {
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
     else {
       if (kind === 'blend') { g.list = 'blend'; g.single = true; }
-      else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? 'C' : `O${cw}`}`;
+      else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
       const own = m.look.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
-      if (own) { g.pipe = own.name(variant + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      if (own) { g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
     }
     if (!g.single) {
       key = `${mesh.id} ${key} ${g.shadow} ${g.pick}`;
@@ -388,11 +388,11 @@ export class GpuScene extends LiveScene {
   }
 
   dressScatter(s) {
-    const m = s.material.look, { kind, cut } = classify(s.layer ?? m.layer, m);
+    const m = s.material.look, { kind, holes, cut } = classify(s.layer ?? m.layer, m), how = holes ? 'C' : cut ? 'D' : 'O';
     if (kind !== 'opaque' && kind !== 'cutout') refuse(`Scatter layer "${s.id}" cannot be drawn as "${kind === 'blend' ? 'wboit' : kind}"; it is drawn opaque.`);
     const own = m.fieldGraph?.wgsl ? this.ownPipes(s.material, 'scatter') : null;
-    s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : cut ? 'pScC' : 'pScO'; s.uniformGroup = own ? s.material.uniformGroup : null;
-    s.shadow = s.castShadow ? (cut ? 'shScC' : 'shScO') : null; s.pick = cut ? 'pkScC' : 'pkScO';
+    s.pipe = own ? own.name(cut ? 'cutout' : 'opaque') : `pSc${how}`; s.uniformGroup = own ? s.material.uniformGroup : null;
+    s.shadow = s.castShadow ? `shSc${how}` : null; s.pick = cut ? 'pkScC' : 'pkScO';
     this.need('cull', s.pipe, s.shadow);
   }
 

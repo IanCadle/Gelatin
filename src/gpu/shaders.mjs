@@ -66,7 +66,8 @@ fn uvMaps(uExt:bool,lu:u32,b:TexUv,n:TexUv,m:TexUv,o:TexUv)->TexSet{var s:TexSet
 if(uExt){s=TexSet(textureSampleGrad(extAlbedoTex,texSampler,b.uv,lu,b.gx,b.gy),textureSampleGrad(extOrmTex,texSampler,m.uv,lu,m.gx,m.gy),textureSampleGrad(extNormalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0);if(split){s.o.r=textureSampleGrad(extOrmTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}
 else{s=TexSet(textureSampleGrad(albedoTex,texSampler,b.uv,lu,b.gx,b.gy),textureSampleGrad(ormTex,texSampler,m.uv,lu,m.gx,m.gy),textureSampleGrad(normalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0);if(split){s.o.r=textureSampleGrad(ormTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}return s;}
 fn glowMap(uExt:bool,lu:u32,q:TexUv)->vec3f{if(uExt){return textureSampleGrad(extAlbedoTex,texSampler,q.uv,lu+1u,q.gx,q.gy).rgb;}return textureSampleGrad(albedoTex,texSampler,q.uv,lu+1u,q.gx,q.gy).rgb;}
-fn evalPbrCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
+// holes: leave out what the picture cuts away. Only those shaders may discard: a card tests depth late for any that can.
+fn evalPbrCore(i:MeshVsOut,ff:bool,isBlend:bool,holes:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let d0=vec4f(ux,uy);let d1=vec4f(dpdx(i.uv1),dpdy(i.uv1));let m=materials[i.materialId];
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(Ng0,-Ng0,!ff&&m.windFlags.z>0.5);
 let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;
@@ -83,7 +84,7 @@ let q=TexUv(matUv(vec2f(dot(i.worldPos,R),dot(i.worldPos,D)),us,i.materialId,max
 var f=Ng;f[k]*=abs(s.n.z);tnS+=((R*s.n.x-D*s.n.y)*ns+f)*w;}let trN=safeNormalize(tnS,Ng);
 if(tw>0.99){ta=tra;to=tro;N=trN;}else{let t=uvMaps(uExt,lu,tB,tN,tM,tO);ta=mix(t.a,tra,tw);to=mix(t.o,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng),trN,tw),Ng);}}}
 let alpha=clamp(ta.a*op*i.vCol.a,0.0,1.0);
-if(!isBlend&&m.optics.w>0.001&&alpha<m.optics.w){discard;}
+if(holes&&m.optics.w>0.001&&alpha<m.optics.w){discard;}
 var al=m.baseColorRough.rgb*ta.rgb*i.vCol.rgb;
 var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);
 var mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
@@ -98,8 +99,9 @@ let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialI
 let res=shadePbrSurface(pv,m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);
 if(isBlend){return vec4f(res.rgb,select(alpha,1.0,u_frame.modeParams.y!=0u));}
 return res;}
-@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false);}
-@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true);}`;
+@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,false);}
+@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,true);}
+@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true,false);}`;
 
 const PBR_M_VS = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(v.normal,vec3f(0.0,1.0,0.0));let lr=v.position-ln*dot(v.position,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
 const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(sg.norm,vec3f(0.0,1.0,0.0));let lr=sg.pos-ln*dot(sg.pos,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;

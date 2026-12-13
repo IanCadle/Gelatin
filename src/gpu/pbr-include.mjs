@@ -39,6 +39,9 @@ if(cl){if(f.modeParams.x==3u){if(d.y>0.01){let h=h13(floor(d*260.0));if(h>0.9965
 else{c+=f.sunColorAmb.rgb*(smoothstep(0.99935,0.99982,ct)*28.0+pow(max(ct,0.0),220.0)*2.2)*max(f.sunDirPower.w*0.35,0.4);}
 let cv=f.skyZenith.w;if(cv>0.01&&d.y>0.015){let uv=d.xz/(d.y+0.14)*0.42+vec2f(f.waterWind.z,f.waterWind.w)*(f.camPosTime.w*0.014*max(f.waterWind.y*0.12,0.25));let bn=fbm2(uv);let th=mix(0.72,0.3,cv);let dn=smoothstep(th,th+0.36,bn*0.72+fbm2(uv*2.6+vec2f(bn*0.8,-bn*0.6))*0.28);
 if(dn>0.001){let lt=exp(-smoothstep(th,th+0.38,fbm2(uv+sd.xz*0.16))*1.9);let cs=f.sunColorAmb.rgb*(max(f.sunDirPower.w*0.38,0.18)*(0.45+0.85*lt+pow(max(ct,0.0),6.0)*1.35*(1.0-dn*0.45)));let ca=mix(f.skyHorizon.rgb,f.skyZenith.rgb,0.45)*(0.45+0.35*max(f.sunColorAmb.w,0.3));c=mix(c,ca+cs,dn*smoothstep(0.015,0.2,d.y)*0.86);}}}return c;}
+// What a surface of roughness rg mirrors of the sky: blur of it is the dim average. A rough one never asks for the sky itself.
+fn skyMirror(R:vec3f,rg:f32,blur:f32,f:FrameUniforms)->vec3f{var dim=vec3f(0.16,0.18,0.22);if(f.modeParams.x!=5u){dim=evalAtmosphereBase(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),f);}
+if(rg>=0.72){return dim;}return mix(evalSkyRadiance(R,f,rg<0.36),dim,blur);}
 fn applyAerialFog(c:vec3f,wp:vec3f,f:FrameUniforms)->vec3f{if(f.modeParams.x==5u||f.skyHorizon.w<=1e-5){return c;}let tf=wp-f.camPosTime.xyz;let ds=length(tf);let rd=tf/max(ds,1e-4);let hf=exp(-max(wp.y-f.waterWind.x,0.0)*max(f.groundFog.w,0.002));return mix(c,evalSkyRadiance(vec3f(rd.x,max(rd.y,0.005),rd.z),f,false),clamp(1.0-exp(-ds*f.skyHorizon.w*(0.35+0.65*hf)),0.0,0.96));}
 fn fSch(c:f32,F:vec3f)->vec3f{let x=clamp(1.0-c,0.0,1.0);let x2=x*x;return F+(vec3f(1.0)-F)*(x2*x2*x);}
 fn fDiel(ci:f32,ir:f32)->f32{let c=clamp(ci,0.0,1.0);let g2=ir*ir-1.0+c*c;if(g2<=0.0){return 1.0;}let g=sqrt(g2);let a=(g-c)/(g+c);let b=(c*(g+c)-1.0)/max(c*(g-c)+1.0,1e-5);return clamp(0.5*a*a*(1.0+b*b),0.0,1.0);}
@@ -141,9 +144,9 @@ var R=reflect(-V,N);if(abs(an)>0.02){let bd=select(T,B,an>0.0);R=reflect(-V,safe
 let so=clamp(pow(nv+ao,exp2(-16.0*rg-1.0))-1.0+ao,0.05,1.0);
 var spEnv=vec3f(0.0);
 if(hAct){spEnv=textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(R,hRot),clamp(rg*hMip,0.0,hMip)).rgb*hInt;}
-else{let re=select(evalAtmosphereBase(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),u_frame),vec3f(0.16,0.18,0.22),u_frame.modeParams.x==5u);spEnv=select(re,mix(evalSkyRadiance(R,u_frame,rg<0.36),re,clamp(rg*rg*1.15,0.0,1.0)),rg<0.72);}
+else{spEnv=skyMirror(R,rg,clamp(rg*rg*1.15,0.0,1.0),u_frame);}
 rd+=spEnv*envBrdf(F0,rg,nv)*(select(ap,1.0,hAct)*so);
-if(cc>0.005){let Rcc=reflect(-V,N);var ccEnv=vec3f(0.0);if(hAct){ccEnv=textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(Rcc,hRot),clamp(cr*hMip,0.0,hMip)).rgb*hInt;}else{let rc=select(evalAtmosphereBase(vec3f(Rcc.x*0.4,max(Rcc.y*0.4+0.25,0.05),Rcc.z*0.4),u_frame),vec3f(0.16,0.18,0.22),u_frame.modeParams.x==5u);ccEnv=select(rc,mix(evalSkyRadiance(Rcc,u_frame,cr<0.36),rc,cr*cr),cr<0.72);}rd+=ccEnv*envBrdf(vec3f(0.04),cr,nv)*(cc*select(ap,1.0,hAct)*so);}
+if(cc>0.005){let Rcc=reflect(-V,N);var ccEnv=vec3f(0.0);if(hAct){ccEnv=textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(Rcc,hRot),clamp(cr*hMip,0.0,hMip)).rgb*hInt;}else{ccEnv=skyMirror(Rcc,cr,cr*cr,u_frame);}rd+=ccEnv*envBrdf(vec3f(0.04),cr,nv)*(cc*select(ap,1.0,hAct)*so);}
 rd=applyAerialFog(rd+em,i.worldPos,u_frame);
 if(u_frame.modeParams.x!=5u&&u_frame.skyHorizon.w>1e-5){let tf=i.worldPos-u_frame.camPosTime.xyz;let ds=length(tf);let ht=smoothstep(min(u_frame.camUpFar.w*0.32,145.0),min(u_frame.camUpFar.w*0.8,380.0),ds);if(ht>1e-4){rd=mix(rd,evalSkyRadiance(tf/max(ds,1e-4),u_frame,false),ht);}}
 let ssrW=clamp((1.0-smoothstep(0.05,0.55,rg))*max(mix(0.35,1.0,mt),cc*0.85),0.0,1.0);
