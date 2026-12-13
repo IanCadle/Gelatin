@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileField, createBuilderContext } from '../src/field/index.mjs';
-import { testWithKnownFaults } from './helpers/known-faults.mjs';
 import { FIELDS, POINTS, firstDifference, inputsAt, onCpu } from './shared/fields.mjs';
 
 const NOISE = ['noise', 'noise3D', 'fbm', 'ridged', 'voronoi'];
@@ -23,9 +22,7 @@ for (const [name, [build, js]] of Object.entries(FIELDS)) {
   });
 }
 
-testWithKnownFaults({
-  'a tag with line breaks in its name stays inside its shader comment': 'only \\r and \\n are taken out; WGSL also ends a comment at \\v \\f U+0085 U+2028 U+2029',
-})('a tag with line breaks in its name stays inside its shader comment', () => {
+test('a tag with line breaks in its name stays inside its shader comment', () => {
   const { wgsl, glsl } = compileField(FIELDS.tag[0]);
   for (const code of [wgsl, glsl]) {
     assert.match(code, /@tag/);

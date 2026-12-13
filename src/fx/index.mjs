@@ -1,142 +1,7 @@
 // @gelatin/engine/fx — Zero-dependency ergonomic GPU Particles & 3D HRTF Spatial Audio.
 // 100% baseline WebGPU 1.0 compatible, safe in headless/Node and non-Audio browsers.
 
-function fxMulberry32(seed) {
-  let state = (seed >>> 0) || 0x9e3779b9;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Standard CSS Level 4 named colors (24-bit sRGB hex)
-const CSS_NAMED_COLORS = Object.freeze({
-  aliceblue: 0xf0f8ff, antiquewhite: 0xfaebd7, aqua: 0x00ffff, aquamarine: 0x7fffd4,
-  azure: 0xf0ffff, beige: 0xf5f5dc, bisque: 0xffe4c4, black: 0x000000,
-  blanchedalmond: 0xffebcd, blue: 0x0000ff, blueviolet: 0x8a2be2, brown: 0xa52a2a,
-  burlywood: 0xdeb887, cadetblue: 0x5f9ea0, chartreuse: 0x7fff00, chocolate: 0xd2691e,
-  coral: 0xff7f50, cornflowerblue: 0x6495ed, cornsilk: 0xfff8dc, crimson: 0xdc143c,
-  cyan: 0x00ffff, darkblue: 0x00008b, darkcyan: 0x008b8b, darkgoldenrod: 0xb8860b,
-  darkgray: 0xa9a9a9, darkgreen: 0x006400, darkgrey: 0xa9a9a9, darkkhaki: 0xbdb76b,
-  darkmagenta: 0x8b008b, darkolivegreen: 0x556b2f, darkorange: 0xff8c00, darkorchid: 0x9932cc,
-  darkred: 0x8b0000, darksalmon: 0xe9967a, darkseagreen: 0x8fbc8f, darkslateblue: 0x483d8b,
-  darkslategray: 0x2f4f4f, darkslategrey: 0x2f4f4f, darkturquoise: 0x00ced1, darkviolet: 0x9400d3,
-  deeppink: 0xff1493, deepskyblue: 0x00bfff, dimgray: 0x696969, dimgrey: 0x696969,
-  dodgerblue: 0x1e90ff, firebrick: 0xb22222, floralwhite: 0xfffaf0, forestgreen: 0x228b22,
-  fuchsia: 0xff00ff, gainsboro: 0xdcdcdc, ghostwhite: 0xf8f8ff, gold: 0xffd700,
-  goldenrod: 0xdaa520, gray: 0x808080, green: 0x008000, greenyellow: 0xadff2f,
-  grey: 0x808080, honeydew: 0xf0fff0, hotpink: 0xff69b4, indianred: 0xcd5c5c,
-  indigo: 0x4b0082, ivory: 0xfffff0, khaki: 0xf0e68c, lavender: 0xe6e6fa,
-  lavenderblush: 0xfff0f5, lawngreen: 0x7cfc00, lemonchiffon: 0xfffacd, lightblue: 0xadd8e6,
-  lightcoral: 0xf08080, lightcyan: 0xe0ffff, lightgoldenrodyellow: 0xfafad2, lightgray: 0xd3d3d3,
-  lightgreen: 0x90ee90, lightgrey: 0xd3d3d3, lightpink: 0xffb6c1, lightsalmon: 0xffa07a,
-  lightseagreen: 0x20b2aa, lightskyblue: 0x87cefa, lightslategray: 0x778899, lightslategrey: 0x778899,
-  lightsteelblue: 0xb0c4de, lightyellow: 0xffffe0, lime: 0x00ff00, limegreen: 0x32cd32,
-  linen: 0xfaf0e6, magenta: 0xff00ff, maroon: 0x800000, mediumaquamarine: 0x66cdaa,
-  mediumblue: 0x0000cd, mediumorchid: 0xba55d3, mediumpurple: 0x9370db, mediumseagreen: 0x3cb371,
-  mediumslateblue: 0x7b68ee, mediumspringgreen: 0x00fa9a, mediumturquoise: 0x48d1cc, mediumvioletred: 0xc71585,
-  midnightblue: 0x191970, mintcream: 0xf5fffa, mistyrose: 0xffe4e1, moccasin: 0xffe4b5,
-  navajowhite: 0xffdead, navy: 0x000080, oldlace: 0xfdf5e6, olive: 0x808000,
-  olivedrab: 0x6b8e23, orange: 0xffa500, orangered: 0xff4500, orchid: 0xda70d6,
-  palegoldenrod: 0xeee8aa, palegreen: 0x98fb98, paleturquoise: 0xafeeee, palevioletred: 0xdb7093,
-  papayawhip: 0xffefd5, peachpuff: 0xffdab9, peru: 0xcd853f, pink: 0xffc0cb,
-  plum: 0xdda0dd, powderblue: 0xb0e0e6, purple: 0x800080, rebeccapurple: 0x663399,
-  red: 0xff0000, rosybrown: 0xbc8f8f, royalblue: 0x4169e1, saddlebrown: 0x8b4513,
-  salmon: 0xfa8072, sandybrown: 0xf4a460, seagreen: 0x2e8b57, seashell: 0xfff5ee,
-  sienna: 0xa0522d, silver: 0xc0c0c0, skyblue: 0x87ceeb, slateblue: 0x6a5acd,
-  slategray: 0x708090, slategrey: 0x708090, snow: 0xfffafa, springgreen: 0x00ff7f,
-  steelblue: 0x4682b4, tan: 0xd2b48c, teal: 0x008080, thistle: 0xd8bfd8,
-  tomato: 0xff6347, turquoise: 0x40e0d0, violet: 0xee82ee, wheat: 0xf5deb3,
-  white: 0xffffff, whitesmoke: 0xf5f5f5, yellow: 0xffff00, yellowgreen: 0x9acd32,
-});
-
-const HEX_COLOR_RE = /^#?(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
-const RGB_COLOR_RE = /^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*[0-9.]+%?)?\s*\)$/i;
-
-function srgbToLin(c) { return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
-function hexIntToLin(hex) {
-  return [
-    srgbToLin(((hex >> 16) & 255) / 255),
-    srgbToLin(((hex >> 8) & 255) / 255),
-    srgbToLin((hex & 255) / 255),
-  ];
-}
-
-function parseColorLinear(input, fallback = [1, 1, 1], allowHdr = true) {
-  if (input === null || input === undefined) return [fallback[0], fallback[1], fallback[2]];
-  if (typeof input === 'number') {
-    if (!Number.isFinite(input)) throw new Error(`Invalid color number: ${input}`);
-    return hexIntToLin(input);
-  }
-  if (typeof input === 'string') {
-    const raw = input.trim();
-    const lower = raw.toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(CSS_NAMED_COLORS, lower)) {
-      return hexIntToLin(CSS_NAMED_COLORS[lower]);
-    }
-    if (HEX_COLOR_RE.test(raw)) {
-      let s = raw.replace(/^#/, '');
-      if (s.length === 3 || s.length === 4) {
-        s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
-      }
-      return [
-        srgbToLin(parseInt(s.slice(0, 2), 16) / 255),
-        srgbToLin(parseInt(s.slice(2, 4), 16) / 255),
-        srgbToLin(parseInt(s.slice(4, 6), 16) / 255),
-      ];
-    }
-    const rgbMatch = RGB_COLOR_RE.exec(raw);
-    if (rgbMatch) {
-      const ch = [rgbMatch[1], rgbMatch[2], rgbMatch[3]].map((tok) => {
-        const v = tok.endsWith('%') ? parseFloat(tok) / 100 : parseFloat(tok) / 255;
-        if (!Number.isFinite(v)) throw new Error(`Invalid color "${input}"`);
-        return srgbToLin(Math.max(0, Math.min(1, v)));
-      });
-      return ch;
-    }
-    throw new Error(
-      `Invalid color "${input}". Expected hex ("#ff8800"), CSS named color ("orange"), "rgb(r, g, b)", 0xRRGGBB number, or [r, g, b] array.`,
-    );
-  }
-  if (Array.isArray(input) || ArrayBuffer.isView(input)) {
-    const r = Number(input[0] ?? fallback[0]);
-    const g = Number(input[1] ?? fallback[1]);
-    const b = Number(input[2] ?? fallback[2]);
-    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
-      throw new Error(`Invalid color array: [${input[0]}, ${input[1]}, ${input[2]}] (must be finite numbers)`);
-    }
-    return (!allowHdr && (r > 1.01 || g > 1.01 || b > 1.01))
-      ? [srgbToLin(Math.min(1, Math.max(0, r / 255))), srgbToLin(Math.min(1, Math.max(0, g / 255))), srgbToLin(Math.min(1, Math.max(0, b / 255)))]
-      : [r, g, b];
-  }
-  throw new Error(`Invalid color value (${typeof input}). Expected hex string, CSS color name, rgb(...), 0xRRGGBB number, or [r, g, b].`);
-}
-
-function closestMatch(input, valid) {
-  const low = String(input).toLowerCase();
-  let best = null, bestScore = Infinity;
-  for (const cand of valid) {
-    const cl = cand.toLowerCase();
-    if (cl === low) return cand;
-    // Simple Levenshtein distance
-    const m = low.length, n = cl.length;
-    const dp = new Uint16Array(n + 1);
-    for (let j = 0; j <= n; j++) dp[j] = j;
-    for (let i = 1; i <= m; i++) {
-      let prev = dp[0];
-      dp[0] = i;
-      for (let j = 1; j <= n; j++) {
-        const tmp = dp[j];
-        dp[j] = low[i - 1] === cl[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-        prev = tmp;
-      }
-    }
-    if (dp[n] < bestScore) { bestScore = dp[n]; best = cand; }
-  }
-  return bestScore <= 3 ? best : null;
-}
+import { closestName, createPRNG, parseColorLinear, seedToU32, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 
 // Exact offset-matched prefix of Gelatin FrameUniforms ([0..399] bytes) — zero dependency on src/gpu!
 const FX_FRAME_UNIFORMS_WGSL = /* wgsl */ `
@@ -284,6 +149,8 @@ export const PARTICLE_PRESETS = Object.freeze({
   }),
 });
 
+const SETTING_KEYS = Object.keys(PARTICLE_PRESETS.sparks).filter((k) => k !== 'mode').concat('preset', 'floorY');
+const CREATE_KEYS = SETTING_KEYS.concat('id', 'count', 'seed', 'autoAttach');
 const VALID_PRESETS = Object.freeze(Object.keys(PARTICLE_PRESETS));
 const VALID_BLENDS = Object.freeze(['additive', 'alpha', 'premultiplied']);
 
@@ -292,7 +159,7 @@ function validatePresetName(preset) {
   if (typeof preset === 'string' && Object.prototype.hasOwnProperty.call(PARTICLE_PRESETS, preset)) {
     return preset;
   }
-  const sug = closestMatch(preset, VALID_PRESETS);
+  const sug = closestName(preset, VALID_PRESETS);
   throw new Error(
     `Unknown particle preset "${preset}". Valid presets: ${VALID_PRESETS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
   );
@@ -300,7 +167,7 @@ function validatePresetName(preset) {
 
 function validateBlendMode(blend) {
   if (typeof blend === 'string' && VALID_BLENDS.includes(blend)) return blend;
-  const sug = closestMatch(blend, VALID_BLENDS);
+  const sug = closestName(blend, VALID_BLENDS);
   throw new Error(
     `Unknown particle blend mode "${blend}". Valid blend modes: ${VALID_BLENDS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
   );
@@ -673,7 +540,7 @@ function normalizeFloorY(v) {
 }
 
 function seedInitialParticles(count, state, seed) {
-  const nextRand = fxMulberry32(seed);
+  const nextRand = createPRNG(seed).next;
   const data = new Float32Array(count * PARTICLE_STRIDE_FLOATS);
   const { origin, spread, lifeMin, lifeMax, speedMin, speedMax, mode } = state;
 
@@ -767,6 +634,7 @@ function warnUnsupportedOnce(v) {
  * @param {object} [opts]
  */
 export function createParticleSystem(viewer, opts = {}) {
+  warnUnknownKeys(opts, CREATE_KEYS, 'createParticleSystem options');
   const sysId = opts.id ?? `fx_particles_${nextParticleSysId++}`;
   const computeId = `${sysId}_compute`;
   const renderId = `${sysId}_render`;
@@ -784,12 +652,10 @@ export function createParticleSystem(viewer, opts = {}) {
     const floored = Math.floor(rawCount);
     count = Math.max(64, Math.min(1_000_000, floored));
     if (floored !== count) {
-      console?.warn?.(
-        `[Gelatin4/fx] Particle count ${floored} clamped to ${count} (supported range: 64..1000000).`,
-      );
+      warnOnce(`createParticleSystem: count ${floored} is outside 64..1000000; using ${count}.`);
     }
   }
-  const seed = (opts.seed ?? (nextParticleSysId * 1337)) >>> 0;
+  const seed = seedToU32(opts.seed ?? nextParticleSysId * 1337);
 
   const state = {
     preset: presetName,
@@ -802,8 +668,8 @@ export function createParticleSystem(viewer, opts = {}) {
     speedMin: opts.speedMin ?? base.speedMin,
     speedMax: opts.speedMax ?? base.speedMax,
     drag: opts.drag ?? base.drag,
-    colorStart: parseColorLinear(opts.colorStart, base.colorStart, true),
-    colorEnd: parseColorLinear(opts.colorEnd, base.colorEnd, true),
+    colorStart: parseColorLinear(opts.colorStart, base.colorStart, 'createParticleSystem colorStart'),
+    colorEnd: parseColorLinear(opts.colorEnd, base.colorEnd, 'createParticleSystem colorEnd'),
     size: opts.size ?? base.size,
     lifeMin: Math.max(0.05, opts.lifeMin ?? base.lifeMin),
     lifeMax: Math.max(0.06, opts.lifeMax ?? base.lifeMax),
@@ -1063,6 +929,7 @@ export function createParticleSystem(viewer, opts = {}) {
   function updateOptions(patch = {}) {
     if (disposed || !patch || typeof patch !== 'object') return;
     const prevBlend = state.blend;
+    warnUnknownKeys(patch, SETTING_KEYS, 'updateOptions (particles)');
     if (patch.preset !== undefined) {
       const nextPreset = validatePresetName(patch.preset);
       const p = PARTICLE_PRESETS[nextPreset];
@@ -1095,8 +962,8 @@ export function createParticleSystem(viewer, opts = {}) {
     if (patch.speedMin !== undefined) state.speedMin = Number(patch.speedMin);
     if (patch.speedMax !== undefined) state.speedMax = Number(patch.speedMax);
     if (patch.drag !== undefined) state.drag = Math.max(0, Number(patch.drag));
-    if (patch.colorStart !== undefined) state.colorStart = parseColorLinear(patch.colorStart, state.colorStart, true);
-    if (patch.colorEnd !== undefined) state.colorEnd = parseColorLinear(patch.colorEnd, state.colorEnd, true);
+    if (patch.colorStart !== undefined) state.colorStart = parseColorLinear(patch.colorStart, state.colorStart, 'updateOptions colorStart');
+    if (patch.colorEnd !== undefined) state.colorEnd = parseColorLinear(patch.colorEnd, state.colorEnd, 'updateOptions colorEnd');
     if (patch.size !== undefined) state.size = Math.max(0.001, Number(patch.size));
     if (patch.lifeMin !== undefined) state.lifeMin = Math.max(0.05, Number(patch.lifeMin));
     if (patch.lifeMax !== undefined) state.lifeMax = Math.max(state.lifeMin + 0.01, Number(patch.lifeMax));

@@ -19,7 +19,6 @@
   "src/viewer/webgl2.mjs: _key": 1
  },
  "exports": {
-  "defineGelatinElement": 1,
   "fvec3": 1,
   "fvec4": 1,
   "loadSolidWasm": 1,

@@ -1,7 +1,12 @@
 // @gelatin/engine/field/ast — Typed mathematical expression AST, sRGB->linear color,
 // static/dynamic dependency & cost analysis, CSE planning, and SourceTag attribution.
 
-import { sourceTag as makeSourceTag, canonicalJsonHash } from '../core/index.mjs';
+import {
+  canonicalJsonHash, closestName, linearToSrgb, MATERIAL_KEYS, parseColorLinear, REMOVED_MATERIAL_KEYS,
+  sourceTag as makeSourceTag, srgbToLinear, warnAboveWhite,
+} from '../core/index.mjs';
+
+export { srgbToLinear, linearToSrgb };
 
 export const TYPES = Object.freeze({
   f32: 'f32',
@@ -98,37 +103,6 @@ const OP_SELF_COST = Object.freeze({
 });
 
 let nextExprId = 1;
-
-// --- IEC 61966-2-1 sRGB <-> Linear conversion ---
-export function srgbToLinear(c) {
-  const v = Math.max(0, Math.min(1, Number(c)));
-  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-}
-
-export function linearToSrgb(c) {
-  const v = Math.max(0, Math.min(1, Number(c)));
-  return v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
-}
-
-export function parseHexToLinearRgb(hex) {
-  const cleaned = String(hex).trim().replace(/^#/, '');
-  let r, g, b;
-  if (cleaned.length === 3 || cleaned.length === 4) {
-    r = parseInt(cleaned[0] + cleaned[0], 16);
-    g = parseInt(cleaned[1] + cleaned[1], 16);
-    b = parseInt(cleaned[2] + cleaned[2], 16);
-  } else if (cleaned.length === 6 || cleaned.length === 8) {
-    r = parseInt(cleaned.slice(0, 2), 16);
-    g = parseInt(cleaned.slice(2, 4), 16);
-    b = parseInt(cleaned.slice(4, 6), 16);
-  } else {
-    throw new Error(`Invalid hex color: "${hex}"`);
-  }
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
-    throw new Error(`Invalid hex color: "${hex}"`);
-  }
-  return [srgbToLinear(r / 255), srgbToLinear(g / 255), srgbToLinear(b / 255)];
-}
 
 export function fmtFloat(n) {
   if (!Number.isFinite(n)) {
@@ -290,20 +264,11 @@ export class Expr {
 
   // Attach SourceTag metadata (immutable clone preserving structural CSE key)
   tag(label, file = null, line = null) {
-    const clean = (s) => (typeof s === 'string' ? s.replace(/[\r\n]+/g, ' ') : s);
     let st;
     if (label && typeof label === 'object' && 'semanticId' in label) {
-      st = {
-        ...label,
-        semanticId: clean(String(label.semanticId)),
-        file: label.file != null ? clean(String(label.file)) : null,
-      };
+      st = { ...label, semanticId: String(label.semanticId), file: label.file != null ? String(label.file) : null };
     } else {
-      st = makeSourceTag(clean(String(label)), {
-        file: file != null ? clean(String(file)) : null,
-        line,
-        kind: 'field',
-      });
+      st = makeSourceTag(String(label), { file: file != null ? String(file) : null, line, kind: 'field' });
     }
     return new Expr(this.op, this.type, this.args, this.value, { sourceTag: st });
   }
@@ -406,9 +371,7 @@ export function asExpr(v) {
   if (v && v.__isFieldContext && v.pos instanceof Expr) return v.pos;
   if (typeof v === 'number') return float(v);
   if (typeof v === 'boolean') return new Expr('const', 'bool', [], v);
-  if (typeof v === 'string' && /^#?[0-9a-fA-F]{3,8}$/.test(v.trim())) {
-    return color(v);
-  }
+  if (typeof v === 'string') return color(v);
   if (Array.isArray(v)) {
     if (v.length === 2) return vec2(v[0], v[1]);
     if (v.length === 3) return vec3(v[0], v[1], v[2]);
@@ -514,66 +477,22 @@ export function vec2(...args) { return buildVec('vec2', 2, args); }
 export function vec3(...args) { return buildVec('vec3', 3, args); }
 export function vec4(...args) { return buildVec('vec4', 4, args); }
 
-export function color(inputVal, bOrOpts, cArg) {
-  if (typeof inputVal === 'string') {
-    const [r, g, b] = parseHexToLinearRgb(inputVal);
-    return new Expr('const', 'vec3', [], [r, g, b]);
+/**
+ * A colour, as linear vec3. A string, a number or an array of numbers follows the engine's one colour rule
+ * (parseColorLinear in core). Three arguments, or an array holding expressions, are the linear channels.
+ */
+export function color(value, g, b) {
+  if (b !== undefined) return vec3(value, g, b);
+  if (value instanceof Expr) {
+    if (value.type === 'vec3') return value;
+    if (value.type === 'vec4') return value.rgb;
+    if (value.type === 'f32') return splatTo(value, 'vec3');
+    throw new TypeError(`color() cannot convert '${value.type}' to vec3`);
   }
-  if (Array.isArray(inputVal)) {
-    if (inputVal.length < 3) {
-      throw new TypeError(`color([]) expects at least 3 channels, got ${inputVal.length}`);
-    }
-    const opts = (bOrOpts && typeof bOrOpts === 'object' && !(bOrOpts instanceof Expr)) ? bOrOpts : null;
-    const allNum = typeof inputVal[0] === 'number' && typeof inputVal[1] === 'number' && typeof inputVal[2] === 'number';
-    if (allNum) {
-      const r0 = validateFiniteConst(inputVal[0], 'color[0]');
-      const g0 = validateFiniteConst(inputVal[1], 'color[1]');
-      const b0 = validateFiniteConst(inputVal[2], 'color[2]');
-      if (opts?.rgb255 || opts?.byte || opts?.range === 255) {
-        return new Expr('const', 'vec3', [], [
-          srgbToLinear(r0 / 255),
-          srgbToLinear(g0 / 255),
-          srgbToLinear(b0 / 255),
-        ]);
-      }
-      if (opts?.srgb) {
-        return new Expr('const', 'vec3', [], [
-          srgbToLinear(r0),
-          srgbToLinear(g0),
-          srgbToLinear(b0),
-        ]);
-      }
-      return new Expr('const', 'vec3', [], [r0, g0, b0]);
-    }
-    return vec3(inputVal[0], inputVal[1], inputVal[2]);
-  }
-  if (cArg !== undefined) {
-    return vec3(inputVal, bOrOpts, cArg);
-  }
-  if (inputVal instanceof Expr) {
-    if (inputVal.type === 'vec3') return inputVal;
-    if (inputVal.type === 'vec4') return inputVal.rgb;
-    if (inputVal.type === 'f32') return splatTo(inputVal, 'vec3');
-    throw new TypeError(`color() cannot convert '${inputVal.type}' to vec3`);
-  }
-  if (typeof inputVal === 'number') {
-    const n = validateFiniteConst(inputVal, 'color()');
-    if (Number.isInteger(n) && n > 1 && n <= 0xffffff) {
-      const r = (n >> 16) & 0xff;
-      const g = (n >> 8) & 0xff;
-      const b = n & 0xff;
-      return new Expr('const', 'vec3', [], [
-        srgbToLinear(r / 255),
-        srgbToLinear(g / 255),
-        srgbToLinear(b / 255),
-      ]);
-    }
-    if (n > 0xffffff) {
-      throw new RangeError(`Numeric color 0x${n.toString(16)} exceeds 24-bit 0xRRGGBB range`);
-    }
-    return new Expr('const', 'vec3', [], [n, n, n]);
-  }
-  throw new TypeError(`Invalid color() argument: ${typeof inputVal}`);
+  if (Array.isArray(value) && value.some((v) => v instanceof Expr)) return vec3(value[0], value[1], value[2]);
+  const rgb = parseColorLinear(value, null, 'color()');
+  if (!rgb) throw new TypeError(`color() cannot read ${typeof value === 'string' ? `"${value}"` : String(value)} as a colour. Use '#rrggbb', a CSS name, or linear [r, g, b].`);
+  return new Expr('const', 'vec3', [], rgb);
 }
 
 const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -946,90 +865,42 @@ export const MATERIAL_CHANNELS = Object.freeze({
   clearcoat: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
 });
 
-const ALLOWED_MATERIAL_KEYS = new Set([
-  'color', 'albedo', 'baseColor',
-  'roughness', 'metallic', 'metalness',
-  'height', 'emissive', 'clearcoat',
-  'name', 'id', 'layer', 'doubleSided', 'alphaCutout', 'ior', 'transmission',
-]);
-
+// Other words people use for a channel.
 const CHANNEL_SUGGESTIONS = {
-  emission: 'emissive',
-  emissiveColor: 'emissive',
-  rougness: 'roughness',
-  rough: 'roughness',
-  metal: 'metallic',
-  specular: 'roughness',
-  bump: 'height',
-  displacement: 'height',
-  coat: 'clearcoat',
+  emission: 'emissive', emissiveColor: 'emissive', metal: 'metallic', specular: 'roughness',
+  bump: 'height', displacement: 'height', coat: 'clearcoat',
 };
 
-function editDist(a, b) {
-  const m = a.length, n = b.length;
-  const dp = new Array(n + 1);
-  for (let j = 0; j <= n; j++) dp[j] = j;
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const tmp = dp[j];
-      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-      prev = tmp;
-    }
-  }
-  return dp[n];
-}
-
-function suggestMaterialKey(bad) {
-  if (CHANNEL_SUGGESTIONS[bad]) return CHANNEL_SUGGESTIONS[bad];
-  let best = null, bestD = 3;
-  for (const k of ALLOWED_MATERIAL_KEYS) {
-    const d = editDist(bad.toLowerCase(), k.toLowerCase());
-    if (d < bestD) { bestD = d; best = k; }
-  }
-  return best;
-}
-
+/** Whether a builder returned a material ({ color, roughness, ... }) rather than one expression. */
 export function isMaterialOutput(obj) {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj instanceof Expr) return false;
-  return (
-    'color' in obj || 'albedo' in obj || 'baseColor' in obj ||
-    'roughness' in obj || 'metallic' in obj || 'metalness' in obj ||
-    'height' in obj || 'emissive' in obj || 'clearcoat' in obj
-  );
+  return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && !(obj instanceof Expr) && !obj.__isFieldContext;
 }
 
 export function normalizeMaterialChannels(raw) {
   for (const key of Object.keys(raw)) {
-    if (!ALLOWED_MATERIAL_KEYS.has(key)) {
-      const hint = suggestMaterialKey(key);
-      throw new TypeError(
-        `Unknown material channel "${key}"${hint ? ` (did you mean "${hint}"?)` : ''}. Supported channels: color (albedo/baseColor), roughness, metallic (metalness), height, emissive, clearcoat.`
-      );
-    }
+    if (Object.hasOwn(MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
+    const old = CHANNEL_SUGGESTIONS[key] ?? REMOVED_MATERIAL_KEYS[key];
+    const near = old ? null : closestName(key, [...Object.keys(MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
+    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : near ? ` Did you mean "${near}"?` : '';
+    throw new TypeError(`Unknown material channel "${key}".${hint} Channels: ${Object.keys(MATERIAL_CHANNELS).join(', ')}.`);
   }
   const out = {};
-  const rawColor = raw.color ?? raw.albedo ?? raw.baseColor;
-  const rawMetallic = raw.metallic !== undefined ? raw.metallic : raw.metalness;
   for (const [ch, spec] of Object.entries(MATERIAL_CHANNELS)) {
-    const val = ch === 'color' ? rawColor : (ch === 'metallic' ? rawMetallic : raw[ch]);
-    if (val === undefined || val === null) {
-      out[ch] = spec.defaultExpr();
-    } else if (spec.type === 'vec3') {
-      const isHexInt = typeof val === 'number' && Number.isInteger(val) && val > 1 && val <= 0xffffff;
-      const e = (typeof val === 'string' || Array.isArray(val) || isHexInt || (ch === 'color' && typeof val === 'number'))
-        ? color(val)
-        : asExpr(val);
-      if (e.type === 'vec3') out[ch] = e;
-      else if (e.type === 'vec4') out[ch] = e.rgb;
-      else if (e.type === 'f32') out[ch] = splatTo(e, 'vec3');
-      else throw new TypeError(`Material channel '${ch}' expects vec3, got '${e.type}'`);
-    } else {
-      out[ch] = ensureFloat(val, `material.${ch}`);
-    }
+    const val = raw[ch];
+    if (val == null) out[ch] = spec.defaultExpr();
+    else if (spec.type === 'vec3') {
+      out[ch] = color(val);
+      if (ch === 'color' && out[ch].op === 'const') warnAboveWhite(out[ch].value, val, 'defineMaterial color');
+    } else out[ch] = ensureFloat(val, `material.${ch}`);
   }
   return out;
+}
+
+/** The `// @tag` line written above a tagged expression, or null. Anything that could end or extend the comment is dropped. */
+export function tagComment(tags) {
+  if (!tags?.length) return null;
+  const clean = (s) => String(s ?? '').replace(/[\p{C}\p{Zl}\p{Zp}\\]+/gu, ' ');
+  return `  // @tag ${tags.map((t) => clean(t.semanticId) + (t.file ? ` (${clean(t.file)}${t.line != null ? `:${clean(t.line)}` : ''})` : '')).join(', ')}`;
 }
 
 // --- Shared DAG Analyzer, CSE Planner, Helper Tree-Shaker, & Static Hoist Detector ---

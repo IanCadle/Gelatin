@@ -5,6 +5,7 @@
 
 import {
   createScene,
+  defineMaterial,
   geom,
   constrain,
   createIR,
@@ -21,13 +22,13 @@ import {
   loadSpatialWasm,
   packCompactScatter,
   sampleOceanState,
-  ENVIRONMENT_PRESETS,
   createPRNG,
   eulerToQuat,
   mat4,
   vec3,
 } from '../src/index.mjs';
-import { tree3D as legacyTree3D, grassClump as legacyGrassClump } from './beacon-cove-foliage.mjs';
+import { ENVIRONMENT_PRESETS } from '../src/core/index.mjs';
+import { tree3D, grassClump } from './beacon-cove-foliage.mjs';
 
 const TERRAIN_SIDE = 129;
 const WORLD_SIZE = 112.0;
@@ -350,7 +351,7 @@ function buildHorizonOceanMesh(outerRadius = 640, innerRadius = 78, innerRings =
  * branch tip (eliminating flat card silhouettes while preserving rich cavityAO & wind sway).
  */
 function buildCoastalPineArchetype({ seed = 101, height = 7.4, trunkRadius = 0.24, spread = 2.8, windLean = [0.28, 0.12] } = {}) {
-  const base = legacyTree3D({ seed, height, trunkRadius, spread, windLean, style: 'coastal_pine' });
+  const base = tree3D({ seed, height, trunkRadius, spread, windLean, style: 'coastal_pine' });
   const rng = createPRNG(seed * 31 + 17);
   const wx = windLean[0] ?? 0;
   const wz = windLean[1] ?? 0;
@@ -1028,7 +1029,76 @@ function buildGraniteBoulderArchetypes() {
 }
 
 // ============================================================================
-// 3. Curated Time-of-Day Lighting Recipes
+// 3. Waterline Materials: wet rock, sand and planks, with moss above the splash zone
+// ============================================================================
+// Each surface below is a graph that returns { color, roughness, height }. shoreMaterial() adds the weather on top: moss on
+// flat ground above the splash line, and a dark, glossy band that laps at the tide.
+
+/** Blocks split by cracks. `cells` is the number of blocks per metre. */
+const rock = (tint, cells) => ({ pos, curvature, fbm, voronoi, mix, smoothstep }) => {
+  const p = pos.mul(cells).add(fbm(pos.mul(cells * 1.5), 3).mul(0.45));
+  // voronoi() is the distance to the nearest block centre. It peaks where two blocks meet, so a crack is wherever it
+  // stands above the mean of four points around it.
+  const e = 0.11, near = voronoi(p);
+  const around = [[e, e, e], [e, -e, -e], [-e, e, -e], [-e, -e, e]].map((d) => voronoi(p.add(d))).reduce((a, b) => a.add(b)).mul(0.25);
+  const crack = smoothstep(-0.005, 0.07, near.sub(around));
+  const grain = fbm(p.mul(7), 3), tone = fbm(p.mul(0.5), 3);
+  const face = mix(0.18, 0.29, tone.mul(0.6).add(grain.mul(0.4)));
+  return {
+    color: mix(mix(face, 0.045, crack.mul(0.85)), 0.34, curvature.mul(0.35)).mul(tint),
+    roughness: 0.93,
+    height: crack.mul(-0.12).sub(near.mul(0.2)).add(grain.mul(0.04)).div(cells),
+  };
+};
+
+/** Wind-rippled sand with a few dark grains. */
+const rippledSand = ({ pos, fbm, noise, mix, sin, smoothstep }) => {
+  const ripple = sin(pos.z.mul(13).add(pos.x.mul(3)).add(fbm(pos.mul(0.7), 3).mul(9))).mul(0.5).add(0.5);
+  const dark = smoothstep(0.74, 0.8, noise(pos.mul(46)));
+  return {
+    color: mix(mix([0.35, 0.26, 0.15], [0.5, 0.38, 0.23], ripple), [0.17, 0.14, 0.11], dark.mul(0.6)),
+    roughness: 0.8,
+    height: ripple.mul(0.03),
+  };
+};
+
+/** Painted boards running along the hull. Uses uv, so the boards move with the boat. */
+const hullPlanks = ({ uv, curvature, fbm, vec3, mix, smoothstep }) => {
+  const seam = smoothstep(0.86, 1, uv.x.mul(14).fract().sub(0.5).abs().mul(2));
+  const grain = fbm(vec3(uv.x.mul(90), uv.y.mul(7), 0), 3);
+  return {
+    color: mix(mix([0.3, 0.22, 0.15], [0.46, 0.36, 0.26], grain), [0.07, 0.05, 0.04], seam).mix([0.6, 0.5, 0.4], curvature.mul(0.4)),
+    roughness: 0.58,
+    height: seam.neg().mul(0.02).add(grain.mul(0.006)),
+  };
+};
+
+function shoreMaterial(id, surface, { tide, wetness, moss = 0, cavityDarken, normalStrength = 1 }) {
+  const material = defineMaterial((f) => {
+    const { pos, normal, time, cavity, fbm, vec3, mix, smoothstep, sin, uniform } = f;
+    const base = surface(f);
+    const aboveTide = pos.y.sub(uniform('tide', tide));
+
+    const patches = fbm(vec3(pos.x, 0, pos.z).mul(0.35), 3);
+    const grown = smoothstep(0.56, 0.86, normal.y).mul(smoothstep(0.65, 2.2, aboveTide)).mul(smoothstep(0.34, 0.64, patches)).mul(moss);
+    const lap = sin(time.mul(1.4).add(pos.x.mul(0.4)).add(pos.z.mul(0.3))).mul(0.08);
+    const wet = smoothstep(0.52, -0.15, aboveTide.sub(lap)).mul(wetness);
+
+    return {
+      color: mix(base.color, mix([0.055, 0.125, 0.042], [0.135, 0.215, 0.068], patches), grown)
+        .mul(mix(1, cavity.mul(0.55).add(0.45), cavityDarken * 0.55)).mul(mix(1, 0.42, wet)),
+      roughness: mix(mix(base.roughness, 0.86, grown), 0.1, wet.mul(0.88)),
+      metallic: 0,
+      clearcoat: wet.mul(0.75),
+      height: base.height,
+    };
+  }, { id, cavityDarken, normalStrength, clearcoatRoughness: 0.06 });
+  // The material's own clearcoat is the least the graph can go down to, and dry rock has none.
+  return { ...material, clearcoat: 0 };
+}
+
+// ============================================================================
+// 4. Curated Time-of-Day Lighting Recipes
 // ============================================================================
 function buildEnvironmentForTime(timeOfDay, tideLevel) {
   if (timeOfDay === 'day') {
@@ -1185,7 +1255,7 @@ function makeSceneLights(timeOfDay, lanternPos, beaconAngle = 0.6) {
 }
 
 // ============================================================================
-// 4. Main Exported Showcase Factory (`createBeaconCoveShowcase`)
+// 5. Main Exported Showcase Factory (`createBeaconCoveShowcase`)
 // ============================================================================
 export async function createBeaconCoveShowcase(opts = {}) {
   // Opportunistically load Gelatin 4's lazy WASM SIMD kernels (transparently falls back to JS if unavailable)
@@ -1235,7 +1305,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
   ];
 
   // Curved 3D swaying grass clump archetype
-  const grassGeo = legacyGrassClump({ seed: 19, blades: 5, height: 0.54, spread: 0.24, bend: 0.42, segments: 3 });
+  const grassGeo = grassClump({ seed: 19, blades: 5, height: 0.54, spread: 0.24, bend: 0.42, segments: 3 });
 
   // Exclusion helper avoiding bridge corridor, lighthouse plinth, cottage, lantern & camera foreground
   const isClearOfStructures = (x, z, pad = 1.0) => {
@@ -1323,6 +1393,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const x = boulderScatterRaw.points[i * 2];
     const z = boulderScatterRaw.points[i * 2 + 1];
     if (!isClearOfStructures(x, z, 1.4)) continue;
+    if (gauss2(x, z, -4.5, 14.5, 13.5, 8.2) > 0.5) continue; // keep the sand open
     const y = sampleH(x, z);
     const slope = sampleSlope(eroded.height, x, z);
     // Favor dramatic shoreline rocks (-0.8..+2.2m) and rocky cliff shoulders (slope > 0.35)
@@ -1485,8 +1556,6 @@ export async function createBeaconCoveShowcase(opts = {}) {
 
   // Track dynamic object indices for live updates
   const dynamicRefs = {
-    oceanIdx: -1,
-    skiffIdx: -1,
     skiffBasePos: [-2.4, 0.0, 11.4],
     lanternPos: [...initialLanternPos],
     beaconAngle: 0.65,
@@ -1511,39 +1580,16 @@ export async function createBeaconCoveShowcase(opts = {}) {
     for (const lt of lights) scene.addLight(lt);
 
     // Materials (calibrated against Gelatin 4's GPU-baked 512x512 PBR texture arrays!)
-    const matTerrain = scene.addMaterial({
-      id: 'terrain_basalt',
-      texture: 'basalt',
-      bakePreset: 'basalt',
-      albedo: [0.54, 0.57, 0.52],
-      roughness: 0.84,
-      metallic: 0.0,
-      edgeWear: 0.40,
-      cavityDarken: 0.68,
-      uvScale: 0.12,
-      triplanar: true,
-      normalStrength: 1.28,
-      shorelineWetness: 0.95,
-      mossTop: 0.62,
-      moss: 0.76,
-    });
-    const matSand = scene.addMaterial({
-      id: 'cove_sand',
-      texture: 'sand',
-      bakePreset: 'sand',
-      albedo: [0.84, 0.76, 0.62],
-      roughness: 0.80,
-      metallic: 0.0,
-      edgeWear: 0.14,
-      cavityDarken: 0.40,
-      uvScale: 0.22,
-      triplanar: true,
-      shorelineWetness: 0.96,
-    });
+    const matTerrain = scene.addMaterial(shoreMaterial('terrain_basalt', rock([0.64, 0.65, 0.59], 0.6), {
+      tide: currentTideLevel, wetness: 0.95, moss: 0.76, normalStrength: 1.28, cavityDarken: 0.68,
+    }));
+    const matSand = scene.addMaterial(shoreMaterial('cove_sand', rippledSand, {
+      tide: currentTideLevel, wetness: 0.96, cavityDarken: 0.4,
+    }));
     const matOcean = scene.addMaterial({
       id: 'ocean_water',
-      kind: 'water',
-      albedo: [0.03, 0.26, 0.36],
+      layer: 'water',
+      color: [0.03, 0.26, 0.36],
       roughness: 0.05,
       metallic: 0.0,
       ior: 1.333,
@@ -1552,20 +1598,18 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matTimber = scene.addMaterial({
       id: 'bridge_timber',
       texture: 'timber',
-      bakePreset: 'timber',
-      albedo: [0.76, 0.68, 0.58],
+      color: [0.76, 0.68, 0.58],
       roughness: 0.78,
       metallic: 0.0,
       edgeWear: 0.36,
       cavityDarken: 0.54,
       uvScale: 0.9,
       normalStrength: 1.08,
-      shorelineWetness: 0.65,
     });
     const matRope = scene.addMaterial({
       id: 'bridge_rope',
       texture: 'timber',
-      albedo: [0.62, 0.52, 0.38],
+      color: [0.62, 0.52, 0.38],
       roughness: 0.88,
       metallic: 0.0,
       edgeWear: 0.24,
@@ -1575,21 +1619,18 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matMasonry = scene.addMaterial({
       id: 'lighthouse_masonry',
       texture: 'masonry',
-      bakePreset: 'masonry',
-      albedo: [0.88, 0.85, 0.80],
+      color: [0.88, 0.85, 0.80],
       roughness: 0.80,
       metallic: 0.0,
       edgeWear: 0.34,
       cavityDarken: 0.56,
       uvScale: 0.34,
       triplanar: true,
-      shorelineWetness: 0.55,
     });
     const matRedBand = scene.addMaterial({
       id: 'lighthouse_red_band',
       texture: 'masonry',
-      bakePreset: 'masonry',
-      albedo: [0.76, 0.12, 0.09],
+      color: [0.76, 0.12, 0.09],
       roughness: 0.72,
       metallic: 0.0,
       edgeWear: 0.48,
@@ -1600,7 +1641,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matIron = scene.addMaterial({
       id: 'wrought_iron',
       texture: 'slate',
-      albedo: [0.32, 0.36, 0.42],
+      color: [0.32, 0.36, 0.42],
       roughness: 0.36,
       metallic: 0.84,
       edgeWear: 0.52,
@@ -1610,7 +1651,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matCopper = scene.addMaterial({
       id: 'patina_copper',
       texture: 'brass',
-      albedo: [0.22, 0.64, 0.54],
+      color: [0.22, 0.64, 0.54],
       roughness: 0.34,
       metallic: 0.78,
       edgeWear: 0.56,
@@ -1620,8 +1661,8 @@ export async function createBeaconCoveShowcase(opts = {}) {
     });
     const matFresnelGlass = scene.addMaterial({
       id: 'fresnel_lens_glass',
-      kind: 'glass',
-      albedo: [0.96, 0.98, 1.0],
+      layer: 'glass',
+      color: [0.96, 0.98, 1.0],
       roughness: 0.04,
       metallic: 0.0,
       ior: 1.52,
@@ -1632,7 +1673,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     });
     const matBeaconCore = scene.addMaterial({
       id: 'lighthouse_emitter',
-      albedo: [1.0, 0.92, 0.65],
+      color: [1.0, 0.92, 0.65],
       roughness: 0.12,
       metallic: 0.0,
       emissive: [1.0, 0.78, 0.34],
@@ -1641,8 +1682,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matBrass = scene.addMaterial({
       id: 'harbor_brass',
       texture: 'brass',
-      bakePreset: 'brass',
-      albedo: [0.96, 0.86, 0.66],
+      color: [0.96, 0.86, 0.66],
       roughness: 0.28,
       metallic: 0.92,
       edgeWear: 0.52,
@@ -1651,14 +1691,14 @@ export async function createBeaconCoveShowcase(opts = {}) {
     });
     const matLanternGlow = scene.addMaterial({
       id: 'lantern_flame',
-      albedo: [1.0, 0.85, 0.45],
+      color: [1.0, 0.85, 0.45],
       roughness: 0.15,
       emissive: [1.0, 0.68, 0.22],
       emissiveIntensity: currentTimeOfDay === 'day' ? 6.5 : 14.0,
     });
     const matCottageWindow = scene.addMaterial({
       id: 'cottage_window',
-      albedo: [1.0, 0.72, 0.30],
+      color: [1.0, 0.72, 0.30],
       roughness: 0.12,
       emissive: [1.0, 0.60, 0.20],
       emissiveIntensity: currentTimeOfDay === 'day' ? 1.8 : 6.5,
@@ -1666,7 +1706,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matSlateRoof = scene.addMaterial({
       id: 'slate_roof',
       texture: 'slate',
-      albedo: [0.72, 0.78, 0.88],
+      color: [0.72, 0.78, 0.88],
       roughness: 0.54,
       metallic: 0.08,
       edgeWear: 0.42,
@@ -1677,8 +1717,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matBark = scene.addMaterial({
       id: 'pine_bark',
       texture: 'bark',
-      bakePreset: 'bark',
-      albedo: [0.92, 0.86, 0.80],
+      color: [0.92, 0.86, 0.80],
       roughness: 0.88,
       metallic: 0.0,
       edgeWear: 0.30,
@@ -1690,8 +1729,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matFoliage = scene.addMaterial({
       id: 'coastal_pine_needles',
       texture: 'foliage',
-      bakePreset: 'foliage',
-      albedo: [0.46, 0.62, 0.38],
+      color: [0.46, 0.62, 0.38],
       roughness: 0.78,
       metallic: 0.0,
       doubleSided: true,
@@ -1708,8 +1746,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const matGrass = scene.addMaterial({
       id: 'coastal_grass',
       texture: 'foliage',
-      bakePreset: 'foliage',
-      albedo: [0.44, 0.60, 0.29],
+      color: [0.44, 0.60, 0.29],
       roughness: 0.68,
       metallic: 0.0,
       doubleSided: true,
@@ -1720,36 +1757,16 @@ export async function createBeaconCoveShowcase(opts = {}) {
       cavityDarken: 0.76,
       uvScale: 1.0,
     });
-    const matBoulder = scene.addMaterial({
-      id: 'granite_boulder',
-      texture: 'basalt',
-      bakePreset: 'basalt',
-      albedo: [0.86, 0.88, 0.86],
-      roughness: 0.76,
-      metallic: 0.0,
-      edgeWear: 0.52,
-      cavityDarken: 0.62,
-      uvScale: 0.45,
-      triplanar: true,
-      shorelineWetness: 0.95,
-      moss: 0.68,
-    });
-    const matSkiff = scene.addMaterial({
-      id: 'skiff_hull',
-      texture: 'timber',
-      albedo: [0.84, 0.78, 0.70],
-      roughness: 0.58,
-      metallic: 0.0,
-      clearcoat: 0.25,
-      edgeWear: 0.45,
-      cavityDarken: 0.45,
-      uvScale: 1.6,
-      shorelineWetness: 0.85,
-    });
+    const matBoulder = scene.addMaterial(shoreMaterial('granite_boulder', rock([1, 1, 0.95], 2.2), {
+      tide: currentTideLevel, wetness: 0.95, moss: 0.68, cavityDarken: 0.62,
+    }));
+    const matSkiff = scene.addMaterial(shoreMaterial('skiff_hull', hullPlanks, {
+      tide: currentTideLevel, wetness: 0.85, cavityDarken: 0.45,
+    }));
     const matWayfinder = scene.addMaterial({
       id: 'wayfinder_gold',
       texture: 'brass',
-      albedo: [0.22, 0.82, 0.96],
+      color: [0.22, 0.82, 0.96],
       roughness: 0.26,
       metallic: 0.65,
       emissive: [0.16, 0.74, 0.95],
@@ -1759,13 +1776,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     // A. Terrain + Sandy Cove Beach + Living Ocean
     scene.add('island/terrain', terrainGeo, matTerrain, { castShadow: true, receiveShadow: true });
     scene.add('island/sandy_beach', beachGeo, matSand, { castShadow: false, receiveShadow: true });
-    const oceanEntry = scene.add('island/ocean', oceanGeo, matOcean, {
-      pos: [0, currentTideLevel, 0],
-      layer: 'water',
-      castShadow: false,
-      receiveShadow: true,
-    });
-    dynamicRefs.oceanIdx = scene.objects.indexOf(oceanEntry);
+    scene.add('island/ocean', oceanGeo, matOcean, { pos: [0, currentTideLevel, 0] });
 
     // B. Stone Bridge Abutments + Solved Timber Bridge (`island/cove_bridge`)
     const abutmentGeo = buildAbutmentMesh(bridgeParams.width + 0.4);
@@ -1800,7 +1811,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     // C. Human-Pinned Brass Harbor Lantern (`island/lantern_03` — stays locked in world space!)
     dynamicRefs.lanternPos = [...lanternNode.pos];
     scene.add('island/lantern_03', lantern.postAndHousing, matBrass, { pos: lanternNode.pos });
-    scene.add('island/lantern_03_glass', lantern.glassShade, matFresnelGlass, { pos: lanternNode.pos, layer: 'glass', castShadow: false });
+    scene.add('island/lantern_03_glass', lantern.glassShade, matFresnelGlass, { pos: lanternNode.pos, castShadow: false });
     scene.add('island/lantern_03_flame', lantern.flameCore, matLanternGlow, { pos: lanternNode.pos, castShadow: false });
 
     // D. Eastern Cliff Lighthouse + Keeper's Stone Cottage
@@ -1810,11 +1821,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     scene.add('island/lighthouse_band', lighthouse.redBand, matRedBand, { pos: lhBase });
     scene.add('island/lighthouse_gallery', lighthouse.ironwork, matIron, { pos: lhBase });
     scene.add('island/lighthouse_emitter', lighthouse.lampCore, matBeaconCore, { pos: lhBase, castShadow: false });
-    scene.add('island/lighthouse_fresnel', lighthouse.fresnelGlass, matFresnelGlass, {
-      pos: lhBase,
-      layer: 'glass',
-      castShadow: false,
-    });
+    scene.add('island/lighthouse_fresnel', lighthouse.fresnelGlass, matFresnelGlass, { pos: lhBase, castShadow: false });
     scene.add('island/lighthouse_dome', lighthouse.copperDome, matCopper, { pos: lhBase });
 
     const cotPos = [11.6, 8.65, -10.4];
@@ -1823,11 +1830,10 @@ export async function createBeaconCoveShowcase(opts = {}) {
     scene.add('island/keeper_cottage_windows', cottage.windows, matCottageWindow, { pos: cotPos, rot: [0, 0.34, 0], castShadow: false });
 
     // E. Moored Bobbing Coastal Timber Skiff (`loftSpline`)
-    const skiffEntry = scene.add('island/moored_skiff', skiffGeo, matSkiff, {
+    scene.add('island/moored_skiff', skiffGeo, matSkiff, {
       pos: [dynamicRefs.skiffBasePos[0], currentTideLevel, dynamicRefs.skiffBasePos[2]],
       rot: [0, 0.62, 0],
     });
-    dynamicRefs.skiffIdx = scene.objects.indexOf(skiffEntry);
 
     // F. Wind-Sculpted 3D Procedural Coastal Pines (3 distinct archetypes!)
     for (let i = 0; i < pinePlacements.length; i++) {
@@ -1842,7 +1848,6 @@ export async function createBeaconCoveShowcase(opts = {}) {
         pos: [p.x, p.y, p.z],
         rot: [0, p.yaw, 0],
         scale: [p.scale, p.scale, p.scale],
-        layer: 'cutout',
       });
     }
 
@@ -1860,18 +1865,11 @@ export async function createBeaconCoveShowcase(opts = {}) {
     for (let i = 0; i < grassRecords.length; i++) {
       grassRecords[i].materialId = matGrass;
     }
-    const grassCompactBuf = packCompactScatter(grassRecords);
-    const grassLayer = scene.addScatter('island/coastal_grass_25k', grassGeo, matGrass, grassCompactBuf, grassRecords.length, {
+    scene.addScatter('island/coastal_grass_25k', grassGeo, matGrass, packCompactScatter(grassRecords), grassRecords.length, {
       boundsRadius: grassGeo.bounds.radius,
       maxDistance: 78,
       castShadow: false,
     });
-    // Wire exact fields for BOTH WebGpuCinemaRenderer (`records`, `maxDrawDist`) & WebGL2 (`buffer`, `scene.scatters`)
-    grassLayer.records = grassCompactBuf;
-    grassLayer.buffer = grassCompactBuf;
-    grassLayer.maxDrawDist = 78;
-    grassLayer.layer = 'cutout';
-    scene.scatters = scene.scatterLayers;
 
     return { scene, solved, restoredPlayer };
   }
@@ -1979,14 +1977,12 @@ export async function createBeaconCoveShowcase(opts = {}) {
     built.scene.environment = env;
     built.scene.lights = lights;
     if (viewer) {
-      viewer.setEnvironment({ ...env, lights });
+      viewer.setEnvironment(env);
+      viewer.updateLights(lights);
       // Boost emitter core intensities at dusk/night for crisp HDR Bloom!
-      const coreIdx = built.scene.materials.findIndex((m) => m.id === 'lighthouse_emitter');
-      const flameIdx = built.scene.materials.findIndex((m) => m.id === 'lantern_flame');
-      const winIdx = built.scene.materials.findIndex((m) => m.id === 'cottage_window');
-      if (coreIdx >= 0) viewer.updateMaterial(coreIdx, { emissiveIntensity: mode === 'day' ? 8.0 : 18.0 });
-      if (flameIdx >= 0) viewer.updateMaterial(flameIdx, { emissiveIntensity: mode === 'day' ? 6.5 : 14.0 });
-      if (winIdx >= 0) viewer.updateMaterial(winIdx, { emissiveIntensity: mode === 'day' ? 1.8 : 6.5 });
+      viewer.updateMaterial('lighthouse_emitter', { emissiveIntensity: mode === 'day' ? 8.0 : 18.0 });
+      viewer.updateMaterial('lantern_flame', { emissiveIntensity: mode === 'day' ? 6.5 : 14.0 });
+      viewer.updateMaterial('cottage_window', { emissiveIntensity: mode === 'day' ? 1.8 : 6.5 });
     }
     return { timeOfDay: mode, tideLevel: currentTideLevel };
   }
@@ -1997,24 +1993,20 @@ export async function createBeaconCoveShowcase(opts = {}) {
     dynamicRefs.beaconAngle = (dynamicRefs.beaconAngle + dt * 0.42) % (Math.PI * 2);
     if (t - dynamicRefs.lastLightUpdate >= 0.033 || dynamicRefs.lastLightUpdate < 0) {
       dynamicRefs.lastLightUpdate = t;
-      const lights = makeSceneLights(currentTimeOfDay, dynamicRefs.lanternPos, dynamicRefs.beaconAngle);
-      viewer.setEnvironment({ lights });
+      viewer.updateLights(makeSceneLights(currentTimeOfDay, dynamicRefs.lanternPos, dynamicRefs.beaconAngle));
     }
 
     // 2. Bob moored procedural timber skiff using 1:1 CPU/GPU Gerstner wave parity (`sampleOceanState`)
-    if (dynamicRefs.skiffIdx >= 0) {
-      const [bx, , bz] = dynamicRefs.skiffBasePos;
-      const windSpeed = built.scene.environment.windSpeed ?? 8.5;
-      const wave = sampleOceanState(bx, bz, t, windSpeed, currentTideLevel);
-      const pitch = Math.asin(Math.max(-0.35, Math.min(0.35, wave.normal[2] * 0.72)));
-      const roll = -Math.asin(Math.max(-0.35, Math.min(0.35, wave.normal[0] * 0.72)));
-      const yawDrift = 0.62 + Math.sin(t * 0.35) * 0.08;
-      viewer.updateTransform(dynamicRefs.skiffIdx, {
-        pos: [bx + wave.displacement[0] * 0.35, wave.height + 0.04, bz + wave.displacement[2] * 0.35],
-        rot: [pitch, yawDrift, roll],
-        scale: [1, 1, 1],
-      });
-    }
+    const [bx, , bz] = dynamicRefs.skiffBasePos;
+    const windSpeed = built.scene.environment.windSpeed ?? 8.5;
+    const wave = sampleOceanState(bx, bz, t, windSpeed, currentTideLevel);
+    const pitch = Math.asin(Math.max(-0.35, Math.min(0.35, wave.normal[2] * 0.72)));
+    const roll = -Math.asin(Math.max(-0.35, Math.min(0.35, wave.normal[0] * 0.72)));
+    const yawDrift = 0.62 + Math.sin(t * 0.35) * 0.08;
+    viewer.updateTransform('island/moored_skiff', {
+      pos: [bx + wave.displacement[0] * 0.35, wave.height + 0.04, bz + wave.displacement[2] * 0.35],
+      rot: [pitch, yawDrift, roll],
+    });
   }
 
   return {

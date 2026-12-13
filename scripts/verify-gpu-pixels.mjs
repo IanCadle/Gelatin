@@ -32,11 +32,11 @@ import { WebGpuCinemaRenderer, encodeHDR } from '/src/gpu/index.mjs';
 import {
   loadGLB, exportGLB, encodeKTX2RGBA8, encodeMeshoptVertexBuffer, encodeMeshoptIndexBuffer,
 } from '/src/gltf/index.mjs';
-import { createSkeleton, createAnimationMixer, createArticulatedRigFixture } from '/src/anim/index.mjs';
+import { createSkeleton, createAnimationMixer } from '/src/anim/index.mjs';
+import { createArticulatedRigFixture } from '/test/helpers/rig.mjs';
 import { createParticleSystem } from '/src/fx/index.mjs';
-import {
-  buildMeshletHierarchy, attachMeshletRuntime, createHighPolyMeshletDemoMesh,
-} from '/src/meshlet/index.mjs';
+import { buildMeshletHierarchy, attachMeshletRuntime } from '/src/meshlet/index.mjs';
+import { createHighPolyMeshletDemoMesh } from '/test/helpers/dense-mesh.mjs';
 import { createBeaconCoveShowcase } from '/examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '/examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '/examples/compute-nebula.mjs';
@@ -457,7 +457,6 @@ window.__verify = {
   async testMeshletNanite() {
     disposeActive();
     const mesh = createHighPolyMeshletDemoMesh({
-      preset: 'sculpture',
       segmentsU: 256,
       segmentsV: 245,
       radius: 1.25,
@@ -488,7 +487,7 @@ window.__verify = {
     const rt = attachMeshletRuntime(activeViewer, {
       assets: [asset],
       instances: [{ assetIndex: 0, pos: [0, 0, 0], rot: [0.22, 0.45, 0], scale: [1, 1, 1], materialId: 0 }],
-      materials: [{ baseColor: [0.85, 0.66, 0.34], metallic: 0.88, roughness: 0.24, edgeWear: 0.36, cavityDarken: 0.62 }],
+      materials: [{ color: [0.85, 0.66, 0.34], metallic: 0.88, roughness: 0.24, edgeWear: 0.36, cavityDarken: 0.62 }],
       errorThresholdPx: 1.5,
       vizMode: 'beauty',
     });
@@ -659,7 +658,7 @@ window.__verify = {
     });
     sc.add('white_floor', geom.bevelBox(14, 0.2, 14, 0.01, 1), mFloor, { pos: [0, -1.6, 0], castShadow: false });
 
-    const mesh = createHighPolyMeshletDemoMesh({ preset: 'torusKnot', segU: 96, segV: 24 });
+    const mesh = createHighPolyMeshletDemoMesh({ segmentsU: 96, segmentsV: 24 });
     const asset = buildMeshletHierarchy(mesh, { maxTrisPerMeshlet: 64, maxLodLevels: 6 });
 
     activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema', ssao: false, ssgi: false, continuous: true, autoFrame: false });

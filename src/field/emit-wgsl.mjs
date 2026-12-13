@@ -1,7 +1,7 @@
 // @gelatin/engine/field/emit-wgsl — CSE-deduplicated WGSL compiler with tree-shaken helpers
 // and static-hoist optimization report for GPU Texture2DArray baking.
 
-import { analyzeFieldGraph, fmtFloat } from './ast.mjs';
+import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
 const WGSL_TYPE = Object.freeze({
   f32: 'f32',
@@ -514,15 +514,8 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
-        const tags = graph.keyToTags.get(node.key);
-        if (tags && tags.length > 0) {
-          const desc = tags.map((st) => {
-            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
-            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
-            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
-          }).join(', ');
-          lines.push(`  // @tag ${desc}`);
-        }
+        const tags = tagComment(graph.keyToTags.get(node.key));
+        if (tags) lines.push(tags);
         const hc = hoistVarMap.get(varName);
         if (hc) {
           lines.push(`  // @hoist-candidate ${hc.id} (cost=${hc.estimatedCost}, target=${hc.bakeTarget})`);

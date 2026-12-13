@@ -407,3 +407,13 @@ test('core loads nothing else and stays tree-shakeable', () => {
   assert.ok(one.bytes < 600, `importing clamp alone costs ${one.bytes} bytes`);
   assert.ok(one.inputs.every((f) => f === '<stdin>' || f.startsWith('src/core/')), one.inputs.join());
 });
+
+test('colour: a zero-padded colour code read as a brightness says so, with the text to write instead', () => {
+  const said = (fn) => warnings(fn).join('\n');
+  assert.match(said(() => core.normalizeMaterial({ id: 'navy', color: 0x000033 })), /material "navy" color: 51 is read as 51 times white.*"#000033".*\[51, 51, 51\]/);
+  assert.match(said(() => core.normalizeEnvironment({ skyZenith: 0x000040 })), /environment skyZenith: 64 .*"#000040"/);
+  assert.match(said(() => core.normalizeMaterial({ id: 'bytes', color: [255, 128, 0] })), /material "bytes" color: \[255,128,0\] is above 1/);
+  assert.match(said(() => core.normalizeMaterial({ id: 'three', color: 3 })), /material "three" color: \[3,3,3\] is above 1/);
+  assert.equal(said(() => core.normalizeMaterial({ id: 'lamp', emissive: 5, color: 1, edgeWearColor: 0xff8000 })), '');
+  assert.equal(said(() => core.normalizeMaterial({ id: 'sun', emissive: [51, 51, 51] })), '');
+});

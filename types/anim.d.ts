@@ -230,14 +230,6 @@ export interface SkinMeshCpuResult {
   bounds?: Bounds;
 }
 
-export interface ArticulatedRigFixture {
-  mesh: MeshData;
-  skeleton: Skeleton;
-  waveClip: AnimationClip;
-  clips: Record<string, AnimationClip>;
-  mixer: AnimationMixer;
-}
-
 export declare function quatMultiply(a: NumericArray, b: NumericArray): Quat;
 
 /**
@@ -291,5 +283,3 @@ export declare function skinMeshCPU(
   jointMatrices: Float32Array | { jointMatrices: Float32Array },
   opts?: SkinMeshCpuOptions,
 ): SkinMeshCpuResult;
-/** Create a ready-to-use articulated skinned character rig fixture with idle/walk/wave clips. */
-export declare function createArticulatedRigFixture(opts?: Record<string, unknown>): ArticulatedRigFixture;
