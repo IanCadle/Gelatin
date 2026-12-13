@@ -93,10 +93,6 @@ export type Ktx2TranscoderFn = (
   rawBytes: Uint8Array,
 ) => Ktx2TranscodeResult | Promise<Ktx2TranscodeResult>;
 
-export interface Ktx2ParseOptions {
-  ktx2Transcoder?: Ktx2TranscoderFn;
-}
-
 export interface DracoDecodedPrimitive {
   positions?: NumericArray;
   normals?: NumericArray;
@@ -155,7 +151,10 @@ export interface GltfTextureRef {
   strength?: number;
   textureName?: string;
   mimeType?: string;
-  /** Set only when the file places this texture differently from the material's first one, whose transform is `uvOffset`, `uvScale` and `uvRotation`. */
+  /**
+   * Set only when the file places this texture differently from the material's first one. It is not drawn (a material has one
+   * transform, `uvOffset`, `uvScale` and `uvRotation`), and is kept for export.
+   */
   uvTransform?: { offset: Vec2; scale: Vec2; rotation: number };
 }
 
