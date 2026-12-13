@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { geom, createPRNG } from '../src/index.mjs';
 import { compileField } from '../src/field/index.mjs';
 import { solveConstraints } from '../src/constraints/index.mjs';
-import { loadAllWasm, packSdfOps, poissonScatterWasm } from '../src/wasm/index.mjs';
+import { buildSdfMeshWasm, loadAllWasm, poissonScatterWasm } from '../src/wasm/index.mjs';
 
 const openEdges = (m) => {
   const id = new Map(), at = (i) => { const k = [0, 1, 2].map((c) => Math.round(m.positions[i * 3 + c] * 1e5)).join(); return id.get(k) ?? (id.set(k, id.size), id.size - 1); }, edges = new Map();
@@ -64,6 +64,6 @@ test('WASM-1: scatter keeps to the height limit when the other limit is infinite
   }
 });
 test('WASM-4: unknown SDF names throw', () => {
-  assert.throws(() => packSdfOps([{ type: 'cone' }]), RangeError);
-  assert.throws(() => packSdfOps([{ type: 'box', op: 'substract' }]), RangeError);
+  assert.throws(() => buildSdfMeshWasm([{ prim: 'cone' }]), RangeError);
+  assert.throws(() => buildSdfMeshWasm([{ prim: 'sphere' }, { prim: 'box', combine: 'substract' }]), RangeError);
 });

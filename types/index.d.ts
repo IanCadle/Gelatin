@@ -71,6 +71,7 @@ export {
   tubeSpline,
   involuteGear,
   sdfMesh,
+  sdfFromOps,
   terrainMesh,
   text3D,
   computeNormals,
@@ -82,6 +83,7 @@ export type {
   InvoluteGearOptions,
   InvoluteGearMeshData,
   SdfMeshOptions,
+  SdfShape,
   TerrainMeshOptions,
   Text3DOptions,
 } from './geom.js';
@@ -172,12 +174,8 @@ export {
   loadSpatialWasm,
   loadAllWasm,
   erodeHeightfieldWasm,
-  buildInvoluteGearWasm,
   buildSdfMeshWasm,
   poissonScatterWasm,
-  checkOverlapsWasm,
-  capsuleSweepHeightfieldWasm,
-  selectExecutionBackend,
   setWasmBaseUrl,
   isWasmLoaded,
 } from './wasm.js';

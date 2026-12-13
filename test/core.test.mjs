@@ -366,6 +366,10 @@ test('closest name: typos are found, unrelated and short contained names are not
   assert.equal(core.closestName('Emissive', core.MATERIAL_KEYS), 'emissive');
   assert.equal(core.closestName('zzzzzzzz', core.MATERIAL_KEYS), null);
   assert.equal(core.closestName('anything', []), null);
+  // Short names: one slip is a typo, but two letters that share nothing are not.
+  assert.equal(core.closestName('onn', ['on', 'span']), 'on');
+  assert.equal(core.closestName('lmap', ['lamp', 'table']), 'lamp');
+  for (const [word, names] of [['5', ['on']], ['zz', ['on', 'a']], ['q', ['a', 'b']], ['xyz', ['on', 'a']]]) assert.equal(core.closestName(word, names), null, word);
 });
 
 const decodePng = (png) => {
