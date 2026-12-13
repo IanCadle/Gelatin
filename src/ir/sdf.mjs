@@ -24,9 +24,9 @@ const smin = (a, b, k) => {
   return min(a, b) - h * h * k * 0.25;
 };
 const COMBINE = {
-  union: min,
+  union: (d, e) => min(d, e),
   subtract: (d, e) => max(d, -e),
-  intersect: max,
+  intersect: (d, e) => max(d, e),
   smoothUnion: smin,
   smoothSubtract: (d, e, k) => -smin(-d, e, k),
   smoothIntersect: (d, e, k) => -smin(-d, -e, k),

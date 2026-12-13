@@ -95,7 +95,7 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
           code: 'SPAN_CANNOT_STRETCH',
           severity: 'error',
           subject: id,
-          message: `"${id}" must span ${size[2].toFixed(3)}m, but a ${ir.base[id].generator} cannot be stretched to ${size.map((v) => v.toFixed(3)).join(' x ')}m`,
+          message: `"${id}" must span ${size[2].toFixed(3)}m, but a ${ir.base[id].generator} cannot be stretched to ${size.map((v) => (v || 0).toFixed(3)).join(' x ')}m`,
           fixHint: 'Use a bevelBox (or an extrude2D, along its depth) for the span, or model the object at its full length and place it without a span constraint',
         });
       }
