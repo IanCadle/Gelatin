@@ -222,8 +222,8 @@ function viewOfScene(input, context, lint) {
     objects.push({
       id, mesh, material, layer, sourceTag, matrix, pos, localBounds, source: raw,
       valid: Boolean(placed) && isDrawable(found),
-      worldBounds: raw.worldBounds ?? transformBounds(localBounds, matrix),
-      obb: raw.obb ?? computeNodeOBB(localBounds, matrix),
+      worldBounds: transformBounds(localBounds, matrix),
+      obb: computeNodeOBB(localBounds, matrix),
       fieldGraph: raw.fieldGraph,
       collidable: raw.collidable !== false,
       allowOverlap: raw.allowOverlap === true,

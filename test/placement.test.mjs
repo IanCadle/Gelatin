@@ -146,6 +146,13 @@ test('the checker measures the ground where an object stands', () => {
   assert.ok(inValley(6).includes('FLOATING_GEOMETRY'), 'floats above the valley, below its rim');
 });
 
+test('an object moved after the scene was built is checked where it is now', () => {
+  const scene = materializeIRToScene({ base: { a: box(1, 1, 1, { pos: [0, 0.5, 0] }) } });
+  assert.ok(!codes(lintScene(scene)).includes('FLOATING_GEOMETRY'));
+  scene.objects[0].matrix[13] = 50;
+  assert.ok(codes(lintScene(scene)).includes('FLOATING_GEOMETRY'));
+});
+
 // ---------------------------------------------------------------------------
 // The MCP server
 // ---------------------------------------------------------------------------
