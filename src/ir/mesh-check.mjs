@@ -244,14 +244,14 @@ const middleOf = (t) => [0, 1, 2].map((k) => (t[k] + t[k + 3] + t[k + 6]) / 3);
 const SAMPLES = [[0.5, 0.5, 0.5], ...[0, 1, 2, 3, 4, 5, 6, 7].map((b) => [1, 2, 4].map((bit) => (b & bit ? 0.75 : 0.25)))];
 
 /** Same box and at least one shared corner: two copies in the same place, which flicker when drawn. */
-function areCoincident(a, b, look) {
+function areCoincident(a, b, shapeA, shapeB, look) {
   const wa = a.worldBounds, wb = b.worldBounds;
   const tol = 1e-3 * Math.max(Math.hypot(...wa.size), Math.hypot(...wb.size));
   for (let k = 0; k < 3; k++) {
     if (Math.abs(wa.min[k] - wb.min[k]) > tol || Math.abs(wa.max[k] - wb.max[k]) > tol) return false;
   }
-  const wpA = worldPositions(a), wpB = worldPositions(b);
-  look((wpA.length + wpB.length) / 12);
+  const wpA = shapeA.world ??= worldPositions(a), wpB = shapeB.world ??= worldPositions(b);
+  look(20);
   const step = Math.max(1, Math.floor(wpA.length / 3 / 64)) * 3;
   for (let i = 0; i + 2 < wpA.length; i += step) {
     for (let j = 0; j + 2 < wpB.length; j += 3) {
@@ -284,7 +284,7 @@ export function createOverlapTest(budget = 20_000_000) {
     if (budget < 0) return 'unknown';
     look(20);
     const shapeA = shapeOf(a), shapeB = shapeOf(b);
-    if (areCoincident(a, b, look)) return 'coincident';
+    if (areCoincident(a, b, shapeA, shapeB, look)) return 'coincident';
 
     const lo = [0, 1, 2].map((k) => Math.max(a.worldBounds.min[k], b.worldBounds.min[k]) - 1e-4);
     const hi = [0, 1, 2].map((k) => Math.min(a.worldBounds.max[k], b.worldBounds.max[k]) + 1e-4);
