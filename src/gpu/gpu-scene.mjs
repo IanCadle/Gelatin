@@ -73,6 +73,9 @@ function byteColors(mesh, vc) {
   return out;
 }
 
+/** A copy of packed scatter records, given as a buffer or as a view on one. */
+const recordBytes = (raw, bytes = raw.byteLength) => (ArrayBuffer.isView(raw) ? raw.buffer : raw).slice(raw.byteOffset ?? 0, (raw.byteOffset ?? 0) + bytes);
+const scatterBuffers = (s) => [s.records, s.visibleIndices, s.drawReset, s.draw, s.readback, s.cull];
 const jointsOf = (skin) => (ArrayBuffer.isView(skin) ? skin : skin.jointMatrices);
 
 export class GpuScene {
@@ -225,12 +228,21 @@ export class GpuScene {
       m.users++; m.declared = true; this.declared.push(m);
     }
   }
-  materialAt(i) { this.declareMaterials(); return this.declared[i]; }
+  materialAt(i) {
+    this.declareMaterials();
+    const m = this.declared[i];
+    if (!m || this.bySource.get(m.source) === m) return m;
+    // An object's own copy was freed with the object, but the list still names it.
+    const again = this.declared[i] = this.materialOf(m.source);
+    again.users++; again.declared = true;
+    return again;
+  }
   /** By its place in `scene.materials` (a number), or by id and then name. */
   findMaterial(ref) {
     if (typeof ref === 'number') return this.materialAt(ref);
     this.declareMaterials();
-    return this.materialIds.get(String(ref)) ?? this.materialNames.get(String(ref));
+    const known = this.materialIds.get(String(ref)) ?? this.materialNames.get(String(ref));
+    return known ?? this.materialAt(this.declared.findIndex((m) => m.id === ref || m.name === ref));
   }
   knownMaterials() { return [...this.materialIds.keys(), ...this.materialNames.keys()]; }
 
@@ -314,39 +326,58 @@ export class GpuScene {
     for (const o of [...this.records].map((r) => r.obj).concat(this.scatter.map((s) => s.obj))) if (o.material === old) o.material = m.source;
   }
 
-  /** A material only this object uses: the one it has, or a copy. */
-  ownMaterial(r) {
-    const shared = r.material;
-    if (shared.users === 1 && r.obj.material === shared.source) return shared;
-    const wanted = `${shared.label}:${r.id}`;
+  /** Give an object or a scatter layer a copy of the material it shares. The copy joins `scene.materials`. */
+  ownMaterial(x) {
+    this.declareMaterials();
+    const { material: shared, obj } = x, list = (this.scene.materials ??= []), from = obj.materialIndex, wanted = `${shared.id ?? 'material'}/${x.id}`;
     let id = wanted;
-    for (let n = 2; this.materialIds.has(id); n++) id = `${wanted}#${n}`;
-    const own = this.materialOf({ ...shared.source, id });
-    own.users++; shared.users--; r.material = own; r.obj.material = own.source; delete r.obj.materialIndex;
-    r.group = null; this.listsDirty = true;
-    if (r.slot >= 0) this.writeInstance(r);
+    for (let n = 2; this.materialIds.has(id) || list.some((m) => m.id === id); n++) id = `${wanted}_${n}`;
+    const own = this.materialOf({ ...shared.source, id }), index = list.push(own.source) - 1;
+    this.declared.push(own);
+    obj.material = own.source; obj.materialIndex = index;
+    if (x.words === undefined) {
+      own.users++; shared.users--; x.material = own; x.group = null; this.listsDirty = true;
+      if (x.slot >= 0) this.writeInstance(x);
+    } else {
+      // Scatter records name their material in the top half of the seventh word.
+      const words = new Uint32Array(recordBytes(obj.records));
+      for (let k = 6; k < words.length; k += 8) if (words[k] >>> 16 === from) words[k] = (words[k] & 0xffff) | (index << 16);
+      obj.records = words.buffer;
+      const old = this.scatter;
+      this.scatter = this.loadScatter(this.scene.scatterLayers); this.listsDirty = true;
+      for (const s of old) { s.mesh.users--; s.material.users--; for (const b of scatterBuffers(s)) b.destroy(); }
+    }
     this.freeMaterial(shared);
     return own;
   }
 
-  /** `ref`: an object's id, which changes the material of that object alone, or a material's id, name or place in `scene.materials`. */
+  /**
+   * The same rule as editMaterial() in core, worked out from the records because that one looks through the whole scene on every
+   * call. `ref`: an object's or scatter layer's id, which changes the material of that one alone, or a material's id, name or
+   * place in `scene.materials`.
+   */
   updateMaterial(ref, patch, call = 'updateMaterial') {
-    const r = typeof ref === 'string' ? this.records.byId.get(ref) : undefined, found = r ? r.material : this.findMaterial(ref);
+    const x = typeof ref === 'string' ? this.records.byId.get(ref) ?? this.scatter.find((s) => s.id === ref) : undefined, found = x ? x.material : this.findMaterial(ref);
     if (!found) return warn(`Unknown material or object "${ref}" in ${call}.${hint(ref, [...this.knownMaterials(), ...this.records.byId.keys()])}`);
     if (!patch || typeof patch !== 'object') return warn(`${call}("${ref}") needs an object with the settings to change.`);
     const bad = patch.uniforms && !patch.fieldGraph && uniformProblem(found.fields, patch.uniforms);
     if (bad) return warn(`${call}, material "${found.label}": ${bad} Nothing was changed.`);
-    const m = r ? this.ownMaterial(r) : found, before = m.look;
+    const wearers = found.users - Number(found.declared), m = x && wearers > 1 ? this.ownMaterial(x) : found, before = m.look;
     this.thaw(m);
-    // Ids are how a material is found, so an edit does not change them.
-    Object.assign(m.source, patch, 'id' in m.source ? { id: m.source.id } : null, 'name' in m.source ? { name: m.source.name } : null);
-    if (patch.uniforms && !patch.fieldGraph) m.source.uniforms = { ...m.values, ...patch.uniforms };
+    const { id: _, uniforms, ...rest } = patch;
+    Object.assign(m.source, rest);
+    if (uniforms) m.source.uniforms = { ...m.source.uniforms, ...uniforms };
     m.look = normalizeMaterial(m.source);
-    if (m.look.layer !== before.layer) for (const x of [...this.records, ...this.scatter]) if (x.material === m) this.followLayer(x, x.obj);
+    if (m.look.name !== m.name) {
+      if (m.name !== null) this.materialNames.delete(String(m.name), m);
+      m.name = m.look.name;
+      if (m.name !== null) this.materialNames.add(String(m.name), m);
+    }
+    if (m.look.layer !== before.layer) for (const y of [...this.records, ...this.scatter]) if (y.material === m) this.followLayer(y, y.obj);
     if (TEXTURE_SLOTS.some((k) => m.look[k] !== before[k]) || m.look.texture !== before.texture) this.readTextures(m);
     if (m.look.fieldGraph !== before.fieldGraph) this.readFields(m);
-    else if (patch.uniforms) { m.values = m.source.uniforms; this.device.queue.writeBuffer(m.uniforms, 0, packUniforms(m.fields, m.values)); }
-    if (m.look.fieldGraph !== before.fieldGraph || classKey(m.look) !== classKey(before)) this.regroup((x) => x.material === m);
+    else if (uniforms) { m.values = { ...m.values, ...uniforms }; this.device.queue.writeBuffer(m.uniforms, 0, packUniforms(m.fields, m.values)); }
+    if (m.look.fieldGraph !== before.fieldGraph || classKey(m.look) !== classKey(before)) this.regroup((y) => y.material === m);
     this.writeMaterial(m);
     return true;
   }
@@ -545,7 +576,7 @@ export class GpuScene {
       if (!ly || ly.visible === false) continue;
       const raw = ly.records, label = String(ly.id ?? ly.name ?? `scatter_${i}`), n = Math.floor((raw?.byteLength ?? 0) / COMPACT_SCATTER_BYTES);
       if (!ly.mesh?.positions?.length || !raw?.byteLength) { if (ly.count !== 0) warn(`Scatter layer "${label}" needs a mesh and the records from packCompactScatter(); it is not drawn.`); continue; }
-      const words = new Uint32Array((ArrayBuffer.isView(raw) ? raw.buffer : raw).slice(raw.byteOffset ?? 0, (raw.byteOffset ?? 0) + n * COMPACT_SCATTER_BYTES));
+      const words = new Uint32Array(recordBytes(raw, n * COMPACT_SCATTER_BYTES));
       const own = ly.material !== undefined || ly.materialIndex !== undefined ? this.materialOrPlain(ly, `Scatter layer "${label}"`) : null;
       const first = words[6] >>> 16, slots = new Map();
       const slotOf = (k) => { if (!slots.has(k)) slots.set(k, this.materialOrPlain({ materialIndex: k }, `Scatter layer "${label}"`).slot); return slots.get(k); };
@@ -742,7 +773,7 @@ export class GpuScene {
 
   buffers() {
     return [this.vertexBuffer, this.colorBuffer, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
-      ...this.scatter.flatMap((s) => [s.records, s.visibleIndices, s.drawReset, s.draw, s.readback, s.cull])].filter(Boolean);
+      ...this.scatter.flatMap(scatterBuffers)].filter(Boolean);
   }
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }
 

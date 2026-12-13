@@ -1,8 +1,7 @@
 // The viewer's last fallback: renderSoftware() shown in a 2D canvas, with the same editing calls as the GPU renderers.
 // There is nothing to keep in step here: every call edits the scene itself, and the next frame draws it again from scratch.
 import {
-  findMaterial, findObject, mat4, MATERIAL_KEYS, materialLayer, normalizeEnvironment, normalizeTransform, REMOVED_MATERIAL_KEYS,
-  resolveUniquePickId, vec3, warnOnce, warnUnknownKeys,
+  editMaterial, findMaterial, findObject, mat4, normalizeEnvironment, normalizeTransform, resolveUniquePickId, vec3, warnOnce,
 } from '../core/index.mjs';
 import { extractFieldUniforms } from '../gpu/pbr-baker.mjs';
 import { uniformProblem } from '../gpu/field-uniforms.mjs';
@@ -60,11 +59,15 @@ export class SoftwareView {
     if (this.environment.hdri) cannot('HDR environments');
     this.setLights(scene.lights);
     if (scene.skins?.length) cannot('skinned meshes in motion');
-    for (const m of this._materials()) this._check(m);
+    for (const o of scene.objects) this._wear(o, this._materialOf(o));
+    for (const m of scene.materials) this._check(m);
   }
 
-  /** Every material of the scene: its own list, and those that objects brought along. */
-  _materials() { return [...new Set([...this.scene.materials, ...this.scene.objects.map((o) => o.material)])].filter(isMaterial); }
+  /** Every material an object wears is in `scene.materials`, also one it brought along, so that edits find it. */
+  _wear(o, m) {
+    const { materials } = this.scene, at = materials.indexOf(m);
+    o.material = m; o.materialIndex = at < 0 ? materials.push(m) - 1 : at;
+  }
   _check(m) { for (const k of NOT_DRAWN) if (m[k]) cannot(`${k}s`); }
 
   _object(ref, call) {
@@ -72,22 +75,24 @@ export class SoftwareView {
     if (!o) warn(`Unknown object "${ref}" in ${call}.${typeof ref === 'number' ? ' A number is a pick id, not a position in the list.' : hint(ref, this.scene.objects.map((x) => x.id))}`);
     return o;
   }
-  _materialOf(o) { return isMaterial(o.material) ? o.material : findMaterial({ materials: this._materials() }, o.materialIndex ?? o.material) ?? {}; }
+  _materialOf(o) { return isMaterial(o.material) ? o.material : findMaterial({ materials: this.scene.materials }, o.materialIndex ?? o.material) ?? {}; }
 
   addObject(given) {
-    const { objects } = this.scene;
+    const { objects, materials } = this.scene;
     if (!given?.mesh?.positions?.length) return warn(`add("${given?.id ?? ''}") needs a mesh with positions.`);
     let id = given.id != null ? String(given.id) : `obj_${objects.length}`;
     for (let n = 2; given.id == null && objects.some((o) => o.id === id); n++) id = `obj_${objects.length}#${n}`;
     if (objects.some((o) => o.id === id)) return warn(`add("${id}"): the scene already has an object with this id. Remove it first, or use another id.`);
     const ref = given.material;
-    if (typeof ref === 'string' && !findMaterial({ materials: this._materials() }, ref)) return warn(`add("${id}"): unknown material "${ref}".${hint(ref, this._materials().flatMap((m) => [m.id, m.name]).filter(Boolean))}`);
+    if (typeof ref === 'string' && !findMaterial({ materials }, ref)) return warn(`add("${id}"): unknown material "${ref}".${hint(ref, materials.flatMap((m) => [m.id, m.name]).filter(Boolean))}`);
     if (isMaterial(ref)) this._check(ref);
     const { transform, matrix, pos, rot, quat, scale, ...rest } = given;
     let at;
     try { at = normalizeTransform({ ...(transform ?? { pos, rot, quat, scale }), matrix: matrix ?? transform?.matrix }, null, `object "${id}"`); } catch (e) { return warn(`${e.message} The object was not added.`); }
     const { matrix: m, ...parts } = at;
-    objects.push({ ...rest, id, pickId: resolveUniquePickId(id, new Set(objects.map((o) => o.pickId)), given.pickId ?? null), transform: parts, matrix: m });
+    const o = { ...rest, id, pickId: resolveUniquePickId(id, new Set(objects.map((o) => o.pickId)), given.pickId ?? null), transform: parts, matrix: m };
+    this._wear(o, this._materialOf(o));
+    objects.push(o);
     return true;
   }
   removeObject(ref) {
@@ -121,23 +126,13 @@ export class SoftwareView {
 
   /** An object's id changes the material of that object alone; a material's id, name or index changes it for everyone. */
   updateMaterial(ref, patch, call = 'updateMaterial') {
-    const { objects, materials } = this.scene, all = this._materials(), o = typeof ref === 'string' ? objects.find((x) => x.id === ref) : undefined;
-    const old = o ? this._materialOf(o) : typeof ref === 'number' ? materials[ref] : findMaterial({ materials: all }, ref);
-    if (!old) return warn(`Unknown material or object "${ref}" in ${call}.${hint(ref, [...all.flatMap((m) => [m.id, m.name]), ...objects.map((x) => x.id)].filter(Boolean))}`);
-    warnUnknownKeys(patch, MATERIAL_KEYS, `updateMaterial("${ref}")`, REMOVED_MATERIAL_KEYS);
+    const old = findMaterial(this.scene, ref);
+    if (!old) return warn(`Unknown material or object "${ref}" in ${call}.${hint(ref, [...this.scene.materials.flatMap((m) => [m.id, m.name]), ...this.scene.objects.map((x) => x.id)].filter(Boolean))}`);
+    if (!patch || typeof patch !== 'object') return warn(`${call}("${ref}") needs an object with the settings to change.`);
     const bad = patch.uniforms && uniformProblem(extractFieldUniforms(patch.fieldGraph ?? old.fieldGraph), patch.uniforms);
     if (bad) return warn(`${call}, material "${old.name ?? old.id ?? ref}": ${bad} Nothing was changed.`);
     this._check(patch);
-    const next = { ...old, ...patch, ...(patch.uniforms ? { uniforms: { ...old.uniforms, ...patch.uniforms } } : {}), ...(old.id != null ? { id: o ? `${old.id}:${o.id}` : old.id } : {}) };
-    const before = materialLayer(old), after = materialLayer(next);
-    for (const x of o ? [o] : objects.filter((x) => this._materialOf(x) === old)) {
-      // An object drawn in its material's own layer follows the material when that changes.
-      if (x.layer === before) x.layer = after;
-      if (o || x.material === old) x.material = next;
-      if (o) delete x.materialIndex;
-    }
-    if (!o && materials.includes(old)) materials[materials.indexOf(old)] = next;
-    return true;
+    return Boolean(editMaterial(this.scene, ref, patch, call));
   }
   setUniform(ref, name, value) { return this.updateMaterial(ref, { uniforms: typeof name === 'object' && name ? name : { [name]: value } }, 'setUniform'); }
   setTexture(ref, slot, source) {
