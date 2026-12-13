@@ -14,8 +14,6 @@
   "createInputManager": 1,
   "triangulatePolygon2D": 1,
   "evaluateMeshletCutCPU": 1,
-  "attachRapierPhysics": 1,
-  "createBVH": 1,
   "createReplayRecorder": 1,
   "createSeededRng": 1
  },
