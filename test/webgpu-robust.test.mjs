@@ -140,3 +140,17 @@ test('the caller can destroy its texture after giving it to a material', async (
   r.dispose();
   assert.equal(memory(devices.at(-1)).bytes, 0);
 });
+
+test('depth of another view or of before a camera jump hides nothing', async () => {
+  const r = await open(one()), valid = [];
+  r.requestDepthResolve(true);
+  r.addComputePass({ id: 'look', wgsl: '//', dispatch() { valid.push(r.hasValidPrevDepth()); } });
+  const at = (x) => ({ eye: [x, 0, 20], target: [x, 0, 0] });
+  frame(r, at(0)); frame(r, at(0)); valid.length = 0;
+  frame(r, at(0.5)); frame(r, at(100)); frame(r, at(100));
+  assert.deepEqual(valid.splice(0), [true, false, true]);
+  r.renderToTexture({ eye: [100, 0, -20], target: [100, 0, 0] }, 0, { width: 32, height: 32 });
+  frame(r, at(100)); frame(r, at(100));
+  assert.deepEqual(valid, [false, false, true]);
+  r.dispose();
+});

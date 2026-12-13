@@ -639,10 +639,13 @@ export class WebGpuCinemaRenderer {
 
     const ahead = vec3.normalize(vec3.sub(target, eye)), right = vec3.normalize(vec3.cross(ahead, camUp)), up = vec3.cross(right, ahead), tan = Math.tan(fov / 2);
     const along = (t) => [eye[0] + ahead[0] * t, eye[1] + ahead[1] * t, eye[2] + ahead[2] * t];
-    const sun = e.sunDir, shadow = s.shadows ? e.shadowStrength : 0;
+    const sun = e.sunDir, shadow = s.shadows ? e.shadowStrength : 0, distance = Math.max(0.2, vec3.dist(eye, target)), last = this._lastPose;
+    // After a jump of the camera, the depth of the frame before says nothing about what is hidden now.
+    if (last && (vec3.dist(eye, last.eye) > distance * 0.5 || vec3.dot(ahead, last.ahead) < 0.7)) this._hasDepth = false;
+    this._lastPose = { eye: [...eye], ahead };
 
     // Two sun shadow maps: a sharp one near what the camera looks at, and a wide one over the scene or, when that is large, over the view.
-    const { center, radius } = this._shadowSphere(), distance = Math.max(0.2, vec3.dist(eye, target));
+    const { center, radius } = this._shadowSphere();
     // `full` reaches all that casts a shadow and what the camera looks at. `most` is how far the wide map may reach before it gets
     // too coarse for this distance. Between one and two times that, its centre moves from the scene to the view.
     const full = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4));
@@ -779,6 +782,8 @@ export class WebGpuCinemaRenderer {
     this._camera = camera; this._time = time;
     this._sync();
     const viewport = opts.viewport?.length >= 4 ? opts.viewport : null, eye = this._writeFrame(camera, time, viewport);
+    // What hides things from the main camera need not hide them from this one.
+    if (viewport) this._hasDepth = false;
     const s = this._settings, e = s.environment, w = this._world, rt = this._rt, bg = this._bg, d = this.device, pipes = this._pipes, lists = w.lists;
     const cullF = new Float32Array(this._cullData), cullU = new Int32Array(this._cullData);
     for (const c of w.scatter) {
