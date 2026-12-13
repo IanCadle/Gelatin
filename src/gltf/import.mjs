@@ -4,10 +4,10 @@ import { computeBounds, createScene, mat4, packCompactScatter, quatNormalize } f
 import { computeSurfaceDerivatives, computeTriplanarUVs } from '../geom/derivatives.mjs';
 import { createAnimationClip } from '../anim/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, parentFirstOrder } from '../anim/math.mjs';
-import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync } from './ktx2.mjs';
+import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync, toUint8View } from './ktx2.mjs';
 import {
   PRIMITIVE_MODES, createAccessorReader, decodeDataUri, deriveBaseUrl, detectImageMimeType, extractGLB, fetchExternalResourceBytes,
-  isGLBBytes, isJsonGltfBytes, isNodeRuntime, resolveGltfBuffers, textDecoder, toUint16Attr, toUint32Attr, toUint8View,
+  isGLBBytes, isJsonGltfBytes, isNodeRuntime, resolveGltfBuffers, textDecoder, toUint16Attr, toUint32Attr,
 } from './read.mjs';
 
 export const SUPPORTED_EXTENSIONS = Object.freeze([
@@ -243,7 +243,7 @@ export const HANDLED_MATERIAL_EXTS = new Set([
   'KHR_materials_pbrSpecularGlossiness',
 ]);
 
-// A material has one texture transform and one wrap mode, taken from the first of these it has.
+// The first of these a material has sets its texture transform and wrap mode. Others may have their own transform (`uvTransform`).
 const DRAWN_TEXTURES = ['baseColorTexture', 'metallicRoughnessTexture', 'normalTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture'];
 const WRAP_REPEAT = 10497;
 
@@ -305,8 +305,6 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     const texCoord = xf?.texCoord ?? ref.texCoord ?? 0;
     if (texCoord > 1) {
       warnOnce('texcoord_high', `Material "${id}" uses texture coordinate set ${texCoord}; only sets 0 (mesh.uvs) and 1 (mesh.uvs1) are kept.`);
-    } else if (texCoord === 1) {
-      warnOnce('texcoord_1', `Material "${id}" uses texture coordinate set 1 (kept as mesh.uvs1) for ${slot}; the renderers currently sample set 0.`);
     }
 
     mat[slot] = {
@@ -330,10 +328,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
       if (wrap[1] !== WRAP_REPEAT) mat.wrapT = wrap[1];
       continue;
     }
-    if (placed !== first.placed) {
-      mat[slot].uvTransform = uvTransform;
-      warnOnce(`uv_transform_${idx}`, `Material "${id}" places ${slot} differently from ${first.slot}. A material has one texture transform, so it is drawn with that of ${first.slot}; its own is kept as ${slot}.uvTransform for export.`);
-    }
+    if (placed !== first.placed) mat[slot].uvTransform = uvTransform;
     if (`${wrap}` !== `${first.wrap}`) {
       warnOnce(`wrap_${idx}`, `Material "${id}" wraps ${slot} differently from ${first.slot}. A material has one wrap mode, so it is drawn with that of ${first.slot}.`);
     }

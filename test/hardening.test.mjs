@@ -13,11 +13,9 @@ import {
   OrbitCameraController, renderSoftware, analyzeCoverage,
 } from '../src/index.mjs';
 import { ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/viewer/index.mjs';
-import {
-  parseGLTF, loadGLB, exportGLB,
-  encodeMeshoptVertexBuffer, decodeMeshoptVertexBuffer,
-  decodeMeshoptIndexBuffer, applyMeshoptFilter,
-} from '../src/gltf/index.mjs';
+import { parseGLTF, loadGLB, exportGLB } from '../src/gltf/index.mjs';
+import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
   sampleTrack, applyTwoBoneIK,

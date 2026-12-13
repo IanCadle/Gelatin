@@ -3,9 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MATERIAL_KEYS, createScene, mat4, normalizeMaterial, packCompactScatter } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
-import {
-  decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer, encodeKTX2RGBA8, exportGLB, loadGLB, parseGLB, parseGLTF, parseKTX2Sync,
-} from '../src/gltf/index.mjs';
+import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
+import { parseKTX2Sync } from '../src/gltf/ktx2.mjs';
+import { decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeKTX2RGBA8 } from './helpers/compress.mjs';
 import { TRIANGLE, UP, channel, glbBuilder, near, pack, warningsOf } from './helpers/glb.mjs';
 
 const at = (m) => [m[12], m[13], m[14]];
@@ -211,22 +212,26 @@ test('a texture transform goes on the material and leaves the mesh alone', () =>
   near(back.objects[0].mesh.uvs, [0, 0, 1, 0, 0, 1]);
 });
 
-test('textures placed differently in one material: the first one wins, with a warning, and the rest survives export', () => {
+test('a texture placed differently from the first one of its material keeps its own transform, also through an export', () => {
   const glb = withMaterials([{
     name: 'cloth', pbrMetallicRoughness: { baseColorTexture: { index: 0, extensions: { KHR_texture_transform: { scale: [2, 2] } } } },
     normalTexture: { index: 0, extensions: { KHR_texture_transform: { scale: [8, 8] } } },
   }]);
   let asset;
   const said = warningsOf(() => { asset = parseGLB(glb); });
-  assert.match(said.join('\n'), /"cloth" places normalTexture differently from baseColorTexture/);
+  assert.deepEqual(said, []);
   assert.deepEqual(asset.materials[0].uvScale, [2, 2]);
+  assert.equal(asset.materials[0].baseColorTexture.uvTransform, undefined);
   const back = quiet(exportGLB(asset)).materials[0];
   assert.deepEqual(back.uvScale, [2, 2]);
   assert.deepEqual(back.normalTexture.uvTransform.scale, [8, 8]);
 });
 
 test('the second UV set stays on the mesh and each texture says which set it uses', () => {
-  const asset = quiet(withMaterials([{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, occlusionTexture: { index: 0, texCoord: 1 } }]));
+  let asset;
+  assert.deepEqual(warningsOf(() => {
+    asset = parseGLB(withMaterials([{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, occlusionTexture: { index: 0, texCoord: 1 } }]));
+  }), []);
   for (const a of [asset, quiet(exportGLB(asset))]) {
     near(a.objects[0].mesh.uvs, [0, 0, 1, 0, 0, 1]);
     near(a.objects[0].mesh.uvs1, [0.5, 0.5, 0.75, 0.5, 0.5, 0.75]);
