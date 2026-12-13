@@ -44,7 +44,7 @@ test('a hue below 0 goes round the wheel', () => {
 });
 
 test('see-through things are drawn from far to near, on both graphics backends', async () => {
-  const glass = { materials: [{ id: 'm', color: '#888', opacity: 0.5, transparent: true }], objects: [at('near', [0, 0, 9]), at('far', [0, 0, -9]), at('middle', [0, 0, 1])] };
+  const glass = { materials: [{ id: 'm', color: '#888', opacity: 0.5 }], objects: [at('near', [0, 0, 9]), at('far', [0, 0, -9]), at('middle', [0, 0, 1])] };
   const order = [stablePickId('far'), stablePickId('middle'), stablePickId('near')];
   await mounted(glass, async (v) => {
     log.calls.length = 0; await v.advance(0);
