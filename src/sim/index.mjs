@@ -4,7 +4,7 @@
 // @dimforge/rapier3d-compat rigid-body physics adapter.
 // Conventions: right-handed Y-up metres, [x, y, z, w] quaternions, column-major mat4.
 
-import { createPRNG, warnUnknownKeys } from '../core/index.mjs';
+import { clamp, closestName, createPRNG, eulerToQuat, quatNormalize, quatSlerp, warnOnce } from '../core/index.mjs';
 
 const frz = Object.freeze, isFin = Number.isFinite, isArr = Array.isArray, F32 = Float32Array, U32 = Uint32Array, I32 = Int32Array, f32 = (n) => new F32(n);
 const { min, max, abs, sqrt, hypot, sin, cos, ceil, floor } = Math;
@@ -20,7 +20,6 @@ const S_NAMES = frz(['sphere', 'box', 'capsule', 'heightfield', 'trimesh', 'cyli
 const NO_HIT = () => ({ hit: false, bodyId: null, distance: Infinity, point: null, normal: null });
 const HIT = (bodyId, distance, point, normal) => ({ hit: true, bodyId, distance, point, normal });
 const hitFrom = (a) => HIT(null, a[0], [a[1], a[2], a[3]], [a[4], a[5], a[6]]);
-const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const cellIdx = (v, o, c, n) => clamp(floor((v - o) / c), 0, n - 2);
 const invD = (x) => (abs(x) > 1e-12 ? 1 / x : 1e12);
 const rN = (a, o, n) => [...a.subarray(o, o + n)];
@@ -47,12 +46,6 @@ const ensureStk = (n) => { if (n > _stk.length) { const b = new I32(max(n, _stk.
 // Math, Validation, Triggers, Scene Sync & Exact Geometry Primitives
 // ============================================================================
 
-function normQ(q, o) {
-  const l = hypot(q[o], q[o + 1], q[o + 2], q[o + 3]);
-  if (l > EPS) for (let i = 0; i < 4; i++) q[o + i] /= l;
-  else wN(q, o, IQ, 4);
-}
-
 // Input checks. Everything that comes from outside the module passes through one of these.
 const show = (v) => (v?.length > 8 ? `${v.length} of them` : v !== null && typeof v === 'object' && v.length ? `[${[...v].join(', ')}]` : String(v));
 const bad = (who, name, want, v) => { throw new RangeError(`${who}: ${name} must be ${want}, got ${show(v)}.`); };
@@ -67,8 +60,9 @@ const count = (v, who, name) => (Number.isInteger(v) && v > 0 ? v : bad(who, nam
 const bits = (v, who, name) => (Number.isInteger(v) && v >= -(2 ** 31) && v < 2 ** 32 ? v >>> 0 : bad(who, name, 'a 32-bit whole number', v));
 function chkKeys(d, keys, who) {
   if (!d || typeof d !== 'object') bad(who, 'the description', 'an object', d);
-  const un = warnUnknownKeys(d, keys, who); // prints the closest valid name
-  if (un.length) throw new TypeError(`${who}: unknown key "${un.join('", "')}" (valid: ${[...keys].join(', ')}).`);
+  const un = Object.keys(d).filter((k) => !keys.includes(k) && k[0] !== '_'); if (!un.length) return;
+  const said = un.map((k) => { const near = closestName(k, keys); return `unknown key "${k}"${near ? ` (did you mean "${near}"?)` : ''}`; });
+  throw new TypeError(`${who}: ${said.join(', ')}. Valid: ${keys.join(', ')}.`);
 }
 function chkRay(o, d, maxD, who) {
   vec(o, who, 'origin'); vec(d, who, 'direction');
@@ -78,15 +72,12 @@ function chkRay(o, d, maxD, who) {
 
 function parseQ(v, who, out = _qT) {
   if (v == null) wN(out, 0, IQ, 4);
-  else if (v.length === 3) {
-    const [rx, ry, rz] = vec(v, who, 'rotation');
-    const cx = cos(rx * 0.5), sx = sin(rx * 0.5), cy = cos(ry * 0.5), sy = sin(ry * 0.5), cz = cos(rz * 0.5), sz = sin(rz * 0.5);
-    out[0] = sx * cy * cz + cx * sy * sz; out[1] = cx * sy * cz - sx * cy * sz; out[2] = cx * cy * sz - sx * sy * cz; out[3] = cx * cy * cz + sx * sy * sz;
-  } else {
+  else if (v.length === 3) wN(out, 0, eulerToQuat(...vec(v, who, 'rotation')), 4);
+  else {
     vec(v, who, 'rotation', 4); if (hypot(v[0], v[1], v[2], v[3]) < EPS) bad(who, 'rotation', 'a quaternion that is not all zeros', v);
     wN(out, 0, v, 4);
   }
-  normQ(out, 0); return out;
+  return quatNormalize(out, out);
 }
 const poseOf = (d, who) => ({ pos: [...vec(d.pos ?? d.position ?? Z3, who, 'pos')].slice(0, 3), quat: [...parseQ(d.quat ?? d.rotation ?? d.rot, who)] });
 
@@ -106,15 +97,14 @@ function drift(p, po, q, qo, lv, lo, av, ao, dt) {
   const qx = q[qo], qy = q[qo + 1], qz = q[qo + 2], qw = q[qo + 3];
   q[qo] = c * qx + wx * qw + wy * qz - wz * qy; q[qo + 1] = c * qy + wy * qw + wz * qx - wx * qz;
   q[qo + 2] = c * qz + wz * qw + wx * qy - wy * qx; q[qo + 3] = c * qw - wx * qx - wy * qy - wz * qz;
-  normQ(q, qo);
+  quatNormalize(q, q, qo, qo);
 }
 
 function lerpTr(p0, o0, p1, o1, q0, qo0, q1, qo1, alpha, out) {
   const t = clamp(alpha, 0, 1), po = out?.pos ?? [0, 0, 0], qo = out?.quat ?? [0, 0, 0, 1];
   for (let k = 0; k < 3; k++) po[k] = p0[o0 + k] + (p1[o1 + k] - p0[o0 + k]) * t;
-  const s = q0[qo0] * q1[qo1] + q0[qo0 + 1] * q1[qo1 + 1] + q0[qo0 + 2] * q1[qo1 + 2] + q0[qo0 + 3] * q1[qo1 + 3] < 0 ? -t : t;
-  for (let k = 0; k < 4; k++) qo[k] = q0[qo0 + k] * (1 - t) + q1[qo1 + k] * s;
-  normQ(qo, 0); return out ? ((out.pos = po), (out.quat = qo), out) : { pos: po, quat: qo };
+  quatSlerp(q0, q1, t, qo, qo0, qo1);
+  return out ? ((out.pos = po), (out.quat = qo), out) : { pos: po, quat: qo };
 }
 
 const dotM = (m, o, x, y, z) => m[o] * x + m[o + 1] * y + m[o + 2] * z;
@@ -157,11 +147,13 @@ function mkWorld(backend, opts, w) {
     if (raw != null) { const id = keyOf(raw); if (has(id)) throw new Error(`Duplicate ${kind} id "${id}".`); return id; }
     let id; do id = `${kind}_${made[kind]++}`; while (has(id)); return id;
   };
-  const once = (msg) => { if (!lost.has(msg)) { lost.add(msg); console?.warn?.(`[Gelatin4] ${msg}`); } };
   // An edit to a body that is not there does nothing, and says so once.
   const known = (id, has, ids, fn) => {
     const k = keyOf(id); if (has(k)) return k;
-    if (!lost.has(fn + k)) { lost.add(fn + k); warnUnknownKeys({ [k]: 1 }, ids(), `${fn} ids`); }
+    if (!lost.has(fn + k)) { // looking for a near name reads every id, too slow for an edit made each frame
+      lost.add(fn + k); const near = closestName(k, ids());
+      warnOnce(`${fn}: there is no "${k}" in this world.${near ? ` Did you mean "${near}"?` : ''}`);
+    }
     return null;
   };
   const body = (id, fn) => known(id, w.has, w.ids, fn), hasTrig = (id) => trigs.has(id);
@@ -256,11 +248,11 @@ function mkWorld(backend, opts, w) {
       for (const tr of s.triggers) { const rm = f32(9); qToM3(tr.quat, 0, rm, 0); trigs.set(tr.id, { ...tr, pos: [...tr.pos], quat: [...tr.quat], inside: new Set(tr.inside), rm }); }
       for (const sc of s.controllers) {
         const c = ctrls.find((x) => x.id === sc.id);
-        if (c) c.restore(sc); else once(`restore(): no character controller "${sc.id}" in this world, so its saved state was skipped.`);
+        if (c) c.restore(sc); else warnOnce(`restore(): no character controller "${sc.id}" in this world, so its saved state was skipped.`);
       }
     },
     dispose() { w.clear(); trigs.clear(); cbs.length = ctrls.length = 0; },
-    _body: body, _once: once, _sw: w.sweep, _dp: w.depen, _rc: (c) => ctrls.push(c) - 1,
+    _body: body, _sw: w.sweep, _dp: w.depen, _rc: (c) => ctrls.push(c) - 1,
   }, Object.getOwnPropertyDescriptors(w.api));
 }
 
@@ -732,15 +724,9 @@ export class FixedTimestepLoop {
 export const createFixedLoop = (opts = {}) => new FixedTimestepLoop(opts);
 
 // The engine's one random generator (`createPRNG`), plus saving and loading.
-// ponytail: restore() replays the draws, about 5 ms per million. Save the state itself if createPRNG ever exposes it.
 export function createSeededRng(seed = 1) {
-  let from = seed, draws = 0, rng = createPRNG(seed);
-  const next = () => { draws++; return rng.next(); };
-  return {
-    next, range: (a, b) => a + (b - a) * next(), int: (a, b) => floor(a + (b - a + 1) * next()), pick: (a) => (a?.length ? a[floor(next() * a.length)] : undefined),
-    snapshot: () => stamp('rng', { seed: from, draws }),
-    restore(s) { chkSnap(s, 'rng'); from = s.seed; rng = createPRNG(from); for (draws = 0; draws < s.draws;) next(); },
-  };
+  const rng = createPRNG(seed);
+  return Object.assign(rng, { snapshot: () => stamp('rng', { state: rng.state }), restore(s) { chkSnap(s, 'rng'); rng.state = s.state; } });
 }
 
 export function createReplayRecorder(opts = {}) {
@@ -1231,7 +1217,7 @@ export function createRapierPhysicsWorld(RAPIER, opts = {}) {
     for (const r of pushed) { r.rb.resetForces(false); r.rb.resetTorques(false); if (left <= 0) { r.push = null; if (!r.force) pushed.delete(r); } } // Rapier would keep pushing for ever
   }
 
-  const movable = (id, fn) => { const r = bodies.get(world._body(id, fn)); if (r && r.type !== 'dynamic') world._once(`${fn}: body "${r.id}" is ${r.type}, so it cannot be pushed.`); return r?.type === 'dynamic' ? r : null; };
+  const movable = (id, fn) => { const r = bodies.get(world._body(id, fn)); if (r && r.type !== 'dynamic') warnOnce(`${fn}: body "${r.id}" is ${r.type}, so it cannot be pushed.`); return r?.type === 'dynamic' ? r : null; };
   const world = mkWorld('rapier', { fixedDt: opts.fixedDt, maxSubSteps: opts.maxSubSteps }, {
     has: (id) => bodies.has(id), ids: () => bodies.keys(), add, tick, sweep, depen,
     clear() { rW?.free(); rW = null; for (const c of [bodies, byCol, pushed, stale]) c.clear(); },

@@ -6,7 +6,7 @@
  * first-class optional `@dimforge/rapier3d-compat` rigid-body physics adapter.
  */
 
-import type { MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
+import type { MeshData, NumericArray, PRNG, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
 export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
@@ -531,12 +531,8 @@ export interface SeededRngSnapshot {
   state: number;
 }
 
-export interface SeededRng {
-  readonly state: number;
-  next(): number;
-  range(lo: number, hi: number): number;
-  int(lo: number, hi: number): number;
-  pick<T>(arr: readonly T[]): T | undefined;
+/** Core's `PRNG` with the same snapshot and restore as everything else here. */
+export interface SeededRng extends PRNG {
   snapshot(): SeededRngSnapshot;
   restore(snap: SeededRngSnapshot): void;
 }

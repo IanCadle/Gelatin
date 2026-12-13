@@ -628,12 +628,11 @@ test('sim: bad body, trigger and player descriptions are refused the same way by
     [{ ...tri, positions: [0, 0, 0, 1, NaN, 0, 0, 0, 1] }, /positions\[4\]/], [{ ...tri, indices: [0, 1, 9] }, /indices\[2\].*below 3/], [{ ...tri, positions: [] }, /positions/], [{ ...tri, indices: [0, 1] }, /multiple of 3/],
     [{ ...hf, heights: [0, 0, NaN, 0] }, /heights\[2\]/], [{ ...hf, heights: [0, 0, 0] }, /do not fill a grid/], [{ ...hf, heights: [0, 0, 0, 0], size: -1 }, /sizeX/], [{ ...hf, heights: [0, 0, 0, 0], originX: NaN }, /originX/],
     [{ shape: 'Box' }, /unknown shape "Box" \(valid: sphere/], [{ shape: 'constructor' }, /unknown shape/], [{ type: 'fixed' }, /unknown body type "fixed"/], [{ ...tri, type: 'dynamic' }, /dynamic/],
-    [{ raduis: 2, shape: 'sphere' }, /unknown key "raduis"/], [{ shape: 'sphere', halfExtents: 1 }, /unknown key "halfExtents"/], [{ shape: { type: 'box', radius: 1 } }, /unknown key "radius"/], [null, /object/],
+    [{ raduis: 2, shape: 'sphere' }, /addBody\("crate"\): unknown key "raduis" \(did you mean "radius"\?\)/], [{ shape: 'sphere', halfExtents: 1 }, /unknown key "halfExtents"/], [{ shape: { type: 'box', radius: 1 } }, /unknown key "radius"/], [null, /object/],
   ];
   for (const [name, make] of BOTH) {
     const w = make();
-    const said = warnings(() => { for (const [d, want] of cases) assert.throws(() => w.addBody(d && { id: `${name} crate`, ...d }), want, `${name} ${JSON.stringify(d)}`); });
-    assert.match(said.join(), /"raduis".*Did you mean "radius"/);
+    for (const [d, want] of cases) assert.throws(() => w.addBody(d && { id: 'crate', ...d }), want, `${name} ${JSON.stringify(d)}`);
     assert.equal(w.bodyCount, 0, `${name}: nothing half-added`);
     w.addBody({ id: 'crate', type: 'static' });
     warnings(() => {
@@ -723,7 +722,7 @@ test('sim: both worlds replay bit for bit from a snapshot, also in a new world',
       }
       return JSON.stringify(out);
     };
-    const c = createCharacterController(w, { id: 'hero', pos: [0, 1.2, 0] });
+    const c = createCharacterController(w, { id: `${name} hero`, pos: [0, 1.2, 0] });
     play(w, c);
     // Caught in the middle of things: forces still to be used, a body not yet stepped, a platform just moved by hand.
     if (solid) { w.applyForce('body_1', [300, 0, 0]); w.step(1 / 999); w.applyForce('body_1', [0, 0, 300]); }
@@ -737,12 +736,12 @@ test('sim: both worlds replay bit for bit from a snapshot, also in a new world',
     assert.deepEqual(ask(w), asked, name);
     assert.equal(play(w, c), played, `${name}: same world`);
     assert.equal(w.hasBody('extra'), false);
-    const v = make(), d = createCharacterController(v, { id: 'hero' });
+    const v = make(), d = createCharacterController(v, { id: `${name} hero` });
     v.restore(snap);
     assert.deepEqual(ask(v), asked);
     assert.equal(play(v, d), played, `${name}: new world`);
     assert.equal(v.addBody({ type: 'static' }), solid ? 'body_8' : 'body_0', 'automatic ids carry on');
-    assert.match(warnings(() => make().restore(snap)).join(), /no character controller "hero"/);
+    assert.match(warnings(() => make().restore(snap)).join(), /no character controller ".* hero"/);
   }
 });
 
