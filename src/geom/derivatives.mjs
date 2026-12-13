@@ -489,7 +489,7 @@ export function mergeMeshes(meshes) {
   if (valid.some((m) => m.uvs1)) lists.uvs1 = 2;
   if (valid.some((m) => m.colors)) lists.colors = valid.some((m) => m.colors?.length === (m.positions.length / 3) * 4) ? 4 : 3;
   if (valid.some((m) => m.joints)) lists.joints = lists.weights = 4;
-  if (valid.some((m) => m.morphTargets?.length || m.targets?.length)) {
+  if (valid.some((m) => m.morphTargets?.length)) {
     warnOnce('mergeMeshes: a merged mesh has no morph targets, so they are dropped. Keep meshes that morph apart.');
   }
   if (valid.some((m) => (m.topology ?? 'triangle-list') !== 'triangle-list')) {
@@ -554,7 +554,7 @@ export function transformMesh(mesh, matrix) {
   addTurned(linear, positions, out.positions);
   addTurned(cofactor, normals, out.normals);
   // Moves of a point are turned and stretched, not shifted; moves of a normal shrink with the normal
-  for (const t of out.morphTargets ?? out.targets ?? []) {
+  for (const t of out.morphTargets ?? []) {
     if (t.positions) t.positions = addTurned(linear, t.positions, new Float32Array(vc * 3));
     if (t.normals) t.normals = addTurned(cofactor, t.normals, new Float32Array(vc * 3)).map((d, i) => d / (lengthAt(out.normals, i - (i % 3)) || 1));
   }

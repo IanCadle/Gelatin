@@ -154,3 +154,28 @@ test('a clip can drive the morph targets of a mesh made in code', () => {
   mixer.update(0.5);
   near(face.morphWeights, [0.5]);
 });
+
+test('a mixer names unknown options and bad numbers instead of using them', () => {
+  const door = { id: 'door', pos: [0, 0, 0] }, mixer = createAnimationMixer([door]);
+  mixer.addClip(createAnimationClip('open', [{ target: 'door', path: 'translation', times: [0, 1], values: [0, 0, 0, 2, 0, 0] }]));
+  for (const [act, message] of [
+    [() => mixer.play('open', { weight: NaN }), /play: weight must be a finite number, got NaN/], [() => mixer.play('open', { speed: '2' }), /play: speed must be/],
+    [() => mixer.crossFadeTo('open', { duration: 1 }), /seconds must be a finite number, got {"duration":1}/], [() => mixer.crossFadeTo('open', 1, { time: NaN }), /crossFadeTo: time/],
+    [() => mixer.setWeight('open', undefined), /setWeight: weight/], [() => mixer.setTimeScale('fast'), /setTimeScale: scale/], [() => mixer.update(NaN), /dt must be a finite number/],
+    [() => createAnimationMixer([{ id: 'x', position: [1, 2, 3] }]), /target "x" has "position". Use "pos"/], [() => createSkeleton([{ name: 'hip', translation: [0, 1, 0] }]), /joint "hip" has "translation". Use "pos"/],
+    [() => createSkeleton([{ name: 'hip' }]).setJointPose('hop', { rot: [0, 1, 0] }), /no joint "hop". Did you mean "hip"/],
+    [() => createAnimationClip('c', [{ target: 'door', path: 'pos', times: [0], values: [0, 0, 0] }]), /unsupported path \(expected translation/],
+  ]) assert.throws(act, message);
+  assert.deepEqual(door.pos, [0, 0, 0]);
+  assert.match(warningsOf(() => mixer.play('open', { lop: 'once' })).join(), /"lop" in play options. Did you mean "loop"/);
+  assert.match(warningsOf(() => createAnimationMixer({ targets: [door], morphWeigths: [0] })).join(), /"morphWeigths" in createAnimationMixer options/);
+});
+
+test('a scene can be animated by the ids of its objects', () => {
+  const scene = createScene(), door = scene.add('door', box, {});
+  const mixer = createAnimationMixer(scene);
+  mixer.addClip(createAnimationClip('open', [{ target: 'door', path: 'translation', times: [0, 1], values: [0, 0, 0, 2, 0, 0] }]));
+  mixer.play('open');
+  mixer.update(0.5);
+  near(at(door.matrix), [1, 0, 0]);
+});

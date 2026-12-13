@@ -7,7 +7,6 @@
 import type { NumericArray, Quat, Vec3 } from './core.js';
 
 export type AnimationPath = 'translation' | 'rotation' | 'scale' | 'weights';
-export type AnimationPathInput = AnimationPath | 'pos' | 'position' | 'rot' | 'quat' | 'morphWeights';
 export type AnimationInterpolation = 'LINEAR' | 'STEP' | 'CUBICSPLINE';
 export type LoopMode = 'repeat' | 'once' | 'pingpong';
 
@@ -15,9 +14,7 @@ export interface JointInput {
   name?: string;
   parent?: number | string;
   pos?: NumericArray;
-  translation?: NumericArray;
   rot?: NumericArray;
-  rotation?: NumericArray;
   scale?: NumericArray;
   inverseBindMatrix?: NumericArray;
   /** glTF node the joint came from. */
@@ -45,9 +42,7 @@ export interface JointDescriptor {
 
 export interface JointPosePatch {
   pos?: NumericArray;
-  translation?: NumericArray;
   rot?: NumericArray;
-  rotation?: NumericArray;
   scale?: NumericArray;
 }
 
@@ -77,8 +72,8 @@ export interface Skeleton {
   setInvMeshMatrix(m: NumericArray | null): void;
   resolveJoint(idxOrName: number | string): number;
   resolveNodeIndex(nodeIdx: number): number;
-  getJointIndex(idxOrName: number | string): number;
-  setJointPose(idxOrName: number | string, pose: JointPosePatch): boolean;
+  /** Throws when the skeleton has no such joint. */
+  setJointPose(idxOrName: number | string, pose: JointPosePatch): void;
   resetToBindPose(): void;
   update(rootMatrix?: NumericArray | null, invMeshMatrix?: NumericArray | null): Float32Array;
   getJointWorldPosition(idxOrName: number | string, out?: Float32Array | number[] | null): Vec3 | Float32Array | null;
@@ -90,7 +85,7 @@ export interface AnimationTrackInput {
   target: number | string;
   /** glTF node number, set by the importer. It wins over `target` when that node has the same name. */
   targetNode?: number;
-  path: AnimationPathInput;
+  path: AnimationPath;
   interpolation?: AnimationInterpolation;
   times: NumericArray;
   values: NumericArray;
@@ -124,13 +119,6 @@ export interface PlayOptions {
   time?: number;
 }
 
-export interface CrossFadeOptions {
-  loop?: LoopMode | boolean;
-  weight?: number;
-  speed?: number;
-  time?: number;
-}
-
 export interface MixerAction {
   readonly name: string;
   readonly clip: AnimationClip;
@@ -154,9 +142,7 @@ export interface MixerUpdateResult {
 export interface AnimationMixerConfig {
   skeleton?: Skeleton | null;
   morphWeights?: Float32Array;
-  morphTargetCount?: number;
   targets?: readonly unknown[] | Record<string, unknown> | Map<string, unknown>;
-  objects?: readonly unknown[] | Record<string, unknown> | Map<string, unknown>;
 }
 
 /** What the mixer needs of an imported model: the result of `loadGLB()`, or its `scene`. */
@@ -183,7 +169,7 @@ export interface AnimationMixer {
   /** Warns when some tracks of the clip match nothing the mixer moves. */
   addClip(clip: AnimationClip, alias?: string): MixerAction;
   play(name: string | AnimationClip, opts?: PlayOptions): MixerAction;
-  crossFadeTo(name: string | AnimationClip, fadeDuration?: number, opts?: CrossFadeOptions): MixerAction;
+  crossFadeTo(name: string | AnimationClip, fadeDuration?: number, opts?: PlayOptions): MixerAction;
   stop(name?: string | null): void;
   setWeight(name: string | AnimationClip, weight: number): void;
   setTimeScale(scale: number): void;
@@ -230,7 +216,7 @@ export declare function createAnimationClip(name: string, tracks?: readonly Anim
  * await mountViewer('#stage', asset.scene, { onTick: (dt, time, viewer) => mixer.update(dt, viewer) });
  * ```
  *
- * Also takes a skeleton, scene objects to move by id, or a config object.
+ * Also takes a skeleton, a scene or a list of its objects to move by id, or a config object.
  */
 export declare function createAnimationMixer(
   target?: AnimationModel | { scene: AnimationModel } | Skeleton | AnimationMixerConfig | readonly unknown[] | Record<string, unknown> | Map<string, unknown> | null,

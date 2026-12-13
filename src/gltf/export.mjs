@@ -683,10 +683,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         }
       }
 
-      // Accept both `mesh.targets` (glTF importer) and `mesh.morphTargets` (hand-built)
-      const rawTargets = (Array.isArray(mesh.targets) && mesh.targets.length > 0)
-        ? mesh.targets
-        : (Array.isArray(mesh.morphTargets) && mesh.morphTargets.length > 0 ? mesh.morphTargets : null);
+      const rawTargets = mesh.morphTargets?.length > 0 ? mesh.morphTargets : null;
       let targets = null;
       if (rawTargets) {
         targets = rawTargets.map((t) => {

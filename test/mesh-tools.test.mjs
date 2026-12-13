@@ -9,11 +9,11 @@ const full = () => {
   const ball = geom.sphere(1, 5, 4), n = ball.vertexCount, some = (size, f) => Float32Array.from({ length: n * size }, (_, i) => f(i));
   return {
     ...ball, uvs1: some(2, (i) => i / 100), colors: some(3, (i) => (i % 5) / 5), joints: Uint16Array.from({ length: n * 4 }, (_, i) => i % 3), weights: some(4, () => 0.25),
-    tangents: some(4, (i) => [1, 0, 0, 1][i % 4]), targets: [{ name: 'puff', positions: some(3, (i) => Math.sin(i) / 4), normals: some(3, (i) => Math.cos(i) / 4) }],
+    tangents: some(4, (i) => [1, 0, 0, 1][i % 4]), morphTargets: [{ name: 'puff', positions: some(3, (i) => Math.sin(i) / 4), normals: some(3, (i) => Math.cos(i) / 4) }],
   };
 };
 const MATRICES = { turned: mat4.fromTRS([1, 2, 3], [0.4, 1, -0.3], [1, 2, 0.5]), mirrored: mat4.fromTRS([1, 2, 3], [0.4, 1, -0.3], [-1, 2, 0.5]) };
-const morphed = (m, list) => m[list].map((v, i) => v + m.targets[0][list][i]);
+const morphed = (m, list) => m[list].map((v, i) => v + m.morphTargets[0][list][i]);
 const unit = (list) => list.map((v, i) => v / Math.hypot(...list.subarray(i - (i % 3), i - (i % 3) + 3)));
 
 test('a transformed mesh keeps its colours, second UV set, joints, tangents and morph targets', () => {
@@ -22,7 +22,7 @@ test('a transformed mesh keeps its colours, second UV set, joints, tangents and 
     const out = geom.transformMesh(mesh, matrix);
     for (const part of ['uvs', 'uvs1', 'colors', 'joints', 'weights', 'attributes']) assert.deepEqual(out[part], mesh[part], part);
     // Morphing first and then transforming gives the same shape
-    const { targets, ...still } = mesh;
+    const { morphTargets, ...still } = mesh;
     const expected = geom.transformMesh({ ...still, positions: morphed(mesh, 'positions'), normals: morphed(mesh, 'normals') }, matrix);
     near(morphed(out, 'positions'), expected.positions, 1e-5);
     near(unit(morphed(out, 'normals')), expected.normals, 1e-5);
@@ -34,7 +34,7 @@ test('a transformed mesh keeps its colours, second UV set, joints, tangents and 
 
 test('merging keeps colours, second UV set and joints, and fills them in where a mesh has none', () => {
   const mesh = full(), plain = geom.bevelBox(1, 1, 1, 0), n = mesh.vertexCount;
-  delete mesh.targets;
+  delete mesh.morphTargets;
   const out = geom.mergeMeshes([mesh, { positions: plain.positions, indices: plain.indices }]);
   for (const [part, size] of [['uvs1', 2], ['colors', 3], ['joints', 4], ['weights', 4]]) assert.deepEqual(out[part].slice(0, n * size), mesh[part], part);
   assert.deepEqual([...out.colors.slice(n * 3, n * 3 + 3), ...out.weights.slice(n * 4, n * 4 + 4)], [1, 1, 1, 1, 0, 0, 0]);

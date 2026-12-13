@@ -759,7 +759,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       if (colorsIn) meshData.colors = colorsIn;
 
       if (morphTargets) {
-        meshData.targets = morphTargets;
+        meshData.morphTargets = morphTargets;
         if (defaultWeights) meshData.morphWeights = new Float32Array(defaultWeights);
       }
 
