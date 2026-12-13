@@ -230,7 +230,7 @@ if (isMainThread) test('a lost graphics card is told, picks say so, and edits ma
     const v = await mountViewer(c, world(`lost-${backend}`), { preferredBackend: backend, strictBackend: true, ...STILL, onDeviceLost: (info) => events.push(`lost: ${info.reason}`), onDeviceRestored: () => events.push('restored') });
     if (backend === 'webgpu') {
       const { _recover } = v.renderer;
-      v.renderer._recover = () => {};
+      v.renderer._recover = async () => {};
       devices.at(-1).lose({ reason: 'unknown', message: 'test' });
       await new Promise((r) => { setTimeout(r, 0); });
       v.renderer._recover = _recover;

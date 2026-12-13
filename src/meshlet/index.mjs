@@ -978,6 +978,8 @@ export function buildMeshletHierarchy(mesh, settings = {}) {
   }
   const norms = mesh.normals?.length >= vCount0 * 3 ? mesh.normals : computeSmoothNormals(pos, indices, vCount0);
   const uvs = mesh.uvs?.length >= vCount0 * 2 ? mesh.uvs : null;
+  const left = [['colors', 'vertex colours'], ['joints', 'bones'], ['morphTargets', 'morph targets']].filter(([k]) => mesh[k]?.length).map(([, what]) => what);
+  if (left.length) warnOnce(`buildMeshletHierarchy: meshlets have no ${left.join(' or ')}; they are left out. Add the mesh with scene.add() to keep them.`);
   const attrs = mesh.attrs?.length >= vCount0 * 4 ? mesh.attrs : (mesh.attributes?.length >= vCount0 * 4 ? mesh.attributes : null);
 
   // 1. Flat 12-float/vertex pool + global AABB (skipping non-finite vertices)
@@ -1162,7 +1164,7 @@ export function buildMeshletHierarchy(mesh, settings = {}) {
 function readCamera(camera, width, height) {
   const cam = camera ?? {}, v = cam.view;
   const eye = cam.pos ?? cam.position ?? cam.eye ?? (v ? [0, 4, 8].map((o) => -(v[o] * v[12] + v[o + 1] * v[13] + v[o + 2] * v[14])) : [0, 3, 10]);
-  const given = cam.fovY ?? cam.fov ?? cam.fovDeg ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given, near = cam.near ?? 0.05;
+  const given = cam.fovY ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given, near = cam.near ?? 0.05;
   const vp = cam.viewProjReversedZ ?? cam.viewProj ?? mat4.multiply(
     cam.projReversedZ ?? cam.proj ?? mat4.perspectiveReversedZ(fov, Math.max(1, width) / Math.max(1, height), near, cam.far ?? 1500),
     v ?? mat4.lookAt(eye, cam.target ?? cam.lookAt ?? [0, 0, 0], cam.up ?? [0, 1, 0]));
@@ -1200,6 +1202,7 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
       (det < 0 ? 32 : 0);
     const id = inst.id != null ? String(inst.id) : `${runtimeId}_${i}`, pickId = resolveUniquePickId(`${runtimeId}:${i}:${id}`, used, inst.pickId ?? null);
     picks.set(pickId, { id, instanceIndex: i });
+    if (material != null && !(Number.isInteger(material) && material >= 0)) warnOnce(`${where}: a material is given by its place in the list, not by ${JSON.stringify(material)}. The first one is used.`);
     materials[i] = material ?? 0;
     f32.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], maxS, inst.errorScale ?? 1, inst.lodBias ?? 0, 0], o);
     u32.set([
@@ -1467,14 +1470,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const pack = (list) => packInstancesBatch(assets, all.starts, list, !useSceneMaterials, id);
 
   let batch = pack(opts.instances), disposed = false, attached = false, reading = false, depthAsked = false;
-  let cullMode = opts.cullMode ?? (opts.doubleSided ? 'none' : 'back'), runHiZ = false;
-  let device = null, queue = null, core = null; // `core` is the WebGPU renderer, also when a viewer was given
+  let cullMode = 'back', field = null, runHiZ = false, device = null, queue = null;
   let g = {}; // everything made on the graphics card; made again when the card was lost
   let textures = null, texturesDirty = false, lastStats = NO_STATS;
   const cullF32 = new Float32Array(60), cullU32 = new Uint32Array(cullF32.buffer), shadowF32 = new Float32Array(60), shadowU32 = new Uint32Array(shadowF32.buffer);
 
   const supported = typeof renderer?.addComputePass === 'function' && (renderer.backend ?? 'webgpu') === 'webgpu' && typeof GPUShaderStage !== 'undefined';
   if (renderer && !supported) warnOnce(`attachMeshletRuntime("${id}") needs WebGPU; this viewer draws with "${renderer.backend ?? 'unknown'}", so the meshlets are not shown. Add normal objects instead.`);
+  const core = supported ? renderer.renderer ?? renderer : null; // the WebGPU renderer, also when a viewer was given
 
   const bufferLimit = () => Math.min(device.limits?.maxStorageBufferBindingSize ?? 134217728, device.limits?.maxBufferSize ?? 268435456);
   const makeBuffer = (what, size, usage, data) => {
@@ -1488,6 +1491,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const group = (layout, buffers, views = []) => device.createBindGroup({ layout, entries: [...buffers.map((b) => (b.buffer ? b : { buffer: b })), ...views].map((resource, binding) => ({ binding, resource })) });
   const bindings = (visibility, kinds) => [...kinds].map((k, binding) => ({ binding, visibility: Array.isArray(visibility) ? visibility[binding] : visibility, buffer: { type: { u: 'uniform', s: 'storage', r: 'read-only-storage' }[k] } }));
 
+  /** For a viewer that draws only when something changed. */
+  const changed = (value) => { core?.opts?.onNeedsFrame?.(); return value; };
   const askDepth = (on) => { if (on !== depthAsked) { depthAsked = on; renderer.requestDepthResolve(on); } };
 
   const uploadInstances = () => { if (batch.count) queue.writeBuffer(g.instances, 0, batch.buf); };
@@ -1583,7 +1588,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   };
 
   const createAll = (ctx) => {
-    device = ctx.device; queue = ctx.queue; core = ctx.renderer;
+    device = ctx.device; queue = ctx.queue;
     const C = GPUShaderStage.COMPUTE, S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     g.clusterLayout = ctx.bindGroupLayout;
     g.objectLayout = device.createBindGroupLayout({ entries: [...bindings(C, 'urrsss'), { binding: 6, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } }] });
@@ -1599,7 +1604,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     batch.places = null;
     fitBuffers();
     if (own) {
-      textures = new MaterialTextures(device, core.pbrBaker, { lazyBase: true, oneSet: true, onReady: () => { texturesDirty = true; } });
+      textures = new MaterialTextures(device, core.pbrBaker, { lazyBase: true, oneSet: true, onReady: () => { texturesDirty = true; changed(); } });
       for (const m of own) { m.textures = m.oldTextures = m.images = null; textures.attach(m, null); }
       placeMaterials();
     }
@@ -1608,7 +1613,9 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       reset: computePipeline(g.objectLayout, objects, 'cs_reset_meshlets'), objects: computePipeline(g.objectLayout, objects, 'cs_cull_objects'), prepare: computePipeline(g.objectLayout, objects, 'cs_prep_dispatch'),
       clusters: computePipeline(g.clusterLayout, clusters, 'cs_cull_meshlets'), clamp: computePipeline(g.clusterLayout, clusters, 'cs_clamp_draw'),
     };
-    return { destroy: freeAll };
+    attached = true;
+    // The renderer frees the passes when the card is lost, then makes them again. Otherwise somebody else removed them.
+    return { destroy() { freeAll(); attached = false; } };
   };
 
   const updateUniforms = (ctx) => {
@@ -1628,6 +1635,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         ensureHiZ(width, height, depth);
         cullF32.set(before, 40); cullF32.set([g.hiZ.w, g.hiZ.h, g.hiZ.mips - 1, 1], 56);
         runHiZ = true;
+        // What came into view since that depth was drawn shows in the next frame.
+        if (before.some((v, k) => v !== Math.fround(vp[k]))) changed();
       }
     }
     queue.writeBuffer(g.cull, 0, cullF32);
@@ -1663,7 +1672,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     cullObjects(groups().objects);
   };
 
+  /** What the passes are made for: the shader all materials share, and whether back faces show. */
+  const looks = () => (own && !useSceneMaterials ? own.map((m) => m.look) : batch.usedMaterials.map((i) => core.sceneMaterial(i)?.look).filter(Boolean));
+  const readLooks = () => {
+    const now = looks(), was = [cullMode, field];
+    cullMode = opts.cullMode ?? (opts.doubleSided || now.some((m) => m.doubleSided) ? 'none' : 'back'); field = sharedField(now, id);
+    return cullMode !== was[0] || field !== was[1];
+  };
+
   const attach = () => {
+    readLooks();
     const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, C = GPUShaderStage.COMPUTE, drawable = () => batch.count > 0 && batch.totalWork > 0;
     renderer.addComputePass({
       id: cullId, wgsl: MESHLET_CULL_WGSL, entryPoint: 'cs_cull_meshlets',
@@ -1677,15 +1695,13 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       },
     });
 
-    const looks = own && !useSceneMaterials ? own.map((m) => m.look) : batch.usedMaterials.map((i) => core.sceneMaterial(i)?.look).filter(Boolean);
-    for (const m of looks) {
+    for (const m of looks()) {
       const say = (text) => warnOnce(`Meshlet runtime "${id}": material "${m.id ?? m.name ?? 'unnamed'}" ${text}`);
       if (m.transmission > 0.05) say('is see-through, but meshlets are drawn solid. Use scene.add() for glass.');
       if (TEXTURE_SLOTS.some((k) => m[k]?.texCoord === 1)) say('reads the second UV set, which meshlets do not have; they use the first.');
       if (own && !useSceneMaterials && (m.uvOffset.some(Boolean) || m.uvRotation || m.uvScale[0] !== m.uvScale[1] || m.wrapS || m.wrapT)) say('moves, turns or clamps its pictures, which only a material of the scene can do here. Add it to the scene and leave out `materials`.');
     }
-    if (!opts.cullMode && looks.some((m) => m.doubleSided)) cullMode = 'none';
-    const field = sharedField(looks, id), texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
+    const texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
     renderer.addRenderPass({
       id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
       wgsl: field ? buildMeshletFieldRenderWgsl(field) : MESHLET_RENDER_WGSL, vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet',
@@ -1710,9 +1726,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         return hit ? { id: hit.id, objectId: hit.id, name: hit.id, runtimeId: id, instanceIndex: hit.instanceIndex } : null;
       },
     });
-    renderer.registerShadowBounds(id, () => (state.castShadow ? computeBatchWorldBounds(assets, batch) : null));
+    renderer.registerShadowBounds(id, () => (state.castShadow && !disposed ? computeBatchWorldBounds(assets, batch) : null));
     askDepth(state.occlusionCulling);
-    attached = true;
   };
   if (supported) attach();
 
@@ -1724,26 +1739,28 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     async whenTexturesReady() { await textures?.ready; },
     /** Textures that could not be loaded: `{ materialId, slot, url, error }`. */
     getLoadErrors() { return [...(textures?.errors ?? [])]; },
-    setVizMode(mode) { return set('vizMode', mode, 'setVizMode'); },
-    setErrorThreshold(px) { return set('errorThresholdPx', px, 'setErrorThreshold'); },
-    setConeCull(enabled) { return (state.enableConeCull = Boolean(enabled)); },
-    setFrustumCull(enabled) { return (state.enableFrustumCull = Boolean(enabled)); },
-    setLodCut(enabled) { return (state.enableLodCut = Boolean(enabled)); },
-    setForcedLod(lod) { return set('forcedLod', lod ?? -1, 'setForcedLod'); },
+    setVizMode(mode) { return changed(set('vizMode', mode, 'setVizMode')); },
+    setErrorThreshold(px) { return changed(set('errorThresholdPx', px, 'setErrorThreshold')); },
+    setConeCull(enabled) { return changed(state.enableConeCull = Boolean(enabled)); },
+    setFrustumCull(enabled) { return changed(state.enableFrustumCull = Boolean(enabled)); },
+    setLodCut(enabled) { return changed(state.enableLodCut = Boolean(enabled)); },
+    setForcedLod(lod) { return changed(set('forcedLod', lod ?? -1, 'setForcedLod')); },
     setCastShadow(enabled) {
       state.castShadow = Boolean(enabled);
       if (attached) fitBuffers();
-      return state.castShadow;
+      return changed(state.castShadow);
     },
     setOcclusionCulling(enabled) {
       state.occlusionCulling = Boolean(enabled); g.groups = null;
       if (attached) askDepth(state.occlusionCulling);
-      return state.occlusionCulling;
+      return changed(state.occlusionCulling);
     },
     updateInstances(next) {
       if (disposed) return;
       batch = pack(next);
-      if (attached) fitBuffers();
+      if ((attached || core?.deviceLost) && readLooks()) attach();
+      else if (attached) fitBuffers();
+      changed();
     },
     /** Change one of the runtime's own materials. Scene materials are changed with viewer.updateMaterial(). */
     updateMaterial(index, patch) {
@@ -1751,7 +1768,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       if (!m || disposed) return false;
       m.source = { ...m.source, ...patch }; m.look = normalizeMaterial(m.source);
       if (attached) { textures.attach(m, null); texturesDirty = true; }
-      return true;
+      return changed(true);
     },
     getState() { return { ...state, id, attached, supported: attached, instanceCount: batch.count, totalClusters: batch.totalWork }; },
     async readStats() {
@@ -1773,21 +1790,19 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
           visibleClusters, visibleTriangles, cullPercent: batch.totalWork > 0 ? Number((((batch.totalWork - visibleClusters) / batch.totalWork) * 100).toFixed(2)) : 0, drawCalls: 1,
           culledFrustum, culledCone, culledLod, culledOcclusion, perLodVisible: [l0, l1, l2, l3], overflow, droppedTiles,
         };
-      } catch (e) {
-        // Freed while waiting, by dispose() or with a lost graphics card: the last numbers are the newest there are.
-        if (attached && g.readback === readback && !core.deviceLost) throw e;
+      } catch { /* freed while waiting, by dispose() or with a lost graphics card: the last numbers are the newest there are */
       } finally { reading = false; }
       return now();
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (!attached) return;
-      attached = false;
+      if (!supported) return;
       askDepth(false);
+      // When the passes are gone already, a runtime with the same id may have taken their place.
+      if (!attached) return;
       renderer.unregisterShadowBounds(id);
       for (const pass of [pickId, shadowId, drawId, cullId]) renderer.removeCustomPass(pass);
-      freeAll();
     },
   };
 }

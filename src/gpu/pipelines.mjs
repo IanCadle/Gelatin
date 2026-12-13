@@ -88,7 +88,8 @@ function describePipelines(device, layouts, msaa, swapFormat) {
   const rp = (layout, code, vs, fs, o = {}) => () => ({
     layout, vertex: { module: mod(code), entryPoint: vs, buffers: o.vb ?? [] },
     ...(fs ? { fragment: { module: mod(code), entryPoint: fs, targets: o.t ?? hdr } } : {}),
-    primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw' },
+    // An indexed draw of a strip is only valid when the pipeline names the type of the indices.
+    primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw', ...(o.top === 'line-strip' ? { stripIndexFormat: 'uint32' } : {}) },
     ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m ? { multisample: samples } : {}),
   });
   const cp = (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } });

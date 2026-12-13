@@ -14,6 +14,9 @@ const MAPS = {
 };
 export { TEXTURE_SLOTS };
 
+/** The device each texture of the graphics card was first seen on. It cannot be read on another one, for example after a loss. */
+export const homeOf = new WeakMap();
+
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
 const sameSource = (a, b) => (a?.key ?? null) === (b?.key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
 const isImg = (b) => typeof HTMLImageElement !== 'undefined' && b instanceof HTMLImageElement;
@@ -27,7 +30,7 @@ export class MaterialTextures {
     this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
     this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
     this.arrays = null; this.separate = false; this.layers = null; this.disposed = false;
-    this.errors = []; this.ready = Promise.resolve();
+    this.errors = []; this.ready = Promise.resolve(); this.awaited = new Set(); // `ready` waits for these
   }
 
   fail(materialId, slot, url, error) {
@@ -36,7 +39,7 @@ export class MaterialTextures {
   }
 
   /** A new scene: forget old errors and size the arrays for it alone. Decoded pictures it shares with the old one stay. */
-  restart() { this.errors = []; this.ready = Promise.resolve(); this.outdated = true; }
+  restart() { this.errors = []; this.ready = Promise.resolve(); this.awaited.clear(); this.outdated = true; }
 
   hasImage(src) {
     if (src.gpuTexture || src.rgba || this.images.has(src.key)) return true;
@@ -53,6 +56,12 @@ export class MaterialTextures {
       const ref = mat.look[slot];
       maps[key] = ref == null ? null : resolveExternalTexSource(ref, scene);
       if (ref != null && !maps[key]) this.fail(id, slot, null, `Unrecognized texture source on material "${id}" slot "${slot}"`);
+      const picture = maps[key]?.gpuTexture;
+      if (!picture) continue;
+      if (!homeOf.has(picture)) homeOf.set(picture, this.device);
+      if (homeOf.get(picture) === this.device) continue;
+      maps[key] = null;
+      this.fail(id, slot, null, `The texture for "${slot}" of material "${id}" is on another graphics device: one that was lost, or that of another viewer. Make it again and set it again.`);
     }
     let set = null;
     if (sourcesOf(maps).length) {
@@ -61,7 +70,7 @@ export class MaterialTextures {
         set = { ...maps, hasEmissive: Boolean(maps.emissive), size: maps.emissive ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
       }
-      for (const src of sourcesOf(set)) src._failed = false;
+      for (const src of sourcesOf(set)) { src._failed = false; if (src.gpuTexture && (again || !set.users)) this.keep(src); }
       set.stale ||= again;
       set.users++;
     }
@@ -71,6 +80,17 @@ export class MaterialTextures {
     if (set && old?.settled && !this.settled(set)) { this.drop(mat.oldTextures); mat.oldTextures = old; }
     else this.drop(old);
   }
+
+  /** Copy a texture of the caller, who may destroy it or draw over it while the arrays are still made again from it. */
+  keep(src) {
+    const from = src.key, size = [from.width, from.height];
+    if (!(from.usage & GPUTextureUsage.COPY_SRC)) return;
+    if (src.gpuTexture === from) src.gpuTexture = this.device.createTexture({ size, format: from.format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToTexture({ texture: from }, { texture: src.gpuTexture }, size);
+    this.device.queue.submit([enc.finish()]);
+  }
+  forget(set) { for (const src of sourcesOf(set)) if (src.gpuTexture && src.gpuTexture !== src.key) src.gpuTexture.destroy(); }
 
   settled(set) { return sourcesOf(set).every((src) => src._failed || this.hasImage(src)); }
 
@@ -83,7 +103,7 @@ export class MaterialTextures {
    * for built-in layers that still have to be drawn.
    */
   place(materials) {
-    for (const s of this.sets) if (!s.users) { this.sets.delete(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
+    for (const s of this.sets) if (!s.users) { this.sets.delete(s); this.forget(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
     const live = new Set();
     for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src.key);
     for (const [k, bm] of this.images) if (!live.has(k)) { this.images.delete(k); bm.close?.(); }
@@ -164,12 +184,14 @@ export class MaterialTextures {
     const jobs = [];
     for (const s of this.sets) for (const [slot, key] of Object.entries(MAPS)) {
       const src = s[key];
-      if (!src || this.hasImage(src) || this.loading.has(src.key) || src._failed) continue;
+      if (!src || this.hasImage(src) || src._failed) continue;
+      const started = this.loading.get(src.key);
+      if (started) { if (!this.awaited.has(started)) { this.awaited.add(started); jobs.push(started); } continue; }
       const p = this.decode(src).then((bm) => { if (bm) this.arrived(src, bm); }, (e) => {
         src._failed = true;
-        if (!this.disposed) this.fail(s.label, slot, src.url ?? null, `Texture load failed for material "${s.label}" (${src.url ?? slot}): ${e?.message ?? e}`);
+        if (!this.disposed && this.sets.has(s)) this.fail(s.label, slot, src.url ?? null, `Texture load failed for material "${s.label}" (${src.url ?? slot}): ${e?.message ?? e}`);
       }).finally(() => this.loading.delete(src.key));
-      this.loading.set(src.key, p); jobs.push(p);
+      this.loading.set(src.key, p); this.awaited.add(p); jobs.push(p);
     }
     if (!jobs.length) return;
     // Show a batch together, so a model does not change map by map.
@@ -189,7 +211,8 @@ export class MaterialTextures {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       bytes = await resp.blob();
     } else bytes = new Blob([src.bytes], { type: src.mimeType || 'image/png' });
-    return createImageBitmap(bytes);
+    // Premultiplied, a see-through texel loses its colour and darkens the edge next to it. A colour profile would bend normals and roughness.
+    return createImageBitmap(bytes, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
   }
 
   arrived(src, bm) {
@@ -206,6 +229,7 @@ export class MaterialTextures {
     this.disposed = true;
     this.arrays?.destroy(); this.arrays = null;
     for (const bm of this.images.values()) bm.close?.();
+    for (const s of this.sets) this.forget(s);
     this.images.clear(); this.sets.clear();
   }
 }
