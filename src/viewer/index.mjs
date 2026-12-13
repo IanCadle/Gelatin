@@ -24,7 +24,7 @@ const PROFILES = {
 // Options that go to the renderer as they are, or from the quality profile when they are not given.
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
-  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'picking', 'softwareMaxDim',
+  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'softwareMaxDim',
 ];
 const MOUNT_OPTIONS = new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
