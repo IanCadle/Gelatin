@@ -328,6 +328,8 @@ export declare function computeBounds(positions: NumericArray): Bounds;
 export declare function transformBounds(bounds: Bounds, m: NumericArray): Bounds;
 /** Pack an array of scatter objects into contiguous 32-byte GPU `CompactScatterRecord`s. */
 export declare function packCompactScatter(records: readonly CompactScatterRecord[]): ArrayBuffer;
+/** Read the records back from the buffer `packCompactScatter` returned, or from a typed array over one. */
+export declare function unpackCompactScatter(records: ArrayBuffer | ArrayBufferView): Required<Omit<CompactScatterRecord, 'rot'>>[];
 /** Zero-allocation typed-array fast path packing 32-byte GPU `CompactScatterRecord`s. */
 export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions): ArrayBuffer;
 /** Pack scene meshes and instances into a contiguous `gelatin.scene.v2` (`GLTN`) binary blob. */
@@ -477,6 +479,8 @@ export declare const MAX_CLUSTER_LIGHTS: 256;
 export type PresetName = 'coastal' | 'outdoor' | 'dusk' | 'sunset' | 'dawn' | 'night' | 'alpine' | 'overcast' | 'studio';
 /** Shader code of the sky drawn for each preset. */
 export declare const ENV_MODES: Readonly<Record<PresetName, number>>;
+/** What a renderer can show: the finished picture, or one of its ingredients. */
+export declare const AOV_MODES: Readonly<Record<'beauty' | 'albedo' | 'normal' | 'roughness' | 'curvature' | 'cavity' | 'depth' | 'pickId', number>>;
 /** Every setting name an environment accepts. */
 export declare const ENVIRONMENT_KEYS: ReadonlySet<string>;
 /** Old environment names: the name to use now, or a sentence when there is none. */

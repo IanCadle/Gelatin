@@ -483,3 +483,15 @@ test('scene.add and addScatter keep what the scene checker reads', () => {
   });
   assert.deepEqual(list, []);
 });
+
+test('scatter records read back as they were packed, also from the middle of a larger buffer', () => {
+  const packed = core.packCompactScatter([{ pos: [1, 2, 3], scale: 2, rot: [0, 1, 0], materialId: 5, archetypeId: 7, seed: 9, bend: 0.25 }]);
+  const larger = new Uint8Array(40);
+  larger.set(new Uint8Array(packed), 4);
+  for (const source of [packed, larger.subarray(4)]) {
+    const [r] = core.unpackCompactScatter(source);
+    assert.deepEqual([r.pos, r.scale, r.materialId, r.archetypeId, r.seed], [[1, 2, 3], 2, 5, 7, 9]);
+    assert.ok(Math.abs(r.bend - 0.25) < 1e-4 && Math.abs(r.quat[1] - Math.sin(0.5)) < 1e-3);
+  }
+  assert.deepEqual(core.unpackCompactScatter(new Uint8Array(31)), []);
+});

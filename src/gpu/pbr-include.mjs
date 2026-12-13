@@ -61,8 +61,15 @@ let a0=max(rg*rg,0.0025);let a1=max(clamp(rg*rg+aw*0.24,0.001225,1.0),0.0025);le
 let nlr=max(dot(N,Lr),0.0);let nv=max(dot(N,V),1e-4);var sp=vec3f(0.0);
 if(nlr>0.0){let H=safeNormalize(V+Lr,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);
 if(abs(an)>0.02){let ax=clamp(a1*(1.0+an),0.004,1.0);let ay=clamp(a1*(1.0-an),0.004,1.0);sp=F*(dAn(dot(T,H),dot(B,H),nh,ax,ay)*vAn(dot(T,V),dot(B,V),nv,dot(T,Lr),dot(B,Lr),nlr,ax,ay))*nlr*nf;}else{sp=F*(dGgx(nh,a1)*vGgx(nv,nlr,a1))*nlr*nf;}
-if(cc>0.005){let c1=max(cr*cr+aw*0.16,0.004);sp+=vec3f(fSch(vh,vec3f(0.04)).r*cc*dGgx(nh,c1)*vGgx(nv,nlr,c1)*nlr*0.85);}}sm+=(df+sp)*bc[i].rgb*pw;}return sm;}
-fn wrap1(v:f32,md:u32)->f32{if(md==1u){return clamp(v,0.0,1.0);}if(md==2u){let t=v-2.0*floor(v*0.5);return select(2.0-t,t,t<=1.0);}return v;}`;
+if(cc>0.005){let c1=max(cr*cr+aw*0.16,0.004);sp+=vec3f(fSch(vh,vec3f(0.04)).r*cc*dGgx(nh,c1)*vGgx(nv,nlr,c1)*nlr*0.85);}}sm+=(df+sp)*bc[i].rgb*pw;}return sm;}`;
+
+/**
+ * The UV transform of a material: scale, then rotation, then offset, then wrapping. The sampler itself always repeats, so a clamped or
+ * mirrored texture stops `edge` (about half a texel of the mip level that will be read) short of the opposite side.
+ */
+export const MAT_UV_WGSL = `fn matUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(mid*2u+1u>=arrayLength(&matExt)){return d*us;}let s=matExt[mid*2u].zw;let r=matExt[mid*2u+1u].xy;let p=d*s;return vec2f(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y);}
+fn wrap1(v:f32,md:u32,edge:f32)->f32{let h=clamp(edge,0.001,0.5);if(md==1u){return clamp(v,h,1.0-h);}if(md==2u){return clamp(1.0-abs(v-2.0*floor(v*0.5)-1.0),h,1.0-h);}return v;}
+fn matUv(uv:vec2f,us:f32,mid:u32,edge:f32)->vec2f{let p=matUvD(uv,us,mid);if(mid*2u+1u>=arrayLength(&matExt)){return p;}let q=p+matExt[mid*2u].xy;let wm=u32(round(max(matExt[mid*2u+1u].z,0.0)));return vec2f(wrap1(q.x,wm&3u,edge),wrap1(q.y,(wm>>2u)&3u,edge));}`;
 
 export const PBR_HDR = `struct PbrVsOut{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)worldRad:vec3f,@location(5)@interpolate(flat)materialId:u32,@location(6)@interpolate(flat)pickId:u32,@location(7)@interpolate(flat)instSeed:f32};
 fn sPcf(wp:vec3f,N:vec3f,fc:vec2f,sv:mat4x4f,ly:i32,nb:f32,db:f32,fs:f32)->vec2f{
@@ -100,8 +107,7 @@ if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0
 if(at<=1e-4){return vec3f(0.0);}
 if(recSh&&abs(lt.spotExtra.z)>0.5){at*=evLocSh(wp,Ng,lt.spotExtra.z,lt.posRange.xyz);}
 return evalDirectBRDF(N,T,B,V,L,al,rg,mt,an,cc,cr,ss)*(lt.colorPower.rgb*at);}
-fn txUv(uv:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return uv*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=uv.x*e0.z;let sv=uv.y*e0.w;let u=su*e1.x+sv*e1.y+e0.x;let v=-su*e1.y+sv*e1.x+e0.y;let wm=u32(round(max(e1.z,0.0)));return vec2f(wrap1(u,wm&3u),wrap1(v,(wm>>2u)&3u));}
-fn txUvD(d:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return d*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=d.x*e0.z;let sv=d.y*e0.w;return vec2f(su*e1.x+sv*e1.y,-su*e1.y+sv*e1.x);}
+${MAT_UV_WGSL}
 fn shadePbrSurface(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,al:vec3f,rg:f32,mt:f32,cc:f32,cr:f32,ao:f32,em:vec3f)->vec4f{
 if(u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,al,N,rg,i.attr.x,ao,i.clip.z,i.pickId,u_frame);}
 let mf0=u32(round(max(m.windFlags.w,0.0)));

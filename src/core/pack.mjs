@@ -111,6 +111,20 @@ export function packCompactScatter(records) {
   return buf;
 }
 
+/** The records packCompactScatter() wrote, from its ArrayBuffer or a typed array over one. Unfinished bytes at the end are left out. */
+export function unpackCompactScatter(records) {
+  const [buffer, start] = ArrayBuffer.isView(records) ? [records.buffer, records.byteOffset] : [records, 0];
+  const view = new DataView(buffer, start, records.byteLength);
+  return Array.from({ length: Math.floor(records.byteLength / COMPACT_SCATTER_BYTES) }, (_, i) => {
+    const at = i * COMPACT_SCATTER_BYTES, f32 = (n) => view.getFloat32(at + n * 4, true), u16 = (n) => view.getUint16(at + n * 2, true);
+    const q = [8, 9, 10, 11].map((n) => view.getInt16(at + n * 2, true)), length = Math.hypot(...q) || 1;
+    return {
+      pos: [f32(0), f32(1), f32(2)], scale: f32(3), quat: q.map((v) => v / length),
+      archetypeId: u16(12), materialId: u16(13), seed: u16(14), bend: u16(15) / SCATTER_UNORM16,
+    };
+  });
+}
+
 // --- Zero-Object Typed-Array Fast Path for CompactScatterRecord (32 B) ---
 export function packCompactScatterFlat({
   count,

@@ -9,6 +9,9 @@ export const MAX_CLUSTER_LIGHTS = 256;
 /** Shader code of the sky drawn for each preset. */
 export const ENV_MODES = /* @__PURE__ */ Object.freeze({ coastal: 0, outdoor: 0, overcast: 0, dusk: 1, sunset: 1, dawn: 2, night: 3, alpine: 4, studio: 5 });
 
+/** What a renderer can show: the finished picture, or one of its ingredients. The numbers are the shaders' codes. */
+export const AOV_MODES = /* @__PURE__ */ Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
+
 /** Unit vector towards the sun. Elevation is degrees above the horizon; azimuth 0 is +Z and 90 is +X. */
 export function sunDirFromAngles(elevation, azimuth) {
   const e = elevation * Math.PI / 180, a = azimuth * Math.PI / 180;
