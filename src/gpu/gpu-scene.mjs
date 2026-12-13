@@ -438,11 +438,14 @@ export class GpuScene extends LiveScene {
     }
     if (this.listsDirty) { this.listsDirty = false; this.buildLists(); }
     const instances = this.instances.flush(), materials = this.materials.flush(), ext = this.materialExt.flush();
+    this.skinGroupsStale ||= instances;
     if (this.skinned.length) {
-      const joints = this.joints.flush(), morphs = this.morphMeta.flush(), stale = this.skinGroupsStale || instances || joints || morphs;
+      const joints = this.joints.flush(), morphs = this.morphMeta.flush();
+      // Also of those that are hidden now: they come back later and must not hold a buffer that is gone.
+      if (this.skinGroupsStale || joints || morphs) for (const r of this.records) r.skinGroup = null;
       this.skinGroupsStale = false;
       this.morphBuffer ??= this.makeBuffer(32, this.storageUsage);
-      for (const r of this.skinned) if (stale || !r.skinGroup) {
+      for (const r of this.skinned) if (!r.skinGroup) {
         r.skinGroup = this.device.createBindGroup({ layout: this.layouts.ms, entries: [
           { buffer: this.instances.buffer }, { buffer: this.joints.buffer, offset: r.skin.at * SLOT, size: r.skin.joints * 64 },
           { buffer: this.morphBuffer }, { buffer: this.morphMeta.buffer, offset: r.morphSlot * SLOT, size: SKIN_META_BYTES },
