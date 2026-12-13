@@ -155,6 +155,52 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   r.dispose();
 });
 
+test('meshlets ask for a new picture after each change', async () => {
+  const r = await open(one()), rt = attachMeshletRuntime(r, ASSET, { instances: [{ pos: [0, 0, 0] }], materials: [{ color: '#fff' }] });
+  await settle(r);
+  let asked = 0; r.opts.onNeedsFrame = () => { asked++; };
+  const edits = {
+    updateInstances: [[{ pos: [1, 0, 0] }]], updateMaterial: [0, { color: '#0f0' }], setVizMode: ['lod'], setErrorThreshold: [3], setConeCull: [false], setFrustumCull: [false],
+    setLodCut: [false], setForcedLod: [1], setCastShadow: [false], setOcclusionCulling: [true],
+  };
+  for (const [name, args] of Object.entries(edits)) { asked = 0; rt[name](...args); assert.ok(asked, name); }
+  rt.dispose(); r.dispose();
+});
+
+test('a meshlet runtime whose passes were removed does not remove those of the next one', async () => {
+  const r = await open(one()), first = attachMeshletRuntime(r, ASSET, { id: 'rocks' });
+  r.clearCustomPasses();
+  const second = attachMeshletRuntime(r, ASSET, { id: 'rocks' }), count = r.getTelemetry().customPasses;
+  assert.equal(first.getState().attached, false);
+  first.dispose();
+  assert.equal(r.getTelemetry().customPasses, count);
+  second.dispose(); await settle(r);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+  assert.equal(memory(devices.at(-1)).bytes, 0);
+});
+
+test('meshlets take the shader and the sides of materials that come with later instances, also while the card is lost', async () => {
+  const field = defineMaterial(({ vec3 }) => ({ color: vec3(1, 0, 0) }));
+  const r = await open({ materials: [{ id: 'plain' }, { ...field, id: 'f', doubleSided: true }], objects: [{ id: 'a', mesh: BALL, material: 'plain' }] });
+  const rt = attachMeshletRuntime(r, ASSET), look = () => { const { cullMode, wgsl } = r._passes.render.get(`${rt.id}-draw`).desc; return [cullMode, wgsl !== plain]; };
+  const plain = r._passes.render.get(`${rt.id}-draw`).desc.wgsl;
+  assert.deepEqual(look(), ['back', false]);
+  rt.updateInstances([{ materialIndex: 1 }]); await settle(r);
+  assert.deepEqual(look(), ['none', true]);
+  rt.updateInstances([{ materialIndex: 0 }]);
+  assert.deepEqual(look(), ['back', false]);
+  await lose();
+  rt.updateInstances([{ materialIndex: 1 }]);
+  const late = attachMeshletRuntime(r, ASSET, { id: 'late', instances: [{ materialIndex: 1 }] });
+  await r.whenTexturesReady(); await settle(r);
+  assert.deepEqual(look(), ['none', true]);
+  assert.equal(late.getState().attached, true);
+  assert.deepEqual(log.errors, []);
+  rt.dispose(); late.dispose(); r.dispose();
+  assert.equal(memory(devices.at(-1)).bytes, 0);
+});
+
 test('buildMeshletHierarchy() says what it leaves out', () => {
   buildMeshletHierarchy({ ...BALL, colors: new Float32Array(BALL.positions.length).fill(1), morphTargets: [{ positions: BALL.positions }] });
   warned(/meshlets have no vertex colours or morph targets/);
