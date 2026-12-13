@@ -1,13 +1,10 @@
 // @gelatin/engine/gpu — Gelatin 4 WebGPU Cinema Render Graph Public API
 // Zero external assets, zero optional WebGPU features, zero COOP/COEP headers.
 
-export {
-  WebGpuCinemaRenderer,
-  ENVIRONMENT_PRESETS,
-  packMaterialGpu,
-  parseColorLinear,
-  extractReversedZFrustumPlanes,
-} from './renderer.mjs';
+export { WebGpuCinemaRenderer } from './renderer.mjs';
+export { extractReversedZFrustumPlanes } from './frustum.mjs';
+export { packMaterialGpu } from './material-pack.mjs';
+export { ENVIRONMENT_PRESETS } from '../core/index.mjs';
 
 export {
   bakeProceduralMaterialArrays,
@@ -16,7 +13,6 @@ export {
   createExternalMaterialArrays,
   extractFieldUniforms,
   sniffImageDimensions,
-  MATERIAL_TEXTURE_LAYERS,
   PBR_TEX_SIZE,
   PBR_TEX_MIPS,
   PBR_BASE_LAYER_COUNT,

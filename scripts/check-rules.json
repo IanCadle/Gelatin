@@ -1,21 +1,5 @@
 {
  "private": {
-  "src/meshlet/index.mjs: _sGen": 8,
-  "src/meshlet/index.mjs: _shBnd": 8,
-  "src/meshlet/index.mjs: _shBndCustom": 3,
-  "src/meshlet/index.mjs: _idMap": 4,
-  "src/meshlet/index.mjs: _idxMap": 2,
-  "src/meshlet/index.mjs: _mCache": 2,
-  "src/meshlet/index.mjs: _lastCam": 1,
-  "src/meshlet/index.mjs: _frustumPlanes": 2,
-  "src/meshlet/index.mjs: _s0M": 1,
-  "src/meshlet/index.mjs: _s1M": 1,
-  "src/meshlet/index.mjs: _buf": 2,
-  "src/viewer/index.mjs: _deviceLost": 1,
-  "src/viewer/index.mjs: _fi": 7,
-  "src/viewer/index.mjs: _shBnd": 1,
-  "src/viewer/index.mjs: _lastFarR": 1,
-  "src/viewer/index.mjs: _lCnt": 1,
   "src/viewer/fallback.mjs: _key": 1
  },
  "exports": {
@@ -26,15 +10,9 @@
   "TYPES": 1,
   "PBR_TEX_MIPS": 1,
   "PARTICLE_STRIDE_BYTES": 1,
-  "MESHLET_DESC_FLOATS": 1,
-  "MESHLET_VERTEX_STRIDE_BYTES": 1,
-  "MESHLET_VERTEX_STRIDE_FLOATS": 1,
-  "MESHLET_VIZ_MODES": 1,
   "createFixedLoop": 1,
   "createInputManager": 1,
   "triangulatePolygon2D": 1,
-  "MATERIAL_TEXTURE_LAYERS": 1,
-  "WEBGL2_AOV_MODES": 1,
   "evaluateMeshletCutCPU": 1,
   "attachRapierPhysics": 1,
   "createBVH": 1,
@@ -45,9 +23,6 @@
   "gelatin.mjs": 1,
   "src/fx/index.mjs": 19,
   "src/gpu/hdri.mjs": 1,
-  "src/gpu/pbr-baker.mjs": 6,
-  "src/gpu/renderer.mjs": 27,
-  "src/meshlet/index.mjs": 9,
-  "src/viewer/index.mjs": 2
+  "src/gpu/pbr-baker.mjs": 6
  }
 }

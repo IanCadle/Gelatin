@@ -1,12 +1,12 @@
 // The rule: a scene loaded whole and the same scene built by live edits give the same data on the graphics card.
 // Random edits run on a viewer and on a plain list; the list is then loaded into a fresh viewer, and what each
 // object draws is compared. Runs on stand-ins for WebGPU and WebGL 2, so it needs no browser.
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
-import { testWithKnownFaults } from './helpers/known-faults.mjs';
 import { difference, drawnObjects, drawnObjectsGl, frameOf, frameOfGl } from './helpers/drawn.mjs';
-import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG } from '../src/index.mjs';
+import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG, stablePickId } from '../src/index.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });
@@ -97,23 +97,7 @@ const RULES = {
   'edits around scatter': [['add', 'remove', 'move', 'updateMaterial'], { withScatter: true }],
   'everything together': [Object.keys(EDITS), { withScatter: true, steps: 24 }],
 };
-// Known faults, with the reason. A fixed one must be taken out of this list.
-const KNOWN_FAULTS = {
-  'webgpu: skinned objects': 'a skinned object added live is drawn without its joints',
-  'webgpu: everything together': 'a skinned object added live is drawn without its joints',
-  'webgl2: everything together': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
-  'webgl2: add with a new material': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
-  'webgl2: add loads every texture of a new material': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
-  'webgpu: add loads every texture of a new material': 'add() loads the base colour texture only',
-  'webgpu: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
-  'webgl2: a removed index is not given to another object': 'a number is a pick id here, and still a position in the list on WebGPU',
-  'webgpu: sun shadows follow a moved object': 'the shadow range is only grown by add()',
-  'webgpu: sun shadows follow a new mesh': 'the shadow range is only grown by add()',
-  'webgpu: sun shadows shrink when a far object goes': 'the shadow range never shrinks',
-  'webgpu: light and sky of a second scene replace the first': 'a scene without an environment keeps the old one',
-};
-const check = testWithKnownFaults(KNOWN_FAULTS);
-const eachBackend = (name, run) => { for (const [backend, b] of Object.entries(BACKENDS)) check(`${backend}: ${name}`, () => run(backend, b)); };
+const eachBackend = (name, run) => { for (const [backend, b] of Object.entries(BACKENDS)) test(`${backend}: ${name}`, () => run(backend, b)); };
 for (const [name, [edits, opts]] of Object.entries(RULES)) eachBackend(name, (backend) => compare(backend, edits, opts));
 
 // --- One edit each, for what the random ones do not reach ---
@@ -127,7 +111,7 @@ const ONE = {
     () => { const s = scene([one(), one({ id: 'b', material: 'new' })]); s.materials.push({ id: 'new', color: '#fff', baseColorTexture: IMAGES[1], normalTexture: IMAGES[2], emissiveTexture: IMAGES[3] }); return s; }],
   'a matrix edit followed by a position keeps the scale': [() => scene([one()]), (v) => { v.updateTransform('a', mat4.fromTRS([1, 0, 0], [0, 0, 0], [2, 2, 2])); v.updateTransform('a', { pos: [5, 0, 0] }); }, () => scene([one({ transform: { pos: [5, 0, 0], rot: [0, 0, 0], scale: [2, 2, 2] } })])],
   'updateMaterial takes the index of a material': [() => scene([one({ material: 'metal' }), one({ id: 'b' })]), (v) => v.updateMaterial(0, { color: '#00f' }), () => { const s = scene([one({ material: 'metal' }), one({ id: 'b' })]); s.materials[0].color = '#00f'; return s; }],
-  'a removed index is not given to another object': [() => scene([one(), one({ id: 'b' }), one({ id: 'c' })]), (v) => { v.remove('a'); v.setVisible(2, false); }, () => scene([one({ id: 'b' }), one({ id: 'c', visible: false })])],
+  'a pick id stays with its object': [() => scene([one(), one({ id: 'b' }), one({ id: 'c' })]), (v) => { v.remove('a'); v.setVisible(stablePickId('c'), false); }, () => scene([one({ id: 'b' }), one({ id: 'c', visible: false })])],
   'joint matrices': [() => scene([one({ mesh: SKINS[0], skinIndex: 0 })]), (v) => v.updateSkinMatrices(0, skins()[0].jointMatrices.map((x) => x * 2)), () => scene([one({ mesh: SKINS[0], skinIndex: 0 })], { skins: [{ jointMatrices: skins()[0].jointMatrices.map((x) => x * 2) }] })],
   'loading a second scene whole keeps nothing of the first': [() => ({ ...scene([one()], { scatterLayers: [scatter()], lights: [{ type: 'point', pos: [0, 3, 0], color: '#f00', intensity: 9 }] }), environment: { preset: 'night', fogDensity: 0.3 } }), (v) => v.setScene(scene([one({ id: 'b', mesh: MESHES[3], material: 'field' })])), () => scene([one({ id: 'b', mesh: MESHES[3], material: 'field' })])],
 };

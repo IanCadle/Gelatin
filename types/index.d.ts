@@ -143,7 +143,6 @@ export {
   defineGelatinElement,
   renderSoftware,
   analyzeCoverage,
-  encodePNG,
   OrbitCameraController,
   WebGl2FallbackRenderer,
 } from './viewer.js';
@@ -162,7 +161,6 @@ export type {
   ProjectResult,
   InspectOptions,
   InspectResult,
-  NormalizedEnvironment,
   SoftwareRenderResult,
   CoverageReport,
 } from './viewer.js';
@@ -183,16 +181,12 @@ export {
   sampleOceanHeight,
   sampleOceanState,
   AOV_MODES,
-  ENVIRONMENT_PRESETS,
 } from './gpu.js';
 export type {
   AOVModeName,
-  EnvironmentPresetName,
-  EnvironmentPreset,
-  EnvironmentConfig,
   GpuLoadError,
   LightDesc,
-  PbrMaterialDesc,
   OceanState,
+  RenderObjectInput,
   RenderSceneInput,
 } from './gpu.js';

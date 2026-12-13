@@ -67,7 +67,13 @@ if(cc>0.005){let c1=max(cr*cr+aw*0.16,0.004);sp+=vec3f(fSch(vh,vec3f(0.04)).r*cc
  * The UV transform of a material: scale, then rotation, then offset, then wrapping. The sampler itself always repeats, so a clamped or
  * mirrored texture stops `edge` (about half a texel of the mip level that will be read) short of the opposite side.
  */
-export const MAT_UV_WGSL = `fn matUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(mid*2u+1u>=arrayLength(&matExt)){return d*us;}let s=matExt[mid*2u].zw;let r=matExt[mid*2u+1u].xy;let p=d*s;return vec2f(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y);}
+/**
+ * A material's texture transform and wrapping, and which picture reads the second UV set: one bit per slot, 0 colour, 1 normal,
+ * 2 metal and roughness, 3 occlusion, 4 emissive, 5 transmission. Needs `matExt`.
+ */
+export const MAT_UV_WGSL = `fn uvMask(mid:u32)->u32{if(mid*2u+1u>=arrayLength(&matExt)){return 0u;}return u32(round(matExt[mid*2u+1u].w));}
+fn slotPick(uv:vec2f,uv1:vec2f,mid:u32,slot:u32)->vec2f{return select(uv,uv1,((uvMask(mid)>>slot)&1u)!=0u);}
+fn matUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(mid*2u+1u>=arrayLength(&matExt)){return d*us;}let s=matExt[mid*2u].zw;let r=matExt[mid*2u+1u].xy;let p=d*s;return vec2f(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y);}
 fn wrap1(v:f32,md:u32,edge:f32)->f32{let h=clamp(edge,0.001,0.5);if(md==1u){return clamp(v,h,1.0-h);}if(md==2u){return clamp(1.0-abs(v-2.0*floor(v*0.5)-1.0),h,1.0-h);}return v;}
 fn matUv(uv:vec2f,us:f32,mid:u32,edge:f32)->vec2f{let p=matUvD(uv,us,mid);if(mid*2u+1u>=arrayLength(&matExt)){return p;}let q=p+matExt[mid*2u].xy;let wm=u32(round(max(matExt[mid*2u+1u].z,0.0)));return vec2f(wrap1(q.x,wm&3u,edge),wrap1(q.y,(wm>>2u)&3u,edge));}`;
 

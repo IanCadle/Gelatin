@@ -37,5 +37,5 @@ export {
   erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm,
   setWasmBaseUrl, isWasmLoaded,
 } from './wasm/index.mjs';
-export { sampleOceanHeight, sampleOceanState, AOV_MODES, ENVIRONMENT_PRESETS } from './gpu/index.mjs';
+export { sampleOceanHeight, sampleOceanState, AOV_MODES } from './gpu/index.mjs';
 export { createScene } from './core/index.mjs';
