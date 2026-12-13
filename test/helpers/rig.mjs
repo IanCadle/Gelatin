@@ -1,11 +1,22 @@
 // A small skinned mesh with three bones and a two-second wave, for skinning and round-trip checks.
-import { computeBounds, eulerToQuat } from '../../src/core/index.mjs';
+import { computeBounds, eulerToQuat, mat4 } from '../../src/core/index.mjs';
 import { computeNormals } from '../../src/geom/index.mjs';
 import { createAnimationClip, createAnimationMixer, createSkeleton } from '../../src/anim/index.mjs';
 
 function smoothstep(edge0, edge1, x) {
   const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
+}
+
+/** The positions of a mesh posed by `jointMatrices`, as the vertex shader moves them. */
+export function skinPositions({ positions, joints, weights }, jointMatrices) {
+  const out = new Float32Array(positions.length);
+  weights.forEach((weight, i) => {
+    const v = Math.floor(i / 4) * 3;
+    const moved = mat4.transformPoint(jointMatrices.subarray(joints[i] * 16, joints[i] * 16 + 16), positions.subarray(v, v + 3));
+    for (let k = 0; k < 3; k++) out[v + k] += moved[k] * weight;
+  });
+  return out;
 }
 
 /**
