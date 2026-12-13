@@ -32,6 +32,8 @@ export const MCP_LIMITS = Object.freeze({
   maxJsonDepth: 16,
   maxParts: 512,
   maxRenderDim: 1024,
+  /** Problems listed in one answer. The rest are counted in `truncated`. */
+  maxListed: 100,
   /** Estimated work of one request, in microseconds. The server answers one request at a time, so a long one blocks it. */
   maxWork: 10_000_000,
 });
@@ -530,16 +532,26 @@ export const coverageSummary = ({ sceneCoveragePercent, backgroundPercent, objec
   objects: objects.slice(0, 32).map(({ id, percent, occluded, tiny, clipped }) => ({ id, percent, occluded, tiny, clipped })),
 });
 
+const RANK = { error: 0, warn: 1, hint: 2 };
+/** The most important problems of a long list: those a patch brings before those that were there, errors before hints. */
+function worstOf(list) {
+  if (list.length <= MCP_LIMITS.maxListed) return { listed: list };
+  const order = (p) => (p.preExisting ? 3 : 0) + (RANK[p.severity] ?? 0);
+  return { listed: list.toSorted((a, b) => order(a) - order(b)).slice(0, MCP_LIMITS.maxListed), truncated: list.length - MCP_LIMITS.maxListed };
+}
+
 function toolLint(args) {
   const target = targetOf(args, 'gelatin_lint');
   const { coverage, ...result } = lintScene(target, { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
-  return { ...result, coverage: coverage && coverageSummary(coverage) };
+  const { listed: diagnostics, truncated } = worstOf(result.diagnostics);
+  return { ...result, diagnostics, truncated, coverage: coverage && coverageSummary(coverage) };
 }
 
 /** What a plan says, without the documents themselves. */
 export function planSummary(plan) {
   const { candidateIR, inversePatch, resolvedScene, ...summary } = plan;
-  return { status: plan.ok ? 'ok' : 'error', ...summary };
+  const { listed: conflicts, truncated } = worstOf(plan.conflicts);
+  return { status: plan.ok ? 'ok' : 'error', ...summary, conflicts, truncated };
 }
 
 const patchContext = (args) => ({ ...args.buildContext, maxWork: MCP_LIMITS.maxWork });
@@ -552,9 +564,9 @@ function toolPlanPatch(args) {
 
 function toolApplyPatch(args) {
   enforcePartLimit(args.ir);
-  const { ok, ir, inversePatch, conflicts, remediations, plan } = applyPatch(args.ir, args.patch, patchContext(args));
-  const { status, ok: _, conflicts: __, remediations: ___, ...impact } = planSummary(plan);
-  return { status, ok, ir, inversePatch, conflicts, remediations, impact };
+  const { ir, inversePatch, plan } = applyPatch(args.ir, args.patch, patchContext(args));
+  const { status, ok, conflicts, remediations, truncated, ...impact } = planSummary(plan);
+  return { status, ok, ir, inversePatch, conflicts: ok ? [] : conflicts, truncated: ok ? undefined : truncated, remediations, impact };
 }
 
 function checkEnvironmentArg(env) {

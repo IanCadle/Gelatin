@@ -364,6 +364,7 @@ export type ConstraintConflictCode =
   | 'UNSATISFIED'
   | 'CONSTRAINT_CYCLE'
   | 'DUPLICATE_NODE_ID'
+  | 'INVALID_NODE'
   | 'DEFAULT_SIZE_GUESSED';
 
 export interface ConstraintConflict {

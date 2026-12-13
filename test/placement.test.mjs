@@ -103,6 +103,12 @@ test('rules that can never settle end with an answer', () => {
   assert.ok(solveConstraints(nodes, rules).conflicts.length > 0);
 });
 
+test('a node without an id is named by its place in the list', () => {
+  const { conflicts } = solveConstraints([{ id: 'a', size: [1, 1, 1] }, null, 5, {}], []);
+  assert.deepEqual(conflicts.map((c) => c.code), ['INVALID_NODE', 'INVALID_NODE', 'INVALID_NODE']);
+  assert.match(conflicts[0].message, /Node 1 needs an "id"/);
+});
+
 test('every mistake in a document is named at once, with the right place for a misplaced key', () => {
   const { diagnostics } = lintScene({
     base: {
@@ -152,6 +158,18 @@ test('a picture of something that cannot be drawn is refused, quickly', async ()
   assert.ok(performance.now() - start < 10_000);
   const nowhere = await still({ ir: { base: { a: box(1, 1, 1) }, meta: { camera: { eye: [1, 1, 1], target: [1, 1, 1] } } } });
   assert.match(JSON.stringify(nowhere), /looks nowhere/);
+});
+
+test('an answer lists a hundred problems at most, the worst first, and counts the rest', async () => {
+  const ask = async (name, args) => (await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result.structuredContent;
+  const pile = { base: Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`b${i}`, box(1, 1, 1, { pos: [i * 0.01, 0.5, 0] })])) };
+  pile.base.broken = { generator: 'sphere', params: { radius: -1 } };
+  const lint = await ask('gelatin_lint', { ir: pile });
+  assert.deepEqual([lint.diagnostics.length, lint.diagnostics[0].severity, lint.diagnostics.length + lint.truncated], [100, 'error', lint.summary.total]);
+  delete pile.base.broken;
+  const { conflicts, truncated } = await ask('gelatin_plan_patch', { ir: pile, patch: { op: 'add_base', target: 'late', node: box(1, 1, 1, { pos: [0.1, 0.5, 0.1] }) } });
+  assert.equal(conflicts.length, 100);
+  assert.ok(!conflicts[0].preExisting && truncated > 0);
 });
 
 test('names that Windows changes or reserves are refused', { skip: process.platform !== 'win32' }, async (t) => {

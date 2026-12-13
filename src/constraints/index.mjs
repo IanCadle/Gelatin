@@ -464,7 +464,11 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
 
   const s = { nodes: new Map(), home: new Map(), holders: new Map(), swings: new Map(), surfaces: createSurfaces(), effort: 0, maxEffort: 200_000, env: env ?? {} };
   const list = Array.isArray(nodesInput) ? nodesInput : Object.entries(nodesInput ?? {}).map(([id, n]) => ({ ...n, id }));
-  for (const raw of list) {
+  for (const [i, raw] of list.entries()) {
+    if (typeof raw?.id !== 'string' || raw.id === '') {
+      report({ code: 'INVALID_NODE', message: `Node ${i} needs an "id" string, got ${raw === null || typeof raw !== 'object' ? raw : `id ${raw.id}`}` });
+      continue;
+    }
     if (s.nodes.has(raw.id)) {
       report({ code: 'DUPLICATE_NODE_ID', nodeId: raw.id, message: `Duplicate node id "${raw.id}" passed to solveConstraints` });
     }
