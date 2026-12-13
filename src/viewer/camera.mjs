@@ -11,7 +11,8 @@ export const AOV_HOTKEY_MODES = /* @__PURE__ */ Object.keys(AOV_MODES);
 /** One of these says that something can be framed. */
 const FRAMED = ['min', 'bounds', 'positions', 'mesh', 'objects', 'scatterLayers'];
 const DEG2RAD = Math.PI / 180;
-const MAX_PITCH = Math.PI * 0.5 - 0.02;
+// Just short of straight up and down, where yaw would mean nothing: a camera above its target is off by less than a ten-thousandth.
+const MAX_PITCH = Math.PI * 0.5 - 1e-4;
 
 const POSE = /* @__PURE__ */ (() => ({
   eye: TRIPLE, target: TRIPLE, up: DIRECTION, yaw: numberFrom(), pitch: numberFrom(), distance: numberFrom(0),
@@ -81,11 +82,8 @@ export class OrbitCameraController {
 
     this.yaw = opts.yaw ?? 0.65;
     this.pitch = clamp(opts.pitch ?? 0.35, -MAX_PITCH, MAX_PITCH);
-    this.distance = Math.max(0.05, opts.distance ?? 6.0);
-
     this.desiredYaw = this.yaw;
     this.desiredPitch = this.pitch;
-    this.desiredDistance = this.distance;
 
     this.fovY = opts.fovY ?? ((opts.fovDeg ?? 45) * DEG2RAD);
     this.near = opts.near ?? 0.05;
@@ -93,7 +91,7 @@ export class OrbitCameraController {
     this.minDistance = opts.minDistance ?? 0.08;
     this.maxDistance = opts.maxDistance ?? 2000;
     this.aspect = opts.aspect ?? (16 / 9);
-    this._allow(this.distance);
+    this.distance = this.desiredDistance = this._allow(opts.distance ?? 6.0);
 
     this.orbitSpeed = opts.orbitSpeed ?? 0.0065;
     this.panSpeed = opts.panSpeed ?? 1.0;
@@ -125,15 +123,7 @@ export class OrbitCameraController {
       this.lookAt(opts.eye, this.target, this.up, { immediate: true });
     }
 
-    this._home = {
-      target: [...this.target],
-      yaw: this.yaw,
-      pitch: this.pitch,
-      distance: this.distance,
-      fovY: this.fovY,
-      near: this.near,
-      far: this.far,
-    };
+    this.saveHome();
   }
 
   get reducedMotion() {
@@ -180,6 +170,7 @@ export class OrbitCameraController {
   saveHome() {
     this._home = {
       target: [...this.desiredTarget],
+      up: [...this.up],
       yaw: this.desiredYaw,
       pitch: this.desiredPitch,
       distance: this.desiredDistance,
@@ -191,7 +182,8 @@ export class OrbitCameraController {
 
   reset(opts = {}) {
     this.desiredTarget = [...this._home.target];
-    this.desiredYaw = this._home.yaw;
+    this.up = [...this._home.up];
+    this.desiredYaw = this._turnTo(this._home.yaw, opts.immediate);
     this.desiredPitch = this._home.pitch;
     this.desiredDistance = this._home.distance;
     this.fovY = this._home.fovY;
@@ -203,6 +195,9 @@ export class OrbitCameraController {
     this._dirty = true;
     this._callbacks.onChange?.(this);
   }
+
+  /** `yaw`, or the same direction some whole turns on, so that a smooth move takes the short way round. */
+  _turnTo(yaw, immediate) { return immediate || this.reducedMotion ? yaw : yaw + 2 * Math.PI * Math.round((this.yaw - yaw) / (2 * Math.PI)); }
 
   /** A distance that the page asks for counts for more than the limits of the mouse wheel. */
   _allow(distance) {
@@ -220,13 +215,13 @@ export class OrbitCameraController {
     const dz = eye[2] - t[2];
     if (!dx && !dy && !dz) { this._say(`lookAt: eye and target are the same place, [${t.join(', ')}]; the camera stays.`); return; }
     const dist = this._allow(Math.hypot(dx, dy, dz));
-    const pitch = clamp(Math.asin(clamp(dy / dist, -1, 1)), -MAX_PITCH, MAX_PITCH);
+    const pitch = clamp(Math.atan2(dy, Math.hypot(dx, dz)), -MAX_PITCH, MAX_PITCH);
     const yaw = Math.atan2(dx, dz);
 
     this.up = vec3.normalize(up);
     this.desiredTarget = t;
     this.desiredDistance = dist;
-    this.desiredYaw = yaw;
+    this.desiredYaw = this._turnTo(yaw, opts.immediate !== false);
     this.desiredPitch = pitch;
 
     if (opts.immediate !== false || this.reducedMotion) {
