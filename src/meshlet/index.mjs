@@ -978,6 +978,8 @@ export function buildMeshletHierarchy(mesh, opts = {}) {
   }
   const norms = mesh.normals?.length >= vCount0 * 3 ? mesh.normals : computeSmoothNormals(pos, indices, vCount0);
   const uvs = mesh.uvs?.length >= vCount0 * 2 ? mesh.uvs : null;
+  const left = [['colors', 'vertex colours'], ['joints', 'bones'], ['morphTargets', 'morph targets']].filter(([k]) => mesh[k]?.length).map(([, what]) => what);
+  if (left.length) warnOnce(`buildMeshletHierarchy: meshlets have no ${left.join(' or ')}; they are left out. Add the mesh with scene.add() to keep them.`);
   const attrs = mesh.attrs?.length >= vCount0 * 4 ? mesh.attrs : (mesh.attributes?.length >= vCount0 * 4 ? mesh.attributes : null);
 
   // 1. Flat 12-float/vertex pool + global AABB (skipping non-finite vertices)

@@ -155,6 +155,11 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   r.dispose();
 });
 
+test('buildMeshletHierarchy() says what it leaves out', () => {
+  buildMeshletHierarchy({ ...BALL, colors: new Float32Array(BALL.positions.length).fill(1), morphTargets: [{ positions: BALL.positions }] });
+  warned(/meshlets have no vertex colours or morph targets/);
+});
+
 test('sun shadows reach the top of scattered plants that stand on their origin, also after their mesh grew', async () => {
   const at = (h) => { const m = geom.bevelBox(0.1, h, 0.1, 0.01, 1); return m.positions.map((v, i) => (i % 3 === 1 ? v + h / 2 : v)); };
   const mesh = { ...geom.bevelBox(0.1, 4, 0.1, 0.01, 1), positions: at(4) };
