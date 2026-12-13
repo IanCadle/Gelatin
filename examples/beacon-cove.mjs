@@ -1393,6 +1393,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const x = boulderScatterRaw.points[i * 2];
     const z = boulderScatterRaw.points[i * 2 + 1];
     if (!isClearOfStructures(x, z, 1.4)) continue;
+    if (gauss2(x, z, -4.5, 14.5, 13.5, 8.2) > 0.5) continue; // keep the sand open
     const y = sampleH(x, z);
     const slope = sampleSlope(eroded.height, x, z);
     // Favor dramatic shoreline rocks (-0.8..+2.2m) and rocky cliff shoulders (slope > 0.35)
