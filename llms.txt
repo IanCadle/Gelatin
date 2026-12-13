@@ -4,45 +4,49 @@ Zero-dependency AI-native programmable 3D engine (ESM, Node >= 22 + Browser).
 Right-handed Y-up metres, CCW outward winding.
 
 ## 1. Superpower Index
-- `@gelatin/engine/core`: `vec3`, `mat4`, `createPRNG`, `computeBounds`, `sourceTag`, `packSceneV2` (48B verts, 64B instances), `packCompactScatter` (32B scatter).
-- `@gelatin/engine/field`: `defineMaterial`, `compileField`, `field` — 1 expression graph compiles to WGSL + GLSL 300 es + JIT CPU JS with CSE and static-hoist `Texture2DArray` detection (`hoistCandidates`).
-- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `tree3D`, `grassClump`, `terrainMesh`, `raw` — auto-populates `attr(curvature, cavityAO, wind, thickness)`.
+- `@gelatin/engine/core`: `vec3`, `mat4`, `createPRNG`, `computeBounds`, `sourceTag`, `packSceneV2` (48B verts, 64B instances), `packCompactScatter` / `packCompactScatterFlat` (32B scatter).
+- `@gelatin/engine/field`: `defineMaterial`, `compileField`, `field` — 1 expression graph compiles to live WGSL + GLSL 300 es fragment shaders + bit-exact CPU JS with CSE (`scene.addMaterial(mat)` renders custom materials live on WebGPU & WebGL 2 automatically).
+- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `tree3D`, `grassClump`, `terrainMesh`, `text3D`, `raw` — auto-populates `attr(curvature, cavityAO, wind, thickness)`.
 - `@gelatin/engine/constraints`: `constrain` (`on`, `against`, `span`, `ground`, `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`), `solveConstraints`, `testObbOverlap`, `testObbPinClearance`, `checkReachability` (2.5D A*).
 - `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor` (4-layer `gelatin.ir.v1`: semver `base` + `layout` + reversible `patches` + world/socket `pins`).
-- `@gelatin/engine/gpu`: `WebGpuCinemaRenderer` (0 optional WebGPU features, 0 COOP/COEP, Reversed-Z HDR, 2-cascade PCF3x3 CSM, Gerstner ocean, Beer-Lambert + RGB dispersion glass, Dual-Kawase Bloom, AgX, `addComputePass`, `addRenderPass`), `bakeProceduralMaterialArrays`.
+- `@gelatin/engine/gpu`: `WebGpuCinemaRenderer` (0 optional WebGPU features, 0 COOP/COEP, 4x MSAA Reversed-Z HDR, 2-cascade PCF CSM, half-res GTAO + SSGI diffuse bounce light, Gerstner ocean, Beer-Lambert + RGB dispersion glass, 3-level Dual-Kawase Bloom, AgX, GPU skinning & morphs, `addComputePass`, `addRenderPass`, `runGpuBenchmark`), `bakeProceduralMaterialArrays`.
 - `@gelatin/engine/viewer`: `mountViewer`, `<gelatin-viewer>`, `OrbitCameraController`, `renderSoftware`, `analyzeCoverage`, `encodePNG` (WebGPU -> WebGL 2 -> Software fallback, 0–7 AOV hotkeys).
-- `@gelatin/engine/wasm`: `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`, `selectExecutionBackend` (Rust/WASM SIMD + pure-JS fallback).
+- `@gelatin/engine/gltf`: `loadGLB`, `parseGLTF`, `exportGLB` — zero-dep glTF 2.0 / GLB import & export (PBR, KHR glass/clearcoat, hierarchy, instancing, embedded images, skins, morph targets, animations).
+- `@gelatin/engine/anim`: `createSkeleton`, `createAnimationClip`, `createAnimationMixer`, `solveTwoBoneIK`, `skinMeshCPU` (zero-GC GPU joint matrix streaming, weighted slerp blend trees, 2-bone IK).
+- `@gelatin/engine/fx`: `createParticleSystem` (GPU compute presets: sparks/fireflies/fountain/smoke/aurora), `createWebXRBridge`, `createSpatialAudio` (3D HRTF).
+- `@gelatin/engine/wasm`: `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`, `selectExecutionBackend` (zero-crate Rust SIMD128 + pure-JS fallback).
 - `@gelatin/engine/agent`: `lintScene`, `analyzeThreeSource`, `startMcpServer`, `handleMcpRequest`, `formatCompactResult`.
 
 ## 2. Decision Router
-1. Need procedural PBR shader or SDF field on GPU+CPU -> `defineMaterial` / `compileField` (`@gelatin/engine/field`).
-2. Need mechanical, organic, or arbitrary 3D mesh -> `involuteGear` / `sdfMesh` / `tree3D` / `raw` (`@gelatin/engine/geom`).
+1. Need custom procedural PBR shader on GPU+CPU -> `defineMaterial` (`@gelatin/engine/field`) passed directly to `scene.addMaterial(...)`.
+2. Need mechanical, organic, text, or arbitrary 3D mesh -> `involuteGear` / `sdfMesh` / `tree3D` / `text3D` / `raw` (`@gelatin/engine/geom`).
 3. Need zero-overlap placement or gear train meshing -> `constrain.*` + `solveConstraints` (`@gelatin/engine/constraints`).
 4. Need iterative edits preserving user pins/saves -> `createIR` + `planPatch` + `applyPatch` (`@gelatin/engine/ir`).
-5. Need custom GPU particle/fluid/post FX -> `viewer.addComputePass` / `viewer.addRenderPass` (`@gelatin/engine/gpu`).
-6. Need offline check, still PNG, or Three.js port -> `node gelatin.mjs check|plan-patch|stills|port|mcp`.
+5. Need GLB model import/export or character animation -> `loadGLB`/`exportGLB` (`@gelatin/engine/gltf`) + `createSkeleton`/`createAnimationMixer`/`viewer.updateSkinMatrices` (`@gelatin/engine/anim`).
+6. Need GPU particles, WebXR, spatial audio, or custom WGSL passes -> `@gelatin/engine/fx` or `viewer.addComputePass` / `viewer.addRenderPass`.
+7. Need offline check, still PNG, or migration audit -> `node gelatin.mjs check|plan-patch|stills|port|mcp`.
 
 ## 3. Copy-Paste Recipes
 
-### (a) Unified Field `defineMaterial`
+### (a) Live Custom Procedural `defineMaterial` (WebGPU + WebGL 2 + CPU)
 ```js
 import { defineMaterial } from '@gelatin/engine/field';
 
-const stone = defineMaterial('weathered_stone', ({ pos, curvature, cavity, fbm, mix, color }) => {
-  const n = fbm(pos.mul(3.5), 4).mul(0.5).add(0.5);
+const stone = defineMaterial(({ pos, curvature, cavity, fbm, mix, color }) => {
+  const n = fbm(pos.mul(3.5), 4); // fbm/noise return [0..1]
   const base = mix(color('#5c554d'), color('#8a8278'), n);
   return {
     color: mix(base, color('#b8b1a7'), curvature.mul(0.6)).mul(cavity.mul(0.4).add(0.6)),
     roughness: n.mul(0.18).add(0.68),
     metallic: 0.0,
   };
-});
-// Outputs: stone.fieldGraph.{wgsl, glsl, cpu, hoistCandidates, optimizationReport}
+}, { id: 'weathered_stone' });
+scene.add('cliff', mesh, stone); // compiles live WGSL/GLSL fragment pipeline automatically
 ```
 
-### (b) Mathematical Geometry (`involuteGear`, `sdfMesh`, `tree3D`, `raw`)
+### (b) Mathematical Geometry (`involuteGear`, `sdfMesh`, `tree3D`, `text3D`, `raw`)
 ```js
-import { involuteGear, sdfMesh, tree3D, raw } from '@gelatin/engine/geom';
+import { involuteGear, sdfMesh, tree3D, text3D, raw } from '@gelatin/engine/geom';
 
 const gear = involuteGear({ teeth: 24, module: 0.002, thickness: 0.004, spokes: 5 });
 const vessel = sdfMesh(
@@ -50,7 +54,7 @@ const vessel = sdfMesh(
   { bounds: [-0.6, -0.6, -0.6, 0.6, 0.6, 0.6], resolution: 28 }
 );
 const { trunkMesh, canopyMesh } = tree3D({ seed: 7, height: 6.5, style: 'coastal_pine' });
-const tri = raw({ positions: new Float32Array([0,0,0, 1,0,0, 0,1,0]), indices: new Uint32Array([0,1,2]) });
+const title = text3D('GELATIN 4', { size: 0.8, depth: 0.16, bevel: 0.02, align: 'center' });
 ```
 
 ### (c) Spatial + Kinematic `constrain`
@@ -88,32 +92,24 @@ const ir = createIR({
 const before = evaluateIR(ir);
 const save = saveEntityAnchor([0, 0, 0], before.anchors);
 const plan = planPatch(ir, { baseRevision: 0, op: 'set_param', target: 'bridge', params: { width: 5.0 } });
-// If plan.conflicts has PIN_CLEARANCE_VIOLATION, apply plan.remediations[0].suggestedPatch!
 const applied = applyPatch(ir, plan.ok ? { baseRevision: 0, op: 'set_param', target: 'bridge', params: { width: 5.0 } } : plan.remediations[0].suggestedPatch);
 const reprojected = restoreEntityAnchor(save, evaluateIR(applied.ir).anchors);
-const undone = undoPatch(applied.ir, applied.inversePatch); // exact hash restore
+const undone = undoPatch(applied.ir, applied.inversePatch);
 ```
 
-### (e) Custom WGSL `addComputePass` / `addRenderPass`
+### (e) glTF / GLB Import + GPU Skinned Animation & Particles
 ```js
-viewer.addComputePass({
-  id: 'wave_sim',
-  wgsl: `@group(0) @binding(0) var<storage, read_write> buf: array<f32>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { buf[id.x] *= 0.99; }`,
-  workgroups: [16, 1, 1],
-  createResources: ({ device, bindGroupLayout }) => {
-    const buf = device.createBuffer({ size: 4096, usage: GPUBufferUsage.STORAGE });
-    return { bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: buf } }] }), buffers: [buf] };
-  },
-});
-viewer.addRenderPass({
-  id: 'holo_overlay',
-  stage: 'transparent', // or 'postOpaque'
-  includeFrameBindGroup: true,
-  wgsl: `@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0,0.0,0.5,1.0); }
-@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.2, 0.8, 1.0, 0.35); }`,
-  draw: (pass) => pass.draw(3),
-});
+import { loadGLB, exportGLB } from '@gelatin/engine/gltf';
+import { createSkeleton, createAnimationMixer } from '@gelatin/engine/anim';
+import { createParticleSystem } from '@gelatin/engine/fx';
+
+const asset = await loadGLB(glbArrayBuffer);
+await viewer.setScene(asset.scene);
+const mixer = createAnimationMixer(createSkeleton(asset.skins[0].joints));
+asset.animations.forEach((c) => mixer.addClip(c));
+mixer.play(asset.animations[0].name);
+// inside onTick(dt): const { jointMatrices } = mixer.update(dt); viewer.updateSkinMatrices(0, jointMatrices);
+const sparks = createParticleSystem(viewer, { preset: 'sparks', count: 8192, origin: [0, 1, 0] });
 ```
 
 ### (f) CLI & MCP Self-Verification Loop
@@ -129,4 +125,4 @@ node gelatin.mjs mcp                                        # offline stdio JSON
 - Dielectric linear albedo luminance must stay in `[0.03, 0.90]` (prevents black crush and AgX clipping).
 - Glass/transmissive materials must use `layer: 'glass'`, `depthWrite: false`, and physical `ior` (`1.333`–`1.77`).
 - Ground solids via `constrain.ground` / `constrain.on` / `constrain.span`; resolve OBB overlaps & pin clearance via `planPatch`.
-- Hoist heavy static fields (`hoistCandidates`, cost >= 20) via `bakeProceduralMaterialArrays` instead of per-fragment evaluation.
+- Custom `defineMaterial` graphs run live in WebGPU/WebGL 2 fragment shaders; heavy static 2D tiles can also bake via `bakeProceduralMaterialArrays`.

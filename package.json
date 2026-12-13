@@ -20,6 +20,9 @@
     "./gpu": "./src/gpu/index.mjs",
     "./viewer": "./src/viewer/index.mjs",
     "./wasm": "./src/wasm/index.mjs",
+    "./gltf": "./src/gltf/index.mjs",
+    "./anim": "./src/anim/index.mjs",
+    "./fx": "./src/fx/index.mjs",
     "./agent": "./src/agent/index.mjs"
   },
   "scripts": {
@@ -28,6 +31,7 @@
     "test": "node --test \"test/*.test.mjs\"",
     "bench": "node bench/vs-three.mjs",
     "serve": "node scripts/serve.mjs",
+    "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
     "check": "npm run build:wasm && npm test && npm run build"
   },
   "devDependencies": {

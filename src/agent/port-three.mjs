@@ -38,6 +38,11 @@ const PRESERVED_CATALOG = [
   { api: 'SpotLight', re: /\bSpotLight\b/g, target: 'scene.lights / studio softboxes' },
   { api: 'Fog', re: /\bFog(?:Exp2)?\b/g, target: 'environment: { fogColor, fogDensity }' },
   { api: 'useFrame', re: /\buseFrame\b/g, target: 'mountViewer(..., { onTick(dt, elapsed, handle) })' },
+  { api: 'TextGeometry / FontLoader', re: /\b(?:TextGeometry|FontLoader)\b/g, target: 'geom.text3D(text, { size, depth, bevel, align }) (built-in watertight 3D vector typography)' },
+  { api: 'GLTFLoader / useGLTF', re: /\b(?:GLTFLoader|useGLTF)\b/g, target: 'loadGLB(buf) / parseGLTF(json, bins) / exportGLB(scene) (@gelatin/engine/gltf)' },
+  { api: 'SkinnedMesh / AnimationMixer', re: /\b(?:SkinnedMesh|Skeleton|Bone|AnimationMixer|morphTargetInfluences)\b/g, target: 'createSkeleton / createAnimationClip / createAnimationMixer + GPU skinning (@gelatin/engine/anim)' },
+  { api: 'WebXR / VRButton', re: /\b(?:WebXRManager|VRButton|ARButton|renderer\.xr)\b/g, target: 'createWebXRBridge(viewer, opts) (@gelatin/engine/fx)' },
+  { api: 'PositionalAudio / AudioListener', re: /\b(?:AudioListener|PositionalAudio|AudioLoader)\b/g, target: 'createSpatialAudio(opts) 3D HRTF PannerNode manager (@gelatin/engine/fx)' },
   { api: 'Canvas (R3F)', re: /<Canvas\b/g, target: '<gelatin-viewer> custom element or mountViewer(el, scene)' },
 ];
 
@@ -94,44 +99,19 @@ const LOSSY_CATALOG = [
 
 const UNSUPPORTED_CATALOG = [
   {
-    api: 'GLTFLoader',
-    re: /\b(?:GLTFLoader|useGLTF)\b/g,
-    workaround: 'Gelatin 4 has zero external asset loaders; recreate parametric parts via src/geom or pass pre-decoded buffers into geom.raw().',
-  },
-  {
     api: 'DRACOLoader / KTX2Loader',
     re: /\b(?:DRACOLoader|KTX2Loader|MeshoptDecoder)\b/g,
-    workaround: 'Replace compressed asset decoders with compact procedural generators or Rust/WASM solid/terrain kernels.',
+    workaround: 'Decompress Draco/KTX2 offline to standard GLB 2.0 for @gelatin/engine/gltf, or use procedural field materials + Rust SIMD128 geometry.',
   },
   {
     api: 'FBXLoader / OBJLoader / USDZLoader',
     re: /\b(?:FBXLoader|OBJLoader|MTLLoader|USDZLoader|STLLoader)\b/g,
-    workaround: 'Convert mesh assets offline to raw Float32Array/Uint32Array passed to geom.raw() or procedural equivalents.',
-  },
-  {
-    api: 'SkinnedMesh / AnimationMixer',
-    re: /\b(?:SkinnedMesh|Skeleton|Bone|AnimationMixer|morphTargetInfluences)\b/g,
-    workaround: 'Skeletal skinning is outside core Gelatin 4; use rigid articulated kinematic chains (constrain.revolute/gearRatio) or custom WGSL compute pass.',
-  },
-  {
-    api: 'WebXR / VRButton',
-    re: /\b(?:WebXRManager|VRButton|ARButton|renderer\.xr)\b/g,
-    workaround: 'WebXR stereo sessions are not included in the baseline viewer.',
-  },
-  {
-    api: 'PositionalAudio / AudioListener',
-    re: /\b(?:AudioListener|PositionalAudio|AudioLoader)\b/g,
-    workaround: 'Use browser Web Audio API directly synced to camera.getCameraState().',
+    workaround: 'Convert legacy FBX/OBJ/USDZ offline to standard GLB 2.0 and load via loadGLB() from @gelatin/engine/gltf.',
   },
   {
     api: 'CSS2DRenderer / CSS3DRenderer',
     re: /\b(?:CSS2DRenderer|CSS3DRenderer|CSS2DObject|CSS3DObject)\b/g,
     workaround: 'Project 3D anchors via camera.viewProjGL to HTML overlay pins outside the canvas.',
-  },
-  {
-    api: 'TextGeometry / FontLoader',
-    re: /\b(?:TextGeometry|FontLoader)\b/g,
-    workaround: 'Supply glyph contours to geom.extrude2D(points2D, depth, { holes, bevelSize }).',
   },
 ];
 

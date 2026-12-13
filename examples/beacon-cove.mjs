@@ -266,6 +266,320 @@ function buildSandyBeachMesh(height) {
   return geom.raw({ positions, uvs, indices, computeDerivatives: true });
 }
 
+/**
+ * Build a circular, radially graded ocean mesh extending to r = 640m so the horizon
+ * melts seamlessly into atmospheric sunset haze with zero hard plane cutoff, while
+ * keeping dense ~1.4m vertex spacing across the foreground cove for crisp Gerstner waves.
+ */
+function buildHorizonOceanMesh(outerRadius = 640, innerRadius = 78, innerRings = 42, outerRings = 22, angularSegs = 96) {
+  const totalRings = innerRings + outerRings;
+  const radii = new Float32Array(totalRings);
+  for (let i = 0; i < innerRings; i++) {
+    const t = (i + 1) / innerRings;
+    radii[i] = innerRadius * Math.pow(t, 1.18);
+  }
+  for (let i = 0; i < outerRings; i++) {
+    const t = (i + 1) / outerRings;
+    radii[innerRings + i] = innerRadius + (outerRadius - innerRadius) * Math.pow(t, 2.25);
+  }
+
+  const vCount = 1 + totalRings * angularSegs;
+  const positions = new Float32Array(vCount * 3);
+  const normals = new Float32Array(vCount * 3);
+  const uvs = new Float32Array(vCount * 2);
+
+  positions[0] = 0; positions[1] = 0; positions[2] = 0;
+  normals[0] = 0; normals[1] = 1; normals[2] = 0;
+  uvs[0] = 0.5; uvs[1] = 0.5;
+
+  const invDiam = 1 / (outerRadius * 2);
+  let vIdx = 1;
+  for (let r = 0; r < totalRings; r++) {
+    const rad = radii[r];
+    for (let s = 0; s < angularSegs; s++) {
+      const a = (s / angularSegs) * Math.PI * 2;
+      const x = Math.cos(a) * rad;
+      const z = Math.sin(a) * rad;
+      positions[vIdx * 3] = x;
+      positions[vIdx * 3 + 1] = 0;
+      positions[vIdx * 3 + 2] = z;
+      normals[vIdx * 3] = 0;
+      normals[vIdx * 3 + 1] = 1;
+      normals[vIdx * 3 + 2] = 0;
+      uvs[vIdx * 2] = x * invDiam + 0.5;
+      uvs[vIdx * 2 + 1] = z * invDiam + 0.5;
+      vIdx++;
+    }
+  }
+
+  const triCount = angularSegs + (totalRings - 1) * angularSegs * 2;
+  const indices = new Uint32Array(triCount * 3);
+  let iOff = 0;
+
+  // Inner fan (CCW facing +Y)
+  for (let s = 0; s < angularSegs; s++) {
+    const sNext = (s + 1) % angularSegs;
+    indices[iOff++] = 0;
+    indices[iOff++] = 1 + sNext;
+    indices[iOff++] = 1 + s;
+  }
+
+  // Concentric rings (CCW facing +Y)
+  for (let r = 0; r < totalRings - 1; r++) {
+    const row0 = 1 + r * angularSegs;
+    const row1 = row0 + angularSegs;
+    for (let s = 0; s < angularSegs; s++) {
+      const sNext = (s + 1) % angularSegs;
+      const a0 = row0 + s;
+      const a1 = row0 + sNext;
+      const b0 = row1 + s;
+      const b1 = row1 + sNext;
+      indices[iOff++] = a0; indices[iOff++] = b1; indices[iOff++] = b0;
+      indices[iOff++] = a0; indices[iOff++] = a1; indices[iOff++] = b1;
+    }
+  }
+
+  return geom.buildMeshData({ positions, normals, uvs, indices, computeDerivatives: false });
+}
+
+/**
+ * Build a sculptural windswept coastal pine archetype:
+ * Keeps `geom.tree3D`'s curved flared trunk & multi-order branches, then sculpts lush,
+ * layered 3D bumpy needle-bough cushions + compact bristling 3D needle sprigs at every
+ * branch tip (eliminating flat card silhouettes while preserving rich cavityAO & wind sway).
+ */
+function buildCoastalPineArchetype({ seed = 101, height = 7.4, trunkRadius = 0.24, spread = 2.8, windLean = [0.28, 0.12] } = {}) {
+  const base = geom.tree3D({ seed, height, trunkRadius, spread, windLean, style: 'coastal_pine' });
+  const rng = createPRNG(seed * 31 + 17);
+  const wx = windLean[0] ?? 0;
+  const wz = windLean[1] ?? 0;
+
+  // Recover exact branch-tip cluster anchors from base.canopyMesh (7 fronds x 7 verts = 49 verts/cluster)
+  const srcPos = base.canopyMesh.positions;
+  const clusterCount = Math.floor(base.canopyMesh.vertexCount / 49);
+  const anchors = [];
+  for (let c = 0; c < clusterCount; c++) {
+    let ax = 0, ay = 0, az = 0;
+    for (let f = 0; f < 7; f++) {
+      const vi = (c * 49 + f * 7) * 3;
+      ax += srcPos[vi];
+      ay += srcPos[vi + 1];
+      az += srcPos[vi + 2];
+    }
+    ax /= 7; ay /= 7; az /= 7;
+    const isApex = c >= clusterCount - 2;
+    anchors.push({
+      pos: [ax, ay, az],
+      rx: spread * (isApex ? 0.34 : 0.27) * rng.range(0.84, 1.18),
+      ry: spread * (isApex ? 0.16 : 0.13) * rng.range(0.82, 1.16),
+      rz: spread * (isApex ? 0.32 : 0.26) * rng.range(0.84, 1.18),
+    });
+  }
+
+  // Crown centroid for volumetric foliage normals & interior-to-exterior cavityAO
+  let ccx = 0, ccy = 0, ccz = 0;
+  for (const a of anchors) { ccx += a.pos[0]; ccy += a.pos[1]; ccz += a.pos[2]; }
+  const invC = 1 / Math.max(1, anchors.length);
+  ccx *= invC; ccy *= invC; ccz *= invC;
+  let crownRad = 1.0;
+  for (const a of anchors) {
+    const d = Math.hypot(a.pos[0] - ccx, a.pos[1] - ccy, a.pos[2] - ccz) + a.rx;
+    if (d > crownRad) crownRad = d;
+  }
+
+  const positions = [];
+  const normals = [];
+  const uvs = [];
+  const attrs = [];
+  const indices = [];
+
+  // Helper: append one bumpy, organically ridged 3D pine-needle cushion lobe (watertight UV ellipsoid)
+  const appendNeedleLobe = (cx, cy, cz, rx, ry, rz, yaw, phase) => {
+    const segU = 9;
+    const segV = 5;
+    const baseVert = positions.length / 3;
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+
+    for (let iv = 0; iv <= segV; iv++) {
+      const vFrac = iv / segV;
+      const phi = vFrac * Math.PI; // 0 = top pole (+Y), PI = bottom pole (-Y)
+      const sinP = Math.sin(phi);
+      const cosP = Math.cos(phi);
+
+      for (let iu = 0; iu <= segU; iu++) {
+        const uFrac = iu / segU;
+        const theta = uFrac * Math.PI * 2;
+        const cosT = Math.cos(theta);
+        const sinT = Math.sin(theta);
+
+        // Multi-frequency organic pine-tuft bumpiness so every cushion looks craggy & hand-sculpted
+        const tuftA = Math.sin(theta * 3.0 + phase) * Math.cos(phi * 2.5 - phase * 0.7);
+        const tuftB = Math.sin(theta * 5.0 - phi * 3.0 + phase * 1.9);
+        const bump = 1.0 + (0.20 * tuftA + 0.11 * tuftB) * sinP;
+        // Slightly fuller domed upper crown, gently tucked shaded underside
+        const yShape = cosP >= 0 ? Math.pow(cosP, 0.88) : -Math.pow(-cosP, 1.18) * 0.82;
+        // Subtle wind-swept downwind extension
+        const lx0 = sinP * cosT * rx * bump;
+        const ly0 = yShape * ry * (0.94 + 0.14 * tuftA);
+        const lz0 = sinP * sinT * rz * bump;
+
+        const lx = lx0 * cosY - lz0 * sinY + wx * Math.max(0, ly0) * 0.55;
+        const lz = lx0 * sinY + lz0 * cosY + wz * Math.max(0, ly0) * 0.55;
+        const vx = cx + lx;
+        const vy = cy + ly0;
+        const vz = cz + lz;
+
+        positions.push(vx, vy, vz);
+        uvs.push(uFrac * 2.0, vFrac * 1.5);
+
+        // Volumetric crown-blended normal (blends local lobe dome + crown shell + sky bias)
+        const lnx = lx / Math.max(rx * rx, 0.01);
+        const lny = ly0 / Math.max(ry * ry, 0.01);
+        const lnz = lz / Math.max(rz * rz, 0.01);
+        const lLen = Math.hypot(lnx, lny, lnz) || 1;
+        const cdx = vx - ccx, cdy = (vy - ccy) * 1.25, cdz = vz - ccz;
+        const cDist = Math.hypot(cdx, cdy, cdz) || 1;
+        let nx = (lnx / lLen) * 0.48 + (cdx / cDist) * 0.52;
+        let ny = (lny / lLen) * 0.48 + (cdy / cDist) * 0.52 + 0.16;
+        let nz = (lnz / lLen) * 0.48 + (cdz / cDist) * 0.52;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        normals.push(nx / nLen, ny / nLen, nz / nLen);
+
+        // Rich interior-to-exterior cavityAO (deep shaded undersides 0.16 -> sunlit upper ridges 0.98)
+        const radNorm = Math.min(1.15, cDist / crownRad);
+        const upBias = Math.max(0, Math.min(1, cosP * 0.5 + 0.5));
+        const cavityAO = Math.max(0.16, Math.min(0.98, 0.16 + 0.42 * radNorm + 0.34 * upBias + 0.12 * Math.max(0, tuftA)));
+        const curvature = Math.max(0.12, Math.min(0.88, 0.22 + 0.38 * Math.max(0, tuftA + tuftB * 0.5) + 0.24 * upBias));
+        const hFrac = Math.max(0, Math.min(1, vy / Math.max(height, 1)));
+        const wind = Math.max(0.20, Math.min(0.86, 0.24 + 0.36 * hFrac + 0.24 * radNorm));
+        const thickness = Math.max(0.28, Math.min(0.55, 0.50 - 0.18 * upBias));
+        attrs.push(curvature, cavityAO, wind, thickness);
+      }
+    }
+
+    const stride = segU + 1;
+    for (let iv = 0; iv < segV; iv++) {
+      const r0 = baseVert + iv * stride;
+      const r1 = r0 + stride;
+      for (let iu = 0; iu < segU; iu++) {
+        const a0 = r0 + iu, a1 = a0 + 1;
+        const b0 = r1 + iu, b1 = b0 + 1;
+        // Winding verified: phi goes +Y -> -Y, theta goes +X -> +Z (CW from +Y) -> (a0, a1, b1), (a0, b1, b0) faces OUTWARD!
+        indices.push(a0, a1, b1, a0, b1, b0);
+      }
+    }
+  };
+
+  // Helper: append compact 3D V-folded needle sprig tuft breaking up the outer rim silhouette
+  const appendNeedleSprig = (ox, oy, oz, yaw, pitch, len, wid) => {
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const fx = cy * cp, fy = sp, fz = sy * cp;
+    const rx = -sy, ry = 0, rz = cy;
+    const ux = fy * rz - fz * ry;
+    const uy = fz * rx - fx * rz;
+    const uz = fx * ry - fy * rx;
+    const vLift = wid * 0.28;
+
+    const baseV = positions.length / 3;
+    const local = [
+      [0,          0,          0,          0.5, 0.0, 0.0],
+      [len * 0.48, -wid * 0.5, vLift,      0.0, 0.5, 0.55],
+      [len * 0.45,  0,        -vLift * 0.4, 0.5, 0.48, 0.45],
+      [len * 0.48,  wid * 0.5, vLift,      1.0, 0.5, 0.55],
+      [len,         0,         len * 0.12, 0.5, 1.0, 1.0],
+    ];
+    for (let k = 0; k < local.length; k++) {
+      const [lf, lr, lu, tu, tv, tip] = local[k];
+      const vx = ox + fx * lf + rx * lr + ux * lu;
+      const vy = oy + fy * lf + ry * lr + uy * lu;
+      const vz = oz + fz * lf + rz * lr + uz * lu;
+      positions.push(vx, vy, vz);
+      uvs.push(tu, tv);
+
+      const cdx = vx - ccx, cdy = (vy - ccy) * 1.2, cdz = vz - ccz;
+      const cDist = Math.hypot(cdx, cdy, cdz) || 1;
+      let nx = ux * 0.35 + (cdx / cDist) * 0.65;
+      let ny = uy * 0.35 + (cdy / cDist) * 0.65 + 0.18;
+      let nz = uz * 0.35 + (cdz / cDist) * 0.65;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      normals.push(nx / nl, ny / nl, nz / nl);
+
+      const radNorm = Math.min(1.15, cDist / crownRad);
+      const cavityAO = Math.max(0.28, Math.min(1.0, 0.32 + 0.44 * radNorm + 0.24 * tip));
+      const hFrac = Math.max(0, Math.min(1, vy / Math.max(height, 1)));
+      const wind = Math.max(0.32, Math.min(0.95, 0.32 + 0.34 * hFrac + 0.28 * tip));
+      attrs.push(0.35 + 0.55 * tip, cavityAO, wind, 0.38 - 0.14 * tip);
+    }
+    indices.push(
+      baseV + 0, baseV + 1, baseV + 2,
+      baseV + 0, baseV + 2, baseV + 3,
+      baseV + 1, baseV + 4, baseV + 2,
+      baseV + 2, baseV + 4, baseV + 3
+    );
+  };
+
+  // Sculpt 2-3 nested bumpy 3D cushions + 5 bristling rim needle sprigs at every branch tip
+  for (let i = 0; i < anchors.length; i++) {
+    const a = anchors[i];
+    const [ax, ay, az] = a.pos;
+
+    // Primary wind-sculpted bough cushion
+    appendNeedleLobe(
+      ax + wx * a.rx * 0.18,
+      ay + a.ry * 0.25,
+      az + wz * a.rz * 0.18,
+      a.rx,
+      a.ry,
+      a.rz,
+      rng.range(0, Math.PI * 2),
+      rng.range(0, Math.PI * 2)
+    );
+
+    // 2 asymmetric overlapping sub-pads for rich multi-tiered Monterey pine silhouettes
+    for (let sub = 0; sub < 2; sub++) {
+      const ang = (sub * Math.PI) + rng.range(-0.75, 0.75) + i * 1.1;
+      const dist = a.rx * rng.range(0.45, 0.78);
+      const sx = ax + Math.cos(ang) * dist + wx * a.rx * 0.22;
+      const sy = ay + a.ry * rng.range(-0.18, 0.42);
+      const sz = az + Math.sin(ang) * dist + wz * a.rz * 0.22;
+      const sc = rng.range(0.58, 0.84);
+      appendNeedleLobe(sx, sy, sz, a.rx * sc, a.ry * sc * 0.95, a.rz * sc, ang, rng.range(0, Math.PI * 2));
+    }
+
+    // 5 small 3D bristling needle sprig shoots around the outer perimeter
+    for (let sp = 0; sp < 5; sp++) {
+      const ang = (sp / 5) * Math.PI * 2 + rng.range(-0.35, 0.35);
+      const rimR = a.rx * rng.range(0.55, 0.88);
+      const ox = ax + Math.cos(ang) * rimR;
+      const oy = ay + a.ry * rng.range(-0.1, 0.45);
+      const oz = az + Math.sin(ang) * rimR;
+      appendNeedleSprig(
+        ox, oy, oz,
+        ang + rng.range(-0.25, 0.25),
+        rng.range(0.05, 0.46),
+        rng.range(0.28, 0.48),
+        rng.range(0.11, 0.18)
+      );
+    }
+  }
+
+  const canopyMesh = geom.buildMeshData({
+    positions,
+    normals,
+    uvs,
+    attributes: attrs,
+    indices,
+    computeDerivatives: false,
+  });
+
+  return {
+    trunkMesh: base.trunkMesh,
+    canopyMesh,
+    combinedBounds: base.combinedBounds,
+  };
+}
+
 // ============================================================================
 // 2. Architectural & Marine Procedural Geometry Builders
 // ============================================================================
@@ -720,38 +1034,46 @@ function buildEnvironmentForTime(timeOfDay, tideLevel) {
     return {
       ...ENVIRONMENT_PRESETS.coastal,
       preset: 'coastal',
-      sunElevation: 36,
-      sunAzimuth: 52,
-      sunColor: [1.0, 0.94, 0.82],
-      sunIntensity: 4.5,
-      ambientIntensity: 1.0,
+      sunElevation: 34,
+      sunAzimuth: 54,
+      sunColor: [1.0, 0.93, 0.80],
+      sunIntensity: 3.9,
+      ambientIntensity: 0.72,
+      skyZenith: [0.045, 0.17, 0.48],
+      skyHorizon: [0.46, 0.64, 0.80],
+      groundColor: [0.06, 0.10, 0.15],
       cloudCoverage: 0.36,
-      fogDensity: 0.0018,
+      fogDensity: 0.0044,
+      fogHeightFalloff: 0.052,
       waterLevel: tideLevel,
       windSpeed: 8.2,
-      exposure: 1.06,
-      bloomStrength: 0.22,
-      bloomThreshold: 1.15,
+      exposure: 0.96,
+      bloomStrength: 0.18,
+      bloomThreshold: 1.35,
+      vignette: 0.10,
     };
   }
   if (timeOfDay === 'dusk') {
     return {
       ...ENVIRONMENT_PRESETS.dusk,
       preset: 'dusk',
-      sunElevation: 5.5,
-      sunAzimuth: 242,
-      sunColor: [1.0, 0.44, 0.16],
-      sunIntensity: 3.1,
-      ambientIntensity: 0.68,
-      skyZenith: [0.038, 0.068, 0.21],
-      skyHorizon: [0.92, 0.40, 0.19],
-      cloudCoverage: 0.54,
-      fogDensity: 0.0032,
+      sunElevation: 4.5,
+      sunAzimuth: 246,
+      sunColor: [1.0, 0.38, 0.14],
+      sunIntensity: 2.65,
+      ambientIntensity: 0.46,
+      skyZenith: [0.022, 0.042, 0.15],
+      skyHorizon: [0.66, 0.26, 0.14],
+      groundColor: [0.035, 0.055, 0.10],
+      cloudCoverage: 0.50,
+      fogDensity: 0.0058,
+      fogHeightFalloff: 0.050,
       waterLevel: tideLevel,
       windSpeed: 10.4,
-      exposure: 1.14,
-      bloomStrength: 0.32,
-      bloomThreshold: 0.96,
+      exposure: 1.00,
+      bloomStrength: 0.28,
+      bloomThreshold: 1.15,
+      vignette: 0.16,
     };
   }
   if (timeOfDay === 'night') {
@@ -762,36 +1084,39 @@ function buildEnvironmentForTime(timeOfDay, tideLevel) {
       sunAzimuth: 205,
       sunColor: [0.46, 0.64, 0.96],
       sunIntensity: 0.72,
-      ambientIntensity: 0.36,
+      ambientIntensity: 0.32,
       cloudCoverage: 0.26,
-      fogDensity: 0.0026,
+      fogDensity: 0.0048,
+      fogHeightFalloff: 0.045,
       waterLevel: tideLevel,
       windSpeed: 7.4,
-      exposure: 1.28,
-      bloomStrength: 0.36,
-      bloomThreshold: 0.82,
+      exposure: 1.15,
+      bloomStrength: 0.34,
+      bloomThreshold: 0.92,
+      vignette: 0.18,
     };
   }
-  // Default hero look: 'golden-hour' (dramatic warm low sun backlighting lighthouse & turquoise shallows!)
+  // Default hero look: 'golden-hour' (warm low raking sun, rich twilight zenith, soft sunset horizon haze)
   return {
     ...ENVIRONMENT_PRESETS.coastal,
     preset: 'coastal',
-    sunElevation: 14.5,
-    sunAzimuth: 236,
-    sunColor: [1.0, 0.72, 0.38],
-    sunIntensity: 4.35,
-    ambientIntensity: 0.88,
-    skyZenith: [0.06, 0.17, 0.44],
-    skyHorizon: [0.92, 0.64, 0.42],
-    groundColor: [0.08, 0.12, 0.18],
-    cloudCoverage: 0.46,
-    fogDensity: 0.0024,
-    fogHeightFalloff: 0.036,
+    sunElevation: 10.5,
+    sunAzimuth: 244,
+    sunColor: [1.0, 0.58, 0.24],
+    sunIntensity: 3.65,
+    ambientIntensity: 0.56,
+    skyZenith: [0.028, 0.078, 0.27],
+    skyHorizon: [0.68, 0.37, 0.20],
+    groundColor: [0.045, 0.075, 0.12],
+    cloudCoverage: 0.44,
+    fogDensity: 0.0052,
+    fogHeightFalloff: 0.055,
     waterLevel: tideLevel,
     windSpeed: 8.8,
-    exposure: 1.10,
-    bloomStrength: 0.28,
-    bloomThreshold: 1.05,
+    exposure: 0.97,
+    bloomStrength: 0.22,
+    bloomThreshold: 1.32,
+    vignette: 0.14,
   };
 }
 
@@ -886,7 +1211,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     uvTile: 16,
   });
   const beachGeo = buildSandyBeachMesh(eroded.height);
-  const oceanGeo = geom.plane(180, 180, 96, 96);
+  const oceanGeo = buildHorizonOceanMesh(640, 78, 42, 22, 96);
   const lighthouse = buildLighthouseMeshes();
   const cottage = buildKeeperCottageMeshes();
   const lantern = buildPinnedLanternMeshes();
@@ -901,11 +1226,11 @@ export async function createBeaconCoveShowcase(opts = {}) {
     geom.transformMesh(geom.sphere(0.10, 14, 10), mat4.fromTRS([0, 1.48, 0], [0, 0, 0], [1, 1, 1])),
   ]);
 
-  // 3 sculpted 3D wind-swept coastal pine archetypes
+  // 3 sculpted 3D wind-swept coastal pine archetypes (volumetric needle cushions + bristling rim sprigs!)
   const pineArchetypes = [
-    geom.tree3D({ seed: 101, height: 7.4, trunkRadius: 0.24, spread: 2.8, windLean: [0.28, 0.12], style: 'coastal_pine' }),
-    geom.tree3D({ seed: 207, height: 8.8, trunkRadius: 0.28, spread: 3.1, windLean: [0.32, 0.15], style: 'coastal_pine' }),
-    geom.tree3D({ seed: 319, height: 6.2, trunkRadius: 0.20, spread: 2.3, windLean: [0.24, 0.10], style: 'coastal_pine' }),
+    buildCoastalPineArchetype({ seed: 101, height: 7.4, trunkRadius: 0.24, spread: 2.8, windLean: [0.28, 0.12] }),
+    buildCoastalPineArchetype({ seed: 207, height: 8.8, trunkRadius: 0.28, spread: 3.1, windLean: [0.32, 0.15] }),
+    buildCoastalPineArchetype({ seed: 319, height: 6.2, trunkRadius: 0.20, spread: 2.3, windLean: [0.24, 0.10] }),
   ];
 
   // Curved 3D swaying grass clump archetype
@@ -1189,27 +1514,27 @@ export async function createBeaconCoveShowcase(opts = {}) {
       id: 'terrain_basalt',
       texture: 'basalt',
       bakePreset: 'basalt',
-      albedo: [0.62, 0.65, 0.60],
+      albedo: [0.54, 0.57, 0.52],
       roughness: 0.84,
       metallic: 0.0,
-      edgeWear: 0.42,
-      cavityDarken: 0.62,
+      edgeWear: 0.40,
+      cavityDarken: 0.68,
       uvScale: 0.12,
       triplanar: true,
-      normalStrength: 1.25,
+      normalStrength: 1.28,
       shorelineWetness: 0.95,
-      mossTop: 0.58,
-      moss: 0.72,
+      mossTop: 0.62,
+      moss: 0.76,
     });
     const matSand = scene.addMaterial({
       id: 'cove_sand',
       texture: 'sand',
       bakePreset: 'sand',
-      albedo: [0.96, 0.92, 0.84],
-      roughness: 0.78,
+      albedo: [0.84, 0.76, 0.62],
+      roughness: 0.80,
       metallic: 0.0,
-      edgeWear: 0.15,
-      cavityDarken: 0.35,
+      edgeWear: 0.14,
+      cavityDarken: 0.40,
       uvScale: 0.22,
       triplanar: true,
       shorelineWetness: 0.96,
@@ -1227,34 +1552,34 @@ export async function createBeaconCoveShowcase(opts = {}) {
       id: 'bridge_timber',
       texture: 'timber',
       bakePreset: 'timber',
-      albedo: [0.92, 0.86, 0.78],
-      roughness: 0.76,
+      albedo: [0.76, 0.68, 0.58],
+      roughness: 0.78,
       metallic: 0.0,
-      edgeWear: 0.38,
-      cavityDarken: 0.48,
+      edgeWear: 0.36,
+      cavityDarken: 0.54,
       uvScale: 0.9,
-      normalStrength: 1.05,
+      normalStrength: 1.08,
       shorelineWetness: 0.65,
     });
     const matRope = scene.addMaterial({
       id: 'bridge_rope',
       texture: 'timber',
-      albedo: [0.68, 0.58, 0.44],
+      albedo: [0.62, 0.52, 0.38],
       roughness: 0.88,
       metallic: 0.0,
-      edgeWear: 0.25,
-      cavityDarken: 0.45,
+      edgeWear: 0.24,
+      cavityDarken: 0.48,
       uvScale: 3.0,
     });
     const matMasonry = scene.addMaterial({
       id: 'lighthouse_masonry',
       texture: 'masonry',
       bakePreset: 'masonry',
-      albedo: [0.98, 0.96, 0.92],
-      roughness: 0.78,
+      albedo: [0.88, 0.85, 0.80],
+      roughness: 0.80,
       metallic: 0.0,
-      edgeWear: 0.38,
-      cavityDarken: 0.52,
+      edgeWear: 0.34,
+      cavityDarken: 0.56,
       uvScale: 0.34,
       triplanar: true,
       shorelineWetness: 0.55,
@@ -1365,30 +1690,33 @@ export async function createBeaconCoveShowcase(opts = {}) {
       id: 'coastal_pine_needles',
       texture: 'foliage',
       bakePreset: 'foliage',
-      albedo: [0.90, 0.98, 0.82],
-      roughness: 0.68,
+      albedo: [0.46, 0.62, 0.38],
+      roughness: 0.78,
       metallic: 0.0,
       doubleSided: true,
-      sss: 0.48,
-      wind: 0.18,
-      windFreq: 1.35,
-      edgeWear: 0.22,
-      cavityDarken: 0.72,
-      uvScale: 1.5,
+      sss: 0.54,
+      wind: 0.14,
+      windFreq: 1.30,
+      edgeWear: 0.26,
+      edgeWearColor: [0.54, 0.58, 0.26],
+      cavityDarken: 0.78,
+      uvScale: 2.4,
+      triplanar: 0.75,
+      normalStrength: 1.35,
     });
     const matGrass = scene.addMaterial({
       id: 'coastal_grass',
       texture: 'foliage',
       bakePreset: 'foliage',
-      albedo: [0.58, 0.78, 0.38],
-      roughness: 0.64,
+      albedo: [0.44, 0.60, 0.29],
+      roughness: 0.68,
       metallic: 0.0,
       doubleSided: true,
-      sss: 0.62,
-      wind: 0.26,
+      sss: 0.58,
+      wind: 0.24,
       windFreq: 1.55,
       edgeWear: 0.22,
-      cavityDarken: 0.72,
+      cavityDarken: 0.76,
       uvScale: 1.0,
     });
     const matBoulder = scene.addMaterial({
@@ -1557,7 +1885,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     target: [5.2, 10.6, -3.2],
     fovDeg: 46,
     near: 0.15,
-    far: 600,
+    far: 1200,
   };
 
   async function applyBridgePatch(viewer = null) {

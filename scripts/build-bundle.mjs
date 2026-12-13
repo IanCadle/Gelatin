@@ -46,6 +46,30 @@ for (const b of bundles) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${b.name.padEnd(56)} raw=${rawKB.padStart(7)} KB  brotli=${brKB.padStart(6)} KB  (limit ${b.budgetKB} KB)`);
 }
 
+console.log('\n=== Optional Tree-Shakeable Feature Subpaths (0 KB unless imported) ===');
+const optionalSubs = [
+  { name: '@gelatin/engine/gltf (GLB 2.0 import + export)', entry: 'src/gltf/index.mjs', out: 'dist/bundles/gltf.min.mjs', budgetKB: 20 },
+  { name: '@gelatin/engine/anim (skeleton, blend trees, 2-bone IK)', entry: 'src/anim/index.mjs', out: 'dist/bundles/anim.min.mjs', budgetKB: 12 },
+  { name: '@gelatin/engine/fx (GPU particles, WebXR, spatial audio)', entry: 'src/fx/index.mjs', out: 'dist/bundles/fx.min.mjs', budgetKB: 12 },
+];
+for (const b of optionalSubs) {
+  await build({
+    entryPoints: [b.entry],
+    bundle: true,
+    minify: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    outfile: b.out,
+    external: ['node:*'],
+  });
+  const raw = readFileSync(b.out);
+  const br = measureBrotli(raw);
+  const ok = br / 1024 <= b.budgetKB;
+  if (!ok) failed = true;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${b.name.padEnd(56)} raw=${(raw.length / 1024).toFixed(2).padStart(7)} KB  brotli=${(br / 1024).toFixed(2).padStart(6)} KB  (limit ${b.budgetKB} KB)`);
+}
+
 console.log('\n=== Optional Lazy WASM Kernels ===');
 let totalWasmBr = 0;
 for (const k of ['terrain', 'solid', 'spatial']) {

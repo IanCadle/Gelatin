@@ -37,6 +37,10 @@ export {
   terrainMesh,
 } from './foliage.mjs';
 
+export {
+  text3D,
+} from './text3d.mjs';
+
 import {
   computeNormals,
   computeSurfaceDerivatives,
@@ -49,6 +53,7 @@ import { raw, bevelBox, sphere, cylinder, torus, plane } from './primitives.mjs'
 import { lathe, extrude2D, triangulatePolygon2D, loftSpline, tubeSpline, involuteGear } from './parametric.mjs';
 import { sdfMesh } from './sdf-mesh.mjs';
 import { tree3D, grassClump, terrainMesh } from './foliage.mjs';
+import { text3D } from './text3d.mjs';
 
 export const geom = {
   // Derivatives & utilities
@@ -78,4 +83,6 @@ export const geom = {
   tree3D,
   grassClump,
   terrainMesh,
+  // 3D geometric typography
+  text3D,
 };

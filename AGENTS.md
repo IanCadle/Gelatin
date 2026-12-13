@@ -12,16 +12,21 @@ Read [`llms.txt`](./llms.txt) first for the master compositional spec, decision 
 - `node gelatin.mjs mcp` — offline stdio MCP (`capabilities`, `lint`, `plan_patch`, `apply_patch`, `render_still`, `port_analyze`)
 
 ## Verification
-- `npm test` | `npm run check` | `node --check <file.mjs>`
+- `npm test` (passes without Rust using pure-JS fallback, or full WASM parity when kernels are built)
+- `npm run check` (builds Rust WASM + `npm test` + 3-tier Brotli size gates)
+- `npm run verify:gpu` (live hardware WebGPU + WebGL 2 pixel assertions for `defineMaterial`, GLB skinning, `text3D`, and uncapped GPU FPS)
 
 ## Modules
-- `src/core/` — math, PRNG, `SourceTag`, `gelatin.scene.v2` SoA packer
+- `src/core/` — math, PRNG, `SourceTag`, `gelatin.scene.v2` SoA packer, fast `packCompactScatter` / `packCompactScatterFlat`
 - `src/field/` — unified WGSL / GLSL 300 es / CPU JS `defineMaterial` compiler
-- `src/geom/` — parametric, `involuteGear`, `sdfMesh`, `tree3D`, `terrainMesh`, `raw`
+- `src/geom/` — parametric, `involuteGear`, `sdfMesh`, `tree3D`, `terrainMesh`, `text3D`, `raw`
 - `src/constraints/` — 12 spatial/kinematic constraints, 15-axis OBB SAT, A* reachability
 - `src/ir/` — 4-layer `gelatin.ir.v1`, atomic `planPatch`/`applyPatch`/`undoPatch`, save anchors
-- `src/gpu/` — baseline WebGPU cinema graph, `Texture2DArray` baker, custom WGSL passes
-- `src/viewer/` — `mountViewer`, `<gelatin-viewer>`, WebGL 2, zero-GPU software rasterizer
+- `src/gpu/` — baseline WebGPU cinema graph (4× MSAA, 2-cascade CSM, GTAO+SSGI bounce light, 3-level Dual-Kawase bloom, GPU skinning/morphs, live field shaders, custom WGSL passes)
+- `src/viewer/` — `mountViewer`, `<gelatin-viewer>`, WebGL 2 (with live `defineMaterial`), zero-GPU software rasterizer
+- `src/gltf/` — zero-dep glTF 2.0 / GLB binary importer & exporter
+- `src/anim/` — zero-GC skeletal animation, blend trees, 2-bone IK, CPU skinning
+- `src/fx/` — GPU compute particle presets, thin WebXR bridge, 3D HRTF spatial audio
 - `src/wasm/` — lazy loader & JS fallback for `dist/kernels/*.wasm`
 - `src/agent/` — scene linter, Three.js analyzer, offline stdio MCP server
 

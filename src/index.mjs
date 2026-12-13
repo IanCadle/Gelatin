@@ -14,7 +14,7 @@ export { geom } from './geom/index.mjs';
 export {
   bevelBox, sphere, cylinder, torus, plane, raw,
   lathe, extrude2D, loftSpline, tubeSpline, involuteGear,
-  sdfMesh, tree3D, grassClump, terrainMesh,
+  sdfMesh, tree3D, grassClump, terrainMesh, text3D,
   computeNormals, computeSurfaceDerivatives, mergeMeshes, transformMesh,
 } from './geom/index.mjs';
 export {

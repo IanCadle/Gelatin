@@ -39,7 +39,7 @@ export {
 const QUALITY_PROFILES = {
   low: { maxDpr: 1.0, shadowSize: 512, softwareMaxDim: 320 },
   medium: { maxDpr: 1.5, shadowSize: 1024, softwareMaxDim: 480 },
-  high: { maxDpr: 2.0, shadowSize: 1024, softwareMaxDim: 640 },
+  high: { maxDpr: 2.0, shadowSize: 1536, softwareMaxDim: 640 },
   cinema: { maxDpr: 2.0, shadowSize: 2048, softwareMaxDim: 640 },
 };
 
@@ -384,6 +384,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     environment: opts.environment,
     antialias: opts.antialias,
     powerPreference: opts.powerPreference,
+    extraFieldMaterials: opts.extraFieldMaterials,
+    msaa: opts.msaa,
+    ssao: opts.ssao,
+    ssgi: opts.ssgi,
   };
 
   let renderer = null;
@@ -516,6 +520,44 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         : false;
     },
 
+    updateSkinMatrices(skinIndex, jointMatricesFloat32) {
+      if (disposed) return false;
+      needsRender = true;
+      return typeof renderer.updateSkinMatrices === 'function'
+        ? renderer.updateSkinMatrices(skinIndex, jointMatricesFloat32)
+        : false;
+    },
+
+    updateMorphWeights(objectIndex, weights) {
+      if (disposed) return false;
+      needsRender = true;
+      return typeof renderer.updateMorphWeights === 'function'
+        ? renderer.updateMorphWeights(objectIndex, weights)
+        : false;
+    },
+
+    async runGpuBenchmark(frames = 120) {
+      if (disposed) return { frames: 0, wallMsPerFrame: 0, uncappedFps: 0 };
+      const camState = camera.getCameraState(getAspect());
+      if (typeof renderer.runGpuBenchmark === 'function') {
+        return renderer.runGpuBenchmark(frames, camState);
+      }
+      const count = Math.max(1, Number(frames) | 0);
+      const t0 = performance.now();
+      for (let i = 0; i < count; i++) {
+        renderer.render?.(camState, elapsedSec + i * (1 / 60));
+      }
+      renderer.gl?.finish?.();
+      const totalMs = Math.max(0.001, performance.now() - t0);
+      const wallMsPerFrame = totalMs / count;
+      return {
+        frames: count,
+        totalMs: Number(totalMs.toFixed(2)),
+        wallMsPerFrame: Number(wallMsPerFrame.toFixed(3)),
+        uncappedFps: Number((1000 / wallMsPerFrame).toFixed(1)),
+      };
+    },
+
     setEnvironment(envPatch) {
       if (disposed) return;
       needsRender = true;
@@ -597,20 +639,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     async capturePNG(captureOpts = {}) {
       if (disposed) return new Uint8Array(0);
       const camState = camera.getCameraState(getAspect());
-      // Render a fresh frame first so buffer is up to date
-      if (activeBackend === 'software' || captureOpts.useSoftware) {
-        const res = renderSoftware(currentScene, camState, {
-          width: captureOpts.width ?? size.backingW,
-          height: captureOpts.height ?? size.backingH,
-          aov: captureOpts.aov ?? currentAov,
-          time: elapsedSec,
-        });
-        return encodePNG(res.rgba, res.width, res.height);
+      if (activeBackend !== 'software' && !captureOpts.useSoftware) {
+        renderer.render?.(camState, elapsedSec);
+        const fromCanvas = await canvasToPngBytes(canvas);
+        if (fromCanvas) return fromCanvas;
       }
-      renderer.render?.(camState, elapsedSec);
-      const fromCanvas = await canvasToPngBytes(canvas);
-      if (fromCanvas) return fromCanvas;
-      // Fallback to software PNG capture if canvas readback is unavailable
       const res = renderSoftware(currentScene, camState, {
         width: captureOpts.width ?? size.backingW,
         height: captureOpts.height ?? size.backingH,
@@ -831,60 +864,14 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
         this._mountToken = 0;
 
         const shadow = this.attachShadow({ mode: 'open' });
-        shadow.innerHTML = `
-          <style>
-            :host {
-              display: block;
-              position: relative;
-              width: 100%;
-              height: 100%;
-              min-height: 200px;
-              overflow: hidden;
-              contain: layout style size;
-              background: #0d1016;
-            }
-            .stage {
-              width: 100%;
-              height: 100%;
-              position: relative;
-              outline: none;
-            }
-            :host(:focus-within) .stage {
-              outline: 2px solid #58a6ff;
-              outline-offset: -2px;
-            }
-            .sr-only {
-              position: absolute;
-              width: 1px;
-              height: 1px;
-              padding: 0;
-              margin: -1px;
-              overflow: hidden;
-              clip: rect(0, 0, 0, 0);
-              white-space: nowrap;
-              border: 0;
-            }
-          </style>
-          <div
-            class="stage"
-            part="stage"
-            role="application"
-            aria-roledescription="3D viewport"
-            aria-label="Gelatin 4 interactive 3D viewer"
-          ></div>
-          <div class="sr-only" aria-live="polite"></div>
-        `;
+        shadow.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin 4 interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
         this._stage = shadow.querySelector('.stage');
         this._liveRegion = shadow.querySelector('.sr-only');
       }
 
-      get viewer() {
-        return this._viewer;
-      }
-
-      _announce(text) {
-        if (this._liveRegion) this._liveRegion.textContent = text;
-      }
+      get viewer() { return this._viewer; }
+      _announce(text) { if (this._liveRegion) this._liveRegion.textContent = text; }
+      _emit(name, detail) { this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true })); }
 
       _parseReducedMotion() {
         if (!this.hasAttribute('reduced-motion')) return undefined;
@@ -920,11 +907,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
             sceneInput = await loadSceneFromSrc(src);
           } catch (err) {
             if (token !== this._mountToken) return;
-            this.dispatchEvent(new CustomEvent('gelatin-error', {
-              detail: { error: err, phase: 'load', src },
-              bubbles: true,
-              composed: true,
-            }));
+            this._emit('gelatin-error', { error: err, phase: 'load', src });
             return;
           }
         }
@@ -940,19 +923,11 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
             ariaLabel: this.getAttribute('aria-label') || 'Gelatin 4 interactive 3D scene',
             onPick: (pickInfo) => {
               if (pickInfo) this._announce(`Selected ${pickInfo.name || pickInfo.id}`);
-              this.dispatchEvent(new CustomEvent('gelatin-pick', {
-                detail: pickInfo,
-                bubbles: true,
-                composed: true,
-              }));
+              this._emit('gelatin-pick', pickInfo);
             },
             onAovChange: (mode) => {
               this._announce(`View mode: ${mode}`);
-              this.dispatchEvent(new CustomEvent('gelatin-aov-change', {
-                detail: { aov: mode },
-                bubbles: true,
-                composed: true,
-              }));
+              this._emit('gelatin-aov-change', { aov: mode });
             },
           });
 
@@ -961,18 +936,10 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
             return;
           }
           this._viewer = handle;
-          this.dispatchEvent(new CustomEvent('gelatin-ready', {
-            detail: { backend: handle.backend, capabilities: handle.capabilities() },
-            bubbles: true,
-            composed: true,
-          }));
+          this._emit('gelatin-ready', { backend: handle.backend, capabilities: handle.capabilities() });
         } catch (err) {
           if (token !== this._mountToken) return;
-          this.dispatchEvent(new CustomEvent('gelatin-error', {
-            detail: { error: err, phase: 'mount' },
-            bubbles: true,
-            composed: true,
-          }));
+          this._emit('gelatin-error', { error: err, phase: 'mount' });
         }
       }
 
@@ -993,11 +960,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
                 await this._viewer.setScene(scene);
               }
             } catch (err) {
-              this.dispatchEvent(new CustomEvent('gelatin-error', {
-                detail: { error: err, phase: 'load', src: newVal },
-                bubbles: true,
-                composed: true,
-              }));
+              this._emit('gelatin-error', { error: err, phase: 'load', src: newVal });
             }
           }
         } else if (name === 'quality' || name === 'reduced-motion' || name === 'backend') {

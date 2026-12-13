@@ -44,87 +44,82 @@ const LAYER_CODES = {
 
 const GLSL_TONEMAP_AND_SKY = /* glsl */ `
 vec3 agxToneMap(vec3 col) {
-  // Troy Sobotka / Khronos AgX approximation
-  const mat3 agxMat = mat3(
-    0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-    0.0784335999999992, 0.878468636469772, 0.0784336,
-    0.0792237451477643, 0.0791661274605434, 0.879142973793104
-  );
-  const mat3 agxOut = mat3(
-    1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-    -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-    -0.0990297440797205, -0.0989611768448433, 1.15107367264116
-  );
-  vec3 v = max(agxMat * max(col, vec3(0.0)), vec3(1e-6));
-  v = clamp((log2(v) + 12.47393) / (4.026069 + 12.47393), 0.0, 1.0);
-  vec3 v2 = v * v;
-  vec3 v4 = v2 * v2;
-  vec3 poly = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
-  vec3 outCol = agxOut * poly;
-  return clamp(outCol, 0.0, 1.0);
+const mat3 agxMat = mat3(
+0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+0.0784335999999992, 0.878468636469772, 0.0784336,
+0.0792237451477643, 0.0791661274605434, 0.879142973793104
+);
+const mat3 agxOut = mat3(
+1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+-0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+-0.0990297440797205, -0.0989611768448433, 1.15107367264116
+);
+vec3 v = max(agxMat * max(col, vec3(0.0)), vec3(1e-6));
+v = clamp((log2(v) + 12.47393) / (4.026069 + 12.47393), 0.0, 1.0);
+vec3 v2 = v * v;
+vec3 v4 = v2 * v2;
+vec3 poly = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+vec3 outCol = agxOut * poly;
+return clamp(outCol, 0.0, 1.0);
 }
-
 vec3 linearToSRGB(vec3 c) {
-  c = clamp(c, 0.0, 1.0);
-  vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-  return mix(lo, hi, step(vec3(0.0031308), c));
+c = clamp(c, 0.0, 1.0);
+vec3 lo = c * 12.92;
+vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+return mix(lo, hi, step(vec3(0.0031308), c));
 }
-
 vec3 evalSky(
-  vec3 dir,
-  vec3 sunDir,
-  vec3 sunColor,
-  float sunIntensity,
-  vec3 skyZenith,
-  vec3 skyHorizon,
-  vec3 groundColor,
-  float cyclorama
+vec3 dir,
+vec3 sunDir,
+vec3 sunColor,
+float sunIntensity,
+vec3 skyZenith,
+vec3 skyHorizon,
+vec3 groundColor,
+float cyclorama
 ) {
-  vec3 d = normalize(dir);
-  if (cyclorama > 0.5) {
-    float g = smoothstep(-0.38, 0.72, d.y);
-    vec3 col = mix(groundColor, skyHorizon, g);
-    col = mix(col, skyZenith, smoothstep(0.15, 0.95, d.y) * 0.65);
-    // Subtle overhead studio softbox sheen
-    float softbox = smoothstep(0.75, 0.96, d.y) * 0.25;
-    float keyBox = smoothstep(0.82, 0.97, dot(d, normalize(sunDir))) * 0.35;
-    return col + vec3(softbox + keyBox);
-  }
-  if (d.y >= 0.0) {
-    float h = pow(1.0 - clamp(d.y, 0.0, 1.0), 3.2);
-    vec3 col = mix(skyZenith, skyHorizon, h);
-    float sDot = max(0.0, dot(d, normalize(sunDir)));
-    float halo = pow(sDot, 10.0) * 0.42 + pow(sDot, 84.0) * 0.95;
-    float disc = smoothstep(0.9988, 0.9997, sDot) * 5.0;
-    col += sunColor * (halo + disc) * (sunIntensity * 0.32);
-    return col;
-  } else {
-    float g = pow(clamp(-d.y, 0.0, 1.0), 0.55);
-    return mix(skyHorizon, groundColor, g);
-  }
+vec3 d = normalize(dir);
+if (cyclorama > 0.5) {
+float g = smoothstep(-0.38, 0.72, d.y);
+vec3 col = mix(groundColor, skyHorizon, g);
+col = mix(col, skyZenith, smoothstep(0.15, 0.95, d.y) * 0.65);
+float softbox = smoothstep(0.75, 0.96, d.y) * 0.25;
+float keyBox = smoothstep(0.82, 0.97, dot(d, normalize(sunDir))) * 0.35;
+return col + vec3(softbox + keyBox);
+}
+if (d.y >= 0.0) {
+float h = pow(1.0 - clamp(d.y, 0.0, 1.0), 3.2);
+vec3 col = mix(skyZenith, skyHorizon, h);
+float sDot = max(0.0, dot(d, normalize(sunDir)));
+float halo = pow(sDot, 10.0) * 0.42 + pow(sDot, 84.0) * 0.95;
+float disc = smoothstep(0.9988, 0.9997, sDot) * 5.0;
+col += sunColor * (halo + disc) * (sunIntensity * 0.32);
+return col;
+} else {
+float g = pow(clamp(-d.y, 0.0, 1.0), 0.55);
+return mix(skyHorizon, groundColor, g);
+}
 }
 `;
 
 const SKY_VS = `#version 300 es
 precision highp float;
 out vec2 v_ndc;
-void main() {
-  // Fullscreen triangle from gl_VertexID (0, 1, 2)
-  vec2 pos = vec2(
-    (gl_VertexID == 1) ? 3.0 : -1.0,
-    (gl_VertexID == 2) ? 3.0 : -1.0
-  );
-  v_ndc = pos;
-  gl_Position = vec4(pos, 0.99999, 1.0);
+void main(){
+vec2 pos=vec2(
+(gl_VertexID==1)?3.0:-1.0,
+(gl_VertexID==2)?3.0:-1.0
+);
+v_ndc=pos;
+gl_Position=vec4(pos,0.99999,1.0);
 }
 `;
 
 const SKY_FS = `#version 300 es
 precision highp float;
+precision highp int;
 in vec2 v_ndc;
 out vec4 fragColor;
-
 uniform mat4 u_invViewProj;
 uniform vec3 u_eye;
 uniform vec3 u_sunDir;
@@ -137,141 +132,132 @@ uniform float u_cyclorama;
 uniform float u_exposure;
 uniform int u_aovMode;
 ` + GLSL_TONEMAP_AND_SKY + `
-void main() {
-  if (u_aovMode != 0) {
-    fragColor = vec4(0.055, 0.062, 0.085, 1.0);
-    return;
-  }
-  vec4 farP = u_invViewProj * vec4(v_ndc, 1.0, 1.0);
-  vec3 worldFar = farP.xyz / max(abs(farP.w), 1e-6) * sign(farP.w);
-  vec3 rayDir = normalize(worldFar - u_eye);
-  vec3 sky = evalSky(
-    rayDir, u_sunDir, u_sunColor, u_sunIntensity,
-    u_skyZenith, u_skyHorizon, u_groundColor, u_cyclorama
-  );
-  vec3 mapped = agxToneMap(sky * u_exposure);
-  fragColor = vec4(mapped, 1.0);
+void main(){
+if(u_aovMode!=0){
+fragColor=vec4(0.055,0.062,0.085,1.0);
+return;
+}
+vec4 farP=u_invViewProj*vec4(v_ndc,1.0,1.0);
+vec3 worldFar=farP.xyz/max(abs(farP.w),1e-6)*sign(farP.w);
+vec3 rayDir=normalize(worldFar-u_eye);
+vec3 sky=evalSky(
+rayDir,u_sunDir,u_sunColor,u_sunIntensity,
+u_skyZenith,u_skyHorizon,u_groundColor,u_cyclorama
+);
+vec3 mapped=agxToneMap(sky*u_exposure);
+fragColor=vec4(mapped,1.0);
 }
 `;
+
+const GLSL_INST_IN = `layout(location=4) in vec4 a_instRow0;
+layout(location=5) in vec4 a_instRow1;
+layout(location=6) in vec4 a_instRow2;
+layout(location=7) in vec4 a_instMeta;\n`;
+
+const GLSL_WIND_UNIFORMS = `uniform mat4 u_model;
+uniform float u_time;
+uniform float u_windStrength;
+uniform vec3 u_windDir;`;
+
+const GLSL_WIND_APPLY = `if(a_attr.z>0.001&&u_windStrength>0.001){
+float ph=u_time*2.2+seed*1.73+worldPos.x*0.65+worldPos.z*0.45;
+float disp=(sin(ph)*0.7+sin(ph*2.13+0.9)*0.3)*a_attr.z*u_windStrength*bend*0.28;
+worldPos.xz+=u_windDir.xz*disp;`;
 
 function buildMainVS(instanced) {
   return `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 1) in vec3 a_normal;
-layout(location = 2) in vec2 a_uv;
-layout(location = 3) in vec4 a_attr; // curvature, cavityAO, wind, thickness
-${instanced ? `
-layout(location = 4) in vec4 a_instRow0;
-layout(location = 5) in vec4 a_instRow1;
-layout(location = 6) in vec4 a_instRow2;
-layout(location = 7) in vec4 a_instMeta; // seed, bend, pickId, tintVar
-` : ''}
-
-uniform mat4 u_viewProj;
-uniform mat4 u_model;
+precision highp int;
+layout(location=0)in vec3 a_pos;
+layout(location=1)in vec3 a_normal;
+layout(location=2)in vec2 a_uv;
+layout(location=3)in vec4 a_attr;
+${instanced ? GLSL_INST_IN : ''}uniform mat4 u_viewProj;
+${GLSL_WIND_UNIFORMS}
 uniform mat3 u_normalMat;
-uniform float u_time;
 uniform int u_layer;
-uniform float u_windStrength;
-uniform vec3 u_windDir;
 uniform float u_pickId;
-
-out vec3 v_worldPos;
-out vec3 v_worldNormal;
+out vec3 v_worldPos,v_worldNormal;
 out vec2 v_uv;
 out vec4 v_attr;
-out float v_linearDepth;
-out float v_pickId;
-out float v_tintVar;
-
-void applyGerstner(inout vec3 p, inout vec3 n, float t) {
-  vec2 xz = p.xz;
-  vec3 disp = vec3(0.0);
-  vec3 tang = vec3(1.0, 0.0, 0.0);
-  vec3 bino = vec3(0.0, 0.0, 1.0);
-
-  vec4 waves[4];
-  waves[0] = vec4(0.86, 0.50, 0.065, 1.55);
-  waves[1] = vec4(-0.42, 0.90, 0.045, 2.35);
-  waves[2] = vec4(0.32, -0.94, 0.030, 3.60);
-  waves[3] = vec4(-0.92, -0.38, 0.018, 5.40);
-
-  for (int i = 0; i < 4; i++) {
-    vec2 dir = normalize(waves[i].xy);
-    float steep = waves[i].z;
-    float k = waves[i].w;
-    float c = sqrt(9.8 / k);
-    float f = k * (dot(dir, xz) - c * t * 0.55);
-    float a = steep / k;
-    float sf = sin(f);
-    float cf = cos(f);
-
-    disp.x += dir.x * (a * cf);
-    disp.y += a * sf;
-    disp.z += dir.y * (a * cf);
-
-    tang += vec3(-dir.x * dir.x * steep * sf, dir.x * steep * cf, -dir.x * dir.y * steep * sf);
-    bino += vec3(-dir.x * dir.y * steep * sf, dir.y * steep * cf, -dir.y * dir.y * steep * sf);
-  }
-  p += disp;
-  n = normalize(cross(bino, tang));
+out float v_linearDepth,v_pickId,v_tintVar;
+void applyGerstner(inout vec3 p,inout vec3 n,float t){
+vec2 xz=p.xz;vec3 disp=vec3(0.0),tang=vec3(1.0,0.0,0.0),bino=vec3(0.0,0.0,1.0);
+vec4 w[4];w[0]=vec4(0.86,0.50,0.065,1.55);w[1]=vec4(-0.42,0.90,0.045,2.35);w[2]=vec4(0.32,-0.94,0.030,3.60);w[3]=vec4(-0.92,-0.38,0.018,5.40);
+for(int i=0;i<4;i++){
+vec2 dir=normalize(w[i].xy);float st=w[i].z,k=w[i].w,f=k*(dot(dir,xz)-sqrt(9.8/k)*t*0.55),a=st/k,sf=sin(f),cf=cos(f);
+disp+=vec3(dir.x*a*cf,a*sf,dir.y*a*cf);
+tang+=vec3(-dir.x*dir.x*st*sf,dir.x*st*cf,-dir.x*dir.y*st*sf);
+bino+=vec3(-dir.x*dir.y*st*sf,dir.y*st*cf,-dir.y*dir.y*st*sf);
+}
+p+=disp;n=normalize(cross(bino,tang));
+}
+void main(){
+vec3 worldPos,worldNormal;float seed=0.0,bend=1.0;
+${instanced ? `vec4 lp=vec4(a_pos,1.0);worldPos=vec3(dot(a_instRow0,lp),dot(a_instRow1,lp),dot(a_instRow2,lp));
+mat3 m3=mat3(a_instRow0.x,a_instRow1.x,a_instRow2.x,a_instRow0.y,a_instRow1.y,a_instRow2.y,a_instRow0.z,a_instRow1.z,a_instRow2.z);
+worldNormal=normalize((abs(determinant(m3))>1e-8?transpose(inverse(m3)):mat3(1.0))*a_normal);
+seed=a_instMeta.x;bend=a_instMeta.y;v_pickId=a_instMeta.z>0.5?a_instMeta.z:u_pickId;v_tintVar=a_instMeta.w;` : `worldPos=(u_model*vec4(a_pos,1.0)).xyz;worldNormal=normalize(u_normalMat*a_normal);v_pickId=u_pickId;v_tintVar=0.0;`}
+if(u_layer==2){applyGerstner(worldPos,worldNormal,u_time);}else ${GLSL_WIND_APPLY}worldPos.y-=abs(disp)*0.14;}
+vec4 clip=u_viewProj*vec4(worldPos,1.0);
+v_worldPos=worldPos;v_worldNormal=worldNormal;v_uv=a_uv;v_attr=a_attr;v_linearDepth=max(clip.w,0.0001);gl_Position=clip;
+}`;
 }
 
-void main() {
-  vec3 localPos = a_pos;
-  vec3 localNormal = a_normal;
-  vec3 worldPos;
-  vec3 worldNormal;
-  float seed = 0.0;
-  float bend = 1.0;
-
-  ${instanced ? `
-  vec4 lp = vec4(localPos, 1.0);
-  worldPos = vec3(dot(a_instRow0, lp), dot(a_instRow1, lp), dot(a_instRow2, lp));
-  mat3 m3 = mat3(
-    a_instRow0.x, a_instRow1.x, a_instRow2.x,
-    a_instRow0.y, a_instRow1.y, a_instRow2.y,
-    a_instRow0.z, a_instRow1.z, a_instRow2.z
-  );
-  float det3 = determinant(m3);
-  mat3 nMat = (abs(det3) > 1e-8) ? transpose(inverse(m3)) : mat3(1.0);
-  worldNormal = normalize(nMat * localNormal);
-  seed = a_instMeta.x;
-  bend = a_instMeta.y;
-  v_pickId = a_instMeta.z > 0.5 ? a_instMeta.z : u_pickId;
-  v_tintVar = a_instMeta.w;
-  ` : `
-  worldPos = (u_model * vec4(localPos, 1.0)).xyz;
-  worldNormal = normalize(u_normalMat * localNormal);
-  v_pickId = u_pickId;
-  v_tintVar = 0.0;
-  `}
-
-  if (u_layer == 2) {
-    applyGerstner(worldPos, worldNormal, u_time);
-  } else if (a_attr.z > 0.001 && u_windStrength > 0.001) {
-    float phase = u_time * 2.2 + seed * 1.73 + worldPos.x * 0.65 + worldPos.z * 0.45;
-    float gust = sin(phase) * 0.7 + sin(phase * 2.13 + 0.9) * 0.3;
-    float disp = gust * a_attr.z * u_windStrength * bend * 0.28;
-    worldPos.xz += u_windDir.xz * disp;
-    worldPos.y -= abs(disp) * 0.14;
-  }
-
-  vec4 clip = u_viewProj * vec4(worldPos, 1.0);
-  v_worldPos = worldPos;
-  v_worldNormal = worldNormal;
-  v_uv = a_uv;
-  v_attr = a_attr;
-  v_linearDepth = max(clip.w, 0.0001);
-  gl_Position = clip;
-}
+function buildMainFS(fieldGlsl = null) {
+  const cleanField = fieldGlsl
+    ? String(fieldGlsl).replace(/^\s*#version[^\n]*\n?/gm, '').replace(/^\s*precision\s+[^;]+;\s*\n?/gm, '')
+    : '';
+  const hasField = Boolean(cleanField && /\bg4_eval_material\b/.test(cleanField));
+  let fieldEvalBlock = `
+vec3 albedo = u_albedo * (1.0 + v_tintVar * vec3(0.12, 0.16, 0.06));
+float edgeWear = clamp(curvature * 1.35, 0.0, 1.0) * u_curvatureWear;
+vec3 baseColor = mix(albedo, u_edgeColor, edgeWear);
+float rough = clamp(u_roughness - edgeWear * 0.12, 0.04, 1.0);
+float metal = clamp(u_metallic, 0.0, 1.0);
+float matClearcoat = u_clearcoat;
+vec3 matEmissive = u_emissive;
+float cavityAO = 1.0 - (1.0 - cavityRaw) * u_cavityDarkening * u_aoStrength;
 `;
-}
+  if (hasField) {
+    const hasCam = /\bcameraPos\s*;/.test(cleanField);
+    const hasUni = /\bstruct\s+G4FieldUniforms\b/.test(cleanField);
+    const hasAo = /\bao\s*;/.test(cleanField);
+    const hasNrmOff = /\bnormalOffset\s*;/.test(cleanField);
+    const hasHeight = /\bheight\s*;/.test(cleanField);
+    const hasEm = /\bemissive\s*;/.test(cleanField);
+    const hasCoat = /\bclearcoat\s*;/.test(cleanField);
+    fieldEvalBlock = `
+G4FieldInput fgIn;
+fgIn.pos = v_worldPos;
+fgIn.normal = N;
+fgIn.uv = v_uv;
+fgIn.time = u_time;
+fgIn.curvature = curvature;
+fgIn.cavity = cavityRaw;
+fgIn.thickness = thickness;${hasCam ? 'fgIn.viewDir = normalize(u_eye - v_worldPos); fgIn.cameraPos = u_eye;' : ''}
+${hasUni ? 'G4FieldUniforms g4u; G4MaterialOut fgOut = g4_eval_material(fgIn, g4u);' : 'G4MaterialOut fgOut = g4_eval_material(fgIn);'}
+${hasHeight ? `
+  vec3 dpx = dFdx(v_worldPos); vec3 dpy = dFdy(v_worldPos);
+  float dhx = dFdx(fgOut.height); float dhy = dFdy(fgOut.height);
+  vec3 r1h = cross(dpy, N); vec3 r2h = cross(N, dpx);
+  float detH = dot(dpx, r1h);
+  if (abs(detH) > 1e-10) { N = normalize(N - ((dhx * r1h + dhy * r2h) / detH) * 0.35); }
+  ` : ''}
+${hasNrmOff ? 'N = normalize(N + fgOut.normalOffset);' : ''}
+vec3 baseColor = max(fgOut.color, vec3(0.0));
+float edgeWear = 0.0;
+float rough = clamp(fgOut.roughness, 0.04, 1.0);
+float metal = clamp(fgOut.metallic, 0.0, 1.0);
+float matClearcoat =${hasCoat ? 'max(u_clearcoat, clamp(fgOut.clearcoat, 0.0, 1.0))' : 'u_clearcoat'};
+vec3 matEmissive =${hasEm ? 'max(fgOut.emissive, vec3(0.0))' : 'u_emissive'};
+float cavityAO = clamp((1.0 - (1.0 - cavityRaw) * u_cavityDarkening * 0.45 * u_aoStrength)${hasAo ? ' * clamp(fgOut.ao, 0.05, 1.0)' : ''}, 0.08, 1.0);
+`;
+  }
 
-const MAIN_FS = `#version 300 es
+  return `#version 300 es
 precision highp float;
-
+precision highp int;
 in vec3 v_worldPos;
 in vec3 v_worldNormal;
 in vec2 v_uv;
@@ -279,18 +265,14 @@ in vec4 v_attr;
 in float v_linearDepth;
 in float v_pickId;
 in float v_tintVar;
-
 out vec4 fragColor;
-
-// Camera & environment
 uniform vec3 u_eye;
 uniform float u_near;
 uniform float u_far;
 uniform float u_time;
 uniform int u_aovMode;
 uniform int u_layer;
-uniform int u_glassPass; // 0=normal, 1=glass back-face, 2=glass front-face
-
+uniform int u_glassPass;
 uniform vec3 u_sunDir;
 uniform vec3 u_sunColor;
 uniform float u_sunIntensity;
@@ -302,14 +284,10 @@ uniform float u_fogDensity;
 uniform float u_ambientIntensity;
 uniform float u_exposure;
 uniform float u_cyclorama;
-
-// Shadow map
 uniform sampler2D u_shadowMap;
 uniform mat4 u_lightVP;
 uniform float u_hasShadow;
 uniform vec2 u_shadowTexelSize;
-
-// Material uniforms
 uniform vec3 u_albedo;
 uniform float u_roughness;
 uniform float u_metallic;
@@ -328,359 +306,204 @@ uniform float u_opacity;
 uniform float u_thickness;
 uniform vec3 u_attenuationColor;
 uniform float u_subsurface;
-
-const float PI = 3.14159265359;
-` + GLSL_TONEMAP_AND_SKY + `
-
-float distributionGGX(float NdotH, float rough) {
-  float a = rough * rough;
-  float a2 = a * a;
-  float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-  return a2 / max(PI * d * d, 1e-6);
+const float PI=3.14159265359;
+` + GLSL_TONEMAP_AND_SKY + (hasField ? `\n${cleanField}\n` : '') + `
+float distributionGGX(float NdotH,float rough){
+float a=rough*rough;
+float a2=a*a;
+float d=NdotH*NdotH*(a2-1.0)+1.0;
+return a2/max(PI*d*d,1e-6);
 }
-
-float distributionGGXAniso(vec3 N, vec3 H, vec3 T, vec3 B, float ax, float ay) {
-  float ToH = dot(T, H);
-  float BoH = dot(B, H);
-  float NoH = max(dot(N, H), 0.0);
-  float d = (ToH * ToH) / (ax * ax) + (BoH * BoH) / (ay * ay) + NoH * NoH;
-  return 1.0 / max(PI * ax * ay * d * d, 1e-6);
+float distributionGGXAniso(vec3 N,vec3 H,vec3 T,vec3 B,float ax,float ay){
+float ToH=dot(T,H);
+float BoH=dot(B,H);
+float NoH=max(dot(N,H),0.0);
+float d=(ToH*ToH)/(ax*ax)+(BoH*BoH)/(ay*ay)+NoH*NoH;
+return 1.0/max(PI*ax*ay*d*d,1e-6);
 }
-
-float geometrySmith(float NdotV, float NdotL, float rough) {
-  float r = rough + 1.0;
-  float k = (r * r) * 0.125;
-  float gv = NdotV / max(NdotV * (1.0 - k) + k, 1e-5);
-  float gl = NdotL / max(NdotL * (1.0 - k) + k, 1e-5);
-  return gv * gl;
+float geometrySmith(float NdotV,float NdotL,float rough){
+float r=rough+1.0;
+float k=(r*r)*0.125;
+float gv=NdotV/max(NdotV*(1.0-k)+k,1e-5);
+float gl=NdotL/max(NdotL*(1.0-k)+k,1e-5);
+return gv*gl;
 }
-
-vec3 fresnelSchlick(float cosTheta, vec3 F0) {
-  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+vec3 fresnelSchlick(float cosTheta,vec3 F0){
+return F0+(1.0-F0)*pow(clamp(1.0-cosTheta,0.0,1.0),5.0);
 }
-
-vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float rough) {
-  return F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+vec3 fresnelSchlickRoughness(float cosTheta,vec3 F0,float rough){
+return F0+(max(vec3(1.0-rough),F0)-F0)*pow(clamp(1.0-cosTheta,0.0,1.0),5.0);
 }
-
-float sampleShadow(vec3 worldPos, vec3 N, vec3 L) {
-  if (u_hasShadow < 0.5) return 1.0;
-  float NdotL = max(dot(N, L), 0.0);
-  float bias = max(0.0025 * (1.0 - NdotL), 0.0008);
-  vec4 lp = u_lightVP * vec4(worldPos + N * 0.015, 1.0);
-  vec3 proj = (lp.xyz / max(abs(lp.w), 1e-6)) * 0.5 + 0.5;
-  if (proj.x <= 0.01 || proj.x >= 0.99 || proj.y <= 0.01 || proj.y >= 0.99 || proj.z > 1.0) {
-    return 1.0;
-  }
-  // 4-tap PCF shadow filter
-  float vis = 0.0;
-  vec2 offsets[4];
-  offsets[0] = vec2(-0.75, -0.75);
-  offsets[1] = vec2( 0.75, -0.75);
-  offsets[2] = vec2(-0.75,  0.75);
-  offsets[3] = vec2( 0.75,  0.75);
-  for (int i = 0; i < 4; i++) {
-    float mapD = texture(u_shadowMap, proj.xy + offsets[i] * u_shadowTexelSize).r;
-    vis += (proj.z - bias <= mapD) ? 1.0 : 0.0;
-  }
-  return vis * 0.25;
+float sampleShadow(vec3 worldPos,vec3 N,vec3 L){
+if(u_hasShadow<0.5)return 1.0;
+float NdotL=max(dot(N,L),0.0);
+float bias=max(0.0025*(1.0-NdotL),0.0008);
+vec4 lp=u_lightVP*vec4(worldPos+N*0.015,1.0);
+vec3 proj=(lp.xyz/max(abs(lp.w),1e-6))*0.5+0.5;
+if(proj.x<=0.01||proj.x>=0.99||proj.y<=0.01||proj.y>=0.99||proj.z>1.0){
+return 1.0;
 }
-
-vec3 pickIdToColor(float pidF) {
-  uint pid = uint(max(0.0, floor(pidF + 0.5)));
-  if (pid == 0u) return vec3(0.05, 0.06, 0.08);
-  uint h = (pid ^ 2654435769u) * 73244475u;
-  float r = float(64u + (h & 191u)) / 255.0;
-  float g = float(64u + ((h >> 8u) & 191u)) / 255.0;
-  float b = float(64u + ((h >> 16u) & 191u)) / 255.0;
-  return vec3(r, g, b);
+float vis=0.0;
+vec2 offsets[4];
+offsets[0]=vec2(-0.75,-0.75);
+offsets[1]=vec2(0.75,-0.75);
+offsets[2]=vec2(-0.75,0.75);
+offsets[3]=vec2(0.75,0.75);
+for(int i=0;i<4;i++){
+float mapD=texture(u_shadowMap,proj.xy+offsets[i]*u_shadowTexelSize).r;
+vis+=(proj.z-bias<=mapD)?1.0:0.0;
 }
-
-void main() {
-  vec3 N = normalize(v_worldNormal);
-  if (!gl_FrontFacing) N = -N;
-
-  // High-frequency water ripple normal detail
-  if (u_layer == 2) {
-    float r1 = cos(v_worldPos.x * 5.2 + v_worldPos.z * 2.9 + u_time * 2.6) * 0.032;
-    float r2 = cos(v_worldPos.x * -3.8 + v_worldPos.z * 6.4 - u_time * 3.1) * 0.025;
-    float r3 = sin(v_worldPos.x * 11.0 - v_worldPos.z * 9.5 + u_time * 4.2) * 0.012;
-    N = normalize(N + vec3(r1 + r2 + r3, 0.0, r1 * 0.7 - r2 * 1.1 + r3));
-  }
-
-  float curvature = clamp(v_attr.x, 0.0, 1.0);
-  float cavityRaw = clamp(v_attr.y, 0.0, 1.0);
-  float thickness = max(0.05, v_attr.w * u_thickness);
-
-  // Per-instance foliage natural hue/value variation
-  vec3 albedo = u_albedo * (1.0 + v_tintVar * vec3(0.12, 0.16, 0.06));
-  float edgeWear = clamp(curvature * 1.35, 0.0, 1.0) * u_curvatureWear;
-  vec3 baseColor = mix(albedo, u_edgeColor, edgeWear);
-  float rough = clamp(u_roughness - edgeWear * 0.12, 0.04, 1.0);
-  float metal = clamp(u_metallic, 0.0, 1.0);
-  float cavityAO = 1.0 - (1.0 - cavityRaw) * u_cavityDarkening * u_aoStrength;
-
-  // Diagnostic AOV outputs
-  if (u_aovMode == 1) {
-    fragColor = vec4(linearToSRGB(baseColor), 1.0);
-    return;
-  } else if (u_aovMode == 2) {
-    fragColor = vec4(N * 0.5 + 0.5, 1.0);
-    return;
-  } else if (u_aovMode == 3) {
-    fragColor = vec4(vec3(rough), 1.0);
-    return;
-  } else if (u_aovMode == 4) {
-    fragColor = vec4(vec3(curvature), 1.0);
-    return;
-  } else if (u_aovMode == 5) {
-    fragColor = vec4(vec3(cavityRaw), 1.0);
-    return;
-  } else if (u_aovMode == 6) {
-    float dNorm = clamp(1.0 - log(1.0 + max(0.0, v_linearDepth - u_near)) / log(1.0 + max(1.0, u_far - u_near)), 0.0, 1.0);
-    fragColor = vec4(vec3(dNorm), 1.0);
-    return;
-  } else if (u_aovMode == 7) {
-    fragColor = vec4(pickIdToColor(v_pickId), 1.0);
-    return;
-  }
-
-  vec3 V = normalize(u_eye - v_worldPos);
-  vec3 L = normalize(u_sunDir);
-  vec3 H = normalize(V + L);
-
-  float NdotV = max(dot(N, V), 0.001);
-  float NdotL = max(dot(N, L), 0.0);
-  float NdotH = max(dot(N, H), 0.0);
-  float VdotH = max(dot(V, H), 0.0);
-
-  vec3 R = reflect(-V, N);
-  vec3 envRefl = evalSky(
-    R, u_sunDir, u_sunColor, u_sunIntensity,
-    u_skyZenith, u_skyHorizon, u_groundColor, u_cyclorama
-  );
-  // Roughness-based prefilter approximation blending toward hemisphere average
-  vec3 hemiColor = mix(u_groundColor, u_skyHorizon, N.y * 0.5 + 0.5);
-  vec3 envSpec = mix(envRefl, hemiColor, rough * rough * 0.82);
-
-  float f0Scalar = pow((u_ior - 1.0) / (u_ior + 1.0), 2.0);
-  vec3 F0 = mix(vec3(f0Scalar), baseColor, metal);
-  vec3 F = fresnelSchlick(VdotH, F0);
-
-  // Isotropic or Anisotropic GGX NDF
-  float D;
-  if (u_anisotropy > 0.005) {
-    vec3 upVec = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 T0 = normalize(cross(upVec, N));
-    vec3 B0 = cross(N, T0);
-    float ca = cos(u_anisotropyRot), sa = sin(u_anisotropyRot);
-    vec3 T = T0 * ca + B0 * sa;
-    vec3 B = -T0 * sa + B0 * ca;
-    float a = rough * rough;
-    float aspect = sqrt(1.0 - 0.9 * u_anisotropy);
-    float ax = max(0.002, a / aspect);
-    float ay = max(0.002, a * aspect);
-    D = distributionGGXAniso(N, H, T, B, ax, ay);
-  } else {
-    D = distributionGGX(NdotH, rough);
-  }
-
-  float G = geometrySmith(NdotV, NdotL, rough);
-  vec3 specDirect = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001);
-
-  // Clearcoat secondary GGX lobe
-  vec3 coatSpec = vec3(0.0);
-  float coatAtten = 1.0;
-  if (u_clearcoat > 0.005) {
-    float cRough = clamp(u_clearcoatRoughness, 0.04, 1.0);
-    float cD = distributionGGX(NdotH, cRough);
-    float cG = geometrySmith(NdotV, NdotL, cRough);
-    float cF = 0.04 + 0.96 * pow(1.0 - VdotH, 5.0);
-    coatSpec = vec3(u_clearcoat * cD * cG * cF / max(4.0 * NdotV * NdotL, 0.001));
-    coatAtten = 1.0 - u_clearcoat * (0.04 + 0.96 * pow(1.0 - NdotV, 5.0));
-  }
-
-  float shadow = sampleShadow(v_worldPos, N, L);
-  // Soft directional ground-bounce fill opposite sun
-  vec3 fillDir = normalize(vec3(-L.x, 0.35, -L.z));
-  float NdotFill = max(dot(N, fillDir), 0.0);
-
-  vec3 sunRad = u_sunColor * u_sunIntensity;
-  vec3 kD = (vec3(1.0) - F) * (1.0 - metal);
-
-  // Optical glass dual-pass shading
-  if (u_glassPass > 0) {
-    vec3 absorb = exp(-thickness * (vec3(1.0) - u_attenuationColor) * 1.45);
-    float fres = clamp(f0Scalar + (1.0 - f0Scalar) * pow(1.0 - NdotV, 5.0), 0.0, 1.0);
-    vec3 glassColor;
-    float alpha;
-    if (u_glassPass == 1) {
-      // Back-face internal tint + subtle grazing internal reflection
-      glassColor = u_attenuationColor * envSpec * 0.55 + specDirect * sunRad * 0.35;
-      alpha = clamp((1.0 - u_transmission * 0.72) * 0.5 + fres * 0.35, 0.08, 0.65);
-    } else {
-      // Front-face Fresnel reflection, sharp specular + Beer-Lambert tint + curvature edge glint
-      vec3 refl = envRefl * (0.95 + 0.25 * u_clearcoat) + (specDirect + coatSpec) * sunRad * NdotL * 1.35;
-      vec3 bodyTint = mix(u_attenuationColor, vec3(1.0), 0.35) * absorb * hemiColor * 0.45;
-      glassColor = mix(bodyTint, refl, clamp(fres + 0.14, 0.0, 1.0)) + vec3(edgeWear * 0.25);
-      alpha = clamp(mix(1.0 - u_transmission * 0.78, 0.94, fres) + length(specDirect) * 0.06, 0.14, 0.96);
-    }
-    if (u_fogDensity > 0.0) {
-      float fog = 1.0 - exp(-u_fogDensity * v_linearDepth);
-      glassColor = mix(glassColor, u_fogColor, fog);
-    }
-    fragColor = vec4(agxToneMap(glassColor * u_exposure), alpha);
-    return;
-  }
-
-  vec3 color;
-  if (u_layer == 2) {
-    // Animated Gerstner Water Surface
-    float wf = clamp(0.02 + 0.98 * pow(1.0 - NdotV, 5.0), 0.0, 1.0);
-    vec3 shallowTint = baseColor * vec3(0.45, 0.85, 0.92);
-    vec3 deepTint = baseColor * vec3(0.08, 0.22, 0.32);
-    vec3 waterBody = mix(deepTint, shallowTint, clamp(NdotL * 0.65 + 0.2, 0.0, 1.0));
-    float crestFoam = smoothstep(0.08, 0.22, v_worldPos.y) * 0.25;
-    color = mix(waterBody, envRefl, wf) + specDirect * sunRad * NdotL * (0.65 + 0.35 * shadow) * 1.35 + vec3(crestFoam);
-  } else {
-    // Standard PBR + Curvature Edge Glint + Cavity Darkening + Subsurface Scattering
-    vec3 direct = (kD * baseColor / PI + specDirect) * sunRad * NdotL * shadow * coatAtten
-                + coatSpec * sunRad * NdotL * shadow;
-    vec3 fill = (baseColor / PI) * (1.0 - metal) * u_skyHorizon * 0.32 * NdotFill * cavityAO;
-
-    // Ground/sky hemisphere ambient + IBL specular approximation
-    vec3 envF = fresnelSchlickRoughness(NdotV, F0, rough);
-    vec3 ambDiff = (1.0 - envF) * (1.0 - metal) * baseColor * hemiColor * u_ambientIntensity * cavityAO;
-    vec3 ambSpec = envSpec * envF * (1.0 - rough * 0.65) * cavityAO;
-    vec3 coatEnv = (u_clearcoat > 0.005)
-      ? envRefl * (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * u_clearcoat * (1.0 - u_clearcoatRoughness * 0.7) * cavityAO
-      : vec3(0.0);
-
-    // Foliage / translucent subsurface scattering
-    vec3 sss = vec3(0.0);
-    if (u_subsurface > 0.005) {
-      float backScatter = pow(clamp(dot(V, -L + N * 0.35), 0.0, 1.0), 3.0);
-      sss = baseColor * sunRad * u_subsurface * (backScatter * 0.65 + 0.12) * (0.4 + 0.6 * shadow);
-    }
-
-    // Subtle curvature edge rim highlight
-    vec3 edgeRim = u_edgeColor * edgeWear * (0.12 + 0.30 * pow(1.0 - NdotV, 3.0)) * cavityAO;
-
-    color = direct + fill + ambDiff + ambSpec + coatEnv + sss + edgeRim + u_emissive;
-  }
-
-  if (u_fogDensity > 0.0) {
-    float fog = 1.0 - exp(-u_fogDensity * v_linearDepth);
-    color = mix(color, u_fogColor, fog);
-  }
-
-  vec3 mapped = agxToneMap(color * u_exposure);
-  fragColor = vec4(mapped, u_opacity);
+return vis*0.25;
+}
+vec3 pickIdToColor(float pidF){
+uint pid=uint(max(0.0,floor(pidF+0.5)));
+if(pid==0u)return vec3(0.05,0.06,0.08);
+uint h=(pid ^ 2654435769u)*73244475u;
+return vec3(float(64u+(h & 191u)),float(64u+((h>>8u)& 191u)),float(64u+((h>>16u)& 191u)))/255.0;
+}
+void main(){
+vec3 N=normalize(v_worldNormal);
+if(!gl_FrontFacing)N=-N;
+if(u_layer==2){
+float r1=cos(v_worldPos.x*5.2+v_worldPos.z*2.9+u_time*2.6)*0.032;
+float r2=cos(v_worldPos.x*-3.8+v_worldPos.z*6.4-u_time*3.1)*0.025;
+float r3=sin(v_worldPos.x*11.0-v_worldPos.z*9.5+u_time*4.2)*0.012;
+N=normalize(N+vec3(r1+r2+r3,0.0,r1*0.7-r2*1.1+r3));
+}
+float curvature=clamp(v_attr.x,0.0,1.0);
+float cavityRaw=clamp(v_attr.y,0.0,1.0);
+float thickness=max(0.05,v_attr.w*u_thickness);
+${fieldEvalBlock}
+if(u_aovMode==1){fragColor=vec4(linearToSRGB(baseColor),1.0);return;}
+else if(u_aovMode==2){fragColor=vec4(N*0.5+0.5,1.0);return;}
+else if(u_aovMode==3){fragColor=vec4(vec3(rough),1.0);return;}
+else if(u_aovMode==4){fragColor=vec4(vec3(curvature),1.0);return;}
+else if(u_aovMode==5){fragColor=vec4(vec3(cavityRaw),1.0);return;}
+else if(u_aovMode==6){
+float dNorm=clamp(1.0-log(1.0+max(0.0,v_linearDepth-u_near))/log(1.0+max(1.0,u_far-u_near)),0.0,1.0);
+fragColor=vec4(vec3(dNorm),1.0);return;
+}else if(u_aovMode==7){fragColor=vec4(pickIdToColor(v_pickId),1.0);return;}
+vec3 V=normalize(u_eye-v_worldPos);
+vec3 L=normalize(u_sunDir);
+vec3 H=normalize(V+L);
+float NdotV=max(dot(N,V),0.001);
+float NdotL=max(dot(N,L),0.0);
+float NdotH=max(dot(N,H),0.0);
+float VdotH=max(dot(V,H),0.0);
+vec3 R=reflect(-V,N);
+vec3 envRefl=evalSky(R,u_sunDir,u_sunColor,u_sunIntensity,u_skyZenith,u_skyHorizon,u_groundColor,u_cyclorama);
+vec3 hemiColor=mix(u_groundColor,u_skyHorizon,N.y*0.5+0.5);
+vec3 envSpec=mix(envRefl,hemiColor,rough*rough*0.82);
+float f0Scalar=pow((u_ior-1.0)/(u_ior+1.0),2.0);
+vec3 F0=mix(vec3(f0Scalar),baseColor,metal);
+vec3 F=fresnelSchlick(VdotH,F0);
+float D;
+if(u_anisotropy>0.005){
+vec3 upVec=abs(N.y)<0.99?vec3(0.0,1.0,0.0):vec3(1.0,0.0,0.0);
+vec3 T0=normalize(cross(upVec,N));
+vec3 B0=cross(N,T0);
+float ca=cos(u_anisotropyRot),sa=sin(u_anisotropyRot);
+vec3 T=T0*ca+B0*sa;
+vec3 B=-T0*sa+B0*ca;
+float a=rough*rough;
+float aspect=sqrt(1.0-0.9*u_anisotropy);
+D=distributionGGXAniso(N,H,T,B,max(0.002,a/aspect),max(0.002,a*aspect));
+}else{
+D=distributionGGX(NdotH,rough);
+}
+float G=geometrySmith(NdotV,NdotL,rough);
+vec3 specDirect=(D*G*F)/max(4.0*NdotV*NdotL,0.001);
+vec3 coatSpec=vec3(0.0);
+float coatAtten=1.0;
+if(matClearcoat>0.005){
+float cRough=clamp(u_clearcoatRoughness,0.04,1.0);
+float cD=distributionGGX(NdotH,cRough);
+float cG=geometrySmith(NdotV,NdotL,cRough);
+float cF=0.04+0.96*pow(1.0-VdotH,5.0);
+coatSpec=vec3(matClearcoat*cD*cG*cF/max(4.0*NdotV*NdotL,0.001));
+coatAtten=1.0-matClearcoat*(0.04+0.96*pow(1.0-NdotV,5.0));
+}
+float shadow=sampleShadow(v_worldPos,N,L);
+vec3 fillDir=normalize(vec3(-L.x,0.35,-L.z));
+float NdotFill=max(dot(N,fillDir),0.0);
+vec3 sunRad=u_sunColor*u_sunIntensity;
+vec3 kD=(vec3(1.0)-F)*(1.0-metal);
+if(u_glassPass>0){
+vec3 absorb=exp(-thickness*(vec3(1.0)-u_attenuationColor)*1.45);
+float fres=clamp(f0Scalar+(1.0-f0Scalar)*pow(1.0-NdotV,5.0),0.0,1.0);
+vec3 glassColor;
+float alpha;
+if(u_glassPass==1){
+glassColor=u_attenuationColor*envSpec*0.55+specDirect*sunRad*0.35;
+alpha=clamp((1.0-u_transmission*0.72)*0.5+fres*0.35,0.08,0.65);
+}else{
+vec3 refl=envRefl*(0.95+0.25*matClearcoat)+(specDirect+coatSpec)*sunRad*NdotL*1.35;
+vec3 bodyTint=mix(u_attenuationColor,vec3(1.0),0.35)*absorb*hemiColor*0.45;
+glassColor=mix(bodyTint,refl,clamp(fres+0.14,0.0,1.0))+vec3(edgeWear*0.25);
+alpha=clamp(mix(1.0-u_transmission*0.78,0.94,fres)+length(specDirect)*0.06,0.14,0.96);
+}
+if(u_fogDensity>0.0){
+glassColor=mix(glassColor,u_fogColor,1.0-exp(-u_fogDensity*v_linearDepth));
+}
+fragColor=vec4(agxToneMap(glassColor*u_exposure),alpha);
+return;
+}
+vec3 color;
+if(u_layer==2){
+float wf=clamp(0.02+0.98*pow(1.0-NdotV,5.0),0.0,1.0);
+vec3 waterBody=mix(baseColor*vec3(0.08,0.22,0.32),baseColor*vec3(0.45,0.85,0.92),clamp(NdotL*0.65+0.2,0.0,1.0));
+float crestFoam=smoothstep(0.08,0.22,v_worldPos.y)*0.25;
+color=mix(waterBody,envRefl,wf)+specDirect*sunRad*NdotL*(0.65+0.35*shadow)*1.35+vec3(crestFoam);
+}else{
+vec3 direct=(kD*baseColor/PI+specDirect)*sunRad*NdotL*shadow*coatAtten+coatSpec*sunRad*NdotL*shadow;
+vec3 fill=(baseColor/PI)*(1.0-metal)*u_skyHorizon*0.32*NdotFill*cavityAO;
+vec3 envF=fresnelSchlickRoughness(NdotV,F0,rough);
+vec3 ambDiff=(1.0-envF)*(1.0-metal)*baseColor*hemiColor*u_ambientIntensity*cavityAO;
+vec3 ambSpec=envSpec*envF*(1.0-rough*0.65)*cavityAO;
+vec3 coatEnv=(matClearcoat>0.005)?envRefl*(0.04+0.96*pow(1.0-NdotV,5.0))*matClearcoat*(1.0-u_clearcoatRoughness*0.7)*cavityAO:vec3(0.0);
+vec3 sss=vec3(0.0);
+if(u_subsurface>0.005){
+float backScatter=pow(clamp(dot(V,-L+N*0.35),0.0,1.0),3.0);
+sss=baseColor*sunRad*u_subsurface*(backScatter*0.65+0.12)*(0.4+0.6*shadow);
+}
+vec3 edgeRim=u_edgeColor*edgeWear*(0.12+0.30*pow(1.0-NdotV,3.0))*cavityAO;
+color=direct+fill+ambDiff+ambSpec+coatEnv+sss+edgeRim+matEmissive;
+}
+if(u_fogDensity>0.0){
+color=mix(color,u_fogColor,1.0-exp(-u_fogDensity*v_linearDepth));
+}
+fragColor=vec4(agxToneMap(color*u_exposure),u_opacity);
 }
 `;
+}
 
-function buildShadowVS(instanced) {
+const MAIN_FS = buildMainFS(null);
+
+function buildShadowOrPickVS(instanced, isPick) {
   return `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 3) in vec4 a_attr;
-${instanced ? `
-layout(location = 4) in vec4 a_instRow0;
-layout(location = 5) in vec4 a_instRow1;
-layout(location = 6) in vec4 a_instRow2;
-layout(location = 7) in vec4 a_instMeta;
-` : ''}
-
-uniform mat4 u_lightVP;
-uniform mat4 u_model;
-uniform float u_time;
-uniform float u_windStrength;
-uniform vec3 u_windDir;
-
-void main() {
-  vec3 worldPos;
-  float seed = 0.0;
-  float bend = 1.0;
-  ${instanced ? `
-  vec4 lp = vec4(a_pos, 1.0);
-  worldPos = vec3(dot(a_instRow0, lp), dot(a_instRow1, lp), dot(a_instRow2, lp));
-  seed = a_instMeta.x;
-  bend = a_instMeta.y;
-  ` : `
-  worldPos = (u_model * vec4(a_pos, 1.0)).xyz;
-  `}
-  if (a_attr.z > 0.001 && u_windStrength > 0.001) {
-    float phase = u_time * 2.2 + seed * 1.73 + worldPos.x * 0.65 + worldPos.z * 0.45;
-    float disp = (sin(phase) * 0.7 + sin(phase * 2.13 + 0.9) * 0.3) * a_attr.z * u_windStrength * bend * 0.28;
-    worldPos.xz += u_windDir.xz * disp;
-  }
-  gl_Position = u_lightVP * vec4(worldPos, 1.0);
+layout(location=0)in vec3 a_pos;
+layout(location=3)in vec4 a_attr;
+${instanced ? GLSL_INST_IN : ''}uniform mat4 ${isPick ? 'u_viewProj' : 'u_lightVP'};
+${GLSL_WIND_UNIFORMS}
+${isPick ? 'uniform float u_pickId;\nflat out uint v_pickId;' : ''}
+void main(){
+vec3 worldPos;float seed=0.0,bend=1.0;
+${instanced ? `vec4 lp=vec4(a_pos,1.0);worldPos=vec3(dot(a_instRow0,lp),dot(a_instRow1,lp),dot(a_instRow2,lp));seed=a_instMeta.x;bend=a_instMeta.y;${isPick ? 'v_pickId=uint(max(0.0,floor((a_instMeta.z>0.5?a_instMeta.z:u_pickId)+0.5)));' : ''}` : `worldPos=(u_model*vec4(a_pos,1.0)).xyz;${isPick ? 'v_pickId=uint(max(0.0,floor(u_pickId+0.5)));' : ''}`}
+${GLSL_WIND_APPLY}}
+gl_Position=${isPick ? 'u_viewProj' : 'u_lightVP'}*vec4(worldPos,1.0);
+}`;
 }
-`;
-}
+const buildShadowVS = (instanced) => buildShadowOrPickVS(instanced, false);
+const buildPickVS = (instanced) => buildShadowOrPickVS(instanced, true);
 
-const SHADOW_FS = `#version 300 es
-precision highp float;
-void main() {}
-`;
-
-function buildPickVS(instanced) {
-  return `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 a_pos;
-layout(location = 3) in vec4 a_attr;
-${instanced ? `
-layout(location = 4) in vec4 a_instRow0;
-layout(location = 5) in vec4 a_instRow1;
-layout(location = 6) in vec4 a_instRow2;
-layout(location = 7) in vec4 a_instMeta;
-` : ''}
-
-uniform mat4 u_viewProj;
-uniform mat4 u_model;
-uniform float u_time;
-uniform float u_windStrength;
-uniform vec3 u_windDir;
-uniform float u_pickId;
-
-flat out uint v_pickId;
-
-void main() {
-  vec3 worldPos;
-  float seed = 0.0;
-  float bend = 1.0;
-  ${instanced ? `
-  vec4 lp = vec4(a_pos, 1.0);
-  worldPos = vec3(dot(a_instRow0, lp), dot(a_instRow1, lp), dot(a_instRow2, lp));
-  seed = a_instMeta.x;
-  bend = a_instMeta.y;
-  float pidF = a_instMeta.z > 0.5 ? a_instMeta.z : u_pickId;
-  v_pickId = uint(max(0.0, floor(pidF + 0.5)));
-  ` : `
-  worldPos = (u_model * vec4(a_pos, 1.0)).xyz;
-  v_pickId = uint(max(0.0, floor(u_pickId + 0.5)));
-  `}
-  if (a_attr.z > 0.001 && u_windStrength > 0.001) {
-    float phase = u_time * 2.2 + seed * 1.73 + worldPos.x * 0.65 + worldPos.z * 0.45;
-    float disp = (sin(phase) * 0.7 + sin(phase * 2.13 + 0.9) * 0.3) * a_attr.z * u_windStrength * bend * 0.28;
-    worldPos.xz += u_windDir.xz * disp;
-  }
-  gl_Position = u_viewProj * vec4(worldPos, 1.0);
-}
-`;
-}
+const SHADOW_FS = `#version 300 es\nprecision highp float;\nvoid main(){}`;
 
 const PICK_FS = `#version 300 es
 precision highp float;
 flat in uint v_pickId;
 out vec4 fragColor;
-void main() {
-  float r = float(v_pickId & 255u) / 255.0;
-  float g = float((v_pickId >> 8u) & 255u) / 255.0;
-  float b = float((v_pickId >> 16u) & 255u) / 255.0;
-  fragColor = vec4(r, g, b, 1.0);
-}
-`;
+void main(){fragColor=vec4(float(v_pickId&255u),float((v_pickId>>8u)&255u),float((v_pickId>>16u)&255u),255.0)/255.0;}`;
 
 // --- Matrix Helpers ---
 
@@ -809,6 +632,8 @@ export class WebGl2FallbackRenderer {
     this._shadowInstProg = null;
     this._pickProg = null;
     this._pickInstProg = null;
+    this._mainUniformNames = [];
+    this._customFieldProgs = new Map();
 
     this._shadowFbo = null;
     this._shadowTex = null;
@@ -900,6 +725,7 @@ export class WebGl2FallbackRenderer {
       this._sceneBuffers = [];
       this._sceneVaos = [];
       this._meshCache.clear();
+      this._customFieldProgs.clear();
       this._shadowFbo = null;
       this._shadowTex = null;
       this._pickFbo = null;
@@ -995,6 +821,7 @@ export class WebGl2FallbackRenderer {
     this._skyVao = gl.createVertexArray();
     this._vaos.add(this._skyVao);
 
+    this._mainUniformNames = mainUniforms;
     this._mainProg = this._createProgram(buildMainVS(false), MAIN_FS, mainUniforms);
     this._mainInstProg = this._createProgram(buildMainVS(true), MAIN_FS, mainUniforms);
 
@@ -1123,6 +950,7 @@ export class WebGl2FallbackRenderer {
     this._sceneVaos = [];
     this._sceneBuffers = [];
     this._meshCache.clear();
+    this._customFieldProgs.clear();
     this._objects = [];
     this._objectById.clear();
     this._instancedGroups = [];
@@ -1171,6 +999,37 @@ export class WebGl2FallbackRenderer {
     gl.vertexAttribPointer(3, 4, gl.FLOAT, false, VERTEX_STRIDE_BYTES, 32);
   }
 
+  _getOrCompileFieldProg(fieldGraph, instanced = false) {
+    if (!this.gl || !fieldGraph?.glsl) return null;
+    const key = `${instanced ? 'i:' : 'm:'}${fieldGraph.hash || fieldGraph.glsl}`;
+    if (this._customFieldProgs.has(key)) return this._customFieldProgs.get(key);
+    try {
+      const prog = this._createProgram(buildMainVS(instanced), buildMainFS(fieldGraph.glsl), this._mainUniformNames);
+      this._customFieldProgs.set(key, prog);
+      return prog;
+    } catch (err) {
+      console.warn('[Gelatin4 WebGL2] Live defineMaterial() GLSL shader failed; falling back to standard PBR.', err);
+      this._customFieldProgs.set(key, null);
+      return null;
+    }
+  }
+
+  _resolveRawMaterial(obj, sceneMaterials) {
+    if (obj.material && typeof obj.material === 'object') return obj.material;
+    if (Array.isArray(sceneMaterials)) {
+      const idx = obj.materialIndex ?? (typeof obj.material === 'number' ? obj.material : null);
+      if (idx !== null && sceneMaterials[idx]) return sceneMaterials[idx];
+      if (typeof obj.material === 'string' || typeof obj.materialId === 'string') {
+        const key = obj.material ?? obj.materialId;
+        return sceneMaterials.find((m) => m && (m.id === key || m.name === key)) ?? null;
+      }
+    } else if (sceneMaterials && typeof sceneMaterials === 'object') {
+      const key = obj.material ?? obj.materialId ?? obj.materialIndex;
+      if (key !== undefined && sceneMaterials[key]) return sceneMaterials[key];
+    }
+    return null;
+  }
+
   setScene(scene) {
     this._rawScene = scene;
     if (!this.gl || this._contextLost) return;
@@ -1206,7 +1065,9 @@ export class WebGl2FallbackRenderer {
       if (!obj || !obj.mesh) continue;
       const id = String(obj.id ?? obj.name ?? `obj_${i}`);
       const pickId = (obj.pickId >>> 0) || stablePickId(id);
+      const rawMat = this._resolveRawMaterial(obj, sceneMaterials);
       const material = resolveMaterialForObject(obj, sceneMaterials);
+      const fieldProg = rawMat?.fieldGraph?.glsl ? this._getOrCompileFieldProg(rawMat.fieldGraph, false) : null;
       const layer = obj.layer ?? material.layer ?? (material.transmission > 0.05 ? 'glass' : 'opaque');
       const matrix = obj.matrix
         ? new Float32Array(obj.matrix)
@@ -1223,6 +1084,7 @@ export class WebGl2FallbackRenderer {
         materialIndex: obj.materialIndex ?? i,
         materialId: obj.materialId ?? (typeof obj.material === 'string' ? obj.material : null),
         material,
+        fieldProg,
         matrix,
         normalMat,
         visible: obj.visible !== false,
@@ -1600,9 +1462,10 @@ export class WebGl2FallbackRenderer {
     const glassObjects = [];
     const wboitObjects = [];
 
-    gl.useProgram(this._mainProg.program);
-    this._bindCommonMainUniforms(this._mainProg, camera, lightVP, timeSec);
-    const mu = this._mainProg.uniforms;
+    let activeProg = this._mainProg;
+    gl.useProgram(activeProg.program);
+    this._bindCommonMainUniforms(activeProg, camera, lightVP, timeSec);
+    let mu = activeProg.uniforms;
 
     for (const obj of this._objects) {
       if (!obj.visible) continue;
@@ -1613,6 +1476,14 @@ export class WebGl2FallbackRenderer {
       if (obj.layer === 'wboit' || obj.material.opacity < 0.98) {
         wboitObjects.push(obj);
         continue;
+      }
+
+      const targetProg = obj.fieldProg || this._mainProg;
+      if (targetProg !== activeProg) {
+        activeProg = targetProg;
+        gl.useProgram(activeProg.program);
+        this._bindCommonMainUniforms(activeProg, camera, lightVP, timeSec);
+        mu = activeProg.uniforms;
       }
 
       if (obj.material.doubleSided || obj.layer === 'cutout' || obj.layer === 'water') {
@@ -1667,28 +1538,29 @@ export class WebGl2FallbackRenderer {
 
       gl.useProgram(this._mainProg.program);
       this._bindCommonMainUniforms(this._mainProg, camera, lightVP, timeSec);
+      const gu = this._mainProg.uniforms;
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
 
       // Dual-pass glass: back faces first, then front faces!
       for (const obj of glassObjects) {
-        gl.uniformMatrix4fv(mu.u_model, false, obj.matrix);
-        gl.uniformMatrix3fv(mu.u_normalMat, false, obj.normalMat);
-        gl.uniform1f(mu.u_pickId, obj.pickId);
+        gl.uniformMatrix4fv(gu.u_model, false, obj.matrix);
+        gl.uniformMatrix3fv(gu.u_normalMat, false, obj.normalMat);
+        gl.uniform1f(gu.u_pickId, obj.pickId);
         gl.bindVertexArray(obj.gpuMesh.vao);
 
         gl.enable(gl.CULL_FACE);
         // Pass 1: back faces
         gl.cullFace(gl.FRONT);
-        this._bindMaterialUniforms(mu, obj.material, obj.layerCode, this.aovCode === 0 ? 1 : 0);
+        this._bindMaterialUniforms(gu, obj.material, obj.layerCode, this.aovCode === 0 ? 1 : 0);
         gl.drawElements(gl.TRIANGLES, obj.gpuMesh.indexCount, gl.UNSIGNED_INT, 0);
         drawCalls++;
         triangles += obj.gpuMesh.triangleCount;
 
         // Pass 2: front faces
         gl.cullFace(gl.BACK);
-        this._bindMaterialUniforms(mu, obj.material, obj.layerCode, this.aovCode === 0 ? 2 : 0);
+        this._bindMaterialUniforms(gu, obj.material, obj.layerCode, this.aovCode === 0 ? 2 : 0);
         gl.drawElements(gl.TRIANGLES, obj.gpuMesh.indexCount, gl.UNSIGNED_INT, 0);
         drawCalls++;
         triangles += obj.gpuMesh.triangleCount;
@@ -1698,10 +1570,10 @@ export class WebGl2FallbackRenderer {
       // Semi-transparent WBOIT/translucent objects
       gl.disable(gl.CULL_FACE);
       for (const obj of wboitObjects) {
-        gl.uniformMatrix4fv(mu.u_model, false, obj.matrix);
-        gl.uniformMatrix3fv(mu.u_normalMat, false, obj.normalMat);
-        gl.uniform1f(mu.u_pickId, obj.pickId);
-        this._bindMaterialUniforms(mu, obj.material, obj.layerCode, 0);
+        gl.uniformMatrix4fv(gu.u_model, false, obj.matrix);
+        gl.uniformMatrix3fv(gu.u_normalMat, false, obj.normalMat);
+        gl.uniform1f(gu.u_pickId, obj.pickId);
+        this._bindMaterialUniforms(gu, obj.material, obj.layerCode, 0);
         gl.bindVertexArray(obj.gpuMesh.vao);
         gl.drawElements(gl.TRIANGLES, obj.gpuMesh.indexCount, gl.UNSIGNED_INT, 0);
         drawCalls++;
@@ -1837,6 +1709,7 @@ export class WebGl2FallbackRenderer {
     this._sceneBuffers = [];
     this._sceneVaos = [];
     this._meshCache.clear();
+    this._customFieldProgs.clear();
     this._objects = [];
     this._objectById.clear();
     this._instancedGroups = [];

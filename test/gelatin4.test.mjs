@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 
 import {
-  createPRNG, mat4, vec3, packSceneV2, unpackSceneV2Header, packCompactScatter,
+  createPRNG, mat4, vec3, packSceneV2, unpackSceneV2Header, packCompactScatter, packCompactScatterFlat,
   SCENE_V2_MAGIC, SCENE_V2_VERSION, RENDER_INSTANCE_BYTES, BOUNDS_SPHERE_BYTES, COMPACT_SCATTER_BYTES,
   defineMaterial, compileField, compileSdfCpu,
   geom, constrain, solveConstraints, checkReachability,
@@ -11,6 +12,12 @@ import {
   loadAllWasm, erodeHeightfieldWasm, buildInvoluteGearWasm, buildSdfMeshWasm, poissonScatterWasm, selectExecutionBackend,
   sampleOceanHeight, createScene,
 } from '../src/index.mjs';
+import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
+import {
+  createSkeleton, createAnimationClip, createAnimationMixer,
+  solveTwoBoneIK, skinMeshCPU, createArticulatedRigFixture,
+} from '../src/anim/index.mjs';
+import { createParticleSystem, createWebXRBridge, createSpatialAudio } from '../src/fx/index.mjs';
 import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
@@ -35,8 +42,15 @@ test('core: deterministic PRNG & gelatin.scene.v2 binary packing', () => {
   assert.equal(new Uint32Array(packed.binary, 0, 1)[0], SCENE_V2_MAGIC);
 });
 
-test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + hardware cost router', async () => {
-  await loadAllWasm();
+test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + hardware cost router', async () => {
+  const hasBuiltWasm =
+    existsSync(new URL('../dist/kernels/terrain.wasm', import.meta.url)) &&
+    existsSync(new URL('../dist/kernels/solid.wasm', import.meta.url)) &&
+    existsSync(new URL('../dist/kernels/spatial.wasm', import.meta.url));
+  const expectedBackend = hasBuiltWasm ? 'wasm' : 'js';
+  if (hasBuiltWasm) {
+    await loadAllWasm();
+  }
 
   const side = 65;
   const h = new Float32Array(side * side);
@@ -48,24 +62,24 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + hardware cost 
     }
   }
   const eroded = erodeHeightfieldWasm(h, side, { cellSize: 1.5, steps: 12 });
-  assert.equal(eroded.backend, 'wasm');
+  assert.equal(eroded.backend, expectedBackend);
   assert.equal(eroded.height.length, side * side);
   assert.equal(eroded.quantized.length, side * side);
   assert.ok(Number.isFinite(eroded.sampleHeight(0, 0)));
 
   const gear = buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003 });
-  assert.equal(gear.backend, 'wasm');
+  assert.equal(gear.backend, expectedBackend);
   assert.ok(gear.vertexCount > 100 && gear.indexCount > 300);
 
   const sdf = buildSdfMeshWasm([
     { prim: 'sphere', combine: 'union', pos: [0, 0, 0], params: [0.8, 0, 0] },
     { prim: 'box', combine: 'smoothSubtract', pos: [0.4, 0, 0], params: [0.45, 0.45, 0.45], smoothK: 0.1 },
   ], { resolution: 20, boundsHalf: 1.2 });
-  assert.equal(sdf.backend, 'wasm');
+  assert.equal(sdf.backend, expectedBackend);
   assert.ok(sdf.vertexCount > 50);
 
   const pts = poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42 });
-  assert.equal(pts.backend, 'wasm');
+  assert.equal(pts.backend, expectedBackend);
   assert.ok(pts.count > 50);
 
   assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 65, steps: 9, hasWebGPU: true, needsCpuReadback: true, hasWasm: true }), 'wasm');
@@ -175,4 +189,73 @@ test('showcases: Beacon Cove, Chronograph Watch, and 100K Compute Nebula constru
   const nebula = await createComputeNebulaShowcase();
   assert.ok(nebula.scene.objects.length >= 3);
   assert.equal(typeof nebula.attachToViewer, 'function');
+});
+
+test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK & CPU skinning', async () => {
+  const rig = createArticulatedRigFixture();
+  assert.ok(rig.mesh.vertexCount > 20);
+  assert.equal(rig.mesh.joints.length, rig.mesh.vertexCount * 4);
+  assert.equal(rig.mesh.weights.length, rig.mesh.vertexCount * 4);
+
+  const mixer = createAnimationMixer(rig.skeleton);
+  mixer.addClip(rig.waveClip);
+  mixer.play(rig.waveClip.name, { loop: 'repeat', weight: 1 });
+  const { jointMatrices } = mixer.update(0.5);
+  assert.equal(jointMatrices.length, rig.skeleton.jointCount * 16);
+
+  const deformed = skinMeshCPU(rig.mesh, jointMatrices);
+  let maxDisp = 0;
+  for (let i = 0; i < deformed.positions.length; i++) {
+    maxDisp = Math.max(maxDisp, Math.abs(deformed.positions[i] - rig.mesh.positions[i]));
+  }
+  assert.ok(maxDisp > 0.05, `Expected skinned deformation > 0.05m, got ${maxDisp}`);
+
+  const ik = solveTwoBoneIK([0, 0, 0], [0, 1, 0], [0, 2, 0], [1.1, 1.1, 0], [0, 0, 1]);
+  assert.equal(ik.reached, true);
+  assert.ok(Math.hypot(ik.endPos[0] - 1.1, ik.endPos[1] - 1.1, ik.endPos[2]) < 1e-3);
+
+  const scene = createScene({ preset: 'studio' });
+  const matIdx = scene.addMaterial({ id: 'rig_gold', albedo: [0.9, 0.72, 0.36], metallic: 0.9, roughness: 0.25 });
+  const obj = scene.add('articulated_rig', rig.mesh, matIdx, { pos: [0, 0, 0] });
+  obj.skinIndex = 0;
+  scene.skins = [{
+    name: 'rig_skin',
+    joints: rig.skeleton.joints,
+    inverseBindMatrices: rig.skeleton.inverseBindMatrices,
+  }];
+  scene.animations = [rig.waveClip];
+
+  const glbBytes = exportGLB(scene);
+  assert.ok(glbBytes instanceof Uint8Array && glbBytes.byteLength > 256);
+  const loaded = await loadGLB(glbBytes);
+  assert.equal(loaded.objects.length, 1);
+  assert.equal(loaded.objects[0].mesh.vertexCount, rig.mesh.vertexCount);
+  assert.ok(loaded.objects[0].mesh.joints.length === rig.mesh.joints.length);
+  assert.ok(loaded.skins.length === 1);
+  assert.ok(loaded.animations.length === 1);
+});
+
+test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, WebXR, spatial audio & fast scatter', () => {
+  const titleMesh = geom.text3D('GELATIN 4', { size: 1.0, depth: 0.2, bevel: 0.02, align: 'center' });
+  assert.ok(titleMesh.vertexCount > 100 && titleMesh.indexCount > 150);
+  assert.equal(titleMesh.attributes.length, titleMesh.vertexCount * 4);
+
+  const flat = packCompactScatterFlat({
+    count: 64,
+    positions: new Float32Array(64 * 3),
+    scales: new Float32Array(64).fill(1),
+    rotY: new Float32Array(64).fill(0.5),
+    materialId: 1,
+  });
+  assert.equal(flat.byteLength, 64 * COMPACT_SCATTER_BYTES);
+
+  const xr = createWebXRBridge(null);
+  assert.equal(typeof xr.isSupported, 'function');
+  const audio = createSpatialAudio();
+  audio.setListener([0, 1.7, 4], [0, 0, -1], [0, 1, 0]);
+  audio.createEmitter('bell', { pos: [2, 1, 0] });
+  audio.dispose();
+  const fx = createParticleSystem(null, { preset: 'sparks', count: 512 });
+  fx.burst(1.0);
+  fx.dispose();
 });
