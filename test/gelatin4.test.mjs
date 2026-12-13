@@ -133,8 +133,8 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
       { id: 'gearB', mesh: gearB, transform: { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] } },
     ],
     [
-      constrain.tangent('gearB', 'gearA', { angleRad: 0 }),
-      constrain.gearRatio('gearB', 'gearA', { driverTeeth: 36, drivenTeeth: 18, driverAngle: 0.5 }),
+      constrain.tangent('gearB', 'gearA', { theta: 0 }),
+      constrain.gearRatio('gearB', 'gearA', { teethA: 36, teethB: 18 }),
     ],
   );
   assert.equal(solved.conflicts.length, 0);
