@@ -51,3 +51,24 @@ test('settings that are not numbers, or not among the choices, are named', () =>
   assert.throws(() => geom.text3D('ok 😀'), /"😀" \(U\+1F600\)/);
   assert.deepEqual(geom.text3D('A\rB').positions, geom.text3D('A\nB').positions);
 });
+
+test('normals of meshed distance fields face the same way as the triangles around them', () => {
+  const awayShare = ({ positions: P, normals: N, indices: I }) => {
+    let away = 0;
+    for (let t = 0; t < I.length; t += 3) {
+      const [a, b, c] = [I[t], I[t + 1], I[t + 2]], u = [0, 1, 2].map((k) => P[b * 3 + k] - P[a * 3 + k]), v = [0, 1, 2].map((k) => P[c * 3 + k] - P[a * 3 + k]);
+      const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+      if ([a, b, c].some((i) => n[0] * N[i * 3] + n[1] * N[i * 3 + 1] + n[2] * N[i * 3 + 2] < -1e-9)) away++;
+    }
+    return away / (I.length / 3);
+  };
+  const sharp = [
+    [{ prim: 'box', rot: [0.4, 0.7, 0.2] }, { prim: 'sphere', combine: 'subtract', pos: [0.3, 0.3, 0.3], params: [0.5] }],
+    [{ prim: 'cylinder', params: [0.6, 0.2], rot: [0.3, 0, 0.5] }, { prim: 'torus', combine: 'subtract', params: [0.5, 0.15], pos: [0.1, 0.2, 0] }, { prim: 'box', params: [0.1, 0.7, 0.1], rot: [0, 0.4, 0.9] }],
+  ];
+  // The few that are left sit on folded triangles, where no direction faces them all
+  for (const ops of sharp) {
+    const share = awayShare(geom.sdfMesh(geom.sdfFromOps(ops), { resolution: 40, bounds: [-1.2, -1.2, -1.2, 1.2, 1.2, 1.2] }));
+    assert.ok(share < 0.001, `${(share * 100).toFixed(2)}% of the triangles have a corner that looks away`);
+  }
+});

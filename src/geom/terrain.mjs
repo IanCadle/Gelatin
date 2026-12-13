@@ -32,8 +32,8 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
   if (explicitSide === undefined && side * side !== heightfield.length) {
     throw new RangeError(`terrainMesh: heightfield length (${heightfield.length}) is not a square; pass explicit opts.side`);
   }
-  if (!Number.isInteger(side) || side < 2 || heightfield.length < side * side) {
-    throw new RangeError(`terrainMesh requires at least side*side (${side * side}) heightfield samples with side >= 2`);
+  if (!Number.isInteger(side) || side < 2 || heightfield.length !== side * side) {
+    throw new RangeError(`terrainMesh: heightfield has ${heightfield.length} heights, which is not a ${side} x ${side} square`);
   }
 
   const vCount = side * side;
