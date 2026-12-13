@@ -13,6 +13,8 @@ import { didYouMean, encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
+import { isDrawable, meshProblems } from '../ir/mesh-check.mjs';
+import { cameraProblems } from '../ir/scene.mjs';
 import { isObject } from '../ir/util.mjs';
 import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
@@ -30,6 +32,8 @@ export const MCP_LIMITS = Object.freeze({
   maxJsonDepth: 16,
   maxParts: 512,
   maxRenderDim: 1024,
+  /** Problems listed in one answer. The rest are counted in `truncated`. */
+  maxListed: 100,
   /** Estimated work of one request, in microseconds. The server answers one request at a time, so a long one blocks it. */
   maxWork: 10_000_000,
 });
@@ -117,7 +121,21 @@ export function toScene(doc, buildContext) {
   if (!Array.isArray(doc.objects ?? doc.nodes) || (doc.objects ?? doc.nodes).length === 0) {
     throw new TypeError('Expected a scene with a non-empty "objects" array, or an IR document with a "base" map');
   }
+  // The renderer trusts its meshes, and an empty picture would look like success.
+  for (const [what, list] of [['Object', doc.objects ?? doc.nodes], ['Scatter layer', doc.scatterLayers ?? []]]) {
+    if (!Array.isArray(list)) throw new TypeError('"scatterLayers" must be an array');
+    list.forEach((o, i) => {
+      const broken = meshProblems(o?.mesh).find((p) => !isDrawable([p]));
+      if (broken) throw new TypeError(`${what} "${o?.id ?? i}" ${broken.message}. ${broken.fixHint}`);
+    });
+  }
   return doc;
+}
+
+/** Throws when a camera cannot be used, and says why. */
+export function checkCamera(camera) {
+  const broken = cameraProblems(camera)[0];
+  if (broken) throw new SandboxError('INVALID_PARAMS', `${broken.message} ${broken.fixHint}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,8 +200,9 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
     );
   }
 
-  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, and names such as NUL.png are devices.
-  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => part.includes(':') || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))) {
+  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, and names such as NUL.png are devices. A
+  // folder whose name ends in a dot or a space can be made, but hardly ever opened or deleted again.
+  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => part.includes(':') || /[. ]$|^(con|prn|aux|nul|conin\$|conout\$|com[\d¹²³]|lpt[\d¹²³]) *(\.|$)/i.test(part))) {
     throw new SandboxError('INVALID_PATH', `outPath "${userPath}" is not a regular file name on Windows`);
   }
 
@@ -248,7 +267,6 @@ const CAMERA_SCHEMA = {
     target: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
     up: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
     fovDeg: { type: 'number', minimum: 1, maximum: 179 },
-    fov: { type: 'number', minimum: 1, maximum: 179 },
     near: { type: 'number', exclusiveMinimum: 0 },
     far: { type: 'number', exclusiveMinimum: 0 },
   },
@@ -304,7 +322,7 @@ export const MCP_TOOLS = Object.freeze([
       required: ['ir', 'patch'],
       properties: {
         ir: { type: 'object', description: 'Current gelatin.ir.v1 document.' },
-        patch: { type: 'object', description: `Patch with optional baseRevision and op or ops[]. Operations: ${IR_PATCH_OPS.join(', ')}.` },
+        patch: { type: 'object', description: `Patch with optional baseRevision and op or ops[]. Operations: ${IR_PATCH_OPS.join(', ')}. Example: { op: "set_param", target: "door", pos: [1, 0, 2], params: { width: 0.9 } }.` },
         includeFull: { type: 'boolean', description: 'Include full candidateIR in response (default false).' },
         buildContext: BUILD_CONTEXT_SCHEMA,
       },
@@ -514,16 +532,26 @@ export const coverageSummary = ({ sceneCoveragePercent, backgroundPercent, objec
   objects: objects.slice(0, 32).map(({ id, percent, occluded, tiny, clipped }) => ({ id, percent, occluded, tiny, clipped })),
 });
 
+const RANK = { error: 0, warn: 1, hint: 2 };
+/** The most important problems of a long list: those a patch brings before those that were there, errors before hints. */
+function worstOf(list) {
+  if (list.length <= MCP_LIMITS.maxListed) return { listed: list };
+  const order = (p) => (p.preExisting ? 3 : 0) + (RANK[p.severity] ?? 0);
+  return { listed: list.toSorted((a, b) => order(a) - order(b)).slice(0, MCP_LIMITS.maxListed), truncated: list.length - MCP_LIMITS.maxListed };
+}
+
 function toolLint(args) {
   const target = targetOf(args, 'gelatin_lint');
   const { coverage, ...result } = lintScene(target, { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
-  return { ...result, coverage: coverage && coverageSummary(coverage) };
+  const { listed: diagnostics, truncated } = worstOf(result.diagnostics);
+  return { ...result, diagnostics, truncated, coverage: coverage && coverageSummary(coverage) };
 }
 
 /** What a plan says, without the documents themselves. */
 export function planSummary(plan) {
   const { candidateIR, inversePatch, resolvedScene, ...summary } = plan;
-  return { status: plan.ok ? 'ok' : 'error', ...summary };
+  const { listed: conflicts, truncated } = worstOf(plan.conflicts);
+  return { status: plan.ok ? 'ok' : 'error', ...summary, conflicts, truncated };
 }
 
 const patchContext = (args) => ({ ...args.buildContext, maxWork: MCP_LIMITS.maxWork });
@@ -536,23 +564,14 @@ function toolPlanPatch(args) {
 
 function toolApplyPatch(args) {
   enforcePartLimit(args.ir);
-  const { ok, ir, inversePatch, conflicts, remediations, plan } = applyPatch(args.ir, args.patch, patchContext(args));
-  const { status, ok: _, conflicts: __, remediations: ___, ...impact } = planSummary(plan);
-  return { status, ok, ir, inversePatch, conflicts, remediations, impact };
+  const { ir, inversePatch, plan } = applyPatch(args.ir, args.patch, patchContext(args));
+  const { status, ok, conflicts, remediations, truncated, ...impact } = planSummary(plan);
+  return { status, ok, ir, inversePatch, conflicts: ok ? [] : conflicts, truncated: ok ? undefined : truncated, remediations, impact };
 }
 
 function checkEnvironmentArg(env) {
   const [wrong] = environmentProblems(env);
   if (wrong) throw new SandboxError('INVALID_PARAMS', wrong.message);
-}
-
-function checkCameraArg(camera) {
-  if (camera?.eye && camera.target && Math.hypot(...camera.eye.map((v, k) => v - camera.target[k])) < 1e-6) {
-    throw new SandboxError('INVALID_PARAMS', 'camera.eye must not equal camera.target');
-  }
-  if (camera?.near !== undefined && camera.far !== undefined && camera.far <= camera.near) {
-    throw new SandboxError('INVALID_PARAMS', 'camera.far must be greater than camera.near');
-  }
 }
 
 // Microseconds per pixel for the sky and tone mapping, and for each time a surface is shaded over it.
@@ -563,7 +582,7 @@ async function toolRenderStill(args, { root }) {
   const { width = 320, height = 240, aov = 'beauty', environment } = args;
   const target = targetOf(args, 'gelatin_render_still');
   checkEnvironmentArg(environment);
-  checkCameraArg(args.camera);
+  checkCamera(args.camera ?? target.camera ?? target.meta?.camera);
   // A refused path must not cost a drawing, nor touch the disk.
   const savedPath = args.outPath === undefined ? null : await resolveSandboxedWritePngPath(args.outPath, root);
 
