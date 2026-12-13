@@ -1,13 +1,11 @@
 // @gelatin/engine/anim — Zero-dependency runtime skeletal animation, multi-clip blend tree,
-// analytical 2-bone IK, and deterministic 4-bone CPU linear-blend skinning.
+// and analytical 2-bone IK.
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
 import {
-  closestName, computeBounds, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
+  closestName, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
 } from '../core/index.mjs';
 import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
-
-export { quatMultiply, quatNormalize, quatSlerp, sampleTrack };
 
 const ZERO3 = Object.freeze([0, 0, 0]);
 
@@ -1045,7 +1043,7 @@ export function createAnimationMixer(target = null) {
  * @param {number[] | Float32Array} targetPos
  * @param {number[] | Float32Array | null} [polePos=null]
  */
-export function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
+function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
   const ax = rootPos[0], ay = rootPos[1], az = rootPos[2];
   const bx = midPos[0],  by = midPos[1],  bz = midPos[2];
   const cx = endPos[0],  cy = endPos[1],  cz = endPos[2];
@@ -1301,199 +1299,4 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
     upperLocalQuat,
     lowerLocalQuat,
   };
-}
-
-// ============================================================================
-// 5. Deterministic 4-Bone CPU Linear-Blend Skinning (Matching GPU Vertex LBS)
-// ============================================================================
-
-/**
- * Deterministic 4-bone linear-blend skinning of mesh positions and normals.
- * Matches GPU vertex shader LBS for software rendering, hit-testing, and tests.
- *
- * @param {{
- *   positions: Float32Array,
- *   normals?: Float32Array,
- *   joints: Uint16Array | Uint8Array | Uint32Array | number[],
- *   weights: Float32Array | number[],
- *   morphTargets?: Array<{ positions?: Float32Array, normals?: Float32Array }>
- * }} mesh
- * @param {Float32Array | { jointMatrices: Float32Array }} jointMatrices
- * @param {{ positions?: Float32Array, normals?: Float32Array, morphWeights?: Float32Array | number[], computeBounds?: boolean }} [opts]
- */
-export function skinMeshCPU(mesh, jointMatrices, opts = {}) {
-  const mats = jointMatrices instanceof Float32Array ? jointMatrices : jointMatrices?.jointMatrices;
-  if (!mats) throw new Error('skinMeshCPU requires a Float32Array of jointMatrices or a skeleton');
-
-  const srcPos = mesh.positions;
-  const srcNrm = mesh.normals ?? null;
-  const joints = mesh.joints;
-  const weights = mesh.weights;
-  const vCount = (srcPos.length / 3) | 0;
-  const jointCount = (mats.length / 16) | 0;
-
-  const outPos = opts.positions && opts.positions.length >= vCount * 3
-    ? opts.positions
-    : new Float32Array(vCount * 3);
-  const outNrm = srcNrm
-    ? (opts.normals && opts.normals.length >= vCount * 3 ? opts.normals : new Float32Array(vCount * 3))
-    : null;
-
-  const morphTargets = mesh.morphTargets ?? mesh.targets;
-  const morphWeights = opts.morphWeights ?? null;
-  const morphLen = morphTargets && morphWeights ? Math.min(morphTargets.length, morphWeights.length) : 0;
-
-  for (let v = 0; v < vCount; v++) {
-    const p3 = v * 3;
-    const j4 = v * 4;
-
-    let px = srcPos[p3];
-    let py = srcPos[p3 + 1];
-    let pz = srcPos[p3 + 2];
-    let nx = srcNrm ? srcNrm[p3] : 0;
-    let ny = srcNrm ? srcNrm[p3 + 1] : 1;
-    let nz = srcNrm ? srcNrm[p3 + 2] : 0;
-
-    // Optional morph target delta accumulation (glTF 2.0: morphs applied before skinning)
-    for (let t = 0; t < morphLen; t++) {
-      const mw = morphWeights[t];
-      if (mw === 0) continue;
-      const mt = morphTargets[t];
-      const dp = mt?.positions ?? mt?.positionDeltas;
-      const dn = mt?.normals ?? mt?.normalDeltas;
-      if (dp) {
-        px += dp[p3] * mw;
-        py += dp[p3 + 1] * mw;
-        pz += dp[p3 + 2] * mw;
-      }
-      if (srcNrm && dn) {
-        nx += dn[p3] * mw;
-        ny += dn[p3 + 1] * mw;
-        nz += dn[p3 + 2] * mw;
-      }
-    }
-
-    let w0 = weights[j4];
-    let w1 = weights[j4 + 1];
-    let w2 = weights[j4 + 2];
-    let w3 = weights[j4 + 3];
-
-    const j0 = joints[j4];
-    const j1 = joints[j4 + 1];
-    const j2 = joints[j4 + 2];
-    const j3 = joints[j4 + 3];
-
-    // Guard out-of-range joint indices and renormalize active weights
-    if (j0 >= jointCount) w0 = 0;
-    if (j1 >= jointCount) w1 = 0;
-    if (j2 >= jointCount) w2 = 0;
-    if (j3 >= jointCount) w3 = 0;
-
-    const wSum = w0 + w1 + w2 + w3;
-    if (wSum <= EPS) {
-      outPos[p3] = px;
-      outPos[p3 + 1] = py;
-      outPos[p3 + 2] = pz;
-      if (outNrm) {
-        const nLen = Math.hypot(nx, ny, nz);
-        if (nLen > EPS) {
-          const inv = 1 / nLen;
-          outNrm[p3] = nx * inv;
-          outNrm[p3 + 1] = ny * inv;
-          outNrm[p3 + 2] = nz * inv;
-        } else {
-          outNrm[p3] = 0; outNrm[p3 + 1] = 1; outNrm[p3 + 2] = 0;
-        }
-      }
-      continue;
-    }
-
-    if (Math.abs(wSum - 1) > 1e-6) {
-      const invW = 1 / wSum;
-      w0 *= invW; w1 *= invW; w2 *= invW; w3 *= invW;
-    }
-
-    // Linearly blend 3x4 affine skinning matrix M = sum(w_k * J_{j_k})
-    let m0 = 0, m1 = 0, m2 = 0;
-    let m4 = 0, m5 = 0, m6 = 0;
-    let m8 = 0, m9 = 0, m10 = 0;
-    let m12 = 0, m13 = 0, m14 = 0;
-
-    if (w0 !== 0) {
-      const o = j0 * 16;
-      m0 += mats[o] * w0;     m1 += mats[o + 1] * w0;  m2 += mats[o + 2] * w0;
-      m4 += mats[o + 4] * w0; m5 += mats[o + 5] * w0;  m6 += mats[o + 6] * w0;
-      m8 += mats[o + 8] * w0; m9 += mats[o + 9] * w0;  m10 += mats[o + 10] * w0;
-      m12 += mats[o + 12] * w0; m13 += mats[o + 13] * w0; m14 += mats[o + 14] * w0;
-    }
-    if (w1 !== 0) {
-      const o = j1 * 16;
-      m0 += mats[o] * w1;     m1 += mats[o + 1] * w1;  m2 += mats[o + 2] * w1;
-      m4 += mats[o + 4] * w1; m5 += mats[o + 5] * w1;  m6 += mats[o + 6] * w1;
-      m8 += mats[o + 8] * w1; m9 += mats[o + 9] * w1;  m10 += mats[o + 10] * w1;
-      m12 += mats[o + 12] * w1; m13 += mats[o + 13] * w1; m14 += mats[o + 14] * w1;
-    }
-    if (w2 !== 0) {
-      const o = j2 * 16;
-      m0 += mats[o] * w2;     m1 += mats[o + 1] * w2;  m2 += mats[o + 2] * w2;
-      m4 += mats[o + 4] * w2; m5 += mats[o + 5] * w2;  m6 += mats[o + 6] * w2;
-      m8 += mats[o + 8] * w2; m9 += mats[o + 9] * w2;  m10 += mats[o + 10] * w2;
-      m12 += mats[o + 12] * w2; m13 += mats[o + 13] * w2; m14 += mats[o + 14] * w2;
-    }
-    if (w3 !== 0) {
-      const o = j3 * 16;
-      m0 += mats[o] * w3;     m1 += mats[o + 1] * w3;  m2 += mats[o + 2] * w3;
-      m4 += mats[o + 4] * w3; m5 += mats[o + 5] * w3;  m6 += mats[o + 6] * w3;
-      m8 += mats[o + 8] * w3; m9 += mats[o + 9] * w3;  m10 += mats[o + 10] * w3;
-      m12 += mats[o + 12] * w3; m13 += mats[o + 13] * w3; m14 += mats[o + 14] * w3;
-    }
-
-    outPos[p3]     = m0 * px + m4 * py + m8  * pz + m12;
-    outPos[p3 + 1] = m1 * px + m5 * py + m9  * pz + m13;
-    outPos[p3 + 2] = m2 * px + m6 * py + m10 * pz + m14;
-
-    if (outNrm) {
-      // Exact cofactor 3x3 normal transform (equals M3x3 up to positive scale for rigid/uniform bones,
-      // and remains exact under non-uniform bone scaling!)
-      let c00 = m5 * m10 - m6 * m9;
-      let c01 = m6 * m8  - m4 * m10;
-      let c02 = m4 * m9  - m5 * m8;
-      let c10 = m9 * m2  - m10 * m1;
-      let c11 = m10 * m0 - m8 * m2;
-      let c12 = m8 * m1  - m9 * m0;
-      let c20 = m1 * m6  - m2 * m5;
-      let c21 = m2 * m4  - m0 * m6;
-      let c22 = m0 * m5  - m1 * m4;
-
-      const det = m0 * c00 + m1 * c01 + m2 * c02;
-      let tx, ty, tz;
-      if (Math.abs(det) > 1e-10) {
-        const sgn = det < 0 ? -1 : 1;
-        tx = (c00 * nx + c10 * ny + c20 * nz) * sgn;
-        ty = (c01 * nx + c11 * ny + c21 * nz) * sgn;
-        tz = (c02 * nx + c12 * ny + c22 * nz) * sgn;
-      } else {
-        tx = m0 * nx + m4 * ny + m8  * nz;
-        ty = m1 * nx + m5 * ny + m9  * nz;
-        tz = m2 * nx + m6 * ny + m10 * nz;
-      }
-      const nLen = Math.hypot(tx, ty, tz);
-      if (nLen > 1e-10) {
-        const inv = 1 / nLen;
-        outNrm[p3]     = tx * inv;
-        outNrm[p3 + 1] = ty * inv;
-        outNrm[p3 + 2] = tz * inv;
-      } else {
-        outNrm[p3]     = 0;
-        outNrm[p3 + 1] = 1;
-        outNrm[p3 + 2] = 0;
-      }
-    }
-  }
-
-  const result = { positions: outPos, normals: outNrm };
-  if (opts.computeBounds !== false) {
-    result.bounds = computeBounds(outPos);
-  }
-  return result;
 }

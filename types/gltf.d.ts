@@ -13,91 +13,6 @@ import type {
 import type { LightDesc, RenderSceneInput } from './gpu.js';
 import type { AnimationClip, JointInput } from './anim.js';
 
-export declare const GLB_MAGIC: 0x46546c67;
-export declare const GLB_VERSION: 2;
-export declare const GLB_CHUNK_JSON: 0x4e4f534a;
-export declare const GLB_CHUNK_BIN: 0x004e4942;
-
-export declare const COMPONENT_TYPES: Readonly<{
-  BYTE: 5120;
-  UNSIGNED_BYTE: 5121;
-  SHORT: 5122;
-  UNSIGNED_SHORT: 5123;
-  UNSIGNED_INT: 5125;
-  FLOAT: 5126;
-}>;
-
-export declare const COMPONENT_BYTE_SIZES: Readonly<Record<number, number>>;
-export declare const TYPE_COMPONENTS: Readonly<{
-  SCALAR: 1;
-  VEC2: 2;
-  VEC3: 3;
-  VEC4: 4;
-  MAT2: 4;
-  MAT3: 9;
-  MAT4: 16;
-}>;
-
-export declare const PRIMITIVE_MODES: Readonly<{
-  POINTS: 0;
-  LINES: 1;
-  LINE_LOOP: 2;
-  LINE_STRIP: 3;
-  TRIANGLES: 4;
-  TRIANGLE_STRIP: 5;
-  TRIANGLE_FAN: 6;
-}>;
-
-export declare const SUPPORTED_EXTENSIONS: readonly string[];
-
-export declare const KTX2_MAGIC: Uint8Array;
-export declare const KTX2_SUPERCOMPRESSION: Readonly<{
-  NONE: 0;
-  BASIS_LZ: 1;
-  ZSTANDARD: 2;
-  ZLIB: 3;
-}>;
-export declare const KTX2_DF_MODEL: Readonly<{
-  RGBSDA: 1;
-  ETC1S: 163;
-  UASTC: 166;
-}>;
-export declare const KTX2_DF_TRANSFER: Readonly<{
-  UNSPECIFIED: 0;
-  LINEAR: 1;
-  SRGB: 2;
-}>;
-export declare const KTX2_VK_FORMATS: Readonly<{
-  UNDEFINED: 0;
-  R8_UNORM: 9;
-  R8G8_UNORM: 16;
-  R8G8B8_UNORM: 23;
-  R8G8B8_SRGB: 29;
-  R8G8B8A8_UNORM: 37;
-  R8G8B8A8_SRGB: 43;
-  B8G8R8A8_UNORM: 44;
-  B8G8R8A8_SRGB: 50;
-  R16G16B16A16_SFLOAT: 97;
-  BC1_RGB_UNORM_BLOCK: 131;
-  BC1_RGB_SRGB_BLOCK: 132;
-  BC1_RGBA_UNORM_BLOCK: 133;
-  BC1_RGBA_SRGB_BLOCK: 134;
-  BC3_UNORM_BLOCK: 137;
-  BC3_SRGB_BLOCK: 138;
-  BC7_UNORM_BLOCK: 145;
-  BC7_SRGB_BLOCK: 146;
-  ETC2_R8G8B8_UNORM_BLOCK: 147;
-  ETC2_R8G8B8_SRGB_BLOCK: 148;
-  ETC2_R8G8B8A1_UNORM_BLOCK: 149;
-  ETC2_R8G8B8A1_SRGB_BLOCK: 150;
-  ETC2_R8G8B8A8_UNORM_BLOCK: 151;
-  ETC2_R8G8B8A8_SRGB_BLOCK: 152;
-  ASTC_4x4_UNORM_BLOCK: 157;
-  ASTC_4x4_SRGB_BLOCK: 158;
-}>;
-
-export type MeshoptFilter = 'NONE' | 'OCTAHEDRAL' | 'QUATERNION' | 'EXPONENTIAL';
-
 export interface Ktx2MipLevel {
   level: number;
   width: number;
@@ -178,15 +93,6 @@ export type Ktx2TranscoderFn = (
   rawBytes: Uint8Array,
 ) => Ktx2TranscodeResult | Promise<Ktx2TranscodeResult>;
 
-export interface Ktx2ParseOptions {
-  ktx2Transcoder?: Ktx2TranscoderFn;
-}
-
-export interface Ktx2EncodeOptions {
-  srgb?: boolean;
-  premultipliedAlpha?: boolean;
-}
-
 export interface DracoDecodedPrimitive {
   positions?: NumericArray;
   normals?: NumericArray;
@@ -239,7 +145,7 @@ export interface GltfTexture {
 export interface GltfTextureRef {
   /** Position in `asset.textures`. */
   index: number;
-  /** UV set the texture is meant for: 0 is `mesh.uvs`, 1 is `mesh.uvs1`. */
+  /** UV set the texture is drawn with: 0 is `mesh.uvs`, 1 is `mesh.uvs1`. */
   texCoord: number;
   scale?: number;
   strength?: number;
@@ -462,49 +368,3 @@ export declare function loadGLB(input: string | URL | Blob | Response | Promise<
 
 /** Export a Gelatin 4 scene, `GltfAsset`, or bare `MeshData` to a spec-compliant GLB 2.0 `Uint8Array`. */
 export declare function exportGLB(sceneOrAsset: RenderSceneInput | GltfAsset | MeshData, opts?: GltfExportOptions): Uint8Array;
-
-/** Check whether a binary buffer starts with the 12-byte KTX2 file magic. */
-export declare function isKTX2(input: unknown): boolean;
-
-/** Synchronously parse a KTX2 container header, level index, DFD, KVD, and uncompressed mip 0 RGBA8. */
-export declare function parseKTX2Sync(input: GlbBinaryInput): Ktx2ParseResult;
-
-/** Parse a KTX2 container (uncompressed RGBA8/RGB8/RG8/R8/BGRA8/RGBA16F, Zlib inflation, GPU block metadata, and optional BasisLZ/UASTC transcoder). */
-export declare function parseKTX2(input: GlbBinaryInput, opts?: Ktx2ParseOptions): Promise<Ktx2ParseResult>;
-
-/** Encode an uncompressed RGBA8 pixel buffer into a spec-compliant KTX2 binary. */
-export declare function encodeKTX2RGBA8(
-  width: number,
-  height: number,
-  rgba: Uint8Array | Uint8ClampedArray | ArrayBuffer,
-  opts?: Ktx2EncodeOptions,
-): Uint8Array;
-
-/** Decode an `EXT_meshopt_compression` `ATTRIBUTES` vertex buffer (meshoptimizer v0 & v1). */
-export declare function decodeMeshoptVertexBuffer(src: GlbBinaryInput, count: number, stride: number): Uint8Array;
-
-/** Decode an `EXT_meshopt_compression` `TRIANGLES` index buffer (meshoptimizer v0 & v1). */
-export declare function decodeMeshoptIndexBuffer(src: GlbBinaryInput, count: number, indexSize: 2 | 4): Uint8Array;
-
-/** Decode an `EXT_meshopt_compression` `INDICES` sequence buffer (meshoptimizer v0 & v1). */
-export declare function decodeMeshoptIndexSequence(src: GlbBinaryInput, count: number, indexSize: 2 | 4): Uint8Array;
-
-/** Apply an `EXT_meshopt_compression` post-decompression filter (`OCTAHEDRAL`, `QUATERNION`, `EXPONENTIAL`) in-place. */
-export declare function applyMeshoptFilter(buf: Uint8Array, count: number, stride: number, filter?: MeshoptFilter | null): Uint8Array;
-
-/** Encode raw vertex bytes into a spec-compliant meshoptimizer v0 `EXT_meshopt_compression` buffer. */
-export declare function encodeMeshoptVertexBuffer(src: GlbBinaryInput, count: number, stride: number): Uint8Array;
-
-/** Encode triangle indices into a spec-compliant meshoptimizer v0 `EXT_meshopt_compression` buffer. */
-export declare function encodeMeshoptIndexBuffer(
-  indices: Uint16Array | Uint32Array | Uint8Array | ArrayBuffer | number[],
-  count: number,
-  indexSize?: 2 | 4,
-): Uint8Array;
-
-/** Encode an index sequence into a spec-compliant meshoptimizer v0 `EXT_meshopt_compression` buffer. */
-export declare function encodeMeshoptIndexSequence(
-  indices: Uint16Array | Uint32Array | Uint8Array | ArrayBuffer | number[],
-  count: number,
-  indexSize?: 2 | 4,
-): Uint8Array;

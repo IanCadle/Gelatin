@@ -2,7 +2,7 @@
 // sizes are checked against the bytes that are really there before any memory is reserved.
 
 import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer } from './meshopt.mjs';
-import { isKTX2 } from './ktx2.mjs';
+import { isKTX2, toUint8View } from './ktx2.mjs';
 
 export const GLB_MAGIC = 0x46546C67; // "glTF" little-endian
 export const GLB_VERSION = 2;
@@ -18,7 +18,7 @@ export const COMPONENT_TYPES = Object.freeze({
   FLOAT: 5126,
 });
 
-export const COMPONENT_BYTE_SIZES = Object.freeze({
+const COMPONENT_BYTE_SIZES = Object.freeze({
   5120: 1,
   5121: 1,
   5122: 2,
@@ -58,17 +58,6 @@ export const textEncoder = new TextEncoder();
 
 export function isNodeRuntime() {
   return typeof process !== 'undefined' && Boolean(process.versions?.node);
-}
-
-export function toUint8View(input) {
-  if (input instanceof Uint8Array && input.constructor === Uint8Array) return input;
-  if (ArrayBuffer.isView(input)) {
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  }
-  if (input instanceof ArrayBuffer) {
-    return new Uint8Array(input);
-  }
-  throw new TypeError('Expected ArrayBuffer or ArrayBufferView');
 }
 
 function decodeBase64(b64) {

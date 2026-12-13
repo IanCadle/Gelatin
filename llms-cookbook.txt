@@ -7,7 +7,7 @@ Recipes marked **WebGPU only** do nothing useful elsewhere. `viewer.backend` say
 ## Part 1: your own materials
 
 The function is given inputs (`pos` in world metres, `normal`, `uv`, `time`, `curvature`, `cavity`, `thickness`, `viewDir`) and maths (`fbm`, `ridged`, `noise3D`, `voronoi`, `mix`, `smoothstep`, `color`, and more; see `types/field.d.ts`).
-It returns `color`, `roughness`, `metallic`, and if you like `height` (bumps), `emissive`, `clearcoat`. Other material settings go in the last argument, next to `id`.
+It returns `color`, `roughness`, `metallic`, and if you like `height` (bumps), `emissive`, `clearcoat`. The graph decides these six for good, so `updateMaterial` cannot change them: give it a `uniform()` and call `viewer.setUniform`. Other material settings go in the last argument, next to `id`.
 All four noises give 0 to 1. `curvature` is high on edges. `cavity` is 1 in the open and lower in corners.
 
 ### 1. Weathered granite

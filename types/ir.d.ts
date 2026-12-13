@@ -294,8 +294,6 @@ export declare function undoPatch(ir: IRDocument, inversePatch: IRInversePatch):
  * listed in `conflicts`. Meshes are shared between scenes with the same parameters: treat them as read-only.
  */
 export declare function materializeIRToScene(ir: IRDocument | CreateIROptions, buildContext?: IRBuildContext): RenderSceneInput & { conflicts: ConstraintConflict[] };
-/** Extract canonical top-surface anchor frames from solved constraint nodes. */
-export declare function extractAnchors(resolvedNodes: Record<string, ResolvedConstraintNode>): Record<string, AnchorFrame>;
 /** Save an entity's world position relative to the best matching semantic anchor surface. */
 export declare function saveEntityAnchor(
   entityWorldPos: Vec3Input,

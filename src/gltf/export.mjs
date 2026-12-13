@@ -1,12 +1,12 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
-import { COMPACT_SCATTER_BYTES, encodePNG, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize } from '../core/index.mjs';
+import { encodePNG, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
-import { isKTX2 } from './ktx2.mjs';
+import { isKTX2, toUint8View } from './ktx2.mjs';
 import {
   COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION, IS_LITTLE_ENDIAN, PRIMITIVE_MODES, TYPE_COMPONENTS,
-  detectImageMimeType, textEncoder, toUint8View,
+  detectImageMimeType, textEncoder,
 } from './read.mjs';
 
 const TARGET_ARRAY_BUFFER = 34962;
@@ -66,40 +66,6 @@ function matricesClose(a, b, eps = 1e-5) {
     if (Math.abs(a[i] - b[i]) > eps * (i < 12 ? size : offset)) return false;
   }
   return true;
-}
-
-function unpackCompactScatterBuffer(raw) {
-  let buf, byteOffset = 0, byteLength = 0;
-  if (raw instanceof ArrayBuffer) {
-    buf = raw;
-    byteLength = raw.byteLength;
-  } else if (ArrayBuffer.isView(raw)) {
-    buf = raw.buffer;
-    byteOffset = raw.byteOffset;
-    byteLength = raw.byteLength;
-  } else {
-    return [];
-  }
-  const count = Math.floor(byteLength / COMPACT_SCATTER_BYTES);
-  const dv = new DataView(buf, byteOffset, count * COMPACT_SCATTER_BYTES);
-  const out = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const o = i * COMPACT_SCATTER_BYTES;
-    const px = dv.getFloat32(o, true);
-    const py = dv.getFloat32(o + 4, true);
-    const pz = dv.getFloat32(o + 8, true);
-    const sc = dv.getFloat32(o + 12, true);
-    const qx = dv.getInt16(o + 16, true) / 32767;
-    const qy = dv.getInt16(o + 18, true) / 32767;
-    const qz = dv.getInt16(o + 20, true) / 32767;
-    const qw = dv.getInt16(o + 22, true) / 32767;
-    out[i] = {
-      pos: [px, py, pz],
-      scale: sc,
-      quat: quatNormalize([qx, qy, qz, qw]),
-    };
-  }
-  return out;
 }
 
 class BinaryBufferBuilder {
@@ -895,14 +861,13 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // 7. Export scatter layers via EXT_mesh_gpu_instancing
   for (let s = 0; s < inputScatter.length; s++) {
     const sl = inputScatter[s];
-    if (!sl || !sl.mesh) continue;
+    if (!sl?.mesh) continue;
     let translations = sl.instanceTransforms?.translations ?? null;
     let rotations = sl.instanceTransforms?.rotations ?? null;
     let scales = sl.instanceTransforms?.scales ?? null;
 
     if (!translations) {
-      const rawBuf = sl.records;
-      const recs = Array.isArray(rawBuf) ? rawBuf : unpackCompactScatterBuffer(rawBuf);
+      const recs = Array.isArray(sl.records) ? sl.records : sl.records ? unpackCompactScatter(sl.records) : [];
       const count = recs.length;
       if (count === 0) continue;
       translations = new Float32Array(count * 3);

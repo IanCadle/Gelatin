@@ -1,12 +1,10 @@
 /**
  * @module @gelatin/engine/anim
  * Zero-dependency runtime skeletal animation, multi-clip slerp blend trees,
- * analytical 2-bone IK, and deterministic 4-bone CPU linear-blend skinning.
+ * and analytical 2-bone IK.
  */
 
-import type { Bounds, MeshData, MorphTarget, NumericArray, Quat, Vec3 } from './core.js';
-
-export { quatNormalize, quatSlerp, sampleTrack } from './core.js';
+import type { NumericArray, Quat, Vec3 } from './core.js';
 
 export type AnimationPath = 'translation' | 'rotation' | 'scale' | 'weights';
 export type AnimationPathInput = AnimationPath | 'pos' | 'position' | 'rot' | 'quat' | 'morphWeights';
@@ -209,29 +207,6 @@ export interface TwoBoneIKApplyResult extends TwoBoneIKResult {
   lowerLocalQuat: Quat;
 }
 
-export interface SkinMeshCpuInput {
-  positions: Float32Array;
-  normals?: Float32Array;
-  joints: Uint16Array | Uint8Array | Uint32Array | readonly number[];
-  weights: Float32Array | readonly number[];
-  morphTargets?: MorphTarget[];
-}
-
-export interface SkinMeshCpuOptions {
-  positions?: Float32Array;
-  normals?: Float32Array;
-  morphWeights?: NumericArray | null;
-  computeBounds?: boolean;
-}
-
-export interface SkinMeshCpuResult {
-  positions: Float32Array;
-  normals: Float32Array | null;
-  bounds?: Bounds;
-}
-
-export declare function quatMultiply(a: NumericArray, b: NumericArray): Quat;
-
 /**
  * Create a skeleton from a list of joints, or from a skin of an imported model: `createSkeleton(asset.skins[0])`.
  * Joints without an inverse bind matrix are bound where the list places them.
@@ -260,14 +235,6 @@ export declare function createAnimationClip(name: string, tracks?: readonly Anim
 export declare function createAnimationMixer(
   target?: AnimationModel | { scene: AnimationModel } | Skeleton | AnimationMixerConfig | readonly unknown[] | Record<string, unknown> | Map<string, unknown> | null,
 ): AnimationMixer;
-/** Analytical law-of-cosines 2-bone IK solver with C1 smooth reach clamping and pole-vector alignment. */
-export declare function solveTwoBoneIK(
-  rootPos: NumericArray,
-  midPos: NumericArray,
-  endPos: NumericArray,
-  targetPos: NumericArray,
-  polePos?: NumericArray | null,
-): TwoBoneIKResult;
 /** Solve 2-bone IK directly on a hierarchical `skeleton` and apply converted local rotations to `rootJoint` and `midJoint`. */
 export declare function applyTwoBoneIK(
   skeleton: Skeleton,
@@ -277,9 +244,3 @@ export declare function applyTwoBoneIK(
   targetPos: NumericArray,
   polePos?: NumericArray | null,
 ): TwoBoneIKApplyResult;
-/** Deterministic 4-bone CPU linear-blend skinning (matching GPU vertex LBS, with optional morph targets). */
-export declare function skinMeshCPU(
-  mesh: SkinMeshCpuInput,
-  jointMatrices: Float32Array | { jointMatrices: Float32Array },
-  opts?: SkinMeshCpuOptions,
-): SkinMeshCpuResult;

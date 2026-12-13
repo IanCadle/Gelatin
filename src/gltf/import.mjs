@@ -4,13 +4,13 @@ import { computeBounds, createScene, mat4, packCompactScatter, quatNormalize } f
 import { computeSurfaceDerivatives, computeTriplanarUVs } from '../geom/derivatives.mjs';
 import { createAnimationClip } from '../anim/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, parentFirstOrder } from '../anim/math.mjs';
-import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync } from './ktx2.mjs';
+import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync, toUint8View } from './ktx2.mjs';
 import {
   PRIMITIVE_MODES, createAccessorReader, decodeDataUri, deriveBaseUrl, detectImageMimeType, extractGLB, fetchExternalResourceBytes,
-  isGLBBytes, isJsonGltfBytes, isNodeRuntime, resolveGltfBuffers, textDecoder, toUint16Attr, toUint32Attr, toUint8View,
+  isGLBBytes, isJsonGltfBytes, isNodeRuntime, resolveGltfBuffers, textDecoder, toUint16Attr, toUint32Attr,
 } from './read.mjs';
 
-export const SUPPORTED_EXTENSIONS = Object.freeze([
+const SUPPORTED_EXTENSIONS = Object.freeze([
   'KHR_mesh_quantization',
   'EXT_meshopt_compression',
   'KHR_texture_basisu',
@@ -305,8 +305,6 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     const texCoord = xf?.texCoord ?? ref.texCoord ?? 0;
     if (texCoord > 1) {
       warnOnce('texcoord_high', `Material "${id}" uses texture coordinate set ${texCoord}; only sets 0 (mesh.uvs) and 1 (mesh.uvs1) are kept.`);
-    } else if (texCoord === 1) {
-      warnOnce('texcoord_1', `Material "${id}" uses texture coordinate set 1 (kept as mesh.uvs1) for ${slot}; the renderers currently sample set 0.`);
     }
 
     mat[slot] = {

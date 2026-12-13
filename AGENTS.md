@@ -7,7 +7,7 @@ This file is for **changing** the engine.
 ## Commands
 ```bash
 npm test                                      # all tests, without a graphics card
-npx --yes --package=typescript tsc --noEmit   # the type declarations
+npm run check:types                           # the type declarations, and the code in the docs against them
 npm run build                                 # bundles, and their size limits
 npm run verify:gpu                            # real pixels in Chrome, on the graphics card
 npm run bench:gpu                             # speed against three.js, on the graphics card

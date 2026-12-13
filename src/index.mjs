@@ -25,7 +25,7 @@ export {
 export {
   IR_SCHEMA, createIR, hashIR, evaluateIR,
   planPatch, applyPatch, undoPatch,
-  extractAnchors, saveEntityAnchor, restoreEntityAnchor,
+  saveEntityAnchor, restoreEntityAnchor,
 } from './ir/index.mjs';
 export {
   mountViewer, defineGelatinElement,

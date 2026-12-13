@@ -3,9 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MATERIAL_KEYS, createScene, mat4, normalizeMaterial, packCompactScatter } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
-import {
-  decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer, encodeKTX2RGBA8, exportGLB, loadGLB, parseGLB, parseGLTF, parseKTX2Sync,
-} from '../src/gltf/index.mjs';
+import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
+import { parseKTX2Sync } from '../src/gltf/ktx2.mjs';
+import { decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeKTX2RGBA8 } from './helpers/compress.mjs';
 import { TRIANGLE, UP, channel, glbBuilder, near, pack, warningsOf } from './helpers/glb.mjs';
 
 const at = (m) => [m[12], m[13], m[14]];
@@ -226,7 +227,10 @@ test('textures placed differently in one material: the first one wins, with a wa
 });
 
 test('the second UV set stays on the mesh and each texture says which set it uses', () => {
-  const asset = quiet(withMaterials([{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, occlusionTexture: { index: 0, texCoord: 1 } }]));
+  let asset;
+  assert.deepEqual(warningsOf(() => {
+    asset = parseGLB(withMaterials([{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } }, occlusionTexture: { index: 0, texCoord: 1 } }]));
+  }), []);
   for (const a of [asset, quiet(exportGLB(asset))]) {
     near(a.objects[0].mesh.uvs, [0, 0, 1, 0, 0, 1]);
     near(a.objects[0].mesh.uvs1, [0.5, 0.5, 0.75, 0.5, 0.5, 0.75]);
