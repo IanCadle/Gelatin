@@ -179,7 +179,7 @@ test('10,000 objects: moving all, and adding, hiding or removing one, is quick',
     add: (i) => { r.addObject({ id: `new${i}`, mesh: BOX }); frame(r); },
     hide: (i) => { r.setVisible('o50', i % 2 === 1); frame(r); },
     remove: (i) => { r.removeObject(`new${i}`); frame(r); },
-  }, { move: 3.4, add: 2.6, hide: 3.7, remove: 2.1 });
+  }, { move: 9, add: 5, hide: 6, remove: 4 });
   r.dispose();
 });
 

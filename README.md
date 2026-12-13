@@ -39,14 +39,16 @@ WebGL 2 and the software renderer draw less than WebGPU: no HDR photos, added li
 
 ## Download size
 
-One ball on screen, minified and compressed with Brotli:
+One ball on screen, everything that is loaded until it shows, minified and compressed with Brotli:
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4 (WebGPU, WebGL 2 and software), `import { sphere }` | 104 KB |
-| the same, with `geom.sphere`, which brings every shape | 125 KB |
+| Gelatin 4, drawing with WebGPU | 84 KB |
+| Gelatin 4, drawing with WebGL 2 | 58 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
+
+The first download is 24 KB of that; the renderer follows when the page knows which one it needs. The bundler has to split code at `import()`, as Vite and Rollup do.
 
 `/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet` and `/agent` add nothing until you import them. `npm run build` prints every size.
 
