@@ -2,12 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MESHLET_VERTEX_STRIDE_FLOATS,
-  MESHLET_VERTEX_STRIDE_BYTES,
-  MESHLET_DESC_FLOATS,
   MESHLET_DESC_BYTES,
   MESHLET_INSTANCE_BYTES,
-  MESHLET_VIZ_MODES,
   MESHLET_OBJECT_CULL_WGSL,
   MESHLET_CULL_WGSL,
   MESHLET_SHADOW_WGSL,
@@ -197,12 +193,8 @@ test('meshlet WGSL: all shaders non-empty, free of WGSL reserved words & properl
 });
 
 test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pass & Hi-Z lifecycle', async () => {
-  assert.equal(MESHLET_VERTEX_STRIDE_FLOATS, 12);
-  assert.equal(MESHLET_VERTEX_STRIDE_BYTES, 48);
-  assert.equal(MESHLET_DESC_FLOATS, 20);
   assert.equal(MESHLET_DESC_BYTES, 80);
   assert.equal(MESHLET_INSTANCE_BYTES, 96);
-  assert.deepEqual(MESHLET_VIZ_MODES, { beauty: 0, clusters: 1, lod: 2 });
 
   const mesh = createHighPolyMeshletDemoMesh({ preset: 'sculpture', targetTriangles: 2048 });
   const asset = buildMeshletHierarchy(mesh, { maxLodLevels: 4 });

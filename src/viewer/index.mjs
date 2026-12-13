@@ -360,7 +360,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
           return { ...hit, x: Math.floor(px), y: Math.floor(py), view: i };
         } finally { picking--; }
       });
-      picks = next.catch(() => {});
+      picks = next.catch(() => { /* the caller of this pick is told; the next one goes on */ });
       return next;
     },
 
@@ -478,7 +478,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const total = Math.max(0, Number(seconds) || 0), steps = maxStep > 0 && total > maxStep ? Math.ceil(total / maxStep) : 1;
       for (let s = 0; s < steps; s++) { elapsed += total / steps; camera.update(total / steps); runTick(total / steps); }
       const rendered = draw();
-      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => {});
+      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost; `rendered` says what was drawn */ });
       return { time: elapsed, frameIndex: frames, rendered };
     },
 

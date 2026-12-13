@@ -7,12 +7,8 @@ import { packMaterialGpu } from '../gpu/material-pack.mjs';
 import { MaterialTextures, TEXTURE_SLOTS } from '../gpu/material-textures.mjs';
 import { clamp, mat4, normalizeMaterial, normalizeTransform, parseColorLinear, resolveUniquePickId, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 
-export const MESHLET_VERTEX_STRIDE_FLOATS = 12; // pos(3) + norm(3) + uv(2) + attr(4)
-export const MESHLET_VERTEX_STRIDE_BYTES = 48;
-export const MESHLET_DESC_FLOATS = 20;          // 5 x vec4 = 80 B
-export const MESHLET_DESC_BYTES = 80;
-export const MESHLET_INSTANCE_BYTES = 96;       // 6 x vec4 = 96 B
-export const MESHLET_VIZ_MODES = Object.freeze({ beauty: 0, clusters: 1, lod: 2 });
+export const MESHLET_DESC_BYTES = 80;           // 5 x vec4
+export const MESHLET_INSTANCE_BYTES = 96;       // 6 x vec4
 
 const ROOT_PARENT_ERROR = 1e9;
 const MAX_VISIBLE_CLUSTERS = 1 << 20; // 1,048,576 visible clusters (8 MB) -> 67M visible tris/frame

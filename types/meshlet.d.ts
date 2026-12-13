@@ -9,19 +9,10 @@ import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from '
 import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export declare const MESHLET_VERTEX_STRIDE_FLOATS: 12;
-export declare const MESHLET_VERTEX_STRIDE_BYTES: 48;
-export declare const MESHLET_DESC_FLOATS: 20;
 export declare const MESHLET_DESC_BYTES: 80;
 export declare const MESHLET_INSTANCE_BYTES: 96;
 
 export type MeshletVizMode = 'beauty' | 'clusters' | 'meshlets' | 'nanite' | 'lod' | 'heatmap' | 0 | 1 | 2;
-
-export declare const MESHLET_VIZ_MODES: Readonly<{
-  beauty: 0;
-  clusters: 1;
-  lod: 2;
-}>;
 
 export declare const MESHLET_OBJECT_CULL_WGSL: string;
 export declare const MESHLET_CULL_WGSL: string;

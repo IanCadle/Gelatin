@@ -921,7 +921,7 @@ export class WebGpuCinemaRenderer {
   /** What was drawn at this pixel. `reason` says why a miss means nothing: no picture was looked at. */
   pickAt(x, y) {
     const next = this._pickQueue.then(() => this._pick(clamp(Math.floor(x) || 0, 0, this.width - 1), clamp(Math.floor(y) || 0, 0, this.height - 1)));
-    this._pickQueue = next.catch(() => {});
+    this._pickQueue = next.catch(() => { /* the caller of this pick is told; the next one goes on */ });
     return next;
   }
 
