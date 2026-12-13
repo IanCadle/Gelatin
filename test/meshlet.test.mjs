@@ -297,7 +297,14 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
           if (m.has(id)) { m.get(id).resources?.destroy?.(); m.delete(id); }
         }
       },
-      expandShadowBounds(center, radius) { shadowBoundsCalls.push({ center, radius }); },
+      addPickPass(desc) {
+        const bgl = mockDevice.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries });
+        desc.createResources({ device: mockDevice, queue: mockQueue, bindGroupLayout: bgl, renderer: mockRenderer });
+      },
+      registerShadowBounds(id, getBounds) { shadowBoundsCalls.push(getBounds()); },
+      unregisterShadowBounds() {},
+      sceneMaterial: (i) => ({ slot: i, look: {} }),
+      pbrBaker: {},
       requestDepthResolve(on) { depthResolveCalls.push(on); },
       getResolvedDepthView() { return mockDepthView; },
       getPrevViewProj() { return prevVP; },
@@ -321,7 +328,7 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
 
     // Main render pass must use includeMainSceneBindGroup: true
     assert.equal(renderPasses.get('hero-draw').includeMainSceneBindGroup, true);
-    assert.ok(shadowBoundsCalls.length >= 1, 'Expected expandShadowBounds to be called on attach');
+    assert.ok(shadowBoundsCalls.length >= 1, 'the shadow maps are told how far the meshlets reach');
     assert.deepEqual(depthResolveCalls, [true]);
 
     // Shadow draw respects setCastShadow(bool)
@@ -341,6 +348,7 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
         return {
           setPipeline(p) { curPipe = p; },
           setBindGroup() {},
+          dispatchWorkgroupsIndirect() {},
           dispatchWorkgroups() { if (curPipe?.entryPoint?.startsWith('cs_hiz')) hiZDispatches++; },
           end() {},
         };
@@ -349,13 +357,13 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
 
     // Frame 0 (no prev depth -> 0 Hi-Z dispatches)
     cullPass.updateUniforms({ queue: mockQueue, width: 1280, height: 720, camera: {} });
-    cullPass.beforeDispatch(mockEnc);
+    cullPass.beforeDispatch({ encoder: mockEnc });
     assert.equal(hiZDispatches, 0);
 
     // Frame 1 (prev depth valid -> builds 512x256 10-mip Hi-Z pyramid!)
     hasPrevDepth = true;
     cullPass.updateUniforms({ queue: mockQueue, width: 1280, height: 720, camera: {} });
-    cullPass.beforeDispatch(mockEnc);
+    cullPass.beforeDispatch({ encoder: mockEnc });
     assert.equal(hiZDispatches, 10, 'Expected 1 copy + 9 downsample dispatches for 512x256 Hi-Z pyramid');
     const hizTex = createdTextures.find((t) => t.size[0] === 512 && t.size[1] === 256);
     assert.ok(hizTex && hizTex.format === 'r32float' && hizTex.mipLevelCount === 10);
@@ -365,7 +373,7 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
     assert.deepEqual(depthResolveCalls, [true, false]);
     const prevDispatches = hiZDispatches;
     cullPass.updateUniforms({ queue: mockQueue, width: 1280, height: 720, camera: {} });
-    cullPass.beforeDispatch(mockEnc);
+    cullPass.beforeDispatch({ encoder: mockEnc });
     assert.equal(hiZDispatches, prevDispatches);
 
     // Dispose cleans up all passes, dummy Hi-Z texture, and Hi-Z pyramid texture

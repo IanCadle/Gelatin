@@ -18,9 +18,12 @@ const sameSource = (a, b) => (a?._key ?? null) === (b?._key ?? null) && (a?.srgb
 const isImg = (b) => typeof HTMLImageElement !== 'undefined' && b instanceof HTMLImageElement;
 
 export class MaterialTextures {
-  /** `onReady` runs when pictures have arrived: the caller then runs `place` again. */
-  constructor(device, baker, { lazyBase = false, onReady }) {
-    this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
+  /**
+   * `onReady` runs when pictures have arrived: the caller then runs `place` again. `oneSet` keeps built-in and loaded
+   * pictures in the same arrays whatever their size, for a shader that binds only one set.
+   */
+  constructor(device, baker, { lazyBase = false, oneSet = false, onReady }) {
+    this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
     this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
     this.arrays = null; this.separate = false; this.layers = null; this.disposed = false;
     this.errors = []; this.ready = Promise.resolve();
@@ -136,7 +139,7 @@ export class MaterialTextures {
 
   build(size, usesBase) {
     const maxLayers = this.device.limits?.maxTextureArrayLayers ?? 256;
-    this.separate = usesBase && size > 1024;
+    this.separate = usesBase && !this.oneSet && size > 1024;
     const includeBase = usesBase && !this.separate, base = includeBase ? this.baker.layerCount : 0;
     let next = base;
     const fit = [];

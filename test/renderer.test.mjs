@@ -1,0 +1,336 @@
+// The WebGPU renderer on a stand-in for the graphics card: edits, shared materials and textures, settings, loss of the
+// card, custom passes and meshlets. test/live-edits.test.mjs covers the same edits through the viewer.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canvas, devices, install, log, memory } from './helpers/fake-gpu.mjs';
+import { difference, drawnObjects, frameOf } from './helpers/drawn.mjs';
+import { createPRNG, defineMaterial, geom, normalizeMaterial, packCompactScatter, stablePickId } from '../src/index.mjs';
+import { packMaterialGpu, WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
+import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
+
+let texel = 0;
+install({ readTexel: () => texel });
+const warnings = [];
+console.warn = (...a) => { warnings.push(a.join(' ')); };
+const warned = (pattern) => assert.ok(warnings.some((w) => pattern.test(w)), `a warning like ${pattern}; got:\n${warnings.slice(-4).join('\n')}`);
+
+const CAMERA = { eye: [4, 3, 20], target: [4, 0, 0] };
+const open = async (scene, opts = {}) => {
+  const r = new WebGpuCinemaRenderer({ environment: 'studio', ...opts });
+  await r.init(canvas()); await r.setScene(scene); await settle(r);
+  return r;
+};
+const frame = (r, time = 0) => r.render(CAMERA, time, { force: true });
+/** Draw until pictures and pipelines that were still on their way are there. */
+const settle = async (r) => { for (let i = 0; i < 3; i++) { frame(r); await r.whenTexturesReady(); await new Promise((done) => setTimeout(done, 1)); } };
+const drawn = async (r) => { await settle(r); log.calls.length = 0; frame(r); await r.pickAt(5, 5, CAMERA); return drawnObjects(log.calls); };
+
+const box = (w = 1) => geom.bevelBox(w, 1, 1, 0.04, 1), BOX = box(), BALL = geom.sphere(0.7, 10, 8);
+const skinned = () => { const m = box(), n = m.positions.length / 3; return { ...m, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => (i % 4 ? 0 : 1)) }; };
+const morphing = () => { const m = box(); return { ...m, morphTargets: [{ positions: m.positions.map((v) => v * 0.5) }, { positions: m.positions.map((v) => -v) }] }; };
+const picture = (n, size = 16) => ({ rgba: new Uint8Array(size * size * 4).fill(n), width: size, height: size });
+const glow = (n = 1) => defineMaterial(({ uniform, vec3 }) => { let r = uniform('glow', 0.25); for (let i = 1; i < n; i++) r = r.add(uniform(`part${i}`, 0.001)); return { color: vec3(0.5, 0.6, 0.2), roughness: r }; }, { id: 'glow' });
+const pose = (x) => Float32Array.from({ length: 16 }, (_, i) => (i % 5 === 0 ? 1 : i === 12 ? x : 0));
+
+// --- one record per object ---
+
+const PICTURES = [40, 80, 120, 160].map((n) => picture(n)), MESHES = [BOX, BALL, box(2), geom.torus(0.6, 0.2, 10, 8)], SKINNED = skinned();
+const MATERIALS = () => [
+  { id: 'red', color: '#c00' }, { id: 'blue', color: '#00c', baseColorTexture: PICTURES[0] }, { id: 'glass', transmission: 0.9 },
+  { id: 'leaf', alphaCutoff: 0.5, doubleSided: true }, { id: 'smoke', opacity: 0.4 }, { ...glow(), id: 'glow' },
+];
+const copyOf = (o) => ({ ...o, transform: structuredClone(o.transform), ...(typeof o.material === 'object' ? { material: { ...o.material } } : {}) });
+const whole = (w) => ({ environment: 'studio', materials: w.materials.map((m) => ({ ...m })), objects: w.objects.map(copyOf), skins: [{ id: 'bones', jointMatrices: w.pose }], lights: w.lights });
+const materialOf = (w, o) => (typeof o.material === 'object' ? o.material : w.materials.find((m) => m.id === o.material));
+
+/** Each edit changes the renderer and the plain description `w` in the same way, and returns its name. */
+const EDITS = {
+  add(r, w, rnd) { const o = newObject(w, rnd); w.objects.push(o); assert.equal(r.addObject(copyOf(o)), true); return `add ${o.id}`; },
+  addCharacter(r, w, rnd) { const o = { ...newObject(w, rnd), mesh: SKINNED, material: 'red', skin: 'bones' }; w.objects.push(o); assert.equal(r.addObject(copyOf(o)), true); return `add character ${o.id}`; },
+  remove(r, w, rnd) { if (w.objects.length < 3) return ''; const [o] = w.objects.splice(rnd(w.objects.length), 1); w.gone.push(o); assert.equal(r.removeObject(o.id), true); return `remove ${o.id}`; },
+  comeBack(r, w) { const o = w.gone.pop(); if (!o) return ''; w.objects.push(o); assert.equal(r.addObject(copyOf(o)), true); return `bring back ${o.id}`; },
+  move(r, w, rnd) {
+    const moved = w.objects.filter(() => rnd(2)).map((o) => { o.transform = { pos: [rnd(9), rnd(3), 0], rot: [0, rnd(3), 0], scale: [rnd(2) ? 1 : -1, 1, 1] }; return { id: o.id, ...structuredClone(o.transform) }; });
+    assert.equal(r.updateTransforms(moved), moved.length); return `move ${moved.map((m) => m.id)}`;
+  },
+  show(r, w, rnd) { const o = w.objects[rnd(w.objects.length)]; o.visible = rnd(2) === 1; r.setVisible(o.id, o.visible); return `${o.visible ? 'show' : 'hide'} ${o.id}`; },
+  mesh(r, w, rnd) { const o = w.objects[rnd(w.objects.length)]; if (o.mesh === SKINNED) return ''; o.mesh = MESHES[rnd(MESHES.length)]; r.setMesh(o.id, o.mesh); return `mesh ${o.id}`; },
+  material(r, w, rnd) { const m = w.materials[rnd(2)], patch = { color: [rnd(9) / 9, 0.5, 0.1], roughness: rnd(9) / 9 }; Object.assign(m, patch); r.updateMaterial(m.id, { ...patch }); return `material ${m.id}`; },
+  ownMaterial(r, w, rnd) {
+    const o = w.objects[rnd(w.objects.length)], patch = { metallic: rnd(9) / 9 };
+    const m = materialOf(w, o); o.material = { ...m, ...patch, id: `${m.id}:${o.id}`.replace(`:${o.id}:${o.id}`, `:${o.id}`) };
+    r.updateMaterial(o.id, patch); return `material of ${o.id}`;
+  },
+  picture(r, w, rnd) { const m = w.materials[rnd(2)]; m.baseColorTexture = rnd(4) ? PICTURES[rnd(4)] : null; r.setTexture(m.id, 'baseColorTexture', m.baseColorTexture); return `picture ${m.id}`; },
+  uniform(r, w, rnd) { const m = w.materials[5], value = rnd(9) / 9; m.uniforms = { glow: value }; assert.equal(r.setUniform('glow', 'glow', value), true); return `glow ${value}`; },
+  pose(r, w, rnd) { w.pose = pose(rnd(5)); r.updateSkinMatrices('bones', w.pose); return 'pose'; },
+  lights(r, w, rnd) { w.lights = Array.from({ length: rnd(4) }, (_, i) => ({ type: 'point', pos: [i, 2, 0], color: '#fff', intensity: 2 })); r.setLights(w.lights); return `${w.lights.length} lights`; },
+};
+const newObject = (w, rnd) => { const i = w.next++; return { id: `o${i}`, mesh: MESHES[rnd(MESHES.length)], material: w.materials[rnd(6)].id, transform: { pos: [i, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] }, castShadow: rnd(4) > 0 }; };
+
+test('a scene built by any edits equals the same scene loaded whole', async () => {
+  for (let seed = 1; seed <= 10; seed++) {
+    const prng = createPRNG(`records ${seed}`), rnd = (n) => Math.floor(prng.next() * n), names = Object.keys(EDITS), done = [];
+    const w = { next: 0, objects: [], gone: [], materials: MATERIALS(), pose: pose(0), lights: [] };
+    for (let i = 0; i < 5; i++) w.objects.push(newObject(w, rnd));
+    w.objects.push({ ...newObject(w, rnd), mesh: SKINNED, material: 'red', skin: 'bones' });
+    const live = await open(whole(w));
+    log.errors.length = 0;
+    for (let i = 0; i < 40; i++) { done.push(EDITS[names[rnd(names.length)]](live, w, rnd)); if (rnd(6) === 0) frame(live); if (rnd(15) === 0) await settle(live); }
+    const a = await drawn(live), fresh = await open(whole(w)), b = await drawn(fresh), story = `seed ${seed}: ${done.filter(Boolean).join(', ')}`;
+    assert.deepEqual(log.errors, [], story);
+    assert.equal(difference(a, b), '', story);
+    live.dispose(); fresh.dispose();
+  }
+});
+
+test('add() refuses an id that is taken and a material that does not exist', async () => {
+  const r = await open({ materials: [{ id: 'red' }], objects: [{ id: 'a', mesh: BOX, material: 'red' }] });
+  assert.equal(r.addObject({ id: 'a', mesh: BALL }), false);
+  warned(/"a".*already/);
+  assert.equal(r.addObject({ id: 'b', mesh: BALL, material: 'redd' }), false);
+  warned(/unknown material "redd".*"red"/);
+  assert.equal(r.addObject({ id: 'b', mesh: BALL, materialIndex: 7 }), false);
+  assert.equal(r.addObject({ id: 'b' }), false);
+  assert.deepEqual(Object.keys(await drawn(r)), [String(stablePickId('a'))]);
+  r.dispose();
+});
+
+test('characters added live move with their bones and shapes', async () => {
+  const r = await open({ materials: [], objects: [{ id: 'floor', mesh: BOX }], skins: [{ id: 'bones', jointMatrices: pose(0) }] });
+  assert.equal(r.addObject({ id: 'hero', mesh: skinned(), skin: 'bones' }), true);
+  assert.equal(r.addObject({ id: 'face', mesh: morphing() }), true);
+  const look = async (id) => JSON.stringify((await drawn(r))[stablePickId(id)]);
+  const hero = await look('hero'), face = await look('face');
+  assert.match(hero, /"joints"/);
+  assert.equal(r.updateSkinMatrices('hero', pose(3)), true);
+  assert.notEqual(await look('hero'), hero, 'by object id');
+  const moved = await look('hero');
+  r.updateSkinMatrices('bones', pose(4));
+  assert.notEqual(await look('hero'), moved, 'by skin id');
+  assert.equal(r.updateMorphWeights('face', [0.5, 0]), true);
+  assert.notEqual(await look('face'), face);
+  assert.equal(r.updateSkinMatrices('nobody', pose(1)), false);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+// --- shared materials and pictures ---
+
+test('a material edit by object id gives that object its own copy', async () => {
+  const r = await open({ materials: [{ id: 'red', color: '#f00' }], objects: [{ id: 'a', mesh: BOX, material: 'red' }, { id: 'b', mesh: BOX, material: 'red' }] });
+  const color = async (id) => (await drawn(r))[stablePickId(id)].looks[0].material.values.slice(0, 3);
+  r.updateMaterial('a', { color: '#00f' });
+  assert.deepEqual([await color('a'), await color('b')], [[0, 0, 1], [1, 0, 0]]);
+  r.updateMaterial('red', { color: '#0f0' });
+  assert.deepEqual([await color('a'), await color('b')], [[0, 0, 1], [0, 1, 0]]);
+  r.dispose();
+});
+
+test('200 chunk swaps and 60 textured swaps leave nothing behind', async () => {
+  const r = await open({ materials: [{ id: 'ground' }], objects: [{ id: 'floor', mesh: BOX, material: 'ground' }] });
+  const counts = () => { const t = r.getTelemetry(); return { memory: memory(devices.at(-1)), objects: t.objects, batches: t.batches, triangles: t.triangles }; };
+  const chunk = (i) => { assert.equal(r.addObject({ id: `chunk${i}`, mesh: geom.sphere(1 + (i % 7) / 10, 12, 10), material: { id: `dirt${i}`, color: '#420' } }), true); };
+  const sign = (i) => { assert.equal(r.addObject({ id: `sign${i}`, mesh: BOX, material: { id: `paper${i}`, baseColorTexture: picture(i, 32), emissiveTexture: picture(i + 1, 32) } }), true); };
+  const swap = async (from, to) => {
+    for (let i = from; i < to; i++) { chunk(i); r.removeObject(`chunk${i - 1}`); frame(r); }
+  };
+  const swapSigns = async (from, to) => { for (let i = from; i < to; i++) { sign(i); r.removeObject(`sign${i - 1}`); frame(r); if (i % 10 === 0) await settle(r); } };
+  chunk(0); sign(0); await swap(1, 9); await swapSigns(1, 5); await settle(r);
+  const start = counts();
+  await swap(9, 210); await swapSigns(5, 66); await settle(r);
+  // Chunk 209 and chunk 8 differ in size, so compare on the same one.
+  assert.equal(r.setMesh('chunk209', geom.sphere(1 + (8 % 7) / 10, 12, 10)), true); await settle(r);
+  assert.deepEqual(counts(), start);
+  assert.deepEqual(log.errors, []);
+  assert.deepEqual(r.getLoadErrors(), []);
+  r.dispose();
+  assert.deepEqual(memory(devices.at(-1)), { buffers: 0, textures: 0, bytes: 0 });
+});
+
+test('10,000 objects: moving all, and adding, hiding or removing one, is quick', async (t) => {
+  const n = 10000, objects = Array.from({ length: n }, (_, i) => ({ id: `o${i}`, mesh: i % 2 ? BOX : BALL, transform: { pos: [i % 100, 0, Math.floor(i / 100)] } }));
+  const r = await open({ materials: [{}], objects });
+  // The best of several runs: other programs on this machine only ever make it slower.
+  const best = (runs, work) => { let ms = Infinity; for (let i = 0; i < runs; i++) { const start = performance.now(); work(i); ms = Math.min(ms, performance.now() - start); } return ms; };
+  const lists = [0, 1].map((y) => objects.map((o, i) => ({ id: o.id, pos: [i % 100, y, Math.floor(i / 100)] })));
+  const times = {
+    move: best(12, (i) => { assert.equal(r.updateTransforms(lists[i % 2]), n); }),
+    add: best(12, (i) => { r.addObject({ id: `new${i}`, mesh: BOX }); frame(r); }) - best(12, () => frame(r)),
+    hide: best(12, (i) => { r.setVisible('o50', i % 2 === 0); frame(r); }) - best(12, () => frame(r)),
+    remove: best(12, (i) => { r.removeObject(`new${i}`); frame(r); }) - best(12, () => frame(r)),
+  };
+  t.diagnostic(Object.entries(times).map(([k, v]) => `${k} ${v.toFixed(2)} ms`).join(', '));
+  assert.ok(times.move < 10, `moving all took ${times.move.toFixed(1)} ms`);
+  for (const k of ['add', 'hide', 'remove']) assert.ok(times[k] < 4, `${k} took ${times[k].toFixed(1)} ms`);
+  r.dispose();
+});
+
+// --- material settings ---
+
+test('setUniform() takes every uniform a material has, and refuses wrong names and values', async () => {
+  const r = await open({ materials: [glow(40)], objects: [{ id: 'a', mesh: BOX, material: 'glow' }] });
+  const before = JSON.stringify(await drawn(r));
+  assert.equal(r.setUniform('glow', 'part39', 0.5), true);
+  assert.notEqual(JSON.stringify(await drawn(r)), before, 'the last of 40 arrives');
+  assert.equal(r.setUniform('glow', 'glwo', 1), false);
+  warned(/glwo.*glow/);
+  for (const bad of [NaN, 'bright', [1, 2], null]) assert.equal(r.setUniform('glow', 'glow', bad), false, String(bad));
+  assert.equal(r.setUniform('nothing', 'glow', 1), false);
+  r.dispose();
+});
+
+test('packMaterialGpu writes where the pictures are, and whole settings', () => {
+  const out = packMaterialGpu(normalizeMaterial({ color: '#f00', opacity: 0.5, unlit: true }), new Float32Array(40), 0, { images: { layer: 12, flags: 3 } });
+  assert.deepEqual([...out.subarray(0, 3)], [1, 0, 0]);
+  assert.equal(out[12], 12);
+  assert.equal(out[39] & 255, 1 | 2 | 4 | 8);
+  assert.equal((out[39] >> 8) / 4095, 2048 / 4095);
+});
+
+// --- settings and loss of the card ---
+
+test('everything that was set is still set after the graphics card was lost', async () => {
+  const given = { materials: [{ id: 'red', color: '#f00', baseColorTexture: PICTURES[1] }], objects: [{ id: 'a', mesh: BOX, material: 'red' }, { id: 'hero', mesh: skinned(), skin: 'bones' }], skins: [{ id: 'bones', jointMatrices: pose(1) }] };
+  let back; const restored = new Promise((done) => { back = done; });
+  const r = await open(given, { onDeviceRestored: () => back() });
+  r.setEnvironment({ preset: 'sunset', exposure: 2.5, fogDensity: 0.02 });
+  r.setLights([{ type: 'point', pos: [0, 3, 0], color: '#f00', intensity: 9 }, { type: 'spot', pos: [2, 3, 0], target: [0, 0, 0], color: '#0f0', intensity: 5 }]);
+  r.setAOVMode('normal');
+  await r.setTAA(true); await r.setSSR(true, 0.7);
+  const passes = [];
+  for (const kind of ['Compute', 'Render', 'Shadow', 'Pick']) r[`add${kind}Pass`]({ id: `my${kind}`, wgsl: '@compute fn main(){}', createResources: () => { passes.push(kind); return {}; }, draw() {} });
+  const look = async () => { await settle(r); log.calls.length = 0; r._taaIndex = 0; r._prevViewProj = null; frame(r); const f = frameOf(log.calls); await r.pickAt(5, 5, CAMERA); return { objects: drawnObjects(log.calls), settings: f.slice(32, 48).concat(f.slice(64)) }; };
+  const before = await look(), old = devices.at(-1);
+  old.lose({ reason: 'unknown', message: 'test' });
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(r.deviceLost || r.getTelemetry().deviceLost, true);
+  // Edits made meanwhile count too.
+  r.updateTransform('a', { pos: [2, 0, 0] });
+  await restored;
+  assert.notEqual(devices.at(-1), old);
+  r.updateTransform('a', { pos: [0, 0, 0] });
+  const after = await look();
+  assert.equal(difference(after.objects, before.objects), '');
+  assert.equal(r.lightCount, 2);
+  assert.equal(r.environment.exposure, 2.5);
+  assert.equal(r.getTelemetry().aovMode, 'normal');
+  assert.deepEqual(passes, ['Compute', 'Render', 'Shadow', 'Pick', 'Compute', 'Render', 'Shadow', 'Pick']);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+test('a scene without an environment does not keep the one before', async () => {
+  const r = await open({ environment: { preset: 'night', exposure: 3 }, objects: [{ id: 'a', mesh: BOX }] }, { environment: undefined });
+  const night = r.environment;
+  await r.setScene({ objects: [{ id: 'a', mesh: BOX }] });
+  assert.notDeepEqual(r.environment, night);
+  assert.notEqual(r.environment.exposure, 3);
+  r.setEnvironment({ fogDensity: 0.5 }); r.setEnvironment({ exposure: 2 });
+  assert.deepEqual([r.environment.fogDensity, r.environment.exposure], [0.5, 2], 'setEnvironment() changes only what it names');
+  r.dispose();
+});
+
+// --- picking and custom passes ---
+
+test('a picked plant names its own layer, however many there are', async () => {
+  const layer = (id, n) => ({ id, mesh: BOX, count: n, records: packCompactScatter(Array.from({ length: n }, (_, i) => ({ pos: [i, 0, 0] }))) });
+  const r = await open({ objects: [{ id: 'a', mesh: BOX }], scatterLayers: [layer('grass', 5), layer('stones', 3), layer('trees', 7)] });
+  log.calls.length = 0; await r.pickAt(5, 5, CAMERA);
+  // What the pick shader writes: a fixed start, the low half of the record's third word, and its place in the layer.
+  const records = log.calls.filter((c) => c.kind === 'drawIndexedIndirect').map((c) => c.groups[1].entries.map((e) => new Uint32Array(e.resource.buffer.mem.slice().buffer)).find((w) => [5, 3, 7].includes(w.length / 8)));
+  assert.equal(records.length, 3);
+  for (const words of records) for (const i of [0, words.length / 8 - 1]) {
+    texel = 0x100000 + (words[i * 8 + 6] & 0xffff) + i;
+    const hit = await r.pickAt(5, 5, CAMERA);
+    assert.deepEqual([hit.id, hit.instanceIndex, hit.isScatter], [{ 5: 'grass', 3: 'stones', 7: 'trees' }[words.length / 8], i, true]);
+  }
+  r.dispose();
+});
+
+test('a custom pass can widen the sun shadows and name what it draws', async () => {
+  const r = await open({ objects: [{ id: 'a', mesh: BOX }] });
+  frame(r);
+  assert.equal(r.isInShadowRange([60, 0, 0]), false);
+  r.registerShadowBounds('mine', () => ({ center: [60, 0, 0], radius: 5 }));
+  r.addPickPass({ id: 'mine', wgsl: '//', draw() {}, resolvePick: (id) => (id === 77 ? { id: 'my thing', objectId: 'my thing' } : null) });
+  frame(r);
+  assert.equal(r.isInShadowRange([60, 0, 0]), true);
+  texel = 77;
+  assert.equal((await r.pickAt(5, 5, CAMERA)).id, 'my thing');
+  r.unregisterShadowBounds('mine'); r.removeCustomPass('mine'); frame(r);
+  assert.equal(r.isInShadowRange([60, 0, 0]), false);
+  r.dispose();
+});
+
+// --- meshlets ---
+
+const ASSET = buildMeshletHierarchy(geom.sphere(1, 24, 16), { maxLodLevels: 3 });
+const indirect = () => log.calls.filter((c) => c.kind === 'drawIndirect');
+const bound = (call, at) => call.groups[1].entries.find((e) => e.binding === at).resource;
+
+test('meshlets are drawn, cast shadows, are picked by name, and leave nothing behind', async () => {
+  const r = await open({ materials: [{ id: 'red' }], objects: [{ id: 'a', mesh: BOX, material: 'red' }] });
+  await r.pickAt(5, 5, CAMERA); // makes the pictures that picking draws into
+  log.errors.length = 0;
+  const start = memory(devices.at(-1));
+  const rt = attachMeshletRuntime(r, ASSET, { id: 'rocks', instances: [{ id: 'rock', pos: [60, 0, 0] }, { pos: [0, 0, 0], color: '#0f0' }], occlusionCulling: true });
+  await settle(r); log.calls.length = 0; frame(r);
+  assert.equal(indirect().length, 3, 'once on screen and once in each sun shadow map');
+  assert.equal(r.isInShadowRange([60, 0, 0]), true);
+  const pickIds = new Uint32Array(bound(indirect().at(-1), 4).buffer.mem.slice().buffer);
+  texel = pickIds[19];
+  const hit = await r.pickAt(5, 5, CAMERA);
+  assert.deepEqual([hit.hit, hit.id, hit.runtimeId, hit.instanceIndex], [true, 'rock', 'rocks', 0]);
+  rt.updateInstances(Array.from({ length: 900 }, (_, i) => ({ pos: [i, 0, 0] })));
+  rt.setCastShadow(false); log.calls.length = 0; frame(r);
+  assert.equal(indirect().length, 1);
+  assert.equal(r.isInShadowRange([60, 0, 0]), false);
+  assert.equal((await rt.readStats()).totalClusters, 900 * ASSET.stats.totalMeshlets);
+  rt.dispose(); await settle(r);
+  assert.deepEqual(memory(devices.at(-1)), start);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+test('meshlets follow a scene material wherever the renderer keeps it', async () => {
+  const r = await open({ objects: [{ id: 'a', mesh: BOX, material: { id: 'own' } }] });
+  const rt = attachMeshletRuntime(r, ASSET, { instances: [{ materialIndex: 1 }] });
+  const color = async () => {
+    await settle(r); log.calls.length = 0; frame(r);
+    return { slot: new Uint32Array(bound(indirect().at(-1), 4).buffer.mem.slice().buffer)[18], look: r.sceneMaterial(1)?.look.color };
+  };
+  await r.setScene({ materials: [{ id: 'red', color: '#f00' }, { id: 'blue', color: '#00f' }], objects: [{ id: 'b', mesh: BOX, material: { id: 'extra' } }, { id: 'a', mesh: BOX, material: 'blue' }] });
+  let now = await color();
+  assert.equal(now.slot, r.sceneMaterial(1).slot);
+  assert.deepEqual([...now.look], [0, 0, 1]);
+  await r.setScene({ materials: [{ id: 'x' }], objects: [{ id: 'a', mesh: BOX }] });
+  now = await color();
+  warned(/no material 1/);
+  rt.dispose(); r.dispose();
+});
+
+test('meshlets load textures of their own with the loader of the scene, and survive the loss of the card', async () => {
+  let back; const restored = new Promise((done) => { back = done; });
+  const r = await open({ objects: [{ id: 'a', mesh: BOX }] }, { onDeviceRestored: () => back() });
+  const rt = attachMeshletRuntime(r, ASSET, { materials: [{ id: 'paint', color: '#fff', baseColorTexture: PICTURES[2] }, { id: 'stone', texture: 'rock' }] });
+  const look = async () => {
+    await rt.whenTexturesReady(); await settle(r); log.calls.length = 0; frame(r);
+    const call = indirect().at(-1), f = new Float32Array(bound(call, 6).buffer.mem.slice().buffer);
+    return { picture: bound(call, 7).tex.content.get(`${f[12]}/0`), flags: f[39], builtIn: f[40 + 12] };
+  };
+  const first = await look();
+  assert.ok(first.picture && first.picture !== 'empty');
+  assert.equal(first.flags & 1, 1);
+  assert.equal(first.builtIn, 1);
+  assert.equal(rt.updateMaterial(0, { baseColorTexture: PICTURES[3] }), true);
+  const second = await look();
+  assert.notEqual(second.picture, first.picture);
+  devices.at(-1).lose({ reason: 'unknown', message: 'test' });
+  await restored;
+  assert.deepEqual(await look(), second);
+  assert.deepEqual(rt.getLoadErrors(), []);
+  assert.deepEqual(log.errors, []);
+  rt.dispose(); r.dispose();
+  assert.deepEqual(memory(devices.at(-1)), { buffers: 0, textures: 0, bytes: 0 });
+});
