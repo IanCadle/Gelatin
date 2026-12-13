@@ -103,6 +103,7 @@ An old setting name warns in the console and says what to write; a removed funct
 | `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |
 | `on` and `against` for a subject with a `pos` | moved it to the middle of the target | keep its place across the target. Leave `pos` out for the middle |
 | Distance of `on` and `against` | between boxes | between the real shapes |
+| `on` and `against` for a shape drawn from a corner, such as text | put its origin in the middle of the target | puts its middle there |
 | `meta.camera` with `position`, `lookAt` or `fov` | ignored | warns. Write `eye`, `target`, `fovDeg` |
 | World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
 | Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |

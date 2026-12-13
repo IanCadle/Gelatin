@@ -167,6 +167,7 @@ function viewOfDocument(raw, context, lint) {
 // Notes of the solver about rules that hold, but may look wrong.
 const LAYOUT_HINTS = {
   against_not_flush: 'Set alignYaw: true on the constraint, or turn the object, so that the two faces meet flat',
+  span_end_inside: 'Give the object a socket on its top and span to "id.socket", span to a point, or set elevationOffset on the span',
   span_abutment_delta_y: 'Set slopePitch: true on the span, or bring both ends to the same height',
 };
 

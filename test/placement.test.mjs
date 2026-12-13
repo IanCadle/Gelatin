@@ -76,6 +76,17 @@ test('on() and against() touch the real shape, not its box', () => {
   near(cups.get('b').matrix[12], Math.sqrt(3), 5e-3, 'post beside a post');
 });
 
+test('text sits in the middle of a board, and a deck that ends inside its supports is pointed out', () => {
+  const word = { generator: 'text3D', params: { text: 'STOP', size: 0.2, depth: 0.02 } }; // drawn from its bottom edge
+  const sign = drawn(doc({ board: box(2, 1, 0.1, { pos: [1, 2, 0] }), word }, rule('against', 'word', 'board', { side: '+z' })));
+  const middle = (o) => [0, 1].map((k) => { const c = corners(o).map((p) => p[k]); return (Math.min(...c) + Math.max(...c)) / 2; });
+  middle(sign.get('word')).forEach((v, k) => near(v, [1, 2][k], 1e-6, 'middle of the word'));
+
+  const posts = { a: box(1, 2, 1, { pos: [-5, 1, 0] }), b: box(1, 2, 1, { pos: [5, 1, 0] }), deck: box(1, 0.2, 1) };
+  const hints = (more) => codes(lintScene(doc(posts, { kind: 'span', subject: 'deck', from: 'a', to: 'b', ...more }))).filter((c) => c === 'SPAN_END_INSIDE').length;
+  assert.deepEqual([hints(), hints({ elevationOffset: 1 }), hints({ from: [-5, 2, 0], to: [5, 2, 0] })], [2, 0, 0]);
+});
+
 test('a thing that would land beside its target is an error that says what to do', () => {
   const { conflicts } = evaluateIR(doc({ t: box(1, 1, 1), a: box(0.2, 0.2, 0.2, { pos: [4, 0, 0] }) }, rule('on', 'a', 't')));
   assert.equal(conflicts.length, 1);
