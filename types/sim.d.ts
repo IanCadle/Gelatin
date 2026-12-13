@@ -6,7 +6,7 @@
  * first-class optional `@dimforge/rapier3d-compat` rigid-body physics adapter.
  */
 
-import type { MeshData, NumericArray, PRNG, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
+import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
 export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
@@ -336,24 +336,10 @@ export interface SpatialWorldOptions {
   maxBodies?: number;
 }
 
-export interface PhysicsSyncViewerLike {
-  updateTransform(idOrIndex: string | number, transformOrMatrix: NumericArray | Record<string, unknown>): unknown;
+/** The part of a viewer that `syncToScene()` uses. */
+export interface TransformSink {
+  updateTransforms(edits: ReadonlyArray<{ id: string; pos: Vec3; quat: Quat }>): unknown;
 }
-
-export interface PhysicsSyncSceneLike {
-  objects?: Array<{
-    id?: string;
-    /** Written instead of the fields below when present. A null `quat`, as scene.add() leaves it, gets a new quaternion. */
-    transform?: { pos?: Vec3; rot?: Vec3; quat?: Quat | null; scale?: Vec3 };
-    pos?: Vec3;
-    quat?: Quat | null;
-    scale?: Vec3;
-    matrix?: Float32Array | number[];
-  }>;
-}
-
-export type SyncSceneTarget = PhysicsSyncSceneLike | PhysicsSyncSceneLike['objects'];
-export type SyncSceneOptions = number | PhysicsSyncViewerLike | { alpha?: number; viewer?: PhysicsSyncViewerLike | null };
 
 /** Zero-dependency spatial query, BVH, heightfield, kinematic, trigger, and swept-capsule world (no rigid-body solver). */
 export interface SpatialWorld {
@@ -382,7 +368,11 @@ export interface SpatialWorld {
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
-  syncToScene(scene: SyncSceneTarget, alphaOrViewer?: SyncSceneOptions, viewer?: PhysicsSyncViewerLike | null): number;
+  /**
+   * Puts every scene object where the body with its id is, and moves it on screen when the viewer is given.
+   * `alpha` from 0 to 1 is how far between the last two steps. Returns how many objects were placed.
+   */
+  syncToScene(scene: Pick<GelatinScene, 'objects'>, alpha?: number, viewer?: TransformSink | null): number;
   snapshot(): SpatialSnapshot;
   restore(snap: SpatialSnapshot): void;
   dispose(): void;
@@ -427,15 +417,14 @@ export interface PhysicsWorld {
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
-  syncToScene(scene: SyncSceneTarget, alphaOrViewer?: SyncSceneOptions, viewer?: PhysicsSyncViewerLike | null): number;
+  /**
+   * Puts every scene object where the body with its id is, and moves it on screen when the viewer is given.
+   * `alpha` from 0 to 1 is how far between the last two steps. Returns how many objects were placed.
+   */
+  syncToScene(scene: Pick<GelatinScene, 'objects'>, alpha?: number, viewer?: TransformSink | null): number;
   snapshot(): RapierSnapshot;
   restore(snap: RapierSnapshot): void;
   dispose(): void;
-}
-
-export interface AttachedRapierPhysicsWorld extends PhysicsWorld {
-  /** Sync all bodies into the bound scene (and live viewer GPU transforms if attached). */
-  sync(alpha?: number): number;
 }
 
 export interface CharacterControllerOptions {
@@ -526,35 +515,6 @@ export declare class FixedTimestepLoop {
   restore(snap: FixedLoopSnapshot): void;
 }
 
-export interface SeededRngSnapshot {
-  schema: 'gelatin.sim.v1';
-  kind: 'rng';
-  state: number;
-}
-
-/** Core's `PRNG` with the same snapshot and restore as everything else here. */
-export interface SeededRng extends PRNG {
-  snapshot(): SeededRngSnapshot;
-  restore(snap: SeededRngSnapshot): void;
-}
-
-export interface ReplayData<T = unknown> {
-  schema: 'gelatin.sim.v1';
-  kind: 'replay';
-  meta: Record<string, unknown>;
-  frames: Array<{ tick: number; input: T }>;
-}
-
-export interface ReplayRecorder<T = unknown> {
-  readonly length: number;
-  record(tick: number, input: T): void;
-  getInput(tick: number): T | null;
-  hasTick(tick: number): boolean;
-  reset(): void;
-  export(): ReplayData<T>;
-  import(data: ReplayData<T>): void;
-}
-
 export interface InputPointerState {
   x: number;
   y: number;
@@ -609,9 +569,6 @@ export interface CreatePhysicsWorldOptions extends RapierPhysicsWorldOptions {
 /** Build a flat spatial-midpoint BVH over static triangle geometry for fast trimesh raycasts and sweeps. */
 export declare function buildTrimeshBVH(positions: NumericArray, indices?: NumericArray | null): TrimeshBVH;
 
-/** Alias for `buildTrimeshBVH`. */
-export declare const createBVH: typeof buildTrimeshBVH;
-
 /** Build a standalone heightfield collider supporting exact 2D-DDA raycasts and height/normal sampling. */
 export declare function createHeightfieldCollider(desc: HeightfieldShapeSpec): HeightfieldCollider;
 
@@ -637,12 +594,6 @@ export declare function sphereCast(
 /** Create a deterministic fixed-timestep simulation loop. */
 export declare function createFixedLoop(opts?: FixedLoopOptions | number): FixedTimestepLoop;
 
-/** Create a deterministic, snapshot-capable PRNG (Mulberry32). */
-export declare function createSeededRng(seed?: number | string): SeededRng;
-
-/** Create a per-tick input replay recorder with JSON-serializable export/import. */
-export declare function createReplayRecorder<T = unknown>(opts?: { meta?: Record<string, unknown> }): ReplayRecorder<T>;
-
 /** Create a headless-safe keyboard/pointer input manager with action bindings and snapshot/restore. */
 export declare function createInputManager(target?: EventTarget | null, opts?: InputManagerOptions): InputManager;
 
@@ -664,11 +615,3 @@ export declare function createRapierPhysicsWorld(RAPIER: unknown, opts?: RapierP
  */
 export declare function createPhysicsWorld(opts?: CreatePhysicsWorldOptions): PhysicsWorld;
 export declare function createPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
-
-/** Create a Rapier physics world bound to a Gelatin scene and optional viewer, adding `world.sync(alpha?)`. */
-export declare function attachRapierPhysics(
-  RAPIER: unknown,
-  scene: SyncSceneTarget | ({ scene?: SyncSceneTarget; viewer?: PhysicsSyncViewerLike | null } & RapierPhysicsWorldOptions),
-  viewerOrOpts?: PhysicsSyncViewerLike | RapierPhysicsWorldOptions | null,
-  opts?: RapierPhysicsWorldOptions,
-): AttachedRapierPhysicsWorld;

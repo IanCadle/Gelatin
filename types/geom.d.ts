@@ -31,11 +31,6 @@ export interface LatheOptions {
   phiLength?: number;
 }
 
-export interface TriangulatePolygon2DResult {
-  vertices: Vec2[];
-  triangles: number[];
-}
-
 export interface Extrude2DOptions {
   bevelSize?: number;
   bevelSegs?: number;
@@ -193,8 +188,6 @@ export declare function plane(w?: number, d?: number, segX?: number, segZ?: numb
 
 /** Axis-symmetric surface of revolution around Y with crease splitting and arc-length UVs. */
 export declare function lathe(profile2D: readonly Point2D[], segs?: number, opts?: LatheOptions): MeshData;
-/** Triangulate a 2D simple polygon (with optional holes) via Eberly hole bridging + ear clipping. */
-export declare function triangulatePolygon2D(outerRaw: readonly Point2D[], holesRaw?: readonly (readonly Point2D[])[]): TriangulatePolygon2DResult;
 /** Extrude a 2D polygon with optional holes and quarter-circle bevels. */
 export declare function extrude2D(points2D: readonly Point2D[], depth?: number, opts?: Extrude2DOptions): MeshData;
 /** Loft a smooth 3D mesh through a sequence of cross-section rings. */
@@ -237,7 +230,6 @@ export declare const geom: {
   readonly plane: typeof plane;
   readonly lathe: typeof lathe;
   readonly extrude2D: typeof extrude2D;
-  readonly triangulatePolygon2D: typeof triangulatePolygon2D;
   readonly loftSpline: typeof loftSpline;
   readonly tubeSpline: typeof tubeSpline;
   readonly involuteGear: typeof involuteGear;

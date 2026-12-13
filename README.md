@@ -4,8 +4,9 @@ A 3D engine for the web that people and AI agents can both use well. You describ
 
 - **AI agents:** read [llms.txt](./llms.txt) first. It is short, and it is enough to build a scene.
 - **Recipes to copy:** [llms-cookbook.txt](./llms-cookbook.txt).
+- **Old code that no longer works:** [CHANGELOG.md](./CHANGELOG.md), as tables of old and new names.
 
-Every code block in these files is run by the tests.
+Every code block in this file, `llms.txt` and the cookbook is run by the tests.
 
 ```js
 import { createScene, geom, mountViewer } from '@gelatin/engine';
@@ -42,8 +43,8 @@ One ball on screen, minified and compressed with Brotli:
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4 (WebGPU, WebGL 2 and software), `import { sphere }` | 107 KB |
-| the same, with `geom.sphere`, which brings every shape | 129 KB |
+| Gelatin 4 (WebGPU, WebGL 2 and software), `import { sphere }` | 104 KB |
+| the same, with `geom.sphere`, which brings every shape | 125 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 
@@ -66,6 +67,7 @@ One ball on screen, minified and compressed with Brotli:
 npm install
 npm test               # all tests, without a graphics card
 npm run check:types    # the type declarations, and the code in these docs against them
+npm run check:rules    # unused public names, silent catches and the like
 npm run build          # bundles, and their size limits
 npm run test:shared    # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu     # checks real pixels in Chrome, on your graphics card
