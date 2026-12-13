@@ -36,6 +36,10 @@ export interface OnConstraintOptions {
   /** Lie flat on the target's top face. Without it the subject keeps its own tilt and rests where it first touches a slope. */
   alignToNormal?: boolean;
 }
+/**
+ * The subject rests where the real shapes meet. Across the target it keeps its own `pos` when it has one, and goes to the
+ * middle when it has none. `uv`, `socket` or a sideways `offset` decides instead when given.
+ */
 export interface OnConstraint extends OnConstraintOptions {
   kind: 'on';
   subject: string;
@@ -48,7 +52,7 @@ export interface AgainstConstraintOptions {
   side?: BoxSide;
   /** Distance between the real shapes. Negative sinks the subject in. */
   gap?: number;
-  /** From the middle of that face, along the target's own axes. */
+  /** From the middle of that face, along the target's own axes. Left out: a subject with a `pos` keeps it across the face. */
   offset?: Vec3Input;
   /**
    * Left out: a subject with no turn of its own takes the target's heading and so stands flush, unless another rule
@@ -83,6 +87,7 @@ export interface GroundConstraintOptions {
   sink?: number;
   alignToNormal?: boolean;
 }
+/** The ground is `env.sampleHeight`, else the surface of the `isGround` nodes, else y = 0. */
 export interface GroundConstraint extends GroundConstraintOptions {
   kind: 'ground';
   subject: string;
@@ -276,19 +281,23 @@ export interface SpanFrame {
 
 export interface ConstraintNodeInput {
   id: string;
+  /** Left out: rules place the node from the middle of their target. Given: `on` and `against` keep it across the target. */
   pos?: Vec3Input;
   rot?: Vec3Input;
   scale?: Vec3Input;
   size?: Vec3Input;
   radius?: number;
   bounds?: Partial<Bounds> & { min: Vec3Input; max: Vec3Input };
-  mesh?: Pick<MeshData, 'bounds' | 'gearMeta'>;
+  /** With `positions` and `indices`, things touch the real shape. Without them, its box. */
+  mesh?: Pick<MeshData, 'bounds' | 'gearMeta'> & Partial<Pick<MeshData, 'positions' | 'indices'>>;
   gear?: Partial<GearMeta>;
   params?: Record<string, unknown>;
   sockets?: Record<string, SocketDef>;
   collidable?: boolean;
   allowOverlap?: boolean;
   ignorePinClearance?: boolean;
+  /** Part of the ground that `ground` rules stand on. */
+  isGround?: boolean;
 }
 
 export interface GearKinematicsInfo {
@@ -355,6 +364,7 @@ export type ConstraintConflictCode =
   | 'UNSATISFIED'
   | 'CONSTRAINT_CYCLE'
   | 'DUPLICATE_NODE_ID'
+  | 'INVALID_NODE'
   | 'DEFAULT_SIZE_GUESSED';
 
 export interface ConstraintConflict {
@@ -365,7 +375,7 @@ export interface ConstraintConflict {
   kind?: ConstraintKind | 'pin' | null;
   /** Position of the rule in the constraints list that was passed in. */
   constraintIndex?: number | null;
-  /** How far the result is from what the rule wants. */
+  /** How far the result is from what the rule wants. `Infinity` when the two shapes can never meet that way. */
   errorMeters?: number;
   errorDegrees?: number;
   nodeId?: string;

@@ -131,16 +131,15 @@ test('a chair cannot be moved into a wall, however the patch is written', () => 
   assert.deepEqual(errorsOf(ir), []);
   const pos = [2.9, 0, 0];
   for (const op of [
-    { op: 'update_base', target: 'chair', pos },
+    { op: 'set_param', target: 'chair', pos },
     { op: 'set_param', target: 'chair', params: { pos } },
-    { op: 'set_param', target: 'chair', key: 'pos', value: pos },
   ]) {
     const result = applyPatch(ir, op);
     assert.equal(result.ok, false);
     assert.deepEqual(codes(result.conflicts), ['OBB_OVERLAP']);
     assert.equal(result.ir, ir, 'a refused patch returns the document it was given');
   }
-  assert.equal(planPatch(ir, { op: 'update_base', target: 'chair', pos: [2.5, 0, 0] }).ok, true, 'next to the wall is fine');
+  assert.equal(planPatch(ir, { op: 'set_param', target: 'chair', pos: [2.5, 0, 0] }).ok, true, 'next to the wall is fine');
 });
 
 test('shapes that only overlap by their boxes do not conflict', () => {
@@ -150,16 +149,16 @@ test('shapes that only overlap by their boxes do not conflict', () => {
       post: { generator: 'cylinder', params: { radius: 0.2, height: 2 }, pos: [5, 1, 0] },
     },
   });
-  const plan = planPatch(ir, { op: 'update_base', target: 'post', pos: [0, 1, 0] });
+  const plan = planPatch(ir, { op: 'set_param', target: 'post', pos: [0, 1, 0] });
   assert.deepEqual([plan.ok, plan.conflicts], [true, []]);
 });
 
 test('a patch is not blocked by old errors, but by errors it makes worse', () => {
   const ir = createIR({ base: { a: box(1, 1, 1), b: box(1, 1, 1, { pos: [0.8, 0, 0] }), c: box(1, 1, 1, { pos: [5, 0, 0] }) } });
-  const other = planPatch(ir, { op: 'update_base', target: 'c', pos: [6, 0, 0] });
+  const other = planPatch(ir, { op: 'set_param', target: 'c', pos: [6, 0, 0] });
   assert.equal(other.ok, true);
   assert.equal(other.conflicts[0].preExisting, true);
-  const deeper = planPatch(ir, { op: 'update_base', target: 'b', pos: [0.4, 0, 0] });
+  const deeper = planPatch(ir, { op: 'set_param', target: 'b', pos: [0.4, 0, 0] });
   assert.equal(deeper.ok, false);
   assert.equal(deeper.conflicts[0].worsened, true);
 });
@@ -275,7 +274,7 @@ test('ids and sockets may hold dots in rules, pins and patches', () => {
   const pin = { op: 'set_pin', pinId: 'cat.1', target: 'cat.1', space: 'socket', socket: 'house.v2.lamp.hook', offset: [0, 2, 0] };
   const pinned = applyPatch(ir, pin);
   assert.equal(pinned.ok, true, JSON.stringify(pinned.conflicts));
-  const house = applyPatch(ir, { op: 'update_base', target: 'house.v2', pos: [0, 1.5, 0] }).plan;
+  const house = applyPatch(ir, { op: 'set_param', target: 'house.v2', pos: [0, 1.5, 0] }).plan;
   near(house.resolvedScene.resolvedNodes['lamp.left'].pos, [1, 2.2, 1], 'the lamp follows');
 });
 
@@ -364,7 +363,7 @@ test('patches are checked like documents', () => {
   const ir = createIR({ base: { a: box(1, 1, 1) } });
   for (const [patch, pattern] of [
     [{ op: 'set_param', target: 'a', params: { width: NaN } }, /a\.params\.width is not a finite number/],
-    [{ op: 'set_param', target: 'a', key: 'pos', value: [0, Infinity, 0] }, /"a"/],
+    [{ op: 'set_param', target: 'a', pos: [0, Infinity, 0] }, /"a"/],
     [{ op: 'set_param', target: 'a', prams: { width: 1 } }, /Unknown key "prams".*params/],
     [{ op: 'set_param', target: 'a' }, /changes nothing/],
     [{ op: 'set_param', target: 'aa', params: { width: 1 } }, /"aa" does not exist.*"a"/],
@@ -450,8 +449,8 @@ const randomDocument = (rnd) => createIR({
 });
 
 const randomOp = (rnd) => pick(rnd, [
-  () => ({ op: 'update_base', target: pick(rnd, ID), pos: [metres(rnd, -8, 8), metres(rnd, 0, 3), metres(rnd, -8, 8)] }),
-  () => ({ op: 'set_param', target: pick(rnd, ID), key: 'rot', value: [0, metres(rnd, -3, 3), 0] }),
+  () => ({ op: 'set_param', target: pick(rnd, ID), pos: [metres(rnd, -8, 8), metres(rnd, 0, 3), metres(rnd, -8, 8)] }),
+  () => ({ op: 'set_param', target: pick(rnd, ID), rot: [0, metres(rnd, -3, 3), 0] }),
   () => ({ op: 'set_param', target: pick(rnd, ID), params: { height: metres(rnd, 0.3, 4) } }),
   () => ({ op: 'set_material', target: pick(rnd, ID), material: { roughness: metres(rnd, 0, 1.2) } }),
   () => ({ op: 'add_constraint', constraint: randomRule(rnd) }),
@@ -532,9 +531,9 @@ test('property: edits of different values give the same layout in any order', ()
     const rnd = createPRNG(2000 + seed).next;
     const ir = randomDocument(rnd);
     const ops = [
-      { op: 'update_base', target: 'a', pos: [metres(rnd, 20, 30), 1, 0] },
+      { op: 'set_param', target: 'a', pos: [metres(rnd, 20, 30), 1, 0] },
       { op: 'set_param', target: 'b', params: { rot: [0, metres(rnd, -3, 3), 0] } },
-      { op: 'update_base', target: 'c.1', scale: metres(rnd, 1, 2) },
+      { op: 'set_param', target: 'c.1', scale: metres(rnd, 1, 2) },
       { op: 'add_constraint', constraint: { kind: 'facing', subject: 'd.e.f', target: 'g' } },
       { op: 'set_pin', pinId: 'p', target: 'g', worldPos: [metres(rnd, -30, -20), 1, 0] },
     ];

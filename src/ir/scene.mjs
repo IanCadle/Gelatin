@@ -1,15 +1,44 @@
 // The one pipeline behind planning, checking, stills and scene building:
 // canonical document -> real meshes -> constraint solver -> problems and, when wanted, a drawable scene.
 
-import { createScene, didYouMean, sourceTag } from '../core/index.mjs';
-import { solveConstraints } from '../constraints/index.mjs';
+import { closestName, createScene, didYouMean, sourceTag, warnUnknownKeys } from '../core/index.mjs';
+import { solveConstraints, validateConstraint } from '../constraints/index.mjs';
 import { parseIR } from './document.mjs';
 import { buildEntryMesh, estimateEntryWork, geometryKey, resolveGeneratorName, spanParams } from './generators.mjs';
 import { materialProblems } from './material.mjs';
 import { createOverlapTest, isDrawable } from './mesh-check.mjs';
 import { isObject, problem } from './util.mjs';
 
+const CAMERA_KEYS = ['eye', 'target', 'up', 'fovDeg', 'fovY', 'near', 'far', 'yaw', 'pitch', 'distance'];
+const CAMERA_NAMES = { position: 'eye', pos: 'eye', lookAt: 'target', fov: 'fovDeg' };
+const isVec3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.prototype.every.call(v, Number.isFinite);
+
+/** What is wrong with a camera written as { eye, target, fovDeg, near, far }. */
+export function cameraProblems(camera) {
+  if (!isObject(camera) || camera.view || camera.getCameraState) return []; // none, or one the viewer made
+  const out = [];
+  const bad = (message, fixHint, severity) => out.push(problem('CAMERA', 'camera', message, fixHint, severity));
+  warnUnknownKeys(camera, CAMERA_KEYS, (code, text, key) => bad(`camera.${key} ${text}`, `Known settings: ${CAMERA_KEYS.join(', ')}`, 'warn'), CAMERA_NAMES);
+  const { eye, target, fovDeg, fovY, near, far } = camera;
+  for (const k of ['eye', 'target', 'up']) {
+    if (camera[k] !== undefined && !isVec3(camera[k])) bad(`camera.${k} must be three finite numbers, got ${JSON.stringify(camera[k])}`, `Set camera.${k}: [x, y, z]`);
+  }
+  for (const k of ['yaw', 'pitch', 'distance']) {
+    if (camera[k] !== undefined && !Number.isFinite(camera[k])) bad(`camera.${k} must be a finite number, got ${JSON.stringify(camera[k])}`, 'Use eye and target instead');
+  }
+  if (isVec3(eye) && Math.hypot(...eye.map((v, k) => v - (isVec3(target) ? target[k] : 0))) < 1e-6) {
+    bad(`Camera eye and target are both at [${Array.from(eye).join(', ')}], so it looks nowhere`, 'Move camera.eye away from camera.target');
+  }
+  if (fovDeg !== undefined && !(fovDeg > 0 && fovDeg < 180)) bad(`Invalid camera.fovDeg ${fovDeg}`, 'Set camera.fovDeg between 10 and 120');
+  if (fovY !== undefined && !(fovY > 0 && fovY < Math.PI)) bad(`Invalid camera.fovY ${fovY}`, 'Set camera.fovDeg instead, between 10 and 120');
+  if (near !== undefined && !(near > 0 && near < Infinity)) bad(`Invalid camera near ${near}`, 'Set camera.near above 0');
+  if (far !== undefined && !(far > (near ?? 0) && far < Infinity)) bad(`Invalid camera far ${far}`, 'Set camera.far above camera.near');
+  return out;
+}
+
 const isGround = (entry) => entry.isGround ?? (resolveGeneratorName(entry.generator) === 'terrainMesh' || entry.layer === 'water');
+
+const META_SETTINGS = ['environment', 'camera'];
 
 const seconds = (work) => `${(work / 1e6).toFixed(1)}s`;
 
@@ -53,6 +82,10 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
   const meshes = new Map();
   const shapes = new Map();
   const problems = [];
+  for (const key of Object.keys(ir.meta)) {
+    const near = META_SETTINGS.includes(key) ? null : closestName(key, META_SETTINGS);
+    if (near) problems.push(problem('UNKNOWN', null, `meta.${key} is read by nothing`, `Write it as meta.${near} if that is what you mean`, 'warn'));
+  }
   if (ids.length === 0) problems.push(problem('EMPTY_SCENE', null, 'IR document has no objects', 'Add at least one entry to base'));
 
   const spanning = new Set(ir.layout.constraints.filter((c) => c.kind === 'span').map((c) => c.subject));
@@ -70,10 +103,10 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
     const mesh = meshes.get(id);
     return {
       id,
-      pos: [...(entry.pos ?? [0, 0, 0])],
+      pos: entry.pos,
       rot: [...(entry.rot ?? [0, 0, 0])],
       scale: [...(entry.scale ?? [1, 1, 1])],
-      bounds: mesh?.bounds,
+      mesh,
       size: entry.size,
       params: { ...entry.params },
       sockets: { ...entry.sockets },
@@ -81,6 +114,7 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
       // An object that could not be built and declares no size has no known extent, so it cannot collide.
       collidable: entry.collidable !== false && Boolean(mesh || entry.size || spanning.has(id)),
       allowOverlap: entry.allowOverlap === true || isGround(entry),
+      isGround: isGround(entry) && entry.layer !== 'water',
       ignorePinClearance: entry.ignorePinClearance === true,
     };
   });
@@ -137,6 +171,25 @@ function confirmOverlaps(solved, meshes) {
   });
 }
 
+/**
+ * What else is wrong with a document that could not be read as a whole, so that everything can be fixed in one go: each
+ * object and each constraint is looked at by itself. `skip` holds the ids that already have a problem.
+ */
+export function partProblems(ir, skip) {
+  const ids = new Set(Object.keys(ir.base)), out = [];
+  for (const entry of Object.values(ir.base)) {
+    if (skip.has(entry.id)) continue;
+    out.push(...materialProblems(entry.material, entry.id));
+    try {
+      buildEntryMesh(entry);
+    } catch (err) {
+      out.push(problem(err.code, entry.id, `Cannot build "${entry.id}": ${err.message}`, err.fixHint));
+    }
+  }
+  const layout = ir.layout.constraints.filter(isObject).flatMap((c) => validateConstraint(c, ids));
+  return { problems: out, conflicts: layout };
+}
+
 /** Problems in the form of solver conflicts, so that a plan lists both the same way. */
 export const asConflicts = (problems) => problems
   .filter((p) => p.severity === 'error')
@@ -188,7 +241,7 @@ export function sceneFromSolved(ir, { solved, meshes }) {
 export function materializeIRToScene(ir, buildContext = {}) {
   const doc = parseIR(ir);
   const result = solveIR(doc, checkContext(buildContext));
-  const unbuilt = result.problems.filter((p) => !result.meshes.has(p.semanticId));
+  const unbuilt = result.problems.filter((p) => p.severity === 'error' && !result.meshes.has(p.semanticId));
   if (unbuilt.length > 0) throw Object.assign(new Error(unbuilt.map((p) => `${p.code}: ${p.message}`).join('\n')), { code: unbuilt[0].code, fixHint: unbuilt[0].fixHint });
   return sceneFromSolved(doc, result);
 }
