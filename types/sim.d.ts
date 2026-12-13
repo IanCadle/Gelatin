@@ -8,28 +8,11 @@
 
 import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
-export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
 export type BodyTypeName = 'static' | 'dynamic' | 'kinematic';
 export type SpatialBodyTypeName = 'static' | 'kinematic';
 export type ShapeTypeName = 'sphere' | 'box' | 'capsule' | 'heightfield' | 'trimesh' | 'cylinder';
 
-export declare const BODY_TYPES: Readonly<{
-  static: 0;
-  dynamic: 1;
-  kinematic: 2;
-}>;
-
-export declare const SHAPE_TYPES: Readonly<{
-  sphere: 0;
-  box: 1;
-  capsule: 2;
-  heightfield: 3;
-  trimesh: 4;
-  cylinder: 5;
-}>;
-
-/** A body or trigger id. Ids are strings; a number or an object with an `id` names the same thing as its text. */
 export type BodyRef = string | number | { readonly id: string | number };
 
 export interface TrimeshBVH {
@@ -56,13 +39,12 @@ export interface HeightfieldBounds {
 export interface HeightfieldShapeSpec {
   type?: 'heightfield';
   heights?: NumericArray;
-  data?: NumericArray;
+  /** Left out, the grid is square. */
   cols?: number;
   rows?: number;
-  side?: number;
+  /** Metres along x; left out, one metre a cell. `sizeZ` is the same as `sizeX` when left out. */
   sizeX?: number;
   sizeZ?: number;
-  size?: number | readonly [number, number];
   originX?: number;
   originZ?: number;
   heightAt?: (x: number, z: number) => number;
@@ -87,9 +69,9 @@ export interface HeightfieldCollider {
 
 export type ShapeSpecObject =
   | { type: 'sphere'; radius?: number }
-  | { type: 'box'; halfExtents?: Vec3Input | number; size?: Vec3Input | number }
-  | { type: 'capsule'; radius?: number; halfHeight?: number; height?: number }
-  | { type: 'cylinder'; radius?: number; halfHeight?: number; height?: number }
+  | { type: 'box'; halfExtents?: Vec3Input | number }
+  | { type: 'capsule'; radius?: number; halfHeight?: number }
+  | { type: 'cylinder'; radius?: number; halfHeight?: number }
   | ({ type: 'heightfield' } & HeightfieldShapeSpec)
   | { type: 'trimesh'; mesh?: MeshData | TrimeshBVH; positions?: NumericArray; indices?: NumericArray };
 
@@ -103,19 +85,13 @@ export interface SpatialBodyDesc {
   radius?: number;
   /** Box half-extents `[hx, hy, hz]` (or uniform scalar) in metres. */
   halfExtents?: Vec3Input | number;
-  /** Full box size `[sx, sy, sz]` (or uniform scalar), or heightfield world span in metres. */
-  size?: Vec3Input | number;
-  /** Capsule half-segment length or cylinder half-height in metres. */
+  /** Half the height of a cylinder, or half the straight part of a capsule: total height / 2 - radius. */
   halfHeight?: number;
-  /** Capsule or cylinder total height in metres. */
-  height?: number;
   /** Heightfield data, `HeightfieldCollider`, or analytic sampler when `shape === 'heightfield'`. */
-  heightfield?: HeightfieldShapeSpec | HeightfieldCollider | readonly unknown[];
+  heightfield?: HeightfieldShapeSpec | HeightfieldCollider;
   heights?: NumericArray;
-  data?: NumericArray;
   cols?: number;
   rows?: number;
-  side?: number;
   sizeX?: number;
   sizeZ?: number;
   originX?: number;
@@ -128,13 +104,11 @@ export interface SpatialBodyDesc {
   positions?: NumericArray;
   indices?: NumericArray;
   pos?: Vec3Input;
-  position?: Vec3Input;
-  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
-  quat?: Vec3Input | QuatInput;
-  rotation?: Vec3Input | QuatInput;
+  /** Wins over `rot`. */
+  quat?: QuatInput;
+  /** Euler angles in radians, as on a scene object, or a quaternion. */
   rot?: Vec3Input | QuatInput;
   linVel?: Vec3Input;
-  velocity?: Vec3Input;
   angVel?: Vec3Input;
   /** Bits naming the layers this body is in (default 1). 32 in `createSpatialWorld()`; Rapier has 16, and a higher bit throws. */
   layer?: number;
@@ -153,10 +127,8 @@ export interface BodyDesc extends Omit<SpatialBodyDesc, 'type'> {
   canSleep?: boolean;
   /** Enable Continuous Collision Detection (CCD) on dynamic Rapier bodies to prevent fast-body tunneling. */
   ccd?: boolean;
-  enableCcd?: boolean;
   /** Create collider as a non-solid sensor/trigger volume. */
   sensor?: boolean;
-  isSensor?: boolean;
   lockRotation?: boolean | readonly [boolean, boolean, boolean];
 }
 
@@ -191,7 +163,7 @@ export interface BodyState {
   mass: number;
   friction: number;
   restitution: number;
-  isSensor: boolean;
+  sensor: boolean;
   layer: number;
   mask: number;
 }
@@ -201,13 +173,11 @@ export interface TriggerDesc {
   id?: string | number;
   shape?: 'box' | 'sphere';
   pos?: Vec3Input;
-  position?: Vec3Input;
-  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
-  quat?: Vec3Input | QuatInput;
-  rotation?: Vec3Input | QuatInput;
+  /** Wins over `rot`. */
+  quat?: QuatInput;
+  /** Euler angles in radians, as on a scene object, or a quaternion. */
   rot?: Vec3Input | QuatInput;
   halfExtents?: Vec3Input | number;
-  size?: Vec3Input | number;
   radius?: number;
   mask?: number;
   includeStatic?: boolean;
@@ -443,7 +413,6 @@ export interface CharacterControllerOptions {
   ignore?: BodyRef | Iterable<BodyRef> | null;
   /** Optional kinematic proxy body ID updated each `move()` so the character activates world triggers (automatically excluded from self-collision). */
   syncBody?: BodyRef | null;
-  position?: Vec3Input;
   pos?: Vec3Input;
 }
 
@@ -502,10 +471,9 @@ export interface FixedLoopSnapshot {
   alpha: number;
 }
 
-export declare class FixedTimestepLoop {
+export interface FixedTimestepLoop {
   readonly fixedDt: number;
   readonly maxSubSteps: number;
-  constructor(opts?: FixedLoopOptions | number);
   readonly tick: number;
   readonly accumulator: number;
   readonly alpha: number;
@@ -554,16 +522,12 @@ export interface InputManager {
   dispose(): void;
 }
 
-export interface RapierPhysicsWorldOptions {
+export interface PhysicsWorldOptions {
+  /** Initialized `@dimforge/rapier3d-compat` module (call `await RAPIER.init()` first). */
+  rapier: unknown;
   gravity?: Vec3Input;
   fixedDt?: number;
   maxSubSteps?: number;
-}
-
-export interface CreatePhysicsWorldOptions extends RapierPhysicsWorldOptions {
-  /** Initialized `@dimforge/rapier3d-compat` module (call `await RAPIER.init()` first). */
-  rapier?: unknown;
-  RAPIER?: unknown;
 }
 
 /** Build a flat spatial-midpoint BVH over static triangle geometry for fast trimesh raycasts and sweeps. */
@@ -606,12 +570,8 @@ export declare function createCharacterController(
   opts?: CharacterControllerOptions,
 ): CharacterController;
 
-/** Wrap an initialized `@dimforge/rapier3d-compat` module behind Gelatin's ergonomic `PhysicsWorld` API. */
-export declare function createRapierPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
-
 /**
  * Create a Rapier-backed rigid-body `PhysicsWorld`.
  * Throws an actionable error if an initialized `@dimforge/rapier3d-compat` module is not provided.
  */
-export declare function createPhysicsWorld(opts?: CreatePhysicsWorldOptions): PhysicsWorld;
-export declare function createPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
+export declare function createPhysicsWorld(opts: PhysicsWorldOptions): PhysicsWorld;

@@ -233,11 +233,20 @@ export function spanParams({ generator, params }, [width, height, length]) {
   return name === 'extrude2D' ? { ...params, depth: length } : null;
 }
 
+/** Is this a parameter of the generator, under its own name or another? */
+export const takesParam = (generator, key) => {
+  const spec = GENERATORS[resolveGeneratorName(generator)];
+  return Boolean(spec && (spec.keys.includes(key) || Object.hasOwn(spec.aliases ?? {}, key)));
+};
+
 export const takesSize = (generator) => Boolean(GENERATORS[resolveGeneratorName(generator)]?.size);
 
 const limitError = (message) => Object.assign(new RangeError(message), { code: 'BUDGET_PARAM_EXCEEDED' });
 
 function checkLimits(spec, params) {
+  for (const [key, v] of Object.entries(params)) {
+    if (key !== 'text' && typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) throw new TypeError(`"${key}" must be a number, got the text ${JSON.stringify(v)}`);
+  }
   for (const [key, [lo, hi]] of Object.entries(spec.caps ?? {})) {
     for (const v of params[key] === undefined ? [] : [params[key]].flat()) {
       if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError(`"${key}" must be a number, got ${JSON.stringify(v)}`);

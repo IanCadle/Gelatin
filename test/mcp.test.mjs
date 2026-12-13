@@ -80,8 +80,8 @@ test('gelatin_lint gives the same verdict as lintScene', async () => {
 });
 
 test('gelatin_plan_patch and gelatin_apply_patch agree, and the result can be undone', async () => {
-  const good = { op: 'update_base', target: 'a', pos: [0, 0.5, 4] };
-  const bad = { op: 'update_base', target: 'a', pos: [2.6, 0.5, 0] };
+  const good = { op: 'set_param', target: 'a', pos: [0, 0.5, 4] };
+  const bad = { op: 'set_param', target: 'a', pos: [2.6, 0.5, 0] };
   const plan = await ok('gelatin_plan_patch', { ir: DOC, patch: good });
   assert.deepEqual([plan.status, plan.ok, plan.collisionRebuilt, 'candidateIR' in plan], ['ok', true, ['a'], false]);
   const full = await ok('gelatin_plan_patch', { ir: DOC, patch: good, includeFull: true });
@@ -184,7 +184,7 @@ test('requests that would block the server are refused quickly, with advice', as
   const fields = many(64, (i) => ({ generator: 'sdfMesh', params: { resolution: 64, primitives: [{ prim: 'sphere', params: [0.4 + i * 1e-3] }] } }));
   // 500 sheets in front of each other are cheap to build, but each covers every pixel.
   const sheets = many(500, (i) => ({ generator: 'bevelBox', params: { width: 50, height: 50, length: 0.001 }, pos: [0, 0, i * 0.01], collidable: false }));
-  const patch = { op: 'update_base', target: 'part_0', pos: [0, 1, 0] };
+  const patch = { op: 'set_param', target: 'part_0', pos: [0, 1, 0] };
   const mesh = { positions: new Array(9).fill(0).map((_, i) => i % 4), indices: Array.from({ length: 30000 }, (_, i) => i % 3) };
   const scattered = { objects: [{ id: 'a', mesh }], scatterLayers: [{ id: 's', mesh, count: 100000, records: [] }] };
 

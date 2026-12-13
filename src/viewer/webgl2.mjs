@@ -2,8 +2,8 @@
 // no post effects. What it leaves out is listed in BACKEND_SUPPORT.
 import { AOV_MODES, clamp, ENV_MODES, mat4, vec3, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 import { writePose } from '../gpu/live-scene.mjs';
-import { extractFieldUniforms, packUniforms } from '../gpu/pbr-baker.mjs';
-import { OCEAN_WAVES } from '../gpu/shaders.mjs';
+import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
+import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
 import { describe, FallbackRenderer, indicesOf, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readScatter } from './fallback.mjs';
 

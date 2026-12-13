@@ -421,13 +421,22 @@ test('colour: a zero-padded colour code read as a brightness says so, with the t
 });
 
 test('bundles: importing one small name brings in nothing else', async () => {
-  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear'], ['gpu', 'sampleOceanHeight']]) {
+  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear']]) {
     const out = await build({
       stdin: { contents: `import { ${name} } from './src/${file}/index.mjs'; globalThis.x = ${name};`, resolveDir: fileURLToPath(new URL('..', import.meta.url)) },
       bundle: true, write: false, minify: true, format: 'esm',
     });
     assert.ok(out.outputFiles[0].text.length < 100, `${file}: ${out.outputFiles[0].text.length} bytes for ${name}`);
   }
+});
+
+test('bundles: a page downloads no WebGPU shader before it asks for WebGPU', async () => {
+  const out = await build({
+    stdin: { contents: "export { mountViewer, createScene, geom, sampleOceanHeight } from './src/index.mjs';", resolveDir: fileURLToPath(new URL('..', import.meta.url)) },
+    bundle: true, write: false, minify: true, format: 'esm', external: ['node:*'],
+    plugins: [{ name: 'late', setup: ({ onResolve }) => onResolve({ filter: /^\./ }, ({ kind, path }) => (kind === 'dynamic-import' ? { path, external: true } : null)) }],
+  });
+  assert.doesNotMatch(out.outputFiles[0].text, /@(vertex|fragment|compute|group)\b/);
 });
 
 test('a report callback gets every problem of a material or an environment, and the console gets none', () => {

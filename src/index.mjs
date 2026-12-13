@@ -6,4 +6,4 @@ export * from './constraints/public.mjs';
 export * from './ir/public.mjs';
 export * from './viewer/index.mjs';
 export * from './wasm/public.mjs';
-export { sampleOceanHeight, sampleOceanState } from './gpu/shaders.mjs';
+export { sampleOceanHeight, sampleOceanState } from './gpu/ocean.mjs';

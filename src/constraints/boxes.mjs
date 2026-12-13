@@ -37,6 +37,9 @@ export function topNormal({ axes, halfExtents }) {
   return up[1] < 0 ? vec3.scale(up, -1) : up;
 }
 
+/** How deep two things may sink into each other before it counts: a millimetre, or less for something very small. */
+export const overlapSlack = (a, b) => Math.min(1e-3, 0.01 * Math.min(Math.max(...a.size), Math.max(...b.size)));
+
 // Closest point on OBB to world point p
 function closestPointOnObb(obb, p) {
   const dx = p[0] - obb.center[0];

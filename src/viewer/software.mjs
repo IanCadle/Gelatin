@@ -2,7 +2,7 @@
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
 import { AOV_MODES, aovName, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { asScene } from '../gpu/live-scene.mjs';
-import { OCEAN_WAVES } from '../gpu/shaders.mjs';
+import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { OrbitCameraController } from './camera.mjs';
 import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
