@@ -460,6 +460,16 @@ test('editMaterial: a material id changes everything wearing it, an object id ch
   assert.match(warnings(() => core.editMaterial(s, 'b', { metalness: 1 }))[0], /"metalness" in updateMaterial\("b"\)\. Use "metallic"/);
 });
 
+test('editMaterial: says so when the graph of a material decides the value', () => {
+  const s = core.createScene();
+  const graph = () => ({ kind: 'MaterialDesc', id: 'lava', color: [1, 0, 0], fieldGraph: { uniforms: [] } });
+  s.add('rock', box(), graph());
+  const said = (patch) => warnings(() => core.editMaterial(s, 'rock', patch));
+  assert.match(said({ clearcoat: 1, roughness: 0.2 })[0], /"lava" comes from defineMaterial\(\).*roughness, clearcoat.*setUniform/);
+  assert.deepEqual(said({ clearcoatRoughness: 0.2, uniforms: { heat: 1 } }), []);
+  assert.deepEqual(said(graph()), []);
+});
+
 test('a report callback gets every problem of a material or an environment, and the console gets none', () => {
   const found = [], report = (p) => found.push(`${p.code} ${p.key}`);
   const list = warnings(() => {

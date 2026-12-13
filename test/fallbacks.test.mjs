@@ -43,6 +43,19 @@ test('shader: emissiveIntensity also scales the glow of a field material', () =>
   assert.match(buildCustomFieldPbrWgsl(c.wgsl, 'mesh', { uniforms: c.uniforms, ast: c.ast }), /max\(fo\.emissive,vec3f\(0\.0\)\)\*mt\.emissiveStrength\.w/);
 });
 
+test('a graph decides its own clearcoat, also when the material was sampled where it is higher', () => {
+  const dryRock = { ...defineMaterial((f) => ({ color: [0.1, 0.1, 0.1], roughness: 0.9, clearcoat: f.pos.x.mul(0) }), { clearcoatRoughness: 0.05 }), clearcoat: 1 };
+  const g = dryRock.fieldGraph, shader = (code) => code.match(/shadePbrSurface\(pv.*/)[0];
+  assert.doesNotMatch(shader(buildCustomFieldPbrWgsl(g.wgsl, 'mesh', { uniforms: g.uniforms, ast: g.ast })), /metalClearcoat\.y/);
+  const brightest = (material) => {
+    const sc = createScene('studio');
+    sc.add('rock', geom.sphere(1), material);
+    const { rgba, pickIds } = software.renderSoftware(sc, looking(), { width: W, height: H });
+    return Math.max(...[...pickIds].map((id, i) => (id === sc.objects[0].pickId ? rgba[i * 4] : 0)));
+  };
+  assert.equal(brightest(dryRock), brightest({ ...dryRock, clearcoat: 0 }));
+});
+
 test('textures: one table gives the layer, the names and the average look', () => {
   BUILTIN_TEXTURES.forEach((t, layer) => {
     for (const name of t.names) {

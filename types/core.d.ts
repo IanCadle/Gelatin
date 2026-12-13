@@ -340,6 +340,8 @@ export declare function unpackSceneV2Header(binary: ArrayBuffer): SceneV2Header;
 export declare const RENDER_LAYERS: readonly RenderLayer[];
 /** Every setting name a material accepts. */
 export declare const MATERIAL_KEYS: ReadonlySet<string>;
+/** `MATERIAL_KEYS`, plus the keys `defineMaterial()` writes when `material` came from it. */
+export declare function materialKeysFor(material: object | null | undefined): ReadonlySet<string>;
 /** Old material names: the name to use now, or a sentence when there is none. */
 export declare const REMOVED_MATERIAL_KEYS: Readonly<Record<string, string>>;
 
@@ -708,7 +710,8 @@ export declare function findMaterial(scene: GelatinScene, ref: string | number |
  *   its own copy, added to `scene.materials` with the id `'<material>/<object>'`.
  *
  * `uniforms` are merged; any other key replaces the old value. Entries drawn in the layer their material asked for follow it to its
- * new layer. Returns the changed material and the entry `ref` named (null for a material), or null after a warning.
+ * new layer. A `defineMaterial()` graph decides color, roughness, metallic, height, emissive and clearcoat by itself, so setting one
+ * of those on such a material changes nothing and warns: use `uniform()` and `setUniform`. Returns the changed material and the entry `ref` named (null for a material), or null after a warning.
  */
 export declare function editMaterial(scene: GelatinScene, ref: string | number | MaterialInput, patch: Partial<MaterialInput>, where?: string): { material: MaterialInput; entry: SceneObjectEntry | SceneScatterEntry | null } | null;
 /** Split `'id.part'` where ids may contain dots: the whole text first, then the longest id that exists. Null when none does. */

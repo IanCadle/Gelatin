@@ -176,6 +176,8 @@ export declare function vec4(...args: ExprInput[]): Expr;
 export declare function color(value: string | number | Expr | readonly ExprInput[]): Expr;
 export declare function color(r: ExprInput, g: ExprInput, b: ExprInput): Expr;
 export declare function input(name: string, type?: FieldType): Expr;
+/** A value to change later with `viewer.setUniform()`. A number or array alone gives the default and the type: `uniform('tide', 0.5)`. */
+export declare function uniform(name: string, defaultValue: number | readonly number[]): Expr;
 export declare function uniform(name: string, type?: FieldType, defaultValue?: number | readonly number[] | null, opts?: UniformOptions): Expr;
 
 export declare const pos: Expr;

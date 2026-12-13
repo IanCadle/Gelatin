@@ -343,9 +343,10 @@ export interface PhysicsSyncViewerLike {
 export interface PhysicsSyncSceneLike {
   objects?: Array<{
     id?: string;
-    transform?: { pos?: Vec3; quat?: Quat; scale?: Vec3 };
+    /** Written instead of the fields below when present. A null `quat`, as scene.add() leaves it, gets a new quaternion. */
+    transform?: { pos?: Vec3; rot?: Vec3; quat?: Quat | null; scale?: Vec3 };
     pos?: Vec3;
-    quat?: Quat;
+    quat?: Quat | null;
     scale?: Vec3;
     matrix?: Float32Array | number[];
   }>;
