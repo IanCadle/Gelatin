@@ -26,7 +26,7 @@ try {
       await chrome.close(); chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true });
     }
     r.seconds = +((performance.now() - time) / 1000).toFixed(1); (results[test] ??= {})[engine] = r;
-    const excuse = known[engine]?.[test] ?? (cpu ? known[`${engine} on the processor`]?.[test] : undefined), good = r.status === 'pass' || r.status === 'info';
+    const excuse = known[engine]?.[test], good = r.status === 'pass' || r.status === 'info';
     const wrong = excuse ? good && `passes now: take it out of known.json ("${excuse}")` : !good && 'not expected';
     if (wrong) problems.push(`${test} ${engine}: ${wrong}`);
     console.log(`${test.padEnd(34)} ${engine.padEnd(15)} ${r.status.padEnd(8)} ${wrong ? '<-- ' : ''}${r.why ?? ''}${r.gpuErrors ? ` [${r.gpuErrors} WebGPU errors: ${r.gpuError}]` : ''}`);
