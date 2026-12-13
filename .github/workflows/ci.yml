@@ -31,6 +31,9 @@ jobs:
       - name: Install dev dependencies (npm ci)
         run: npm ci
 
+      - name: Check the rules of the code base
+        run: npm run check:rules
+
       - name: Run full test suite (pure JS / without Rust)
         run: npm test
 
@@ -71,9 +74,10 @@ jobs:
       - name: Validate TypeScript .d.ts declarations (strict tsc --noEmit)
         run: npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json
 
-  browser-gpu-swiftshader:
-    name: Headless Chrome GPU / SwiftShader Verification (ubuntu-latest, Node 22)
+  shared-tests:
+    name: Shared tests in Chrome, drawn on the processor (ubuntu-latest, Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,84 +91,12 @@ jobs:
       - name: Install dev dependencies (npm ci)
         run: npm ci
 
-      - name: Verify headless Chrome WebGL 2 / Software / WebGPU viewer mount & pixel output
-        run: |
-          export CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
-          echo "Using Chrome: $CHROME_BIN"
-          node --input-type=module -e '
-            import fs from "node:fs";
-            import os from "node:os";
-            import path from "node:path";
-            import http from "node:http";
-            import { spawn } from "node:child_process";
+      - name: Run the shared tests on WebGPU and WebGL 2
+        run: npm run test:shared
 
-            const root = process.cwd();
-            const MIME = { ".html": "text/html", ".mjs": "application/javascript", ".js": "application/javascript", ".wasm": "application/wasm", ".json": "application/json" };
-            const html = `<!doctype html><html><body><div id="vp" style="width:320px;height:240px"></div><script type="module">
-              import { mountViewer, createScene, geom, defineMaterial } from "/src/index.mjs";
-              const scene = createScene({ preset: "studio" });
-              const mat = defineMaterial(({ pos, mix, color }) => ({ color: mix(color("#d02020"), color("#20d040"), pos.x.add(0.5).clamp(0, 1)), roughness: 0.4, metallic: 0.1 }), { id: "rg" });
-              scene.add("box", geom.bevelBox(1.2, 1.2, 1.2, 0.06), mat);
-              const v = await mountViewer("#vp", scene, { preferredBackend: "webgl2", autoFrame: true });
-              await v.advance(0.1);
-              const report = v.inspect();
-              const pt = v.project("box");
-              const pick = await v.pickAt(pt.x, pt.y);
-              const png = await v.capturePNG();
-              window.__CI_RESULT = { backend: v.backend, canvasBlack: report.canvasBlack, objectCount: report.objectCount, pickHit: pick.hit, pickId: pick.id, pngBytes: png.byteLength };
-              v.dispose();
-            </script></body></html>`;
-
-            const server = http.createServer((req, res) => {
-              const p = req.url.split("?")[0];
-              if (p === "/ci-smoke.html") { res.writeHead(200, { "Content-Type": "text/html" }); res.end(html); return; }
-              const full = path.join(root, p);
-              if (!full.startsWith(root) || !fs.existsSync(full)) { res.writeHead(404); res.end(); return; }
-              res.writeHead(200, { "Content-Type": MIME[path.extname(full)] || "application/octet-stream" });
-              res.end(fs.readFileSync(full));
-            });
-            await new Promise((r) => server.listen(0, "127.0.0.1", r));
-            const port = server.address().port;
-            const userDir = fs.mkdtempSync(path.join(os.tmpdir(), "gelatin-ci-"));
-            const proc = spawn(process.env.CHROME_BIN, [
-              "--headless=new", "--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader",
-              "--enable-unsafe-swiftshader", "--enable-unsafe-webgpu", "--remote-debugging-port=0",
-              `--user-data-dir=${userDir}`, "about:blank",
-            ], { stdio: "ignore" });
-            let wsUrl = null;
-            for (let i = 0; i < 200 && !wsUrl; i++) {
-              try {
-                const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(fs.readFileSync(path.join(userDir, "DevToolsActivePort"), "utf8"));
-                if (m) wsUrl = `ws://127.0.0.1:${m[1]}${m[2]}`;
-              } catch {}
-              if (!wsUrl) await new Promise((r) => setTimeout(r, 50));
-            }
-            if (!wsUrl) throw new Error("Chrome DevTools port did not open");
-            const ws = new WebSocket(wsUrl);
-            await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-            let id = 1;
-            const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-              const myId = id++;
-              const onMsg = (ev) => {
-                const d = JSON.parse(ev.data);
-                if (d.id !== myId) return;
-                ws.removeEventListener("message", onMsg);
-                if (d.error) reject(new Error(d.error.message)); else resolve(d.result);
-              };
-              ws.addEventListener("message", onMsg);
-              ws.send(JSON.stringify(sessionId ? { id: myId, method, params, sessionId } : { id: myId, method, params }));
-            });
-            const { targetId } = await send("Target.createTarget", { url: `http://127.0.0.1:${port}/ci-smoke.html` });
-            const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-            let result = null;
-            for (let i = 0; i < 120 && !result; i++) {
-              const ev = await send("Runtime.evaluate", { expression: "window.__CI_RESULT", returnByValue: true }, sessionId);
-              if (ev?.result?.value) result = ev.result.value;
-              else await new Promise((r) => setTimeout(r, 100));
-            }
-            ws.close(); proc.kill(); server.close();
-            console.log("SwiftShader CI Result:", result);
-            if (!result || result.canvasBlack || !result.pickHit || result.pickId !== "box" || result.pngBytes < 100) {
-              throw new Error("SwiftShader browser GPU smoke test failed: " + JSON.stringify(result));
-            }
-          '
+      - name: Keep the results and the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-tests
+          path: dist/shared
