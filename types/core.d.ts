@@ -224,13 +224,21 @@ export declare function canonicalJsonHash(obj: unknown): string;
 export declare function stableStringify(val: unknown, tagSpecial?: boolean): string;
 /** Console warning with the `[Gelatin4]` prefix, printed once per distinct text. */
 export declare function warnOnce(message: string): void;
+/** What can be wrong with a setting. */
+export type SettingProblemCode = 'UNKNOWN' | 'UNUSED' | 'NON_FINITE_VALUE' | 'RANGE' | 'INVALID_COLOR' | 'AMBIGUOUS_COLOR' | 'INVALID_NAME' | 'INVALID_LAYER' | 'INVALID_ENVIRONMENT';
+/** One finding of `normalizeMaterial` or `normalizeEnvironment`. `text` reads on from the name of the setting. */
+export interface SettingProblem { code: SettingProblemCode; key: string; text: string }
+/** Where a problem goes: the words its console warning starts with, or a function that gets it instead. */
+export type ProblemPlace = string | ((code: SettingProblemCode, text: string) => void);
+/** Report a problem to its place. */
+export declare function tell(where: ProblemPlace, code: SettingProblemCode, text: string): void;
 /** The candidate most like `name` (case ignored), or null when nothing is close enough to be a likely typo. */
 export declare function closestName(name: string, candidates: Iterable<string>): string | null;
 /**
  * Warn once per key of `obj` not in `knownKeys` and return those keys. Keys starting with `_` are skipped.
  * `removed` maps an old name to its replacement, or to a sentence when it has none.
  */
-export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string>, where?: string, removed?: Readonly<Record<string, string>> | null): string[];
+export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string>, where?: string | ((code: 'UNKNOWN', text: string, key: string) => void), removed?: Readonly<Record<string, string>> | null): string[];
 /** One sRGB channel (0..1) to linear light. */
 export declare function srgbToLinear(c: number): number;
 /** One linear channel to sRGB (0..1). */
@@ -239,9 +247,9 @@ export declare function linearToSrgb(c: number): number;
  * Read any `ColorInput` as linear `[r, g, b]`. `null` and `undefined` give `fallback` quietly; anything that is not a colour
  * gives `fallback` and one warning that starts with `where`.
  */
-export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: ProblemPlace): Vec3 | F;
 /** Warn when a surface colour is above 1 (brighter than white), naming the usual mistake: 0..255 bytes in an array. `input` is what the caller was given. */
-export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: string): void;
+export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: ProblemPlace): void;
 /** The alpha a colour carries (`#rrggbbaa`, `rgb(r g b / a)`, `[r, g, b, a]`), or null when it has none. */
 export declare function parseColorAlpha(input: ColorInput | null | undefined): number | null;
 /** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
@@ -457,9 +465,12 @@ export interface ResolvedMaterial {
 }
 
 /** The layer a material is drawn in: explicit `layer`, then transmission, `alphaMode`, `alphaCutoff`, and opacity below 1. */
-export declare function materialLayer(desc: MaterialInput | null | undefined): RenderLayer;
-/** Resolve a material to plain numbers with one set of defaults. Pure. Bad keys and values warn once and use the default. */
-export declare function normalizeMaterial(desc?: MaterialInput | null): ResolvedMaterial;
+export declare function materialLayer(desc: MaterialInput | null | undefined, report?: ((problem: SettingProblem) => void) | null): RenderLayer;
+/**
+ * Resolve a material to plain numbers with one set of defaults. Pure. Bad keys and values warn once and use the default.
+ * With `report` nothing is printed; it gets each problem instead.
+ */
+export declare function normalizeMaterial(desc?: MaterialInput | null, report?: ((problem: SettingProblem) => void) | null): ResolvedMaterial;
 
 /** Most lights a scene can have. */
 export declare const MAX_CLUSTER_LIGHTS: 256;
@@ -542,7 +553,7 @@ export declare function sunDirFromAngles(elevation: number, azimuth: number): Ve
  * Resolve an environment. Call it with one argument whenever a scene is set, so nothing carries over from the last scene.
  * Only a live edit passes `current`, the last result; naming a preset there starts fresh.
  */
-export declare function normalizeEnvironment(input?: EnvironmentInput | PresetName | null, current?: ResolvedEnvironment | null): ResolvedEnvironment;
+export declare function normalizeEnvironment(input?: EnvironmentInput | PresetName | null, current?: ResolvedEnvironment | null, report?: ((problem: SettingProblem) => void) | null): ResolvedEnvironment;
 
 /** Partial transform accepted by `normalizeTransform`, `scene.add` and live edits. */
 export interface TransformInput {
@@ -582,10 +593,14 @@ export interface SceneAddOptions extends TransformInput {
   nodeIndex?: number;
   meshIndex?: number;
   primitiveIndex?: number;
-  /** Tell the scene linter this object may touch others, is the ground, or may float. */
+  /** Tell the scene checker this object may touch others, is the ground, or may float. */
   allowOverlap?: boolean;
   isGround?: boolean;
   floatingAllowed?: boolean;
+  /** False leaves the object out of overlap and pin checks. */
+  collidable?: boolean;
+  /** True lets the object sit in the free space a pin asks for. */
+  ignorePinClearance?: boolean;
 }
 
 export interface SceneObjectEntry {
@@ -612,6 +627,8 @@ export interface SceneObjectEntry {
   allowOverlap?: boolean;
   isGround?: boolean;
   floatingAllowed?: boolean;
+  collidable?: boolean;
+  ignorePinClearance?: boolean;
 }
 
 export interface SceneScatterOptions {
@@ -625,6 +642,8 @@ export interface SceneScatterOptions {
   userData?: unknown;
   nodeIndex?: number;
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+  /** Tell the scene checker these instances may float. */
+  floatingAllowed?: boolean;
 }
 
 export interface SceneScatterEntry {
@@ -645,6 +664,7 @@ export interface SceneScatterEntry {
   userData?: unknown;
   nodeIndex?: number;
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+  floatingAllowed?: boolean;
 }
 
 /** What `createScene` returns: plain lists plus functions that fill them in. */
@@ -671,7 +691,21 @@ export declare function createScene(environment?: EnvironmentInput | PresetName 
  * Find an object: a string is the whole id, then a name; a number is a pick id, never a position in the list; an entry finds itself.
  */
 export declare function findObject(scene: GelatinScene, ref: string | number | SceneObjectEntry): SceneObjectEntry | null;
-/** Find a material: a string is an object id first, then a material id, then a name; a number is the index `addMaterial` returned. */
+/**
+ * Find a material: a string is the id of an object or scatter layer first (the material it wears), then a material id, then a
+ * name; a number is the index `addMaterial` returned. A number is never an object.
+ */
 export declare function findMaterial(scene: GelatinScene, ref: string | number | MaterialInput): MaterialInput | null;
+/**
+ * Change a material of a live scene: the rule behind `updateMaterial`, `setUniform` and `updateTexture` on every backend.
+ *
+ * - A **material** id, name or index changes that material, so everything wearing it changes.
+ * - An **object** (or scatter layer) id changes only that object. If something else wears the same material, the object first gets
+ *   its own copy, added to `scene.materials` with the id `'<material>/<object>'`.
+ *
+ * `uniforms` are merged; any other key replaces the old value. Entries drawn in the layer their material asked for follow it to its
+ * new layer. Returns the changed material and the entry `ref` named (null for a material), or null after a warning.
+ */
+export declare function editMaterial(scene: GelatinScene, ref: string | number | MaterialInput, patch: Partial<MaterialInput>, where?: string): { material: MaterialInput; entry: SceneObjectEntry | SceneScatterEntry | null } | null;
 /** Split `'id.part'` where ids may contain dots: the whole text first, then the longest id that exists. Null when none does. */
 export declare function splitDottedId(ref: string, hasId: (id: string) => boolean): { id: string; part: string | null } | null;

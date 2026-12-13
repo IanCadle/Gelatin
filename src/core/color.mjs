@@ -1,6 +1,6 @@
 // The one colour reader. Everything comes out as linear-light [r, g, b].
 import { clamp } from './math.mjs';
-import { closestName, warnOnce } from './names.mjs';
+import { closestName, tell } from './names.mjs';
 
 export const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 export const linearToSrgb = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055);
@@ -92,20 +92,20 @@ export function parseColorLinear(input, fallback = null, where = 'color') {
   if (c) {
     // 0x000033 is the number 51, so the zero-padded codes cannot be told from a brightness. Nobody lights a scene by 16 or more.
     if (Number.isInteger(input) && input >= 16 && input <= 100) {
-      warnOnce(`${where}: ${input} is read as ${input} times white. For the colour code write "#${input.toString(16).padStart(6, '0')}"; for that much light write [${input}, ${input}, ${input}].`);
+      tell(where, 'AMBIGUOUS_COLOR', `${input} is read as ${input} times white. For the colour code write "#${input.toString(16).padStart(6, '0')}"; for that much light write [${input}, ${input}, ${input}].`);
     }
     return c.slice(0, 3);
   }
   const near = typeof input === 'string' ? closestName(input, Object.keys(CSS_COLORS)) : null;
   const shown = typeof input === 'object' ? `[${Array.from(input)}]` : typeof input === 'string' ? `"${input}"` : String(input);
-  warnOnce(`${where}: ${shown} is not a colour.${near ? ` Did you mean "${near}"?` : ''}`);
+  tell(where, 'INVALID_COLOR', `${shown} is not a colour.${near ? ` Did you mean "${near}"?` : ''}`);
   return fallback;
 }
 
 /** Warn when a surface colour reflects more light than falls on it, which is nearly always 0..255 bytes. Names the fix. */
 export function warnAboveWhite(linear, input, where) {
   if (!linear.some((v) => v > 1) || (Number.isInteger(input) && input >= 16)) return; // the second case was already reported
-  warnOnce(`${where}: [${linear}] is above 1, brighter than white. Arrays are linear 0..1; write bytes as "rgb(255 128 0)" or "#ff8000".`);
+  tell(where, 'RANGE', `[${linear}] is above 1, brighter than white. Arrays are linear 0..1; write bytes as "rgb(255 128 0)" or "#ff8000".`);
 }
 
 /** The alpha a colour carries ('#rrggbbaa', 'rgb(r g b / a)', [r, g, b, a]), or null when it has none. */

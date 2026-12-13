@@ -296,7 +296,7 @@ export const RULES = {
       const [dx, dy, dz] = vec3.sub(to, from);
       const horizLength = Math.hypot(dx, dz), spanLength3D = Math.hypot(dx, dy, dz);
       const params = n.params ?? {};
-      const firstSize = (...sizes) => sizes.find((v) => isNumber(v) && v > 0);
+      const firstSize = (...sizes) => sizes.find((v) => isNumber(v) && v > 0) ?? 0; // a plane has no thickness
       const width = firstSize(c.width, params.width, n.size[0]);
       const thickness = firstSize(c.deckThickness, params.deckThickness, params.thickness, n.size[1]);
       const length = firstSize(c.slopePitch ? spanLength3D : horizLength, n.size[2]);

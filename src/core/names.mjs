@@ -10,6 +10,15 @@ export function warnOnce(message) {
   console?.warn?.(`[Gelatin4] ${message}`);
 }
 
+/**
+ * Report a problem. `where` is normally the words a console warning starts with. A function there is called with (code, text)
+ * instead, which is how the scene checker collects the same findings without printing them.
+ */
+export function tell(where, code, text) {
+  if (typeof where === 'function') where(code, text);
+  else warnOnce(`${where}: ${text}`);
+}
+
 function editDistance(a, b) {
   const row = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
@@ -42,6 +51,7 @@ export function closestName(name, candidates) {
 /**
  * Warn once per key of `obj` that is not in `knownKeys`, and return those keys. Keys starting with `_` are private and skipped.
  * `removed` maps an old name to the name that replaced it, or to a whole sentence when nothing did.
+ * `where` may be a function, called with ('UNKNOWN', text, key) for each.
  */
 export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = null) {
   if (!obj || typeof obj !== 'object') return [];
@@ -51,7 +61,8 @@ export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = nul
     const old = removed && Object.hasOwn(removed, key) ? removed[key] : null;
     const near = old ? null : closestName(key, known);
     const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : near ? ` Did you mean "${near}"?` : '';
-    warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
+    if (typeof where === 'function') where('UNKNOWN', `is not a known setting.${hint}`, key);
+    else warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
   }
   return unknown;
 }
