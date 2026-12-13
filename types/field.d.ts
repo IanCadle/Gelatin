@@ -7,7 +7,7 @@
  * NOTE: `noise`, `noise3D`, `fbm`, and `ridged` all return normalized values in `[0, 1]`.
  */
 
-import type { RenderLayer, SourceTag, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { MaterialInput, SourceTag, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 
 export type FieldType = 'f32' | 'vec2' | 'vec3' | 'vec4' | 'bool';
 export type FieldInputName =
@@ -58,8 +58,6 @@ export declare const MATERIAL_CHANNELS: Readonly<Record<'color' | 'roughness' | 
 export declare function srgbToLinear(c: number): number;
 /** Convert a single linear light component `[0..1]` to sRGB `[0..1]`. */
 export declare function linearToSrgb(c: number): number;
-/** Parse a `#RGB` or `#RRGGBB` hex string into linear `[r, g, b]`. */
-export declare function parseHexToLinearRgb(hex: string): Vec3;
 export declare function fmtFloat(n: number): string;
 
 /** Typed mathematical field AST node with fluent chainable operations and swizzles. */
@@ -171,7 +169,12 @@ export declare function float(v: number | Expr): Expr;
 export declare function vec2(...args: ExprInput[]): Expr;
 export declare function vec3(...args: ExprInput[]): Expr;
 export declare function vec4(...args: ExprInput[]): Expr;
-export declare function color(inputVal: string | readonly number[] | number | Expr, bOrOpts?: ExprInput | { srgb?: boolean }, cArg?: ExprInput): Expr;
+/**
+ * A colour as linear vec3. Strings are sRGB ('#rrggbb', CSS names, 'rgb()', 'hsl()'); arrays and numbers follow `parseColorLinear`
+ * in core. Three arguments are linear channels. Throws when the value is not a colour.
+ */
+export declare function color(value: string | number | Expr | readonly ExprInput[]): Expr;
+export declare function color(r: ExprInput, g: ExprInput, b: ExprInput): Expr;
 export declare function input(name: string, type?: FieldType): Expr;
 export declare function uniform(name: string, type?: FieldType, defaultValue?: number | readonly number[] | null, opts?: UniformOptions): Expr;
 
@@ -343,24 +346,22 @@ export interface FieldBuilderContext {
   readonly xyz: Expr;
 }
 
-/** PBR channel expressions returned by a `defineMaterial()` builder. */
-export interface MaterialChannelsInput {
+/** Material settings the field graph does not decide; they are passed on as given. Texture, UV and wear settings do nothing on a field material, and warn. */
+export type MaterialSettings = Pick<MaterialInput,
+  | 'id' | 'name' | 'layer' | 'alphaMode' | 'alphaCutoff' | 'opacity' | 'doubleSided' | 'unlit'
+  | 'clearcoatRoughness' | 'emissiveIntensity' | 'ior' | 'transmission' | 'thickness' | 'dispersion' | 'absorption'
+  | 'normalStrength' | 'aoStrength' | 'cavityDarken' | 'anisotropy' | 'anisoMode' | 'anisoAngle' | 'sss' | 'wind' | 'windFreq'
+  | 'extensions' | 'extras'>;
+
+/** What a `defineMaterial()` builder returns: expressions for the channels, plus any plain material setting. */
+export interface MaterialChannelsInput extends MaterialSettings {
   color?: ExprInput;
-  albedo?: ExprInput;
-  baseColor?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
-  metalness?: ExprInput;
+  /** Bumps the shading normal, in metres. */
   height?: ExprInput;
   emissive?: ExprInput;
   clearcoat?: ExprInput;
-  id?: string;
-  name?: string;
-  layer?: RenderLayer;
-  doubleSided?: boolean;
-  alphaCutout?: number;
-  ior?: number;
-  transmission?: number;
 }
 
 export interface NormalizedMaterialChannels {
@@ -489,38 +490,19 @@ export interface MaterialFieldGraph {
   hash: string;
 }
 
-export interface DefineMaterialOptions extends CompileFieldOptions {
-  id?: string;
-  name?: string;
-  layer?: RenderLayer;
-  doubleSided?: boolean;
-  alphaCutout?: number;
-  ior?: number;
-  transmission?: number;
-  anisotropy?: number;
-  anisoMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
-  anisotropyMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
-  clearcoatRoughness?: number;
-  absorption?: Vec3Input;
-  dispersion?: number;
-  thickness?: number;
-  depthWrite?: boolean;
+export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFieldOptions, 'fnName' | 'hoistThreshold'> {
   sourceTag?: string | SourceTag;
   file?: string | null;
   line?: number | null;
 }
 
 /** Programmable PBR material descriptor compiled to WGSL + GLSL 300 es + CPU JS. */
-export interface MaterialDesc {
+export interface MaterialDesc extends MaterialSettings {
   kind: 'MaterialDesc';
   id: string;
   name: string;
-  layer: RenderLayer;
-  doubleSided: boolean;
-  alphaCutout: number;
-  ior: number;
-  transmission: number;
-  baseColor: Vec3;
+  /** The channels below are one sample of the graph, for whatever needs a plain value. The shader runs the graph itself. */
+  color: Vec3;
   roughness: number;
   metallic: number;
   height: number;
@@ -532,16 +514,6 @@ export interface MaterialDesc {
   sourceTag: SourceTag;
   hash: string;
   fieldGraph: MaterialFieldGraph;
-  /** Optional PBR extensions honored by `packMaterialGpu()`. */
-  anisotropy?: number;
-  anisoMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
-  anisotropyMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
-  clearcoatRoughness?: number;
-  emissiveIntensity?: number;
-  absorption?: Vec3Input;
-  dispersion?: number;
-  thickness?: number;
-  depthWrite?: boolean;
 }
 
 export interface CompiledSdf {

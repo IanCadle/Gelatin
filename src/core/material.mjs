@@ -1,5 +1,5 @@
 // Materials: the one list of setting names, the one set of defaults, and the one rule for the draw layer.
-import { parseColorAlpha, parseColorLinear } from './color.mjs';
+import { parseColorAlpha, parseColorLinear, warnAboveWhite } from './color.mjs';
 import { clamp } from './math.mjs';
 import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
 
@@ -118,7 +118,7 @@ export function normalizeMaterial(desc = {}) {
   const color = (key, dflt) => parseColorLinear(m[key], dflt, `${where} ${key}`);
   const reflectance = (key, dflt) => {
     const c = color(key, dflt);
-    if (c.some((v) => v > 1)) warnOnce(`${where}: ${key} [${c}] is above 1. Arrays are linear 0..1; write bytes as "rgb(255 128 0)" or "#ff8000".`);
+    warnAboveWhite(c, m[key], `${where} ${key}`);
     return c.map((v) => Math.min(v, 1));
   };
 

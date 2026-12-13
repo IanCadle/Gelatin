@@ -1,7 +1,7 @@
 // @gelatin/engine/field/emit-glsl — CSE-deduplicated GLSL 300 es (WebGL 2) compiler
 // with tree-shaken helpers matching WGSL and CPU JS math 1:1.
 
-import { analyzeFieldGraph, fmtFloat } from './ast.mjs';
+import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
 const GLSL_TYPE = Object.freeze({
   f32: 'float',
@@ -451,15 +451,8 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
-        const tags = graph.keyToTags.get(node.key);
-        if (tags && tags.length > 0) {
-          const desc = tags.map((st) => {
-            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
-            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
-            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
-          }).join(', ');
-          lines.push(`  // @tag ${desc}`);
-        }
+        const tags = tagComment(graph.keyToTags.get(node.key));
+        if (tags) lines.push(tags);
       }
       lines.push(`  ${GLSL_TYPE[node.type]} ${varName} = ${code};`);
       exprCache.set(node.key, varName);

@@ -82,17 +82,30 @@ function read(input) {
  * - Strings are sRGB: '#rgb', '#rgba', '#rrggbb', '#rrggbbaa', '0xrrggbb', CSS names, 'rgb()', 'hsl()'.
  * - Arrays, typed arrays and {r, g, b} are linear light. 1 is full reflectance; above 1 is brightness, never a 0..255 byte.
  * - A number from 0 to 100, or any fraction, is that much linear grey light (so `emissive: 2` and `2.5` both glow).
- *   A whole number from 101 to 0xffffff is an sRGB 0xRRGGBB code.
+ *   A whole number from 101 to 0xffffff is an sRGB 0xRRGGBB code. Whole numbers from 16 to 100 warn: they are more often a code
+ *   such as 0x000033 than a brightness.
  * - null and undefined give `fallback` quietly. Anything else (NaN, negatives, unknown words) gives `fallback` and one warning.
  */
 export function parseColorLinear(input, fallback = null, where = 'color') {
   if (input == null) return fallback;
   const c = read(input);
-  if (c) return c.slice(0, 3);
+  if (c) {
+    // 0x000033 is the number 51, so the zero-padded codes cannot be told from a brightness. Nobody lights a scene by 16 or more.
+    if (Number.isInteger(input) && input >= 16 && input <= 100) {
+      warnOnce(`${where}: ${input} is read as ${input} times white. For the colour code write "#${input.toString(16).padStart(6, '0')}"; for that much light write [${input}, ${input}, ${input}].`);
+    }
+    return c.slice(0, 3);
+  }
   const near = typeof input === 'string' ? closestName(input, Object.keys(CSS_COLORS)) : null;
   const shown = typeof input === 'object' ? `[${Array.from(input)}]` : typeof input === 'string' ? `"${input}"` : String(input);
   warnOnce(`${where}: ${shown} is not a colour.${near ? ` Did you mean "${near}"?` : ''}`);
   return fallback;
+}
+
+/** Warn when a surface colour reflects more light than falls on it, which is nearly always 0..255 bytes. Names the fix. */
+export function warnAboveWhite(linear, input, where) {
+  if (!linear.some((v) => v > 1) || (Number.isInteger(input) && input >= 16)) return; // the second case was already reported
+  warnOnce(`${where}: [${linear}] is above 1, brighter than white. Arrays are linear 0..1; write bytes as "rgb(255 128 0)" or "#ff8000".`);
 }
 
 /** The alpha a colour carries ('#rrggbbaa', 'rgb(r g b / a)', [r, g, b, a]), or null when it has none. */

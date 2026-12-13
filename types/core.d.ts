@@ -240,6 +240,8 @@ export declare function linearToSrgb(c: number): number;
  * gives `fallback` and one warning that starts with `where`.
  */
 export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+/** Warn when a surface colour is above 1 (brighter than white), naming the usual mistake: 0..255 bytes in an array. `input` is what the caller was given. */
+export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: string): void;
 /** The alpha a colour carries (`#rrggbbaa`, `rgb(r g b / a)`, `[r, g, b, a]`), or null when it has none. */
 export declare function parseColorAlpha(input: ColorInput | null | undefined): number | null;
 /** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
