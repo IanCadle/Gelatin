@@ -333,6 +333,11 @@ export declare const MATERIAL_KEYS: ReadonlySet<string>;
 /** Old material names: the name to use now, or a sentence when there is none. */
 export declare const REMOVED_MATERIAL_KEYS: Readonly<Record<string, string>>;
 
+/** The built-in procedural textures in layer order. The first name is the main one; the colour is the linear average, which software draws. */
+export declare const BUILTIN_TEXTURES: ReadonlyArray<{ names: readonly string[]; color: readonly [number, number, number]; roughness: number; metallic: number }>;
+/** Layer of a material's `texture`: a built-in name in any case, a name in `custom`, or a layer number. -1 is untextured; an unknown name also warns. */
+export declare function resolveTextureLayer(ref: string | number | null | undefined, custom?: ReadonlyMap<string, number> | null): number;
+
 /** An image, URL or glTF texture reference, with the glTF per-slot strengths where they apply. */
 export type TextureInput = string | object;
 

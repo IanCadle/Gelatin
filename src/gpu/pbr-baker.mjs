@@ -1,34 +1,13 @@
 // @gelatin/engine/gpu/pbr-baker — GPU Compute Procedural PBR Texture Array Baker
+import { BUILTIN_TEXTURES, resolveTextureLayer } from '../core/index.mjs';
+
+export { resolveTextureLayer };
 export const PBR_TEX_SIZE = 512;
 export const PBR_TEX_MIPS = 10;
-export const PBR_BASE_LAYER_COUNT = 10;
+export const PBR_BASE_LAYER_COUNT = BUILTIN_TEXTURES.length;
 
-export const MATERIAL_TEXTURE_LAYERS = Object.freeze({
-  plaster: 0, matte: 0, neutral: 0, basalt: 1, cliff: 1, rock: 1,
-  timber: 2, wood: 2, planks: 2, masonry: 3, stone: 3, lighthouse: 3,
-  sand: 4, beach: 4, pebbles: 4, titanium: 5, steel: 5, brushedMetal: 5, metal: 5,
-  bark: 6, pineBark: 6, brass: 7, gold: 7, bronze: 7,
-  foliage: 8, pine: 8, needles: 8, leaves: 8, slate: 9, cobbles: 9, wetRock: 9,
-});
-
-const _warnedUnknownLayers = new Set();
-
-export function resolveTextureLayer(ref, customMap = null) {
-  if (ref == null) return -1;
-  if (typeof ref === 'number') return Number.isFinite(ref) ? (ref | 0) : -1;
-  const k = String(ref).trim();
-  if (!k || k === 'none' || k === 'solid') return -1;
-  if (customMap?.has(k)) return customMap.get(k);
-  if (Object.hasOwn(MATERIAL_TEXTURE_LAYERS, k)) return MATERIAL_TEXTURE_LAYERS[k];
-  const lo = k.toLowerCase();
-  for (const [n, v] of Object.entries(MATERIAL_TEXTURE_LAYERS)) if (n.toLowerCase() === lo) return v;
-  if (customMap) for (const [n, v] of customMap) if (n.toLowerCase() === lo) return v;
-  if (!_warnedUnknownLayers.has(k)) {
-    _warnedUnknownLayers.add(k);
-    console.warn(`[Gelatin4] Unknown texture layer "${k}" — ignoring (valid built-ins: plaster, basalt, timber, masonry, sand, titanium, bark, brass, foliage, slate).`);
-  }
-  return -1;
-}
+/** Layer number of every built-in texture name. */
+export const MATERIAL_TEXTURE_LAYERS = /* @__PURE__ */ Object.freeze(Object.fromEntries(BUILTIN_TEXTURES.flatMap((t, layer) => t.names.map((n) => [n, layer]))));
 
 const NOISE_WGSL = `struct BP{layerId:u32,size:u32,seed:f32,bumpScale:f32};struct BakeSample{albedo:vec3f,height:f32,ao:f32,rough:f32,metal:f32,mask:f32};
 @group(0)@binding(0)var<uniform>u_bake:BP;@group(0)@binding(1)var outAlbedo:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(2)var outOrm:texture_storage_2d<rgba8unorm,write>;
@@ -129,8 +108,6 @@ function mergeTexMeta(base, ref) {
   if (ref.strength !== undefined) out.strength = ref.strength;
   if (ref.srgb !== undefined) out.srgb = ref.srgb;
   if (ref.texCoord !== undefined) out.texCoord = ref.texCoord;
-  const xform = ref.uvTransform ?? ref.extensions?.KHR_texture_transform;
-  if (xform && !out.uvTransform) out.uvTransform = xform;
   const wS = ref.wrapS ?? ref.sampler?.wrapS;
   const wT = ref.wrapT ?? ref.sampler?.wrapT;
   if (wS !== undefined && out.wrapS === undefined) out.wrapS = wS;

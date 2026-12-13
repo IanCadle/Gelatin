@@ -1,7 +1,7 @@
 // @gelatin/engine/viewer/camera — Smooth OrbitCameraController with mouse/touch/keyboard accessibility,
 // prefers-reduced-motion support, automatic bounds framing, and dual WebGPU Reversed-Z / WebGL 2 matrices.
 
-import { mat4, vec3, computeBounds, transformBounds } from '../core/index.mjs';
+import { clamp, mat4, vec3, computeBounds, transformBounds } from '../core/index.mjs';
 
 export const AOV_HOTKEY_MODES = [
   'beauty',
@@ -16,10 +16,6 @@ export const AOV_HOTKEY_MODES = [
 
 const DEG2RAD = Math.PI / 180;
 const MAX_PITCH = Math.PI * 0.5 - 0.02;
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
 
 /**
  * Extract 6 inward-facing normalized frustum planes [nx, ny, nz, d]
@@ -92,7 +88,7 @@ export function resolveBounds(input, opts = {}) {
     for (let i = 0; i < objects.length; i++) {
       const obj = objects[i];
       if (!obj || obj.visible === false) continue;
-      const isWater = obj.layer === 'water' || obj.material?.layer === 'water' || obj.material?.kind === 'water';
+      const isWater = obj.layer === 'water' || obj.material?.layer === 'water';
       if (skipWater && isWater) continue;
       const mesh = obj.mesh ?? obj;
       let b = obj.worldBounds ?? null;

@@ -4,6 +4,7 @@ export * from './random.mjs';
 export * from './math.mjs';
 export * from './color.mjs';
 export * from './material.mjs';
+export * from './textures.mjs';
 export * from './environment.mjs';
 export * from './scene.mjs';
 export * from './track.mjs';
