@@ -15,9 +15,10 @@ const viewer = await mountViewer('#stage', scene, { onTick: (dt, time, v) => v.u
 ## 2. Rules
 - **One name per setting.** An unknown or old name warns and says what to write. The lists are in `types/core.d.ts`.
 - **Placing:** `pos`, `rot` ([x, y, z] radians) or `quat`, `scale`, or a `matrix`.
+- **Other options of `scene.add`:** `visible`, `castShadow`, `receiveShadow`, `layer`, `name`, `pickId`, and `userData` for anything of yours. For the scene checker: `isGround`, `floatingAllowed`, `allowOverlap`, `collidable: false` (no overlap or pin checks), `ignorePinClearance`.
 - **Colours:** text is sRGB (`'#d4a24c'`, `'tomato'`, `'hsl(30 80% 50%)'`). Arrays are linear, 0 to 1. A whole number above 100 is hex (`0xd4a24c`); any other number is grey brightness. Keep non-metals between `#1a1a1a` (charcoal) and `#f5f5f5` (snow).
 - **Layer:** leave `layer` out and the first match decides: `transmission` above 0.05 is `'glass'`; then `alphaMode`; `alphaCutoff` above 0 is `'cutout'`; `opacity` below 1 is see-through. For water, set `layer: 'water'`. Glass also needs a real `ior` (water 1.333, glass 1.5, sapphire 1.77).
-- **Ids:** edit objects by id. A number passed to a lookup is a pick id, never a position in `scene.objects`.
+- **Ids:** edit by id. A number means the pick id of an object, or the index `scene.addMaterial()` returned for a material, never a position in `scene.objects`.
 - **Presets:** `coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`. Wind is `windSpeed` in metres per second. Add lights with `scene.addLight()`, up to 256.
 - **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`.
 
@@ -40,9 +41,12 @@ The names listed for core, field, geom, constraints, ir, viewer and wasm also co
 
 ## 4. The viewer
 - **Edit:** `viewer.add({ id, mesh, material })`, `viewer.remove(id)`, `viewer.setVisible(id, on)`, `viewer.setMesh(id, mesh)`, `viewer.updateTransform(id, place)`, `viewer.updateMaterial(id, changes)`, `viewer.setTexture(id, slot, image)`, `viewer.setUniform(id, name, value)`, `viewer.updateLights(lights)`, `viewer.setEnvironment(changes)`, `viewer.setScene(scene)`.
+- **Materials are shared:** `updateMaterial('paint', { roughness: 0.6 })` changes everything that wears `paint`. With an object's id, `updateMaterial('ball', ...)` changes only that object: if others wear its material, it first gets its own copy, `'paint/ball'`. `setUniform` and `setTexture` follow the same rule.
+- **`defineMaterial` graphs decide** `color`, `roughness`, `metallic`, `height`, `emissive` and `clearcoat`, so `updateMaterial` cannot change those. Put a `uniform()` in the graph and use `setUniform`.
 - **Look:** `viewer.setCamera({ eye, target, fovDeg })`, `viewer.frame()`, `viewer.setHDRI(url)`, `viewer.setTAA(on)`, `viewer.setSSR(on)`.
 - **Check your work:** `viewer.inspect()` (what is on screen, warnings, black canvas), `await viewer.advance(seconds)` (exact clock, then draw), `viewer.project(id)` (where it is on screen), `await viewer.pickAt(x, y)`, `await viewer.capturePNG()`, `await viewer.whenTexturesReady()`.
 - **Extend (WebGPU only):** `viewer.addComputePass(desc)` and `viewer.addRenderPass(desc)` take your own WGSL, and return null elsewhere. Check `viewer.backend`.
+- **Without WebGPU** some things are left out, with one warning each. WebGL 2 and software both skip built-in `texture` patterns (you get the average colour), every image except `baseColorTexture`, `triplanar`, HDR photos, clouds, bloom, vignette, ambient occlusion, bounced light, reflections of the scene, TAA and added lights (only sun and sky light it). Software also skips shadows, bumps, skinning, morphs, anisotropy and dispersion.
 
 ## 5. Short recipes
 

@@ -166,6 +166,8 @@ export function sceneFromSolved(ir, { solved, meshes }) {
       allowOverlap: entry.allowOverlap,
       isGround: isGround(entry),
       floatingAllowed: entry.floatingAllowed,
+      collidable: entry.collidable,
+      ignorePinClearance: entry.ignorePinClearance,
       sourceTag: isObject(tag) ? tag : sourceTag(tag ?? id, { kind: entry.generator }),
     });
     Object.assign(object, {
@@ -173,8 +175,6 @@ export function sceneFromSolved(ir, { solved, meshes }) {
       bounds: node.localBounds,
       worldBounds: node.worldBounds,
       obb: node.obb,
-      collidable: entry.collidable !== false,
-      ignorePinClearance: entry.ignorePinClearance === true,
     });
   }
   return Object.assign(scene, { camera: ir.meta.camera ?? null, conflicts: solved.conflicts });

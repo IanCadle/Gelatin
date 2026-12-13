@@ -3,8 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { geom } from '../src/geom/index.mjs';
-import { createIR, evaluateIR, planPatch } from '../src/ir/index.mjs';
-import { handleMcpRequest, lintScene, materializeIRToScene } from '../src/agent/index.mjs';
+import { createIR, evaluateIR, materializeIRToScene, planPatch } from '../src/ir/index.mjs';
+import { handleMcpRequest, lintScene } from '../src/agent/index.mjs';
 
 const square = [[0, 0], [2, 0], [2, 1], [0, 1]];
 const ring = (y) => [[-1, y, -1], [-1, y, 1], [1, y, 1], [1, y, -1]];

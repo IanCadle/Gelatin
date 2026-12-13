@@ -1,62 +1,33 @@
-// What is wrong with a material, in words an author can act on. The rules are those of core's normalizeMaterial: what it
-// takes without a warning has no problem here, and what it would clamp or replace has one. Planning and checking both use
-// this, so a patch that is approved does not fail the next check.
-import { materialLayer, parseColorLinear, RENDER_LAYERS } from '../core/index.mjs';
-import { didYouMean, isObject, problem } from './util.mjs';
+// What is wrong with the settings of a material or an environment. Core decides that while it reads them; this only turns its
+// findings into problems an author can act on, so planning, checking and drawing always agree.
+import { materialLayer, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
+import { isObject, problem } from './util.mjs';
 
-const RANGES = Object.fromEntries([
-  [[0, 1], ['opacity', 'alphaCutoff', 'roughness', 'metallic', 'clearcoat', 'clearcoatRoughness', 'transmission', 'aoStrength', 'cavityDarken', 'sss']],
-  [[-1, 1], ['anisotropy', 'edgeWearRoughDelta']],
-  [[1, Infinity], ['ior']],
-  [[0, Infinity], ['emissiveIntensity', 'thickness', 'dispersion', 'edgeWear', 'wind', 'windFreq']],
-  [[-Infinity, Infinity], ['uvRotation', 'normalStrength', 'anisoAngle']],
-].flatMap(([range, keys]) => keys.map((key) => [key, range])));
-const COLORS = ['color', 'edgeWearColor', 'emissive', 'absorption'];
-const REFLECTANCE = ['color', 'edgeWearColor']; // these cannot reflect more light than they receive
-const WRAPS = ['repeat', 'clamp', 'clamp-to-edge', 'mirror', 'mirrored-repeat', '10497', '33071', '33648'];
-const NAMES = {
-  layer: RENDER_LAYERS,
-  alphaMode: ['OPAQUE', 'MASK', 'BLEND'],
-  anisoMode: ['radial', 'sunburst', 'lathe', 'cylindrical', 'ring'],
-  wrapS: WRAPS,
-  wrapT: WRAPS,
+const COLOR = 'Use "#RRGGBB", "rgb(255 128 0)", a CSS color name, or linear [r, g, b] from 0 to 1';
+const FIXES = {
+  UNKNOWN: (key) => `Use the name given here, or remove "${key}"; nothing reads it`,
+  UNUSED: (key) => `Shorten "${key}"`,
+  NON_FINITE_VALUE: (key) => `Set "${key}" to a number`,
+  RANGE: (key) => (/color/i.test(key) ? COLOR : `Set "${key}" to a number in that range`),
+  INVALID_COLOR: () => COLOR,
+  AMBIGUOUS_COLOR: () => COLOR,
 };
-const ANY_CASE = ['anisoMode', 'wrapS', 'wrapT'];
+const WARNINGS = ['UNKNOWN', 'UNUSED', 'AMBIGUOUS_COLOR'];
 
-/** Error-level problems of the material on object `id`. */
-export function materialProblems(mat, id) {
-  if (!isObject(mat)) return [];
+const collect = (read, what, id) => {
   const out = [];
-  const bad = (code, key, text, fixHint) => out.push({ ...problem(code, id, `Material "${key}" on "${id}" ${text}`, fixHint), property: key });
-
-  for (const [key, [lo, hi]] of Object.entries(RANGES)) {
-    const value = mat[key];
-    if (value === undefined || value === null) continue;
-    if (typeof value !== 'number' || Number.isNaN(value)) bad('NON_FINITE_VALUE', key, `must be a number, got ${JSON.stringify(value) ?? typeof value}`, `Set ${key} to a number from ${lo} to ${hi}`);
-    else if (value < lo || value > hi) bad('RANGE', key, `is ${value}, outside ${lo}..${hi}`, `Set ${key} to a number from ${lo} to ${hi}`);
-  }
-  for (const key of COLORS) {
-    if (mat[key] === undefined || mat[key] === null) continue;
-    const rgb = parseColorLinear(mat[key], null, `material on "${id}" ${key}`);
-    if (!rgb) bad('INVALID_COLOR', key, `is not a color: ${[mat[key]].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
-    else if (REFLECTANCE.includes(key) && rgb.some((c) => c > 1)) bad('RANGE', key, `is [${rgb}]; linear color channels go from 0 to 1`, 'Write bytes as "rgb(255 128 0)" or "#ff8000"');
-  }
-  for (const key of ['uvScale', 'uvOffset']) {
-    const pair = typeof mat[key] === 'number' ? [mat[key], mat[key]] : mat[key] ?? [0, 0];
-    if (!Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) bad('NON_FINITE_VALUE', key, 'must be a number or [u, v]', `Set ${key}: [1, 1]`);
-  }
-  const { triplanar = 0 } = mat;
-  if (typeof triplanar !== 'boolean' && triplanar !== null && !(typeof triplanar === 'number' && triplanar >= 0 && triplanar <= 1)) {
-    bad('RANGE', 'triplanar', `is ${JSON.stringify(triplanar)}`, 'Set triplanar to true, false or a number from 0 to 1');
-  }
-  for (const [key, names] of Object.entries(NAMES)) {
-    const value = mat[key];
-    if (value === undefined || value === null || names.includes(ANY_CASE.includes(key) ? String(value).toLowerCase() : value)) continue;
-    if (key === 'anisoMode' && typeof value === 'number' && value >= 0 && value <= 2) continue;
-    bad(key === 'layer' ? 'INVALID_LAYER' : 'INVALID_NAME', key, `is "${value}", which does not exist${didYouMean(value, names)}`, `Use one of: ${names.join(', ')}`);
-  }
+  read(({ code, key, text }) => {
+    const fix = FIXES[code]?.(key) ?? `Set "${key}" to one of the values given here`;
+    out.push({ ...problem(code, id, `${what(key)}: ${text}`, fix, WARNINGS.includes(code) ? 'warn' : 'error'), property: key });
+  });
   return out;
-}
+};
 
-/** The layer a material is drawn in. An unknown layer name has already been reported, so it is left out here. */
-export const layerOf = (mat) => materialLayer(isObject(mat) ? { ...mat, layer: RENDER_LAYERS.includes(mat.layer) ? mat.layer : undefined } : null);
+/** Problems of the material on object `id`. */
+export const materialProblems = (mat, id) => (isObject(mat) ? collect((report) => normalizeMaterial(mat, report), (key) => `Material "${key}" on "${id}"`, id) : []);
+
+/** Problems of a scene's environment, which may be a preset name. */
+export const environmentProblems = (env) => collect((report) => normalizeEnvironment(env, null, report), (key) => `Environment "${key}"`, null);
+
+/** The layer a material is drawn in. Bad names are left to materialProblems(). */
+export const layerOf = (mat) => materialLayer(isObject(mat) ? mat : null, () => {});

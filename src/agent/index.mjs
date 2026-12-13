@@ -2,15 +2,7 @@
 // offline local MCP server, and compact output formatter.
 
 export { lintScene } from './linter.mjs';
-export { materializeIRToScene } from '../ir/scene.mjs';
-export {
-  startMcpServer,
-  handleMcpRequest,
-  MCP_TOOLS,
-  MCP_LIMITS,
-  MCP_PROTOCOL_VERSION,
-  MCP_SERVER_INFO,
-} from './mcp.mjs';
+export { startMcpServer, handleMcpRequest, MCP_TOOLS, MCP_LIMITS } from './mcp.mjs';
 
 /**
  * Format any Gelatin 4 lint / check / patch / still result into a strict

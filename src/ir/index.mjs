@@ -545,7 +545,7 @@ export function undoPatch(ir, inversePatch) {
 /**
  * Extract canonical anchor surface frames from `solveConstraints().resolvedNodes`.
  */
-export function extractAnchors(resolvedNodes) {
+function extractAnchors(resolvedNodes) {
   const anchors = {};
   for (const [id, node] of Object.entries(resolvedNodes || {})) {
     if (node.spanFrame) {

@@ -4,18 +4,17 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  closestName, COMPACT_SCATTER_BYTES, computeBounds, ENVIRONMENT_KEYS, ENVIRONMENT_PRESETS, findMaterial, MATERIAL_KEYS, MAX_CLUSTER_LIGHTS,
-  normalizeEnvironment, normalizeTransform, parseColorLinear, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS,
-  sourceTag as makeSourceTag, transformBounds,
+  computeBounds, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { computeNodeOBB, CONSTRAINT_RULES, constraintTargets, resolveReference, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
 import { analyzeFieldGraph } from '../field/index.mjs';
 import { IR_SCHEMA, isIRDocument, readIR } from '../ir/document.mjs';
-import { layerOf, materialProblems } from '../ir/material.mjs';
+import { environmentProblems, layerOf, materialProblems } from '../ir/material.mjs';
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { checkContext, sceneFromSolved, solveIR } from '../ir/scene.mjs';
 import { didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
-import { analyzeCoverage, renderSoftware, unpackCompactScatter } from '../viewer/software.mjs';
+import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 
 const DEFAULT_BUDGETS = Object.freeze({ maxParts: 512, maxTriangles: 2_000_000, hoistThreshold: 20 });
 const OPTION_KEYS = [
@@ -24,12 +23,11 @@ const OPTION_KEYS = [
 ];
 const DARK_ALBEDO = 0.008;
 const BRIGHT_ALBEDO = 0.95;
-// What defineMaterial() adds next to the field graph it compiles.
-const FIELD_MATERIAL_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
+const QUIET = () => {}; // for values that materialProblems() and environmentProblems() already report
 
 const luminance = (rgb) => 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
 const emittedLight = (mat) => {
-  const rgb = parseColorLinear(mat?.emissive);
+  const rgb = parseColorLinear(mat?.emissive, null, QUIET);
   return rgb ? luminance(rgb) * (mat.emissiveIntensity ?? 1) : 0;
 };
 const isVec3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.prototype.every.call(v, Number.isFinite);
@@ -436,9 +434,7 @@ function reportFloating(boxes, owner, ground, floatThreshold, lint) {
 // ---------------------------------------------------------------------------
 function readScatterRecords(data) {
   if (Array.isArray(data)) return data;
-  const [buffer, offset, bytes] = data instanceof ArrayBuffer ? [data, 0, data.byteLength]
-    : ArrayBuffer.isView(data) ? [data.buffer, data.byteOffset, data.byteLength] : [];
-  return buffer ? unpackCompactScatter(buffer.slice(offset, offset + bytes - (bytes % COMPACT_SCATTER_BYTES))) : null;
+  return data instanceof ArrayBuffer || ArrayBuffer.isView(data) ? unpackCompactScatter(data) : null;
 }
 
 /** Returns the layers that can be drawn. */
@@ -501,9 +497,9 @@ function checkMaterials({ scene, solved, objects }, lint) {
 /** Materials that are valid but will probably not look as intended. */
 function checkMaterialLook(mat, id, layer, tag, lint) {
   const warn = (code, message, fixHint) => lint.add('warn', code, id, message, fixHint, tag);
-  reportUnknownKeys(mat, mat.fieldGraph ? [...MATERIAL_KEYS, ...FIELD_MATERIAL_KEYS] : MATERIAL_KEYS, REMOVED_MATERIAL_KEYS, `material property`, id, tag, lint);
-
-  const rgb = mat.color === undefined ? null : parseColorLinear(mat.color, null, `material on "${id}" color`);
+  // The color of a field that varies is one sample of it, which says nothing about the rest.
+  const varies = mat.fieldGraph != null && mat.fieldGraph.ast?.color?.op !== 'const';
+  const rgb = mat.color === undefined || varies ? null : parseColorLinear(mat.color, null, QUIET);
   const glass = layer === 'glass' || mat.transmission > 0.05;
   if (rgb && !glass && layer !== 'water' && emittedLight(mat) < 0.5) {
     const lum = luminance(rgb);
@@ -519,18 +515,6 @@ function checkMaterialLook(mat, id, layer, tag, lint) {
   if (layer === 'opaque') warn('GLASS_WRONG_LAYER', `Material on "${id}" has transmission = ${mat.transmission} but is drawn in the opaque layer`, `Set layer: 'glass' on "${id}"`);
 }
 
-/** Names the engine does not read, with the name to use when there is one. */
-function reportUnknownKeys(value, known, removed, what, id, tag, lint) {
-  const names = [...known];
-  for (const k of Object.keys(value)) {
-    if (k.startsWith('_') || names.includes(k)) continue;
-    const old = Object.hasOwn(removed, k) ? removed[k] : null;
-    const near = old ?? closestName(k, names);
-    const on = id === null ? '' : ` on "${id}"`;
-    lint.add('warn', 'UNKNOWN', id, `Unknown ${what} "${k}"${on}${near && !near.includes(' ') ? ` (did you mean "${near}"?)` : ''}`, !near ? `Remove "${k}"; nothing reads it` : near.includes(' ') ? near : `Rename "${k}" to "${near}"`, tag);
-  }
-}
-
 /** Static parts of a field that cost enough per pixel to be worth baking into a texture. */
 function checkField(field, id, tag, lint) {
   if (!field) return;
@@ -539,7 +523,7 @@ function checkField(field, id, tag, lint) {
   for (const c of candidates) {
     const cost = c.estimatedCost ?? 0;
     if (c.isDynamic || cost < limit) continue;
-    lint.add(cost >= 60 ? 'warn' : 'hint', 'UNBAKED_STATIC_FIELD', id, `Static field part "${c.op}" on "${id}" is computed for every pixel (cost=${cost}, channel=${c.channel ?? 'value'})`, 'Bake it once with bakeProceduralMaterialArrays()', c.sourceTag ?? tag);
+    lint.add('hint', 'UNBAKED_STATIC_FIELD', id, `Static field part "${c.op}" on "${id}" is computed for every pixel (cost=${cost}, channel=${c.channel ?? 'value'})`, 'Bake it once with bakeProceduralMaterialArrays()', c.sourceTag ?? tag);
   }
 }
 
@@ -547,30 +531,10 @@ function checkField(field, id, tag, lint) {
 // Environment
 // ---------------------------------------------------------------------------
 const ENVIRONMENT_TAG = makeSourceTag('environment', { kind: 'environment' });
-const DIRECTIONS = ['sunDir', 'windDir'];
 
 /** What normalizeEnvironment would ignore or replace. */
 function checkEnvironment({ scene }, lint) {
-  const env = typeof scene.environment === 'string' ? { preset: scene.environment } : scene.environment ?? {};
-  const bad = (code, message, fixHint) => lint.add('error', code, null, `Environment ${message}`, fixHint, ENVIRONMENT_TAG);
-  reportUnknownKeys(env, ENVIRONMENT_KEYS, REMOVED_ENVIRONMENT_KEYS, 'environment property', null, ENVIRONMENT_TAG, lint);
-  const presets = Object.keys(ENVIRONMENT_PRESETS);
-  if (env.preset != null && !presets.includes(env.preset)) bad('INVALID_ENVIRONMENT', `preset "${env.preset}" does not exist${didYouMean(env.preset, presets)}`, `Use one of: ${presets.join(', ')}`);
-  for (const [key, usual] of Object.entries(normalizeEnvironment())) {
-    const value = env[key];
-    if (value == null) continue;
-    if (DIRECTIONS.includes(key)) {
-      const ok = value.length >= usual.length && Array.prototype.every.call(value, Number.isFinite) && Math.hypot(...value) > 0;
-      if (!ok) bad('INVALID_ENVIRONMENT', `"${key}" must be a direction of ${usual.length} finite numbers`, `Example: ${key}: [${usual.map((v) => Number(v.toFixed(2))).join(', ')}]`);
-    } else if (typeof usual === 'number' && !Number.isFinite(value)) {
-      bad('NON_FINITE_VALUE', `"${key}" must be a finite number, got ${String(value)}`, `The usual value is ${usual}`);
-    } else if (key === 'softboxes') {
-      if (!Array.isArray(value)) bad('INVALID_ENVIRONMENT', '"softboxes" must be an array', 'Example: softboxes: [{ dir: [0, 1, 0], intensity: 2 }]');
-      else if (value.length > 3) lint.add('warn', 'INVALID_ENVIRONMENT', null, `Environment has ${value.length} softboxes; only the first 3 are drawn`, 'Remove the others, or use lights', ENVIRONMENT_TAG);
-    } else if (Array.isArray(usual) && !parseColorLinear(value)) {
-      bad('INVALID_COLOR', `"${key}" is not a color: ${[value].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
-    }
-  }
+  for (const p of environmentProblems(scene.environment)) lint.report(p, ENVIRONMENT_TAG);
 }
 
 // ---------------------------------------------------------------------------
@@ -608,10 +572,10 @@ function checkLights({ scene, objects }, lint) {
       if (!Number.isFinite(light[k])) bad('NON_FINITE_VALUE', `needs a finite number in "${k}", got ${String(light[k])}`, `Set ${k} to a number >= 0`);
       else if (light[k] < 0) bad('RANGE', `has ${k} = ${light[k]}`, `Set ${k} to a number >= 0`);
     }
-    if (light.color !== undefined && !parseColorLinear(light.color)) bad('INVALID_COLOR', `has the invalid color ${[light.color].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
+    if (light.color !== undefined && !parseColorLinear(light.color, null, QUIET)) bad('INVALID_COLOR', `has the invalid color ${[light.color].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
   });
 
-  const env = normalizeEnvironment(scene.environment);
+  const env = normalizeEnvironment(scene.environment, null, QUIET);
   if (env.sunIntensity > 0 || env.ambientIntensity > 0) return;
   const lit = env.hdri || env.softboxes.some((s) => s.intensity > 0) ||
     lights.some((l) => l?.enabled !== false && (l?.intensity ?? l?.power ?? 1) > 0) ||

@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mat4 } from '../src/core/index.mjs';
-import { createAnimationClip, createAnimationMixer, createSkeleton, skinMeshCPU } from '../src/anim/index.mjs';
+import { createAnimationClip, createAnimationMixer, createSkeleton } from '../src/anim/index.mjs';
 import { parseGLB } from '../src/gltf/index.mjs';
 import { TRIANGLE, UP, channel, fakeViewer, glbBuilder, near, warningsOf } from './helpers/glb.mjs';
+import { skinPositions } from './helpers/rig.mjs';
 
 const HALF = Math.SQRT1_2;
 const at = (m) => [m[12], m[13], m[14]];
@@ -89,7 +90,7 @@ test('every mesh of a shared skin follows the joints, wherever its node is', () 
   const asset = parseGLB(skinned());
   const viewer = fakeViewer();
   const mixer = createAnimationMixer(asset);
-  const where = (obj) => apply(obj.matrix, skinMeshCPU(obj.mesh, asset.skins[0].jointMatrices).positions.slice(0, 3));
+  const where = (obj) => apply(obj.matrix, skinPositions(obj.mesh, asset.skins[0].jointMatrices).slice(0, 3));
   for (const obj of asset.objects) near(where(obj), [0, 0, 0], 1e-5, `${obj.id} at rest`);
   mixer.play('Walk', { loop: 'once' });
   mixer.update(1, viewer);

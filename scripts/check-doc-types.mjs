@@ -1,0 +1,30 @@
+// Type checks every JavaScript block in the docs as strict TypeScript against types/, the way an editor would show it to a reader.
+// TypeScript is not a dependency of this package, so it comes from npx, as in the check of the declarations themselves.
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { blocks, PACKAGE, ROOT } from '../test/helpers/doc-blocks.mjs';
+
+const dir = fs.mkdtempSync(fileURLToPath(new URL('.doc-types-', ROOT)));
+try {
+  const recipes = blocks.filter((b) => b.language === 'js');
+  recipes.forEach(({ code }, i) => fs.writeFileSync(`${dir}/recipe-${i}.ts`, `${code}\nexport {};\n`));
+  // What a recipe may use without making it, as test/docs.test.mjs gives it when it runs the recipe.
+  fs.writeFileSync(`${dir}/given.d.ts`, `declare const viewer: import('@gelatin/engine').ViewerHandle;
+declare const scene: import('@gelatin/engine').GelatinScene;
+declare module '@dimforge/rapier3d-compat' { const RAPIER: any; export default RAPIER; }
+declare module 'node:fs/promises' { export const readFile: any, writeFile: any; }
+`);
+  const paths = Object.fromEntries(Object.entries(PACKAGE.exports).filter(([, e]) => e.types).map(([name, e]) => [`@gelatin/engine${name.slice(1)}`, [`../${e.types}`]]));
+  const { compilerOptions } = JSON.parse(fs.readFileSync(new URL('tsconfig.json', ROOT), 'utf8'));
+  fs.writeFileSync(`${dir}/tsconfig.json`, JSON.stringify({ compilerOptions: { ...compilerOptions, types: [], paths }, include: ['*.ts'] }));
+  try {
+    execSync('npx --yes --package=typescript@5 tsc --project tsconfig.json --pretty false', { cwd: dir, encoding: 'utf8' });
+    console.log(`${recipes.length} recipes type check.`);
+  } catch (error) {
+    console.error((error.stdout || String(error)).replace(/^recipe-(\d+)\.ts\((\d+),\d+\)/gm, (_, i, line) => `${recipes[i].where} (line ${line} of the block)`));
+    process.exitCode = 1;
+  }
+} finally {
+  fs.rmSync(dir, { recursive: true, force: true });
+}

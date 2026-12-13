@@ -123,8 +123,9 @@ test('gelatin_render_still draws, saves inside the root and returns the image on
   assert.equal((await ok('gelatin_render_still', { ...args, ir: overlapping })).conflicts[0].code, 'OBB_OVERLAP');
   await ok('gelatin_render_still', { ...args, aov: 'normal', environment: { preset: 'dusk', exposure: 1 } });
 
-  assert.match(await refused('gelatin_render_still', { ...args, environment: 'duks' }, 'INVALID_PARAMS'), /did you mean "dusk"/);
+  assert.match(await refused('gelatin_render_still', { ...args, environment: 'duks' }, 'INVALID_PARAMS'), /Did you mean "dusk"/);
   assert.match(await refused('gelatin_render_still', { ...args, environment: { sunPower: 1 } }, 'INVALID_PARAMS'), /sunIntensity/);
+  assert.match(await refused('gelatin_render_still', { ...args, environment: { exposure: 'bright' } }, 'INVALID_PARAMS'), /"exposure".*finite number/);
   await refused('gelatin_render_still', { ...args, aov: 'depths' }, 'INVALID_PARAMS');
   await refused('gelatin_render_still', { ...args, width: 5000 }, 'INVALID_PARAMS');
   await refused('gelatin_render_still', { ...args, camera: { eye: [1, 1, 1], target: [1, 1, 1] } }, 'INVALID_PARAMS');

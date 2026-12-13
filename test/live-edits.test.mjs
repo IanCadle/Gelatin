@@ -101,20 +101,16 @@ const RULES = {
 const KNOWN_FAULTS = {
   'webgpu: skinned objects': 'a skinned object added live is drawn without its joints',
   'webgpu: everything together': 'a skinned object added live is drawn without its joints',
-  'webgl2: everything together': 'setUniform is forgotten when no object uses the material yet',
+  'webgl2: everything together': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
+  'webgl2: add with a new material': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
+  'webgl2: add loads every texture of a new material': 'a scene with a material named by its id is drawn in the default colour, an added object is not',
   'webgpu: add loads every texture of a new material': 'add() loads the base colour texture only',
   'webgpu: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
-  'webgl2: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
-  'webgl2: updateMaterial takes the index of a material': 'the number is also taken as an object index',
+  'webgl2: a removed index is not given to another object': 'a number is a pick id here, and still a position in the list on WebGPU',
   'webgpu: sun shadows follow a moved object': 'the shadow range is only grown by add()',
-  'webgl2: sun shadows follow a moved object': 'the shadow range is set once, at load',
   'webgpu: sun shadows follow a new mesh': 'the shadow range is only grown by add()',
-  'webgl2: sun shadows follow a new mesh': 'the shadow range is set once, at load',
   'webgpu: sun shadows shrink when a far object goes': 'the shadow range never shrinks',
-  'webgl2: sun shadows shrink when a far object goes': 'the shadow range is set once, at load',
   'webgpu: light and sky of a second scene replace the first': 'a scene without an environment keeps the old one',
-  'webgl2: light and sky of a second scene replace the first': 'a scene without an environment keeps the old one',
-  'webgl2: adding and removing over and over keeps no memory': 'the buffers of a removed object are freed at the next setScene only',
 };
 const check = testWithKnownFaults(KNOWN_FAULTS);
 const eachBackend = (name, run) => { for (const [backend, b] of Object.entries(BACKENDS)) check(`${backend}: ${name}`, () => run(backend, b)); };

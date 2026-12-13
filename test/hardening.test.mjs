@@ -12,15 +12,14 @@ import {
   constrain, solveConstraints,
   OrbitCameraController, renderSoftware, analyzeCoverage,
 } from '../src/index.mjs';
+import { sampleTrack } from '../src/core/index.mjs';
 import { ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/viewer/index.mjs';
-import {
-  parseGLTF, loadGLB, exportGLB,
-  encodeMeshoptVertexBuffer, decodeMeshoptVertexBuffer,
-  decodeMeshoptIndexBuffer, applyMeshoptFilter,
-} from '../src/gltf/index.mjs';
+import { parseGLTF, loadGLB, exportGLB } from '../src/gltf/index.mjs';
+import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  sampleTrack, applyTwoBoneIK,
+  applyTwoBoneIK,
 } from '../src/anim/index.mjs';
 import { lintScene } from '../src/agent/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/index.mjs';
@@ -511,7 +510,7 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
 
   assert.equal(Object.keys(ENVIRONMENT_PRESETS).length, 9);
   const env = normalizeEnvironment('overcast');
-  for (const k of ['preset', 'sunDirection', 'sunDir', 'fogColor', 'windStrength', 'cyclorama', 'bloomStrength', 'shadowStrength']) {
+  for (const k of ['preset', 'sunDir', 'skyHorizon', 'windSpeed', 'windDir', 'bloomStrength', 'shadowStrength']) {
     assert.ok(k in env, `normalizeEnvironment missing "${k}"`);
   }
 

@@ -16,7 +16,7 @@
   "src/viewer/index.mjs: _shBnd": 1,
   "src/viewer/index.mjs: _lastFarR": 1,
   "src/viewer/index.mjs: _lCnt": 1,
-  "src/viewer/webgl2.mjs: _key": 1
+  "src/viewer/fallback.mjs: _key": 1
  },
  "exports": {
   "fvec3": 1,
@@ -25,14 +25,21 @@
   "unpackSceneV2Header": 1,
   "TYPES": 1,
   "PBR_TEX_MIPS": 1,
-  "encodeMeshoptIndexSequence": 1,
   "PARTICLE_STRIDE_BYTES": 1,
   "MESHLET_DESC_FLOATS": 1,
   "MESHLET_VERTEX_STRIDE_BYTES": 1,
   "MESHLET_VERTEX_STRIDE_FLOATS": 1,
   "MESHLET_VIZ_MODES": 1,
   "createFixedLoop": 1,
-  "createInputManager": 1
+  "createInputManager": 1,
+  "triangulatePolygon2D": 1,
+  "MATERIAL_TEXTURE_LAYERS": 1,
+  "WEBGL2_AOV_MODES": 1,
+  "evaluateMeshletCutCPU": 1,
+  "attachRapierPhysics": 1,
+  "createBVH": 1,
+  "createReplayRecorder": 1,
+  "createSeededRng": 1
  },
  "catch": {
   "gelatin.mjs": 1,
@@ -41,7 +48,6 @@
   "src/gpu/pbr-baker.mjs": 6,
   "src/gpu/renderer.mjs": 27,
   "src/meshlet/index.mjs": 9,
-  "src/viewer/index.mjs": 2,
-  "src/viewer/webgl2.mjs": 3
+  "src/viewer/index.mjs": 2
  }
 }

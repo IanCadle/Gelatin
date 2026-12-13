@@ -29,9 +29,8 @@ import {
   packCompactScatterFlat, encodePNG, createPRNG,
 } from '/src/index.mjs';
 import { WebGpuCinemaRenderer, encodeHDR } from '/src/gpu/index.mjs';
-import {
-  loadGLB, exportGLB, encodeKTX2RGBA8, encodeMeshoptVertexBuffer, encodeMeshoptIndexBuffer,
-} from '/src/gltf/index.mjs';
+import { loadGLB, exportGLB } from '/src/gltf/index.mjs';
+import { encodeKTX2RGBA8, encodeMeshoptVertexBuffer, encodeMeshoptIndexBuffer } from '/test/helpers/compress.mjs';
 import { createSkeleton, createAnimationMixer } from '/src/anim/index.mjs';
 import { createArticulatedRigFixture } from '/test/helpers/rig.mjs';
 import { createParticleSystem } from '/src/fx/index.mjs';

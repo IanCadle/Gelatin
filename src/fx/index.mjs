@@ -25,7 +25,7 @@ struct FrameUniforms {
 };
 fn safeNormalize(v : vec3f, fallback : vec3f) -> vec3f {
   let d = dot(v, v);
-  return select(fallback, v * inverseSqrt(d), d > 1e-10);
+  return select(fallback, v * inverseSqrt(d), d > 1e-30);
 }
 `;
 
@@ -36,7 +36,7 @@ fn safeNormalize(v : vec3f, fallback : vec3f) -> vec3f {
 export const PARTICLE_STRIDE_FLOATS = 8; // pos.xyz + life (16 B), vel.xyz + maxLife (16 B) = 32 B/particle
 export const PARTICLE_STRIDE_BYTES = 32;
 
-export const PARTICLE_PRESETS = Object.freeze({
+export const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
   sparks: Object.freeze({
     mode: 0,
     blend: 'additive',
@@ -147,12 +147,12 @@ export const PARTICLE_PRESETS = Object.freeze({
     growOverLife: 0.45,
     twinkle: 0.35,
   }),
-});
+}))();
 
-const SETTING_KEYS = Object.keys(PARTICLE_PRESETS.sparks).filter((k) => k !== 'mode').concat('preset', 'floorY');
-const CREATE_KEYS = SETTING_KEYS.concat('id', 'count', 'seed', 'autoAttach');
-const VALID_PRESETS = Object.freeze(Object.keys(PARTICLE_PRESETS));
-const VALID_BLENDS = Object.freeze(['additive', 'alpha', 'premultiplied']);
+const SETTING_KEYS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS.sparks).filter((k) => k !== 'mode').concat('preset', 'floorY'))();
+const CREATE_KEYS = /* @__PURE__ */ (() => SETTING_KEYS.concat('id', 'count', 'seed', 'autoAttach'))();
+const VALID_PRESETS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS))();
+const VALID_BLENDS = /* @__PURE__ */ Object.freeze(['additive', 'alpha', 'premultiplied']);
 
 function validatePresetName(preset) {
   if (preset === undefined || preset === null) return 'sparks';
@@ -365,7 +365,7 @@ fn cs_fx_particles(@builtin(global_invocation_id) gid : vec3u) {
 }
 `;
 
-export const PARTICLE_RENDER_WGSL = /* wgsl */ `
+export const PARTICLE_RENDER_WGSL = /* @__PURE__ */ (() => /* wgsl */ `
 ${FX_FRAME_UNIFORMS_WGSL}
 
 struct FxParticle {
@@ -509,10 +509,10 @@ fn fs_fx_particles(i : VsOut) -> @location(0) vec4f {
   if (a < 0.003) { discard; }
   return vec4f(col, a);
 }
-`;
+`)();
 
 let nextParticleSysId = 1;
-const warnedUnsupportedViewers = new WeakSet();
+const warnedUnsupportedViewers = /* @__PURE__ */ new WeakSet();
 
 function normalizeVec3(v, fallback) {
   if (v === undefined || v === null) return [fallback[0], fallback[1], fallback[2]];

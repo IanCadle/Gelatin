@@ -1,13 +1,16 @@
 // Sky, sun, fog and post settings: presets, names, defaults.
 import { parseColorLinear } from './color.mjs';
 import { vec3 } from './math.mjs';
-import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
+import { closestName, tell, warnUnknownKeys } from './names.mjs';
 
 /** Most lights a scene can have; the WebGPU clustered-light buffer is sized for it. */
 export const MAX_CLUSTER_LIGHTS = 256;
 
 /** Shader code of the sky drawn for each preset. */
 export const ENV_MODES = /* @__PURE__ */ Object.freeze({ coastal: 0, outdoor: 0, overcast: 0, dusk: 1, sunset: 1, dawn: 2, night: 3, alpine: 4, studio: 5 });
+
+/** What a renderer can show: the finished picture, or one of its ingredients. The numbers are the shaders' codes. */
+export const AOV_MODES = /* @__PURE__ */ Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
 
 /** Unit vector towards the sun. Elevation is degrees above the horizon; azimuth 0 is +Z and 90 is +X. */
 export function sunDirFromAngles(elevation, azimuth) {
@@ -74,27 +77,30 @@ const NUMBERS = ['sunIntensity', 'ambientIntensity', 'cloudCoverage', 'fogDensit
  * scene is set, so nothing carries over. Only a live edit passes `current`, the last result; naming a preset there starts fresh.
  * Colours come out linear, `sunDir` and `windDir` ([x, z]) unit length. An explicit `sunDir` wins over the angles and sets them.
  * The output is itself valid input. Bad keys and values warn once and leave the base value.
+ * With `report`, nothing is printed: it gets { code, key, text } for each problem. The codes are UNKNOWN, NON_FINITE_VALUE,
+ * INVALID_COLOR, AMBIGUOUS_COLOR, INVALID_ENVIRONMENT and UNUSED.
  */
-export function normalizeEnvironment(input = null, current = null) {
+export function normalizeEnvironment(input = null, current = null, report = null) {
   const e = typeof input === 'string' ? { preset: input } : input ?? {};
-  warnUnknownKeys(e, ENVIRONMENT_KEYS, 'environment', REMOVED_ENVIRONMENT_KEYS);
+  const at = (key) => (report ? (code, text) => report({ code, key, text }) : `environment ${key}`);
+  warnUnknownKeys(e, ENVIRONMENT_KEYS, report ? (code, text, key) => at(key)(code, text) : 'environment', REMOVED_ENVIRONMENT_KEYS);
   let name = e.preset ?? null;
   if (name !== null && !Object.hasOwn(ENVIRONMENT_PRESETS, name)) {
     const names = Object.keys(ENVIRONMENT_PRESETS), near = closestName(name, names);
-    warnOnce(`Unknown environment preset "${name}" (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+    tell(at('preset'), 'INVALID_ENVIRONMENT', `"${name}" does not exist (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
     name = null;
   }
   const base = name === null && current ? current : { ...COMMON, ...ENVIRONMENT_PRESETS[name ?? DEFAULT_PRESET] };
 
-  const check = (key, dflt, ok, what) => {
+  const check = (key, dflt, ok, what, code = 'INVALID_ENVIRONMENT') => {
     if (e[key] == null) return dflt;
     if (ok(e[key])) return e[key];
-    warnOnce(`environment: ${key} must be ${what}, got ${typeof e[key] === 'object' ? JSON.stringify(e[key]) : String(e[key])}; ignored.`);
+    tell(at(key), code, `must be ${what}, got ${typeof e[key] === 'object' ? JSON.stringify(e[key]) : String(e[key])}; ignored.`);
     return dflt;
   };
-  const number = (key) => check(key, base[key], Number.isFinite, 'a finite number');
+  const number = (key) => check(key, base[key], Number.isFinite, 'a finite number', 'NON_FINITE_VALUE');
   const direction = (key, size) => check(key, null, (v) => v.length >= size && Array.from(v).every(Number.isFinite) && Math.hypot(...v) > 0, `a direction of ${size} numbers`);
-  const color = (key) => [...parseColorLinear(e[key], base[key], `environment ${key}`)];
+  const color = (key) => [...parseColorLinear(e[key], base[key], at(key))];
 
   const out = { preset: base.preset };
   for (const key of NUMBERS) out[key] = number(key);
@@ -119,10 +125,10 @@ export function normalizeEnvironment(input = null, current = null) {
   out.hdriBackground = Boolean(e.hdriBackground ?? base.hdriBackground);
 
   const boxes = check('softboxes', base.softboxes, Array.isArray, 'an array');
-  if (boxes.length > 3) warnOnce(`environment: ${boxes.length} softboxes given; only the first 3 are drawn.`);
+  if (boxes.length > 3) tell(at('softboxes'), 'UNUSED', `has ${boxes.length} boxes; only the first 3 are drawn.`);
   out.softboxes = boxes.slice(0, 3).map((b) => ({
     dir: vec3.normalize(b.dir ?? [0, 1, 0]),
-    color: parseColorLinear(b.color, [1, 1, 1], 'environment softbox color'),
+    color: parseColorLinear(b.color, [1, 1, 1], at('softboxes')),
     intensity: b.intensity ?? 2,
     width: b.width ?? 0.28,
   }));

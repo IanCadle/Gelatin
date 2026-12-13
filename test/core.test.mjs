@@ -3,6 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import * as core from '../src/core/index.mjs';
 import { defineMaterial } from '../src/field/index.mjs';
 import { geom } from '../src/geom/index.mjs';
@@ -181,8 +183,8 @@ test('environment: explicit values, empty softboxes and bad input', () => {
     assert.equal(bad.exposure, core.ENVIRONMENT_PRESETS.outdoor.exposure);
   }).join('\n');
   assert.match(said, /"nigth".*Did you mean "night"/);
-  assert.match(said, /exposure must be a finite number/);
-  assert.match(said, /sunDir must be/);
+  assert.match(said, /exposure: must be a finite number/);
+  assert.match(said, /sunDir: must be/);
   assert.match(said, /"fogColor".*"skyHorizon"/);
   assert.match(said, /"cyclorama".*"studio"/);
   for (const [key, to] of Object.entries(core.REMOVED_ENVIRONMENT_KEYS)) {
@@ -416,4 +418,90 @@ test('colour: a zero-padded colour code read as a brightness says so, with the t
   assert.match(said(() => core.normalizeMaterial({ id: 'three', color: 3 })), /material "three" color: \[3,3,3\] is above 1/);
   assert.equal(said(() => core.normalizeMaterial({ id: 'lamp', emissive: 5, color: 1, edgeWearColor: 0xff8000 })), '');
   assert.equal(said(() => core.normalizeMaterial({ id: 'sun', emissive: [51, 51, 51] })), '');
+});
+
+test('bundles: importing one small name brings in nothing else', async () => {
+  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear'], ['fx', 'PARTICLE_STRIDE_BYTES']]) {
+    const out = await build({
+      stdin: { contents: `import { ${name} } from './src/${file}/index.mjs'; globalThis.x = ${name};`, resolveDir: fileURLToPath(new URL('..', import.meta.url)) },
+      bundle: true, write: false, minify: true, format: 'esm',
+    });
+    assert.ok(out.outputFiles[0].text.length < 100, `${file}: ${out.outputFiles[0].text.length} bytes for ${name}`);
+  }
+});
+
+test('editMaterial: a material id changes everything wearing it, an object id changes only that object', () => {
+  const s = core.createScene();
+  const mesh = box();
+  s.addMaterial({ id: 'red', color: 'red' });
+  const a = s.add('a', mesh, 0), b = s.add('b', mesh, 0);
+  const records = core.packCompactScatter([{ pos: [0, 0, 0], materialId: 0 }, { pos: [1, 0, 0], materialId: 5 }]);
+  const grass = s.addScatter('grass', mesh, 0, records, 2);
+
+  assert.equal(core.editMaterial(s, 'red', { roughness: 0.1 }).entry, null);
+  assert.deepEqual([a, b, grass].map((e) => e.material.roughness), [0.1, 0.1, 0.1]);
+
+  core.editMaterial(s, 'a', { color: 'blue', transmission: 0.9 });
+  assert.deepEqual([a.material.id, a.material.color, a.layer, a.materialIndex], ['red/a', 'blue', 'glass', 1]);
+  assert.deepEqual([b.material.color, b.layer, s.materials[0].transmission], ['red', 'opaque', undefined]);
+  core.editMaterial(s, 'a', { color: 'green' });
+  assert.equal(s.materials.length, 2, 'it already has a material to itself');
+
+  core.editMaterial(s, 'grass', { color: 'lime' });
+  const words = new Uint32Array(grass.records);
+  assert.deepEqual([words[6] >>> 16, words[14] >>> 16, new Uint32Array(records)[6] >>> 16], [2, 5, 0], 'its records follow, the caller\'s buffer stays');
+
+  core.editMaterial(s, 0, { uniforms: { x: 1 } });
+  core.editMaterial(s, 'b', { uniforms: { y: 2 } });
+  assert.deepEqual(b.material.uniforms, { x: 1, y: 2 });
+
+  const said = warnings(() => assert.equal(core.editMaterial(s, 'redd', {}), null));
+  assert.match(said[0], /no material or object "redd"\. Did you mean "red"/);
+  assert.match(warnings(() => core.editMaterial(s, 'b', { metalness: 1 }))[0], /"metalness" in updateMaterial\("b"\)\. Use "metallic"/);
+});
+
+test('editMaterial: says so when the graph of a material decides the value', () => {
+  const s = core.createScene();
+  const graph = () => ({ kind: 'MaterialDesc', id: 'lava', color: [1, 0, 0], fieldGraph: { uniforms: [] } });
+  s.add('rock', box(), graph());
+  const said = (patch) => warnings(() => core.editMaterial(s, 'rock', patch));
+  assert.match(said({ clearcoat: 1, roughness: 0.2 })[0], /"lava" comes from defineMaterial\(\).*roughness, clearcoat.*setUniform/);
+  assert.deepEqual(said({ clearcoatRoughness: 0.2, uniforms: { heat: 1 } }), []);
+  assert.deepEqual(said(graph()), []);
+});
+
+test('a report callback gets every problem of a material or an environment, and the console gets none', () => {
+  const found = [], report = (p) => found.push(`${p.code} ${p.key}`);
+  const list = warnings(() => {
+    core.normalizeMaterial({ id: 'reported', rougness: 1, metallic: 2, color: '#zzz', emissive: 51, layer: 'glas', wrapS: 'tile', ior: NaN, uvScale: 'x' }, report);
+    core.normalizeEnvironment({ preset: 'mars', exposur: 1, exposure: NaN, sunDir: [0, 0, 0], skyZenith: 'blu', softboxes: [{}, {}, {}, {}] }, null, report);
+  });
+  assert.deepEqual(list, []);
+  assert.deepEqual(found.sort(), [
+    'AMBIGUOUS_COLOR emissive', 'INVALID_COLOR color', 'INVALID_COLOR skyZenith', 'INVALID_ENVIRONMENT preset', 'INVALID_ENVIRONMENT sunDir',
+    'INVALID_LAYER layer', 'INVALID_NAME wrapS', 'NON_FINITE_VALUE exposure', 'NON_FINITE_VALUE ior', 'NON_FINITE_VALUE uvScale', 'RANGE metallic',
+    'UNKNOWN exposur', 'UNKNOWN rougness', 'UNUSED softboxes',
+  ]);
+});
+
+test('scene.add and addScatter keep what the scene checker reads', () => {
+  const scene = core.createScene(), mesh = { positions: new Float32Array(9), indices: new Uint32Array([0, 1, 2]) };
+  const list = warnings(() => {
+    const part = scene.add('part', mesh, {}, { collidable: false, ignorePinClearance: true });
+    assert.deepEqual([part.collidable, part.ignorePinClearance], [false, true]);
+    assert.equal(scene.addScatter('leaves', mesh, {}, core.packCompactScatter([{ pos: [0, 0, 0] }]), 1, { floatingAllowed: true }).floatingAllowed, true);
+  });
+  assert.deepEqual(list, []);
+});
+
+test('scatter records read back as they were packed, also from the middle of a larger buffer', () => {
+  const packed = core.packCompactScatter([{ pos: [1, 2, 3], scale: 2, rot: [0, 1, 0], materialId: 5, archetypeId: 7, seed: 9, bend: 0.25 }]);
+  const larger = new Uint8Array(40);
+  larger.set(new Uint8Array(packed), 4);
+  for (const source of [packed, larger.subarray(4)]) {
+    const [r] = core.unpackCompactScatter(source);
+    assert.deepEqual([r.pos, r.scale, r.materialId, r.archetypeId, r.seed], [[1, 2, 3], 2, 5, 7, 9]);
+    assert.ok(Math.abs(r.bend - 0.25) < 1e-4 && Math.abs(r.quat[1] - Math.sin(0.5)) < 1e-3);
+  }
+  assert.deepEqual(core.unpackCompactScatter(new Uint8Array(31)), []);
 });

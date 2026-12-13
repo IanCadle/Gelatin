@@ -1,13 +1,22 @@
 // Name checking shared by every module that takes options: closest match, one-time warnings, unknown keys.
 
 // ponytail: grows by one short string per distinct warning; cap it if a page ever makes millions of them.
-const warned = new Set();
+const warned = /* @__PURE__ */ new Set();
 
 /** Console warning with the engine prefix, printed once per distinct text. */
 export function warnOnce(message) {
   if (warned.has(message)) return;
   warned.add(message);
   console?.warn?.(`[Gelatin4] ${message}`);
+}
+
+/**
+ * Report a problem. `where` is normally the words a console warning starts with. A function there is called with (code, text)
+ * instead, which is how the scene checker collects the same findings without printing them.
+ */
+export function tell(where, code, text) {
+  if (typeof where === 'function') where(code, text);
+  else warnOnce(`${where}: ${text}`);
 }
 
 function editDistance(a, b) {
@@ -42,6 +51,7 @@ export function closestName(name, candidates) {
 /**
  * Warn once per key of `obj` that is not in `knownKeys`, and return those keys. Keys starting with `_` are private and skipped.
  * `removed` maps an old name to the name that replaced it, or to a whole sentence when nothing did.
+ * `where` may be a function, called with ('UNKNOWN', text, key) for each.
  */
 export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = null) {
   if (!obj || typeof obj !== 'object') return [];
@@ -51,7 +61,8 @@ export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = nul
     const old = removed && Object.hasOwn(removed, key) ? removed[key] : null;
     const near = old ? null : closestName(key, known);
     const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : near ? ` Did you mean "${near}"?` : '';
-    warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
+    if (typeof where === 'function') where('UNKNOWN', `is not a known setting.${hint}`, key);
+    else warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
   }
   return unknown;
 }

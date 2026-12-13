@@ -120,7 +120,6 @@ export {
   planPatch,
   applyPatch,
   undoPatch,
-  extractAnchors,
   saveEntityAnchor,
   restoreEntityAnchor,
 } from './ir.js';
@@ -197,89 +196,3 @@ export type {
   OceanState,
   RenderSceneInput,
 } from './gpu.js';
-
-import type { MeshData, NumericArray, Quat, QuatInput, RenderLayer, SourceTag, Vec3, Vec3Input } from './core.js';
-import type { MaterialDesc } from './field.js';
-import type { EnvironmentConfig, EnvironmentPresetName, LightDesc, PbrMaterialDesc, RenderSceneInput } from './gpu.js';
-
-export interface SceneAddOptions {
-  name?: string;
-  pos?: Vec3Input;
-  position?: Vec3Input;
-  rot?: Vec3Input;
-  rotation?: Vec3Input;
-  scale?: Vec3Input | number;
-  quat?: QuatInput | null;
-  quaternion?: QuatInput | null;
-  matrix?: NumericArray;
-  layer?: RenderLayer;
-  pickId?: number;
-  castShadow?: boolean;
-  receiveShadow?: boolean;
-  visible?: boolean;
-  skinIndex?: number | null;
-  morphWeights?: NumericArray;
-  sourceTag?: SourceTag;
-}
-
-export interface SceneObjectEntry {
-  id: string;
-  pickId: number;
-  mesh: MeshData;
-  material: PbrMaterialDesc | MaterialDesc;
-  materialIndex: number;
-  transform: { pos: Vec3; rot: Vec3; scale: Vec3; quat: Quat | null };
-  matrix: Float32Array;
-  layer: RenderLayer;
-  castShadow: boolean;
-  receiveShadow: boolean;
-  visible: boolean;
-  sourceTag: SourceTag;
-}
-
-export interface SceneScatterOptions {
-  pickId?: number;
-  boundsRadius?: number;
-  maxDistance?: number;
-  castShadow?: boolean;
-  alphaCutout?: number;
-}
-
-export interface SceneScatterEntry {
-  id: string;
-  pickId: number;
-  mesh: MeshData;
-  materialIndex: number;
-  material: PbrMaterialDesc | MaterialDesc;
-  compact32: ArrayBuffer;
-  records: ArrayBuffer;
-  buffer: ArrayBuffer;
-  count: number;
-  boundsRadius: number;
-  maxDistance: number;
-  castShadow: boolean;
-  alphaCutout: number;
-}
-
-/** Declarative Gelatin 4 scene builder returned by `createScene()`. */
-export interface GelatinScene extends RenderSceneInput {
-  environment: EnvironmentConfig | EnvironmentPresetName;
-  objects: SceneObjectEntry[];
-  materials: Array<PbrMaterialDesc | MaterialDesc>;
-  scatterLayers: SceneScatterEntry[];
-  lights: LightDesc[];
-  addMaterial(matDesc: PbrMaterialDesc | MaterialDesc): number;
-  add(id: string, mesh: MeshData, material: PbrMaterialDesc | MaterialDesc | number, opts?: SceneAddOptions): SceneObjectEntry;
-  addScatter(
-    id: string,
-    mesh: MeshData,
-    material: PbrMaterialDesc | MaterialDesc | number,
-    compact32Buffer: ArrayBuffer,
-    count: number,
-    opts?: SceneScatterOptions,
-  ): SceneScatterEntry;
-  addLight(light: LightDesc): number;
-}
-
-/** Create a zero-preset composable Gelatin 4 scene ready for `mountViewer()` or `renderSoftware()`. */
-export declare function createScene(environment?: EnvironmentConfig | EnvironmentPresetName): GelatinScene;

@@ -13,7 +13,7 @@ import {
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  solveTwoBoneIK, skinMeshCPU,
+  applyTwoBoneIK,
 } from '../src/anim/index.mjs';
 import { createParticleSystem, createSpatialAudio } from '../src/fx/index.mjs';
 import {
@@ -26,7 +26,7 @@ import { lintScene, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
-import { createArticulatedRigFixture } from './helpers/rig.mjs';
+import { createArticulatedRigFixture, skinPositions } from './helpers/rig.mjs';
 import { createHighPolyMeshletDemoMesh } from './helpers/dense-mesh.mjs';
 
 test('core: deterministic PRNG & gelatin.scene.v2 binary packing', () => {
@@ -169,14 +169,15 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
   const { jointMatrices } = mixer.update(0.5);
   assert.equal(jointMatrices.length, rig.skeleton.jointCount * 16);
 
-  const deformed = skinMeshCPU(rig.mesh, jointMatrices);
+  const deformed = skinPositions(rig.mesh, jointMatrices);
   let maxDisp = 0;
-  for (let i = 0; i < deformed.positions.length; i++) {
-    maxDisp = Math.max(maxDisp, Math.abs(deformed.positions[i] - rig.mesh.positions[i]));
+  for (let i = 0; i < deformed.length; i++) {
+    maxDisp = Math.max(maxDisp, Math.abs(deformed[i] - rig.mesh.positions[i]));
   }
   assert.ok(maxDisp > 0.05, `Expected skinned deformation > 0.05m, got ${maxDisp}`);
 
-  const ik = solveTwoBoneIK([0, 0, 0], [0, 1, 0], [0, 2, 0], [1.1, 1.1, 0], [0, 0, 1]);
+  const arm = createSkeleton([{ name: 'shoulder' }, { name: 'elbow', parent: 0, pos: [0, 1, 0] }, { name: 'hand', parent: 1, pos: [0, 1, 0] }]);
+  const ik = applyTwoBoneIK(arm, 'shoulder', 'elbow', 'hand', [1.1, 1.1, 0], [0, 0, 1]);
   assert.equal(ik.reached, true);
   assert.ok(Math.hypot(ik.endPos[0] - 1.1, ik.endPos[1] - 1.1, ik.endPos[2]) < 1e-3);
 
