@@ -8,9 +8,14 @@ import {
   bevelBox, sphere, cylinder, torus, plane, lathe, extrude2D, loftSpline, tubeSpline,
   involuteGear, sdfMesh, terrainMesh, text3D, raw,
 } from '../geom/index.mjs';
+import { GEAR_OPTS } from '../geom/gear.mjs';
+import { EXTRUDE2D_OPTS, LATHE_OPTS, LOFT_OPTS, TUBE_OPTS } from '../geom/parametric.mjs';
+import { SDF_MESH_OPTS } from '../geom/sdf-mesh.mjs';
+import { sdfFromOps } from '../geom/sdf-ops.mjs';
+import { TERRAIN_OPTS } from '../geom/terrain.mjs';
+import { TEXT3D_OPTS } from '../geom/text3d.mjs';
 import { stableStringify } from '../core/index.mjs';
 import { didYouMean } from './util.mjs';
-import { sdfFromPrimitives } from './sdf.mjs';
 import { meshProblems } from './mesh-check.mjs';
 
 /** Largest values one entry may ask for. They keep a single object from stalling or exhausting the process. */
@@ -56,8 +61,7 @@ const sdfCells = ({ resolution = 32 }) => {
 const count = (list) => (Array.isArray(list) ? list.length : 0);
 
 /**
- * keys:    every parameter, for generators whose geom function takes positional arguments
- * args:    the positional arguments, for generators whose geom function checks its own option names
+ * keys:    every parameter: the positional arguments of the geom function and its own list of options
  * aliases: other spellings, replaced by the real name when a document is read
  * size:    the parameters that a `size` value sets
  * caps:    allowed [min, max] of a number, or of each number in an array
@@ -110,7 +114,7 @@ const GENERATORS = {
     build: ({ width, depth, segX, segZ }) => plane(width, depth, segX, segZ),
   },
   lathe: {
-    args: ['profile2D', 'segs'],
+    keys: ['profile2D', 'segs', ...LATHE_OPTS],
     aliases: { profile: 'profile2D', points: 'profile2D', segments: 'segs' },
     caps: { segs: [3, L.maxSegments] },
     lengths: { profile2D: L.maxProfilePoints },
@@ -118,18 +122,18 @@ const GENERATORS = {
     build: ({ profile2D, segs, ...opts }) => lathe(profile2D, segs, opts),
   },
   extrude2D: {
-    args: ['points2D', 'depth'],
+    keys: ['points2D', 'depth', ...EXTRUDE2D_OPTS],
     aliases: { points: 'points2D', shape: 'points2D', polygon: 'points2D', height: 'depth', thickness: 'depth', bevel: 'bevelSize' },
     caps: { bevelSegs: [0, L.maxSubdivisions] },
     lengths: { points2D: L.maxSplinePoints, holes: L.maxProfilePoints },
     work: ({ points2D, holes, bevelSegs = 2 }) => {
       const n = count(points2D) + (Array.isArray(holes) ? holes.reduce((s, h) => s + count(h), 0) : 0);
-      return 100 * n * (bevelSegs + 2) + n * n; // the second term is the polygon triangulation
+      return 25 * n * (bevelSegs + 2) + (n * n) / 4; // the second term is the polygon triangulation
     },
     build: ({ points2D, depth, ...opts }) => extrude2D(points2D, depth, opts),
   },
   loftSpline: {
-    args: ['rings3D'],
+    keys: ['rings3D', ...LOFT_OPTS],
     aliases: { rings: 'rings3D', sections: 'rings3D' },
     lengths: { rings3D: L.maxLoftRings },
     work: ({ rings3D }) => 20 * count(rings3D) * Math.max(0, ...(Array.isArray(rings3D) ? rings3D.map(count) : [])),
@@ -141,7 +145,7 @@ const GENERATORS = {
     },
   },
   tubeSpline: {
-    args: ['pathPoints3D', 'radius'],
+    keys: ['pathPoints3D', 'radius', ...TUBE_OPTS],
     aliases: { path: 'pathPoints3D', points: 'pathPoints3D', r: 'radius', segs: 'radialSegs', segments: 'radialSegs' },
     caps: { radialSegs: [3, L.maxMinorSegments], subdivisions: [1, 64] },
     lengths: { pathPoints3D: L.maxSplinePoints },
@@ -149,23 +153,23 @@ const GENERATORS = {
     build: ({ pathPoints3D, radius, ...opts }) => tubeSpline(pathPoints3D, radius, opts),
   },
   involuteGear: {
-    args: [],
+    keys: [...GEAR_OPTS],
     caps: { teeth: [6, L.maxTeeth], spokes: [0, L.maxSpokes], toothSteps: [2, L.maxToothSteps] },
-    work: ({ teeth = 24, toothSteps = 4 }) => 350 * teeth * (toothSteps + 2),
+    work: ({ teeth = 24, toothSteps = 4 }) => 100 * teeth * (toothSteps + 2),
     build: (opts) => involuteGear(opts),
   },
   sdfMesh: {
-    args: ['primitives'],
+    keys: ['primitives', 'sdfFn', ...SDF_MESH_OPTS],
     caps: { resolution: [4, L.maxSdfResolution], aoSteps: [0, 8] },
     lengths: { primitives: L.maxSdfPrimitives },
     work: (p) => sdfCells(p) * (3 + count(p.primitives) / 4),
     build: ({ sdfFn, primitives, ...opts }) => {
       if (sdfFn && primitives) throw new TypeError('give either "primitives" or "sdfFn", not both');
-      return sdfMesh(sdfFn ?? sdfFromPrimitives(primitives), opts);
+      return sdfMesh(sdfFn ?? sdfFromOps(primitives), opts);
     },
   },
   terrainMesh: {
-    args: ['heightfield', 'moisture', 'curvature', 'seed', 'amplitude'],
+    keys: ['heightfield', 'moisture', 'curvature', 'seed', 'amplitude', ...TERRAIN_OPTS],
     aliases: { resolution: 'side' },
     caps: { side: [2, L.maxTerrainSide] },
     lengths: { heightfield: L.maxTerrainSide ** 2 },
@@ -178,7 +182,7 @@ const GENERATORS = {
     },
   },
   text3D: {
-    args: ['text'],
+    keys: ['text', ...TEXT3D_OPTS],
     aliases: { bevelSize: 'bevel' },
     caps: { bevelSegs: [0, L.maxSubdivisions] },
     lengths: { text: L.maxTextLength },
@@ -299,7 +303,7 @@ export function buildEntryMesh(entry) {
   let mesh;
   try {
     checkLimits(spec, params);
-    for (const k of spec.keys ? Object.keys(params) : []) {
+    for (const k of Object.keys(params)) {
       if (!spec.keys.includes(k)) {
         throw Object.assign(new TypeError(`unknown parameter "${k}"${didYouMean(k, spec.keys)}`), { code: 'IR_UNKNOWN_PARAM' });
       }
@@ -307,9 +311,7 @@ export function buildEntryMesh(entry) {
     mesh = spec.build(params);
   } catch (err) {
     err.code ??= 'GENERATOR_ERROR';
-    err.fixHint = spec.keys
-      ? `${name} takes: ${spec.keys.join(', ')}`
-      : `${name} takes ${[...spec.args, ''].join(', ')}and the options of geom.${name}()`;
+    err.fixHint = `${name} takes: ${spec.keys.join(', ')}`;
     throw err;
   }
   const built = { mesh, problems: meshProblems(mesh) };

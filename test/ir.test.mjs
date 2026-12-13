@@ -107,11 +107,12 @@ test('sdf primitives can be turned, and an unknown combine is refused', () => {
   assert.ok(x0 > 2.5 && y0 < 1, `beam is ${x0} x ${y0}`);
   assert.ok(x1 < 1 && y1 > 2.5, `turned beam is ${x1} x ${y1}`);
 
-  const parts = (combine) => [{ prim: 'sphere', params: [1] }, { prim: 'sphere', params: [1], pos: [0.8, 0, 0], combine }];
+  const parts = (combine) => [{ prim: 'sphere', params: [1] }, { prim: 'sphere', params: [1], pos: [0.8, 0, 0], combine, ...(combine.startsWith('smooth') ? { smoothK: 0.01 } : {}) }];
   const widths = ['union', 'intersect', 'smoothIntersect'].map((combine) => sdfSize(parts(combine))[0]);
   assert.ok(widths[0] > 2.6 && widths[1] < 1.4 && widths[2] < 1.5, `widths: ${widths}`);
   assert.throws(() => sdfSize(parts('subtrct')), /subtrct/);
-  assert.throws(() => sdfSize([{ prim: 'spere' }]), /spere/);
+  assert.throws(() => sdfSize([{ prim: 'spere' }]), /spere.*did you mean "sphere"/);
+  assert.ok(sdfSize([{ prim: 'capsule' }])[1] > 1, 'every shape of the geometry module works');
 });
 
 // ---------------------------------------------------------------------------

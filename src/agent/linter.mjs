@@ -145,6 +145,9 @@ function viewOfDocument(raw, context, lint) {
   for (const o of scene.objects) lint.tags.set(o.id, o.sourceTag);
   result.problems.forEach((p) => lint.report(p));
   result.solved.conflicts.forEach((c) => lint.report(fromConflict(c)));
+  for (const d of result.solved.diagnostics) {
+    if (Object.hasOwn(LAYOUT_HINTS, d.kind)) lint.add('hint', d.kind.toUpperCase(), d.subject, d.message, LAYOUT_HINTS[d.kind]);
+  }
   return {
     scene,
     solved: true,
@@ -155,6 +158,12 @@ function viewOfDocument(raw, context, lint) {
     sampleHeight: context.env?.sampleHeight,
   };
 }
+
+// Notes of the solver about rules that hold, but may look wrong.
+const LAYOUT_HINTS = {
+  against_not_flush: 'Set alignYaw: true on the constraint, or turn the object, so that the two faces meet flat',
+  span_abutment_delta_y: 'Set slopePitch: true on the span, or bring both ends to the same height',
+};
 
 /** A solver conflict as a diagnostic. Parts often touch or sit inside each other by design, so an overlap is a hint. */
 function fromConflict(c) {

@@ -120,6 +120,18 @@ test('a ring around a post does not overlap it', () => {
   assert.deepEqual(codes(lint(scene)), []);
 });
 
+test('notes of the solver about a layout are hints', () => {
+  const box = (more) => ({ generator: 'bevelBox', params: { bevel: 0 }, ...more });
+  const rule = { kind: 'against', subject: 'a', target: 'b', side: '+x' };
+  const doc = (more) => ({ base: { a: box({ pos: [4, 0.5, 0], rot: [0, 0.4, 0] }), b: box({ pos: [0, 0.5, 0] }) }, layout: [{ ...rule, ...more }] });
+  const result = lint(doc());
+  assert.deepEqual([result.status, codes(result)], ['ok', ['AGAINST_NOT_FLUSH']]);
+  assert.match(result.diagnostics[0].fixHint, /alignYaw/);
+  assert.deepEqual(codes(lint(doc({ alignYaw: true }))), []);
+  const uneven = { base: { deck: box() }, layout: [{ kind: 'span', subject: 'deck', from: [-5, 1, 0], to: [5, 2, 0] }] };
+  assert.deepEqual(codes(lint(uneven)), ['SPAN_ABUTMENT_DELTA_Y']);
+});
+
 // ---------------------------------------------------------------------------
 // Ground and support: options decide, names do not
 // ---------------------------------------------------------------------------
