@@ -1,5 +1,5 @@
 // The scene container, object transforms, and the one way to look things up by id.
-import { materialLayer, RENDER_LAYERS } from './material.mjs';
+import { MATERIAL_KEYS, materialLayer, REMOVED_MATERIAL_KEYS, RENDER_LAYERS } from './material.mjs';
 import { mat4, quatNormalize, quatToEuler } from './math.mjs';
 import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
 import { resolveUniquePickId } from './random.mjs';
@@ -72,16 +72,75 @@ export function findObject(scene, ref) {
 }
 
 /**
- * Find a material. A string is an object id first (giving the material that object wears), then a material id, then a material name.
- * A number is the index addMaterial() returned; materials are never removed, so it stays right. Returns the material, or null.
+ * Find a material. A string is the id of an object or scatter layer first (giving the material it wears), then a material id,
+ * then a material name. A number is the index addMaterial() returned; materials are never removed, so it stays right.
+ * Returns the material, or null.
  */
 export function findMaterial(scene, ref) {
   const materials = scene?.materials ?? [];
   if (typeof ref === 'number') return materials[ref] ?? null;
   if (typeof ref !== 'string') return materials.includes(ref) ? ref : null;
-  const worn = scene?.objects?.find((o) => o.id === ref);
-  if (worn) return materials[worn.materialIndex] ?? worn.material ?? null;
+  const worn = entryById(scene, ref);
+  if (worn) return wornBy(scene, worn);
   return materials.find((m) => m.id === ref) ?? materials.find((m) => m.name === ref) ?? null;
+}
+
+const entryById = (scene, id) => [scene?.objects, scene?.scatterLayers].flatMap((list) => list ?? []).find((o) => o.id === id);
+const wornBy = (scene, entry) => scene.materials?.[entry.materialIndex] ?? entry.material ?? null;
+
+const freeId = (materials, wanted) => {
+  let id = wanted;
+  for (let n = 2; materials.some((m) => m.id === id); n++) id = `${wanted}_${n}`;
+  return id;
+};
+
+/**
+ * Change a material of a live scene. This is the one rule behind updateMaterial, setUniform and updateTexture on every backend.
+ *
+ * A material id, name or index changes that material, and with it everything that wears it.
+ * The id of an object or scatter layer changes only that one: when something else wears the same material, it first gets its own
+ * copy, which is added to `scene.materials`.
+ * `uniforms` are merged, undefined removes a setting, anything else replaces it. Whatever was drawn in the layer its material
+ * asked for moves to the layer the changed material asks for.
+ *
+ * Returns { material, entry } (entry is null for a material id), or null after a warning when `ref` names nothing.
+ */
+export function editMaterial(scene, ref, patch, where = 'updateMaterial') {
+  const materials = (scene.materials ??= []);
+  const entries = [...(scene.objects ?? []), ...(scene.scatterLayers ?? [])];
+  const entry = typeof ref === 'string' ? entries.find((e) => e.id === ref) ?? null : null;
+  let material = findMaterial(scene, ref);
+  if (!material) {
+    if (!entry) {
+      const near = typeof ref === 'string' ? closestName(ref, [...entries, ...materials].map((x) => x.id).filter(Boolean)) : null;
+      warnOnce(`${where}: there is no material or object ${JSON.stringify(ref)}.${near ? ` Did you mean "${near}"?` : ''}`);
+      return null;
+    }
+    material = entry.material = {};
+  }
+  warnUnknownKeys(patch, MATERIAL_KEYS, `${where}(${JSON.stringify(typeof ref === 'object' ? material.id : ref)})`, REMOVED_MATERIAL_KEYS);
+
+  let wearers = entries.filter((e) => wornBy(scene, e) === material);
+  if (entry && wearers.length > 1) {
+    const from = entry.materialIndex, index = materials.length;
+    material = { ...material, id: freeId(materials, `${material.id ?? 'material'}/${entry.id}`) };
+    materials.push(material);
+    entry.material = material;
+    entry.materialIndex = index;
+    if (entry.records instanceof ArrayBuffer) {
+      // Scatter records name their material in the top half of the seventh word.
+      const words = new Uint32Array((entry.records = entry.records.slice(0)));
+      for (let k = 6; k < words.length; k += 8) if (words[k] >>> 16 === from) words[k] = (words[k] & 0xffff) | (index << 16);
+    }
+    wearers = [entry];
+  }
+  const before = materialLayer(material);
+  const { id: _, uniforms, ...rest } = patch ?? {};
+  Object.assign(material, rest);
+  if (uniforms) material.uniforms = { ...material.uniforms, ...uniforms };
+  const after = materialLayer(material);
+  for (const e of wearers) if (e.layer === before) e.layer = after;
+  return { material, entry };
 }
 
 /**
@@ -136,9 +195,9 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
   const usedPickIds = new Set(), usedIds = new Set();
 
   const push = (desc, wanted) => {
-    let id = wanted ?? `mat_${materials.length}`;
-    for (let n = wanted == null ? materials.length + 1 : 2; materials.some((m) => m.id === id); n++) id = wanted == null ? `mat_${n}` : `${wanted}_${n}`;
-    materials.push({ ...desc, id });
+    let n = materials.length;
+    while (materials.some((m) => m.id === `mat_${n}`)) n++;
+    materials.push({ ...desc, id: wanted == null ? `mat_${n}` : freeId(materials, wanted) });
     return materials.length - 1;
   };
   for (const desc of given) push(desc, desc.id);

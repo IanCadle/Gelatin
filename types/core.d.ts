@@ -671,7 +671,21 @@ export declare function createScene(environment?: EnvironmentInput | PresetName 
  * Find an object: a string is the whole id, then a name; a number is a pick id, never a position in the list; an entry finds itself.
  */
 export declare function findObject(scene: GelatinScene, ref: string | number | SceneObjectEntry): SceneObjectEntry | null;
-/** Find a material: a string is an object id first, then a material id, then a name; a number is the index `addMaterial` returned. */
+/**
+ * Find a material: a string is the id of an object or scatter layer first (the material it wears), then a material id, then a
+ * name; a number is the index `addMaterial` returned. A number is never an object.
+ */
 export declare function findMaterial(scene: GelatinScene, ref: string | number | MaterialInput): MaterialInput | null;
+/**
+ * Change a material of a live scene: the rule behind `updateMaterial`, `setUniform` and `updateTexture` on every backend.
+ *
+ * - A **material** id, name or index changes that material, so everything wearing it changes.
+ * - An **object** (or scatter layer) id changes only that object. If something else wears the same material, the object first gets
+ *   its own copy, added to `scene.materials` with the id `'<material>/<object>'`.
+ *
+ * `uniforms` are merged; any other key replaces the old value. Entries drawn in the layer their material asked for follow it to its
+ * new layer. Returns the changed material and the entry `ref` named (null for a material), or null after a warning.
+ */
+export declare function editMaterial(scene: GelatinScene, ref: string | number | MaterialInput, patch: Partial<MaterialInput>, where?: string): { material: MaterialInput; entry: SceneObjectEntry | SceneScatterEntry | null } | null;
 /** Split `'id.part'` where ids may contain dots: the whole text first, then the longest id that exists. Null when none does. */
 export declare function splitDottedId(ref: string, hasId: (id: string) => boolean): { id: string; part: string | null } | null;
