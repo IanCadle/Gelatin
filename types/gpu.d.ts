@@ -13,7 +13,7 @@ import type {
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 
-export { ENV_MODES, MAX_CLUSTER_LIGHTS } from './core.js';
+export { ENV_MODES, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from './core.js';
 
 // Minimal ambient WebGPU stubs so `tsc --noEmit` passes with zero extra dependencies
 // while merging cleanly when `@webgpu/types` is also installed.
@@ -618,11 +618,20 @@ export interface RenderFrameOptions {
   force?: boolean;
   /** `[x, y, width, height]` in pixels. */
   viewport?: readonly number[] | null;
-  targetTexture?: GPUTexture | GPUTextureView;
+  /** Draw here in place of the canvas. Null shows the frame nowhere: it only makes `camera` the one that `pickAt` uses. */
+  targetTexture?: GPUTexture | GPUTextureView | null;
   /** Needed when `targetTexture` is a view. */
   targetFormat?: string;
   /** False keeps what the target already shows. */
   clear?: boolean;
+}
+
+export interface RenderToTextureOptions {
+  /** Pixels (default 512). */
+  width?: number;
+  height?: number;
+  /** The result of an earlier call, to draw over it. With another size it is destroyed and a new one is made. */
+  texture?: ExternalTextureSource | null;
 }
 
 export interface WebGpuCinemaRenderer extends SceneEdits {}
@@ -709,6 +718,8 @@ export declare class WebGpuCinemaRenderer {
 
   /** Draw a frame. False when none was drawn: before init, while the graphics card is lost, or when it is still busy with two frames. */
   render(camera: RenderCameraInput, timeSec?: number, opts?: RenderFrameOptions): boolean;
+  /** Draw what `camera` sees into an `rgba8unorm` texture. It is yours to destroy. Null when nothing was drawn. */
+  renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | null;
   pickAt(x: number, y: number): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;

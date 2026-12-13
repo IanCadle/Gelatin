@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, devices, log } from './helpers/fake-gpu.mjs';
+import { drawnObjects } from './helpers/drawn.mjs';
 import { defineGelatinElement, geom, mountViewer, packCompactScatter, stablePickId } from '../src/index.mjs';
 
 let texel = 0;
@@ -29,6 +30,7 @@ class Canvas2d {
   async convertToBlob() { return new Blob([Uint8Array.of(1, 2, 3)]); }
 }
 globalThis.OffscreenCanvas = Canvas2d;
+globalThis.ImageData = class { constructor(data, width, height) { Object.assign(this, { data, width, height }); } };
 
 const box = () => geom.bevelBox(1, 1, 1, 0.04, 1);
 const scene = () => ({
@@ -228,4 +230,103 @@ test('<gelatin-viewer src="x.json"> shows a scene file, and builds a document of
     assert.ok(el.viewer.project(id).found, `${src} shows "${id}"`);
     el.disconnectedCallback();
   }
+});
+
+// --- lines, several views, drawing into a texture ---
+
+/** The frames drawn by `run`: where on the canvas each was put, and its view matrix. */
+async function framesOf(v, run) {
+  const list = [], r = v.renderer, render = r.render;
+  r.render = (cam, time, opts) => { list.push({ view: opts?.viewport ?? null, clear: opts?.clear, into: opts?.targetTexture, eye: [...cam.eye] }); return render.call(r, cam, time, opts); };
+  try { await run(); } finally { delete r.render; }
+  return list;
+}
+
+test('drawLines() draws, replaces and takes away lines', async () => {
+  const v = await mount('webgpu');
+  const lineDraws = async () => { await v.advance(0); await new Promise((r) => setTimeout(r, 1)); log.calls.length = 0; await v.advance(0); return log.calls.filter((c) => c.pipeline?.d.primitive?.topology === 'line-list'); };
+  assert.equal(v.drawLines('path', [[0, 0, 0], [1, 0, 0], [1, 1, 0]], { color: '#ff0000', closed: true }), true);
+  let draws = await lineDraws();
+  assert.deepEqual(draws.map((c) => c.args[0]), [6], 'three lines of two points');
+  assert.equal(v.drawLines('path', new Float32Array([0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0]), { pairs: true }), true, 'the same id replaces');
+  draws = await lineDraws();
+  assert.deepEqual(draws.map((c) => c.args[0]), [4]);
+  assert.equal(draws.length, 1);
+  assert.equal(v.remove('path'), true);
+  assert.equal((await lineDraws()).length, 0);
+  warnings.length = 0;
+  for (const bad of [[[0, 0, 0]], [[0, 0, 0], [1, NaN, 0]], [0, 0, 0, 1], null]) assert.equal(v.drawLines('bad', bad), false);
+  assert.equal(v.drawLines('bad', [[0, 0, 0], [1, 0, 0], [2, 0, 0]], { pairs: true }), false);
+  assert.equal(warnings.filter((w) => /drawLines\("bad"\)/.test(w)).length > 0, true);
+  v.dispose();
+
+  const s = await mount('software');
+  warnings.length = 0;
+  assert.equal(s.drawLines('path', [[0, 0, 0], [1, 0, 0]]), false);
+  assert.ok(warnings.some((w) => /drawLines\(\) needs WebGPU or WebGL 2/.test(w)));
+  s.dispose();
+});
+
+test('setViews() draws every camera in its part of the canvas', async () => {
+  const v = await mount('webgpu'), { width: W, height: H } = v.inspect();
+  const map = { eye: [0, 30, 0.01], target: [0, 0, 0] };
+  assert.equal(v.setViews([{ rect: [0, 0, 1, 1] }, { rect: [0.75, 0, 0.25, 0.25], camera: map }]), true);
+  const frames = await framesOf(v, () => v.advance(0));
+  assert.deepEqual(frames.map((f) => [f.view, f.clear]), [[[0, 0, W, H], true], [[W * 0.75, 0, W / 4, H / 4], false]]);
+  assert.ok(Math.abs(frames[1].eye[1] - 30) < 0.01);
+  assert.ok(Math.abs(frames[0].eye[2] - 8) < 0.01);
+
+  const there = v.project([0, 0, 0], { view: 1 });
+  assert.ok(Math.abs(there.x - W * 0.875) < 1 && Math.abs(there.y - H / 8) < 1, `the middle of the small view, got ${there.x}, ${there.y}`);
+  texel = stablePickId('b');
+  const asked = await framesOf(v, async () => {
+    const hit = await v.pickAt(there.x, there.y);
+    assert.deepEqual([hit.id, hit.view], ['b', 1]);
+  });
+  assert.equal(asked.at(-1).into, null, 'picking another view shows nothing');
+  assert.ok(Math.abs(asked.at(-1).eye[1] - 30) < 0.01);
+
+  warnings.length = 0;
+  assert.equal(v.setViews([{ rect: [0, 0, 2, 1] }]), false);
+  assert.ok(warnings.some((w) => /setViews: rect is/.test(w)));
+  assert.equal((await framesOf(v, () => v.advance(0))).length, 2, 'a wrong list changes nothing');
+  assert.equal(v.setViews([]), true);
+  assert.deepEqual((await framesOf(v, () => v.advance(0))).map((f) => f.view), [null]);
+  v.dispose();
+
+  const s = await mount('software');
+  warnings.length = 0;
+  assert.equal(s.setViews([{ rect: [0, 0, 1, 1] }]), false);
+  assert.ok(warnings.some((w) => /setViews\(\) needs WebGPU/.test(w)));
+  assert.equal(s.setViews(null), true);
+  s.dispose();
+});
+
+test('renderToTexture() draws a camera into a texture and leaves the screen alone', async () => {
+  const v = await mount('webgpu'), above = { eye: [0, 30, 0.01], target: [0, 0, 0] };
+  await v.advance(0);
+  const before = v.project('b'), errors = log.errors.length;
+  const tex = v.renderToTexture(above, { width: 128, height: 64 });
+  assert.deepEqual([tex.width, tex.height, tex.format], [128, 64, 'rgba8unorm']);
+  assert.ok(log.calls.some((c) => c.pass.colorAttachments?.[0]?.view?.tex === tex));
+  assert.deepEqual(v.project('b'), before);
+  assert.equal(v.setTexture('red', 'baseColor', tex), true);
+  await v.whenTexturesReady(); await v.advance(0);
+  // A mirror is drawn again every so often: the texture stays, and its picture is copied again.
+  assert.equal(v.renderToTexture(above, { width: 128, height: 64, texture: tex }), tex);
+  tex.content.set('0/0', 'second picture');
+  v.setTexture('red', 'baseColor', tex); await v.advance(0); log.calls.length = 0; await v.advance(0);
+  assert.match(JSON.stringify(drawnObjects(log.calls)), /second picture/);
+  const larger = v.renderToTexture(above, { width: 256, height: 64, texture: tex });
+  assert.notEqual(larger, tex);
+  assert.equal(tex.destroyed, true);
+  assert.deepEqual(log.errors.slice(errors), []);
+  v.dispose();
+
+  const s = await mount('software'), made = s.renderToTexture({ eye: [0, 0, 8], target: [0, 0, 0] }, { width: 32, height: 16 });
+  assert.deepEqual([made.width, made.height, made.rgba.length], [32, 16, 2048]);
+  const at = (8 * 32 + 16) * 4;
+  assert.ok(made.rgba[at] > made.rgba[at + 1] * 1.5, 'the red box is in the middle');
+  assert.equal(s.setTexture('red', 'baseColor', made), true);
+  s.dispose();
 });

@@ -286,9 +286,9 @@ export class GpuScene {
     packMaterialExt(m.look, this.materialExt.f32, (m.slot * EXT_BYTES) / 4);
     this.materials.touch(m.slot); this.materialExt.touch(m.slot);
   }
-  readTextures(m) {
+  readTextures(m, again) {
     const before = m.textures;
-    this.textures.attach(m, this.scene);
+    this.textures.attach(m, this.scene, again);
     if (before || m.textures || m.look.texture !== null) this.texturesDirty = true;
   }
 
@@ -374,7 +374,8 @@ export class GpuScene {
       if (m.name !== null) this.materialNames.add(String(m.name), m);
     }
     if (m.look.layer !== before.layer) for (const y of [...this.records, ...this.scatter]) if (y.material === m) this.followLayer(y, y.obj);
-    if (TEXTURE_SLOTS.some((k) => m.look[k] !== before[k]) || m.look.texture !== before.texture) this.readTextures(m);
+    const again = TEXTURE_SLOTS.some((k) => rest[k] && typeof rest[k] === 'object');
+    if (again || TEXTURE_SLOTS.some((k) => m.look[k] !== before[k]) || m.look.texture !== before.texture) this.readTextures(m, again);
     if (m.look.fieldGraph !== before.fieldGraph) this.readFields(m);
     else if (uniforms) { m.values = { ...m.values, ...uniforms }; this.device.queue.writeBuffer(m.uniforms, 0, packUniforms(m.fields, m.values)); }
     if (m.look.fieldGraph !== before.fieldGraph || classKey(m.look) !== classKey(before)) this.regroup((y) => y.material === m);

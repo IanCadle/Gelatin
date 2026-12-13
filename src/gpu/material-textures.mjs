@@ -42,8 +42,11 @@ export class MaterialTextures {
     return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
   }
 
-  /** Give `mat` the layer set its look asks for. The caller runs `place` afterwards. */
-  attach(mat, scene) {
+  /**
+   * Give `mat` the layer set its look asks for. The caller runs `place` afterwards. `again`: copy its pictures even when they are
+   * the ones already there, because a canvas or a texture can hold a new picture.
+   */
+  attach(mat, scene, again = false) {
     const id = mat.label, maps = {};
     for (const [slot, key] of Object.entries(MAPS)) {
       const ref = mat.look[slot];
@@ -58,6 +61,7 @@ export class MaterialTextures {
         this.sets.add(set);
       }
       for (const src of sourcesOf(set)) src._failed = false;
+      set.stale ||= again;
       set.users++;
     }
     const old = mat.textures;

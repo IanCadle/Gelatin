@@ -70,7 +70,7 @@ const SIZE = { FLOAT: 4, UNSIGNED_INT: 4, INT: 4, UNSIGNED_SHORT: 2, UNSIGNED_BY
 export function drawnObjectsGl(calls) {
   const out = new Map();
   for (const c of calls) {
-    if (!c.elements) continue;
+    if (c.kind === 'drawArrays') continue;
     const idx = new Uint32Array(c.elements.mem.slice(c.offset, c.offset + c.count * 4).buffer);
     const gather = (which, list) => hash(...[...c.attribs].filter(([, a]) => Boolean(a.divisor) === which).sort((a, b) => a[0] - b[0]).flatMap(([loc, a]) => {
       const n = a.size * SIZE[a.type], stride = a.stride || n, all = new Uint8Array(list.length * n);
@@ -78,19 +78,20 @@ export function drawnObjectsGl(calls) {
       return [loc, all];
     }));
     const shape = gather(false, idx), many = gather(true, Array.from({ length: c.instances }, (_, i) => i));
-    // u_lvp follows the size of the whole scene, not the object, a sampler's unit number means nothing,
-    // and u_j keeps the last skinned object's joints while u_sk turns them off.
-    const values = Object.fromEntries([...c.uniforms].filter(([n]) => n !== 'u_lvp' && !(n === 'u_j' && !c.uniforms.get('u_sk')) && !c.textures.has(n)).map(([n, v]) => [n, Array.isArray(v) ? round(v) : round([v])[0]]).sort());
-    const images = Object.fromEntries([...c.textures].filter(([n]) => n !== 'u_sm').map(([n, t]) => [n, t.texture?.content ?? null]));
+    // LM and ST follow the size of the whole scene, not the object, a sampler's unit number means nothing, and an
+    // image stays bound for the next object, which reads it only when M (bt) or the joint count (jt) says so.
+    const unread = { sm: true, bt: !(c.uniforms.get('M')?.[40] > 0.5), jt: !c.uniforms.get('joints') };
+    const values = Object.fromEntries([...c.uniforms].filter(([n]) => n !== 'LM' && n !== 'ST' && !c.textures.has(n)).map(([n, v]) => [n, Array.isArray(v) ? round(v) : round([v])[0]]).sort());
+    const images = Object.fromEntries([...c.textures].filter(([n]) => !unread[n]).map(([n, t]) => [n, t.texture?.content ?? null]));
     const pass = `${hash(c.program.src)} ${JSON.stringify(c.state)}`;
-    add(out, values.u_pid ?? `shadow ${shape} ${many} ${values.u_m}`, pass, { shape, many, values, images });
+    add(out, values.pid ?? `shadow ${shape} ${many} ${values.W}`, pass, { shape, many, values, images });
   }
   return done(out);
 }
 
 /** What every object shares in a frame: camera, sun, sky, fog and the area the sun's shadows cover. */
 export const frameOf = (calls) => { const c = calls.find((x) => x.groups[0] && x.kind === 'drawIndexed'), r = c.groups[0].entries.find((e) => e.binding === 0).resource; return round(new Float32Array(r.buffer.mem.slice().buffer)); };
-export const frameOfGl = (calls) => { const u = calls.find((c) => c.uniforms.has('u_lvp') && c.uniforms.has('u_ai')).uniforms; return ['u_lvp', 'u_sd', 'u_sc', 'u_si', 'u_sz', 'u_sh', 'u_gc', 'u_fc', 'u_fd', 'u_ai', 'u_ex', 'u_ws', 'u_wd'].map((n) => round([u.get(n)].flat())); };
+export const frameOfGl = (calls) => { const u = calls.find((c) => c.uniforms.has('LM') && c.uniforms.has('E')).uniforms; return ['LM', 'ST', 'E'].map((n) => round([u.get(n)].flat())); };
 
 /** The first place two results differ, as "object.path: edited -> loaded", or '' when they are equal. */
 export function difference(a, b, path = '') {

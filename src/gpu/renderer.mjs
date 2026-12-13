@@ -69,7 +69,7 @@ export class WebGpuCinemaRenderer {
     this._viewProj = new Float32Array(16); this._steadyViewProj = new Float32Array(16); this._prevViewProj = null; this._invViewProj = new Float32Array(16);
     this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
     this._frustum = new Float32Array(24);
-    this._times = new FrameTimes(); this._readingBack = false;
+    this._times = new FrameTimes(); this._readingBack = this._aside = false; this._targets = new WeakMap();
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
   }
 
@@ -824,7 +824,8 @@ export class WebGpuCinemaRenderer {
         const p = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
         p.setPipeline(pipes.get('dRes')); p.setBindGroup(0, bg.dRes); p.draw(3); p.end(); calls++;
       } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, size);
-      this._hasDepth = true;
+      // Depth of a part of the canvas belongs to another camera, so the next frame cannot use it to hide things.
+      this._hasDepth = !viewport;
     }
     if (!msaa && seeThrough) enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
     if (ao) {
@@ -856,9 +857,11 @@ export class WebGpuCinemaRenderer {
       calls += this._fullscreen(enc, rt.b0v, 'bBr', bg.bright[from]) + this._fullscreen(enc, rt.b1v, 'bDn', bg.bloom[0]) + this._fullscreen(enc, rt.b2v, 'bDn', bg.bloom[1])
         + this._fullscreen(enc, rt.b1v, 'bUp', bg.bloom[2], 'load') + this._fullscreen(enc, rt.b0v, 'bUp', bg.bloom[3], 'load');
     }
-    const target = opts.targetTexture ?? this.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
-    const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
-    calls += this._fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport);
+    if (opts.targetTexture !== null) {
+      const target = opts.targetTexture ?? this.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
+      const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
+      calls += this._fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport);
+    }
 
     const readBack = w.scatter.length > 0 && !this._readingBack && this._frame % 30 === 0;
     if (readBack) for (const c of w.scatter) enc.copyBufferToBuffer(c.draw, 0, c.readback, 0, 20);
@@ -869,10 +872,34 @@ export class WebGpuCinemaRenderer {
     }
     if (readBack) this._readScatter(w);
 
+    this._frame++;
+    if (this._aside) return true;
     const c = this._counts;
     c.cpuSubmitMs = performance.now() - start; c.drawCalls = calls; c.triangles = triangles;
-    this._times.add(start); this._frame++;
+    this._times.add(start);
     return true;
+  }
+
+  /**
+   * Draw what `camera` sees into a texture, for a mirror, a screen in the scene or a map. Give the texture back as `texture` to draw
+   * over it. Returns the texture, which is the caller's to destroy, or null when nothing was drawn.
+   */
+  renderToTexture(camera, time = this._time, { width = 512, height = 512, texture = null } = {}) {
+    if (!this.initialized || this.disposed || this.deviceLost) return null;
+    const size = [width, height].map((v) => clamp(Math.round(v) || 1, 1, this.device.limits?.maxTextureDimension2D ?? 8192));
+    let to = this._targets.get(texture) === this.device && texture.width === size[0] && texture.height === size[1] ? texture : null;
+    if (!to) {
+      texture?.destroy();
+      to = this.device.createTexture({ size, format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
+      this._targets.set(to, this.device);
+    }
+    const main = this._camera, steady = this._steadyViewProj.slice(), previous = this._prevViewProj?.slice() ?? null;
+    this._aside = true;
+    try { this.render(camera, time, { force: true, viewport: [0, 0, ...size], targetTexture: to }); } finally { this._aside = false; }
+    // The picture on screen goes on as if nothing had been drawn between two of its frames.
+    if (main) { this._camera = main; this._writeFrame(main, this._time, null); }
+    this._steadyViewProj.set(steady); this._prevViewProj = previous; this._hasDepth = false;
+    return to;
   }
 
   /** How many scatter instances survived culling, for the triangle count. */

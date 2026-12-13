@@ -5,11 +5,11 @@
  * software rasterizer (`renderSoftware`, `analyzeCoverage`, `encodePNG`).
  */
 
-import type { Bounds, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
-  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
-  HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, SceneEdits, WebGpuCinemaRenderer,
+  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
+  HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
 } from './gpu.js';
 
 export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './core.js';
@@ -123,7 +123,10 @@ export declare class OrbitCameraController {
 }
 
 /** What is drawn at a pixel. `reason` is set on a miss that means nothing, when no frame could be looked at. */
-export interface PickHit extends GpuPickResult {}
+export interface PickHit extends GpuPickResult {
+  /** Which of the `setViews` views was hit, when there are any. */
+  view?: number;
+}
 
 export interface AdvanceOptions {
   maxStep?: number;
@@ -137,8 +140,14 @@ export interface AdvanceResult {
   rendered: boolean;
 }
 
-export interface ProjectOptions {
+export interface PickOptions {
+  /** `'css'`: x and y are CSS pixels, as pointer events give them. */
   space?: 'backing' | 'css';
+}
+
+export interface ProjectOptions extends PickOptions {
+  /** Which of the `setViews` views (default 0). */
+  view?: number;
 }
 
 export interface ProjectBBoxPx {
@@ -311,6 +320,13 @@ export interface MountViewerOptions {
   onDeviceRestored?: () => void;
 }
 
+export interface ViewInput {
+  /** `[x, y, width, height]` from 0 to 1, from the top left corner of the canvas. */
+  rect: readonly [number, number, number, number];
+  /** Left out: the main camera, which the pointer moves. */
+  camera?: CameraPose;
+}
+
 /** Mounted interactive Gelatin 4 viewer handle. */
 export interface ViewerHandle extends SceneEdits {
   readonly backend: ViewerBackend;
@@ -347,9 +363,28 @@ export interface ViewerHandle extends SceneEdits {
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setAOVMode(mode: AOVModeName | number): void;
 
-  pickAt(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
+  pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
   /** Another name for `pickAt`. */
-  pick(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
+  pick(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
+
+  /**
+   * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
+   * WebGPU and WebGL 2; software warns and returns false.
+   */
+  drawLines(id: string, points: ReadonlyArray<Vec3Input> | NumericArray, opts?: {
+    color?: ColorInput;
+    /** Join the last point to the first. */
+    closed?: boolean;
+    /** Every two points are a line of their own. */
+    pairs?: boolean;
+  }): boolean;
+  /** Show several cameras in one canvas, drawn in order. An empty list shows the main camera alone. WebGPU only; the others warn and return false. */
+  setViews(views: readonly ViewInput[] | null): boolean;
+  /**
+   * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
+   * it again. On WebGL 2 and software it is drawn in software, so keep it small there. Null when nothing was drawn.
+   */
+  renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;
   runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
 
   // For custom passes. On WebGL 2 and software they warn and return null, false or nothing.
@@ -384,9 +419,9 @@ export interface ViewerHandle extends SceneEdits {
   advance(seconds?: number, opts?: AdvanceOptions): Promise<AdvanceResult>;
   /** Where a world point, or an object given by id, name or pick id, is on screen. */
   project(objectOrPoint: string | number | Vec3Input, opts?: ProjectOptions): ProjectResult;
-  /** Draw a frame and describe it: objects, coverage, warnings and load errors. */
+  /** Draw a frame and describe it: objects, coverage, warnings and load errors. With `setViews`, as the first view shows them. */
   inspect(opts?: InspectOptions): InspectResult;
-  /** A picture of the current view. Rejects after `dispose()`. */
+  /** A picture of what is shown. One drawn in software shows the main camera only. Rejects after `dispose()`. */
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
   dispose(): void;
 }
