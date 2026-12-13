@@ -337,11 +337,6 @@ window.__verify = {
       fogDensity: 0.0,
       exposure: 1.25,
       bloomStrength: 0.16,
-      softboxes: [
-        { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 },
-        { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 },
-        { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 },
-      ],
     });
 
     const floorMat = scene.addMaterial({
