@@ -79,6 +79,7 @@ if (conflicts.length) throw new Error(conflicts[0].message);
 const { matrix } = resolvedNodes.lamp; // scene.add('lamp', lamp, material, { matrix })
 ```
 Rules: `on`, `against`, `span`, `ground`, `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`. Gears are cookbook recipe 11.
+`ground` stands a thing on the terrain or `isGround: true` floor under it, or at height 0 when there is none. `on` and `against` let the real shapes touch; a subject with its own `pos` keeps that place across the target, one without goes to the middle.
 
 ### An animated model
 ```js
