@@ -257,8 +257,8 @@ scene.add('floor', geom.plane(32, 32), { id: 'slate', texture: 'slate', roughnes
 const lights = Array.from({ length: 64 }, (_, i) => {
   const x = ((i % 8) - 3.5) * 3.6, z = (Math.floor(i / 8) - 3.5) * 3.6;
   return i % 4 === 0
-    ? { type: 'spot', pos: [x, 4.2, z], dir: [0, -1, 0], color: '#ffcf88', intensity: 14, range: 12, innerCone: 0.3, outerCone: 0.62 }
-    : { type: 'point', pos: [x, 1.4, z], color: i % 2 ? '#44a8ff' : '#ff6644', intensity: 5.5, range: 7.5 };
+    ? { pos: [x, 4.2, z], dir: [0, -1, 0], color: '#ffcf88', intensity: 14, range: 12, innerCone: 0.3, outerCone: 0.62 }
+    : { pos: [x, 1.4, z], color: i % 2 ? '#44a8ff' : '#ff6644', intensity: 5.5, range: 7.5 };
 });
 for (const light of lights) scene.addLight(light);
 await mountViewer('#stage', scene, { onTick(_dt, t, v) { lights.forEach((l, i) => { l.pos[1] = 1.4 + Math.sin(t * 2 + i) * 0.45; }); v.updateLights(lights); } });
@@ -291,12 +291,12 @@ if (viewer.backend === 'webgpu') { // elsewhere even the names GPUBufferUsage an
     id: 'swirl_cs', entryPoint: 'cs', workgroups: [N / 64, 1, 1],
     wgsl: `@group(0)@binding(0) var<uniform> u:vec4f; @group(0)@binding(1) var<storage,read_write> p:array<vec4f>;
   @compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id:vec3u){ let q=p[id.x]; let a=u.y; p[id.x]=vec4f(q.x*cos(a)-q.z*sin(a),q.y,q.x*sin(a)+q.z*cos(a),1); }`,
-    createResources({ device, queue, bindGroupLayout }) {
+    createResources({ device, queue, pipeline }) {
       const d = new Float32Array(N * 4); for (let i = 0; i < N; i++) d.set([Math.cos(i) * (0.5 + (i / N) * 3), (i / N) * 2, Math.sin(i) * (0.5 + (i / N) * 3), 1], i * 4);
       const pts = device.createBuffer({ size: d.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const u = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       queue.writeBuffer(pts, 0, d);
-      return { pts, u, buffers: [pts, u], bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: pts } }] }) };
+      return { pts, u, buffers: [pts, u], bindGroup: device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: pts } }] }) };
     },
     updateUniforms({ queue, time, dt, resources }) { queue.writeBuffer(resources.u, 0, new Float32Array([time, dt, 0, 0])); },
   });
@@ -307,7 +307,7 @@ if (viewer.backend === 'webgpu') { // elsewhere even the names GPUBufferUsage an
   @vertex fn vs_main(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->@builtin(position) vec4f{ let q=Q[v]*0.03; return f.vp*vec4f(p[i].xyz+f.cr.xyz*q.x+f.cu.xyz*q.y,1); }
   @fragment fn fs_main()->@location(0) vec4f{ return vec4f(0.35,1.2,2.4,0.85); }`,
     bindGroupLayoutEntries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }],
-    createResources({ device, bindGroupLayout }) { return { bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: cs.resources.pts } }] }) }; },
+    createResources({ device, pipeline }) { return { bindGroup: device.createBindGroup({ layout: pipeline.getBindGroupLayout(1), entries: [{ binding: 0, resource: { buffer: cs.resources.pts } }] }) }; },
     draw(pass, { resources }) { pass.setBindGroup(1, resources.bindGroup); pass.draw(6, N, 0, 0); },
   });
 }

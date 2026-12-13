@@ -12,145 +12,11 @@ import type {
   ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, TextureInput, TransformInput, Vec3, Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
-
-// Minimal ambient WebGPU stubs so `tsc --noEmit` passes with zero extra dependencies
-// while merging cleanly when `@webgpu/types` is also installed.
-declare global {
-  interface GPUAdapter {
-    readonly limits?: Record<string, number>;
-    requestDevice?(descriptor?: Record<string, unknown>): Promise<GPUDevice>;
-  }
-  interface GPUQueue {
-    submit(commandBuffers: Iterable<unknown>): void;
-    writeBuffer(
-      buffer: GPUBuffer,
-      bufferOffset: number,
-      data: BufferSource | SharedArrayBuffer,
-      dataOffset?: number,
-      size?: number,
-    ): void;
-    writeTexture?(...args: unknown[]): void;
-    onSubmittedWorkDone(): Promise<undefined | void>;
-  }
-  interface GPUDevice {
-    readonly queue: GPUQueue;
-    readonly limits?: Record<string, number>;
-    readonly lost?: Promise<{ reason?: string; message?: string }>;
-    createBuffer(descriptor: { label?: string; size: number; usage: number; mappedAtCreation?: boolean }): GPUBuffer;
-    createBindGroup(descriptor: {
-      label?: string;
-      layout: GPUBindGroupLayout | null;
-      entries: Iterable<GPUBindGroupEntry>;
-    }): GPUBindGroup;
-    createBindGroupLayout(descriptor: { label?: string; entries: Iterable<GPUBindGroupLayoutEntry> }): GPUBindGroupLayout;
-    createPipelineLayout(descriptor: { label?: string; bindGroupLayouts: Iterable<GPUBindGroupLayout | null> }): GPUPipelineLayout;
-    createShaderModule(descriptor: { label?: string; code: string }): GPUShaderModule;
-    createComputePipeline(descriptor: Record<string, unknown>): GPUComputePipeline;
-    createRenderPipeline(descriptor: Record<string, unknown>): GPURenderPipeline;
-    createTexture(descriptor: Record<string, unknown>): GPUTexture;
-    createSampler(descriptor?: Record<string, unknown>): GPUSampler;
-    createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
-    pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
-    popErrorScope?(): Promise<{ message: string } | null>;
-    destroy?(): void;
-  }
-  interface GPUBuffer {
-    readonly size?: number;
-    readonly usage?: number;
-    mapAsync?(mode: number, offset?: number, size?: number): Promise<void>;
-    getMappedRange?(offset?: number, size?: number): ArrayBuffer;
-    unmap?(): void;
-    destroy?(): void;
-  }
-  interface GPUTexture {
-    createView?(descriptor?: Record<string, unknown>): GPUTextureView;
-    destroy?(): void;
-  }
-  interface GPUTextureView {}
-  interface GPUSampler {}
-  interface GPUBindGroup {}
-  interface GPUBindGroupEntry {
-    binding: number;
-    resource: GPUSampler | GPUTextureView | { buffer: GPUBuffer | null; offset?: number; size?: number } | unknown;
-  }
-  interface GPUBindGroupLayout {}
-  interface GPUBindGroupLayoutEntry {
-    binding: number;
-    visibility: number;
-    buffer?: { type?: 'uniform' | 'storage' | 'read-only-storage'; hasDynamicOffset?: boolean; minBindingSize?: number };
-    sampler?: { type?: 'filtering' | 'non-filtering' | 'comparison' };
-    texture?: { sampleType?: string; viewDimension?: string; multisampled?: boolean };
-    storageTexture?: { access?: string; format: string; viewDimension?: string };
-    externalTexture?: Record<string, unknown>;
-  }
-  interface GPUPipelineLayout {}
-  interface GPUShaderModule {
-    getCompilationInfo?(): Promise<{ messages: ReadonlyArray<{ type: string; message: string; lineNum?: number; linePos?: number }> }>;
-  }
-  interface GPURenderPipeline {
-    getBindGroupLayout?(index: number): GPUBindGroupLayout;
-  }
-  interface GPUComputePipeline {
-    getBindGroupLayout?(index: number): GPUBindGroupLayout;
-  }
-  interface GPURenderPassEncoder {
-    setPipeline(pipeline: GPURenderPipeline): void;
-    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
-    setVertexBuffer(slot: number, buffer: GPUBuffer | null, offset?: number, size?: number): void;
-    setIndexBuffer(buffer: GPUBuffer, indexFormat: 'uint16' | 'uint32', offset?: number, size?: number): void;
-    draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
-    drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
-    drawIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    drawIndexedIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    end(): void;
-  }
-  interface GPUComputePassEncoder {
-    setPipeline(pipeline: GPUComputePipeline): void;
-    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
-    dispatchWorkgroups(workgroupCountX: number, workgroupCountY?: number, workgroupCountZ?: number): void;
-    dispatchWorkgroupsIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    end(): void;
-  }
-  interface GPUCommandEncoder {
-    beginRenderPass(descriptor: Record<string, unknown>): GPURenderPassEncoder;
-    beginComputePass(descriptor?: Record<string, unknown>): GPUComputePassEncoder;
-    copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer, destinationOffset: number, size: number): void;
-    finish(descriptor?: { label?: string }): unknown;
-  }
-  interface GPUCanvasContext {}
-  interface GPUVertexBufferLayout {}
-  interface GPUBlendState {}
-  interface GPUMultisampleState {}
-
-  var GPUBufferUsage: {
-    readonly MAP_READ: number;
-    readonly MAP_WRITE: number;
-    readonly COPY_SRC: number;
-    readonly COPY_DST: number;
-    readonly INDEX: number;
-    readonly VERTEX: number;
-    readonly UNIFORM: number;
-    readonly STORAGE: number;
-    readonly INDIRECT: number;
-    readonly QUERY_RESOLVE: number;
-  };
-  var GPUShaderStage: {
-    readonly VERTEX: number;
-    readonly FRAGMENT: number;
-    readonly COMPUTE: number;
-  };
-  var GPUMapMode: {
-    readonly READ: number;
-    readonly WRITE: number;
-  };
-  var GPUTextureUsage: {
-    readonly COPY_SRC: number;
-    readonly COPY_DST: number;
-    readonly TEXTURE_BINDING: number;
-    readonly STORAGE_BINDING: number;
-    readonly RENDER_ATTACHMENT: number;
-  };
-}
+import type {
+  GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBindGroupLayoutEntry, GPUBlendState, GPUBuffer, GPUCanvasContext, GPUCommandEncoder,
+  GPUComputePassEncoder, GPUComputePipeline, GPUDevice, GPUMultisampleState, GPUQueue, GPURenderPassEncoder, GPURenderPipeline, GPUSampler,
+  GPUTexture, GPUTextureView, GPUVertexBufferLayout,
+} from './webgpu.js';
 
 export type AOVModeName =
   | 'beauty'
@@ -208,7 +74,8 @@ export interface CustomPassHandle<Kind extends string, Desc, Pipeline> {
   pipeline: Pipeline;
   bindGroupLayout: GPUBindGroupLayout | null;
   broken: boolean;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 export type CustomShadowPassHandle = CustomPassHandle<'shadow', CustomShadowPassDesc, GPURenderPipeline>;
 
@@ -226,7 +93,8 @@ export interface CustomPickDrawContext {
   pickColorFormat: 'r32uint';
   pickDepthFormat: 'depth32float';
   pipeline: GPURenderPipeline | null;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 
 /** Writes pick ids of things the scene does not know. */
@@ -283,19 +151,6 @@ export interface OceanState {
   normal: Vec3;
 }
 
-export interface ProceduralMaterialArrayBake {
-  albedoArray: GPUTexture;
-  albedoView: GPUTextureView;
-  normalArray: GPUTexture;
-  normalView: GPUTextureView;
-  ormArray: GPUTexture;
-  ormView: GPUTextureView;
-  layerCount: number;
-  customLayerMap: Map<string, number>;
-  bakeMs: number;
-  dispose(): void;
-}
-
 export interface CustomPassContext {
   device: GPUDevice;
   queue: GPUQueue;
@@ -331,7 +186,8 @@ export interface CustomPassUpdateContext {
   frameUniformBuffer: GPUBuffer;
   frameBindGroup: GPUBindGroup;
   mainSceneBindGroup: GPUBindGroup;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 
 export interface CustomPassResources {
@@ -458,8 +314,14 @@ export interface GpuTelemetry {
   aovMode: AOVModeName;
   cpuSubmitMs: number;
   vramEstimateMB: number;
+  ssao: boolean;
+  ssgi: boolean;
+  ssr: boolean;
+  taa: boolean;
+  /** Whether an HDR picture lights the scene. */
+  hdri: boolean;
+  shadowCascades: number;
   deviceLost: boolean;
-  [key: string]: unknown;
 }
 
 export interface GpuBenchmarkResult {
@@ -617,7 +479,6 @@ export declare class WebGpuCinemaRenderer {
   context: GPUCanvasContext | null;
   adapter: GPUAdapter | null;
   device: GPUDevice | null;
-  pbrBaker: ProceduralMaterialArrayBake | null;
   swapFormat: string;
   width: number;
   height: number;

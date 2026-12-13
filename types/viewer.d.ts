@@ -11,6 +11,9 @@ import type {
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
   HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
 } from './gpu.js';
+import type {
+  GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
+} from './webgpu.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
@@ -234,6 +237,7 @@ export interface ViewerCapabilities {
   [key: string]: unknown;
 }
 
+/** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
 export interface ViewerTelemetry {
   backend: ViewerBackend;
   quality: ViewerQuality;
@@ -243,13 +247,29 @@ export interface ViewerTelemetry {
   dpr: number;
   paused: boolean;
   reducedMotion: boolean;
-  drawCalls?: number;
-  triangles?: number;
   fps: number | null;
   frameMsP50: number | null;
   frameMsP95: number | null;
+  cpuSubmitMs: number;
+  drawCalls: number;
+  triangles: number;
+  totalInstances: number;
   deviceLost: boolean;
-  [key: string]: unknown;
+  /** From here on WebGPU only. */
+  culledInstances?: number;
+  batches?: number;
+  customPasses?: number;
+  vramEstimateMB?: number;
+  msaa?: number;
+  ssao?: boolean;
+  ssgi?: boolean;
+  ssr?: boolean;
+  taa?: boolean;
+  hdri?: boolean;
+  shadowCascades?: number;
+  /** The software renderer draws at this size and stretches the picture. */
+  renderWidth?: number;
+  renderHeight?: number;
 }
 
 export interface CapturePngOptions {

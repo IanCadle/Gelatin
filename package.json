@@ -108,7 +108,7 @@
     "test": "node --test \"test/*.test.mjs\"",
     "check:rules": "node scripts/check-rules.mjs",
     "test:shared": "node test/shared/run.mjs",
-    "check:types": "npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json && node scripts/check-doc-types.mjs",
+    "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",
