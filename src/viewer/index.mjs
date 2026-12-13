@@ -24,7 +24,7 @@ const PROFILES = {
 // Options that go to the renderer as they are, or from the quality profile when they are not given.
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
-  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'picking', 'softwareMaxDim',
+  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'softwareMaxDim',
 ];
 const MOUNT_OPTIONS = new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
@@ -193,7 +193,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
   const commitResize = () => {
     clearTimeout(resizeTimer); resizeTimer = 0;
-    if (disposed) return;
+    const r = host.getBoundingClientRect?.();
+    // An element that is hidden for a while has no size. Its picture keeps the one it had.
+    if (disposed || (r && !(r.width > 0 && r.height > 0))) return;
     const now = measure();
     if (opts.ignoreAddressBarResize && now.cssW === size.cssW && Math.abs(now.cssH - size.cssH) < 130 && now.dpr === size.dpr) return;
     if (now.backingW === size.backingW && now.backingH === size.backingH && now.dpr === size.dpr) return;

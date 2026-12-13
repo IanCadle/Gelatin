@@ -308,7 +308,6 @@ export interface MountViewerOptions {
   ariaLabel?: string;
   debug?: boolean;
   alphaMode?: 'opaque' | 'premultiplied';
-  picking?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;

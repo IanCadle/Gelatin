@@ -13,6 +13,8 @@ export declare const MCP_LIMITS: Readonly<{
   maxJsonDepth: number;
   maxParts: number;
   maxRenderDim: number;
+  /** Problems listed in one answer. The rest are counted in `truncated`. */
+  maxListed: number;
   /** Estimated work of one request, in microseconds. Requests above it are refused before they start. */
   maxWork: number;
 }>;

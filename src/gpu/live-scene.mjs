@@ -89,6 +89,11 @@ export class LiveScene {
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
     e.targets = m.morphTargets ?? m.targets ?? [];
     e.deforms = Boolean(m.joints || e.targets.length);
+    // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
+    const n = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
+    let top = 0;
+    for (let k = 0; k < count; k++) if (ix[k] > top) top = ix[k];
+    if (top >= n && count) refuse(`A mesh with ${n} vertices uses vertex ${top}, so parts of it are drawn wrong. Indices go from 0 to ${n - 1}.`);
   }
   freeMesh(e) { if (e.users <= 0) { this.closeGeometry(e); this.meshes.delete(e.source); } }
 
@@ -365,7 +370,7 @@ export class LiveScene {
 
   setMorph(r, weights) {
     if (!r.mesh.targets.length) return refuse(`Object "${r.id}" has no morph targets.`);
-    if (!weights?.length) return refuse(`updateMorphWeights("${r.id}") needs a list with one number per morph target.`);
+    if (!weights?.length || !Array.prototype.every.call(weights, Number.isFinite)) return refuse(`updateMorphWeights("${r.id}") needs a list of finite numbers, one for each morph target.`);
     r.obj.morphWeights = Array.from(weights);
     this.morphed(r);
     return true;
@@ -380,18 +385,21 @@ export class LiveScene {
       const raw = ly.records, label = String(ly.id ?? ly.name ?? `scatter_${i}`), n = Math.floor((raw?.byteLength ?? 0) / COMPACT_SCATTER_BYTES);
       if (!ly.mesh?.positions?.length || !raw?.byteLength) { if (ly.count !== 0) refuse(`Scatter layer "${label}" needs a mesh and the records from packCompactScatter(); it is not drawn.`); continue; }
       const words = new Uint32Array(recordBytes(raw, n * COMPACT_SCATTER_BYTES)), f = new Float32Array(words.buffer), what = `Scatter layer "${label}"`;
-      const mesh = this.meshOf(ly.mesh), material = this.materialOrPlain(ly, what), reach = mesh.bounds.radius || 1;
+      const mesh = this.meshOf(ly.mesh), material = this.materialOrPlain(ly, what);
       mesh.users++;
       const s = {
         id: label, name: String(ly.name ?? label), obj: ly, isScatter: true, count: n, words, mesh, material, layer: null, visible: n, castShadow: ly.castShadow !== false,
-        maxDistance: Number.isFinite(ly.maxDistance) && ly.maxDistance > 0 ? ly.maxDistance : 0, low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity],
+        maxDistance: Number.isFinite(ly.maxDistance) && ly.maxDistance > 0 ? ly.maxDistance : 0,
+        /** Where its copies stand, and the scale of the largest. */
+        low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity], size: 0,
         /** The materials its records name, by place in `scene.materials`. 0 is the layer's own. */
         named: new Map([[0, material]]), wears: null,
       };
       for (let k = 0; k < n; k++) {
-        const index = words[k * 8 + 6] >>> 16, r = reach * Math.abs(f[k * 8 + 3]);
+        const index = words[k * 8 + 6] >>> 16;
+        if (Math.abs(f[k * 8 + 3]) > s.size) s.size = Math.abs(f[k * 8 + 3]);
         if (!s.named.has(index)) s.named.set(index, this.materialOrPlain({ materialIndex: index }, what));
-        for (let c = 0; c < 3; c++) { const p = f[k * 8 + c]; if (p - r < s.low[c]) s.low[c] = p - r; if (p + r > s.high[c]) s.high[c] = p + r; }
+        for (let c = 0; c < 3; c++) { const p = f[k * 8 + c]; if (p < s.low[c]) s.low[c] = p; if (p > s.high[c]) s.high[c] = p; }
       }
       s.wears = new Set(s.named.values());
       for (const m of s.wears) m.users++;
@@ -433,7 +441,11 @@ export class LiveScene {
         const { center: c, radius: q } = r;
         for (let k = 0; k < 3; k++) { if (c[k] - q < lo[k]) lo[k] = c[k] - q; if (c[k] + q > hi[k]) hi[k] = c[k] + q; }
       }
-      for (const s of this.scatter) if (s.castShadow) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], s.low[k]); hi[k] = Math.max(hi[k], s.high[k]); }
+      for (const s of this.scatter) if (s.castShadow) {
+        // Copies turn around their own origin, which can be far from the middle of the mesh.
+        const { center, radius } = s.mesh.bounds, reach = (Math.hypot(...center) + radius) * s.size;
+        for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], s.low[k] - reach); hi[k] = Math.max(hi[k], s.high[k] + reach); }
+      }
       this.box = { lo, hi };
     }
     return this.box;
