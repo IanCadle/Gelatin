@@ -232,22 +232,6 @@ export interface MeshletRuntimeController {
   dispose(): void;
 }
 
-export interface HighPolyMeshletDemoOptions {
-  preset?: 'sculpture' | 'canyon';
-  /** Target triangle count (`512..1_000_000`, default `120_000`). */
-  targetTriangles?: number;
-  /** Canyon width/depth in metres (default `24`). */
-  size?: number;
-  /** Surface relief amplitude. */
-  detailAmp?: number;
-  /** Torus sculpture major radius (default `2.4`). */
-  radius?: number;
-  /** Torus sculpture tube radius (default `0.85`). */
-  tube?: number;
-  segmentsU?: number;
-  segmentsV?: number;
-}
-
 /** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG using Garland-Heckbert QEM simplification. */
 export declare function buildMeshletHierarchy(mesh: MeshData, opts?: MeshletBuildOptions): MeshletAsset;
 
@@ -290,6 +274,3 @@ export declare function buildTiledMeshletAssets(
   mesh: MeshData,
   opts?: SplitMeshIntoTilesOptions & MeshletBuildOptions,
 ): TiledMeshletAssetsResult;
-
-/** Generate a zero-asset 100K–500K+ triangle procedural sculpture or canyon mesh for meshlet benchmarking. */
-export declare function createHighPolyMeshletDemoMesh(opts?: HighPolyMeshletDemoOptions): MeshData;
