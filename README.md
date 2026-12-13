@@ -48,6 +48,8 @@ One ball on screen, everything that is loaded until it shows, minified and compr
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 
+These use `import { sphere }`. With `geom.sphere` the bundler may keep every shape, which adds 22 KB.
+
 The first download is 24 KB of that; the renderer follows when the page knows which one it needs. The bundler has to split code at `import()`, as Vite and Rollup do.
 
 `/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet` and `/agent` add nothing until you import them. `npm run build` prints every size.
