@@ -13,12 +13,20 @@ const isGround = (entry) => entry.isGround ?? (resolveGeneratorName(entry.genera
 
 const seconds = (work) => `${(work / 1e6).toFixed(1)}s`;
 
-/** Throws when building and checking these objects would take more than `maxWork` microseconds, roughly. */
-function checkWork(base, maxWork) {
+/** Rough cost of placing the objects of a document, in microseconds, when their meshes are already built. */
+export const solveWork = (ir) => 700 * Object.keys(ir.base).length + 150 * ir.layout.constraints.length + 300 * Object.keys(ir.pins).length;
+
+/** Throws when building, solving and checking a document would take more than `maxWork` microseconds, roughly. */
+function checkWork(ir, maxWork) {
   if (maxWork === undefined) return;
-  const costs = Object.values(base).map((e) => [e.id, estimateEntryWork(e)]).sort((a, b) => b[1] - a[1]);
-  const total = costs.reduce((sum, [, cost]) => sum + cost, 0);
+  const costs = Object.values(ir.base).map((e) => [e.id, estimateEntryWork(e)]).sort((a, b) => b[1] - a[1]);
+  const total = costs.reduce((sum, [, cost]) => sum + cost, solveWork(ir));
   if (total <= maxWork) return;
+  if (solveWork(ir) > total / 2) {
+    throw Object.assign(new RangeError(
+      `The document would take about ${seconds(total)}, the limit is ${seconds(maxWork)}. It has ${ir.layout.constraints.length} constraints and ${Object.keys(ir.pins).length} pins; use fewer.`,
+    ), { code: 'WORK_LIMIT_EXCEEDED' });
+  }
   const top = costs.slice(0, 3).map(([id, cost]) => `"${id}" (${seconds(cost)})`).join(', ');
   throw Object.assign(new RangeError(
     `The document would take about ${seconds(total)}, the limit is ${seconds(maxWork)}. Heaviest: ${top}. Lower their segments, resolution, teeth or text length, or split the document.`,
@@ -40,7 +48,7 @@ function stretchToSpan(entry, mesh, size) {
  * final size, a key per object that changes when its shape does, and the problems of single objects.
  */
 export function solveIR(ir, { env = {}, maxWork } = {}) {
-  checkWork(ir.base, maxWork);
+  checkWork(ir, maxWork);
   const ids = Object.keys(ir.base).sort();
   const meshes = new Map();
   const shapes = new Map();

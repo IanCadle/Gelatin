@@ -10,7 +10,7 @@
 import { canonicalJsonHash, stableStringify, vec3 } from '../core/index.mjs';
 import { resolveReference, validateConstraint } from '../constraints/index.mjs';
 import { IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
-import { asConflicts, checkContext, solveIR } from './scene.mjs';
+import { asConflicts, checkContext, solveIR, solveWork } from './scene.mjs';
 import { clone, didYouMean, isObject } from './util.mjs';
 
 export { IR_SCHEMA };
@@ -270,7 +270,7 @@ function nearestSocket(node, pos) {
 
 const round4 = (v) => Number(v.toFixed(4));
 const CLEARANCE_MARGIN = 0.025;
-const MAX_REMEDIES = 16; // trying one solves the whole document again
+const MAX_REMEDIES = 16;
 
 /** Ways to get `offender` out of the clearance zones of the pins in `group` (PIN_CLEARANCE_VIOLATION conflicts). */
 function clearanceRemedies(group, offenderId, before, candidate, node) {
@@ -360,7 +360,7 @@ function suggestRemedies(conflicts, before, candidate, nodes) {
   }
   const lost = blocking.find((cf) => cf.code === 'UNKNOWN_REFERENCE');
   if (lost) for (const remedy of danglingRemedy(before, candidate)) out.push([lost, remedy]);
-  return out.slice(0, MAX_REMEDIES);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +420,9 @@ function plan(ir, beforeHash, patch, context, baseline, withRemedies) {
 
   const remediations = [];
   if (!ok && withRemedies) {
-    for (const [conflict, { ops: fix, ...remedy }] of suggestRemedies(conflicts, ir, candidateIR, resolvedScene.resolvedNodes)) {
+    // Trying a fix solves the whole document again, so a large document gets fewer tries.
+    const tries = Math.min(MAX_REMEDIES, Math.floor((context.maxWork ?? Infinity) / solveWork(candidateIR)));
+    for (const [conflict, { ops: fix, ...remedy }] of suggestRemedies(conflicts, ir, candidateIR, resolvedScene.resolvedNodes).slice(0, tries)) {
       const suggestedPatch = { baseRevision: ir.revision, description: remedy.description, ops: [...ops, ...fix] };
       let works = false;
       try {

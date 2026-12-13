@@ -494,7 +494,7 @@ function checkMaterialLook(mat, id, layer, tag, lint) {
   const warn = (code, message, fixHint) => lint.add('warn', code, id, message, fixHint, tag);
   reportUnknownKeys(mat, mat.fieldGraph ? [...MATERIAL_KEYS, ...FIELD_MATERIAL_KEYS] : MATERIAL_KEYS, REMOVED_MATERIAL_KEYS, `material property`, id, tag, lint);
 
-  const rgb = mat.color === undefined ? null : parseColorLinear(mat.color);
+  const rgb = mat.color === undefined ? null : parseColorLinear(mat.color, null, `material on "${id}" color`);
   const glass = layer === 'glass' || mat.transmission > 0.05;
   if (rgb && !glass && layer !== 'water' && emittedLight(mat) < 0.5) {
     const lum = luminance(rgb);

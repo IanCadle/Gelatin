@@ -45,13 +45,14 @@ export function materialProblems(mat, id) {
     const pair = typeof mat[key] === 'number' ? [mat[key], mat[key]] : mat[key] ?? [0, 0];
     if (!Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) bad('NON_FINITE_VALUE', key, 'must be a number or [u, v]', `Set ${key}: [1, 1]`);
   }
-  if (typeof mat.triplanar !== 'boolean' && !((mat.triplanar ?? 0) >= 0 && (mat.triplanar ?? 0) <= 1)) {
-    bad('RANGE', 'triplanar', `is ${JSON.stringify(mat.triplanar)}`, 'Set triplanar to true, false or a number from 0 to 1');
+  const { triplanar = 0 } = mat;
+  if (typeof triplanar !== 'boolean' && triplanar !== null && !(typeof triplanar === 'number' && triplanar >= 0 && triplanar <= 1)) {
+    bad('RANGE', 'triplanar', `is ${JSON.stringify(triplanar)}`, 'Set triplanar to true, false or a number from 0 to 1');
   }
   for (const [key, names] of Object.entries(NAMES)) {
     const value = mat[key];
     if (value === undefined || value === null || names.includes(ANY_CASE.includes(key) ? String(value).toLowerCase() : value)) continue;
-    if (key === 'anisoMode' && value >= 0 && value <= 2) continue;
+    if (key === 'anisoMode' && typeof value === 'number' && value >= 0 && value <= 2) continue;
     bad(key === 'layer' ? 'INVALID_LAYER' : 'INVALID_NAME', key, `is "${value}", which does not exist${didYouMean(value, names)}`, `Use one of: ${names.join(', ')}`);
   }
   return out;
