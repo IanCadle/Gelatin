@@ -3,7 +3,7 @@
 // and 6-ray hemisphere SDF Ambient Occlusion.
 
 import { computeBounds } from '../core/index.mjs';
-import { computeTriplanarUVs } from './derivatives.mjs';
+import { computeNormals, computeTriplanarUVs } from './derivatives.mjs';
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -11,15 +11,41 @@ function clamp(v, lo, hi) {
 
 // 12 edges of a unit cube indexed by corners 0..7 (bit0=x, bit1=y, bit2=z)
 const CUBE_EDGES = [
-  [0, 1], [2, 3], [4, 5], [6, 7], // X edges
-  [0, 2], [1, 3], [4, 6], [5, 7], // Y edges
-  [0, 4], [1, 5], [2, 6], [3, 7], // Z edges
+  [0, 1], [2, 3], [4, 5], [6, 7], // 0..3: X edges
+  [0, 2], [1, 3], [4, 6], [5, 7], // 4..7: Y edges
+  [0, 4], [1, 5], [2, 6], [3, 7], // 8..11: Z edges
+];
+
+// 6 faces of the unit cube, each as 4 local edge indices in cyclic order around the face
+// Used for Manifold Surface Nets connected-component splitting (eliminates non-manifold pinches on thin shells!)
+const CUBE_FACE_EDGES = [
+  [0, 5, 1, 4],   // z=0 face: corners 0,1,3,2
+  [2, 7, 3, 6],   // z=1 face: corners 4,5,7,6
+  [0, 9, 2, 8],   // y=0 face: corners 0,1,5,4
+  [1, 11, 3, 10], // y=1 face: corners 2,3,7,6
+  [4, 10, 6, 8],  // x=0 face: corners 0,2,6,4
+  [5, 11, 7, 9],  // x=1 face: corners 1,3,7,5
+];
+
+// For each face, the corner shared by consecutive face-edges (e0 & e1, e1 & e2, e2 & e3, e3 & e0):
+// faceCorners[f] = [c(e3,e0), c(e0,e1), c(e1,e2), c(e2,e3)]
+const CUBE_FACE_CORNERS = [
+  [0, 1, 3, 2], // z=0
+  [4, 5, 7, 6], // z=1
+  [0, 1, 5, 4], // y=0
+  [2, 3, 7, 6], // y=1
+  [0, 2, 6, 4], // x=0
+  [1, 3, 7, 5], // x=1
 ];
 
 const CORNER_OFFSETS = [
   [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
   [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
 ];
+
+const SDF_ALLOWED_OPTS = new Set([
+  'bounds', 'resolution', 'iso', 'aoRadius', 'aoSteps', 'projectToSurface',
+]);
 
 // 6 hemisphere AO directions in local tangent-bitangent-normal (T, B, N) frame:
 // 1 zenith + 5 tilted ~50 deg uniformly around the normal cone
@@ -50,6 +76,16 @@ const AO_DIRS_LOCAL = (() => {
  * }} [opts]
  */
 export function sdfMesh(sdfFn, opts = {}) {
+  if (typeof sdfFn !== 'function') {
+    throw new TypeError(`sdfMesh: first argument must be an SDF function (x, y, z) => number, got ${typeof sdfFn}`);
+  }
+  if (opts && typeof opts === 'object') {
+    for (const k of Object.keys(opts)) {
+      if (!SDF_ALLOWED_OPTS.has(k)) {
+        throw new TypeError(`sdfMesh: unknown option "${k}". Valid options: ${[...SDF_ALLOWED_OPTS].join(', ')}`);
+      }
+    }
+  }
   const {
     bounds = [-1, -1, -1, 1, 1, 1],
     resolution = 32,
@@ -57,60 +93,156 @@ export function sdfMesh(sdfFn, opts = {}) {
     aoRadius = null,
     aoSteps = 4,
     projectToSurface = true,
-  } = opts;
+  } = opts || {};
+
+  if (typeof iso !== 'number' || !Number.isFinite(iso)) {
+    throw new RangeError(`sdfMesh: iso must be a finite number, got ${iso}`);
+  }
 
   let minX, minY, minZ, maxX, maxY, maxZ;
   if (Array.isArray(bounds)) {
-    [minX, minY, minZ, maxX, maxY, maxZ] = bounds;
-  } else {
+    if (bounds.length === 2 && Array.isArray(bounds[0]) && Array.isArray(bounds[1])) {
+      [minX, minY, minZ] = bounds[0];
+      [maxX, maxY, maxZ] = bounds[1];
+    } else if (bounds.length === 6) {
+      [minX, minY, minZ, maxX, maxY, maxZ] = bounds;
+    } else {
+      throw new TypeError('sdfMesh: bounds array must be [minX,minY,minZ,maxX,maxY,maxZ] or [[min],[max]]');
+    }
+  } else if (bounds && bounds.min && bounds.max) {
     [minX, minY, minZ] = bounds.min;
     [maxX, maxY, maxZ] = bounds.max;
+  } else {
+    throw new TypeError('sdfMesh: invalid bounds specification');
+  }
+  if (
+    ![minX, minY, minZ, maxX, maxY, maxZ].every((v) => typeof v === 'number' && Number.isFinite(v)) ||
+    maxX <= minX || maxY <= minY || maxZ <= minZ
+  ) {
+    throw new RangeError(`sdfMesh: bounds must have finite min < max on all axes, got [${minX},${minY},${minZ}]..[${maxX},${maxY},${maxZ}]`);
   }
 
-  const nx = Math.max(4, Math.round(Array.isArray(resolution) ? resolution[0] : resolution));
-  const ny = Math.max(4, Math.round(Array.isArray(resolution) ? resolution[1] : resolution));
-  const nz = Math.max(4, Math.round(Array.isArray(resolution) ? resolution[2] : resolution));
+  const rawRx = Array.isArray(resolution) ? resolution[0] : resolution;
+  const rawRy = Array.isArray(resolution) ? resolution[1] : resolution;
+  const rawRz = Array.isArray(resolution) ? resolution[2] : resolution;
+  if (![rawRx, rawRy, rawRz].every((v) => typeof v === 'number' && Number.isFinite(v) && v >= 2)) {
+    throw new RangeError(`sdfMesh: resolution must be >= 2 on all axes, got ${JSON.stringify(resolution)}`);
+  }
+  const userNx = Math.max(4, Math.round(rawRx));
+  const userNy = Math.max(4, Math.round(rawRy));
+  const userNz = Math.max(4, Math.round(rawRz));
 
-  const gx = nx + 1;
-  const gy = ny + 1;
-  const gz = nz + 1;
-  const dx = (maxX - minX) / nx;
-  const dy = (maxY - minY) / ny;
-  const dz = (maxZ - minZ) / nz;
+  const dx = (maxX - minX) / userNx;
+  const dy = (maxY - minY) / userNy;
+  const dz = (maxZ - minZ) / userNz;
   const minCell = Math.min(dx, dy, dz);
   const cellDiag = Math.hypot(dx, dy, dz);
 
-  // 1. Sample SDF on grid corners
-  const grid = new Float32Array(gx * gy * gz);
-  const gStrideY = gx;
-  const gStrideZ = gx * gy;
+  // 1. Sample SDF on user grid corners, checking for non-finite values and boundary clipping
+  const ugx = userNx + 1;
+  const ugy = userNy + 1;
+  const ugz = userNz + 1;
+  const userGrid = new Float32Array(ugx * ugy * ugz);
+  const uStrideY = ugx;
+  const uStrideZ = ugx * ugy;
+  let clippedAtBounds = false;
 
-  for (let iz = 0; iz < gz; iz++) {
+  for (let iz = 0; iz < ugz; iz++) {
     const z = minZ + iz * dz;
-    const zOff = iz * gStrideZ;
-    for (let iy = 0; iy < gy; iy++) {
+    const zOff = iz * uStrideZ;
+    const onZ = iz === 0 || iz === userNz;
+    for (let iy = 0; iy < ugy; iy++) {
       const y = minY + iy * dy;
-      const yzOff = zOff + iy * gStrideY;
-      for (let ix = 0; ix < gx; ix++) {
+      const yzOff = zOff + iy * uStrideY;
+      const onYZ = onZ || iy === 0 || iy === userNy;
+      for (let ix = 0; ix < ugx; ix++) {
         const x = minX + ix * dx;
-        grid[yzOff + ix] = sdfFn(x, y, z) - iso;
+        const raw = sdfFn(x, y, z);
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+          throw new RangeError(`sdfMesh: sdfFn(${x.toFixed(3)}, ${y.toFixed(3)}, ${z.toFixed(3)}) returned non-finite value (${raw})`);
+        }
+        const val = raw - iso;
+        userGrid[yzOff + ix] = val;
+        if (val < 0 && (onYZ || ix === 0 || ix === userNx)) {
+          clippedAtBounds = true;
+        }
       }
     }
   }
 
-  // 2. Create one Surface Nets vertex per sign-changing cell
+  // If the solid touches or exits the bounding box, pad by 1 exterior shell of positive samples
+  // so Surface Nets caps the boundary cuts cleanly and remains strictly watertight (GEOM-6).
+  let nx = userNx, ny = userNy, nz = userNz;
+  let gx = ugx, gy = ugy, gz = ugz;
+  let grid = userGrid;
+  let gMinX = minX, gMinY = minY, gMinZ = minZ;
+  let padded = false;
+
+  if (clippedAtBounds) {
+    padded = true;
+    console.warn('[Gelatin4] sdfMesh: SDF extends past bounds and was capped at the bounding box; expand bounds to avoid clipping.');
+    nx = userNx + 2;
+    ny = userNy + 2;
+    nz = userNz + 2;
+    gx = nx + 1;
+    gy = ny + 1;
+    gz = nz + 1;
+    gMinX = minX - dx;
+    gMinY = minY - dy;
+    gMinZ = minZ - dz;
+    const gStrideYPad = gx;
+    const gStrideZPad = gx * gy;
+    const padVal = Math.max(minCell * 0.5, 1e-4);
+    grid = new Float32Array(gx * gy * gz);
+    grid.fill(padVal);
+    for (let iz = 0; iz < ugz; iz++) {
+      for (let iy = 0; iy < ugy; iy++) {
+        const srcOff = iz * uStrideZ + iy * uStrideY;
+        const dstOff = (iz + 1) * gStrideZPad + (iy + 1) * gStrideYPad + 1;
+        for (let ix = 0; ix < ugx; ix++) {
+          grid[dstOff + ix] = userGrid[srcOff + ix];
+        }
+      }
+    }
+  }
+
+  const gStrideY = gx;
+  const gStrideZ = gx * gy;
+
+  // 2. Create Manifold Surface Nets vertices per connected sign-change component inside each cell
   const cStrideY = nx;
   const cStrideZ = nx * ny;
+  // cellVert[c] >= 0: single vertex id for all active edges of cell c
+  // cellVert[c] === -1: inactive cell
+  // cellVert[c] <= -2: multi-component cell; index into multiCellVerts is -(cellVert[c] + 2)
   const cellVert = new Int32Array(nx * ny * nz);
   cellVert.fill(-1);
+  const multiCellVerts = []; // Array<Int32Array(12)>
+  const vertIsCap = []; // Uint8Array flag per vertex: 1 if in padded boundary cap layer
 
   const posList = [];
   const corners = new Float64Array(8);
+  const activeEdges = new Uint8Array(12);
+  const edgeComp = new Int8Array(12);
+  const parent = new Int8Array(12);
+
+  const findRoot = (a) => {
+    let r = a;
+    while (parent[r] !== r) r = parent[r];
+    while (parent[a] !== r) { const p = parent[a]; parent[a] = r; a = p; }
+    return r;
+  };
+  const unite = (a, b) => {
+    const ra = findRoot(a), rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
 
   for (let cz = 0; cz < nz; cz++) {
-    const z0 = minZ + cz * dz;
+    const z0 = gMinZ + cz * dz;
+    const isPadZ = padded && (cz === 0 || cz === nz - 1);
     for (let cy = 0; cy < ny; cy++) {
-      const y0 = minY + cy * dy;
+      const y0 = gMinY + cy * dy;
+      const isPadYZ = isPadZ || (padded && (cy === 0 || cy === ny - 1));
       for (let cx = 0; cx < nx; cx++) {
         const gBase = cz * gStrideZ + cy * gStrideY + cx;
         corners[0] = grid[gBase];
@@ -128,53 +260,118 @@ export function sdfMesh(sdfFn, opts = {}) {
         }
         if (mask === 0 || mask === 255) continue;
 
-        const x0 = minX + cx * dx;
-        let sumX = 0, sumY = 0, sumZ = 0;
-        let crossings = 0;
+        const isBorderCell = isPadYZ || (padded && (cx === 0 || cx === nx - 1));
+        const x0 = gMinX + cx * dx;
 
+        // Mark active sign-changing edges and union those connected across cube faces
         for (let e = 0; e < 12; e++) {
-          const a = CUBE_EDGES[e][0];
-          const b = CUBE_EDGES[e][1];
-          const va = corners[a];
-          const vb = corners[b];
-          if ((va < 0) === (vb < 0)) continue;
-          const denom = va - vb;
-          const t = Math.abs(denom) > 1e-12 ? clamp(va / denom, 0, 1) : 0.5;
-          const oa = CORNER_OFFSETS[a];
-          const ob = CORNER_OFFSETS[b];
-          sumX += oa[0] + (ob[0] - oa[0]) * t;
-          sumY += oa[1] + (ob[1] - oa[1]) * t;
-          sumZ += oa[2] + (ob[2] - oa[2]) * t;
-          crossings++;
+          const a = CUBE_EDGES[e][0], b = CUBE_EDGES[e][1];
+          activeEdges[e] = ((corners[a] < 0) !== (corners[b] < 0)) ? 1 : 0;
+          parent[e] = e;
         }
-
-        const invC = 1 / Math.max(crossings, 1);
-        let vx = x0 + sumX * invC * dx;
-        let vy = y0 + sumY * invC * dy;
-        let vz = z0 + sumZ * invC * dz;
-
-        // 1-step clamped Newton projection onto exact zero level set for crisp smooth surfaces
-        if (projectToSurface) {
-          const f = sdfFn(vx, vy, vz) - iso;
-          const h = minCell * 0.25;
-          const gxF = (sdfFn(vx + h, vy, vz) - sdfFn(vx - h, vy, vz)) / (2 * h);
-          const gyF = (sdfFn(vx, vy + h, vz) - sdfFn(vx, vy - h, vz)) / (2 * h);
-          const gzF = (sdfFn(vx, vy, vz + h) - sdfFn(vx, vy, vz - h)) / (2 * h);
-          const g2 = gxF * gxF + gyF * gyF + gzF * gzF;
-          if (g2 > 1e-8) {
-            const step = clamp(f / g2, -0.35 * cellDiag, 0.35 * cellDiag);
-            vx = clamp(vx - step * gxF, x0 + 0.02 * dx, x0 + 0.98 * dx);
-            vy = clamp(vy - step * gyF, y0 + 0.02 * dy, y0 + 0.98 * dy);
-            vz = clamp(vz - step * gzF, z0 + 0.02 * dz, z0 + 0.98 * dz);
+        for (let f = 0; f < 6; f++) {
+          const fe = CUBE_FACE_EDGES[f];
+          const act = [];
+          for (let k = 0; k < 4; k++) if (activeEdges[fe[k]]) act.push(k);
+          if (act.length === 2) {
+            unite(fe[act[0]], fe[act[1]]);
+          } else if (act.length === 4) {
+            // Ambiguous checkerboard face: consistently separate the two inside (< 0) corners
+            // by pairing the two edges incident to each inside corner!
+            const fc = CUBE_FACE_CORNERS[f];
+            // Corner fc[0] is shared by fe[3] and fe[0]; corner fc[1] by fe[0] and fe[1];
+            // corner fc[2] by fe[1] and fe[2]; corner fc[3] by fe[2] and fe[3].
+            if (corners[fc[0]] < 0) {
+              unite(fe[3], fe[0]);
+              unite(fe[1], fe[2]);
+            } else {
+              unite(fe[0], fe[1]);
+              unite(fe[2], fe[3]);
+            }
           }
         }
 
-        const vIdx = posList.length / 3;
-        posList.push(vx, vy, vz);
-        cellVert[cz * cStrideZ + cy * cStrideY + cx] = vIdx;
+        // Count distinct connected components among active edges
+        const compRoots = [];
+        for (let e = 0; e < 12; e++) {
+          if (!activeEdges[e]) { edgeComp[e] = -1; continue; }
+          const r = findRoot(e);
+          let cId = compRoots.indexOf(r);
+          if (cId < 0) { cId = compRoots.length; compRoots.push(r); }
+          edgeComp[e] = cId;
+        }
+
+        const createComponentVertex = (compId) => {
+          let sumX = 0, sumY = 0, sumZ = 0, crossings = 0;
+          for (let e = 0; e < 12; e++) {
+            if (edgeComp[e] !== compId) continue;
+            const a = CUBE_EDGES[e][0];
+            const b = CUBE_EDGES[e][1];
+            const va = corners[a];
+            const vb = corners[b];
+            const denom = va - vb;
+            const t = Math.abs(denom) > 1e-12 ? clamp(va / denom, 0, 1) : 0.5;
+            const oa = CORNER_OFFSETS[a];
+            const ob = CORNER_OFFSETS[b];
+            sumX += oa[0] + (ob[0] - oa[0]) * t;
+            sumY += oa[1] + (ob[1] - oa[1]) * t;
+            sumZ += oa[2] + (ob[2] - oa[2]) * t;
+            crossings++;
+          }
+          const invC = 1 / Math.max(crossings, 1);
+          let vx = x0 + sumX * invC * dx;
+          let vy = y0 + sumY * invC * dy;
+          let vz = z0 + sumZ * invC * dz;
+
+          if (isBorderCell) {
+            vx = clamp(vx, minX, maxX);
+            vy = clamp(vy, minY, maxY);
+            vz = clamp(vz, minZ, maxZ);
+          } else if (projectToSurface && compRoots.length === 1) {
+            const f = sdfFn(vx, vy, vz) - iso;
+            const h = minCell * 0.2;
+            const gxF = (sdfFn(vx + h, vy, vz) - sdfFn(vx - h, vy, vz)) / (2 * h);
+            const gyF = (sdfFn(vx, vy + h, vz) - sdfFn(vx, vy - h, vz)) / (2 * h);
+            const gzF = (sdfFn(vx, vy, vz + h) - sdfFn(vx, vy, vz - h)) / (2 * h);
+            const g2 = gxF * gxF + gyF * gyF + gzF * gzF;
+            if (g2 > 1e-8) {
+              const step = clamp(f / g2, -0.35 * cellDiag, 0.35 * cellDiag);
+              vx = clamp(vx - step * gxF, x0 + 0.02 * dx, x0 + 0.98 * dx);
+              vy = clamp(vy - step * gyF, y0 + 0.02 * dy, y0 + 0.98 * dy);
+              vz = clamp(vz - step * gzF, z0 + 0.02 * dz, z0 + 0.98 * dz);
+            }
+          }
+
+          const vIdx = posList.length / 3;
+          posList.push(vx, vy, vz);
+          vertIsCap.push(isBorderCell ? 1 : 0);
+          return vIdx;
+        };
+
+        const cellIdx = cz * cStrideZ + cy * cStrideY + cx;
+        if (compRoots.length === 1) {
+          cellVert[cellIdx] = createComponentVertex(0);
+        } else {
+          const compVertIds = compRoots.map((_, ci) => createComponentVertex(ci));
+          const map12 = new Int32Array(12);
+          map12.fill(-1);
+          for (let e = 0; e < 12; e++) {
+            if (edgeComp[e] >= 0) map12[e] = compVertIds[edgeComp[e]];
+          }
+          const mIdx = multiCellVerts.length;
+          multiCellVerts.push(map12);
+          cellVert[cellIdx] = -(mIdx + 2);
+        }
       }
     }
   }
+
+  const getCellEdgeVert = (cx, cy, cz, localEdge) => {
+    const code = cellVert[cz * cStrideZ + cy * cStrideY + cx];
+    if (code >= 0) return code;
+    if (code === -1) return -1;
+    return multiCellVerts[-(code + 2)][localEdge];
+  };
 
   const vCount = (posList.length / 3) | 0;
   const positions = new Float32Array(posList);
@@ -196,8 +393,9 @@ export function sdfMesh(sdfFn, opts = {}) {
     }
   };
 
-  // 3. Generate quads for every sign-changing interior grid edge
+  // 3. Generate quads for every sign-changing interior grid edge using per-edge manifold vertices
   // 3a. X-aligned edges: (ix, iy, iz) -> (ix+1, iy, iz)
+  // Local X edges in a cell: 0=(y=0,z=0), 1=(y=1,z=0), 2=(y=0,z=1), 3=(y=1,z=1)
   for (let iz = 1; iz < nz; iz++) {
     for (let iy = 1; iy < ny; iy++) {
       for (let ix = 0; ix < nx; ix++) {
@@ -206,10 +404,10 @@ export function sdfMesh(sdfFn, opts = {}) {
         const v1 = grid[g0 + 1];
         if ((v0 < 0) === (v1 < 0)) continue;
 
-        const c00 = cellVert[(iz - 1) * cStrideZ + (iy - 1) * cStrideY + ix];
-        const c10 = cellVert[(iz - 1) * cStrideZ + iy * cStrideY + ix];
-        const c11 = cellVert[iz * cStrideZ + iy * cStrideY + ix];
-        const c01 = cellVert[iz * cStrideZ + (iy - 1) * cStrideY + ix];
+        const c00 = getCellEdgeVert(ix, iy - 1, iz - 1, 3); // top-back edge of (iy-1, iz-1)
+        const c10 = getCellEdgeVert(ix, iy,     iz - 1, 2); // bot-back edge of (iy, iz-1)
+        const c11 = getCellEdgeVert(ix, iy,     iz,     0); // bot-front edge of (iy, iz)
+        const c01 = getCellEdgeVert(ix, iy - 1, iz,     1); // top-front edge of (iy-1, iz)
 
         // (+Y) x (+Z) = +X outward when v0 < 0 and v1 >= 0
         if (v0 < 0) emitQuad(c00, c10, c11, c01);
@@ -219,6 +417,7 @@ export function sdfMesh(sdfFn, opts = {}) {
   }
 
   // 3b. Y-aligned edges: (ix, iy, iz) -> (ix, iy+1, iz)
+  // Local Y edges in a cell: 4=(x=0,z=0), 5=(x=1,z=0), 6=(x=0,z=1), 7=(x=1,z=1)
   for (let iz = 1; iz < nz; iz++) {
     for (let iy = 0; iy < ny; iy++) {
       for (let ix = 1; ix < nx; ix++) {
@@ -227,10 +426,10 @@ export function sdfMesh(sdfFn, opts = {}) {
         const v1 = grid[g0 + gStrideY];
         if ((v0 < 0) === (v1 < 0)) continue;
 
-        const c00 = cellVert[(iz - 1) * cStrideZ + iy * cStrideY + (ix - 1)];
-        const c01 = cellVert[iz * cStrideZ + iy * cStrideY + (ix - 1)];
-        const c11 = cellVert[iz * cStrideZ + iy * cStrideY + ix];
-        const c10 = cellVert[(iz - 1) * cStrideZ + iy * cStrideY + ix];
+        const c00 = getCellEdgeVert(ix - 1, iy, iz - 1, 7);
+        const c01 = getCellEdgeVert(ix - 1, iy, iz,     5);
+        const c11 = getCellEdgeVert(ix,     iy, iz,     4);
+        const c10 = getCellEdgeVert(ix,     iy, iz - 1, 6);
 
         // (+Z) x (+X) = +Y outward when v0 < 0 and v1 >= 0
         if (v0 < 0) emitQuad(c00, c01, c11, c10);
@@ -240,6 +439,7 @@ export function sdfMesh(sdfFn, opts = {}) {
   }
 
   // 3c. Z-aligned edges: (ix, iy, iz) -> (ix, iy, iz+1)
+  // Local Z edges in a cell: 8=(x=0,y=0), 9=(x=1,y=0), 10=(x=0,y=1), 11=(x=1,y=1)
   for (let iz = 0; iz < nz; iz++) {
     for (let iy = 1; iy < ny; iy++) {
       for (let ix = 1; ix < nx; ix++) {
@@ -248,10 +448,10 @@ export function sdfMesh(sdfFn, opts = {}) {
         const v1 = grid[g0 + gStrideZ];
         if ((v0 < 0) === (v1 < 0)) continue;
 
-        const c00 = cellVert[iz * cStrideZ + (iy - 1) * cStrideY + (ix - 1)];
-        const c10 = cellVert[iz * cStrideZ + (iy - 1) * cStrideY + ix];
-        const c11 = cellVert[iz * cStrideZ + iy * cStrideY + ix];
-        const c01 = cellVert[iz * cStrideZ + iy * cStrideY + (ix - 1)];
+        const c00 = getCellEdgeVert(ix - 1, iy - 1, iz, 11);
+        const c10 = getCellEdgeVert(ix,     iy - 1, iz, 10);
+        const c11 = getCellEdgeVert(ix,     iy,     iz, 8);
+        const c01 = getCellEdgeVert(ix - 1, iy,     iz, 9);
 
         // (+X) x (+Y) = +Z outward when v0 < 0 and v1 >= 0
         if (v0 < 0) emitQuad(c00, c10, c11, c01);
@@ -261,12 +461,17 @@ export function sdfMesh(sdfFn, opts = {}) {
   }
 
   const indices = new Uint32Array(idxList);
+  if (vCount === 0 || indices.length === 0) {
+    console.warn('[Gelatin4] sdfMesh: zero surface crossings found within bounds (feature may be thinner than cell size or outside bounds).');
+  }
+
+  const meshNormals = vCount > 0 ? computeNormals(positions, indices) : new Float32Array(0);
   const normals = new Float32Array(vCount * 3);
   const attributes = new Float32Array(vCount * 4);
 
-  // 4. Analytical SDF gradient normals, Laplacian mean curvature (attr[0]),
-  //    6-ray SDF Ambient Occlusion (attr[1]), and local thickness (attr[3])
-  const h = minCell * 0.45;
+  // 4. Analytical SDF gradient normals (aligned with mesh normals on thin shells & boundary caps),
+  //    Laplacian mean curvature (attr[0]), 6-ray SDF Ambient Occlusion (attr[1]), and thickness (attr[3])
+  const h = minCell * 0.25;
   const inv2H = 1 / (2 * h);
   const invH2 = 1 / (h * h);
   const curvScale = minCell * 2.2;
@@ -290,10 +495,19 @@ export function sdfMesh(sdfFn, opts = {}) {
     let nyV = (fyp - fym) * inv2H;
     let nzV = (fzp - fzm) * inv2H;
     const gLen = Math.hypot(nxV, nyV, nzV);
-    if (gLen > 1e-10) {
+    const mnx = meshNormals[o], mny = meshNormals[o + 1], mnz = meshNormals[o + 2];
+
+    if (vertIsCap[v]) {
+      // Boundary cap vertices lie on the clipped bounding box — use exact mesh face normal!
+      nxV = mnx; nyV = mny; nzV = mnz;
+    } else if (gLen > 1e-10) {
       nxV /= gLen; nyV /= gLen; nzV /= gLen;
+      // Guard against gradient flip across medial axis of thin sub-voxel shells
+      if (nxV * mnx + nyV * mny + nzV * mnz < 0.6) {
+        nxV = mnx; nyV = mny; nzV = mnz;
+      }
     } else {
-      nxV = 0; nyV = 1; nzV = 0;
+      nxV = mnx; nyV = mny; nzV = mnz;
     }
     normals[o] = nxV;
     normals[o + 1] = nyV;

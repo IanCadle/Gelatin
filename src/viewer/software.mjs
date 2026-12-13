@@ -6,250 +6,323 @@ import {
   vec3,
   stablePickId,
   COMPACT_SCATTER_BYTES,
+  parseColorLinear,
+  warnUnknownKeys,
 } from '../core/index.mjs';
 import { OrbitCameraController } from './camera.mjs';
 
-// --- Color & Material / Environment Normalizers (shared by Software & WebGL2) ---
+// --- Color & Material / Environment Normalizers (shared by Software, WebGL 2 & Viewer) ---
 
-export function parseColor(input, fallback = [0.75, 0.75, 0.78]) {
-  if (!input && input !== 0) return [fallback[0], fallback[1], fallback[2]];
-  if (Array.isArray(input) || ArrayBuffer.isView(input)) {
-    return [
-      Number.isFinite(input[0]) ? input[0] : fallback[0],
-      Number.isFinite(input[1]) ? input[1] : fallback[1],
-      Number.isFinite(input[2]) ? input[2] : fallback[2],
-    ];
-  }
-  if (typeof input === 'number') {
-    return [
-      Math.pow(((input >> 16) & 255) / 255, 2.2),
-      Math.pow(((input >> 8) & 255) / 255, 2.2),
-      Math.pow((input & 255) / 255, 2.2),
-    ];
-  }
-  if (typeof input === 'string') {
-    const hex = input.trim().replace(/^#/, '');
-    if (hex.length === 3) {
-      const r = parseInt(hex[0] + hex[0], 16) / 255;
-      const g = parseInt(hex[1] + hex[1], 16) / 255;
-      const b = parseInt(hex[2] + hex[2], 16) / 255;
-      return [Math.pow(r, 2.2), Math.pow(g, 2.2), Math.pow(b, 2.2)];
-    }
-    if (hex.length >= 6) {
-      const r = parseInt(hex.slice(0, 2), 16) / 255;
-      const g = parseInt(hex.slice(2, 4), 16) / 255;
-      const b = parseInt(hex.slice(4, 6), 16) / 255;
-      return [Math.pow(r, 2.2), Math.pow(g, 2.2), Math.pow(b, 2.2)];
-    }
-  }
-  if (typeof input === 'object' && 'r' in input) {
-    return [input.r ?? fallback[0], input.g ?? fallback[1], input.b ?? fallback[2]];
-  }
-  return [fallback[0], fallback[1], fallback[2]];
+const SRGB_LUT = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  SRGB_LUT[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
-export const ENVIRONMENT_PRESETS = {
-  outdoor: {
-    preset: 'outdoor',
-    sunDirection: vec3.normalize([0.52, 0.74, 0.42]),
-    sunColor: [1.0, 0.94, 0.84],
-    sunIntensity: 3.4,
-    skyZenith: [0.12, 0.30, 0.68],
-    skyHorizon: [0.64, 0.77, 0.90],
-    groundColor: [0.18, 0.17, 0.15],
-    fogColor: [0.64, 0.76, 0.88],
-    fogDensity: 0.0035,
-    ambientIntensity: 0.55,
-    exposure: 1.0,
-    cyclorama: false,
-    windStrength: 0.35,
-    windDir: [0.85, 0.0, 0.52],
-  },
-  coastal: {
-    preset: 'coastal',
-    sunDirection: vec3.normalize([0.58, 0.66, 0.48]),
-    sunColor: [1.0, 0.95, 0.86],
-    sunIntensity: 3.6,
-    skyZenith: [0.10, 0.28, 0.66],
-    skyHorizon: [0.62, 0.79, 0.92],
-    groundColor: [0.14, 0.19, 0.22],
-    fogColor: [0.64, 0.78, 0.90],
-    fogDensity: 0.0038,
-    ambientIntensity: 0.58,
-    exposure: 1.0,
-    cyclorama: false,
-    windStrength: 0.55,
-    windDir: [0.86, 0.0, 0.51],
-  },
-  alpine: {
-    preset: 'alpine',
-    sunDirection: vec3.normalize([0.44, 0.78, 0.44]),
-    sunColor: [1.0, 0.97, 0.92],
-    sunIntensity: 3.8,
-    skyZenith: [0.07, 0.22, 0.62],
-    skyHorizon: [0.58, 0.74, 0.92],
-    groundColor: [0.22, 0.24, 0.26],
-    fogColor: [0.62, 0.74, 0.88],
-    fogDensity: 0.0025,
-    ambientIntensity: 0.62,
-    exposure: 1.02,
-    cyclorama: false,
-    windStrength: 0.4,
-    windDir: [0.75, 0.0, 0.66],
-  },
-  dawn: {
-    preset: 'dawn',
-    sunDirection: vec3.normalize([0.85, 0.18, 0.49]),
-    sunColor: [1.0, 0.68, 0.42],
-    sunIntensity: 3.2,
-    skyZenith: [0.14, 0.20, 0.44],
-    skyHorizon: [0.96, 0.62, 0.46],
-    groundColor: [0.16, 0.14, 0.15],
-    fogColor: [0.86, 0.62, 0.54],
-    fogDensity: 0.0048,
-    ambientIntensity: 0.46,
-    exposure: 1.04,
-    cyclorama: false,
-    windStrength: 0.3,
-    windDir: [0.8, 0.0, 0.6],
-  },
-  dusk: {
-    preset: 'dusk',
-    sunDirection: vec3.normalize([-0.82, 0.16, 0.55]),
-    sunColor: [1.0, 0.48, 0.22],
-    sunIntensity: 3.5,
-    skyZenith: [0.08, 0.11, 0.32],
-    skyHorizon: [0.92, 0.42, 0.22],
-    groundColor: [0.12, 0.10, 0.11],
-    fogColor: [0.76, 0.42, 0.28],
-    fogDensity: 0.005,
-    ambientIntensity: 0.38,
-    exposure: 1.06,
-    cyclorama: false,
-    windStrength: 0.42,
-    windDir: [0.9, 0.0, 0.43],
-  },
-  studio: {
-    preset: 'studio',
-    sunDirection: vec3.normalize([0.58, 0.72, 0.38]),
-    sunColor: [1.0, 0.98, 0.95],
-    sunIntensity: 2.8,
-    skyZenith: [0.22, 0.24, 0.28],
-    skyHorizon: [0.46, 0.48, 0.52],
-    groundColor: [0.16, 0.17, 0.19],
-    fogColor: [0.42, 0.44, 0.48],
-    fogDensity: 0.0012,
-    ambientIntensity: 0.72,
-    exposure: 1.05,
-    cyclorama: true,
-    windStrength: 0.05,
-    windDir: [1.0, 0.0, 0.0],
-  },
-  sunset: {
-    preset: 'sunset',
-    sunDirection: vec3.normalize([0.82, 0.22, 0.52]),
-    sunColor: [1.0, 0.56, 0.24],
-    sunIntensity: 3.8,
-    skyZenith: [0.10, 0.14, 0.36],
-    skyHorizon: [0.95, 0.48, 0.24],
-    groundColor: [0.16, 0.11, 0.09],
-    fogColor: [0.85, 0.48, 0.30],
-    fogDensity: 0.0045,
-    ambientIntensity: 0.42,
-    exposure: 1.05,
-    cyclorama: false,
-    windStrength: 0.45,
-    windDir: [0.9, 0.0, 0.43],
-  },
-  night: {
-    preset: 'night',
-    sunDirection: vec3.normalize([-0.45, 0.68, -0.58]),
-    sunColor: [0.55, 0.70, 1.0],
-    sunIntensity: 1.4,
-    skyZenith: [0.012, 0.020, 0.055],
-    skyHorizon: [0.055, 0.085, 0.16],
-    groundColor: [0.025, 0.03, 0.045],
-    fogColor: [0.045, 0.07, 0.13],
-    fogDensity: 0.006,
-    ambientIntensity: 0.28,
-    exposure: 1.15,
-    cyclorama: false,
-    windStrength: 0.25,
-    windDir: [0.7, 0.0, 0.7],
-  },
-  overcast: {
-    preset: 'overcast',
-    sunDirection: vec3.normalize([0.25, 0.92, 0.28]),
-    sunColor: [0.92, 0.94, 0.98],
-    sunIntensity: 1.9,
-    skyZenith: [0.36, 0.40, 0.46],
-    skyHorizon: [0.66, 0.69, 0.73],
-    groundColor: [0.22, 0.22, 0.22],
-    fogColor: [0.64, 0.67, 0.71],
-    fogDensity: 0.006,
-    ambientIntensity: 0.85,
-    exposure: 1.0,
-    cyclorama: false,
-    windStrength: 0.5,
-    windDir: [0.6, 0.0, 0.8],
-  },
-};
+export function parseColor(input, fallback = [0.75, 0.75, 0.78], allowHdr = false) {
+  if (input == null) return [fallback[0], fallback[1], fallback[2]];
+  if (typeof input === 'object' && !Array.isArray(input) && !ArrayBuffer.isView(input) && 'r' in input) {
+    return parseColorLinear([input.r ?? fallback[0], input.g ?? fallback[1], input.b ?? fallback[2]], [fallback[0], fallback[1], fallback[2]], allowHdr);
+  }
+  const c = parseColorLinear(input, [fallback[0], fallback[1], fallback[2]], allowHdr);
+  return [c[0], c[1], c[2]];
+}
 
-export function normalizeEnvironment(envInput = {}) {
-  const presetName = typeof envInput === 'string'
+function parseHexAlpha(input) {
+  if (typeof input !== 'string') return undefined;
+  const s = input.trim().replace(/^#/, '');
+  if (/^[0-9a-f]{4}$/i.test(s)) return parseInt(s[3] + s[3], 16) / 255;
+  if (/^[0-9a-f]{8}$/i.test(s)) return parseInt(s.slice(6, 8), 16) / 255;
+  return undefined;
+}
+
+export function sunDirFromAngles(el, az) {
+  const e = el * (Math.PI / 180);
+  const a = az * (Math.PI / 180);
+  const ce = Math.cos(e);
+  return vec3.normalize([ce * Math.sin(a), Math.sin(e), ce * Math.cos(a)]);
+}
+
+const STUDIO_SOFTBOXES = [
+  { dir: [0.22, 0.92, 0.32], color: [1, 0.98, 0.95], intensity: 3.4, width: 0.34 },
+  { dir: [-0.82, 0.38, -0.42], color: [0.76, 0.88, 1], intensity: 2.6, width: 0.22 },
+  { dir: [0.78, 0.26, -0.56], color: [1, 0.88, 0.74], intensity: 1.8, width: 0.3 },
+];
+
+const ENV_MODE_CODES = Object.freeze({
+  coastal: 0, outdoor: 0, overcast: 0,
+  dusk: 1, sunset: 1,
+  dawn: 2,
+  night: 3,
+  alpine: 4,
+  studio: 5,
+});
+
+function mkPreset(
+  preset, mode, sunElevation, sunAzimuth, sunColor, sunIntensity, ambientIntensity,
+  skyZenith, skyHorizon, groundColor, fogColor, cloudCoverage, fogDensity,
+  fogHeightFalloff, waterLevel, windSpeed, windDir, exposure, bloomStrength,
+  bloomThreshold, vignette, shadowStrength, cyclorama = false,
+) {
+  const sd = sunDirFromAngles(sunElevation, sunAzimuth);
+  return {
+    preset,
+    mode,
+    sunElevation,
+    sunAzimuth,
+    sunDirection: sd,
+    sunDir: sd,
+    sunColor,
+    sunIntensity,
+    ambientIntensity,
+    skyZenith,
+    skyHorizon,
+    groundColor,
+    fogColor,
+    cloudCoverage,
+    fogDensity,
+    fogHeightFalloff,
+    waterLevel,
+    windSpeed,
+    windStrength: Math.min(2.0, windSpeed / 12.0),
+    windDir,
+    exposure,
+    bloomStrength,
+    bloomThreshold,
+    vignette,
+    shadowStrength,
+    softboxes: STUDIO_SOFTBOXES,
+    cyclorama,
+  };
+}
+
+export const ENVIRONMENT_PRESETS = Object.freeze({
+  coastal: mkPreset('coastal', 0, 28, 42, [1, 0.9, 0.74], 4.2, 0.95, [0.065, 0.22, 0.56], [0.58, 0.74, 0.88], [0.1, 0.16, 0.22], [0.58, 0.74, 0.88], 0.42, 0.0022, 0.035, 0, 8.5, [0.85, 0.52], 1.08, 0.22, 1.15, 0.1, 1, false),
+  outdoor: mkPreset('outdoor', 0, 44, 50, [1, 0.94, 0.84], 3.8, 0.88, [0.09, 0.26, 0.62], [0.62, 0.76, 0.90], [0.16, 0.16, 0.14], [0.62, 0.76, 0.90], 0.32, 0.002, 0.03, -1000, 6.0, [0.85, 0.52], 1.05, 0.2, 1.15, 0.08, 1, false),
+  dusk: mkPreset('dusk', 1, 6.5, 245, [1, 0.46, 0.18], 3.1, 0.72, [0.045, 0.075, 0.22], [0.88, 0.42, 0.22], [0.05, 0.07, 0.12], [0.88, 0.42, 0.22], 0.52, 0.0036, 0.04, 0, 10.5, [0.78, 0.62], 1.12, 0.3, 1.0, 0.14, 0.95, false),
+  sunset: mkPreset('sunset', 1, 10, 255, [1, 0.54, 0.22], 3.6, 0.68, [0.08, 0.12, 0.32], [0.94, 0.48, 0.24], [0.12, 0.09, 0.08], [0.94, 0.48, 0.24], 0.44, 0.0032, 0.038, -1000, 7.0, [0.9, 0.43], 1.08, 0.28, 1.05, 0.12, 0.95, false),
+  dawn: mkPreset('dawn', 2, 11, 85, [1, 0.68, 0.44], 3.4, 0.85, [0.09, 0.18, 0.42], [0.86, 0.62, 0.54], [0.09, 0.12, 0.16], [0.86, 0.62, 0.54], 0.38, 0.0032, 0.045, 0, 6.0, [0.86, 0.5], 1.08, 0.24, 1.05, 0.11, 0.95, false),
+  night: mkPreset('night', 3, 32, 210, [0.46, 0.62, 0.92], 0.65, 0.36, [0.008, 0.016, 0.048], [0.032, 0.055, 0.11], [0.01, 0.02, 0.04], [0.032, 0.055, 0.11], 0.28, 0.0028, 0.035, 0, 7.5, [0.82, 0.57], 1.25, 0.34, 0.85, 0.16, 0.85, false),
+  alpine: mkPreset('alpine', 4, 42, 135, [1, 0.96, 0.9], 4.8, 1.05, [0.04, 0.16, 0.52], [0.56, 0.78, 0.96], [0.16, 0.18, 0.2], [0.56, 0.78, 0.96], 0.25, 0.0014, 0.025, 0, 6.5, [0.9, 0.43], 1.02, 0.18, 1.25, 0.08, 1, false),
+  overcast: mkPreset('overcast', 0, 52, 35, [0.92, 0.94, 0.98], 1.8, 1.05, [0.34, 0.38, 0.44], [0.62, 0.66, 0.71], [0.2, 0.2, 0.2], [0.62, 0.66, 0.71], 0.92, 0.0045, 0.03, -1000, 6.5, [0.6, 0.8], 1.04, 0.12, 1.3, 0.08, 0.65, false),
+  studio: mkPreset('studio', 5, 55, 35, [1, 0.98, 0.95], 1.65, 0.85, [0.02, 0.024, 0.032], [0.048, 0.055, 0.072], [0.015, 0.018, 0.024], [0.048, 0.055, 0.072], 0, 0, 0.01, -1000, 0, [1, 0], 1.15, 0.22, 1.15, 0.12, 0.85, true),
+});
+
+export const KNOWN_ENV_KEYS = new Set([
+  'preset', 'mode', 'modeName', 'sunDir', 'sunDirection', 'sunElevation', 'sunAzimuth', 'sunColor',
+  'sunIntensity', 'sunPower', 'ambientIntensity', 'skyZenith', 'zenithColor', 'skyHorizon', 'horizonColor',
+  'groundColor', 'fogColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed',
+  'windStrength', 'wind', 'windDir', 'windDirection', 'exposure', 'bloomStrength', 'bloomIntensity',
+  'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange', 'ssaoStrength', 'ssgiStrength', 'ssaoRadius',
+  'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes', 'lights', 'cyclorama',
+  'intensity', 'rotation', 'background', 'size', 'mipCount', 'samples', 'irradianceSamples',
+]);
+
+export const KNOWN_MATERIAL_KEYS = new Set([
+  'id', 'name', 'kind', 'layer', 'baseColor', 'baseColorFactor', 'color', 'albedo',
+  'roughness', 'roughnessFactor', 'metallic', 'metallicFactor', 'metalness',
+  'clearcoat', 'clearcoatRoughness', 'clearcoatRough', 'ior',
+  'emissive', 'emissiveFactor', 'emissiveIntensity', 'emissiveStrength',
+  'texture', 'textureLayer', 'pbrLayer',
+  'baseColorTexture', 'albedoTexture', 'normalTexture', 'metallicRoughnessTexture',
+  'ormTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
+  'uvScale', 'tiling', 'uvOffset', 'uvRotation', 'uvTransform', 'wrapS', 'wrapT',
+  'triplanar', 'triplanarWeight', 'normalStrength', 'bumpStrength',
+  'edgeWear', 'edgeWearStrength', 'curvatureWear', 'edgeWearColor', 'edgeColor', 'wearColor',
+  'edgeWearRoughDelta', 'cavityDarken', 'cavityDarkening', 'cavityStrength', 'cavityAO',
+  'aoStrength', 'ao', 'anisotropy', 'anisoMode', 'anisotropyMode', 'brushedMode',
+  'anisoAngle', 'anisoAngleRad', 'anisotropyRotation',
+  'shorelineWetness', 'wetness', 'moss', 'mossTop', 'mossAmount',
+  'transmission', 'thickness', 'dispersion', 'absorption', 'beerLambert',
+  'attenuationColor', 'attenuationDistance', 'absorptionColor', 'tint',
+  'alphaCutoff', 'alphaCutout', 'alphaMode', 'transparent', 'opacity', 'alpha',
+  'depthWrite', 'doubleSided', 'unlit', 'sss', 'sssWrap', 'subsurface',
+  'wind', 'windAmp', 'windFreq', 'flags', 'fieldGraph', 'fieldCpu', 'evalCpu', 'uniforms', 'sourceTag',
+  'isDynamic', 'estimatedCost', 'hash', 'height', 'bakePreset', 'extensions', 'extras',
+  'clearcoatTexture', 'clearcoatRoughnessTexture', 'clearcoatNormalTexture', 'thicknessTexture',
+  'anisotropyTexture', 'sheenColor', 'sheenRoughness', 'iridescence', 'specularFactor', 'specularColor',
+]);
+
+// Fallback average linear albedo & roughness/metallic for built-in procedural texture layers (DOC-7)
+const LAYER_FALLBACKS = [
+  { color: [0.83, 0.82, 0.79], roughness: 0.72, metallic: 0.0 },  // 0: plaster
+  { color: [0.11, 0.12, 0.13], roughness: 0.82, metallic: 0.0 },  // 1: basalt
+  { color: [0.25, 0.18, 0.12], roughness: 0.76, metallic: 0.0 },  // 2: timber
+  { color: [0.72, 0.70, 0.66], roughness: 0.80, metallic: 0.0 },  // 3: masonry
+  { color: [0.52, 0.44, 0.32], roughness: 0.76, metallic: 0.0 },  // 4: sand
+  { color: [0.76, 0.78, 0.81], roughness: 0.24, metallic: 0.96 }, // 5: titanium
+  { color: [0.14, 0.09, 0.06], roughness: 0.88, metallic: 0.0 },  // 6: bark
+  { color: [0.84, 0.65, 0.28], roughness: 0.22, metallic: 0.96 }, // 7: brass
+  { color: [0.08, 0.18, 0.06], roughness: 0.68, metallic: 0.0 },  // 8: foliage
+  { color: [0.10, 0.11, 0.13], roughness: 0.32, metallic: 0.02 }, // 9: slate
+];
+
+export const PROCEDURAL_TEXTURE_FALLBACKS = Object.freeze({
+  plaster: LAYER_FALLBACKS[0], matte: LAYER_FALLBACKS[0], neutral: LAYER_FALLBACKS[0],
+  basalt: LAYER_FALLBACKS[1], cliff: LAYER_FALLBACKS[1], rock: LAYER_FALLBACKS[1],
+  timber: LAYER_FALLBACKS[2], wood: LAYER_FALLBACKS[2], planks: LAYER_FALLBACKS[2],
+  masonry: LAYER_FALLBACKS[3], stone: LAYER_FALLBACKS[3], lighthouse: LAYER_FALLBACKS[3],
+  sand: LAYER_FALLBACKS[4], beach: LAYER_FALLBACKS[4], pebbles: LAYER_FALLBACKS[4],
+  titanium: LAYER_FALLBACKS[5], steel: LAYER_FALLBACKS[5], brushedmetal: LAYER_FALLBACKS[5], metal: LAYER_FALLBACKS[5],
+  bark: LAYER_FALLBACKS[6], pinebark: LAYER_FALLBACKS[6],
+  brass: LAYER_FALLBACKS[7], gold: LAYER_FALLBACKS[7], bronze: LAYER_FALLBACKS[7],
+  foliage: LAYER_FALLBACKS[8], pine: LAYER_FALLBACKS[8], needles: LAYER_FALLBACKS[8], leaves: LAYER_FALLBACKS[8],
+  slate: LAYER_FALLBACKS[9], cobbles: LAYER_FALLBACKS[9], wetrock: LAYER_FALLBACKS[9],
+});
+
+const _warnedPresets = new Set();
+const _warnedTexLayers = new Set();
+
+export function resolveProceduralFallback(ref) {
+  if (ref == null) return null;
+  if (typeof ref === 'number') {
+    const idx = ref | 0;
+    return idx >= 0 && idx < LAYER_FALLBACKS.length ? LAYER_FALLBACKS[idx] : null;
+  }
+  const k = String(ref).trim();
+  if (!k || k === 'none' || k === 'solid') return null;
+  const lo = k.toLowerCase();
+  if (Object.hasOwn(PROCEDURAL_TEXTURE_FALLBACKS, lo)) return PROCEDURAL_TEXTURE_FALLBACKS[lo];
+  if (!_warnedTexLayers.has(k)) {
+    _warnedTexLayers.add(k);
+    console?.warn?.(`[Gelatin4] Unknown texture layer "${k}" — ignoring (valid built-ins: plaster, basalt, timber, masonry, sand, titanium, bark, brass, foliage, slate).`);
+  }
+  return null;
+}
+
+export function normalizeEnvironment(envInput = {}, currentBase = null) {
+  const isStr = typeof envInput === 'string';
+  const e = (!isStr && envInput && typeof envInput === 'object') ? envInput : {};
+  if (!isStr && envInput && typeof envInput === 'object') {
+    warnUnknownKeys(envInput, KNOWN_ENV_KEYS, 'environment');
+  }
+  const explicitPreset = isStr
     ? envInput
-    : (envInput?.preset ?? envInput?.mode ?? 'outdoor');
-  const base = ENVIRONMENT_PRESETS[presetName] ?? ENVIRONMENT_PRESETS.outdoor;
-  const e = typeof envInput === 'object' && envInput !== null ? envInput : {};
-  const sunDirRaw = e.sunDirection ?? e.sunDir ?? base.sunDirection;
-  const windDirRaw = e.windDir ?? e.windDirection ?? base.windDir;
-  const derivedWind = typeof e.windSpeed === 'number' ? Math.min(2.0, e.windSpeed / 12.0) : undefined;
+    : (e.preset ?? e.modeName ?? (typeof e.mode === 'string' ? e.mode : null));
+
+  if (explicitPreset && !Object.hasOwn(ENVIRONMENT_PRESETS, explicitPreset)) {
+    if (!_warnedPresets.has(explicitPreset)) {
+      _warnedPresets.add(explicitPreset);
+      console?.warn?.(`[Gelatin4] Unknown environment preset "${explicitPreset}" (valid: ${Object.keys(ENVIRONMENT_PRESETS).join(', ')}).`);
+    }
+  }
+
+  // GPU-30: When a new preset is requested, start fresh from that preset rather than carrying over old colors!
+  const presetName = explicitPreset && Object.hasOwn(ENVIRONMENT_PRESETS, explicitPreset)
+    ? explicitPreset
+    : (currentBase?.preset ?? 'outdoor');
+  const base = (explicitPreset && Object.hasOwn(ENVIRONMENT_PRESETS, explicitPreset))
+    ? ENVIRONMENT_PRESETS[explicitPreset]
+    : (currentBase ?? ENVIRONMENT_PRESETS[presetName] ?? ENVIRONMENT_PRESETS.outdoor);
+
+  const sunElevation = e.sunElevation ?? base.sunElevation ?? 44;
+  const sunAzimuth = e.sunAzimuth ?? base.sunAzimuth ?? 50;
+  const rawSunDir = e.sunDirection ?? e.sunDir;
+  let sunDirection;
+  if (rawSunDir) {
+    sunDirection = vec3.normalize(rawSunDir);
+  } else if (e.sunElevation !== undefined || e.sunAzimuth !== undefined || explicitPreset) {
+    sunDirection = sunDirFromAngles(sunElevation, sunAzimuth);
+  } else {
+    sunDirection = vec3.normalize(base.sunDirection ?? base.sunDir ?? sunDirFromAngles(sunElevation, sunAzimuth));
+  }
+
+  const windDirRaw = e.windDir ?? e.windDirection ?? base.windDir ?? [0.85, 0.52];
+  const wx = windDirRaw[0] ?? 1;
+  const wz = windDirRaw.length >= 3 ? (windDirRaw[2] ?? 0) : (windDirRaw[1] ?? 0);
+  const wl = Math.hypot(wx, wz) || 1;
+  const windDir = [wx / wl, wz / wl];
+
+  const windSpeed = e.windSpeed ?? (typeof e.windStrength === 'number' ? e.windStrength * 12.0 : (typeof e.wind === 'number' ? e.wind * 12.0 : base.windSpeed ?? 6.0));
+  const windStrength = e.windStrength ?? e.wind ?? Math.min(2.0, windSpeed / 12.0);
+  const skyHorizon = parseColor(e.skyHorizon ?? e.horizonColor, base.skyHorizon, true);
+  const fogColor = e.fogColor !== undefined
+    ? parseColor(e.fogColor, base.fogColor ?? skyHorizon, true)
+    : ((e.skyHorizon !== undefined || e.horizonColor !== undefined) ? skyHorizon : parseColor(base.fogColor, skyHorizon, true));
+  const modeNum = typeof e.mode === 'number'
+    ? e.mode
+    : (ENV_MODE_CODES[presetName] ?? base.mode ?? 0);
+
   return {
     preset: presetName,
-    sunDirection: vec3.normalize(sunDirRaw),
-    sunColor: parseColor(e.sunColor, base.sunColor),
+    mode: modeNum,
+    sunElevation,
+    sunAzimuth,
+    sunDirection,
+    sunDir: sunDirection,
+    sunColor: parseColor(e.sunColor, base.sunColor, true),
     sunIntensity: e.sunIntensity ?? e.sunPower ?? base.sunIntensity,
-    skyZenith: parseColor(e.skyZenith ?? e.zenithColor, base.skyZenith),
-    skyHorizon: parseColor(e.skyHorizon ?? e.horizonColor, base.skyHorizon),
-    groundColor: parseColor(e.groundColor, base.groundColor),
-    fogColor: parseColor(e.fogColor ?? e.skyHorizon ?? e.horizonColor, base.fogColor),
-    fogDensity: e.fogDensity ?? base.fogDensity,
     ambientIntensity: e.ambientIntensity ?? base.ambientIntensity,
+    skyZenith: parseColor(e.skyZenith ?? e.zenithColor, base.skyZenith, true),
+    skyHorizon,
+    groundColor: parseColor(e.groundColor, base.groundColor, true),
+    fogColor,
+    cloudCoverage: e.cloudCoverage ?? base.cloudCoverage ?? 0.32,
+    fogDensity: e.fogDensity ?? base.fogDensity,
+    fogHeightFalloff: e.fogHeightFalloff ?? base.fogHeightFalloff ?? 0.03,
+    waterLevel: e.waterLevel ?? base.waterLevel ?? -1000,
+    windSpeed,
+    windStrength,
+    windDir,
     exposure: e.exposure ?? base.exposure,
-    cyclorama: e.cyclorama ?? base.cyclorama,
-    windStrength: e.windStrength ?? e.wind ?? derivedWind ?? base.windStrength,
-    windDir: vec3.normalize([windDirRaw[0] ?? 1, 0, windDirRaw[2] ?? 0]),
+    bloomStrength: e.bloomStrength ?? e.bloomIntensity ?? base.bloomStrength ?? 0.2,
+    bloomThreshold: e.bloomThreshold ?? base.bloomThreshold ?? 1.15,
+    vignette: e.vignette ?? base.vignette ?? 0.08,
+    shadowStrength: e.shadowStrength ?? base.shadowStrength ?? 1.0,
+    softboxes: Array.isArray(e.softboxes) ? e.softboxes : (base.softboxes ?? STUDIO_SOFTBOXES),
+    cyclorama: e.cyclorama ?? base.cyclorama ?? (modeNum === 5),
   };
 }
 
 export function normalizeMaterial(matInput = {}, layerHint = 'opaque') {
   const m = matInput && typeof matInput === 'object' ? matInput : {};
-  const albedo = parseColor(m.albedo ?? m.baseColor ?? m.color, [0.72, 0.73, 0.76]);
-  const emissive = parseColor(m.emissive, [0, 0, 0]);
-  const emissiveIntensity = m.emissiveIntensity ?? 1.0;
-  const transmission = m.transmission ?? (layerHint === 'glass' ? 0.85 : 0.0);
-  const opacity = m.opacity ?? m.alpha ?? (transmission > 0.05 ? Math.max(0.15, 1.0 - transmission * 0.75) : 1.0);
-  const layer = m.layer ?? layerHint ?? (transmission > 0.05 ? 'glass' : 'opaque');
+  const colSrc = m.baseColor ?? m.color ?? m.albedo;
+  const hasExplicitColor = colSrc != null;
+  let albedo = parseColor(colSrc, [0.78, 0.78, 0.78]);
+
+  const hasExtTex = Boolean(m.baseColorTexture ?? m.albedoTexture);
+  const texRef = !hasExtTex ? (m.texture ?? m.textureLayer ?? m.pbrLayer) : null;
+  const procFallback = texRef != null ? resolveProceduralFallback(texRef) : null;
+  if (procFallback) {
+    if (!hasExplicitColor) {
+      albedo = [...procFallback.color];
+    } else {
+      albedo = [albedo[0] * procFallback.color[0], albedo[1] * procFallback.color[1], albedo[2] * procFallback.color[2]];
+    }
+  }
+
+  const emissive = parseColor(m.emissive, [0, 0, 0], true);
+  const emissiveIntensity = m.emissiveIntensity ?? m.emissiveStrength ?? 1.0;
+  const transmission = m.transmission ?? (layerHint === 'glass' || m.kind === 'glass' ? 0.85 : 0.0);
+  const arrAlpha = (Array.isArray(m.baseColorFactor) && m.baseColorFactor.length >= 4 ? m.baseColorFactor[3] : undefined)
+    ?? (Array.isArray(colSrc) && colSrc.length >= 4 ? colSrc[3] : undefined)
+    ?? parseHexAlpha(colSrc);
+  const opacity = m.opacity ?? m.alpha ?? arrAlpha ?? (transmission > 0.05 ? Math.max(0.15, 1.0 - transmission * 0.75) : 1.0);
+  const layer = m.layer ?? (m.kind === 'glass' ? 'glass' : m.kind === 'water' ? 'water' : (layerHint ?? (transmission > 0.05 ? 'glass' : 'opaque')));
   const attenuationColor = parseColor(m.attenuationColor ?? m.tint ?? m.absorptionColor, [
     Math.min(1, albedo[0] * 0.65 + 0.35),
     Math.min(1, albedo[1] * 0.75 + 0.25),
     Math.min(1, albedo[2] * 0.85 + 0.15),
   ]);
+  const hasProcTex = Boolean(procFallback);
+  const rawCutoff = m.alphaCutoff ?? m.alphaCutout ?? (m.alphaMode === 'MASK' ? 0.5 : 0);
+  const alphaCutoff = (m.alphaMode && m.alphaMode !== 'MASK') ? 0 : clamp01(rawCutoff);
+
   return {
     albedo,
-    roughness: clamp01(m.roughness ?? (layer === 'glass' ? 0.06 : layer === 'water' ? 0.08 : 0.45)),
-    metallic: clamp01(m.metallic ?? m.metalness ?? 0.0),
+    roughness: clamp01(m.roughness ?? (procFallback ? procFallback.roughness : (layer === 'glass' ? 0.06 : layer === 'water' ? 0.08 : 0.45))),
+    metallic: clamp01(m.metallic ?? m.metalness ?? (procFallback ? procFallback.metallic : 0.0)),
     emissive: [emissive[0] * emissiveIntensity, emissive[1] * emissiveIntensity, emissive[2] * emissiveIntensity],
     aoStrength: m.aoStrength ?? m.ao ?? 1.0,
-    curvatureWear: m.curvatureWear ?? m.edgeWearStrength ?? m.edgeWear ?? 0.35,
+    curvatureWear: m.curvatureWear ?? m.edgeWearStrength ?? m.edgeWear ?? (hasProcTex ? 0.3 : 0),
     edgeColor: parseColor(m.edgeColor ?? m.edgeWearColor ?? m.wearColor, [
       Math.min(1, albedo[0] * 0.55 + 0.45),
       Math.min(1, albedo[1] * 0.55 + 0.45),
       Math.min(1, albedo[2] * 0.55 + 0.45),
     ]),
-    cavityDarkening: m.cavityDarkening ?? m.cavityDarken ?? m.cavityStrength ?? 0.65,
+    cavityDarkening: m.cavityDarkening ?? m.cavityDarken ?? m.cavityStrength ?? m.cavityAO ?? (hasProcTex ? 0.6 : 0),
     anisotropy: clamp01(Math.abs(m.anisotropy ?? 0.0)),
-    anisotropyRotation: m.anisotropyRotation ?? m.anisoAngleRad ?? 0.0,
+    anisotropyRotation: m.anisotropyRotation ?? m.anisoAngle ?? m.anisoAngleRad ?? 0.0,
     clearcoat: clamp01(m.clearcoat ?? (layer === 'glass' ? 0.6 : 0.0)),
     clearcoatRoughness: clamp01(m.clearcoatRoughness ?? m.clearcoatRough ?? 0.08),
     ior: m.ior ?? (layer === 'water' ? 1.333 : 1.5),
@@ -258,9 +331,12 @@ export function normalizeMaterial(matInput = {}, layerHint = 'opaque') {
     thickness: m.thickness ?? 0.5,
     attenuationColor,
     subsurface: clamp01(m.subsurface ?? m.sssWrap ?? m.sss ?? 0.0),
-    alphaCutoff: m.alphaCutoff ?? 0.5,
+    alphaCutoff,
     doubleSided: Boolean(m.doubleSided ?? (layer === 'cutout' || layer === 'water' || layer === 'glass')),
     layer,
+    baseColorTexture: m.baseColorTexture ?? m.albedoTexture ?? null,
+    fieldCpu: typeof m.fieldGraph?.cpu === 'function' ? m.fieldGraph.cpu : null,
+    uniforms: m.uniforms ? { ...m.uniforms } : null,
   };
 }
 
@@ -317,6 +393,70 @@ export function resolveMaterialForObject(obj, sceneMaterials) {
   return normalizeMaterial({}, obj.layer ?? 'opaque');
 }
 
+const _swTexCache = new WeakMap();
+
+function resolveSoftwareTexture(ref, scene) {
+  if (ref == null) return null;
+  if (typeof ref === 'number') {
+    const s = scene?.textures?.[ref] ?? scene?.images?.[ref];
+    return s ? resolveSoftwareTexture(s, scene) : null;
+  }
+  if (typeof ref !== 'object') return null;
+  if (ref.rgba && ref.width > 0 && ref.height > 0) {
+    const u8 = ArrayBuffer.isView(ref.rgba)
+      ? new Uint8Array(ref.rgba.buffer, ref.rgba.byteOffset, Math.min(ref.rgba.byteLength, (ref.width | 0) * (ref.height | 0) * 4))
+      : new Uint8Array(ref.rgba);
+    return { rgba: u8, width: ref.width | 0, height: ref.height | 0, srgb: ref.srgb !== false };
+  }
+  if (ref.data && ref.width > 0 && ref.height > 0) {
+    const u8 = ArrayBuffer.isView(ref.data)
+      ? new Uint8Array(ref.data.buffer, ref.data.byteOffset, Math.min(ref.data.byteLength, (ref.width | 0) * (ref.height | 0) * 4))
+      : new Uint8Array(ref.data);
+    return { rgba: u8, width: ref.width | 0, height: ref.height | 0, srgb: ref.srgb !== false };
+  }
+  if (typeof ref.index === 'number') {
+    const s = scene?.textures?.[ref.index] ?? scene?.images?.[ref.index];
+    return s && s !== ref ? resolveSoftwareTexture(s, scene) : null;
+  }
+  if (typeof ref.imageIndex === 'number') {
+    const s = scene?.images?.[ref.imageIndex];
+    return s && s !== ref ? resolveSoftwareTexture(s, scene) : null;
+  }
+  const drawable = ref.image ?? ref.bitmap ?? ref;
+  const isCanvas = (typeof HTMLCanvasElement !== 'undefined' && drawable instanceof HTMLCanvasElement)
+    || (typeof OffscreenCanvas !== 'undefined' && drawable instanceof OffscreenCanvas);
+  const isImg = (typeof ImageBitmap !== 'undefined' && drawable instanceof ImageBitmap)
+    || (typeof HTMLImageElement !== 'undefined' && drawable instanceof HTMLImageElement && drawable.complete && drawable.naturalWidth > 0);
+  if (isCanvas || isImg) {
+    if (_swTexCache.has(drawable)) return _swTexCache.get(drawable);
+    const w = (drawable.naturalWidth || drawable.width || 0) | 0;
+    const h = (drawable.naturalHeight || drawable.height || 0) | 0;
+    if (w > 0 && h > 0) {
+      try {
+        let ctx = null;
+        if (typeof OffscreenCanvas !== 'undefined') {
+          const oc = new OffscreenCanvas(w, h);
+          ctx = oc.getContext('2d', { willReadFrequently: true });
+        } else if (typeof document !== 'undefined') {
+          const c = document.createElement('canvas');
+          c.width = w; c.height = h;
+          ctx = c.getContext('2d', { willReadFrequently: true });
+        }
+        if (ctx) {
+          ctx.drawImage(drawable, 0, 0, w, h);
+          const id = ctx.getImageData(0, 0, w, h);
+          const res = { rgba: id.data, width: w, height: h, srgb: ref.srgb !== false };
+          _swTexCache.set(drawable, res);
+          return res;
+        }
+      } catch {
+        // Tainted or unsupported canvas
+      }
+    }
+  }
+  return null;
+}
+
 export function extractSceneRenderList(scene) {
   if (!scene) return { items: [], idMap: new Map(), environment: normalizeEnvironment() };
 
@@ -333,7 +473,7 @@ export function extractSceneRenderList(scene) {
   } else {
     rawObjects = scene.objects ?? scene.nodes ?? [];
     sceneMaterials = scene.materials ?? null;
-    rawScatters = scene.scatters ?? scene.foliage ?? [];
+    rawScatters = scene.scatterLayers ?? scene.scatter ?? scene.scatters ?? scene.foliage ?? [];
     envRaw = scene.environment ?? scene.env ?? {};
   }
 
@@ -346,6 +486,7 @@ export function extractSceneRenderList(scene) {
     const id = String(obj.id ?? obj.name ?? `obj_${i}`);
     const pickId = (obj.pickId >>> 0) || stablePickId(id);
     const mat = resolveMaterialForObject(obj, sceneMaterials);
+    const tex = resolveSoftwareTexture(mat.baseColorTexture, scene);
     const layer = obj.layer ?? mat.layer ?? (mat.transmission > 0.05 ? 'glass' : 'opaque');
     const matrix = obj.matrix
       ? new Float32Array(obj.matrix)
@@ -361,6 +502,7 @@ export function extractSceneRenderList(scene) {
       mesh: obj.mesh,
       matrix,
       material: mat,
+      tex,
       layer,
       castShadow: obj.castShadow !== false,
       objectIndex: i,
@@ -377,17 +519,22 @@ export function extractSceneRenderList(scene) {
     if (!archetypes.length) continue;
 
     let records = sc.records;
-    if (!records && (sc.buffer || sc.compactBuffer)) {
-      records = unpackCompactScatter(sc.buffer ?? sc.compactBuffer);
+    const rawCompact = !Array.isArray(records) ? (records ?? sc.compact32 ?? sc.buffer ?? sc.compactBuffer) : null;
+    if (rawCompact && (rawCompact instanceof ArrayBuffer || ArrayBuffer.isView(rawCompact))) {
+      const ab = rawCompact instanceof ArrayBuffer
+        ? rawCompact
+        : rawCompact.buffer.slice(rawCompact.byteOffset, rawCompact.byteOffset + rawCompact.byteLength);
+      records = unpackCompactScatter(ab);
     }
     const baseMat = resolveMaterialForObject(sc, sceneMaterials);
+    const baseTex = resolveSoftwareTexture(baseMat.baseColorTexture, scene);
     const layer = sc.layer ?? baseMat.layer ?? 'cutout';
 
     if (!idMap.has(pickId)) {
       idMap.set(pickId, { id, name: sc.name ?? id, layer, objectIndex: -1 - s, isScatter: true });
     }
 
-    if (records && records.length) {
+    if (Array.isArray(records) && records.length) {
       for (let r = 0; r < records.length; r++) {
         const rec = records[r];
         const mesh = archetypes[rec.archetypeId ?? 0] ?? archetypes[0];
@@ -397,12 +544,14 @@ export function extractSceneRenderList(scene) {
         const recMat = (Array.isArray(sc.materials) && sc.materials[rec.materialId])
           ? normalizeMaterial(sc.materials[rec.materialId], layer)
           : baseMat;
+        const recTex = recMat === baseMat ? baseTex : resolveSoftwareTexture(recMat.baseColorTexture, scene);
         items.push({
           id,
           pickId,
           mesh,
           matrix,
           material: recMat,
+          tex: recTex,
           layer,
           castShadow: sc.castShadow !== false,
           seed: rec.seed ?? r,
@@ -420,6 +569,7 @@ export function extractSceneRenderList(scene) {
           mesh,
           matrix,
           material: baseMat,
+          tex: baseTex,
           layer,
           castShadow: sc.castShadow !== false,
         });
@@ -479,23 +629,27 @@ function computeNormalMatrix3(m) {
   ];
 }
 
-// AgX-inspired soft filmic tone mapping (matches WebGL2 & cinema look)
+// Exact AgX tone mapping matching WebGPU (COMPOSITE_AGX_WGSL), WebGL 2, and Three.js r187 (GPU-32).
+// Output is sRGB-encoded [0, 1] directly.
 function toneMapAgX(r, g, b) {
-  // Slight AgX inset matrix to desaturate extreme highlights gracefully
-  const ir = 0.842479 * r + 0.078434 * g + 0.079224 * b;
-  const ig = 0.042328 * r + 0.878469 * g + 0.079166 * b;
-  const ib = 0.042376 * r + 0.078434 * g + 0.879143 * b;
+  const cr0 = r > 0 ? r : 0;
+  const cg0 = g > 0 ? g : 0;
+  const cb0 = b > 0 ? b : 0;
+  const ir = Math.max(1e-6, 0.84248 * cr0 + 0.07843 * cg0 + 0.07922 * cb0);
+  const ig = Math.max(1e-6, 0.04233 * cr0 + 0.87847 * cg0 + 0.07917 * cb0);
+  const ib = Math.max(1e-6, 0.04238 * cr0 + 0.07843 * cg0 + 0.87914 * cb0);
 
   const curve = (x) => {
-    const v = Math.max(0, x);
-    return (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+    const v = clamp01((Math.log2(x) + 12.47393) / 16.5);
+    const v2 = v * v;
+    const v4 = v2 * v2;
+    return 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
   };
   const cr = curve(ir), cg = curve(ig), cb = curve(ib);
 
-  // Subtle outset restoration
-  const or = clamp01(1.196879 * cr - 0.098021 * cg - 0.099030 * cb);
-  const og = clamp01(-0.052897 * cr + 1.151903 * cg - 0.098961 * cb);
-  const ob = clamp01(-0.052972 * cr - 0.098043 * cg + 1.151074 * cb);
+  const or = clamp01(1.19688 * cr - 0.09802 * cg - 0.09903 * cb);
+  const og = clamp01(-0.0529 * cr + 1.1519 * cg - 0.09896 * cb);
+  const ob = clamp01(-0.05297 * cr - 0.09804 * cg + 1.15107 * cb);
   return [or, og, ob];
 }
 
@@ -642,7 +796,7 @@ export function renderSoftware(scene, camera = null, opts = {}) {
   const time = opts.time ?? 0;
 
   const { items, idMap, environment: sceneEnv } = extractSceneRenderList(scene);
-  const env = opts.environment ? normalizeEnvironment({ ...sceneEnv, ...opts.environment }) : sceneEnv;
+  const env = opts.environment ? normalizeEnvironment(opts.environment, sceneEnv) : sceneEnv;
   const cam = resolveCameraState(scene, camera, aspect);
 
   const rgba = new Uint8ClampedArray(pixelCount * 4);
@@ -727,12 +881,18 @@ export function renderSoftware(scene, camera = null, opts = {}) {
   const fillX = -sunX / fillLen, fillY = 0.35 / fillLen, fillZ = -sunZ / fillLen;
 
   const stats = {
+    width,
+    height,
+    aov,
     trianglesSubmitted: 0,
     trianglesCulled: 0,
     trianglesRasterized: 0,
     pixelsShaded: 0,
     renderTimeMs: 0,
   };
+
+  const windDirX = env.windDir[0] ?? 1;
+  const windDirZ = env.windDir.length >= 3 ? (env.windDir[2] ?? 0) : (env.windDir[1] ?? 0);
 
   const rasterizeItem = (item, isTransparentPass) => {
     const mesh = item.mesh;
@@ -744,12 +904,22 @@ export function renderSoftware(scene, camera = null, opts = {}) {
     if (!pos || !indices || indices.length < 3) return;
 
     const m = item.matrix;
+    const detM = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+    const negDet = detM < 0;
     const mvp = mat4.multiply(vp, m);
     const nMat = computeNormalMatrix3(m);
     const mat = item.material;
+    const tex = item.tex ?? null;
+    const texData = tex?.rgba ?? null;
+    const texW = tex?.width ?? 0;
+    const texH = tex?.height ?? 0;
+    const texSrgb = tex?.srgb !== false;
+    const alphaCutoff = mat.alphaCutoff ?? 0;
+    const fieldCpu = mat.fieldCpu ?? null;
+    const fieldUniforms = mat.uniforms ?? null;
     const isWater = item.layer === 'water';
     const isGlass = isTransparentPass && (item.layer === 'glass' || mat.transmission > 0.05);
-    const doubleSided = opts.backfaceCull === false || mat.doubleSided || isTransparentPass || isWater;
+    const doubleSided = opts.backfaceCull === false || mat.doubleSided || isTransparentPass || isWater || alphaCutoff > 0.001;
     const pickId = item.pickId;
     const pickRGB = aov === 'pickId' ? pickIdToRGB(pickId) : null;
 
@@ -789,8 +959,8 @@ export function renderSoftware(scene, camera = null, opts = {}) {
       let cx, cy, cz, cw;
       if (wind > 1e-4 && windS > 1e-4 && time !== 0) {
         const sway = Math.sin(windPhaseBase + wx * 0.8 + wz * 0.6) * wind * windS * 0.25;
-        wx += env.windDir[0] * sway;
-        wz += env.windDir[2] * sway;
+        wx += windDirX * sway;
+        wz += windDirZ * sway;
         cx = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12];
         cy = vp[1] * wx + vp[5] * wy + vp[9] * wz + vp[13];
         cz = vp[2] * wx + vp[6] * wy + vp[10] * wz + vp[14];
@@ -857,24 +1027,27 @@ export function renderSoftware(scene, camera = null, opts = {}) {
         let x2 = (p2.cx * iw2 * 0.5 + 0.5) * width;
         let y2 = (0.5 - p2.cy * iw2 * 0.5) * height;
 
-        // Signed 2x area in Y-down screen space: front-facing CCW has area < 0
+        // Signed 2x area in Y-down screen space: front-facing CCW has area < 0 (inverted when det(M) < 0, GPU-6)
         let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
         if (Math.abs(area) < 1e-5) {
           stats.trianglesCulled++;
           continue;
         }
         let flipped = false;
-        if (area > 0) {
+        const backFacing = negDet ? (area < 0) : (area > 0);
+        if (backFacing) {
           if (!doubleSided) {
             stats.trianglesCulled++;
             continue;
           }
+          flipped = true;
+        }
+        if (area > 0) {
           // Swap p1 and p2 so edge equations always have area < 0
           const tp = p1; p1 = p2; p2 = tp;
           const tx = x1; x1 = x2; x2 = tx;
           const ty = y1; y1 = y2; y2 = ty;
           area = -area;
-          flipped = true;
         }
 
         const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
@@ -921,11 +1094,35 @@ export function renderSoftware(scene, camera = null, opts = {}) {
               const zLin = 1 / Math.max(1e-6, iw);
 
               if (zLin >= near && zLin < depth[pixIdx]) {
-                stats.pixelsShaded++;
                 const pb0 = b0 * _iw0 * zLin;
                 const pb1 = b1 * _iw1 * zLin;
                 const pb2 = b2 * _iw2 * zLin;
 
+                let texR = 1, texG = 1, texB = 1, texA = 1;
+                const pu = pb0 * p0.u + pb1 * p1.u + pb2 * p2.u;
+                const pv = pb0 * p0.v + pb1 * p1.v + pb2 * p2.v;
+                if (texData) {
+                  const fu = pu - Math.floor(pu);
+                  const fv = pv - Math.floor(pv);
+                  const tx = Math.min(texW - 1, Math.max(0, (fu * texW) | 0));
+                  const ty = Math.min(texH - 1, Math.max(0, (fv * texH) | 0));
+                  const tOff = (ty * texW + tx) * 4;
+                  if (texSrgb) {
+                    texR = SRGB_LUT[texData[tOff]];
+                    texG = SRGB_LUT[texData[tOff + 1]];
+                    texB = SRGB_LUT[texData[tOff + 2]];
+                  } else {
+                    texR = texData[tOff] * (1 / 255);
+                    texG = texData[tOff + 1] * (1 / 255);
+                    texB = texData[tOff + 2] * (1 / 255);
+                  }
+                  texA = texData[tOff + 3] * (1 / 255);
+                  if (alphaCutoff > 0.001 && texA * mat.opacity < alphaCutoff) continue;
+                } else if (alphaCutoff > 0.001 && mat.opacity < alphaCutoff) {
+                  continue;
+                }
+
+                stats.pixelsShaded++;
                 let nx = (pb0 * p0.nx + pb1 * p1.nx + pb2 * p2.nx) * normalSign;
                 let ny = (pb0 * p0.ny + pb1 * p1.ny + pb2 * p2.ny) * normalSign;
                 let nz = (pb0 * p0.nz + pb1 * p1.nz + pb2 * p2.nz) * normalSign;
@@ -948,6 +1145,32 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                 const curv = pb0 * p0.curv + pb1 * p1.curv + pb2 * p2.curv;
                 const cav = clamp01(pb0 * p0.cav + pb1 * p1.cav + pb2 * p2.cav);
                 const thick = Math.max(0.05, pb0 * p0.thick + pb1 * p1.thick + pb2 * p2.thick);
+
+                // Live programmable field material evaluation (FIELD-3 / setUniform parity)
+                let matAlbR = mat.albedo[0] * texR;
+                let matAlbG = mat.albedo[1] * texG;
+                let matAlbB = mat.albedo[2] * texB;
+                let matRough = mat.roughness;
+                let matMetal = mat.metallic;
+                let matEmR = mat.emissive[0], matEmG = mat.emissive[1], matEmB = mat.emissive[2];
+                let matCoat = mat.clearcoat;
+                if (fieldCpu) {
+                  let vx0 = eyeX - wx, vy0 = eyeY - wy, vz0 = eyeZ - wz;
+                  const vl0 = Math.hypot(vx0, vy0, vz0) || 1;
+                  const fo = fieldCpu({
+                    pos: [wx, wy, wz], normal: [nx, ny, nz], uv: [pu, pv], time,
+                    curvature: curv, cavity: cav, thickness: thick,
+                    viewDir: [vx0 / vl0, vy0 / vl0, vz0 / vl0], cameraPos: [eyeX, eyeY, eyeZ],
+                    uniforms: fieldUniforms,
+                  });
+                  if (fo) {
+                    if (fo.color) { matAlbR = Math.max(0, fo.color[0]); matAlbG = Math.max(0, fo.color[1]); matAlbB = Math.max(0, fo.color[2]); }
+                    if (typeof fo.roughness === 'number') matRough = clamp(fo.roughness, 0.04, 1.0);
+                    if (typeof fo.metallic === 'number') matMetal = clamp01(fo.metallic);
+                    if (fo.emissive) { matEmR = Math.max(0, fo.emissive[0]); matEmG = Math.max(0, fo.emissive[1]); matEmB = Math.max(0, fo.emissive[2]); }
+                    if (typeof fo.clearcoat === 'number') matCoat = Math.max(matCoat, clamp01(fo.clearcoat));
+                  }
+                }
 
                 // Write depth, pickId, normal (glass updates pickId & normal on nearest hit so AI sees it!)
                 if (!isTransparentPass) {
@@ -976,15 +1199,15 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                   const envRefl = evalSkyRadiance(rx, ry, rz, env);
 
                   // Curvature edge-wear + cavity AO
-                  const edgeFactor = clamp01(curv * 1.4) * mat.curvatureWear;
+                  const edgeFactor = fieldCpu ? 0 : clamp01(curv * 1.4) * mat.curvatureWear;
                   const cavityAO = 1 - (1 - cav) * mat.cavityDarkening * mat.aoStrength;
 
-                  const baseR = mat.albedo[0] + (mat.edgeColor[0] - mat.albedo[0]) * edgeFactor;
-                  const baseG = mat.albedo[1] + (mat.edgeColor[1] - mat.albedo[1]) * edgeFactor;
-                  const baseB = mat.albedo[2] + (mat.edgeColor[2] - mat.albedo[2]) * edgeFactor;
+                  const baseR = matAlbR + (mat.edgeColor[0] - matAlbR) * edgeFactor;
+                  const baseG = matAlbG + (mat.edgeColor[1] - matAlbG) * edgeFactor;
+                  const baseB = matAlbB + (mat.edgeColor[2] - matAlbB) * edgeFactor;
 
-                  const rough = clamp(mat.roughness - edgeFactor * 0.12, 0.04, 1.0);
-                  const metal = mat.metallic;
+                  const rough = clamp(matRough - edgeFactor * 0.12, 0.04, 1.0);
+                  const metal = matMetal;
 
                   // Half vector H = normalize(L + V)
                   let hx = sunX + vx, hy = sunY + vy, hz = sunZ + vz;
@@ -1014,12 +1237,12 @@ export function renderSoftware(scene, camera = null, opts = {}) {
 
                   // Clearcoat specular lobe
                   let coatR = 0, coatG = 0, coatB = 0;
-                  if (mat.clearcoat > 0.01) {
+                  if (matCoat > 0.01) {
                     const ca2 = Math.pow(Math.max(0.04, mat.clearcoatRoughness) ** 2, 2);
                     const cDen = nDotH * nDotH * (ca2 - 1) + 1;
                     const cD = ca2 / (Math.PI * cDen * cDen + 1e-6);
                     const cF = 0.04 + 0.96 * fresH;
-                    const cVal = mat.clearcoat * cD * cF * 0.25 * nDotL;
+                    const cVal = matCoat * cD * cF * 0.25 * nDotL;
                     coatR = cVal * sunR; coatG = cVal * sunG; coatB = cVal * sunB;
                   }
 
@@ -1048,7 +1271,6 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                     const ambB = (env.groundColor[2] + (env.skyHorizon[2] - env.groundColor[2]) * hemiT) * env.ambientIntensity * cavityAO;
 
                     const kd = (1 - metal) / Math.PI;
-                    const diffTerm = nDotL + nDotFill * 0.18;
                     const envSpecFactor = (1 - rough * 0.78) * cavityAO;
                     const envFR = (f0R + (Math.max(1 - rough, f0R) - f0R) * fresV) * envSpecFactor;
                     const envFG = (f0G + (Math.max(1 - rough, f0G) - f0G) * fresV) * envSpecFactor;
@@ -1063,11 +1285,11 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                       : 0;
 
                     outR = baseR * (kd * (nDotL * sunR + nDotFill * env.skyHorizon[0] * 0.45) + ambR * (1 - metal) + sss * sunR)
-                         + specR + coatR + envRefl[0] * envFR + mat.emissive[0] + edgeSheen * mat.edgeColor[0];
+                         + specR + coatR + envRefl[0] * envFR + matEmR + edgeSheen * mat.edgeColor[0];
                     outG = baseG * (kd * (nDotL * sunG + nDotFill * env.skyHorizon[1] * 0.45) + ambG * (1 - metal) + sss * sunG)
-                         + specG + coatG + envRefl[1] * envFG + mat.emissive[1] + edgeSheen * mat.edgeColor[1];
+                         + specG + coatG + envRefl[1] * envFG + matEmG + edgeSheen * mat.edgeColor[1];
                     outB = baseB * (kd * (nDotL * sunB + nDotFill * env.skyHorizon[2] * 0.45) + ambB * (1 - metal) + sss * sunB)
-                         + specB + coatB + envRefl[2] * envFB + mat.emissive[2] + edgeSheen * mat.edgeColor[2];
+                         + specB + coatB + envRefl[2] * envFB + matEmB + edgeSheen * mat.edgeColor[2];
 
                     if (isWater) {
                       const wf = clamp01(0.02 + 0.98 * fresV);
@@ -1079,7 +1301,7 @@ export function renderSoftware(scene, camera = null, opts = {}) {
 
                     // Alpha blend for non-glass translucent layers (wboit / semi-transparent)
                     if (isTransparentPass && mat.opacity < 0.99) {
-                      const a = mat.opacity;
+                      const a = mat.opacity * texA;
                       outR = hdr[nOff] * (1 - a) + outR * a;
                       outG = hdr[nOff + 1] * (1 - a) + outG * a;
                       outB = hdr[nOff + 2] * (1 - a) + outB * a;
@@ -1101,9 +1323,9 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                   // Diagnostic AOV buffer output
                   const i4 = pixIdx * 4;
                   if (aov === 'albedo') {
-                    rgba[i4] = linearToSRGBByte(mat.albedo[0]);
-                    rgba[i4 + 1] = linearToSRGBByte(mat.albedo[1]);
-                    rgba[i4 + 2] = linearToSRGBByte(mat.albedo[2]);
+                    rgba[i4] = linearToSRGBByte(matAlbR);
+                    rgba[i4 + 1] = linearToSRGBByte(matAlbG);
+                    rgba[i4 + 2] = linearToSRGBByte(matAlbB);
                     rgba[i4 + 3] = 255;
                   } else if (aov === 'normal') {
                     rgba[i4] = Math.round((nx * 0.5 + 0.5) * 255);
@@ -1111,7 +1333,7 @@ export function renderSoftware(scene, camera = null, opts = {}) {
                     rgba[i4 + 2] = Math.round((nz * 0.5 + 0.5) * 255);
                     rgba[i4 + 3] = 255;
                   } else if (aov === 'roughness') {
-                    const rByte = Math.round(mat.roughness * 255);
+                    const rByte = Math.round(matRough * 255);
                     rgba[i4] = rByte; rgba[i4 + 1] = rByte; rgba[i4 + 2] = rByte; rgba[i4 + 3] = 255;
                   } else if (aov === 'curvature') {
                     const cByte = Math.round(clamp01(curv) * 255);
@@ -1147,16 +1369,16 @@ export function renderSoftware(scene, camera = null, opts = {}) {
   for (let i = 0; i < opaqueItems.length; i++) rasterizeItem(opaqueItems[i], false);
   for (let i = 0; i < transItems.length; i++) rasterizeItem(transItems[i], true);
 
-  // Final AgX tone mapping + sRGB encode for beauty AOV
+  // Final AgX tone mapping (outputs sRGB-encoded [0, 1] matching WebGPU & WebGL 2, GPU-32)
   if (aov === 'beauty') {
     const exp = env.exposure;
     for (let i = 0; i < pixelCount; i++) {
       const i3 = i * 3;
       const i4 = i * 4;
       const [tr, tg, tb] = toneMapAgX(hdr[i3] * exp, hdr[i3 + 1] * exp, hdr[i3 + 2] * exp);
-      rgba[i4] = linearToSRGBByte(tr);
-      rgba[i4 + 1] = linearToSRGBByte(tg);
-      rgba[i4 + 2] = linearToSRGBByte(tb);
+      rgba[i4] = Math.round(tr * 255);
+      rgba[i4 + 1] = Math.round(tg * 255);
+      rgba[i4 + 2] = Math.round(tb * 255);
       rgba[i4 + 3] = 255;
     }
   }
@@ -1282,10 +1504,14 @@ export function analyzeCoverage(pickIds, idMap = null, opts = {}) {
       pixels,
       percent,
       coverage,
+      visible: pixels > 0,
       occluded: pixels === 0,
-      tiny: pixels > 0 && percent < 0.5,
+      tiny: pixels > 0 && percent < (opts.tinyThresholdPercent ?? 0.5),
       clipped: clippedEdges.length > 0,
       clippedEdges,
+      bbox: bb
+        ? { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY }
+        : null,
       bounds: bb
         ? {
             minX: bb.minX,

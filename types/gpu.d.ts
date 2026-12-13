@@ -16,42 +16,156 @@ import type {
   SourceTag,
   TransformTRS,
   Vec2,
+  Vec2Input,
   Vec3,
+  Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 
 // Minimal ambient WebGPU stubs so `tsc --noEmit` passes with zero extra dependencies
 // while merging cleanly when `@webgpu/types` is also installed.
 declare global {
-  interface GPUAdapter {}
-  interface GPUQueue {}
+  interface GPUAdapter {
+    readonly limits?: Record<string, number>;
+    requestDevice?(descriptor?: Record<string, unknown>): Promise<GPUDevice>;
+  }
+  interface GPUQueue {
+    submit(commandBuffers: Iterable<unknown>): void;
+    writeBuffer(
+      buffer: GPUBuffer,
+      bufferOffset: number,
+      data: BufferSource | SharedArrayBuffer,
+      dataOffset?: number,
+      size?: number,
+    ): void;
+    writeTexture?(...args: unknown[]): void;
+    onSubmittedWorkDone(): Promise<undefined | void>;
+  }
   interface GPUDevice {
     readonly queue: GPUQueue;
+    readonly limits?: Record<string, number>;
+    readonly lost?: Promise<{ reason?: string; message?: string }>;
+    createBuffer(descriptor: { label?: string; size: number; usage: number; mappedAtCreation?: boolean }): GPUBuffer;
+    createBindGroup(descriptor: {
+      label?: string;
+      layout: GPUBindGroupLayout | null;
+      entries: Iterable<GPUBindGroupEntry>;
+    }): GPUBindGroup;
+    createBindGroupLayout(descriptor: { label?: string; entries: Iterable<GPUBindGroupLayoutEntry> }): GPUBindGroupLayout;
+    createPipelineLayout(descriptor: { label?: string; bindGroupLayouts: Iterable<GPUBindGroupLayout | null> }): GPUPipelineLayout;
+    createShaderModule(descriptor: { label?: string; code: string }): GPUShaderModule;
+    createComputePipeline(descriptor: Record<string, unknown>): GPUComputePipeline;
+    createRenderPipeline(descriptor: Record<string, unknown>): GPURenderPipeline;
+    createTexture(descriptor: Record<string, unknown>): GPUTexture;
+    createSampler(descriptor?: Record<string, unknown>): GPUSampler;
+    createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
+    pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
+    popErrorScope?(): Promise<{ message: string } | null>;
+    destroy?(): void;
   }
-  interface GPUBuffer {}
-  interface GPUTexture {}
+  interface GPUBuffer {
+    readonly size?: number;
+    readonly usage?: number;
+    mapAsync?(mode: number, offset?: number, size?: number): Promise<void>;
+    getMappedRange?(offset?: number, size?: number): ArrayBuffer;
+    unmap?(): void;
+    destroy?(): void;
+  }
+  interface GPUTexture {
+    createView?(descriptor?: Record<string, unknown>): GPUTextureView;
+    destroy?(): void;
+  }
   interface GPUTextureView {}
   interface GPUSampler {}
   interface GPUBindGroup {}
+  interface GPUBindGroupEntry {
+    binding: number;
+    resource: GPUSampler | GPUTextureView | { buffer: GPUBuffer | null; offset?: number; size?: number } | unknown;
+  }
   interface GPUBindGroupLayout {}
-  interface GPUBindGroupLayoutEntry {}
+  interface GPUBindGroupLayoutEntry {
+    binding: number;
+    visibility: number;
+    buffer?: { type?: 'uniform' | 'storage' | 'read-only-storage'; hasDynamicOffset?: boolean; minBindingSize?: number };
+    sampler?: { type?: 'filtering' | 'non-filtering' | 'comparison' };
+    texture?: { sampleType?: string; viewDimension?: string; multisampled?: boolean };
+    storageTexture?: { access?: string; format: string; viewDimension?: string };
+    externalTexture?: Record<string, unknown>;
+  }
   interface GPUPipelineLayout {}
-  interface GPUShaderModule {}
-  interface GPURenderPipeline {}
-  interface GPUComputePipeline {}
-  interface GPURenderPassEncoder {}
-  interface GPUComputePassEncoder {}
-  interface GPUCommandEncoder {}
+  interface GPUShaderModule {
+    getCompilationInfo?(): Promise<{ messages: ReadonlyArray<{ type: string; message: string; lineNum?: number; linePos?: number }> }>;
+  }
+  interface GPURenderPipeline {
+    getBindGroupLayout?(index: number): GPUBindGroupLayout;
+  }
+  interface GPUComputePipeline {
+    getBindGroupLayout?(index: number): GPUBindGroupLayout;
+  }
+  interface GPURenderPassEncoder {
+    setPipeline(pipeline: GPURenderPipeline): void;
+    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
+    setVertexBuffer(slot: number, buffer: GPUBuffer | null, offset?: number, size?: number): void;
+    setIndexBuffer(buffer: GPUBuffer, indexFormat: 'uint16' | 'uint32', offset?: number, size?: number): void;
+    draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
+    drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
+    drawIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
+    drawIndexedIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
+    end(): void;
+  }
+  interface GPUComputePassEncoder {
+    setPipeline(pipeline: GPUComputePipeline): void;
+    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
+    dispatchWorkgroups(workgroupCountX: number, workgroupCountY?: number, workgroupCountZ?: number): void;
+    dispatchWorkgroupsIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
+    end(): void;
+  }
+  interface GPUCommandEncoder {
+    beginRenderPass(descriptor: Record<string, unknown>): GPURenderPassEncoder;
+    beginComputePass(descriptor?: Record<string, unknown>): GPUComputePassEncoder;
+    copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer, destinationOffset: number, size: number): void;
+    finish(descriptor?: { label?: string }): unknown;
+  }
   interface GPUCanvasContext {}
   interface GPUVertexBufferLayout {}
   interface GPUBlendState {}
   interface GPUMultisampleState {}
+
+  var GPUBufferUsage: {
+    readonly MAP_READ: number;
+    readonly MAP_WRITE: number;
+    readonly COPY_SRC: number;
+    readonly COPY_DST: number;
+    readonly INDEX: number;
+    readonly VERTEX: number;
+    readonly UNIFORM: number;
+    readonly STORAGE: number;
+    readonly INDIRECT: number;
+    readonly QUERY_RESOLVE: number;
+  };
+  var GPUShaderStage: {
+    readonly VERTEX: number;
+    readonly FRAGMENT: number;
+    readonly COMPUTE: number;
+  };
+  var GPUMapMode: {
+    readonly READ: number;
+    readonly WRITE: number;
+  };
+  var GPUTextureUsage: {
+    readonly COPY_SRC: number;
+    readonly COPY_DST: number;
+    readonly TEXTURE_BINDING: number;
+    readonly STORAGE_BINDING: number;
+    readonly RENDER_ATTACHMENT: number;
+  };
 }
 
 export declare const FRAME_UNIFORM_BYTES: 1280;
 export declare const MATERIAL_GPU_BYTES: 160;
 export declare const CULL_UNIFORM_BYTES: 144;
 export declare const BLOOM_UNIFORM_BYTES: 32;
+export declare const SKIN_META_BYTES: number;
 export declare const MAX_CLUSTER_LIGHTS: 256;
 export declare const CLUSTER_COUNT: 2304;
 export declare const CLUSTER_MAX_LIGHTS: 64;
@@ -69,7 +183,16 @@ export type AOVModeName =
   | 'depth'
   | 'pickId';
 
-export type EnvironmentPresetName = 'coastal' | 'dusk' | 'dawn' | 'night' | 'alpine' | 'studio';
+export type EnvironmentPresetName =
+  | 'coastal'
+  | 'outdoor'
+  | 'dusk'
+  | 'sunset'
+  | 'dawn'
+  | 'night'
+  | 'alpine'
+  | 'overcast'
+  | 'studio';
 
 export type MaterialTextureLayerName =
   | 'plaster' | 'matte' | 'neutral'
@@ -92,27 +215,32 @@ export declare const MATERIAL_TEXTURE_LAYERS: Readonly<Record<Exclude<MaterialTe
 export declare const OCEAN_WAVES: ReadonlyArray<readonly [number, number, number, number, number, number]>;
 
 export interface StudioSoftbox {
-  dir: Vec3;
+  dir: Vec3Input;
   color: ColorInput;
   intensity: number;
   width: number;
 }
 
 export interface EnvironmentPreset {
+  preset?: EnvironmentPresetName;
   mode: number;
   sunElevation: number;
   sunAzimuth: number;
+  sunDirection?: Vec3;
+  sunDir?: Vec3;
   sunColor: Vec3;
   sunIntensity: number;
   ambientIntensity: number;
   skyZenith: Vec3;
   skyHorizon: Vec3;
   groundColor: Vec3;
+  fogColor?: Vec3;
   cloudCoverage: number;
   fogDensity: number;
   fogHeightFalloff: number;
   waterLevel: number;
   windSpeed: number;
+  windStrength?: number;
   windDir: Vec2;
   exposure: number;
   bloomStrength: number;
@@ -120,6 +248,7 @@ export interface EnvironmentPreset {
   vignette: number;
   shadowStrength: number;
   softboxes: StudioSoftbox[];
+  cyclorama?: boolean;
 }
 
 export declare const ENVIRONMENT_PRESETS: Readonly<Record<EnvironmentPresetName, EnvironmentPreset>>;
@@ -128,27 +257,41 @@ export interface EnvironmentConfig {
   preset?: EnvironmentPresetName;
   mode?: EnvironmentPresetName | number;
   modeName?: EnvironmentPresetName;
-  sunDir?: Vec3;
+  sunDir?: Vec3Input;
+  sunDirection?: Vec3Input;
   sunElevation?: number;
   sunAzimuth?: number;
   sunColor?: ColorInput;
   sunIntensity?: number;
+  sunPower?: number;
   ambientIntensity?: number;
   skyZenith?: ColorInput;
+  zenithColor?: ColorInput;
   skyHorizon?: ColorInput;
+  horizonColor?: ColorInput;
   groundColor?: ColorInput;
+  fogColor?: ColorInput;
   cloudCoverage?: number;
   fogDensity?: number;
   fogHeightFalloff?: number;
   waterLevel?: number;
   windSpeed?: number;
-  windDir?: Vec2;
+  windStrength?: number;
+  wind?: number;
+  windDir?: Vec2Input | Vec3Input;
+  windDirection?: Vec2Input | Vec3Input;
   exposure?: number;
   bloomStrength?: number;
+  bloomIntensity?: number;
   bloomThreshold?: number;
   vignette?: number;
   shadowStrength?: number;
+  shadowRange?: number;
+  ssaoStrength?: number;
+  ssgiStrength?: number;
+  ssaoRadius?: number;
   ssrStrength?: number;
+  cyclorama?: boolean;
   hdri?: HdriSource | null;
   hdriIntensity?: number;
   hdriRotation?: number;
@@ -204,24 +347,53 @@ export interface CustomShadowPassHandle {
   resources: CustomPassResources;
 }
 
-/** Dynamic point or spot light supported by the clustered / forward+ lighting pipeline (up to 64 lights). */
+export interface CustomPickPassDesc {
+  id: string;
+  wgsl?: string;
+  pipeline?: GPURenderPipeline | null;
+  vertexEntry?: string;
+  fragmentEntry?: string;
+  vertexBuffers?: GPUVertexBufferLayout[];
+  bindGroupLayoutEntries?: GPUBindGroupLayoutEntry[];
+  includeFrameBindGroup?: boolean;
+  includeMainSceneBindGroup?: boolean;
+  topology?: 'point-list' | 'line-list' | 'line-strip' | 'triangle-list' | 'triangle-strip';
+  cullMode?: 'none' | 'front' | 'back';
+  frontFace?: 'ccw' | 'cw';
+  createResources?: (ctx: CustomPassContext) => CustomPassResources;
+  draw?: (pass: GPURenderPassEncoder, ctx: CustomRenderPassDrawContext) => void;
+}
+
+export interface CustomPickPassHandle {
+  id: string;
+  kind: 'pick';
+  pipeline: GPURenderPipeline | null;
+  bindGroupLayout: GPUBindGroupLayout | null;
+  draw: CustomPickPassDesc['draw'] | null;
+  resources: CustomPassResources;
+}
+
+/** Dynamic point, spot, or directional light supported by the Forward+ clustered lighting pipeline (up to 256 lights). */
 export interface LightDesc {
-  type?: 'point' | 'spot';
-  pos: Vec3;
+  type?: 'point' | 'spot' | 'directional' | (string & {});
+  pos?: Vec3Input;
+  position?: Vec3Input;
   color?: ColorInput;
   intensity?: number;
   power?: number;
   range?: number;
   radius?: number;
-  /** Spot light world direction (required when `type === 'spot'`). */
-  dir?: Vec3;
-  direction?: Vec3;
+  /** Spot or directional light world direction. */
+  dir?: Vec3Input;
+  direction?: Vec3Input;
   /** Inner cone half-angle in radians (spot light). */
   innerCone?: number;
   /** Outer cone half-angle in radians (spot light). */
   outerCone?: number;
   innerAngle?: number;
   outerAngle?: number;
+  angle?: number;
+  spot?: { innerConeAngle?: number; outerConeAngle?: number };
   enabled?: boolean;
 }
 
@@ -231,7 +403,7 @@ export interface PointLightDesc extends LightDesc {
 
 export interface SpotLightDesc extends LightDesc {
   type: 'spot';
-  dir: Vec3;
+  dir: Vec3Input;
 }
 
 /** External image/texture data accepted on PBR material texture slots. */
@@ -262,28 +434,41 @@ export interface PbrMaterialDesc {
   kind?: 'MaterialDesc' | 'water' | 'glass' | string;
   layer?: RenderLayer | MaterialTextureLayerName | number;
   baseColor?: ColorInput;
+  baseColorFactor?: ColorInput;
   color?: ColorInput;
   albedo?: ColorInput;
   roughness?: number;
+  roughnessFactor?: number;
   metallic?: number;
+  metallicFactor?: number;
   metalness?: number;
   clearcoat?: number;
   clearcoatRoughness?: number;
+  clearcoatRough?: number;
   ior?: number;
   emissive?: ColorInput;
+  emissiveFactor?: ColorInput;
   emissiveIntensity?: number;
   emissiveStrength?: number;
-  texture?: MaterialTextureLayerName | number;
-  textureLayer?: MaterialTextureLayerName | number;
-  pbrLayer?: MaterialTextureLayerName | number;
+  texture?: MaterialTextureLayerName | (string & {}) | number;
+  textureLayer?: MaterialTextureLayerName | (string & {}) | number;
+  pbrLayer?: MaterialTextureLayerName | (string & {}) | number;
   /** Optional external PBR texture slots decoded and uploaded asynchronously (`whenTexturesReady()`). */
   baseColorTexture?: ExternalTextureSource | null;
+  albedoTexture?: ExternalTextureSource | null;
   normalTexture?: ExternalTextureSource | null;
   metallicRoughnessTexture?: ExternalTextureSource | null;
+  ormTexture?: ExternalTextureSource | null;
   occlusionTexture?: ExternalTextureSource | null;
   emissiveTexture?: ExternalTextureSource | null;
+  transmissionTexture?: ExternalTextureSource | null;
   uvScale?: number;
   tiling?: number;
+  uvOffset?: Vec2Input;
+  uvRotation?: number;
+  uvTransform?: { offset?: Vec2Input; scale?: Vec2Input; rotation?: number };
+  wrapS?: number;
+  wrapT?: number;
   triplanar?: boolean | number;
   triplanarWeight?: number;
   normalStrength?: number;
@@ -292,18 +477,22 @@ export interface PbrMaterialDesc {
   edgeWearStrength?: number;
   curvatureWear?: number;
   edgeWearColor?: ColorInput;
+  edgeColor?: ColorInput;
   wearColor?: ColorInput;
   edgeWearRoughDelta?: number;
   cavityDarken?: number;
+  cavityDarkening?: number;
   cavityStrength?: number;
   cavityAO?: number;
   aoStrength?: number;
+  ao?: number;
   anisotropy?: number;
   anisoMode?: AnisotropyMode;
   anisotropyMode?: AnisotropyMode;
   brushedMode?: AnisotropyMode;
   anisoAngle?: number;
   anisoAngleRad?: number;
+  anisotropyRotation?: number;
   shorelineWetness?: number;
   wetness?: number;
   moss?: number;
@@ -314,11 +503,19 @@ export interface PbrMaterialDesc {
   dispersion?: number;
   absorption?: ColorInput;
   beerLambert?: ColorInput;
+  attenuationColor?: ColorInput;
+  attenuationDistance?: number;
+  absorptionColor?: ColorInput;
+  tint?: ColorInput;
   alphaCutoff?: number;
   alphaCutout?: number;
+  alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
   transparent?: boolean;
+  opacity?: number;
+  alpha?: number;
   depthWrite?: boolean;
   doubleSided?: boolean;
+  unlit?: boolean;
   sss?: number;
   sssWrap?: number;
   subsurface?: number;
@@ -326,6 +523,7 @@ export interface PbrMaterialDesc {
   windAmp?: number;
   windFreq?: number;
   flags?: number;
+  uniforms?: Record<string, number | readonly number[] | boolean>;
   fieldGraph?: MaterialDesc['fieldGraph'];
   sourceTag?: SourceTag;
 }
@@ -370,7 +568,7 @@ export interface CustomPassUpdateContext {
   width?: number;
   height?: number;
   camera?: RenderCameraInput;
-  resources: Record<string, unknown>;
+  resources: CustomPassResources;
   renderer: WebGpuCinemaRenderer;
 }
 
@@ -379,7 +577,7 @@ export interface CustomPassResources {
   buffers?: GPUBuffer[];
   textures?: GPUTexture[];
   destroy?: () => void;
-  [key: string]: unknown;
+  [key: string]: any;
 }
 
 export interface CustomComputePassDesc {
@@ -471,8 +669,19 @@ export interface WebGpuCinemaRendererOptions {
   gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   shadowSize?: number;
   powerPreference?: 'high-performance' | 'low-power';
+  alphaMode?: 'opaque' | 'premultiplied';
+  picking?: boolean;
+  onDeviceLost?: (info: { reason?: string; message?: string }) => void;
+  onDeviceRestored?: () => void;
   environment?: EnvironmentConfig | EnvironmentPresetName;
   extraFieldMaterials?: Array<MaterialDesc | { id?: string; name?: string; wgsl?: string; fieldGraph?: { wgsl: string }; seed?: number; scale?: number; bumpScale?: number }>;
+}
+
+export interface GpuLoadError {
+  materialId: string;
+  slot: string;
+  url: string | null;
+  error: string;
 }
 
 export interface WebGpuCapabilities {
@@ -513,20 +722,26 @@ export interface GpuBenchmarkResult {
 }
 
 export interface GpuPickResult {
+  hit: boolean;
   pickId: number;
-  id: string;
+  id: string | null;
+  objectId: string | null;
+  name: string | null;
+  layer: RenderLayer | null;
   objectIndex: number;
+  isScatter?: boolean;
+  instanceIndex?: number;
   x: number;
   y: number;
 }
 
 export interface RenderCameraInput {
-  eye?: Vec3;
-  pos?: Vec3;
-  position?: Vec3;
-  target?: Vec3;
-  lookAt?: Vec3;
-  up?: Vec3;
+  eye?: Vec3Input;
+  pos?: Vec3Input;
+  position?: Vec3Input;
+  target?: Vec3Input;
+  lookAt?: Vec3Input;
+  up?: Vec3Input;
   fovY?: number;
   fov?: number;
   near?: number;
@@ -598,6 +813,8 @@ export declare class WebGpuCinemaRenderer {
   whenTexturesReady(): Promise<void>;
   /** Wait until asynchronous HDRI PMREM & irradiance baking completes. */
   whenHdriReady(): Promise<HdriEnvironment | null>;
+  /** Return any external texture or resource load errors collected since the last `setScene()`. */
+  getLoadErrors(): GpuLoadError[];
   /** Load a Radiance `.hdr` URL/buffer or float32 equirectangular HDRI for GPU PMREM specular + diffuse IBL. */
   setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
   /** Toggle Temporal Anti-Aliasing (Halton-16 jitter + Catmull-Rom YCoCg variance clipping). */
@@ -607,7 +824,7 @@ export declare class WebGpuCinemaRenderer {
   /** Reset TAA temporal history buffer (e.g., on camera teleport/cut). */
   resetTAA(): void;
   /** Expand 2-cascade shadow map bounds to enclose custom GPU-driven geometry (e.g. meshlets). */
-  expandShadowBounds(center: Vec3, radius: number): void;
+  expandShadowBounds(center: Vec3Input, radius: number): void;
   /** Request resolved single-sample reversed-Z depth every frame (used by Hi-Z occlusion culling). */
   requestDepthResolve(enable?: boolean): void;
   getResolvedDepthView(): GPUTextureView | null;
@@ -621,11 +838,19 @@ export declare class WebGpuCinemaRenderer {
   getFrameBuffer(): GPUBuffer | null;
   /** Return active MSAA sample count (`1` or `4`). */
   getMsaaCount(): number;
-  updateSkinMatrices(skinIndex: number, jointMatricesFloat32: NumericArray): boolean;
-  updateMorphWeights(objectIndex: number, weights: NumericArray): boolean;
-  updateMaterial(materialIndex: number, materialDesc: Partial<PbrMaterialDesc>): void;
-  updateTransform(objectIndex: number, matOrTrs: NumericArray | TransformTRS): void;
-  updateObjectTransform(objectIndex: number, matOrTrs: NumericArray | TransformTRS): void;
+  updateSkinMatrices(idOrIndex: string | number, jointMatricesFloat32: NumericArray): boolean;
+  updateMorphWeights(objIdOrIndex: string | number, weights: NumericArray): boolean;
+  updateMaterial(idOrIndex: string | number, materialDesc: Partial<PbrMaterialDesc>): boolean;
+  setUniform(matIdOrIndex: string | number, nameOrMap: string | Record<string, number | readonly number[] | boolean>, value?: number | readonly number[] | boolean): boolean;
+  updateTransform(idOrIndex: string | number, matOrTrs: NumericArray | TransformTRS): boolean;
+  updateObjectTransform(idOrIndex: string | number, matOrTrs: NumericArray | TransformTRS): boolean;
+  setVisible(idOrIndex: string | number, visible: boolean): boolean;
+  addObject(obj: NonNullable<RenderSceneInput['objects']>[number]): number;
+  removeObject(idOrIndex: string | number): boolean;
+  updateMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  setMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  updateTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
+  setTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
   setEnvironment(envDesc?: EnvironmentConfig | EnvironmentPresetName): void;
   setLights(lights?: readonly LightDesc[]): void;
   /** Replace the dynamic light list or patch a single light by index (up to 256 clustered lights). */
@@ -639,16 +864,19 @@ export declare class WebGpuCinemaRenderer {
   addRenderPass(id: string, opts: Omit<CustomRenderPassDesc, 'id'>): CustomRenderPassHandle;
   addShadowPass(desc: CustomShadowPassDesc): CustomShadowPassHandle;
   addShadowPass(id: string, opts: Omit<CustomShadowPassDesc, 'id'>): CustomShadowPassHandle;
+  addPickPass(desc: CustomPickPassDesc): CustomPickPassHandle;
+  addPickPass(id: string, opts: Omit<CustomPickPassDesc, 'id'>): CustomPickPassHandle;
+  removePickPass(id: string): void;
   removeCustomPass(id: string): void;
   clearCustomPasses(): void;
-  render(camera: RenderCameraInput, timeSec?: number): void;
-  pickAt(x: number, y: number): Promise<GpuPickResult | null>;
+  render(camera: RenderCameraInput, timeSec?: number, renderOpts?: { force?: boolean }): boolean;
+  pickAt(x: number, y: number): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;
   dispose(): void;
 }
 
-export declare function parseColorLinear(input: ColorInput | null | undefined, fallback?: Vec3, allowHdr?: boolean): Vec3;
+export declare function parseColorLinear(input: ColorInput | null | undefined, fallback?: Vec3Input, allowHdr?: boolean): Vec3;
 export declare function packMaterialGpu(desc: PbrMaterialDesc | MaterialDesc | null | undefined, out: Float32Array, o?: number, customLayerMap?: Map<string, number> | null): Float32Array;
 export declare function extractReversedZFrustumPlanes(vp: NumericArray, out: Float32Array): void;
 
@@ -703,7 +931,16 @@ export declare function createExternalMaterialArrays(
   device: GPUDevice,
   baker: ProceduralMaterialArrayBake,
   extSpecs: readonly ExternalMaterialTextureSpec[],
+  opts?: Record<string, unknown>,
 ): ExternalMaterialArrays;
+
+export declare function extractFieldUniforms(
+  fg: unknown,
+): Array<{ name: string; type: string; defaultValue: number | number[] | boolean }>;
+
+export declare function sniffImageDimensions(
+  bytes: ArrayBuffer | ArrayBufferView,
+): { width: number; height: number; isKtx2: boolean };
 
 /** Build a custom live-WGSL PBR pipeline shader from a `defineMaterial()` field graph fragment. */
 export declare function buildCustomFieldPbrWgsl(
@@ -740,6 +977,7 @@ export declare const PBR_MESH_SKINNED_WGSL: string;
 export declare const PBR_SCATTER_WGSL: string;
 export declare const WATER_WGSL: string;
 export declare const GLASS_WGSL: string;
+export declare const GLASS_SKINNED_WGSL: string;
 export declare const CLUSTER_LIGHTS_WGSL: string;
 export declare const CULL_COMPUTE_WGSL: string;
 export declare const SSR_WGSL: string;

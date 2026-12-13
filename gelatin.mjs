@@ -2,14 +2,16 @@
 // gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin 4.
 // Commands: help | schema | check | plan-patch | stills | port | mcp
 
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 
 import { IR_SCHEMA, createIR, planPatch } from './src/ir/index.mjs';
+import { ENVIRONMENT_PRESETS } from './src/gpu/index.mjs';
 import {
   AOV_HOTKEY_MODES,
-  ENVIRONMENT_PRESETS,
   renderSoftware,
   analyzeCoverage,
   encodePNG,
@@ -17,18 +19,24 @@ import {
 import {
   lintScene,
   materializeIRToScene,
+  validateIRDocument,
   analyzeThreeSource,
   startMcpServer,
   formatCompactResult,
   MCP_LIMITS,
 } from './src/agent/index.mjs';
-import { validateUntrustedValue, enforcePartLimit } from './src/agent/mcp.mjs';
+import {
+  validateUntrustedValue,
+  enforcePartLimit,
+  validatePatchObject,
+  VALID_PATCH_OPS,
+} from './src/agent/mcp.mjs';
 
 const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v4.0.0) — Stateless AI & Developer Verification Tool
 
 SUPERPOWERS
   - Unified Field Compiler : 1 expression -> WGSL + GLSL 300 es + JIT CPU JS + hoist baking
-  - Mathematical Geometry  : bevelBox, involuteGear, sdfMesh, tree3D, loftSpline, tubeSpline, raw
+  - Mathematical Geometry  : bevelBox, involuteGear, sdfMesh, text3D, lathe, extrude2D, loftSpline, tubeSpline, terrainMesh, raw
   - Spatial + Kinematics   : 12 constraints, 15-axis OBB SAT, gear meshing, A* reachability
   - 4-Layer Non-Destructive: base (semver) + layout + reversible patches + world/socket pins
   - Zero-GPU Verification  : software rasterizer + 8 AOVs + pixel coverage + PNG stills
@@ -41,7 +49,7 @@ COMMANDS
   node gelatin.mjs plan-patch <ir.json> <patch.json>
   node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]
   node gelatin.mjs port --analyze <three-file.js>
-  node gelatin.mjs mcp`;
+  node gelatin.mjs mcp [--root dir]`;
 
 const SCHEMAS = {
   ir: {
@@ -53,11 +61,7 @@ const SCHEMAS = {
       pins: 'Record<pinId, { id, target, space: "world"|"socket", worldPos?, socket?, offset?, lock, clearanceRadius }>',
       tombstones: 'Record<semanticId, { id, deletedAtRevision, reason, snapshot }>',
     },
-    patchOps: [
-      'set_param', 'update_base', 'set_material', 'add_base', 'delete_base',
-      'tombstone', 'restore_tombstone', 'add_constraint', 'update_constraint',
-      'remove_constraint', 'set_pin', 'rebind_pin', 'remove_pin',
-    ],
+    patchOps: [...VALID_PATCH_OPS],
     example: {
       schema: IR_SCHEMA,
       revision: 0,
@@ -73,7 +77,7 @@ const SCHEMAS = {
   material: {
     kind: 'MaterialDesc',
     channels: {
-      color: 'vec3 linear RGB or "#hex" sRGB (auto-converted); dielectric luminance 0.03..0.90',
+      color: 'vec3 linear RGB or "#hex" sRGB (auto-converted); dielectric luminance 0.008..0.95',
       roughness: 'f32 [0.02..1.0]',
       metallic: 'f32 [0.0..1.0]',
       height: 'f32 bump/height',
@@ -119,6 +123,28 @@ const SCHEMAS = {
   },
 };
 
+function parseCommandArgs(args, options = {}) {
+  const { values, positionals } = parseArgs({
+    args,
+    options,
+    strict: true,
+    allowPositionals: true,
+  });
+  return { flags: values, positional: positionals };
+}
+
+function parseIntFlag(raw, name, min, max) {
+  const s = String(raw).trim();
+  if (!/^-?\d+$/.test(s)) {
+    throw new Error(`Invalid --${name} value ${JSON.stringify(raw)}: expected an integer in [${min}, ${max}]`);
+  }
+  const n = Number(s);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`Invalid --${name} value ${n}: must be an integer in [${min}, ${max}]`);
+  }
+  return n;
+}
+
 async function readTextLimited(filePath) {
   const resolved = path.resolve(filePath);
   const st = await fs.stat(resolved);
@@ -135,33 +161,12 @@ async function readJsonLimited(filePath) {
   return { resolved, data: parsed };
 }
 
-function parseFlags(argv) {
-  const positional = [];
-  const flags = {};
-  for (let i = 0; i < argv.length; i++) {
-    const tok = argv[i];
-    if (tok.startsWith('--')) {
-      const eq = tok.indexOf('=');
-      if (eq !== -1) {
-        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
-      } else {
-        const key = tok.slice(2);
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
-          i++;
-        } else {
-          flags[key] = true;
-        }
-      }
-    } else {
-      positional.push(tok);
-    }
+async function cmdSchema(rest) {
+  const { positional } = parseCommandArgs(rest, {});
+  if (positional.length > 1) {
+    console.error(JSON.stringify({ status: 'error', message: `Unexpected extra argument "${positional[1]}". Usage: node gelatin.mjs schema [ir|material|constraints|scene]` }));
+    return 1;
   }
-  return { positional, flags };
-}
-
-async function cmdSchema(positional) {
   const topic = (positional[0] || '').toLowerCase();
   if (!topic) {
     console.log(JSON.stringify({
@@ -179,32 +184,47 @@ async function cmdSchema(positional) {
   return 0;
 }
 
-async function cmdCheck(positional, flags) {
+async function cmdCheck(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    'no-framing': { type: 'boolean', default: false },
+    'max-lines': { type: 'string' },
+  });
   const filePath = positional[0];
-  if (!filePath) {
-    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs check <ir.json>' }));
+  if (!filePath || positional.length > 1) {
+    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs check <ir.json> [--no-framing] [--max-lines 20]' }));
     return 1;
   }
+  const maxLines = flags['max-lines'] !== undefined
+    ? parseIntFlag(flags['max-lines'], 'max-lines', 8, 100)
+    : 20;
+
   const { data } = await readJsonLimited(filePath);
-  enforcePartLimit(data);
+  if (data && typeof data === 'object') enforcePartLimit(data);
   const res = lintScene(data, {
     checkFraming: flags['no-framing'] ? false : true,
   });
-  const maxLines = Math.max(8, Math.min(20, Number(flags['max-lines'] ?? 20)));
   console.log(formatCompactResult(res, { maxLines }));
   return res.status === 'error' ? 1 : 0;
 }
 
-async function cmdPlanPatch(positional) {
+async function cmdPlanPatch(rest) {
+  const { positional } = parseCommandArgs(rest, {});
   const [irPath, patchPath] = positional;
-  if (!irPath || !patchPath) {
+  if (!irPath || !patchPath || positional.length > 2) {
     console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs plan-patch <ir.json> <patch.json>' }));
     return 1;
   }
   const { data: rawIR } = await readJsonLimited(irPath);
   const { data: patch } = await readJsonLimited(patchPath);
+  if (!rawIR || typeof rawIR !== 'object' || Array.isArray(rawIR)) {
+    throw new Error(`Invalid IR JSON in "${irPath}": expected an object, got ${rawIR === null ? 'null' : Array.isArray(rawIR) ? 'array' : typeof rawIR}`);
+  }
   enforcePartLimit(rawIR);
-  const ir = rawIR.schema === IR_SCHEMA ? rawIR : createIR(rawIR);
+  validatePatchObject(patch);
+
+  const ir = (rawIR.schema === IR_SCHEMA && rawIR.base && rawIR.layout && rawIR.pins && rawIR.tombstones && Array.isArray(rawIR.patches))
+    ? rawIR
+    : createIR(rawIR);
   const plan = planPatch(ir, patch);
 
   const out = {
@@ -226,33 +246,69 @@ async function cmdPlanPatch(positional) {
   return plan.ok ? 0 : 1;
 }
 
-async function cmdStills(positional, flags) {
+async function cmdStills(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    out: { type: 'string' },
+    aov: { type: 'string' },
+    width: { type: 'string' },
+    height: { type: 'string' },
+  });
   const irPath = positional[0];
-  if (!irPath) {
-    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId]' }));
+  if (!irPath || positional.length > 1) {
+    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]' }));
     return 1;
   }
-  const { resolved, data } = await readJsonLimited(irPath);
-  enforcePartLimit(data);
 
-  const isIR = data.schema === IR_SCHEMA || (data.base && typeof data.base === 'object' && data.layout);
-  const scene = isIR ? materializeIRToScene(data) : data;
-  const outDir = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(path.dirname(resolved), 'stills'));
-  await fs.mkdir(outDir, { recursive: true });
+  const width = flags.width !== undefined
+    ? parseIntFlag(flags.width, 'width', 16, MCP_LIMITS.maxRenderDim)
+    : 320;
+  const height = flags.height !== undefined
+    ? parseIntFlag(flags.height, 'height', 16, MCP_LIMITS.maxRenderDim)
+    : 240;
 
-  const width = Math.max(16, Math.min(MCP_LIMITS.maxRenderDim, Math.round(Number(flags.width ?? 320))));
-  const height = Math.max(16, Math.min(MCP_LIMITS.maxRenderDim, Math.round(Number(flags.height ?? 240))));
   const aovArg = typeof flags.aov === 'string' ? flags.aov : 'beauty';
   const aovs = aovArg === 'all'
     ? ['beauty', 'normal', 'curvature', 'pickId']
     : aovArg.split(',').map((s) => s.trim()).filter(Boolean);
 
+  if (aovs.length === 0) {
+    console.error(JSON.stringify({ status: 'error', message: `Invalid --aov value. Valid: ${AOV_HOTKEY_MODES.join(', ')}, all` }));
+    return 1;
+  }
   for (const aov of aovs) {
     if (!AOV_HOTKEY_MODES.includes(aov)) {
       console.error(JSON.stringify({ status: 'error', message: `Invalid AOV "${aov}". Valid: ${AOV_HOTKEY_MODES.join(', ')}` }));
       return 1;
     }
   }
+
+  const { resolved, data } = await readJsonLimited(irPath);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`Invalid scene/IR JSON in "${irPath}": expected an object, got ${data === null ? 'null' : Array.isArray(data) ? 'array' : typeof data}`);
+  }
+  enforcePartLimit(data);
+
+  const isIR = !Array.isArray(data.objects) && !Array.isArray(data.nodes) && (
+    data.schema !== undefined || data.base !== undefined || (data.layout !== undefined && typeof data.layout === 'object')
+  );
+  let scene;
+  if (isIR) {
+    const diags = validateIRDocument(data, { maxParts: MCP_LIMITS.maxParts });
+    const firstErr = diags.find((d) => d.severity === 'error');
+    if (firstErr) {
+      throw new Error(`${firstErr.code}: ${firstErr.message}`);
+    }
+    scene = materializeIRToScene(data);
+  } else {
+    const objs = data.objects ?? data.nodes;
+    if (!Array.isArray(objs) || objs.length === 0) {
+      throw new Error(`Invalid scene JSON in "${irPath}": expected non-empty "objects" array or IR "base" map`);
+    }
+    scene = data;
+  }
+
+  const outDir = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(path.dirname(resolved), 'stills'));
+  await fs.mkdir(outDir, { recursive: true });
 
   const stem = path.basename(resolved, path.extname(resolved));
   const files = [];
@@ -295,9 +351,12 @@ async function cmdStills(positional, flags) {
   return 0;
 }
 
-async function cmdPort(positional, flags) {
+async function cmdPort(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    analyze: { type: 'string' },
+  });
   const targetFile = typeof flags.analyze === 'string' ? flags.analyze : positional[0];
-  if (!targetFile) {
+  if (!targetFile || (typeof flags.analyze === 'string' && positional.length > 0) || positional.length > 1) {
     console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs port --analyze <three-file.js>' }));
     return 1;
   }
@@ -307,9 +366,29 @@ async function cmdPort(positional, flags) {
   return 0;
 }
 
+async function cmdMcp(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    root: { type: 'string' },
+  });
+  if (positional.length > 0) {
+    console.error(JSON.stringify({ status: 'error', message: `Unexpected argument "${positional[0]}". Usage: node gelatin.mjs mcp [--root dir]` }));
+    return 1;
+  }
+  let rootDir = process.cwd();
+  if (typeof flags.root === 'string') {
+    const resolvedRoot = path.resolve(flags.root);
+    const st = await fs.stat(resolvedRoot);
+    if (!st.isDirectory()) {
+      throw new Error(`--root "${flags.root}" must be an existing directory`);
+    }
+    rootDir = resolvedRoot;
+  }
+  startMcpServer({ root: rootDir });
+  return null; // keep stdio event loop running
+}
+
 export async function runCli(argv = process.argv.slice(2)) {
   const [cmd, ...rest] = argv;
-  const { positional, flags } = parseFlags(rest);
 
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(HELP_TEXT);
@@ -319,18 +398,17 @@ export async function runCli(argv = process.argv.slice(2)) {
   try {
     switch (cmd) {
       case 'schema':
-        return await cmdSchema(positional);
+        return await cmdSchema(rest);
       case 'check':
-        return await cmdCheck(positional, flags);
+        return await cmdCheck(rest);
       case 'plan-patch':
-        return await cmdPlanPatch(positional);
+        return await cmdPlanPatch(rest);
       case 'stills':
-        return await cmdStills(positional, flags);
+        return await cmdStills(rest);
       case 'port':
-        return await cmdPort(positional, flags);
+        return await cmdPort(rest);
       case 'mcp':
-        startMcpServer();
-        return null; // keep stdio event loop running
+        return await cmdMcp(rest);
       default:
         console.error(JSON.stringify({
           status: 'error',
@@ -339,16 +417,38 @@ export async function runCli(argv = process.argv.slice(2)) {
         return 1;
     }
   } catch (err) {
+    let message = err?.message ?? String(err);
+    if (/Unsupported IR patch op/.test(message) && !message.includes('Valid ops:')) {
+      message += `. Valid ops: ${VALID_PATCH_OPS.join(', ')}`;
+    }
     console.error(JSON.stringify({
       status: 'error',
-      message: err?.message ?? String(err),
+      message,
     }));
     return 1;
   }
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isMain) {
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  let argvUrl;
+  try {
+    argvUrl = pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    argvUrl = pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+  if (import.meta.url === argvUrl) return true;
+  if (process.platform === 'win32') {
+    let selfUrl = import.meta.url;
+    try {
+      selfUrl = pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href;
+    } catch {}
+    return selfUrl.toLowerCase() === argvUrl.toLowerCase();
+  }
+  return false;
+}
+
+if (isExecutedDirectly()) {
   const code = await runCli(process.argv.slice(2));
   if (typeof code === 'number') process.exit(code);
 }

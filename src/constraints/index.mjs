@@ -17,6 +17,158 @@ function norm3(v) {
   return l > 1e-10 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 1, 0];
 }
 
+// Extract YXZ Euler angles matching mat4.fromTRS (R = Ry * Rx * Rz)
+function mat4ToEulerYXZ(m) {
+  const rx = Math.asin(clamp(-m[9], -1, 1));
+  let ry, rz;
+  if (Math.abs(m[9]) < 0.999999) {
+    ry = Math.atan2(m[8], m[10]);
+    rz = Math.atan2(m[1], m[5]);
+  } else {
+    ry = Math.atan2(-m[2], m[0]);
+    rz = 0;
+  }
+  return [rx, ry, rz];
+}
+
+// Build rotation matrix aligning local +Y to unit normal `n`, preserving yaw around local +Y: R = R_align(Y->n) * R_y(yaw)
+function alignUpWithYawToEuler(nIn, yaw) {
+  const n = norm3(nIn);
+  const cosA = clamp(n[1], -1, 1);
+  // Minimal rotation matrix R_align sending (0,1,0) -> (nx,ny,nz)
+  let r00, r01, r02, r10, r11, r12, r20, r21, r22;
+  if (cosA > 0.9999999) {
+    r00 = 1; r01 = 0; r02 = 0;
+    r10 = 0; r11 = 1; r12 = 0;
+    r20 = 0; r21 = 0; r22 = 1;
+  } else if (cosA < -0.9999999) {
+    // 180 deg flip around X
+    r00 = 1; r01 = 0; r02 = 0;
+    r10 = 0; r11 = -1; r12 = 0;
+    r20 = 0; r21 = 0; r22 = -1;
+  } else {
+    // Axis = (0,1,0) x n = (nz, 0, -nx), sinA = hypot(nx, nz)
+    const sinA = Math.hypot(n[0], n[2]);
+    const kx = n[2] / sinA, kz = -n[0] / sinA;
+    const omc = 1 - cosA;
+    r00 = cosA + kx * kx * omc;
+    r01 = -kz * sinA; // = nx
+    r02 = kx * kz * omc;
+    r10 = kz * sinA;  // = -nx
+    r11 = cosA;       // = ny
+    r12 = -kx * sinA; // = -nz
+    r20 = kz * kx * omc;
+    r21 = kx * sinA;  // = nz
+    r22 = cosA + kz * kz * omc;
+  }
+  // Multiply R_align * R_y(yaw) (column-major):
+  // Ry cols: [cy, 0, -sy], [0, 1, 0], [sy, 0, cy]
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const m = new Float64Array(16);
+  // Col 0 = R_align * [cy, 0, -sy]
+  m[0] = r00 * cy - r02 * sy;
+  m[1] = r10 * cy - r12 * sy;
+  m[2] = r20 * cy - r22 * sy;
+  // Col 1 = R_align * [0, 1, 0] = n
+  m[4] = r01;
+  m[5] = r11;
+  m[6] = r21;
+  // Col 2 = R_align * [sy, 0, cy]
+  m[8] = r00 * sy + r02 * cy;
+  m[9] = r10 * sy + r12 * cy;
+  m[10] = r20 * sy + r22 * cy;
+  m[15] = 1;
+  return mat4ToEulerYXZ(m);
+}
+
+// Multiply upper-left 3x3 of two column-major mat4s
+function mulRot3(a, b) {
+  const m = new Float64Array(16);
+  for (let col = 0; col < 3; col++) {
+    const bo = col * 4;
+    const bx = b[bo], by = b[bo + 1], bz = b[bo + 2];
+    m[bo]     = a[0] * bx + a[4] * by + a[8]  * bz;
+    m[bo + 1] = a[1] * bx + a[5] * by + a[9]  * bz;
+    m[bo + 2] = a[2] * bx + a[6] * by + a[10] * bz;
+  }
+  m[15] = 1;
+  return m;
+}
+
+// Exact vertical raycast onto top surface of an OBB at world (x, z); returns null if (x, z) misses OBB footprint
+function obbTopYAt(obb, x, z, marginAxis0 = 0, marginAxis2 = 0) {
+  let yMin = -Infinity;
+  let yMax = Infinity;
+  const dx = x - obb.center[0];
+  const cy = obb.center[1];
+  const dz = z - obb.center[2];
+  for (let i = 0; i < 3; i++) {
+    const ax = obb.axes[i];
+    let h = obb.halfExtents[i];
+    if (i === 0 && marginAxis0 > 0) h = Math.max(0, h - marginAxis0);
+    if (i === 2 && marginAxis2 > 0) h = Math.max(0, h - marginAxis2);
+    const b = dx * ax[0] - cy * ax[1] + dz * ax[2];
+    const a = ax[1];
+    if (Math.abs(a) > 1e-9) {
+      let lo = (-h - b) / a;
+      let hi = (h - b) / a;
+      if (lo > hi) { const t = lo; lo = hi; hi = t; }
+      if (lo > yMin) yMin = lo;
+      if (hi < yMax) yMax = hi;
+      if (yMin > yMax + 1e-9) return null;
+    } else if (Math.abs(b) > h + 1e-9) {
+      return null;
+    }
+  }
+  return Number.isFinite(yMax) ? yMax : null;
+}
+
+// Closest point on OBB to world point p
+function closestPointOnObb(obb, p) {
+  const dx = p[0] - obb.center[0];
+  const dy = p[1] - obb.center[1];
+  const dz = p[2] - obb.center[2];
+  let qx = obb.center[0], qy = obb.center[1], qz = obb.center[2];
+  for (let i = 0; i < 3; i++) {
+    const ax = obb.axes[i];
+    const h = obb.halfExtents[i];
+    const t = clamp(dx * ax[0] + dy * ax[1] + dz * ax[2], -h, h);
+    qx += t * ax[0];
+    qy += t * ax[1];
+    qz += t * ax[2];
+  }
+  return [qx, qy, qz];
+}
+
+// Exact Euclidean distance & separation direction between two OBBs (CONS-10)
+function computeObbDistance(obbA, obbB) {
+  const sat = testObbOverlap(obbA, obbB, 1e-7);
+  if (sat.overlaps) {
+    return {
+      overlapping: true,
+      distance: -sat.penetrationDepth,
+      penetrationDepth: sat.penetrationDepth,
+      direction: sat.axis, // pushes B away from A
+    };
+  }
+  // Alternating projections between two convex sets (converges rapidly to exact closest points)
+  let pA = [...obbA.center];
+  let pB = closestPointOnObb(obbB, pA);
+  for (let it = 0; it < 64; it++) {
+    const nextA = closestPointOnObb(obbA, pB);
+    const nextB = closestPointOnObb(obbB, nextA);
+    const mv = Math.hypot(nextA[0] - pA[0], nextA[1] - pA[1], nextA[2] - pA[2]) +
+               Math.hypot(nextB[0] - pB[0], nextB[1] - pB[1], nextB[2] - pB[2]);
+    pA = nextA;
+    pB = nextB;
+    if (mv < 1e-10) break;
+  }
+  const dx = pB[0] - pA[0], dy = pB[1] - pA[1], dz = pB[2] - pA[2];
+  const dist = Math.hypot(dx, dy, dz);
+  const dir = dist > 1e-10 ? [dx / dist, dy / dist, dz / dist] : norm3(vec3.sub(obbB.center, obbA.center));
+  return { overlapping: false, distance: dist, penetrationDepth: 0, direction: dir, pA, pB };
+}
+
 // ============================================================================
 // 1. ERGONOMIC CONSTRAINT CONSTRUCTORS (JSON-serializable IR-ready objects)
 // ============================================================================
@@ -275,6 +427,11 @@ export function testObbPinClearance(obb, pinPos, clearanceRadius, opts = {}) {
  * Returns penetrationVector moving obbB away from obbA.
  */
 export function testObbOverlap(obbA, obbB, tolerance = 1e-4) {
+  if (!obbA?.center || !obbB?.center ||
+      !Number.isFinite(obbA.center[0]) || !Number.isFinite(obbA.center[1]) || !Number.isFinite(obbA.center[2]) ||
+      !Number.isFinite(obbB.center[0]) || !Number.isFinite(obbB.center[1]) || !Number.isFinite(obbB.center[2])) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
   const T = vec3.sub(obbB.center, obbA.center);
   const axesToTest = [];
 
@@ -302,7 +459,7 @@ export function testObbOverlap(obbA, obbB, tolerance = 1e-4) {
       Math.abs(vec3.dot(axis, obbB.axes[2])) * obbB.halfExtents[2];
     const dist = Math.abs(vec3.dot(T, axis));
     const overlap = rA + rB - dist;
-    if (overlap <= tolerance) {
+    if (!Number.isFinite(overlap) || overlap <= tolerance) {
       return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
     }
     if (overlap < minOverlap) {
@@ -352,45 +509,75 @@ function updateNodeDerived(state) {
 
 function resolveAnchorPoint(ref, nodeMap, env) {
   if (Array.isArray(ref)) {
-    if (ref.length >= 3) return [ref[0], ref[1], ref[2]];
-    const y = typeof env.sampleHeight === 'function' ? env.sampleHeight(ref[0], ref[1]) : 0;
-    return [ref[0], y, ref[1]];
+    if (ref.length >= 3) return { ok: true, pos: [ref[0], ref[1], ref[2]], nodeId: null };
+    if (ref.length === 2) {
+      const y = typeof env.sampleHeight === 'function' ? env.sampleHeight(ref[0], ref[1]) : 0;
+      return { ok: true, pos: [ref[0], y, ref[1]], nodeId: null };
+    }
+    return { ok: false, pos: [0, 0, 0], reason: `Invalid coordinate anchor ${JSON.stringify(ref)}` };
   }
   if (ref && typeof ref === 'object') {
-    if (ref.node && nodeMap.has(ref.node)) {
+    if (ref.node !== undefined) {
       const target = nodeMap.get(ref.node);
-      if (ref.socket && target.worldSockets[ref.socket]) {
-        return [...target.worldSockets[ref.socket].pos];
+      if (!target) {
+        return { ok: false, pos: [0, 0, 0], reason: `Unknown anchor node "${ref.node}"` };
       }
-      return [...target.pos];
+      if (ref.socket !== undefined) {
+        if (!target.worldSockets[ref.socket]) {
+          return { ok: false, pos: [...target.pos], nodeId: ref.node, reason: `Unknown socket "${ref.socket}" on node "${ref.node}"` };
+        }
+        return { ok: true, pos: [...target.worldSockets[ref.socket].pos], nodeId: ref.node };
+      }
+      return { ok: true, pos: [...target.pos], nodeId: ref.node };
     }
     if (typeof ref.x === 'number' && typeof ref.z === 'number') {
       const y = typeof ref.y === 'number'
         ? ref.y
         : (typeof env.sampleHeight === 'function' ? env.sampleHeight(ref.x, ref.z) : 0);
-      return [ref.x, y, ref.z];
+      return { ok: true, pos: [ref.x, y, ref.z], nodeId: null };
     }
+    return { ok: false, pos: [0, 0, 0], reason: `Invalid anchor object ${JSON.stringify(ref)}` };
   }
   if (typeof ref === 'string') {
-    // Support "nodeId.socketName" or plain "nodeId"
     if (ref.includes('.')) {
       const lastDot = ref.lastIndexOf('.');
       const nid = ref.slice(0, lastDot);
       const sname = ref.slice(lastDot + 1);
       const n = nodeMap.get(nid);
-      if (n && n.worldSockets[sname]) return [...n.worldSockets[sname].pos];
+      if (!n) return { ok: false, pos: [0, 0, 0], reason: `Unknown anchor node "${nid}" in "${ref}"` };
+      if (!n.worldSockets[sname]) return { ok: false, pos: [...n.pos], nodeId: nid, reason: `Unknown socket "${sname}" on node "${nid}"` };
+      return { ok: true, pos: [...n.worldSockets[sname].pos], nodeId: nid };
     }
-    if (nodeMap.has(ref)) return [...nodeMap.get(ref).pos];
+    if (nodeMap.has(ref)) return { ok: true, pos: [...nodeMap.get(ref).pos], nodeId: ref };
+    return { ok: false, pos: [0, 0, 0], reason: `Unknown anchor node "${ref}"` };
   }
-  return [0, 0, 0];
+  return { ok: false, pos: [0, 0, 0], reason: `Missing or invalid anchor ${JSON.stringify(ref)}` };
 }
 
+function extractAnchorNodeId(ref) {
+  if (!ref) return null;
+  if (typeof ref === 'string') {
+    return ref.includes('.') ? ref.slice(0, ref.lastIndexOf('.')) : ref;
+  }
+  if (typeof ref === 'object' && typeof ref.node === 'string') {
+    return ref.node;
+  }
+  return null;
+}
+
+const VALID_CONSTRAINT_KINDS = new Set([
+  'on', 'against', 'span', 'ground', 'facing', 'align',
+  'clearance', 'avoid', 'coaxial', 'tangent', 'gearRatio', 'revolute',
+]);
+const VALID_SIDES = new Set(['+x', '-x', '+y', '-y', '+z', '-z']);
+const VALID_AXES = new Set(['x', 'y', 'z']);
+
 function topoSortConstraints(constraints) {
-  // Stable topological ordering based on target -> subject dependencies
+  // Stable topological ordering based on target/from/to -> subject dependencies (CONS-9 + CONS-2 cycle detection)
   const n = constraints.length;
   const producedBy = new Map();
   for (let i = 0; i < n; i++) {
-    const subj = constraints[i].subject;
+    const subj = constraints[i]?.subject;
     if (subj) {
       if (!producedBy.has(subj)) producedBy.set(subj, []);
       producedBy.get(subj).push(i);
@@ -399,9 +586,14 @@ function topoSortConstraints(constraints) {
 
   const adj = Array.from({ length: n }, () => []);
   const indeg = new Int32Array(n);
+  const selfCyclicIndices = new Set();
 
   const addDep = (depNodeId, consumerIdx) => {
     if (!depNodeId || typeof depNodeId !== 'string') return;
+    if (depNodeId === constraints[consumerIdx]?.subject) {
+      selfCyclicIndices.add(consumerIdx);
+      return;
+    }
     const producers = producedBy.get(depNodeId);
     if (!producers) return;
     for (const pIdx of producers) {
@@ -414,9 +606,10 @@ function topoSortConstraints(constraints) {
 
   for (let i = 0; i < n; i++) {
     const c = constraints[i];
-    if (typeof c.target === 'string') addDep(c.target, i);
-    if (c.from && typeof c.from === 'object' && c.from.node) addDep(c.from.node, i);
-    if (c.to && typeof c.to === 'object' && c.to.node) addDep(c.to.node, i);
+    if (!c) continue;
+    addDep(extractAnchorNodeId(c.target), i);
+    addDep(extractAnchorNodeId(c.from), i);
+    addDep(extractAnchorNodeId(c.to), i);
   }
 
   const queue = [];
@@ -424,21 +617,28 @@ function topoSortConstraints(constraints) {
     if (indeg[i] === 0) queue.push(i);
   }
   const order = [];
+  const emitted = new Uint8Array(n);
   while (queue.length > 0) {
     const u = queue.shift();
+    emitted[u] = 1;
     order.push(constraints[u]);
     for (const v of adj[u]) {
       if (--indeg[v] === 0) queue.push(v);
     }
   }
-  // Append any cycle members in original order
+  const cyclicConstraints = [];
+  for (const idx of selfCyclicIndices) {
+    cyclicConstraints.push(constraints[idx]);
+  }
   if (order.length < n) {
-    const seen = new Set(order);
-    for (const c of constraints) {
-      if (!seen.has(c)) order.push(c);
+    for (let i = 0; i < n; i++) {
+      if (!emitted[i]) {
+        order.push(constraints[i]);
+        if (!selfCyclicIndices.has(i)) cyclicConstraints.push(constraints[i]);
+      }
     }
   }
-  return order;
+  return { order, cyclicConstraints };
 }
 
 /**
@@ -467,8 +667,19 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     }
   }
 
+  const conflicts = [];
+  const diagnostics = [];
+
   for (const rawNode of nodeArray) {
     const id = rawNode.id;
+    if (nodeMap.has(id)) {
+      conflicts.push({
+        code: 'DUPLICATE_NODE_ID',
+        severity: 'error',
+        nodeId: id,
+        message: `Duplicate node id "${id}" passed to solveConstraints`,
+      });
+    }
     const localBounds = getLocalBounds(rawNode);
     const pin = worldLockedNodes.get(id);
     const initPos = pin?.worldPos ? [...pin.worldPos] : [...(rawNode.pos ?? [0, 0, 0])];
@@ -488,36 +699,147 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     nodeMap.set(id, state);
   }
 
-  const ordered = topoSortConstraints(constraints || []);
-  const conflicts = [];
-  const diagnostics = [];
+  const { order: ordered, cyclicConstraints } = topoSortConstraints(constraints || []);
   const contactPairs = new Set();
   const gearTangentPairs = [];
+  const validConstraints = [];
+
+  for (const cc of cyclicConstraints) {
+    conflicts.push({
+      code: 'CONSTRAINT_CYCLE',
+      severity: 'error',
+      subject: cc.subject,
+      target: cc.target ?? cc.from ?? cc.to ?? null,
+      kind: cc.kind,
+      message: `Circular or self-referential ${cc.kind} constraint on "${cc.subject}"`,
+    });
+  }
+
+  // Upfront schema & reference validation (CONS-1)
+  for (const c of ordered) {
+    if (!c || typeof c !== 'object' || !VALID_CONSTRAINT_KINDS.has(c.kind)) {
+      conflicts.push({
+        code: 'UNKNOWN_KIND',
+        severity: 'error',
+        subject: c?.subject ?? null,
+        kind: c?.kind ?? null,
+        message: `Unknown constraint kind "${c?.kind}". Valid kinds: ${[...VALID_CONSTRAINT_KINDS].join(', ')}`,
+      });
+      continue;
+    }
+    if (!nodeMap.has(c.subject)) {
+      conflicts.push({
+        code: 'UNKNOWN_REFERENCE',
+        severity: 'error',
+        subject: c.subject,
+        kind: c.kind,
+        message: `Constraint ${c.kind} references unknown subject node "${c.subject}"`,
+      });
+      continue;
+    }
+    const needsNodeTarget = c.kind === 'on' || c.kind === 'against' || c.kind === 'align' ||
+      c.kind === 'coaxial' || c.kind === 'tangent' || c.kind === 'gearRatio' ||
+      c.kind === 'clearance' || c.kind === 'avoid';
+    if (needsNodeTarget && !nodeMap.has(c.target)) {
+      conflicts.push({
+        code: 'UNKNOWN_REFERENCE',
+        severity: 'error',
+        subject: c.subject,
+        target: c.target,
+        kind: c.kind,
+        message: `Constraint ${c.kind} on "${c.subject}" references unknown target node "${c.target}"`,
+      });
+      continue;
+    }
+    if (c.kind === 'revolute' && c.target !== undefined && c.target !== null && !nodeMap.has(c.target)) {
+      conflicts.push({
+        code: 'UNKNOWN_REFERENCE',
+        severity: 'error',
+        subject: c.subject,
+        target: c.target,
+        kind: c.kind,
+        message: `Constraint revolute on "${c.subject}" references unknown target node "${c.target}"`,
+      });
+      continue;
+    }
+    if (c.kind === 'against') {
+      const side = (c.side ?? '+x').toLowerCase();
+      if (!VALID_SIDES.has(side)) {
+        conflicts.push({
+          code: 'INVALID_OPTION',
+          severity: 'error',
+          subject: c.subject,
+          target: c.target,
+          kind: 'against',
+          side: c.side,
+          message: `Invalid against side "${c.side}". Valid sides: +x, -x, +y, -y, +z, -z`,
+        });
+        continue;
+      }
+    }
+    if (c.kind === 'align' && c.axes !== undefined) {
+      const badAxis = (Array.isArray(c.axes) ? c.axes : []).find((a) => !VALID_AXES.has(a));
+      if (!Array.isArray(c.axes) || badAxis !== undefined) {
+        conflicts.push({
+          code: 'INVALID_OPTION',
+          severity: 'error',
+          subject: c.subject,
+          target: c.target,
+          kind: 'align',
+          axes: c.axes,
+          message: `Invalid align axis "${badAxis ?? c.axes}". Valid lowercase axes: x, y, z`,
+        });
+        continue;
+      }
+    }
+    if ((c.kind === 'coaxial' || c.kind === 'tangent' || c.kind === 'gearRatio' || c.kind === 'revolute') &&
+        c.axis !== undefined && !VALID_AXES.has(c.axis)) {
+      conflicts.push({
+        code: 'INVALID_OPTION',
+        severity: 'error',
+        subject: c.subject,
+        kind: c.kind,
+        axis: c.axis,
+        message: `Invalid ${c.kind} axis "${c.axis}". Valid axes: x, y, z`,
+      });
+      continue;
+    }
+    validConstraints.push(c);
+  }
 
   const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const reportedRefErrors = new Set();
+  const reportRefErrorOnce = (key, conflict) => {
+    if (reportedRefErrors.has(key)) return;
+    reportedRefErrors.add(key);
+    conflicts.push(conflict);
+  };
 
   // Run 2 relaxation passes for coupled constraints (e.g. facing + ground or gear trains)
-  const passes = ordered.length > 0 ? 2 : 0;
+  const passes = validConstraints.length > 0 ? 2 : 0;
   for (let pass = 0; pass < passes; pass++) {
     const isFinalPass = pass === passes - 1;
 
-    for (const c of ordered) {
+    for (let cIdx = 0; cIdx < validConstraints.length; cIdx++) {
+      const c = validConstraints[cIdx];
       const subj = nodeMap.get(c.subject);
       if (!subj) continue;
       const locked = worldLockedNodes.has(subj.id);
 
       switch (c.kind) {
         case 'ground': {
-          if (!locked && typeof env.sampleHeight === 'function') {
-            const h = env.sampleHeight(subj.pos[0], subj.pos[2]);
+          if (!locked) {
+            const h = typeof env.sampleHeight === 'function' ? env.sampleHeight(subj.pos[0], subj.pos[2]) : 0;
             const sink = c.sink ?? 0;
-            const bottomOffset = subj.localBounds.min[1] * subj.scale[1];
-            subj.pos[1] = h - bottomOffset - sink;
             if (c.alignToNormal && typeof env.sampleNormal === 'function') {
               const n = env.sampleNormal(subj.pos[0], subj.pos[2]);
-              subj.rot[0] = Math.atan2(n[2], n[1]);
-              subj.rot[2] = -Math.atan2(n[0], n[1]);
+              // Preserve the node's initial yaw when aligning +Y to the surface normal (CONS-6)
+              const baseYaw = subj._groundBaseYaw ?? (subj._groundBaseYaw = subj.rot[1]);
+              subj.rot = alignUpWithYawToEuler(n, baseYaw);
+              updateNodeDerived(subj);
             }
+            const bottomOffset = subj.worldBounds.min[1] - subj.pos[1];
+            subj.pos[1] = h - bottomOffset - sink;
             updateNodeDerived(subj);
           }
           break;
@@ -527,14 +849,30 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           const tgt = nodeMap.get(c.target);
           if (!tgt) break;
           contactPairs.add(pairKey(subj.id, tgt.id));
+          if (c.socket && !tgt.worldSockets[c.socket]) {
+            if (isFinalPass) {
+              reportRefErrorOnce(`on_sock:${cIdx}`, {
+                code: 'UNKNOWN_REFERENCE',
+                severity: 'error',
+                subject: subj.id,
+                target: `${tgt.id}.${c.socket}`,
+                kind: 'on',
+                message: `Constraint on("${subj.id}", "${tgt.id}") references unknown socket "${c.socket}"`,
+              });
+            }
+            break;
+          }
           if (locked) break;
 
           const off = c.offset ?? [0, 0, 0];
-          const bottomOffset = subj.localBounds.min[1] * subj.scale[1];
+          if (c.alignYaw) {
+            subj.rot[1] = tgt.rot[1];
+            updateNodeDerived(subj);
+          }
+          const bottomOffset = subj.worldBounds.min[1] - subj.pos[1];
           if (c.socket && tgt.worldSockets[c.socket]) {
             const sock = tgt.worldSockets[c.socket];
             subj.pos = [sock.pos[0] + off[0], sock.pos[1] - bottomOffset + off[1], sock.pos[2] + off[2]];
-            if (c.alignYaw) subj.rot[1] = tgt.rot[1];
           } else if (c.uv) {
             const [u, v] = c.uv;
             const lx = tgt.localBounds.min[0] + u * tgt.localBounds.size[0];
@@ -542,14 +880,13 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
             const ly = tgt.localBounds.max[1];
             const wp = mat4.transformPoint(tgt.matrix, [lx, ly, lz]);
             subj.pos = [wp[0] + off[0], wp[1] - bottomOffset + off[1], wp[2] + off[2]];
-            if (c.alignYaw) subj.rot[1] = tgt.rot[1];
           } else {
-            subj.pos = [
-              tgt.worldBounds.center[0] + off[0],
-              tgt.worldBounds.max[1] - bottomOffset + off[1],
-              tgt.worldBounds.center[2] + off[2],
-            ];
-            if (c.alignYaw) subj.rot[1] = tgt.rot[1];
+            const px = tgt.worldBounds.center[0] + off[0];
+            const pz = tgt.worldBounds.center[2] + off[2];
+            // Cast onto target's exact OBB top surface so tilted ramps place subjects on the slope (CONS-3)
+            const obbTop = obbTopYAt(tgt.obb, px, pz);
+            const surfaceY = obbTop !== null ? obbTop : tgt.worldBounds.max[1];
+            subj.pos = [px, surfaceY - bottomOffset + off[1], pz];
           }
           updateNodeDerived(subj);
           break;
@@ -565,32 +902,41 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           const gap = c.gap ?? 0;
           const off = c.offset ?? [0, 0, 0];
           const tb = tgt.worldBounds;
-          const sb = subj.localBounds;
-          const sx = subj.scale[0], sy = subj.scale[1], sz = subj.scale[2];
+          // Use rotated subject worldBounds offsets instead of unrotated localBounds (CONS-3)
+          const minOff = [
+            subj.worldBounds.min[0] - subj.pos[0],
+            subj.worldBounds.min[1] - subj.pos[1],
+            subj.worldBounds.min[2] - subj.pos[2],
+          ];
+          const maxOff = [
+            subj.worldBounds.max[0] - subj.pos[0],
+            subj.worldBounds.max[1] - subj.pos[1],
+            subj.worldBounds.max[2] - subj.pos[2],
+          ];
 
           if (side === '+x') {
-            subj.pos[0] = tb.max[0] - sb.min[0] * sx + gap + off[0];
+            subj.pos[0] = tb.max[0] - minOff[0] + gap + off[0];
             subj.pos[1] = tb.center[1] + off[1];
             subj.pos[2] = tb.center[2] + off[2];
           } else if (side === '-x') {
-            subj.pos[0] = tb.min[0] - sb.max[0] * sx - gap + off[0];
+            subj.pos[0] = tb.min[0] - maxOff[0] - gap + off[0];
             subj.pos[1] = tb.center[1] + off[1];
             subj.pos[2] = tb.center[2] + off[2];
           } else if (side === '+z') {
             subj.pos[0] = tb.center[0] + off[0];
             subj.pos[1] = tb.center[1] + off[1];
-            subj.pos[2] = tb.max[2] - sb.min[2] * sz + gap + off[2];
+            subj.pos[2] = tb.max[2] - minOff[2] + gap + off[2];
           } else if (side === '-z') {
             subj.pos[0] = tb.center[0] + off[0];
             subj.pos[1] = tb.center[1] + off[1];
-            subj.pos[2] = tb.min[2] - sb.max[2] * sz - gap + off[2];
+            subj.pos[2] = tb.min[2] - maxOff[2] - gap + off[2];
           } else if (side === '+y') {
             subj.pos[0] = tb.center[0] + off[0];
-            subj.pos[1] = tb.max[1] - sb.min[1] * sy + gap + off[1];
+            subj.pos[1] = tb.max[1] - minOff[1] + gap + off[1];
             subj.pos[2] = tb.center[2] + off[2];
           } else if (side === '-y') {
             subj.pos[0] = tb.center[0] + off[0];
-            subj.pos[1] = tb.min[1] - sb.max[1] * sy - gap + off[1];
+            subj.pos[1] = tb.min[1] - maxOff[1] - gap + off[1];
             subj.pos[2] = tb.center[2] + off[2];
           }
           updateNodeDerived(subj);
@@ -598,25 +944,42 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
         }
 
         case 'span': {
+          const rFrom = resolveAnchorPoint(c.from, nodeMap, env);
+          const rTo = resolveAnchorPoint(c.to, nodeMap, env);
+          if (!rFrom.ok || !rTo.ok) {
+            if (isFinalPass) {
+              reportRefErrorOnce(`span_ref:${cIdx}`, {
+                code: 'UNKNOWN_REFERENCE',
+                severity: 'error',
+                subject: subj.id,
+                kind: 'span',
+                message: `Constraint span on "${subj.id}": ${!rFrom.ok ? rFrom.reason : rTo.reason}`,
+              });
+            }
+            break;
+          }
+          const pFrom = rFrom.pos;
+          const pTo = rTo.pos;
+          if (rFrom.nodeId) contactPairs.add(pairKey(subj.id, rFrom.nodeId));
+          if (rTo.nodeId) contactPairs.add(pairKey(subj.id, rTo.nodeId));
           if (locked) break;
-          const pFrom = resolveAnchorPoint(c.from, nodeMap, env);
-          const pTo = resolveAnchorPoint(c.to, nodeMap, env);
-          if (c.from?.node) contactPairs.add(pairKey(subj.id, c.from.node));
-          if (c.to?.node) contactPairs.add(pairKey(subj.id, c.to.node));
 
           const dx = pTo[0] - pFrom[0];
           const dy = pTo[1] - pFrom[1];
           const dz = pTo[2] - pFrom[2];
           const horizLen = Math.hypot(dx, dz) || 1;
           const spanLen = Math.hypot(dx, dy, dz) || 1;
+          const deckLen = c.slopePitch ? spanLen : horizLen;
 
-          // Forward along +Z in local frame -> yaw = atan2(dx, dz)
-          // Check mat4.fromTRS([0,0,0], [0, yaw, 0]): local +Z maps to (+sin(yaw), 0, +cos(yaw)) = (dx/h, 0, dz/h)!
-          // Local +X maps to (+cos(yaw), 0, -sin(yaw)) = right vector!
           const yaw = Math.atan2(dx, dz);
-          const forward = [dx / horizLen, 0, dz / horizLen];
+          const pitch = c.slopePitch ? -Math.atan2(dy, horizLen) : 0;
+          const forward = c.slopePitch
+            ? [dx / spanLen, dy / spanLen, dz / spanLen]
+            : [dx / horizLen, 0, dz / horizLen];
           const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
-          const up = [0, 1, 0];
+          const rotMat = mat4.fromTRS([0, 0, 0], [pitch, yaw, 0], [1, 1, 1]);
+          // Deck normal in world space (exact for both horizontal and pitched spans, CONS-5)
+          const up = [rotMat[4], rotMat[5], rotMat[6]];
 
           const width = c.width ?? subj.params?.width ?? subj.localBounds.size[0];
           const thickness = c.deckThickness ?? subj.params?.thickness ?? subj.localBounds.size[1];
@@ -625,28 +988,33 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
 
           // Update local bounds to exact span dimensions (centered at origin, deck top at +thickness/2)
           subj.localBounds = {
-            min: [-width * 0.5, -thickness * 0.5, -horizLen * 0.5],
-            max: [width * 0.5, thickness * 0.5, horizLen * 0.5],
-            size: [width, thickness, horizLen],
+            min: [-width * 0.5, -thickness * 0.5, -deckLen * 0.5],
+            max: [width * 0.5, thickness * 0.5, deckLen * 0.5],
+            size: [width, thickness, deckLen],
             center: [0, 0, 0],
-            radius: Math.hypot(width, thickness, horizLen) * 0.5,
+            radius: Math.hypot(width, thickness, deckLen) * 0.5,
           };
 
-          const midY = (pFrom[1] + pTo[1]) * 0.5 - thickness * 0.5 + elevOffset;
-          subj.pos = [
-            (pFrom[0] + pTo[0]) * 0.5 + right[0] * lateralShift,
-            midY,
-            (pFrom[2] + pTo[2]) * 0.5 + right[2] * lateralShift,
+          const mid = [
+            (pFrom[0] + pTo[0]) * 0.5,
+            (pFrom[1] + pTo[1]) * 0.5,
+            (pFrom[2] + pTo[2]) * 0.5,
           ];
-          subj.rot = [c.slopePitch ? -Math.atan2(dy, horizLen) : 0, yaw, 0];
+          // Offset along deck's own surface normal so top abutment sockets hit pFrom & pTo EXACTLY (CONS-5)
+          subj.pos = [
+            mid[0] - up[0] * (thickness * 0.5) + right[0] * lateralShift,
+            mid[1] - up[1] * (thickness * 0.5) + elevOffset,
+            mid[2] - up[2] * (thickness * 0.5) + right[2] * lateralShift,
+          ];
+          subj.rot = [pitch, yaw, 0];
           subj.scale = [1, 1, 1];
 
           // Auto-register semantic deck & railing sockets on the span
           subj.sockets = {
             ...subj.sockets,
             deck_center: { pos: [0, thickness * 0.5, 0], normal: [0, 1, 0] },
-            start_abutment: { pos: [0, thickness * 0.5, -horizLen * 0.5], normal: [0, 1, 0] },
-            end_abutment: { pos: [0, thickness * 0.5, horizLen * 0.5], normal: [0, 1, 0] },
+            start_abutment: { pos: [0, thickness * 0.5, -deckLen * 0.5], normal: [0, 1, 0] },
+            end_abutment: { pos: [0, thickness * 0.5, deckLen * 0.5], normal: [0, 1, 0] },
             rail_left: { pos: [-width * 0.5, thickness * 0.5, 0], normal: [-1, 0, 0] },
             rail_right: { pos: [width * 0.5, thickness * 0.5, 0], normal: [1, 0, 0] },
             rail_west: { pos: [-width * 0.5, thickness * 0.5, 0], normal: [-1, 0, 0] },
@@ -654,32 +1022,57 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           };
 
           const deckTopCenter = [
-            subj.pos[0],
-            subj.pos[1] + thickness * 0.5,
-            subj.pos[2],
+            subj.pos[0] + up[0] * (thickness * 0.5),
+            subj.pos[1] + up[1] * (thickness * 0.5),
+            subj.pos[2] + up[2] * (thickness * 0.5),
           ];
+          const abutmentDeltaY = Math.abs(pTo[1] - pFrom[1]);
           subj.spanFrame = {
             from: pFrom,
             to: pTo,
-            length: horizLen,
+            length: deckLen,
+            horizLength: horizLen,
             spanLength3D: spanLen,
             width,
             thickness,
             lateralShift,
             yaw,
+            pitch,
             forward,
             right,
             up,
             deckTopCenter,
-            abutmentDeltaY: Math.abs(pTo[1] - pFrom[1]),
+            abutmentDeltaY,
           };
           updateNodeDerived(subj);
+          if (isFinalPass && !c.slopePitch && abutmentDeltaY > 1e-3) {
+            diagnostics.push({
+              kind: 'span_abutment_delta_y',
+              subject: subj.id,
+              abutmentDeltaY,
+              message: `Horizontal span "${subj.id}" connects anchors differing in height by ${abutmentDeltaY.toFixed(3)}m (set slopePitch: true for a pitched ramp)`,
+            });
+          }
           break;
         }
 
         case 'facing': {
+          const rTgt = resolveAnchorPoint(c.target, nodeMap, env);
+          if (!rTgt.ok) {
+            if (isFinalPass) {
+              reportRefErrorOnce(`facing_ref:${cIdx}`, {
+                code: 'UNKNOWN_REFERENCE',
+                severity: 'error',
+                subject: subj.id,
+                target: c.target,
+                kind: 'facing',
+                message: `Constraint facing on "${subj.id}": ${rTgt.reason}`,
+              });
+            }
+            break;
+          }
           if (locked) break;
-          const targetPos = resolveAnchorPoint(c.target, nodeMap, env);
+          const targetPos = rTgt.pos;
           const dx = targetPos[0] - subj.pos[0];
           const dy = targetPos[1] - subj.pos[1];
           const dz = targetPos[2] - subj.pos[2];
@@ -716,27 +1109,36 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
 
         case 'coaxial': {
           const tgt = nodeMap.get(c.target);
-          if (!tgt || locked) break;
-          const axis = c.axis ?? subj.gear?.axis ?? tgt.gear?.axis ?? 'y';
-          const off = c.axialOffset ?? 0;
-          if (axis === 'y') {
-            subj.pos[0] = tgt.pos[0];
-            subj.pos[2] = tgt.pos[2];
-            if (c.axialOffset !== undefined) subj.pos[1] = tgt.pos[1] + off;
-          } else if (axis === 'z') {
-            subj.pos[0] = tgt.pos[0];
-            subj.pos[1] = tgt.pos[1];
-            if (c.axialOffset !== undefined) subj.pos[2] = tgt.pos[2] + off;
-          } else if (axis === 'x') {
-            subj.pos[1] = tgt.pos[1];
-            subj.pos[2] = tgt.pos[2];
-            if (c.axialOffset !== undefined) subj.pos[0] = tgt.pos[0] + off;
-          }
-          if (c.lockRotation) {
-            const aIdx = axis === 'x' ? 0 : axis === 'z' ? 2 : 1;
-            subj.rot[aIdx] = tgt.rot[aIdx] + (c.phase ?? 0);
-          }
+          if (!tgt) break;
           contactPairs.add(pairKey(subj.id, tgt.id));
+          if (locked) break;
+          const axis = c.axis ?? subj.gear?.axis ?? tgt.gear?.axis ?? 'y';
+          const aIdx = axis === 'x' ? 0 : axis === 'z' ? 2 : 1;
+          // Transform target's local axis into world space so coaxial works on rotated axles (CONS-10)
+          const rTgt = mat4.fromTRS([0, 0, 0], tgt.rot, [1, 1, 1]);
+          const worldAxis = norm3([rTgt[aIdx * 4], rTgt[aIdx * 4 + 1], rTgt[aIdx * 4 + 2]]);
+          const axialCoord = c.axialOffset !== undefined
+            ? c.axialOffset
+            : vec3.dot(vec3.sub(subj.pos, tgt.pos), worldAxis);
+          subj.pos = [
+            tgt.pos[0] + worldAxis[0] * axialCoord,
+            tgt.pos[1] + worldAxis[1] * axialCoord,
+            tgt.pos[2] + worldAxis[2] * axialCoord,
+          ];
+          const tgtHasRot = Math.abs(tgt.rot[0]) > 1e-7 || Math.abs(tgt.rot[1]) > 1e-7 || Math.abs(tgt.rot[2]) > 1e-7;
+          if (c.lockRotation) {
+            const spinRot = [0, 0, 0];
+            spinRot[aIdx] = c.phase ?? 0;
+            const rCombined = mulRot3(rTgt, mat4.fromTRS([0, 0, 0], spinRot, [1, 1, 1]));
+            subj.rot = mat4ToEulerYXZ(rCombined);
+          } else if (tgtHasRot) {
+            // Align subject frame to target axis orientation while preserving subject spin
+            const spinRot = [0, 0, 0];
+            const prevSpin = subj._coaxialSpin ?? (subj._coaxialSpin = subj.rot[aIdx]);
+            spinRot[aIdx] = prevSpin;
+            const rCombined = mulRot3(rTgt, mat4.fromTRS([0, 0, 0], spinRot, [1, 1, 1]));
+            subj.rot = mat4ToEulerYXZ(rCombined);
+          }
           updateNodeDerived(subj);
           break;
         }
@@ -805,13 +1207,11 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           const teethA = c.teethA ?? gA?.teeth ?? 1;
           const teethB = c.teethB ?? gB?.teeth ?? 1;
 
-          // Reuse tangent-computed phaseOffset if no explicit phase was provided
           let phase = c.phase;
           if (phase === undefined) {
             if (subj.kinematics?.drivenBy === tgt.id && subj.kinematics.phaseOffset !== undefined) {
               phase = subj.kinematics.phaseOffset;
             } else if (gA && gB) {
-              // Infer meshing angle theta from current relative positions!
               const dx = subj.pos[0] - tgt.pos[0];
               const dy = subj.pos[1] - tgt.pos[1];
               const dz = subj.pos[2] - tgt.pos[2];
@@ -849,6 +1249,20 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
 
         case 'revolute': {
           const tgt = c.target ? nodeMap.get(c.target) : null;
+          if (tgt && c.socket && !tgt.worldSockets[c.socket]) {
+            if (isFinalPass) {
+              reportRefErrorOnce(`rev_sock:${cIdx}`, {
+                code: 'UNKNOWN_REFERENCE',
+                severity: 'error',
+                subject: subj.id,
+                target: `${tgt.id}.${c.socket}`,
+                kind: 'revolute',
+                message: `Constraint revolute on "${subj.id}" references unknown socket "${c.socket}" on "${tgt.id}"`,
+              });
+            }
+            break;
+          }
+          if (tgt) contactPairs.add(pairKey(subj.id, tgt.id));
           if (locked) break;
           const pivot = c.pivot
             ? [...c.pivot]
@@ -860,13 +1274,24 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           let angle = c.angle ?? subj.rot[aIdx];
           if (c.minAngle !== undefined) angle = Math.max(c.minAngle, angle);
           if (c.maxAngle !== undefined) angle = Math.min(c.maxAngle, angle);
-          subj.rot[aIdx] = angle;
+
+          // Compose hinge rotation inside target's rotated frame when target is present (CONS-10)
+          const hingeRot = [0, 0, 0];
+          hingeRot[aIdx] = angle;
+          let rotMat;
+          if (tgt) {
+            const rTgt = mat4.fromTRS([0, 0, 0], tgt.rot, [1, 1, 1]);
+            const rLocal = mat4.fromTRS([0, 0, 0], hingeRot, [1, 1, 1]);
+            rotMat = mulRot3(rTgt, rLocal);
+            subj.rot = mat4ToEulerYXZ(rotMat);
+          } else {
+            subj.rot[aIdx] = angle;
+            rotMat = mat4.fromTRS([0, 0, 0], subj.rot, [1, 1, 1]);
+          }
 
           const arm = c.armOffset ?? [0, 0, 0];
-          const rotMat = mat4.fromTRS([0, 0, 0], subj.rot, [1, 1, 1]);
           const rArm = mat4.transformPoint(rotMat, arm);
           subj.pos = [pivot[0] + rArm[0], pivot[1] + rArm[1], pivot[2] + rArm[2]];
-          if (tgt) contactPairs.add(pairKey(subj.id, tgt.id));
           updateNodeDerived(subj);
           break;
         }
@@ -877,16 +1302,14 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
           const tgt = nodeMap.get(c.target);
           if (!tgt) break;
           const req = c.minDistance ?? c.margin ?? c.radius ?? 0.5;
-          const res = testObbPinClearance(tgt.obb, subj.pos, req);
-          // Or OBB-to-OBB expanded margin check
-          const obbRes = testObbOverlap(
-            { ...tgt.obb, halfExtents: tgt.obb.halfExtents.map((h) => h + req) },
-            subj.obb,
-            1e-5
-          );
-          if (obbRes.overlaps) {
+          // Use exact Euclidean OBB-to-OBB distance (CONS-10)
+          const distRes = computeObbDistance(tgt.obb, subj.obb);
+          const gap = distRes.distance;
+          if (gap < req - 1e-5) {
+            const pen = req - gap;
+            const pushVec = vec3.scale(distRes.direction, pen);
             if (c.mode === 'resolve' && !locked) {
-              subj.pos = vec3.add(subj.pos, obbRes.penetrationVector);
+              subj.pos = vec3.add(subj.pos, pushVec);
               updateNodeDerived(subj);
             } else {
               conflicts.push({
@@ -895,13 +1318,12 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
                 subject: subj.id,
                 target: tgt.id,
                 requiredClearance: req,
-                penetrationDepth: obbRes.penetrationDepth,
-                penetrationVector: obbRes.penetrationVector,
-                message: `Node "${subj.id}" violates ${c.kind} margin (${req.toFixed(3)}m) against "${tgt.id}" by ${obbRes.penetrationDepth.toFixed(3)}m`,
+                actualDistance: Math.max(0, gap),
+                penetrationDepth: pen,
+                penetrationVector: pushVec,
+                message: `Node "${subj.id}" violates ${c.kind} margin (${req.toFixed(3)}m) against "${tgt.id}" by ${pen.toFixed(3)}m`,
               });
             }
-          } else if (res.violated) {
-            diagnostics.push({ kind: 'clearance_near', subject: subj.id, target: tgt.id, distance: res.distance });
           }
           break;
         }
@@ -922,10 +1344,127 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
       if (!host || !host.worldSockets[sockName]) continue;
       const sock = host.worldSockets[sockName];
       const off = pin.offset ?? [0, 0, 0];
-      const bottomOffset = node.localBounds.min[1] * node.scale[1];
+      const bottomOffset = node.worldBounds.min[1] - node.pos[1];
       node.pos = [sock.pos[0] + off[0], sock.pos[1] - bottomOffset + off[1], sock.pos[2] + off[2]];
       contactPairs.add(pairKey(node.id, host.id));
       updateNodeDerived(node);
+    }
+  }
+
+  // ============================================================================
+  // 4b. POST-SOLVE CONSTRAINT VERIFICATION (CONS-2: report UNSATISFIED conflicts)
+  // ============================================================================
+  const satTol = 2e-3;
+  for (const c of validConstraints) {
+    const subj = nodeMap.get(c.subject);
+    if (!subj) continue;
+    switch (c.kind) {
+      case 'ground': {
+        const h = typeof env.sampleHeight === 'function' ? env.sampleHeight(subj.pos[0], subj.pos[2]) : 0;
+        const sink = c.sink ?? 0;
+        const err = Math.abs(subj.worldBounds.min[1] - (h - sink));
+        if (err > satTol) {
+          conflicts.push({
+            code: 'UNSATISFIED',
+            severity: 'error',
+            subject: subj.id,
+            kind: 'ground',
+            errorMeters: err,
+            message: `Constraint ground("${subj.id}") unsatisfied by ${err.toFixed(4)}m`,
+          });
+        }
+        break;
+      }
+      case 'on': {
+        const tgt = nodeMap.get(c.target);
+        if (!tgt || (c.socket && !tgt.worldSockets[c.socket])) break;
+        const off = c.offset ?? [0, 0, 0];
+        let wantX, wantSurfY, wantZ;
+        if (c.socket && tgt.worldSockets[c.socket]) {
+          const sock = tgt.worldSockets[c.socket];
+          wantX = sock.pos[0] + off[0];
+          wantSurfY = sock.pos[1] + off[1];
+          wantZ = sock.pos[2] + off[2];
+        } else if (c.uv) {
+          const [u, v] = c.uv;
+          const wp = mat4.transformPoint(tgt.matrix, [
+            tgt.localBounds.min[0] + u * tgt.localBounds.size[0],
+            tgt.localBounds.max[1],
+            tgt.localBounds.min[2] + v * tgt.localBounds.size[2],
+          ]);
+          wantX = wp[0] + off[0];
+          wantSurfY = wp[1] + off[1];
+          wantZ = wp[2] + off[2];
+        } else {
+          wantX = tgt.worldBounds.center[0] + off[0];
+          wantZ = tgt.worldBounds.center[2] + off[2];
+          const obbTop = obbTopYAt(tgt.obb, wantX, wantZ);
+          wantSurfY = (obbTop !== null ? obbTop : tgt.worldBounds.max[1]) + off[1];
+        }
+        const err = Math.hypot(subj.pos[0] - wantX, subj.worldBounds.min[1] - wantSurfY, subj.pos[2] - wantZ);
+        if (err > satTol) {
+          conflicts.push({
+            code: 'UNSATISFIED',
+            severity: 'error',
+            subject: subj.id,
+            target: tgt.id,
+            kind: 'on',
+            errorMeters: err,
+            message: `Constraint on("${subj.id}", "${tgt.id}") unsatisfied by ${err.toFixed(4)}m`,
+          });
+        }
+        break;
+      }
+      case 'against': {
+        const tgt = nodeMap.get(c.target);
+        if (!tgt) break;
+        const side = (c.side ?? '+x').toLowerCase();
+        const gap = c.gap ?? 0;
+        const off = c.offset ?? [0, 0, 0];
+        const tb = tgt.worldBounds;
+        let err = 0;
+        if (side === '+x') err = Math.hypot(subj.worldBounds.min[0] - (tb.max[0] + gap + off[0]), subj.pos[1] - (tb.center[1] + off[1]), subj.pos[2] - (tb.center[2] + off[2]));
+        else if (side === '-x') err = Math.hypot(subj.worldBounds.max[0] - (tb.min[0] - gap + off[0]), subj.pos[1] - (tb.center[1] + off[1]), subj.pos[2] - (tb.center[2] + off[2]));
+        else if (side === '+z') err = Math.hypot(subj.pos[0] - (tb.center[0] + off[0]), subj.pos[1] - (tb.center[1] + off[1]), subj.worldBounds.min[2] - (tb.max[2] + gap + off[2]));
+        else if (side === '-z') err = Math.hypot(subj.pos[0] - (tb.center[0] + off[0]), subj.pos[1] - (tb.center[1] + off[1]), subj.worldBounds.max[2] - (tb.min[2] - gap + off[2]));
+        else if (side === '+y') err = Math.hypot(subj.pos[0] - (tb.center[0] + off[0]), subj.worldBounds.min[1] - (tb.max[1] + gap + off[1]), subj.pos[2] - (tb.center[2] + off[2]));
+        else if (side === '-y') err = Math.hypot(subj.pos[0] - (tb.center[0] + off[0]), subj.worldBounds.max[1] - (tb.min[1] - gap + off[1]), subj.pos[2] - (tb.center[2] + off[2]));
+        if (err > satTol) {
+          conflicts.push({
+            code: 'UNSATISFIED',
+            severity: 'error',
+            subject: subj.id,
+            target: tgt.id,
+            kind: 'against',
+            errorMeters: err,
+            message: `Constraint against("${subj.id}", "${tgt.id}", ${side}) unsatisfied by ${err.toFixed(4)}m`,
+          });
+        }
+        break;
+      }
+      case 'avoid':
+      case 'clearance': {
+        if (c.mode !== 'resolve') break; // non-resolve already pushed violation during final pass
+        const tgt = nodeMap.get(c.target);
+        if (!tgt) break;
+        const req = c.minDistance ?? c.margin ?? c.radius ?? 0.5;
+        const distRes = computeObbDistance(tgt.obb, subj.obb);
+        if (distRes.distance < req - satTol) {
+          const err = req - distRes.distance;
+          conflicts.push({
+            code: 'UNSATISFIED',
+            severity: 'error',
+            subject: subj.id,
+            target: tgt.id,
+            kind: c.kind,
+            requiredClearance: req,
+            actualDistance: Math.max(0, distRes.distance),
+            errorMeters: err,
+            message: `Constraint ${c.kind}("${subj.id}", "${tgt.id}", minDistance=${req}m) could not be resolved; remaining deficit ${err.toFixed(4)}m`,
+          });
+        }
+        break;
+      }
     }
   }
 
@@ -1010,6 +1549,9 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     const phaseSum = wrapMod1((theta - a.rot[aIdx]) / tauA + (theta + Math.PI - b.rot[aIdx]) / tauB);
     const phaseErr = Math.abs(phaseSum - 0.5); // 0 = exact tooth-into-valley center!
 
+    const moduleMismatch = a.gear && b.gear &&
+      Math.abs(a.gear.module - b.gear.module) > Math.max(1e-6, Math.min(a.gear.module, b.gear.module) * 1e-3);
+
     diagnostics.push({
       kind: 'gear_mesh_check',
       gearA: a.id,
@@ -1018,10 +1560,20 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
       actualDistance: dist,
       distanceError: distErr,
       phaseError: phaseErr,
-      interleaved: phaseErr < 0.08,
+      interleaved: !moduleMismatch && phaseErr < 0.08,
     });
 
-    if (dist < expectedDist - Math.max(1e-5, (rA + rB) * 0.005)) {
+    if (moduleMismatch) {
+      conflicts.push({
+        code: 'GEAR_MODULE_MISMATCH',
+        severity: 'error',
+        gearA: a.id,
+        gearB: b.id,
+        moduleA: a.gear.module,
+        moduleB: b.gear.module,
+        message: `Gears "${a.id}" (module=${a.gear.module}) and "${b.id}" (module=${b.gear.module}) have incompatible modules and cannot mesh`,
+      });
+    } else if (dist < expectedDist - Math.max(1e-5, (rA + rB) * 0.005)) {
       const pen = expectedDist - dist;
       const dir = dist > 1e-9
         ? (axis === 'z' ? [dx / dist, dy / dist, 0] : axis === 'x' ? [0, dy / dist, dz / dist] : [dx / dist, 0, dz / dist])
@@ -1101,101 +1653,172 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
 // ============================================================================
 // 5. DETERMINISTIC A* CAPSULE-SWEPT REACHABILITY & BRIDGE ABUTMENT VERIFIER
 // ============================================================================
+function obbVerticalBounds(obb) {
+  const halfY =
+    Math.abs(obb.axes[0][1]) * obb.halfExtents[0] +
+    Math.abs(obb.axes[1][1]) * obb.halfExtents[1] +
+    Math.abs(obb.axes[2][1]) * obb.halfExtents[2];
+  return [obb.center[1] - halfY, obb.center[1] + halfY];
+}
+
+// Segment vs horizontally-expanded OBB with vertical capsule range check (CONS-8)
+function segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, radius, capsuleHeight) {
+  const obb = ob.obb;
+  const minFootY = Math.min(y0, y1);
+  const maxFootY = Math.max(y0, y1);
+  // Skip obstacles entirely above the capsule head or below the capsule feet
+  if (ob.minY >= maxFootY + capsuleHeight - 1e-4 || ob.maxY <= minFootY + 1e-4) {
+    return false;
+  }
+  // Transform segment endpoints into OBB local frame and run exact 3D slab test against expanded box
+  const p0x = x0 - obb.center[0], p0y = (y0 + capsuleHeight * 0.5) - obb.center[1], p0z = z0 - obb.center[2];
+  const p1x = x1 - obb.center[0], p1y = (y1 + capsuleHeight * 0.5) - obb.center[1], p1z = z1 - obb.center[2];
+  let tMin = 0, tMax = 1;
+  for (let i = 0; i < 3; i++) {
+    const ax = obb.axes[i];
+    const l0 = p0x * ax[0] + p0y * ax[1] + p0z * ax[2];
+    const l1 = p1x * ax[0] + p1y * ax[1] + p1z * ax[2];
+    const horizComp = Math.hypot(ax[0], ax[2]);
+    const vertComp = Math.abs(ax[1]);
+    const h = obb.halfExtents[i] + radius * horizComp + (capsuleHeight * 0.5) * vertComp;
+    const d = l1 - l0;
+    if (Math.abs(d) < 1e-12) {
+      if (Math.abs(l0) > h) return false;
+    } else {
+      let t0 = (-h - l0) / d;
+      let t1 = (h - l0) / d;
+      if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+      if (t0 > tMin) tMin = t0;
+      if (t1 < tMax) tMax = t1;
+      if (tMin > tMax) return false;
+    }
+  }
+  return true;
+}
+
 function normalizeWalkableBox(box, idx) {
   const id = box.id ?? `walkable_${idx}`;
+  let obb;
   if (box.obb) {
-    return { id, obb: box.obb, topY: box.topY ?? (box.obb.center[1] + box.obb.halfExtents[1]) };
-  }
-  if (box.center && box.axes && box.halfExtents) {
-    return {
-      id,
-      obb: { center: box.center, axes: box.axes, halfExtents: box.halfExtents },
-      topY: box.topY ?? (box.center[1] + box.halfExtents[1]),
-    };
-  }
-  if (box.center && box.halfExtents) {
+    obb = box.obb;
+  } else if (box.center && box.axes && box.halfExtents) {
+    obb = { center: box.center, axes: box.axes, halfExtents: box.halfExtents };
+  } else if (box.center && box.halfExtents) {
     const yaw = box.yaw ?? 0;
     const cy = Math.cos(yaw), sy = Math.sin(yaw);
-    const obb = {
+    obb = {
       center: box.center,
       axes: [[cy, 0, -sy], [0, 1, 0], [sy, 0, cy]],
       halfExtents: box.halfExtents,
     };
-    return { id, obb, topY: box.topY ?? (box.center[1] + box.halfExtents[1]) };
+  } else {
+    const min = box.min, max = box.max;
+    const center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
+    const halfExtents = [(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5, (max[2] - min[2]) * 0.5];
+    obb = { center, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], halfExtents };
   }
-  // AABB { min, max }
-  const min = box.min, max = box.max;
-  const center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
-  const halfExtents = [(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5, (max[2] - min[2]) * 0.5];
-  return {
-    id,
-    obb: { center, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], halfExtents },
-    topY: box.topY ?? max[1],
-  };
+  const [minY, maxY] = obbVerticalBounds(obb);
+  const explicitTopY = box.topY ?? null;
+  return { id, obb, minY, maxY, topY: explicitTopY ?? maxY, explicitTopY };
 }
 
-function pointInWalkableBoxXZ(x, z, wb, margin = 0) {
-  const obb = wb.obb;
-  const dx = x - obb.center[0];
-  const dz = z - obb.center[2];
-  const lx = dx * obb.axes[0][0] + dz * obb.axes[0][2];
-  const lz = dx * obb.axes[2][0] + dz * obb.axes[2][2];
-  return Math.abs(lx) <= obb.halfExtents[0] - margin && Math.abs(lz) <= obb.halfExtents[2] + 0.05;
+function sampleWalkableBoxTopY(x, z, wb, margin = 0) {
+  // Determine lateral (narrower horizontal) axis vs longitudinal axis so margin shrinks only deck width
+  const h0 = wb.obb.halfExtents[0] * Math.hypot(wb.obb.axes[0][0], wb.obb.axes[0][2]);
+  const h2 = wb.obb.halfExtents[2] * Math.hypot(wb.obb.axes[2][0], wb.obb.axes[2][2]);
+  const m0 = h0 <= h2 ? margin : 0;
+  const m2 = h2 < h0 ? margin : 0;
+  const y = obbTopYAt(wb.obb, x, z, m0, m2);
+  if (y === null) return null;
+  // If user explicitly provided constant topY on a flat box, keep it; for tilted ramps use exact obbTopYAt(x, z)!
+  const isTilted = Math.abs(wb.obb.axes[1][1]) < 0.9999;
+  return (!isTilted && wb.explicitTopY !== null) ? wb.explicitTopY : y;
 }
 
 /**
  * Deterministic A* capsule-swept reachability check between startXZ and goalXZ,
- * supporting terrain heightfields, rotated walkable bridge decks, water clearance,
- * maxStepHeight, maxSlopeDeg, and exact bridge abutment step error diagnostics.
+ * supporting terrain heightfields, rotated/tilted walkable bridge decks & ramps,
+ * water clearance, maxStepHeight, maxSlopeDeg, vertical obstacle filtering,
+ * continuous segment obstacle sweeps, and exact bridge abutment step error diagnostics.
  */
 export function checkReachability(startXZ, goalXZ, opts = {}) {
   const {
     sampleHeight = () => 0,
     walkableBoxes = [],
     obstacles = [],
-    waterLevel = 0,
+    waterLevel = -Infinity,
     waterClearance = 0.02,
     maxStepHeight = 0.35,
     maxSlopeDeg = 42,
     gridStep = 0.5,
     capsuleRadius = 0.32,
+    capsuleHeight = 1.8,
     bounds = null,
     maxNodes = 60000,
   } = opts;
 
+  if (typeof gridStep !== 'number' || !Number.isFinite(gridStep) || gridStep <= 0) {
+    throw new RangeError(`checkReachability: gridStep must be a positive finite number, got ${gridStep}`);
+  }
+  const sX0 = startXZ?.[0], sZ0 = startXZ?.length >= 3 ? startXZ[2] : startXZ?.[1];
+  const gX0 = goalXZ?.[0], gZ0 = goalXZ?.length >= 3 ? goalXZ[2] : goalXZ?.[1];
+  if (![sX0, sZ0, gX0, gZ0].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return {
+      reachable: false,
+      path: [],
+      pathLength: 0,
+      maxObservedStep: 0,
+      maxObservedSlopeDeg: 0,
+      abutmentErrors: [],
+      blockedReason: 'INVALID_COORDINATES',
+      exploredNodes: 0,
+    };
+  }
+
   const boxes = walkableBoxes.map(normalizeWalkableBox);
   const obsBoxes = obstacles.map(normalizeWalkableBox);
-  const maxSlopeTan = Math.tan((maxSlopeDeg * Math.PI) / 180);
+  const maxSlopeTan = Math.tan((maxSlopeDeg * Math.PI) / 180) + 1e-6;
+  const waterMinY = Number.isFinite(waterLevel) ? (waterLevel + waterClearance) : -Infinity;
 
-  // Measure bridge abutment step errors at both longitudinal ends of each walkableBox
+  // Measure bridge abutment step errors along the LONG horizontal axis of each walkableBox (CONS-8)
   const abutmentErrors = [];
   for (const wb of boxes) {
     const obb = wb.obb;
-    const fwd = obb.axes[2];
-    const halfL = obb.halfExtents[2];
+    // Choose the axis with largest horizontal projection as longitudinal deck axis
+    const hProj = [0, 1, 2].map((i) => obb.halfExtents[i] * Math.hypot(obb.axes[i][0], obb.axes[i][2]));
+    const longIdx = hProj[0] >= hProj[2] ? 0 : 2;
+    const rawFwd = obb.axes[longIdx];
+    const hLen = Math.hypot(rawFwd[0], rawFwd[2]) || 1;
+    const fwdXZ = [rawFwd[0] / hLen, rawFwd[2] / hLen];
+    const halfHorizL = obb.halfExtents[longIdx] * hLen;
+
     for (const endSign of [-1, 1]) {
-      const ex = obb.center[0] + fwd[0] * (endSign * (halfL + gridStep * 0.5));
-      const ez = obb.center[2] + fwd[2] * (endSign * (halfL + gridStep * 0.5));
+      const deckEndX = obb.center[0] + fwdXZ[0] * (endSign * Math.max(0, halfHorizL - 0.02));
+      const deckEndZ = obb.center[2] + fwdXZ[1] * (endSign * Math.max(0, halfHorizL - 0.02));
+      const deckY = obbTopYAt(obb, deckEndX, deckEndZ) ?? wb.topY;
+
+      const ex = obb.center[0] + fwdXZ[0] * (endSign * (halfHorizL + gridStep * 0.5));
+      const ez = obb.center[2] + fwdXZ[1] * (endSign * (halfHorizL + gridStep * 0.5));
       const terrainY = sampleHeight(ex, ez);
-      const stepError = Math.abs(wb.topY - terrainY);
+      const stepError = Math.abs(deckY - terrainY);
       abutmentErrors.push({
         id: wb.id,
         end: endSign < 0 ? 'start' : 'end',
-        pos: [ex, wb.topY, ez],
+        pos: [ex, deckY, ez],
         terrainY,
-        deckY: wb.topY,
+        deckY,
         stepError,
-        ok: stepError <= maxStepHeight && terrainY >= waterLevel + waterClearance,
+        ok: stepError <= maxStepHeight && terrainY >= waterMinY,
       });
     }
   }
 
   // Compute search bounding box
-  const pad = Math.max(12, Math.hypot(goalXZ[0] - startXZ[0], goalXZ[1] - startXZ[1]) * 0.5);
-  const minX = bounds ? bounds.min[0] : Math.min(startXZ[0], goalXZ[0]) - pad;
-  const maxX = bounds ? bounds.max[0] : Math.max(startXZ[0], goalXZ[0]) + pad;
-  const minZ = bounds ? bounds.min[2] : Math.min(startXZ[1], goalXZ[1]) - pad;
-  const maxZ = bounds ? bounds.max[2] : Math.max(startXZ[1], goalXZ[1]) + pad;
+  const pad = Math.max(12, Math.hypot(gX0 - sX0, gZ0 - sZ0) * 0.5);
+  const minX = bounds ? bounds.min[0] : Math.min(sX0, gX0) - pad;
+  const maxX = bounds ? bounds.max[0] : Math.max(sX0, gX0) + pad;
+  const minZ = bounds ? bounds.min[2] : Math.min(sZ0, gZ0) - pad;
+  const maxZ = bounds ? bounds.max[2] : Math.max(sZ0, gZ0) + pad;
 
   const toGrid = (x, z) => [Math.round((x - minX) / gridStep), Math.round((z - minZ) / gridStep)];
   const toWorldXZ = (gx, gz) => [minX + gx * gridStep, minZ + gz * gridStep];
@@ -1205,42 +1828,103 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   const layerCount = boxes.length + 1; // layer 0 = terrain, layer 1..N = walkableBoxes[0..N-1]
   const stateKey = (gx, gz, layer) => (gz * cols + gx) * layerCount + layer;
 
-  // Return ALL valid walkable surfaces at (x, z) so A* can step onto bridges/ramps cleanly
-  // without getting trapped on terrain slopes underneath a bridge deck.
+  const pointBlockedByObs = (x, y, z) => {
+    for (const ob of obsBoxes) {
+      if (ob.minY >= y + capsuleHeight - 1e-4 || ob.maxY <= y + 1e-4) continue;
+      if (testObbPinClearance(ob.obb, [x, y + capsuleHeight * 0.5, z], capsuleRadius, { horizontalOnly: true }).violated) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Return ALL valid walkable surfaces at (x, z) (evaluating tilted ramp planes at (x, z), CONS-8)
   const sampleSurfaces = (x, z) => {
     const out = [];
     const ty = sampleHeight(x, z);
-    if (ty >= waterLevel + waterClearance) {
-      let blocked = false;
-      for (const ob of obsBoxes) {
-        if (testObbPinClearance(ob.obb, [x, ty, z], capsuleRadius, { horizontalOnly: true }).violated) {
-          blocked = true;
-          break;
-        }
-      }
-      if (!blocked) out.push({ layer: 0, y: ty });
+    if (Number.isFinite(ty) && ty >= waterMinY && !pointBlockedByObs(x, ty, z)) {
+      out.push({ layer: 0, y: ty });
     }
     for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
       const wb = boxes[bIdx];
-      const margin = Math.min(capsuleRadius * 0.45, wb.obb.halfExtents[0] * 0.35);
-      if (pointInWalkableBoxXZ(x, z, wb, margin)) {
-        let blocked = false;
-        for (const ob of obsBoxes) {
-          if (testObbPinClearance(ob.obb, [x, wb.topY, z], capsuleRadius, { horizontalOnly: true }).violated) {
-            blocked = true;
-            break;
-          }
-        }
-        if (!blocked) out.push({ layer: bIdx + 1, y: wb.topY });
+      const minHalfHoriz = Math.min(
+        wb.obb.halfExtents[0] * Math.hypot(wb.obb.axes[0][0], wb.obb.axes[0][2]),
+        wb.obb.halfExtents[2] * Math.hypot(wb.obb.axes[2][0], wb.obb.axes[2][2])
+      );
+      const margin = Math.min(capsuleRadius * 0.45, minHalfHoriz * 0.35);
+      const topY = sampleWalkableBoxTopY(x, z, wb, margin);
+      if (topY !== null && topY >= waterMinY && !pointBlockedByObs(x, topY, z)) {
+        out.push({ layer: bIdx + 1, y: topY });
       }
     }
     return out;
   };
 
-  const [sx, sz] = toGrid(startXZ[0], startXZ[1]);
-  const [gxGoal, gzGoal] = toGrid(goalXZ[0], goalXZ[1]);
+  // Validate continuous transition between (x0, y0, z0, layer0) and (x1, y1, z1, layer1):
+  // - Checks segment against all obstacles (prevents tunneling thin walls at large gridStep, CONS-8)
+  // - Distinguishes smooth slopes (<= maxSlopeDeg) from sudden steps/cliffs (> maxStepHeight) (CONS-7)
+  const canTraverse = (x0, y0, z0, layer0, x1, y1, z1, layer1, stepDist) => {
+    for (const ob of obsBoxes) {
+      if (segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, capsuleRadius, capsuleHeight)) {
+        return false;
+      }
+    }
+    const dyTotal = Math.abs(y1 - y0);
+    if (stepDist < 1e-6) return dyTotal <= maxStepHeight;
 
-  const startSurfs = sampleSurfaces(startXZ[0], startXZ[1]);
+    if (layer0 === layer1) {
+      // Same surface: sub-sample along the segment to verify smooth slope vs trench/cliff!
+      const subCount = Math.max(2, Math.ceil(stepDist / Math.min(0.2, Math.max(0.05, capsuleRadius * 0.5))));
+      let prevY = y0;
+      const subDist = stepDist / subCount;
+      for (let s = 1; s <= subCount; s++) {
+        const t = s / subCount;
+        const sx = x0 + (x1 - x0) * t;
+        const sz = z0 + (z1 - z0) * t;
+        let curY;
+        if (s === subCount) {
+          curY = y1;
+        } else if (layer0 === 0) {
+          curY = sampleHeight(sx, sz);
+          if (!Number.isFinite(curY) || curY < waterMinY) return false;
+        } else {
+          curY = sampleWalkableBoxTopY(sx, sz, boxes[layer0 - 1], 0);
+          if (curY === null || curY < waterMinY) return false;
+        }
+        const subDy = Math.abs(curY - prevY);
+        // Allowed if within slope limit; if steeper than slope limit, only allowed if small step <= maxStepHeight
+        if (subDy / subDist > maxSlopeTan && subDy > maxStepHeight) {
+          return false;
+        }
+        prevY = curY;
+      }
+      // Overall segment slope check (continuous ramp <= maxSlopeDeg passes regardless of gridStep!)
+      if (dyTotal / stepDist > maxSlopeTan && dyTotal > maxStepHeight) {
+        return false;
+      }
+      // Also guard against traversing sideways/diagonally across an unwalkably steep (> maxSlopeDeg) hillside
+      if (layer0 === 0) {
+        const span = Math.max(0.5, gridStep);
+        const half = span * 0.5;
+        const mx = (x0 + x1) * 0.5, mz = (z0 + z1) * 0.5;
+        const gx = Math.abs(sampleHeight(mx + half, mz) - sampleHeight(mx - half, mz));
+        const gz = Math.abs(sampleHeight(mx, mz + half) - sampleHeight(mx, mz - half));
+        const gMag = Math.hypot(gx, gz);
+        if (gMag > maxStepHeight && gMag / span > maxSlopeTan) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Layer transition (e.g. terrain <-> bridge/ramp): must respect maxStepHeight AND slope limit
+    return dyTotal <= maxStepHeight && (dyTotal / stepDist <= maxSlopeTan || dyTotal <= maxStepHeight);
+  };
+
+  const [sx, sz] = toGrid(sX0, sZ0);
+  const [gxGoal, gzGoal] = toGrid(gX0, gZ0);
+
+  const startSurfs = sampleSurfaces(sX0, sZ0);
   if (startSurfs.length === 0) {
     return {
       reachable: false,
@@ -1253,7 +1937,7 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
       exploredNodes: 0,
     };
   }
-  const goalSurfs = sampleSurfaces(goalXZ[0], goalXZ[1]);
+  const goalSurfs = sampleSurfaces(gX0, gZ0);
   if (goalSurfs.length === 0) {
     return {
       reachable: false,
@@ -1327,11 +2011,12 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     explored++;
 
     const currY = elevMap.get(curr.key);
+    const [currWX, currWZ] = toWorldXZ(curr.gx, curr.gz);
     if (Math.abs(curr.gx - gxGoal) <= 1 && Math.abs(curr.gz - gzGoal) <= 1) {
-      const distToGoal = Math.hypot((gxGoal - curr.gx) * gridStep, (gzGoal - curr.gz) * gridStep);
+      const [goalWX, goalWZ] = toWorldXZ(gxGoal, gzGoal);
+      const distToGoal = Math.hypot(goalWX - currWX, goalWZ - currWZ);
       for (const gs of goalSurfs) {
-        const dyGoal = Math.abs(gs.y - currY);
-        if (dyGoal <= maxStepHeight && (distToGoal < 1e-6 || dyGoal / distToGoal <= maxSlopeTan)) {
+        if (canTraverse(currWX, currY, currWZ, curr.layer, goalWX, gs.y, goalWZ, gs.layer, distToGoal)) {
           const gk = stateKey(gxGoal, gzGoal, gs.layer);
           if (curr.key !== gk) {
             cameFrom.set(gk, curr.key);
@@ -1360,10 +2045,11 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
         const nKey = stateKey(nx, nz, surf.layer);
         if (closed.has(nKey)) continue;
 
-        const dy = Math.abs(surf.y - currY);
-        if (dy > maxStepHeight) continue;
-        if (dy / stepDist > maxSlopeTan) continue;
+        if (!canTraverse(currWX, currY, currWZ, curr.layer, wx, surf.y, wz, surf.layer, stepDist)) {
+          continue;
+        }
 
+        const dy = Math.abs(surf.y - currY);
         const tentativeG = currG + Math.hypot(stepDist, dy);
         if (tentativeG < (gScore.get(nKey) ?? Infinity)) {
           gScore.set(nKey, tentativeG);

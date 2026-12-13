@@ -249,8 +249,9 @@ export function createDefaultHdriFallback(device) {
   const blk = new Uint16Array([0, 0, 0, 0x3c00]);
   const mk1 = () => { const t = mkTex(device, 1, 1, 1, 6); device.queue.writeTexture({ texture: t }, blk, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]); return t; };
   const envTex = mk1(), irrTex = mk1();
+  const envView = v2d(envTex);
   return {
-    envTex, envView: v2d(envTex), irrTex, irrView: v2d(irrTex), sampler: eqSamp(device),
+    envTex, envView, bgView: envView, irrTex, irrView: v2d(irrTex), sampler: eqSamp(device),
     width: 1, height: 1, mipCount: 1, isActive: false,
     destroy() { kill(envTex, irrTex); },
   };
@@ -349,13 +350,17 @@ export async function createHdriEnvironment(device, source, opts = {}) {
   }
   run(pipes.irrPipe, [[mipCount, v2d(irrTex, 0), irrW, irrH]]);
 
+  const keepBg = Boolean(opts.keepBg) && srcW > envW;
   device.queue.submit([enc.finish()]);
   const bakeTimeMs = now() - t0;
-  device.queue.onSubmittedWorkDone?.().then(() => kill(srcTex, uniBuf));
+  device.queue.onSubmittedWorkDone?.().then(() => (keepBg ? kill(uniBuf) : kill(srcTex, uniBuf)));
 
+  const envView = v2d(envTex, 0, mipCount);
   return {
-    envTex, envView: v2d(envTex, 0, mipCount), irrTex, irrView: v2d(irrTex), sampler,
-    width: envW, height: envH, mipCount, isActive: true, bakeTimeMs,
-    destroy() { kill(envTex, irrTex); },
+    envTex, envView, bgTex: keepBg ? srcTex : null, bgView: keepBg ? srcView : envView,
+    irrTex, irrView: v2d(irrTex), sampler,
+    width: envW, height: envH, bgWidth: keepBg ? srcW : envW, bgHeight: keepBg ? srcH : envH,
+    mipCount, isActive: true, bakeTimeMs,
+    destroy() { kill(envTex, irrTex, keepBg ? srcTex : null); },
   };
 }

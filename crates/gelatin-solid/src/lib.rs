@@ -22,6 +22,7 @@ struct SolidState {
     verts: Vec<f32>,
     indices: Vec<u32>,
     ops: Vec<f32>,
+    op_rz: Vec<f32>,
 }
 
 thread_local! {
@@ -93,7 +94,17 @@ pub extern "C" fn get_vert_count() -> u32 {
 pub extern "C" fn reserve_ops(len: usize) -> *mut f32 {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        st.op_rz.clear();
         resize_staging_zeroed(&mut st.ops, len, MAX_SDF_OPS * OP_STRIDE, 0.0)
+    })
+}
+
+/// Reserve optional per-op Z Euler rotation buffer (`op_count` floats).
+#[no_mangle]
+pub extern "C" fn reserve_op_rz(count: usize) -> *mut f32 {
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        resize_staging_zeroed(&mut st.op_rz, count, MAX_SDF_OPS, 0.0)
     })
 }
 
@@ -698,16 +709,16 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 }
 
 #[inline]
-fn eval_prim(op: &[f32], p: [f32; 3]) -> f32 {
+fn eval_prim(op: &[f32], rz: f32, p: [f32; 3]) -> f32 {
     let prim = op[0] as i32;
     let mut qx = p[0] - op[2];
     let mut qy = p[1] - op[3];
     let mut qz = p[2] - op[4];
 
-    // Optional inverse Euler rotation (rx = op[9], ry = op[10]) for non-capsule primitives.
+    // Optional inverse YXZ Euler rotation (rx = op[9], ry = op[10], rz) for non-capsule primitives.
     let rx = op[9];
     let ry = op[10];
-    if prim != 4 && (rx != 0.0 || ry != 0.0) {
+    if prim != 4 && (rx != 0.0 || ry != 0.0 || rz != 0.0) {
         if ry != 0.0 {
             let (s, c) = (-ry).sin_cos();
             let nx = c * qx + s * qz;
@@ -721,6 +732,13 @@ fn eval_prim(op: &[f32], p: [f32; 3]) -> f32 {
             let nz = s * qy + c * qz;
             qy = ny;
             qz = nz;
+        }
+        if rz != 0.0 {
+            let (s, c) = (-rz).sin_cos();
+            let nx = c * qx - s * qy;
+            let ny = s * qx + c * qy;
+            qx = nx;
+            qy = ny;
         }
     }
 
@@ -772,12 +790,13 @@ fn eval_prim(op: &[f32], p: [f32; 3]) -> f32 {
     }
 }
 
-fn eval_sdf(ops: &[f32], op_count: usize, p: [f32; 3]) -> f32 {
+fn eval_sdf(ops: &[f32], op_rz: &[f32], op_count: usize, p: [f32; 3]) -> f32 {
     let mut field = f32::INFINITY;
     for idx in 0..op_count {
         let base = idx * OP_STRIDE;
         let op = &ops[base..base + OP_STRIDE];
-        let d = eval_prim(op, p);
+        let rz = if idx < op_rz.len() { op_rz[idx] } else { 0.0 };
+        let d = eval_prim(op, rz, p);
         if idx == 0 {
             field = d;
             continue;
@@ -822,12 +841,12 @@ fn eval_sdf(ops: &[f32], op_count: usize, p: [f32; 3]) -> f32 {
 }
 
 #[inline]
-fn sdf_normal(ops: &[f32], op_count: usize, p: [f32; 3], eps: f32) -> [f32; 3] {
+fn sdf_normal(ops: &[f32], op_rz: &[f32], op_count: usize, p: [f32; 3], eps: f32) -> [f32; 3] {
     // 4-tap tetrahedron gradient (exact for smooth SDFs, 33% fewer taps than 6-tap).
-    let d0 = eval_sdf(ops, op_count, [p[0] + eps, p[1] - eps, p[2] - eps]);
-    let d1 = eval_sdf(ops, op_count, [p[0] - eps, p[1] - eps, p[2] + eps]);
-    let d2 = eval_sdf(ops, op_count, [p[0] - eps, p[1] + eps, p[2] - eps]);
-    let d3 = eval_sdf(ops, op_count, [p[0] + eps, p[1] + eps, p[2] + eps]);
+    let d0 = eval_sdf(ops, op_rz, op_count, [p[0] + eps, p[1] - eps, p[2] - eps]);
+    let d1 = eval_sdf(ops, op_rz, op_count, [p[0] - eps, p[1] - eps, p[2] + eps]);
+    let d2 = eval_sdf(ops, op_rz, op_count, [p[0] - eps, p[1] + eps, p[2] - eps]);
+    let d3 = eval_sdf(ops, op_rz, op_count, [p[0] + eps, p[1] + eps, p[2] + eps]);
     norm3([d0 - d1 - d2 + d3, -d0 - d1 + d2 + d3, -d0 + d1 - d2 + d3])
 }
 
@@ -844,17 +863,26 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
         return 0;
     }
 
-    let ops_copy: Vec<f32> = STATE.with(|s| {
+    let (ops_copy, rz_copy): (Vec<f32>, Vec<f32>) = STATE.with(|s| {
         let st = s.borrow();
         let needed = op_count * OP_STRIDE;
         if st.ops.len() < needed {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let slice = &st.ops[..needed];
         if slice.iter().any(|v| !v.is_finite()) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        slice.to_vec()
+        let rz = if st.op_rz.len() >= op_count {
+            let rs = &st.op_rz[..op_count];
+            if rs.iter().any(|v| !v.is_finite()) {
+                return (Vec::new(), Vec::new());
+            }
+            rs.to_vec()
+        } else {
+            vec![0.0_f32; op_count]
+        };
+        (slice.to_vec(), rz)
     });
     if ops_copy.is_empty() {
         return 0;
@@ -877,7 +905,7 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
             let yz_off = z_off + y * n;
             for x in 0..n {
                 let wx = (x as f32) * step - bounds_half;
-                let d = eval_sdf(&ops_copy, op_count, [wx, wy, wz]);
+                let d = eval_sdf(&ops_copy, &rz_copy, op_count, [wx, wy, wz]);
                 field[yz_off + x] = if d == 0.0 { 1e-7 } else { d };
             }
         }
@@ -962,24 +990,24 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
 
                 // 2 Newton-Raphson projection steps onto exact SDF=0 surface, clamped to cell.
                 for _ in 0..2 {
-                    let d = eval_sdf(&ops_copy, op_count, p);
-                    let g = sdf_normal(&ops_copy, op_count, p, grad_eps);
+                    let d = eval_sdf(&ops_copy, &rz_copy, op_count, p);
+                    let g = sdf_normal(&ops_copy, &rz_copy, op_count, p, grad_eps);
                     p[0] = (p[0] - d * g[0]).clamp(x0, x0 + step);
                     p[1] = (p[1] - d * g[1]).clamp(y0, y0 + step);
                     p[2] = (p[2] - d * g[2]).clamp(z0, z0 + step);
                 }
 
                 // Analytical gradient normal.
-                let nrm = sdf_normal(&ops_copy, op_count, p, grad_eps);
+                let nrm = sdf_normal(&ops_copy, &rz_copy, op_count, p, grad_eps);
 
                 // Mean curvature via 7-tap Laplacian (H = 0.5 * div(grad f)).
-                let f0 = eval_sdf(&ops_copy, op_count, p);
-                let lap = (eval_sdf(&ops_copy, op_count, [p[0] + lap_h, p[1], p[2]])
-                    + eval_sdf(&ops_copy, op_count, [p[0] - lap_h, p[1], p[2]])
-                    + eval_sdf(&ops_copy, op_count, [p[0], p[1] + lap_h, p[2]])
-                    + eval_sdf(&ops_copy, op_count, [p[0], p[1] - lap_h, p[2]])
-                    + eval_sdf(&ops_copy, op_count, [p[0], p[1], p[2] + lap_h])
-                    + eval_sdf(&ops_copy, op_count, [p[0], p[1], p[2] - lap_h])
+                let f0 = eval_sdf(&ops_copy, &rz_copy, op_count, p);
+                let lap = (eval_sdf(&ops_copy, &rz_copy, op_count, [p[0] + lap_h, p[1], p[2]])
+                    + eval_sdf(&ops_copy, &rz_copy, op_count, [p[0] - lap_h, p[1], p[2]])
+                    + eval_sdf(&ops_copy, &rz_copy, op_count, [p[0], p[1] + lap_h, p[2]])
+                    + eval_sdf(&ops_copy, &rz_copy, op_count, [p[0], p[1] - lap_h, p[2]])
+                    + eval_sdf(&ops_copy, &rz_copy, op_count, [p[0], p[1], p[2] + lap_h])
+                    + eval_sdf(&ops_copy, &rz_copy, op_count, [p[0], p[1], p[2] - lap_h])
                     - 6.0 * f0)
                     * inv_lap_h2;
                 let raw_curv = 0.5 * lap * (bounds_half * 0.35);
@@ -992,6 +1020,7 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
                     let dist = ao_step * (tap as f32);
                     let sd = eval_sdf(
                         &ops_copy,
+                        &rz_copy,
                         op_count,
                         [p[0] + nrm[0] * dist, p[1] + nrm[1] * dist, p[2] + nrm[2] * dist],
                     );
@@ -1003,6 +1032,7 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
                 // Local interior thickness probe along -normal.
                 let inner_d = eval_sdf(
                     &ops_copy,
+                    &rz_copy,
                     op_count,
                     [
                         p[0] - nrm[0] * thick_probe,

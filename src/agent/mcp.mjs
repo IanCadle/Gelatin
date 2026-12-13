@@ -1,21 +1,31 @@
 // @gelatin/engine/agent/mcp — Offline Local MCP Server (Node stdio JSON-RPC 2.0)
-// Strict untrusted-input sandboxing: 2 MB payload cap, JSON depth <= 16, part limit <= 512.
-// Exports both `startMcpServer()` (stdio) and `handleMcpRequest(req)` (direct programmatic dispatch).
+// Strict untrusted-input sandboxing: 2 MB payload cap, JSON depth <= 16, part limit <= 512,
+// strict root-jailed file I/O, JSON-Schema argument validation, native MCP image content,
+// and generator DoS protection.
 
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { IR_SCHEMA, createIR, planPatch, applyPatch } from '../ir/index.mjs';
 import {
+  MAX_CLUSTER_LIGHTS,
+  ENVIRONMENT_PRESETS as GPU_ENVIRONMENT_PRESETS,
+} from '../gpu/index.mjs';
+import {
   AOV_HOTKEY_MODES,
-  ENVIRONMENT_PRESETS,
   renderSoftware,
   analyzeCoverage,
   encodePNG,
 } from '../viewer/index.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
-import { lintScene, materializeIRToScene } from './linter.mjs';
+import {
+  lintScene,
+  materializeIRToScene,
+  CANONICAL_GENERATORS,
+  GENERATOR_LIMITS,
+} from './linter.mjs';
 import { analyzeThreeSource } from './port-three.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
@@ -31,6 +41,14 @@ export const MCP_LIMITS = Object.freeze({
   maxRenderDim: 1024,
 });
 
+export const VALID_PATCH_OPS = Object.freeze([
+  'set_param', 'update_base', 'set_material', 'add_base', 'delete_base',
+  'tombstone', 'restore_tombstone', 'add_constraint', 'update_constraint',
+  'remove_constraint', 'set_pin', 'rebind_pin', 'remove_pin',
+]);
+const VALID_PATCH_OP_SET = new Set(VALID_PATCH_OPS);
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47];
 const KERNEL_DIR = fileURLToPath(new URL('../../dist/kernels', import.meta.url));
 
 class SandboxError extends Error {
@@ -97,6 +115,192 @@ export function enforcePartLimit(doc, maxParts = MCP_LIMITS.maxParts) {
   }
 }
 
+export function validatePatchObject(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new SandboxError(
+      'INVALID_PARAMS',
+      `Patch must be a JSON object with "op" or non-empty "ops" array. Valid ops: ${VALID_PATCH_OPS.join(', ')}`
+    );
+  }
+  let ops;
+  if (Array.isArray(patch.ops)) {
+    if (patch.ops.length === 0) {
+      throw new SandboxError(
+        'INVALID_PARAMS',
+        `Patch "ops" array must not be empty. Valid ops: ${VALID_PATCH_OPS.join(', ')}`
+      );
+    }
+    ops = patch.ops;
+  } else if (typeof patch.op === 'string' && patch.op.trim().length > 0) {
+    ops = [patch];
+  } else {
+    throw new SandboxError(
+      'INVALID_PARAMS',
+      `Patch must specify "op" or non-empty "ops" array. Valid ops: ${VALID_PATCH_OPS.join(', ')}`
+    );
+  }
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op || typeof op !== 'object' || typeof op.op !== 'string' || !VALID_PATCH_OP_SET.has(op.op)) {
+      throw new SandboxError(
+        'INVALID_PARAMS',
+        `Unsupported IR patch op "${op?.op}". Valid ops: ${VALID_PATCH_OPS.join(', ')}`
+      );
+    }
+  }
+}
+
+// ============================================================================
+// Strict Filesystem Sandbox Helpers (TOOL-6)
+// ============================================================================
+function resolveSandboxRoot(rootDir) {
+  const abs = path.resolve(rootDir ?? process.cwd());
+  try {
+    return fsSync.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isInsideSandbox(rootReal, targetPath) {
+  const normRoot = path.resolve(rootReal);
+  const normTarget = path.resolve(targetPath);
+  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+async function resolveExistingAncestorRealpath(targetPath) {
+  let curr = path.resolve(targetPath);
+  while (true) {
+    try {
+      return await fs.realpath(curr);
+    } catch {
+      const parent = path.dirname(curr);
+      if (parent === curr) return curr;
+      curr = parent;
+    }
+  }
+}
+
+async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
+  if (typeof userPath !== 'string' || userPath.trim().length === 0) {
+    throw new SandboxError('INVALID_PATH', 'outPath must be a non-empty string');
+  }
+  if (userPath.includes('\0')) {
+    throw new SandboxError('INVALID_PATH', 'outPath contains null byte');
+  }
+
+  const rootReal = resolveSandboxRoot(sandboxRoot);
+  const candidate = path.resolve(rootReal, userPath);
+  if (!isInsideSandbox(rootReal, candidate) || candidate.toLowerCase() === rootReal.toLowerCase()) {
+    throw new SandboxError(
+      'PATH_OUTSIDE_SANDBOX',
+      `outPath "${userPath}" resolves outside sandbox root "${rootReal}"`
+    );
+  }
+
+  if (path.extname(candidate).toLowerCase() !== '.png') {
+    throw new SandboxError(
+      'INVALID_PATH',
+      `outPath "${userPath}" must have a ".png" extension`
+    );
+  }
+
+  // Verify existing parent directory realpath cannot escape sandbox via symlink/junction
+  const ancestorReal = await resolveExistingAncestorRealpath(path.dirname(candidate));
+  if (!isInsideSandbox(rootReal, ancestorReal)) {
+    throw new SandboxError(
+      'PATH_OUTSIDE_SANDBOX',
+      `outPath "${userPath}" parent directory resolves outside sandbox root via symlink`
+    );
+  }
+
+  // If file already exists, refuse symlinks, non-files, and non-PNG files!
+  let lst = null;
+  try {
+    lst = await fs.lstat(candidate);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (lst) {
+    if (lst.isSymbolicLink()) {
+      throw new SandboxError('PATH_OUTSIDE_SANDBOX', `Refusing to write through symbolic link "${userPath}"`);
+    }
+    if (!lst.isFile()) {
+      throw new SandboxError('INVALID_PATH', `outPath "${userPath}" already exists and is not a regular file`);
+    }
+    const fh = await fs.open(candidate, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const { bytesRead } = await fh.read(header, 0, 4, 0);
+      const isPng =
+        bytesRead === 4 &&
+        header[0] === PNG_MAGIC[0] &&
+        header[1] === PNG_MAGIC[1] &&
+        header[2] === PNG_MAGIC[2] &&
+        header[3] === PNG_MAGIC[3];
+      if (!isPng) {
+        throw new SandboxError(
+          'REFUSED_OVERWRITE',
+          `Refusing to overwrite existing non-PNG file "${userPath}" (missing PNG magic header)`
+        );
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+
+  return candidate;
+}
+
+async function resolveSandboxedReadFilePath(userPath, sandboxRoot) {
+  if (typeof userPath !== 'string' || userPath.trim().length === 0) {
+    throw new SandboxError('INVALID_PATH', 'filePath must be a non-empty string');
+  }
+  if (userPath.includes('\0')) {
+    throw new SandboxError('INVALID_PATH', 'filePath contains null byte');
+  }
+
+  const rootReal = resolveSandboxRoot(sandboxRoot);
+  const candidate = path.resolve(rootReal, userPath);
+  if (!isInsideSandbox(rootReal, candidate)) {
+    throw new SandboxError(
+      'PATH_OUTSIDE_SANDBOX',
+      `filePath "${userPath}" resolves outside sandbox root "${rootReal}"`
+    );
+  }
+
+  let st;
+  try {
+    st = await fs.stat(candidate);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new SandboxError('FILE_NOT_FOUND', `Source file "${userPath}" does not exist inside sandbox`);
+    }
+    throw new SandboxError('INVALID_PATH', `Cannot access "${userPath}": ${err?.message ?? String(err)}`);
+  }
+
+  if (!st.isFile()) {
+    throw new SandboxError('INVALID_PATH', `filePath "${userPath}" must be a regular file, not a directory`);
+  }
+
+  const realTarget = await fs.realpath(candidate);
+  if (!isInsideSandbox(rootReal, realTarget)) {
+    throw new SandboxError(
+      'PATH_OUTSIDE_SANDBOX',
+      `filePath "${userPath}" resolves outside sandbox root via symlink`
+    );
+  }
+
+  return { resolved: realTarget, stat: st };
+}
+
 function normalizeIRArg(ir) {
   if (!ir || typeof ir !== 'object' || Array.isArray(ir)) {
     throw new SandboxError('INVALID_IR', 'Expected a Gelatin IR object (gelatin.ir.v1)');
@@ -109,8 +313,22 @@ function normalizeIRArg(ir) {
 }
 
 // ============================================================================
-// Progressive-Disclosure Tool Registry
+// Progressive-Disclosure Tool Registry (Strict JSON Schema)
 // ============================================================================
+const CAMERA_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    eye: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+    target: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+    up: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+    fovDeg: { type: 'number', minimum: 1, maximum: 179 },
+    fov: { type: 'number', minimum: 1, maximum: 179 },
+    near: { type: 'number', exclusiveMinimum: 0 },
+    far: { type: 'number', exclusiveMinimum: 0 },
+  },
+};
+
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'gelatin_capabilities',
@@ -126,17 +344,20 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Run automatic physical, spatial, optical, framing, and static-field lint checks on a Gelatin scene or IR JSON.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         scene: { type: 'object', description: 'Runtime Gelatin 4 scene object or IR document.' },
         ir: { type: 'object', description: '4-layer gelatin.ir.v1 document (alias for scene).' },
         opts: {
           type: 'object',
+          additionalProperties: false,
           properties: {
             checkFraming: { type: 'boolean' },
             checkOverlaps: { type: 'boolean' },
             checkGrounding: { type: 'boolean' },
-            renderWidth: { type: 'integer' },
-            renderHeight: { type: 'integer' },
+            renderWidth: { type: 'integer', minimum: 32, maximum: 512 },
+            renderHeight: { type: 'integer', minimum: 32, maximum: 512 },
+            camera: CAMERA_SCHEMA,
           },
         },
       },
@@ -147,11 +368,13 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Dry-run 4-layer IR patch impact analysis (blast radius, pin conflict detection, and actionable remediations).',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       required: ['ir', 'patch'],
       properties: {
         ir: { type: 'object', description: 'Current gelatin.ir.v1 document.' },
         patch: { type: 'object', description: 'Patch with optional baseRevision and op or ops[].' },
         includeFull: { type: 'boolean', description: 'Include full candidateIR in response (default false).' },
+        buildContext: { type: 'object', description: 'Optional IR build context.' },
       },
     },
   },
@@ -160,28 +383,31 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Atomically apply a reversible patch to a gelatin.ir.v1 document and return updated IR + inversePatch.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       required: ['ir', 'patch'],
       properties: {
         ir: { type: 'object', description: 'Current gelatin.ir.v1 document.' },
         patch: { type: 'object', description: 'Patch to apply atomically.' },
+        buildContext: { type: 'object', description: 'Optional IR build context.' },
       },
     },
   },
   {
     name: 'gelatin_render_still',
-    description: 'Render deterministic zero-GPU software still + AOV + semantic viewport coverage analysis + optional PNG file save.',
+    description: 'Render deterministic zero-GPU software still + AOV + semantic viewport coverage analysis + optional sandboxed PNG save or native MCP image content.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         scene: { type: 'object', description: 'Gelatin scene object or IR document.' },
         ir: { type: 'object', description: '4-layer gelatin.ir.v1 document.' },
-        camera: { type: 'object', description: 'Optional { eye, target, fovDeg, near, far }.' },
-        width: { type: 'integer', default: 320 },
-        height: { type: 'integer', default: 240 },
+        camera: { ...CAMERA_SCHEMA, description: 'Optional { eye, target, fovDeg, near, far }.' },
+        width: { type: 'integer', minimum: 16, maximum: MCP_LIMITS.maxRenderDim, default: 320 },
+        height: { type: 'integer', minimum: 16, maximum: MCP_LIMITS.maxRenderDim, default: 240 },
         aov: { type: 'string', enum: [...AOV_HOTKEY_MODES], default: 'beauty' },
         environment: { type: ['string', 'object'] },
-        outPath: { type: 'string', description: 'Optional file path to write encoded PNG bytes.' },
-        includeBase64: { type: 'boolean', default: false },
+        outPath: { type: 'string', description: 'Optional sandboxed .png path to write encoded PNG bytes.' },
+        includeBase64: { type: 'boolean', default: false, description: 'When true, returns a native MCP { type: "image", mimeType: "image/png" } content block.' },
       },
     },
   },
@@ -190,14 +416,123 @@ export const MCP_TOOLS = Object.freeze([
     description: 'Run deterministic static Three.js / R3F pre-analyzer and emit a PortContract v1 migration report.',
     inputSchema: {
       type: 'object',
+      additionalProperties: false,
       properties: {
-        source: { type: 'string', description: 'Three.js / R3F JS/TS source snippet.' },
-        filePath: { type: 'string', description: 'Local path to Three.js / R3F source file.' },
+        source: { type: 'string', description: 'Three.js / R3F JS/TS/HTML source snippet.' },
+        filePath: { type: 'string', description: 'Sandboxed path to Three.js / R3F source file.' },
         filename: { type: 'string', description: 'Display filename for the PortContract report.' },
       },
     },
   },
 ]);
+
+const TOOL_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
+
+// ============================================================================
+// Strict JSON-Schema Argument Validator (TOOL-8)
+// ============================================================================
+function matchesType(val, typeName) {
+  switch (typeName) {
+    case 'object':
+      return val !== null && typeof val === 'object' && !Array.isArray(val);
+    case 'array':
+      return Array.isArray(val);
+    case 'string':
+      return typeof val === 'string';
+    case 'boolean':
+      return typeof val === 'boolean';
+    case 'number':
+      return typeof val === 'number' && Number.isFinite(val);
+    case 'integer':
+      return typeof val === 'number' && Number.isInteger(val);
+    case 'null':
+      return val === null;
+    default:
+      return true;
+  }
+}
+
+function describeType(val) {
+  if (val === null) return 'null';
+  if (Array.isArray(val)) return 'array';
+  if (typeof val === 'number' && !Number.isFinite(val)) return String(val);
+  return typeof val;
+}
+
+function validateSchemaValue(val, schema, pathLabel) {
+  if (!schema || typeof schema !== 'object') return;
+  if (schema.type) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (!types.some((t) => matchesType(val, t))) {
+      throw new SandboxError(
+        'INVALID_PARAMS',
+        `Invalid type for "${pathLabel}": expected ${types.join(' | ')}, got ${describeType(val)}`
+      );
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(val)) {
+    throw new SandboxError(
+      'INVALID_PARAMS',
+      `Invalid value for "${pathLabel}": ${JSON.stringify(val)}. Valid: ${schema.enum.join(', ')}`
+    );
+  }
+  if (typeof val === 'number') {
+    if (schema.minimum !== undefined && val < schema.minimum) {
+      throw new SandboxError('INVALID_PARAMS', `"${pathLabel}" (${val}) must be >= ${schema.minimum}`);
+    }
+    if (schema.exclusiveMinimum !== undefined && val <= schema.exclusiveMinimum) {
+      throw new SandboxError('INVALID_PARAMS', `"${pathLabel}" (${val}) must be > ${schema.exclusiveMinimum}`);
+    }
+    if (schema.maximum !== undefined && val > schema.maximum) {
+      throw new SandboxError('INVALID_PARAMS', `"${pathLabel}" (${val}) must be <= ${schema.maximum}`);
+    }
+  }
+  if (Array.isArray(val)) {
+    if (schema.minItems !== undefined && val.length < schema.minItems) {
+      throw new SandboxError('INVALID_PARAMS', `"${pathLabel}" must have at least ${schema.minItems} items, got ${val.length}`);
+    }
+    if (schema.maxItems !== undefined && val.length > schema.maxItems) {
+      throw new SandboxError('INVALID_PARAMS', `"${pathLabel}" must have at most ${schema.maxItems} items, got ${val.length}`);
+    }
+    if (schema.items) {
+      for (let i = 0; i < val.length; i++) {
+        validateSchemaValue(val[i], schema.items, `${pathLabel}[${i}]`);
+      }
+    }
+  }
+  if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+    const props = schema.properties || {};
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (val[reqKey] === undefined) {
+          throw new SandboxError('INVALID_PARAMS', `Missing required argument "${pathLabel}.${reqKey}"`);
+        }
+      }
+    }
+    if (schema.additionalProperties === false) {
+      const allowed = Object.keys(props);
+      for (const k of Object.keys(val)) {
+        if (!Object.prototype.hasOwnProperty.call(props, k)) {
+          throw new SandboxError(
+            'INVALID_PARAMS',
+            `Unknown argument "${pathLabel}.${k}". Allowed: ${allowed.length > 0 ? allowed.join(', ') : '(none)'}`
+          );
+        }
+      }
+    }
+    for (const [k, propSchema] of Object.entries(props)) {
+      if (val[k] !== undefined) {
+        validateSchemaValue(val[k], propSchema, `${pathLabel}.${k}`);
+      }
+    }
+  }
+}
+
+function validateToolArguments(toolName, args) {
+  const toolDef = TOOL_BY_NAME.get(toolName);
+  if (!toolDef) return;
+  validateSchemaValue(args, toolDef.inputSchema, toolName);
+}
 
 // ============================================================================
 // Tool Implementations
@@ -225,10 +560,10 @@ async function toolCapabilities() {
     schema: IR_SCHEMA,
     superpowers: [
       'Unified GPU/CPU Field Compiler (WGSL + GLSL 300 es + JIT CPU JS, static-hoist Texture2DArray)',
-      'Mathematical Geometry with automatic curvature/cavityAO/wind/thickness (involuteGear, sdfMesh, tree3D, raw)',
+      'Mathematical Geometry with automatic curvature/cavityAO/wind/thickness (involuteGear, sdfMesh, text3D, raw)',
       'Spatial + Kinematic Constraint Solver (12 constraints, 15-axis OBB SAT, gear meshing, A* reachability)',
       '4-Layer Non-Destructive IR (base, layout, reversible patches, world/socket pins, save anchors)',
-      'Baseline WebGPU Cinema Graph -> WebGL 2 -> Zero-GPU Software Rasterizer (AgX, Bloom, 2-cascade CSM, glass, ocean)',
+      'Baseline WebGPU Cinema Graph -> WebGL 2 -> Zero-GPU Software Rasterizer (AgX, 3-level Bloom, 2-cascade CSM, glass, ocean)',
       'Rust/WASM SIMD kernels (terrain erosion, solid involute/SDF, spatial scatter/overlaps) with pure-JS fallback',
     ],
     backends: ['webgpu', 'webgl2', 'software'],
@@ -238,8 +573,8 @@ async function toolCapabilities() {
       vertexStrideBytes: 48,
       renderInstanceBytes: 64,
       compactScatterBytes: 32,
-      maxPunctualLights: 8,
-      customPasses: ['addComputePass', 'addRenderPass'],
+      maxPunctualLights: MAX_CLUSTER_LIGHTS,
+      customPasses: ['addComputePass', 'addRenderPass', 'addShadowPass'],
     },
     wasm: {
       abiVersion: WASM_ABI_VERSION,
@@ -249,20 +584,17 @@ async function toolCapabilities() {
       'on', 'against', 'span', 'ground', 'facing', 'align',
       'clearance', 'avoid', 'coaxial', 'tangent', 'gearRatio', 'revolute',
     ],
-    geometryGenerators: [
-      'bevelBox', 'sphere', 'cylinder', 'torus', 'plane', 'raw',
-      'lathe', 'extrude2D', 'loftSpline', 'tubeSpline', 'involuteGear',
-      'sdfMesh', 'tree3D', 'grassClump', 'terrainMesh',
-    ],
+    geometryGenerators: [...CANONICAL_GENERATORS],
     aovModes: [...AOV_HOTKEY_MODES],
-    environmentPresets: Object.keys(ENVIRONMENT_PRESETS),
+    environmentPresets: Object.keys(GPU_ENVIRONMENT_PRESETS),
+    generatorLimits: { ...GENERATOR_LIMITS },
     sandboxLimits: { ...MCP_LIMITS },
   };
 }
 
 async function toolLint(args = {}) {
   const target = args.scene ?? args.ir;
-  if (!target || typeof target !== 'object') {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
     throw new SandboxError('INVALID_PARAMS', 'gelatin_lint requires a "scene" or "ir" object');
   }
   enforcePartLimit(target);
@@ -289,9 +621,7 @@ async function toolLint(args = {}) {
 
 async function toolPlanPatch(args = {}) {
   const ir = normalizeIRArg(args.ir);
-  if (!args.patch || typeof args.patch !== 'object') {
-    throw new SandboxError('INVALID_PARAMS', 'gelatin_plan_patch requires a "patch" object');
-  }
+  validatePatchObject(args.patch);
   const plan = planPatch(ir, args.patch, args.buildContext ?? {});
   const out = {
     status: plan.ok ? 'ok' : 'error',
@@ -317,9 +647,7 @@ async function toolPlanPatch(args = {}) {
 
 async function toolApplyPatch(args = {}) {
   const ir = normalizeIRArg(args.ir);
-  if (!args.patch || typeof args.patch !== 'object') {
-    throw new SandboxError('INVALID_PARAMS', 'gelatin_apply_patch requires a "patch" object');
-  }
+  validatePatchObject(args.patch);
   const applied = applyPatch(ir, args.patch, args.buildContext ?? {});
   return {
     status: applied.ok ? 'ok' : 'error',
@@ -341,21 +669,62 @@ async function toolApplyPatch(args = {}) {
   };
 }
 
-async function toolRenderStill(args = {}) {
+async function toolRenderStill(args = {}, ctx = {}) {
   const target = args.scene ?? args.ir;
-  if (!target || typeof target !== 'object') {
+  if (!target || typeof target !== 'object' || Array.isArray(target)) {
     throw new SandboxError('INVALID_PARAMS', 'gelatin_render_still requires a "scene" or "ir" object');
   }
   enforcePartLimit(target);
 
-  const width = Math.max(16, Math.min(MCP_LIMITS.maxRenderDim, Math.round(args.width ?? 320)));
-  const height = Math.max(16, Math.min(MCP_LIMITS.maxRenderDim, Math.round(args.height ?? 240)));
+  const width = args.width ?? 320;
+  const height = args.height ?? 240;
   const aov = args.aov ?? 'beauty';
   if (!AOV_HOTKEY_MODES.includes(aov)) {
     throw new SandboxError('INVALID_AOV', `Invalid AOV "${aov}". Valid: ${AOV_HOTKEY_MODES.join(', ')}`);
   }
 
-  const isIR = target.schema === IR_SCHEMA || (target.base && typeof target.base === 'object' && target.layout);
+  // Validate environment preset name if specified (TOOL-8)
+  const validEnvPresets = Object.keys(GPU_ENVIRONMENT_PRESETS);
+  if (typeof args.environment === 'string') {
+    if (!Object.prototype.hasOwnProperty.call(GPU_ENVIRONMENT_PRESETS, args.environment)) {
+      throw new SandboxError(
+        'INVALID_PARAMS',
+        `Unknown environment preset "${args.environment}". Valid presets: ${validEnvPresets.join(', ')}`
+      );
+    }
+  } else if (args.environment && typeof args.environment === 'object' && typeof args.environment.preset === 'string') {
+    if (!Object.prototype.hasOwnProperty.call(GPU_ENVIRONMENT_PRESETS, args.environment.preset)) {
+      throw new SandboxError(
+        'INVALID_PARAMS',
+        `Unknown environment preset "${args.environment.preset}". Valid presets: ${validEnvPresets.join(', ')}`
+      );
+    }
+  }
+
+  // Validate camera eye != target and near < far
+  if (args.camera) {
+    if (args.camera.eye && args.camera.target) {
+      const dist = Math.hypot(
+        args.camera.eye[0] - args.camera.target[0],
+        args.camera.eye[1] - args.camera.target[1],
+        args.camera.eye[2] - args.camera.target[2]
+      );
+      if (dist < 1e-6) {
+        throw new SandboxError('INVALID_PARAMS', 'camera.eye must not equal camera.target');
+      }
+    }
+    if (args.camera.near !== undefined && args.camera.far !== undefined && args.camera.far <= args.camera.near) {
+      throw new SandboxError('INVALID_PARAMS', 'camera.far must be strictly greater than camera.near');
+    }
+  }
+
+  // Validate outPath BEFORE rendering so rejected paths fail fast and never touch disk (TOOL-6)
+  let resolvedOutPath = null;
+  if (typeof args.outPath === 'string' && args.outPath.trim().length > 0) {
+    resolvedOutPath = await resolveSandboxedWritePngPath(args.outPath, ctx.root);
+  }
+
+  const isIR = target.schema === IR_SCHEMA || (target.base && typeof target.base === 'object' && !Array.isArray(target.base));
   const renderable = isIR
     ? materializeIRToScene(target, { camera: args.camera, environment: args.environment })
     : target;
@@ -370,15 +739,9 @@ async function toolRenderStill(args = {}) {
   const coverage = analyzeCoverage(res.pickIds, res.idMap, { width: res.width, height: res.height });
   const pngBytes = encodePNG(res.rgba, res.width, res.height);
 
-  let savedPath = null;
-  if (typeof args.outPath === 'string' && args.outPath.trim().length > 0) {
-    if (args.outPath.includes('\0')) {
-      throw new SandboxError('INVALID_PATH', 'outPath contains null byte');
-    }
-    const resolved = path.resolve(args.outPath);
-    await fs.mkdir(path.dirname(resolved), { recursive: true });
-    await fs.writeFile(resolved, pngBytes);
-    savedPath = resolved;
+  if (resolvedOutPath) {
+    await fs.mkdir(path.dirname(resolvedOutPath), { recursive: true });
+    await fs.writeFile(resolvedOutPath, pngBytes);
   }
 
   const out = {
@@ -387,7 +750,7 @@ async function toolRenderStill(args = {}) {
     height: res.height,
     aov,
     pngBytes: pngBytes.byteLength,
-    savedPath,
+    savedPath: resolvedOutPath,
     stats: {
       trianglesSubmitted: res.stats.trianglesSubmitted,
       trianglesRasterized: res.stats.trianglesRasterized,
@@ -405,13 +768,17 @@ async function toolRenderStill(args = {}) {
       })),
     },
   };
-  if (args.includeBase64) {
-    out.pngBase64 = Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64');
-  }
-  return out;
+
+  // TOOL-7: Return PNG as native MCP { type: "image", data, mimeType: "image/png" } content block,
+  // NEVER duplicating base64 inside text JSON or structuredContent!
+  const imageBase64 = args.includeBase64
+    ? Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64')
+    : null;
+
+  return { _mcpToolResult: true, data: out, imageBase64 };
 }
 
-async function toolPortAnalyze(args = {}) {
+async function toolPortAnalyze(args = {}, ctx = {}) {
   let source = args.source;
   let filename = args.filename ?? args.filePath ?? 'snippet.js';
 
@@ -419,15 +786,11 @@ async function toolPortAnalyze(args = {}) {
     if (typeof args.filePath !== 'string' || !args.filePath.trim()) {
       throw new SandboxError('INVALID_PARAMS', 'gelatin_port_analyze requires "source" string or "filePath"');
     }
-    if (args.filePath.includes('\0')) {
-      throw new SandboxError('INVALID_PATH', 'filePath contains null byte');
-    }
-    const resolved = path.resolve(args.filePath);
-    const st = await fs.stat(resolved);
-    if (st.size > MCP_LIMITS.maxPayloadBytes) {
+    const { resolved, stat } = await resolveSandboxedReadFilePath(args.filePath, ctx.root);
+    if (stat.size > MCP_LIMITS.maxPayloadBytes) {
       throw new SandboxError(
         'PAYLOAD_TOO_LARGE',
-        `Source file (${st.size} bytes) exceeds sandbox limit (${MCP_LIMITS.maxPayloadBytes} bytes)`
+        `Source file (${stat.size} bytes) exceeds sandbox limit (${MCP_LIMITS.maxPayloadBytes} bytes)`
       );
     }
     source = await fs.readFile(resolved, 'utf8');
@@ -456,15 +819,42 @@ function jsonRpcError(id, code, message, data = undefined) {
 }
 
 /**
+ * Best-effort JSON-RPC "id" extractor from the start of an oversized raw payload
+ * so callers receive ONE correlated error instead of hanging on `id: null` (TOOL-8).
+ */
+function extractJsonRpcIdFromPrefix(prefix) {
+  if (typeof prefix !== 'string' || prefix.length === 0) return null;
+  const slice = prefix.slice(0, 4096);
+  const m = /"id"\s*:\s*(?:(-?\d+(?:\.\d+)?)|"((?:[^"\\]|\\.)*)"|null)/.exec(slice);
+  if (!m) return null;
+  if (m[1] !== undefined) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (m[2] !== undefined) {
+    try {
+      return JSON.parse(`"${m[2]}"`);
+    } catch {
+      return m[2];
+    }
+  }
+  return null;
+}
+
+/**
  * Handle a single MCP JSON-RPC 2.0 request (object or raw JSON string).
  * Returns a JSON-RPC response object, or `null` for notifications (no `id`).
  */
-export async function handleMcpRequest(rawReq) {
+export async function handleMcpRequest(rawReq, opts = {}) {
+  const sandboxRoot = resolveSandboxRoot(opts.root);
+  const maxBytes = opts.maxPayloadBytes ?? MCP_LIMITS.maxPayloadBytes;
+
   let req = rawReq;
   if (typeof rawReq === 'string') {
     const bytes = Buffer.byteLength(rawReq, 'utf8');
-    if (bytes > MCP_LIMITS.maxPayloadBytes) {
-      return jsonRpcError(null, -32600, `Payload size (${bytes} bytes) exceeds 2 MB sandbox limit`);
+    if (bytes > maxBytes) {
+      const id = extractJsonRpcIdFromPrefix(rawReq);
+      return jsonRpcError(id, -32600, `Payload size (${bytes} bytes) exceeds 2 MB sandbox limit`);
     }
     try {
       req = JSON.parse(rawReq);
@@ -473,7 +863,7 @@ export async function handleMcpRequest(rawReq) {
     }
   } else if (req && typeof req === 'object') {
     const bytes = estimatePayloadBytes(req);
-    if (bytes > MCP_LIMITS.maxPayloadBytes) {
+    if (bytes > maxBytes) {
       return jsonRpcError(req.id ?? null, -32600, `Payload size (${bytes} bytes) exceeds 2 MB sandbox limit`);
     }
   }
@@ -525,35 +915,51 @@ export async function handleMcpRequest(rawReq) {
       if (typeof toolName !== 'string') {
         return jsonRpcError(id, -32602, 'tools/call requires params.name');
       }
+      if (!TOOL_BY_NAME.has(toolName)) {
+        return jsonRpcError(id, -32601, `Unknown tool "${toolName}"`);
+      }
 
       try {
-        let data;
+        validateToolArguments(toolName, toolArgs);
+
+        const ctx = { root: sandboxRoot };
+        let res;
         switch (toolName) {
           case 'gelatin_capabilities':
-            data = await toolCapabilities();
+            res = await toolCapabilities();
             break;
           case 'gelatin_lint':
-            data = await toolLint(toolArgs);
+            res = await toolLint(toolArgs);
             break;
           case 'gelatin_plan_patch':
-            data = await toolPlanPatch(toolArgs);
+            res = await toolPlanPatch(toolArgs);
             break;
           case 'gelatin_apply_patch':
-            data = await toolApplyPatch(toolArgs);
+            res = await toolApplyPatch(toolArgs);
             break;
           case 'gelatin_render_still':
-            data = await toolRenderStill(toolArgs);
+            res = await toolRenderStill(toolArgs, ctx);
             break;
           case 'gelatin_port_analyze':
-            data = await toolPortAnalyze(toolArgs);
+            res = await toolPortAnalyze(toolArgs, ctx);
             break;
-          default:
-            return jsonRpcError(id, -32601, `Unknown tool "${toolName}"`);
+        }
+
+        if (res && res._mcpToolResult) {
+          const content = [{ type: 'text', text: JSON.stringify(res.data, null, 2) }];
+          if (res.imageBase64) {
+            content.push({ type: 'image', data: res.imageBase64, mimeType: 'image/png' });
+          }
+          return jsonRpcOk(id, {
+            content,
+            structuredContent: res.data,
+            isError: false,
+          });
         }
 
         return jsonRpcOk(id, {
-          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-          structuredContent: data,
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          structuredContent: res,
           isError: false,
         });
       } catch (err) {
@@ -582,9 +988,12 @@ export function startMcpServer(opts = {}) {
   const input = opts.input ?? process.stdin;
   const output = opts.output ?? process.stdout;
   const maxBytes = opts.maxPayloadBytes ?? MCP_LIMITS.maxPayloadBytes;
+  const sandboxRoot = resolveSandboxRoot(opts.root);
 
   let buffer = Buffer.alloc(0);
   let framingMode = 'ndjson'; // flips to 'lsp' if Content-Length headers are seen
+  let discardingLine = false;
+  let discardingLspBytes = 0;
   let queue = Promise.resolve();
 
   const writeResponse = (resp) => {
@@ -600,15 +1009,40 @@ export function startMcpServer(opts = {}) {
 
   const enqueueMessage = (rawJson) => {
     queue = queue
-      .then(() => handleMcpRequest(rawJson))
+      .then(() => handleMcpRequest(rawJson, { root: sandboxRoot, maxPayloadBytes: maxBytes }))
       .then((resp) => writeResponse(resp))
       .catch((err) => {
         writeResponse(jsonRpcError(null, -32603, err?.message ?? String(err)));
       });
   };
 
+  const enqueueImmediateError = (resp) => {
+    queue = queue.then(() => writeResponse(resp));
+  };
+
   const drainBuffer = () => {
     while (buffer.length > 0) {
+      if (discardingLspBytes > 0) {
+        if (buffer.length <= discardingLspBytes) {
+          discardingLspBytes -= buffer.length;
+          buffer = Buffer.alloc(0);
+          break;
+        }
+        buffer = buffer.subarray(discardingLspBytes);
+        discardingLspBytes = 0;
+      }
+
+      if (discardingLine) {
+        const nlIdx = buffer.indexOf(0x0a);
+        if (nlIdx === -1) {
+          buffer = Buffer.alloc(0);
+          break;
+        }
+        buffer = buffer.subarray(nlIdx + 1);
+        discardingLine = false;
+        continue;
+      }
+
       // Skip leading whitespace/newlines
       let start = 0;
       while (start < buffer.length && (buffer[start] === 0x0a || buffer[start] === 0x0d || buffer[start] === 0x20 || buffer[start] === 0x09)) {
@@ -628,7 +1062,7 @@ export function startMcpServer(opts = {}) {
         if (headerEnd === -1) {
           if (buffer.length > 8192) {
             buffer = Buffer.alloc(0);
-            writeResponse(jsonRpcError(null, -32600, 'Malformed MCP header'));
+            enqueueImmediateError(jsonRpcError(null, -32600, 'Malformed MCP header'));
           }
           break;
         }
@@ -636,18 +1070,27 @@ export function startMcpServer(opts = {}) {
         const m = /Content-Length:\s*(\d+)/i.exec(headerStr);
         if (!m) {
           buffer = buffer.subarray(headerEnd + sepLen);
-          writeResponse(jsonRpcError(null, -32600, 'Missing Content-Length value'));
+          enqueueImmediateError(jsonRpcError(null, -32600, 'Missing Content-Length value'));
           continue;
         }
         const bodyLen = Number(m[1]);
+        const bodyStart = headerEnd + sepLen;
         if (bodyLen > maxBytes) {
+          const avail = buffer.length - bodyStart;
+          const prefix = avail > 0 ? buffer.subarray(bodyStart, bodyStart + Math.min(4096, avail)).toString('utf8') : '';
+          const reqId = extractJsonRpcIdFromPrefix(prefix);
+          enqueueImmediateError(jsonRpcError(reqId, -32600, `Payload (${bodyLen} bytes) exceeds 2 MB sandbox limit`));
+          if (avail >= bodyLen) {
+            buffer = buffer.subarray(bodyStart + bodyLen);
+            continue;
+          }
+          discardingLspBytes = bodyLen - avail;
           buffer = Buffer.alloc(0);
-          writeResponse(jsonRpcError(null, -32600, `Payload (${bodyLen} bytes) exceeds 2 MB sandbox limit`));
           break;
         }
-        const totalNeeded = headerEnd + sepLen + bodyLen;
+        const totalNeeded = bodyStart + bodyLen;
         if (buffer.length < totalNeeded) break;
-        const body = buffer.subarray(headerEnd + sepLen, totalNeeded).toString('utf8');
+        const body = buffer.subarray(bodyStart, totalNeeded).toString('utf8');
         buffer = buffer.subarray(totalNeeded);
         enqueueMessage(body);
         continue;
@@ -657,15 +1100,18 @@ export function startMcpServer(opts = {}) {
       const nlIdx = buffer.indexOf(0x0a);
       if (nlIdx === -1) {
         if (buffer.length > maxBytes) {
+          const reqId = extractJsonRpcIdFromPrefix(buffer.subarray(0, Math.min(4096, buffer.length)).toString('utf8'));
+          enqueueImmediateError(jsonRpcError(reqId, -32600, 'Payload exceeds 2 MB sandbox limit'));
           buffer = Buffer.alloc(0);
-          writeResponse(jsonRpcError(null, -32600, 'Payload exceeds 2 MB sandbox limit'));
+          discardingLine = true;
         }
         break;
       }
       const lineBuf = buffer.subarray(0, nlIdx);
       buffer = buffer.subarray(nlIdx + 1);
       if (lineBuf.length > maxBytes) {
-        writeResponse(jsonRpcError(null, -32600, `Payload (${lineBuf.length} bytes) exceeds 2 MB sandbox limit`));
+        const reqId = extractJsonRpcIdFromPrefix(lineBuf.subarray(0, Math.min(4096, lineBuf.length)).toString('utf8'));
+        enqueueImmediateError(jsonRpcError(reqId, -32600, `Payload (${lineBuf.length} bytes) exceeds 2 MB sandbox limit`));
         continue;
       }
       const line = lineBuf.toString('utf8').trim();
@@ -675,16 +1121,69 @@ export function startMcpServer(opts = {}) {
 
   const onData = (chunk) => {
     const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (buffer.length + bufChunk.length > maxBytes + 65536) {
-      buffer = Buffer.alloc(0);
-      writeResponse(jsonRpcError(null, -32600, 'Incoming stream buffer exceeds 2 MB sandbox limit'));
+
+    // Fast-path while already discarding the tail of an oversized NDJSON line
+    if (discardingLine) {
+      const nlIdx = bufChunk.indexOf(0x0a);
+      if (nlIdx === -1) return;
+      discardingLine = false;
+      const tail = bufChunk.subarray(nlIdx + 1);
+      if (tail.length > 0) {
+        buffer = tail;
+        drainBuffer();
+      }
       return;
     }
+
+    // Fast-path while already discarding the tail of an oversized LSP body
+    if (discardingLspBytes > 0) {
+      if (bufChunk.length <= discardingLspBytes) {
+        discardingLspBytes -= bufChunk.length;
+        return;
+      }
+      const tail = bufChunk.subarray(discardingLspBytes);
+      discardingLspBytes = 0;
+      buffer = tail;
+      drainBuffer();
+      return;
+    }
+
+    // If appending would exceed maxBytes and current pending line has no newline yet, reject ONCE with extracted id
+    if (buffer.length + bufChunk.length > maxBytes) {
+      const existingNl = buffer.indexOf(0x0a);
+      const chunkNl = bufChunk.indexOf(0x0a);
+      if (existingNl === -1 && (chunkNl === -1 || buffer.length + chunkNl > maxBytes)) {
+        const headPreview = (buffer.length > 0 ? buffer : bufChunk).subarray(0, 32).toString('ascii');
+        if (!/^Content-Length:/i.test(headPreview)) {
+          const prefixBuf = buffer.length >= 4096
+            ? buffer.subarray(0, 4096)
+            : Buffer.concat([buffer, bufChunk.subarray(0, Math.min(4096 - buffer.length, bufChunk.length))]);
+          const reqId = extractJsonRpcIdFromPrefix(prefixBuf.toString('utf8'));
+          enqueueImmediateError(jsonRpcError(reqId, -32600, 'Payload exceeds 2 MB sandbox limit'));
+          buffer = Buffer.alloc(0);
+          if (chunkNl === -1) {
+            discardingLine = true;
+            return;
+          }
+          const tail = bufChunk.subarray(chunkNl + 1);
+          if (tail.length > 0) {
+            buffer = tail;
+            drainBuffer();
+          }
+          return;
+        }
+      }
+    }
+
     buffer = buffer.length === 0 ? bufChunk : Buffer.concat([buffer, bufChunk]);
     drainBuffer();
   };
 
   const onEnd = () => {
+    if (discardingLine || discardingLspBytes > 0) {
+      buffer = Buffer.alloc(0);
+      return;
+    }
     const trailing = buffer.toString('utf8').trim();
     if (trailing.length > 0 && !/^Content-Length:/i.test(trailing)) {
       enqueueMessage(trailing);

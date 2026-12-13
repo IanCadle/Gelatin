@@ -5,11 +5,13 @@
  * software rasterizer (`renderSoftware`, `analyzeCoverage`, `encodePNG`).
  */
 
-import type { Bounds, MeshData, NumericArray, RenderLayer, TransformTRS, Vec3, Vec4 } from './core.js';
+import type { Bounds, MeshData, NumericArray, RenderLayer, TransformTRS, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AOVModeName,
   CustomComputePassDesc,
   CustomComputePassHandle,
+  CustomPickPassDesc,
+  CustomPickPassHandle,
   CustomRenderPassDesc,
   CustomRenderPassHandle,
   CustomShadowPassDesc,
@@ -17,7 +19,9 @@ import type {
   EnvironmentConfig,
   EnvironmentPreset,
   EnvironmentPresetName,
+  ExternalTextureSource,
   GpuBenchmarkResult,
+  GpuLoadError,
   HdriEnvironment,
   HdriSource,
   LightDesc,
@@ -56,9 +60,9 @@ export interface CameraState {
 }
 
 export interface CameraPose {
-  eye?: Vec3;
-  target?: Vec3;
-  up?: Vec3;
+  eye?: Vec3Input;
+  target?: Vec3Input;
+  up?: Vec3Input;
   yaw?: number;
   pitch?: number;
   distance?: number;
@@ -119,7 +123,7 @@ export declare class OrbitCameraController {
   setReducedMotion(flag: boolean | null | undefined): void;
   saveHome(): void;
   reset(opts?: { immediate?: boolean }): void;
-  lookAt(eye: Vec3, target?: Vec3, up?: Vec3, opts?: { immediate?: boolean; saveHome?: boolean }): void;
+  lookAt(eye: Vec3Input, target?: Vec3Input, up?: Vec3Input, opts?: { immediate?: boolean; saveHome?: boolean }): void;
   setPose(pose?: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): void;
   frameBounds(
     boundsInput: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null,
@@ -137,15 +141,106 @@ export declare class OrbitCameraController {
 }
 
 export interface PickHit {
+  hit: boolean;
   pickId: number;
-  id: string;
-  name?: string;
-  layer?: RenderLayer;
+  id: string | null;
+  objectId: string | null;
+  name: string | null;
+  layer: RenderLayer | null;
   objectIndex: number;
+  isScatter?: boolean;
+  instanceIndex?: number;
   depth?: number;
   normal?: Vec3;
+  worldPos?: Vec3;
   x: number;
   y: number;
+}
+
+export interface AdvanceOptions {
+  maxStep?: number;
+  waitGpu?: boolean;
+  resumeRealtime?: boolean;
+}
+
+export interface AdvanceResult {
+  time: number;
+  frameIndex: number;
+  rendered: boolean;
+}
+
+export interface ProjectOptions {
+  space?: 'backing' | 'css';
+}
+
+export interface ProjectBBoxPx {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+}
+
+export interface ProjectResult {
+  found?: boolean;
+  id?: string;
+  x: number;
+  y: number;
+  cssX: number;
+  cssY: number;
+  ndc: Vec3;
+  inFront: boolean;
+  inView: boolean;
+  visible: boolean;
+  bboxPx: ProjectBBoxPx | null;
+}
+
+export interface InspectOptions {
+  samplePixels?: boolean;
+}
+
+export interface InspectedObject {
+  id: string;
+  visible: boolean;
+  inView: boolean;
+  projectedCenter: Vec2;
+  bboxPx: ProjectBBoxPx | null;
+  screenCoveragePct: number;
+  distance: number;
+  inShadowRange: boolean;
+}
+
+export interface InspectResult {
+  backend: ViewerBackend;
+  width: number;
+  height: number;
+  dpr: number;
+  time: number;
+  camera: {
+    eye: Vec3;
+    target: Vec3;
+    fovDeg: number;
+    near: number;
+    far: number;
+  };
+  telemetry: {
+    drawCalls: number;
+    triangles: number;
+    frameMsP50: number;
+    vramMB: number;
+    fps: number;
+    aovMode: AOVModeName;
+  };
+  objectCount: number;
+  materialCount: number;
+  lightCount: number;
+  warnings: string[];
+  loadErrors: GpuLoadError[];
+  canvasBlack: boolean | null;
+  nonBgPixelPct: number | null;
+  meanLuma: number | null;
+  objects: InspectedObject[];
 }
 
 export interface ViewerCapabilities {
@@ -221,17 +316,21 @@ export interface MountViewerOptions {
   reducedMotion?: boolean;
   ariaLabel?: string;
   debug?: boolean;
+  alphaMode?: 'opaque' | 'premultiplied';
+  picking?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
   onTick?: (dt: number, elapsedSec: number, viewer: ViewerHandle) => void;
+  onDeviceLost?: (info: { reason?: string; message?: string }) => void;
+  onDeviceRestored?: () => void;
 }
 
 /** Mounted interactive Gelatin 4 viewer handle. */
 export interface ViewerHandle {
   readonly backend: ViewerBackend;
   readonly canvas: HTMLCanvasElement;
-  readonly renderer?: WebGpuCinemaRenderer | WebGl2FallbackRenderer | unknown;
+  readonly renderer: WebGpuCinemaRenderer | WebGl2FallbackRenderer | Record<string, unknown>;
   capabilities(): ViewerCapabilities;
   setScene(sceneOrFactory: RenderSceneInput | SceneFactory | null, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
   /** Wait until all asynchronous external material texture uploads have finished. */
@@ -241,7 +340,7 @@ export interface ViewerHandle {
   setTAA(enabled: boolean): Promise<void>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   resetTAA(): void;
-  expandShadowBounds(center: Vec3, radius: number): void;
+  expandShadowBounds(center: Vec3Input, radius: number): void;
   requestDepthResolve(enable?: boolean): void;
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array | null;
@@ -255,8 +354,20 @@ export interface ViewerHandle {
   /** Return active MSAA sample count (`1` or `4`). */
   getMsaaCount(): number;
   updateMaterial(idOrIndex: string | number, patch: Partial<PbrMaterialDesc>): boolean;
+  setUniform(matIdOrIndex: string | number, nameOrMap: string | Record<string, number | readonly number[] | boolean>, value?: number | readonly number[] | boolean): boolean;
   updateTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
   updateObjectTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
+  add(object: NonNullable<RenderSceneInput['objects']>[number]): boolean;
+  addObject(object: NonNullable<RenderSceneInput['objects']>[number]): boolean;
+  remove(idOrIndex: string | number): boolean;
+  removeObject(idOrIndex: string | number): boolean;
+  setVisible(idOrIndex: string | number, visible: boolean): boolean;
+  setMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  updateMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  setTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
+  updateTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
+  pickAt(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
+  pick(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
   setLights(lights: readonly LightDesc[]): void;
   updateLights(lights: readonly LightDesc[]): void;
   updateLights(index: number, lightDesc: Partial<LightDesc>): void;
@@ -271,12 +382,21 @@ export interface ViewerHandle {
   addRenderPass(id: string, passOpts: Omit<CustomRenderPassDesc, 'id'>): CustomRenderPassHandle | null;
   addShadowPass(passDef: CustomShadowPassDesc): CustomShadowPassHandle | null;
   addShadowPass(id: string, passOpts: Omit<CustomShadowPassDesc, 'id'>): CustomShadowPassHandle | null;
-  removeCustomPass?(id: string): void;
+  addPickPass(passDef: CustomPickPassDesc): CustomPickPassHandle | null;
+  addPickPass(id: string, passOpts: Omit<CustomPickPassDesc, 'id'>): CustomPickPassHandle | null;
+  removePickPass(id: string): void;
+  removeCustomPass(id: string): void;
   clearCustomPasses(): void;
   frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   getCamera(): CameraState;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   getTelemetry(): ViewerTelemetry;
+  /** Advance deterministic viewer clock by `seconds`, invoke `onTick`, and force-render a frame. */
+  advance(seconds?: number, opts?: AdvanceOptions): Promise<AdvanceResult>;
+  /** Project a world-space `[x, y, z]` point or semantic object ID/index to backing or CSS screen pixels. */
+  project(idOrPoint: string | number | Vec3Input, opts?: ProjectOptions): ProjectResult;
+  /** Return a structured GPU-truth diagnostic snapshot of objects, coverage, warnings, and load errors. */
+  inspect(opts?: InspectOptions): InspectResult;
   capturePNG(opts?: CapturePngOptions): Promise<Uint8Array>;
   dispose(): void;
 }
@@ -285,6 +405,8 @@ export interface ViewerHandle {
 export interface GelatinViewerElement extends HTMLElement {
   readonly viewer: ViewerHandle | null;
   setScene(sceneOrFactory: RenderSceneInput | SceneFactory | null, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
+  setEnvironment(envPatch: EnvironmentConfig | EnvironmentPresetName): void;
+  setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   setAOVMode(mode: AOVModeName | number): void;
   frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   capturePNG(opts?: CapturePngOptions): Promise<Uint8Array>;
@@ -301,11 +423,12 @@ export interface RenderSoftwareOptions {
 export interface SoftwareRenderStats {
   width: number;
   height: number;
+  aov: AOVModeName;
   trianglesSubmitted: number;
+  trianglesCulled: number;
   trianglesRasterized: number;
   pixelsShaded: number;
   renderTimeMs: number;
-  aov: AOVModeName;
 }
 
 export interface SoftwareRenderResult {
@@ -316,6 +439,7 @@ export interface SoftwareRenderResult {
   pickIds: Uint32Array & { width?: number; height?: number };
   normals: Float32Array;
   idMap: Map<number, { id: string; name: string; layer: RenderLayer; objectIndex: number }>;
+  camera: CameraState;
   stats: SoftwareRenderStats;
 }
 
@@ -330,17 +454,22 @@ export interface CoverageObjectReport {
   pickId: number;
   pixels: number;
   percent: number;
+  coverage: number;
   visible: boolean;
+  occluded: boolean;
   tiny: boolean;
   clipped: boolean;
   clippedEdges: Array<'left' | 'right' | 'top' | 'bottom'>;
   bbox: { minX: number; minY: number; maxX: number; maxY: number } | null;
+  bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number } | null;
 }
 
 export interface CoverageReport {
   totalPixels: number;
+  coveredPixels: number;
   backgroundPixels: number;
   sceneCoveragePercent: number;
+  backgroundPercent: number;
   objects: CoverageObjectReport[];
   byId: Record<string, CoverageObjectReport>;
 }
@@ -362,14 +491,22 @@ export declare class WebGl2FallbackRenderer {
   setTAA(enabled: boolean): Promise<void>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   resetTAA(): void;
-  expandShadowBounds(center: Vec3, radius: number): void;
+  expandShadowBounds(center: Vec3Input, radius: number): void;
   requestDepthResolve(enable?: boolean): void;
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array | null;
   hasValidPrevDepth(): boolean;
   updateMaterial(idOrIndex: string | number, patch: Partial<PbrMaterialDesc>): boolean;
+  setUniform(matIdOrIndex: string | number, nameOrMap: string | Record<string, number | readonly number[] | boolean>, value?: number | readonly number[] | boolean): boolean;
   updateTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
   updateObjectTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
+  setVisible(idOrIndex: string | number, visible: boolean): boolean;
+  addObject(obj: NonNullable<RenderSceneInput['objects']>[number]): number;
+  removeObject(idOrIndex: string | number): boolean;
+  updateMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  setMesh(idOrIndex: string | number, mesh: MeshData): boolean;
+  updateTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
+  setTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
   setLights(lights?: readonly LightDesc[]): void;
   updateLights(lightsOrIdx?: readonly LightDesc[] | number, maybeDesc?: Partial<LightDesc>): void;
   updateSkinMatrices(skinOrMeshIndex: number, jointMatrices: NumericArray): boolean;
@@ -377,8 +514,8 @@ export declare class WebGl2FallbackRenderer {
   setEnvironment(envPatch: EnvironmentConfig | EnvironmentPresetName): void;
   setAOVMode(mode: AOVModeName | number): void;
   resize(width: number, height: number, dpr?: number): void;
-  render(camera: RenderCameraInput, timeSec?: number): void;
-  pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit | null>;
+  render(camera: RenderCameraInput, timeSec?: number): boolean;
+  pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit>;
   getTelemetry(): Record<string, unknown>;
   dispose(): void;
 }
@@ -395,7 +532,16 @@ export declare function defineGelatinElement(tagName?: string): (new () => Gelat
 
 export declare function extractFrustumPlanes(m: NumericArray): Vec4[];
 export declare function resolveBounds(input: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null | undefined): Bounds;
-export declare function normalizeEnvironment(envInput?: EnvironmentConfig | EnvironmentPresetName): EnvironmentPreset & { sunDir: Vec3 };
+export interface NormalizedEnvironment extends Required<Omit<EnvironmentPreset, 'preset' | 'sunDirection' | 'sunDir' | 'fogColor' | 'windStrength' | 'cyclorama'>> {
+  preset: EnvironmentPresetName;
+  sunDirection: Vec3;
+  sunDir: Vec3;
+  fogColor: Vec3;
+  windStrength: number;
+  cyclorama: boolean;
+}
+
+export declare function normalizeEnvironment(envInput?: EnvironmentConfig | EnvironmentPresetName, currentBase?: NormalizedEnvironment | null): NormalizedEnvironment;
 export declare function normalizeMaterial(matInput?: PbrMaterialDesc, layerHint?: RenderLayer): Record<string, unknown>;
 
 /** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */

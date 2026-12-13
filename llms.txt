@@ -2,36 +2,41 @@
 
 Zero-dep AI-native programmable 3D engine (ESM, Node >= 22 + Browser, strict TypeScript `.d.ts` in `types/`).
 Right-handed Y-up metres, CCW outward winding.
-For 30 verified copy-paste recipes (materials, HDRI, TAA/SSR, glTF KTX2/Meshopt, meshlets, physics), read `llms-cookbook.txt`.
+For 30 verified copy-paste recipes (materials, HDRI, TAA/SSR, glTF KTX2/Meshopt, meshlets, spatial queries & Rapier physics), read `llms-cookbook.txt`.
 
 ## 1. Superpower Index
-- `@gelatin/engine/core`: `vec3`, `mat4`, `createPRNG`, `computeBounds`, `sourceTag`, `packSceneV2` (48B verts, 64B instances), `packCompactScatter` / `packCompactScatterFlat` (32B scatter).
-- `@gelatin/engine/field`: `defineMaterial`, `compileField`, `field` — 1 graph compiles to live WGSL + GLSL 300 es + CPU JS with CSE (`scene.addMaterial(mat)` runs live on rigid meshes, GPU-skinned characters, AND scattered foliage on WebGPU & WebGL 2).
-- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `tree3D`, `grassClump`, `terrainMesh`, `text3D`, `raw` — auto-emits `attr(curvature, cavityAO, wind, thickness)`.
+- `@gelatin/engine/core`: `vec3`, `mat4`, `createPRNG` (integer, float, or string seeds), `computeBounds`, `sourceTag`, `parseColorLinear` (hex, CSS names, `rgb()`, `hsl()`, `0xRRGGBB`), `warnUnknownKeys`, `packSceneV2` (48B verts, 64B instances), `packCompactScatter` / `packCompactScatterFlat` (32B scatter).
+- `@gelatin/engine/field`: `defineMaterial`, `compileField`, `compileSdfCpu`, `field` — 1 graph compiles to live WGSL + GLSL 300 es + CPU JS with CSE (`scene.addMaterial(mat)` runs live on rigid meshes, GPU-skinned characters, AND scattered foliage on WebGPU & WebGL 2). Strict-CSP safe: CPU JS compiles lazily on first CPU call with an automatic AST interpreter fallback when `unsafe-eval` is disallowed. Drive live `uniform()` values via `viewer.setUniform(matId, name, value)`.
+- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `terrainMesh`, `text3D`, `raw` — auto-emits `attr(curvature, cavityAO, wind, thickness)`. (Trees and grass are composed from `tubeSpline`, `mergeMeshes`, and `raw`; see Cookbook #12. Built-in procedural texture `'foliage'` remains available.)
 - `@gelatin/engine/constraints`: `constrain` (`on`, `against`, `span`, `ground`, `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`), `solveConstraints`, `testObbOverlap`, `testObbPinClearance`, `checkReachability` (2.5D A*).
 - `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor` (4-layer `gelatin.ir.v1`: semver `base` + `layout` + reversible `patches` + world/socket `pins`).
-- `@gelatin/engine/gpu`: `WebGpuCinemaRenderer` (0 optional features, 0 COOP/COEP, lazy pipelines, 4× MSAA Reversed-Z HDR, Radiance `.hdr` PMREM+irradiance IBL via `setHDRI`/`parseHDR`/`encodeHDR`/`createProceduralStudioHDRI`, TAA `setTAA`, SSR `setSSR`, Early-Z sky, Forward+ 256 lights `scene.lights`/`updateLights`, auto-instancing, external PBR textures `whenTexturesReady()`, 2-cascade CSM, half-res GTAO+SSGI, Gerstner ocean, dispersive glass, Dual-Kawase Bloom, AgX, GPU skinning/morphs, `addComputePass`/`addRenderPass`/`addShadowPass`), `bakeProceduralMaterialArrays`.
+- `@gelatin/engine/gpu`: `WebGpuCinemaRenderer` (0 optional features, 0 COOP/COEP, lazy pipelines, 4× MSAA Reversed-Z HDR, Radiance `.hdr` PMREM+irradiance IBL via `setHDRI`/`parseHDR`/`encodeHDR`/`createProceduralStudioHDRI`, TAA `setTAA`, SSR `setSSR`, Early-Z sky, Forward+ **256** dynamic lights `scene.lights`/`updateLights`, auto-instancing, native-resolution external PBR texture arrays `whenTexturesReady()` + `getLoadErrors()`, 2-cascade PCF CSM, half-res AO+SSGI bounce, Gerstner ocean, dispersive glass, **3-level** Dual-Kawase bloom, AgX, GPU skinning/morphs, `addComputePass`/`addRenderPass`/`addShadowPass`/`addPickPass`), `bakeProceduralMaterialArrays`, **9** unified `ENVIRONMENT_PRESETS` (`coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`).
 - `@gelatin/engine/viewer`: `mountViewer`, `<gelatin-viewer>`, `OrbitCameraController`, `renderSoftware`, `analyzeCoverage`, `encodePNG` (WebGPU -> WebGL 2 -> Software, 0–7 AOVs).
-- `@gelatin/engine/wasm`: `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`, `selectExecutionBackend` (zero-crate Rust SIMD128 + pure-JS fallback).
+  - **Live scene edits (no full rebuild):** `viewer.add(obj)`, `viewer.remove(id)`, `viewer.setVisible(id, bool)`, `viewer.setMesh(id, mesh)`, `viewer.setTexture(matId, slot, src)`, `viewer.setUniform(matId, name, val)`, `viewer.updateTransform(id, trsOrMat)`, `viewer.updateMaterial(id, patch)`.
+  - **AI-native inspection & deterministic control:** `viewer.inspect()` (GPU-truth objects, screen coverage, camera, telemetry, `canvasBlack`, `warnings`, `loadErrors`), `viewer.advance(seconds)` (deterministic clock step + render), `viewer.project(idOrPoint)` (world -> screen pixel + bbox), `viewer.pickAt(x, y)` / `viewer.pick(x, y)` (queued hit-test across all backends).
+- `@gelatin/engine/wasm`: `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`, `setWasmBaseUrl`, `selectExecutionBackend` (zero-crate Rust SIMD128 + pure-JS fallback). For Vite dev server, add `optimizeDeps: { exclude: ['@gelatin/engine'] }` or call `setWasmBaseUrl('/kernels/')` before loading.
 - `@gelatin/engine/agent`: `lintScene`, `analyzeThreeSource`, `startMcpServer`, `handleMcpRequest`, `formatCompactResult`.
 
 ### Optional Tree-Shakeable Subpaths (0 KB in core unless imported)
-- `@gelatin/engine/gltf`: `loadGLB`, `parseGLTF`, `exportGLB`, `parseKTX2`, `encodeKTX2RGBA8` — zero-dep glTF/GLB 2.0 (PBR, KHR glass/clearcoat, `EXT_meshopt_compression`, `KHR_mesh_quantization`, `KHR_texture_basisu` KTX2, `dracoDecoder`/`ktx2Transcoder` hooks, instancing, textures, skins, morphs, animations).
-- `@gelatin/engine/anim`: `createSkeleton`, `createAnimationClip`, `createAnimationMixer`, `solveTwoBoneIK`, `skinMeshCPU`.
-- `@gelatin/engine/fx`: `createParticleSystem` (sparks/fireflies/fountain/smoke/aurora), `createWebXRBridge`, `createSpatialAudio` (HRTF).
-- `@gelatin/engine/meshlet`: `buildMeshletHierarchy` (QEM 7-LOD), `attachMeshletRuntime` (CSM `castShadow`, PBR/HDRI/256 lights, GPU Hi-Z `occlusionCulling`), `evaluateMeshletCutCPU`, `createHighPolyMeshletDemoMesh` — 64-tri Morton clusters, 2-stage cull + 1 `drawIndirect`.
-- `@gelatin/engine/sim`: `createPhysicsWorld`, `createCharacterController`, `buildTrimeshBVH`, `createRapierAdapter` — deterministic SoA physics, heightfields, BVH trimeshes, capsule controller (stairs/slopes/wall-slide/coyote), triggers, bit-exact `snapshot()`/`restore()`.
+- `@gelatin/engine/gltf`: `loadGLB`, `loadGLTF`, `parseGLTF`, `exportGLB`, `parseKTX2`, `encodeKTX2RGBA8` — zero-dep glTF/GLB 2.0 (PBR, KHR glass/clearcoat/volume/unlit, `EXT_meshopt_compression` v0/v1, `KHR_mesh_quantization`, `KHR_texture_basisu` KTX2 + `ktx2Transcoder`, `dracoDecoder(bytes, ext, prim, json)`, external `.gltf` URIs, instancing, textures, skins, morphs, animations, `asset.warnings`).
+- `@gelatin/engine/anim`: `createSkeleton`, `createAnimationClip`, `createAnimationMixer`, `solveTwoBoneIK`, `applyTwoBoneIK`, `skinMeshCPU`.
+- `@gelatin/engine/fx`: `createParticleSystem` (**WebGPU only**; sparks/fireflies/fountain/smoke/aurora; warns and sets `supported: false` on fallbacks), `createSpatialAudio` (HRTF).
+- `@gelatin/engine/meshlet`: `buildMeshletHierarchy` (QEM 7-LOD), `splitMeshIntoTiles`, `buildTiledMeshletAssets`, `attachMeshletRuntime` (**WebGPU only**; CSM `castShadow`, PBR/HDRI/256 lights, GPU Hi-Z `occlusionCulling`, picking; warns and sets `supported: false` on fallbacks), `evaluateMeshletCutCPU`, `createHighPolyMeshletDemoMesh`.
+- `@gelatin/engine/sim`:
+  - **Zero-dep spatial & gameplay (`createSpatialWorld()`):** `raycast`, `sphereCast`, `overlapBox`, `overlapSphere`, `createBVH`/`buildTrimeshBVH` (spatial-midpoint BVH), `createHeightfieldCollider` (exact 2D-DDA), `createCharacterController` (stairs/slopes/wall-slide/moving-platform carry/coyote), exact `enter`/`stay`/`exit` triggers, `createReplayRecorder`, bit-exact `snapshot()`/`restore()`, `syncToScene(scene, alpha, viewer)`.
+  - **Optional rigid-body dynamics (`@dimforge/rapier3d-compat`):** `createPhysicsWorld({ rapier: RAPIER })` / `createRapierPhysicsWorld(RAPIER)` / `attachRapierPhysics(RAPIER, scene, viewer)`. Calling `createPhysicsWorld()` without an initialized Rapier module throws with setup instructions.
 
 ## 2. Decision Router
-1. Procedural PBR shader (rigid, skinned, or scatter) -> `defineMaterial` (`/field`).
-2. Mechanical, organic, text, or custom mesh -> `involuteGear` / `sdfMesh` / `tree3D` / `text3D` / `raw` (`/geom`). Repeated meshes auto-instance automatically on GPU.
+1. Procedural PBR shader (rigid, skinned, or scatter) -> `defineMaterial` (`/field`) + live `viewer.setUniform(...)`.
+2. Mechanical, organic, text, foliage, or custom mesh -> `involuteGear` / `sdfMesh` / `tubeSpline` / `text3D` / `raw` (`/geom`). Repeated meshes auto-instance automatically on GPU.
 3. Zero-overlap placement or gear meshing -> `constrain.*` + `solveConstraints` (`/constraints`).
 4. Pin-safe iterative edits & saves -> `createIR` + `planPatch` + `applyPatch` (`/ir`).
-5. HDRI, TAA/SSR, KTX2/Meshopt GLB, 256 lights, or skinning -> `viewer.setHDRI`, `setTAA`, `setSSR`, `loadGLB`, `whenTexturesReady`, `updateLights`.
-6. 500K–10B+ tri QEM meshlets (shadows, PBR & Hi-Z) -> `buildMeshletHierarchy` + `attachMeshletRuntime` (`/meshlet`).
-7. Rigid-body physics, raycasts, triggers, or controller -> `createPhysicsWorld` + `createCharacterController` (`/sim`).
-8. GPU particles, WebXR, spatial audio, or custom WGSL -> `/fx` or `addComputePass` / `addRenderPass` / `addShadowPass`.
-9. 30 full recipes or offline checks -> `llms-cookbook.txt` or `node gelatin.mjs check|plan-patch|stills|port|mcp`.
+5. Live scene edits, inspection & deterministic captures -> `viewer.add` / `remove` / `setVisible` / `setMesh` / `setTexture` / `inspect` / `advance` / `project` / `pickAt`.
+6. HDRI, TAA/SSR, KTX2/Meshopt GLB, 256 lights, or skinning -> `viewer.setHDRI`, `setTAA`, `setSSR`, `loadGLB`, `whenTexturesReady`, `updateLights`.
+7. 500K–10B+ tri QEM meshlets (WebGPU only; tile large terrains) -> `buildMeshletHierarchy` / `buildTiledMeshletAssets` + `attachMeshletRuntime` (`/meshlet`).
+8. Raycasts, BVH, heightfields, triggers, character controller -> `createSpatialWorld` + `createCharacterController` (`/sim`); full rigid bodies -> `createPhysicsWorld({ rapier: RAPIER })`.
+9. GPU particles (WebGPU only), spatial audio, or custom WGSL -> `/fx` or `addComputePass` / `addRenderPass` / `addShadowPass` / `addPickPass`.
+10. 30 full recipes or offline checks -> `llms-cookbook.txt` or `node gelatin.mjs check|plan-patch|stills|port|mcp`.
 
 ## 3. Copy-Paste Recipes
 
@@ -65,7 +70,8 @@ const save = saveEntityAnchor([0, 0, 0], evaluateIR(ir).anchors);
 const edit = { baseRevision: 0, op: 'set_param', target: 'bridge', params: { width: 5 } };
 const plan = planPatch(ir, edit);
 const res = applyPatch(ir, plan.ok ? edit : plan.remediations[0].suggestedPatch);
-restoreEntityAnchor(save, evaluateIR(res.ir).anchors); undoPatch(res.ir, res.inversePatch);
+restoreEntityAnchor(save, evaluateIR(res.ir).anchors);
+if (res.ok) undoPatch(res.ir, res.inversePatch);
 ```
 
 ### (c) Textured GLB + Forward+ 256 Lights + GPU Skinning
@@ -77,17 +83,17 @@ asset.scene.lights.push({ type: 'point', pos: [2, 2.5, 2], color: '#ffbb66', int
 await viewer.setScene(asset.scene); await viewer.whenTexturesReady();
 const mixer = createAnimationMixer(createSkeleton(asset.skins[0].joints));
 asset.animations.forEach((c) => mixer.addClip(c)); mixer.play(asset.animations[0].name);
-// onTick(dt): viewer.updateSkinMatrices(0, mixer.update(dt).jointMatrices); viewer.updateLights(asset.scene.lights);
+// onTick(dt): const { jointMatrices } = mixer.update(dt); if (jointMatrices) viewer.updateSkinMatrices(0, jointMatrices); viewer.updateLights(asset.scene.lights);
 ```
 
-### (d) GPU Meshlets + Deterministic Physics
+### (d) GPU Meshlets (WebGPU only) + Zero-Dep Spatial World & Character Controller
 ```js
 import { buildMeshletHierarchy, attachMeshletRuntime, createHighPolyMeshletDemoMesh } from '@gelatin/engine/meshlet';
-import { createPhysicsWorld, createCharacterController } from '@gelatin/engine/sim';
+import { createSpatialWorld, createCharacterController } from '@gelatin/engine/sim';
 const asset = buildMeshletHierarchy(createHighPolyMeshletDemoMesh({ targetTriangles: 250000 }), { maxTrisPerMeshlet: 64, maxLodLevels: 7 });
 const meshlets = attachMeshletRuntime(viewer, { assets: [asset], instances: [{ pos: [0, 2, 0] }], errorThresholdPx: 1.5, castShadow: true, occlusionCulling: true });
-meshlets.setVizMode('clusters'); // 'beauty' | 'clusters' | 'lod'
-const world = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+if (meshlets.supported) meshlets.setVizMode('clusters'); // 'beauty' | 'clusters' | 'lod'
+const world = createSpatialWorld({ fixedDt: 1 / 60 }); // For rigid bodies: createPhysicsWorld({ rapier: RAPIER })
 world.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [25, 0.5, 25], pos: [0, -0.5, 0] });
 const player = createCharacterController(world, { pos: [0, 0.05, 0], radius: 0.35, height: 1.8, stepHeight: 0.42 });
 player.move([0, 0, -4], 1 / 60); world.step(1 / 60);
@@ -100,10 +106,12 @@ node gelatin.mjs check scene.ir.json                 # <= 20-line JSON status + 
 node gelatin.mjs plan-patch scene.ir.json edit.json  # dry-run blast radius + pin conflicts
 node gelatin.mjs stills scene.ir.json --out ./out    # zero-GPU proof PNGs + coverage
 node gelatin.mjs port --analyze legacy-three.js      # PortContract v1 migration report
-node gelatin.mjs mcp                                 # offline stdio JSON-RPC 2.0 MCP server
+node gelatin.mjs mcp                                 # offline stdio JSON-RPC 2.0 MCP server (cwd-restricted)
 ```
 
-## 4. Optical & Spatial Invariants
+## 4. Optical, Security & Bundler Invariants
 - Dielectric linear albedo luminance in `[0.03, 0.90]`. Glass uses `layer: 'glass'`, `depthWrite: false`, physical `ior` (`1.333`–`1.77`).
 - Ground solids via `constrain.ground` / `on` / `span`; resolve OBB overlaps & pin clearance via `planPatch`.
-- `defineMaterial` runs live on WebGPU & WebGL 2 across rigid, skinned, and scatter; static tiles can also bake via `bakeProceduralMaterialArrays`.
+- `defineMaterial` runs live on WebGPU & WebGL 2 across rigid, skinned, and scatter; strict-CSP safe without `unsafe-eval`.
+- **Bundlers / WASM (`PKG-4`):** Under Vite dev or esbuild bundles, either set `optimizeDeps: { exclude: ['@gelatin/engine'] }` in `vite.config.js` or call `setWasmBaseUrl('/path/to/kernels/')` before `loadAllWasm()`.
+- **Security (`<gelatin-viewer src>`):** `.json` URLs are fetched as static JSON; all other `src` URLs execute via dynamic ES module `import()`. Never pass untrusted user input to `<gelatin-viewer src>`.

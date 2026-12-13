@@ -28,11 +28,28 @@ export function raw({
   });
 }
 
+function assertPosNum(v, name, fn) {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+  }
+}
+
+function assertNonNegNum(v, name, fn) {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+  }
+}
+
 /**
  * True beveled/chamfered 3D box with exact analytical fillet normals, watertight corners,
  * non-stretched UVs, and crisp edge curvature. Never an ugly sharp untextured cube!
  */
 export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
+  assertPosNum(w, 'w', 'bevelBox(w, h, d, bevel, bevelSegs)');
+  assertPosNum(h, 'h', 'bevelBox(w, h, d, bevel, bevelSegs)');
+  assertPosNum(d, 'd', 'bevelBox(w, h, d, bevel, bevelSegs)');
+  assertNonNegNum(bevel, 'bevel', 'bevelBox');
+  assertNonNegNum(bevelSegs, 'bevelSegs', 'bevelBox');
   const b = Math.min(Math.max(0, bevel), Math.min(w, h, d) * 0.48);
   const segs = Math.max(0, Math.round(bevelSegs));
 
@@ -70,7 +87,7 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
           f[2] * hf + r[2] * hr * sr + u[2] * hu * su
         );
         normals.push(f[0], f[1], f[2]);
-        uvs.push(tu * hr * 2, tv * hu * 2);
+        uvs.push(tu, tv);
         attrs.push(0.65, 1.0, 0.0, 1.0);
       }
       indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
@@ -173,6 +190,9 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
  * and omitted degenerate pole triangles.
  */
 export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
+  assertPosNum(r, 'r', 'sphere(r, widthSegs, heightSegs)');
+  assertPosNum(widthSegs, 'widthSegs', 'sphere');
+  assertPosNum(heightSegs, 'heightSegs', 'sphere');
   const ws = Math.max(3, Math.round(widthSegs));
   const hs = Math.max(2, Math.round(heightSegs));
   const positions = [];
@@ -226,10 +246,19 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
  * Cylinder / frustum / cone along Y axis centered at origin, with optional beveled rims.
  */
 export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
+  assertNonNegNum(rTop, 'rTop', 'cylinder(rTop, rBot, h, segs, bevel)');
+  assertNonNegNum(rBot, 'rBot', 'cylinder(rTop, rBot, h, segs, bevel)');
+  if (rTop <= 0 && rBot <= 0) {
+    throw new RangeError('cylinder: at least one of rTop or rBot must be > 0');
+  }
+  assertPosNum(h, 'h', 'cylinder(rTop, rBot, h, segs, bevel)');
+  assertPosNum(segs, 'segs', 'cylinder');
+  assertNonNegNum(bevel, 'bevel', 'cylinder');
   const s = Math.max(3, Math.round(segs));
   const halfH = h * 0.5;
   const maxBevel = Math.min(halfH * 0.45, Math.max(rTop, rBot) * 0.45);
   const b = Math.min(Math.max(0, bevel), maxBevel);
+  const beveled = b > 1e-6 && rBot > b && rTop > b;
 
   const positions = [];
   const normals = [];
@@ -259,16 +288,17 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     return start;
   };
 
-  const stitchRings = (rA, rB) => {
+  const stitchRings = (rA, rB, radA = 1, radB = 1) => {
     for (let i = 0; i < s; i++) {
       const a0 = rA + i, a1 = a0 + 1;
       const b0 = rB + i, b1 = b0 + 1;
       // a is lower y, b is higher y: (+theta) x (+y) = outward
-      indices.push(a0, a1, b1, a0, b1, b0);
+      if (radA > 1e-6) indices.push(a0, a1, b1);
+      if (radB > 1e-6) indices.push(a0, b1, b0);
     }
   };
 
-  if (b > 1e-6 && rBot > b && rTop > b) {
+  if (beveled) {
     // Beveled cylinder: bottom cap -> 2-step bottom bevel -> side -> 2-step top bevel -> top cap
     const bSegs = 2;
     const prevList = [];
@@ -298,11 +328,11 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   } else {
     const r0 = pushRing(rBot, -halfH, sideNr, sideNy, 0, 0.25);
     const r1 = pushRing(rTop, halfH, sideNr, sideNy, 1, 0.25);
-    stitchRings(r0, r1);
+    stitchRings(r0, r1, rBot, rTop);
   }
 
   // Bottom cap (-Y)
-  const capBotR = b > 1e-6 && rBot > b ? rBot - b : rBot;
+  const capBotR = beveled ? rBot - b : rBot;
   if (capBotR > 1e-6) {
     const cIdx = positions.length / 3;
     positions.push(0, -halfH, 0);
@@ -316,7 +346,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       positions.push(capBotR * st, -halfH, capBotR * ct);
       normals.push(0, -1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
-      attrs.push(b > 1e-6 ? 0.2 : 0.65, 1.0, 0.0, 1.0);
+      attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
       indices.push(cIdx, rimStart + i + 1, rimStart + i);
@@ -324,7 +354,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   }
 
   // Top cap (+Y)
-  const capTopR = b > 1e-6 && rTop > b ? rTop - b : rTop;
+  const capTopR = beveled ? rTop - b : rTop;
   if (capTopR > 1e-6) {
     const cIdx = positions.length / 3;
     positions.push(0, halfH, 0);
@@ -338,7 +368,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       positions.push(capTopR * st, halfH, capTopR * ct);
       normals.push(0, 1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
-      attrs.push(b > 1e-6 ? 0.2 : 0.65, 1.0, 0.0, 1.0);
+      attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
       indices.push(cIdx, rimStart + i, rimStart + i + 1);
@@ -354,6 +384,10 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
  * Torus in the XZ plane (axis along Y) with exact analytical curvature & inner-ring cavity AO.
  */
 export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 20) {
+  assertPosNum(majorR, 'majorR', 'torus(majorR, minorR, majorSegs, minorSegs)');
+  assertPosNum(minorR, 'minorR', 'torus(majorR, minorR, majorSegs, minorSegs)');
+  assertPosNum(majorSegs, 'majorSegs', 'torus');
+  assertPosNum(minorSegs, 'minorSegs', 'torus');
   const ms = Math.max(3, Math.round(majorSegs));
   const ns = Math.max(3, Math.round(minorSegs));
   const positions = [];
@@ -404,6 +438,10 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
  * Horizontal XZ plane centered at origin facing +Y.
  */
 export function plane(w = 1, d = 1, segX = 1, segZ = 1) {
+  assertPosNum(w, 'w', 'plane(w, d, segX, segZ)');
+  assertPosNum(d, 'd', 'plane(w, d, segX, segZ)');
+  assertPosNum(segX, 'segX', 'plane');
+  assertPosNum(segZ, 'segZ', 'plane');
   const sx = Math.max(1, Math.round(segX));
   const sz = Math.max(1, Math.round(segZ));
   const positions = [];

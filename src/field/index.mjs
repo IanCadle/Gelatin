@@ -100,7 +100,7 @@ import {
 } from './ast.mjs';
 import { emitWGSL } from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
-import { emitJS, compileSdfCpu, FIELD_JS_RUNTIME } from './emit-js.mjs';
+import { emitJS, compileSdfCpu, evalGraphCpu, FIELD_JS_RUNTIME } from './emit-js.mjs';
 
 export {
   Expr,
@@ -212,12 +212,19 @@ export function compileField(builderFn, opts = {}) {
   const glslRes = emitGLSL(ast, { ...opts, _graph: graph });
   const jsRes = emitJS(ast, { ...opts, _graph: graph });
 
+  const uniforms = Array.from(graph.usedUniforms.values()).map((u) => ({
+    name: u.name,
+    type: u.type,
+    defaultValue: Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue,
+  }));
+
   return {
     ast,
     type: graph.isMaterial ? 'material' : ast.type,
     wgsl: wgslRes.code,
     glsl: glslRes.code,
     cpu: jsRes.fn,
+    uniforms,
     isDynamic: graph.isDynamic,
     estimatedCost: graph.totalEstimatedCost,
     hoistCandidates: graph.hoistCandidates,
@@ -341,13 +348,14 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
 
   const channels = normalizeMaterialChannels(raw);
+  const graph = analyzeFieldGraph(channels, opts);
   const compiled = compileField(channels, {
     ...opts,
     fnName: opts.fnName ?? 'g4_eval_material',
   });
 
-  // Sample representative PBR defaults on CPU for fallback / UI / diagnostics
-  const sample = compiled.cpu({
+  // Sample representative PBR defaults via CSP-safe AST interpreter (avoids eager `new Function` under strict CSP)
+  const sample = evalGraphCpu(graph, {
     pos: [0, 0, 0],
     normal: [0, 1, 0],
     uv: [0.5, 0.5],
@@ -358,6 +366,11 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     viewDir: [0, 0, 1],
     cameraPos: [0, 0, 2],
   });
+
+  const uniformDefaults = {};
+  for (const u of compiled.uniforms) {
+    uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
+  }
 
   const name = opts.name ?? raw.name ?? `material_${++materialSeq}`;
   const id = opts.id ?? raw.id ?? name;
@@ -382,6 +395,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     height: sample.height,
     clearcoat: sample.clearcoat,
     emissive: sample.emissive,
+    uniforms: uniformDefaults,
     isDynamic: compiled.isDynamic,
     estimatedCost: compiled.estimatedCost,
     sourceTag: matSourceTag,
@@ -391,6 +405,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       wgsl: compiled.wgsl,
       glsl: compiled.glsl,
       cpu: compiled.cpu,
+      uniforms: compiled.uniforms,
       isDynamic: compiled.isDynamic,
       estimatedCost: compiled.estimatedCost,
       hoistCandidates: compiled.hoistCandidates,

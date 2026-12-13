@@ -66,12 +66,12 @@ const VK_FORMAT_TABLE = new Map([
   [44, ['bgra8unorm', false, false, 'bgra8']],
   [50, ['bgra8unorm-srgb', true, false, 'bgra8']],
   [97, ['rgba16float', false, false, 'rgba16f']],
-  [131, ['bc1-rgba-unorm', false, true, null]],
-  [132, ['bc1-rgba-unorm-srgb', true, true, null]],
-  [133, ['bc1-rgba-unorm', false, true, null]],
-  [134, ['bc1-rgba-unorm-srgb', true, true, null]],
-  [137, ['bc3-rgba-unorm', false, true, null]],
-  [138, ['bc3-rgba-unorm-srgb', true, true, null]],
+  [131, ['bc1-rgba-unorm', false, true, 'bc1-rgb']],
+  [132, ['bc1-rgba-unorm-srgb', true, true, 'bc1-rgb']],
+  [133, ['bc1-rgba-unorm', false, true, 'bc1-rgba']],
+  [134, ['bc1-rgba-unorm-srgb', true, true, 'bc1-rgba']],
+  [137, ['bc3-rgba-unorm', false, true, 'bc3']],
+  [138, ['bc3-rgba-unorm-srgb', true, true, 'bc3']],
   [145, ['bc7-rgba-unorm', false, true, null]],
   [146, ['bc7-rgba-unorm-srgb', true, true, null]],
   [147, ['etc2-rgb8unorm', false, true, null]],
@@ -121,9 +121,140 @@ function float16ToFloat32(h) {
   return sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
 }
 
+function decodeBC1BlockColor(dv, off, forceOpaque4Color, allowPunchthroughAlpha, palR, palG, palB, palA) {
+  const c0 = dv.getUint16(off, true);
+  const c1 = dv.getUint16(off + 2, true);
+  let r0 = (c0 >>> 11) & 31; r0 = (r0 << 3) | (r0 >>> 2);
+  let g0 = (c0 >>> 5) & 63;  g0 = (g0 << 2) | (g0 >>> 4);
+  let b0 = c0 & 31;          b0 = (b0 << 3) | (b0 >>> 2);
+  let r1 = (c1 >>> 11) & 31; r1 = (r1 << 3) | (r1 >>> 2);
+  let g1 = (c1 >>> 5) & 63;  g1 = (g1 << 2) | (g1 >>> 4);
+  let b1 = c1 & 31;          b1 = (b1 << 3) | (b1 >>> 2);
+
+  palR[0] = r0; palG[0] = g0; palB[0] = b0; palA[0] = 255;
+  palR[1] = r1; palG[1] = g1; palB[1] = b1; palA[1] = 255;
+  if (forceOpaque4Color || c0 > c1) {
+    palR[2] = ((2 * r0 + r1 + 1) / 3) | 0;
+    palG[2] = ((2 * g0 + g1 + 1) / 3) | 0;
+    palB[2] = ((2 * b0 + b1 + 1) / 3) | 0;
+    palA[2] = 255;
+    palR[3] = ((r0 + 2 * r1 + 1) / 3) | 0;
+    palG[3] = ((g0 + 2 * g1 + 1) / 3) | 0;
+    palB[3] = ((b0 + 2 * b1 + 1) / 3) | 0;
+    palA[3] = 255;
+  } else {
+    palR[2] = (r0 + r1) >>> 1;
+    palG[2] = (g0 + g1) >>> 1;
+    palB[2] = (b0 + b1) >>> 1;
+    palA[2] = 255;
+    palR[3] = 0; palG[3] = 0; palB[3] = 0;
+    palA[3] = allowPunchthroughAlpha ? 0 : 255;
+  }
+}
+
+function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
+  const bxCount = Math.max(1, (width + 3) >>> 2);
+  const byCount = Math.max(1, (height + 3) >>> 2);
+  if (data.byteLength < bxCount * byCount * 8) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const out = new Uint8Array(width * height * 4);
+  const palR = new Uint8Array(4);
+  const palG = new Uint8Array(4);
+  const palB = new Uint8Array(4);
+  const palA = new Uint8Array(4);
+
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const off = (by * bxCount + bx) * 8;
+      decodeBC1BlockColor(dv, off, false, allowPunchthroughAlpha, palR, palG, palB, palA);
+      const bits = dv.getUint32(off + 4, true);
+      for (let py = 0; py < 4; py++) {
+        const y = (by << 2) + py;
+        if (y >= height) break;
+        for (let px = 0; px < 4; px++) {
+          const x = (bx << 2) + px;
+          if (x >= width) break;
+          const idx = (bits >>> (((py << 2) + px) << 1)) & 3;
+          const d = (y * width + x) << 2;
+          out[d] = palR[idx];
+          out[d + 1] = palG[idx];
+          out[d + 2] = palB[idx];
+          out[d + 3] = palA[idx];
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function decodeBC3ToRGBA8(data, width, height) {
+  const bxCount = Math.max(1, (width + 3) >>> 2);
+  const byCount = Math.max(1, (height + 3) >>> 2);
+  if (data.byteLength < bxCount * byCount * 16) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const out = new Uint8Array(width * height * 4);
+  const palR = new Uint8Array(4);
+  const palG = new Uint8Array(4);
+  const palB = new Uint8Array(4);
+  const palA = new Uint8Array(4);
+  const aPal = new Uint8Array(8);
+
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const off = (by * bxCount + bx) * 16;
+      const a0 = data[off];
+      const a1 = data[off + 1];
+      aPal[0] = a0;
+      aPal[1] = a1;
+      if (a0 > a1) {
+        aPal[2] = ((6 * a0 + 1 * a1 + 3) / 7) | 0;
+        aPal[3] = ((5 * a0 + 2 * a1 + 3) / 7) | 0;
+        aPal[4] = ((4 * a0 + 3 * a1 + 3) / 7) | 0;
+        aPal[5] = ((3 * a0 + 4 * a1 + 3) / 7) | 0;
+        aPal[6] = ((2 * a0 + 5 * a1 + 3) / 7) | 0;
+        aPal[7] = ((1 * a0 + 6 * a1 + 3) / 7) | 0;
+      } else {
+        aPal[2] = ((4 * a0 + 1 * a1 + 2) / 5) | 0;
+        aPal[3] = ((3 * a0 + 2 * a1 + 2) / 5) | 0;
+        aPal[4] = ((2 * a0 + 3 * a1 + 2) / 5) | 0;
+        aPal[5] = ((1 * a0 + 4 * a1 + 2) / 5) | 0;
+        aPal[6] = 0;
+        aPal[7] = 255;
+      }
+      // 48-bit little-endian alpha index table across bytes off+2..off+7 (24 bits lo + 24 bits hi)
+      const aLo = data[off + 2] | (data[off + 3] << 8) | (data[off + 4] << 16);
+      const aHi = data[off + 5] | (data[off + 6] << 8) | (data[off + 7] << 16);
+
+      decodeBC1BlockColor(dv, off + 8, true, false, palR, palG, palB, palA);
+      const bits = dv.getUint32(off + 12, true);
+      for (let py = 0; py < 4; py++) {
+        const y = (by << 2) + py;
+        if (y >= height) break;
+        for (let px = 0; px < 4; px++) {
+          const x = (bx << 2) + px;
+          if (x >= width) break;
+          const pIdx = (py << 2) + px;
+          const cIdx = (bits >>> (pIdx << 1)) & 3;
+          const alphaCode = pIdx < 8 ? ((aLo >>> (pIdx * 3)) & 7) : ((aHi >>> ((pIdx - 8) * 3)) & 7);
+          const d = (y * width + x) << 2;
+          out[d] = palR[cIdx];
+          out[d + 1] = palG[cIdx];
+          out[d + 2] = palB[cIdx];
+          out[d + 3] = aPal[alphaCode];
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   const pixelCount = width * height;
   if (!decodeKind || pixelCount <= 0) return null;
+
+  if (decodeKind === 'bc1-rgb') return decodeBC1ToRGBA8(data, width, height, false);
+  if (decodeKind === 'bc1-rgba') return decodeBC1ToRGBA8(data, width, height, true);
+  if (decodeKind === 'bc3') return decodeBC3ToRGBA8(data, width, height);
 
   if (decodeKind === 'rgba8') {
     const needed = pixelCount * 4;
@@ -469,9 +600,10 @@ export async function parseKTX2(input, opts = {}) {
     }
   }
 
-  // Optional BasisLZ / UASTC / Zstd transcoder callback
+  // Optional BasisLZ / UASTC / Zstd / block-compressed transcoder callback
   if (
-    (parsed.basisFormat !== null || parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) &&
+    !parsed.rgba &&
+    (parsed.basisFormat !== null || parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD || parsed.compressed) &&
     typeof opts.ktx2Transcoder === 'function'
   ) {
     const res = await opts.ktx2Transcoder(parsed, rawBytes);

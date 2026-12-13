@@ -5,7 +5,7 @@
  * procedural high-poly meshlet benchmark generator, and baseline WebGPU 1.0 indirect-draw runtime.
  */
 
-import type { Bounds, MeshData, NumericArray, Quat, Vec3 } from './core.js';
+import type { MeshData, NumericArray, QuatInput, Vec3, Vec3Input } from './core.js';
 import type { PbrMaterialDesc, RenderCameraInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
@@ -27,6 +27,7 @@ export declare const MESHLET_VIZ_MODES: Readonly<{
 export declare const MESHLET_OBJECT_CULL_WGSL: string;
 export declare const MESHLET_CULL_WGSL: string;
 export declare const MESHLET_SHADOW_WGSL: string;
+export declare const MESHLET_PICK_WGSL: string;
 export declare const MESHLET_RENDER_WGSL: string;
 export declare const HIZ_COPY_WGSL: string;
 export declare const HIZ_DOWN_WGSL: string;
@@ -59,6 +60,13 @@ export interface MeshletHierarchyStats {
   readonly buildMs: number;
 }
 
+export interface MeshletBounds {
+  readonly min: Vec3;
+  readonly max: Vec3;
+  readonly center: Vec3;
+  readonly radius: number;
+}
+
 /** Zero-copy flat typed-array Cluster-LOD meshlet hierarchy ready for WebGPU storage upload. */
 export interface MeshletAsset {
   /** Interleaved 48-byte Gelatin vertex buffer (`pos3 + normal3 + uv2 + attr4`). */
@@ -71,19 +79,19 @@ export interface MeshletAsset {
   readonly meshletDescriptorsU32: Uint32Array;
   readonly maxTrisPerMeshlet: number;
   readonly lodRanges: MeshletLodRange[];
-  readonly bounds: Bounds;
+  readonly bounds: MeshletBounds;
   readonly stats: MeshletHierarchyStats;
 }
 
 export interface MeshletInstanceDesc {
   /** Index into `assets[]` when multiple meshlet assets are attached (default `0`). */
   assetIndex?: number;
-  pos?: Vec3;
-  position?: Vec3;
-  rot?: Vec3;
-  rotation?: Vec3;
-  quat?: Quat;
-  scale?: Vec3 | number;
+  pos?: Vec3Input;
+  position?: Vec3Input;
+  rot?: Vec3Input;
+  rotation?: Vec3Input;
+  quat?: QuatInput;
+  scale?: Vec3Input | number;
   matrix?: NumericArray;
   /** Scene or local material index (default `0`). */
   materialId?: number;
@@ -150,6 +158,8 @@ export interface MeshletStats {
   readonly culledLod: number;
   readonly culledOcclusion: number;
   readonly perLodVisible: [number, number, number, number];
+  readonly overflow: number;
+  readonly droppedTiles: number;
 }
 
 export interface MeshletAttachOptions {
@@ -183,6 +193,7 @@ export interface MeshletAttachOptions {
 }
 
 export interface MeshletRuntimeState {
+  id: string;
   vizMode: 0 | 1 | 2;
   errorThresholdPx: number;
   enableConeCull: boolean;
@@ -194,6 +205,7 @@ export interface MeshletRuntimeState {
   occlusionCulling: boolean;
   useSceneMaterials: boolean;
   attached: boolean;
+  supported: boolean;
   instanceCount: number;
   totalClusters: number;
 }
@@ -201,6 +213,8 @@ export interface MeshletRuntimeState {
 /** Live GPU runtime controller managing compute Cluster-LOD culling, Hi-Z occlusion, CSM shadow casting, and indirect rendering. */
 export interface MeshletRuntimeController {
   readonly attached: boolean;
+  /** `true` when attached to a WebGPU renderer; `false` on WebGL 2 or Software fallback. */
+  readonly supported: boolean;
   readonly totalClusters: number;
   setVizMode(mode: MeshletVizMode): number;
   setErrorThreshold(px: number): number;
@@ -255,6 +269,27 @@ export declare function attachMeshletRuntime(
   assetOrAssets: MeshletAsset | readonly MeshletAsset[],
   opts?: Omit<MeshletAttachOptions, 'asset' | 'assets'>,
 ): MeshletRuntimeController;
+
+export interface SplitMeshIntoTilesOptions {
+  tiles?: number;
+  tilesX?: number;
+  tilesZ?: number;
+}
+
+export interface TiledMeshletAssetsResult {
+  assets: MeshletAsset[];
+  instances: Array<{ assetIndex: number }>;
+  tileCount: number;
+}
+
+/** Split a large mesh (e.g. terrain) into an XZ grid of tile meshes for per-tile Cluster-LOD cuts. */
+export declare function splitMeshIntoTiles(mesh: MeshData, opts?: SplitMeshIntoTilesOptions): MeshData[];
+
+/** Split a large mesh into XZ tiles and build an independent `MeshletAsset` hierarchy per tile. */
+export declare function buildTiledMeshletAssets(
+  mesh: MeshData,
+  opts?: SplitMeshIntoTilesOptions & MeshletBuildOptions,
+): TiledMeshletAssetsResult;
 
 /** Generate a zero-asset 100K–500K+ triangle procedural sculpture or canyon mesh for meshlet benchmarking. */
 export declare function createHighPolyMeshletDemoMesh(opts?: HighPolyMeshletDemoOptions): MeshData;

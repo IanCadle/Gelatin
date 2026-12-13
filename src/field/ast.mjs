@@ -131,11 +131,26 @@ export function parseHexToLinearRgb(hex) {
 }
 
 export function fmtFloat(n) {
-  if (!Number.isFinite(n)) return '0.0';
+  if (!Number.isFinite(n)) {
+    throw new TypeError(`Field constant must be a finite number, got ${n}`);
+  }
   if (Object.is(n, -0)) return '0.0';
-  const s = String(Number(n.toPrecision(7)));
+  const s = String(Number(n.toPrecision(9)));
   if (s.includes('.') || s.includes('e') || s.includes('E')) return s;
   return s + '.0';
+}
+
+const MAX_F32 = 3.4028234e38;
+
+function validateFiniteConst(v, label = 'Field constant') {
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    throw new TypeError(`${label} must be a finite number, got ${v}`);
+  }
+  if (Math.abs(n) > MAX_F32) {
+    throw new RangeError(`${label} ${n} exceeds f32 range [-3.4e38, 3.4e38]`);
+  }
+  return Object.is(n, -0) ? 0 : n;
 }
 
 function computeSelfCost(op, value) {
@@ -144,36 +159,70 @@ function computeSelfCost(op, value) {
   return OP_SELF_COST[op] ?? 1;
 }
 
+// Iterative deduplicated subgraph cost (safe on arbitrarily deep chains and heavy-sharing DAGs)
 function computeSubgraphCost(root) {
   const seen = new Set();
+  const stack = [root];
   let total = 0;
-  const visit = (n) => {
-    if (seen.has(n.key)) return;
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (seen.has(n.key)) continue;
     seen.add(n.key);
     total += n.selfCost;
-    for (let i = 0; i < n.args.length; i++) {
-      visit(n.args[i]);
+    const args = n.args;
+    for (let i = args.length - 1; i >= 0; i--) {
+      const c = args[i];
+      if (!seen.has(c.key)) stack.push(c);
     }
-  };
-  visit(root);
+  }
   return total;
+}
+
+// Deterministic 128-bit structural fingerprint (O(1) size per node — prevents exponential key blowup on DAGs)
+function hashStr128(str) {
+  let h0 = 0x811c9dc5 | 0;
+  let h1 = 0x9e3779b9 | 0;
+  let h2 = 0x85ebca6b | 0;
+  let h3 = 0xc2b2ae35 | 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h0 = Math.imul(h0 ^ c, 0x01000193);
+    h1 = Math.imul(h1 ^ (c + i * 17), 0x85ebca6b);
+    h2 = Math.imul(h2 ^ ((c << 5) ^ i), 0xc2b2ae35);
+    h3 = Math.imul(h3 ^ (c * 31 + h0), 0x27d4eb2d);
+  }
+  // Final avalanche
+  h0 = Math.imul(h0 ^ (h0 >>> 16), 0x85ebca6b) ^ h1;
+  h1 = Math.imul(h1 ^ (h1 >>> 13), 0xc2b2ae35) ^ h2;
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 0x27d4eb2d) ^ h3;
+  h3 = Math.imul(h3 ^ (h3 >>> 15), 0x01000193) ^ h0;
+  const hex = (x) => (x >>> 0).toString(16).padStart(8, '0');
+  return hex(h0) + hex(h1) + hex(h2) + hex(h3);
+}
+
+function fmtExactConstKey(n) {
+  if (Object.is(n, -0)) return '0';
+  return String(n);
 }
 
 function buildCanonicalKey(op, type, value, args) {
   let vPart = '';
   if (op === 'const') {
     vPart = Array.isArray(value)
-      ? '[' + value.map(fmtFloat).join(',') + ']'
-      : (typeof value === 'boolean' ? String(value) : fmtFloat(value));
-  } else if (op === 'input' || op === 'swizzle') {
-    vPart = String(value);
+      ? '[' + value.map(fmtExactConstKey).join(',') + ']'
+      : (typeof value === 'boolean' ? String(value) : fmtExactConstKey(value));
+    return `const<${type}>${vPart}`;
+  } else if (op === 'input') {
+    return `input<${type}>${value}`;
   } else if (op === 'uniform') {
-    vPart = value.name;
+    return `uniform<${type}>${value.name}`;
+  } else if (op === 'swizzle') {
+    vPart = String(value);
   } else if (op === 'fbm' || op === 'ridged') {
-    vPart = `${value.octaves}:${fmtFloat(value.lacunarity)}:${fmtFloat(value.gain)}`;
+    vPart = `${value.octaves}:${fmtExactConstKey(value.lacunarity)}:${fmtExactConstKey(value.gain)}`;
   }
-  const aPart = args.length ? '(' + args.map((a) => a.key).join(',') + ')' : '';
-  return `${op}<${type}>${vPart}${aPart}`;
+  const sig = `${op}<${type}>${vPart}(${args.map((a) => a.key).join(',')})`;
+  return `${op}<${type}>#${hashStr128(sig)}`;
 }
 
 const SWIZZLE_INDEX = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
@@ -197,6 +246,13 @@ function validateSwizzle(srcType, mask) {
 
 export class Expr {
   constructor(op, type, args = [], value = null, meta = {}) {
+    if (op === 'const' && type !== 'bool') {
+      if (Array.isArray(value)) {
+        value = value.map((v) => validateFiniteConst(v, `Field ${type} constant`));
+      } else {
+        value = validateFiniteConst(value, 'Field f32 constant');
+      }
+    }
     this.id = nextExprId++;
     this.op = op;
     this.type = type;
@@ -216,14 +272,39 @@ export class Expr {
       this.isDynamic = dyn;
     }
     this.sourceTag = meta.sourceTag ?? null;
-    this.estimatedCost = computeSubgraphCost(this);
+    this._estimatedCost = -1;
+  }
+
+  get estimatedCost() {
+    if (this._estimatedCost < 0) {
+      this._estimatedCost = computeSubgraphCost(this);
+    }
+    return this._estimatedCost;
+  }
+
+  [Symbol.toPrimitive](hint) {
+    throw new TypeError(
+      `Cannot coerce Field Expr (${this.type}) with JavaScript operators (${hint}). Use field methods like .add(), .sub(), .mul(), .div(), .sin(), .gt(), select().`
+    );
   }
 
   // Attach SourceTag metadata (immutable clone preserving structural CSE key)
   tag(label, file = null, line = null) {
-    const st = (label && typeof label === 'object' && 'semanticId' in label)
-      ? label
-      : makeSourceTag(String(label), { file, line, kind: 'field' });
+    const clean = (s) => (typeof s === 'string' ? s.replace(/[\r\n]+/g, ' ') : s);
+    let st;
+    if (label && typeof label === 'object' && 'semanticId' in label) {
+      st = {
+        ...label,
+        semanticId: clean(String(label.semanticId)),
+        file: label.file != null ? clean(String(label.file)) : null,
+      };
+    } else {
+      st = makeSourceTag(clean(String(label)), {
+        file: file != null ? clean(String(file)) : null,
+        line,
+        kind: 'field',
+      });
+    }
     return new Expr(this.op, this.type, this.args, this.value, { sourceTag: st });
   }
 
@@ -391,7 +472,7 @@ export function float(v) {
     if (v.type !== 'f32') throw new TypeError(`float() expects f32, got '${v.type}'`);
     return v;
   }
-  return new Expr('const', 'f32', [], Number(v));
+  return new Expr('const', 'f32', [], validateFiniteConst(v, 'float()'));
 }
 
 function buildVec(targetType, width, rawArgs) {
@@ -445,22 +526,24 @@ export function color(inputVal, bOrOpts, cArg) {
     const opts = (bOrOpts && typeof bOrOpts === 'object' && !(bOrOpts instanceof Expr)) ? bOrOpts : null;
     const allNum = typeof inputVal[0] === 'number' && typeof inputVal[1] === 'number' && typeof inputVal[2] === 'number';
     if (allNum) {
-      const is255 = inputVal[0] > 1.0 || inputVal[1] > 1.0 || inputVal[2] > 1.0;
-      if (is255) {
+      const r0 = validateFiniteConst(inputVal[0], 'color[0]');
+      const g0 = validateFiniteConst(inputVal[1], 'color[1]');
+      const b0 = validateFiniteConst(inputVal[2], 'color[2]');
+      if (opts?.rgb255 || opts?.byte || opts?.range === 255) {
         return new Expr('const', 'vec3', [], [
-          srgbToLinear(inputVal[0] / 255),
-          srgbToLinear(inputVal[1] / 255),
-          srgbToLinear(inputVal[2] / 255),
+          srgbToLinear(r0 / 255),
+          srgbToLinear(g0 / 255),
+          srgbToLinear(b0 / 255),
         ]);
       }
       if (opts?.srgb) {
         return new Expr('const', 'vec3', [], [
-          srgbToLinear(inputVal[0]),
-          srgbToLinear(inputVal[1]),
-          srgbToLinear(inputVal[2]),
+          srgbToLinear(r0),
+          srgbToLinear(g0),
+          srgbToLinear(b0),
         ]);
       }
-      return new Expr('const', 'vec3', [], [inputVal[0], inputVal[1], inputVal[2]]);
+      return new Expr('const', 'vec3', [], [r0, g0, b0]);
     }
     return vec3(inputVal[0], inputVal[1], inputVal[2]);
   }
@@ -474,24 +557,89 @@ export function color(inputVal, bOrOpts, cArg) {
     throw new TypeError(`color() cannot convert '${inputVal.type}' to vec3`);
   }
   if (typeof inputVal === 'number') {
-    return new Expr('const', 'vec3', [], [inputVal, inputVal, inputVal]);
+    const n = validateFiniteConst(inputVal, 'color()');
+    if (Number.isInteger(n) && n > 1 && n <= 0xffffff) {
+      const r = (n >> 16) & 0xff;
+      const g = (n >> 8) & 0xff;
+      const b = n & 0xff;
+      return new Expr('const', 'vec3', [], [
+        srgbToLinear(r / 255),
+        srgbToLinear(g / 255),
+        srgbToLinear(b / 255),
+      ]);
+    }
+    if (n > 0xffffff) {
+      throw new RangeError(`Numeric color 0x${n.toString(16)} exceeds 24-bit 0xRRGGBB range`);
+    }
+    return new Expr('const', 'vec3', [], [n, n, n]);
   }
   throw new TypeError(`Invalid color() argument: ${typeof inputVal}`);
 }
 
+const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 // --- Built-in Inputs & Custom Uniforms ---
 export function input(name, type = INPUT_TYPES[name]) {
-  if (!type) throw new Error(`Unknown input '${name}' without explicit type`);
-  return new Expr('input', type, [], name);
+  const key = String(name);
+  if (!(key in INPUT_TYPES)) {
+    throw new TypeError(
+      `Unknown built-in field input "${key}". Valid inputs: ${Object.keys(INPUT_TYPES).join(', ')}. Use uniform("${key}", type, defaultValue) for custom parameters.`
+    );
+  }
+  const expectedType = INPUT_TYPES[key];
+  if (type !== undefined && type !== expectedType) {
+    throw new TypeError(`Built-in field input "${key}" has type "${expectedType}", got "${type}"`);
+  }
+  return new Expr('input', expectedType, [], key);
 }
 
 export function uniform(name, type = 'f32', defaultValue = null, opts = {}) {
+  if (typeof name !== 'string' || !VALID_IDENT_RE.test(name)) {
+    throw new TypeError(
+      `Invalid uniform name "${name}": must be an identifier matching /^[A-Za-z_][A-Za-z0-9_]*$/`
+    );
+  }
+  // Support 2-arg shorthand uniform(name, defaultValue) when 2nd arg is a number or array
+  if (typeof type === 'number' && defaultValue === null) {
+    defaultValue = type;
+    type = 'f32';
+  } else if (Array.isArray(type) && defaultValue === null) {
+    const len = type.length;
+    if (len < 2 || len > 4) {
+      throw new TypeError(`Invalid uniform "${name}" default array length ${len}; expected 2, 3, or 4`);
+    }
+    defaultValue = type;
+    type = `vec${len}`;
+  }
   if (!TYPE_WIDTH[type]) throw new TypeError(`Invalid uniform type '${type}'`);
-  const def = defaultValue ?? (type === 'f32' ? 0 : new Array(TYPE_WIDTH[type]).fill(0));
+  const w = TYPE_WIDTH[type];
+  let def;
+  if (type === 'bool') {
+    def = Boolean(defaultValue ?? false);
+  } else if (type === 'f32') {
+    if (defaultValue === null || defaultValue === undefined) {
+      def = 0;
+    } else if (typeof defaultValue !== 'number') {
+      throw new TypeError(`Uniform "${name}" of type f32 expects a finite number default, got ${typeof defaultValue}`);
+    } else {
+      def = validateFiniteConst(defaultValue, `uniform("${name}") default`);
+    }
+  } else {
+    if (defaultValue === null || defaultValue === undefined) {
+      def = new Array(w).fill(0);
+    } else if (typeof defaultValue === 'number') {
+      const v = validateFiniteConst(defaultValue, `uniform("${name}") default`);
+      def = new Array(w).fill(v);
+    } else if (Array.isArray(defaultValue) && defaultValue.length === w) {
+      def = defaultValue.map((v, idx) => validateFiniteConst(v, `uniform("${name}") default[${idx}]`));
+    } else {
+      throw new TypeError(`Uniform "${name}" of type ${type} expects an array of length ${w} (or scalar), got ${JSON.stringify(defaultValue)}`);
+    }
+  }
   return new Expr('uniform', type, [], {
-    name: String(name),
+    name,
     defaultValue: def,
-    isDynamic: opts.isDynamic ?? (opts.static ? false : true),
+    isDynamic: opts?.isDynamic ?? (opts?.static ? false : true),
   });
 }
 
@@ -680,34 +828,45 @@ export function noise3D(p) {
 
 export const noise = noise3D;
 
-export function fbm(p, octaves = 4, lacunarity = 2.03, gain = 0.5) {
+const FBM_OPTION_KEYS = new Set(['octaves', 'lacunarity', 'gain']);
+
+function parseFractalOpts(opName, octaves, lacunarity, gain) {
   let oct = octaves, lac = lacunarity, g = gain;
-  if (octaves && typeof octaves === 'object') {
-    oct = octaves.octaves ?? 4;
-    lac = octaves.lacunarity ?? 2.03;
-    g = octaves.gain ?? 0.5;
+  if (octaves !== null && typeof octaves === 'object' && !(octaves instanceof Expr)) {
+    for (const k of Object.keys(octaves)) {
+      if (!FBM_OPTION_KEYS.has(k)) {
+        throw new TypeError(
+          `Unknown ${opName}() option "${k}". Valid options: octaves, lacunarity, gain`
+        );
+      }
+    }
+    oct = 'octaves' in octaves ? octaves.octaves : 4;
+    lac = 'lacunarity' in octaves ? octaves.lacunarity : 2.03;
+    g = 'gain' in octaves ? octaves.gain : 0.5;
   }
-  const clampedOct = Math.max(1, Math.min(12, Math.round(Number(oct) || 4)));
-  return new Expr('fbm', 'f32', [ensureVec3Pos(p)], {
-    octaves: clampedOct,
-    lacunarity: Number(lac) || 2.03,
-    gain: Number(g) || 0.5,
-  });
+  if (oct instanceof Expr || lac instanceof Expr || g instanceof Expr) {
+    throw new TypeError(`${opName}() octaves, lacunarity, and gain must be constant numbers, not Field Expr`);
+  }
+  if (typeof oct !== 'number' || !Number.isInteger(oct) || oct < 1 || oct > 12) {
+    throw new RangeError(`${opName}() octaves must be an integer between 1 and 12, got ${oct}`);
+  }
+  if (typeof lac !== 'number' || !Number.isFinite(lac) || Math.abs(lac) > MAX_F32) {
+    throw new RangeError(`${opName}() lacunarity must be a finite number, got ${lac}`);
+  }
+  if (typeof g !== 'number' || !Number.isFinite(g) || Math.abs(g) > MAX_F32) {
+    throw new RangeError(`${opName}() gain must be a finite number, got ${g}`);
+  }
+  return { octaves: oct, lacunarity: Object.is(lac, -0) ? 0 : lac, gain: Object.is(g, -0) ? 0 : g };
+}
+
+export function fbm(p, octaves = 4, lacunarity = 2.03, gain = 0.5) {
+  const opts = parseFractalOpts('fbm', octaves, lacunarity, gain);
+  return new Expr('fbm', 'f32', [ensureVec3Pos(p)], opts);
 }
 
 export function ridged(p, octaves = 4, lacunarity = 2.03, gain = 0.5) {
-  let oct = octaves, lac = lacunarity, g = gain;
-  if (octaves && typeof octaves === 'object') {
-    oct = octaves.octaves ?? 4;
-    lac = octaves.lacunarity ?? 2.03;
-    g = octaves.gain ?? 0.5;
-  }
-  const clampedOct = Math.max(1, Math.min(12, Math.round(Number(oct) || 4)));
-  return new Expr('ridged', 'f32', [ensureVec3Pos(p)], {
-    octaves: clampedOct,
-    lacunarity: Number(lac) || 2.03,
-    gain: Number(g) || 0.5,
-  });
+  const opts = parseFractalOpts('ridged', octaves, lacunarity, gain);
+  return new Expr('ridged', 'f32', [ensureVec3Pos(p)], opts);
 }
 
 export function voronoi(p) {
@@ -787,24 +946,81 @@ export const MATERIAL_CHANNELS = Object.freeze({
   clearcoat: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
 });
 
+const ALLOWED_MATERIAL_KEYS = new Set([
+  'color', 'albedo', 'baseColor',
+  'roughness', 'metallic', 'metalness',
+  'height', 'emissive', 'clearcoat',
+  'name', 'id', 'layer', 'doubleSided', 'alphaCutout', 'ior', 'transmission',
+]);
+
+const CHANNEL_SUGGESTIONS = {
+  emission: 'emissive',
+  emissiveColor: 'emissive',
+  rougness: 'roughness',
+  rough: 'roughness',
+  metal: 'metallic',
+  specular: 'roughness',
+  bump: 'height',
+  displacement: 'height',
+  coat: 'clearcoat',
+};
+
+function editDist(a, b) {
+  const m = a.length, n = b.length;
+  const dp = new Array(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+function suggestMaterialKey(bad) {
+  if (CHANNEL_SUGGESTIONS[bad]) return CHANNEL_SUGGESTIONS[bad];
+  let best = null, bestD = 3;
+  for (const k of ALLOWED_MATERIAL_KEYS) {
+    const d = editDist(bad.toLowerCase(), k.toLowerCase());
+    if (d < bestD) { bestD = d; best = k; }
+  }
+  return best;
+}
+
 export function isMaterialOutput(obj) {
-  if (!obj || typeof obj !== 'object' || obj instanceof Expr) return false;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || obj instanceof Expr) return false;
   return (
     'color' in obj || 'albedo' in obj || 'baseColor' in obj ||
-    'roughness' in obj || 'metallic' in obj || 'height' in obj ||
-    'emissive' in obj || 'clearcoat' in obj
+    'roughness' in obj || 'metallic' in obj || 'metalness' in obj ||
+    'height' in obj || 'emissive' in obj || 'clearcoat' in obj
   );
 }
 
 export function normalizeMaterialChannels(raw) {
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_MATERIAL_KEYS.has(key)) {
+      const hint = suggestMaterialKey(key);
+      throw new TypeError(
+        `Unknown material channel "${key}"${hint ? ` (did you mean "${hint}"?)` : ''}. Supported channels: color (albedo/baseColor), roughness, metallic (metalness), height, emissive, clearcoat.`
+      );
+    }
+  }
   const out = {};
   const rawColor = raw.color ?? raw.albedo ?? raw.baseColor;
+  const rawMetallic = raw.metallic !== undefined ? raw.metallic : raw.metalness;
   for (const [ch, spec] of Object.entries(MATERIAL_CHANNELS)) {
-    const val = ch === 'color' ? rawColor : raw[ch];
+    const val = ch === 'color' ? rawColor : (ch === 'metallic' ? rawMetallic : raw[ch]);
     if (val === undefined || val === null) {
       out[ch] = spec.defaultExpr();
     } else if (spec.type === 'vec3') {
-      const e = (typeof val === 'string' || Array.isArray(val)) ? color(val) : asExpr(val);
+      const isHexInt = typeof val === 'number' && Number.isInteger(val) && val > 1 && val <= 0xffffff;
+      const e = (typeof val === 'string' || Array.isArray(val) || isHexInt || (ch === 'color' && typeof val === 'number'))
+        ? color(val)
+        : asExpr(val);
       if (e.type === 'vec3') out[ch] = e;
       else if (e.type === 'vec4') out[ch] = e.rgb;
       else if (e.type === 'f32') out[ch] = splatTo(e, 'vec3');
@@ -817,10 +1033,40 @@ export function normalizeMaterialChannels(raw) {
 }
 
 // --- Shared DAG Analyzer, CSE Planner, Helper Tree-Shaker, & Static Hoist Detector ---
-function addHelperDeps(usedHelpers, op, type) {
+function addHelperDeps(usedHelpers, node, isConstExpr) {
+  const { op, type } = node;
   switch (op) {
     case 'mod':
       usedHelpers.add(`mod_${type}`);
+      break;
+    case 'pow': {
+      const expArg = node.args[1];
+      if (expArg && expArg.op === 'const') {
+        const isAllVal = (v) => Array.isArray(expArg.value) ? expArg.value.every((x) => x === v) : expArg.value === v;
+        if (isAllVal(2)) { usedHelpers.add(`pow2_${type}`); break; }
+        if (isAllVal(3)) { usedHelpers.add(`pow3_${type}`); break; }
+      }
+      usedHelpers.add('pow_f32');
+      if (type !== 'f32') usedHelpers.add(`pow_${type}`);
+      break;
+    }
+    case 'normalize':
+      usedHelpers.add(`normalize_${type}`);
+      break;
+    case 'smoothstep':
+      usedHelpers.add('smoothstep_f32');
+      if (type !== 'f32') usedHelpers.add(`smoothstep_${type}`);
+      break;
+    case 'atan2':
+      usedHelpers.add('atan2_f32');
+      if (type !== 'f32') usedHelpers.add(`atan2_${type}`);
+      break;
+    case 'div':
+    case 'sqrt':
+    case 'log':
+    case 'asin':
+    case 'acos':
+      if (isConstExpr) usedHelpers.add(`${op}_${type}`);
       break;
     case 'noise3D':
       usedHelpers.add('hash_u32');
@@ -882,6 +1128,18 @@ function addHelperDeps(usedHelpers, op, type) {
   }
 }
 
+function uniformDefaultsEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
   const hoistThreshold = opts.hoistThreshold ?? 20;
   const isMaterial = isMaterialOutput(exprOrMaterial);
@@ -898,6 +1156,7 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
   const usedHelpers = new Set();
   const usedInputs = new Set();
   const usedUniforms = new Map();
+  const constExprKeys = new Set();
   const allTagsMap = new Map();
   let totalEdges = 0;
 
@@ -918,49 +1177,95 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
     set.add(parentKey);
   };
 
-  const visit = (node, parentKey) => {
-    const k = node.key;
-    totalEdges++;
-    refCounts.set(k, (refCounts.get(k) ?? 0) + 1);
-    if (parentKey !== null) addParent(k, parentKey);
-    if (node.sourceTag) recordTag(k, node.sourceTag);
+  // Iterative post-order DFS with cycle detection (handles 10,000+ chains without stack overflow)
+  const visitState = new Map(); // key -> 1 (on stack), 2 (done)
+  const visitRoot = (rootNode, rootMarker) => {
+    const stack = [{ node: rootNode, parentKey: rootMarker, childIdx: 0, entered: false }];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const node = frame.node;
+      const k = node.key;
 
-    if (keyToNode.has(k)) {
-      return;
-    }
-    keyToNode.set(k, node);
+      if (!frame.entered) {
+        frame.entered = true;
+        totalEdges++;
+        refCounts.set(k, (refCounts.get(k) ?? 0) + 1);
+        if (frame.parentKey !== null) addParent(k, frame.parentKey);
+        if (node.sourceTag) recordTag(k, node.sourceTag);
 
-    for (let i = 0; i < node.args.length; i++) {
-      visit(node.args[i], k);
-    }
+        const st = visitState.get(k) ?? 0;
+        if (st === 1) {
+          throw new Error(`Cyclic field expression graph detected at op "${node.op}"`);
+        }
+        if (st === 2) {
+          // Even for already-visited uniform keys, check conflicting defaultValue!
+          if (node.op === 'uniform') {
+            const prev = usedUniforms.get(node.value.name);
+            if (prev && (prev.type !== node.type || !uniformDefaultsEqual(prev.defaultValue, node.value.defaultValue))) {
+              throw new Error(
+                `Conflicting uniform "${node.value.name}": declared as ${prev.type} (default ${JSON.stringify(prev.defaultValue)}) and ${node.type} (default ${JSON.stringify(node.value.defaultValue)})`
+              );
+            }
+          }
+          stack.pop();
+          continue;
+        }
 
-    if (node.op === 'input') usedInputs.add(node.value);
-    if (node.op === 'uniform') {
-      usedUniforms.set(node.value.name, {
-        name: node.value.name,
-        type: node.type,
-        defaultValue: node.value.defaultValue,
-        isDynamic: node.isDynamic,
-      });
+        visitState.set(k, 1);
+        keyToNode.set(k, node);
+      }
+
+      if (frame.childIdx < node.args.length) {
+        const child = node.args[frame.childIdx++];
+        stack.push({ node: child, parentKey: k, childIdx: 0, entered: false });
+      } else {
+        stack.pop();
+        visitState.set(k, 2);
+
+        if (node.op === 'input') usedInputs.add(node.value);
+        if (node.op === 'uniform') {
+          const prev = usedUniforms.get(node.value.name);
+          if (prev) {
+            if (prev.type !== node.type || !uniformDefaultsEqual(prev.defaultValue, node.value.defaultValue)) {
+              throw new Error(
+                `Conflicting uniform "${node.value.name}": declared as ${prev.type} (default ${JSON.stringify(prev.defaultValue)}) and ${node.type} (default ${JSON.stringify(node.value.defaultValue)})`
+              );
+            }
+          } else {
+            usedUniforms.set(node.value.name, {
+              name: node.value.name,
+              type: node.type,
+              defaultValue: Array.isArray(node.value.defaultValue) ? [...node.value.defaultValue] : node.value.defaultValue,
+              isDynamic: node.isDynamic,
+            });
+          }
+        }
+        const isConstExpr = node.op === 'const' || (
+          node.op !== 'input' && node.op !== 'uniform' &&
+          node.args.length > 0 && node.args.every((c) => constExprKeys.has(c.key))
+        );
+        if (isConstExpr) constExprKeys.add(k);
+        addHelperDeps(usedHelpers, node, isConstExpr);
+        topoNodes.push(node);
+      }
     }
-    addHelperDeps(usedHelpers, node.op, node.type);
-    topoNodes.push(node);
   };
 
   const rootKeys = new Map();
   for (const r of rootEntries) {
     const rootMarker = `__root:${r.name ?? 'value'}`;
-    visit(r.expr, rootMarker);
+    visitRoot(r.expr, rootMarker);
     const list = rootKeys.get(r.expr.key) ?? [];
     list.push(r.name);
     rootKeys.set(r.expr.key, list);
   }
 
-  // Cost & dynamic summary
+  // Cost & dynamic summary + upper-bound subgraph cost bottom-up in O(V+E)
   let totalEstimatedCost = 0;
   let staticCost = 0;
   let dynamicCost = 0;
   let cseDeduplicatedCount = 0;
+  const upperCost = new Map();
 
   for (const node of topoNodes) {
     totalEstimatedCost += node.selfCost;
@@ -970,17 +1275,24 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
     if (rc > 1 && node.op !== 'const' && node.op !== 'input' && node.op !== 'uniform') {
       cseDeduplicatedCount += (rc - 1);
     }
+    let ub = node.selfCost;
+    for (let i = 0; i < node.args.length; i++) {
+      ub += upperCost.get(node.args[i].key) ?? 0;
+    }
+    upperCost.set(node.key, ub);
   }
 
   const isDynamic = rootEntries.some((r) => r.expr.isDynamic);
 
-  // Collect all SourceTags inside a node's subgraph (highest-cost/closest first)
+  // Iterative tag collection inside a node's subgraph (highest-cost/closest first)
   const collectSubgraphTags = (rootNode) => {
     const tags = [];
     const seenSig = new Set();
     const seenKeys = new Set();
-    const walk = (n) => {
-      if (seenKeys.has(n.key)) return;
+    const stack = [rootNode];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (seenKeys.has(n.key)) continue;
       seenKeys.add(n.key);
       const local = keyToTags.get(n.key);
       if (local) {
@@ -992,19 +1304,23 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
           }
         }
       }
-      // Prefer visiting highest-cost children first so primary tag comes from the expensive generator
-      const sortedArgs = [...n.args].sort((a, b) => b.estimatedCost - a.estimatedCost);
-      for (const c of sortedArgs) walk(c);
-    };
-    walk(rootNode);
+      if (n.args.length > 0) {
+        // Push lowest-cost first so highest-cost is popped first
+        const sortedArgs = [...n.args].sort((a, b) => (upperCost.get(a.key) ?? 0) - (upperCost.get(b.key) ?? 0));
+        for (const c of sortedArgs) {
+          if (!seenKeys.has(c.key)) stack.push(c);
+        }
+      }
+    }
     return tags;
   };
 
-  // Identify maximal pure-static expensive sub-expressions (!isDynamic && estimatedCost >= hoistThreshold)
+  // Identify maximal pure-static expensive sub-expressions (!isDynamic && exactSubgraphCost >= hoistThreshold)
   const hoistKeySet = new Set();
   const hoistCandidates = [];
   for (const node of topoNodes) {
-    if (node.isDynamic || node.estimatedCost < hoistThreshold) continue;
+    if (node.isDynamic) continue;
+    if ((upperCost.get(node.key) ?? 0) < hoistThreshold) continue;
     const pSet = parents.get(node.key) ?? new Set();
     let isMaximal = false;
     const channelsMatched = [];
@@ -1020,25 +1336,26 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
         }
       }
     }
-    if (isMaximal) {
-      hoistKeySet.add(node.key);
-      const subTags = collectSubgraphTags(node);
-      hoistCandidates.push({
-        id: `hoist_${hoistCandidates.length}`,
-        key: node.key,
-        tempVar: null, // populated below after CSE binding
-        channel: channelsMatched.length === 1 ? channelsMatched[0] : (channelsMatched.length > 1 ? channelsMatched : null),
-        type: node.type,
-        op: node.op,
-        estimatedCost: node.estimatedCost,
-        isDynamic: false,
-        bakeTarget: 'Texture2DArray',
-        channelsRequired: TYPE_WIDTH[node.type] ?? 1,
-        sourceTag: subTags[0] ?? null,
-        sourceTags: subTags,
-        reason: `Pure-static subgraph (cost ${node.estimatedCost} >= ${hoistThreshold}) — hoistable to GPU Texture2DArray`,
-      });
-    }
+    if (!isMaximal) continue;
+    const exactCost = computeSubgraphCost(node);
+    if (exactCost < hoistThreshold) continue;
+    hoistKeySet.add(node.key);
+    const subTags = collectSubgraphTags(node);
+    hoistCandidates.push({
+      id: `hoist_${hoistCandidates.length}`,
+      key: node.key,
+      tempVar: null, // populated below after CSE binding
+      channel: channelsMatched.length === 1 ? channelsMatched[0] : (channelsMatched.length > 1 ? channelsMatched : null),
+      type: node.type,
+      op: node.op,
+      estimatedCost: exactCost,
+      isDynamic: false,
+      bakeTarget: 'Texture2DArray',
+      channelsRequired: TYPE_WIDTH[node.type] ?? 1,
+      sourceTag: subTags[0] ?? null,
+      sourceTags: subTags,
+      reason: `Pure-static subgraph (cost ${exactCost} >= ${hoistThreshold}) — hoistable to GPU Texture2DArray`,
+    });
   }
 
   // Decide which nodes become local CSE `tN` variables
@@ -1107,6 +1424,7 @@ export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
     usedHelpers,
     usedInputs,
     usedUniforms,
+    constExprKeys,
     isDynamic,
     totalEstimatedCost,
     staticCost,

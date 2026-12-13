@@ -271,6 +271,33 @@ export interface GltfMaterial extends PbrMaterialDesc {
   emissiveTexture: GltfTextureRef | null;
 }
 
+export interface GltfPrimitiveEntry {
+  primitiveIndex: number;
+  materialIndex: number;
+  mesh: MeshData;
+}
+
+export interface GltfMeshEntry {
+  index: number;
+  name: string;
+  weights: Float32Array | null;
+  primitives: GltfPrimitiveEntry[];
+}
+
+export interface GltfCamera {
+  index: number;
+  name: string;
+  type: 'perspective' | 'orthographic' | (string & {});
+  perspective: Record<string, unknown> | null;
+  orthographic: Record<string, unknown> | null;
+}
+
+export interface GltfJointDescriptor extends JointDescriptor {
+  nodeIndex: number;
+  inverseBindMatrix: Float32Array;
+  parentWorldMatrix?: Float32Array;
+}
+
 export interface GltfNode {
   index: number;
   name: string;
@@ -281,8 +308,13 @@ export interface GltfNode {
   scale: Vec3;
   localMatrix: Float32Array;
   worldMatrix: Float32Array;
+  hasMatrix: boolean;
   meshIndex: number | null;
   skinIndex: number | null;
+  camera: number | null;
+  weights: Float32Array | null;
+  extensions: Record<string, unknown> | null;
+  extras: unknown;
 }
 
 export interface GltfSkin {
@@ -290,8 +322,14 @@ export interface GltfSkin {
   name: string;
   skeletonRoot: number | null;
   jointNodeIndices: number[];
-  joints: JointDescriptor[];
+  joints: GltfJointDescriptor[];
+  jointNames: string[];
+  jointCount: number;
   inverseBindMatrices: Float32Array;
+  jointMatrices: Float32Array;
+  initialJointMatrices: Float32Array;
+  rootMatrix: Float32Array | null;
+  invMeshMatrix: Float32Array | null;
 }
 
 export interface GltfSceneObject {
@@ -353,7 +391,7 @@ export interface GltfScene extends RenderSceneInput {
 export interface GltfAsset {
   scene: GltfScene;
   objects: GltfSceneObject[];
-  meshes: MeshData[];
+  meshes: GltfMeshEntry[];
   materials: GltfMaterial[];
   textures: GltfTexture[];
   images: GltfImage[];
@@ -361,13 +399,18 @@ export interface GltfAsset {
   skins: GltfSkin[];
   animations: AnimationClip[];
   scatterLayers: GltfScatterLayer[];
+  lights: LightDesc[];
+  cameras: GltfCamera[];
+  warnings: string[];
   asset: Record<string, unknown>;
   extensionsUsed: string[];
   extensionsRequired: string[];
+  json: Record<string, unknown>;
 }
 
 export interface GltfLoadOptions {
   buffers?: Array<ArrayBuffer | ArrayBufferView>;
+  baseUrl?: string | URL | null;
   computeDerivatives?: boolean;
   environment?: EnvironmentConfig;
   ktx2Transcoder?: Ktx2TranscoderFn;

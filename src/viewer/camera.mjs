@@ -56,8 +56,9 @@ export function extractFrustumPlanes(m) {
 
 /**
  * Compute aggregate world-space AABB and bounding sphere for a scene, object list, or bounds object.
+ * When `opts.excludeWater` is true, `layer === 'water'` objects are excluded if non-water bounds exist (DOC-10).
  */
-export function resolveBounds(input) {
+export function resolveBounds(input, opts = {}) {
   if (!input) {
     return { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
   }
@@ -65,65 +66,75 @@ export function resolveBounds(input) {
     return input;
   }
   if (input.bounds && input.bounds.min && input.bounds.max) {
-    return resolveBounds(input.bounds);
+    return resolveBounds(input.bounds, opts);
   }
   if (input.positions && input.positions.length) {
     return computeBounds(input.positions);
   }
   const objects = Array.isArray(input) ? input : (input.objects ?? input.nodes ?? []);
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  const excludeWater = Boolean(opts?.excludeWater);
 
-  const includeBounds = (b) => {
-    if (!b || !b.min || !b.max) return;
-    if (!Number.isFinite(b.min[0])) return;
-    if (b.min[0] < minX) minX = b.min[0];
-    if (b.min[1] < minY) minY = b.min[1];
-    if (b.min[2] < minZ) minZ = b.min[2];
-    if (b.max[0] > maxX) maxX = b.max[0];
-    if (b.max[1] > maxY) maxY = b.max[1];
-    if (b.max[2] > maxZ) maxZ = b.max[2];
+  const accumulate = (skipWater) => {
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+    const includeBounds = (b) => {
+      if (!b || !b.min || !b.max) return;
+      if (!Number.isFinite(b.min[0])) return;
+      if (b.min[0] < minX) minX = b.min[0];
+      if (b.min[1] < minY) minY = b.min[1];
+      if (b.min[2] < minZ) minZ = b.min[2];
+      if (b.max[0] > maxX) maxX = b.max[0];
+      if (b.max[1] > maxY) maxY = b.max[1];
+      if (b.max[2] > maxZ) maxZ = b.max[2];
+    };
+
+    for (let i = 0; i < objects.length; i++) {
+      const obj = objects[i];
+      if (!obj || obj.visible === false) continue;
+      const isWater = obj.layer === 'water' || obj.material?.layer === 'water' || obj.material?.kind === 'water';
+      if (skipWater && isWater) continue;
+      const mesh = obj.mesh ?? obj;
+      let b = obj.worldBounds ?? null;
+      if (!b) {
+        const localBounds = mesh.bounds ?? (mesh.positions ? computeBounds(mesh.positions) : null);
+        if (!localBounds) continue;
+        const m = obj.matrix ?? (obj.transform
+          ? mat4.fromTRS(obj.transform.pos, obj.transform.rot, obj.transform.scale, obj.transform.quat)
+          : null);
+        b = m ? transformBounds(localBounds, m) : localBounds;
+      }
+      includeBounds(b);
+    }
+
+    // Also include scatter layers if present
+    const scatters = !Array.isArray(input) ? (input.scatterLayers ?? input.scatter ?? input.scatters ?? input.foliage) : null;
+    if (Array.isArray(scatters)) {
+      for (const sc of scatters) {
+        if (!sc || sc.visible === false) continue;
+        if (sc.bounds) includeBounds(sc.bounds);
+      }
+    }
+
+    if (!Number.isFinite(minX)) return null;
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const sx = maxX - minX;
+    const sy = maxY - minY;
+    const sz = maxZ - minZ;
+    return {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      center: [cx, cy, cz],
+      size: [sx, sy, sz],
+      radius: Math.hypot(sx * 0.5, sy * 0.5, sz * 0.5),
+    };
   };
 
-  for (let i = 0; i < objects.length; i++) {
-    const obj = objects[i];
-    if (!obj || obj.visible === false) continue;
-    const mesh = obj.mesh ?? obj;
-    let b = obj.worldBounds ?? null;
-    if (!b) {
-      const localBounds = mesh.bounds ?? (mesh.positions ? computeBounds(mesh.positions) : null);
-      if (!localBounds) continue;
-      const m = obj.matrix ?? (obj.transform
-        ? mat4.fromTRS(obj.transform.pos, obj.transform.rot, obj.transform.scale, obj.transform.quat)
-        : null);
-      b = m ? transformBounds(localBounds, m) : localBounds;
-    }
-    includeBounds(b);
-  }
-
-  // Also include scatter layers if present and no opaque bounds were found (or to encompass terrain+scatter)
-  if (!Array.isArray(input) && Array.isArray(input.scatters)) {
-    for (const sc of input.scatters) {
-      if (sc?.bounds) includeBounds(sc.bounds);
-    }
-  }
-
-  if (!Number.isFinite(minX)) {
-    return { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
-  }
-  const cx = (minX + maxX) * 0.5;
-  const cy = (minY + maxY) * 0.5;
-  const cz = (minZ + maxZ) * 0.5;
-  const sx = maxX - minX;
-  const sy = maxY - minY;
-  const sz = maxZ - minZ;
-  return {
-    min: [minX, minY, minZ],
-    max: [maxX, maxY, maxZ],
-    center: [cx, cy, cz],
-    size: [sx, sy, sz],
-    radius: Math.hypot(sx * 0.5, sy * 0.5, sz * 0.5),
-  };
+  // Prefer non-water bounds when excludeWater is requested; fall back to full bounds for water-only scenes
+  const res = excludeWater ? (accumulate(true) ?? accumulate(false)) : accumulate(false);
+  return res ?? { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
 }
 
 export class OrbitCameraController {
@@ -312,7 +323,7 @@ export class OrbitCameraController {
    * Automatically frame a bounding box/sphere or scene object list.
    */
   frameBounds(boundsInput, padding = 1.25, opts = {}) {
-    const b = resolveBounds(boundsInput);
+    const b = resolveBounds(boundsInput, { excludeWater: opts.includeWater !== true });
     const radius = Math.max(b.radius || 0, 0.05);
     const aspect = Math.max(0.1, opts.aspect ?? this.aspect);
     const halfV = this.fovY * 0.5;

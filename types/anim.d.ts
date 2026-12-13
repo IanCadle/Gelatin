@@ -57,7 +57,12 @@ export interface Skeleton {
   readonly inverseBindMatrices: Float32Array;
   /** Contiguous `jointCount * 16` column-major skinning matrices ready for `viewer.updateSkinMatrices()`. */
   readonly jointMatrices: Float32Array;
+  readonly rootMatrix: Float32Array | null;
+  readonly invMeshMatrix: Float32Array | null;
+  setRootMatrix(m: NumericArray | null): void;
+  setInvMeshMatrix(m: NumericArray | null): void;
   resolveJoint(idxOrName: number | string): number;
+  resolveNodeIndex(nodeIdx: number): number;
   getJointIndex(idxOrName: number | string): number;
   setJointPose(idxOrName: number | string, pose: JointPosePatch): boolean;
   resetToBindPose(): void;
@@ -155,6 +160,11 @@ export interface TwoBoneIKResult {
   reached: boolean;
 }
 
+export interface TwoBoneIKApplyResult extends TwoBoneIKResult {
+  upperLocalQuat: Quat;
+  lowerLocalQuat: Quat;
+}
+
 export interface SkinMeshCpuInput {
   positions: Float32Array;
   normals?: Float32Array;
@@ -177,8 +187,9 @@ export interface SkinMeshCpuResult {
 }
 
 export interface ArticulatedRigFixture {
-  skeleton: Skeleton;
   mesh: MeshData;
+  skeleton: Skeleton;
+  waveClip: AnimationClip;
   clips: Record<string, AnimationClip>;
   mixer: AnimationMixer;
 }
@@ -188,7 +199,10 @@ export declare function quatMultiply(a: NumericArray, b: NumericArray): Quat;
 export declare function quatSlerp(a: NumericArray, b: NumericArray, t: number, out?: Float32Array): Float32Array;
 
 /** Create a hierarchical GPU-ready skeleton with automatic inverse bind matrices. */
-export declare function createSkeleton(joints?: readonly JointInput[]): Skeleton;
+export declare function createSkeleton(
+  joints?: readonly JointInput[],
+  opts?: { rootMatrix?: NumericArray | null; invMeshMatrix?: NumericArray | null },
+): Skeleton;
 /** Sample an animation track at `time` (seconds) into `out` with zero heap allocations. */
 export declare function sampleTrack(track: AnimationTrack, time: number, out?: Float32Array | null, outOff?: number): Float32Array;
 /** Create an immutable animation clip supporting `LINEAR`, `STEP`, and `CUBICSPLINE` interpolation. */
@@ -205,6 +219,15 @@ export declare function solveTwoBoneIK(
   targetPos: NumericArray,
   polePos?: NumericArray | null,
 ): TwoBoneIKResult;
+/** Solve 2-bone IK directly on a hierarchical `skeleton` and apply converted local rotations to `rootJoint` and `midJoint`. */
+export declare function applyTwoBoneIK(
+  skeleton: Skeleton,
+  rootJoint: number | string,
+  midJoint: number | string,
+  endJoint: number | string,
+  targetPos: NumericArray,
+  polePos?: NumericArray | null,
+): TwoBoneIKApplyResult;
 /** Deterministic 4-bone CPU linear-blend skinning (matching GPU vertex LBS, with optional morph targets). */
 export declare function skinMeshCPU(
   mesh: SkinMeshCpuInput,

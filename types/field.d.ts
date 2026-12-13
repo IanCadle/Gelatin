@@ -7,7 +7,7 @@
  * NOTE: `noise`, `noise3D`, `fbm`, and `ridged` all return normalized values in `[0, 1]`.
  */
 
-import type { RenderLayer, SourceTag, Vec2, Vec3, Vec4 } from './core.js';
+import type { RenderLayer, SourceTag, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 
 export type FieldType = 'f32' | 'vec2' | 'vec3' | 'vec4' | 'bool';
 export type FieldInputName =
@@ -21,7 +21,7 @@ export type FieldInputName =
   | 'viewDir'
   | 'cameraPos';
 
-export type ExprInput = Expr | number | boolean | string | readonly number[];
+export type ExprInput = Expr | number | boolean | string | readonly (number | Expr)[];
 
 export interface FbmOptions {
   octaves?: number;
@@ -350,6 +350,7 @@ export interface MaterialChannelsInput {
   baseColor?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
+  metalness?: ExprInput;
   height?: ExprInput;
   emissive?: ExprInput;
   clearcoat?: ExprInput;
@@ -372,16 +373,17 @@ export interface NormalizedMaterialChannels {
 }
 
 export interface FieldEvalInputs {
-  pos?: Vec3;
-  normal?: Vec3;
-  uv?: Vec2;
+  pos?: Vec3Input;
+  position?: Vec3Input;
+  normal?: Vec3Input;
+  uv?: Vec2Input;
   time?: number;
   curvature?: number;
   cavity?: number;
   thickness?: number;
-  viewDir?: Vec3;
-  cameraPos?: Vec3;
-  uniforms?: Record<string, number | readonly number[]>;
+  viewDir?: Vec3Input;
+  cameraPos?: Vec3Input;
+  uniforms?: Record<string, number | readonly number[] | boolean>;
 }
 
 export interface MaterialSample {
@@ -393,13 +395,26 @@ export interface MaterialSample {
   clearcoat: number;
 }
 
-export interface HoistCandidate {
-  key: string;
-  op: string;
+export interface FieldUniformDesc {
+  name: string;
   type: FieldType;
-  cost: number;
-  channels: number;
-  sourceTag?: SourceTag | null;
+  defaultValue: number | number[] | boolean;
+}
+
+export interface HoistCandidate {
+  id: string;
+  key: string;
+  tempVar: string;
+  channel: string | null;
+  type: FieldType;
+  op: string;
+  estimatedCost: number;
+  isDynamic: boolean;
+  bakeTarget: string;
+  channelsRequired: number;
+  sourceTag: SourceTag | null;
+  sourceTags: SourceTag[];
+  reason: string;
 }
 
 export interface FieldOptimizationReport {
@@ -447,6 +462,7 @@ export interface CompiledField {
   wgsl: string;
   glsl: string;
   cpu: (inputs?: FieldEvalInputs) => number | Vec2 | Vec3 | Vec4 | boolean | MaterialSample;
+  uniforms: FieldUniformDesc[];
   isDynamic: boolean;
   estimatedCost: number;
   hoistCandidates: HoistCandidate[];
@@ -462,6 +478,7 @@ export interface MaterialFieldGraph {
   wgsl: string;
   glsl: string;
   cpu: (inputs?: FieldEvalInputs) => MaterialSample;
+  uniforms: FieldUniformDesc[];
   isDynamic: boolean;
   estimatedCost: number;
   hoistCandidates: HoistCandidate[];
@@ -484,7 +501,7 @@ export interface DefineMaterialOptions extends CompileFieldOptions {
   anisoMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
   anisotropyMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
   clearcoatRoughness?: number;
-  absorption?: Vec3;
+  absorption?: Vec3Input;
   dispersion?: number;
   thickness?: number;
   depthWrite?: boolean;
@@ -509,6 +526,7 @@ export interface MaterialDesc {
   height: number;
   clearcoat: number;
   emissive: Vec3;
+  uniforms: Record<string, number | number[] | boolean>;
   isDynamic: boolean;
   estimatedCost: number;
   sourceTag: SourceTag;
@@ -520,7 +538,7 @@ export interface MaterialDesc {
   anisotropyMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
   clearcoatRoughness?: number;
   emissiveIntensity?: number;
-  absorption?: Vec3;
+  absorption?: Vec3Input;
   dispersion?: number;
   thickness?: number;
   depthWrite?: boolean;
@@ -528,11 +546,11 @@ export interface MaterialDesc {
 
 export interface CompiledSdf {
   /** Evaluate signed distance at `(x, y, z, t?)` or `([x, y, z], t?)`. Negative inside. */
-  eval(x: number | Vec3, y?: number, z?: number, t?: number): number;
-  gradient(x: number | Vec3, y?: number, z?: number, eps?: number, t?: number): Vec3;
-  normal(x: number | Vec3, y?: number, z?: number, eps?: number, t?: number): Vec3;
-  curvature(x: number | Vec3, y?: number, z?: number, eps?: number, t?: number): number;
-  ao(x: number | Vec3, y?: number, z?: number, steps?: number, stepSize?: number, t?: number): number;
+  eval(x: number | Vec3Input, y?: number, z?: number, t?: number): number;
+  gradient(x: number | Vec3Input, y?: number, z?: number, eps?: number, t?: number): Vec3;
+  normal(x: number | Vec3Input, y?: number, z?: number, eps?: number, t?: number): Vec3;
+  curvature(x: number | Vec3Input, y?: number, z?: number, eps?: number, t?: number): number;
+  ao(x: number | Vec3Input, y?: number, z?: number, steps?: number, stepSize?: number, t?: number): number;
   wgsl: string;
   glsl: string;
   ast: Expr;
@@ -544,9 +562,10 @@ export interface CompiledSdf {
   hash: string;
 }
 
-export type FieldBuilderFn<R = Expr | MaterialChannelsInput> =
-  | ((ctx: FieldBuilderContext) => R)
-  | ((p: Expr, ctx: FieldBuilderContext) => R);
+/** Single-parameter field builder callback `(ctx) => ...` (contextually typed under strict `tsc`). */
+export type FieldBuilderFn<R = Expr | MaterialChannelsInput> = (ctx: FieldBuilderContext) => R;
+/** Two-parameter field builder callback `(pos, ctx) => ...`. */
+export type FieldPosBuilderFn<R = Expr | MaterialChannelsInput> = (p: Expr, ctx: FieldBuilderContext) => R;
 
 export declare function isMaterialOutput(obj: unknown): obj is MaterialChannelsInput;
 export declare function normalizeMaterialChannels(raw: MaterialChannelsInput): NormalizedMaterialChannels;
@@ -554,19 +573,24 @@ export declare function analyzeFieldGraph(exprOrMaterial: Expr | MaterialChannel
 export declare function createBuilderContext(): FieldBuilderContext;
 export declare function emitWGSL(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions): { code: string; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
 export declare function emitGLSL(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions): { code: string; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
-export declare function emitJS(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions & { mode?: 'inputs' | 'xyz' }): { code: string; fn: (...args: unknown[]) => unknown; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
+export declare function emitJS(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions & { mode?: 'ctx' | 'inputs' | 'xyz' }): { code: string; fn: (...args: unknown[]) => unknown; usedInputs: FieldInputName[]; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
 export declare function compileSdfCpu(sdfBuilderFn: FieldBuilderFn<Expr> | Expr, opts?: CompileFieldOptions): CompiledSdf;
+export declare function compileSdfCpu(sdfBuilderFn: FieldPosBuilderFn<Expr>, opts?: CompileFieldOptions): CompiledSdf;
 export declare const FIELD_JS_RUNTIME: Readonly<Record<string, (...args: never[]) => unknown>>;
 
 /** Compile a field expression or PBR material graph to WGSL, GLSL 300 es, and CPU JS. */
 export declare function compileField(builderFn: FieldBuilderFn | Expr | MaterialChannelsInput, opts?: CompileFieldOptions): CompiledField;
+export declare function compileField(builderFn: FieldPosBuilderFn, opts?: CompileFieldOptions): CompiledField;
 
 /** Define a live programmable PBR material executing on WebGPU, WebGL 2, and CPU software renderer. */
 export declare function defineMaterial(builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
+export declare function defineMaterial(builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(name: string, builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
+export declare function defineMaterial(name: string, builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
 
 export interface FieldNamespace extends Omit<FieldBuilderContext, 'x' | 'y' | 'z' | 'xy' | 'xz' | 'yz' | 'xyz'> {
   (builderFn: FieldBuilderFn | Expr | MaterialChannelsInput, opts?: CompileFieldOptions): CompiledField;
+  (builderFn: FieldPosBuilderFn, opts?: CompileFieldOptions): CompiledField;
   readonly compile: typeof compileField;
   readonly compileSdf: typeof compileSdfCpu;
 }

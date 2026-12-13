@@ -32,10 +32,8 @@ export {
 } from './sdf-mesh.mjs';
 
 export {
-  tree3D,
-  grassClump,
   terrainMesh,
-} from './foliage.mjs';
+} from './terrain.mjs';
 
 export {
   text3D,
@@ -52,7 +50,7 @@ import {
 import { raw, bevelBox, sphere, cylinder, torus, plane } from './primitives.mjs';
 import { lathe, extrude2D, triangulatePolygon2D, loftSpline, tubeSpline, involuteGear } from './parametric.mjs';
 import { sdfMesh } from './sdf-mesh.mjs';
-import { tree3D, grassClump, terrainMesh } from './foliage.mjs';
+import { terrainMesh } from './terrain.mjs';
 import { text3D } from './text3d.mjs';
 
 export const geom = {
@@ -79,9 +77,7 @@ export const geom = {
   involuteGear,
   // Implicit SDF Surface Nets
   sdfMesh,
-  // Botanical & terrain geometry
-  tree3D,
-  grassClump,
+  // Terrain geometry
   terrainMesh,
   // 3D geometric typography
   text3D,

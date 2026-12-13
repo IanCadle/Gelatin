@@ -908,6 +908,191 @@ function buildGlyphDefs() {
     g[')'] = { advance: w + 0.04, shapes: [mirrorXShape(leftParen, w)] };
   }
 
+  // --- ' (apostrophe) & " (double quote) & ` (backtick) ---
+  {
+    const qs = s * 0.86;
+    g["'"] = {
+      advance: 0.24,
+      shapes: [{ outer: ensureCCW(rectPoly(0.06, 0.72, 0.06 + qs, 1.00)) }],
+    };
+    g['"'] = {
+      advance: 0.44,
+      shapes: [
+        { outer: ensureCCW(rectPoly(0.04, 0.72, 0.04 + qs, 1.00)) },
+        { outer: ensureCCW(rectPoly(0.24, 0.72, 0.24 + qs, 1.00)) },
+      ],
+    };
+    g['`'] = {
+      advance: 0.32,
+      shapes: [{ outer: ensureCCW([[0.04, 1.00], [0.16, 1.00], [0.27, 0.76], [0.16, 0.76]]) }],
+    };
+  }
+
+  // --- # (hash: single watertight 28-vertex outer + 1 center hole) ---
+  {
+    const outer = [
+      [0.16, 0.04], [0.28, 0.04], [0.28, 0.26],
+      [0.46, 0.26], [0.46, 0.04], [0.58, 0.04], [0.58, 0.26],
+      [0.72, 0.26], [0.72, 0.38], [0.58, 0.38],
+      [0.58, 0.62], [0.72, 0.62], [0.72, 0.74], [0.58, 0.74],
+      [0.58, 0.96], [0.46, 0.96], [0.46, 0.74],
+      [0.28, 0.74], [0.28, 0.96], [0.16, 0.96], [0.16, 0.74],
+      [0.02, 0.74], [0.02, 0.62], [0.16, 0.62],
+      [0.16, 0.38], [0.02, 0.38], [0.02, 0.26], [0.16, 0.26],
+    ];
+    const hole = rectPoly(0.28, 0.38, 0.46, 0.62);
+    g['#'] = {
+      advance: 0.78,
+      shapes: [{ outer: ensureCCW(outer), holes: [ensureCW(hole)] }],
+    };
+  }
+
+  // --- $ (dollar: S body + clean non-overlapping top & bottom vertical stems) ---
+  {
+    const sDef = g['S'];
+    const cx = (sDef.advance - 0.06) * 0.5;
+    const hw = s * 0.44;
+    g['$'] = {
+      advance: sDef.advance,
+      shapes: [
+        ...sDef.shapes,
+        { outer: ensureCCW(rectPoly(cx - hw, 1.015, cx + hw, 1.12)) },
+        { outer: ensureCCW(rectPoly(cx - hw, -0.12, cx + hw, -0.015)) },
+      ],
+    };
+  }
+
+  // --- % (percent: slash + two hollow rings, all cleanly disjoint) ---
+  {
+    const slash = ensureCCW([[0.09, 0.0], [0.21, 0.0], [0.63, 1.0], [0.51, 1.0]]);
+    const topRing = {
+      outer: ensureCCW(circlePoly(0.16, 0.80, 0.145, 14)),
+      holes: [ensureCW(circlePoly(0.16, 0.80, 0.055, 10))],
+    };
+    const botRing = {
+      outer: ensureCCW(circlePoly(0.56, 0.20, 0.145, 14)),
+      holes: [ensureCW(circlePoly(0.56, 0.20, 0.055, 10))],
+    };
+    g['%'] = { advance: 0.76, shapes: [{ outer: slash }, topRing, botRing] };
+  }
+
+  // --- * (asterisk: 6-pointed star) ---
+  {
+    const star = [];
+    const cx = 0.26, cy = 0.72, rOut = 0.23, rIn = 0.095;
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2 - Math.PI * 0.5;
+      const r = i % 2 === 0 ? rOut : rIn;
+      star.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+    }
+    g['*'] = { advance: 0.56, shapes: [{ outer: ensureCCW(star) }] };
+  }
+
+  // --- ; (semicolon: top dot + bottom comma) ---
+  {
+    const r = s * 0.56;
+    const dot = ensureCCW(circlePoly(0.12, 0.60, r, 12));
+    const tail = ensureCCW([
+      [0.05, 0.22], [0.20, 0.22], [0.19, 0.05], [0.06, -0.12], [-0.01, -0.06], [0.07, 0.06],
+    ]);
+    g[';'] = { advance: 0.28, shapes: [{ outer: dot }, { outer: tail }] };
+  }
+
+  // --- < and > ---
+  {
+    const w = 0.54;
+    const ltShape = { outer: strokePolyline([[0.50, 0.16], [0.06, 0.48], [0.50, 0.80]], s * 0.90) };
+    g['<'] = { advance: w + 0.06, shapes: [ltShape] };
+    g['>'] = { advance: w + 0.06, shapes: [mirrorXShape(ltShape, w)] };
+  }
+
+  // --- = (equals) ---
+  {
+    const bh = s * 0.86;
+    g['='] = {
+      advance: 0.62,
+      shapes: [
+        { outer: ensureCCW(rectPoly(0.04, 0.29, 0.54, 0.29 + bh)) },
+        { outer: ensureCCW(rectPoly(0.04, 0.59, 0.54, 0.59 + bh)) },
+      ],
+    };
+  }
+
+  // --- @ (at sign: open outer C-arc stroke + inner ring) ---
+  {
+    const outerArc = arcPts(0.42, 0.50, 0.35, 0.42, -0.28 * Math.PI, 1.48 * Math.PI, 22, true);
+    const outerLoop = { outer: strokePolyline(outerArc, s * 0.74) };
+    const innerRing = {
+      outer: ensureCCW(circlePoly(0.42, 0.50, 0.18, 14)),
+      holes: [ensureCW(circlePoly(0.42, 0.50, 0.078, 10))],
+    };
+    g['@'] = { advance: 0.86, shapes: [outerLoop, innerRing] };
+  }
+
+  // --- [ and ] ---
+  {
+    const w = 0.34;
+    const t = s * 0.82;
+    const lb = {
+      outer: ensureCCW([
+        [0.04, -0.06], [0.34, -0.06], [0.34, -0.06 + t], [0.04 + t, -0.06 + t],
+        [0.04 + t, 1.06 - t], [0.34, 1.06 - t], [0.34, 1.06], [0.04, 1.06],
+      ]),
+    };
+    g['['] = { advance: w + 0.06, shapes: [lb] };
+    g[']'] = { advance: w + 0.06, shapes: [mirrorXShape(lb, w + 0.04)] };
+  }
+
+  // --- \ (backslash) ---
+  {
+    g['\\'] = {
+      advance: 0.46,
+      shapes: [{ outer: ensureCCW([[0.0, 1.04], [s * 0.96, 1.04], [0.40, -0.04], [0.40 - s * 0.96, -0.04]]) }],
+    };
+  }
+
+  // --- ^ (caret) ---
+  {
+    g['^'] = {
+      advance: 0.58,
+      shapes: [{ outer: strokePolyline([[0.06, 0.66], [0.28, 0.98], [0.50, 0.66]], s * 0.86) }],
+    };
+  }
+
+  // --- { and } ---
+  {
+    const w = 0.40;
+    const pts = [
+      [0.36, 1.02], [0.22, 0.94], [0.19, 0.80], [0.19, 0.58],
+      [0.07, 0.48],
+      [0.19, 0.38], [0.19, 0.16], [0.22, 0.02], [0.36, -0.06],
+    ];
+    const lBrace = { outer: strokePolyline(pts, s * 0.78) };
+    g['{'] = { advance: w + 0.04, shapes: [lBrace] };
+    g['}'] = { advance: w + 0.04, shapes: [mirrorXShape(lBrace, w)] };
+  }
+
+  // --- | (pipe) ---
+  {
+    g['|'] = {
+      advance: 0.30,
+      shapes: [{ outer: ensureCCW(rectPoly(0.08, -0.08, 0.08 + s * 0.86, 1.08)) }],
+    };
+  }
+
+  // --- ~ (tilde) ---
+  {
+    const pts = [];
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16;
+      pts.push([0.04 + 0.52 * t, 0.50 + 0.105 * Math.sin(t * Math.PI * 2)]);
+    }
+    g['~'] = {
+      advance: 0.62,
+      shapes: [{ outer: strokePolyline(pts, s * 0.82) }],
+    };
+  }
+
   return g;
 }
 
@@ -927,7 +1112,12 @@ const KERNING = Object.freeze({
   '7.': -0.07, '7,': -0.07, '74': -0.05, '47': -0.03, '11': -0.02,
 });
 
-function resolveGlyph(ch, smallCapsScale) {
+const TEXT3D_OPTS = new Set([
+  'size', 'depth', 'bevel', 'bevelSize', 'bevelSegs', 'align',
+  'verticalAlign', 'letterSpacing', 'lineHeight', 'smallCapsScale', 'centerZ',
+]);
+
+function resolveGlyph(ch, smallCapsScale, unsupported) {
   if (ch === ' ' || ch === '\t') {
     return { space: true, advance: ch === '\t' ? 1.2 : 0.34, key: ' ', scale: 1.0 };
   }
@@ -935,7 +1125,7 @@ function resolveGlyph(ch, smallCapsScale) {
   const key = isLower ? ch.toUpperCase() : ch;
   const def = GLYPHS[key];
   if (!def) {
-    // Unknown glyph fallback: subtle space so layout stays unbroken
+    unsupported.add(ch);
     return { space: true, advance: 0.34, key: ' ', scale: 1.0 };
   }
   const scale = isLower ? smallCapsScale : 1.0;
@@ -944,26 +1134,31 @@ function resolveGlyph(ch, smallCapsScale) {
 
 /**
  * Generate a clean, watertight, beveled 3D typographic mesh from a text string.
- *
- * @param {string} text Text string (supports `\n` multi-line breaks).
- * @param {object} [opts]
- * @param {number} [opts.size=1.0] Cap height in metres.
- * @param {number} [opts.depth=0.18] Extrusion thickness along Z in metres.
- * @param {number} [opts.bevel=0.02] Edge chamfer size in metres (alias: `bevelSize`).
- * @param {number} [opts.bevelSegs=2] Number of quarter-circle bevel subdivisions.
- * @param {'left'|'center'|'right'} [opts.align='center'] Horizontal line alignment.
- * @param {'baseline'|'center'|'middle'|'top'} [opts.verticalAlign='baseline'] Vertical block anchor.
- * @param {number} [opts.letterSpacing=0.0] Extra tracking in em units (fraction of `size`).
- * @param {number} [opts.lineHeight=1.32] Vertical line pitch multiplier.
- * @param {number} [opts.smallCapsScale=0.78] Scale factor applied to lowercase `a-z` (1.0 = full uppercase).
- * @param {boolean} [opts.centerZ=true] Center extrusion on `[-depth/2, +depth/2]`.
- * @returns {object} Gelatin 4 MeshData with outward CCW normals, UVs, curvature & cavityAO.
+ * Supports all 94 printable ASCII characters (U+0020–U+007E) plus multi-line `\n` breaks.
  */
 export function text3D(text, opts = {}) {
+  if (opts && typeof opts === 'object') {
+    for (const k of Object.keys(opts)) {
+      if (!TEXT3D_OPTS.has(k)) {
+        throw new TypeError(`text3D: unknown option "${k}". Valid options: ${[...TEXT3D_OPTS].join(', ')}`);
+      }
+    }
+  }
   const str = String(text ?? '');
-  const size = Math.max(1e-4, opts.size ?? 1.0);
-  const depth = Math.max(1e-4, opts.depth ?? 0.18);
+  const rawSize = opts.size ?? 1.0;
+  const rawDepth = opts.depth ?? 0.18;
   const rawBevel = opts.bevel ?? opts.bevelSize ?? 0.02;
+  if (typeof rawSize !== 'number' || !Number.isFinite(rawSize) || rawSize <= 0) {
+    throw new RangeError(`text3D: size must be a positive finite number, got ${rawSize}`);
+  }
+  if (typeof rawDepth !== 'number' || !Number.isFinite(rawDepth) || rawDepth <= 0) {
+    throw new RangeError(`text3D: depth must be a positive finite number, got ${rawDepth}`);
+  }
+  if (typeof rawBevel !== 'number' || !Number.isFinite(rawBevel) || rawBevel < 0) {
+    throw new RangeError(`text3D: bevel must be a non-negative finite number, got ${rawBevel}`);
+  }
+  const size = Math.max(1e-4, rawSize);
+  const depth = Math.max(1e-4, rawDepth);
   const bevelSegs = rawBevel > 1e-7 ? Math.max(1, Math.round(opts.bevelSegs ?? 2)) : 0;
   const align = opts.align ?? 'center';
   const verticalAlign = opts.verticalAlign ?? 'baseline';
@@ -975,6 +1170,7 @@ export function text3D(text, opts = {}) {
   const lines = str.replace(/\r\n/g, '\n').split('\n');
   const lineCount = lines.length;
   const lineLayouts = [];
+  const unsupported = new Set();
 
   for (let li = 0; li < lineCount; li++) {
     const line = lines[li];
@@ -984,7 +1180,7 @@ export function text3D(text, opts = {}) {
     let prevScale = 1.0;
 
     for (let ci = 0; ci < line.length; ci++) {
-      const entry = resolveGlyph(line[ci], smallCapsScale);
+      const entry = resolveGlyph(line[ci], smallCapsScale, unsupported);
       if (ci > 0) {
         const kern = KERNING[prevKey + entry.key] ?? 0;
         cursorX += (kern * Math.min(prevScale, entry.scale) + letterSpacing) * size;
@@ -1000,6 +1196,15 @@ export function text3D(text, opts = {}) {
     // Trim trailing advance padding for tighter visual alignment
     const visualWidth = items.length > 0 ? Math.max(0, cursorX - 0.06 * size) : 0;
     lineLayouts.push({ items, width: visualWidth });
+  }
+
+  if (unsupported.size > 0) {
+    const list = [...unsupported]
+      .map((ch) => `"${ch}" (U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')})`)
+      .join(', ');
+    throw new RangeError(
+      `text3D: unsupported character(s): ${list}. Supported character set is printable ASCII (U+0020–U+007E).`
+    );
   }
 
   const lineStep = size * lineHeight;
@@ -1075,6 +1280,7 @@ export function text3D(text, opts = {}) {
       attributes: new Float32Array(0),
       indices: new Uint32Array(0),
       computeDerivatives: false,
+      allowEmpty: true,
     });
   }
 

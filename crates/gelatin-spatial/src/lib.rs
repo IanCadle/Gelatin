@@ -5,7 +5,8 @@
 
 use core::f32::consts::{SQRT_2, TAU};
 use gelatin_abi::{
-    is_finite_pos, resize_staging_zeroed, MAX_AABBS, MAX_GRID, MAX_OVERLAPS, MAX_SCATTER,
+    is_finite_nonneg, is_finite_pos, resize_staging_zeroed, MAX_AABBS, MAX_GRID, MAX_OVERLAPS,
+    MAX_SCATTER,
 };
 use std::cell::RefCell;
 
@@ -17,6 +18,8 @@ struct SpatialState {
     aabbs: Vec<f32>,
     /// Overlap results: 5 floats each [i, j, penX, penY, penZ].
     overlaps: Vec<f32>,
+    /// True if the last `check_overlaps` call exceeded `MAX_OVERLAPS` and dropped pairs.
+    overlaps_truncated: bool,
     /// Poisson scatter results: 2 floats each [x, z].
     scatter: Vec<f32>,
     /// Optional scatter height/slope mask (side * side).
@@ -55,18 +58,29 @@ pub extern "C" fn get_overlaps_ptr() -> *const f32 {
     STATE.with(|s| s.borrow().overlaps.as_ptr())
 }
 
+/// Returns `1` if the last `check_overlaps` call was truncated at `MAX_OVERLAPS`, else `0`.
+#[no_mangle]
+pub extern "C" fn was_overlaps_truncated() -> u32 {
+    STATE.with(|s| u32::from(s.borrow().overlaps_truncated))
+}
+
 /// Detect all AABB pairs within `clearance` using deterministic X-axis Sweep-and-Prune.
 /// Writes `[i, j, penX, penY, penZ]` (MTV separating box `i` from box `j`) for each overlap.
 /// Returns the number of overlapping pairs.
 #[no_mangle]
 pub extern "C" fn check_overlaps(count: usize, clearance: f32) -> u32 {
     if count < 2 || count > MAX_AABBS || !clearance.is_finite() {
-        STATE.with(|s| s.borrow_mut().overlaps.clear());
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.overlaps.clear();
+            st.overlaps_truncated = false;
+        });
         return 0;
     }
 
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        st.overlaps_truncated = false;
         if st.aabbs.len() < count * 6 {
             st.overlaps.clear();
             return 0;
@@ -87,6 +101,7 @@ pub extern "C" fn check_overlaps(count: usize, clearance: f32) -> u32 {
 
         let mut out: Vec<f32> = Vec::new();
         let mut pairs = 0usize;
+        let mut truncated = false;
 
         for oi in 0..count {
             let ia = order[oi];
@@ -155,11 +170,14 @@ pub extern "C" fn check_overlaps(count: usize, clearance: f32) -> u32 {
                 if pairs < MAX_OVERLAPS {
                     out.extend_from_slice(&[lo as f32, hi as f32, mtv[0], mtv[1], mtv[2]]);
                     pairs += 1;
+                } else {
+                    truncated = true;
                 }
             }
         }
 
         st.overlaps = out;
+        st.overlaps_truncated = truncated;
         pairs as u32
     })
 }
@@ -450,6 +468,58 @@ pub extern "C" fn reserve_heightfield(side: usize) -> *mut f32 {
     })
 }
 
+#[inline]
+fn segment_hits_aabb_xz(
+    ax: f32,
+    az: f32,
+    bx: f32,
+    bz: f32,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+) -> Option<f32> {
+    let dx = bx - ax;
+    let dz = bz - az;
+    let mut t_min = 0.0_f32;
+    let mut t_max = 1.0_f32;
+    if dx.abs() < 1e-12 {
+        if ax < min_x || ax > max_x {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / dx;
+        let mut t0 = (min_x - ax) * inv;
+        let mut t1 = (max_x - ax) * inv;
+        if t0 > t1 {
+            core::mem::swap(&mut t0, &mut t1);
+        }
+        t_min = t_min.max(t0);
+        t_max = t_max.min(t1);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    if dz.abs() < 1e-12 {
+        if az < min_z || az > max_z {
+            return None;
+        }
+    } else {
+        let inv = 1.0 / dz;
+        let mut t0 = (min_z - az) * inv;
+        let mut t1 = (max_z - az) * inv;
+        if t0 > t1 {
+            core::mem::swap(&mut t0, &mut t1);
+        }
+        t_min = t_min.max(t0);
+        t_max = t_max.min(t1);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    Some(t_min)
+}
+
 /// Swept upright capsule reachability & step-height check from `(x0, z0)` to `(x1, z1)`
 /// across the staged terrain heightfield + `bridge_count` AABBs (staged via `reserve_aabbs`).
 ///
@@ -479,7 +549,7 @@ pub extern "C" fn capsule_sweep_heightfield(
         || !x1.is_finite()
         || !z1.is_finite()
         || !is_finite_pos(radius)
-        || !is_finite_pos(max_step_height)
+        || !is_finite_nonneg(max_step_height)
     {
         return -1.0;
     }
@@ -554,15 +624,46 @@ pub extern "C" fn capsule_sweep_heightfield(
         }
 
         let cell_size = world_size / (side - 1) as f32;
-        let step_len = (radius * 0.5).max(cell_size * 0.5).clamp(0.05, 1.0);
+        let step_len = (radius * 0.5).min(cell_size * 0.5).clamp(0.05, 1.0);
         let steps = ((dist / step_len).ceil() as usize).clamp(1, 2048);
         let ds = dist / (steps as f32);
         let max_climb_slope = (max_step_height / radius.max(0.15)).max(0.85);
+
+        let mut prev_x = x0;
+        let mut prev_z = z0;
 
         for s_idx in 1..=steps {
             let t = (s_idx as f32) / (steps as f32);
             let x = x0 + dx * t;
             let z = z0 + dz * t;
+
+            // Continuous segment test against expanded obstacle AABBs prevents wall tunneling.
+            let mut earliest_hit: Option<f32> = None;
+            for b in 0..bridge_count {
+                let off = b * 6;
+                let min_y = aabbs[off + 1];
+                let max_y = aabbs[off + 4];
+                if max_y > cur_y + max_step_height && min_y < cur_y + capsule_height {
+                    if let Some(hit_t) = segment_hits_aabb_xz(
+                        prev_x,
+                        prev_z,
+                        x,
+                        z,
+                        aabbs[off] - radius,
+                        aabbs[off + 3] + radius,
+                        aabbs[off + 2] - radius,
+                        aabbs[off + 5] + radius,
+                    ) {
+                        earliest_hit = Some(match earliest_hit {
+                            Some(cur_min) => cur_min.min(hit_t),
+                            None => hit_t,
+                        });
+                    }
+                }
+            }
+            if let Some(hit_t) = earliest_hit {
+                return (((s_idx - 1) as f32) + hit_t) / (steps as f32);
+            }
 
             match eval_surface(x, z, cur_y) {
                 None => return ((s_idx - 1) as f32) / (steps as f32),
@@ -577,6 +678,8 @@ pub extern "C" fn capsule_sweep_heightfield(
                     cur_y = next_y;
                 }
             }
+            prev_x = x;
+            prev_z = z;
         }
 
         1.0

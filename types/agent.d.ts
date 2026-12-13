@@ -92,11 +92,37 @@ export interface PortUnsupportedMatch {
   workaround: string;
 }
 
+export interface PortUnknownMatch {
+  api: string;
+  count: number;
+  lines: number[];
+}
+
 export interface PortConversionHint {
-  kind: string;
-  message: string;
-  before?: string;
-  after?: string;
+  category: string;
+  line: number;
+  snippet: string;
+  replacement: string;
+  details: string;
+}
+
+export interface PortContractSummary {
+  preservedCount: number;
+  lossyCount: number;
+  unsupportedCount: number;
+  unknownCount: number;
+  hintCount: number;
+  migrationReadiness: 'clean' | 'partial' | 'manual';
+  detectedImports: string[];
+}
+
+export interface PortContractSavings {
+  estimatedThreeBundleKbGz: number;
+  estimatedGelatinBundleKbGz: number;
+  bundleReductionPercent: number;
+  estimatedThreeDrawCalls: number;
+  estimatedGelatinDrawCalls: number;
+  drawCallReductionPercent: number;
 }
 
 export interface PortContractReport {
@@ -104,11 +130,13 @@ export interface PortContractReport {
   filename: string;
   framework: 'three' | 'three-tsl' | 'r3f' | 'unknown';
   detectedImports: string[];
+  summary: PortContractSummary;
   preserved: PortApiMatch[];
   lossy: PortLossyMatch[];
   unsupported: PortUnsupportedMatch[];
+  unknown: PortUnknownMatch[];
   conversionHints: PortConversionHint[];
-  summary: Record<string, unknown>;
+  savings: PortContractSavings;
 }
 
 export interface McpToolDefinition {

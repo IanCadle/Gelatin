@@ -22,7 +22,7 @@ pub const MAX_SDF_OPS: usize = 256;
 pub const MAX_AABBS: usize = 65_536;
 
 /// Maximum overlapping AABB pairs written per query (5 f32s per pair).
-pub const MAX_OVERLAPS: usize = 65_536;
+pub const MAX_OVERLAPS: usize = 262_144;
 
 /// Maximum 2D Poisson-disk scatter samples (2 f32s per sample).
 pub const MAX_SCATTER: usize = 131_072;

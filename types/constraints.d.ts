@@ -5,7 +5,7 @@
  * with 15-axis OBB SAT overlap tests, pin clearance vectors, and 2.5D A* reachability.
  */
 
-import type { Bounds, GearMeta, MeshData, NumericArray, Vec2, Vec3 } from './core.js';
+import type { Bounds, GearMeta, MeshData, NumericArray, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
 
 export type ConstraintKind =
   | 'on'
@@ -23,13 +23,13 @@ export type ConstraintKind =
 
 export type AxisName = 'x' | 'y' | 'z';
 export type BoxSide = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';
-export type AnchorRef = Vec2 | Vec3 | string | { node: string; socket?: string } | { x: number; y?: number; z: number };
+export type AnchorRef = Vec2Input | Vec3Input | string | { node: string; socket?: string } | { x: number; y?: number; z: number };
 
 export interface OnConstraintOptions {
   id?: string;
   socket?: string;
-  uv?: Vec2;
-  offset?: Vec3;
+  uv?: Vec2Input;
+  offset?: Vec3Input;
   alignYaw?: boolean;
 }
 export interface OnConstraint extends OnConstraintOptions {
@@ -42,7 +42,7 @@ export interface AgainstConstraintOptions {
   id?: string;
   side?: BoxSide;
   gap?: number;
-  offset?: Vec3;
+  offset?: Vec3Input;
 }
 export interface AgainstConstraint extends AgainstConstraintOptions {
   kind: 'against';
@@ -163,13 +163,13 @@ export interface GearRatioConstraint extends GearRatioConstraintOptions {
 
 export interface RevoluteConstraintOptions {
   id?: string;
-  pivot?: Vec3;
+  pivot?: Vec3Input;
   socket?: string;
   axis?: AxisName;
   angle?: number;
   minAngle?: number;
   maxAngle?: number;
-  armOffset?: Vec3;
+  armOffset?: Vec3Input;
 }
 export interface RevoluteConstraint extends RevoluteConstraintOptions {
   kind: 'revolute';
@@ -230,8 +230,8 @@ export interface ObbPinClearanceResult {
 }
 
 export interface SocketDef {
-  pos?: Vec3;
-  normal?: Vec3;
+  pos?: Vec3Input;
+  normal?: Vec3Input;
 }
 
 export interface WorldSocket {
@@ -261,12 +261,12 @@ export interface SpanFrame {
 
 export interface ConstraintNodeInput {
   id: string;
-  pos?: Vec3;
-  rot?: Vec3;
-  scale?: Vec3;
-  size?: Vec3;
+  pos?: Vec3Input;
+  rot?: Vec3Input;
+  scale?: Vec3Input;
+  size?: Vec3Input;
   radius?: number;
-  bounds?: Partial<Bounds> & { min: Vec3; max: Vec3 };
+  bounds?: Partial<Bounds> & { min: Vec3Input; max: Vec3Input };
   mesh?: Pick<MeshData, 'bounds' | 'gearMeta'>;
   gear?: Partial<GearMeta>;
   params?: Record<string, unknown>;
@@ -315,9 +315,9 @@ export interface ConstraintPin {
   target?: string;
   nodeId?: string;
   space?: 'world' | 'socket';
-  worldPos?: Vec3;
+  worldPos?: Vec3Input;
   socket?: string;
-  offset?: Vec3;
+  offset?: Vec3Input;
   lock?: PinLockMode;
   clearanceRadius?: number;
 }
@@ -327,9 +327,17 @@ export type ConstraintConflictCode =
   | 'OBB_OVERLAP'
   | 'GEAR_INTERPENETRATION'
   | 'GEAR_TOOTH_COLLISION'
+  | 'GEAR_MODULE_MISMATCH'
   | 'CLEARANCE_VIOLATION'
   | 'AVOID_VIOLATION'
-  | 'REVISION_MISMATCH';
+  | 'REVISION_MISMATCH'
+  | 'UNKNOWN_REFERENCE'
+  | 'UNKNOWN_KIND'
+  | 'INVALID_OPTION'
+  | 'UNSATISFIED'
+  | 'CONSTRAINT_CYCLE'
+  | 'DUPLICATE_NODE_ID'
+  | 'DEFAULT_SIZE_GUESSED';
 
 export interface ConstraintConflict {
   code: ConstraintConflictCode;
@@ -445,7 +453,7 @@ export declare function computeTangentGearPose(opts: TangentGearPoseInput): Tang
 export declare function computeNodeOBB(localBounds: Bounds, matrix: NumericArray): OBB;
 export declare function testObbPinClearance(
   obb: OBB,
-  pinPos: Vec3,
+  pinPos: Vec3Input,
   clearanceRadius: number,
   opts?: { horizontalOnly?: boolean },
 ): ObbPinClearanceResult;
@@ -460,4 +468,4 @@ export declare function solveConstraints(
 ): SolveConstraintsResult;
 
 /** Deterministic 2.5D A* capsule-swept reachability & bridge abutment step-error verifier. */
-export declare function checkReachability(startXZ: Vec2, goalXZ: Vec2, opts?: ReachabilityOptions): ReachabilityResult;
+export declare function checkReachability(startXZ: Vec2Input, goalXZ: Vec2Input, opts?: ReachabilityOptions): ReachabilityResult;

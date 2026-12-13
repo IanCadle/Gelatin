@@ -1,28 +1,141 @@
-// @gelatin/engine/fx — Zero-dependency ergonomic GPU Particles, WebXR Bridge & 3D HRTF Spatial Audio.
-// 100% baseline WebGPU 1.0 compatible, safe in headless/Node and non-XR/non-Audio browsers.
+// @gelatin/engine/fx — Zero-dependency ergonomic GPU Particles & 3D HRTF Spatial Audio.
+// 100% baseline WebGPU 1.0 compatible, safe in headless/Node and non-Audio browsers.
 
-import { createPRNG, vec3 } from '../core/index.mjs';
+function fxMulberry32(seed) {
+  let state = (seed >>> 0) || 0x9e3779b9;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Standard CSS Level 4 named colors (24-bit sRGB hex)
+const CSS_NAMED_COLORS = Object.freeze({
+  aliceblue: 0xf0f8ff, antiquewhite: 0xfaebd7, aqua: 0x00ffff, aquamarine: 0x7fffd4,
+  azure: 0xf0ffff, beige: 0xf5f5dc, bisque: 0xffe4c4, black: 0x000000,
+  blanchedalmond: 0xffebcd, blue: 0x0000ff, blueviolet: 0x8a2be2, brown: 0xa52a2a,
+  burlywood: 0xdeb887, cadetblue: 0x5f9ea0, chartreuse: 0x7fff00, chocolate: 0xd2691e,
+  coral: 0xff7f50, cornflowerblue: 0x6495ed, cornsilk: 0xfff8dc, crimson: 0xdc143c,
+  cyan: 0x00ffff, darkblue: 0x00008b, darkcyan: 0x008b8b, darkgoldenrod: 0xb8860b,
+  darkgray: 0xa9a9a9, darkgreen: 0x006400, darkgrey: 0xa9a9a9, darkkhaki: 0xbdb76b,
+  darkmagenta: 0x8b008b, darkolivegreen: 0x556b2f, darkorange: 0xff8c00, darkorchid: 0x9932cc,
+  darkred: 0x8b0000, darksalmon: 0xe9967a, darkseagreen: 0x8fbc8f, darkslateblue: 0x483d8b,
+  darkslategray: 0x2f4f4f, darkslategrey: 0x2f4f4f, darkturquoise: 0x00ced1, darkviolet: 0x9400d3,
+  deeppink: 0xff1493, deepskyblue: 0x00bfff, dimgray: 0x696969, dimgrey: 0x696969,
+  dodgerblue: 0x1e90ff, firebrick: 0xb22222, floralwhite: 0xfffaf0, forestgreen: 0x228b22,
+  fuchsia: 0xff00ff, gainsboro: 0xdcdcdc, ghostwhite: 0xf8f8ff, gold: 0xffd700,
+  goldenrod: 0xdaa520, gray: 0x808080, green: 0x008000, greenyellow: 0xadff2f,
+  grey: 0x808080, honeydew: 0xf0fff0, hotpink: 0xff69b4, indianred: 0xcd5c5c,
+  indigo: 0x4b0082, ivory: 0xfffff0, khaki: 0xf0e68c, lavender: 0xe6e6fa,
+  lavenderblush: 0xfff0f5, lawngreen: 0x7cfc00, lemonchiffon: 0xfffacd, lightblue: 0xadd8e6,
+  lightcoral: 0xf08080, lightcyan: 0xe0ffff, lightgoldenrodyellow: 0xfafad2, lightgray: 0xd3d3d3,
+  lightgreen: 0x90ee90, lightgrey: 0xd3d3d3, lightpink: 0xffb6c1, lightsalmon: 0xffa07a,
+  lightseagreen: 0x20b2aa, lightskyblue: 0x87cefa, lightslategray: 0x778899, lightslategrey: 0x778899,
+  lightsteelblue: 0xb0c4de, lightyellow: 0xffffe0, lime: 0x00ff00, limegreen: 0x32cd32,
+  linen: 0xfaf0e6, magenta: 0xff00ff, maroon: 0x800000, mediumaquamarine: 0x66cdaa,
+  mediumblue: 0x0000cd, mediumorchid: 0xba55d3, mediumpurple: 0x9370db, mediumseagreen: 0x3cb371,
+  mediumslateblue: 0x7b68ee, mediumspringgreen: 0x00fa9a, mediumturquoise: 0x48d1cc, mediumvioletred: 0xc71585,
+  midnightblue: 0x191970, mintcream: 0xf5fffa, mistyrose: 0xffe4e1, moccasin: 0xffe4b5,
+  navajowhite: 0xffdead, navy: 0x000080, oldlace: 0xfdf5e6, olive: 0x808000,
+  olivedrab: 0x6b8e23, orange: 0xffa500, orangered: 0xff4500, orchid: 0xda70d6,
+  palegoldenrod: 0xeee8aa, palegreen: 0x98fb98, paleturquoise: 0xafeeee, palevioletred: 0xdb7093,
+  papayawhip: 0xffefd5, peachpuff: 0xffdab9, peru: 0xcd853f, pink: 0xffc0cb,
+  plum: 0xdda0dd, powderblue: 0xb0e0e6, purple: 0x800080, rebeccapurple: 0x663399,
+  red: 0xff0000, rosybrown: 0xbc8f8f, royalblue: 0x4169e1, saddlebrown: 0x8b4513,
+  salmon: 0xfa8072, sandybrown: 0xf4a460, seagreen: 0x2e8b57, seashell: 0xfff5ee,
+  sienna: 0xa0522d, silver: 0xc0c0c0, skyblue: 0x87ceeb, slateblue: 0x6a5acd,
+  slategray: 0x708090, slategrey: 0x708090, snow: 0xfffafa, springgreen: 0x00ff7f,
+  steelblue: 0x4682b4, tan: 0xd2b48c, teal: 0x008080, thistle: 0xd8bfd8,
+  tomato: 0xff6347, turquoise: 0x40e0d0, violet: 0xee82ee, wheat: 0xf5deb3,
+  white: 0xffffff, whitesmoke: 0xf5f5f5, yellow: 0xffff00, yellowgreen: 0x9acd32,
+});
+
+const HEX_COLOR_RE = /^#?(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const RGB_COLOR_RE = /^rgba?\(\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)\s*[,\s]\s*([0-9.]+%?)(?:\s*[,/]\s*[0-9.]+%?)?\s*\)$/i;
 
 function srgbToLin(c) { return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+function hexIntToLin(hex) {
+  return [
+    srgbToLin(((hex >> 16) & 255) / 255),
+    srgbToLin(((hex >> 8) & 255) / 255),
+    srgbToLin((hex & 255) / 255),
+  ];
+}
+
 function parseColorLinear(input, fallback = [1, 1, 1], allowHdr = true) {
   if (input === null || input === undefined) return [fallback[0], fallback[1], fallback[2]];
-  if (typeof input === 'number' && Number.isFinite(input)) {
-    return [srgbToLin(((input >> 16) & 255) / 255), srgbToLin(((input >> 8) & 255) / 255), srgbToLin((input & 255) / 255)];
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input)) throw new Error(`Invalid color number: ${input}`);
+    return hexIntToLin(input);
   }
   if (typeof input === 'string') {
-    let s = input.trim().replace(/^#/, '');
-    if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
-    if (s.length >= 6) {
-      return [srgbToLin(parseInt(s.slice(0, 2), 16) / 255), srgbToLin(parseInt(s.slice(2, 4), 16) / 255), srgbToLin(parseInt(s.slice(4, 6), 16) / 255)];
+    const raw = input.trim();
+    const lower = raw.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(CSS_NAMED_COLORS, lower)) {
+      return hexIntToLin(CSS_NAMED_COLORS[lower]);
     }
+    if (HEX_COLOR_RE.test(raw)) {
+      let s = raw.replace(/^#/, '');
+      if (s.length === 3 || s.length === 4) {
+        s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+      }
+      return [
+        srgbToLin(parseInt(s.slice(0, 2), 16) / 255),
+        srgbToLin(parseInt(s.slice(2, 4), 16) / 255),
+        srgbToLin(parseInt(s.slice(4, 6), 16) / 255),
+      ];
+    }
+    const rgbMatch = RGB_COLOR_RE.exec(raw);
+    if (rgbMatch) {
+      const ch = [rgbMatch[1], rgbMatch[2], rgbMatch[3]].map((tok) => {
+        const v = tok.endsWith('%') ? parseFloat(tok) / 100 : parseFloat(tok) / 255;
+        if (!Number.isFinite(v)) throw new Error(`Invalid color "${input}"`);
+        return srgbToLin(Math.max(0, Math.min(1, v)));
+      });
+      return ch;
+    }
+    throw new Error(
+      `Invalid color "${input}". Expected hex ("#ff8800"), CSS named color ("orange"), "rgb(r, g, b)", 0xRRGGBB number, or [r, g, b] array.`,
+    );
   }
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
-    const r = Number(input[0] ?? fallback[0]), g = Number(input[1] ?? fallback[1]), b = Number(input[2] ?? fallback[2]);
+    const r = Number(input[0] ?? fallback[0]);
+    const g = Number(input[1] ?? fallback[1]);
+    const b = Number(input[2] ?? fallback[2]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      throw new Error(`Invalid color array: [${input[0]}, ${input[1]}, ${input[2]}] (must be finite numbers)`);
+    }
     return (!allowHdr && (r > 1.01 || g > 1.01 || b > 1.01))
-      ? [srgbToLin(Math.min(1, r / 255)), srgbToLin(Math.min(1, g / 255)), srgbToLin(Math.min(1, b / 255))]
+      ? [srgbToLin(Math.min(1, Math.max(0, r / 255))), srgbToLin(Math.min(1, Math.max(0, g / 255))), srgbToLin(Math.min(1, Math.max(0, b / 255)))]
       : [r, g, b];
   }
-  return [fallback[0], fallback[1], fallback[2]];
+  throw new Error(`Invalid color value (${typeof input}). Expected hex string, CSS color name, rgb(...), 0xRRGGBB number, or [r, g, b].`);
+}
+
+function closestMatch(input, valid) {
+  const low = String(input).toLowerCase();
+  let best = null, bestScore = Infinity;
+  for (const cand of valid) {
+    const cl = cand.toLowerCase();
+    if (cl === low) return cand;
+    // Simple Levenshtein distance
+    const m = low.length, n = cl.length;
+    const dp = new Uint16Array(n + 1);
+    for (let j = 0; j <= n; j++) dp[j] = j;
+    for (let i = 1; i <= m; i++) {
+      let prev = dp[0];
+      dp[0] = i;
+      for (let j = 1; j <= n; j++) {
+        const tmp = dp[j];
+        dp[j] = low[i - 1] === cl[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+        prev = tmp;
+      }
+    }
+    if (dp[n] < bestScore) { bestScore = dp[n]; best = cand; }
+  }
+  return bestScore <= 3 ? best : null;
 }
 
 // Exact offset-matched prefix of Gelatin FrameUniforms ([0..399] bytes) — zero dependency on src/gpu!
@@ -57,14 +170,6 @@ fn safeNormalize(v : vec3f, fallback : vec3f) -> vec3f {
 
 export const PARTICLE_STRIDE_FLOATS = 8; // pos.xyz + life (16 B), vel.xyz + maxLife (16 B) = 32 B/particle
 export const PARTICLE_STRIDE_BYTES = 32;
-
-const PRESET_MODE_ID = Object.freeze({
-  sparks: 0,
-  fireflies: 1,
-  fountain: 2,
-  smoke: 3,
-  aurora: 4,
-});
 
 export const PARTICLE_PRESETS = Object.freeze({
   sparks: Object.freeze({
@@ -179,6 +284,28 @@ export const PARTICLE_PRESETS = Object.freeze({
   }),
 });
 
+const VALID_PRESETS = Object.freeze(Object.keys(PARTICLE_PRESETS));
+const VALID_BLENDS = Object.freeze(['additive', 'alpha', 'premultiplied']);
+
+function validatePresetName(preset) {
+  if (preset === undefined || preset === null) return 'sparks';
+  if (typeof preset === 'string' && Object.prototype.hasOwnProperty.call(PARTICLE_PRESETS, preset)) {
+    return preset;
+  }
+  const sug = closestMatch(preset, VALID_PRESETS);
+  throw new Error(
+    `Unknown particle preset "${preset}". Valid presets: ${VALID_PRESETS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
+  );
+}
+
+function validateBlendMode(blend) {
+  if (typeof blend === 'string' && VALID_BLENDS.includes(blend)) return blend;
+  const sug = closestMatch(blend, VALID_BLENDS);
+  throw new Error(
+    `Unknown particle blend mode "${blend}". Valid blend modes: ${VALID_BLENDS.join(', ')}.${sug ? ` Did you mean "${sug}"?` : ''}`,
+  );
+}
+
 export const PARTICLE_COMPUTE_WGSL = /* wgsl */ `
 struct FxParticle {
   posLife : vec4f, // xyz = world position, w = remaining life (s)
@@ -192,7 +319,7 @@ struct FxSimParams {
   spreadYZLife     : vec4f, // x = spread.y, y = spread.z, z = lifeMin, w = lifeMax
   gravityDrag      : vec4f, // xyz = gravity (m/s^2), w = linear drag (1/s)
   curlSpeedMode    : vec4f, // x = curlStrength, y = speedMin, z = speedMax, w = presetMode(0..4)
-  flagsSeed        : vec4f, // x = burstResetFlag, y = seedOffset, z = paused(>0.5), w = pad
+  flagsSeed        : vec4f, // x = burstResetFlag, y = seedOffset, z = flags (bit0=paused, bit1=floorEnabled), w = floorY
 };
 
 @group(0) @binding(0) var<uniform> u_sim : FxSimParams;
@@ -298,7 +425,8 @@ fn cs_fx_particles(@builtin(global_invocation_id) gid : vec3u) {
   let idx = gid.x;
   let count = u32(u_sim.timeDtBurstCount.w);
   if (idx >= count) { return; }
-  if (u_sim.flagsSeed.z > 0.5) { return; }
+  let flags = u32(round(u_sim.flagsSeed.z));
+  if ((flags & 1u) != 0u) { return; }
 
   let timeSec = u_sim.timeDtBurstCount.x;
   let dt = clamp(u_sim.timeDtBurstCount.y, 0.0005, 0.05);
@@ -352,12 +480,13 @@ fn cs_fx_particles(@builtin(global_invocation_id) gid : vec3u) {
   vel = (vel + accel * dt) * exp(-drag * dt);
   pos += vel * dt;
 
-  // Soft ground bounce for sparks & fountain droplets below emitter base - 0.15m
-  if (mode == 0u || mode == 2u) {
-    let floorY = u_sim.originSpreadX.y - 0.25;
+  // Optional ground bounce only when explicitly enabled via the floorY option (flags bit 1)
+  if ((flags & 2u) != 0u) {
+    let floorY = u_sim.flagsSeed.w;
     if (pos.y < floorY && vel.y < 0.0) {
       pos.y = floorY;
-      vel.y = -vel.y * select(0.42, 0.18, mode == 2u);
+      let bounce = select(0.35, select(0.42, 0.18, mode == 2u), mode == 0u || mode == 2u);
+      vel.y = -vel.y * bounce;
       vel.x *= 0.76;
       vel.z *= 0.76;
     }
@@ -516,6 +645,7 @@ fn fs_fx_particles(i : VsOut) -> @location(0) vec4f {
 `;
 
 let nextParticleSysId = 1;
+const warnedUnsupportedViewers = new WeakSet();
 
 function normalizeVec3(v, fallback) {
   if (v === undefined || v === null) return [fallback[0], fallback[1], fallback[2]];
@@ -535,16 +665,23 @@ function normalizeGravity(v, fallback) {
   return normalizeVec3(v, fallback);
 }
 
+function normalizeFloorY(v) {
+  if (v === undefined || v === null) return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new RangeError(`Invalid floorY value "${v}" (expected finite number or null).`);
+  return n;
+}
+
 function seedInitialParticles(count, state, seed) {
-  const rng = createPRNG(seed);
+  const nextRand = fxMulberry32(seed);
   const data = new Float32Array(count * PARTICLE_STRIDE_FLOATS);
   const { origin, spread, lifeMin, lifeMax, speedMin, speedMax, mode } = state;
 
   for (let i = 0; i < count; i++) {
-    const theta = rng.next() * Math.PI * 2;
-    const zCos = rng.next() * 2 - 1;
+    const theta = nextRand() * Math.PI * 2;
+    const zCos = nextRand() * 2 - 1;
     const rH = Math.sqrt(Math.max(0, 1 - zCos * zCos));
-    const rad = Math.cbrt(rng.next());
+    const rad = Math.cbrt(nextRand());
     const ux = rH * Math.cos(theta);
     const uy = zCos;
     const uz = rH * Math.sin(theta);
@@ -553,7 +690,7 @@ function seedInitialParticles(count, state, seed) {
     let py = origin[1] + uy * spread[1] * rad;
     let pz = origin[2] + uz * spread[2] * rad;
 
-    const spd = speedMin + (speedMax - speedMin) * rng.next();
+    const spd = speedMin + (speedMax - speedMin) * nextRand();
     let vx = 0, vy = 0, vz = 0;
 
     if (mode === 0) {
@@ -563,28 +700,27 @@ function seedInitialParticles(count, state, seed) {
     } else if (mode === 1) {
       vx = ux * spd; vy = uy * spd; vz = uz * spd;
     } else if (mode === 2) {
-      const ang = rng.next() * 0.28;
+      const ang = nextRand() * 0.28;
       vx = Math.sin(ang) * Math.cos(theta) * spd;
       vy = Math.cos(ang) * spd;
       vz = Math.sin(ang) * Math.sin(theta) * spd;
     } else if (mode === 3) {
-      const dx = ux * 0.55, dy = 0.85 + rng.next() * 0.5, dz = uz * 0.55;
+      const dx = ux * 0.55, dy = 0.85 + nextRand() * 0.5, dz = uz * 0.55;
       const l = Math.hypot(dx, dy, dz) || 1;
       vx = (dx / l) * spd; vy = (dy / l) * spd; vz = (dz / l) * spd;
     } else {
-      const xOff = (rng.next() * 2 - 1) * spread[0];
-      const zOff = Math.sin(xOff * 0.24) * spread[2] * 0.45 + (rng.next() * 2 - 1) * spread[2] * 0.35;
-      const yOff = (rng.next() * 2 - 1) * spread[1];
+      const xOff = (nextRand() * 2 - 1) * spread[0];
+      const zOff = Math.sin(xOff * 0.24) * spread[2] * 0.45 + (nextRand() * 2 - 1) * spread[2] * 0.35;
+      const yOff = (nextRand() * 2 - 1) * spread[1];
       px = origin[0] + xOff; py = origin[1] + yOff; pz = origin[2] + zOff;
-      vx = (rng.next() - 0.5) * spd * 0.6;
-      vy = (0.35 + rng.next() * 0.65) * spd;
-      vz = (rng.next() - 0.5) * spd * 0.4;
+      vx = (nextRand() - 0.5) * spd * 0.6;
+      vy = (0.35 + nextRand() * 0.65) * spd;
+      vz = (nextRand() - 0.5) * spd * 0.4;
     }
 
-    const maxLife = lifeMin + (lifeMax - lifeMin) * rng.next();
-    const remLife = maxLife * (0.05 + 0.95 * rng.next()); // Stagger lifetimes smoothly from frame 0
+    const maxLife = lifeMin + (lifeMax - lifeMin) * nextRand();
+    const remLife = maxLife * (0.05 + 0.95 * nextRand());
     const age = maxLife - remLife;
-    // Pre-advect slightly so frame 0 looks mid-flow rather than clustered at a single point
     const preStep = Math.min(age, 0.35);
     px += vx * preStep + 0.5 * state.gravity[0] * preStep * preStep;
     py += vy * preStep + 0.5 * state.gravity[1] * preStep * preStep;
@@ -603,37 +739,62 @@ function seedInitialParticles(count, state, seed) {
   return data;
 }
 
+function checkWebGPUSupport(v) {
+  return Boolean(
+    v &&
+    typeof v.addComputePass === 'function' &&
+    typeof v.addRenderPass === 'function' &&
+    (v.backend === undefined || v.backend === 'webgpu') &&
+    typeof GPUShaderStage !== 'undefined' &&
+    typeof GPUBufferUsage !== 'undefined',
+  );
+}
+
+function warnUnsupportedOnce(v) {
+  if (!v || typeof v !== 'object') return;
+  if (warnedUnsupportedViewers.has(v)) return;
+  warnedUnsupportedViewers.add(v);
+  console?.warn?.(
+    `[Gelatin4/fx] createParticleSystem requires the WebGPU backend (active backend: "${v.backend ?? 'unknown'}"). Returning an inactive handle with supported: false.`,
+  );
+}
+
 /**
  * Create a high-level ergonomic GPU particle system wired into `viewer.addComputePass` + `viewer.addRenderPass`.
+ * WebGPU-only; on WebGL 2 or Software fallback backends, logs a one-time warning and returns a handle with `supported: false`.
  *
  * @param {object|null} viewer Mounted Gelatin 4 viewer (or WebGpuCinemaRenderer).
  * @param {object} [opts]
- * @param {'sparks'|'fireflies'|'fountain'|'smoke'|'aurora'} [opts.preset='sparks']
- * @param {number} [opts.count=8192]
- * @param {number[]} [opts.origin]
- * @param {number|number[]} [opts.spread]
- * @param {number|number[]} [opts.gravity]
- * @param {number} [opts.curlStrength]
- * @param {number[]|string|number} [opts.colorStart]
- * @param {number[]|string|number} [opts.colorEnd]
- * @param {number} [opts.size]
- * @param {number} [opts.lifeMin]
- * @param {number} [opts.lifeMax]
  */
 export function createParticleSystem(viewer, opts = {}) {
   const sysId = opts.id ?? `fx_particles_${nextParticleSysId++}`;
   const computeId = `${sysId}_compute`;
   const renderId = `${sysId}_render`;
-  const count = Math.max(64, Math.min(1_000_000, Math.floor(opts.count ?? 8192)));
-  const seed = (opts.seed ?? (nextParticleSysId * 1337)) >>> 0;
 
-  const presetName = opts.preset && PARTICLE_PRESETS[opts.preset] ? opts.preset : 'sparks';
+  const presetName = validatePresetName(opts.preset);
   const base = PARTICLE_PRESETS[presetName];
+  const blend = opts.blend !== undefined ? validateBlendMode(opts.blend) : base.blend;
+
+  let count = 8192;
+  if (opts.count !== undefined) {
+    const rawCount = Number(opts.count);
+    if (!Number.isFinite(rawCount)) {
+      throw new RangeError(`Invalid particle count "${opts.count}" (expected finite number in 64..1000000).`);
+    }
+    const floored = Math.floor(rawCount);
+    count = Math.max(64, Math.min(1_000_000, floored));
+    if (floored !== count) {
+      console?.warn?.(
+        `[Gelatin4/fx] Particle count ${floored} clamped to ${count} (supported range: 64..1000000).`,
+      );
+    }
+  }
+  const seed = (opts.seed ?? (nextParticleSysId * 1337)) >>> 0;
 
   const state = {
     preset: presetName,
     mode: base.mode,
-    blend: opts.blend ?? base.blend,
+    blend,
     origin: normalizeVec3(opts.origin, base.origin),
     spread: normalizeVec3(opts.spread, base.spread),
     gravity: normalizeGravity(opts.gravity, base.gravity),
@@ -652,114 +813,25 @@ export function createParticleSystem(viewer, opts = {}) {
     opacity: opts.opacity ?? base.opacity,
     growOverLife: opts.growOverLife ?? base.growOverLife,
     twinkle: opts.twinkle ?? base.twinkle,
+    floorY: normalizeFloorY(opts.floorY),
     paused: false,
   };
   if (state.lifeMax < state.lifeMin) state.lifeMax = state.lifeMin + 0.1;
 
+  let activeViewer = viewer ?? null;
   let pendingBurst = 0;
   let burstFlag = false;
   let disposed = false;
   let attached = false;
+  let supported = checkWebGPUSupport(activeViewer);
   let rendererRef = null;
   let sharedParticleBuf = null;
 
   const simStage = new Float32Array(24);    // 96 bytes
   const renderStage = new Float32Array(16); // 64 bytes
 
-  const canAttachWebGPU = Boolean(
-    viewer &&
-    typeof viewer.addComputePass === 'function' &&
-    typeof viewer.addRenderPass === 'function' &&
-    (viewer.backend === undefined || viewer.backend === 'webgpu') &&
-    typeof GPUShaderStage !== 'undefined' &&
-    typeof GPUBufferUsage !== 'undefined'
-  );
-
-  if (opts.autoAttach !== false && canAttachWebGPU) {
-    const computeEntry = viewer.addComputePass({
-      id: computeId,
-      wgsl: PARTICLE_COMPUTE_WGSL,
-      entryPoint: 'cs_fx_particles',
-      bindGroupLayoutEntries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
-      ],
-      workgroups: [Math.ceil(count / 64), 1, 1],
-      createResources({ device, queue, bindGroupLayout, renderer }) {
-        rendererRef = renderer ?? null;
-        const initData = seedInitialParticles(count, state, seed);
-        const particleBuf = device.createBuffer({
-          label: `${sysId}.storage.particles`,
-          size: initData.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        queue.writeBuffer(particleBuf, 0, initData);
-        sharedParticleBuf = particleBuf;
-
-        const simUniformBuf = device.createBuffer({
-          label: `${sysId}.uniform.sim`,
-          size: simStage.byteLength,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-
-        const bindGroup = device.createBindGroup({
-          label: `${sysId}.bg.compute`,
-          layout: bindGroupLayout,
-          entries: [
-            { binding: 0, resource: { buffer: simUniformBuf } },
-            { binding: 1, resource: { buffer: particleBuf } },
-          ],
-        });
-
-        return {
-          particleBuf,
-          simUniformBuf,
-          bindGroup,
-          buffers: [particleBuf, simUniformBuf],
-        };
-      },
-      updateUniforms({ queue, time, dt, resources }) {
-        if (disposed || !resources?.simUniformBuf) return;
-        const activeBurst = pendingBurst;
-        const doBurstReset = burstFlag ? 1.0 : 0.0;
-        burstFlag = false;
-        pendingBurst = Math.max(0, pendingBurst - dt * 2.5);
-
-        simStage[0] = time;
-        simStage[1] = dt;
-        simStage[2] = activeBurst;
-        simStage[3] = count;
-
-        simStage[4] = state.origin[0];
-        simStage[5] = state.origin[1];
-        simStage[6] = state.origin[2];
-        simStage[7] = state.spread[0];
-
-        simStage[8] = state.spread[1];
-        simStage[9] = state.spread[2];
-        simStage[10] = state.lifeMin;
-        simStage[11] = state.lifeMax;
-
-        simStage[12] = state.gravity[0];
-        simStage[13] = state.gravity[1];
-        simStage[14] = state.gravity[2];
-        simStage[15] = state.drag;
-
-        simStage[16] = state.curlStrength;
-        simStage[17] = state.speedMin;
-        simStage[18] = state.speedMax;
-        simStage[19] = state.mode;
-
-        simStage[20] = doBurstReset;
-        simStage[21] = seed & 0xffff;
-        simStage[22] = state.paused ? 1.0 : 0.0;
-        simStage[23] = 0.0;
-
-        queue.writeBuffer(resources.simUniformBuf, 0, simStage);
-      },
-    });
-
-    const renderEntry = computeEntry ? viewer.addRenderPass({
+  function buildRenderPassDesc() {
+    return {
       id: renderId,
       stage: 'transparent',
       includeFrameBindGroup: true,
@@ -824,13 +896,155 @@ export function createParticleSystem(viewer, opts = {}) {
         pass.setBindGroup(1, resources.bindGroup);
         pass.draw(6, count, 0, 0);
       },
-    }) : null;
+    };
+  }
 
+  function rebuildRenderPass() {
+    if (!attached || disposed || !activeViewer || typeof activeViewer.addRenderPass !== 'function') return;
+    if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
+      rendererRef.removeCustomPass(renderId);
+    } else if (typeof activeViewer.removeCustomPass === 'function') {
+      activeViewer.removeCustomPass(renderId);
+    }
+    const entry = activeViewer.addRenderPass(buildRenderPassDesc());
+    if (!entry) attached = false;
+  }
+
+  function attach(targetViewer) {
+    if (disposed) return false;
+    if (targetViewer !== undefined) {
+      if (attached && targetViewer !== activeViewer) {
+        if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
+          rendererRef.removeCustomPass(renderId);
+          rendererRef.removeCustomPass(computeId);
+        } else if (activeViewer && typeof activeViewer.removeCustomPass === 'function') {
+          activeViewer.removeCustomPass(renderId);
+          activeViewer.removeCustomPass(computeId);
+        }
+        attached = false;
+        sharedParticleBuf = null;
+        rendererRef = null;
+      }
+      activeViewer = targetViewer ?? null;
+    }
+    if (attached) return true;
+    supported = checkWebGPUSupport(activeViewer);
+    if (!supported) {
+      if (activeViewer) warnUnsupportedOnce(activeViewer);
+      return false;
+    }
+
+    const computeEntry = activeViewer.addComputePass({
+      id: computeId,
+      wgsl: PARTICLE_COMPUTE_WGSL,
+      entryPoint: 'cs_fx_particles',
+      bindGroupLayoutEntries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+      workgroups: [Math.ceil(count / 64), 1, 1],
+      createResources({ device, queue, bindGroupLayout, renderer }) {
+        rendererRef = renderer ?? null;
+        const initData = seedInitialParticles(count, state, seed);
+        const particleBuf = device.createBuffer({
+          label: `${sysId}.storage.particles`,
+          size: initData.byteLength,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        queue.writeBuffer(particleBuf, 0, initData);
+        sharedParticleBuf = particleBuf;
+
+        const simUniformBuf = device.createBuffer({
+          label: `${sysId}.uniform.sim`,
+          size: simStage.byteLength,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+
+        const bindGroup = device.createBindGroup({
+          label: `${sysId}.bg.compute`,
+          layout: bindGroupLayout,
+          entries: [
+            { binding: 0, resource: { buffer: simUniformBuf } },
+            { binding: 1, resource: { buffer: particleBuf } },
+          ],
+        });
+
+        return {
+          particleBuf,
+          simUniformBuf,
+          bindGroup,
+          buffers: [particleBuf, simUniformBuf],
+        };
+      },
+      updateUniforms({ queue, time, dt, resources }) {
+        if (disposed || !resources?.simUniformBuf) return;
+        const activeBurst = state.paused ? 0.0 : pendingBurst;
+        const doBurstReset = !state.paused && burstFlag ? 1.0 : 0.0;
+        if (!state.paused) {
+          burstFlag = false;
+          pendingBurst = Math.max(0, pendingBurst - dt * 2.5);
+        }
+
+        const hasFloor = state.floorY !== null && Number.isFinite(state.floorY);
+
+        simStage[0] = time;
+        simStage[1] = dt;
+        simStage[2] = activeBurst;
+        simStage[3] = count;
+
+        simStage[4] = state.origin[0];
+        simStage[5] = state.origin[1];
+        simStage[6] = state.origin[2];
+        simStage[7] = state.spread[0];
+
+        simStage[8] = state.spread[1];
+        simStage[9] = state.spread[2];
+        simStage[10] = state.lifeMin;
+        simStage[11] = state.lifeMax;
+
+        simStage[12] = state.gravity[0];
+        simStage[13] = state.gravity[1];
+        simStage[14] = state.gravity[2];
+        simStage[15] = state.drag;
+
+        simStage[16] = state.curlStrength;
+        simStage[17] = state.speedMin;
+        simStage[18] = state.speedMax;
+        simStage[19] = state.mode;
+
+        simStage[20] = doBurstReset;
+        simStage[21] = seed & 0xffff;
+        simStage[22] = (state.paused ? 1 : 0) | (hasFloor ? 2 : 0);
+        simStage[23] = hasFloor ? state.floorY : 0.0;
+
+        queue.writeBuffer(resources.simUniformBuf, 0, simStage);
+      },
+    });
+
+    const renderEntry = computeEntry ? activeViewer.addRenderPass(buildRenderPassDesc()) : null;
     attached = Boolean(computeEntry && renderEntry);
+    if (!attached) {
+      supported = false;
+      if (computeEntry && typeof activeViewer.removeCustomPass === 'function') {
+        activeViewer.removeCustomPass(computeId);
+      }
+      warnUnsupportedOnce(activeViewer);
+    }
+    return attached;
+  }
+
+  if (opts.autoAttach !== false) {
+    if (supported) {
+      attach();
+    } else if (activeViewer) {
+      warnUnsupportedOnce(activeViewer);
+    }
+  } else if (activeViewer && !supported) {
+    warnUnsupportedOnce(activeViewer);
   }
 
   function setOrigin(pos) {
-    if (disposed) return state.origin;
+    if (disposed) return [...state.origin];
     const next = normalizeVec3(pos, state.origin);
     state.origin[0] = next[0];
     state.origin[1] = next[1];
@@ -848,10 +1062,13 @@ export function createParticleSystem(viewer, opts = {}) {
 
   function updateOptions(patch = {}) {
     if (disposed || !patch || typeof patch !== 'object') return;
-    if (patch.preset && PARTICLE_PRESETS[patch.preset]) {
-      const p = PARTICLE_PRESETS[patch.preset];
-      state.preset = patch.preset;
+    const prevBlend = state.blend;
+    if (patch.preset !== undefined) {
+      const nextPreset = validatePresetName(patch.preset);
+      const p = PARTICLE_PRESETS[nextPreset];
+      state.preset = nextPreset;
       state.mode = p.mode;
+      state.blend = p.blend;
       state.spread = [...p.spread];
       state.gravity = [...p.gravity];
       state.curlStrength = p.curlStrength;
@@ -870,6 +1087,7 @@ export function createParticleSystem(viewer, opts = {}) {
       state.growOverLife = p.growOverLife;
       state.twinkle = p.twinkle;
     }
+    if (patch.blend !== undefined) state.blend = validateBlendMode(patch.blend);
     if (patch.origin !== undefined) setOrigin(patch.origin);
     if (patch.spread !== undefined) state.spread = normalizeVec3(patch.spread, state.spread);
     if (patch.gravity !== undefined) state.gravity = normalizeGravity(patch.gravity, state.gravity);
@@ -883,7 +1101,16 @@ export function createParticleSystem(viewer, opts = {}) {
     if (patch.lifeMin !== undefined) state.lifeMin = Math.max(0.05, Number(patch.lifeMin));
     if (patch.lifeMax !== undefined) state.lifeMax = Math.max(state.lifeMin + 0.01, Number(patch.lifeMax));
     if (patch.hdrGain !== undefined) state.hdrGain = Math.max(0.01, Number(patch.hdrGain));
+    if (patch.stretch !== undefined) state.stretch = Math.max(0, Number(patch.stretch));
+    if (patch.softness !== undefined) state.softness = Math.max(0.01, Number(patch.softness));
     if (patch.opacity !== undefined) state.opacity = Math.max(0, Math.min(1, Number(patch.opacity)));
+    if (patch.growOverLife !== undefined) state.growOverLife = Number(patch.growOverLife);
+    if (patch.twinkle !== undefined) state.twinkle = Math.max(0, Math.min(1, Number(patch.twinkle)));
+    if (patch.floorY !== undefined) state.floorY = normalizeFloorY(patch.floorY);
+
+    if (attached && state.blend !== prevBlend) {
+      rebuildRenderPass();
+    }
   }
 
   function pause() { state.paused = true; }
@@ -896,9 +1123,9 @@ export function createParticleSystem(viewer, opts = {}) {
     if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
       rendererRef.removeCustomPass(renderId);
       rendererRef.removeCustomPass(computeId);
-    } else if (viewer && typeof viewer.removeCustomPass === 'function') {
-      viewer.removeCustomPass(renderId);
-      viewer.removeCustomPass(computeId);
+    } else if (activeViewer && typeof activeViewer.removeCustomPass === 'function') {
+      activeViewer.removeCustomPass(renderId);
+      activeViewer.removeCustomPass(computeId);
     }
     sharedParticleBuf = null;
     rendererRef = null;
@@ -910,12 +1137,15 @@ export function createParticleSystem(viewer, opts = {}) {
     renderPassId: renderId,
     count,
     get preset() { return state.preset; },
+    get blend() { return state.blend; },
+    get supported() { return supported; },
     get active() { return attached && !disposed; },
     get disposed() { return disposed; },
     wgsl: {
       compute: PARTICLE_COMPUTE_WGSL,
       render: PARTICLE_RENDER_WGSL,
     },
+    attach,
     setOrigin,
     burst,
     updateOptions,
@@ -925,7 +1155,9 @@ export function createParticleSystem(viewer, opts = {}) {
       id: sysId,
       preset: state.preset,
       mode: state.mode,
+      blend: state.blend,
       count,
+      supported,
       attached,
       disposed,
       paused: state.paused,
@@ -933,11 +1165,21 @@ export function createParticleSystem(viewer, opts = {}) {
       spread: [...state.spread],
       gravity: [...state.gravity],
       curlStrength: state.curlStrength,
+      speedMin: state.speedMin,
+      speedMax: state.speedMax,
+      drag: state.drag,
       colorStart: [...state.colorStart],
       colorEnd: [...state.colorEnd],
       size: state.size,
       lifeMin: state.lifeMin,
       lifeMax: state.lifeMax,
+      hdrGain: state.hdrGain,
+      stretch: state.stretch,
+      softness: state.softness,
+      opacity: state.opacity,
+      growOverLife: state.growOverLife,
+      twinkle: state.twinkle,
+      floorY: state.floorY,
       pendingBurst,
     }),
     dispose,
@@ -945,246 +1187,7 @@ export function createParticleSystem(viewer, opts = {}) {
 }
 
 // ============================================================================
-// 2. Thin Optional WebXR Bridge (`createWebXRBridge`)
-// ============================================================================
-
-function rotateVecByQuat(v, q) {
-  const qx = q.x ?? q[0] ?? 0;
-  const qy = q.y ?? q[1] ?? 0;
-  const qz = q.z ?? q[2] ?? 0;
-  const qw = q.w ?? q[3] ?? 1;
-  const vx = v[0], vy = v[1], vz = v[2];
-  const tx = 2 * (qy * vz - qz * vy);
-  const ty = 2 * (qz * vx - qx * vz);
-  const tz = 2 * (qx * vy - qy * vx);
-  return [
-    vx + qw * tx + (qy * tz - qz * ty),
-    vy + qw * ty + (qz * tx - qx * tz),
-    vz + qw * tz + (qx * ty - qy * tx),
-  ];
-}
-
-/**
- * Create a thin optional WebXR bridge for Gelatin 4 with graceful fallback when `navigator.xr` is unavailable.
- *
- * @param {object|null} viewer Mounted Gelatin 4 viewer handle.
- * @param {object} [opts]
- * @param {string} [opts.referenceSpaceType='local-floor']
- * @param {number[]} [opts.originOffset=[0, 0, 0]] World offset added to XR viewer position.
- * @param {boolean} [opts.restoreCameraOnExit=true]
- * @param {function} [opts.onSessionStart]
- * @param {function} [opts.onSessionEnd]
- * @param {function} [opts.onPose] Called every XR frame with `{ eye, forward, up, target, orientation, views, time }`.
- */
-export function createWebXRBridge(viewer, opts = {}) {
-  const referenceSpaceType = opts.referenceSpaceType ?? 'local-floor';
-  const originOffset = normalizeVec3(opts.originOffset, [0, 0, 0]);
-  const restoreCameraOnExit = opts.restoreCameraOnExit !== false;
-
-  let session = null;
-  let refSpace = null;
-  let activeMode = null;
-  let xrRafId = 0;
-  let savedCamera = null;
-  let lastPose = null;
-  let disposed = false;
-
-  function getXR() {
-    if (typeof navigator === 'undefined' || !navigator.xr) return null;
-    return navigator.xr;
-  }
-
-  async function isSupported(mode = 'immersive-vr') {
-    const xr = getXR();
-    if (!xr || typeof xr.isSessionSupported !== 'function') return false;
-    try {
-      return Boolean(await xr.isSessionSupported(mode));
-    } catch {
-      return false;
-    }
-  }
-
-  function onSessionEnded() {
-    if (session && xrRafId && typeof session.cancelAnimationFrame === 'function') {
-      try { session.cancelAnimationFrame(xrRafId); } catch {}
-    }
-    xrRafId = 0;
-    const endedMode = activeMode;
-    session = null;
-    refSpace = null;
-    activeMode = null;
-
-    if (restoreCameraOnExit && savedCamera && viewer && typeof viewer.setCamera === 'function') {
-      try {
-        viewer.setCamera({
-          eye: savedCamera.eye ?? savedCamera.pos,
-          target: savedCamera.target,
-          up: savedCamera.up,
-        }, { immediate: true });
-      } catch {}
-    }
-    savedCamera = null;
-    opts.onSessionEnd?.({ mode: endedMode });
-  }
-
-  function onXRFrame(time, frame) {
-    if (!session || disposed) return;
-    xrRafId = session.requestAnimationFrame(onXRFrame);
-
-    if (!refSpace || !frame || typeof frame.getViewerPose !== 'function') return;
-    const pose = frame.getViewerPose(refSpace);
-    if (!pose) return;
-
-    const pos = pose.transform?.position ?? { x: 0, y: 0, z: 0 };
-    const ori = pose.transform?.orientation ?? { x: 0, y: 0, z: 0, w: 1 };
-
-    const eye = [
-      (pos.x ?? 0) + originOffset[0],
-      (pos.y ?? 0) + originOffset[1],
-      (pos.z ?? 0) + originOffset[2],
-    ];
-    const forward = vec3.normalize(rotateVecByQuat([0, 0, -1], ori));
-    const up = vec3.normalize(rotateVecByQuat([0, 1, 0], ori));
-    const target = [eye[0] + forward[0], eye[1] + forward[1], eye[2] + forward[2]];
-
-    const views = Array.isArray(pose.views)
-      ? pose.views.map((v) => ({
-          eye: v.eye ?? 'none',
-          projectionMatrix: v.projectionMatrix ? new Float32Array(v.projectionMatrix) : null,
-          viewMatrix: v.transform?.inverse?.matrix ? new Float32Array(v.transform.inverse.matrix) : null,
-        }))
-      : [];
-
-    lastPose = {
-      time,
-      eye,
-      forward,
-      up,
-      target,
-      orientation: [ori.x ?? 0, ori.y ?? 0, ori.z ?? 0, ori.w ?? 1],
-      views,
-    };
-
-    if (viewer && typeof viewer.setCamera === 'function') {
-      viewer.setCamera({ eye, target, up }, { immediate: true });
-    }
-    opts.onPose?.(lastPose, frame, session);
-  }
-
-  async function enterXR(mode = 'immersive-vr', sessionOpts = {}) {
-    if (disposed) {
-      return { ok: false, active: false, supported: false, mode, reason: 'WebXR bridge has been disposed' };
-    }
-    if (session) {
-      return { ok: true, active: true, supported: true, mode: activeMode, session };
-    }
-
-    const xr = getXR();
-    if (!xr || typeof xr.requestSession !== 'function') {
-      return {
-        ok: false,
-        active: false,
-        supported: false,
-        mode,
-        reason: 'WebXR (navigator.xr) is unavailable in this environment',
-      };
-    }
-
-    const supported = await isSupported(mode);
-    if (!supported) {
-      return {
-        ok: false,
-        active: false,
-        supported: false,
-        mode,
-        reason: `WebXR session mode "${mode}" is not supported on this device`,
-      };
-    }
-
-    try {
-      const initOpts = {
-        optionalFeatures: [referenceSpaceType, 'local', 'bounded-floor', ...(sessionOpts.optionalFeatures ?? [])],
-        ...(sessionOpts.requiredFeatures ? { requiredFeatures: sessionOpts.requiredFeatures } : {}),
-      };
-      const nextSession = await xr.requestSession(mode, initOpts);
-
-      // Acquire best available reference space with clean fallback cascade
-      let space = null;
-      for (const spaceType of [referenceSpaceType, 'local', 'viewer']) {
-        try {
-          space = await nextSession.requestReferenceSpace(spaceType);
-          break;
-        } catch {}
-      }
-
-      if (viewer && typeof viewer.getCamera === 'function') {
-        try { savedCamera = viewer.getCamera(); } catch { savedCamera = null; }
-      }
-
-      session = nextSession;
-      refSpace = space;
-      activeMode = mode;
-      session.addEventListener?.('end', onSessionEnded, { once: true });
-
-      if (typeof session.requestAnimationFrame === 'function') {
-        xrRafId = session.requestAnimationFrame(onXRFrame);
-      }
-
-      opts.onSessionStart?.({ mode, session, referenceSpace: refSpace });
-      return { ok: true, active: true, supported: true, mode, session };
-    } catch (err) {
-      return {
-        ok: false,
-        active: false,
-        supported: true,
-        mode,
-        reason: err?.message ?? String(err),
-      };
-    }
-  }
-
-  async function exitXR() {
-    if (!session) {
-      return { ok: true, active: false };
-    }
-    const active = session;
-    try {
-      await active.end();
-    } catch {}
-    if (session === active) {
-      onSessionEnded();
-    }
-    return { ok: true, active: false };
-  }
-
-  function dispose() {
-    if (disposed) return;
-    disposed = true;
-    exitXR();
-  }
-
-  return {
-    isSupported,
-    enterXR,
-    exitXR,
-    get active() { return Boolean(session); },
-    get mode() { return activeMode; },
-    get session() { return session; },
-    get lastPose() { return lastPose; },
-    getState: () => ({
-      available: Boolean(getXR()),
-      active: Boolean(session),
-      mode: activeMode,
-      referenceSpaceType,
-      originOffset: [...originOffset],
-      lastPose,
-    }),
-    dispose,
-  };
-}
-
-// ============================================================================
-// 3. Thin 3D HRTF Spatial Audio Manager (`createSpatialAudio`)
+// 2. Thin 3D HRTF Spatial Audio Manager (`createSpatialAudio`)
 // ============================================================================
 
 function setAudioParam(param, value, now) {
@@ -1194,6 +1197,12 @@ function setAudioParam(param, value, now) {
   } else if ('value' in param) {
     param.value = value;
   }
+}
+
+function safeNormalizeVec3(v, fallback) {
+  const len = Math.hypot(v[0], v[1], v[2]);
+  if (len <= 1e-8) return [fallback[0], fallback[1], fallback[2]];
+  return [v[0] / len, v[1] / len, v[2] / len];
 }
 
 /**
@@ -1315,10 +1324,14 @@ export function createSpatialAudio(opts = {}) {
     applyEmitterPosToNode(em);
   }
 
-  function setListener(pos, forward = [0, 0, -1], up = [0, 1, 0]) {
+  function setListener(pos, forward, up) {
     const p = normalizeVec3(pos, listenerState.pos);
-    const f = vec3.normalize(normalizeVec3(forward, listenerState.forward));
-    const u = vec3.normalize(normalizeVec3(up, listenerState.up));
+    const f = forward !== undefined && forward !== null
+      ? safeNormalizeVec3(normalizeVec3(forward, listenerState.forward), listenerState.forward)
+      : [...listenerState.forward];
+    const u = up !== undefined && up !== null
+      ? safeNormalizeVec3(normalizeVec3(up, listenerState.up), listenerState.up)
+      : [...listenerState.up];
     listenerState.pos = p;
     listenerState.forward = f;
     listenerState.up = u;
@@ -1578,7 +1591,6 @@ export function createSpatialAudio(opts = {}) {
 
 export default {
   createParticleSystem,
-  createWebXRBridge,
   createSpatialAudio,
   PARTICLE_PRESETS,
 };

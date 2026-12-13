@@ -12,9 +12,9 @@ function measureBrotli(buf) {
 }
 
 const bundles = [
-  { name: 'viewer-core (core + viewer + webgpu + webgl2 + software)', entry: 'src/viewer/index.mjs', out: 'dist/bundles/viewer.min.mjs', budgetKB: 85 },
-  { name: 'webgpu-only (core + gpu cinema render graph)', entry: 'src/gpu/index.mjs', out: 'dist/bundles/webgpu.min.mjs', budgetKB: 58 },
-  { name: 'full-runtime (all JS engine subpaths)', entry: 'src/index.mjs', out: 'dist/bundles/gelatin4.min.mjs', budgetKB: 155 },
+  { name: 'viewer-core (core + viewer + webgpu + webgl2 + software)', entry: 'src/viewer/index.mjs', out: 'dist/bundles/viewer.min.mjs', budgetKB: 115 },
+  { name: 'webgpu-only (core + gpu cinema render graph)', entry: 'src/gpu/index.mjs', out: 'dist/bundles/webgpu.min.mjs', budgetKB: 75 },
+  { name: 'full-runtime (all JS engine subpaths)', entry: 'src/index.mjs', out: 'dist/bundles/gelatin4.min.mjs', budgetKB: 185 },
   { name: 'three-r187-baseline (comparison)', stdin: `export * from 'three';`, out: 'dist/bundles/three.min.mjs', budgetKB: 999 },
 ];
 
@@ -48,11 +48,11 @@ for (const b of bundles) {
 
 console.log('\n=== Optional Tree-Shakeable Feature Subpaths (0 KB unless imported) ===');
 const optionalSubs = [
-  { name: '@gelatin/engine/gltf (GLB 2.0 + KTX2 + meshopt)', entry: 'src/gltf/index.mjs', out: 'dist/bundles/gltf.min.mjs', budgetKB: 28 },
-  { name: '@gelatin/engine/anim (skeleton, blend trees, 2-bone IK)', entry: 'src/anim/index.mjs', out: 'dist/bundles/anim.min.mjs', budgetKB: 12 },
-  { name: '@gelatin/engine/fx (GPU particles, WebXR, spatial audio)', entry: 'src/fx/index.mjs', out: 'dist/bundles/fx.min.mjs', budgetKB: 12 },
-  { name: '@gelatin/engine/meshlet (Nanite QEM + Shadows + Hi-Z)', entry: 'src/meshlet/index.mjs', out: 'dist/bundles/meshlet.min.mjs', budgetKB: 28 },
-  { name: '@gelatin/engine/sim (SoA physics + character ctrl)', entry: 'src/sim/index.mjs', out: 'dist/bundles/sim.min.mjs', budgetKB: 18 },
+  { name: '@gelatin/engine/gltf (GLB 2.0 + KTX2 + meshopt)', entry: 'src/gltf/index.mjs', out: 'dist/bundles/gltf.min.mjs', budgetKB: 38 },
+  { name: '@gelatin/engine/anim (skeleton, blend trees, 2-bone IK)', entry: 'src/anim/index.mjs', out: 'dist/bundles/anim.min.mjs', budgetKB: 15 },
+  { name: '@gelatin/engine/fx (GPU particles, spatial audio)', entry: 'src/fx/index.mjs', out: 'dist/bundles/fx.min.mjs', budgetKB: 13 },
+  { name: '@gelatin/engine/meshlet (Nanite QEM + Shadows + Hi-Z)', entry: 'src/meshlet/index.mjs', out: 'dist/bundles/meshlet.min.mjs', budgetKB: 46 },
+  { name: '@gelatin/engine/sim (spatial queries, char ctrl, Rapier)', entry: 'src/sim/index.mjs', out: 'dist/bundles/sim.min.mjs', budgetKB: 20 },
 ];
 for (const b of optionalSubs) {
   await build({

@@ -12,6 +12,29 @@ const GLSL_TYPE = Object.freeze({
 });
 
 const GLSL_HELPER_ORDER = [
+  'pow2_f32',
+  'pow2_vec2',
+  'pow2_vec3',
+  'pow2_vec4',
+  'pow3_f32',
+  'pow3_vec2',
+  'pow3_vec3',
+  'pow3_vec4',
+  'pow_f32',
+  'pow_vec2',
+  'pow_vec3',
+  'pow_vec4',
+  'normalize_vec2',
+  'normalize_vec3',
+  'normalize_vec4',
+  'smoothstep_f32',
+  'smoothstep_vec2',
+  'smoothstep_vec3',
+  'smoothstep_vec4',
+  'atan2_f32',
+  'atan2_vec2',
+  'atan2_vec3',
+  'atan2_vec4',
   'hash_u32',
   'hash_lat',
   'grad3',
@@ -33,6 +56,79 @@ const GLSL_HELPER_ORDER = [
 ];
 
 const GLSL_HELPERS = Object.freeze({
+  pow2_f32: `float g4_pow2_f32(float x) { return x * x; }`,
+  pow2_vec2: `vec2 g4_pow2_vec2(vec2 x) { return x * x; }`,
+  pow2_vec3: `vec3 g4_pow2_vec3(vec3 x) { return x * x; }`,
+  pow2_vec4: `vec4 g4_pow2_vec4(vec4 x) { return x * x; }`,
+  pow3_f32: `float g4_pow3_f32(float x) { return x * x * x; }`,
+  pow3_vec2: `vec2 g4_pow3_vec2(vec2 x) { return x * x * x; }`,
+  pow3_vec3: `vec3 g4_pow3_vec3(vec3 x) { return x * x * x; }`,
+  pow3_vec4: `vec4 g4_pow3_vec4(vec4 x) { return x * x * x; }`,
+  pow_f32: `float g4_pow_f32(float x, float y) {
+  if (y == 0.0) return 1.0;
+  if (x == 0.0) {
+    if (y < 0.0) return 1.0 / abs(x);
+    return 0.0;
+  }
+  if (x < 0.0) {
+    float r = roundEven(y);
+    if (abs(y - r) < 1e-6) {
+      float p = pow(-x, r);
+      bool odd = abs(r - 2.0 * floor(r * 0.5)) > 0.5;
+      return odd ? -p : p;
+    }
+  }
+  return pow(x, y);
+}`,
+  pow_vec2: `vec2 g4_pow_vec2(vec2 x, vec2 y) {
+  return vec2(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y));
+}`,
+  pow_vec3: `vec3 g4_pow_vec3(vec3 x, vec3 y) {
+  return vec3(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y), g4_pow_f32(x.z, y.z));
+}`,
+  pow_vec4: `vec4 g4_pow_vec4(vec4 x, vec4 y) {
+  return vec4(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y), g4_pow_f32(x.z, y.z), g4_pow_f32(x.w, y.w));
+}`,
+  normalize_vec2: `vec2 g4_normalize_vec2(vec2 v) {
+  float l = length(v);
+  return l > 1e-8 ? (v / l) : vec2(0.0);
+}`,
+  normalize_vec3: `vec3 g4_normalize_vec3(vec3 v) {
+  float l = length(v);
+  return l > 1e-8 ? (v / l) : vec3(0.0);
+}`,
+  normalize_vec4: `vec4 g4_normalize_vec4(vec4 v) {
+  float l = length(v);
+  return l > 1e-8 ? (v / l) : vec4(0.0);
+}`,
+  smoothstep_f32: `float g4_smoothstep_f32(float e0, float e1, float x) {
+  float d = e1 - e0;
+  if (d == 0.0) return x < e0 ? 0.0 : 1.0;
+  float t = clamp((x - e0) / d, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}`,
+  smoothstep_vec2: `vec2 g4_smoothstep_vec2(vec2 e0, vec2 e1, vec2 x) {
+  return vec2(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y));
+}`,
+  smoothstep_vec3: `vec3 g4_smoothstep_vec3(vec3 e0, vec3 e1, vec3 x) {
+  return vec3(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y), g4_smoothstep_f32(e0.z, e1.z, x.z));
+}`,
+  smoothstep_vec4: `vec4 g4_smoothstep_vec4(vec4 e0, vec4 e1, vec4 x) {
+  return vec4(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y), g4_smoothstep_f32(e0.z, e1.z, x.z), g4_smoothstep_f32(e0.w, e1.w, x.w));
+}`,
+  atan2_f32: `float g4_atan2_f32(float y, float x) {
+  if (x == 0.0 && y == 0.0) return 0.0;
+  return atan(y, x);
+}`,
+  atan2_vec2: `vec2 g4_atan2_vec2(vec2 y, vec2 x) {
+  return vec2(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y));
+}`,
+  atan2_vec3: `vec3 g4_atan2_vec3(vec3 y, vec3 x) {
+  return vec3(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y), g4_atan2_f32(y.z, x.z));
+}`,
+  atan2_vec4: `vec4 g4_atan2_vec4(vec4 y, vec4 x) {
+  return vec4(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y), g4_atan2_f32(y.z, x.z), g4_atan2_f32(y.w, x.w));
+}`,
   hash_u32: `uint g4_hash_u32(uint n) {
   n = (n ^ 61u) ^ (n >> 16u);
   n = n + (n << 3u);
@@ -124,7 +220,7 @@ const GLSL_HELPERS = Object.freeze({
       }
     }
   }
-  return sqrt(md);
+  return min(sqrt(md), 1.0);
 }`,
   checker: `float g4_checker(vec3 p) {
   return fract((floor(p.x) + floor(p.y) + floor(p.z)) * 0.5) * 2.0;
@@ -166,8 +262,11 @@ const GLSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `vec3 g4_repeat(vec3 p, vec3 c) {
-  vec3 q = p + c * 0.5;
-  return mod(q, c) - c * 0.5;
+  bvec3 active = greaterThan(abs(c), vec3(1e-8));
+  vec3 safeC = mix(vec3(1.0), c, vec3(active));
+  vec3 q = p + safeC * 0.5;
+  vec3 rep = mod(q, safeC) - safeC * 0.5;
+  return mix(p, rep, vec3(active));
 }`,
 });
 
@@ -192,20 +291,24 @@ const MATERIAL_OUT_STRUCT = `struct G4MaterialOut {
   float clearcoat;
 };`;
 
+function fmtGlslLiteral(type, val) {
+  if (type === 'bool') return val ? 'true' : 'false';
+  if (type === 'f32') return fmtFloat(val);
+  return `${GLSL_TYPE[type]}(${val.map(fmtFloat).join(', ')})`;
+}
+
 function emitNodeExpr(node, ref, inputMode) {
   const t = GLSL_TYPE[node.type];
   const a = node.args.map(ref);
 
   switch (node.op) {
     case 'const':
-      if (node.type === 'bool') return node.value ? 'true' : 'false';
-      if (node.type === 'f32') return fmtFloat(node.value);
-      return `${t}(${node.value.map(fmtFloat).join(', ')})`;
+      return fmtGlslLiteral(node.type, node.value);
     case 'input':
       if (inputMode === 'posOnly' && node.value === 'pos') return 'p';
       return `inp.${node.value}`;
     case 'uniform':
-      return `u.${node.value.name}`;
+      return `u.u_${node.value.name}`;
     case 'construct':
       return `${t}(${a.join(', ')})`;
     case 'splat':
@@ -218,23 +321,31 @@ function emitNodeExpr(node, ref, inputMode) {
     case 'div': return `(${a[0]} / ${a[1]})`;
     case 'neg': return `(-(${a[0]}))`;
     case 'mod': return `mod(${a[0]}, ${a[1]})`;
-    case 'pow': return `pow(${a[0]}, ${a[1]})`;
+    case 'pow': {
+      const expArg = node.args[1];
+      if (expArg && expArg.op === 'const') {
+        const isAllVal = (v) => Array.isArray(expArg.value) ? expArg.value.every((x) => x === v) : expArg.value === v;
+        if (isAllVal(2)) return `g4_pow2_${node.type}(${a[0]})`;
+        if (isAllVal(3)) return `g4_pow3_${node.type}(${a[0]})`;
+      }
+      return `g4_pow_${node.type}(${a[0]}, ${a[1]})`;
+    }
     case 'sqrt': return `sqrt(${a[0]})`;
     case 'abs': return `abs(${a[0]})`;
     case 'min': return `min(${a[0]}, ${a[1]})`;
     case 'max': return `max(${a[0]}, ${a[1]})`;
-    case 'clamp': return `clamp(${a[0]}, ${a[1]}, ${a[2]})`;
+    case 'clamp': return `min(max(${a[0]}, ${a[1]}), ${a[2]})`;
     case 'saturate':
       return node.type === 'f32'
         ? `clamp(${a[0]}, 0.0, 1.0)`
         : `clamp(${a[0]}, ${t}(0.0), ${t}(1.0))`;
     case 'mix': return `mix(${a[0]}, ${a[1]}, ${a[2]})`;
-    case 'smoothstep': return `smoothstep(${a[0]}, ${a[1]}, ${a[2]})`;
+    case 'smoothstep': return `g4_smoothstep_${node.type}(${a[0]}, ${a[1]}, ${a[2]})`;
     case 'step': return `step(${a[0]}, ${a[1]})`;
     case 'fract': return `fract(${a[0]})`;
     case 'floor': return `floor(${a[0]})`;
     case 'ceil': return `ceil(${a[0]})`;
-    case 'round': return `round(${a[0]})`;
+    case 'round': return `roundEven(${a[0]})`;
     case 'sign': return `sign(${a[0]})`;
     case 'sin': return `sin(${a[0]})`;
     case 'cos': return `cos(${a[0]})`;
@@ -242,12 +353,12 @@ function emitNodeExpr(node, ref, inputMode) {
     case 'asin': return `asin(${a[0]})`;
     case 'acos': return `acos(${a[0]})`;
     case 'atan': return `atan(${a[0]})`;
-    case 'atan2': return `atan(${a[0]}, ${a[1]})`;
+    case 'atan2': return `g4_atan2_${node.type}(${a[0]}, ${a[1]})`;
     case 'exp': return `exp(${a[0]})`;
     case 'log': return `log(${a[0]})`;
     case 'dot': return `dot(${a[0]}, ${a[1]})`;
     case 'cross': return `cross(${a[0]}, ${a[1]})`;
-    case 'normalize': return `normalize(${a[0]})`;
+    case 'normalize': return `g4_normalize_${node.type}(${a[0]})`;
     case 'length': return `length(${a[0]})`;
     case 'distance': return `distance(${a[0]}, ${a[1]})`;
     case 'reflect': return `reflect(${a[0]}, ${a[1]})`;
@@ -303,10 +414,13 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT);
     if (graph.isMaterial) sections.push(MATERIAL_OUT_STRUCT);
     if (graph.usedUniforms.size > 0) {
-      const fields = Array.from(graph.usedUniforms.values())
-        .map((u) => `  ${GLSL_TYPE[u.type]} ${u.name};`)
+      const uList = Array.from(graph.usedUniforms.values());
+      const fields = uList
+        .map((u) => `  ${GLSL_TYPE[u.type]} u_${u.name};`)
         .join('\n');
-      sections.push(`struct G4FieldUniforms {\n${fields}\n};`);
+      const defaults = uList.map((u) => fmtGlslLiteral(u.type, u.defaultValue)).join(', ');
+      sections.push(`struct G4FieldUniforms {\n${fields}\n};\nconst G4FieldUniforms g4uDefaults = G4FieldUniforms(${defaults});`);
+      sections.push(`G4FieldUniforms g4_default_uniforms() {\n  return G4FieldUniforms(${defaults});\n}`);
     }
   }
 
@@ -339,9 +453,11 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
       if (debugComments) {
         const tags = graph.keyToTags.get(node.key);
         if (tags && tags.length > 0) {
-          const desc = tags.map((st) =>
-            st.file ? `${st.semanticId} (${st.file}${st.line != null ? ':' + st.line : ''})` : st.semanticId
-          ).join(', ');
+          const desc = tags.map((st) => {
+            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
+            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
+            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
+          }).join(', ');
           lines.push(`  // @tag ${desc}`);
         }
       }

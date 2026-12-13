@@ -11,6 +11,8 @@ export const MATERIAL_TEXTURE_LAYERS = Object.freeze({
   foliage: 8, pine: 8, needles: 8, leaves: 8, slate: 9, cobbles: 9, wetRock: 9,
 });
 
+const _warnedUnknownLayers = new Set();
+
 export function resolveTextureLayer(ref, customMap = null) {
   if (ref == null) return -1;
   if (typeof ref === 'number') return Number.isFinite(ref) ? (ref | 0) : -1;
@@ -21,7 +23,11 @@ export function resolveTextureLayer(ref, customMap = null) {
   const lo = k.toLowerCase();
   for (const [n, v] of Object.entries(MATERIAL_TEXTURE_LAYERS)) if (n.toLowerCase() === lo) return v;
   if (customMap) for (const [n, v] of customMap) if (n.toLowerCase() === lo) return v;
-  return 0;
+  if (!_warnedUnknownLayers.has(k)) {
+    _warnedUnknownLayers.add(k);
+    console.warn(`[Gelatin4] Unknown texture layer "${k}" — ignoring (valid built-ins: plaster, basalt, timber, masonry, sand, titanium, bark, brass, foliage, slate).`);
+  }
+  return -1;
 }
 
 const NOISE_WGSL = `struct BP{layerId:u32,size:u32,seed:f32,bumpScale:f32};struct BakeSample{albedo:vec3f,height:f32,ao:f32,rough:f32,metal:f32,mask:f32};
@@ -56,44 +62,148 @@ function buildSubsetBakeWgsl(indices) {
 
 export const BAKE_BUILTIN_WGSL = buildSubsetBakeWgsl([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
+// OpenGL / glTF tangent-space normal convention (+X right, +Y up toward -v) matching fixed cotF()
 export const BAKE_NORMAL_WGSL = `struct NP{sz:u32,bs:f32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:NP;@group(0)@binding(1)var sT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_storage_2d<rgba8unorm,write>;
 fn sH(p:vec2i,m:i32)->f32{return textureLoad(sT,vec2i(p.x&m,p.y&m),0).a;}
 @compute @workgroup_size(8,8,1)fn cs_bake_normal(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let m=i32(u.sz-1u);let p=vec2i(g.xy);
 let tl=sH(p+vec2i(-1,-1),m);let t=sH(p+vec2i(0,-1),m);let tr=sH(p+vec2i(1,-1),m);let l=sH(p+vec2i(-1,0),m);let r=sH(p+vec2i(1,0),m);let bl=sH(p+vec2i(-1,1),m);let b=sH(p+vec2i(0,1),m);let br=sH(p+vec2i(1,1),m);
-let k=0.25*u.bs;textureStore(dT,p,vec4f(normalize(vec3f(-((tr+2.0*r+br)-(tl+2.0*l+bl))*k,-((bl+2.0*b+br)-(tl+2.0*t+tr))*k,1.0))*0.5+0.5,1.0));}`;
+let k=0.25*u.bs;textureStore(dT,p,vec4f(normalize(vec3f(-((tr+2.0*r+br)-(tl+2.0*l+bl))*k,((bl+2.0*b+br)-(tl+2.0*t+tr))*k,1.0))*0.5+0.5,1.0));}`;
 
 export const MIP_DOWNSAMPLE_WGSL = `struct MP{sz:u32,isN:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:MP;@group(0)@binding(1)var sT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_storage_2d<rgba8unorm,write>;
 @compute @workgroup_size(8,8,1)fn cs_mip_downsample(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let b=vec2i(g.xy)*2;
 let a=textureLoad(sT,b,0);let c=textureLoad(sT,b+vec2i(1,0),0);let d=textureLoad(sT,b+vec2i(0,1),0);let e=textureLoad(sT,b+vec2i(1,1),0);var o=(a+c+d+e)*0.25;
 if(u.isN!=0u){let n=(a.xyz+c.xyz+d.xyz+e.xyz)*0.5-vec3f(1.0);o=vec4f(select(vec3f(0.0,0.0,1.0),normalize(n),dot(n,n)>1e-6)*0.5+0.5,1.0);}textureStore(dT,vec2i(g.xy),o);}`;
 
-export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;
+export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(5)var cT:texture_2d<f32>;
 @compute @workgroup_size(8,8,1)fn cs_ext_pack(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(u.sz);let a=textureSampleLevel(aT,sp,uv,0.0);var o=a;
 if((u.fl&1u)!=0u){o=vec4f(select(pow((a.rgb+0.055)/1.055,vec3f(2.4)),a.rgb/12.92,a.rgb<=vec3f(0.04045)),a.a);}
-if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);o=vec4f(select(select(1.0,a.r,(u.fl&8u)!=0u),b.r,(u.fl&4u)!=0u),a.g,a.b,0.5);}textureStore(dT,vec2i(g.xy),o);}`;
+if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(select(1.0,a.r,(u.fl&8u)!=0u),b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}textureStore(dT,vec2i(g.xy),o);}`;
 
 const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
+const isGpuTex = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
+const toU8 = (v) => (v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null);
+
+export function sniffImageDimensions(bytes) {
+  const u = toU8(bytes);
+  if (!u || u.length < 12) return { width: 0, height: 0, isKtx2: false };
+  // KTX2 magic: AB 4B 54 58 20 32 30 BB 0D 0A 1A 0A
+  if (u[0] === 0xab && u[1] === 0x4b && u[2] === 0x54 && u[3] === 0x58 && u[4] === 0x20 && u[5] === 0x32) {
+    const dv = new DataView(u.buffer, u.byteOffset, u.byteLength);
+    return { width: u.length >= 28 ? dv.getUint32(20, true) : 0, height: u.length >= 28 ? dv.getUint32(24, true) : 0, isKtx2: true };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A ... IHDR width @ 16, height @ 20 (big endian)
+  if (u[0] === 0x89 && u[1] === 0x50 && u[2] === 0x4e && u[3] === 0x47 && u.length >= 24) {
+    const dv = new DataView(u.buffer, u.byteOffset, u.byteLength);
+    return { width: dv.getUint32(16, false), height: dv.getUint32(20, false), isKtx2: false };
+  }
+  // JPEG: FF D8
+  if (u[0] === 0xff && u[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < u.length) {
+      if (u[i] !== 0xff) break;
+      const m = u[i + 1];
+      if (m === 0xd9 || m === 0xda) break;
+      const len = (u[i + 2] << 8) | u[i + 3];
+      if (len < 2) break;
+      if ((m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb)) {
+        return { height: (u[i + 5] << 8) | u[i + 6], width: (u[i + 7] << 8) | u[i + 8], isKtx2: false };
+      }
+      i += 2 + len;
+    }
+  }
+  // WebP: RIFF....WEBP
+  if (u[0] === 0x52 && u[1] === 0x49 && u[2] === 0x46 && u[3] === 0x46 && u[8] === 0x57 && u[9] === 0x45 && u[10] === 0x42 && u[11] === 0x50 && u.length >= 30) {
+    if (u[12] === 0x56 && u[13] === 0x50 && u[14] === 0x38) {
+      if (u[15] === 0x20) return { width: ((u[26] | (u[27] << 8)) & 0x3fff), height: ((u[28] | (u[29] << 8)) & 0x3fff), isKtx2: false };
+      if (u[15] === 0x4c) { const b = u[21] | (u[22] << 8) | (u[23] << 16) | (u[24] << 24); return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1, isKtx2: false }; }
+      if (u[15] === 0x58) return { width: (u[24] | (u[25] << 8) | (u[26] << 16)) + 1, height: (u[27] | (u[28] << 8) | (u[29] << 16)) + 1, isKtx2: false };
+    }
+  }
+  return { width: 0, height: 0, isKtx2: false };
+}
+
+function mergeTexMeta(base, ref) {
+  if (!base || !ref || typeof ref !== 'object') return base;
+  const out = { ...base };
+  if (ref.scale !== undefined) out.scale = ref.scale;
+  if (ref.strength !== undefined) out.strength = ref.strength;
+  if (ref.srgb !== undefined) out.srgb = ref.srgb;
+  if (ref.texCoord !== undefined) out.texCoord = ref.texCoord;
+  const xform = ref.uvTransform ?? ref.extensions?.KHR_texture_transform;
+  if (xform && !out.uvTransform) out.uvTransform = xform;
+  const wS = ref.wrapS ?? ref.sampler?.wrapS;
+  const wT = ref.wrapT ?? ref.sampler?.wrapT;
+  if (wS !== undefined && out.wrapS === undefined) out.wrapS = wS;
+  if (wT !== undefined && out.wrapT === undefined) out.wrapT = wT;
+  return out;
+}
 
 export function resolveExternalTexSource(ref, scene) {
   if (ref == null) return null;
   if (typeof ref === 'number') { const s = scene?.textures?.[ref] ?? scene?.images?.[ref]; return s ? resolveExternalTexSource(s, scene) : null; }
-  if (typeof ref !== 'object') return null;
-  if (isDrawable(ref)) return { bitmap: ref };
-  const raw = ref.rgba || ref.bytes || ref.bitmap || ref.image || ref.data;
-  if (!raw && typeof ref.index === 'number') {
-    const e = scene?.textures?.[ref.index] ?? scene?.images?.[ref.index], r = e && e !== ref ? resolveExternalTexSource(e, scene) : null;
-    return r ? { ...r, scale: ref.scale, strength: ref.strength } : null;
+  if (typeof ref === 'string') {
+    const url = ref.trim();
+    return url ? { url, bitmap: null, rgba: null, bytes: null, gpuTexture: null, width: 0, height: 0, _key: `url:${url}` } : null;
   }
-  if (!raw && typeof ref.imageIndex === 'number') { const im = scene?.images?.[ref.imageIndex]; return im && im !== ref ? resolveExternalTexSource(im, scene) : null; }
-  if (ref.image && !ref.rgba && !ref.bytes && !ref.bitmap) { const r = resolveExternalTexSource(ref.image, scene); return r ? { ...r, srgb: ref.srgb ?? r.srgb } : null; }
-  const rgba = ref.rgba ?? (ref.data && ref.width && ref.height ? ref.data : null), bytes = ref.bytes ?? (!rgba && ref.data ? ref.data : null);
-  return (rgba || bytes || ref.bitmap) ? { bitmap: ref.bitmap ?? null, rgba, bytes, mimeType: ref.mimeType ?? 'image/png', width: ref.width ?? 0, height: ref.height ?? 0, srgb: ref.srgb } : null;
+  if (typeof ref !== 'object') return null;
+  if (isDrawable(ref)) {
+    const w = (ref.width || ref.naturalWidth || 0) | 0, h = (ref.height || ref.naturalHeight || 0) | 0;
+    return { bitmap: ref, rgba: null, bytes: null, gpuTexture: null, url: null, width: w, height: h, _key: ref };
+  }
+  if (isGpuTex(ref)) {
+    return { gpuTexture: ref, bitmap: null, rgba: null, bytes: null, url: null, width: ref.width | 0, height: ref.height | 0, _key: ref };
+  }
+  if (ref instanceof ArrayBuffer || ArrayBuffer.isView(ref)) {
+    const bytes = toU8(ref);
+    const sn = sniffImageDimensions(bytes);
+    return { bytes, bitmap: null, rgba: null, gpuTexture: null, url: null, mimeType: 'image/png', width: sn.width, height: sn.height, isKtx2: sn.isKtx2, _key: ref };
+  }
+
+  if (ref.texture && isGpuTex(ref.texture)) {
+    return mergeTexMeta({ gpuTexture: ref.texture, bitmap: null, rgba: null, bytes: null, url: null, width: ref.texture.width | 0, height: ref.texture.height | 0, _key: ref.texture }, ref);
+  }
+
+  const raw = ref.rgba || ref.bytes || ref.bitmap || ref.image || ref.data || ref.url || ref.uri;
+  if (!raw && typeof ref.index === 'number') {
+    const e = scene?.textures?.[ref.index] ?? scene?.images?.[ref.index];
+    const r = e && e !== ref ? resolveExternalTexSource(e, scene) : null;
+    return r ? mergeTexMeta(r, ref) : null;
+  }
+  if (!raw && typeof ref.imageIndex === 'number') {
+    const im = scene?.images?.[ref.imageIndex];
+    const r = im && im !== ref ? resolveExternalTexSource(im, scene) : null;
+    return r ? mergeTexMeta(r, ref) : null;
+  }
+  if (ref.image && !ref.rgba && !ref.bytes && !ref.bitmap) {
+    const r = resolveExternalTexSource(ref.image, scene);
+    return r ? mergeTexMeta(r, ref) : null;
+  }
+
+  const rgba = ref.rgba ?? (ref.data && ref.width > 0 && ref.height > 0 ? ref.data : null);
+  const rawBytes = ref.bytes ?? (!rgba && ref.data ? ref.data : null);
+  const bytes = rawBytes ? toU8(rawBytes) : null;
+  const url = typeof ref.url === 'string' ? ref.url.trim() : (typeof ref.uri === 'string' ? ref.uri.trim() : null);
+
+  if (rgba || bytes || ref.bitmap || url) {
+    const sn = bytes && !(ref.width > 0 && ref.height > 0) ? sniffImageDimensions(bytes) : { width: 0, height: 0, isKtx2: false };
+    const bm = ref.bitmap ?? null;
+    const w = (ref.width || (bm ? (bm.width || bm.naturalWidth || 0) : 0) || sn.width || 0) | 0;
+    const h = (ref.height || (bm ? (bm.height || bm.naturalHeight || 0) : 0) || sn.height || 0) | 0;
+    const _key = bm ?? rgba ?? rawBytes ?? (url ? `url:${url}` : ref);
+    return mergeTexMeta({
+      bitmap: bm, rgba, bytes, gpuTexture: null, url: url || null,
+      mimeType: ref.mimeType ?? 'image/png', width: w, height: h,
+      isKtx2: sn.isKtx2 || ref.mimeType === 'image/ktx2', _key,
+    }, ref);
+  }
+  return null;
 }
 
 const mkArrTex = (d, s, l, m) => d.createTexture({ size: [s, s, l], mipLevelCount: m, dimension: '2d', format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
 const v2d = (t, l, m) => t.createView({ dimension: '2d', baseArrayLayer: l, arrayLayerCount: 1, baseMipLevel: m, mipLevelCount: 1 });
 const arrV = (t, l, m) => t.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: l, baseMipLevel: 0, mipLevelCount: m });
 const mkBg3 = (d, layout, buf, slot, r1, r2) => d.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: buf, offset: slot * 256, size: 16 } }, { binding: 1, resource: r1 }, { binding: 2, resource: r2 }] });
+
 function runMipChain(device, encoder, pipe, bgl, uniBuf, size, mips, targets) {
   for (let m = 1; m < mips; m++) {
     const wg = Math.ceil(Math.max(1, size >> m) / 8), p = encoder.beginComputePass();
@@ -103,11 +213,104 @@ function runMipChain(device, encoder, pipe, bgl, uniBuf, size, mips, targets) {
   }
 }
 
-function buildCustomFieldBakeWgsl(customWgsl) {
+export function extractFieldUniforms(fg) {
+  const byName = new Map();
+  const explicit = fg?.uniforms ?? fg?.usedUniforms;
+  if (Array.isArray(explicit)) {
+    for (const u of explicit) if (u?.name) byName.set(u.name, u);
+  } else if (explicit && typeof explicit === 'object') {
+    for (const [name, u] of Object.entries(explicit)) if (u) byName.set(name, { name, ...u });
+  }
+  // Walk AST to discover uniform() nodes even if fieldGraph didn't surface .uniforms
+  const ast = fg?.ast;
+  if (ast) {
+    const seen = new Set();
+    const stack = Array.isArray(ast) ? [...ast] : (ast.op ? [ast] : Object.values(ast));
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n || typeof n !== 'object' || seen.has(n)) continue;
+      seen.add(n);
+      if (n.op === 'uniform' && n.value?.name && !byName.has(n.value.name)) {
+        byName.set(n.value.name, { name: n.value.name, type: n.type ?? n.value.type ?? 'f32', defaultValue: n.value.defaultValue });
+      }
+      if (Array.isArray(n.args)) for (const a of n.args) if (a && typeof a === 'object') stack.push(a);
+    }
+  }
+  // Parse struct G4FieldUniforms from WGSL to match exact field names & types in declaration order
+  const wgsl = String(fg?.wgsl || '');
+  const m = /\bstruct\s+G4FieldUniforms\s*\{([^}]*)\}/.exec(wgsl);
+  if (!m) return [];
+  // Parse optional g4_default_uniforms() arguments as fallback when AST/uniforms metadata is omitted
+  const defArgs = [];
+  const dm = /\bfn\s+g4_default_uniforms\s*\([^)]*\)\s*->\s*G4FieldUniforms\s*\{\s*return\s+G4FieldUniforms\s*\(([\s\S]*?)\)\s*;\s*\}/.exec(wgsl);
+  if (dm) {
+    let depth = 0, cur = '';
+    for (const ch of dm[1]) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      if (ch === ',' && depth === 0) { defArgs.push(cur.trim()); cur = ''; }
+      else cur += ch;
+    }
+    if (cur.trim()) defArgs.push(cur.trim());
+  }
+  const parseDefArg = (raw, type) => {
+    if (!raw) return null;
+    if (type === 'bool') return raw === 'true';
+    if (type === 'f32') { const n = Number(raw); return Number.isFinite(n) ? n : 0; }
+    const nums = raw.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g);
+    const w = type === 'vec4' ? 4 : type === 'vec3' ? 3 : 2;
+    if (!nums) return new Array(w).fill(0);
+    // Skip leading vector width digit from "vec3<f32>(" if matched
+    const start = raw.startsWith('vec') ? (raw.includes('<f32>') ? 2 : 1) : 0;
+    const vals = nums.slice(start).map(Number);
+    if (vals.length === 1) return new Array(w).fill(vals[0]);
+    return Array.from({ length: w }, (_, j) => vals[j] ?? 0);
+  };
+  const fields = [];
+  for (const line of m[1].split(/[;\n,]/)) {
+    const fm = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_<>]+)\s*$/.exec(line.trim());
+    if (!fm) continue;
+    const wgslField = fm[1], wgslType = fm[2];
+    const cleanName = wgslField.startsWith('u_') && !byName.has(wgslField) && byName.has(wgslField.slice(2)) ? wgslField.slice(2) : (wgslField.startsWith('u_') ? wgslField.slice(2) : wgslField);
+    const meta = byName.get(wgslField) ?? byName.get(cleanName) ?? [...byName.values()][fields.length] ?? null;
+    const type = wgslType.startsWith('vec4') ? 'vec4' : wgslType.startsWith('vec3') ? 'vec3' : wgslType.startsWith('vec2') ? 'vec2' : wgslType === 'bool' ? 'bool' : 'f32';
+    const defVal = meta?.defaultValue !== undefined && meta?.defaultValue !== null ? meta.defaultValue : parseDefArg(defArgs[fields.length], type);
+    fields.push({ name: meta?.name ?? cleanName, wgslField, wgslType, type, defaultValue: defVal });
+  }
+  return fields;
+}
+
+function fmtUniformWgslLiteral(type, val) {
+  const f = (n) => { const x = Number.isFinite(Number(n)) ? Number(n) : 0; const s = String(x); return s.includes('.') || s.includes('e') || s.includes('E') ? s : s + '.0'; };
+  if (type === 'bool') return val ? 'true' : 'false';
+  if (type === 'f32') return f(Array.isArray(val) ? val[0] : val);
+  const w = type === 'vec4' ? 4 : type === 'vec3' ? 3 : 2;
+  const arr = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [val ?? 0, val ?? 0, val ?? 0, val ?? 0];
+  const parts = [];
+  for (let i = 0; i < w; i++) parts.push(f(arr[i] ?? 0));
+  return `vec${w}<f32>(${parts.join(',')})`;
+}
+
+function buildCustomFieldBakeWgsl(customWgsl, ext = null) {
   const s = String(customWgsl || '');
   if (/\bfn\s+g4_eval_material\b/.test(s)) {
     const a = /\bcameraPos\s*:/.test(s) ? 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0,vec3f(0.0,1.0,0.0),vec3f(0.0,2.0,0.0)' : 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0';
-    return `${NOISE_WGSL}\n${s}\n@compute @workgroup_size(8,8,1)fn cs_bake_custom(@builtin(global_invocation_id)g:vec3u){let sz=u_bake.size;if(g.x>=sz||g.y>=sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(sz);let sc=max(u_bake.bumpScale,0.001);let wp=vec3f(uv.x*sc,0.0,uv.y*sc);let inp=G4FieldInput(${a});${/\bstruct\s+G4FieldUniforms\b/.test(s) ? 'var g4u:G4FieldUniforms;let m=g4_eval_material(inp,g4u);' : 'let m=g4_eval_material(inp);'}let p=vec2i(g.xy);textureStore(outAlbedo,p,vec4f(clamp(m.color,vec3f(0.0),vec3f(1.0)),1.0));textureStore(outOrm,p,vec4f(${/\bao\s*:/.test(s) ? 'clamp(m.ao,0.0,1.0)' : '1.0'},clamp(m.roughness,0.04,1.0),clamp(m.metallic,0.0,1.0),${/\bheight\s*:/.test(s) ? 'clamp(m.height*0.5+0.5,0.0,1.0)' : '0.5'}));}`;
+    let uniInit = '';
+    if (/\bstruct\s+G4FieldUniforms\b/.test(s)) {
+      const hasDefFn = /\bfn\s+g4_default_uniforms\b/.test(s);
+      const fields = extractFieldUniforms({ ...(ext?.fieldGraph || {}), wgsl: s });
+      const overrides = ext?.uniforms ?? {};
+      const inits = fields.map((fl) => {
+        const hasOv = overrides[fl.name] !== undefined || overrides[fl.wgslField] !== undefined;
+        if (hasDefFn && !hasOv) return '';
+        const val = overrides[fl.name] !== undefined ? overrides[fl.name] : (overrides[fl.wgslField] !== undefined ? overrides[fl.wgslField] : fl.defaultValue);
+        return `g4u.${fl.wgslField}=${fmtUniformWgslLiteral(fl.type, val)};`;
+      }).join('');
+      uniInit = hasDefFn ? `var g4u:G4FieldUniforms=g4_default_uniforms();${inits}let m=g4_eval_material(inp,g4u);` : `var g4u:G4FieldUniforms;${inits}let m=g4_eval_material(inp,g4u);`;
+    } else {
+      uniInit = 'let m=g4_eval_material(inp);';
+    }
+    return `${NOISE_WGSL}\n${s}\n@compute @workgroup_size(8,8,1)fn cs_bake_custom(@builtin(global_invocation_id)g:vec3u){let sz=u_bake.size;if(g.x>=sz||g.y>=sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(sz);let sc=max(u_bake.bumpScale,0.001);let wp=vec3f(uv.x*sc,0.0,uv.y*sc);let inp=G4FieldInput(${a});${uniInit}let p=vec2i(g.xy);textureStore(outAlbedo,p,vec4f(clamp(m.color,vec3f(0.0),vec3f(1.0)),1.0));textureStore(outOrm,p,vec4f(${/\bao\s*:/.test(s) ? 'clamp(m.ao,0.0,1.0)' : '1.0'},clamp(m.roughness,0.04,1.0),clamp(m.metallic,0.0,1.0),${/\bheight\s*:/.test(s) ? 'clamp(m.height*0.5+0.5,0.0,1.0)' : '0.5'}));}`;
   }
   return `${NOISE_WGSL}\n${s}\n@compute @workgroup_size(8,8,1)fn cs_bake_custom(@builtin(global_invocation_id)g:vec3u){let sz=u_bake.size;if(g.x>=sz||g.y>=sz){return;}let c=evalFieldMaterial((vec2f(g.xy)+0.5)/f32(sz),u_bake.seed,u_bake.bumpScale);let p=vec2i(g.xy);textureStore(outAlbedo,p,vec4f(clamp(c.albedo,vec3f(0.0),vec3f(1.0)),clamp(c.mask,0.0,1.0)));textureStore(outOrm,p,vec4f(clamp(c.ao,0.0,1.0),clamp(c.rough,0.04,1.0),clamp(c.metal,0.0,1.0),clamp(c.height,0.0,1.0)));}`;
 }
@@ -144,7 +347,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
     customLayerMap.set(key, layerIdx);
     try {
       const wgsl = ext?.fieldGraph?.wgsl ?? ext?.wgsl; if (!wgsl) throw 0;
-      customPipes.push({ pipe: await mkP(bakeBgl, buildCustomFieldBakeWgsl(wgsl), 'cs_bake_custom'), seed: ext.seed ?? (101 + i * 17), scale: ext.scale ?? 1, bump: ext.bumpScale ?? 3.2 });
+      customPipes.push({ pipe: await mkP(bakeBgl, buildCustomFieldBakeWgsl(wgsl, ext), 'cs_bake_custom'), seed: ext.seed ?? (101 + i * 17), scale: ext.scale ?? 1, bump: ext.bumpScale ?? 3.2 });
     } catch (e) { console.warn('[Gelatin4] Custom baker failed:', key, e); customPipes.push({ pipe: null, seed: 101 + i * 17, scale: 1, bump: 2 }); }
   }
 
@@ -210,29 +413,37 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
       });
       return ensureChain;
     },
-    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.uniBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
+    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
   };
   return baker;
 }
 
+const EXT_FLAGS = [0, 1, 2, 6, 10, 18, 22, 26];
+
 function getExtCtx(device, baker) {
   if (baker._extCtx) return baker._extCtx;
   const C = GPUShaderStage.COMPUTE, t2 = { texture: { sampleType: 'float', viewDimension: '2d' } };
-  const bgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: 'uniform' } }, { binding: 1, visibility: C, ...t2 }, { binding: 2, visibility: C, ...t2 }, { binding: 3, visibility: C, sampler: { type: 'filtering' } }, { binding: 4, visibility: C, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } }] });
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: C, ...t2 },
+      { binding: 2, visibility: C, ...t2 },
+      { binding: 3, visibility: C, sampler: { type: 'filtering' } },
+      { binding: 4, visibility: C, storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } },
+      { binding: 5, visibility: C, ...t2 },
+    ],
+  });
   const pipeline = device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module: device.createShaderModule({ code: EXT_PACK_WGSL }), entryPoint: 'cs_ext_pack' } });
-  const fl = [0, 1, 2, 6, 10], ud = new ArrayBuffer(fl.length * 256);
-  for (let i = 0; i < fl.length; i++) new Uint32Array(ud, i * 256, 2).set([baker.size, fl[i]]);
-  const uniBuf = device.createBuffer({ size: ud.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(uniBuf, 0, ud);
   const mk1 = (c) => { const t = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST }); device.queue.writeTexture({ texture: t }, new Uint8Array(c), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]); return t; };
   const wTex = mk1([255, 255, 255, 255]), nTex = mk1([128, 128, 255, 255]);
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
-  return (baker._extCtx = { bgl, pipeline, uniBuf, wTex, wV: wTex.createView(), nTex, nV: nTex.createView(), sampler });
+  return (baker._extCtx = { bgl, pipeline, wTex, wV: wTex.createView(), nTex, nV: nTex.createView(), sampler });
 }
 
-function upTex2D(device, src, dec, temps) {
+function upTex2D(device, src, dec, temps, cache) {
   if (!src) return null;
-  let bm = dec?.get(src) ?? src.bitmap ?? null;
+  if (src.gpuTexture) return src.gpuTexture.createView();
+  let bm = dec?.get(src) ?? (cache && src._key != null ? cache.get(src._key) : null) ?? src.bitmap ?? null;
   if (bm && typeof HTMLImageElement !== 'undefined' && bm instanceof HTMLImageElement && (!bm.complete || !bm.naturalWidth)) bm = null;
   if (bm) {
     const w = Math.max(1, (bm.width || bm.naturalWidth || 1) | 0), h = Math.max(1, (bm.height || bm.naturalHeight || 1) | 0);
@@ -250,55 +461,169 @@ function upTex2D(device, src, dec, temps) {
   return null;
 }
 
-export function createExternalMaterialArrays(device, baker, extSpecs) {
-  const size = baker.size, mipCount = baker.mipCount, baseCount = baker.layerCount;
-  const totalLayers = baseCount + extSpecs.reduce((a, s) => a + (s.hasEmissive ? 2 : 1), 0);
-  const albedoArray = mkArrTex(device, size, totalLayers, mipCount), normalArray = mkArrTex(device, size, totalLayers, mipCount), ormArray = mkArrTex(device, size, totalLayers, mipCount);
+export function createExternalMaterialArrays(device, baker, extSpecs, opts = {}) {
+  const maxDim = Math.min(2048, device.limits?.maxTextureDimension2D ?? 2048);
+  const maxLayers = opts.maxLayers ?? device.limits?.maxTextureArrayLayers ?? 256;
+  const includeBase = opts.includeBase !== false;
+  const baseCount = includeBase ? baker.layerCount : 0;
+  const cache = opts.decodedCache ?? null;
+
+  let reqSz = Number(opts.size);
+  if (!Number.isFinite(reqSz) || reqSz <= 0) {
+    let mx = 0;
+    for (const s of extSpecs) {
+      for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans]) {
+        if (!src) continue;
+        const cb = cache && src._key != null ? cache.get(src._key) : null;
+        const w = (cb?.width || src.width || src.bitmap?.width || src.bitmap?.naturalWidth || 0) | 0;
+        const h = (cb?.height || src.height || src.bitmap?.height || src.bitmap?.naturalHeight || 0) | 0;
+        if (w > mx) mx = w;
+        if (h > mx) mx = h;
+      }
+    }
+    if (mx <= 0) reqSz = baker.size;
+    else { let p2 = 64; while (p2 < mx && p2 < maxDim) p2 <<= 1; reqSz = Math.min(p2, maxDim); }
+  }
+  const size = Math.max(64, Math.min(maxDim, reqSz | 0));
+  const mipCount = Math.floor(Math.log2(size)) + 1;
+
+  const neededExt = extSpecs.reduce((a, s) => a + (s.hasEmissive ? 2 : 1), 0);
+  const spare = Math.max(0, Math.min(opts.spareLayers ?? 0, maxLayers - (baseCount + neededExt)));
+  let totalLayers = Math.max(1, baseCount + neededExt + spare);
+  if (totalLayers > maxLayers) {
+    console.error(`[Gelatin4] External texture layer count (${totalLayers}) exceeds device maxTextureArrayLayers (${maxLayers}); clamping overflow layers.`);
+    totalLayers = maxLayers;
+  }
+  let usedLayers = Math.min(baseCount + neededExt, totalLayers);
+
+  const albedoArray = mkArrTex(device, size, totalLayers, mipCount);
+  const normalArray = mkArrTex(device, size, totalLayers, mipCount);
+  const ormArray = mkArrTex(device, size, totalLayers, mipCount);
   const ctx = getExtCtx(device, baker), wg0 = Math.ceil(size / 8);
+
+  const UNIF = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+  const ud = new ArrayBuffer(EXT_FLAGS.length * 256);
+  for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([size, EXT_FLAGS[i]]);
+  const uniBuf = device.createBuffer({ size: ud.byteLength, usage: UNIF });
+  device.queue.writeBuffer(uniBuf, 0, ud);
+
+  let ownMipBuf = null;
+  let mipBuf = baker._mipUniformBuf;
+  if (size !== baker.size) {
+    const md = new ArrayBuffer(Math.max(1, mipCount - 1) * 512);
+    for (let m = 1; m < mipCount; m++) for (let n = 0; n < 2; n++) new Uint32Array(md, ((m - 1) * 2 + n) * 256, 2).set([Math.max(1, size >> m), n]);
+    ownMipBuf = device.createBuffer({ size: md.byteLength, usage: UNIF });
+    device.queue.writeBuffer(ownMipBuf, 0, md);
+    mipBuf = ownMipBuf;
+  }
 
   const runSpecs = (enc, specs, dec, temps) => {
     const mips = [], p = enc.beginComputePass();
     p.setPipeline(ctx.pipeline);
-    const pk = (slot, a, b, dst, l) => {
-      p.setBindGroup(0, device.createBindGroup({ layout: ctx.bgl, entries: [{ binding: 0, resource: { buffer: ctx.uniBuf, offset: slot * 256, size: 16 } }, { binding: 1, resource: a }, { binding: 2, resource: b }, { binding: 3, resource: ctx.sampler }, { binding: 4, resource: v2d(dst, l, 0) }] }));
+    const pk = (slot, a, b, c, dst, l) => {
+      p.setBindGroup(0, device.createBindGroup({
+        layout: ctx.bgl,
+        entries: [
+          { binding: 0, resource: { buffer: uniBuf, offset: slot * 256, size: 16 } },
+          { binding: 1, resource: a },
+          { binding: 2, resource: b },
+          { binding: 3, resource: ctx.sampler },
+          { binding: 4, resource: v2d(dst, l, 0) },
+          { binding: 5, resource: c },
+        ],
+      }));
       p.dispatchWorkgroups(wg0, wg0, 1);
     };
     for (const s of specs) {
-      const aV = upTex2D(device, s.baseColor, dec, temps), nV = upTex2D(device, s.normal, dec, temps), mV = upTex2D(device, s.mr, dec, temps), oV = upTex2D(device, s.occ, dec, temps);
-      pk(aV && s.baseColor?.srgb !== false ? 1 : 0, aV ?? ctx.wV, ctx.wV, albedoArray, s.baseLayer);
-      pk(0, nV ?? ctx.nV, ctx.wV, normalArray, s.baseLayer);
-      pk(oV ? 3 : (s.isOrm && mV ? 4 : 2), mV ?? ctx.wV, oV ?? ctx.wV, ormArray, s.baseLayer);
+      if (s.baseLayer >= totalLayers) continue;
+      const aV = upTex2D(device, s.baseColor, dec, temps, cache);
+      const nV = upTex2D(device, s.normal, dec, temps, cache);
+      const mV = upTex2D(device, s.mr, dec, temps, cache);
+      const oV = upTex2D(device, s.occ, dec, temps, cache);
+      const tV = upTex2D(device, s.trans, dec, temps, cache);
+      pk(aV && s.baseColor?.srgb !== false ? 1 : 0, aV ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer);
+      pk(0, nV ?? ctx.nV, ctx.wV, ctx.wV, normalArray, s.baseLayer);
+      const ormBaseSlot = oV ? 3 : (s.isOrm && mV ? 4 : 2);
+      const ormSlot = tV ? (ormBaseSlot + 3) : ormBaseSlot;
+      pk(ormSlot, mV ?? ctx.wV, oV ?? ctx.wV, tV ?? ctx.wV, ormArray, s.baseLayer);
       mips.push([albedoArray, s.baseLayer, 0], [normalArray, s.baseLayer, 1], [ormArray, s.baseLayer, 0]);
-      if (s.hasEmissive) { const eV = upTex2D(device, s.emissive, dec, temps); pk(eV && s.emissive?.srgb !== false ? 1 : 0, eV ?? ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1); mips.push([albedoArray, s.baseLayer + 1, 0]); }
+      if (s.hasEmissive && s.baseLayer + 1 < totalLayers) {
+        const eV = upTex2D(device, s.emissive, dec, temps, cache);
+        pk(eV && s.emissive?.srgb !== false ? 1 : 0, eV ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1);
+        mips.push([albedoArray, s.baseLayer + 1, 0]);
+      }
     }
     p.end();
-    runMipChain(device, enc, baker._mipPipeline, baker._texToStoBgl, baker._mipUniformBuf, size, mipCount, mips);
+    if (mips.length && mipCount > 1) runMipChain(device, enc, baker._mipPipeline, baker._texToStoBgl, mipBuf, size, mipCount, mips);
   };
 
-  const enc = device.createCommandEncoder(), pairs = [[baker.albedoArray, albedoArray], [baker.normalArray, normalArray], [baker.ormArray, ormArray]];
-  for (let m = 0; m < mipCount; m++) { const dim = Math.max(1, size >> m); for (const [s, d] of pairs) enc.copyTextureToTexture({ texture: s, mipLevel: m }, { texture: d, mipLevel: m }, [dim, dim, baseCount]); }
+  const enc = device.createCommandEncoder();
+  if (includeBase && baseCount > 0) {
+    const pairs = [[baker.albedoArray, albedoArray], [baker.normalArray, normalArray], [baker.ormArray, ormArray]];
+    if (size === baker.size) {
+      for (let m = 0; m < mipCount; m++) {
+        const dim = Math.max(1, size >> m);
+        for (const [s, d] of pairs) enc.copyTextureToTexture({ texture: s, mipLevel: m }, { texture: d, mipLevel: m }, [dim, dim, baseCount]);
+      }
+    } else {
+      const mips = [], p = enc.beginComputePass();
+      p.setPipeline(ctx.pipeline);
+      for (let l = 0; l < baseCount; l++) {
+        for (const [s, d, isN] of [[baker.albedoArray, albedoArray, 0], [baker.normalArray, normalArray, 1], [baker.ormArray, ormArray, 0]]) {
+          p.setBindGroup(0, device.createBindGroup({
+            layout: ctx.bgl,
+            entries: [
+              { binding: 0, resource: { buffer: uniBuf, offset: 0, size: 16 } },
+              { binding: 1, resource: v2d(s, l, 0) },
+              { binding: 2, resource: ctx.wV },
+              { binding: 3, resource: ctx.sampler },
+              { binding: 4, resource: v2d(d, l, 0) },
+              { binding: 5, resource: ctx.wV },
+            ],
+          }));
+          p.dispatchWorkgroups(wg0, wg0, 1);
+          mips.push([d, l, isN]);
+        }
+      }
+      p.end();
+      if (mips.length && mipCount > 1) runMipChain(device, enc, baker._mipPipeline, baker._texToStoBgl, mipBuf, size, mipCount, mips);
+    }
+  }
   const t0 = []; runSpecs(enc, extSpecs, null, t0); device.queue.submit([enc.finish()]);
   if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch {} });
 
   const pendingAsync = [], seen = new Set();
-  for (const s of extSpecs) for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive]) {
+  for (const s of extSpecs) for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans]) {
     if (!src || seen.has(src)) continue;
+    if (src.gpuTexture) continue;
+    if (cache && src._key != null && cache.has(src._key)) continue;
     const needImg = src.bitmap && typeof HTMLImageElement !== 'undefined' && src.bitmap instanceof HTMLImageElement && (!src.bitmap.complete || !src.bitmap.naturalWidth);
-    if ((!src.bitmap && !src.rgba && src.bytes) || needImg) { seen.add(src); pendingAsync.push(src); }
+    if ((!src.bitmap && !src.rgba && (src.bytes || src.url)) || needImg) { seen.add(src); pendingAsync.push(src); }
   }
 
   let dead = false;
   return {
     albedoArray, normalArray, ormArray,
     albedoView: arrV(albedoArray, totalLayers, mipCount), normalView: arrV(normalArray, totalLayers, mipCount), ormView: arrV(ormArray, totalLayers, mipCount),
-    layerCount: totalLayers, pendingAsync,
+    layerCount: totalLayers, baseCount, size, mipCount, pendingAsync,
+    get usedLayers() { return usedLayers; },
+    allocateLayers(n = 1) {
+      if (usedLayers + n > totalLayers) return -1;
+      const base = usedLayers; usedLayers += n; return base;
+    },
+    updateSpec(spec, dec = null) {
+      if (dead || !spec || spec.baseLayer >= totalLayers) return false;
+      const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], dec, tp); device.queue.submit([e.finish()]);
+      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
+      return true;
+    },
     applyDecoded(dec) {
       if (dead || !dec?.size) return;
-      const dirty = extSpecs.filter((s) => [s.baseColor, s.normal, s.mr, s.occ, s.emissive].some((x) => x && dec.has(x)));
+      const dirty = extSpecs.filter((s) => [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans].some((x) => x && dec.has(x)));
       if (!dirty.length) return;
       const e = device.createCommandEncoder(), tp = []; runSpecs(e, dirty, dec, tp); device.queue.submit([e.finish()]);
       if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray]) try { t.destroy(); } catch {} },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch {} },
   };
 }

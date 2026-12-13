@@ -16,6 +16,49 @@ const WGSL_HELPER_ORDER = [
   'mod_vec2',
   'mod_vec3',
   'mod_vec4',
+  'pow2_f32',
+  'pow2_vec2',
+  'pow2_vec3',
+  'pow2_vec4',
+  'pow3_f32',
+  'pow3_vec2',
+  'pow3_vec3',
+  'pow3_vec4',
+  'pow_f32',
+  'pow_vec2',
+  'pow_vec3',
+  'pow_vec4',
+  'normalize_vec2',
+  'normalize_vec3',
+  'normalize_vec4',
+  'smoothstep_f32',
+  'smoothstep_vec2',
+  'smoothstep_vec3',
+  'smoothstep_vec4',
+  'atan2_f32',
+  'atan2_vec2',
+  'atan2_vec3',
+  'atan2_vec4',
+  'div_f32',
+  'div_vec2',
+  'div_vec3',
+  'div_vec4',
+  'sqrt_f32',
+  'sqrt_vec2',
+  'sqrt_vec3',
+  'sqrt_vec4',
+  'log_f32',
+  'log_vec2',
+  'log_vec3',
+  'log_vec4',
+  'asin_f32',
+  'asin_vec2',
+  'asin_vec3',
+  'asin_vec4',
+  'acos_f32',
+  'acos_vec2',
+  'acos_vec3',
+  'acos_vec4',
   'hash_u32',
   'hash_lat',
   'grad3',
@@ -49,6 +92,99 @@ const WGSL_HELPERS = Object.freeze({
   mod_vec4: `fn g4_mod_vec4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {
   return x - y * floor(x / y);
 }`,
+  pow2_f32: `fn g4_pow2_f32(x: f32) -> f32 { return x * x; }`,
+  pow2_vec2: `fn g4_pow2_vec2(x: vec2<f32>) -> vec2<f32> { return x * x; }`,
+  pow2_vec3: `fn g4_pow2_vec3(x: vec3<f32>) -> vec3<f32> { return x * x; }`,
+  pow2_vec4: `fn g4_pow2_vec4(x: vec4<f32>) -> vec4<f32> { return x * x; }`,
+  pow3_f32: `fn g4_pow3_f32(x: f32) -> f32 { return x * x * x; }`,
+  pow3_vec2: `fn g4_pow3_vec2(x: vec2<f32>) -> vec2<f32> { return x * x * x; }`,
+  pow3_vec3: `fn g4_pow3_vec3(x: vec3<f32>) -> vec3<f32> { return x * x * x; }`,
+  pow3_vec4: `fn g4_pow3_vec4(x: vec4<f32>) -> vec4<f32> { return x * x * x; }`,
+  pow_f32: `fn g4_pow_f32(x: f32, y: f32) -> f32 {
+  if (y == 0.0) { return 1.0; }
+  if (x == 0.0) {
+    if (y < 0.0) { return 1.0 / abs(x); }
+    return 0.0;
+  }
+  if (x < 0.0) {
+    let r: f32 = round(y);
+    if (abs(y - r) < 1e-6) {
+      let p: f32 = pow(-x, r);
+      let odd: bool = abs(r - 2.0 * floor(r * 0.5)) > 0.5;
+      return select(p, -p, odd);
+    }
+  }
+  return pow(x, y);
+}`,
+  pow_vec2: `fn g4_pow_vec2(x: vec2<f32>, y: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y));
+}`,
+  pow_vec3: `fn g4_pow_vec3(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y), g4_pow_f32(x.z, y.z));
+}`,
+  pow_vec4: `fn g4_pow_vec4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(g4_pow_f32(x.x, y.x), g4_pow_f32(x.y, y.y), g4_pow_f32(x.z, y.z), g4_pow_f32(x.w, y.w));
+}`,
+  normalize_vec2: `fn g4_normalize_vec2(v: vec2<f32>) -> vec2<f32> {
+  let l: f32 = length(v);
+  return select(vec2<f32>(0.0), v / max(l, 1e-8), l > 1e-8);
+}`,
+  normalize_vec3: `fn g4_normalize_vec3(v: vec3<f32>) -> vec3<f32> {
+  let l: f32 = length(v);
+  return select(vec3<f32>(0.0), v / max(l, 1e-8), l > 1e-8);
+}`,
+  normalize_vec4: `fn g4_normalize_vec4(v: vec4<f32>) -> vec4<f32> {
+  let l: f32 = length(v);
+  return select(vec4<f32>(0.0), v / max(l, 1e-8), l > 1e-8);
+}`,
+  smoothstep_f32: `fn g4_smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+  let d: f32 = e1 - e0;
+  if (d == 0.0) { return select(1.0, 0.0, x < e0); }
+  let t: f32 = clamp((x - e0) / d, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}`,
+  smoothstep_vec2: `fn g4_smoothstep_vec2(e0: vec2<f32>, e1: vec2<f32>, x: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y));
+}`,
+  smoothstep_vec3: `fn g4_smoothstep_vec3(e0: vec3<f32>, e1: vec3<f32>, x: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y), g4_smoothstep_f32(e0.z, e1.z, x.z));
+}`,
+  smoothstep_vec4: `fn g4_smoothstep_vec4(e0: vec4<f32>, e1: vec4<f32>, x: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y), g4_smoothstep_f32(e0.z, e1.z, x.z), g4_smoothstep_f32(e0.w, e1.w, x.w));
+}`,
+  atan2_f32: `fn g4_atan2_f32(y: f32, x: f32) -> f32 {
+  if (x == 0.0 && y == 0.0) { return 0.0; }
+  return atan2(y, x);
+}`,
+  atan2_vec2: `fn g4_atan2_vec2(y: vec2<f32>, x: vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y));
+}`,
+  atan2_vec3: `fn g4_atan2_vec3(y: vec3<f32>, x: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y), g4_atan2_f32(y.z, x.z));
+}`,
+  atan2_vec4: `fn g4_atan2_vec4(y: vec4<f32>, x: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y), g4_atan2_f32(y.z, x.z), g4_atan2_f32(y.w, x.w));
+}`,
+  div_f32: `fn g4_div_f32(a: f32, b: f32) -> f32 { return a / b; }`,
+  div_vec2: `fn g4_div_vec2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { return a / b; }`,
+  div_vec3: `fn g4_div_vec3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> { return a / b; }`,
+  div_vec4: `fn g4_div_vec4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return a / b; }`,
+  sqrt_f32: `fn g4_sqrt_f32(x: f32) -> f32 { return sqrt(x); }`,
+  sqrt_vec2: `fn g4_sqrt_vec2(x: vec2<f32>) -> vec2<f32> { return sqrt(x); }`,
+  sqrt_vec3: `fn g4_sqrt_vec3(x: vec3<f32>) -> vec3<f32> { return sqrt(x); }`,
+  sqrt_vec4: `fn g4_sqrt_vec4(x: vec4<f32>) -> vec4<f32> { return sqrt(x); }`,
+  log_f32: `fn g4_log_f32(x: f32) -> f32 { return log(x); }`,
+  log_vec2: `fn g4_log_vec2(x: vec2<f32>) -> vec2<f32> { return log(x); }`,
+  log_vec3: `fn g4_log_vec3(x: vec3<f32>) -> vec3<f32> { return log(x); }`,
+  log_vec4: `fn g4_log_vec4(x: vec4<f32>) -> vec4<f32> { return log(x); }`,
+  asin_f32: `fn g4_asin_f32(x: f32) -> f32 { return asin(x); }`,
+  asin_vec2: `fn g4_asin_vec2(x: vec2<f32>) -> vec2<f32> { return asin(x); }`,
+  asin_vec3: `fn g4_asin_vec3(x: vec3<f32>) -> vec3<f32> { return asin(x); }`,
+  asin_vec4: `fn g4_asin_vec4(x: vec4<f32>) -> vec4<f32> { return asin(x); }`,
+  acos_f32: `fn g4_acos_f32(x: f32) -> f32 { return acos(x); }`,
+  acos_vec2: `fn g4_acos_vec2(x: vec2<f32>) -> vec2<f32> { return acos(x); }`,
+  acos_vec3: `fn g4_acos_vec3(x: vec3<f32>) -> vec3<f32> { return acos(x); }`,
+  acos_vec4: `fn g4_acos_vec4(x: vec4<f32>) -> vec4<f32> { return acos(x); }`,
   hash_u32: `fn g4_hash_u32(n_in: u32) -> u32 {
   var n: u32 = n_in;
   n = (n ^ 61u) ^ (n >> 16u);
@@ -141,7 +277,7 @@ const WGSL_HELPERS = Object.freeze({
       }
     }
   }
-  return sqrt(md);
+  return min(sqrt(md), 1.0);
 }`,
   checker: `fn g4_checker(p: vec3<f32>) -> f32 {
   return fract((floor(p.x) + floor(p.y) + floor(p.z)) * 0.5) * 2.0;
@@ -183,8 +319,11 @@ const WGSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `fn g4_repeat(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
-  let q: vec3<f32> = p + c * 0.5;
-  return (q - c * floor(q / c)) - c * 0.5;
+  let active: vec3<bool> = abs(c) > vec3<f32>(1e-8);
+  let safeC: vec3<f32> = select(vec3<f32>(1.0), c, active);
+  let q: vec3<f32> = p + safeC * 0.5;
+  let rep: vec3<f32> = (q - safeC * floor(q / safeC)) - safeC * 0.5;
+  return select(p, rep, active);
 }`,
 });
 
@@ -209,20 +348,24 @@ const MATERIAL_OUT_STRUCT = `struct G4MaterialOut {
   clearcoat: f32,
 };`;
 
-function emitNodeExpr(node, ref, inputMode) {
+function fmtWgslLiteral(type, val) {
+  if (type === 'bool') return val ? 'true' : 'false';
+  if (type === 'f32') return fmtFloat(val);
+  return `${WGSL_TYPE[type]}(${val.map(fmtFloat).join(', ')})`;
+}
+
+function emitNodeExpr(node, ref, inputMode, isConstExpr) {
   const t = WGSL_TYPE[node.type];
   const a = node.args.map(ref);
 
   switch (node.op) {
     case 'const':
-      if (node.type === 'bool') return node.value ? 'true' : 'false';
-      if (node.type === 'f32') return fmtFloat(node.value);
-      return `${t}(${node.value.map(fmtFloat).join(', ')})`;
+      return fmtWgslLiteral(node.type, node.value);
     case 'input':
       if (inputMode === 'posOnly' && node.value === 'pos') return 'p';
       return `inp.${node.value}`;
     case 'uniform':
-      return `u.${node.value.name}`;
+      return `u.u_${node.value.name}`;
     case 'construct':
       return `${t}(${a.join(', ')})`;
     case 'splat':
@@ -232,18 +375,31 @@ function emitNodeExpr(node, ref, inputMode) {
     case 'add': return `(${a[0]} + ${a[1]})`;
     case 'sub': return `(${a[0]} - ${a[1]})`;
     case 'mul': return `(${a[0]} * ${a[1]})`;
-    case 'div': return `(${a[0]} / ${a[1]})`;
+    case 'div':
+      if (isConstExpr) {
+        const rhs = (node.type !== 'f32' && node.args[1].type === 'f32') ? `${t}(${a[1]})` : a[1];
+        return `g4_div_${node.type}(${a[0]}, ${rhs})`;
+      }
+      return `(${a[0]} / ${a[1]})`;
     case 'neg': return `(-(${a[0]}))`;
     case 'mod': return `g4_mod_${node.type}(${a[0]}, ${a[1]})`;
-    case 'pow': return `pow(${a[0]}, ${a[1]})`;
-    case 'sqrt': return `sqrt(${a[0]})`;
+    case 'pow': {
+      const expArg = node.args[1];
+      if (expArg && expArg.op === 'const') {
+        const isAllVal = (v) => Array.isArray(expArg.value) ? expArg.value.every((x) => x === v) : expArg.value === v;
+        if (isAllVal(2)) return `g4_pow2_${node.type}(${a[0]})`;
+        if (isAllVal(3)) return `g4_pow3_${node.type}(${a[0]})`;
+      }
+      return `g4_pow_${node.type}(${a[0]}, ${a[1]})`;
+    }
+    case 'sqrt': return isConstExpr ? `g4_sqrt_${node.type}(${a[0]})` : `sqrt(${a[0]})`;
     case 'abs': return `abs(${a[0]})`;
     case 'min': return `min(${a[0]}, ${a[1]})`;
     case 'max': return `max(${a[0]}, ${a[1]})`;
-    case 'clamp': return `clamp(${a[0]}, ${a[1]}, ${a[2]})`;
+    case 'clamp': return `min(max(${a[0]}, ${a[1]}), ${a[2]})`;
     case 'saturate': return `saturate(${a[0]})`;
     case 'mix': return `mix(${a[0]}, ${a[1]}, ${a[2]})`;
-    case 'smoothstep': return `smoothstep(${a[0]}, ${a[1]}, ${a[2]})`;
+    case 'smoothstep': return `g4_smoothstep_${node.type}(${a[0]}, ${a[1]}, ${a[2]})`;
     case 'step': return `step(${a[0]}, ${a[1]})`;
     case 'fract': return `fract(${a[0]})`;
     case 'floor': return `floor(${a[0]})`;
@@ -253,15 +409,15 @@ function emitNodeExpr(node, ref, inputMode) {
     case 'sin': return `sin(${a[0]})`;
     case 'cos': return `cos(${a[0]})`;
     case 'tan': return `tan(${a[0]})`;
-    case 'asin': return `asin(${a[0]})`;
-    case 'acos': return `acos(${a[0]})`;
+    case 'asin': return isConstExpr ? `g4_asin_${node.type}(${a[0]})` : `asin(${a[0]})`;
+    case 'acos': return isConstExpr ? `g4_acos_${node.type}(${a[0]})` : `acos(${a[0]})`;
     case 'atan': return `atan(${a[0]})`;
-    case 'atan2': return `atan2(${a[0]}, ${a[1]})`;
+    case 'atan2': return `g4_atan2_${node.type}(${a[0]}, ${a[1]})`;
     case 'exp': return `exp(${a[0]})`;
-    case 'log': return `log(${a[0]})`;
+    case 'log': return isConstExpr ? `g4_log_${node.type}(${a[0]})` : `log(${a[0]})`;
     case 'dot': return `dot(${a[0]}, ${a[1]})`;
     case 'cross': return `cross(${a[0]}, ${a[1]})`;
-    case 'normalize': return `normalize(${a[0]})`;
+    case 'normalize': return `g4_normalize_${node.type}(${a[0]})`;
     case 'length': return `length(${a[0]})`;
     case 'distance': return `distance(${a[0]}, ${a[1]})`;
     case 'reflect': return `reflect(${a[0]}, ${a[1]})`;
@@ -315,10 +471,13 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT);
     if (graph.isMaterial) sections.push(MATERIAL_OUT_STRUCT);
     if (graph.usedUniforms.size > 0) {
-      const fields = Array.from(graph.usedUniforms.values())
-        .map((u) => `  ${u.name}: ${WGSL_TYPE[u.type]},`)
+      const uList = Array.from(graph.usedUniforms.values());
+      const fields = uList
+        .map((u) => `  u_${u.name}: ${WGSL_TYPE[u.type]},`)
         .join('\n');
-      sections.push(`struct G4FieldUniforms {\n${fields}\n};`);
+      const defaults = uList.map((u) => fmtWgslLiteral(u.type, u.defaultValue)).join(', ');
+      sections.push(`struct G4FieldUniforms {\n${fields}\n};\nconst g4uDefaults = G4FieldUniforms(${defaults});`);
+      sections.push(`fn g4_default_uniforms() -> G4FieldUniforms {\n  return G4FieldUniforms(${defaults});\n}`);
     }
   }
 
@@ -350,15 +509,18 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
 
   const lines = [];
   for (const node of graph.topoNodes) {
-    const code = emitNodeExpr(node, ref, inputMode);
+    const isConstExpr = graph.constExprKeys ? graph.constExprKeys.has(node.key) : false;
+    const code = emitNodeExpr(node, ref, inputMode, isConstExpr);
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
         const tags = graph.keyToTags.get(node.key);
         if (tags && tags.length > 0) {
-          const desc = tags.map((st) =>
-            st.file ? `${st.semanticId} (${st.file}${st.line != null ? ':' + st.line : ''})` : st.semanticId
-          ).join(', ');
+          const desc = tags.map((st) => {
+            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
+            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
+            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
+          }).join(', ');
           lines.push(`  // @tag ${desc}`);
         }
         const hc = hoistVarMap.get(varName);

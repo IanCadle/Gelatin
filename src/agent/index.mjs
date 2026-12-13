@@ -34,8 +34,9 @@ export function formatCompactResult(result, opts = {}) {
       total: result.diagnostics.length,
     };
 
-    // Reserve lines for wrapper + summary + truncation note; each diagnostic is rendered on 1 compact line
-    const budget = Math.max(1, maxLines - 6);
+    // Reserve lines for wrapper + summary + optional truncation note; each diagnostic is rendered on 1 compact line
+    const needsTruncate = result.diagnostics.length > Math.max(1, maxLines - 6);
+    const budget = needsTruncate ? Math.max(1, maxLines - 7) : result.diagnostics.length;
     const shown = result.diagnostics.slice(0, budget).map((d) => ({
       sev: d.severity,
       code: d.code,

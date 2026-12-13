@@ -27,6 +27,7 @@ import {
   mat4,
   vec3,
 } from '../src/index.mjs';
+import { tree3D as legacyTree3D, grassClump as legacyGrassClump } from './beacon-cove-foliage.mjs';
 
 const TERRAIN_SIDE = 129;
 const WORLD_SIZE = 112.0;
@@ -349,7 +350,7 @@ function buildHorizonOceanMesh(outerRadius = 640, innerRadius = 78, innerRings =
  * branch tip (eliminating flat card silhouettes while preserving rich cavityAO & wind sway).
  */
 function buildCoastalPineArchetype({ seed = 101, height = 7.4, trunkRadius = 0.24, spread = 2.8, windLean = [0.28, 0.12] } = {}) {
-  const base = geom.tree3D({ seed, height, trunkRadius, spread, windLean, style: 'coastal_pine' });
+  const base = legacyTree3D({ seed, height, trunkRadius, spread, windLean, style: 'coastal_pine' });
   const rng = createPRNG(seed * 31 + 17);
   const wx = windLean[0] ?? 0;
   const wz = windLean[1] ?? 0;
@@ -1234,7 +1235,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
   ];
 
   // Curved 3D swaying grass clump archetype
-  const grassGeo = geom.grassClump({ seed: 19, blades: 5, height: 0.54, spread: 0.24, bend: 0.42, segments: 3 });
+  const grassGeo = legacyGrassClump({ seed: 19, blades: 5, height: 0.54, spread: 0.24, bend: 0.42, segments: 3 });
 
   // Exclusion helper avoiding bridge corridor, lighthouse plinth, cottage, lantern & camera foreground
   const isClearOfStructures = (x, z, pad = 1.0) => {

@@ -5,7 +5,7 @@
  * Layer 3 `patches` (reversible, baseRevision-checked) + Layer 4 `pins` & `tombstones`.
  */
 
-import type { Bounds, GearMeta, RenderLayer, SourceTag, Vec2, Vec3 } from './core.js';
+import type { Bounds, GearMeta, RenderLayer, SourceTag, Vec2, Vec3, Vec3Input } from './core.js';
 import type {
   Constraint,
   ConstraintConflict,
@@ -27,10 +27,10 @@ export interface IRBaseEntry {
   /** SemVer string pinning generator behavior (e.g. `'1.0.0'`). */
   version: string;
   params: Record<string, unknown>;
-  pos?: Vec3;
-  rot?: Vec3;
-  scale?: Vec3;
-  size?: Vec3;
+  pos?: Vec3Input;
+  rot?: Vec3Input;
+  scale?: Vec3Input;
+  size?: Vec3Input;
   bounds?: Bounds;
   gear?: Partial<GearMeta>;
   material?: Record<string, unknown> | string;
@@ -48,9 +48,9 @@ export interface IRPin {
   id: string;
   target: string;
   space: 'world' | 'socket';
-  worldPos?: Vec3;
+  worldPos?: Vec3Input;
   socket?: string;
-  offset?: Vec3;
+  offset?: Vec3Input;
   lock: PinLockMode;
   clearanceRadius: number;
 }
@@ -66,8 +66,23 @@ export interface IRLayout {
   constraints: Constraint[];
 }
 
+export type IRPatchOpKind =
+  | 'set_param'
+  | 'update_base'
+  | 'set_material'
+  | 'add_base'
+  | 'delete_base'
+  | 'tombstone'
+  | 'restore_tombstone'
+  | 'add_constraint'
+  | 'update_constraint'
+  | 'remove_constraint'
+  | 'set_pin'
+  | 'rebind_pin'
+  | 'remove_pin';
+
 export type IRPatchOp =
-  | { op: 'set_param' | 'update_base'; target?: string; id?: string; params?: Record<string, unknown>; key?: string; value?: unknown; pos?: Vec3; rot?: Vec3; scale?: Vec3; version?: string; material?: Record<string, unknown> | string }
+  | { op: 'set_param' | 'update_base'; target?: string; id?: string; params?: Record<string, unknown>; key?: string; value?: unknown; pos?: Vec3Input; rot?: Vec3Input; scale?: Vec3Input; size?: Vec3Input; version?: string; material?: Record<string, unknown> | string }
   | { op: 'set_material'; target?: string; id?: string; material: Record<string, unknown> | string; replace?: boolean }
   | { op: 'add_base'; target?: string; node?: Partial<IRBaseEntry>; entry?: Partial<IRBaseEntry> }
   | { op: 'delete_base' | 'tombstone'; target?: string; id?: string; reason?: string }
@@ -75,8 +90,40 @@ export type IRPatchOp =
   | { op: 'add_constraint'; constraint: Constraint }
   | { op: 'update_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string; changes?: Partial<Constraint>; constraint?: Partial<Constraint> }
   | { op: 'remove_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string }
-  | { op: 'set_pin' | 'rebind_pin'; pinId?: string; id?: string; target?: string; pin?: Partial<IRPin>; space?: 'world' | 'socket'; socket?: string; worldPos?: Vec3; offset?: Vec3; lock?: PinLockMode; clearanceRadius?: number }
-  | { op: 'remove_pin'; pinId?: string; id?: string; target?: string };
+  | { op: 'set_pin' | 'rebind_pin'; pinId?: string; id?: string; target?: string; pin?: Partial<IRPin>; space?: 'world' | 'socket'; socket?: string; worldPos?: Vec3Input; offset?: Vec3Input; lock?: PinLockMode; clearanceRadius?: number }
+  | { op: 'remove_pin'; pinId?: string; id?: string; target?: string }
+  | {
+      op: IRPatchOpKind | (string & {});
+      target?: string;
+      id?: string;
+      params?: Record<string, unknown>;
+      key?: string;
+      value?: unknown;
+      pos?: Vec3Input;
+      rot?: Vec3Input;
+      scale?: Vec3Input;
+      size?: Vec3Input;
+      version?: string;
+      material?: Record<string, unknown> | string;
+      replace?: boolean;
+      node?: Partial<IRBaseEntry>;
+      entry?: Partial<IRBaseEntry>;
+      reason?: string;
+      constraint?: Partial<Constraint>;
+      index?: number;
+      constraintId?: string;
+      subject?: string;
+      kind?: string;
+      changes?: Partial<Constraint>;
+      pinId?: string;
+      pin?: Partial<IRPin>;
+      space?: 'world' | 'socket' | (string & {});
+      socket?: string;
+      worldPos?: Vec3Input;
+      offset?: Vec3Input;
+      lock?: PinLockMode;
+      clearanceRadius?: number;
+    };
 
 export interface IRPatchRecord {
   id: string;
@@ -185,8 +232,7 @@ export interface IRPlanConflict extends ConstraintConflict {
   remediations: IRPatchRemediation[];
 }
 
-export interface PlanPatchResult {
-  ok: boolean;
+export interface PlanPatchResultBase {
   baseRevision: number;
   nextRevision: number;
   beforeHash: string;
@@ -198,19 +244,39 @@ export interface PlanPatchResult {
   savesAffected: string[];
   conflicts: IRPlanConflict[];
   remediations: IRPatchRemediation[];
-  inversePatch: IRInversePatch | null;
-  resolvedScene: EvaluateIRResult | null;
-  candidateIR: IRDocument | null;
 }
 
-export interface ApplyPatchResult {
-  ok: boolean;
-  ir: IRDocument;
-  inversePatch: IRInversePatch | null;
-  conflicts: IRPlanConflict[];
-  remediations: IRPatchRemediation[];
-  plan: PlanPatchResult;
-}
+export type PlanPatchResult =
+  | (PlanPatchResultBase & {
+      ok: true;
+      inversePatch: IRInversePatch;
+      resolvedScene: EvaluateIRResult;
+      candidateIR: IRDocument;
+    })
+  | (PlanPatchResultBase & {
+      ok: false;
+      inversePatch: IRInversePatch | null;
+      resolvedScene: EvaluateIRResult | null;
+      candidateIR: IRDocument | null;
+    });
+
+export type ApplyPatchResult =
+  | {
+      ok: true;
+      ir: IRDocument;
+      inversePatch: IRInversePatch;
+      conflicts: IRPlanConflict[];
+      remediations: IRPatchRemediation[];
+      plan: PlanPatchResult;
+    }
+  | {
+      ok: false;
+      ir: IRDocument;
+      inversePatch: null;
+      conflicts: IRPlanConflict[];
+      remediations: IRPatchRemediation[];
+      plan: PlanPatchResult;
+    };
 
 export interface UndoPatchResult {
   ok: boolean;
@@ -232,12 +298,12 @@ export declare function planPatch(ir: IRDocument, patch: IRPatch, buildContext?:
 /** Atomically apply a patch to a deep copy of `ir`, rejecting on error conflicts or revision mismatch. */
 export declare function applyPatch(ir: IRDocument, patch: IRPatch, buildContext?: IRBuildContext): ApplyPatchResult;
 /** Losslessly undo a previously applied patch using its `inversePatch`. */
-export declare function undoPatch(ir: IRDocument, inversePatch: IRInversePatch, buildContext?: IRBuildContext): UndoPatchResult;
+export declare function undoPatch(ir: IRDocument, inversePatch: IRInversePatch | null, buildContext?: IRBuildContext): UndoPatchResult;
 /** Extract canonical top-surface anchor frames from solved constraint nodes. */
 export declare function extractAnchors(resolvedNodes: Record<string, ResolvedConstraintNode>): Record<string, AnchorFrame>;
 /** Save an entity's world position relative to the best matching semantic anchor surface. */
 export declare function saveEntityAnchor(
-  entityWorldPos: Vec3,
+  entityWorldPos: Vec3Input,
   anchors: Record<string, AnchorFrame> | Record<string, ResolvedConstraintNode> | readonly AnchorFrame[],
 ): SavedEntityAnchor;
 /** Reproject a saved anchor-relative record smoothly onto updated anchors after parametric edits. */

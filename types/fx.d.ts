@@ -1,10 +1,10 @@
 /**
  * @module @gelatin/engine/fx
- * Zero-dependency ergonomic GPU Compute Particles, thin WebXR Bridge,
- * and 3D HRTF Spatial Audio manager. Safe in headless/Node environments.
+ * Zero-dependency ergonomic GPU Compute Particles (WebGPU) and
+ * 3D HRTF Spatial Audio manager. Safe in headless/Node environments.
  */
 
-import type { ColorInput, NumericArray, Quat, Vec3 } from './core.js';
+import type { ColorInput, NumericArray, Vec3 } from './core.js';
 import type { WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
@@ -65,6 +65,8 @@ export interface ParticleSystemOptions {
   opacity?: number;
   growOverLife?: number;
   twinkle?: number;
+  /** Optional world-space Y floor plane for particle bounce (`null` disables floor bounce, default `null`). */
+  floorY?: number | null;
   autoAttach?: boolean;
 }
 
@@ -72,7 +74,9 @@ export interface ParticleSystemState {
   id: string;
   preset: ParticlePresetName;
   mode: number;
+  blend: ParticleBlendMode;
   count: number;
+  supported: boolean;
   attached: boolean;
   disposed: boolean;
   paused: boolean;
@@ -80,11 +84,21 @@ export interface ParticleSystemState {
   spread: Vec3;
   gravity: Vec3;
   curlStrength: number;
+  speedMin: number;
+  speedMax: number;
+  drag: number;
   colorStart: Vec3;
   colorEnd: Vec3;
   size: number;
   lifeMin: number;
   lifeMax: number;
+  hdrGain: number;
+  stretch: number;
+  softness: number;
+  opacity: number;
+  growOverLife: number;
+  twinkle: number;
+  floorY: number | null;
   pendingBurst: number;
 }
 
@@ -94,82 +108,23 @@ export interface ParticleSystemHandle {
   readonly renderPassId: string;
   readonly count: number;
   readonly preset: ParticlePresetName;
+  readonly blend: ParticleBlendMode;
+  /** `true` when backed by a WebGPU viewer/renderer, `false` on WebGL 2, Software, or headless `null`. */
+  readonly supported: boolean;
   readonly active: boolean;
   readonly disposed: boolean;
   readonly wgsl: {
     readonly compute: string;
     readonly render: string;
   };
-  setOrigin(pos: NumericArray | { x?: number; y?: number; z?: number }): void;
-  burst(strength?: number): void;
+  /** Attach compute and render passes to the configured or supplied WebGPU viewer. Returns `true` if attached. */
+  attach(viewer?: ViewerHandle | WebGpuCinemaRenderer | null): boolean;
+  setOrigin(pos: NumericArray | { x?: number; y?: number; z?: number }): Vec3;
+  burst(strength?: number): number;
   updateOptions(patch: Partial<ParticleSystemOptions>): void;
   pause(): void;
   resume(): void;
   getState(): ParticleSystemState;
-  dispose(): void;
-}
-
-export type WebXRMode = 'immersive-vr' | 'immersive-ar' | 'inline';
-export type WebXRReferenceSpaceType = 'viewer' | 'local' | 'local-floor' | 'bounded-floor' | 'unbounded';
-
-export interface WebXRViewPose {
-  eye: 'left' | 'right' | 'none' | string;
-  projectionMatrix: Float32Array | null;
-  viewMatrix: Float32Array | null;
-}
-
-export interface WebXRPose {
-  time: number;
-  eye: Vec3;
-  forward: Vec3;
-  up: Vec3;
-  target: Vec3;
-  orientation: Quat;
-  views: WebXRViewPose[];
-}
-
-export interface WebXRSessionLike {
-  requestAnimationFrame(cb: (time: number, frame: unknown) => void): number;
-  cancelAnimationFrame?(id: number): void;
-  requestReferenceSpace(type: string): Promise<unknown>;
-  addEventListener?(type: string, listener: () => void, options?: { once?: boolean }): void;
-  end(): Promise<void>;
-}
-
-export interface WebXRBridgeOptions {
-  referenceSpaceType?: WebXRReferenceSpaceType;
-  originOffset?: Vec3;
-  restoreCameraOnExit?: boolean;
-  onSessionStart?: (info: { mode: WebXRMode; session: WebXRSessionLike; referenceSpace: unknown }) => void;
-  onSessionEnd?: (info: { mode: WebXRMode | null }) => void;
-  onPose?: (pose: WebXRPose, frame: unknown, session: WebXRSessionLike) => void;
-}
-
-export interface WebXREnterResult {
-  ok: boolean;
-  active: boolean;
-  supported: boolean;
-  mode: WebXRMode | null;
-  session?: WebXRSessionLike;
-  reason?: string;
-}
-
-export interface WebXRBridgeHandle {
-  isSupported(mode?: WebXRMode): Promise<boolean>;
-  enterXR(mode?: WebXRMode, sessionOpts?: { requiredFeatures?: string[]; optionalFeatures?: string[] }): Promise<WebXREnterResult>;
-  exitXR(): Promise<{ ok: boolean; active: false }>;
-  readonly active: boolean;
-  readonly mode: WebXRMode | null;
-  readonly session: WebXRSessionLike | null;
-  readonly lastPose: WebXRPose | null;
-  getState(): {
-    available: boolean;
-    active: boolean;
-    mode: WebXRMode | null;
-    referenceSpaceType: WebXRReferenceSpaceType;
-    originOffset: Vec3;
-    lastPose: WebXRPose | null;
-  };
   dispose(): void;
 }
 
@@ -259,24 +214,21 @@ export interface SpatialAudioHandle {
   dispose(): void;
 }
 
-/** Create a GPU compute + billboard particle system wired into a mounted viewer or WebGPU renderer. */
+/**
+ * Create a GPU compute + billboard particle system wired into a mounted WebGPU viewer or renderer.
+ * Throws on unknown preset, invalid blend mode, or invalid color string.
+ * On WebGL 2 or Software viewers, emits a one-time `console.warn` and returns a handle with `supported: false`.
+ */
 export declare function createParticleSystem(
   viewer: ViewerHandle | WebGpuCinemaRenderer | null,
   opts?: ParticleSystemOptions,
 ): ParticleSystemHandle;
-
-/** Create a thin optional WebXR bridge with automatic graceful fallback when `navigator.xr` is absent. */
-export declare function createWebXRBridge(
-  viewer: ViewerHandle | null,
-  opts?: WebXRBridgeOptions,
-): WebXRBridgeHandle;
 
 /** Create a 3D HRTF `PannerNode` spatial audio manager (safe headless no-op outside browser AudioContext). */
 export declare function createSpatialAudio(opts?: SpatialAudioOptions): SpatialAudioHandle;
 
 declare const fxDefault: {
   readonly createParticleSystem: typeof createParticleSystem;
-  readonly createWebXRBridge: typeof createWebXRBridge;
   readonly createSpatialAudio: typeof createSpatialAudio;
   readonly PARTICLE_PRESETS: typeof PARTICLE_PRESETS;
 };

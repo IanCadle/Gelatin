@@ -451,10 +451,10 @@ export function decodeMeshoptIndexBuffer(input, count, indexSize) {
       if (fec === 0) {
         c = next++;
         pushVertex(c);
-      } else if (fec < 15) {
+      } else if (fec < (version >= 1 ? 13 : 15)) {
         c = vertexFifo[(vfOff - 1 - fec) & 15];
       } else {
-        c = decodeIdx();
+        c = fec === 15 ? decodeIdx() : (last = (last + (fec === 13 ? -1 : 1)) >>> 0);
         pushVertex(c);
       }
 
@@ -570,6 +570,17 @@ export function decodeMeshoptIndexSequence(input, count, indexSize) {
 // Vertex Post-Decompression Filters (meshoptimizer vertexfilter.cpp)
 // ============================================================================
 
+// IEEE-754 round-to-nearest-even matching WASM f32.nearest / SSE cvtps2dq in meshoptimizer SIMD
+function nearestEven(x) {
+  const fl = Math.floor(x);
+  const fr = x - fl;
+  if (fr > 0.5) return fl + 1;
+  if (fr < 0.5) return fl;
+  return (fl & 1) === 0 ? fl : fl + 1;
+}
+
+const QUAT_SCALE_CONST_F32 = Math.fround(32767.0 / Math.fround(Math.SQRT2));
+
 /**
  * Apply an EXT_meshopt_compression post-decompression filter in-place.
  *
@@ -583,43 +594,42 @@ export function applyMeshoptFilter(buf, count, stride, filter) {
   if (!filter || filter === 'NONE' || count === 0) return buf;
   const bytes = toU8(buf);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const f32 = Math.fround;
 
   if (filter === 'OCTAHEDRAL') {
     if (stride === 4) {
       for (let i = 0; i < count; i++) {
         const o = i << 2;
-        const one = dv.getInt8(o + 2);
-        const invOne = one !== 0 ? 1 / one : 0;
-        let x = dv.getInt8(o) * invOne;
-        let y = dv.getInt8(o + 1) * invOne;
-        const z = 1.0 - Math.abs(x) - Math.abs(y);
-        const t = z < 0 ? -z : 0;
-        x -= x >= 0 ? t : -t;
-        y -= y >= 0 ? t : -t;
-        const len = Math.hypot(x, y, z);
-        const h = len > 0 ? 127.0 / len : 0;
-        dv.setInt8(o, Math.trunc(x * h + (x >= 0 ? 0.5 : -0.5)));
-        dv.setInt8(o + 1, Math.trunc(y * h + (y >= 0 ? 0.5 : -0.5)));
-        dv.setInt8(o + 2, Math.trunc(z * h + (z >= 0 ? 0.5 : -0.5)));
+        const one = f32(dv.getInt8(o + 2));
+        let x = f32(dv.getInt8(o));
+        let y = f32(dv.getInt8(o + 1));
+        const z = f32(one - f32(Math.abs(x) + Math.abs(y)));
+        const t = z < 0 ? z : 0;
+        x = f32(x + (x >= 0 ? t : -t));
+        y = f32(y + (y >= 0 ? t : -t));
+        const len = f32(Math.sqrt(f32(f32(x * x) + f32(f32(y * y) + f32(z * z)))));
+        const h = len > 0 ? f32(127.0 / len) : 0;
+        dv.setInt8(o, nearestEven(f32(x * h)));
+        dv.setInt8(o + 1, nearestEven(f32(y * h)));
+        dv.setInt8(o + 2, nearestEven(f32(z * h)));
       }
       return bytes;
     }
     if (stride === 8) {
       for (let i = 0; i < count; i++) {
         const o = i << 3;
-        const one = dv.getInt16(o + 4, true);
-        const invOne = one !== 0 ? 1 / one : 0;
-        let x = dv.getInt16(o, true) * invOne;
-        let y = dv.getInt16(o + 2, true) * invOne;
-        const z = 1.0 - Math.abs(x) - Math.abs(y);
-        const t = z < 0 ? -z : 0;
-        x -= x >= 0 ? t : -t;
-        y -= y >= 0 ? t : -t;
-        const len = Math.hypot(x, y, z);
-        const h = len > 0 ? 32767.0 / len : 0;
-        dv.setInt16(o, Math.trunc(x * h + (x >= 0 ? 0.5 : -0.5)), true);
-        dv.setInt16(o + 2, Math.trunc(y * h + (y >= 0 ? 0.5 : -0.5)), true);
-        dv.setInt16(o + 4, Math.trunc(z * h + (z >= 0 ? 0.5 : -0.5)), true);
+        const one = f32(dv.getInt16(o + 4, true));
+        let x = f32(dv.getInt16(o, true));
+        let y = f32(dv.getInt16(o + 2, true));
+        const z = f32(one - f32(Math.abs(x) + Math.abs(y)));
+        const t = z < 0 ? z : 0;
+        x = f32(x + (x >= 0 ? t : -t));
+        y = f32(y + (y >= 0 ? t : -t));
+        const len = f32(Math.sqrt(f32(f32(x * x) + f32(f32(y * y) + f32(z * z)))));
+        const h = len > 0 ? f32(32767.0 / len) : 0;
+        dv.setInt16(o, nearestEven(f32(x * h)), true);
+        dv.setInt16(o + 2, nearestEven(f32(y * h)), true);
+        dv.setInt16(o + 4, nearestEven(f32(z * h)), true);
       }
       return bytes;
     }
@@ -639,17 +649,19 @@ export function applyMeshoptFilter(buf, count, stride, filter) {
       const iw = dv.getInt16(o + 6, true);
 
       const qc = iw & 3;
-      const denom = iw | 3;
-      const sf = denom !== 0 ? Math.SQRT1_2 / denom : 0;
-      const fx = ix * sf;
-      const fy = iy * sf;
-      const fz = iz * sf;
-      const fw = Math.sqrt(Math.max(0.0, 1.0 - fx * fx - fy * fy - fz * fz));
+      const denom = f32(iw | 3);
+      const scale = denom !== 0 ? f32(QUAT_SCALE_CONST_F32 / denom) : 0;
+      const fx = f32(ix);
+      const fy = f32(iy);
+      const fz = f32(iz);
+      const sumSq = f32(f32(fx * fx) + f32(f32(fy * fy) + f32(fz * fz)));
+      const wSq = f32(f32(2.0 * f32(denom * denom)) - sumSq);
+      const fw = f32(Math.sqrt(wSq > 0 ? wSq : 0));
 
-      q[qc] = Math.trunc(fw * 32767.0 + 0.5);
-      q[(qc + 1) & 3] = Math.trunc(fx * 32767.0 + (fx >= 0 ? 0.5 : -0.5));
-      q[(qc + 2) & 3] = Math.trunc(fy * 32767.0 + (fy >= 0 ? 0.5 : -0.5));
-      q[(qc + 3) & 3] = Math.trunc(fz * 32767.0 + (fz >= 0 ? 0.5 : -0.5));
+      q[qc] = nearestEven(f32(fw * scale));
+      q[(qc + 1) & 3] = nearestEven(f32(fx * scale));
+      q[(qc + 2) & 3] = nearestEven(f32(fy * scale));
+      q[(qc + 3) & 3] = nearestEven(f32(fz * scale));
 
       dv.setInt16(o, q[0], true);
       dv.setInt16(o + 2, q[1], true);

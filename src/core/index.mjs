@@ -10,7 +10,7 @@ export const COMPACT_SCATTER_BYTES = 32; // pos.xyz + scale (16 B) + quat_snorm1
 
 // --- Deterministic Seeded PRNG (SplitMix32 / Mulberry32) ---
 export function createPRNG(seed = 42) {
-  let state = (seed >>> 0) || 0x9e3779b9;
+  let state = ((Number.isInteger(seed) ? seed : hashString(String(seed))) >>> 0) || 0x9e3779b9;
   const next = () => {
     state = (state + 0x6d2b79f5) >>> 0;
     let t = Math.imul(state ^ (state >>> 15), 1 | state);
@@ -27,20 +27,37 @@ export function createPRNG(seed = 42) {
 }
 
 export function hashString(str, seed = 2166136261) {
+  const s = String(str ?? '');
   let h = seed >>> 0;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
     h = Math.imul(h, 16777619) >>> 0;
   }
   return h >>> 0;
 }
 
 export function stablePickId(semanticId) {
-  return (hashString(semanticId) & 0x00ffffff) || 1;
+  return (hashString(String(semanticId ?? '')) & 0x00ffffff) || 1;
+}
+
+export function resolveUniquePickId(semanticId, usedSet = null, explicitPickId = null) {
+  let pid = explicitPickId != null ? ((explicitPickId >>> 0) || 1) : stablePickId(semanticId);
+  if (usedSet) {
+    if (explicitPickId == null && usedSet.has(pid)) {
+      let probe = pid;
+      do {
+        probe = (probe & 0x00ffffff) + 1;
+        if (probe > 0x00ffffff) probe = 1;
+      } while (usedSet.has(probe));
+      pid = probe;
+    }
+    usedSet.add(pid);
+  }
+  return pid;
 }
 
 export function canonicalJsonHash(obj) {
-  const canonical = stableStringify(obj);
+  const canonical = stableStringify(obj, true);
   let h1 = 0xdeadbeef ^ canonical.length;
   let h2 = 0x41c6ce57 ^ canonical.length;
   for (let i = 0; i < canonical.length; i++) {
@@ -53,12 +70,190 @@ export function canonicalJsonHash(obj) {
   return 'g4h:' + (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
 }
 
-export function stableStringify(val) {
+export function stableStringify(val, tagSpecial = false) {
   if (val === undefined) return 'undefined';
+  if (typeof val === 'number') {
+    if (tagSpecial && !Number.isFinite(val)) return Number.isNaN(val) ? '"$NaN"' : (val > 0 ? '"$Inf"' : '"$-Inf"');
+    return JSON.stringify(val);
+  }
   if (val === null || typeof val !== 'object') return JSON.stringify(val);
-  if (Array.isArray(val)) return '[' + val.map(stableStringify).join(',') + ']';
+  if (val instanceof Date) return JSON.stringify(tagSpecial ? `$Date:${val.toISOString()}` : val.toISOString());
+  if (val instanceof Map) {
+    const entries = Array.from(val.entries()).map(([k, v]) => `[${stableStringify(k, tagSpecial)},${v === undefined ? 'null' : stableStringify(v, tagSpecial)}]`);
+    return `{"$map":[${entries.join(',')}]}`;
+  }
+  if (val instanceof Set) {
+    const items = Array.from(val.values()).map((v) => (v === undefined ? 'null' : stableStringify(v, tagSpecial)));
+    return `{"$set":[${items.join(',')}]}`;
+  }
+  if (Array.isArray(val)) return '[' + val.map((v) => (v === undefined ? 'null' : stableStringify(v, tagSpecial))).join(',') + ']';
   const keys = Object.keys(val).sort();
-  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(val[k])).join(',') + '}';
+  const parts = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (val[k] === undefined) continue;
+    parts.push(JSON.stringify(k) + ':' + stableStringify(val[k], tagSpecial));
+  }
+  return '{' + parts.join(',') + '}';
+}
+
+// --- Shared Unknown-Key Diagnostics (Levenshtein Closest-Match Suggestions) ---
+const _warnedUnknownKeys = new Set();
+function _levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Uint16Array(n + 1);
+  let cur = new Uint16Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = cur[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      cur[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return prev[n];
+}
+
+export function warnUnknownKeys(obj, knownKeys, where = 'options') {
+  if (!obj || typeof obj !== 'object') return [];
+  const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
+  const unknown = [];
+  for (const key of Object.keys(obj)) {
+    if (key.charCodeAt(0) === 95 || known.has(key)) continue;
+    unknown.push(key);
+    const tag = `${where}:${key}`;
+    if (_warnedUnknownKeys.has(tag)) continue;
+    _warnedUnknownKeys.add(tag);
+    let best = null, bestDist = Infinity;
+    const kLo = key.toLowerCase();
+    for (const cand of known) {
+      const cLo = cand.toLowerCase();
+      let d = _levenshtein(kLo, cLo);
+      if (kLo.length >= 4 && (cLo.startsWith(kLo) || kLo.startsWith(cLo) || cLo.includes(kLo) || kLo.includes(cLo))) {
+        d = Math.min(d, 2);
+      }
+      if (d < bestDist) { bestDist = d; best = cand; }
+    }
+    const maxDist = Math.max(2, Math.floor(Math.max(key.length, best ? best.length : 0) * 0.45));
+    const hint = best && bestDist <= maxDist ? ` Did you mean "${best}"?` : '';
+    console?.warn?.(`[Gelatin4] Unknown key "${key}" in ${where}.${hint}`);
+  }
+  return unknown;
+}
+
+// --- Shared CSS / Hex / RGB / HSL / Linear Color Parser ---
+const _srgbToLin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+const _clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const _warnedColors = new Set();
+
+const CSS_COLORS = Object.freeze({
+  aliceblue: 0xf0f8ff, antiquewhite: 0xfaebd7, aqua: 0x00ffff, aquamarine: 0x7fffd4, azure: 0xf0ffff,
+  beige: 0xf5f5dc, bisque: 0xffe4c4, black: 0x000000, blanchedalmond: 0xffebcd, blue: 0x0000ff,
+  blueviolet: 0x8a2be2, brown: 0xa52a2a, burlywood: 0xdeb887, cadetblue: 0x5f9ea0, chartreuse: 0x7fff00,
+  chocolate: 0xd2691e, coral: 0xff7f50, cornflowerblue: 0x6495ed, cornsilk: 0xfff8dc, crimson: 0xdc143c,
+  cyan: 0x00ffff, darkblue: 0x00008b, darkcyan: 0x008b8b, darkgoldenrod: 0xb8860b, darkgray: 0xa9a9a9,
+  darkgreen: 0x006400, darkgrey: 0xa9a9a9, darkkhaki: 0xbdb76b, darkmagenta: 0x8b008b, darkolivegreen: 0x556b2f,
+  darkorange: 0xff8c00, darkorchid: 0x9932cc, darkred: 0x8b0000, darksalmon: 0xe9967a, darkseagreen: 0x8fbc8f,
+  darkslateblue: 0x483d8b, darkslategray: 0x2f4f4f, darkslategrey: 0x2f4f4f, darkturquoise: 0x00ced1, darkviolet: 0x9400d3,
+  deeppink: 0xff1493, deepskyblue: 0x00bfff, dimgray: 0x696969, dimgrey: 0x696969, dodgerblue: 0x1e90ff,
+  firebrick: 0xb22222, floralwhite: 0xfffaf0, forestgreen: 0x228b22, fuchsia: 0xff00ff, gainsboro: 0xdcdcdc,
+  ghostwhite: 0xf8f8ff, gold: 0xffd700, goldenrod: 0xdaa520, gray: 0x808080, green: 0x008000,
+  greenyellow: 0xadff2f, grey: 0x808080, honeydew: 0xf0fff0, hotpink: 0xff69b4, indianred: 0xcd5c5c,
+  indigo: 0x4b0082, ivory: 0xfffff0, khaki: 0xf0e68c, lavender: 0xe6e6fa, lavenderblush: 0xfff0f5,
+  lawngreen: 0x7cfc00, lemonchiffon: 0xfffacd, lightblue: 0xadd8e6, lightcoral: 0xf08080, lightcyan: 0xe0ffff,
+  lightgoldenrodyellow: 0xfafad2, lightgray: 0xd3d3d3, lightgreen: 0x90ee90, lightgrey: 0xd3d3d3, lightpink: 0xffb6c1,
+  lightsalmon: 0xffa07a, lightseagreen: 0x20b2aa, lightskyblue: 0x87cefa, lightslategray: 0x778899, lightslategrey: 0x778899,
+  lightsteelblue: 0xb0c4de, lightyellow: 0xffffe0, lime: 0x00ff00, limegreen: 0x32cd32, linen: 0xfaf0e6,
+  magenta: 0xff00ff, maroon: 0x800000, mediumaquamarine: 0x66cdaa, mediumblue: 0x0000cd, mediumorchid: 0xba55d3,
+  mediumpurple: 0x9370db, mediumseagreen: 0x3cb371, mediumslateblue: 0x7b68ee, mediumspringgreen: 0x00fa9a, mediumturquoise: 0x48d1cc,
+  mediumvioletred: 0xc71585, midnightblue: 0x191970, mintcream: 0xf5fffa, mistyrose: 0xffe4e1, moccasin: 0xffe4b5,
+  navajowhite: 0xffdead, navy: 0x000080, oldlace: 0xfdf5e6, olive: 0x808000, olivedrab: 0x6b8e23,
+  orange: 0xffa500, orangered: 0xff4500, orchid: 0xda70d6, palegoldenrod: 0xeee8aa, palegreen: 0x98fb98,
+  paleturquoise: 0xafeeee, palevioletred: 0xdb7093, papayawhip: 0xffefd5, peachpuff: 0xffdab9, peru: 0xcd853f,
+  pink: 0xffc0cb, plum: 0xdda0dd, powderblue: 0xb0e0e6, purple: 0x800080, rebeccapurple: 0x663399,
+  red: 0xff0000, rosybrown: 0xbc8f8f, royalblue: 0x4169e1, saddlebrown: 0x8b4513, salmon: 0xfa8072,
+  sandybrown: 0xf4a460, seagreen: 0x2e8b57, seashell: 0xfff5ee, sienna: 0xa0522d, silver: 0xc0c0c0,
+  skyblue: 0x87ceeb, slateblue: 0x6a5acd, slategray: 0x708090, slategrey: 0x708090, snow: 0xfffafa,
+  springgreen: 0x00ff7f, steelblue: 0x4682b4, tan: 0xd2b48c, teal: 0x008080, thistle: 0xd8bfd8,
+  tomato: 0xff6347, turquoise: 0x40e0d0, violet: 0xee82ee, wheat: 0xf5deb3, white: 0xffffff,
+  whitesmoke: 0xf5f5f5, yellow: 0xffff00, yellowgreen: 0x9acd32,
+});
+
+function _hslToRgb(h, s, l) {
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c * 0.5;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [r + m, g + m, b + m];
+}
+
+export function parseColorLinear(input, fallback = [0.75, 0.75, 0.75], allowHdr = false) {
+  if (input == null) return fallback;
+  if (typeof input === 'number' && Number.isFinite(input)) {
+    const n = input >>> 0;
+    return [_srgbToLin(((n >> 16) & 255) / 255), _srgbToLin(((n >> 8) & 255) / 255), _srgbToLin((n & 255) / 255)];
+  }
+  if (typeof input === 'object' && input.length >= 3) {
+    let r = Number(input[0]), g = Number(input[1]), b = Number(input[2]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return fallback;
+    if (!allowHdr && (r > 1.01 || g > 1.01 || b > 1.01)) {
+      r = _srgbToLin(_clamp01(r / 255)); g = _srgbToLin(_clamp01(g / 255)); b = _srgbToLin(_clamp01(b / 255));
+    }
+    return [r, g, b];
+  }
+  if (typeof input === 'string') {
+    const s = input.trim().toLowerCase();
+    if (!s) return fallback;
+    if (Object.hasOwn(CSS_COLORS, s)) return parseColorLinear(CSS_COLORS[s], fallback, allowHdr);
+    if (s.startsWith('0x') && /^0x[0-9a-f]{6}$/.test(s)) {
+      return parseColorLinear(parseInt(s.slice(2), 16), fallback, allowHdr);
+    }
+    const hexMatch = /^#?([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/.exec(s);
+    if (hexMatch) {
+      const h = hexMatch[1];
+      if (h.length === 3 || h.length === 4) {
+        return [
+          _srgbToLin(parseInt(h[0] + h[0], 16) / 255),
+          _srgbToLin(parseInt(h[1] + h[1], 16) / 255),
+          _srgbToLin(parseInt(h[2] + h[2], 16) / 255),
+        ];
+      }
+      return [
+        _srgbToLin(parseInt(h.slice(0, 2), 16) / 255),
+        _srgbToLin(parseInt(h.slice(2, 4), 16) / 255),
+        _srgbToLin(parseInt(h.slice(4, 6), 16) / 255),
+      ];
+    }
+    const rgbMatch = /^rgba?\(\s*([+-]?\d*\.?\d+%?)\s*[,\s]\s*([+-]?\d*\.?\d+%?)\s*[,\s]\s*([+-]?\d*\.?\d+%?)(?:\s*[,/]\s*[+-]?\d*\.?\d+%?)?\s*\)$/.exec(s);
+    if (rgbMatch) {
+      const ch = (tok) => tok.endsWith('%') ? _clamp01(parseFloat(tok) / 100) : _clamp01(parseFloat(tok) / 255);
+      return [_srgbToLin(ch(rgbMatch[1])), _srgbToLin(ch(rgbMatch[2])), _srgbToLin(ch(rgbMatch[3]))];
+    }
+    const hslMatch = /^hsla?\(\s*([+-]?\d*\.?\d+)(?:deg)?\s*[,\s]\s*([+-]?\d*\.?\d+)%\s*[,\s]\s*([+-]?\d*\.?\d+)%(?:\s*[,/]\s*[+-]?\d*\.?\d+%?)?\s*\)$/.exec(s);
+    if (hslMatch) {
+      const [r, g, b] = _hslToRgb(parseFloat(hslMatch[1]), _clamp01(parseFloat(hslMatch[2]) / 100), _clamp01(parseFloat(hslMatch[3]) / 100));
+      return [_srgbToLin(r), _srgbToLin(g), _srgbToLin(b)];
+    }
+    if (!_warnedColors.has(s)) {
+      _warnedColors.add(s);
+      console?.warn?.(`[Gelatin4] Unrecognized color string "${input}"; using fallback.`);
+    }
+  }
+  return fallback;
 }
 
 // --- SourceTag for source-mapped AI diagnostics (stripped in release) ---
@@ -82,7 +277,7 @@ export const vec3 = {
   dist: (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]),
   normalize(a) {
     const l = Math.hypot(a[0], a[1], a[2]);
-    return l > 1e-8 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 1, 0];
+    return l > 1e-30 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 1, 0];
   },
   lerp: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
 };
@@ -108,24 +303,34 @@ export const mat4 = {
     return out;
   },
   fromTRS(pos = [0, 0, 0], rot = [0, 0, 0], scale = [1, 1, 1], quat = null, out = new Float32Array(16)) {
+    const p = pos ?? [0, 0, 0];
+    const r = rot ?? [0, 0, 0];
     let qx, qy, qz, qw;
     if (quat) {
-      [qx, qy, qz, qw] = quat;
+      qx = quat[0] ?? 0; qy = quat[1] ?? 0; qz = quat[2] ?? 0; qw = quat[3] ?? 1;
     } else {
-      const cx = Math.cos(rot[0] * 0.5), sx = Math.sin(rot[0] * 0.5);
-      const cy = Math.cos(rot[1] * 0.5), sy = Math.sin(rot[1] * 0.5);
-      const cz = Math.cos(rot[2] * 0.5), sz = Math.sin(rot[2] * 0.5);
+      const rx = r[0] ?? 0, ry = r[1] ?? 0, rz = r[2] ?? 0;
+      const cx = Math.cos(rx * 0.5), sx0 = Math.sin(rx * 0.5);
+      const cy = Math.cos(ry * 0.5), sy0 = Math.sin(ry * 0.5);
+      const cz = Math.cos(rz * 0.5), sz0 = Math.sin(rz * 0.5);
       // YXZ intrinsic / XYZ extrinsic standard
-      qx = sx * cy * cz + cx * sy * sz;
-      qy = cx * sy * cz - sx * cy * sz;
-      qz = cx * cy * sz - sx * sy * cz;
-      qw = cx * cy * cz + sx * sy * sz;
+      qx = sx0 * cy * cz + cx * sy0 * sz0;
+      qy = cx * sy0 * cz - sx0 * cy * sz0;
+      qz = cx * cy * sz0 - sx0 * sy0 * cz;
+      qw = cx * cy * cz + sx0 * sy0 * sz0;
     }
     const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
     const xx = qx * x2, xy = qx * y2, xz = qx * z2;
     const yy = qy * y2, yz = qy * z2, zz = qz * z2;
     const wx = qw * x2, wy = qw * y2, wz = qw * z2;
-    const sx = scale[0], sy = scale[1], sz = scale[2];
+    let sx, sy, sz;
+    if (typeof scale === 'number') {
+      sx = sy = sz = scale;
+    } else if (scale != null) {
+      sx = scale[0] ?? 1; sy = scale[1] ?? 1; sz = scale[2] ?? 1;
+    } else {
+      sx = sy = sz = 1;
+    }
     out[0] = (1 - (yy + zz)) * sx;
     out[1] = (xy + wz) * sx;
     out[2] = (xz - wy) * sx;
@@ -138,9 +343,9 @@ export const mat4 = {
     out[9] = (yz - wx) * sz;
     out[10] = (1 - (xx + yy)) * sz;
     out[11] = 0;
-    out[12] = pos[0];
-    out[13] = pos[1];
-    out[14] = pos[2];
+    out[12] = p[0] ?? 0;
+    out[13] = p[1] ?? 0;
+    out[14] = p[2] ?? 0;
     out[15] = 1;
     return out;
   },
@@ -229,8 +434,10 @@ export const mat4 = {
     const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30;
     const b08 = a20 * a33 - a23 * a30, b09 = a21 * a32 - a22 * a31;
     const b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
-    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-    if (Math.abs(det) < 1e-12) return mat4.identity(out);
+    const t0 = b00 * b11, t1 = b01 * b10, t2 = b02 * b09, t3 = b03 * b08, t4 = b04 * b07, t5 = b05 * b06;
+    let det = t0 - t1 + t2 + t3 - t4 + t5;
+    const termMax = Math.max(Math.abs(t0), Math.abs(t1), Math.abs(t2), Math.abs(t3), Math.abs(t4), Math.abs(t5));
+    if (!Number.isFinite(det) || det === 0 || (termMax > 0 && Math.abs(det) < termMax * 1e-13)) return mat4.identity(out);
     det = 1 / det;
     out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
     out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
@@ -277,6 +484,7 @@ export function computeBounds(positions) {
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   for (let i = 0; i < positions.length; i += 3) {
     const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
     if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
@@ -289,7 +497,9 @@ export function computeBounds(positions) {
   const cz = (minZ + maxZ) * 0.5;
   let r2 = 0;
   for (let i = 0; i < positions.length; i += 3) {
-    const dx = positions[i] - cx, dy = positions[i + 1] - cy, dz = positions[i + 2] - cz;
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const dx = x - cx, dy = y - cy, dz = z - cz;
     const d = dx * dx + dy * dy + dz * dz;
     if (d > r2) r2 = d;
   }
@@ -346,16 +556,17 @@ export function packCompactScatter(records) {
   const cos = Math.cos;
   const sqrt = Math.sqrt;
 
+  let warnedMatWrap = false;
   let fOff = 0;
   let sOff = 8;
   for (let i = 0; i < count; i++) {
-    const r = records[i];
+    const r = records[i] || {};
     const p = r.pos;
-    f32[fOff] = p[0];
-    f32[fOff + 1] = p[1];
-    f32[fOff + 2] = p[2];
+    f32[fOff] = p ? (p[0] ?? 0) : 0;
+    f32[fOff + 1] = p ? (p[1] ?? 0) : 0;
+    f32[fOff + 2] = p ? (p[2] ?? 0) : 0;
     const sc = r.scale;
-    f32[fOff + 3] = sc !== undefined ? sc : 1.0;
+    f32[fOff + 3] = (sc !== undefined && Number.isFinite(sc)) ? sc : 1.0;
 
     const q = r.quat;
     if (q !== undefined && q !== null) {
@@ -414,6 +625,10 @@ export function packCompactScatter(records) {
 
     const matId = r.materialId;
     const archId = r.archetypeId;
+    if (!warnedMatWrap && ((matId !== undefined && (matId < 0 || matId > 65535)) || (archId !== undefined && (archId < 0 || archId > 65535)))) {
+      warnedMatWrap = true;
+      console?.warn?.(`[Gelatin4] packCompactScatter: materialId/archetypeId exceeds uint16 range (0..65535) and will wrap.`);
+    }
     u32[fOff + 6] = (((matId !== undefined ? matId : 0) & 0xffff) << 16) | ((archId !== undefined ? archId : 0) & 0xffff);
     const bend = r.bend;
     const bU16 = bend === undefined ? 32768 : (bend <= 0 ? 0 : bend >= 1 ? SCATTER_UNORM16 : ((bend * SCATTER_UNORM16) | 0));
@@ -438,7 +653,9 @@ export function packCompactScatterFlat({
   bends = null,
   seeds = null,
 } = {}) {
-  const n = count !== undefined ? (count | 0) : (positions ? ((positions.length / 3) | 0) : 0);
+  const rawN = count !== undefined ? (count | 0) : (positions ? ((positions.length / 3) | 0) : 0);
+  const posLen = positions ? positions.length : 0;
+  const n = Math.max(0, rawN);
   const buf = new ArrayBuffer(n * COMPACT_SCATTER_BYTES);
   if (n <= 0) return buf;
 
@@ -469,10 +686,10 @@ export function packCompactScatterFlat({
   if (quats !== null && quats !== undefined) {
     let qOff = 0;
     for (let i = 0; i < n; i++) {
-      f32[fOff]     = positions[pOff];
-      f32[fOff + 1] = positions[pOff + 1];
-      f32[fOff + 2] = positions[pOff + 2];
-      f32[fOff + 3] = hasScalesArr ? scales[i] : constScale;
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
 
       const qx = quats[qOff], qy = quats[qOff + 1], qz = quats[qOff + 2], qw = quats[qOff + 3];
       const lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
@@ -504,10 +721,10 @@ export function packCompactScatterFlat({
     }
   } else if (rotY !== null && rotY !== undefined) {
     for (let i = 0; i < n; i++) {
-      f32[fOff]     = positions[pOff];
-      f32[fOff + 1] = positions[pOff + 1];
-      f32[fOff + 2] = positions[pOff + 2];
-      f32[fOff + 3] = hasScalesArr ? scales[i] : constScale;
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
 
       const hy = rotY[i] * 0.5;
       i16[sOff] = 0;
@@ -531,10 +748,10 @@ export function packCompactScatterFlat({
     }
   } else {
     for (let i = 0; i < n; i++) {
-      f32[fOff]     = positions[pOff];
-      f32[fOff + 1] = positions[pOff + 1];
-      f32[fOff + 2] = positions[pOff + 2];
-      f32[fOff + 3] = hasScalesArr ? scales[i] : constScale;
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
 
       i16[sOff] = 0;
       i16[sOff + 1] = 0;
@@ -571,18 +788,20 @@ export function packSceneV2(sceneObjects) {
     if (!meshMap.has(obj.mesh)) {
       const m = obj.mesh;
       const sliceId = meshSlices.length;
+      const vCnt = m.vertexCount ?? (m.positions ? ((m.positions.length / 3) | 0) : 0);
+      const iCnt = m.indexCount ?? (m.indices ? m.indices.length : vCnt);
       meshMap.set(obj.mesh, sliceId);
       meshSlices.push({
         sliceId,
         firstIndex: totalIndices,
-        indexCount: m.indexCount ?? m.indices.length,
+        indexCount: iCnt,
         baseVertex: totalVerts,
-        vertexCount: m.vertexCount ?? (m.positions.length / 3),
-        bounds: m.bounds ?? computeBounds(m.positions),
+        vertexCount: vCnt,
+        bounds: m.bounds ?? computeBounds(m.positions ?? []),
         mesh: m,
       });
-      totalVerts += m.vertexCount ?? (m.positions.length / 3);
-      totalIndices += m.indexCount ?? m.indices.length;
+      totalVerts += vCnt;
+      totalIndices += iCnt;
     }
   }
 
@@ -591,15 +810,15 @@ export function packSceneV2(sceneObjects) {
   for (const s of meshSlices) {
     const m = s.mesh;
     const pos = m.positions, nrm = m.normals, uv = m.uvs;
-    const attr = m.attributes;
+    const attr = m.attributes ?? m.attrs;
     for (let v = 0; v < s.vertexCount; v++) {
       const dst = (s.baseVertex + v) * VERTEX_STRIDE_FLOATS;
       vertices[dst]     = pos[v * 3];
       vertices[dst + 1] = pos[v * 3 + 1];
       vertices[dst + 2] = pos[v * 3 + 2];
-      vertices[dst + 3] = nrm[v * 3];
-      vertices[dst + 4] = nrm[v * 3 + 1];
-      vertices[dst + 5] = nrm[v * 3 + 2];
+      vertices[dst + 3] = nrm ? nrm[v * 3] : 0;
+      vertices[dst + 4] = nrm ? nrm[v * 3 + 1] : 1;
+      vertices[dst + 5] = nrm ? nrm[v * 3 + 2] : 0;
       vertices[dst + 6] = uv ? uv[v * 2] : 0;
       vertices[dst + 7] = uv ? uv[v * 2 + 1] : 0;
       if (attr) {
@@ -614,7 +833,11 @@ export function packSceneV2(sceneObjects) {
         vertices[dst + 11] = 1;
       }
     }
-    indices.set(m.indices, s.firstIndex);
+    if (m.indices) {
+      indices.set(m.indices, s.firstIndex);
+    } else {
+      for (let k = 0; k < s.indexCount; k++) indices[s.firstIndex + k] = k;
+    }
   }
 
   const instCount = sceneObjects.length;
@@ -624,7 +847,8 @@ export function packSceneV2(sceneObjects) {
   const boundsBuf = new ArrayBuffer(instCount * BOUNDS_SPHERE_BYTES);
   const boundsF32 = new Float32Array(boundsBuf);
 
-  const layerCode = { opaque: 0, cutout: 1, water: 2, glass: 3, wboit: 4 };
+  const layerCode = { opaque: 0, cutout: 1, water: 2, glass: 3, wboit: 4, transparent: 4, blend: 4 };
+  const usedPickIds = new Set();
 
   for (let i = 0; i < instCount; i++) {
     const obj = sceneObjects[i];
@@ -637,13 +861,34 @@ export function packSceneV2(sceneObjects) {
     instF32[fOff + 8] = m[2]; instF32[fOff + 9] = m[6]; instF32[fOff + 10] = m[10]; instF32[fOff + 11] = m[14];
     instU32[fOff + 12] = sliceId;
     instU32[fOff + 13] = obj.materialIndex ?? 0;
-    const lCode = layerCode[obj.layer ?? 'opaque'] ?? 0;
+    const rawLayer = obj.layer ?? 'opaque';
+    let lCode = layerCode[rawLayer];
+    if (lCode === undefined) {
+      warnUnknownKeys({ [rawLayer]: 1 }, Object.keys(layerCode), 'packSceneV2.layer');
+      lCode = 0;
+    }
     const vis = obj.visible === false ? 0 : 1;
     const cast = obj.castShadow === false ? 0 : 2;
-    const sc = obj.transform?.scale ?? [1, 1, 1];
-    const uniformScale = (Math.abs(sc[0] - sc[1]) < 1e-4 && Math.abs(sc[1] - sc[2]) < 1e-4) ? (1 << 16) : 0;
-    instU32[fOff + 14] = vis | cast | (lCode << 8) | uniformScale;
-    instU32[fOff + 15] = obj.pickId ?? stablePickId(obj.id ?? `obj_${i}`);
+    const recv = obj.receiveShadow === false ? 0 : 4;
+    const s0 = Math.hypot(m[0], m[1], m[2]), s1 = Math.hypot(m[4], m[5], m[6]), s2 = Math.hypot(m[8], m[9], m[10]);
+    const maxS = Math.max(s0, s1, s2, 1e-8);
+    const orth = Math.abs(m[0] * m[4] + m[1] * m[5] + m[2] * m[6]) + Math.abs(m[0] * m[8] + m[1] * m[9] + m[2] * m[10]) + Math.abs(m[4] * m[8] + m[5] * m[9] + m[6] * m[10]);
+    const uniformScale = (Math.abs(s0 - s1) <= maxS * 1e-4 && Math.abs(s1 - s2) <= maxS * 1e-4 && orth <= maxS * maxS * 1e-3) ? (1 << 16) : 0;
+    const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
+    const negDet = det < 0 ? (1 << 17) : 0;
+    instU32[fOff + 14] = vis | cast | recv | (lCode << 8) | uniformScale | negDet;
+    let pid = (obj.pickId ?? stablePickId(obj.id ?? `obj_${i}`)) >>> 0;
+    if (pid === 0) pid = 1;
+    if (!obj.sharedPickId && usedPickIds.has(pid)) {
+      let probe = pid;
+      do {
+        probe = (probe & 0x00ffffff) + 1;
+        if (probe > 0x00ffffff) probe = 1;
+      } while (usedPickIds.has(probe));
+      pid = probe;
+    }
+    usedPickIds.add(pid);
+    instU32[fOff + 15] = pid;
 
     const wb = transformBounds(meshSlices[sliceId].bounds, m);
     boundsF32[i * 4 + 0] = wb.center[0];
@@ -694,6 +939,9 @@ export function packSceneV2(sceneObjects) {
 }
 
 export function unpackSceneV2Header(binary) {
+  if (!binary || binary.byteLength < 64) {
+    throw new Error(`Invalid gelatin.scene.v2 binary header: buffer too small (${binary?.byteLength ?? 0} bytes, expected >= 64)`);
+  }
   const h = new Uint32Array(binary, 0, 16);
   if (h[0] !== SCENE_V2_MAGIC || h[1] !== SCENE_V2_VERSION) {
     throw new Error(`Invalid gelatin.scene.v2 binary header (magic=0x${h[0].toString(16)}, ver=${h[1]})`);
@@ -711,6 +959,12 @@ export function unpackSceneV2Header(binary) {
   };
 }
 
+const SCENE_ADD_KNOWN_KEYS = new Set([
+  'pos', 'position', 'rot', 'rotation', 'scale', 'quat', 'quaternion', 'matrix',
+  'layer', 'castShadow', 'receiveShadow', 'visible', 'pickId', 'sharedPickId',
+  'sourceTag', 'name', 'skinIndex', 'morphWeights', 'bounds', 'tags', 'meta', 'userData',
+]);
+
 // Convenience declarative scene builder (exported from @gelatin/engine/core so lightweight apps avoid importing the full barrel)
 export function createScene(environment = {}) {
   const objects = [];
@@ -718,6 +972,7 @@ export function createScene(environment = {}) {
   const scatterLayers = [];
   const lights = [];
   const matIndexById = new Map();
+  const usedPickIds = new Set();
 
   function addMaterial(matDesc) {
     const id = matDesc.id ?? `mat_${materials.length}`;
@@ -729,24 +984,34 @@ export function createScene(environment = {}) {
   }
 
   function add(id, mesh, material, opts = {}) {
+    if (opts && typeof opts === 'object') warnUnknownKeys(opts, SCENE_ADD_KNOWN_KEYS, `scene.add("${id}")`);
     const materialIndex = typeof material === 'number' ? material : addMaterial(material);
+    const rawScale = opts.scale ?? [1, 1, 1];
+    const normScale = typeof rawScale === 'number' ? [rawScale, rawScale, rawScale] : rawScale;
     const transform = {
-      pos: opts.pos ?? [0, 0, 0],
-      rot: opts.rot ?? [0, 0, 0],
-      scale: opts.scale ?? [1, 1, 1],
-      quat: opts.quat ?? null,
+      pos: opts.pos ?? opts.position ?? [0, 0, 0],
+      rot: opts.rot ?? opts.rotation ?? [0, 0, 0],
+      scale: normScale,
+      quat: opts.quat ?? opts.quaternion ?? null,
     };
     const matrix = opts.matrix ?? mat4.fromTRS(transform.pos, transform.rot, transform.scale, transform.quat);
+    for (let k = 0; k < 16; k++) {
+      if (!Number.isFinite(matrix[k])) {
+        throw new Error(`[Gelatin4] scene.add("${id}") produced non-finite transform matrix (element ${k} = ${matrix[k]}). Check pos/rot/scale/quat/matrix.`);
+      }
+    }
     const matObj = materials[materialIndex] ?? {};
+    const cutoff = matObj.alphaCutoff ?? matObj.alphaCutout ?? 0;
+    const isTrans = Boolean(matObj.transparent) || (matObj.opacity != null && matObj.opacity < 0.999);
     const inferredLayer = opts.layer
       ?? (matObj.kind === 'water' ? 'water'
       : (matObj.kind === 'glass' || (matObj.transmission ?? 0) > 0.05) ? 'glass'
-      : (matObj.alphaCutout ?? 0) > 0 ? 'cutout'
-      : matObj.transparent ? 'wboit' : 'opaque');
+      : cutoff > 0 ? 'cutout'
+      : isTrans ? 'wboit' : 'opaque');
 
     const entry = {
       id,
-      pickId: opts.pickId ?? stablePickId(id),
+      pickId: resolveUniquePickId(id, usedPickIds, opts.pickId ?? null),
       mesh,
       material: matObj,
       materialIndex,
@@ -764,20 +1029,21 @@ export function createScene(environment = {}) {
 
   function addScatter(id, mesh, material, compact32Buffer, count, opts = {}) {
     const materialIndex = typeof material === 'number' ? material : addMaterial(material);
+    const matObj = materials[materialIndex];
     const entry = {
       id,
-      pickId: opts.pickId ?? stablePickId(id),
+      pickId: resolveUniquePickId(id, usedPickIds, opts.pickId ?? null),
       mesh,
       materialIndex,
-      material: materials[materialIndex],
+      material: matObj,
       compact32: compact32Buffer,
       records: compact32Buffer,
       buffer: compact32Buffer,
       count,
       boundsRadius: opts.boundsRadius ?? (mesh.bounds?.radius ?? 1.0),
-      maxDistance: opts.maxDistance ?? 220,
+      maxDistance: opts.maxDistance ?? opts.maxDrawDist ?? 0,
       castShadow: opts.castShadow ?? true,
-      alphaCutout: opts.alphaCutout ?? (materials[materialIndex]?.alphaCutout ?? 0),
+      alphaCutout: opts.alphaCutout ?? opts.alphaCutoff ?? (matObj?.alphaCutout ?? matObj?.alphaCutoff ?? 0),
     };
     scatterLayers.push(entry);
     return entry;

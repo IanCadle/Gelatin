@@ -16,7 +16,7 @@ function clamp01(v) {
  */
 export function computeNormals(positions, indices) {
   const vCount = (positions.length / 3) | 0;
-  const normals = new Float32Array(vCount * 3);
+  const accum = new Float64Array(vCount * 3);
 
   for (let i = 0; i < indices.length; i += 3) {
     const i0 = indices[i] * 3;
@@ -27,21 +27,22 @@ export function computeNormals(positions, indices) {
     const e1x = positions[i1] - ax, e1y = positions[i1 + 1] - ay, e1z = positions[i1 + 2] - az;
     const e2x = positions[i2] - ax, e2y = positions[i2 + 1] - ay, e2z = positions[i2 + 2] - az;
 
-    // Raw cross product magnitude = 2 * triangle area (exact area weighting)
+    // Raw cross product magnitude = 2 * triangle area (exact area weighting in f64)
     const nx = e1y * e2z - e1z * e2y;
     const ny = e1z * e2x - e1x * e2z;
     const nz = e1x * e2y - e1y * e2x;
 
-    normals[i0] += nx; normals[i0 + 1] += ny; normals[i0 + 2] += nz;
-    normals[i1] += nx; normals[i1 + 1] += ny; normals[i1 + 2] += nz;
-    normals[i2] += nx; normals[i2 + 1] += ny; normals[i2 + 2] += nz;
+    accum[i0] += nx; accum[i0 + 1] += ny; accum[i0 + 2] += nz;
+    accum[i1] += nx; accum[i1 + 1] += ny; accum[i1 + 2] += nz;
+    accum[i2] += nx; accum[i2 + 1] += ny; accum[i2 + 2] += nz;
   }
 
+  const normals = new Float32Array(vCount * 3);
   for (let v = 0; v < vCount; v++) {
     const o = v * 3;
-    const nx = normals[o], ny = normals[o + 1], nz = normals[o + 2];
+    const nx = accum[o], ny = accum[o + 1], nz = accum[o + 2];
     const len = Math.hypot(nx, ny, nz);
-    if (len > 1e-10) {
+    if (len > 0) {
       const inv = 1 / len;
       normals[o] = nx * inv;
       normals[o + 1] = ny * inv;
@@ -133,7 +134,7 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
     const fny = e1z * e2x - e1x * e2z;
     const fnz = e1x * e2y - e1y * e2x;
     const fLen = Math.hypot(fnx, fny, fnz);
-    if (fLen < 1e-14) continue;
+    if (!(fLen > 0)) continue;
 
     wNormX[w0] += fnx; wNormY[w0] += fny; wNormZ[w0] += fnz;
     wNormX[w1] += fnx; wNormY[w1] += fny; wNormZ[w1] += fnz;
@@ -188,7 +189,7 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
   // Normalize welded vertex normals (fall back to vertex normal if isolated)
   for (let w = 0; w < wCount; w++) {
     const len = Math.hypot(wNormX[w], wNormY[w], wNormZ[w]);
-    if (len > 1e-10) {
+    if (len > 0) {
       const inv = 1 / len;
       wNormX[w] *= inv;
       wNormY[w] *= inv;
@@ -368,10 +369,26 @@ export function buildMeshData({
   attributes = null,
   indices = null,
   computeDerivatives = true,
+  allowEmpty = false,
   sourceTag = undefined,
 }) {
+  if (!positions || typeof positions.length !== 'number') {
+    throw new TypeError('buildMeshData: positions must be a Float32Array or number[]');
+  }
   const pos = positions instanceof Float32Array ? positions : new Float32Array(positions);
+  if (pos.length % 3 !== 0) {
+    throw new RangeError(`buildMeshData: positions length (${pos.length}) must be a multiple of 3`);
+  }
   const vertexCount = (pos.length / 3) | 0;
+  if (!allowEmpty && vertexCount === 0) {
+    throw new RangeError('buildMeshData: mesh has 0 vertices');
+  }
+  for (let i = 0; i < pos.length; i++) {
+    if (!Number.isFinite(pos[i])) {
+      throw new RangeError(`buildMeshData: non-finite vertex position (${pos[i]}) at index ${i}`);
+    }
+  }
+
   let idx;
   if (indices) {
     idx = indices instanceof Uint32Array ? indices : new Uint32Array(indices);
@@ -384,14 +401,17 @@ export function buildMeshData({
     ? (normals instanceof Float32Array ? normals : new Float32Array(normals))
     : computeNormals(pos, idx);
 
-  // Ensure unit normals
+  // Ensure finite unit normals
   for (let v = 0; v < vertexCount; v++) {
     const o = v * 3;
+    if (!Number.isFinite(nrm[o]) || !Number.isFinite(nrm[o + 1]) || !Number.isFinite(nrm[o + 2])) {
+      throw new RangeError(`buildMeshData: non-finite normal at vertex ${v}`);
+    }
     const l = Math.hypot(nrm[o], nrm[o + 1], nrm[o + 2]);
-    if (l > 1e-8 && Math.abs(l - 1) > 1e-4) {
+    if (l > 0 && Math.abs(l - 1) > 1e-4) {
       const inv = 1 / l;
       nrm[o] *= inv; nrm[o + 1] *= inv; nrm[o + 2] *= inv;
-    } else if (l <= 1e-8) {
+    } else if (!(l > 0)) {
       nrm[o] = 0; nrm[o + 1] = 1; nrm[o + 2] = 0;
     }
   }
@@ -400,6 +420,11 @@ export function buildMeshData({
   const uv = uvs
     ? (uvs instanceof Float32Array ? uvs : new Float32Array(uvs))
     : computeTriplanarUVs(pos, nrm, bounds);
+  for (let i = 0; i < uv.length; i++) {
+    if (!Number.isFinite(uv[i])) {
+      throw new RangeError(`buildMeshData: non-finite UV (${uv[i]}) at index ${i}`);
+    }
+  }
 
   let attr;
   const exAttr = attributes
@@ -449,6 +474,7 @@ export function mergeMeshes(meshes) {
       attributes: new Float32Array(0),
       indices: new Uint32Array(0),
       computeDerivatives: false,
+      allowEmpty: true,
     });
   }
   if (valid.length === 1) {
@@ -580,7 +606,7 @@ export function transformMesh(mesh, matrix) {
     const ty = c01 * nx + c11 * ny + c21 * nz;
     const tz = c02 * nx + c12 * ny + c22 * nz;
     const len = Math.hypot(tx, ty, tz);
-    if (len > 1e-10) {
+    if (len > 0) {
       const inv = 1 / len;
       nrm[o] = tx * inv;
       nrm[o + 1] = ty * inv;

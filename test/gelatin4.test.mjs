@@ -17,12 +17,12 @@ import {
   createSkeleton, createAnimationClip, createAnimationMixer,
   solveTwoBoneIK, skinMeshCPU, createArticulatedRigFixture,
 } from '../src/anim/index.mjs';
-import { createParticleSystem, createWebXRBridge, createSpatialAudio } from '../src/fx/index.mjs';
+import { createParticleSystem, createSpatialAudio } from '../src/fx/index.mjs';
 import {
   buildMeshletHierarchy, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh,
 } from '../src/meshlet/index.mjs';
 import {
-  createPhysicsWorld, createCharacterController, createRapierAdapter,
+  createSpatialWorld, createPhysicsWorld, createCharacterController, createRapierAdapter,
 } from '../src/sim/index.mjs';
 import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
@@ -122,7 +122,7 @@ test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with 
   assert.ok(sdf.wgsl.includes('g4_smooth_subtract'));
 });
 
-test('geom + constraints + ir: gear meshing, watertight SDF, 3D pine & 4-layer pin conflict/undo', () => {
+test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/grass composition & 4-layer pin conflict/undo', () => {
   const gearA = geom.involuteGear({ teeth: 36, module: 0.0005, thickness: 0.001, boreRadius: 0.002 });
   const gearB = geom.involuteGear({ teeth: 18, module: 0.0005, thickness: 0.001, boreRadius: 0.001 });
   assert.ok(gearA.gearMeta.pitchRadius > 0 && gearB.gearMeta.pitchRadius > 0);
@@ -145,8 +145,12 @@ test('geom + constraints + ir: gear meshing, watertight SDF, 3D pine & 4-layer p
   const rock = geom.sdfMesh((x, y, z) => Math.hypot(x, y, z) - 0.8, { bounds: [-1.1, -1.1, -1.1, 1.1, 1.1, 1.1], resolution: 14 });
   assert.ok(rock.vertexCount > 40 && rock.attributes.length === rock.vertexCount * 4);
 
-  const pine = geom.tree3D({ seed: 7, height: 6.5, style: 'coastal_pine' });
-  assert.ok(pine.trunkMesh.vertexCount > 100 && pine.canopyMesh.vertexCount > 200);
+  // tree3D & grassClump were removed from core geom (composed from tubeSpline + mergeMeshes + raw per Cookbook #12)
+  assert.equal('tree3D' in geom, false);
+  assert.equal('grassClump' in geom, false);
+  const branch = geom.tubeSpline([[0, 0, 0], [0, 1.5, 0], [0.4, 3.0, 0.2]], 0.14, { radialSegs: 8, radiusFn: (t) => 0.14 * (1 - 0.65 * t) });
+  const merged = geom.mergeMeshes([branch]);
+  assert.ok(merged.vertexCount > 24 && merged.indexCount > 60);
 });
 
 test('agent + software rasterizer + MCP + port-from-three', async () => {
@@ -241,7 +245,7 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
   assert.ok(loaded.animations.length === 1);
 });
 
-test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, WebXR, spatial audio & fast scatter', () => {
+test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, spatial audio & fast scatter', () => {
   const titleMesh = geom.text3D('GELATIN 4', { size: 1.0, depth: 0.2, bevel: 0.02, align: 'center' });
   assert.ok(titleMesh.vertexCount > 100 && titleMesh.indexCount > 150);
   assert.equal(titleMesh.attributes.length, titleMesh.vertexCount * 4);
@@ -255,13 +259,12 @@ test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, W
   });
   assert.equal(flat.byteLength, 64 * COMPACT_SCATTER_BYTES);
 
-  const xr = createWebXRBridge(null);
-  assert.equal(typeof xr.isSupported, 'function');
   const audio = createSpatialAudio();
   audio.setListener([0, 1.7, 4], [0, 0, -1], [0, 1, 0]);
   audio.createEmitter('bell', { pos: [2, 1, 0] });
   audio.dispose();
   const fx = createParticleSystem(null, { preset: 'sparks', count: 512 });
+  assert.equal(fx.supported, false);
   fx.burst(1.0);
   fx.dispose();
 });
@@ -336,12 +339,18 @@ test('meshlet: 4-LOD cluster hierarchy, strictly monotonic errors, valid bounds 
   assert.equal(cutAway.culledFrustum, cutAway.totalClusters);
 });
 
-test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, triggers & bit-exact snapshot replay', () => {
+test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, triggers, replay) & Rapier createPhysicsWorld', () => {
   assert.equal(typeof createRapierAdapter, 'function');
   assert.throws(() => createRapierAdapter(null));
+  // Calling createPhysicsWorld() without Rapier must throw an actionable error directing to @dimforge/rapier3d-compat
+  assert.throws(
+    () => createPhysicsWorld(),
+    /@dimforge\/rapier3d-compat/,
+    'Expected createPhysicsWorld() without Rapier to direct callers to @dimforge/rapier3d-compat',
+  );
 
-  // 1. Dynamic sphere falling & settling on heightfield + 2. BVH trimesh raycast
-  const world = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  // 1. Heightfield 2D-DDA & BVH trimesh raycast in zero-dep createSpatialWorld()
+  const world = createSpatialWorld({ fixedDt: 1 / 60 });
   const side = 17;
   const heights = new Float32Array(side * side);
   for (let z = 0; z < side; z++) {
@@ -352,16 +361,14 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
     }
   }
   world.addBody({ id: 'terrain', type: 'static', shape: 'heightfield', heights, cols: side, rows: side, sizeX: 20, sizeZ: 20 });
-  world.addBody({ id: 'ball', type: 'dynamic', shape: 'sphere', radius: 0.5, pos: [0, 3.0, 0], mass: 1.0, restitution: 0.15, friction: 0.6 });
 
   const blockMesh = geom.bevelBox(2, 2, 2, 0.04);
   world.addBody({ id: 'tri_block', type: 'static', shape: 'trimesh', mesh: blockMesh, pos: [8, 1, 0] });
 
-  for (let i = 0; i < 240; i++) world.step(1 / 60);
-  const ballState = world.getBodyState('ball');
-  assert.ok(Math.abs(ballState.pos[1] - 0.5) < 0.06, `Expected ball settled at y≈0.5, got ${ballState.pos[1]}`);
-  assert.ok(Math.hypot(...ballState.linVel) < 0.1, `Expected ball settled, speed=${Math.hypot(...ballState.linVel)}`);
-  assert.equal(world.isSleeping('ball'), true);
+  const hfHit = world.raycast([0, 5, 0], [0, -1, 0], 20);
+  assert.equal(hfHit.hit, true);
+  assert.equal(hfHit.bodyId, 'terrain');
+  assert.ok(Math.abs(hfHit.distance - 5.0) < 0.05, `Expected heightfield hit at d≈5.0, got ${hfHit.distance}`);
 
   const hit = world.raycast([8, 6, 0], [0, -1, 0], 20);
   assert.equal(hit.hit, true);
@@ -371,8 +378,8 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
   assert.equal(world.raycast([8, 6, 0], [0, 1, 0], 20).hit, false);
   world.dispose();
 
-  // 3. Swept capsule stair step-up & wall slide
-  const navWorld = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  // 2. Swept capsule stair step-up & wall slide
+  const navWorld = createSpatialWorld({ fixedDt: 1 / 60 });
   navWorld.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [12, 0.5, 12], pos: [0, -0.5, 0] });
   navWorld.addBody({ id: 'stair', type: 'static', shape: 'box', halfExtents: [2, 0.13, 2], pos: [0, 0.13, -3.0] });
   navWorld.addBody({ id: 'wall', type: 'static', shape: 'box', halfExtents: [0.25, 2.0, 6.0], pos: [1.2, 2.0, -3.0] });
@@ -396,8 +403,8 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
   assert.ok(player.position[2] < slideStartZ - 1.0, 'Expected smooth wall slide along -Z');
   navWorld.dispose();
 
-  // 4. Trigger enter / stay / exit
-  const trigWorld = createPhysicsWorld({ gravity: [0, 0, 0], fixedDt: 1 / 60 });
+  // 3. Trigger enter / stay / exit
+  const trigWorld = createSpatialWorld({ fixedDt: 1 / 60 });
   trigWorld.addTrigger({ id: 'zone', shape: 'sphere', pos: [0, 0, 0], radius: 1.0 });
   trigWorld.addBody({ id: 'probe', type: 'kinematic', shape: 'sphere', radius: 0.3, pos: [-2.0, 0, 0], linVel: [6.0, 0, 0] });
   const events = [];
@@ -408,11 +415,10 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
   assert.equal(events[events.length - 1], 'exit');
   trigWorld.dispose();
 
-  // 5. Bit-identical snapshot() / restore() replay
-  const repWorld = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  // 4. Bit-identical snapshot() / restore() replay in createSpatialWorld()
+  const repWorld = createSpatialWorld({ fixedDt: 1 / 60 });
   repWorld.addBody({ id: 'ground', type: 'static', shape: 'box', halfExtents: [15, 0.5, 15], pos: [0, -0.5, 0] });
-  repWorld.addBody({ id: 'box', type: 'dynamic', shape: 'box', halfExtents: [0.4, 0.4, 0.4], pos: [0, 2.5, 0], rot: [0.3, 0.5, 0.2], mass: 2.0 });
-  repWorld.addBody({ id: 'sph', type: 'dynamic', shape: 'sphere', radius: 0.35, pos: [0.2, 4.0, -0.1], linVel: [0.8, 0, -0.4], mass: 1.0 });
+  repWorld.addBody({ id: 'mover', type: 'kinematic', shape: 'box', halfExtents: [0.4, 0.4, 0.4], pos: [-3, 0.5, 0], linVel: [2.0, 0, 0] });
   repWorld.addTrigger({ id: 'goal', shape: 'box', pos: [0, 0.5, 0], halfExtents: [2, 1, 2] });
   const repCtrl = createCharacterController(repWorld, { id: 'runner', pos: [-2, 0.05, 0], radius: 0.35, height: 1.8 });
 
@@ -430,8 +436,7 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
     }
     return {
       tick: repWorld.tick,
-      box: repWorld.getBodyState('box'),
-      sph: repWorld.getBodyState('sph'),
+      mover: repWorld.getBodyState('mover'),
       ctrl: { pos: repCtrl.position, vel: repCtrl.velocity, grounded: repCtrl.grounded },
       trEv,
     };
@@ -441,4 +446,112 @@ test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, trigge
   const run2 = runSegment();
   assert.deepEqual(run2, run1);
   repWorld.dispose();
+
+  // 5. Rapier-backed createPhysicsWorld({ rapier }) contract verification
+  const makeMockRapier = () => {
+    let nextH = 1;
+    const mkBodyDesc = (kind) => ({
+      kind, x: 0, y: 0, z: 0, rot: { x: 0, y: 0, z: 0, w: 1 },
+      setTranslation(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
+      setRotation(q) { this.rot = { ...q }; return this; },
+      setLinearDamping() { return this; },
+      setAngularDamping() { return this; },
+      setCanSleep() { return this; },
+      setCcdEnabled() { return this; },
+      lockRotations() { return this; },
+      setEnabledRotations() { return this; },
+    });
+    const mkColDesc = (shape, data) => ({
+      shape, data,
+      setRestitution() { return this; },
+      setFriction() { return this; },
+      setMass() { return this; },
+      setSensor() { return this; },
+      setCollisionGroups() { return this; },
+    });
+    class MockWorld {
+      constructor(g) { this.gravity = { ...g }; this.timestep = 1 / 60; this._rbs = new Map(); this._cols = new Map(); }
+      createRigidBody(desc) {
+        const h = nextH++;
+        const rb = {
+          handle: h, kind: desc.kind,
+          _p: { x: desc.x, y: desc.y, z: desc.z }, _q: { ...desc.rot },
+          _lv: { x: 0, y: 0, z: 0 }, _av: { x: 0, y: 0, z: 0 }, _sleep: false,
+          translation() { return { ...this._p }; },
+          rotation() { return { ...this._q }; },
+          linvel() { return { ...this._lv }; },
+          angvel() { return { ...this._av }; },
+          setTranslation(p) { this._p = { ...p }; },
+          setRotation(q) { this._q = { ...q }; },
+          setLinvel(v) { this._lv = { ...v }; },
+          setAngvel(v) { this._av = { ...v }; },
+          applyImpulse(v) { this._lv.x += v.x; this._lv.y += v.y; this._lv.z += v.z; },
+          wakeUp() { this._sleep = false; },
+          sleep() { this._sleep = true; },
+          isSleeping() { return this._sleep; },
+        };
+        this._rbs.set(h, rb);
+        return rb;
+      }
+      createCollider(cd, rb) {
+        const h = nextH++;
+        const col = { handle: h, cd, rb };
+        this._cols.set(h, col);
+        return col;
+      }
+      removeRigidBody(rb) { this._rbs.delete(rb.handle); }
+      getRigidBody(h) { return this._rbs.get(h) ?? null; }
+      getCollider(h) { return this._cols.get(h) ?? null; }
+      step() {
+        const dt = this.timestep;
+        for (const rb of this._rbs.values()) {
+          if (rb.kind !== 'dynamic' || rb._sleep) continue;
+          rb._lv.x += this.gravity.x * dt;
+          rb._lv.y += this.gravity.y * dt;
+          rb._lv.z += this.gravity.z * dt;
+          rb._p.x += rb._lv.x * dt;
+          rb._p.y += rb._lv.y * dt;
+          rb._p.z += rb._lv.z * dt;
+          if (rb._p.y < 0.5) { rb._p.y = 0.5; rb._lv.y = 0; }
+        }
+      }
+      castRayAndGetNormal(ray, maxT) {
+        for (const col of this._cols.values()) {
+          if (col.rb.kind === 'fixed' && ray.dir.y < 0 && ray.origin.y >= col.rb._p.y) {
+            const toi = (ray.origin.y - col.rb._p.y) / -ray.dir.y;
+            if (toi <= maxT) return { toi, collider: col, normal: { x: 0, y: 1, z: 0 } };
+          }
+        }
+        return null;
+      }
+      free() { this._rbs.clear(); this._cols.clear(); }
+    }
+    return {
+      World: MockWorld,
+      RigidBodyDesc: { fixed: () => mkBodyDesc('fixed'), dynamic: () => mkBodyDesc('dynamic'), kinematicPositionBased: () => mkBodyDesc('kinematic') },
+      ColliderDesc: { ball: (r) => mkColDesc('ball', r), cuboid: (hx, hy, hz) => mkColDesc('cuboid', [hx, hy, hz]), capsule: (hh, r) => mkColDesc('capsule', [hh, r]), trimesh: (p, i) => mkColDesc('trimesh', [p, i]) },
+      Ray: class Ray { constructor(o, d) { this.origin = o; this.dir = d; } },
+      Ball: class Ball { constructor(r) { this.radius = r; } },
+      Capsule: class Capsule { constructor(hh, r) { this.halfHeight = hh; this.radius = r; } },
+    };
+  };
+
+  const rWorld = createPhysicsWorld({ rapier: makeMockRapier(), gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  assert.equal(rWorld.backend, 'rapier');
+  rWorld.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [10, 0.5, 10], pos: [0, 0, 0] });
+  rWorld.addBody({ id: 'crate', type: 'dynamic', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 4, 0], mass: 2 });
+  for (let i = 0; i < 90; i++) rWorld.step(1 / 60);
+  const crateSt = rWorld.getBodyState('crate');
+  assert.ok(Math.abs(crateSt.pos[1] - 0.5) < 1e-4, `Expected Rapier crate settled at y=0.5, got ${crateSt.pos[1]}`);
+  const rHit = rWorld.raycast([0, 3, 0], [0, -1, 0], 10);
+  assert.equal(rHit.hit, true);
+  assert.equal(rHit.bodyId, 'floor');
+  // Verify SIM-09 syncToScene forwards to viewer.updateTransform()
+  const syncScene = createScene();
+  syncScene.add('crate', geom.bevelBox(1, 1, 1), { color: '#aa6633' }, { pos: [0, 4, 0] });
+  let viewerUpdates = 0;
+  const synced = rWorld.syncToScene(syncScene, 1, { updateTransform() { viewerUpdates++; } });
+  assert.equal(synced, 1);
+  assert.equal(viewerUpdates, 1);
+  rWorld.dispose();
 });

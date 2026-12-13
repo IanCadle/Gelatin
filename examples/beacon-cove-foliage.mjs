@@ -1,8 +1,8 @@
-// @gelatin/engine/geom/foliage — Sculptural multi-order 3D trees, curved grass clumps,
+﻿// @gelatin/engine/geom/foliage — Sculptural multi-order 3D trees, curved grass clumps,
 // and exact attribute-rich terrain meshes.
 
-import { computeBounds, createPRNG } from '../core/index.mjs';
-import { buildMeshData, computeNormals, mergeMeshes } from './derivatives.mjs';
+import { computeBounds, createPRNG } from '../src/core/index.mjs';
+import { buildMeshData, computeNormals, mergeMeshes } from '../src/geom/derivatives.mjs';
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;

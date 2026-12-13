@@ -4,7 +4,7 @@
  * and calibrated Hardware Cost Router for Rust SIMD128 terrain, solid, and spatial kernels.
  */
 
-import type { Bounds, NumericArray, Vec2, Vec3 } from './core.js';
+import type { Bounds, NumericArray, Vec2Input, Vec3, Vec3Input } from './core.js';
 
 export declare const WASM_ABI_VERSION: 4;
 export declare const VERTEX_STRIDE_FLOATS: 12;
@@ -126,13 +126,17 @@ export interface BuildInvoluteGearWasmOptions {
 
 export interface SdfOpDescriptor {
   type?: 'sphere' | 'box' | 'cylinder' | 'torus' | 'capsule' | number;
+  prim?: 'sphere' | 'box' | 'cylinder' | 'torus' | 'capsule' | number;
   op?: 'union' | 'subtract' | 'difference' | 'intersect' | 'intersection' | 'smooth_union' | 'smoothUnion' | 'smin' | 'smooth_subtract' | 'smoothSubtract' | 'smooth_intersect' | 'smoothIntersect' | number;
-  pos?: Vec3;
-  center?: Vec3;
-  a?: Vec3;
-  b?: Vec3;
-  size?: Vec3;
-  halfExtents?: Vec3;
+  combine?: 'union' | 'subtract' | 'difference' | 'intersect' | 'intersection' | 'smooth_union' | 'smoothUnion' | 'smin' | 'smooth_subtract' | 'smoothSubtract' | 'smooth_intersect' | 'smoothIntersect' | number;
+  pos?: Vec3Input;
+  center?: Vec3Input;
+  rot?: Vec3Input;
+  a?: Vec3Input;
+  b?: Vec3Input;
+  size?: Vec3Input;
+  halfExtents?: Vec3Input;
+  params?: NumericArray;
   radius?: number;
   r?: number;
   height?: number;
@@ -140,6 +144,7 @@ export interface SdfOpDescriptor {
   minorRadius?: number;
   k?: number;
   smooth?: number;
+  smoothK?: number;
 }
 
 export interface BuildSdfMeshWasmOptions {
@@ -186,15 +191,16 @@ export interface CheckOverlapsResult {
   count: number;
   raw: Float32Array;
   pairs: OverlapPair[];
+  truncated: boolean;
   backend: ComputeBackend;
 }
 
 export interface CapsuleSweepOptions {
   worldSize?: number;
-  from?: Vec2 | Vec3;
-  start?: Vec2 | Vec3;
-  to?: Vec2 | Vec3;
-  end?: Vec2 | Vec3;
+  from?: Vec2Input | Vec3Input;
+  start?: Vec2Input | Vec3Input;
+  to?: Vec2Input | Vec3Input;
+  end?: Vec2Input | Vec3Input;
   x0?: number;
   z0?: number;
   x1?: number;

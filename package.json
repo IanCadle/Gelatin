@@ -13,64 +13,80 @@
   "exports": {
     ".": {
       "types": "./types/index.d.ts",
-      "import": "./src/index.mjs"
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
     },
     "./core": {
       "types": "./types/core.d.ts",
-      "import": "./src/core/index.mjs"
+      "import": "./src/core/index.mjs",
+      "default": "./src/core/index.mjs"
     },
     "./field": {
       "types": "./types/field.d.ts",
-      "import": "./src/field/index.mjs"
+      "import": "./src/field/index.mjs",
+      "default": "./src/field/index.mjs"
     },
     "./geom": {
       "types": "./types/geom.d.ts",
-      "import": "./src/geom/index.mjs"
+      "import": "./src/geom/index.mjs",
+      "default": "./src/geom/index.mjs"
     },
     "./constraints": {
       "types": "./types/constraints.d.ts",
-      "import": "./src/constraints/index.mjs"
+      "import": "./src/constraints/index.mjs",
+      "default": "./src/constraints/index.mjs"
     },
     "./ir": {
       "types": "./types/ir.d.ts",
-      "import": "./src/ir/index.mjs"
+      "import": "./src/ir/index.mjs",
+      "default": "./src/ir/index.mjs"
     },
     "./gpu": {
       "types": "./types/gpu.d.ts",
-      "import": "./src/gpu/index.mjs"
+      "import": "./src/gpu/index.mjs",
+      "default": "./src/gpu/index.mjs"
     },
     "./viewer": {
       "types": "./types/viewer.d.ts",
-      "import": "./src/viewer/index.mjs"
+      "import": "./src/viewer/index.mjs",
+      "default": "./src/viewer/index.mjs"
     },
     "./wasm": {
       "types": "./types/wasm.d.ts",
-      "import": "./src/wasm/index.mjs"
+      "import": "./src/wasm/index.mjs",
+      "default": "./src/wasm/index.mjs"
     },
     "./gltf": {
       "types": "./types/gltf.d.ts",
-      "import": "./src/gltf/index.mjs"
+      "import": "./src/gltf/index.mjs",
+      "default": "./src/gltf/index.mjs"
     },
     "./anim": {
       "types": "./types/anim.d.ts",
-      "import": "./src/anim/index.mjs"
+      "import": "./src/anim/index.mjs",
+      "default": "./src/anim/index.mjs"
     },
     "./fx": {
       "types": "./types/fx.d.ts",
-      "import": "./src/fx/index.mjs"
+      "import": "./src/fx/index.mjs",
+      "default": "./src/fx/index.mjs"
     },
     "./meshlet": {
       "types": "./types/meshlet.d.ts",
-      "import": "./src/meshlet/index.mjs"
+      "import": "./src/meshlet/index.mjs",
+      "default": "./src/meshlet/index.mjs"
     },
     "./sim": {
       "types": "./types/sim.d.ts",
-      "import": "./src/sim/index.mjs"
+      "import": "./src/sim/index.mjs",
+      "default": "./src/sim/index.mjs"
     },
     "./agent": {
       "types": "./types/agent.d.ts",
-      "import": "./src/agent/index.mjs"
-    }
+      "import": "./src/agent/index.mjs",
+      "default": "./src/agent/index.mjs"
+    },
+    "./package.json": "./package.json"
   },
   "types": "./types/index.d.ts",
   "files": [
@@ -85,6 +101,7 @@
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
+    "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\"",
     "bench": "node bench/vs-three.mjs",

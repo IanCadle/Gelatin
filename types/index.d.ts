@@ -46,6 +46,10 @@ export type {
   ExprInput,
   FieldType,
   FieldBuilderContext,
+  FieldBuilderFn,
+  FieldPosBuilderFn,
+  FieldUniformDesc,
+  HoistCandidate,
   MaterialChannelsInput,
   DefineMaterialOptions,
   MaterialDesc,
@@ -67,8 +71,6 @@ export {
   tubeSpline,
   involuteGear,
   sdfMesh,
-  tree3D,
-  grassClump,
   terrainMesh,
   text3D,
   computeNormals,
@@ -80,9 +82,6 @@ export type {
   InvoluteGearOptions,
   InvoluteGearMeshData,
   SdfMeshOptions,
-  Tree3DOptions,
-  Tree3DResult,
-  GrassClumpOptions,
   TerrainMeshOptions,
   Text3DOptions,
 } from './geom.js';
@@ -156,6 +155,13 @@ export type {
   CameraState,
   CameraPose,
   PickHit,
+  AdvanceOptions,
+  AdvanceResult,
+  ProjectOptions,
+  ProjectResult,
+  InspectOptions,
+  InspectResult,
+  NormalizedEnvironment,
   SoftwareRenderResult,
   CoverageReport,
 } from './viewer.js';
@@ -185,28 +191,36 @@ export {
 export type {
   AOVModeName,
   EnvironmentPresetName,
+  EnvironmentPreset,
   EnvironmentConfig,
+  GpuLoadError,
   LightDesc,
   PbrMaterialDesc,
   OceanState,
   RenderSceneInput,
 } from './gpu.js';
 
-import type { MeshData, NumericArray, Quat, RenderLayer, SourceTag, TransformTRS, Vec3 } from './core.js';
+import type { MeshData, NumericArray, Quat, QuatInput, RenderLayer, SourceTag, Vec3, Vec3Input } from './core.js';
 import type { MaterialDesc } from './field.js';
 import type { EnvironmentConfig, EnvironmentPresetName, LightDesc, PbrMaterialDesc, RenderSceneInput } from './gpu.js';
 
 export interface SceneAddOptions {
-  pos?: Vec3;
-  rot?: Vec3;
-  scale?: Vec3;
-  quat?: Quat | null;
+  name?: string;
+  pos?: Vec3Input;
+  position?: Vec3Input;
+  rot?: Vec3Input;
+  rotation?: Vec3Input;
+  scale?: Vec3Input | number;
+  quat?: QuatInput | null;
+  quaternion?: QuatInput | null;
   matrix?: NumericArray;
   layer?: RenderLayer;
   pickId?: number;
   castShadow?: boolean;
   receiveShadow?: boolean;
   visible?: boolean;
+  skinIndex?: number | null;
+  morphWeights?: NumericArray;
   sourceTag?: SourceTag;
 }
 

@@ -83,9 +83,11 @@ const REQUIRED_EXPORTS = {
 let customBaseUrl = null;
 const loadedKernels = { terrain: null, solid: null, spatial: null };
 const pendingLoads = { terrain: null, solid: null, spatial: null };
+let lastStagedTerrainRef = null;
+let lastStagedTerrainSide = 0;
 
 export function setWasmBaseUrl(baseUrl) {
-  customBaseUrl = baseUrl ? String(baseUrl).replace(/\/+$/, '') : null;
+  customBaseUrl = baseUrl ? String(baseUrl).replace(/[\\/]+$/, '') : null;
 }
 
 export function isWasmLoaded() {
@@ -104,6 +106,7 @@ function resolveKernelUrl(name, source) {
   if (source instanceof URL) return source;
   if (typeof source === 'string') {
     if (/^(https?:|file:|data:|blob:|\/)/i.test(source)) return source;
+    if (/^[A-Za-z]:[\\/]|^\\\\/.test(source)) return source;
     return new URL(source, import.meta.url);
   }
   if (customBaseUrl) return `${customBaseUrl}/${name}.wasm`;
@@ -120,9 +123,13 @@ async function instantiateKernel(name, source) {
     instance = res.instance ?? res;
   } else {
     const loc = resolveKernelUrl(name, source);
+    const isRemoteOrData =
+      (loc instanceof URL && /^(https?:|data:|blob:)$/i.test(loc.protocol)) ||
+      (typeof loc === 'string' && /^(https?:|data:|blob:)/i.test(loc));
     const isFileUrl =
-      (loc instanceof URL && loc.protocol === 'file:') ||
-      (typeof loc === 'string' && !/^https?:/i.test(loc) && isNodeRuntime());
+      !isRemoteOrData &&
+      ((loc instanceof URL && loc.protocol === 'file:') ||
+        (typeof loc === 'string' && isNodeRuntime()));
 
     if (isNodeRuntime() && isFileUrl) {
       // Dynamic specifier avoids static browser-bundler resolution of node:* builtins.
@@ -130,14 +137,25 @@ async function instantiateKernel(name, source) {
       const urlSpec = 'node:url';
       const { readFile } = await import(/* @vite-ignore */ fsSpec);
       const { fileURLToPath } = await import(/* @vite-ignore */ urlSpec);
-      const filePath = loc instanceof URL ? fileURLToPath(loc) : loc;
+      let filePath;
+      if (loc instanceof URL) {
+        filePath = fileURLToPath(loc);
+      } else if (/^file:/i.test(loc)) {
+        filePath = fileURLToPath(new URL(loc));
+      } else {
+        filePath = loc;
+      }
       const bytes = await readFile(filePath);
       const res = await WebAssembly.instantiate(bytes, {});
       instance = res.instance;
     } else if (typeof fetch === 'function') {
       const response = await fetch(loc);
       if (!response.ok) {
-        throw new Error(`Failed to fetch Gelatin WASM kernel "${name}" (${response.status})`);
+        throw new Error(
+          `Failed to fetch Gelatin WASM kernel "${name}" (${response.status}) from "${loc}". ` +
+          `Under Vite dev server, add optimizeDeps: { exclude: ['@gelatin/engine'] } to vite.config; ` +
+          `or host dist/kernels/*.wasm and call setWasmBaseUrl('/path/to/kernels') before loading.`,
+        );
       }
       if (typeof WebAssembly.instantiateStreaming === 'function') {
         try {
@@ -349,12 +367,14 @@ function sampleGridBilinearJs(grid, side, worldSize, x, z) {
   return h0 + (h1 - h0) * fz;
 }
 
-function quantizeFieldJs(height, minH, maxH) {
-  const out = new Uint16Array(height.length);
-  const invSpan = 1 / Math.max(1e-8, maxH - minH);
-  for (let i = 0; i < height.length; i++) {
-    const t = Math.max(0, Math.min(1, (height[i] - minH) * invSpan));
-    out[i] = Math.min(65535, Math.floor(t * 65535 + 0.5));
+function quantizeFieldJs(height, minH, maxH, count = height.length) {
+  const n = Math.min(count, height.length);
+  const out = new Uint16Array(n);
+  const invSpan = Math.fround(1 / Math.fround(maxH - minH));
+  const minHf = Math.fround(minH);
+  for (let i = 0; i < n; i++) {
+    const t = Math.max(0, Math.min(1, Math.fround(Math.fround(Math.fround(height[i]) - minHf) * invSpan)));
+    out[i] = Math.min(65535, Math.floor(Math.fround(Math.fround(t * 65535) + 0.5)));
   }
   return out;
 }
@@ -376,10 +396,11 @@ function minMaxHeight(arr) {
 // 1. Terrain Erosion, Curvature, Quantization, Sampling
 // ============================================================================
 
-function erodeHeightfieldJs(input, side, cellSize, steps, rain, talus) {
+function erodeHeightfieldJs(input, side, cellSizeIn, steps, rainIn, talusIn) {
+  const f = Math.fround;
   const n = side * side;
   const height = new Float32Array(n);
-  height.set(input.subarray ? input.subarray(0, n) : input);
+  height.set(input.subarray ? input.subarray(0, n) : input.slice(0, n));
   const moisture = new Float32Array(n);
   const curvature = new Float32Array(n);
 
@@ -389,16 +410,32 @@ function erodeHeightfieldJs(input, side, cellSize, steps, rain, talus) {
   let nextSed = new Float32Array(n);
   const delta = new Float32Array(n);
 
-  const diag = cellSize * Math.SQRT2;
-  const invCell = 1 / cellSize;
-  const invDiag = 1 / diag;
-  const rainStep = rain * cellSize;
-  const talusCard = talus * cellSize;
-  const talusDiag = talus * diag;
+  const cellSize = f(cellSizeIn);
+  const rain = f(rainIn);
+  const talus = f(talusIn);
+  const SQRT2_F = f(Math.SQRT2);
+  const diag = f(cellSize * SQRT2_F);
+  const invCell = f(1 / cellSize);
+  const invDiag = f(1 / diag);
+  const rainStep = f(rain * cellSize);
+  const talusCard = f(talus * cellSize);
+  const talusDiag = f(talus * diag);
+  const C08 = f(0.8);
+  const C036 = f(0.36);
+  const C15 = f(1.5);
+  const C065 = f(0.65);
+  const C038 = f(0.38);
+  const C068 = f(0.68);
+  const C05 = f(0.5);
+  const C085 = f(0.85);
+  const C012 = f(0.12);
+  const C045 = f(0.45);
+  const C_EPS = f(1e-9);
+  const INV12 = f(1 / 12);
 
   for (let step = 0; step < steps; step++) {
     if (rainStep > 0) {
-      for (let i = 0; i < n; i++) water[i] += rainStep;
+      for (let i = 0; i < n; i++) water[i] = f(water[i] + rainStep);
     }
     nextWater.fill(0);
     nextSed.fill(0);
@@ -421,13 +458,13 @@ function erodeHeightfieldJs(input, side, cellSize, steps, rain, talus) {
         const hasRight = c + 1 < side;
 
         const visit = (j, invD, talusD) => {
-          const drop = hi - height[j];
-          const g = (drop + wi - water[j]) * invD;
+          const drop = f(hi - height[j]);
+          const g = f(f(f(drop + wi) - water[j]) * invD);
           if (g > grade) {
             grade = g;
             target = j;
           }
-          const loose = drop - talusD;
+          const loose = f(drop - talusD);
           if (loose > excess) {
             excess = loose;
             apron = j;
@@ -443,48 +480,49 @@ function erodeHeightfieldJs(input, side, cellSize, steps, rain, talus) {
         if (hasRight && hasUp) visit(i - side + 1, invDiag, talusDiag);
         if (hasLeft && hasUp) visit(i - side - 1, invDiag, talusDiag);
 
-        if (wi > 1e-9) {
-          const flow = Math.max(0, Math.min(wi * 0.8, grade * cellSize * 0.36));
-          const capacity = flow * Math.min(grade, 1.5) * 0.65;
+        if (wi > C_EPS) {
+          const flow = Math.max(0, Math.min(f(wi * C08), f(f(grade * cellSize) * C036)));
+          const capacity = f(f(flow * Math.min(grade, C15)) * C065);
           const si = sediment[i];
-          const rate = capacity > si ? 0.38 : 0.68;
-          const maxErode = Math.max(0, grade * cellSize * 0.5);
-          const exchange = Math.min((capacity - si) * rate, maxErode);
-          const transported = Math.max(0, si + exchange);
-          const out = transported * Math.max(0, Math.min(1, flow / wi));
-          delta[i] -= exchange;
-          nextWater[target] += flow * 0.85;
-          nextWater[i] += (wi - flow) * 0.85;
-          nextSed[target] += out;
-          nextSed[i] += transported - out;
+          const rate = capacity > si ? C038 : C068;
+          const maxErode = Math.max(0, f(f(grade * cellSize) * C05));
+          const exchange = Math.min(f(f(capacity - si) * rate), maxErode);
+          const transported = Math.max(0, f(si + exchange));
+          const frac = Math.max(0, Math.min(1, f(flow / wi)));
+          const out = f(transported * frac);
+          delta[i] = f(delta[i] - exchange);
+          nextWater[target] = f(nextWater[target] + f(flow * C085));
+          nextWater[i] = f(nextWater[i] + f(f(wi - flow) * C085));
+          nextSed[target] = f(nextSed[target] + out);
+          nextSed[i] = f(nextSed[i] + f(transported - out));
         }
 
         if (excess > 0) {
-          const slide = Math.min(0.12 * excess, 0.45 * Math.max(0, hi - height[apron]));
-          delta[i] -= slide;
-          delta[apron] += slide;
+          const slide = Math.min(f(C012 * excess), f(C045 * Math.max(0, f(hi - height[apron]))));
+          delta[i] = f(delta[i] - slide);
+          delta[apron] = f(delta[apron] + slide);
         }
       }
     }
 
-    for (let i = 0; i < n; i++) height[i] += delta[i];
+    for (let i = 0; i < n; i++) height[i] = f(height[i] + delta[i]);
     [water, nextWater] = [nextWater, water];
     [sediment, nextSed] = [nextSed, sediment];
   }
 
   let maxW = 0;
   for (let i = 0; i < n; i++) {
-    height[i] += sediment[i];
+    height[i] = f(height[i] + sediment[i]);
     if (water[i] > maxW) maxW = water[i];
   }
-  if (maxW > 1e-9) {
-    const invW = 1 / maxW;
+  if (maxW > C_EPS) {
+    const invW = f(1 / maxW);
     for (let i = 0; i < n; i++) {
-      moisture[i] = Math.max(0, Math.min(1, water[i] * invW));
+      moisture[i] = Math.max(0, Math.min(1, f(water[i] * invW)));
     }
   }
 
-  const curvScale = 2 * invCell;
+  const curvScale = f(2 * invCell);
   for (let r = 0; r < side; r++) {
     const r0 = r > 0 ? r - 1 : 0;
     const r1 = r + 1 < side ? r + 1 : r;
@@ -495,11 +533,10 @@ function erodeHeightfieldJs(input, side, cellSize, steps, rain, talus) {
       const c0 = c > 0 ? c - 1 : 0;
       const c1 = c + 1 < side ? c + 1 : c;
       const hc = height[row + c];
-      const card = height[row + c0] + height[row + c1] + height[row0 + c] + height[row1 + c];
-      const dsum =
-        height[row0 + c0] + height[row0 + c1] + height[row1 + c0] + height[row1 + c1];
-      const avg = (card * 2 + dsum) / 12;
-      curvature[row + c] = Math.max(-1, Math.min(1, (hc - avg) * curvScale));
+      const card = f(f(f(height[row + c0] + height[row + c1]) + height[row0 + c]) + height[row1 + c]);
+      const dsum = f(f(f(height[row0 + c0] + height[row0 + c1]) + height[row1 + c0]) + height[row1 + c1]);
+      const avg = f(f(f(card * 2) + dsum) * INV12);
+      curvature[row + c] = Math.max(-1, Math.min(1, f(f(hc - avg) * curvScale)));
     }
   }
 
@@ -526,7 +563,7 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
   }
 
   if (!heightfield || !Number.isInteger(side) || side < 3 || side > 513) {
-    throw new RangeError(`Invalid terrain grid side: ${side}`);
+    throw new RangeError(`Invalid terrain grid side: ${side} (expected integer in 3..513)`);
   }
   const n = side * side;
   if (heightfield.length < n) {
@@ -537,6 +574,23 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
   const steps = opts.steps ?? 24;
   const rain = opts.rain ?? 0.075;
   const talus = opts.talus ?? 0.85;
+  if (!Number.isFinite(cellSize) || cellSize <= 0) {
+    throw new RangeError(`Invalid erosion cellSize: ${cellSize} (must be finite and > 0)`);
+  }
+  if (!Number.isInteger(steps) || steps < 0 || steps > 256) {
+    throw new RangeError(`Invalid erosion steps: ${steps} (must be integer in 0..256)`);
+  }
+  if (!Number.isFinite(rain) || rain < 0) {
+    throw new RangeError(`Invalid erosion rain: ${rain} (must be finite and >= 0)`);
+  }
+  if (!Number.isFinite(talus) || talus < 0) {
+    throw new RangeError(`Invalid erosion talus: ${talus} (must be finite and >= 0)`);
+  }
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(heightfield[i])) {
+      throw new RangeError(`Heightfield contains non-finite value at index ${i} (${heightfield[i]})`);
+    }
+  }
   const worldSize = opts.worldSize ?? (side - 1) * cellSize;
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.terrain);
 
@@ -556,6 +610,8 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
     const height = planes.slice(0, n);
     const moisture = planes.slice(n, 2 * n);
     const curvature = planes.slice(2 * n, 3 * n);
+    lastStagedTerrainRef = height;
+    lastStagedTerrainSide = side;
 
     const [autoMin, autoMax] = minMaxHeight(height);
     const minH = opts.minH ?? autoMin;
@@ -564,7 +620,7 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
     const qPtr = api.quantize_u16(side, minH, maxH);
     const quantized = qPtr
       ? new Uint16Array(api.memory.buffer, qPtr, n).slice()
-      : quantizeFieldJs(height, minH, maxH);
+      : quantizeFieldJs(height, minH, maxH, n);
 
     return {
       height,
@@ -590,7 +646,7 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
   const [autoMin, autoMax] = minMaxHeight(height);
   const minH = opts.minH ?? autoMin;
   const maxH = opts.maxH !== undefined && opts.maxH > minH ? opts.maxH : Math.max(autoMax, minH + 1e-4);
-  const quantized = quantizeFieldJs(height, minH, maxH);
+  const quantized = quantizeFieldJs(height, minH, maxH, n);
 
   return {
     height,
@@ -606,7 +662,16 @@ export function erodeHeightfieldWasm(heightfieldOrOpts, sideArg, optsArg = {}) {
 }
 
 export function quantizeHeightfieldWasm(heightfield, side, minH, maxH, opts = {}) {
+  if (!heightfield || !Number.isInteger(side) || side < 3 || side > 513) {
+    throw new RangeError(`Invalid terrain grid side: ${side} (expected integer in 3..513)`);
+  }
   const n = side * side;
+  if (heightfield.length < n) {
+    throw new RangeError(`Heightfield length ${heightfield.length} < ${n}`);
+  }
+  if (!Number.isFinite(minH) || !Number.isFinite(maxH) || maxH <= minH) {
+    throw new RangeError(`Invalid quantization range [${minH}, ${maxH}] (requires finite minH < maxH)`);
+  }
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.terrain);
   if (api) {
     const ptr = api.prepare_terrain(side);
@@ -616,16 +681,22 @@ export function quantizeHeightfieldWasm(heightfield, side, minH, maxH, opts = {}
           ? heightfield
           : Float32Array.from(heightfield.slice(0, n)),
       );
+      lastStagedTerrainRef = heightfield;
+      lastStagedTerrainSide = side;
       const qPtr = api.quantize_u16(side, minH, maxH);
       if (qPtr) return new Uint16Array(api.memory.buffer, qPtr, n).slice();
     }
   }
-  return quantizeFieldJs(heightfield, minH, maxH);
+  return quantizeFieldJs(heightfield, minH, maxH, n);
 }
 
 export function sampleHeightWasm(heightfield, side, worldSize, x, z, opts = {}) {
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.terrain);
-  if (api && opts.alreadyStaged) {
+  if (
+    api &&
+    opts.alreadyStaged &&
+    (!heightfield || (heightfield === lastStagedTerrainRef && side === lastStagedTerrainSide))
+  ) {
     return api.sample_height(side, worldSize, x, z);
   }
   return sampleGridBilinearJs(heightfield, side, worldSize, x, z);
@@ -1263,14 +1334,20 @@ function buildInvoluteGearJs({
     }
   }
 
-  // Top & bottom caps + bore
+  // Top & bottom caps + bore (with inner bore chamfer matching Rust solid kernel)
   const hasBore = bore > 1e-5;
+  const boreBev = hasBevel && hasBore
+    ? Math.min(bevR, bore * 0.25, (rF - bore) * 0.2)
+    : 0;
+  const capInR = bore + boreBev;
+
   if (hasBore) {
     const topIn = verts.length / VERTEX_STRIDE_FLOATS;
     for (const ang of capAngles) {
-      const ix = bore * Math.cos(ang);
-      const iz = bore * Math.sin(ang);
-      pushV([ix, yTop, iz], [0, 1, 0], [ix * uvScale + 0.5, iz * uvScale + 0.5], [0, 0.85, 0, thickness]);
+      const ix = capInR * Math.cos(ang);
+      const iz = capInR * Math.sin(ang);
+      const cIn = boreBev > 1e-6 ? 1.0 : 0.0;
+      pushV([ix, yTop, iz], [0, 1, 0], [ix * uvScale + 0.5, iz * uvScale + 0.5], [cIn, 0.85, 0, thickness]);
     }
     const topOut = verts.length / VERTEX_STRIDE_FLOATS;
     for (let i = 0; i < m; i++) {
@@ -1285,9 +1362,10 @@ function buildInvoluteGearJs({
     }
     const botIn = verts.length / VERTEX_STRIDE_FLOATS;
     for (const ang of capAngles) {
-      const ix = bore * Math.cos(ang);
-      const iz = bore * Math.sin(ang);
-      pushV([ix, yBot, iz], [0, -1, 0], [ix * uvScale + 0.5, iz * uvScale + 0.5], [0, 0.85, 0, thickness]);
+      const ix = capInR * Math.cos(ang);
+      const iz = capInR * Math.sin(ang);
+      const cIn = boreBev > 1e-6 ? 1.0 : 0.0;
+      pushV([ix, yBot, iz], [0, -1, 0], [ix * uvScale + 0.5, iz * uvScale + 0.5], [cIn, 0.85, 0, thickness]);
     }
     const botOut = verts.length / VERTEX_STRIDE_FLOATS;
     for (let i = 0; i < m; i++) {
@@ -1306,22 +1384,55 @@ function buildInvoluteGearJs({
       indices.push(botIn + i, botOut + j, botIn + j, botIn + i, botOut + i, botOut + j);
     }
 
+    const yBoreTop = boreBev > 1e-6 ? yTop - boreBev : yTop;
+    const yBoreBot = boreBev > 1e-6 ? yBot + boreBev : yBot;
+
     const boreBot = verts.length / VERTEX_STRIDE_FLOATS;
     for (let i = 0; i <= m; i++) {
       const ang = capAngles[i % m];
       const c = Math.cos(ang);
       const s = Math.sin(ang);
-      pushV([bore * c, yBot, bore * s], [-c, 0, -s], [i / m, 0], [-0.35, 0.45, 0, thickness]);
+      pushV([bore * c, yBoreBot, bore * s], [-c, 0, -s], [i / m, 0], [-0.35, 0.45, 0, thickness]);
     }
     const boreTop = verts.length / VERTEX_STRIDE_FLOATS;
     for (let i = 0; i <= m; i++) {
       const ang = capAngles[i % m];
       const c = Math.cos(ang);
       const s = Math.sin(ang);
-      pushV([bore * c, yTop, bore * s], [-c, 0, -s], [i / m, 1], [-0.35, 0.45, 0, thickness]);
+      pushV([bore * c, yBoreTop, bore * s], [-c, 0, -s], [i / m, 1], [-0.35, 0.45, 0, thickness]);
     }
     for (let i = 0; i < m; i++) {
       indices.push(boreBot + i, boreTop + i + 1, boreTop + i, boreBot + i, boreBot + i + 1, boreTop + i + 1);
+    }
+
+    if (boreBev > 1e-6) {
+      const invS2 = Math.SQRT1_2;
+      for (let side = 0; side < 2; side++) {
+        const isTop = side === 0;
+        const yInner = isTop ? yBoreTop : yBot;
+        const yOuter = isTop ? yTop : yBoreBot;
+        const rInner = isTop ? bore : capInR;
+        const rOuter = isTop ? capInR : bore;
+        const ny = isTop ? invS2 : -invS2;
+
+        const ring0 = verts.length / VERTEX_STRIDE_FLOATS;
+        for (let i = 0; i <= m; i++) {
+          const ang = capAngles[i % m];
+          const c = Math.cos(ang);
+          const s = Math.sin(ang);
+          pushV([rInner * c, yInner, rInner * s], [-c * invS2, ny, -s * invS2], [i / m, 0], [1.0, 0.65, 0, thickness]);
+        }
+        const ring1 = verts.length / VERTEX_STRIDE_FLOATS;
+        for (let i = 0; i <= m; i++) {
+          const ang = capAngles[i % m];
+          const c = Math.cos(ang);
+          const s = Math.sin(ang);
+          pushV([rOuter * c, yOuter, rOuter * s], [-c * invS2, ny, -s * invS2], [i / m, 1], [1.0, 0.65, 0, thickness]);
+        }
+        for (let i = 0; i < m; i++) {
+          indices.push(ring0 + i, ring1 + i + 1, ring1 + i, ring0 + i, ring0 + i + 1, ring1 + i + 1);
+        }
+      }
     }
   } else {
     const tc = pushV([0, yTop, 0], [0, 1, 0], [0.5, 0.5], [0, 1, 0, thickness]);
@@ -1369,6 +1480,26 @@ export function buildInvoluteGearWasm(opts = {}) {
   const boreR = opts.boreRadius ?? opts.boreR ?? 0.12;
   const bevel = opts.bevel ?? 0.008;
   const pressureDeg = opts.pressureDeg ?? 20.0;
+
+  if (!Number.isInteger(teeth) || teeth < 4 || teeth > 256) {
+    throw new RangeError(`Involute gear teeth must be an integer in 4..256, got ${teeth}`);
+  }
+  if (!Number.isFinite(moduleM) || moduleM <= 0) {
+    throw new RangeError(`Involute gear module must be finite and > 0, got ${moduleM}`);
+  }
+  if (!Number.isFinite(thickness) || thickness <= 0) {
+    throw new RangeError(`Involute gear thickness must be finite and > 0, got ${thickness}`);
+  }
+  if (!Number.isFinite(boreR) || boreR < 0) {
+    throw new RangeError(`Involute gear boreRadius must be finite and >= 0, got ${boreR}`);
+  }
+  if (!Number.isFinite(bevel) || bevel < 0) {
+    throw new RangeError(`Involute gear bevel must be finite and >= 0, got ${bevel}`);
+  }
+  if (!Number.isFinite(pressureDeg)) {
+    throw new RangeError(`Involute gear pressureDeg must be finite, got ${pressureDeg}`);
+  }
+
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.solid);
 
   if (api) {
@@ -1405,21 +1536,45 @@ export function packSdfOps(ops) {
     if (ops.length === 0 || ops.length % SDF_OP_STRIDE !== 0) {
       throw new RangeError(`Packed SDF op buffer length must be a multiple of ${SDF_OP_STRIDE}`);
     }
-    return { buffer: ops, opCount: ops.length / SDF_OP_STRIDE };
+    for (let i = 0; i < ops.length; i++) {
+      if (!Number.isFinite(ops[i])) {
+        throw new RangeError(`Packed SDF op buffer contains non-finite value at index ${i} (${ops[i]})`);
+      }
+    }
+    const opCount = ops.length / SDF_OP_STRIDE;
+    return { buffer: ops, opCount, rz: new Float32Array(opCount) };
   }
   if (!Array.isArray(ops) || ops.length === 0) {
     throw new RangeError('SDF ops must be a non-empty array or Float32Array');
   }
   const opCount = ops.length;
   const buf = new Float32Array(opCount * SDF_OP_STRIDE);
+  const rz = new Float32Array(opCount);
 
   for (let i = 0; i < opCount; i++) {
     const o = ops[i];
+    if (!o || typeof o !== 'object') {
+      throw new TypeError(`SDF op[${i}] must be an object`);
+    }
     const base = i * SDF_OP_STRIDE;
+    const rawType = o.type !== undefined ? o.type : o.prim;
+    const rawOp = o.op !== undefined ? o.op : o.combine;
+    if (typeof rawType === 'string' && !(rawType in PRIM_NAME_MAP)) {
+      throw new RangeError(`Unknown SDF type "${rawType}". Use one of: ${Object.keys(PRIM_NAME_MAP).join(', ')}`);
+    }
+    if (typeof rawOp === 'string' && !(rawOp in OP_NAME_MAP)) {
+      throw new RangeError(`Unknown SDF op "${rawOp}". Use one of: ${Object.keys(OP_NAME_MAP).join(', ')}`);
+    }
     const prim =
-      typeof o.type === 'number' ? o.type : (PRIM_NAME_MAP[o.type ?? 'sphere'] ?? SDF_PRIM.SPHERE);
+      typeof rawType === 'number' ? rawType : (PRIM_NAME_MAP[rawType ?? 'sphere'] ?? SDF_PRIM.SPHERE);
     const combine =
-      typeof o.op === 'number' ? o.op : (OP_NAME_MAP[o.op ?? 'union'] ?? SDF_OP.UNION);
+      typeof rawOp === 'number' ? rawOp : (OP_NAME_MAP[rawOp ?? 'union'] ?? SDF_OP.UNION);
+    if (!Number.isInteger(prim) || prim < 0 || prim > 4) {
+      throw new RangeError(`Invalid SDF primitive id ${prim} at op[${i}]`);
+    }
+    if (!Number.isInteger(combine) || combine < 0 || combine > 5) {
+      throw new RangeError(`Invalid SDF combine op id ${combine} at op[${i}]`);
+    }
     const pos = o.pos ?? o.center ?? o.a ?? [0, 0, 0];
 
     buf[base] = prim;
@@ -1429,20 +1584,25 @@ export function packSdfOps(ops) {
     buf[base + 4] = pos[2] ?? 0;
 
     if (prim === SDF_PRIM.SPHERE) {
-      buf[base + 5] = o.radius ?? o.r ?? 0.5;
+      if (o.radius === undefined && o.r === undefined && o.params === undefined && o.size !== undefined) {
+        throw new RangeError(`SDF sphere at op[${i}] expects "radius" (not "size")`);
+      }
+      buf[base + 5] = o.radius ?? o.r ?? o.params?.[0] ?? 0.5;
     } else if (prim === SDF_PRIM.BOX) {
-      const h = o.halfExtents ?? (o.size ? [o.size[0] * 0.5, o.size[1] * 0.5, o.size[2] * 0.5] : [0.5, 0.5, 0.5]);
+      const h = o.halfExtents
+        ?? (o.size ? [o.size[0] * 0.5, o.size[1] * 0.5, o.size[2] * 0.5] : null)
+        ?? (o.params ? [o.params[0], o.params[1], o.params[2]] : [0.5, 0.5, 0.5]);
       buf[base + 5] = h[0];
       buf[base + 6] = h[1];
       buf[base + 7] = h[2];
       buf[base + 8] = o.round ?? o.bevel ?? 0;
     } else if (prim === SDF_PRIM.CYLINDER) {
-      buf[base + 5] = o.radius ?? o.r ?? 0.3;
-      buf[base + 6] = o.halfHeight ?? (o.height != null ? o.height * 0.5 : 0.5);
+      buf[base + 5] = o.radius ?? o.r ?? o.params?.[0] ?? 0.3;
+      buf[base + 6] = o.halfHeight ?? (o.height != null ? o.height * 0.5 : (o.params?.[1] ?? 0.5));
       buf[base + 8] = o.round ?? 0;
     } else if (prim === SDF_PRIM.TORUS) {
-      buf[base + 5] = o.majorRadius ?? o.radius ?? 0.5;
-      buf[base + 6] = o.minorRadius ?? o.tube ?? 0.15;
+      buf[base + 5] = o.majorRadius ?? o.radius ?? o.params?.[0] ?? 0.5;
+      buf[base + 6] = o.minorRadius ?? o.tube ?? o.params?.[1] ?? 0.15;
     } else if (prim === SDF_PRIM.CAPSULE) {
       if (o.a && o.b) {
         buf[base + 2] = o.a[0];
@@ -1453,8 +1613,8 @@ export function packSdfOps(ops) {
         buf[base + 7] = o.b[2];
         buf[base + 8] = o.radius ?? o.r ?? 0.2;
       } else {
-        buf[base + 5] = o.radius ?? o.r ?? 0.2;
-        buf[base + 6] = o.halfHeight ?? (o.height != null ? o.height * 0.5 : 0.4);
+        buf[base + 5] = o.radius ?? o.r ?? o.params?.[0] ?? 0.2;
+        buf[base + 6] = o.halfHeight ?? (o.height != null ? o.height * 0.5 : (o.params?.[1] ?? 0.4));
         buf[base + 8] = 0;
       }
     }
@@ -1462,74 +1622,109 @@ export function packSdfOps(ops) {
     const rot = o.rot ?? [0, 0, 0];
     buf[base + 9] = rot[0] ?? 0;
     buf[base + 10] = rot[1] ?? 0;
+    rz[i] = rot[2] ?? 0;
     buf[base + 11] = o.k ?? o.smooth ?? o.smoothK ?? 0;
+
+    for (let k = 0; k < SDF_OP_STRIDE; k++) {
+      if (!Number.isFinite(buf[base + k])) {
+        throw new RangeError(`SDF op[${i}] contains non-finite numeric parameter at slot ${k} (${buf[base + k]})`);
+      }
+    }
+    if (!Number.isFinite(rz[i])) {
+      throw new RangeError(`SDF op[${i}] contains non-finite rot[2] (${rz[i]})`);
+    }
   }
 
-  return { buffer: buf, opCount };
+  return { buffer: buf, opCount, rz };
 }
 
 function sminJs(a, b, k) {
-  const h = Math.max(0, k - Math.abs(a - b)) / k;
-  return Math.min(a, b) - h * h * k * 0.25;
+  const f = Math.fround;
+  const h = f(Math.max(0, f(k - Math.abs(f(a - b)))) / k);
+  return f(Math.min(a, b) - f(f(f(h * h) * k) * 0.25));
 }
 
-function evalSdfJs(ops, opCount, px, py, pz) {
+function evalSdfJs(ops, opRz, opCount, pxIn, pyIn, pzIn) {
+  const f = Math.fround;
+  const px = f(pxIn);
+  const py = f(pyIn);
+  const pz = f(pzIn);
   let field = Infinity;
   for (let idx = 0; idx < opCount; idx++) {
     const b = idx * SDF_OP_STRIDE;
     const prim = ops[b] | 0;
-    let qx = px - ops[b + 2];
-    let qy = py - ops[b + 3];
-    let qz = pz - ops[b + 4];
+    let qx = f(px - ops[b + 2]);
+    let qy = f(py - ops[b + 3]);
+    let qz = f(pz - ops[b + 4]);
     const rx = ops[b + 9];
     const ry = ops[b + 10];
-    if (prim !== 4 && (rx !== 0 || ry !== 0)) {
+    const rz = opRz ? opRz[idx] : 0;
+    if (prim !== 4 && (rx !== 0 || ry !== 0 || rz !== 0)) {
       if (ry !== 0) {
-        const s = Math.sin(-ry);
-        const c = Math.cos(-ry);
-        const nx = c * qx + s * qz;
-        const nz = -s * qx + c * qz;
+        const s = f(Math.sin(-ry));
+        const c = f(Math.cos(-ry));
+        const nx = f(f(c * qx) + f(s * qz));
+        const nz = f(f(-s * qx) + f(c * qz));
         qx = nx;
         qz = nz;
       }
       if (rx !== 0) {
-        const s = Math.sin(-rx);
-        const c = Math.cos(-rx);
-        const ny = c * qy - s * qz;
-        const nz = s * qy + c * qz;
+        const s = f(Math.sin(-rx));
+        const c = f(Math.cos(-rx));
+        const ny = f(f(c * qy) - f(s * qz));
+        const nz = f(f(s * qy) + f(c * qz));
         qy = ny;
         qz = nz;
+      }
+      if (rz !== 0) {
+        const s = f(Math.sin(-rz));
+        const c = f(Math.cos(-rz));
+        const nx = f(f(c * qx) - f(s * qy));
+        const ny = f(f(s * qx) + f(c * qy));
+        qx = nx;
+        qy = ny;
       }
     }
 
     let d = 1e6;
     if (prim === 0) {
-      d = Math.hypot(qx, qy, qz) - ops[b + 5];
+      d = f(f(Math.sqrt(f(f(f(qx * qx) + f(qy * qy)) + f(qz * qz)))) - ops[b + 5]);
     } else if (prim === 1) {
-      const dx = Math.abs(qx) - ops[b + 5];
-      const dy = Math.abs(qy) - ops[b + 6];
-      const dz = Math.abs(qz) - ops[b + 7];
-      d =
-        Math.hypot(Math.max(0, dx), Math.max(0, dy), Math.max(0, dz)) +
-        Math.min(0, Math.max(dx, dy, dz)) -
-        Math.max(0, ops[b + 8]);
+      const dx = f(Math.abs(qx) - ops[b + 5]);
+      const dy = f(Math.abs(qy) - ops[b + 6]);
+      const dz = f(Math.abs(qz) - ops[b + 7]);
+      const ox = Math.max(0, dx);
+      const oy = Math.max(0, dy);
+      const oz = Math.max(0, dz);
+      d = f(
+        f(
+          f(Math.sqrt(f(f(f(ox * ox) + f(oy * oy)) + f(oz * oz)))) +
+            Math.min(0, Math.max(dx, dy, dz)),
+        ) - Math.max(0, ops[b + 8]),
+      );
     } else if (prim === 2) {
-      const dr = Math.hypot(qx, qz) - ops[b + 5];
-      const dy = Math.abs(qy) - ops[b + 6];
-      d = Math.hypot(Math.max(0, dr), Math.max(0, dy)) + Math.min(0, Math.max(dr, dy)) - Math.max(0, ops[b + 8]);
+      const dr = f(f(Math.sqrt(f(f(qx * qx) + f(qz * qz)))) - ops[b + 5]);
+      const dy = f(Math.abs(qy) - ops[b + 6]);
+      const ox = Math.max(0, dr);
+      const oy = Math.max(0, dy);
+      d = f(f(f(Math.sqrt(f(f(ox * ox) + f(oy * oy)))) + Math.min(0, Math.max(dr, dy))) - Math.max(0, ops[b + 8]));
     } else if (prim === 3) {
-      const rxz = Math.hypot(qx, qz) - ops[b + 5];
-      d = Math.hypot(rxz, qy) - ops[b + 6];
+      const rxz = f(f(Math.sqrt(f(f(qx * qx) + f(qz * qz)))) - ops[b + 5]);
+      d = f(f(Math.sqrt(f(f(rxz * rxz) + f(qy * qy)))) - ops[b + 6]);
     } else if (prim === 4) {
       if (ops[b + 8] > 0) {
-        const bax = ops[b + 5] - ops[b + 2];
-        const bay = ops[b + 6] - ops[b + 3];
-        const baz = ops[b + 7] - ops[b + 4];
-        const h = Math.max(0, Math.min(1, (qx * bax + qy * bay + qz * baz) / Math.max(1e-12, bax * bax + bay * bay + baz * baz)));
-        d = Math.hypot(qx - bax * h, qy - bay * h, qz - baz * h) - ops[b + 8];
+        const bax = f(ops[b + 5] - ops[b + 2]);
+        const bay = f(ops[b + 6] - ops[b + 3]);
+        const baz = f(ops[b + 7] - ops[b + 4]);
+        const baSq = Math.max(f(1e-12), f(f(f(bax * bax) + f(bay * bay)) + f(baz * baz)));
+        const h = Math.max(0, Math.min(1, f(f(f(f(qx * bax) + f(qy * bay)) + f(qz * baz)) / baSq)));
+        const dx = f(qx - f(bax * h));
+        const dy = f(qy - f(bay * h));
+        const dz = f(qz - f(baz * h));
+        d = f(f(Math.sqrt(f(f(f(dx * dx) + f(dy * dy)) + f(dz * dz)))) - ops[b + 8]);
       } else {
-        const cy = qy - Math.max(-ops[b + 6], Math.min(ops[b + 6], qy));
-        d = Math.hypot(qx, cy, qz) - ops[b + 5];
+        const cy = f(qy - Math.max(-ops[b + 6], Math.min(ops[b + 6], qy)));
+        d = f(f(Math.sqrt(f(f(f(qx * qx) + f(cy * cy)) + f(qz * qz)))) - ops[b + 5]);
       }
     }
 
@@ -1542,38 +1737,42 @@ function evalSdfJs(ops, opCount, px, py, pz) {
     if (mode === 0) field = k > 1e-6 ? sminJs(field, d, k) : Math.min(field, d);
     else if (mode === 1) field = k > 1e-6 ? -sminJs(-field, d, k) : Math.max(field, -d);
     else if (mode === 2) field = k > 1e-6 ? -sminJs(-field, -d, k) : Math.max(field, d);
-    else if (mode === 3) field = sminJs(field, d, Math.max(1e-4, k));
-    else if (mode === 4) field = -sminJs(-field, d, Math.max(1e-4, k));
-    else if (mode === 5) field = -sminJs(-field, -d, Math.max(1e-4, k));
+    else if (mode === 3) field = sminJs(field, d, Math.max(f(1e-4), k));
+    else if (mode === 4) field = -sminJs(-field, d, Math.max(f(1e-4), k));
+    else if (mode === 5) field = -sminJs(-field, -d, Math.max(f(1e-4), k));
   }
   return field;
 }
 
-function sdfNormalJs(ops, opCount, x, y, z, eps) {
-  const d0 = evalSdfJs(ops, opCount, x + eps, y - eps, z - eps);
-  const d1 = evalSdfJs(ops, opCount, x - eps, y - eps, z + eps);
-  const d2 = evalSdfJs(ops, opCount, x - eps, y + eps, z - eps);
-  const d3 = evalSdfJs(ops, opCount, x + eps, y + eps, z + eps);
+function sdfNormalJs(ops, opRz, opCount, x, y, z, eps) {
+  const f = Math.fround;
+  const d0 = evalSdfJs(ops, opRz, opCount, f(x + eps), f(y - eps), f(z - eps));
+  const d1 = evalSdfJs(ops, opRz, opCount, f(x - eps), f(y - eps), f(z + eps));
+  const d2 = evalSdfJs(ops, opRz, opCount, f(x - eps), f(y + eps), f(z - eps));
+  const d3 = evalSdfJs(ops, opRz, opCount, f(x + eps), f(y + eps), f(z + eps));
   return norm3Js(d0 - d1 - d2 + d3, -d0 - d1 + d2 + d3, -d0 + d1 - d2 + d3);
 }
 
-function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
+function buildSdfMeshJs(ops, opRz, opCount, res, boundsHalfIn) {
+  const f32 = Math.fround;
+  const boundsHalf = f32(boundsHalfIn);
   const n = res + 1;
   const nn = n * n;
   const total = n * nn;
-  const step = (2 * boundsHalf) / res;
-  const invSpan = 0.5 / boundsHalf;
+  const step = f32(f32(2 * boundsHalf) / res);
+  const invSpan = f32(0.5 / boundsHalf);
   const stride = [1, n, nn];
 
   const field = new Float32Array(total);
   for (let z = 0; z < n; z++) {
-    const wz = z * step - boundsHalf;
+    const wz = f32(f32(z * step) - boundsHalf);
     const zOff = z * nn;
     for (let y = 0; y < n; y++) {
-      const wy = y * step - boundsHalf;
+      const wy = f32(f32(y * step) - boundsHalf);
       const yzOff = zOff + y * n;
       for (let x = 0; x < n; x++) {
-        const d = evalSdfJs(ops, opCount, x * step - boundsHalf, wy, wz);
+        const wx = f32(f32(x * step) - boundsHalf);
+        const d = evalSdfJs(ops, opRz, opCount, wx, wy, wz);
         field[yzOff + x] = d === 0 ? 1e-7 : d;
       }
     }
@@ -1582,16 +1781,16 @@ function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
   const ids = new Int32Array(total).fill(-1);
   const verts = [];
   const indices = [];
-  const gradEps = Math.max(1e-4, step * 0.15);
-  const lapH = Math.max(1e-4, step * 0.35);
-  const invLapH2 = 1 / (lapH * lapH);
-  const aoStep = boundsHalf * 0.12;
-  const thickProbe = boundsHalf * 0.25;
+  const gradEps = f32(Math.max(1e-4, step * 0.15));
+  const lapH = f32(Math.max(1e-4, step * 0.35));
+  const invLapH2 = f32(1 / f32(lapH * lapH));
+  const aoStep = f32(boundsHalf * 0.12);
+  const thickProbe = f32(boundsHalf * 0.25);
 
   for (let z = 0; z < res; z++) {
-    const z0 = z * step - boundsHalf;
+    const z0 = f32(f32(z * step) - boundsHalf);
     for (let y = 0; y < res; y++) {
-      const y0 = y * step - boundsHalf;
+      const y0 = f32(f32(y * step) - boundsHalf);
       for (let x = 0; x < res; x++) {
         const idx = x + y * n + z * nn;
         const f = [
@@ -1624,39 +1823,39 @@ function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
             if (corner & bit) continue;
             const end = corner | bit;
             if ((f[corner] < 0) === (f[end] < 0)) continue;
-            const t = Math.max(0, Math.min(1, f[corner] / (f[corner] - f[end])));
+            const t = Math.max(0, Math.min(1, f32(f[corner] / f32(f[corner] - f[end]))));
             const cx = axis === 0 ? t : corner & 1;
             const cy = axis === 1 ? t : (corner >> 1) & 1;
             const cz = axis === 2 ? t : (corner >> 2) & 1;
-            sx += cx;
-            sy += cy;
-            sz += cz;
+            sx = f32(sx + cx);
+            sy = f32(sy + cy);
+            sz = f32(sz + cz);
             cnt++;
           }
         }
-        const invC = cnt > 0 ? 1 / cnt : 0.5;
-        const x0 = x * step - boundsHalf;
-        let px = x0 + sx * invC * step;
-        let py = y0 + sy * invC * step;
-        let pz = z0 + sz * invC * step;
+        const invC = cnt > 0 ? f32(1 / cnt) : 0.5;
+        const x0 = f32(f32(x * step) - boundsHalf);
+        let px = f32(x0 + f32(f32(sx * invC) * step));
+        let py = f32(y0 + f32(f32(sy * invC) * step));
+        let pz = f32(z0 + f32(f32(sz * invC) * step));
 
         for (let it = 0; it < 2; it++) {
-          const d = evalSdfJs(ops, opCount, px, py, pz);
-          const g = sdfNormalJs(ops, opCount, px, py, pz, gradEps);
-          px = Math.max(x0, Math.min(x0 + step, px - d * g[0]));
-          py = Math.max(y0, Math.min(y0 + step, py - d * g[1]));
-          pz = Math.max(z0, Math.min(z0 + step, pz - d * g[2]));
+          const d = evalSdfJs(ops, opRz, opCount, px, py, pz);
+          const g = sdfNormalJs(ops, opRz, opCount, px, py, pz, gradEps);
+          px = Math.max(x0, Math.min(f32(x0 + step), f32(px - f32(d * g[0]))));
+          py = Math.max(y0, Math.min(f32(y0 + step), f32(py - f32(d * g[1]))));
+          pz = Math.max(z0, Math.min(f32(z0 + step), f32(pz - f32(d * g[2]))));
         }
 
-        const nrm = sdfNormalJs(ops, opCount, px, py, pz, gradEps);
-        const f0 = evalSdfJs(ops, opCount, px, py, pz);
+        const nrm = sdfNormalJs(ops, opRz, opCount, px, py, pz, gradEps);
+        const f0 = evalSdfJs(ops, opRz, opCount, px, py, pz);
         const lap =
-          (evalSdfJs(ops, opCount, px + lapH, py, pz) +
-            evalSdfJs(ops, opCount, px - lapH, py, pz) +
-            evalSdfJs(ops, opCount, px, py + lapH, pz) +
-            evalSdfJs(ops, opCount, px, py - lapH, pz) +
-            evalSdfJs(ops, opCount, px, py, pz + lapH) +
-            evalSdfJs(ops, opCount, px, py, pz - lapH) -
+          (evalSdfJs(ops, opRz, opCount, px + lapH, py, pz) +
+            evalSdfJs(ops, opRz, opCount, px - lapH, py, pz) +
+            evalSdfJs(ops, opRz, opCount, px, py + lapH, pz) +
+            evalSdfJs(ops, opRz, opCount, px, py - lapH, pz) +
+            evalSdfJs(ops, opRz, opCount, px, py, pz + lapH) +
+            evalSdfJs(ops, opRz, opCount, px, py, pz - lapH) -
             6 * f0) *
           invLapH2;
         const rawCurv = 0.5 * lap * (boundsHalf * 0.35);
@@ -1666,13 +1865,14 @@ function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
         let weight = 1;
         for (let tap = 1; tap <= 6; tap++) {
           const dist = aoStep * tap;
-          const sd = evalSdfJs(ops, opCount, px + nrm[0] * dist, py + nrm[1] * dist, pz + nrm[2] * dist);
+          const sd = evalSdfJs(ops, opRz, opCount, px + nrm[0] * dist, py + nrm[1] * dist, pz + nrm[2] * dist);
           occ += (Math.max(0, dist - sd) / dist) * weight;
           weight *= 0.65;
         }
         const cavityAO = Math.max(0.05, Math.min(1, 1 - occ * 0.55));
         const innerD = evalSdfJs(
           ops,
+          opRz,
           opCount,
           px - nrm[0] * thickProbe,
           py - nrm[1] * thickProbe,
@@ -1710,6 +1910,10 @@ function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
     }
   }
 
+  if (indices.length === 0) {
+    throw new RangeError('SDF surface is empty within the given bounds');
+  }
+
   return unpackPackedMesh(new Float32Array(verts), new Uint32Array(indices), 'js');
 }
 
@@ -1718,15 +1922,32 @@ function buildSdfMeshJs(ops, opCount, res, boundsHalf) {
  * with analytical SDF normals, Laplacian curvature, and 6-tap SDF ambient occlusion.
  */
 export function buildSdfMeshWasm(ops, opts = {}) {
-  const { buffer, opCount } = packSdfOps(ops);
+  const { buffer, opCount, rz } = packSdfOps(ops);
   const res = opts.resolution ?? opts.res ?? 32;
   const boundsHalf = opts.boundsHalf ?? 1.5;
+
+  if (!Number.isInteger(res) || res < 4 || res > 96) {
+    throw new RangeError(`SDF resolution must be an integer in 4..96, got ${res}`);
+  }
+  if (!Number.isFinite(boundsHalf) || boundsHalf <= 0) {
+    throw new RangeError(`SDF boundsHalf must be finite and > 0, got ${boundsHalf}`);
+  }
+  if (opCount < 1 || opCount > 256) {
+    throw new RangeError(`SDF op count must be in 1..256, got ${opCount}`);
+  }
+
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.solid);
 
   if (api) {
     const opPtr = api.reserve_ops(buffer.length);
     if (!opPtr) throw new RangeError(`WASM reserve_ops failed for ${opCount} ops`);
     new Float32Array(api.memory.buffer, opPtr, buffer.length).set(buffer);
+    if (rz && typeof api.reserve_op_rz === 'function') {
+      const rzPtr = api.reserve_op_rz(opCount);
+      if (rzPtr) {
+        new Float32Array(api.memory.buffer, rzPtr, opCount).set(rz);
+      }
+    }
     const vertCount = api.sdf_grid_mesh(res, boundsHalf, opCount);
     if (!vertCount) throw new RangeError('WASM sdf_grid_mesh produced empty surface or invalid args');
     const idxCount = api.get_index_count();
@@ -1741,7 +1962,7 @@ export function buildSdfMeshWasm(ops, opts = {}) {
     return unpackPackedMesh(packed, indices, 'wasm');
   }
 
-  return buildSdfMeshJs(buffer, opCount, res, boundsHalf);
+  return buildSdfMeshJs(buffer, rz, opCount, res, boundsHalf);
 }
 
 // ============================================================================
@@ -1899,24 +2120,47 @@ export function poissonScatterWasm(opts = {}) {
   const worldSize = opts.worldSize ?? 32.0;
   const seed = (opts.seed ?? 42) >>> 0;
   const mask = opts.mask ?? null;
-  const maskSide = opts.maskSide ?? 0;
-  const minH = opts.minHeight ?? opts.minH ?? -1e9;
-  const maxH = opts.maxHeight ?? opts.maxH ?? 1e9;
-  const maxSlope = opts.maxSlope ?? -1;
+  const maskSide = opts.maskSide ?? (mask ? Math.sqrt(mask.length) : 0);
+
+  if (!Number.isInteger(countMax) || countMax < 1) {
+    throw new RangeError(`poissonScatterWasm: countMax must be an integer >= 1, got ${countMax}`);
+  }
+  if (!Number.isFinite(minDist) || minDist <= 0) {
+    throw new RangeError(`poissonScatterWasm: minDist must be finite and > 0, got ${minDist}`);
+  }
+  if (!Number.isFinite(worldSize) || worldSize <= 0) {
+    throw new RangeError(`poissonScatterWasm: worldSize must be finite and > 0, got ${worldSize}`);
+  }
+  if (mask && (!Number.isInteger(maskSide) || maskSide < 2 || mask.length < maskSide * maskSide)) {
+    throw new RangeError(`Scatter mask has ${mask.length} values, which is not a ${maskSide} x ${maskSide} square`);
+  }
+
+  const rawMinH = opts.minHeight ?? opts.minH ?? -1e9;
+  const rawMaxH = opts.maxHeight ?? opts.maxH ?? 1e9;
+  const rawMaxSlope = opts.maxSlope ?? -1;
+  if (Number.isNaN(rawMinH) || Number.isNaN(rawMaxH) || Number.isNaN(rawMaxSlope)) {
+    throw new RangeError('poissonScatterWasm: minHeight, maxHeight, and maxSlope must not be NaN');
+  }
+  const finite = (v) => Math.max(-3e38, Math.min(3e38, v));
+  const minH = finite(rawMinH);
+  const maxH = finite(rawMaxH);
+  const maxSlope = finite(rawMaxSlope);
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.spatial);
 
-  if (api) {
+  // Fall back transparently to JS when countMax exceeds WASM kernel capacity (MAX_SCATTER = 131072)
+  if (api && countMax <= 131072) {
     if (mask && maskSide >= 2 && typeof api.reserve_scatter_mask === 'function') {
       const n = maskSide * maskSide;
       const mPtr = api.reserve_scatter_mask(maskSide);
-      if (mPtr) {
-        new Float32Array(api.memory.buffer, mPtr, n).set(
-          mask instanceof Float32Array && mask.length === n
-            ? mask
-            : Float32Array.from(mask.slice(0, n)),
-        );
-        api.set_scatter_filter(maskSide, minH, maxH, maxSlope);
+      if (!mPtr) {
+        throw new RangeError(`Scatter mask ${maskSide} x ${maskSide} is too large for the WASM kernel (max 513 x 513)`);
       }
+      new Float32Array(api.memory.buffer, mPtr, n).set(
+        mask instanceof Float32Array && mask.length === n
+          ? mask
+          : Float32Array.from(mask.slice(0, n)),
+      );
+      api.set_scatter_filter(maskSide, minH, maxH, maxSlope);
     } else if (typeof api.set_scatter_filter === 'function') {
       api.set_scatter_filter(0, 0, 0, -1);
     }
@@ -1968,7 +2212,7 @@ function packAabbs(aabbs) {
   return { flat, count };
 }
 
-function unpackOverlaps(raw, count, backend) {
+function unpackOverlaps(raw, count, backend, truncated = false) {
   const pairs = new Array(count);
   for (let k = 0; k < count; k++) {
     const off = k * 5;
@@ -1978,7 +2222,7 @@ function unpackOverlaps(raw, count, backend) {
       pen: [raw[off + 2], raw[off + 3], raw[off + 4]],
     };
   }
-  return { count, raw, pairs, backend };
+  return { count, raw, pairs, truncated, backend };
 }
 
 function checkOverlapsJs(flat, count, clearance) {
@@ -2041,25 +2285,91 @@ export function checkOverlapsWasm(aabbs, opts = {}) {
   const { flat, count: packedCount } = packAabbs(aabbs);
   const count = opts.count ?? packedCount;
   const clearance = opts.clearance ?? 0.0;
+
+  if (!Number.isInteger(count) || count < 0 || count > packedCount) {
+    throw new RangeError(`checkOverlapsWasm: count (${count}) must be an integer in 0..${packedCount}`);
+  }
+  if (!Number.isFinite(clearance)) {
+    throw new RangeError(`checkOverlapsWasm: clearance must be a finite number, got ${clearance}`);
+  }
+
+  // Validate coordinates: reject NaN loudly; clamp ±Infinity slabs to finite ±1e30
+  let workFlat = flat;
+  const totalFloats = count * 6;
+  let hasInf = false;
+  for (let k = 0; k < totalFloats; k++) {
+    const v = flat[k];
+    if (Number.isNaN(v)) {
+      throw new RangeError(`checkOverlapsWasm: AABB ${Math.floor(k / 6)} contains NaN at coordinate ${k % 6}`);
+    }
+    if (!Number.isFinite(v)) hasInf = true;
+  }
+  if (hasInf) {
+    workFlat = new Float32Array(totalFloats);
+    for (let k = 0; k < totalFloats; k++) {
+      const v = flat[k];
+      workFlat[k] = Number.isFinite(v) ? v : (v > 0 ? 1e30 : -1e30);
+    }
+  }
+
   if (count < 2) {
-    return unpackOverlaps(new Float32Array(0), 0, loadedKernels.spatial && !opts.forceJs ? 'wasm' : 'js');
+    return unpackOverlaps(new Float32Array(0), 0, loadedKernels.spatial && !opts.forceJs ? 'wasm' : 'js', false);
   }
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.spatial);
 
-  if (api) {
+  // Fall back transparently to JS when count exceeds WASM MAX_AABBS (65536)
+  if (api && count <= 65536) {
     const ptr = api.reserve_aabbs(count);
     if (!ptr) throw new RangeError(`WASM reserve_aabbs failed for count=${count}`);
-    new Float32Array(api.memory.buffer, ptr, count * 6).set(flat.subarray(0, count * 6));
+    new Float32Array(api.memory.buffer, ptr, totalFloats).set(workFlat.subarray(0, totalFloats));
     const pairCount = api.check_overlaps(count, clearance);
+    const truncated = typeof api.was_overlaps_truncated === 'function'
+      ? api.was_overlaps_truncated() !== 0
+      : pairCount >= 262144;
+    if (truncated) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn(`checkOverlapsWasm: overlap pair count exceeded WASM buffer cap (${pairCount} pairs returned); result is truncated.`);
+      }
+    }
     const outPtr = api.get_overlaps_ptr();
     const raw =
       pairCount > 0
         ? new Float32Array(api.memory.buffer, outPtr, pairCount * 5).slice()
         : new Float32Array(0);
-    return unpackOverlaps(raw, pairCount, 'wasm');
+    return unpackOverlaps(raw, pairCount, 'wasm', truncated);
   }
 
-  return checkOverlapsJs(flat, count, clearance);
+  return checkOverlapsJs(workFlat, count, clearance);
+}
+
+function segmentHitsAabbXzJs(ax, az, bx, bz, minX, maxX, minZ, maxZ) {
+  const dx = bx - ax;
+  const dz = bz - az;
+  let tMin = 0;
+  let tMax = 1;
+  if (Math.abs(dx) < 1e-12) {
+    if (ax < minX || ax > maxX) return null;
+  } else {
+    const inv = 1 / dx;
+    let t0 = (minX - ax) * inv;
+    let t1 = (maxX - ax) * inv;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    if (t0 > tMin) tMin = t0;
+    if (t1 < tMax) tMax = t1;
+    if (tMin > tMax) return null;
+  }
+  if (Math.abs(dz) < 1e-12) {
+    if (az < minZ || az > maxZ) return null;
+  } else {
+    const inv = 1 / dz;
+    let t0 = (minZ - az) * inv;
+    let t1 = (maxZ - az) * inv;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    if (t0 > tMin) tMin = t0;
+    if (t1 < tMax) tMax = t1;
+    if (tMin > tMax) return null;
+  }
+  return tMin;
 }
 
 /**
@@ -2068,6 +2378,13 @@ export function checkOverlapsWasm(aabbs, opts = {}) {
  * Returns `{ fraction, reachable, backend }`.
  */
 export function capsuleSweepHeightfieldWasm(heightfield, side, opts = {}) {
+  if (!heightfield || !Number.isInteger(side) || side < 3 || side > 513) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: side must be an integer in 3..513, got ${side}`);
+  }
+  const n = side * side;
+  if (heightfield.length < n) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: heightfield length ${heightfield.length} < ${n}`);
+  }
   const worldSize = opts.worldSize ?? side - 1;
   const start = opts.from ?? opts.start ?? [0, 0];
   const end = opts.to ?? opts.end ?? [0, 0];
@@ -2077,12 +2394,23 @@ export function capsuleSweepHeightfieldWasm(heightfield, side, opts = {}) {
   const z1 = opts.z1 ?? end[end.length - 1];
   const radius = opts.radius ?? 0.4;
   const maxStepHeight = opts.maxStepHeight ?? 0.5;
+  if (!Number.isFinite(worldSize) || worldSize <= 0) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: worldSize must be finite and > 0, got ${worldSize}`);
+  }
+  if (!Number.isFinite(x0) || !Number.isFinite(z0) || !Number.isFinite(x1) || !Number.isFinite(z1)) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: start/end coordinates must be finite`);
+  }
+  if (!Number.isFinite(radius) || radius <= 0) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: radius must be finite and > 0, got ${radius}`);
+  }
+  if (!Number.isFinite(maxStepHeight) || maxStepHeight < 0) {
+    throw new RangeError(`capsuleSweepHeightfieldWasm: maxStepHeight must be finite and >= 0, got ${maxStepHeight}`);
+  }
   const bridges = opts.bridges ?? opts.aabbs ?? [];
   const { flat: bridgeFlat, count: bridgeCount } = packAabbs(bridges);
   const api = opts.forceJs ? null : (opts.kernel ?? loadedKernels.spatial);
 
   if (api && typeof api.reserve_heightfield === 'function') {
-    const n = side * side;
     const hfPtr = api.reserve_heightfield(side);
     if (!hfPtr) throw new RangeError(`WASM reserve_heightfield failed for side=${side}`);
     new Float32Array(api.memory.buffer, hfPtr, n).set(
@@ -2111,7 +2439,7 @@ export function capsuleSweepHeightfieldWasm(heightfield, side, opts = {}) {
     return { fraction, reachable: fraction >= 1.0, backend: 'wasm' };
   }
 
-  // Pure-JS fallback
+  // Pure-JS fallback (matches Rust kernel step sizing & continuous segment-vs-box wall test)
   const capsuleH = Math.max(1.5, radius * 2 + maxStepHeight * 2);
   let curY = sampleGridBilinearJs(heightfield, side, worldSize, x0, z0);
   for (let b = 0; b < bridgeCount; b++) {
@@ -2132,15 +2460,46 @@ export function capsuleSweepHeightfieldWasm(heightfield, side, opts = {}) {
   if (dist < 1e-6) return { fraction: 1.0, reachable: true, backend: 'js' };
 
   const cellSize = worldSize / (side - 1);
-  const stepLen = Math.max(0.05, Math.min(1.0, Math.max(radius * 0.5, cellSize * 0.5)));
+  const stepLen = Math.max(0.05, Math.min(1.0, Math.min(radius * 0.5, cellSize * 0.5)));
   const steps = Math.max(1, Math.min(2048, Math.ceil(dist / stepLen)));
   const ds = dist / steps;
   const maxSlope = Math.max(0.85, maxStepHeight / Math.max(0.15, radius));
+
+  let prevX = x0;
+  let prevZ = z0;
 
   for (let s = 1; s <= steps; s++) {
     const t = s / steps;
     const x = x0 + dx * t;
     const z = z0 + dz * t;
+
+    // Continuous segment test against expanded obstacle AABBs prevents wall tunneling.
+    let earliestHit = null;
+    for (let b = 0; b < bridgeCount; b++) {
+      const off = b * 6;
+      const minY = bridgeFlat[off + 1];
+      const maxY = bridgeFlat[off + 4];
+      if (maxY > curY + maxStepHeight && minY < curY + capsuleH) {
+        const hitT = segmentHitsAabbXzJs(
+          prevX,
+          prevZ,
+          x,
+          z,
+          bridgeFlat[off] - radius,
+          bridgeFlat[off + 3] + radius,
+          bridgeFlat[off + 2] - radius,
+          bridgeFlat[off + 5] + radius,
+        );
+        if (hitT !== null && (earliestHit === null || hitT < earliestHit)) {
+          earliestHit = hitT;
+        }
+      }
+    }
+    if (earliestHit !== null) {
+      const frac = ((s - 1) + earliestHit) / steps;
+      return { fraction: frac, reachable: false, backend: 'js' };
+    }
+
     let supportY = sampleGridBilinearJs(heightfield, side, worldSize, x, z);
     let onBridge = false;
     for (let b = 0; b < bridgeCount; b++) {
@@ -2171,6 +2530,8 @@ export function capsuleSweepHeightfieldWasm(heightfield, side, opts = {}) {
       return { fraction: frac, reachable: false, backend: 'js' };
     }
     curY = supportY;
+    prevX = x;
+    prevZ = z;
   }
 
   return { fraction: 1.0, reachable: true, backend: 'js' };

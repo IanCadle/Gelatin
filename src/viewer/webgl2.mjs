@@ -1,12 +1,70 @@
 // @gelatin/engine/viewer/webgl2 — Lean WebGL 2 Cinema Compatibility Renderer
-import { mat4, stablePickId, VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES } from '../core/index.mjs';
+import { mat4, stablePickId, VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, warnUnknownKeys } from '../core/index.mjs';
 import { resolveExternalTexSource } from '../gpu/pbr-baker.mjs';
 import { resolveBounds } from './camera.mjs';
-import { normalizeEnvironment, normalizeMaterial, resolveMaterialForObject, unpackCompactScatter } from './software.mjs';
+import { normalizeEnvironment, normalizeMaterial, resolveMaterialForObject, unpackCompactScatter, KNOWN_MATERIAL_KEYS } from './software.mjs';
 
 export const WEBGL2_AOV_MODES = Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
 const AOV_NAMES = ['beauty', 'albedo', 'normal', 'roughness', 'curvature', 'cavity', 'depth', 'pickId'];
 const LAYER_CODES = { opaque: 0, cutout: 1, water: 2, glass: 3, wboit: 4 };
+
+function det3ColMajor(m) {
+  return m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+}
+
+function windVec3(wd) {
+  if (!wd) return [1, 0, 0];
+  return wd.length >= 3 ? [wd[0] ?? 1, 0, wd[2] ?? 0] : [wd[0] ?? 1, 0, wd[1] ?? 0];
+}
+
+// Parse G4FieldUniforms struct from emitted GLSL so WebGL 2 can drive live uniform() updates without shader recompile (FIELD-3)
+function parseGlslFieldUniforms(cf, fg) {
+  const m = /\bstruct\s+G4FieldUniforms\s*\{([^}]*)\}/.exec(cf);
+  if (!m) return [];
+  const byName = new Map();
+  const explicit = fg?.uniforms ?? fg?.usedUniforms;
+  if (Array.isArray(explicit)) {
+    for (const u of explicit) if (u?.name) byName.set(u.name, u);
+  } else if (explicit && typeof explicit === 'object') {
+    for (const [k, u] of Object.entries(explicit)) if (u) byName.set(k, { name: k, ...u });
+  }
+  const defArgs = [];
+  const dm = /\bg4uDefaults\s*=\s*G4FieldUniforms\s*\(([\s\S]*?)\)\s*;/.exec(cf);
+  if (dm) {
+    let depth = 0, cur = '';
+    for (const ch of dm[1]) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      if (ch === ',' && depth === 0) { defArgs.push(cur.trim()); cur = ''; }
+      else cur += ch;
+    }
+    if (cur.trim()) defArgs.push(cur.trim());
+  }
+  const parseDef = (raw, type) => {
+    if (!raw) return type === 'bool' ? false : type === 'f32' ? 0 : new Array(type === 'vec4' ? 4 : type === 'vec3' ? 3 : 2).fill(0);
+    if (type === 'bool') return raw === 'true';
+    if (type === 'f32') { const n = Number(raw); return Number.isFinite(n) ? n : 0; }
+    const nums = raw.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g);
+    const w = type === 'vec4' ? 4 : type === 'vec3' ? 3 : 2;
+    if (!nums) return new Array(w).fill(0);
+    const start = raw.startsWith('vec') ? 1 : 0;
+    const vals = nums.slice(start).map(Number);
+    if (vals.length === 1) return new Array(w).fill(vals[0]);
+    return Array.from({ length: w }, (_, j) => vals[j] ?? 0);
+  };
+  const fields = [];
+  for (const line of m[1].split(/[;\n]/)) {
+    const fm = /^\s*(float|vec2|vec3|vec4|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(line.trim());
+    if (!fm) continue;
+    const glslType = fm[1], glslField = fm[2];
+    const type = glslType === 'float' ? 'f32' : glslType;
+    const cleanName = glslField.startsWith('u_') && !byName.has(glslField) ? glslField.slice(2) : glslField;
+    const meta = byName.get(glslField) ?? byName.get(cleanName) ?? [...byName.values()][fields.length] ?? null;
+    const defaultValue = meta?.defaultValue !== undefined && meta?.defaultValue !== null ? meta.defaultValue : parseDef(defArgs[fields.length], type);
+    fields.push({ name: meta?.name ?? cleanName, glslField, glslType, type, uniName: `u_g4f_${glslField}`, defaultValue });
+  }
+  return fields;
+}
 
 const GLSL_SKY = `vec3 agx(vec3 c){
 const mat3 m1=mat3(.84248,.04233,.04238,.07843,.87847,.07843,.07922,.07917,.87914),m2=mat3(1.19688,-.0529,-.05297,-.09802,1.1519,-.09804,-.09903,-.09896,1.15107);
@@ -48,30 +106,39 @@ ${inst ? `vec4 lp=vec4(ap,1.);wp=vec3(dot(i0,lp),dot(i1,lp),dot(i2,lp));mat3 m3=
 if(u_ly==2){gerst(wp,wn,u_t);}else ${G_WA}wp.y-=abs(dp)*.14;}
 vec4 cl=u_vp*vec4(wp,1.);vp=wp;vn=wn;vu=au;va=aa;vd=max(cl.w,1e-4);gl_Position=cl;}`;
 
-function buildMainFS(fieldGlsl = null) {
+function buildMainFS(fieldGlsl = null, fg = null) {
   const cf = fieldGlsl ? String(fieldGlsl).replace(/^\s*#version[^\n]*\n?/gm, '').replace(/^\s*precision\s+[^;]+;\s*\n?/gm, '') : '';
   const hf = Boolean(cf && /\bg4_eval_material\b/.test(cf));
-  let fb = `vec3 tc=u_hb>1.5?texture(u_bt,vu).rgb:(u_hb>.5?pow(max(texture(u_bt,vu).rgb,vec3(0.)),vec3(2.2)):vec3(1.));
+  const fieldUnis = hf ? parseGlslFieldUniforms(cf, fg) : [];
+  const uniDecls = fieldUnis.map((fu) => `uniform ${fu.glslType === 'bool' ? 'int' : fu.glslType} ${fu.uniName};`).join('\n');
+  const uniCtor = fieldUnis.length
+    ? `G4FieldUniforms g4u=G4FieldUniforms(${fieldUnis.map((fu) => (fu.glslType === 'bool' ? `(${fu.uniName}!=0)` : fu.uniName)).join(',')});`
+    : (/\bg4uDefaults\b/.test(cf) ? 'G4FieldUniforms g4u=g4uDefaults;' : 'G4FieldUniforms g4u;');
+  let fb = `vec4 ts=u_hb>.5?texture(u_bt,vu):vec4(1.);
+if(u_acut>.001&&ts.a*u_op<u_acut)discard;
+vec3 tc=u_hb>1.5?ts.rgb:(u_hb>.5?pow(max(ts.rgb,vec3(0.)),vec3(2.2)):vec3(1.));
 vec3 alb=u_al*tc*(1.+vtv*vec3(.12,.16,.06));float ew=clamp(cv*1.35,0.,1.)*u_cw;vec3 bc=mix(alb,u_ec,ew);
 float rg=clamp(u_rg-ew*.12,.04,1.),mt=clamp(u_mt,0.,1.),mc=u_cc,ao=1.-(1.-cav)*u_cd*u_ao;vec3 me=u_em;`;
   if (hf) {
     const hCam = /\bcameraPos\s*;/.test(cf), hU = /\bstruct\s+G4FieldUniforms\b/.test(cf), hAo = /\bao\s*;/.test(cf);
     const hNo = /\bnormalOffset\s*;/.test(cf), hH = /\bheight\s*;/.test(cf), hEm = /\bemissive\s*;/.test(cf), hCo = /\bclearcoat\s*;/.test(cf);
-    fb = `G4FieldInput fi;fi.pos=vp;fi.normal=N;fi.uv=vu;fi.time=u_t;fi.curvature=cv;fi.cavity=cav;fi.thickness=th;${hCam ? 'fi.viewDir=normalize(u_e-vp);fi.cameraPos=u_e;' : ''}
-${hU ? 'G4FieldUniforms g4u;G4MaterialOut fo=g4_eval_material(fi,g4u);' : 'G4MaterialOut fo=g4_eval_material(fi);'}
+    fb = `vec4 ts=u_hb>.5?texture(u_bt,vu):vec4(1.);
+if(u_acut>.001&&ts.a*u_op<u_acut)discard;
+G4FieldInput fi;fi.pos=vp;fi.normal=N;fi.uv=vu;fi.time=u_t;fi.curvature=cv;fi.cavity=cav;fi.thickness=th;${hCam ? 'fi.viewDir=normalize(u_e-vp);fi.cameraPos=u_e;' : ''}
+${hU ? `${uniCtor}G4MaterialOut fo=g4_eval_material(fi,g4u);` : 'G4MaterialOut fo=g4_eval_material(fi);'}
 ${hH ? 'vec3 dx=dFdx(vp),dy=dFdy(vp),r1=cross(dy,N),r2=cross(N,dx);float dh=dot(dx,r1);if(abs(dh)>1e-10)N=normalize(N-((dFdx(fo.height)*r1+dFdy(fo.height)*r2)/dh)*.35);' : ''}
 ${hNo ? 'N=normalize(N+fo.normalOffset);' : ''}
 vec3 bc=max(fo.color,vec3(0.));float ew=0.,rg=clamp(fo.roughness,.04,1.),mt=clamp(fo.metallic,0.,1.);
 float mc=${hCo ? 'max(u_cc,clamp(fo.clearcoat,0.,1.))' : 'u_cc'};vec3 me=${hEm ? 'max(fo.emissive,vec3(0.))' : 'u_em'};
 float ao=clamp((1.-(1.-cav)*u_cd*.45*u_ao)${hAo ? '*clamp(fo.ao,.05,1.)' : ''},.08,1.);`;
   }
-  return `#version 300 es
+  const code = `#version 300 es
 precision highp float;precision highp int;
 in vec3 vp,vn;in vec2 vu;in vec4 va;in float vd,vpid,vtv;out vec4 fc;
 uniform vec3 u_e,u_sd,u_sc,u_sz,u_sh,u_gc,u_fc,u_al,u_em,u_ec,u_ac;
-uniform float u_nr,u_fr,u_t,u_si,u_fd,u_ai,u_ex,u_cy,u_hs,u_hb,u_rg,u_mt,u_ao,u_cw,u_cd,u_an,u_ar,u_cc,u_cr,u_ir,u_tr,u_op,u_th,u_ss;
+uniform float u_nr,u_fr,u_t,u_si,u_fd,u_ai,u_ex,u_cy,u_hs,u_hb,u_rg,u_mt,u_ao,u_cw,u_cd,u_an,u_ar,u_cc,u_cr,u_ir,u_tr,u_op,u_th,u_ss,u_acut;
 uniform int u_av,u_ly,u_gp;uniform sampler2D u_sm,u_bt;uniform mat4 u_lvp;uniform vec2 u_sts;
-const float PI=3.14159265;${GLSL_SKY}${hf ? `\n${cf}\n` : ''}
+const float PI=3.14159265;${GLSL_SKY}${hf ? `\n${cf}\n${uniDecls}\n` : ''}
 float dG(float nh,float r){float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.;return a2/max(PI*d*d,1e-6);}
 float dGA(vec3 N,vec3 H,vec3 T,vec3 B,float ax,float ay){float th=dot(T,H),bh=dot(B,H),nh=max(dot(N,H),0.),d=(th*th)/(ax*ax)+(bh*bh)/(ay*ay)+nh*nh;return 1./max(PI*ax*ay*d*d,1e-6);}
 float gS(float nv,float nl,float r){float k=(r+1.)*(r+1.)*.125;return(nv/max(nv*(1.-k)+k,1e-5))*(nl/max(nl*(1.-k)+k,1e-5));}
@@ -79,7 +146,7 @@ vec3 fS(float c,vec3 F){return F+(1.-F)*pow(clamp(1.-c,0.,1.),5.);}
 float shd(vec3 p,vec3 N,vec3 L){if(u_hs<.5)return 1.;float b=max(.0025*(1.-max(dot(N,L),0.)),.0008);vec4 lp=u_lvp*vec4(p+N*.015,1.);vec3 pr=(lp.xyz/max(abs(lp.w),1e-6))*.5+.5;
 if(pr.x<=.01||pr.x>=.99||pr.y<=.01||pr.y>=.99||pr.z>1.)return 1.;float v=0.;vec2 o[4];o[0]=vec2(-.75,-.75);o[1]=vec2(.75,-.75);o[2]=vec2(-.75,.75);o[3]=vec2(.75,.75);
 for(int i=0;i<4;i++)v+=(pr.z-b<=texture(u_sm,pr.xy+o[i]*u_sts).r)?1.:0.;return v*.25;}
-vec3 pidC(float f){uint p=uint(max(0.,floor(f+.5)));if(p==0u)return vec3(.05,.06,.08);uint h=(p^2654435769u)*73244475u;return vec3(float(64u+(h&191u)),float(64u+((h>>8u)&191u)),float(64u+((h>>16u)&191u)))/255.;}
+vec3 pidC(float f){uint p=uint(max(0.,round(f)));if(p==0u)return vec3(.05,.06,.08);uint h=(p^2654435769u)*73244475u;return vec3(float(64u+(h&191u)),float(64u+((h>>8u)&191u)),float(64u+((h>>16u)&191u)))/255.;}
 void main(){
 vec3 N=normalize(vn);if(!gl_FrontFacing)N=-N;
 if(u_ly==2){float r1=cos(vp.x*5.2+vp.z*2.9+u_t*2.6)*.032,r2=cos(vp.x*-3.8+vp.z*6.4-u_t*3.1)*.025,r3=sin(vp.x*11.-vp.z*9.5+u_t*4.2)*.012;N=normalize(N+vec3(r1+r2+r3,0.,r1*.7-r2*1.1+r3));}
@@ -108,22 +175,23 @@ col=(kD*bc/PI+sp)*sR*nl*sh*cA+cS*sR*nl*sh+(bc/PI)*(1.-mt)*u_sh*.32*nf*ao+(1.-eF)
 +(mc>.005?eR*(.04+.96*pow(1.-nv,5.))*mc*(1.-u_cr*.7)*ao:vec3(0.))+(u_ss>.005?bc*sR*u_ss*(pow(clamp(dot(V,-L+N*.35),0.,1.),3.)*.65+.12)*(.4+.6*sh):vec3(0.))
 +u_ec*ew*(.12+.3*pow(1.-nv,3.))*ao+me;}
 if(u_fd>0.)col=mix(col,u_fc,1.-exp(-u_fd*vd));fc=vec4(agx(col*u_ex),u_op);}`;
+  return { code, fieldUnis };
 }
 
-const MAIN_FS = buildMainFS(null);
+const MAIN_FS = buildMainFS(null).code;
 const buildShPkVS = (inst, pk) => `#version 300 es
-precision highp float;layout(location=0)in vec3 ap;layout(location=3)in vec4 aa;
-${inst ? G_INST : G_SKIN}uniform mat4 ${pk ? 'u_vp' : 'u_lvp'};${G_WU}${pk ? 'uniform float u_pid;flat out uint vpid;' : ''}
-void main(){vec3 wp;float sd=0.,bd=1.;
-${inst ? `vec4 lp=vec4(ap,1.);wp=vec3(dot(i0,lp),dot(i1,lp),dot(i2,lp));sd=im.x;bd=im.y;${pk ? 'vpid=uint(max(0.,floor((im.z>.5?im.z:u_pid)+.5)));' : ''}` : `vec3 lp=ap;if(u_sk!=0){${G_SKIN_M}lp=(sm*vec4(lp,1.)).xyz;}}wp=(u_m*vec4(lp,1.)).xyz;${pk ? 'vpid=uint(max(0.,floor(u_pid+.5)));' : ''}`}
+precision highp float;layout(location=0)in vec3 ap;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;
+${inst ? G_INST : G_SKIN}uniform mat4 ${pk ? 'u_vp' : 'u_lvp'};${G_WU}${pk ? 'uniform float u_pid;flat out uint vpid;' : ''}out vec2 vu;
+void main(){vec3 wp;float sd=0.,bd=1.;vu=au;
+${inst ? `vec4 lp=vec4(ap,1.);wp=vec3(dot(i0,lp),dot(i1,lp),dot(i2,lp));sd=im.x;bd=im.y;${pk ? 'vpid=uint(max(0.,round(im.z>.5?im.z:u_pid)));' : ''}` : `vec3 lp=ap;if(u_sk!=0){${G_SKIN_M}lp=(sm*vec4(lp,1.)).xyz;}}wp=(u_m*vec4(lp,1.)).xyz;${pk ? 'vpid=uint(max(0.,round(u_pid)));' : ''}`}
 ${G_WA}}gl_Position=${pk ? 'u_vp' : 'u_lvp'}*vec4(wp,1.);}`;
-const SHD_FS = `#version 300 es\nprecision highp float;\nvoid main(){}`;
-const PCK_FS = `#version 300 es\nprecision highp float;flat in uint vpid;out vec4 fc;void main(){fc=vec4(float(vpid&255u),float((vpid>>8u)&255u),float((vpid>>16u)&255u),255.)/255.;}`;
+const SHD_FS = `#version 300 es\nprecision highp float;in vec2 vu;uniform sampler2D u_bt;uniform float u_hb,u_acut,u_op;\nvoid main(){if(u_acut>.001&&((u_hb>.5?texture(u_bt,vu).a:1.)*u_op)<u_acut)discard;}`;
+const PCK_FS = `#version 300 es\nprecision highp float;in vec2 vu;flat in uint vpid;uniform sampler2D u_bt;uniform float u_hb,u_acut,u_op;out vec4 fc;void main(){if(u_acut>.001&&((u_hb>.5?texture(u_bt,vu).a:1.)*u_op)<u_acut)discard;fc=vec4(float(vpid&255u),float((vpid>>8u)&255u),float((vpid>>16u)&255u),255.)/255.;}`;
 
-const MAIN_U = 'u_vp u_m u_nm u_t u_ly u_ws u_wd u_pid u_sk u_j u_bt u_hb u_e u_nr u_fr u_av u_gp u_sd u_sc u_si u_sz u_sh u_gc u_fc u_fd u_ai u_ex u_cy u_sm u_lvp u_hs u_sts u_al u_rg u_mt u_em u_ao u_cw u_ec u_cd u_an u_ar u_cc u_cr u_ir u_tr u_op u_th u_ac u_ss'.split(' ');
+const MAIN_U = 'u_vp u_m u_nm u_t u_ly u_ws u_wd u_pid u_sk u_j u_bt u_hb u_e u_nr u_fr u_av u_gp u_sd u_sc u_si u_sz u_sh u_gc u_fc u_fd u_ai u_ex u_cy u_sm u_lvp u_hs u_sts u_al u_rg u_mt u_em u_ao u_cw u_ec u_cd u_an u_ar u_cc u_cr u_ir u_tr u_op u_th u_ac u_ss u_acut'.split(' ');
 const SKY_U = 'u_ivp u_e u_sd u_sc u_si u_sz u_sh u_gc u_cy u_ex u_av'.split(' ');
-const SHD_U = 'u_lvp u_m u_t u_ws u_wd u_sk u_j'.split(' ');
-const PCK_U = 'u_vp u_m u_t u_ws u_wd u_pid u_sk u_j'.split(' ');
+const SHD_U = 'u_lvp u_m u_t u_ws u_wd u_sk u_j u_bt u_hb u_acut u_op'.split(' ');
+const PCK_U = 'u_vp u_m u_t u_ws u_wd u_pid u_sk u_j u_bt u_hb u_acut u_op'.split(' ');
 
 function normMat3(m) {
   const a00 = m[0], a01 = m[4], a02 = m[8], a10 = m[1], a11 = m[5], a12 = m[9], a20 = m[2], a21 = m[6], a22 = m[10];
@@ -161,8 +229,28 @@ export class WebGl2FallbackRenderer {
     this._bnd = resolveBounds(null);
     this._ps = new Set(); this._bs = new Set(); this._vs = new Set(); this._ts = new Set(); this._fs = new Set(); this._rs = new Set();
     this._sB = []; this._sV = []; this._sT = []; this._sk = []; this._cfp = new Map();
+    this._tCache = new Map();
+    this._warnedFeat = new Set();
     this._texP = Promise.resolve();
     this._tel = { backend: 'webgl2', width: 1, height: 1, dpr: 1, drawCalls: 0, triangles: 0, instances: 0, frameTimeMs: 0, fps: 0, aovMode: 'beauty', contextLost: false };
+  }
+
+  _warnOnce(key, msg) {
+    if (this._warnedFeat.has(key)) return;
+    this._warnedFeat.add(key);
+    console?.warn?.(`[Gelatin4 WebGL2] ${msg}`);
+  }
+
+  _checkMatWarnings(rm) {
+    if (!rm || typeof rm !== 'object') return;
+    if (rm.normalTexture) this._warnOnce('normalTexture', 'normalTexture is not supported on WebGL 2 fallback (use WebGPU).');
+    if (rm.metallicRoughnessTexture || rm.ormTexture) this._warnOnce('mrTexture', 'metallicRoughnessTexture/ormTexture is not supported on WebGL 2 fallback (use WebGPU).');
+    if (rm.occlusionTexture) this._warnOnce('occTexture', 'occlusionTexture is not supported on WebGL 2 fallback (use WebGPU).');
+    if (rm.emissiveTexture) this._warnOnce('emTexture', 'emissiveTexture is not supported on WebGL 2 fallback (use WebGPU).');
+    const texRef = rm.texture ?? rm.textureLayer ?? rm.pbrLayer;
+    if (texRef && texRef !== 'none' && texRef !== 'solid') {
+      this._warnOnce('procTex', `Procedural PBR texture "${texRef}" is approximated by its average albedo/roughness on WebGL 2 fallback (full procedural textures require WebGPU).`);
+    }
   }
 
   async init(canvas = null, opts = {}) {
@@ -184,7 +272,11 @@ export class WebGl2FallbackRenderer {
       floatTextures: Boolean(gl?.getExtension('EXT_color_buffer_float')),
       maxTextureSize: gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 0,
       maxVertexAttribs: gl ? gl.getParameter(gl.MAX_VERTEX_ATTRIBS) : 0,
-      computePasses: false, skinning: true, externalTextures: true, aovModes: [...AOV_NAMES],
+      computePasses: false, skinning: true, liveFieldMaterials: true,
+      clusteredLighting: false, maxLights: 0, hdri: false,
+      bloom: false, vignette: false, ssao: false, ssgi: false, ssr: false, taa: false,
+      externalTextures: 'baseColorOnly', pbrTextureSlots: ['baseColorTexture'],
+      aovModes: [...AOV_NAMES],
     };
   }
 
@@ -293,7 +385,7 @@ export class WebGl2FallbackRenderer {
       for (const t of this._sT) { gl.deleteTexture(t); this._ts.delete(t); }
     }
     this._sV = []; this._sB = []; this._sT = []; this._sk = [];
-    this._mc.clear(); this._cfp.clear(); this._objs = []; this._byId.clear(); this._igrp = []; this._idM.clear();
+    this._mc.clear(); this._cfp.clear(); this._tCache.clear(); this._objs = []; this._byId.clear(); this._igrp = []; this._idM.clear();
   }
 
   _stdAttr(gl) {
@@ -331,8 +423,35 @@ export class WebGl2FallbackRenderer {
     if (!this.gl || !fg?.glsl) return null;
     const k = `${inst ? 'i:' : 'm:'}${fg.hash || fg.glsl}`;
     if (this._cfp.has(k)) return this._cfp.get(k);
-    try { const p = this._prog(buildMainVS(inst), buildMainFS(fg.glsl), MAIN_U); this._cfp.set(k, p); return p; }
-    catch (e) { console.warn('[Gelatin4 WebGL2] defineMaterial failed:', e); this._cfp.set(k, null); return null; }
+    try {
+      const built = buildMainFS(fg.glsl, fg);
+      const p = this._prog(buildMainVS(inst), built.code, MAIN_U);
+      p.fieldUnis = built.fieldUnis.map((fu) => ({ ...fu, loc: this.gl.getUniformLocation(p.p, fu.uniName) }));
+      this._cfp.set(k, p);
+      return p;
+    } catch (e) { console.warn('[Gelatin4 WebGL2] defineMaterial failed:', e); this._cfp.set(k, null); return null; }
+  }
+
+  _uFieldUnis(pr, overrides) {
+    if (!pr?.fieldUnis?.length) return;
+    const gl = this.gl, ov = overrides || {};
+    for (let i = 0; i < pr.fieldUnis.length; i++) {
+      const fu = pr.fieldUnis[i];
+      if (!fu.loc) continue;
+      const val = ov[fu.name] !== undefined ? ov[fu.name] : (ov[fu.glslField] !== undefined ? ov[fu.glslField] : fu.defaultValue);
+      if (fu.type === 'bool') gl.uniform1i(fu.loc, val ? 1 : 0);
+      else if (fu.type === 'f32') gl.uniform1f(fu.loc, Number(Array.isArray(val) ? val[0] : (val ?? 0)) || 0);
+      else if (fu.type === 'vec2') {
+        const a = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [val ?? 0, val ?? 0];
+        gl.uniform2f(fu.loc, Number(a[0] ?? 0) || 0, Number(a[1] ?? 0) || 0);
+      } else if (fu.type === 'vec3') {
+        const a = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [val ?? 0, val ?? 0, val ?? 0];
+        gl.uniform3f(fu.loc, Number(a[0] ?? 0) || 0, Number(a[1] ?? 0) || 0, Number(a[2] ?? 0) || 0);
+      } else if (fu.type === 'vec4') {
+        const a = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [val ?? 0, val ?? 0, val ?? 0, val ?? 0];
+        gl.uniform4f(fu.loc, Number(a[0] ?? 0) || 0, Number(a[1] ?? 0) || 0, Number(a[2] ?? 0) || 0, Number(a[3] ?? 0) || 0);
+      }
+    }
   }
 
   _rawMat(o, sm) {
@@ -348,7 +467,7 @@ export class WebGl2FallbackRenderer {
   _upTex(rm, sc, cache, pend, gen) {
     const src = resolveExternalTexSource(rm?.baseColorTexture ?? rm?.albedoTexture, sc);
     if (!src) return null;
-    const ck = src.bytes ?? src.rgba ?? src.bitmap ?? src;
+    const ck = src._key ?? src.bytes ?? src.rgba ?? src.bitmap ?? src;
     if (cache.has(ck)) return cache.get(ck);
     const gl = this.gl, tex = gl.createTexture(); this._ts.add(tex); this._sT.push(tex);
     const info = { tex, srgb: src.srgb !== false, ready: false }; cache.set(ck, info);
@@ -369,10 +488,45 @@ export class WebGl2FallbackRenderer {
       const isI = typeof HTMLImageElement !== 'undefined' && src.bitmap instanceof HTMLImageElement;
       if (!isI || (src.bitmap.complete && src.bitmap.naturalWidth > 0)) upBm(src.bitmap);
       else if (src.bitmap.decode) pend.push(src.bitmap.decode().then(() => { if (!this._dead && !this._lost && gen === this._gen) upBm(src.bitmap); }).catch(() => {}));
+    } else if (src.url && typeof fetch === 'function' && typeof createImageBitmap === 'function') {
+      pend.push(fetch(src.url).then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.blob(); }).then((bl) => createImageBitmap(bl)).then((bm) => { if (!this._dead && !this._lost && gen === this._gen) upBm(bm); bm.close?.(); }).catch((e) => console?.warn?.(`[Gelatin4 WebGL2] Texture fetch failed (${src.url}):`, e?.message ?? e)));
     } else if (src.bytes && typeof createImageBitmap === 'function' && typeof Blob !== 'undefined') {
       pend.push(createImageBitmap(new Blob([src.bytes], { type: src.mimeType })).then((bm) => { if (!this._dead && !this._lost && gen === this._gen) upBm(bm); bm.close?.(); }).catch(() => {}));
     }
     return info;
+  }
+
+  _buildObjEntry(o, i, sm, sc, tCache, pTex, gen) {
+    const id = String(o.id ?? o.name ?? `obj_${i}`), pid = (o.pickId >>> 0) || stablePickId(id);
+    const rmOrig = this._rawMat(o, sm);
+    this._checkMatWarnings(rmOrig);
+    const rawMat = rmOrig ? { ...rmOrig } : {};
+    const mat = resolveMaterialForObject(o, sm), bt = this._upTex(rmOrig, sc, tCache, pTex, gen);
+    if (bt && rmOrig) {
+      if (rmOrig.curvatureWear == null && rmOrig.edgeWear == null && rmOrig.edgeWearStrength == null) mat.curvatureWear = 0;
+      if (rmOrig.cavityDarkening == null && rmOrig.cavityDarken == null && rmOrig.cavityStrength == null) mat.cavityDarkening = 0;
+    }
+    const fp = rmOrig?.fieldGraph?.glsl ? this._fProg(rmOrig.fieldGraph, false) : null;
+    const ly = o.layer ?? mat.layer ?? (mat.transmission > 0.05 ? 'glass' : 'opaque');
+    const pos = o.transform?.pos ? [...o.transform.pos] : [0, 0, 0];
+    const rot = o.transform?.rot ? [...o.transform.rot] : [0, 0, 0];
+    const scale = typeof o.transform?.scale === 'number'
+      ? [o.transform.scale, o.transform.scale, o.transform.scale]
+      : (o.transform?.scale ? [...o.transform.scale] : [1, 1, 1]);
+    const quat = o.transform?.quat ? [...o.transform.quat] : null;
+    const mx = o.matrix ? new Float32Array(o.matrix) : mat4.fromTRS(pos, rot, scale, quat);
+    const gm = this._upMesh(o.mesh), sk = Boolean(o.mesh.joints);
+    return {
+      id, name: o.name ?? id, pid, ly, lc: LAYER_CODES[ly] ?? 0, mi: o.materialIndex ?? i,
+      mid: rmOrig?.id ?? o.materialId ?? (typeof o.material === 'string' ? o.material : null),
+      mname: rmOrig?.name ?? null,
+      rawMat, rawMatRef: rmOrig, rawObj: o, mat, bt, fp,
+      fieldUniforms: rmOrig?.uniforms ? { ...rmOrig.uniforms } : {},
+      trs: { pos, rot, scale, quat },
+      mx, nm: normMat3(mx), negDet: det3ColMajor(mx) < 0,
+      sk, si: sk ? Math.max(0, Math.min(this._sk.length - 1, (o.skinIndex ?? o.skin ?? 0) | 0)) : -1,
+      vis: o.visible !== false, cSh: o.castShadow !== false, gm, oi: i,
+    };
   }
 
   setScene(sc) { this._raw = sc; if (this.gl && !this._lost) this._upScene(sc); }
@@ -387,6 +541,8 @@ export class WebGl2FallbackRenderer {
       objs = sc.objects ?? sc.nodes ?? []; sm = sc.materials ?? null;
       scats = sc.scatterLayers ?? sc.scatter ?? sc.scatters ?? sc.foliage ?? [];
       if (sc.environment || sc.env) this.environment = normalizeEnvironment(sc.environment ?? sc.env);
+      if (Array.isArray(sc.lights) && sc.lights.length) this._warnOnce('lights', 'Dynamic point/spot/directional lights are not supported on WebGL 2 fallback (only sun light is shaded; use WebGPU).');
+      if (sc.environment?.hdri) this._warnOnce('hdri', 'HDRI IBL is not supported on WebGL 2 fallback (use WebGPU).');
     }
     this._sk = (sc.skins?.length ? sc.skins : [{}]).map((sk) => {
       const a = new Float32Array(1024); for (let j = 0; j < 64; j++) { const o = j * 16; a[o] = a[o + 5] = a[o + 10] = a[o + 15] = 1; }
@@ -394,28 +550,15 @@ export class WebGl2FallbackRenderer {
       if (s?.length) a.set(s.subarray(0, Math.min(s.length, 1024)));
       return a;
     });
-    const tCache = new Map(), pTex = []; this._bnd = resolveBounds(sc);
+    const tCache = this._tCache, pTex = []; this._bnd = resolveBounds(sc);
 
     for (let i = 0; i < objs.length; i++) {
       const o = objs[i]; if (!o?.mesh) continue;
-      const id = String(o.id ?? o.name ?? `obj_${i}`), pid = (o.pickId >>> 0) || stablePickId(id);
-      const rm = this._rawMat(o, sm), mat = resolveMaterialForObject(o, sm), bt = this._upTex(rm, sc, tCache, pTex, gen);
-      if (bt && rm) {
-        if (rm.curvatureWear == null && rm.edgeWear == null && rm.edgeWearStrength == null) mat.curvatureWear = 0;
-        if (rm.cavityDarkening == null && rm.cavityDarken == null && rm.cavityStrength == null) mat.cavityDarkening = 0;
-      }
-      const fp = rm?.fieldGraph?.glsl ? this._fProg(rm.fieldGraph, false) : null;
-      const ly = o.layer ?? mat.layer ?? (mat.transmission > 0.05 ? 'glass' : 'opaque');
-      const mx = o.matrix ? new Float32Array(o.matrix) : mat4.fromTRS(o.transform?.pos, o.transform?.rot, o.transform?.scale, o.transform?.quat);
-      const gm = this._upMesh(o.mesh), sk = Boolean(o.mesh.joints);
-      const en = {
-        id, name: o.name ?? id, pid, ly, lc: LAYER_CODES[ly] ?? 0, mi: o.materialIndex ?? i,
-        mid: o.materialId ?? (typeof o.material === 'string' ? o.material : null),
-        mat, bt, fp, mx, nm: normMat3(mx), sk, si: sk ? Math.max(0, Math.min(this._sk.length - 1, (o.skinIndex ?? o.skin ?? 0) | 0)) : -1,
-        vis: o.visible !== false, cSh: o.castShadow !== false, gm, oi: i,
-      };
-      this._objs.push(en); this._byId.set(id, en); this._idM.set(pid, { id, name: en.name, layer: ly, objectIndex: i });
-      if (o.morphWeights && gm.mt?.length) this.updateMorphWeights(i, o.morphWeights);
+      const en = this._buildObjEntry(o, i, sm, sc, tCache, pTex, gen);
+      this._objs.push(en); this._byId.set(en.id, en);
+      if (en.name && en.name !== en.id && !this._byId.has(en.name)) this._byId.set(en.name, en);
+      this._idM.set(en.pid, { id: en.id, name: en.name, layer: en.ly, objectIndex: i });
+      if (o.morphWeights && en.gm.mt?.length) this.updateMorphWeights(i, o.morphWeights);
     }
 
     for (let s = 0; s < scats.length; s++) {
@@ -460,8 +603,12 @@ export class WebGl2FallbackRenderer {
         this._bs.add(iv); this._vs.add(ia); this._sB.push(iv); this._sV.push(ia);
         const brm = (Array.isArray(sc0.materials) && sc0.materials[mi]) || (mi > 0 && Array.isArray(sm) && sm[mi]) || brm0 || (Array.isArray(sm) && sm[mi]) || null;
         this._igrp.push({
-          id, pid, ly, lc: LAYER_CODES[ly] ?? 1, mat: brm ? normalizeMaterial(brm, ly) : bMat,
+          id, pid, ly, lc: LAYER_CODES[ly] ?? 1, mid: brm?.id ?? null, mname: brm?.name ?? null,
+          rawMat: brm ? { ...brm } : {}, rawMatRef: brm,
+          mat: brm ? normalizeMaterial(brm, ly) : bMat,
           bt: this._upTex(brm, sc, tCache, pTex, gen), fp: brm?.fieldGraph?.glsl ? this._fProg(brm.fieldGraph, true) : null,
+          fieldUniforms: brm?.uniforms ? { ...brm.uniforms } : {},
+          maxDist: Number(sc0.maxDistance ?? sc0.maxDrawDist) || 0,
           gm, vao: ia, cnt, cSh: sc0.castShadow !== false,
         });
       }
@@ -470,8 +617,36 @@ export class WebGl2FallbackRenderer {
   }
 
   whenTexturesReady() { return this._texP ?? Promise.resolve(); }
-  updateLights() {}
-  setLights() {}
+  whenHdriReady() { return Promise.resolve(null); }
+  setHDRI(src) {
+    if (src) this._warnOnce('hdri', 'HDRI IBL is not supported on WebGL 2 fallback (use WebGPU).');
+    return Promise.resolve(null);
+  }
+  setTAA(en) {
+    if (en) this._warnOnce('taa', 'TAA is not supported on WebGL 2 fallback (use WebGPU).');
+    return Promise.resolve();
+  }
+  setSSR(en) {
+    if (en) this._warnOnce('ssr', 'SSR is not supported on WebGL 2 fallback (use WebGPU).');
+    return Promise.resolve();
+  }
+  resetTAA() {}
+  expandShadowBounds() {}
+  requestDepthResolve() {}
+  getResolvedDepthView() { return null; }
+  getPrevViewProj() { return null; }
+  hasValidPrevDepth() { return false; }
+
+  updateLights(a) {
+    if ((Array.isArray(a) && a.length > 0) || typeof a === 'number') {
+      this._warnOnce('lights', 'Dynamic point/spot/directional lights are not supported on WebGL 2 fallback (only sun light is shaded; use WebGPU).');
+    }
+  }
+  setLights(lights = []) {
+    if (Array.isArray(lights) && lights.length > 0) {
+      this._warnOnce('lights', 'Dynamic point/spot/directional lights are not supported on WebGL 2 fallback (only sun light is shaded; use WebGPU).');
+    }
+  }
   updateObjectTransform(id, m) { return this.updateTransform(id, m); }
 
   updateSkinMatrices(idx, jm) {
@@ -488,7 +663,8 @@ export class WebGl2FallbackRenderer {
     const o = typeof idx === 'number' ? this._objs[idx] : this._byId.get(String(idx)), gm = o?.gm;
     if (!gm?.bv || !gm.mt?.length) return false;
     const out = o._ms ?? (o._ms = new Float32Array(gm.bv.length)); out.set(gm.bv);
-    for (let t = 0; t < Math.min(4, gm.mt.length); t++) {
+    const nTargets = Math.min(wts.length, gm.mt.length);
+    for (let t = 0; t < nTargets; t++) {
       const w = wts[t] ?? 0; if (Math.abs(w) <= 1e-5) continue;
       const tg = gm.mt[t], dp = tg?.positions ?? tg?.positionDeltas ?? tg, dn = tg?.normals ?? tg?.normalDeltas;
       for (let v = 0; v < gm.vc; v++) {
@@ -501,29 +677,216 @@ export class WebGl2FallbackRenderer {
     return true;
   }
 
+  _matchMatEntry(e, idOrIdx) {
+    if (typeof idOrIdx === 'number') return e.mi === idOrIdx || e.oi === idOrIdx;
+    const s = String(idOrIdx);
+    return e.id === s || e.name === s || e.mid === s || e.mname === s;
+  }
+
   updateMaterial(idOrIdx, patch) {
     if (!patch || typeof patch !== 'object') return false;
+    warnUnknownKeys(patch, KNOWN_MATERIAL_KEYS, 'updateMaterial');
+    this._checkMatWarnings(patch);
+    const pend = [];
     let u = false;
-    for (const o of this._objs) if (o.id === idOrIdx || o.name === idOrIdx || o.mid === idOrIdx || o.mi === idOrIdx || o.oi === idOrIdx) {
-      o.mat = normalizeMaterial({ ...o.mat, ...patch }, patch.layer ?? o.ly);
-      if (patch.layer) { o.ly = patch.layer; o.lc = LAYER_CODES[patch.layer] ?? 0; }
-      u = true;
+    const applyPatch = (entry, inst) => {
+      const rm = entry.rawMat ?? (entry.rawMat = {});
+      Object.assign(rm, patch);
+      if (patch.baseColor !== undefined || patch.color !== undefined || patch.albedo !== undefined) {
+        const c = patch.baseColor ?? patch.color ?? patch.albedo;
+        rm.baseColor = rm.color = rm.albedo = c;
+      }
+      if (patch.metallic !== undefined || patch.metalness !== undefined) rm.metallic = rm.metalness = patch.metallic ?? patch.metalness;
+      if (patch.opacity !== undefined || patch.alpha !== undefined) rm.opacity = rm.alpha = patch.opacity ?? patch.alpha;
+      if (patch.alphaCutoff !== undefined || patch.alphaCutout !== undefined) rm.alphaCutoff = rm.alphaCutout = patch.alphaCutoff ?? patch.alphaCutout;
+      if (patch.albedoTexture !== undefined && patch.baseColorTexture === undefined) rm.baseColorTexture = patch.albedoTexture;
+      if (entry.rawMatRef && entry.rawMatRef !== rm) {
+        Object.assign(entry.rawMatRef, patch);
+        if (patch.baseColor !== undefined || patch.color !== undefined || patch.albedo !== undefined) {
+          const c = patch.baseColor ?? patch.color ?? patch.albedo;
+          entry.rawMatRef.baseColor = entry.rawMatRef.color = entry.rawMatRef.albedo = c;
+        }
+      }
+      const nextLy = patch.layer ?? (patch.kind === 'glass' ? 'glass' : patch.kind === 'water' ? 'water' : ((patch.transmission ?? rm.transmission ?? 0) > 0.05 ? 'glass' : entry.ly));
+      entry.mat = normalizeMaterial(rm, nextLy);
+      entry.ly = entry.mat.layer;
+      entry.lc = LAYER_CODES[entry.ly] ?? 0;
+      if (this.gl && !this._lost && (Object.hasOwn(patch, 'baseColorTexture') || Object.hasOwn(patch, 'albedoTexture'))) {
+        entry.bt = this._upTex(rm, this._raw, this._tCache, pend, this._gen);
+      }
+      if (patch.fieldGraph?.glsl && this.gl && !this._lost) {
+        entry.fp = this._fProg(patch.fieldGraph, inst);
+      }
+      if (patch.uniforms) {
+        entry.fieldUniforms = { ...(entry.fieldUniforms || {}), ...patch.uniforms };
+      }
+    };
+    for (const o of this._objs) {
+      if (this._matchMatEntry(o, idOrIdx)) { applyPatch(o, false); u = true; }
     }
-    for (const g of this._igrp) if (g.id === idOrIdx) { g.mat = normalizeMaterial({ ...g.mat, ...patch }, patch.layer ?? g.ly); u = true; }
+    for (const g of this._igrp) {
+      if (this._matchMatEntry(g, idOrIdx)) { applyPatch(g, true); u = true; }
+    }
+    if (pend.length) {
+      const prev = this._texP ?? Promise.resolve();
+      this._texP = Promise.all([prev, ...pend]).then(() => {});
+    }
+    if (!u) console?.warn?.(`[Gelatin4 WebGL2] Unknown material/object "${idOrIdx}" in updateMaterial.`);
     return u;
   }
 
-  updateTransform(idOrIdx, tm) {
-    const o = typeof idOrIdx === 'number' ? this._objs[idOrIdx] : this._byId.get(String(idOrIdx));
-    if (!o || !tm) return false;
-    o.mx = (ArrayBuffer.isView(tm) || Array.isArray(tm)) ? new Float32Array(tm) : mat4.fromTRS(tm.pos, tm.rot, tm.scale, tm.quat);
-    o.nm = normMat3(o.mx); return true;
+  setUniform(matIdOrIdx, nameOrMap, value) {
+    const patch = (typeof nameOrMap === 'object' && nameOrMap !== null) ? nameOrMap : { [String(nameOrMap)]: value };
+    let u = false;
+    for (const o of this._objs) {
+      if (this._matchMatEntry(o, matIdOrIdx)) {
+        o.fieldUniforms = { ...(o.fieldUniforms || {}), ...patch };
+        if (o.rawMat) o.rawMat.uniforms = { ...(o.rawMat.uniforms || {}), ...patch };
+        if (o.rawMatRef) o.rawMatRef.uniforms = { ...(o.rawMatRef.uniforms || {}), ...patch };
+        u = true;
+      }
+    }
+    for (const g of this._igrp) {
+      if (this._matchMatEntry(g, matIdOrIdx)) {
+        g.fieldUniforms = { ...(g.fieldUniforms || {}), ...patch };
+        if (g.rawMat) g.rawMat.uniforms = { ...(g.rawMat.uniforms || {}), ...patch };
+        if (g.rawMatRef) g.rawMatRef.uniforms = { ...(g.rawMatRef.uniforms || {}), ...patch };
+        u = true;
+      }
+    }
+    if (!u) console?.warn?.(`[Gelatin4 WebGL2] Unknown material/object "${matIdOrIdx}" in setUniform.`);
+    return u;
   }
 
-  setEnvironment(p) { this.environment = normalizeEnvironment(typeof p === 'string' ? p : { ...this.environment, ...p }); }
+  _resolveObj(idOrIdx) {
+    if (typeof idOrIdx === 'number') return this._objs.find((x) => x.oi === idOrIdx) ?? this._objs[idOrIdx] ?? null;
+    return this._byId.get(String(idOrIdx)) ?? null;
+  }
+
+  updateTransform(idOrIdx, tm) {
+    const o = this._resolveObj(idOrIdx);
+    if (!o || !tm) {
+      if (!o) console?.warn?.(`[Gelatin4 WebGL2] Unknown object "${idOrIdx}" in updateTransform.`);
+      return false;
+    }
+    if (ArrayBuffer.isView(tm) || Array.isArray(tm)) {
+      if (tm.length < 16) return false;
+      for (let k = 0; k < 16; k++) if (!Number.isFinite(tm[k])) return false;
+      o.mx = new Float32Array(tm);
+    } else {
+      const prev = o.trs ?? { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1], quat: null };
+      const pos = tm.pos ?? prev.pos;
+      const rawSc = tm.scale !== undefined ? tm.scale : prev.scale;
+      const scale = typeof rawSc === 'number' ? [rawSc, rawSc, rawSc] : rawSc;
+      let rot = prev.rot, quat = prev.quat;
+      if (tm.quat !== undefined) { quat = tm.quat; if (tm.rot !== undefined) rot = tm.rot; }
+      else if (tm.rot !== undefined) { rot = tm.rot; quat = null; }
+      o.trs = { pos: [pos[0], pos[1], pos[2]], rot: [rot[0], rot[1], rot[2]], scale: [scale[0], scale[1], scale[2]], quat: quat ? [quat[0], quat[1], quat[2], quat[3]] : null };
+      o.mx = mat4.fromTRS(o.trs.pos, o.trs.rot, o.trs.scale, o.trs.quat);
+    }
+    o.nm = normMat3(o.mx);
+    o.negDet = det3ColMajor(o.mx) < 0;
+    if (o.rawObj) {
+      o.rawObj.matrix = new Float32Array(o.mx);
+      if (o.trs) o.rawObj.transform = { pos: [...o.trs.pos], rot: [...o.trs.rot], scale: [...o.trs.scale], quat: o.trs.quat ? [...o.trs.quat] : null };
+    }
+    return true;
+  }
+
+  setVisible(idOrIdx, visible) {
+    const o = this._resolveObj(idOrIdx);
+    if (!o) { console?.warn?.(`[Gelatin4 WebGL2] Unknown object "${idOrIdx}" in setVisible.`); return false; }
+    o.vis = Boolean(visible);
+    if (o.rawObj) o.rawObj.visible = o.vis;
+    return true;
+  }
+
+  addObject(obj) {
+    if (!this.gl || this._lost || !obj?.mesh) return -1;
+    const sm = this._raw?.materials ?? null;
+    const i = this._objs.length;
+    const pTex = [];
+    const en = this._buildObjEntry(obj, i, sm, this._raw, this._tCache, pTex, this._gen);
+    this._objs.push(en);
+    this._byId.set(en.id, en);
+    if (en.name && en.name !== en.id && !this._byId.has(en.name)) this._byId.set(en.name, en);
+    this._idM.set(en.pid, { id: en.id, name: en.name, layer: en.ly, objectIndex: i });
+    if (Array.isArray(this._raw?.objects) && !this._raw.objects.includes(obj)) this._raw.objects.push(obj);
+    if (pTex.length) this._texP = Promise.all([this._texP ?? Promise.resolve(), ...pTex]).then(() => {});
+    return i;
+  }
+
+  removeObject(idOrIdx) {
+    const o = this._resolveObj(idOrIdx);
+    if (!o) { console?.warn?.(`[Gelatin4 WebGL2] Unknown object "${idOrIdx}" in removeObject.`); return false; }
+    const idx = this._objs.indexOf(o);
+    if (idx >= 0) this._objs.splice(idx, 1);
+    if (this._byId.get(o.id) === o) this._byId.delete(o.id);
+    if (o.name && this._byId.get(o.name) === o) this._byId.delete(o.name);
+    this._idM.delete(o.pid);
+    if (Array.isArray(this._raw?.objects)) {
+      const si = this._raw.objects.findIndex((x) => x && (x === o.rawObj || x.id === o.id));
+      if (si >= 0) this._raw.objects.splice(si, 1);
+    }
+    return true;
+  }
+
+  updateMesh(idOrIdx, mesh) {
+    if (!this.gl || this._lost || !mesh?.positions) return false;
+    const o = this._resolveObj(idOrIdx);
+    if (!o) { console?.warn?.(`[Gelatin4 WebGL2] Unknown object "${idOrIdx}" in updateMesh.`); return false; }
+    o.gm = this._upMesh(mesh);
+    if (o.rawObj) o.rawObj.mesh = mesh;
+    return true;
+  }
+  setMesh(idOrIdx, mesh) { return this.updateMesh(idOrIdx, mesh); }
+
+  updateTexture(matIdOrIdx, slotOrSrc, maybeSrc) {
+    const SLOT_MAP = {
+      baseColor: 'baseColorTexture', baseColorTexture: 'baseColorTexture',
+      albedo: 'baseColorTexture', albedoTexture: 'baseColorTexture',
+      normal: 'normalTexture', normalTexture: 'normalTexture',
+      mr: 'metallicRoughnessTexture', orm: 'metallicRoughnessTexture',
+      metallicRoughness: 'metallicRoughnessTexture', metallicRoughnessTexture: 'metallicRoughnessTexture', ormTexture: 'metallicRoughnessTexture',
+      occ: 'occlusionTexture', occlusion: 'occlusionTexture', occlusionTexture: 'occlusionTexture',
+      emissive: 'emissiveTexture', emissiveTexture: 'emissiveTexture',
+      trans: 'transmissionTexture', transmission: 'transmissionTexture', transmissionTexture: 'transmissionTexture',
+    };
+    let slot = 'baseColorTexture', rawSrc = slotOrSrc;
+    if (typeof slotOrSrc === 'string' && (maybeSrc !== undefined || Object.hasOwn(SLOT_MAP, slotOrSrc))) {
+      slot = SLOT_MAP[slotOrSrc] ?? slotOrSrc;
+      rawSrc = maybeSrc;
+    }
+    if (slot !== 'baseColorTexture') {
+      this._warnOnce(slot, `${slot} is not supported on WebGL 2 fallback (use WebGPU).`);
+      return false;
+    }
+    return this.updateMaterial(matIdOrIdx, { baseColorTexture: rawSrc });
+  }
+  setTexture(matIdOrIdx, slotOrSrc, maybeSrc) { return this.updateTexture(matIdOrIdx, slotOrSrc, maybeSrc); }
+
+  setEnvironment(p) {
+    if (p && typeof p === 'object') {
+      if (p.hdri) this._warnOnce('hdri', 'HDRI IBL is not supported on WebGL 2 fallback (use WebGPU).');
+      if (Array.isArray(p.lights) && p.lights.length) this._warnOnce('lights', 'Dynamic lights are not supported on WebGL 2 fallback (use WebGPU).');
+      if (typeof p.bloomStrength === 'number' && p.bloomStrength > 0.001) this._warnOnce('bloom', 'Bloom post-process is not supported on WebGL 2 fallback (use WebGPU).');
+      if (typeof p.vignette === 'number' && p.vignette > 0.001) this._warnOnce('vignette', 'Vignette post-process is not supported on WebGL 2 fallback (use WebGPU).');
+    }
+    this.environment = normalizeEnvironment(p, this.environment);
+  }
+
   setAOVMode(m) {
-    if (typeof m === 'number') { const i = Math.max(0, Math.min(7, m | 0)); this.aovCode = i; this.aovMode = AOV_NAMES[i]; }
-    else if (typeof m === 'string' && m in WEBGL2_AOV_MODES) { this.aovMode = m; this.aovCode = WEBGL2_AOV_MODES[m]; }
+    if (typeof m === 'number') {
+      const i = Math.max(0, Math.min(7, m | 0));
+      this.aovCode = i; this.aovMode = AOV_NAMES[i];
+    } else if (typeof m === 'string') {
+      const key = Object.hasOwn(WEBGL2_AOV_MODES, m) ? m : AOV_NAMES.find((x) => x.toLowerCase() === m.toLowerCase());
+      if (!key) {
+        console?.warn?.(`[Gelatin4 WebGL2] Unknown AOV mode "${m}" (valid: ${AOV_NAMES.join(', ')}).`);
+        return;
+      }
+      this.aovMode = key; this.aovCode = WEBGL2_AOV_MODES[key];
+    }
     this._tel.aovMode = this.aovMode;
   }
   resize(w, h, dpr = 1) {
@@ -548,16 +911,25 @@ export class WebGl2FallbackRenderer {
     const gl = this.gl, u = pr.u, e = this.environment;
     this._uSky(u, cam);
     gl.uniformMatrix4fv(u.u_vp, false, cam.viewProjGL); gl.uniform1f(u.u_nr, cam.near ?? 0.05); gl.uniform1f(u.u_fr, cam.far ?? 1000);
-    gl.uniform1f(u.u_t, t); gl.uniform1f(u.u_ws, e.windStrength); gl.uniform3fv(u.u_wd, e.windDir);
+    gl.uniform1f(u.u_t, t); gl.uniform1f(u.u_ws, e.windStrength); gl.uniform3fv(u.u_wd, windVec3(e.windDir));
     gl.uniform3fv(u.u_fc, e.fogColor); gl.uniform1f(u.u_fd, e.fogDensity); gl.uniform1f(u.u_ai, e.ambientIntensity);
     gl.uniformMatrix4fv(u.u_lvp, false, lvp); gl.uniform1f(u.u_hs, this._sTex ? 1 : 0);
-    gl.uniform2f(u.u_sts, 1 / this.shadowSize, 1 / this.shadowSize);
+    gl.uniform2f(u.u_sts, 1 / Math.max(1, this.shadowSize), 1 / Math.max(1, this.shadowSize));
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this._sTex); gl.uniform1i(u.u_sm, 0); gl.uniform1i(u.u_bt, 1);
   }
 
   _uSkin(u, o) {
     const gl = this.gl;
     if (o.sk && this._sk[o.si]) { gl.uniform1i(u.u_sk, 1); gl.uniformMatrix4fv(u.u_j, false, this._sk[o.si]); } else gl.uniform1i(u.u_sk, 0);
+  }
+
+  _uCutout(u, m, tex = null) {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tex?.ready ? tex.tex : this._wTex);
+    gl.uniform1i(u.u_bt, 1);
+    gl.uniform1f(u.u_hb, tex?.ready ? (tex.srgb === false ? 2 : 1) : 0);
+    gl.uniform1f(u.u_acut, m.alphaCutoff ?? 0);
+    gl.uniform1f(u.u_op, m.opacity ?? 1);
   }
 
   _uMat(u, m, lc, gp, tex = null) {
@@ -571,28 +943,38 @@ export class WebGl2FallbackRenderer {
     gl.uniform1f(u.u_cc, m.clearcoat); gl.uniform1f(u.u_cr, m.clearcoatRoughness); gl.uniform1f(u.u_ir, m.ior);
     gl.uniform1f(u.u_tr, m.transmission); gl.uniform1f(u.u_op, m.opacity); gl.uniform1f(u.u_th, m.thickness);
     gl.uniform3fv(u.u_ac, m.attenuationColor); gl.uniform1f(u.u_ss, m.subsurface);
+    gl.uniform1f(u.u_acut, m.alphaCutoff ?? 0);
   }
 
   render(camera, t = 0) {
-    if (this._dead || this._lost || !this.gl) return;
+    if (this._dead || this._lost || !this.gl) return false;
     const t0 = performance.now(), gl = this.gl; this._cam = camera; this._lt = t;
-    let dc = 0, tris = 0, insts = 0; const lvp = this._lvp(), e = this.environment;
+    let dc = 0, tris = 0, insts = 0; const lvp = this._lvp(), e = this.environment, wv3 = windVec3(e.windDir);
+    const setCull = (ds, negDet) => {
+      if (ds) gl.disable(gl.CULL_FACE);
+      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(negDet ? gl.CW : gl.CCW); }
+    };
 
     if (this._sFbo && this.aovCode === 0) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._sFbo); gl.viewport(0, 0, this.shadowSize, this.shadowSize);
       gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LEQUAL); gl.clear(gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
-      const setS = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_lvp, false, lvp); gl.uniform1f(u.u_t, t); gl.uniform1f(u.u_ws, e.windStrength); gl.uniform3fv(u.u_wd, e.windDir); return u; };
+      const setS = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_lvp, false, lvp); gl.uniform1f(u.u_t, t); gl.uniform1f(u.u_ws, e.windStrength); gl.uniform3fv(u.u_wd, wv3); return u; };
       const su = setS(this._getP('_pSh'));
       for (const o of this._objs) {
         if (!o.vis || !o.cSh || o.ly === 'water' || o.ly === 'glass') continue;
-        gl.uniformMatrix4fv(su.u_m, false, o.mx); this._uSkin(su, o);
+        setCull(o.mat.doubleSided || o.ly === 'cutout' || (o.mat.alphaCutoff ?? 0) > 0.001, o.negDet);
+        gl.uniformMatrix4fv(su.u_m, false, o.mx); this._uSkin(su, o); this._uCutout(su, o.mat, o.bt);
         gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0); dc++; tris += o.gm.tc;
       }
       if (this._igrp.length) {
-        setS(this._getP('_pShI')); gl.disable(gl.CULL_FACE);
-        for (const g of this._igrp) { if (!g.cSh) continue; gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); dc++; tris += g.gm.tc * g.cnt; }
+        const siu = setS(this._getP('_pShI')); gl.disable(gl.CULL_FACE);
+        for (const g of this._igrp) {
+          if (!g.cSh) continue;
+          this._uCutout(siu, g.mat, g.bt);
+          gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); dc++; tris += g.gm.tc * g.cnt;
+        }
       }
+      gl.frontFace(gl.CCW);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
@@ -605,16 +987,16 @@ export class WebGl2FallbackRenderer {
     gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
     const glass = [], wboit = []; let act = this._pM, mu = act.u;
     gl.useProgram(act.p); this._uCom(act, camera, lvp, t);
-    const cull = (ds) => { if (ds) gl.disable(gl.CULL_FACE); else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); } };
     for (const o of this._objs) {
       if (!o.vis) continue;
       if (o.ly === 'glass' || o.mat.transmission > 0.05) { glass.push(o); continue; }
       if (o.ly === 'wboit' || o.mat.opacity < 0.98) { wboit.push(o); continue; }
       const tp = o.fp || this._pM;
       if (tp !== act) { act = tp; gl.useProgram(tp.p); this._uCom(tp, camera, lvp, t); mu = tp.u; }
-      cull(o.mat.doubleSided || o.ly === 'cutout' || o.ly === 'water');
+      setCull(o.mat.doubleSided || o.ly === 'cutout' || o.ly === 'water' || (o.mat.alphaCutoff ?? 0) > 0.001, o.negDet);
       gl.uniformMatrix4fv(mu.u_m, false, o.mx); gl.uniformMatrix3fv(mu.u_nm, false, o.nm); gl.uniform1f(mu.u_pid, o.pid);
       this._uSkin(mu, o); this._uMat(mu, o.mat, o.lc, 0, o.bt);
+      if (tp.fieldUnis?.length) this._uFieldUnis(tp, o.fieldUniforms);
       gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0); dc++; tris += o.gm.tc; insts++;
     }
 
@@ -623,8 +1005,9 @@ export class WebGl2FallbackRenderer {
       for (const g of this._igrp) {
         const tp = g.fp || this._getP('_pMI');
         if (tp !== ip) { ip = tp; gl.useProgram(tp.p); this._uCom(tp, camera, lvp, t); iu = tp.u; }
-        cull(g.mat.doubleSided || g.ly === 'cutout');
+        setCull(g.mat.doubleSided || g.ly === 'cutout' || (g.mat.alphaCutoff ?? 0) > 0.001, false);
         gl.uniform1f(iu.u_pid, g.pid); this._uMat(iu, g.mat, g.lc, 0, g.bt);
+        if (tp.fieldUnis?.length) this._uFieldUnis(tp, g.fieldUniforms);
         gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); dc++; tris += g.gm.tc * g.cnt; insts += g.cnt;
       }
     }
@@ -635,6 +1018,7 @@ export class WebGl2FallbackRenderer {
       gl.useProgram(this._pM.p); this._uCom(this._pM, camera, lvp, t); const gu = this._pM.u;
       gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
       for (const o of glass) {
+        gl.frontFace(o.negDet ? gl.CW : gl.CCW);
         gl.uniformMatrix4fv(gu.u_m, false, o.mx); gl.uniformMatrix3fv(gu.u_nm, false, o.nm); gl.uniform1f(gu.u_pid, o.pid);
         this._uSkin(gu, o); gl.bindVertexArray(o.gm.vao); gl.enable(gl.CULL_FACE);
         gl.cullFace(gl.FRONT); this._uMat(gu, o.mat, o.lc, this.aovCode === 0 ? 1 : 0, o.bt); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0);
@@ -643,43 +1027,56 @@ export class WebGl2FallbackRenderer {
       }
       gl.disable(gl.CULL_FACE);
       for (const o of wboit) {
-        gl.uniformMatrix4fv(gu.u_m, false, o.mx); gl.uniformMatrix3fv(gu.u_nm, false, o.nm); gl.uniform1f(gu.u_pid, o.pid);
-        this._uSkin(gu, o); this._uMat(gu, o.mat, o.lc, 0, o.bt);
+        const tp = o.fp || this._pM;
+        gl.useProgram(tp.p); this._uCom(tp, camera, lvp, t);
+        const wu = tp.u;
+        gl.uniformMatrix4fv(wu.u_m, false, o.mx); gl.uniformMatrix3fv(wu.u_nm, false, o.nm); gl.uniform1f(wu.u_pid, o.pid);
+        this._uSkin(wu, o); this._uMat(wu, o.mat, o.lc, 0, o.bt);
+        if (tp.fieldUnis?.length) this._uFieldUnis(tp, o.fieldUniforms);
         gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0); dc++; tris += o.gm.tc; insts++;
       }
       gl.depthMask(true); gl.disable(gl.BLEND); gl.cullFace(gl.BACK);
     }
 
+    gl.frontFace(gl.CCW);
     gl.bindVertexArray(null);
     const ms = performance.now() - t0;
     this._tel.drawCalls = dc; this._tel.triangles = tris; this._tel.instances = insts;
     this._tel.frameTimeMs = ms; this._tel.fps = ms > 0 ? Math.min(240, 1000 / Math.max(ms, 1)) : 60;
+    return true;
   }
 
   async pickAt(x, y, cam = this._cam) {
-    if (this._dead || this._lost || !this.gl || !cam || !this._pickFbo(this.width, this.height)) return null;
-    const gl = this.gl, px = Math.max(0, Math.min(this.width - 1, Math.floor(x))), py = Math.max(0, Math.min(this.height - 1, Math.floor(y))), glY = this.height - 1 - py;
+    const px = Math.max(0, Math.min(this.width - 1, Math.floor(x || 0))), py = Math.max(0, Math.min(this.height - 1, Math.floor(y || 0)));
+    const miss = { hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: px, y: py };
+    if (this._dead || this._lost || !this.gl || !cam || !this._pickFbo(this.width, this.height)) return miss;
+    const gl = this.gl, glY = this.height - 1 - py, wv3 = windVec3(this.environment.windDir);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this._pFbo); gl.viewport(0, 0, this.width, this.height);
     gl.enable(gl.SCISSOR_TEST); gl.scissor(px, glY, 1, 1); gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LEQUAL);
     gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    const setP = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_vp, false, cam.viewProjGL); gl.uniform1f(u.u_t, this._lt); gl.uniform1f(u.u_ws, this.environment.windStrength); gl.uniform3fv(u.u_wd, this.environment.windDir); return u; };
+    const setP = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_vp, false, cam.viewProjGL); gl.uniform1f(u.u_t, this._lt); gl.uniform1f(u.u_ws, this.environment.windStrength); gl.uniform3fv(u.u_wd, wv3); return u; };
     const pu = setP(this._getP('_pPk'));
     for (const o of this._objs) {
       if (!o.vis) continue;
-      if (o.mat.doubleSided || o.ly !== 'opaque') gl.disable(gl.CULL_FACE); else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); }
-      gl.uniformMatrix4fv(pu.u_m, false, o.mx); gl.uniform1f(pu.u_pid, o.pid); this._uSkin(pu, o);
+      if (o.mat.doubleSided || o.ly !== 'opaque' || (o.mat.alphaCutoff ?? 0) > 0.001) gl.disable(gl.CULL_FACE);
+      else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(o.negDet ? gl.CW : gl.CCW); }
+      gl.uniformMatrix4fv(pu.u_m, false, o.mx); gl.uniform1f(pu.u_pid, o.pid); this._uSkin(pu, o); this._uCutout(pu, o.mat, o.bt);
       gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0);
     }
     if (this._igrp.length) {
       const iu = setP(this._getP('_pPkI')); gl.disable(gl.CULL_FACE);
-      for (const g of this._igrp) { gl.uniform1f(iu.u_pid, g.pid); gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); }
+      for (const g of this._igrp) {
+        gl.uniform1f(iu.u_pid, g.pid); this._uCutout(iu, g.mat, g.bt);
+        gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt);
+      }
     }
     const px4 = new Uint8Array(4); gl.readPixels(px, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px4);
+    gl.frontFace(gl.CCW);
     gl.disable(gl.SCISSOR_TEST); gl.bindVertexArray(null); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     const pid = (px4[0] | (px4[1] << 8) | (px4[2] << 16)) >>> 0;
-    if (!pid) return null;
+    if (!pid) return miss;
     const m = this._idM.get(pid) ?? { id: `pick_${pid}`, name: `pick_${pid}`, layer: 'opaque', objectIndex: -1 };
-    return { pickId: pid, id: m.id, name: m.name, layer: m.layer, objectIndex: m.objectIndex, x: px, y: py };
+    return { hit: true, pickId: pid, id: m.id, objectId: m.id, name: m.name, layer: m.layer, objectIndex: m.objectIndex, x: px, y: py };
   }
 
   getTelemetry() { return { ...this._tel, capabilities: this.capabilities() }; }
@@ -695,8 +1092,12 @@ export class WebGl2FallbackRenderer {
       for (const f of this._fs) gl.deleteFramebuffer(f);
       for (const r of this._rs) gl.deleteRenderbuffer(r);
       for (const p of this._ps) gl.deleteProgram(p);
+      // GPU-36: Release context on viewer-owned canvases so repeated mount/dispose never evicts live contexts
+      if (this.opts.ownsCanvas !== false) {
+        try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch {}
+      }
     }
-    for (const s of [this._vs, this._bs, this._ts, this._fs, this._rs, this._ps, this._mc, this._cfp, this._byId, this._idM]) s.clear();
+    for (const s of [this._vs, this._bs, this._ts, this._fs, this._rs, this._ps, this._mc, this._cfp, this._tCache, this._byId, this._idM]) s.clear();
     this._sB = []; this._sV = []; this._sT = []; this._sk = []; this._objs = []; this._igrp = []; this._raw = this._cam = this._wTex = this.gl = null;
   }
 }

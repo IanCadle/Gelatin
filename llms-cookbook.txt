@@ -2,8 +2,9 @@
 
 ESM, right-handed Y-up metres, CCW outward winding, zero external assets.
 - `fbm`, `ridged`, `noise`/`noise3D`, `voronoi` return `[0, 1]`.
-- `defineMaterial()` compiles 1 graph to live WebGPU WGSL + WebGL 2 GLSL 300 es + CPU JS; `height` generates micro-bump normals.
+- `defineMaterial()` compiles 1 graph to live WebGPU WGSL + WebGL 2 GLSL 300 es + lazy CSP-safe CPU JS; `height` generates micro-bump normals.
 - Dielectric linear luminance in `[0.03, 0.90]`. Glass needs `layer: 'glass'`, `depthWrite: false`, physical `ior` (`1.33`–`1.77`).
+- Recipes marked **(WebGPU only)** require the WebGPU backend (`addComputePass` returns `null`; `attachMeshletRuntime` and `createParticleSystem` warn once and return `{ supported: false }` on WebGL 2 / Software fallbacks).
 
 ## Part 1 — Custom Procedural Materials (`import { defineMaterial } from '@gelatin/engine/field'`)
 
@@ -69,8 +70,9 @@ const brushedTitanium = {
 
 ### 6. Patinated Verdigris Copper
 ```js
-const verdigrisCopper = defineMaterial(({ pos, curvature, cavity, fbm, mix, smoothstep, color }) => {
-  const n = fbm(pos.mul(5.5), 4), pat = smoothstep(0.38, 0.72, cavity.neg().add(1).mul(0.65).add(n.mul(0.55)).sub(curvature.mul(0.5)));
+const verdigrisCopper = defineMaterial(({ pos, curvature, cavity, fbm, ridged, mix, smoothstep, color }) => {
+  const n = fbm(pos.mul(4.5), 4), cr = ridged(pos.mul(2.8), 3);
+  const pat = smoothstep(0.32, 0.68, cavity.neg().add(1).mul(0.55).add(n.mul(0.82)).add(cr.mul(0.3)).sub(curvature.mul(0.3)));
   return {
     color: mix(mix(color('#a45a36'), color('#d5885b'), curvature.mul(0.5).add(0.25)), mix(color('#3d7f6d'), color('#67a690'), n), pat),
     roughness: mix(0.24, 0.8, pat), metallic: mix(0.95, 0.05, pat), height: pat.mul(0.22).add(n.mul(0.12)),
@@ -106,7 +108,7 @@ const magma = defineMaterial(({ pos, time, ridged, fbm, mix, smoothstep, sin, co
 
 ### 9. Eroded Island Terrain & Synchronized Ocean
 ```js
-import { createScene, geom, erodeHeightfieldWasm, sampleOceanHeight } from '@gelatin/engine';
+import { createScene, geom, mountViewer, erodeHeightfieldWasm, sampleOceanHeight } from '@gelatin/engine';
 const s = 129, sz = 120, raw = new Float32Array(s * s);
 for (let z = 0; z < s; z++) for (let x = 0; x < s; x++) {
   const nx = (x / (s - 1)) * 2 - 1, nz = (z / (s - 1)) * 2 - 1;
@@ -116,6 +118,7 @@ const er = erodeHeightfieldWasm(raw, s, { cellSize: sz / (s - 1), steps: 32, rai
 const scene = createScene({ preset: 'coastal', waterLevel: 0, windSpeed: 8.5 });
 scene.add('island', geom.terrainMesh(er.height, er.moisture, er.curvature, { size: sz, waterLevel: 0, uvTile: 16 }), { id: 'cliff', texture: 'basalt', shorelineWetness: 0.85, moss: 0.55, triplanar: true });
 scene.add('ocean', geom.plane(320, 320, 96, 96), { id: 'water', kind: 'water', layer: 'water' });
+await mountViewer('#stage', scene, { camera: { eye: [80, 45, 80], target: [0, 4, 0] } }); // frame island clearly inside coastal fog
 const buoyY = sampleOceanHeight(24, -18, 1.5, 8.5, 0); // 1:1 GPU Gerstner wave height
 ```
 
@@ -142,17 +145,43 @@ scene.add('a', gA, { id: 'brass', texture: 'brass', metallic: 0.96, roughness: 0
 scene.add('b', gB, { id: 'steel', texture: 'titanium', metallic: 0.98, roughness: 0.18 }, { matrix: r.b.matrix });
 ```
 
-### 12. Sculpted 3D Tree & 25K GPU-Culled Grass
+### 12. Procedural Tree & Swaying Grass Clump (Building-Block Composition)
 ```js
-import { createScene, createPRNG, geom, packCompactScatterFlat } from '@gelatin/engine';
-const scene = createScene({ preset: 'coastal' });
-const { trunkMesh, canopyMesh } = geom.tree3D({ seed: 11, height: 7.2, spread: 3.1, style: 'coastal_pine', windLean: [0.25, 0.1] });
-scene.add('trunk', trunkMesh, { id: 'bark', texture: 'bark', roughness: 0.88 });
-scene.add('canopy', canopyMesh, { id: 'leaves', texture: 'foliage', doubleSided: true, wind: 0.65, sss: 0.45 });
-const n = 25000, rng = createPRNG(99), pos = new Float32Array(n * 3), sc = new Float32Array(n), ry = new Float32Array(n);
-for (let i = 0; i < n; i++) { pos.set([rng.range(-35, 35), 0, rng.range(-35, 35)], i * 3); sc[i] = rng.range(0.75, 1.45); ry[i] = rng.range(0, 6.283); }
-scene.addScatter('grass', geom.grassClump({ blades: 7, height: 0.45 }), { id: 'g', color: '#466a2c', roughness: 0.68, doubleSided: true, wind: 0.85, sss: 0.4 }, packCompactScatterFlat({ count: n, positions: pos, scales: sc, rotY: ry, bends: 0.55 }), n, { maxDistance: 120 });
+import { geom, createPRNG } from '@gelatin/engine';
+
+// A tree from engine building blocks: branches are tubes, leaves are small two-triangle cards.
+// attributes per vertex: curvature, ambient occlusion, wind (0 = still, 1 = moves most), thickness
+export function makeTree({ seed = 'oak-1', height = 6, levels = 3, children = 5, leaves = 60, leafSize = 0.13 } = {}) {
+  const rng = createPRNG(seed), tubes = [], P = [], N = [], UV = [], A = [], I = [];
+  const leaf = (c) => {
+    const a = rng.range(0, 6.283), up = rng.range(0.3, 1), n = [Math.cos(a) * (1 - up), up, Math.sin(a) * (1 - up)], l = Math.hypot(...n), s = leafSize * rng.range(0.7, 1.2);
+    const u = [-Math.sin(a) * s, 0, Math.cos(a) * s], v = [0, 1, 2].map((k) => (n[(k + 1) % 3] * u[(k + 2) % 3] - n[(k + 2) % 3] * u[(k + 1) % 3]) / l), b = P.length / 3;
+    for (const [i, j] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { for (let k = 0; k < 3; k++) { P.push(c[k] + u[k] * i + v[k] * j); N.push(n[k] / l); } UV.push((i + 1) / 2, (j + 1) / 2); A.push(0.4, rng.range(0.6, 1), 0.8, 0.2); }
+    I.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  };
+  const grow = (from, dir, length, radius, level) => {
+    const path = [from], d = [...dir];
+    for (let i = 1; i <= 5; i++) { for (let k = 0; k < 3; k++) d[k] += rng.signed() * 0.12; d[1] += 0.06; const l = Math.hypot(...d); path.push(path[i - 1].map((p, k) => p + d[k] / l * length / 5)); }
+    tubes.push(geom.tubeSpline(path, radius, { radialSegs: level ? 5 : 10, radiusFn: (t) => radius * (1 - 0.65 * t) }));
+    if (level + 1 >= levels) { for (let i = 0; i < leaves; i++) leaf(path[2 + i % 4].map((p) => p + rng.signed() * length * 0.3)); return; }
+    for (let i = 0; i < children; i++) { const a = i * 2.4 + rng.signed() * 0.4; grow(path[2 + i % 4], [Math.cos(a), rng.range(0.4, 0.8), Math.sin(a)], length * 0.55, radius * 0.45, level + 1); }
+  };
+  grow([0, 0, 0], [0, 1, 0], height * 0.6, height * 0.035, 0);
+  return { trunk: geom.mergeMeshes(tubes), leaves: geom.raw({ positions: P, normals: N, uvs: UV, attributes: A, indices: I, computeDerivatives: false }) };
+}
+
+// One clump of grass: curved three-step blades that sway more towards the tip.
+export function makeGrass({ seed = 'grass', blades = 7, height = 0.45, spread = 0.2 } = {}) {
+  const rng = createPRNG(seed), P = [], N = [], UV = [], A = [], I = [];
+  for (let b = 0; b < blades; b++) {
+    const a = rng.range(0, 6.283), [dx, dz] = [Math.cos(a), Math.sin(a)], x = rng.signed() * spread, z = rng.signed() * spread, h = height * rng.range(0.7, 1.2), at = P.length / 3;
+    for (let i = 0; i <= 3; i++) { const t = i / 3, w = h * 0.04 * (1 - t); for (const s of [-1, 1]) { P.push(x + dx * h * 0.35 * t * t - dz * w * s, h * t, z + dz * h * 0.35 * t * t + dx * w * s); N.push(-dx * 0.6, 0.8, -dz * 0.6); UV.push((s + 1) / 2, t); A.push(0.3, 0.3 + 0.7 * t, t ** 1.6, 0.2); } }
+    for (let i = 0; i < 3; i++) { const q = at + i * 2; I.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+  }
+  return geom.raw({ positions: P, normals: N, uvs: UV, attributes: A, indices: I, computeDerivatives: false });
+}
 ```
+Use with a double-sided foliage material, e.g. `{ id: 'leaf', texture: 'foliage', color: '#4c7a36', doubleSided: true, wind: 0.5, sss: 0.4 }`, and scatter grass clumps via `scene.addScatter(..., packCompactScatterFlat(...), n)`.
 
 ### 13. Beveled 3D Vector Typography Sign
 ```js
@@ -176,12 +205,12 @@ const patch = { baseRevision: 0, op: 'set_param', target: 'bridge', params: { wi
 const plan = planPatch(ir, patch); // detects PIN_CLEARANCE_VIOLATION + asymmetric_expand
 const applied = applyPatch(ir, plan.ok ? patch : plan.remediations[0].suggestedPatch);
 restoreEntityAnchor(anchor, evaluateIR(applied.ir).anchors, { clampToDeck: true });
-const undone = undoPatch(applied.ir, applied.inversePatch); // bit-exact hashIR match
+const undone = applied.ok ? undoPatch(applied.ir, applied.inversePatch) : null; // bit-exact hashIR match
 ```
 
 ## Part 3 — Lighting, Cameras & Cinema Effects
 
-### 15. 64-Light Clustered Dynamic Interior
+### 15. 64-Light Clustered Dynamic Interior (up to 256 Forward+ Lights)
 ```js
 import { createScene, geom, mountViewer } from '@gelatin/engine';
 const scene = createScene({ preset: 'night', ambientIntensity: 0.14 });
@@ -215,19 +244,20 @@ scene.add('plinth', geom.cylinder(1.4, 1.5, 0.12, 48, 0.02), { id: 'base', color
 await mountViewer('#stage', scene, { quality: 'cinema', msaa: 4, camera: { target: [0, 0.4, 0], distance: 2.8, pitch: 0.32, yaw: 0.6 }, onTick(_dt, t, v) { v.setCamera({ yaw: 0.6 + t * 0.35 }, { immediate: true }); } });
 ```
 
-### 18. Custom WGSL Compute + Render Pass (GPU Particles)
+### 18. Custom WGSL Compute + Render Pass (GPU Particles) — **WebGPU only**
+> Requires the WebGPU backend (`viewer.backend === 'webgpu'`); `addComputePass` / `addRenderPass` return `null` on WebGL 2 / Software.
 ```js
-const N = 4096; let pts = null;
-viewer.addComputePass({
+const N = 4096;
+const cs = viewer.addComputePass({
   id: 'swirl_cs', entryPoint: 'cs', workgroups: [N / 64, 1, 1],
   wgsl: `@group(0)@binding(0) var<uniform> u:vec4f; @group(0)@binding(1) var<storage,read_write> p:array<vec4f>;
 @compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id:vec3u){ let q=p[id.x]; let a=u.y; p[id.x]=vec4f(q.x*cos(a)-q.z*sin(a),q.y,q.x*sin(a)+q.z*cos(a),1); }`,
   createResources({ device, queue, bindGroupLayout }) {
     const d = new Float32Array(N * 4); for (let i = 0; i < N; i++) d.set([Math.cos(i) * (0.5 + (i / N) * 3), (i / N) * 2, Math.sin(i) * (0.5 + (i / N) * 3), 1], i * 4);
-    pts = device.createBuffer({ size: d.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const pts = device.createBuffer({ size: d.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     const u = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     queue.writeBuffer(pts, 0, d);
-    return { u, buffers: [pts, u], bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: pts } }] }) };
+    return { pts, u, buffers: [pts, u], bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: pts } }] }) };
   },
   updateUniforms({ queue, time, dt, resources }) { queue.writeBuffer(resources.u, 0, new Float32Array([time, dt, 0, 0])); },
 });
@@ -238,18 +268,18 @@ var<private> Q:array<vec2f,6>=array(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1
 @vertex fn vs_main(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->@builtin(position) vec4f{ let q=Q[v]*0.03; return f.vp*vec4f(p[i].xyz+f.cr.xyz*q.x+f.cu.xyz*q.y,1); }
 @fragment fn fs_main()->@location(0) vec4f{ return vec4f(0.35,1.2,2.4,0.85); }`,
   bindGroupLayoutEntries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }],
-  createResources({ device, bindGroupLayout }) { return { bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: pts } }] }) }; },
+  createResources({ device, bindGroupLayout }) { return { bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: cs?.resources.pts ?? null } }] }) }; },
   draw(pass, { resources }) { pass.setBindGroup(1, resources.bindGroup); pass.draw(6, N, 0, 0); },
 });
 ```
 
-## Part 4 — Optional Subpaths: glTF, Skinning, Meshlets, Physics & FX
+## Part 4 — Optional Subpaths: glTF, Skinning, Meshlets, Spatial/Physics & FX
 
-### 19. Load & Render Textured `.glb` Model
+### 19. Load & Render Textured `.glb` / `.gltf` Model
 ```js
 import { mountViewer } from '@gelatin/engine/viewer';
 import { loadGLB } from '@gelatin/engine/gltf';
-const asset = await loadGLB('/models/helmet.glb'); // URL, ArrayBuffer, Uint8Array, Blob, or Node path
+const asset = await loadGLB('/models/helmet.glb'); // URL (.glb or .gltf), ArrayBuffer, Uint8Array, Blob, or Node path
 const viewer = await mountViewer('#stage', asset.scene, { environment: 'studio', autoFrame: true });
 await viewer.whenTexturesReady();
 ```
@@ -277,14 +307,14 @@ mixer.crossFadeTo('Run', 0.3, { loop: 'repeat' });
 
 ### 22. Procedural 2-Bone IK Reach / Foot Placement
 ```js
-import { createSkeleton, solveTwoBoneIK } from '@gelatin/engine/anim';
+import { createSkeleton, applyTwoBoneIK } from '@gelatin/engine/anim';
 const skel = createSkeleton([{ name: 'hip', parent: -1, pos: [0, 1, 0] }, { name: 'knee', parent: 'hip', pos: [0, -0.45, 0] }, { name: 'foot', parent: 'knee', pos: [0, -0.45, 0] }]);
-const ik = solveTwoBoneIK(skel.getJointWorldPosition('hip'), skel.getJointWorldPosition('knee'), skel.getJointWorldPosition('foot'), [0.14, 0.22, 0.28], [0.14, 0.55, 0.65]);
-skel.setJointPose('hip', { rot: ik.upperQuat }); skel.setJointPose('knee', { rot: ik.lowerQuat });
-const jointMatrices = skel.update(); // pass to viewer.updateSkinMatrices(0, jointMatrices)
+const ik = applyTwoBoneIK(skel, 'hip', 'knee', 'foot', [0.14, 0.22, 0.28], [0.14, 0.55, 0.65]);
+const jointMatrices = skel.update(); // pass to viewer.updateSkinMatrices(0, jointMatrices); ik.reached === true
 ```
 
-### 23. Nanite-Style 500K-Triangle GPU Cluster-LOD Meshlets
+### 23. Nanite-Style 500K-Triangle GPU Cluster-LOD Meshlets — **WebGPU only**
+> Requires WebGPU (`ctrl.supported === true`). On WebGL 2 / Software fallbacks, `attachMeshletRuntime` warns once and returns `{ supported: false }`. For large terrains, tile first with `buildTiledMeshletAssets(terrain, { tiles: 4 })`.
 ```js
 import { buildMeshletHierarchy, attachMeshletRuntime, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh } from '@gelatin/engine/meshlet';
 const asset = buildMeshletHierarchy(createHighPolyMeshletDemoMesh({ preset: 'sculpture', targetTriangles: 500000 }), { maxTrisPerMeshlet: 64, maxLodLevels: 4 });
@@ -294,29 +324,36 @@ const cut = evaluateMeshletCutCPU(asset, instances, viewer.getCamera(), { errorT
 console.log(await ctrl.readStats(), cut.visibleTriangles);
 ```
 
-### 24. Deterministic Physics & Swept Capsule Character Controller
+### 24. Zero-Dep Spatial World, Character Controller & Optional Rapier Rigid Bodies
 ```js
-import { createPhysicsWorld, createCharacterController } from '@gelatin/engine/sim';
-const world = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+import { createSpatialWorld, createCharacterController, createPhysicsWorld } from '@gelatin/engine/sim';
+// Built-in zero-dep spatial world: raycast, sphereCast, BVH trimeshes, 2D-DDA heightfields, triggers, swept-capsule controller
+const world = createSpatialWorld({ fixedDt: 1 / 60 });
 world.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [25, 0.5, 25], pos: [0, -0.5, 0] });
-world.addBody({ id: 'crate', type: 'dynamic', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 1.5, -4], mass: 12 });
+world.addBody({ id: 'crate', type: 'static', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 0.5, -4] });
 const player = createCharacterController(world, { pos: [0, 0.05, 0], radius: 0.35, height: 1.8, stepHeight: 0.4, maxSlopeDeg: 45 });
 player.move([0, 0, -4], 1 / 60, { jump: false }); world.step(1 / 60);
 const hit = world.raycast([player.position[0], player.position[1] + 1.5, player.position[2]], [0, 0, -1], 20);
 const snap = world.snapshot(); // bit-exact rollback via world.restore(snap)
+// Optional rigid-body dynamics via @dimforge/rapier3d-compat:
+// import RAPIER from '@dimforge/rapier3d-compat'; await RAPIER.init();
+// const phys = createPhysicsWorld({ rapier: RAPIER, gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+// phys.step(1 / 60); phys.syncToScene(scene, 1, viewer); // pushes live body transforms straight to GPU!
 ```
 
-### 25. GPU Compute Particle Presets & 3D HRTF Spatial Audio
+### 25. GPU Compute Particle Presets (**WebGPU only**) & 3D HRTF Spatial Audio
+> `createParticleSystem` requires WebGPU (`sparks.supported === true`); on WebGL 2 / Software it logs a one-time warning and returns `supported: false`. `createSpatialAudio` works across all browsers (headless no-op in Node).
 ```js
 import { createParticleSystem, createSpatialAudio } from '@gelatin/engine/fx';
 const sparks = createParticleSystem(viewer, { preset: 'sparks', count: 16384, origin: [0, 1, 0], hdrGain: 2.6 });
 const audio = createSpatialAudio({ masterGain: 0.85, panningModel: 'HRTF' });
 const forge = audio.createEmitter('forge', { pos: [0, 1, 0], refDistance: 1.5, maxDistance: 40 });
-sparks.burst(1.2); forge.playTone({ frequency: 520, type: 'triangle', duration: 0.25, gain: 0.3 });
+if (sparks.supported) sparks.burst(1.2);
+forge.playTone({ frequency: 520, type: 'triangle', duration: 0.25, gain: 0.3 });
 const cam = viewer.getCamera(); audio.setListener(cam.eye, cam.forward, cam.up);
 ```
 
-### 26. Agent Headless Self-Verification & Lint Loop
+### 26. Agent Headless Self-Verification, Lint & Live Viewer Inspection Loop
 ```js
 import fs from 'node:fs/promises';
 import { lintScene, formatCompactResult } from '@gelatin/engine/agent';
@@ -325,6 +362,9 @@ console.log(formatCompactResult(lintScene(scene, { checkFraming: true, checkOver
 const still = renderSoftware(scene, { eye: [4, 2.5, 5], target: [0, 0.8, 0] }, { width: 320, height: 240, aov: 'beauty' });
 const cov = analyzeCoverage(still.pickIds, still.idMap);
 await fs.writeFile('proof.png', encodePNG(still.rgba, still.width, still.height));
+// Live browser AI-native loop:
+// await viewer.advance(0.5); const report = viewer.inspect(); const pt = viewer.project('hero'); const hit = await viewer.pickAt(pt.x, pt.y);
+// Live incremental edits (no full rebuild): viewer.add(obj); viewer.setVisible('hero', false); viewer.setUniform('mat', 'wetness', 0.8); viewer.remove('hero');
 // CLI: node gelatin.mjs check scene.ir.json && node gelatin.mjs stills scene.ir.json --out ./out
 ```
 
@@ -348,7 +388,8 @@ viewer.setTAA(true);       // Halton-16 jitter + reversed-Z world reprojection +
 // Call viewer.resetTAA() after an instantaneous camera teleport to avoid ghosting.
 ```
 
-### 29. Textured, Shadow-Casting & Hi-Z Occluded Nanite Meshlets
+### 29. Textured, Shadow-Casting & Hi-Z Occluded Nanite Meshlets — **WebGPU only**
+> Requires WebGPU (`ctrl.supported === true`). Meshlets participate in picking (`viewer.pickAt`), 2-cascade CSM shadows, and GPU Hi-Z occlusion culling.
 ```js
 import { buildMeshletHierarchy, attachMeshletRuntime, createHighPolyMeshletDemoMesh } from '@gelatin/engine/meshlet';
 const asset = buildMeshletHierarchy(createHighPolyMeshletDemoMesh({ targetTriangles: 125000 }), { maxTrisPerMeshlet: 64, maxLodLevels: 7 });
@@ -360,17 +401,17 @@ const ctrl = attachMeshletRuntime(viewer, {
   assets: [asset], materials: mats, instances: [{ pos: [0, 2, 0], materialId: 0 }, { pos: [5, 2, -6], materialId: 1 }],
   errorThresholdPx: 1.5, castShadow: true, occlusionCulling: true, // 2-cascade CSM + GPU Hi-Z occlusion culling
 });
-console.log(await ctrl.readStats()); // { visibleClusters, culledOcclusion, drawCalls: 1 }
+console.log(await ctrl.readStats()); // { visibleClusters, culledOcclusion, drawCalls: 1, overflow, droppedTiles }
 ```
 
 ### 30. Loading KTX2 + Meshopt + Quantized Compressed GLBs
 ```js
 import { loadGLB } from '@gelatin/engine/gltf';
-// Native zero-dep support for EXT_meshopt_compression, KHR_mesh_quantization & KHR_texture_basisu (KTX2):
+// Native zero-dep support for EXT_meshopt_compression (v0/v1), KHR_mesh_quantization & KHR_texture_basisu (KTX2):
 const asset = await loadGLB('/models/compressed-asset.glb', {
   // Optional hooks only needed if asset uses BasisLZ/UASTC KTX2 transcoding or KHR_draco_mesh_compression:
   // ktx2Transcoder: async (ktx2) => ({ width: ktx2.pixelWidth, height: ktx2.pixelHeight, rgba }),
-  // dracoDecoder: async (bytes, prim) => ({ positions, normals, uvs, indices }),
+  // dracoDecoder: async (bytes, ext, prim, json) => ({ positions, normals, uvs, indices }),
 });
 await viewer.setScene(asset.scene, { autoFrame: true });
 await viewer.whenTexturesReady();

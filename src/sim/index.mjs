@@ -1,50 +1,62 @@
-// @gelatin/engine/sim — Zero-dependency, data-oriented SoA deterministic physics,
-// flat BVH trimesh, heightfield, swept-capsule character controller, triggers,
-// versioned snapshots, and optional @dimforge/rapier3d-compat adapter.
+// @gelatin/engine/sim — Zero-dependency spatial queries (BVH trimesh, 2D-DDA heightfield,
+// raycast, sphereCast, overlaps, exact triggers), fixed-timestep loop, input manager,
+// deterministic RNG/replay, swept-capsule character controller, and first-class optional
+// @dimforge/rapier3d-compat rigid-body physics adapter.
 // Conventions: right-handed Y-up metres, [x, y, z, w] quaternions, column-major mat4.
 
+const frz = Object.freeze, isFin = Number.isFinite, isArr = Array.isArray, F32 = Float32Array, U32 = Uint32Array, I32 = Int32Array, f32 = (n) => new F32(n);
+const { min, max, abs, sqrt, hypot, sin, cos, ceil, floor } = Math;
+
 export const SIM_SCHEMA = 'gelatin.sim.v1';
-export const BODY_TYPES = Object.freeze({ static: 0, dynamic: 1, kinematic: 2 });
-export const SHAPE_TYPES = Object.freeze({ sphere: 0, box: 1, capsule: 2, heightfield: 3, trimesh: 4 });
+export const BODY_TYPES = frz({ static: 0, dynamic: 1, kinematic: 2 });
+export const SHAPE_TYPES = frz({ sphere: 0, box: 1, capsule: 2, heightfield: 3, trimesh: 4, cylinder: 5 });
 
-const B_STAT = 0, B_DYN = 1, B_KIN = 2, S_SPH = 0, S_BOX = 1, S_CAP = 2, S_HF = 3, S_TRI = 4;
-const EPS = 1e-8, Z3 = [0, 0, 0], EMPTY_EV = Object.freeze([]), B_NAMES = Object.keys(BODY_TYPES), S_NAMES = Object.keys(SHAPE_TYPES);
+const B_STAT = 0, B_KIN = 2, S_SPH = 0, S_BOX = 1, S_CAP = 2, S_HF = 3, S_TRI = 4, S_CYL = 5;
+const EPS = 1e-8, ALL = 0xffffffff, Z3 = [0, 0, 0], IQ = [0, 0, 0, 1], EMPTY_EV = frz([]);
+const B_NAMES = frz(['static', 'dynamic', 'kinematic']);
+const S_NAMES = frz(['sphere', 'box', 'capsule', 'heightfield', 'trimesh', 'cylinder']);
+const SPATIAL_TYPES = frz(['static', 'kinematic']);
 const NO_HIT = () => ({ hit: false, bodyId: null, distance: Infinity, point: null, normal: null });
-const { min, max, abs, sqrt, hypot, sin, cos, ceil } = Math;
+const HIT = (bodyId, distance, point, normal) => ({ hit: true, bodyId, distance, point, normal });
+const hitFrom = (a, bid = null) => HIT(bid, a[0], [a[1], a[2], a[3]], [a[4], a[5], a[6]]);
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const cellIdx = (v, o, c, n) => clamp(floor((v - o) / c), 0, n - 2);
 const invD = (x) => (abs(x) > 1e-12 ? 1 / x : 1e12);
-const rN = (a, o, n) => Array.from(a.subarray(o, o + n));
+const rN = (a, o, n) => [...a.subarray(o, o + n)];
 const wN = (a, o, v, n) => { for (let k = 0; k < n; k++) a[o + k] = v[k] || 0; };
+const posOf = (d) => d?.pos ?? d?.position ?? Z3;
+const chkSchema = (s) => { if (s?.schema !== SIM_SCHEMA) throw new Error('Invalid snapshot schema.'); };
+const subList = (a, cb) => { a.push(cb); return () => { const k = a.indexOf(cb); if (k >= 0) a.splice(k, 1); }; };
+const nextKey = (m, raw, pfx, n) => { const id = raw != null ? String(raw) : `${pfx}_${n}`; if (m.has(id)) throw new Error(`Duplicate id "${id}"`); return id; };
+const ignored = (id, ig) => !ig ? false : typeof ig === 'string' ? id === ig : ig instanceof Set ? ig.has(id) : ig.includes(id);
+const restoreCtrls = (ctrls, list) => list?.forEach((sc, k) => (ctrls.find((c) => c.id === sc.id) ?? ctrls[k])?.restore(sc));
 
-// Shared zero-GC scratch buffers (strictly synchronous hot-loop use)
-const _stk = new Int32Array(64);
-const _R = new Float32Array(9), _H = new Float32Array(7), _SW = new Float32Array(7), _HT = new Float32Array(7);
-const _T = new Float32Array(9), _TN = new Float32Array(3), _S = new Float32Array(12), _SO = new Float32Array(6), _TO = new Float32Array(3);
-const _HF = new Float32Array(4), _PB = new Float32Array(7), _CD = new Float32Array(7);
-const _bc = new Float32Array(24), _satC = new Float32Array(9), _satA = new Float32Array(9), _satT = new Float32Array(3);
-const _pl = new Float32Array(12), _rA = new Float32Array(3), _rB = new Float32Array(3);
-const _v0 = new Float32Array(3), _v1 = new Float32Array(3), _v2 = new Float32Array(3), _qT = new Float32Array(4);
-const _tr = { pos: _v0, quat: _qT };
+// Shared zero-GC scratch buffers (synchronous hot-loop use only; never held across user callbacks)
+let _stk = new I32(64), _capL = 0;
+const [_R, _H, _SW, _HT, _T, _TN, _TO, _HF, _PB, _CD, _satC, _satA, _satT, _pl, _v0, _v1, _v2, _qT, _mT] = [9, 7, 7, 7, 9, 3, 3, 4, 7, 7, 9, 9, 3, 18, 3, 3, 3, 4, 16].map(f32);
+const _IDM = new F32([1, 0, 0, 0, 1, 0, 0, 0, 1]), _tr = { pos: _v0, quat: _qT };
+
+const ensureStk = (n) => { if (n > _stk.length) { const b = new I32(max(n, _stk.length * 2)); b.set(_stk); _stk = b; } };
 
 // ============================================================================
-// Math, Quaternions, Scene Sync & Convex Geometry Primitives (Zero-GC)
+// Math, Validation, Triggers, Scene Sync & Exact Geometry Primitives
 // ============================================================================
 
 function normQ(q, o) {
   const l = hypot(q[o], q[o + 1], q[o + 2], q[o + 3]);
-  if (l > EPS) { for (let i = 0; i < 4; i++) q[o + i] /= l; } else { q[o] = q[o + 1] = q[o + 2] = 0; q[o + 3] = 1; }
+  if (l > EPS) for (let i = 0; i < 4; i++) q[o + i] /= l;
+  else wN(q, o, IQ, 4);
 }
 
 function parseQ(d, out = _qT) {
-  const raw = Array.isArray(d) || ArrayBuffer.isView(d) ? d : null;
+  const raw = isArr(d) || ArrayBuffer.isView(d) ? d : null;
   const q = raw?.length >= 4 ? raw : (d?.quat ?? d?.rotation), e = raw?.length === 3 ? raw : d?.rot;
   if (q?.length >= 4) wN(out, 0, q, 4);
   else if (e) {
     const [rx = 0, ry = 0, rz = 0] = e;
     const cx = cos(rx * 0.5), sx = sin(rx * 0.5), cy = cos(ry * 0.5), sy = sin(ry * 0.5), cz = cos(rz * 0.5), sz = sin(rz * 0.5);
-    out[0] = sx * cy * cz + cx * sy * sz; out[1] = cx * sy * cz - sx * cy * sz;
-    out[2] = cx * cy * sz - sx * sy * cz; out[3] = cx * cy * cz + sx * sy * sz;
-  } else { out[0] = out[1] = out[2] = 0; out[3] = 1; }
+    out[0] = sx * cy * cz + cx * sy * sz; out[1] = cx * sy * cz - sx * cy * sz; out[2] = cx * cy * sz - sx * sy * cz; out[3] = cx * cy * cz + sx * sy * sz;
+  } else wN(out, 0, IQ, 4);
   normQ(out, 0); return out;
 }
 
@@ -56,36 +68,102 @@ function qToM3(q, qo, m, mo) {
   m[mo + 6] = xz + wy; m[mo + 7] = yz - wx; m[mo + 8] = 1 - xx - yy;
 }
 
-function nlerpQ(a, ao, b, bo, t, out) {
-  const s = a[ao] * b[bo] + a[ao + 1] * b[bo + 1] + a[ao + 2] * b[bo + 2] + a[ao + 3] * b[bo + 3] < 0 ? -t : t;
-  for (let k = 0; k < 4; k++) out[k] = a[ao + k] * (1 - t) + b[bo + k] * s;
-  normQ(out, 0);
-}
-
-function syncObj(obj, p, q) {
-  const tr = obj.transform ?? obj;
-  if (tr.pos) wN(tr.pos, 0, p, 3); else tr.pos = [p[0], p[1], p[2]];
-  if (tr.quat) wN(tr.quat, 0, q, 4); else tr.quat = [q[0], q[1], q[2], q[3]];
-  const M = obj.matrix;
-  if (M?.length >= 16) {
-    qToM3(q, 0, _satC, 0); const sc = tr.scale ?? obj.scale ?? [1, 1, 1];
-    for (let c = 0; c < 3; c++) { for (let r = 0; r < 3; r++) M[c * 4 + r] = _satC[c * 3 + r] * sc[c]; M[c * 4 + 3] = 0; }
-    M[12] = p[0]; M[13] = p[1]; M[14] = p[2]; M[15] = 1;
-  }
-}
-
-function sceneMap(scene) {
-  const objs = Array.isArray(scene) ? scene : scene?.objects; if (!objs) return null;
-  const m = new Map(); for (const o of objs) if (o?.id != null) m.set(String(o.id), o); return m;
+function lerpTr(p0, o0, p1, o1, q0, qo0, q1, qo1, alpha, out) {
+  const t = clamp(alpha, 0, 1), po = out?.pos ?? [0, 0, 0], qo = out?.quat ?? [0, 0, 0, 1];
+  for (let k = 0; k < 3; k++) po[k] = p0[o0 + k] + (p1[o1 + k] - p0[o0 + k]) * t;
+  const s = q0[qo0] * q1[qo1] + q0[qo0 + 1] * q1[qo1 + 1] + q0[qo0 + 2] * q1[qo1 + 2] + q0[qo0 + 3] * q1[qo1 + 3] < 0 ? -t : t;
+  for (let k = 0; k < 4; k++) qo[k] = q0[qo0 + k] * (1 - t) + q1[qo1 + k] * s;
+  normQ(qo, 0); return out ? ((out.pos = po), (out.quat = qo), out) : { pos: po, quat: qo };
 }
 
 const dotM = (m, o, x, y, z) => m[o] * x + m[o + 1] * y + m[o + 2] * z;
 const rotT = (m, o, x, y, z, out) => { out[0] = dotM(m, o, x, y, z); out[1] = dotM(m, o + 3, x, y, z); out[2] = dotM(m, o + 6, x, y, z); };
-const rotW = (m, o, x, y, z, out) => { out[0] = m[o] * x + m[o + 3] * y + m[o + 6] * z; out[1] = m[o + 1] * x + m[o + 4] * y + m[o + 7] * z; out[2] = m[o + 2] * x + m[o + 5] * y + m[o + 8] * z; };
-const aabbExt = (m, o, hx, hy, hz, out) => { out[0] = abs(m[o]) * hx + abs(m[o + 3]) * hy + abs(m[o + 6]) * hz; out[1] = abs(m[o + 1]) * hx + abs(m[o + 4]) * hy + abs(m[o + 7]) * hz; out[2] = abs(m[o + 2]) * hx + abs(m[o + 5]) * hy + abs(m[o + 8]) * hz; };
-const parseHE = (sp) => sp.halfExtents ?? (sp.size ? [sp.size[0] * 0.5, sp.size[1] * 0.5, sp.size[2] * 0.5] : [0.5, 0.5, 0.5]);
-const parseCap = (sp) => { const r = max(1e-4, sp.radius ?? 0.35); return [r, max(0, sp.halfHeight ?? (sp.height != null ? max(0, sp.height * 0.5 - r) : 0.5))]; };
-const emitTrig = (trId, bId, now, was, tick, evs, cbs) => { const type = now ? (was ? 'stay' : 'enter') : (was ? 'exit' : null); if (type) { const ev = { type, triggerId: trId, bodyId: bId, tick }; evs.push(ev); for (const f of cbs) f(ev); } return !!type; };
+const rotW = (m, o, x, y, z, out) => { for (let r = 0; r < 3; r++) out[r] = m[o + r] * x + m[o + 3 + r] * y + m[o + 6 + r] * z; };
+const aabbExt = (m, o, hx, hy, hz, out) => { for (let r = 0; r < 3; r++) out[r] = abs(m[o + r]) * hx + abs(m[o + 3 + r]) * hy + abs(m[o + 6 + r]) * hz; };
+const setRay = (ox, oy, oz, dx, dy, dz) => { _R[0] = ox; _R[1] = oy; _R[2] = oz; _R[3] = dx; _R[4] = dy; _R[5] = dz; _R[6] = invD(dx); _R[7] = invD(dy); _R[8] = invD(dz); };
+const setHit = (t, px, py, pz, nx, ny, nz, rm, rmo) => { _H[0] = t; _H[1] = px; _H[2] = py; _H[3] = pz; if (rm) { rotW(rm, rmo, nx, ny, nz, _v2); wN(_H, 4, _v2, 3); } else { _H[4] = nx; _H[5] = ny; _H[6] = nz; } };
+
+function syncSceneList(scene, aOrV, mv, iterBodies) {
+  const objs = isArr(scene) ? scene : scene?.objects; if (!objs) return 0;
+  const map = new Map(); for (let i = 0; i < objs.length; i++) if (objs[i]?.id != null) map.set(String(objs[i].id), [objs[i], i]);
+  const isV = typeof aOrV?.updateTransform === 'function', isObj = aOrV && typeof aOrV === 'object';
+  const alpha = isObj ? (isV ? 1 : (aOrV.alpha ?? 1)) : (aOrV ?? 1), viewer = isObj ? (isV ? aOrV : (aOrV.viewer ?? mv)) : mv, ut = viewer?.updateTransform;
+  let n = 0;
+  iterBodies((id, oid, getT) => {
+    const hit = map.get(oid) ?? map.get(id); if (!hit) return;
+    getT(id, alpha, _tr);
+    const [obj, idx] = hit, tr = obj.transform ?? obj, sc = tr.scale ?? obj.scale ?? [1, 1, 1], p = _tr.pos, q = _tr.quat;
+    tr.pos ? wN(tr.pos, 0, p, 3) : (tr.pos = [...p]); tr.quat ? wN(tr.quat, 0, q, 4) : (tr.quat = [...q]);
+    const M = obj.matrix?.length >= 16 ? obj.matrix : (ut ? _mT : null);
+    if (M) {
+      qToM3(q, 0, _satC, 0);
+      for (let c = 0; c < 3; c++) { const s = sc?.[c] ?? 1; for (let r = 0; r < 3; r++) M[c * 4 + r] = _satC[c * 3 + r] * s; M[c * 4 + 3] = 0; }
+      M[12] = p[0]; M[13] = p[1]; M[14] = p[2]; M[15] = 1;
+      ut?.call(viewer, idx, M);
+    }
+    n++;
+  });
+  return n;
+}
+
+function mkWorldApi(backend, fixedDt, ws, trigCbs, ctrls, setVel, castFn, iterSync, impl) {
+  return Object.defineProperties({
+    backend, fixedDt, get tick() { return ws.lp.tick; }, step: ws.step,
+    setLinearVelocity: (id, v) => setVel(id, v), setAngularVelocity: (id, v) => setVel(id, 0, v), setBodyVelocity: setVel,
+    onTrigger: (cb) => subList(trigCbs, cb),
+    raycast: (o, d, m = 1000, q) => castFn(o, d, 0, m, q),
+    sphereCast: (o, d, r, m = 1000, q) => castFn(o, d, max(1e-4, r), m, q),
+    syncToScene: (scene, a, v) => syncSceneList(scene, a, v, iterSync),
+    _rc: (c) => ctrls.push(c) - 1,
+  }, Object.getOwnPropertyDescriptors(impl));
+}
+
+function fireTrig(cbs, type, trId, bId, tick, events) {
+  const ev = { type, triggerId: trId, bodyId: bId, tick };
+  events?.push(ev);
+  if (cbs.length) for (const fn of [...cbs]) fn(ev);
+}
+function stepTrig(tr, bId, now, cbs, tick, events) {
+  const was = tr.in.has(bId), type = now ? (was ? 'stay' : 'enter') : (was ? 'exit' : null);
+  if (type) { if (now) tr.in.add(bId); else tr.in.delete(bId); fireTrig(cbs, type, tr.id, bId, tick, events); }
+}
+const clearTrigBody = (list, bId, cbs, tick, ev) => { for (const tr of [...list]) if (tr.in.delete(bId)) fireTrig(cbs, 'exit', tr.id, bId, tick, ev); };
+
+function mergeSpec(d) {
+  const sh = d?.shape, shName = typeof sh === 'string' ? sh : (sh?.type ?? 'box'), st = SHAPE_TYPES[shName];
+  if (st === undefined) throw new Error(`Unknown shape "${shName}" (valid: ${S_NAMES.join(', ')}).`);
+  return { shName, st, sp: typeof sh === 'object' && sh ? { ...d, ...sh } : (d ?? {}) };
+}
+
+function checkType(raw, shName, allowed, def, spatialOnly) {
+  const tp = raw === undefined ? def : raw;
+  if (typeof tp !== 'string' || !allowed.includes(tp)) {
+    if (spatialOnly && tp === 'dynamic') throw new Error('createSpatialWorld() only supports static/kinematic bodies; use createPhysicsWorld({ rapier: RAPIER }) for dynamic bodies.');
+    throw new Error(`Unknown body type "${tp}" (valid: ${allowed.join(', ')}).`);
+  }
+  if (tp === 'dynamic' && (shName === 'trimesh' || shName === 'heightfield')) throw new Error(`Dynamic "${shName}" not supported.`);
+  return tp;
+}
+
+function parseRad(sp) { const r = +(sp.radius ?? 0.5); if (!isFin(r) || r <= 0) throw new RangeError('Invalid radius.'); return max(1e-4, r); }
+function parseHE(sp) {
+  const h = sp.halfExtents, s = sp.size;
+  const v = h != null ? (typeof h === 'number' ? [h, h, h] : [+h[0], +h[1], +h[2]])
+    : s != null ? (typeof s === 'number' ? [s * 0.5, s * 0.5, s * 0.5] : [+s[0] * 0.5, +s[1] * 0.5, +s[2] * 0.5]) : [0.5, 0.5, 0.5];
+  if (!v.every((x) => isFin(x) && x > 0)) throw new RangeError('Invalid box extents.');
+  return v.map((x) => max(1e-4, x));
+}
+function parseRadHH(sp, defR, isCyl) {
+  const r = +(sp.radius ?? defR), hh = sp.halfHeight != null ? +sp.halfHeight : (sp.height != null ? (isCyl ? +sp.height * 0.5 : max(0, +sp.height * 0.5 - r)) : 0.5);
+  if (!isFin(r) || r <= 0 || !isFin(hh) || (isCyl ? hh <= 0 : hh < 0)) throw new RangeError('Invalid radius/height.');
+  return [max(1e-4, r), isCyl ? max(1e-4, hh) : max(0, hh)];
+}
+function parseTri(positions, indices) {
+  if (!positions?.length) throw new Error('Trimesh requires non-empty positions.');
+  const pos = positions instanceof F32 ? positions : new F32(positions);
+  const idx = indices ? (indices instanceof U32 ? indices : new U32(indices)) : U32.from({ length: (pos.length / 3) | 0 }, (_, i) => i);
+  return { pos, idx };
+}
 
 function triN() {
   const e1x = _T[3] - _T[0], e1y = _T[4] - _T[1], e1z = _T[5] - _T[2], e2x = _T[6] - _T[0], e2y = _T[7] - _T[1], e2z = _T[8] - _T[2];
@@ -94,28 +172,43 @@ function triN() {
   _TN[0] = nx / l; _TN[1] = ny / l; _TN[2] = nz / l; return true;
 }
 
-function boxCorners(px, py, pz, m, o, hx, hy, hz) {
-  let k = 0;
-  for (let sx = -1; sx <= 1; sx += 2) for (let sy = -1; sy <= 1; sy += 2) for (let sz = -1; sz <= 1; sz += 2) {
-    rotW(m, o, sx * hx, sy * hy, sz * hz, _v0); _bc[k++] = px + _v0[0]; _bc[k++] = py + _v0[1]; _bc[k++] = pz + _v0[2];
-  }
+function setPB(cx, cy, cz, lx, ly, lz, fy = 1) {
+  const rx = lx - cx, ry = ly - cy, rz = lz - cz, d = hypot(rx, ry, rz);
+  _PB[0] = cx; _PB[1] = cy; _PB[2] = cz;
+  if (d > 1e-6) { _PB[3] = rx / d; _PB[4] = ry / d; _PB[5] = rz / d; } else { _PB[3] = 0; _PB[4] = fy; _PB[5] = 0; }
+  return d;
+}
+
+function distPtCap(lx, ly, lz, r, hh) {
+  const cy = clamp(ly, -hh, hh), d = setPB(0, cy, 0, lx, ly, lz);
+  _PB[0] = _PB[3] * r; _PB[1] = cy + _PB[4] * r; _PB[2] = _PB[5] * r;
+  return d - r;
 }
 
 function distPtBox(lx, ly, lz, hx, hy, hz) {
-  const cx = clamp(lx, -hx, hx), cy = clamp(ly, -hy, hy), cz = clamp(lz, -hz, hz), rx = lx - cx, ry = ly - cy, rz = lz - cz, d = hypot(rx, ry, rz);
-  _PB[0] = cx; _PB[1] = cy; _PB[2] = cz;
-  if (d > 1e-6) { _PB[3] = rx / d; _PB[4] = ry / d; _PB[5] = rz / d; return (_PB[6] = d); }
+  const d = setPB(clamp(lx, -hx, hx), clamp(ly, -hy, hy), clamp(lz, -hz, hz), lx, ly, lz);
+  if (d > 1e-6) return d;
   const px = hx - abs(lx), py = hy - abs(ly), pz = hz - abs(lz), a = px <= py && px <= pz ? 0 : py <= pz ? 1 : 2;
   const s = (a === 0 ? lx : a === 1 ? ly : lz) >= 0 ? 1 : -1;
   _PB[3] = _PB[4] = _PB[5] = 0; _PB[3 + a] = s; _PB[a] = s * (a === 0 ? hx : a === 1 ? hy : hz);
-  return (_PB[6] = -(a === 0 ? px : a === 1 ? py : pz));
+  return -(a === 0 ? px : a === 1 ? py : pz);
+}
+
+function distPtCyl(lx, ly, lz, r, hh) {
+  const rd = hypot(lx, lz), dr = rd - r, dy = abs(ly) - hh;
+  if (dr <= 0 && dy <= 0) {
+    if (dr > dy) { const nx = rd > EPS ? lx / rd : 1, nz = rd > EPS ? lz / rd : 0; _PB[0] = nx * r; _PB[1] = ly; _PB[2] = nz * r; _PB[3] = nx; _PB[4] = 0; _PB[5] = nz; return dr; }
+    const sy = ly >= 0 ? 1 : -1; _PB[0] = lx; _PB[1] = sy * hh; _PB[2] = lz; _PB[3] = 0; _PB[4] = sy; _PB[5] = 0; return dy;
+  }
+  const k = rd > r ? r / rd : 1;
+  return setPB(lx * k, clamp(ly, -hh, hh), lz * k, lx, ly, lz, ly >= 0 ? 1 : -1);
 }
 
 function closestPtTri(px, py, pz) {
   const ax = _T[0], ay = _T[1], az = _T[2], abx = _T[3] - ax, aby = _T[4] - ay, abz = _T[5] - az, acx = _T[6] - ax, acy = _T[7] - ay, acz = _T[8] - az;
   const dp = (ux, uy, uz, o) => ux * (px - _T[o]) + uy * (py - _T[o + 1]) + uz * (pz - _T[o + 2]);
   const d1 = dp(abx, aby, abz, 0), d2 = dp(acx, acy, acz, 0); let u = 0, v = 0;
-  if (!(d1 <= 0 && d2 <= 0)) {
+  if (d1 > 0 || d2 > 0) {
     const d3 = dp(abx, aby, abz, 3), d4 = dp(acx, acy, acz, 3), vc = d1 * d4 - d3 * d2;
     if (d3 >= 0 && d4 <= d3) u = 1;
     else if (vc <= 0 && d1 >= 0 && d3 <= 0) u = d1 / (d1 - d3);
@@ -123,64 +216,63 @@ function closestPtTri(px, py, pz) {
       const d5 = dp(abx, aby, abz, 6), d6 = dp(acx, acy, acz, 6), vb = d5 * d2 - d1 * d6;
       if (d6 >= 0 && d5 <= d6) v = 1;
       else if (vb <= 0 && d2 >= 0 && d6 <= 0) v = d2 / (d2 - d6);
-      else {
-        const va = d3 * d6 - d5 * d4;
-        if (va <= 0 && d4 >= d3 && d5 >= d6) { v = (d4 - d3) / (d4 - d3 + d5 - d6); u = 1 - v; }
-        else { const k = 1 / (va + vb + vc); u = vb * k; v = vc * k; }
-      }
+      else { const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 >= d3 && d5 >= d6) { v = (d4 - d3) / (d4 - d3 + d5 - d6); u = 1 - v; } else { const k = 1 / (va + vb + vc); u = vb * k; v = vc * k; } }
     }
   }
   _TO[0] = ax + abx * u + acx * v; _TO[1] = ay + aby * u + acy * v; _TO[2] = az + abz * u + acz * v;
 }
 
-function closestSegs() {
-  const d1x = _S[3] - _S[0], d1y = _S[4] - _S[1], d1z = _S[5] - _S[2], d2x = _S[9] - _S[6], d2y = _S[10] - _S[7], d2z = _S[11] - _S[8];
-  const rx = _S[0] - _S[6], ry = _S[1] - _S[7], rz = _S[2] - _S[8], a = d1x * d1x + d1y * d1y + d1z * d1z, e = d2x * d2x + d2y * d2y + d2z * d2z, f = d2x * rx + d2y * ry + d2z * rz;
-  let s = 0, t = 0;
-  if (a <= EPS && e > EPS) t = clamp(f / e, 0, 1);
-  else if (a > EPS) {
-    const c = d1x * rx + d1y * ry + d1z * rz;
-    if (e <= EPS) s = clamp(-c / a, 0, 1);
-    else {
-      const b = d1x * d2x + d1y * d2y + d1z * d2z, den = a * e - b * b;
-      s = den ? clamp((b * f - c * e) / den, 0, 1) : 0; t = (b * s + f) / e;
-      if (t < 0) { t = 0; s = clamp(-c / a, 0, 1); } else if (t > 1) { t = 1; s = clamp((b - c) / a, 0, 1); }
-    }
-  }
-  _SO[0] = _S[0] + d1x * s; _SO[1] = _S[1] + d1y * s; _SO[2] = _S[2] + d1z * s;
-  _SO[3] = _S[6] + d2x * t; _SO[4] = _S[7] + d2y * t; _SO[5] = _S[8] + d2z * t;
-}
-
 function minSeg(fn, ax, ay, az, ux, uy, uz) {
   if (hypot(ux, uy, uz) <= 1e-6) return fn(ax, ay, az);
   let lo = 0, hi = 1;
-  for (let k = 0; k < 14; k++) {
-    const m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618;
-    if (fn(ax + ux * m1, ay + uy * m1, az + uz * m1) < fn(ax + ux * m2, ay + uy * m2, az + uz * m2)) hi = m2; else lo = m1;
-  }
+  for (let k = 0; k < 16; k++) { const m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618; if (fn(ax + ux * m1, ay + uy * m1, az + uz * m1) < fn(ax + ux * m2, ay + uy * m2, az + uz * m2)) hi = m2; else lo = m1; }
   let bs = (lo + hi) * 0.5, bf = fn(ax + ux * bs, ay + uy * bs, az + uz * bs), f0 = fn(ax, ay, az);
   if (f0 < bf) { bf = f0; bs = 0; }
   if (fn(ax + ux, ay + uy, az + uz) < bf) bs = 1;
   return fn(ax + ux * bs, ay + uy * bs, az + uz * bs);
 }
 
+function obbOverlapsObb(ax, ay, az, am, aE, bx, by, bz, bm, bmo, bE) {
+  const dx = bx - ax, dy = by - ay, dz = bz - az, C = _satC, A = _satA, T = _satT;
+  for (let i = 0; i < 3; i++) {
+    const ai = i * 3; T[i] = dotM(am, ai, dx, dy, dz);
+    for (let j = 0; j < 3; j++) { const bj = bmo + j * 3, c = dotM(am, ai, bm[bj], bm[bj + 1], bm[bj + 2]); C[ai + j] = c; A[ai + j] = abs(c) + 1e-6; }
+  }
+  for (let i = 0; i < 3; i++) {
+    if (abs(T[i]) > aE[i] + bE[0] * A[i * 3] + bE[1] * A[i * 3 + 1] + bE[2] * A[i * 3 + 2]) return false;
+    if (abs(T[0] * C[i] + T[1] * C[3 + i] + T[2] * C[6 + i]) > aE[0] * A[i] + aE[1] * A[3 + i] + aE[2] * A[6 + i] + bE[i]) return false;
+  }
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+    const i1 = (i + 1) % 3, i2 = (i + 2) % 3, j1 = (j + 1) % 3, j2 = (j + 2) % 3;
+    if (abs(T[i2] * C[i1 * 3 + j] - T[i1] * C[i2 * 3 + j]) > aE[i1] * A[i2 * 3 + j] + aE[i2] * A[i1 * 3 + j] + bE[j1] * A[i * 3 + j2] + bE[j2] * A[i * 3 + j1]) return false;
+  }
+  return true;
+}
+
+function triOverlapsAabb(hx, hy, hz) {
+  const [a0, a1, a2, b0, b1, b2, c0, c1, c2] = _pl;
+  const sat = (ux, uy, uz) => { const p0 = ux * a0 + uy * a1 + uz * a2, p1 = ux * b0 + uy * b1 + uz * b2, p2 = ux * c0 + uy * c1 + uz * c2, r = abs(ux) * hx + abs(uy) * hy + abs(uz) * hz; return min(p0, p1, p2) <= r && max(p0, p1, p2) >= -r; };
+  if (!sat(1, 0, 0) || !sat(0, 1, 0) || !sat(0, 0, 1)) return false;
+  const E = [[b0 - a0, b1 - a1, b2 - a2], [c0 - b0, c1 - b1, c2 - b2], [a0 - c0, a1 - c1, a2 - c2]];
+  if (!sat(E[0][1] * (c2 - a2) - E[0][2] * (c1 - a1), E[0][2] * (c0 - a0) - E[0][0] * (c2 - a2), E[0][0] * (c1 - a1) - E[0][1] * (c0 - a0))) return false;
+  for (const [ex, ey, ez] of E) if (!sat(0, -ez, ey) || !sat(ez, 0, -ex) || !sat(-ey, ex, 0)) return false;
+  return true;
+}
+
 // ============================================================================
-// Flat Spatial-Midpoint BVH, Heightfield & Unified Ray / CA Sweep Primitives
+// 1. Flat Spatial-Midpoint BVH, Heightfield Collider & Exact Ray / Sweep Kernels
 // ============================================================================
 
 export function buildTrimeshBVH(positions, indices = null) {
-  const pos = positions instanceof Float32Array ? positions : new Float32Array(positions);
-  const idx = indices ? (indices instanceof Uint32Array ? indices : new Uint32Array(indices)) : Uint32Array.from({ length: (pos.length / 3) | 0 }, (_, i) => i);
-  const triCount = (idx.length / 3) | 0, maxN = max(1, triCount * 2);
-  const bvhMin = new Float32Array(maxN * 3), bvhMax = new Float32Array(maxN * 3), bvhLeft = new Int32Array(maxN), bvhRight = new Int32Array(maxN);
-  const triOrder = Uint32Array.from({ length: triCount }, (_, i) => i);
+  const { pos, idx } = parseTri(positions, indices), triCount = (idx.length / 3) | 0, maxN = max(1, triCount * 2);
+  const bvhMin = f32(maxN * 3), bvhMax = f32(maxN * 3), bvhLeft = new I32(maxN), bvhRight = new I32(maxN);
+  const triOrder = U32.from({ length: triCount }, (_, i) => i);
   let nodeCount = 0;
   function build(s, n) {
     const ni = nodeCount++, o = ni * 3;
     bvhMin.fill(Infinity, o, o + 3); bvhMax.fill(-Infinity, o, o + 3);
     for (let i = s; i < s + n; i++) for (let t3 = triOrder[i] * 3, v = 0; v < 3; v++) {
-      const vi = idx[t3 + v] * 3;
-      for (let a = 0; a < 3; a++) { bvhMin[o + a] = min(bvhMin[o + a], pos[vi + a]); bvhMax[o + a] = max(bvhMax[o + a], pos[vi + a]); }
+      const vi = idx[t3 + v] * 3; for (let a = 0; a < 3; a++) { bvhMin[o + a] = min(bvhMin[o + a], pos[vi + a]); bvhMax[o + a] = max(bvhMax[o + a], pos[vi + a]); }
     }
     if (n <= 4) { bvhLeft[ni] = -(s + 1); bvhRight[ni] = n; return ni; }
     const dx = bvhMax[o] - bvhMin[o], dy = bvhMax[o + 1] - bvhMin[o + 1], dz = bvhMax[o + 2] - bvhMin[o + 2];
@@ -197,48 +289,72 @@ export function buildTrimeshBVH(positions, indices = null) {
   if (triCount) build(0, triCount); else { bvhLeft[0] = -1; nodeCount = 1; }
   return { positions: pos, indices: idx, triCount, nodeCount, triOrder, bvhMin: bvhMin.subarray(0, nodeCount * 3), bvhMax: bvhMax.subarray(0, nodeCount * 3), bvhLeft: bvhLeft.subarray(0, nodeCount), bvhRight: bvhRight.subarray(0, nodeCount) };
 }
+export const createBVH = buildTrimeshBVH;
 
-function parseHF(d) {
-  if (typeof d.heightAt === 'function') {
-    const b = d.bounds ?? {}, M = 1e4;
-    return { isFn: true, fn: d.heightAt, eps: d.normalEps ?? 0.02, minX: b.minX ?? -M, maxX: b.maxX ?? M, minZ: b.minZ ?? -M, maxZ: b.maxZ ?? M, minY: b.minY ?? -M, maxY: b.maxY ?? M };
+function walkBvhNodes(b, test, onLeaf) {
+  if (!b?.triCount) return;
+  const { bvhLeft: L, bvhRight: R } = b;
+  let sp = 0; if (test(0) >= 0) _stk[sp++] = 0;
+  while (sp > 0) {
+    const ni = _stk[--sp], l = L[ni];
+    if (l < 0) { if (onLeaf(-l - 1, -l - 1 + R[ni]) === false) return; }
+    else {
+      const rn = R[ni], tL = test(l), tR = test(rn); ensureStk(sp + 2);
+      if (tL >= 0 && tR >= 0) { _stk[sp++] = tL < tR ? rn : l; _stk[sp++] = tL < tR ? l : rn; }
+      else if (tL >= 0) _stk[sp++] = l; else if (tR >= 0) _stk[sp++] = rn;
+    }
   }
-  const s = d.heightfield ?? d;
-  const [heights, c0, r0, sx0, sz0, ox0, oz0] = Array.isArray(s) ? s : [s.heights, s.cols, s.rows, s.sizeX ?? s.size, s.sizeZ ?? s.size, s.originX, s.originZ];
-  if (!heights?.length) throw new Error('Invalid heightfield');
-  const cols = c0 || Math.round(sqrt(heights.length)), rows = r0 || Math.round(heights.length / cols);
-  const sizeX = sx0 ?? (cols - 1), sizeZ = sz0 ?? sizeX, originX = ox0 ?? -sizeX * 0.5, originZ = oz0 ?? -sizeZ * 0.5;
-  const data = heights instanceof Float32Array ? heights : new Float32Array(heights);
-  let minY = Infinity, maxY = -Infinity;
-  for (let i = 0; i < data.length; i++) { minY = min(minY, data[i]); maxY = max(maxY, data[i]); }
-  return { isFn: false, heights: data, cols, rows, sizeX, sizeZ, originX, originZ, cellX: sizeX / max(1, cols - 1), cellZ: sizeZ / max(1, rows - 1), minX: originX, maxX: originX + sizeX, minZ: originZ, maxZ: originZ + sizeZ, minY, maxY };
 }
 
-function sampleHF(hf, bx, by, bz, wx, wz) {
-  const lx = wx - bx, lz = wz - bz; let h, dx, dz;
-  if (hf.isFn) {
-    if (lx < hf.minX || lx > hf.maxX || lz < hf.minZ || lz > hf.maxZ) return false;
-    const e = hf.eps; h = hf.fn(lx, lz);
-    dx = (hf.fn(lx + e, lz) - hf.fn(lx - e, lz)) / (2 * e); dz = (hf.fn(lx, lz + e) - hf.fn(lx, lz - e)) / (2 * e);
+function parseHF(d) {
+  const bad = (m = '.') => { throw new Error('Invalid heightfield' + m); };
+  if (!d || typeof d !== 'object') bad();
+  const dh = d.heightfield;
+  if (d._hf || dh?._hf) return d._hf ?? dh._hf;
+  const s = dh && typeof dh === 'object' && !isArr(dh) ? { ...d, ...dh } : (dh ?? d);
+  const fn = typeof s.heightAt === 'function' ? s.heightAt : null;
+  if (fn) { const b = s.bounds ?? {}, M = 1e4; return { fn, eps: s.normalEps ?? 0.02, b: [b.minX ?? -M, b.minY ?? -M, b.minZ ?? -M, b.maxX ?? M, b.maxY ?? M, b.maxZ ?? M] }; }
+  const sz = s.size, [heights, c0, r0, sx0, sz0, ox0, oz0] = isArr(s) ? s : [s.heights ?? s.data, s.cols ?? s.side, s.rows ?? s.side, s.sizeX ?? (typeof sz === 'number' ? sz : sz?.[0]), s.sizeZ ?? (typeof sz === 'number' ? sz : sz?.[1]), s.originX, s.originZ];
+  if (!heights?.length) bad();
+  const c = c0 || Math.round(sqrt(heights.length)), r = r0 || Math.round(heights.length / c);
+  if (c < 2 || r < 2 || heights.length < c * r) bad(` ${c}x${r}.`);
+  const sx = sx0 ?? (c - 1), sz1 = sz0 ?? sx; if (!(sx > 0) || !(sz1 > 0)) bad(' size.');
+  const ox = ox0 ?? -sx * 0.5, oz = oz0 ?? -sz1 * 0.5, h = heights instanceof F32 ? heights : new F32(heights);
+  let minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < c * r; i++) { const v = h[i]; if (!isFin(v)) bad(' value.'); if (v < minY) minY = v; if (v > maxY) maxY = v; }
+  return { fn: null, h, c, r, sx, sz: sz1, ox, oz, cx: sx / (c - 1), cz: sz1 / (r - 1), b: [ox, minY, oz, ox + sx, maxY, oz + sz1] };
+}
+
+function sampleHFLocal(hf, lx, lz) {
+  let h, dx, dz;
+  if (hf.fn) {
+    const b = hf.b; if (lx < b[0] - 1e-5 || lx > b[3] + 1e-5 || lz < b[2] - 1e-5 || lz > b[5] + 1e-5) return false;
+    const e = hf.eps; h = hf.fn(lx, lz); dx = (hf.fn(lx + e, lz) - hf.fn(lx - e, lz)) / (2 * e); dz = (hf.fn(lx, lz + e) - hf.fn(lx, lz - e)) / (2 * e);
   } else {
-    const u = (lx - hf.originX) / hf.cellX, v = (lz - hf.originZ) / hf.cellZ;
-    if (u < -1e-5 || v < -1e-5 || u > hf.cols - 1 + 1e-5 || v > hf.rows - 1 + 1e-5) return false;
-    const uc = clamp(u, 0, hf.cols - 1), vc = clamp(v, 0, hf.rows - 1), ix = min(hf.cols - 2, uc | 0), iz = min(hf.rows - 2, vc | 0), fx = uc - ix, fz = vc - iz;
-    const H = hf.heights, i0 = iz * hf.cols + ix, h00 = H[i0], h10 = H[i0 + 1], h01 = H[i0 + hf.cols], h11 = H[i0 + hf.cols + 1];
+    const u = (lx - hf.ox) / hf.cx, v = (lz - hf.oz) / hf.cz;
+    if (u < -1e-5 || v < -1e-5 || u > hf.c - 1 + 1e-5 || v > hf.r - 1 + 1e-5) return false;
+    const uc = clamp(u, 0, hf.c - 1), vc = clamp(v, 0, hf.r - 1), ix = min(hf.c - 2, uc | 0), iz = min(hf.r - 2, vc | 0), fx = uc - ix, fz = vc - iz;
+    const H = hf.h, i0 = iz * hf.c + ix, h00 = H[i0], h10 = H[i0 + 1], h01 = H[i0 + hf.c], h11 = H[i0 + hf.c + 1];
     if (((ix + iz) & 1) === 0) { if (fx <= fz) { dx = h11 - h01; dz = h01 - h00; } else { dx = h10 - h00; dz = h11 - h10; } h = h00 + fx * dx + fz * dz; }
     else if (fx + fz <= 1) { dx = h10 - h00; dz = h01 - h00; h = h00 + fx * dx + fz * dz; }
     else { dx = h11 - h01; dz = h11 - h10; h = h11 - (1 - fx) * dx - (1 - fz) * dz; }
-    dx /= hf.cellX; dz /= hf.cellZ;
+    dx /= hf.cx; dz /= hf.cz;
   }
-  const k = 1 / hypot(-dx, 1, -dz); _HF[0] = h + by; _HF[1] = -dx * k; _HF[2] = k; _HF[3] = -dz * k;
-  return true;
+  const k = 1 / hypot(-dx, 1, -dz); _HF[0] = h; _HF[1] = (-dx * k) || 0; _HF[2] = k; _HF[3] = (-dz * k) || 0; return true;
 }
 
-const setRayInv = () => { _R[6] = invD(_R[3]); _R[7] = invD(_R[4]); _R[8] = invD(_R[5]); };
+function sampleHFClosest(hf, px, py, pz) {
+  const b = hf.b; let cx = clamp(px, b[0], b[3]), cz = clamp(pz, b[2], b[5]);
+  for (let k = 0; k < 2; k++) { if (!sampleHFLocal(hf, cx, cz)) return Infinity; const dp = (px - cx) * _HF[1] + (py - _HF[0]) * _HF[2] + (pz - cz) * _HF[3]; cx = clamp(px - _HF[1] * dp, b[0], b[3]); cz = clamp(pz - _HF[3] * dp, b[2], b[5]); }
+  if (!sampleHFLocal(hf, cx, cz)) return Infinity;
+  const ex = px - cx, ey = py - _HF[0], ez = pz - cz, sd = ex * _HF[1] + ey * _HF[2] + ez * _HF[3];
+  return sd >= 0 ? hypot(ex, ey, ez) : sd;
+}
+
 function rayBox(mnX, mnY, mnZ, mxX, mxY, mxZ, maxT) {
   const ax = (mnX - _R[0]) * _R[6], bx = (mxX - _R[0]) * _R[6], ay = (mnY - _R[1]) * _R[7], by = (mxY - _R[1]) * _R[7], az = (mnZ - _R[2]) * _R[8], bz = (mxZ - _R[2]) * _R[8];
   const t0 = max(0, min(ax, bx), min(ay, by), min(az, bz)), t1 = min(maxT, max(ax, bx), max(ay, by), max(az, bz));
-  return t1 >= t0 ? t0 : -1;
+  _v2[0] = t0; _v2[1] = t1; return t1 >= t0 ? t0 : -1;
 }
 
 function rayTri(maxT) {
@@ -253,703 +369,564 @@ function rayTri(maxT) {
   const t = (e2x * qx + e2y * qy + e2z * qz) * iv;
   if (t < 0 || t > maxT || !triN()) return false;
   const s = _TN[0] * dx + _TN[1] * dy + _TN[2] * dz > 0 ? -1 : 1;
-  _H[0] = t; _H[1] = ox + dx * t; _H[2] = oy + dy * t; _H[3] = oz + dz * t; _H[4] = _TN[0] * s; _H[5] = _TN[1] * s; _H[6] = _TN[2] * s;
+  setHit(t, ox + dx * t, oy + dy * t, oz + dz * t, _TN[0] * s, _TN[1] * s, _TN[2] * s);
   return true;
 }
 
-function marchHF(hf, bx, by, bz, r, t0, t1) {
-  const ox = _R[0], oy = _R[1], oz = _R[2], dx = _R[3], dy = _R[4], dz = _R[5], sp = max(1e-4, t1 - t0);
-  const stepB = hf.isFn ? clamp(sp / 128, 0.05, 0.5) : min(hf.cellX, hf.cellZ) * 0.45;
-  const stp = clamp(ceil(sp / max(0.04, r > 0 ? min(stepB, r * 0.4) : stepB)), 4, 512), ds = sp / stp;
-  const sd = (t) => sampleHF(hf, bx, by, bz, ox + dx * t, oz + dz * t) ? (r > 0 ? (oy + dy * t - _HF[0]) * _HF[2] - r : oy + dy * t - _HF[0]) : Infinity;
-  let pT = t0, pD = Infinity;
-  for (let s = 0; s <= stp; s++) {
-    const tc = t0 + s * ds, d = sd(tc);
-    if (d <= (s ? 0 : (r > 0 ? -1e-5 : 0)) && (s ? (pD < 1e30 && pD >= -1e-5) : (r === 0 || dx * _HF[1] + dy * _HF[2] + dz * _HF[3] < 0))) {
-      let lo = pT, hi = tc;
-      if (s) for (let k = 0; k < 10; k++) { const m = (lo + hi) * 0.5; if (sd(m) > 0) lo = m; else hi = m; }
-      const ht = s ? (lo + hi) * 0.5 : t0; sd(ht);
-      _H[0] = ht; _H[1] = ox + dx * ht - _HF[1] * r; _H[2] = _HF[0]; _H[3] = oz + dz * ht - _HF[3] * r; _H[4] = _HF[1]; _H[5] = _HF[2]; _H[6] = _HF[3];
-      return true;
-    }
-    pD = d; pT = tc;
-  }
-  return false;
-}
-
-function caSweep(r, maxT, distFn) {
-  const ox = _R[0], oy = _R[1], oz = _R[2], dx = _R[3], dy = _R[4], dz = _R[5];
-  let t = 0;
-  for (let it = 0; it < 48; it++) {
+function caSweep(ox, oy, oz, dx, dy, dz, r, maxT, distFn) {
+  for (let t = 0, it = 0; it < 48; it++) {
     distFn(ox + dx * t, oy + dy * t, oz + dz * t);
     const d = _CD[0] - r, vn = dx * _CD[4] + dy * _CD[5] + dz * _CD[6];
-    if (d <= 1e-5) {
-      if (t === 0 && r > 0 && vn >= 0) return false;
-      _H[0] = t; for (let k = 1; k < 7; k++) _H[k] = _CD[k]; return true;
-    }
+    if (d <= 1e-5) { if (t === 0 && r > 0 && vn >= 0) return false; _H[0] = t; _H.set(_CD.subarray(1, 7), 1); return true; }
     if (vn >= -1e-7) return false;
     t += d / -vn; if (t > maxT) return false;
   }
   return false;
 }
 
-function makeFixedLoop(fixedDt, maxSubSteps, hasEv, onTick) {
-  const st = { tick: 0, accum: 0, alpha: 1 };
-  const step = (dt = fixedDt) => {
-    if (dt < 0 || !Number.isFinite(dt)) return { subSteps: 0, tick: st.tick, alpha: st.alpha, events: EMPTY_EV };
-    st.accum = min(st.accum + dt, fixedDt * maxSubSteps); const events = hasEv() ? [] : EMPTY_EV; let subSteps = 0;
-    while (st.accum + 1e-12 >= fixedDt && subSteps < maxSubSteps) { onTick(fixedDt, events); st.tick++; st.accum = max(0, st.accum - fixedDt); subSteps++; }
-    st.alpha = clamp(st.accum / fixedDt, 0, 1); return { subSteps, tick: st.tick, alpha: st.alpha, events };
+function setTV(v, x, y, z, bx, by, bz, rm, rmo) {
+  if (rm) { rotW(rm, rmo, x, y, z, _v2); x = bx + _v2[0]; y = by + _v2[1]; z = bz + _v2[2]; }
+  _T[v * 3] = x; _T[v * 3 + 1] = y; _T[v * 3 + 2] = z;
+}
+function loadTri(P, I, ti, tx, ty, tz, rm, rmo) {
+  for (let v = 0; v < 3; v++) { const vi = I[ti + v] * 3; setTV(v, P[vi], P[vi + 1], P[vi + 2], tx, ty, tz, rm, rmo); }
+}
+
+function forHFCellTris(hf, bx, by, bz, rm, rmo, ix, iz, cb) {
+  const H = hf.h, cols = hf.c, k0 = iz * cols + ix, x0 = hf.ox + ix * hf.cx, z0 = hf.oz + iz * hf.cz, x1 = x0 + hf.cx, z1 = z0 + hf.cz;
+  const h00 = H[k0], h10 = H[k0 + 1], h01 = H[k0 + cols], h11 = H[k0 + cols + 1], even = ((ix + iz) & 1) === 0;
+  const sv = (v, x, y, z) => setTV(v, x, y, z, bx, by, bz, rm, rmo);
+  sv(0, x0, h00, z0); sv(1, x0, h01, z1); sv(2, x1, even ? h11 : h10, even ? z1 : z0); cb();
+  if (even) { sv(1, x1, h11, z1); sv(2, x1, h10, z0); } else { sv(0, x1, h10, z0); sv(2, x1, h11, z1); }
+  cb();
+}
+
+function distCapTri(px, py, pz) {
+  if (!triN()) { _CD[0] = Infinity; return; }
+  const ev = (x, y, z) => { closestPtTri(x, y, z); const d = setPB(_TO[0], _TO[1], _TO[2], x, y, z); _CD[0] = d; _CD.set(_PB.subarray(0, 6), 1); if (d <= 1e-6) _CD.set(_TN, 4); return d; };
+  const best = minSeg(ev, px, py, pz, 0, _capL, 0);
+  if (_capL > 1e-6 && abs(_TN[1]) > 1e-7) { const ty = ((_T[0] - px) * _TN[0] + (_T[1] - py) * _TN[1] + (_T[2] - pz) * _TN[2]) / _TN[1]; if (ty > 0 && ty < _capL) { _HT.set(_CD); if (ev(px, py + ty, pz) >= best) _CD.set(_HT); } }
+}
+
+function castHF(hf, bx, by, bz, rm, rmo, ox, oy, oz, dx, dy, dz, L, r, maxT, onHit) {
+  const isRay = r === 0 && L === 0, pad = isRay ? 1e-4 : r + L + 0.02, b = hf.b;
+  let lox = ox - bx, loy = oy - by, loz = oz - bz, ldx = dx, ldy = dy, ldz = dz;
+  if (rm) { rotT(rm, rmo, lox, loy, loz, _v0); [lox, loy, loz] = _v0; rotT(rm, rmo, ldx, ldy, ldz, _v1); [ldx, ldy, ldz] = _v1; }
+  setRay(lox, loy, loz, ldx, ldy, ldz);
+  if (rayBox(b[0] - pad, b[1] - L - pad, b[2] - pad, b[3] + pad, b[4] + pad, b[5] + pad, maxT) < 0) return;
+  const t0 = _v2[0], t1 = _v2[1];
+  if (!hf.fn) {
+    const H = hf.h, cols = hf.c, rows = hf.r, pX = isRay ? 0 : ceil(pad / hf.cx), pZ = isRay ? 0 : ceil(pad / hf.cz), seen = isRay ? null : new Set();
+    const gMnY = min(loy + ldy * t0, loy + ldy * t1) - pad, gMxY = max(loy + ldy * t0, loy + ldy * t1) + L + pad;
+    let ix = cellIdx(lox + ldx * t0, hf.ox, hf.cx, cols), iz = cellIdx(loz + ldz * t0, hf.oz, hf.cz, rows);
+    const sx = ldx > 1e-12 ? 1 : ldx < -1e-12 ? -1 : 0, sz = ldz > 1e-12 ? 1 : ldz < -1e-12 ? -1 : 0;
+    const dtx = sx ? abs(hf.cx / ldx) : Infinity, dtz = sz ? abs(hf.cz / ldz) : Infinity;
+    let tmx = sx ? (hf.ox + (ix + (sx > 0 ? 1 : 0)) * hf.cx - lox) / ldx : Infinity, tmz = sz ? (hf.oz + (iz + (sz > 0 ? 1 : 0)) * hf.cz - loz) / ldz : Infinity, tc = t0;
+    let bestT = maxT + 1, hit = false;
+    for (let s = 0, lim = cols + rows + 4; s < lim; s++) {
+      const tn = min(t1, tmx, tmz);
+      if (isRay ? tc > bestT : tc - pad > _SW[0]) break;
+      const yLo = isRay ? min(loy + ldy * tc, loy + ldy * tn) - 1e-4 : gMnY, yHi = isRay ? max(loy + ldy * tc, loy + ldy * tn) + 1e-4 : gMxY;
+      for (let jz = max(0, iz - pZ), ez = min(rows - 2, iz + pZ); jz <= ez; jz++) for (let jx = max(0, ix - pX), ex = min(cols - 2, ix + pX); jx <= ex; jx++) {
+        const k = jz * cols + jx; if (seen) { if (seen.has(k)) continue; seen.add(k); }
+        if (max(H[k], H[k + 1], H[k + cols], H[k + cols + 1]) < yLo || min(H[k], H[k + 1], H[k + cols], H[k + cols + 1]) > yHi) continue;
+        forHFCellTris(hf, bx, by, bz, isRay ? null : rm, rmo, jx, jz, () => {
+          if (isRay) { if (rayTri(min(maxT, bestT)) && _H[0] < bestT) { bestT = _H[0]; _HT.set(_H); hit = true; } }
+          else if (caSweep(ox, oy, oz, dx, dy, dz, r, min(maxT, _SW[0]), distCapTri)) onHit();
+        });
+      }
+      if ((isRay && hit && bestT <= tn + 1e-5) || tn >= t1) break;
+      if (tmx <= tmz) { tc = tmx; ix += sx; tmx += dtx; if (ix < 0 || ix > cols - 2) break; }
+      else { tc = tmz; iz += sz; tmz += dtz; if (iz < 0 || iz > rows - 2) break; }
+    }
+    if (isRay && hit) { setHit(bestT, ox + dx * bestT, oy + dy * bestT, oz + dz * bestT, _HT[4], _HT[5], _HT[6], rm, rmo); onHit(); }
+    return;
+  }
+  const sp = max(1e-4, t1 - t0), step = isRay ? clamp(sp / 256, 0.02, 0.25) : clamp(min(sp / 64, r * 0.35), 0.015, 0.25), stp = clamp(ceil(sp / step), 6, 4096), ds = sp / stp;
+  const sd = (t) => isRay ? (sampleHFLocal(hf, lox + ldx * t, loz + ldz * t) ? loy + ldy * t - _HF[0] : Infinity) : (sampleHFClosest(hf, lox + ldx * t, loy + ldy * t, loz + ldz * t) - r);
+  let pT = t0, pD = Infinity;
+  for (let s = 0; s <= stp; s++) {
+    const tc = t0 + s * ds, d = sd(tc), vn = ldx * _HF[1] + ldy * _HF[2] + ldz * _HF[3];
+    if (d <= (s ? 0 : 1e-5) && (s ? (pD < 1e30 && pD >= -1e-5) : (isRay || vn < -1e-6))) {
+      let lo = pT, hi = tc; if (s) for (let k = 0; k < 12; k++) { const m = (lo + hi) * 0.5; if (sd(m) > 0) lo = m; else hi = m; }
+      const ht = s ? (lo + hi) * 0.5 : t0; sd(ht);
+      setHit(ht, ox + dx * ht, oy + dy * ht, oz + dz * ht, _HF[1], _HF[2], _HF[3], rm, rmo);
+      if (r > 0) for (let k = 1; k < 4; k++) _H[k] -= _H[k + 3] * r;
+      onHit(); return;
+    }
+    pD = d; pT = tc;
+  }
+}
+
+export function createHeightfieldCollider(desc) {
+  const hf = parseHF(desc), b = hf.b;
+  return {
+    _isHeightfieldCollider: true, _hf: hf, isAnalytic: !!hf.fn, cols: hf.fn ? 0 : hf.c, rows: hf.fn ? 0 : hf.r,
+    bounds: frz({ minX: b[0], maxX: b[3], minY: b[1], maxY: b[4], minZ: b[2], maxZ: b[5] }),
+    sample: (x, z) => (sampleHFLocal(hf, x, z) ? { height: _HF[0], normal: [_HF[1], _HF[2], _HF[3]] } : null),
+    raycast(o, d, maxD = 1000) {
+      const dl = hypot(d[0], d[1], d[2]); if (dl < EPS) return NO_HIT();
+      let hit = false; castHF(hf, 0, 0, 0, null, 0, o[0], o[1], o[2], d[0] / dl, d[1] / dl, d[2] / dl, 0, 0, maxD, () => { hit = true; });
+      return hit ? hitFrom(_H) : NO_HIT();
+    },
   };
-  return { st, step };
+}
+
+function castBvhRaw(b, tx, ty, tz, rm, rmo, ox, oy, oz, dx, dy, dz, L, r, maxT, onHit) {
+  const isRay = r === 0 && L === 0, pd = r + L + 0.01; _capL = L;
+  if (rm) { rotT(rm, rmo, ox - tx, oy - ty, oz - tz, _v0); rotT(rm, rmo, dx, dy, dz, _v1); setRay(_v0[0], _v0[1], _v0[2], _v1[0], _v1[1], _v1[2]); }
+  else setRay(ox - tx, oy - ty, oz - tz, dx, dy, dz);
+  const { positions: P, indices: I, bvhMin: mn, bvhMax: mx, triOrder: ord } = b;
+  let bt = maxT, hit = false;
+  walkBvhNodes(b, (ni) => { const o = ni * 3; return rayBox(mn[o] - pd, mn[o + 1] - pd, mn[o + 2] - pd, mx[o] + pd, mx[o + 1] + pd, mx[o + 2] + pd, bt); }, (s, e) => {
+    for (let k = s; k < e; k++) {
+      const ti = ord[k] * 3;
+      if (isRay) { loadTri(P, I, ti, 0, 0, 0, null, 0); if (rayTri(bt) && _H[0] < bt) { bt = _H[0]; _HT.set(_H); hit = true; } }
+      else { loadTri(P, I, ti, tx, ty, tz, rm, rmo); if (caSweep(ox, oy, oz, dx, dy, dz, r, bt, distCapTri) && _H[0] < bt) { bt = _H[0]; onHit(); } }
+    }
+  });
+  if (isRay && hit) { setHit(bt, ox + dx * bt, oy + dy * bt, oz + dz * bt, _HT[4], _HT[5], _HT[6], rm, rmo); onHit(); }
+}
+
+function castAny(target, o, d, r, maxD, opts) {
+  if (!target) return NO_HIT();
+  if (r > 0 ? target.sphereCast : target.raycast) return r > 0 ? target.sphereCast(o, d, r, maxD, opts) : target.raycast(o, d, maxD, opts);
+  if (target.bvhMin && target.positions) {
+    const dl = hypot(d[0], d[1], d[2]); if (dl < EPS) return NO_HIT();
+    let hit = false; _SW[0] = maxD + 1;
+    castBvhRaw(target, 0, 0, 0, null, 0, o[0], o[1], o[2], d[0] / dl, d[1] / dl, d[2] / dl, 0, r, maxD, () => { if (_H[0] < _SW[0]) { _SW.set(_H); hit = true; } });
+    return hit ? hitFrom(_SW) : NO_HIT();
+  }
+  throw new TypeError('Expected a SpatialWorld, PhysicsWorld, or TrimeshBVH.');
+}
+export const raycast = (target, origin, dir, maxDist = 1000, opts = {}) => castAny(target, origin, dir, 0, maxDist, opts);
+export const sphereCast = (target, origin, dir, radius, maxDist = 1000, opts = {}) => castAny(target, origin, dir, max(1e-4, radius), maxDist, opts);
+
+// ============================================================================
+// 2. Fixed-Timestep Loop, Seeded RNG, Replay Recorder & Input Manager
+// ============================================================================
+
+export class FixedTimestepLoop {
+  constructor(opts = {}) {
+    const o = typeof opts === 'number' ? { fixedDt: opts } : (opts ?? {}), fdt = +(o.fixedDt ?? (1 / 60));
+    if (!isFin(fdt) || fdt <= 0) throw new RangeError('Invalid fixedDt.');
+    this.fixedDt = fdt; this.maxSubSteps = max(1, floor(+(o.maxSubSteps ?? 4)));
+    this._c = typeof o.onTick === 'function' ? o.onTick : null;
+    this._t = 0; this._a = 0; this._p = 1;
+  }
+  get tick() { return this._t; }
+  get accumulator() { return this._a; }
+  get alpha() { return this._p; }
+  step(dt = this.fixedDt, cb = this._c) {
+    if (dt < 0 || !isFin(dt)) return { subSteps: 0, tick: this._t, alpha: this._p };
+    const f = this.fixedDt, m = this.maxSubSteps; let a = min(this._a + dt, f * m), subSteps = 0;
+    while (a + 1e-12 >= f && subSteps < m) { cb?.(f, this._t); this._t++; a = max(0, a - f); subSteps++; }
+    this._a = a; this._p = clamp(a / f, 0, 1);
+    return { subSteps, tick: this._t, alpha: this._p };
+  }
+  reset() { this._t = 0; this._a = 0; this._p = 1; }
+  snapshot() { return { schema: SIM_SCHEMA, fixedDt: this.fixedDt, tick: this._t, accumulator: this._a, alpha: this._p }; }
+  restore(s) { chkSchema(s); this._t = s.tick | 0; this._a = +s.accumulator || 0; this._p = clamp(this._a / this.fixedDt, 0, 1); }
+}
+export const createFixedLoop = (opts = {}) => new FixedTimestepLoop(opts);
+const mkWStep = (fixedDt, maxSubSteps, hasEv, onTick) => { const lp = new FixedTimestepLoop({ fixedDt, maxSubSteps }); return { lp, step: (dt = fixedDt) => { const events = hasEv() ? [] : EMPTY_EV; return { ...lp.step(dt, (f) => onTick(f, events)), events }; } }; };
+
+export function createSeededRng(seed = 1) {
+  let state = (seed >>> 0) || 1;
+  const next = () => { state = (state + 0x6d2b79f5) >>> 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return { get state() { return state; }, next, range: (a, b) => a + (b - a) * next(), int: (a, b) => floor(a + (b - a + 1) * next()), pick: (a) => (a?.length ? a[floor(next() * a.length)] : undefined), snapshot: () => ({ schema: SIM_SCHEMA, state }), restore(s) { chkSchema(s); state = (s.state >>> 0) || 1; } };
+}
+export const createDeterministicRNG = createSeededRng;
+
+export function createReplayRecorder(opts = {}) {
+  let frames = new Map(), meta = opts.meta ? { ...opts.meta } : {};
+  const cl = (v) => (v && typeof v === 'object' ? structuredClone(v) : v);
+  return {
+    get length() { return frames.size; }, record: (t, i) => { frames.set(t | 0, cl(i)); }, getInput: (t) => (frames.has(t | 0) ? cl(frames.get(t | 0)) : null),
+    hasTick: (t) => frames.has(t | 0), reset: () => { frames.clear(); },
+    export: () => ({ schema: SIM_SCHEMA, meta: cl(meta), frames: [...frames.entries()].sort((a, b) => a[0] - b[0]).map(([tick, input]) => ({ tick, input: cl(input) })) }),
+    import(d) { chkSchema(d); if (!isArr(d.frames)) throw new Error('Invalid replay data.'); frames = new Map(); meta = d.meta ? cl(d.meta) : {}; for (const f of d.frames) frames.set(f.tick | 0, cl(f.input)); },
+  };
+}
+
+const DEF_ACT = { forward: ['KeyW', 'ArrowUp'], backward: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'], jump: ['Space'], sprint: ['ShiftLeft', 'ShiftRight'], crouch: ['ControlLeft', 'KeyC'] };
+export function createInputManager(target = null, opts = {}) {
+  const host = target ?? (typeof window !== 'undefined' ? window : null), act = new Map(), dn = new Set(), pr = new Set(), rl = new Set();
+  const bind = (a, k) => { act.set(String(a), new Set(isArr(k) ? k : [k])); };
+  for (const [k, v] of Object.entries({ ...DEF_ACT, ...(opts.bindings ?? {}) })) bind(k, v);
+  const ptr = { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, wheel: 0 }; let disposed = false;
+  const setKey = (code, isD) => { const k = String(code); if (isD) { if (!dn.has(k)) pr.add(k); dn.add(k); } else { if (dn.has(k)) rl.add(k); dn.delete(k); } };
+  const setBtn = (e, on) => { const b = 1 << (e.button ?? 0); ptr.buttons = e.buttons ?? (on ? ptr.buttons | b : ptr.buttons & ~b); };
+  const evs = [
+    ['keydown', (e) => setKey(e.code || e.key, true)], ['keyup', (e) => setKey(e.code || e.key, false)],
+    ['blur', () => { for (const k of dn) rl.add(k); dn.clear(); ptr.buttons = 0; }],
+    ['pointermove', (e) => { const nx = +e.clientX || 0, ny = +e.clientY || 0; ptr.dx += isFin(e.movementX) ? e.movementX : nx - ptr.x; ptr.dy += isFin(e.movementY) ? e.movementY : ny - ptr.y; ptr.x = nx; ptr.y = ny; ptr.buttons = e.buttons ?? ptr.buttons; }],
+    ['pointerdown', (e) => setBtn(e, true)], ['pointerup', (e) => setBtn(e, false)],
+    ['wheel', (e) => { ptr.wheel += +e.deltaY || 0; }, { passive: true }],
+  ];
+  const listen = (m) => { if (host?.[m]) for (const [t, f, o] of evs) host[m](t, f, o); };
+  listen('addEventListener');
+  const chk = (s, k) => s.has(k) || [...(act.get(k) ?? [])].some((c) => s.has(c));
+  const isDown = (k) => chk(dn, k), getAxis = (a, b) => (isDown(b) ? 1 : 0) - (isDown(a) ? 1 : 0);
+  return {
+    get disposed() { return disposed; }, bind, setKey,
+    setPointer(p = {}) { for (const [k, v] of Object.entries(p)) if (k in ptr && v != null) ptr[k] = k === 'buttons' ? v | 0 : (k === 'x' || k === 'y' ? +v || 0 : ptr[k] + (+v || 0)); },
+    isDown, wasPressed: (k) => chk(pr, k), wasReleased: (k) => chk(rl, k), getAxis,
+    getMoveVector(b = {}) { const x = getAxis(b.left ?? 'left', b.right ?? 'right'), z = getAxis(b.forward ?? 'forward', b.backward ?? 'backward'), l = hypot(x, z); return l > 1 ? [x / l, z / l] : [x, z]; },
+    getPointer: () => ({ ...ptr }), endFrame() { pr.clear(); rl.clear(); ptr.dx = ptr.dy = ptr.wheel = 0; },
+    snapshot: () => ({ schema: SIM_SCHEMA, down: [...dn], pressed: [...pr], released: [...rl], pointer: { ...ptr } }),
+    restore(s) { chkSchema(s); for (const [k, st] of [['down', dn], ['pressed', pr], ['released', rl]]) { st.clear(); for (const v of s[k] ?? []) st.add(v); } if (s.pointer) Object.assign(ptr, s.pointer); },
+    dispose() { if (disposed) return; disposed = true; listen('removeEventListener'); dn.clear(); pr.clear(); rl.clear(); },
+  };
 }
 
 // ============================================================================
-// 1. SoA Deterministic Fixed-Timestep Physics World
+// 3. Zero-Dependency Spatial World (Queries, BVH, Heightfields, Kinematics, Triggers)
 // ============================================================================
 
-export function createPhysicsWorld(opts = {}) {
-  const { fixedDt = 1 / 60, maxSubSteps = 4, solverIterations: solverIters = 8, sleepThreshold: slpT = 0.08, sleepTime = 0.5, baumgarte: baum = 0.2, slop = 0.005, restitutionThreshold: restT = 0.8, defaultRestitution: defR = 0.2, defaultFriction: defF = 0.5, defaultLinearDamping: defLD = 0.01, defaultAngularDamping: defAD = 0.05 } = opts;
-  const gravity = new Float32Array(opts.gravity ?? [0, -9.81, 0]), slpLin2 = slpT * slpT, slpAng2 = (slpT * 1.5) ** 2;
+export function createSpatialWorld(opts = {}) {
+  const { fixedDt = 1 / 60, maxSubSteps = 4 } = opts, MK = [1, 2, 3, 3, 4, 4, 3, 3, 3, 9, 6];
   let cap = max(16, opts.maxBodies ?? 256), slotLimit = 0, activeCount = 0, nextId = 0, nextTrig = 0;
-
-  // Packed SoA TypedArrays (zero-GC hot loop)
-  // fl bits: 0=active, 1=awake, 2=canSleep, 3..4=bType, 5..7=sType, 8..10=lockRot
-  let fl = new Uint16Array(cap), lm = new Uint32Array(cap * 2);
-  let pos = new Float32Array(cap * 3), prevPos = new Float32Array(cap * 3), quat = new Float32Array(cap * 4), prevQuat = new Float32Array(cap * 4);
-  let linVel = new Float32Array(cap * 3), angVel = new Float32Array(cap * 3), ft = new Float32Array(cap * 6);
-  let sParam = new Float32Array(cap * 3), invM = new Float32Array(cap), invIL = new Float32Array(cap * 3), invIW = new Float32Array(cap * 9), rotM = new Float32Array(cap * 9);
-  let mat = new Float32Array(cap * 5), aabb = new Float32Array(cap * 6);
-
-  const sData = [], bIds = [], oIds = [], idMap = new Map(), free = [], triggers = [], trigMap = new Map(), trigCbs = [], ctrls = [];
-  const maxC = max(256, opts.maxContacts ?? 2048); let cCnt = 0;
-  const cA = new Int32Array(maxC), cB = new Int32Array(maxC);
-  const cP = new Float32Array(maxC * 3), cN = new Float32Array(maxC * 3), cT1 = new Float32Array(maxC * 3), cT2 = new Float32Array(maxC * 3), cS = new Float32Array(maxC * 9);
-
-  const isAct = (i) => fl[i] & 1, isAw = (i) => fl[i] & 2, btOf = (i) => (fl[i] >> 3) & 3, stOf = (i) => (fl[i] >> 5) & 7;
-  const rsz = (a, n) => { const b = new a.constructor(n); b.set(a); return b; };
+  let fl, lm, pos, prevPos, quat, prevQuat, linVel, angVel, sParam, rotM, aabb, activeStepEv = null;
   function grow(nc) {
-    fl = rsz(fl, nc); lm = rsz(lm, nc * 2); pos = rsz(pos, nc * 3); prevPos = rsz(prevPos, nc * 3); quat = rsz(quat, nc * 4); prevQuat = rsz(prevQuat, nc * 4);
-    linVel = rsz(linVel, nc * 3); angVel = rsz(angVel, nc * 3); ft = rsz(ft, nc * 6); sParam = rsz(sParam, nc * 3); invM = rsz(invM, nc);
-    invIL = rsz(invIL, nc * 3); invIW = rsz(invIW, nc * 9); rotM = rsz(rotM, nc * 9); mat = rsz(mat, nc * 5); aabb = rsz(aabb, nc * 6);
-    for (const tr of triggers) tr.inside = rsz(tr.inside, nc);
+    const prev = [fl, lm, pos, prevPos, quat, prevQuat, linVel, angVel, sParam, rotM, aabb];
+    [fl, lm, pos, prevPos, quat, prevQuat, linVel, angVel, sParam, rotM, aabb] = MK.map((m, k) => {
+      const b = new (k === 0 ? Uint16Array : k === 1 ? U32 : F32)(nc * m);
+      if (prev[k]) b.set(prev[k]); return b;
+    });
     cap = nc;
   }
+  grow(cap);
+  const sData = [], bIds = [], oIds = [], idMap = new Map(), free = [], triggers = [], trigMap = new Map(), trigCbs = [], ctrls = [];
 
+  const isAct = (i) => (fl[i] & 1) !== 0, btOf = (i) => (fl[i] >> 3) & 3, stOf = (i) => (fl[i] >> 5) & 7;
   const slotOf = (id) => { const s = id == null ? undefined : idMap.get(typeof id === 'string' ? id : id.id); return s !== undefined && isAct(s) ? s : -1; };
-  const wake = (i) => { if (btOf(i) === B_DYN) { fl[i] |= 2; mat[i * 5 + 4] = 0; } };
+  const hitAabb = (o6, x0, y0, z0, x1, y1, z1) => !(aabb[o6 + 3] < x0 || aabb[o6] > x1 || aabb[o6 + 4] < y0 || aabb[o6 + 1] > y1 || aabb[o6 + 5] < z0 || aabb[o6 + 2] > z1);
+  const setVel = (id, lv, av) => { const i = slotOf(id); if (i >= 0) { lv && wN(linVel, i * 3, lv, 3); av && wN(angVel, i * 3, av, 3); } };
+  const toLocal = (i, x, y, z, out) => { const o3 = i * 3; rotT(rotM, i * 9, x - pos[o3], y - pos[o3 + 1], z - pos[o3 + 2], out); };
+  const bodyRec = (i) => ({ id: bIds[i], objectId: oIds[i], type: B_NAMES[btOf(i)], shape: S_NAMES[stOf(i)], pos: rN(pos, i * 3, 3), quat: rN(quat, i * 4, 4), linVel: rN(linVel, i * 3, 3), angVel: rN(angVel, i * 3, 3), layer: lm[i * 2], mask: lm[i * 2 + 1] });
+  const clearAll = (dropSub) => { fl.fill(0); idMap.clear(); trigMap.clear(); free.length = triggers.length = sData.length = bIds.length = oIds.length = 0; slotLimit = activeCount = 0; if (dropSub) trigCbs.length = ctrls.length = 0; };
 
   function updateDerived(i) {
-    const o3 = i * 3, o4 = i * 4, o6 = i * 6, o9 = i * 9, st = stOf(i);
-    qToM3(quat, o4, rotM, o9);
-    if (btOf(i) === B_DYN) {
-      const ix = invIL[o3], iy = invIL[o3 + 1], iz = invIL[o3 + 2];
-      for (let r = 0; r < 3; r++) for (let c = r; c < 3; c++) invIW[o9 + r * 3 + c] = invIW[o9 + c * 3 + r] = ix * rotM[o9 + r] * rotM[o9 + c] + iy * rotM[o9 + 3 + r] * rotM[o9 + 3 + c] + iz * rotM[o9 + 6 + r] * rotM[o9 + 6 + c];
+    const o3 = i * 3, o6 = i * 6, o9 = i * 9, st = stOf(i);
+    qToM3(quat, i * 4, rotM, o9); _v1.set(pos.subarray(o3, o3 + 3));
+    if (st === S_SPH) _v0.fill(sParam[o3]);
+    else if (st === S_BOX) aabbExt(rotM, o9, sParam[o3], sParam[o3 + 1], sParam[o3 + 2], _v0);
+    else if (st === S_CAP || st === S_CYL) {
+      const r = sParam[o3], hh = sParam[o3 + 1], isC = st === S_CYL;
+      for (let k = 0; k < 3; k++) { const u = rotM[o9 + 3 + k]; _v0[k] = abs(u) * hh + r * (isC ? sqrt(max(0, 1 - u * u)) : 1); }
+    } else {
+      const b = sData[i], hf = st === S_HF, mn = hf ? b.b : b.bvhMin, mx = hf ? b.b : b.bvhMax, mo = hf ? 3 : 0;
+      rotW(rotM, o9, (mn[0] + mx[mo]) * 0.5, (mn[1] + mx[mo + 1]) * 0.5, (mn[2] + mx[mo + 2]) * 0.5, _v2);
+      for (let k = 0; k < 3; k++) _v1[k] += _v2[k];
+      aabbExt(rotM, o9, (mx[mo] - mn[0]) * 0.5, (mx[mo + 1] - mn[1]) * 0.5 + (hf ? 1e-3 : 0), (mx[mo + 2] - mn[2]) * 0.5, _v0);
     }
-    let cx = pos[o3], cy = pos[o3 + 1], cz = pos[o3 + 2], ex = 0, ey = 0, ez = 0;
-    if (st === S_SPH) ex = ey = ez = sParam[o3];
-    else if (st === S_BOX) { aabbExt(rotM, o9, sParam[o3], sParam[o3 + 1], sParam[o3 + 2], _v0); [ex, ey, ez] = _v0; }
-    else if (st === S_CAP) { const r = sParam[o3], hh = sParam[o3 + 1]; ex = abs(rotM[o9 + 3]) * hh + r; ey = abs(rotM[o9 + 4]) * hh + r; ez = abs(rotM[o9 + 5]) * hh + r; }
-    else if (st === S_HF) { const hf = sData[i]; aabb[o6] = cx + hf.minX; aabb[o6 + 1] = cy + hf.minY - 10; aabb[o6 + 2] = cz + hf.minZ; aabb[o6 + 3] = cx + hf.maxX; aabb[o6 + 4] = cy + hf.maxY + 10; aabb[o6 + 5] = cz + hf.maxZ; return; }
-    else {
-      const { bvhMin: mn, bvhMax: mx } = sData[i];
-      rotW(rotM, o9, (mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5, _v1);
-      cx += _v1[0]; cy += _v1[1]; cz += _v1[2];
-      aabbExt(rotM, o9, (mx[0] - mn[0]) * 0.5, (mx[1] - mn[1]) * 0.5, (mx[2] - mn[2]) * 0.5, _v0); [ex, ey, ez] = _v0;
-    }
-    aabb[o6] = cx - ex; aabb[o6 + 1] = cy - ey; aabb[o6 + 2] = cz - ez; aabb[o6 + 3] = cx + ex; aabb[o6 + 4] = cy + ey; aabb[o6 + 5] = cz + ez;
+    for (let k = 0; k < 3; k++) { aabb[o6 + k] = _v1[k] - _v0[k]; aabb[o6 + 3 + k] = _v1[k] + _v0[k]; }
+  }
+
+  function setPose(i, p, q, tp) {
+    const o3 = i * 3, o4 = i * 4;
+    wN(pos, o3, p, 3); if (tp) wN(prevPos, o3, p, 3);
+    if (q) { const nq = parseQ(q); wN(quat, o4, nq, 4); if (tp) wN(prevQuat, o4, nq, 4); }
+    updateDerived(i);
   }
 
   function addBody(d = {}) {
-    const sp = typeof d.shape === 'object' && d.shape ? d.shape : d, st = SHAPE_TYPES[typeof d.shape === 'string' ? d.shape : (sp.type ?? 'box')];
-    if (st === undefined) throw new Error('Unknown shape');
-    let bt = BODY_TYPES[d.type ?? (st >= S_HF ? 'static' : 'dynamic')];
-    if (bt === B_DYN && (st >= S_HF || d.mass === 0)) bt = B_STAT;
-    const id = d.id != null ? String(d.id) : `body_${nextId++}`;
-    if (idMap.has(id)) throw new Error(`Duplicate id "${id}"`);
-
+    const { shName, st, sp } = mergeSpec(d), bt = BODY_TYPES[checkType(d.type, shName, SPATIAL_TYPES, 'static', true)];
+    const id = nextKey(idMap, d.id, 'body', nextId++);
     const i = free.length ? free.pop() : slotLimit++; if (i >= cap) grow(cap * 2);
-    const lr = d.lockRotation === true ? 7 : d.lockRotation ? (d.lockRotation[0] ? 1 : 0) | (d.lockRotation[1] ? 2 : 0) | (d.lockRotation[2] ? 4 : 0) : 0;
-    fl[i] = 1 | (bt === B_DYN ? 2 : 0) | (d.canSleep === false ? 0 : 4) | (bt << 3) | (st << 5) | (lr << 8);
-    activeCount++; lm[i * 2] = (d.layer ?? 1) >>> 0; lm[i * 2 + 1] = (d.mask ?? 0xffffffff) >>> 0;
-
-    const o3 = i * 3, o4 = i * 4, o5 = i * 5, p = d.pos ?? d.position ?? Z3, q = parseQ(d);
-    wN(pos, o3, p, 3); wN(prevPos, o3, p, 3); wN(linVel, o3, d.linVel ?? d.velocity ?? Z3, 3); wN(angVel, o3, d.angVel ?? Z3, 3);
-    wN(quat, o4, q, 4); wN(prevQuat, o4, q, 4); ft.fill(0, i * 6, i * 6 + 6); sParam.fill(0, o3, o3 + 3);
-    mat[o5] = d.restitution ?? defR; mat[o5 + 1] = d.friction ?? defF; mat[o5 + 2] = d.linearDamping ?? defLD; mat[o5 + 3] = d.angularDamping ?? defAD; mat[o5 + 4] = 0;
-
-    let ix = 0, iy = 0, iz = 0; const m = bt === B_DYN ? max(1e-4, d.mass ?? 1) : 0;
-    invM[i] = m ? 1 / m : 0; sData[i] = null;
-    if (st === S_SPH) { const r = max(1e-4, sp.radius ?? 0.5); sParam[o3] = r; ix = iy = iz = 0.4 * m * r * r; }
-    else if (st === S_BOX) { const [hx, hy, hz] = parseHE(sp).map((x) => max(1e-4, x)); sParam[o3] = hx; sParam[o3 + 1] = hy; sParam[o3 + 2] = hz; ix = (m / 3) * (hy * hy + hz * hz); iy = (m / 3) * (hx * hx + hz * hz); iz = (m / 3) * (hx * hx + hy * hy); }
-    else if (st === S_CAP) { const [r, hh] = parseCap(sp); sParam[o3] = r; sParam[o3 + 1] = hh; iy = 0.5 * m * r * r; ix = iz = m * (0.25 * r * r + hh * hh / 3 + r * hh * 0.5); }
-    else if (st === S_HF) sData[i] = parseHF(sp);
-    else { const mesh = sp.mesh ?? sp; sData[i] = mesh.bvhMin ? mesh : buildTrimeshBVH(mesh.positions, mesh.indices); }
-
-    invIL[o3] = ix > EPS && !(lr & 1) ? 1 / ix : 0; invIL[o3 + 1] = iy > EPS && !(lr & 2) ? 1 / iy : 0; invIL[o3 + 2] = iz > EPS && !(lr & 4) ? 1 / iz : 0;
-    bIds[i] = id; oIds[i] = d.objectId != null ? String(d.objectId) : id; idMap.set(id, i);
-    updateDerived(i); return id;
-  }
-
-  // --- Narrowphase ---
-  function addC(a, b, px, py, pz, nx, ny, nz, pen) {
-    if (pen <= 0 || cCnt >= maxC) return;
-    const ci = cCnt++, c3 = ci * 3, c9 = ci * 9;
-    cA[ci] = a; cB[ci] = b; cP[c3] = px; cP[c3 + 1] = py; cP[c3 + 2] = pz; cN[c3] = nx; cN[c3 + 1] = ny; cN[c3 + 2] = nz;
-    cS[c9] = pen; cS[c9 + 1] = sqrt(mat[a * 5 + 1] * mat[b * 5 + 1]); cS[c9 + 6] = cS[c9 + 7] = cS[c9 + 8] = 0;
-    let t1x = 0, t1y, t1z;
-    if (abs(nx) < 0.577) { const k = 1 / hypot(ny, nz); t1y = -nz * k; t1z = ny * k; } else { const k = 1 / hypot(nx, ny); t1x = -ny * k; t1y = nx * k; t1z = 0; }
-    cT1[c3] = t1x; cT1[c3 + 1] = t1y; cT1[c3 + 2] = t1z;
-    cT2[c3] = ny * t1z - nz * t1y; cT2[c3 + 1] = nz * t1x - nx * t1z; cT2[c3 + 2] = nx * t1y - ny * t1x;
-  }
-  const emitC = (a, b, fg, px, py, pz, nx, ny, nz, pen) => fg ? addC(b, a, px, py, pz, -nx, -ny, -nz, pen) : addC(a, b, px, py, pz, nx, ny, nz, pen);
-
-  function colSphBoxPt(px, py, pz, r, b, a, fg) {
-    const b3 = b * 3, bm = b * 9;
-    rotT(rotM, bm, px - pos[b3], py - pos[b3 + 1], pz - pos[b3 + 2], _v0);
-    const d = distPtBox(_v0[0], _v0[1], _v0[2], sParam[b3], sParam[b3 + 1], sParam[b3 + 2]);
-    if (d >= r) return false;
-    rotW(rotM, bm, _PB[3], _PB[4], _PB[5], _v1); rotW(rotM, bm, _PB[0], _PB[1], _PB[2], _v2);
-    emitC(b, a, !fg, pos[b3] + _v2[0], pos[b3 + 1] + _v2[1], pos[b3 + 2] + _v2[2], _v1[0], _v1[1], _v1[2], r - d);
-    return true;
-  }
-
-  function loadSeg(i, off) {
-    const i3 = i * 3, im = i * 9, hh = stOf(i) === S_CAP ? sParam[i3 + 1] : 0;
-    for (let k = 0; k < 3; k++) { const u = rotM[im + 3 + k] * hh; _S[off + k] = pos[i3 + k] - u; _S[off + 3 + k] = pos[i3 + k] + u; }
-  }
-
-  // Full 15-axis OBB vs OBB SAT + dual-box corner manifold
-  function colBoxBox(a, b) {
-    const a3 = a * 3, b3 = b * 3, am = a * 9, bm = b * 9, dx = pos[b3] - pos[a3], dy = pos[b3 + 1] - pos[a3 + 1], dz = pos[b3 + 2] - pos[a3 + 2];
-    for (let i = 0; i < 3; i++) {
-      const ai = am + i * 3; _satT[i] = dotM(rotM, ai, dx, dy, dz);
-      for (let j = 0; j < 3; j++) { const bj = bm + j * 3, c = dotM(rotM, ai, rotM[bj], rotM[bj + 1], rotM[bj + 2]); _satC[i * 3 + j] = c; _satA[i * 3 + j] = abs(c) + 1e-6; }
-    }
-    let minP = Infinity, nx = 0, ny = 1, nz = 0;
-    const chk = (pen, lx, ly, lz, s) => { if (pen < minP) { minP = pen; nx = lx * s; ny = ly * s; nz = lz * s; } };
-    for (let i = 0; i < 3; i++) {
-      const ao = am + i * 3, bo = bm + i * 3, dB = dotM(rotM, bo, dx, dy, dz);
-      const pA = sParam[a3 + i] + dotM(_satA, i * 3, sParam[b3], sParam[b3 + 1], sParam[b3 + 2]) - abs(_satT[i]);
-      const pB = sParam[a3] * _satA[i] + sParam[a3 + 1] * _satA[3 + i] + sParam[a3 + 2] * _satA[6 + i] + sParam[b3 + i] - abs(dB);
-      if (pA <= 0 || pB <= 0) return;
-      chk(pA, rotM[ao], rotM[ao + 1], rotM[ao + 2], _satT[i] < 0 ? -1 : 1);
-      chk(pB, rotM[bo], rotM[bo + 1], rotM[bo + 2], dB < 0 ? -1 : 1);
-    }
-    const faceP = minP;
-    for (let i = 0; i < 3; i++) {
-      const i1 = (i + 1) % 3, i2 = (i + 2) % 3, ai = am + i * 3, ax = rotM[ai], ay = rotM[ai + 1], az = rotM[ai + 2];
-      for (let j = 0; j < 3; j++) {
-        if (abs(_satC[i * 3 + j]) > 0.999) continue;
-        const j1 = (j + 1) % 3, j2 = (j + 2) % 3, bj = bm + j * 3;
-        const lx = ay * rotM[bj + 2] - az * rotM[bj + 1], ly = az * rotM[bj] - ax * rotM[bj + 2], lz = ax * rotM[bj + 1] - ay * rotM[bj], len = hypot(lx, ly, lz);
-        if (len < 1e-5) continue;
-        const dist = dx * lx + dy * ly + dz * lz, pen = (sParam[a3 + i1] * _satA[i2 * 3 + j] + sParam[a3 + i2] * _satA[i1 * 3 + j] + sParam[b3 + j1] * _satA[i * 3 + j2] + sParam[b3 + j2] * _satA[i * 3 + j1] - abs(dist)) / len;
-        if (pen <= 0) return;
-        if (pen * 1.05 + 0.002 < faceP) chk(pen, lx, ly, lz, (dist < 0 ? -1 : 1) / len);
-      }
-    }
-    let em = 0;
-    const emitPts = (src, dst, sgn) => {
-      const s3 = src * 3, d3 = dst * 3, dm = dst * 9, hx = sParam[d3], hy = sParam[d3 + 1], hz = sParam[d3 + 2];
-      rotT(rotM, dm, nx * sgn, ny * sgn, nz * sgn, _v1);
-      const sup = abs(_v1[0]) * hx + abs(_v1[1]) * hy + abs(_v1[2]) * hz;
-      boxCorners(pos[s3], pos[s3 + 1], pos[s3 + 2], rotM, src * 9, sParam[s3], sParam[s3 + 1], sParam[s3 + 2]);
-      for (let k = 0; k < 24; k += 3) {
-        rotT(rotM, dm, _bc[k] - pos[d3], _bc[k + 1] - pos[d3 + 1], _bc[k + 2] - pos[d3 + 2], _v0);
-        if (abs(_v0[0]) <= hx + 1e-3 && abs(_v0[1]) <= hy + 1e-3 && abs(_v0[2]) <= hz + 1e-3) {
-          const pen = sup - (_v0[0] * _v1[0] + _v0[1] * _v1[1] + _v0[2] * _v1[2]);
-          if (pen > 0) { addC(a, b, _bc[k], _bc[k + 1], _bc[k + 2], nx, ny, nz, min(pen, minP)); em++; }
-        }
-      }
-    };
-    emitPts(b, a, 1); emitPts(a, b, -1);
-    if (!em) addC(a, b, (pos[a3] + pos[b3]) * 0.5, (pos[a3 + 1] + pos[b3 + 1]) * 0.5, (pos[a3 + 2] + pos[b3 + 2]) * 0.5, nx, ny, nz, minP);
-  }
-
-  let _triS = 0, _triD = 0, _triFg = false;
-  function colBodyTri() {
-    if (!triN()) return;
-    const d = _triD, d3 = d * 3, dm = d * 9, st = stOf(d); let tnx = _TN[0], tny = _TN[1], tnz = _TN[2];
-    if (st !== S_BOX) {
-      loadSeg(d, 0); const r = sParam[d3];
-      for (let k = 0; k <= (st === S_CAP ? 3 : 0); k += 3) {
-        const sx = _S[k], sy = _S[k + 1], sz = _S[k + 2]; closestPtTri(sx, sy, sz);
-        const dx = sx - _TO[0], dy = sy - _TO[1], dz = sz - _TO[2], dist = hypot(dx, dy, dz);
-        if (dist < r) emitC(_triS, d, _triFg, _TO[0], _TO[1], _TO[2], dist > EPS ? dx / dist : tnx, dist > EPS ? dy / dist : tny, dist > EPS ? dz / dist : tnz, r - dist);
-      }
-    } else {
-      const bpx = pos[d3], bpy = pos[d3 + 1], bpz = pos[d3 + 2], csd = (bpx - _T[0]) * tnx + (bpy - _T[1]) * tny + (bpz - _T[2]) * tnz;
-      if (csd < 0) { tnx = -tnx; tny = -tny; tnz = -tnz; }
-      rotT(rotM, dm, tnx, tny, tnz, _v0);
-      const rP = abs(_v0[0]) * sParam[d3] + abs(_v0[1]) * sParam[d3 + 1] + abs(_v0[2]) * sParam[d3 + 2];
-      if (abs(csd) >= rP) return;
-      boxCorners(bpx, bpy, bpz, rotM, dm, sParam[d3], sParam[d3 + 1], sParam[d3 + 2]);
-      for (let k = 0; k < 24; k += 3) {
-        const sd = (_bc[k] - _T[0]) * tnx + (_bc[k + 1] - _T[1]) * tny + (_bc[k + 2] - _T[2]) * tnz;
-        if (sd >= 0 || sd < -rP * 2) continue;
-        const px = _bc[k] - tnx * sd, py = _bc[k + 1] - tny * sd, pz = _bc[k + 2] - tnz * sd; closestPtTri(px, py, pz);
-        if (hypot(px - _TO[0], py - _TO[1], pz - _TO[2]) <= 0.01) emitC(_triS, d, _triFg, _TO[0], _TO[1], _TO[2], tnx, tny, tnz, -sd);
-      }
-    }
+    const o3 = i * 3; sParam.fill(0, o3, o3 + 3); let payload = null;
+    if (st === S_SPH) sParam[o3] = parseRad(sp);
+    else if (st === S_BOX) wN(sParam, o3, parseHE(sp), 3);
+    else if (st === S_CAP || st === S_CYL) wN(sParam, o3, parseRadHH(sp, st === S_CAP ? 0.35 : 0.5, st === S_CYL), 2);
+    else if (st === S_HF) payload = parseHF(sp);
+    else { const m = sp.mesh ?? sp; payload = m.bvhMin ? m : buildTrimeshBVH(m.positions, m.indices); }
+    fl[i] = 1 | (bt << 3) | (st << 5); activeCount++; lm[i * 2] = (d.layer ?? 1) >>> 0; lm[i * 2 + 1] = (d.mask ?? ALL) >>> 0;
+    wN(linVel, o3, d.linVel ?? d.velocity ?? Z3, 3); wN(angVel, o3, d.angVel ?? Z3, 3);
+    sData[i] = payload; bIds[i] = id; oIds[i] = d.objectId != null ? String(d.objectId) : id; idMap.set(id, i);
+    setPose(i, posOf(d), parseQ(d), true); return id;
   }
 
   function walkBvh(tmSlot, mnX, mnY, mnZ, mxX, mxY, mxZ, cb) {
-    const b = sData[tmSlot]; if (!b?.triCount) return;
-    const t3 = tmSlot * 3, tm = tmSlot * 9, tx = pos[t3], ty = pos[t3 + 1], tz = pos[t3 + 2];
+    const b = sData[tmSlot], t3 = tmSlot * 3, tm = tmSlot * 9, tx = pos[t3], ty = pos[t3 + 1], tz = pos[t3 + 2];
     rotT(rotM, tm, (mnX + mxX) * 0.5 - tx, (mnY + mxY) * 0.5 - ty, (mnZ + mxZ) * 0.5 - tz, _v0);
     const hx = (mxX - mnX) * 0.5, hy = (mxY - mnY) * 0.5, hz = (mxZ - mnZ) * 0.5;
-    const lx = abs(rotM[tm]) * hx + abs(rotM[tm + 1]) * hy + abs(rotM[tm + 2]) * hz, ly = abs(rotM[tm + 3]) * hx + abs(rotM[tm + 4]) * hy + abs(rotM[tm + 5]) * hz, lz = abs(rotM[tm + 6]) * hx + abs(rotM[tm + 7]) * hy + abs(rotM[tm + 8]) * hz;
-    const { positions: P, indices: I, bvhMin: mn, bvhMax: mx, bvhLeft: L, bvhRight: R, triOrder: ord } = b;
-    let sp = 0; _stk[sp++] = 0;
-    while (sp > 0) {
-      const ni = _stk[--sp], no = ni * 3;
-      if (mx[no] < _v0[0] - lx || mn[no] > _v0[0] + lx || mx[no + 1] < _v0[1] - ly || mn[no + 1] > _v0[1] + ly || mx[no + 2] < _v0[2] - lz || mn[no + 2] > _v0[2] + lz) continue;
-      const l = L[ni];
-      if (l < 0) for (let k = -l - 1, end = k + R[ni]; k < end; k++) {
-        const ti = ord[k] * 3;
-        for (let v = 0; v < 3; v++) { const vi = I[ti + v] * 3; rotW(rotM, tm, P[vi], P[vi + 1], P[vi + 2], _v1); _T[v * 3] = tx + _v1[0]; _T[v * 3 + 1] = ty + _v1[1]; _T[v * 3 + 2] = tz + _v1[2]; }
-        cb(tmSlot);
-      } else { _stk[sp++] = l; _stk[sp++] = R[ni]; }
-    }
+    for (let k = 0; k < 3; k++) _v1[k] = abs(rotM[tm + k * 3]) * hx + abs(rotM[tm + k * 3 + 1]) * hy + abs(rotM[tm + k * 3 + 2]) * hz;
+    const { positions: P, indices: I, bvhMin: mn, bvhMax: mx, triOrder: ord } = b;
+    walkBvhNodes(b, (ni) => { const o = ni * 3; for (let k = 0; k < 3; k++) if (mx[o + k] < _v0[k] - _v1[k] || mn[o + k] > _v0[k] + _v1[k]) return -1; return 0; }, (s, e) => {
+      for (let k = s; k < e; k++) { loadTri(P, I, ord[k] * 3, tx, ty, tz, rotM, tm); if (cb(tmSlot) === false) return false; }
+    });
   }
 
-  function colPair(a, b) {
-    const sa = stOf(a), sb = stOf(b);
-    if ((sa === S_SPH || sa === S_CAP) && (sb === S_SPH || sb === S_CAP)) {
-      loadSeg(a, 0); loadSeg(b, 6); closestSegs();
-      const dx = _SO[3] - _SO[0], dy = _SO[4] - _SO[1], dz = _SO[5] - _SO[2], rA = sParam[a * 3], rs = rA + sParam[b * 3], d = hypot(dx, dy, dz);
-      if (d < rs) { const nx = d > EPS ? dx / d : 0, ny = d > EPS ? dy / d : 1, nz = d > EPS ? dz / d : 0, pen = rs - d, q = rA - pen * 0.5; addC(a, b, _SO[0] + nx * q, _SO[1] + ny * q, _SO[2] + nz * q, nx, ny, nz, pen); }
-    } else if (sa === S_BOX && sb === S_BOX) colBoxBox(a, b);
-    else if ((sa === S_SPH || sa === S_CAP) && sb === S_BOX || (sb === S_SPH || sb === S_CAP) && sa === S_BOX) {
-      const c = sa === S_BOX ? b : a, bx = sa === S_BOX ? a : b, fg = sa === S_BOX, r = sParam[c * 3];
-      loadSeg(c, 0); const h0 = colSphBoxPt(_S[0], _S[1], _S[2], r, bx, c, fg);
-      if (stOf(c) === S_CAP && (!colSphBoxPt(_S[3], _S[4], _S[5], r, bx, c, fg) || !h0)) colSphBoxPt((_S[0] + _S[3]) * 0.5, (_S[1] + _S[4]) * 0.5, (_S[2] + _S[5]) * 0.5, r, bx, c, fg);
-    } else if ((sa === S_HF && sb < S_HF) || (sb === S_HF && sa < S_HF)) {
-      const h = sa === S_HF ? a : b, d = sa === S_HF ? b : a, fg = sb === S_HF, hf = sData[h], h3 = h * 3, d3 = d * 3, st = stOf(d);
-      if (st !== S_BOX) {
-        loadSeg(d, 0); const r = sParam[d3];
-        for (let k = 0; k <= (st === S_CAP ? 3 : 0); k += 3) {
-          const sx = _S[k], sy = _S[k + 1], sz = _S[k + 2];
-          if (sampleHF(hf, pos[h3], pos[h3 + 1], pos[h3 + 2], sx, sz)) { const sd = (sy - _HF[0]) * _HF[2]; if (sd < r) { const pen = r - sd, q = r - pen * 0.5; emitC(h, d, fg, sx - _HF[1] * q, sy - _HF[2] * q, sz - _HF[3] * q, _HF[1], _HF[2], _HF[3], pen); } }
-        }
-      } else {
-        boxCorners(pos[d3], pos[d3 + 1], pos[d3 + 2], rotM, d * 9, sParam[d3], sParam[d3 + 1], sParam[d3 + 2]);
-        for (let k = 0; k < 24; k += 3) if (sampleHF(hf, pos[h3], pos[h3 + 1], pos[h3 + 2], _bc[k], _bc[k + 2]) && _bc[k + 1] < _HF[0]) emitC(h, d, fg, _bc[k], _HF[0], _bc[k + 2], _HF[1], _HF[2], _HF[3], (_HF[0] - _bc[k + 1]) * _HF[2]);
-      }
-    } else if ((sa === S_TRI && sb < S_HF) || (sb === S_TRI && sa < S_HF)) {
-      _triS = sa === S_TRI ? a : b; _triD = sa === S_TRI ? b : a; _triFg = sb === S_TRI; const d6 = _triD * 6;
-      walkBvh(_triS, aabb[d6], aabb[d6 + 1], aabb[d6 + 2], aabb[d6 + 3], aabb[d6 + 4], aabb[d6 + 5], colBodyTri);
-    }
+  let _swSlot = -1, _swR = 0, _swBody = 0, _dpMax = 0, _dpSlot = -1;
+  const _dpV = f32(3), _dpP = f32(3);
+  const recSwp = (slot) => { if (_H[0] < _SW[0]) { _SW.set(_H); _swSlot = slot; } };
+
+  function distCapBody(px, py, pz) {
+    const i = _swBody, o3 = i * 3, o9 = i * 9, st = stOf(i), bx = pos[o3], by = pos[o3 + 1], bz = pos[o3 + 2], p0 = sParam[o3], p1 = sParam[o3 + 1];
+    rotT(rotM, o9, px - bx, py - by, pz - bz, _v0);
+    const fn = st === S_BOX ? (x, y, z) => distPtBox(x, y, z, p0, p1, sParam[o3 + 2]) : st === S_CYL ? (x, y, z) => distPtCyl(x, y, z, p0, p1) : (x, y, z) => distPtCap(x, y, z, p0, st === S_CAP ? p1 : 0);
+    _CD[0] = minSeg(fn, _v0[0], _v0[1], _v0[2], rotM[o9 + 1] * _capL, rotM[o9 + 4] * _capL, rotM[o9 + 7] * _capL);
+    rotW(rotM, o9, _PB[0], _PB[1], _PB[2], _v2); rotW(rotM, o9, _PB[3], _PB[4], _PB[5], _v1);
+    _CD[1] = bx + _v2[0]; _CD[2] = by + _v2[1]; _CD[3] = bz + _v2[2]; wN(_CD, 4, _v1, 3);
   }
 
-  // --- Zero-GC Sequential Impulse Solver ---
-  const angK = (i, r, ux, uy, uz) => {
-    if (btOf(i) !== B_DYN) return 0;
-    const cx = r[1] * uz - r[2] * uy, cy = r[2] * ux - r[0] * uz, cz = r[0] * uy - r[1] * ux;
-    rotT(invIW, i * 9, cx, cy, cz, _v1); return cx * _v1[0] + cy * _v1[1] + cz * _v1[2];
-  };
-  const effM = (a, b, ux, uy, uz) => { const k = invM[a] + invM[b] + angK(a, _rA, ux, uy, uz) + angK(b, _rB, ux, uy, uz); return k > EPS ? 1 / k : 0; };
-  const imp1 = (i, r, jx, jy, jz) => {
-    if (btOf(i) !== B_DYN) return;
-    const i3 = i * 3, im = invM[i];
-    linVel[i3] += jx * im; linVel[i3 + 1] += jy * im; linVel[i3 + 2] += jz * im;
-    rotT(invIW, i * 9, r[1] * jz - r[2] * jy, r[2] * jx - r[0] * jz, r[0] * jy - r[1] * jx, _v1);
-    for (let k = 0; k < 3; k++) angVel[i3 + k] += _v1[k];
-  };
-  const appImp = (a, b, jx, jy, jz) => { imp1(a, _rA, -jx, -jy, -jz); imp1(b, _rB, jx, jy, jz); };
-  const relV = (a, b) => {
-    const a3 = a * 3, b3 = b * 3;
-    _v0[0] = (linVel[b3] + angVel[b3 + 1] * _rB[2] - angVel[b3 + 2] * _rB[1]) - (linVel[a3] + angVel[a3 + 1] * _rA[2] - angVel[a3 + 2] * _rA[1]);
-    _v0[1] = (linVel[b3 + 1] + angVel[b3 + 2] * _rB[0] - angVel[b3] * _rB[2]) - (linVel[a3 + 1] + angVel[a3 + 2] * _rA[0] - angVel[a3] * _rA[2]);
-    _v0[2] = (linVel[b3 + 2] + angVel[b3] * _rB[1] - angVel[b3 + 1] * _rB[0]) - (linVel[a3 + 2] + angVel[a3] * _rA[1] - angVel[a3 + 1] * _rA[0]);
-  };
-  const loadR = (c, a, b) => { const c3 = c * 3, a3 = a * 3, b3 = b * 3; for (let k = 0; k < 3; k++) { _rA[k] = cP[c3 + k] - pos[a3 + k]; _rB[k] = cP[c3 + k] - pos[b3 + k]; } };
-
-  function solveContacts(dt) {
-    const invDt = 1 / dt;
-    for (let c = 0; c < cCnt; c++) {
-      const a = cA[c], b = cB[c], c3 = c * 3, c9 = c * 9; loadR(c, a, b);
-      cS[c9 + 3] = effM(a, b, cN[c3], cN[c3 + 1], cN[c3 + 2]); cS[c9 + 4] = effM(a, b, cT1[c3], cT1[c3 + 1], cT1[c3 + 2]); cS[c9 + 5] = effM(a, b, cT2[c3], cT2[c3 + 1], cT2[c3 + 2]);
-      relV(a, b); const vn = dotM(cN, c3, _v0[0], _v0[1], _v0[2]);
-      if ((-vn > 0.1 || cS[c9] > slop * 2) && ((btOf(a) === B_DYN && !isAw(a)) || (btOf(b) === B_DYN && !isAw(b)))) { wake(a); wake(b); }
-      cS[c9 + 2] = max(-vn > restT ? -max(mat[a * 5], mat[b * 5]) * vn : 0, baum * invDt * max(0, cS[c9] - slop));
+  function boxHitsBody(i, cx, cy, cz, rm, hx, hy, hz, ex, ey, ez) {
+    if (!hitAabb(i * 6, cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez)) return false;
+    const o3 = i * 3, o9 = i * 9, st = stOf(i), bx = pos[o3], by = pos[o3 + 1], bz = pos[o3 + 2];
+    if (st === S_SPH || st === S_CAP) {
+      const hh = st === S_CAP ? sParam[o3 + 1] : 0, sx = rotM[o9 + 3] * hh, sy = rotM[o9 + 4] * hh, sz = rotM[o9 + 5] * hh;
+      rotT(rm, 0, bx - sx - cx, by - sy - cy, bz - sz - cz, _v1); rotT(rm, 0, sx * 2, sy * 2, sz * 2, _v2);
+      return minSeg((x, y, z) => distPtBox(x, y, z, hx, hy, hz), _v1[0], _v1[1], _v1[2], _v2[0], _v2[1], _v2[2]) <= sParam[o3];
     }
-    for (let it = 0; it < solverIters; it++) for (let c = 0; c < cCnt; c++) {
-      const a = cA[c], b = cB[c], c3 = c * 3, c9 = c * 9; loadR(c, a, b); relV(a, b);
-      const nJn = max(0, cS[c9 + 6] + (-dotM(cN, c3, _v0[0], _v0[1], _v0[2]) + cS[c9 + 2]) * cS[c9 + 3]), dJn = nJn - cS[c9 + 6]; cS[c9 + 6] = nJn;
-      if (dJn) appImp(a, b, cN[c3] * dJn, cN[c3 + 1] * dJn, cN[c3 + 2] * dJn);
-      const mu = cS[c9 + 1];
-      if (mu > 0 && nJn > 0) {
-        relV(a, b);
-        let j1 = cS[c9 + 7] - dotM(cT1, c3, _v0[0], _v0[1], _v0[2]) * cS[c9 + 4], j2 = cS[c9 + 8] - dotM(cT2, c3, _v0[0], _v0[1], _v0[2]) * cS[c9 + 5];
-        const mf = mu * nJn, f2 = j1 * j1 + j2 * j2; if (f2 > mf * mf) { const s = mf / sqrt(f2); j1 *= s; j2 *= s; }
-        const d1 = j1 - cS[c9 + 7], d2 = j2 - cS[c9 + 8]; cS[c9 + 7] = j1; cS[c9 + 8] = j2;
-        if (d1 || d2) appImp(a, b, cT1[c3] * d1 + cT2[c3] * d2, cT1[c3 + 1] * d1 + cT2[c3 + 1] * d2, cT1[c3 + 2] * d1 + cT2[c3 + 2] * d2);
-      }
+    if (st === S_BOX || st === S_CYL) {
+      const e = st === S_BOX ? sParam.subarray(o3, o3 + 3) : [sParam[o3], sParam[o3 + 1], sParam[o3]];
+      if (!obbOverlapsObb(cx, cy, cz, rm, [hx, hy, hz], bx, by, bz, rotM, o9, e)) return false;
+      if (st === S_BOX) return true;
+      toLocal(i, cx, cy, cz, _v1); return distPtCyl(_v1[0], _v1[1], _v1[2], sParam[o3], sParam[o3 + 1]) <= hypot(hx, hy, hz);
     }
+    if (st === S_HF) { toLocal(i, cx, cy, cz, _v1); return sampleHFLocal(sData[i], _v1[0], _v1[2]) && _v1[1] - ey <= _HF[0]; }
+    let hit = false;
+    walkBvh(i, cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez, () => {
+      for (let v = 0; v < 9; v += 3) { rotT(rm, 0, _T[v] - cx, _T[v + 1] - cy, _T[v + 2] - cz, _v1); _pl.set(_v1, v); }
+      return triOverlapsAabb(hx, hy, hz) ? (hit = true, false) : true;
+    });
+    return hit;
   }
 
-  const boxHitsBody = (i, cx, cy, cz, rm, hx, hy, hz, ex, ey, ez) => {
-    const o3 = i * 3, o6 = i * 6, st = stOf(i);
-    if (aabb[o6 + 3] < cx - ex || aabb[o6] > cx + ex || aabb[o6 + 4] < cy - ey || aabb[o6 + 1] > cy + ey || aabb[o6 + 5] < cz - ez || aabb[o6 + 2] > cz + ez) return false;
-    if (st === S_SPH) { if (rm) { rotT(rm, 0, pos[o3] - cx, pos[o3 + 1] - cy, pos[o3 + 2] - cz, _v1); return distPtBox(_v1[0], _v1[1], _v1[2], hx, hy, hz) <= sParam[o3]; } return distPtBox(pos[o3] - cx, pos[o3 + 1] - cy, pos[o3 + 2] - cz, hx, hy, hz) <= sParam[o3]; }
-    return st === S_HF ? (sampleHF(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], cx, cz) && cy - ey <= _HF[0]) : true;
-  };
+  function sphereHitsBody(i, cx, cy, cz, r) {
+    if (!hitAabb(i * 6, cx - r, cy - r, cz - r, cx + r, cy + r, cz + r)) return false;
+    const st = stOf(i);
+    if (st !== S_HF && st !== S_TRI) { _capL = 0; _swBody = i; distCapBody(cx, cy, cz); return _CD[0] <= r; }
+    if (st === S_HF) { toLocal(i, cx, cy, cz, _v1); return sampleHFClosest(sData[i], _v1[0], _v1[1], _v1[2]) <= r; }
+    let hit = false;
+    walkBvh(i, cx - r, cy - r, cz - r, cx + r, cy + r, cz + r, () => { closestPtTri(cx, cy, cz); return (cx - _TO[0]) ** 2 + (cy - _TO[1]) ** 2 + (cz - _TO[2]) ** 2 <= r * r ? (hit = true, false) : true; });
+    return hit;
+  }
 
-  // --- Fixed Step & Triggers ---
-  const loop = makeFixedLoop(fixedDt, maxSubSteps, () => triggers.length > 0, (dt, events) => {
-    for (let k = 0, n = slotLimit * 3; k < n; k++) prevPos[k] = pos[k];
-    for (let k = 0, n = slotLimit * 4; k < n; k++) prevQuat[k] = quat[k];
+  const ws = mkWStep(fixedDt, maxSubSteps, () => triggers.length > 0, (dt, events) => {
+    prevPos.set(pos.subarray(0, slotLimit * 3)); prevQuat.set(quat.subarray(0, slotLimit * 4));
     for (let i = 0; i < slotLimit; i++) {
-      if (!isAct(i)) continue;
-      const o3 = i * 3, o5 = i * 5, o6 = i * 6;
-      if (btOf(i) === B_DYN && isAw(i)) {
-        const im = invM[i], ld = max(0, 1 - mat[o5 + 2] * dt), ad = max(0, 1 - mat[o5 + 3] * dt);
-        for (let k = 0; k < 3; k++) linVel[o3 + k] = (linVel[o3 + k] + (gravity[k] + ft[o6 + k] * im) * dt) * ld;
-        if (ft[o6 + 3] || ft[o6 + 4] || ft[o6 + 5]) { rotT(invIW, i * 9, ft[o6 + 3], ft[o6 + 4], ft[o6 + 5], _v1); for (let k = 0; k < 3; k++) angVel[o3 + k] += _v1[k] * dt; }
-        for (let k = 0; k < 3; k++) { angVel[o3 + k] *= ad; ft[o6 + k] = ft[o6 + 3 + k] = 0; }
-      } else if (btOf(i) === B_KIN) { for (let k = 0; k < 3; k++) pos[o3 + k] += linVel[o3 + k] * dt; updateDerived(i); }
-    }
-    cCnt = 0;
-    for (let i = 0; i < slotLimit; i++) {
-      if (!isAct(i)) continue;
-      const i6 = i * 6, btI = btOf(i), awI = isAw(i);
-      for (let j = i + 1; j < slotLimit; j++) {
-        if (!isAct(j)) continue;
-        const btJ = btOf(j), j6 = j * 6;
-        if ((btI !== B_DYN && btJ !== B_DYN) || (!awI && !isAw(j) && btI !== B_KIN && btJ !== B_KIN)) continue;
-        if (((lm[i * 2 + 1] & lm[j * 2]) === 0) || ((lm[j * 2 + 1] & lm[i * 2]) === 0)) continue;
-        if (aabb[i6 + 3] < aabb[j6] || aabb[i6] > aabb[j6 + 3] || aabb[i6 + 4] < aabb[j6 + 1] || aabb[i6 + 1] > aabb[j6 + 4] || aabb[i6 + 5] < aabb[j6 + 2] || aabb[i6 + 2] > aabb[j6 + 5]) continue;
-        colPair(i, j);
-      }
-    }
-    if (cCnt) solveContacts(dt);
-    for (let i = 0; i < slotLimit; i++) {
-      if (!isAct(i) || btOf(i) !== B_DYN || !isAw(i)) continue;
-      const o3 = i * 3, o4 = i * 4, o5 = i * 5;
-      for (let k = 0; k < 3; k++) pos[o3 + k] += linVel[o3 + k] * dt;
+      if (!isAct(i) || btOf(i) !== B_KIN) continue;
+      const o3 = i * 3, o4 = i * 4; let mv = false;
+      if (linVel[o3] || linVel[o3 + 1] || linVel[o3 + 2]) { for (let k = 0; k < 3; k++) pos[o3 + k] += linVel[o3 + k] * dt; mv = true; }
       const wx = angVel[o3] * 0.5 * dt, wy = angVel[o3 + 1] * 0.5 * dt, wz = angVel[o3 + 2] * 0.5 * dt;
       if (wx || wy || wz) {
         const qx = quat[o4], qy = quat[o4 + 1], qz = quat[o4 + 2], qw = quat[o4 + 3];
-        quat[o4] += wx * qw + wy * qz - wz * qy; quat[o4 + 1] += wy * qw + wz * qx - wx * qz;
-        quat[o4 + 2] += wz * qw + wx * qy - wy * qx; quat[o4 + 3] -= wx * qx + wy * qy + wz * qz;
-        normQ(quat, o4);
+        quat[o4] += wx * qw + wy * qz - wz * qy; quat[o4 + 1] += wy * qw + wz * qx - wx * qz; quat[o4 + 2] += wz * qw + wx * qy - wy * qx; quat[o4 + 3] -= wx * qx + wy * qy + wz * qz;
+        normQ(quat, o4); mv = true;
       }
-      updateDerived(i);
-      if (fl[i] & 4) {
-        if (linVel[o3] ** 2 + linVel[o3 + 1] ** 2 + linVel[o3 + 2] ** 2 < slpLin2 && angVel[o3] ** 2 + angVel[o3 + 1] ** 2 + angVel[o3 + 2] ** 2 < slpAng2) {
-          if ((mat[o5 + 4] += dt) >= sleepTime) { fl[i] &= ~2; linVel.fill(0, o3, o3 + 3); angVel.fill(0, o3, o3 + 3); }
-        } else mat[o5 + 4] = 0;
-      }
+      if (mv) updateDerived(i);
     }
-    for (const tr of triggers) {
-      const tx = tr.pos[0], ty = tr.pos[1], tz = tr.pos[2];
-      if (tr.shape === S_BOX) aabbExt(tr.rotMat, 0, tr.hx, tr.hy, tr.hz, _v0);
+    activeStepEv = events; const nt = ws.lp.tick + 1;
+    if (triggers.length) for (const tr of [...triggers]) {
+      if (!trigMap.has(tr.id)) continue;
+      const [tx, ty, tz] = tr.p, [hx, hy, hz] = tr.he; let ex = 0, ey = 0, ez = 0;
+      if (tr.sh === S_BOX) { aabbExt(tr.rm, 0, hx, hy, hz, _v0); [ex, ey, ez] = _v0; }
       for (let i = 0; i < slotLimit; i++) {
-        if (!isAct(i) || (!tr.includeStatic && btOf(i) === B_STAT) || (tr.mask & lm[i * 2]) === 0) continue;
-        const o6 = i * 6;
-        const now = tr.shape === S_SPH
-          ? (tx - clamp(tx, aabb[o6], aabb[o6 + 3])) ** 2 + (ty - clamp(ty, aabb[o6 + 1], aabb[o6 + 4])) ** 2 + (tz - clamp(tz, aabb[o6 + 2], aabb[o6 + 5])) ** 2 <= tr.radius ** 2
-          : boxHitsBody(i, tx, ty, tz, tr.rotMat, tr.hx, tr.hy, tr.hz, _v0[0], _v0[1], _v0[2]);
-        if (emitTrig(tr.id, bIds[i], now, tr.inside[i] === 1, loop.st.tick + 1, events, trigCbs)) tr.inside[i] = now ? 1 : 0;
+        if (!isAct(i) || (!tr.is && btOf(i) === B_STAT) || (tr.m & lm[i * 2]) === 0) continue;
+        stepTrig(tr, bIds[i], tr.sh === S_SPH ? sphereHitsBody(i, tx, ty, tz, tr.r) : boxHitsBody(i, tx, ty, tz, tr.rm, hx, hy, hz, ex, ey, ez), trigCbs, nt, events);
       }
     }
+    activeStepEv = null;
   });
 
-  // --- Unified Spatial Queries: raycast (r=0), sphereCast (L=0), capsule sweep (L>0) ---
-  const ignored = (id, ig) => !ig ? false : typeof ig === 'string' ? id === ig : ig instanceof Set ? ig.has(id) : ig.includes(id);
-  let _swSlot = -1, _swL = 0, _swR = 0, _swBody = 0, _dpMax = 0, _dpSlot = -1;
-  const _dpV = new Float32Array(3), _dpP = new Float32Array(3);
-
-  function distCapBody(px, py, pz) {
-    const i = _swBody, o3 = i * 3, o9 = i * 9, st = stOf(i), bx = pos[o3], by = pos[o3 + 1], bz = pos[o3 + 2];
-    if (st === S_SPH || st === S_CAP) {
-      _S[0] = px; _S[1] = py; _S[2] = pz; _S[3] = px; _S[4] = py + _swL; _S[5] = pz; loadSeg(i, 6); closestSegs();
-      const dx = _SO[0] - _SO[3], dy = _SO[1] - _SO[4], dz = _SO[2] - _SO[5], d = hypot(dx, dy, dz), sr = sParam[o3];
-      const nx = d > EPS ? dx / d : 0, ny = d > EPS ? dy / d : 1, nz = d > EPS ? dz / d : 0;
-      _CD[0] = d - sr; _CD[1] = _SO[3] + nx * sr; _CD[2] = _SO[4] + ny * sr; _CD[3] = _SO[5] + nz * sr; _CD[4] = nx; _CD[5] = ny; _CD[6] = nz;
-    } else {
-      const hx = sParam[o3], hy = sParam[o3 + 1], hz = sParam[o3 + 2];
-      rotT(rotM, o9, px - bx, py - by, pz - bz, _v0);
-      _CD[0] = minSeg((x, y, z) => distPtBox(x, y, z, hx, hy, hz), _v0[0], _v0[1], _v0[2], rotM[o9 + 1] * _swL, rotM[o9 + 4] * _swL, rotM[o9 + 7] * _swL);
-      rotW(rotM, o9, _PB[0], _PB[1], _PB[2], _v2); rotW(rotM, o9, _PB[3], _PB[4], _PB[5], _v1);
-      _CD[1] = bx + _v2[0]; _CD[2] = by + _v2[1]; _CD[3] = bz + _v2[2]; _CD[4] = _v1[0]; _CD[5] = _v1[1]; _CD[6] = _v1[2];
-    }
-  }
-
-  function distCapTri(px, py, pz) {
-    if (!triN()) { _CD[0] = Infinity; return; }
-    const ev = (x, y, z) => { closestPtTri(x, y, z); const dx = x - _TO[0], dy = y - _TO[1], dz = z - _TO[2], d = hypot(dx, dy, dz); _CD[0] = d; _CD[1] = _TO[0]; _CD[2] = _TO[1]; _CD[3] = _TO[2]; _CD[4] = d > EPS ? dx / d : _TN[0]; _CD[5] = d > EPS ? dy / d : _TN[1]; _CD[6] = d > EPS ? dz / d : _TN[2]; return d; };
-    const best = minSeg(ev, px, py, pz, 0, _swL, 0);
-    if (_swL > 1e-6 && abs(_TN[1]) > 1e-7) {
-      const ty = ((_T[0] - px) * _TN[0] + (_T[1] - py) * _TN[1] + (_T[2] - pz) * _TN[2]) / _TN[1];
-      if (ty > 0 && ty < _swL) { _HT.set(_CD); if (ev(px, py + ty, pz) >= best) _CD.set(_HT); }
-    }
-  }
-  const recSwp = (slot) => { if (_H[0] < _SW[0]) { _SW.set(_H); _swSlot = slot; } };
-  const depTri = (slot) => { distCapTri(_dpP[0], _dpP[1], _dpP[2]); const pen = _swR - _CD[0]; if (pen > _dpMax) { _dpMax = pen; _dpSlot = slot; _dpV[0] = _CD[4] * pen; _dpV[1] = _CD[5] * pen; _dpV[2] = _CD[6] * pen; } };
-
-  // Unified front-to-back BVH cast for raycast (local rayTri) AND sphere/capsule sweep (CA)
-  function castBvh(i, ox, oy, oz, dx, dy, dz, L, r, maxT) {
-    const b = sData[i]; if (!b?.triCount) return;
-    const o3 = i * 3, o9 = i * 9, tx = pos[o3], ty = pos[o3 + 1], tz = pos[o3 + 2], isRay = r === 0 && L === 0, pd = r + L + 0.01;
-    rotT(rotM, o9, ox - tx, oy - ty, oz - tz, _R); rotT(rotM, o9, dx, dy, dz, _v1);
-    _R[3] = _v1[0]; _R[4] = _v1[1]; _R[5] = _v1[2]; setRayInv();
-    const { positions: P, indices: I, bvhMin: mn, bvhMax: mx, bvhLeft: Lg, bvhRight: Rg, triOrder: ord } = b;
-    const rb = (o, cm) => rayBox(mn[o] - pd, mn[o + 1] - pd, mn[o + 2] - pd, mx[o] + pd, mx[o + 1] + pd, mx[o + 2] + pd, cm);
-    let bt = maxT, hit = false, sp = 0; if (rb(0, bt) >= 0) _stk[sp++] = 0;
-    while (sp > 0) {
-      const ni = _stk[--sp], l = Lg[ni];
-      if (l < 0) for (let k = -l - 1, e = k + Rg[ni]; k < e; k++) {
-        const ti = ord[k] * 3;
-        if (isRay) {
-          for (let v = 0; v < 3; v++) { const vi = I[ti + v] * 3; _T[v * 3] = P[vi]; _T[v * 3 + 1] = P[vi + 1]; _T[v * 3 + 2] = P[vi + 2]; }
-          if (rayTri(bt) && _H[0] < bt) { bt = _H[0]; _HT.set(_H); hit = true; }
-        } else {
-          for (let v = 0; v < 3; v++) { const vi = I[ti + v] * 3; rotW(rotM, o9, P[vi], P[vi + 1], P[vi + 2], _v2); _T[v * 3] = tx + _v2[0]; _T[v * 3 + 1] = ty + _v2[1]; _T[v * 3 + 2] = tz + _v2[2]; }
-          const r0 = _R[0], r1 = _R[1], r2 = _R[2], r3 = _R[3], r4 = _R[4], r5 = _R[5];
-          _R[0] = ox; _R[1] = oy; _R[2] = oz; _R[3] = dx; _R[4] = dy; _R[5] = dz;
-          if (caSweep(r, min(bt, _SW[0]), distCapTri)) { recSwp(i); bt = _SW[0]; }
-          _R[0] = r0; _R[1] = r1; _R[2] = r2; _R[3] = r3; _R[4] = r4; _R[5] = r5;
-        }
-      } else {
-        const rn = Rg[ni], tL = rb(l * 3, bt), tR = rb(rn * 3, bt);
-        if (tL >= 0 && tR >= 0) { _stk[sp++] = tL < tR ? rn : l; _stk[sp++] = tL < tR ? l : rn; }
-        else if (tL >= 0) _stk[sp++] = l; else if (tR >= 0) _stk[sp++] = rn;
-      }
-    }
-    if (isRay && hit) {
-      rotW(rotM, o9, _HT[4], _HT[5], _HT[6], _v2);
-      _H[0] = bt; _H[1] = ox + dx * bt; _H[2] = oy + dy * bt; _H[3] = oz + dz * bt; _H[4] = _v2[0]; _H[5] = _v2[1]; _H[6] = _v2[2];
-      recSwp(i);
-    }
-  }
-
   function sweepCap(ox, oy, oz, L, r, dx, dy, dz, maxT, qM, ig) {
-    _SW[0] = maxT + 1; _swSlot = -1; _swL = L; _swR = r;
-    const pad = r + 0.01;
+    _SW[0] = maxT + 1; _swSlot = -1; _capL = L; _swR = r; const pad = r + 0.01;
     for (let i = 0; i < slotLimit; i++) {
       if (!isAct(i) || (lm[i * 2] & qM) === 0 || ignored(bIds[i], ig)) continue;
-      const o3 = i * 3, o6 = i * 6, st = stOf(i), cm = min(maxT, _SW[0]);
-      _R[0] = ox; _R[1] = oy; _R[2] = oz; _R[3] = dx; _R[4] = dy; _R[5] = dz; setRayInv();
-      const t0 = rayBox(aabb[o6] - pad, aabb[o6 + 1] - L - pad, aabb[o6 + 2] - pad, aabb[o6 + 3] + pad, aabb[o6 + 4] + pad, aabb[o6 + 5] + pad, cm);
-      if (t0 < 0) continue;
-      if (st < S_HF) { _swBody = i; if (caSweep(r, cm, distCapBody)) recSwp(i); }
-      else if (st === S_HF) { if (marchHF(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], r, r === 0 ? t0 : 0, cm)) recSwp(i); }
-      else castBvh(i, ox, oy, oz, dx, dy, dz, L, r, cm);
+      const o3 = i * 3, o6 = i * 6, o9 = i * 9, st = stOf(i), cm = min(maxT, _SW[0]);
+      setRay(ox, oy, oz, dx, dy, dz);
+      if (rayBox(aabb[o6] - pad, aabb[o6 + 1] - L - pad, aabb[o6 + 2] - pad, aabb[o6 + 3] + pad, aabb[o6 + 4] + pad, aabb[o6 + 5] + pad, cm) < 0) continue;
+      if (st === S_HF) castHF(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, o9, ox, oy, oz, dx, dy, dz, L, r, cm, () => recSwp(i));
+      else if (st === S_TRI) castBvhRaw(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, o9, ox, oy, oz, dx, dy, dz, L, r, cm, () => recSwp(i));
+      else { _swBody = i; if (caSweep(ox, oy, oz, dx, dy, dz, r, cm, distCapBody)) recSwp(i); }
     }
     return _swSlot >= 0;
   }
 
-  function castQuery(origin, dir, r, maxDist = 1000, q = {}) {
-    const dl = hypot(dir[0], dir[1], dir[2]);
-    if (dl < EPS || !sweepCap(origin[0], origin[1], origin[2], 0, r, dir[0] / dl, dir[1] / dl, dir[2] / dl, maxDist, (q.mask ?? 0xffffffff) >>> 0, q.ignore ?? null)) return NO_HIT();
-    return { hit: true, bodyId: bIds[_swSlot], distance: _SW[0], point: [_SW[1], _SW[2], _SW[3]], normal: [_SW[4], _SW[5], _SW[6]] };
-  }
-
-  function depenCap(p, r, L, qM, ig, hits) {
-    _swL = L; _swR = r;
-    for (let pass = 0; pass < 3; pass++) {
-      _dpMax = 0; _dpSlot = -1; const ox = p[0], oy = p[1] + r, oz = p[2]; _dpP[0] = ox; _dpP[1] = oy; _dpP[2] = oz;
+  const recDep = (slot, pen, nx, ny, nz) => { if (pen > _dpMax) { _dpMax = pen; _dpSlot = slot; _dpV[0] = nx * pen; _dpV[1] = ny * pen; _dpV[2] = nz * pen; } };
+  const depTri = (slot) => { distCapTri(_dpP[0], _dpP[1], _dpP[2]); recDep(slot, _swR - _CD[0], _CD[4], _CD[5], _CD[6]); };
+  function depenCap(p, r, L, qM, ig, hits, skin = 0) {
+    const tR = r + skin; _capL = L; _swR = tR;
+    for (let pass = 0; pass < 4; pass++) {
+      _dpMax = 0; _dpSlot = -1; const ox = p[0], oy = p[1] + r, oz = p[2], y0 = p[1] - skin, y1 = p[1] + L + 2 * r + skin;
+      _dpP[0] = ox; _dpP[1] = oy; _dpP[2] = oz;
       for (let i = 0; i < slotLimit; i++) {
-        if (!isAct(i) || (lm[i * 2] & qM) === 0 || ignored(bIds[i], ig)) continue;
-        const o3 = i * 3, o6 = i * 6, st = stOf(i);
-        if (aabb[o6 + 3] < ox - r || aabb[o6] > ox + r || aabb[o6 + 4] < p[1] || aabb[o6 + 1] > p[1] + L + 2 * r || aabb[o6 + 5] < oz - r || aabb[o6 + 2] > oz + r) continue;
-        let pen = 0, nx = 0, ny = 1, nz = 0;
-        if (st < S_HF) { _swBody = i; distCapBody(ox, oy, oz); pen = r - _CD[0]; nx = _CD[4]; ny = _CD[5]; nz = _CD[6]; }
-        else if (st === S_HF && sampleHF(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], ox, oz)) { pen = r - (oy - _HF[0]) * _HF[2]; nx = _HF[1]; ny = _HF[2]; nz = _HF[3]; }
-        else if (st === S_TRI) walkBvh(i, ox - r, p[1], oz - r, ox + r, p[1] + L + 2 * r, oz + r, depTri);
-        if (pen > _dpMax) { _dpMax = pen; _dpSlot = i; _dpV[0] = nx * pen; _dpV[1] = ny * pen; _dpV[2] = nz * pen; }
+        if (!isAct(i) || (lm[i * 2] & qM) === 0 || ignored(bIds[i], ig) || !hitAabb(i * 6, ox - tR, y0, oz - tR, ox + tR, y1, oz + tR)) continue;
+        const o3 = i * 3, o9 = i * 9, st = stOf(i);
+        if (st === S_HF) {
+          const hf = sData[i]; toLocal(i, ox, oy, oz, _v0);
+          if (!hf.fn) {
+            const pad = tR + L;
+            for (let iz = cellIdx(_v0[2] - pad, hf.oz, hf.cz, hf.r), ez = cellIdx(_v0[2] + pad, hf.oz, hf.cz, hf.r); iz <= ez; iz++)
+              for (let ix = cellIdx(_v0[0] - pad, hf.ox, hf.cx, hf.c), ex = cellIdx(_v0[0] + pad, hf.ox, hf.cx, hf.c); ix <= ex; ix++)
+                forHFCellTris(hf, pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, o9, ix, iz, () => depTri(i));
+          } else {
+            const dist = sampleHFClosest(hf, _v0[0], _v0[1], _v0[2]);
+            if (dist < Infinity) { rotW(rotM, o9, _HF[1], _HF[2], _HF[3], _v2); recDep(i, tR - dist, _v2[0], _v2[1], _v2[2]); }
+          }
+        } else if (st === S_TRI) walkBvh(i, ox - tR, y0, oz - tR, ox + tR, y1, oz + tR, depTri);
+        else { _swBody = i; distCapBody(ox, oy, oz); recDep(i, tR - _CD[0], _CD[4], _CD[5], _CD[6]); }
       }
       if (_dpMax <= 1e-5) break;
       p[0] += _dpV[0]; p[1] += _dpV[1]; p[2] += _dpV[2]; if (_dpSlot >= 0) hits?.add(bIds[_dpSlot]);
     }
   }
 
-  // --- API, Scene Sync & Snapshots ---
-  const snapF = () => [['pos', pos, 3], ['prevPos', prevPos, 3], ['quat', quat, 4], ['prevQuat', prevQuat, 4], ['linVel', linVel, 3], ['angVel', angVel, 3], ['ft', ft, 6]];
-  const setV = (id, a, v) => { const i = slotOf(id); if (i >= 0) { wN(a, i * 3, v, 3); wake(i); } };
-  const addDyn = (id, v, pt, isImp) => {
-    const i = slotOf(id); if (i < 0 || btOf(i) !== B_DYN) return;
-    const o3 = i * 3, o6 = i * 6, k0 = isImp ? invM[i] : 1, dst = isImp ? linVel : ft, off = isImp ? o3 : o6;
-    for (let k = 0; k < 3; k++) dst[off + k] += v[k] * k0;
-    if (pt) {
-      const rx = pt[0] - pos[o3], ry = pt[1] - pos[o3 + 1], rz = pt[2] - pos[o3 + 2], tx = ry * v[2] - rz * v[1], ty = rz * v[0] - rx * v[2], tz = rx * v[1] - ry * v[0];
-      if (isImp) { rotT(invIW, i * 9, tx, ty, tz, _v1); for (let k = 0; k < 3; k++) angVel[o3 + k] += _v1[k]; }
-      else { ft[o6 + 3] += tx; ft[o6 + 4] += ty; ft[o6 + 5] += tz; }
-    }
-    wake(i);
-  };
+  const getBodyTransform = (id, alpha = 1, out = null) => { const i = slotOf(id); return i < 0 ? null : lerpTr(prevPos, i * 3, pos, i * 3, prevQuat, i * 4, quat, i * 4, alpha, out); };
+  const qOv = (q, fn) => { const qM = (q?.mask ?? ALL) >>> 0, ig = q?.ignore ?? null, out = []; for (let i = 0; i < slotLimit; i++) if (isAct(i) && (lm[i * 2] & qM) !== 0 && !ignored(bIds[i], ig) && fn(i)) out.push(bIds[i]); return out; };
+  const castQ = (o, d, r, maxD = 1000, q = {}) => { const dl = hypot(d[0], d[1], d[2]); return dl < EPS || !sweepCap(o[0], o[1], o[2], 0, r, d[0] / dl, d[1] / dl, d[2] / dl, maxD, (q.mask ?? ALL) >>> 0, q.ignore ?? null) ? NO_HIT() : hitFrom(_SW, bIds[_swSlot]); };
 
-  function getBodyTransform(id, alpha = 1, out = null) {
-    const i = slotOf(id); if (i < 0) return null;
-    const t = clamp(alpha, 0, 1), o3 = i * 3, o4 = i * 4, p = out?.pos ?? [0, 0, 0], q = out?.quat ?? [0, 0, 0, 1];
-    for (let k = 0; k < 3; k++) p[k] = prevPos[o3 + k] + (pos[o3 + k] - prevPos[o3 + k]) * t;
-    nlerpQ(prevQuat, o4, quat, o4, t, q);
-    return out ? ((out.pos = p), (out.quat = q), out) : { pos: p, quat: q };
+  function addTrigger(d = {}) {
+    const id = nextKey(trigMap, d.id, 'trigger', nextTrig++), sn = d.shape ?? 'box';
+    if (sn !== 'box' && sn !== 'sphere') throw new Error(`Unknown trigger shape "${sn}".`);
+    const q = new F32(parseQ(d)), rm = f32(9); qToM3(q, 0, rm, 0);
+    const tr = { id, sh: sn === 'sphere' ? S_SPH : S_BOX, sn, p: new F32(posOf(d)), q, rm, he: parseHE(d), r: parseRad(d), m: (d.mask ?? ALL) >>> 0, is: !!d.includeStatic, in: new Set() };
+    triggers.push(tr); trigMap.set(id, tr); return id;
   }
 
-  return {
-    get tick() { return loop.st.tick; }, get bodyCount() { return activeCount; },
-    get soa() { return { flags: fl, pos, prevPos, quat, prevQuat, linVel, angVel, invMass: invM, aabb, props: mat }; },
-    fixedDt, gravity, addBody,
-    removeBody(id) { const i = slotOf(id); if (i < 0) return false; fl[i] = 0; activeCount--; idMap.delete(bIds[i]); bIds[i] = oIds[i] = sData[i] = null; for (const tr of triggers) tr.inside[i] = 0; free.push(i); return true; },
-    hasBody: (id) => slotOf(id) >= 0, getBodyTransform,
-    getBodyState(id) {
-      const i = slotOf(id); if (i < 0) return null;
-      const o3 = i * 3, o4 = i * 4, o5 = i * 5;
-      return { id: bIds[i], objectId: oIds[i], type: B_NAMES[btOf(i)], shape: S_NAMES[stOf(i)], pos: rN(pos, o3, 3), quat: rN(quat, o4, 4), linVel: rN(linVel, o3, 3), angVel: rN(angVel, o3, 3), awake: !!isAw(i), mass: invM[i] ? 1 / invM[i] : 0, friction: mat[o5 + 1], restitution: mat[o5] };
+  return mkWorldApi('spatial', fixedDt, ws, trigCbs, ctrls, setVel, castQ, (fn) => { for (let i = 0; i < slotLimit; i++) if (isAct(i)) fn(bIds[i], oIds[i], getBodyTransform); }, {
+    get bodyCount() { return activeCount; },
+    get soa() { return { flags: fl, pos, prevPos, quat, prevQuat, linVel, angVel, aabb }; },
+    addBody, hasBody: (id) => slotOf(id) >= 0, getBodyTransform,
+    removeBody(id) {
+      const i = slotOf(id); if (i < 0) return false;
+      const bid = bIds[i]; clearTrigBody(triggers, bid, trigCbs, ws.lp.tick, activeStepEv);
+      fl[i] = 0; activeCount--; idMap.delete(bid); bIds[i] = oIds[i] = sData[i] = null; free.push(i); return true;
     },
-    setBodyPosition(id, p, q, o) {
-      const i = slotOf(id); if (i < 0) return;
-      const o3 = i * 3, o4 = i * 4, tp = o?.teleport ?? (btOf(i) !== B_KIN);
-      wN(pos, o3, p, 3); if (tp) wN(prevPos, o3, p, 3);
-      if (q) { const nq = parseQ(q); wN(quat, o4, nq, 4); if (tp) wN(prevQuat, o4, nq, 4); }
-      wake(i); updateDerived(i);
-    },
-    setLinearVelocity: (id, v) => setV(id, linVel, v), setAngularVelocity: (id, v) => setV(id, angVel, v),
-    applyImpulse: (id, j, pt) => addDyn(id, j, pt, true), applyForce: (id, f, pt) => addDyn(id, f, pt, false),
-    wakeBody(id) { const i = slotOf(id); if (i >= 0) wake(i); },
-    sleepBody(id) { const i = slotOf(id); if (i >= 0 && btOf(i) === B_DYN) { fl[i] &= ~2; mat[i * 5 + 4] = sleepTime; linVel.fill(0, i * 3, i * 3 + 3); angVel.fill(0, i * 3, i * 3 + 3); } },
-    isSleeping: (id) => { const i = slotOf(id); return i >= 0 && !isAw(i); },
-    addTrigger(d = {}) {
-      const id = d.id != null ? String(d.id) : `trigger_${nextTrig++}`; if (trigMap.has(id)) throw new Error('Duplicate trigger');
-      const q = new Float32Array(parseQ(d)), m = new Float32Array(9), he = parseHE(d); qToM3(q, 0, m, 0);
-      const tr = { id, shape: d.shape === 'sphere' ? S_SPH : S_BOX, pos: new Float32Array(d.pos ?? d.position ?? Z3), quat: q, rotMat: m, hx: he[0], hy: he[1], hz: he[2], radius: d.radius ?? 0.5, mask: (d.mask ?? 0xffffffff) >>> 0, includeStatic: d.includeStatic === true, inside: new Uint8Array(cap) };
-      triggers.push(tr); trigMap.set(id, tr); return id;
-    },
-    removeTrigger(id) { const tr = trigMap.get(id); if (!tr) return false; trigMap.delete(id); triggers.splice(triggers.indexOf(tr), 1); return true; },
-    setTriggerPosition(id, p, q) { const tr = trigMap.get(id); if (!tr) return; wN(tr.pos, 0, p, 3); if (q) { wN(tr.quat, 0, parseQ(q), 4); qToM3(tr.quat, 0, tr.rotMat, 0); } },
-    onTrigger(cb) { trigCbs.push(cb); return () => { const k = trigCbs.indexOf(cb); if (k >= 0) trigCbs.splice(k, 1); }; },
-    step: loop.step,
-    raycast: (o, d, m = 1000, q) => castQuery(o, d, 0, m, q),
-    sphereCast: (o, d, r, m = 1000, q) => castQuery(o, d, max(1e-4, r), m, q),
-    overlapBox(c, he, q = {}) {
-      const qM = (q.mask ?? 0xffffffff) >>> 0, ig = q.ignore ?? null, out = [];
-      for (let i = 0; i < slotLimit; i++) if (isAct(i) && (lm[i * 2] & qM) !== 0 && !ignored(bIds[i], ig) && boxHitsBody(i, c[0], c[1], c[2], null, he[0], he[1], he[2], he[0], he[1], he[2])) out.push(bIds[i]);
-      return out;
-    },
-    syncToScene(scene, alpha = 1) {
-      const m = sceneMap(scene); if (!m) return 0; let n = 0;
-      for (let i = 0; i < slotLimit; i++) if (isAct(i)) { const o = m.get(oIds[i]) ?? m.get(bIds[i]); if (o) { getBodyTransform(bIds[i], alpha, _tr); syncObj(o, _tr.pos, _tr.quat); n++; } }
-      return n;
-    },
+    getBodyState(id) { const i = slotOf(id); return i < 0 ? null : bodyRec(i); },
+    setBodyPosition(id, p, q, o) { const i = slotOf(id); if (i >= 0) setPose(i, p, q, o?.teleport ?? (btOf(i) !== B_KIN)); },
+    addTrigger,
+    removeTrigger(id) { const tr = trigMap.get(id); if (!tr) return false; trigMap.delete(id); const k = triggers.indexOf(tr); if (k >= 0) triggers.splice(k, 1); return true; },
+    setTriggerPosition(id, p, q) { const tr = trigMap.get(id); if (!tr) return; wN(tr.p, 0, p, 3); if (q) { wN(tr.q, 0, parseQ(q), 4); qToM3(tr.q, 0, tr.rm, 0); } },
+    overlapBox: (c, he, q) => qOv(q, (i) => boxHitsBody(i, c[0], c[1], c[2], _IDM, he[0], he[1], he[2], he[0], he[1], he[2])),
+    overlapSphere: (c, r, q) => qOv(q, (i) => sphereHitsBody(i, c[0], c[1], c[2], r)),
     snapshot() {
-      const bodies = [], trigSnap = [], fs = snapF();
+      const bodies = [];
       for (let i = 0; i < slotLimit; i++) if (isAct(i)) {
-        const b = { id: bIds[i], awake: isAw(i) ? 1 : 0, sleepTimer: mat[i * 5 + 4] };
-        for (const [k, a, s] of fs) b[k] = rN(a, i * s, s);
-        bodies.push(b);
+        const st = stOf(i), o3 = i * 3, d = sData[i];
+        const shape = { type: S_NAMES[st], ...(st === S_SPH ? { radius: sParam[o3] } : st === S_BOX ? { halfExtents: rN(sParam, o3, 3) } : st === S_CAP || st === S_CYL ? { radius: sParam[o3], halfHeight: sParam[o3 + 1] } : st === S_HF ? (d.fn ? { isAnalytic: true } : { heights: [...d.h], cols: d.c, rows: d.r, sizeX: d.sx, sizeZ: d.sz, originX: d.ox, originZ: d.oz }) : { positions: [...d.positions], indices: [...d.indices] }) };
+        bodies.push({ ...bodyRec(i), shape, prevPos: rN(prevPos, o3, 3), prevQuat: rN(prevQuat, i * 4, 4) });
       }
-      for (const tr of triggers) { const inside = []; for (let i = 0; i < slotLimit; i++) if (isAct(i) && tr.inside[i]) inside.push(bIds[i]); trigSnap.push({ id: tr.id, pos: rN(tr.pos, 0, 3), quat: rN(tr.quat, 0, 4), inside }); }
-      return { schema: SIM_SCHEMA, tick: loop.st.tick, accumulator: loop.st.accum, gravity: rN(gravity, 0, 3), bodies, triggers: trigSnap, controllers: ctrls.map((c) => c.snapshot()) };
+      return { schema: SIM_SCHEMA, backend: 'spatial', tick: ws.lp.tick, accumulator: ws.lp.accumulator, bodies, triggers: triggers.map((tr) => ({ id: tr.id, shape: tr.sn, pos: [...tr.p], quat: [...tr.q], halfExtents: [...tr.he], radius: tr.r, mask: tr.m, includeStatic: tr.is, inside: [...tr.in] })), controllers: ctrls.map((c) => c.snapshot()) };
     },
     restore(s) {
-      if (s?.schema !== SIM_SCHEMA) throw new Error('Invalid schema');
-      loop.st.tick = s.tick | 0; loop.st.accum = Number(s.accumulator) || 0; loop.st.alpha = clamp(loop.st.accum / fixedDt, 0, 1);
-      if (s.gravity) wN(gravity, 0, s.gravity, 3);
-      const fs = snapF();
-      for (const sb of s.bodies) {
-        const i = idMap.get(sb.id); if (i === undefined || !isAct(i)) continue;
-        for (const [k, a, n] of fs) if (sb[k]) wN(a, i * n, sb[k], n);
-        fl[i] = sb.awake ? (fl[i] | 2) : (fl[i] & ~2); mat[i * 5 + 4] = sb.sleepTimer; updateDerived(i);
+      chkSchema(s);
+      const savedFn = new Map(); for (let i = 0; i < slotLimit; i++) if (isAct(i) && stOf(i) === S_HF && sData[i]?.fn) savedFn.set(bIds[i], sData[i]);
+      clearAll(false); ws.lp.restore(s);
+      for (const sb of s.bodies ?? []) {
+        let shape = sb.shape;
+        if (shape?.type === 'heightfield' && shape.isAnalytic) { const ex = savedFn.get(sb.id); if (!ex) throw new Error(`Missing heightAt for "${sb.id}".`); shape = { type: 'heightfield', _hf: ex }; }
+        addBody({ ...sb, shape });
+        const idx = idMap.get(sb.id); if (idx !== undefined) { sb.prevPos && wN(prevPos, idx * 3, sb.prevPos, 3); sb.prevQuat && wN(prevQuat, idx * 4, sb.prevQuat, 4); }
       }
-      if (s.triggers) for (const st of s.triggers) {
-        const tr = trigMap.get(st.id); if (!tr) continue;
-        wN(tr.pos, 0, st.pos, 3); wN(tr.quat, 0, st.quat, 4); qToM3(tr.quat, 0, tr.rotMat, 0); tr.inside.fill(0);
-        for (const bid of st.inside) { const k = idMap.get(bid); if (k !== undefined && isAct(k)) tr.inside[k] = 1; }
-      }
-      if (s.controllers) s.controllers.forEach((sc, k) => (ctrls.find((c) => c.id === sc.id) ?? ctrls[k])?.restore(sc));
+      for (const st of s.triggers ?? []) { addTrigger(st); const tr = trigMap.get(st.id); if (tr) for (const bid of st.inside ?? []) if (idMap.has(bid)) tr.in.add(bid); }
+      restoreCtrls(ctrls, s.controllers);
     },
-    dispose() { fl.fill(0); idMap.clear(); trigMap.clear(); free.length = triggers.length = trigCbs.length = ctrls.length = 0; slotLimit = activeCount = 0; },
-    _sweepCap: sweepCap, _depenCap: depenCap, _swpRes: () => ({ dist: _SW[0], bodyId: bIds[_swSlot], nx: _SW[4], ny: _SW[5], nz: _SW[6] }),
-    _regCtrl: (c) => ctrls.push(c) - 1,
-  };
+    dispose: () => clearAll(true),
+    _sw: sweepCap, _dp: depenCap, _sr: () => [_SW[0], bIds[_swSlot], _SW[4], _SW[5], _SW[6]],
+  });
 }
 
 // ============================================================================
-// 2. First-Class Swept Capsule Character Controller
+// 4. First-Class Swept Capsule Character Controller (SIM-05, 06, 07, 14 Fixed)
 // ============================================================================
 
 export function createCharacterController(world, opts = {}) {
-  const { radius: r0 = 0.35, height: h0 = 1.8, maxSlopeDeg = 46, stepHeight: sH0 = 0.42, gravity: gravY = -22, jumpSpeed: jumpSpd = 7.8, coyoteTime: coyote = 0.12, skinWidth: skin = 0.005, mask = 0xffffffff, ignore: ig = null, syncBody: syncId = null } = opts;
+  if (!world?._sw || !world?._dp) throw new Error('createCharacterController() requires a SpatialWorld or Rapier PhysicsWorld with Capsule + castShape.');
+  const { radius: r0 = 0.35, height: h0 = 1.8, maxSlopeDeg = 46, stepHeight: sH0 = 0.42, gravity: gravY = -22, jumpSpeed: jumpSpd = 7.8, coyoteTime: coyote = 0.12, skinWidth: skin = 0.005, mask = ALL, ignore: rawIg = null, syncBody: syncId = null } = opts;
   const radius = max(0.05, r0), height = max(radius * 2 + 0.01, h0), segLen = max(0, height - 2 * radius);
-  const minNy = cos(maxSlopeDeg * Math.PI / 180), stepH = max(0, sH0), snapD = opts.snapDistance ?? max(stepH, 0.35), qM = mask >>> 0;
+  const minNy = cos(maxSlopeDeg * Math.PI / 180), stepH = max(0, sH0), snapD = opts.snapDistance ?? max(stepH, 0.35), qM = mask >>> 0, defDt = world.fixedDt ?? (1 / 60);
+  let ig = rawIg; if (syncId != null) { const s = new Set(typeof rawIg === 'string' ? [rawIg] : rawIg ?? []); s.add(String(syncId)); ig = s; }
 
-  const p = new Float32Array(opts.position ?? opts.pos ?? Z3), v = new Float32Array(3), gn = new Float32Array([0, 1, 0]), rem = new Float32Array(3);
-  let grounded = false, onSlope = false, coyoteT = 0;
+  const p = new F32(posOf(opts)), v = f32(3), gn = new F32([0, 1, 0]), rem = f32(3), lastGP = f32(3);
+  let grounded = false, onSlope = false, coyoteT = 0, extVx = 0, extVz = 0, gId = null, hasGP = false;
 
-  const sweep = (fx, fy, fz, mx, my, mz, hits) => {
-    const d = hypot(mx, my, mz);
-    if (d < 1e-7 || !world._sweepCap(fx, fy + radius, fz, segLen, radius, mx / d, my / d, mz / d, d, qM, ig)) return null;
-    const h = world._swpRes(); if (hits && h.bodyId) hits.add(h.bodyId); return h;
-  };
-  const setG = (nx, ny, nz, g = true) => { grounded = g; onSlope = ny < 0.999; gn[0] = nx; gn[1] = ny; gn[2] = nz; };
+  const sweep = (mx, my, mz, hits, fx = p[0], fy = p[1], fz = p[2]) => { const d = hypot(mx, my, mz); if (d < 1e-7 || !world._sw(fx, fy + radius, fz, segLen, radius, mx / d, my / d, mz / d, d, qM, ig)) return null; const h = world._sr(); if (hits && h[1]) hits.add(h[1]); return h; };
+  const addP = (x, y, z, s = 1) => { p[0] += x * s; p[1] += y * s; p[2] += z * s; };
+  const pushOut = (h) => addP(h[2], h[3], h[4], skin - h[0] + 1e-4);
+  const gPos = () => (gId && world.hasBody(gId) ? world.getBodyTransform(gId)?.pos : null);
+  const clrG = () => { grounded = onSlope = hasGP = false; gId = null; };
+  const setG = (nx, ny, nz, g = true, bid = gId) => { grounded = g; onSlope = ny < 0.999; gn[0] = nx; gn[1] = ny; gn[2] = nz; gId = g ? (bid ?? null) : null; };
+  const setGH = (h, g = true) => setG(h[2], h[3], h[4], g, g ? h[1] : null);
   const clip3 = (a, nx, ny, nz) => { const d = a[0] * nx + a[1] * ny + a[2] * nz; if (d < 0) { a[0] -= nx * d; a[1] -= ny * d; a[2] -= nz * d; } };
-  const mkRes = (steppedUp = false, hits = []) => ({ position: [...p], velocity: [...v], grounded, onSlope, groundNormal: [...gn], steppedUp, hitBodies: hits });
+  const dotP = (j3) => rem[0] * _pl[j3] + rem[1] * _pl[j3 + 1] + rem[2] * _pl[j3 + 2];
+  const base = () => ({ position: [...p], velocity: [...v], grounded, onSlope, groundNormal: [...gn] });
+  const mkRes = (steppedUp = false, hitBodies = []) => ({ ...base(), steppedUp, hitBodies });
 
-  function tryStep(fx, fy, fz, dx, dz, hits) {
-    if (stepH <= 1e-4) return null;
-    const up = sweep(fx, fy, fz, 0, stepH, 0), upD = up ? max(0, up.dist - skin) : stepH; if (upD <= 0.02) return null;
-    const liftY = fy + upD, fl = hypot(dx, dz), fwd = sweep(fx, liftY, fz, dx, 0, dz), fwdD = fwd ? max(0, fwd.dist - skin) : fl; if (fwdD < 1e-4) return null;
-    const ux = dx / fl, uz = dz / fl, nx = fx + ux * fwdD, nz = fz + uz * fwdD, dn = sweep(nx, liftY, nz, 0, -(upD + 0.02), 0); if (!dn) return null;
-    const landY = liftY - max(0, dn.dist - skin), climb = landY - fy; if (climb <= 1e-4 || climb > stepH + 0.01) return null;
-    let wnx = dn.nx, wny = dn.ny, wnz = dn.nz, ok = dn.ny >= minNy;
-    if (!ok && dn.ny > 0.05) {
-      const lip = world.raycast([nx + ux * (radius + 0.02), liftY + 0.02, nz + uz * (radius + 0.02)], [0, -1, 0], upD + 0.04, { mask: qM, ignore: ig });
-      if (lip.hit && lip.normal[1] >= minNy && lip.point[1] - fy <= stepH + 0.01) { ok = true; [wnx, wny, wnz] = lip.normal; }
-    }
-    if (!ok) return null;
-    if (dn.bodyId) hits.add(dn.bodyId);
-    return { x: nx, y: landY, z: nz, fwdD, nx: wnx, ny: wny, nz: wnz };
+  function tryStep(dx, dz, minFwd, hits) {
+    const fl = hypot(dx, dz); if (stepH <= 1e-4 || fl <= 1e-6) return false;
+    const fx = p[0], fy = p[1], fz = p[2], up = sweep(0, stepH + skin, 0), upD = up ? max(0, up[0] - skin) : stepH; if (upD <= 0.02) return false;
+    const liftY = fy + upD, ux = dx / fl, uz = dz / fl, pLen = max(fl, 0.02);
+    const fwd = sweep(ux * (pLen + skin), 0, uz * (pLen + skin), null, fx, liftY, fz), fwdC = fwd ? max(0, fwd[0] - skin) : pLen; if (fwdC <= minFwd + 1e-5 || fwdC < 1e-4) return false;
+    const px = fx + ux * min(pLen, fwdC), pz = fz + uz * min(pLen, fwdC), dn = sweep(0, -(upD + skin + 0.02), 0, null, px, liftY, pz); if (!dn) return false;
+    const landY = liftY - max(0, dn[0] - skin), climb = landY - fy; if (climb <= 1e-4 || climb > stepH + 0.01) return false;
+    let wnx = dn[2], wny = dn[3], wnz = dn[4], ok = wny >= minNy;
+    if (!ok && wny > 0.05) { const lip = world.raycast([px + ux * (radius + 0.02), liftY + 0.02, pz + uz * (radius + 0.02)], [0, -1, 0], upD + 0.04, { mask: qM, ignore: ig }); if (lip.hit && lip.normal[1] >= minNy && lip.point[1] - fy <= stepH + 0.01) { ok = true; [wnx, wny, wnz] = lip.normal; } }
+    if (!ok) return false;
+    if (dn[1]) hits.add(dn[1]);
+    const adv = min(fl, fwdC); p[0] = fx + ux * adv; p[1] = landY; p[2] = fz + uz * adv; setG(wnx, wny, wnz, true, dn[1]); return true;
   }
 
-  function move(wish, dt, mOpts = {}) {
-    if (dt <= 0) return mkRes();
-    const hits = new Set(), wasG = grounded; let steppedUp = false, jumped = false;
-    coyoteT = grounded ? coyote : max(0, coyoteT - dt);
-    if (mOpts.jump && (grounded || coyoteT > 0)) { v[1] = jumpSpd; grounded = onSlope = false; coyoteT = 0; jumped = true; }
-    v[0] = wish[0] || 0; v[2] = wish[2] || 0;
-    v[1] = gravY === 0 ? (wish[1] || 0) : max(-50, (grounded && !jumped && v[1] < 0 ? 0 : v[1]) + gravY * dt);
-    world._depenCap(p, radius, segLen, qM, ig, hits);
+  function move(wish, dt = defDt, mOpts = {}) {
+    if (!isFin(dt) || dt <= 0) return mkRes();
+    const hits = new Set(), wasG = grounded, gY = mOpts?.gravity !== undefined ? +mOpts.gravity : gravY; let steppedUp = false, jumped = false;
 
-    rem[0] = v[0] * dt; rem[1] = 0; rem[2] = v[2] * dt; let pCnt = 0;
-    for (let it = 0; it < 4; it++) {
+    const gp0 = grounded && hasGP ? gPos() : null;
+    if (gp0) {
+      const carry = (dx, dy, dz) => { const l = hypot(dx, dy, dz); if (l > 1e-7) { const ch = sweep(dx, dy, dz, hits); addP(dx, dy, dz, ch ? max(0, ch[0] - skin) / l : 1); } };
+      const cdx = gp0[0] - lastGP[0], cdy = gp0[1] - lastGP[1], cdz = gp0[2] - lastGP[2];
+      if (cdy > 0) carry(0, cdy, 0); carry(cdx, 0, cdz); if (cdy < 0) carry(0, cdy, 0);
+      lastGP.set(gp0);
+    }
+
+    coyoteT = grounded ? coyote : max(0, coyoteT - dt);
+    if (mOpts?.jump && (grounded || coyoteT > 0)) { v[1] = jumpSpd; clrG(); coyoteT = 0; jumped = true; }
+    if (hypot(extVx, extVz) > 1e-4) { const dc = Math.exp((grounded && !jumped ? -10 : -1.5) * dt); extVx *= dc; extVz *= dc; if (hypot(extVx, extVz) < 1e-3) extVx = extVz = 0; }
+    v[0] = (wish?.[0] || 0) + extVx; v[2] = (wish?.[2] || 0) + extVz;
+    v[1] = gY === 0 ? (wish?.[1] || 0) : max(-50, (grounded && !jumped && v[1] < 0 ? 0 : v[1]) + gY * dt);
+    world._dp(p, radius, segLen, qM, ig, hits, skin);
+
+    rem[0] = v[0] * dt; rem[1] = 0; rem[2] = v[2] * dt; let pCnt = 0, triedStep = false;
+    for (let it = 0; it < 5; it++) {
       const sl = hypot(rem[0], rem[1], rem[2]); if (sl <= 1e-6) break;
-      const h = sweep(p[0], p[1], p[2], rem[0], rem[1], rem[2], hits);
-      if (!h) { for (let k = 0; k < 3; k++) p[k] += rem[k]; break; }
-      if (it === 0 && h.ny < minNy && (wasG || coyoteT > 0) && !jumped) {
-        const st = tryStep(p[0], p[1], p[2], rem[0], rem[2], hits);
-        if (st && st.fwdD > h.dist + 1e-4) { p[0] = st.x; p[1] = st.y; p[2] = st.z; setG(st.nx, st.ny, st.nz); steppedUp = true; break; }
+      const ps = (sl + skin) / sl, h = sweep(rem[0] * ps, rem[1] * ps, rem[2] * ps, hits);
+      if (!h) { addP(rem[0], rem[1], rem[2]); break; }
+      const adv = max(0, h[0] - skin);
+      if (!triedStep && h[3] < minNy && (wasG || grounded || coyoteT > 0) && !jumped) {
+        triedStep = true; if (tryStep(rem[0], rem[2], adv, hits)) { steppedUp = true; break; }
       }
-      const f = max(0, h.dist - skin) / sl, left = 1 - f;
-      for (let k = 0; k < 3; k++) { p[k] += rem[k] * f; rem[k] *= left; }
-      let pnx = h.nx, pny = h.ny, pnz = h.nz;
-      if (pnx * pnx + pnz * pnz > 1e-6 && pny < minNy && wasG && !jumped) { const hl = hypot(pnx, pnz); pnx /= hl; pny = 0; pnz /= hl; }
-      _pl[pCnt * 3] = pnx; _pl[pCnt * 3 + 1] = pny; _pl[pCnt * 3 + 2] = pnz; pCnt++;
-      if (pCnt === 1) clip3(rem, pnx, pny, pnz);
-      else if (pCnt === 2) {
-        const cx = _pl[1] * _pl[5] - _pl[2] * _pl[4], cy = _pl[2] * _pl[3] - _pl[0] * _pl[5], cz = _pl[0] * _pl[4] - _pl[1] * _pl[3], c2 = cx * cx + cy * cy + cz * cz;
-        if (c2 > 1e-6) { const k = (rem[0] * cx + rem[1] * cy + rem[2] * cz) / c2; rem[0] = cx * k; rem[1] = cy * k; rem[2] = cz * k; } else clip3(rem, pnx, pny, pnz);
-      } else break;
+      if (h[0] > skin) { const f = min(1, adv / sl), lf = 1 - f; addP(rem[0], rem[1], rem[2], f); rem[0] *= lf; rem[1] *= lf; rem[2] *= lf; } else pushOut(h);
+      if (h[3] >= minNy && !jumped) setGH(h);
+      let pnx = h[2], pny = h[3], pnz = h[4];
+      if (pnx * pnx + pnz * pnz > 1e-6 && pny < minNy && (wasG || grounded) && !jumped) { const hl = hypot(pnx, pnz); pnx /= hl; pny = 0; pnz /= hl; }
+      if (pCnt < 6) { _pl[pCnt * 3] = pnx; _pl[pCnt * 3 + 1] = pny; _pl[pCnt * 3 + 2] = pnz; pCnt++; }
+      clip3(rem, pnx, pny, pnz);
+      for (let j = 0; j < pCnt - 1; j++) if (dotP(j * 3) < -1e-5) {
+        const j3 = j * 3, cx = _pl[j3 + 1] * pnz - _pl[j3 + 2] * pny, cy = _pl[j3 + 2] * pnx - _pl[j3] * pnz, cz = _pl[j3] * pny - _pl[j3 + 1] * pnx, c2 = cx * cx + cy * cy + cz * cz;
+        if (c2 > 1e-6) { const k = (rem[0] * cx + rem[1] * cy + rem[2] * cz) / c2; rem[0] = cx * k; rem[1] = cy * k; rem[2] = cz * k; } else rem.fill(0);
+        for (let q = 0; q < pCnt; q++) if (q !== j && q !== pCnt - 1 && dotP(q * 3) < -1e-5) { rem.fill(0); break; }
+        break;
+      }
     }
 
     const dy = v[1] * dt;
     if (abs(dy) > 1e-7) {
-      const vh = sweep(p[0], p[1], p[2], 0, dy, 0, hits);
+      const vh = sweep(0, dy >= 0 ? dy + skin : dy - skin, 0, hits);
       if (vh) {
-        p[1] += dy >= 0 ? max(0, vh.dist - skin) : -max(0, vh.dist - skin);
-        if (dy < 0) { if (vh.ny >= minNy) { setG(vh.nx, vh.ny, vh.nz); v[1] = 0; } else { setG(vh.nx, vh.ny, vh.nz, false); clip3(v, vh.nx, vh.ny, vh.nz); } }
-        else v[1] = 0;
-      } else { p[1] += dy; if (!steppedUp) grounded = onSlope = false; }
+        if (vh[0] > skin) p[1] += (dy >= 0 ? 1 : -1) * min(abs(dy), vh[0] - skin); else pushOut(vh);
+        if (dy < 0 && vh[3] < minNy) { setGH(vh, false); clip3(v, vh[2], vh[3], vh[4]); } else { if (dy < 0) setGH(vh); v[1] = 0; }
+      } else { p[1] += dy; if (!steppedUp) clrG(); }
     }
     if (wasG && !grounded && !jumped && v[1] <= 0 && snapD > 0) {
-      const sh = sweep(p[0], p[1], p[2], 0, -snapD, 0, hits);
-      if (sh && sh.ny >= minNy) { p[1] -= max(0, sh.dist - skin); setG(sh.nx, sh.ny, sh.nz); v[1] = 0; }
+      const sh = sweep(0, -snapD, 0, hits);
+      if (sh && sh[3] >= minNy) { if (sh[0] > skin) p[1] -= sh[0] - skin; setGH(sh); v[1] = 0; }
     }
     if (!grounded && !onSlope) { gn[0] = 0; gn[1] = 1; gn[2] = 0; }
+    const gp1 = grounded ? gPos() : null;
     if (grounded) coyoteT = coyote;
+    hasGP = !!gp1; if (hasGP) lastGP.set(gp1);
     if (syncId && world.hasBody(syncId)) world.setBodyPosition(syncId, [p[0], p[1] + height * 0.5, p[2]]);
     return mkRes(steppedUp, [...hits]);
   }
@@ -958,93 +935,192 @@ export function createCharacterController(world, opts = {}) {
     id: opts.id ?? null, radius, height,
     get position() { return [...p]; }, get velocity() { return [...v]; }, get grounded() { return grounded; },
     get onSlope() { return onSlope; }, get groundNormal() { return [...gn]; }, get coyoteTimer() { return coyoteT; },
-    move, teleport(np) { p.set(np); v.fill(0); }, setVelocity(nv) { v.set(nv); },
-    snapshot: () => ({ schema: SIM_SCHEMA, id: ctrl.id, position: [...p], velocity: [...v], grounded, onSlope, groundNormal: [...gn], coyoteTimer: coyoteT }),
-    restore(s) { if (!s) return; p.set(s.position); v.set(s.velocity); gn.set(s.groundNormal); grounded = !!s.grounded; onSlope = !!s.onSlope; coyoteT = Number(s.coyoteTimer) || 0; },
+    move,
+    teleport(np) { p.set(np); v.fill(0); extVx = extVz = 0; gId = null; hasGP = false; },
+    setVelocity(nv) { v.set(nv); extVx = nv[0] || 0; extVz = nv[2] || 0; if ((nv[1] || 0) > 0) clrG(); },
+    snapshot: () => ({ schema: SIM_SCHEMA, id: ctrl.id, ...base(), coyoteTimer: coyoteT, extVel: [extVx, extVz], groundBodyId: gId, lastGroundPos: hasGP ? [...lastGP] : null }),
+    restore(s) {
+      if (!s) return;
+      p.set(s.position); v.set(s.velocity); gn.set(s.groundNormal); grounded = !!s.grounded; onSlope = !!s.onSlope;
+      coyoteT = +s.coyoteTimer || 0; [extVx = 0, extVz = 0] = s.extVel ?? []; gId = s.groundBodyId ?? null;
+      hasGP = !!s.lastGroundPos; if (hasGP) lastGP.set(s.lastGroundPos);
+    },
   };
-  const idx = world._regCtrl?.(ctrl) ?? 0; if (!ctrl.id) ctrl.id = `character_${idx}`;
+  const idx = world._rc?.(ctrl) ?? 0; if (!ctrl.id) ctrl.id = `character_${idx}`;
   return ctrl;
 }
 
 // ============================================================================
-// 3. Optional Drop-In Rapier3D Adapter (@dimforge/rapier3d-compat)
+// 5. First-Class Optional Rapier3D Physics World (@dimforge/rapier3d-compat)
 // ============================================================================
 
-export function createRapierAdapter(RAPIER, opts = {}) {
-  if (!RAPIER?.World) throw new Error('RAPIER required');
+export function createRapierPhysicsWorld(RAPIER, opts = {}) {
+  if (!RAPIER?.World) throw new Error('createRapierPhysicsWorld() requires initialized @dimforge/rapier3d-compat.');
   const { fixedDt = 1 / 60, maxSubSteps = 4 } = opts, IDQ = { x: 0, y: 0, z: 0, w: 1 };
-  const v3 = (a) => ({ x: a[0] || 0, y: a[1] || 0, z: a[2] || 0 }), q4 = (q) => ({ x: q[0], y: q[1], z: q[2], w: q[3] }), key = (id) => (typeof id === 'string' ? id : id?.id);
-  let rW = new RAPIER.World(v3(opts.gravity ?? [0, -9.81, 0]));
-  if ('timestep' in rW) rW.timestep = fixedDt;
-  const bodies = new Map(), colId = new Map(), trigs = new Map(), cbs = [], rbOf = (id) => bodies.get(key(id))?.rb;
-  let nB = 0, nT = 0;
+  const v3 = (a) => ({ x: a[0] || 0, y: a[1] || 0, z: a[2] || 0 }), q4 = (q) => ({ x: q[0], y: q[1], z: q[2], w: q[3] });
+  const a3 = (o) => (o ? [o.x, o.y, o.z] : [0, 0, 0]), a4 = (o) => [o.x, o.y, o.z, o.w];
+  const key = (id) => (typeof id === 'string' ? id : id?.id), hOf = (x, fb) => x?.handle ?? x?.h ?? fb;
+  const packG = (l, m) => ((((l & 0xffff) << 16) | (m & 0xffff)) >>> 0);
 
-  function mk(d, sensor) {
-    const sp = typeof d.shape === 'object' && d.shape ? d.shape : d, sh = typeof d.shape === 'string' ? d.shape : (sp.type ?? 'box'), C = RAPIER.ColliderDesc, D = RAPIER.RigidBodyDesc;
-    const tp = sensor ? 'static' : (d.type ?? (sh === 'heightfield' || sh === 'trimesh' ? 'static' : 'dynamic'));
-    const rbd = tp === 'static' || d.mass === 0 ? D.fixed() : tp === 'kinematic' ? D.kinematicPositionBased() : D.dynamic();
-    const p = d.pos ?? d.position ?? Z3, q = parseQ(d);
+  const gravity = new F32(opts.gravity ?? [0, -9.81, 0]);
+  let rW = new RAPIER.World(v3(gravity)); if ('timestep' in rW) rW.timestep = fixedDt;
+  const bodies = new Map(), colId = new Map(), trigs = new Map(), cbs = [], ctrls = [], rbOf = (id) => bodies.get(key(id))?.rb;
+  const setVel = (id, lv, av) => { const rb = rbOf(id); if (rb) { lv && rb.setLinvel?.(v3(lv), true); av && rb.setAngvel?.(v3(av), true); } };
+  const setTR = (rb, p, q) => { rb.setTranslation?.(v3(p), true); if (q) rb.setRotation?.(q4(q), true); };
+  const readTR = (rb, po, qo) => { wN(po, 0, a3(rb.translation()), 3); wN(qo, 0, a4(rb.rotation()), 4); };
+  const clrMaps = () => { bodies.clear(); colId.clear(); trigs.clear(); };
+  let nB = 0, nT = 0, activeStepEv = null, _rSwp = [Infinity, null, 0, 1, 0];
+
+  function mkEntry(id, d, sensor) {
+    const { shName, sp } = mergeSpec(d), defTp = sensor ? 'static' : (shName === 'heightfield' || shName === 'trimesh' ? 'static' : 'dynamic');
+    const tp = sensor ? 'static' : checkType(d.type, shName, B_NAMES, defTp, false), C = RAPIER.ColliderDesc, D = RAPIER.RigidBodyDesc;
+    const { linearDamping: ld, angularDamping: ad, restitution: re, friction: fr, mass, linVel: lv, velocity: vel, angVel: av, lockRotation: lr, objectId: oid } = d;
+    const rbd = tp === 'static' || (!sensor && mass === 0) ? D.fixed() : tp === 'kinematic' ? D.kinematicPositionBased() : D.dynamic();
+    const p = posOf(d), q = parseQ(d);
     rbd.setTranslation?.(p[0] || 0, p[1] || 0, p[2] || 0); rbd.setRotation?.(q4(q));
-    d.linearDamping != null && rbd.setLinearDamping?.(d.linearDamping); d.angularDamping != null && rbd.setAngularDamping?.(d.angularDamping); d.canSleep === false && rbd.setCanSleep?.(false);
-    const cd = sh === 'sphere' ? C.ball(sp.radius ?? 0.5)
-      : sh === 'box' ? C.cuboid(...parseHE(sp))
-      : sh === 'capsule' ? ((c) => C.capsule(c[1], c[0]))(parseCap(sp))
-      : sh === 'trimesh' ? ((m) => C.trimesh(new Float32Array(m.positions), new Uint32Array(m.indices)))(sp.mesh ?? sp)
-      : ((hf) => { const cm = new Float32Array(hf.cols * hf.rows); for (let z = 0; z < hf.rows; z++) for (let x = 0; x < hf.cols; x++) cm[x * hf.rows + z] = hf.heights[z * hf.cols + x]; return C.heightfield(hf.rows - 1, hf.cols - 1, cm, { x: hf.sizeX, y: 1, z: hf.sizeZ }); })(parseHF(sp));
-    d.restitution != null && cd.setRestitution?.(d.restitution); d.friction != null && cd.setFriction?.(d.friction); d.mass > 0 && cd.setMass?.(d.mass); sensor && cd.setSensor?.(true);
+    ld != null && rbd.setLinearDamping?.(ld); ad != null && rbd.setAngularDamping?.(ad);
+    d.canSleep === false && rbd.setCanSleep?.(false); (d.ccd || d.enableCcd) && rbd.setCcdEnabled?.(true);
+    if (lr === true) rbd.lockRotations?.();
+    else if (isArr(lr)) (rbd.enabledRotations ?? rbd.setEnabledRotations)?.call(rbd, !lr[0], !lr[1], !lr[2]);
+
+    let cd;
+    if (shName === 'sphere') cd = C.ball(parseRad(sp));
+    else if (shName === 'box') cd = C.cuboid(...parseHE(sp));
+    else if (shName === 'capsule' || shName === 'cylinder') { const isC = shName === 'cylinder', [r, hh] = parseRadHH(sp, isC ? 0.5 : 0.35, isC); if (!C[shName]) throw new Error('Rapier lacks ' + shName); cd = C[shName](hh, r); }
+    else if (shName === 'trimesh') { const m = sp.mesh ?? sp, { pos, idx } = parseTri(m?.positions, m?.indices); cd = C.trimesh(pos, idx); }
+    else {
+      const hf = parseHF(sp); if (hf.fn) throw new Error('Rapier heightfields require grid heights/data.');
+      const cm = f32(hf.c * hf.r); for (let z = 0; z < hf.r; z++) for (let x = 0; x < hf.c; x++) cm[x * hf.r + z] = hf.h[z * hf.c + x];
+      cd = C.heightfield(hf.r - 1, hf.c - 1, cm, { x: hf.sx, y: 1, z: hf.sz });
+    }
+    const isSensor = !!(sensor || d.sensor || d.isSensor), layer = (d.layer ?? 1) >>> 0, mask = (d.mask ?? ALL) >>> 0;
+    re != null && cd.setRestitution?.(re); fr != null && cd.setFriction?.(fr);
+    mass > 0 && cd.setMass?.(mass); isSensor && cd.setSensor?.(true); cd.setCollisionGroups?.(packG(layer, mask));
     const rb = rW.createRigidBody(rbd), col = rW.createCollider(cd, rb);
-    if (!sensor) { (d.linVel ?? d.velocity) && rb.setLinvel?.(v3(d.linVel ?? d.velocity), true); d.angVel && rb.setAngvel?.(v3(d.angVel), true); }
-    return { rb, col, pP: new Float32Array(p), pQ: new Float32Array(q) };
+    if (!sensor) { (lv ?? vel) && rb.setLinvel?.(v3(lv ?? vel), true); av && rb.setAngvel?.(v3(av), true); }
+    const m = { id, objectId: oid != null ? String(oid) : id, type: tp, shape: shName, layer, mask, isSensor, mass: tp === 'dynamic' ? (mass ?? 1) : 0, friction: fr ?? 0.5, restitution: re ?? 0.2 };
+    return { m, rb, col, pp: new F32(p), pq: new F32(q), rh: hOf(rb, null), ch: hOf(col, null) };
   }
 
   function getBodyTransform(id, alpha = 1, out = null) {
     const r = bodies.get(key(id)); if (!r) return null;
-    const t = clamp(alpha, 0, 1), cp = r.rb.translation(), cq = r.rb.rotation(), po = out?.pos ?? [0, 0, 0], qo = out?.quat ?? [0, 0, 0, 1];
-    _qT[0] = cq.x; _qT[1] = cq.y; _qT[2] = cq.z; _qT[3] = cq.w;
-    po[0] = r.pP[0] + (cp.x - r.pP[0]) * t; po[1] = r.pP[1] + (cp.y - r.pP[1]) * t; po[2] = r.pP[2] + (cp.z - r.pP[2]) * t;
-    nlerpQ(r.pQ, 0, _qT, 0, t, qo); return out ? ((out.pos = po), (out.quat = qo), out) : { pos: po, quat: qo };
+    readTR(r.rb, _v1, _qT); return lerpTr(r.pp, 0, _v1, 0, r.pq, 0, _qT, 0, alpha, out);
   }
 
-  function cast(o, d, maxD, r) {
+  function mkFlt(q = {}) {
+    const qM = q?.mask !== undefined ? (q.mask >>> 0) : null, ig = q?.ignore ?? null, single = typeof ig === 'string' ? bodies.get(ig) : null;
+    const pred = (col) => { const bid = colId.get(col?.handle); if (!bid) return true; if (ignored(bid, ig)) return false; if (qM !== null) { const e = bodies.get(bid); if (e && (e.m.layer & qM) === 0) return false; } return true; };
+    return [undefined, qM !== null ? packG(0xffff, qM) : undefined, single?.col, single?.rb, pred];
+  }
+
+  function rCast(o3, d3, maxT, shape, q) {
+    const fa = mkFlt(q), res = shape ? rW.castShape?.(o3, IDQ, d3, shape, 0, maxT, true, ...fa) : rW.castRayAndGetNormal(new RAPIER.Ray(o3, d3), maxT, true, ...fa);
+    if (!res || (res.collider && !fa[4](res.collider))) return null;
+    const n = res.normal1 ?? res.normal ?? { x: 0, y: 1, z: 0 };
+    return [res.timeOfImpact ?? res.toi ?? res.time_of_impact, colId.get(res.collider?.handle) ?? null, n.x, n.y, n.z, res.witness1];
+  }
+
+  function cast(o, d, r, maxD = 1000, q = {}) {
     const l = hypot(d[0], d[1], d[2]); if (l < EPS) return NO_HIT();
-    const dx = d[0] / l, dy = d[1] / l, dz = d[2] / l, dv = { x: dx, y: dy, z: dz };
-    const res = r > 0 ? rW.castShape?.(v3(o), IDQ, dv, new RAPIER.Ball(r), 0, maxD, true) : rW.castRayAndGetNormal(new RAPIER.Ray(v3(o), dv), maxD, true);
-    if (!res) return NO_HIT();
-    const t = res.timeOfImpact ?? res.toi ?? res.time_of_impact, n = res.normal1 ?? res.normal ?? { x: 0, y: 1, z: 0 }, w = res.witness1;
-    return { hit: true, bodyId: colId.get(res.collider?.handle) ?? null, distance: t, point: w ? [w.x, w.y, w.z] : [o[0] + dx * t, o[1] + dy * t, o[2] + dz * t], normal: [n.x, n.y, n.z] };
+    const dx = d[0] / l, dy = d[1] / l, dz = d[2] / l, h = rCast(v3(o), { x: dx, y: dy, z: dz }, maxD, r > 0 ? new RAPIER.Ball(r) : null, q);
+    return h ? HIT(h[1], h[0], h[5] ? a3(h[5]) : [o[0] + dx * h[0], o[1] + dy * h[0], o[2] + dz * h[0]], [h[2], h[3], h[4]]) : NO_HIT();
   }
 
-  const at = (id, m, v, pt) => { const rb = rbOf(id); if (rb) pt ? rb[m + 'AtPoint']?.(v3(v), v3(pt), true) : rb[m]?.(v3(v), true); };
-  const loop = makeFixedLoop(fixedDt, maxSubSteps, () => trigs.size > 0, (_, events) => {
-    for (const r of bodies.values()) { const p = r.rb.translation(), q = r.rb.rotation(); r.pP[0] = p.x; r.pP[1] = p.y; r.pP[2] = p.z; r.pQ[0] = q.x; r.pQ[1] = q.y; r.pQ[2] = q.z; r.pQ[3] = q.w; }
-    rW.step();
-    if (trigs.size && rW.intersectionPair) for (const tr of trigs.values()) for (const r of bodies.values()) {
-      const now = !!rW.intersectionPair(tr.col, r.col);
-      if (emitTrig(tr.id, r.id, now, tr.inside.has(r.id), loop.st.tick + 1, events, cbs)) now ? tr.inside.add(r.id) : tr.inside.delete(r.id);
+  const ovShape = (c, sh, q = {}) => { const fa = mkFlt(q), out = []; rW.intersectionsWithShape?.(v3(c), IDQ, sh, (col) => { if (fa[4](col)) { const id = colId.get(col.handle); if (id) out.push(id); } return true; }, ...fa); return out; };
+  function rSweepCap(ox, oy, oz, L, r, dx, dy, dz, maxT, qM, ig) {
+    const h = rCast({ x: ox, y: oy + L * 0.5, z: oz }, { x: dx, y: dy, z: dz }, maxT, new RAPIER.Capsule(L * 0.5, r), { mask: qM, ignore: ig });
+    if (!h) return false;
+    _rSwp = h; return true;
+  }
+  function rDepenCap(p, r, L, qM, ig, hits, skin = 0) {
+    const ids = ovShape([p[0], p[1] + r + L * 0.5, p[2]], new RAPIER.Capsule(L * 0.5, r + skin), { mask: qM, ignore: ig });
+    if (!ids.length) return;
+    for (const id of ids) hits?.add(id);
+    if (rSweepCap(p[0], p[1] + r + 0.05, p[2], L, r, 0, -1, 0, 0.1, qM, ig)) { const lift = max(0, 0.05 - _rSwp[0] + skin); if (lift > 1e-5) p[1] += lift; }
+  }
+
+  const at = (id, m, v, pt) => { const rb = rbOf(id); rb && (pt ? rb[m + 'AtPoint']?.(v3(v), v3(pt), true) : rb[m]?.(v3(v), true)); };
+  const ws = mkWStep(fixedDt, maxSubSteps, () => trigs.size > 0, (_, events) => {
+    for (const r of bodies.values()) readTR(r.rb, r.pp, r.pq);
+    rW.step(); activeStepEv = events;
+    if (trigs.size && rW.intersectionPair) {
+      const nt = ws.lp.tick + 1;
+      for (const tr of [...trigs.values()]) if (trigs.has(tr.id)) for (const r of [...bodies.values()]) {
+        if (!bodies.has(r.m.id) || (!tr.is && r.m.type === 'static') || (tr.mk & r.m.layer) === 0) continue;
+        stepTrig(tr, r.m.id, !!rW.intersectionPair(tr.col, r.col), cbs, nt, events);
+      }
     }
+    activeStepEv = null;
   });
 
-  return {
-    get tick() { return loop.st.tick; }, get bodyCount() { return bodies.size; }, get rawWorld() { return rW; }, fixedDt,
-    addBody(d = {}) { const id = d.id != null ? String(d.id) : `body_${nB++}`, e = mk(d, false); bodies.set(id, { id, objectId: d.objectId != null ? String(d.objectId) : id, ...e }); if (e.col?.handle != null) colId.set(e.col.handle, id); return id; },
-    removeBody(id) { const r = bodies.get(key(id)); if (!r) return false; colId.delete(r.col?.handle); rW.removeRigidBody(r.rb); return bodies.delete(r.id); },
+  const api = mkWorldApi('rapier', fixedDt, ws, cbs, ctrls, setVel, cast, (fn) => { for (const r of bodies.values()) fn(r.m.id, r.m.objectId, getBodyTransform); }, {
+    gravity, get bodyCount() { return bodies.size; }, get rawWorld() { return rW; },
+    setGravity(g) { wN(gravity, 0, g, 3); if (rW && 'gravity' in rW) rW.gravity = v3(gravity); },
+    addBody(d = {}) { const id = nextKey(bodies, d.id, 'body', nB++), e = mkEntry(id, d, false); bodies.set(id, e); if (e.col?.handle != null) colId.set(e.col.handle, id); return id; },
+    removeBody(id) { const r = bodies.get(key(id)); if (!r) return false; clearTrigBody(trigs.values(), r.m.id, cbs, ws.lp.tick, activeStepEv); colId.delete(r.col?.handle); rW.removeRigidBody?.(r.rb); return bodies.delete(r.m.id); },
     hasBody: (id) => bodies.has(key(id)), getBodyTransform,
-    setBodyPosition(id, p, q) { const rb = rbOf(id); if (!rb) return; rb.setTranslation(v3(p), true); if (q) rb.setRotation(q4(parseQ(q)), true); },
-    setLinearVelocity: (id, v) => rbOf(id)?.setLinvel?.(v3(v), true), setAngularVelocity: (id, v) => rbOf(id)?.setAngvel?.(v3(v), true),
-    applyImpulse: (id, j, pt) => at(id, 'applyImpulse', j, pt), applyForce: (id, f, pt) => at(id, 'addForce', f, pt),
-    wakeBody: (id) => rbOf(id)?.wakeUp?.(), sleepBody: (id) => rbOf(id)?.sleep?.(), isSleeping: (id) => Boolean(rbOf(id)?.isSleeping?.()),
-    addTrigger(d = {}) { const id = d.id != null ? String(d.id) : `trigger_${nT++}`; trigs.set(id, { id, ...mk(d, true), inside: new Set() }); return id; },
-    removeTrigger(id) { const tr = trigs.get(id); if (!tr) return false; rW.removeRigidBody(tr.rb); return trigs.delete(id); },
-    onTrigger(cb) { cbs.push(cb); return () => { const k = cbs.indexOf(cb); if (k >= 0) cbs.splice(k, 1); }; },
-    step: loop.step, raycast: (o, d, m = 1000) => cast(o, d, m, 0), sphereCast: (o, d, r, m = 1000) => cast(o, d, m, r),
-    overlapBox(c, he) { const out = []; rW.intersectionsWithShape?.(v3(c), IDQ, new RAPIER.Cuboid(he[0], he[1], he[2]), (col) => { const id = colId.get(col.handle); if (id) out.push(id); return true; }); return out; },
-    syncToScene(scene, alpha = 1) {
-      const m = sceneMap(scene); if (!m) return 0; let n = 0;
-      for (const r of bodies.values()) { const o = m.get(r.objectId) ?? m.get(r.id); if (o) { getBodyTransform(r.id, alpha, _tr); syncObj(o, _tr.pos, _tr.quat); n++; } }
-      return n;
+    getBodyState(id) {
+      const r = bodies.get(key(id)); if (!r) return null;
+      return { ...r.m, pos: a3(r.rb.translation()), quat: a4(r.rb.rotation()), linVel: a3(r.rb.linvel?.()), angVel: a3(r.rb.angvel?.()), awake: r.m.type === 'dynamic' ? !r.rb.isSleeping?.() : false, mass: r.rb.mass ? +r.rb.mass() : r.m.mass };
     },
-    snapshot: () => ({ schema: SIM_SCHEMA, backend: 'rapier', tick: loop.st.tick, accumulator: loop.st.accum, raw: rW?.takeSnapshot ? [...rW.takeSnapshot()] : null }),
-    restore(s) { if (s?.schema !== SIM_SCHEMA) throw new Error('Invalid schema'); loop.st.tick = s.tick | 0; loop.st.accum = Number(s.accumulator) || 0; if (s.raw && RAPIER.World.restoreSnapshot) { rW?.free?.(); rW = RAPIER.World.restoreSnapshot(new Uint8Array(s.raw)); } },
-    dispose() { rW?.free?.(); rW = null; bodies.clear(); colId.clear(); trigs.clear(); cbs.length = 0; },
-  };
+    setBodyPosition(id, p, q, o) {
+      const r = bodies.get(key(id)); if (!r) return; const tp = o?.teleport ?? (r.m.type !== 'kinematic'), nq = q ? parseQ(q) : null, rb = r.rb;
+      if (r.m.type === 'kinematic' && !tp && rb.setNextKinematicTranslation) { rb.setNextKinematicTranslation(v3(p)); nq && rb.setNextKinematicRotation?.(q4(nq)); } else setTR(rb, p, nq);
+      if (tp) { wN(r.pp, 0, p, 3); if (nq) wN(r.pq, 0, nq, 4); }
+    },
+    applyImpulse: (id, j, pt) => at(id, 'applyImpulse', j, pt), applyForce: (id, f, pt) => at(id, 'addForce', f, pt),
+    wakeBody: (id) => rbOf(id)?.wakeUp?.(), sleepBody: (id) => rbOf(id)?.sleep?.(), isSleeping: (id) => !!rbOf(id)?.isSleeping?.(),
+    addTrigger(d = {}) { const id = nextKey(trigs, d.id, 'trigger', nT++); trigs.set(id, { id, ...mkEntry(id, d, true), mk: (d.mask ?? ALL) >>> 0, is: !!d.includeStatic, in: new Set() }); return id; },
+    removeTrigger(id) { const tr = trigs.get(id); if (!tr) return false; rW.removeRigidBody?.(tr.rb); return trigs.delete(id); },
+    setTriggerPosition(id, p, q) { const tr = trigs.get(id); if (!tr) return; const nq = q ? parseQ(q) : null; setTR(tr.rb, p, nq); wN(tr.pp, 0, p, 3); if (nq) wN(tr.pq, 0, nq, 4); },
+    overlapBox: (c, he, q) => ovShape(c, new RAPIER.Cuboid(he[0], he[1], he[2]), q), overlapSphere: (c, r, q) => ovShape(c, new RAPIER.Ball(r), q),
+    snapshot() {
+      let ord = 0; const pk = (x) => ({ rh: hOf(x.rb, x.rh), ch: hOf(x.col, x.ch), o: ord++, pp: [...x.pp], pq: [...x.pq] });
+      return {
+        schema: SIM_SCHEMA, backend: 'rapier', tick: ws.lp.tick, accumulator: ws.lp.accumulator, gravity: [...gravity],
+        bodies: [...bodies.values()].map((r) => ({ ...r.m, ...pk(r) })),
+        triggers: [...trigs.values()].map((t) => ({ id: t.id, mask: t.mk, includeStatic: t.is, ...pk(t), inside: [...t.in] })),
+        controllers: ctrls.map((c) => c.snapshot()), raw: rW?.takeSnapshot ? [...rW.takeSnapshot()] : null,
+      };
+    },
+    restore(s) {
+      chkSchema(s); ws.lp.restore(s); if (s.gravity) wN(gravity, 0, s.gravity, 3);
+      if (s.raw && RAPIER.World.restoreSnapshot) {
+        rW?.free?.(); rW = RAPIER.World.restoreSnapshot(new Uint8Array(s.raw)); if ('timestep' in rW) rW.timestep = fixedDt;
+        let list = isArr(rW.bodies) ? rW.bodies : null; if (!list && rW.forEachRigidBody) { list = []; rW.forEachRigidBody((b) => list.push(b)); }
+        const rebind = (x) => {
+          const rb = (x.rh != null && rW.getRigidBody?.(x.rh)) || list?.[x.o];
+          if (!rb) return null;
+          const col = (x.ch != null && rW.getCollider?.(x.ch)) || (rb.numColliders?.() > 0 && rb.collider?.(0)) || { handle: hOf(rb, x.ch) };
+          return { rb, col, rh: hOf(rb, x.rh), ch: hOf(col, x.ch), pp: new F32(x.pp ?? Z3), pq: new F32(x.pq ?? IQ) };
+        };
+        clrMaps();
+        for (const sb of s.bodies ?? []) { const b = rebind(sb); if (!b) continue; const { rh, ch, o, pp, pq, ...m } = sb; bodies.set(m.id, { m, ...b }); if (b.col?.handle != null) colId.set(b.col.handle, m.id); }
+        for (const st of s.triggers ?? []) { const b = rebind(st); if (!b) continue; trigs.set(st.id, { id: st.id, ...b, mk: st.mask ?? ALL, is: !!st.includeStatic, in: new Set(st.inside ?? []) }); }
+      }
+      restoreCtrls(ctrls, s.controllers);
+    },
+    dispose() { rW?.free?.(); rW = null; clrMaps(); cbs.length = ctrls.length = 0; },
+  });
+  if (typeof RAPIER.Capsule === 'function' && typeof rW.castShape === 'function') { api._sw = rSweepCap; api._dp = rDepenCap; api._sr = () => _rSwp; }
+  return api;
+}
+
+export const createRapierAdapter = createRapierPhysicsWorld;
+
+export function createPhysicsWorld(optsOrRapier = {}, maybeOpts = {}) {
+  if (optsOrRapier?.World) return createRapierPhysicsWorld(optsOrRapier, maybeOpts);
+  const rapier = optsOrRapier?.rapier ?? optsOrRapier?.RAPIER;
+  if (rapier?.World) return createRapierPhysicsWorld(rapier, optsOrRapier);
+  throw new Error('createPhysicsWorld() requires @dimforge/rapier3d-compat: npm i @dimforge/rapier3d-compat, await RAPIER.init(), pass { rapier: RAPIER }. For zero-dep queries use createSpatialWorld().');
+}
+
+export function attachRapierPhysics(RAPIER, sceneOrOpts, viewerOrOpts = null, maybeOpts = {}) {
+  const isCfg = sceneOrOpts && typeof sceneOrOpts === 'object' && ('scene' in sceneOrOpts || 'viewer' in sceneOrOpts) && !isArr(sceneOrOpts.objects);
+  const scene = isCfg ? sceneOrOpts.scene : sceneOrOpts;
+  const isV = typeof viewerOrOpts?.updateTransform === 'function';
+  const viewer = isCfg ? sceneOrOpts.viewer : (isV ? viewerOrOpts : viewerOrOpts?.viewer);
+  const world = createRapierPhysicsWorld(RAPIER, isCfg ? sceneOrOpts : (isV ? maybeOpts : (viewerOrOpts ?? {})));
+  world.sync = (alpha = 1) => (scene ? world.syncToScene(scene, alpha, viewer) : 0);
+  return world;
 }

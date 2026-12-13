@@ -236,7 +236,15 @@ window.__verify = {
     });
 
     // 256 wide scattered grass/foliage tufts arranged densely across the viewport
-    const tuftMesh = geom.grassClump({ seed: 11, blades: 4, height: 0.95, spread: 0.34, bend: 0.25, segments: 2 });
+    const tuftMesh = (() => {
+      const r0 = createPRNG(11), P = [], N = [], UV = [], A = [], I = [];
+      for (let b = 0; b < 4; b++) {
+        const a = r0.range(0, 6.283), dx = Math.cos(a), dz = Math.sin(a), x = r0.signed() * 0.34, z = r0.signed() * 0.34, h = 0.95 * r0.range(0.75, 1.15), at = P.length / 3;
+        for (let i = 0; i <= 2; i++) { const t = i / 2, w = h * 0.08 * (1 - t * 0.75); for (const s of [-1, 1]) { P.push(x + dx * h * 0.25 * t * t - dz * w * s, h * t, z + dz * h * 0.25 * t * t + dx * w * s); N.push(-dx * 0.5, 0.86, -dz * 0.5); UV.push((s + 1) / 2, t); A.push(0.3, 0.35 + 0.65 * t, t ** 1.6, 0.2); } }
+        for (let i = 0; i < 2; i++) { const q = at + i * 2; I.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+      }
+      return geom.raw({ positions: P, normals: N, uvs: UV, attributes: A, indices: I, computeDerivatives: false });
+    })();
     const COUNT = 256;
     const positions = new Float32Array(COUNT * 3);
     const scales = new Float32Array(COUNT);
@@ -790,9 +798,9 @@ async function analyzePngColors(evalJs, base64Png) {
     const hueBuckets = new Set();
     for (let i = 0; i < d.length; i += 4) {
       const r = d[i], g = d[i + 1], b = d[i + 2];
-      if (r > 130 && g < 85 && b < 85) redPx++;
-      if (g > 130 && r < 85 && b < 95) greenPx++;
-      if (b > 125 && r < 90 && g < 115) bluePx++;
+      if (r > 130 && r > g + 45 && r > b + 45) redPx++;
+      if (g > 130 && g > r + 40 && g > b + 35) greenPx++;
+      if (b > 125 && b > r + 45 && b > g + 30) bluePx++;
       const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
       if (mx > 70 && (mx - mn) > 45) {
         colorfulPx++;
@@ -1029,9 +1037,14 @@ try {
     throw new Error(`Meshlet GPU Hi-Z Occlusion Culling failed: off=${JSON.stringify(hizRes.off)}, on=${JSON.stringify(hizRes.on)}`);
   }
 
-  console.log(`\n  Console / WebGPU Errors & Warnings: ${logs.length}`);
-  if (logs.length > 0) {
-    console.error(logs);
+  const expectedFallbackLogs = logs.filter((l) => l.includes('[Gelatin4 WebGL2] emissiveTexture'));
+  const unexpectedLogs = logs.filter((l) => !l.includes('[Gelatin4 WebGL2] emissiveTexture'));
+  console.log(`\n  Expected WebGL2 Fallback Warnings: ${expectedFallbackLogs.length}  |  Unexpected Errors & Warnings: ${unexpectedLogs.length}`);
+  if (expectedFallbackLogs.length === 0) {
+    console.error('Expected WebGL2 emissiveTexture fallback warning did not fire on Test 7B.');
+    process.exitCode = 1;
+  } else if (unexpectedLogs.length > 0) {
+    console.error(unexpectedLogs);
     process.exitCode = 1;
   } else {
     console.log('  ALL 12 HARDWARE GPU PIXEL VERIFICATIONS (TESTS 1 - 12) PASSED!\n');

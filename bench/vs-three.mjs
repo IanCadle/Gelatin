@@ -314,7 +314,15 @@ async function benchSceneConstruction() {
     const tGears = performance.now();
 
     // C. 25,000 grass instances packed to 32 B CompactScatterRecord + packSceneV2 mega-buffer
-    const grassGeo = geom.grassClump({ seed: 7, blades: 5, height: 0.5, spread: 0.24, bend: 0.4, segments: 3 });
+    const grassGeo = (() => {
+      const rng = createPRNG(7), P = [], N = [], UV = [], A = [], I = [];
+      for (let b = 0; b < 5; b++) {
+        const a = rng.range(0, 6.283), dx = Math.cos(a), dz = Math.sin(a), x = rng.signed() * 0.24, z = rng.signed() * 0.24, h = 0.5 * rng.range(0.7, 1.2), at = P.length / 3;
+        for (let i = 0; i <= 3; i++) { const t = i / 3, w = h * 0.04 * (1 - t); for (const s of [-1, 1]) { P.push(x + dx * h * 0.4 * t * t - dz * w * s, h * t, z + dz * h * 0.4 * t * t + dx * w * s); N.push(-dx * 0.6, 0.8, -dz * 0.6); UV.push((s + 1) / 2, t); A.push(0.3, 0.3 + 0.7 * t, t ** 1.6, 0.2); } }
+        for (let i = 0; i < 3; i++) { const q = at + i * 2; I.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+      }
+      return geom.raw({ positions: P, normals: N, uvs: UV, attributes: A, indices: I, computeDerivatives: false });
+    })();
     const compactBuf = packCompactScatterFlat({
       count: GRASS_COUNT,
       positions: gPos,

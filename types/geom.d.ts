@@ -5,9 +5,9 @@
  * `attributes` (`[curvature, cavityAO, windFactor, thickness]`).
  */
 
-import type { Bounds, GearMeta, MeshData, NumericArray, SourceTag, Vec2, Vec3 } from './core.js';
+import type { Bounds, GearMeta, MeshData, NumericArray, SourceTag, Vec2, Vec3Input } from './core.js';
 
-export type Point2D = readonly [number, number] | { x?: number; r?: number; y?: number };
+export type Point2D = readonly [number, number] | readonly number[] | { x?: number; r?: number; y?: number };
 
 export interface SurfaceDerivativesOptions {
   overwriteExisting?: boolean;
@@ -50,6 +50,7 @@ export interface LoftSplineOptions {
   ringClosed?: boolean;
   capStart?: boolean;
   capEnd?: boolean;
+  creaseAngleDeg?: number;
 }
 
 export interface TubeSplineOptions {
@@ -78,38 +79,12 @@ export interface InvoluteGearMeshData extends MeshData {
 }
 
 export interface SdfMeshOptions {
-  bounds?: readonly [number, number, number, number, number, number] | { min: Vec3; max: Vec3 };
-  resolution?: number | [number, number, number];
+  bounds?: readonly [number, number, number, number, number, number] | readonly number[] | { min: Vec3Input; max: Vec3Input };
+  resolution?: number | readonly [number, number, number];
   iso?: number;
   aoRadius?: number | null;
   aoSteps?: number;
   projectToSurface?: boolean;
-}
-
-export type Tree3DStyle = 'coastal_pine' | 'broadleaf';
-
-export interface Tree3DOptions {
-  seed?: number;
-  height?: number;
-  trunkRadius?: number;
-  spread?: number;
-  windLean?: Vec2;
-  style?: Tree3DStyle;
-}
-
-export interface Tree3DResult {
-  trunkMesh: MeshData;
-  canopyMesh: MeshData;
-  combinedBounds: Bounds;
-}
-
-export interface GrassClumpOptions {
-  seed?: number;
-  blades?: number;
-  height?: number;
-  spread?: number;
-  bend?: number;
-  segments?: number;
 }
 
 export type TerrainAttributeInput =
@@ -189,18 +164,14 @@ export declare function triangulatePolygon2D(outerRaw: readonly Point2D[], holes
 /** Extrude a 2D polygon with optional holes and quarter-circle bevels. */
 export declare function extrude2D(points2D: readonly Point2D[], depth?: number, opts?: Extrude2DOptions): MeshData;
 /** Loft a smooth 3D mesh through a sequence of cross-section rings. */
-export declare function loftSpline(rings3D: readonly (readonly Vec3[])[], opts?: LoftSplineOptions): MeshData;
+export declare function loftSpline(rings3D: readonly (readonly Vec3Input[])[], opts?: LoftSplineOptions): MeshData;
 /** Sweep a circular tube along a 3D path using twist-free parallel transport (Bishop) frames. */
-export declare function tubeSpline(pathPoints3D: readonly Vec3[], radius?: number, opts?: TubeSplineOptions): MeshData;
+export declare function tubeSpline(pathPoints3D: readonly Vec3Input[], radius?: number, opts?: TubeSplineOptions): MeshData;
 /** Generate a precision ISO/AGMA involute spur gear in the XZ plane with spokes, bore, bevels, and `gearMeta`. */
 export declare function involuteGear(opts?: InvoluteGearOptions): InvoluteGearMeshData;
 
 /** Extract a watertight Surface Nets isosurface from an implicit SDF `(x, y, z) => dist` (negative inside). */
 export declare function sdfMesh(sdfFn: (x: number, y: number, z: number) => number, opts?: SdfMeshOptions): MeshData;
-/** Generate a multi-order sculptural 3D tree returning separate `trunkMesh` and `canopyMesh`. */
-export declare function tree3D(opts?: Tree3DOptions): Tree3DResult;
-/** Generate a curved, tapered 3D grass clump with `windFactor = t^1.6` and `cavityAO = 0.25 + 0.75 * t`. */
-export declare function grassClump(opts?: GrassClumpOptions): MeshData;
 /** Build an attribute-rich terrain mesh from a square heightfield with optional moisture and curvature maps. */
 export declare function terrainMesh(
   heightfield: NumericArray,
@@ -232,8 +203,6 @@ export declare const geom: {
   readonly tubeSpline: typeof tubeSpline;
   readonly involuteGear: typeof involuteGear;
   readonly sdfMesh: typeof sdfMesh;
-  readonly tree3D: typeof tree3D;
-  readonly grassClump: typeof grassClump;
   readonly terrainMesh: typeof terrainMesh;
   readonly text3D: typeof text3D;
 };

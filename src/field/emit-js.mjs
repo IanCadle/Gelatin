@@ -2,7 +2,7 @@
 // with 1:1 bit-exact lattice hash / procedural noise / Voronoi / SDF parity with WGSL and GLSL 300 es,
 // plus compileSdfCpu() providing eval, gradient, normal, curvature, AO, WGSL, and GLSL.
 
-import { analyzeFieldGraph, invokeBuilder, TYPE_WIDTH } from './ast.mjs';
+import { analyzeFieldGraph, invokeBuilder, TYPE_WIDTH, INPUT_TYPES } from './ast.mjs';
 import { emitWGSL } from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
 
@@ -126,7 +126,8 @@ function g4_voronoi(p) {
       }
     }
   }
-  return Math.sqrt(md);
+  const r = Math.sqrt(md);
+  return r > 1.0 ? 1.0 : r;
 }
 
 function g4_checker(p) {
@@ -198,25 +199,34 @@ function g4_smooth_intersect(a, b, k) {
   return b + (a - b) * h + kk * h * (1.0 - h);
 }
 
+function g4_repeat_axis(pv, cv) {
+  if (Math.abs(cv) <= 1e-8) return pv;
+  const q = pv + cv * 0.5;
+  return (q - cv * Math.floor(q / cv)) - cv * 0.5;
+}
+
 function g4_repeat(p, c) {
-  const cx = c[0], cy = c[1], cz = c[2];
-  const qx = p[0] + cx * 0.5;
-  const qy = p[1] + cy * 0.5;
-  const qz = p[2] + cz * 0.5;
   return [
-    (qx - cx * Math.floor(qx / cx)) - cx * 0.5,
-    (qy - cy * Math.floor(qy / cy)) - cy * 0.5,
-    (qz - cz * Math.floor(qz / cz)) - cz * 0.5,
+    g4_repeat_axis(p[0], c[0]),
+    g4_repeat_axis(p[1], c[1]),
+    g4_repeat_axis(p[2], c[2]),
   ];
 }
 
 // --- Scalar & Componentwise Vector Math Helpers ---
 function s_mod(x, y) { return x - y * Math.floor(x / y); }
 function s_fract(x) { return x - Math.floor(x); }
-function s_clamp(x, lo, hi) { return x < lo ? lo : (x > hi ? hi : x); }
+function s_clamp(x, lo, hi) { return Math.min(Math.max(x, lo), hi); }
 function s_sat(x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
 function s_mix(a, b, t) { return a + (b - a) * t; }
 function s_step(edge, x) { return x < edge ? 0.0 : 1.0; }
+function s_round(x) {
+  const f = Math.floor(x);
+  const d = x - f;
+  if (d > 0.5) return f + 1;
+  if (d < 0.5) return f;
+  return (f % 2 === 0) ? f : f + 1;
+}
 function s_smoothstep(e0, e1, x) {
   const d = e1 - e0;
   if (d === 0.0) return x < e0 ? 0.0 : 1.0;
@@ -255,6 +265,7 @@ export const FIELD_JS_RUNTIME = Object.freeze({
   sat: s_sat,
   mix: s_mix,
   step: s_step,
+  round: s_round,
   smoothstep: s_smoothstep,
 
   // Vector splat & swizzle
@@ -288,7 +299,7 @@ export const FIELD_JS_RUNTIME = Object.freeze({
   vfract: (v) => mapVec1(v, s_fract),
   vfloor: (v) => mapVec1(v, Math.floor),
   vceil: (v) => mapVec1(v, Math.ceil),
-  vround: (v) => mapVec1(v, Math.round),
+  vround: (v) => mapVec1(v, s_round),
   vsign: (v) => mapVec1(v, Math.sign),
   vsin: (v) => mapVec1(v, Math.sin),
   vcos: (v) => mapVec1(v, Math.cos),
@@ -370,6 +381,8 @@ function jsNum(n) {
   return String(n);
 }
 
+const BUILTIN_INPUT_KEYS = new Set([...Object.keys(INPUT_TYPES), 'position', 'uniforms']);
+
 function emitJsNode(node, ref, mode) {
   const a = node.args.map(ref);
   const isScalar = node.type === 'f32' || node.type === 'bool';
@@ -384,8 +397,14 @@ function emitJsNode(node, ref, mode) {
       if (mode === 'xyz' && node.value === 'pos') return '_pos';
       if (mode === 'xyz' && node.value === 'time') return '_time';
       return `_${node.value}`;
-    case 'uniform':
-      return `(_u && _u[${JSON.stringify(node.value.name)}] !== undefined ? _u[${JSON.stringify(node.value.name)}] : ${JSON.stringify(node.value.defaultValue)})`;
+    case 'uniform': {
+      const k = JSON.stringify(node.value.name);
+      const def = JSON.stringify(node.value.defaultValue);
+      if (BUILTIN_INPUT_KEYS.has(node.value.name)) {
+        return `(_um && _um[${k}] !== undefined ? _um[${k}] : ${def})`;
+      }
+      return `(_um && _um[${k}] !== undefined ? _um[${k}] : (_u && _u[${k}] !== undefined ? _u[${k}] : ${def}))`;
+    }
     case 'construct': {
       const parts = node.args.map((arg, i) => {
         if (arg.type === 'f32') return a[i];
@@ -432,7 +451,7 @@ function emitJsNode(node, ref, mode) {
     case 'fract': return isScalar ? `rt.fract(${a[0]})` : `rt.vfract(${a[0]})`;
     case 'floor': return isScalar ? `Math.floor(${a[0]})` : `rt.vfloor(${a[0]})`;
     case 'ceil': return isScalar ? `Math.ceil(${a[0]})` : `rt.vceil(${a[0]})`;
-    case 'round': return isScalar ? `Math.round(${a[0]})` : `rt.vround(${a[0]})`;
+    case 'round': return isScalar ? `rt.round(${a[0]})` : `rt.vround(${a[0]})`;
     case 'sign': return isScalar ? `Math.sign(${a[0]})` : `rt.vsign(${a[0]})`;
     case 'sin': return isScalar ? `Math.sin(${a[0]})` : `rt.vsin(${a[0]})`;
     case 'cos': return isScalar ? `Math.cos(${a[0]})` : `rt.vcos(${a[0]})`;
@@ -493,7 +512,10 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('thickness')) lines.push('const _thickness = 1;');
     if (graph.usedInputs.has('viewDir')) lines.push('const _viewDir = [0, 0, 1];');
     if (graph.usedInputs.has('cameraPos')) lines.push('const _cameraPos = [0, 0, 0];');
-    if (graph.usedUniforms.size > 0) lines.push('const _u = null;');
+    if (graph.usedUniforms.size > 0) {
+      lines.push('const _um = null;');
+      lines.push('const _u = null;');
+    }
   } else {
     lines.push('const c = ctx || {};');
     if (graph.usedInputs.has('pos')) lines.push('const _pos = c.pos || c.position || [0, 0, 0];');
@@ -505,7 +527,10 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('thickness')) lines.push('const _thickness = c.thickness !== undefined ? c.thickness : 1;');
     if (graph.usedInputs.has('viewDir')) lines.push('const _viewDir = c.viewDir || [0, 0, 1];');
     if (graph.usedInputs.has('cameraPos')) lines.push('const _cameraPos = c.cameraPos || [0, 0, 0];');
-    if (graph.usedUniforms.size > 0) lines.push('const _u = c.uniforms || c;');
+    if (graph.usedUniforms.size > 0) {
+      lines.push('const _um = c.uniforms || null;');
+      lines.push('const _u = c;');
+    }
   }
 
   const exprCache = new Map();
@@ -534,9 +559,34 @@ export function emitJS(exprOrMaterial, opts = {}) {
   }
 
   const body = lines.join('\n');
+
+  // Lazy JIT compilation (PKG-3 strict-CSP safe): defers `new Function()` until first CPU eval
+  // and transparently falls back to the CSP-safe AST interpreter if `unsafe-eval` is disallowed.
+  let compiledFn = null;
+  let useInterpreter = false;
   const fn = mode === 'xyz'
-    ? new Function('rt', `return function g4_eval_xyz(x, y, z, t) {\n${body}\n};`)(FIELD_JS_RUNTIME)
-    : new Function('rt', `return function g4_eval_field(ctx) {\n${body}\n};`)(FIELD_JS_RUNTIME);
+    ? function g4_eval_xyz_lazy(x, y, z, t) {
+        if (!compiledFn && !useInterpreter) {
+          try {
+            compiledFn = new Function('rt', `return function g4_eval_xyz(x, y, z, t) {\n${body}\n};`)(FIELD_JS_RUNTIME);
+          } catch {
+            useInterpreter = true;
+          }
+        }
+        if (useInterpreter) return evalGraphCpu(graph, { pos: [x, y, z], time: t || 0 });
+        return compiledFn(x, y, z, t);
+      }
+    : function g4_eval_field_lazy(ctx) {
+        if (!compiledFn && !useInterpreter) {
+          try {
+            compiledFn = new Function('rt', `return function g4_eval_field(ctx) {\n${body}\n};`)(FIELD_JS_RUNTIME);
+          } catch {
+            useInterpreter = true;
+          }
+        }
+        if (useInterpreter) return evalGraphCpu(graph, ctx);
+        return compiledFn(ctx);
+      };
 
   return {
     fn,
@@ -546,6 +596,161 @@ export function emitJS(exprOrMaterial, opts = {}) {
     isDynamic: graph.isDynamic,
     estimatedCost: graph.totalEstimatedCost,
   };
+}
+
+// --- CSP-safe direct AST interpreter (zero `new Function` / `eval`) ---
+export function evalGraphCpu(graph, ctx) {
+  const c = ctx || {};
+  const rt = FIELD_JS_RUNTIME;
+  const um = c.uniforms || null;
+  const inputs = {
+    pos: c.pos || c.position || [0, 0, 0],
+    normal: c.normal || [0, 1, 0],
+    uv: c.uv || [0, 0],
+    time: c.time !== undefined ? c.time : 0,
+    curvature: c.curvature !== undefined ? c.curvature : 0,
+    cavity: c.cavity !== undefined ? c.cavity : 1,
+    thickness: c.thickness !== undefined ? c.thickness : 1,
+    viewDir: c.viewDir || [0, 0, 1],
+    cameraPos: c.cameraPos || [0, 0, 0],
+  };
+
+  const vals = new Map();
+  for (const node of graph.topoNodes) {
+    const isScalar = node.type === 'f32' || node.type === 'bool';
+    const w = TYPE_WIDTH[node.type];
+    const args = node.args;
+    let v;
+    switch (node.op) {
+      case 'const':
+        v = Array.isArray(node.value) ? [...node.value] : node.value;
+        break;
+      case 'input':
+        v = inputs[node.value];
+        break;
+      case 'uniform': {
+        const name = node.value.name;
+        if (um && um[name] !== undefined) v = um[name];
+        else if (!BUILTIN_INPUT_KEYS.has(name) && c[name] !== undefined) v = c[name];
+        else v = Array.isArray(node.value.defaultValue) ? [...node.value.defaultValue] : node.value.defaultValue;
+        break;
+      }
+      case 'construct': {
+        v = [];
+        for (let i = 0; i < args.length; i++) {
+          const av = vals.get(args[i].key);
+          if (args[i].type === 'f32') v.push(av);
+          else v.push(...av);
+        }
+        break;
+      }
+      case 'splat': {
+        const s = vals.get(args[0].key);
+        v = w === 2 ? [s, s] : (w === 3 ? [s, s, s] : [s, s, s, s]);
+        break;
+      }
+      case 'swizzle': {
+        const src = vals.get(args[0].key);
+        const mask = node.value;
+        if (mask.length === 1) v = src[SWIZ_IDX[mask[0]]];
+        else {
+          v = new Array(mask.length);
+          for (let i = 0; i < mask.length; i++) v[i] = src[SWIZ_IDX[mask[i]]];
+        }
+        break;
+      }
+      case 'add': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? a0 + a1 : rt.vadd(a0, a1); break; }
+      case 'sub': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? a0 - a1 : rt.vsub(a0, a1); break; }
+      case 'mul': {
+        const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key);
+        if (isScalar) v = a0 * a1;
+        else if (args[0].type === 'f32') v = rt.vmuls(a1, a0);
+        else if (args[1].type === 'f32') v = rt.vmuls(a0, a1);
+        else v = rt.vmul(a0, a1);
+        break;
+      }
+      case 'div': {
+        const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key);
+        if (isScalar) v = a0 / a1;
+        else if (args[1].type === 'f32') v = rt.vdivs(a0, a1);
+        else v = rt.vdiv(a0, a1);
+        break;
+      }
+      case 'neg': { const a0 = vals.get(args[0].key); v = isScalar ? -a0 : rt.vneg(a0); break; }
+      case 'mod': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? rt.mod(a0, a1) : rt.vmod(a0, a1); break; }
+      case 'pow': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.pow(a0, a1) : rt.vpow(a0, a1); break; }
+      case 'sqrt': { const a0 = vals.get(args[0].key); v = isScalar ? Math.sqrt(a0) : rt.vsqrt(a0); break; }
+      case 'abs': { const a0 = vals.get(args[0].key); v = isScalar ? Math.abs(a0) : rt.vabs(a0); break; }
+      case 'min': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.min(a0, a1) : rt.vmin(a0, a1); break; }
+      case 'max': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.max(a0, a1) : rt.vmax(a0, a1); break; }
+      case 'clamp': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key), a2 = vals.get(args[2].key); v = isScalar ? rt.clamp(a0, a1, a2) : rt.vclamp(a0, a1, a2); break; }
+      case 'saturate': { const a0 = vals.get(args[0].key); v = isScalar ? rt.sat(a0) : rt.vsat(a0); break; }
+      case 'mix': {
+        const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key), a2 = vals.get(args[2].key);
+        if (isScalar) v = rt.mix(a0, a1, a2);
+        else if (args[2].type === 'f32') v = rt.vmixs(a0, a1, a2);
+        else v = rt.vmix(a0, a1, a2);
+        break;
+      }
+      case 'smoothstep': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key), a2 = vals.get(args[2].key); v = isScalar ? rt.smoothstep(a0, a1, a2) : rt.vsmoothstep(a0, a1, a2); break; }
+      case 'step': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? rt.step(a0, a1) : rt.vstep(a0, a1); break; }
+      case 'fract': { const a0 = vals.get(args[0].key); v = isScalar ? rt.fract(a0) : rt.vfract(a0); break; }
+      case 'floor': { const a0 = vals.get(args[0].key); v = isScalar ? Math.floor(a0) : rt.vfloor(a0); break; }
+      case 'ceil': { const a0 = vals.get(args[0].key); v = isScalar ? Math.ceil(a0) : rt.vceil(a0); break; }
+      case 'round': { const a0 = vals.get(args[0].key); v = isScalar ? rt.round(a0) : rt.vround(a0); break; }
+      case 'sign': { const a0 = vals.get(args[0].key); v = isScalar ? Math.sign(a0) : rt.vsign(a0); break; }
+      case 'sin': { const a0 = vals.get(args[0].key); v = isScalar ? Math.sin(a0) : rt.vsin(a0); break; }
+      case 'cos': { const a0 = vals.get(args[0].key); v = isScalar ? Math.cos(a0) : rt.vcos(a0); break; }
+      case 'tan': { const a0 = vals.get(args[0].key); v = isScalar ? Math.tan(a0) : rt.vtan(a0); break; }
+      case 'asin': { const a0 = vals.get(args[0].key); v = isScalar ? Math.asin(a0) : rt.vasin(a0); break; }
+      case 'acos': { const a0 = vals.get(args[0].key); v = isScalar ? Math.acos(a0) : rt.vacos(a0); break; }
+      case 'atan': { const a0 = vals.get(args[0].key); v = isScalar ? Math.atan(a0) : rt.vatan(a0); break; }
+      case 'atan2': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.atan2(a0, a1) : rt.vatan2(a0, a1); break; }
+      case 'exp': { const a0 = vals.get(args[0].key); v = isScalar ? Math.exp(a0) : rt.vexp(a0); break; }
+      case 'log': { const a0 = vals.get(args[0].key); v = isScalar ? Math.log(a0) : rt.vlog(a0); break; }
+      case 'dot': v = rt.dot(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'cross': v = rt.cross(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'normalize': v = rt.normalize(vals.get(args[0].key)); break;
+      case 'length': v = rt.length(vals.get(args[0].key)); break;
+      case 'distance': v = rt.distance(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'reflect': v = rt.reflect(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'lt': v = vals.get(args[0].key) < vals.get(args[1].key); break;
+      case 'le': v = vals.get(args[0].key) <= vals.get(args[1].key); break;
+      case 'gt': v = vals.get(args[0].key) > vals.get(args[1].key); break;
+      case 'ge': v = vals.get(args[0].key) >= vals.get(args[1].key); break;
+      case 'eq': v = vals.get(args[0].key) === vals.get(args[1].key); break;
+      case 'ne': v = vals.get(args[0].key) !== vals.get(args[1].key); break;
+      case 'select': {
+        const cond = args[0].type === 'bool' ? vals.get(args[0].key) : (vals.get(args[0].key) > 0.0);
+        v = cond ? vals.get(args[1].key) : vals.get(args[2].key);
+        break;
+      }
+      case 'noise3D': v = rt.noise3d(vals.get(args[0].key)); break;
+      case 'fbm': v = rt.fbm(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
+      case 'ridged': v = rt.ridged(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
+      case 'voronoi': v = rt.voronoi(vals.get(args[0].key)); break;
+      case 'checker': v = rt.checker(vals.get(args[0].key)); break;
+      case 'sdfSphere': v = rt.sdfSphere(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'sdfBox': v = rt.sdfBox(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'sdfCylinder': v = rt.sdfCylinder(vals.get(args[0].key), vals.get(args[1].key), vals.get(args[2].key)); break;
+      case 'sdfTorus': v = rt.sdfTorus(vals.get(args[0].key), vals.get(args[1].key)); break;
+      case 'sdfCapsule': v = rt.sdfCapsule(vals.get(args[0].key), vals.get(args[1].key), vals.get(args[2].key), vals.get(args[3].key)); break;
+      case 'smoothUnion': v = rt.smoothUnion(vals.get(args[0].key), vals.get(args[1].key), vals.get(args[2].key)); break;
+      case 'smoothSubtract': v = rt.smoothSubtract(vals.get(args[0].key), vals.get(args[1].key), vals.get(args[2].key)); break;
+      case 'smoothIntersect': v = rt.smoothIntersect(vals.get(args[0].key), vals.get(args[1].key), vals.get(args[2].key)); break;
+      case 'repeat': v = rt.repeat(vals.get(args[0].key), vals.get(args[1].key)); break;
+      default:
+        throw new Error(`Unsupported CPU AST op: '${node.op}'`);
+    }
+    vals.set(node.key, v);
+  }
+
+  if (graph.isMaterial) {
+    const out = {};
+    for (const r of graph.rootEntries) out[r.name] = vals.get(r.expr.key);
+    return out;
+  }
+  return vals.get(graph.rootEntries[0].expr.key);
 }
 
 // --- Specialized SDF Compiler: CPU eval / gradient / normal / curvature / AO + WGSL + GLSL ---

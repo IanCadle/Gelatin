@@ -357,6 +357,60 @@ function quatFromAxisAngle(axis, angle) {
   return [axis[0] * inv, axis[1] * inv, axis[2] * inv, Math.cos(half)];
 }
 
+function quatConjugate(q) {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+// Extract unit rotation quaternion from upper-left 3x3 of a column-major 4x4 matrix (strips uniform/non-uniform scale)
+function mat4ToQuatOffset(m, off) {
+  let sx = Math.hypot(m[off + 0], m[off + 1], m[off + 2]);
+  const sy = Math.hypot(m[off + 4], m[off + 5], m[off + 6]);
+  const sz = Math.hypot(m[off + 8], m[off + 9], m[off + 10]);
+
+  const det =
+    m[off + 0] * (m[off + 5] * m[off + 10] - m[off + 6] * m[off + 9]) -
+    m[off + 4] * (m[off + 1] * m[off + 10] - m[off + 2] * m[off + 9]) +
+    m[off + 8] * (m[off + 1] * m[off + 6] - m[off + 2] * m[off + 5]);
+  if (det < 0) sx = -sx;
+
+  const invSx = Math.abs(sx) > EPS ? 1 / sx : 0;
+  const invSy = Math.abs(sy) > EPS ? 1 / sy : 0;
+  const invSz = Math.abs(sz) > EPS ? 1 / sz : 0;
+
+  const r00 = m[off + 0] * invSx, r10 = m[off + 1] * invSx, r20 = m[off + 2] * invSx;
+  const r01 = m[off + 4] * invSy, r11 = m[off + 5] * invSy, r21 = m[off + 6] * invSy;
+  const r02 = m[off + 8] * invSz, r12 = m[off + 9] * invSz, r22 = m[off + 10] * invSz;
+
+  const trace = r00 + r11 + r22;
+  let qx, qy, qz, qw;
+  if (trace > 0) {
+    const s = 0.5 / Math.sqrt(trace + 1.0);
+    qw = 0.25 / s;
+    qx = (r21 - r12) * s;
+    qy = (r02 - r20) * s;
+    qz = (r10 - r01) * s;
+  } else if (r00 > r11 && r00 > r22) {
+    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r00 - r11 - r22));
+    qw = (r21 - r12) / s;
+    qx = 0.25 * s;
+    qy = (r01 + r10) / s;
+    qz = (r02 + r20) / s;
+  } else if (r11 > r22) {
+    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r11 - r00 - r22));
+    qw = (r02 - r20) / s;
+    qx = (r01 + r10) / s;
+    qy = 0.25 * s;
+    qz = (r12 + r21) / s;
+  } else {
+    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r22 - r00 - r11));
+    qw = (r10 - r01) / s;
+    qx = (r02 + r20) / s;
+    qy = (r12 + r21) / s;
+    qz = 0.25 * s;
+  }
+  return quatNormalize([qx, qy, qz, qw]);
+}
+
 // ============================================================================
 // 1. Skeleton (Hierarchical Joint Pose, Auto-IBM, Zero-GC Skinning Matrices)
 // ============================================================================
@@ -372,19 +426,42 @@ function quatFromAxisAngle(axis, angle) {
  *   rot?: number[] | Float32Array,
  *   rotation?: number[] | Float32Array,
  *   scale?: number[] | Float32Array,
- *   inverseBindMatrix?: Float32Array | number[]
+ *   inverseBindMatrix?: Float32Array | number[],
+ *   nodeIndex?: number,
+ *   parentWorldMatrix?: Float32Array | number[]
  * }>} joints
+ * @param {{ rootMatrix?: Float32Array | number[] | null, invMeshMatrix?: Float32Array | number[] | null } | null} [opts=null]
  */
-export function createSkeleton(joints = []) {
+export function createSkeleton(joints = [], opts = null) {
+  if (!Array.isArray(joints)) {
+    throw new TypeError('createSkeleton(joints): expected an array of JointDescriptor objects');
+  }
   const jointCount = joints.length;
+  for (let i = 0; i < jointCount; i++) {
+    const entry = joints[i];
+    if (typeof entry === 'number') {
+      throw new TypeError(
+        `createSkeleton(joints): joints[${i}] is a number (${entry}), expected a JointDescriptor object { name, parent, pos, rot, scale, inverseBindMatrix }`,
+      );
+    }
+    if (entry != null && typeof entry !== 'object') {
+      throw new TypeError(`createSkeleton(joints): joints[${i}] must be a JointDescriptor object`);
+    }
+  }
+
   const names = new Array(jointCount);
   const nameToIndex = new Map();
+  const nodeIndexToJoint = new Map();
   const parents = new Int32Array(jointCount);
 
   for (let i = 0; i < jointCount; i++) {
-    const name = joints[i]?.name ?? `joint_${i}`;
+    const j = joints[i];
+    const name = j?.name ?? `joint_${i}`;
     names[i] = name;
     if (!nameToIndex.has(name)) nameToIndex.set(name, i);
+    if (typeof j?.nodeIndex === 'number' && !nodeIndexToJoint.has(j.nodeIndex)) {
+      nodeIndexToJoint.set(j.nodeIndex, i);
+    }
   }
 
   for (let i = 0; i < jointCount; i++) {
@@ -428,6 +505,7 @@ export function createSkeleton(joints = []) {
   const jointMatrices = new Float32Array(jointCount * 16);
 
   const hasCustomIBM = new Uint8Array(jointCount);
+  let rootParentMatrices = null;
 
   for (let i = 0; i < jointCount; i++) {
     const j = joints[i] || {};
@@ -452,13 +530,37 @@ export function createSkeleton(joints = []) {
       const ibm = j.inverseBindMatrix;
       for (let k = 0; k < 16; k++) inverseBindMatrices[mOff + k] = ibm[k];
     }
+
+    if (parents[i] < 0 && j.parentWorldMatrix && j.parentWorldMatrix.length >= 16) {
+      if (!rootParentMatrices) rootParentMatrices = new Array(jointCount).fill(null);
+      const pm = new Float32Array(16);
+      for (let k = 0; k < 16; k++) pm[k] = j.parentWorldMatrix[k];
+      rootParentMatrices[i] = pm;
+    }
   }
 
   localPos.set(bindPos);
   localRot.set(bindRot);
   localScale.set(bindScale);
 
-  // Compute bind world matrices to derive missing inverseBindMatrices
+  // Persistent root & inverse-mesh matrices (zero-GC storage; auto-populated from glTF skin joints or update())
+  const storedRootMatrixBuf = new Float32Array(16);
+  const storedInvMeshMatrixBuf = new Float32Array(16);
+  let hasRootMatrix = false;
+  let hasInvMeshMatrix = false;
+
+  const initRoot = opts?.rootMatrix ?? joints._rootMatrix ?? null;
+  if (initRoot && initRoot.length >= 16) {
+    for (let k = 0; k < 16; k++) storedRootMatrixBuf[k] = initRoot[k];
+    hasRootMatrix = true;
+  }
+  const initInvMesh = opts?.invMeshMatrix ?? joints._invMeshMatrix ?? null;
+  if (initInvMesh && initInvMesh.length >= 16) {
+    for (let k = 0; k < 16; k++) storedInvMeshMatrixBuf[k] = initInvMesh[k];
+    hasInvMeshMatrix = true;
+  }
+
+  // Compute local bind world matrices to derive missing inverseBindMatrices
   for (let k = 0; k < jointCount; k++) {
     const i = order[k];
     const mOff = i * 16;
@@ -476,10 +578,29 @@ export function createSkeleton(joints = []) {
     if (!hasCustomIBM[i]) {
       invertMat4Offset(worldMatrices, mOff, inverseBindMatrices, mOff);
     }
-    mulMat4Offset(worldMatrices, mOff, inverseBindMatrices, mOff, jointMatrices, mOff);
   }
 
   let dirty = false;
+
+  function setRootMatrix(m) {
+    if (m && m.length >= 16) {
+      for (let k = 0; k < 16; k++) storedRootMatrixBuf[k] = m[k];
+      hasRootMatrix = true;
+    } else {
+      hasRootMatrix = false;
+    }
+    dirty = true;
+  }
+
+  function setInvMeshMatrix(m) {
+    if (m && m.length >= 16) {
+      for (let k = 0; k < 16; k++) storedInvMeshMatrixBuf[k] = m[k];
+      hasInvMeshMatrix = true;
+    } else {
+      hasInvMeshMatrix = false;
+    }
+    dirty = true;
+  }
 
   function resolveJoint(idxOrName) {
     if (typeof idxOrName === 'number') {
@@ -491,6 +612,12 @@ export function createSkeleton(joints = []) {
       return idx === undefined ? -1 : idx;
     }
     return -1;
+  }
+
+  function resolveNodeIndex(nodeIdx) {
+    if (typeof nodeIdx !== 'number') return -1;
+    const idx = nodeIndexToJoint.get(nodeIdx);
+    return idx === undefined ? -1 : idx;
   }
 
   function setJointPose(idxOrName, pose) {
@@ -526,8 +653,27 @@ export function createSkeleton(joints = []) {
     dirty = true;
   }
 
-  // Zero-allocation hot update computing worldMatrices and GPU-ready jointMatrices
-  function update(rootMatrix = null, invMeshMatrix = null) {
+  // Zero-allocation hot update computing worldMatrices and GPU-ready jointMatrices.
+  // Passing explicit rootMatrix/invMeshMatrix updates the stored matrices so subsequent
+  // mixer.update() and getJointWorldPosition() calls preserve them automatically.
+  function update(rootMatrix = undefined, invMeshMatrix = undefined) {
+    if (rootMatrix !== undefined) {
+      if (rootMatrix && rootMatrix.length >= 16) {
+        for (let k = 0; k < 16; k++) storedRootMatrixBuf[k] = rootMatrix[k];
+        hasRootMatrix = true;
+      } else {
+        hasRootMatrix = false;
+      }
+    }
+    if (invMeshMatrix !== undefined) {
+      if (invMeshMatrix && invMeshMatrix.length >= 16) {
+        for (let k = 0; k < 16; k++) storedInvMeshMatrixBuf[k] = invMeshMatrix[k];
+        hasInvMeshMatrix = true;
+      } else {
+        hasInvMeshMatrix = false;
+      }
+    }
+
     for (let k = 0; k < jointCount; k++) {
       const i = order[k];
       const mOff = i * 16;
@@ -535,19 +681,24 @@ export function createSkeleton(joints = []) {
       const p = parents[i];
       if (p >= 0) {
         mulMat4Offset(worldMatrices, p * 16, localMatrices, mOff, worldMatrices, mOff);
-      } else if (rootMatrix) {
-        mulMat4Offset(rootMatrix, 0, localMatrices, mOff, worldMatrices, mOff);
+      } else if (hasRootMatrix) {
+        mulMat4Offset(storedRootMatrixBuf, 0, localMatrices, mOff, worldMatrices, mOff);
+      } else if (rootParentMatrices && rootParentMatrices[i]) {
+        mulMat4Offset(rootParentMatrices[i], 0, localMatrices, mOff, worldMatrices, mOff);
       } else {
         copyMat4Offset(localMatrices, mOff, worldMatrices, mOff);
       }
       mulMat4Offset(worldMatrices, mOff, inverseBindMatrices, mOff, jointMatrices, mOff);
-      if (invMeshMatrix) {
-        mulMat4Offset(invMeshMatrix, 0, jointMatrices, mOff, jointMatrices, mOff);
+      if (hasInvMeshMatrix) {
+        mulMat4Offset(storedInvMeshMatrixBuf, 0, jointMatrices, mOff, jointMatrices, mOff);
       }
     }
     dirty = false;
     return jointMatrices;
   }
+
+  // Compute initial posed worldMatrices & jointMatrices honoring any stored root/invMesh matrices
+  update();
 
   function getJointWorldPosition(idxOrName, out = null) {
     const idx = resolveJoint(idxOrName);
@@ -599,7 +750,12 @@ export function createSkeleton(joints = []) {
     worldMatrices,
     inverseBindMatrices,
     jointMatrices,
+    get rootMatrix() { return hasRootMatrix ? storedRootMatrixBuf : null; },
+    get invMeshMatrix() { return hasInvMeshMatrix ? storedInvMeshMatrixBuf : null; },
+    setRootMatrix,
+    setInvMeshMatrix,
     resolveJoint,
+    resolveNodeIndex,
     getJointIndex: resolveJoint,
     setJointPose,
     resetToBindPose,
@@ -762,6 +918,7 @@ export function createAnimationClip(name, tracks = []) {
     const times = raw.times instanceof Float32Array ? raw.times : new Float32Array(raw.times ?? []);
     const values = raw.values instanceof Float32Array ? raw.values : new Float32Array(raw.values ?? []);
     const n = times.length;
+    const mult = interpCode === INTERP_CUBICSPLINE ? 3 : 1;
 
     let stride;
     if (pathCode === PATH_TRANSLATION || pathCode === PATH_SCALE) {
@@ -769,17 +926,35 @@ export function createAnimationClip(name, tracks = []) {
     } else if (pathCode === PATH_ROTATION) {
       stride = 4;
     } else {
-      const mult = interpCode === INTERP_CUBICSPLINE ? 3 : 1;
-      stride = raw.stride ?? (n > 0 ? Math.max(1, Math.round(values.length / (n * mult))) : 0);
+      if (raw.stride !== undefined) {
+        stride = raw.stride;
+      } else if (n > 0) {
+        const denom = n * mult;
+        if (values.length < denom || values.length % denom !== 0) {
+          throw new Error(
+            `Animation clip "${name}" track[${i}] (weights) has ${values.length} values for ${n} keyframes (${canonicalInterpName(interpCode)}; must be a positive multiple of ${denom})`,
+          );
+        }
+        stride = values.length / denom;
+      } else {
+        stride = 0;
+      }
     }
 
     if (n > 0) {
+      const expected = n * stride * mult;
+      if (values.length < expected) {
+        throw new Error(
+          `Animation clip "${name}" track[${i}] (${canonicalPathName(pathCode)}, ${canonicalInterpName(interpCode)}) has ${values.length} values for ${n} keyframes (expected at least ${expected})`,
+        );
+      }
       const endTime = times[n - 1];
       if (endTime > duration) duration = endTime;
     }
 
-    normalizedTracks[i] = {
-      target: raw.target,
+    const target = raw.target ?? raw.targetNodeName ?? raw.targetNode;
+    const normTrack = {
+      target,
       path: canonicalPathName(pathCode),
       interpolation: canonicalInterpName(interpCode),
       times,
@@ -788,6 +963,9 @@ export function createAnimationClip(name, tracks = []) {
       _pathCode: pathCode,
       _interpCode: interpCode,
     };
+    if (raw.targetNode !== undefined) normTrack.targetNode = raw.targetNode;
+    if (raw.targetNodeName !== undefined) normTrack.targetNodeName = raw.targetNodeName;
+    normalizedTracks[i] = normTrack;
   }
 
   return {
@@ -819,9 +997,10 @@ export function createAnimationClip(name, tracks = []) {
 // ============================================================================
 
 function normalizeLoopMode(loop) {
+  if (loop === undefined || loop === true || loop === 'repeat') return 'repeat';
   if (loop === false || loop === 'once' || loop === 'clamp') return 'once';
   if (loop === 'pingpong') return 'pingpong';
-  return 'repeat';
+  throw new Error(`Unsupported animation loop mode: "${loop}" (expected 'repeat', 'once', 'pingpong', or boolean)`);
 }
 
 function isSkeletonLike(x) {
@@ -845,6 +1024,7 @@ export function createAnimationMixer(skeletonOrTargets = null) {
   let morphWeights = null;
   const objectEntries = [];
   const objectNameToIndex = new Map();
+  const nodeIndexToObject = new Map();
 
   function registerObjectTarget(obj, explicitName = null) {
     if (!obj || typeof obj !== 'object') return;
@@ -873,6 +1053,8 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       rotArr = tr.quat = eulerToQuat(e[0] ?? 0, e[1] ?? 0, e[2] ?? 0);
     }
 
+    const mwArr = obj.morphWeights instanceof Float32Array ? obj.morphWeights : null;
+    const mwLen = mwArr ? mwArr.length : 0;
     const entry = {
       index: idx,
       name,
@@ -883,10 +1065,18 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       rotIsQuat,
       scaleArr,
       matrix: obj.matrix instanceof Float32Array && obj.matrix.length >= 16 ? obj.matrix : null,
-      morphWeights: obj.morphWeights instanceof Float32Array ? obj.morphWeights : null,
+      morphWeights: mwArr,
+      defaultMorphWeights: mwArr ? new Float32Array(mwArr) : null,
+      accumMorph: mwLen > 0 ? new Float32Array(mwLen) : null,
+      accumMorphW: mwLen > 0 ? new Float32Array(mwLen) : null,
+      hasMorphBinding: false,
     };
     objectEntries.push(entry);
     if (!objectNameToIndex.has(name)) objectNameToIndex.set(name, idx);
+    const nodeIdx = obj.nodeIndex ?? obj.index;
+    if (typeof nodeIdx === 'number' && !nodeIndexToObject.has(nodeIdx)) {
+      nodeIndexToObject.set(nodeIdx, idx);
+    }
   }
 
   if (isSkeletonLike(skeletonOrTargets)) {
@@ -973,22 +1163,45 @@ export function createAnimationMixer(skeletonOrTargets = null) {
 
   // Morph accumulators (sized at init or grown only during addClip, never in update)
   let morphCount = morphWeights ? morphWeights.length : 0;
+  let defaultMorphWeights = morphWeights ? new Float32Array(morphWeights) : new Float32Array(0);
   let accumMorph = new Float32Array(morphCount);
   let accumMorphW = new Float32Array(morphCount);
   let sampleScratch = new Float32Array(Math.max(16, morphCount));
 
+  function ensureSampleScratch(count) {
+    if (sampleScratch.length < count) {
+      sampleScratch = new Float32Array(count);
+    }
+  }
+
   function ensureMorphCapacity(count) {
+    ensureSampleScratch(count);
     if (count <= morphCount) return;
     const prev = morphWeights;
+    const prevDef = defaultMorphWeights;
     morphCount = count;
     morphWeights = new Float32Array(morphCount);
     if (prev) morphWeights.set(prev);
+    defaultMorphWeights = new Float32Array(morphCount);
+    if (prevDef) defaultMorphWeights.set(prevDef);
     accumMorph = new Float32Array(morphCount);
     accumMorphW = new Float32Array(morphCount);
-    if (sampleScratch.length < morphCount) {
-      sampleScratch = new Float32Array(morphCount);
-    }
     updateResult.morphWeights = morphWeights;
+  }
+
+  function ensureObjectMorphCapacity(entry, count) {
+    ensureSampleScratch(count);
+    entry.hasMorphBinding = true;
+    const curLen = entry.accumMorph ? entry.accumMorph.length : 0;
+    if (count <= curLen) return;
+    const prevAcc = entry.accumMorph;
+    const prevDef = entry.defaultMorphWeights;
+    entry.accumMorph = new Float32Array(count);
+    entry.accumMorphW = new Float32Array(count);
+    entry.defaultMorphWeights = new Float32Array(count);
+    if (prevDef) entry.defaultMorphWeights.set(prevDef);
+    else if (entry.morphWeights) entry.defaultMorphWeights.set(entry.morphWeights.subarray(0, Math.min(entry.morphWeights.length, count)));
+    if (prevAcc) entry.accumMorph.set(prevAcc);
   }
 
   const actionsByName = new Map();
@@ -1003,30 +1216,81 @@ export function createAnimationMixer(skeletonOrTargets = null) {
     activeClips,
   };
 
-  function compileBindings(clip) {
+  function normalizeClipIfNeeded(clip) {
+    if (!clip || typeof clip !== 'object') {
+      throw new Error('addClip requires a valid clip object');
+    }
+    const tracks = clip.tracks;
+    if (!Array.isArray(tracks)) {
+      throw new Error('addClip requires a clip with a tracks array');
+    }
+    let needsNorm = false;
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i];
+      if (!tr || typeof tr._pathCode !== 'number' || typeof tr._interpCode !== 'number' || typeof tr.stride !== 'number' || tr.target === undefined) {
+        needsNorm = true;
+        break;
+      }
+    }
+    if (!needsNorm) return clip;
+    return createAnimationClip(clip.name ?? 'clip', tracks);
+  }
+
+  function resolveObjectTargetForTrack(tr) {
+    if (tr.targetNode !== undefined && nodeIndexToObject.has(tr.targetNode)) {
+      return nodeIndexToObject.get(tr.targetNode);
+    }
+    if (typeof tr.target === 'number') {
+      const idx = tr.target | 0;
+      if (idx >= 0 && idx < oCount) return idx;
+    } else if (typeof tr.target === 'string' && objectNameToIndex.has(tr.target)) {
+      return objectNameToIndex.get(tr.target);
+    }
+    if (typeof tr.targetNodeName === 'string' && objectNameToIndex.has(tr.targetNodeName)) {
+      return objectNameToIndex.get(tr.targetNodeName);
+    }
+    return -1;
+  }
+
+  function compileBindings(clip, actionName) {
     const bindings = [];
     const tracks = clip.tracks;
+    let firstUnmatched = null;
     for (let i = 0; i < tracks.length; i++) {
       const tr = tracks[i];
       if (tr._pathCode === PATH_WEIGHTS) {
-        ensureMorphCapacity(tr.stride);
-        let objIdx = -1;
-        if (typeof tr.target === 'number' && tr.target >= 0 && tr.target < oCount) {
-          objIdx = tr.target | 0;
-        } else if (typeof tr.target === 'string' && objectNameToIndex.has(tr.target)) {
-          objIdx = objectNameToIndex.get(tr.target);
+        const objIdx = resolveObjectTargetForTrack(tr);
+        if (objIdx >= 0 && objectEntries[objIdx].morphWeights) {
+          ensureObjectMorphCapacity(objectEntries[objIdx], tr.stride);
+          bindings.push({
+            track: tr,
+            targetKind: TARGET_MORPH,
+            targetIndex: objIdx,
+            pathCode: PATH_WEIGHTS,
+          });
+        } else {
+          ensureMorphCapacity(tr.stride);
+          bindings.push({
+            track: tr,
+            targetKind: TARGET_MORPH,
+            targetIndex: -1,
+            pathCode: PATH_WEIGHTS,
+          });
         }
-        bindings.push({
-          track: tr,
-          targetKind: TARGET_MORPH,
-          targetIndex: objIdx,
-          pathCode: PATH_WEIGHTS,
-        });
         continue;
       }
 
-      // Resolve against skeleton first, then object targets
-      let resolvedJoint = skeleton ? skeleton.resolveJoint(tr.target) : -1;
+      // Resolve against skeleton first (by glTF nodeIndex if available, else joint name/index), then object targets
+      let resolvedJoint = -1;
+      if (skeleton) {
+        if (tr.targetNode !== undefined && typeof skeleton.resolveNodeIndex === 'function') {
+          resolvedJoint = skeleton.resolveNodeIndex(tr.targetNode);
+        }
+        if (resolvedJoint < 0) resolvedJoint = skeleton.resolveJoint(tr.target);
+        if (resolvedJoint < 0 && typeof tr.targetNodeName === 'string') {
+          resolvedJoint = skeleton.resolveJoint(tr.targetNodeName);
+        }
+      }
       if (resolvedJoint >= 0) {
         bindings.push({
           track: tr,
@@ -1037,13 +1301,7 @@ export function createAnimationMixer(skeletonOrTargets = null) {
         continue;
       }
 
-      let resolvedObj = -1;
-      if (typeof tr.target === 'number') {
-        const idx = tr.target | 0;
-        if (idx >= 0 && idx < oCount) resolvedObj = idx;
-      } else if (typeof tr.target === 'string' && objectNameToIndex.has(tr.target)) {
-        resolvedObj = objectNameToIndex.get(tr.target);
-      }
+      const resolvedObj = resolveObjectTargetForTrack(tr);
       if (resolvedObj >= 0) {
         bindings.push({
           track: tr,
@@ -1051,27 +1309,44 @@ export function createAnimationMixer(skeletonOrTargets = null) {
           targetIndex: resolvedObj,
           pathCode: tr._pathCode,
         });
+        continue;
       }
+
+      if (firstUnmatched === null) firstUnmatched = tr.target ?? tr.targetNodeName ?? tr.targetNode;
+    }
+
+    if (tracks.length > 0 && bindings.length === 0) {
+      console.warn(
+        `[Gelatin4/anim] Clip "${actionName}" bound 0/${tracks.length} tracks (e.g. unmatched target ${JSON.stringify(firstUnmatched)}). Check joint/node names or skeleton descriptors.`,
+      );
     }
     return bindings;
   }
 
-  function addClip(clip) {
-    if (!clip || !clip.name) throw new Error('addClip requires a valid clip created by createAnimationClip()');
-    const bindings = compileBindings(clip);
-    const existing = actionsByName.get(clip.name);
+  function addClip(clip, alias = null) {
+    const normClip = normalizeClipIfNeeded(clip);
+    const actionName = (typeof alias === 'string' && alias.length > 0) ? alias : normClip.name;
+    if (!actionName) throw new Error('addClip requires a clip with a name or an explicit alias');
+
+    const bindings = compileBindings(normClip, actionName);
+    const existing = actionsByName.get(actionName);
     if (existing) {
-      existing.clip = clip;
+      console.warn(
+        `[Gelatin4/anim] Animation clip "${actionName}" already exists on this mixer and is being overwritten. Pass a unique alias to addClip(clip, alias) to keep both.`,
+      );
+      existing.clip = normClip;
       existing.bindings = bindings;
       return existing;
     }
     const action = {
-      name: clip.name,
-      clip,
+      name: actionName,
+      clip: normClip,
       bindings,
       active: false,
       paused: false,
       time: 0,
+      _phase: 0,
+      _lastFoldedTime: 0,
       weight: 0,
       speed: 1,
       loop: 'repeat',
@@ -1083,7 +1358,7 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       fadeDuration: 0,
       stopOnFadeEnd: false,
     };
-    actionsByName.set(clip.name, action);
+    actionsByName.set(actionName, action);
     actionList.push(action);
     return action;
   }
@@ -1108,6 +1383,8 @@ export function createAnimationMixer(skeletonOrTargets = null) {
     action.weight = Math.max(0, opts.weight ?? 1);
     action.speed = opts.speed ?? 1;
     action.time = opts.time ?? 0;
+    action._phase = action.time;
+    action._lastFoldedTime = action.time;
     action.direction = 1;
     action.fading = false;
     action.stopOnFadeEnd = false;
@@ -1134,9 +1411,14 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       target.paused = false;
       if (opts.loop !== undefined) target.loop = normalizeLoopMode(opts.loop);
       if (opts.speed !== undefined) target.speed = opts.speed;
-      if (opts.time !== undefined) target.time = opts.time;
-      else if (!wasActive) {
+      if (opts.time !== undefined) {
+        target.time = opts.time;
+        target._phase = target.time;
+        target._lastFoldedTime = target.time;
+      } else if (!wasActive) {
         target.time = 0;
+        target._phase = 0;
+        target._lastFoldedTime = 0;
         target.direction = 1;
       }
       target.weight = targetWeight;
@@ -1161,10 +1443,14 @@ export function createAnimationMixer(skeletonOrTargets = null) {
     // Fade in target clip
     if (!target.active) {
       target.time = opts.time ?? 0;
+      target._phase = target.time;
+      target._lastFoldedTime = target.time;
       target.direction = 1;
       target.weight = 0;
     } else if (opts.time !== undefined) {
       target.time = opts.time;
+      target._phase = target.time;
+      target._lastFoldedTime = target.time;
     }
     target.active = true;
     target.paused = false;
@@ -1186,6 +1472,8 @@ export function createAnimationMixer(skeletonOrTargets = null) {
         a.active = false;
         a.weight = 0;
         a.time = 0;
+        a._phase = 0;
+        a._lastFoldedTime = 0;
         a.fading = false;
         a.stopOnFadeEnd = false;
       }
@@ -1196,6 +1484,8 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       action.active = false;
       action.weight = 0;
       action.time = 0;
+      action._phase = 0;
+      action._lastFoldedTime = 0;
       action.fading = false;
       action.stopOnFadeEnd = false;
     }
@@ -1216,24 +1506,27 @@ export function createAnimationMixer(skeletonOrTargets = null) {
     const dur = action.clip.duration;
     if (dur <= 0) {
       action.time = 0;
+      action._phase = 0;
+      action._lastFoldedTime = 0;
       return;
     }
     const mode = action.loop;
     if (mode === 'pingpong') {
-      let t = action.time + scaledDt * action.speed * action.direction;
       const period = dur * 2;
-      if (t < 0 || t > dur) {
-        const wrapped = ((t % period) + period) % period;
-        if (wrapped <= dur) {
-          action.time = wrapped;
-          action.direction = 1;
-        } else {
-          action.time = period - wrapped;
-          action.direction = -1;
-        }
-      } else {
-        action.time = t;
+      if (action.time !== action._lastFoldedTime) {
+        action._phase = action.direction < 0 ? period - action.time : action.time;
       }
+      let phase = action._phase + scaledDt * action.speed;
+      phase = ((phase % period) + period) % period;
+      action._phase = phase;
+      if (phase <= dur) {
+        action.time = phase;
+        action.direction = 1;
+      } else {
+        action.time = period - phase;
+        action.direction = -1;
+      }
+      action._lastFoldedTime = action.time;
       return;
     }
 
@@ -1244,6 +1537,8 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       // 'once' — clamp cleanly at ends
       action.time = t < 0 ? 0 : t > dur ? dur : t;
     }
+    action._phase = action.time;
+    action._lastFoldedTime = action.time;
   }
 
   // Hot per-frame blend update — strictly ZERO heap allocations!
@@ -1266,6 +1561,13 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       objAccumRotW.fill(0);
       objAccumScale.fill(0);
       objAccumScaleW.fill(0);
+      for (let oi = 0; oi < oCount; oi++) {
+        const e = objectEntries[oi];
+        if (e.accumMorph) {
+          e.accumMorph.fill(0);
+          e.accumMorphW.fill(0);
+        }
+      }
     }
     if (morphCount > 0) {
       accumMorph.fill(0);
@@ -1372,9 +1674,21 @@ export function createAnimationMixer(skeletonOrTargets = null) {
           }
         } else if (b.targetKind === TARGET_MORPH) {
           const stride = tr.stride;
-          for (let m = 0; m < stride; m++) {
-            accumMorph[m]  += sampleScratch[m] * w;
-            accumMorphW[m] += w;
+          if (b.targetIndex >= 0) {
+            const e = objectEntries[b.targetIndex];
+            const ea = e.accumMorph;
+            const ew = e.accumMorphW;
+            const len = Math.min(stride, ea.length);
+            for (let m = 0; m < len; m++) {
+              ea[m] += sampleScratch[m] * w;
+              ew[m] += w;
+            }
+          } else {
+            const len = Math.min(stride, accumMorph.length);
+            for (let m = 0; m < len; m++) {
+              accumMorph[m]  += sampleScratch[m] * w;
+              accumMorphW[m] += w;
+            }
           }
         }
       }
@@ -1520,20 +1834,40 @@ export function createAnimationMixer(skeletonOrTargets = null) {
       }
     }
 
-    // 5. Finalize morph target weights
+    // 5. Finalize morph target weights (per-object independent accumulators + shared fallback preserving defaults)
+    let anySharedMorphWritten = false;
     if (morphCount > 0 && morphWeights) {
       for (let m = 0; m < morphCount; m++) {
         const mw = accumMorphW[m];
-        if (mw <= 0) morphWeights[m] = 0;
-        else if (mw > 1) morphWeights[m] = accumMorph[m] / mw;
-        else morphWeights[m] = accumMorph[m];
-      }
-      for (let oi = 0; oi < oCount; oi++) {
-        const mwTarget = objectEntries[oi].morphWeights;
-        if (mwTarget) {
-          const len = Math.min(mwTarget.length, morphCount);
-          for (let m = 0; m < len; m++) mwTarget[m] = morphWeights[m];
+        if (mw <= 0) {
+          morphWeights[m] = defaultMorphWeights[m];
+        } else if (mw < 1) {
+          morphWeights[m] = accumMorph[m] + defaultMorphWeights[m] * (1 - mw);
+          anySharedMorphWritten = true;
+        } else {
+          morphWeights[m] = accumMorph[m] / mw;
+          anySharedMorphWritten = true;
         }
+      }
+    }
+    for (let oi = 0; oi < oCount; oi++) {
+      const e = objectEntries[oi];
+      const mwTarget = e.morphWeights;
+      if (!mwTarget) continue;
+      if (e.hasMorphBinding && e.accumMorph) {
+        const ea = e.accumMorph;
+        const ew = e.accumMorphW;
+        const ed = e.defaultMorphWeights;
+        const len = Math.min(mwTarget.length, ea.length);
+        for (let m = 0; m < len; m++) {
+          const mw = ew[m];
+          if (mw <= 0) mwTarget[m] = ed ? ed[m] : 0;
+          else if (mw < 1) mwTarget[m] = ea[m] + (ed ? ed[m] : 0) * (1 - mw);
+          else mwTarget[m] = ea[m] / mw;
+        }
+      } else if (anySharedMorphWritten && morphWeights) {
+        const len = Math.min(mwTarget.length, morphCount);
+        for (let m = 0; m < len; m++) mwTarget[m] = morphWeights[m];
       }
     }
 
@@ -1763,6 +2097,73 @@ export function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = nul
   };
 }
 
+/**
+ * Solve 2-bone IK directly on a hierarchical `skeleton` and apply the converted
+ * local joint rotations to `rootJoint` and `midJoint`, properly honoring arbitrary
+ * parent/rest rotations and skeleton root transforms.
+ *
+ * @param {object} skeleton - Skeleton created by `createSkeleton()`
+ * @param {number | string} rootJoint
+ * @param {number | string} midJoint
+ * @param {number | string} endJoint
+ * @param {number[] | Float32Array} targetPos - Target world position
+ * @param {number[] | Float32Array | null} [polePos=null] - Optional pole world position
+ */
+export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPos, polePos = null) {
+  const a = skeleton.resolveJoint(rootJoint);
+  const b = skeleton.resolveJoint(midJoint);
+  const c = skeleton.resolveJoint(endJoint);
+  if (a < 0 || b < 0 || c < 0) {
+    throw new Error(`applyTwoBoneIK: unresolved joint(s) (${rootJoint}, ${midJoint}, ${endJoint})`);
+  }
+
+  skeleton.update();
+  const rootPos = skeleton.getJointWorldPosition(a);
+  const midPos = skeleton.getJointWorldPosition(b);
+  const endPos = skeleton.getJointWorldPosition(c);
+
+  const ik = solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos);
+
+  const worldParentQuat = (jointIdx) => {
+    const p = skeleton.parents[jointIdx];
+    if (p >= 0) return mat4ToQuatOffset(skeleton.worldMatrices, p * 16);
+    // Recover effective root-ancestor rotation (handles both skeleton.rootMatrix and per-root parentWorldMatrix)
+    const jWorld = mat4ToQuatOffset(skeleton.worldMatrices, jointIdx * 16);
+    const jLocal = [
+      skeleton.localRot[jointIdx * 4],
+      skeleton.localRot[jointIdx * 4 + 1],
+      skeleton.localRot[jointIdx * 4 + 2],
+      skeleton.localRot[jointIdx * 4 + 3],
+    ];
+    return quatNormalize(quatMultiply(jWorld, quatConjugate(jLocal)));
+  };
+
+  // Convert upper world-space delta rotation into joint `a`'s local rotation
+  const qAParentWorld = worldParentQuat(a);
+  const qAWorldOld = mat4ToQuatOffset(skeleton.worldMatrices, a * 16);
+  const qBWorldOld = mat4ToQuatOffset(skeleton.worldMatrices, b * 16);
+  const upperLocalQuat = quatNormalize(
+    quatMultiply(quatConjugate(qAParentWorld), quatMultiply(ik.upperQuat, qAWorldOld)),
+  );
+  skeleton.setJointPose(a, { rot: upperLocalQuat });
+  skeleton.update();
+
+  // Convert lower world-space delta rotation (upperQuat * lowerQuat) into joint `b`'s local rotation
+  const qBParentWorldNew = worldParentQuat(b);
+  const lowerWorldDelta = quatNormalize(quatMultiply(ik.upperQuat, ik.lowerQuat));
+  const lowerLocalQuat = quatNormalize(
+    quatMultiply(quatConjugate(qBParentWorldNew), quatMultiply(lowerWorldDelta, qBWorldOld)),
+  );
+  skeleton.setJointPose(b, { rot: lowerLocalQuat });
+  skeleton.update();
+
+  return {
+    ...ik,
+    upperLocalQuat,
+    lowerLocalQuat,
+  };
+}
+
 // ============================================================================
 // 5. Deterministic 4-Bone CPU Linear-Blend Skinning (Matching GPU Vertex LBS)
 // ============================================================================
@@ -1799,7 +2200,7 @@ export function skinMeshCPU(mesh, jointMatrices, opts = {}) {
     ? (opts.normals && opts.normals.length >= vCount * 3 ? opts.normals : new Float32Array(vCount * 3))
     : null;
 
-  const morphTargets = mesh.morphTargets;
+  const morphTargets = mesh.morphTargets ?? mesh.targets;
   const morphWeights = opts.morphWeights ?? null;
   const morphLen = morphTargets && morphWeights ? Math.min(morphTargets.length, morphWeights.length) : 0;
 
@@ -1819,15 +2220,17 @@ export function skinMeshCPU(mesh, jointMatrices, opts = {}) {
       const mw = morphWeights[t];
       if (mw === 0) continue;
       const mt = morphTargets[t];
-      if (mt.positions) {
-        px += mt.positions[p3] * mw;
-        py += mt.positions[p3 + 1] * mw;
-        pz += mt.positions[p3 + 2] * mw;
+      const dp = mt?.positions ?? mt?.positionDeltas;
+      const dn = mt?.normals ?? mt?.normalDeltas;
+      if (dp) {
+        px += dp[p3] * mw;
+        py += dp[p3 + 1] * mw;
+        pz += dp[p3 + 2] * mw;
       }
-      if (srcNrm && mt.normals) {
-        nx += mt.normals[p3] * mw;
-        ny += mt.normals[p3 + 1] * mw;
-        nz += mt.normals[p3 + 2] * mw;
+      if (srcNrm && dn) {
+        nx += dn[p3] * mw;
+        ny += dn[p3 + 1] * mw;
+        nz += dn[p3 + 2] * mw;
       }
     }
 
@@ -2242,9 +2645,15 @@ export function createArticulatedRigFixture(opts = {}) {
     { target: 2, path: 'rotation',    interpolation: 'LINEAR', times, values: tipRotVals },
   ]);
 
+  const clips = { wave: waveClip };
+  const mixer = createAnimationMixer(skeleton);
+  mixer.addClip(waveClip);
+
   return {
     mesh,
     skeleton,
     waveClip,
+    clips,
+    mixer,
   };
 }
