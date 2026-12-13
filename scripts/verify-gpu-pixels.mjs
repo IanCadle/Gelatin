@@ -86,7 +86,7 @@ window.__verify = {
     const scene = createScene({
       ...ENVIRONMENT_PRESETS.studio,
       exposure: 1.05,
-      bloomIntensity: 0.08,
+      bloomStrength: 0.08,
     });
     scene.add('custom_sphere', geom.sphere(1.2, 48, 32), redGreenMat, { pos: [0, 0, 0] });
 
@@ -107,7 +107,7 @@ window.__verify = {
     disposeActive();
     const rig = createArticulatedRigFixture();
     const srcScene = createScene(ENVIRONMENT_PRESETS.studio);
-    const goldMat = srcScene.addMaterial({ id: 'rig_gold', albedo: [0.92, 0.72, 0.32], metallic: 0.92, roughness: 0.22 });
+    const goldMat = srcScene.addMaterial({ id: 'rig_gold', color: [0.92, 0.72, 0.32], metallic: 0.92, roughness: 0.22 });
     const obj = srcScene.add('rig_mesh', rig.mesh, goldMat, { pos: [0, -0.3, 0] });
     obj.skinIndex = 0;
     srcScene.skins = [{
@@ -122,7 +122,7 @@ window.__verify = {
 
     const titleMesh = geom.text3D('GELATIN 4', { size: 0.34, depth: 0.08, bevel: 0.012, align: 'center' });
     const cyanMat = loaded.scene.addMaterial({
-      id: 'title_cyan', albedo: [0.22, 0.86, 1.0], metallic: 0.85, roughness: 0.2,
+      id: 'title_cyan', color: [0.22, 0.86, 1.0], metallic: 0.85, roughness: 0.2,
       emissive: [0.1, 0.5, 0.8], emissiveIntensity: 0.9,
     });
     loaded.scene.add('title_3d', titleMesh, cyanMat, { pos: [0, 1.35, 0] });
@@ -291,7 +291,7 @@ window.__verify = {
     // Rock #0 sits directly at center (0, 0, 0) for deterministic pixel-center pickAt verification
     scene.add('rock_0', rockMesh, {
       id: 'rock_mat_0',
-      albedo: [0.95, 0.35, 0.2],
+      color: [0.95, 0.35, 0.2],
       roughness: 0.35,
       metallic: 0.25,
     }, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
@@ -304,7 +304,7 @@ window.__verify = {
       const y = ((col + row) % 3) * 0.25 - 0.5;
       scene.add('rock_' + i, rockMesh, {
         id: 'rock_mat_' + i,
-        albedo: [0.18 + (i % 13) * 0.06, 0.22 + ((i * 7) % 11) * 0.06, 0.26 + ((i * 11) % 9) * 0.07],
+        color: [0.18 + (i % 13) * 0.06, 0.22 + ((i * 7) % 11) * 0.06, 0.26 + ((i * 11) % 9) * 0.07],
         roughness: 0.2 + (i % 10) * 0.07,
         metallic: (i % 5) * 0.2,
       }, { pos: [x, y, z], rot: [rng.range(0, 3), rng.range(0, 6), 0], scale: [0.65, 0.55, 0.65] });
@@ -346,13 +346,13 @@ window.__verify = {
 
     const floorMat = scene.addMaterial({
       id: 'gallery_floor',
-      albedo: [0.85, 0.85, 0.85],
+      color: [0.85, 0.85, 0.85],
       roughness: 0.42,
       metallic: 0.30,
     });
     const pillarMat = scene.addMaterial({
       id: 'gallery_pillar',
-      albedo: [0.88, 0.88, 0.90],
+      color: [0.88, 0.88, 0.90],
       roughness: 0.34,
       metallic: 0.45,
     });
@@ -414,7 +414,7 @@ window.__verify = {
     ];
     const texMat = srcScene.addMaterial({
       id: 'checker_glb_mat',
-      albedo: [1.0, 1.0, 1.0],
+      color: [1.0, 1.0, 1.0],
       roughness: 0.42,
       metallic: 0.05,
       emissive: [0.06, 0.06, 0.06],
@@ -530,8 +530,8 @@ window.__verify = {
       exposure: 1.0, shadowStrength: 0.0,
       softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
     });
-    const mChrome = sc.addMaterial({ albedo: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.04 });
-    const mMatte = sc.addMaterial({ albedo: [0.85, 0.85, 0.85], metallic: 0.0, roughness: 0.85 });
+    const mChrome = sc.addMaterial({ color: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.04 });
+    const mMatte = sc.addMaterial({ color: [0.85, 0.85, 0.85], metallic: 0.0, roughness: 0.85 });
     sc.add('chrome_sphere', geom.sphere(1.15, 40, 28), mChrome, { pos: [-1.35, 0, 0] });
     sc.add('matte_sphere', geom.sphere(1.15, 40, 28), mMatte, { pos: [1.35, 0, 0] });
     activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema', continuous: true, autoFrame: false });
@@ -549,8 +549,8 @@ window.__verify = {
       preset: 'studio', sunIntensity: 0.15, ambientIntensity: 0.08, bloomStrength: 0.0, exposure: 1.0, shadowStrength: 0.0,
       softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
     });
-    const mFloor = sc.addMaterial({ albedo: [0.06, 0.07, 0.09], metallic: 0.95, roughness: 0.04 });
-    const mGlow = sc.addMaterial({ albedo: [1.0, 0.08, 0.06], roughness: 0.2, emissive: [1.0, 0.06, 0.05], emissiveIntensity: 3.5 });
+    const mFloor = sc.addMaterial({ color: [0.06, 0.07, 0.09], metallic: 0.95, roughness: 0.04 });
+    const mGlow = sc.addMaterial({ color: [1.0, 0.08, 0.06], roughness: 0.2, emissive: [1.0, 0.06, 0.05], emissiveIntensity: 3.5 });
     sc.add('mirror_floor', geom.bevelBox(14, 0.2, 14, 0.02, 1), mFloor, { pos: [0, -0.1, 0] });
     sc.add('red_beacon', geom.bevelBox(2.4, 2.8, 0.8, 0.06, 1), mGlow, { pos: [0, 1.4, -1.6] });
     activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'high', msaa: 1, ssao: false, ssgi: false, ssr: false, taa: false, continuous: true, autoFrame: false });
@@ -652,9 +652,9 @@ window.__verify = {
       preset: 'coastal', sunElevation: 58, sunAzimuth: 25, sunIntensity: 3.6, ambientIntensity: 0.45,
       exposure: 1.0, bloomStrength: 0.0, shadowStrength: 1.0,
     });
-    const mFloor = sc.addMaterial({ albedo: [0.92, 0.92, 0.92], roughness: 0.85 });
+    const mFloor = sc.addMaterial({ color: [0.92, 0.92, 0.92], roughness: 0.85 });
     const mChecker = sc.addMaterial({
-      albedo: [1, 1, 1], roughness: 0.45, metallic: 0.05, uvScale: 2.0,
+      color: [1, 1, 1], roughness: 0.45, metallic: 0.05, uvScale: 2.0,
       baseColorTexture: { rgba, width: s, height: s, srgb: true },
     });
     sc.add('white_floor', geom.bevelBox(14, 0.2, 14, 0.01, 1), mFloor, { pos: [0, -1.6, 0], castShadow: false });
@@ -686,7 +686,7 @@ window.__verify = {
       rt.dispose();
       // Build occluder wall right in front of 64 hidden meshlet sculptures
       const wallSc = createScene({ preset: 'studio', sunIntensity: 2.0, ambientIntensity: 0.6, bloomStrength: 0.0, shadowStrength: 0.0 });
-      const mWall = wallSc.addMaterial({ albedo: [0.22, 0.24, 0.28], roughness: 0.7 });
+      const mWall = wallSc.addMaterial({ color: [0.22, 0.24, 0.28], roughness: 0.7 });
       wallSc.add('occluder_wall', geom.bevelBox(18, 12, 0.4, 0.02, 1), mWall, { pos: [0, 0, 2.5] });
       await activeViewer.setScene(wallSc, { autoFrame: false });
       activeViewer.setCamera({ eye: [0, 0, 6.5], target: [0, 0, -10], fovDeg: 50 }, { immediate: true });
@@ -834,14 +834,14 @@ const HEAVY = ['3A', '3B', '3C', '8', '12A', '12B'];
 const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
 for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
 console.log(`\n=== Gelatin 4: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
-let failed = 0, adapter;
+let failed = 0, drawnWith;
 for (const [id, what, run] of TESTS) {
   if (!only.includes(id)) continue;
   const label = `[${id} ${what}]`.padEnd(38);
   try {
     chrome = await openChrome({ cpu: CPU, width: WIDTH, height: HEIGHT });
-    const name = await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
-    if (name !== adapter) console.log(`  Drawing with: ${adapter = name}`);
+    await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
+    if (!drawnWith) console.log('  Drawing with:', drawnWith = chrome.adapters);
     const line = await run(), surprises = chrome.logs.filter((l) => !l.text.includes(FALLBACK));
     must(!surprises.length, surprises.map((l) => `${l.type}: ${l.text}`).join('\n    '));
     console.log(`  PASS ${label} ${line}`);

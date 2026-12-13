@@ -3,6 +3,7 @@
   "version": "4.0.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
+  "sideEffects": false,
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
@@ -104,11 +105,13 @@
     "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\"",
+    "check:rules": "node scripts/check-rules.mjs",
+    "test:shared": "node test/shared/run.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
-    "check": "npm run build:wasm && npm test && npm run build"
+    "check": "npm run build:wasm && npm run check:rules && npm test && npm run build"
   },
   "devDependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

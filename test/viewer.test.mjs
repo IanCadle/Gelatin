@@ -153,8 +153,8 @@ test('software: every edit changes the next picture, and refuses what it cannot 
   const v = await mount('software');
   texel = 0;
   assert.equal(v.add({ id: 'a', mesh: box() }), false, 'the id is taken');
-  assert.equal(v.add({ id: 'c', mesh: box(), material: 'rde' }), false);
-  assert.ok(warnings.some((w) => /unknown material "rde".*"red"/.test(w)));
+  assert.equal(v.add({ id: 'c', mesh: box(), material: 'redd' }), false);
+  assert.ok(warnings.some((w) => /unknown material "redd".*"red"/.test(w)));
   assert.equal(v.add({ id: 'c', mesh: box(), material: 'red', pos: [0, 0, 2] }), true);
   await v.advance(0);
   assert.equal((await v.pickAt(32, 24)).id, 'c');

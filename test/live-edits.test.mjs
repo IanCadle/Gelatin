@@ -1,10 +1,10 @@
 // The rule: a scene loaded whole and the same scene built by live edits give the same data on the graphics card.
 // Random edits run on a viewer and on a plain list; the list is then loaded into a fresh viewer, and what each
 // object draws is compared. Runs on stand-ins for WebGPU and WebGL 2, so it needs no browser.
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
+import { testWithKnownFaults } from './helpers/known-faults.mjs';
 import { difference, drawnObjects, drawnObjectsGl, frameOf, frameOfGl } from './helpers/drawn.mjs';
 import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG, stablePickId } from '../src/index.mjs';
 
@@ -60,7 +60,7 @@ const pick = (r, n) => Math.floor(r.next() * n);
 const thing = (w, r, meshes) => { const i = w.next++; return { id: `o${i}`, mesh: meshes[pick(r, meshes.length)], material: w.materials[pick(r, 7)].id, transform: { pos: [i, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] }, visible: true }; };
 
 async function look(b, scene, edit = async () => {}) {
-  const c = b.canvas(), v = await mountViewer(c, scene, { preferredBackend: b === BACKENDS.webgpu ? 'webgpu' : 'webgl2', strictBackend: true, continuous: false, paused: true, autoFrame: false, camera: { eye: [4, 3, 20], target: [4, 0, 0] } });
+  const c = b.canvas(), v = await mountViewer(c, scene, { preferredBackend: b === BACKENDS.webgpu ? 'webgpu' : 'webgl2', strictBackend: true, continuous: false, autoFrame: false, camera: { eye: [4, 3, 20], target: [4, 0, 0] } });
   b.reset(c);
   try {
     await edit(v, c); const errors = [...b.errors(c)]; b.reset(c);
@@ -98,23 +98,19 @@ const RULES = {
   'everything together': [Object.keys(EDITS), { withScatter: true, steps: 24 }],
 };
 // Known faults, with the reason. A fixed one must be taken out of this list.
-const TODO = {
+const KNOWN_FAULTS = {
   'webgl2: everything together': 'setUniform is forgotten when no object uses the material yet',
   'webgl2: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
   'webgl2: updateMaterial takes the index of a material': 'the number is also taken as an object index',
+  'webgl2: a pick id stays with its object': 'a number is still a position in the list',
   'webgl2: sun shadows follow a moved object': 'the shadow range is set once, at load',
   'webgl2: sun shadows follow a new mesh': 'the shadow range is set once, at load',
   'webgl2: sun shadows shrink when a far object goes': 'the shadow range is set once, at load',
   'webgl2: light and sky of a second scene replace the first': 'a scene without an environment keeps the old one',
   'webgl2: adding and removing over and over keeps no memory': 'the buffers of a removed object are freed at the next setScene only',
 };
-const eachBackend = (name, run) => {
-  for (const [backend, b] of Object.entries(BACKENDS)) test(`${backend}: ${name}`, async (t) => {
-    const reason = TODO[`${backend}: ${name}`];
-    try { await run(backend, b); } catch (e) { if (reason) t.todo(reason); throw e; }
-    assert.equal(reason, undefined, 'this works now: take its line out of TODO');
-  });
-};
+const check = testWithKnownFaults(KNOWN_FAULTS);
+const eachBackend = (name, run) => { for (const [backend, b] of Object.entries(BACKENDS)) check(`${backend}: ${name}`, () => run(backend, b)); };
 for (const [name, [edits, opts]] of Object.entries(RULES)) eachBackend(name, (backend) => compare(backend, edits, opts));
 
 // --- One edit each, for what the random ones do not reach ---
@@ -171,7 +167,7 @@ eachBackend('adding and removing over and over keeps no memory', async (_, b) =>
 });
 
 eachBackend('dispose frees everything', async (_, b) => {
-  const c = b.canvas(), v = await mountViewer(c, scene([one()]), { preferredBackend: _, strictBackend: true, continuous: false, paused: true });
+  const c = b.canvas(), v = await mountViewer(c, scene([one()]), { preferredBackend: _, strictBackend: true, continuous: false });
   await v.advance(0); await v.pickAt(1, 1); v.dispose();
   for (const [k, n] of Object.entries(b.memory(c))) assert.equal(n, 0, `${n} ${k} left`);
 });

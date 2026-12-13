@@ -1,16 +1,14 @@
 #!/usr/bin/env node
-// Gelatin 4 vs Three.js r180 — Fair, Reproducible Head-to-Head Benchmark
+// Gelatin 4 vs Three.js — Fair, Reproducible Head-to-Head Benchmark
 // Measures:
-//   1. Wire Download Size (esbuild browser ESM minify + Brotli q11)
-//   2. Scene Construction & GPU Packing (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)
-//   3. Material Hot-Update Latency (1,000 iterations p50/p95 + 1,000 cold material setup)
-//   4. Mechanical Constraint Solving & Pin-Protected 4-Layer IR Spatial Linting
+//   1. Scene Construction & GPU Packing (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)
+//   2. Material Hot-Update Latency (1,000 iterations p50/p95 + 1,000 cold material setup)
+//   3. Mechanical Constraint Solving & Pin-Protected 4-Layer IR Spatial Linting
+// Download sizes are compared like for like by scripts/build-bundle.mjs.
 
 import { performance } from 'node:perf_hooks';
-import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { build } from 'esbuild';
 import * as THREE from 'three';
 
 import {
@@ -25,7 +23,6 @@ import {
   undoPatch,
   loadAllWasm,
   erodeHeightfieldWasm,
-  buildInvoluteGearWasm,
   packSceneV2,
   packCompactScatter,
   packCompactScatterFlat,
@@ -36,12 +33,6 @@ import {
 import { packMaterialGpu, MATERIAL_GPU_BYTES } from '../src/gpu/index.mjs';
 
 const ROOT = resolve(process.cwd());
-
-function brotliSize(buf) {
-  return brotliCompressSync(buf, {
-    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
-  }).length;
-}
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -59,85 +50,7 @@ function kb(bytes) {
 }
 
 // ============================================================================
-// 1. Wire Download Size Benchmark (Brotli q11)
-// ============================================================================
-async function benchWireSize() {
-  const targets = [
-    { key: 'gelatin4_webgpu', label: 'Gelatin 4 WebGPU Cinema (src/gpu)', entry: 'src/gpu/index.mjs' },
-    { key: 'gelatin4_viewer', label: 'Gelatin 4 Unified Viewer (src/viewer)', entry: 'src/viewer/index.mjs' },
-    { key: 'gelatin4_full',   label: 'Gelatin 4 Full Runtime (src/index)', entry: 'src/index.mjs' },
-    {
-      key: 'three_treeshaken',
-      label: `Three.js r${THREE.REVISION} (tree-shaken PBR scene)`,
-      stdin: `export {
-        Scene, PerspectiveCamera, WebGLRenderer, PlaneGeometry, ExtrudeGeometry, Shape,
-        InstancedMesh, Mesh, MeshPhysicalMaterial, DirectionalLight, PointLight,
-        Color, Matrix4, Quaternion, Vector3, Euler
-      } from 'three';`,
-    },
-    { key: 'three_full', label: `Three.js r${THREE.REVISION} (full library)`, stdin: `export * from 'three';` },
-  ];
-
-  const results = {};
-  for (const t of targets) {
-    const opts = {
-      bundle: true,
-      minify: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      target: 'es2022',
-      external: ['node:*'],
-    };
-    if (t.entry) opts.entryPoints = [resolve(ROOT, t.entry)];
-    else opts.stdin = { contents: t.stdin, resolveDir: ROOT, loader: 'js' };
-
-    const out = await build(opts);
-    const code = out.outputFiles[0].contents;
-    const br = brotliSize(code);
-    results[t.key] = {
-      label: t.label,
-      rawBytes: code.length,
-      rawKB: kb(code.length),
-      brotliBytes: br,
-      brotliKB: kb(br),
-    };
-  }
-
-  // Optional lazy WASM kernels
-  const wasmKernels = {};
-  let wasmTotalRaw = 0;
-  let wasmTotalBr = 0;
-  for (const name of ['terrain', 'solid', 'spatial']) {
-    const p = resolve(ROOT, 'dist/kernels', `${name}.wasm`);
-    if (existsSync(p)) {
-      const buf = readFileSync(p);
-      const br = brotliSize(buf);
-      wasmKernels[name] = { rawBytes: buf.length, rawKB: kb(buf.length), brotliBytes: br, brotliKB: kb(br) };
-      wasmTotalRaw += buf.length;
-      wasmTotalBr += br;
-    }
-  }
-  results.wasm_suite = {
-    rawBytes: wasmTotalRaw,
-    rawKB: kb(wasmTotalRaw),
-    brotliBytes: wasmTotalBr,
-    brotliKB: kb(wasmTotalBr),
-    kernels: wasmKernels,
-  };
-
-  results.ratios = {
-    threeFullVsGelatinWebgpu: Number((results.three_full.brotliBytes / results.gelatin4_webgpu.brotliBytes).toFixed(2)),
-    threeFullVsGelatinFull: Number((results.three_full.brotliBytes / results.gelatin4_full.brotliBytes).toFixed(2)),
-    threeTreeshakenVsGelatinWebgpu: Number((results.three_treeshaken.brotliBytes / results.gelatin4_webgpu.brotliBytes).toFixed(2)),
-    threeTreeshakenVsGelatinFull: Number((results.three_treeshaken.brotliBytes / results.gelatin4_full.brotliBytes).toFixed(2)),
-  };
-
-  return results;
-}
-
-// ============================================================================
-// 2. Scene Construction & Packing (129^2 eroded terrain + 5 gears + 25,000 grass)
+// 1. Scene Construction & Packing (129^2 eroded terrain + 5 gears + 25,000 grass)
 // ============================================================================
 function makeRawHeightfield129() {
   const side = 129;
@@ -283,10 +196,10 @@ async function benchSceneConstruction() {
     const terrainGeo = geom.terrainMesh(eroded.height, eroded.moisture, eroded.curvature, { size: 112, side: 129 });
     const tTerrain = performance.now();
 
-    // B. 5 real beveled involute gears (WASM solid kernel) + exact tangent/gearRatio constraint solving
+    // B. 5 real beveled involute gears + exact tangent/gearRatio constraint solving
     const gears = GEAR_TEETH.map((teeth, idx) => {
       const pitchRadius = 0.5 * GEAR_MOD * teeth;
-      const mesh = buildInvoluteGearWasm({
+      const mesh = geom.involuteGear({
         teeth,
         module: GEAR_MOD,
         thickness: 0.0068,
@@ -347,7 +260,6 @@ async function benchSceneConstruction() {
       gearsMs: tGears - tTerrain,
       scatterAndPackMs: tEnd - tGears,
       erosionBackend: eroded.backend,
-      gearBackend: gears[0].mesh.backend,
       sceneV2Bytes: packed.binary.byteLength,
       scatterBytes: compactBuf.byteLength,
       bytesPerInstance: compactBuf.byteLength / GRASS_COUNT,
@@ -441,7 +353,6 @@ async function benchSceneConstruction() {
     gearsMs: Number(median(gRuns.map((r) => r.gearsMs)).toFixed(2)),
     scatterAndPackMs: Number(median(gRuns.map((r) => r.scatterAndPackMs)).toFixed(2)),
     erosionBackend: gRuns[0].erosionBackend,
-    gearBackend: gRuns[0].gearBackend,
     scatterBytes: gRuns[0].scatterBytes,
     scatterKB: kb(gRuns[0].scatterBytes),
     bytesPerInstance: gRuns[0].bytesPerInstance,
@@ -470,13 +381,13 @@ async function benchSceneConstruction() {
 }
 
 // ============================================================================
-// 3. Material Hot-Update Latency (1,000 iterations, p50 & p95)
+// 2. Material Hot-Update Latency (1,000 iterations, p50 & p95)
 // ============================================================================
 function benchMaterialHotUpdate() {
   const ITERS = 1000;
   const stageF32 = new Float32Array(MATERIAL_GPU_BYTES / 4);
   const gDesc = {
-    albedo: [0.85, 0.72, 0.45],
+    color: [0.85, 0.72, 0.45],
     roughness: 0.25,
     metallic: 0.92,
     clearcoat: 0.4,
@@ -511,8 +422,8 @@ function benchMaterialHotUpdate() {
   const gBatchStart = performance.now();
   for (let i = 0; i < ITERS; i++) {
     const u = (i % 100) * 0.008;
-    gDesc.albedo[0] = 0.2 + u;
-    gDesc.albedo[1] = 0.8 - u * 0.5;
+    gDesc.color[0] = 0.2 + u;
+    gDesc.color[1] = 0.8 - u * 0.5;
     gDesc.roughness = 0.12 + u;
     gDesc.metallic = 0.5 + u * 0.5;
     gDesc.clearcoat = u;
@@ -606,7 +517,7 @@ function benchMaterialHotUpdate() {
 }
 
 // ============================================================================
-// 4. Mechanical Constraint & Spatial Pin Linting (Unique to Gelatin 4!)
+// 3. Mechanical Constraint & Spatial Pin Linting (Unique to Gelatin 4!)
 // ============================================================================
 function benchConstraintsAndIR() {
   const ir0 = createIR({
@@ -699,12 +610,11 @@ function benchConstraintsAndIR() {
 }
 
 // ============================================================================
-// 5. Run Full Benchmark Suite, Print Crisp Comparison Table & Write JSON Report
+// 4. Run Full Benchmark Suite, Print Crisp Comparison Table & Write JSON Report
 // ============================================================================
 await Promise.allSettled([loadAllWasm()]);
 const wasmState = isWasmLoaded();
 
-const wire = await benchWireSize();
 const sceneBuild = await benchSceneConstruction();
 const matHot = benchMaterialHotUpdate();
 const constraints = benchConstraintsAndIR();
@@ -715,10 +625,9 @@ const report = {
     node: process.version,
     platform: process.platform,
     arch: process.arch,
-    threeVersion: THREE.REVISION ? `r${THREE.REVISION}` : 'r180',
+    threeVersion: `r${THREE.REVISION}`,
     wasmLoaded: wasmState,
   },
-  wireSize: wire,
   sceneConstruction: sceneBuild,
   materialHotUpdate: matHot,
   constraintsAndLinting: constraints,
@@ -734,34 +643,21 @@ console.log(`\n${line}`);
 console.log(`  GELATIN 4 vs THREE.JS ${report.runtime.threeVersion} — HEAD-TO-HEAD BENCHMARK  (Node ${process.version}, WASM=${JSON.stringify(wasmState)})`);
 console.log(line);
 
-console.log('\n1. WIRE DOWNLOAD SIZE (esbuild browser ESM minify + Brotli q11)');
-console.log(`   ${'Bundle'.padEnd(42)} ${'Raw KB'.padStart(10)} ${'Brotli KB'.padStart(12)} ${'vs Three.js Full'.padStart(20)}`);
-for (const k of ['gelatin4_webgpu', 'gelatin4_viewer', 'gelatin4_full', 'three_treeshaken', 'three_full']) {
-  const r = wire[k];
-  const ratio = k.startsWith('gelatin4')
-    ? `${(wire.three_full.brotliBytes / r.brotliBytes).toFixed(2)}x smaller`
-    : k === 'three_treeshaken'
-      ? `${(wire.three_full.brotliBytes / r.brotliBytes).toFixed(2)}x (subset)`
-      : '1.00x baseline';
-  console.log(`   ${r.label.padEnd(42)} ${String(r.rawKB).padStart(10)} ${String(r.brotliKB).padStart(12)} ${ratio.padStart(20)}`);
-}
-console.log(`   ${'Optional Lazy WASM Kernels (all 3)'.padEnd(42)} ${String(wire.wasm_suite.rawKB).padStart(10)} ${String(wire.wasm_suite.brotliKB).padStart(12)} ${'loaded on demand'.padStart(20)}`);
-
   const fmtSpeed = (ratio) => (ratio >= 1 ? `${ratio}x faster` : `${(1 / Math.max(ratio, 0.01)).toFixed(2)}x (Three faster)`);
-  console.log('\n2. SCENE CONSTRUCTION & PACKING (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)');
+  console.log('\n1. SCENE CONSTRUCTION & PACKING (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)');
   console.log(`   ${'Metric'.padEnd(42)} ${'Gelatin 4'.padStart(18)} ${('Three.js ' + report.runtime.threeVersion).padStart(14)} ${'Comparison'.padStart(20)}`);
   console.log(`   ${'Total build + pack (median ms)'.padEnd(42)} ${(sceneBuild.gelatin4.totalMs + ' ms').padStart(18)} ${(sceneBuild.threejs.totalMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTotal).padStart(20)}`);
   console.log(`   ${'  Terrain erosion + mesh (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.terrainMs + ' ms [' + sceneBuild.gelatin4.erosionBackend + ']').padStart(18)} ${(sceneBuild.threejs.terrainMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTerrain).padStart(20)}`);
-  console.log(`   ${'  5 involute gears + solve (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.gearsMs + ' ms [' + sceneBuild.gelatin4.gearBackend + ']').padStart(18)} ${(sceneBuild.threejs.gearsMs + ' ms').padStart(14)} ${fmtSpeed(Number((sceneBuild.threejs.gearsMs / Math.max(0.01, sceneBuild.gelatin4.gearsMs)).toFixed(2))).padStart(20)}`);
+  console.log(`   ${'  5 involute gears + solve (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.gearsMs + ' ms').padStart(18)} ${(sceneBuild.threejs.gearsMs + ' ms').padStart(14)} ${fmtSpeed(Number((sceneBuild.threejs.gearsMs / Math.max(0.01, sceneBuild.gelatin4.gearsMs)).toFixed(2))).padStart(20)}`);
   console.log(`   ${'  25,000 grass pack + SceneV2 (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterAndPackMs + ' ms').padStart(18)} ${(sceneBuild.threejs.scatterAndPackMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupScatter).padStart(20)}`);
   console.log(`   ${'25,000-instance GPU buffer (KB)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterKB + ' KB (32B)').padStart(18)} ${(sceneBuild.threejs.scatterKB + ' KB (64B)').padStart(14)} ${(sceneBuild.instanceMemorySavings + 'x less VRAM').padStart(20)}`);
 
-console.log('\n3. MATERIAL HOT-UPDATE & CREATION (1,000 iterations)');
+console.log('\n2. MATERIAL HOT-UPDATE & CREATION (1,000 iterations)');
 console.log(`   ${'Hot-update 1,000x batch (ms)'.padEnd(42)} ${(matHot.gelatin4.batch1000Ms + ' ms').padStart(16)} ${(matHot.threejs.batch1000Ms + ' ms').padStart(14)} ${'160B zero-alloc GPU'.padStart(20)}`);
 console.log(`   ${'Hot-update per-op p50 / p95 (us)'.padEnd(42)} ${(matHot.gelatin4.p50Us + '/' + matHot.gelatin4.p95Us).padStart(16)} ${(matHot.threejs.p50Us + '/' + matHot.threejs.p95Us).padStart(14)} ${'direct writeBuffer'.padStart(20)}`);
 console.log(`   ${'Cold create 1,000 PBR materials (ms)'.padEnd(42)} ${(matHot.gelatin4.cold1000CreateMs + ' ms').padStart(16)} ${(matHot.threejs.cold1000CreateMs + ' ms').padStart(14)} ${(matHot.coldCreateSpeedup + 'x faster').padStart(20)}`);
 
-console.log('\n4. MECHANICAL CONSTRAINT SOLVING & 4-LAYER IR PIN LINTING');
+console.log('\n3. MECHANICAL CONSTRAINT SOLVING & 4-LAYER IR PIN LINTING');
 console.log(`   ${'5-gear mesh + pin conflict + undo (ms)'.padEnd(42)} ${(constraints.gelatin4.medianMs + ' ms').padStart(16)} ${'N/A'.padStart(14)} ${constraints.gelatin4.under2ms ? 'PASS (< 2 ms)' : 'OVER 2 ms'}`);
 console.log(`   Conflict caught: ${constraints.gelatin4.detectedConflict} (pen=${constraints.gelatin4.penetrationDepthM}m) -> ${constraints.gelatin4.remediation} -> undoExactHash=${constraints.gelatin4.undoExactHashMatch}`);
 console.log(`   Report written to: ${outPath}`);

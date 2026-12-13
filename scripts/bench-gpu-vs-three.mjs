@@ -293,9 +293,11 @@ const TIERS = {
 
 // Keep active state so the Node driver can snap screenshots cleanly between views!
 let activeCleanup = null;
+/** Cleaning up after a failed test. What fails here only follows from the failure that is reported. */
+async function cleanUp(...steps) { for (const step of steps) await Promise.resolve().then(step).catch(() => null); }
 function clearActive() {
   if (activeCleanup) {
-    try { activeCleanup(); } catch {}
+    activeCleanup();
     activeCleanup = null;
   }
   stage.innerHTML = '';
@@ -542,12 +544,12 @@ window.__bench = {
       exposure: 1.08,
     });
     if (withTextures) {
-      sc.addMaterial({ texture: 'brass', albedo: [0.85, 0.68, 0.36], metallic: 0.88, roughness: 0.24, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'titanium', albedo: [0.76, 0.80, 0.86], metallic: 0.90, roughness: 0.22, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'basalt', albedo: [0.68, 0.56, 0.48], metallic: 0.12, roughness: 0.55, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'slate', albedo: [0.36, 0.54, 0.72], metallic: 0.35, roughness: 0.32, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'brass', color: [0.85, 0.68, 0.36], metallic: 0.88, roughness: 0.24, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'titanium', color: [0.76, 0.80, 0.86], metallic: 0.90, roughness: 0.22, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'basalt', color: [0.68, 0.56, 0.48], metallic: 0.12, roughness: 0.55, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'slate', color: [0.36, 0.54, 0.72], metallic: 0.35, roughness: 0.32, triplanar: true, uvScale: 1.8 });
       if (withShadows) {
-        const floorM = sc.addMaterial({ texture: 'plaster', albedo: [0.55, 0.56, 0.60], roughness: 0.82, triplanar: true, uvScale: 0.25 });
+        const floorM = sc.addMaterial({ texture: 'plaster', color: [0.55, 0.56, 0.60], roughness: 0.82, triplanar: true, uvScale: 0.25 });
         sc.add('shadow_floor', geom.bevelBox(180, 0.4, 180, 0.05, 1), floorM, { pos: [0, -1.6, 0], castShadow: false });
       }
       await renderer.setScene(sc);
@@ -627,10 +629,8 @@ window.__bench = {
         views: viewsResult,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try { meshletRt?.dispose(); } catch {}
-      try { renderer.dispose(); } catch {}
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => meshletRt?.dispose(), () => renderer.dispose());
       return {
         ok: false,
         error: e?.message || String(e),
@@ -841,9 +841,8 @@ window.__bench = {
         views: viewsResult,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try { instMesh?.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); } catch {}
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => { instMesh?.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); });
       return {
         ok: false,
         error: e?.message || String(e),
@@ -873,7 +872,7 @@ window.__bench = {
     scene.add('terrain', d.terrainMesh, terrainMat, { pos: [0, 0, 0], castShadow: postEffectsOn });
 
     // 400 separate rock objects passed naively to scene.add() -> Gelatin automatically GPU auto-instances them!
-    const rockMat = scene.addMaterial({ id: 'rock_slate', texture: 'slate', roughness: 0.76, metallic: 0.04, albedo: [0.34, 0.36, 0.38] });
+    const rockMat = scene.addMaterial({ id: 'rock_slate', texture: 'slate', roughness: 0.76, metallic: 0.04, color: [0.34, 0.36, 0.38] });
     for (let i = 0; i < d.rocks.length; i++) {
       const r = d.rocks[i];
       scene.add('rock_' + i, d.rockMesh, rockMat, { pos: r.pos, rot: r.rot, scale: r.scale, castShadow: postEffectsOn });
@@ -881,7 +880,7 @@ window.__bench = {
 
     // 25,000 grass blades via 32B compact scatter buffer + GPU frustum cull
     const grassMat = scene.addMaterial({
-      id: 'grass_foliage', albedo: [0.22, 0.44, 0.14], roughness: 0.65, metallic: 0.0, sss: 0.35, wind: 0.45, doubleSided: true,
+      id: 'grass_foliage', color: [0.22, 0.44, 0.14], roughness: 0.65, metallic: 0.0, sss: 0.35, wind: 0.45, doubleSided: true,
     });
     scene.addScatter('grass_25k', d.grassMesh, grassMat, d.grassCompact, d.grassCount, {
       castShadow: postEffectsOn,
@@ -1104,16 +1103,15 @@ window.__bench = {
         drawCalls,
       };
     } catch (e) {
-      try { await device.popErrorScope(); } catch {}
-      try { await device.popErrorScope(); } catch {}
-      try {
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
+      await cleanUp(() => {
         renderPipeline?.dispose();
         terrainGeo.dispose(); terrainMat.dispose();
         rockGeo.dispose(); rockMat.dispose();
         grassGeo.dispose(); grassMat.dispose();
         rockInst?.dispose(); grassInst.dispose();
         renderer.dispose();
-      } catch {}
+      });
       return {
         ok: false,
         error: e?.message || String(e),
@@ -1128,7 +1126,7 @@ window.__bench = {
     clearActive();
     if (!cachedGelatinAsset) cachedGelatinAsset = buildMeshletHierarchy(SCULPTURE_MESH);
     const sc = createScene({ ...ENVIRONMENT_PRESETS.studio, bloomStrength: 0.0, shadowStrength: 0.0 });
-    const mWall = sc.addMaterial({ albedo: [0.22, 0.25, 0.30], roughness: 0.7 });
+    const mWall = sc.addMaterial({ color: [0.22, 0.25, 0.30], roughness: 0.7 });
     sc.add('occluder_wall', geom.bevelBox(36, 18, 0.8, 0.04, 1), mWall, { pos: [0, 2, 4], castShadow: false });
     const insts = [];
     for (let r = 0; r < 10; r++) for (let c = 0; c < 20; c++) {

@@ -1,6 +1,6 @@
 // The one Chrome launcher and the one small file server, used by every script that needs a real browser.
-// `cpu: true` (--cpu on the command line) draws on the processor with SwiftShader, for WebGPU and WebGL 2, and
-// stops when Chrome offers the graphics card anyway.
+// `cpu: true` (--cpu on the command line) draws on the processor, for WebGPU and WebGL 2, and stops before the page
+// is opened when Chrome offers the graphics card for either of them.
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -29,6 +29,7 @@ export async function serve({ port = 0, pages = {}, folders = {} } = {}) {
     try {
       const url = decodeURIComponent((req.url || '/').split('?')[0]);
       if (url === '/favicon.ico') return send(204, '');
+      if (url === EMPTY) return send(200, '', MIME['.html']);
       if (pages[url] !== undefined) return send(200, pages[url], MIME[path.extname(url)] ?? MIME['.html']);
       const prefix = Object.keys(folders).find((p) => url.startsWith(p)) ?? '/', base = folders[prefix] ?? ROOT;
       let file = path.join(base, url === '/' ? 'examples/index.html' : url.slice(prefix.length));
@@ -42,13 +43,12 @@ export async function serve({ port = 0, pages = {}, folders = {} } = {}) {
   return { url: `http://127.0.0.1:${server.address().port}/`, close: () => server.close() };
 }
 
-const CHROME = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'];
-const EDGE = ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'];
-function findChrome(cpu) {
+const EMPTY = '/__empty.html'; // a page of this server, because WebGPU exists only on a page from a trusted address
+const BROWSERS = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'];
+function findChrome() {
   const names = [
     process.env.GELATIN_CHROME, process.env.CHROME_PATH, process.env.CHROME_BIN,
-    // Chrome 158 on Windows offers no WebGPU adapter that runs on the processor; Edge is the same browser and does.
-    ...(cpu ? [...EDGE, ...CHROME] : [...CHROME, ...EDGE]),
+    ...BROWSERS,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   ];
@@ -57,17 +57,26 @@ function findChrome(cpu) {
   return found;
 }
 
-const CPU_ARGS = ['--use-webgpu-adapter=swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
+// Chrome on Windows offers no SwiftShader adapter for WebGPU while WebGL uses SwiftShader too. WARP, the software
+// renderer of Windows, takes WebGL there. Without a flag for it, WebGL would use the graphics card.
+const CPU_ARGS = ['--use-webgpu-adapter=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', `--use-angle=${process.platform === 'win32' ? 'd3d11-warp' : 'swiftshader'}`];
+const SOFTWARE = /swiftshader|basic render|warp|llvmpipe/i;
+const ADAPTERS = `(async () => {
+  const name = async (o) => { const i = (await navigator.gpu?.requestAdapter(o))?.info; return i ? [i.vendor, i.architecture, i.device, i.description].join(' ').trim() || 'unnamed' : ''; };
+  const gl = new OffscreenCanvas(1, 1).getContext('webgl2'), ext = gl?.getExtension('WEBGL_debug_renderer_info');
+  const names = { WebGPU: await name(), 'WebGPU (fast)': await name({ powerPreference: 'high-performance' }), 'WebGL 2': gl ? gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) : '' };
+  gl?.getExtension('WEBGL_lose_context')?.loseContext(); return names;
+})()`;
 
 /**
  * Starts a headless Chrome with one page.
  * goto(url, ready): loads an address and waits until the expression `ready` is true in the page.
- * It returns the name of the WebGPU adapter, '' when there is none.
+ * adapters: what draws, by name, '' for what Chrome does not offer. Known after the first goto.
  * evaluate(code), screenshot(file?) -> base64 PNG, logs: [{ type, text }] of warnings, errors and uncaught exceptions.
  */
 export async function openChrome({ cpu = false, width = 1280, height = 720, uncapped = false } = {}) {
   const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-chrome-'));
-  const proc = spawn(findChrome(cpu), [
+  const proc = spawn(findChrome(), [
     '--headless=new', '--enable-unsafe-webgpu', ...(cpu ? CPU_ARGS : []),
     ...(uncapped ? ['--disable-gpu-vsync', '--disable-frame-rate-limit'] : []),
     ...(process.platform === 'linux' ? ['--no-sandbox'] : []), // the sandbox needs rights that a CI container does not have
@@ -125,18 +134,25 @@ export async function openChrome({ cpu = false, width = 1280, height = 720, unca
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   } catch (e) { await close(); throw e; }
 
+  const open = async (url, ready, timeout) => {
+    const { errorText } = await send('Page.navigate', { url });
+    if (errorText) throw new Error(`${url}: ${errorText}`);
+    for (const end = Date.now() + timeout; !(await evaluate(`location.href !== 'about:blank' && Boolean(${ready})`).catch(() => false));) {
+      if (Date.now() > end) throw new Error(`${url} was not ready after ${timeout / 1000} s. ${logs.map((l) => l.text).join(' | ').slice(0, 1500)}`);
+      await sleep(50);
+    }
+  };
+  const loaded = 'document.readyState === "complete"';
   return {
-    logs, evaluate, close,
-    async goto(url, ready = 'document.readyState === "complete"', timeout = 60000) {
-      const { errorText } = await send('Page.navigate', { url });
-      if (errorText) throw new Error(`${url}: ${errorText}`);
-      for (const end = Date.now() + timeout; !(await evaluate(`Boolean(${ready})`).catch(() => false));) {
-        if (Date.now() > end) throw new Error(`${url} was not ready after ${timeout / 1000} s. ${logs.map((l) => l.text).join(' | ').slice(0, 1500)}`);
-        await sleep(50);
+    logs, evaluate, close, adapters: null,
+    async goto(url, ready = loaded, timeout = 60000) {
+      if (!this.adapters) {
+        await open(new URL(EMPTY, url).href, loaded, timeout);
+        const adapters = await evaluate(ADAPTERS), real = Object.entries(adapters).filter(([, name]) => name && !SOFTWARE.test(name));
+        if (cpu && real.length) throw new Error(`--cpu was asked for, but Chrome offers ${real.map(([api, name]) => `"${name}" for ${api}`).join(' and ')}`);
+        this.adapters = adapters;
       }
-      const info = await evaluate('(async () => { const i = (await navigator.gpu?.requestAdapter())?.info; return i ? [i.vendor, i.architecture, i.device, i.description].join(" ").trim() : ""; })()');
-      if (cpu && info && !/swiftshader/i.test(info)) throw new Error(`--cpu was asked for, but Chrome offers "${info}"`);
-      return info;
+      await open(url, ready, timeout);
     },
     async screenshot(file) {
       const { data } = await send('Page.captureScreenshot', { format: 'png' });
