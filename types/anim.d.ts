@@ -173,7 +173,7 @@ export interface AnimationModel {
 export interface AnimationViewer {
   updateTransform(id: string, matrix: Float32Array): unknown;
   updateSkinMatrices(skinIndex: number, jointMatrices: Float32Array): unknown;
-  updateMorphWeights(id: string, weights: Float32Array): unknown;
+  updateMorphWeights(id: string | number, weights: Float32Array): unknown;
 }
 
 /** Plays, blends and cross-fades clips on a model, a skeleton, morph weights or scene objects. */
@@ -258,11 +258,9 @@ export declare function createAnimationClip(name: string, tracks?: readonly Anim
  *
  * ```js
  * const asset = await loadGLB('robot.glb');
- * const viewer = await createViewer(canvas, asset.scene);
  * const mixer = createAnimationMixer(asset);
- * mixer.play('Walk');                 // mixer.clipNames lists them
- * // every frame:
- * mixer.update(dt, viewer);
+ * mixer.play('Walk'); // mixer.clipNames lists them
+ * await mountViewer('#stage', asset.scene, { onTick: (dt, time, viewer) => mixer.update(dt, viewer) });
  * ```
  *
  * Also takes a skeleton, scene objects to move by id, or a config object.

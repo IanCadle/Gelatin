@@ -653,10 +653,9 @@ function listTargets(targets) {
  * its parts (rigid, skinned and morphed) in the scene and in the viewer:
  *
  *   const asset = await loadGLB('robot.glb');
- *   const viewer = await createViewer(canvas, asset.scene);
  *   const mixer = createAnimationMixer(asset);
  *   mixer.play('Walk');
- *   // every frame: mixer.update(dt, viewer);
+ *   await mountViewer('#stage', asset.scene, { onTick: (dt, time, viewer) => mixer.update(dt, viewer) });
  *
  * Also accepts a skeleton, scene objects to move by id, or { skeleton, targets, morphWeights, morphTargetCount }.
  */
@@ -966,7 +965,7 @@ export function createAnimationMixer(target = null) {
   // Advance playback and show the blended pose. With a viewer, what moved is also moved on screen.
   function update(dt = 0, viewer = null) {
     if (viewer && typeof viewer.updateTransform !== 'function') {
-      throw new TypeError('mixer.update(dt, viewer): viewer must be what `await createViewer(...)` returned');
+      throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
     }
     const scaledDt = (Number.isFinite(dt) ? dt : 0) * timeScale;
     for (const rig of rigs) rig.blender.reset();

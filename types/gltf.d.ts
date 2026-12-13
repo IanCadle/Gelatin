@@ -392,7 +392,7 @@ export interface GltfScene extends GelatinScene {
 }
 
 export interface GltfAsset {
-  /** Pass this to `createViewer`, and the whole asset to `createAnimationMixer`. */
+  /** Pass this to `mountViewer`, and the whole asset to `createAnimationMixer`. */
   scene: GltfScene;
   objects: GltfSceneObject[];
   meshes: GltfMeshEntry[];
