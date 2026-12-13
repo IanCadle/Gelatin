@@ -6,41 +6,7 @@
 
 export * from './core.js';
 
-export {
-  field,
-  compileField,
-  defineMaterial,
-  compileSdfCpu,
-  float,
-  vec2,
-  vec3 as fvec3,
-  vec4 as fvec4,
-  color,
-  tag,
-  pos,
-  position,
-  normal,
-  uv,
-  time,
-  curvature,
-  cavity,
-  thickness,
-  noise3D,
-  noise,
-  fbm,
-  ridged,
-  voronoi,
-  checker,
-  sdfSphere,
-  sdfBox,
-  sdfCylinder,
-  sdfTorus,
-  sdfCapsule,
-  smoothUnion,
-  smoothSubtract,
-  smoothIntersect,
-  repeat,
-} from './field.js';
+export { compileSdfCpu, defineMaterial } from './field.js';
 export type {
   Expr,
   ExprInput,
@@ -53,7 +19,6 @@ export type {
   MaterialChannelsInput,
   DefineMaterialOptions,
   MaterialDesc,
-  CompiledField,
   CompiledSdf,
 } from './field.js';
 
@@ -71,6 +36,7 @@ export {
   tubeSpline,
   involuteGear,
   sdfMesh,
+  sdfFromOps,
   terrainMesh,
   text3D,
   computeNormals,
@@ -82,6 +48,7 @@ export type {
   InvoluteGearOptions,
   InvoluteGearMeshData,
   SdfMeshOptions,
+  SdfShape,
   TerrainMeshOptions,
   Text3DOptions,
 } from './geom.js';
@@ -91,11 +58,7 @@ export {
   solveConstraints,
   checkReachability,
   computeGearRatioAngle,
-  computeTangentGearPose,
-  getGearMeta,
-  computeNodeOBB,
   testObbOverlap,
-  testObbPinClearance,
 } from './constraints.js';
 export type {
   Constraint,
@@ -111,16 +74,15 @@ export type {
 } from './constraints.js';
 
 export {
-  IR_SCHEMA,
   createIR,
   hashIR,
   evaluateIR,
   planPatch,
   applyPatch,
   undoPatch,
-  extractAnchors,
   saveEntityAnchor,
   restoreEntityAnchor,
+  materializeIRToScene,
 } from './ir.js';
 export type {
   IRDocument,
@@ -140,17 +102,16 @@ export type {
 export {
   mountViewer,
   defineGelatinElement,
-  renderSoftware,
-  analyzeCoverage,
-  encodePNG,
   OrbitCameraController,
-  WebGl2FallbackRenderer,
 } from './viewer.js';
+export { renderSoftware, analyzeCoverage } from './software.js';
 export type {
+  WebGl2FallbackRenderer,
   ViewerBackend,
   ViewerQuality,
   MountViewerOptions,
   ViewerHandle,
+  FallbackTelemetry,
   GelatinViewerElement,
   CameraState,
   CameraPose,
@@ -161,7 +122,6 @@ export type {
   ProjectResult,
   InspectOptions,
   InspectResult,
-  NormalizedEnvironment,
   SoftwareRenderResult,
   CoverageReport,
 } from './viewer.js';
@@ -172,12 +132,7 @@ export {
   loadSpatialWasm,
   loadAllWasm,
   erodeHeightfieldWasm,
-  buildInvoluteGearWasm,
-  buildSdfMeshWasm,
   poissonScatterWasm,
-  checkOverlapsWasm,
-  capsuleSweepHeightfieldWasm,
-  selectExecutionBackend,
   setWasmBaseUrl,
   isWasmLoaded,
 } from './wasm.js';
@@ -185,103 +140,12 @@ export {
 export {
   sampleOceanHeight,
   sampleOceanState,
-  AOV_MODES,
-  ENVIRONMENT_PRESETS,
 } from './gpu.js';
 export type {
   AOVModeName,
-  EnvironmentPresetName,
-  EnvironmentPreset,
-  EnvironmentConfig,
   GpuLoadError,
   LightDesc,
-  PbrMaterialDesc,
   OceanState,
+  RenderObjectInput,
   RenderSceneInput,
 } from './gpu.js';
-
-import type { MeshData, NumericArray, Quat, QuatInput, RenderLayer, SourceTag, Vec3, Vec3Input } from './core.js';
-import type { MaterialDesc } from './field.js';
-import type { EnvironmentConfig, EnvironmentPresetName, LightDesc, PbrMaterialDesc, RenderSceneInput } from './gpu.js';
-
-export interface SceneAddOptions {
-  name?: string;
-  pos?: Vec3Input;
-  position?: Vec3Input;
-  rot?: Vec3Input;
-  rotation?: Vec3Input;
-  scale?: Vec3Input | number;
-  quat?: QuatInput | null;
-  quaternion?: QuatInput | null;
-  matrix?: NumericArray;
-  layer?: RenderLayer;
-  pickId?: number;
-  castShadow?: boolean;
-  receiveShadow?: boolean;
-  visible?: boolean;
-  skinIndex?: number | null;
-  morphWeights?: NumericArray;
-  sourceTag?: SourceTag;
-}
-
-export interface SceneObjectEntry {
-  id: string;
-  pickId: number;
-  mesh: MeshData;
-  material: PbrMaterialDesc | MaterialDesc;
-  materialIndex: number;
-  transform: { pos: Vec3; rot: Vec3; scale: Vec3; quat: Quat | null };
-  matrix: Float32Array;
-  layer: RenderLayer;
-  castShadow: boolean;
-  receiveShadow: boolean;
-  visible: boolean;
-  sourceTag: SourceTag;
-}
-
-export interface SceneScatterOptions {
-  pickId?: number;
-  boundsRadius?: number;
-  maxDistance?: number;
-  castShadow?: boolean;
-  alphaCutout?: number;
-}
-
-export interface SceneScatterEntry {
-  id: string;
-  pickId: number;
-  mesh: MeshData;
-  materialIndex: number;
-  material: PbrMaterialDesc | MaterialDesc;
-  compact32: ArrayBuffer;
-  records: ArrayBuffer;
-  buffer: ArrayBuffer;
-  count: number;
-  boundsRadius: number;
-  maxDistance: number;
-  castShadow: boolean;
-  alphaCutout: number;
-}
-
-/** Declarative Gelatin 4 scene builder returned by `createScene()`. */
-export interface GelatinScene extends RenderSceneInput {
-  environment: EnvironmentConfig | EnvironmentPresetName;
-  objects: SceneObjectEntry[];
-  materials: Array<PbrMaterialDesc | MaterialDesc>;
-  scatterLayers: SceneScatterEntry[];
-  lights: LightDesc[];
-  addMaterial(matDesc: PbrMaterialDesc | MaterialDesc): number;
-  add(id: string, mesh: MeshData, material: PbrMaterialDesc | MaterialDesc | number, opts?: SceneAddOptions): SceneObjectEntry;
-  addScatter(
-    id: string,
-    mesh: MeshData,
-    material: PbrMaterialDesc | MaterialDesc | number,
-    compact32Buffer: ArrayBuffer,
-    count: number,
-    opts?: SceneScatterOptions,
-  ): SceneScatterEntry;
-  addLight(light: LightDesc): number;
-}
-
-/** Create a zero-preset composable Gelatin 4 scene ready for `mountViewer()` or `renderSoftware()`. */
-export declare function createScene(environment?: EnvironmentConfig | EnvironmentPresetName): GelatinScene;

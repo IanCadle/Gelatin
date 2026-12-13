@@ -1,31 +1,23 @@
 // @gelatin/engine/geom/terrain — Attribute-rich terrain mesh builder.
 
-import { computeBounds } from '../core/index.mjs';
+import { clamp, computeBounds } from '../core/index.mjs';
+import { validateOpts } from './util.mjs';
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
+export const TERRAIN_OPTS = new Set(['size', 'side', 'waterLevel', 'uvTile']);
 
 /**
  * terrainMesh(heightfield, moisture, curvature, opts)
  * Converts a side x side heightfield into a terrain MeshData with alternating
  * quad diagonals (zero directional shading artifacts), smooth finite-difference
- * normals, and rich per-vertex environmental attributes:
- *   attr[0] = curvature (0..1)
- *   attr[1] = cavityAO_from_moisture_slope (0..1)
- *   attr[2] = shorelineWetness (0..1)
- *   attr[3] = elevationNorm (0..1)
+ * normals, and the same four vertex attributes as every other generator:
+ * curvature, cavity AO (darker in wet, hollow and steep places), wind 0, thickness 1.
+ * Without a moisture map, ground near opts.waterLevel counts as wet.
  */
 export function terrainMesh(heightfield, moisture = null, curvature = null, opts = {}) {
   if (!heightfield || typeof heightfield.length !== 'number') {
     throw new TypeError('terrainMesh requires a heightfield array or Float32Array');
   }
-  const allowedTerrainKeys = new Set(['size', 'side', 'waterLevel', 'uvTile']);
-  for (const k of Object.keys(opts || {})) {
-    if (!allowedTerrainKeys.has(k)) {
-      throw new TypeError(`terrainMesh: unknown option "${k}". Valid options: ${[...allowedTerrainKeys].join(', ')}`);
-    }
-  }
+  validateOpts('terrainMesh', opts, TERRAIN_OPTS);
   const {
     size = 120,
     side: explicitSide,
@@ -40,8 +32,8 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
   if (explicitSide === undefined && side * side !== heightfield.length) {
     throw new RangeError(`terrainMesh: heightfield length (${heightfield.length}) is not a square; pass explicit opts.side`);
   }
-  if (!Number.isInteger(side) || side < 2 || heightfield.length < side * side) {
-    throw new RangeError(`terrainMesh requires at least side*side (${side * side}) heightfield samples with side >= 2`);
+  if (!Number.isInteger(side) || side < 2 || heightfield.length !== side * side) {
+    throw new RangeError(`terrainMesh: heightfield has ${heightfield.length} heights, which is not a ${side} x ${side} square`);
   }
 
   const vCount = side * side;
@@ -53,16 +45,11 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
   const step = size / (side - 1);
   const half = size * 0.5;
 
-  let minY = Infinity, maxY = -Infinity;
   for (let i = 0; i < vCount; i++) {
-    const h = heightfield[i];
-    if (!Number.isFinite(h)) {
-      throw new RangeError(`terrainMesh: heightfield[${i}] is not a finite number (${h})`);
+    if (!Number.isFinite(heightfield[i])) {
+      throw new RangeError(`terrainMesh: heightfield[${i}] is not a finite number (${heightfield[i]})`);
     }
-    if (h < minY) minY = h;
-    if (h > maxY) maxY = h;
   }
-  const elevSpan = Math.max(maxY - minY, 1e-4);
 
   // Detect if curvature array contains signed values so we map cleanly to 0..1
   let hasNegCurv = false;
@@ -141,17 +128,11 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
         1.0
       );
 
-      const shorelineWetness = y <= waterLevel
-        ? 1.0
-        : clamp(Math.pow(clamp(1 - (y - waterLevel) / 1.85, 0, 1), 1.45) + moistVal * 0.15 * clamp(1 - (y - waterLevel) / 3.5, 0, 1), 0, 1);
-
-      const elevationNorm = clamp((y - minY) / elevSpan, 0, 1);
-
       const aOff = idx * 4;
       attributes[aOff] = curvVal;
       attributes[aOff + 1] = cavityAO;
-      attributes[aOff + 2] = shorelineWetness;
-      attributes[aOff + 3] = elevationNorm;
+      attributes[aOff + 2] = 0;
+      attributes[aOff + 3] = 1;
     }
   }
 

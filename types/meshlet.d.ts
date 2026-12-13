@@ -5,32 +5,11 @@
  * procedural high-poly meshlet benchmark generator, and baseline WebGPU 1.0 indirect-draw runtime.
  */
 
-import type { MeshData, NumericArray, QuatInput, Vec3, Vec3Input } from './core.js';
-import type { PbrMaterialDesc, RenderCameraInput, WebGpuCinemaRenderer } from './gpu.js';
+import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from './core.js';
+import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export declare const MESHLET_VERTEX_STRIDE_FLOATS: 12;
-export declare const MESHLET_VERTEX_STRIDE_BYTES: 48;
-export declare const MESHLET_DESC_FLOATS: 20;
-export declare const MESHLET_DESC_BYTES: 80;
-export declare const MESHLET_INSTANCE_BYTES: 96;
-
-export type MeshletVizMode = 'beauty' | 'clusters' | 'meshlets' | 'nanite' | 'lod' | 'heatmap' | 0 | 1 | 2;
-export type MeshletColorInput = Vec3 | readonly number[] | string | number;
-
-export declare const MESHLET_VIZ_MODES: Readonly<{
-  beauty: 0;
-  clusters: 1;
-  lod: 2;
-}>;
-
-export declare const MESHLET_OBJECT_CULL_WGSL: string;
-export declare const MESHLET_CULL_WGSL: string;
-export declare const MESHLET_SHADOW_WGSL: string;
-export declare const MESHLET_PICK_WGSL: string;
-export declare const MESHLET_RENDER_WGSL: string;
-export declare const HIZ_COPY_WGSL: string;
-export declare const HIZ_DOWN_WGSL: string;
+export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
 
 export interface MeshletBuildOptions {
   /** Maximum triangles per meshlet cluster (`4..128`, default `64`). */
@@ -83,29 +62,20 @@ export interface MeshletAsset {
   readonly stats: MeshletHierarchyStats;
 }
 
-export interface MeshletInstanceDesc {
-  /** Index into `assets[]` when multiple meshlet assets are attached (default `0`). */
+/** One placed copy. Other keys warn; the old names `position`, `rotation`, `baseColor`, `albedo` and `metalness` are gone. */
+export interface MeshletInstanceDesc extends TransformInput {
+  /** Reported by `pickAt`. */
+  id?: string;
+  /** Index into `assets` (default 0). */
   assetIndex?: number;
-  pos?: Vec3Input;
-  position?: Vec3Input;
-  rot?: Vec3Input;
-  rotation?: Vec3Input;
-  quat?: QuatInput;
-  scale?: Vec3Input | number;
-  matrix?: NumericArray;
-  /** Scene or local material index (default `0`). */
-  materialId?: number;
-  /** Alias for `materialId`. */
+  /** Index in the runtime's own `materials`, or else in `scene.materials` (default 0). */
   materialIndex?: number;
-  /** Optional per-instance linear/hex/sRGB base color override (packed into GPU instance slot). */
-  color?: MeshletColorInput;
-  baseColor?: MeshletColorInput;
-  albedo?: MeshletColorInput;
-  /** Optional per-instance roughness override (`0.03..0.98`). */
+  /** Another name for `materialIndex`. */
+  materialId?: number;
+  /** Override the material's colour, roughness or metallic for this copy. */
+  color?: ColorInput;
   roughness?: number;
-  /** Optional per-instance metallic override (`0..1`). */
   metallic?: number;
-  metalness?: number;
   pickId?: number;
   errorScale?: number;
   lodBias?: number;
@@ -165,13 +135,11 @@ export interface MeshletStats {
 export interface MeshletAttachOptions {
   /** One or more `MeshletAsset` hierarchies built by `buildMeshletHierarchy()`. */
   assets?: MeshletAsset | readonly MeshletAsset[];
-  /** Convenience alias for attaching a single `MeshletAsset`. */
-  asset?: MeshletAsset;
   /** World-space instances sharing the attached meshlet asset(s). */
   instances?: readonly MeshletInstanceDesc[];
-  /** Optional dedicated PBR material descriptors indexed by `instance.materialId`. */
-  materials?: readonly PbrMaterialDesc[];
-  /** Pass ID prefix (default `'meshlet'`). */
+  /** Materials of its own, indexed by `instance.materialIndex`. Left out, instances use `scene.materials`. */
+  materials?: readonly RenderMaterialInput[];
+  /** Name of the runtime, also in pick results. Default: a free `'meshlet_<n>'`. */
   id?: string;
   /** Visualization mode: `'beauty'` (`0`), `'clusters'` (`1`), or `'lod'` (`2`). */
   vizMode?: MeshletVizMode;
@@ -190,6 +158,10 @@ export interface MeshletAttachOptions {
   useSceneMaterials?: boolean;
   /** Face culling mode for meshlet render & shadow passes (default `'back'`). */
   cullMode?: 'none' | 'front' | 'back';
+  /** Short for `cullMode: 'none'`. */
+  doubleSided?: boolean;
+  /** Most clusters drawn at once. `readStats().overflow` counts what did not fit. */
+  maxVisibleClusters?: number;
 }
 
 export interface MeshletRuntimeState {
@@ -212,6 +184,7 @@ export interface MeshletRuntimeState {
 
 /** Live GPU runtime controller managing compute Cluster-LOD culling, Hi-Z occlusion, CSM shadow casting, and indirect rendering. */
 export interface MeshletRuntimeController {
+  readonly id: string;
   readonly attached: boolean;
   /** `true` when attached to a WebGPU renderer; `false` on WebGL 2 or Software fallback. */
   readonly supported: boolean;
@@ -225,27 +198,16 @@ export interface MeshletRuntimeController {
   setCastShadow(enabled: boolean): boolean;
   setOcclusionCulling(enabled: boolean): boolean;
   updateInstances(nextInstances: readonly MeshletInstanceDesc[]): void;
-  updateMaterial(index: number, desc: Partial<PbrMaterialDesc>): boolean;
+  /** Change one of the runtime's own materials. Those of the scene are changed with the viewer's `updateMaterial`. */
+  updateMaterial(index: number, patch: Partial<MaterialInput>): boolean;
+  /** Wait until the pictures of its own materials are loaded. */
+  whenTexturesReady(): Promise<void>;
+  /** What could not be loaded for its own materials. */
+  getLoadErrors(): GpuLoadError[];
   getState(): MeshletRuntimeState;
   /** Read back live GPU culling & cluster-LOD counters asynchronously via mapped staging buffer. */
   readStats(): Promise<MeshletStats>;
   dispose(): void;
-}
-
-export interface HighPolyMeshletDemoOptions {
-  preset?: 'sculpture' | 'canyon';
-  /** Target triangle count (`512..1_000_000`, default `120_000`). */
-  targetTriangles?: number;
-  /** Canyon width/depth in metres (default `24`). */
-  size?: number;
-  /** Surface relief amplitude. */
-  detailAmp?: number;
-  /** Torus sculpture major radius (default `2.4`). */
-  radius?: number;
-  /** Torus sculpture tube radius (default `0.85`). */
-  tube?: number;
-  segmentsU?: number;
-  segmentsV?: number;
 }
 
 /** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG using Garland-Heckbert QEM simplification. */
@@ -267,7 +229,7 @@ export declare function attachMeshletRuntime(
 export declare function attachMeshletRuntime(
   renderer: ViewerHandle | WebGpuCinemaRenderer,
   assetOrAssets: MeshletAsset | readonly MeshletAsset[],
-  opts?: Omit<MeshletAttachOptions, 'asset' | 'assets'>,
+  opts?: Omit<MeshletAttachOptions, 'assets'>,
 ): MeshletRuntimeController;
 
 export interface SplitMeshIntoTilesOptions {
@@ -282,14 +244,8 @@ export interface TiledMeshletAssetsResult {
   tileCount: number;
 }
 
-/** Split a large mesh (e.g. terrain) into an XZ grid of tile meshes for per-tile Cluster-LOD cuts. */
-export declare function splitMeshIntoTiles(mesh: MeshData, opts?: SplitMeshIntoTilesOptions): MeshData[];
-
 /** Split a large mesh into XZ tiles and build an independent `MeshletAsset` hierarchy per tile. */
 export declare function buildTiledMeshletAssets(
   mesh: MeshData,
   opts?: SplitMeshIntoTilesOptions & MeshletBuildOptions,
 ): TiledMeshletAssetsResult;
-
-/** Generate a zero-asset 100K–500K+ triangle procedural sculpture or canyon mesh for meshlet benchmarking. */
-export declare function createHighPolyMeshletDemoMesh(opts?: HighPolyMeshletDemoOptions): MeshData;

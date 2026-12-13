@@ -1,42 +1,21 @@
 /**
  * @module @gelatin/engine/viewer
  * Unified interactive 3D viewer (`mountViewer`), `<gelatin-viewer>` Shadow-DOM Custom Element,
- * accessible `OrbitCameraController`, WebGL 2 fallback renderer, and zero-GPU deterministic
- * software rasterizer (`renderSoftware`, `analyzeCoverage`, `encodePNG`).
+ * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { Bounds, MeshData, NumericArray, RenderLayer, TransformTRS, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
-  AOVModeName,
-  CustomComputePassDesc,
-  CustomComputePassHandle,
-  CustomPickPassDesc,
-  CustomPickPassHandle,
-  CustomRenderPassDesc,
-  CustomRenderPassHandle,
-  CustomShadowPassDesc,
-  CustomShadowPassHandle,
-  EnvironmentConfig,
-  EnvironmentPreset,
-  EnvironmentPresetName,
-  ExternalTextureSource,
-  GpuBenchmarkResult,
-  GpuLoadError,
-  HdriEnvironment,
-  HdriSource,
-  LightDesc,
-  PbrMaterialDesc,
-  RenderCameraInput,
-  RenderSceneInput,
-  WebGpuCinemaRenderer,
+  AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
+  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
+  HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
 } from './gpu.js';
+import type {
+  GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
+} from './webgpu.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
-
-export declare const AOV_HOTKEY_MODES: readonly AOVModeName[];
-export declare const ENVIRONMENT_PRESETS: Readonly<Record<EnvironmentPresetName, EnvironmentPreset>>;
-export declare const WEBGL2_AOV_MODES: Readonly<Record<AOVModeName, number>>;
 
 export interface CameraState {
   eye: Vec3;
@@ -56,7 +35,6 @@ export interface CameraState {
   projGL: Float32Array;
   viewProjReversedZ: Float32Array;
   viewProjGL: Float32Array;
-  frustumPlanes: Vec4[];
 }
 
 export interface CameraPose {
@@ -84,6 +62,8 @@ export interface OrbitCameraOptions extends CameraPose {
   damping?: number;
   enableAovHotkeys?: boolean;
   reducedMotion?: boolean;
+  /** Gets what is wrong with a setting or a pose, as text. Left out, it goes to the console. */
+  onWarning?: (message: string) => void;
 }
 
 export interface OrbitCameraCallbacks {
@@ -128,7 +108,7 @@ export declare class OrbitCameraController {
   frameBounds(
     boundsInput: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null,
     padding?: number,
-    opts?: { aspect?: number; yaw?: number; pitch?: number; animate?: boolean; saveHome?: boolean },
+    opts?: { aspect?: number; yaw?: number; pitch?: number; includeWater?: boolean; animate?: boolean; saveHome?: boolean },
   ): CameraState;
   orbit(deltaYaw: number, deltaPitch: number): void;
   zoom(factor: number): void;
@@ -140,21 +120,10 @@ export declare class OrbitCameraController {
   dispose(): void;
 }
 
-export interface PickHit {
-  hit: boolean;
-  pickId: number;
-  id: string | null;
-  objectId: string | null;
-  name: string | null;
-  layer: RenderLayer | null;
-  objectIndex: number;
-  isScatter?: boolean;
-  instanceIndex?: number;
-  depth?: number;
-  normal?: Vec3;
-  worldPos?: Vec3;
-  x: number;
-  y: number;
+/** What is drawn at a pixel. `reason` is set on a miss that means nothing, when no frame could be looked at. */
+export interface PickHit extends GpuPickResult {
+  /** Which of the `setViews` views was hit, when there are any. */
+  view?: number;
 }
 
 export interface AdvanceOptions {
@@ -169,8 +138,14 @@ export interface AdvanceResult {
   rendered: boolean;
 }
 
-export interface ProjectOptions {
+export interface PickOptions {
+  /** `'css'`: x and y are CSS pixels, as pointer events give them. */
   space?: 'backing' | 'css';
+}
+
+export interface ProjectOptions extends PickOptions {
+  /** Which of the `setViews` views (default 0). */
+  view?: number;
 }
 
 export interface ProjectBBoxPx {
@@ -182,7 +157,9 @@ export interface ProjectBBoxPx {
   height: number;
 }
 
+/** Where something is on screen. An unknown object gives `found: false` and NaN numbers. */
 export interface ProjectResult {
+  /** Left out for a world point. */
   found?: boolean;
   id?: string;
   x: number;
@@ -208,15 +185,20 @@ export interface InspectedObject {
   bboxPx: ProjectBBoxPx | null;
   screenCoveragePct: number;
   distance: number;
-  inShadowRange: boolean;
+  inShadowRange: boolean | null;
 }
 
+/** What is on screen, as data. A value that could not be found out is null, and `unknown` says why. */
 export interface InspectResult {
   backend: ViewerBackend;
   width: number;
   height: number;
   dpr: number;
   time: number;
+  /** Whether the picture these numbers describe was really drawn. */
+  drawn: boolean;
+  /** Field name and why it is null: `pixels`, `fps`, `inShadowRange`. */
+  unknown: Record<string, string>;
   camera: {
     eye: Vec3;
     target: Vec3;
@@ -227,9 +209,10 @@ export interface InspectResult {
   telemetry: {
     drawCalls: number;
     triangles: number;
-    frameMsP50: number;
-    vramMB: number;
-    fps: number;
+    frameMsP50: number | null;
+    vramMB: number | null;
+    /** From the time between frames. */
+    fps: number | null;
     aovMode: AOVModeName;
   };
   objectCount: number;
@@ -253,6 +236,7 @@ export interface ViewerCapabilities {
   [key: string]: unknown;
 }
 
+/** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
 export interface ViewerTelemetry {
   backend: ViewerBackend;
   quality: ViewerQuality;
@@ -262,11 +246,29 @@ export interface ViewerTelemetry {
   dpr: number;
   paused: boolean;
   reducedMotion: boolean;
-  drawCalls?: number;
-  triangles?: number;
-  frameTimeMs?: number;
-  fps?: number;
-  [key: string]: unknown;
+  fps: number | null;
+  frameMsP50: number | null;
+  frameMsP95: number | null;
+  cpuSubmitMs: number;
+  drawCalls: number;
+  triangles: number;
+  totalInstances: number;
+  deviceLost: boolean;
+  /** From here on WebGPU only. */
+  culledInstances?: number;
+  batches?: number;
+  customPasses?: number;
+  vramEstimateMB?: number;
+  msaa?: number;
+  ssao?: boolean;
+  ssgi?: boolean;
+  ssr?: boolean;
+  taa?: boolean;
+  hdri?: boolean;
+  shadowCascades?: number;
+  /** The software renderer draws at this size and stretches the picture. */
+  renderWidth?: number;
+  renderHeight?: number;
 }
 
 export interface CapturePngOptions {
@@ -276,12 +278,19 @@ export interface CapturePngOptions {
   useSoftware?: boolean;
 }
 
+/**
+ * PNG bytes. `backend` says what drew them: software steps in when the canvas cannot be drawn or read, and `reason` then says why.
+ */
+export type CapturedPng = Uint8Array & { backend: ViewerBackend; reason?: string };
+
 export interface SetSceneOptions {
   autoFrame?: boolean;
   padding?: number;
 }
 
-export type SceneFactory = (viewer: ViewerHandle) => RenderSceneInput | Promise<RenderSceneInput>;
+/** Anything `setScene` takes. */
+export type SceneSource = RenderSceneInput | readonly RenderObjectInput[] | MeshData | null;
+export type SceneFactory = (viewer: ViewerHandle) => SceneSource | Promise<SceneSource>;
 
 export interface MountViewerOptions {
   preferredBackend?: 'auto' | ViewerBackend;
@@ -290,7 +299,7 @@ export interface MountViewerOptions {
   maxDpr?: number;
   shadowSize?: number;
   softwareMaxDim?: number;
-  environment?: EnvironmentConfig | EnvironmentPresetName;
+  environment?: EnvironmentInput | PresetName;
   aov?: AOVModeName;
   antialias?: boolean;
   msaa?: 1 | 4;
@@ -317,7 +326,6 @@ export interface MountViewerOptions {
   ariaLabel?: string;
   debug?: boolean;
   alphaMode?: 'opaque' | 'premultiplied';
-  picking?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
@@ -326,56 +334,73 @@ export interface MountViewerOptions {
   onDeviceRestored?: () => void;
 }
 
+export interface ViewInput {
+  /** `[x, y, width, height]` from 0 to 1, from the top left corner of the canvas. */
+  rect: readonly [number, number, number, number];
+  /** Left out: the main camera, which the pointer moves. */
+  camera?: CameraPose;
+}
+
 /** Mounted interactive Gelatin 4 viewer handle. */
-export interface ViewerHandle {
+export interface ViewerHandle extends SceneEdits {
   readonly backend: ViewerBackend;
   readonly canvas: HTMLCanvasElement;
   readonly renderer: WebGpuCinemaRenderer | WebGl2FallbackRenderer | Record<string, unknown>;
   capabilities(): ViewerCapabilities;
-  setScene(sceneOrFactory: RenderSceneInput | SceneFactory | null, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
-  /** Wait until all asynchronous external material texture uploads have finished. */
+  /** Show another scene. Resolves to it, or to null when a later call took over. */
+  setScene(sceneOrFactory: SceneSource | Promise<SceneSource> | SceneFactory, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
+  /** Wait until every picture of the materials is loaded. */
   whenTexturesReady(): Promise<void>;
   whenHdriReady(): Promise<HdriEnvironment | null>;
-  setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
+  setHDRI(source: HdriSource | null, opts?: HdriOptions): Promise<HdriEnvironment | null>;
   setTAA(enabled: boolean): Promise<void>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   resetTAA(): void;
-  expandShadowBounds(center: Vec3Input, radius: number): void;
+
+  /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
+  add(object: RenderObjectInput): boolean;
+  remove(ref: string | number): boolean;
+  setLights(lights: readonly LightDesc[]): void;
+  updateLights(lights: readonly LightDesc[]): void;
+  updateLights(index: number, light: Partial<LightDesc>): boolean;
+  /** Parts left out keep their value; naming a preset starts from that preset. */
+  setEnvironment(env: EnvironmentInput | PresetName): void;
+  setAOVMode(mode: AOVModeName | number): void;
+
+  pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
+
+  /**
+   * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
+   * The software renderer keeps them in the scene but does not show them, and says so once.
+   */
+  drawLines(id: string, points: ReadonlyArray<Vec3Input> | NumericArray, opts?: {
+    color?: ColorInput;
+    /** Join the last point to the first. */
+    closed?: boolean;
+    /** Every two points are a line of their own. */
+    pairs?: boolean;
+  }): boolean;
+  /** Show several cameras in one canvas, drawn in order. An empty list shows the main camera alone. WebGPU only; the others warn and return false. */
+  setViews(views: readonly ViewInput[] | null): boolean;
+  /**
+   * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
+   * it again. On WebGL 2 and software it is drawn in software, so keep it small there. Null when nothing was drawn.
+   * After the graphics card was lost the picture is gone: draw it and set it again.
+   */
+  renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;
+  runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
+
+  // For custom passes. On WebGL 2 and software they warn and return null, false or nothing.
+  registerShadowBounds: WebGpuCinemaRenderer['registerShadowBounds'];
+  unregisterShadowBounds: WebGpuCinemaRenderer['unregisterShadowBounds'];
   requestDepthResolve(enable?: boolean): void;
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array | null;
   hasValidPrevDepth(): boolean;
-  /** Return the WebGPU main scene bind group layout (null on WebGL 2 / software). */
   getMainSceneBindGroupLayout(): GPUBindGroupLayout | null;
-  /** Return the WebGPU main scene bind group (null on WebGL 2 / software). */
   getMainSceneBindGroup(): GPUBindGroup | null;
-  /** Return the WebGPU frame uniform buffer (null on WebGL 2 / software). */
   getFrameBuffer(): GPUBuffer | null;
-  /** Return active MSAA sample count (`1` or `4`). */
   getMsaaCount(): number;
-  updateMaterial(idOrIndex: string | number, patch: Partial<PbrMaterialDesc>): boolean;
-  setUniform(matIdOrIndex: string | number, nameOrMap: string | Record<string, number | readonly number[] | boolean>, value?: number | readonly number[] | boolean): boolean;
-  updateTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
-  updateObjectTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
-  add(object: NonNullable<RenderSceneInput['objects']>[number]): boolean;
-  addObject(object: NonNullable<RenderSceneInput['objects']>[number]): boolean;
-  remove(idOrIndex: string | number): boolean;
-  removeObject(idOrIndex: string | number): boolean;
-  setVisible(idOrIndex: string | number, visible: boolean): boolean;
-  setMesh(idOrIndex: string | number, mesh: MeshData): boolean;
-  updateMesh(idOrIndex: string | number, mesh: MeshData): boolean;
-  setTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
-  updateTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
-  pickAt(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
-  pick(x: number, y: number, opts?: ProjectOptions): Promise<PickHit>;
-  setLights(lights: readonly LightDesc[]): void;
-  updateLights(lights: readonly LightDesc[]): void;
-  updateLights(index: number, lightDesc: Partial<LightDesc>): void;
-  updateSkinMatrices(skinIndex: number, jointMatricesFloat32: NumericArray): boolean;
-  updateMorphWeights(objectIndex: number, weights: NumericArray): boolean;
-  runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
-  setEnvironment(envPatch: EnvironmentConfig | EnvironmentPresetName): void;
-  setAOVMode(mode: AOVModeName | number): void;
   addComputePass(passDef: CustomComputePassDesc): CustomComputePassHandle | null;
   addComputePass(id: string, passOpts: Omit<CustomComputePassDesc, 'id'>): CustomComputePassHandle | null;
   addRenderPass(passDef: CustomRenderPassDesc): CustomRenderPassHandle | null;
@@ -387,36 +412,39 @@ export interface ViewerHandle {
   removePickPass(id: string): void;
   removeCustomPass(id: string): void;
   clearCustomPasses(): void;
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+
+  /** Point the camera at the scene, at an object (its id or name), at given bounds, or at the scene with another padding. Null for an unknown object. */
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   getCamera(): CameraState;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   getTelemetry(): ViewerTelemetry;
-  /** Advance deterministic viewer clock by `seconds`, invoke `onTick`, and force-render a frame. */
+  /** Move the clock by `seconds`, run `onTick` and draw. `rendered` is false when no frame was drawn. */
   advance(seconds?: number, opts?: AdvanceOptions): Promise<AdvanceResult>;
-  /** Project a world-space `[x, y, z]` point or semantic object ID/index to backing or CSS screen pixels. */
-  project(idOrPoint: string | number | Vec3Input, opts?: ProjectOptions): ProjectResult;
-  /** Return a structured GPU-truth diagnostic snapshot of objects, coverage, warnings, and load errors. */
+  /** Where a world point, or an object given by id, name or pick id, is on screen. */
+  project(objectOrPoint: string | number | Vec3Input, opts?: ProjectOptions): ProjectResult;
+  /** Draw a frame and describe it: objects, coverage, warnings and load errors. With `setViews`, as the first view shows them. */
   inspect(opts?: InspectOptions): InspectResult;
-  capturePNG(opts?: CapturePngOptions): Promise<Uint8Array>;
+  /** A picture of what is shown. One drawn in software shows the main camera only. Rejects after `dispose()`. */
+  capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
   dispose(): void;
 }
 
-/** `<gelatin-viewer>` Shadow-DOM Custom Element interface. */
+/** `<gelatin-viewer>` element. `src` is a scene or a planner document as `.json`, or a module that exports a scene. */
 export interface GelatinViewerElement extends HTMLElement {
   readonly viewer: ViewerHandle | null;
-  setScene(sceneOrFactory: RenderSceneInput | SceneFactory | null, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
-  setEnvironment(envPatch: EnvironmentConfig | EnvironmentPresetName): void;
+  setScene(sceneOrFactory: SceneSource | Promise<SceneSource> | SceneFactory, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
+  setEnvironment(env: EnvironmentInput | PresetName): void;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   setAOVMode(mode: AOVModeName | number): void;
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
-  capturePNG(opts?: CapturePngOptions): Promise<Uint8Array>;
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+  capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
 }
 
 export interface RenderSoftwareOptions {
   width?: number;
   height?: number;
   aov?: AOVModeName;
-  environment?: EnvironmentConfig | EnvironmentPresetName | null;
+  environment?: EnvironmentInput | PresetName | null;
   time?: number;
 }
 
@@ -474,89 +502,61 @@ export interface CoverageReport {
   byId: Record<string, CoverageObjectReport>;
 }
 
-/** WebGL 2 fallback renderer supporting PBR, custom `defineMaterial()` GLSL 300 es, shadows, and AOVs. */
-export declare class WebGl2FallbackRenderer {
+/** Numbers of the last frame of a fallback, with the names that `GpuTelemetry` gives them. */
+export interface FallbackTelemetry {
+  backend: 'webgl2' | 'software';
+  width: number;
+  height: number;
+  fps: number | null;
+  frameMsP50: number | null;
+  frameMsP95: number | null;
+  cpuSubmitMs: number;
+  drawCalls: number;
+  triangles: number;
+  totalInstances: number;
+  aovMode: AOVModeName;
+  deviceLost: boolean;
+}
+
+/** What `viewer.renderer` is on WebGL 2. What it does not draw is named once in a warning. */
+export interface WebGl2FallbackRenderer extends SceneEdits {
   canvas: HTMLCanvasElement | null;
   backend: 'webgl2';
   width: number;
   height: number;
 
-  constructor(canvasOrOpts?: HTMLCanvasElement | Record<string, unknown> | null, opts?: Record<string, unknown>);
   init(canvas?: HTMLCanvasElement | null, opts?: Record<string, unknown>): Promise<this>;
+  readonly deviceLost: boolean;
+  readonly lightCount: number;
   capabilities(): Record<string, unknown>;
-  setScene(scene: RenderSceneInput | null): void;
+  setScene(scene: SceneSource): void;
   whenTexturesReady(): Promise<void>;
-  whenHdriReady(): Promise<HdriEnvironment | null>;
-  setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
-  setTAA(enabled: boolean): Promise<void>;
-  setSSR(enabled: boolean, strength?: number): Promise<void>;
-  resetTAA(): void;
-  expandShadowBounds(center: Vec3Input, radius: number): void;
-  requestDepthResolve(enable?: boolean): void;
-  getResolvedDepthView(): GPUTextureView | null;
-  getPrevViewProj(): Float32Array | null;
-  hasValidPrevDepth(): boolean;
-  updateMaterial(idOrIndex: string | number, patch: Partial<PbrMaterialDesc>): boolean;
-  setUniform(matIdOrIndex: string | number, nameOrMap: string | Record<string, number | readonly number[] | boolean>, value?: number | readonly number[] | boolean): boolean;
-  updateTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
-  updateObjectTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
-  setVisible(idOrIndex: string | number, visible: boolean): boolean;
-  addObject(obj: NonNullable<RenderSceneInput['objects']>[number]): number;
-  removeObject(idOrIndex: string | number): boolean;
-  updateMesh(idOrIndex: string | number, mesh: MeshData): boolean;
-  setMesh(idOrIndex: string | number, mesh: MeshData): boolean;
-  updateTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
-  setTexture(matIdOrIndex: string | number, slotOrSrc: string | ExternalTextureSource | null, maybeSrc?: ExternalTextureSource | null): boolean;
+  /** What could not be loaded since the last `setScene`. */
+  getLoadErrors(): GpuLoadError[];
+  /** Add a copy of `object`. False, with a warning that says why, when it cannot be added. */
+  addObject(object: RenderObjectInput): boolean;
+  removeObject(ref: string | number): boolean;
   setLights(lights?: readonly LightDesc[]): void;
-  updateLights(lightsOrIdx?: readonly LightDesc[] | number, maybeDesc?: Partial<LightDesc>): void;
-  updateSkinMatrices(skinOrMeshIndex: number, jointMatrices: NumericArray): boolean;
-  updateMorphWeights(objectIndex: number, weights: NumericArray): boolean;
-  setEnvironment(envPatch: EnvironmentConfig | EnvironmentPresetName): void;
-  setAOVMode(mode: AOVModeName | number): void;
+  updateLights(lights: readonly LightDesc[]): void;
+  updateLights(index: number, light: Partial<LightDesc>): boolean;
+  updateLight(index: number, light: Partial<LightDesc>): boolean;
+  /** Whether the sun's shadows reached this point in the last frame; null without a frame or a sun shadow. */
+  isInShadowRange(point: Vec3Input): boolean | null;
+  setEnvironment(env: EnvironmentInput | PresetName): void;
+  setAOVMode(mode: AOVModeName | number): boolean;
   resize(width: number, height: number, dpr?: number): void;
   render(camera: RenderCameraInput, timeSec?: number): boolean;
   pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit>;
-  getTelemetry(): Record<string, unknown>;
+  getTelemetry(): FallbackTelemetry;
   dispose(): void;
 }
 
 /** Mount a unified Gelatin 4 viewer into a container element or CSS selector (WebGPU -> WebGL 2 -> Software). */
 export declare function mountViewer(
   container: HTMLElement | HTMLCanvasElement | string,
-  sceneOrFactory?: RenderSceneInput | SceneFactory | null,
+  sceneOrFactory?: SceneSource | Promise<SceneSource> | SceneFactory,
   opts?: MountViewerOptions,
 ): Promise<ViewerHandle>;
 
 /** Register the `<gelatin-viewer>` Shadow-DOM Custom Element (safe no-op in SSR/Node). */
 export declare function defineGelatinElement(tagName?: string): (new () => GelatinViewerElement) | null;
-
-export declare function extractFrustumPlanes(m: NumericArray): Vec4[];
-export declare function resolveBounds(input: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null | undefined): Bounds;
-export interface NormalizedEnvironment extends Required<Omit<EnvironmentPreset, 'preset' | 'sunDirection' | 'sunDir' | 'fogColor' | 'windStrength' | 'cyclorama'>> {
-  preset: EnvironmentPresetName;
-  sunDirection: Vec3;
-  sunDir: Vec3;
-  fogColor: Vec3;
-  windStrength: number;
-  cyclorama: boolean;
-}
-
-export declare function normalizeEnvironment(envInput?: EnvironmentConfig | EnvironmentPresetName, currentBase?: NormalizedEnvironment | null): NormalizedEnvironment;
-export declare function normalizeMaterial(matInput?: PbrMaterialDesc, layerHint?: RenderLayer): Record<string, unknown>;
-
-/** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */
-export declare function renderSoftware(
-  scene: RenderSceneInput | null,
-  camera?: RenderCameraInput | CameraState | null,
-  opts?: RenderSoftwareOptions,
-): SoftwareRenderResult;
-
-/** Compute per-object viewport pixel coverage, occlusion, and edge-clipping diagnostics from `pickIds`. */
-export declare function analyzeCoverage(
-  pickIds: Uint32Array,
-  idMap?: Map<number, unknown> | RenderSceneInput | readonly unknown[] | Record<string, unknown> | null,
-  opts?: CoverageAnalysisOptions,
-): CoverageReport;
-
-/** Zero-dependency RGBA PNG encoder returning a valid PNG byte stream (`Uint8Array`). */
-export declare function encodePNG(rgba: Uint8ClampedArray | Uint8Array | readonly number[], width: number, height: number): Uint8Array;

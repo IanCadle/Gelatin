@@ -1,9 +1,9 @@
 // @gelatin/engine/field/emit-glsl — CSE-deduplicated GLSL 300 es (WebGL 2) compiler
 // with tree-shaken helpers matching WGSL and CPU JS math 1:1.
 
-import { analyzeFieldGraph, fmtFloat } from './ast.mjs';
+import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
-const GLSL_TYPE = Object.freeze({
+const GLSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'float',
   vec2: 'vec2',
   vec3: 'vec3',
@@ -55,7 +55,7 @@ const GLSL_HELPER_ORDER = [
   'repeat',
 ];
 
-const GLSL_HELPERS = Object.freeze({
+const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
   pow2_f32: `float g4_pow2_f32(float x) { return x * x; }`,
   pow2_vec2: `vec2 g4_pow2_vec2(vec2 x) { return x * x; }`,
   pow2_vec3: `vec3 g4_pow2_vec3(vec3 x) { return x * x; }`,
@@ -262,11 +262,11 @@ const GLSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `vec3 g4_repeat(vec3 p, vec3 c) {
-  bvec3 active = greaterThan(abs(c), vec3(1e-8));
-  vec3 safeC = mix(vec3(1.0), c, vec3(active));
+  bvec3 isOn = greaterThan(abs(c), vec3(1e-8));
+  vec3 safeC = mix(vec3(1.0), c, vec3(isOn));
   vec3 q = p + safeC * 0.5;
   vec3 rep = mod(q, safeC) - safeC * 0.5;
-  return mix(p, rep, vec3(active));
+  return mix(p, rep, vec3(isOn));
 }`,
 });
 
@@ -451,15 +451,8 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
-        const tags = graph.keyToTags.get(node.key);
-        if (tags && tags.length > 0) {
-          const desc = tags.map((st) => {
-            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
-            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
-            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
-          }).join(', ');
-          lines.push(`  // @tag ${desc}`);
-        }
+        const tags = tagComment(graph.keyToTags.get(node.key));
+        if (tags) lines.push(tags);
       }
       lines.push(`  ${GLSL_TYPE[node.type]} ${varName} = ${code};`);
       exprCache.set(node.key, varName);

@@ -3,7 +3,7 @@
 // inflater (via native DecompressionStream), optional BasisLZ/UASTC transcoder hook,
 // and spec-compliant KTX2 RGBA8 encoder.
 
-export const KTX2_MAGIC = new Uint8Array([
+const KTX2_MAGIC = new Uint8Array([
   0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
 
@@ -14,45 +14,16 @@ export const KTX2_SUPERCOMPRESSION = Object.freeze({
   ZLIB: 3,
 });
 
-export const KTX2_DF_MODEL = Object.freeze({
+const KTX2_DF_MODEL = Object.freeze({
   RGBSDA: 1,
   ETC1S: 163,
   UASTC: 166,
 });
 
-export const KTX2_DF_TRANSFER = Object.freeze({
+const KTX2_DF_TRANSFER = Object.freeze({
   UNSPECIFIED: 0,
   LINEAR: 1,
   SRGB: 2,
-});
-
-export const KTX2_VK_FORMATS = Object.freeze({
-  UNDEFINED: 0,
-  R8_UNORM: 9,
-  R8G8_UNORM: 16,
-  R8G8B8_UNORM: 23,
-  R8G8B8_SRGB: 29,
-  R8G8B8A8_UNORM: 37,
-  R8G8B8A8_SRGB: 43,
-  B8G8R8A8_UNORM: 44,
-  B8G8R8A8_SRGB: 50,
-  R16G16B16A16_SFLOAT: 97,
-  BC1_RGB_UNORM_BLOCK: 131,
-  BC1_RGB_SRGB_BLOCK: 132,
-  BC1_RGBA_UNORM_BLOCK: 133,
-  BC1_RGBA_SRGB_BLOCK: 134,
-  BC3_UNORM_BLOCK: 137,
-  BC3_SRGB_BLOCK: 138,
-  BC7_UNORM_BLOCK: 145,
-  BC7_SRGB_BLOCK: 146,
-  ETC2_R8G8B8_UNORM_BLOCK: 147,
-  ETC2_R8G8B8_SRGB_BLOCK: 148,
-  ETC2_R8G8B8A1_UNORM_BLOCK: 149,
-  ETC2_R8G8B8A1_SRGB_BLOCK: 150,
-  ETC2_R8G8B8A8_UNORM_BLOCK: 151,
-  ETC2_R8G8B8A8_SRGB_BLOCK: 152,
-  ASTC_4x4_UNORM_BLOCK: 157,
-  ASTC_4x4_SRGB_BLOCK: 158,
 });
 
 // [gpuFormat, srgb, compressed, decodeKind]
@@ -84,28 +55,23 @@ const VK_FORMAT_TABLE = new Map([
   [158, ['astc-4x4-unorm-srgb', true, true, null]],
 ]);
 
+const MAX_SIDE = 16384; // no GPU takes a larger 2D texture
+
 const textDecoder = new TextDecoder('utf-8');
 
-function toU8(input) {
+export function toUint8View(input) {
   if (input instanceof Uint8Array && input.constructor === Uint8Array) return input;
   if (ArrayBuffer.isView(input)) {
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   }
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
-  throw new TypeError('ktx2: expected ArrayBuffer or ArrayBufferView');
+  throw new TypeError('Expected ArrayBuffer or ArrayBufferView');
 }
 
 function readU64LE(dv, offset) {
   const lo = dv.getUint32(offset, true);
   const hi = dv.getUint32(offset + 4, true);
   return lo + hi * 0x100000000;
-}
-
-function writeU64LE(dv, offset, value) {
-  const lo = value >>> 0;
-  const hi = Math.floor(value / 0x100000000) >>> 0;
-  dv.setUint32(offset, lo, true);
-  dv.setUint32(offset + 4, hi, true);
 }
 
 function float16ToFloat32(h) {
@@ -155,7 +121,6 @@ function decodeBC1BlockColor(dv, off, forceOpaque4Color, allowPunchthroughAlpha,
 function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
-  if (data.byteLength < bxCount * byCount * 8) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(width * height * 4);
   const palR = new Uint8Array(4);
@@ -190,7 +155,6 @@ function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
 function decodeBC3ToRGBA8(data, width, height) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
-  if (data.byteLength < bxCount * byCount * 16) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(width * height * 4);
   const palR = new Uint8Array(4);
@@ -248,26 +212,27 @@ function decodeBC3ToRGBA8(data, width, height) {
   return out;
 }
 
+const PIXEL_BYTES = { rgba8: 4, bgra8: 4, rgb8: 3, rg8: 2, r8: 1, rgba16f: 8 };
+const BLOCK_BYTES = { 'bc1-rgb': 8, 'bc1-rgba': 8, bc3: 16 };
+
 function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   const pixelCount = width * height;
-  if (!decodeKind || pixelCount <= 0) return null;
+  const needed = BLOCK_BYTES[decodeKind]
+    ? Math.ceil(width / 4) * Math.ceil(height / 4) * BLOCK_BYTES[decodeKind]
+    : pixelCount * PIXEL_BYTES[decodeKind];
+  if (data.byteLength < needed) {
+    throw new Error(`Invalid KTX2: a ${width}x${height} ${decodeKind} image needs ${needed} bytes, the file has ${data.byteLength}`);
+  }
 
   if (decodeKind === 'bc1-rgb') return decodeBC1ToRGBA8(data, width, height, false);
   if (decodeKind === 'bc1-rgba') return decodeBC1ToRGBA8(data, width, height, true);
   if (decodeKind === 'bc3') return decodeBC3ToRGBA8(data, width, height);
 
-  if (decodeKind === 'rgba8') {
-    const needed = pixelCount * 4;
-    if (data.byteLength < needed) return null;
-    const out = new Uint8Array(needed);
-    out.set(data.subarray(0, needed));
-    return out;
-  }
+  if (decodeKind === 'rgba8') return data.slice(0, needed);
 
   const out = new Uint8Array(pixelCount * 4);
 
   if (decodeKind === 'bgra8') {
-    if (data.byteLength < pixelCount * 4) return null;
     for (let i = 0; i < pixelCount; i++) {
       const o = i << 2;
       out[o] = data[o + 2];
@@ -279,7 +244,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rgb8') {
-    if (data.byteLength < pixelCount * 3) return null;
     for (let i = 0; i < pixelCount; i++) {
       const s = i * 3;
       const d = i << 2;
@@ -292,7 +256,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rg8') {
-    if (data.byteLength < pixelCount * 2) return null;
     for (let i = 0; i < pixelCount; i++) {
       const s = i << 1;
       const d = i << 2;
@@ -305,7 +268,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'r8') {
-    if (data.byteLength < pixelCount) return null;
     for (let i = 0; i < pixelCount; i++) {
       const v = data[i];
       const d = i << 2;
@@ -318,7 +280,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rgba16f') {
-    if (data.byteLength < pixelCount * 8) return null;
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     for (let i = 0; i < pixelCount * 4; i++) {
       const f = float16ToFloat32(dv.getUint16(i << 1, true));
@@ -327,34 +288,33 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
     }
     return out;
   }
-
-  return null;
 }
 
-async function inflateZlib(bytes) {
-  if (typeof DecompressionStream === 'function') {
-    const ds = new DecompressionStream('deflate');
-    const writer = ds.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    const reader = ds.readable.getReader();
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      total += value.byteLength;
-    }
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      out.set(c, off);
-      off += c.byteLength;
-    }
-    return out;
+// Stops as soon as the data grows past `maxBytes`, the size the file claims for it.
+async function inflateZlib(bytes, maxBytes) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('ktx2: Zlib supercompression requires DecompressionStream("deflate")');
   }
-  throw new Error('ktx2: Zlib supercompression requires DecompressionStream("deflate")');
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(`Invalid KTX2: Zlib level inflates past its claimed ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }
 
 function parseDFD(bytes, dv, offset, length) {
@@ -464,7 +424,7 @@ export function isKTX2(input) {
  * @param {ArrayBuffer | ArrayBufferView} input
  */
 export function parseKTX2Sync(input) {
-  const bytes = toU8(input);
+  const bytes = toUint8View(input);
   if (bytes.byteLength < 80 || !isKTX2(bytes)) {
     throw new Error('Invalid KTX2: missing magic identifier or truncated 80-byte header');
   }
@@ -487,6 +447,9 @@ export function parseKTX2Sync(input) {
   const sgdByteOffset = readU64LE(dv, 64);
   const sgdByteLength = readU64LE(dv, 72);
 
+  if (pixelWidth === 0 || pixelWidth > MAX_SIDE || pixelHeight > MAX_SIDE) {
+    throw new Error(`Invalid KTX2: image is ${pixelWidth}x${pixelHeight} pixels (each side must be 1 to ${MAX_SIDE})`);
+  }
   if (80 + levelCount * 24 > bytes.byteLength) {
     throw new Error(`Invalid KTX2: truncated level index (${levelCount} levels)`);
   }
@@ -538,11 +501,12 @@ export function parseKTX2Sync(input) {
 
   if (basisFormat !== null || supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
     needsTranscoder = true;
-  } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind && mipLevels[0]) {
+  } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind) {
     rgba = decodeUncompressedToRGBA8(mipLevels[0].data, width, height, decodeKind);
   }
 
   return {
+    bytes,
     width,
     height,
     pixelWidth,
@@ -582,20 +546,20 @@ export function parseKTX2Sync(input) {
  * @param {Function} [opts.ktx2Transcoder] - Optional async `(parsed, rawBytes) => { width?, height?, rgba?, gpuFormat?, compressed?, mipLevels? }`
  */
 export async function parseKTX2(input, opts = {}) {
-  const rawBytes = toU8(input);
+  const rawBytes = toUint8View(input);
   const parsed = parseKTX2Sync(rawBytes);
   const decodeKind = VK_FORMAT_TABLE.get(parsed.vkFormat)?.[3] ?? null;
 
   // Inflate Zlib supercompression natively
   if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) {
     for (let i = 0; i < parsed.mipLevels.length; i++) {
-      const inflated = await inflateZlib(parsed.mipLevels[i].data);
+      const inflated = await inflateZlib(parsed.mipLevels[i].data, parsed.mipLevels[i].uncompressedByteLength);
       parsed.mipLevels[i] = {
         ...parsed.mipLevels[i],
         data: inflated,
       };
     }
-    if (decodeKind && parsed.mipLevels[0]) {
+    if (decodeKind) {
       parsed.rgba = decodeUncompressedToRGBA8(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind);
     }
   }
@@ -610,7 +574,7 @@ export async function parseKTX2(input, opts = {}) {
     if (res && typeof res === 'object') {
       if (res.width) parsed.width = res.width;
       if (res.height) parsed.height = res.height;
-      if (res.rgba) parsed.rgba = toU8(res.rgba);
+      if (res.rgba) parsed.rgba = toUint8View(res.rgba);
       if (res.gpuFormat !== undefined) parsed.gpuFormat = res.gpuFormat;
       if (res.compressed !== undefined) parsed.compressed = Boolean(res.compressed);
       if (res.srgb !== undefined) parsed.srgb = Boolean(res.srgb);
@@ -620,93 +584,4 @@ export async function parseKTX2(input, opts = {}) {
   }
 
   return parsed;
-}
-
-/**
- * Encode an uncompressed RGBA8 image into a 100% Khronos KTX 2.0 spec-compliant binary.
- *
- * @param {number} width
- * @param {number} height
- * @param {Uint8Array | Uint8ClampedArray | ArrayBuffer} rgba
- * @param {object} [opts={}]
- * @param {boolean} [opts.srgb=true]
- * @param {boolean} [opts.premultipliedAlpha=false]
- * @returns {Uint8Array}
- */
-export function encodeKTX2RGBA8(width, height, rgba, opts = {}) {
-  const w = width | 0;
-  const h = height | 0;
-  if (w <= 0 || h <= 0) {
-    throw new Error(`encodeKTX2RGBA8: invalid dimensions ${width}x${height}`);
-  }
-  const pixels = toU8(rgba);
-  const pixelBytes = w * h * 4;
-  if (pixels.byteLength < pixelBytes) {
-    throw new Error(`encodeKTX2RGBA8: pixel buffer too small (${pixels.byteLength} < ${pixelBytes})`);
-  }
-
-  const srgb = opts.srgb !== false;
-  const premultiplied = Boolean(opts.premultipliedAlpha);
-  const vkFormat = srgb ? KTX2_VK_FORMATS.R8G8B8A8_SRGB : KTX2_VK_FORMATS.R8G8B8A8_UNORM;
-
-  // Header (80) + 1 level index record (24) + Basic DFD with 4 RGBA samples (4 + 24 + 64 = 92) = 196 bytes (4-byte aligned)
-  const dfdOffset = 80 + 24;
-  const dfdLength = 92;
-  const levelDataOffset = dfdOffset + dfdLength;
-  const totalBytes = levelDataOffset + pixelBytes;
-
-  const out = new Uint8Array(totalBytes);
-  const dv = new DataView(out.buffer);
-
-  // 1. 12-byte magic identifier
-  out.set(KTX2_MAGIC, 0);
-
-  // 2. 80-byte KTX2 header
-  dv.setUint32(12, vkFormat, true);
-  dv.setUint32(16, 1, true); // typeSize = 1 for R8G8B8A8
-  dv.setUint32(20, w, true); // pixelWidth
-  dv.setUint32(24, h, true); // pixelHeight
-  dv.setUint32(28, 0, true); // pixelDepth
-  dv.setUint32(32, 0, true); // layerCount
-  dv.setUint32(36, 1, true); // faceCount
-  dv.setUint32(40, 1, true); // levelCount
-  dv.setUint32(44, KTX2_SUPERCOMPRESSION.NONE, true);
-  dv.setUint32(48, dfdOffset, true);
-  dv.setUint32(52, dfdLength, true);
-  dv.setUint32(56, 0, true); // kvdByteOffset
-  dv.setUint32(60, 0, true); // kvdByteLength
-  writeU64LE(dv, 64, 0);     // sgdByteOffset
-  writeU64LE(dv, 72, 0);     // sgdByteLength
-
-  // 3. Level 0 index entry (offset 80..103)
-  writeU64LE(dv, 80, levelDataOffset);
-  writeU64LE(dv, 88, pixelBytes);
-  writeU64LE(dv, 96, pixelBytes);
-
-  // 4. Khronos Basic Data Format Descriptor (offset 104..195)
-  dv.setUint32(dfdOffset, dfdLength, true);           // dfdTotalSize = 92
-  dv.setUint32(dfdOffset + 4, 0, true);               // vendorId = 0, descriptorType = 0
-  dv.setUint32(dfdOffset + 8, 2 | (88 << 16), true);  // versionNumber = 2, descriptorBlockSize = 88
-  out[dfdOffset + 12] = KTX2_DF_MODEL.RGBSDA;         // colorModel = 1
-  out[dfdOffset + 13] = 1;                            // colorPrimaries = BT709
-  out[dfdOffset + 14] = srgb ? KTX2_DF_TRANSFER.SRGB : KTX2_DF_TRANSFER.LINEAR;
-  out[dfdOffset + 15] = premultiplied ? 1 : 0;        // flags
-  // texelBlockDimension = 0,0,0,0 (1x1x1x1)
-  out[dfdOffset + 20] = 4;                            // bytesPlane0 = 4 bytes per pixel
-
-  // 4 RGBA sample descriptors (R=0, G=1, B=2, A=15; Alpha has LINEAR flag 0x10 for sRGB per KTX2 spec)
-  const channelIds = [0, 1, 2, 15];
-  for (let c = 0; c < 4; c++) {
-    const so = dfdOffset + 28 + c * 16;
-    dv.setUint16(so, c * 8, true); // bitOffset
-    out[so + 2] = 7;               // bitLength = 8 - 1
-    out[so + 3] = channelIds[c] | (c === 3 && srgb ? 0x10 : 0);
-    // samplePosition0..3 = 0
-    dv.setUint32(so + 8, 0, true);    // sampleLower = 0
-    dv.setUint32(so + 12, 255, true); // sampleUpper = 255
-  }
-
-  // 5. Pixel payload
-  out.set(pixels.subarray(0, pixelBytes), levelDataOffset);
-  return out;
 }

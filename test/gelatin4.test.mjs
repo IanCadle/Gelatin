@@ -1,95 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 
 import {
-  createPRNG, mat4, vec3, packSceneV2, unpackSceneV2Header, packCompactScatter, packCompactScatterFlat,
-  SCENE_V2_MAGIC, SCENE_V2_VERSION, RENDER_INSTANCE_BYTES, BOUNDS_SPHERE_BYTES, COMPACT_SCATTER_BYTES,
-  defineMaterial, compileField, compileSdfCpu,
+  createPRNG, mat4, vec3, packCompactScatter, packCompactScatterFlat,
+  defineMaterial, compileSdfCpu,
   geom, constrain, solveConstraints, checkReachability,
   createIR, hashIR, planPatch, applyPatch, undoPatch, saveEntityAnchor, restoreEntityAnchor,
   renderSoftware, analyzeCoverage, encodePNG,
-  loadAllWasm, erodeHeightfieldWasm, buildInvoluteGearWasm, buildSdfMeshWasm, poissonScatterWasm, selectExecutionBackend,
   sampleOceanHeight, createScene,
 } from '../src/index.mjs';
+import { COMPACT_SCATTER_BYTES } from '../src/core/index.mjs';
+import { compileField } from '../src/field/index.mjs';
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  solveTwoBoneIK, skinMeshCPU, createArticulatedRigFixture,
+  applyTwoBoneIK,
 } from '../src/anim/index.mjs';
 import { createParticleSystem, createSpatialAudio } from '../src/fx/index.mjs';
 import {
-  buildMeshletHierarchy, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh,
+  buildMeshletHierarchy, evaluateMeshletCutCPU,
 } from '../src/meshlet/index.mjs';
 import {
-  createSpatialWorld, createPhysicsWorld, createCharacterController, createRapierAdapter,
+  createSpatialWorld, createPhysicsWorld, createCharacterController,
 } from '../src/sim/index.mjs';
-import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
+import { handleMcpRequest } from '../src/agent/mcp.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
+import { createArticulatedRigFixture, skinPositions } from './helpers/rig.mjs';
+import { createHighPolyMeshletDemoMesh } from './helpers/dense-mesh.mjs';
 
-test('core: deterministic PRNG & gelatin.scene.v2 binary packing', () => {
+test('core: deterministic PRNG and scatter packing', () => {
   const r1 = createPRNG(42);
   const r2 = createPRNG(42);
   for (let i = 0; i < 20; i++) assert.equal(r1.next(), r2.next());
 
-  const scene = createScene({ preset: 'studio' });
-  scene.add('box_a', geom.bevelBox(2, 1, 2, 0.08), { id: 'steel', albedo: [0.5, 0.5, 0.55], metallic: 0.9, roughness: 0.25 });
-  const packed = packSceneV2(scene.objects);
-  const hdr = unpackSceneV2Header(packed.binary);
-  assert.equal(hdr.version, SCENE_V2_VERSION);
-  assert.equal(hdr.instanceCount, 1);
-  assert.equal(packed.instanceBuffer.byteLength, RENDER_INSTANCE_BYTES);
-  assert.equal(packed.boundsBuffer.byteLength, BOUNDS_SPHERE_BYTES);
-
   const scatter = packCompactScatter([{ pos: [1, 2, 3], scale: 1.5, rot: [0, 0.5, 0], materialId: 2, archetypeId: 1 }]);
   assert.equal(scatter.byteLength, COMPACT_SCATTER_BYTES);
-  assert.equal(new Uint32Array(packed.binary, 0, 1)[0], SCENE_V2_MAGIC);
-});
-
-test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + hardware cost router', async () => {
-  const hasBuiltWasm =
-    existsSync(new URL('../dist/kernels/terrain.wasm', import.meta.url)) &&
-    existsSync(new URL('../dist/kernels/solid.wasm', import.meta.url)) &&
-    existsSync(new URL('../dist/kernels/spatial.wasm', import.meta.url));
-  const expectedBackend = hasBuiltWasm ? 'wasm' : 'js';
-  if (hasBuiltWasm) {
-    await loadAllWasm();
-  }
-
-  const side = 65;
-  const h = new Float32Array(side * side);
-  for (let z = 0; z < side; z++) {
-    for (let x = 0; x < side; x++) {
-      const dx = (x / (side - 1) - 0.5) * 2;
-      const dz = (z / (side - 1) - 0.5) * 2;
-      h[z * side + x] = Math.max(0, 8 * (1 - Math.hypot(dx, dz)));
-    }
-  }
-  const eroded = erodeHeightfieldWasm(h, side, { cellSize: 1.5, steps: 12 });
-  assert.equal(eroded.backend, expectedBackend);
-  assert.equal(eroded.height.length, side * side);
-  assert.equal(eroded.quantized.length, side * side);
-  assert.ok(Number.isFinite(eroded.sampleHeight(0, 0)));
-
-  const gear = buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003 });
-  assert.equal(gear.backend, expectedBackend);
-  assert.ok(gear.vertexCount > 100 && gear.indexCount > 300);
-
-  const sdf = buildSdfMeshWasm([
-    { prim: 'sphere', combine: 'union', pos: [0, 0, 0], params: [0.8, 0, 0] },
-    { prim: 'box', combine: 'smoothSubtract', pos: [0.4, 0, 0], params: [0.45, 0.45, 0.45], smoothK: 0.1 },
-  ], { resolution: 20, boundsHalf: 1.2 });
-  assert.equal(sdf.backend, expectedBackend);
-  assert.ok(sdf.vertexCount > 50);
-
-  const pts = poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42 });
-  assert.equal(pts.backend, expectedBackend);
-  assert.ok(pts.count > 50);
-
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 65, steps: 9, hasWebGPU: true, needsCpuReadback: true, hasWasm: true }), 'wasm');
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 257, steps: 24, hasWebGPU: true, needsCpuReadback: false, hasWasm: true }), 'webgpu');
 });
 
 test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with hoist report', () => {
@@ -110,22 +58,28 @@ test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with 
   assert.ok(mat.fieldGraph.hoistCandidates.length >= 1);
   assert.ok(mat.fieldGraph.sourceTags.some((t) => t.semanticId === 'wood_warp'));
 
-  const out = mat.fieldGraph.cpu({ pos: [0.3, 0.7, -0.2], curvature: 0.8, cavity: 0.9, time: 0 });
-  assert.equal(out.color.length, 3);
-  assert.ok(out.color.every((c) => Number.isFinite(c) && c >= 0));
+  // The same material worked out step by step from its parts.
+  const pos = [0.3, 0.7, -0.2], number = (f) => compileField(f).cpu({ pos });
+  const grain = Math.sin(pos[0] * 50 + number(({ pos: p, fbm }) => fbm(p.mul(2.5), 3)) * 0.35 * 6) * 0.5 + 0.5;
+  const linear = (hex) => [1, 3, 5].map((i) => { const c = parseInt(hex.slice(i, i + 2), 16) / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  const blend = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const want = blend(blend(linear('#402010'), linear('#AD7942'), grain), linear('#E6C896'), 0.8 * 0.5).map((v) => v * (0.9 * 0.5 + 0.5));
+  const out = mat.fieldGraph.cpu({ pos, curvature: 0.8, cavity: 0.9, time: 0 });
+  want.forEach((v, i) => assert.ok(Math.abs(out.color[i] - v) < 1e-5, `${out.color}, expected ${want}`));
+  assert.ok(Math.abs(out.roughness - (number(({ pos: p, noise }) => noise(p.mul(80))) * 0.25 + 0.35)) < 1e-5);
+  assert.equal(out.metallic, 0);
 
   const sdf = compileSdfCpu(({ pos, sdfSphere, smoothSubtract, sdfBox }) =>
     smoothSubtract(sdfSphere(pos, 1.0), sdfBox(pos.sub([0.5, 0, 0]), [0.4, 0.4, 0.4]), 0.1)
   );
-  assert.ok(sdf.eval(0, 0, 0) < 0);
-  assert.ok(sdf.eval(2, 0, 0) > 0);
+  for (const [x, d] of [[0, -0.1], [2, 1], [0.5, 0.4]]) assert.ok(Math.abs(sdf.eval(x, 0, 0) - d) < 1e-5, `${sdf.eval(x, 0, 0)} at ${x}, expected ${d}`);
   assert.ok(sdf.wgsl.includes('g4_smooth_subtract'));
 });
 
 test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/grass composition & 4-layer pin conflict/undo', () => {
   const gearA = geom.involuteGear({ teeth: 36, module: 0.0005, thickness: 0.001, boreRadius: 0.002 });
   const gearB = geom.involuteGear({ teeth: 18, module: 0.0005, thickness: 0.001, boreRadius: 0.001 });
-  assert.ok(gearA.gearMeta.pitchRadius > 0 && gearB.gearMeta.pitchRadius > 0);
+  assert.ok(Math.abs(gearA.gearMeta.pitchRadius - 0.009) < 1e-9 && Math.abs(gearB.gearMeta.pitchRadius - 0.0045) < 1e-9);
 
   const solved = solveConstraints(
     [
@@ -133,8 +87,8 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
       { id: 'gearB', mesh: gearB, transform: { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] } },
     ],
     [
-      constrain.tangent('gearB', 'gearA', { angleRad: 0 }),
-      constrain.gearRatio('gearB', 'gearA', { driverTeeth: 36, drivenTeeth: 18, driverAngle: 0.5 }),
+      constrain.tangent('gearB', 'gearA', { theta: 0 }),
+      constrain.gearRatio('gearB', 'gearA', { teethA: 36, teethB: 18 }),
     ],
   );
   assert.equal(solved.conflicts.length, 0);
@@ -142,43 +96,37 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
   const expectedDist = gearA.gearMeta.pitchRadius + gearB.gearMeta.pitchRadius;
   assert.ok(Math.abs(Math.hypot(posB[0], posB[2]) - expectedDist) < 1e-6);
 
-  const rock = geom.sdfMesh((x, y, z) => Math.hypot(x, y, z) - 0.8, { bounds: [-1.1, -1.1, -1.1, 1.1, 1.1, 1.1], resolution: 14 });
-  assert.ok(rock.vertexCount > 40 && rock.attributes.length === rock.vertexCount * 4);
-
   // tree3D & grassClump were removed from core geom (composed from tubeSpline + mergeMeshes + raw per Cookbook #12)
   assert.equal('tree3D' in geom, false);
   assert.equal('grassClump' in geom, false);
   const branch = geom.tubeSpline([[0, 0, 0], [0, 1.5, 0], [0.4, 3.0, 0.2]], 0.14, { radialSegs: 8, radiusFn: (t) => 0.14 * (1 - 0.65 * t) });
   const merged = geom.mergeMeshes([branch]);
-  assert.ok(merged.vertexCount > 24 && merged.indexCount > 60);
+  assert.deepEqual(merged.positions, branch.positions);
+  assert.deepEqual(merged.indices, branch.indices);
 });
 
-test('agent + software rasterizer + MCP + port-from-three', async () => {
-  const threeCode = `
-    import * as THREE from 'three';
-    const mat = new THREE.MeshPhysicalMaterial({ color: 0xad7942, transmission: 0.9, ior: 1.52 });
-    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1), mat, 1000);
-    mesh.position.set(0, 2, 0);
-  `;
-  const port = analyzeThreeSource(threeCode, 'sample.js');
-  assert.equal(port.schema, 'gelatin.port-contract.v1');
-  assert.ok(port.preserved.length >= 2);
-  assert.ok(port.conversionHints.length >= 1);
-
+test('agent + software rasterizer + MCP', async () => {
   const caps = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gelatin_capabilities', arguments: {} } });
   assert.ok(!caps.error);
 
   const scene = createScene({ preset: 'coastal' });
-  scene.add('hero_box', geom.bevelBox(2, 2, 2, 0.1), { id: 'pbr', albedo: [0.4, 0.5, 0.6], roughness: 0.4, metallic: 0.1 });
+  scene.add('hero_box', geom.bevelBox(2, 2, 2, 0.1), { id: 'pbr', color: [0.4, 0.5, 0.6], roughness: 0.4, metallic: 0.1 });
   const sw = renderSoftware(scene, { eye: [4, 3, 5], target: [0, 0, 0] }, { width: 160, height: 120 });
   const cov = analyzeCoverage(sw.pickIds, sw.idMap);
-  assert.ok(cov.objects.some((o) => o.id === 'hero_box' && o.pixels > 50));
+  assert.deepEqual(cov.objects.map((o) => o.id), ['hero_box']);
+  const { minX, maxX, minY, maxY } = cov.objects[0].bbox, [box] = cov.objects;
+  assert.ok(Math.abs((minX + maxX) / 2 - 80) < 2 && Math.abs((minY + maxY) / 2 - 60) < 5, `a box at the point the camera looks at is in the middle, not at ${[minX, maxX, minY, maxY]}`);
+  assert.ok(box.pixels > 2500 && box.pixels < 2950, `${box.pixels} pixels`);
   const png = encodePNG(sw.rgba, sw.width, sw.height);
   assert.deepEqual([...png.slice(0, 4)], [137, 80, 78, 71]);
 
   const lint = lintScene(scene, { camera: { eye: [4, 3, 5], target: [0, 0, 0] } });
-  assert.ok(['ok', 'warn', 'error'].includes(lint.status));
-  assert.ok(Number.isFinite(sampleOceanHeight(2.5, -1.2, 1.0, 9.0, 0.0)));
+  assert.deepEqual([lint.status, lint.diagnostics], ['ok', []]);
+
+  const wave = (t, wind, level) => sampleOceanHeight(2.5, -1.2, t, wind, level);
+  assert.ok(Math.abs(wave(1, 0, 0)) < 0.2 * Math.abs(wave(1, 9, 0)) + 0.01, 'without wind the water is nearly flat');
+  assert.notEqual(wave(1, 9, 0), wave(2, 9, 0));
+  assert.ok(Math.abs(wave(1, 9, 1) - wave(1, 9, 0) - 1) < 1e-6, 'the waves ride on the water level');
 });
 
 test('showcases: Beacon Cove, Chronograph Watch, and 100K Compute Nebula construct & patch cleanly', async () => {
@@ -213,19 +161,20 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
   const { jointMatrices } = mixer.update(0.5);
   assert.equal(jointMatrices.length, rig.skeleton.jointCount * 16);
 
-  const deformed = skinMeshCPU(rig.mesh, jointMatrices);
+  const deformed = skinPositions(rig.mesh, jointMatrices);
   let maxDisp = 0;
-  for (let i = 0; i < deformed.positions.length; i++) {
-    maxDisp = Math.max(maxDisp, Math.abs(deformed.positions[i] - rig.mesh.positions[i]));
+  for (let i = 0; i < deformed.length; i++) {
+    maxDisp = Math.max(maxDisp, Math.abs(deformed[i] - rig.mesh.positions[i]));
   }
   assert.ok(maxDisp > 0.05, `Expected skinned deformation > 0.05m, got ${maxDisp}`);
 
-  const ik = solveTwoBoneIK([0, 0, 0], [0, 1, 0], [0, 2, 0], [1.1, 1.1, 0], [0, 0, 1]);
+  const arm = createSkeleton([{ name: 'shoulder' }, { name: 'elbow', parent: 0, pos: [0, 1, 0] }, { name: 'hand', parent: 1, pos: [0, 1, 0] }]);
+  const ik = applyTwoBoneIK(arm, 'shoulder', 'elbow', 'hand', [1.1, 1.1, 0], [0, 0, 1]);
   assert.equal(ik.reached, true);
   assert.ok(Math.hypot(ik.endPos[0] - 1.1, ik.endPos[1] - 1.1, ik.endPos[2]) < 1e-3);
 
   const scene = createScene({ preset: 'studio' });
-  const matIdx = scene.addMaterial({ id: 'rig_gold', albedo: [0.9, 0.72, 0.36], metallic: 0.9, roughness: 0.25 });
+  const matIdx = scene.addMaterial({ id: 'rig_gold', color: [0.9, 0.72, 0.36], metallic: 0.9, roughness: 0.25 });
   const obj = scene.add('articulated_rig', rig.mesh, matIdx, { pos: [0, 0, 0] });
   obj.skinIndex = 0;
   scene.skins = [{
@@ -240,9 +189,17 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
   const loaded = await loadGLB(glbBytes);
   assert.equal(loaded.objects.length, 1);
   assert.equal(loaded.objects[0].mesh.vertexCount, rig.mesh.vertexCount);
-  assert.ok(loaded.objects[0].mesh.joints.length === rig.mesh.joints.length);
-  assert.ok(loaded.skins.length === 1);
-  assert.ok(loaded.animations.length === 1);
+  const [back] = loaded.objects, material = loaded.scene.materials[back.materialIndex];
+  for (const list of ['positions', 'joints', 'indices']) assert.deepEqual([...back.mesh[list]], [...rig.mesh[list]], list);
+  back.mesh.weights.forEach((w, i) => assert.ok(Math.abs(w - rig.mesh.weights[i]) < 1e-2, 'weights'));
+  [[material.roughness, 0.25], [material.metallic, 0.9], [material.color[0], 0.9], [material.color[2], 0.36]].forEach(([is, want]) => assert.ok(Math.abs(is - want) < 1e-3, `${is}, expected ${want}`));
+  assert.equal(loaded.skins.length, 1);
+  assert.deepEqual(loaded.skins[0].joints.map((j) => j.parent), rig.skeleton.joints.map((j) => j.parent));
+  // The loaded clip on the loaded skeleton puts the joints where the original put them.
+  const replay = createAnimationMixer(createSkeleton(loaded.skins[0].joints));
+  replay.addClip(loaded.animations[0]);
+  replay.play(loaded.animations[0].name, { loop: 'repeat', weight: 1 });
+  replay.update(0.5).jointMatrices.forEach((v, i) => assert.ok(Math.abs(v - jointMatrices[i]) < 1e-3, `joint matrices differ at ${i}`));
 });
 
 test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, spatial audio & fast scatter', () => {
@@ -257,7 +214,9 @@ test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, s
     rotY: new Float32Array(64).fill(0.5),
     materialId: 1,
   });
+  const one = packCompactScatter(Array.from({ length: 64 }, () => ({ pos: [0, 0, 0], scale: 1, rot: [0, 0.5, 0], materialId: 1, archetypeId: 0 })));
   assert.equal(flat.byteLength, 64 * COMPACT_SCATTER_BYTES);
+  assert.deepEqual(new Uint8Array(flat.buffer ?? flat), new Uint8Array(one.buffer ?? one));
 
   const audio = createSpatialAudio();
   audio.setListener([0, 1.7, 4], [0, 0, -1], [0, 1, 0]);
@@ -339,9 +298,7 @@ test('meshlet: 4-LOD cluster hierarchy, strictly monotonic errors, valid bounds 
   assert.equal(cutAway.culledFrustum, cutAway.totalClusters);
 });
 
-test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, triggers, replay) & Rapier createPhysicsWorld', () => {
-  assert.equal(typeof createRapierAdapter, 'function');
-  assert.throws(() => createRapierAdapter(null));
+test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, triggers, replay)', () => {
   // Calling createPhysicsWorld() without Rapier must throw an actionable error directing to @dimforge/rapier3d-compat
   assert.throws(
     () => createPhysicsWorld(),
@@ -447,111 +404,4 @@ test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, tri
   assert.deepEqual(run2, run1);
   repWorld.dispose();
 
-  // 5. Rapier-backed createPhysicsWorld({ rapier }) contract verification
-  const makeMockRapier = () => {
-    let nextH = 1;
-    const mkBodyDesc = (kind) => ({
-      kind, x: 0, y: 0, z: 0, rot: { x: 0, y: 0, z: 0, w: 1 },
-      setTranslation(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
-      setRotation(q) { this.rot = { ...q }; return this; },
-      setLinearDamping() { return this; },
-      setAngularDamping() { return this; },
-      setCanSleep() { return this; },
-      setCcdEnabled() { return this; },
-      lockRotations() { return this; },
-      setEnabledRotations() { return this; },
-    });
-    const mkColDesc = (shape, data) => ({
-      shape, data,
-      setRestitution() { return this; },
-      setFriction() { return this; },
-      setMass() { return this; },
-      setSensor() { return this; },
-      setCollisionGroups() { return this; },
-    });
-    class MockWorld {
-      constructor(g) { this.gravity = { ...g }; this.timestep = 1 / 60; this._rbs = new Map(); this._cols = new Map(); }
-      createRigidBody(desc) {
-        const h = nextH++;
-        const rb = {
-          handle: h, kind: desc.kind,
-          _p: { x: desc.x, y: desc.y, z: desc.z }, _q: { ...desc.rot },
-          _lv: { x: 0, y: 0, z: 0 }, _av: { x: 0, y: 0, z: 0 }, _sleep: false,
-          translation() { return { ...this._p }; },
-          rotation() { return { ...this._q }; },
-          linvel() { return { ...this._lv }; },
-          angvel() { return { ...this._av }; },
-          setTranslation(p) { this._p = { ...p }; },
-          setRotation(q) { this._q = { ...q }; },
-          setLinvel(v) { this._lv = { ...v }; },
-          setAngvel(v) { this._av = { ...v }; },
-          applyImpulse(v) { this._lv.x += v.x; this._lv.y += v.y; this._lv.z += v.z; },
-          wakeUp() { this._sleep = false; },
-          sleep() { this._sleep = true; },
-          isSleeping() { return this._sleep; },
-        };
-        this._rbs.set(h, rb);
-        return rb;
-      }
-      createCollider(cd, rb) {
-        const h = nextH++;
-        const col = { handle: h, cd, rb };
-        this._cols.set(h, col);
-        return col;
-      }
-      removeRigidBody(rb) { this._rbs.delete(rb.handle); }
-      getRigidBody(h) { return this._rbs.get(h) ?? null; }
-      getCollider(h) { return this._cols.get(h) ?? null; }
-      step() {
-        const dt = this.timestep;
-        for (const rb of this._rbs.values()) {
-          if (rb.kind !== 'dynamic' || rb._sleep) continue;
-          rb._lv.x += this.gravity.x * dt;
-          rb._lv.y += this.gravity.y * dt;
-          rb._lv.z += this.gravity.z * dt;
-          rb._p.x += rb._lv.x * dt;
-          rb._p.y += rb._lv.y * dt;
-          rb._p.z += rb._lv.z * dt;
-          if (rb._p.y < 0.5) { rb._p.y = 0.5; rb._lv.y = 0; }
-        }
-      }
-      castRayAndGetNormal(ray, maxT) {
-        for (const col of this._cols.values()) {
-          if (col.rb.kind === 'fixed' && ray.dir.y < 0 && ray.origin.y >= col.rb._p.y) {
-            const toi = (ray.origin.y - col.rb._p.y) / -ray.dir.y;
-            if (toi <= maxT) return { toi, collider: col, normal: { x: 0, y: 1, z: 0 } };
-          }
-        }
-        return null;
-      }
-      free() { this._rbs.clear(); this._cols.clear(); }
-    }
-    return {
-      World: MockWorld,
-      RigidBodyDesc: { fixed: () => mkBodyDesc('fixed'), dynamic: () => mkBodyDesc('dynamic'), kinematicPositionBased: () => mkBodyDesc('kinematic') },
-      ColliderDesc: { ball: (r) => mkColDesc('ball', r), cuboid: (hx, hy, hz) => mkColDesc('cuboid', [hx, hy, hz]), capsule: (hh, r) => mkColDesc('capsule', [hh, r]), trimesh: (p, i) => mkColDesc('trimesh', [p, i]) },
-      Ray: class Ray { constructor(o, d) { this.origin = o; this.dir = d; } },
-      Ball: class Ball { constructor(r) { this.radius = r; } },
-      Capsule: class Capsule { constructor(hh, r) { this.halfHeight = hh; this.radius = r; } },
-    };
-  };
-
-  const rWorld = createPhysicsWorld({ rapier: makeMockRapier(), gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
-  assert.equal(rWorld.backend, 'rapier');
-  rWorld.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [10, 0.5, 10], pos: [0, 0, 0] });
-  rWorld.addBody({ id: 'crate', type: 'dynamic', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 4, 0], mass: 2 });
-  for (let i = 0; i < 90; i++) rWorld.step(1 / 60);
-  const crateSt = rWorld.getBodyState('crate');
-  assert.ok(Math.abs(crateSt.pos[1] - 0.5) < 1e-4, `Expected Rapier crate settled at y=0.5, got ${crateSt.pos[1]}`);
-  const rHit = rWorld.raycast([0, 3, 0], [0, -1, 0], 10);
-  assert.equal(rHit.hit, true);
-  assert.equal(rHit.bodyId, 'floor');
-  // Verify SIM-09 syncToScene forwards to viewer.updateTransform()
-  const syncScene = createScene();
-  syncScene.add('crate', geom.bevelBox(1, 1, 1), { color: '#aa6633' }, { pos: [0, 4, 0] });
-  let viewerUpdates = 0;
-  const synced = rWorld.syncToScene(syncScene, 1, { updateTransform() { viewerUpdates++; } });
-  assert.equal(synced, 1);
-  assert.equal(viewerUpdates, 1);
-  rWorld.dispose();
 });

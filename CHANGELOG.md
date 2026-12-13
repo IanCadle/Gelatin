@@ -1,0 +1,152 @@
+# What breaks in old code
+
+For code written against commit `6fdca40`. Change the names in the first two sections, then read "Same name, other meaning": many of those give no error.
+An old setting name warns in the console and says what to write (in physics and in object transforms it throws); a removed function is simply missing.
+
+## 1. Settings
+
+| Old | Write |
+| :--- | :--- |
+| **Materials** | |
+| `baseColor`, `albedo`, `baseColorFactor` | `color` |
+| `metalness`, `metallicFactor` / `roughnessFactor` | `metallic` / `roughness` |
+| `emissiveFactor` / `emissiveStrength` | `emissive` / `emissiveIntensity` |
+| `clearcoatFactor` / `clearcoatRough`, `clearcoatRoughnessFactor` | `clearcoat` / `clearcoatRoughness` |
+| `transmissionFactor` | `transmission` |
+| `alpha` / `alphaCutout` / `transparent: true` | `opacity` / `alphaCutoff` / `alphaMode: 'BLEND'` |
+| `kind: 'water'`, `kind: 'glass'` | `layer: 'water'`, `layer: 'glass'` |
+| `depthWrite` | remove it; the layer decides |
+| `textureLayer`, `pbrLayer` / `albedoTexture` | `texture` / `baseColorTexture` |
+| `ormTexture` | the same image in `metallicRoughnessTexture` and `occlusionTexture` |
+| `tiling` / `uvTransform` | `uvScale` / `uvOffset`, `uvScale` and `uvRotation` |
+| `triplanarWeight` / `bumpStrength` / `ao` | `triplanar` / `normalStrength` / `aoStrength` |
+| `edgeWearStrength`, `curvatureWear` / `edgeColor`, `wearColor` | `edgeWear` / `edgeWearColor` |
+| `cavityDarkening`, `cavityStrength`, `cavityAO` | `cavityDarken` |
+| `anisotropyMode`, `brushedMode` / `anisoAngleRad`, `anisotropyRotation` | `anisoMode` / `anisoAngle` |
+| `beerLambert`, `tint`, `absorptionColor` | `absorption` |
+| `attenuationColor`, `attenuationDistance` | `absorption: -ln(attenuationColor) / attenuationDistance`, per channel |
+| `sssWrap`, `subsurface` / `windAmp` | `sss` / `wind` |
+| `moss`, `mossTop`, `mossAmount`, `shorelineWetness`, `wetness` | `defineMaterial()`; cookbook recipes 4 and 9 |
+| `bakePreset`, `sheen`, `iridescence`, `specular` and the like | remove them; nothing draws them |
+| **Environment** | |
+| `mode`, `modeName` | `preset` |
+| `sunDirection` / `sunPower` | `sunDir` / `sunIntensity` |
+| `zenithColor` / `horizonColor`, `fogColor` | `skyZenith` / `skyHorizon` |
+| `wind`, `windStrength` / `windDirection` | `windSpeed`, in metres per second / `windDir` |
+| `bloomIntensity` | `bloomStrength` |
+| `intensity`, `rotation`, `background` | `hdriIntensity`, `hdriRotation`, `hdriBackground` |
+| `lights` | `scene.addLight()` |
+| `cyclorama` | `preset: 'studio'` |
+| **Lights** | |
+| `position` / `direction` / `power` / `shadow` | `pos` / `dir` / `intensity` / `castShadow` |
+| `angle`, `outerAngle` / `innerAngle` / `distance` | `outerCone` / `innerCone`, half angles in radians / `range` |
+| **Viewer** | |
+| `setCamera({ position, fov, fovY })` | `setCamera({ eye, fovDeg })`, in degrees |
+| `setHDRI(url, { hdriIntensity, hdriRotation, hdriBackground })` | `{ intensity, rotation, background }` |
+| `setTexture(id, 'baseColor', image)` and the other short slot names | the name of the setting: `'baseColorTexture'`, `'normalTexture'` |
+| `mountViewer(..., { picking })` | remove it; picking always works |
+| `attachMeshletRuntime(viewer, { asset })` | `assets: [asset]` |
+| `vizMode: 'meshlets'`, `'nanite'` / `'heatmap'` | `'clusters'` / `'lod'` |
+| **Scene** | |
+| `position`, `translation` / `rotation` / `quaternion` | `pos` / `rot` / `quat`. The old names throw |
+| `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
+| `addScatter(..., { maxDrawDist })` | `maxDistance` |
+| `addScatter(..., { alphaCutoff, alphaCutout })` | `alphaCutoff` on the material |
+| **Animation** | |
+| `path` of a clip's track: `pos`, `position`, `rot`, `quat`, `morphWeights` | `translation`, `rotation`, `weights`. The old names throw |
+| poses of joints and targets: `translation`, `rotation`, `quaternion` | `pos`, `rot`, `quat`, `scale`. The old names throw |
+| `loop: 'clamp'` | `loop: 'once'` |
+| mixer settings `objects` / `morphTargetCount` | `targets` / `morphWeights` |
+| morph targets: `mesh.targets`, `positionDeltas`, `normalDeltas` | `mesh.morphTargets`, a list of `{ positions, normals, tangents }` |
+| **Text** | |
+| `text3D` with `bevelSize` / `verticalAlign: 'middle'` | `bevel` / `verticalAlign: 'center'` |
+| **Placing** | |
+| `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
+| `angle` of `tangent` | `theta` |
+| pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
+| **Patches of a scene document** (the old names throw) | |
+| `update_base` / `tombstone` / `rebind_pin` | `set_param` / `delete_base` / `set_pin` |
+| `id` in an operation | `target`; for a pin `pinId` |
+| `key` and `value` in `set_param` | `params: { key: value }`, or `pos`, `rot`, `scale` by themselves |
+| `entry` in `add_base` / `constraint` in `update_constraint` | `node` / `changes` |
+| `pin: { ... }` in `set_pin` | its fields, next to `pinId` |
+| **Physics** | |
+| `position` / `rotation` / `velocity` | `pos` / `rot` / `linVel` |
+| `quat` with three angles | `rot`, in radians. `quat` takes four numbers |
+| `size` / `height` of a body | `halfExtents` / `halfHeight`, half of it; on a capsule, half of the straight part |
+| `enableCcd` / `isSensor` / `RAPIER` | `ccd` / `sensor` / `rapier` |
+| `data` / `side` / `size` of terrain | `heights` / `cols` / `sizeX` and `sizeZ` |
+| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)`: `alpha` comes second, then the viewer |
+
+## 2. Functions
+
+| Old | Write |
+| :--- | :--- |
+| `createAnimationMixer(createSkeleton(asset.skins[0].joints))` + `addClip` + `updateSkinMatrices` | `const mixer = createAnimationMixer(asset)`, then `mixer.update(dt, viewer)` every frame |
+| `solveTwoBoneIK` | `applyTwoBoneIK` |
+| `skeleton.getJointIndex(name)` | `skeleton.resolveJoint(name)` |
+| `sampleTrack`, `quatNormalize`, `quatSlerp` from `/anim`; `parseColorLinear` from `/gpu`; `parseHexToLinearRgb` | `sampleTrack`, `quatNormalize`, `quatSlerp`, `parseColorLinear` from `/core` |
+| `buildInvoluteGearWasm` | `involuteGear` |
+| `packSdfOps`, `SDF_OP`, `SDF_PRIM` | a list of `{ prim, combine, pos, rot, params, smoothK }`, as in `sdfMesh(sdfFromOps(shapes), { bounds, resolution })` |
+| `sampleHeightWasm` | `sampleHeight(x, z)` of what `erodeHeightfieldWasm` returns |
+| `checkOverlapsWasm` / `capsuleSweepHeightfieldWasm` | `testObbOverlap` / `checkReachability` |
+| `triangulatePolygon2D` | `extrude2D(points, { holes })`, which fills its ends |
+| `extractAnchors(nodes)` | `evaluateIR(ir).anchors` |
+| `validateIRDocument` / `materializeIRToScene` from `/agent` | `lintScene(ir)` from `/agent` / `materializeIRToScene` from `/ir` |
+| `createDeterministicRNG`, `createSeededRng` | `createPRNG(seed)`; read and write its `state` to save it |
+| `createReplayRecorder` | an array with the input of every step |
+| `createRapierAdapter`, `createRapierPhysicsWorld`, `createPhysicsWorld(RAPIER, opts)` | `createPhysicsWorld({ rapier: RAPIER, ...opts })` |
+| `attachRapierPhysics(RAPIER, scene, viewer)` | the same, then `world.syncToScene(scene, 1, viewer)` |
+| `createBVH` | `buildTrimeshBVH` |
+| `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
+| `viewer.addObject`, `removeObject`, `updateMesh`, `updateTexture`, `updateObjectTransform`, `pick` | `viewer.add`, `remove`, `setMesh`, `setTexture`, `updateTransform`, `pickAt` |
+| `field`, `compileField`, `float`, `fvec3`, `fbm`, `sdfBox` and every other field function as an import | the argument of the callback: `defineMaterial(({ pos, fbm, vec3 }) => ...)` |
+| `encodePNG`, `ENVIRONMENT_PRESETS` from `/viewer`; `ENVIRONMENT_PRESETS` from `/gpu` | the same from `/core` |
+| `geom.buildMeshData` | `geom.raw` |
+| `FixedTimestepLoop` | `createFixedLoop` |
+| `packSceneV2`, `normalizeMaterial`, `normalizeEnvironment`, `stablePickId`, `warnOnce`, `AOV_MODES`, `WebGl2FallbackRenderer`, the shader texts, the byte sizes and other parts of the inside | gone, or no longer public |
+| `object.matrix` | `object.transform`, with `pos`, `quat` and `scale`; `mat4.fromTRS` from `/core` makes a matrix of it |
+| `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
+| `renderSoftware`, `analyzeCoverage` from `/viewer` | the same names from `@gelatin/engine` |
+| `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
+| `analyzeThreeSource`, `node gelatin.mjs port` | gone |
+| `selectExecutionBackend`, `bakeShoreMapWasm`, `quantizeHeightfieldWasm`, `skinMeshCPU`, `createArticulatedRigFixture` | gone |
+
+## 3. Same name, other meaning
+
+| What | Before | Now |
+| :--- | :--- | :--- |
+| Scene without a preset | `coastal`, with sea at height 0 | `outdoor`, no sea |
+| A number in `updateTransform(0, ...)`, `setVisible`, `remove` | position in the list | pick id. Pass the object's `id` |
+| A number in `updateMaterial(0, ...)` | tried as several things | the index `scene.addMaterial()` returned |
+| `updateMaterial('ball', ...)`, `setUniform`, `setTexture` with the id of an object | changed every object with that material | changes that object only. Pass the material's id to change all |
+| `updateMaterial` on a `defineMaterial()` material | gave `true` and changed nothing | warns: the graph decides colour and roughness. Use `uniform()` and `setUniform` |
+| `addMaterial` with a used id and other values | the new values were lost | kept under a free id, with a warning |
+| `viewer.add` with a used id or an unknown material | added it anyway | warns and gives `false` |
+| A whole number as a colour | hex | 0 to 100 is grey brightness, above that hex. Write `'#000033'`, not `0x000033` |
+| `[255, 128, 0]` as a colour | bytes | brightness, very bright. Write `[1, 0.2, 0]` (linear) or text |
+| A new kind of material | froze the page while its shader was built | the object shows up when the shader is ready. `whenTexturesReady()` waits |
+| `layer` left out | always opaque in some places | follows from `transmission`, `alphaMode`, `alphaCutoff` and `opacity` |
+| `pickAt()` | had `depth`, `normal`, `worldPos` | has `id`, `layer`, `instanceIndex`, `view`, and `reason` when there was no picture |
+| `inspect()` | numbers even when nothing was measured | null, with the reason in `unknown`; `drawn` says whether there was a frame |
+| Scatter from `loadGLB` | hidden beyond 220 m | always shown |
+| NaN or unknown options in a physics body | ignored | throws |
+| Images on shapes | upside down, except on `plane` | upright: v = 0 is the top row. Remove `uvScale: [1, -1]`, and turn v around (`1 - v`) where you use `uv` of a shape in `defineMaterial()` |
+| Triplanar materials | pictures upside down or mirrored, bumps lit as dents, `uvOffset` and `uvRotation` ignored | like the UVs of a box: upright from every side |
+| Bad input to shapes, `raw`, `mergeMeshes`, `transformMesh`, `terrainMesh`, erosion, scatter, animation and `exportGLB` | NaN, unknown words and wrong list lengths went through | throws and names the setting; unknown options of animation and glTF warn |
+| Detail settings far too large, such as `segs: 1e9` | froze the page | throws above about 4 million vertices |
+| `poissonScatterWasm` height and slope limits without a `mask` | ignored | throws |
+| The matrix of a skinned object from `loadGLB` | that of its node, often 1/100 of the size | where the character really stands, in its real size |
+| Order of placement rules | mattered | does not |
+| `side` and `offset` of `against` | world axes | the target's own faces |
+| `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |
+| `on` and `against` for a subject with a `pos` | moved it to the middle of the target | keep its place across the target. Leave `pos` out for the middle |
+| Distance of `on` and `against` | between boxes | between the real shapes |
+| `on` and `against` for a shape drawn from a corner, such as text | put its origin in the middle of the target | puts its middle there |
+| `meta.camera` with `position`, `lookAt` or `fov` | ignored | warns. Write `eye`, `target`, `fovDeg` |
+| World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
+| Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |
+| Checker: floors, and things that hang in the air | guessed from names | say `isGround: true` or `floatingAllowed: true` |
+| `world.applyForce` | stayed on | lasts one step. Call it every step |
+| `world.setBodyPosition` | jumped at once | arrives during the next step. `{ teleport: true }` jumps |
+| Saved snapshots of a simulation / `poissonScatterWasm` with the same seed | | do not load / other points |

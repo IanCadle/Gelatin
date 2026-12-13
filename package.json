@@ -3,6 +3,7 @@
   "version": "4.0.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
+  "sideEffects": ["./src/index.mjs"],
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
@@ -18,13 +19,13 @@
     },
     "./core": {
       "types": "./types/core.d.ts",
-      "import": "./src/core/index.mjs",
-      "default": "./src/core/index.mjs"
+      "import": "./src/core/public.mjs",
+      "default": "./src/core/public.mjs"
     },
     "./field": {
       "types": "./types/field.d.ts",
-      "import": "./src/field/index.mjs",
-      "default": "./src/field/index.mjs"
+      "import": "./src/field/public.mjs",
+      "default": "./src/field/public.mjs"
     },
     "./geom": {
       "types": "./types/geom.d.ts",
@@ -33,13 +34,13 @@
     },
     "./constraints": {
       "types": "./types/constraints.d.ts",
-      "import": "./src/constraints/index.mjs",
-      "default": "./src/constraints/index.mjs"
+      "import": "./src/constraints/public.mjs",
+      "default": "./src/constraints/public.mjs"
     },
     "./ir": {
       "types": "./types/ir.d.ts",
-      "import": "./src/ir/index.mjs",
-      "default": "./src/ir/index.mjs"
+      "import": "./src/ir/public.mjs",
+      "default": "./src/ir/public.mjs"
     },
     "./gpu": {
       "types": "./types/gpu.d.ts",
@@ -53,8 +54,8 @@
     },
     "./wasm": {
       "types": "./types/wasm.d.ts",
-      "import": "./src/wasm/index.mjs",
-      "default": "./src/wasm/index.mjs"
+      "import": "./src/wasm/public.mjs",
+      "default": "./src/wasm/public.mjs"
     },
     "./gltf": {
       "types": "./types/gltf.d.ts",
@@ -73,8 +74,8 @@
     },
     "./meshlet": {
       "types": "./types/meshlet.d.ts",
-      "import": "./src/meshlet/index.mjs",
-      "default": "./src/meshlet/index.mjs"
+      "import": "./src/meshlet/public.mjs",
+      "default": "./src/meshlet/public.mjs"
     },
     "./sim": {
       "types": "./types/sim.d.ts",
@@ -97,20 +98,25 @@
     "llms.txt",
     "llms-cookbook.txt",
     "AGENTS.md",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
     "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\"",
+    "check:rules": "node scripts/check-rules.mjs",
+    "test:shared": "node test/shared/run.mjs",
+    "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
-    "check": "npm run build:wasm && npm test && npm run build"
+    "check": "npm run build:wasm && npm run check:rules && npm test && npm run build"
   },
   "devDependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "esbuild": "^0.25.12",
     "three": "^0.187.0"
   }

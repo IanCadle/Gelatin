@@ -1,0 +1,233 @@
+// The pictures materials use: which array layer holds which maps, how many materials use them, and the one loader every
+// path goes through (scene load, live add, updateMaterial, setTexture). A layer nobody uses is handed out again.
+import { resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
+import { createExternalMaterialArrays, PBR_BASE_LAYER_COUNT } from './pbr-baker.mjs';
+import { resolveExternalTexSource } from './texture-source.mjs';
+import { RangeAllocator } from './scene-records.mjs';
+
+const MB512 = 512 * 1024 * 1024;
+
+/** Material key -> map name inside a layer set. */
+const MAPS = {
+  baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
+  occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
+};
+
+/** The device each texture of the graphics card was first seen on. It cannot be read on another one, for example after a loss. */
+export const homeOf = new WeakMap();
+
+const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
+const sameSource = (a, b) => (a?.key ?? null) === (b?.key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
+const isImg = (b) => typeof HTMLImageElement !== 'undefined' && b instanceof HTMLImageElement;
+
+export class MaterialTextures {
+  /**
+   * `onReady` runs when pictures have arrived: the caller then runs `place` again. `oneSet` keeps built-in and loaded
+   * pictures in the same arrays whatever their size, for a shader that binds only one set.
+   */
+  constructor(device, baker, { lazyBase = false, oneSet = false, onReady }) {
+    this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
+    this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
+    this.arrays = null; this.separate = false; this.layers = null; this.disposed = false;
+    this.errors = []; this.ready = Promise.resolve(); this.awaited = new Set(); // `ready` waits for these
+  }
+
+  fail(materialId, slot, url, error) {
+    console.error(`[Gelatin4] ${error}`);
+    this.errors.push({ materialId, slot, url, error });
+  }
+
+  /** A new scene: forget old errors and size the arrays for it alone. Decoded pictures it shares with the old one stay. */
+  restart() { this.errors = []; this.ready = Promise.resolve(); this.awaited.clear(); this.outdated = true; }
+
+  hasImage(src) {
+    if (src.gpuTexture || src.rgba || this.images.has(src.key)) return true;
+    return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
+  }
+
+  /**
+   * Give `mat` the layer set its look asks for. The caller runs `place` afterwards. `again`: copy its pictures even when they are
+   * the ones already there, because a canvas or a texture can hold a new picture.
+   */
+  attach(mat, scene, again = false) {
+    const id = mat.label, maps = {};
+    for (const [slot, key] of Object.entries(MAPS)) {
+      const ref = mat.look[slot];
+      maps[key] = ref == null ? null : resolveExternalTexSource(ref, scene);
+      if (ref != null && !maps[key]) this.fail(id, slot, null, `Unrecognized texture source on material "${id}" slot "${slot}"`);
+      const picture = maps[key]?.gpuTexture;
+      if (!picture) continue;
+      if (!homeOf.has(picture)) homeOf.set(picture, this.device);
+      if (homeOf.get(picture) === this.device) continue;
+      maps[key] = null;
+      this.fail(id, slot, null, `The texture for "${slot}" of material "${id}" is on another graphics device: one that was lost, or that of another viewer. Make it again and set it again.`);
+    }
+    let set = null;
+    if (sourcesOf(maps).length) {
+      for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
+      if (!set) {
+        set = { ...maps, hasEmissive: Boolean(maps.emissive), size: maps.emissive ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        this.sets.add(set);
+      }
+      for (const src of sourcesOf(set)) { src._failed = false; if (src.gpuTexture && (again || !set.users)) this.keep(src); }
+      set.stale ||= again;
+      set.users++;
+    }
+    const old = mat.textures;
+    mat.textures = set;
+    // Keep showing the old picture until the new one has arrived.
+    if (set && old?.settled && !this.settled(set)) { this.drop(mat.oldTextures); mat.oldTextures = old; }
+    else this.drop(old);
+  }
+
+  /** Copy a texture of the caller, who may destroy it or draw over it while the arrays are still made again from it. */
+  keep(src) {
+    const from = src.key, size = [from.width, from.height];
+    if (!(from.usage & GPUTextureUsage.COPY_SRC)) return;
+    if (src.gpuTexture === from) src.gpuTexture = this.device.createTexture({ size, format: from.format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToTexture({ texture: from }, { texture: src.gpuTexture }, size);
+    this.device.queue.submit([enc.finish()]);
+  }
+  forget(set) { for (const src of sourcesOf(set)) if (src.gpuTexture && src.gpuTexture !== src.key) src.gpuTexture.destroy(); }
+
+  settled(set) { return sourcesOf(set).every((src) => src._failed || this.hasImage(src)); }
+
+  drop(set) { if (set) set.users--; }
+  detach(mat) { this.drop(mat.textures); this.drop(mat.oldTextures); mat.textures = mat.oldTextures = null; }
+
+  /**
+   * Hand out layers, build or grow the arrays, upload what is there and start loading the rest. `materials` is every
+   * material of the scene. Returns whether the arrays are new ones, the materials whose layer changed, and a promise
+   * for built-in layers that still have to be drawn.
+   */
+  place(materials) {
+    for (const s of this.sets) if (!s.users) { this.sets.delete(s); this.forget(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
+    const live = new Set();
+    for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src.key);
+    for (const [k, bm] of this.images) if (!live.has(k)) { this.images.delete(k); bm.close?.(); }
+
+    const names = materials.filter((m) => !m.textures && resolveTextureLayer(m.look.texture, this.baker.customLayerMap) >= 0).map((m) => m.look.texture);
+    const usesBase = names.length > 0 || this.baker.layerCount > PBR_BASE_LAYER_COUNT;
+    const baked = this.bakeNames(names), changed = [];
+    let replaced = false;
+    if (!this.sets.size) {
+      if (this.arrays) { this.arrays.destroy(); this.arrays = this.layers = null; this.separate = false; replaced = true; }
+    } else {
+      const size = this.wantedSize(usesBase);
+      let rebuild = this.outdated || !this.arrays || size > this.arrays.size || (usesBase && !this.separate && !this.arrays.baseCount);
+      if (!rebuild) for (const s of this.sets) {
+        if (s.baseLayer >= 0 || s.noRoom) continue;
+        s.baseLayer = this.layers.alloc(s.size);
+        if (s.baseLayer < 0) { rebuild = true; break; }
+      }
+      if (rebuild) { this.build(size, usesBase); replaced = true; }
+      else for (const s of this.sets) if (s.stale && s.baseLayer >= 0) this.arrays.updateSpec(s);
+      for (const s of this.sets) { s.stale = false; s.settled = this.settled(s); }
+      this.load();
+    }
+    this.outdated = false;
+    for (const m of materials) {
+      if (m.oldTextures && (!m.textures || m.textures.settled)) { this.drop(m.oldTextures); m.oldTextures = null; }
+      const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
+      const images = has ? { layer: s.baseLayer, flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) } : null;
+      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags) continue;
+      m.images = images; changed.push(m);
+    }
+    return { replaced, changed, baked };
+  }
+
+  bakeNames(names) {
+    const fresh = names.filter((n) => !this.namesBaked.has(n));
+    if (!this.lazyBase || !fresh.length) return null;
+    for (const n of fresh) this.namesBaked.add(n);
+    // The arrays copied the built-in layers before these were drawn, so they have to be copied again.
+    return this.baker.ensureLayers(fresh).then(() => { if (!this.disposed && this.arrays?.baseCount) { this.outdated = true; this.onReady(); } });
+  }
+
+  sizeOf(src) {
+    const b = this.images.get(src.key) ?? src.bitmap;
+    return Math.max(b?.width || b?.naturalWidth || 0, b?.height || b?.naturalHeight || 0, src.width || 0, src.height || 0);
+  }
+
+  wantedSize(usesBase) {
+    const maxDim = Math.min(2048, this.device.limits?.maxTextureDimension2D ?? 2048);
+    let big = 0, layers = usesBase ? this.baker.layerCount : 0;
+    for (const s of this.sets) { layers += s.size; for (const src of sourcesOf(s)) big = Math.max(big, this.sizeOf(src)); }
+    if (!big) return this.baker.size;
+    let size = 64;
+    while (size < big && size < maxDim) size <<= 1;
+    while (layers > 32 && size > 256 && layers * size * size * 16 > MB512) size >>= 1;
+    return Math.min(size, maxDim);
+  }
+
+  build(size, usesBase) {
+    const maxLayers = this.device.limits?.maxTextureArrayLayers ?? 256;
+    this.separate = usesBase && !this.oneSet && size > 1024;
+    const includeBase = usesBase && !this.separate, base = includeBase ? this.baker.layerCount : 0;
+    let next = base;
+    const fit = [];
+    for (const s of this.sets) {
+      s.noRoom = next + s.size > maxLayers;
+      s.baseLayer = s.noRoom ? -1 : next;
+      if (s.noRoom) this.fail(s.label, 'texture', null, `No texture layer left for material "${s.label}" (this graphics card allows ${maxLayers}); it is drawn without its textures.`);
+      else { next += s.size; fit.push(s); }
+    }
+    const old = this.arrays;
+    this.arrays = createExternalMaterialArrays(this.device, this.baker, fit, { size, includeBase, spareLayers: Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images });
+    this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(next);
+    old?.destroy();
+  }
+
+  load() {
+    const jobs = [];
+    for (const s of this.sets) for (const [slot, key] of Object.entries(MAPS)) {
+      const src = s[key];
+      if (!src || this.hasImage(src) || src._failed) continue;
+      const started = this.loading.get(src.key);
+      if (started) { if (!this.awaited.has(started)) { this.awaited.add(started); jobs.push(started); } continue; }
+      const p = this.decode(src).then((bm) => { if (bm) this.arrived(src, bm); }, (e) => {
+        src._failed = true;
+        if (!this.disposed && this.sets.has(s)) this.fail(s.label, slot, src.url ?? null, `Texture load failed for material "${s.label}" (${src.url ?? slot}): ${e?.message ?? e}`);
+      }).finally(() => this.loading.delete(src.key));
+      this.loading.set(src.key, p); this.awaited.add(p); jobs.push(p);
+    }
+    if (!jobs.length) return;
+    // Show a batch together, so a model does not change map by map.
+    this.ready = Promise.all([this.ready, ...jobs]).then(() => {
+      if (this.disposed) return undefined;
+      this.onReady();
+      return this.device.queue.onSubmittedWorkDone();
+    });
+  }
+
+  async decode(src) {
+    if (src.bitmap?.decode) { await src.bitmap.decode(); return src.bitmap; }
+    let bytes = src.bytes && new Blob([src.bytes], { type: src.mimeType || 'image/png' });
+    if (!bytes) {
+      const resp = await fetch(src.url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      bytes = await resp.blob();
+    }
+    // Premultiplied, a see-through texel loses its colour and darkens the edge next to it. A colour profile would bend normals and roughness.
+    return createImageBitmap(bytes, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+  }
+
+  arrived(src, bm) {
+    let wanted = false;
+    for (const s of this.sets) if (sourcesOf(s).some((x) => x.key === src.key)) { s.stale = true; wanted = true; }
+    if (wanted && !this.disposed) this.images.set(src.key, bm);
+    else if (bm !== src.bitmap) bm.close?.();
+  }
+
+  /** Arrays for the material slots shared with built-in textures, and the separate ones when sizes differ too much. */
+  views() { return this.separate ? { main: this.baker, ext: this.arrays } : { main: this.arrays ?? this.baker, ext: null }; }
+
+  dispose() {
+    this.disposed = true;
+    this.arrays?.destroy(); this.arrays = null;
+    for (const bm of this.images.values()) bm.close?.();
+    for (const s of this.sets) this.forget(s);
+    this.images.clear(); this.sets.clear();
+  }
+}

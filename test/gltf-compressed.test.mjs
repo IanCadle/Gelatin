@@ -1,33 +1,18 @@
 import test from 'node:test';
+import { entryTransform } from '../src/core/index.mjs';
 import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 
-import {
-  GLB_MAGIC,
-  GLB_VERSION,
-  GLB_CHUNK_JSON,
-  GLB_CHUNK_BIN,
-  COMPONENT_TYPES,
-  PRIMITIVE_MODES,
-  loadGLB,
-  parseGLB,
-  exportGLB,
-  isKTX2,
-  parseKTX2,
-  parseKTX2Sync,
-  encodeKTX2RGBA8,
-  KTX2_VK_FORMATS,
-  KTX2_SUPERCOMPRESSION,
-  KTX2_DF_MODEL,
-  decodeMeshoptVertexBuffer,
-  decodeMeshoptIndexBuffer,
-  decodeMeshoptIndexSequence,
-  applyMeshoptFilter,
-  encodeMeshoptVertexBuffer,
-  encodeMeshoptIndexBuffer,
-  encodeMeshoptIndexSequence,
-} from '../src/gltf/index.mjs';
-import { resolveExternalTexSource } from '../src/gpu/pbr-baker.mjs';
+import { loadGLB, parseGLB, exportGLB } from '../src/gltf/index.mjs';
+import { COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION, PRIMITIVE_MODES } from '../src/gltf/read.mjs';
+import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync } from '../src/gltf/ktx2.mjs';
+import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeKTX2RGBA8, encodeMeshoptIndexBuffer, encodeMeshoptIndexSequence, encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
+import { resolveExternalTexSource } from '../src/gpu/texture-source.mjs';
+
+// Numbers of the KTX2 format
+const VK_FORMAT = { R8_UNORM: 9, R8G8_UNORM: 16, R8G8B8_UNORM: 23, R16G16B16A16_SFLOAT: 97, BC7_UNORM_BLOCK: 145 };
+const DF_MODEL_UASTC = 166;
 
 const textEncoder = new TextEncoder();
 
@@ -525,7 +510,7 @@ test('KHR_mesh_quantization: SHORT normalized POSITION/NORMAL, UNSIGNED_SHORT UV
   const m1 = loaded.objects[1].mesh;
   assert.ok(m1.positions instanceof Float32Array);
   assert.deepEqual(Array.from(m1.positions), [0, 0, 0, 100, 0, 0, 0, 200, 0]);
-  assert.ok(Math.abs(loaded.objects[1].matrix[0] - 0.01) < 1e-6);
+  assert.ok(Math.abs(entryTransform(loaded.objects[1]).matrix[0] - 0.01) < 1e-6);
 });
 
 // ============================================================================
@@ -586,7 +571,7 @@ test('KTX2: encodeKTX2RGBA8 -> isKTX2 -> parseKTX2 (sRGB, linear, Zlib, BC7, UAS
     bc7.set(base.subarray(0, 196), 0);
     bc7.fill(0x5a, 196);
     const dv = new DataView(bc7.buffer);
-    dv.setUint32(12, KTX2_VK_FORMATS.BC7_UNORM_BLOCK, true);
+    dv.setUint32(12, VK_FORMAT.BC7_UNORM_BLOCK, true);
     dv.setUint32(88, 16, true);
     dv.setUint32(96, 16, true);
 
@@ -604,7 +589,7 @@ test('KTX2: encodeKTX2RGBA8 -> isKTX2 -> parseKTX2 (sRGB, linear, Zlib, BC7, UAS
     uastc.set(base.subarray(0, 196), 0);
     const dv = new DataView(uastc.buffer);
     dv.setUint32(12, 0, true);
-    uastc[104 + 12] = KTX2_DF_MODEL.UASTC;
+    uastc[104 + 12] = DF_MODEL_UASTC;
     dv.setUint32(88, 16, true);
     dv.setUint32(96, 16, true);
 
@@ -803,12 +788,12 @@ test('GLB 2.0 async KTX2 Zlib inflation + RGB8/RG8/R8/RGBA16F formats + INDICES 
     d.setUint32(96, payload.byteLength, true);
     return out;
   };
-  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(KTX2_VK_FORMATS.R8G8B8_UNORM, new Uint8Array([12, 34, 56])))).rgba), [12, 34, 56, 255]);
-  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(KTX2_VK_FORMATS.R8G8_UNORM, new Uint8Array([77, 88])))).rgba), [77, 88, 0, 255]);
-  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(KTX2_VK_FORMATS.R8_UNORM, new Uint8Array([99])))).rgba), [99, 99, 99, 255]);
+  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(VK_FORMAT.R8G8B8_UNORM, new Uint8Array([12, 34, 56])))).rgba), [12, 34, 56, 255]);
+  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(VK_FORMAT.R8G8_UNORM, new Uint8Array([77, 88])))).rgba), [77, 88, 0, 255]);
+  assert.deepEqual(Array.from((await parseKTX2(makeUncompKtx(VK_FORMAT.R8_UNORM, new Uint8Array([99])))).rgba), [99, 99, 99, 255]);
   // float16: 1.0 = 0x3c00, 0.5 = 0x3800, 0.0 = 0x0000, 1.0 = 0x3c00
   const f16 = new Uint16Array([0x3c00, 0x3800, 0x0000, 0x3c00]);
-  const f16Parsed = await parseKTX2(makeUncompKtx(KTX2_VK_FORMATS.R16G16B16A16_SFLOAT, new Uint8Array(f16.buffer)));
+  const f16Parsed = await parseKTX2(makeUncompKtx(VK_FORMAT.R16G16B16A16_SFLOAT, new Uint8Array(f16.buffer)));
   assert.deepEqual(Array.from(f16Parsed.rgba), [255, 128, 0, 255]);
 
   // Unknown required extension throws cleanly

@@ -257,7 +257,7 @@ function mapVec3(a, b, c, fn) {
   return out;
 }
 
-export const FIELD_JS_RUNTIME = Object.freeze({
+export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   // Scalar helpers
   mod: s_mod,
   fract: s_fract,
@@ -381,7 +381,7 @@ function jsNum(n) {
   return String(n);
 }
 
-const BUILTIN_INPUT_KEYS = new Set([...Object.keys(INPUT_TYPES), 'position', 'uniforms']);
+const BUILTIN_INPUT_KEYS = /* @__PURE__ */ (() => new Set([...Object.keys(INPUT_TYPES), 'position', 'uniforms']))();
 
 function emitJsNode(node, ref, mode) {
   const a = node.args.map(ref);
@@ -560,7 +560,7 @@ export function emitJS(exprOrMaterial, opts = {}) {
 
   const body = lines.join('\n');
 
-  // Lazy JIT compilation (PKG-3 strict-CSP safe): defers `new Function()` until first CPU eval
+  // Lazy JIT compilation (safe under a strict content security policy): defers `new Function()` until first CPU eval
   // and transparently falls back to the CSP-safe AST interpreter if `unsafe-eval` is disallowed.
   let compiledFn = null;
   let useInterpreter = false;

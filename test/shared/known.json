@@ -1,0 +1,48 @@
+{
+ "gelatin": {
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels"
+ },
+ "gelatin-webgl2": {
+  "perf_one_ball": "WebGL 2 has no device",
+  "perf_1000_moving": "WebGL 2 has no device",
+  "perf_256_lights": "WebGL 2 has no lamps",
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
+  "orthographic": "WebGL 2 has no orthographic camera",
+  "shadow_meshlet_in_view": "WebGL 2 has no meshlets",
+  "shadow_meshlet_caster_off_screen": "WebGL 2 has no meshlets",
+  "shadow_onto_meshlet": "WebGL 2 has no meshlets",
+  "shadow_spot_light": "WebGL 2 has no lamps",
+  "shadow_point_light": "WebGL 2 has no lamps",
+  "light_falloff": "WebGL 2 has no lamps",
+  "lights_64": "WebGL 2 has no lamps",
+  "lights_256": "WebGL 2 has no lamps",
+  "hdri_white_furnace": "WebGL 2 has no HDRI light",
+  "normal_map": "WebGL 2 draws no normal maps",
+  "normal_map_green": "WebGL 2 draws no normal maps",
+  "normal_map_mirrored_uv": "WebGL 2 draws no normal maps",
+  "add_object_cost": "WebGL 2 has no device",
+  "remove_object_cost": "WebGL 2 has no device",
+  "hide_object_cost": "WebGL 2 has no device",
+  "change_texture_cost": "WebGL 2 has no device",
+  "deform_mesh_cost": "WebGL 2 has no device",
+  "pick_meshlet": "WebGL 2 has no meshlets",
+  "two_views": "WebGL 2 draws one view",
+  "dispose_frees_gpu": "WebGL 2 has no device",
+  "device_lost": "WebGL 2 has no device",
+  "taa_moving_object": "WebGL 2 has no TAA",
+  "taa_still_is_stable": "WebGL 2 has no TAA",
+  "meshlet_matches_mesh": "WebGL 2 has no meshlets",
+  "meshlet_900_small_objects": "WebGL 2 has no meshlets",
+  "meshlet_flat_shaded_far": "WebGL 2 has no meshlets",
+  "meshlet_hard_edges_and_uv": "WebGL 2 has no meshlets",
+  "meshlet_occlusion_still": "WebGL 2 has no meshlets"
+ },
+ "three": {
+  "depth_far": "three.js uses a plain depth buffer unless told otherwise",
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1 pixel",
+  "device_lost": "three.js does not start again by itself",
+  "smoke": "checks the gelatin viewer",
+  "field_functions": "checks the gelatin field compiler",
+  "field_tag_with_line_breaks": "checks the gelatin field compiler"
+ }
+}

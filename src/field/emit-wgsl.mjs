@@ -1,9 +1,9 @@
 // @gelatin/engine/field/emit-wgsl — CSE-deduplicated WGSL compiler with tree-shaken helpers
 // and static-hoist optimization report for GPU Texture2DArray baking.
 
-import { analyzeFieldGraph, fmtFloat } from './ast.mjs';
+import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
-const WGSL_TYPE = Object.freeze({
+const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'f32',
   vec2: 'vec2<f32>',
   vec3: 'vec3<f32>',
@@ -79,7 +79,7 @@ const WGSL_HELPER_ORDER = [
   'repeat',
 ];
 
-const WGSL_HELPERS = Object.freeze({
+const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   mod_f32: `fn g4_mod_f32(x: f32, y: f32) -> f32 {
   return x - y * floor(x / y);
 }`,
@@ -319,11 +319,11 @@ const WGSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `fn g4_repeat(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
-  let active: vec3<bool> = abs(c) > vec3<f32>(1e-8);
-  let safeC: vec3<f32> = select(vec3<f32>(1.0), c, active);
+  let isOn: vec3<bool> = abs(c) > vec3<f32>(1e-8);
+  let safeC: vec3<f32> = select(vec3<f32>(1.0), c, isOn);
   let q: vec3<f32> = p + safeC * 0.5;
   let rep: vec3<f32> = (q - safeC * floor(q / safeC)) - safeC * 0.5;
-  return select(p, rep, active);
+  return select(p, rep, isOn);
 }`,
 });
 
@@ -514,15 +514,8 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
-        const tags = graph.keyToTags.get(node.key);
-        if (tags && tags.length > 0) {
-          const desc = tags.map((st) => {
-            const sid = String(st.semanticId ?? '').replace(/[\r\n]+/g, ' ');
-            const fl = st.file ? String(st.file).replace(/[\r\n]+/g, ' ') : '';
-            return fl ? `${sid} (${fl}${st.line != null ? ':' + st.line : ''})` : sid;
-          }).join(', ');
-          lines.push(`  // @tag ${desc}`);
-        }
+        const tags = tagComment(graph.keyToTags.get(node.key));
+        if (tags) lines.push(tags);
         const hc = hoistVarMap.get(varName);
         if (hc) {
           lines.push(`  // @hoist-candidate ${hc.id} (cost=${hc.estimatedCost}, target=${hc.bakeTarget})`);

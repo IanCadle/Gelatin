@@ -1,7 +1,8 @@
 // @gelatin/engine/geom/derivatives — Smooth normals, automatic geometric curvature & cavity AO,
 // mesh merging, and exact cofactor-matrix baking.
 
-import { computeBounds } from '../core/index.mjs';
+import { computeBounds, warnOnce } from '../core/index.mjs';
+import { validateOpts } from './util.mjs';
 
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -326,7 +327,8 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
 }
 
 /**
- * Generate default triplanar box UVs when none are provided.
+ * UVs for a mesh without any: pictures laid on from the six sides, like the paper of an unfolded box.
+ * The front shows the picture upright from its left edge, the other sides carry on from there.
  * @param {Float32Array} positions
  * @param {Float32Array} normals
  * @param {{ size: number[], min: number[] }} bounds
@@ -335,43 +337,45 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
 export function computeTriplanarUVs(positions, normals, bounds) {
   const vCount = (positions.length / 3) | 0;
   const uvs = new Float32Array(vCount * 2);
-  const invScale = 1 / Math.max(bounds.size[0], bounds.size[1], bounds.size[2], 1e-4);
+  const invScale = 1 / (Math.max(...bounds.size) || 1);
+  const [sx, sy, sz] = bounds.size;
 
   for (let v = 0; v < vCount; v++) {
     const p = v * 3;
-    const x = (positions[p] - bounds.min[0]) * invScale;
-    const y = (positions[p + 1] - bounds.min[1]) * invScale;
-    const z = (positions[p + 2] - bounds.min[2]) * invScale;
-    const ax = Math.abs(normals[p]);
-    const ay = Math.abs(normals[p + 1]);
-    const az = Math.abs(normals[p + 2]);
+    const x = positions[p] - bounds.min[0];
+    const y = positions[p + 1] - bounds.min[1];
+    const z = positions[p + 2] - bounds.min[2];
+    const nx = normals[p], ny = normals[p + 1], nz = normals[p + 2];
+    const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+    let s, t;
     if (ay >= ax && ay >= az) {
-      uvs[v * 2] = x;
-      uvs[v * 2 + 1] = z;
-    } else if (ax >= ay && ax >= az) {
-      uvs[v * 2] = z;
-      uvs[v * 2 + 1] = y;
+      s = x;
+      t = ny < 0 ? sy + sz - z : z - sz;
     } else {
-      uvs[v * 2] = x;
-      uvs[v * 2 + 1] = y;
+      if (ax >= az) s = nx < 0 ? z - sz : sx + sz - z;
+      else s = nz < 0 ? sx + sz + sx - x : x;
+      t = sy - y;
     }
+    uvs[v * 2] = s * invScale;
+    uvs[v * 2 + 1] = t * invScale;
   }
   return uvs;
 }
 
+/** Parts of a mesh that only some meshes have, with the type each is kept in. */
+const EXTRAS = { uvs1: Float32Array, colors: Float32Array, joints: Uint16Array, weights: Float32Array };
+const MESH_PARTS = new Set([
+  'positions', 'normals', 'uvs', 'attributes', 'indices', ...Object.keys(EXTRAS), 'morphTargets', 'gearMeta', 'sourceTag',
+  'computeDerivatives', 'allowEmpty', 'bounds', 'vertexCount', 'indexCount',
+]);
+
 /**
- * Assemble and normalize a strict Gelatin 4 MeshData object.
+ * Make a complete MeshData from lists of numbers: checks them, and works out normals, UVs, shading
+ * channels and bounds that are not given.
  */
-export function buildMeshData({
-  positions,
-  normals = null,
-  uvs = null,
-  attributes = null,
-  indices = null,
-  computeDerivatives = true,
-  allowEmpty = false,
-  sourceTag = undefined,
-}) {
+export function buildMeshData(parts) {
+  validateOpts('buildMeshData', parts, MESH_PARTS);
+  const { positions, normals, uvs, attributes, indices, computeDerivatives = true, allowEmpty = false } = parts ?? {};
   if (!positions || typeof positions.length !== 'number') {
     throw new TypeError('buildMeshData: positions must be a Float32Array or number[]');
   }
@@ -392,21 +396,34 @@ export function buildMeshData({
   let idx;
   if (indices) {
     idx = indices instanceof Uint32Array ? indices : new Uint32Array(indices);
+    if (idx.length % 3 !== 0) throw new RangeError(`buildMeshData: indices length (${idx.length}) must be a multiple of 3`);
+    const bad = idx.findIndex((i) => i >= vertexCount);
+    if (bad >= 0) throw new RangeError(`buildMeshData: indices[${bad}] is ${indices[bad]}, but the mesh has ${vertexCount} vertices`);
   } else {
+    if (vertexCount % 3 !== 0) throw new RangeError(`buildMeshData: without indices every 3 vertices make a triangle, got ${vertexCount} vertices`);
     idx = new Uint32Array(vertexCount);
     for (let i = 0; i < vertexCount; i++) idx[i] = i;
   }
+
+  const checkList = (name, list, ...sizes) => {
+    if (!list) return;
+    if (!sizes.some((n) => list.length === vertexCount * n)) {
+      throw new RangeError(`buildMeshData: ${name} must have ${sizes.join(' or ')} numbers for each of the ${vertexCount} vertices, got ${list.length}`);
+    }
+    const bad = list.findIndex((v) => !Number.isFinite(v));
+    if (bad >= 0) throw new RangeError(`buildMeshData: ${name}[${bad}] is ${list[bad]}, not a finite number`);
+  };
+  checkList('normals', normals, 3);
+  checkList('uvs', uvs, 2);
+  checkList('attributes', attributes, 4);
 
   const nrm = normals
     ? (normals instanceof Float32Array ? normals : new Float32Array(normals))
     : computeNormals(pos, idx);
 
-  // Ensure finite unit normals
+  // Unit normals
   for (let v = 0; v < vertexCount; v++) {
     const o = v * 3;
-    if (!Number.isFinite(nrm[o]) || !Number.isFinite(nrm[o + 1]) || !Number.isFinite(nrm[o + 2])) {
-      throw new RangeError(`buildMeshData: non-finite normal at vertex ${v}`);
-    }
     const l = Math.hypot(nrm[o], nrm[o + 1], nrm[o + 2]);
     if (l > 0 && Math.abs(l - 1) > 1e-4) {
       const inv = 1 / l;
@@ -420,11 +437,6 @@ export function buildMeshData({
   const uv = uvs
     ? (uvs instanceof Float32Array ? uvs : new Float32Array(uvs))
     : computeTriplanarUVs(pos, nrm, bounds);
-  for (let i = 0; i < uv.length; i++) {
-    if (!Number.isFinite(uv[i])) {
-      throw new RangeError(`buildMeshData: non-finite UV (${uv[i]}) at index ${i}`);
-    }
-  }
 
   let attr;
   const exAttr = attributes
@@ -455,178 +467,111 @@ export function buildMeshData({
     vertexCount,
     indexCount: idx.length,
   };
-  if (sourceTag !== undefined) mesh.sourceTag = sourceTag;
+  for (const [name, List] of Object.entries(EXTRAS)) {
+    if (!parts[name]) continue;
+    checkList(name, parts[name], ...({ uvs1: [2], colors: [3, 4] }[name] ?? [4]));
+    mesh[name] = parts[name] instanceof List ? parts[name] : new List(parts[name]);
+  }
+  for (const name of ['morphTargets', 'gearMeta', 'sourceTag']) if (parts[name]) mesh[name] = parts[name];
   return mesh;
 }
 
+const complete = (mesh) => (mesh.normals && mesh.uvs && mesh.attributes && mesh.indices ? mesh : buildMeshData(mesh));
+
 /**
- * Cleanly merge multiple MeshData objects into one, preserving all vertex attributes
- * and recomputing exact bounds.
+ * Join meshes into one. A second UV set, vertex colours and joints are kept when any of them has
+ * them; morph targets are not.
  * @param {Array<object>} meshes
  */
 export function mergeMeshes(meshes) {
-  const valid = (meshes || []).filter((m) => m && m.positions && m.positions.length > 0);
-  if (valid.length === 0) {
-    return buildMeshData({
-      positions: new Float32Array(0),
-      normals: new Float32Array(0),
-      uvs: new Float32Array(0),
-      attributes: new Float32Array(0),
-      indices: new Uint32Array(0),
-      computeDerivatives: false,
-      allowEmpty: true,
-    });
+  const valid = (meshes || []).filter((m) => m && m.positions && m.positions.length > 0).map(complete);
+  const lists = { positions: 3, normals: 3, uvs: 2, attributes: 4 };
+  if (valid.some((m) => m.uvs1)) lists.uvs1 = 2;
+  if (valid.some((m) => m.colors)) lists.colors = valid.some((m) => m.colors?.length === (m.positions.length / 3) * 4) ? 4 : 3;
+  if (valid.some((m) => m.joints)) lists.joints = lists.weights = 4;
+  if (valid.some((m) => m.morphTargets?.length)) {
+    warnOnce('mergeMeshes: a merged mesh has no morph targets, so they are dropped. Keep meshes that morph apart.');
   }
-  if (valid.length === 1) {
-    const m = valid[0];
-    return {
-      positions: new Float32Array(m.positions),
-      normals: new Float32Array(m.normals),
-      uvs: new Float32Array(m.uvs),
-      attributes: new Float32Array(m.attributes),
-      indices: new Uint32Array(m.indices),
-      bounds: computeBounds(m.positions),
-      vertexCount: m.vertexCount,
-      indexCount: m.indexCount,
-      ...(m.sourceTag ? { sourceTag: { ...m.sourceTag } } : {}),
-    };
+  if (valid.some((m) => (m.topology ?? 'triangle-list') !== 'triangle-list')) {
+    throw new TypeError('mergeMeshes: only meshes made of triangles can be merged, not points or lines');
   }
 
-  let totalVerts = 0;
-  let totalIndices = 0;
+  const vertexCount = valid.reduce((sum, m) => sum + m.positions.length / 3, 0);
+  const out = { positions: null, normals: null, uvs: null, attributes: null, indices: new Uint32Array(valid.reduce((sum, m) => sum + m.indices.length, 0)) };
+  for (const [name, size] of Object.entries(lists)) out[name] = new (EXTRAS[name] ?? Float32Array)(vertexCount * size);
+
+  let first = 0, end = 0;
   for (const m of valid) {
-    totalVerts += m.vertexCount ?? ((m.positions.length / 3) | 0);
-    totalIndices += m.indexCount ?? m.indices.length;
-  }
-
-  const positions = new Float32Array(totalVerts * 3);
-  const normals = new Float32Array(totalVerts * 3);
-  const uvs = new Float32Array(totalVerts * 2);
-  const attributes = new Float32Array(totalVerts * 4);
-  const indices = new Uint32Array(totalIndices);
-
-  let vOff = 0;
-  let iOff = 0;
-  for (const m of valid) {
-    const vc = m.vertexCount ?? ((m.positions.length / 3) | 0);
-    const ic = m.indexCount ?? m.indices.length;
-    positions.set(m.positions, vOff * 3);
-    normals.set(m.normals, vOff * 3);
-    if (m.uvs) {
-      uvs.set(m.uvs, vOff * 2);
-    }
-    if (m.attributes) {
-      attributes.set(m.attributes, vOff * 4);
-    } else {
-      for (let v = 0; v < vc; v++) {
-        const o = (vOff + v) * 4;
-        attributes[o] = 0; attributes[o + 1] = 1; attributes[o + 2] = 0; attributes[o + 3] = 1;
+    const count = m.positions.length / 3;
+    for (const [name, size] of Object.entries(lists)) {
+      // A mesh without its own: the first UV set, white, and the first joint
+      const list = m[name] ?? (name === 'uvs1' ? m.uvs : null), from = list ? list.length / count : 0;
+      if (from === size) out[name].set(list, first * size);
+      else for (let v = 0; v < count; v++) for (let k = 0; k < size; k++) {
+        out[name][(first + v) * size + k] = k < from ? list[v * from + k] : Number(name === 'colors' || (name === 'weights' && k === 0));
       }
     }
-    for (let i = 0; i < ic; i++) {
-      indices[iOff + i] = m.indices[i] + vOff;
-    }
-    vOff += vc;
-    iOff += ic;
+    for (let i = 0; i < m.indices.length; i++) out.indices[end++] = m.indices[i] + first;
+    first += count;
   }
-
-  return {
-    positions,
-    normals,
-    uvs,
-    attributes,
-    indices,
-    bounds: computeBounds(positions),
-    vertexCount: totalVerts,
-    indexCount: totalIndices,
-  };
+  return { ...out, bounds: computeBounds(out.positions), vertexCount, indexCount: end };
 }
 
-/**
- * Bake a column-major 4x4 matrix transform into a MeshData, using the exact cofactor
- * matrix (adjugate transpose) for normals and flipping triangle winding on negative
- * determinant reflections to maintain strict CCW outward front winding.
- * @param {object} mesh
- * @param {Float32Array | number[]} matrix
- */
+const lengthAt = (list, o) => Math.hypot(list[o], list[o + 1], list[o + 2]);
+
+/** Add every vector of `list`, turned by the 3x3 matrix `a`, to `out`. */
+function addTurned(a, list, out, stride = 3) {
+  for (let o = 0; o < list.length; o += stride) {
+    const x = list[o], y = list[o + 1], z = list[o + 2];
+    for (let k = 0; k < 3; k++) out[o + k] += a[k] * x + a[3 + k] * y + a[6 + k] * z;
+  }
+  return out;
+}
+
+/** A copy of a mesh, moved, turned and scaled by a column-major 4x4 matrix such as `mat4.fromTRS()` makes. */
 export function transformMesh(mesh, matrix) {
-  const vc = mesh.vertexCount ?? ((mesh.positions.length / 3) | 0);
-  const ic = mesh.indexCount ?? mesh.indices.length;
-  const pos = new Float32Array(vc * 3);
-  const nrm = new Float32Array(vc * 3);
-  const uvs = new Float32Array(mesh.uvs);
-  const attributes = new Float32Array(mesh.attributes);
-  const indices = new Uint32Array(mesh.indices);
+  if (matrix?.length !== 16 || !matrix.every(Number.isFinite)) {
+    throw new TypeError(`transformMesh(mesh, matrix): matrix must be 16 finite numbers, as made by mat4.fromTRS(), got ${matrix?.length === 16 ? Array.from(matrix) : JSON.stringify(matrix)}`);
+  }
+  const { positions, normals, indices, tangents, ...rest } = complete(mesh);
+  const m = matrix, vc = positions.length / 3;
+  const linear = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+  // Cofactors of `linear`: they turn normals, also when an axis is stretched or flat
+  const det = m[0] * (m[5] * m[10] - m[6] * m[9]) + m[1] * (m[6] * m[8] - m[4] * m[10]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
+  const side = det < 0 ? -1 : 1; // a mirrored mesh keeps its outside
+  const cofactor = [
+    m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8],
+    m[9] * m[2] - m[10] * m[1], m[10] * m[0] - m[8] * m[2], m[8] * m[1] - m[9] * m[0],
+    m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4],
+  ].map((v) => v * side);
 
-  const m0 = matrix[0], m1 = matrix[1], m2 = matrix[2];
-  const m4 = matrix[4], m5 = matrix[5], m6 = matrix[6];
-  const m8 = matrix[8], m9 = matrix[9], m10 = matrix[10];
-  const m12 = matrix[12], m13 = matrix[13], m14 = matrix[14];
-
-  // Exact cofactor columns of upper-left 3x3:
-  // cof0 = c1 x c2, cof1 = c2 x c0, cof2 = c0 x c1
-  let c00 = m5 * m10 - m6 * m9;
-  let c01 = m6 * m8 - m4 * m10;
-  let c02 = m4 * m9 - m5 * m8;
-
-  let c10 = m9 * m2 - m10 * m1;
-  let c11 = m10 * m0 - m8 * m2;
-  let c12 = m8 * m1 - m9 * m0;
-
-  let c20 = m1 * m6 - m2 * m5;
-  let c21 = m2 * m4 - m0 * m6;
-  let c22 = m0 * m5 - m1 * m4;
-
-  const det = m0 * c00 + m1 * c01 + m2 * c02;
-  const reflected = det < 0;
-  if (reflected) {
-    // Divide out sign(det) so normals point outward after reflection
-    c00 = -c00; c01 = -c01; c02 = -c02;
-    c10 = -c10; c11 = -c11; c12 = -c12;
-    c20 = -c20; c21 = -c21; c22 = -c22;
-    // Flip triangle winding to preserve CCW front faces
-    for (let i = 0; i < ic; i += 3) {
-      const tmp = indices[i + 1];
-      indices[i + 1] = indices[i + 2];
-      indices[i + 2] = tmp;
+  // Everything is copied, so the two meshes share nothing
+  const out = { positions: new Float32Array(vc * 3), normals: new Float32Array(vc * 3), indices: new Uint32Array(indices), ...structuredClone(rest) };
+  if (side < 0 && (mesh.topology ?? 'triangle-list') === 'triangle-list') {
+    for (let i = 1; i < indices.length; i += 3) [out.indices[i], out.indices[i + 1]] = [indices[i + 1], indices[i]];
+  }
+  for (let o = 0; o < vc * 3; o += 3) for (let k = 0; k < 3; k++) out.positions[o + k] = m[12 + k];
+  addTurned(linear, positions, out.positions);
+  addTurned(cofactor, normals, out.normals);
+  // Moves of a point are turned and stretched, not shifted; moves of a normal shrink with the normal
+  for (const t of out.morphTargets ?? []) {
+    if (t.positions) t.positions = addTurned(linear, t.positions, new Float32Array(vc * 3));
+    if (t.tangents) t.tangents = addTurned(linear, t.tangents, new Float32Array(vc * 3));
+    if (t.normals) t.normals = addTurned(cofactor, t.normals, new Float32Array(vc * 3)).map((d, i) => d / (lengthAt(out.normals, i - (i % 3)) || 1));
+  }
+  for (let o = 0; o < vc * 3; o += 3) {
+    const l = lengthAt(out.normals, o);
+    if (l > 0) for (let k = 0; k < 3; k++) out.normals[o + k] /= l;
+    else out.normals[o + 1] = 1;
+  }
+  if (tangents) {
+    out.tangents = addTurned(linear, tangents, new Float32Array(vc * 4), 4);
+    for (let o = 0; o < vc * 4; o += 4) {
+      const l = lengthAt(out.tangents, o) || 1;
+      for (let k = 0; k < 3; k++) out.tangents[o + k] /= l;
+      out.tangents[o + 3] = tangents[o + 3] * side;
     }
   }
-
-  const srcPos = mesh.positions;
-  const srcNrm = mesh.normals;
-  for (let v = 0; v < vc; v++) {
-    const o = v * 3;
-    const x = srcPos[o], y = srcPos[o + 1], z = srcPos[o + 2];
-    pos[o]     = m0 * x + m4 * y + m8  * z + m12;
-    pos[o + 1] = m1 * x + m5 * y + m9  * z + m13;
-    pos[o + 2] = m2 * x + m6 * y + m10 * z + m14;
-
-    const nx = srcNrm[o], ny = srcNrm[o + 1], nz = srcNrm[o + 2];
-    const tx = c00 * nx + c10 * ny + c20 * nz;
-    const ty = c01 * nx + c11 * ny + c21 * nz;
-    const tz = c02 * nx + c12 * ny + c22 * nz;
-    const len = Math.hypot(tx, ty, tz);
-    if (len > 0) {
-      const inv = 1 / len;
-      nrm[o] = tx * inv;
-      nrm[o + 1] = ty * inv;
-      nrm[o + 2] = tz * inv;
-    } else {
-      nrm[o] = 0; nrm[o + 1] = 1; nrm[o + 2] = 0;
-    }
-  }
-
-  const out = {
-    positions: pos,
-    normals: nrm,
-    uvs,
-    attributes,
-    indices,
-    bounds: computeBounds(pos),
-    vertexCount: vc,
-    indexCount: ic,
-  };
-  if (mesh.sourceTag) out.sourceTag = { ...mesh.sourceTag };
-  if (mesh.gearMeta) out.gearMeta = { ...mesh.gearMeta };
+  out.bounds = computeBounds(out.positions);
   return out;
 }

@@ -3,40 +3,22 @@
 // unit normals, clean UVs, and curvature/cavityAO/wind/thickness attributes).
 
 import { buildMeshData } from './derivatives.mjs';
-
-/**
- * Full escape hatch for arbitrary LLM/procedural geometry.
- * Automatically fills missing normals, triplanar UVs, and surface derivatives unless disabled.
- */
-export function raw({
-  positions,
-  normals = null,
-  uvs = null,
-  attributes = null,
-  indices = null,
-  computeDerivatives = true,
-  sourceTag = undefined,
-}) {
-  return buildMeshData({
-    positions,
-    normals,
-    uvs,
-    attributes,
-    indices,
-    computeDerivatives,
-    sourceTag,
-  });
-}
+import { checkAmount } from './util.mjs';
 
 function assertPosNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
-    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
+}
+
+// The last column reuses the first column's angle, so the seam closes exactly.
+function ringAngle(i, n) {
+  return ((i % n) / n) * Math.PI * 2;
 }
 
 function assertNonNegNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
 }
 
@@ -52,6 +34,7 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
   assertNonNegNum(bevelSegs, 'bevelSegs', 'bevelBox');
   const b = Math.min(Math.max(0, bevel), Math.min(w, h, d) * 0.48);
   const segs = Math.max(0, Math.round(bevelSegs));
+  checkAmount('bevelBox', { bevelSegs }, 6 * (2 * segs + 2) ** 2);
 
   const positions = [];
   const normals = [];
@@ -75,10 +58,10 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
       const base = positions.length / 3;
       const { r, u, f, hr, hu, hf } = face;
       const corners = [
-        [-1, -1, 0, 0],
-        [ 1, -1, 1, 0],
-        [ 1,  1, 1, 1],
-        [-1,  1, 0, 1],
+        [-1, -1, 0, 1],
+        [ 1, -1, 1, 1],
+        [ 1,  1, 1, 0],
+        [-1,  1, 0, 0],
       ];
       for (const [sr, su, tu, tv] of corners) {
         positions.push(
@@ -152,7 +135,7 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
         // Projected face-local metric UVs (no stretching across bevel)
         const localR = px * r[0] + py * r[1] + pz * r[2];
         const localU = px * u[0] + py * u[1] + pz * u[2];
-        uvs.push((localR + hr) / Math.max(hr * 2, 1e-5), (localU + hu) / Math.max(hu * 2, 1e-5));
+        uvs.push((localR + hr) / (hr * 2), (hu - localU) / (hu * 2));
 
         // Analytical curvature highlight on fillets & 3-way corners
         const maxAxis = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz));
@@ -195,6 +178,7 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
   assertPosNum(heightSegs, 'heightSegs', 'sphere');
   const ws = Math.max(3, Math.round(widthSegs));
   const hs = Math.max(2, Math.round(heightSegs));
+  checkAmount('sphere', { widthSegs, heightSegs }, (ws + 1) * (hs + 1));
   const positions = [];
   const normals = [];
   const uvs = [];
@@ -204,19 +188,19 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
   for (let j = 0; j <= hs; j++) {
     const v = j / hs;
     const phi = v * Math.PI;
-    const sinP = Math.sin(phi);
+    const sinP = j === hs ? 0 : Math.sin(phi); // sin(PI) is not exactly 0: keep the pole one point
     const cosP = Math.cos(phi);
 
     for (let i = 0; i <= ws; i++) {
       const u = i / ws;
-      const theta = u * Math.PI * 2;
+      const theta = ringAngle(i, ws);
       const nx = sinP * Math.sin(theta);
       const ny = cosP;
       const nz = sinP * Math.cos(theta);
 
       positions.push(r * nx, r * ny, r * nz);
       normals.push(nx, ny, nz);
-      uvs.push(u, 1 - v);
+      uvs.push(u, v);
       attrs.push(0.28, 1.0, 0.0, 1.0);
     }
   }
@@ -255,6 +239,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   assertPosNum(segs, 'segs', 'cylinder');
   assertNonNegNum(bevel, 'bevel', 'cylinder');
   const s = Math.max(3, Math.round(segs));
+  checkAmount('cylinder', { segs }, s * 4);
   const halfH = h * 0.5;
   const maxBevel = Math.min(halfH * 0.45, Math.max(rTop, rBot) * 0.45);
   const b = Math.min(Math.max(0, bevel), maxBevel);
@@ -266,8 +251,8 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   const attrs = [];
   const indices = [];
 
-  // Build profile rings (radius, y, nr, ny, vCoord, curv, splitAfter)
-  const rings = [];
+  // Build the profile rings, bottom to top
+  const flat = 1e-6 * Math.max(rTop, rBot); // a radius this small is a point, at any scale
   const dr = rBot - rTop;
   const slopeLen = Math.hypot(dr, h) || 1;
   const sideNr = h / slopeLen;
@@ -277,7 +262,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     const start = positions.length / 3;
     for (let i = 0; i <= s; i++) {
       const u = i / s;
-      const theta = u * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta);
       const ct = Math.cos(theta);
       positions.push(rad * st, y, rad * ct);
@@ -288,13 +273,13 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     return start;
   };
 
-  const stitchRings = (rA, rB, radA = 1, radB = 1) => {
+  const stitchRings = (rA, rB, radA = Infinity, radB = Infinity) => {
     for (let i = 0; i < s; i++) {
       const a0 = rA + i, a1 = a0 + 1;
       const b0 = rB + i, b1 = b0 + 1;
       // a is lower y, b is higher y: (+theta) x (+y) = outward
-      if (radA > 1e-6) indices.push(a0, a1, b1);
-      if (radB > 1e-6) indices.push(a0, b1, b0);
+      if (radA > flat) indices.push(a0, a1, b1);
+      if (radB > flat) indices.push(a0, b1, b0);
     }
   };
 
@@ -310,7 +295,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const nr = Math.sin(a);
       const ny = -Math.cos(a);
       const curv = k === 0 ? 0.15 : 0.78;
-      prevList.push(pushRing(rad, y, nr, ny, (y + halfH) / Math.max(h, 1e-5), curv));
+      prevList.push(pushRing(rad, y, nr, ny, (halfH - y) / h, curv));
     }
     // Top bevel from (rTop, +halfH - b) curving to (rTop - b, +halfH)
     for (let k = 0; k <= bSegs; k++) {
@@ -320,20 +305,20 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const nr = Math.cos(a);
       const ny = Math.sin(a);
       const curv = k === bSegs ? 0.15 : 0.78;
-      prevList.push(pushRing(rad, y, nr, ny, (y + halfH) / Math.max(h, 1e-5), curv));
+      prevList.push(pushRing(rad, y, nr, ny, (halfH - y) / h, curv));
     }
     for (let k = 0; k < prevList.length - 1; k++) {
       stitchRings(prevList[k], prevList[k + 1]);
     }
   } else {
-    const r0 = pushRing(rBot, -halfH, sideNr, sideNy, 0, 0.25);
-    const r1 = pushRing(rTop, halfH, sideNr, sideNy, 1, 0.25);
+    const r0 = pushRing(rBot, -halfH, sideNr, sideNy, 1, 0.25);
+    const r1 = pushRing(rTop, halfH, sideNr, sideNy, 0, 0.25);
     stitchRings(r0, r1, rBot, rTop);
   }
 
   // Bottom cap (-Y)
   const capBotR = beveled ? rBot - b : rBot;
-  if (capBotR > 1e-6) {
+  if (capBotR > flat) {
     const cIdx = positions.length / 3;
     positions.push(0, -halfH, 0);
     normals.push(0, -1, 0);
@@ -341,11 +326,11 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     attrs.push(0.0, 1.0, 0.0, 1.0);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = (i / s) * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capBotR * st, -halfH, capBotR * ct);
       normals.push(0, -1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
       attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
@@ -355,7 +340,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
 
   // Top cap (+Y)
   const capTopR = beveled ? rTop - b : rTop;
-  if (capTopR > 1e-6) {
+  if (capTopR > flat) {
     const cIdx = positions.length / 3;
     positions.push(0, halfH, 0);
     normals.push(0, 1, 0);
@@ -363,11 +348,11 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     attrs.push(0.0, 1.0, 0.0, 1.0);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = (i / s) * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capTopR * st, halfH, capTopR * ct);
       normals.push(0, 1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
       attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
@@ -390,6 +375,7 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
   assertPosNum(minorSegs, 'minorSegs', 'torus');
   const ms = Math.max(3, Math.round(majorSegs));
   const ns = Math.max(3, Math.round(minorSegs));
+  checkAmount('torus', { majorSegs, minorSegs }, (ms + 1) * (ns + 1));
   const positions = [];
   const normals = [];
   const uvs = [];
@@ -398,18 +384,18 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
 
   for (let i = 0; i <= ms; i++) {
     const u = i / ms;
-    const phi = u * Math.PI * 2;
+    const phi = ringAngle(i, ms);
     const sp = Math.sin(phi), cp = Math.cos(phi);
 
     for (let j = 0; j <= ns; j++) {
       const v = j / ns;
-      const theta = v * Math.PI * 2;
+      const theta = ringAngle(j, ns);
       const ct = Math.cos(theta), st = Math.sin(theta);
 
       const radial = majorR + minorR * ct;
       positions.push(radial * sp, minorR * st, radial * cp);
       normals.push(ct * sp, st, ct * cp);
-      uvs.push(u, v);
+      uvs.push(u, 1 - v);
 
       // Outer rim (ct = +1) is doubly convex; inner hole (ct = -1) is saddle-concave with subtle AO
       const curv = Math.min(1, Math.max(0.05, 0.42 + 0.28 * ct));
@@ -444,6 +430,7 @@ export function plane(w = 1, d = 1, segX = 1, segZ = 1) {
   assertPosNum(segZ, 'segZ', 'plane');
   const sx = Math.max(1, Math.round(segX));
   const sz = Math.max(1, Math.round(segZ));
+  checkAmount('plane', { segX, segZ }, (sx + 1) * (sz + 1));
   const positions = [];
   const normals = [];
   const uvs = [];

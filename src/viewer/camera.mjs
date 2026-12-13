@@ -1,155 +1,89 @@
 // @gelatin/engine/viewer/camera — Smooth OrbitCameraController with mouse/touch/keyboard accessibility,
 // prefers-reduced-motion support, automatic bounds framing, and dual WebGPU Reversed-Z / WebGL 2 matrices.
 
-import { mat4, vec3, computeBounds, transformBounds } from '../core/index.mjs';
+import {
+  ANYTHING, AOV_MODES, clamp, computeBounds, DIRECTION, entryTransform, mat4, numberFrom, readOptions, transformBounds, TRIPLE, unpackCompactScatter, vec3, warnOnce,
+} from '../core/index.mjs';
 
-export const AOV_HOTKEY_MODES = [
-  'beauty',
-  'albedo',
-  'normal',
-  'roughness',
-  'curvature',
-  'cavity',
-  'depth',
-  'pickId',
-];
+/** Keys 0 to 7 pick these, in order. */
+export const AOV_HOTKEY_MODES = /* @__PURE__ */ Object.keys(AOV_MODES);
 
+/** One of these says that something can be framed. */
+const FRAMED = ['min', 'bounds', 'positions', 'mesh', 'objects', 'scatterLayers'];
 const DEG2RAD = Math.PI / 180;
-const MAX_PITCH = Math.PI * 0.5 - 0.02;
+// Just short of straight up and down, where yaw would mean nothing: a camera above its target is off by less than a ten-thousandth.
+const MAX_PITCH = Math.PI * 0.5 - 1e-4;
 
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
+const POSE = /* @__PURE__ */ (() => ({
+  eye: TRIPLE, target: TRIPLE, up: DIRECTION, yaw: numberFrom(), pitch: numberFrom(), distance: numberFrom(0),
+  fovY: [(v) => v > 0 && v < Math.PI, 'radians between 0 and pi (fovDeg takes degrees)'], fovDeg: [(v) => v > 0 && v < 180, 'degrees between 0 and 180'],
+  near: numberFrom(1e-4), far: numberFrom(1e-4),
+}))();
+const CONTROLS = /* @__PURE__ */ (() => ({
+  ...POSE, aspect: numberFrom(1e-3), minDistance: numberFrom(0), maxDistance: numberFrom(0), orbitSpeed: numberFrom(), panSpeed: numberFrom(), zoomSpeed: numberFrom(),
+  keyOrbitStep: numberFrom(), keyZoomFactor: numberFrom(0), damping: numberFrom(0), enableAovHotkeys: ANYTHING, reducedMotion: ANYTHING, onWarning: ANYTHING,
+}))();
+const FRAMING = /* @__PURE__ */ (() => ({
+  padding: numberFrom(0.01), includeWater: ANYTHING, aspect: numberFrom(1e-3), yaw: numberFrom(), pitch: numberFrom(), animate: ANYTHING, saveHome: ANYTHING,
+}))();
+// What people write for the same thing in other engines.
+const NOT_OURS = { position: 'eye', pos: 'eye', from: 'eye', lookAt: 'target', at: 'target', fov: 'fovDeg', zoom: 'distance' };
+
+/** The usable part of a pose. What getCameraState() returns is a pose with more in it. */
+function readPose(pose, rules, where, say) {
+  const state = Boolean(pose?.viewProjGL);
+  const good = readOptions(state ? Object.fromEntries(Object.keys(rules).map((k) => [k, pose[k]])) : pose, rules, where, NOT_OURS, say);
+  const extra = good.eye && !state ? ['yaw', 'pitch', 'distance'].filter((k) => k in good) : [];
+  if (extra.length) say(`${where}: ${extra.join(' and ')} not used, because eye says where the camera is.`);
+  return good;
 }
 
 /**
- * Extract 6 inward-facing normalized frustum planes [nx, ny, nz, d]
- * from a column-major OpenGL clip-space matrix (NDC x,y,z in [-1, 1]).
- * A point p is inside when dot(n, p) + d >= 0 for all planes.
+ * The world-space box and sphere around a scene, a list of objects, a mesh, or bounds themselves; hidden things do not count.
+ * With `excludeWater`, water only counts when there is nothing else (it is often far larger than what the camera should show).
  */
-export function extractFrustumPlanes(m) {
-  const planes = [
-    // Left:   row3 + row0
-    [m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]],
-    // Right:  row3 - row0
-    [m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]],
-    // Bottom: row3 + row1
-    [m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]],
-    // Top:    row3 - row1
-    [m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]],
-    // Near:   row3 + row2
-    [m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]],
-    // Far:    row3 - row2
-    [m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]],
-  ];
-  for (let i = 0; i < 6; i++) {
-    const p = planes[i];
-    const len = Math.hypot(p[0], p[1], p[2]);
-    if (len > 1e-8) {
-      p[0] /= len;
-      p[1] /= len;
-      p[2] /= len;
-      p[3] /= len;
+export function resolveBounds(input, { excludeWater = false } = {}) {
+  if (input?.min && input.max) {
+    const size = vec3.sub(input.max, input.min);
+    return { center: vec3.scale(vec3.add(input.min, input.max), 0.5), size, radius: vec3.len(size) / 2, ...input };
+  }
+  if (input?.bounds?.min) return input.bounds;
+  if (input?.positions?.length) return computeBounds(input.positions);
+  const land = [], water = [];
+  const include = (entry, matrices) => {
+    if (!entry || entry.visible === false) return;
+    const mesh = entry.mesh ?? entry, local = mesh.bounds ?? (mesh.positions ? computeBounds(mesh.positions) : null);
+    if (!local || !Number.isFinite(local.min[0])) return;
+    const list = excludeWater && (entry.layer ?? entry.material?.layer) === 'water' ? water : land;
+    for (const m of matrices(entry)) {
+      const { min, max } = m ? transformBounds(local, m) : local;
+      list.push(...min, ...max);
     }
-  }
-  return planes;
-}
-
-/**
- * Compute aggregate world-space AABB and bounding sphere for a scene, object list, or bounds object.
- * When `opts.excludeWater` is true, `layer === 'water'` objects are excluded if non-water bounds exist (DOC-10).
- */
-export function resolveBounds(input, opts = {}) {
-  if (!input) {
-    return { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
-  }
-  if (input.min && input.max && input.center && typeof input.radius === 'number') {
-    return input;
-  }
-  if (input.bounds && input.bounds.min && input.bounds.max) {
-    return resolveBounds(input.bounds, opts);
-  }
-  if (input.positions && input.positions.length) {
-    return computeBounds(input.positions);
-  }
-  const objects = Array.isArray(input) ? input : (input.objects ?? input.nodes ?? []);
-  const excludeWater = Boolean(opts?.excludeWater);
-
-  const accumulate = (skipWater) => {
-    let minX = Infinity, minY = Infinity, minZ = Infinity;
-    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-    const includeBounds = (b) => {
-      if (!b || !b.min || !b.max) return;
-      if (!Number.isFinite(b.min[0])) return;
-      if (b.min[0] < minX) minX = b.min[0];
-      if (b.min[1] < minY) minY = b.min[1];
-      if (b.min[2] < minZ) minZ = b.min[2];
-      if (b.max[0] > maxX) maxX = b.max[0];
-      if (b.max[1] > maxY) maxY = b.max[1];
-      if (b.max[2] > maxZ) maxZ = b.max[2];
-    };
-
-    for (let i = 0; i < objects.length; i++) {
-      const obj = objects[i];
-      if (!obj || obj.visible === false) continue;
-      const isWater = obj.layer === 'water' || obj.material?.layer === 'water' || obj.material?.kind === 'water';
-      if (skipWater && isWater) continue;
-      const mesh = obj.mesh ?? obj;
-      let b = obj.worldBounds ?? null;
-      if (!b) {
-        const localBounds = mesh.bounds ?? (mesh.positions ? computeBounds(mesh.positions) : null);
-        if (!localBounds) continue;
-        const m = obj.matrix ?? (obj.transform
-          ? mat4.fromTRS(obj.transform.pos, obj.transform.rot, obj.transform.scale, obj.transform.quat)
-          : null);
-        b = m ? transformBounds(localBounds, m) : localBounds;
-      }
-      includeBounds(b);
-    }
-
-    // Also include scatter layers if present
-    const scatters = !Array.isArray(input) ? (input.scatterLayers ?? input.scatter ?? input.scatters ?? input.foliage) : null;
-    if (Array.isArray(scatters)) {
-      for (const sc of scatters) {
-        if (!sc || sc.visible === false) continue;
-        if (sc.bounds) includeBounds(sc.bounds);
-      }
-    }
-
-    if (!Number.isFinite(minX)) return null;
-    const cx = (minX + maxX) * 0.5;
-    const cy = (minY + maxY) * 0.5;
-    const cz = (minZ + maxZ) * 0.5;
-    const sx = maxX - minX;
-    const sy = maxY - minY;
-    const sz = maxZ - minZ;
-    return {
-      min: [minX, minY, minZ],
-      max: [maxX, maxY, maxZ],
-      center: [cx, cy, cz],
-      size: [sx, sy, sz],
-      radius: Math.hypot(sx * 0.5, sy * 0.5, sz * 0.5),
-    };
   };
-
-  // Prefer non-water bounds when excludeWater is requested; fall back to full bounds for water-only scenes
-  const res = excludeWater ? (accumulate(true) ?? accumulate(false)) : accumulate(false);
-  return res ?? { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
+  const placed = ({ pos, rot, scale, quat }) => mat4.fromTRS(pos, rot, scale, quat);
+  for (const o of Array.isArray(input) ? input : input?.mesh ? [input] : input?.objects ?? []) include(o, () => [o.mesh ? entryTransform(o).matrix : null]);
+  for (const s of input?.scatterLayers ?? []) include(s, ({ records }) => (Array.isArray(records) ? records : unpackCompactScatter(records)).map(placed));
+  const corners = land.length ? land : water;
+  if (corners.length) {
+    const box = computeBounds(corners);
+    return { ...box, radius: vec3.len(box.size) / 2 };
+  }
+  return { min: [-1, -1, -1], max: [1, 1, 1], center: [0, 0, 0], size: [2, 2, 2], radius: Math.sqrt(3) };
 }
 
 export class OrbitCameraController {
-  constructor(opts = {}) {
+  /** `onWarning` gets what is wrong with the settings of the camera, instead of the console. */
+  constructor(given = {}) {
+    this._say = given?.onWarning ?? warnOnce;
+    const opts = readPose(given, CONTROLS, 'camera', this._say);
     this.target = opts.target ? [...opts.target] : [0, 0, 0];
     this.desiredTarget = [...this.target];
     this.up = opts.up ? vec3.normalize(opts.up) : [0, 1, 0];
 
     this.yaw = opts.yaw ?? 0.65;
     this.pitch = clamp(opts.pitch ?? 0.35, -MAX_PITCH, MAX_PITCH);
-    this.distance = Math.max(0.05, opts.distance ?? 6.0);
-
     this.desiredYaw = this.yaw;
     this.desiredPitch = this.pitch;
-    this.desiredDistance = this.distance;
 
     this.fovY = opts.fovY ?? ((opts.fovDeg ?? 45) * DEG2RAD);
     this.near = opts.near ?? 0.05;
@@ -157,6 +91,7 @@ export class OrbitCameraController {
     this.minDistance = opts.minDistance ?? 0.08;
     this.maxDistance = opts.maxDistance ?? 2000;
     this.aspect = opts.aspect ?? (16 / 9);
+    this.distance = this.desiredDistance = this._allow(opts.distance ?? 6.0);
 
     this.orbitSpeed = opts.orbitSpeed ?? 0.0065;
     this.panSpeed = opts.panSpeed ?? 1.0;
@@ -188,15 +123,7 @@ export class OrbitCameraController {
       this.lookAt(opts.eye, this.target, this.up, { immediate: true });
     }
 
-    this._home = {
-      target: [...this.target],
-      yaw: this.yaw,
-      pitch: this.pitch,
-      distance: this.distance,
-      fovY: this.fovY,
-      near: this.near,
-      far: this.far,
-    };
+    this.saveHome();
   }
 
   get reducedMotion() {
@@ -227,9 +154,7 @@ export class OrbitCameraController {
       } else if (typeof mq.addListener === 'function') {
         mq.addListener(this._onMediaChange);
       }
-    } catch {
-      // Ignore in restricted environments
-    }
+    } catch { /* the page may not ask, for example in a sandboxed frame: then motion is not reduced */ }
   }
 
   _snapToDesired() {
@@ -245,6 +170,7 @@ export class OrbitCameraController {
   saveHome() {
     this._home = {
       target: [...this.desiredTarget],
+      up: [...this.up],
       yaw: this.desiredYaw,
       pitch: this.desiredPitch,
       distance: this.desiredDistance,
@@ -256,7 +182,8 @@ export class OrbitCameraController {
 
   reset(opts = {}) {
     this.desiredTarget = [...this._home.target];
-    this.desiredYaw = this._home.yaw;
+    this.up = [...this._home.up];
+    this.desiredYaw = this._turnTo(this._home.yaw, opts.immediate);
     this.desiredPitch = this._home.pitch;
     this.desiredDistance = this._home.distance;
     this.fovY = this._home.fovY;
@@ -269,19 +196,32 @@ export class OrbitCameraController {
     this._callbacks.onChange?.(this);
   }
 
-  lookAt(eye, target = this.target, up = this.up, opts = {}) {
+  /** `yaw`, or the same direction some whole turns on, so that a smooth move takes the short way round. */
+  _turnTo(yaw, immediate) { return immediate || this.reducedMotion ? yaw : yaw + 2 * Math.PI * Math.round((this.yaw - yaw) / (2 * Math.PI)); }
+
+  /** A distance that the page asks for counts for more than the limits of the mouse wheel. */
+  _allow(distance) {
+    this.maxDistance = Math.max(this.maxDistance, distance);
+    this.minDistance = Math.min(this.minDistance, Math.max(distance, 1e-3));
+    return Math.max(distance, this.minDistance);
+  }
+
+  lookAt(from, to = this.target, upwards = this.up, opts = {}) {
+    const { eye, target = this.target, up = this.up } = readPose({ eye: from, target: to, up: upwards }, POSE, 'lookAt', this._say);
+    if (!eye) return;
     const t = [target[0], target[1], target[2]];
     const dx = eye[0] - t[0];
     const dy = eye[1] - t[1];
     const dz = eye[2] - t[2];
-    const dist = Math.max(this.minDistance, Math.hypot(dx, dy, dz));
-    const pitch = clamp(Math.asin(clamp(dy / dist, -1, 1)), -MAX_PITCH, MAX_PITCH);
+    if (!dx && !dy && !dz) { this._say(`lookAt: eye and target are the same place, [${t.join(', ')}]; the camera stays.`); return; }
+    const dist = this._allow(Math.hypot(dx, dy, dz));
+    const pitch = clamp(Math.atan2(dy, Math.hypot(dx, dz)), -MAX_PITCH, MAX_PITCH);
     const yaw = Math.atan2(dx, dz);
 
     this.up = vec3.normalize(up);
     this.desiredTarget = t;
-    this.desiredDistance = clamp(dist, this.minDistance, this.maxDistance);
-    this.desiredYaw = yaw;
+    this.desiredDistance = dist;
+    this.desiredYaw = this._turnTo(yaw, opts.immediate !== false);
     this.desiredPitch = pitch;
 
     if (opts.immediate !== false || this.reducedMotion) {
@@ -293,24 +233,25 @@ export class OrbitCameraController {
   }
 
   setPose(pose = {}, opts = {}) {
-    if (typeof pose.fovY === 'number') this.fovY = clamp(pose.fovY, 0.1, Math.PI - 0.1);
-    if (typeof pose.fovDeg === 'number') this.fovY = clamp(pose.fovDeg * DEG2RAD, 0.1, Math.PI - 0.1);
-    if (typeof pose.near === 'number') this.near = Math.max(1e-4, pose.near);
-    if (typeof pose.far === 'number') this.far = Math.max(this.near + 0.1, pose.far);
-    if (pose.up) this.up = vec3.normalize(pose.up);
+    const p = readPose(pose, POSE, 'setCamera', this._say);
+    readOptions(opts, { immediate: ANYTHING, saveHome: ANYTHING }, 'setCamera options', null, this._say);
+    if (p.fovDeg || p.fovY) this.fovY = p.fovDeg ? p.fovDeg * DEG2RAD : p.fovY;
+    if (p.near) this.near = p.near;
+    if (p.far) this.far = p.far;
+    if (this.far <= this.near) {
+      this._say(`setCamera: far ${this.far} must be beyond near ${this.near}; ${this.near * 1000} is used.`);
+      this.far = this.near * 1000;
+    }
+    if (p.up) this.up = vec3.normalize(p.up);
 
-    if (pose.eye) {
-      this.lookAt(pose.eye, pose.target ?? this.desiredTarget, this.up, opts);
+    if (p.eye) {
+      this.lookAt(p.eye, p.target ?? this.desiredTarget, this.up, opts);
       return;
     }
-    if (pose.target) {
-      this.desiredTarget = [pose.target[0], pose.target[1], pose.target[2]];
-    }
-    if (typeof pose.yaw === 'number') this.desiredYaw = pose.yaw;
-    if (typeof pose.pitch === 'number') this.desiredPitch = clamp(pose.pitch, -MAX_PITCH, MAX_PITCH);
-    if (typeof pose.distance === 'number') {
-      this.desiredDistance = clamp(pose.distance, this.minDistance, this.maxDistance);
-    }
+    if (p.target) this.desiredTarget = [p.target[0], p.target[1], p.target[2]];
+    if (p.yaw !== undefined) this.desiredYaw = p.yaw;
+    if (p.pitch !== undefined) this.desiredPitch = clamp(p.pitch, -MAX_PITCH, MAX_PITCH);
+    if (p.distance !== undefined) this.desiredDistance = this._allow(p.distance);
     if (opts.immediate !== false || this.reducedMotion) {
       this._snapToDesired();
     }
@@ -322,18 +263,26 @@ export class OrbitCameraController {
   /**
    * Automatically frame a bounding box/sphere or scene object list.
    */
-  frameBounds(boundsInput, padding = 1.25, opts = {}) {
+  frameBounds(boundsInput, padding = 1.25, given = {}) {
+    const opts = readOptions({ padding, ...given }, FRAMING, 'frame', null, this._say);
     const b = resolveBounds(boundsInput, { excludeWater: opts.includeWater !== true });
-    const radius = Math.max(b.radius || 0, 0.05);
-    const aspect = Math.max(0.1, opts.aspect ?? this.aspect);
+    if (boundsInput != null && !(Array.isArray(boundsInput) || FRAMED.some((k) => boundsInput[k]))) this._say('frame needs a scene, objects, a mesh or bounds { min, max }; the camera stays.');
+    else if (![...b.center, b.radius].every(Number.isFinite)) this._say('frame: the bounds have a number that is not finite; the camera stays.');
+    else this._fit(b, opts);
+    return this.getCameraState(opts.aspect);
+  }
+
+  _fit(b, opts) {
+    const radius = b.radius > 0 ? Math.max(b.radius, 1e-4) : 0.05;
+    const aspect = opts.aspect ?? this.aspect;
     const halfV = this.fovY * 0.5;
     const halfH = Math.atan(Math.tan(halfV) * aspect);
     const limitingHalfFov = Math.min(halfV, halfH);
-    const dist = (radius * padding) / Math.max(0.05, Math.sin(limitingHalfFov));
+    const dist = (radius * (opts.padding ?? 1.25)) / Math.max(0.05, Math.sin(limitingHalfFov));
 
     this.desiredTarget = [b.center[0], b.center[1], b.center[2]];
-    if (typeof opts.yaw === 'number') this.desiredYaw = opts.yaw;
-    if (typeof opts.pitch === 'number') this.desiredPitch = clamp(opts.pitch, -MAX_PITCH, MAX_PITCH);
+    if (opts.yaw !== undefined) this.desiredYaw = opts.yaw;
+    if (opts.pitch !== undefined) this.desiredPitch = clamp(opts.pitch, -MAX_PITCH, MAX_PITCH);
     this.minDistance = Math.min(this.minDistance, Math.max(0.01, radius * 0.05));
     this.maxDistance = Math.max(this.maxDistance, dist * 20 + radius * 10);
     this.desiredDistance = clamp(dist, this.minDistance, this.maxDistance);
@@ -348,7 +297,6 @@ export class OrbitCameraController {
     }
     this._dirty = true;
     this._callbacks.onChange?.(this);
-    return this.getCameraState(aspect);
   }
 
   orbit(deltaYaw, deltaPitch) {
@@ -449,7 +397,6 @@ export class OrbitCameraController {
     const projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far);
     const viewProjReversedZ = mat4.multiply(projReversedZ, view);
     const viewProjGL = mat4.multiply(projGL, view);
-    const frustumPlanes = extractFrustumPlanes(viewProjGL);
 
     return {
       eye,
@@ -469,7 +416,6 @@ export class OrbitCameraController {
       projGL,
       viewProjReversedZ,
       viewProjGL,
-      frustumPlanes,
     };
   }
 
@@ -498,10 +444,10 @@ export class OrbitCameraController {
 
     add(element, 'pointerdown', (e) => {
       if (typeof element.focus === 'function') {
-        try { element.focus({ preventScroll: true }); } catch { /* ignore */ }
+        element.focus({ preventScroll: true });
       }
       if (typeof element.setPointerCapture === 'function') {
-        try { element.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+        try { element.setPointerCapture(e.pointerId); } catch { /* the pointer is gone already, or was made by a script */ }
       }
       this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
       if (this._pointers.size === 1) {

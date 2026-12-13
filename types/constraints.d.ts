@@ -29,9 +29,17 @@ export interface OnConstraintOptions {
   id?: string;
   socket?: string;
   uv?: Vec2Input;
+  /** Along the world axes, in metres. */
   offset?: Vec3Input;
+  /** Turn to the target's heading. */
   alignYaw?: boolean;
+  /** Lie flat on the target's top face. Without it the subject keeps its own tilt and rests where it first touches a slope. */
+  alignToNormal?: boolean;
 }
+/**
+ * The subject rests where the real shapes meet. Across the target it keeps its own `pos` when it has one. When it has none,
+ * its middle (for a gear its axle) goes over the middle of the target. `uv`, `socket` or a sideways `offset` decides instead when given.
+ */
 export interface OnConstraint extends OnConstraintOptions {
   kind: 'on';
   subject: string;
@@ -40,9 +48,18 @@ export interface OnConstraint extends OnConstraintOptions {
 
 export interface AgainstConstraintOptions {
   id?: string;
+  /** Face of the target in the target's own axes: `+z` is its front, wherever that points once it is turned. Default `+x`. */
   side?: BoxSide;
+  /** Distance between the real shapes. Negative sinks the subject in. */
   gap?: number;
+  /** From the middle of that face, along the target's own axes. Left out: a subject with a `pos` keeps it across the face. */
   offset?: Vec3Input;
+  /**
+   * Left out: a subject with no turn of its own takes the target's heading and so stands flush, unless another rule
+   * turns it. A subject that has a turn keeps it and touches with its nearest corner or edge.
+   * `true` insists on the target's heading, `false` never turns the subject.
+   */
+  alignYaw?: boolean;
 }
 export interface AgainstConstraint extends AgainstConstraintOptions {
   kind: 'against';
@@ -61,6 +78,7 @@ export interface SpanConstraintOptions {
 export interface SpanConstraint extends SpanConstraintOptions {
   kind: 'span';
   subject: string;
+  /** The top of the deck starts here: a point, a socket, or a node id, which stands for the origin of the node, often inside it. */
   from: AnchorRef;
   to: AnchorRef;
 }
@@ -70,6 +88,7 @@ export interface GroundConstraintOptions {
   sink?: number;
   alignToNormal?: boolean;
 }
+/** The ground is `env.sampleHeight`, else the surface of the `isGround` nodes, else y = 0. */
 export interface GroundConstraint extends GroundConstraintOptions {
   kind: 'ground';
   subject: string;
@@ -99,9 +118,9 @@ export interface AlignConstraint extends AlignConstraintOptions {
 
 export interface ClearanceConstraintOptions {
   id?: string;
+  /** Smallest allowed gap in metres. Default 0.5. */
   minDistance?: number;
-  margin?: number;
-  radius?: number;
+  /** `check` (default) only reports. `resolve` slides the subject where no other rule holds it. */
   mode?: 'check' | 'resolve';
 }
 export interface ClearanceConstraint extends ClearanceConstraintOptions {
@@ -130,8 +149,8 @@ export interface CoaxialConstraint extends CoaxialConstraintOptions {
 
 export interface TangentConstraintOptions {
   id?: string;
+  /** Where around the target it sits. Without it, other rules may choose. */
   theta?: number;
-  angle?: number;
   axis?: AxisName;
   radiusA?: number;
   radiusB?: number;
@@ -221,14 +240,6 @@ export interface ObbOverlapResult {
   axis: Vec3;
 }
 
-export interface ObbPinClearanceResult {
-  violated: boolean;
-  distance: number;
-  penetrationDepth: number;
-  penetrationVector: Vec3;
-  contactPoint: Vec3;
-}
-
 export interface SocketDef {
   pos?: Vec3Input;
   normal?: Vec3Input;
@@ -247,11 +258,13 @@ export interface SpanFrame {
   from: Vec3;
   to: Vec3;
   length: number;
+  horizLength: number;
   spanLength3D: number;
   width: number;
   thickness: number;
   lateralShift: number;
   yaw: number;
+  pitch: number;
   forward: Vec3;
   right: Vec3;
   up: Vec3;
@@ -261,19 +274,23 @@ export interface SpanFrame {
 
 export interface ConstraintNodeInput {
   id: string;
+  /** Left out: rules place the node from the middle of their target. Given: `on` and `against` keep it across the target. */
   pos?: Vec3Input;
   rot?: Vec3Input;
   scale?: Vec3Input;
   size?: Vec3Input;
   radius?: number;
   bounds?: Partial<Bounds> & { min: Vec3Input; max: Vec3Input };
-  mesh?: Pick<MeshData, 'bounds' | 'gearMeta'>;
+  /** With `positions` and `indices`, things touch the real shape. Without them, its box. */
+  mesh?: Pick<MeshData, 'bounds' | 'gearMeta'> & Partial<Pick<MeshData, 'positions' | 'indices'>>;
   gear?: Partial<GearMeta>;
   params?: Record<string, unknown>;
   sockets?: Record<string, SocketDef>;
   collidable?: boolean;
   allowOverlap?: boolean;
   ignorePinClearance?: boolean;
+  /** Part of the ground that `ground` rules stand on. */
+  isGround?: boolean;
 }
 
 export interface GearKinematicsInfo {
@@ -298,6 +315,8 @@ export interface ResolvedConstraintNode extends Omit<ConstraintNodeInput, 'gear'
   pos: Vec3;
   rot: Vec3;
   scale: Vec3;
+  /** Local size the node was solved at, before `scale`. A span changes it: when `spanFrame` is set, draw at this size. */
+  size: Vec3;
   matrix: Float32Array;
   localBounds: Bounds;
   worldBounds: Bounds;
@@ -308,7 +327,8 @@ export interface ResolvedConstraintNode extends Omit<ConstraintNodeInput, 'gear'
   spanFrame: SpanFrame | null;
 }
 
-export type PinLockMode = boolean | 'position' | 'world' | 'socket' | 'all' | readonly string[];
+/** `position` (the default) holds the position. `true` or `all` also holds the rotation. `false` only keeps the place clear. */
+export type PinLockMode = boolean | 'position' | 'socket' | 'all';
 
 export interface ConstraintPin {
   id?: string;
@@ -337,12 +357,27 @@ export type ConstraintConflictCode =
   | 'UNSATISFIED'
   | 'CONSTRAINT_CYCLE'
   | 'DUPLICATE_NODE_ID'
+  | 'INVALID_NODE'
   | 'DEFAULT_SIZE_GUESSED';
 
 export interface ConstraintConflict {
   code: ConstraintConflictCode;
   severity: 'error' | 'warn';
   message: string;
+  /** Constraint kind, or `pin`. */
+  kind?: ConstraintKind | 'pin' | null;
+  /** Position of the rule in the constraints list that was passed in. */
+  constraintIndex?: number | null;
+  /** How far the result is from what the rule wants. `Infinity` when the two shapes can never meet that way. */
+  errorMeters?: number;
+  errorDegrees?: number;
+  nodeId?: string;
+  /** OBB_OVERLAP: too many parts were close together, so only the boxes of these two were compared, not their shapes. */
+  boxesOnly?: boolean;
+  /** Every node in a circle of rules. */
+  nodes?: string[];
+  /** Option or field that was not accepted. */
+  option?: string;
   penetrationDepth?: number;
   penetrationVector?: Vec3;
   pinId?: string;
@@ -357,8 +392,10 @@ export interface ConstraintConflict {
   nodeB?: string;
   gearA?: string;
   gearB?: string;
-  subject?: string;
-  target?: string;
+  moduleA?: number;
+  moduleB?: number;
+  subject?: string | null;
+  target?: AnchorRef | null;
   actualDistance?: number;
   expectedDistance?: number;
   phaseError?: number;
@@ -381,31 +418,6 @@ export interface SolveConstraintsResult {
   diagnostics: Array<Record<string, unknown>>;
 }
 
-export interface TangentGearPoseInput {
-  posA?: Vec3;
-  rotA?: number;
-  teethA?: number;
-  radiusA: number;
-  teethB?: number;
-  radiusB: number;
-  theta?: number;
-  axis?: AxisName;
-  axialOffset?: number;
-  backlashGap?: number;
-  alignPhase?: boolean;
-}
-
-export interface TangentGearPoseResult {
-  posB: Vec3;
-  rotB: number;
-  pitchDistance: number;
-  meshPoint: Vec3;
-  phaseOffset: number;
-  ratio: number;
-  theta: number;
-  axis: AxisName;
-}
-
 export type WalkableBoxInput =
   | { id?: string; obb: OBB; topY?: number }
   | { id?: string; center: Vec3; axes: [Vec3, Vec3, Vec3]; halfExtents: Vec3; topY?: number }
@@ -422,6 +434,7 @@ export interface ReachabilityOptions {
   maxSlopeDeg?: number;
   gridStep?: number;
   capsuleRadius?: number;
+  capsuleHeight?: number;
   bounds?: { min: Vec3; max: Vec3 } | null;
   maxNodes?: number;
 }
@@ -443,23 +456,16 @@ export interface ReachabilityResult {
   maxObservedStep: number;
   maxObservedSlopeDeg: number;
   abutmentErrors: AbutmentErrorReport[];
-  blockedReason: 'START_NOT_WALKABLE' | 'GOAL_NOT_WALKABLE' | 'SEARCH_LIMIT_EXCEEDED' | 'NO_WALKABLE_PATH' | null;
+  blockedReason: 'START_NOT_WALKABLE' | 'GOAL_NOT_WALKABLE' | 'SEARCH_LIMIT_EXCEEDED' | 'NO_WALKABLE_PATH' | 'INVALID_COORDINATES' | null;
   exploredNodes: number;
 }
-
-export declare function getGearMeta(node: ConstraintNodeInput | null | undefined): GearMeta | null;
 export declare function computeGearRatioAngle(angleA: number, teethA: number, teethB: number, phase?: number): number;
-export declare function computeTangentGearPose(opts: TangentGearPoseInput): TangentGearPoseResult;
-export declare function computeNodeOBB(localBounds: Bounds, matrix: NumericArray): OBB;
-export declare function testObbPinClearance(
-  obb: OBB,
-  pinPos: Vec3Input,
-  clearanceRadius: number,
-  opts?: { horizontalOnly?: boolean },
-): ObbPinClearanceResult;
 export declare function testObbOverlap(obbA: OBB, obbB: OBB, tolerance?: number): ObbOverlapResult;
 
-/** Solve spatial & kinematic constraints, world/socket pins, gear meshing, and OBB overlap checks. */
+/**
+ * Solve constraints and pins together, then report unmet rules, overlaps and pin clearance violations.
+ * The order of nodes, constraints and pins does not change the layout.
+ */
 export declare function solveConstraints(
   nodesInput: readonly ConstraintNodeInput[] | Record<string, Omit<ConstraintNodeInput, 'id'> & { id?: string }>,
   constraints?: readonly Constraint[],

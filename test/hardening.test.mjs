@@ -1,4 +1,4 @@
-// Value-asserting anti-mutation hardening suite (PKG-2, DOC-5, PKG-3, GLTF-6/DOC-2, DOC-1)
+// Value-asserting anti-mutation hardening suite
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -8,24 +8,24 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 
 import {
   mat4, eulerToQuat, createScene, geom,
-  defineMaterial, compileField,
+  defineMaterial,
   constrain, solveConstraints,
   OrbitCameraController, renderSoftware, analyzeCoverage,
 } from '../src/index.mjs';
-import { ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/viewer/index.mjs';
-import {
-  parseGLTF, loadGLB, exportGLB,
-  encodeMeshoptVertexBuffer, decodeMeshoptVertexBuffer,
-  decodeMeshoptIndexBuffer, applyMeshoptFilter,
-} from '../src/gltf/index.mjs';
+import { compileField } from '../src/field/index.mjs';
+import { sampleTrack, ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/core/index.mjs';
+import { parseGLTF, loadGLB, exportGLB } from '../src/gltf/index.mjs';
+import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
+import { encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  sampleTrack, createArticulatedRigFixture, applyTwoBoneIK,
+  applyTwoBoneIK,
 } from '../src/anim/index.mjs';
-import { lintScene, analyzeThreeSource } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/index.mjs';
 import { createSpatialWorld } from '../src/sim/index.mjs';
 import { createParticleSystem } from '../src/fx/index.mjs';
+import { createArticulatedRigFixture } from './helpers/rig.mjs';
 
 const EPS = 1e-5;
 const approx = (a, b, tol = EPS, msg = '') => {
@@ -47,7 +47,7 @@ function signedVolume(mesh) {
 }
 
 // 1. Rotation matrix exact signed trig values (catches flipped sin/cos signs in mat4.fromTRS & eulerToQuat)
-test('hardening[1]: rotation matrix exact signed trig values across X/Y/Z and YXZ Euler', () => {
+test('rotation matrix exact signed trig values across X/Y/Z and YXZ Euler', () => {
   const a = 0.73;
   const c = Math.cos(a), s = Math.sin(a);
 
@@ -100,7 +100,7 @@ test('hardening[1]: rotation matrix exact signed trig values across X/Y/Z and YX
 });
 
 // 2. WGSL smoothstep(a, b, x) & GLSL mix(a, b, t) exact argument order
-test('hardening[2]: WGSL smoothstep(a, b, x) & GLSL mix(a, b, t) exact argument order and values', () => {
+test('WGSL smoothstep(a, b, x) & GLSL mix(a, b, t) exact argument order and values', () => {
   const sm = compileField(({ pos, smoothstep }) => smoothstep(0.2, 0.8, pos.x));
   assert.match(sm.wgsl, /g4_smoothstep_f32\(\s*0\.2\s*,\s*0\.8\s*,\s*inp\.pos\.x\s*\)/);
   approx(sm.cpu({ pos: [0.2, 0, 0] }), 0.0, 1e-6, 'smoothstep(0.2,0.8,0.2)');
@@ -123,7 +123,7 @@ test('hardening[2]: WGSL smoothstep(a, b, x) & GLSL mix(a, b, t) exact argument 
 });
 
 // 3. Sphere outward winding & positive signed volume (catches inverted triangle winding)
-test('hardening[3]: sphere & closed primitives have positive outward signed volume and outward face normals', () => {
+test('sphere & closed primitives have positive outward signed volume and outward face normals', () => {
   const r = 1.5;
   const sph = geom.sphere(r, 32, 24);
   const expectedVol = (4 / 3) * Math.PI * r * r * r;
@@ -152,7 +152,7 @@ test('hardening[3]: sphere & closed primitives have positive outward signed volu
 });
 
 // 4. constrain.on() exact Y height accounting for BOTH subject & target half-heights (including rotated subject)
-test('hardening[4]: constrain.on() computes exact Y height from both target top and subject bottom', () => {
+test('constrain.on() computes exact Y height from both target top and subject bottom', () => {
   const res = solveConstraints(
     [
       { id: 'table', pos: [0, 0.6, 0], size: [4.0, 1.2, 2.0] }, // top = 1.2
@@ -171,7 +171,7 @@ test('hardening[4]: constrain.on() computes exact Y height from both target top 
 });
 
 // 5. Animation STEP vs LINEAR exact midpoint values
-test('hardening[5]: animation STEP holds start keyframe while LINEAR interpolates exact midpoints', () => {
+test('animation STEP holds start keyframe while LINEAR interpolates exact midpoints', () => {
   const stepClip = createAnimationClip('step_move', [{
     target: 'arm',
     path: 'translation',
@@ -208,7 +208,7 @@ test('hardening[5]: animation STEP holds start keyframe while LINEAR interpolate
 });
 
 // 6. glTF 2.0 material spec compliance: default metallic=1/roughness=1, BLEND opacity<1 & layer='wboit', OPAQUE alphaCutoff=0
-test('hardening[6]: glTF material spec defaults (metallic=1, roughness=1), BLEND->wboit, OPAQUE->alphaCutoff=0', () => {
+test('glTF material spec defaults (metallic=1, roughness=1), BLEND->wboit, OPAQUE->alphaCutoff=0', () => {
   const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
   const bin = new Uint8Array(pos.buffer);
   const gltfJson = {
@@ -246,16 +246,15 @@ test('hardening[6]: glTF material spec defaults (metallic=1, roughness=1), BLEND
   assert.equal(byName.n_default.material.alphaCutoff, 0);
   assert.equal(byName.n_default.layer, 'opaque');
 
-  // OPAQUE material: alphaCutoff=0, transparent=false, layer='opaque', doubleSided=false
+  // OPAQUE material: alphaMode OPAQUE, alphaCutoff=0, layer='opaque', doubleSided=false
   assert.equal(byName.n_opaque.material.alphaCutoff, 0);
-  assert.equal(byName.n_opaque.material.alphaCutout, 0);
-  assert.equal(byName.n_opaque.material.transparent, false);
+  assert.equal(byName.n_opaque.material.alphaMode, 'OPAQUE');
   assert.equal(byName.n_opaque.material.doubleSided, false);
   assert.equal(byName.n_opaque.layer, 'opaque');
 
-  // BLEND material: opacity < 1, transparent=true, layer='wboit'
+  // BLEND material: opacity < 1, alphaMode BLEND, layer='wboit'
   approx(byName.n_blend.material.opacity, 0.35, 1e-6, 'BLEND opacity');
-  assert.equal(byName.n_blend.material.transparent, true);
+  assert.equal(byName.n_blend.material.alphaMode, 'BLEND');
   assert.equal(byName.n_blend.layer, 'wboit');
 
   // MASK material: alphaCutoff=0.42, layer='cutout'
@@ -264,7 +263,7 @@ test('hardening[6]: glTF material spec defaults (metallic=1, roughness=1), BLEND
 });
 
 // 7. Linter floating check detects floating box and passes grounded box
-test('hardening[7]: lintScene flags floating box and passes grounded box', () => {
+test('lintScene flags floating box and passes grounded box', () => {
   const groundedScene = createScene({ preset: 'studio' });
   groundedScene.add('floor', geom.plane(10, 10), { id: 'fl', color: '#666666', roughness: 0.7 }, { pos: [0, 0, 0] });
   groundedScene.add('crate_ok', geom.bevelBox(1, 1, 1), { id: 'c1', color: '#886644', roughness: 0.6 }, { pos: [0, 0.5, 0] });
@@ -287,7 +286,7 @@ test('hardening[7]: lintScene flags floating box and passes grounded box', () =>
 });
 
 // 8. Camera wheel zoom direction (positive deltaY zooms out / increases distance)
-test('hardening[8]: OrbitCameraController positive wheel deltaY zooms out (increases distance)', () => {
+test('OrbitCameraController positive wheel deltaY zooms out (increases distance)', () => {
   const listeners = new Map();
   const mockEl = {
     style: {},
@@ -315,10 +314,10 @@ test('hardening[8]: OrbitCameraController positive wheel deltaY zooms out (incre
 });
 
 // 9. Real Three.js r187 MeshoptDecoder bit-exact parity (v1 index + QUATERNION/OCTAHEDRAL) & Three.js GLTFExporter asset check
-test('hardening[9]: bit-exact Three.js MeshoptDecoder (v1 fec=13/14 + filters) & real Three.js GLTFExporter skinned GLB', async () => {
+test('bit-exact Three.js MeshoptDecoder (v1 fec=13/14 + filters) & real Three.js GLTFExporter skinned GLB', async () => {
   await MeshoptDecoder.ready;
 
-  // 9A: v1 index buffer (header 0xe1) hitting fec=13 (last-1) and fec=14 (last+1) (DOC-2 / GLTF-6)
+  // 9A: v1 index buffer (header 0xe1) hitting fec=13 (last-1) and fec=14 (last+1)
   const srcV1 = new Uint8Array([
     0xe1,             // meshopt index v1 header
     0xf0,             // tri 0: (0, 1, 2)
@@ -429,7 +428,7 @@ test('hardening[9]: bit-exact Three.js MeshoptDecoder (v1 fec=13/14 + filters) &
     assert.equal(blendObj.layer, 'wboit');
     approx(blendObj.material.opacity, 0.35, 1e-4, 'Three GLB BLEND opacity');
 
-    // Documented skinned-GLB workflow MUST actually animate (catches DOC-1 / ANIM-01)
+    // Documented skinned-GLB workflow MUST actually animate
     assert.equal(asset.skins.length, 1);
     assert.equal(asset.skins[0].joints[0].name, 'root_bone');
     assert.equal(asset.skins[0].joints[1].name, 'arm_bone');
@@ -447,8 +446,8 @@ test('hardening[9]: bit-exact Three.js MeshoptDecoder (v1 fec=13/14 + filters) &
   }
 });
 
-// 10. Runtime export parity & key .d.ts return shapes across ALL 15 subpaths (DOC-5)
-test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime return shapes (DOC-5)', async () => {
+// 10. Runtime export parity & key .d.ts return shapes across ALL 15 subpaths
+test('all 15 subpaths match .d.ts exports and declared runtime return shapes', async () => {
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const subpaths = Object.entries(pkg.exports).filter(([k]) => k !== './package.json');
   assert.equal(subpaths.length, 15, `Expected 15 subpath exports, got ${subpaths.length}`);
@@ -473,7 +472,7 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
     }
   }
 
-  // Verify declared return shapes match runtime objects (DOC-5)
+  // Verify declared return shapes match runtime objects
   const rig = createArticulatedRigFixture();
   assert.ok(rig.mesh && rig.skeleton && rig.waveClip && rig.clips && rig.mixer);
   const ik = applyTwoBoneIK(rig.skeleton, 0, 1, 2, [0.1, 0.8, 0.2]);
@@ -485,11 +484,6 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
   assert.ok(Array.isArray(glbAsset.lights) && Array.isArray(glbAsset.cameras) && Array.isArray(glbAsset.warnings));
   assert.ok(Array.isArray(glbAsset.meshes[0].primitives));
   assert.ok('meshIndex' in glbAsset.nodes[0] && 'skinIndex' in glbAsset.nodes[0]);
-
-  const port = analyzeThreeSource("import * as THREE from 'three';\nnew THREE.WebGLRenderer();\nnew THREE.MeshStandardMaterial();", 'a.js');
-  assert.ok(Array.isArray(port.detectedImports) && Array.isArray(port.unknown) && port.savings && port.conversionHints.length > 0);
-  const h0 = port.conversionHints[0];
-  assert.ok(typeof h0.category === 'string' && typeof h0.line === 'number' && typeof h0.snippet === 'string' && typeof h0.replacement === 'string' && typeof h0.details === 'string');
 
   const fRes = compileField(({ pos, fbm }) => fbm(pos.mul(2), 4).add(fbm(pos.mul(3), 4)));
   assert.ok(fRes.hoistCandidates.length > 0);
@@ -516,7 +510,7 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
 
   assert.equal(Object.keys(ENVIRONMENT_PRESETS).length, 9);
   const env = normalizeEnvironment('overcast');
-  for (const k of ['preset', 'sunDirection', 'sunDir', 'fogColor', 'windStrength', 'cyclorama', 'bloomStrength', 'shadowStrength']) {
+  for (const k of ['preset', 'sunDir', 'skyHorizon', 'windSpeed', 'windDir', 'bloomStrength', 'shadowStrength']) {
     assert.ok(k in env, `normalizeEnvironment missing "${k}"`);
   }
 
@@ -526,8 +520,8 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
   sp.dispose();
 });
 
-// 11. CSP-safe defineMaterial() (PKG-3): zero eager `new Function()` at definition time + interpreter fallback
-test('hardening[11]: defineMaterial() is strict-CSP safe (lazy emitJS + AST interpreter fallback)', () => {
+// 11. CSP-safe defineMaterial(): zero eager `new Function()` at definition time + interpreter fallback
+test('defineMaterial() is strict-CSP safe (lazy emitJS + AST interpreter fallback)', () => {
   // First compute reference output with normal Function available
   const refMat = defineMaterial(({ pos, fbm, mix, color }) => ({
     color: mix(color('#224466'), color('#dd8844'), fbm(pos.mul(2.5), 3)),

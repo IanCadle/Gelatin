@@ -9,7 +9,7 @@ struct RenderInstanceGpu{m0:vec4f,m1:vec4f,m2:vec4f,ids:vec4u};
 struct CompactScatterRecord{posScale:vec4f,packed:vec4u};
 struct MaterialGpu{baseColorRough:vec4f,metalClearcoat:vec4f,emissiveStrength:vec4f,texMapping:vec4f,wearCavity:vec4f,wearColorAniso:vec4f,anisoParams:vec4f,optics:vec4f,absorptionSss:vec4f,windFlags:vec4f};
 struct VertexIn{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f};
-fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-10);}
+fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}
 fn hdriUv(d:vec3f,rot:f32)->vec2f{let s=safeNormalize(d,vec3f(0.0,1.0,0.0));return vec2f(fract((atan2(s.z,s.x)+rot)*(1.0/TWO_PI)+0.5),acos(clamp(s.y,-1.0,1.0))*INV_PI);}
 fn qRot(q:vec4f,v:vec3f)->vec3f{let t=2.0*cross(q.xyz,v);return v+q.w*t+cross(q.xyz,t);}
 fn uScQ(r:CompactScatterRecord)->vec4f{let a=unpack2x16snorm(r.packed.x);let b=unpack2x16snorm(r.packed.y);let q=vec4f(a,b);let l=dot(q,q);return select(vec4f(0.0,0.0,0.0,1.0),q*inverseSqrt(l),l>1e-8);}
@@ -61,8 +61,21 @@ let a0=max(rg*rg,0.0025);let a1=max(clamp(rg*rg+aw*0.24,0.001225,1.0),0.0025);le
 let nlr=max(dot(N,Lr),0.0);let nv=max(dot(N,V),1e-4);var sp=vec3f(0.0);
 if(nlr>0.0){let H=safeNormalize(V+Lr,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);
 if(abs(an)>0.02){let ax=clamp(a1*(1.0+an),0.004,1.0);let ay=clamp(a1*(1.0-an),0.004,1.0);sp=F*(dAn(dot(T,H),dot(B,H),nh,ax,ay)*vAn(dot(T,V),dot(B,V),nv,dot(T,Lr),dot(B,Lr),nlr,ax,ay))*nlr*nf;}else{sp=F*(dGgx(nh,a1)*vGgx(nv,nlr,a1))*nlr*nf;}
-if(cc>0.005){let c1=max(cr*cr+aw*0.16,0.004);sp+=vec3f(fSch(vh,vec3f(0.04)).r*cc*dGgx(nh,c1)*vGgx(nv,nlr,c1)*nlr*0.85);}}sm+=(df+sp)*bc[i].rgb*pw;}return sm;}
-fn wrap1(v:f32,md:u32)->f32{if(md==1u){return clamp(v,0.0,1.0);}if(md==2u){let t=v-2.0*floor(v*0.5);return select(2.0-t,t,t<=1.0);}return v;}`;
+if(cc>0.005){let c1=max(cr*cr+aw*0.16,0.004);sp+=vec3f(fSch(vh,vec3f(0.04)).r*cc*dGgx(nh,c1)*vGgx(nv,nlr,c1)*nlr*0.85);}}sm+=(df+sp)*bc[i].rgb*pw;}return sm;}`;
+
+/**
+ * The UV transform of a material: scale, then rotation, then offset, then wrapping. The sampler itself always repeats, so a clamped or
+ * mirrored texture stops `edge` (about half a texel of the mip level that will be read) short of the opposite side.
+ */
+/**
+ * A material's texture transform and wrapping, and which picture reads the second UV set: one bit per slot, 0 colour, 1 normal,
+ * 2 metal and roughness, 3 occlusion, 4 emissive, 5 transmission. Needs `matExt`.
+ */
+export const MAT_UV_WGSL = `fn uvMask(mid:u32)->u32{if(mid*2u+1u>=arrayLength(&matExt)){return 0u;}return u32(round(matExt[mid*2u+1u].w));}
+fn slotPick(uv:vec2f,uv1:vec2f,mid:u32,slot:u32)->vec2f{return select(uv,uv1,((uvMask(mid)>>slot)&1u)!=0u);}
+fn matUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(mid*2u+1u>=arrayLength(&matExt)){return d*us;}let s=matExt[mid*2u].zw;let r=matExt[mid*2u+1u].xy;let p=d*s;return vec2f(p.x*r.x+p.y*r.y,p.y*r.x-p.x*r.y);}
+fn wrap1(v:f32,md:u32,edge:f32)->f32{let h=clamp(edge,0.001,0.5);if(md==1u){return clamp(v,h,1.0-h);}if(md==2u){return clamp(1.0-abs(v-2.0*floor(v*0.5)-1.0),h,1.0-h);}return v;}
+fn matUv(uv:vec2f,us:f32,mid:u32,edge:f32)->vec2f{let p=matUvD(uv,us,mid);if(mid*2u+1u>=arrayLength(&matExt)){return p;}let q=p+matExt[mid*2u].xy;let wm=u32(round(max(matExt[mid*2u+1u].z,0.0)));return vec2f(wrap1(q.x,wm&3u,edge),wrap1(q.y,(wm>>2u)&3u,edge));}`;
 
 export const PBR_HDR = `struct PbrVsOut{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)worldRad:vec3f,@location(5)@interpolate(flat)materialId:u32,@location(6)@interpolate(flat)pickId:u32,@location(7)@interpolate(flat)instSeed:f32};
 fn sPcf(wp:vec3f,N:vec3f,fc:vec2f,sv:mat4x4f,ly:i32,nb:f32,db:f32,fs:f32)->vec2f{
@@ -90,7 +103,7 @@ let s1=textureSampleCompareLevel(localShadowMap,shadowSampler,clamp(su+vec2f(o,-
 let s2=textureSampleCompareLevel(localShadowMap,shadowSampler,clamp(su+vec2f(-o,o),vec2f(0.001),vec2f(0.999)),i32(idx),rd);
 let s3=textureSampleCompareLevel(localShadowMap,shadowSampler,clamp(su+vec2f(o,o),vec2f(0.001),vec2f(0.999)),i32(idx),rd);
 return(s0+s1+s2+s3)*0.25;}
-fn cotF(N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f)->mat3x3f{let p2=cross(dy,N);let p1=cross(N,dx);let T=-(p2*ux.x+p1*uy.x);let B=p2*ux.y+p1*uy.y;let im=inverseSqrt(max(max(dot(T,T),dot(B,B)),1e-10));return mat3x3f(T*im,B*im,N);}
+fn cotF(N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f)->mat3x3f{let p2=cross(dy,N);let p1=cross(N,dx);let T=-(p2*ux.x+p1*uy.x);let B=p2*ux.y+p1*uy.y;let im=inverseSqrt(max(max(dot(T,T),dot(B,B)),1e-30));return mat3x3f(T*im,B*im,N);}
 fn evPt(lt:PointLightGpu,wp:vec3f,Ng:vec3f,N:vec3f,T:vec3f,B:vec3f,V:vec3f,al:vec3f,rg:f32,mt:f32,an:f32,cc:f32,cr:f32,ss:f32,recSh:bool)->vec3f{
 if(lt.spotExtra.w<0.5){return vec3f(0.0);}
 if(lt.spotExtra.w>1.5){let Ld=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));return evalDirectBRDF(N,T,B,V,Ld,al,rg,mt,an,cc,cr,ss)*(lt.colorPower.rgb*lt.colorPower.w);}
@@ -100,8 +113,7 @@ if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0
 if(at<=1e-4){return vec3f(0.0);}
 if(recSh&&abs(lt.spotExtra.z)>0.5){at*=evLocSh(wp,Ng,lt.spotExtra.z,lt.posRange.xyz);}
 return evalDirectBRDF(N,T,B,V,L,al,rg,mt,an,cc,cr,ss)*(lt.colorPower.rgb*at);}
-fn txUv(uv:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return uv*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=uv.x*e0.z;let sv=uv.y*e0.w;let u=su*e1.x+sv*e1.y+e0.x;let v=-su*e1.y+sv*e1.x+e0.y;let wm=u32(round(max(e1.z,0.0)));return vec2f(wrap1(u,wm&3u),wrap1(v,(wm>>2u)&3u));}
-fn txUvD(d:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return d*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=d.x*e0.z;let sv=d.y*e0.w;return vec2f(su*e1.x+sv*e1.y,-su*e1.y+sv*e1.x);}
+${MAT_UV_WGSL}
 fn shadePbrSurface(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,al:vec3f,rg:f32,mt:f32,cc:f32,cr:f32,ao:f32,em:vec3f)->vec4f{
 if(u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,al,N,rg,i.attr.x,ao,i.clip.z,i.pickId,u_frame);}
 let mf0=u32(round(max(m.windFlags.w,0.0)));

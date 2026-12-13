@@ -1,0 +1,311 @@
+// What the WebGL 2 and software backends share: the list of what they leave out, how they read a scene, and live editing.
+import {
+  AOV_MODES, aovName, BUILTIN_TEXTURES, entryTransform, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
+  unpackCompactScatter, vec3, warnOnce, wornMaterial,
+} from '../core/index.mjs';
+import { FrameTimes } from '../gpu/frame-times.mjs';
+import { asScene, LiveScene, SceneEdits } from '../gpu/live-scene.mjs';
+import { resolveExternalTexSource } from '../gpu/texture-source.mjs';
+
+const WHAT = 'the plain numbers of the material are used', SMOOTH = 'the surface stays smooth', SKY = 'the sky colours light the scene';
+
+/**
+ * Inputs that a fallback does not draw: [WebGL 2, software, what is drawn instead]. WebGPU draws all of them, and whatever is not
+ * listed here works everywhere. Keys are the names the input has on a material, an environment, a scene or a viewer.
+ */
+export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
+  // materials
+  texture: [false, false, 'its average colour and roughness are used'],
+  normalTexture: [false, false, SMOOTH],
+  metallicRoughnessTexture: [false, false, WHAT],
+  occlusionTexture: [false, false, 'creases are not darkened'],
+  emissiveTexture: [false, false, 'the surface does not glow'],
+  transmissionTexture: [false, false, 'light passes evenly'],
+  triplanar: [false, false, 'the texture follows the UVs'],
+  dispersion: [true, false, 'colours do not split'],
+  anisotropy: [true, false, 'highlights stay round'],
+  height: [true, false, SMOOTH],
+  // environments
+  hdri: [false, false, SKY],
+  cloudCoverage: [false, false, 'the sky is clear'],
+  bloomStrength: [false, false, 'bright areas do not bleed'],
+  vignette: [false, false, 'corners are as bright as the middle'],
+  ssaoStrength: [false, false, 'only baked cavities are darkened'],
+  ssgiStrength: [false, false, 'light does not bounce'],
+  ssrStrength: [false, false, 'only the sky is reflected'],
+  shadowStrength: [true, false, 'nothing casts a shadow'],
+  shadowRange: [true, false, 'nothing casts a shadow'],
+  // scenes and viewers
+  lights: [false, false, 'only the sun and the sky light the scene'],
+  skinning: [true, false, 'the mesh keeps its rest pose'],
+  morphWeights: [true, false, 'the mesh keeps its base shape'],
+  topology: [true, false, 'lines and points are not shown'],
+  shadows: [true, false, 'nothing casts a shadow'],
+  taa: [false, false, 'frames are not blended'],
+});
+
+const BACKENDS = ['webgl2', 'software'], TITLES = { webgl2: 'WebGL 2', software: 'software' };
+
+/** Whether a backend draws one of the BACKEND_SUPPORT inputs. */
+export const supports = (backend, name) => BACKEND_SUPPORT[name]?.[BACKENDS.indexOf(backend)] ?? true;
+
+const isSet = (v) => v != null && v !== false && v !== 0 && v !== 'none' && v !== 'solid' && v.length !== 0;
+
+/** Warn, once for each, about what `input` asks for and `backend` leaves out. `usual` holds values nobody needs to hear about. */
+export function warnDropped(backend, input, usual = {}) {
+  for (const [name, value] of Object.entries(input ?? {})) {
+    if (supports(backend, name) || !isSet(value) || value === usual[name]) continue;
+    warnOnce(`The ${TITLES[backend]} backend does not draw "${name}": ${BACKEND_SUPPORT[name][2]}. WebGPU draws it.`);
+  }
+}
+
+const warnEnvironment = (backend, env) => {
+  if (env && typeof env === 'object') warnDropped(backend, env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
+};
+
+/** Whether a `topology` is one of triangles. Lines and points have no area. */
+export const isFilled = (topology) => !topology || topology.startsWith('triangle');
+
+/** Tell the author of a scene what `backend` will leave out. */
+export function warnScene(backend, scene) {
+  warnEnvironment(backend, scene.environment);
+  warnDropped(backend, { lights: scene.lights, skinning: scene.skins ?? scene.objects?.some((o) => o?.mesh?.joints) });
+  for (const { mesh, morphWeights: weights, topology = mesh?.topology } of (scene.objects ?? []).filter(Boolean)) {
+    if (mesh?.morphTargets) warnDropped(backend, { morphWeights: weights?.some?.((w) => w !== 0) });
+    if (!isFilled(topology)) warnDropped(backend, { topology });
+  }
+  for (const m of new Set([...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o && wornMaterial(scene, o))])) warnMaterial(backend, m);
+}
+
+function warnMaterial(backend, m) {
+  const height = m?.fieldGraph?.ast?.height;
+  warnDropped(backend, height ? { ...m, height: height.op !== 'const' } : m);
+}
+
+/** normalizeMaterial() with a built-in texture folded into the plain numbers the way the WebGPU shader multiplies it in. */
+function plainMaterial(raw, layer) {
+  const m = normalizeMaterial(layer ? { ...raw, layer } : raw);
+  const t = m.texture === null || m.baseColorTexture ? null : BUILTIN_TEXTURES[resolveTextureLayer(m.texture)];
+  if (t) {
+    m.color = m.color.map((c, i) => c * t.color[i]);
+    m.roughness = Math.min(1, m.roughness * (0.65 + 0.7 * t.roughness));
+    if (m.metallic > 0.5) m.metallic = Math.min(1, m.metallic * (0.88 + 0.18 * t.metallic));
+  }
+  const glow = m.emissiveTexture ? 0 : m.emissiveIntensity;
+  m.emissive = m.emissive.map((c) => c * glow);
+  return m;
+}
+
+/**
+ * Who an object or scatter layer (index below 0) is, and what it looks like. `named` is the place in `scene.materials` that scatter
+ * records give, 0 for the layer's own material.
+ */
+export function describe(scene, entry, index, named = 0) {
+  const id = String(entry.id ?? entry.name ?? (index < 0 ? `scatter_${-1 - index}` : `obj_${index}`));
+  const raw = (named ? scene.materials?.[named] : wornMaterial(scene, entry)) ?? {}, material = plainMaterial(raw, entry.layer);
+  return { entry, index, named, id, name: entry.name ?? id, pickId: (entry.pickId >>> 0) || stablePickId(id), raw, material, layer: material.layer, castShadow: entry.castShadow !== false };
+}
+
+/** Whether something hides what is behind it. Water, glass and blended layers do not. */
+export const isSolid = (item) => item.layer === 'opaque' || item.layer === 'cutout';
+/** Whether the inside of something is drawn too. */
+export const isTwoSided = (item) => item.material.doubleSided || item.layer === 'cutout' || item.layer === 'water';
+
+/** Everything a backend needs to draw one object of a scene. */
+export function readObject(scene, entry, index) {
+  return { ...describe(scene, entry, index), matrix: entryTransform(entry, `object "${entry.id ?? index}"`).matrix, receiveShadow: entry.receiveShadow !== false };
+}
+
+/** The same for a scatter layer: one description for each material its records name, with their instances. */
+export function readScatter(scene, entry, index) {
+  const groups = new Map();
+  for (const r of unpackCompactScatter(entry.records)) {
+    if (!groups.has(r.materialId)) groups.set(r.materialId, []);
+    const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale, quat: r.quat }, null, `scatter "${entry.id ?? index}"`);
+    groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend });
+  }
+  return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0 }));
+}
+
+/** The triangles of a mesh. One without indices uses its vertices in order. */
+export const indicesOf = (mesh) => mesh.indices ?? Uint32Array.from({ length: mesh.positions.length / 3 }, (_, i) => i);
+
+/** The 3x3 that turns normals with a matrix: they stay at right angles to the surface when it is squashed or mirrored. */
+export function normalMatrix(m) {
+  const x = [m[0], m[1], m[2]], y = [m[4], m[5], m[6]], z = [m[8], m[9], m[10]], sign = isMirrored(m) ? -1 : 1;
+  return Float32Array.from([...vec3.cross(y, z), ...vec3.cross(z, x), ...vec3.cross(x, y)], (v) => v * sign);
+}
+export const isMirrored = (m) => vec3.dot([m[0], m[1], m[2]], vec3.cross([m[4], m[5], m[6]], [m[8], m[9], m[10]])) < 0;
+
+/**
+ * The colour image of an item, ready to copy (`rgba` or `bitmap`) or still to `load()`. Null when it has none, or none that can be shown.
+ * `key` is the same for everything that uses the same image. `errors` collects what went wrong, for getLoadErrors().
+ */
+export function openTexture(backend, scene, item, errors = null) {
+  const ref = item.material.baseColorTexture;
+  if (ref == null) return null;
+  let src = null;
+  const fail = (why) => {
+    const error = `The colour texture of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`;
+    warnOnce(error);
+    if (errors && !errors.some((e) => e.error === error)) errors.push({ materialId: String(item.material.name ?? item.id), slot: 'baseColorTexture', url: src?.url ?? null, error });
+    return null;
+  };
+  src = resolveExternalTexSource(ref, scene, fail);
+  if (!src) return null;
+  if (src.gpuTexture) return fail('it is a WebGPU texture');
+  const { width, height, rgba, bitmap } = src;
+  return {
+    key: src.key, srgb: src.srgb !== false, width, height, fail, rgba,
+    bitmap: bitmap && (bitmap.complete ?? true) && width > 0 ? bitmap : null,
+    async load() {
+      if (bitmap) { await bitmap.decode(); return bitmap; }
+      let blob = src.bytes && new Blob([src.bytes], { type: src.mimeType });
+      if (!blob) {
+        const response = await fetch(src.url);
+        if (!response.ok) throw new Error(`HTTP ${response.status} for ${src.url}`);
+        blob = await response.blob();
+      }
+      return createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    },
+  };
+}
+
+/** The scene of a fallback. It tells its renderer what an edit changed; `what` is the name of the hook in LiveScene. */
+class FallbackScene extends LiveScene {
+  constructor(scene, tell) {
+    super(scene);
+    this.fill();
+    for (const what of ['dressed', 'reworn', 'posed', 'morphed', 'moved', 'remeshed', 'added', 'removed', 'closeGeometry', 'rescattered']) this[what] = (x, _, patch) => tell(what, x, patch);
+  }
+  /** Scatter layers are drawn with one id each, so which instance was hit is not known. */
+  pickedScatter(id) {
+    const s = this.scatter.find((x) => ((x.obj.pickId >>> 0) || stablePickId(x.id)) === id);
+    return s ? [s, null] : null;
+  }
+}
+
+/**
+ * The parts of a renderer that both fallbacks share. The calls that edit a scene are those of SceneEdits. What one changes is in the
+ * scene itself, so it survives a new frame, a lost context and a capture. A backend with a copy of the scene of its own overrides
+ * `_changed` to bring that copy up to date.
+ */
+export class FallbackRenderer extends SceneEdits {
+  constructor(backend, opts = {}) {
+    super();
+    this.backend = backend;
+    this.opts = opts;
+    this.width = this.height = this.dpr = 1;
+    this.aovMode = 'beauty';
+    this._settings = { lights: [] };
+    this._times = new FrameTimes();
+    this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0 };
+    this._errors = [];
+    this._world = new FallbackScene(asScene(null), () => {});
+    this.environment = normalizeEnvironment(opts.environment);
+    warnEnvironment(backend, opts.environment);
+  }
+
+  get scene() { return this._world.scene; }
+
+  /** `what` is 'scene' or the name of a hook of LiveScene, `x` what it is called with, `patch` the edit of a material. */
+  _changed(_what, _x, _patch) {}
+
+  setScene(input) {
+    const scene = asScene(input);
+    this._errors = [];
+    this._world = new FallbackScene(scene, (what, x, patch) => this._changed(what, x, patch));
+    this.environment = normalizeEnvironment(scene.environment ?? this.opts.environment);
+    super.setLights(scene.lights);
+    warnScene(this.backend, scene);
+    this._changed('scene');
+  }
+
+  setEnvironment(patch) {
+    warnEnvironment(this.backend, patch);
+    this.environment = normalizeEnvironment(patch, this.environment);
+  }
+
+  // An edit of something that is not drawn is kept all the same, and the warning says that it does not show.
+
+  addObject(object) {
+    const done = super.addObject(object);
+    if (done) warnScene(this.backend, { materials: this.scene.materials, objects: this.scene.objects.slice(-1) });
+    return done;
+  }
+  _edit(ref, patch, call) {
+    const done = super._edit(ref, patch, call);
+    if (done) warnMaterial(this.backend, patch);
+    return done;
+  }
+  setMesh(ref, mesh) {
+    const done = super.setMesh(ref, mesh);
+    if (done) warnScene(this.backend, { objects: [{ mesh }] });
+    return done;
+  }
+  updateMorphWeights(ref, weights) {
+    warnDropped(this.backend, { morphWeights: weights });
+    return super.updateMorphWeights(ref, weights);
+  }
+  updateSkinMatrices(ref, matrices) {
+    warnDropped(this.backend, { skinning: true });
+    return super.updateSkinMatrices(ref, matrices);
+  }
+  setLights(lights) {
+    warnDropped(this.backend, { lights });
+    super.setLights(lights);
+  }
+  updateLight(index, patch) {
+    warnDropped(this.backend, { lights: true });
+    return super.updateLight(index, patch);
+  }
+  setHDRI(source) { warnDropped(this.backend, { hdri: source }); return Promise.resolve(null); }
+  setTAA(on) { warnDropped(this.backend, { taa: on }); return Promise.resolve(); }
+  setSSR(on) { warnDropped(this.backend, { ssrStrength: on }); return Promise.resolve(); }
+  /** There are no blended frames to forget. */
+  resetTAA() {}
+
+  /** One of AOV_MODES, by name in any case or by number. False for a name that is none of them. */
+  setAOVMode(mode) {
+    const name = aovName(mode);
+    this.aovMode = name ?? this.aovMode;
+    return name !== null;
+  }
+
+  resize(width, height, dpr = 1) {
+    this.width = Math.max(1, Math.round(width));
+    this.height = Math.max(1, Math.round(height));
+    this.dpr = dpr;
+    // Setting a size clears a canvas, even when it is the same size.
+    if (this.canvas && this.canvas.width !== this.width) this.canvas.width = this.width;
+    if (this.canvas && this.canvas.height !== this.height) this.canvas.height = this.height;
+  }
+
+  capabilities() {
+    const can = (name) => supports(this.backend, name);
+    return {
+      backend: this.backend, instancing: true, computePasses: false, liveFieldMaterials: true, shadows: can('shadows'), skinning: can('skinning'),
+      clusteredLighting: can('lights'), maxLights: 0, hdri: can('hdri'), bloom: can('bloomStrength'), vignette: can('vignette'),
+      ssao: can('ssaoStrength'), ssgi: can('ssgiStrength'), ssr: can('ssrStrength'), taa: can('taa'),
+      pbrTextureSlots: ['baseColorTexture', ...Object.keys(BACKEND_SUPPORT).filter((name) => name.endsWith('Texture') && can(name))], aovModes: Object.keys(AOV_MODES),
+    };
+  }
+
+  /** Call when a frame was drawn that began at `started`. */
+  _drawn(started, drawCalls, triangles) {
+    this._frame++;
+    this._times.add(started);
+    this._counts = { cpuSubmitMs: Number((performance.now() - started).toFixed(2)), drawCalls, triangles };
+  }
+
+  getTelemetry() {
+    return {
+      backend: this.backend, width: this.width, height: this.height, ...this._times.stats(), ...this._counts, totalInstances: this._world.instanceCount,
+      aovMode: this.aovMode, deviceLost: this.deviceLost,
+    };
+  }
+
+  /** What could not be loaded since setScene(): `[{ materialId, slot, url, error }]`. */
+  getLoadErrors() { return [...this._errors]; }
+  whenHdriReady() { return Promise.resolve(null); }
+}

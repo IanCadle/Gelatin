@@ -1,0 +1,268 @@
+// Binary layouts shared with the GPU: vertices, instances and 32-byte scatter records.
+import { ANYTHING, numberFrom, readOptions, TRIPLE, warnOnce } from './names.mjs';
+
+export const VERTEX_STRIDE_FLOATS = 12; // pos(3) + normal(3) + uv(2) + attr(4: curvature, cavityAO, wind, thickness)
+export const VERTEX_STRIDE_BYTES = 48;
+export const RENDER_INSTANCE_BYTES = 64; // 3x4 affine rows (48 B) + meshSliceId + materialId + flagsLod + stablePickId
+export const COMPACT_SCATTER_BYTES = 32; // pos.xyz + scale (16 B) + quat_snorm16[4] (8 B) + archMat (4 B) + seedBend (4 B)
+
+// --- CompactScatterRecord (32 B) packer ---
+const SCATTER_SNORM16 = 32767;
+const SCATTER_UNORM16 = 65535;
+
+const NUMBER = /* @__PURE__ */ numberFrom();
+const FOUR = [(v) => v?.length >= 4 && [0, 1, 2, 3].every((i) => Number.isFinite(v[i])), 'four numbers'];
+const RECORD = /* @__PURE__ */ (() => ({ pos: TRIPLE, scale: NUMBER, quat: FOUR, rot: TRIPLE, materialId: NUMBER, archetypeId: NUMBER, bend: NUMBER, seed: NUMBER }))();
+const FLAT = /* @__PURE__ */ (() => Object.fromEntries(['count', 'positions', 'scales', 'quats', 'rotY', 'materialId', 'archetypeId', 'bends', 'seeds'].map((k) => [k, ANYTHING])))();
+
+/** Says once, for each place, that there is a number in packed records that is not one. */
+function checkPacked(f32, where) {
+  for (let i = 0; i < f32.length; i += 8) {
+    if (Number.isFinite(f32[i] + f32[i + 1] + f32[i + 2] + f32[i + 3])) continue;
+    warnOnce(`${where}: record ${i >> 3} has a position or scale that is not a number, so it is not drawn.`);
+    return;
+  }
+}
+
+export function packCompactScatter(records) {
+  // ponytail: only the first record's settings are checked, since records are made by one piece of code; checking a million takes longer than packing them.
+  if (records.length) readOptions(records[0], RECORD, 'packCompactScatter', { position: 'pos', rotation: 'rot', quaternion: 'quat' });
+  const count = records.length;
+  const buf = new ArrayBuffer(count * COMPACT_SCATTER_BYTES);
+  const f32 = new Float32Array(buf);
+  const i16 = new Int16Array(buf);
+  const u32 = new Uint32Array(buf);
+  const sin = Math.sin;
+  const cos = Math.cos;
+  const sqrt = Math.sqrt;
+
+  let warnedMatWrap = false;
+  let fOff = 0;
+  let sOff = 8;
+  for (let i = 0; i < count; i++) {
+    const r = records[i] || {};
+    const p = r.pos;
+    f32[fOff] = p ? (p[0] ?? 0) : 0;
+    f32[fOff + 1] = p ? (p[1] ?? 0) : 0;
+    f32[fOff + 2] = p ? (p[2] ?? 0) : 0;
+    const sc = r.scale;
+    if (sc != null && !Number.isFinite(sc)) warnOnce(`packCompactScatter: scale of record ${i} is not one number; 1 is used.`);
+    f32[fOff + 3] = Number.isFinite(sc) ? sc : 1;
+
+    const q = r.quat;
+    if (q !== undefined && q !== null) {
+      const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+      const lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+      if (lenSq > 1e-12) {
+        const inv = SCATTER_SNORM16 / sqrt(lenSq);
+        const sx = qx * inv;
+        const sy = qy * inv;
+        const sz = qz * inv;
+        const sw = qw * inv;
+        i16[sOff]     = sx > SCATTER_SNORM16 ? SCATTER_SNORM16 : sx < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sx | 0);
+        i16[sOff + 1] = sy > SCATTER_SNORM16 ? SCATTER_SNORM16 : sy < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sy | 0);
+        i16[sOff + 2] = sz > SCATTER_SNORM16 ? SCATTER_SNORM16 : sz < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sz | 0);
+        i16[sOff + 3] = sw > SCATTER_SNORM16 ? SCATTER_SNORM16 : sw < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sw | 0);
+      } else {
+        i16[sOff] = 0;
+        i16[sOff + 1] = 0;
+        i16[sOff + 2] = 0;
+        i16[sOff + 3] = SCATTER_SNORM16;
+      }
+    } else {
+      const rot = r.rot;
+      if (rot === undefined || rot === null) {
+        i16[sOff] = 0;
+        i16[sOff + 1] = 0;
+        i16[sOff + 2] = 0;
+        i16[sOff + 3] = SCATTER_SNORM16;
+      } else {
+        const rx = rot[0] || 0;
+        const ry = rot[1] || 0;
+        const rz = rot[2] || 0;
+        if (rx === 0 && rz === 0) {
+          // Fast Y-axis yaw path: 2 trig calls, zero allocation, exact unit length
+          const hy = ry * 0.5;
+          i16[sOff] = 0;
+          i16[sOff + 1] = (sin(hy) * SCATTER_SNORM16) | 0;
+          i16[sOff + 2] = 0;
+          i16[sOff + 3] = (cos(hy) * SCATTER_SNORM16) | 0;
+        } else {
+          const hx = rx * 0.5, hy = ry * 0.5, hz = rz * 0.5;
+          const cx = cos(hx), sx = sin(hx);
+          const cy = cos(hy), sy = sin(hy);
+          const cz = cos(hz), sz = sin(hz);
+          const qx = (sx * cy * cz + cx * sy * sz) * SCATTER_SNORM16;
+          const qy = (cx * sy * cz - sx * cy * sz) * SCATTER_SNORM16;
+          const qz = (cx * cy * sz - sx * sy * cz) * SCATTER_SNORM16;
+          const qw = (cx * cy * cz + sx * sy * sz) * SCATTER_SNORM16;
+          i16[sOff]     = qx > SCATTER_SNORM16 ? SCATTER_SNORM16 : qx < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (qx | 0);
+          i16[sOff + 1] = qy > SCATTER_SNORM16 ? SCATTER_SNORM16 : qy < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (qy | 0);
+          i16[sOff + 2] = qz > SCATTER_SNORM16 ? SCATTER_SNORM16 : qz < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (qz | 0);
+          i16[sOff + 3] = qw > SCATTER_SNORM16 ? SCATTER_SNORM16 : qw < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (qw | 0);
+        }
+      }
+    }
+
+    const matId = r.materialId;
+    const archId = r.archetypeId;
+    if (!warnedMatWrap && ((matId !== undefined && (matId < 0 || matId > 65535)) || (archId !== undefined && (archId < 0 || archId > 65535)))) {
+      warnedMatWrap = true;
+      console?.warn?.(`[Gelatin4] packCompactScatter: materialId/archetypeId exceeds uint16 range (0..65535) and will wrap.`);
+    }
+    u32[fOff + 6] = (((matId !== undefined ? matId : 0) & 0xffff) << 16) | ((archId !== undefined ? archId : 0) & 0xffff);
+    const bend = r.bend;
+    const bU16 = bend === undefined ? 32768 : (bend <= 0 ? 0 : bend >= 1 ? SCATTER_UNORM16 : ((bend * SCATTER_UNORM16) | 0));
+    const seed = r.seed;
+    u32[fOff + 7] = (bU16 << 16) | ((seed !== undefined ? seed : i) & 0xffff);
+
+    fOff += 8;
+    sOff += 16;
+  }
+  checkPacked(f32, 'packCompactScatter');
+  return buf;
+}
+
+/** The records packCompactScatter() wrote, from its ArrayBuffer or a typed array over one. Unfinished bytes at the end are left out. */
+export function unpackCompactScatter(records) {
+  const [buffer, start] = ArrayBuffer.isView(records) ? [records.buffer, records.byteOffset] : [records, 0];
+  const view = new DataView(buffer, start, records.byteLength);
+  return Array.from({ length: Math.floor(records.byteLength / COMPACT_SCATTER_BYTES) }, (_, i) => {
+    const at = i * COMPACT_SCATTER_BYTES, f32 = (n) => view.getFloat32(at + n * 4, true), u16 = (n) => view.getUint16(at + n * 2, true);
+    const q = [8, 9, 10, 11].map((n) => view.getInt16(at + n * 2, true)), length = Math.hypot(...q) || 1;
+    return {
+      pos: [f32(0), f32(1), f32(2)], scale: f32(3), quat: q.map((v) => v / length),
+      archetypeId: u16(12), materialId: u16(13), seed: u16(14), bend: u16(15) / SCATTER_UNORM16,
+    };
+  });
+}
+
+// --- Zero-Object Typed-Array Fast Path for CompactScatterRecord (32 B) ---
+export function packCompactScatterFlat(settings = {}) {
+  readOptions(settings, FLAT, 'packCompactScatterFlat');
+  const { count, positions, scales = null, quats = null, rotY = null, materialId = 0, archetypeId = 0, bends = null, seeds = null } = settings;
+  const rawN = count !== undefined ? (count | 0) : (positions ? ((positions.length / 3) | 0) : 0);
+  const posLen = positions ? positions.length : 0;
+  const n = Math.max(0, rawN);
+  const buf = new ArrayBuffer(n * COMPACT_SCATTER_BYTES);
+  if (n <= 0) return buf;
+
+  const f32 = new Float32Array(buf);
+  const i16 = new Int16Array(buf);
+  const u32 = new Uint32Array(buf);
+  const sin = Math.sin;
+  const cos = Math.cos;
+  const sqrt = Math.sqrt;
+
+  const hasScalesArr = scales !== null && scales !== undefined && typeof scales !== 'number';
+  const constScale = typeof scales === 'number' ? scales : 1.0;
+  const hasMatArr = materialId !== null && materialId !== undefined && typeof materialId !== 'number';
+  const hasArchArr = archetypeId !== null && archetypeId !== undefined && typeof archetypeId !== 'number';
+  const constArchMat = (!hasMatArr && !hasArchArr)
+    ? ((((materialId || 0) & 0xffff) << 16) | ((archetypeId || 0) & 0xffff))
+    : 0;
+  const hasBendsArr = bends !== null && bends !== undefined && typeof bends !== 'number';
+  const constBendShift = typeof bends === 'number'
+    ? ((bends <= 0 ? 0 : bends >= 1 ? SCATTER_UNORM16 : ((bends * SCATTER_UNORM16) | 0)) << 16)
+    : (32768 << 16);
+  const hasSeedsArr = seeds !== null && seeds !== undefined;
+
+  let pOff = 0;
+  let fOff = 0;
+  let sOff = 8;
+
+  if (quats !== null && quats !== undefined) {
+    let qOff = 0;
+    for (let i = 0; i < n; i++) {
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
+
+      const qx = quats[qOff], qy = quats[qOff + 1], qz = quats[qOff + 2], qw = quats[qOff + 3];
+      const lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+      if (lenSq > 1e-12) {
+        const inv = SCATTER_SNORM16 / sqrt(lenSq);
+        const sx = qx * inv, sy = qy * inv, sz = qz * inv, sw = qw * inv;
+        i16[sOff]     = sx > SCATTER_SNORM16 ? SCATTER_SNORM16 : sx < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sx | 0);
+        i16[sOff + 1] = sy > SCATTER_SNORM16 ? SCATTER_SNORM16 : sy < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sy | 0);
+        i16[sOff + 2] = sz > SCATTER_SNORM16 ? SCATTER_SNORM16 : sz < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sz | 0);
+        i16[sOff + 3] = sw > SCATTER_SNORM16 ? SCATTER_SNORM16 : sw < -SCATTER_SNORM16 ? -SCATTER_SNORM16 : (sw | 0);
+      } else {
+        i16[sOff] = 0; i16[sOff + 1] = 0; i16[sOff + 2] = 0; i16[sOff + 3] = SCATTER_SNORM16;
+      }
+
+      u32[fOff + 6] = (!hasMatArr && !hasArchArr)
+        ? constArchMat
+        : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
+      let bendShift = constBendShift;
+      if (hasBendsArr) {
+        const b = bends[i];
+        bendShift = (b <= 0 ? 0 : b >= 1 ? SCATTER_UNORM16 : ((b * SCATTER_UNORM16) | 0)) << 16;
+      }
+      u32[fOff + 7] = bendShift | ((hasSeedsArr ? seeds[i] : i) & 0xffff);
+
+      pOff += 3;
+      qOff += 4;
+      fOff += 8;
+      sOff += 16;
+    }
+  } else if (rotY !== null && rotY !== undefined) {
+    for (let i = 0; i < n; i++) {
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
+
+      const hy = rotY[i] * 0.5;
+      i16[sOff] = 0;
+      i16[sOff + 1] = (sin(hy) * SCATTER_SNORM16) | 0;
+      i16[sOff + 2] = 0;
+      i16[sOff + 3] = (cos(hy) * SCATTER_SNORM16) | 0;
+
+      u32[fOff + 6] = (!hasMatArr && !hasArchArr)
+        ? constArchMat
+        : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
+      let bendShift = constBendShift;
+      if (hasBendsArr) {
+        const b = bends[i];
+        bendShift = (b <= 0 ? 0 : b >= 1 ? SCATTER_UNORM16 : ((b * SCATTER_UNORM16) | 0)) << 16;
+      }
+      u32[fOff + 7] = bendShift | ((hasSeedsArr ? seeds[i] : i) & 0xffff);
+
+      pOff += 3;
+      fOff += 8;
+      sOff += 16;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      f32[fOff]     = pOff + 2 < posLen ? positions[pOff] : 0;
+      f32[fOff + 1] = pOff + 2 < posLen ? positions[pOff + 1] : 0;
+      f32[fOff + 2] = pOff + 2 < posLen ? positions[pOff + 2] : 0;
+      f32[fOff + 3] = hasScalesArr ? (scales[i] ?? 1.0) : constScale;
+
+      i16[sOff] = 0;
+      i16[sOff + 1] = 0;
+      i16[sOff + 2] = 0;
+      i16[sOff + 3] = SCATTER_SNORM16;
+
+      u32[fOff + 6] = (!hasMatArr && !hasArchArr)
+        ? constArchMat
+        : ((((hasMatArr ? materialId[i] : (materialId || 0)) & 0xffff) << 16) | ((hasArchArr ? archetypeId[i] : (archetypeId || 0)) & 0xffff));
+      let bendShift = constBendShift;
+      if (hasBendsArr) {
+        const b = bends[i];
+        bendShift = (b <= 0 ? 0 : b >= 1 ? SCATTER_UNORM16 : ((b * SCATTER_UNORM16) | 0)) << 16;
+      }
+      u32[fOff + 7] = bendShift | ((hasSeedsArr ? seeds[i] : i) & 0xffff);
+
+      pOff += 3;
+      fOff += 8;
+      sOff += 16;
+    }
+  }
+
+  checkPacked(f32, 'packCompactScatterFlat');
+  return buf;
+}
+
