@@ -1,12 +1,7 @@
-// Pose math shared by the animation runtime and the glTF importer/exporter.
-// Column-major matrices, [x, y, z, w] quaternions. Matrix inverse/multiply/compose live in core's `mat4`.
+// Pose helpers shared by the animation runtime and the glTF importer/exporter, next to core's `mat4` and quaternions.
+import { mat4, quatNormalize } from '../core/index.mjs';
 
 export const EPS = 1e-8;
-
-export function quatNormalize(q) {
-  const len = Math.hypot(q[0], q[1], q[2], q[3]);
-  return len > EPS ? [q[0] / len, q[1] / len, q[2] / len, q[3] / len] : [0, 0, 0, 1];
-}
 
 export function quatMultiply(a, b) {
   const ax = a[0], ay = a[1], az = a[2], aw = a[3];
@@ -59,55 +54,6 @@ export function quatFromToUnit(from, to, fallbackAxis = null) {
   ]);
 }
 
-// Unit quaternion to the YXZ Euler angles that core's `eulerToQuat` takes.
-export function quatToEuler(q) {
-  const [x, y, z, w] = quatNormalize(q);
-  const r12 = 2 * (y * z - w * x);
-  const sinX = Math.max(-1, Math.min(1, -r12));
-  const rx = Math.asin(sinX);
-  if (Math.abs(sinX) < 0.999999) {
-    return [
-      rx,
-      Math.atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y)),
-      Math.atan2(2 * (x * y + w * z), 1 - 2 * (x * x + z * z)),
-    ];
-  }
-  return [rx, Math.atan2(2 * (w * y - x * z), 1 - 2 * (y * y + z * z)), 0];
-}
-
-// Split the affine matrix at m[off..off+15] into translation, unit quaternion and scale.
-// A mirrored matrix gets its negative sign on scale.x.
-export function decomposeMatrix(m, off = 0) {
-  let sx = Math.hypot(m[off], m[off + 1], m[off + 2]);
-  const sy = Math.hypot(m[off + 4], m[off + 5], m[off + 6]);
-  const sz = Math.hypot(m[off + 8], m[off + 9], m[off + 10]);
-  const det =
-    m[off] * (m[off + 5] * m[off + 10] - m[off + 6] * m[off + 9]) -
-    m[off + 4] * (m[off + 1] * m[off + 10] - m[off + 2] * m[off + 9]) +
-    m[off + 8] * (m[off + 1] * m[off + 6] - m[off + 2] * m[off + 5]);
-  if (det < 0) sx = -sx;
-
-  const ix = Math.abs(sx) > 1e-10 ? 1 / sx : 0;
-  const iy = sy > 1e-10 ? 1 / sy : 0;
-  const iz = sz > 1e-10 ? 1 / sz : 0;
-  const r00 = m[off] * ix, r10 = m[off + 1] * ix, r20 = m[off + 2] * ix;
-  const r01 = m[off + 4] * iy, r11 = m[off + 5] * iy, r21 = m[off + 6] * iy;
-  const r02 = m[off + 8] * iz, r12 = m[off + 9] * iz, r22 = m[off + 10] * iz;
-
-  // Each branch is the quaternion times a positive factor, built around its largest component.
-  let q;
-  if (r00 + r11 + r22 > 0) q = [r21 - r12, r02 - r20, r10 - r01, 1 + r00 + r11 + r22];
-  else if (r00 > r11 && r00 > r22) q = [1 + r00 - r11 - r22, r01 + r10, r02 + r20, r21 - r12];
-  else if (r11 > r22) q = [r01 + r10, 1 + r11 - r00 - r22, r12 + r21, r02 - r20];
-  else q = [r02 + r20, r12 + r21, 1 + r22 - r00 - r11, r10 - r01];
-
-  return {
-    translation: [m[off + 12], m[off + 13], m[off + 14]],
-    rotation: quatNormalize(q),
-    scale: [sx, sy, sz],
-  };
-}
-
 // Indices ordered so that every parent comes before its children. A loop of parents has no such
 // order, so the link that closes it is cut: that entry of `parents` becomes -1.
 export function parentFirstOrder(parents) {
@@ -130,21 +76,16 @@ export function parentFirstOrder(parents) {
   return order;
 }
 
-// " Did you mean ...?" for the candidate with the smallest edit distance, or '' when nothing is close.
-export function didYouMean(name, candidates) {
-  const a = String(name).toLowerCase();
-  let best = '', bestDist = Math.max(2, Math.floor(a.length * 0.45)) + 1;
-  for (const candidate of candidates) {
-    const b = String(candidate).toLowerCase();
-    let row = Array.from({ length: b.length + 1 }, (_, j) => j);
-    for (let i = 1; i <= a.length; i++) {
-      const next = [i];
-      for (let j = 1; j <= b.length; j++) {
-        next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-      }
-      row = next;
-    }
-    if (row[b.length] < bestDist) { bestDist = row[b.length]; best = candidate; }
+export function isNearIdentityMatrix(m, eps = 1e-6) {
+  for (let i = 0; i < 16; i++) {
+    const expected = (i % 5 === 0) ? 1 : 0;
+    if (Math.abs(m[i] - expected) > eps) return false;
   }
-  return best === '' ? '' : ` Did you mean "${best}"?`;
+  return true;
+}
+
+// The inverse, or null for a matrix that flattens space. `mat4.invert` gives identity for those.
+export function invertOrNull(m) {
+  const inverse = mat4.invert(m);
+  return isNearIdentityMatrix(inverse, 0) && !isNearIdentityMatrix(m) ? null : inverse;
 }

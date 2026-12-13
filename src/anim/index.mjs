@@ -2,120 +2,23 @@
 // analytical 2-bone IK, and deterministic 4-bone CPU linear-blend skinning.
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
-import { computeBounds, eulerToQuat, mat4 } from '../core/index.mjs';
 import {
-  EPS, decomposeMatrix, didYouMean, parentFirstOrder, quatFromToUnit, quatMultiply, quatNormalize, quatToEuler,
-} from './math.mjs';
+  closestName, computeBounds, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
+} from '../core/index.mjs';
+import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
 
-export { quatMultiply, quatNormalize };
+export { quatMultiply, quatNormalize, quatSlerp, sampleTrack };
 
-const SLERP_DOT_THRESHOLD = 0.9995;
 const ZERO3 = Object.freeze([0, 0, 0]);
 
-// ============================================================================
-// Low-level Zero-Allocation Math Helpers (Offset-based TypedArray Operations)
-// ============================================================================
+const didYouMean = (name, candidates) => {
+  const near = closestName(name, candidates);
+  return near === null ? '' : ` Did you mean "${near}"?`;
+};
 
-// Shortest-path normalized quaternion slerp writing directly to out[outOff..outOff+3]
-function slerpOffset(a, aOff, b, bOff, t, out, outOff) {
-  let ax = a[aOff], ay = a[aOff + 1], az = a[aOff + 2], aw = a[aOff + 3];
-  let bx = b[bOff], by = b[bOff + 1], bz = b[bOff + 2], bw = b[bOff + 3];
-
-  const aLen = Math.hypot(ax, ay, az, aw);
-  if (aLen > EPS) {
-    const invA = 1 / aLen;
-    ax *= invA; ay *= invA; az *= invA; aw *= invA;
-  } else {
-    ax = 0; ay = 0; az = 0; aw = 1;
-  }
-
-  const bLen = Math.hypot(bx, by, bz, bw);
-  if (bLen > EPS) {
-    const invB = 1 / bLen;
-    bx *= invB; by *= invB; bz *= invB; bw *= invB;
-  } else {
-    bx = 0; by = 0; bz = 0; bw = 1;
-  }
-
-  let dot = ax * bx + ay * by + az * bz + aw * bw;
-  if (dot < 0) {
-    dot = -dot;
-    bx = -bx;
-    by = -by;
-    bz = -bz;
-    bw = -bw;
-  }
-
-  let rx, ry, rz, rw;
-  if (dot > SLERP_DOT_THRESHOLD) {
-    rx = ax + (bx - ax) * t;
-    ry = ay + (by - ay) * t;
-    rz = az + (bz - az) * t;
-    rw = aw + (bw - aw) * t;
-  } else {
-    const theta = Math.acos(dot > 1 ? 1 : dot);
-    const sinTheta = Math.sin(theta);
-    const invSin = sinTheta > EPS ? 1 / sinTheta : 1;
-    const s0 = Math.sin((1 - t) * theta) * invSin;
-    const s1 = Math.sin(t * theta) * invSin;
-    rx = s0 * ax + s1 * bx;
-    ry = s0 * ay + s1 * by;
-    rz = s0 * az + s1 * bz;
-    rw = s0 * aw + s1 * bw;
-  }
-
-  const rLen = Math.hypot(rx, ry, rz, rw);
-  if (rLen > EPS) {
-    const invR = 1 / rLen;
-    out[outOff]     = rx * invR;
-    out[outOff + 1] = ry * invR;
-    out[outOff + 2] = rz * invR;
-    out[outOff + 3] = rw * invR;
-  } else {
-    out[outOff]     = 0;
-    out[outOff + 1] = 0;
-    out[outOff + 2] = 0;
-    out[outOff + 3] = 1;
-  }
-}
-
-function normalizeQuatOffset(arr, off) {
-  const x = arr[off], y = arr[off + 1], z = arr[off + 2], w = arr[off + 3];
-  const len = Math.hypot(x, y, z, w);
-  if (len > EPS) {
-    const inv = 1 / len;
-    arr[off]     = x * inv;
-    arr[off + 1] = y * inv;
-    arr[off + 2] = z * inv;
-    arr[off + 3] = w * inv;
-  } else {
-    arr[off]     = 0;
-    arr[off + 1] = 0;
-    arr[off + 2] = 0;
-    arr[off + 3] = 1;
-  }
-}
-
+// `rot` is YXZ Euler angles or a quaternion; missing means no turn.
 function writeRotInput(rot, out, off) {
-  if (!rot) {
-    out[off] = 0; out[off + 1] = 0; out[off + 2] = 0; out[off + 3] = 1;
-    return;
-  }
-  if (rot.length === 3) {
-    const q = eulerToQuat(rot[0], rot[1], rot[2]);
-    out[off] = q[0]; out[off + 1] = q[1]; out[off + 2] = q[2]; out[off + 3] = q[3];
-  } else {
-    out[off] = rot[0] ?? 0;
-    out[off + 1] = rot[1] ?? 0;
-    out[off + 2] = rot[2] ?? 0;
-    out[off + 3] = rot[3] ?? 1;
-  }
-  normalizeQuatOffset(out, off);
-}
-
-export function quatSlerp(a, b, t, out = new Float32Array(4)) {
-  slerpOffset(a, 0, b, 0, t, out, 0);
-  return out;
+  quatNormalize(rot?.length === 3 ? eulerToQuat(...rot) : rot ?? [0, 0, 0, 1], out, 0, off);
 }
 
 function quatRotateVec3(q, v) {
@@ -237,7 +140,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   function composeWorld(above) {
     for (let k = 0; k < jointCount; k++) {
       const i = order[k];
-      mat4.fromTRS(pos[i], ZERO3, scale[i], rot[i], local[i]);
+      mat4.compose(pos[i], rot[i], scale[i], local[i]);
       const parent = parents[i] >= 0 ? world[parents[i]] : above(i);
       if (parent) mat4.multiply(parent, local[i], world[i]);
       else world[i].set(local[i]);
@@ -377,103 +280,6 @@ const TRACK_PATHS = {
 };
 const INTERPOLATIONS = ['LINEAR', 'STEP', 'CUBICSPLINE'];
 
-// Binary search returning largest lo such that times[lo] <= t < times[lo + 1]
-// Precondition: n >= 2 and times[0] <= t < times[n - 1]
-function findKeyframeIndex(times, n, t) {
-  let lo = 0;
-  let hi = n - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (times[mid] <= t) lo = mid;
-    else hi = mid;
-  }
-  return lo;
-}
-
-// Sample a normalized track into out[outOff .. outOff + stride - 1] with ZERO allocations
-export function sampleTrack(track, time, out = null, outOff = 0) {
-  const times = track.times;
-  const values = track.values;
-  const stride = track.stride;
-  const n = times.length;
-  const dst = out ?? new Float32Array(stride);
-
-  if (n === 0 || stride === 0) return dst;
-
-  const isRot = track.path === 'rotation';
-  const interp = track.interpolation;
-
-  // Clamp to boundary keyframes (glTF 2.0 specification)
-  if (n === 1 || time <= times[0]) {
-    const srcOff = interp === 'CUBICSPLINE' ? stride : 0;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[srcOff + k];
-    if (isRot) normalizeQuatOffset(dst, outOff);
-    return dst;
-  }
-
-  const last = n - 1;
-  if (time >= times[last]) {
-    const srcOff = interp === 'CUBICSPLINE' ? (last * 3 + 1) * stride : last * stride;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[srcOff + k];
-    if (isRot) normalizeQuatOffset(dst, outOff);
-    return dst;
-  }
-
-  const i0 = findKeyframeIndex(times, n, time);
-  const i1 = i0 + 1;
-  const t0 = times[i0];
-  const t1 = times[i1];
-  const dt = t1 - t0;
-
-  if (interp === 'STEP' || dt <= 1e-12) {
-    const srcOff = interp === 'CUBICSPLINE' ? (i0 * 3 + 1) * stride : i0 * stride;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[srcOff + k];
-    if (isRot) normalizeQuatOffset(dst, outOff);
-    return dst;
-  }
-
-  const alpha = (time - t0) / dt;
-
-  if (interp === 'LINEAR') {
-    const o0 = i0 * stride;
-    const o1 = i1 * stride;
-    if (isRot) {
-      slerpOffset(values, o0, values, o1, alpha, dst, outOff);
-    } else {
-      for (let k = 0; k < stride; k++) {
-        const v0 = values[o0 + k];
-        dst[outOff + k] = v0 + (values[o1 + k] - v0) * alpha;
-      }
-    }
-    return dst;
-  }
-
-  // CUBICSPLINE (glTF 2.0 Appendix C cubic Hermite spline)
-  // Each keyframe packs [inTangent(stride), value(stride), outTangent(stride)]
-  const s = alpha;
-  const s2 = s * s;
-  const s3 = s2 * s;
-  const h00 = 2 * s3 - 3 * s2 + 1;
-  const h10 = (s3 - 2 * s2 + s) * dt;
-  const h01 = -2 * s3 + 3 * s2;
-  const h11 = (s3 - s2) * dt;
-
-  const v0Off = (i0 * 3 + 1) * stride;
-  const b0Off = (i0 * 3 + 2) * stride;
-  const a1Off = (i1 * 3 + 0) * stride;
-  const v1Off = (i1 * 3 + 1) * stride;
-
-  for (let k = 0; k < stride; k++) {
-    dst[outOff + k] =
-      h00 * values[v0Off + k] +
-      h10 * values[b0Off + k] +
-      h01 * values[v1Off + k] +
-      h11 * values[a1Off + k];
-  }
-  if (isRot) normalizeQuatOffset(dst, outOff);
-  return dst;
-}
-
 /**
  * Create an immutable animation clip with O(log N) binary search keyframe sampling.
  * Track times and values must be finite and times must not go backwards.
@@ -569,7 +375,7 @@ function createPoseBlender(count) {
       else {
         const total = rotW[i] + w;
         if (rotW[i] === 0) for (let k = 0; k < 4; k++) rotSum[i * 4 + k] = v[k];
-        else slerpOffset(rotSum, i * 4, v, 0, w / total, rotSum, i * 4);
+        else quatSlerp(rotSum, v, w / total, rotSum, i * 4, 0, i * 4);
         rotW[i] = total;
       }
     },
@@ -577,7 +383,7 @@ function createPoseBlender(count) {
       for (let i = 0; i < count; i++) {
         finishBlend(posSum, posW[i], rest.pos, out.pos, i * 3, 3);
         finishBlend(scaleSum, scaleW[i], rest.scale, out.scale, i * 3, 3);
-        if (rotW[i] > 0 && rotW[i] < 1) slerpOffset(rest.rot, i * 4, rotSum, i * 4, rotW[i], out.rot, i * 4);
+        if (rotW[i] > 0 && rotW[i] < 1) quatSlerp(rest.rot, rotSum, rotW[i], out.rot, i * 4, i * 4, i * 4);
         else for (let k = i * 4; k < i * 4 + 4; k++) out.rot[k] = rotW[i] > 0 ? rotSum[k] : rest.rot[k];
       }
     },
@@ -621,10 +427,10 @@ const createPose = (count) => ({
 const poseViews = (pose) => ({ pos: sliceViews(pose.pos, 3), rot: sliceViews(pose.rot, 4), scale: sliceViews(pose.scale, 3) });
 
 // Moves a scene object here and, when there is a viewer, on screen.
-function placeObject(obj, matrix, { translation, rotation, scale }, viewer) {
+function placeObject(obj, matrix, { pos, quat, scale }, viewer) {
   viewer?.updateTransform(obj.id, matrix);
   obj.matrix = Float32Array.from(matrix);
-  obj.transform = { pos: [...translation], rot: quatToEuler(rotation), scale: [...scale], quat: [...rotation] };
+  obj.transform = { pos: [...pos], rot: quatToEuler(quat), scale: [...scale], quat: [...quat] };
 }
 
 // A rig is something a clip can move. `find` turns a track into an index into `rest` and `pose`
@@ -696,9 +502,9 @@ function createTargetsRig(entries) {
         if (!bound[i]) continue;
         const obj = objects[i];
         const pos = view.pos[i], rot = view.rot[i], scale = view.scale[i];
-        mat4.fromTRS(pos, ZERO3, scale, rot, matrix);
+        mat4.compose(pos, rot, scale, matrix);
         if (obj.transform) {
-          placeObject(obj, matrix, { translation: pos, rotation: rot, scale }, viewer);
+          placeObject(obj, matrix, { pos, quat: rot, scale }, viewer);
           continue;
         }
         write(obj, 'translation' in obj && !('pos' in obj) ? 'translation' : 'pos', pos);
@@ -757,7 +563,7 @@ function createModelRig(model) {
   }
 
   function place(obj, matrix, viewer) {
-    placeObject(obj, matrix, decomposeMatrix(matrix), viewer);
+    placeObject(obj, matrix, mat4.decompose(matrix), viewer);
   }
 
   return {
@@ -801,7 +607,7 @@ function createModelRig(model) {
         const i = order[k], node = nodes[i], parent = parents[i];
         let matrix = node.hasMatrix && !bound[i]
           ? node.localMatrix
-          : mat4.fromTRS(view.pos[i], ZERO3, view.scale[i], view.rot[i], scratch);
+          : mat4.compose(view.pos[i], view.rot[i], view.scale[i], scratch);
         if (parent >= 0) matrix = mat4.multiply(modelMatrices[parent], matrix, scratch);
         moved[i] = store(matrix, modelMatrices[i]) ? 1 : 0;
         if (root) matrix = mat4.multiply(root, modelMatrices[i], scratch);
@@ -1460,9 +1266,9 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
 
   const worldParentQuat = (jointIdx) => {
     const p = skeleton.parents[jointIdx];
-    if (p >= 0) return decomposeMatrix(skeleton.worldMatrices, p * 16).rotation;
+    if (p >= 0) return mat4.decompose(skeleton.worldMatrices, p * 16).quat;
     // Recover effective root-ancestor rotation (handles both skeleton.rootMatrix and per-root parentWorldMatrix)
-    const jWorld = decomposeMatrix(skeleton.worldMatrices, jointIdx * 16).rotation;
+    const jWorld = mat4.decompose(skeleton.worldMatrices, jointIdx * 16).quat;
     const jLocal = [
       skeleton.localRot[jointIdx * 4],
       skeleton.localRot[jointIdx * 4 + 1],
@@ -1474,8 +1280,8 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
 
   // Convert upper world-space delta rotation into joint `a`'s local rotation
   const qAParentWorld = worldParentQuat(a);
-  const qAWorldOld = decomposeMatrix(skeleton.worldMatrices, a * 16).rotation;
-  const qBWorldOld = decomposeMatrix(skeleton.worldMatrices, b * 16).rotation;
+  const qAWorldOld = mat4.decompose(skeleton.worldMatrices, a * 16).quat;
+  const qBWorldOld = mat4.decompose(skeleton.worldMatrices, b * 16).quat;
   const upperLocalQuat = quatNormalize(
     quatMultiply(quatConjugate(qAParentWorld), quatMultiply(ik.upperQuat, qAWorldOld)),
   );
