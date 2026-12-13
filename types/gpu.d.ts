@@ -433,7 +433,6 @@ export interface WebGpuCinemaRendererOptions {
   shadowSize?: number;
   powerPreference?: 'high-performance' | 'low-power';
   alphaMode?: 'opaque' | 'premultiplied';
-  picking?: boolean;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
   onDeviceRestored?: () => void;
   /** A shader or picture that a frame was waiting for has arrived: draw again. Until then its object is left out, or shows its old picture. */
