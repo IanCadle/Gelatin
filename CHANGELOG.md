@@ -37,6 +37,17 @@ An old setting name warns in the console and says what to write (in physics and 
 | `intensity`, `rotation`, `background` | `hdriIntensity`, `hdriRotation`, `hdriBackground` |
 | `lights` | `scene.addLight()` |
 | `cyclorama` | `preset: 'studio'` |
+| **Lights** | |
+| `position` / `direction` / `power` / `shadow` | `pos` / `dir` / `intensity` / `castShadow` |
+| `angle`, `outerAngle` / `innerAngle` / `distance` | `outerCone` / `innerCone`, half angles in radians / `range` |
+| **Viewer** | |
+| `setCamera({ position, fov, fovY })` | `setCamera({ eye, fovDeg })`, in degrees |
+| `setHDRI(url, { hdriIntensity, hdriRotation, hdriBackground })` | `{ intensity, rotation, background }` |
+| `setTexture(id, 'baseColor', image)` and the other short slot names | the name of the setting: `'baseColorTexture'`, `'normalTexture'` |
+| `mountViewer(..., { picking })` | remove it; picking always works |
+| `attachMeshletRuntime(viewer, { asset })` | `assets: [asset]` |
+| `vizMode: 'meshlets'`, `'nanite'` / `'heatmap'` | `'clusters'` / `'lod'` |
+| `exportGLB(scene, { copyright })` | remove it; it was never written |
 | **Scene** | |
 | `position`, `translation` / `rotation` / `quaternion` | `pos` / `rot` / `quat`. The old names throw |
 | `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
@@ -74,6 +85,13 @@ An old setting name warns in the console and says what to write (in physics and 
 | `attachRapierPhysics(RAPIER, scene, viewer)` | the same, then `world.syncToScene(scene, 1, viewer)` |
 | `createBVH` | `buildTrimeshBVH` |
 | `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
+| `viewer.addObject`, `removeObject`, `updateMesh`, `updateTexture`, `updateObjectTransform`, `pick` | `viewer.add`, `remove`, `setMesh`, `setTexture`, `updateTransform`, `pickAt` |
+| `field`, `compileField`, `float`, `fvec3`, `fbm`, `sdfBox` and every other field function as an import | the argument of the callback: `defineMaterial(({ pos, fbm, vec3 }) => ...)` |
+| `buildSdfMeshWasm(shapes)` | `sdfMesh(sdfFromOps(shapes), opts)` |
+| `encodePNG`, `ENVIRONMENT_PRESETS` from `/viewer`; `ENVIRONMENT_PRESETS` from `/gpu` | the same from `/core` |
+| `geom.buildMeshData` | `geom.raw` |
+| `FixedTimestepLoop` | `createFixedLoop` |
+| `packSceneV2`, `normalizeMaterial`, `normalizeEnvironment`, `stablePickId`, `warnOnce`, `AOV_MODES`, `WebGl2FallbackRenderer`, the shader texts, the byte sizes and other parts of the inside | gone, or no longer public |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
 | `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
 | `analyzeThreeSource`, `node gelatin.mjs port` | gone |
