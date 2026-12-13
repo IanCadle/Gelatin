@@ -17,8 +17,8 @@ import {
   buildMeshletHierarchy,
   evaluateMeshletCutCPU,
   attachMeshletRuntime,
-  createHighPolyMeshletDemoMesh,
 } from '../src/meshlet/index.mjs';
+import { createHighPolyMeshletDemoMesh } from './helpers/dense-mesh.mjs';
 
 // WGSL reserved keywords (Spec §14.2) that must NEVER appear as bare identifiers
 const WGSL_RESERVED_WORDS = [

@@ -20,12 +20,13 @@ import {
 } from '../src/gltf/index.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  sampleTrack, createArticulatedRigFixture, applyTwoBoneIK,
+  sampleTrack, applyTwoBoneIK,
 } from '../src/anim/index.mjs';
 import { lintScene, analyzeThreeSource } from '../src/agent/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/index.mjs';
 import { createSpatialWorld } from '../src/sim/index.mjs';
 import { createParticleSystem } from '../src/fx/index.mjs';
+import { createArticulatedRigFixture } from './helpers/rig.mjs';
 
 const EPS = 1e-5;
 const approx = (a, b, tol = EPS, msg = '') => {

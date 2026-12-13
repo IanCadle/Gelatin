@@ -15,11 +15,11 @@ import {
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
-  solveTwoBoneIK, skinMeshCPU, createArticulatedRigFixture,
+  solveTwoBoneIK, skinMeshCPU,
 } from '../src/anim/index.mjs';
 import { createParticleSystem, createSpatialAudio } from '../src/fx/index.mjs';
 import {
-  buildMeshletHierarchy, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh,
+  buildMeshletHierarchy, evaluateMeshletCutCPU,
 } from '../src/meshlet/index.mjs';
 import {
   createSpatialWorld, createPhysicsWorld, createCharacterController,
@@ -28,6 +28,8 @@ import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/in
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
+import { createArticulatedRigFixture } from './helpers/rig.mjs';
+import { createHighPolyMeshletDemoMesh } from './helpers/dense-mesh.mjs';
 
 test('core: deterministic PRNG & gelatin.scene.v2 binary packing', () => {
   const r1 = createPRNG(42);
