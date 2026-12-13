@@ -2,7 +2,7 @@
 // offline local MCP server, and compact output formatter.
 
 export { lintScene } from './linter.mjs';
-export { startMcpServer, handleMcpRequest, MCP_TOOLS, MCP_LIMITS } from './mcp.mjs';
+export { startMcpServer } from './mcp.mjs';
 
 /**
  * Format any Gelatin 4 lint / check / patch / still result into a strict

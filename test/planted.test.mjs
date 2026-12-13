@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { drawnObjects, frameOf } from './helpers/drawn.mjs';
-import { mountViewer, geom, packSceneV2, packCompactScatter, parseColorLinear, stablePickId } from '../src/index.mjs';
+import { mountViewer, geom, packCompactScatter, parseColorLinear } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 import { packLights } from '../src/gpu/light-pack.mjs';
 import { compileField, compileSdfCpu } from '../src/field/index.mjs';
 import { createIR, applyPatch } from '../src/ir/index.mjs';
@@ -40,11 +41,6 @@ async function mounted(scene, use, { backend = 'webgpu', size = [320, 180] } = {
 
 test('a hue below 0 goes round the wheel', () => {
   for (const [h, same] of [[-120, 240], [-30, 330], [-400, 320]]) assert.deepEqual(parseColorLinear(`hsl(${h} 80% 50%)`), parseColorLinear(`hsl(${same} 80% 50%)`));
-});
-
-test('packSceneV2 keeps cast and receive apart', () => {
-  const flags = (o) => new Uint32Array(packSceneV2([{ id: 'a', mesh: box, ...o }]).instanceBuffer)[14] & 7;
-  assert.deepEqual([flags({}), flags({ castShadow: false }), flags({ receiveShadow: false }), flags({ visible: false })], [7, 5, 3, 6]);
 });
 
 test('see-through things are drawn from far to near, on both graphics backends', async () => {

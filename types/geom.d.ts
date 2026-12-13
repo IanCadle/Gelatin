@@ -164,12 +164,6 @@ export declare function computeSurfaceDerivatives(
   existingAttrs?: NumericArray | null,
   opts?: SurfaceDerivativesOptions,
 ): Float32Array;
-export declare function computeTriplanarUVs(
-  positions: NumericArray,
-  normals: NumericArray,
-  bounds: Pick<Bounds, 'min' | 'size'>,
-): Float32Array;
-export declare function buildMeshData(opts: BuildMeshDataOptions): MeshData;
 export declare function mergeMeshes(meshes: readonly (MeshData | null | undefined)[]): MeshData;
 export declare function transformMesh(mesh: MeshData, matrix: NumericArray): MeshData;
 
@@ -218,8 +212,6 @@ export declare function text3D(text: string, opts?: Text3DOptions): MeshData;
 export declare const geom: {
   readonly computeNormals: typeof computeNormals;
   readonly computeSurfaceDerivatives: typeof computeSurfaceDerivatives;
-  readonly computeTriplanarUVs: typeof computeTriplanarUVs;
-  readonly buildMeshData: typeof buildMeshData;
   readonly mergeMeshes: typeof mergeMeshes;
   readonly transformMesh: typeof transformMesh;
   readonly raw: typeof raw;

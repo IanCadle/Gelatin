@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { difference, drawnObjects, drawnObjectsGl, frameOf, frameOfGl } from './helpers/drawn.mjs';
-import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG, stablePickId } from '../src/index.mjs';
+import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });

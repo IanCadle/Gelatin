@@ -234,14 +234,6 @@ export interface ObbOverlapResult {
   axis: Vec3;
 }
 
-export interface ObbPinClearanceResult {
-  violated: boolean;
-  distance: number;
-  penetrationDepth: number;
-  penetrationVector: Vec3;
-  contactPoint: Vec3;
-}
-
 export interface SocketDef {
   pos?: Vec3Input;
   normal?: Vec3Input;
@@ -413,31 +405,6 @@ export interface SolveConstraintsResult {
   diagnostics: Array<Record<string, unknown>>;
 }
 
-export interface TangentGearPoseInput {
-  posA?: Vec3;
-  rotA?: number;
-  teethA?: number;
-  radiusA: number;
-  teethB?: number;
-  radiusB: number;
-  theta?: number;
-  axis?: AxisName;
-  axialOffset?: number;
-  backlashGap?: number;
-  alignPhase?: boolean;
-}
-
-export interface TangentGearPoseResult {
-  posB: Vec3;
-  rotB: number;
-  pitchDistance: number;
-  meshPoint: Vec3;
-  phaseOffset: number;
-  ratio: number;
-  theta: number;
-  axis: AxisName;
-}
-
 export type WalkableBoxInput =
   | { id?: string; obb: OBB; topY?: number }
   | { id?: string; center: Vec3; axes: [Vec3, Vec3, Vec3]; halfExtents: Vec3; topY?: number }
@@ -479,54 +446,8 @@ export interface ReachabilityResult {
   blockedReason: 'START_NOT_WALKABLE' | 'GOAL_NOT_WALKABLE' | 'SEARCH_LIMIT_EXCEEDED' | 'NO_WALKABLE_PATH' | 'INVALID_COORDINATES' | null;
   exploredNodes: number;
 }
-
-export declare function getGearMeta(node: ConstraintNodeInput | null | undefined): GearMeta | null;
 export declare function computeGearRatioAngle(angleA: number, teethA: number, teethB: number, phase?: number): number;
-export declare function computeTangentGearPose(opts: TangentGearPoseInput): TangentGearPoseResult;
-export declare function computeNodeOBB(localBounds: Bounds, matrix: NumericArray): OBB;
-export declare function testObbPinClearance(
-  obb: OBB,
-  pinPos: Vec3Input,
-  clearanceRadius: number,
-  opts?: { horizontalOnly?: boolean },
-): ObbPinClearanceResult;
 export declare function testObbOverlap(obbA: OBB, obbB: OBB, tolerance?: number): ObbOverlapResult;
-
-export type ConstraintOptionSpec =
-  | { type: 'number'; above?: number; min?: number }
-  | { type: 'numbers'; length: number }
-  | { type: 'boolean' | 'string' }
-  /** `choice` takes one of `values`, `choices` a list of them. */
-  | { type: 'choice' | 'choices'; values: readonly (string | boolean)[] };
-
-export interface ConstraintRule {
-  /** `node` takes a node id. `anchor` also takes `"id.socket"`, `{ node, socket }` or a position. */
-  readonly references: Readonly<Record<string, { type: 'node' | 'anchor'; optional?: boolean }>>;
-  readonly options: Readonly<Record<string, ConstraintOptionSpec>>;
-  /** The pair is meant to touch, so contact between them is not an overlap. */
-  readonly touches: boolean;
-}
-
-/** What each rule type refers to and which options it takes. The solver validates against this same table. */
-export declare const CONSTRAINT_RULES: Readonly<Record<ConstraintKind, ConstraintRule>>;
-
-/** Node ids to look references up in: a Map keyed by id, or a Set. */
-export type NodeIds = ReadonlyMap<string, unknown> | ReadonlySet<string>;
-
-export type ResolvedReference =
-  | { ok: true; nodeId: string; socket: string | null; point: null; reason: null }
-  /** A position. Its height is null when it was left out, which means on the ground. */
-  | { ok: true; nodeId: null; socket: null; point: [number, number | null, number]; reason: null }
-  | { ok: false; nodeId: null; socket: null; point: null; reason: string };
-
-/** Read a reference as the solver does: the whole string as an id first, then `id.socket`, so ids may contain dots. */
-export declare function resolveReference(ref: unknown, ids: NodeIds): ResolvedReference;
-
-/** Conflicts a constraint has before solving: unknown kind, options, values or ids. Empty when it is fine. */
-export declare function validateConstraint(constraint: unknown, ids: NodeIds): ConstraintConflict[];
-
-/** Ids of the nodes a constraint refers to, apart from its subject. */
-export declare function constraintTargets(constraint: Constraint, ids: NodeIds): string[];
 
 /**
  * Solve constraints and pins together, then report unmet rules, overlaps and pin clearance violations.

@@ -421,7 +421,7 @@ test('colour: a zero-padded colour code read as a brightness says so, with the t
 });
 
 test('bundles: importing one small name brings in nothing else', async () => {
-  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear'], ['fx', 'PARTICLE_STRIDE_BYTES']]) {
+  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear'], ['gpu', 'sampleOceanHeight']]) {
     const out = await build({
       stdin: { contents: `import { ${name} } from './src/${file}/index.mjs'; globalThis.x = ${name};`, resolveDir: fileURLToPath(new URL('..', import.meta.url)) },
       bundle: true, write: false, minify: true, format: 'esm',

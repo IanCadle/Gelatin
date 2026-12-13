@@ -8,10 +8,8 @@ import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
 import { renderSoftware, SoftwareRenderer } from './software.mjs';
 
-export { OrbitCameraController, AOV_HOTKEY_MODES, resolveBounds } from './camera.mjs';
-export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
+export { OrbitCameraController } from './camera.mjs';
 export { renderSoftware, analyzeCoverage } from './software.mjs';
-export { WebGl2FallbackRenderer } from './webgl2.mjs';
 
 const PROFILES = {
   mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
@@ -143,7 +141,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const make = {
     async webgpu() {
       if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-      const r = new (await import('../gpu/index.mjs')).WebGpuCinemaRenderer(rendererOptions);
+      const r = new (await import('../gpu/renderer.mjs')).WebGpuCinemaRenderer(rendererOptions);
       await r.init(canvas);
       return r;
     },

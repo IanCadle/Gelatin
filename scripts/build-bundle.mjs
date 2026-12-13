@@ -42,7 +42,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/gltf', 'gltf/index', 37],
   ['@gelatin/engine/anim', 'anim/index', 11],
   ['@gelatin/engine/fx', 'fx/index', 13],
-  ['@gelatin/engine/meshlet', 'meshlet/index', 45],
+  ['@gelatin/engine/meshlet', 'meshlet/public', 45],
   ['@gelatin/engine/sim', 'sim/index', 22],
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);
 

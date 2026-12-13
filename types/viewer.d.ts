@@ -2,7 +2,7 @@
  * @module @gelatin/engine/viewer
  * Unified interactive 3D viewer (`mountViewer`), `<gelatin-viewer>` Shadow-DOM Custom Element,
  * accessible `OrbitCameraController`, WebGL 2 fallback renderer, and zero-GPU deterministic
- * software rasterizer (`renderSoftware`, `analyzeCoverage`, `encodePNG`).
+ * software rasterizer (`renderSoftware`, `analyzeCoverage`).
  */
 
 import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
@@ -12,12 +12,8 @@ import type {
   HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
 } from './gpu.js';
 
-export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './core.js';
-
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
-
-export declare const AOV_HOTKEY_MODES: readonly AOVModeName[];
 
 export interface CameraState {
   eye: Vec3;
@@ -502,17 +498,13 @@ export interface FallbackTelemetry {
   deviceLost: boolean;
 }
 
-export interface WebGl2FallbackRenderer extends SceneEdits {}
-
 /** WebGL 2 fallback renderer. What it does not draw is named once in a warning. */
-export declare class WebGl2FallbackRenderer {
+export interface WebGl2FallbackRenderer extends SceneEdits {
   canvas: HTMLCanvasElement | null;
   backend: 'webgl2';
   width: number;
   height: number;
 
-  /** The options of `mountViewer` that a renderer uses, such as `onDeviceLost`, go to the constructor or to `init`. */
-  constructor(canvasOrOpts?: HTMLCanvasElement | Record<string, unknown> | null, opts?: Record<string, unknown>);
   init(canvas?: HTMLCanvasElement | null, opts?: Record<string, unknown>): Promise<this>;
   readonly deviceLost: boolean;
   readonly lightCount: number;
@@ -548,8 +540,6 @@ export declare function mountViewer(
 
 /** Register the `<gelatin-viewer>` Shadow-DOM Custom Element (safe no-op in SSR/Node). */
 export declare function defineGelatinElement(tagName?: string): (new () => GelatinViewerElement) | null;
-
-export declare function resolveBounds(input: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null | undefined): Bounds;
 /** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */
 export declare function renderSoftware(
   scene: RenderSceneInput | null,

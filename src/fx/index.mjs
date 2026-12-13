@@ -33,10 +33,10 @@ fn safeNormalize(v : vec3f, fallback : vec3f) -> vec3f {
 // 1. High-Level Ergonomic GPU Particle System (`createParticleSystem`)
 // ============================================================================
 
-export const PARTICLE_STRIDE_FLOATS = 8; // pos.xyz + life (16 B), vel.xyz + maxLife (16 B) = 32 B/particle
-export const PARTICLE_STRIDE_BYTES = 32;
+const PARTICLE_STRIDE_FLOATS = 8; // pos.xyz + life (16 B), vel.xyz + maxLife (16 B) = 32 B/particle
 
-export const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
+
+const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
   sparks: Object.freeze({
     mode: 0,
     blend: 'additive',
@@ -178,7 +178,7 @@ function validateBlendMode(blend) {
   );
 }
 
-export const PARTICLE_COMPUTE_WGSL = /* wgsl */ `
+const PARTICLE_COMPUTE_WGSL = /* wgsl */ `
 struct FxParticle {
   posLife : vec4f, // xyz = world position, w = remaining life (s)
   velMax  : vec4f, // xyz = velocity (m/s), w = total lifetime (s)
@@ -370,7 +370,7 @@ fn cs_fx_particles(@builtin(global_invocation_id) gid : vec3u) {
 }
 `;
 
-export const PARTICLE_RENDER_WGSL = /* @__PURE__ */ (() => /* wgsl */ `
+const PARTICLE_RENDER_WGSL = /* @__PURE__ */ (() => /* wgsl */ `
 ${FX_FRAME_UNIFORMS_WGSL}
 
 struct FxParticle {
@@ -1309,9 +1309,3 @@ export function createSpatialAudio(opts = {}) {
     dispose,
   };
 }
-
-export default {
-  createParticleSystem,
-  createSpatialAudio,
-  PARTICLE_PRESETS,
-};

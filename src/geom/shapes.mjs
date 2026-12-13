@@ -3,8 +3,6 @@
 export {
   computeNormals,
   computeSurfaceDerivatives,
-  computeTriplanarUVs,
-  buildMeshData,
   mergeMeshes,
   transformMesh,
 } from './derivatives.mjs';

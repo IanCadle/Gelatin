@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, devices, log } from './helpers/fake-gpu.mjs';
 import { drawnObjects } from './helpers/drawn.mjs';
-import { defineGelatinElement, geom, mountViewer, packCompactScatter, stablePickId } from '../src/index.mjs';
+import { defineGelatinElement, geom, mountViewer, packCompactScatter } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });

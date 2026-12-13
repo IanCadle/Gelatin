@@ -28,7 +28,8 @@ import {
   mountViewer, createScene, defineMaterial, geom, ENVIRONMENT_PRESETS,
   packCompactScatterFlat, encodePNG, createPRNG,
 } from '/src/index.mjs';
-import { WebGpuCinemaRenderer, encodeHDR } from '/src/gpu/index.mjs';
+import { WebGpuCinemaRenderer } from '/src/gpu/index.mjs';
+import { encodeHDR } from '/src/gpu/hdri.mjs';
 import { loadGLB, exportGLB } from '/src/gltf/index.mjs';
 import { encodeKTX2RGBA8, encodeMeshoptVertexBuffer, encodeMeshoptIndexBuffer } from '/test/helpers/compress.mjs';
 import { createSkeleton, createAnimationMixer } from '/src/anim/index.mjs';

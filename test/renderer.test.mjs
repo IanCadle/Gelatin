@@ -4,8 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canvas, devices, install, log, memory } from './helpers/fake-gpu.mjs';
 import { difference, drawnObjects, frameOf } from './helpers/drawn.mjs';
-import { createPRNG, createScene, defineMaterial, geom, normalizeMaterial, packCompactScatter, stablePickId } from '../src/index.mjs';
-import { packMaterialGpu, WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
+import { createPRNG, createScene, defineMaterial, geom, packCompactScatter } from '../src/index.mjs';
+import { normalizeMaterial, stablePickId } from '../src/core/index.mjs';
+import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
+import { packMaterialGpu } from '../src/gpu/material-pack.mjs';
 import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
 
 let texel = 0;

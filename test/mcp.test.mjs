@@ -6,7 +6,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 
-import { handleMcpRequest, lintScene, MCP_LIMITS, MCP_TOOLS, startMcpServer } from '../src/agent/index.mjs';
+import { lintScene, startMcpServer } from '../src/agent/index.mjs';
+import { handleMcpRequest, MCP_LIMITS, MCP_TOOLS } from '../src/agent/mcp.mjs';
 import { CONSTRAINT_RULES } from '../src/constraints/index.mjs';
 import { createIR, hashIR, undoPatch } from '../src/ir/index.mjs';
 

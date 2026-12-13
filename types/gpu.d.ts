@@ -13,8 +13,6 @@ import type {
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 
-export { ENV_MODES, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from './core.js';
-
 // Minimal ambient WebGPU stubs so `tsc --noEmit` passes with zero extra dependencies
 // while merging cleanly when `@webgpu/types` is also installed.
 declare global {
@@ -154,17 +152,6 @@ declare global {
   };
 }
 
-export declare const FRAME_UNIFORM_BYTES: 1280;
-export declare const MATERIAL_GPU_BYTES: 160;
-export declare const CULL_UNIFORM_BYTES: 144;
-export declare const BLOOM_UNIFORM_BYTES: 32;
-export declare const SKIN_META_BYTES: number;
-export declare const CLUSTER_COUNT: 2304;
-export declare const CLUSTER_MAX_LIGHTS: 64;
-export declare const PBR_TEX_SIZE: 512;
-export declare const PBR_TEX_MIPS: 10;
-export declare const PBR_BASE_LAYER_COUNT: 10;
-
 export type AOVModeName =
   | 'beauty'
   | 'albedo'
@@ -174,9 +161,6 @@ export type AOVModeName =
   | 'cavity'
   | 'depth'
   | 'pickId';
-
-export declare const AOV_MODES: Readonly<Record<AOVModeName, number>>;
-export declare const OCEAN_WAVES: ReadonlyArray<readonly [number, number, number, number, number, number]>;
 
 export interface HdriImageData {
   width: number;
@@ -716,92 +700,10 @@ export declare class WebGpuCinemaRenderer {
   dispose(): void;
 }
 
-/**
- * Write the 160 bytes of a material from `normalizeMaterial()` at `out[o]`. `images` says where its pictures are, null when it has
- * none: flags 1 pictures, 2 emissive picture, 16 in the separate arrays, 32 transmission map.
- */
-export declare function packMaterialGpu(
-  look: ResolvedMaterial, out: Float32Array, o?: number,
-  opts?: { images?: { layer: number; flags: number } | null; customLayerMap?: ReadonlyMap<string, number> | null },
-): Float32Array;
-export declare function extractReversedZFrustumPlanes(vp: NumericArray, out: Float32Array): void;
-
-export declare function bakeProceduralMaterialArrays(
-  device: GPUDevice,
-  extraFieldMaterials?: WebGpuCinemaRendererOptions['extraFieldMaterials'],
-): Promise<ProceduralMaterialArrayBake>;
-export declare function resolveTextureLayer(nameOrIndex: string | number | null | undefined, customLayerMap?: Map<string, number> | null): number;
-
-export interface ResolvedExternalTexture {
-  bitmap?: ImageBitmap | HTMLImageElement | HTMLCanvasElement | null;
-  rgba?: Uint8Array | Uint8ClampedArray | null;
-  width?: number;
-  height?: number;
-  bytes?: Uint8Array | null;
-  mimeType?: string;
-  uri?: string | null;
-  srgb?: boolean;
-  texCoord?: number;
-}
-
-export interface ExternalMaterialTextureSpec {
-  baseLayer: number;
-  hasEmissive?: boolean;
-  isOrm?: boolean;
-  baseColor?: ResolvedExternalTexture | null;
-  normal?: ResolvedExternalTexture | null;
-  mr?: ResolvedExternalTexture | null;
-  occ?: ResolvedExternalTexture | null;
-  emissive?: ResolvedExternalTexture | null;
-}
-
-export interface ExternalMaterialArrays {
-  albedoArray: GPUTexture;
-  normalArray: GPUTexture;
-  ormArray: GPUTexture;
-  albedoView: GPUTextureView;
-  normalView: GPUTextureView;
-  ormView: GPUTextureView;
-  layerCount: number;
-  pendingAsync: ResolvedExternalTexture[];
-  applyDecoded(decodedMap: Map<ResolvedExternalTexture, ImageBitmap | HTMLImageElement | { rgba: Uint8Array; width: number; height: number }>): void;
-  destroy(): void;
-}
-
-export declare function resolveExternalTexSource(
-  ref: ExternalTextureSource | number | null | undefined,
-  scene?: RenderSceneInput | null,
-): ResolvedExternalTexture | null;
-
-export declare function createExternalMaterialArrays(
-  device: GPUDevice,
-  baker: ProceduralMaterialArrayBake,
-  extSpecs: readonly ExternalMaterialTextureSpec[],
-  opts?: Record<string, unknown>,
-): ExternalMaterialArrays;
-
-export declare function extractFieldUniforms(
-  fg: unknown,
-): Array<{ name: string; type: string; defaultValue: number | number[] | boolean }>;
-
-export declare function sniffImageDimensions(
-  bytes: ArrayBuffer | ArrayBufferView,
-): { width: number; height: number; isKtx2: boolean };
-
-/** Build a custom live-WGSL PBR pipeline shader from a `defineMaterial()` field graph fragment. */
-export declare function buildCustomFieldPbrWgsl(
-  fieldWgsl: string,
-  mode?: 'mesh' | 'scatter' | 'skinned',
-): string;
-
 /** Sample exact Gerstner ocean height at `(x, z, time)` matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanHeight(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): number;
 /** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): OceanState;
-
-export declare function isHDR(bytes: ArrayBuffer | Uint8Array): boolean;
-export declare function parseHDR(input: ArrayBuffer | Uint8Array): HdriImageData & { data: Float32Array; exposure: number; gamma: number };
-export declare function encodeHDR(width: number, height: number, rgbaFloat32: Float32Array): Uint8Array;
 /** Brightness of each lamp in the studio. */
 export interface StudioHdriSettings {
   /** Times everything (default 1). */
@@ -817,33 +719,4 @@ export interface StudioHdriSettings {
 }
 
 export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
-export declare function float32ToFloat16Array(f32: Float32Array): Uint16Array;
-export declare function createDefaultHdriFallback(device: GPUDevice): HdriEnvironment;
-export declare function createHdriEnvironment(device: GPUDevice, source: HdriSource, opts?: { size?: number }): Promise<HdriEnvironment>;
-
-export declare const BAKE_BUILTIN_WGSL: string;
-export declare const BAKE_NORMAL_WGSL: string;
-export declare const MIP_DOWNSAMPLE_WGSL: string;
-export declare const EXT_PACK_WGSL: string;
 export declare const COMMON_WGSL: string;
-export declare const PBR_GROUP0_BINDINGS_WGSL: string;
-export declare const PBR_SHADING_INCLUDE_WGSL: string;
-export declare const SHADOW_WGSL: string;
-export declare const SHADOW_SKINNED_WGSL: string;
-export declare const SHADOW_SCATTER_WGSL: string;
-export declare const SKY_WGSL: string;
-export declare const PBR_MESH_WGSL: string;
-export declare const PBR_MESH_SKINNED_WGSL: string;
-export declare const PBR_SCATTER_WGSL: string;
-export declare const WATER_WGSL: string;
-export declare const GLASS_WGSL: string;
-export declare const GLASS_SKINNED_WGSL: string;
-export declare const CLUSTER_LIGHTS_WGSL: string;
-export declare const CULL_COMPUTE_WGSL: string;
-export declare const SSR_WGSL: string;
-export declare const TAA_WGSL: string;
-export declare const BLOOM_WGSL: string;
-export declare const COMPOSITE_AGX_WGSL: string;
-export declare const PICK_MESH_WGSL: string;
-export declare const PICK_SKINNED_WGSL: string;
-export declare const PICK_SCATTER_WGSL: string;

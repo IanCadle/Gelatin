@@ -8,12 +8,12 @@ import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 
 import {
   mat4, eulerToQuat, createScene, geom,
-  defineMaterial, compileField,
+  defineMaterial,
   constrain, solveConstraints,
   OrbitCameraController, renderSoftware, analyzeCoverage,
 } from '../src/index.mjs';
-import { sampleTrack } from '../src/core/index.mjs';
-import { ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/viewer/index.mjs';
+import { compileField } from '../src/field/index.mjs';
+import { sampleTrack, ENVIRONMENT_PRESETS, normalizeEnvironment } from '../src/core/index.mjs';
 import { parseGLTF, loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
 import { encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
