@@ -112,7 +112,7 @@ test('gelatin_render_still draws, saves inside the root and returns the image on
   const args = { ir: DOC, camera: CAMERA, width: 64, height: 48 };
   const answer = await call('gelatin_render_still', { ...args, outPath: 'shots/a.png', includeBase64: true }, { root });
   const { structuredContent: data, content } = answer.result;
-  assert.deepEqual([data.width, data.height, data.conflicts, data.savedPath], [64, 48, [], path.join(root, 'shots', 'a.png')]);
+  assert.deepEqual([data.width, data.height, data.conflicts, data.savedPath], [64, 48, [], path.join(fs.realpathSync.native(root), 'shots', 'a.png')]);
   assert.ok(data.coverage.sceneCoveragePercent > 1);
   const saved = fs.readFileSync(data.savedPath);
   assert.deepEqual(saved.subarray(0, 8), PNG);
@@ -173,6 +173,13 @@ test('images can only be written as .png files inside the root folder', async (t
   assert.deepEqual(fs.readFileSync(path.join(sibling, 'victim.png')), PNG);
   assert.equal(fs.readFileSync(path.join(root, 'notes.png'), 'utf8'), 'not an image');
   const inside = await ok('gelatin_render_still', { ...args, outPath: path.join(root, 'sub', 'absolute.png') }, { root });
+  // A root can have a second name: a link, or a short name on Windows.
+  const alias = path.join(outer, 'alias');
+  fs.symlinkSync(root, alias, 'junction');
+  await ok('gelatin_render_still', { ...args, outPath: path.join(alias, 'sub', 'alias.png') }, { root: alias });
+  await refused('gelatin_render_still', { ...args, outPath: path.join(alias, '..', 'escaped.png') }, 'PATH_OUTSIDE_SANDBOX', { root: alias });
+  assert.ok(fs.existsSync(path.join(root, 'sub', 'alias.png')));
+  fs.rmSync(path.join(root, 'sub', 'alias.png')); fs.unlinkSync(alias);
   assert.ok(fs.existsSync(inside.savedPath));
 });
 

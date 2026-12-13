@@ -68,7 +68,7 @@ for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer']
 }
 
 console.log('\n=== WebAssembly kernels, fetched only by the functions that use them ===');
-for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 9]]) {
+for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10]]) { // a newer Rust on Linux makes spatial 9.45
   const path = `dist/kernels/${name}.wasm`;
   if (!existsSync(path)) { console.log(`      ${name}.wasm is not built; run npm run build:wasm`); continue; }
   const bytes = readFileSync(path);

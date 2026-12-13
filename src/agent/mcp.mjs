@@ -144,7 +144,7 @@ export function checkCamera(camera) {
 function resolveSandboxRoot(rootDir) {
   const abs = path.resolve(rootDir ?? process.cwd());
   try {
-    return fsSync.realpathSync(abs);
+    return fsSync.realpathSync.native(abs); // like fs.realpath() below; the other one keeps short Windows names such as RUNNER~1
   } catch {
     return abs;
   }
@@ -185,7 +185,9 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
   }
 
   const rootReal = resolveSandboxRoot(sandboxRoot);
-  const candidate = path.resolve(rootReal, userPath);
+  // The root may be given by another name than its real one, and a full path in it then starts with that name.
+  const given = path.resolve(sandboxRoot ?? process.cwd());
+  const candidate = path.resolve(rootReal, path.isAbsolute(userPath) && isInsideSandbox(given, userPath) ? path.relative(given, userPath) : userPath);
   if (!isInsideSandbox(rootReal, candidate) || candidate.toLowerCase() === rootReal.toLowerCase()) {
     throw new SandboxError(
       'PATH_OUTSIDE_SANDBOX',
@@ -758,7 +760,7 @@ export async function handleMcpRequest(rawReq, opts = {}) {
     case 'tools/list':
       return jsonRpcOk(id, { tools: MCP_TOOLS });
     case 'tools/call':
-      return callTool(id, params?.name, params?.arguments ?? {}, { root: resolveSandboxRoot(opts.root) });
+      return callTool(id, params?.name, params?.arguments ?? {}, { root: opts.root });
     default:
       return jsonRpcError(id, -32601, `Method not found: "${method}"`);
   }
@@ -799,7 +801,7 @@ export function startMcpServer(opts = {}) {
   const input = opts.input ?? process.stdin;
   const output = opts.output ?? process.stdout;
   const maxBytes = opts.maxPayloadBytes ?? MCP_LIMITS.maxPayloadBytes;
-  const root = resolveSandboxRoot(opts.root);
+  const root = path.resolve(opts.root ?? process.cwd());
 
   let pending = Buffer.alloc(0);
   let skipped = null; // an oversized message being read past: { left, bytes, scanner }; left is Infinity for a line
