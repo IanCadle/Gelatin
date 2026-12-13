@@ -476,7 +476,8 @@ export class WebGpuCinemaRenderer {
   }
 
   resize(width, height) {
-    const w = Math.max(1, Math.floor(width)), h = Math.max(1, Math.floor(height));
+    const most = this.device?.limits?.maxTextureDimension2D ?? 8192, [w, h] = [width, height].map((v) => clamp(Math.floor(v) || 1, 1, most));
+    if (Math.max(width, height) > most) warnOnce(`A picture of ${width} x ${height} pixels is more than this graphics card can draw; ${w} x ${h} is used.`);
     if (w === this.width && h === this.height && this._rt.h) return;
     this.width = w; this.height = h;
     if (this.canvas) { if (this.canvas.width !== w) this.canvas.width = w; if (this.canvas.height !== h) this.canvas.height = h; }

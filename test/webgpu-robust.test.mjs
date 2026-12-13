@@ -154,3 +154,25 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   assert.deepEqual(valid, [false, false, true]);
   r.dispose();
 });
+
+test('a picture larger than the card can draw is made as large as it can', async () => {
+  const r = await open(one());
+  r.resize(9000, 20); assert.deepEqual([r.width, r.height], [8192, 20]); warned(/9000 x 20/);
+  r.resize(0, NaN); assert.deepEqual([r.width, r.height], [1, 1]);
+  frame(r);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+test('an element that is hidden keeps the size of its picture', async () => {
+  const c = canvas(); let shown = true, resized;
+  c.getBoundingClientRect = () => ({ left: 0, top: 0, width: c.clientWidth, height: c.clientHeight });
+  for (const [key, size] of [['clientWidth', 320], ['clientHeight', 180]]) Object.defineProperty(c, key, { get: () => (shown ? size : 0) });
+  globalThis.ResizeObserver = class { constructor(f) { resized = f; } observe() {} disconnect() {} };
+  const s = createScene('studio'); s.add('a', BALL, { color: '#f00' });
+  const v = await mountViewer(c, s, { preferredBackend: 'webgpu', strictBackend: true, continuous: false });
+  const size = [v.renderer.width, v.renderer.height];
+  shown = false; resized?.(); await tick(300);
+  assert.deepEqual([v.renderer.width, v.renderer.height], size);
+  v.dispose(); delete globalThis.ResizeObserver;
+});
