@@ -20,6 +20,8 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
 const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
+/** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
+export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 
 const REBUILD = 'It is no longer built in. Build the effect with defineMaterial().';
 const UNDRAWN = 'Nothing draws it. Remove it.';
@@ -100,8 +102,7 @@ const code = (value, table, where) => {
  */
 export function normalizeMaterial(desc = {}, report = null) {
   const m = desc ?? {}, at = places(m, report);
-  const field = m.fieldGraph != null;
-  warnUnknownKeys(m, field ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS, report ? (code, text, key) => at(key)(code, text) : at('').trim(), REMOVED_MATERIAL_KEYS);
+  warnUnknownKeys(m, materialKeysFor(m), report ? (code, text, key) => at(key)(code, text) : at('').trim(), REMOVED_MATERIAL_KEYS);
 
   const num = (key, dflt, lo = 0, hi = 1) => {
     const v = m[key];

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { blocks, DOCS, PACKAGE, read, ROOT } from './helpers/doc-blocks.mjs';
 import { install, log } from './helpers/fake-gpu.mjs';
 import { openPage, stage } from './helpers/page.mjs';
 import { createArticulatedRigFixture } from './helpers/rig.mjs';
@@ -14,16 +15,6 @@ import { createScene, geom, mountViewer } from '../src/index.mjs';
 import { normalizeEnvironment, normalizeMaterial } from '../src/core/index.mjs';
 import { exportGLB } from '../src/gltf/index.mjs';
 import { createProceduralStudioHDRI, encodeHDR } from '../src/gpu/index.mjs';
-
-const ROOT = new URL('../', import.meta.url);
-const PACKAGE = JSON.parse(fs.readFileSync(new URL('package.json', ROOT), 'utf8'));
-const read = (file) => fs.readFileSync(new URL(file, ROOT), 'utf8').replaceAll('\r\n', '\n');
-const DOCS = ['llms.txt', 'llms-cookbook.txt', 'README.md', 'AGENTS.md'];
-
-const blocks = DOCS.flatMap((file) => [...read(file).matchAll(/^ *```(\w+)\n([\s\S]*?)^ *```/gm)].map((m) => {
-  const above = m.input.slice(0, m.index), title = above.match(/^#+ .*$/gm)?.at(-1) ?? '';
-  return { file, language: m[1], code: m[2], where: `${file}:${above.split('\n').length} ${title}` };
-}));
 
 const moduleUrl = (name) => {
   // Where npm has not put Rapier, GELATIN_RAPIER names an unpacked copy, as in test/sim.test.mjs.

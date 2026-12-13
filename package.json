@@ -104,6 +104,7 @@
     "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\"",
+    "check:types": "npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",

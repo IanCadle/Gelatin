@@ -1074,7 +1074,7 @@ const hullPlanks = ({ uv, curvature, fbm, vec3, mix, smoothstep }) => {
 };
 
 function shoreMaterial(id, surface, { tide, wetness, moss = 0, cavityDarken, normalStrength = 1 }) {
-  const material = defineMaterial((f) => {
+  return defineMaterial((f) => {
     const { pos, normal, time, cavity, fbm, vec3, mix, smoothstep, sin, uniform } = f;
     const base = surface(f);
     const aboveTide = pos.y.sub(uniform('tide', tide));
@@ -1093,8 +1093,6 @@ function shoreMaterial(id, surface, { tide, wetness, moss = 0, cavityDarken, nor
       height: base.height,
     };
   }, { id, cavityDarken, normalStrength, clearcoatRoughness: 0.06 });
-  // The material's own clearcoat is the least the graph can go down to, and dry rock has none.
-  return { ...material, clearcoat: 0 };
 }
 
 // ============================================================================

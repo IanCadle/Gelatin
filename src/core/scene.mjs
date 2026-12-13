@@ -1,5 +1,5 @@
 // The scene container, object transforms, and the one way to look things up by id.
-import { MATERIAL_KEYS, materialLayer, REMOVED_MATERIAL_KEYS, RENDER_LAYERS } from './material.mjs';
+import { materialKeysFor, materialLayer, REMOVED_MATERIAL_KEYS, RENDER_LAYERS } from './material.mjs';
 import { mat4, quatNormalize, quatToEuler } from './math.mjs';
 import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
 import { resolveUniquePickId } from './random.mjs';
@@ -118,7 +118,11 @@ export function editMaterial(scene, ref, patch, where = 'updateMaterial') {
     }
     material = entry.material = {};
   }
-  warnUnknownKeys(patch, MATERIAL_KEYS, `${where}(${JSON.stringify(typeof ref === 'object' ? material.id : ref)})`, REMOVED_MATERIAL_KEYS);
+  warnUnknownKeys(patch, materialKeysFor(patch), `${where}(${JSON.stringify(typeof ref === 'object' ? material.id : ref)})`, REMOVED_MATERIAL_KEYS);
+  if (material.fieldGraph && !patch?.fieldGraph) {
+    const set = ['color', 'roughness', 'metallic', 'height', 'emissive', 'clearcoat'].filter((key) => patch?.[key] !== undefined);
+    if (set.length) warnOnce(`${where}: "${material.id}" comes from defineMaterial(), which works out ${set.join(', ')}, so setting it here changes nothing. Use uniform() in the material and setUniform(), or pass a new defineMaterial().`);
+  }
 
   let wearers = entries.filter((e) => wornBy(scene, e) === material);
   if (entry && wearers.length > 1) {

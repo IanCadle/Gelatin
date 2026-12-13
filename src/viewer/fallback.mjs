@@ -224,7 +224,7 @@ export class FallbackRenderer {
   _edit(ref, patch, where) {
     const hit = editMaterial(this.scene, ref, patch, where);
     if (!hit) return false;
-    warnDropped(this.backend, patch);
+    warnMaterial(this.backend, patch);
     this._changed('material', hit, patch);
     return true;
   }

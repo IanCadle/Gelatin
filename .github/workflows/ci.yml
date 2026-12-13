@@ -34,8 +34,8 @@ jobs:
       - name: Run full test suite (pure JS / without Rust)
         run: npm test
 
-      - name: Validate TypeScript .d.ts declarations (strict tsc --noEmit)
-        run: npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json
+      - name: Type check the .d.ts declarations and every recipe in the docs (strict tsc --noEmit)
+        run: npm run check:types
 
       - name: Build bundles & enforce Brotli size gates
         run: npm run build
@@ -68,8 +68,8 @@ jobs:
       - name: Build WASM SIMD128 kernels, run tests, and enforce Brotli size gates
         run: npm run check
 
-      - name: Validate TypeScript .d.ts declarations (strict tsc --noEmit)
-        run: npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json
+      - name: Type check the .d.ts declarations and every recipe in the docs (strict tsc --noEmit)
+        run: npm run check:types
 
   browser-gpu-swiftshader:
     name: Headless Chrome GPU / SwiftShader Verification (ubuntu-latest, Node 22)
