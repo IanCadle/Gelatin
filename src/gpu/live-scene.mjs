@@ -88,7 +88,7 @@ export class LiveScene {
   openGeometry(e) {
     const m = e.source, b = computeBounds(m.positions);
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
-    e.targets = m.morphTargets ?? m.targets ?? [];
+    e.targets = m.morphTargets ?? [];
     e.deforms = Boolean(m.joints || e.targets.length);
     // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
     const n = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;

@@ -6,6 +6,7 @@ export * from './color.mjs';
 export * from './material.mjs';
 export * from './textures.mjs';
 export * from './environment.mjs';
+export * from './light.mjs';
 export * from './scene.mjs';
 export * from './track.mjs';
 export * from './png.mjs';

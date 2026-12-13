@@ -1271,6 +1271,9 @@ export async function createBeaconCoveShowcase(opts = {}) {
   gradeFoundationPads(eroded.height);
 
   const sampleH = (x, z) => sampleHeightBilinear(eroded.height, x, z);
+  // A scatter mask covers the same square as the scatter, which here leaves out the edge of the island
+  const heightsOver = (size) => Float32Array.from({ length: TERRAIN_SIDE ** 2 }, (_, i) =>
+    sampleH(((i % TERRAIN_SIDE) / (TERRAIN_SIDE - 1) - 0.5) * size, (Math.floor(i / TERRAIN_SIDE) / (TERRAIN_SIDE - 1) - 0.5) * size));
 
   // 2. Build static landscape, lighthouse, cottage, lantern, skiff, trees, boulders & 25,000 grass blades ONCE!
   const terrainGeo = geom.terrainMesh(eroded.height, eroded.moisture, eroded.curvature, {
@@ -1322,8 +1325,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minDist: 3.1,
     worldSize: WORLD_SIZE * 0.86,
     seed: 707,
-    mask: eroded.height,
-    maskSide: TERRAIN_SIDE,
+    mask: heightsOver(WORLD_SIZE * 0.86),
     minHeight: 2.0,
     maxHeight: 11.4,
     maxSlope: 0.92,
@@ -1380,8 +1382,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minDist: 3.1,
     worldSize: WORLD_SIZE * 0.84,
     seed: 909,
-    mask: eroded.height,
-    maskSide: TERRAIN_SIDE,
+    mask: heightsOver(WORLD_SIZE * 0.84),
     minHeight: -1.15,
     maxHeight: 9.5,
     maxSlope: 1.35,
@@ -1414,8 +1415,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     minDist: 0.26,
     worldSize: WORLD_SIZE * 0.88,
     seed: 1337,
-    mask: eroded.height,
-    maskSide: TERRAIN_SIDE,
+    mask: heightsOver(WORLD_SIZE * 0.88),
     minHeight: 1.75,
     maxHeight: 11.4,
     maxSlope: 0.62,

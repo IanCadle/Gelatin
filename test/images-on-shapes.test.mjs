@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createScene } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
+import { PBR_MESH_WGSL } from '../src/gpu/shaders.mjs';
 import * as software from '../src/viewer/software.mjs';
 
 // The way each side is seen: facing, right, up
@@ -73,6 +74,16 @@ test('pictures are upright and not mirrored on every shape', () => {
   upright('sdfMesh', geom.sdfMesh(sphereSdf, { resolution: 20 }), Object.keys(SIDES));
   const { positions, normals, indices } = geom.bevelBox(1, 1.5, 2, 0);
   upright('raw without UVs', geom.raw({ positions, normals, indices }), Object.keys(SIDES));
+});
+
+test('a triplanar material lays its pictures the same way', () => {
+  // The shader only runs on a graphics card, so its table of directions is read instead
+  const [right, down] = ['rt', 'dn'].map((name) => PBR_MESH_WGSL.match(new RegExp(`var ${name}=array<vec3f,3>\\((.*?)\\);`))[1].match(/vec3f\(.*?\)/g).map((v) => v.slice(6, -1).split(',')));
+  for (const [side, [facing, r, up]] of Object.entries(SIDES)) {
+    const axis = facing.findIndex((v) => v !== 0);
+    const value = (t) => (t.includes('sg') ? (t[0] === '-' ? -1 : 1) * facing[axis] : Number(t));
+    assert.deepEqual([right[axis].map(value), down[axis].map((t) => 0 - value(t))], [r, up], side);
+  }
 });
 
 test('each quarter of a labelled picture is where it belongs', () => {

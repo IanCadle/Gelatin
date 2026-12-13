@@ -3,7 +3,7 @@
 
 import { buildMeshData, computeNormals } from './derivatives.mjs';
 import { clamp, polygonArea, warnOnce } from '../core/index.mjs';
-import { validateOpts } from './util.mjs';
+import { checkAmount, MAX_OUTLINE, validateOpts } from './util.mjs';
 
 function pt2(p) {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) {
@@ -89,6 +89,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
   if (!Array.isArray(profile2D) || profile2D.length < 2) {
     throw new RangeError('lathe requires an array of at least 2 profile points');
   }
+  checkAmount('lathe', { segs, 'profile points': profile2D.length }, s * profile2D.length * 2);
   let pts = profile2D.map(pt2);
   for (let i = 0; i < pts.length; i++) {
     if (pts[i][0] < -1e-9) {
@@ -766,6 +767,9 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   const box = boundsOf(outer);
   const minSpan = Math.min(box.maxX - box.minX, box.maxY - box.minY);
   let bSize = bevelSize > 1e-8 ? Math.min(bevelSize, depth * 0.42, minSpan * 0.44) : 0;
+  const points = cleanHoles.reduce((sum, h) => sum + h.length, outer.length);
+  checkAmount('extrude2D', { 'outline points': points }, points, MAX_OUTLINE, 'edges');
+  checkAmount('extrude2D', { bevelSegs, 'outline points': points }, points * 4 * (bSize > 0 ? Math.round(bevelSegs) + 1 : 1));
 
   // Holes must lie inside the outline and apart from each other. A bevel takes 42% of the
   // thinnest wall at most, so walls thicker than this limit need no exact measurement.
@@ -1279,12 +1283,13 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
     throw new RangeError('tubeSpline requires at least 2 distinct path points');
   }
 
+  const rSegs = Math.max(3, Math.round(radialSegs));
+  checkAmount('tubeSpline', { radialSegs, subdivisions, 'path points': pts.length }, (rSegs + 1) * pts.length * Math.max(1, subdivisions));
   if (subdivisions > 1 && pts.length >= 3) {
     pts = sampleCatmullRom3D(pts, closed, Math.round(subdivisions));
   }
 
   const n = pts.length;
-  const rSegs = Math.max(3, Math.round(radialSegs));
   const segCount = closed ? n : n - 1;
 
   // Arc lengths & per-segment unit directions

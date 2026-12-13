@@ -278,7 +278,7 @@ export class OrbitCameraController {
   }
 
   _fit(b, opts) {
-    const radius = Math.max(b.radius || 0, 0.05);
+    const radius = b.radius > 0 ? Math.max(b.radius, 1e-4) : 0.05;
     const aspect = opts.aspect ?? this.aspect;
     const halfV = this.fovY * 0.5;
     const halfH = Math.atan(Math.tan(halfV) * aspect);

@@ -326,6 +326,8 @@ export interface GltfLoadOptions {
 
 export interface GltfExportOptions {
   generator?: string;
+  /** Written into the file as `asset.copyright`. */
+  copyright?: string;
   sceneName?: string;
   /** Also export objects with `visible: false`. */
   includeHidden?: boolean;

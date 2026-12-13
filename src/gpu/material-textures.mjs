@@ -205,12 +205,12 @@ export class MaterialTextures {
   async decode(src) {
     if (src.isKtx2) throw new Error('KTX2 pictures need the ktx2Transcoder option of loadGLB()');
     if (src.bitmap?.decode) { await src.bitmap.decode(); return src.bitmap; }
-    let bytes;
-    if (src.url) {
+    let bytes = src.bytes && new Blob([src.bytes], { type: src.mimeType || 'image/png' });
+    if (!bytes) {
       const resp = await fetch(src.url);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       bytes = await resp.blob();
-    } else bytes = new Blob([src.bytes], { type: src.mimeType || 'image/png' });
+    }
     // Premultiplied, a see-through texel loses its colour and darkens the edge next to it. A colour profile would bend normals and roughness.
     return createImageBitmap(bytes, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
   }
