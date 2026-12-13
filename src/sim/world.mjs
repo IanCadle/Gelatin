@@ -5,7 +5,7 @@ import { ALL_LAYERS, TRIGGER_KEYS, readBody, readHalfExtents } from './bodies.mj
 import { hitResult, noHit } from './casts.mjs';
 import { checkBits, checkKeys, checkNumber, checkPositive, checkRay, checkVector, idOf, idSet, readPose, readRotation } from './checks.mjs';
 import { FixedTimestepLoop } from './loop.mjs';
-import { NO_TURN, WORLD_AXES, max, write } from './math.mjs';
+import { NO_TURN, WORLD_AXES, max, quatToAxes, write } from './math.mjs';
 import { checkSnapshot, stamp } from './snapshot.mjs';
 
 const NO_EVENTS = Object.freeze([]);
