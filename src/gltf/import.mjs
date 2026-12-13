@@ -1008,8 +1008,8 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
           // Without a range the light reaches as far as it can; the renderer decides how far that is.
           ...(def.range != null ? { range: def.range } : {}),
           pos: [wm[12], wm[13], wm[14]],
-          direction: [dir[0] / dirLen, dir[1] / dirLen, dir[2] / dirLen],
-          ...(def.type === 'spot' ? { spot: { innerConeAngle: 0, outerConeAngle: Math.PI / 4, ...def.spot } } : {}),
+          dir: [dir[0] / dirLen, dir[1] / dirLen, dir[2] / dirLen],
+          ...(def.type === 'spot' ? { innerCone: def.spot?.innerConeAngle ?? 0, outerCone: def.spot?.outerConeAngle ?? Math.PI / 4 } : {}),
           nodeIndex: nodeIdx,
         });
       }

@@ -6,8 +6,8 @@ import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
   TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
-import { resolveExternalTexSource } from './pbr-baker.mjs';
 import { Index, moveRecord, placeRecord, SceneRecords } from './scene-records.mjs';
+import { resolveExternalTexSource } from './texture-source.mjs';
 
 /** Warn, and answer false: what a refused edit returns. */
 export const refuse = (text) => { warnOnce(text.replace('[Gelatin4] ', '')); return false; };

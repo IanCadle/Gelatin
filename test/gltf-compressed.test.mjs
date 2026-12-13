@@ -8,7 +8,7 @@ import { COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION,
 import { KTX2_SUPERCOMPRESSION, isKTX2, parseKTX2, parseKTX2Sync } from '../src/gltf/ktx2.mjs';
 import { applyMeshoptFilter, decodeMeshoptIndexBuffer, decodeMeshoptIndexSequence, decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
 import { encodeKTX2RGBA8, encodeMeshoptIndexBuffer, encodeMeshoptIndexSequence, encodeMeshoptVertexBuffer } from './helpers/compress.mjs';
-import { resolveExternalTexSource } from '../src/gpu/pbr-baker.mjs';
+import { resolveExternalTexSource } from '../src/gpu/texture-source.mjs';
 
 // Numbers of the KTX2 format
 const VK_FORMAT = { R8_UNORM: 9, R8G8_UNORM: 16, R8G8B8_UNORM: 23, R16G16B16A16_SFLOAT: 97, BC7_UNORM_BLOCK: 145 };

@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { handleMcpRequest, lintScene } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
+import { handleMcpRequest } from '../src/agent/mcp.mjs';
 import { entryTransform } from '../src/core/index.mjs';
 import { solveConstraints } from '../src/constraints/index.mjs';
 import { evaluateIR, materializeIRToScene, planPatch } from '../src/ir/index.mjs';

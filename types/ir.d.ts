@@ -18,8 +18,6 @@ import type {
   SolveConstraintsResult,
 } from './constraints.js';
 
-export declare const IR_SCHEMA: 'gelatin.ir.v1';
-
 export interface IRBaseEntry {
   id: string;
   name?: string;
@@ -67,21 +65,6 @@ export interface IRTombstone {
 export interface IRLayout {
   constraints: Constraint[];
 }
-
-/** Every patch operation, by name. */
-export declare const IR_PATCH_OPS: ReadonlyArray<IRPatchOpKind>;
-
-export type IRPatchOpKind =
-  | 'set_param'
-  | 'set_material'
-  | 'add_base'
-  | 'delete_base'
-  | 'restore_tombstone'
-  | 'add_constraint'
-  | 'update_constraint'
-  | 'remove_constraint'
-  | 'set_pin'
-  | 'remove_pin';
 
 type EntryFields = Partial<Omit<IRBaseEntry, 'id' | 'name' | 'generator' | 'sourceTag'>>;
 
@@ -272,9 +255,6 @@ export interface UndoPatchResult {
   exactMatch: boolean;
   error?: string;
 }
-
-/** Does this value claim to be an IR document, rather than a scene with `objects`? */
-export declare function isIRDocument(doc: unknown): boolean;
 /** Create a canonical document. Throws a TypeError that lists every problem (also in `issues`) when it cannot be read. */
 export declare function createIR(layers?: CreateIROptions): IRDocument;
 /** Content hash (`g4h:...`) of a document, whatever the order or spelling of its keys. */

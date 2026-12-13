@@ -1,5 +1,6 @@
 // Type checks every JavaScript block in the docs as strict TypeScript against types/, the way an editor would show it to a reader.
 // TypeScript is not a dependency of this package, so it comes from npx, as in the check of the declarations themselves.
+// Version 6 is the first whose DOM types have WebGPU, which a recipe uses; the declarations are also checked with 5, where they are `any`.
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ try {
   // What a recipe may use without making it, as test/docs.test.mjs gives it when it runs the recipe.
   fs.writeFileSync(`${dir}/given.d.ts`, `declare const viewer: import('@gelatin/engine').ViewerHandle;
 declare const scene: import('@gelatin/engine').GelatinScene;
+declare const GPUBufferUsage: Record<string, number>, GPUShaderStage: Record<string, number>; // TypeScript's DOM types have no WebGPU constants
 declare module 'node:fs/promises' { export const readFile: any, writeFile: any; }
 `);
   const paths = Object.fromEntries(Object.entries(PACKAGE.exports).filter(([, e]) => e.types).map(([name, e]) => [`@gelatin/engine${name.slice(1)}`, [`../${e.types}`]]));
@@ -20,7 +22,7 @@ declare module 'node:fs/promises' { export const readFile: any, writeFile: any; 
   const lib = [...compilerOptions.lib, 'ESNext.Disposable'];
   fs.writeFileSync(`${dir}/tsconfig.json`, JSON.stringify({ compilerOptions: { ...compilerOptions, lib, types: [], paths }, include: ['*.ts'] }));
   try {
-    execSync('npx --yes --package=typescript@5 tsc --project tsconfig.json --pretty false', { cwd: dir, encoding: 'utf8' });
+    execSync('npx --yes --package=typescript@7 tsc --project tsconfig.json --pretty false', { cwd: dir, encoding: 'utf8' });
     console.log(`${recipes.length} recipes type check.`);
   } catch (error) {
     console.error((error.stdout || String(error)).replace(/^recipe-(\d+)\.ts\((\d+),\d+\)/gm, (_, i, line) => `${recipes[i].where} (line ${line} of the block)`));

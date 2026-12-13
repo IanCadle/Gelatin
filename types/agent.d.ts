@@ -8,17 +8,6 @@ import type { IRDocument, IRBuildContext } from './ir.js';
 import type { RenderSceneInput } from './gpu.js';
 import type { CoverageReport } from './viewer.js';
 
-export declare const MCP_LIMITS: Readonly<{
-  maxPayloadBytes: number;
-  maxJsonDepth: number;
-  maxParts: number;
-  maxRenderDim: number;
-  /** Problems listed in one answer. The rest are counted in `truncated`. */
-  maxListed: number;
-  /** Estimated work of one request, in microseconds. Requests above it are refused before they start. */
-  maxWork: number;
-}>;
-
 export type LintSeverity = 'error' | 'warn' | 'hint';
 export type LintStatus = 'ok' | 'warn' | 'error';
 
@@ -72,32 +61,6 @@ export interface LintResult {
   coverage: CoverageReport | null;
 }
 
-export interface McpToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: Record<string, unknown>;
-}
-
-export declare const MCP_TOOLS: ReadonlyArray<McpToolDefinition>;
-
-export interface McpRequest {
-  jsonrpc?: '2.0';
-  id?: string | number | null;
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-export interface McpResponse {
-  jsonrpc: '2.0';
-  id: string | number | null;
-  result?: Record<string, unknown>;
-  error?: {
-    code: number;
-    message: string;
-    data?: unknown;
-  };
-}
-
 export interface McpRequestOptions {
   /** The only folder images may be written to. Default: the current folder. */
   root?: string;
@@ -120,9 +83,6 @@ export interface McpServer {
 
 /** Run automatic physical, spatial, optical, framing, and static-field lint checks on a scene or IR document. */
 export declare function lintScene(scene: RenderSceneInput | IRDocument, opts?: LintOptions): LintResult;
-
-/** Answer one JSON-RPC 2.0 request, given as an object or as JSON text. Returns `null` for notifications. */
-export declare function handleMcpRequest(rawReq: McpRequest | string, opts?: McpRequestOptions): Promise<McpResponse | null>;
 
 /** Serve MCP requests from stdin, one at a time. Messages are lines of JSON, or have a Content-Length header. */
 export declare function startMcpServer(opts?: McpServerOptions): McpServer;

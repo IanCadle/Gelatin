@@ -8,7 +8,8 @@ import { drawnObjects } from './helpers/drawn.mjs';
 import { install, canvas, log } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { openPage, stage } from './helpers/page.mjs';
-import { createScene, entryTransform, geom, mat4, mountViewer, moveEntry, normalizeEnvironment, packSceneV2, renderSoftware } from '../src/index.mjs';
+import { entryTransform, moveEntry, normalizeEnvironment } from '../src/core/index.mjs';
+import { createScene, geom, mat4, mountViewer, renderSoftware } from '../src/index.mjs';
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import { lintScene } from '../src/agent/index.mjs';
 import { createSpatialWorld } from '../src/sim/index.mjs';
@@ -76,14 +77,12 @@ for (const backend of Object.keys(CANVAS)) {
   });
 }
 
-test('an edit of object.transform is what exportGLB(), packSceneV2(), the checker and a still picture use', async () => {
+test('an edit of object.transform is what exportGLB(), the checker and a still picture use', async () => {
   for (const [start, place] of Object.entries(STARTS)) for (const [edit, [write, want]] of Object.entries(EDITS)) {
     const s = createScene('studio'), what = `${start}, ${edit}`, matrix = mat4.fromTRS(want.pos, want.rot, want.scale);
     const a = s.add('a', BOX, {}, place);
     write(a);
     near(entryTransform((await loadGLB(exportGLB(s))).scene.objects[0]).matrix, matrix, `${what}, exported`);
-    const packed = new Float32Array(packSceneV2(s.objects).instanceBuffer);
-    near([packed[3], packed[7], packed[11]], want.pos, `${what}, packed`);
     const pick = renderSoftware(s, { eye: [want.pos[0], want.pos[1], 9], target: want.pos }, { width: 20, height: 20 }).pickIds[10 * 20 + 10];
     assert.equal(pick, a.pickId, `${what}, drawn`);
   }

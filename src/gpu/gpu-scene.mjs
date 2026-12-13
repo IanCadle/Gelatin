@@ -2,7 +2,7 @@
 // lists worked out from them. What is in the scene, and the rule for every edit, is LiveScene. An edit only changes records;
 // `sync()` uploads the changes before the next draw.
 import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, TEXTURE_SLOTS } from '../core/index.mjs';
-import { extractFieldUniforms, packUniforms } from './pbr-baker.mjs';
+import { extractFieldUniforms, packUniforms } from './field-uniforms.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
 import { packMaterialGpu, packMaterialExt } from './material-pack.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders.mjs';

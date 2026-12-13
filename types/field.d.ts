@@ -34,34 +34,8 @@ export interface UniformOptions {
   static?: boolean;
 }
 
-export declare const TYPES: Readonly<{
-  f32: 'f32';
-  vec2: 'vec2';
-  vec3: 'vec3';
-  vec4: 'vec4';
-  bool: 'bool';
-}>;
-
-export declare const TYPE_WIDTH: Readonly<{
-  f32: 1;
-  vec2: 2;
-  vec3: 3;
-  vec4: 4;
-  bool: 1;
-}>;
-
-export declare const DYNAMIC_INPUTS: Set<FieldInputName>;
-export declare const INPUT_TYPES: Readonly<Record<FieldInputName, FieldType>>;
-export declare const MATERIAL_CHANNELS: Readonly<Record<'color' | 'roughness' | 'metallic' | 'height' | 'emissive' | 'clearcoat', { type: FieldType; defaultExpr(): Expr }>>;
-
-/** Convert a single IEC 61966-2-1 sRGB component `[0..1]` to linear light. */
-export declare function srgbToLinear(c: number): number;
-/** Convert a single linear light component `[0..1]` to sRGB `[0..1]`. */
-export declare function linearToSrgb(c: number): number;
-export declare function fmtFloat(n: number): string;
-
 /** Typed mathematical field AST node with fluent chainable operations and swizzles. */
-export declare class Expr {
+export interface Expr {
   readonly id: number;
   readonly op: string;
   readonly type: FieldType;
@@ -72,8 +46,6 @@ export declare class Expr {
   readonly isDynamic: boolean;
   readonly sourceTag: SourceTag | null;
   readonly estimatedCost: number;
-
-  constructor(op: string, type: FieldType, args?: readonly Expr[], value?: unknown, meta?: { sourceTag?: SourceTag | null });
 
   tag(label: string | SourceTag, file?: string | null, line?: number | null): Expr;
   swizzle(mask: string): Expr;
@@ -163,103 +135,7 @@ export declare class Expr {
   repeat(c: ExprInput): Expr;
 }
 
-export declare function asExpr(v: ExprInput): Expr;
-export declare function splatTo(expr: ExprInput, targetType: FieldType): Expr;
-export declare function float(v: number | Expr): Expr;
-export declare function vec2(...args: ExprInput[]): Expr;
-export declare function vec3(...args: ExprInput[]): Expr;
-export declare function vec4(...args: ExprInput[]): Expr;
-/**
- * A colour as linear vec3. Strings are sRGB ('#rrggbb', CSS names, 'rgb()', 'hsl()'); arrays and numbers follow `parseColorLinear`
- * in core. Three arguments are linear channels. Throws when the value is not a colour.
- */
-export declare function color(value: string | number | Expr | readonly ExprInput[]): Expr;
-export declare function color(r: ExprInput, g: ExprInput, b: ExprInput): Expr;
-export declare function input(name: string, type?: FieldType): Expr;
-/** A value to change later with `viewer.setUniform()`. A number or array alone gives the default and the type: `uniform('tide', 0.5)`. */
-export declare function uniform(name: string, defaultValue: number | readonly number[]): Expr;
-export declare function uniform(name: string, type?: FieldType, defaultValue?: number | readonly number[] | null, opts?: UniformOptions): Expr;
-
-export declare const pos: Expr;
-export declare const position: Expr;
-export declare const normal: Expr;
-export declare const uv: Expr;
-export declare const time: Expr;
-export declare const curvature: Expr;
-export declare const cavity: Expr;
-export declare const thickness: Expr;
-export declare const viewDir: Expr;
-export declare const cameraPos: Expr;
-
-export declare function tag(expr: ExprInput, label: string | SourceTag, file?: string | null, line?: number | null): Expr;
-export declare function add(a: ExprInput, b: ExprInput): Expr;
-export declare function sub(a: ExprInput, b: ExprInput): Expr;
-export declare function mul(a: ExprInput, b: ExprInput): Expr;
-export declare function div(a: ExprInput, b: ExprInput): Expr;
-export declare function neg(a: ExprInput): Expr;
-export declare function mod(a: ExprInput, b: ExprInput): Expr;
-export declare function pow(a: ExprInput, b: ExprInput): Expr;
-export declare function sqrt(a: ExprInput): Expr;
-export declare function abs(a: ExprInput): Expr;
-export declare function min(a: ExprInput, b: ExprInput): Expr;
-export declare function max(a: ExprInput, b: ExprInput): Expr;
-export declare function clamp(x: ExprInput, lo: ExprInput, hi: ExprInput): Expr;
-export declare function saturate(x: ExprInput): Expr;
-export declare function mix(a: ExprInput, b: ExprInput, t: ExprInput): Expr;
-export declare function smoothstep(edge0: ExprInput, edge1: ExprInput, x: ExprInput): Expr;
-export declare function step(edge: ExprInput, x: ExprInput): Expr;
-export declare function fract(x: ExprInput): Expr;
-export declare function floor(x: ExprInput): Expr;
-export declare function ceil(x: ExprInput): Expr;
-export declare function round(x: ExprInput): Expr;
-export declare function sign(x: ExprInput): Expr;
-export declare function sin(x: ExprInput): Expr;
-export declare function cos(x: ExprInput): Expr;
-export declare function tan(x: ExprInput): Expr;
-export declare function asin(x: ExprInput): Expr;
-export declare function acos(x: ExprInput): Expr;
-export declare function atan(x: ExprInput): Expr;
-export declare function atan2(y: ExprInput, x: ExprInput): Expr;
-export declare function exp(x: ExprInput): Expr;
-export declare function log(x: ExprInput): Expr;
-export declare function dot(a: ExprInput, b: ExprInput): Expr;
-export declare function cross(a: ExprInput, b: ExprInput): Expr;
-export declare function normalize(a: ExprInput): Expr;
-export declare function length(a: ExprInput): Expr;
-export declare function distance(a: ExprInput, b: ExprInput): Expr;
-export declare function reflect(i: ExprInput, n: ExprInput): Expr;
-export declare function lt(a: ExprInput, b: ExprInput): Expr;
-export declare function le(a: ExprInput, b: ExprInput): Expr;
-export declare function gt(a: ExprInput, b: ExprInput): Expr;
-export declare function ge(a: ExprInput, b: ExprInput): Expr;
-export declare function eq(a: ExprInput, b: ExprInput): Expr;
-export declare function ne(a: ExprInput, b: ExprInput): Expr;
-export declare function select(cond: ExprInput, a: ExprInput, b: ExprInput): Expr;
-
-/** Smooth 3D value noise returning `[0, 1]`. */
-export declare function noise3D(p: ExprInput): Expr;
-/** Alias of `noise3D`, returning `[0, 1]`. */
-export declare const noise: typeof noise3D;
-/** Multi-octave 3D fractional Brownian motion returning `[0, 1]`. */
-export declare function fbm(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-/** Multi-octave 3D ridged multifractal noise returning `[0, 1]`. */
-export declare function ridged(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-/** 3D cellular Voronoi distance returning `[0, 1]`. */
-export declare function voronoi(p: ExprInput): Expr;
-/** 3D procedural checker pattern returning `0` or `1`. */
-export declare function checker(p: ExprInput): Expr;
-
-export declare function sdfSphere(p: ExprInput, r?: ExprInput): Expr;
-export declare function sdfBox(p: ExprInput, b?: ExprInput): Expr;
-export declare function sdfCylinder(p: ExprInput, r?: ExprInput, h?: ExprInput): Expr;
-export declare function sdfTorus(p: ExprInput, t?: ExprInput, minorR?: ExprInput): Expr;
-export declare function sdfCapsule(p: ExprInput, a?: ExprInput, b?: ExprInput, r?: ExprInput): Expr;
-export declare function smoothUnion(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
-export declare function smoothSubtract(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
-export declare function smoothIntersect(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
-export declare function repeat(p: ExprInput, c: ExprInput): Expr;
-
-/** Context object passed to `defineMaterial((ctx) => ...)` and `compileField((ctx) => ...)` callbacks. */
+/** What the callbacks of `defineMaterial()` and `compileSdfCpu()` get: the inputs of the surface, and every maths function. */
 export interface FieldBuilderContext {
   readonly pos: Expr;
   readonly position: Expr;
@@ -271,74 +147,89 @@ export interface FieldBuilderContext {
   readonly thickness: Expr;
   readonly viewDir: Expr;
   readonly cameraPos: Expr;
-  readonly input: typeof input;
-  readonly uniform: typeof uniform;
-  readonly float: typeof float;
-  readonly vec2: typeof vec2;
-  readonly vec3: typeof vec3;
-  readonly vec4: typeof vec4;
-  readonly color: typeof color;
-  readonly srgbToLinear: typeof srgbToLinear;
-  readonly linearToSrgb: typeof linearToSrgb;
-  readonly tag: typeof tag;
-  readonly add: typeof add;
-  readonly sub: typeof sub;
-  readonly mul: typeof mul;
-  readonly div: typeof div;
-  readonly neg: typeof neg;
-  readonly mod: typeof mod;
-  readonly pow: typeof pow;
-  readonly sqrt: typeof sqrt;
-  readonly abs: typeof abs;
-  readonly min: typeof min;
-  readonly max: typeof max;
-  readonly clamp: typeof clamp;
-  readonly saturate: typeof saturate;
-  readonly mix: typeof mix;
-  readonly smoothstep: typeof smoothstep;
-  readonly step: typeof step;
-  readonly fract: typeof fract;
-  readonly floor: typeof floor;
-  readonly ceil: typeof ceil;
-  readonly round: typeof round;
-  readonly sign: typeof sign;
-  readonly sin: typeof sin;
-  readonly cos: typeof cos;
-  readonly tan: typeof tan;
-  readonly asin: typeof asin;
-  readonly acos: typeof acos;
-  readonly atan: typeof atan;
-  readonly atan2: typeof atan2;
-  readonly exp: typeof exp;
-  readonly log: typeof log;
-  readonly dot: typeof dot;
-  readonly cross: typeof cross;
-  readonly normalize: typeof normalize;
-  readonly length: typeof length;
-  readonly distance: typeof distance;
-  readonly reflect: typeof reflect;
-  readonly select: typeof select;
-  readonly lt: typeof lt;
-  readonly le: typeof le;
-  readonly gt: typeof gt;
-  readonly ge: typeof ge;
-  readonly eq: typeof eq;
-  readonly ne: typeof ne;
-  readonly noise: typeof noise3D;
-  readonly noise3D: typeof noise3D;
-  readonly fbm: typeof fbm;
-  readonly ridged: typeof ridged;
-  readonly voronoi: typeof voronoi;
-  readonly checker: typeof checker;
-  readonly sdfSphere: typeof sdfSphere;
-  readonly sdfBox: typeof sdfBox;
-  readonly sdfCylinder: typeof sdfCylinder;
-  readonly sdfTorus: typeof sdfTorus;
-  readonly sdfCapsule: typeof sdfCapsule;
-  readonly smoothUnion: typeof smoothUnion;
-  readonly smoothSubtract: typeof smoothSubtract;
-  readonly smoothIntersect: typeof smoothIntersect;
-  readonly repeat: typeof repeat;
+  input(name: string, type?: FieldType): Expr;
+  /** A value to change later with `viewer.setUniform()`. A number or array alone gives the default and the type: `uniform('tide', 0.5)`. */
+  uniform(name: string, defaultValue: number | readonly number[]): Expr;
+  uniform(name: string, type?: FieldType, defaultValue?: number | readonly number[] | null, opts?: UniformOptions): Expr;
+  float(v: number | Expr): Expr;
+  vec2(...args: ExprInput[]): Expr;
+  vec3(...args: ExprInput[]): Expr;
+  vec4(...args: ExprInput[]): Expr;
+  /**
+   * A colour as linear vec3. Strings are sRGB ('#rrggbb', CSS names, 'rgb()', 'hsl()'); arrays and numbers follow `parseColorLinear`
+   * in core. Three arguments are linear channels. Throws when the value is not a colour.
+   */
+  color(value: string | number | Expr | readonly ExprInput[]): Expr;
+  color(r: ExprInput, g: ExprInput, b: ExprInput): Expr;
+  /** Convert a single IEC 61966-2-1 sRGB component `[0..1]` to linear light. */
+  srgbToLinear(c: number): number;
+  /** Convert a single linear light component `[0..1]` to sRGB `[0..1]`. */
+  linearToSrgb(c: number): number;
+  tag(expr: ExprInput, label: string | SourceTag, file?: string | null, line?: number | null): Expr;
+  add(a: ExprInput, b: ExprInput): Expr;
+  sub(a: ExprInput, b: ExprInput): Expr;
+  mul(a: ExprInput, b: ExprInput): Expr;
+  div(a: ExprInput, b: ExprInput): Expr;
+  neg(a: ExprInput): Expr;
+  mod(a: ExprInput, b: ExprInput): Expr;
+  pow(a: ExprInput, b: ExprInput): Expr;
+  sqrt(a: ExprInput): Expr;
+  abs(a: ExprInput): Expr;
+  min(a: ExprInput, b: ExprInput): Expr;
+  max(a: ExprInput, b: ExprInput): Expr;
+  clamp(x: ExprInput, lo: ExprInput, hi: ExprInput): Expr;
+  saturate(x: ExprInput): Expr;
+  mix(a: ExprInput, b: ExprInput, t: ExprInput): Expr;
+  smoothstep(edge0: ExprInput, edge1: ExprInput, x: ExprInput): Expr;
+  step(edge: ExprInput, x: ExprInput): Expr;
+  fract(x: ExprInput): Expr;
+  floor(x: ExprInput): Expr;
+  ceil(x: ExprInput): Expr;
+  round(x: ExprInput): Expr;
+  sign(x: ExprInput): Expr;
+  sin(x: ExprInput): Expr;
+  cos(x: ExprInput): Expr;
+  tan(x: ExprInput): Expr;
+  asin(x: ExprInput): Expr;
+  acos(x: ExprInput): Expr;
+  atan(x: ExprInput): Expr;
+  atan2(y: ExprInput, x: ExprInput): Expr;
+  exp(x: ExprInput): Expr;
+  log(x: ExprInput): Expr;
+  dot(a: ExprInput, b: ExprInput): Expr;
+  cross(a: ExprInput, b: ExprInput): Expr;
+  normalize(a: ExprInput): Expr;
+  length(a: ExprInput): Expr;
+  distance(a: ExprInput, b: ExprInput): Expr;
+  reflect(i: ExprInput, n: ExprInput): Expr;
+  select(cond: ExprInput, a: ExprInput, b: ExprInput): Expr;
+  lt(a: ExprInput, b: ExprInput): Expr;
+  le(a: ExprInput, b: ExprInput): Expr;
+  gt(a: ExprInput, b: ExprInput): Expr;
+  ge(a: ExprInput, b: ExprInput): Expr;
+  eq(a: ExprInput, b: ExprInput): Expr;
+  ne(a: ExprInput, b: ExprInput): Expr;
+  /** The same as `noise3D`. */
+  noise(p: ExprInput): Expr;
+  /** Smooth 3D value noise returning `[0, 1]`. */
+  noise3D(p: ExprInput): Expr;
+  /** Multi-octave 3D fractional Brownian motion returning `[0, 1]`. */
+  fbm(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
+  /** Multi-octave 3D ridged multifractal noise returning `[0, 1]`. */
+  ridged(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
+  /** 3D cellular Voronoi distance returning `[0, 1]`. */
+  voronoi(p: ExprInput): Expr;
+  /** 3D procedural checker pattern returning `0` or `1`. */
+  checker(p: ExprInput): Expr;
+  sdfSphere(p: ExprInput, r?: ExprInput): Expr;
+  sdfBox(p: ExprInput, b?: ExprInput): Expr;
+  sdfCylinder(p: ExprInput, r?: ExprInput, h?: ExprInput): Expr;
+  sdfTorus(p: ExprInput, t?: ExprInput, minorR?: ExprInput): Expr;
+  sdfCapsule(p: ExprInput, a?: ExprInput, b?: ExprInput, r?: ExprInput): Expr;
+  smoothUnion(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
+  smoothSubtract(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
+  smoothIntersect(a: ExprInput, b: ExprInput, k?: ExprInput): Expr;
+  repeat(p: ExprInput, c: ExprInput): Expr;
   readonly x: Expr;
   readonly y: Expr;
   readonly z: Expr;
@@ -434,46 +325,10 @@ export interface FieldOptimizationReport {
   sourceTags: SourceTag[];
 }
 
-export interface FieldGraphAnalysis {
-  isMaterial: boolean;
-  channels: NormalizedMaterialChannels | null;
-  rootEntries: Array<{ name: string; expr: Expr }>;
-  topoNodes: Expr[];
-  usedHelpers: Set<string>;
-  usedInputs: Set<FieldInputName>;
-  usedUniforms: Map<string, { name: string; type: FieldType; defaultValue: number | number[] }>;
-  isDynamic: boolean;
-  totalEstimatedCost: number;
-  staticCost: number;
-  dynamicCost: number;
-  cseDeduplicatedCount: number;
-  hoistCandidates: HoistCandidate[];
-  sourceTags: SourceTag[];
-  optimizationReport: FieldOptimizationReport;
-  hash: string;
-}
-
 export interface CompileFieldOptions {
   fnName?: string;
   hoistThreshold?: number;
   inputMode?: 'struct' | 'posOnly';
-}
-
-export interface CompiledField {
-  ast: Expr | NormalizedMaterialChannels;
-  type: FieldType | 'material';
-  wgsl: string;
-  glsl: string;
-  cpu: (inputs?: FieldEvalInputs) => number | Vec2 | Vec3 | Vec4 | boolean | MaterialSample;
-  uniforms: FieldUniformDesc[];
-  isDynamic: boolean;
-  estimatedCost: number;
-  hoistCandidates: HoistCandidate[];
-  sourceTags: SourceTag[];
-  optimizationReport: FieldOptimizationReport;
-  usedInputs: FieldInputName[];
-  usedHelpers: string[];
-  hash: string;
 }
 
 export interface MaterialFieldGraph {
@@ -540,34 +395,11 @@ export interface CompiledSdf {
 export type FieldBuilderFn<R = Expr | MaterialChannelsInput> = (ctx: FieldBuilderContext) => R;
 /** Two-parameter field builder callback `(pos, ctx) => ...`. */
 export type FieldPosBuilderFn<R = Expr | MaterialChannelsInput> = (p: Expr, ctx: FieldBuilderContext) => R;
-
-export declare function isMaterialOutput(obj: unknown): obj is MaterialChannelsInput;
-export declare function normalizeMaterialChannels(raw: MaterialChannelsInput): NormalizedMaterialChannels;
-export declare function analyzeFieldGraph(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions): FieldGraphAnalysis;
-export declare function createBuilderContext(): FieldBuilderContext;
-export declare function emitWGSL(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions): { code: string; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
-export declare function emitGLSL(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions): { code: string; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
-export declare function emitJS(exprOrMaterial: Expr | MaterialChannelsInput, opts?: CompileFieldOptions & { mode?: 'ctx' | 'inputs' | 'xyz' }): { code: string; fn: (...args: unknown[]) => unknown; usedInputs: FieldInputName[]; usedHelpers: string[]; isDynamic: boolean; estimatedCost: number };
 export declare function compileSdfCpu(sdfBuilderFn: FieldBuilderFn<Expr> | Expr, opts?: CompileFieldOptions): CompiledSdf;
 export declare function compileSdfCpu(sdfBuilderFn: FieldPosBuilderFn<Expr>, opts?: CompileFieldOptions): CompiledSdf;
-export declare const FIELD_JS_RUNTIME: Readonly<Record<string, (...args: never[]) => unknown>>;
-
-/** Compile a field expression or PBR material graph to WGSL, GLSL 300 es, and CPU JS. */
-export declare function compileField(builderFn: FieldBuilderFn | Expr | MaterialChannelsInput, opts?: CompileFieldOptions): CompiledField;
-export declare function compileField(builderFn: FieldPosBuilderFn, opts?: CompileFieldOptions): CompiledField;
 
 /** Define a live programmable PBR material executing on WebGPU, WebGL 2, and CPU software renderer. */
 export declare function defineMaterial(builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(name: string, builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(name: string, builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
-
-export interface FieldNamespace extends Omit<FieldBuilderContext, 'x' | 'y' | 'z' | 'xy' | 'xz' | 'yz' | 'xyz'> {
-  (builderFn: FieldBuilderFn | Expr | MaterialChannelsInput, opts?: CompileFieldOptions): CompiledField;
-  (builderFn: FieldPosBuilderFn, opts?: CompileFieldOptions): CompiledField;
-  readonly compile: typeof compileField;
-  readonly compileSdf: typeof compileSdfCpu;
-}
-
-/** Callable field compiler and expression namespace (`field(fn)` or `field.fbm(field.pos)`). */
-export declare const field: FieldNamespace;
