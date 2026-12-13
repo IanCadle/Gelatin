@@ -120,7 +120,6 @@ export {
   planPatch,
   applyPatch,
   undoPatch,
-  extractAnchors,
   saveEntityAnchor,
   restoreEntityAnchor,
 } from './ir.js';

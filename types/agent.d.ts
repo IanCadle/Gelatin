@@ -5,16 +5,8 @@
 
 import type { SourceTag } from './core.js';
 import type { IRDocument, IRBuildContext } from './ir.js';
-export { materializeIRToScene } from './ir.js';
 import type { RenderSceneInput } from './gpu.js';
 import type { CoverageReport } from './viewer.js';
-
-export declare const MCP_PROTOCOL_VERSION: '2024-11-05';
-
-export declare const MCP_SERVER_INFO: Readonly<{
-  name: 'gelatin4-mcp';
-  version: string;
-}>;
 
 export declare const MCP_LIMITS: Readonly<{
   maxPayloadBytes: number;

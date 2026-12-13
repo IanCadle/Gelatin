@@ -9,17 +9,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONSTRAINT_RULES } from '../constraints/index.mjs';
-import { encodePNG, ENVIRONMENT_KEYS, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, REMOVED_ENVIRONMENT_KEYS } from '../core/index.mjs';
+import { encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '../core/index.mjs';
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
+import { environmentProblems } from '../ir/material.mjs';
 import { didYouMean, isObject } from '../ir/util.mjs';
 import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
 import { lintScene } from './linter.mjs';
 
-export const MCP_PROTOCOL_VERSION = '2024-11-05';
-export const MCP_SERVER_INFO = Object.freeze({
+const MCP_PROTOCOL_VERSION = '2024-11-05';
+const MCP_SERVER_INFO = Object.freeze({
   name: 'gelatin4-mcp',
   version: '4.0.0',
 });
@@ -541,16 +542,8 @@ function toolApplyPatch(args) {
 }
 
 function checkEnvironmentArg(env) {
-  const preset = typeof env === 'string' ? env : env?.preset;
-  const presets = Object.keys(ENVIRONMENT_PRESETS);
-  if (preset !== undefined && !presets.includes(preset)) {
-    throw new SandboxError('INVALID_PARAMS', `Unknown environment preset ${JSON.stringify(preset)}${didYouMean(preset, presets)}. Valid presets: ${presets.join(', ')}`);
-  }
-  for (const k of isObject(env) ? Object.keys(env) : []) {
-    if (ENVIRONMENT_KEYS.has(k)) continue;
-    const old = Object.hasOwn(REMOVED_ENVIRONMENT_KEYS, k) ? `: use ${REMOVED_ENVIRONMENT_KEYS[k]}` : didYouMean(k, ENVIRONMENT_KEYS);
-    throw new SandboxError('INVALID_PARAMS', `Unknown environment setting "${k}"${old}`);
-  }
+  const [wrong] = environmentProblems(env);
+  if (wrong) throw new SandboxError('INVALID_PARAMS', wrong.message);
 }
 
 function checkCameraArg(camera) {
