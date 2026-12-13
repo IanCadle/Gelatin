@@ -1,17 +1,14 @@
-// gelatin adapter, for both of its graphics-card backends. It uses the documented mountViewer API, and the renderer behind it only where the handle has no equivalent: an orthographic camera, and the device.
+// gelatin adapter, for both of its graphics-card backends. It uses the documented mountViewer API, and the renderer behind it only for what the handle does not have: an orthographic camera, and the device.
 import { Cam, Shot, Unsupported, W, H, raf } from './lib.mjs';
 const R = '/src/';
 /** Tests of something only WebGPU has. On WebGL 2 they are reported as missing. */
 const WEBGPU_ONLY = 'WebGL 2 has no';
 export async function make(stage, o = {}, backend = 'webgpu') {
-  const { mountViewer, createScene, geom, WebGl2FallbackRenderer } = await import(R + 'index.mjs'), gpu = backend === 'webgpu';
-  const Rn = gpu ? (await import(R + 'gpu/index.mjs')).WebGpuCinemaRenderer : WebGl2FallbackRenderer;
+  const { mountViewer, createScene, geom } = await import(R + 'index.mjs'), gpu = backend === 'webgpu';
   const only = (what) => { if (!gpu) throw new Unsupported(`${WEBGPU_ONLY} ${what}`); };
   if (o.taa) only('TAA');
-  // The viewer handle does not expose its renderer, so catch it as it starts.
-  let r; const init = Rn.prototype.init; Rn.prototype.init = function (...a) { r = this; return init.apply(this, a); };
   const v = await mountViewer(stage, null, { preferredBackend: backend, strictBackend: true, maxDpr: 1, continuous: false, autoFrame: false, pauseWhenHidden: false, msaa: 4, ssao: !!o.ao, ssgi: !!o.gi, taa: !!o.taa, ssr: !!o.ssr, shadowSize: 2048 });
-  Rn.prototype.init = init; const e = { name: 'gelatin', backend, v, t: 0, objs: [], rts: [] };
+  const r = v.renderer; let skipped = false; const e = { name: 'gelatin', backend, v, t: 0, objs: [], rts: [] };
   const mesh = (m) => m.gel ??= geom.raw({ positions: m.P, normals: m.N, uvs: m.U.map((q, i) => i & 1 ? 1 - q : q), // gelatin puts image row 0 at v=0 (glTF style)
     indices: m.I });
   const tex = (i, srgb) => i && (i.url ?? { rgba: i.rgba, width: i.width, height: i.height, srgb });
@@ -23,6 +20,7 @@ export async function make(stage, o = {}, backend = 'webgpu') {
     for (const k in d) d[k] === undefined && delete d[k]; return d;
   };
   const trs = (x) => ({ pos: x.pos ?? [0, 0, 0], quat: x.quat ?? null, rot: [0, 0, 0], scale: x.scale ?? [1, 1, 1] });
+  const pose = (c) => ({ eye: c.eye, target: c.target, up: c.up, fovDeg: c.fov, near: c.near, far: c.far });
   const live = (ok, how) => { if (!ok) throw new Error(how + ' returned ' + ok); return how; };
   const build = async () => {
     const s = e.spec, env = s.env ?? {}, bg = env.bg ?? [.25, .3, .4];
@@ -38,16 +36,15 @@ export async function make(stage, o = {}, backend = 'webgpu') {
   };
   Object.assign(e, {
     async scene(spec) { e.spec = spec; e.objs = spec.objects.slice(); await build(); },
-    cam(c) { e.c = c; if (!c.ortho) v.setCamera({ eye: c.eye, target: c.target, up: c.up, fovDeg: c.fov, near: c.near, far: c.far }, { immediate: true }); },
+    cam(c) { e.c = c; if (!c.ortho) v.setCamera(pose(c), { immediate: true }); },
     draw() {
       const c = e.c; e.t += 1 / 60;
-      const render = (cam) => { if (r.render(cam, e.t, { force: true }) === false) throw new Error('render() skipped a frame'); };
-      if (!c.ortho) return render(v.getCamera());
+      if (!c.ortho) { v.advance(1 / 60, { waitGpu: false }).then((a) => { skipped ||= !a.rendered; }); return; }
       const h = c.ortho / 2, w = h * W / H, n = c.near, f = c.far; // column-major reversed-Z ortho
       only('orthographic camera');
-      render({ eye: c.eye, target: c.target, up: c.up, near: n, far: f, projReversedZ: new Float32Array([1 / w, 0, 0, 0, 0, 1 / h, 0, 0, 0, 0, 1 / (f - n), 0, 0, 0, f / (f - n), 1]) });
+      const drawn = r.render({ eye: c.eye, target: c.target, up: c.up, near: n, far: f, projReversedZ: new Float32Array([1 / w, 0, 0, 0, 0, 1 / h, 0, 0, 0, 0, 1 / (f - n), 0, 0, 0, f / (f - n), 1]) }, e.t, { force: true }); skipped ||= drawn === false;
     },
-    async frames(n = 3) { for (let i = 0; i < n; i++) { e.draw(); await raf(); } await r.device?.queue.onSubmittedWorkDone(); r.gl?.finish(); },
+    async frames(n = 3) { for (let i = 0; i < n; i++) { e.draw(); await raf(); } if (skipped) throw new Error('a frame was not drawn'); await r.device?.queue.onSubmittedWorkDone(); r.gl?.finish(); },
     async shot(n = 3) { await e.frames(n); e.draw(); const c = new OffscreenCanvas(W, H), x = c.getContext('2d'); x.drawImage(v.canvas, 0, 0, W, H); return new Shot(x.getImageData(0, 0, W, H).data); },
     move(id, t) { const x = e.objs.find((q) => q.id === id); Object.assign(x, t); const m = e.rts.find((q) => q.x === x); if (m) m.rt.updateInstances([{ ...trs(x), materialIndex: m.mi }]); else v.updateTransform(id, trs(x)); },
     moveById(id, t) { return v.updateTransform(id, trs({ ...e.objs.find((q) => q.id === id), ...t })); },
@@ -60,9 +57,9 @@ export async function make(stage, o = {}, backend = 'webgpu') {
     async pick(x, y) { const h = await v.pickAt(x, y); return h.hit ? h.objectId ?? `#${h.pickId}` : null; },
     async resize(w, h) { stage.style.width = w + 'px'; stage.style.height = h + 'px'; await new Promise((q) => setTimeout(q, 250)); }, // the viewer waits 120 ms before it resizes
     canvas: () => v.canvas, device: () => (only('device'), r.device), setTAA: (b) => v.setTAA(b),
-    viewport() { throw new Unsupported('no viewport/scissor or second camera per frame'); },
-    renderTarget() { throw new Unsupported('no render-to-texture API'); },
-    prim(k) { throw new Unsupported(`no ${k} primitive`); },
+    viewport(c, x, y, w, h) { only('second view'); live(v.setViews([{ rect: [0, 0, 1, 1] }, { rect: [x / W, y / H, w / W, h / H], camera: pose(c) }]), 'viewer.setViews'); },
+    renderTarget(id, c) { const t = v.renderToTexture(pose(c), { width: 256, height: 256 }); live(Boolean(t) && v.setTexture(id, 'baseColorTexture', t), 'viewer.renderToTexture and setTexture'); },
+    prim(k, p) { if (k !== 'line') throw new Unsupported(`no ${k} primitive`); live(v.drawLines('lines', p.points, { color: p.color }), 'viewer.drawLines'); },
     async glb(url, o2 = {}) {
       const { loadGLB } = await import(R + 'gltf/index.mjs'), a = await loadGLB(url);
       Object.assign(a.scene.environment ??= {}, { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunDir: [.3, .8, .5], sunIntensity: 3, ambientIntensity: .6, shadowStrength: 0, skyZenith: [.25, .3, .4], skyHorizon: [.25, .3, .4], groundColor: [.25, .3, .4] });

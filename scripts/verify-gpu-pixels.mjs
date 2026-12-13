@@ -786,7 +786,7 @@ const TESTS = [
   ['7A', 'WebGPU GLB textures', () => colorTest('testGlbExternalTextures', ['webgpu'], 'verify-glb-textures-webgpu.png', checker)],
   ['7B', 'WebGL2 GLB textures', async () => {
     const line = await colorTest('testGlbExternalTextures', ['webgl2'], null, checker);
-    must(chrome.logs.some((l) => l.text.includes(FALLBACK)), 'WebGL 2 did not say that it leaves out emissiveTexture');
+    must(chrome.logs.some((l) => l.text.includes(`${FALLBACK} "emissiveTexture"`)), 'WebGL 2 did not say that it leaves out emissiveTexture');
     return line;
   }],
   ['8', 'Nanite GPU meshlets', async () => {
@@ -825,7 +825,7 @@ const TESTS = [
     return `HiZ_OFF: vis=${off.visibleClusters}  HiZ_ON: vis=${on.visibleClusters}  occluded=${on.culledOcclusion}`;
   }],
 ];
-const FALLBACK = '[Gelatin4 WebGL2] emissiveTexture';
+const FALLBACK = 'The WebGL 2 backend does not draw';
 
 // These take minutes on the processor: the showcases and the detailed meshes.
 const HEAVY = ['3A', '3B', '3C', '8'];

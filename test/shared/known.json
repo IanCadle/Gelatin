@@ -1,14 +1,10 @@
 {
  "gelatin": {
-  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
-  "lines": "no line primitive",
-  "two_views": "no viewport/scissor or second camera per frame",
-  "render_to_texture": "no render-to-texture API"
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels"
  },
  "gelatin-webgl2": {
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
   "orthographic": "WebGL 2 has no orthographic camera",
-  "lines": "no line primitive",
   "shadow_meshlet_in_view": "WebGL 2 has no meshlets",
   "shadow_meshlet_caster_off_screen": "WebGL 2 has no meshlets",
   "shadow_onto_meshlet": "WebGL 2 has no meshlets",
@@ -27,8 +23,7 @@
   "change_texture_cost": "WebGL 2 has no device",
   "deform_mesh_cost": "WebGL 2 has no device",
   "pick_meshlet": "WebGL 2 has no meshlets",
-  "two_views": "no viewport/scissor or second camera per frame",
-  "render_to_texture": "no render-to-texture API",
+  "two_views": "WebGL 2 draws one view",
   "dispose_frees_gpu": "WebGL 2 has no device",
   "device_lost": "WebGL 2 has no device",
   "taa_moving_object": "WebGL 2 has no TAA",
