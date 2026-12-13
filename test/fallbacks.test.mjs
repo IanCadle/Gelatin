@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { COMMON_WGSL, PBR_MESH_WGSL, SHADOW_SCATTER_RANGE_WGSL, SSAO_GEN_WGSL, PBR_SHADING_INCLUDE_WGSL, buildCustomFieldPbrWgsl } from '../src/gpu/shaders.mjs';
 import { BUILTIN_TEXTURES, resolveTextureLayer, compileField, createScene, defineMaterial, geom, normalizeEnvironment, packCompactScatter } from '../src/index.mjs';
-import { MATERIAL_TEXTURE_LAYERS } from '../src/gpu/index.mjs';
+import { MATERIAL_TEXTURE_LAYERS } from '../src/gpu/pbr-baker.mjs';
 import * as software from '../src/viewer/software.mjs';
 import { WebGl2FallbackRenderer } from '../src/viewer/webgl2.mjs';
 import { OrbitCameraController, resolveBounds } from '../src/viewer/camera.mjs';

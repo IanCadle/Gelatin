@@ -176,8 +176,6 @@ export type AOVModeName =
   | 'pickId';
 
 export declare const AOV_MODES: Readonly<Record<AOVModeName, number>>;
-/** Every name of a built-in procedural texture and its layer. */
-export declare const MATERIAL_TEXTURE_LAYERS: Readonly<Record<string, number>>;
 export declare const OCEAN_WAVES: ReadonlyArray<readonly [number, number, number, number, number, number]>;
 
 export interface HdriImageData {

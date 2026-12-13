@@ -13,7 +13,6 @@ export {
   createExternalMaterialArrays,
   extractFieldUniforms,
   sniffImageDimensions,
-  MATERIAL_TEXTURE_LAYERS,
   PBR_TEX_SIZE,
   PBR_TEX_MIPS,
   PBR_BASE_LAYER_COUNT,
