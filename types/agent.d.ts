@@ -6,6 +6,7 @@
 
 import type { SourceTag } from './core.js';
 import type { IRDocument, IRBuildContext } from './ir.js';
+export { materializeIRToScene } from './ir.js';
 import type { RenderSceneInput } from './gpu.js';
 import type { CoverageReport } from './viewer.js';
 
@@ -46,6 +47,9 @@ export interface LintOptions {
   overlapTolerance?: number;
   groundTolerance?: number;
   floatThreshold?: number;
+  contactTolerance?: number;
+  /** Height of the ground where no ground object and no `sampleHeight` gives one. */
+  groundY?: number;
   hoistThreshold?: number;
   checkFraming?: boolean;
   checkOverlaps?: boolean;
@@ -103,12 +107,6 @@ export interface McpServerOptions {
   input?: unknown;
   output?: unknown;
 }
-
-/** Validate a `gelatin.ir.v1` document schema, revision, semver pins, and part limits. */
-export declare function validateIRDocument(ir: unknown, opts?: { maxParts?: number }): LintDiagnostic[];
-
-/** Materialize a 4-layer `gelatin.ir.v1` document into a renderable Gelatin 4 scene. */
-export declare function materializeIRToScene(ir: IRDocument, opts?: { buildContext?: IRBuildContext }): RenderSceneInput;
 
 /** Run automatic physical, spatial, optical, framing, and static-field lint checks on a scene or IR document. */
 export declare function lintScene(scene: RenderSceneInput | IRDocument, opts?: LintOptions): LintResult;

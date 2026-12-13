@@ -1,1420 +1,541 @@
-// @gelatin/engine/ir — 4-Layer Non-Destructive IR (gelatin.ir.v1):
-// Layer 1: base (semver-pinned procedural generators keyed by stable semantic ID)
-// Layer 2: layout (spatial + kinematic constraints)
-// Layer 3: patches (ordered, reversible, baseRevision-checked mutations)
-// Layer 4: pins (world / socket anchors with lock & clearanceRadius) + tombstones
-// Plus atomic planPatch/applyPatch/undoPatch with actionable conflict remediations
-// and anchor-relative save continuity across parametric geometry edits.
+// @gelatin/engine/ir — the gelatin.ir.v1 document and its edits:
+//   base     procedural objects by stable id
+//   layout   spatial and kinematic constraints
+//   patches  the log of applied edits
+//   pins     world or socket anchors with a lock and a clearance radius, plus tombstones of deleted objects
+//
+// planPatch, applyPatch, evaluateIR, the linter and scene building all go through the same steps (document.mjs, then
+// scene.mjs), so an edit that is approved here also passes a later check.
 
-import { canonicalJsonHash, vec3 } from '../core/index.mjs';
-import { solveConstraints } from '../constraints/index.mjs';
+import { canonicalJsonHash, stableStringify, vec3 } from '../core/index.mjs';
+import { constraintNodes, IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, socketHost, writeParam } from './document.mjs';
+import { asConflicts, checkContext, solveIR } from './scene.mjs';
+import { clone, didYouMean, isObject } from './util.mjs';
 
-export const IR_SCHEMA = 'gelatin.ir.v1';
-
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-
-const VALID_PUBLIC_OPS = Object.freeze([
-  'set_param',
-  'update_base',
-  'set_material',
-  'add_base',
-  'delete_base',
-  'tombstone',
-  'restore_tombstone',
-  'add_constraint',
-  'update_constraint',
-  'remove_constraint',
-  'set_pin',
-  'rebind_pin',
-  'remove_pin',
-]);
-
-const OP_ALLOWED_KEYS = Object.freeze({
-  set_param: new Set(['op', 'target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'scale', 'size', 'bounds', 'sockets', 'version', 'material', 'collidable', 'allowOverlap', 'ignorePinClearance', 'gear']),
-  update_base: new Set(['op', 'target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'scale', 'size', 'bounds', 'sockets', 'version', 'material', 'collidable', 'allowOverlap', 'ignorePinClearance', 'gear']),
-  set_material: new Set(['op', 'target', 'id', 'material', 'replace']),
-  add_base: new Set(['op', 'target', 'id', 'node', 'entry']),
-  delete_base: new Set(['op', 'target', 'id', 'reason']),
-  tombstone: new Set(['op', 'target', 'id', 'reason']),
-  restore_tombstone: new Set(['op', 'target', 'id']),
-  add_constraint: new Set(['op', 'constraint']),
-  update_constraint: new Set(['op', 'index', 'constraintId', 'subject', 'kind', 'changes', 'constraint']),
-  remove_constraint: new Set(['op', 'index', 'constraintId', 'subject', 'kind']),
-  set_pin: new Set(['op', 'pinId', 'id', 'target', 'pin', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius']),
-  rebind_pin: new Set(['op', 'pinId', 'id', 'target', 'pin', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius']),
-  remove_pin: new Set(['op', 'pinId', 'id', 'target']),
-});
-
-const PATCH_WRAPPER_KEYS = new Set(['id', 'baseRevision', 'description', 'ops']);
-
-function editDistance(a, b) {
-  const m = a.length, n = b.length;
-  const dp = new Array(n + 1);
-  for (let j = 0; j <= n; j++) dp[j] = j;
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const tmp = dp[j];
-      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-      prev = tmp;
-    }
-  }
-  return dp[n];
-}
-
-function suggestKey(bad, validSet) {
-  let best = null, bestD = Infinity;
-  for (const cand of validSet) {
-    const d = editDistance(bad.toLowerCase(), cand.toLowerCase());
-    if (d < bestD) { bestD = d; best = cand; }
-  }
-  return best && bestD <= Math.max(3, Math.floor(bad.length * 0.5)) ? ` Did you mean "${best}"?` : '';
-}
-
-function deepClone(obj) {
-  if (obj === null || typeof obj !== 'object') return obj;
-  if (Array.isArray(obj)) return obj.map(deepClone);
-  if (ArrayBuffer.isView(obj)) return Array.from(obj);
-  const out = {};
-  for (const k of Object.keys(obj)) {
-    out[k] = deepClone(obj[k]);
-  }
-  return out;
-}
-
-function valuesEqual(a, b) {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-  const aArr = Array.isArray(a);
-  const bArr = Array.isArray(b);
-  if (aArr !== bArr) return false;
-  if (aArr) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!valuesEqual(a[i], b[i])) return false;
-    }
-    return true;
-  }
-  const ak = Object.keys(a);
-  const bk = Object.keys(b);
-  if (ak.length !== bk.length) return false;
-  for (const k of ak) {
-    if (!Object.prototype.hasOwnProperty.call(b, k) || !valuesEqual(a[k], b[k])) return false;
-  }
-  return true;
-}
-
-function normalizeMap(input, idField = 'id') {
-  const out = {};
-  if (!input) return out;
-  if (Array.isArray(input)) {
-    for (const item of input) {
-      if (!item || !item[idField]) continue;
-      out[item[idField]] = deepClone(item);
-    }
-  } else {
-    for (const [k, v] of Object.entries(input)) {
-      if (!v) continue;
-      out[k] = { [idField]: k, ...deepClone(v) };
-    }
-  }
-  return out;
-}
-
-function normalizePin(rawPin, fallbackId = null) {
-  const pin = deepClone(rawPin || {});
-  const id = pin.id ?? fallbackId ?? pin.target;
-  if (typeof id !== 'string' || !id.trim()) {
-    throw new TypeError('Pin requires a non-empty string id or target');
-  }
-  pin.id = id;
-  pin.target = pin.target ?? id;
-  pin.space = pin.space ?? (pin.socket ? 'socket' : 'world');
-  pin.lock = pin.lock ?? (pin.space === 'world' ? 'position' : 'socket');
-  pin.clearanceRadius = pin.clearanceRadius ?? 0;
-  if (pin.space === 'socket') {
-    delete pin.worldPos;
-  } else if (pin.space === 'world') {
-    delete pin.socket;
-  }
-  return pin;
-}
-
-function extractAnchorNodeId(anchor) {
-  if (!anchor) return null;
-  if (typeof anchor === 'string') {
-    const dot = anchor.indexOf('.');
-    return dot > 0 ? anchor.slice(0, dot) : anchor;
-  }
-  if (typeof anchor === 'object' && typeof anchor.node === 'string') return anchor.node;
-  return null;
-}
+export { IR_SCHEMA };
+export { materializeIRToScene } from './scene.mjs';
+export { isIRDocument } from './document.mjs';
 
 /**
- * Create a canonical 4-Layer Non-Destructive Gelatin IR document (`gelatin.ir.v1`).
+ * Create a canonical document from its layers. `base`, `pins` and `tombstones` may be maps by id or arrays of items
+ * with an id. Throws with a list of every problem when the input cannot be read.
  */
-export function createIR({
-  base = {},
-  layout = { constraints: [] },
-  patches = [],
-  pins = {},
-  tombstones = {},
-  revision = 0,
-  meta = {},
-} = {}) {
-  const baseMap = normalizeMap(base, 'id');
-  for (const [id, entry] of Object.entries(baseMap)) {
-    entry.id = id;
-    entry.version = entry.version ?? '1.0.0';
-    if (!SEMVER_RE.test(entry.version)) {
-      throw new Error(`Base generator "${id}" has invalid semver version "${entry.version}"`);
-    }
-    entry.generator = entry.generator ?? 'primitive';
-    entry.params = entry.params ? deepClone(entry.params) : {};
-    if (entry.material !== undefined) entry.material = deepClone(entry.material);
-  }
-
-  const constraints = Array.isArray(layout)
-    ? deepClone(layout)
-    : deepClone(layout?.constraints ?? []);
-
-  const rawPins = normalizeMap(pins, 'id');
-  const pinMap = {};
-  for (const [id, pin] of Object.entries(rawPins)) {
-    pinMap[id] = normalizePin(pin, id);
-  }
-
-  return {
-    schema: IR_SCHEMA,
-    revision: Number.isInteger(revision) ? revision : 0,
-    base: baseMap,
-    layout: { constraints },
-    patches: deepClone(patches),
-    pins: pinMap,
-    tombstones: normalizeMap(tombstones, 'id'),
-    meta: deepClone(meta),
-  };
+export function createIR(layers = {}) {
+  return parseIR(layers);
 }
 
-/**
- * Deterministic canonical content hash of an IR document.
- */
+/** Content hash of a document. The same content gives the same hash, whatever the key order or spelling of its keys. */
 export function hashIR(ir) {
-  return canonicalJsonHash(ir);
-}
-
-// ============================================================================
-// IR -> CONSTRAINT SOLVER BRIDGE
-// ============================================================================
-function inferNodeSize(entry, diagnostics, isSpanSubject) {
-  if (entry.size && (Array.isArray(entry.size) || ArrayBuffer.isView(entry.size))) {
-    return Array.from(entry.size).slice(0, 3);
-  }
-  const p = entry.params || {};
-  const gen = String(entry.generator ?? '').toLowerCase();
-
-  if (p.size && (Array.isArray(p.size) || ArrayBuffer.isView(p.size)) && p.size.length >= 3) {
-    return [p.size[0], p.size[1], p.size[2]];
-  }
-  if (
-    gen === 'torus' ||
-    p.majorR !== undefined || p.minorR !== undefined ||
-    p.R !== undefined || p.tube !== undefined
-  ) {
-    const maj = p.majorR ?? p.R ?? p.radius ?? 1;
-    const min = p.minorR ?? p.tube ?? p.r ?? 0.25;
-    return [(maj + min) * 2, min * 2, (maj + min) * 2];
-  }
-  if (
-    gen === 'cylinder' || gen === 'cone' ||
-    p.rTop !== undefined || p.rBot !== undefined || p.rBottom !== undefined ||
-    p.radiusTop !== undefined || p.radiusBottom !== undefined
-  ) {
-    const rTop = p.rTop ?? p.radiusTop ?? p.radius ?? p.r ?? 0.5;
-    const rBot = p.rBot ?? p.rBottom ?? p.radiusBottom ?? p.radius ?? p.r ?? 0.5;
-    const rMax = Math.max(Math.abs(rTop), Math.abs(rBot));
-    const h = p.h ?? p.height ?? 1;
-    return [rMax * 2, h, rMax * 2];
-  }
-  if (p.teeth !== undefined && p.module !== undefined) {
-    const outerR = 0.5 * p.module * p.teeth + p.module;
-    const thick = p.thickness ?? 0.0012;
-    return [outerR * 2, thick, outerR * 2];
-  }
-  if (gen === 'text3d' || typeof p.text === 'string') {
-    const textSize = typeof p.size === 'number' ? p.size : (p.fontSize ?? 1);
-    const depth = p.depth ?? textSize * 0.2;
-    const lines = String(p.text ?? '').split('\n');
-    const maxChars = Math.max(1, ...lines.map((l) => l.length));
-    const estW = Math.max(textSize * 0.5, maxChars * textSize * 0.72);
-    const estH = Math.max(textSize, lines.length * textSize);
-    return [estW, estH, depth];
-  }
-  if (gen === 'sphere' || gen === 'capsule' || p.radius !== undefined || p.r !== undefined) {
-    const r = p.radius ?? p.r ?? 0.5;
-    const h = gen === 'capsule'
-      ? (p.height ?? p.h ?? r * 4)
-      : (p.height ?? p.h ?? r * 2);
-    return [r * 2, h, r * 2];
-  }
-  if (gen === 'plane') {
-    const w = p.width ?? p.w ?? 1;
-    const d = p.depth ?? p.d ?? p.length ?? p.h ?? p.height ?? 1;
-    const t = Math.max(p.thickness ?? 0.02, 1e-4);
-    return [w, t, d];
-  }
-  if (
-    p.width !== undefined || p.w !== undefined ||
-    p.height !== undefined || p.h !== undefined ||
-    p.length !== undefined || p.depth !== undefined || p.d !== undefined ||
-    p.thickness !== undefined || p.deckThickness !== undefined
-  ) {
-    return [
-      p.width ?? p.w ?? 1,
-      p.height ?? p.h ?? p.thickness ?? p.deckThickness ?? 1,
-      p.length ?? p.depth ?? p.d ?? 1,
-    ];
-  }
-
-  if (!entry.bounds && !isSpanSubject && Array.isArray(diagnostics)) {
-    diagnostics.push({
-      code: 'DEFAULT_SIZE_GUESSED',
-      nodeId: entry.id,
-      generator: entry.generator,
-      message: `Node "${entry.id}" has no recognized size parameters; defaulting collision bounds to [1, 1, 1]`,
-    });
-  }
-  return [1, 1, 1];
-}
-
-function defaultBuildNode(entry, diagnostics = null, isSpanSubject = false) {
-  const p = entry.params || {};
-  const size = inferNodeSize(entry, diagnostics, isSpanSubject);
-
-  const node = {
-    id: entry.id,
-    pos: entry.pos ? Array.from(entry.pos) : Array.from(p.pos ?? [0, 0, 0]),
-    rot: entry.rot ? Array.from(entry.rot) : Array.from(p.rot ?? [0, 0, 0]),
-    scale: entry.scale ? Array.from(entry.scale) : Array.from(p.scale ?? [1, 1, 1]),
-    size,
-    params: { ...p },
-    sockets: entry.sockets ? deepClone(entry.sockets) : {},
-    collidable: entry.collidable !== false,
-    allowOverlap: entry.allowOverlap === true,
-    ignorePinClearance: entry.ignorePinClearance === true,
-  };
-  if (entry.bounds) node.bounds = deepClone(entry.bounds);
-  if (entry.gear) node.gear = deepClone(entry.gear);
-  else if (p.teeth !== undefined && p.module !== undefined) {
-    node.gear = {
-      teeth: p.teeth,
-      module: p.module,
-      pitchRadius: 0.5 * p.module * p.teeth,
-      outerRadius: 0.5 * p.module * p.teeth + p.module,
-      thickness: p.thickness ?? 0.0012,
-      axis: p.axis ?? 'y',
-    };
-  }
-  return node;
-}
-
-// Determine whether a base set_param/update_base patch modified `field` more recently
-// than an update_constraint/add_constraint modified it on the span constraint itself.
-function baseParamUpdatedMoreRecently(patches, subject, cIdx, constraintId, field) {
-  if (!Array.isArray(patches) || patches.length === 0) return false;
-  const altKey = field === 'deckThickness' ? 'thickness' : null;
-  for (let i = patches.length - 1; i >= 0; i--) {
-    const ops = patches[i]?.ops;
-    if (!Array.isArray(ops)) continue;
-    for (let j = ops.length - 1; j >= 0; j--) {
-      const op = ops[j];
-      if (!op) continue;
-      if (op.op === 'update_constraint') {
-        const matches =
-          (op.index !== undefined && op.index === cIdx) ||
-          (op.constraintId && constraintId && op.constraintId === constraintId) ||
-          (op.subject === subject && (!op.kind || op.kind === 'span'));
-        const ch = op.changes ?? op.constraint;
-        if (matches && ch && ch[field] !== undefined) return false;
-      } else if (op.op === 'add_constraint') {
-        const c = op.constraint;
-        if (c && c.kind === 'span' && c.subject === subject && c[field] !== undefined) return false;
-      } else if (op.op === 'set_param' || op.op === 'update_base') {
-        const tid = op.target ?? op.id;
-        if (tid !== subject) continue;
-        if (op.params && (op.params[field] !== undefined || (altKey && op.params[altKey] !== undefined))) {
-          return true;
-        }
-        if (op.key === field || (altKey && op.key === altKey)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return canonicalJsonHash(parseIR(ir));
 }
 
 /**
- * Evaluate an IR document through the spatial + kinematic constraint solver,
- * returning resolved transforms, sockets, conflicts, diagnostics, and save anchors.
+ * Build every object, solve the layout, and return the solver result with save anchors. `conflicts` lists layout
+ * conflicts first and then objects that cannot be built or drawn.
  */
 export function evaluateIR(ir, buildContext = {}) {
-  if (typeof buildContext.evaluate === 'function') {
-    return buildContext.evaluate(ir);
-  }
-  const rawConstraints = ir.layout?.constraints || [];
-  const spanSubjects = new Set();
-  for (const c of rawConstraints) {
-    if (c && c.kind === 'span' && c.subject) spanSubjects.add(c.subject);
-  }
-
-  const evalDiagnostics = [];
-  const nodes = [];
-  for (const id of Object.keys(ir.base).sort()) {
-    const entry = ir.base[id];
-    if (ir.tombstones && ir.tombstones[id]) continue;
-    const node = typeof buildContext.buildNode === 'function'
-      ? buildContext.buildNode(entry, ir)
-      : defaultBuildNode(entry, evalDiagnostics, spanSubjects.has(id));
-    if (node) nodes.push(node);
-  }
-
-  // Merge live base params onto span constraints ONLY when undefined on the constraint
-  // OR when a base set_param patch updated the param more recently than update_constraint.
-  const constraints = rawConstraints.map((c, cIdx) => {
-    const copy = deepClone(c);
-    if (copy.kind === 'span' && copy.subject && ir.base[copy.subject]) {
-      const bp = ir.base[copy.subject].params || {};
-      if (bp.width !== undefined && (copy.width === undefined || baseParamUpdatedMoreRecently(ir.patches, copy.subject, cIdx, copy.id, 'width'))) {
-        copy.width = bp.width;
-      }
-      const bpThick = bp.deckThickness !== undefined ? bp.deckThickness : bp.thickness;
-      if (bpThick !== undefined && (copy.deckThickness === undefined || baseParamUpdatedMoreRecently(ir.patches, copy.subject, cIdx, copy.id, 'deckThickness'))) {
-        copy.deckThickness = bpThick;
-      }
-      if (bp.lateralShift !== undefined && (copy.lateralShift === undefined || baseParamUpdatedMoreRecently(ir.patches, copy.subject, cIdx, copy.id, 'lateralShift'))) {
-        copy.lateralShift = bp.lateralShift;
-      }
-    }
-    return copy;
-  });
-
-  const pins = Object.values(ir.pins || {});
-  const solved = solveConstraints(nodes, constraints, pins, buildContext.env || {});
-  if (evalDiagnostics.length > 0) {
-    solved.diagnostics = [...(solved.diagnostics || []), ...evalDiagnostics];
-  }
-
-  // Surface dangling pin references to missing/tombstoned nodes
-  const activeNodeIds = new Set(nodes.map((n) => n.id));
-  for (const pin of pins) {
-    const pinId = pin.id ?? pin.target;
-    if (pin.target && !activeNodeIds.has(pin.target)) {
-      solved.conflicts.push({
-        code: 'UNKNOWN_REFERENCE',
-        severity: 'error',
-        pinId,
-        target: pin.target,
-        message: `Pin "${pinId}" references missing node "${pin.target}"`,
-      });
-    }
-    if (pin.space === 'socket' && typeof pin.socket === 'string' && pin.socket.includes('.')) {
-      const hostId = pin.socket.slice(0, pin.socket.lastIndexOf('.'));
-      if (!activeNodeIds.has(hostId)) {
-        solved.conflicts.push({
-          code: 'UNKNOWN_REFERENCE',
-          severity: 'error',
-          pinId,
-          target: hostId,
-          message: `Pin "${pinId}" references socket on missing node "${hostId}"`,
-        });
-      }
-    }
-  }
-
-  solved.anchors = extractAnchors(solved.resolvedNodes);
-  return solved;
+  return publicResult(solveIR(parseIR(ir), checkContext(buildContext)));
 }
 
-// ============================================================================
-// PATCH NORMALIZATION, APPLICATION & EXACT INVERSE GENERATION
-// ============================================================================
-function normalizePatchOps(patch) {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new TypeError('Patch must be a non-null object with "ops" array or single "op" field');
+const publicResult = ({ solved, problems }) => ({
+  ...solved,
+  conflicts: [...solved.conflicts, ...asConflicts(problems)],
+  anchors: extractAnchors(solved.resolvedNodes),
+});
+
+// ---------------------------------------------------------------------------
+// Patch operations
+// ---------------------------------------------------------------------------
+const ENTRY_OP = ['target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'scale', 'size', 'sockets', 'version', 'material', 'layer', 'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
+const CONSTRAINT_REF = ['index', 'constraintId', 'subject', 'kind'];
+const PIN_OP = ['pinId', 'id', 'target', 'pin', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius'];
+const OP_KEYS = {
+  set_param: ENTRY_OP,
+  update_base: ENTRY_OP,
+  set_material: ['target', 'id', 'material', 'replace'],
+  add_base: ['target', 'id', 'node', 'entry'],
+  delete_base: ['target', 'id', 'reason'],
+  tombstone: ['target', 'id', 'reason'],
+  restore_tombstone: ['target', 'id'],
+  add_constraint: ['constraint'],
+  update_constraint: [...CONSTRAINT_REF, 'changes', 'constraint'],
+  remove_constraint: CONSTRAINT_REF,
+  set_pin: PIN_OP,
+  rebind_pin: PIN_OP,
+  remove_pin: ['pinId', 'id', 'target'],
+};
+/** Every patch operation, by name. */
+export const IR_PATCH_OPS = Object.freeze(Object.keys(OP_KEYS));
+const PATCH_KEYS = ['id', 'baseRevision', 'description', 'ops'];
+
+function readOps(patch) {
+  if (!isObject(patch) || (patch.ops === undefined && patch.op === undefined)) {
+    const keys = isObject(patch) ? Object.keys(patch) : [];
+    const hint = keys.includes('operations') ? ' (did you mean "ops"?)' : didYouMean(keys[0] ?? '', PATCH_KEYS);
+    throw new TypeError(`A patch needs "ops" (an array of operations) or a single "op"${keys.length ? `; received: ${keys.join(', ')}${hint}` : ''}`);
   }
-  if ('ops' in patch) {
+  let ops;
+  if (patch.ops !== undefined) {
     for (const k of Object.keys(patch)) {
-      if (!PATCH_WRAPPER_KEYS.has(k)) {
-        throw new TypeError(`Unknown patch key "${k}". Allowed patch keys: ${[...PATCH_WRAPPER_KEYS].join(', ')}.${suggestKey(k, PATCH_WRAPPER_KEYS)}`);
-      }
+      if (!PATCH_KEYS.includes(k)) throw new TypeError(`Unknown patch key "${k}"${didYouMean(k, PATCH_KEYS)}. Allowed keys: ${PATCH_KEYS.join(', ')}`);
     }
-    if (!Array.isArray(patch.ops) || patch.ops.length === 0) {
-      throw new Error('Patch "ops" must be a non-empty array of operations');
+    if (!Array.isArray(patch.ops) || patch.ops.length === 0) throw new TypeError('Patch "ops" must be a non-empty array of operations');
+    ops = patch.ops;
+  } else {
+    const { baseRevision, description, ...op } = patch;
+    // In the one-op form "id" names the patch when the op already says what it acts on.
+    if (op.op?.endsWith?.('_pin') ? op.pinId !== undefined : op.target !== undefined) delete op.id;
+    ops = [op];
+  }
+  return ops.map((op, i) => {
+    const keys = isObject(op) && Object.hasOwn(OP_KEYS, op.op) ? OP_KEYS[op.op] : null;
+    if (!keys) {
+      throw new TypeError(`Unsupported IR patch op ${JSON.stringify(op?.op)} at ops[${i}]${didYouMean(op?.op, IR_PATCH_OPS)}. Valid ops: ${IR_PATCH_OPS.join(', ')}`);
     }
-    return deepClone(patch.ops);
-  }
-  if ('op' in patch) {
-    const { baseRevision, description, ...rest } = patch;
-    const opName = rest.op;
-    const isPinOp = opName === 'set_pin' || opName === 'rebind_pin' || opName === 'remove_pin';
-    if (isPinOp ? rest.pinId !== undefined : rest.target !== undefined) {
-      delete rest.id;
+    for (const k of Object.keys(op)) {
+      if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}"${didYouMean(k, keys)}. Allowed keys: ${keys.join(', ')}`);
     }
-    return [deepClone(rest)];
-  }
-  const keys = Object.keys(patch);
-  if (keys.length === 0) {
-    throw new TypeError('Empty patch "{}": provide an "ops" array or a single "op" field');
-  }
-  const hint = keys.includes('operations') ? ' Did you mean "ops"?' : suggestKey(keys[0], new Set(['ops', 'op', 'baseRevision', 'description', 'id']));
-  throw new TypeError(`Patch must specify "ops" or "op" (received keys: ${keys.join(', ')}).${hint}`);
+    return clone(op);
+  });
 }
 
-function validatePublicOp(op) {
-  if (!op || typeof op !== 'object' || Array.isArray(op)) {
-    throw new TypeError('Each IR patch operation must be a non-null object');
+function entryOf(ir, op) {
+  const id = op.target ?? op.id;
+  if (typeof id !== 'string' || !Object.hasOwn(ir.base, id)) {
+    throw new Error(`${op.op}: "${id}" does not exist in the IR base layer${didYouMean(id ?? '', Object.keys(ir.base))}`);
   }
-  if (typeof op.op !== 'string' || !op.op) {
-    throw new TypeError(`IR patch operation requires a string "op" field. Valid ops: ${VALID_PUBLIC_OPS.join(', ')}`);
+  return ir.base[id];
+}
+
+function constraintIndex(ir, op) {
+  const list = ir.layout.constraints;
+  if (op.index !== undefined && !Number.isInteger(op.index)) throw new RangeError(`Constraint index must be an integer, got ${op.index}`);
+  const at = op.index ?? list.findIndex((c) =>
+    (op.constraintId !== undefined && c.id === op.constraintId) ||
+    (op.subject !== undefined && c.subject === op.subject && (op.kind === undefined || c.kind === op.kind)));
+  if (at < 0 || at >= list.length) {
+    throw new Error(`${op.op}: no constraint matches ${JSON.stringify({ ...op, op: undefined, changes: undefined, constraint: undefined })}`);
   }
-  if (op.op.startsWith('__')) return; // Internal inverse op
-  const allowed = OP_ALLOWED_KEYS[op.op];
-  if (!allowed) {
-    throw new Error(`Unsupported IR patch op "${op.op}". Valid ops: ${VALID_PUBLIC_OPS.join(', ')}.${suggestKey(op.op, new Set(VALID_PUBLIC_OPS))}`);
-  }
-  for (const k of Object.keys(op)) {
-    if (!allowed.has(k)) {
-      throw new TypeError(`Unknown key "${k}" on IR op "${op.op}". Allowed keys: ${[...allowed].join(', ')}.${suggestKey(k, allowed)}`);
-    }
+  return at;
+}
+
+/** Copy constraint fields, except span values, which are written to the spanning object that owns them. */
+function writeConstraint(ir, constraint, fields) {
+  Object.assign(constraint, fields);
+  if (constraint.kind !== 'span' || !Object.hasOwn(ir.base, constraint.subject)) return;
+  const entry = ir.base[constraint.subject];
+  for (const key of SPAN_PARAMS) {
+    if (constraint[key] !== undefined) writeParam(entry, spanParamKey(entry, key), constraint[key]);
+    delete constraint[key];
   }
 }
 
-function validateVec3Field(val, label) {
-  if ((!Array.isArray(val) && !ArrayBuffer.isView(val)) || val.length < 3) {
-    throw new TypeError(`${label} must be a 3-element numeric vector`);
-  }
-  const arr = [Number(val[0]), Number(val[1]), Number(val[2])];
-  if (!arr.every(Number.isFinite)) {
-    throw new RangeError(`${label} must contain finite numbers, got [${arr.join(', ')}]`);
-  }
-  return arr;
-}
+const mergeMaterial = (old, next) => (isObject(old) && isObject(next) ? { ...old, ...next } : next);
 
-function executeOp(ir, op, inverseOps, impact) {
-  validatePublicOp(op);
-
+/** Run one operation on `ir` in place. Only lookups are checked here; the result is read again as a whole. */
+function runOp(ir, op) {
   switch (op.op) {
     case 'set_param':
     case 'update_base': {
-      const id = op.target ?? op.id;
-      const entry = ir.base[id];
-      if (!entry) {
-        throw new Error(`Patch target "${id}" does not exist in IR base layer`);
+      const entry = entryOf(ir, op);
+      const { op: name, target, id, params, key, value, material, ...fields } = op;
+      if (params === undefined && key === undefined && material === undefined && Object.keys(fields).length === 0) {
+        throw new TypeError(`IR op "${name}" on "${entry.id}" changes nothing (give params, key/value, pos, rot, scale, size, material or a flag)`);
       }
-      const hasMutationField =
-        op.params !== undefined || op.key !== undefined ||
-        op.pos !== undefined || op.rot !== undefined || op.scale !== undefined ||
-        op.size !== undefined || op.bounds !== undefined || op.sockets !== undefined ||
-        op.version !== undefined || op.material !== undefined ||
-        op.collidable !== undefined || op.allowOverlap !== undefined ||
-        op.ignorePinClearance !== undefined || op.gear !== undefined;
-      if (!hasMutationField) {
-        throw new TypeError(`IR op "${op.op}" on "${id}" has no mutation fields (provide params, key/value, pos, rot, scale, size, version, or material)`);
+      if (params !== undefined && !isObject(params)) throw new TypeError(`IR op "${name}" on "${entry.id}" needs "params" to be an object`);
+      if (key !== undefined && value === undefined) throw new TypeError(`IR op "${name}" on "${entry.id}" has "key" but no "value"`);
+      for (const [k, v] of [...Object.entries(params ?? {}), ...(key !== undefined ? [[key, value]] : [])]) writeParam(entry, k, v);
+      if (fields.size !== undefined && entry.size === undefined) {
+        writeParam(entry, 'size', fields.size);
+        delete fields.size;
       }
-      const prevSnapshot = deepClone(entry);
-      inverseOps.push({ op: '__restore_base_entry', target: id, snapshot: prevSnapshot });
-
-      let geomChanged = false;
-      let matChanged = false;
-      let colChanged = false;
-
-      if (op.params !== undefined) {
-        if (!op.params || typeof op.params !== 'object' || Array.isArray(op.params)) {
-          throw new TypeError(`IR op "${op.op}" requires "params" to be an object`);
-        }
-        for (const [k, v] of Object.entries(op.params)) {
-          const cloned = deepClone(v);
-          if (!valuesEqual(entry.params[k], cloned)) {
-            entry.params[k] = cloned;
-            geomChanged = true;
-            colChanged = true;
-          }
-        }
-      }
-      if (op.key !== undefined) {
-        const cloned = deepClone(op.value);
-        if (!valuesEqual(entry.params[op.key], cloned)) {
-          entry.params[op.key] = cloned;
-          geomChanged = true;
-          colChanged = true;
-        }
-      }
-      if (op.pos !== undefined) {
-        entry.pos = validateVec3Field(op.pos, `${op.op}.pos`);
-        colChanged = true;
-      }
-      if (op.rot !== undefined) {
-        entry.rot = validateVec3Field(op.rot, `${op.op}.rot`);
-        colChanged = true;
-      }
-      if (op.scale !== undefined) {
-        entry.scale = validateVec3Field(op.scale, `${op.op}.scale`);
-        geomChanged = true;
-        colChanged = true;
-      }
-      if (op.size !== undefined) {
-        const sz = validateVec3Field(op.size, `${op.op}.size`);
-        if (sz[0] <= 0 || sz[1] <= 0 || sz[2] <= 0) {
-          throw new RangeError(`${op.op}.size components must be > 0, got [${sz.join(', ')}]`);
-        }
-        entry.size = sz;
-        geomChanged = true;
-        colChanged = true;
-      }
-      if (op.bounds !== undefined) {
-        entry.bounds = deepClone(op.bounds);
-        geomChanged = true;
-        colChanged = true;
-      }
-      if (op.sockets !== undefined) {
-        entry.sockets = deepClone(op.sockets);
-        colChanged = true;
-      }
-      if (op.collidable !== undefined) {
-        entry.collidable = Boolean(op.collidable);
-        colChanged = true;
-      }
-      if (op.allowOverlap !== undefined) {
-        entry.allowOverlap = Boolean(op.allowOverlap);
-        colChanged = true;
-      }
-      if (op.ignorePinClearance !== undefined) {
-        entry.ignorePinClearance = Boolean(op.ignorePinClearance);
-        colChanged = true;
-      }
-      if (op.gear !== undefined) {
-        entry.gear = deepClone(op.gear);
-        geomChanged = true;
-        colChanged = true;
-      }
-      if (op.version !== undefined) {
-        if (!SEMVER_RE.test(op.version)) throw new Error(`Invalid semver "${op.version}"`);
-        entry.version = op.version;
-        geomChanged = true;
-        colChanged = true;
-      }
-      if (op.material !== undefined) {
-        entry.material = typeof op.material === 'object' && op.material !== null && entry.material && typeof entry.material === 'object'
-          ? { ...entry.material, ...deepClone(op.material) }
-          : deepClone(op.material);
-        matChanged = true;
-      }
-      if (geomChanged) impact.geometryRebuilt.add(id);
-      if (matChanged) impact.materialsUpdated.add(id);
-      if (colChanged) impact.collisionRebuilt.add(id);
-      break;
+      Object.assign(entry, fields);
+      if (material !== undefined) entry.material = mergeMaterial(entry.material, material);
+      return;
     }
-
     case 'set_material': {
-      const id = op.target ?? op.id;
-      const entry = ir.base[id];
-      if (!entry) throw new Error(`Material target "${id}" does not exist in IR base layer`);
-      if (!('material' in op)) {
-        throw new TypeError(`set_material on "${id}" requires a "material" field`);
-      }
-      const hadMaterial = Object.prototype.hasOwnProperty.call(entry, 'material');
-      const prevMat = hadMaterial ? deepClone(entry.material) : undefined;
-      inverseOps.push({ op: '__restore_material', target: id, hadMaterial, material: prevMat });
-      if (typeof op.material === 'object' && op.material !== null && entry.material && typeof entry.material === 'object' && op.replace !== true) {
-        entry.material = { ...entry.material, ...deepClone(op.material) };
-      } else {
-        entry.material = deepClone(op.material);
-      }
-      impact.materialsUpdated.add(id);
-      break;
+      const entry = entryOf(ir, op);
+      if (op.material === undefined) throw new TypeError(`set_material on "${entry.id}" needs a "material"`);
+      entry.material = op.replace === true ? op.material : mergeMaterial(entry.material, op.material);
+      return;
     }
-
     case 'add_base': {
-      const rawNode = op.node ?? op.entry;
-      if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
-        throw new TypeError('add_base requires a "node" (or "entry") object');
-      }
-      const node = deepClone(rawNode);
-      const id = node.id ?? op.target ?? op.id;
-      if (typeof id !== 'string' || !id.trim()) {
-        throw new TypeError('add_base requires a non-empty string id (via node.id or target)');
-      }
-      node.id = id;
-      node.version = node.version ?? '1.0.0';
-      if (typeof node.version !== 'string' || !SEMVER_RE.test(node.version)) {
-        throw new Error(`Base generator "${id}" has invalid semver version "${node.version}"`);
-      }
-      node.generator = node.generator ?? 'primitive';
-      node.params = node.params ? deepClone(node.params) : {};
-      const existed = Object.prototype.hasOwnProperty.call(ir.base, id);
-      const prevEntry = existed ? deepClone(ir.base[id]) : null;
-      const prevTomb = ir.tombstones[id] ? deepClone(ir.tombstones[id]) : null;
-      inverseOps.push({ op: '__undo_add_base', target: id, existed, prevEntry, prevTomb });
-      ir.base[id] = node;
+      const entry = op.node ?? op.entry;
+      if (!isObject(entry)) throw new TypeError('add_base needs a "node" object');
+      const id = entry.id ?? op.target ?? op.id;
+      if (typeof id !== 'string' || !id.trim()) throw new TypeError('add_base needs an id (in the node, or as "target")');
+      if (Object.hasOwn(ir.base, id)) throw new Error(`add_base: "${id}" already exists; use update_base to change it, or delete_base first`);
+      ir.base[id] = { ...entry, id };
       delete ir.tombstones[id];
-      impact.geometryRebuilt.add(id);
-      impact.collisionRebuilt.add(id);
-      break;
+      return;
     }
-
     case 'delete_base':
     case 'tombstone': {
-      const id = op.target ?? op.id;
-      const entry = ir.base[id];
-      if (!entry) throw new Error(`Tombstone target "${id}" does not exist`);
-      const prevEntry = deepClone(entry);
-      const prevTomb = ir.tombstones[id] ? deepClone(ir.tombstones[id]) : null;
-      inverseOps.push({ op: '__undo_tombstone', target: id, prevEntry, prevTomb });
-      ir.tombstones[id] = {
-        id,
-        deletedAtRevision: ir.revision + 1,
-        reason: op.reason ?? 'deleted',
-        snapshot: prevEntry,
-      };
+      const { id } = entryOf(ir, op);
+      ir.tombstones[id] = { id, deletedAtRevision: ir.revision + 1, reason: op.reason ?? 'deleted', snapshot: ir.base[id] };
       delete ir.base[id];
-      impact.collisionRebuilt.add(id);
-      break;
+      return;
     }
-
     case 'restore_tombstone': {
       const id = op.target ?? op.id;
-      const tomb = ir.tombstones[id];
-      if (!tomb) throw new Error(`No tombstone found for "${id}"`);
-      inverseOps.push({ op: '__undo_restore_tombstone', target: id, prevTomb: deepClone(tomb) });
-      ir.base[id] = deepClone(tomb.snapshot);
+      const snapshot = Object.hasOwn(ir.tombstones, id ?? '') ? ir.tombstones[id].snapshot : null;
+      if (!isObject(snapshot)) throw new Error(`No tombstone with a snapshot found for "${id}"${didYouMean(id ?? '', Object.keys(ir.tombstones))}`);
+      ir.base[id] = snapshot;
       delete ir.tombstones[id];
-      impact.geometryRebuilt.add(id);
-      impact.collisionRebuilt.add(id);
-      break;
+      return;
     }
-
     case 'add_constraint': {
-      if (!op.constraint || typeof op.constraint !== 'object' || Array.isArray(op.constraint)) {
-        throw new TypeError('add_constraint requires a "constraint" object');
-      }
-      const c = deepClone(op.constraint);
-      const idx = ir.layout.constraints.length;
-      inverseOps.push({ op: '__remove_constraint_at', index: idx });
-      ir.layout.constraints.push(c);
-      if (c.subject) {
-        if (c.kind === 'span') impact.geometryRebuilt.add(c.subject);
-        impact.collisionRebuilt.add(c.subject);
-      }
-      break;
+      if (!isObject(op.constraint)) throw new TypeError('add_constraint needs a "constraint" object');
+      const constraint = {};
+      writeConstraint(ir, constraint, op.constraint);
+      ir.layout.constraints.push(constraint);
+      return;
     }
-
     case 'update_constraint': {
-      if (op.index !== undefined && !Number.isInteger(op.index)) {
-        throw new RangeError(`Constraint index must be an integer, got ${op.index}`);
-      }
       const changes = op.changes ?? op.constraint;
-      if (!changes || typeof changes !== 'object' || Array.isArray(changes) || Object.keys(changes).length === 0) {
-        throw new TypeError('update_constraint requires a non-empty "changes" (or "constraint") object');
-      }
-      const idx = op.index !== undefined
-        ? op.index
-        : ir.layout.constraints.findIndex((c) =>
-          (op.constraintId && c.id === op.constraintId) ||
-          (op.subject && c.subject === op.subject && (!op.kind || c.kind === op.kind))
-        );
-      if (idx < 0 || idx >= ir.layout.constraints.length) {
-        throw new Error(`Constraint not found for update_constraint`);
-      }
-      const prev = deepClone(ir.layout.constraints[idx]);
-      inverseOps.push({ op: '__restore_constraint_at', index: idx, constraint: prev });
-      ir.layout.constraints[idx] = { ...ir.layout.constraints[idx], ...deepClone(changes) };
-      const subj = ir.layout.constraints[idx].subject;
-      if (subj) {
-        if (ir.layout.constraints[idx].kind === 'span') impact.geometryRebuilt.add(subj);
-        impact.collisionRebuilt.add(subj);
-      }
-      break;
+      if (!isObject(changes) || Object.keys(changes).length === 0) throw new TypeError('update_constraint needs a non-empty "changes" object');
+      writeConstraint(ir, ir.layout.constraints[constraintIndex(ir, op)], changes);
+      return;
     }
-
-    case 'remove_constraint': {
-      if (op.index !== undefined && !Number.isInteger(op.index)) {
-        throw new RangeError(`Constraint index must be an integer, got ${op.index}`);
-      }
-      const idx = op.index !== undefined
-        ? op.index
-        : ir.layout.constraints.findIndex((c) =>
-          (op.constraintId && c.id === op.constraintId) ||
-          (op.subject && c.subject === op.subject && (!op.kind || c.kind === op.kind))
-        );
-      if (idx < 0 || idx >= ir.layout.constraints.length) {
-        throw new Error(`Constraint not found for remove_constraint`);
-      }
-      const prev = deepClone(ir.layout.constraints[idx]);
-      inverseOps.push({ op: '__insert_constraint_at', index: idx, constraint: prev });
-      ir.layout.constraints.splice(idx, 1);
-      if (prev.subject) impact.collisionRebuilt.add(prev.subject);
-      break;
-    }
-
+    case 'remove_constraint':
+      ir.layout.constraints.splice(constraintIndex(ir, op), 1);
+      return;
     case 'set_pin':
     case 'rebind_pin': {
-      const pinId = op.pinId ?? op.id ?? op.pin?.id ?? op.target;
-      if (typeof pinId !== 'string' || !pinId.trim()) {
-        throw new TypeError(`${op.op} requires a pinId, id, pin.id, or target`);
-      }
-      const existed = Object.prototype.hasOwnProperty.call(ir.pins, pinId);
-      const prevPin = existed ? deepClone(ir.pins[pinId]) : null;
-      inverseOps.push({ op: '__restore_pin', pinId, existed, prevPin });
-
-      const basePin = existed ? deepClone(ir.pins[pinId]) : { id: pinId, target: op.target ?? pinId };
-      const updates = op.pin ? deepClone(op.pin) : {
-        ...(op.target !== undefined ? { target: op.target } : {}),
-        ...(op.space !== undefined ? { space: op.space } : {}),
-        ...(op.socket !== undefined ? { socket: op.socket } : {}),
-        ...(op.worldPos !== undefined ? { worldPos: validateVec3Field(op.worldPos, `${op.op}.worldPos`) } : {}),
-        ...(op.offset !== undefined ? { offset: validateVec3Field(op.offset, `${op.op}.offset`) } : {}),
-        ...(op.lock !== undefined ? { lock: op.lock } : {}),
-        ...(op.clearanceRadius !== undefined ? { clearanceRadius: op.clearanceRadius } : {}),
-      };
-      const merged = { ...basePin, ...updates, id: pinId };
-      if (updates.space === 'socket' && updates.lock === undefined && prevPin?.lock === 'position') {
-        merged.lock = 'socket';
-      } else if (updates.space === 'world' && updates.lock === undefined && prevPin?.lock === 'socket') {
-        merged.lock = 'position';
-      }
-      const normalized = normalizePin(merged, pinId);
-      ir.pins[pinId] = normalized;
-      if (normalized.target) impact.collisionRebuilt.add(normalized.target);
-      break;
+      const { op: name, pinId, id, pin, ...fields } = op;
+      const key = pinId ?? id ?? pin?.id ?? op.target;
+      if (typeof key !== 'string' || !key.trim()) throw new TypeError(`${name} needs a pinId, id, pin.id or target`);
+      const old = Object.hasOwn(ir.pins, key) ? ir.pins[key] : {};
+      if (name === 'rebind_pin' && old.id === undefined) throw new Error(`rebind_pin: pin "${key}" not found${didYouMean(key, Object.keys(ir.pins))}`);
+      const next = { ...old, ...fields, ...pin, id: key };
+      // A pin that moves to the other space takes that space's default lock, unless the patch names one.
+      if (next.space !== old.space && fields.lock === undefined && pin?.lock === undefined) delete next.lock;
+      ir.pins[key] = next;
+      return;
     }
-
     case 'remove_pin': {
-      const pinId = op.pinId ?? op.id ?? op.target;
-      if (!Object.prototype.hasOwnProperty.call(ir.pins, pinId)) {
-        throw new Error(`Pin "${pinId}" not found`);
-      }
-      const prevPin = deepClone(ir.pins[pinId]);
-      inverseOps.push({ op: '__restore_pin', pinId, existed: true, prevPin });
-      delete ir.pins[pinId];
-      if (prevPin.target) impact.collisionRebuilt.add(prevPin.target);
-      break;
+      const key = op.pinId ?? op.id ?? op.target;
+      if (!Object.hasOwn(ir.pins, key ?? '')) throw new Error(`Pin "${key}" not found${didYouMean(key ?? '', Object.keys(ir.pins))}`);
+      delete ir.pins[key];
     }
-
-    // Internal exact inverse ops (used exclusively by undoPatch)
-    case '__restore_base_entry':
-      ir.base[op.target] = deepClone(op.snapshot);
-      break;
-    case '__restore_material':
-      if (op.hadMaterial) ir.base[op.target].material = deepClone(op.material);
-      else delete ir.base[op.target].material;
-      break;
-    case '__undo_add_base':
-      if (op.existed) ir.base[op.target] = deepClone(op.prevEntry);
-      else delete ir.base[op.target];
-      if (op.prevTomb) ir.tombstones[op.target] = deepClone(op.prevTomb);
-      break;
-    case '__undo_tombstone':
-      ir.base[op.target] = deepClone(op.prevEntry);
-      if (op.prevTomb) ir.tombstones[op.target] = deepClone(op.prevTomb);
-      else delete ir.tombstones[op.target];
-      break;
-    case '__undo_restore_tombstone':
-      delete ir.base[op.target];
-      ir.tombstones[op.target] = deepClone(op.prevTomb);
-      break;
-    case '__remove_constraint_at':
-      ir.layout.constraints.splice(op.index, 1);
-      break;
-    case '__restore_constraint_at':
-      ir.layout.constraints[op.index] = deepClone(op.constraint);
-      break;
-    case '__insert_constraint_at':
-      ir.layout.constraints.splice(op.index, 0, deepClone(op.constraint));
-      break;
-    case '__restore_pin':
-      if (op.existed) ir.pins[op.pinId] = deepClone(op.prevPin);
-      else delete ir.pins[op.pinId];
-      break;
-    default:
-      throw new Error(`Unsupported IR patch op "${op.op}". Valid ops: ${VALID_PUBLIC_OPS.join(', ')}`);
   }
 }
 
-// ============================================================================
-// CONFLICT IDENTITY & PRE-EXISTING COMPARISON (IR-1)
-// ============================================================================
+/** The layers of `before` that differ from `after`, which is all that an undo has to put back. */
+function restoreRecord(before, after) {
+  const changed = (a, b) => stableStringify(a) !== stableStringify(b);
+  const layer = (name) => {
+    const out = {};
+    for (const id of new Set([...Object.keys(before[name]), ...Object.keys(after[name])])) {
+      const old = Object.hasOwn(before[name], id) ? before[name][id] : null;
+      if (changed(old, after[name][id])) out[id] = clone(old);
+    }
+    return out;
+  };
+  return {
+    base: layer('base'),
+    pins: layer('pins'),
+    tombstones: layer('tombstones'),
+    ...(changed(before.layout, after.layout) ? { constraints: clone(before.layout.constraints) } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Conflicts and remedies
+// ---------------------------------------------------------------------------
+/** Two conflicts with the same signature are the same problem, before and after an edit. */
 function conflictSignature(c) {
-  if (!c) return '';
-  switch (c.code) {
-    case 'OBB_OVERLAP': {
-      const pair = [c.nodeA ?? c.a ?? '', c.nodeB ?? c.b ?? ''].sort().join('|');
-      return `OBB_OVERLAP:${pair}`;
-    }
-    case 'PIN_CLEARANCE_VIOLATION':
-      return `PIN_CLEARANCE_VIOLATION:${c.pinId ?? c.pinNodeId ?? ''}:${c.offenderId ?? ''}`;
-    case 'CLEARANCE_VIOLATION': {
-      const pair = [c.subject ?? '', c.target ?? ''].sort().join('|');
-      return `CLEARANCE_VIOLATION:${pair}`;
-    }
-    case 'UNKNOWN_REFERENCE':
-      return `UNKNOWN_REFERENCE:${c.subject ?? ''}:${c.target ?? ''}:${c.pinId ?? ''}:${c.constraintIndex ?? ''}:${c.message ?? ''}`;
-    case 'UNSATISFIED':
-      return `UNSATISFIED:${c.kind ?? ''}:${c.subject ?? ''}:${c.target ?? ''}`;
-    default:
-      return `${c.code}:${c.subject ?? ''}:${c.target ?? ''}:${c.nodeA ?? ''}:${c.nodeB ?? ''}:${c.pinId ?? ''}:${c.offenderId ?? ''}`;
-  }
+  const pair = [c.nodeA ?? c.gearA ?? '', c.nodeB ?? c.gearB ?? ''].sort();
+  return stableStringify([c.code, c.severity, c.coincident, c.kind, c.subject, c.target, c.nodeId, c.property, c.pinId, c.offenderId, ...pair]);
 }
 
-function conflictDepth(c) {
-  if (typeof c.penetrationDepth === 'number' && Number.isFinite(c.penetrationDepth)) return c.penetrationDepth;
-  if (typeof c.errorMeters === 'number' && Number.isFinite(c.errorMeters)) return c.errorMeters;
-  if (typeof c.shortfall === 'number' && Number.isFinite(c.shortfall)) return c.shortfall;
-  return 0;
-}
+const conflictDepth = (c) => (Number.isFinite(c.penetrationDepth) ? c.penetrationDepth : 0);
+const isBlocking = (c) => (c.severity ?? 'error') === 'error' && (!c.preExisting || Boolean(c.worsened));
 
-function buildConflictMap(conflicts) {
+function conflictDepths(conflicts) {
   const map = new Map();
-  for (const c of conflicts || []) {
-    const sig = conflictSignature(c);
-    const d = conflictDepth(c);
-    const prev = map.get(sig);
-    if (prev === undefined || d > prev) map.set(sig, d);
+  for (const c of conflicts) {
+    const key = conflictSignature(c);
+    map.set(key, Math.max(map.get(key) ?? 0, conflictDepth(c)));
   }
   return map;
 }
 
-// ============================================================================
-// ACTIONABLE REMEDIATION SYNTHESIS (asymmetric_expand, rebind_pin, remove_constraint)
-// ============================================================================
-function pickBestSocketForPin(offenderNode, pinPos) {
-  if (!offenderNode?.worldSockets || Object.keys(offenderNode.worldSockets).length === 0) return null;
-  let bestSocket = null;
-  let bestDist = Infinity;
-  for (const [sName, sVal] of Object.entries(offenderNode.worldSockets)) {
-    if (sName === 'deck_center') continue; // prefer perimeter/rail sockets
-    const d = vec3.dist(pinPos, sVal.pos);
-    if (d < bestDist) {
-      bestDist = d;
-      bestSocket = sName;
-    }
-  }
-  return bestSocket ?? Object.keys(offenderNode.worldSockets)[0];
+/** The socket of `node` closest to `pos`; edge sockets are preferred over the middle of a deck. */
+function nearestSocket(node, pos) {
+  const names = Object.keys(node.worldSockets);
+  const distance = (name) => vec3.dist(pos, node.worldSockets[name].pos);
+  return names.filter((name) => name !== 'deck_center').sort((a, b) => distance(a) - distance(b))[0] ?? names[0] ?? null;
 }
 
-function buildCandidateRemediations(conflicts, originalIR, candidateIR, originalOps, resolvedScene) {
-  const perConflict = new Map(); // conflict index -> candidate rem array
-  const addFor = (idx, rem) => {
-    if (!perConflict.has(idx)) perConflict.set(idx, []);
-    perConflict.get(idx).push(rem);
-  };
+const round4 = (v) => Number(v.toFixed(4));
+const CLEARANCE_MARGIN = 0.025;
 
-  // Group blocking PIN_CLEARANCE_VIOLATION conflicts by offenderId for combined multi-pin remedies
-  const pinConflictsByOffender = new Map();
-  const danglingConstraintIndices = new Set();
-  const danglingPinIds = new Set();
-
-  for (let i = 0; i < conflicts.length; i++) {
-    const cf = conflicts[i];
-    if (cf.preExisting && !cf.worsened) continue;
-
-    if (cf.code === 'PIN_CLEARANCE_VIOLATION') {
-      if (!pinConflictsByOffender.has(cf.offenderId)) pinConflictsByOffender.set(cf.offenderId, []);
-      pinConflictsByOffender.get(cf.offenderId).push({ idx: i, cf });
-    } else if (cf.code === 'UNKNOWN_REFERENCE') {
-      if (typeof cf.constraintIndex === 'number' && cf.constraintIndex >= 0 && cf.constraintIndex < candidateIR.layout.constraints.length) {
-        danglingConstraintIndices.add(cf.constraintIndex);
-      } else {
-        const list = candidateIR.layout.constraints || [];
-        for (let ci = 0; ci < list.length; ci++) {
-          const c = list[ci];
-          if (!c) continue;
-          const refs = [
-            c.subject,
-            typeof c.target === 'string' ? extractAnchorNodeId(c.target) : null,
-            extractAnchorNodeId(c.from),
-            extractAnchorNodeId(c.to),
-          ].filter(Boolean);
-          if (refs.some((nid) => !candidateIR.base[nid] || candidateIR.tombstones?.[nid])) {
-            danglingConstraintIndices.add(ci);
-          }
-        }
-      }
-      if (cf.pinId && Object.prototype.hasOwnProperty.call(candidateIR.pins, cf.pinId)) {
-        danglingPinIds.add(cf.pinId);
-      }
-    }
-  }
-
-  // 1. PIN_CLEARANCE_VIOLATION remediations (single & multi-pin per offender)
-  for (const [offenderId, group] of pinConflictsByOffender.entries()) {
-    const offenderNode = resolvedScene.resolvedNodes?.[offenderId];
-    const offenderBase = candidateIR.base[offenderId];
-    const origBase = originalIR.base[offenderId];
-    const isSpan = Boolean(offenderNode?.spanFrame);
-
-    // Per-conflict single remedies
-    for (const { idx, cf } of group) {
-      const pinId = cf.pinId;
-      const penVec = cf.penetrationVector ?? [0, 0, 0];
-
-      if (offenderNode && offenderBase) {
-        const safetyEps = 0.025;
-        if (isSpan) {
-          const rightAxis = offenderNode.spanFrame.right;
-          const projRight = vec3.dot(penVec, rightAxis);
-          const dirSign = projRight >= 0 ? 1 : -1;
-          const minShiftMag = Math.abs(projRight) > 1e-5 ? Math.abs(projRight) : cf.penetrationDepth;
-          const oldW = origBase?.params?.width;
-          const newW = offenderBase?.params?.width;
-          const halfDeltaW = (typeof oldW === 'number' && typeof newW === 'number' && newW > oldW)
-            ? (newW - oldW) * 0.5
-            : 0;
-          const shiftAmount = dirSign * Math.max(minShiftMag + safetyEps, halfDeltaW);
-          const prevShift = offenderBase.params?.lateralShift ?? 0;
-          const nextShift = Number((prevShift + shiftAmount).toFixed(4));
-          const asymOps = [
-            ...deepClone(originalOps),
-            { op: 'set_param', target: offenderId, params: { lateralShift: nextShift } },
-          ];
-          addFor(idx, {
-            strategy: 'asymmetric_expand',
-            conflictCode: cf.code,
-            pinId,
-            offenderId,
-            lateralShift: nextShift,
-            deltaShift: shiftAmount,
-            description: `Expand "${offenderId}" asymmetrically away from world-pinned "${cf.pinNodeId}" (lateralShift=${nextShift}m) to preserve ${cf.requiredClearance}m clearance.`,
-            suggestedPatch: {
-              baseRevision: originalIR.revision,
-              description: `Asymmetric expansion of ${offenderId} clearing ${pinId}`,
-              ops: asymOps,
-            },
-          });
-        } else {
-          // Non-span object: shift world position directly instead of unused lateralShift!
-          const penLen = Math.hypot(penVec[0], penVec[1], penVec[2]);
-          const pushDir = penLen > 1e-6
-            ? [penVec[0] / penLen, penVec[1] / penLen, penVec[2] / penLen]
-            : [1, 0, 0];
-          const pushDist = (cf.penetrationDepth ?? penLen) + safetyEps;
-          const nextPos = [
-            Number((offenderNode.pos[0] + pushDir[0] * pushDist).toFixed(4)),
-            Number((offenderNode.pos[1] + pushDir[1] * pushDist).toFixed(4)),
-            Number((offenderNode.pos[2] + pushDir[2] * pushDist).toFixed(4)),
-          ];
-          const moveOps = [
-            ...deepClone(originalOps),
-            { op: 'update_base', target: offenderId, pos: nextPos },
-          ];
-          addFor(idx, {
-            strategy: 'asymmetric_expand',
-            conflictCode: cf.code,
-            pinId,
-            offenderId,
-            nextPos,
-            description: `Shift "${offenderId}" to [${nextPos.join(', ')}] away from world-pinned "${cf.pinNodeId}" to preserve ${cf.requiredClearance}m clearance.`,
-            suggestedPatch: {
-              baseRevision: originalIR.revision,
-              description: `Shift ${offenderId} clear of ${pinId}`,
-              ops: moveOps,
-            },
-          });
-        }
-      }
-
-      // Single rebind_pin
-      const bestSocket = pickBestSocketForPin(offenderNode, cf.pinPos ?? [0, 0, 0]);
-      if (bestSocket) {
-        const fullSocketId = `${offenderId}.${bestSocket}`;
-        addFor(idx, {
-          strategy: 'rebind_pin',
-          conflictCode: cf.code,
-          pinId,
-          offenderId,
-          socket: fullSocketId,
-          description: `Rebind "${pinId}" from world space to socket "${fullSocketId}" so it rides cleanly with "${offenderId}".`,
-          suggestedPatch: {
-            baseRevision: originalIR.revision,
-            description: `Rebind ${pinId} to ${fullSocketId} during edit`,
-            ops: [
-              ...deepClone(originalOps),
-              { op: 'rebind_pin', pinId, space: 'socket', socket: fullSocketId, offset: [0, 0, 0] },
-            ],
-          },
-        });
-      }
-    }
-
-    // Combined multi-pin remedies when >= 2 pins conflict with the same offender
-    if (group.length >= 2 && offenderNode && offenderBase) {
-      const firstIdx = group[0].idx;
-      const safetyEps = 0.025;
-
-      // Combined asymmetric_expand if all shifts point the same direction on a span
-      if (isSpan) {
-        const rightAxis = offenderNode.spanFrame.right;
-        const shifts = group.map(({ cf }) => {
-          const pv = cf.penetrationVector ?? [0, 0, 0];
-          const proj = vec3.dot(pv, rightAxis);
-          const sign = proj >= 0 ? 1 : -1;
-          const mag = Math.abs(proj) > 1e-5 ? Math.abs(proj) : cf.penetrationDepth;
-          return { sign, mag: mag + safetyEps };
-        });
-        const allPos = shifts.every((s) => s.sign > 0);
-        const allNeg = shifts.every((s) => s.sign < 0);
-        if (allPos || allNeg) {
-          const sign = allPos ? 1 : -1;
-          const maxMag = Math.max(...shifts.map((s) => s.mag));
-          const prevShift = offenderBase.params?.lateralShift ?? 0;
-          const nextShift = Number((prevShift + sign * maxMag).toFixed(4));
-          addFor(firstIdx, {
-            strategy: 'asymmetric_expand',
-            conflictCode: 'PIN_CLEARANCE_VIOLATION',
-            pinId: group.map((g) => g.cf.pinId).join(','),
-            offenderId,
-            lateralShift: nextShift,
-            deltaShift: sign * maxMag,
-            description: `Expand "${offenderId}" asymmetrically (lateralShift=${nextShift}m) to clear all ${group.length} pinned nodes.`,
-            suggestedPatch: {
-              baseRevision: originalIR.revision,
-              description: `Asymmetric expansion of ${offenderId} clearing ${group.length} pins`,
-              ops: [
-                ...deepClone(originalOps),
-                { op: 'set_param', target: offenderId, params: { lateralShift: nextShift } },
-              ],
-            },
-          });
-        }
-      }
-
-      // Combined rebind_pin for all conflicting pins on this offender
-      const rebindOps = deepClone(originalOps);
-      const boundSockets = [];
-      let allHaveSocket = true;
-      for (const { cf } of group) {
-        const sock = pickBestSocketForPin(offenderNode, cf.pinPos ?? [0, 0, 0]);
-        if (!sock) { allHaveSocket = false; break; }
-        const fullSocketId = `${offenderId}.${sock}`;
-        boundSockets.push(fullSocketId);
-        rebindOps.push({ op: 'rebind_pin', pinId: cf.pinId, space: 'socket', socket: fullSocketId, offset: [0, 0, 0] });
-      }
-      if (allHaveSocket) {
-        addFor(firstIdx, {
-          strategy: 'rebind_pin',
-          conflictCode: 'PIN_CLEARANCE_VIOLATION',
-          pinId: group.map((g) => g.cf.pinId).join(','),
-          offenderId,
-          sockets: boundSockets,
-          description: `Rebind ${group.length} conflicting pins (${group.map((g) => g.cf.pinId).join(', ')}) to sockets on "${offenderId}".`,
-          suggestedPatch: {
-            baseRevision: originalIR.revision,
-            description: `Rebind ${group.length} pins to ${offenderId} sockets`,
-            ops: rebindOps,
-          },
-        });
-      }
-    }
-  }
-
-  // 2. Dangling reference remediations (IR-8: remove_constraint / remove_pin)
-  if (danglingConstraintIndices.size > 0 || danglingPinIds.size > 0) {
-    const firstDanglingIdx = conflicts.findIndex((c) => c.code === 'UNKNOWN_REFERENCE' && (!c.preExisting || c.worsened));
-    if (firstDanglingIdx >= 0) {
-      const cleanupOps = deepClone(originalOps);
-      const sortedConstraintIdxs = Array.from(danglingConstraintIndices).sort((a, b) => b - a);
-      for (const ci of sortedConstraintIdxs) {
-        cleanupOps.push({ op: 'remove_constraint', index: ci });
-      }
-      for (const pid of danglingPinIds) {
-        cleanupOps.push({ op: 'remove_pin', pinId: pid });
-      }
-      const parts = [];
-      if (sortedConstraintIdxs.length > 0) parts.push(`${sortedConstraintIdxs.length} dangling constraint(s)`);
-      if (danglingPinIds.size > 0) parts.push(`${danglingPinIds.size} dangling pin(s)`);
-      addFor(firstDanglingIdx, {
-        strategy: 'remove_constraint',
-        conflictCode: 'UNKNOWN_REFERENCE',
-        constraintIndices: sortedConstraintIdxs,
-        pinIds: Array.from(danglingPinIds),
-        description: `Remove ${parts.join(' and ')} referencing deleted or missing nodes.`,
-        suggestedPatch: {
-          baseRevision: originalIR.revision,
-          description: `Remove ${parts.join(' and ')}`,
-          ops: cleanupOps,
-        },
+/** Ways to get `offender` out of the clearance zones of the pins in `group` (PIN_CLEARANCE_VIOLATION conflicts). */
+function clearanceRemedies(group, offenderId, before, candidate, node) {
+  const pinId = group.map((cf) => cf.pinId).join(',');
+  const common = { conflictCode: 'PIN_CLEARANCE_VIOLATION', pinId, offenderId };
+  const out = [];
+  if (node.spanFrame) {
+    const shifts = group.map((cf) => {
+      const across = vec3.dot(cf.penetrationVector, node.spanFrame.right);
+      return (across < 0 ? -1 : 1) * ((Math.abs(across) > 1e-5 ? Math.abs(across) : cf.penetrationDepth) + CLEARANCE_MARGIN);
+    });
+    if (shifts.every((s) => s > 0) || shifts.every((s) => s < 0)) {
+      const params = candidate.base[offenderId].params;
+      // After a widening, shift by half of it, so that the edge next to the pin stays where it was.
+      const widened = (params.width - before.base[offenderId]?.params.width) / 2 || 0;
+      const deltaShift = Math.sign(shifts[0]) * Math.max(widened, ...shifts.map(Math.abs));
+      const lateralShift = round4((params.lateralShift ?? 0) + deltaShift);
+      out.push({
+        ...common,
+        strategy: 'asymmetric_expand',
+        lateralShift,
+        deltaShift,
+        description: `Shift "${offenderId}" sideways (lateralShift=${lateralShift}m) so that it clears ${pinId}.`,
+        ops: [{ op: 'set_param', target: offenderId, params: { lateralShift } }],
       });
     }
+  } else if (group.length === 1) {
+    const [cf] = group;
+    const length = Math.hypot(...cf.penetrationVector);
+    const away = length > 1e-6 ? vec3.scale(cf.penetrationVector, 1 / length) : [1, 0, 0];
+    const nextPos = vec3.add(node.pos, vec3.scale(away, cf.penetrationDepth + CLEARANCE_MARGIN)).map(round4);
+    out.push({
+      ...common,
+      strategy: 'asymmetric_expand',
+      nextPos,
+      description: `Move "${offenderId}" to [${nextPos.join(', ')}] so that it clears ${pinId}.`,
+      ops: [{ op: 'update_base', target: offenderId, pos: nextPos }],
+    });
   }
-
-  return perConflict;
+  const sockets = group.map((cf) => nearestSocket(node, cf.pinPos));
+  if (sockets.every(Boolean)) {
+    const ops = group.map((cf, i) => ({ op: 'rebind_pin', pinId: cf.pinId, space: 'socket', socket: `${offenderId}.${sockets[i]}`, offset: [0, 0, 0] }));
+    out.push({
+      ...common,
+      strategy: 'rebind_pin',
+      ...(ops.length === 1 ? { socket: ops[0].socket } : { sockets: ops.map((op) => op.socket) }),
+      description: `Fix ${pinId} to ${ops.map((op) => `"${op.socket}"`).join(', ')} so that it moves with "${offenderId}".`,
+      ops,
+    });
+  }
+  return out;
 }
 
-/**
- * Dry-run a patch against `ir` without mutating `ir`.
- * Computes exact blast radius (geometryRebuilt, geometryUnchanged, materialsUpdated,
- * collisionRebuilt, savesAffected), detects conflicts & actionable remediations,
- * and constructs a lossless `inversePatch`.
- */
-export function planPatch(ir, patch, buildContext = {}) {
-  const beforeHash = hashIR(ir);
-  const ops = normalizePatchOps(patch);
-  const patchId = (patch.id && ('ops' in patch || patch.target !== undefined || patch.pinId !== undefined))
-    ? patch.id
-    : `patch_${ir.revision + 1}_${beforeHash.slice(-6)}`;
+/** Constraints and pins of `candidate` that point at objects that do not exist, unless they already did before. */
+function danglingRemedy(before, candidate) {
+  const dangling = (ir) => ir.layout.constraints.filter((c) => constraintNodes(c, ir.base).some((id) => !Object.hasOwn(ir.base, id)));
+  const old = new Set(dangling(before).map(stableStringify));
+  const constraintIndices = dangling(candidate)
+    .filter((c) => !old.has(stableStringify(c)))
+    .map((c) => candidate.layout.constraints.indexOf(c))
+    .reverse(); // from the last to the first, so that each removal leaves the other indices alone
+  const pinIds = Object.values(candidate.pins)
+    .filter((pin) => [pin.target, ...(pin.space === 'socket' ? [socketHost(pin.socket)] : [])].some((id) => !Object.hasOwn(candidate.base, id)))
+    .map((pin) => pin.id);
+  if (constraintIndices.length + pinIds.length === 0) return [];
+  return [{
+    strategy: 'remove_constraint',
+    conflictCode: 'UNKNOWN_REFERENCE',
+    constraintIndices,
+    pinIds,
+    description: `Remove ${constraintIndices.length} constraint(s) and ${pinIds.length} pin(s) that refer to missing objects.`,
+    ops: [...constraintIndices.map((index) => ({ op: 'remove_constraint', index })), ...pinIds.map((pinId) => ({ op: 'remove_pin', pinId }))],
+  }];
+}
 
-  // 1. Optimistic concurrency check on baseRevision
-  if (patch.baseRevision !== undefined && patch.baseRevision !== ir.revision) {
-    const revConflict = {
-      code: 'REVISION_MISMATCH',
-      severity: 'error',
-      expectedRevision: ir.revision,
-      receivedRevision: patch.baseRevision,
-      message: `Patch baseRevision (${patch.baseRevision}) does not match current IR revision (${ir.revision})`,
-      remediations: [],
-    };
-    return {
-      ok: false,
-      baseRevision: ir.revision,
-      nextRevision: ir.revision,
-      beforeHash,
-      afterHash: beforeHash,
-      geometryRebuilt: [],
-      geometryUnchanged: Object.keys(ir.base).sort(),
-      materialsUpdated: [],
-      collisionRebuilt: [],
-      savesAffected: [],
-      conflicts: [revConflict],
-      remediations: [],
-      inversePatch: null,
-      resolvedScene: null,
-      candidateIR: null,
-    };
-  }
-
-  // 2. Apply ops to an isolated deep clone and record exact inverse ops
-  const candidateIR = deepClone(ir);
-  const inverseOps = [];
-  const impact = {
-    geometryRebuilt: new Set(),
-    materialsUpdated: new Set(),
-    collisionRebuilt: new Set(),
-  };
-
-  for (const op of ops) {
-    executeOp(candidateIR, op, inverseOps, impact);
-  }
-
-  // Propagate downstream layout dependencies (including string "node.socket" anchors)
-  const constraints = candidateIR.layout?.constraints || [];
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const c of constraints) {
-      if (!c.subject) continue;
-      const fromNode = extractAnchorNodeId(c.from);
-      const toNode = extractAnchorNodeId(c.to);
-      const tgtNode = extractAnchorNodeId(c.target);
-      const depHit =
-        (tgtNode && impact.collisionRebuilt.has(tgtNode)) ||
-        (fromNode && impact.collisionRebuilt.has(fromNode)) ||
-        (toNode && impact.collisionRebuilt.has(toNode));
-      if (depHit && !impact.collisionRebuilt.has(c.subject)) {
-        impact.collisionRebuilt.add(c.subject);
-        if (c.kind === 'span') impact.geometryRebuilt.add(c.subject);
-        changed = true;
-      }
+/** [conflict, remedy] pairs for the blocking conflicts of a plan. They are suggestions; the caller tries each one. */
+function suggestRemedies(conflicts, before, candidate, nodes) {
+  const out = [];
+  const blocking = conflicts.filter(isBlocking);
+  const byOffender = Map.groupBy(blocking.filter((cf) => cf.code === 'PIN_CLEARANCE_VIOLATION'), (cf) => cf.offenderId);
+  for (const [offenderId, group] of byOffender) {
+    for (const part of [...group.map((cf) => [cf]), ...(group.length > 1 ? [group] : [])]) {
+      for (const remedy of clearanceRemedies(part, offenderId, before, candidate, nodes[offenderId])) out.push([part[0], remedy]);
     }
   }
+  const lost = blocking.find((cf) => cf.code === 'UNKNOWN_REFERENCE');
+  if (lost) for (const remedy of danglingRemedy(before, candidate)) out.push([lost, remedy]);
+  return out;
+}
 
-  // Advance revision and log patch on candidateIR
+// ---------------------------------------------------------------------------
+// Plan, apply, undo
+// ---------------------------------------------------------------------------
+/** What an edit changed, found by comparing the two results rather than by guessing from the operations. */
+function compareResults(before, after, beforeIR, afterIR, saves) {
+  const ids = Object.keys(afterIR.base).sort();
+  const differs = (id, pick) => stableStringify(pick(before, beforeIR, id)) !== stableStringify(pick(after, afterIR, id));
+  const placement = ({ solved, meshes }, ir, id) => {
+    const node = solved.resolvedNodes[id];
+    return node && [node.matrix, node.localBounds, node.worldBounds, ir.base[id].collidable, ir.base[id].allowOverlap, meshes.has(id)];
+  };
+  const geometryRebuilt = ids.filter((id) => before.shapes.get(id) !== after.shapes.get(id));
+  const rebuilt = new Set(geometryRebuilt);
+  const collisionRebuilt = [...new Set([...ids, ...Object.keys(beforeIR.base)])]
+    .filter((id) => rebuilt.has(id) || !Object.hasOwn(afterIR.base, id) || differs(id, placement))
+    .sort();
+  return {
+    geometryRebuilt,
+    geometryUnchanged: ids.filter((id) => !rebuilt.has(id)),
+    materialsUpdated: ids.filter((id) => differs(id, (_, ir) => [ir.base[id]?.material, ir.base[id]?.layer])),
+    collisionRebuilt,
+    savesAffected: (saves ?? []).filter((s) => collisionRebuilt.includes(s.anchorId)).map((s) => s.id ?? s.anchorId),
+  };
+}
+
+/** Run a patch on a canonical document. `baseline` is the solved document before the patch. */
+function plan(ir, beforeHash, patch, context, baseline, withRemedies) {
+  const ops = readOps(patch);
+  const { op, target, pinId } = patch;
+  const patchId = patch.id !== undefined && (patch.ops !== undefined || (op.endsWith('_pin') ? pinId : target) !== undefined)
+    ? patch.id : `patch_${ir.revision + 1}_${beforeHash.slice(-6)}`;
+
+  const edited = clone(ir);
+  for (const o of ops) runOp(edited, o);
+  const candidateIR = parseIR(edited); // every value an operation wrote is checked here, like any other input
+  const restore = restoreRecord(ir, candidateIR);
   candidateIR.revision = ir.revision + 1;
   candidateIR.patches.push({
     id: patchId,
     baseRevision: ir.revision,
     appliedRevision: candidateIR.revision,
     description: patch.description ?? null,
-    ops: deepClone(ops),
+    ops,
   });
 
-  // 3. Evaluate baseline IR (IR-1) and candidate IR
-  const origConflictMap = buildContext._origConflictMap
-    ?? buildConflictMap(evaluateIR(ir, buildContext).conflicts);
-  const resolvedScene = evaluateIR(candidateIR, buildContext);
-
-  const annotatedConflicts = (resolvedScene.conflicts || []).map((cf) => {
-    const sig = conflictSignature(cf);
-    const prevDepth = origConflictMap.get(sig);
-    if (prevDepth !== undefined) {
-      const nextDepth = conflictDepth(cf);
-      const worsened = nextDepth > prevDepth + 1e-4;
-      return { ...cf, preExisting: true, ...(worsened ? { worsened: true } : {}), remediations: [] };
-    }
-    return { ...cf, preExisting: false, remediations: [] };
+  const result = solveIR(candidateIR, context);
+  const resolvedScene = publicResult(result);
+  const known = conflictDepths(publicResult(baseline).conflicts);
+  const conflicts = resolvedScene.conflicts.map((c) => {
+    const depth = known.get(conflictSignature(c));
+    const worsened = depth !== undefined && conflictDepth(c) > depth + 1e-4;
+    return { ...c, preExisting: depth !== undefined, ...(worsened ? { worsened } : {}), remediations: [] };
   });
+  const ok = !conflicts.some(isBlocking);
 
-  // Synthesize & dry-run remediations (IR-10: only return verified working remediations)
-  const verifiedRemediations = [];
-  if (!buildContext._skipRemediations) {
-    const hasBlocking = annotatedConflicts.some(
-      (c) => (c.severity ?? 'error') === 'error' && (!c.preExisting || c.worsened)
-    );
-    if (hasBlocking) {
-      const candMap = buildCandidateRemediations(annotatedConflicts, ir, candidateIR, ops, resolvedScene);
-      const seenKeys = new Set();
-      const dryCtx = { ...buildContext, _skipRemediations: true, _origConflictMap: origConflictMap };
-      for (const [cIdx, cands] of candMap.entries()) {
-        for (const rem of cands) {
-          const dedupKey = `${rem.strategy}:${canonicalJsonHash(rem.suggestedPatch.ops)}`;
-          if (seenKeys.has(dedupKey)) continue;
-          let dryOk = false;
-          try {
-            const dry = planPatch(ir, rem.suggestedPatch, dryCtx);
-            dryOk = Boolean(dry.ok);
-          } catch {
-            dryOk = false;
-          }
-          if (dryOk) {
-            seenKeys.add(dedupKey);
-            annotatedConflicts[cIdx].remediations.push(rem);
-            verifiedRemediations.push(rem);
-          }
-        }
-      }
+  const remediations = [];
+  if (!ok && withRemedies) {
+    const tried = new Set();
+    for (const [conflict, { ops: fix, ...remedy }] of suggestRemedies(conflicts, ir, candidateIR, resolvedScene.resolvedNodes)) {
+      const suggestedPatch = { baseRevision: ir.revision, description: remedy.description, ops: [...ops, ...fix] };
+      const key = stableStringify(fix);
+      if (tried.has(key)) continue;
+      tried.add(key);
+      let works = false;
+      try {
+        works = plan(ir, beforeHash, suggestedPatch, context, baseline, false).ok;
+      } catch { /* a remedy that cannot even run is not worth suggesting */ }
+      if (!works) continue;
+      conflict.remediations.push({ ...remedy, suggestedPatch });
+      remediations.push({ ...remedy, suggestedPatch });
     }
   }
 
-  const activeIds = Object.keys(candidateIR.base).sort();
-  const geometryRebuilt = activeIds.filter((id) => impact.geometryRebuilt.has(id));
-  const geometryUnchanged = activeIds.filter((id) => !impact.geometryRebuilt.has(id));
-  const materialsUpdated = activeIds.filter((id) => impact.materialsUpdated.has(id));
-  const collisionRebuilt = Array.from(impact.collisionRebuilt).sort();
-
-  // Compute affected save records
-  const savesAffected = [];
-  if (Array.isArray(buildContext.saves)) {
-    for (const save of buildContext.saves) {
-      if (save && (impact.geometryRebuilt.has(save.anchorId) || impact.collisionRebuilt.has(save.anchorId))) {
-        savesAffected.push(save.id ?? save.anchorId);
-      }
-    }
-  }
-
-  const afterHash = hashIR(candidateIR);
-  const inversePatch = {
-    kind: 'inverse',
-    patchId,
-    fromRevision: candidateIR.revision,
-    toRevision: ir.revision,
-    expectedBeforeHash: afterHash,
-    restoredHash: beforeHash,
-    popPatchCount: 1,
-    ops: inverseOps.reverse(),
-  };
-
-  // Block ONLY on new or worsened error-severity conflicts (IR-1)
-  const hasBlockingError = annotatedConflicts.some(
-    (c) => (c.severity ?? 'error') === 'error' && (!c.preExisting || c.worsened)
-  );
+  const afterHash = canonicalJsonHash(candidateIR);
   return {
-    ok: !hasBlockingError,
+    ok,
     baseRevision: ir.revision,
     nextRevision: candidateIR.revision,
     beforeHash,
     afterHash,
-    geometryRebuilt,
-    geometryUnchanged,
-    materialsUpdated,
-    collisionRebuilt,
-    savesAffected,
-    conflicts: annotatedConflicts,
-    remediations: verifiedRemediations,
-    inversePatch,
+    ...compareResults(baseline, result, ir, candidateIR, context.saves),
+    conflicts,
+    remediations,
+    inversePatch: {
+      kind: 'inverse',
+      patchId,
+      fromRevision: candidateIR.revision,
+      toRevision: ir.revision,
+      expectedBeforeHash: afterHash,
+      restoredHash: beforeHash,
+      restore,
+    },
     resolvedScene,
     candidateIR,
   };
 }
 
 /**
- * Atomically apply a patch to `ir`. NEVER mutates `ir`, and returns `ok: false` with the
- * unchanged `ir` if any new/worsened error conflict or revision mismatch occurs!
+ * Try a patch without changing `ir`. The result lists what would be rebuilt, the conflicts with fixes that were tried
+ * and work, the edited document and the record that undoes the edit. `ok` is false when the patch adds an error or
+ * makes one worse; errors that were there before do not block an edit.
  */
-export function applyPatch(ir, patch, buildContext = {}) {
-  const plan = planPatch(ir, patch, buildContext);
-  if (!plan.ok) {
+export function planPatch(ir, patch, buildContext = {}) {
+  const context = checkContext(buildContext);
+  const doc = parseIR(ir);
+  const beforeHash = canonicalJsonHash(doc);
+  readOps(patch);
+  if (patch.baseRevision !== undefined && patch.baseRevision !== doc.revision) {
     return {
       ok: false,
-      ir,
+      baseRevision: doc.revision,
+      nextRevision: doc.revision,
+      beforeHash,
+      afterHash: beforeHash,
+      geometryRebuilt: [],
+      geometryUnchanged: Object.keys(doc.base).sort(),
+      materialsUpdated: [],
+      collisionRebuilt: [],
+      savesAffected: [],
+      conflicts: [{
+        code: 'REVISION_MISMATCH',
+        severity: 'error',
+        expectedRevision: doc.revision,
+        receivedRevision: patch.baseRevision,
+        message: `Patch baseRevision (${patch.baseRevision}) does not match the document revision (${doc.revision})`,
+        remediations: [],
+      }],
+      remediations: [],
       inversePatch: null,
-      conflicts: plan.conflicts,
-      remediations: plan.remediations,
-      plan,
+      resolvedScene: null,
+      candidateIR: null,
     };
   }
+  return plan(doc, beforeHash, patch, context, solveIR(doc, context), true);
+}
+
+/** Apply a patch when its plan is ok. `ir` is never changed; a refused patch returns it as it was with `ok: false`. */
+export function applyPatch(ir, patch, buildContext = {}) {
+  const result = planPatch(ir, patch, buildContext);
   return {
-    ok: true,
-    ir: plan.candidateIR,
-    inversePatch: plan.inversePatch,
-    conflicts: [],
-    remediations: [],
-    plan,
+    ok: result.ok,
+    ir: result.ok ? result.candidateIR : ir,
+    inversePatch: result.ok ? result.inversePatch : null,
+    conflicts: result.ok ? [] : result.conflicts,
+    remediations: result.remediations,
+    plan: result,
   };
 }
 
-/**
- * Losslessly undo a previously applied patch using its generated `inversePatch`.
- * Guarantees exact restoration of prior IR state and identical `hashIR(undone.ir)`.
- */
-export function undoPatch(ir, inversePatch, buildContext = {}) {
-  if (!inversePatch || inversePatch.kind !== 'inverse') {
-    throw new Error('undoPatch requires a valid inversePatch returned by applyPatch/planPatch');
+/** Undo an applied patch with its `inversePatch`. The result has exactly the hash the document had before the patch. */
+export function undoPatch(ir, inversePatch) {
+  if (inversePatch?.kind !== 'inverse' || !isObject(inversePatch.restore)) {
+    throw new TypeError('undoPatch needs the inversePatch that applyPatch or planPatch returned');
   }
-  const beforeHash = hashIR(ir);
-  if (!buildContext.force) {
-    if (inversePatch.fromRevision !== ir.revision) {
-      return {
-        ok: false,
-        ir,
-        beforeHash,
-        afterHash: beforeHash,
-        exactMatch: false,
-        error: `Cannot undo patch from revision ${inversePatch.fromRevision} when IR is at revision ${ir.revision}`,
-      };
-    }
-    if (inversePatch.expectedBeforeHash && beforeHash !== inversePatch.expectedBeforeHash) {
-      return {
-        ok: false,
-        ir,
-        beforeHash,
-        afterHash: beforeHash,
-        exactMatch: false,
-        error: `Cannot undo patch "${inversePatch.patchId}": document hash (${beforeHash}) does not match expectedBeforeHash (${inversePatch.expectedBeforeHash})`,
-      };
+  const { patchId, fromRevision, toRevision, expectedBeforeHash, restoredHash, restore } = inversePatch;
+  const doc = parseIR(ir);
+  const beforeHash = canonicalJsonHash(doc);
+  const refuse = (error) => ({ ok: false, ir, beforeHash, afterHash: beforeHash, exactMatch: false, error });
+  if (fromRevision !== doc.revision) {
+    return refuse(`Cannot undo patch "${patchId}": it led to revision ${fromRevision}, the document is at revision ${doc.revision}`);
+  }
+  if (beforeHash !== expectedBeforeHash) {
+    return refuse(`Cannot undo patch "${patchId}": the document (${beforeHash}) is not the one the patch produced (${expectedBeforeHash})`);
+  }
+  for (const layer of ['base', 'pins', 'tombstones']) {
+    for (const [id, value] of Object.entries(restore[layer] ?? {})) {
+      if (value === null) delete doc[layer][id];
+      else doc[layer][id] = clone(value);
     }
   }
-
-  const restored = deepClone(ir);
-  const dummyInverse = [];
-  const dummyImpact = { geometryRebuilt: new Set(), materialsUpdated: new Set(), collisionRebuilt: new Set() };
-
-  for (const op of inversePatch.ops) {
-    executeOp(restored, op, dummyInverse, dummyImpact);
-  }
-  const pops = inversePatch.popPatchCount ?? 1;
-  if (pops > 0 && restored.patches.length >= pops) {
-    restored.patches.splice(restored.patches.length - pops, pops);
-  }
-  restored.revision = inversePatch.toRevision;
-
-  const afterHash = hashIR(restored);
-  return {
-    ok: true,
-    ir: restored,
-    beforeHash,
-    afterHash,
-    exactMatch: afterHash === inversePatch.restoredHash,
-  };
+  if (restore.constraints) doc.layout.constraints = clone(restore.constraints);
+  doc.patches.pop();
+  doc.revision = toRevision;
+  const afterHash = canonicalJsonHash(doc);
+  if (afterHash !== restoredHash) return refuse(`Cannot undo patch "${patchId}": its restore record does not lead back to ${restoredHash}`);
+  return { ok: true, ir: doc, beforeHash, afterHash, exactMatch: true };
 }
 
 // ============================================================================

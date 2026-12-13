@@ -1,7 +1,8 @@
 // @gelatin/engine/agent — AI Agent Interface: Physical/Spatial/Optical Linter,
 // offline local MCP server, and compact output formatter.
 
-export { lintScene, materializeIRToScene, validateIRDocument } from './linter.mjs';
+export { lintScene } from './linter.mjs';
+export { materializeIRToScene } from '../ir/scene.mjs';
 export {
   startMcpServer,
   handleMcpRequest,

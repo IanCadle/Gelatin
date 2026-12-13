@@ -19,7 +19,6 @@ import {
 import {
   lintScene,
   materializeIRToScene,
-  validateIRDocument,
   startMcpServer,
   formatCompactResult,
   MCP_LIMITS,
@@ -291,11 +290,6 @@ async function cmdStills(rest) {
   );
   let scene;
   if (isIR) {
-    const diags = validateIRDocument(data, { maxParts: MCP_LIMITS.maxParts });
-    const firstErr = diags.find((d) => d.severity === 'error');
-    if (firstErr) {
-      throw new Error(`${firstErr.code}: ${firstErr.message}`);
-    }
     scene = materializeIRToScene(data);
   } else {
     const objs = data.objects ?? data.nodes;

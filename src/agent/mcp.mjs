@@ -20,12 +20,9 @@ import {
   encodePNG,
 } from '../viewer/index.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
-import {
-  lintScene,
-  materializeIRToScene,
-  CANONICAL_GENERATORS,
-  GENERATOR_LIMITS,
-} from './linter.mjs';
+import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
+import { materializeIRToScene } from '../ir/scene.mjs';
+import { lintScene } from './linter.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_SERVER_INFO = Object.freeze({
@@ -670,7 +667,7 @@ async function toolRenderStill(args = {}, ctx = {}) {
 
   const isIR = target.schema === IR_SCHEMA || (target.base && typeof target.base === 'object' && !Array.isArray(target.base));
   const renderable = isIR
-    ? materializeIRToScene(target, { camera: args.camera, environment: args.environment })
+    ? materializeIRToScene(target)
     : target;
 
   const cam = args.camera ?? renderable.camera ?? null;
