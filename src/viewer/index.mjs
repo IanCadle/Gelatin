@@ -189,6 +189,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     quality: qKey, shadowSize: opts.shadowSize ?? q.shadowSize, softwareMaxDim: opts.softwareMaxDim ?? q.softwareMaxDim,
     environment: opts.environment, antialias: opts.antialias, powerPreference: opts.powerPreference,
     extraFieldMaterials: opts.extraFieldMaterials, msaa: opts.msaa, ssao: opts.ssao, ssgi: opts.ssgi,
+    ssr: opts.ssr, taa: opts.taa, shadows: opts.shadows, prewarmPipelines: opts.prewarmPipelines, gpu: opts.gpu,
   };
 
   let renderer = null, activeBackend = null;
@@ -249,10 +250,20 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     updateLights: fwdV('updateLights'),
     setLights: fwdV('setLights'),
     whenTexturesReady() { return disposed || !renderer.whenTexturesReady ? Promise.resolve() : renderer.whenTexturesReady().then(() => { dirty = true; }); },
+    whenHdriReady() { return disposed || !renderer.whenHdriReady ? Promise.resolve() : renderer.whenHdriReady().then(() => { dirty = true; }); },
+    setHDRI(src, hOpts) { if (disposed || !renderer.setHDRI) return Promise.resolve(null); dirty = true; return renderer.setHDRI(src, hOpts).then((r) => { dirty = true; return r; }); },
+    setTAA(en) { if (disposed || !renderer.setTAA) return Promise.resolve(); dirty = true; return renderer.setTAA(en); },
+    setSSR(en, st) { if (disposed || !renderer.setSSR) return Promise.resolve(); dirty = true; return renderer.setSSR(en, st); },
+    resetTAA: fwdV('resetTAA'),
     getMainSceneBindGroupLayout() { return renderer.getMainSceneBindGroupLayout?.() ?? null; },
     getMainSceneBindGroup() { return renderer.getMainSceneBindGroup?.() ?? null; },
     getFrameBuffer() { return renderer.getFrameBuffer?.() ?? null; },
     getMsaaCount() { return renderer.getMsaaCount?.() ?? 1; },
+    requestDepthResolve(en = true) { renderer.requestDepthResolve?.(en); },
+    getResolvedDepthView() { return renderer.getResolvedDepthView?.() ?? null; },
+    getPrevViewProj() { return renderer.getPrevViewProj?.() ?? null; },
+    hasValidPrevDepth() { return renderer.hasValidPrevDepth?.() ?? false; },
+    expandShadowBounds: fwdV('expandShadowBounds'),
     updateSkinMatrices: fwdB('updateSkinMatrices'),
     updateMorphWeights: fwdB('updateMorphWeights'),
     async runGpuBenchmark(frames = 120) {
@@ -273,6 +284,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
     addComputePass: fwdP('addComputePass'),
     addRenderPass: fwdP('addRenderPass'),
+    addShadowPass: fwdP('addShadowPass'),
     removeCustomPass: fwdV('removeCustomPass'),
     clearCustomPasses: fwdV('clearCustomPasses'),
     frame(bOrP = null, pad = 1.25) {

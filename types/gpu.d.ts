@@ -48,13 +48,13 @@ declare global {
   interface GPUMultisampleState {}
 }
 
-export declare const FRAME_UNIFORM_BYTES: 1184;
+export declare const FRAME_UNIFORM_BYTES: 1280;
 export declare const MATERIAL_GPU_BYTES: 160;
 export declare const CULL_UNIFORM_BYTES: 144;
 export declare const BLOOM_UNIFORM_BYTES: 32;
 export declare const MAX_CLUSTER_LIGHTS: 256;
 export declare const CLUSTER_COUNT: 2304;
-export declare const CLUSTER_MAX_LIGHTS: 32;
+export declare const CLUSTER_MAX_LIGHTS: 64;
 export declare const PBR_TEX_SIZE: 512;
 export declare const PBR_TEX_MIPS: 10;
 export declare const PBR_BASE_LAYER_COUNT: 10;
@@ -148,8 +148,60 @@ export interface EnvironmentConfig {
   bloomThreshold?: number;
   vignette?: number;
   shadowStrength?: number;
+  ssrStrength?: number;
+  hdri?: HdriSource | null;
+  hdriIntensity?: number;
+  hdriRotation?: number;
+  hdriBackground?: boolean;
   softboxes?: StudioSoftbox[];
   lights?: LightDesc[];
+}
+
+export interface HdriImageData {
+  width: number;
+  height: number;
+  data: Float32Array | Uint16Array;
+  exposure?: number;
+  gamma?: number;
+}
+
+export type HdriSource = string | ArrayBuffer | Uint8Array | HdriImageData;
+
+export interface HdriEnvironment {
+  envTex: GPUTexture;
+  envView: GPUTextureView;
+  irrTex: GPUTexture;
+  irrView: GPUTextureView;
+  sampler: GPUSampler;
+  width: number;
+  height: number;
+  mipCount: number;
+  isActive: boolean;
+  bakeTimeMs?: number;
+  destroy(): void;
+}
+
+export interface CustomShadowPassDesc {
+  id: string;
+  wgsl: string;
+  vertexEntry?: string;
+  fragmentEntry?: string;
+  vertexBuffers?: GPUVertexBufferLayout[];
+  bindGroupLayoutEntries?: GPUBindGroupLayoutEntry[];
+  topology?: 'point-list' | 'line-list' | 'line-strip' | 'triangle-list' | 'triangle-strip';
+  cullMode?: 'none' | 'front' | 'back';
+  frontFace?: 'ccw' | 'cw';
+  createResources?: (ctx: CustomPassContext) => CustomPassResources;
+  draw?: (pass: GPURenderPassEncoder, ctx: CustomRenderPassDrawContext & { cascadeIndex: number }) => void;
+}
+
+export interface CustomShadowPassHandle {
+  id: string;
+  kind: 'shadow';
+  pipeline: GPURenderPipeline;
+  bindGroupLayout: GPUBindGroupLayout | null;
+  draw: CustomShadowPassDesc['draw'] | null;
+  resources: CustomPassResources;
 }
 
 /** Dynamic point or spot light supported by the clustered / forward+ lighting pipeline (up to 64 lights). */
@@ -410,6 +462,11 @@ export interface WebGpuCinemaRendererOptions {
   msaa?: 1 | 4;
   ssao?: boolean;
   ssgi?: boolean;
+  ssr?: boolean;
+  taa?: boolean;
+  shadows?: boolean;
+  prewarmPipelines?: readonly string[];
+  gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   shadowSize?: number;
   powerPreference?: 'high-performance' | 'low-power';
   environment?: EnvironmentConfig | EnvironmentPresetName;
@@ -537,7 +594,24 @@ export declare class WebGpuCinemaRenderer {
   setScene(scene: RenderSceneInput): void | Promise<void>;
   /** Wait until all asynchronous external material texture uploads have completed. */
   whenTexturesReady(): Promise<void>;
-  /** Return the main scene bind group layout (group 0: frame uniforms, materials, textures, lights). */
+  /** Wait until asynchronous HDRI PMREM & irradiance baking completes. */
+  whenHdriReady(): Promise<HdriEnvironment | null>;
+  /** Load a Radiance `.hdr` URL/buffer or float32 equirectangular HDRI for GPU PMREM specular + diffuse IBL. */
+  setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
+  /** Toggle Temporal Anti-Aliasing (Halton-16 jitter + Catmull-Rom YCoCg variance clipping). */
+  setTAA(enabled: boolean): Promise<void>;
+  /** Toggle Screen-Space Reflections (half-res ray-march + binary refinement). */
+  setSSR(enabled: boolean, strength?: number): Promise<void>;
+  /** Reset TAA temporal history buffer (e.g., on camera teleport/cut). */
+  resetTAA(): void;
+  /** Expand 2-cascade shadow map bounds to enclose custom GPU-driven geometry (e.g. meshlets). */
+  expandShadowBounds(center: Vec3, radius: number): void;
+  /** Request resolved single-sample reversed-Z depth every frame (used by Hi-Z occlusion culling). */
+  requestDepthResolve(enable?: boolean): void;
+  getResolvedDepthView(): GPUTextureView | null;
+  getPrevViewProj(): Float32Array;
+  hasValidPrevDepth(): boolean;
+  /** Return the main scene bind group layout (group 0: frame uniforms, materials, textures, lights, HDRI). */
   getMainSceneBindGroupLayout(): GPUBindGroupLayout | null;
   /** Return the active main scene bind group for custom render passes sharing Gelatin lighting/PBR state. */
   getMainSceneBindGroup(): GPUBindGroup | null;
@@ -561,6 +635,8 @@ export declare class WebGpuCinemaRenderer {
   addComputePass(id: string, opts: Omit<CustomComputePassDesc, 'id'>): CustomComputePassHandle;
   addRenderPass(desc: CustomRenderPassDesc): CustomRenderPassHandle;
   addRenderPass(id: string, opts: Omit<CustomRenderPassDesc, 'id'>): CustomRenderPassHandle;
+  addShadowPass(desc: CustomShadowPassDesc): CustomShadowPassHandle;
+  addShadowPass(id: string, opts: Omit<CustomShadowPassDesc, 'id'>): CustomShadowPassHandle;
   removeCustomPass(id: string): void;
   clearCustomPasses(): void;
   render(camera: RenderCameraInput, timeSec?: number): void;
@@ -638,6 +714,14 @@ export declare function sampleOceanHeight(x: number, z: number, time?: number, w
 /** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): OceanState;
 
+export declare function isHDR(bytes: ArrayBuffer | Uint8Array): boolean;
+export declare function parseHDR(input: ArrayBuffer | Uint8Array): HdriImageData & { data: Float32Array; exposure: number; gamma: number };
+export declare function encodeHDR(width: number, height: number, rgbaFloat32: Float32Array): Uint8Array;
+export declare function createProceduralStudioHDRI(width?: number, height?: number, opts?: Record<string, unknown>): { width: number; height: number; data: Float32Array };
+export declare function float32ToFloat16Array(f32: Float32Array): Uint16Array;
+export declare function createDefaultHdriFallback(device: GPUDevice): HdriEnvironment;
+export declare function createHdriEnvironment(device: GPUDevice, source: HdriSource, opts?: { size?: number }): Promise<HdriEnvironment>;
+
 export declare const BAKE_BUILTIN_WGSL: string;
 export declare const BAKE_NORMAL_WGSL: string;
 export declare const MIP_DOWNSAMPLE_WGSL: string;
@@ -656,6 +740,8 @@ export declare const WATER_WGSL: string;
 export declare const GLASS_WGSL: string;
 export declare const CLUSTER_LIGHTS_WGSL: string;
 export declare const CULL_COMPUTE_WGSL: string;
+export declare const SSR_WGSL: string;
+export declare const TAA_WGSL: string;
 export declare const BLOOM_WGSL: string;
 export declare const COMPOSITE_AGX_WGSL: string;
 export declare const PICK_MESH_WGSL: string;

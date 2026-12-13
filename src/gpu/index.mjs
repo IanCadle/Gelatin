@@ -25,6 +25,16 @@ export {
 } from './pbr-baker.mjs';
 
 export {
+  isHDR,
+  parseHDR,
+  encodeHDR,
+  createProceduralStudioHDRI,
+  float32ToFloat16Array,
+  createDefaultHdriFallback,
+  createHdriEnvironment,
+} from './hdri.mjs';
+
+export {
   sampleOceanHeight,
   sampleOceanState,
   OCEAN_WAVES,
@@ -51,6 +61,8 @@ export {
   GLASS_WGSL,
   CLUSTER_LIGHTS_WGSL,
   CULL_COMPUTE_WGSL,
+  SSR_WGSL,
+  TAA_WGSL,
   BLOOM_WGSL,
   COMPOSITE_AGX_WGSL,
   PICK_MESH_WGSL,

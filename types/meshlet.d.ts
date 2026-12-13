@@ -1,6 +1,7 @@
 /**
  * @module @gelatin/engine/meshlet
- * Nanite-style GPU Cluster-LOD (DAG) Meshlet builder, 1:1 CPU reference cut evaluator,
+ * Nanite-style GPU Cluster-LOD (DAG) Meshlet builder (Garland-Heckbert QEM edge-collapse),
+ * 1:1 CPU reference cut evaluator, full PBR/CSM shadow casting, toggleable GPU Hi-Z occlusion culling,
  * procedural high-poly meshlet benchmark generator, and baseline WebGPU 1.0 indirect-draw runtime.
  */
 
@@ -15,6 +16,7 @@ export declare const MESHLET_DESC_BYTES: 80;
 export declare const MESHLET_INSTANCE_BYTES: 96;
 
 export type MeshletVizMode = 'beauty' | 'clusters' | 'meshlets' | 'nanite' | 'lod' | 'heatmap' | 0 | 1 | 2;
+export type MeshletColorInput = Vec3 | readonly number[] | string | number;
 
 export declare const MESHLET_VIZ_MODES: Readonly<{
   beauty: 0;
@@ -22,16 +24,27 @@ export declare const MESHLET_VIZ_MODES: Readonly<{
   lod: 2;
 }>;
 
+export declare const MESHLET_OBJECT_CULL_WGSL: string;
 export declare const MESHLET_CULL_WGSL: string;
+export declare const MESHLET_SHADOW_WGSL: string;
 export declare const MESHLET_RENDER_WGSL: string;
+export declare const HIZ_COPY_WGSL: string;
+export declare const HIZ_DOWN_WGSL: string;
 
 export interface MeshletBuildOptions {
   /** Maximum triangles per meshlet cluster (`4..128`, default `64`). */
   maxTrisPerMeshlet?: number;
-  /** Maximum hierarchy LOD levels to construct (`1..8`, default `4`). */
+  /** Maximum hierarchy LOD levels to construct (`1..8`, default `7`). */
   maxLodLevels?: number;
-  /** Target triangle reduction ratio per LOD step (`0.25..0.75`, default `0.5`). */
+  /** Optional uniform triangle reduction ratio per LOD step (`0.25..0.75`). */
   targetReduction?: number;
+}
+
+export interface MeshletLodRange {
+  readonly start: number;
+  readonly count: number;
+  readonly minErr: number;
+  readonly maxParentErr: number;
 }
 
 export interface MeshletHierarchyStats {
@@ -57,6 +70,7 @@ export interface MeshletAsset {
   readonly meshletDescriptors: Float32Array;
   readonly meshletDescriptorsU32: Uint32Array;
   readonly maxTrisPerMeshlet: number;
+  readonly lodRanges: MeshletLodRange[];
   readonly bounds: Bounds;
   readonly stats: MeshletHierarchyStats;
 }
@@ -71,8 +85,19 @@ export interface MeshletInstanceDesc {
   quat?: Quat;
   scale?: Vec3 | number;
   matrix?: NumericArray;
+  /** Scene or local material index (default `0`). */
   materialId?: number;
+  /** Alias for `materialId`. */
   materialIndex?: number;
+  /** Optional per-instance linear/hex/sRGB base color override (packed into GPU instance slot). */
+  color?: MeshletColorInput;
+  baseColor?: MeshletColorInput;
+  albedo?: MeshletColorInput;
+  /** Optional per-instance roughness override (`0.03..0.98`). */
+  roughness?: number;
+  /** Optional per-instance metallic override (`0..1`). */
+  metallic?: number;
+  metalness?: number;
   pickId?: number;
   errorScale?: number;
   lodBias?: number;
@@ -123,6 +148,7 @@ export interface MeshletStats {
   readonly culledFrustum: number;
   readonly culledCone: number;
   readonly culledLod: number;
+  readonly culledOcclusion: number;
   readonly perLodVisible: [number, number, number, number];
 }
 
@@ -146,6 +172,14 @@ export interface MeshletAttachOptions {
   enableLodCut?: boolean;
   forcedLod?: number;
   maxDrawDist?: number;
+  /** Cast 2-cascade CSM shadows from visible meshlets via `addShadowPass` (default `true`). */
+  castShadow?: boolean;
+  /** Enable prev-frame Reversed-Z GPU Hi-Z occlusion culling (default `false`). */
+  occlusionCulling?: boolean;
+  /** Read PBR materials & textures from the renderer's `@group(0)` scene buffer (default `true` unless `materials` is supplied). */
+  useSceneMaterials?: boolean;
+  /** Face culling mode for meshlet render & shadow passes (default `'back'`). */
+  cullMode?: 'none' | 'front' | 'back';
 }
 
 export interface MeshletRuntimeState {
@@ -156,12 +190,15 @@ export interface MeshletRuntimeState {
   enableLodCut: boolean;
   forcedLod: number;
   maxDrawDist: number;
+  castShadow: boolean;
+  occlusionCulling: boolean;
+  useSceneMaterials: boolean;
   attached: boolean;
   instanceCount: number;
   totalClusters: number;
 }
 
-/** Live GPU runtime controller managing compute Cluster-LOD culling and single-indirect-draw meshlet rendering. */
+/** Live GPU runtime controller managing compute Cluster-LOD culling, Hi-Z occlusion, CSM shadow casting, and indirect rendering. */
 export interface MeshletRuntimeController {
   readonly attached: boolean;
   readonly totalClusters: number;
@@ -171,6 +208,8 @@ export interface MeshletRuntimeController {
   setFrustumCull(enabled: boolean): boolean;
   setLodCut(enabled: boolean): boolean;
   setForcedLod(lod: number | null): number;
+  setCastShadow(enabled: boolean): boolean;
+  setOcclusionCulling(enabled: boolean): boolean;
   updateInstances(nextInstances: readonly MeshletInstanceDesc[]): void;
   updateMaterial(index: number, desc: Partial<PbrMaterialDesc>): boolean;
   getState(): MeshletRuntimeState;
@@ -195,7 +234,7 @@ export interface HighPolyMeshletDemoOptions {
   segmentsV?: number;
 }
 
-/** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG from any `MeshData`. */
+/** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG using Garland-Heckbert QEM simplification. */
 export declare function buildMeshletHierarchy(mesh: MeshData, opts?: MeshletBuildOptions): MeshletAsset;
 
 /** Deterministically evaluate the exact Cluster-LOD DAG cut on CPU (1:1 mirror of `MESHLET_CULL_WGSL`). */
@@ -210,6 +249,11 @@ export declare function evaluateMeshletCutCPU(
 export declare function attachMeshletRuntime(
   renderer: ViewerHandle | WebGpuCinemaRenderer,
   opts: MeshletAttachOptions,
+): MeshletRuntimeController;
+export declare function attachMeshletRuntime(
+  renderer: ViewerHandle | WebGpuCinemaRenderer,
+  assetOrAssets: MeshletAsset | readonly MeshletAsset[],
+  opts?: Omit<MeshletAttachOptions, 'asset' | 'assets'>,
 ): MeshletRuntimeController;
 
 /** Generate a zero-asset 100K–500K+ triangle procedural sculpture or canyon mesh for meshlet benchmarking. */

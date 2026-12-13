@@ -1,4 +1,4 @@
-# Gelatin 4 (@gelatin/engine) — LLM Mastery Cookbook (26 Verified Recipes)
+# Gelatin 4 (@gelatin/engine) — LLM Mastery Cookbook (30 Verified Recipes)
 
 ESM, right-handed Y-up metres, CCW outward winding, zero external assets.
 - `fbm`, `ridged`, `noise`/`noise3D`, `voronoi` return `[0, 1]`.
@@ -326,4 +326,52 @@ const still = renderSoftware(scene, { eye: [4, 2.5, 5], target: [0, 0.8, 0] }, {
 const cov = analyzeCoverage(still.pickIds, still.idMap);
 await fs.writeFile('proof.png', encodePNG(still.rgba, still.width, still.height));
 // CLI: node gelatin.mjs check scene.ir.json && node gelatin.mjs stills scene.ir.json --out ./out
+```
+
+### 27. Real Radiance `.hdr` HDRI Lighting with GPU PMREM IBL
+```js
+import { mountViewer, createScene, geom } from '@gelatin/engine';
+import { createProceduralStudioHDRI } from '@gelatin/engine/gpu';
+const scene = createScene({ preset: 'studio' });
+scene.add('chrome', geom.sphere(0.8, 48, 32), { id: 'chrome', albedo: [0.95, 0.96, 0.98], metallic: 1.0, roughness: 0.08 });
+const viewer = await mountViewer('#stage', scene, { autoFrame: true });
+// Pass a `.hdr` URL, ArrayBuffer/Uint8Array, or parsed { width, height, data }:
+await viewer.setHDRI('/env/studio_4k.hdr', { intensity: 1.2, rotation: 0.4, background: true });
+// Or generate a zero-network HDRI procedurally on CPU: await viewer.setHDRI(createProceduralStudioHDRI(256, 128));
+```
+
+### 28. Temporal Anti-Aliasing (TAA) & Screen-Space Reflections (SSR)
+```js
+const viewer = await mountViewer('#stage', scene, { quality: 'cinema', continuous: true });
+viewer.setSSR(true, 0.85); // glossy surfaces reflect real screen-space geometry (zero extra MRTs)
+viewer.setTAA(true);       // Halton-16 jitter + reversed-Z world reprojection + YCoCg variance clamp
+// Call viewer.resetTAA() after an instantaneous camera teleport to avoid ghosting.
+```
+
+### 29. Textured, Shadow-Casting & Hi-Z Occluded Nanite Meshlets
+```js
+import { buildMeshletHierarchy, attachMeshletRuntime, createHighPolyMeshletDemoMesh } from '@gelatin/engine/meshlet';
+const asset = buildMeshletHierarchy(createHighPolyMeshletDemoMesh({ targetTriangles: 125000 }), { maxTrisPerMeshlet: 64, maxLodLevels: 7 });
+const mats = [
+  { texture: 'titanium', albedo: [0.65, 0.72, 0.80], metallic: 0.92, roughness: 0.24 },
+  { texture: 'basalt', albedo: [0.46, 0.43, 0.39], metallic: 0.0, roughness: 0.74 },
+];
+const ctrl = attachMeshletRuntime(viewer, {
+  assets: [asset], materials: mats, instances: [{ pos: [0, 2, 0], materialId: 0 }, { pos: [5, 2, -6], materialId: 1 }],
+  errorThresholdPx: 1.5, castShadow: true, occlusionCulling: true, // 2-cascade CSM + GPU Hi-Z occlusion culling
+});
+console.log(await ctrl.readStats()); // { visibleClusters, culledOcclusion, drawCalls: 1 }
+```
+
+### 30. Loading KTX2 + Meshopt + Quantized Compressed GLBs
+```js
+import { loadGLB } from '@gelatin/engine/gltf';
+// Native zero-dep support for EXT_meshopt_compression, KHR_mesh_quantization & KHR_texture_basisu (KTX2):
+const asset = await loadGLB('/models/compressed-asset.glb', {
+  // Optional hooks only needed if asset uses BasisLZ/UASTC KTX2 transcoding or KHR_draco_mesh_compression:
+  // ktx2Transcoder: async (ktx2) => ({ width: ktx2.pixelWidth, height: ktx2.pixelHeight, rgba }),
+  // dracoDecoder: async (bytes, prim) => ({ positions, normals, uvs, indices }),
+});
+await viewer.setScene(asset.scene, { autoFrame: true });
+await viewer.whenTexturesReady();
 ```

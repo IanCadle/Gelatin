@@ -72,16 +72,22 @@ const LOSSY_CATALOG = [
     note: 'GLSL-only custom shaders need porting to unified field expressions or baseline WGSL custom render passes.',
   },
   {
-    api: 'PMREMGenerator / HDRI Loader',
+    api: 'PMREMGenerator / RGBELoader',
     re: /\b(?:PMREMGenerator|RGBELoader|EXRLoader)\b/g,
-    target: 'Procedural cinema IBL presets (ENVIRONMENT_PRESETS: studio, coastal, dawn, dusk, night, alpine)',
-    note: 'External HDRI files are replaced by zero-byte analytical atmospheric/softbox studio lighting.',
+    target: 'viewer.setHDRI(urlOrHdrBuffer) / setEnvironment({ hdri }) GPU Compute PMREM + Diffuse Irradiance IBL',
+    note: 'Radiance .hdr (RGBE RLE) files and float equirectangular HDRIs bake directly on WebGPU compute into 6-mip GGX specular + irradiance IBL, alongside zero-byte procedural presets.',
+  },
+  {
+    api: 'KTX2Loader / MeshoptDecoder',
+    re: /\b(?:KTX2Loader|MeshoptDecoder)\b/g,
+    target: 'Built-in @gelatin/engine/gltf (EXT_meshopt_compression, KHR_mesh_quantization, KHR_texture_basisu / KTX2)',
+    note: 'Gelatin 4 decodes meshopt vertex/index buffers, quantized attributes, and KTX2 containers natively with zero external WASM dependencies (pass optional ktx2Transcoder for BasisLZ/UASTC).',
   },
   {
     api: 'TextureLoader / CanvasTexture',
     re: /\b(?:TextureLoader|CanvasTexture|DataTexture)\b/g,
-    target: 'defineMaterial() + bakeProceduralMaterialArrays() Texture2DArray',
-    note: 'Static external bitmaps should be converted to procedural field expressions baked into GPU Texture2DArray slices.',
+    target: 'material.{baseColorTexture, normalTexture, metallicRoughnessTexture} or defineMaterial() GPU Texture2DArray',
+    note: 'External bitmaps, glTF/KTX2 textures, and procedural field expressions bind directly into GPU Texture2DArray slices.',
   },
   {
     api: 'Manual position.set / coordinates',
@@ -99,9 +105,9 @@ const LOSSY_CATALOG = [
 
 const UNSUPPORTED_CATALOG = [
   {
-    api: 'DRACOLoader / KTX2Loader',
-    re: /\b(?:DRACOLoader|KTX2Loader|MeshoptDecoder)\b/g,
-    workaround: 'Decompress Draco/KTX2 offline to standard GLB 2.0 for @gelatin/engine/gltf, or use procedural field materials + Rust SIMD128 geometry.',
+    api: 'DRACOLoader',
+    re: /\bDRACOLoader\b/g,
+    workaround: 'Pass { dracoDecoder } to loadGLB() or re-compress with gltfpack (EXT_meshopt_compression + KHR_mesh_quantization, natively supported with zero deps).',
   },
   {
     api: 'FBXLoader / OBJLoader / USDZLoader',

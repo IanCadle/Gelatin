@@ -6,15 +6,19 @@ import {
 import {
   bakeProceduralMaterialArrays, resolveTextureLayer, resolveExternalTexSource, createExternalMaterialArrays,
 } from './pbr-baker.mjs';
+import { createDefaultHdriFallback, createHdriEnvironment } from './hdri.mjs';
 import {
   FRAME_UNIFORM_BYTES, MATERIAL_GPU_BYTES, CULL_UNIFORM_BYTES, BLOOM_UNIFORM_BYTES,
   SSAO_BLUR_UNIFORM_BYTES, SKIN_META_BYTES, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS,
   AOV_MODES, ENV_MODES, SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_WGSL, SKY_WGSL,
   PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL, WATER_WGSL, GLASS_WGSL,
   CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,
-  BLOOM_WGSL, COMPOSITE_AGX_WGSL, PICK_MESH_WGSL, PICK_SKINNED_WGSL, PICK_SCATTER_WGSL,
+  SSR_WGSL, TAA_WGSL, BLOOM_WGSL, COMPOSITE_AGX_WGSL, PICK_MESH_WGSL, PICK_SKINNED_WGSL, PICK_SCATTER_WGSL,
   buildCustomFieldPbrWgsl,
 } from './shaders.mjs';
+
+const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
+const HALTON_Y = [0.333333, 0.666667, 0.111111, 0.444444, 0.777778, 0.222222, 0.555556, 0.888889, 0.037037, 0.37037, 0.703704, 0.148148, 0.481481, 0.814815, 0.259259, 0.592593];
 
 const MAX_U_LIGHTS = 8;
 const SKIN_VB_BYTES = 24;
@@ -184,14 +188,21 @@ export class WebGpuCinemaRenderer {
     this._msaa = (opts.antialias === false || opts.msaa === 1) ? 1 : 4;
     this._ssao = opts.ssao !== false;
     this._ssgi = opts.ssgi !== false;
+    this._ssr = opts.ssr === true;
+    this._taa = opts.taa === true;
+    this._shadows = opts.shadows !== false;
     this._shSz = clampV(Number(opts.shadowSize) || 1536, 512, 2048);
     this._rt = {}; this._bgl = {}; this._pl = {}; this._pipelines = {}; this._bg = {};
     this._sGen = 0; this._texP = Promise.resolve();
+    this._hdriFallback = null; this._hdriEnv = null; this._hdriP = Promise.resolve(); this._hdriGen = 0;
+    this._hdriIntensity = 1; this._hdriRotation = 0; this._hdriBg = true;
+    this._taaReset = true; this._taaIdx = 0; this._prevDepthValid = false; this._extDepthReq = 0;
+    this._prevVpM = new Float32Array(16); this._unjitVpM = new Float32Array(16); this._hasPrevVp = false;
     this._skins = []; this._mMap = new Map(); this._cfp = new Map();
     this._mCache = []; this._slices = []; this._scatterLayers = []; this._centers = [];
     this._idMap = new Map(); this._idxMap = new Map();
     this._shBnd = { center: [0, 0, 0], radius: 35 };
-    this._cp = new Map(); this._rp = new Map();
+    this._cp = new Map(); this._rp = new Map(); this._sp = new Map();
     this._bO = []; this._bC = []; this._bW = []; this._bSO = []; this._bSC = []; this._bP = [];
     this._dSO = []; this._dSC = []; this._dCF = []; this._dG = []; this._dSP = [];
     this._env = { ...ENVIRONMENT_PRESETS.coastal, sunDir: sunDirFromAngles(28, 42) };
@@ -214,7 +225,8 @@ export class WebGpuCinemaRenderer {
     this._telemetry = {
       backend: 'webgpu', fps: 0, frameMsP50: 0, frameMsP95: 0, cpuSubmitMs: 0,
       drawCalls: 0, triangles: 0, totalInstances: 0, culledInstances: 0, customPasses: 0,
-      vramEstimateMB: 0, aovMode: 'beauty', msaa: this._msaa, ssao: this._ssao, ssgi: this._ssgi, shadowCascades: 2,
+      vramEstimateMB: 0, aovMode: 'beauty', msaa: this._msaa, ssao: this._ssao, ssgi: this._ssgi,
+      ssr: this._ssr, taa: this._taa, hdri: false, shadowCascades: 2,
     };
   }
 
@@ -225,9 +237,9 @@ export class WebGpuCinemaRenderer {
   capabilities() {
     return {
       backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: this._shSz,
-      msaa: this._msaa, ssao: this._ssao, ssgi: this._ssgi, computePasses: true, skinning: true,
-      liveFieldMaterials: true, clusteredLighting: true, maxLights: MAX_CLUSTER_LIGHTS,
-      externalTextures: true, autoInstancing: true, aovModes: Object.keys(AOV_MODES),
+      msaa: this._msaa, ssao: this._ssao, ssgi: this._ssgi, ssr: true, taa: true, hdri: true,
+      computePasses: true, skinning: true, liveFieldMaterials: true, clusteredLighting: true,
+      maxLights: MAX_CLUSTER_LIGHTS, externalTextures: true, autoInstancing: true, aovModes: Object.keys(AOV_MODES),
     };
   }
 
@@ -236,6 +248,74 @@ export class WebGpuCinemaRenderer {
   getFrameBuffer() { return this._frameBuffer ?? null; }
   getMsaaCount() { return this._msaa; }
   whenTexturesReady() { return this._texP ?? Promise.resolve(); }
+  whenHdriReady() { return this._hdriP ?? Promise.resolve(); }
+  requestDepthResolve(enable = true) { this._extDepthReq = Math.max(0, this._extDepthReq + (enable ? 1 : -1)); }
+  getResolvedDepthView() { return this._rt?.odv ?? null; }
+  getPrevViewProj() { return this._prevVpM; }
+  hasValidPrevDepth() { return Boolean(this._prevDepthValid && this._rt?.odv); }
+  resetTAA() { this._taaReset = true; }
+
+  expandShadowBounds(center, radius) {
+    if (!center || !Number.isFinite(radius) || radius <= 0) return;
+    if (!this._shBndCustom) {
+      this._shBnd = { center: [center[0], center[1], center[2]], radius: Math.max(0.05, radius) };
+      this._shBndCustom = true; return;
+    }
+    const a = this._shBnd, dx = center[0] - a.center[0], dy = center[1] - a.center[1], dz = center[2] - a.center[2];
+    const d = Math.hypot(dx, dy, dz);
+    if (d + radius <= a.radius) return;
+    if (d + a.radius <= radius) { a.center = [center[0], center[1], center[2]]; a.radius = radius; return; }
+    const nr = (d + a.radius + radius) * 0.5, t = d > 1e-6 ? (nr - a.radius) / d : 0;
+    a.center = [a.center[0] + dx * t, a.center[1] + dy * t, a.center[2] + dz * t];
+    a.radius = nr;
+  }
+
+  setTAA(enabled) {
+    const next = Boolean(enabled);
+    if (next === this._taa) return Promise.resolve();
+    this._taa = next; this._taaReset = true; this._telemetry.taa = next;
+    if (next && this.device) {
+      this._ensurePostRt(); this._rebuildBgs();
+      return this._ensurePipes(this._msaa > 1 ? ['taa', 'dRes'] : ['taa']);
+    }
+    return Promise.resolve();
+  }
+
+  setSSR(enabled, strength) {
+    const next = Boolean(enabled);
+    if (strength !== undefined) this._env.ssrStrength = Number(strength);
+    if (next === this._ssr) return Promise.resolve();
+    this._ssr = next; this._telemetry.ssr = next;
+    if (next && this.device) {
+      this._ensurePostRt(); this._rebuildBgs();
+      return this._ensurePipes(this._msaa > 1 ? ['ssr', 'dRes'] : ['ssr']);
+    }
+    return Promise.resolve();
+  }
+
+  setHDRI(source, opts = {}) {
+    const gen = ++this._hdriGen;
+    if (opts.hdriIntensity !== undefined) this._hdriIntensity = Number(opts.hdriIntensity);
+    else if (opts.intensity !== undefined) this._hdriIntensity = Number(opts.intensity);
+    if (opts.hdriRotation !== undefined) this._hdriRotation = Number(opts.hdriRotation);
+    else if (opts.rotation !== undefined) this._hdriRotation = Number(opts.rotation);
+    if (opts.hdriBackground !== undefined) this._hdriBg = Boolean(opts.hdriBackground);
+    else if (opts.background !== undefined) this._hdriBg = Boolean(opts.background);
+    if (!source) {
+      try { this._hdriEnv?.destroy(); } catch {}
+      this._hdriEnv = null; this._telemetry.hdri = false;
+      this._rebuildBgs(); return (this._hdriP = Promise.resolve(null));
+    }
+    if (!this.device) { this._pendingHdri = { source, opts }; return (this._hdriP = Promise.resolve(null)); }
+    this._hdriP = createHdriEnvironment(this.device, source, opts).then((env) => {
+      if (this.disposed || gen !== this._hdriGen) { try { env?.destroy(); } catch {} return null; }
+      try { this._hdriEnv?.destroy(); } catch {}
+      this._hdriEnv = env; this._telemetry.hdri = true;
+      this._rebuildBgs(); this._taaReset = true;
+      return env;
+    }).catch((e) => { console.warn('[Gelatin4] HDRI load failed:', e); return null; });
+    return this._hdriP;
+  }
 
   async init(canvas, opts = {}) {
     if (this.initialized) return this._initInfo;
@@ -243,12 +323,22 @@ export class WebGpuCinemaRenderer {
     this.canvas = canvas; this.opts = { ...this.opts, ...opts };
     this._msaa = (this.opts.antialias === false || this.opts.msaa === 1) ? 1 : 4;
     this._ssao = this.opts.ssao !== false; this._ssgi = this.opts.ssgi !== false;
+    this._ssr = this.opts.ssr === true; this._taa = this.opts.taa === true;
+    this._shadows = this.opts.shadows !== false;
     this._shSz = clampV(Number(this.opts.shadowSize) || 1536, 512, 2048);
     this._telemetry.msaa = this._msaa; this._telemetry.ssao = this._ssao; this._telemetry.ssgi = this._ssgi;
+    this._telemetry.ssr = this._ssr; this._telemetry.taa = this._taa;
 
-    this.adapter = (await navigator.gpu.requestAdapter({ powerPreference: this.opts.powerPreference ?? 'high-performance' })) ?? (await navigator.gpu.requestAdapter());
-    if (!this.adapter) throw new Error('No WebGPU adapter');
-    this.device = await this.adapter.requestDevice({});
+    const preGpu = this.opts.gpu ? await this.opts.gpu : null;
+    if (preGpu?.adapter && preGpu?.device) {
+      this.adapter = preGpu.adapter; this.device = preGpu.device;
+    } else {
+      const isWin = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
+      this.adapter = (await navigator.gpu.requestAdapter(isWin ? undefined : { powerPreference: this.opts.powerPreference ?? 'high-performance' }))
+        ?? (isWin ? null : await navigator.gpu.requestAdapter());
+      if (!this.adapter) throw new Error('No WebGPU adapter');
+      this.device = await this.adapter.requestDevice({});
+    }
     this.device.lost.then((i) => { if (!this.disposed) { console.warn('[Gelatin4] Device lost:', i.reason, i.message); this.opts.onDeviceLost?.(i); } });
 
     this.context = canvas.getContext('webgpu');
@@ -256,8 +346,8 @@ export class WebGpuCinemaRenderer {
     this.swapFormat = navigator.gpu.getPreferredCanvasFormat();
     this.context.configure({ device: this.device, format: this.swapFormat, alphaMode: this.opts.alphaMode ?? 'opaque' });
 
-    this.pbrBaker = await bakeProceduralMaterialArrays(this.device, this.opts.extraFieldMaterials ?? []);
-    this._vP = Math.round(3 * 512 * 512 * 4 * 1.334 * this.pbrBaker.layerCount);
+    const bakeP = bakeProceduralMaterialArrays(this.device, this.opts.extraFieldMaterials ?? []);
+    this._hdriFallback = createDefaultHdriFallback(this.device);
 
     const d = this.device, U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     this._sRep = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 8 });
@@ -269,9 +359,6 @@ export class WebGpuCinemaRenderer {
     this._cUbf = this._buf(512, U, cd); this._sbUbf = this._buf(512, U); this._bUbf = this._buf(5 * 256, U);
     this._dum = [this._buf(RENDER_INSTANCE_BYTES, S), this._buf(32, S)];
 
-    packMaterialGpu({}, this._mSt, 0, this.pbrBaker.customLayerMap);
-    this._materialBuffer = this._buf(MATERIAL_GPU_BYTES, S, this._mSt);
-    this._mCache = [{}];
     this._clL = this._buf(MAX_CLUSTER_LIGHTS * 64, S);
     this._clG = this._buf(CLUSTER_COUNT * 8, GPUBufferUsage.STORAGE);
     this._clI = this._buf(CLUSTER_COUNT * CLUSTER_MAX_LIGHTS * 4, GPUBufferUsage.STORAGE);
@@ -281,8 +368,22 @@ export class WebGpuCinemaRenderer {
     this._shLV = [0, 1].map((l) => this._shT.createView({ dimension: '2d', baseArrayLayer: l, arrayLayerCount: 1 }));
 
     this._mkBgls();
-    await this._mkPipes();
+    this._initPipeDefs();
+    const boot = ['shO', 'sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp'];
+    if (this._msaa > 1 && (this._ssao || this._ssgi || this._ssr || this._taa)) boot.push('dRes');
+    if (this._ssao || this._ssgi) boot.push('sGen', 'sBlr');
+    if (this._ssr) boot.push('ssr');
+    if (this._taa) boot.push('taa');
+    if (Array.isArray(this.opts.prewarmPipelines)) for (const k of this.opts.prewarmPipelines) if (!boot.includes(k)) boot.push(k);
+    const [baker] = await Promise.all([bakeP, this._ensurePipes(boot)]);
+    this.pbrBaker = baker;
+    this._vP = Math.round(3 * 512 * 512 * 4 * 1.334 * this.pbrBaker.layerCount);
+    packMaterialGpu({}, this._mSt, 0, this.pbrBaker.customLayerMap);
+    this._materialBuffer = this._buf(MATERIAL_GPU_BYTES, S, this._mSt);
+    this._mCache = [{}];
     this.resize(Math.max(1, opts.width ?? canvas.width ?? canvas.clientWidth ?? 1280), Math.max(1, opts.height ?? canvas.height ?? canvas.clientHeight ?? 720));
+    if (this._pendingHdri) { const ph = this._pendingHdri; this._pendingHdri = null; this.setHDRI(ph.source, ph.opts); }
+    else if (this.opts.environment?.hdri) this.setHDRI(this.opts.environment.hdri, this.opts.environment);
     this.initialized = true; this._updVram();
     return (this._initInfo = {
       backend: 'webgpu', swapFormat: this.swapFormat, bakeTimeMs: this.pbrBaker.bakeTimeMs,
@@ -301,76 +402,99 @@ export class WebGpuCinemaRenderer {
     const mk = (l) => d.createBindGroupLayout({ entries: l.map(([visibility, sp], binding) => ({ binding, visibility, ...sp })) });
     this._bgl = {
       frameOnly: mk([[VF, bU]]),
+      sky: mk([[VF, bU], [F, t2], [F, sF]]),
       sh: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [V, bU]]),
-      mainScene: mk([[VF, bU], [VF, bR], [F, tA], [F, tA], [F, tA], [F, sF], [F, dA], [F, sC], [F, bR], [F, bR], [F, bR]]),
-      tr: mk([[VF, bU], [VF, bR], [F, t2], [F, d2], [F, sF], [F, dA], [F, sC]]),
+      mainScene: mk([[VF, bU], [VF, bR], [F, tA], [F, tA], [F, tA], [F, sF], [F, dA], [F, sC], [F, bR], [F, bR], [F, bR], [F, t2], [F, t2], [F, sF]]),
+      tr: mk([[VF, bU], [VF, bR], [F, t2], [F, d2], [F, sF], [F, dA], [F, sC], [F, t2], [F, sF]]),
       mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]),
       cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),
       sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
-      bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2]]), pk: mk([[VF, bU], [VF, bR]]),
+      ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
+      taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF]]),
+      bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2]]), pk: mk([[VF, bU], [VF, bR]]),
     };
   }
 
-  async _mkPipes() {
+  _initPipeDefs() {
     const d = this.device, msaa = { count: this._msaa }, vb1 = [VB_STD], vbS = [VB_STD, VB_SKIN];
-    const mod = (code) => d.createShaderModule({ code }), pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = this._bgl;
-    const mSh = mod(SHADOW_WGSL), mShS = mod(SHADOW_SKINNED_WGSL), mShSc = mod(SHADOW_SCATTER_WGSL), mSk = mod(SKY_WGSL);
-    const mP = mod(PBR_MESH_WGSL), mPS = mod(PBR_MESH_SKINNED_WGSL), mPSc = mod(PBR_SCATTER_WGSL), mW = mod(WATER_WGSL), mG = mod(GLASS_WGSL);
-    const mBl = mod(BLOOM_WGSL), mPk = mod(PICK_MESH_WGSL), mPkS = mod(PICK_SKINNED_WGSL), mPkSc = mod(PICK_SCATTER_WGSL);
-    const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plP = pl(b.mainScene, b.mi), plPS = pl(b.mainScene, b.ms), plPSc = pl(b.mainScene, b.sc), plTr = pl(b.tr, b.mi), plBl = pl(b.bl);
+    const mods = new Map(), mod = (code) => { let m = mods.get(code); if (!m) { m = d.createShaderModule({ code }); mods.set(code, m); } return m; };
+    const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = this._bgl;
+    const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plP = pl(b.mainScene, b.mi), plPS = pl(b.mainScene, b.ms), plPSc = pl(b.mainScene, b.sc), plTr = pl(b.tr, b.mi), plBl = pl(b.bl), plCl = pl(b.cl);
     this._pl = { p: plP, s: plPS, c: plPSc };
 
     const dsSh = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
     const dsM = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' };
     const dsR = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' };
+    const dsEq = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' };
     const dsA = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' };
     const hdr = [{ format: 'rgba16float' }], pkT = [{ format: 'r32uint' }];
     const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
     const upB = { color: { srcFactor: 'one', dstFactor: 'src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' } };
-
-    const rp = (layout, module, vs, fs, o = {}) => d.createRenderPipelineAsync({
-      layout, vertex: { module, entryPoint: vs, buffers: o.vb ?? [] },
-      ...(fs ? { fragment: { module, entryPoint: fs, targets: o.t ?? hdr } } : {}),
+    const rp = (layout, code, vs, fs, o = {}) => () => ({
+      layout, vertex: { module: mod(code), entryPoint: vs, buffers: o.vb ?? [] },
+      ...(fs ? { fragment: { module: mod(code), entryPoint: fs, targets: o.t ?? hdr } } : {}),
       primitive: { topology: 'triangle-list', cullMode: o.c ?? 'none', frontFace: 'ccw' },
       ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m ? { multisample: msaa } : {}),
     });
-    const cp = (layout, code, entryPoint) => d.createComputePipelineAsync({ layout, compute: { module: mod(code), entryPoint } });
+    const cp = (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } });
 
-    const names = [
-      'shO', 'shC', 'shSO', 'shSC', 'shScO', 'shScC', 'sky', 'pO', 'pC', 'pSO', 'pSC', 'pScO', 'pScC',
-      'w', 'gB', 'gF', 'cull', 'cl', 'dRes', 'sGen', 'sBlr', 'bBr', 'bDn', 'bUp', 'comp', 'pk', 'pkS', 'pkSc',
-    ];
-    const pipes = await Promise.all([
-      rp(plSh, mSh, 'vs_shadow_mesh', null, { vb: vb1, c: 'back', ds: dsSh }),
-      rp(plSh, mSh, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
-      rp(plShS, mShS, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ds: dsSh }),
-      rp(plShS, mShS, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbS, t: [], ds: dsSh }),
-      rp(plSh, mShSc, 'vs_shadow_scatter', null, { vb: vb1, c: 'back', ds: dsSh }),
-      rp(plSh, mShSc, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
-      rp(pl(b.frameOnly), mSk, 'vs_sky', 'fs_sky', { ds: dsR, m: 1 }),
-      rp(plP, mP, 'vs_pbr_mesh', 'fs_pbr', { vb: vb1, c: 'back', ds: dsM, m: 1 }),
-      rp(plP, mP, 'vs_pbr_mesh', 'fs_pbr', { vb: vb1, ds: dsM, m: 1 }),
-      rp(plPS, mPS, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbS, c: 'back', ds: dsM, m: 1 }),
-      rp(plPS, mPS, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbS, ds: dsM, m: 1 }),
-      rp(plPSc, mPSc, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, c: 'back', ds: dsM, m: 1 }),
-      rp(plPSc, mPSc, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, ds: dsM, m: 1 }),
-      rp(plTr, mW, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 1 }),
-      rp(plTr, mG, 'vs_glass', 'fs_glass_back', { vb: vb1, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
-      rp(plTr, mG, 'vs_glass', 'fs_glass_front', { vb: vb1, c: 'back', ds: dsR, m: 1 }),
-      cp(pl(b.cl), CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
-      cp(pl(b.cl), CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
-      rp(pl(b.dr), mod(DEPTH_RESOLVE_WGSL), 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
-      rp(pl(b.sg), mod(SSAO_GEN_WGSL), 'vs_post', 'fs_ssao_gen'),
-      rp(pl(b.sb), mod(SSAO_BLUR_WGSL), 'vs_post', 'fs_ssao_blur'),
-      rp(plBl, mBl, 'vs_post', 'fs_bloom_bright'),
-      rp(plBl, mBl, 'vs_post', 'fs_bloom_down'),
-      rp(plBl, mBl, 'vs_post', 'fs_bloom_up', { t: [{ format: 'rgba16float', blend: upB }] }),
-      rp(pl(b.cp), mod(COMPOSITE_AGX_WGSL), 'vs_post', 'fs_composite', { t: [{ format: this.swapFormat }] }),
-      rp(pl(b.pk, b.mi), mPk, 'vs_pick_mesh', 'fs_pick', { vb: vb1, t: pkT, ds: dsM }),
-      rp(pl(b.pk, b.ms), mPkS, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbS, t: pkT, ds: dsM }),
-      rp(pl(b.pk, b.sc), mPkSc, 'vs_pick_scatter', 'fs_pick', { vb: vb1, t: pkT, ds: dsM }),
-    ]);
-    names.forEach((n, i) => { this._pipelines[n] = pipes[i]; });
+    this._pPend = new Map();
+    this._pDef = {
+      shO: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vb1, c: 'back', ds: dsSh }),
+      shC: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
+      shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ds: dsSh }),
+      shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbS, t: [], ds: dsSh }),
+      shScO: rp(plSh, SHADOW_SCATTER_WGSL, 'vs_shadow_scatter', null, { vb: vb1, c: 'back', ds: dsSh }),
+      shScC: rp(plSh, SHADOW_SCATTER_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
+      sky: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky', { ds: dsEq, m: 1 }),
+      pO: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vb1, c: 'back', ds: dsM, m: 1 }),
+      pC: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vb1, ds: dsM, m: 1 }),
+      pSO: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbS, c: 'back', ds: dsM, m: 1 }),
+      pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbS, ds: dsM, m: 1 }),
+      pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, c: 'back', ds: dsM, m: 1 }),
+      pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vb1, ds: dsM, m: 1 }),
+      w: rp(plTr, WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 1 }),
+      gB: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vb1, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
+      gF: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vb1, c: 'back', ds: dsR, m: 1 }),
+      cull: cp(plCl, CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
+      cl: cp(plCl, CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
+      dRes: rp(pl(b.dr), DEPTH_RESOLVE_WGSL, 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
+      sGen: rp(pl(b.sg), SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
+      sBlr: rp(pl(b.sb), SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
+      ssr: rp(pl(b.ssr), SSR_WGSL, 'vs_post', 'fs_ssr'),
+      taa: rp(pl(b.taa), TAA_WGSL, 'vs_post', 'fs_taa'),
+      bBr: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_bright'),
+      bDn: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_down'),
+      bUp: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_up', { t: [{ format: 'rgba16float', blend: upB }] }),
+      comp: rp(pl(b.cp), COMPOSITE_AGX_WGSL, 'vs_post', 'fs_composite', { t: [{ format: this.swapFormat }] }),
+      pk: rp(pl(b.pk, b.mi), PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vb1, t: pkT, ds: dsM }),
+      pkS: rp(pl(b.pk, b.ms), PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbS, t: pkT, ds: dsM }),
+      pkSc: rp(pl(b.pk, b.sc), PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vb1, t: pkT, ds: dsM }),
+    };
+  }
+
+  _ensurePipes(keys) {
+    const ps = [];
+    for (const k of keys) {
+      if (this._pipelines[k]) continue;
+      let p = this._pPend.get(k);
+      if (!p) {
+        const fn = this._pDef?.[k]; if (!fn) continue;
+        const desc = fn(), isC = desc._c; delete desc._c;
+        p = (isC ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc))
+          .then((res) => { this._pipelines[k] = res; this._pPend.delete(k); return res; });
+        this._pPend.set(k, p);
+      }
+      ps.push(p);
+    }
+    return ps.length ? Promise.all(ps) : Promise.resolve();
+  }
+
+  _pipe(k) {
+    if (this._pipelines[k]) return this._pipelines[k];
+    const fn = this._pDef?.[k]; if (!fn) return null;
+    const desc = fn(), isC = desc._c; delete desc._c;
+    return (this._pipelines[k] = isC ? this.device.createComputePipeline(desc) : this.device.createRenderPipeline(desc));
   }
 
   _fieldPipe(fg, mode = 'mesh') {
@@ -398,14 +522,17 @@ export class WebGpuCinemaRenderer {
     const b = this._bgl, f = { buffer: this._frameBuffer }, m = { buffer: this._materialBuffer };
     const inst = { buffer: this._instanceBuffer ?? this._dum[0] }, mv = this._extMatArrays ?? this.pbrBaker;
     const cl = { buffer: this._clL }, cg = { buffer: this._clG }, ci = { buffer: this._clI };
+    const hd = this._hdriEnv ?? this._hdriFallback;
+    const ssrV = rt.ssrv ?? rt.sAv;
     const mkBl = (slot, view) => this._bgOf(b.bl, [{ buffer: this._bUbf, offset: slot * 256, size: BLOOM_UNIFORM_BYTES }, view, this._sClm]);
     this._bg = {
       frameOnly: this._bgOf(b.frameOnly, [f]),
+      sky: this._bgOf(b.sky, [f, hd.envView, hd.sampler]),
       sh0: this._bgOf(b.sh, [f, m, mv.albedoView, this._sRep, { buffer: this._cUbf, offset: 0, size: 16 }]),
       sh1: this._bgOf(b.sh, [f, m, mv.albedoView, this._sRep, { buffer: this._cUbf, offset: 256, size: 16 }]),
-      mainScene: this._bgOf(b.mainScene, [f, m, mv.albedoView, mv.normalView, mv.ormView, this._sRep, this._shAV, this._sCmp, cl, cg, ci]),
+      mainScene: this._bgOf(b.mainScene, [f, m, mv.albedoView, mv.normalView, mv.ormView, this._sRep, this._shAV, this._sCmp, cl, cg, ci, hd.envView, hd.irrView, hd.sampler]),
       cl: this._bgOf(b.cl, [f, cl, cg, ci]),
-      tr: this._bgOf(b.tr, [f, m, rt.ocv, rt.odv, this._sClm, this._shAV, this._sCmp]),
+      tr: this._bgOf(b.tr, [f, m, rt.ocv, rt.odv, this._sClm, this._shAV, this._sCmp, hd.envView, hd.sampler]),
       mi: this._bgOf(b.mi, [inst]),
       pk: this._bgOf(b.pk, [f, m]),
       dRes: this._msaa > 1 ? this._bgOf(b.dr, [rt.dv]) : null,
@@ -413,9 +540,23 @@ export class WebGpuCinemaRenderer {
       sgH: this._bgOf(b.sg, [f, rt.odv, rt.hv, this._sClm]),
       sbH: this._bgOf(b.sb, [f, rt.sAv, rt.odv, { buffer: this._sbUbf, offset: 0, size: SSAO_BLUR_UNIFORM_BYTES }, this._sClm]),
       sbV: this._bgOf(b.sb, [f, rt.sBv, rt.odv, { buffer: this._sbUbf, offset: 256, size: SSAO_BLUR_UNIFORM_BYTES }, this._sClm]),
-      b0: mkBl(0, rt.hv), b1: mkBl(1, rt.b0v), b2: mkBl(2, rt.b1v), b3: mkBl(3, rt.b2v), b4: mkBl(4, rt.b1v),
-      comp: this._bgOf(b.cp, [f, rt.hv, rt.b0v, this._sClm, rt.sAv]),
+      ssr: rt.ssrv ? this._bgOf(b.ssr, [f, rt.hv, rt.odv, this._sClm]) : null,
+      taa0: rt.tAv ? this._bgOf(b.taa, [f, rt.hv, rt.tAv, rt.odv, ssrV, this._sClm]) : null,
+      taa1: rt.tBv ? this._bgOf(b.taa, [f, rt.hv, rt.tBv, rt.odv, ssrV, this._sClm]) : null,
+      b0: mkBl(0, rt.hv), b0A: rt.tAv ? mkBl(0, rt.tAv) : null, b0B: rt.tBv ? mkBl(0, rt.tBv) : null,
+      b1: mkBl(1, rt.b0v), b2: mkBl(2, rt.b1v), b3: mkBl(3, rt.b2v), b4: mkBl(4, rt.b1v),
+      comp: this._bgOf(b.cp, [f, rt.hv, rt.b0v, this._sClm, rt.sAv, ssrV]),
+      compA: rt.tAv ? this._bgOf(b.cp, [f, rt.tAv, rt.b0v, this._sClm, rt.sAv, ssrV]) : null,
+      compB: rt.tBv ? this._bgOf(b.cp, [f, rt.tBv, rt.b0v, this._sClm, rt.sAv, ssrV]) : null,
     };
+  }
+
+  _ensurePostRt() {
+    if (!this.device || !this._dims) return;
+    const rt = this._rt, RT = GPUTextureUsage.RENDER_ATTACHMENT, TB = GPUTextureUsage.TEXTURE_BINDING;
+    const mk = (k, tw, th) => { const t = this._tex(tw, th, 'rgba16float', RT | TB); rt[k] = t; rt[`${k}v`] = t.createView(); };
+    if (this._ssr && !rt.ssr) mk('ssr', this._dims[0], this._dims[1]);
+    if (this._taa && !rt.tA) { mk('tA', this.width, this.height); mk('tB', this.width, this.height); }
   }
 
   resize(width, height) {
@@ -436,8 +577,10 @@ export class WebGpuCinemaRenderer {
     this._dims = [w1, h1, w2, h2, w3, h3];
     mk('sA', w1, h1, 'rgba16float', RT | TB | CD); mk('sB', w1, h1, 'rgba16float', RT | TB | CD);
     mk('b0', w1, h1, 'rgba16float', RT | TB); mk('b1', w2, h2, 'rgba16float', RT | TB); mk('b2', w3, h3, 'rgba16float', RT | TB);
+    this._ensurePostRt();
+    this._taaReset = true; this._prevDepthValid = false;
     this._writePost();
-    this._vR = (this._msaa > 1 ? w * h * 8 * this._msaa : 0) + w * h * (4 * this._msaa + 20) + (w1 * h1 + w2 * h2 + w3 * h3) * 8 + w1 * h1 * 16 + this._shSz * this._shSz * 8;
+    this._vR = (this._msaa > 1 ? w * h * 8 * this._msaa : 0) + w * h * (4 * this._msaa + 20 + (this._taa ? 16 : 0)) + (w1 * h1 + w2 * h2 + w3 * h3) * 8 + w1 * h1 * (16 + (this._ssr ? 8 : 0)) + this._shSz * this._shSz * 8;
     this._rebuildBgs(); this._updVram();
   }
 
@@ -454,7 +597,7 @@ export class WebGpuCinemaRenderer {
 
   _freeRt() {
     const rt = this._rt;
-    destroyAll([rt.hm, rt.h, rt.oc, rt.d, rt.od, rt.sA, rt.sB, rt.b0, rt.b1, rt.b2, rt.pk, rt.pd]);
+    destroyAll([rt.hm, rt.h, rt.oc, rt.d, rt.od, rt.sA, rt.sB, rt.ssr, rt.tA, rt.tB, rt.b0, rt.b1, rt.b2, rt.pk, rt.pd]);
     this._rt = {};
   }
 
@@ -763,15 +906,30 @@ export class WebGpuCinemaRenderer {
       scVram += rb.byteLength + count * 4 + 256;
     }
 
-    this._shBnd = Number.isFinite(mnX)
+    this._shBndCustom = Number.isFinite(mnX);
+    this._shBnd = this._shBndCustom
       ? { center: [(mnX + mxX) * 0.5, (mnY + mxY) * 0.5, (mnZ + mxZ) * 0.5], radius: Math.max(0.05, Math.hypot((mxX - mnX) * 0.5, (mxY - mnY) * 0.5, (mxZ - mnZ) * 0.5)) }
       : { center: [0, 0, 0], radius: 30 };
+    this._taaReset = true; this._prevDepthValid = false;
     this._vS = mV.byteLength + mI.byteLength + packed.instanceBuffer.byteLength + matData.byteLength + scVram + skVram;
     this._telemetry.totalInstances = instCount + scTot;
     this._bTris = Math.round(totTris);
     if (scene.environment) this.setEnvironment(scene.environment);
     if (scene.lights) this.setLights(scene.lights);
     this._rebuildBgs(); this._updVram();
+    const need = [];
+    if (this._bSC.length) need.push('shC');
+    if (this._bC.length) need.push('pC');
+    if (this._dSO.length || this._dCF.some((b) => b.sk && !b.c)) need.push('shSO', 'pSO');
+    if (this._dSC.length || this._dCF.some((b) => b.sk && b.c)) need.push('shSC', 'pSC');
+    if (this._scatterLayers.length) {
+      need.push('cull');
+      for (const s of this._scatterLayers) { if (s.cSh) need.push(s.isC ? 'shScC' : 'shScO'); if (!s.cp) need.push(s.isC ? 'pScC' : 'pScO'); }
+    }
+    if (this._bW.length) need.push('w');
+    if (this._dG.length) need.push('gB', 'gF');
+    if (this._lCnt > MAX_U_LIGHTS) need.push('cl');
+    return need.length ? this._ensurePipes(need) : undefined;
   }
 
   updateSkinMatrices(idx, jm) {
@@ -822,10 +980,16 @@ export class WebGpuCinemaRenderer {
     else if (env.sunElevation !== undefined || env.sunAzimuth !== undefined || pk) nx.sunDir = sunDirFromAngles(nx.sunElevation ?? 28, nx.sunAzimuth ?? 42);
     for (const k of ['sunColor', 'skyZenith', 'skyHorizon', 'groundColor']) if (env[k]) nx[k] = parseColorLinear(env[k], base[k], true);
     if (Array.isArray(env.lights)) this.setLights(env.lights);
+    if (env.hdri !== undefined) this.setHDRI(env.hdri, env);
+    else {
+      if (env.hdriIntensity !== undefined) this._hdriIntensity = Number(env.hdriIntensity);
+      if (env.hdriRotation !== undefined) this._hdriRotation = Number(env.hdriRotation);
+      if (env.hdriBackground !== undefined) this._hdriBg = Boolean(env.hdriBackground);
+    }
     this._env = nx; this._writePost();
   }
 
-  setLights(lights = []) { this._lights = Array.isArray(lights) ? lights : []; this._lCnt = Math.min(this._lights.length, MAX_CLUSTER_LIGHTS); this._lDirty = true; }
+  setLights(lights = []) { this._lights = Array.isArray(lights) ? lights : []; this._lCnt = Math.min(this._lights.length, MAX_CLUSTER_LIGHTS); this._lDirty = true; if (this._lCnt > MAX_U_LIGHTS && this._pDef) this._ensurePipes(['cl']); }
   updateLights(a, b) { if (typeof a === 'number') return this.updateLight(a, b); this.setLights(a); }
   updateLight(i, d) { if (i >= 0 && i < MAX_CLUSTER_LIGHTS) { this._lights[i] = { ...(this._lights[i] || {}), ...d }; if (i + 1 > this._lCnt) this._lCnt = i + 1; this._lDirty = true; } }
 
@@ -899,20 +1063,44 @@ export class WebGpuCinemaRenderer {
     });
     if (!bgl) try { bgl = pipeline.getBindGroupLayout(g0 ? 1 : 0); } catch {}
     const entry = {
-      id: d.id, kind: 'render', stage: d.stage === 'transparent' ? 'transparent' : 'postOpaque', pipeline, bindGroupLayout: bgl,
+      id: d.id, kind: 'render', stage: d.stage === 'transparent' ? 'transparent' : 'postOpaque', depthWrite: Boolean(d.depthWrite),
+      pipeline, bindGroupLayout: bgl,
       incF: Boolean(d.includeFrameBindGroup), incM: Boolean(d.includeMainSceneBindGroup),
       updateUniforms: d.updateUniforms ?? null, draw: d.draw ?? null,
       resources: d.createResources?.(this._resCtx(pipeline, bgl)) ?? {},
     };
-    this._rp.set(d.id, entry); this._telemetry.customPasses = this._cp.size + this._rp.size; return entry;
+    this._rp.set(d.id, entry); this._telemetry.customPasses = this._cp.size + this._rp.size + this._sp.size; return entry;
+  }
+
+  addShadowPass(dOrId, opts) {
+    if (!this.device) throw new Error('addShadowPass before init');
+    const d = typeof dOrId === 'string' ? { ...(opts || {}), id: dOrId } : dOrId;
+    if (!d?.id || !d?.wgsl) throw new Error('addShadowPass requires {id,wgsl}');
+    if (this._sp.has(d.id)) this.removeCustomPass(d.id);
+    const module = this.device.createShaderModule({ code: d.wgsl });
+    let bgl = Array.isArray(d.bindGroupLayoutEntries) ? this.device.createBindGroupLayout({ entries: d.bindGroupLayoutEntries }) : null;
+    const layout = this.device.createPipelineLayout({ bindGroupLayouts: bgl ? [this._bgl.sh, bgl] : [this._bgl.sh] });
+    const pipeline = this.device.createRenderPipeline({
+      layout,
+      vertex: { module, entryPoint: d.vertexEntry ?? 'vs_shadow', buffers: d.vertexBuffers ?? [] },
+      ...(d.fragmentEntry ? { fragment: { module, entryPoint: d.fragmentEntry, targets: [] } } : {}),
+      primitive: { topology: d.topology ?? 'triangle-list', cullMode: d.cullMode ?? 'back', frontFace: d.frontFace ?? 'ccw' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 },
+    });
+    if (!bgl) try { bgl = pipeline.getBindGroupLayout(1); } catch {}
+    const entry = {
+      id: d.id, kind: 'shadow', pipeline, bindGroupLayout: bgl,
+      draw: d.draw ?? null, resources: d.createResources?.(this._resCtx(pipeline, bgl)) ?? {},
+    };
+    this._sp.set(d.id, entry); this._telemetry.customPasses = this._cp.size + this._rp.size + this._sp.size; return entry;
   }
 
   removeCustomPass(id) {
     const clean = (e) => { if (!e?.resources) return; if (typeof e.resources.destroy === 'function') try { e.resources.destroy(); } catch {} else { destroyAll(e.resources.buffers ?? []); destroyAll(e.resources.textures ?? []); } };
-    for (const m of [this._cp, this._rp]) if (m.has(id)) { clean(m.get(id)); m.delete(id); }
-    this._telemetry.customPasses = this._cp.size + this._rp.size;
+    for (const m of [this._cp, this._rp, this._sp]) if (m.has(id)) { clean(m.get(id)); m.delete(id); }
+    this._telemetry.customPasses = this._cp.size + this._rp.size + this._sp.size;
   }
-  clearCustomPasses() { for (const id of [...this._cp.keys(), ...this._rp.keys()]) this.removeCustomPass(id); }
+  clearCustomPasses() { for (const id of [...this._cp.keys(), ...this._rp.keys(), ...this._sp.keys()]) this.removeCustomPass(id); }
 
   _snapVP(c, r, sd, up, zp, zn, zf, out) {
     mat4.lookAt([c[0] + sd[0] * zp, c[1] + sd[1] * zp, c[2] + sd[2] * zp], c, up, this._svM);
@@ -925,21 +1113,38 @@ export class WebGpuCinemaRenderer {
     const cp = cam.pos ?? cam.position ?? cam.eye ?? [0, 3, 10], ct = cam.target ?? cam.lookAt ?? [0, 0, 0], cu = cam.up ?? [0, 1, 0];
     const rf = cam.fovY ?? cam.fov ?? 48, fov = rf > 3.2 ? rf * (Math.PI / 180) : rf;
     const asp = this.width / Math.max(1, this.height), np = cam.near ?? 0.05, fp = cam.far ?? 1500;
+    if (this._hasPrevVp) this._prevVpM.set(this._unjitVpM);
     const svp = cam.viewProjReversedZ ?? cam.viewProj;
-    if (svp) this._vpM.set(svp);
-    else {
+    let jx = 0, jy = 0;
+    const taaOn = this._taa && this._aovMode === 0;
+    if (svp) {
+      this._unjitVpM.set(svp); this._vpM.set(svp);
+    } else {
       const vw = cam.view ? (this._vM.set(cam.view), this._vM) : mat4.lookAt(cp, ct, cu, this._vM);
       const sp = cam.projReversedZ ?? cam.proj;
-      mat4.multiply(sp ? (this._pM.set(sp), this._pM) : mat4.perspectiveReversedZ(fov, asp, np, fp, this._pM), vw, this._vpM);
+      const pm = sp ? (this._pM.set(sp), this._pM) : mat4.perspectiveReversedZ(fov, asp, np, fp, this._pM);
+      mat4.multiply(pm, vw, this._unjitVpM);
+      if (taaOn) {
+        const hi = this._fi & 15;
+        jx = (HALTON_X[hi] - 0.5) * (2 / Math.max(1, this.width));
+        jy = (HALTON_Y[hi] - 0.5) * (2 / Math.max(1, this.height));
+        pm[8] += jx; pm[9] += jy;
+        mat4.multiply(pm, vw, this._vpM);
+      } else this._vpM.set(this._unjitVpM);
     }
+    if (!this._hasPrevVp) { this._prevVpM.set(this._unjitVpM); this._hasPrevVp = true; }
     mat4.invert(this._vpM, this._ivpM);
     const fwd = vec3.normalize(vec3.sub(ct, cp)), rU = vec3.normalize(vec3.cross(fwd, cu)), uU = vec3.cross(rU, fwd), th = Math.tan(fov * 0.5);
-    const e = this._env, sd = vec3.normalize(e.sunDir ?? [0.4, 0.6, 0.65]), lUp = Math.abs(sd[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+    const e = this._env, sd = vec3.normalize(e.sunDir ?? [0.4, 0.6, 0.65]);
+    const shStr = this._shadows ? (e.shadowStrength ?? 1) : 0;
     const farR = clampV(this._shBnd.radius * 1.12, 0.08, 140), nearR = farR > 2.5 ? Math.min(farR * 0.25, 14) : farR * 0.45;
-    const fDist = Math.min(vec3.dist(cp, ct), nearR * 0.72), zp0 = Math.max(farR * 2.5, nearR * 4.5);
-    this._snapVP([cp[0] + fwd[0] * fDist, cp[1] + fwd[1] * fDist, cp[2] + fwd[2] * fDist], nearR, sd, lUp, zp0, Math.max(0.02, zp0 * 0.05), zp0 * 2.15, this._s0M);
-    this._snapVP(this._shBnd.center, farR, sd, lUp, farR * 2.4, farR * 0.1, farR * 5.2, this._s1M);
-    extractReversedZFrustumPlanes(this._vpM, this._frustumPlanes);
+    const fDist = Math.min(vec3.dist(cp, ct), nearR * 0.72);
+    if (shStr > 0.001) {
+      const lUp = Math.abs(sd[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0], zp0 = Math.max(farR * 2.5, nearR * 4.5);
+      this._snapVP([cp[0] + fwd[0] * fDist, cp[1] + fwd[1] * fDist, cp[2] + fwd[2] * fDist], nearR, sd, lUp, zp0, Math.max(0.02, zp0 * 0.05), zp0 * 2.15, this._s0M);
+      this._snapVP(this._shBnd.center, farR, sd, lUp, farR * 2.4, farR * 0.1, farR * 5.2, this._s1M);
+    }
+    extractReversedZFrustumPlanes(this._unjitVpM, this._frustumPlanes);
 
     const f = this._fF, u = this._fU, wd = e.windDir ?? [0.85, 0.52], wl = Math.hypot(wd[0], wd[1]) || 1;
     f.set(this._vpM, 0); f.set(this._ivpM, 16); f.set(this._s0M, 32);
@@ -955,12 +1160,14 @@ export class WebGpuCinemaRenderer {
       e.exposure ?? 1.08, e.bloomStrength ?? 0.22, e.bloomThreshold ?? 1.15, e.vignette ?? 0.1,
     ], 48);
     u[96] = e.mode ?? 0; u[97] = this._aovMode; u[98] = this._lCnt; u[99] = this._fi >>> 0;
-    const boxes = e.softboxes ?? BOXES;
-    for (let b = 0; b < 3; b++) {
-      const bx = boxes[b] ?? BOXES[b], bd = vec3.normalize(bx.dir ?? [0, 1, 0]), bc = parseColorLinear(bx.color, [1, 1, 1], true);
-      f.set([bd[0], bd[1], bd[2], bx.intensity ?? 2, bc[0], bc[1], bc[2], bx.width ?? 0.28], 100 + b * 8);
+    if ((e.mode ?? 0) === 5) {
+      const boxes = e.softboxes ?? BOXES;
+      for (let b = 0; b < 3; b++) {
+        const bx = boxes[b] ?? BOXES[b], bd = vec3.normalize(bx.dir ?? [0, 1, 0]), bc = parseColorLinear(bx.color, [1, 1, 1], true);
+        f.set([bd[0], bd[1], bd[2], bx.intensity ?? 2, bc[0], bc[1], bc[2], bx.width ?? 0.28], 100 + b * 8);
+      }
     }
-    f.set([this._shSz, clampV(nearR * 0.0018, 0.00012, 0.036), 0.00055, e.shadowStrength ?? 1], 124);
+    f.set([this._shSz, clampV(nearR * 0.0018, 0.00012, 0.036), 0.00055, shStr], 124);
     if (this._lDirty) this._packLights();
     f.set(this._lSt.subarray(0, 128), 128);
     f.set(this._s0M, 256); f.set(this._s1M, 272);
@@ -969,20 +1176,28 @@ export class WebGpuCinemaRenderer {
       (this._ssao || this._ssgi) && this._aovMode === 0 ? 1 : 0,
       this._ssao ? (e.ssaoStrength ?? 0.52) : 0, this._ssgi ? (e.ssgiStrength ?? 0.28) : 0, e.ssaoRadius ?? 0.045,
     ], 288);
+    f.set(this._prevVpM, 296);
+    const hAct = Boolean(this._hdriEnv?.isActive);
+    f.set([
+      hAct ? this._hdriIntensity : 0, this._hdriRotation, hAct ? Math.max(0, (this._hdriEnv.mipCount || 6) - 1) : 0, hAct && this._hdriBg ? 1 : 0,
+      this._ssr && this._aovMode === 0 ? (e.ssrStrength ?? 0.85) : 0,
+      taaOn ? (this._taaReset ? 1.0 : 0.10) : 0,
+      jx, jy,
+    ], 312);
     this.device.queue.writeBuffer(this._frameBuffer, 0, this._fBuf);
     return cp;
   }
 
   _drawB(p, list, pipe) {
     if (!list.length) return 0;
-    p.setBindGroup(1, this._bg.mi); p.setPipeline(pipe);
+    p.setBindGroup(1, this._bg.mi); p.setPipeline(typeof pipe === 'string' ? this._pipe(pipe) : pipe);
     for (let i = 0; i < list.length; i++) { const b = list[i]; p.drawIndexed(b.ic, b.n, b.fi, b.bv, b.fI); }
     return list.length;
   }
 
   _drawSk(p, list, pipe, shOnly = false) {
     if (!list.length || !this._skVB) return 0;
-    p.setVertexBuffer(1, this._skVB); p.setPipeline(pipe);
+    p.setVertexBuffer(1, this._skVB); p.setPipeline(typeof pipe === 'string' ? this._pipe(pipe) : pipe);
     let dc = 0;
     for (let i = 0; i < list.length; i++) {
       const d = list[i]; if (shOnly && !d.cSh) continue;
@@ -993,17 +1208,24 @@ export class WebGpuCinemaRenderer {
 
   _fs(enc, view, pipe, bg, loadOp = 'clear') {
     const p = enc.beginRenderPass({ colorAttachments: [{ view, loadOp, storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
-    p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3, 1, 0, 0); p.end();
+    p.setPipeline(typeof pipe === 'string' ? this._pipe(pipe) : pipe); p.setBindGroup(0, bg); p.draw(3, 1, 0, 0); p.end();
   }
 
-  _shPass(enc, li, bg, hasG) {
+  _shPass(enc, li, bg, hasG, ctx) {
     let dc = 0; const sp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: this._shLV[li], depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+    sp.setBindGroup(0, bg);
     if (hasG) {
-      const P = this._pipelines;
-      sp.setVertexBuffer(0, this._vertexBuffer); sp.setIndexBuffer(this._indexBuffer, 'uint32'); sp.setBindGroup(0, bg);
-      dc += this._drawB(sp, this._bSO, P.shO) + this._drawB(sp, this._bSC, P.shC) + this._drawSk(sp, this._dSO, P.shSO, true) + this._drawSk(sp, this._dSC, P.shSC, true);
-      for (const b of this._dCF) if (b.sk) dc += this._drawSk(sp, b.d, b.c ? P.shSC : P.shSO, true);
-      for (const s of this._scatterLayers) { if (!s.cSh) continue; sp.setPipeline(s.isC ? P.shScC : P.shScO); sp.setBindGroup(1, s.sBg); sp.drawIndexed(s.ic, s.count, s.fi, s.bv, 0); dc++; }
+      sp.setVertexBuffer(0, this._vertexBuffer); sp.setIndexBuffer(this._indexBuffer, 'uint32');
+      dc += this._drawB(sp, this._bSO, 'shO') + this._drawB(sp, this._bSC, 'shC') + this._drawSk(sp, this._dSO, 'shSO', true) + this._drawSk(sp, this._dSC, 'shSC', true);
+      for (const b of this._dCF) if (b.sk) dc += this._drawSk(sp, b.d, b.c ? 'shSC' : 'shSO', true);
+      for (const s of this._scatterLayers) {
+        if (!s.cSh || (li === 1 && s.bounds.radius < 0.75)) continue;
+        sp.setPipeline(this._pipe(s.isC ? 'shScC' : 'shScO')); sp.setBindGroup(1, s.sBg); sp.drawIndexed(s.ic, s.count, s.fi, s.bv, 0); dc++;
+      }
+    }
+    for (const s of this._sp.values()) {
+      sp.setPipeline(s.pipeline);
+      s.draw?.(sp, { ...ctx, cascadeIndex: li, pipeline: s.pipeline, resources: s.resources }); dc++;
     }
     sp.end(); return dc;
   }
@@ -1041,24 +1263,29 @@ export class WebGpuCinemaRenderer {
       p.end();
     }
     if (this._lCnt > MAX_U_LIGHTS) {
-      const lp = enc.beginComputePass(); lp.setPipeline(P.cl); lp.setBindGroup(0, bg.cl); lp.dispatchWorkgroups(36, 1, 1); lp.end();
+      const lp = enc.beginComputePass(); lp.setPipeline(this._pipe('cl')); lp.setBindGroup(0, bg.cl); lp.dispatchWorkgroups(36, 1, 1); lp.end();
     }
     if (this._scatterLayers.length) {
       for (const s of this._scatterLayers) enc.copyBufferToBuffer(s.iaB, 0, s.inB, 0, 20);
-      const cp = enc.beginComputePass(); cp.setPipeline(P.cull);
+      const cp = enc.beginComputePass(); cp.setPipeline(this._pipe('cull'));
       for (const s of this._scatterLayers) { cp.setBindGroup(0, s.cBg); cp.dispatchWorkgroups(Math.ceil(s.count / 64), 1, 1); }
       cp.end();
     }
 
     const hasG = Boolean(this._vertexBuffer && this._indexBuffer);
-    dc += this._shPass(enc, 0, bg.sh0, hasG) + this._shPass(enc, 1, bg.sh1, hasG);
+    const runSh = this._shadows && (this._env.shadowStrength ?? 1) > 0.001 && (hasG || this._sp.size > 0);
+    if (runSh) dc += this._shPass(enc, 0, bg.sh0, hasG, ctx) + this._shPass(enc, 1, bg.sh1, hasG, ctx);
 
     const hasTr = [...this._rp.values()].some((r) => r.stage === 'transparent');
     const needTr = this._bW.length > 0 || this._dG.length > 0 || hasTr;
     const runAo = (this._ssao || this._ssgi) && this._aovMode === 0, msaa = this._msaa > 1;
-    const runCustomRp = (pass, stg) => {
+    const runSsr = this._ssr && this._aovMode === 0 && Boolean(rt.ssrv);
+    const runTaa = this._taa && this._aovMode === 0 && Boolean(rt.tAv && rt.tBv);
+    const needDepth = needTr || runAo || runSsr || runTaa || this._extDepthReq > 0;
+    const runCustomRp = (pass, stg, dwFilter = null) => {
       for (const r of this._rp.values()) {
         if (r.stage !== stg) continue;
+        if (dwFilter !== null && r.depthWrite !== dwFilter) continue;
         pass.setPipeline(r.pipeline);
         if (r.incM) pass.setBindGroup(0, bg.mainScene); else if (r.incF) pass.setBindGroup(0, bg.frameOnly);
         r.draw?.(pass, { ...ctx, pipeline: r.pipeline, resources: r.resources }); dc++;
@@ -1067,33 +1294,37 @@ export class WebGpuCinemaRenderer {
 
     {
       const ca = msaa
-        ? { view: rt.hmv, resolveTarget: needTr ? rt.ocv : rt.hv, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: needTr ? 'store' : 'discard' }
-        : { view: rt.hv, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' };
-      const mp = enc.beginRenderPass({ colorAttachments: [ca], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: (needTr || runAo) ? 'store' : 'discard' } });
-      mp.setPipeline(P.sky); mp.setBindGroup(0, bg.frameOnly); mp.draw(3, 1, 0, 0); dc++;
+        ? { view: rt.hmv, resolveTarget: needTr ? rt.ocv : rt.hv, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: needTr ? 'store' : 'discard' }
+        : { view: rt.hv, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' };
+      const mp = enc.beginRenderPass({ colorAttachments: [ca], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: needDepth ? 'store' : 'discard' } });
       if (hasG) {
         mp.setVertexBuffer(0, this._vertexBuffer); mp.setIndexBuffer(this._indexBuffer, 'uint32'); mp.setBindGroup(0, bg.mainScene);
-        dc += this._drawB(mp, this._bO, P.pO) + this._drawB(mp, this._bC, P.pC) + this._drawSk(mp, this._dSO, P.pSO) + this._drawSk(mp, this._dSC, P.pSC);
+        dc += this._drawB(mp, this._bO, 'pO') + this._drawB(mp, this._bC, 'pC') + this._drawSk(mp, this._dSO, 'pSO') + this._drawSk(mp, this._dSC, 'pSC');
         for (const b of this._dCF) dc += b.sk ? this._drawSk(mp, b.d, b.p) : this._drawB(mp, b.b, b.p);
         for (const s of this._scatterLayers) {
-          mp.setPipeline(s.cp ?? (s.isC ? P.pScC : P.pScO)); mp.setBindGroup(1, s.dBg); mp.drawIndexedIndirect(s.inB, 0);
+          mp.setPipeline(s.cp ?? this._pipe(s.isC ? 'pScC' : 'pScO')); mp.setBindGroup(1, s.dBg); mp.drawIndexedIndirect(s.inB, 0);
           dc++; tris += Math.round((s.ic / 3) * s.vis);
         }
       }
-      runCustomRp(mp, 'postOpaque'); mp.end();
+      runCustomRp(mp, 'postOpaque', true);
+      // Early-Z Sky: depthCompare 'equal' at z=0.0 skips 100% of pixels covered by opaque meshes & meshlets!
+      mp.setPipeline(this._pipe('sky')); mp.setBindGroup(0, bg.sky); mp.draw(3, 1, 0, 0); dc++;
+      runCustomRp(mp, 'postOpaque', false);
+      mp.end();
     }
 
-    if (needTr || runAo) {
+    if (needDepth) {
       if (msaa) {
         const dp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
-        dp.setPipeline(P.dRes); dp.setBindGroup(0, bg.dRes); dp.draw(3, 1, 0, 0); dp.end(); dc++;
+        dp.setPipeline(this._pipe('dRes')); dp.setBindGroup(0, bg.dRes); dp.draw(3, 1, 0, 0); dp.end(); dc++;
       } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, [this.width, this.height, 1]);
+      this._prevDepthValid = true;
     }
 
     if (runAo) {
       if (!msaa && needTr) enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, [this.width, this.height, 1]);
-      this._fs(enc, rt.sAv, P.sGen, needTr ? bg.sgO : bg.sgH);
-      this._fs(enc, rt.sBv, P.sBlr, bg.sbH); this._fs(enc, rt.sAv, P.sBlr, bg.sbV); dc += 3;
+      this._fs(enc, rt.sAv, 'sGen', needTr ? bg.sgO : bg.sgH);
+      this._fs(enc, rt.sBv, 'sBlr', bg.sbH); this._fs(enc, rt.sAv, 'sBlr', bg.sbV); dc += 3;
     }
 
     if (needTr) {
@@ -1104,21 +1335,32 @@ export class WebGpuCinemaRenderer {
       });
       if (hasG) {
         tp.setVertexBuffer(0, this._vertexBuffer); tp.setIndexBuffer(this._indexBuffer, 'uint32'); tp.setBindGroup(0, bg.tr); tp.setBindGroup(1, bg.mi);
-        dc += this._drawB(tp, this._bW, P.w);
+        dc += this._drawB(tp, this._bW, 'w');
         if (this._dG.length) {
+          const gB = this._pipe('gB'), gF = this._pipe('gF');
           for (const d of this._dG) { const c = this._centers[d.oi]; d.d2 = (c[0] - camPos[0]) ** 2 + (c[1] - camPos[1]) ** 2 + (c[2] - camPos[2]) ** 2; }
           if (this._dG.length > 1) this._dG.sort((a, b) => b.d2 - a.d2);
-          for (const d of this._dG) { tp.setPipeline(P.gB); tp.drawIndexed(d.ic, 1, d.fi, d.bv, d.slot); tp.setPipeline(P.gF); tp.drawIndexed(d.ic, 1, d.fi, d.bv, d.slot); dc += 2; }
+          for (const d of this._dG) { tp.setPipeline(gB); tp.drawIndexed(d.ic, 1, d.fi, d.bv, d.slot); tp.setPipeline(gF); tp.drawIndexed(d.ic, 1, d.fi, d.bv, d.slot); dc += 2; }
         }
       }
       runCustomRp(tp, 'transparent'); tp.end();
     }
 
-    if (this._aovMode === 0 && (this._env.bloomStrength ?? 0.22) > 0.001) {
-      this._fs(enc, rt.b0v, P.bBr, bg.b0); this._fs(enc, rt.b1v, P.bDn, bg.b1); this._fs(enc, rt.b2v, P.bDn, bg.b2);
-      this._fs(enc, rt.b1v, P.bUp, bg.b3, 'load'); this._fs(enc, rt.b0v, P.bUp, bg.b4, 'load'); dc += 5;
+    if (runSsr) { this._fs(enc, rt.ssrv, 'ssr', bg.ssr); dc++; }
+
+    let b0Bg = bg.b0, compBg = bg.comp;
+    if (runTaa) {
+      const writeB = this._taaIdx === 0;
+      this._fs(enc, writeB ? rt.tBv : rt.tAv, 'taa', writeB ? bg.taa0 : bg.taa1); dc++;
+      b0Bg = writeB ? bg.b0B : bg.b0A; compBg = writeB ? bg.compB : bg.compA;
+      this._taaIdx ^= 1; this._taaReset = false;
     }
-    this._fs(enc, this.context.getCurrentTexture().createView(), P.comp, bg.comp); dc++;
+
+    if (this._aovMode === 0 && (this._env.bloomStrength ?? 0.22) > 0.001) {
+      this._fs(enc, rt.b0v, 'bBr', b0Bg); this._fs(enc, rt.b1v, 'bDn', bg.b1); this._fs(enc, rt.b2v, 'bDn', bg.b2);
+      this._fs(enc, rt.b1v, 'bUp', bg.b3, 'load'); this._fs(enc, rt.b0v, 'bUp', bg.b4, 'load'); dc += 5;
+    }
+    this._fs(enc, this.context.getCurrentTexture().createView(), 'comp', compBg); dc++;
 
     const doRb = this._scatterLayers.length > 0 && !this._rbPend && (this._fi % 30 === 0);
     if (doRb) for (const s of this._scatterLayers) enc.copyBufferToBuffer(s.inB, 0, s.rbB, 0, 20);
@@ -1148,11 +1390,16 @@ export class WebGpuCinemaRenderer {
       rt.pd = this._tex(this.width, this.height, 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT); rt.pdv = rt.pd.createView();
     }
     if (!this._pkRB) this._pkRB = this._buf(256, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    const pkK = [];
+    if (this._bP.length) pkK.push('pk');
+    if (this._dSP.length) pkK.push('pkS');
+    if (this._scatterLayers.length) pkK.push('pkSc');
+    if (pkK.length) await this._ensurePipes(pkK);
     const enc = this.device.createCommandEncoder();
     const p = enc.beginRenderPass({ colorAttachments: [{ view: rt.pkv, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }], depthStencilAttachment: { view: rt.pdv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
     p.setVertexBuffer(0, this._vertexBuffer); p.setIndexBuffer(this._indexBuffer, 'uint32'); p.setBindGroup(0, this._bg.pk);
-    this._drawB(p, this._bP, this._pipelines.pk); this._drawSk(p, this._dSP, this._pipelines.pkS);
-    for (const s of this._scatterLayers) { p.setPipeline(this._pipelines.pkSc); p.setBindGroup(1, s.dBg); p.drawIndexedIndirect(s.inB, 0); }
+    this._drawB(p, this._bP, 'pk'); this._drawSk(p, this._dSP, 'pkS');
+    for (const s of this._scatterLayers) { p.setPipeline(this._pipe('pkSc')); p.setBindGroup(1, s.dBg); p.drawIndexedIndirect(s.inB, 0); }
     p.end();
     enc.copyTextureToBuffer({ texture: rt.pk, origin: [px, py, 0] }, { buffer: this._pkRB, bytesPerRow: 256 }, [1, 1, 1]);
     this.device.queue.submit([enc.finish()]);
@@ -1180,8 +1427,10 @@ export class WebGpuCinemaRenderer {
   dispose() {
     if (this.disposed) return;
     this.disposed = true; this.initialized = false;
-    this.clearCustomPasses(); this._freeScene(); this._freeRt(); this._cfp.clear();
+    this.clearCustomPasses(); this._freeScene(); this._freeRt(); this._cfp.clear(); this._pPend?.clear(); this._pDef = null;
     try { this.pbrBaker?.destroy(); } catch {}
+    try { this._hdriEnv?.destroy(); } catch {}
+    try { this._hdriFallback?.destroy(); } catch {}
     destroyAll([this._shT, this._frameBuffer, this._cUbf, this._sbUbf, this._bUbf, this._materialBuffer, this._clL, this._clG, this._clI, ...(this._dum ?? []), this._pkRB]);
     try { this.context?.unconfigure(); } catch {}
     try { this.device?.destroy(); } catch {}

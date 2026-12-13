@@ -12,10 +12,14 @@ import type {
   CustomComputePassHandle,
   CustomRenderPassDesc,
   CustomRenderPassHandle,
+  CustomShadowPassDesc,
+  CustomShadowPassHandle,
   EnvironmentConfig,
   EnvironmentPreset,
   EnvironmentPresetName,
   GpuBenchmarkResult,
+  HdriEnvironment,
+  HdriSource,
   LightDesc,
   PbrMaterialDesc,
   RenderCameraInput,
@@ -197,6 +201,11 @@ export interface MountViewerOptions {
   msaa?: 1 | 4;
   ssao?: boolean;
   ssgi?: boolean;
+  ssr?: boolean;
+  taa?: boolean;
+  shadows?: boolean;
+  prewarmPipelines?: readonly string[];
+  gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   powerPreference?: 'high-performance' | 'low-power';
   extraFieldMaterials?: Array<Record<string, unknown>>;
   camera?: OrbitCameraOptions;
@@ -221,6 +230,16 @@ export interface ViewerHandle {
   setScene(sceneOrFactory: RenderSceneInput | SceneFactory | null, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
   /** Wait until all asynchronous external material texture uploads have finished. */
   whenTexturesReady(): Promise<void>;
+  whenHdriReady(): Promise<HdriEnvironment | null>;
+  setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
+  setTAA(enabled: boolean): Promise<void>;
+  setSSR(enabled: boolean, strength?: number): Promise<void>;
+  resetTAA(): void;
+  expandShadowBounds(center: Vec3, radius: number): void;
+  requestDepthResolve(enable?: boolean): void;
+  getResolvedDepthView(): GPUTextureView | null;
+  getPrevViewProj(): Float32Array | null;
+  hasValidPrevDepth(): boolean;
   /** Return the WebGPU main scene bind group layout (null on WebGL 2 / software). */
   getMainSceneBindGroupLayout(): GPUBindGroupLayout | null;
   /** Return the WebGPU main scene bind group (null on WebGL 2 / software). */
@@ -244,6 +263,8 @@ export interface ViewerHandle {
   addComputePass(id: string, passOpts: Omit<CustomComputePassDesc, 'id'>): CustomComputePassHandle | null;
   addRenderPass(passDef: CustomRenderPassDesc): CustomRenderPassHandle | null;
   addRenderPass(id: string, passOpts: Omit<CustomRenderPassDesc, 'id'>): CustomRenderPassHandle | null;
+  addShadowPass(passDef: CustomShadowPassDesc): CustomShadowPassHandle | null;
+  addShadowPass(id: string, passOpts: Omit<CustomShadowPassDesc, 'id'>): CustomShadowPassHandle | null;
   removeCustomPass?(id: string): void;
   clearCustomPasses(): void;
   frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
@@ -330,6 +351,16 @@ export declare class WebGl2FallbackRenderer {
   capabilities(): Record<string, unknown>;
   setScene(scene: RenderSceneInput | null): void;
   whenTexturesReady(): Promise<void>;
+  whenHdriReady(): Promise<HdriEnvironment | null>;
+  setHDRI(source: HdriSource | null, opts?: { intensity?: number; rotation?: number; background?: boolean; hdriIntensity?: number; hdriRotation?: number; hdriBackground?: boolean; size?: number }): Promise<HdriEnvironment | null>;
+  setTAA(enabled: boolean): Promise<void>;
+  setSSR(enabled: boolean, strength?: number): Promise<void>;
+  resetTAA(): void;
+  expandShadowBounds(center: Vec3, radius: number): void;
+  requestDepthResolve(enable?: boolean): void;
+  getResolvedDepthView(): GPUTextureView | null;
+  getPrevViewProj(): Float32Array | null;
+  hasValidPrevDepth(): boolean;
   updateMaterial(idOrIndex: string | number, patch: Partial<PbrMaterialDesc>): boolean;
   updateTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;
   updateObjectTransform(idOrIndex: string | number, transformOrMatrix: TransformTRS | NumericArray): boolean;

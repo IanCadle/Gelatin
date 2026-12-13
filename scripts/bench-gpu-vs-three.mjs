@@ -430,7 +430,8 @@ async function getScene2Data() {
 
 window.__bench = {
   async getGpuInfo() {
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    const isWin = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
+    const adapter = await navigator.gpu.requestAdapter(isWin ? undefined : { powerPreference: 'high-performance' });
     const info = adapter?.info ?? {};
     const limits = adapter?.limits ?? {};
     return {
@@ -506,6 +507,9 @@ window.__bench = {
     clearActive();
     const tier = TIERS[tierKey];
     const cinema = Boolean(opts.cinema);
+    const withShadows = Boolean(opts.shadows);
+    const withTextures = Boolean(opts.textured);
+    const occlusionCulling = Boolean(opts.occlusionCulling);
     const frames = opts.frames ?? 120;
     const captureView = opts.captureView ?? null;
 
@@ -518,6 +522,7 @@ window.__bench = {
       rot: t.rot,
       scale: t.scale,
       materialId: i % 4,
+      ...(withTextures ? { materialIndex: i % 4 } : {}),
       pickId: i + 1,
     }));
 
@@ -526,18 +531,33 @@ window.__bench = {
       msaa: 4,
       ssao: cinema,
       ssgi: cinema,
+      shadows: withShadows,
       shadowSize: 1536,
     });
     await renderer.init(canvas, { width: 1280, height: 720 });
-    renderer.setEnvironment({
+    const sc = createScene({
       ...ENVIRONMENT_PRESETS.studio,
       sunElevation: 42,
       sunAzimuth: 38,
       sunIntensity: 3.0,
       ambientIntensity: 0.72,
       bloomStrength: cinema ? 0.22 : 0.0,
+      shadowStrength: withShadows ? 1.0 : 0.0,
       exposure: 1.08,
     });
+    if (withTextures) {
+      sc.addMaterial({ texture: 'brass', albedo: [0.85, 0.68, 0.36], metallic: 0.88, roughness: 0.24, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'titanium', albedo: [0.76, 0.80, 0.86], metallic: 0.90, roughness: 0.22, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'basalt', albedo: [0.68, 0.56, 0.48], metallic: 0.12, roughness: 0.55, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ texture: 'slate', albedo: [0.36, 0.54, 0.72], metallic: 0.35, roughness: 0.32, triplanar: true, uvScale: 1.8 });
+      if (withShadows) {
+        const floorM = sc.addMaterial({ texture: 'plaster', albedo: [0.55, 0.56, 0.60], roughness: 0.82, triplanar: true, uvScale: 0.25 });
+        sc.add('shadow_floor', geom.bevelBox(180, 0.4, 180, 0.05, 1), floorM, { pos: [0, -1.6, 0], castShadow: false });
+      }
+      await renderer.setScene(sc);
+    } else {
+      renderer.setEnvironment(sc.environment);
+    }
 
     const device = renderer.device;
     device.pushErrorScope('validation');
@@ -554,7 +574,10 @@ window.__bench = {
       meshletRt = attachMeshletRuntime(renderer, {
         assets: [cachedGelatinAsset],
         instances,
-        materials: meshletMats,
+        materials: withTextures ? undefined : meshletMats,
+        useSceneMaterials: withTextures,
+        castShadow: withShadows,
+        occlusionCulling,
         errorThresholdPx: 1.5,
         vizMode: 'beauty',
       });
@@ -647,6 +670,8 @@ window.__bench = {
     await clusterProcessingReady;
     const tier = TIERS[tierKey];
     const occlusionCulling = opts.occlusionCulling !== false;
+    const withShadows = Boolean(opts.shadows);
+    const withTextures = Boolean(opts.textured);
     const frames = opts.frames ?? 120;
     const captureView = opts.captureView ?? null;
 
@@ -654,10 +679,11 @@ window.__bench = {
     const renderer = new THREE.WebGPURenderer({
       canvas,
       antialias: true,
-      powerPreference: 'high-performance',
     });
     renderer.setPixelRatio(1);
     renderer.setSize(1280, 720, false);
+    renderer.shadowMap.enabled = withShadows;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.AgXToneMapping;
     renderer.toneMappingExposure = 1.08;
     renderer.info.autoReset = false;
@@ -677,6 +703,8 @@ window.__bench = {
     const pipeline = new MeshletDrawingPipeline({
       lodThreshold: 1.5,
       occlusionCulling,
+      coarseScreenRadius: 0.015,
+      minScreenRadius: 0.002,
       debug: false,
     });
     renderer.drawingPipeline = pipeline;
@@ -686,17 +714,43 @@ window.__bench = {
 
     const sun = new THREE.DirectionalLight(0xfff5e8, 3.0);
     sun.position.set(18, 26, 22);
+    if (withShadows) {
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(1536, 1536);
+      sun.shadow.camera.near = 1;
+      sun.shadow.camera.far = 160;
+      sun.shadow.camera.left = -65; sun.shadow.camera.right = 65;
+      sun.shadow.camera.top = 65; sun.shadow.camera.bottom = -65;
+    }
     scene.add(sun);
     const hemi = new THREE.HemisphereLight(0xbcd4f5, 0x202632, 0.95);
     scene.add(hemi);
 
     const geo = toThreeGeometry(SCULPTURE_MESH);
+    let texMap = null;
+    if (withTextures) {
+      const sz = 256, px = new Uint8Array(sz * sz * 4);
+      for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+        const o = (y * sz + x) * 4, v = 165 + (((x ^ y) & 31) * 2);
+        px[o] = v; px[o + 1] = Math.round(v * 0.85); px[o + 2] = Math.round(v * 0.52); px[o + 3] = 255;
+      }
+      texMap = new THREE.DataTexture(px, sz, sz, THREE.RGBAFormat);
+      texMap.wrapS = texMap.wrapT = THREE.RepeatWrapping;
+      texMap.colorSpace = THREE.SRGBColorSpace;
+      texMap.needsUpdate = true;
+    }
     // Single shared MeshStandardMaterial so Three.js MeshletDrawingPipeline merges all instances into 1 optimal batch!
     const mat = new THREE.MeshStandardMaterial({
       color: 0xd4aa5c,
       metalness: 0.86,
       roughness: 0.25,
+      ...(texMap ? { map: texMap } : {}),
     });
+    if (withShadows) {
+      const fl = new THREE.Mesh(new THREE.BoxGeometry(180, 0.4, 180), new THREE.MeshStandardMaterial({ color: 0x8e9199, roughness: 0.82 }));
+      fl.position.set(0, -1.6, 0); fl.receiveShadow = true;
+      scene.add(fl);
+    }
 
     const bundleGroup = new THREE.BundleGroup();
     const transforms = makeGridPositions(tier.count, tier.cols, tier.spacing);
@@ -704,6 +758,7 @@ window.__bench = {
     if (tier.count >= 8000) {
       // Use InstancedMesh inside static BundleGroup for >=8K objects (1B / 10B) to give Three.js r187 maximum speed & minimal JS overhead
       instMesh = new THREE.InstancedMesh(geo, mat, tier.count);
+      instMesh.castShadow = withShadows; instMesh.receiveShadow = withShadows;
       const dm = new THREE.Matrix4(), dp = new THREE.Vector3(), dq = new THREE.Quaternion(), de = new THREE.Euler(), ds = new THREE.Vector3(1, 1, 1);
       for (let i = 0; i < tier.count; i++) {
         const t = transforms[i];
@@ -720,6 +775,7 @@ window.__bench = {
       for (let i = 0; i < tier.count; i++) {
         const t = transforms[i];
         const m = new THREE.Mesh(geo, mat);
+        m.castShadow = withShadows; m.receiveShadow = withShadows;
         m.position.set(t.pos[0], t.pos[1], t.pos[2]);
         m.rotation.set(t.rot[0], t.rot[1], t.rot[2]);
         m.updateMatrix();
@@ -841,6 +897,8 @@ window.__bench = {
     const scene = createScene({
       ...ENVIRONMENT_PRESETS.coastal,
       bloomStrength: postEffectsOn ? 0.22 : 0.0,
+      shadowStrength: postEffectsOn ? 1.0 : 0.0,
+      cloudCoverage: postEffectsOn ? 0.4 : 0.0,
       exposure: 1.08,
     });
 
@@ -868,10 +926,11 @@ window.__bench = {
       msaa: postEffectsOn ? 4 : 1,
       ssao: postEffectsOn,
       ssgi: postEffectsOn,
+      shadows: postEffectsOn,
       shadowSize: 1536,
     });
     await renderer.init(canvas, { width: 1280, height: 720 });
-    renderer.setScene(scene);
+    await renderer.setScene(scene);
 
     const device = renderer.device;
     device.pushErrorScope('validation');
@@ -1118,6 +1177,34 @@ window.__bench = {
     }
   },
 
+  // Benchmark 4: Occluded City (200 meshlets = 25M tris behind a foreground occluder wall)
+  async runOccludedCityGelatin(occlusionCulling, frames = 120) {
+    clearActive();
+    if (!cachedGelatinAsset) cachedGelatinAsset = buildMeshletHierarchy(SCULPTURE_MESH);
+    const sc = createScene({ ...ENVIRONMENT_PRESETS.studio, bloomStrength: 0.0, shadowStrength: 0.0 });
+    const mWall = sc.addMaterial({ albedo: [0.22, 0.25, 0.30], roughness: 0.7 });
+    sc.add('occluder_wall', geom.bevelBox(36, 18, 0.8, 0.04, 1), mWall, { pos: [0, 2, 4], castShadow: false });
+    const insts = [];
+    for (let r = 0; r < 10; r++) for (let c = 0; c < 20; c++) {
+      insts.push({ assetIndex: 0, pos: [(c - 9.5) * 1.6, (r % 3) * 1.6, -2.5 - r * 3.0], scale: [0.85, 0.85, 0.85], materialId: (r + c) % 4 });
+    }
+    const canvas = makeCanvas();
+    const renderer = new WebGpuCinemaRenderer({ msaa: 4, ssao: false, ssgi: false, shadows: false });
+    await renderer.init(canvas, { width: 1280, height: 720 });
+    await renderer.setScene(sc);
+    const rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
+    const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
+    for (let w = 0; w < 8; w++) renderer.render(cam, w / 60);
+    await renderer.device.queue.onSubmittedWorkDone();
+    const t0 = performance.now();
+    for (let f = 0; f < frames; f++) renderer.render(cam, (f + 8) / 60);
+    await renderer.device.queue.onSubmittedWorkDone();
+    const wallMs = (performance.now() - t0) / frames;
+    const stats = await rt.readStats();
+    rt.dispose(); renderer.dispose();
+    return { ok: true, occlusionCulling, wallMsPerFrame: round3(wallMs), uncappedFps: round1(1000 / Math.max(0.001, wallMs)), stats };
+  },
+
   clearActive,
 };
 
@@ -1310,6 +1397,16 @@ try {
     },
   };
 
+  // --- Benchmark 3: Shadowed + Textured PBR Meshlets (25M tris, BOTH sides with real shadows + PBR textures!) ---
+  const b3Gelatin = await evalJs(`window.__bench.runGelatinMeshletTier('25M', { cinema: false, shadows: true, textured: true, frames: 90, captureView: 'overview' })`);
+  if (b3Gelatin.ok) { await snap('bench-25m-shadow-tex-gelatin.png'); await evalJs(`window.__bench.clearActive()`); }
+  const b3Three = await evalJs(`window.__bench.runThreeMeshletTier('25M', { occlusionCulling: false, shadows: true, textured: true, frames: 90, captureView: 'overview' })`);
+  if (b3Three.ok) { await snap('bench-25m-shadow-tex-three.png'); await evalJs(`window.__bench.clearActive()`); }
+
+  // --- Benchmark 4: Occluded City (25M tris behind solid occluder wall: Gelatin Hi-Z OFF vs Hi-Z ON) ---
+  const b4Off = await evalJs(`window.__bench.runOccludedCityGelatin(false, 120)`);
+  const b4On = await evalJs(`window.__bench.runOccludedCityGelatin(true, 120)`);
+
   const report = {
     timestamp: new Date().toISOString(),
     resolution: '1280x720',
@@ -1318,6 +1415,8 @@ try {
     preprocessBuild: preprocess,
     benchmark1_naniteLadder: ladder,
     benchmark2_matchedScene: scene2,
+    benchmark3_shadowedTexturedMeshlets25M: { gelatin4: b3Gelatin, threejs: b3Three },
+    benchmark4_occludedCity25M: { hizOff: b4Off, hizOn: b4On },
     consoleErrors,
     consoleWarnings,
   };
@@ -1404,6 +1503,18 @@ try {
       console.log(`     ${name.padEnd(48)} ${stat}`);
     }
   }
+
+  console.log(`\n5. BENCHMARK 3 — SHADOWED + TEXTURED PBR MESHLETS (25.1M Tris, Shadows + PBR Textures ON on BOTH)`);
+  console.log(sub);
+  const g3v = b3Gelatin.ok ? b3Gelatin.views?.overview : null;
+  const t3v = b3Three.ok ? b3Three.views?.overview : null;
+  console.log(`   Gelatin 4 (2-Cascade CSM + Triplanar PBR)         ${g3v ? `${g3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(g3v.uncappedFps)}fps) visClusters=${g3v.stats.visibleClusters}` : 'FAIL: ' + (b3Gelatin.gpuError || b3Gelatin.error)}`);
+  console.log(`   Three.js r187 (PCF Shadow + PBR Texture)          ${t3v ? `${t3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(t3v.uncappedFps)}fps) clusters=${t3v.pipelineInfo.clusters}` : 'FAIL: ' + (b3Three.gpuError || b3Three.error)}`);
+
+  console.log(`\n6. BENCHMARK 4 — OCCLUDED CITY (25.1M Tris behind foreground wall · GPU Hi-Z Occlusion Culling)`);
+  console.log(sub);
+  console.log(`   Gelatin 4 Hi-Z OFF                                ${b4Off.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4Off.uncappedFps)}fps)  visClusters=${b4Off.stats.visibleClusters}  occluded=${b4Off.stats.culledOcclusion}`);
+  console.log(`   Gelatin 4 Hi-Z ON                                 ${b4On.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4On.uncappedFps)}fps)  visClusters=${b4On.stats.visibleClusters}  occluded=${b4On.stats.culledOcclusion}`);
 
   console.log(`\n   Report written: ${reportPath}`);
   console.log(`   Screenshots:    ${SHOTS_DIR}`);

@@ -47,15 +47,17 @@ const MIME = {
 };
 
 const VERIFY_HTML = `<!doctype html>
-<html><head><meta charset="utf-8"><style>html,body,#vp{margin:0;width:100%;height:100%;overflow:hidden;background:#05080f;}</style></head>
+<html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>html,body,#vp{margin:0;width:100%;height:100%;overflow:hidden;background:#05080f;}</style></head>
 <body><div id="vp"></div>
 <script type="module">
 import {
   mountViewer, createScene, defineMaterial, geom, ENVIRONMENT_PRESETS,
   packCompactScatterFlat, encodePNG, createPRNG,
 } from '/src/index.mjs';
-import { WebGpuCinemaRenderer } from '/src/gpu/index.mjs';
-import { loadGLB, exportGLB } from '/src/gltf/index.mjs';
+import { WebGpuCinemaRenderer, encodeHDR } from '/src/gpu/index.mjs';
+import {
+  loadGLB, exportGLB, encodeKTX2RGBA8, encodeMeshoptVertexBuffer, encodeMeshoptIndexBuffer,
+} from '/src/gltf/index.mjs';
 import { createSkeleton, createAnimationMixer, createArticulatedRigFixture } from '/src/anim/index.mjs';
 import { createParticleSystem } from '/src/fx/index.mjs';
 import {
@@ -508,6 +510,204 @@ window.__verify = {
       stats,
     };
   },
+
+  // Test 9: Real Radiance .hdr RGBE -> GPU PMREM Specular + Diffuse HDRI IBL + Skybox
+  async testHdriIbl() {
+    disposeActive();
+    const w = 128, h = 64, data = new Float32Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const left = x < (w >> 1);
+        data[o] = left ? 1.2 : 0.005;
+        data[o + 1] = 0.005;
+        data[o + 2] = left ? 0.005 : 1.2;
+        data[o + 3] = 1.0;
+      }
+    }
+    const hdrBytes = encodeHDR(w, h, data);
+    const sc = createScene({
+      preset: 'studio', sunIntensity: 0.0, ambientIntensity: 0.0, bloomStrength: 0.05,
+      exposure: 1.0, shadowStrength: 0.0,
+      softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
+    });
+    const mChrome = sc.addMaterial({ albedo: [0.95, 0.95, 0.95], metallic: 1.0, roughness: 0.04 });
+    const mMatte = sc.addMaterial({ albedo: [0.85, 0.85, 0.85], metallic: 0.0, roughness: 0.85 });
+    sc.add('chrome_sphere', geom.sphere(1.15, 40, 28), mChrome, { pos: [-1.35, 0, 0] });
+    sc.add('matte_sphere', geom.sphere(1.15, 40, 28), mMatte, { pos: [1.35, 0, 0] });
+    activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema', continuous: true, autoFrame: false });
+    activeViewer.setCamera({ eye: [0, 0.2, 5.0], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+    await activeViewer.setHDRI(hdrBytes, { intensity: 1.15, background: true });
+    for (let i = 0; i < 6; i++) await raf();
+    return { hdrBytes: hdrBytes.byteLength, hdriActive: activeViewer.getTelemetry().hdri === true };
+  },
+
+  // Test 10: Screen-Space Reflections (SSR) + Temporal Anti-Aliasing (TAA)
+  async testSsrAndTaa() {
+    disposeActive();
+    const sc = createScene({
+      preset: 'studio', sunIntensity: 0.15, ambientIntensity: 0.08, bloomStrength: 0.0, exposure: 1.0, shadowStrength: 0.0,
+      softboxes: [{ dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }, { dir: [0, 1, 0], color: [0, 0, 0], intensity: 0, width: 0.1 }],
+    });
+    const mFloor = sc.addMaterial({ albedo: [0.06, 0.07, 0.09], metallic: 0.95, roughness: 0.04 });
+    const mGlow = sc.addMaterial({ albedo: [1.0, 0.08, 0.06], roughness: 0.2, emissive: [1.0, 0.06, 0.05], emissiveIntensity: 3.5 });
+    sc.add('mirror_floor', geom.bevelBox(14, 0.2, 14, 0.02, 1), mFloor, { pos: [0, -0.1, 0] });
+    sc.add('red_beacon', geom.bevelBox(2.4, 2.8, 0.8, 0.06, 1), mGlow, { pos: [0, 1.4, -1.6] });
+    activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'high', msaa: 1, ssao: false, ssgi: false, ssr: false, taa: false, continuous: true, autoFrame: false });
+    activeViewer.setCamera({ eye: [0, 1.35, 4.6], target: [0, 0.2, -1.2], fovDeg: 48 }, { immediate: true });
+    for (let i = 0; i < 4; i++) await raf();
+    window.__enableSsrTaa = async () => {
+      await activeViewer.setSSR(true, 1.0);
+      await activeViewer.setTAA(true);
+      for (let i = 0; i < 10; i++) await raf();
+      return { ssr: activeViewer.getTelemetry().ssr, taa: activeViewer.getTelemetry().taa };
+    };
+    return { ready: true };
+  },
+
+  // Test 11: Compressed GLB 2.0 (EXT_meshopt_compression + KHR_mesh_quantization + KTX2)
+  async testCompressedKtx2MeshoptGlb() {
+    disposeActive();
+    const s = 64, rgba = new Uint8Array(s * s * 4);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const a = (((x >> 4) + (y >> 4)) & 1) === 0, o = (y * s + x) * 4;
+      rgba[o] = a ? 255 : 20; rgba[o + 1] = a ? 20 : 60; rgba[o + 2] = a ? 20 : 255; rgba[o + 3] = 255;
+    }
+    const ktxBytes = encodeKTX2RGBA8(s, s, rgba, { srgb: true });
+    const cube = geom.bevelBox(2.2, 2.2, 2.2, 0.04, 1);
+    const vc = cube.positions.length / 3;
+    const vRaw = new ArrayBuffer(vc * 16);
+    const i16 = new Int16Array(vRaw), u16 = new Uint16Array(vRaw);
+    for (let i = 0; i < vc; i++) {
+      const b = i * 8;
+      i16[b] = Math.round(Math.max(-1, Math.min(1, cube.positions[i * 3] / 1.5)) * 32767);
+      i16[b + 1] = Math.round(Math.max(-1, Math.min(1, cube.positions[i * 3 + 1] / 1.5)) * 32767);
+      i16[b + 2] = Math.round(Math.max(-1, Math.min(1, cube.positions[i * 3 + 2] / 1.5)) * 32767);
+      i16[b + 3] = 0;
+      i16[b + 4] = Math.round(Math.max(-1, Math.min(1, cube.normals[i * 3])) * 32767);
+      i16[b + 5] = Math.round(Math.max(-1, Math.min(1, cube.normals[i * 3 + 1])) * 32767);
+      u16[b + 6] = Math.round(Math.max(0, Math.min(1, cube.uvs[i * 2])) * 65535);
+      u16[b + 7] = Math.round(Math.max(0, Math.min(1, cube.uvs[i * 2 + 1])) * 65535);
+    }
+    const mVert = encodeMeshoptVertexBuffer(new Uint8Array(vRaw), vc, 16);
+    const idxU16 = new Uint16Array(cube.indices);
+    const mIdx = encodeMeshoptIndexBuffer(new Uint8Array(idxU16.buffer), idxU16.length, 2);
+    const pad4 = (n) => (n + 3) & ~3;
+    const oV = 0, oI = pad4(mVert.byteLength), oK = pad4(oI + mIdx.byteLength), binLen = pad4(oK + ktxBytes.byteLength);
+    const bin = new Uint8Array(binLen);
+    bin.set(mVert, oV); bin.set(mIdx, oI); bin.set(ktxBytes, oK);
+    const gltf = {
+      asset: { version: '2.0' },
+      extensionsUsed: ['EXT_meshopt_compression', 'KHR_mesh_quantization', 'KHR_texture_basisu'],
+      extensionsRequired: ['EXT_meshopt_compression', 'KHR_mesh_quantization', 'KHR_texture_basisu'],
+      scene: 0, scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'compressed_cube', mesh: 0, scale: [1.5, 1.5, 1.5] }],
+      buffers: [{ byteLength: binLen }, { byteLength: vc * 16, extensions: { EXT_meshopt_compression: { fallback: true } } }, { byteLength: idxU16.byteLength, extensions: { EXT_meshopt_compression: { fallback: true } } }],
+      bufferViews: [
+        { buffer: 1, byteOffset: 0, byteLength: vc * 16, byteStride: 16, extensions: { EXT_meshopt_compression: { buffer: 0, byteOffset: oV, byteLength: mVert.byteLength, byteStride: 16, count: vc, mode: 'ATTRIBUTES' } } },
+        { buffer: 2, byteOffset: 0, byteLength: idxU16.byteLength, extensions: { EXT_meshopt_compression: { buffer: 0, byteOffset: oI, byteLength: mIdx.byteLength, byteStride: 2, count: idxU16.length, mode: 'TRIANGLES' } } },
+        { buffer: 0, byteOffset: oK, byteLength: ktxBytes.byteLength },
+      ],
+      accessors: [
+        { bufferView: 0, byteOffset: 0, componentType: 5122, normalized: true, count: vc, type: 'VEC3' },
+        { bufferView: 0, byteOffset: 12, componentType: 5123, normalized: true, count: vc, type: 'VEC2' },
+        { bufferView: 1, byteOffset: 0, componentType: 5123, count: idxU16.length, type: 'SCALAR' },
+      ],
+      images: [{ bufferView: 2, mimeType: 'image/ktx2' }],
+      textures: [{ extensions: { KHR_texture_basisu: { source: 0 } } }],
+      materials: [{ name: 'ktx2_checker', pbrMetallicRoughness: { baseColorTexture: { index: 0 }, roughnessFactor: 0.45, metallicFactor: 0.05 } }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, indices: 2, material: 0 }] }],
+    };
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(gltf));
+    const jsonPad = pad4(jsonBytes.byteLength);
+    const total = 12 + 8 + jsonPad + 8 + binLen;
+    const glb = new Uint8Array(total);
+    const dv = new DataView(glb.buffer);
+    dv.setUint32(0, 0x46546C67, true); dv.setUint32(4, 2, true); dv.setUint32(8, total, true);
+    dv.setUint32(12, jsonPad, true); dv.setUint32(16, 0x4E4F534A, true);
+    glb.set(jsonBytes, 20); for (let i = jsonBytes.byteLength; i < jsonPad; i++) glb[20 + i] = 0x20;
+    const bo = 20 + jsonPad;
+    dv.setUint32(bo, binLen, true); dv.setUint32(bo + 4, 0x004E4942, true);
+    glb.set(bin, bo + 8);
+
+    const asset = await loadGLB(glb);
+    const scene = asset.scene;
+    scene.environment = { ...ENVIRONMENT_PRESETS.studio, sunIntensity: 2.8, ambientIntensity: 0.85, exposure: 1.05, bloomStrength: 0.0 };
+    activeViewer = await mountViewer(vp, scene, { preferredBackend: 'webgpu', strictBackend: true, quality: 'high', continuous: true, autoFrame: false });
+    await activeViewer.whenTexturesReady();
+    activeViewer.setCamera({ eye: [2.8, 2.2, 3.6], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+    for (let i = 0; i < 6; i++) await raf();
+    return { glbBytes: glb.byteLength, meshes: scene.objects.length, ktxWidth: scene.images?.[0]?.width || 0 };
+  },
+
+  // Test 12: Nanite Meshlet Shadows + PBR Textures + GPU Hi-Z Occlusion Culling
+  async testMeshletShadowsPbrAndHiZ() {
+    disposeActive();
+    const s = 64, rgba = new Uint8Array(s * s * 4);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const a = (((x >> 4) + (y >> 4)) & 1) === 0, o = (y * s + x) * 4;
+      rgba[o] = a ? 255 : 20; rgba[o + 1] = a ? 20 : 65; rgba[o + 2] = a ? 20 : 255; rgba[o + 3] = 255;
+    }
+    const sc = createScene({
+      preset: 'coastal', sunElevation: 58, sunAzimuth: 25, sunIntensity: 3.6, ambientIntensity: 0.45,
+      exposure: 1.0, bloomStrength: 0.0, shadowStrength: 1.0,
+    });
+    const mFloor = sc.addMaterial({ albedo: [0.92, 0.92, 0.92], roughness: 0.85 });
+    const mChecker = sc.addMaterial({
+      albedo: [1, 1, 1], roughness: 0.45, metallic: 0.05, uvScale: 2.0,
+      baseColorTexture: { rgba, width: s, height: s, srgb: true },
+    });
+    sc.add('white_floor', geom.bevelBox(14, 0.2, 14, 0.01, 1), mFloor, { pos: [0, -1.6, 0], castShadow: false });
+
+    const mesh = createHighPolyMeshletDemoMesh({ preset: 'torusKnot', segU: 96, segV: 24 });
+    const asset = buildMeshletHierarchy(mesh, { maxTrisPerMeshlet: 64, maxLodLevels: 6 });
+
+    activeViewer = await mountViewer(vp, sc, { preferredBackend: 'webgpu', strictBackend: true, quality: 'cinema', ssao: false, ssgi: false, continuous: true, autoFrame: false });
+    await activeViewer.whenTexturesReady();
+    activeViewer.setCamera({ eye: [0, 3.6, 5.2], target: [0, -0.4, 0], fovDeg: 48 }, { immediate: true });
+
+    const rt = attachMeshletRuntime(activeViewer, {
+      assets: [asset],
+      instances: [{ assetIndex: 0, pos: [0, 0.25, 0], rot: [0.2, 0.4, 0], scale: [1.1, 1.1, 1.1], materialIndex: mChecker }],
+      errorThresholdPx: 1.5,
+      castShadow: false,
+      occlusionCulling: false,
+    });
+    activeCleanup = () => { window.__meshletCastOn = null; window.__testHiZ = null; rt.dispose(); };
+    for (let i = 0; i < 6; i++) await raf();
+
+    window.__meshletCastOn = async () => {
+      rt.setCastShadow(true);
+      for (let i = 0; i < 6; i++) await raf();
+      return rt.readStats();
+    };
+
+    window.__testHiZ = async () => {
+      rt.dispose();
+      // Build occluder wall right in front of 64 hidden meshlet sculptures
+      const wallSc = createScene({ preset: 'studio', sunIntensity: 2.0, ambientIntensity: 0.6, bloomStrength: 0.0, shadowStrength: 0.0 });
+      const mWall = wallSc.addMaterial({ albedo: [0.22, 0.24, 0.28], roughness: 0.7 });
+      wallSc.add('occluder_wall', geom.bevelBox(18, 12, 0.4, 0.02, 1), mWall, { pos: [0, 0, 2.5] });
+      await activeViewer.setScene(wallSc, { autoFrame: false });
+      activeViewer.setCamera({ eye: [0, 0, 6.5], target: [0, 0, -10], fovDeg: 50 }, { immediate: true });
+      const insts = [];
+      for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+        insts.push({ assetIndex: 0, pos: [(c - 3.5) * 1.4, (r - 3.5) * 1.0, -3.5 - r * 1.8], scale: [0.55, 0.55, 0.55], color: [0.9, 0.6, 0.2] });
+      }
+      const rtH = attachMeshletRuntime(activeViewer, {
+        assets: [asset], instances: insts, errorThresholdPx: 1.5, castShadow: false, occlusionCulling: false,
+      });
+      activeCleanup = () => rtH.dispose();
+      for (let i = 0; i < 4; i++) await raf();
+      const offSt = await rtH.readStats();
+      rtH.setOcclusionCulling(true);
+      for (let i = 0; i < 6; i++) await raf();
+      const onSt = await rtH.readStats();
+      return { off: offSt, on: onSt };
+    };
+
+    return { ready: true };
+  },
 };
 window.__verifyReady = true;
 </script></body></html>`;
@@ -563,6 +763,8 @@ ws.onmessage = (ev) => {
     msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
   } else if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'warning')) {
     logs.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(' ')}`);
+  } else if (msg.method === 'Log.entryAdded' && (msg.params.entry.level === 'warning' || msg.params.entry.level === 'error')) {
+    logs.push(`log.${msg.params.entry.level}: ${msg.params.entry.text}`);
   } else if (msg.method === 'Runtime.exceptionThrown') {
     logs.push(`exception: ${msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text}`);
   }
@@ -581,7 +783,7 @@ async function analyzePngColors(evalJs, base64Png) {
     await img.decode();
     const c = document.createElement('canvas');
     c.width = img.width; c.height = img.height;
-    const ctx = c.getContext('2d');
+    const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0);
     const d = ctx.getImageData(0, 0, c.width, c.height).data;
     let redPx = 0, greenPx = 0, bluePx = 0, colorfulPx = 0;
@@ -606,7 +808,7 @@ async function diffPngs(evalJs, b64A, b64B) {
     const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
     const [a, b] = await Promise.all([load('${b64A}'), load('${b64B}')]);
     const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
-    const ctx = c.getContext('2d');
+    const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
     ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
     let changed = 0;
@@ -621,6 +823,7 @@ try {
   const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
   await send('Runtime.enable', {}, sessionId);
+  await send('Log.enable', {}, sessionId);
   await send('Page.enable', {}, sessionId);
   await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }, sessionId);
 
@@ -752,12 +955,86 @@ try {
     throw new Error(`Nanite GPU Meshlet cluster visualization failed color check: colorfulPx=${pxClusters.colorfulPx}, distinctColors=${pxClusters.distinctColors}`);
   }
 
-  console.log(`\n  Console / WebGPU Errors: ${logs.length}`);
+  // 9. Real Radiance .hdr RGBE -> GPU PMREM Specular + Diffuse HDRI IBL + Skybox
+  const hdriRes = await evalJs(`window.__verify.testHdriIbl()`);
+  const b64Hdri = await snap('verify-hdri-ibl.png');
+  const pxHdri = await analyzePngColors(evalJs, b64Hdri);
+  console.log(`  [Test 9  HDRI RGBE PMREM IBL]     hdr=${hdriRes.hdrBytes} B  active=${hdriRes.hdriActive}  redPx=${pxHdri.redPx}  bluePx=${pxHdri.bluePx}`);
+  if (!hdriRes.hdriActive || pxHdri.redPx < 4000 || pxHdri.bluePx < 4000) {
+    throw new Error(`HDRI IBL failed pixel check: active=${hdriRes.hdriActive}, red=${pxHdri.redPx}, blue=${pxHdri.bluePx}`);
+  }
+
+  // 10. Screen-Space Reflections (SSR) + Temporal Anti-Aliasing (TAA)
+  await evalJs(`window.__verify.testSsrAndTaa()`);
+  const b64NoSsr = await snap(null);
+  const ssrState = await evalJs(`window.__enableSsrTaa()`);
+  const b64Ssr = await snap('verify-ssr-taa.png');
+  const ssrDiff = await evalJs(`(async () => {
+    const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
+    const [a, b] = await Promise.all([load('${b64NoSsr}'), load('${b64Ssr}')]);
+    const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, c.height >> 1, c.width, c.height >> 1).data;
+    ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, c.height >> 1, c.width, c.height >> 1).data;
+    let redA = 0, redB = 0;
+    for (let i = 0; i < da.length; i += 4) {
+      if (da[i] > 90 && da[i] > da[i + 1] * 1.8 && da[i] > da[i + 2] * 1.8) redA++;
+      if (db[i] > 90 && db[i] > db[i + 1] * 1.8 && db[i] > db[i + 2] * 1.8) redB++;
+    }
+    return { redA, redB };
+  })()`);
+  console.log(`  [Test 10 SSR + TAA]               ssr=${ssrState.ssr}  taa=${ssrState.taa}  floorRedOff=${ssrDiff.redA}  floorRedSSR=${ssrDiff.redB}`);
+  if (!ssrState.ssr || !ssrState.taa || ssrDiff.redB < ssrDiff.redA + 2000) {
+    throw new Error(`SSR + TAA failed reflection check: off=${ssrDiff.redA}, ssr=${ssrDiff.redB}`);
+  }
+
+  // 11. Compressed GLB 2.0 (EXT_meshopt_compression + KHR_mesh_quantization + KTX2)
+  const ktxRes = await evalJs(`window.__verify.testCompressedKtx2MeshoptGlb()`);
+  const b64Ktx = await snap('verify-ktx2-meshopt.png');
+  const pxKtx = await analyzePngColors(evalJs, b64Ktx);
+  console.log(`  [Test 11 KTX2+Meshopt+Quant GLB]  glb=${ktxRes.glbBytes} B  ktx=${ktxRes.ktxWidth}px  redPx=${pxKtx.redPx}  bluePx=${pxKtx.bluePx}`);
+  if (pxKtx.redPx < 2000 || pxKtx.bluePx < 2000) {
+    throw new Error(`KTX2+Meshopt GLB failed pixel check: red=${pxKtx.redPx}, blue=${pxKtx.bluePx}`);
+  }
+
+  // 12A. Nanite Meshlet 2-Cascade Shadows + Full PBR Textures
+  await evalJs(`window.__verify.testMeshletShadowsPbrAndHiZ()`);
+  const b64ShOff = await snap(null);
+  await evalJs(`window.__meshletCastOn()`);
+  const b64ShOn = await snap('verify-meshlet-shadows-pbr.png');
+  const pxMSh = await analyzePngColors(evalJs, b64ShOn);
+  const shDiff = await evalJs(`(async () => {
+    const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
+    const [a, b] = await Promise.all([load('${b64ShOff}'), load('${b64ShOn}')]);
+    const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
+    ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
+    let darkened = 0;
+    for (let i = 0; i < da.length; i += 4) {
+      const la = da[i] + da[i + 1] + da[i + 2], lb = db[i] + db[i + 1] + db[i + 2];
+      if (la - lb > 60) darkened++;
+    }
+    return { darkened };
+  })()`);
+  console.log(`  [Test 12A Meshlet Shadows + PBR]  redPx=${pxMSh.redPx}  bluePx=${pxMSh.bluePx}  shadowDarkenedPx=${shDiff.darkened}`);
+  if (pxMSh.redPx < 1500 || pxMSh.bluePx < 1500 || shDiff.darkened < 2500) {
+    throw new Error(`Meshlet Shadows + PBR failed check: red=${pxMSh.redPx}, blue=${pxMSh.bluePx}, shadowDarkened=${shDiff.darkened}`);
+  }
+
+  // 12B. Nanite Meshlet Toggleable GPU Hi-Z Occlusion Culling
+  const hizRes = await evalJs(`window.__testHiZ()`);
+  console.log(`  [Test 12B Meshlet GPU Hi-Z Cull]  HiZ_OFF: vis=${hizRes.off.visibleClusters}  HiZ_ON: vis=${hizRes.on.visibleClusters}  occluded=${hizRes.on.culledOcclusion}`);
+  if (!(hizRes.off.visibleClusters > 0) || !(hizRes.on.culledOcclusion > 20) || !(hizRes.on.visibleClusters < hizRes.off.visibleClusters * 0.4)) {
+    throw new Error(`Meshlet GPU Hi-Z Occlusion Culling failed: off=${JSON.stringify(hizRes.off)}, on=${JSON.stringify(hizRes.on)}`);
+  }
+
+  console.log(`\n  Console / WebGPU Errors & Warnings: ${logs.length}`);
   if (logs.length > 0) {
     console.error(logs);
     process.exitCode = 1;
   } else {
-    console.log('  ALL HARDWARE GPU PIXEL VERIFICATIONS (TESTS 1 - 8) PASSED!\n');
+    console.log('  ALL 12 HARDWARE GPU PIXEL VERIFICATIONS (TESTS 1 - 12) PASSED!\n');
   }
 } finally {
   try { await send('Browser.close'); } catch {}
