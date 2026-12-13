@@ -560,7 +560,7 @@ export function emitJS(exprOrMaterial, opts = {}) {
 
   const body = lines.join('\n');
 
-  // Lazy JIT compilation (PKG-3 strict-CSP safe): defers `new Function()` until first CPU eval
+  // Lazy JIT compilation (safe under a strict content security policy): defers `new Function()` until first CPU eval
   // and transparently falls back to the CSP-safe AST interpreter if `unsafe-eval` is disallowed.
   let compiledFn = null;
   let useInterpreter = false;

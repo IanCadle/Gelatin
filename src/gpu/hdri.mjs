@@ -249,7 +249,7 @@ export function float32ToFloat16Array(f32) {
 const v2d = (t, b = 0, c = 1) => t.createView({ dimension: '2d', baseMipLevel: b, mipLevelCount: c });
 const mkTex = (d, w, h, m, usage) => d.createTexture({ size: [w, h, 1], mipLevelCount: m, format: 'rgba16float', usage });
 const eqSamp = (d) => d.createSampler({ addressModeU: 'repeat', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
-const kill = (...xs) => { for (const x of xs) try { x?.destroy(); } catch {} };
+const kill = (...xs) => { for (const x of xs) try { x?.destroy(); } catch { /* already gone with its device */ } };
 
 export function createDefaultHdriFallback(device) {
   const blk = new Uint16Array([0, 0, 0, 0x3c00]);

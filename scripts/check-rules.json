@@ -4,8 +4,6 @@
   "loadSolidWasm": 1
  },
  "catch": {
-  "gelatin.mjs": 1,
-  "src/gpu/hdri.mjs": 1,
   "src/gpu/pbr-baker.mjs": 5
  }
 }

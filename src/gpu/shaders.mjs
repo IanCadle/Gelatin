@@ -410,7 +410,7 @@ let histC=yCoCgToRgb(clamp(rgbToYCoCg(tMap(sampleCatmullRom(pUv,vp,iv))),mnC,mxC
 let curM=tMap(cur);let blended=tInv(mix(histC,curM,clamp(u_frame.postParams.y,0.04,0.5)));
 return vec4f(max(blended,vec3f(0.0)),cRaw.a);}`;
 
-// Standard AgX tone mapping (matches WebGL2 & Three.js r187 AgX without extra shadow crush, GPU-32)
+// Standard AgX tone mapping (matches WebGL2 & Three.js r187 AgX, without darker shadows)
 export const COMPOSITE_AGX_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;${POST_VS}
 fn lm(c:vec3f)->f32{return dot(c,vec3f(0.2126,0.7152,0.0722));}
 fn agx(ci:vec3f)->vec3f{let c=max(ci,vec3f(0.0));var v=vec3f(dot(vec3f(0.84248,0.07843,0.07922),c),dot(vec3f(0.04233,0.87847,0.07917),c),dot(vec3f(0.04238,0.07843,0.87914),c));
