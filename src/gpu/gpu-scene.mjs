@@ -6,6 +6,7 @@ import {
   clamp, computeBounds, normalizeMaterial, warnOnce,
 } from '../core/index.mjs';
 import { extractFieldUniforms } from './pbr-baker.mjs';
+import { packUniforms, uniformProblem } from './field-uniforms.mjs';
 import { packMaterialGpu, packMaterialExt } from './material-pack.mjs';
 import { TEXTURE_SLOTS } from './material-textures.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders.mjs';
@@ -51,29 +52,6 @@ function classify(layer, look) {
   return { kind, twoSided, cut: kind === 'cutout' || twoSided || look.alphaCutoff > 0 };
 }
 const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0}`;
-
-/** Why `values` cannot be given to these uniforms, or null. */
-function uniformProblem(fields, values) {
-  for (const [name, v] of Object.entries(values)) {
-    const f = fields.find((x) => x.name === name || x.wgslField === name), got = `got ${typeof v === 'number' ? v : JSON.stringify(v)}.`;
-    if (!f) return `there is no uniform "${name}" (it has: ${fields.map((x) => x.name).join(', ') || 'none'}).${hint(name, fields.map((x) => x.name))}`;
-    if (f.type === 'bool') { if (typeof v !== 'boolean') return `uniform "${name}" is true or false, ${got}`; continue; }
-    const n = f.type === 'f32' ? 1 : Number(f.type.slice(3));
-    const ok = typeof v === 'number' ? Number.isFinite(v) : n > 1 && (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === n && Array.prototype.every.call(v, Number.isFinite);
-    if (!ok) return `uniform "${name}" takes ${n === 1 ? 'a finite number' : `${n} finite numbers`}, ${got}`;
-  }
-  return null;
-}
-
-/** Every uniform as four numbers, in the order the shader declares them. */
-function packUniforms(fields, values) {
-  const out = new Float32Array(fields.length * 4);
-  fields.forEach((f, k) => {
-    const v = values[f.name] ?? values[f.wgslField] ?? f.defaultValue ?? 0;
-    if (typeof v === 'object') out.set(Array.prototype.slice.call(v, 0, 4), k * 4); else out.fill(Number(v), k * 4, k * 4 + 4);
-  });
-  return out;
-}
 
 /** The eight strongest morph targets of an object, as the skinned vertex shader reads them. Returns how many are active. */
 function packMorph(weights, mesh, f32, u32, at) {
@@ -463,6 +441,7 @@ export class GpuScene {
     let r;
     try { r = this.records.insert(obj, id, mesh); } catch (e) { this.freeMesh(mesh); this.freeMaterial(material); throw e; }
     mesh.users++; material.users++; r.material = material;
+    if (obj.pickId !== r.pickId) obj.pickId = r.pickId;
     this.readLayer(r, obj, `Object "${id}"`);
     // The name of a material that came with another object means nothing once that object is gone.
     if (typeof obj.material === 'string' && !material.declared && material.source !== this.noMaterial) obj.material = material.source;

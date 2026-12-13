@@ -3,6 +3,7 @@
 import { clamp, ENV_MODES, mat4, MAX_CLUSTER_LIGHTS, normalizeEnvironment, vec3, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 import { bakeProceduralMaterialArrays } from './pbr-baker.mjs';
 import { createDefaultHdriFallback, createHdriEnvironment } from './hdri.mjs';
+import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
 import { MaterialTextures, TEXTURE_SLOTS } from './material-textures.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
@@ -70,7 +71,7 @@ export class WebGpuCinemaRenderer {
     this._hdri = this._hdriFallback = null; this._hdriLoad = 0; this._hdriOptions = {}; this._hdriReady = Promise.resolve(null);
     this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
     this._frame = this._time = this._inFlight = 0; this._benchmarking = false; this._camera = null; this._shadowArea = null;
-    this._pickQueue = Promise.resolve();
+    this._pickQueue = Promise.resolve(); this._recovering = false;
     this._lightData = new Float32Array(MAX_CLUSTER_LIGHTS * 16); this._lightMatrices = new Float32Array(MAX_LOCAL_SHADOWS * 16);
     this._lightsDirty = true; this._localShadows = 0;
     this._frameData = new ArrayBuffer(FRAME_UNIFORM_BYTES);
@@ -80,7 +81,7 @@ export class WebGpuCinemaRenderer {
     this._viewProj = new Float32Array(16); this._steadyViewProj = new Float32Array(16); this._prevViewProj = null; this._invViewProj = new Float32Array(16);
     this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
     this._frustum = new Float32Array(24);
-    this._times = []; this._lastStart = 0; this._readingBack = false;
+    this._times = new FrameTimes(); this._readingBack = false;
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
   }
 
@@ -107,6 +108,8 @@ export class WebGpuCinemaRenderer {
 
   /** Frames drawn so far. */
   get frameIndex() { return this._frame; }
+  /** The environment in use, with every setting filled in. */
+  get environment() { return this._settings.environment; }
   get lightCount() { return this._settings.lights.length; }
   getMainSceneBindGroupLayout() { return this._pipes?.layouts.mainScene ?? null; }
   getMainSceneBindGroup() { return this._bg.mainScene ?? null; }
@@ -411,9 +414,12 @@ export class WebGpuCinemaRenderer {
   }
   /** `setTexture(ref, source)` sets the colour map; `setTexture(ref, slot, source)` any map. A null source takes it away. */
   setTexture(ref, slot, source) {
-    if (source === undefined && !TEXTURE_SLOTS.includes(slot)) { source = slot; slot = 'baseColorTexture'; }
+    if (source === undefined) {
+      if (TEXTURE_SLOTS.includes(slot)) return warn(`setTexture("${ref}", "${slot}") needs a picture, or null to take the old one away.`);
+      source = slot; slot = 'baseColorTexture';
+    }
     if (!TEXTURE_SLOTS.includes(slot)) return warn(`setTexture: unknown slot "${slot}" (valid: ${TEXTURE_SLOTS.join(', ')}).${hint(slot, TEXTURE_SLOTS)}`);
-    return this._world ? this._world.updateMaterial(ref, { [slot]: source ?? null }, 'setTexture') : warn('setTexture before init.');
+    return this._world ? this._world.updateMaterial(ref, { [slot]: source }, 'setTexture') : warn('setTexture before init.');
   }
 
   // --- shadow area ---
@@ -875,8 +881,7 @@ export class WebGpuCinemaRenderer {
 
     const c = this._counts;
     c.cpuSubmitMs = performance.now() - start; c.drawCalls = calls; c.triangles = triangles;
-    if (this._lastStart > 0) { this._times.push(start - this._lastStart); if (this._times.length > 60) this._times.shift(); }
-    this._lastStart = start; this._frame++;
+    this._times.add(start); this._frame++;
     return true;
   }
 
@@ -946,17 +951,16 @@ export class WebGpuCinemaRenderer {
   // --- numbers and the end ---
 
   getTelemetry() {
-    const s = this._settings, w = this._world, c = this._counts, t = [...this._times].sort((a, b) => a - b);
-    const at = (q) => (t.length ? Number(t[Math.min(t.length - 1, Math.floor(t.length * q))].toFixed(2)) : 0), p50 = at(0.5), px = this.width * this.height;
+    const s = this._settings, w = this._world, c = this._counts, px = this.width * this.height;
     // Bytes of the targets in resize(), the sun's shadow maps, and the two sets of material pictures (three arrays with mip levels each).
     const targets = px * ((s.msaa > 1 ? 8 * s.msaa : 0) + 4 * s.msaa + 20 + (s.taa ? 16 : 0) + 2.63 + (16 + (s.ssr ? 8 : 0)) / 4) + (this._shadowSize ?? 0) ** 2 * 8;
     const pictures = [this.pbrBaker, this._textures?.arrays].reduce((sum, a) => sum + (a ? 3 * a.size * a.size * 4 * 1.334 * a.layerCount : 0), 0);
     return {
-      backend: 'webgpu', width: this.width, height: this.height, fps: p50 > 0 ? Math.round(1000 / p50) : 0, frameMsP50: p50, frameMsP95: at(0.95), cpuSubmitMs: Number(c.cpuSubmitMs.toFixed(2)),
+      backend: 'webgpu', width: this.width, height: this.height, ...this._times.stats(), cpuSubmitMs: Number(c.cpuSubmitMs.toFixed(2)),
       drawCalls: c.drawCalls, triangles: c.triangles, totalInstances: w?.instanceCount ?? 0, culledInstances: c.culledInstances,
       batches: w?.lists ? ['main', 'water', 'glass', 'blend'].reduce((n, k) => n + w.lists[k].length, w.scatter.length) : 0,
       customPasses: KINDS.reduce((n, k) => n + this._passes[k].size, 0), vramEstimateMB: Number(((targets + pictures + (w?.bytes ?? 0)) / 1048576).toFixed(2)), aovMode: AOV_NAMES[s.aov],
-      msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: s.ssr, taa: s.taa, hdri: Boolean(this._hdri), shadowCascades: 2, deviceLost: this.deviceLost,
+      msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: s.ssr, taa: s.taa, hdri: Boolean(this._hdri), shadowCascades: 2, deviceLost: this.deviceLost || this._recovering,
     };
   }
 

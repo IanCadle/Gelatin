@@ -1,19 +1,17 @@
-// @gelatin/engine/viewer — Unified Viewer (`mountViewer`), Software 2D Canvas Adapter,
-// AI-native inspection/projection/deterministic clock APIs, and `<gelatin-viewer>` Custom Element
-// with lazy WebGPU -> WebGL 2 -> Software fallback.
-import { mat4, vec3, computeBounds, transformBounds, warnUnknownKeys } from '../core/index.mjs';
-import { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds } from './camera.mjs';
+// @gelatin/engine/viewer — `mountViewer`: a scene in a page element, drawn with WebGPU, WebGL 2 or in software, with picking,
+// live edits, a clock that can be stepped, and answers about what is on screen. Also the `<gelatin-viewer>` element.
 import {
-  ENVIRONMENT_PRESETS,
-  normalizeEnvironment,
-  normalizeMaterial,
-  KNOWN_ENV_KEYS,
-  KNOWN_MATERIAL_KEYS,
-  resolveProceduralFallback,
-} from './software.mjs';
+  closestName, computeBounds, encodePNG, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, normalizeTransform, REMOVED_ENVIRONMENT_KEYS,
+  REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
+} from '../core/index.mjs';
+import { FrameTimes } from '../gpu/frame-times.mjs';
+import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
+import { renderSoftware } from './software.mjs';
+import { SoftwareView } from './software-view.mjs';
 
-export { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds };
-export { renderSoftware, analyzeCoverage, encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './software.mjs';
+export { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds } from './camera.mjs';
+export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
+export { renderSoftware, analyzeCoverage } from './software.mjs';
 export { WebGl2FallbackRenderer, WEBGL2_AOV_MODES } from './webgl2.mjs';
 
 const PROFILES = {
@@ -24,430 +22,48 @@ const PROFILES = {
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640 },
 };
 
-const KNOWN_BACKENDS = new Set(['auto', 'webgpu', 'webgl2', 'software']);
-const KNOWN_MOUNT_OPTS = new Set([
-  'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'shadowSize', 'softwareMaxDim',
-  'environment', 'aov', 'antialias', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows',
-  'pbrTexSize', 'pbrLayers', 'preserveDrawingBuffer', 'interactive', 'ignoreAddressBarResize',
-  'resizeDebounceMs', 'prewarmPipelines', 'gpu', 'powerPreference', 'extraFieldMaterials',
-  'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel',
-  'debug', 'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost',
-  'onDeviceRestored', 'alphaMode', 'picking',
+// Options that go to the renderer as they are, or from the quality profile when they are not given.
+const RENDERER_OPTIONS = [
+  'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
+  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'picking', 'softwareMaxDim',
+];
+const MOUNT_OPTIONS = new Set([
+  ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
+  'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug', 'onPick', 'onAovChange', 'onBackendSelected', 'onTick',
+  'onDeviceLost', 'onDeviceRestored',
 ]);
 
-function normalizeAovMode(mode) {
-  if (typeof mode === 'number' && Number.isFinite(mode)) {
-    const idx = Math.max(0, Math.min(AOV_HOTKEY_MODES.length - 1, mode | 0));
-    return AOV_HOTKEY_MODES[idx];
-  }
-  if (typeof mode === 'string') {
-    const lo = mode.trim().toLowerCase();
-    return AOV_HOTKEY_MODES.find((x) => x.toLowerCase() === lo) ?? null;
-  }
-  return null;
-}
+/** Short names that `setTexture` takes as well. */
+const TEXTURE_SHORT = {
+  baseColor: 'baseColorTexture', albedo: 'baseColorTexture', normal: 'normalTexture', mr: 'metallicRoughnessTexture', orm: 'metallicRoughnessTexture',
+  metallicRoughness: 'metallicRoughnessTexture', occ: 'occlusionTexture', occlusion: 'occlusionTexture', emissive: 'emissiveTexture',
+  trans: 'transmissionTexture', transmission: 'transmissionTexture',
+};
 
-function normalizeSceneInput(raw) {
-  if (raw == null) return { objects: [], materials: [], lights: [] };
-  if (Array.isArray(raw)) return { objects: raw, materials: [] };
-  if (raw.positions && !raw.objects && !raw.nodes && !raw.vertices) {
-    const mesh = raw.indices
-      ? raw
-      : { ...raw, indices: Uint32Array.from({ length: Math.floor(raw.positions.length / 3) }, (_, i) => i) };
-    return { objects: [{ id: raw.id ?? 'mesh_0', mesh, materialIndex: 0 }], materials: [{}] };
-  }
-  return raw;
-}
-
-function syncMaterialAliases(target, patch) {
-  Object.assign(target, patch);
-  if (patch.baseColor !== undefined || patch.color !== undefined || patch.albedo !== undefined) {
-    const c = patch.baseColor ?? patch.color ?? patch.albedo;
-    target.baseColor = target.color = target.albedo = c;
-  }
-  if (patch.metallic !== undefined || patch.metalness !== undefined) {
-    target.metallic = target.metalness = patch.metallic ?? patch.metalness;
-  }
-  if (patch.opacity !== undefined || patch.alpha !== undefined) {
-    target.opacity = target.alpha = patch.opacity ?? patch.alpha;
-  }
-  if (patch.alphaCutoff !== undefined || patch.alphaCutout !== undefined) {
-    target.alphaCutoff = target.alphaCutout = patch.alphaCutoff ?? patch.alphaCutout;
-  }
-  if (patch.albedoTexture !== undefined && patch.baseColorTexture === undefined) {
-    target.baseColorTexture = patch.albedoTexture;
-  }
-}
-
-class SoftwareCanvasRenderer {
-  constructor(canvas = null, opts = {}, swMod = null) {
-    this.canvas = canvas; this.opts = opts; this.backend = 'software'; this.ctx = null; this._sw = swMod;
-    this.width = this.renderWidth = 320; this.height = this.renderHeight = 240; this.dpr = 1;
-    this.aovMode = 'beauty';
-    this.environmentOverride = opts.environment ? normalizeEnvironment(opts.environment) : null;
-    this._sc = this._res = this._img = this._off = this._oCtx = this._cam = null;
-    this._dead = false;
-    this._mxD = opts.softwareMaxDim ?? 480;
-    this._warnedFeat = new Set();
-    this._tel = { backend: 'software', width: 320, height: 240, dpr: 1, drawCalls: 0, triangles: 0, instances: 0, frameTimeMs: 0, fps: 0, aovMode: 'beauty' };
-  }
-
-  _warnOnce(key, msg) {
-    if (this._warnedFeat.has(key)) return;
-    this._warnedFeat.add(key);
-    console?.warn?.(`[Gelatin4 Software] ${msg}`);
-  }
-
-  _checkMatWarnings(m) {
-    if (!m || typeof m !== 'object') return;
-    if (m.normalTexture) this._warnOnce('normalTexture', 'normalTexture is not supported on software fallback (use WebGPU).');
-    if (m.metallicRoughnessTexture || m.ormTexture) this._warnOnce('mrTexture', 'metallicRoughnessTexture/ormTexture is not supported on software fallback (use WebGPU).');
-    if (m.occlusionTexture) this._warnOnce('occTexture', 'occlusionTexture is not supported on software fallback (use WebGPU).');
-    if (m.emissiveTexture) this._warnOnce('emTexture', 'emissiveTexture is not supported on software fallback (use WebGPU).');
-    const texRef = m.texture ?? m.textureLayer ?? m.pbrLayer;
-    if (texRef && texRef !== 'none' && texRef !== 'solid') {
-      this._warnOnce('procTex', `Procedural PBR texture "${texRef}" is approximated by its average albedo/roughness on software fallback (full procedural textures require WebGPU).`);
-    }
-  }
-
-  async init(canvas = null, opts = {}) {
-    if (canvas) this.canvas = canvas;
-    this.opts = { ...this.opts, ...opts };
-    if (!this._sw) this._sw = await import('./software.mjs');
-    if (this.opts.softwareMaxDim) this._mxD = this.opts.softwareMaxDim;
-    if (this.canvas?.getContext) {
-      this.ctx = this.canvas.getContext('2d');
-      if (!this.ctx) throw new Error('2D Canvas unavailable');
-      this.width = Math.max(1, this.canvas.width || 320); this.height = Math.max(1, this.canvas.height || 240);
-      this._updDim();
-    }
-    return this;
-  }
-
-  capabilities() {
-    return {
-      backend: 'software', instancing: true, shadows: false, computePasses: false,
-      skinning: false, liveFieldMaterials: true, clusteredLighting: false, maxLights: 0,
-      hdri: false, bloom: false, vignette: false, ssao: false, ssgi: false, ssr: false, taa: false,
-      externalTextures: 'baseColorRgbaOnly', pbrTextureSlots: ['baseColorTexture'],
-      aovModes: [...AOV_HOTKEY_MODES],
-    };
-  }
-
-  _updDim() {
-    const s = Math.min(1, this._mxD / Math.max(this.width, this.height, 1));
-    this.renderWidth = Math.max(1, Math.round(this.width * s)); this.renderHeight = Math.max(1, Math.round(this.height * s));
-    this._img = null;
-  }
-
-  setScene(sc) {
-    this._sc = sc;
-    if (sc && typeof sc === 'object' && !Array.isArray(sc)) {
-      if (sc.environment || sc.env) {
-        this.environmentOverride = normalizeEnvironment(sc.environment ?? sc.env);
-        if (sc.environment?.hdri) this._warnOnce('hdri', 'HDRI IBL is not supported on software fallback (use WebGPU).');
-      }
-      if (Array.isArray(sc.lights) && sc.lights.length) this._warnOnce('lights', 'Dynamic lights are not supported on software fallback (only sun light is shaded; use WebGPU).');
-      if (Array.isArray(sc.skins) && sc.skins.length) this._warnOnce('skinning', 'Skeletal skinning is not supported on software fallback (use WebGPU or WebGL 2).');
-      const mats = Array.isArray(sc.materials) ? sc.materials : (sc.materials && typeof sc.materials === 'object' ? Object.values(sc.materials) : []);
-      for (const m of mats) this._checkMatWarnings(m);
-      for (const o of (sc.objects ?? sc.nodes ?? [])) if (o?.material && typeof o.material === 'object') this._checkMatWarnings(o.material);
-    }
-  }
-
-  whenTexturesReady() { return Promise.resolve(); }
-  whenHdriReady() { return Promise.resolve(null); }
-  setHDRI(src) {
-    if (src) this._warnOnce('hdri', 'HDRI IBL is not supported on software fallback (use WebGPU).');
-    return Promise.resolve(null);
-  }
-  setTAA(en) { if (en) this._warnOnce('taa', 'TAA is not supported on software fallback.'); return Promise.resolve(); }
-  setSSR(en) { if (en) this._warnOnce('ssr', 'SSR is not supported on software fallback.'); return Promise.resolve(); }
-  resetTAA() {}
-  expandShadowBounds() {}
-  requestDepthResolve() {}
-  getResolvedDepthView() { return null; }
-  getPrevViewProj() { return null; }
-  hasValidPrevDepth() { return false; }
-
-  setLights(lights = []) {
-    if (Array.isArray(lights) && lights.length) this._warnOnce('lights', 'Dynamic lights are not supported on software fallback (use WebGPU).');
-  }
-  updateLights(a) {
-    if ((Array.isArray(a) && a.length) || typeof a === 'number') this._warnOnce('lights', 'Dynamic lights are not supported on software fallback (use WebGPU).');
-  }
-  updateSkinMatrices() {
-    this._warnOnce('skinning', 'Skeletal skinning is not supported on software fallback (use WebGPU or WebGL 2).');
-    return false;
-  }
-  updateMorphWeights() {
-    this._warnOnce('morphs', 'Morph targets are not supported on software fallback (use WebGPU or WebGL 2).');
-    return false;
-  }
-
-  _findMatchingMaterials(idOrIdx) {
-    const matches = [];
-    if (!this._sc) return matches;
-    const sm = Array.isArray(this._sc) ? null : this._sc.materials;
-    const objs = Array.isArray(this._sc) ? this._sc : (this._sc.objects ?? this._sc.nodes ?? []);
-    if (Array.isArray(sm)) {
-      if (typeof idOrIdx === 'number' && sm[idOrIdx]) matches.push({ kind: 'mat', mat: sm[idOrIdx] });
-      else if (typeof idOrIdx === 'string') {
-        for (const m of sm) if (m && (m.id === idOrIdx || m.name === idOrIdx)) matches.push({ kind: 'mat', mat: m });
-      }
-    } else if (sm && typeof sm === 'object') {
-      if (typeof idOrIdx === 'string' && sm[idOrIdx]) matches.push({ kind: 'mat', mat: sm[idOrIdx] });
-      else {
-        for (const m of Object.values(sm)) if (m && (m.id === idOrIdx || m.name === idOrIdx)) matches.push({ kind: 'mat', mat: m });
-      }
-    }
-    for (let i = 0; i < objs.length; i++) {
-      const o = objs[i];
-      if (!o) continue;
-      const inlineMat = o.material && typeof o.material === 'object' ? o.material : null;
-      const hitObj = o.id === idOrIdx || o.name === idOrIdx || o.materialId === idOrIdx || o.materialIndex === idOrIdx || i === idOrIdx
-        || (inlineMat && (inlineMat.id === idOrIdx || inlineMat.name === idOrIdx));
-      if (hitObj) {
-        if (inlineMat) matches.push({ kind: 'obj', obj: o, mat: inlineMat });
-        else if (Array.isArray(sm) && typeof o.materialIndex === 'number' && sm[o.materialIndex]) {
-          if (!matches.some((x) => x.mat === sm[o.materialIndex])) matches.push({ kind: 'objMat', obj: o, mat: sm[o.materialIndex] });
-        } else {
-          o.material = {};
-          matches.push({ kind: 'obj', obj: o, mat: o.material });
-        }
-      }
-    }
-    return matches;
-  }
-
-  updateMaterial(idOrIdx, patch) {
-    if (!this._sc || !patch || typeof patch !== 'object') return false;
-    warnUnknownKeys(patch, KNOWN_MATERIAL_KEYS, 'updateMaterial');
-    this._checkMatWarnings(patch);
-    const matches = this._findMatchingMaterials(idOrIdx);
-    if (!matches.length) {
-      console?.warn?.(`[Gelatin4 Software] Unknown material/object "${idOrIdx}" in updateMaterial.`);
-      return false;
-    }
-    const seen = new Set();
-    for (const m of matches) {
-      if (!seen.has(m.mat)) {
-        seen.add(m.mat);
-        syncMaterialAliases(m.mat, patch);
-      }
-      if (m.obj && patch.layer) m.obj.layer = patch.layer;
-      if (m.obj && patch.kind === 'glass') m.obj.layer = 'glass';
-    }
-    return true;
-  }
-
-  setUniform(matIdOrIdx, nameOrMap, value) {
-    if (!this._sc) return false;
-    const patch = (typeof nameOrMap === 'object' && nameOrMap !== null) ? nameOrMap : { [String(nameOrMap)]: value };
-    const matches = this._findMatchingMaterials(matIdOrIdx);
-    if (!matches.length) {
-      console?.warn?.(`[Gelatin4 Software] Unknown material/object "${matIdOrIdx}" in setUniform.`);
-      return false;
-    }
-    const seen = new Set();
-    for (const m of matches) {
-      if (seen.has(m.mat)) continue;
-      seen.add(m.mat);
-      m.mat.uniforms = { ...(m.mat.uniforms || {}), ...patch };
-    }
-    return true;
-  }
-
-  _findObj(idOrIdx) {
-    if (!this._sc) return null;
-    const objs = Array.isArray(this._sc) ? this._sc : (this._sc.objects ?? this._sc.nodes ?? []);
-    if (typeof idOrIdx === 'number') return objs[idOrIdx] ?? null;
-    return objs.find((x) => x && (x.id === idOrIdx || x.name === idOrIdx)) ?? null;
-  }
-
-  updateTransform(idOrIdx, tm) {
-    const o = this._findObj(idOrIdx);
-    if (!o || !tm) {
-      if (!o) console?.warn?.(`[Gelatin4 Software] Unknown object "${idOrIdx}" in updateTransform.`);
-      return false;
-    }
-    if (ArrayBuffer.isView(tm) || Array.isArray(tm)) {
-      if (tm.length < 16) return false;
-      o.matrix = new Float32Array(tm);
-    } else {
-      const prev = o.transform ?? {};
-      const pos = tm.pos ?? prev.pos ?? [0, 0, 0];
-      const scale = tm.scale !== undefined ? tm.scale : (prev.scale ?? [1, 1, 1]);
-      let rot = prev.rot ?? [0, 0, 0], quat = prev.quat ?? null;
-      if (tm.quat !== undefined) { quat = tm.quat; if (tm.rot !== undefined) rot = tm.rot; }
-      else if (tm.rot !== undefined) { rot = tm.rot; quat = null; }
-      o.transform = { pos: [...pos], rot: [...rot], scale: typeof scale === 'number' ? [scale, scale, scale] : [...scale], quat: quat ? [...quat] : null };
-      o.matrix = mat4.fromTRS(o.transform.pos, o.transform.rot, o.transform.scale, o.transform.quat);
-    }
-    return true;
-  }
-
-  setVisible(idOrIdx, visible) {
-    const o = this._findObj(idOrIdx);
-    if (!o) { console?.warn?.(`[Gelatin4 Software] Unknown object "${idOrIdx}" in setVisible.`); return false; }
-    o.visible = Boolean(visible);
-    return true;
-  }
-
-  addObject(obj) {
-    if (!obj?.mesh) return -1;
-    if (!this._sc) this._sc = { objects: [], materials: [], lights: [] };
-    const objs = Array.isArray(this._sc) ? this._sc : (this._sc.objects ?? (this._sc.objects = []));
-    const idx = objs.length;
-    if (!objs.includes(obj)) objs.push(obj);
-    return idx;
-  }
-
-  removeObject(idOrIdx) {
-    if (!this._sc) return false;
-    const objs = Array.isArray(this._sc) ? this._sc : (this._sc.objects ?? this._sc.nodes ?? []);
-    const idx = typeof idOrIdx === 'number' ? idOrIdx : objs.findIndex((x) => x && (x.id === idOrIdx || x.name === idOrIdx));
-    if (idx < 0 || idx >= objs.length) {
-      console?.warn?.(`[Gelatin4 Software] Unknown object "${idOrIdx}" in removeObject.`);
-      return false;
-    }
-    objs.splice(idx, 1);
-    return true;
-  }
-
-  updateMesh(idOrIdx, mesh) {
-    if (!mesh?.positions) return false;
-    const o = this._findObj(idOrIdx);
-    if (!o) { console?.warn?.(`[Gelatin4 Software] Unknown object "${idOrIdx}" in updateMesh.`); return false; }
-    o.mesh = mesh;
-    return true;
-  }
-  setMesh(idOrIdx, mesh) { return this.updateMesh(idOrIdx, mesh); }
-
-  updateTexture(matIdOrIdx, slotOrSrc, maybeSrc) {
-    const SLOT_MAP = {
-      baseColor: 'baseColorTexture', baseColorTexture: 'baseColorTexture',
-      albedo: 'baseColorTexture', albedoTexture: 'baseColorTexture',
-      normal: 'normalTexture', normalTexture: 'normalTexture',
-      mr: 'metallicRoughnessTexture', orm: 'metallicRoughnessTexture',
-      metallicRoughness: 'metallicRoughnessTexture', metallicRoughnessTexture: 'metallicRoughnessTexture', ormTexture: 'metallicRoughnessTexture',
-      occ: 'occlusionTexture', occlusion: 'occlusionTexture', occlusionTexture: 'occlusionTexture',
-      emissive: 'emissiveTexture', emissiveTexture: 'emissiveTexture',
-      trans: 'transmissionTexture', transmission: 'transmissionTexture', transmissionTexture: 'transmissionTexture',
-    };
-    let slot = 'baseColorTexture', rawSrc = slotOrSrc;
-    if (typeof slotOrSrc === 'string' && (maybeSrc !== undefined || Object.hasOwn(SLOT_MAP, slotOrSrc))) {
-      slot = SLOT_MAP[slotOrSrc] ?? slotOrSrc;
-      rawSrc = maybeSrc;
-    }
-    if (slot !== 'baseColorTexture') {
-      this._warnOnce(slot, `${slot} is not supported on software fallback (use WebGPU).`);
-      return false;
-    }
-    return this.updateMaterial(matIdOrIdx, { baseColorTexture: rawSrc });
-  }
-  setTexture(matIdOrIdx, slotOrSrc, maybeSrc) { return this.updateTexture(matIdOrIdx, slotOrSrc, maybeSrc); }
-
-  setEnvironment(p) {
-    if (p && typeof p === 'object') {
-      if (p.hdri) this._warnOnce('hdri', 'HDRI IBL is not supported on software fallback (use WebGPU).');
-      if (Array.isArray(p.lights) && p.lights.length) this._warnOnce('lights', 'Dynamic lights are not supported on software fallback (use WebGPU).');
-      if (typeof p.bloomStrength === 'number' && p.bloomStrength > 0.001) this._warnOnce('bloom', 'Bloom is not supported on software fallback (use WebGPU).');
-      if (typeof p.vignette === 'number' && p.vignette > 0.001) this._warnOnce('vignette', 'Vignette is not supported on software fallback (use WebGPU).');
-    }
-    const base = this.environmentOverride ?? (this._sc?.environment || this._sc?.env ? normalizeEnvironment(this._sc.environment ?? this._sc.env) : null);
-    this.environmentOverride = normalizeEnvironment(p, base);
-  }
-
-  setAOVMode(m) {
-    const resolved = normalizeAovMode(m);
-    if (!resolved) {
-      console?.warn?.(`[Gelatin4 Software] Unknown AOV mode "${m}" (valid: ${AOV_HOTKEY_MODES.join(', ')}).`);
-      return;
-    }
-    this.aovMode = resolved;
-    this._tel.aovMode = this.aovMode;
-  }
-
-  resize(w, h, dpr = 1) {
-    this.width = Math.max(1, Math.round(w)); this.height = Math.max(1, Math.round(h)); this.dpr = dpr;
-    if (this.canvas) { if (this.canvas.width !== this.width) this.canvas.width = this.width; if (this.canvas.height !== this.height) this.canvas.height = this.height; }
-    this._updDim();
-    this._tel.width = this.width; this._tel.height = this.height; this._tel.dpr = dpr;
-  }
-
-  render(camera, time = 0) {
-    if (this._dead || !this._sw) return false;
-    this._cam = camera;
-    const res = this._sw.renderSoftware(this._sc, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environmentOverride, time });
-    this._res = res;
-    if (this.ctx && this.canvas) {
-      if (this.renderWidth === this.width && this.renderHeight === this.height) {
-        if (!this._img || this._img.width !== this.width || this._img.height !== this.height) this._img = this.ctx.createImageData(this.width, this.height);
-        this._img.data.set(res.rgba); this.ctx.putImageData(this._img, 0, 0);
-      } else {
-        if (!this._off && typeof document !== 'undefined') { this._off = document.createElement('canvas'); this._oCtx = this._off.getContext('2d'); }
-        if (this._off && this._oCtx) {
-          if (this._off.width !== this.renderWidth || this._off.height !== this.renderHeight) {
-            this._off.width = this.renderWidth; this._off.height = this.renderHeight;
-            this._img = this._oCtx.createImageData(this.renderWidth, this.renderHeight);
-          }
-          this._img.data.set(res.rgba); this._oCtx.putImageData(this._img, 0, 0);
-          this.ctx.imageSmoothingEnabled = true; this.ctx.drawImage(this._off, 0, 0, this.width, this.height);
-        }
-      }
-    }
-    const ms = res.stats.renderTimeMs;
-    this._tel.triangles = res.stats.trianglesRasterized; this._tel.drawCalls = 1;
-    this._tel.frameTimeMs = ms; this._tel.fps = ms > 0 ? Math.min(120, 1000 / Math.max(ms, 1)) : 60;
-    return true;
-  }
-
-  async pickAt(x, y) {
-    const px = Math.floor(x || 0), py = Math.floor(y || 0);
-    const miss = { hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: px, y: py };
-    const r = this._res; if (!r) return miss;
-    const sx = Math.max(0, Math.min(r.width - 1, Math.floor((x / Math.max(1, this.width)) * r.width)));
-    const sy = Math.max(0, Math.min(r.height - 1, Math.floor((y / Math.max(1, this.height)) * r.height)));
-    const idx = sy * r.width + sx, pickId = r.pickIds[idx];
-    if (!pickId) return miss;
-    const m = r.idMap.get(pickId) ?? { id: `pick_${pickId}`, name: `pick_${pickId}`, layer: 'opaque', objectIndex: -1 };
-    const depth = r.depth[idx];
-    let worldPos;
-    if (r.camera?.viewProjGL && Number.isFinite(depth)) {
-      const invVP = mat4.invert(r.camera.viewProjGL);
-      const ndcX = ((sx + 0.5) / r.width) * 2 - 1;
-      const ndcY = 1 - ((sy + 0.5) / r.height) * 2;
-      const rx = invVP[0] * ndcX + invVP[4] * ndcY + invVP[8] + invVP[12];
-      const ry = invVP[1] * ndcX + invVP[5] * ndcY + invVP[9] + invVP[13];
-      const rz = invVP[2] * ndcX + invVP[6] * ndcY + invVP[10] + invVP[14];
-      const rw = invVP[3] * ndcX + invVP[7] * ndcY + invVP[11] + invVP[15];
-      const iw = Math.abs(rw) > 1e-9 ? 1 / rw : 1;
-      const eye = r.camera.eye;
-      const dir = vec3.normalize([rx * iw - eye[0], ry * iw - eye[1], rz * iw - eye[2]]);
-      const cosA = Math.max(0.05, vec3.dot(dir, r.camera.forward ?? dir));
-      const tRay = depth / cosA;
-      worldPos = [eye[0] + dir[0] * tRay, eye[1] + dir[1] * tRay, eye[2] + dir[2] * tRay];
-    }
-    return {
-      hit: true, pickId, id: m.id, objectId: m.id, name: m.name, layer: m.layer, objectIndex: m.objectIndex,
-      depth, normal: [r.normals[idx * 3], r.normals[idx * 3 + 1], r.normals[idx * 3 + 2]],
-      ...(worldPos ? { worldPos } : {}), x: px, y: py,
-    };
-  }
-
-  getTelemetry() { return { ...this._tel, renderWidth: this.renderWidth, renderHeight: this.renderHeight, capabilities: this.capabilities() }; }
-  dispose() { this._dead = true; this._sc = this._res = this._img = this._off = this._oCtx = this.ctx = this._cam = null; }
+/** A scene from anything `setScene` takes. Every object gets an id and a pick id, which is how everything else refers to it. */
+function readScene(input) {
+  const raw = input ?? {};
+  let scene = raw;
+  if (Array.isArray(raw)) scene = { objects: raw };
+  else if (raw.positions) scene = { objects: [{ id: raw.id ?? 'mesh_0', mesh: raw.indices ? raw : { ...raw, indices: Uint32Array.from({ length: raw.positions.length / 3 }, (_, i) => i) } }] };
+  if (scene.objects && !scene.objects.every(Boolean)) scene.objects = scene.objects.filter(Boolean);
+  const objects = (scene.objects ??= []), used = new Set(objects.map((o) => o.pickId));
+  scene.materials ??= [];
+  objects.forEach((o, i) => {
+    if (o.id != null && o.pickId != null) return;
+    const id = String(o.id ?? `obj_${i}`), pickId = o.pickId ?? resolveUniquePickId(id, used);
+    if (Object.isExtensible(o)) Object.assign(o, { id, pickId }); else objects[i] = { ...o, id, pickId };
+  });
+  return scene;
 }
 
 function resolveContainer(c) {
   if (!c) throw new Error('mountViewer requires a container');
-  if (typeof c === 'string') {
-    if (typeof document === 'undefined') throw new Error(`No DOM for "${c}"`);
-    const el = document.querySelector(c); if (!el) throw new Error(`Container not found: "${c}"`);
-    return el;
-  }
-  return c;
+  if (typeof c !== 'string') return c;
+  if (typeof document === 'undefined') throw new Error(`No DOM for "${c}"`);
+  const el = document.querySelector(c);
+  if (!el) throw new Error(`Container not found: "${c}"`);
+  return el;
 }
 
 function makeCanvas(host, ariaLabel) {
@@ -457,915 +73,444 @@ function makeCanvas(host, ariaLabel) {
   host.appendChild(c); return c;
 }
 
-// Synchronously snapshots the rendered canvas BEFORE returning a Promise, so rapid back-to-back
-// `updateMaterial() + capturePNG()` calls (MAIN-13) and temporary resizes (GPU-28) never read stale pixels!
-function snapshotCanvasSync(c, w, h) {
-  if (!c) return Promise.resolve(null);
-  const tw = Math.max(1, Math.round(w || c.width || 1));
-  const th = Math.max(1, Math.round(h || c.height || 1));
-  if (typeof OffscreenCanvas !== 'undefined') {
-    try {
-      const oc = new OffscreenCanvas(tw, th);
-      const ctx = oc.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(c, 0, 0, tw, th);
-        if (typeof oc.convertToBlob === 'function') {
-          return oc.convertToBlob({ type: 'image/png' }).then((b) => b.arrayBuffer()).then((ab) => new Uint8Array(ab));
-        }
-      }
-    } catch {
-      // Fall through to canvas.toDataURL / toBlob
-    }
-  }
-  if (typeof c.toDataURL === 'function') {
-    try {
-      const dataUrl = c.toDataURL('image/png');
-      const b64 = dataUrl.split(',')[1];
-      if (b64 && typeof atob === 'function') {
-        const bin = atob(b64), out = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-        return Promise.resolve(out);
-      }
-    } catch {
-      // Fall through to toBlob
-    }
-  }
-  if (typeof c.toBlob === 'function') {
-    return new Promise((r) => c.toBlob(r, 'image/png')).then((b) => (b ? b.arrayBuffer().then((ab) => new Uint8Array(ab)) : null));
-  }
-  return Promise.resolve(null);
+/** A copy of what `source` shows right now. A canvas drawn by the graphics card can only be read before the current task ends. */
+function copyCanvas(source, width, height) {
+  const copy = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
+  const ctx = copy.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, width, height);
+  return { copy, ctx };
 }
 
+async function canvasPng(copy) {
+  const blob = await (copy.convertToBlob ? copy.convertToBlob({ type: 'image/png' }) : new Promise((done) => { copy.toBlob(done, 'image/png'); }));
+  if (!blob) throw new Error('the browser could not encode the picture');
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+const round = (v, digits) => Number(v.toFixed(digits));
+
+/** The box around an object in the world, or null when its mesh has none. */
+function worldBounds(o) {
+  const local = o.mesh?.bounds ?? (o.mesh?.positions ? computeBounds(o.mesh.positions) : null);
+  return local && transformBounds(local, worldMatrix(o));
+}
+const worldMatrix = (o) => o.matrix ?? normalizeTransform(o.transform ?? { pos: o.pos, rot: o.rot, quat: o.quat, scale: o.scale }).matrix;
+
+/**
+ * Show a scene in `container` (an element, a canvas or a CSS selector). `scene` is a scene, a list of objects, a mesh, or a
+ * function that gets the viewer and returns one. Resolves to the viewer handle after the first frame was asked for.
+ */
 export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
-  const host = resolveContainer(container);
-  const collectedWarnings = [];
-  const recordWarn = (msg) => {
-    if (collectedWarnings.length < 50 && !collectedWarnings.includes(msg)) collectedWarnings.push(msg);
+  const host = resolveContainer(container), warnings = [];
+  const note = (text) => { warnOnce(text); if (warnings.length < 50 && !warnings.includes(text)) warnings.push(text); };
+  const checkKeys = (obj, keys, where, removed) => { for (const k of warnUnknownKeys(obj, keys, where, removed)) note(`Unknown key "${k}" in ${where}.`); };
+  const oneOf = (value, names, what) => {
+    const found = names.find((n) => n.toLowerCase() === String(value).toLowerCase());
+    if (found) return found;
+    const near = closestName(value, names);
+    note(`Unknown ${what} "${value}" (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+    return null;
   };
+  const readAov = (mode) => (Number.isInteger(mode) && AOV_HOTKEY_MODES[mode]) || oneOf(mode, AOV_HOTKEY_MODES, 'AOV mode');
 
-  // GPU-33 / DOC-9: Loud validation of mountViewer options, enums, and typos
-  if (opts && typeof opts === 'object') {
-    const unk = warnUnknownKeys(opts, KNOWN_MOUNT_OPTS, 'mountViewer options');
-    for (const k of unk) recordWarn(`Unknown key "${k}" in mountViewer options.`);
-  }
-  if (opts.quality !== undefined && !Object.hasOwn(PROFILES, opts.quality)) {
-    const msg = `[Gelatin4] Unknown quality "${opts.quality}" (valid: ${Object.keys(PROFILES).join(', ')}); falling back to "high".`;
-    console?.warn?.(msg); recordWarn(msg);
-  }
-  const qKey = opts.quality && Object.hasOwn(PROFILES, opts.quality) ? opts.quality : 'high', q = PROFILES[qKey];
+  checkKeys(opts, MOUNT_OPTIONS, 'mountViewer options');
+  const quality = oneOf(opts.quality ?? 'high', Object.keys(PROFILES), 'quality') ?? 'high', profile = PROFILES[quality];
+  const wanted = oneOf(opts.preferredBackend ?? 'auto', ['auto', 'webgpu', 'webgl2', 'software'], 'preferredBackend') ?? 'auto';
+  let aov = (opts.aov !== undefined && readAov(opts.aov)) || 'beauty';
 
-  let pref = opts.preferredBackend ?? 'auto';
-  if (!KNOWN_BACKENDS.has(pref)) {
-    const hint = String(pref).toLowerCase() === 'webgl' ? ' Did you mean "webgl2"?' : '';
-    const msg = `[Gelatin4] Unknown preferredBackend "${pref}" (valid: auto, webgpu, webgl2, software).${hint} Falling back to "auto".`;
-    console?.warn?.(msg); recordWarn(msg);
-    pref = 'auto';
-  }
-
-  let initialAov = 'beauty';
-  if (opts.aov !== undefined) {
-    const resAov = normalizeAovMode(opts.aov);
-    if (resAov) initialAov = resAov;
-    else {
-      const msg = `[Gelatin4] Unknown AOV mode "${opts.aov}" (valid: ${AOV_HOTKEY_MODES.join(', ')}); falling back to "beauty".`;
-      console?.warn?.(msg); recordWarn(msg);
-    }
-  }
-
-  const maxDpr = Math.min(opts.maxDpr ?? q.maxDpr, 2);
-  const isCanvas = typeof HTMLCanvasElement !== 'undefined' ? host instanceof HTMLCanvasElement : String(host.tagName || '').toUpperCase() === 'CANVAS';
-  let canvas = isCanvas ? host : makeCanvas(host, opts.ariaLabel);
-  const ownsCanvas = !isCanvas;
-
-  const resetCanvas = () => {
-    if (!ownsCanvas || !canvas?.parentNode) return;
-    const rep = makeCanvas(host, opts.ariaLabel); rep.width = canvas.width; rep.height = canvas.height;
-    canvas.parentNode.replaceChild(rep, canvas); canvas = rep;
-  };
+  const ownsCanvas = !(typeof HTMLCanvasElement !== 'undefined' ? host instanceof HTMLCanvasElement : String(host.tagName || '').toUpperCase() === 'CANVAS');
+  let canvas = ownsCanvas ? makeCanvas(host, opts.ariaLabel) : host;
+  const maxDpr = Math.min(opts.maxDpr ?? profile.maxDpr, 2);
   const measure = () => {
-    const r = host.getBoundingClientRect?.() ?? { width: canvas.width || 640, height: canvas.height || 480 };
+    const r = host.getBoundingClientRect?.() ?? { width: canvas.width, height: canvas.height };
     const cssW = Math.max(1, Math.round(r.width || canvas.clientWidth || 640)), cssH = Math.max(1, Math.round(r.height || canvas.clientHeight || 480));
     const dpr = Math.max(1, Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, maxDpr));
     return { cssW, cssH, backingW: Math.max(1, Math.round(cssW * dpr)), backingH: Math.max(1, Math.round(cssH * dpr)), dpr };
   };
-
   let size = measure(); canvas.width = size.backingW; canvas.height = size.backingH;
-  const cands = pref === 'software' ? ['software']
-    : pref === 'webgl2' ? (opts.strictBackend ? ['webgl2'] : ['webgl2', 'software'])
-    : pref === 'webgpu' ? (opts.strictBackend ? ['webgpu'] : ['webgpu', 'webgl2', 'software'])
-    : ['webgpu', 'webgl2', 'software'];
 
-  let deviceLost = false;
-  let dirty = true;
-  let scheduleRef = () => {};
+  let dirty = true, disposed = false;
+  const rendererOptions = Object.fromEntries(RENDERER_OPTIONS.map((k) => [k, opts[k] ?? profile[k]]).filter(([, v]) => v !== undefined));
+  rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
+  rendererOptions.onDeviceRestored = () => { dirty = true; opts.onDeviceRestored?.(); schedule(); };
 
-  const rOpts = {
-    quality: qKey, shadowSize: opts.shadowSize ?? q.shadowSize, softwareMaxDim: opts.softwareMaxDim ?? q.softwareMaxDim,
-    environment: opts.environment, antialias: opts.antialias, powerPreference: opts.powerPreference,
-    extraFieldMaterials: opts.extraFieldMaterials, msaa: opts.msaa ?? q.msaa, ssao: opts.ssao ?? q.ssao, ssgi: opts.ssgi ?? q.ssgi,
-    ssr: opts.ssr, taa: opts.taa, shadows: opts.shadows ?? q.shadows, pbrTexSize: opts.pbrTexSize ?? q.pbrTexSize,
-    pbrLayers: opts.pbrLayers, preserveDrawingBuffer: opts.preserveDrawingBuffer,
-    prewarmPipelines: opts.prewarmPipelines, gpu: opts.gpu, alphaMode: opts.alphaMode, picking: opts.picking,
-    onDeviceLost: (info) => {
-      deviceLost = true;
-      recordWarn(`GPU device lost: ${info?.reason ?? 'unknown'}`);
-      opts.onDeviceLost?.(info);
+  const make = {
+    async webgpu() {
+      if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
+      const r = new (await import('../gpu/index.mjs')).WebGpuCinemaRenderer(rendererOptions);
+      await r.init(canvas);
+      return r;
     },
-    onDeviceRestored: () => {
-      deviceLost = false;
-      dirty = true;
-      opts.onDeviceRestored?.();
-      scheduleRef();
+    async webgl2() {
+      const r = new (await import('./webgl2.mjs')).WebGl2FallbackRenderer(canvas, { ...rendererOptions, ownsCanvas });
+      await r.init(canvas);
+      return r;
     },
+    async software() { const r = new SoftwareView(rendererOptions); await r.init(canvas); return r; },
   };
-
-  let renderer = null, activeBackend = null, swModCached = null;
-  const errs = [];
-  for (let i = 0; i < cands.length; i++) {
-    const c = cands[i]; if (i > 0) resetCanvas();
-    try {
-      if (c === 'webgpu') {
-        if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-        const Ctor = (await import('../gpu/index.mjs')).WebGpuCinemaRenderer;
-        if (typeof Ctor !== 'function') throw new Error('WebGpuCinemaRenderer missing');
-        const r = new Ctor(rOpts); await r.init(canvas, rOpts); renderer = r;
-      } else if (c === 'webgl2') {
-        const { WebGl2FallbackRenderer } = await import('./webgl2.mjs');
-        const glOpts = { ...rOpts, ownsCanvas };
-        const r = new WebGl2FallbackRenderer(canvas, glOpts);
-        await r.init(canvas, glOpts); renderer = r;
-      } else {
-        swModCached = await import('./software.mjs');
-        const r = new SoftwareCanvasRenderer(canvas, rOpts, swModCached);
-        await r.init(canvas, rOpts); renderer = r;
-      }
-      activeBackend = c; break;
-    } catch (e) {
-      errs.push({ backend: c, error: e?.message ?? String(e) });
-      if (opts.debug || (pref !== 'auto' && c === pref) || (c === 'webgpu' && typeof navigator !== 'undefined' && Boolean(navigator.gpu))) {
-        console?.warn?.(`[Gelatin4] Backend "${c}" unavailable:`, e?.message ?? e);
-      }
+  const order = ['webgpu', 'webgl2', 'software'], failed = [];
+  let renderer = null, backend = null;
+  for (const name of wanted === 'auto' ? order : opts.strictBackend ? [wanted] : order.slice(order.indexOf(wanted))) {
+    // A canvas that handed out one kind of context cannot hand out another.
+    if (failed.length && ownsCanvas) { const fresh = makeCanvas(host, opts.ariaLabel); fresh.width = canvas.width; fresh.height = canvas.height; canvas.replaceWith(fresh); canvas = fresh; }
+    try { renderer = await make[name](); backend = name; break; } catch (e) {
+      failed.push({ backend: name, error: e?.message ?? String(e) });
+      if (opts.debug || name === wanted || (name === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu)) console?.warn?.(`[Gelatin4] Backend "${name}" unavailable:`, e?.message ?? e);
     }
   }
-  if (!renderer) throw new Error(`No viewer backend initialized (${errs.map((e) => `${e.backend}: ${e.error}`).join('; ')})`);
+  if (!renderer) throw new Error(`No viewer backend initialized (${failed.map((e) => `${e.backend}: ${e.error}`).join('; ')})`);
 
   renderer.resize(size.backingW, size.backingH, size.dpr);
-  const camera = new OrbitCameraController({ ...(opts.camera ?? {}), reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / Math.max(1, size.backingH) });
-  let curScene = null, curAov = initialAov, disposed = false, rafId = 0, vis = true;
-  let docVis = typeof document === 'undefined' ? true : !document.hidden, lastMs = 0, elapsed = 0;
-  let setSceneGen = 0, hasFramedScene = false, deterministicClock = false, advanceFrameIdx = 0;
-  let pickQueue = Promise.resolve();
+  renderer.setAOVMode(aov);
+  const camera = new OrbitCameraController({ ...(opts.camera ?? {}), reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH });
+  const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
+  const times = new FrameTimes();
+  let scene = readScene(null), mounting = true, loads = 0, framed = false;
+  let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden;
+  let picks = Promise.resolve(), resizeTimer = 0;
 
-  // GPU-16: Skip auto-frame when ANY of eye, target, or distance is explicitly given
-  const hasExplicitCamera = Boolean(opts.camera && (opts.camera.eye != null || opts.camera.target != null || opts.camera.distance != null));
-  // GPU-20: Track explicit mount/user environment so imported scenes without explicit override don't clobber it
-  const mountEnv = opts.environment !== undefined ? opts.environment : null;
-  let explicitEnv = mountEnv;
-  let activeSwEnv = mountEnv ? normalizeEnvironment(mountEnv) : null;
+  const aspect = () => size.backingW / size.backingH;
+  const view = () => camera.getCameraState(aspect());
 
-  const validateEnv = (env) => {
-    if (typeof env === 'string') {
-      if (!Object.hasOwn(ENVIRONMENT_PRESETS, env)) {
-        const msg = `[Gelatin4] Unknown environment preset "${env}" (valid: ${Object.keys(ENVIRONMENT_PRESETS).join(', ')}).`;
-        console?.warn?.(msg); recordWarn(msg);
-      }
-    } else if (env && typeof env === 'object') {
-      const unk = warnUnknownKeys(env, KNOWN_ENV_KEYS, 'environment');
-      for (const k of unk) recordWarn(`Unknown key "${k}" in environment.`);
-      const pk = env.preset ?? env.modeName ?? (typeof env.mode === 'string' ? env.mode : null);
-      if (pk && !Object.hasOwn(ENVIRONMENT_PRESETS, pk)) {
-        const msg = `[Gelatin4] Unknown environment preset "${pk}" (valid: ${Object.keys(ENVIRONMENT_PRESETS).join(', ')}).`;
-        console?.warn?.(msg); recordWarn(msg);
-      }
-    }
+  /** The one way a frame is drawn. False when the renderer did not draw, for example because it lost the graphics card; `dirty` then stays. */
+  const draw = (force = true) => {
+    const start = performance.now();
+    if (disposed || renderer.render(view(), elapsed, { force }) === false) return false;
+    dirty = false; frames++; times.add(start);
+    return true;
   };
+  const whyNotDrawn = () => (disposed ? 'the viewer is disposed' : handle.getTelemetry().deviceLost ? 'the graphics card is lost' : 'the renderer did not draw a frame');
 
-  const validateSceneDescriptors = (sc) => {
-    if (!sc || typeof sc !== 'object') return;
-    const checkMat = (m, where) => {
-      if (!m || typeof m !== 'object') return;
-      const unk = warnUnknownKeys(m, KNOWN_MATERIAL_KEYS, where);
-      for (const k of unk) recordWarn(`Unknown key "${k}" in ${where}.`);
-      const texRef = m.texture ?? m.textureLayer ?? m.pbrLayer;
-      if (typeof texRef === 'string') resolveProceduralFallback(texRef);
-    };
-    if (Array.isArray(sc.materials)) for (const m of sc.materials) checkMat(m, 'material');
-    else if (sc.materials && typeof sc.materials === 'object') for (const m of Object.values(sc.materials)) checkMat(m, 'material');
-    for (const o of (sc.objects ?? sc.nodes ?? [])) {
-      if (o?.material && typeof o.material === 'object') checkMat(o.material, `material(${o.id ?? 'object'})`);
-    }
-    if (sc.environment) validateEnv(sc.environment);
-  };
-
-  if (curAov) renderer.setAOVMode?.(curAov);
-  if (mountEnv != null) {
-    validateEnv(mountEnv);
-    renderer.setEnvironment?.(mountEnv);
-  }
-
-  const aspect = () => size.backingW / Math.max(1, size.backingH);
-  const fwdV = (fn) => (...a) => { if (!disposed) { dirty = true; renderer[fn]?.(...a); } };
-  const fwdB = (fn) => (...a) => (disposed ? false : (dirty = true, typeof renderer[fn] === 'function' ? Boolean(renderer[fn](...a)) : false));
-  const fwdP = (fn) => (...a) => (!disposed && typeof renderer[fn] === 'function' ? (dirty = true, renderer[fn](...a)) : null);
-
-  let resizeTimer = 0;
   const commitResize = () => {
-    if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
+    clearTimeout(resizeTimer); resizeTimer = 0;
     if (disposed) return;
-    const nx = measure();
-    if (opts.ignoreAddressBarResize && nx.cssW === size.cssW && Math.abs(nx.cssH - size.cssH) < 130 && nx.dpr === size.dpr) return;
-    if (nx.backingW !== size.backingW || nx.backingH !== size.backingH || nx.dpr !== size.dpr) {
-      size = nx; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true;
-    }
+    const now = measure();
+    if (opts.ignoreAddressBarResize && now.cssW === size.cssW && Math.abs(now.cssH - size.cssH) < 130 && now.dpr === size.dpr) return;
+    if (now.backingW === size.backingW && now.backingH === size.backingH && now.dpr === size.dpr) return;
+    size = now; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true;
   };
-  const applyResize = () => {
-    if (disposed) return;
-    if (resizeTimer) clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(commitResize, opts.resizeDebounceMs ?? 120);
-  };
+  const onResize = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(commitResize, opts.resizeDebounceMs ?? 120); };
 
-  const normalizePickHit = (raw, px, py) => {
-    if (!raw || raw.hit === false || !raw.pickId) {
-      return { hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: Math.floor(px), y: Math.floor(py) };
-    }
-    let id = raw.id ?? raw.objectId ?? null;
-    let name = raw.name ?? id;
-    let layer = raw.layer ?? null;
-    let objectIndex = raw.objectIndex ?? -1;
-    let isScatter = Boolean(raw.isScatter);
-    let instanceIndex = raw.instanceIndex;
-    const objs = curScene?.objects ?? curScene?.nodes ?? [];
-    if (objectIndex >= 0 && objs[objectIndex]) {
-      const o = objs[objectIndex];
-      if (!id) id = String(o.id ?? o.name ?? `obj_${objectIndex}`);
-      if (!name) name = o.name ?? id;
-      if (!layer) layer = o.layer ?? o.material?.layer ?? 'opaque';
-    } else if (!id && raw.pickId >= 1048576) {
-      // Resolve WebGPU scatter pickId (>= 0x100000) to scatter layer id
-      const scats = curScene?.scatterLayers ?? curScene?.scatter ?? curScene?.scatters ?? curScene?.foliage ?? [];
-      const sc0 = scats[0];
-      id = sc0 ? String(sc0.id ?? sc0.name ?? 'scatter_0') : `scatter_${raw.pickId}`;
-      name = sc0?.name ?? id;
-      layer = sc0?.layer ?? 'cutout';
-      isScatter = true;
-      instanceIndex = (raw.pickId - 1048576) & 0xffff;
-    }
-    if (!id) id = `pick_${raw.pickId}`;
-    if (!name) name = id;
-    if (!layer) layer = 'opaque';
-    return {
-      ...raw,
-      hit: true,
-      pickId: raw.pickId,
-      id,
-      objectId: id,
-      name,
-      layer,
-      objectIndex,
-      ...(isScatter ? { isScatter: true } : {}),
-      ...(instanceIndex !== undefined ? { instanceIndex } : {}),
-      x: raw.x ?? Math.floor(px),
-      y: raw.y ?? Math.floor(py),
+  const checkMaterial = (m, where = `material "${m.id ?? m.name ?? 'unnamed'}"`) => {
+    // What defineMaterial() returns has more keys; normalizeMaterial() checks those.
+    if (!m.fieldGraph) checkKeys(m, MATERIAL_KEYS, where, REMOVED_MATERIAL_KEYS);
+  };
+  const checkEnvironment = (env) => { if (env && typeof env === 'object') checkKeys(env, ENVIRONMENT_KEYS, 'environment', REMOVED_ENVIRONMENT_KEYS); };
+
+  // Calls that go straight to the renderer. `miss` is the answer after dispose() and where the backend cannot do it.
+  const call = (name, miss) => (...args) => {
+    if (disposed) return miss;
+    if (typeof renderer[name] !== 'function') { note(`${name}() needs WebGPU; this viewer draws with ${backend}.`); return miss; }
+    dirty = true;
+    return renderer[name](...args);
+  };
+  const later = (name, miss) => async (...args) => {
+    if (disposed || typeof renderer[name] !== 'function') return miss;
+    dirty = true;
+    const result = await renderer[name](...args);
+    dirty = true;
+    return result;
+  };
+  const read = (name, miss) => () => renderer[name]?.() ?? miss;
+
+  /** Where a world point lands on screen. */
+  const projector = (space) => {
+    const vp = view().viewProjGL, css = space === 'css', w = css ? size.cssW : size.backingW, h = css ? size.cssH : size.backingH, toCss = css ? 1 : size.dpr;
+    const point = (p) => {
+      const [cx, cy, cz, cw] = [0, 1, 2, 3].map((k) => vp[k] * p[0] + vp[k + 4] * p[1] + vp[k + 8] * p[2] + vp[k + 12]);
+      const inFront = cw > 1e-6, iw = Math.abs(cw) > 1e-6 ? 1 / cw : 0, ndc = [cx * iw, cy * iw, cz * iw], x = (ndc[0] * 0.5 + 0.5) * w, y = (0.5 - ndc[1] * 0.5) * h;
+      return { x, y, cssX: x / toCss, cssY: y / toCss, ndc, inFront, inView: inFront && ndc.every((v) => v >= -1 && v <= 1) };
     };
+    const object = (o) => {
+      const box = worldBounds(o), visible = o.visible !== false, middle = point(box?.center ?? worldMatrix(o).slice(12, 15));
+      if (!box) return { found: true, id: o.id, ...middle, visible: visible && middle.inView, bboxPx: null };
+      const corners = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => point([0, 1, 2].map((axis) => ((k >> axis) & 1 ? box.max : box.min)[axis]))).filter((c) => c.inFront);
+      const xs = corners.map((c) => c.x), ys = corners.map((c) => c.y);
+      const b = corners.length ? { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) } : null;
+      const inView = middle.inView || Boolean(b && b.maxX >= 0 && b.minX <= w && b.maxY >= 0 && b.minY <= h);
+      return { found: true, id: o.id, ...middle, inFront: middle.inFront || corners.length > 0, inView, visible: visible && inView, bboxPx: b && { ...b, width: b.maxX - b.minX, height: b.maxY - b.minY } };
+    };
+    return { point, object, w, h };
   };
 
-  const getObjectWorldBounds = (obj) => {
-    const mesh = obj?.mesh ?? obj;
-    if (!mesh) return null;
-    if (obj.worldBounds?.min && obj.worldBounds?.max) return obj.worldBounds;
-    const localBounds = mesh.bounds ?? (mesh.positions ? computeBounds(mesh.positions) : null);
-    if (!localBounds) return null;
-    const m = obj.matrix ?? (obj.transform
-      ? mat4.fromTRS(obj.transform.pos, obj.transform.rot, obj.transform.scale, obj.transform.quat)
-      : null);
-    return m ? transformBounds(localBounds, m) : localBounds;
-  };
-
-  let inspectCanvas = null, inspectCtx = null;
-  const sampleCanvasStats = () => {
-    const sw = 64, sh = 48;
-    if (activeBackend === 'software' && renderer._res?.rgba) {
-      const r = renderer._res;
-      const d = r.rgba, n = r.width * r.height;
-      let sumL = 0, maxCh = 0, nonBg = 0;
-      const step = Math.max(1, Math.floor(n / (sw * sh)));
-      let samples = 0;
-      for (let i = 0; i < n; i += step) {
-        const o = i * 4;
-        const lum = 0.2126 * d[o] + 0.7152 * d[o + 1] + 0.0722 * d[o + 2];
-        sumL += lum;
-        if (d[o] > maxCh) maxCh = d[o];
-        if (d[o + 1] > maxCh) maxCh = d[o + 1];
-        if (d[o + 2] > maxCh) maxCh = d[o + 2];
-        if (r.pickIds[i] !== 0) nonBg++;
-        samples++;
-      }
-      const meanLuma = samples > 0 ? Number((sumL / samples).toFixed(2)) : 0;
-      return { canvasBlack: maxCh <= 2 || meanLuma < 1.0, meanLuma, nonBgPixelPct: samples > 0 ? Number(((nonBg / samples) * 100).toFixed(2)) : 0 };
+  /** Brightness of the canvas, and how much of it differs from its first pixel. */
+  const samplePixels = () => {
+    const w = 64, h = 48, data = copyCanvas(canvas, w, h).ctx.getImageData(0, 0, w, h).data, n = w * h;
+    let luma = 0, brightest = 0, other = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      luma += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      brightest = Math.max(brightest, data[i], data[i + 1], data[i + 2]);
+      if (Math.abs(data[i] - data[0]) + Math.abs(data[i + 1] - data[1]) + Math.abs(data[i + 2] - data[2]) > 18) other++;
     }
-    if (!canvas) return { canvasBlack: false, meanLuma: 0, nonBgPixelPct: 0 };
-    try {
-      if (!inspectCanvas) {
-        if (typeof OffscreenCanvas !== 'undefined') inspectCanvas = new OffscreenCanvas(sw, sh);
-        else if (typeof document !== 'undefined') { inspectCanvas = document.createElement('canvas'); inspectCanvas.width = sw; inspectCanvas.height = sh; }
-        inspectCtx = inspectCanvas?.getContext?.('2d', { willReadFrequently: true }) ?? null;
-      }
-      if (!inspectCtx) return { canvasBlack: false, meanLuma: 0, nonBgPixelPct: 0 };
-      inspectCtx.drawImage(canvas, 0, 0, sw, sh);
-      const data = inspectCtx.getImageData(0, 0, sw, sh).data;
-      const bgR = data[0], bgG = data[1], bgB = data[2];
-      let sumL = 0, maxCh = 0, nonBg = 0;
-      const total = sw * sh;
-      for (let i = 0; i < data.length; i += 4) {
-        const r = data[i], g = data[i + 1], b = data[i + 2];
-        sumL += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        if (r > maxCh) maxCh = r;
-        if (g > maxCh) maxCh = g;
-        if (b > maxCh) maxCh = b;
-        if (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) > 18) nonBg++;
-      }
-      const meanLuma = Number((sumL / total).toFixed(2));
-      return { canvasBlack: maxCh <= 2 || meanLuma < 1.0, meanLuma, nonBgPixelPct: Number(((nonBg / total) * 100).toFixed(2)) };
-    } catch {
-      return { canvasBlack: false, meanLuma: 0, nonBgPixelPct: 0 };
-    }
+    return { canvasBlack: brightest <= 2 || luma / n < 1, meanLuma: round(luma / n, 2), nonBgPixelPct: round((other / n) * 100, 2) };
   };
-
-  let isInitialMountSetScene = false;
 
   const handle = {
-    backend: activeBackend,
+    backend,
     get canvas() { return canvas; },
     get renderer() { return renderer; },
-    capabilities() {
-      const base = renderer.capabilities?.() ?? { backend: activeBackend, computePasses: activeBackend === 'webgpu', aovModes: [...AOV_HOTKEY_MODES] };
-      return { ...base, fallbackHistory: [...errs] };
-    },
-    async setScene(next, scOpts = {}) {
+    capabilities() { return { ...renderer.capabilities(), fallbackHistory: [...failed] }; },
+
+    async setScene(next, { autoFrame, padding = 1.25 } = {}) {
       if (disposed) return null;
-      const myGen = ++setSceneGen;
-      const res = typeof next === 'function' ? await next(handle) : await next;
-      if (disposed || myGen !== setSceneGen) return null;
-      const norm = normalizeSceneInput(res);
-      validateSceneDescriptors(norm);
-      if (typeof renderer.setScene === 'function') await renderer.setScene(norm);
-      if (disposed || myGen !== setSceneGen) return null;
-      curScene = norm;
-
-      // GPU-20: Explicit mount environment wins on initial mount; otherwise preserve explicit env if scene has none
-      const sceneHasEnv = Boolean(norm?.environment || norm?.env);
-      if (isInitialMountSetScene && mountEnv != null) {
-        renderer.setEnvironment?.(mountEnv);
-        activeSwEnv = normalizeEnvironment(mountEnv);
-      } else if (sceneHasEnv) {
-        activeSwEnv = normalizeEnvironment(norm.environment ?? norm.env);
-      } else if (explicitEnv != null) {
-        renderer.setEnvironment?.(explicitEnv);
-        activeSwEnv = normalizeEnvironment(explicitEnv);
-      } else {
-        activeSwEnv = null;
-      }
-
-      // GPU-16 / GPU-17 / DOC-10: Auto-frame only on first non-empty scene unless explicitly requested,
-      // and never override explicit camera eye/target/distance.
-      const hasContent = Boolean(
-        norm.objects?.length || norm.nodes?.length || norm.scatterLayers?.length
-        || norm.scatter?.length || norm.scatters?.length || norm.foliage?.length || norm.meshSlices?.length
-      );
-      const shouldAutoFrame = scOpts.autoFrame !== undefined
-        ? Boolean(scOpts.autoFrame)
-        : (opts.autoFrame !== false && !hasExplicitCamera && !hasFramedScene && hasContent);
-      if (shouldAutoFrame) {
-        camera.frameBounds(norm, scOpts.padding ?? 1.25, { aspect: aspect() });
-        hasFramedScene = true;
-      }
+      const turn = ++loads, first = mounting, given = typeof next === 'function' ? await next(handle) : await next;
+      if (disposed || turn !== loads) return null;
+      const loaded = readScene(given);
+      for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
+      checkEnvironment(loaded.environment);
+      // Edits made while the shaders compile already belong to the new scene.
+      scene = loaded;
+      const ready = renderer.setScene(scene);
+      if (first && opts.environment != null) renderer.setEnvironment(opts.environment);
+      const hasContent = scene.objects.length > 0 || scene.scatterLayers?.length > 0;
+      if (autoFrame ?? (opts.autoFrame !== false && !cameraGiven && !framed && hasContent)) { camera.frameBounds(scene, padding, { aspect: aspect() }); framed = true; }
       dirty = true;
-      return curScene;
+      await ready;
+      if (disposed || turn !== loads) return null;
+      dirty = true;
+      return scene;
     },
 
-    // GPU-3 / GPU-14 / GPU-15 / MAIN-4 / Task 3 / Task 4: Live incremental scene editing
-    updateMaterial(idOrIdx, patch) {
-      if (disposed || !patch || typeof patch !== 'object') return false;
-      const unk = warnUnknownKeys(patch, KNOWN_MATERIAL_KEYS, 'updateMaterial');
-      for (const k of unk) recordWarn(`Unknown key "${k}" in updateMaterial.`);
-      const texRef = patch.texture ?? patch.textureLayer ?? patch.pbrLayer;
-      if (typeof texRef === 'string') resolveProceduralFallback(texRef);
-      dirty = true;
-      return typeof renderer.updateMaterial === 'function' ? Boolean(renderer.updateMaterial(idOrIdx, patch)) : false;
+    // Edits. `ref` is an object's or material's id or name. A number is a pick id for an object, and for a material its index.
+    add(object) {
+      const done = call('addObject', false)(object);
+      return done !== false && done !== -1;
     },
-    updateTransform(idOrIdx, tm) {
-      if (disposed || !tm) return false;
-      dirty = true;
-      return typeof renderer.updateTransform === 'function' ? Boolean(renderer.updateTransform(idOrIdx, tm)) : false;
+    remove: call('removeObject', false),
+    setVisible: call('setVisible', false),
+    setMesh: call('setMesh', false),
+    updateTransform: call('updateTransform', false),
+    /** Move many objects: `[{ id, pos, rot, quat, scale, matrix }]`. Returns how many were moved. */
+    updateTransforms(list) {
+      if (renderer.updateTransforms) return call('updateTransforms', 0)(list);
+      return list.reduce((n, t) => n + Number(handle.updateTransform(t.id, t.matrix ?? t)), 0);
     },
-    updateObjectTransform(idOrIdx, tm) { return handle.updateTransform(idOrIdx, tm); },
-    setUniform(matIdOrIdx, nameOrMap, value) {
-      if (disposed) return false;
-      dirty = true;
-      return typeof renderer.setUniform === 'function' ? Boolean(renderer.setUniform(matIdOrIdx, nameOrMap, value)) : false;
+    updateMaterial(ref, patch) {
+      if (!patch || typeof patch !== 'object') { note(`updateMaterial("${ref}") needs an object with the settings to change.`); return false; }
+      checkMaterial(patch, `updateMaterial("${ref}")`);
+      return call('updateMaterial', false)(ref, patch);
     },
-    add(object) { return handle.addObject(object); },
-    addObject(object) {
-      if (disposed || !object?.mesh) return false;
-      if (!curScene) {
-        curScene = { objects: [], materials: [], lights: [] };
-        renderer.setScene?.(curScene);
-      }
-      if (typeof renderer.addObject !== 'function') return false;
-      const res = renderer.addObject(object);
-      const ok = typeof res === 'number' ? res >= 0 : Boolean(res);
-      if (ok) {
-        if (Array.isArray(curScene.objects) && !curScene.objects.some((o) => o === object || (object.id != null && o?.id === object.id))) {
-          curScene.objects.push(object);
-        }
-        dirty = true;
-      }
-      return ok;
-    },
-    remove(idOrIdx) { return handle.removeObject(idOrIdx); },
-    removeObject(idOrIdx) {
-      if (disposed || typeof renderer.removeObject !== 'function') return false;
-      const ok = Boolean(renderer.removeObject(idOrIdx));
-      if (ok) dirty = true;
-      return ok;
-    },
-    setVisible(idOrIdx, visible) {
-      if (disposed || typeof renderer.setVisible !== 'function') return false;
-      const ok = Boolean(renderer.setVisible(idOrIdx, visible));
-      if (ok) dirty = true;
-      return ok;
-    },
-    setMesh(idOrIdx, mesh) { return handle.updateMesh(idOrIdx, mesh); },
-    updateMesh(idOrIdx, mesh) {
-      if (disposed || !mesh) return false;
-      const fn = renderer.setMesh ?? renderer.updateMesh;
-      if (typeof fn !== 'function') return false;
-      const ok = Boolean(fn.call(renderer, idOrIdx, mesh));
-      if (ok) dirty = true;
-      return ok;
-    },
-    setTexture(matIdOrIdx, slotOrSrc, maybeSrc) { return handle.updateTexture(matIdOrIdx, slotOrSrc, maybeSrc); },
-    updateTexture(matIdOrIdx, slotOrSrc, maybeSrc) {
-      if (disposed) return false;
-      const fn = renderer.setTexture ?? renderer.updateTexture;
-      if (typeof fn !== 'function') return false;
-      const SLOT_ALIASES = {
-        baseColor: 'baseColorTexture', albedo: 'baseColorTexture',
-        normal: 'normalTexture', mr: 'metallicRoughnessTexture', orm: 'metallicRoughnessTexture',
-        metallicRoughness: 'metallicRoughnessTexture', occ: 'occlusionTexture', occlusion: 'occlusionTexture',
-        emissive: 'emissiveTexture', trans: 'transmissionTexture', transmission: 'transmissionTexture',
-      };
-      const normSlot = (typeof slotOrSrc === 'string' && maybeSrc !== undefined && Object.hasOwn(SLOT_ALIASES, slotOrSrc))
-        ? SLOT_ALIASES[slotOrSrc]
-        : slotOrSrc;
-      const ok = Boolean(fn.call(renderer, matIdOrIdx, normSlot, maybeSrc));
-      if (ok) dirty = true;
-      return ok;
-    },
+    setUniform: call('setUniform', false),
+    /** `setTexture(ref, source)` sets the colour map; `setTexture(ref, slot, source)` any map. A null source takes it away. */
+    setTexture(ref, slot, source) { return call('setTexture', false)(ref, typeof slot === 'string' && Object.hasOwn(TEXTURE_SHORT, slot) ? TEXTURE_SHORT[slot] : slot, source); },
+    updateSkinMatrices: call('updateSkinMatrices', false),
+    updateMorphWeights: call('updateMorphWeights', false),
+    updateLights: call('updateLights'),
+    setLights: call('setLights'),
 
-    // GPU-5: Serialized picking directly on ViewerHandle across all 3 backends
-    pickAt(x, y, pOpts = {}) {
-      const run = async () => {
-        const px = pOpts?.space === 'css' ? (x * size.dpr) : x;
-        const py = pOpts?.space === 'css' ? (y * size.dpr) : y;
-        if (disposed || typeof renderer.pickAt !== 'function') {
-          return normalizePickHit(null, px, py);
-        }
+    /** What is drawn at a pixel. `reason` says why a miss means nothing, when no frame could be looked at. */
+    pickAt(x, y, { space } = {}) {
+      const next = picks.then(async () => {
+        const k = space === 'css' ? size.dpr : 1, px = x * k, py = y * k;
+        const unknown = () => ({ hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: Math.floor(px), y: Math.floor(py), reason: whyNotDrawn() });
+        if (disposed) return unknown();
         commitResize();
-        const cs = camera.getCameraState(aspect());
-        if (dirty) {
-          renderer.render?.(cs, elapsed, { force: true });
-          dirty = false;
-        }
-        const raw = await renderer.pickAt(px, py, cs);
-        return normalizePickHit(raw, px, py);
-      };
-      const next = pickQueue.then(run, run);
-      pickQueue = next.catch(() => {});
+        return dirty && !draw() ? unknown() : renderer.pickAt(px, py, view());
+      });
+      picks = next.catch(() => {});
       return next;
     },
-    pick(x, y, pOpts = {}) { return handle.pickAt(x, y, pOpts); },
 
-    updateLights: fwdV('updateLights'),
-    setLights: fwdV('setLights'),
-    whenTexturesReady() { return disposed || !renderer.whenTexturesReady ? Promise.resolve() : renderer.whenTexturesReady().then(() => { dirty = true; }); },
-    whenHdriReady() { return disposed || !renderer.whenHdriReady ? Promise.resolve(null) : renderer.whenHdriReady().then((r) => { dirty = true; return r; }); },
-    setHDRI(src, hOpts) { if (disposed || !renderer.setHDRI) return Promise.resolve(null); dirty = true; return renderer.setHDRI(src, hOpts).then((r) => { dirty = true; return r; }); },
-    setTAA(en) { if (disposed || !renderer.setTAA) return Promise.resolve(); dirty = true; return renderer.setTAA(en); },
-    setSSR(en, st) { if (disposed || !renderer.setSSR) return Promise.resolve(); dirty = true; return renderer.setSSR(en, st); },
-    resetTAA: fwdV('resetTAA'),
-    getMainSceneBindGroupLayout() { return renderer.getMainSceneBindGroupLayout?.() ?? null; },
-    getMainSceneBindGroup() { return renderer.getMainSceneBindGroup?.() ?? null; },
-    getFrameBuffer() { return renderer.getFrameBuffer?.() ?? null; },
-    getMsaaCount() { return renderer.getMsaaCount?.() ?? 1; },
-    requestDepthResolve(en = true) { renderer.requestDepthResolve?.(en); },
-    getResolvedDepthView() { return renderer.getResolvedDepthView?.() ?? null; },
-    getPrevViewProj() { return renderer.getPrevViewProj?.() ?? null; },
-    hasValidPrevDepth() { return renderer.hasValidPrevDepth?.() ?? false; },
-    expandShadowBounds: fwdV('expandShadowBounds'),
-    updateSkinMatrices: fwdB('updateSkinMatrices'),
-    updateMorphWeights: fwdB('updateMorphWeights'),
-    async runGpuBenchmark(frames = 120) {
-      if (disposed) return { frames: 0, wallMsPerFrame: 0, uncappedFps: 0 };
-      const cs = camera.getCameraState(aspect());
-      if (typeof renderer.runGpuBenchmark === 'function') return renderer.runGpuBenchmark(frames, cs);
-      const n = Math.max(1, Number(frames) | 0), t0 = performance.now();
-      for (let i = 0; i < n; i++) renderer.render?.(cs, elapsed + i / 60, { force: true });
-      renderer.gl?.finish?.();
-      const ms = Math.max(0.001, performance.now() - t0), w = ms / n;
-      return { frames: n, totalMs: Number(ms.toFixed(2)), wallMsPerFrame: Number(w.toFixed(3)), uncappedFps: Number((1000 / w).toFixed(1)) };
-    },
-    setEnvironment(env) {
-      if (disposed) return;
-      validateEnv(env);
-      explicitEnv = env;
-      activeSwEnv = normalizeEnvironment(env, activeSwEnv ?? (curScene?.environment || curScene?.env ? normalizeEnvironment(curScene.environment ?? curScene.env) : null));
-      renderer.setEnvironment?.(env);
-      dirty = true;
-    },
+    whenTexturesReady: later('whenTexturesReady'),
+    whenHdriReady: later('whenHdriReady', null),
+    setHDRI: later('setHDRI', null),
+    setTAA: later('setTAA'),
+    setSSR: later('setSSR'),
+    resetTAA: call('resetTAA'),
+    setEnvironment(env) { checkEnvironment(env); call('setEnvironment')(env); },
     setAOVMode(mode) {
-      if (disposed) return;
-      const resolved = normalizeAovMode(mode);
-      if (!resolved) {
-        const msg = `[Gelatin4] Unknown AOV mode "${mode}" (valid: ${AOV_HOTKEY_MODES.join(', ')}).`;
-        console?.warn?.(msg); recordWarn(msg);
-        return;
-      }
-      curAov = resolved;
-      renderer.setAOVMode?.(curAov);
-      dirty = true;
-      opts.onAovChange?.(curAov);
+      const found = disposed ? null : readAov(mode);
+      if (!found) return;
+      aov = found; renderer.setAOVMode(aov); dirty = true;
+      opts.onAovChange?.(aov);
     },
-    addComputePass: fwdP('addComputePass'),
-    addRenderPass: fwdP('addRenderPass'),
-    addShadowPass: fwdP('addShadowPass'),
-    addPickPass: fwdP('addPickPass'),
-    removePickPass: fwdV('removePickPass'),
-    removeCustomPass: fwdV('removeCustomPass'),
-    clearCustomPasses: fwdV('clearCustomPasses'),
-    frame(bOrP = null, pad = 1.25) {
+
+    // For custom passes.
+    addComputePass: call('addComputePass', null),
+    addRenderPass: call('addRenderPass', null),
+    addShadowPass: call('addShadowPass', null),
+    addPickPass: call('addPickPass', null),
+    removePickPass: call('removePickPass'),
+    removeCustomPass: call('removeCustomPass'),
+    clearCustomPasses: call('clearCustomPasses'),
+    registerShadowBounds: call('registerShadowBounds'),
+    unregisterShadowBounds: call('unregisterShadowBounds'),
+    requestDepthResolve: call('requestDepthResolve'),
+    getMainSceneBindGroupLayout: read('getMainSceneBindGroupLayout', null),
+    getMainSceneBindGroup: read('getMainSceneBindGroup', null),
+    getFrameBuffer: read('getFrameBuffer', null),
+    getMsaaCount: read('getMsaaCount', 1),
+    getResolvedDepthView: read('getResolvedDepthView', null),
+    getPrevViewProj: read('getPrevViewProj', null),
+    hasValidPrevDepth: read('hasValidPrevDepth', false),
+
+    async runGpuBenchmark(frameCount = 120) {
+      const n = Math.max(1, Number(frameCount) | 0);
+      if (disposed) return { frames: 0, totalMs: 0, wallMsPerFrame: 0, uncappedFps: 0 };
+      if (renderer.runGpuBenchmark) return renderer.runGpuBenchmark(n, view());
+      const start = performance.now();
+      for (let i = 0; i < n; i++) renderer.render(view(), elapsed + i / 60, { force: true });
+      renderer.gl?.finish?.();
+      const ms = Math.max(0.001, performance.now() - start);
+      return { frames: n, totalMs: round(ms, 2), wallMsPerFrame: round(ms / n, 3), uncappedFps: round((1000 * n) / ms, 1) };
+    },
+
+    /** Point the camera at the scene, at given bounds, or at the scene with another padding. */
+    frame(what = null, padding = 1.25) {
       if (disposed) return null;
-      const st = camera.frameBounds(typeof bOrP === 'number' ? curScene : (bOrP || curScene), typeof bOrP === 'number' ? bOrP : pad, { aspect: aspect() });
-      hasFramedScene = true;
-      dirty = true;
-      return st;
+      const number = typeof what === 'number', state = camera.frameBounds(number ? scene : what ?? scene, number ? what : padding, { aspect: aspect() });
+      framed = dirty = true;
+      return state;
     },
-    getCamera() { return camera.getCameraState(aspect()); },
-    setCamera(pose, pOpts = {}) { if (disposed) return null; camera.setPose(pose, pOpts); dirty = true; return camera.getCameraState(aspect()); },
+    getCamera: view,
+    setCamera(pose, poseOpts = {}) { if (disposed) return null; camera.setPose(pose, poseOpts); dirty = true; return view(); },
+
+    /** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
     getTelemetry() {
-      const rTel = renderer.getTelemetry?.() ?? {};
+      const t = renderer.getTelemetry();
       return {
-        ...rTel,
-        backend: activeBackend,
-        quality: qKey,
-        aovMode: curAov,
-        width: size.backingW,
-        height: size.backingH,
-        dpr: size.dpr,
-        paused: !(vis && docVis),
-        reducedMotion: camera.reducedMotion,
-        deviceLost: Boolean(deviceLost || renderer._deviceLost || renderer._lost),
+        ...t, ...times.stats(), backend, quality, aovMode: aov, width: size.backingW, height: size.backingH, dpr: size.dpr,
+        paused: !(onScreen && pageShown), reducedMotion: camera.reducedMotion, deviceLost: Boolean(t.deviceLost ?? t.contextLost),
       };
     },
 
-    // Section 7 AI-Native Superpower: Deterministic clock step + render
-    async advance(seconds = 1 / 60, aOpts = {}) {
-      if (disposed) return { time: elapsed, frameIndex: advanceFrameIdx, rendered: false };
+    /** Move the clock by `seconds` and draw. The clock then stands still until the next call, unless `resumeRealtime` is set. */
+    async advance(seconds = 1 / 60, { maxStep = 0, waitGpu = true, resumeRealtime = false } = {}) {
+      if (disposed) return { time: elapsed, frameIndex: frames, rendered: false };
       commitResize();
-      deterministicClock = aOpts.resumeRealtime ? false : true;
-      const totalDt = Math.max(0, Number(seconds) || 0);
-      const maxStep = aOpts.maxStep > 0 ? Number(aOpts.maxStep) : totalDt;
-      const steps = totalDt > 0 && maxStep > 0 && totalDt > maxStep ? Math.ceil(totalDt / maxStep) : 1;
-      const stepDt = steps > 0 ? totalDt / steps : 0;
-      for (let s = 0; s < steps; s++) {
-        elapsed += stepDt;
-        camera.update(stepDt);
-        if (typeof opts.onTick === 'function') {
-          try { opts.onTick(stepDt, elapsed, handle); }
-          catch (err) { console.error('[Gelatin4] onTick error:', err); }
-        }
-      }
-      const prevFi = renderer._fi;
-      const res = renderer.render?.(camera.getCameraState(aspect()), elapsed, { force: true });
-      const rendered = res !== false && (typeof prevFi !== 'number' || renderer._fi !== prevFi);
-      if (rendered) { dirty = false; advanceFrameIdx++; }
-      if (aOpts.waitGpu !== false && renderer.device?.queue?.onSubmittedWorkDone) {
-        try { await renderer.device.queue.onSubmittedWorkDone(); } catch {}
-      }
-      return { time: elapsed, frameIndex: renderer._fi ?? advanceFrameIdx, rendered };
+      stepped = !resumeRealtime;
+      const total = Math.max(0, Number(seconds) || 0), steps = maxStep > 0 && total > maxStep ? Math.ceil(total / maxStep) : 1;
+      for (let s = 0; s < steps; s++) { elapsed += total / steps; camera.update(total / steps); runTick(total / steps); }
+      const rendered = draw();
+      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => {});
+      return { time: elapsed, frameIndex: frames, rendered };
     },
 
-    // Section 7 AI-Native Superpower: Exact world -> screen pixel projection (point or object ID)
-    project(idOrPoint, pOpts = {}) {
-      const cs = camera.getCameraState(aspect());
-      const vp = cs.viewProjGL;
-      const isCss = pOpts?.space === 'css';
-      const w = isCss ? size.cssW : size.backingW;
-      const h = isCss ? size.cssH : size.backingH;
-      const dprScale = isCss ? 1 : size.dpr;
-
-      const projPt = (pt) => {
-        const cx = vp[0] * pt[0] + vp[4] * pt[1] + vp[8] * pt[2] + vp[12];
-        const cy = vp[1] * pt[0] + vp[5] * pt[1] + vp[9] * pt[2] + vp[13];
-        const cz = vp[2] * pt[0] + vp[6] * pt[1] + vp[10] * pt[2] + vp[14];
-        const cw = vp[3] * pt[0] + vp[7] * pt[1] + vp[11] * pt[2] + vp[15];
-        const inFront = cw > 1e-6;
-        const iw = Math.abs(cw) > 1e-6 ? 1 / cw : 0;
-        const nx = cx * iw, ny = cy * iw, nz = cz * iw;
-        const px = (nx * 0.5 + 0.5) * w;
-        const py = (0.5 - ny * 0.5) * h;
-        const inView = inFront && nx >= -1 && nx <= 1 && ny >= -1 && ny <= 1 && nz >= -1 && nz <= 1;
-        return { x: px, y: py, cssX: px / dprScale, cssY: py / dprScale, ndc: [nx, ny, nz], inFront, inView };
-      };
-
-      if (Array.isArray(idOrPoint) || ArrayBuffer.isView(idOrPoint)) {
-        const r = projPt(idOrPoint);
-        return { ...r, visible: r.inView, bboxPx: null };
-      }
-
-      const objs = curScene?.objects ?? curScene?.nodes ?? [];
-      const obj = typeof idOrPoint === 'number'
-        ? objs[idOrPoint]
-        : objs.find((o) => o && (o.id === idOrPoint || o.name === idOrPoint));
-      if (!obj) {
-        return { found: false, x: NaN, y: NaN, cssX: NaN, cssY: NaN, ndc: [NaN, NaN, NaN], inFront: false, inView: false, visible: false, bboxPx: null };
-      }
-      const wb = getObjectWorldBounds(obj);
-      if (!wb) {
-        const m = obj.matrix;
-        const p = m ? [m[12], m[13], m[14]] : (obj.transform?.pos ?? [0, 0, 0]);
-        const r = projPt(p);
-        return { found: true, id: obj.id ?? obj.name, ...r, visible: obj.visible !== false && r.inView, bboxPx: null };
-      }
-
-      const centerP = projPt(wb.center);
-      const [x0, y0, z0] = wb.min, [x1, y1, z1] = wb.max;
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity, anyInFront = false;
-      for (let ix = 0; ix < 2; ix++) {
-        const x = ix ? x1 : x0;
-        for (let iy = 0; iy < 2; iy++) {
-          const y = iy ? y1 : y0;
-          for (let iz = 0; iz < 2; iz++) {
-            const z = iz ? z1 : z0;
-            const c = projPt([x, y, z]);
-            if (c.inFront) {
-              anyInFront = true;
-              if (c.x < minX) minX = c.x;
-              if (c.x > maxX) maxX = c.x;
-              if (c.y < minY) minY = c.y;
-              if (c.y > maxY) maxY = c.y;
-            }
-          }
-        }
-      }
-      const bboxPx = anyInFront
-        ? { minX, minY, maxX, maxY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) }
-        : null;
-      const overlapsScreen = Boolean(bboxPx && bboxPx.maxX >= 0 && bboxPx.minX <= w && bboxPx.maxY >= 0 && bboxPx.minY <= h);
-      const inView = centerP.inView || overlapsScreen;
-      return {
-        found: true,
-        id: obj.id ?? obj.name,
-        ...centerP,
-        inFront: centerP.inFront || anyInFront,
-        inView,
-        visible: obj.visible !== false && inView,
-        bboxPx,
-      };
+    /** Where a world point, or an object given by id, name or pick id, is on screen. */
+    project(what, { space } = {}) {
+      const p = projector(space);
+      if (Array.isArray(what) || ArrayBuffer.isView(what)) { const at = p.point(what); return { ...at, visible: at.inView, bboxPx: null }; }
+      const o = findObject(scene, what);
+      return o ? p.object(o) : { found: false, x: NaN, y: NaN, cssX: NaN, cssY: NaN, ndc: [NaN, NaN, NaN], inFront: false, inView: false, visible: false, bboxPx: null };
     },
 
-    // Section 7 AI-Native Superpower: Structured GPU-truth scene diagnostic for LLMs (< 15 ms)
-    inspect(iOpts = {}) {
+    /** What is on screen, as data. Whatever could not be found out is null, and `unknown` says why. */
+    inspect({ samplePixels: sample = true } = {}) {
       commitResize();
-      const cs = camera.getCameraState(aspect());
-      if (!disposed && (dirty || (activeBackend === 'webgpu' && iOpts.samplePixels !== false))) {
-        renderer.render?.(cs, elapsed, { force: true });
-        dirty = false;
-      }
-      const tel = handle.getTelemetry();
-      const objs = curScene?.objects ?? curScene?.nodes ?? [];
-      const w = size.backingW, h = size.backingH, totalArea = Math.max(1, w * h);
-      const shCenter = renderer._shBnd?.center ?? null;
-      const shRange = renderer._lastFarR ?? null;
-
-      const inspectedObjects = [];
-      for (let i = 0; i < objs.length; i++) {
-        const o = objs[i];
-        if (!o) continue;
-        const proj = handle.project(i);
-        const wb = getObjectWorldBounds(o);
-        const center = wb ? wb.center : (o.matrix ? [o.matrix[12], o.matrix[13], o.matrix[14]] : (o.transform?.pos ?? [0, 0, 0]));
-        const distance = Number(vec3.dist(cs.eye, center).toFixed(3));
-        let screenCoveragePct = 0;
-        if (proj.visible && proj.bboxPx) {
-          const cx0 = Math.max(0, Math.min(w, proj.bboxPx.minX));
-          const cx1 = Math.max(0, Math.min(w, proj.bboxPx.maxX));
-          const cy0 = Math.max(0, Math.min(h, proj.bboxPx.minY));
-          const cy1 = Math.max(0, Math.min(h, proj.bboxPx.maxY));
-          screenCoveragePct = Number((((Math.max(0, cx1 - cx0) * Math.max(0, cy1 - cy0)) / totalArea) * 100).toFixed(2));
-        }
-        const inShadowRange = (shCenter && shRange) ? (vec3.dist(center, shCenter) <= shRange * 1.25) : true;
-        inspectedObjects.push({
-          id: String(o.id ?? o.name ?? `obj_${i}`),
-          visible: o.visible !== false,
-          inView: proj.inView,
-          projectedCenter: [Number(proj.x.toFixed(1)), Number(proj.y.toFixed(1))],
-          bboxPx: proj.bboxPx ? {
-            minX: Number(proj.bboxPx.minX.toFixed(1)),
-            minY: Number(proj.bboxPx.minY.toFixed(1)),
-            maxX: Number(proj.bboxPx.maxX.toFixed(1)),
-            maxY: Number(proj.bboxPx.maxY.toFixed(1)),
-            width: Number(proj.bboxPx.width.toFixed(1)),
-            height: Number(proj.bboxPx.height.toFixed(1)),
-          } : null,
-          screenCoveragePct,
-          distance,
-          inShadowRange,
-        });
-      }
-
-      const pxStats = iOpts.samplePixels === false
-        ? { canvasBlack: null, nonBgPixelPct: null, meanLuma: null }
-        : sampleCanvasStats();
-
-      const matCount = Array.isArray(curScene?.materials)
-        ? curScene.materials.length
-        : (curScene?.materials && typeof curScene.materials === 'object' ? Object.keys(curScene.materials).length : 0);
-      const lightCount = Array.isArray(curScene?.lights) ? curScene.lights.length : (renderer._lCnt ?? 0);
-
-      return {
-        backend: activeBackend,
-        width: w,
-        height: h,
-        dpr: size.dpr,
-        time: Number(elapsed.toFixed(4)),
-        camera: {
-          eye: cs.eye.map((v) => Number(v.toFixed(3))),
-          target: cs.target.map((v) => Number(v.toFixed(3))),
-          fovDeg: Number(((cs.fovY * 180) / Math.PI).toFixed(2)),
-          near: cs.near,
-          far: cs.far,
-        },
-        telemetry: {
-          drawCalls: tel.drawCalls ?? 0,
-          triangles: tel.triangles ?? 0,
-          frameMsP50: tel.frameMsP50 ?? tel.frameTimeMs ?? 0,
-          vramMB: tel.vramEstimateMB ?? tel.vramMB ?? 0,
-          fps: tel.fps ?? 0,
-          aovMode: curAov,
-        },
-        objectCount: inspectedObjects.length,
-        materialCount: matCount,
-        lightCount,
-        warnings: [...collectedWarnings],
-        loadErrors: renderer.getLoadErrors?.() ?? [],
-        canvasBlack: pxStats.canvasBlack,
-        nonBgPixelPct: pxStats.nonBgPixelPct,
-        meanLuma: pxStats.meanLuma,
-        objects: inspectedObjects,
-      };
-    },
-
-    // MAIN-13 / GPU-28 / GPU-30: Synchronous resize flush, forced render, size/AOV override & restore, software env parity
-    capturePNG(cOpts = {}) {
-      if (disposed) return Promise.resolve(new Uint8Array(0));
-      commitResize();
-      const origW = size.backingW, origH = size.backingH, origAov = curAov;
-      const reqW = cOpts.width ? Math.max(1, Math.round(cOpts.width)) : origW;
-      const reqH = cOpts.height ? Math.max(1, Math.round(cOpts.height)) : origH;
-      const reqAov = cOpts.aov !== undefined ? (normalizeAovMode(cOpts.aov) ?? origAov) : origAov;
-      const capAspect = reqW / Math.max(1, reqH);
-      const cs = camera.getCameraState(capAspect);
-
-      if (activeBackend !== 'software' && !cOpts.useSoftware) {
-        const needResize = reqW !== origW || reqH !== origH;
-        const needAov = reqAov !== origAov;
-        if (needResize) renderer.resize(reqW, reqH, size.dpr);
-        if (needAov) renderer.setAOVMode?.(reqAov);
-        renderer.render?.(cs, elapsed, { force: true });
-        // Synchronously snapshot swapchain pixels BEFORE any await or restore!
-        const pngPromise = snapshotCanvasSync(canvas, reqW, reqH);
-        if (needAov) renderer.setAOVMode?.(origAov);
-        if (needResize) renderer.resize(origW, origH, size.dpr);
-        if (needResize || needAov) {
-          renderer.render?.(camera.getCameraState(aspect()), elapsed, { force: true });
-          dirty = false;
-        }
-        return pngPromise.then(async (bytes) => {
-          if (bytes) return bytes;
-          const sw = swModCached ?? (swModCached = await import('./software.mjs'));
-          const r = sw.renderSoftware(curScene, cs, { width: reqW, height: reqH, aov: reqAov, time: elapsed, environment: activeSwEnv });
-          return sw.encodePNG(r.rgba, r.width, r.height);
-        });
-      }
-
-      const swEnv = renderer.environmentOverride ?? activeSwEnv;
-      if (swModCached) {
-        const r = swModCached.renderSoftware(curScene, cs, { width: reqW, height: reqH, aov: reqAov, time: elapsed, environment: swEnv });
-        return Promise.resolve(swModCached.encodePNG(r.rgba, r.width, r.height));
-      }
-      return import('./software.mjs').then((sw) => {
-        swModCached = sw;
-        const r = sw.renderSoftware(curScene, cs, { width: reqW, height: reqH, aov: reqAov, time: elapsed, environment: swEnv });
-        return sw.encodePNG(r.rgba, r.width, r.height);
+      const unknown = {}, drawn = dirty || (sample && backend !== 'software') ? draw() : true, state = view(), tel = handle.getTelemetry();
+      let pixels = { canvasBlack: null, nonBgPixelPct: null, meanLuma: null };
+      if (!sample) unknown.pixels = 'samplePixels is false';
+      else if (!drawn) unknown.pixels = whyNotDrawn();
+      else try { pixels = samplePixels(); } catch (e) { unknown.pixels = `the canvas could not be read: ${e.message}`; }
+      if (tel.fps === null) unknown.fps = 'fewer than two frames were drawn in a row';
+      const p = projector(), shadowKnown = renderer.isInShadowRange?.(state.target) ?? null;
+      if (shadowKnown === null) unknown.inShadowRange = renderer.isInShadowRange ? 'the last frame had no sun shadow' : `the ${backend} renderer does not report it`;
+      const objects = scene.objects.map((o) => {
+        const at = p.object(o), center = worldBounds(o)?.center ?? [...worldMatrix(o).slice(12, 15)], b = at.bboxPx, within = (v, most) => Math.max(0, Math.min(most, v));
+        const area = at.visible && b ? (within(b.maxX, p.w) - within(b.minX, p.w)) * (within(b.maxY, p.h) - within(b.minY, p.h)) : 0;
+        return {
+          id: o.id, visible: o.visible !== false, inView: at.inView, projectedCenter: [round(at.x, 1), round(at.y, 1)],
+          bboxPx: b && Object.fromEntries(Object.entries(b).map(([k, v]) => [k, round(v, 1)])), screenCoveragePct: round((area / (p.w * p.h)) * 100, 2),
+          distance: round(vec3.dist(state.eye, center), 3), inShadowRange: shadowKnown === null ? null : renderer.isInShadowRange(center),
+        };
       });
+      return {
+        backend, width: p.w, height: p.h, dpr: size.dpr, time: round(elapsed, 4), drawn,
+        camera: { eye: state.eye.map((v) => round(v, 3)), target: state.target.map((v) => round(v, 3)), fovDeg: round((state.fovY * 180) / Math.PI, 2), near: state.near, far: state.far },
+        telemetry: { drawCalls: tel.drawCalls, triangles: tel.triangles, frameMsP50: tel.frameMsP50, vramMB: tel.vramEstimateMB ?? null, fps: tel.fps, aovMode: aov },
+        objectCount: objects.length, materialCount: scene.materials.length, lightCount: renderer.lightCount ?? 0,
+        warnings: [...warnings], loadErrors: renderer.getLoadErrors?.() ?? [], ...pixels, objects, unknown,
+      };
+    },
+
+    /**
+     * A picture of the current view as PNG bytes. `backend` on the result says what drew it: the software renderer steps in
+     * when the canvas cannot be drawn or read, and then `reason` says why.
+     */
+    async capturePNG(o = {}) {
+      if (disposed) throw new Error('[Gelatin4] capturePNG: the viewer is disposed.');
+      commitResize();
+      const width = Math.max(1, Math.round(o.width || size.backingW)), height = Math.max(1, Math.round(o.height || size.backingH));
+      const mode = (o.aov !== undefined && readAov(o.aov)) || aov, state = camera.getCameraState(width / height);
+      let reason = null;
+      if (backend !== 'software' && !o.useSoftware) {
+        const resized = width !== size.backingW || height !== size.backingH;
+        let copy = null;
+        if (resized) renderer.resize(width, height, size.dpr);
+        if (mode !== aov) renderer.setAOVMode(mode);
+        try {
+          if (renderer.render(state, elapsed, { force: true }) === false) reason = whyNotDrawn(); else copy = copyCanvas(canvas, width, height).copy;
+        } catch (e) { reason = e.message; }
+        if (mode !== aov) renderer.setAOVMode(aov);
+        if (resized) renderer.resize(size.backingW, size.backingH, size.dpr);
+        if (resized || mode !== aov) draw();
+        if (copy) try { return Object.assign(await canvasPng(copy), { backend }); } catch (e) { reason = e.message; }
+        warnOnce(`capturePNG: ${reason}; the picture is drawn in software instead.`);
+      }
+      const r = renderSoftware(scene, state, { width, height, aov: mode, time: elapsed, environment: renderer.environment });
+      return Object.assign(encodePNG(r.rgba, r.width, r.height), { backend: 'software', ...(reason ? { reason } : {}) });
     },
 
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (rafId && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = 0; }
-      if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
-      ro?.disconnect(); io?.disconnect();
-      if (onWR && typeof window !== 'undefined') window.removeEventListener('resize', onWR);
-      if (onVC && typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVC);
-      camera.dispose(); renderer.dispose?.();
-      if (ownsCanvas && canvas?.parentNode) canvas.parentNode.removeChild(canvas);
-      curScene = inspectCanvas = inspectCtx = null;
+      if (raf) cancelAnimationFrame(raf);
+      clearTimeout(resizeTimer);
+      resizes?.disconnect(); visibility?.disconnect();
+      if (typeof window !== 'undefined') window.removeEventListener?.('resize', onResize);
+      if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onPageShown);
+      camera.dispose(); renderer.dispose();
+      if (ownsCanvas) canvas.remove();
+      scene = readScene(null);
     },
   };
+  // Other names for the same calls.
+  Object.assign(handle, {
+    addObject: handle.add, removeObject: handle.remove, updateMesh: handle.setMesh, updateTexture: handle.setTexture, updateObjectTransform: handle.updateTransform, pick: handle.pickAt,
+  });
 
   if (opts.interactive !== false) {
     camera.attach(canvas, {
       onChange() { dirty = true; },
-      async onClick(info) {
-        if (disposed || typeof renderer.pickAt !== 'function') return;
-        try {
-          const hit = await handle.pickAt(info.x * size.dpr, info.y * size.dpr);
-          if (!disposed) opts.onPick?.(hit && hit.hit ? hit : null);
-        } catch (e) {
-          if (opts.debug) console?.debug?.('[Gelatin4] pickAt:', e);
-        }
-      },
-      onAovHotkey(m) { handle.setAOVMode(m); },
+      onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin4] pickAt failed:', e)); },
+      onAovHotkey(mode) { handle.setAOVMode(mode); },
     });
-  } else if (canvas?.style) {
-    canvas.style.touchAction = 'pan-y';
-  }
+  } else if (canvas.style) canvas.style.touchAction = 'pan-y';
 
-  let ro = null, onWR = null, io = null, onVC = null;
-  if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(applyResize); ro.observe(host); }
-  else if (typeof window !== 'undefined') { onWR = applyResize; window.addEventListener('resize', onWR); }
-
-  const wake = (wasPaused) => { if (wasPaused && vis && docVis) { lastMs = 0; dirty = true; schedule(); } };
-  if (opts.pauseWhenHidden !== false && typeof IntersectionObserver !== 'undefined') {
-    io = new IntersectionObserver((es) => { const wp = !(vis && docVis); vis = es[es.length - 1]?.isIntersecting ?? true; wake(wp); }, { threshold: 0.01 });
-    io.observe(host);
-  }
-  if (opts.pauseWhenHidden !== false && typeof document !== 'undefined') {
-    onVC = () => { const wp = !(vis && docVis); docVis = !document.hidden; wake(wp); };
-    document.addEventListener('visibilitychange', onVC);
-  }
-
-  if (sceneOrFactory != null) {
-    isInitialMountSetScene = true;
-    await handle.setScene(sceneOrFactory);
-    isInitialMountSetScene = false;
-  }
-  opts.onBackendSelected?.(activeBackend, handle.capabilities());
-
-  const isAnim = typeof opts.onTick === 'function' || opts.continuous !== false;
-  const tick = (now) => {
-    rafId = 0; if (disposed || !(vis && docVis)) return;
-    try {
-      const dt = lastMs > 0 ? Math.min(0.1, Math.max(0, (now - lastMs) / 1000)) : 1 / 60;
-      lastMs = now;
-      if (!deterministicClock && !camera.reducedMotion) elapsed += dt;
-      const moved = camera.update(dt);
-      if (typeof opts.onTick === 'function' && !deterministicClock) {
-        try {
-          opts.onTick(dt, elapsed, handle);
-          dirty = true;
-        } catch (err) {
-          console.error('[Gelatin4] onTick error:', err);
-        }
-      }
-      const wantDraw = activeBackend === 'software'
-        ? (dirty || moved || (typeof opts.onTick === 'function' && !deterministicClock))
-        : (dirty || moved || (isAnim && !camera.reducedMotion && !deterministicClock));
-      if (wantDraw) {
-        const prevFi = renderer._fi;
-        const res = renderer.render(camera.getCameraState(aspect()), elapsed);
-        // MAIN-13: Only clear dirty when the frame was actually submitted (not skipped by in-flight throttle)
-        const drew = res !== false && (typeof prevFi !== 'number' || renderer._fi !== prevFi);
-        if (drew) dirty = false;
-      }
-    } catch (err) {
-      console.error('[Gelatin4] render loop error:', err);
-    } finally {
-      schedule();
-    }
+  const runTick = (dt) => {
+    if (typeof opts.onTick !== 'function') return;
+    try { opts.onTick(dt, elapsed, handle); } catch (e) { console.error('[Gelatin4] onTick error:', e); }
+    dirty = true;
   };
-  const schedule = () => { if (!disposed && !rafId && vis && docVis && typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(tick); };
-  scheduleRef = schedule;
+  const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
+  const tick = (now) => {
+    raf = 0;
+    if (disposed || !onScreen || !pageShown) return;
+    try {
+      const dt = lastTick > 0 ? Math.min(0.1, Math.max(0, (now - lastTick) / 1000)) : 1 / 60;
+      lastTick = now;
+      if (!stepped && !camera.reducedMotion) elapsed += dt;
+      if (camera.update(dt)) dirty = true;
+      if (!stepped) runTick(dt);
+      if (dirty || (animated && !camera.reducedMotion && !stepped)) draw(false);
+    } catch (e) { console.error('[Gelatin4] render loop error:', e); } finally { schedule(); }
+  };
+  const schedule = () => { if (!disposed && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
+  const wake = () => { if (onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
 
-  if (!disposed) {
-    const prevFi = renderer._fi;
-    const res = renderer.render(camera.getCameraState(aspect()), elapsed, { force: true });
-    const drew = res !== false && (typeof prevFi !== 'number' || renderer._fi !== prevFi);
-    if (drew) dirty = false;
-    schedule();
+  const onPageShown = () => { pageShown = !document.hidden; wake(); };
+  let resizes = null, visibility = null;
+  if (typeof ResizeObserver !== 'undefined') { resizes = new ResizeObserver(onResize); resizes.observe(host); } else if (typeof window !== 'undefined') window.addEventListener?.('resize', onResize);
+  if (opts.pauseWhenHidden !== false) {
+    if (typeof IntersectionObserver !== 'undefined') { visibility = new IntersectionObserver((seen) => { onScreen = seen[seen.length - 1]?.isIntersecting ?? true; wake(); }, { threshold: 0.01 }); visibility.observe(host); }
+    if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onPageShown);
   }
+
+  try { await handle.setScene(sceneOrFactory); } catch (e) { handle.dispose(); throw e; }
+  mounting = false;
+  opts.onBackendSelected?.(backend, handle.capabilities());
+  draw();
+  schedule();
   return handle;
 }
 
@@ -1435,7 +580,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
           });
           if (tk !== this._tk || !this.isConnected) { h.dispose(); return; }
           this._v = h;
-          // GPU-4: Replay any setScene/setEnvironment/setAOVMode/setCamera queued while mounting!
+          // Replay calls made while mounting.
           if (this._psSeq !== startSeq) {
             const latestSeq = this._psSeq;
             const applied = await h.setScene(this._ps, this._psOpts);
@@ -1492,7 +637,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
         this.setAttribute('aov', String(m));
       }
       frame(b, p) { return this._v?.frame(b, p) ?? null; }
-      capturePNG(o) { return this._v ? this._v.capturePNG(o) : Promise.resolve(new Uint8Array(0)); }
+      capturePNG(o) { return this._v ? this._v.capturePNG(o) : Promise.reject(new Error('[Gelatin4] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
       disconnectedCallback() {
         this._tk++;
         this._flushQueuedSceneResolvers(-1, null);
