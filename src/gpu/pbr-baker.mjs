@@ -182,7 +182,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
   const tD1 = now();
   let destroyed = false;
   if (bakedBase.size === PBR_BASE_LAYER_COUNT) {
-    device.queue.onSubmittedWorkDone().then(() => { if (!destroyed) { try { bakeBuf.destroy(); normBuf.destroy(); } catch {} } });
+    device.queue.onSubmittedWorkDone().then(() => { if (!destroyed) { try { bakeBuf.destroy(); normBuf.destroy(); } catch { /* went with the device */ } } });
   }
 
   let ensureChain = Promise.resolve();
@@ -207,7 +207,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
       });
       return ensureChain;
     },
-    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
+    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch { /* went with the device */ } },
   };
   return baker;
 }
@@ -366,7 +366,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     }
   }
   const t0 = []; runSpecs(enc, extSpecs, t0); device.queue.submit([enc.finish()]);
-  if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch {} });
+  if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch { /* went with the device */ } });
 
   let dead = false;
   return {
@@ -376,9 +376,9 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     updateSpec(spec) {
       if (dead || !spec || spec.baseLayer >= totalLayers) return false;
       const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], tp); device.queue.submit([e.finish()]);
-      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
+      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch { /* went with the device */ } });
       return true;
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch {} },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
   };
 }

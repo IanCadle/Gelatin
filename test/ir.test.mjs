@@ -111,7 +111,7 @@ test('sdf primitives can be turned, and an unknown combine is refused', () => {
   const widths = ['union', 'intersect', 'smoothIntersect'].map((combine) => sdfSize(parts(combine))[0]);
   assert.ok(widths[0] > 2.6 && widths[1] < 1.4 && widths[2] < 1.5, `widths: ${widths}`);
   assert.throws(() => sdfSize(parts('subtrct')), /subtrct/);
-  assert.throws(() => sdfSize([{ prim: 'spere' }]), /spere.*did you mean "sphere"/);
+  assert.throws(() => sdfSize([{ prim: 'spere' }]), /spere.*did you mean "sphere"/i);
   assert.ok(sdfSize([{ prim: 'capsule' }])[1] > 1, 'every shape of the geometry module works');
 });
 

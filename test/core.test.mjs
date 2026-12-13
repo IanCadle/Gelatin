@@ -500,3 +500,9 @@ test('aovName: a name in any case or a number, else null with the list', () => {
   assert.deepEqual([core.aovName('PICKID'), core.aovName(1), core.aovName('beauty')], ['pickId', 'albedo', 'beauty']);
   assert.match(warnings(() => assert.equal(core.aovName('normle'), null))[0], /Unknown AOV mode "normle" \(valid: beauty.*Did you mean "normal"/);
 });
+
+test('scene.add finds a material by its id, and names the likely one when there is none', () => {
+  const s = core.createScene(null, { materials: [{ id: 'grey' }, { id: 'red', color: 'red' }] }), mesh = { positions: new Float32Array(9), indices: new Uint32Array(3) };
+  assert.equal(s.add('a', mesh, 'red').materialIndex, 1);
+  assert.throws(() => s.add('b', mesh, 'rad'), /no material "rad"\. Did you mean "red"/);
+});

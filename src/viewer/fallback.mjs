@@ -71,7 +71,7 @@ export function warnScene(backend, scene) {
   warnEnvironment(backend, scene.environment);
   warnDropped(backend, { lights: scene.lights, skinning: scene.skins ?? scene.objects?.some((o) => o?.mesh?.joints) });
   for (const { mesh, morphWeights: weights, topology = mesh?.topology } of (scene.objects ?? []).filter(Boolean)) {
-    if (mesh?.morphTargets ?? mesh?.targets) warnDropped(backend, { morphWeights: weights?.some?.((w) => w !== 0) });
+    if (mesh?.morphTargets) warnDropped(backend, { morphWeights: weights?.some?.((w) => w !== 0) });
     if (!isFilled(topology)) warnDropped(backend, { topology });
   }
   for (const m of new Set([...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o && wornMaterial(scene, o))])) warnMaterial(backend, m);

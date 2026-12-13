@@ -1,7 +1,5 @@
 {
  "private": {},
  "exports": {},
- "catch": {
-  "src/gpu/pbr-baker.mjs": 5
- }
+ "catch": {}
 }

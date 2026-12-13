@@ -310,7 +310,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const buffer = (data, Type = Float32Array) => (data ? this._buffer(own, gl.ARRAY_BUFFER, data instanceof Type ? data : Type.from(data)) : null);
     const vertices = packVertices(mesh), weights = mesh.weights ?? mesh.joints?.map((_, i) => Number(i % 4 === 0));
     m = {
-      own, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? mesh.targets ?? [],
+      own, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? [],
       vbo: buffer(vertices), ibo: this._buffer(own, gl.ELEMENT_ARRAY_BUFFER, indices),
       joints: buffer(mesh.joints, Uint16Array), weights: buffer(mesh.joints && weights),
       colors: buffer(mesh.colors), colorSize: mesh.colors ? Math.round(mesh.colors.length / (mesh.positions.length / 3)) : 0, uvs1: buffer(mesh.uvs1),
@@ -437,7 +437,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     targets.forEach((target, t) => {
       const w = weights[t] ?? 0;
       if (w === 0) return;
-      for (const [deltas, at] of [[target.positions ?? target.positionDeltas ?? target, 0], [target.normals ?? target.normalDeltas, 3]]) {
+      for (const [deltas, at] of [[target.positions, 0], [target.normals, 3]]) {
         if (deltas) for (let i = 0; i < deltas.length; i++) out[Math.floor(i / 3) * VERTEX_STRIDE_FLOATS + at + (i % 3)] += deltas[i] * w;
       }
     });

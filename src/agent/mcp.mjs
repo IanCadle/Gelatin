@@ -219,6 +219,10 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
     );
   }
 
+  if (!(await fs.stat(ancestorReal)).isDirectory()) {
+    throw new SandboxError('INVALID_PATH', `outPath "${userPath}" goes through "${path.basename(ancestorReal)}", which is a file, not a folder`);
+  }
+
   // Only overwrite plain PNG files. A second hard link could belong to a file outside the root.
   let lst = null;
   try {

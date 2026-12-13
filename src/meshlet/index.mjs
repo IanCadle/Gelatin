@@ -4,8 +4,8 @@
 import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL } from '../gpu/pbr-include.mjs';
 import { extractReversedZFrustumPlanes } from '../gpu/frustum.mjs';
 import { packMaterialGpu } from '../gpu/material-pack.mjs';
-import { MaterialTextures, TEXTURE_SLOTS } from '../gpu/material-textures.mjs';
-import { ANYTHING, clamp, mat4, normalizeMaterial, normalizeTransform, numberFrom, oneOf, parseColorLinear, readOptions, resolveUniquePickId, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { MaterialTextures } from '../gpu/material-textures.mjs';
+import { ANYTHING, clamp, mat4, normalizeMaterial, normalizeTransform, numberFrom, oneOf, parseColorLinear, readOptions, resolveUniquePickId, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 
 export const MESHLET_DESC_BYTES = 80;           // 5 x vec4
 export const MESHLET_INSTANCE_BYTES = 96;       // 6 x vec4

@@ -385,6 +385,7 @@ export interface ViewerHandle extends SceneEdits {
   /**
    * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
    * it again. On WebGL 2 and software it is drawn in software, so keep it small there. Null when nothing was drawn.
+   * After the graphics card was lost the picture is gone: draw it and set it again.
    */
   renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;
   runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;

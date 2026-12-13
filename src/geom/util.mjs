@@ -1,4 +1,4 @@
-import { closestName } from '../core/index.mjs';
+import { didYouMean } from '../core/index.mjs';
 
 /**
  * Throw when `opts` is not an options object, has a key the function does not know, a number that
@@ -16,8 +16,7 @@ export function validateOpts(fnName, opts, allowed, choices = {}, limits = []) {
       throw new RangeError(`${fnName}: ${k} must be ${choices[k].map((c) => `'${c}'`).join(' or ')}, got ${JSON.stringify(opts[k])}`);
     }
     if (allowed.has(k)) continue;
-    const near = closestName(k, allowed);
-    throw new TypeError(`${fnName}: unknown option "${k}"${near ? ` (did you mean "${near}"?)` : ''}. Valid options: ${[...allowed].join(', ')}`);
+    throw new TypeError(`${fnName}: unknown option "${k}".${didYouMean(k, allowed)} Valid options: ${[...allowed].join(', ')}`);
   }
 }
 

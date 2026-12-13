@@ -214,3 +214,13 @@ test('inverse kinematics refuses a target that is no place and joints that are n
   assert.throws(() => applyTwoBoneIK(leg(), 'hip', 'foot', 'knee', [0.2, 0.4, 0]), /must hang below/);
   assert.equal(applyTwoBoneIK(leg(), 'hip', 'knee', 'foot', [0.2, 0.4, 0]).reached, true);
 });
+
+test('exportGLB writes the pixels behind `image`, and names the material whose picture it cannot read', () => {
+  const rgba = new Uint8Array(16).fill(200), used = (baseColorTexture) => ({ objects: [{ id: 'a', mesh: box, material: 'm' }], materials: [{ id: 'm', baseColorTexture }] });
+  assert.equal(parseGLB(quietly(() => exportGLB(used({ image: { rgba, width: 2, height: 2 } })))).textures.length, 1);
+  for (const [i, picture] of [new Blob([rgba]), { url: 'https://example.com/a.png' }].entries()) {
+    const scene = used(picture);
+    scene.materials[0].id = scene.objects[0].material = `paint${i}`;
+    assert.match(warningsOf(() => exportGLB(scene)).join(), new RegExp(`picture of material "paint${i}" is left out`));
+  }
+});

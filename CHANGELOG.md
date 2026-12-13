@@ -105,6 +105,7 @@ An old setting name warns in the console and says what to write (in physics and 
 | `geom.buildMeshData` | `geom.raw` |
 | `FixedTimestepLoop` | `createFixedLoop` |
 | `packSceneV2`, `normalizeMaterial`, `normalizeEnvironment`, `stablePickId`, `warnOnce`, `AOV_MODES`, `WebGl2FallbackRenderer`, the shader texts, the byte sizes and other parts of the inside | gone, or no longer public |
+| `object.matrix` | `object.transform`, with `pos`, `quat` and `scale`; `mat4.fromTRS` from `/core` makes a matrix of it |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
 | `renderSoftware`, `analyzeCoverage` from `/viewer` | the same names from `@gelatin/engine` |
 | `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |

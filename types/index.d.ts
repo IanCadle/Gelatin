@@ -132,7 +132,6 @@ export {
   loadSpatialWasm,
   loadAllWasm,
   erodeHeightfieldWasm,
-  buildSdfMeshWasm,
   poissonScatterWasm,
   setWasmBaseUrl,
   isWasmLoaded,

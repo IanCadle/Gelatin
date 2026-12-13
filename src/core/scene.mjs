@@ -247,6 +247,11 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
   }
 
   function materialAt(material, where) {
+    if (typeof material === 'string') {
+      const found = materials.findIndex((m) => m.id === material);
+      if (found < 0) throw new Error(`[Gelatin4] ${where}: there is no material "${material}".${didYouMean(material, materials.map((m) => m.id))} Add it first, or give its settings.`);
+      return found;
+    }
     const index = typeof material === 'number' ? material : addMaterial(material);
     if (!materials[index]) throw new Error(`[Gelatin4] ${where}: there is no material ${index}; the scene has ${materials.length}.`);
     return index;

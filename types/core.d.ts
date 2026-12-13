@@ -535,8 +535,9 @@ export interface GelatinScene {
   lights: LightDesc[];
   /** Returns the material's index. The same id with the same settings returns the first index; with other settings it warns and gets a free id. */
   addMaterial(desc: MaterialInput): number;
-  add(id: string, mesh: MeshData, material: MaterialInput | number, opts?: SceneAddOptions): SceneObjectEntry;
-  addScatter(id: string, mesh: MeshData, material: MaterialInput | number, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
+  /** `material` is its settings, or the index or id of one that was added. */
+  add(id: string, mesh: MeshData, material: MaterialInput | number | string, opts?: SceneAddOptions): SceneObjectEntry;
+  addScatter(id: string, mesh: MeshData, material: MaterialInput | number | string, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
   addLight(light: LightDesc): number;
 }
 

@@ -355,10 +355,10 @@ test('sdfFromOps rejects what it does not understand', () => {
   const ball = { prim: 'sphere' };
   const reject = (ops, pattern) => assert.throws(() => geom.sdfFromOps(ops), pattern);
   reject([], /non-empty/);
-  reject([{ prim: 'spher' }], /did you mean "sphere"/);
+  reject([{ prim: 'spher' }], /did you mean "sphere"/i);
   reject([{ pos: [0, 0, 0] }], /unknown prim/);
   reject([{ prim: 'sphere', radius: 1 }], /unknown option "radius"/);
-  reject([ball, { prim: 'box', combine: 'substract' }], /did you mean "subtract"/);
+  reject([ball, { prim: 'box', combine: 'substract' }], /did you mean "subtract"/i);
   reject([{ prim: 'box', combine: 'subtract' }], /first shape must be a union/);
   reject([{ prim: 'box', params: [1] }], /halfWidth, halfHeight, halfDepth/);
   reject([{ prim: 'sphere', params: [1, 2] }], /\[radius\]/);

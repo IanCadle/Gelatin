@@ -1,7 +1,7 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
 import {
-  encodePNG, entryTransform, eulerToQuat, findMaterial, mat4, normalizeLight, normalizeMaterial, quatNormalize, unpackCompactScatter, vec3, warnUnknownKeys,
+  encodePNG, entryTransform, eulerToQuat, findMaterial, mat4, normalizeLight, normalizeMaterial, quatNormalize, unpackCompactScatter, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
@@ -355,7 +355,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       }
       console.warn('[Gelatin4/gltf] exportGLB: unable to rasterize inline drawable texture (no 2D canvas available in this runtime).');
     }
-    return null;
+    return srcObj.image && !drawable ? resolveInlineTextureBytes(srcObj.image) : null;
   }
 
   function embedInlineTexture(ref) {
@@ -470,9 +470,12 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // A glTF texture slot for `ref`, or null when its image cannot be written.
   function textureSlot(ref, m, extra = {}) {
-    if (!ref || typeof ref !== 'object') return null;
+    if (!ref) return null;
     const index = textureIndexRemap.get(ref.index) ?? embedInlineTexture(ref);
-    if (index == null) return null;
+    if (index == null) {
+      warnOnce(`exportGLB: a picture of material "${m.name ?? m.id}" is left out. It can write the bytes of a file, pixels { rgba, width, height }, an image or a canvas; load a URL or a Blob first.`);
+      return null;
+    }
     if (m.wrapS + m.wrapT > 0 && glTextures[index].sampler === undefined) {
       glTextures[index].sampler = glSamplers.push({ wrapS: WRAP_CODES[m.wrapS], wrapT: WRAP_CODES[m.wrapT] }) - 1;
     }

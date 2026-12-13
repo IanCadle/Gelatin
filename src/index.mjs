@@ -6,5 +6,7 @@ export * from './constraints/public.mjs';
 export * from './ir/public.mjs';
 export * from './viewer/index.mjs';
 export { renderSoftware, analyzeCoverage } from './viewer/software.mjs';
-export * from './wasm/public.mjs';
+export {
+  loadAllWasm, loadTerrainWasm, loadSolidWasm, loadSpatialWasm, isWasmLoaded, setWasmBaseUrl, erodeHeightfieldWasm, poissonScatterWasm,
+} from './wasm/public.mjs';
 export { sampleOceanHeight, sampleOceanState } from './gpu/ocean.mjs';
