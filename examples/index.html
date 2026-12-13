@@ -1,0 +1,720 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gelatin 4 — Zero-Asset WebGPU Cinema Showcases</title>
+  <style>
+    :root {
+      --glass-bg: rgba(10, 13, 20, 0.56);
+      --glass-bg-hover: rgba(24, 31, 46, 0.72);
+      --glass-border: rgba(255, 255, 255, 0.11);
+      --glass-border-strong: rgba(255, 255, 255, 0.22);
+      --text-primary: rgba(245, 248, 255, 0.95);
+      --text-muted: rgba(186, 198, 222, 0.72);
+      --accent: #38bdf8;
+      --accent-warm: #f59e0b;
+      --accent-emerald: #34d399;
+      --radius-pill: 999px;
+      --radius-card: 14px;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #06080d;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    #viewport {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    .hud {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      transition: opacity 220ms ease;
+      z-index: 10;
+    }
+    .hud.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .pill {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--glass-bg);
+      backdrop-filter: blur(18px) saturate(160%);
+      -webkit-backdrop-filter: blur(18px) saturate(160%);
+      border: 1px solid var(--glass-border);
+      border-radius: var(--radius-pill);
+      padding: 5px;
+      box-shadow: 0 10px 36px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+
+    /* Top-Left: Brand + Scene Switcher */
+    .top-left {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 13px 6px 11px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: var(--text-primary);
+      text-transform: uppercase;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #38bdf8, #f59e0b);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+    }
+
+    .tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 13px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      transition: all 150ms ease;
+      white-space: nowrap;
+    }
+    .tab-btn:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.07);
+    }
+    .tab-btn.active {
+      color: #ffffff;
+      background: rgba(255, 255, 255, 0.14);
+      border-color: var(--glass-border-strong);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+
+    /* Top-Right: Telemetry + AOV Selector */
+    .top-right {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .telemetry {
+      padding: 6px 13px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      gap: 10px;
+    }
+
+    .backend-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--accent-emerald);
+      border: 1px solid rgba(52, 211, 153, 0.32);
+    }
+    .backend-badge.webgl2 {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--accent-warm);
+      border-color: rgba(245, 158, 11, 0.34);
+    }
+    .backend-badge.software {
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+      border-color: rgba(148, 163, 184, 0.32);
+    }
+
+    .metric-val {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .aov-select {
+      pointer-events: auto;
+      appearance: none;
+      background: var(--glass-bg);
+      backdrop-filter: blur(18px) saturate(160%);
+      -webkit-backdrop-filter: blur(18px) saturate(160%);
+      border: 1px solid var(--glass-border);
+      border-radius: var(--radius-pill);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 8px 30px 8px 13px;
+      cursor: pointer;
+      outline: none;
+      box-shadow: 0 10px 36px rgba(0, 0, 0, 0.44);
+      background-image: linear-gradient(45deg, transparent 50%, rgba(255,255,255,0.65) 50%),
+                        linear-gradient(135deg, rgba(255,255,255,0.65) 50%, transparent 50%);
+      background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+    }
+    .aov-select option {
+      background: #0d111a;
+      color: #f5f8ff;
+    }
+
+    /* Bottom-Center: Contextual Showcase Action Dock + Toast */
+    .bottom-center {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      max-width: calc(100vw - 32px);
+    }
+
+    .status-toast {
+      pointer-events: auto;
+      display: none;
+      align-items: center;
+      gap: 9px;
+      background: rgba(10, 14, 22, 0.78);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: var(--radius-card);
+      padding: 8px 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: rgba(235, 244, 255, 0.92);
+      box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+      max-width: 780px;
+      text-align: center;
+    }
+    .status-toast.visible {
+      display: inline-flex;
+    }
+    .status-toast .tag-conflict {
+      color: #fbbf24;
+      font-weight: 700;
+    }
+    .status-toast .tag-ok {
+      color: #34d399;
+      font-weight: 700;
+    }
+
+    .action-dock {
+      flex-wrap: wrap;
+      justify-content: center;
+      padding: 6px;
+      gap: 6px;
+    }
+
+    .act-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      transition: all 150ms ease;
+      white-space: nowrap;
+    }
+    .act-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: var(--glass-border-strong);
+      transform: translateY(-0.5px);
+    }
+    .act-btn:disabled {
+      opacity: 0.36;
+      cursor: not-allowed;
+    }
+    .act-btn.primary {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(56, 189, 248, 0.24));
+      border-color: rgba(251, 191, 36, 0.45);
+      color: #fffbeb;
+      font-weight: 600;
+    }
+    .act-btn.primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.42), rgba(56, 189, 248, 0.36));
+      border-color: rgba(251, 191, 36, 0.72);
+    }
+    .act-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #e0f2fe;
+    }
+
+    .divider {
+      width: 1px;
+      height: 18px;
+      background: rgba(255, 255, 255, 0.12);
+      margin: 0 2px;
+    }
+
+    /* Bottom-Left: Subtle Pick Badge */
+    .bottom-left {
+      position: fixed;
+      bottom: 20px;
+      left: 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pick-badge {
+      padding: 6px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      opacity: 0;
+      transform: translateY(4px);
+      transition: all 180ms ease;
+    }
+    .pick-badge.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .pick-badge strong {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Bottom-Right: Faint Hotkey Hint */
+    .hotkey-hint {
+      position: fixed;
+      bottom: 22px;
+      right: 18px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: rgba(186, 198, 222, 0.42);
+      letter-spacing: 0.04em;
+      pointer-events: none;
+    }
+
+    .loading-pill {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      padding: 10px 18px;
+      font-size: 12px;
+      color: var(--text-primary);
+      letter-spacing: 0.04em;
+      z-index: 20;
+    }
+    .loading-pill.done { display: none; }
+
+    @media (max-width: 900px) {
+      .top-left, .top-right { flex-wrap: wrap; max-width: calc(100vw - 32px); }
+      .top-right { top: 64px; left: 16px; right: auto; }
+      .hotkey-hint { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="viewport"></div>
+  <div id="loading" class="pill loading-pill">Synthesizing zero-asset procedural world…</div>
+
+  <div id="hud" class="hud">
+    <!-- Top-Left: Brand + 3 Flagship Showcases -->
+    <div class="top-left">
+      <div class="pill">
+        <span class="brand"><span class="brand-dot"></span>Gelatin 4</span>
+        <div class="divider"></div>
+        <button class="tab-btn active" data-scene="beacon-cove">Beacon Cove</button>
+        <button class="tab-btn" data-scene="chronograph-watch">Chronograph Watch</button>
+        <button class="tab-btn" data-scene="compute-nebula">100K GPU Compute</button>
+      </div>
+    </div>
+
+    <!-- Top-Right: Live Telemetry + AOV Diagnostic Mode -->
+    <div class="top-right">
+      <div class="pill telemetry" id="telemetry-pill">
+        <span id="backend-badge" class="backend-badge">INIT</span>
+        <span><span id="m-fps" class="metric-val">--</span> fps</span>
+        <span><span id="m-cpu" class="metric-val">--</span> ms</span>
+        <span><span id="m-draws" class="metric-val">--</span> draws</span>
+        <span><span id="m-tris" class="metric-val">--</span> tris</span>
+        <span id="m-cull-wrap" style="display:none"><span id="m-cull" class="metric-val">0</span> culled</span>
+      </div>
+      <select id="aov-select" class="aov-select" aria-label="Diagnostic AOV Mode">
+        <option value="beauty">AOV: Beauty</option>
+        <option value="albedo">AOV: Albedo</option>
+        <option value="normal">AOV: Normal</option>
+        <option value="roughness">AOV: Roughness</option>
+        <option value="curvature">AOV: Curvature</option>
+        <option value="cavity">AOV: Cavity AO</option>
+        <option value="depth">AOV: Depth</option>
+        <option value="pickId">AOV: PickID</option>
+      </select>
+    </div>
+
+    <!-- Bottom-Left: Subtle Click-to-Pick Semantic ID Badge -->
+    <div class="bottom-left">
+      <div id="pick-badge" class="pill pick-badge"></div>
+    </div>
+
+    <!-- Bottom-Center: Contextual Showcase Controls & IR Status Toast -->
+    <div class="bottom-center">
+      <div id="status-toast" class="status-toast"></div>
+      <div id="action-dock" class="pill action-dock"></div>
+    </div>
+
+    <div class="hotkey-hint">Drag: Orbit · Scroll: Zoom · 0–7: AOV · R: Reset · H: Hide HUD</div>
+  </div>
+
+  <script type="module">
+    // Resolve paths seamlessly whether opened at `/` (via scripts/serve.mjs) or `/examples/index.html`
+    const inExamples = /\/examples(?:\/|$)/.test(window.location.pathname);
+    const exBase = inExamples ? './' : './examples/';
+    const srcBase = inExamples ? '../src/' : './src/';
+
+    const [
+      { mountViewer },
+      { createBeaconCoveShowcase },
+      { createChronographWatchShowcase },
+      { createComputeNebulaShowcase },
+    ] = await Promise.all([
+      import(`${srcBase}index.mjs`),
+      import(`${exBase}beacon-cove.mjs`),
+      import(`${exBase}chronograph-watch.mjs`),
+      import(`${exBase}compute-nebula.mjs`),
+    ]);
+
+    const loadingEl = document.getElementById('loading');
+    const hudEl = document.getElementById('hud');
+    const dockEl = document.getElementById('action-dock');
+    const toastEl = document.getElementById('status-toast');
+    const pickBadgeEl = document.getElementById('pick-badge');
+    const aovSelect = document.getElementById('aov-select');
+    const backendBadge = document.getElementById('backend-badge');
+    const fpsEl = document.getElementById('m-fps');
+    const cpuEl = document.getElementById('m-cpu');
+    const drawsEl = document.getElementById('m-draws');
+    const trisEl = document.getElementById('m-tris');
+    const cullWrap = document.getElementById('m-cull-wrap');
+    const cullEl = document.getElementById('m-cull');
+    const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
+
+    const cache = new Map();
+    let activeId = null;
+    let activeShowcase = null;
+    let watchEscapementView = false;
+    let pickFadeTimer = null;
+
+    function fmtCompact(n) {
+      if (!Number.isFinite(n)) return '0';
+      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+      if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+      return String(Math.round(n));
+    }
+
+    function showToast(html, sticky = true) {
+      toastEl.innerHTML = html;
+      toastEl.classList.add('visible');
+      if (!sticky) {
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => toastEl.classList.remove('visible'), 5200);
+      }
+    }
+
+    function clearToast() {
+      toastEl.classList.remove('visible');
+      toastEl.innerHTML = '';
+    }
+
+    function showPick(hit) {
+      if (!hit || (!hit.hit && !hit.pickId && !hit.id && !hit.objectId)) {
+        pickBadgeEl.classList.remove('visible');
+        return;
+      }
+      const label = hit.objectId ?? hit.id ?? hit.name ?? `pick_${hit.pickId}`;
+      const hex = hit.pickId ? `0x${(hit.pickId >>> 0).toString(16).padStart(6, '0')}` : '';
+      pickBadgeEl.innerHTML = `Picked <strong>${label}</strong>${hex ? ` · ${hex}` : ''}`;
+      pickBadgeEl.classList.add('visible');
+      clearTimeout(pickFadeTimer);
+      pickFadeTimer = setTimeout(() => pickBadgeEl.classList.remove('visible'), 6000);
+    }
+
+    // Mount unified Gelatin 4 viewer (WebGPU -> WebGL 2 -> Software automatic fallback)
+    const viewer = await mountViewer('#viewport', null, {
+      quality: 'cinema',
+      autoFrame: false,
+      continuous: true,
+      onPick: showPick,
+      onAovChange(mode) {
+        aovSelect.value = mode;
+      },
+      onTick(dt, t, handle) {
+        activeShowcase?.onTick?.(dt, t, handle);
+      },
+    });
+
+    // Update backend badge & expose diagnostic capabilities
+    const caps = viewer.capabilities();
+    window.__gelatinCaps = caps;
+    window.__gelatinViewer = viewer;
+    document.getElementById('viewport').dataset.caps = JSON.stringify({
+      backend: viewer.backend,
+      hasNavigatorGpu: typeof navigator !== 'undefined' && !!navigator.gpu,
+      fallbackHistory: caps.fallbackHistory ?? [],
+    });
+    const be = viewer.backend;
+    backendBadge.textContent = be === 'webgpu' ? 'WebGPU' : be === 'webgl2' ? 'WebGL2' : 'Software';
+    backendBadge.className = `backend-badge ${be}`;
+
+    // Keyboard H toggles entire floating HUD for borderless cinema view
+    window.addEventListener('keydown', (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'h' || e.key === 'H') {
+        hudEl.classList.toggle('hidden');
+      }
+    });
+
+    aovSelect.addEventListener('change', () => {
+      viewer.setAOVMode(aovSelect.value);
+    });
+
+    function renderDock() {
+      dockEl.innerHTML = '';
+      if (!activeShowcase) return;
+
+      if (activeId === 'beacon-cove') {
+        const st = activeShowcase.getState();
+
+        const btnPatch = document.createElement('button');
+        btnPatch.className = 'act-btn primary';
+        btnPatch.textContent = st.patched
+          ? 'Bridge Widened (4.2m · Pinned Lantern Intact)'
+          : 'Widen Bridge + High Tide + Sunset (Keep Pinned Lantern)';
+        btnPatch.disabled = st.patched;
+        btnPatch.onclick = async () => {
+          btnPatch.disabled = true;
+          const rep = await activeShowcase.applyBridgePatch(viewer);
+          showToast(
+            `<span class="tag-conflict">BLOCKED symmetric 4.2m</span> (${rep.conflictCode}: ${rep.pinId}, pen=${rep.penetrationDepth}m) → ` +
+            `<span class="tag-ok">RESOLVED ${rep.remediation}</span> (shift ${rep.lateralShift}m · tide +${rep.tideLevel}m · player reprojected · ${rep.irHash})`,
+            true
+          );
+          renderDock();
+        };
+
+        const btnUndo = document.createElement('button');
+        btnUndo.className = 'act-btn';
+        btnUndo.textContent = 'Undo Patch';
+        btnUndo.disabled = !st.patched;
+        btnUndo.onclick = async () => {
+          const rep = await activeShowcase.undoBridgePatch(viewer);
+          showToast(
+            `<span class="tag-ok">LOSSLESS UNDO</span> → width ${rep.width}m · tide ${rep.tideLevel}m · ` +
+            `exact hash match: <strong>${rep.exactHashMatch ? 'VERIFIED' : 'DIFF'}</strong> (${rep.irHash})`,
+            false
+          );
+          renderDock();
+        };
+
+        dockEl.append(btnPatch, btnUndo, Object.assign(document.createElement('div'), { className: 'divider' }));
+
+        const times = [
+          ['golden-hour', 'Golden Hour'],
+          ['day', 'Day'],
+          ['dusk', 'Dusk'],
+          ['night', 'Night'],
+        ];
+        for (const [key, label] of times) {
+          const b = document.createElement('button');
+          b.className = `act-btn${st.timeOfDay === key ? ' active' : ''}`;
+          b.textContent = label;
+          b.onclick = () => {
+            activeShowcase.setTimeOfDay(key, viewer);
+            renderDock();
+          };
+          dockEl.appendChild(b);
+        }
+      } else if (activeId === 'chronograph-watch') {
+        const st = activeShowcase.getState();
+
+        const btnWind = document.createElement('button');
+        btnWind.className = 'act-btn primary';
+        btnWind.textContent = 'Wind Crown (+15m)';
+        btnWind.onclick = () => {
+          activeShowcase.windCrown(15, viewer);
+        };
+
+        const btnSpeed = document.createElement('button');
+        btnSpeed.className = `act-btn${st.speedMultiplier === 10 ? ' active' : ''}`;
+        btnSpeed.textContent = st.speedMultiplier === 10
+          ? 'Speed: 10× (Fast)'
+          : st.speedMultiplier === 0
+            ? 'Paused (0×)'
+            : 'Fast Forward 10×';
+        btnSpeed.onclick = () => {
+          const next = st.speedMultiplier === 1 ? 10 : st.speedMultiplier === 10 ? 0 : 1;
+          activeShowcase.setSpeed(next);
+          renderDock();
+        };
+
+        const btnSapphire = document.createElement('button');
+        btnSapphire.className = `act-btn${st.sapphireVisible ? ' active' : ''}`;
+        btnSapphire.textContent = st.sapphireVisible ? 'Hide Sapphire Crystal' : 'Show Sapphire Crystal';
+        btnSapphire.onclick = () => {
+          activeShowcase.toggleSapphire(viewer);
+          renderDock();
+        };
+
+        const btnCam = document.createElement('button');
+        btnCam.className = `act-btn${watchEscapementView ? ' active' : ''}`;
+        btnCam.textContent = watchEscapementView ? 'Hero 3/4 Cam' : 'Close-Up Escapement Cam';
+        btnCam.onclick = () => {
+          watchEscapementView = !watchEscapementView;
+          viewer.setCamera(
+            watchEscapementView ? activeShowcase.escapementCamera : activeShowcase.camera,
+            { immediate: false }
+          );
+          renderDock();
+        };
+
+        dockEl.append(btnWind, btnSpeed, btnSapphire, btnCam);
+      } else if (activeId === 'compute-nebula') {
+        const st = activeShowcase.getState();
+
+        const btnMode = document.createElement('button');
+        btnMode.className = 'act-btn primary';
+        btnMode.textContent = `Vortex Mode: ${st.modeName}`;
+        btnMode.onclick = () => {
+          const next = activeShowcase.cycleVortexMode();
+          showToast(`WGSL Compute Field → <strong>${next.name}</strong> (${fmtCompact(st.particleCount)} GPU-resident particles)`, false);
+          renderDock();
+        };
+
+        const btnBurst = document.createElement('button');
+        btnBurst.className = 'act-btn';
+        btnBurst.textContent = 'Burst Reset';
+        btnBurst.onclick = () => {
+          activeShowcase.triggerBurstReset();
+          showToast(`Radial shockwave burst injected across <strong>${fmtCompact(st.particleCount)}</strong> particles`, false);
+        };
+
+        dockEl.append(btnMode, btnBurst);
+      }
+    }
+
+    async function loadShowcase(id) {
+      if (activeId === id && activeShowcase) return;
+      loadingEl.textContent = `Building ${id.replace('-', ' ')}…`;
+      loadingEl.classList.remove('done');
+      clearToast();
+      pickBadgeEl.classList.remove('visible');
+      watchEscapementView = false;
+
+      tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.scene === id));
+
+      // Clear any custom compute/render passes from previous showcase
+      viewer.clearCustomPasses?.();
+
+      let showcase = cache.get(id);
+      if (!showcase) {
+        if (id === 'beacon-cove') showcase = await createBeaconCoveShowcase();
+        else if (id === 'chronograph-watch') showcase = await createChronographWatchShowcase();
+        else showcase = await createComputeNebulaShowcase();
+        cache.set(id, showcase);
+      }
+
+      activeId = id;
+      activeShowcase = showcase;
+
+      if (id === 'compute-nebula') {
+        const res = await showcase.attachToViewer(viewer);
+        showToast(
+          res.mode === 'webgpu-compute-100k'
+            ? `<span class="tag-ok">CUSTOM WGSL COMPUTE ACTIVE</span> · 100,000 particles · 3.05 MB GPU storage · 0 CPU particle loop · HDR Bloom + AgX`
+            : `WebGL2 fallback active · ${fmtCompact(res.particles)} instanced sparks (open in WebGPU browser for 100K WGSL compute!)`,
+          false
+        );
+      } else {
+        await viewer.setScene(showcase.scene, { autoFrame: false });
+      }
+
+      viewer.setCamera(showcase.camera, { immediate: true, saveHome: true });
+      renderDock();
+      loadingEl.classList.add('done');
+    }
+
+    tabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => loadShowcase(btn.dataset.scene));
+    });
+
+    // Live telemetry polling (4 Hz — crisp, zero frame overhead)
+    setInterval(() => {
+      const tel = viewer.getTelemetry();
+      fpsEl.textContent = tel.fps ? String(Math.round(tel.fps)) : '--';
+      const cpuMs = tel.cpuSubmitMs ?? tel.frameTimeMs ?? 0;
+      cpuEl.textContent = Number.isFinite(cpuMs) ? cpuMs.toFixed(2) : '--';
+      drawsEl.textContent = String(tel.drawCalls ?? 0);
+      trisEl.textContent = fmtCompact(tel.triangles ?? 0);
+
+      const culled = tel.culledInstances ?? 0;
+      const totalInst = tel.totalInstances ?? 0;
+      if (totalInst > 1000) {
+        cullWrap.style.display = 'inline';
+        cullEl.textContent = `${fmtCompact(culled)}/${fmtCompact(totalInst)}`;
+      } else {
+        cullWrap.style.display = 'none';
+      }
+    }, 250);
+
+    // Pick initial scene from URL (?scene=watch | ?scene=nebula | ?scene=beacon-cove)
+    const params = new URLSearchParams(window.location.search);
+    const reqScene = (params.get('scene') || '').toLowerCase();
+    const initialId = reqScene.includes('watch') || reqScene.includes('chrono')
+      ? 'chronograph-watch'
+      : reqScene.includes('nebula') || reqScene.includes('compute')
+        ? 'compute-nebula'
+        : 'beacon-cove';
+
+    await loadShowcase(initialId);
+  </script>
+</body>
+</html>

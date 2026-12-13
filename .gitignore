@@ -1,0 +1,6 @@
+node_modules/
+.gelatin-target/
+target/
+dist/
+*.log
+.DS_Store

@@ -1,0 +1,37 @@
+{
+  "name": "@gelatin/engine",
+  "version": "4.0.0",
+  "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "gelatin": "./gelatin.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./core": "./src/core/index.mjs",
+    "./field": "./src/field/index.mjs",
+    "./geom": "./src/geom/index.mjs",
+    "./constraints": "./src/constraints/index.mjs",
+    "./ir": "./src/ir/index.mjs",
+    "./gpu": "./src/gpu/index.mjs",
+    "./viewer": "./src/viewer/index.mjs",
+    "./wasm": "./src/wasm/index.mjs",
+    "./agent": "./src/agent/index.mjs"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "node scripts/build-bundle.mjs",
+    "test": "node --test \"test/*.test.mjs\"",
+    "bench": "node bench/vs-three.mjs",
+    "serve": "node scripts/serve.mjs",
+    "check": "npm run build:wasm && npm test && npm run build"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12",
+    "three": "^0.180.0"
+  }
+}

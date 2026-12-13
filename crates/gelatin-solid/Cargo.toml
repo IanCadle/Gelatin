@@ -1,0 +1,12 @@
+[package]
+name = "gelatin-solid"
+version = "4.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gelatin-abi = { path = "../gelatin-abi" }
