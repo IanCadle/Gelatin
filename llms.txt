@@ -36,7 +36,8 @@ The names listed for core, field, geom, constraints, ir, viewer and wasm also co
 - `@gelatin/engine/sim`: `createSpatialWorld`, `createCharacterController`, `createInputManager` (keys and pointer as named actions), `createFixedLoop` (steps of equal length) need nothing; `createPhysicsWorld` needs Rapier.
 - `@gelatin/engine/fx`: `createParticleSystem` (WebGPU only), `createSpatialAudio`.
 - `@gelatin/engine/meshlet`: `buildMeshletHierarchy`, `attachMeshletRuntime` (WebGPU only), for meshes of 500,000 triangles and more.
-- `@gelatin/engine/wasm`: `loadAllWasm`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`. Optional; each has a JavaScript copy.
+- `@gelatin/engine/wasm`: `loadAllWasm`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`, `buildSdfMeshWasm`. Optional; each has a JavaScript copy.
+- Which mesher for distance fields: `geom.sdfMesh` (any function and box, best normals), or `buildSdfMeshWasm` when a list of `sdfFromOps` shapes is meshed again and again, as in an editor (several times faster).
 - `@gelatin/engine/agent`: `lintScene`, `formatCompactResult`, `startMcpServer`.
 
 ## 4. The viewer

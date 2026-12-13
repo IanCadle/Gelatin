@@ -3,6 +3,7 @@
 // unit normals, clean UVs, and curvature/cavityAO/wind/thickness attributes).
 
 import { buildMeshData } from './derivatives.mjs';
+import { checkAmount } from './util.mjs';
 
 function assertPosNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
@@ -33,6 +34,7 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
   assertNonNegNum(bevelSegs, 'bevelSegs', 'bevelBox');
   const b = Math.min(Math.max(0, bevel), Math.min(w, h, d) * 0.48);
   const segs = Math.max(0, Math.round(bevelSegs));
+  checkAmount('bevelBox', { bevelSegs }, 6 * (2 * segs + 2) ** 2);
 
   const positions = [];
   const normals = [];
@@ -176,6 +178,7 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
   assertPosNum(heightSegs, 'heightSegs', 'sphere');
   const ws = Math.max(3, Math.round(widthSegs));
   const hs = Math.max(2, Math.round(heightSegs));
+  checkAmount('sphere', { widthSegs, heightSegs }, (ws + 1) * (hs + 1));
   const positions = [];
   const normals = [];
   const uvs = [];
@@ -236,6 +239,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   assertPosNum(segs, 'segs', 'cylinder');
   assertNonNegNum(bevel, 'bevel', 'cylinder');
   const s = Math.max(3, Math.round(segs));
+  checkAmount('cylinder', { segs }, s * 4);
   const halfH = h * 0.5;
   const maxBevel = Math.min(halfH * 0.45, Math.max(rTop, rBot) * 0.45);
   const b = Math.min(Math.max(0, bevel), maxBevel);
@@ -371,6 +375,7 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
   assertPosNum(minorSegs, 'minorSegs', 'torus');
   const ms = Math.max(3, Math.round(majorSegs));
   const ns = Math.max(3, Math.round(minorSegs));
+  checkAmount('torus', { majorSegs, minorSegs }, (ms + 1) * (ns + 1));
   const positions = [];
   const normals = [];
   const uvs = [];
@@ -425,6 +430,7 @@ export function plane(w = 1, d = 1, segX = 1, segZ = 1) {
   assertPosNum(segZ, 'segZ', 'plane');
   const sx = Math.max(1, Math.round(segX));
   const sz = Math.max(1, Math.round(segZ));
+  checkAmount('plane', { segX, segZ }, (sx + 1) * (sz + 1));
   const positions = [];
   const normals = [];
   const uvs = [];

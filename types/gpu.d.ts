@@ -288,6 +288,20 @@ export interface LightDesc {
   castShadow?: boolean;
 }
 
+/** A light with every setting filled in. `range` is null when none is given. */
+export interface NormalizedLight {
+  type: 'point' | 'spot' | 'directional';
+  color: [number, number, number];
+  intensity: number;
+  pos: number[];
+  dir: number[];
+  range: number | null;
+  radius: number;
+  innerCone: number;
+  outerCone: number;
+  castShadow: boolean;
+}
+
 export interface PointLightDesc extends LightDesc {
   type?: 'point';
 }

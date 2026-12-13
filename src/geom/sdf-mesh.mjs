@@ -4,7 +4,7 @@
 
 import { clamp, computeBounds, warnOnce } from '../core/index.mjs';
 import { computeNormals, computeTriplanarUVs } from './derivatives.mjs';
-import { validateOpts } from './util.mjs';
+import { checkAmount, validateOpts } from './util.mjs';
 
 // 12 edges of a unit cube indexed by corners 0..7 (bit0=x, bit1=y, bit2=z)
 const CUBE_EDGES = [
@@ -185,6 +185,7 @@ export function sdfMesh(sdfFn, opts = {}) {
   const userNx = Math.max(4, Math.round(rawRx));
   const userNy = Math.max(4, Math.round(rawRy));
   const userNz = Math.max(4, Math.round(rawRz));
+  checkAmount('sdfMesh', { resolution: JSON.stringify(resolution) }, userNx * userNy * userNz, 512 ** 3, 'cells');
 
   const dx = (maxX - minX) / userNx;
   const dy = (maxY - minY) / userNy;

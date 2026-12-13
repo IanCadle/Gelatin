@@ -117,11 +117,11 @@ test('whenTexturesReady() waits for a picture that began to load for the scene b
   } finally { globalThis.createImageBitmap = real; globalThis.fetch = realFetch; }
 });
 
-test('a picture from a file keeps the colour of its see-through texels', async () => {
+test('a picture from a file is not fetched again, and keeps the colour of its see-through texels', async () => {
   const real = globalThis.createImageBitmap, asked = [];
   globalThis.createImageBitmap = async (_, how) => { asked.push(how); return { width: 16, height: 16, close() {} }; };
   try {
-    const r = await open(one({ id: 'm', baseColorTexture: { bytes: new Uint8Array(40) } }));
+    const r = await open(one({ id: 'm', baseColorTexture: { bytes: new Uint8Array(40), url: 'gone.png' } }));
     assert.deepEqual(asked, [{ premultiplyAlpha: 'none', colorSpaceConversion: 'none' }]);
     r.dispose();
   } finally { globalThis.createImageBitmap = real; }

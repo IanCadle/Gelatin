@@ -4,7 +4,7 @@
  * Conventions: right-handed Y-up metres, column-major `mat4`, CCW outward triangle winding.
  */
 
-import type { HdriSource, LightDesc } from './gpu.js';
+import type { HdriSource, LightDesc, NormalizedLight } from './gpu.js';
 
 export declare const SCENE_V2_MAGIC: 0x4e544c47;
 export declare const SCENE_V2_VERSION: 2;
@@ -487,6 +487,10 @@ export declare function materialLayer(desc: MaterialInput | null | undefined, re
  * With `report` nothing is printed; it gets each problem instead.
  */
 export declare function normalizeMaterial(desc?: MaterialInput | null, report?: ((problem: SettingProblem) => void) | null): ResolvedMaterial;
+
+export declare const LIGHT_TYPES: readonly ['point', 'spot', 'directional'];
+/** Fill in every setting a light leaves out. Null when it is switched off or its type is unknown, which gives a warning. */
+export declare function normalizeLight(light: LightDesc | null | undefined, name?: string | number): NormalizedLight | null;
 
 /** Most lights a scene can have. */
 export declare const MAX_CLUSTER_LIGHTS: 256;

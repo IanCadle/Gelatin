@@ -1,6 +1,6 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
-import { encodePNG, eulerToQuat, findMaterial, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter, vec3, warnUnknownKeys } from '../core/index.mjs';
+import { encodePNG, eulerToQuat, findMaterial, mat4, normalizeLight, normalizeMaterial, quatNormalize, unpackCompactScatter, vec3, warnUnknownKeys } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
 import { isKTX2, toUint8View } from './ktx2.mjs';
@@ -1137,33 +1137,22 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
   const glLights = [];
   inputLights.forEach((light, li) => {
-    if (!light || light.enabled === false) return;
-    // The names and defaults are those of the renderer, in src/gpu/light-pack.mjs.
-    const name = light.id ?? light.name ?? `light_${li}`;
-    const given = light.dir ?? light.direction;
-    const type = light.type ? String(light.type).toLowerCase() : given ? 'spot' : 'point';
-    if (!['directional', 'point', 'spot'].includes(type)) {
-      console.warn(`[Gelatin4/gltf] exportGLB: light "${name}" has the unsupported type "${light.type}" and is left out.`);
-      return;
-    }
+    const name = light?.id ?? light?.name ?? `light_${li}`, l = normalizeLight(light, name);
+    if (!l) return;
+    const { type, pos } = l;
     const lightDef = {
       name,
       type,
-      color: parseColorLinear(light.color, [1, 0.85, 0.55], `light "${name}"`),
-      intensity: light.intensity ?? light.power ?? 10,
-      ...(light.range > 0 && Number.isFinite(light.range) && type !== 'directional' ? { range: light.range } : {}),
+      color: l.color,
+      intensity: l.intensity,
+      ...(l.range && type !== 'directional' ? { range: l.range } : {}),
     };
-    if (type === 'spot') {
-      const outer = light.outerCone ?? light.outerAngle ?? light.spot?.outerConeAngle ?? light.angle ?? 0.45;
-      const inner = light.innerCone ?? light.innerAngle ?? light.spot?.innerConeAngle ?? outer * 0.65;
-      lightDef.spot = { innerConeAngle: inner, outerConeAngle: outer };
-    }
+    if (type === 'spot') lightDef.spot = { innerConeAngle: l.innerCone, outerConeAngle: l.outerCone };
     extensionsUsed.add('KHR_lights_punctual');
     const extension = { light: glLights.push(lightDef) - 1 };
 
     // An imported light stays on its node for as long as it is still where that node puts it. glTF lights shine along -Z.
-    const pos = Array.from(light.pos ?? light.position ?? [0, 5, 0]);
-    const dir = quatFromToUnit([0, 0, -1], vec3.normalize(given ?? [0, -1, 0]));
+    const dir = quatFromToUnit([0, 0, -1], l.dir);
     const placement = mat4.compose(pos, type === 'point' ? [0, 0, 0, 1] : dir, [1, 1, 1]);
     const shines = (m) => (type === 'point' ? [0, 0, 0] : vec3.normalize([m[8], m[9], m[10]]));
     const here = (m) => [0, 0, 0, 0, 0, 0, 0, 0, ...shines(m), 0, m[12], m[13], m[14], 1];

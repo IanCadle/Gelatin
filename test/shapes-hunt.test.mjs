@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { geom } from '../src/geom/index.mjs';
+import { OrbitCameraController } from '../src/viewer/camera.mjs';
 
 /** Volume inside a mesh, after checking that every edge is shared by two triangles that agree on the outside. */
 function solidVolume({ positions: P, indices: I }) {
@@ -71,4 +72,21 @@ test('normals of meshed distance fields face the same way as the triangles aroun
     const share = awayShare(geom.sdfMesh(geom.sdfFromOps(ops), { resolution: 40, bounds: [-1.2, -1.2, -1.2, 1.2, 1.2, 1.2] }));
     assert.ok(share < 0.001, `${(share * 100).toFixed(2)}% of the triangles have a corner that looks away`);
   }
+});
+
+test('a detail setting that would freeze the page is refused, and large ones that work are not', () => {
+  const square = [[0, 0], [1, 0], [1, 1], [0, 1]], path = [[0, 0, 0], [1, 0, 0], [1, 1, 0]];
+  for (const [make, setting] of [
+    [() => geom.bevelBox(1, 1, 1, 0.1, 1e6), 'bevelSegs'], [() => geom.sphere(1, 32000, 32000), 'widthSegs'], [() => geom.cylinder(1, 1, 1, 1e9), 'segs'],
+    [() => geom.torus(1, 0.1, 1e9), 'majorSegs'], [() => geom.plane(1, 1, 1e5, 1e5), 'segX'], [() => geom.lathe(square, 1e9), 'segs'],
+    [() => geom.extrude2D(square, 1, { bevelSize: 0.1, bevelSegs: 1e9 }), 'bevelSegs'], [() => geom.tubeSpline(path, 0.1, { radialSegs: 1e9 }), 'radialSegs'],
+    [() => geom.tubeSpline(path, 0.1, { subdivisions: 1e9 }), 'subdivisions'], [() => geom.text3D('Hi', { bevel: 0.01, bevelSegs: 1e9 }), 'bevelSegs'],
+    [() => geom.involuteGear({ teeth: 1e9 }), 'teeth'], [() => geom.sdfMesh(() => 1, { resolution: 5000 }), 'resolution'],
+  ]) assert.throws(make, (e) => e instanceof RangeError && e.message.includes(`${setting} `) && /and the limit is \d+/.test(e.message), setting);
+  assert.equal(geom.plane(1, 1, 1000, 1000).positions.length / 3, 1001 * 1001);
+});
+
+test('a model of two centimetres fills the picture like one of two metres', () => {
+  const framed = (size) => { const c = new OrbitCameraController(); c.frameBounds(geom.bevelBox(size, size, size, 0)); return c.distance / size; };
+  assert.ok(Math.abs(framed(0.02) / framed(2) - 1) < 1e-3, `${framed(0.02)} against ${framed(2)}`);
 });

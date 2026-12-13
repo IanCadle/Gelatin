@@ -42,6 +42,14 @@ An old setting name warns in the console and says what to write; a removed funct
 | `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
 | `addScatter(..., { maxDrawDist })` | `maxDistance` |
 | `addScatter(..., { alphaCutoff, alphaCutout })` | `alphaCutoff` on the material |
+| **Animation** | |
+| `path` of a clip's track: `pos`, `position`, `rot`, `quat`, `morphWeights` | `translation`, `rotation`, `weights`. The old names throw |
+| poses of joints and targets: `translation`, `rotation`, `quaternion` | `pos`, `rot`, `quat`, `scale`. The old names throw |
+| `loop: 'clamp'` | `loop: 'once'` |
+| mixer settings `objects` / `morphTargetCount` | `targets` / `morphWeights` |
+| morph targets: `mesh.targets`, `positionDeltas`, `normalDeltas` | `mesh.morphTargets`, a list of `{ positions, normals, tangents }` |
+| **Text** | |
+| `text3D` with `bevelSize` / `verticalAlign: 'middle'` | `bevel` / `verticalAlign: 'center'` |
 | **Placing** | |
 | `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
 | `angle` of `tangent` | `theta` |
@@ -55,6 +63,7 @@ An old setting name warns in the console and says what to write; a removed funct
 | :--- | :--- |
 | `createAnimationMixer(createSkeleton(asset.skins[0].joints))` + `addClip` + `updateSkinMatrices` | `const mixer = createAnimationMixer(asset)`, then `mixer.update(dt, viewer)` every frame |
 | `solveTwoBoneIK` | `applyTwoBoneIK` |
+| `skeleton.getJointIndex(name)` | `skeleton.resolveJoint(name)` |
 | `sampleTrack`, `quatNormalize`, `quatSlerp` from `/anim`; `parseColorLinear` from `/gpu`; `parseHexToLinearRgb` | `sampleTrack`, `quatNormalize`, `quatSlerp`, `parseColorLinear` from `/core` |
 | `buildInvoluteGearWasm` | `involuteGear` |
 | `packSdfOps`, `SDF_OP`, `SDF_PRIM` | a list of `{ prim, combine, pos, rot, params, smoothK }`, as in `sdfMesh(sdfFromOps(shapes), { bounds, resolution })` |
@@ -93,6 +102,11 @@ An old setting name warns in the console and says what to write; a removed funct
 | Scatter from `loadGLB` | hidden beyond 220 m | always shown |
 | NaN or unknown options in a physics body | ignored | throws |
 | Images on shapes | upside down, except on `plane` | upright: v = 0 is the top row. Remove `uvScale: [1, -1]`, and turn v around (`1 - v`) where you use `uv` of a shape in `defineMaterial()` |
+| Triplanar materials | pictures upside down or mirrored, bumps lit as dents, `uvOffset` and `uvRotation` ignored | like the UVs of a box: upright from every side |
+| Bad input to shapes, `raw`, `mergeMeshes`, `transformMesh`, `terrainMesh`, erosion, scatter, animation and `exportGLB` | NaN, unknown words and wrong list lengths went through | throws and names the setting; unknown options of animation and glTF warn |
+| Detail settings far too large, such as `segs: 1e9` | froze the page | throws above about 4 million vertices |
+| `poissonScatterWasm` height and slope limits without a `mask` | ignored | throws |
+| The matrix of a skinned object from `loadGLB` | that of its node, often 1/100 of the size | where the character really stands, in its real size |
 | Order of placement rules | mattered | does not |
 | `side` and `offset` of `against` | world axes | the target's own faces |
 | World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
