@@ -14,7 +14,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), L
 const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'], { cwd: ROOT, encoding: 'utf8' }).trim().split('\n').filter((f) => /\.(mjs|html|txt|md|ts)$/.test(f) && fs.existsSync(path.join(ROOT, f)));
 const text = Object.fromEntries(files.map((f) => [f, fs.readFileSync(path.join(ROOT, f), 'utf8')]));
 const isCode = (f) => /^(src|examples|scripts|bench)\/.*\.(mjs|html)$/.test(f) || f === 'gelatin.mjs';
-const withoutComments = (s) => s.replace(/(?<=^|[\s(])\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*$/gm, '');
+/** `kernels/*.wasm` in a text does not start a comment. */
+const withoutComments = (s) => s.replace(/(?<!\w)\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*$/gm, '');
 const found = []; // [rule, what]
 
 // --- private ---

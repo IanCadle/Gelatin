@@ -4,6 +4,7 @@ import { geom, createPRNG } from '../src/index.mjs';
 import { compileField } from '../src/field/index.mjs';
 import { solveConstraints } from '../src/constraints/index.mjs';
 import { buildSdfMeshWasm, loadAllWasm, poissonScatterWasm } from '../src/wasm/index.mjs';
+import { assertQuick } from './helpers/quick.mjs';
 
 const openEdges = (m) => {
   const id = new Map(), at = (i) => { const k = [0, 1, 2].map((c) => Math.round(m.positions[i * 3 + c] * 1e5)).join(); return id.get(k) ?? (id.set(k, id.size), id.size - 1); }, edges = new Map();
@@ -23,10 +24,8 @@ test('different text and fraction seeds give different numbers', () => {
 test('JavaScript operators on a field throw', () => {
   for (const f of [({ pos }) => pos.x * 2, ({ pos }) => Math.sin(pos.x), ({ pos }) => (pos.x > 0 ? 1 : 0)]) assert.throws(() => compileField(f), TypeError);
 });
-test('shared sub-expressions compile quickly', () => {
-  const t = performance.now();
-  compileField(({ pos }) => { let x = pos.x; for (let i = 0; i < 22; i++) x = x.mul(x).add(0.1); return x; });
-  assert.ok(performance.now() - t < 500);
+test('shared sub-expressions compile quickly', (t) => {
+  assertQuick(t, { compile: () => compileField(({ pos }) => { let x = pos.x; for (let i = 0; i < 22; i++) x = x.mul(x).add(0.1); return x; }) }, { compile: 1.1 });
 });
 test('the field hash does not depend on what was compiled before', () => {
   const f = ({ pos }) => pos.x.sin().add(0.25), a = compileField(f).hash;
