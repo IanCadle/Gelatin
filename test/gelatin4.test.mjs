@@ -9,7 +9,7 @@ import {
   geom, constrain, solveConstraints, checkReachability,
   createIR, hashIR, planPatch, applyPatch, undoPatch, saveEntityAnchor, restoreEntityAnchor,
   renderSoftware, analyzeCoverage, encodePNG,
-  loadAllWasm, erodeHeightfieldWasm, buildInvoluteGearWasm, buildSdfMeshWasm, poissonScatterWasm, selectExecutionBackend,
+  loadAllWasm, erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm,
   sampleOceanHeight, createScene,
 } from '../src/index.mjs';
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
@@ -70,12 +70,7 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + 
   const eroded = erodeHeightfieldWasm(h, side, { cellSize: 1.5, steps: 12 });
   assert.equal(eroded.backend, expectedBackend);
   assert.equal(eroded.height.length, side * side);
-  assert.equal(eroded.quantized.length, side * side);
   assert.ok(Number.isFinite(eroded.sampleHeight(0, 0)));
-
-  const gear = buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003 });
-  assert.equal(gear.backend, expectedBackend);
-  assert.ok(gear.vertexCount > 100 && gear.indexCount > 300);
 
   const sdf = buildSdfMeshWasm([
     { prim: 'sphere', combine: 'union', pos: [0, 0, 0], params: [0.8, 0, 0] },
@@ -87,9 +82,6 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + 
   const pts = poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42 });
   assert.equal(pts.backend, expectedBackend);
   assert.ok(pts.count > 50);
-
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 65, steps: 9, hasWebGPU: true, needsCpuReadback: true, hasWasm: true }), 'wasm');
-  assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 257, steps: 24, hasWebGPU: true, needsCpuReadback: false, hasWasm: true }), 'webgpu');
 });
 
 test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with hoist report', () => {

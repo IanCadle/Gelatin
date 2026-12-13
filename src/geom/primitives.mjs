@@ -34,6 +34,11 @@ function assertPosNum(v, name, fn) {
   }
 }
 
+// The last column reuses the first column's angle, so the seam closes exactly.
+function ringAngle(i, n) {
+  return ((i % n) / n) * Math.PI * 2;
+}
+
 function assertNonNegNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
     throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
@@ -204,12 +209,12 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
   for (let j = 0; j <= hs; j++) {
     const v = j / hs;
     const phi = v * Math.PI;
-    const sinP = Math.sin(phi);
+    const sinP = j === hs ? 0 : Math.sin(phi); // sin(PI) is not exactly 0: keep the pole one point
     const cosP = Math.cos(phi);
 
     for (let i = 0; i <= ws; i++) {
       const u = i / ws;
-      const theta = u * Math.PI * 2;
+      const theta = ringAngle(i, ws);
       const nx = sinP * Math.sin(theta);
       const ny = cosP;
       const nz = sinP * Math.cos(theta);
@@ -266,8 +271,8 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
   const attrs = [];
   const indices = [];
 
-  // Build profile rings (radius, y, nr, ny, vCoord, curv, splitAfter)
-  const rings = [];
+  // Build the profile rings, bottom to top
+  const flat = 1e-6 * Math.max(rTop, rBot); // a radius this small is a point, at any scale
   const dr = rBot - rTop;
   const slopeLen = Math.hypot(dr, h) || 1;
   const sideNr = h / slopeLen;
@@ -277,7 +282,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     const start = positions.length / 3;
     for (let i = 0; i <= s; i++) {
       const u = i / s;
-      const theta = u * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta);
       const ct = Math.cos(theta);
       positions.push(rad * st, y, rad * ct);
@@ -288,13 +293,13 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     return start;
   };
 
-  const stitchRings = (rA, rB, radA = 1, radB = 1) => {
+  const stitchRings = (rA, rB, radA = Infinity, radB = Infinity) => {
     for (let i = 0; i < s; i++) {
       const a0 = rA + i, a1 = a0 + 1;
       const b0 = rB + i, b1 = b0 + 1;
       // a is lower y, b is higher y: (+theta) x (+y) = outward
-      if (radA > 1e-6) indices.push(a0, a1, b1);
-      if (radB > 1e-6) indices.push(a0, b1, b0);
+      if (radA > flat) indices.push(a0, a1, b1);
+      if (radB > flat) indices.push(a0, b1, b0);
     }
   };
 
@@ -333,7 +338,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
 
   // Bottom cap (-Y)
   const capBotR = beveled ? rBot - b : rBot;
-  if (capBotR > 1e-6) {
+  if (capBotR > flat) {
     const cIdx = positions.length / 3;
     positions.push(0, -halfH, 0);
     normals.push(0, -1, 0);
@@ -341,7 +346,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     attrs.push(0.0, 1.0, 0.0, 1.0);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = (i / s) * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capBotR * st, -halfH, capBotR * ct);
       normals.push(0, -1, 0);
@@ -355,7 +360,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
 
   // Top cap (+Y)
   const capTopR = beveled ? rTop - b : rTop;
-  if (capTopR > 1e-6) {
+  if (capTopR > flat) {
     const cIdx = positions.length / 3;
     positions.push(0, halfH, 0);
     normals.push(0, 1, 0);
@@ -363,7 +368,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
     attrs.push(0.0, 1.0, 0.0, 1.0);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = (i / s) * Math.PI * 2;
+      const theta = ringAngle(i, s);
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capTopR * st, halfH, capTopR * ct);
       normals.push(0, 1, 0);
@@ -398,12 +403,12 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
 
   for (let i = 0; i <= ms; i++) {
     const u = i / ms;
-    const phi = u * Math.PI * 2;
+    const phi = ringAngle(i, ms);
     const sp = Math.sin(phi), cp = Math.cos(phi);
 
     for (let j = 0; j <= ns; j++) {
       const v = j / ns;
-      const theta = v * Math.PI * 2;
+      const theta = ringAngle(j, ns);
       const ct = Math.cos(theta), st = Math.sin(theta);
 
       const radial = majorR + minorR * ct;
