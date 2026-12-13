@@ -1,0 +1,188 @@
+// Materials: the one list of setting names, the one set of defaults, and the one rule for the draw layer.
+import { parseColorAlpha, parseColorLinear } from './color.mjs';
+import { clamp } from './math.mjs';
+import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
+
+/** Draw layers, in the order of their codes in packed instance flags. */
+export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit']);
+
+/** Every setting a material accepts. One name per setting. */
+export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
+  'id', 'name', 'layer', 'alphaMode', 'alphaCutoff', 'opacity', 'doubleSided', 'unlit',
+  'color', 'roughness', 'metallic', 'clearcoat', 'clearcoatRoughness', 'emissive', 'emissiveIntensity',
+  'ior', 'transmission', 'thickness', 'dispersion', 'absorption',
+  'texture', 'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
+  'uvScale', 'uvOffset', 'uvRotation', 'wrapS', 'wrapT', 'triplanar', 'normalStrength', 'aoStrength',
+  'edgeWear', 'edgeWearColor', 'edgeWearRoughDelta', 'cavityDarken',
+  'anisotropy', 'anisoMode', 'anisoAngle', 'sss', 'wind', 'windFreq',
+  'uniforms', 'fieldGraph', 'sourceTag', 'extensions', 'extras',
+]);
+
+// Only defineMaterial() writes these, next to the fieldGraph they describe.
+const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
+
+const REBUILD = 'It is no longer built in. Build the effect with defineMaterial().';
+const UNDRAWN = 'Nothing draws it. Remove it.';
+
+/** Names that used to be accepted: the name to use now, or a sentence when there is none. */
+export const REMOVED_MATERIAL_KEYS = /* @__PURE__ */ Object.freeze({
+  baseColor: 'color', albedo: 'color', baseColorFactor: 'color',
+  roughnessFactor: 'roughness', metalness: 'metallic', metallicFactor: 'metallic', clearcoatRough: 'clearcoatRoughness',
+  clearcoatFactor: 'clearcoat', clearcoatRoughnessFactor: 'clearcoatRoughness', transmissionFactor: 'transmission',
+  emissiveFactor: 'emissive', emissiveStrength: 'emissiveIntensity',
+  textureLayer: 'texture', pbrLayer: 'texture', albedoTexture: 'baseColorTexture',
+  ormTexture: 'Set "metallicRoughnessTexture" and "occlusionTexture" to the same image.',
+  tiling: 'uvScale', uvTransform: 'Use "uvOffset", "uvScale" and "uvRotation".', triplanarWeight: 'triplanar', bumpStrength: 'normalStrength',
+  edgeWearStrength: 'edgeWear', curvatureWear: 'edgeWear', edgeColor: 'edgeWearColor', wearColor: 'edgeWearColor',
+  cavityDarkening: 'cavityDarken', cavityStrength: 'cavityDarken', cavityAO: 'cavityDarken', ao: 'aoStrength',
+  anisotropyMode: 'anisoMode', brushedMode: 'anisoMode', anisoAngleRad: 'anisoAngle', anisotropyRotation: 'anisoAngle',
+  beerLambert: 'absorption', tint: 'absorption', absorptionColor: 'absorption',
+  attenuationColor: 'Use "absorption": -ln(attenuationColor) / attenuationDistance per channel.',
+  attenuationDistance: 'Use "absorption": -ln(attenuationColor) / attenuationDistance per channel.',
+  alphaCutout: 'alphaCutoff', alpha: 'opacity', transparent: 'Use alphaMode: "BLEND".',
+  sssWrap: 'sss', subsurface: 'sss', windAmp: 'wind',
+  kind: 'Use "layer" to choose how a material is drawn.',
+  moss: REBUILD, mossTop: REBUILD, mossAmount: REBUILD, shorelineWetness: REBUILD, wetness: REBUILD,
+  depthWrite: 'The layer decides it. Remove it.', flags: UNDRAWN, bakePreset: UNDRAWN, label: UNDRAWN, baked: UNDRAWN, textureBaked: UNDRAWN,
+  bark: UNDRAWN, canopy: UNDRAWN, height: UNDRAWN, sheen: UNDRAWN, sheenColor: UNDRAWN, sheenRoughness: UNDRAWN,
+  iridescence: UNDRAWN, specular: UNDRAWN, specularFactor: UNDRAWN, specularColor: UNDRAWN,
+  clearcoatTexture: UNDRAWN, clearcoatRoughnessTexture: UNDRAWN, clearcoatNormalTexture: UNDRAWN,
+  thicknessTexture: UNDRAWN, anisotropyTexture: UNDRAWN,
+});
+
+const label = (m) => `material "${m.id ?? m.name ?? 'unnamed'}"`;
+
+const oneOf = (value, names, what, where) => {
+  if (value == null || names.includes(value)) return value ?? null;
+  const near = closestName(value, names);
+  warnOnce(`${where}: unknown ${what} "${value}" (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+  return null;
+};
+
+/**
+ * The layer a material is drawn in. First match wins: an explicit `layer`; transmission above 0.05 is glass;
+ * `alphaMode`; an `alphaCutoff` above 0 is cutout; opacity (or colour alpha) below 1 is see-through; otherwise opaque.
+ */
+export function materialLayer(desc) {
+  const m = desc ?? {}, where = label(m);
+  const layer = oneOf(m.layer, RENDER_LAYERS, 'layer', where);
+  if (layer) return layer;
+  if (m.transmission > 0.05) return 'glass';
+  const mode = oneOf(m.alphaMode, ['OPAQUE', 'MASK', 'BLEND'], 'alphaMode', where);
+  if (mode) return mode === 'MASK' ? 'cutout' : mode === 'BLEND' ? 'wboit' : 'opaque';
+  if (m.alphaCutoff > 0) return 'cutout';
+  return (m.opacity ?? parseColorAlpha(m.color) ?? 1) < 1 ? 'wboit' : 'opaque';
+}
+
+const ANISO_MODES = { radial: 1, sunburst: 1, lathe: 2, cylindrical: 2, ring: 2 };
+const WRAP_MODES = { repeat: 0, 10497: 0, clamp: 1, 'clamp-to-edge': 1, 33071: 1, mirror: 2, 'mirrored-repeat': 2, 33648: 2 };
+
+const code = (value, table, what, where) => {
+  if (value == null) return 0;
+  const key = String(value).toLowerCase();
+  if (Object.hasOwn(table, key)) return table[key];
+  oneOf(value, Object.keys(table), what, where);
+  return 0;
+};
+
+/**
+ * Resolve a material to plain numbers, with the same keys a description uses, so every backend packs the same thing.
+ * Pure: the input is not changed. Bad keys and values warn once with the material id, and the default is used.
+ *
+ * color, emissive, edgeWearColor and absorption become linear [r, g, b]; uvScale and uvOffset become [u, v];
+ * wrapS/wrapT become 0 repeat, 1 clamp, 2 mirror; anisoMode becomes 0 straight, 1 radial, 2 ring; triplanar becomes 0..1.
+ * alphaMode folds into `layer` + `alphaCutoff`: a texel is cut when texture alpha * opacity < alphaCutoff, and cutoff is 0 on
+ * every layer but cutout. Opacity is 1 on the opaque layer.
+ */
+export function normalizeMaterial(desc = {}) {
+  const m = desc ?? {}, where = label(m);
+  const field = m.fieldGraph != null;
+  warnUnknownKeys(m, field ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS, where, REMOVED_MATERIAL_KEYS);
+
+  const num = (key, dflt, lo = 0, hi = 1) => {
+    const v = m[key];
+    if (v == null) return dflt;
+    if (typeof v !== 'number' || Number.isNaN(v)) {
+      warnOnce(`${where}: ${key} must be a number, got ${typeof v === 'string' ? `"${v}"` : String(v)}; using ${dflt}.`);
+      return dflt;
+    }
+    if (v < lo || v > hi) warnOnce(`${where}: ${key} ${v} is outside ${lo}..${hi}; clamped.`);
+    return clamp(v, lo, hi);
+  };
+  const pair = (key, dflt) => {
+    const v = m[key], p = typeof v === 'number' ? [v, v] : v ?? [dflt, dflt];
+    if (Number.isFinite(p[0]) && Number.isFinite(p[1])) return [p[0], p[1]];
+    warnOnce(`${where}: ${key} must be a number or [u, v]; using ${dflt}.`);
+    return [dflt, dflt];
+  };
+  const color = (key, dflt) => parseColorLinear(m[key], dflt, `${where} ${key}`);
+  const reflectance = (key, dflt) => {
+    const c = color(key, dflt);
+    if (c.some((v) => v > 1)) warnOnce(`${where}: ${key} [${c}] is above 1. Arrays are linear 0..1; write bytes as "rgb(255 128 0)" or "#ff8000".`);
+    return c.map((v) => Math.min(v, 1));
+  };
+
+  const layer = materialLayer(m);
+  const glass = layer === 'glass', water = layer === 'water';
+  const transmission = num('transmission', glass ? 0.85 : 0);
+  const opacity = num('opacity', parseColorAlpha(m.color) ?? 1);
+  const base = reflectance('color', [0.78, 0.78, 0.78]);
+  const images = Boolean(m.baseColorTexture ?? m.normalTexture ?? m.metallicRoughnessTexture ?? m.occlusionTexture ?? m.emissiveTexture);
+  const texture = m.texture == null || m.texture === 'none' || m.texture === 'solid' ? null : m.texture;
+  const procedural = texture !== null && !images;
+
+  return {
+    id: m.id ?? null,
+    name: m.name ?? m.id ?? null,
+    layer,
+    alphaCutoff: layer === 'cutout' ? num('alphaCutoff', 0.5) : 0,
+    opacity: layer === 'opaque' ? 1 : opacity,
+    doubleSided: Boolean(m.doubleSided),
+    unlit: Boolean(m.unlit),
+
+    color: base,
+    roughness: num('roughness', glass ? 0.06 : water ? 0.08 : 0.55),
+    metallic: num('metallic', 0),
+    clearcoat: num('clearcoat', 0),
+    clearcoatRoughness: num('clearcoatRoughness', 0.08),
+    emissive: color('emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]),
+    emissiveIntensity: num('emissiveIntensity', 1, 0, Infinity),
+
+    ior: num('ior', water ? 1.333 : 1.5, 1, Infinity),
+    transmission,
+    thickness: num('thickness', 0.05, 0, Infinity),
+    dispersion: num('dispersion', transmission > 0.1 ? 0.025 : 0, 0, Infinity),
+    absorption: color('absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]),
+
+    texture,
+    baseColorTexture: m.baseColorTexture ?? null,
+    normalTexture: m.normalTexture ?? null,
+    metallicRoughnessTexture: m.metallicRoughnessTexture ?? null,
+    occlusionTexture: m.occlusionTexture ?? null,
+    emissiveTexture: m.emissiveTexture ?? null,
+    transmissionTexture: m.transmissionTexture ?? null,
+    uvScale: pair('uvScale', 1),
+    uvOffset: pair('uvOffset', 0),
+    uvRotation: num('uvRotation', 0, -Infinity, Infinity),
+    wrapS: code(m.wrapS ?? m.baseColorTexture?.wrapS, WRAP_MODES, 'wrapS', where),
+    wrapT: code(m.wrapT ?? m.baseColorTexture?.wrapT, WRAP_MODES, 'wrapT', where),
+    triplanar: typeof m.triplanar === 'boolean' ? Number(m.triplanar) : num('triplanar', 0),
+    normalStrength: num('normalStrength', m.normalTexture?.scale ?? 1, -Infinity, Infinity),
+    aoStrength: num('aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)),
+
+    edgeWear: num('edgeWear', procedural ? 0.3 : 0, 0, Infinity),
+    edgeWearColor: reflectance('edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))),
+    edgeWearRoughDelta: num('edgeWearRoughDelta', -0.16, -1, 1),
+    cavityDarken: num('cavityDarken', procedural ? 0.6 : 0),
+
+    anisotropy: num('anisotropy', 0, -1, 1),
+    anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, 'anisoMode', where),
+    anisoAngle: num('anisoAngle', 0, -Infinity, Infinity),
+    sss: num('sss', 0),
+    wind: num('wind', 0, 0, Infinity),
+    windFreq: num('windFreq', 1.25, 0, Infinity),
+
+    uniforms: m.uniforms ?? null,
+    fieldGraph: m.fieldGraph ?? null,
+  };
+}
