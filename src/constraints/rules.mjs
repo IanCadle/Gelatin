@@ -2,7 +2,8 @@
 // the result is checked. The solver, the IR and the linter all read this table.
 
 import { clamp, vec3 } from '../core/index.mjs';
-import { moveToGap, obbDistance, topNormal } from './boxes.mjs';
+import { obbDistance, topNormal } from './boxes.mjs';
+import { groundUnder } from './contact.mjs';
 import {
   AXIS_INDEX, angleBetween, axisOf, compose, headingOf, intoFrame, intoWorld, rotationOf, spinAbout,
   turnBetween, unit, wrapPi,
@@ -21,27 +22,31 @@ const ALL = [0, 1, 2];
 // ---------------------------------------------------------------------------
 // Where things are
 // ---------------------------------------------------------------------------
-// Height of the ground, or null where there is none
-function groundAt(env, x, z) {
-  const h = typeof env.sampleHeight === 'function' ? env.sampleHeight(x, z) : 0;
+// Height of the ground for the subject of a rule, or null where sampleHeight gives none. Beside all ground it is 0.
+function groundAt({ grounds, home }, s, x, z) {
+  if (typeof s.env.sampleHeight !== 'function') return groundUnder(grounds, s.surfaces, x, home.pos[1], z)?.y ?? 0;
+  const h = s.env.sampleHeight(x, z);
   return isNumber(h) ? h : null;
 }
 
 // Upward normal measured from the heights alone, scaled to rise by 1
-function slopeAt(env, x, z) {
+function slopeAt(r, s, x, z) {
   const e = 0.05;
-  const h = (dx, dz) => groundAt(env, x + dx, z + dz) ?? groundAt(env, x, z) ?? 0;
+  const h = (dx, dz) => groundAt(r, s, x + dx, z + dz) ?? groundAt(r, s, x, z) ?? 0;
   return [(h(-e, 0) - h(e, 0)) / (2 * e), 1, (h(0, -e) - h(0, e)) / (2 * e)];
 }
 
-const groundNormalAt = (env, x, z) => vec3.normalize(typeof env.sampleNormal === 'function' ? env.sampleNormal(x, z) : slopeAt(env, x, z));
+const groundNormalAt = (r, s, x, z) => vec3.normalize(typeof s.env.sampleNormal === 'function' ? s.env.sampleNormal(x, z) : slopeAt(r, s, x, z));
 
-/** World position a resolved reference points at, or null while its socket does not exist. */
-export function anchorPosition(at, s) {
-  if (at.point) return [at.point[0], at.point[1] ?? groundAt(s.env, at.point[0], at.point[2]) ?? 0, at.point[2]];
+/** World position a resolved reference of rule `r` points at, or null while its socket does not exist. */
+export function anchorPosition(at, s, r) {
+  if (at.point) return [at.point[0], at.point[1] ?? groundAt(r, s, at.point[0], at.point[2]) ?? 0, at.point[2]];
   const node = s.nodes.get(at.nodeId);
   return at.socket === null ? node.pos : node.worldSockets[at.socket]?.pos ?? null;
 }
+
+// A place nothing asked for came from the object itself, which is easily forgotten when it misses.
+const whereFrom = ({ c, home }) => (home.placed && !c.uv && !c.offset ? `. It keeps its own pos [${home.pos.map((v) => Number(v.toFixed(3))).join(', ')}]; remove that to put it in the middle` : '');
 
 // From the node's lowest point up to its origin
 const lift = (n) => n.pos[1] - n.worldBounds.min[1];
@@ -292,7 +297,7 @@ export const RULES = {
     axes: () => ALL,
     turn(r, n, s, o) {
       const { c, refs } = r;
-      const from = anchorPosition(refs.from, s), to = anchorPosition(refs.to, s);
+      const from = anchorPosition(refs.from, s, r), to = anchorPosition(refs.to, s, r);
       const [dx, dy, dz] = vec3.sub(to, from);
       const horizLength = Math.hypot(dx, dz), spanLength3D = Math.hypot(dx, dy, dz);
       const params = n.params ?? {};
@@ -460,25 +465,26 @@ export const RULES = {
       else if (c.alignYaw === undefined && home.rot.every((a) => a === 0)) o.flush ??= headingOf(target.rot);
     },
     // Move out from the face until the real shapes are `gap` apart. A negative gap sinks it in from where they touch.
-    reach({ c, target }, n) {
+    reach({ c, target }, n, s) {
       const [sign, name] = c.side ?? '+x', face = AXIS_INDEX[name], out = sign === '+' ? 1 : -1;
       const way = vec3.scale(target.obb.axes[face], out);
       const gap = (c.gap ?? 0) + out * (c.offset?.[face] ?? 0);
-      const { step, normal, miss } = moveToGap(target.obb, n.obb, way, Math.max(gap, 0));
+      const { step, normal, miss } = s.surfaces.contact(target, n, way, Math.max(gap, 0));
       return { face, way, normal, step: step + Math.min(gap, 0), miss };
     },
-    claim(r, n) {
+    claim(r, n, s) {
       const { center, axes } = r.target.obb, offset = r.c.offset ?? [0, 0, 0];
-      const { face, way, normal, step } = RULES.against.reach(r, n);
+      const { face, way, normal, step } = RULES.against.reach(r, n, s);
       const along = ALL.filter((i) => i !== face);
-      const spot = along.reduce((p, i) => vec3.add(p, vec3.scale(axes[i], offset[i])), center);
+      const own = r.home.placed && !along.some((i) => offset[i]);
+      const spot = own ? r.home.pos : along.reduce((p, i) => vec3.add(p, vec3.scale(axes[i], offset[i])), center);
       const at = vec3.add(spot, vec3.scale(way, vec3.dot(normal, vec3.sub(n.pos, spot)) + step));
       return { at, hold: [{ way, normal, step }, ...along.filter((i) => offset[i]).map((i) => planeThrough(axes[i], spot, n))] };
     },
     turned: (r, n) => (r.c.alignYaw ? headingError(r, n) : 0),
     check(r, n, s, out) {
-      const { way, miss } = RULES.against.reach(r, n);
-      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is beside that face, ${miss.toFixed(4)}m from "${r.target.id}" at the closest` });
+      const { way, miss } = RULES.against.reach(r, n, s);
+      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is beside that face${miss < Infinity ? `, ${miss.toFixed(4)}m from "${r.target.id}" at the closest` : ''}${whereFrom(r)}` });
       const degrees = Math.min(...n.obb.axes.map((a) => angleBetween(a, way)).map((a) => Math.min(a, Math.PI - a))) * 180 / Math.PI;
       if (degrees > 0.1) {
         out.diagnostic({
@@ -508,8 +514,9 @@ export const RULES = {
       const offset = c.offset ?? [0, 0, 0];
       if (c.socket) return { at: vec3.add(vec3.add(anchorPosition(refs.target, s), offset), [0, lift(n), 0]) };
       const { min, max, size } = target.localBounds;
-      const spot = c.uv ? intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]]) : target.obb.center;
-      const { step, normal } = moveToGap(target.obb, n.obb, unit(1), 0);
+      const spot = c.uv ? intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]])
+        : r.home.placed && !offset[0] && !offset[2] ? r.home.pos : target.obb.center;
+      const { step, normal } = s.surfaces.contact(target, n, unit(1), 0);
       const at = [spot[0] + offset[0], n.pos[1] + step + offset[1], spot[2] + offset[2]];
       return { at, hold: RULES.on.axes(r).map((i) => (i === 1 ? { way: unit(1), normal, step: step + offset[1] } : planeThrough(unit(i), at, n))) };
     },
@@ -517,10 +524,10 @@ export const RULES = {
       r.c.alignYaw ? headingError(r, n) : 0,
       r.c.alignToNormal ? angleBetween(axisOf(rotationOf(n.rot), 1), topNormal(r.target.obb)) : 0,
     ),
-    check({ c, target }, n, s, out) {
-      if (c.socket) return;
-      const { miss } = moveToGap(target.obb, n.obb, unit(1), 0);
-      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is ${miss.toFixed(4)}m to the side of "${target.id}", over nothing` });
+    check(r, n, s, out) {
+      if (r.c.socket) return;
+      const { miss } = s.surfaces.contact(r.target, n, unit(1), 0);
+      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is ${miss < Infinity ? `${miss.toFixed(4)}m ` : ''}to the side of "${r.target.id}", over nothing${whereFrom(r)}` });
     },
   },
 
@@ -530,22 +537,22 @@ export const RULES = {
     aims: (c) => c.alignToNormal === true,
     axes: () => [1],
     turn(r, n, s, o) {
-      if (r.c.alignToNormal) o.slope ??= groundNormalAt(s.env, n.pos[0], n.pos[2]);
+      if (r.c.alignToNormal) o.slope ??= groundNormalAt(r, s, n.pos[0], n.pos[2]);
     },
-    claim({ c }, n, s) {
-      const [x, y, z] = n.pos;
-      const h = groundAt(s.env, x, z);
+    claim(r, n, s) {
+      const { c } = r, [x, y, z] = n.pos;
+      const h = groundAt(r, s, x, z);
       if (h === null) return null;
       // Standing on the slope, the whole base lies in the ground plane. Upright, the lowest point touches it.
-      const up = c.alignToNormal ? -n.localBounds.min[1] * n.scale[1] / groundNormalAt(s.env, x, z)[1] : lift(n);
+      const up = c.alignToNormal ? -n.localBounds.min[1] * n.scale[1] / groundNormalAt(r, s, x, z)[1] : lift(n);
       const step = h + up - (c.sink ?? 0) - y;
-      return { at: [null, y + step, null], hold: [{ way: unit(1), normal: slopeAt(s.env, x, z), step }] };
+      return { at: [null, y + step, null], hold: [{ way: unit(1), normal: slopeAt(r, s, x, z), step }] };
     },
-    turned: ({ c }, n, s) => (c.alignToNormal
-      ? angleBetween(axisOf(rotationOf(n.rot), 1), groundNormalAt(s.env, n.pos[0], n.pos[2])) : 0),
+    turned: (r, n, s) => (r.c.alignToNormal
+      ? angleBetween(axisOf(rotationOf(n.rot), 1), groundNormalAt(r, s, n.pos[0], n.pos[2])) : 0),
     check(r, n, s, out) {
       const [x, , z] = n.pos;
-      if (groundAt(s.env, x, z) === null) {
+      if (groundAt(r, s, x, z) === null) {
         out.unsatisfied({ meters: Infinity, text: `sampleHeight gives no height at x=${x.toFixed(3)}, z=${z.toFixed(3)}` });
       }
     },
@@ -590,7 +597,7 @@ export const RULES = {
     aims: () => true,
     turn(r, n, s, o) {
       const { c, refs } = r;
-      const [dx, dy, dz] = vec3.sub(anchorPosition(refs.target, s), n.pos);
+      const [dx, dy, dz] = vec3.sub(anchorPosition(refs.target, s, r), n.pos);
       const across = Math.hypot(dx, dz);
       if (c.pitch) holdAngle(o, 0, -Math.atan2(dy, across), r);
       if (across < 1e-6) return; // straight above or below, every heading faces it
@@ -603,8 +610,9 @@ export const RULES = {
       s.swings.set(r, { left, share });
       holdHeading(o, now + share * left, r);
     },
-    turned({ c, refs }, n, s) {
-      const [dx, dy, dz] = vec3.sub(anchorPosition(refs.target, s), n.pos);
+    turned(r, n, s) {
+      const { c, refs } = r;
+      const [dx, dy, dz] = vec3.sub(anchorPosition(refs.target, s, r), n.pos);
       const across = Math.hypot(dx, dz);
       const front = axisOf(rotationOf(n.rot), 2);
       const yaw = across < 1e-6 ? 0 : wrapPi(headingOf(n.rot) - Math.atan2(dx, dz) - (c.yawOffset ?? 0));

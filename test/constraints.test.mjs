@@ -105,6 +105,7 @@ function randomLayout(seed) {
       case 'ramp': rules.push(C.on(id, 'ramp', { uv: [rng.range(0, 1), rng.range(0, 1)] })); want(under('ramp')); break;
       case 'stack': {
         const t = pick(solid);
+        delete n.pos; // without one it goes to the middle
         rules.push(C.on(id, t));
         want(under(t));
         break;
@@ -130,6 +131,7 @@ function randomLayout(seed) {
       }
       case 'side': {
         const t = pick(solid.slice(1)), side = pick(['+x', '-x', '+y', '-y', '+z', '-z']), gap = pick([0, rng.range(0, 0.5)]);
+        delete n.pos;
         rules.push(C.against(id, t, { side, gap }));
         want(beside(t, side, gap));
         break;
@@ -533,7 +535,7 @@ test('only rules that place things can form a circle', () => {
   assert.deepEqual(circle.conflicts[0].nodes, ['a', 'b', 'c']);
   assert.deepEqual(codes(solve(two, [C.on('a', 'a')])), ['CONSTRAINT_CYCLE']);
   // A pin holds one of them, so nothing waits any more. What cannot be met is reported as that.
-  assert.deepEqual(codes(solve(two, [C.on('a', 'b'), C.on('b', 'a')], [{ id: 'a', worldPos: [0, 0, 0] }])), ['UNSATISFIED']);
+  assert.deepEqual(codes(solve([two[0], { ...two[1], pos: undefined }], [C.on('a', 'b'), C.on('b', 'a')], [{ id: 'a', worldPos: [0, 0, 0] }])), ['UNSATISFIED']);
 });
 
 test('a table that faces a lamp it carries round with it is reported, not left spinning', () => {

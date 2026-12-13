@@ -3,8 +3,9 @@
 // Pins and rules are sorted together and each object is solved once, after everything it depends on. The order of
 // the lists never matters: which rule wins an axis is fixed by the table in rules.mjs.
 
-import { mat4, stableStringify, transformBounds, vec3, warnUnknownKeys } from '../core/index.mjs';
-import { computeNodeOBB, testObbOverlap, testObbPinClearance } from './boxes.mjs';
+import { mat4, stableStringify, vec3, warnUnknownKeys } from '../core/index.mjs';
+import { computeNodeOBB, overlapSlack, testObbOverlap, testObbPinClearance } from './boxes.mjs';
+import { boundsOf, createSurfaces } from './contact.mjs';
 import { compose, eulerOf, headingOf, intoWorld, rotationOf, standOn, unit } from './frames.mjs';
 import { getGearMeta } from './gears.mjs';
 import { isNumbers } from './options.mjs';
@@ -33,6 +34,7 @@ export const constrain = {
 };
 
 const AXIS_NAMES = ['x', 'y', 'z'];
+const listed = (names) => (names.length > 12 ? `${names.slice(0, 10).join(', ')} and ${names.length - 10} more` : names.join(', '));
 const ENV_KEYS = ['sampleHeight', 'sampleNormal', 'checkOverlaps', 'overlapTolerance'];
 const PRIORITY = Object.keys(RULES);
 
@@ -55,7 +57,7 @@ function localBoundsOf(node, gear) {
 
 function derive(n) {
   n.matrix = mat4.fromTRS(n.pos, n.rot, n.scale, null, new Float64Array(16));
-  n.worldBounds = transformBounds(n.localBounds, n.matrix);
+  n.worldBounds = boundsOf(n);
   n.obb = computeNodeOBB(n.localBounds, n.matrix);
   const turn = rotationOf(n.rot);
   n.worldSockets = {};
@@ -181,16 +183,35 @@ function dropCircles(rules, ids, conflict) {
     const nodes = [...new Set(circleOf.get(link[0]).map((k) => k.slice(1)))].sort();
     conflict(r, 'CONSTRAINT_CYCLE', {
       nodes,
-      message: `${r.label} is part of a circle: the positions of ${nodes.map((id) => `"${id}"`).join(', ')} all wait for each other`,
+      message: `${r.label} is part of a circle: the positions of ${listed(nodes.map((id) => `"${id}"`))} all wait for each other`,
     });
     return false;
   });
 }
 
+/**
+ * Without a sampleHeight, what is marked isGround is the ground. Only ground that rests on nothing but other ground
+ * counts, so the order is always clear; ground that has a ground rule itself stands on ground without rules.
+ */
+function findGrounds(rules, s) {
+  const all = [...s.nodes.values()].filter((n) => n.isGround);
+  if (typeof s.env.sampleHeight === 'function' || all.length === 0) return;
+  const rulesOf = Map.groupBy(rules, (r) => r.subject), known = new Map();
+  const isBase = (id) => {
+    if (!known.has(id)) {
+      known.set(id, false);
+      known.set(id, s.nodes.get(id).isGround === true && (rulesOf.get(id) ?? []).every((r) => targetsOf(r).every(isBase)));
+    }
+    return known.get(id);
+  };
+  const base = all.filter((n) => isBase(n.id)), fixed = base.filter((n) => !rulesOf.has(n.id));
+  for (const r of rules) if (r.kind === 'ground' || Object.values(r.refs).some((at) => at.point?.[1] === null)) r.grounds = known.get(r.subject) ? fixed : base;
+}
+
 // ---------------------------------------------------------------------------
 // Solving
 // ---------------------------------------------------------------------------
-const isMissingSocket = (r, s) => Object.values(r.refs).some((at) => anchorPosition(at, s) === null);
+const isMissingSocket = (r, s) => Object.values(r.refs).some((at) => anchorPosition(at, s, r) === null);
 
 /**
  * The point that lies on every plane asked for, or as many as can be met, first come first served. A plane nearly
@@ -229,6 +250,7 @@ function soften({ way, normal }) {
 function settlePosition(n, ready, s) {
   const home = s.home.get(n.id);
   for (let pass = 0; ; pass++) {
+    s.effort += ready.length;
     const meeting = meetingPoint();
     const at = [null, null, null], won = [];
     for (const r of ready) {
@@ -271,6 +293,7 @@ function place(n, rules, s) {
   // Moving clear of one thing can bring it too close to another.
   for (let k = 0, moved = pushes.length > 0; moved && k < 8; k++) {
     moved = false;
+    s.effort += pushes.length;
     for (const r of pushes) {
       const step = r.row.push(r, n, held);
       if (!step) continue;
@@ -295,11 +318,11 @@ function settle(group, rulesOf, s, conflict) {
   if (group.length === 1 && !rules.some((r) => r.row.aims?.(r.c))) return;
   const limit = 100 + group.length;
   for (let k = 0; moved > 1e-9; k++) {
-    if (k === limit) {
-      const names = group.map((id) => `"${id}"`).sort().join(', ');
+    if (k === limit || s.effort > s.maxEffort) {
+      const names = listed(group.map((id) => `"${id}"`).sort());
       conflict(rules[0], 'CONSTRAINT_CYCLE', {
         nodes: [...group].sort(),
-        message: `The rules on ${names} never settle: each move changes what another rule asks for (${rules.map((r) => r.label).join(', ')})`,
+        message: `The rules on ${names} never settle: each move changes what another rule asks for (${listed(rules.map((r) => r.label))})`,
       });
       return;
     }
@@ -317,7 +340,7 @@ const nameOf = (way) => AXIS_NAMES.find((_, i) => Math.abs(way[i]) > 0.9999)
 function checkRule(r, s, conflict, diagnostics) {
   const n = s.nodes.get(r.subject);
   if (isMissingSocket(r, s)) {
-    const at = Object.values(r.refs).find((ref) => anchorPosition(ref, s) === null);
+    const at = Object.values(r.refs).find((ref) => anchorPosition(ref, s, r) === null);
     const known = Object.keys(s.nodes.get(at.nodeId).worldSockets);
     conflict(r, 'UNKNOWN_REFERENCE', {
       target: `${at.nodeId}.${at.socket}`,
@@ -393,25 +416,32 @@ function checkPinClearances(pins, s, report) {
   return pairs;
 }
 
-const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+const pairKey = (a, b) => JSON.stringify(a < b ? [a, b] : [b, a]);
 
 function checkOverlaps(nodes, skip, tolerance, report) {
-  const solid = nodes.filter((n) => n.collidable !== false && !n.allowOverlap);
+  const rank = new Map(nodes.map((n, i) => [n, i])), found = [];
+  // Along x, only things that start before this one ends can touch it.
+  const solid = nodes.filter((n) => n.collidable !== false && !n.allowOverlap).sort((a, b) => a.worldBounds.min[0] - b.worldBounds.min[0]);
   for (let i = 0; i < solid.length; i++) {
-    for (let j = i + 1; j < solid.length; j++) {
-      const a = solid[i], b = solid[j];
+    const { min, max } = solid[i].worldBounds;
+    for (let j = i + 1; j < solid.length && solid[j].worldBounds.min[0] < max[0]; j++) {
+      const other = solid[j].worldBounds;
+      if (other.min[2] >= max[2] || other.max[2] <= min[2] || other.min[1] >= max[1] || other.max[1] <= min[1]) continue;
+      const [a, b] = rank.get(solid[i]) < rank.get(solid[j]) ? [solid[i], solid[j]] : [solid[j], solid[i]];
       if (skip.has(pairKey(a.id, b.id))) continue;
-      const hit = testObbOverlap(a.obb, b.obb, tolerance);
-      if (!hit.overlaps) continue;
-      report({
-        code: 'OBB_OVERLAP',
-        nodeA: a.id,
-        nodeB: b.id,
-        penetrationDepth: hit.penetrationDepth,
-        penetrationVector: hit.penetrationVector,
-        message: `Solid overlap between "${a.id}" and "${b.id}" (depth=${hit.penetrationDepth.toFixed(4)}m)`,
-      });
+      const hit = testObbOverlap(a.obb, b.obb, tolerance ?? overlapSlack(a.worldBounds, b.worldBounds));
+      if (hit.overlaps) found.push({ a, b, hit });
     }
+  }
+  for (const { a, b, hit } of found.sort((p, q) => rank.get(p.a) - rank.get(q.a) || rank.get(p.b) - rank.get(q.b))) {
+    report({
+      code: 'OBB_OVERLAP',
+      nodeA: a.id,
+      nodeB: b.id,
+      penetrationDepth: hit.penetrationDepth,
+      penetrationVector: hit.penetrationVector,
+      message: `Solid overlap between "${a.id}" and "${b.id}" (depth=${hit.penetrationDepth.toFixed(4)}m)`,
+    });
   }
 }
 
@@ -432,7 +462,7 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     ...extra,
   });
 
-  const s = { nodes: new Map(), home: new Map(), holders: new Map(), swings: new Map(), env: env ?? {} };
+  const s = { nodes: new Map(), home: new Map(), holders: new Map(), swings: new Map(), surfaces: createSurfaces(), effort: 0, maxEffort: 200_000, env: env ?? {} };
   const list = Array.isArray(nodesInput) ? nodesInput : Object.entries(nodesInput ?? {}).map(([id, n]) => ({ ...n, id }));
   for (const raw of list) {
     if (s.nodes.has(raw.id)) {
@@ -440,7 +470,7 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     }
     const n = readNode(raw, raw.id, report, diagnostics);
     s.nodes.set(raw.id, n);
-    s.home.set(raw.id, { pos: [...n.pos], rot: [...n.rot], keepsRotation: false });
+    s.home.set(raw.id, { pos: [...n.pos], rot: [...n.rot], placed: raw.pos != null, keepsRotation: false });
   }
 
   // Pins first, then rules by priority and content, so the order they were listed in cannot matter.
@@ -464,11 +494,14 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
   for (const r of all) {
     r.target = s.nodes.get(r.refs.target?.nodeId);
     r.home = s.home.get(r.subject);
+    r.grounds = [];
     if (r.pin && locksRotation(r.c)) r.home.keepsRotation = true;
   }
 
+  findGrounds(all, s);
   const ids = [...s.nodes.keys()].sort();
   const rules = dropCircles(all, ids, conflict);
+  s.maxEffort += 20 * rules.length;
   const rulesOf = new Map();
   const dependencies = new Map();
   for (const r of rules) {
@@ -477,7 +510,7 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
       dependencies.set(r.subject, []);
     }
     rulesOf.get(r.subject).push(r);
-    if (r.row.follows?.(r.c) !== false) dependencies.get(r.subject).push(...targetsOf(r));
+    if (r.row.follows?.(r.c) !== false) dependencies.get(r.subject).push(...targetsOf(r), ...r.grounds.map((g) => g.id));
   }
   for (const group of dependencyGroups(ids, (id) => dependencies.get(id) ?? [])) {
     if (rulesOf.has(group[0])) settle(group, rulesOf, s, conflict);
@@ -490,7 +523,7 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     if (r.row.touches) for (const id of targetsOf(r)) skip.add(pairKey(r.subject, id));
   }
   const nodeList = [...s.nodes.values()];
-  if (s.env.checkOverlaps !== false) checkOverlaps(nodeList, skip, s.env.overlapTolerance ?? 1e-3, report);
+  if (s.env.checkOverlaps !== false) checkOverlaps(nodeList, skip, s.env.overlapTolerance, report);
 
   const sockets = {};
   for (const n of nodeList) {
