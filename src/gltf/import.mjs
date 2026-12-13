@@ -1,6 +1,6 @@
 // glTF 2.0 / GLB import: materials, meshes, nodes, skins and clips, as a ready-to-render scene.
 
-import { computeBounds, createScene, mat4, packCompactScatter, quatNormalize } from '../core/index.mjs';
+import { computeBounds, createScene, mat4, packCompactScatter, quatNormalize, warnUnknownKeys } from '../core/index.mjs';
 import { computeSurfaceDerivatives, computeTriplanarUVs } from '../geom/derivatives.mjs';
 import { createAnimationClip } from '../anim/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, parentFirstOrder } from '../anim/math.mjs';
@@ -30,15 +30,16 @@ const SUPPORTED_EXTENSIONS = Object.freeze([
   'KHR_texture_transform',
 ]);
 
+const LOAD_OPTIONS = new Set(['buffers', 'baseUrl', 'computeDerivatives', 'environment', 'ktx2Transcoder', 'dracoDecoder', 'ignoreUnsupportedExtensions', 'maxDecodedBytes']);
+
 const SUPPORTED_EXT_SET = new Set(SUPPORTED_EXTENSIONS);
 
 function convertIndicesForMode(rawIndices, vertexCount, mode) {
   const m = mode ?? PRIMITIVE_MODES.TRIANGLES;
   if (m === PRIMITIVE_MODES.TRIANGLES) {
-    if (rawIndices) return { indices: rawIndices, topology: 'triangle-list', isTriangle: true };
-    const seq = new Uint32Array(vertexCount);
-    for (let i = 0; i < vertexCount; i++) seq[i] = i;
-    return { indices: seq, topology: 'triangle-list', isTriangle: true };
+    const list = rawIndices ?? Uint32Array.from({ length: vertexCount }, (_, i) => i);
+    // One or two indices left at the end make no triangle.
+    return { indices: list.length % 3 ? list.slice(0, list.length - (list.length % 3)) : list, topology: 'triangle-list', isTriangle: true };
   }
   const srcCount = rawIndices ? rawIndices.length : vertexCount;
   const idxAt = (k) => (rawIndices ? rawIndices[k] : k);
@@ -257,7 +258,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   const aniso = ext.KHR_materials_anisotropy;
   const id = glMat.name || `material_${idx}`;
 
-  const baseColor = specGloss?.diffuseFactor ?? pbr.baseColorFactor ?? [1, 1, 1, 1];
+  const baseColor = numberList(specGloss?.diffuseFactor ?? pbr.baseColorFactor ?? [1, 1, 1, 1], 4, `Material "${id}" base colour`);
   const alphaMode = glMat.alphaMode ?? 'OPAQUE';
   const mat = {
     id,
@@ -266,7 +267,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     opacity: alphaMode === 'OPAQUE' ? 1 : baseColor[3] ?? 1,
     metallic: specGloss ? 0 : pbr.metallicFactor ?? 1,
     roughness: specGloss ? 1 - (specGloss.glossinessFactor ?? 1) : pbr.roughnessFactor ?? 1,
-    emissive: [...(glMat.emissiveFactor ?? [0, 0, 0])],
+    emissive: [...numberList(glMat.emissiveFactor ?? [0, 0, 0], 3, `Material "${id}" emissiveFactor`)],
     emissiveIntensity: ext.KHR_materials_emissive_strength?.emissiveStrength ?? 1,
     alphaMode,
     alphaCutoff: alphaMode === 'MASK' ? glMat.alphaCutoff ?? 0.5 : 0,
@@ -362,6 +363,25 @@ function checkFinite(values, what) {
   }
 }
 
+// `length` numbers of the file's JSON, or any number of them when it is null.
+function numberList(values, length, what) {
+  if (!Array.isArray(values) || (length !== null && values.length !== length) || !values.every((v) => Number.isFinite(v) && Number.isFinite(Math.fround(v)))) {
+    throw new Error(`${what} must be a list of ${length === null ? '' : `${length} `}finite numbers, got ${JSON.stringify(values)?.slice(0, 80)}`);
+  }
+  return values;
+}
+
+const JSON_LISTS = ['accessors', 'animations', 'buffers', 'bufferViews', 'cameras', 'images', 'materials', 'meshes', 'nodes', 'samplers', 'scenes', 'skins', 'textures'];
+
+function checkLists(owner, keys, what) {
+  for (const key of keys) {
+    const list = owner[key];
+    if (list === undefined) continue;
+    const bad = Array.isArray(list) ? list.findIndex((x) => !x || typeof x !== 'object') : -2;
+    if (bad !== -1) throw new Error(`${what} "${key}" must be a list of objects${bad < 0 ? '' : `, but entry ${bad} is ${JSON.stringify(list[bad])}`}`);
+  }
+}
+
 function toFloat32Attr(v) {
   if (!v) return null;
   return v instanceof Float32Array ? v : new Float32Array(v);
@@ -388,6 +408,10 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
   if (versionStr && !versionStr.startsWith('2.')) {
     throw new Error(`Unsupported glTF asset version "${versionStr}" (expected 2.x)`);
   }
+  warnUnknownKeys(opts, LOAD_OPTIONS, 'loadGLB options');
+  checkLists(json, JSON_LISTS, 'glTF');
+  json.meshes?.forEach((m, i) => checkLists(m, ['primitives'], `glTF mesh[${i}]`));
+  json.animations?.forEach((a, i) => checkLists(a, ['channels', 'samplers'], `glTF animation[${i}]`));
 
   const warnings = [];
   const warnedKeys = new Set();
@@ -527,7 +551,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
   // 4. Parse meshes & primitives
   const meshes = (json.meshes ?? []).map((glMesh, mi) => {
     const meshName = glMesh.name ?? `mesh_${mi}`;
-    const defaultWeights = glMesh.weights ? Float32Array.from(glMesh.weights) : null;
+    const defaultWeights = glMesh.weights ? Float32Array.from(numberList(glMesh.weights, null, `glTF mesh[${mi}] weights`)) : null;
     const primitives = [];
 
     for (let pi = 0; pi < (glMesh.primitives ?? []).length; pi++) {
@@ -589,6 +613,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         if (attrs.JOINTS_0 !== undefined) jointsIn = reader.readUint16(attrs.JOINTS_0, ['VEC4'], `${where} JOINTS_0`);
         weightsIn = floats('WEIGHTS_0', ['VEC4']);
         colorsIn = floats('COLOR_0', ['VEC3', 'VEC4']);
+        if (attrs.JOINTS_1 !== undefined) {
+          warnOnce(`joints_1_${mi}_${pi}`, `Mesh "${meshName}" follows more than 4 joints per vertex; only the first 4 are used.`);
+        }
       }
 
       let vertexCount = (positions.length / 3) | 0;
@@ -652,7 +679,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         }
         morphTargets = prim.targets.map((t, ti) => {
           const deltas = (name) => {
-            if (t[name] === undefined) return null;
+            if (t?.[name] === undefined) return null;
             const what = `${where} morph target[${ti}] ${name}`;
             const values = reader.readFloat32(t[name], ['VEC3'], what);
             checkLength(`morph target[${ti}] ${name}`, values, 3);
@@ -660,7 +687,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
             return values;
           };
           const target = { positionDeltas: deltas('POSITION'), normalDeltas: deltas('NORMAL') };
-          if (t.TANGENT !== undefined) target.tangentDeltas = deltas('TANGENT');
+          if (t?.TANGENT !== undefined) target.tangentDeltas = deltas('TANGENT');
           return target;
         });
       }
@@ -723,7 +750,6 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       };
       if (!topo.isTriangle) {
         meshData.topology = topo.topology;
-        meshData.primitiveMode = mode;
       }
 
       if (uvs1In) meshData.uvs1 = uvs1In;
@@ -775,14 +801,15 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   const nodes = glNodes.map((glNode, i) => {
     let translation, rotation, scale, localMatrix;
-    const hasMatrix = Array.isArray(glNode.matrix) && glNode.matrix.length === 16;
+    const numbers = (key, fallback) => (glNode[key] === undefined ? fallback : [...numberList(glNode[key], fallback.length, `glTF node[${i}] ${key}`)]);
+    const hasMatrix = glNode.matrix !== undefined;
     if (hasMatrix) {
-      localMatrix = Float32Array.from(glNode.matrix);
+      localMatrix = Float32Array.from(numbers('matrix', Array(16)));
       ({ pos: translation, quat: rotation, scale } = mat4.decompose(localMatrix));
     } else {
-      translation = glNode.translation ? [glNode.translation[0], glNode.translation[1], glNode.translation[2]] : [0, 0, 0];
-      rotation = glNode.rotation ? quatNormalize(glNode.rotation) : [0, 0, 0, 1];
-      scale = glNode.scale ? [glNode.scale[0], glNode.scale[1], glNode.scale[2]] : [1, 1, 1];
+      translation = numbers('translation', [0, 0, 0]);
+      rotation = quatNormalize(numbers('rotation', [0, 0, 0, 1]));
+      scale = numbers('scale', [1, 1, 1]);
       localMatrix = mat4.compose(translation, rotation, scale);
     }
 
@@ -800,7 +827,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       meshIndex: glNode.mesh ?? null,
       skinIndex: glNode.skin ?? null,
       camera: glNode.camera ?? null,
-      weights: glNode.weights ? Float32Array.from(glNode.weights) : null,
+      weights: glNode.weights ? Float32Array.from(numberList(glNode.weights, null, `glTF node[${i}] weights`)) : null,
       extensions: glNode.extensions ?? null,
       extras: glNode.extras ?? null,
     };
@@ -822,8 +849,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
   const skins = (json.skins ?? []).map((glSkin, si) => {
     const name = glSkin.name ?? `skin_${si}`;
     const where = `glTF skin[${si}] ("${name}")`;
-    const jointNodeIndices = Array.isArray(glSkin.joints) ? [...glSkin.joints] : [];
+    const jointNodeIndices = [...numberList(glSkin.joints, null, `${where} joints`)];
     const jointCount = jointNodeIndices.length;
+    if (jointCount === 0) throw new Error(`${where} has no joints`);
     const jointOfNode = new Map();
     jointNodeIndices.forEach((n, j) => {
       if (!nodes[n]) throw new Error(`${where} joint[${j}] is node ${n}, but the file has ${nodes.length} nodes`);
@@ -947,12 +975,25 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     return candidate;
   }
 
+  // The mesh itself, unless it names joints the skin does not have: those follow the first one.
+  function withJointsOf(skin, mesh) {
+    if (mesh.joints.every((j) => j < skin.jointCount)) return mesh;
+    if (mesh.joints.some((j, k) => j >= skin.jointCount && mesh.weights[k] > 0)) {
+      warnOnce(`joint_range_${skin.index}_${mesh.name}`, `Mesh "${mesh.name}" follows joints that skin "${skin.name}" does not have (it has ${skin.jointCount}); using its first joint for them.`);
+    }
+    return { ...mesh, joints: mesh.joints.map((j) => (j < skin.jointCount ? j : 0)) };
+  }
+
   const processedNodes = new Set();
   function collectSceneRoot(startIdx) {
     const stack = [startIdx];
     while (stack.length > 0) {
       const nodeIdx = stack.pop();
-      if (nodeIdx < 0 || nodeIdx >= nodes.length || processedNodes.has(nodeIdx)) continue;
+      if (processedNodes.has(nodeIdx)) continue;
+      if (!nodes[nodeIdx]) {
+        warnOnce(`scene_node_${nodeIdx}`, `The scene lists node ${JSON.stringify(nodeIdx)}, which is not in the file.`);
+        continue;
+      }
       processedNodes.add(nodeIdx);
       const node = nodes[nodeIdx];
 
@@ -973,7 +1014,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
           ...(def.range != null ? { range: def.range } : {}),
           pos: [wm[12], wm[13], wm[14]],
           direction: [dir[0] / dirLen, dir[1] / dirLen, dir[2] / dirLen],
-          spot: def.spot ?? null,
+          ...(def.type === 'spot' ? { spot: { innerConeAngle: 0, outerConeAngle: Math.PI / 4, ...def.spot } } : {}),
           nodeIndex: nodeIdx,
         });
       }
@@ -1104,7 +1145,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
               : node.worldMatrix.slice();
             const baseName = glMesh.primitives.length > 1 ? `${node.name}_p${pi}` : node.name;
             const objId = allocUniqueId(baseName);
-            scene.add(objId, prim.mesh, prim.materialIndex, {
+            scene.add(objId, skin ? withJointsOf(skin, prim.mesh) : prim.mesh, prim.materialIndex, {
               name: baseName,
               matrix: placement,
               nodeIndex: nodeIdx,
@@ -1124,9 +1165,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     }
   }
 
-  for (const rootIdx of (activeSceneDef?.nodes ?? [])) {
-    collectSceneRoot(rootIdx);
-  }
+  if (activeSceneDef?.nodes) numberList(activeSceneDef.nodes, null, 'glTF scene nodes').forEach(collectSceneRoot);
 
   return {
     asset: json.asset ?? { version: '2.0' },

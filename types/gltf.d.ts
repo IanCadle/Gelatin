@@ -207,7 +207,6 @@ export interface GltfMeshData extends MeshData {
   morphWeights?: Float32Array;
   /** Set for points and lines; absent for triangles. */
   topology?: string;
-  primitiveMode?: number;
 }
 
 export interface GltfPrimitiveEntry {

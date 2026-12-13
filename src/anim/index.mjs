@@ -493,7 +493,7 @@ function createTargetsRig(entries) {
     },
     morphObjects(i) {
       const obj = objects[i];
-      return obj.morphWeights || obj.mesh?.targets ? { objects: [obj], rest: obj.morphWeights ?? [] } : null;
+      return obj.morphWeights || obj.mesh?.targets || obj.mesh?.morphTargets ? { objects: [obj], rest: obj.morphWeights ?? [] } : null;
     },
     apply(viewer) {
       for (let i = 0; i < count; i++) {
