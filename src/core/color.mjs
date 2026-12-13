@@ -1,6 +1,6 @@
 // The one colour reader. Everything comes out as linear-light [r, g, b].
 import { clamp } from './math.mjs';
-import { closestName, tell } from './names.mjs';
+import { didYouMean, tell } from './names.mjs';
 
 export const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 export const linearToSrgb = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055);
@@ -96,9 +96,8 @@ export function parseColorLinear(input, fallback = null, where = 'color') {
     }
     return c.slice(0, 3);
   }
-  const near = typeof input === 'string' ? closestName(input, Object.keys(CSS_COLORS)) : null;
   const shown = typeof input === 'object' ? `[${Array.from(input)}]` : typeof input === 'string' ? `"${input}"` : String(input);
-  tell(where, 'INVALID_COLOR', `${shown} is not a colour.${near ? ` Did you mean "${near}"?` : ''}`);
+  tell(where, 'INVALID_COLOR', `${shown} is not a colour.${didYouMean(input, Object.keys(CSS_COLORS))}`);
   return fallback;
 }
 

@@ -1,6 +1,6 @@
 // Reading what the caller wrote: option values, misspelled names and references to nodes.
 
-import { closestName, splitDottedId } from '../core/index.mjs';
+import { didYouMean, splitDottedId } from '../core/index.mjs';
 
 export const NUMBER = { type: 'number' };
 export const POSITIVE = { type: 'number', above: 0 };
@@ -15,11 +15,6 @@ export const listOf = (...values) => ({ type: 'choices', values });
 export const isNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 export const isNumbers = (v, length) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === length
   && Array.prototype.every.call(v, isNumber);
-
-export function didYouMean(word, names) {
-  const near = closestName(word, names);
-  return near === null ? '' : ` Did you mean "${near}"?`;
-}
 
 // null when the value is fine, otherwise what it should have been
 function wantedValue(spec, value) {

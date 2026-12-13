@@ -1,7 +1,7 @@
 // Materials: the one list of setting names, the one set of defaults, and the one rule for the draw layer.
 import { parseColorAlpha, parseColorLinear, warnAboveWhite } from './color.mjs';
 import { clamp } from './math.mjs';
-import { closestName, tell, warnUnknownKeys } from './names.mjs';
+import { didYouMean, tell, warnUnknownKeys } from './names.mjs';
 
 /** Draw layers, in the order of their codes in packed instance flags. */
 export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit']);
@@ -17,6 +17,9 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   'anisotropy', 'anisoMode', 'anisoAngle', 'sss', 'wind', 'windFreq',
   'uniforms', 'fieldGraph', 'sourceTag', 'extensions', 'extras',
 ]);
+
+/** The settings of a material that hold a picture. */
+export const TEXTURE_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture'];
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
 const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
@@ -52,13 +55,26 @@ export const REMOVED_MATERIAL_KEYS = /* @__PURE__ */ Object.freeze({
   thicknessTexture: UNDRAWN, anisotropyTexture: UNDRAWN,
 });
 
+/** Why `values` cannot be given to the uniforms of a defineMaterial() graph, or null. */
+export function uniformProblem(graph, values) {
+  const uniforms = graph?.uniforms ?? [], names = uniforms.map((u) => u.name);
+  for (const [name, v] of Object.entries(values)) {
+    const type = uniforms.find((u) => u.name === name)?.type, got = `got ${typeof v === 'number' ? v : JSON.stringify(v)}.`;
+    if (!type) return `there is no uniform "${name}" (it has: ${names.join(', ') || 'none'}).${didYouMean(name, names)}`;
+    if (type === 'bool') { if (typeof v !== 'boolean') return `uniform "${name}" is true or false, ${got}`; continue; }
+    const n = type === 'f32' ? 1 : Number(type.slice(3)), list = Array.isArray(v) || ArrayBuffer.isView(v);
+    const ok = typeof v === 'number' ? Number.isFinite(v) : n > 1 && list && v.length === n && Array.prototype.every.call(v, Number.isFinite);
+    if (!ok) return `uniform "${name}" takes ${n === 1 ? 'a finite number' : `${n} finite numbers`}, ${got}`;
+  }
+  return null;
+}
+
 // Where a problem with one setting goes: to the console under the material's name, or to `report`.
 const places = (m, report) => (key) => (report ? (code, text) => report({ code, key, text }) : `material "${m.id ?? m.name ?? 'unnamed'}" ${key}`);
 
 const oneOf = (value, names, where, code = 'INVALID_NAME') => {
   if (value == null || names.includes(value)) return value ?? null;
-  const near = closestName(value, names);
-  tell(where, code, `"${value}" does not exist (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+  tell(where, code, `"${value}" does not exist (valid: ${names.join(', ')}).${didYouMean(value, names)}`);
   return null;
 };
 
@@ -98,7 +114,7 @@ const code = (value, table, where) => {
  * every layer but cutout. Opacity is 1 on the opaque layer.
  *
  * With `report`, nothing is printed: it gets { code, key, text } for each problem. The codes are UNKNOWN, NON_FINITE_VALUE, RANGE,
- * INVALID_COLOR, AMBIGUOUS_COLOR, INVALID_NAME and INVALID_LAYER.
+ * INVALID_COLOR, AMBIGUOUS_COLOR, INVALID_NAME, INVALID_LAYER and INVALID_UNIFORM.
  */
 export function normalizeMaterial(desc = {}, report = null) {
   const m = desc ?? {}, at = places(m, report);
@@ -126,6 +142,13 @@ export function normalizeMaterial(desc = {}, report = null) {
     warnAboveWhite(c, m[key], at(key));
     return c.map((v) => Math.min(v, 1));
   };
+
+  // Uniforms that the graph cannot take are left out, so it uses its own defaults.
+  const uniforms = m.uniforms && m.fieldGraph ? Object.fromEntries(Object.entries(m.uniforms).filter(([key, v]) => {
+    const bad = uniformProblem(m.fieldGraph, { [key]: v });
+    if (bad) tell(at('uniforms'), 'INVALID_UNIFORM', `${bad} The default is used.`);
+    return !bad;
+  })) : null;
 
   const layer = materialLayer(m, report);
   const glass = layer === 'glass', water = layer === 'water';
@@ -187,7 +210,7 @@ export function normalizeMaterial(desc = {}, report = null) {
     wind: num('wind', 0, 0, Infinity),
     windFreq: num('windFreq', 1.25, 0, Infinity),
 
-    uniforms: m.uniforms ?? null,
+    uniforms,
     fieldGraph: m.fieldGraph ?? null,
   };
 }

@@ -1,9 +1,10 @@
 // @gelatin/engine/viewer/software: draws a scene on the processor, for Node, tests, agents and browsers without a GPU.
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
-import { AOV_MODES, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
+import { AOV_MODES, aovName, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
+import { asScene } from '../gpu/live-scene.mjs';
 import { OCEAN_WAVES } from '../gpu/shaders.mjs';
 import { OrbitCameraController } from './camera.mjs';
-import { aovName, asScene, FallbackRenderer, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
+import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
 
 // What a vertex carries: clip position (4), world position (3), normal (3), uv (2), uv of the image (2), curvature, cavity, thickness, colour (4).
@@ -16,8 +17,8 @@ const WHITE = [1, 1, 1, 1];
 const IMAGES = /* @__PURE__ */ new Map(); // ponytail: images stay until the page closes; give each renderer its own list if pages come to load many
 
 /** The pixels of an item's colour image, or null when it has none or they are still loading. `loading` collects what to wait for. */
-function imageOf(scene, item, loading) {
-  const source = openTexture('software', scene, item);
+function imageOf(scene, item, loading, errors) {
+  const source = openTexture('software', scene, item, errors);
   if (!source) return null;
   const { width, height, srgb } = source;
   if (source.rgba) return { rgba: source.rgba, width, height, srgb };
@@ -31,12 +32,13 @@ function imageOf(scene, item, loading) {
       context.drawImage(bitmap, 0, 0);
       Object.assign(image, { rgba: context.getImageData(0, 0, canvas.width, canvas.height).data, width: canvas.width, height: canvas.height });
     };
-    const failed = (error) => source.fail(error?.message ?? String(error));
+    const failed = (error) => { image.error = error?.message ?? String(error); source.fail(image.error); };
     if (source.bitmap) try { read(source.bitmap); } catch (error) { failed(error); }
-    else if (typeof createImageBitmap === 'undefined') source.fail('only a browser can decode it; pass { rgba, width, height }');
+    else if (typeof createImageBitmap === 'undefined') failed('only a browser can decode it; pass { rgba, width, height }');
     else image.loading = source.load().then(read).catch(failed);
   }
   const image = IMAGES.get(source.key);
+  if (image.error) source.fail(image.error);
   if (image.loading) loading?.push(image.loading);
   return image.rgba ? image : null;
 }
@@ -145,6 +147,15 @@ function ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, pi
   else c.fill(mode === AOV_MODES.roughness ? rough : mode === AOV_MODES.cavity ? ao : clamp(1 - Math.log2(1 + 0.18 * distance) * 0.14, 0, 1));
 }
 
+/** Everything in a scene that can be seen, ready to draw. */
+function readItems(scene) {
+  const seen = (entry) => entry?.mesh?.positions?.length && entry.visible !== false;
+  return [
+    ...(scene.objects ?? []).flatMap((entry, i) => (seen(entry) ? [readObject(scene, entry, i)] : [])),
+    ...(scene.scatterLayers ?? []).flatMap((entry, i) => (seen(entry) && entry.records?.byteLength ? readScatter(scene, entry, i) : [])),
+  ];
+}
+
 /**
  * Draw a scene. The same scene, camera and time always give the same picture, on every computer.
  * Returns { width, height, rgba, depth, pickIds, normals, idMap, camera, stats }; `depth` is metres in front of the camera.
@@ -171,12 +182,10 @@ export function renderSoftware(input, camera = null, opts = {}) {
     for (let i = 0; i < picture.length; i++) picture[i] = back[i % 3];
   }
 
-  const items = [];
-  (scene.objects ?? []).forEach((entry, i) => { if (entry?.mesh?.positions && entry.mesh.indices && entry.visible !== false) items.push(readObject(scene, entry, i)); });
-  (scene.scatterLayers ?? []).forEach((entry, i) => { if (entry?.mesh && entry.visible !== false) items.push(...readScatter(scene, entry, i)); });
+  const items = readItems(scene);
   for (const item of items) {
     if (!idMap.has(item.pickId)) idMap.set(item.pickId, { id: item.id, name: item.name, layer: item.layer, objectIndex: item.index });
-    item.image = imageOf(scene, item, opts.loading);
+    item.image = imageOf(scene, item, opts.loading, opts.errors);
   }
 
   const P = new Float64Array(STRIDE), texel = [1, 1, 1, 1], albedo = [0, 0, 0], glowing = [0, 0, 0];
@@ -233,8 +242,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
 
   /** Draw the front, the back or both sides of one copy of an item. */
   const draw = (item, copy, kind, sides) => {
-    const { mesh } = item.entry, { indices } = mesh;
-    if (mesh.topology && !mesh.topology.startsWith('triangle')) return; // lines and points have no area to fill
+    const { mesh } = item.entry, indices = indicesOf(mesh);
+    if (!isFilled(item.entry.topology ?? mesh.topology)) return;
     const placed = placeVertices(item, copy, env, cam, time), { data } = placed, mirrored = isMirrored(copy?.matrix ?? item.matrix);
     const total = Math.floor((mesh.indexCount ?? indices.length) / 3);
     stats.trianglesSubmitted += total;
@@ -369,6 +378,7 @@ export class SoftwareRenderer extends FallbackRenderer {
     this._context = this.canvas?.getContext('2d') ?? null;
     if (this.canvas && !this._context) throw new Error('This canvas cannot be drawn on with 2D commands.');
     this.resize(this.canvas?.width || 320, this.canvas?.height || 240);
+    this.initialized = true;
     return this;
   }
 
@@ -379,18 +389,17 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.renderHeight = Math.max(1, Math.round(this.height * scale));
   }
 
-  _changed(what, _target, patch) {
-    if (what !== 'material' || patch?.baseColorTexture == null) return;
+  _changed(what, m, patch) {
+    if (what !== 'dressed' || patch.baseColorTexture == null) return;
     // The same canvas may hold a new picture, so an image that is set again is read again.
-    IMAGES.delete(openTexture('software', this.scene, { id: 'updateTexture', material: patch })?.key);
+    IMAGES.delete(openTexture('software', this.scene, { id: m.id, material: patch })?.key);
   }
 
   render(camera, time = 0) {
-    if (this._disposed) return false;
-    const loading = [];
-    this.frame = renderSoftware(this.scene, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, loading });
-    this._loading = loading;
-    this._frameTimeMs = this.frame.stats.renderTimeMs;
+    if (this.disposed) return false;
+    const started = performance.now();
+    this.frame = renderSoftware(this.scene, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors });
+    this._drawn(started, 1, this.frame.stats.trianglesRasterized);
     if (!this._context) return true;
     const picture = new ImageData(this.frame.rgba, this.renderWidth, this.renderHeight);
     if (this.renderWidth === this.width && this.renderHeight === this.height) { this._context.putImageData(picture, 0, 0); return true; }
@@ -402,29 +411,24 @@ export class SoftwareRenderer extends FallbackRenderer {
     return true;
   }
 
-  /** Images are first asked for when a frame needs them, so draw once before waiting. */
-  whenTexturesReady() { return Promise.all(this._loading ?? []).then(() => {}); }
+  async whenTexturesReady() {
+    const loading = [];
+    for (const item of readItems(this.scene)) imageOf(this.scene, item, loading, this._errors);
+    await Promise.all(loading);
+  }
 
+  /** What the last frame shows at a pixel. */
   async pickAt(x, y) {
-    const px = clamp(Math.floor(x || 0), 0, this.width - 1), py = clamp(Math.floor(y || 0), 0, this.height - 1), f = this.frame;
-    if (!f) return this._hit(px, py);
-    const sx = Math.min(f.width - 1, Math.floor((px + 0.5) / this.width * f.width)), sy = Math.min(f.height - 1, Math.floor((py + 0.5) / this.height * f.height)), i = sy * f.width + sx;
-    const found = f.idMap.get(f.pickIds[i]);
-    if (!found) return this._hit(px, py);
-    const cam = f.camera, v = cam.view, tall = Math.tan(cam.fovY / 2), a = (2 * (sx + 0.5) / f.width - 1) * tall * cam.aspect, b = (1 - 2 * (sy + 0.5) / f.height) * tall, depth = f.depth[i];
-    return this._hit(px, py, { ...found, pickId: f.pickIds[i], index: found.objectIndex }, {
-      depth, normal: Array.from(f.normals.subarray(i * 3, i * 3 + 3)),
-      worldPos: cam.eye.map((e, k) => e + depth * (v[k * 4] * a + v[k * 4 + 1] * b - v[k * 4 + 2])),
-    });
+    const [px, py] = this._pixel(x, y), blocked = this._blocked(), f = this.frame;
+    if (blocked) return this._miss(px, py, blocked);
+    const id = f.pickIds[Math.min(f.height - 1, Math.floor((py + 0.5) / this.height * f.height)) * f.width + Math.min(f.width - 1, Math.floor((px + 0.5) / this.width * f.width))];
+    return id ? this._hit(px, py, id, this._world.picked(id)) : this._miss(px, py);
   }
 
-  getTelemetry() {
-    const { trianglesRasterized = 0 } = this.frame?.stats ?? {};
-    return { ...super.getTelemetry(), renderWidth: this.renderWidth, renderHeight: this.renderHeight, drawCalls: this.frame ? 1 : 0, triangles: trianglesRasterized, instances: this.frame?.idMap.size ?? 0 };
-  }
+  getTelemetry() { return { ...super.getTelemetry(), renderWidth: this.renderWidth, renderHeight: this.renderHeight }; }
 
   dispose() {
-    this._disposed = true;
+    this.disposed = true; this.initialized = false;
     this.frame = this._context = this._small = null;
   }
 }

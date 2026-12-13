@@ -1,15 +1,16 @@
 // WebGpuCinemaRenderer: the frame graph, its settings, and the calls that load and change a scene.
 // What is in the scene lives in gpu-scene.mjs, pictures in material-textures.mjs, pipelines in pipelines.mjs.
-import { clamp, ENV_MODES, mat4, MAX_CLUSTER_LIGHTS, normalizeEnvironment, vec3, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { aovName, clamp, ENV_MODES, mat4, MAX_CLUSTER_LIGHTS, normalizeEnvironment, vec3, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 import { bakeProceduralMaterialArrays } from './pbr-baker.mjs';
 import { createDefaultHdriFallback, createHdriEnvironment } from './hdri.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
-import { homeOf, MaterialTextures, TEXTURE_SLOTS } from './material-textures.mjs';
+import { asScene, SceneEdits } from './live-scene.mjs';
+import { homeOf, MaterialTextures } from './material-textures.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { BLEND, Pipelines, shaderProblem } from './pipelines.mjs';
-import { hint } from './scene-records.mjs';
+import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 import { AOV_MODES, BLOOM_UNIFORM_BYTES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders.mjs';
 
 const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
@@ -25,16 +26,8 @@ const KNOWN_OPTIONS = new Set([
   'onDeviceRestored', 'onNeedsFrame', 'picking', 'debug', 'maxDpr',
 ]);
 
-const warn = (text) => { warnOnce(text); return false; };
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const distance2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
-
-/** A scene from anything `setScene` takes: a scene, a list of objects, one mesh, or nothing. */
-function asScene(input) {
-  if (input == null) return { objects: [] };
-  if (Array.isArray(input)) return { objects: input };
-  return input.positions ? { objects: [{ id: 'mesh_0', mesh: input }] } : input;
-}
 
 function freePass(entry) {
   const made = entry.resources;
@@ -42,11 +35,11 @@ function freePass(entry) {
   else destroyAll([...(made?.buffers ?? []), ...(made?.textures ?? [])]);
 }
 
-export class WebGpuCinemaRenderer {
+export class WebGpuCinemaRenderer extends SceneEdits {
   constructor(opts = {}) {
+    super();
     this.swapFormat = 'bgra8unorm';
     this.width = this.height = 1;
-    this.initialized = this.disposed = this.deviceLost = false;
     this.canvas = this.context = this.adapter = this.device = this.pbrBaker = null;
     // Everything a caller can set. Setters only write here, frames read from here, and so does a renderer that lost its graphics card.
     this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536 };
@@ -54,14 +47,14 @@ export class WebGpuCinemaRenderer {
     this._readOptions(opts);
     this._passes = Object.fromEntries(KINDS.map((k) => [k, new Map()]));
     this._shadowBounds = new Map();
-    this._world = this._textures = this._pipes = null;
+    this._textures = this._pipes = null;
     this._rt = {}; this._bg = {};
     this._hdri = this._hdriFallback = null; this._hdriLoad = 0; this._hdriOptions = {}; this._hdriReady = Promise.resolve(null);
     this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
-    this._frame = this._time = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._shadowArea = null;
+    this._time = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = null;
     this._pickQueue = Promise.resolve(); this._recovery = null;
     this._lightData = new Float32Array(MAX_CLUSTER_LIGHTS * 16); this._lightMatrices = new Float32Array(MAX_LOCAL_SHADOWS * 16);
-    this._lightsDirty = true; this._localShadows = 0;
+    this._localShadows = 0;
     this._frameData = new ArrayBuffer(FRAME_UNIFORM_BYTES);
     this._fF = new Float32Array(this._frameData); this._fU = new Uint32Array(this._frameData);
     this._cullData = new ArrayBuffer(CULL_UNIFORM_BYTES);
@@ -98,7 +91,6 @@ export class WebGpuCinemaRenderer {
   get frameIndex() { return this._frame; }
   /** The environment in use, with every setting filled in. */
   get environment() { return this._settings.environment; }
-  get lightCount() { return this._settings.lights.length; }
   getMainSceneBindGroupLayout() { return this._pipes?.layouts.mainScene ?? null; }
   getMainSceneBindGroup() { return this._bg.mainScene ?? null; }
   getFrameBuffer() { return this._frameBuffer ?? null; }
@@ -311,26 +303,16 @@ export class WebGpuCinemaRenderer {
     return this._setPost('ssr', enabled);
   }
 
-  setLights(lights = []) {
-    const list = Array.isArray(lights) ? lights : [];
-    if (list.length > MAX_CLUSTER_LIGHTS) warnOnce(`The scene has ${list.length} lights; the first ${MAX_CLUSTER_LIGHTS} are used.`);
-    this._settings.lights = list.slice(0, MAX_CLUSTER_LIGHTS); this._lightsDirty = true;
-    if (list.length > MAX_UNIFORM_LIGHTS) this._pipes?.start(['cl']);
+  setLights(lights) {
+    super.setLights(lights);
+    if (this.lightCount > MAX_UNIFORM_LIGHTS) this._pipes?.start(['cl']);
   }
-  /** Change light `index`, or add one at the end of the list. */
-  updateLight(index, patch) {
-    const list = this._settings.lights;
-    if (!Number.isInteger(index) || index < 0 || index > list.length || index >= MAX_CLUSTER_LIGHTS) return warn(`updateLight(${index}): the scene has ${list.length} lights.`);
-    list[index] = { ...list[index], ...patch }; this._lightsDirty = true;
-    return true;
-  }
-  updateLights(a, b) { return typeof a === 'number' ? this.updateLight(a, b) : this.setLights(a); }
 
+  /** What the picture shows: one of AOV_MODES, by name in any case or by number. False for a name that is none of them. */
   setAOVMode(mode) {
-    const name = typeof mode === 'number' ? AOV_NAMES[clamp(mode | 0, 0, 7)] : AOV_NAMES.find((k) => k.toLowerCase() === String(mode).toLowerCase());
-    if (!name) return warn(`Unknown AOV mode "${mode}" (valid: ${AOV_NAMES.join(', ')}).${hint(mode, AOV_NAMES)}`);
-    this._settings.aov = AOV_MODES[name];
-    return true;
+    const name = aovName(mode);
+    if (name) this._settings.aov = AOV_MODES[name];
+    return Boolean(name);
   }
 
   // --- the scene ---
@@ -375,83 +357,11 @@ export class WebGpuCinemaRenderer {
     return this._textures ? [...this._textures.errors] : [];
   }
 
-  /** The record of an object by pick id, id or name, or undefined after a warning that names `call`. */
-  _object(ref, call) {
-    const all = this._world?.records, r = all?.find(ref);
-    if (!r) warn(all ? `Unknown object "${ref}" in ${call}.${typeof ref === 'number' ? ' A number is a pick id, not a position in the list.' : hint(ref, [...all.byId.keys(), ...all.byName.keys()])}` : `${call} before init.`);
-    return r;
-  }
-
-  /** Add a copy of `object` to the scene. False, with a warning that says why, when it cannot be added. */
-  addObject(object) { return this._world ? this._world.add(object) : warn('addObject before init.'); }
-  removeObject(ref) {
-    const r = this._object(ref, 'removeObject');
-    if (r) this._world.remove(r);
-    return Boolean(r);
-  }
-  /** Move an object: 16 numbers, or any of `{ pos, rot, quat, scale, matrix }`. What is left out keeps its value. */
-  updateTransform(ref, transform) {
-    const r = this._object(ref, 'updateTransform');
-    return r ? this._world.move(r, transform) : false;
-  }
-  /** Move many objects: `[{ id, pos, rot, quat, scale, matrix }]`. Returns how many were moved. */
-  updateTransforms(list) {
-    let moved = 0;
-    for (const t of list) { const r = this._object(t.id, 'updateTransforms'); if (r && this._world.move(r, t)) moved++; }
-    return moved;
-  }
-  setVisible(ref, visible) {
-    const r = this._object(ref, 'setVisible');
-    if (r) this._world.show(r, Boolean(visible));
-    return Boolean(r);
-  }
-  setMesh(ref, mesh) {
-    const r = this._object(ref, 'setMesh');
-    if (!r) return false;
-    if (!mesh?.positions?.length) return warn(`setMesh("${ref}") needs a mesh with positions.`);
-    this._world.setMesh(r, mesh);
-    return true;
-  }
-  updateMorphWeights(ref, weights) {
-    const r = this._object(ref, 'updateMorphWeights');
-    return r ? this._world.setMorph(r, weights) : false;
-  }
-  /** `ref`: a place in `scene.skins`, a skin's id or name, or the id of the object that wears it. */
-  updateSkinMatrices(ref, matrices) { return this._world ? this._world.updateSkin(ref, matrices) : warn('updateSkinMatrices before init.'); }
-
-  /** `ref`: an object's id, which changes the material of that object alone, or a material's id, name or index. */
-  updateMaterial(ref, patch) { return this._world ? this._world.updateMaterial(ref, patch) : warn('updateMaterial before init.'); }
-  setUniform(ref, name, value) {
-    return this._world ? this._world.updateMaterial(ref, { uniforms: typeof name === 'object' && name ? name : { [name]: value } }, 'setUniform') : warn('setUniform before init.');
-  }
-  /** `setTexture(ref, source)` sets the colour map; `setTexture(ref, slot, source)` any map. A null source takes it away. */
-  setTexture(ref, slot, source) {
-    if (source === undefined) {
-      if (TEXTURE_SLOTS.includes(slot)) return warn(`setTexture("${ref}", "${slot}") needs a picture, or null to take the old one away.`);
-      source = slot; slot = 'baseColorTexture';
-    }
-    if (!TEXTURE_SLOTS.includes(slot)) return warn(`setTexture: unknown slot "${slot}" (valid: ${TEXTURE_SLOTS.join(', ')}).${hint(slot, TEXTURE_SLOTS)}`);
-    return this._world ? this._world.updateMaterial(ref, { [slot]: source }, 'setTexture') : warn('setTexture before init.');
-  }
-
   // --- shadow area ---
 
   /** Let the sun's shadows cover things the scene does not know, such as meshlets. `getBounds` returns `{ center, radius }` or null. */
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); }
   unregisterShadowBounds(id) { this._shadowBounds.delete(id); }
-
-  _shadowSphere() {
-    const box = this._world.shadowBox(), lo = [...box.lo], hi = [...box.hi];
-    for (const getBounds of this._shadowBounds.values()) {
-      const b = getBounds();
-      if (b && b.radius > 0) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.center[k] - b.radius); hi[k] = Math.max(hi[k], b.center[k] + b.radius); }
-    }
-    if (!(lo[0] <= hi[0])) return { center: [0, 0, 0], radius: 30 };
-    return { center: [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2), radius: Math.max(0.05, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2) };
-  }
-
-  /** Whether the sun's shadows reached this point in the last frame; null when there was no frame or no sun shadow. */
-  isInShadowRange(point) { return this._shadowArea ? vec3.dist(point, this._shadowArea.center) <= this._shadowArea.radius : null; }
 
   // --- targets and bind groups ---
 
@@ -595,7 +505,7 @@ export class WebGpuCinemaRenderer {
   addRenderPass(idOrDesc, opts) { return this._addPass('render', idOrDesc, opts); }
   addShadowPass(idOrDesc, opts) { return this._addPass('shadow', idOrDesc, opts); }
   /** For custom passes that read the material table: the place of `scene.materials[index]` in it and its settings, or null. */
-  sceneMaterial(index) { const m = this._world?.materialAt(index); return m ? { slot: m.slot, look: m.look } : null; }
+  sceneMaterial(index) { const m = this._world?.findMaterial(index); return m ? { slot: m.slot, look: m.look } : null; }
   /** Let pickAt() see what a custom pass draws. `resolvePick(pickId)` says what an id of its own stands for. */
   addPickPass(idOrDesc, opts) { return this._addPass('pick', idOrDesc, opts); }
 
@@ -609,14 +519,6 @@ export class WebGpuCinemaRenderer {
   _working(kind) { return [...this._passes[kind].values()].filter((p) => !p.broken); }
 
   // --- a frame ---
-
-  /** The matrix of one sun shadow map: a box around `center`, moved in whole texels so that edges do not shimmer. */
-  _sunMatrix(center, radius, sun, up, back, near, far, out) {
-    mat4.lookAt([center[0] + sun[0] * back, center[1] + sun[1] * back, center[2] + sun[2] * back], center, up, this._view);
-    mat4.ortho01(-radius, radius, -radius, radius, near, far, this._projection); mat4.multiply(this._projection, this._view, out);
-    const half = this._shadowSize / 2;
-    for (const k of [12, 13]) out[k] = Math.round(out[k] * half) / half;
-  }
 
   /** Work out the camera, the sun's shadow boxes and the light list, and upload them. Returns where the camera is. */
   _writeFrame(cam, time, viewport) {
@@ -646,21 +548,12 @@ export class WebGpuCinemaRenderer {
     this._lastPose = { eye: [...eye], ahead };
 
     // Two sun shadow maps: a sharp one near what the camera looks at, and a wide one over the scene or, when that is large, over the view.
-    const { center, radius } = this._shadowSphere();
-    // `full` reaches all that casts a shadow and what the camera looks at. `most` is how far the wide map may reach before it gets
-    // too coarse for this distance. Between one and two times that, its centre moves from the scene to the view.
-    const full = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4));
-    const most = e.shadowRange > 0 ? Math.max(0.08, e.shadowRange * 1.4) : clamp(distance * 1.85, 70, 180), farR = e.shadowRange > 0 ? most : Math.min(full, most);
-    const nearR = Math.min(farR * 0.5, e.shadowRange > 0 ? e.shadowRange * 0.5 : clamp(distance * 0.6, 10, 38));
-    const focus = Math.min(distance, farR * 0.65, Math.max(nearR * 0.72, distance - nearR * 0.35)), farCenter = vec3.lerp(center, along(Math.min(distance, farR * 0.65)), clamp(full / most - 1, 0, 1));
-    const [sun0, sun1] = this._sunMatrices;
-    this._shadowArea = shadow > 0.001 ? { center: farCenter, radius: farR } : null;
-    if (this._shadowArea) {
-      const side = Math.abs(sun[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0], back0 = Math.max(farR * 2.5, nearR * 4.5), back1 = Math.max(farR * 2.6, Math.min(Math.max(0.08, radius) * 1.5, 450));
-      this._sunMatrix(along(focus), nearR, sun, side, back0, Math.max(0.02, back0 * 0.04), back0 * 2.25, sun0);
-      this._sunMatrix(farCenter, farR, sun, side, back1, Math.max(0.05, back1 * 0.05), back1 * 2.5, sun1);
-      extractReversedZFrustumPlanes(sun0, this._sunPlanes[0]); extractReversedZFrustumPlanes(sun1, this._sunPlanes[1]);
-    }
+    const [sharp, wide] = sunAreas(shadowSphere(this._world.shadowBox(), this._shadowBounds.values()), eye, target, e.shadowRange), [sun0, sun1] = this._sunMatrices;
+    this._shadowArea = shadow > 0.001 ? wide : null;
+    if (this._shadowArea) [sharp, wide].forEach((area, k) => {
+      sunMatrix(area, sun, this._shadowSize, mat4.ortho01, this._sunMatrices[k]);
+      extractReversedZFrustumPlanes(this._sunMatrices[k], this._sunPlanes[k]);
+    });
     extractReversedZFrustumPlanes(steady, this._frustum);
 
     const f = this._fF, u = this._fU, smooth = s.aov === 0, hdri = this._hdri?.isActive ? this._hdri : null;
@@ -674,12 +567,12 @@ export class WebGpuCinemaRenderer {
     ], 48);
     u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = this._frame;
     for (let k = 0; k < 3; k++) { const b = e.softboxes[k]; f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], 100 + k * 8); }
-    f.set([this._shadowSize, clamp(nearR * 0.0018, 0.00012, 0.036), 0.00055, shadow], 124);
+    f.set([this._shadowSize, clamp(sharp.radius * 0.0018, 0.00012, 0.036), 0.00055, shadow], 124);
     if (this._lightsDirty) this._writeLights();
     f.set(this._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
     f.set(sun0, 256); f.set(sun1, 272);
     f.set([
-      focus + nearR * 0.85, clamp(farR * 0.002, 0.00015, 0.068), 0.00075, nearR * 0.3,
+      sharp.ahead + sharp.radius * 0.85, clamp(wide.radius * 0.002, 0.00015, 0.068), 0.00075, sharp.radius * 0.3,
       Number((s.ssao || s.ssgi) && smooth), s.ssao ? e.ssaoStrength : 0, s.ssgi ? e.ssgiStrength : 0, e.ssaoRadius,
     ], 288);
     f.set(this._prevViewProj, 296);
@@ -688,7 +581,7 @@ export class WebGpuCinemaRenderer {
       this._has('ssr') ? e.ssrStrength : 0, taa ? (this._taaReset ? 1 : 0.1) : 0, jx, jy,
     ], 312);
     this.device.queue.writeBuffer(this._frameBuffer, 0, this._frameData);
-    this._farTexel = (2 * farR) / Math.max(this._shadowSize, 256);
+    this._farTexel = (2 * wide.radius) / Math.max(this._shadowSize, 256);
     return eye;
   }
 
@@ -956,14 +849,13 @@ export class WebGpuCinemaRenderer {
 
   /** What was drawn at this pixel. `reason` says why a miss means nothing: no picture was looked at. */
   pickAt(x, y) {
-    const next = this._pickQueue.then(() => this._pick(clamp(Math.floor(x) || 0, 0, this.width - 1), clamp(Math.floor(y) || 0, 0, this.height - 1)));
+    const next = this._pickQueue.then(() => this._pick(...this._pixel(x, y)));
     this._pickQueue = next.catch(() => { /* the caller of this pick is told; the next one goes on */ });
     return next;
   }
 
   async _pick(x, y) {
-    const miss = (reason) => ({ hit: false, pickId: 0, objectId: null, id: null, name: null, layer: null, objectIndex: -1, x, y, ...(reason ? { reason } : {}) });
-    const blocked = () => (this.disposed ? 'the renderer is disposed' : this.deviceLost ? 'the graphics card is lost' : !this.initialized ? 'the renderer is not ready' : this._frame === 0 ? 'no frame was drawn yet' : null);
+    const blocked = () => this._blocked(), miss = (reason) => this._miss(x, y, reason);
     if (blocked()) return miss(blocked());
     this._sync();
     await this._pipes.start([...new Set([...this._world.lists.pick.map((it) => it.pipe), ...this._world.scatter.map((s) => s.pick)])]);
@@ -1000,8 +892,7 @@ export class WebGpuCinemaRenderer {
     if (!pickId) return miss();
     let found = w.picked(pickId);
     for (const c of passes) found ??= c.resolvePick?.(pickId) ?? null;
-    const id = found?.id ?? null;
-    return { hit: true, pickId, name: id, layer: null, objectIndex: -1, ...found, id, objectId: id, x, y };
+    return this._hit(x, y, pickId, found);
   }
 
   // --- numbers and the end ---

@@ -1,7 +1,7 @@
 // Sky, sun, fog and post settings: presets, names, defaults.
 import { parseColorLinear } from './color.mjs';
 import { vec3 } from './math.mjs';
-import { closestName, tell, warnUnknownKeys } from './names.mjs';
+import { didYouMean, tell, warnOnce, warnUnknownKeys } from './names.mjs';
 
 /** Most lights a scene can have; the WebGPU clustered-light buffer is sized for it. */
 export const MAX_CLUSTER_LIGHTS = 256;
@@ -11,6 +11,13 @@ export const ENV_MODES = /* @__PURE__ */ Object.freeze({ coastal: 0, outdoor: 0,
 
 /** What a renderer can show: the finished picture, or one of its ingredients. The numbers are the shaders' codes. */
 export const AOV_MODES = /* @__PURE__ */ Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
+
+/** The AOV_MODES name that `mode` (a name in any case, or a number) stands for, or null after a warning. */
+export function aovName(mode) {
+  const names = Object.keys(AOV_MODES), name = names[mode] ?? names.find((n) => n.toLowerCase() === String(mode).toLowerCase());
+  if (!name) warnOnce(`Unknown AOV mode "${mode}" (valid: ${names.join(', ')}).${didYouMean(mode, names)}`);
+  return name ?? null;
+}
 
 /** Unit vector towards the sun. Elevation is degrees above the horizon; azimuth 0 is +Z and 90 is +X. */
 export function sunDirFromAngles(elevation, azimuth) {
@@ -86,8 +93,8 @@ export function normalizeEnvironment(input = null, current = null, report = null
   warnUnknownKeys(e, ENVIRONMENT_KEYS, report ? (code, text, key) => at(key)(code, text) : 'environment', REMOVED_ENVIRONMENT_KEYS);
   let name = e.preset ?? null;
   if (name !== null && !Object.hasOwn(ENVIRONMENT_PRESETS, name)) {
-    const names = Object.keys(ENVIRONMENT_PRESETS), near = closestName(name, names);
-    tell(at('preset'), 'INVALID_ENVIRONMENT', `"${name}" does not exist (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+    const names = Object.keys(ENVIRONMENT_PRESETS);
+    tell(at('preset'), 'INVALID_ENVIRONMENT', `"${name}" does not exist (valid: ${names.join(', ')}).${didYouMean(name, names)}`);
     name = null;
   }
   const base = name === null && current ? current : { ...COMMON, ...ENVIRONMENT_PRESETS[name ?? DEFAULT_PRESET] };
