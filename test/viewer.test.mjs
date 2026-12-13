@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, devices, log } from './helpers/fake-gpu.mjs';
-import { geom, mountViewer, packCompactScatter, stablePickId } from '../src/index.mjs';
+import { defineGelatinElement, geom, mountViewer, packCompactScatter, stablePickId } from '../src/index.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });
@@ -198,4 +198,34 @@ test('after dispose() every call is a harmless no', async () => {
   assert.equal(await v.setScene(scene()), null);
   assert.equal((await v.pickAt(1, 1)).hit, false);
   v.dispose();
+});
+
+test('<gelatin-viewer src="x.json"> shows a scene file, and builds a document of the planner first', async (t) => {
+  const files = {
+    'scene.json': { environment: 'studio', objects: [{ id: 'tile', mesh: { positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2] } }] },
+    'plan.json': { schema: 'gelatin.ir.v1', base: { crate: { generator: 'bevelBox', params: { width: 1, height: 1, depth: 1 } } } },
+  };
+  const before = { HTMLElement: globalThis.HTMLElement, customElements: globalThis.customElements, fetch: globalThis.fetch, CustomEvent: globalThis.CustomEvent };
+  t.after(() => Object.assign(globalThis, before));
+  const tags = new Map(), stage = new Canvas2d(64, 48);
+  Object.assign(globalThis, {
+    HTMLElement: class {
+      isConnected = true; attributes = new Map(); events = [];
+      attachShadow() { return { querySelector: (s) => (s === '.stage' ? stage : {}) }; }
+      getAttribute(k) { return this.attributes.get(k) ?? null; } hasAttribute(k) { return this.attributes.has(k); } setAttribute(k, v) { this.attributes.set(k, v); }
+      dispatchEvent(e) { this.events.push(e); }
+    },
+    customElements: { get: (k) => tags.get(k), define: (k, c) => tags.set(k, c) },
+    CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
+    fetch: async (url) => ({ ok: true, json: async () => structuredClone(files[url]) }),
+  });
+  const Element = defineGelatinElement();
+  for (const [src, id] of [['scene.json', 'tile'], ['plan.json', 'crate']]) {
+    const el = new Element();
+    el.setAttribute('src', src); el.setAttribute('backend', 'software');
+    await el.connectedCallback();
+    assert.deepEqual(el.events.filter((e) => e.type === 'gelatin-error').map((e) => e.detail.error.message), []);
+    assert.ok(el.viewer.project(id).found, `${src} shows "${id}"`);
+    el.disconnectedCallback();
+  }
 });

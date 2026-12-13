@@ -514,6 +514,14 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   return handle;
 }
 
+/** A fetched file is a scene, or a document of the scene planner (see src/ir), which is built here. */
+async function readSceneJson(json) {
+  if (!json || Array.isArray(json) || json.objects) return json;
+  // Loaded only when needed: it brings the shape generators and the layout solver with it.
+  const { isIRDocument, materializeIRToScene } = await import('../ir/index.mjs');
+  return isIRDocument(json) ? materializeIRToScene(json) : json;
+}
+
 /**
  * Load a `<gelatin-viewer src="...">` scene URL.
  * Security note: URLs ending in `.json` are fetched as static JSON; any other URL is loaded via
@@ -521,7 +529,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
  */
 async function loadSceneSrc(src) {
   const s = String(src || '').trim(); if (!s) return null;
-  if (/\.json(\?|#|$)/i.test(s)) { const r = await fetch(s); if (!r.ok) throw new Error(`Fetch "${s}" (${r.status})`); return r.json(); }
+  if (/\.json(\?|#|$)/i.test(s)) { const r = await fetch(s); if (!r.ok) throw new Error(`Fetch "${s}" (${r.status})`); return readSceneJson(await r.json()); }
   const url = typeof window !== 'undefined' && window.location ? new URL(s, window.location.href).href : s;
   const m = await import(/* @vite-ignore */ url);
   return m.default ?? m.buildScene ?? m.createScene ?? m.scene ?? m;
