@@ -1,4 +1,6 @@
 // Checks on real triangles: is a mesh sound, and do two placed meshes really cross?
+import { mat4, transformBounds } from '../core/index.mjs';
+import { buildBVH, walkBVH } from '../sim/bvh.mjs';
 import { problem } from './util.mjs';
 
 /** Can a mesh with these problems still be drawn and tested? */
@@ -146,21 +148,35 @@ function segmentHitsTriangle(s, i, j, t) {
   return along > 1e-4 && along < 1 - 1e-4;
 }
 
-/** Triangles of a mesh that reach into a box, each as 9 coordinates followed by its own bounds. */
-function trianglesInBox(wp, idx, lo, hi) {
-  const out = [];
-  for (let i = 0; i + 2 < idx.length; i += 3) {
-    const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
-    const t = [wp[a], wp[a + 1], wp[a + 2], wp[b], wp[b + 1], wp[b + 2], wp[c], wp[c + 1], wp[c + 2]];
-    let outside = false;
-    for (let k = 0; k < 3 && !outside; k++) {
-      const min = Math.min(t[k], t[k + 3], t[k + 6]);
-      const max = Math.max(t[k], t[k + 3], t[k + 6]);
-      outside = max < lo[k] || min > hi[k];
-      t.push(min, max);
-    }
-    if (!outside) out.push(t);
+/** A triangle as 9 world coordinates followed by its own bounds. */
+function triangleAt({ tree: { positions: p, indices }, matrix: m }, i) {
+  const t = [];
+  for (let corner = 0; corner < 3; corner++) {
+    const at = indices[i + corner] * 3;
+    for (let k = 0; k < 3; k++) t.push(m[k] * p[at] + m[k + 4] * p[at + 1] + m[k + 8] * p[at + 2] + m[k + 12]);
   }
+  for (let k = 0; k < 3; k++) t.push(Math.min(t[k], t[k + 3], t[k + 6]), Math.max(t[k], t[k + 3], t[k + 6]));
+  return t;
+}
+
+/** The triangles of a shape that reach into a box in the world. `look` is told how much was looked at. */
+function trianglesInBox(shape, lo, hi, look) {
+  const { tree, slack } = shape, { bvhMin: min, bvhMax: max, triOrder } = tree;
+  const { min: [x0, y0, z0], max: [x1, y1, z1] } = transformBounds({ min: lo, max: hi }, shape.inverse);
+  const out = [];
+  let looked = 0;
+  walkBVH(tree, (node) => {
+    const i = node * 3;
+    looked++;
+    return min[i] - slack > x1 || max[i] + slack < x0 || min[i + 1] - slack > y1 || max[i + 1] + slack < y0 || min[i + 2] - slack > z1 || max[i + 2] + slack < z0 ? -1 : 0;
+  }, (start, end) => {
+    looked += end - start;
+    for (let k = start; k < end; k++) {
+      const t = triangleAt(shape, triOrder[k] * 3);
+      if (t[9] <= hi[0] && t[10] >= lo[0] && t[11] <= hi[1] && t[12] >= lo[1] && t[13] <= hi[2] && t[14] >= lo[2]) out.push(t);
+    }
+  });
+  look(looked);
   return out;
 }
 
@@ -177,28 +193,47 @@ const PROBES = [
   [0.29183, -0.47129, 0.83228],
 ];
 
-function isInside([ox, oy, oz], wp, idx) {
+/** Is a point in the world inside a shape? `look` is told how much was looked at. */
+function isInside(point, { tree, slack, inverse: toMesh }, look) {
+  const { positions: wp, indices: idx, bvhMin: min, bvhMax: max, triOrder } = tree;
+  const inverse = [0, 0, 0], from = mat4.transformPoint(toMesh, point), [ox, oy, oz] = from;
   let votes = 0;
-  for (const [dx, dy, dz] of PROBES) {
-    let hits = 0;
-    for (let i = 0; i + 2 < idx.length; i += 3) {
-      const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
-      const ax = wp[a], ay = wp[a + 1], az = wp[a + 2];
-      const e1x = wp[b] - ax, e1y = wp[b + 1] - ay, e1z = wp[b + 2] - az;
-      const e2x = wp[c] - ax, e2y = wp[c + 1] - ay, e2z = wp[c + 2] - az;
-      const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
-      const det = e1x * hx + e1y * hy + e1z * hz;
-      if (det * det <= 1e-20 * squared(e1x, e1y, e1z) * squared(e2x, e2y, e2z)) continue;
-      const f = 1 / det;
-      const sx = ox - ax, sy = oy - ay, sz = oz - az;
-      const u = f * (sx * hx + sy * hy + sz * hz);
-      if (u < 0 || u > 1) continue;
-      const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
-      const v = f * (dx * qx + dy * qy + dz * qz);
-      if (v < 0 || u + v > 1) continue;
-      if (f * (e2x * qx + e2y * qy + e2z * qz) > 0) hits++;
-    }
+  for (let probe = 0; probe < 3; probe++) {
+    const [dx, dy, dz] = PROBES[probe];
+    let hits = 0, looked = 0;
+    for (let k = 0; k < 3; k++) inverse[k] = 1 / PROBES[probe][k];
+    walkBVH(tree, (node) => {
+      let near = 0, far = Infinity;
+      looked++;
+      for (let k = 0; k < 3; k++) {
+        const p = (min[node * 3 + k] - slack - from[k]) * inverse[k], q = (max[node * 3 + k] + slack - from[k]) * inverse[k];
+        near = Math.max(near, Math.min(p, q));
+        far = Math.min(far, Math.max(p, q));
+      }
+      return near <= far ? 0 : -1;
+    }, (start, end) => {
+      looked += end - start;
+      for (let n = start; n < end; n++) {
+        const i = triOrder[n] * 3, a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+        const ax = wp[a], ay = wp[a + 1], az = wp[a + 2];
+        const e1x = wp[b] - ax, e1y = wp[b + 1] - ay, e1z = wp[b + 2] - az;
+        const e2x = wp[c] - ax, e2y = wp[c + 1] - ay, e2z = wp[c + 2] - az;
+        const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+        const det = e1x * hx + e1y * hy + e1z * hz;
+        if (det * det <= 1e-20 * squared(e1x, e1y, e1z) * squared(e2x, e2y, e2z)) continue;
+        const f = 1 / det;
+        const sx = ox - ax, sy = oy - ay, sz = oz - az;
+        const u = f * (sx * hx + sy * hy + sz * hz);
+        if (u < 0 || u > 1) continue;
+        const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+        const v = f * (dx * qx + dy * qy + dz * qz);
+        if (v < 0 || u + v > 1) continue;
+        if (f * (e2x * qx + e2y * qy + e2z * qz) > 0) hits++;
+      }
+    });
+    look(looked);
     votes += hits & 1;
+    if (votes === 2 || votes === probe - 1) break; // the third cannot change the outcome
   }
   return votes >= 2;
 }
@@ -209,17 +244,20 @@ const middleOf = (t) => [0, 1, 2].map((k) => (t[k] + t[k + 3] + t[k + 6]) / 3);
 const SAMPLES = [[0.5, 0.5, 0.5], ...[0, 1, 2, 3, 4, 5, 6, 7].map((b) => [1, 2, 4].map((bit) => (b & bit ? 0.75 : 0.25)))];
 
 /** Same box and at least one shared corner: two copies in the same place, which flicker when drawn. */
-function areCoincident(a, b, wpA, wpB) {
+function areCoincident(a, b, look) {
   const wa = a.worldBounds, wb = b.worldBounds;
   const tol = 1e-3 * Math.max(Math.hypot(...wa.size), Math.hypot(...wb.size));
   for (let k = 0; k < 3; k++) {
     if (Math.abs(wa.min[k] - wb.min[k]) > tol || Math.abs(wa.max[k] - wb.max[k]) > tol) return false;
   }
+  const wpA = worldPositions(a), wpB = worldPositions(b);
+  look((wpA.length + wpB.length) / 12);
   const step = Math.max(1, Math.floor(wpA.length / 3 / 64)) * 3;
   for (let i = 0; i + 2 < wpA.length; i += step) {
     for (let j = 0; j + 2 < wpB.length; j += 3) {
       if ((wpA[i] - wpB[j]) ** 2 + (wpA[i + 1] - wpB[j + 1]) ** 2 + (wpA[i + 2] - wpB[j + 2]) ** 2 <= 4 * tol * tol) return true;
     }
+    look(wpB.length / 12);
   }
   return false;
 }
@@ -227,58 +265,42 @@ function areCoincident(a, b, wpA, wpB) {
 /**
  * Returns a test for pairs of objects ({ mesh, matrix, worldBounds }) whose boxes overlap. The test says whether the
  * triangles cross or one mesh holds the other: 'none', 'cross', or 'coincident' for two copies in one place. A ring
- * around a post is 'none'. The whole run may look at `budget` triangles; after that the answer is 'unknown'.
+ * around a post is 'none'. The whole run may look at `budget` boxes and triangles, about two seconds; after that the
+ * answer is 'unknown'.
  */
-export function createOverlapTest(budget = 40_000_000) {
-  const placed = new Map();
-  const worldOf = (o) => placed.get(o) ?? (placed.set(o, worldPositions(o)), placed.get(o));
+export function createOverlapTest(budget = 20_000_000) {
+  const trees = new Map(), placed = new Map();
+  const look = (n) => { budget -= n; };
+  const shapeOf = (o) => {
+    if (!trees.has(o.mesh)) {
+      const tree = buildBVH(o.mesh);
+      look(10 * tree.triCount);
+      trees.set(o.mesh, { tree, slack: 1e-6 * Math.max(...tree.bvhMin.subarray(0, 3).map(Math.abs), ...tree.bvhMax.subarray(0, 3).map(Math.abs)) }); // its boxes are rounded
+    }
+    if (!placed.has(o)) placed.set(o, { ...trees.get(o.mesh), matrix: o.matrix, inverse: mat4.invert(o.matrix, new Float64Array(16)) });
+    return placed.get(o);
+  };
   return (a, b) => {
-    const idxA = a.mesh.indices, idxB = b.mesh.indices;
-    budget -= (idxA.length + idxB.length) / 3;
     if (budget < 0) return 'unknown';
-    const wpA = worldOf(a), wpB = worldOf(b);
-    if (areCoincident(a, b, wpA, wpB)) return 'coincident';
+    look(20);
+    const shapeA = shapeOf(a), shapeB = shapeOf(b);
+    if (areCoincident(a, b, look)) return 'coincident';
 
     const lo = [0, 1, 2].map((k) => Math.max(a.worldBounds.min[k], b.worldBounds.min[k]) - 1e-4);
     const hi = [0, 1, 2].map((k) => Math.min(a.worldBounds.max[k], b.worldBounds.max[k]) + 1e-4);
     const holdBoth = (at) => {
       const p = at.map((f, k) => lo[k] + f * (hi[k] - lo[k]));
-      return isInside(p, wpA, idxA) && isInside(p, wpB, idxB);
+      return isInside(p, shapeA, look) && isInside(p, shapeB, look);
     };
     if (holdBoth(SAMPLES[0])) return 'cross'; // much cheaper than looking for triangles that cross
-    const inA = trianglesInBox(wpA, idxA, lo, hi);
-    const inB = trianglesInBox(wpB, idxB, lo, hi);
 
-    // Sort B into a coarse grid over the shared box so that each triangle of A meets only its neighbours.
-    const G = inA.length * inB.length > 120_000 ? 8 : 1;
-    const cellOf = (v, k) => Math.max(0, Math.min(G - 1, Math.floor(((v - lo[k]) * G) / Math.max(hi[k] - lo[k], 1e-6))));
-    const cells = new Map();
-    const eachCell = (t, visit) => {
-      for (let x = cellOf(t[9], 0); x <= cellOf(t[10], 0); x++) {
-        for (let y = cellOf(t[11], 1); y <= cellOf(t[12], 1); y++) {
-          for (let z = cellOf(t[13], 2); z <= cellOf(t[14], 2); z++) {
-            if (visit((x * G + y) * G + z)) return true;
-          }
-        }
-      }
-      return false;
-    };
-    for (const t of inB) {
-      eachCell(t, (key) => {
-        if (cells.has(key)) cells.get(key).push(t);
-        else cells.set(key, [t]);
-      });
-    }
+    const inA = trianglesInBox(shapeA, lo, hi, look);
     for (const t of inA) {
-      const hit = eachCell(t, (key) => {
-        const list = cells.get(key) ?? [];
-        budget -= list.length;
-        return list.some((other) => trianglesCross(t, other));
-      });
-      if (hit) return 'cross';
       if (budget < 0) return 'unknown';
+      if (trianglesInBox(shapeB, [t[9], t[11], t[13]], [t[10], t[12], t[14]], look).some((other) => trianglesCross(t, other))) return 'cross';
     }
-    if ((inA.length && isInside(middleOf(inA[0]), wpB, idxB)) || (inB.length && isInside(middleOf(inB[0]), wpA, idxA))) return 'cross';
+    const [firstB] = trianglesInBox(shapeB, lo, hi, look);
+    if ((inA.length && isInside(middleOf(inA[0]), shapeB, look)) || (firstB && isInside(middleOf(firstB), shapeA, look))) return 'cross';
     // Boxes with faces in one plane overlap without any edge passing through the inside of a face.
     return SAMPLES.slice(1).some(holdBoth) ? 'cross' : 'none';
   };

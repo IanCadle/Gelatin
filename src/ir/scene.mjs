@@ -43,7 +43,7 @@ const META_SETTINGS = ['environment', 'camera'];
 const seconds = (work) => `${(work / 1e6).toFixed(1)}s`;
 
 /** Rough cost of placing the objects of a document, in microseconds, when their meshes are already built. */
-export const solveWork = (ir) => 700 * Object.keys(ir.base).length + 150 * ir.layout.constraints.length + 300 * Object.keys(ir.pins).length;
+export const solveWork = (ir) => 700 * Object.keys(ir.base).length + 5 * Object.keys(ir.base).length ** 2 + 150 * ir.layout.constraints.length + 300 * Object.keys(ir.pins).length;
 
 /** Throws when building, solving and checking a document would take more than `maxWork` microseconds, roughly. */
 function checkWork(ir, maxWork) {
@@ -167,6 +167,10 @@ function confirmOverlaps(solved, meshes) {
     if (c.code !== 'OBB_OVERLAP' || !meshes.has(c.nodeA) || !meshes.has(c.nodeB)) return true;
     const result = test(place(c.nodeA), place(c.nodeB));
     if (result === 'coincident') c.coincident = true;
+    if (result === 'unknown') {
+      c.boxesOnly = true;
+      c.message = `The boxes of "${c.nodeA}" and "${c.nodeB}" overlap (depth=${c.penetrationDepth.toFixed(4)}m). Too many parts are close together to compare the shapes of them all`;
+    }
     return result !== 'none';
   });
 }

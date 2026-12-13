@@ -379,6 +379,8 @@ export interface ConstraintConflict {
   errorMeters?: number;
   errorDegrees?: number;
   nodeId?: string;
+  /** OBB_OVERLAP: too many parts were close together, so only the boxes of these two were compared, not their shapes. */
+  boxesOnly?: boolean;
   /** Every node in a circle of rules. */
   nodes?: string[];
   /** Option or field that was not accepted. */
