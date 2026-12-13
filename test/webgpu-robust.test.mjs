@@ -164,6 +164,17 @@ test('updateMorphWeights() refuses what is not a list of finite numbers', async 
   r.dispose();
 });
 
+test('a material that cannot be drawn as asked says so', async () => {
+  const field = defineMaterial(({ vec3 }) => ({ color: vec3(1, 0, 0) }));
+  const r = await open(one({ ...field, transmission: 0.9, id: 'window' }));
+  warned(/glass cannot be drawn with a defineMaterial\(\) shader.*"window"/);
+  r.addObject({ id: 'wire', mesh: { ...BALL, topology: 'line-list' }, material: { ...field, id: 'f' } }); frame(r);
+  warned(/"wire": lines and points cannot be drawn with a defineMaterial/);
+  r.addObject({ id: 'faint', mesh: { ...BALL, topology: 'line-list' }, material: { id: 'g', opacity: 0.3 } }); frame(r);
+  warned(/"faint": lines and points are always drawn solid/);
+  r.dispose();
+});
+
 test('a picture larger than the card can draw is made as large as it can', async () => {
   const r = await open(one());
   r.resize(9000, 20); assert.deepEqual([r.width, r.height], [8192, 20]); warned(/9000 x 20/);

@@ -256,7 +256,7 @@ export class GpuScene {
     if (m) return m;
     const slot = this.reserve(this.materialSlots, 1, (size) => { this.materials.resize(size); this.materialExt.resize(size); });
     const look = normalizeMaterial(source);
-    m = { slot, source, look, id: look.id, name: look.name, label: String(look.name ?? `mat_${slot}`), users: 0, declared: false, textures: null, oldTextures: null, images: null, fields: [], values: {}, uniforms: null, uniformGroup: null };
+    m = { slot, source, look, id: look.id, name: look.name, label: String(look.id ?? look.name ?? `mat_${slot}`), users: 0, declared: false, textures: null, oldTextures: null, images: null, fields: [], values: {}, uniforms: null, uniformGroup: null };
     this.bySource.set(source, m);
     if (m.id !== null) this.materialIds.add(String(m.id), m);
     if (m.name !== null) this.materialNames.add(String(m.name), m);
@@ -666,6 +666,8 @@ export class GpuScene {
     const variant = kind === 'blend' ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? 'cutout' : 'opaque';
     const g = { dead: false, single: sk, mesh, sk, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [] };
     let key = g.pipe;
+    if (m.look.fieldGraph?.wgsl && (line || kind === 'glass' || kind === 'water')) warn(`"${r.id}": ${line ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
+    if (line && (kind === 'blend' || kind === 'glass' || kind === 'water')) warn(`"${r.id}": lines and points are always drawn solid.`);
     if (line) { g.pipe = key = line; g.pick = null; }
     else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
