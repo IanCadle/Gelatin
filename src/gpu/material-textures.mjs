@@ -210,7 +210,8 @@ export class MaterialTextures {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       bytes = await resp.blob();
     } else bytes = new Blob([src.bytes], { type: src.mimeType || 'image/png' });
-    return createImageBitmap(bytes);
+    // Premultiplied, a see-through texel loses its colour and darkens the edge next to it. A colour profile would bend normals and roughness.
+    return createImageBitmap(bytes, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
   }
 
   arrived(src, bm) {

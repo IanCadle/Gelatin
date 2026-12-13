@@ -1202,6 +1202,7 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
       (det < 0 ? 32 : 0);
     const id = inst.id != null ? String(inst.id) : `${runtimeId}_${i}`, pickId = resolveUniquePickId(`${runtimeId}:${i}:${id}`, used, inst.pickId ?? null);
     picks.set(pickId, { id, instanceIndex: i });
+    if (material != null && !(Number.isInteger(material) && material >= 0)) warnOnce(`${where}: a material is given by its place in the list, not by ${JSON.stringify(material)}. The first one is used.`);
     materials[i] = material ?? 0;
     f32.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], maxS, inst.errorScale ?? 1, inst.lodBias ?? 0, 0], o);
     u32.set([

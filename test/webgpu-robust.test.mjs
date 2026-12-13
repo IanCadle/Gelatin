@@ -117,6 +117,16 @@ test('whenTexturesReady() waits for a picture that began to load for the scene b
   } finally { globalThis.createImageBitmap = real; globalThis.fetch = realFetch; }
 });
 
+test('a picture from a file keeps the colour of its see-through texels', async () => {
+  const real = globalThis.createImageBitmap, asked = [];
+  globalThis.createImageBitmap = async (_, how) => { asked.push(how); return { width: 16, height: 16, close() {} }; };
+  try {
+    const r = await open(one({ id: 'm', baseColorTexture: { bytes: new Uint8Array(40) } }));
+    assert.deepEqual(asked, [{ premultiplyAlpha: 'none', colorSpaceConversion: 'none' }]);
+    r.dispose();
+  } finally { globalThis.createImageBitmap = real; }
+});
+
 test('a texture of a lost graphics card is refused by name, and a new one works', async () => {
   const r = await open(one({ id: 'm' }));
   r.setTexture('m', 'baseColorTexture', onCard()); await settle(r);
@@ -199,6 +209,12 @@ test('meshlets take the shader and the sides of materials that come with later i
   assert.deepEqual(log.errors, []);
   rt.dispose(); late.dispose(); r.dispose();
   assert.equal(memory(devices.at(-1)).bytes, 0);
+});
+
+test('a meshlet instance that names its material by id is told to use its place', async () => {
+  const r = await open(one()), rt = attachMeshletRuntime(r, ASSET, { instances: [{ materialId: 'red' }] });
+  warned(/place in the list, not by "red"/);
+  rt.dispose(); r.dispose();
 });
 
 test('buildMeshletHierarchy() says what it leaves out', () => {
