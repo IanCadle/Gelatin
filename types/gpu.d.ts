@@ -465,6 +465,8 @@ export interface WebGpuCinemaRendererOptions {
   ssr?: boolean;
   taa?: boolean;
   shadows?: boolean;
+  pbrTexSize?: 128 | 256 | 512;
+  pbrLayers?: readonly (string | number)[];
   prewarmPipelines?: readonly string[];
   gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   shadowSize?: number;

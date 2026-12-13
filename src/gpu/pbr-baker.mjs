@@ -35,19 +35,26 @@ fn ridgedP(u:vec2f,bf:vec2f,oc:u32,s:f32)->f32{var sm=0.0;var am=0.5;var fq=bf;v
 fn voronoiP(u:vec2f,r:vec2f,jt:f32,s:f32)->vec4f{let p=u*r;let ip=floor(p);let fp=p-ip;var d1=8.0;var d2=8.0;var id=0.0;
 for(var y=-1;y<=1;y++){for(var x=-1;x<=1;x++){let o=vec2f(f32(x),f32(y));let c=ip+o;let v=o+mix(vec2f(0.5),h22(c,r,s),jt)-fp;let d=dot(v,v);if(d<d1){d2=d1;d1=d;id=h21(c,r,s+7.13);}else if(d<d2){d2=d;}}}let a=sqrt(d1);let b=sqrt(d2);return vec4f(a,b-a,id,b);}`;
 
-export const BAKE_BUILTIN_WGSL = `${NOISE_WGSL}
-fn evM(l:u32,u:vec2f,sd:f32)->BakeSample{var s=BakeSample(vec3f(0.75),0.5,1.0,0.6,0.0,1.0);
-if(l==0u){let c=fbmP(u,vec2f(6.0),4u,sd+1.0);let f=fbmP(u,vec2f(32.0),3u,sd+9.0);let h=c*0.45+f*0.35+vnoiseP(fract(u+vec2f(c*0.05,0.0)),vec2f(10.0,4.0),sd+3.0)*0.2;s.height=h;s.albedo=mix(vec3f(0.76,0.75,0.72),vec3f(0.9,0.89,0.86),h);s.ao=mix(0.86,1.0,smoothstep(0.15,0.75,h));s.rough=clamp(0.68+(0.5-f)*0.22,0.42,0.92);return s;}
-if(l==1u){let w=fract(u+vec2f(fbmP(u,vec2f(4.0),3u,sd+2.0)-0.5,fbmP(u,vec2f(4.0),3u,sd+11.0)-0.5)*0.08);let vb=voronoiP(w,vec2f(5.0),0.85,sd+5.0);let vm=voronoiP(w,vec2f(11.0),0.9,sd+17.0);let st=0.5+0.5*sin((w.y*10.0+fbmP(w,vec2f(4.0,8.0),3u,sd+21.0)*1.4)*6.2831853);let cr=ridgedP(w,vec2f(8.0),4u,sd+31.0);let cv=smoothstep(0.02,0.14,vb.y)*(0.55+0.45*smoothstep(0.015,0.1,vm.y));let h=clamp((0.35*st+0.45*cr+0.2*fbmP(u,vec2f(48.0),3u,sd+43.0))*(0.28+0.72*cv),0.0,1.0);var c=mix(vec3f(0.065,0.072,0.082),vec3f(0.145,0.155,0.168),smoothstep(0.18,0.78,h));c=mix(c,vec3f(0.24,0.23,0.2),smoothstep(0.68,0.96,cr)*0.45+vb.z*0.12);c=mix(c,vec3f(0.1,0.17,0.07),smoothstep(0.56,0.78,fbmP(u,vec2f(9.0),3u,sd+61.0))*smoothstep(0.1,0.45,1.0-cv)*0.55);s.height=h;s.albedo=c;s.ao=clamp(0.28+0.72*cv*(0.7+0.3*cr),0.18,1.0);s.rough=clamp(0.76+(1.0-cv)*0.18-smoothstep(0.7,0.95,cr)*0.15,0.45,0.96);s.mask=cv;return s;}
-if(l==2u){let py=u.y*6.0;let pi=floor(py);let fy=fract(py);let rs=h21(vec2f(pi,0.0),vec2f(6.0,1.0),sd+3.0);let px=fract(u.x*2.0+rs);let ps=h21(vec2f(pi,floor(u.x*2.0+rs)),vec2f(6.0,2.0),sd+13.0);let sm=smoothstep(0.0,0.032,fy)*smoothstep(0.0,0.032,1.0-fy)*smoothstep(0.0,0.014,px)*smoothstep(0.0,0.014,1.0-px);let eb=1.0-smoothstep(0.02,0.18,min(fy,1.0-fy));let rg=sin((u.y*54.0+fbmP(u,vec2f(4.0,24.0),3u,sd+ps*40.0)*4.5+ps*12.0)*6.2831853)*0.5+0.5;let sk=fbmP(u,vec2f(6.0,64.0),3u,sd+29.0);let kn=smoothstep(0.28,0.06,length((fract(vec2f(u.x*2.0+ps,py))-vec2f(0.55,0.5))*vec2f(1.0,2.8)))*step(0.55,ps);let gh=rg*0.35+sk*0.45+vnoiseP(u,vec2f(16.0,128.0),sd+51.0)*0.2;s.height=clamp((0.35+0.65*gh)*(0.15+0.85*sm)-kn*0.14,0.0,1.0);var c=mix(vec3f(0.18,0.125,0.085),vec3f(0.32,0.24,0.17),gh)*mix(0.84,1.14,ps);c=mix(c,vec3f(0.46,0.44,0.4),eb*0.48+sk*0.18);s.albedo=mix(c,vec3f(0.08,0.055,0.04),kn*0.72)*(0.28+0.72*sm);s.ao=clamp((0.25+0.75*sm)*(0.82+0.18*gh),0.15,1.0);s.rough=clamp(0.7+(1.0-gh)*0.22+eb*0.1,0.48,0.96);s.mask=sm;return s;}
-if(l==3u){let ry=u.y*8.0;let ri=floor(ry);let fy=fract(ry);let rx=u.x*4.0+select(0.0,0.5,(u32(ri)&1u)!=0u);let fx=fract(rx);let bi=h21(vec2f(floor(rx),ri),vec2f(4.0,8.0),sd+7.0);let jt=(fbmP(u,vec2f(24.0),3u,sd+19.0)-0.5)*0.028;let mk=smoothstep(0.012,0.042,fx+jt)*smoothstep(0.012,0.042,1.0-fx-jt)*smoothstep(0.018,0.068,fy+jt)*smoothstep(0.018,0.068,1.0-fy-jt);let st=fbmP(u,vec2f(12.0),3u,sd+33.0);s.height=clamp(0.22+mk*(0.58+0.14*st+0.08*bi-0.08*ridgedP(u,vec2f(32.0),3u,sd+47.0)),0.0,1.0);var c=mix(vec3f(0.36,0.35,0.33),mix(vec3f(0.76,0.74,0.7),vec3f(0.92,0.9,0.86),0.4+0.45*st+0.15*bi),mk);s.albedo=mix(c,vec3f(0.56,0.55,0.5),smoothstep(0.58,0.85,fbmP(u,vec2f(5.0,10.0),3u,sd+71.0))*0.38);s.ao=clamp(0.42+0.58*mk*(0.85+0.15*st),0.25,1.0);s.rough=clamp(0.74+(1.0-mk)*0.18+(1.0-st)*0.12,0.52,0.97);s.mask=mk;return s;}
-if(l==4u){let w=fbmP(u,vec2f(4.0),3u,sd+3.0)*0.16;let r1=sin((u.y*12.0+u.x*2.0+w*4.0)*6.2831853)*0.5+0.5;let rp=pow(max(r1,1e-5),1.35)*0.72+(sin((u.y*24.0-u.x*3.0+w*6.0)*6.2831853)*0.5+0.5)*0.28;let sp=step(0.91,vnoiseP(u,vec2f(128.0),sd+53.0));let pb=voronoiP(u,vec2f(18.0),0.92,sd+29.0);let pm=smoothstep(0.24,0.1,pb.x)*step(0.72,pb.z);s.height=clamp(rp*0.55+vnoiseP(u,vec2f(96.0),sd+17.0)*0.16+pm*0.28,0.0,1.0);var c=mix(vec3f(0.44,0.36,0.25),vec3f(0.62,0.53,0.39),smoothstep(0.15,0.85,rp));c=mix(c,c*1.15,sp*0.35);s.albedo=mix(c,mix(vec3f(0.24,0.22,0.2),vec3f(0.52,0.47,0.41),fract(pb.z*7.3)),pm*0.85);s.ao=clamp(0.74+0.26*rp-pm*0.1,0.45,1.0);s.rough=clamp(0.78-sp*0.48-pm*0.25+(1.0-rp)*0.08,0.18,0.94);s.metal=sp*0.25;s.mask=rp;return s;}
-if(l==5u){let b=fbmP(u,vec2f(4.0,128.0),3u,sd+11.0)*0.55+vnoiseP(u,vec2f(8.0,256.0),sd+37.0)*0.3+vnoiseP(u,vec2f(64.0,256.0),sd+61.0)*0.15;let mv=fbmP(u,vec2f(4.0),3u,sd+83.0);s.height=clamp(0.42+b*0.26+mv*0.06,0.0,1.0);s.albedo=mix(vec3f(0.68,0.7,0.73),vec3f(0.84,0.86,0.89),b*0.75+mv*0.25);s.ao=clamp(0.92+0.08*b,0.85,1.0);s.rough=clamp(0.16+(1.0-b)*0.2+(0.5-mv)*0.04,0.1,0.42);s.metal=0.98;s.mask=b;return s;}
-if(l==6u){let w=fract(vec2f(u.x+(fbmP(u,vec2f(4.0,8.0),3u,sd+5.0)-0.5)*0.09,u.y));let fs=smoothstep(0.03,0.18,voronoiP(w,vec2f(10.0,4.0),0.88,sd+17.0).y);let rd=ridgedP(w,vec2f(14.0,5.0),4u,sd+29.0);let h=clamp((0.22+0.78*fs)*(0.45+0.55*rd)*(0.8+0.2*fbmP(w,vec2f(28.0,14.0),3u,sd+47.0)),0.0,1.0);var c=mix(vec3f(0.055,0.038,0.028),vec3f(0.18,0.115,0.075),smoothstep(0.15,0.65,h));c=mix(c,vec3f(0.28,0.165,0.105),smoothstep(0.55,0.9,rd)*fs*0.65);let lc=smoothstep(0.7,0.86,fbmP(u,vec2f(16.0),3u,sd+73.0))*fs;s.height=h;s.albedo=mix(c,vec3f(0.42,0.47,0.36),lc*0.65);s.ao=clamp(0.22+0.78*fs*(0.75+0.25*rd),0.15,1.0);s.rough=clamp(0.84+(1.0-fs)*0.12-lc*0.06,0.68,0.98);s.mask=fs;return s;}
-if(l==7u){let b=fbmP(u,vec2f(4.0,128.0),3u,sd+13.0)*0.62+vnoiseP(u,vec2f(8.0,256.0),sd+41.0)*0.38;let p=fbmP(u,vec2f(6.0),3u,sd+67.0);s.albedo=mix(mix(vec3f(0.76,0.56,0.22),vec3f(0.95,0.77,0.38),0.35+0.5*b+0.15*p),vec3f(0.58,0.42,0.18),smoothstep(0.66,0.9,p)*0.22);s.height=clamp(0.45+b*0.22,0.0,1.0);s.ao=clamp(0.9+0.1*b,0.84,1.0);s.rough=clamp(0.15+(1.0-b)*0.19+smoothstep(0.65,0.92,p)*0.14,0.1,0.46);s.metal=0.96;s.mask=b;return s;}
-if(l==8u){let nd=max(max(fbmP(u,vec2f(24.0,6.0),3u,sd+9.0),fbmP(fract(u+vec2f(0.37,0.19)),vec2f(6.0,24.0),3u,sd+23.0)),ridgedP(fract(vec2f(u.x+u.y,u.x-u.y)),vec2f(18.0),3u,sd+51.0)*0.85);let cl=voronoiP(u,vec2f(12.0),0.9,sd+77.0);let h=clamp(nd*0.72+(1.0-cl.x)*0.28,0.0,1.0);var c=mix(vec3f(0.035,0.095,0.042),vec3f(0.085,0.195,0.072),smoothstep(0.25,0.7,h));s.height=h;s.albedo=mix(c,vec3f(0.175,0.295,0.095),smoothstep(0.68,0.94,nd)*(0.5+0.5*cl.z));s.ao=clamp(0.35+0.65*smoothstep(0.15,0.85,h),0.22,1.0);s.rough=clamp(0.58+(1.0-nd)*0.26,0.42,0.88);s.mask=smoothstep(0.22,0.52,h);return s;}
-let cb=voronoiP(u,vec2f(7.0),0.88,sd+15.0);let st=ridgedP(u,vec2f(12.0,20.0),3u,sd+39.0);let mc=fbmP(u,vec2f(36.0),3u,sd+63.0);let ce=smoothstep(0.025,0.15,cb.y);s.height=clamp((0.2+0.8*ce)*(0.45+0.35*smoothstep(0.75,0.05,cb.x)+0.2*st),0.0,1.0);s.albedo=(mix(vec3f(0.03,0.035,0.042),mix(vec3f(0.08,0.09,0.105),vec3f(0.15,0.16,0.175),cb.z),ce)+vec3f(0.04,0.045,0.05)*smoothstep(0.65,0.95,st)*ce)*(0.85+0.3*mc);s.ao=clamp(0.25+0.75*ce,0.18,1.0);s.rough=clamp(0.22+(1.0-ce)*0.15+mc*0.22,0.12,0.62);s.metal=0.02;s.mask=ce;return s;}
-@compute @workgroup_size(8,8,1)fn cs_bake_material(@builtin(global_invocation_id)g:vec3u){let s=u_bake.size;if(g.x>=s||g.y>=s){return;}let c=evM(u_bake.layerId,(vec2f(g.xy)+0.5)/f32(s),u_bake.seed);let p=vec2i(g.xy);textureStore(outAlbedo,p,vec4f(clamp(c.albedo,vec3f(0.0),vec3f(1.0)),clamp(c.mask,0.0,1.0)));textureStore(outOrm,p,vec4f(clamp(c.ao,0.0,1.0),clamp(c.rough,0.04,1.0),clamp(c.metal,0.0,1.0),clamp(c.height,0.0,1.0)));}`;
+const LAYER_SNIPS = [
+  `let c=fbmP(u,vec2f(6.0),4u,sd+1.0);let f=fbmP(u,vec2f(32.0),3u,sd+9.0);let h=c*0.45+f*0.35+vnoiseP(fract(u+vec2f(c*0.05,0.0)),vec2f(10.0,4.0),sd+3.0)*0.2;s.height=h;s.albedo=mix(vec3f(0.76,0.75,0.72),vec3f(0.9,0.89,0.86),h);s.ao=mix(0.86,1.0,smoothstep(0.15,0.75,h));s.rough=clamp(0.68+(0.5-f)*0.22,0.42,0.92);return s;`,
+  `let w=fract(u+vec2f(fbmP(u,vec2f(4.0),3u,sd+2.0)-0.5,fbmP(u,vec2f(4.0),3u,sd+11.0)-0.5)*0.08);let vb=voronoiP(w,vec2f(5.0),0.85,sd+5.0);let vm=voronoiP(w,vec2f(11.0),0.9,sd+17.0);let st=0.5+0.5*sin((w.y*10.0+fbmP(w,vec2f(4.0,8.0),3u,sd+21.0)*1.4)*6.2831853);let cr=ridgedP(w,vec2f(8.0),4u,sd+31.0);let cv=smoothstep(0.02,0.14,vb.y)*(0.55+0.45*smoothstep(0.015,0.1,vm.y));let h=clamp((0.35*st+0.45*cr+0.2*fbmP(u,vec2f(48.0),3u,sd+43.0))*(0.28+0.72*cv),0.0,1.0);var c=mix(vec3f(0.065,0.072,0.082),vec3f(0.145,0.155,0.168),smoothstep(0.18,0.78,h));c=mix(c,vec3f(0.24,0.23,0.2),smoothstep(0.68,0.96,cr)*0.45+vb.z*0.12);c=mix(c,vec3f(0.1,0.17,0.07),smoothstep(0.56,0.78,fbmP(u,vec2f(9.0),3u,sd+61.0))*smoothstep(0.1,0.45,1.0-cv)*0.55);s.height=h;s.albedo=c;s.ao=clamp(0.28+0.72*cv*(0.7+0.3*cr),0.18,1.0);s.rough=clamp(0.76+(1.0-cv)*0.18-smoothstep(0.7,0.95,cr)*0.15,0.45,0.96);s.mask=cv;return s;`,
+  `let py=u.y*6.0;let pi=floor(py);let fy=fract(py);let rs=h21(vec2f(pi,0.0),vec2f(6.0,1.0),sd+3.0);let px=fract(u.x*2.0+rs);let ps=h21(vec2f(pi,floor(u.x*2.0+rs)),vec2f(6.0,2.0),sd+13.0);let sm=smoothstep(0.0,0.032,fy)*smoothstep(0.0,0.032,1.0-fy)*smoothstep(0.0,0.014,px)*smoothstep(0.0,0.014,1.0-px);let eb=1.0-smoothstep(0.02,0.18,min(fy,1.0-fy));let rg=sin((u.y*54.0+fbmP(u,vec2f(4.0,24.0),3u,sd+ps*40.0)*4.5+ps*12.0)*6.2831853)*0.5+0.5;let sk=fbmP(u,vec2f(6.0,64.0),3u,sd+29.0);let kn=smoothstep(0.28,0.06,length((fract(vec2f(u.x*2.0+ps,py))-vec2f(0.55,0.5))*vec2f(1.0,2.8)))*step(0.55,ps);let gh=rg*0.35+sk*0.45+vnoiseP(u,vec2f(16.0,128.0),sd+51.0)*0.2;s.height=clamp((0.35+0.65*gh)*(0.15+0.85*sm)-kn*0.14,0.0,1.0);var c=mix(vec3f(0.18,0.125,0.085),vec3f(0.32,0.24,0.17),gh)*mix(0.84,1.14,ps);c=mix(c,vec3f(0.46,0.44,0.4),eb*0.48+sk*0.18);s.albedo=mix(c,vec3f(0.08,0.055,0.04),kn*0.72)*(0.28+0.72*sm);s.ao=clamp((0.25+0.75*sm)*(0.82+0.18*gh),0.15,1.0);s.rough=clamp(0.7+(1.0-gh)*0.22+eb*0.1,0.48,0.96);s.mask=sm;return s;`,
+  `let ry=u.y*8.0;let ri=floor(ry);let fy=fract(ry);let rx=u.x*4.0+select(0.0,0.5,(u32(ri)&1u)!=0u);let fx=fract(rx);let bi=h21(vec2f(floor(rx),ri),vec2f(4.0,8.0),sd+7.0);let jt=(fbmP(u,vec2f(24.0),3u,sd+19.0)-0.5)*0.028;let mk=smoothstep(0.012,0.042,fx+jt)*smoothstep(0.012,0.042,1.0-fx-jt)*smoothstep(0.018,0.068,fy+jt)*smoothstep(0.018,0.068,1.0-fy-jt);let st=fbmP(u,vec2f(12.0),3u,sd+33.0);s.height=clamp(0.22+mk*(0.58+0.14*st+0.08*bi-0.08*ridgedP(u,vec2f(32.0),3u,sd+47.0)),0.0,1.0);var c=mix(vec3f(0.36,0.35,0.33),mix(vec3f(0.76,0.74,0.7),vec3f(0.92,0.9,0.86),0.4+0.45*st+0.15*bi),mk);s.albedo=mix(c,vec3f(0.56,0.55,0.5),smoothstep(0.58,0.85,fbmP(u,vec2f(5.0,10.0),3u,sd+71.0))*0.38);s.ao=clamp(0.42+0.58*mk*(0.85+0.15*st),0.25,1.0);s.rough=clamp(0.74+(1.0-mk)*0.18+(1.0-st)*0.12,0.52,0.97);s.mask=mk;return s;`,
+  `let w=fbmP(u,vec2f(4.0),3u,sd+3.0)*0.16;let r1=sin((u.y*12.0+u.x*2.0+w*4.0)*6.2831853)*0.5+0.5;let rp=pow(max(r1,1e-5),1.35)*0.72+(sin((u.y*24.0-u.x*3.0+w*6.0)*6.2831853)*0.5+0.5)*0.28;let sp=step(0.91,vnoiseP(u,vec2f(128.0),sd+53.0));let pb=voronoiP(u,vec2f(18.0),0.92,sd+29.0);let pm=smoothstep(0.24,0.1,pb.x)*step(0.72,pb.z);s.height=clamp(rp*0.55+vnoiseP(u,vec2f(96.0),sd+17.0)*0.16+pm*0.28,0.0,1.0);var c=mix(vec3f(0.44,0.36,0.25),vec3f(0.62,0.53,0.39),smoothstep(0.15,0.85,rp));c=mix(c,c*1.15,sp*0.35);s.albedo=mix(c,mix(vec3f(0.24,0.22,0.2),vec3f(0.52,0.47,0.41),fract(pb.z*7.3)),pm*0.85);s.ao=clamp(0.74+0.26*rp-pm*0.1,0.45,1.0);s.rough=clamp(0.78-sp*0.48-pm*0.25+(1.0-rp)*0.08,0.18,0.94);s.metal=sp*0.25;s.mask=rp;return s;`,
+  `let b=fbmP(u,vec2f(4.0,128.0),3u,sd+11.0)*0.55+vnoiseP(u,vec2f(8.0,256.0),sd+37.0)*0.3+vnoiseP(u,vec2f(64.0,256.0),sd+61.0)*0.15;let mv=fbmP(u,vec2f(4.0),3u,sd+83.0);s.height=clamp(0.42+b*0.26+mv*0.06,0.0,1.0);s.albedo=mix(vec3f(0.68,0.7,0.73),vec3f(0.84,0.86,0.89),b*0.75+mv*0.25);s.ao=clamp(0.92+0.08*b,0.85,1.0);s.rough=clamp(0.16+(1.0-b)*0.2+(0.5-mv)*0.04,0.1,0.42);s.metal=0.98;s.mask=b;return s;`,
+  `let w=fract(vec2f(u.x+(fbmP(u,vec2f(4.0,8.0),3u,sd+5.0)-0.5)*0.09,u.y));let fs=smoothstep(0.03,0.18,voronoiP(w,vec2f(10.0,4.0),0.88,sd+17.0).y);let rd=ridgedP(w,vec2f(14.0,5.0),4u,sd+29.0);let h=clamp((0.22+0.78*fs)*(0.45+0.55*rd)*(0.8+0.2*fbmP(w,vec2f(28.0,14.0),3u,sd+47.0)),0.0,1.0);var c=mix(vec3f(0.055,0.038,0.028),vec3f(0.18,0.115,0.075),smoothstep(0.15,0.65,h));c=mix(c,vec3f(0.28,0.165,0.105),smoothstep(0.55,0.9,rd)*fs*0.65);let lc=smoothstep(0.7,0.86,fbmP(u,vec2f(16.0),3u,sd+73.0))*fs;s.height=h;s.albedo=mix(c,vec3f(0.42,0.47,0.36),lc*0.65);s.ao=clamp(0.22+0.78*fs*(0.75+0.25*rd),0.15,1.0);s.rough=clamp(0.84+(1.0-fs)*0.12-lc*0.06,0.68,0.98);s.mask=fs;return s;`,
+  `let b=fbmP(u,vec2f(4.0,128.0),3u,sd+13.0)*0.62+vnoiseP(u,vec2f(8.0,256.0),sd+41.0)*0.38;let p=fbmP(u,vec2f(6.0),3u,sd+67.0);s.albedo=mix(mix(vec3f(0.76,0.56,0.22),vec3f(0.95,0.77,0.38),0.35+0.5*b+0.15*p),vec3f(0.58,0.42,0.18),smoothstep(0.66,0.9,p)*0.22);s.height=clamp(0.45+b*0.22,0.0,1.0);s.ao=clamp(0.9+0.1*b,0.84,1.0);s.rough=clamp(0.15+(1.0-b)*0.19+smoothstep(0.65,0.92,p)*0.14,0.1,0.46);s.metal=0.96;s.mask=b;return s;`,
+  `let nd=max(max(fbmP(u,vec2f(24.0,6.0),3u,sd+9.0),fbmP(fract(u+vec2f(0.37,0.19)),vec2f(6.0,24.0),3u,sd+23.0)),ridgedP(fract(vec2f(u.x+u.y,u.x-u.y)),vec2f(18.0),3u,sd+51.0)*0.85);let cl=voronoiP(u,vec2f(12.0),0.9,sd+77.0);let h=clamp(nd*0.72+(1.0-cl.x)*0.28,0.0,1.0);var c=mix(vec3f(0.035,0.095,0.042),vec3f(0.085,0.195,0.072),smoothstep(0.25,0.7,h));s.height=h;s.albedo=mix(c,vec3f(0.175,0.295,0.095),smoothstep(0.68,0.94,nd)*(0.5+0.5*cl.z));s.ao=clamp(0.35+0.65*smoothstep(0.15,0.85,h),0.22,1.0);s.rough=clamp(0.58+(1.0-nd)*0.26,0.42,0.88);s.mask=smoothstep(0.22,0.52,h);return s;`,
+  `let cb=voronoiP(u,vec2f(7.0),0.88,sd+15.0);let st=ridgedP(u,vec2f(12.0,20.0),3u,sd+39.0);let mc=fbmP(u,vec2f(36.0),3u,sd+63.0);let ce=smoothstep(0.025,0.15,cb.y);s.height=clamp((0.2+0.8*ce)*(0.45+0.35*smoothstep(0.75,0.05,cb.x)+0.2*st),0.0,1.0);s.albedo=(mix(vec3f(0.03,0.035,0.042),mix(vec3f(0.08,0.09,0.105),vec3f(0.15,0.16,0.175),cb.z),ce)+vec3f(0.04,0.045,0.05)*smoothstep(0.65,0.95,st)*ce)*(0.85+0.3*mc);s.ao=clamp(0.25+0.75*ce,0.18,1.0);s.rough=clamp(0.22+(1.0-ce)*0.15+mc*0.22,0.12,0.62);s.metal=0.02;s.mask=ce;return s;`,
+];
+
+function buildSubsetBakeWgsl(indices) {
+  const uniq = [...new Set(indices.filter((i) => i >= 0 && i < LAYER_SNIPS.length))].sort((a, b) => a - b);
+  const body = uniq.map((l) => `if(l==${l}u){${LAYER_SNIPS[l]}}`).join('\n');
+  return `${NOISE_WGSL}\nfn evM(l:u32,u:vec2f,sd:f32)->BakeSample{var s=BakeSample(vec3f(0.75),0.5,1.0,0.6,0.0,1.0);\n${body}\nreturn s;}\n@compute @workgroup_size(8,8,1)fn cs_bake_material(@builtin(global_invocation_id)g:vec3u){let s=u_bake.size;if(g.x>=s||g.y>=s){return;}let c=evM(u_bake.layerId,(vec2f(g.xy)+0.5)/f32(s),u_bake.seed);let p=vec2i(g.xy);textureStore(outAlbedo,p,vec4f(clamp(c.albedo,vec3f(0.0),vec3f(1.0)),clamp(c.mask,0.0,1.0)));textureStore(outOrm,p,vec4f(clamp(c.ao,0.0,1.0),clamp(c.rough,0.04,1.0),clamp(c.metal,0.0,1.0),clamp(c.height,0.0,1.0)));}`;
+}
+
+export const BAKE_BUILTIN_WGSL = buildSubsetBakeWgsl([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
 export const BAKE_NORMAL_WGSL = `struct NP{sz:u32,bs:f32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:NP;@group(0)@binding(1)var sT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_storage_2d<rgba8unorm,write>;
 fn sH(p:vec2i,m:i32)->f32{return textureLoad(sT,vec2i(p.x&m,p.y&m),0).a;}
@@ -107,16 +114,29 @@ function buildCustomFieldBakeWgsl(customWgsl) {
 
 const BUMPS = [1.8, 5.2, 3.6, 3.8, 3, 1.3, 5.4, 1.3, 3.4, 4.2];
 
-export async function bakeProceduralMaterialArrays(device, extraFieldMaterials = []) {
+export async function bakeProceduralMaterialArrays(device, extraFieldMaterials = [], opts = {}) {
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()), t0 = now();
   const extras = Array.isArray(extraFieldMaterials) ? extraFieldMaterials : [], totalLayers = PBR_BASE_LAYER_COUNT + extras.length;
-  const size = PBR_TEX_SIZE, mipCount = PBR_TEX_MIPS, customLayerMap = new Map();
+  const reqSize = Number(opts?.size);
+  const size = (reqSize === 128 || reqSize === 256 || reqSize === 512) ? reqSize : PBR_TEX_SIZE;
+  const mipCount = Math.floor(Math.log2(size)) + 1, customLayerMap = new Map();
   const albedoArray = mkArrTex(device, size, totalLayers, mipCount), normalArray = mkArrTex(device, size, totalLayers, mipCount), ormArray = mkArrTex(device, size, totalLayers, mipCount);
   const C = GPUShaderStage.COMPUTE, sto = { storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } }, t2d = { texture: { sampleType: 'float', viewDimension: '2d' } };
   const bakeBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: 'uniform' } }, { binding: 1, visibility: C, ...sto }, { binding: 2, visibility: C, ...sto }] });
   const texToStoBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: 'uniform' } }, { binding: 1, visibility: C, ...t2d }, { binding: 2, visibility: C, ...sto }] });
   const mkP = (bgl, code, entryPoint) => device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }), compute: { module: device.createShaderModule({ code }), entryPoint } });
-  const [bakePipe, normPipe, mipPipe] = await Promise.all([mkP(bakeBgl, BAKE_BUILTIN_WGSL, 'cs_bake_material'), mkP(texToStoBgl, BAKE_NORMAL_WGSL, 'cs_bake_normal'), mkP(texToStoBgl, MIP_DOWNSAMPLE_WGSL, 'cs_mip_downsample')]);
+
+  const wantedBase = Array.isArray(opts?.layers)
+    ? [...new Set(opts.layers.map((r) => resolveTextureLayer(r)).filter((l) => l >= 0 && l < PBR_BASE_LAYER_COUNT))]
+    : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const initialLayers = [...wantedBase, ...extras.map((_, i) => PBR_BASE_LAYER_COUNT + i)];
+  const bakedBase = new Set(wantedBase);
+  const bakeWgsl = wantedBase.length === PBR_BASE_LAYER_COUNT ? BAKE_BUILTIN_WGSL : buildSubsetBakeWgsl(wantedBase.length ? wantedBase : [0]);
+  const [bakePipe, normPipe, mipPipe] = await Promise.all([
+    wantedBase.length ? mkP(bakeBgl, bakeWgsl, 'cs_bake_material') : Promise.resolve(null),
+    mkP(texToStoBgl, BAKE_NORMAL_WGSL, 'cs_bake_normal'),
+    mkP(texToStoBgl, MIP_DOWNSAMPLE_WGSL, 'cs_mip_downsample'),
+  ]);
 
   const customPipes = [];
   for (let i = 0; i < extras.length; i++) {
@@ -141,32 +161,56 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
   const mkU = (ab) => { const b = device.createBuffer({ size: ab.byteLength, usage: UNIF }); device.queue.writeBuffer(b, 0, ab); return b; };
   const bakeBuf = mkU(bakeData), normBuf = mkU(normData), mipBuf = mkU(mipData);
 
-  const enc = device.createCommandEncoder(), wg0 = Math.ceil(size / 8);
-  let pass = enc.beginComputePass();
-  for (let l = 0; l < totalLayers; l++) {
-    const c = l >= PBR_BASE_LAYER_COUNT ? customPipes[l - PBR_BASE_LAYER_COUNT] : null;
-    pass.setPipeline(c?.pipe || bakePipe);
-    pass.setBindGroup(0, mkBg3(device, bakeBgl, bakeBuf, l, v2d(albedoArray, l, 0), v2d(ormArray, l, 0)));
-    pass.dispatchWorkgroups(wg0, wg0, 1);
-  }
-  pass.end();
-  pass = enc.beginComputePass(); pass.setPipeline(normPipe);
-  for (let l = 0; l < totalLayers; l++) { pass.setBindGroup(0, mkBg3(device, texToStoBgl, normBuf, l, v2d(ormArray, l, 0), v2d(normalArray, l, 0))); pass.dispatchWorkgroups(wg0, wg0, 1); }
-  pass.end();
-  const mipT = [];
-  for (const [tex, isN] of [[albedoArray, 0], [normalArray, 1], [ormArray, 0]]) for (let l = 0; l < totalLayers; l++) mipT.push([tex, l, isN]);
-  runMipChain(device, enc, mipPipe, texToStoBgl, mipBuf, size, mipCount, mipT);
-  device.queue.submit([enc.finish()]);
-  const tD1 = now();
-  device.queue.onSubmittedWorkDone().then(() => { try { bakeBuf.destroy(); normBuf.destroy(); } catch {} });
+  const dispatchLayers = (layers, pipe) => {
+    if (!layers.length) return;
+    const enc = device.createCommandEncoder(), wg0 = Math.ceil(size / 8);
+    let pass = enc.beginComputePass();
+    for (const l of layers) {
+      const c = l >= PBR_BASE_LAYER_COUNT ? customPipes[l - PBR_BASE_LAYER_COUNT] : null;
+      pass.setPipeline(c?.pipe || pipe);
+      pass.setBindGroup(0, mkBg3(device, bakeBgl, bakeBuf, l, v2d(albedoArray, l, 0), v2d(ormArray, l, 0)));
+      pass.dispatchWorkgroups(wg0, wg0, 1);
+    }
+    pass.end();
+    pass = enc.beginComputePass(); pass.setPipeline(normPipe);
+    for (const l of layers) { pass.setBindGroup(0, mkBg3(device, texToStoBgl, normBuf, l, v2d(ormArray, l, 0), v2d(normalArray, l, 0))); pass.dispatchWorkgroups(wg0, wg0, 1); }
+    pass.end();
+    const mipT = [];
+    for (const [tex, isN] of [[albedoArray, 0], [normalArray, 1], [ormArray, 0]]) for (const l of layers) mipT.push([tex, l, isN]);
+    runMipChain(device, enc, mipPipe, texToStoBgl, mipBuf, size, mipCount, mipT);
+    device.queue.submit([enc.finish()]);
+  };
 
+  if (initialLayers.length) dispatchLayers(initialLayers, bakePipe);
+  const tD1 = now();
+  let destroyed = false;
+  if (bakedBase.size === PBR_BASE_LAYER_COUNT) {
+    device.queue.onSubmittedWorkDone().then(() => { if (!destroyed) { try { bakeBuf.destroy(); normBuf.destroy(); } catch {} } });
+  }
+
+  let ensureChain = Promise.resolve();
   const baker = {
     albedoArray, normalArray, ormArray,
     albedoView: arrV(albedoArray, totalLayers, mipCount), normalView: arrV(normalArray, totalLayers, mipCount), ormView: arrV(ormArray, totalLayers, mipCount),
     layerCount: totalLayers, mipCount, size, customLayerMap,
     _mipPipeline: mipPipe, _texToStoBgl: texToStoBgl, _mipUniformBuf: mipBuf, _extCtx: null,
     bakeTimeMs: tD1 - tD0, totalInitMs: now() - t0,
-    destroy() { for (const r of [albedoArray, normalArray, ormArray, mipBuf, baker._extCtx?.uniBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
+    ensureLayers(refs) {
+      if (destroyed || bakedBase.size >= PBR_BASE_LAYER_COUNT || !refs?.length) return Promise.resolve();
+      const missing = [];
+      for (const r of refs) {
+        const l = resolveTextureLayer(r);
+        if (l >= 0 && l < PBR_BASE_LAYER_COUNT && !bakedBase.has(l)) { bakedBase.add(l); missing.push(l); }
+      }
+      if (!missing.length) return ensureChain;
+      ensureChain = ensureChain.then(async () => {
+        if (destroyed) return;
+        const p = await mkP(bakeBgl, buildSubsetBakeWgsl(missing), 'cs_bake_material');
+        if (!destroyed) dispatchLayers(missing, p);
+      });
+      return ensureChain;
+    },
+    destroy() { destroyed = true; for (const r of [albedoArray, normalArray, ormArray, bakeBuf, normBuf, mipBuf, baker._extCtx?.uniBuf, baker._extCtx?.wTex, baker._extCtx?.nTex]) try { r?.destroy(); } catch {} },
   };
   return baker;
 }

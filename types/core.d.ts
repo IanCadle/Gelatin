@@ -254,3 +254,15 @@ export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions)
 export declare function packSceneV2(sceneObjects: readonly SceneObjectLike[]): PackedSceneV2;
 /** Validate and decode the 64-byte header of a `gelatin.scene.v2` binary buffer. */
 export declare function unpackSceneV2Header(binary: ArrayBuffer): SceneV2Header;
+/** Create a zero-preset declarative scene container (`objects`, `materials`, `scatterLayers`, `lights`). */
+export declare function createScene(environment?: Record<string, unknown>): {
+  environment: Record<string, unknown>;
+  objects: Array<Record<string, unknown>>;
+  materials: Array<Record<string, unknown>>;
+  scatterLayers: Array<Record<string, unknown>>;
+  lights: Array<Record<string, unknown>>;
+  addMaterial(matDesc: Record<string, unknown>): number;
+  add(id: string, mesh: MeshData, material: number | Record<string, unknown>, opts?: Record<string, unknown>): Record<string, unknown>;
+  addScatter(id: string, mesh: MeshData, material: number | Record<string, unknown>, compact32Buffer: ArrayBuffer, count: number, opts?: Record<string, unknown>): Record<string, unknown>;
+  addLight(light: Record<string, unknown>): number;
+};

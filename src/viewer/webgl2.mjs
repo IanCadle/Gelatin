@@ -154,7 +154,7 @@ export class WebGl2FallbackRenderer {
     if (canvasOrOpts?.getContext) { this.canvas = canvasOrOpts; this.opts = opts; }
     else { this.canvas = null; this.opts = canvasOrOpts || opts || {}; }
     this.backend = 'webgl2'; this.gl = null; this.width = this.height = this.dpr = 1;
-    this.aovMode = 'beauty'; this.aovCode = 0; this.shadowSize = this.opts.shadowSize ?? 1024;
+    this.aovMode = 'beauty'; this.aovCode = 0; this.shadowSize = this.opts.shadows === false ? 0 : (this.opts.shadowSize ?? 1024);
     this.environment = normalizeEnvironment(this.opts.environment);
     this._lost = this._dead = false; this._lt = this._pW = this._pH = this._gen = 0;
     this._mc = new Map(); this._objs = []; this._byId = new Map(); this._igrp = []; this._idM = new Map();
@@ -169,7 +169,7 @@ export class WebGl2FallbackRenderer {
     if (canvas?.getContext) this.canvas = canvas;
     this.opts = { ...this.opts, ...opts };
     if (!this.canvas) throw new Error('WebGL2 requires canvas');
-    const gl = this.canvas.getContext('webgl2', { antialias: this.opts.antialias !== false, alpha: false, depth: true, stencil: false, preserveDrawingBuffer: true, powerPreference: this.opts.powerPreference ?? 'high-performance' });
+    const gl = this.canvas.getContext('webgl2', { antialias: this.opts.antialias !== false, alpha: false, depth: true, stencil: false, preserveDrawingBuffer: this.opts.preserveDrawingBuffer === true, powerPreference: this.opts.powerPreference ?? 'high-performance' });
     if (!gl) throw new Error('WebGL 2 unavailable');
     this.gl = gl; this.width = Math.max(1, this.canvas.width || 300); this.height = Math.max(1, this.canvas.height || 150);
     this._ctxEv(); this._initCore();
@@ -242,11 +242,7 @@ export class WebGl2FallbackRenderer {
     this._pSky = this._prog(SKY_VS, SKY_FS, SKY_U);
     this._vSky = gl.createVertexArray(); this._vs.add(this._vSky);
     this._pM = this._prog(buildMainVS(false), MAIN_FS, MAIN_U);
-    this._pMI = this._prog(buildMainVS(true), MAIN_FS, MAIN_U);
-    this._pSh = this._prog(buildShPkVS(false, false), SHD_FS, SHD_U);
-    this._pShI = this._prog(buildShPkVS(true, false), SHD_FS, SHD_U);
-    this._pPk = this._prog(buildShPkVS(false, true), PCK_FS, PCK_U);
-    this._pPkI = this._prog(buildShPkVS(true, true), PCK_FS, PCK_U);
+    this._pMI = this._pSh = this._pShI = this._pPk = this._pPkI = null;
     this._wTex = this._mkNear(gl.RGBA8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
     gl.bindTexture(gl.TEXTURE_2D, null); this._ts.add(this._wTex);
     if (this.shadowSize > 0) {
@@ -259,6 +255,16 @@ export class WebGl2FallbackRenderer {
       if (ok) { this._sTex = tex; this._sFbo = fbo; this._ts.add(tex); this._fs.add(fbo); }
       else { gl.deleteTexture(tex); gl.deleteFramebuffer(fbo); }
     }
+  }
+
+  _getP(k) {
+    if (this[k]) return this[k];
+    if (k === '_pMI') return (this._pMI = this._prog(buildMainVS(true), MAIN_FS, MAIN_U));
+    if (k === '_pSh') return (this._pSh = this._prog(buildShPkVS(false, false), SHD_FS, SHD_U));
+    if (k === '_pShI') return (this._pShI = this._prog(buildShPkVS(true, false), SHD_FS, SHD_U));
+    if (k === '_pPk') return (this._pPk = this._prog(buildShPkVS(false, true), PCK_FS, PCK_U));
+    if (k === '_pPkI') return (this._pPkI = this._prog(buildShPkVS(true, true), PCK_FS, PCK_U));
+    return null;
   }
 
   _pickFbo(w, h) {
@@ -577,14 +583,14 @@ export class WebGl2FallbackRenderer {
       gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LEQUAL); gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
       const setS = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_lvp, false, lvp); gl.uniform1f(u.u_t, t); gl.uniform1f(u.u_ws, e.windStrength); gl.uniform3fv(u.u_wd, e.windDir); return u; };
-      const su = setS(this._pSh);
+      const su = setS(this._getP('_pSh'));
       for (const o of this._objs) {
         if (!o.vis || !o.cSh || o.ly === 'water' || o.ly === 'glass') continue;
         gl.uniformMatrix4fv(su.u_m, false, o.mx); this._uSkin(su, o);
         gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0); dc++; tris += o.gm.tc;
       }
       if (this._igrp.length) {
-        setS(this._pShI); gl.disable(gl.CULL_FACE);
+        setS(this._getP('_pShI')); gl.disable(gl.CULL_FACE);
         for (const g of this._igrp) { if (!g.cSh) continue; gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); dc++; tris += g.gm.tc * g.cnt; }
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -615,7 +621,7 @@ export class WebGl2FallbackRenderer {
     if (this._igrp.length) {
       let ip = null, iu = null;
       for (const g of this._igrp) {
-        const tp = g.fp || this._pMI;
+        const tp = g.fp || this._getP('_pMI');
         if (tp !== ip) { ip = tp; gl.useProgram(tp.p); this._uCom(tp, camera, lvp, t); iu = tp.u; }
         cull(g.mat.doubleSided || g.ly === 'cutout');
         gl.uniform1f(iu.u_pid, g.pid); this._uMat(iu, g.mat, g.lc, 0, g.bt);
@@ -657,7 +663,7 @@ export class WebGl2FallbackRenderer {
     gl.enable(gl.SCISSOR_TEST); gl.scissor(px, glY, 1, 1); gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.depthFunc(gl.LEQUAL);
     gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const setP = (pr) => { gl.useProgram(pr.p); const u = pr.u; gl.uniformMatrix4fv(u.u_vp, false, cam.viewProjGL); gl.uniform1f(u.u_t, this._lt); gl.uniform1f(u.u_ws, this.environment.windStrength); gl.uniform3fv(u.u_wd, this.environment.windDir); return u; };
-    const pu = setP(this._pPk);
+    const pu = setP(this._getP('_pPk'));
     for (const o of this._objs) {
       if (!o.vis) continue;
       if (o.mat.doubleSided || o.ly !== 'opaque') gl.disable(gl.CULL_FACE); else { gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); }
@@ -665,7 +671,7 @@ export class WebGl2FallbackRenderer {
       gl.bindVertexArray(o.gm.vao); gl.drawElements(gl.TRIANGLES, o.gm.ic, gl.UNSIGNED_INT, 0);
     }
     if (this._igrp.length) {
-      const iu = setP(this._pPkI); gl.disable(gl.CULL_FACE);
+      const iu = setP(this._getP('_pPkI')); gl.disable(gl.CULL_FACE);
       for (const g of this._igrp) { gl.uniform1f(iu.u_pid, g.pid); gl.bindVertexArray(g.vao); gl.drawElementsInstanced(gl.TRIANGLES, g.gm.ic, gl.UNSIGNED_INT, 0, g.cnt); }
     }
     const px4 = new Uint8Array(4); gl.readPixels(px, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px4);

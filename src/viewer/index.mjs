@@ -1,26 +1,23 @@
 // @gelatin/engine/viewer — Unified Viewer (`mountViewer`), Software 2D Canvas Adapter,
-// and `<gelatin-viewer>` Shadow-DOM Custom Element with WebGPU -> WebGL 2 -> Software fallback.
+// and `<gelatin-viewer>` Shadow-DOM Custom Element with lazy WebGPU -> WebGL 2 -> Software fallback.
 import { mat4 } from '../core/index.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds } from './camera.mjs';
-import { renderSoftware, analyzeCoverage, encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './software.mjs';
-import { WebGl2FallbackRenderer, WEBGL2_AOV_MODES } from './webgl2.mjs';
 
-export {
-  OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds,
-  renderSoftware, analyzeCoverage, encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial,
-  WebGl2FallbackRenderer, WEBGL2_AOV_MODES,
-};
+export { OrbitCameraController, AOV_HOTKEY_MODES, extractFrustumPlanes, resolveBounds };
+export { renderSoftware, analyzeCoverage, encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './software.mjs';
+export { WebGl2FallbackRenderer, WEBGL2_AOV_MODES } from './webgl2.mjs';
 
 const PROFILES = {
-  low: { maxDpr: 1, shadowSize: 512, softwareMaxDim: 320 },
+  mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
+  low: { maxDpr: 1, shadowSize: 512, msaa: 1, ssao: false, ssgi: false, pbrTexSize: 256, softwareMaxDim: 320 },
   medium: { maxDpr: 1.5, shadowSize: 1024, softwareMaxDim: 480 },
   high: { maxDpr: 2, shadowSize: 1536, softwareMaxDim: 640 },
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640 },
 };
 
 class SoftwareCanvasRenderer {
-  constructor(canvas = null, opts = {}) {
-    this.canvas = canvas; this.opts = opts; this.backend = 'software'; this.ctx = null;
+  constructor(canvas = null, opts = {}, swMod = null) {
+    this.canvas = canvas; this.opts = opts; this.backend = 'software'; this.ctx = null; this._sw = swMod;
     this.width = this.renderWidth = 320; this.height = this.renderHeight = 240; this.dpr = 1;
     this.aovMode = 'beauty'; this.environmentOverride = opts.environment ? { ...opts.environment } : null;
     this._sc = this._res = this._img = this._off = this._oCtx = null; this._dead = false;
@@ -31,6 +28,7 @@ class SoftwareCanvasRenderer {
   async init(canvas = null, opts = {}) {
     if (canvas) this.canvas = canvas;
     this.opts = { ...this.opts, ...opts };
+    if (!this._sw) this._sw = await import('./software.mjs');
     if (this.opts.softwareMaxDim) this._mxD = this.opts.softwareMaxDim;
     if (this.canvas?.getContext) {
       this.ctx = this.canvas.getContext('2d');
@@ -93,8 +91,8 @@ class SoftwareCanvasRenderer {
   }
 
   render(camera, time = 0) {
-    if (this._dead) return;
-    const res = renderSoftware(this._sc, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environmentOverride, time });
+    if (this._dead || !this._sw) return;
+    const res = this._sw.renderSoftware(this._sc, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environmentOverride, time });
     this._res = res;
     if (this.ctx && this.canvas) {
       if (this.renderWidth === this.width && this.renderHeight === this.height) {
@@ -188,8 +186,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const rOpts = {
     quality: qKey, shadowSize: opts.shadowSize ?? q.shadowSize, softwareMaxDim: opts.softwareMaxDim ?? q.softwareMaxDim,
     environment: opts.environment, antialias: opts.antialias, powerPreference: opts.powerPreference,
-    extraFieldMaterials: opts.extraFieldMaterials, msaa: opts.msaa, ssao: opts.ssao, ssgi: opts.ssgi,
-    ssr: opts.ssr, taa: opts.taa, shadows: opts.shadows, prewarmPipelines: opts.prewarmPipelines, gpu: opts.gpu,
+    extraFieldMaterials: opts.extraFieldMaterials, msaa: opts.msaa ?? q.msaa, ssao: opts.ssao ?? q.ssao, ssgi: opts.ssgi ?? q.ssgi,
+    ssr: opts.ssr, taa: opts.taa, shadows: opts.shadows ?? q.shadows, pbrTexSize: opts.pbrTexSize ?? q.pbrTexSize,
+    pbrLayers: opts.pbrLayers, preserveDrawingBuffer: opts.preserveDrawingBuffer,
+    prewarmPipelines: opts.prewarmPipelines, gpu: opts.gpu,
   };
 
   let renderer = null, activeBackend = null;
@@ -202,14 +202,21 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         const Ctor = (await import('../gpu/index.mjs')).WebGpuCinemaRenderer;
         if (typeof Ctor !== 'function') throw new Error('WebGpuCinemaRenderer missing');
         const r = new Ctor(rOpts); await r.init(canvas, rOpts); renderer = r;
+      } else if (c === 'webgl2') {
+        const { WebGl2FallbackRenderer } = await import('./webgl2.mjs');
+        const r = new WebGl2FallbackRenderer(canvas, rOpts);
+        await r.init(canvas, rOpts); renderer = r;
       } else {
-        const r = c === 'webgl2' ? new WebGl2FallbackRenderer(canvas, rOpts) : new SoftwareCanvasRenderer(canvas, rOpts);
+        const swMod = await import('./software.mjs');
+        const r = new SoftwareCanvasRenderer(canvas, rOpts, swMod);
         await r.init(canvas, rOpts); renderer = r;
       }
       activeBackend = c; break;
     } catch (e) {
       errs.push({ backend: c, error: e?.message ?? String(e) });
-      console?.warn?.(`[Gelatin4] Backend "${c}" unavailable:`, e?.message ?? e);
+      if (opts.debug || (pref !== 'auto' && c === pref) || (c === 'webgpu' && typeof navigator !== 'undefined' && Boolean(navigator.gpu))) {
+        console?.warn?.(`[Gelatin4] Backend "${c}" unavailable:`, e?.message ?? e);
+      }
     }
   }
   if (!renderer) throw new Error(`No viewer backend initialized (${errs.map((e) => `${e.backend}: ${e.error}`).join('; ')})`);
@@ -304,6 +311,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         renderer.render?.(cs, elapsed);
         const bytes = await canvasToPng(canvas); if (bytes) return bytes;
       }
+      const { renderSoftware, encodePNG } = await import('./software.mjs');
       const r = renderSoftware(curScene, cs, { width: cOpts.width ?? size.backingW, height: cOpts.height ?? size.backingH, aov: cOpts.aov ?? curAov, time: elapsed });
       return encodePNG(r.rgba, r.width, r.height);
     },
@@ -311,6 +319,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (disposed) return;
       disposed = true;
       if (rafId && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(rafId); rafId = 0; }
+      if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = 0; }
       ro?.disconnect(); io?.disconnect();
       if (onWR && typeof window !== 'undefined') window.removeEventListener('resize', onWR);
       if (onVC && typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVC);
@@ -320,22 +329,34 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
   };
 
-  camera.attach(canvas, {
-    onChange() { dirty = true; },
-    async onClick(info) {
-      if (disposed || typeof renderer.pickAt !== 'function') return;
-      try { opts.onPick?.(await renderer.pickAt(info.x * size.dpr, info.y * size.dpr, camera.getCameraState(aspect()))); }
-      catch (e) { if (opts.debug) console?.debug?.('[Gelatin4] pickAt:', e); }
-    },
-    onAovHotkey(m) { handle.setAOVMode(m); },
-  });
+  if (opts.interactive !== false) {
+    camera.attach(canvas, {
+      onChange() { dirty = true; },
+      async onClick(info) {
+        if (disposed || typeof renderer.pickAt !== 'function') return;
+        try { opts.onPick?.(await renderer.pickAt(info.x * size.dpr, info.y * size.dpr, camera.getCameraState(aspect()))); }
+        catch (e) { if (opts.debug) console?.debug?.('[Gelatin4] pickAt:', e); }
+      },
+      onAovHotkey(m) { handle.setAOVMode(m); },
+    });
+  } else if (canvas?.style) {
+    canvas.style.touchAction = 'pan-y';
+  }
 
-  const applyResize = () => {
+  let resizeTimer = 0;
+  const commitResize = () => {
+    resizeTimer = 0;
     if (disposed) return;
     const nx = measure();
+    if (opts.ignoreAddressBarResize && nx.cssW === size.cssW && Math.abs(nx.cssH - size.cssH) < 130 && nx.dpr === size.dpr) return;
     if (nx.backingW !== size.backingW || nx.backingH !== size.backingH || nx.dpr !== size.dpr) {
       size = nx; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true;
     }
+  };
+  const applyResize = () => {
+    if (disposed) return;
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(commitResize, opts.resizeDebounceMs ?? 120);
   };
   let ro = null, onWR = null, io = null, onVC = null;
   if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(applyResize); ro.observe(host); }

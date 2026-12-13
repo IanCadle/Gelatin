@@ -28,7 +28,7 @@ import type {
 } from './gpu.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
-export type ViewerQuality = 'low' | 'medium' | 'high' | 'cinema';
+export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
 
 export declare const AOV_HOTKEY_MODES: readonly AOVModeName[];
 export declare const ENVIRONMENT_PRESETS: Readonly<Record<EnvironmentPresetName, EnvironmentPreset>>;
@@ -204,6 +204,12 @@ export interface MountViewerOptions {
   ssr?: boolean;
   taa?: boolean;
   shadows?: boolean;
+  pbrTexSize?: 128 | 256 | 512;
+  pbrLayers?: readonly (string | number)[];
+  preserveDrawingBuffer?: boolean;
+  interactive?: boolean;
+  ignoreAddressBarResize?: boolean;
+  resizeDebounceMs?: number;
   prewarmPipelines?: readonly string[];
   gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   powerPreference?: 'high-performance' | 'low-power';

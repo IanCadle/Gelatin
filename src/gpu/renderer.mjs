@@ -325,7 +325,8 @@ export class WebGpuCinemaRenderer {
     this._ssao = this.opts.ssao !== false; this._ssgi = this.opts.ssgi !== false;
     this._ssr = this.opts.ssr === true; this._taa = this.opts.taa === true;
     this._shadows = this.opts.shadows !== false;
-    this._shSz = clampV(Number(this.opts.shadowSize) || 1536, 512, 2048);
+    this._shSz = this._shadows ? clampV(Number(this.opts.shadowSize) || 1536, 512, 2048) : 64;
+    this._inFlight = 0; this._benchMode = false;
     this._telemetry.msaa = this._msaa; this._telemetry.ssao = this._ssao; this._telemetry.ssgi = this._ssgi;
     this._telemetry.ssr = this._ssr; this._telemetry.taa = this._taa;
 
@@ -346,7 +347,10 @@ export class WebGpuCinemaRenderer {
     this.swapFormat = navigator.gpu.getPreferredCanvasFormat();
     this.context.configure({ device: this.device, format: this.swapFormat, alphaMode: this.opts.alphaMode ?? 'opaque' });
 
-    const bakeP = bakeProceduralMaterialArrays(this.device, this.opts.extraFieldMaterials ?? []);
+    const bakeP = bakeProceduralMaterialArrays(this.device, this.opts.extraFieldMaterials ?? [], {
+      size: this.opts.pbrTexSize,
+      layers: this.opts.pbrLayers,
+    });
     this._hdriFallback = createDefaultHdriFallback(this.device);
 
     const d = this.device, U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
@@ -369,7 +373,8 @@ export class WebGpuCinemaRenderer {
 
     this._mkBgls();
     this._initPipeDefs();
-    const boot = ['shO', 'sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp'];
+    const boot = ['sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp'];
+    if (this._shadows) boot.push('shO');
     if (this._msaa > 1 && (this._ssao || this._ssgi || this._ssr || this._taa)) boot.push('dRes');
     if (this._ssao || this._ssgi) boot.push('sGen', 'sBlr');
     if (this._ssr) boot.push('ssr');
@@ -377,7 +382,7 @@ export class WebGpuCinemaRenderer {
     if (Array.isArray(this.opts.prewarmPipelines)) for (const k of this.opts.prewarmPipelines) if (!boot.includes(k)) boot.push(k);
     const [baker] = await Promise.all([bakeP, this._ensurePipes(boot)]);
     this.pbrBaker = baker;
-    this._vP = Math.round(3 * 512 * 512 * 4 * 1.334 * this.pbrBaker.layerCount);
+    this._vP = Math.round(3 * baker.size * baker.size * 4 * 1.334 * this.pbrBaker.layerCount);
     packMaterialGpu({}, this._mSt, 0, this.pbrBaker.customLayerMap);
     this._materialBuffer = this._buf(MATERIAL_GPU_BYTES, S, this._mSt);
     this._mCache = [{}];
@@ -683,7 +688,9 @@ export class WebGpuCinemaRenderer {
         for (const bm of bms) try { bm.close?.(); } catch {}
       })() : Promise.resolve();
     } else this._texP = Promise.resolve();
-    this._vP = Math.round(3 * 512 * 512 * 4 * 1.334 * (this._extMatArrays?.layerCount ?? this.pbrBaker.layerCount));
+    this._vP = Math.round(3 * this.pbrBaker.size * this.pbrBaker.size * 4 * 1.334 * (this._extMatArrays?.layerCount ?? this.pbrBaker.layerCount));
+    const usedLayers = matList.map((m) => m.texture ?? m.textureLayer ?? m.pbrLayer).filter((v) => v != null && v !== 'none' && v !== 'solid');
+    const bakeNeedP = usedLayers.length ? this.pbrBaker.ensureLayers?.(usedLayers) : null;
 
     this._mCache = matList;
     const matData = new Float32Array(matList.length * (MATERIAL_GPU_BYTES / 4));
@@ -929,7 +936,10 @@ export class WebGpuCinemaRenderer {
     if (this._bW.length) need.push('w');
     if (this._dG.length) need.push('gB', 'gF');
     if (this._lCnt > MAX_U_LIGHTS) need.push('cl');
-    return need.length ? this._ensurePipes(need) : undefined;
+    const ps = [];
+    if (need.length) ps.push(this._ensurePipes(need));
+    if (bakeNeedP) ps.push(bakeNeedP);
+    return ps.length ? Promise.all(ps).then(() => undefined) : undefined;
   }
 
   updateSkinMatrices(idx, jm) {
@@ -1232,6 +1242,7 @@ export class WebGpuCinemaRenderer {
 
   render(camera, timeSec = 0) {
     if (!this.initialized || this.disposed) return;
+    if (!this._benchMode && this._inFlight >= 2) return;
     this._lastCam = camera;
     const t0 = performance.now(), dt = this._fi === 0 ? 1 / 60 : clampV(timeSec - this._lt, 0.0001, 0.1);
     this._lt = timeSec;
@@ -1365,6 +1376,10 @@ export class WebGpuCinemaRenderer {
     const doRb = this._scatterLayers.length > 0 && !this._rbPend && (this._fi % 30 === 0);
     if (doRb) for (const s of this._scatterLayers) enc.copyBufferToBuffer(s.inB, 0, s.rbB, 0, 20);
     this.device.queue.submit([enc.finish()]);
+    if (!this._benchMode) {
+      this._inFlight++;
+      this.device.queue.onSubmittedWorkDone().then(() => { this._inFlight = Math.max(0, this._inFlight - 1); }, () => { this._inFlight = Math.max(0, this._inFlight - 1); });
+    }
     if (doRb) {
       this._rbPend = true;
       Promise.all(this._scatterLayers.slice().map(async (s) => {
@@ -1416,12 +1431,15 @@ export class WebGpuCinemaRenderer {
     const n = Math.max(1, Number(frames) | 0);
     if (!this.initialized || this.disposed || !this.device) return { frames: 0, wallMsPerFrame: 0, uncappedFps: 0 };
     const cam = camera ?? this._lastCam ?? { eye: [0, 3, 10], target: [0, 0, 0] }, tb = this._lt || 0;
-    this.render(cam, tb); this.render(cam, tb + 1 / 60); await this.device.queue.onSubmittedWorkDone();
-    const t0 = performance.now();
-    for (let i = 0; i < n; i++) this.render(cam, tb + (i + 2) / 60);
-    await this.device.queue.onSubmittedWorkDone();
-    const ms = Math.max(0.001, performance.now() - t0), w = ms / n;
-    return { frames: n, totalMs: Number(ms.toFixed(2)), wallMsPerFrame: Number(w.toFixed(3)), uncappedFps: Number((1000 / w).toFixed(1)) };
+    this._benchMode = true;
+    try {
+      this.render(cam, tb); this.render(cam, tb + 1 / 60); await this.device.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      for (let i = 0; i < n; i++) this.render(cam, tb + (i + 2) / 60);
+      await this.device.queue.onSubmittedWorkDone();
+      const ms = Math.max(0.001, performance.now() - t0), w = ms / n;
+      return { frames: n, totalMs: Number(ms.toFixed(2)), wallMsPerFrame: Number(w.toFixed(3)), uncappedFps: Number((1000 / w).toFixed(1)) };
+    } finally { this._benchMode = false; this._inFlight = 0; }
   }
 
   dispose() {
