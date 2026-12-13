@@ -46,6 +46,12 @@ An old setting name warns in the console and says what to write; a removed funct
 | `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
 | `angle` of `tangent` | `theta` |
 | pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
+| **Patches of a scene document** (the old names throw) | |
+| `update_base` / `tombstone` / `rebind_pin` | `set_param` / `delete_base` / `set_pin` |
+| `id` in an operation | `target`; for a pin `pinId` |
+| `key` and `value` in `set_param` | `params: { key: value }`, or `pos`, `rot`, `scale` by themselves |
+| `entry` in `add_base` / `constraint` in `update_constraint` | `node` / `changes` |
+| `pin: { ... }` in `set_pin` | its fields, next to `pinId` |
 | **Physics** | |
 | `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)` |
 
@@ -96,6 +102,11 @@ An old setting name warns in the console and says what to write; a removed funct
 | Images on shapes | upside down, except on `plane` | upright: v = 0 is the top row. Remove `uvScale: [1, -1]`, and turn v around (`1 - v`) where you use `uv` of a shape in `defineMaterial()` |
 | Order of placement rules | mattered | does not |
 | `side` and `offset` of `against` | world axes | the target's own faces |
+| `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |
+| `on` and `against` for a subject with a `pos` | moved it to the middle of the target | keep its place across the target. Leave `pos` out for the middle |
+| Distance of `on` and `against` | between boxes | between the real shapes |
+| `on` and `against` for a shape drawn from a corner, such as text | put its origin in the middle of the target | puts its middle there |
+| `meta.camera` with `position`, `lookAt` or `fov` | ignored | warns. Write `eye`, `target`, `fovDeg` |
 | World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
 | Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |
 | Checker: floors, and things that hang in the air | guessed from names | say `isGround: true` or `floatingAllowed: true` |

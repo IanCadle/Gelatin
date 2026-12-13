@@ -10,6 +10,7 @@ import { handleMcpRequest, lintScene } from '../src/agent/index.mjs';
 import { entryTransform } from '../src/core/index.mjs';
 import { solveConstraints } from '../src/constraints/index.mjs';
 import { evaluateIR, materializeIRToScene, planPatch } from '../src/ir/index.mjs';
+import { createOverlapTest } from '../src/ir/mesh-check.mjs';
 
 const box = (width, height, length, more) => ({ generator: 'bevelBox', params: { width, height, length, bevel: 0 }, ...more });
 const ball = (radius, more) => ({ generator: 'sphere', params: { radius }, ...more });
@@ -77,6 +78,17 @@ test('on() and against() touch the real shape, not its box', () => {
   near(matrixOf(cups.get('b'))[12], Math.sqrt(3), 5e-3, 'post beside a post');
 });
 
+test('text sits in the middle of a board, and a deck that ends inside its supports is pointed out', () => {
+  const word = { generator: 'text3D', params: { text: 'STOP', size: 0.2, depth: 0.02 } }; // drawn from its bottom edge
+  const sign = drawn(doc({ board: box(2, 1, 0.1, { pos: [1, 2, 0] }), word }, rule('against', 'word', 'board', { side: '+z' })));
+  const middle = (o) => [0, 1].map((k) => { const c = corners(o).map((p) => p[k]); return (Math.min(...c) + Math.max(...c)) / 2; });
+  middle(sign.get('word')).forEach((v, k) => near(v, [1, 2][k], 1e-6, 'middle of the word'));
+
+  const posts = { a: box(1, 2, 1, { pos: [-5, 1, 0] }), b: box(1, 2, 1, { pos: [5, 1, 0] }), deck: box(1, 0.2, 1) };
+  const hints = (more) => codes(lintScene(doc(posts, { kind: 'span', subject: 'deck', from: 'a', to: 'b', ...more }))).filter((c) => c === 'SPAN_END_INSIDE').length;
+  assert.deepEqual([hints(), hints({ elevationOffset: 1 }), hints({ from: [-5, 2, 0], to: [5, 2, 0] })], [2, 0, 0]);
+});
+
 test('a thing that would land beside its target is an error that says what to do', () => {
   const { conflicts } = evaluateIR(doc({ t: box(1, 1, 1), a: box(0.2, 0.2, 0.2, { pos: [4, 0, 0] }) }, rule('on', 'a', 't')));
   assert.equal(conflicts.length, 1);
@@ -92,6 +104,22 @@ test('overlaps are found at every size, and in boxes whose faces share a plane',
   // Two planks in a cross, flush at top and bottom: no edge of one goes through a face of the other.
   const cross = { base: { a: box(4, 1, 1), b: box(1, 1, 4) } };
   assert.ok(codes(lintScene(cross)).includes('OBB_INTERPENETRATION'));
+});
+
+test('hundreds of parts in one place are all compared by shape, and when there are too many the answer says so', () => {
+  const placed = (entries) => materializeIRToScene({ base: Object.fromEntries(entries.map((e, i) => [`p${i}`, e])) }).objects;
+  const answers = (objects, test) => objects.flatMap((a, i) => objects.slice(i + 1).map((b) => test(a, b)));
+  const pile = placed(Array.from({ length: 300 }, (_, i) => ball(0.5, { pos: [i * 1e-4, 0, 0] })));
+  assert.deepEqual([...new Set(answers(pile, createOverlapTest()))].sort(), ['coincident', 'cross']);
+
+  const ring = (majorR) => ({ generator: 'torus', params: { majorR, minorR: 0.01 } });
+  const rings = placed([ring(1), ring(1.03), ring(1.06)]);
+  assert.deepEqual(answers(rings, createOverlapTest()), ['none', 'none', 'none']);
+  assert.deepEqual(answers(rings, createOverlapTest(1)).at(-1), 'unknown');
+  const many = { base: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`r${i}`, ring(1 + i * 0.03)])) };
+  const [first] = evaluateIR(many).conflicts;
+  assert.equal(first.boxesOnly, true);
+  assert.match(first.message, /Too many parts are close together/);
 });
 
 test('rules that can never settle end with an answer', () => {
@@ -184,10 +212,12 @@ test('an answer lists a hundred problems at most, the worst first, and counts th
 test('names that Windows changes or reserves are refused', { skip: process.platform !== 'win32' }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-names-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const outPath of ['sub./y.png', 'sub /y.png', 'CONIN$.png', 'COM\u00b9.png']) {
+  for (const outPath of ['sub./y.png', 'sub /y.png', 'CONIN$.png', 'COM\u00b9.png', 'a?.png', 'a|b.png', 'sub*/y.png', 'a\n.png']) {
     const answer = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath }, { root: dir, sandboxRoot: dir, cwd: dir });
     assert.match(answer.error?.message ?? 'written', /not a regular file name/, outPath);
   }
+  const long = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath: `${'x'.repeat(300)}.png` }, { root: dir, sandboxRoot: dir, cwd: dir });
+  assert.match(long.error?.message ?? 'written', /longer than 255 bytes/);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 

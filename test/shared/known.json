@@ -34,5 +34,12 @@
   "meshlet_hard_edges_and_uv": "WebGL 2 has no meshlets",
   "meshlet_occlusion_still": "WebGL 2 has no meshlets"
  },
- "three": {}
+ "three": {
+  "depth_far": "three.js uses a plain depth buffer unless told otherwise",
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1 pixel",
+  "device_lost": "three.js does not start again by itself",
+  "smoke": "checks the gelatin viewer",
+  "field_functions": "checks the gelatin field compiler",
+  "field_tag_with_line_breaks": "checks the gelatin field compiler"
+ }
 }
