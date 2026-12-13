@@ -341,6 +341,13 @@ async function getScene2Data() {
   return cachedScene2Data;
 }
 
+// Shaders are built in the background, and what needs them is left out until then: draw, wait for them, then warm up.
+async function settle(renderer, queue, frames, draw) {
+  counter.draw(() => draw(0));
+  await renderer.whenTexturesReady();
+  await counter.time(queue, frames, draw);
+}
+
 window.__bench = {
   async getGpuInfo() {
     const isWin = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
@@ -467,10 +474,8 @@ window.__bench = {
         const floorM = sc.addMaterial({ texture: 'plaster', color: [0.55, 0.56, 0.60], roughness: 0.82, triplanar: true, uvScale: 0.25 });
         sc.add('shadow_floor', geom.bevelBox(180, 0.4, 180, 0.05, 1), floorM, { pos: [0, -1.6, 0], castShadow: false });
       }
-      await renderer.setScene(sc);
-    } else {
-      renderer.setEnvironment(sc.environment);
     }
+    await renderer.setScene(sc);
 
     const device = renderer.device;
     device.pushErrorScope('validation');
@@ -498,7 +503,7 @@ window.__bench = {
       const viewsResult = {};
       for (const [vName, cam] of Object.entries(tier.views)) {
         const draw = (f) => renderer.render(cam, f / 60, { force: true });
-        await counter.time(device.queue, 6, draw); // warm up
+        await settle(renderer, device.queue, 6, draw);
         const probe = await counter.time(device.queue, 4, (f) => draw(f + 6)); // fewer frames when one is very slow
         const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, (f) => draw(f + 10));
         const stats = await meshletRt.readStats();
@@ -818,7 +823,7 @@ window.__bench = {
     device.pushErrorScope('out-of-memory');
 
     const draw = (f) => renderer.render(d.camera, f / 60, { force: true });
-    await counter.time(device.queue, 8, draw); // warm up
+    await settle(renderer, device.queue, 8, draw);
     const timed = await counter.time(device.queue, frames, (f) => draw(f + 8));
     const { drawCalls } = renderer.getTelemetry();
 
@@ -1054,7 +1059,7 @@ window.__bench = {
     const rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
     const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
     const draw = (f) => renderer.render(cam, f / 60, { force: true });
-    await counter.time(renderer.device.queue, 8, draw); // warm up
+    await settle(renderer, renderer.device.queue, 8, draw);
     const timed = await counter.time(renderer.device.queue, frames, (f) => draw(f + 8));
     const stats = await rt.readStats();
     rt.dispose(); renderer.dispose();
@@ -1079,8 +1084,19 @@ const chrome = await openChrome({ cpu: CPU });
 try {
   const snap = (filename) => chrome.screenshot(path.join(SHOTS_DIR, filename));
   const run = (name, ...args) => chrome.evaluate(`window.__bench.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
+  // A speed means nothing when the picture is empty, so a screenshot with hardly any difference in brightness is a failure.
+  const filled = (filename) => chrome.evaluate(`(async () => {
+    const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,${fs.readFileSync(path.join(SHOTS_DIR, filename)).toString('base64')}')).blob());
+    const c = new OffscreenCanvas(64, 36).getContext('2d', { willReadFrequently: true }); c.drawImage(bitmap, 0, 0, 64, 36);
+    const light = Array.from({ length: 64 * 36 }, (_, i) => Math.max(...c.getImageData(i % 64, Math.floor(i / 64), 1, 1).data.subarray(0, 3)));
+    return Math.max(...light) - Math.min(...light) > 40;
+  })()`);
   // A test leaves its last picture up when it is given a name for a screenshot.
-  const shoot = async (filename, result) => { if (result.ok) await snap(filename); await run('clearActive'); return result; };
+  const shoot = async (filename, result) => {
+    if (result.ok) { await snap(filename); if (!await filled(filename)) Object.assign(result, { ok: false, error: `${filename} is empty, so the times mean nothing` }); }
+    await run('clearActive');
+    return result;
+  };
 
   await chrome.goto(`${server.url}__bench.html${CPU ? '?rocks=20&grass=500' : ''}`, 'window.__benchReady');
   const gpuInfo = await run('getGpuInfo');
@@ -1105,7 +1121,7 @@ try {
     ladder['2M'] = { gelatin4Matched, gelatin4Cinema, threeOccOn, threeOccOff: await run('runThreeMeshletTier', '2M', { occlusionCulling: false, frames: FRAMES }) };
 
     for (const tier of ['25M', '100M', '500M', '1B', '10B']) {
-      const captureView = tier === '500M' || tier === '10B' ? 'overview' : null, slug = tier.toLowerCase();
+      const captureView = 'overview', slug = tier.toLowerCase();
       ladder[tier] = {
         gelatin4Matched: await shoot(`bench-${slug}-gelatin.png`, await run('runGelatinMeshletTier', tier, { cinema: false, frames: FRAMES, captureView })),
         threeOccOn: await shoot(`bench-${slug}-three.png`, await run('runThreeMeshletTier', tier, { occlusionCulling: true, frames: FRAMES, captureView })),
