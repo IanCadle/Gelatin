@@ -216,6 +216,17 @@ test('sun shadows reach the top of scattered plants that stand on their origin, 
   r.dispose();
 });
 
+test('a mesh that got more morph targets since it was loaded gives back only the room it had', async () => {
+  const morphing = (n) => ({ ...geom.sphere(0.7, 10, 8), morphTargets: Array.from({ length: n }, (_, k) => ({ positions: new Float32Array(BALL.positions.length).fill(k + 1) })) });
+  const grows = morphing(1), other = morphing(3), r = await open({ objects: [{ id: 'a', mesh: grows, morphWeights: [1] }, { id: 'b', mesh: other, morphWeights: [1, 1, 1] }] });
+  const before = JSON.stringify(drawn(r)[stablePickId('b')]);
+  grows.morphTargets.push({ positions: new Float32Array(BALL.positions.length).fill(9) });
+  assert.equal(r.setMesh('a', grows), true);
+  r.addObject({ id: 'c', mesh: morphing(2), morphWeights: [1, 1] });
+  assert.equal(JSON.stringify(drawn(r)[stablePickId('b')]), before);
+  r.dispose();
+});
+
 test('updateMorphWeights() refuses what is not a list of finite numbers', async () => {
   const mesh = { ...BALL, morphTargets: [{ positions: BALL.positions.map((v) => v * 0.5) }] };
   const r = await open(one({}, { mesh, morphWeights: [0.25] }));

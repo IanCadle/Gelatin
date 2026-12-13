@@ -153,7 +153,7 @@ export class GpuScene extends LiveScene {
   openGeometry(e) {
     super.openGeometry(e);
     const m = e.source, pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, ix = m.indices;
-    e.morphAt = 0;
+    e.morphAt = e.morphRoom = 0;
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
@@ -182,7 +182,8 @@ export class GpuScene extends LiveScene {
     if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = w ? (w[v * 4 + k] ?? 0) : Number(k === 0); }
     this.put(this.skinBuffer, e.baseVertex * SKIN_VERTEX_BYTES, f32);
     if (!e.targets.length) return;
-    e.morphAt = this.reserve(this.morphs, e.targets.length * vc * 2, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
+    e.morphRoom = e.targets.length * vc * 2; // kept, because the list belongs to the caller, who may change it
+    e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
     const d = new Float32Array(e.targets.length * vc * 8);
     e.targets.forEach((t, k) => {
       const dp = t?.positions ?? t?.positionDeltas ?? t, dn = t?.normals ?? t?.normalDeltas;
@@ -193,7 +194,7 @@ export class GpuScene extends LiveScene {
 
   closeGeometry(e) {
     this.verts.release(e.baseVertex, e.vertices); this.indices.release(e.firstIndex, e.count);
-    this.morphs.release(e.morphAt, e.targets.length * e.vertices * 2);
+    this.morphs.release(e.morphAt, e.morphRoom);
   }
 
   // --- materials ---

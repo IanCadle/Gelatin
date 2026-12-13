@@ -393,7 +393,7 @@ export class LiveScene {
       };
       for (let k = 0; k < n; k++) {
         const index = words[k * 8 + 6] >>> 16;
-        s.size = Math.max(s.size, Math.abs(f[k * 8 + 3]));
+        if (Math.abs(f[k * 8 + 3]) > s.size) s.size = Math.abs(f[k * 8 + 3]);
         if (!s.named.has(index)) s.named.set(index, this.materialOrPlain({ materialIndex: index }, what));
         for (let c = 0; c < 3; c++) { const p = f[k * 8 + c]; if (p < s.low[c]) s.low[c] = p; if (p > s.high[c]) s.high[c] = p; }
       }
