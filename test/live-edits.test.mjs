@@ -60,7 +60,7 @@ const pick = (r, n) => Math.floor(r.next() * n);
 const thing = (w, r, meshes) => { const i = w.next++; return { id: `o${i}`, mesh: meshes[pick(r, meshes.length)], material: w.materials[pick(r, 7)].id, transform: { pos: [i, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] }, visible: true }; };
 
 async function look(b, scene, edit = async () => {}) {
-  const c = b.canvas(), v = await mountViewer(c, scene, { preferredBackend: b === BACKENDS.webgpu ? 'webgpu' : 'webgl2', strictBackend: true, continuous: false, paused: true, autoFrame: false, camera: { eye: [4, 3, 20], target: [4, 0, 0] } });
+  const c = b.canvas(), v = await mountViewer(c, scene, { preferredBackend: b === BACKENDS.webgpu ? 'webgpu' : 'webgl2', strictBackend: true, continuous: false, autoFrame: false, camera: { eye: [4, 3, 20], target: [4, 0, 0] } });
   b.reset(c);
   try {
     await edit(v, c); const errors = [...b.errors(c)]; b.reset(c);
@@ -102,7 +102,6 @@ const KNOWN_FAULTS = {
   'webgpu: skinned objects': 'a skinned object added live is drawn without its joints',
   'webgpu: everything together': 'a skinned object added live is drawn without its joints',
   'webgl2: everything together': 'setUniform is forgotten when no object uses the material yet',
-  'webgpu: add keeps the layer name': 'add() does not know the layer name "transparent"',
   'webgpu: add loads every texture of a new material': 'add() loads the base colour texture only',
   'webgpu: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
   'webgl2: a matrix edit followed by a position keeps the scale': 'the parts of a matrix are not read back',
@@ -175,7 +174,7 @@ eachBackend('adding and removing over and over keeps no memory', async (_, b) =>
 });
 
 eachBackend('dispose frees everything', async (_, b) => {
-  const c = b.canvas(), v = await mountViewer(c, scene([one()]), { preferredBackend: _, strictBackend: true, continuous: false, paused: true });
+  const c = b.canvas(), v = await mountViewer(c, scene([one()]), { preferredBackend: _, strictBackend: true, continuous: false });
   await v.advance(0); await v.pickAt(1, 1); v.dispose();
   for (const [k, n] of Object.entries(b.memory(c))) assert.equal(n, 0, `${n} ${k} left`);
 });

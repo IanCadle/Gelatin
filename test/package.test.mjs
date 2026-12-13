@@ -32,7 +32,7 @@ test('a bundled page that uses three functions draws its ball', async () => {
   const { module: { createScene, geom, mountViewer } } = await bundle(`export { createScene, geom, mountViewer } from './src/index.mjs';`);
   const scene = createScene();
   scene.add('ball', geom.sphere(1), { color: '#f00' });
-  const viewer = await mountViewer(canvas(), scene, { preferredBackend: 'webgpu', strictBackend: true, continuous: false, paused: true });
+  const viewer = await mountViewer(canvas(), scene, { preferredBackend: 'webgpu', strictBackend: true, continuous: false });
   await viewer.advance(0);
   assert.deepEqual(log.errors, []);
   const drawn = drawnObjects(log.calls);

@@ -14,7 +14,7 @@ for (const [preferredBackend, make] of [['webgpu', canvas], ['webgl2', webgl2Can
   test(`${preferredBackend}: project() gives page pixels: right is larger x, up is smaller y`, async () => {
     const scene = createScene(), at = { middle: [0, 0, 0], right: [1, 0, 0], up: [0, 1, 0] };
     for (const [id, pos] of Object.entries(at)) scene.add(id, geom.sphere(0.1), { color: '#fff' }, { pos });
-    const viewer = await mountViewer(make(), scene, { preferredBackend, strictBackend: true, continuous: false, paused: true, autoFrame: false });
+    const viewer = await mountViewer(make(), scene, { preferredBackend, strictBackend: true, continuous: false, autoFrame: false });
     viewer.setCamera({ eye: [0, 0, 5], target: [0, 0, 0], fovDeg: 90 }, { immediate: true });
     await viewer.advance(0);
     const [middle, right, up] = Object.keys(at).map((id) => viewer.project(id));

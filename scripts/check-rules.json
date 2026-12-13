@@ -1,7 +1,5 @@
 {
  "private": {
-  "src/anim/index.mjs: _rootMatrix": 1,
-  "src/anim/index.mjs: _invMeshMatrix": 1,
   "src/meshlet/index.mjs: _sGen": 8,
   "src/meshlet/index.mjs: _shBnd": 8,
   "src/meshlet/index.mjs: _shBndCustom": 3,
@@ -21,7 +19,6 @@
   "src/viewer/webgl2.mjs: _key": 1
  },
  "exports": {
-  "buildSdfMeshWasm": 1,
   "defineGelatinElement": 1,
   "fvec3": 1,
   "fvec4": 1,
@@ -29,25 +26,18 @@
   "unpackSceneV2Header": 1,
   "TYPES": 1,
   "PBR_TEX_MIPS": 1,
-  "bakeShoreMapWasm": 1,
-  "quantizeHeightfieldWasm": 1,
-  "sampleHeightWasm": 1,
   "encodeMeshoptIndexSequence": 1,
-  "quatSlerp": 1,
   "PARTICLE_STRIDE_BYTES": 1,
   "MESHLET_DESC_FLOATS": 1,
   "MESHLET_VERTEX_STRIDE_BYTES": 1,
   "MESHLET_VERTEX_STRIDE_FLOATS": 1,
   "MESHLET_VIZ_MODES": 1,
-  "createDeterministicRNG": 1,
   "createFixedLoop": 1,
-  "createInputManager": 1,
-  "createRapierAdapter": 1
+  "createInputManager": 1
  },
  "catch": {
   "gelatin.mjs": 1,
   "src/fx/index.mjs": 19,
-  "src/gltf/index.mjs": 1,
   "src/gpu/hdri.mjs": 1,
   "src/gpu/pbr-baker.mjs": 6,
   "src/gpu/renderer.mjs": 27,

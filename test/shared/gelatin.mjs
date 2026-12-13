@@ -16,10 +16,10 @@ export async function make(stage, o = {}, backend = 'webgpu') {
     indices: m.I });
   const tex = (i, srgb) => i && (i.url ?? { rgba: i.rgba, width: i.width, height: i.height, srgb });
   const mat = (m) => {
-    const d = { albedo: m.color ?? [.8, .8, .8], roughness: m.rough ?? .8, metallic: m.metal ?? 0, emissive: m.emissive, emissiveIntensity: m.emissive ? 1 : undefined, doubleSided: m.doubleSided, alphaCutoff: m.alphaCutoff, uvScale: 1 };
+    const d = { color: m.color ?? [.8, .8, .8], roughness: m.rough ?? .8, metallic: m.metal ?? 0, emissive: m.emissive, emissiveIntensity: m.emissive ? 1 : undefined, doubleSided: m.doubleSided, alphaCutoff: m.alphaCutoff, uvScale: 1 };
     if (m.map) d.baseColorTexture = tex(m.map, true); if (m.normalMap) d.normalTexture = tex(m.normalMap, false);
-    if (m.opacity !== undefined) Object.assign(d, { transparent: true, opacity: m.opacity, alpha: m.opacity, layer: 'wboit' });
-    if (m.glass) Object.assign(d, { kind: 'glass', layer: 'glass', transmission: 1, ior: 1.01, thickness: .05, roughness: 0, albedo: [1, 1, 1] });
+    if (m.opacity !== undefined) Object.assign(d, { opacity: m.opacity, layer: 'wboit' });
+    if (m.glass) Object.assign(d, { layer: 'glass', transmission: 1, ior: 1.01, thickness: .05, roughness: 0, color: [1, 1, 1] });
     for (const k in d) d[k] === undefined && delete d[k]; return d;
   };
   const trs = (x) => ({ pos: x.pos ?? [0, 0, 0], quat: x.quat ?? null, rot: [0, 0, 0], scale: x.scale ?? [1, 1, 1] });
@@ -51,7 +51,7 @@ export async function make(stage, o = {}, backend = 'webgpu') {
     async shot(n = 3) { await e.frames(n); e.draw(); const c = new OffscreenCanvas(W, H), x = c.getContext('2d'); x.drawImage(v.canvas, 0, 0, W, H); return new Shot(x.getImageData(0, 0, W, H).data); },
     move(id, t) { const i = e.objs.filter((x) => !x.meshlet).findIndex((x) => x.id === id), x = e.objs.find((q) => q.id === id); Object.assign(x, t); const m = e.rts.find((q) => q.x === x); if (m) m.rt.updateInstances([{ ...trs(x), materialIndex: m.mi }]); else v.updateTransform(i, trs(x)); },
     moveById(id, t) { return v.updateTransform(id, trs({ ...e.objs.find((q) => q.id === id), ...t })); },
-    color(id, c) { const i = e.objs.findIndex((x) => x.id === id); v.updateMaterial(i, { albedo: c }); },
+    color(id, c) { const i = e.objs.findIndex((x) => x.id === id); v.updateMaterial(i, { color: c }); },
     async add(x) { e.objs.push(x); return live(v.add({ id: x.id, mesh: mesh(x.mesh), material: mat(x.mat), transform: trs(x), castShadow: x.cast !== false }), 'viewer.add'); },
     async remove(id) { e.objs = e.objs.filter((x) => x.id !== id); return live(v.remove(id), 'viewer.remove'); },
     async visible(id, b) { e.objs.find((x) => x.id === id).visible = b; return live(v.setVisible(id, b), 'viewer.setVisible'); },

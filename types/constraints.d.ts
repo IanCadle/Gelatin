@@ -29,8 +29,12 @@ export interface OnConstraintOptions {
   id?: string;
   socket?: string;
   uv?: Vec2Input;
+  /** Along the world axes, in metres. */
   offset?: Vec3Input;
+  /** Turn to the target's heading. */
   alignYaw?: boolean;
+  /** Lie flat on the target's top face. Without it the subject keeps its own tilt and rests where it first touches a slope. */
+  alignToNormal?: boolean;
 }
 export interface OnConstraint extends OnConstraintOptions {
   kind: 'on';
@@ -40,9 +44,18 @@ export interface OnConstraint extends OnConstraintOptions {
 
 export interface AgainstConstraintOptions {
   id?: string;
+  /** Face of the target in the target's own axes: `+z` is its front, wherever that points once it is turned. Default `+x`. */
   side?: BoxSide;
+  /** Distance between the real shapes. Negative sinks the subject in. */
   gap?: number;
+  /** From the middle of that face, along the target's own axes. */
   offset?: Vec3Input;
+  /**
+   * Left out: a subject with no turn of its own takes the target's heading and so stands flush, unless another rule
+   * turns it. A subject that has a turn keeps it and touches with its nearest corner or edge.
+   * `true` insists on the target's heading, `false` never turns the subject.
+   */
+  alignYaw?: boolean;
 }
 export interface AgainstConstraint extends AgainstConstraintOptions {
   kind: 'against';
@@ -99,9 +112,9 @@ export interface AlignConstraint extends AlignConstraintOptions {
 
 export interface ClearanceConstraintOptions {
   id?: string;
+  /** Smallest allowed gap in metres. Default 0.5. */
   minDistance?: number;
-  margin?: number;
-  radius?: number;
+  /** `check` (default) only reports. `resolve` slides the subject where no other rule holds it. */
   mode?: 'check' | 'resolve';
 }
 export interface ClearanceConstraint extends ClearanceConstraintOptions {
@@ -130,8 +143,8 @@ export interface CoaxialConstraint extends CoaxialConstraintOptions {
 
 export interface TangentConstraintOptions {
   id?: string;
+  /** Where around the target it sits. Without it, other rules may choose. */
   theta?: number;
-  angle?: number;
   axis?: AxisName;
   radiusA?: number;
   radiusB?: number;
@@ -247,11 +260,13 @@ export interface SpanFrame {
   from: Vec3;
   to: Vec3;
   length: number;
+  horizLength: number;
   spanLength3D: number;
   width: number;
   thickness: number;
   lateralShift: number;
   yaw: number;
+  pitch: number;
   forward: Vec3;
   right: Vec3;
   up: Vec3;
@@ -298,6 +313,8 @@ export interface ResolvedConstraintNode extends Omit<ConstraintNodeInput, 'gear'
   pos: Vec3;
   rot: Vec3;
   scale: Vec3;
+  /** Local size the node was solved at, before `scale`. A span changes it: when `spanFrame` is set, draw at this size. */
+  size: Vec3;
   matrix: Float32Array;
   localBounds: Bounds;
   worldBounds: Bounds;
@@ -308,7 +325,8 @@ export interface ResolvedConstraintNode extends Omit<ConstraintNodeInput, 'gear'
   spanFrame: SpanFrame | null;
 }
 
-export type PinLockMode = boolean | 'position' | 'world' | 'socket' | 'all' | readonly string[];
+/** `position` (the default) holds the position. `true` or `all` also holds the rotation. `false` only keeps the place clear. */
+export type PinLockMode = boolean | 'position' | 'socket' | 'all';
 
 export interface ConstraintPin {
   id?: string;
@@ -343,6 +361,18 @@ export interface ConstraintConflict {
   code: ConstraintConflictCode;
   severity: 'error' | 'warn';
   message: string;
+  /** Constraint kind, or `pin`. */
+  kind?: ConstraintKind | 'pin' | null;
+  /** Position of the rule in the constraints list that was passed in. */
+  constraintIndex?: number | null;
+  /** How far the result is from what the rule wants. */
+  errorMeters?: number;
+  errorDegrees?: number;
+  nodeId?: string;
+  /** Every node in a circle of rules. */
+  nodes?: string[];
+  /** Option or field that was not accepted. */
+  option?: string;
   penetrationDepth?: number;
   penetrationVector?: Vec3;
   pinId?: string;
@@ -357,8 +387,10 @@ export interface ConstraintConflict {
   nodeB?: string;
   gearA?: string;
   gearB?: string;
-  subject?: string;
-  target?: string;
+  moduleA?: number;
+  moduleB?: number;
+  subject?: string | null;
+  target?: AnchorRef | null;
   actualDistance?: number;
   expectedDistance?: number;
   phaseError?: number;
@@ -422,6 +454,7 @@ export interface ReachabilityOptions {
   maxSlopeDeg?: number;
   gridStep?: number;
   capsuleRadius?: number;
+  capsuleHeight?: number;
   bounds?: { min: Vec3; max: Vec3 } | null;
   maxNodes?: number;
 }
@@ -443,7 +476,7 @@ export interface ReachabilityResult {
   maxObservedStep: number;
   maxObservedSlopeDeg: number;
   abutmentErrors: AbutmentErrorReport[];
-  blockedReason: 'START_NOT_WALKABLE' | 'GOAL_NOT_WALKABLE' | 'SEARCH_LIMIT_EXCEEDED' | 'NO_WALKABLE_PATH' | null;
+  blockedReason: 'START_NOT_WALKABLE' | 'GOAL_NOT_WALKABLE' | 'SEARCH_LIMIT_EXCEEDED' | 'NO_WALKABLE_PATH' | 'INVALID_COORDINATES' | null;
   exploredNodes: number;
 }
 
@@ -459,7 +492,46 @@ export declare function testObbPinClearance(
 ): ObbPinClearanceResult;
 export declare function testObbOverlap(obbA: OBB, obbB: OBB, tolerance?: number): ObbOverlapResult;
 
-/** Solve spatial & kinematic constraints, world/socket pins, gear meshing, and OBB overlap checks. */
+export type ConstraintOptionSpec =
+  | { type: 'number'; above?: number; min?: number }
+  | { type: 'numbers'; length: number }
+  | { type: 'boolean' | 'string' }
+  /** `choice` takes one of `values`, `choices` a list of them. */
+  | { type: 'choice' | 'choices'; values: readonly (string | boolean)[] };
+
+export interface ConstraintRule {
+  /** `node` takes a node id. `anchor` also takes `"id.socket"`, `{ node, socket }` or a position. */
+  readonly references: Readonly<Record<string, { type: 'node' | 'anchor'; optional?: boolean }>>;
+  readonly options: Readonly<Record<string, ConstraintOptionSpec>>;
+  /** The pair is meant to touch, so contact between them is not an overlap. */
+  readonly touches: boolean;
+}
+
+/** What each rule type refers to and which options it takes. The solver validates against this same table. */
+export declare const CONSTRAINT_RULES: Readonly<Record<ConstraintKind, ConstraintRule>>;
+
+/** Node ids to look references up in: a Map keyed by id, or a Set. */
+export type NodeIds = ReadonlyMap<string, unknown> | ReadonlySet<string>;
+
+export type ResolvedReference =
+  | { ok: true; nodeId: string; socket: string | null; point: null; reason: null }
+  /** A position. Its height is null when it was left out, which means on the ground. */
+  | { ok: true; nodeId: null; socket: null; point: [number, number | null, number]; reason: null }
+  | { ok: false; nodeId: null; socket: null; point: null; reason: string };
+
+/** Read a reference as the solver does: the whole string as an id first, then `id.socket`, so ids may contain dots. */
+export declare function resolveReference(ref: unknown, ids: NodeIds): ResolvedReference;
+
+/** Conflicts a constraint has before solving: unknown kind, options, values or ids. Empty when it is fine. */
+export declare function validateConstraint(constraint: unknown, ids: NodeIds): ConstraintConflict[];
+
+/** Ids of the nodes a constraint refers to, apart from its subject. */
+export declare function constraintTargets(constraint: Constraint, ids: NodeIds): string[];
+
+/**
+ * Solve constraints and pins together, then report unmet rules, overlaps and pin clearance violations.
+ * The order of nodes, constraints and pins does not change the layout.
+ */
 export declare function solveConstraints(
   nodesInput: readonly ConstraintNodeInput[] | Record<string, Omit<ConstraintNodeInput, 'id'> & { id?: string }>,
   constraints?: readonly Constraint[],

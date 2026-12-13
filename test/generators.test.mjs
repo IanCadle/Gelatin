@@ -58,7 +58,7 @@ test('every generator that a document may name is in the table', async () => {
   assert.deepEqual([...result.structuredContent.geometryGenerators].sort(), Object.keys(SHAPES).sort());
 });
 test('every shape function is in the table', () => {
-  const tools = ['buildMeshData', 'computeNormals', 'computeSurfaceDerivatives', 'computeTriplanarUVs', 'mergeMeshes', 'transformMesh', 'triangulatePolygon2D'];
+  const tools = ['buildMeshData', 'computeNormals', 'computeSurfaceDerivatives', 'computeTriplanarUVs', 'mergeMeshes', 'sdfFromOps', 'transformMesh', 'triangulatePolygon2D'];
   assert.deepEqual(Object.keys(geom).filter((k) => typeof geom[k] === 'function' && !SHAPES[k] && !tools.includes(k)), []);
 });
 
