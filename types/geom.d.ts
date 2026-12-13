@@ -135,7 +135,7 @@ export interface TerrainMeshOptions {
 }
 
 export type Text3DAlign = 'left' | 'center' | 'right';
-export type Text3DVerticalAlign = 'baseline' | 'center' | 'middle' | 'top';
+export type Text3DVerticalAlign = 'baseline' | 'center' | 'top';
 
 export interface Text3DOptions {
   /** Cap height in metres (default `1.0`). */
@@ -144,8 +144,6 @@ export interface Text3DOptions {
   depth?: number;
   /** Edge chamfer size in metres (default `0.02`). */
   bevel?: number;
-  /** Alias for `bevel`. */
-  bevelSize?: number;
   /** Quarter-circle bevel subdivisions (default `2`). */
   bevelSegs?: number;
   /** Horizontal line alignment (default `'center'`). */

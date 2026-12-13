@@ -6,7 +6,7 @@ import { buildMeshData } from './derivatives.mjs';
 
 function assertPosNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
-    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
 }
 
@@ -17,7 +17,7 @@ function ringAngle(i, n) {
 
 function assertNonNegNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
 }
 
