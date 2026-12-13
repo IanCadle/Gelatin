@@ -1,0 +1,216 @@
+/**
+ * @module @gelatin/engine/meshlet
+ * Nanite-style GPU Cluster-LOD (DAG) Meshlet builder, 1:1 CPU reference cut evaluator,
+ * procedural high-poly meshlet benchmark generator, and baseline WebGPU 1.0 indirect-draw runtime.
+ */
+
+import type { Bounds, MeshData, NumericArray, Quat, Vec3 } from './core.js';
+import type { PbrMaterialDesc, RenderCameraInput, WebGpuCinemaRenderer } from './gpu.js';
+import type { ViewerHandle } from './viewer.js';
+
+export declare const MESHLET_VERTEX_STRIDE_FLOATS: 12;
+export declare const MESHLET_VERTEX_STRIDE_BYTES: 48;
+export declare const MESHLET_DESC_FLOATS: 20;
+export declare const MESHLET_DESC_BYTES: 80;
+export declare const MESHLET_INSTANCE_BYTES: 96;
+
+export type MeshletVizMode = 'beauty' | 'clusters' | 'meshlets' | 'nanite' | 'lod' | 'heatmap' | 0 | 1 | 2;
+
+export declare const MESHLET_VIZ_MODES: Readonly<{
+  beauty: 0;
+  clusters: 1;
+  lod: 2;
+}>;
+
+export declare const MESHLET_CULL_WGSL: string;
+export declare const MESHLET_RENDER_WGSL: string;
+
+export interface MeshletBuildOptions {
+  /** Maximum triangles per meshlet cluster (`4..128`, default `64`). */
+  maxTrisPerMeshlet?: number;
+  /** Maximum hierarchy LOD levels to construct (`1..8`, default `4`). */
+  maxLodLevels?: number;
+  /** Target triangle reduction ratio per LOD step (`0.25..0.75`, default `0.5`). */
+  targetReduction?: number;
+}
+
+export interface MeshletHierarchyStats {
+  readonly totalTriangles: number;
+  readonly lod0Triangles: number;
+  readonly lod0Meshlets: number;
+  readonly totalMeshlets: number;
+  readonly lodLevels: number;
+  readonly perLodMeshlets: number[];
+  readonly perLodTriangles: number[];
+  readonly vertexCount: number;
+  readonly buildMs: number;
+}
+
+/** Zero-copy flat typed-array Cluster-LOD meshlet hierarchy ready for WebGPU storage upload. */
+export interface MeshletAsset {
+  /** Interleaved 48-byte Gelatin vertex buffer (`pos3 + normal3 + uv2 + attr4`). */
+  readonly vertexData: Float32Array;
+  /** Packed triangle vertex index pool across all LOD meshlets. */
+  readonly triangleIndices: Uint32Array;
+  /** Raw 80-byte-per-meshlet GPU descriptor buffer (bounding spheres, normal cones, LOD errors, index offsets). */
+  readonly meshletDescriptorBuffer: ArrayBuffer;
+  readonly meshletDescriptors: Float32Array;
+  readonly meshletDescriptorsU32: Uint32Array;
+  readonly maxTrisPerMeshlet: number;
+  readonly bounds: Bounds;
+  readonly stats: MeshletHierarchyStats;
+}
+
+export interface MeshletInstanceDesc {
+  /** Index into `assets[]` when multiple meshlet assets are attached (default `0`). */
+  assetIndex?: number;
+  pos?: Vec3;
+  position?: Vec3;
+  rot?: Vec3;
+  rotation?: Vec3;
+  quat?: Quat;
+  scale?: Vec3 | number;
+  matrix?: NumericArray;
+  materialId?: number;
+  materialIndex?: number;
+  pickId?: number;
+  errorScale?: number;
+  lodBias?: number;
+  disableConeCull?: boolean;
+}
+
+export interface MeshletCutOptions {
+  width?: number;
+  height?: number;
+  /** Projected screen-space error threshold in pixels (default `1.5`). */
+  errorThresholdPx?: number;
+  enableFrustumCull?: boolean;
+  enableConeCull?: boolean;
+  enableLodCut?: boolean;
+  /** Force a specific LOD level (`-1` disables forcing). */
+  forcedLod?: number;
+  maxDrawDist?: number;
+}
+
+export interface VisibleMeshletItem {
+  instanceIndex: number;
+  meshletIndex: number;
+  localMeshletIndex: number;
+  lodLevel: number;
+  triCount: number;
+}
+
+export interface MeshletCutResult {
+  readonly visible: VisibleMeshletItem[];
+  readonly totalClusters: number;
+  readonly visibleClusters: number;
+  readonly visibleTriangles: number;
+  readonly lod0Triangles: number;
+  readonly culledFrustum: number;
+  readonly culledCone: number;
+  readonly culledLod: number;
+  readonly cullPercent: number;
+  readonly perLodVisible: number[];
+  readonly perLodTriangles: number[];
+}
+
+export interface MeshletStats {
+  readonly totalClusters: number;
+  readonly visibleClusters: number;
+  readonly visibleTriangles: number;
+  readonly cullPercent: number;
+  readonly drawCalls: number;
+  readonly culledFrustum: number;
+  readonly culledCone: number;
+  readonly culledLod: number;
+  readonly perLodVisible: [number, number, number, number];
+}
+
+export interface MeshletAttachOptions {
+  /** One or more `MeshletAsset` hierarchies built by `buildMeshletHierarchy()`. */
+  assets?: MeshletAsset | readonly MeshletAsset[];
+  /** Convenience alias for attaching a single `MeshletAsset`. */
+  asset?: MeshletAsset;
+  /** World-space instances sharing the attached meshlet asset(s). */
+  instances?: readonly MeshletInstanceDesc[];
+  /** Optional dedicated PBR material descriptors indexed by `instance.materialId`. */
+  materials?: readonly PbrMaterialDesc[];
+  /** Pass ID prefix (default `'meshlet'`). */
+  id?: string;
+  /** Visualization mode: `'beauty'` (`0`), `'clusters'` (`1`), or `'lod'` (`2`). */
+  vizMode?: MeshletVizMode;
+  /** Screen-space pixel error threshold driving automatic Cluster-LOD cuts (default `1.5`). */
+  errorThresholdPx?: number;
+  enableConeCull?: boolean;
+  enableFrustumCull?: boolean;
+  enableLodCut?: boolean;
+  forcedLod?: number;
+  maxDrawDist?: number;
+}
+
+export interface MeshletRuntimeState {
+  vizMode: 0 | 1 | 2;
+  errorThresholdPx: number;
+  enableConeCull: boolean;
+  enableFrustumCull: boolean;
+  enableLodCut: boolean;
+  forcedLod: number;
+  maxDrawDist: number;
+  attached: boolean;
+  instanceCount: number;
+  totalClusters: number;
+}
+
+/** Live GPU runtime controller managing compute Cluster-LOD culling and single-indirect-draw meshlet rendering. */
+export interface MeshletRuntimeController {
+  readonly attached: boolean;
+  readonly totalClusters: number;
+  setVizMode(mode: MeshletVizMode): number;
+  setErrorThreshold(px: number): number;
+  setConeCull(enabled: boolean): boolean;
+  setFrustumCull(enabled: boolean): boolean;
+  setLodCut(enabled: boolean): boolean;
+  setForcedLod(lod: number | null): number;
+  updateInstances(nextInstances: readonly MeshletInstanceDesc[]): void;
+  updateMaterial(index: number, desc: Partial<PbrMaterialDesc>): boolean;
+  getState(): MeshletRuntimeState;
+  /** Read back live GPU culling & cluster-LOD counters asynchronously via mapped staging buffer. */
+  readStats(): Promise<MeshletStats>;
+  dispose(): void;
+}
+
+export interface HighPolyMeshletDemoOptions {
+  preset?: 'sculpture' | 'canyon';
+  /** Target triangle count (`512..1_000_000`, default `120_000`). */
+  targetTriangles?: number;
+  /** Canyon width/depth in metres (default `24`). */
+  size?: number;
+  /** Surface relief amplitude. */
+  detailAmp?: number;
+  /** Torus sculpture major radius (default `2.4`). */
+  radius?: number;
+  /** Torus sculpture tube radius (default `0.85`). */
+  tube?: number;
+  segmentsU?: number;
+  segmentsV?: number;
+}
+
+/** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG from any `MeshData`. */
+export declare function buildMeshletHierarchy(mesh: MeshData, opts?: MeshletBuildOptions): MeshletAsset;
+
+/** Deterministically evaluate the exact Cluster-LOD DAG cut on CPU (1:1 mirror of `MESHLET_CULL_WGSL`). */
+export declare function evaluateMeshletCutCPU(
+  assetOrAssets: MeshletAsset | readonly MeshletAsset[],
+  instances?: readonly MeshletInstanceDesc[],
+  camera?: RenderCameraInput & { width?: number; height?: number },
+  opts?: MeshletCutOptions,
+): MeshletCutResult;
+
+/** Attach one or more `MeshletAsset` hierarchies to a Gelatin 4 viewer or WebGPU renderer via compute culling + `drawIndirect`. */
+export declare function attachMeshletRuntime(
+  renderer: ViewerHandle | WebGpuCinemaRenderer,
+  opts: MeshletAttachOptions,
+): MeshletRuntimeController;
+
+/** Generate a zero-asset 100K–500K+ triangle procedural sculpture or canyon mesh for meshlet benchmarking. */
+export declare function createHighPolyMeshletDemoMesh(opts?: HighPolyMeshletDemoOptions): MeshData;

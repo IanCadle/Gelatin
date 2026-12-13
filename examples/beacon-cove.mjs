@@ -1096,27 +1096,27 @@ function buildEnvironmentForTime(timeOfDay, tideLevel) {
       vignette: 0.18,
     };
   }
-  // Default hero look: 'golden-hour' (warm low raking sun, rich twilight zenith, soft sunset horizon haze)
+  // Default hero look: 'golden-hour' (luminous coastal golden sun, clear cobalt zenith, sunlit peach-gold horizon)
   return {
     ...ENVIRONMENT_PRESETS.coastal,
     preset: 'coastal',
-    sunElevation: 10.5,
-    sunAzimuth: 244,
-    sunColor: [1.0, 0.58, 0.24],
-    sunIntensity: 3.65,
-    ambientIntensity: 0.56,
-    skyZenith: [0.028, 0.078, 0.27],
-    skyHorizon: [0.68, 0.37, 0.20],
-    groundColor: [0.045, 0.075, 0.12],
-    cloudCoverage: 0.44,
-    fogDensity: 0.0052,
-    fogHeightFalloff: 0.055,
+    sunElevation: 17.5,
+    sunAzimuth: 238,
+    sunColor: [1.0, 0.78, 0.48],
+    sunIntensity: 4.35,
+    ambientIntensity: 0.74,
+    skyZenith: [0.065, 0.21, 0.50],
+    skyHorizon: [0.88, 0.66, 0.46],
+    groundColor: [0.07, 0.13, 0.20],
+    cloudCoverage: 0.38,
+    fogDensity: 0.0036,
+    fogHeightFalloff: 0.058,
     waterLevel: tideLevel,
-    windSpeed: 8.8,
-    exposure: 0.97,
+    windSpeed: 8.6,
+    exposure: 1.08,
     bloomStrength: 0.22,
-    bloomThreshold: 1.32,
-    vignette: 0.14,
+    bloomThreshold: 1.38,
+    vignette: 0.10,
   };
 }
 

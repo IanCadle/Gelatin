@@ -11,31 +11,90 @@
     "gelatin": "./gelatin.mjs"
   },
   "exports": {
-    ".": "./src/index.mjs",
-    "./core": "./src/core/index.mjs",
-    "./field": "./src/field/index.mjs",
-    "./geom": "./src/geom/index.mjs",
-    "./constraints": "./src/constraints/index.mjs",
-    "./ir": "./src/ir/index.mjs",
-    "./gpu": "./src/gpu/index.mjs",
-    "./viewer": "./src/viewer/index.mjs",
-    "./wasm": "./src/wasm/index.mjs",
-    "./gltf": "./src/gltf/index.mjs",
-    "./anim": "./src/anim/index.mjs",
-    "./fx": "./src/fx/index.mjs",
-    "./agent": "./src/agent/index.mjs"
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./core": {
+      "types": "./types/core.d.ts",
+      "import": "./src/core/index.mjs"
+    },
+    "./field": {
+      "types": "./types/field.d.ts",
+      "import": "./src/field/index.mjs"
+    },
+    "./geom": {
+      "types": "./types/geom.d.ts",
+      "import": "./src/geom/index.mjs"
+    },
+    "./constraints": {
+      "types": "./types/constraints.d.ts",
+      "import": "./src/constraints/index.mjs"
+    },
+    "./ir": {
+      "types": "./types/ir.d.ts",
+      "import": "./src/ir/index.mjs"
+    },
+    "./gpu": {
+      "types": "./types/gpu.d.ts",
+      "import": "./src/gpu/index.mjs"
+    },
+    "./viewer": {
+      "types": "./types/viewer.d.ts",
+      "import": "./src/viewer/index.mjs"
+    },
+    "./wasm": {
+      "types": "./types/wasm.d.ts",
+      "import": "./src/wasm/index.mjs"
+    },
+    "./gltf": {
+      "types": "./types/gltf.d.ts",
+      "import": "./src/gltf/index.mjs"
+    },
+    "./anim": {
+      "types": "./types/anim.d.ts",
+      "import": "./src/anim/index.mjs"
+    },
+    "./fx": {
+      "types": "./types/fx.d.ts",
+      "import": "./src/fx/index.mjs"
+    },
+    "./meshlet": {
+      "types": "./types/meshlet.d.ts",
+      "import": "./src/meshlet/index.mjs"
+    },
+    "./sim": {
+      "types": "./types/sim.d.ts",
+      "import": "./src/sim/index.mjs"
+    },
+    "./agent": {
+      "types": "./types/agent.d.ts",
+      "import": "./src/agent/index.mjs"
+    }
   },
+  "types": "./types/index.d.ts",
+  "files": [
+    "src/",
+    "types/",
+    "dist/kernels/*.wasm",
+    "gelatin.mjs",
+    "llms.txt",
+    "llms-cookbook.txt",
+    "AGENTS.md",
+    "README.md"
+  ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\"",
     "bench": "node bench/vs-three.mjs",
+    "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
     "check": "npm run build:wasm && npm test && npm run build"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",
-    "three": "^0.180.0"
+    "three": "^0.187.0"
   }
 }

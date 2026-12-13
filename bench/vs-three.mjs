@@ -28,6 +28,7 @@ import {
   buildInvoluteGearWasm,
   packSceneV2,
   packCompactScatter,
+  packCompactScatterFlat,
   createPRNG,
   eulerToQuat,
   isWasmLoaded,
@@ -67,14 +68,14 @@ async function benchWireSize() {
     { key: 'gelatin4_full',   label: 'Gelatin 4 Full Runtime (src/index)', entry: 'src/index.mjs' },
     {
       key: 'three_treeshaken',
-      label: 'Three.js r180 (tree-shaken PBR scene)',
+      label: `Three.js r${THREE.REVISION} (tree-shaken PBR scene)`,
       stdin: `export {
         Scene, PerspectiveCamera, WebGLRenderer, PlaneGeometry, ExtrudeGeometry, Shape,
         InstancedMesh, Mesh, MeshPhysicalMaterial, DirectionalLight, PointLight,
         Color, Matrix4, Quaternion, Vector3, Euler
       } from 'three';`,
     },
-    { key: 'three_full', label: 'Three.js r180 (full library)', stdin: `export * from 'three';` },
+    { key: 'three_full', label: `Three.js r${THREE.REVISION} (full library)`, stdin: `export * from 'three';` },
   ];
 
   const results = {};
@@ -255,7 +256,10 @@ async function benchSceneConstruction() {
   // Pre-generate deterministic 25,000 grass transform inputs shared identically between both engines!
   const rng = createPRNG(2026);
   const scatterInputs = new Array(GRASS_COUNT);
-  const gelatinRecords = new Array(GRASS_COUNT);
+  const gPos = new Float32Array(GRASS_COUNT * 3);
+  const gScale = new Float32Array(GRASS_COUNT);
+  const gYaw = new Float32Array(GRASS_COUNT);
+  const gSeed = new Uint16Array(GRASS_COUNT);
   for (let i = 0; i < GRASS_COUNT; i++) {
     const x = rng.range(-48, 48);
     const y = rng.range(0.5, 8.5);
@@ -264,15 +268,12 @@ async function benchSceneConstruction() {
     const scale = rng.range(0.7, 1.35);
     const seed = i & 0xffff;
     scatterInputs[i] = { x, y, z, yaw, scale, seed };
-    gelatinRecords[i] = {
-      pos: [x, y, z],
-      scale,
-      rot: [0, yaw, 0],
-      archetypeId: 0,
-      materialId: 0,
-      bend: 0.8,
-      seed,
-    };
+    gPos[i * 3] = x;
+    gPos[i * 3 + 1] = y;
+    gPos[i * 3 + 2] = z;
+    gScale[i] = scale;
+    gYaw[i] = yaw;
+    gSeed[i] = seed;
   }
 
   function runGelatinOnce() {
@@ -314,7 +315,14 @@ async function benchSceneConstruction() {
 
     // C. 25,000 grass instances packed to 32 B CompactScatterRecord + packSceneV2 mega-buffer
     const grassGeo = geom.grassClump({ seed: 7, blades: 5, height: 0.5, spread: 0.24, bend: 0.4, segments: 3 });
-    const compactBuf = packCompactScatter(gelatinRecords);
+    const compactBuf = packCompactScatterFlat({
+      count: GRASS_COUNT,
+      positions: gPos,
+      scales: gScale,
+      rotY: gYaw,
+      seeds: gSeed,
+      bends: 0.8,
+    });
 
     const scene = createScene({});
     scene.add('terrain', terrainGeo, { id: 'basalt', texture: 'basalt' });
@@ -491,8 +499,7 @@ function benchMaterialHotUpdate() {
     threeMat.color.setRGB(0.85, 0.72, 0.45);
   }
 
-  // Measure Gelatin 4 zero-alloc 160 B packMaterialGpu (per-iter microsecond resolution)
-  const gTimesUs = new Array(ITERS);
+  // Measure Gelatin 4 zero-alloc 160 B packMaterialGpu (tight batch without timer overhead, plus per-op percentiles)
   const gBatchStart = performance.now();
   for (let i = 0; i < ITERS; i++) {
     const u = (i % 100) * 0.008;
@@ -502,15 +509,34 @@ function benchMaterialHotUpdate() {
     gDesc.metallic = 0.5 + u * 0.5;
     gDesc.clearcoat = u;
     gDesc.emissiveIntensity = u * 4.0;
+    packMaterialGpu(gDesc, stageF32, 0);
+  }
+  const gBatchMs = performance.now() - gBatchStart;
+
+  const gTimesUs = new Array(ITERS);
+  for (let i = 0; i < ITERS; i++) {
+    const u = (i % 100) * 0.008;
+    gDesc.roughness = 0.12 + u;
     const t0 = performance.now();
     packMaterialGpu(gDesc, stageF32, 0);
     gTimesUs[i] = (performance.now() - t0) * 1000;
   }
-  const gBatchMs = performance.now() - gBatchStart;
 
-  // Measure Three.js r180 MeshPhysicalMaterial hot update (properties + uniform color/emissive sync)
-  const tTimesUs = new Array(ITERS);
+  // Measure Three.js MeshPhysicalMaterial hot update (tight batch without timer overhead, plus per-op percentiles)
   const tBatchStart = performance.now();
+  for (let i = 0; i < ITERS; i++) {
+    const u = (i % 100) * 0.008;
+    threeMat.color.setRGB(0.2 + u, 0.8 - u * 0.5, 0.45);
+    threeMat.emissive.setRGB(u * 0.5, u * 0.3, 0.1);
+    threeMat.roughness = 0.12 + u;
+    threeMat.metalness = 0.5 + u * 0.5;
+    threeMat.clearcoat = u;
+    threeMat.emissiveIntensity = u * 4.0;
+    threeMat.needsUpdate = true;
+  }
+  const tBatchMs = performance.now() - tBatchStart;
+
+  const tTimesUs = new Array(ITERS);
   for (let i = 0; i < ITERS; i++) {
     const u = (i % 100) * 0.008;
     const t0 = performance.now();
@@ -523,7 +549,6 @@ function benchMaterialHotUpdate() {
     threeMat.needsUpdate = true;
     tTimesUs[i] = (performance.now() - t0) * 1000;
   }
-  const tBatchMs = performance.now() - tBatchStart;
   threeMat.dispose();
 
   // Also measure cold creation of 1,000 physical materials (zero-alloc GPU table vs 1,000 JS material objects!)

@@ -18,6 +18,12 @@ import {
   solveTwoBoneIK, skinMeshCPU, createArticulatedRigFixture,
 } from '../src/anim/index.mjs';
 import { createParticleSystem, createWebXRBridge, createSpatialAudio } from '../src/fx/index.mjs';
+import {
+  buildMeshletHierarchy, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh,
+} from '../src/meshlet/index.mjs';
+import {
+  createPhysicsWorld, createCharacterController, createRapierAdapter,
+} from '../src/sim/index.mjs';
 import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
@@ -258,4 +264,181 @@ test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, W
   const fx = createParticleSystem(null, { preset: 'sparks', count: 512 });
   fx.burst(1.0);
   fx.dispose();
+});
+
+test('meshlet: 4-LOD cluster hierarchy, strictly monotonic errors, valid bounds & CPU cut parity', () => {
+  const mesh = createHighPolyMeshletDemoMesh({ preset: 'sculpture', targetTriangles: 20000 });
+  const asset = buildMeshletHierarchy(mesh, { maxTrisPerMeshlet: 64, maxLodLevels: 4 });
+
+  assert.equal(asset.stats.lodLevels, 4);
+  assert.equal(asset.stats.perLodMeshlets.length, 4);
+  assert.ok(asset.stats.lod0Triangles >= 15000 && asset.stats.lod0Triangles <= 26000);
+  for (let l = 1; l < asset.stats.lodLevels; l++) {
+    assert.ok(
+      asset.stats.perLodTriangles[l] < asset.stats.perLodTriangles[l - 1],
+      `Expected LOD ${l} tris < LOD ${l - 1} tris`,
+    );
+  }
+
+  let invalidBounds = 0;
+  const f32 = asset.meshletDescriptors;
+  const u32 = asset.meshletDescriptorsU32;
+  for (let m = 0; m < asset.stats.totalMeshlets; m++) {
+    const o = m * 20;
+    const lodErr = f32[o + 12];
+    const parentErr = f32[o + 13];
+    assert.ok(Number.isFinite(lodErr) && Number.isFinite(parentErr), `Meshlet ${m} error must be finite`);
+    assert.ok(lodErr >= 0 && lodErr < parentErr, `Expected strictly monotonic lodError (${lodErr}) < parentError (${parentErr})`);
+
+    const rad = f32[o + 3];
+    const pRad = f32[o + 7];
+    const idxOff = u32[o + 16];
+    const triCount = u32[o + 17];
+    const finiteCoords =
+      Number.isFinite(f32[o]) && Number.isFinite(f32[o + 1]) && Number.isFinite(f32[o + 2]) &&
+      Number.isFinite(f32[o + 4]) && Number.isFinite(f32[o + 5]) && Number.isFinite(f32[o + 6]) &&
+      Number.isFinite(f32[o + 8]) && Number.isFinite(f32[o + 9]) && Number.isFinite(f32[o + 10]) && Number.isFinite(f32[o + 11]);
+    if (!finiteCoords || !(rad > 0) || !(pRad > 0) || triCount < 1 || triCount > 64 || idxOff + triCount * 3 > asset.triangleIndices.length) {
+      invalidBounds++;
+    }
+  }
+  assert.equal(invalidBounds, 0);
+
+  const instances = [{ pos: [0, 0, 0] }];
+  const cutClose = evaluateMeshletCutCPU(
+    asset,
+    instances,
+    { eye: [0, 0, 5.2], target: [0, 0, 0], fovY: 48, width: 1280, height: 720 },
+    { errorThresholdPx: 1.5 },
+  );
+  assert.ok(cutClose.visibleClusters > 0 && cutClose.perLodVisible[0] > 0, 'Expected LOD 0 clusters selected close up');
+  assert.ok(cutClose.perLodVisible[0] > cutClose.perLodVisible[3], 'Expected fine LOD 0 to dominate close up');
+
+  const cutFar = evaluateMeshletCutCPU(
+    asset,
+    instances,
+    { eye: [0, 0, 280], target: [0, 0, 0], fovY: 48, width: 1280, height: 720 },
+    { errorThresholdPx: 1.5 },
+  );
+  assert.ok(cutFar.visibleClusters > 0, 'Expected coarse clusters visible at distance');
+  assert.equal(cutFar.perLodVisible[0], 0, 'Expected 0 LOD 0 clusters at far distance');
+  assert.ok(cutFar.perLodVisible[2] + cutFar.perLodVisible[3] > 0, 'Expected coarse LOD 2/3 clusters selected far away');
+  assert.ok(cutFar.visibleTriangles < cutClose.visibleTriangles, 'Expected fewer triangles rendered far away');
+
+  const cutAway = evaluateMeshletCutCPU(
+    asset,
+    instances,
+    { eye: [0, 0, 14], target: [0, 0, 30], fovY: 48, width: 1280, height: 720 },
+    { errorThresholdPx: 1.5 },
+  );
+  assert.equal(cutAway.visibleClusters, 0);
+  assert.equal(cutAway.cullPercent, 100);
+  assert.equal(cutAway.culledFrustum, cutAway.totalClusters);
+});
+
+test('sim: heightfield settling, BVH trimesh raycast, capsule stair/wall, triggers & bit-exact snapshot replay', () => {
+  assert.equal(typeof createRapierAdapter, 'function');
+  assert.throws(() => createRapierAdapter(null));
+
+  // 1. Dynamic sphere falling & settling on heightfield + 2. BVH trimesh raycast
+  const world = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  const side = 17;
+  const heights = new Float32Array(side * side);
+  for (let z = 0; z < side; z++) {
+    for (let x = 0; x < side; x++) {
+      const wx = (x / (side - 1) - 0.5) * 20;
+      const wz = (z / (side - 1) - 0.5) * 20;
+      heights[z * side + x] = 0.015 * (wx * wx + wz * wz);
+    }
+  }
+  world.addBody({ id: 'terrain', type: 'static', shape: 'heightfield', heights, cols: side, rows: side, sizeX: 20, sizeZ: 20 });
+  world.addBody({ id: 'ball', type: 'dynamic', shape: 'sphere', radius: 0.5, pos: [0, 3.0, 0], mass: 1.0, restitution: 0.15, friction: 0.6 });
+
+  const blockMesh = geom.bevelBox(2, 2, 2, 0.04);
+  world.addBody({ id: 'tri_block', type: 'static', shape: 'trimesh', mesh: blockMesh, pos: [8, 1, 0] });
+
+  for (let i = 0; i < 240; i++) world.step(1 / 60);
+  const ballState = world.getBodyState('ball');
+  assert.ok(Math.abs(ballState.pos[1] - 0.5) < 0.06, `Expected ball settled at y≈0.5, got ${ballState.pos[1]}`);
+  assert.ok(Math.hypot(...ballState.linVel) < 0.1, `Expected ball settled, speed=${Math.hypot(...ballState.linVel)}`);
+  assert.equal(world.isSleeping('ball'), true);
+
+  const hit = world.raycast([8, 6, 0], [0, -1, 0], 20);
+  assert.equal(hit.hit, true);
+  assert.equal(hit.bodyId, 'tri_block');
+  assert.ok(Math.abs(hit.distance - 4.0) < 0.05, `Expected trimesh ray hit distance≈4.0, got ${hit.distance}`);
+  assert.ok(hit.normal[1] > 0.95);
+  assert.equal(world.raycast([8, 6, 0], [0, 1, 0], 20).hit, false);
+  world.dispose();
+
+  // 3. Swept capsule stair step-up & wall slide
+  const navWorld = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  navWorld.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [12, 0.5, 12], pos: [0, -0.5, 0] });
+  navWorld.addBody({ id: 'stair', type: 'static', shape: 'box', halfExtents: [2, 0.13, 2], pos: [0, 0.13, -3.0] });
+  navWorld.addBody({ id: 'wall', type: 'static', shape: 'box', halfExtents: [0.25, 2.0, 6.0], pos: [1.2, 2.0, -3.0] });
+
+  const player = createCharacterController(navWorld, {
+    id: 'hero', pos: [0, 0.01, 0], radius: 0.35, height: 1.8, stepHeight: 0.42, maxSlopeDeg: 46,
+  });
+  for (let i = 0; i < 4; i++) player.move([0, 0, 0], 1 / 60);
+  let didStepUp = false;
+  for (let i = 0; i < 45; i++) {
+    const res = player.move([0, 0, -4.0], 1 / 60);
+    if (res.steppedUp) didStepUp = true;
+  }
+  assert.equal(didStepUp, true, 'Expected capsule controller to step up onto stair');
+  assert.equal(player.grounded, true);
+  assert.ok(player.position[1] >= 0.22, `Expected capsule elevated onto stair (>=0.22), got ${player.position[1]}`);
+
+  const slideStartZ = player.position[2];
+  for (let i = 0; i < 40; i++) player.move([4.0, 0, -3.0], 1 / 60);
+  assert.ok(player.position[0] <= 0.95 - 0.35 + 0.05, `Expected capsule blocked by wall x<=0.65, got ${player.position[0]}`);
+  assert.ok(player.position[2] < slideStartZ - 1.0, 'Expected smooth wall slide along -Z');
+  navWorld.dispose();
+
+  // 4. Trigger enter / stay / exit
+  const trigWorld = createPhysicsWorld({ gravity: [0, 0, 0], fixedDt: 1 / 60 });
+  trigWorld.addTrigger({ id: 'zone', shape: 'sphere', pos: [0, 0, 0], radius: 1.0 });
+  trigWorld.addBody({ id: 'probe', type: 'kinematic', shape: 'sphere', radius: 0.3, pos: [-2.0, 0, 0], linVel: [6.0, 0, 0] });
+  const events = [];
+  trigWorld.onTrigger((ev) => events.push(ev.type));
+  for (let i = 0; i < 50; i++) trigWorld.step(1 / 60);
+  assert.equal(events[0], 'enter');
+  assert.ok(events.includes('stay'), 'Expected trigger stay events');
+  assert.equal(events[events.length - 1], 'exit');
+  trigWorld.dispose();
+
+  // 5. Bit-identical snapshot() / restore() replay
+  const repWorld = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+  repWorld.addBody({ id: 'ground', type: 'static', shape: 'box', halfExtents: [15, 0.5, 15], pos: [0, -0.5, 0] });
+  repWorld.addBody({ id: 'box', type: 'dynamic', shape: 'box', halfExtents: [0.4, 0.4, 0.4], pos: [0, 2.5, 0], rot: [0.3, 0.5, 0.2], mass: 2.0 });
+  repWorld.addBody({ id: 'sph', type: 'dynamic', shape: 'sphere', radius: 0.35, pos: [0.2, 4.0, -0.1], linVel: [0.8, 0, -0.4], mass: 1.0 });
+  repWorld.addTrigger({ id: 'goal', shape: 'box', pos: [0, 0.5, 0], halfExtents: [2, 1, 2] });
+  const repCtrl = createCharacterController(repWorld, { id: 'runner', pos: [-2, 0.05, 0], radius: 0.35, height: 1.8 });
+
+  for (let i = 0; i < 15; i++) {
+    repCtrl.move([1.2, 0, -0.8], 1 / 60);
+    repWorld.step(1 / 60);
+  }
+  const snap = repWorld.snapshot();
+  const runSegment = () => {
+    const trEv = [];
+    for (let i = 0; i < 45; i++) {
+      repCtrl.move([1.5, 0, -1.0], 1 / 60, { jump: i === 5 });
+      const res = repWorld.step(1 / 60);
+      for (const e of res.events) trEv.push(`${e.tick}:${e.type}:${e.bodyId}`);
+    }
+    return {
+      tick: repWorld.tick,
+      box: repWorld.getBodyState('box'),
+      sph: repWorld.getBodyState('sph'),
+      ctrl: { pos: repCtrl.position, vel: repCtrl.velocity, grounded: repCtrl.grounded },
+      trEv,
+    };
+  };
+  const run1 = runSegment();
+  repWorld.restore(snap);
+  const run2 = runSegment();
+  assert.deepEqual(run2, run1);
+  repWorld.dispose();
 });

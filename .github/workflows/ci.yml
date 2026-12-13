@@ -1,0 +1,69 @@
+name: Gelatin 4 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: gelatin4-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh-clone-js:
+    name: Fresh-Clone JS (${{ matrix.os }}, Node 22)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dev dependencies (npm ci)
+        run: npm ci
+
+      - name: Run full test suite (pure JS / without Rust)
+        run: npm test
+
+      - name: Build bundles & enforce Brotli size gates
+        run: npm run build
+
+  rust-wasm-full:
+    name: Rust WASM + Full Check + TypeScript (${{ matrix.os }}, Node 22)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable + wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install dev dependencies (npm ci)
+        run: npm ci
+
+      - name: Build WASM SIMD128 kernels, run tests, and enforce Brotli size gates
+        run: npm run check
+
+      - name: Validate TypeScript .d.ts declarations (strict tsc --noEmit)
+        run: npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json

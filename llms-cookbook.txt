@@ -1,0 +1,329 @@
+# Gelatin 4 (@gelatin/engine) — LLM Mastery Cookbook (26 Verified Recipes)
+
+ESM, right-handed Y-up metres, CCW outward winding, zero external assets.
+- `fbm`, `ridged`, `noise`/`noise3D`, `voronoi` return `[0, 1]`.
+- `defineMaterial()` compiles 1 graph to live WebGPU WGSL + WebGL 2 GLSL 300 es + CPU JS; `height` generates micro-bump normals.
+- Dielectric linear luminance in `[0.03, 0.90]`. Glass needs `layer: 'glass'`, `depthWrite: false`, physical `ior` (`1.33`–`1.77`).
+
+## Part 1 — Custom Procedural Materials (`import { defineMaterial } from '@gelatin/engine/field'`)
+
+### 1. Weathered Granite / Cliff Rock
+```js
+const granite = defineMaterial(({ pos, curvature, cavity, fbm, ridged, mix, smoothstep, color }) => {
+  const m = fbm(pos.mul(0.85), 4), c = ridged(pos.mul(2.4), 4), g = fbm(pos.mul(18), 3);
+  const base = mix(color('#3d3a36'), color('#7d776e'), smoothstep(0.22, 0.82, m.mul(0.6).add(c.mul(0.4))));
+  return {
+    color: mix(base, color('#b4ada2'), curvature.mul(0.55).add(g.mul(0.12))).mul(cavity.mul(0.45).add(0.55)),
+    roughness: m.mul(0.18).add(0.70).sub(curvature.mul(0.14)).clamp(0.45, 0.96),
+    metallic: 0.0, height: c.mul(0.55).add(m.mul(0.3)).add(g.mul(0.15)),
+  };
+}, { id: 'weathered_granite' });
+```
+
+### 2. Striated Tree Bark
+```js
+const bark = defineMaterial(({ pos, cavity, curvature, fbm, ridged, vec3, float, mix, smoothstep, color }) => {
+  const w = fbm(pos.mul(vec3(1.5, 0.4, 1.5)), 3).sub(0.5).mul(0.35);
+  const p = pos.mul(vec3(6.5, 1.25, 6.5)).add(vec3(w, 0, w)), pl = ridged(p, 4), f = smoothstep(0.22, 0.68, pl);
+  return {
+    color: mix(color('#261912'), color('#5b3c28'), f).mix(color('#7b583e'), curvature.mul(0.35)).mul(cavity.mul(0.55).add(0.45)),
+    roughness: float(0.92).sub(f.mul(0.14)), metallic: 0.0, height: pl.mul(0.8).add(fbm(p.mul(3), 2).mul(0.2)),
+  };
+}, { id: 'striated_bark' });
+```
+
+### 3. Oxidized Rust & Peeling Paint
+```js
+const rustPaint = defineMaterial(({ pos, curvature, cavity, fbm, mix, smoothstep, color }) => {
+  const w = fbm(pos.mul(4.2), 4), rn = fbm(pos.mul(14), 3);
+  const chip = smoothstep(0.46, 0.56, curvature.mul(0.65).add(w.mul(0.55)).sub(cavity.mul(0.18)));
+  return {
+    color: mix(mix(color('#2c5d72'), color('#3b7388'), w.mul(0.4)), mix(color('#4e2211'), color('#8d3f19'), rn), chip).mul(cavity.mul(0.35).add(0.65)),
+    roughness: mix(0.34, rn.mul(0.16).add(0.78), chip), metallic: mix(0.08, 0.02, chip), height: chip.neg().mul(0.28).add(rn.mul(chip).mul(0.18)),
+  };
+}, { id: 'oxidized_rust_paint' });
+```
+
+### 4. Slope-Driven Mossy Stone
+```js
+const mossyStone = defineMaterial(({ pos, normal, cavity, curvature, fbm, mix, smoothstep, color }) => {
+  const n = fbm(pos.mul(3), 4), mc = fbm(pos.mul(16), 3);
+  const moss = smoothstep(0.48, 0.78, normal.y.mul(0.72).add(n.mul(0.45)).sub(curvature.mul(0.25)));
+  return {
+    color: mix(mix(color('#4f4c48'), color('#7b766f'), n).mul(cavity.mul(0.4).add(0.6)), mix(color('#253e1a'), color('#486c29'), mc), moss),
+    roughness: mix(0.72, 0.88, moss), metallic: 0.0, height: mix(n.mul(0.6), mc.mul(0.85).add(0.15), moss),
+  };
+}, { id: 'mossy_stone' });
+```
+
+### 5. Brushed Titanium / Sunburst Metal
+```js
+const brushedTitanium = {
+  ...defineMaterial(({ pos, uv, curvature, fbm, vec3, mix, color }) => {
+    const b = fbm(vec3(uv.x.mul(140), uv.y.mul(8), pos.y.mul(4)), 3);
+    return { color: mix(color('#aeb4bc'), color('#d6dce3'), b.mul(0.65).add(curvature.mul(0.25))), roughness: b.mul(0.1).add(0.18), metallic: 0.98, height: b.mul(0.12) };
+  }, { id: 'brushed_titanium' }),
+  anisotropy: 0.82, anisoMode: 'radial', // 'radial' | 'sunburst' | 'lathe'
+};
+```
+
+### 6. Patinated Verdigris Copper
+```js
+const verdigrisCopper = defineMaterial(({ pos, curvature, cavity, fbm, mix, smoothstep, color }) => {
+  const n = fbm(pos.mul(5.5), 4), pat = smoothstep(0.38, 0.72, cavity.neg().add(1).mul(0.65).add(n.mul(0.55)).sub(curvature.mul(0.5)));
+  return {
+    color: mix(mix(color('#a45a36'), color('#d5885b'), curvature.mul(0.5).add(0.25)), mix(color('#3d7f6d'), color('#67a690'), n), pat),
+    roughness: mix(0.24, 0.8, pat), metallic: mix(0.95, 0.05, pat), height: pat.mul(0.22).add(n.mul(0.12)),
+  };
+}, { id: 'verdigris_copper' });
+```
+
+### 7. Clearcoat Metallic Car Paint
+```js
+const carPaint = {
+  ...defineMaterial(({ pos, curvature, voronoi, noise3D, mix, smoothstep, color }) => {
+    const flk = smoothstep(0.68, 0.96, noise3D(pos.mul(180))), d = voronoi(pos.mul(90));
+    const coat = mix(color('#7c1118'), color('#c7202b'), curvature.mul(0.45).add(flk.mul(0.35)));
+    return { color: coat.add(color('#ff6858').mul(flk.mul(0.14))), roughness: mix(0.24, 0.14, flk.mul(0.6).add(d.mul(0.2))), metallic: 0.86, clearcoat: 1.0 };
+  }, { id: 'car_paint' }),
+  clearcoatRoughness: 0.04,
+};
+```
+
+### 8. Glowing Magma / Cracked Lava (`time`-Animated)
+```js
+const magma = defineMaterial(({ pos, time, ridged, fbm, mix, smoothstep, sin, color }) => {
+  const cr = ridged(pos.mul(2.2).add([0, time.mul(0.18), time.mul(0.12)]), 4);
+  const pulse = sin(time.mul(2.4).add(fbm(pos.mul(1.5), 2).mul(6.28))).mul(0.25).add(0.85), vein = smoothstep(0.64, 0.88, cr);
+  return {
+    color: mix(color('#1f1c1c'), color('#362c29'), cr), roughness: mix(0.84, 0.25, vein), metallic: 0.0,
+    emissive: mix(color('#ff2a00'), color('#ffd24a'), smoothstep(0.76, 0.95, cr)).mul(vein).mul(pulse).mul(4.5), height: cr.neg().mul(0.35),
+  };
+}, { id: 'glowing_magma' });
+```
+
+## Part 2 — Procedural Geometry & Architecture (`@gelatin/engine`)
+
+### 9. Eroded Island Terrain & Synchronized Ocean
+```js
+import { createScene, geom, erodeHeightfieldWasm, sampleOceanHeight } from '@gelatin/engine';
+const s = 129, sz = 120, raw = new Float32Array(s * s);
+for (let z = 0; z < s; z++) for (let x = 0; x < s; x++) {
+  const nx = (x / (s - 1)) * 2 - 1, nz = (z / (s - 1)) * 2 - 1;
+  raw[z * s + x] = Math.max(-4, (1 - Math.hypot(nx, nz) * 1.15) * 18 + Math.sin(nx * 5) * Math.cos(nz * 4) * 3.2);
+}
+const er = erodeHeightfieldWasm(raw, s, { cellSize: sz / (s - 1), steps: 32, rain: 0.08, talus: 0.85, worldSize: sz });
+const scene = createScene({ preset: 'coastal', waterLevel: 0, windSpeed: 8.5 });
+scene.add('island', geom.terrainMesh(er.height, er.moisture, er.curvature, { size: sz, waterLevel: 0, uvTile: 16 }), { id: 'cliff', texture: 'basalt', shorelineWetness: 0.85, moss: 0.55, triplanar: true });
+scene.add('ocean', geom.plane(320, 320, 96, 96), { id: 'water', kind: 'water', layer: 'water' });
+const buoyY = sampleOceanHeight(24, -18, 1.5, 8.5, 0); // 1:1 GPU Gerstner wave height
+```
+
+### 10. Watertight Smooth-Blended SDF Prop
+```js
+import { compileSdfCpu, geom } from '@gelatin/engine';
+const sdf = compileSdfCpu(({ pos, sdfSphere, sdfBox, sdfCylinder, smoothUnion, smoothSubtract }) =>
+  smoothSubtract(smoothUnion(sdfSphere(pos, 0.52), sdfBox(pos.sub([0, -0.35, 0]), [0.42, 0.18, 0.42]), 0.14), sdfCylinder(pos, 0.24, 0.75), 0.06)
+);
+const vessel = geom.sdfMesh(sdf.eval, { bounds: [-0.7, -0.7, -0.7, 0.7, 0.7, 0.7], resolution: 36 });
+```
+
+### 11. Precision Meshed Gearbox
+```js
+import { createScene, geom, constrain, solveConstraints } from '@gelatin/engine';
+const gA = geom.involuteGear({ teeth: 24, module: 0.008, thickness: 0.024, spokes: 5, boreRadius: 0.02 });
+const gB = geom.involuteGear({ teeth: 12, module: 0.008, thickness: 0.024, boreRadius: 0.014 });
+const { resolvedNodes: r } = solveConstraints(
+  [{ id: 'plate', size: [0.5, 0.02, 0.4] }, { id: 'a', mesh: gA, rot: [0, 0.35, 0] }, { id: 'b', mesh: gB }],
+  [constrain.ground('plate'), constrain.on('a', 'plate', { uv: [0.4, 0.5] }), constrain.tangent('b', 'a', { theta: 0 }), constrain.gearRatio('b', 'a')]
+);
+const scene = createScene({ preset: 'studio' });
+scene.add('a', gA, { id: 'brass', texture: 'brass', metallic: 0.96, roughness: 0.22 }, { matrix: r.a.matrix });
+scene.add('b', gB, { id: 'steel', texture: 'titanium', metallic: 0.98, roughness: 0.18 }, { matrix: r.b.matrix });
+```
+
+### 12. Sculpted 3D Tree & 25K GPU-Culled Grass
+```js
+import { createScene, createPRNG, geom, packCompactScatterFlat } from '@gelatin/engine';
+const scene = createScene({ preset: 'coastal' });
+const { trunkMesh, canopyMesh } = geom.tree3D({ seed: 11, height: 7.2, spread: 3.1, style: 'coastal_pine', windLean: [0.25, 0.1] });
+scene.add('trunk', trunkMesh, { id: 'bark', texture: 'bark', roughness: 0.88 });
+scene.add('canopy', canopyMesh, { id: 'leaves', texture: 'foliage', doubleSided: true, wind: 0.65, sss: 0.45 });
+const n = 25000, rng = createPRNG(99), pos = new Float32Array(n * 3), sc = new Float32Array(n), ry = new Float32Array(n);
+for (let i = 0; i < n; i++) { pos.set([rng.range(-35, 35), 0, rng.range(-35, 35)], i * 3); sc[i] = rng.range(0.75, 1.45); ry[i] = rng.range(0, 6.283); }
+scene.addScatter('grass', geom.grassClump({ blades: 7, height: 0.45 }), { id: 'g', color: '#466a2c', roughness: 0.68, doubleSided: true, wind: 0.85, sss: 0.4 }, packCompactScatterFlat({ count: n, positions: pos, scales: sc, rotY: ry, bends: 0.55 }), n, { maxDistance: 120 });
+```
+
+### 13. Beveled 3D Vector Typography Sign
+```js
+import { createScene, geom } from '@gelatin/engine';
+const scene = createScene({ preset: 'studio' });
+const sign = geom.text3D('GELATIN 4\nENGINE', { size: 0.9, depth: 0.16, bevel: 0.022, bevelSegs: 2, align: 'center', verticalAlign: 'center' });
+scene.add('title', sign, { id: 'gold', color: '#d8a648', metallic: 0.92, roughness: 0.2, emissive: '#ff9428', emissiveIntensity: 0.45 }, { pos: [0, 1.1, 0] });
+```
+
+### 14. Non-Destructive Bridge Edit with Pinned Props
+```js
+import { createIR, evaluateIR, planPatch, applyPatch, undoPatch, saveEntityAnchor, restoreEntityAnchor } from '@gelatin/engine/ir';
+import { constrain } from '@gelatin/engine/constraints';
+const ir = createIR({
+  base: { bridge: { generator: 'bevelBox', version: '1.0.0', params: { width: 3, deckThickness: 0.35, lateralShift: 0 } }, lamp: { generator: 'cylinder', version: '1.0.0', params: { radius: 0.2, height: 2.4 } } },
+  layout: { constraints: [constrain.span('bridge', [-6, 0, 0], [6, 0, 0])] },
+  pins: { lamp: { target: 'lamp', space: 'world', worldPos: [0, 0, -2], lock: 'position', clearanceRadius: 0.65 } },
+});
+const anchor = saveEntityAnchor([0, 0, 0], evaluateIR(ir).anchors);
+const patch = { baseRevision: 0, op: 'set_param', target: 'bridge', params: { width: 5.2 } };
+const plan = planPatch(ir, patch); // detects PIN_CLEARANCE_VIOLATION + asymmetric_expand
+const applied = applyPatch(ir, plan.ok ? patch : plan.remediations[0].suggestedPatch);
+restoreEntityAnchor(anchor, evaluateIR(applied.ir).anchors, { clampToDeck: true });
+const undone = undoPatch(applied.ir, applied.inversePatch); // bit-exact hashIR match
+```
+
+## Part 3 — Lighting, Cameras & Cinema Effects
+
+### 15. 64-Light Clustered Dynamic Interior
+```js
+import { createScene, geom, mountViewer } from '@gelatin/engine';
+const scene = createScene({ preset: 'night', ambientIntensity: 0.14 });
+scene.add('floor', geom.plane(32, 32), { id: 'slate', texture: 'slate', roughness: 0.35 });
+const lights = Array.from({ length: 64 }, (_, i) => {
+  const x = ((i % 8) - 3.5) * 3.6, z = (Math.floor(i / 8) - 3.5) * 3.6;
+  return i % 4 === 0
+    ? { type: 'spot', pos: [x, 4.2, z], dir: [0, -1, 0], color: '#ffcf88', intensity: 14, range: 12, innerCone: 0.3, outerCone: 0.62 }
+    : { type: 'point', pos: [x, 1.4, z], color: i % 2 ? '#44a8ff' : '#ff6644', intensity: 5.5, range: 7.5 };
+});
+lights.forEach((l) => scene.addLight(l));
+await mountViewer('#stage', scene, { onTick(_dt, t, v) { lights.forEach((l, i) => { l.pos[1] = 1.4 + Math.sin(t * 2 + i) * 0.45; }); v.updateLights(lights); } });
+```
+
+### 16. Optical Dispersive Glass & Gemstones
+```js
+import { createScene, geom } from '@gelatin/engine';
+const scene = createScene({ preset: 'studio' });
+scene.add('gem', geom.sphere(0.65, 48, 32), {
+  id: 'sapphire', kind: 'glass', layer: 'glass', depthWrite: false, color: '#f2f7ff', roughness: 0.04,
+  transmission: 0.96, ior: 1.77, thickness: 0.85, absorption: [0.18, 0.08, 0.02], dispersion: 0.055,
+}, { pos: [0, 0.65, 0] });
+```
+
+### 17. Studio Product Showcase (Softboxes, 4x MSAA, Turntable)
+```js
+import { createScene, geom, mountViewer } from '@gelatin/engine';
+const scene = createScene({ preset: 'studio', exposure: 1.15, bloomStrength: 0.2, softboxes: [{ dir: [0.25, 0.92, 0.3], color: '#fffaf2', intensity: 3.6, width: 0.34 }, { dir: [-0.85, 0.35, -0.4], color: '#bfd8ff', intensity: 2.5, width: 0.24 }] });
+scene.add('ring', geom.torus(0.6, 0.22, 64, 32), { id: 'gold', texture: 'brass', metallic: 0.96, roughness: 0.16, clearcoat: 0.35 }, { pos: [0, 0.45, 0] });
+scene.add('plinth', geom.cylinder(1.4, 1.5, 0.12, 48, 0.02), { id: 'base', color: '#22262e', roughness: 0.42 }, { pos: [0, -0.06, 0] });
+await mountViewer('#stage', scene, { quality: 'cinema', msaa: 4, camera: { target: [0, 0.4, 0], distance: 2.8, pitch: 0.32, yaw: 0.6 }, onTick(_dt, t, v) { v.setCamera({ yaw: 0.6 + t * 0.35 }, { immediate: true }); } });
+```
+
+### 18. Custom WGSL Compute + Render Pass (GPU Particles)
+```js
+const N = 4096; let pts = null;
+viewer.addComputePass({
+  id: 'swirl_cs', entryPoint: 'cs', workgroups: [N / 64, 1, 1],
+  wgsl: `@group(0)@binding(0) var<uniform> u:vec4f; @group(0)@binding(1) var<storage,read_write> p:array<vec4f>;
+@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) id:vec3u){ let q=p[id.x]; let a=u.y; p[id.x]=vec4f(q.x*cos(a)-q.z*sin(a),q.y,q.x*sin(a)+q.z*cos(a),1); }`,
+  createResources({ device, queue, bindGroupLayout }) {
+    const d = new Float32Array(N * 4); for (let i = 0; i < N; i++) d.set([Math.cos(i) * (0.5 + (i / N) * 3), (i / N) * 2, Math.sin(i) * (0.5 + (i / N) * 3), 1], i * 4);
+    pts = device.createBuffer({ size: d.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const u = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(pts, 0, d);
+    return { u, buffers: [pts, u], bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: pts } }] }) };
+  },
+  updateUniforms({ queue, time, dt, resources }) { queue.writeBuffer(resources.u, 0, new Float32Array([time, dt, 0, 0])); },
+});
+viewer.addRenderPass({
+  id: 'swirl_draw', stage: 'transparent', includeFrameBindGroup: true, blend: 'additive', depthWrite: false,
+  wgsl: `struct F{vp:mat4x4f,ivp:mat4x4f,svp:mat4x4f,ct:vec4f,cr:vec4f,cu:vec4f}; @group(0)@binding(0) var<uniform> f:F; @group(1)@binding(0) var<storage,read> p:array<vec4f>;
+var<private> Q:array<vec2f,6>=array(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1));
+@vertex fn vs_main(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->@builtin(position) vec4f{ let q=Q[v]*0.03; return f.vp*vec4f(p[i].xyz+f.cr.xyz*q.x+f.cu.xyz*q.y,1); }
+@fragment fn fs_main()->@location(0) vec4f{ return vec4f(0.35,1.2,2.4,0.85); }`,
+  bindGroupLayoutEntries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }],
+  createResources({ device, bindGroupLayout }) { return { bindGroup: device.createBindGroup({ layout: bindGroupLayout, entries: [{ binding: 0, resource: { buffer: pts } }] }) }; },
+  draw(pass, { resources }) { pass.setBindGroup(1, resources.bindGroup); pass.draw(6, N, 0, 0); },
+});
+```
+
+## Part 4 — Optional Subpaths: glTF, Skinning, Meshlets, Physics & FX
+
+### 19. Load & Render Textured `.glb` Model
+```js
+import { mountViewer } from '@gelatin/engine/viewer';
+import { loadGLB } from '@gelatin/engine/gltf';
+const asset = await loadGLB('/models/helmet.glb'); // URL, ArrayBuffer, Uint8Array, Blob, or Node path
+const viewer = await mountViewer('#stage', asset.scene, { environment: 'studio', autoFrame: true });
+await viewer.whenTexturesReady();
+```
+
+### 20. Export Procedural Scene to `.glb`
+```js
+import { createScene, geom } from '@gelatin/engine';
+import { exportGLB } from '@gelatin/engine/gltf';
+const scene = createScene({ preset: 'studio' });
+scene.add('gear', geom.involuteGear({ teeth: 20, module: 0.01, thickness: 0.02 }), { id: 'brass', color: '#d4a24c', metallic: 0.95, roughness: 0.22 });
+const glbBytes = exportGLB(scene); // 4-byte aligned GLB 2.0 Uint8Array
+```
+
+### 21. Animated Skinned Character with Crossfade Blend Trees
+```js
+import { loadGLB } from '@gelatin/engine/gltf';
+import { createSkeleton, createAnimationMixer } from '@gelatin/engine/anim';
+import { mountViewer } from '@gelatin/engine/viewer';
+const asset = await loadGLB('/models/hero.glb');
+const mixer = createAnimationMixer(createSkeleton(asset.skins[0].joints));
+asset.animations.forEach((c) => mixer.addClip(c)); mixer.play('Idle', { loop: 'repeat' });
+await mountViewer('#stage', asset.scene, { onTick(dt, _t, v) { const { jointMatrices } = mixer.update(dt); if (jointMatrices) v.updateSkinMatrices(0, jointMatrices); } });
+mixer.crossFadeTo('Run', 0.3, { loop: 'repeat' });
+```
+
+### 22. Procedural 2-Bone IK Reach / Foot Placement
+```js
+import { createSkeleton, solveTwoBoneIK } from '@gelatin/engine/anim';
+const skel = createSkeleton([{ name: 'hip', parent: -1, pos: [0, 1, 0] }, { name: 'knee', parent: 'hip', pos: [0, -0.45, 0] }, { name: 'foot', parent: 'knee', pos: [0, -0.45, 0] }]);
+const ik = solveTwoBoneIK(skel.getJointWorldPosition('hip'), skel.getJointWorldPosition('knee'), skel.getJointWorldPosition('foot'), [0.14, 0.22, 0.28], [0.14, 0.55, 0.65]);
+skel.setJointPose('hip', { rot: ik.upperQuat }); skel.setJointPose('knee', { rot: ik.lowerQuat });
+const jointMatrices = skel.update(); // pass to viewer.updateSkinMatrices(0, jointMatrices)
+```
+
+### 23. Nanite-Style 500K-Triangle GPU Cluster-LOD Meshlets
+```js
+import { buildMeshletHierarchy, attachMeshletRuntime, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh } from '@gelatin/engine/meshlet';
+const asset = buildMeshletHierarchy(createHighPolyMeshletDemoMesh({ preset: 'sculpture', targetTriangles: 500000 }), { maxTrisPerMeshlet: 64, maxLodLevels: 4 });
+const instances = [{ pos: [0, 2, 0], materialId: 0 }];
+const ctrl = attachMeshletRuntime(viewer, { assets: [asset], instances, materials: [{ color: '#8a857c', roughness: 0.72 }], errorThresholdPx: 1.5 });
+const cut = evaluateMeshletCutCPU(asset, instances, viewer.getCamera(), { errorThresholdPx: 1.5 });
+console.log(await ctrl.readStats(), cut.visibleTriangles);
+```
+
+### 24. Deterministic Physics & Swept Capsule Character Controller
+```js
+import { createPhysicsWorld, createCharacterController } from '@gelatin/engine/sim';
+const world = createPhysicsWorld({ gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
+world.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [25, 0.5, 25], pos: [0, -0.5, 0] });
+world.addBody({ id: 'crate', type: 'dynamic', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 1.5, -4], mass: 12 });
+const player = createCharacterController(world, { pos: [0, 0.05, 0], radius: 0.35, height: 1.8, stepHeight: 0.4, maxSlopeDeg: 45 });
+player.move([0, 0, -4], 1 / 60, { jump: false }); world.step(1 / 60);
+const hit = world.raycast([player.position[0], player.position[1] + 1.5, player.position[2]], [0, 0, -1], 20);
+const snap = world.snapshot(); // bit-exact rollback via world.restore(snap)
+```
+
+### 25. GPU Compute Particle Presets & 3D HRTF Spatial Audio
+```js
+import { createParticleSystem, createSpatialAudio } from '@gelatin/engine/fx';
+const sparks = createParticleSystem(viewer, { preset: 'sparks', count: 16384, origin: [0, 1, 0], hdrGain: 2.6 });
+const audio = createSpatialAudio({ masterGain: 0.85, panningModel: 'HRTF' });
+const forge = audio.createEmitter('forge', { pos: [0, 1, 0], refDistance: 1.5, maxDistance: 40 });
+sparks.burst(1.2); forge.playTone({ frequency: 520, type: 'triangle', duration: 0.25, gain: 0.3 });
+const cam = viewer.getCamera(); audio.setListener(cam.eye, cam.forward, cam.up);
+```
+
+### 26. Agent Headless Self-Verification & Lint Loop
+```js
+import fs from 'node:fs/promises';
+import { lintScene, formatCompactResult } from '@gelatin/engine/agent';
+import { renderSoftware, analyzeCoverage, encodePNG } from '@gelatin/engine/viewer';
+console.log(formatCompactResult(lintScene(scene, { checkFraming: true, checkOverlaps: true }), { maxLines: 20 }));
+const still = renderSoftware(scene, { eye: [4, 2.5, 5], target: [0, 0.8, 0] }, { width: 320, height: 240, aov: 'beauty' });
+const cov = analyzeCoverage(still.pickIds, still.idMap);
+await fs.writeFile('proof.png', encodePNG(still.rgba, still.width, still.height));
+// CLI: node gelatin.mjs check scene.ir.json && node gelatin.mjs stills scene.ir.json --out ./out
+```
