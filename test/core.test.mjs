@@ -183,8 +183,8 @@ test('environment: explicit values, empty softboxes and bad input', () => {
     assert.equal(bad.exposure, core.ENVIRONMENT_PRESETS.outdoor.exposure);
   }).join('\n');
   assert.match(said, /"nigth".*Did you mean "night"/);
-  assert.match(said, /exposure must be a finite number/);
-  assert.match(said, /sunDir must be/);
+  assert.match(said, /exposure: must be a finite number/);
+  assert.match(said, /sunDir: must be/);
   assert.match(said, /"fogColor".*"skyHorizon"/);
   assert.match(said, /"cyclorama".*"studio"/);
   for (const [key, to] of Object.entries(core.REMOVED_ENVIRONMENT_KEYS)) {
@@ -458,4 +458,28 @@ test('editMaterial: a material id changes everything wearing it, an object id ch
   const said = warnings(() => assert.equal(core.editMaterial(s, 'redd', {}), null));
   assert.match(said[0], /no material or object "redd"\. Did you mean "red"/);
   assert.match(warnings(() => core.editMaterial(s, 'b', { metalness: 1 }))[0], /"metalness" in updateMaterial\("b"\)\. Use "metallic"/);
+});
+
+test('a report callback gets every problem of a material or an environment, and the console gets none', () => {
+  const found = [], report = (p) => found.push(`${p.code} ${p.key}`);
+  const list = warnings(() => {
+    core.normalizeMaterial({ id: 'reported', rougness: 1, metallic: 2, color: '#zzz', emissive: 51, layer: 'glas', wrapS: 'tile', ior: NaN, uvScale: 'x' }, report);
+    core.normalizeEnvironment({ preset: 'mars', exposur: 1, exposure: NaN, sunDir: [0, 0, 0], skyZenith: 'blu', softboxes: [{}, {}, {}, {}] }, null, report);
+  });
+  assert.deepEqual(list, []);
+  assert.deepEqual(found.sort(), [
+    'AMBIGUOUS_COLOR emissive', 'INVALID_COLOR color', 'INVALID_COLOR skyZenith', 'INVALID_ENVIRONMENT preset', 'INVALID_ENVIRONMENT sunDir',
+    'INVALID_LAYER layer', 'INVALID_NAME wrapS', 'NON_FINITE_VALUE exposure', 'NON_FINITE_VALUE ior', 'NON_FINITE_VALUE uvScale', 'RANGE metallic',
+    'UNKNOWN exposur', 'UNKNOWN rougness', 'UNUSED softboxes',
+  ]);
+});
+
+test('scene.add and addScatter keep what the scene checker reads', () => {
+  const scene = core.createScene(), mesh = { positions: new Float32Array(9), indices: new Uint32Array([0, 1, 2]) };
+  const list = warnings(() => {
+    const part = scene.add('part', mesh, {}, { collidable: false, ignorePinClearance: true });
+    assert.deepEqual([part.collidable, part.ignorePinClearance], [false, true]);
+    assert.equal(scene.addScatter('leaves', mesh, {}, core.packCompactScatter([{ pos: [0, 0, 0] }]), 1, { floatingAllowed: true }).floatingAllowed, true);
+  });
+  assert.deepEqual(list, []);
 });

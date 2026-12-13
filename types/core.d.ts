@@ -224,13 +224,21 @@ export declare function canonicalJsonHash(obj: unknown): string;
 export declare function stableStringify(val: unknown, tagSpecial?: boolean): string;
 /** Console warning with the `[Gelatin4]` prefix, printed once per distinct text. */
 export declare function warnOnce(message: string): void;
+/** What can be wrong with a setting. */
+export type SettingProblemCode = 'UNKNOWN' | 'UNUSED' | 'NON_FINITE_VALUE' | 'RANGE' | 'INVALID_COLOR' | 'AMBIGUOUS_COLOR' | 'INVALID_NAME' | 'INVALID_LAYER' | 'INVALID_ENVIRONMENT';
+/** One finding of `normalizeMaterial` or `normalizeEnvironment`. `text` reads on from the name of the setting. */
+export interface SettingProblem { code: SettingProblemCode; key: string; text: string }
+/** Where a problem goes: the words its console warning starts with, or a function that gets it instead. */
+export type ProblemPlace = string | ((code: SettingProblemCode, text: string) => void);
+/** Report a problem to its place. */
+export declare function tell(where: ProblemPlace, code: SettingProblemCode, text: string): void;
 /** The candidate most like `name` (case ignored), or null when nothing is close enough to be a likely typo. */
 export declare function closestName(name: string, candidates: Iterable<string>): string | null;
 /**
  * Warn once per key of `obj` not in `knownKeys` and return those keys. Keys starting with `_` are skipped.
  * `removed` maps an old name to its replacement, or to a sentence when it has none.
  */
-export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string>, where?: string, removed?: Readonly<Record<string, string>> | null): string[];
+export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string>, where?: string | ((code: 'UNKNOWN', text: string, key: string) => void), removed?: Readonly<Record<string, string>> | null): string[];
 /** One sRGB channel (0..1) to linear light. */
 export declare function srgbToLinear(c: number): number;
 /** One linear channel to sRGB (0..1). */
@@ -239,9 +247,9 @@ export declare function linearToSrgb(c: number): number;
  * Read any `ColorInput` as linear `[r, g, b]`. `null` and `undefined` give `fallback` quietly; anything that is not a colour
  * gives `fallback` and one warning that starts with `where`.
  */
-export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: ProblemPlace): Vec3 | F;
 /** Warn when a surface colour is above 1 (brighter than white), naming the usual mistake: 0..255 bytes in an array. `input` is what the caller was given. */
-export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: string): void;
+export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: ProblemPlace): void;
 /** The alpha a colour carries (`#rrggbbaa`, `rgb(r g b / a)`, `[r, g, b, a]`), or null when it has none. */
 export declare function parseColorAlpha(input: ColorInput | null | undefined): number | null;
 /** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
@@ -457,9 +465,12 @@ export interface ResolvedMaterial {
 }
 
 /** The layer a material is drawn in: explicit `layer`, then transmission, `alphaMode`, `alphaCutoff`, and opacity below 1. */
-export declare function materialLayer(desc: MaterialInput | null | undefined): RenderLayer;
-/** Resolve a material to plain numbers with one set of defaults. Pure. Bad keys and values warn once and use the default. */
-export declare function normalizeMaterial(desc?: MaterialInput | null): ResolvedMaterial;
+export declare function materialLayer(desc: MaterialInput | null | undefined, report?: ((problem: SettingProblem) => void) | null): RenderLayer;
+/**
+ * Resolve a material to plain numbers with one set of defaults. Pure. Bad keys and values warn once and use the default.
+ * With `report` nothing is printed; it gets each problem instead.
+ */
+export declare function normalizeMaterial(desc?: MaterialInput | null, report?: ((problem: SettingProblem) => void) | null): ResolvedMaterial;
 
 /** Most lights a scene can have. */
 export declare const MAX_CLUSTER_LIGHTS: 256;
@@ -542,7 +553,7 @@ export declare function sunDirFromAngles(elevation: number, azimuth: number): Ve
  * Resolve an environment. Call it with one argument whenever a scene is set, so nothing carries over from the last scene.
  * Only a live edit passes `current`, the last result; naming a preset there starts fresh.
  */
-export declare function normalizeEnvironment(input?: EnvironmentInput | PresetName | null, current?: ResolvedEnvironment | null): ResolvedEnvironment;
+export declare function normalizeEnvironment(input?: EnvironmentInput | PresetName | null, current?: ResolvedEnvironment | null, report?: ((problem: SettingProblem) => void) | null): ResolvedEnvironment;
 
 /** Partial transform accepted by `normalizeTransform`, `scene.add` and live edits. */
 export interface TransformInput {
@@ -582,10 +593,14 @@ export interface SceneAddOptions extends TransformInput {
   nodeIndex?: number;
   meshIndex?: number;
   primitiveIndex?: number;
-  /** Tell the scene linter this object may touch others, is the ground, or may float. */
+  /** Tell the scene checker this object may touch others, is the ground, or may float. */
   allowOverlap?: boolean;
   isGround?: boolean;
   floatingAllowed?: boolean;
+  /** False leaves the object out of overlap and pin checks. */
+  collidable?: boolean;
+  /** True lets the object sit in the free space a pin asks for. */
+  ignorePinClearance?: boolean;
 }
 
 export interface SceneObjectEntry {
@@ -612,6 +627,8 @@ export interface SceneObjectEntry {
   allowOverlap?: boolean;
   isGround?: boolean;
   floatingAllowed?: boolean;
+  collidable?: boolean;
+  ignorePinClearance?: boolean;
 }
 
 export interface SceneScatterOptions {
@@ -625,6 +642,8 @@ export interface SceneScatterOptions {
   userData?: unknown;
   nodeIndex?: number;
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+  /** Tell the scene checker these instances may float. */
+  floatingAllowed?: boolean;
 }
 
 export interface SceneScatterEntry {
@@ -645,6 +664,7 @@ export interface SceneScatterEntry {
   userData?: unknown;
   nodeIndex?: number;
   instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+  floatingAllowed?: boolean;
 }
 
 /** What `createScene` returns: plain lists plus functions that fill them in. */

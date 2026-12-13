@@ -172,15 +172,16 @@ const sameMaterial = (a, b) => {
   return (a.fieldGraph === b.fieldGraph || (a.hash != null && a.hash === b.hash)) && same(rest(a), rest(b));
 };
 
-// Copied to the entry as given. The last three are read by the scene linter.
-const ADD_EXTRAS = ['userData', 'sharedPickId', 'skinIndex', 'nodeIndex', 'meshIndex', 'primitiveIndex', 'allowOverlap', 'isGround', 'floatingAllowed'];
+// Copied to the entry as given. The last five are read by the scene checker.
+const ADD_EXTRAS = ['userData', 'sharedPickId', 'skinIndex', 'nodeIndex', 'meshIndex', 'primitiveIndex', 'allowOverlap', 'isGround', 'floatingAllowed', 'collidable', 'ignorePinClearance'];
+const SCATTER_EXTRAS = ['userData', 'nodeIndex', 'instanceTransforms', 'floatingAllowed'];
 // A spread keeps a pure call alive in bundlers unless it is inside a function.
 const ADD_KEYS = /* @__PURE__ */ (() => new Set([
   'pos', 'rot', 'quat', 'scale', 'matrix', 'layer', 'castShadow', 'receiveShadow', 'visible',
   'pickId', 'name', 'morphWeights', 'sourceTag', ...ADD_EXTRAS,
 ]))();
 const REMOVED_ADD_KEYS = { tags: 'userData', meta: 'userData', bounds: 'Bounds belong to the mesh: set mesh.bounds.' };
-const SCATTER_KEYS = ['pickId', 'name', 'boundsRadius', 'maxDistance', 'castShadow', 'visible', 'userData', 'nodeIndex', 'instanceTransforms'];
+const SCATTER_KEYS = /* @__PURE__ */ (() => ['pickId', 'name', 'boundsRadius', 'maxDistance', 'castShadow', 'visible', ...SCATTER_EXTRAS])();
 const MATERIAL_SETS_CUTOFF = 'Set alphaCutoff on the material.';
 const REMOVED_SCATTER_KEYS = { maxDrawDist: 'maxDistance', alphaCutoff: MATERIAL_SETS_CUTOFF, alphaCutout: MATERIAL_SETS_CUTOFF };
 
@@ -275,7 +276,7 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
       castShadow: o.castShadow ?? true,
       visible: o.visible ?? true,
     };
-    for (const key of ['userData', 'nodeIndex', 'instanceTransforms']) if (o[key] != null) entry[key] = o[key];
+    for (const key of SCATTER_EXTRAS) if (o[key] != null) entry[key] = o[key];
     scatterLayers.push(entry);
     return entry;
   }

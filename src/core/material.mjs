@@ -1,7 +1,7 @@
 // Materials: the one list of setting names, the one set of defaults, and the one rule for the draw layer.
 import { parseColorAlpha, parseColorLinear, warnAboveWhite } from './color.mjs';
 import { clamp } from './math.mjs';
-import { closestName, warnOnce, warnUnknownKeys } from './names.mjs';
+import { closestName, tell, warnUnknownKeys } from './names.mjs';
 
 /** Draw layers, in the order of their codes in packed instance flags. */
 export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit']);
@@ -50,12 +50,13 @@ export const REMOVED_MATERIAL_KEYS = /* @__PURE__ */ Object.freeze({
   thicknessTexture: UNDRAWN, anisotropyTexture: UNDRAWN,
 });
 
-const label = (m) => `material "${m.id ?? m.name ?? 'unnamed'}"`;
+// Where a problem with one setting goes: to the console under the material's name, or to `report`.
+const places = (m, report) => (key) => (report ? (code, text) => report({ code, key, text }) : `material "${m.id ?? m.name ?? 'unnamed'}" ${key}`);
 
-const oneOf = (value, names, what, where) => {
+const oneOf = (value, names, where, code = 'INVALID_NAME') => {
   if (value == null || names.includes(value)) return value ?? null;
   const near = closestName(value, names);
-  warnOnce(`${where}: unknown ${what} "${value}" (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+  tell(where, code, `"${value}" does not exist (valid: ${names.join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
   return null;
 };
 
@@ -63,12 +64,12 @@ const oneOf = (value, names, what, where) => {
  * The layer a material is drawn in. First match wins: an explicit `layer`; transmission above 0.05 is glass;
  * `alphaMode`; an `alphaCutoff` above 0 is cutout; opacity (or colour alpha) below 1 is see-through; otherwise opaque.
  */
-export function materialLayer(desc) {
-  const m = desc ?? {}, where = label(m);
-  const layer = oneOf(m.layer, RENDER_LAYERS, 'layer', where);
+export function materialLayer(desc, report = null) {
+  const m = desc ?? {}, at = places(m, report);
+  const layer = oneOf(m.layer, RENDER_LAYERS, at('layer'), 'INVALID_LAYER');
   if (layer) return layer;
   if (m.transmission > 0.05) return 'glass';
-  const mode = oneOf(m.alphaMode, ['OPAQUE', 'MASK', 'BLEND'], 'alphaMode', where);
+  const mode = oneOf(m.alphaMode, ['OPAQUE', 'MASK', 'BLEND'], at('alphaMode'));
   if (mode) return mode === 'MASK' ? 'cutout' : mode === 'BLEND' ? 'wboit' : 'opaque';
   if (m.alphaCutoff > 0) return 'cutout';
   return (m.opacity ?? parseColorAlpha(m.color) ?? 1) < 1 ? 'wboit' : 'opaque';
@@ -77,11 +78,11 @@ export function materialLayer(desc) {
 const ANISO_MODES = { radial: 1, sunburst: 1, lathe: 2, cylindrical: 2, ring: 2 };
 const WRAP_MODES = { repeat: 0, 10497: 0, clamp: 1, 'clamp-to-edge': 1, 33071: 1, mirror: 2, 'mirrored-repeat': 2, 33648: 2 };
 
-const code = (value, table, what, where) => {
+const code = (value, table, where) => {
   if (value == null) return 0;
   const key = String(value).toLowerCase();
   if (Object.hasOwn(table, key)) return table[key];
-  oneOf(value, Object.keys(table), what, where);
+  oneOf(value, Object.keys(table), where);
   return 0;
 };
 
@@ -93,36 +94,39 @@ const code = (value, table, what, where) => {
  * wrapS/wrapT become 0 repeat, 1 clamp, 2 mirror; anisoMode becomes 0 straight, 1 radial, 2 ring; triplanar becomes 0..1.
  * alphaMode folds into `layer` + `alphaCutoff`: a texel is cut when texture alpha * opacity < alphaCutoff, and cutoff is 0 on
  * every layer but cutout. Opacity is 1 on the opaque layer.
+ *
+ * With `report`, nothing is printed: it gets { code, key, text } for each problem. The codes are UNKNOWN, NON_FINITE_VALUE, RANGE,
+ * INVALID_COLOR, AMBIGUOUS_COLOR, INVALID_NAME and INVALID_LAYER.
  */
-export function normalizeMaterial(desc = {}) {
-  const m = desc ?? {}, where = label(m);
+export function normalizeMaterial(desc = {}, report = null) {
+  const m = desc ?? {}, at = places(m, report);
   const field = m.fieldGraph != null;
-  warnUnknownKeys(m, field ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS, where, REMOVED_MATERIAL_KEYS);
+  warnUnknownKeys(m, field ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS, report ? (code, text, key) => at(key)(code, text) : at('').trim(), REMOVED_MATERIAL_KEYS);
 
   const num = (key, dflt, lo = 0, hi = 1) => {
     const v = m[key];
     if (v == null) return dflt;
     if (typeof v !== 'number' || Number.isNaN(v)) {
-      warnOnce(`${where}: ${key} must be a number, got ${typeof v === 'string' ? `"${v}"` : String(v)}; using ${dflt}.`);
+      tell(at(key), 'NON_FINITE_VALUE', `must be a number, got ${typeof v === 'string' ? `"${v}"` : String(v)}; using ${dflt}.`);
       return dflt;
     }
-    if (v < lo || v > hi) warnOnce(`${where}: ${key} ${v} is outside ${lo}..${hi}; clamped.`);
+    if (v < lo || v > hi) tell(at(key), 'RANGE', `${v} is outside ${lo}..${hi}; clamped.`);
     return clamp(v, lo, hi);
   };
   const pair = (key, dflt) => {
     const v = m[key], p = typeof v === 'number' ? [v, v] : v ?? [dflt, dflt];
     if (Number.isFinite(p[0]) && Number.isFinite(p[1])) return [p[0], p[1]];
-    warnOnce(`${where}: ${key} must be a number or [u, v]; using ${dflt}.`);
+    tell(at(key), 'NON_FINITE_VALUE', `must be a number or [u, v]; using ${dflt}.`);
     return [dflt, dflt];
   };
-  const color = (key, dflt) => parseColorLinear(m[key], dflt, `${where} ${key}`);
+  const color = (key, dflt) => parseColorLinear(m[key], dflt, at(key));
   const reflectance = (key, dflt) => {
     const c = color(key, dflt);
-    warnAboveWhite(c, m[key], `${where} ${key}`);
+    warnAboveWhite(c, m[key], at(key));
     return c.map((v) => Math.min(v, 1));
   };
 
-  const layer = materialLayer(m);
+  const layer = materialLayer(m, report);
   const glass = layer === 'glass', water = layer === 'water';
   const transmission = num('transmission', glass ? 0.85 : 0);
   const opacity = num('opacity', parseColorAlpha(m.color) ?? 1);
@@ -164,8 +168,8 @@ export function normalizeMaterial(desc = {}) {
     uvScale: pair('uvScale', 1),
     uvOffset: pair('uvOffset', 0),
     uvRotation: num('uvRotation', 0, -Infinity, Infinity),
-    wrapS: code(m.wrapS ?? m.baseColorTexture?.wrapS, WRAP_MODES, 'wrapS', where),
-    wrapT: code(m.wrapT ?? m.baseColorTexture?.wrapT, WRAP_MODES, 'wrapT', where),
+    wrapS: code(m.wrapS ?? m.baseColorTexture?.wrapS, WRAP_MODES, at('wrapS')),
+    wrapT: code(m.wrapT ?? m.baseColorTexture?.wrapT, WRAP_MODES, at('wrapT')),
     triplanar: typeof m.triplanar === 'boolean' ? Number(m.triplanar) : num('triplanar', 0),
     normalStrength: num('normalStrength', m.normalTexture?.scale ?? 1, -Infinity, Infinity),
     aoStrength: num('aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)),
@@ -176,7 +180,7 @@ export function normalizeMaterial(desc = {}) {
     cavityDarken: num('cavityDarken', procedural ? 0.6 : 0),
 
     anisotropy: num('anisotropy', 0, -1, 1),
-    anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, 'anisoMode', where),
+    anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, at('anisoMode')),
     anisoAngle: num('anisoAngle', 0, -Infinity, Infinity),
     sss: num('sss', 0),
     wind: num('wind', 0, 0, Infinity),

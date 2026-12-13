@@ -8,6 +8,7 @@ import {
   packCompactScatter, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS,
 } from '../src/core/index.mjs';
 import { defineMaterial } from '../src/field/index.mjs';
+import { FIELD_SAMPLES } from './helpers/field-samples.mjs';
 import { bevelBox, cylinder, torus } from '../src/geom/index.mjs';
 
 const GREY = { color: '#808080' };
@@ -227,6 +228,19 @@ test('materials that will look wrong are warned about, plain glass is not', () =
   assert.deepEqual(look({ color: '#ffffff', layer: 'glass', transmission: 0.9 }), []);
   assert.deepEqual(look({ color: '#ffffff', layer: 'opaque', transmission: 0.9 }), ['GLASS_WRONG_LAYER']);
   assert.deepEqual(look({ color: '#000000', emissive: '#ffffff', emissiveIntensity: 4 }), []);
+});
+
+test('what defineMaterial() makes passes without a warning, whatever it computes', () => {
+  for (const [name, build] of Object.entries(FIELD_SAMPLES)) {
+    const material = defineMaterial(name, (f) => {
+      const value = build(f);
+      return value.type === 'vec3' ? { color: value } : { color: [0.4, 0.4, 0.4], roughness: value };
+    });
+    const { diagnostics } = lint(sceneOf(['part', CUBE, { pos: [0, 0.5, 0] }, material]));
+    assert.deepEqual(diagnostics.filter((d) => d.severity !== 'hint'), [], name);
+  }
+  const black = defineMaterial('black', () => ({ color: '#000000' }));
+  assert.deepEqual(codes(lint(sceneOf(['part', CUBE, { pos: [0, 0.5, 0] }, black]))), ['ALBEDO_BLACK_CRUSH']);
 });
 
 test('an expensive static field is worth baking', () => {
