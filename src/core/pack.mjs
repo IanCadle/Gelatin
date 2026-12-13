@@ -1,7 +1,7 @@
 // Binary layouts shared with the GPU: 32-byte scatter records and the gelatin.scene.v2 blob.
 import { mat4, computeBounds, transformBounds } from './math.mjs';
 import { RENDER_LAYERS } from './material.mjs';
-import { warnOnce } from './names.mjs';
+import { ANYTHING, numberFrom, readOptions, TRIPLE, warnOnce } from './names.mjs';
 import { stablePickId } from './random.mjs';
 
 export const SCENE_V2_MAGIC = 0x4E544C47; // "GLTN" little-endian
@@ -16,7 +16,23 @@ export const COMPACT_SCATTER_BYTES = 32; // pos.xyz + scale (16 B) + quat_snorm1
 const SCATTER_SNORM16 = 32767;
 const SCATTER_UNORM16 = 65535;
 
+const NUMBER = /* @__PURE__ */ numberFrom();
+const FOUR = [(v) => v?.length >= 4 && [0, 1, 2, 3].every((i) => Number.isFinite(v[i])), 'four numbers'];
+const RECORD = /* @__PURE__ */ (() => ({ pos: TRIPLE, scale: NUMBER, quat: FOUR, rot: TRIPLE, materialId: NUMBER, archetypeId: NUMBER, bend: NUMBER, seed: NUMBER }))();
+const FLAT = /* @__PURE__ */ (() => Object.fromEntries(['count', 'positions', 'scales', 'quats', 'rotY', 'materialId', 'archetypeId', 'bends', 'seeds'].map((k) => [k, ANYTHING])))();
+
+/** Says once, for each place, that there is a number in packed records that is not one. */
+function checkPacked(f32, where) {
+  for (let i = 0; i < f32.length; i += 8) {
+    if (Number.isFinite(f32[i] + f32[i + 1] + f32[i + 2] + f32[i + 3])) continue;
+    warnOnce(`${where}: record ${i >> 3} has a position or scale that is not a number, so it is not drawn.`);
+    return;
+  }
+}
+
 export function packCompactScatter(records) {
+  // ponytail: only the first record's settings are checked, since records are made by one piece of code; checking a million takes longer than packing them.
+  if (records.length) readOptions(records[0], RECORD, 'packCompactScatter', { position: 'pos', rotation: 'rot', quaternion: 'quat' });
   const count = records.length;
   const buf = new ArrayBuffer(count * COMPACT_SCATTER_BYTES);
   const f32 = new Float32Array(buf);
@@ -36,7 +52,8 @@ export function packCompactScatter(records) {
     f32[fOff + 1] = p ? (p[1] ?? 0) : 0;
     f32[fOff + 2] = p ? (p[2] ?? 0) : 0;
     const sc = r.scale;
-    f32[fOff + 3] = (sc !== undefined && Number.isFinite(sc)) ? sc : 1.0;
+    if (sc != null && !Number.isFinite(sc)) warnOnce(`packCompactScatter: scale of record ${i} is not one number; 1 is used.`);
+    f32[fOff + 3] = Number.isFinite(sc) ? sc : 1;
 
     const q = r.quat;
     if (q !== undefined && q !== null) {
@@ -108,6 +125,7 @@ export function packCompactScatter(records) {
     fOff += 8;
     sOff += 16;
   }
+  checkPacked(f32, 'packCompactScatter');
   return buf;
 }
 
@@ -126,17 +144,9 @@ export function unpackCompactScatter(records) {
 }
 
 // --- Zero-Object Typed-Array Fast Path for CompactScatterRecord (32 B) ---
-export function packCompactScatterFlat({
-  count,
-  positions,
-  scales = null,
-  quats = null,
-  rotY = null,
-  materialId = 0,
-  archetypeId = 0,
-  bends = null,
-  seeds = null,
-} = {}) {
+export function packCompactScatterFlat(settings = {}) {
+  readOptions(settings, FLAT, 'packCompactScatterFlat');
+  const { count, positions, scales = null, quats = null, rotY = null, materialId = 0, archetypeId = 0, bends = null, seeds = null } = settings;
   const rawN = count !== undefined ? (count | 0) : (positions ? ((positions.length / 3) | 0) : 0);
   const posLen = positions ? positions.length : 0;
   const n = Math.max(0, rawN);
@@ -258,6 +268,7 @@ export function packCompactScatterFlat({
     }
   }
 
+  checkPacked(f32, 'packCompactScatterFlat');
   return buf;
 }
 

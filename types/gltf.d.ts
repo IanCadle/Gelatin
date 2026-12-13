@@ -336,7 +336,6 @@ export interface GltfLoadOptions {
 
 export interface GltfExportOptions {
   generator?: string;
-  copyright?: string;
   sceneName?: string;
   /** Also export objects with `visible: false`. */
   includeHidden?: boolean;

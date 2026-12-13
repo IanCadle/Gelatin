@@ -1,7 +1,7 @@
 // @gelatin/engine/fx — Zero-dependency ergonomic GPU Particles & 3D HRTF Spatial Audio.
 // 100% baseline WebGPU 1.0 compatible, safe in headless/Node and non-Audio browsers.
 
-import { createPRNG, didYouMean, parseColorLinear, seedToU32, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { ANYTHING, createPRNG, didYouMean, DIRECTION, numberFrom, oneOf, parseColorLinear, readOptions, seedToU32, TRIPLE, warnOnce } from '../core/index.mjs';
 
 // Exact offset-matched prefix of Gelatin FrameUniforms ([0..399] bytes) — zero dependency on src/gpu!
 const FX_FRAME_UNIFORMS_WGSL = /* wgsl */ `
@@ -149,8 +149,15 @@ export const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
   }),
 }))();
 
-const SETTING_KEYS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS.sparks).filter((k) => k !== 'mode').concat('preset', 'floorY'))();
-const CREATE_KEYS = /* @__PURE__ */ (() => SETTING_KEYS.concat('id', 'count', 'seed', 'autoAttach'))();
+const VECTOR = [(v) => typeof v !== 'string' && normalizeVec3(v, [0, 0, 0]).every(Number.isFinite), 'one number or three'];
+// A bad preset, blend or floorY throws, and a bad colour is reported by parseColorLinear().
+const SETTINGS = /* @__PURE__ */ (() => ({
+  preset: ANYTHING, blend: ANYTHING, floorY: ANYTHING, colorStart: ANYTHING, colorEnd: ANYTHING, origin: VECTOR, spread: VECTOR, gravity: VECTOR,
+  curlStrength: numberFrom(), speedMin: numberFrom(), speedMax: numberFrom(), drag: numberFrom(0), size: numberFrom(0.001), lifeMin: numberFrom(0.05),
+  lifeMax: numberFrom(0.06), hdrGain: numberFrom(0.01), stretch: numberFrom(0), softness: numberFrom(0.01), opacity: numberFrom(0, 1),
+  growOverLife: numberFrom(), twinkle: numberFrom(0, 1),
+}))();
+const CREATE_SETTINGS = /* @__PURE__ */ (() => ({ ...SETTINGS, id: ANYTHING, count: ANYTHING, seed: ANYTHING, autoAttach: ANYTHING }))();
 const VALID_PRESETS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS))();
 const VALID_BLENDS = /* @__PURE__ */ Object.freeze(['additive', 'alpha', 'premultiplied']);
 
@@ -510,7 +517,6 @@ fn fs_fx_particles(i : VsOut) -> @location(0) vec4f {
 `)();
 
 let nextParticleSysId = 1;
-const warnedUnsupportedViewers = /* @__PURE__ */ new WeakSet();
 
 function normalizeVec3(v, fallback) {
   if (v === undefined || v === null) return [fallback[0], fallback[1], fallback[2]];
@@ -615,15 +621,6 @@ function checkWebGPUSupport(v) {
   );
 }
 
-function warnUnsupportedOnce(v) {
-  if (!v || typeof v !== 'object') return;
-  if (warnedUnsupportedViewers.has(v)) return;
-  warnedUnsupportedViewers.add(v);
-  console?.warn?.(
-    `[Gelatin4/fx] createParticleSystem requires the WebGPU backend (active backend: "${v.backend ?? 'unknown'}"). Returning an inactive handle with supported: false.`,
-  );
-}
-
 /**
  * Create a high-level ergonomic GPU particle system wired into `viewer.addComputePass` + `viewer.addRenderPass`.
  * WebGPU-only; on WebGL 2 or Software fallback backends, logs a one-time warning and returns a handle with `supported: false`.
@@ -632,14 +629,9 @@ function warnUnsupportedOnce(v) {
  * @param {object} [opts]
  */
 export function createParticleSystem(viewer, opts = {}) {
-  warnUnknownKeys(opts, CREATE_KEYS, 'createParticleSystem options');
   const sysId = opts.id ?? `fx_particles_${nextParticleSysId++}`;
   const computeId = `${sysId}_compute`;
   const renderId = `${sysId}_render`;
-
-  const presetName = validatePresetName(opts.preset);
-  const base = PARTICLE_PRESETS[presetName];
-  const blend = opts.blend !== undefined ? validateBlendMode(opts.blend) : base.blend;
 
   let count = 8192;
   if (opts.count !== undefined) {
@@ -655,32 +647,30 @@ export function createParticleSystem(viewer, opts = {}) {
   }
   const seed = seedToU32(opts.seed ?? nextParticleSysId * 1337);
 
-  const state = {
-    preset: presetName,
-    mode: base.mode,
-    blend,
-    origin: normalizeVec3(opts.origin, base.origin),
-    spread: normalizeVec3(opts.spread, base.spread),
-    gravity: normalizeGravity(opts.gravity, base.gravity),
-    curlStrength: opts.curlStrength ?? base.curlStrength,
-    speedMin: opts.speedMin ?? base.speedMin,
-    speedMax: opts.speedMax ?? base.speedMax,
-    drag: opts.drag ?? base.drag,
-    colorStart: parseColorLinear(opts.colorStart, base.colorStart, 'createParticleSystem colorStart'),
-    colorEnd: parseColorLinear(opts.colorEnd, base.colorEnd, 'createParticleSystem colorEnd'),
-    size: opts.size ?? base.size,
-    lifeMin: Math.max(0.05, opts.lifeMin ?? base.lifeMin),
-    lifeMax: Math.max(0.06, opts.lifeMax ?? base.lifeMax),
-    hdrGain: opts.hdrGain ?? base.hdrGain,
-    stretch: opts.stretch ?? base.stretch,
-    softness: opts.softness ?? base.softness,
-    opacity: opts.opacity ?? base.opacity,
-    growOverLife: opts.growOverLife ?? base.growOverLife,
-    twinkle: opts.twinkle ?? base.twinkle,
-    floorY: normalizeFloorY(opts.floorY),
-    paused: false,
+  const state = { paused: false, floorY: null };
+  const change = (patch, rules, where) => {
+    const o = readOptions(patch, rules, where);
+    // These three throw, and then nothing is changed.
+    if (o.preset !== undefined) validatePresetName(o.preset);
+    if (o.blend !== undefined) validateBlendMode(o.blend);
+    if (patch?.floorY !== undefined) state.floorY = normalizeFloorY(patch.floorY);
+    if (o.preset !== undefined) {
+      // The place stays: a preset says how particles look and move.
+      const { origin: _origin, ...look } = structuredClone(PARTICLE_PRESETS[o.preset]);
+      Object.assign(state, look, { preset: o.preset });
+    }
+    for (const key of ['origin', 'spread']) if (o[key] !== undefined) o[key] = normalizeVec3(o[key], state[key]);
+    if (o.gravity !== undefined) o.gravity = normalizeGravity(o.gravity, state.gravity);
+    for (const key of ['colorStart', 'colorEnd']) if (o[key] !== undefined) o[key] = parseColorLinear(o[key], state[key], `${where} ${key}`);
+    for (const key of Object.keys(SETTINGS)) if (o[key] !== undefined && key !== 'preset') state[key] = o[key];
+    if (state.lifeMax < state.lifeMin) {
+      if (o.lifeMax !== undefined) warnOnce(`${where}: lifeMax ${o.lifeMax} is below lifeMin ${state.lifeMin}; ${state.lifeMin + 0.1} is used.`);
+      state.lifeMax = state.lifeMin + 0.1;
+    }
   };
-  if (state.lifeMax < state.lifeMin) state.lifeMax = state.lifeMin + 0.1;
+  const preset = validatePresetName(opts.preset);
+  state.origin = [...PARTICLE_PRESETS[preset].origin];
+  change({ ...opts, preset }, CREATE_SETTINGS, 'createParticleSystem options');
 
   let activeViewer = viewer ?? null;
   let pendingBurst = 0;
@@ -690,6 +680,10 @@ export function createParticleSystem(viewer, opts = {}) {
   let supported = checkWebGPUSupport(activeViewer);
   let rendererRef = null;
   let sharedParticleBuf = null;
+
+  /** Take passes off the renderer that got them, which need not be the one that a viewer draws with now. */
+  const detach = (...ids) => { for (const id of ids) (rendererRef ?? activeViewer)?.removeCustomPass?.(id); };
+  const sayUnsupported = () => warnOnce(`createParticleSystem needs WebGPU, and this viewer draws with ${activeViewer.backend ?? 'something else'}. Nothing is drawn (supported: false).`);
 
   const simStage = new Float32Array(24);    // 96 bytes
   const renderStage = new Float32Array(16); // 64 bytes
@@ -765,11 +759,7 @@ export function createParticleSystem(viewer, opts = {}) {
 
   function rebuildRenderPass() {
     if (!attached || disposed || !activeViewer || typeof activeViewer.addRenderPass !== 'function') return;
-    if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
-      rendererRef.removeCustomPass(renderId);
-    } else if (typeof activeViewer.removeCustomPass === 'function') {
-      activeViewer.removeCustomPass(renderId);
-    }
+    detach(renderId);
     const entry = activeViewer.addRenderPass(buildRenderPassDesc());
     if (!entry) attached = false;
   }
@@ -778,13 +768,7 @@ export function createParticleSystem(viewer, opts = {}) {
     if (disposed) return false;
     if (targetViewer !== undefined) {
       if (attached && targetViewer !== activeViewer) {
-        if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
-          rendererRef.removeCustomPass(renderId);
-          rendererRef.removeCustomPass(computeId);
-        } else if (activeViewer && typeof activeViewer.removeCustomPass === 'function') {
-          activeViewer.removeCustomPass(renderId);
-          activeViewer.removeCustomPass(computeId);
-        }
+        detach(renderId, computeId);
         attached = false;
         sharedParticleBuf = null;
         rendererRef = null;
@@ -794,7 +778,7 @@ export function createParticleSystem(viewer, opts = {}) {
     if (attached) return true;
     supported = checkWebGPUSupport(activeViewer);
     if (!supported) {
-      if (activeViewer) warnUnsupportedOnce(activeViewer);
+      if (activeViewer) sayUnsupported();
       return false;
     }
 
@@ -889,93 +873,36 @@ export function createParticleSystem(viewer, opts = {}) {
     attached = Boolean(computeEntry && renderEntry);
     if (!attached) {
       supported = false;
-      if (computeEntry && typeof activeViewer.removeCustomPass === 'function') {
-        activeViewer.removeCustomPass(computeId);
-      }
-      warnUnsupportedOnce(activeViewer);
+      if (computeEntry) detach(computeId);
+      sayUnsupported();
     }
     return attached;
   }
 
-  if (opts.autoAttach !== false) {
-    if (supported) {
-      attach();
-    } else if (activeViewer) {
-      warnUnsupportedOnce(activeViewer);
-    }
-  } else if (activeViewer && !supported) {
-    warnUnsupportedOnce(activeViewer);
-  }
+  if (opts.autoAttach !== false && supported) attach();
+  else if (activeViewer && !supported) sayUnsupported();
 
   function setOrigin(pos) {
-    if (disposed) return [...state.origin];
-    const next = normalizeVec3(pos, state.origin);
-    state.origin[0] = next[0];
-    state.origin[1] = next[1];
-    state.origin[2] = next[2];
+    if (!disposed) change({ origin: pos }, SETTINGS, 'setOrigin (particles)');
     return [...state.origin];
   }
 
   function burst(strength = 1.0) {
     if (disposed) return 0;
-    const s = Math.max(0.05, Number(strength) || 1.0);
-    pendingBurst = Math.max(pendingBurst, s);
+    if (!(Number.isFinite(strength) && strength > 0)) {
+      warnOnce(`burst (particles) needs a number above 0, got ${strength}. Nothing bursts.`);
+      return pendingBurst;
+    }
+    pendingBurst = Math.max(pendingBurst, strength);
     burstFlag = true;
     return pendingBurst;
   }
 
   function updateOptions(patch = {}) {
-    if (disposed || !patch || typeof patch !== 'object') return;
-    const prevBlend = state.blend;
-    warnUnknownKeys(patch, SETTING_KEYS, 'updateOptions (particles)');
-    if (patch.preset !== undefined) {
-      const nextPreset = validatePresetName(patch.preset);
-      const p = PARTICLE_PRESETS[nextPreset];
-      state.preset = nextPreset;
-      state.mode = p.mode;
-      state.blend = p.blend;
-      state.spread = [...p.spread];
-      state.gravity = [...p.gravity];
-      state.curlStrength = p.curlStrength;
-      state.speedMin = p.speedMin;
-      state.speedMax = p.speedMax;
-      state.drag = p.drag;
-      state.colorStart = [...p.colorStart];
-      state.colorEnd = [...p.colorEnd];
-      state.size = p.size;
-      state.lifeMin = p.lifeMin;
-      state.lifeMax = p.lifeMax;
-      state.hdrGain = p.hdrGain;
-      state.stretch = p.stretch;
-      state.softness = p.softness;
-      state.opacity = p.opacity;
-      state.growOverLife = p.growOverLife;
-      state.twinkle = p.twinkle;
-    }
-    if (patch.blend !== undefined) state.blend = validateBlendMode(patch.blend);
-    if (patch.origin !== undefined) setOrigin(patch.origin);
-    if (patch.spread !== undefined) state.spread = normalizeVec3(patch.spread, state.spread);
-    if (patch.gravity !== undefined) state.gravity = normalizeGravity(patch.gravity, state.gravity);
-    if (patch.curlStrength !== undefined) state.curlStrength = Number(patch.curlStrength);
-    if (patch.speedMin !== undefined) state.speedMin = Number(patch.speedMin);
-    if (patch.speedMax !== undefined) state.speedMax = Number(patch.speedMax);
-    if (patch.drag !== undefined) state.drag = Math.max(0, Number(patch.drag));
-    if (patch.colorStart !== undefined) state.colorStart = parseColorLinear(patch.colorStart, state.colorStart, 'updateOptions colorStart');
-    if (patch.colorEnd !== undefined) state.colorEnd = parseColorLinear(patch.colorEnd, state.colorEnd, 'updateOptions colorEnd');
-    if (patch.size !== undefined) state.size = Math.max(0.001, Number(patch.size));
-    if (patch.lifeMin !== undefined) state.lifeMin = Math.max(0.05, Number(patch.lifeMin));
-    if (patch.lifeMax !== undefined) state.lifeMax = Math.max(state.lifeMin + 0.01, Number(patch.lifeMax));
-    if (patch.hdrGain !== undefined) state.hdrGain = Math.max(0.01, Number(patch.hdrGain));
-    if (patch.stretch !== undefined) state.stretch = Math.max(0, Number(patch.stretch));
-    if (patch.softness !== undefined) state.softness = Math.max(0.01, Number(patch.softness));
-    if (patch.opacity !== undefined) state.opacity = Math.max(0, Math.min(1, Number(patch.opacity)));
-    if (patch.growOverLife !== undefined) state.growOverLife = Number(patch.growOverLife);
-    if (patch.twinkle !== undefined) state.twinkle = Math.max(0, Math.min(1, Number(patch.twinkle)));
-    if (patch.floorY !== undefined) state.floorY = normalizeFloorY(patch.floorY);
-
-    if (attached && state.blend !== prevBlend) {
-      rebuildRenderPass();
-    }
+    if (disposed) return;
+    const { blend } = state;
+    change(patch, SETTINGS, 'updateOptions (particles)');
+    if (attached && state.blend !== blend) rebuildRenderPass();
   }
 
   function pause() { state.paused = true; }
@@ -985,13 +912,7 @@ export function createParticleSystem(viewer, opts = {}) {
     if (disposed) return;
     disposed = true;
     attached = false;
-    if (rendererRef && typeof rendererRef.removeCustomPass === 'function') {
-      rendererRef.removeCustomPass(renderId);
-      rendererRef.removeCustomPass(computeId);
-    } else if (activeViewer && typeof activeViewer.removeCustomPass === 'function') {
-      activeViewer.removeCustomPass(renderId);
-      activeViewer.removeCustomPass(computeId);
-    }
+    detach(renderId, computeId);
     sharedParticleBuf = null;
     rendererRef = null;
   }
@@ -1016,37 +937,7 @@ export function createParticleSystem(viewer, opts = {}) {
     updateOptions,
     pause,
     resume,
-    getState: () => ({
-      id: sysId,
-      preset: state.preset,
-      mode: state.mode,
-      blend: state.blend,
-      count,
-      supported,
-      attached,
-      disposed,
-      paused: state.paused,
-      origin: [...state.origin],
-      spread: [...state.spread],
-      gravity: [...state.gravity],
-      curlStrength: state.curlStrength,
-      speedMin: state.speedMin,
-      speedMax: state.speedMax,
-      drag: state.drag,
-      colorStart: [...state.colorStart],
-      colorEnd: [...state.colorEnd],
-      size: state.size,
-      lifeMin: state.lifeMin,
-      lifeMax: state.lifeMax,
-      hdrGain: state.hdrGain,
-      stretch: state.stretch,
-      softness: state.softness,
-      opacity: state.opacity,
-      growOverLife: state.growOverLife,
-      twinkle: state.twinkle,
-      floorY: state.floorY,
-      pendingBurst,
-    }),
+    getState: () => ({ id: sysId, ...structuredClone(state), count, supported, attached, disposed, pendingBurst }),
     dispose,
   };
 }
@@ -1064,6 +955,23 @@ function setAudioParam(param, value, now) {
   }
 }
 
+/** Stop or unplug a node, whatever state it is in. */
+function quietly(node, ...calls) {
+  for (const call of calls) try { node?.[call](); } catch { /* it never started, has ended, or is unplugged: nothing is left to do */ }
+}
+
+const PANNING = /* @__PURE__ */ (() => oneOf(['HRTF', 'equalpower']))();
+const AUDIO_SETTINGS = /* @__PURE__ */ (() => ({ audioContext: ANYTHING, masterGain: numberFrom(0), panningModel: PANNING }))();
+const EMITTER_SETTINGS = /* @__PURE__ */ (() => ({
+  pos: TRIPLE, refDistance: numberFrom(0.01), maxDistance: numberFrom(0.01), rolloffFactor: numberFrom(0), distanceModel: oneOf(['linear', 'inverse', 'exponential']),
+  panningModel: PANNING, coneInnerAngle: numberFrom(0, 360), coneOuterAngle: numberFrom(0, 360), coneOuterGain: numberFrom(0, 1), gain: numberFrom(0),
+}))();
+const TONE_SETTINGS = /* @__PURE__ */ (() => ({
+  id: ANYTHING, pos: TRIPLE, frequency: numberFrom(0), detune: numberFrom(), type: oneOf(['sine', 'square', 'sawtooth', 'triangle']), duration: numberFrom(0.02),
+  attack: numberFrom(0), release: numberFrom(0), gain: numberFrom(0),
+}))();
+const BUFFER_SETTINGS = /* @__PURE__ */ (() => ({ loop: ANYTHING, playbackRate: numberFrom(0.05), gain: numberFrom(0), offset: numberFrom(0), duration: numberFrom(0.001) }))();
+
 function safeNormalizeVec3(v, fallback) {
   const len = Math.hypot(v[0], v[1], v[2]);
   if (len <= 1e-8) return [fallback[0], fallback[1], fallback[2]];
@@ -1080,11 +988,11 @@ function safeNormalizeVec3(v, fallback) {
  * @param {'HRTF'|'equalpower'} [opts.panningModel='HRTF']
  */
 export function createSpatialAudio(opts = {}) {
-  const defaultPanningModel = opts.panningModel ?? 'HRTF';
-  let ctx = opts.audioContext ?? null;
-  let ownsContext = !opts.audioContext;
+  const { audioContext, masterGain = 0.85, panningModel: defaultPanningModel = 'HRTF' } = readOptions(opts, AUDIO_SETTINGS, 'createSpatialAudio options');
+  let ctx = audioContext ?? null;
+  let ownsContext = !ctx;
   let masterGainNode = null;
-  let masterGainValue = Math.max(0, opts.masterGain ?? 0.85);
+  let masterGainValue = masterGain;
   let disposed = false;
 
   const emitters = new Map();
@@ -1108,7 +1016,8 @@ export function createSpatialAudio(opts = {}) {
       try {
         ctx = new Ctor();
         ownsContext = true;
-      } catch {
+      } catch (e) {
+        warnOnce(`createSpatialAudio: the browser gave no AudioContext (${e.message}). Nothing sounds.`);
         return null;
       }
     }
@@ -1190,18 +1099,11 @@ export function createSpatialAudio(opts = {}) {
   }
 
   function setListener(pos, forward, up) {
-    const p = normalizeVec3(pos, listenerState.pos);
-    const f = forward !== undefined && forward !== null
-      ? safeNormalizeVec3(normalizeVec3(forward, listenerState.forward), listenerState.forward)
-      : [...listenerState.forward];
-    const u = up !== undefined && up !== null
-      ? safeNormalizeVec3(normalizeVec3(up, listenerState.up), listenerState.up)
-      : [...listenerState.up];
-    listenerState.pos = p;
-    listenerState.forward = f;
-    listenerState.up = u;
+    const o = readOptions({ pos, forward, up }, { pos: TRIPLE, forward: DIRECTION, up: DIRECTION }, 'setListener (audio)');
+    if (o.pos) listenerState.pos = normalizeVec3(o.pos);
+    for (const key of ['forward', 'up']) if (o[key]) listenerState[key] = safeNormalizeVec3(o[key], listenerState[key]);
     applyListenerToContext();
-    return { pos: [...p], forward: [...f], up: [...u] };
+    return structuredClone(listenerState);
   }
 
   function createEmitter(id, emOpts = {}) {
@@ -1210,20 +1112,12 @@ export function createSpatialAudio(opts = {}) {
       removeEmitter(key);
     }
     const em = {
-      id: key,
-      pos: normalizeVec3(emOpts.pos, [0, 0, 0]),
-      refDistance: Math.max(0.01, emOpts.refDistance ?? 1.0),
-      maxDistance: Math.max(1.0, emOpts.maxDistance ?? 100.0),
-      rolloffFactor: Math.max(0, emOpts.rolloffFactor ?? 1.0),
-      distanceModel: emOpts.distanceModel ?? 'inverse',
-      panningModel: emOpts.panningModel ?? defaultPanningModel,
-      coneInnerAngle: emOpts.coneInnerAngle ?? 360,
-      coneOuterAngle: emOpts.coneOuterAngle ?? 360,
-      coneOuterGain: emOpts.coneOuterGain ?? 0,
-      gain: Math.max(0, emOpts.gain ?? 1.0),
-      panner: null,
-      gainNode: null,
+      id: key, refDistance: 1, maxDistance: 100, rolloffFactor: 1, distanceModel: 'inverse', panningModel: defaultPanningModel,
+      coneInnerAngle: 360, coneOuterAngle: 360, coneOuterGain: 0, gain: 1,
+      ...readOptions(emOpts, EMITTER_SETTINGS, `createEmitter("${key}")`),
+      panner: null, gainNode: null,
     };
+    em.pos = normalizeVec3(em.pos, [0, 0, 0]);
 
     emitters.set(key, em);
     if (ensureContext()) {
@@ -1235,7 +1129,7 @@ export function createSpatialAudio(opts = {}) {
       get pos() { return [...em.pos]; },
       setPos: (nextPos) => updateEmitterPos(key, nextPos),
       setGain: (g) => {
-        em.gain = Math.max(0, Number(g) || 0);
+        em.gain = readOptions({ gain: g }, EMITTER_SETTINGS, `emitter "${key}" setGain`).gain ?? em.gain;
         if (em.gainNode && ctx) setAudioParam(em.gainNode.gain, em.gain, ctx.currentTime ?? 0);
       },
       playTone: (toneOpts) => playTone(key, toneOpts),
@@ -1247,10 +1141,7 @@ export function createSpatialAudio(opts = {}) {
   function updateEmitterPos(id, pos) {
     const em = emitters.get(String(id));
     if (!em) return false;
-    const next = normalizeVec3(pos, em.pos);
-    em.pos[0] = next[0];
-    em.pos[1] = next[1];
-    em.pos[2] = next[2];
+    em.pos = normalizeVec3(readOptions({ pos }, EMITTER_SETTINGS, `emitter "${id}" setPos`).pos, em.pos);
     applyEmitterPosToNode(em);
     return true;
   }
@@ -1259,49 +1150,56 @@ export function createSpatialAudio(opts = {}) {
     const key = String(id);
     const em = emitters.get(key);
     if (!em) return false;
-    try { em.gainNode?.disconnect(); } catch {}
-    try { em.panner?.disconnect(); } catch {}
+    quietly(em.gainNode, 'disconnect');
+    quietly(em.panner, 'disconnect');
     em.gainNode = null;
     em.panner = null;
     emitters.delete(key);
     return true;
   }
 
-  function resolveEmitterForPlay(idOrOpts, maybeOpts) {
-    if (idOrOpts && typeof idOrOpts === 'object') {
-      const key = String(idOrOpts.id ?? '__default__');
-      if (!emitters.has(key)) createEmitter(key, { pos: idOrOpts.pos ?? [0, 0, 0] });
-      else if (idOrOpts.pos) updateEmitterPos(key, idOrOpts.pos);
-      return { em: emitters.get(key), opts: idOrOpts };
-    }
-    const key = String(idOrOpts ?? '__default__');
-    if (!emitters.has(key)) createEmitter(key, {});
-    return { em: emitters.get(key), opts: maybeOpts ?? {} };
+  function emitterFor(id, pos) {
+    const key = String(id ?? '__default__');
+    if (!emitters.has(key)) createEmitter(key, { pos });
+    else if (pos) updateEmitterPos(key, pos);
+    return emitters.get(key);
+  }
+
+  /** The context to play in, woken up, or null where nothing can sound. */
+  function wakeUp(em, makes) {
+    const ac = ensureContext();
+    if (!ac || !em.gainNode || typeof ac[makes] !== 'function') return null;
+    if (ac.state === 'suspended' && typeof ac.resume === 'function') ac.resume().catch(() => { /* sound is allowed after a click; resume() tells when it is */ });
+    return ac;
+  }
+
+  /** Let a source play until it ends or is stopped. */
+  function track(source, after) {
+    activeSources.add(source);
+    const end = () => { activeSources.delete(source); quietly(source, 'disconnect'); quietly(after, 'disconnect'); };
+    source.onended = end;
+    return () => { quietly(source, 'stop'); end(); };
   }
 
   function playTone(idOrOpts, toneOpts = {}) {
     if (disposed) return { playing: false, stop() {} };
-    const { em, opts: t } = resolveEmitterForPlay(idOrOpts, toneOpts);
-    const ac = ensureContext();
-    if (!ac || !em.gainNode || typeof ac.createOscillator !== 'function') {
-      return { playing: false, headless: true, emitterId: em.id, stop() {} };
-    }
-
-    if (ac.state === 'suspended' && typeof ac.resume === 'function') {
-      ac.resume().catch(() => {});
-    }
+    const given = idOrOpts && typeof idOrOpts === 'object' ? idOrOpts : { ...toneOpts, id: idOrOpts };
+    const t = readOptions(given, TONE_SETTINGS, 'playTone options');
+    const em = emitterFor(t.id, t.pos);
+    const ac = wakeUp(em, 'createOscillator');
+    if (!ac) return { playing: false, headless: true, emitterId: em.id, stop() {} };
 
     const now = ac.currentTime ?? 0;
-    const duration = Math.max(0.02, t.duration ?? 0.35);
+    const duration = t.duration ?? 0.35;
     const attack = Math.min(duration * 0.45, Math.max(0.004, t.attack ?? 0.015));
     const release = Math.min(duration * 0.65, Math.max(0.01, t.release ?? Math.min(0.12, duration * 0.4)));
     const peakGain = Math.max(0.0001, t.gain ?? 0.35);
 
     const osc = ac.createOscillator();
     osc.type = t.type ?? 'sine';
-    osc.frequency.setValueAtTime(Math.max(20, t.frequency ?? 440), now);
+    osc.frequency.setValueAtTime(t.frequency ?? 440, now);
     if (t.detune !== undefined && osc.detune) {
-      osc.detune.setValueAtTime(Number(t.detune), now);
+      osc.detune.setValueAtTime(t.detune, now);
     }
 
     const env = ac.createGain();
@@ -1313,19 +1211,7 @@ export function createSpatialAudio(opts = {}) {
     osc.connect(env);
     env.connect(em.gainNode);
 
-    const stop = () => {
-      activeSources.delete(osc);
-      try { osc.stop(); } catch {}
-      try { osc.disconnect(); } catch {}
-      try { env.disconnect(); } catch {}
-    };
-
-    activeSources.add(osc);
-    osc.onended = () => {
-      activeSources.delete(osc);
-      try { osc.disconnect(); } catch {}
-      try { env.disconnect(); } catch {}
-    };
+    const stop = track(osc, env);
     osc.start(now);
     osc.stop(now + duration + 0.02);
 
@@ -1334,57 +1220,30 @@ export function createSpatialAudio(opts = {}) {
 
   function playBuffer(id, audioBuffer, playOpts = {}) {
     if (disposed || !audioBuffer) return { playing: false, stop() {} };
-    const key = String(id ?? '__default__');
-    if (!emitters.has(key)) createEmitter(key, {});
-    const em = emitters.get(key);
-    const ac = ensureContext();
-    if (!ac || !em.gainNode || typeof ac.createBufferSource !== 'function') {
-      return { playing: false, headless: true, emitterId: em.id, stop() {} };
-    }
-
-    if (ac.state === 'suspended' && typeof ac.resume === 'function') {
-      ac.resume().catch(() => {});
-    }
+    const o = readOptions(playOpts, BUFFER_SETTINGS, 'playBuffer options');
+    const em = emitterFor(id);
+    const ac = wakeUp(em, 'createBufferSource');
+    if (!ac) return { playing: false, headless: true, emitterId: em.id, stop() {} };
 
     const src = ac.createBufferSource();
     src.buffer = audioBuffer;
-    src.loop = Boolean(playOpts.loop);
-    if (playOpts.playbackRate !== undefined && src.playbackRate) {
-      src.playbackRate.value = Math.max(0.05, Number(playOpts.playbackRate));
-    }
+    src.loop = Boolean(o.loop);
+    if (o.playbackRate !== undefined && src.playbackRate) src.playbackRate.value = o.playbackRate;
 
     const gainNode = ac.createGain();
-    gainNode.gain.value = Math.max(0, playOpts.gain ?? 1.0);
+    gainNode.gain.value = o.gain ?? 1;
     src.connect(gainNode);
     gainNode.connect(em.gainNode);
 
-    const stop = () => {
-      activeSources.delete(src);
-      try { src.stop(); } catch {}
-      try { src.disconnect(); } catch {}
-      try { gainNode.disconnect(); } catch {}
-    };
-
-    activeSources.add(src);
-    src.onended = () => {
-      activeSources.delete(src);
-      try { src.disconnect(); } catch {}
-      try { gainNode.disconnect(); } catch {}
-    };
-
+    const stop = track(src, gainNode);
     const now = ac.currentTime ?? 0;
-    const offset = Math.max(0, playOpts.offset ?? 0);
-    if (playOpts.duration !== undefined) {
-      src.start(now, offset, Math.max(0.001, playOpts.duration));
-    } else {
-      src.start(now, offset);
-    }
+    src.start(now, o.offset ?? 0, ...(o.duration === undefined ? [] : [o.duration]));
 
     return { playing: true, emitterId: em.id, source: src, stop };
   }
 
   function setMasterGain(value) {
-    masterGainValue = Math.max(0, Number(value) || 0);
+    masterGainValue = readOptions({ masterGain: value }, AUDIO_SETTINGS, 'setMasterGain').masterGain ?? masterGainValue;
     if (masterGainNode && ctx) {
       setAudioParam(masterGainNode.gain, masterGainValue, ctx.currentTime ?? 0);
     }
@@ -1393,14 +1252,14 @@ export function createSpatialAudio(opts = {}) {
   async function resume() {
     const ac = ensureContext();
     if (ac && typeof ac.resume === 'function') {
-      try { await ac.resume(); return true; } catch { return false; }
+      try { await ac.resume(); return true; } catch { return false; /* the caller is told, and can try again after a click */ }
     }
     return false;
   }
 
   async function suspend() {
     if (ctx && typeof ctx.suspend === 'function') {
-      try { await ctx.suspend(); return true; } catch { return false; }
+      try { await ctx.suspend(); return true; } catch { return false; /* the caller is told */ }
     }
     return false;
   }
@@ -1409,18 +1268,15 @@ export function createSpatialAudio(opts = {}) {
     if (disposed) return;
     disposed = true;
     for (const src of [...activeSources]) {
-      try { src.stop(); } catch {}
-      try { src.disconnect(); } catch {}
+      quietly(src, 'stop', 'disconnect');
     }
     activeSources.clear();
     for (const id of [...emitters.keys()]) {
       removeEmitter(id);
     }
-    try { masterGainNode?.disconnect(); } catch {}
+    quietly(masterGainNode, 'disconnect');
     masterGainNode = null;
-    if (ownsContext && ctx && typeof ctx.close === 'function') {
-      try { ctx.close().catch(() => {}); } catch {}
-    }
+    if (ownsContext) ctx?.close?.().catch(() => { /* it is closed already */ });
     ctx = null;
   }
 

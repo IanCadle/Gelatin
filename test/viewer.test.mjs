@@ -310,12 +310,12 @@ test('renderToTexture() draws a camera into a texture and leaves the screen alon
   assert.deepEqual([tex.width, tex.height, tex.format], [128, 64, 'rgba8unorm']);
   assert.ok(log.calls.some((c) => c.pass.colorAttachments?.[0]?.view?.tex === tex));
   assert.deepEqual(v.project('b'), before);
-  assert.equal(v.setTexture('red', 'baseColor', tex), true);
+  assert.equal(v.setTexture('red', 'baseColorTexture', tex), true);
   await v.whenTexturesReady(); await v.advance(0);
   // A mirror is drawn again every so often: the texture stays, and its picture is copied again.
   assert.equal(v.renderToTexture(above, { width: 128, height: 64, texture: tex }), tex);
   tex.content.set('0/0', 'second picture');
-  v.setTexture('red', 'baseColor', tex); await v.advance(0); log.calls.length = 0; await v.advance(0);
+  v.setTexture('red', 'baseColorTexture', tex); await v.advance(0); log.calls.length = 0; await v.advance(0);
   assert.match(JSON.stringify(drawnObjects(log.calls)), /second picture/);
   const larger = v.renderToTexture(above, { width: 256, height: 64, texture: tex });
   assert.notEqual(larger, tex);
@@ -327,6 +327,6 @@ test('renderToTexture() draws a camera into a texture and leaves the screen alon
   assert.deepEqual([made.width, made.height, made.rgba.length], [32, 16, 2048]);
   const at = (8 * 32 + 16) * 4;
   assert.ok(made.rgba[at] > made.rgba[at + 1] * 1.5, 'the red box is in the middle');
-  assert.equal(s.setTexture('red', 'baseColor', made), true);
+  assert.equal(s.setTexture('red', 'baseColorTexture', made), true);
   s.dispose();
 });

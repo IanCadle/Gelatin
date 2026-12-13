@@ -21,9 +21,9 @@ const AOV_NAMES = Object.keys(AOV_MODES);
 const KINDS = ['compute', 'render', 'shadow', 'pick'];
 
 const KNOWN_OPTIONS = new Set([
-  'quality', 'shadowSize', 'softwareMaxDim', 'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa',
+  'shadowSize', 'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa',
   'shadows', 'pbrTexSize', 'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'width', 'height', 'onDeviceLost',
-  'onDeviceRestored', 'onNeedsFrame', 'picking', 'debug', 'maxDpr',
+  'onDeviceRestored', 'onNeedsFrame',
 ]);
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
@@ -251,10 +251,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   /** Light the scene with an HDR picture, or stop doing so with null. Resolves to the loaded environment, or null. */
   setHDRI(source, opts = {}) {
-    const { hdriIntensity, hdriRotation, hdriBackground, intensity, rotation, background, ...bake } = opts;
-    this._settings.environment = normalizeEnvironment({
-      hdri: source ?? null, hdriIntensity: hdriIntensity ?? intensity, hdriRotation: hdriRotation ?? rotation, hdriBackground: hdriBackground ?? background,
-    }, this._settings.environment);
+    const { intensity, rotation, background, ...bake } = opts;
+    this._settings.environment = normalizeEnvironment({ hdri: source ?? null, hdriIntensity: intensity, hdriRotation: rotation, hdriBackground: background }, this._settings.environment);
     this._hdriOptions = bake;
     return this._loadHdri();
   }

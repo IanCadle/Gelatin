@@ -64,6 +64,8 @@ export interface OrbitCameraOptions extends CameraPose {
   damping?: number;
   enableAovHotkeys?: boolean;
   reducedMotion?: boolean;
+  /** Gets what is wrong with a setting or a pose, as text. Left out, it goes to the console. */
+  onWarning?: (message: string) => void;
 }
 
 export interface OrbitCameraCallbacks {
@@ -108,7 +110,7 @@ export declare class OrbitCameraController {
   frameBounds(
     boundsInput: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null,
     padding?: number,
-    opts?: { aspect?: number; yaw?: number; pitch?: number; animate?: boolean; saveHome?: boolean },
+    opts?: { aspect?: number; yaw?: number; pitch?: number; includeWater?: boolean; animate?: boolean; saveHome?: boolean },
   ): CameraState;
   orbit(deltaYaw: number, deltaPitch: number): void;
   zoom(factor: number): void;
@@ -309,7 +311,6 @@ export interface MountViewerOptions {
   ariaLabel?: string;
   debug?: boolean;
   alphaMode?: 'opaque' | 'premultiplied';
-  picking?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
@@ -343,17 +344,7 @@ export interface ViewerHandle extends SceneEdits {
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   add(object: RenderObjectInput): boolean;
-  /** Another name for `add`. */
-  addObject(object: RenderObjectInput): boolean;
   remove(ref: string | number): boolean;
-  /** Another name for `remove`. */
-  removeObject(ref: string | number): boolean;
-  /** Another name for `setMesh`. */
-  updateMesh: SceneEdits['setMesh'];
-  /** Another name for `setTexture`. */
-  updateTexture: SceneEdits['setTexture'];
-  /** Another name for `updateTransform`. */
-  updateObjectTransform: SceneEdits['updateTransform'];
   setLights(lights: readonly LightDesc[]): void;
   updateLights(lights: readonly LightDesc[]): void;
   updateLights(index: number, light: Partial<LightDesc>): boolean;
@@ -362,8 +353,6 @@ export interface ViewerHandle extends SceneEdits {
   setAOVMode(mode: AOVModeName | number): void;
 
   pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
-  /** Another name for `pickAt`. */
-  pick(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
 
   /**
    * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
@@ -408,8 +397,8 @@ export interface ViewerHandle extends SceneEdits {
   removeCustomPass(id: string): void;
   clearCustomPasses(): void;
 
-  /** Point the camera at the scene, at given bounds, or at the scene with another padding. */
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+  /** Point the camera at the scene, at an object (its id or name), at given bounds, or at the scene with another padding. Null for an unknown object. */
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   getCamera(): CameraState;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   getTelemetry(): ViewerTelemetry;
@@ -431,7 +420,7 @@ export interface GelatinViewerElement extends HTMLElement {
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   setAOVMode(mode: AOVModeName | number): void;
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
 }
 

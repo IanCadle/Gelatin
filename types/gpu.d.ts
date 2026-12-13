@@ -261,40 +261,33 @@ export interface CustomPickPassDesc extends CustomPipelineDesc {
 }
 export type CustomPickPassHandle = CustomPassHandle<'pick', CustomPickPassDesc, GPURenderPipeline | null>;
 
-/** Dynamic point, spot, or directional light supported by the Forward+ clustered lighting pipeline (up to 256 lights). */
+/** A light besides the sun. Up to 256 in a scene, on WebGPU only. */
 export interface LightDesc {
-  type?: 'point' | 'spot' | 'directional' | (string & {});
+  id?: string;
+  name?: string;
+  /** Left out: `'spot'` with a `dir`, else `'point'`. */
+  type?: 'point' | 'spot' | 'directional';
+  /** Default `[0, 5, 0]`. A directional light has none. */
   pos?: Vec3Input;
-  position?: Vec3Input;
+  /** Way the light shines, for spot and directional lights. Default straight down. */
+  dir?: Vec3Input;
   color?: ColorInput;
+  /** Default 10. */
   intensity?: number;
-  power?: number;
   /** Metres. Left out, the light reaches as far as it can still be seen. */
   range?: number;
+  /** Size of the lamp in metres, for soft highlights (default 0.25). */
   radius?: number;
-  /** Spot or directional light world direction. */
-  dir?: Vec3Input;
-  direction?: Vec3Input;
-  /** Inner cone half-angle in radians (spot light). */
+  /** Half angle in radians within which a spot light is at full strength. Default 0.65 of `outerCone`. */
   innerCone?: number;
-  /** Outer cone half-angle in radians (spot light). */
+  /** Half angle in radians where a spot light ends (default 0.45). */
   outerCone?: number;
-  innerAngle?: number;
-  outerAngle?: number;
-  angle?: number;
-  spot?: { innerConeAngle?: number; outerConeAngle?: number };
+  /** False turns the light off. */
   enabled?: boolean;
   /** Point and spot lights. Twelve shadow maps are shared: a spot takes one, a point light six. */
   castShadow?: boolean;
-}
-
-export interface PointLightDesc extends LightDesc {
-  type?: 'point';
-}
-
-export interface SpotLightDesc extends LightDesc {
-  type: 'spot';
-  dir: Vec3Input;
+  /** The glTF node an imported light came from. */
+  nodeIndex?: number;
 }
 
 /** Picture for a material texture slot: a URL, encoded bytes, raw pixels `{ rgba, width, height }`, an image, or a glTF texture reference. */
@@ -433,7 +426,6 @@ export interface WebGpuCinemaRendererOptions {
   shadowSize?: number;
   powerPreference?: 'high-performance' | 'low-power';
   alphaMode?: 'opaque' | 'premultiplied';
-  picking?: boolean;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
   onDeviceRestored?: () => void;
   /** A shader or picture that a frame was waiting for has arrived: draw again. Until then its object is left out, or shows its old picture. */
@@ -607,10 +599,8 @@ export interface HdriOptions {
   /** Radians. */
   rotation?: number;
   background?: boolean;
-  hdriIntensity?: number;
-  hdriRotation?: number;
-  hdriBackground?: boolean;
-  size?: number;
+  /** Width of the baked picture in pixels, or `[width, height]`. Left out, it follows the source. */
+  size?: number | readonly [number, number];
 }
 
 export interface RenderFrameOptions {
@@ -812,7 +802,21 @@ export declare function sampleOceanState(x: number, z: number, time?: number, wi
 export declare function isHDR(bytes: ArrayBuffer | Uint8Array): boolean;
 export declare function parseHDR(input: ArrayBuffer | Uint8Array): HdriImageData & { data: Float32Array; exposure: number; gamma: number };
 export declare function encodeHDR(width: number, height: number, rgbaFloat32: Float32Array): Uint8Array;
-export declare function createProceduralStudioHDRI(width?: number, height?: number, opts?: Record<string, unknown>): { width: number; height: number; data: Float32Array };
+/** Brightness of each lamp in the studio. */
+export interface StudioHdriSettings {
+  /** Times everything (default 1). */
+  exposure?: number;
+  /** Default 15. */
+  keyIntensity?: number;
+  /** Default 6.5. */
+  fillIntensity?: number;
+  /** Default 9.5. */
+  rimIntensity?: number;
+  /** Default 8. */
+  sunIntensity?: number;
+}
+
+export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
 export declare function float32ToFloat16Array(f32: Float32Array): Uint16Array;
 export declare function createDefaultHdriFallback(device: GPUDevice): HdriEnvironment;
 export declare function createHdriEnvironment(device: GPUDevice, source: HdriSource, opts?: { size?: number }): Promise<HdriEnvironment>;

@@ -121,7 +121,7 @@ export interface ParticleSystemHandle {
   attach(viewer?: ViewerHandle | WebGpuCinemaRenderer | null): boolean;
   setOrigin(pos: NumericArray | { x?: number; y?: number; z?: number }): Vec3;
   burst(strength?: number): number;
-  updateOptions(patch: Partial<ParticleSystemOptions>): void;
+  updateOptions(patch: Omit<ParticleSystemOptions, 'id' | 'count' | 'seed' | 'autoAttach'>): void;
   pause(): void;
   resume(): void;
   getState(): ParticleSystemState;

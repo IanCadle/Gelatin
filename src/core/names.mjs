@@ -72,3 +72,37 @@ export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = nul
   }
   return unknown;
 }
+
+// Rules for readOptions(): what a value must be, as a test and as words that follow "needs".
+export const ANYTHING = /* @__PURE__ */ Object.freeze([() => true, '']);
+export const TRIPLE = /* @__PURE__ */ Object.freeze([(v) => v?.length >= 3 && [0, 1, 2].every((i) => Number.isFinite(v[i])), 'three numbers']);
+export const DIRECTION = /* @__PURE__ */ Object.freeze([(v) => TRIPLE[0](v) && Math.hypot(v[0], v[1], v[2]) > 0, 'three numbers that are not all 0']);
+export function numberFrom(min = -Infinity, max = Infinity) {
+  const range = min === -Infinity ? '' : max === Infinity ? ` of at least ${min}` : ` from ${min} to ${max}`;
+  return [(v) => Number.isFinite(v) && v >= min && v <= max, `a number${range}`];
+}
+export const oneOf = (names) => [(v) => names.includes(v), `one of ${names.join(', ')}`, names];
+
+const shown = (v) => {
+  if (typeof v === 'string') return `"${v}"`;
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) return `[${Array.from(v).slice(0, 4).join(', ')}]`;
+  return v && typeof v === 'object' ? 'an object' : String(v);
+};
+
+/**
+ * The settings in `obj` that can be used. `rules` has one rule per known key. Every other key, and every value that its rule
+ * refuses, is named once with `say` and left out, so that the default or the value before it stays. So is undefined and null.
+ */
+export function readOptions(obj, rules, where, removed = null, say = warnOnce) {
+  const good = {};
+  if (obj == null) return good;
+  if (typeof obj !== 'object') { say(`${where} needs an object, got ${shown(obj)}.`); return good; }
+  warnUnknownKeys(obj, Object.keys(rules), (_code, text, key) => say(`${where}: "${key}" ${text}`), removed);
+  for (const [key, [fits, words, names]] of Object.entries(rules)) {
+    const value = obj[key];
+    if (value == null) continue;
+    if (fits(value)) good[key] = value;
+    else say(`${where}: ${key} needs ${words}, got ${shown(value)}. This is ignored.${names ? didYouMean(value, names) : ''}`);
+  }
+  return good;
+}

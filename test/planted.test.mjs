@@ -80,7 +80,7 @@ test('memory comes back after adding and removing morphing objects, and after re
     const round = async (i) => {
       for (let k = 0; k < 8; k++) v.add(at(`f${i}_${k}`, [k, 0, 0], { mesh: face, material: { id: `t${i}_${k}`, color: '#fff', baseColorTexture: picture(20 + i * 8 + k) } }));
       for (let k = 0; k < 40; k++) v.setMesh('a', geom.sphere(0.5 + k / 50 + i, 24, 16));
-      v.setTexture('photo', 'baseColor', picture(100 + i));
+      v.setTexture('photo', 'baseColorTexture', picture(100 + i));
       await settle();
       for (let k = 0; k < 8; k++) v.remove(`f${i}_${k}`);
       await settle();

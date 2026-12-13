@@ -5,7 +5,7 @@ import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL } from '../gpu/pbr-include.mjs';
 import { extractReversedZFrustumPlanes } from '../gpu/frustum.mjs';
 import { packMaterialGpu } from '../gpu/material-pack.mjs';
 import { MaterialTextures, TEXTURE_SLOTS } from '../gpu/material-textures.mjs';
-import { clamp, mat4, normalizeMaterial, normalizeTransform, parseColorLinear, resolveUniquePickId, warnOnce, warnUnknownKeys } from '../core/index.mjs';
+import { ANYTHING, clamp, mat4, normalizeMaterial, normalizeTransform, numberFrom, oneOf, parseColorLinear, readOptions, resolveUniquePickId, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 
 export const MESHLET_DESC_BYTES = 80;           // 5 x vec4
 export const MESHLET_INSTANCE_BYTES = 96;       // 6 x vec4
@@ -953,20 +953,20 @@ function runQemLodChain(vDataIn, vCount0, lod0IdxArr, lod0Tris, objCx, objCy, ob
   return { vData, vCount };
 }
 
+const BUILD_SETTINGS = /* @__PURE__ */ (() => ({ maxTrisPerMeshlet: numberFrom(4, 128), maxLodLevels: numberFrom(1, 8), targetReduction: numberFrom(0.25, 0.75) }))();
+
 /**
  * Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG
  * using Garland-Heckbert Quadric Error Metric (QEM) edge-collapse simplification.
  * Returns zero-copy flat typed arrays ready for direct WebGPU storage buffer upload.
  */
-const BUILD_MESHLET_KNOWN_KEYS = new Set(['maxTrisPerMeshlet', 'maxLodLevels', 'targetReduction']);
-
-export function buildMeshletHierarchy(mesh, opts = {}) {
+export function buildMeshletHierarchy(mesh, settings = {}) {
   const t0 = performance.now();
-  if (opts && typeof opts === 'object') warnUnknownKeys(opts, BUILD_MESHLET_KNOWN_KEYS, 'buildMeshletHierarchy');
-  const maxTris = clamp((opts.maxTrisPerMeshlet ?? 64) | 0, 4, 128);
-  const maxLodLevels = clamp((opts.maxLodLevels ?? 7) | 0, 1, 8);
+  const opts = readOptions(settings, BUILD_SETTINGS, 'buildMeshletHierarchy');
+  const maxTris = (opts.maxTrisPerMeshlet ?? 64) | 0;
+  const maxLodLevels = (opts.maxLodLevels ?? 7) | 0;
   const hasCustomRed = opts.targetReduction !== undefined;
-  const targetReduction = clamp(Number(opts.targetReduction ?? 0.5), 0.25, 0.75);
+  const targetReduction = opts.targetReduction ?? 0.5;
 
   const pos = mesh?.positions;
   if (!pos || pos.length < 9) throw new Error('buildMeshletHierarchy requires mesh.positions (>= 3 vertices).');
@@ -1238,20 +1238,26 @@ function computeBatchWorldBounds(assets, batchData) {
 // CPU Reference Evaluator (Exact 1:1 2-Stage Mirror of GPU Object + Cluster Cull)
 // ============================================================================
 
-export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = {}, opts = {}) {
+const CUT_SETTINGS = /* @__PURE__ */ (() => ({
+  errorThresholdPx: numberFrom(0), enableConeCull: ANYTHING, enableFrustumCull: ANYTHING, enableLodCut: ANYTHING, forcedLod: numberFrom(-1, 7), maxDrawDist: numberFrom(0),
+  cullMode: oneOf(['none', 'front', 'back']),
+}))();
+
+export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = {}, settings = {}) {
+  const opts = readOptions(settings, { ...CUT_SETTINGS, width: numberFrom(1), height: numberFrom(1) }, 'evaluateMeshletCutCPU');
   const assets = Array.isArray(assetOrAssets) ? assetOrAssets : [assetOrAssets];
   const width = camera.width ?? opts.width ?? 1280, height = camera.height ?? opts.height ?? 720;
   const { vp, eye: camPos, isOrtho, projScale } = readCamera(camera, width, height);
   const planes = new Float32Array(24);
   extractReversedZFrustumPlanes(vp, planes);
 
-  const thresh = Math.max(0, Number(opts.errorThresholdPx ?? 1.5));
+  const thresh = opts.errorThresholdPx ?? 1.5;
   const cullMode = opts.cullMode ?? 'back';
   const useFrustum = opts.enableFrustumCull !== false;
   const useCone = opts.enableConeCull !== false && cullMode === 'back' && !isOrtho;
   const useLod = opts.enableLodCut !== false;
   const forcedLod = opts.forcedLod != null ? (opts.forcedLod | 0) : -1;
-  const maxDrawDist = Math.max(0, Number(opts.maxDrawDist ?? 0));
+  const maxDrawDist = opts.maxDrawDist ?? 0;
 
   const assetStarts = new Uint32Array(assets.length);
   let cursorM = 0, maxLods = 1;
@@ -1392,18 +1398,14 @@ function buildMeshletFieldRenderWgsl(fieldWgsl) {
 // On the graphics card (`attachMeshletRuntime`)
 // ============================================================================
 
-function resolveVizMode(m) {
-  if (typeof m === 'number') return clamp(m | 0, 0, 2);
-  const s = String(m || 'beauty').toLowerCase();
-  return s === 'clusters' || s === 'meshlets' || s === 'nanite' ? 1 : (s === 'lod' || s === 'heatmap' ? 2 : 0);
-}
+const VIZ_MODES = ['beauty', 'clusters', 'lod'];
+const ATTACH_SETTINGS = /* @__PURE__ */ (() => ({
+  ...CUT_SETTINGS, id: ANYTHING, assets: ANYTHING, instances: ANYTHING, materials: ANYTHING, useSceneMaterials: ANYTHING, castShadow: ANYTHING, occlusionCulling: ANYTHING,
+  doubleSided: ANYTHING, maxVisibleClusters: numberFrom(1),
+  vizMode: [(v) => VIZ_MODES.includes(v) || VIZ_MODES[v] !== undefined, `one of ${VIZ_MODES.join(', ')}, or its place in that list`, VIZ_MODES],
+}))();
 
 let _nextMeshletRuntimeId = 1;
-const ATTACH_KEYS = [
-  'id', 'assets', 'asset', 'instances', 'materials', 'useSceneMaterials', 'vizMode',
-  'errorThresholdPx', 'enableConeCull', 'enableFrustumCull', 'enableLodCut', 'forcedLod',
-  'maxDrawDist', 'castShadow', 'occlusionCulling', 'cullMode', 'doubleSided', 'maxVisibleClusters',
-];
 const NO_STATS = { visibleClusters: 0, visibleTriangles: 0, cullPercent: 0, drawCalls: 0, culledFrustum: 0, culledCone: 0, culledLod: 0, culledOcclusion: 0, perLodVisible: [0, 0, 0, 0], overflow: 0, droppedTiles: 0 };
 
 /** The vertices, triangles and clusters of several assets one after another, with their offsets moved along. */
@@ -1444,9 +1446,8 @@ function sharedField(looks, id) {
  */
 export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = null) {
   const asList = (a) => (Array.isArray(a) ? a : a ? [a] : []);
-  const opts = maybeOpts ? { ...maybeOpts, assets: assetOrOpts } : Array.isArray(assetOrOpts) || assetOrOpts?.vertexData ? { assets: assetOrOpts } : assetOrOpts ?? {};
-  warnUnknownKeys(opts, ATTACH_KEYS, 'attachMeshletRuntime');
-  const assets = asList(opts.assets ?? opts.asset);
+  const opts = readOptions(maybeOpts ? { ...maybeOpts, assets: assetOrOpts } : Array.isArray(assetOrOpts) || assetOrOpts?.vertexData ? { assets: assetOrOpts } : assetOrOpts, ATTACH_SETTINGS, 'attachMeshletRuntime', { asset: 'assets' });
+  const assets = asList(opts.assets);
   if (!assets.length) throw new Error('attachMeshletRuntime requires opts.assets.');
 
   const id = String(opts.id ?? `meshlet_${_nextMeshletRuntimeId++}`), cullId = `${id}-cull`, drawId = `${id}-draw`, shadowId = `${id}_shadow`, pickId = `${id}_pick`;
@@ -1455,11 +1456,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const own = opts.materials?.length ? opts.materials.map((source, i) => ({ source, look: normalizeMaterial(source), label: String(source.id ?? source.name ?? `${id}[${i}]`), textures: null, oldTextures: null, images: null })) : null;
   const useSceneMaterials = opts.useSceneMaterials ?? !own;
   const state = {
-    vizMode: resolveVizMode(opts.vizMode), errorThresholdPx: Math.max(0, Number(opts.errorThresholdPx ?? 1.5)),
+    vizMode: 0, errorThresholdPx: opts.errorThresholdPx ?? 1.5,
     enableConeCull: opts.enableConeCull !== false, enableFrustumCull: opts.enableFrustumCull !== false, enableLodCut: opts.enableLodCut !== false,
-    forcedLod: opts.forcedLod != null ? (opts.forcedLod | 0) : -1, maxDrawDist: Math.max(0, Number(opts.maxDrawDist ?? 0)),
+    forcedLod: opts.forcedLod != null ? (opts.forcedLod | 0) : -1, maxDrawDist: opts.maxDrawDist ?? 0,
     castShadow: opts.castShadow !== false, occlusionCulling: Boolean(opts.occlusionCulling), useSceneMaterials,
   };
+  /** Change one setting, or keep it when the value cannot be used. */
+  const set = (key, value, where) => { const good = readOptions({ [key]: value }, ATTACH_SETTINGS, where)[key]; if (good !== undefined) state[key] = key === 'vizMode' && typeof good === 'string' ? VIZ_MODES.indexOf(good) : good; return state[key]; };
+  set('vizMode', opts.vizMode, 'attachMeshletRuntime');
   const pack = (list) => packInstancesBatch(assets, all.starts, list, !useSceneMaterials, id);
 
   let batch = pack(opts.instances), disposed = false, attached = false, reading = false, depthAsked = false;
@@ -1720,12 +1724,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     async whenTexturesReady() { await textures?.ready; },
     /** Textures that could not be loaded: `{ materialId, slot, url, error }`. */
     getLoadErrors() { return [...(textures?.errors ?? [])]; },
-    setVizMode(mode) { return (state.vizMode = resolveVizMode(mode)); },
-    setErrorThreshold(px) { return (state.errorThresholdPx = Math.max(0, Number(px) || 0)); },
+    setVizMode(mode) { return set('vizMode', mode, 'setVizMode'); },
+    setErrorThreshold(px) { return set('errorThresholdPx', px, 'setErrorThreshold'); },
     setConeCull(enabled) { return (state.enableConeCull = Boolean(enabled)); },
     setFrustumCull(enabled) { return (state.enableFrustumCull = Boolean(enabled)); },
     setLodCut(enabled) { return (state.enableLodCut = Boolean(enabled)); },
-    setForcedLod(lod) { return (state.forcedLod = lod == null ? -1 : (lod | 0)); },
+    setForcedLod(lod) { return set('forcedLod', lod ?? -1, 'setForcedLod'); },
     setCastShadow(enabled) {
       state.castShadow = Boolean(enabled);
       if (attached) fitBuffers();
@@ -1788,12 +1792,15 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   };
 }
 
+const TILE_SETTINGS = /* @__PURE__ */ (() => ({ tiles: numberFrom(1), tilesX: numberFrom(1), tilesZ: numberFrom(1) }))();
+
 /**
- * Split a large mesh (e.g. terrain) into an XZ grid of tile meshes for per-tile Cluster-LOD cuts (MESH-18).
+ * Split a large mesh (e.g. terrain) into an XZ grid of tile meshes for per-tile Cluster-LOD cuts.
  */
-export function splitMeshIntoTiles(mesh, opts = {}) {
-  const tilesX = Math.max(1, (opts.tilesX ?? opts.tiles ?? 4) | 0);
-  const tilesZ = Math.max(1, (opts.tilesZ ?? opts.tiles ?? 4) | 0);
+export function splitMeshIntoTiles(mesh, settings = {}) {
+  const opts = readOptions(settings, TILE_SETTINGS, 'splitMeshIntoTiles');
+  const tilesX = (opts.tilesX ?? opts.tiles ?? 4) | 0;
+  const tilesZ = (opts.tilesZ ?? opts.tiles ?? 4) | 0;
   const pos = mesh?.positions;
   if (!pos || pos.length < 9) throw new Error('splitMeshIntoTiles requires mesh.positions.');
   const vCount = (pos.length / 3) | 0;
@@ -1854,12 +1861,9 @@ export function splitMeshIntoTiles(mesh, opts = {}) {
 }
 
 export function buildTiledMeshletAssets(mesh, opts = {}) {
-  const tiles = splitMeshIntoTiles(mesh, opts);
-  const buildOpts = {};
-  if (opts.maxTrisPerMeshlet !== undefined) buildOpts.maxTrisPerMeshlet = opts.maxTrisPerMeshlet;
-  if (opts.maxLodLevels !== undefined) buildOpts.maxLodLevels = opts.maxLodLevels;
-  if (opts.targetReduction !== undefined) buildOpts.targetReduction = opts.targetReduction;
-  const assets = tiles.map((tile) => buildMeshletHierarchy(tile, buildOpts));
+  readOptions(opts, { ...TILE_SETTINGS, ...BUILD_SETTINGS }, 'buildTiledMeshletAssets');
+  const pick = (settings) => Object.fromEntries(Object.keys(settings).map((key) => [key, opts[key]]));
+  const assets = splitMeshIntoTiles(mesh, pick(TILE_SETTINGS)).map((tile) => buildMeshletHierarchy(tile, pick(BUILD_SETTINGS)));
   const instances = assets.map((_, assetIndex) => ({ assetIndex }));
   return { assets, instances, tileCount: assets.length };
 }
