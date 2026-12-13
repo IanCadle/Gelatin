@@ -29,8 +29,12 @@ export interface OnConstraintOptions {
   id?: string;
   socket?: string;
   uv?: Vec2Input;
+  /** Along the world axes, in metres. */
   offset?: Vec3Input;
+  /** Turn to the target's heading. */
   alignYaw?: boolean;
+  /** Lie flat on the target's top face. Without it the subject keeps its own tilt and rests where it first touches a slope. */
+  alignToNormal?: boolean;
 }
 export interface OnConstraint extends OnConstraintOptions {
   kind: 'on';
@@ -40,9 +44,18 @@ export interface OnConstraint extends OnConstraintOptions {
 
 export interface AgainstConstraintOptions {
   id?: string;
+  /** Face of the target in the target's own axes: `+z` is its front, wherever that points once it is turned. Default `+x`. */
   side?: BoxSide;
+  /** Distance between the real shapes. Negative sinks the subject in. */
   gap?: number;
+  /** From the middle of that face, along the target's own axes. */
   offset?: Vec3Input;
+  /**
+   * Left out: a subject with no turn of its own takes the target's heading and so stands flush, unless another rule
+   * turns it. A subject that has a turn keeps it and touches with its nearest corner or edge.
+   * `true` insists on the target's heading, `false` never turns the subject.
+   */
+  alignYaw?: boolean;
 }
 export interface AgainstConstraint extends AgainstConstraintOptions {
   kind: 'against';
@@ -101,7 +114,7 @@ export interface ClearanceConstraintOptions {
   id?: string;
   /** Smallest allowed gap in metres. Default 0.5. */
   minDistance?: number;
-  /** `check` (default) only reports. `resolve` slides the subject along axes no other rule holds. */
+  /** `check` (default) only reports. `resolve` slides the subject where no other rule holds it. */
   mode?: 'check' | 'resolve';
 }
 export interface ClearanceConstraint extends ClearanceConstraintOptions {
