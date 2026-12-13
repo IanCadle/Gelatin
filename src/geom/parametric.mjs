@@ -81,8 +81,8 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     phiLength = Math.PI * 2,
   } = opts || {};
 
-  if (typeof phiLength !== 'number' || !Number.isFinite(phiLength) || phiLength <= 0) {
-    throw new RangeError(`lathe: phiLength must be a positive finite number, got ${phiLength}`);
+  if (!(phiLength > 0 && phiLength < Math.PI * 2 + 1e-6)) {
+    throw new RangeError(`lathe: phiLength must be above 0 and at most a full turn in radians (2 * Math.PI), got ${phiLength}`);
   }
 
   const s = Math.max(3, Math.round(segs));
@@ -184,7 +184,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
       const [st, ct] = spin[i];
       positions.push(def.r * st, def.y, def.r * ct);
       normals.push(def.nr * st, def.ny, def.nr * ct);
-      uvs.push(u, def.v);
+      uvs.push(u, 1 - def.v);
     }
     if (def.connectFromPrev && k > 0) {
       const prevStart = ringStarts[k - 1];
@@ -211,7 +211,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
       const [st, ct] = spin[i];
       positions.push(r0 * st, y0, r0 * ct);
       normals.push(0, -1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
     }
     for (let i = 0; i < s; i++) {
       indices.push(cIdx, rimStart + i + 1, rimStart + i);
@@ -231,7 +231,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
       const [st, ct] = spin[i];
       positions.push(r1 * st, y1, r1 * ct);
       normals.push(0, 1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
     }
     for (let i = 0; i < s; i++) {
       indices.push(cIdx, rimStart + i, rimStart + i + 1);
@@ -393,6 +393,17 @@ function triangulateContours(contours) {
           bridgePos = i;
         }
       }
+    }
+
+    // Where an earlier bridge ends, the vertex is in the chain twice: take the one whose inside looks at M
+    const looksAtHole = (i) => {
+      const a = vertices[chain[(i - 1 + n) % n]], v = vertices[chain[i]], b = vertices[chain[(i + 1) % n]];
+      const left = cross2(a[0], a[1], v[0], v[1], mx, my) > 0, right = cross2(v[0], v[1], b[0], b[1], mx, my) > 0;
+      return cross2(a[0], a[1], v[0], v[1], b[0], b[1]) > 0 ? left && right : left || right;
+    };
+    if (!looksAtHole(bridgePos)) {
+      const twin = chain.findIndex((id, i) => id === chain[bridgePos] && looksAtHole(i));
+      if (twin >= 0) bridgePos = twin;
     }
 
     // Splice hole into chain: ... chain[bridgePos] -> hole(maxLocal .. maxLocal+len-1) -> hole(maxLocal) -> chain[bridgePos] ...
@@ -715,7 +726,7 @@ export const EXTRUDE2D_OPTS = new Set(['bevelSize', 'bevelSegs', 'holes', 'cente
  * Default extrudes XY along Z (`[-depth/2, +depth/2]`); pass `axis: 'y'` for XZ extrusion along Y.
  */
 export function extrude2D(points2D, depth = 1, opts = {}) {
-  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS);
+  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS, { axis: ['y', 'z'] });
   if (typeof depth !== 'number' || !Number.isFinite(depth) || depth <= 0) {
     throw new RangeError(`extrude2D: depth must be a positive finite number, got ${depth}`);
   }
@@ -855,8 +866,11 @@ function buildExtrusion({ contours, slices, cap, axis, computeDerivatives = true
 
   for (const [w, facing] of [[wMax, 1], [wMin, -1]]) {
     const base = count;
+    // Seen from behind, the outline is turned around its upright (axis 'z') or over its front edge (axis 'y')
+    const turnU = facing < 0 && !alongY, turnV = facing < 0 && alongY;
     for (const p of cap.vertices) {
-      const id = put(p, w, (p[0] - minX) / spanU, (p[1] - minY) / spanV);
+      const u = (p[0] - minX) / spanU, v = (maxY - p[1]) / spanV;
+      const id = put(p, w, turnU ? 1 - u : u, turnV ? 1 - v : v);
       normals[id * 3 + (alongY ? 1 : 2)] = facing;
     }
     const t = cap.triangles;
@@ -884,7 +898,7 @@ function buildExtrusion({ contours, slices, cap, axis, computeDerivatives = true
     }
     for (let k = 0; k < slices.length - 1; k++) {
       const lower = slices[k], upper = slices[k + 1];
-      const v0 = (lower.w - wMin) / depth, v1 = (upper.w - wMin) / depth;
+      const v0 = (wMax - lower.w) / depth, v1 = (wMax - upper.w) / depth;
       for (let i = 0; i < n; i++) {
         const j = (i + 1) % n;
         const u0 = arc[i] / arc[n], u1 = arc[i + 1] / arc[n];
@@ -964,17 +978,27 @@ function newellNormal3D(ring) {
 }
 
 /**
+ * Which way is right and up for a picture on a flat end facing the unit vector `f`: upright, or on
+ * a top or bottom end the way `bevelBox` has it.
+ */
+function imageAxes(f) {
+  const ref = Math.abs(f[1]) < 0.9 ? [0, 1, 0] : [0, 0, -Math.sign(f[1])];
+  const right = [ref[1] * f[2] - ref[2] * f[1], ref[2] * f[0] - ref[0] * f[2], ref[0] * f[1] - ref[1] * f[0]];
+  const l = Math.hypot(...right);
+  for (let k = 0; k < 3; k++) right[k] /= l;
+  return { right, up: [f[1] * right[2] - f[2] * right[1], f[2] * right[0] - f[0] * right[2], f[0] * right[1] - f[1] * right[0]] };
+}
+
+/**
  * Close a loft end with the ring's own points, so the cap meets the side walls exactly even when
  * the ring is not flat. The plane is only used to choose the triangles.
  */
 function appendRingCap(ring, reversed, positions, normals, uvs, indices) {
   const N = newellNormal3D(ring);
   if (!N) return; // collapsed to a point or a line: nothing to close
-  const ref = Math.abs(N[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
-  let U = [ref[1] * N[2] - ref[2] * N[1], ref[2] * N[0] - ref[0] * N[2], ref[0] * N[1] - ref[1] * N[0]];
-  const ul = Math.hypot(...U);
-  U = U.map((c) => c / ul);
-  const V = [N[1] * U[2] - N[2] * U[1], N[2] * U[0] - N[0] * U[2], N[0] * U[1] - N[1] * U[0]];
+  const facing = reversed ? -1 : 1;
+  const { right, up: V } = imageAxes(N.map((c) => c * facing));
+  const U = right.map((c) => c * facing);
 
   const flat = ring.map((p) => {
     const d = [p[0] - ring[0][0], p[1] - ring[0][1], p[2] - ring[0][2]];
@@ -989,7 +1013,8 @@ function appendRingCap(ring, reversed, positions, normals, uvs, indices) {
   ring.forEach((p, i) => {
     positions.push(p[0], p[1], p[2]);
     normals.push(capNormals[i * 3], capNormals[i * 3 + 1], capNormals[i * 3 + 2]);
-    uvs.push((flat[i][0] - minX) / (maxX - minX), (flat[i][1] - minY) / (maxY - minY));
+    const u = (flat[i][0] - minX) / (maxX - minX);
+    uvs.push(reversed ? 1 - u : u, (maxY - flat[i][1]) / (maxY - minY));
   });
   for (const t of triangles) indices.push(base + t);
 }
@@ -1110,6 +1135,11 @@ export function loftSpline(rings3D, opts = {}) {
   const uvs = [];
   const indices = [];
 
+  // The top of a picture is at the higher end, or at the last ring when both are level. It runs
+  // left to right seen from outside, whichever way round the rings were given.
+  const startsOnTop = !closed && centroids[0][1] > centroids[numRings - 1][1];
+  const mirrored = flipped !== startsOnTop;
+
   // Every face corner averages the faces around its point that lie within the crease angle of the
   // face itself. Corners that average the same faces share one vertex, so an edge can be hard on
   // one ring and smooth on the next.
@@ -1136,7 +1166,8 @@ export function loftSpline(rings3D, opts = {}) {
       const l = Math.hypot(sx, sy, sz);
       positions.push(p[0], p[1], p[2]);
       normals.push(sx / l, sy / l, sz / l);
-      uvs.push(ringUCoords[row][col], vArc[row] / totalV);
+      const u = ringUCoords[row][col], v = vArc[row] / totalV;
+      uvs.push(mirrored ? 1 - u : u, startsOnTop ? v : 1 - v);
     }
     return id;
   };
@@ -1213,6 +1244,9 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
     );
   }
   validateOpts('tubeSpline', opts, TUBE_OPTS);
+  if (opts?.radiusFn != null && typeof opts.radiusFn !== 'function') {
+    throw new TypeError('tubeSpline: radiusFn must be a function (t) => radius, with t from 0 to 1');
+  }
   const {
     radialSegs = 12,
     closed = false,
@@ -1373,6 +1407,15 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
   const uvs = [];
   const indices = [];
 
+  // The top of a picture is at the higher end, or at the last point when both are level
+  const startsOnTop = !closed && pts[0][1] > pts[n - 1][1];
+
+  const ringRadius = Array.from(arc, (length, i) => {
+    const r = radiusFn ? radiusFn(length / totalLen, i) : radius;
+    if (!(r >= 0 && r < Infinity)) throw new RangeError(`tubeSpline: radiusFn must return a radius of 0 or more, got ${r} at t = ${length / totalLen}`);
+    return r;
+  });
+
   for (let sIdx = 0; sIdx <= segCount; sIdx++) {
     const pIdx = sIdx % n;
     const p = pts[pIdx];
@@ -1381,7 +1424,12 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
     const M = miterAxes[pIdx];
     const mScale = miterScales[pIdx];
     const t = arc[sIdx] / totalLen;
-    const rad = typeof radiusFn === 'function' ? radiusFn(t, sIdx) : radius;
+    const rad = ringRadius[sIdx];
+    const T = tangents[pIdx];
+    // How fast the radius grows along the path leans the normals back
+    const prev = closed && sIdx === 0 ? segCount - 1 : Math.max(sIdx - 1, 0);
+    const next = closed && sIdx === segCount ? 1 : Math.min(sIdx + 1, segCount);
+    const slope = (ringRadius[next] - ringRadius[prev]) / ((arc[next] - arc[prev] + totalLen) % totalLen || totalLen);
 
     for (let j = 0; j <= rSegs; j++) {
       const u = j / rSegs;
@@ -1401,8 +1449,9 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
         oz += M[2] * extra;
       }
       positions.push(p[0] + rad * ox, p[1] + rad * oy, p[2] + rad * oz);
-      normals.push(rx, ry, rz);
-      uvs.push(u, t);
+      const nl = Math.hypot(1, slope);
+      normals.push((rx - slope * T[0]) / nl, (ry - slope * T[1]) / nl, (rz - slope * T[2]) / nl);
+      uvs.push(startsOnTop ? 1 - u : u, startsOnTop ? t : 1 - t);
     }
   }
 
@@ -1413,50 +1462,38 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
     for (let j = 0; j < rSegs; j++) {
       const a0 = row0 + j, a1 = a0 + 1;
       const b0 = row1 + j, b1 = b0 + 1;
-      indices.push(a0, a1, b1, a0, b1, b0);
+      if (ringRadius[sIdx] > 0) indices.push(a0, a1, b1);
+      if (ringRadius[sIdx + 1] > 0) indices.push(a0, b1, b0);
     }
   }
 
   // Optional end caps
   if (!closed && capEnds) {
-    const rStart = typeof radiusFn === 'function' ? radiusFn(0, 0) : radius;
-    if (rStart > 1e-12) {
-      const p = pts[0], T = tangents[0], N = normalsF[0], B = binormalsF[0];
+    for (const end of [0, 1]) {
+      const at = end ? n - 1 : 0, p = pts[at], N = normalsF[at], B = binormalsF[at];
+      const rad = ringRadius[end ? segCount : 0];
+      if (rad === 0) continue;
+      const facing = tangents[at].map((c) => (end ? c : -c));
+      const { right, up } = imageAxes(facing);
       const cIdx = positions.length / 3;
       positions.push(p[0], p[1], p[2]);
-      normals.push(-T[0], -T[1], -T[2]);
+      normals.push(...facing);
       uvs.push(0.5, 0.5);
-      const rim = positions.length / 3;
+      const rim = cIdx + 1;
       for (let j = 0; j <= rSegs; j++) {
         const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
         const cp = Math.cos(phi), sp = Math.sin(phi);
-        positions.push(p[0] + rStart * (cp * N[0] + sp * B[0]), p[1] + rStart * (cp * N[1] + sp * B[1]), p[2] + rStart * (cp * N[2] + sp * B[2]));
-        normals.push(-T[0], -T[1], -T[2]);
-        uvs.push(0.5 + 0.5 * cp, 0.5 + 0.5 * sp);
+        const d = [0, 1, 2].map((k) => cp * N[k] + sp * B[k]);
+        positions.push(p[0] + rad * d[0], p[1] + rad * d[1], p[2] + rad * d[2]);
+        normals.push(...facing);
+        uvs.push(
+          0.5 + 0.5 * (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]),
+          0.5 - 0.5 * (d[0] * up[0] + d[1] * up[1] + d[2] * up[2])
+        );
       }
       for (let j = 0; j < rSegs; j++) {
-        indices.push(cIdx, rim + j + 1, rim + j);
-      }
-    }
-
-    const rEnd = typeof radiusFn === 'function' ? radiusFn(1, segCount) : radius;
-    if (rEnd > 1e-12) {
-      const last = n - 1;
-      const p = pts[last], T = tangents[last], N = normalsF[last], B = binormalsF[last];
-      const cIdx = positions.length / 3;
-      positions.push(p[0], p[1], p[2]);
-      normals.push(T[0], T[1], T[2]);
-      uvs.push(0.5, 0.5);
-      const rim = positions.length / 3;
-      for (let j = 0; j <= rSegs; j++) {
-        const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
-        const cp = Math.cos(phi), sp = Math.sin(phi);
-        positions.push(p[0] + rEnd * (cp * N[0] + sp * B[0]), p[1] + rEnd * (cp * N[1] + sp * B[1]), p[2] + rEnd * (cp * N[2] + sp * B[2]));
-        normals.push(T[0], T[1], T[2]);
-        uvs.push(0.5 + 0.5 * cp, 0.5 + 0.5 * sp);
-      }
-      for (let j = 0; j < rSegs; j++) {
-        indices.push(cIdx, rim + j, rim + j + 1);
+        if (end) indices.push(cIdx, rim + j, rim + j + 1);
+        else indices.push(cIdx, rim + j + 1, rim + j);
       }
     }
   }

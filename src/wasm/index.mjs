@@ -3,9 +3,8 @@
 // floats, so the result does not depend on which one ran.
 
 import { clamp, computeBounds, createPRNG, seedToU32, warnOnce, VERTEX_STRIDE_FLOATS } from '../core/index.mjs';
-import { computeNormals } from '../geom/derivatives.mjs';
 import { packSdfOps, sdfFromOps } from '../geom/sdf-ops.mjs';
-import { thinWallAt, warnThinWalls } from '../geom/sdf-mesh.mjs';
+import { settleNormals, thinWallAt, warnThinWalls } from '../geom/sdf-mesh.mjs';
 import { validateOpts } from '../geom/util.mjs';
 
 export const WASM_ABI_VERSION = 5;
@@ -171,6 +170,14 @@ export async function loadAllWasm(sources = {}) {
 }
 
 const f = Math.fround;
+
+/** Throw unless `grid` is side x side heights small enough for 32-bit sums. */
+function checkHeights(where, grid, side) {
+  if (grid.length !== side * side) throw new RangeError(`${where} has ${grid.length} values, which is not a ${side} x ${side} square`);
+  for (let i = 0; i < grid.length; i++) {
+    if (!(Number.isFinite(grid[i]) && Math.abs(grid[i]) <= 1e30)) throw new RangeError(`${where} has a value at index ${i} that is not a usable height: ${grid[i]}`);
+  }
+}
 
 /** Copy the first `count` values of `source` into kernel memory at `ptr`. */
 function stage(api, ptr, source, count) {
@@ -354,14 +361,15 @@ export function erodeHeightfieldWasm(heightfield, side, opts = {}) {
     throw new TypeError('erodeHeightfieldWasm(heightfield, side, opts): heightfield must be an array of heights');
   }
   validateOpts('erodeHeightfieldWasm', opts, ERODE_OPTS);
-  const { cellSize = 1, steps = 24, rain = 0.075, talus = 0.85, worldSize = (side - 1) * cellSize, forceJs = false } = opts ?? {};
+  const { steps = 24, rain = 0.075, talus = 0.85, forceJs = false } = opts ?? {};
   if (!Number.isInteger(side) || side < 3 || side > 513) {
     throw new RangeError(`Invalid terrain grid side: ${side} (expected integer in 3..513)`);
   }
   const n = side * side;
-  if (heightfield.length < n) {
-    throw new RangeError(`Heightfield length ${heightfield.length} < ${n}`);
-  }
+  checkHeights('erodeHeightfieldWasm: the heightfield', heightfield, side);
+  // Either size gives the other
+  const cellSize = opts?.cellSize ?? (opts?.worldSize == null ? 1 : opts.worldSize / (side - 1));
+  const worldSize = opts?.worldSize ?? (side - 1) * cellSize;
   if (!Number.isFinite(cellSize) || cellSize <= 0) {
     throw new RangeError(`Invalid erosion cellSize: ${cellSize} (must be finite and > 0)`);
   }
@@ -377,10 +385,8 @@ export function erodeHeightfieldWasm(heightfield, side, opts = {}) {
   if (!Number.isFinite(worldSize) || worldSize <= 0) {
     throw new RangeError(`Invalid erosion worldSize: ${worldSize} (must be finite and > 0)`);
   }
-  for (let i = 0; i < n; i++) {
-    if (!Number.isFinite(heightfield[i])) {
-      throw new RangeError(`Heightfield contains non-finite value at index ${i} (${heightfield[i]})`);
-    }
+  if (Math.abs(worldSize - (side - 1) * cellSize) > worldSize * 1e-3) {
+    throw new RangeError(`erodeHeightfieldWasm: cellSize ${cellSize} makes ${side} x ${side} samples cover ${(side - 1) * cellSize}, but worldSize is ${worldSize}. Give one of them.`);
   }
 
   const api = forceJs ? null : loadedKernels.terrain;
@@ -433,12 +439,7 @@ function unpackMesh(packedVerts, indices, backend) {
     attributes[a4 + 3] = packedVerts[src + 11];
   }
 
-  // At a sharp crease the distance gradient can belong to the other face: use the mesh's own normal
-  const faceNormals = computeNormals(positions, indices);
-  for (let o = 0; o < normals.length; o += 3) {
-    const dot = normals[o] * faceNormals[o] + normals[o + 1] * faceNormals[o + 1] + normals[o + 2] * faceNormals[o + 2];
-    if (dot < 0.6) normals.set(faceNormals.subarray(o, o + 3), o);
-  }
+  settleNormals(positions, indices, normals);
 
   return {
     positions,
@@ -777,7 +778,7 @@ const SCATTER_OPTS = new Set(['countMax', 'minDist', 'worldSize', 'seed', 'mask'
  * maxSlope is given, its slope (rise over run) is no more than that.
  */
 export function poissonScatterWasm(opts = {}) {
-  validateOpts('poissonScatterWasm', opts, SCATTER_OPTS);
+  validateOpts('poissonScatterWasm', opts, SCATTER_OPTS, {}, ['minHeight', 'maxHeight', 'maxSlope']);
   const o = opts ?? {};
   const { countMax = 256, seed = 42, mask = null, forceJs = false } = o;
   const maskSide = o.maskSide ?? (mask ? Math.sqrt(mask.length) : 0);
@@ -793,11 +794,14 @@ export function poissonScatterWasm(opts = {}) {
   if (!Number.isFinite(worldSize) || worldSize <= 0) {
     throw new RangeError(`poissonScatterWasm: worldSize must be finite and > 0, got ${o.worldSize}`);
   }
-  if (mask && (!Number.isInteger(maskSide) || maskSide < 2 || mask.length < maskSide * maskSide)) {
-    throw new RangeError(`Scatter mask has ${mask.length} values, which is not a ${maskSide} x ${maskSide} square`);
-  }
-  if (maskSide > 513) {
-    throw new RangeError(`Scatter mask ${maskSide} x ${maskSide} is too large (max 513 x 513)`);
+  if (mask) {
+    if (!Number.isInteger(maskSide) || maskSide < 2 || maskSide > 513) {
+      throw new RangeError(`poissonScatterWasm: mask must be a square list of heights, 2 x 2 to 513 x 513, got ${mask.length} values`);
+    }
+    checkHeights('poissonScatterWasm: the mask', mask, maskSide);
+  } else {
+    const idle = ['maskSide', 'minHeight', 'maxHeight', 'maxSlope'].find((k) => o[k] != null);
+    if (idle) throw new TypeError(`poissonScatterWasm: ${idle} needs a mask, the heights it is checked against`);
   }
   const limit = (name, fallback) => {
     const v = o[name] ?? fallback;
@@ -806,6 +810,7 @@ export function poissonScatterWasm(opts = {}) {
   };
   const minH = limit('minHeight', -Infinity);
   const maxH = limit('maxHeight', Infinity);
+  if (minH > maxH) throw new RangeError(`poissonScatterWasm: minHeight ${minH} is above maxHeight ${maxH}`);
   if (o.maxSlope < 0) throw new RangeError(`poissonScatterWasm: maxSlope must be >= 0, got ${o.maxSlope}`);
   const maxSlope = limit('maxSlope', -1);
 

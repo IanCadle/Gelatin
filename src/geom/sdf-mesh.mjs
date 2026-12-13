@@ -89,6 +89,39 @@ export function warnThinWalls(name, walls, cell, resolution) {
 }
 
 /**
+ * Make the distance gradients at the vertices usable as normals, in place. Beside a sharp edge or in
+ * a thin wall the gradient can belong to another face: there the average of the triangles takes its
+ * place, leaned until every triangle around the vertex sees it from the front.
+ */
+export function settleNormals(positions, indices, normals) {
+  const average = computeNormals(positions, indices);
+  const dot = (o, x, y, z) => normals[o] * x + normals[o + 1] * y + normals[o + 2] * z;
+  for (let o = 0; o < normals.length; o += 3) {
+    if (!(dot(o, average[o], average[o + 1], average[o + 2]) >= 0.6)) for (let k = 0; k < 3; k++) normals[o + k] = average[o + k];
+  }
+  // A folded triangle has no answer, so the number of rounds is limited
+  for (let round = 0, moved = true; moved && round < 12; round++) {
+    moved = false;
+    for (let t = 0; t < indices.length; t += 3) {
+      const a = indices[t] * 3, b = indices[t + 1] * 3, c = indices[t + 2] * 3;
+      const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
+      const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
+      let x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+      const l = Math.hypot(x, y, z);
+      if (!(l > 0)) continue;
+      x /= l; y /= l; z /= l;
+      for (const o of [a, b, c]) {
+        const d = dot(o, x, y, z);
+        if (d > 0.01) continue;
+        const nx = normals[o] + x * (0.05 - d), ny = normals[o + 1] + y * (0.05 - d), nz = normals[o + 2] + z * (0.05 - d), n = Math.hypot(nx, ny, nz);
+        normals[o] = nx / n; normals[o + 1] = ny / n; normals[o + 2] = nz / n;
+        moved = true;
+      }
+    }
+  }
+}
+
+/**
  * Extract a watertight 3D MeshData from an implicit Signed Distance Function (negative inside,
  * positive outside) using Surface Nets. Infinity is a valid distance; NaN throws.
  *
@@ -493,12 +526,11 @@ export function sdfMesh(sdfFn, opts = {}) {
     warnOnce('sdfMesh: zero surface crossings found within bounds (feature may be thinner than cell size or outside bounds).');
   }
 
-  const meshNormals = vCount > 0 ? computeNormals(positions, indices) : new Float32Array(0);
   const normals = new Float32Array(vCount * 3);
   const attributes = new Float32Array(vCount * 4);
 
-  // 4. Analytical SDF gradient normals (aligned with mesh normals on thin shells & boundary caps),
-  //    Laplacian mean curvature (attr[0]), 6-ray SDF Ambient Occlusion (attr[1]), and thickness (attr[3])
+  // 4. Normals from the distance gradient, Laplacian mean curvature (attr[0]), 6-ray SDF ambient
+  //    occlusion (attr[1]) and thickness (attr[3])
   const h = minCell * 0.25;
   const inv2H = 1 / (2 * h);
   const invH2 = 1 / (h * h);
@@ -521,36 +553,23 @@ export function sdfMesh(sdfFn, opts = {}) {
     const fzp = sample(x, y, z + h);
     const fzm = sample(x, y, z - h);
 
-    let nxV = (fxp - fxm) * inv2H;
-    let nyV = (fyp - fym) * inv2H;
-    let nzV = (fzp - fzm) * inv2H;
-    const gLen = Math.hypot(nxV, nyV, nzV);
-    const mnx = meshNormals[o], mny = meshNormals[o + 1], mnz = meshNormals[o + 2];
-
-    if (vertIsCap[v]) {
-      // Boundary cap vertices lie on the clipped bounding box — use exact mesh face normal!
-      nxV = mnx; nyV = mny; nzV = mnz;
-    } else if (gLen > 1e-10) {
-      nxV /= gLen; nyV /= gLen; nzV /= gLen;
-      // Guard against gradient flip across medial axis of thin sub-voxel shells
-      if (nxV * mnx + nyV * mny + nzV * mnz < 0.6) {
-        nxV = mnx; nyV = mny; nzV = mnz;
-      }
-    } else {
-      nxV = mnx; nyV = mny; nzV = mnz;
-    }
-    normals[o] = nxV;
-    normals[o + 1] = nyV;
-    normals[o + 2] = nzV;
-
-    if (!vertIsCap[v]) {
-      walls.push(thinWallAt(sample, maxCell, x, y, z, nxV, nyV, nzV));
-    }
+    const gx = (fxp - fxm) * inv2H, gy = (fyp - fym) * inv2H, gz = (fzp - fzm) * inv2H;
+    const gLen = Math.hypot(gx, gy, gz);
+    // A cap lies on the cut, where the distance knows nothing of it: leave those to the triangles
+    if (gLen > 1e-10 && !vertIsCap[v]) normals.set([gx / gLen, gy / gLen, gz / gLen], o);
 
     // Analytical Laplacian mean curvature (2*H = Δf / |∇f|)
     const laplacian = ((fxp + fxm + fyp + fym + fzp + fzm - 6 * f0) * invH2) / Math.max(gLen, 0.25);
     const posCurv = Math.max(0, laplacian * curvScale);
-    const curvature = clamp(posCurv / (0.65 + posCurv), 0, 1);
+    attributes[v * 4] = clamp(posCurv / (0.65 + posCurv), 0, 1);
+  }
+  settleNormals(positions, indices, normals);
+
+  for (let v = 0; v < vCount; v++) {
+    const o = v * 3;
+    const x = positions[o], y = positions[o + 1], z = positions[o + 2];
+    const nxV = normals[o], nyV = normals[o + 1], nzV = normals[o + 2];
+    if (!vertIsCap[v]) walls.push(thinWallAt(sample, maxCell, x, y, z, nxV, nyV, nzV));
 
     // Orthonormal tangent basis (T, B, N) for 6-ray hemisphere AO
     const refX = Math.abs(nyV) < 0.9 ? 0 : 1;
@@ -592,7 +611,6 @@ export function sdfMesh(sdfFn, opts = {}) {
     const thickness = clamp(-backD / thickProbe, 0.08, 1.0);
 
     const aoOff = v * 4;
-    attributes[aoOff] = curvature;
     attributes[aoOff + 1] = cavityAO;
     attributes[aoOff + 2] = 0.0;
     attributes[aoOff + 3] = thickness;

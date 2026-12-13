@@ -225,7 +225,7 @@ export function createAccessorReader(json, resolvedBuffers, maxDecodedBytes = un
     }
     const off = ext.byteOffset ?? 0;
     const len = ext.byteLength;
-    if (!(off >= 0 && len >= 0 && off + len <= srcBuf.byteLength)) {
+    if (![off, len].every((n) => Number.isInteger(n) && n >= 0) || off + len > srcBuf.byteLength) {
       throw new Error(`EXT_meshopt_compression bufferView[${bvIndex}] out of bounds (${off + len} > ${srcBuf.byteLength})`);
     }
     const src = srcBuf.subarray(off, off + len);
@@ -274,7 +274,7 @@ export function createAccessorReader(json, resolvedBuffers, maxDecodedBytes = un
     if (!buf) throw new Error(`Missing glTF buffer at index ${bv.buffer}`);
     const offset = bv.byteOffset ?? 0;
     const length = bv.byteLength;
-    if (!(offset >= 0 && length >= 0 && offset + length <= buf.byteLength)) {
+    if (![offset, length].every((n) => Number.isInteger(n) && n >= 0) || offset + length > buf.byteLength) {
       throw new Error(`glTF bufferView[${bvIndex}] out of bounds (${offset + length} > ${buf.byteLength})`);
     }
     return {
@@ -356,6 +356,7 @@ export function createAccessorReader(json, resolvedBuffers, maxDecodedBytes = un
     // Sparse overrides (glTF 2.0 section 3.6.2.3)
     if (acc.sparse && acc.sparse.count > 0) {
       const sp = acc.sparse;
+      if (!sp.indices || !sp.values) throw new Error(`glTF accessor[${accessorIndex}] is sparse, but has no sparse indices or values`);
       const idxSlice = getBufferViewSlice(sp.indices.bufferView);
       const valSlice = getBufferViewSlice(sp.values.bufferView);
       const idxBase = sp.indices.byteOffset ?? 0;

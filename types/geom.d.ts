@@ -5,7 +5,7 @@
  * `attributes` (`[curvature, cavityAO, windFactor, thickness]`).
  */
 
-import type { Bounds, GearMeta, MeshData, NumericArray, SourceTag, Vec2, Vec3Input } from './core.js';
+import type { Bounds, GearMeta, MeshData, MorphTarget, NumericArray, SourceTag, Vec2, Vec3Input } from './core.js';
 
 export type Point2D = readonly [number, number] | readonly number[] | { x?: number; r?: number; y?: number };
 
@@ -18,7 +18,13 @@ export interface BuildMeshDataOptions {
   normals?: NumericArray | null;
   uvs?: NumericArray | null;
   attributes?: NumericArray | null;
+  /** Three per triangle. Without them every three vertices make a triangle. */
   indices?: NumericArray | null;
+  uvs1?: NumericArray | null;
+  colors?: NumericArray | null;
+  joints?: NumericArray | null;
+  weights?: NumericArray | null;
+  morphTargets?: MorphTarget[];
   computeDerivatives?: boolean;
   sourceTag?: SourceTag;
 }
@@ -129,7 +135,7 @@ export interface TerrainMeshOptions {
 }
 
 export type Text3DAlign = 'left' | 'center' | 'right';
-export type Text3DVerticalAlign = 'baseline' | 'center' | 'middle' | 'top';
+export type Text3DVerticalAlign = 'baseline' | 'center' | 'top';
 
 export interface Text3DOptions {
   /** Cap height in metres (default `1.0`). */
@@ -138,8 +144,6 @@ export interface Text3DOptions {
   depth?: number;
   /** Edge chamfer size in metres (default `0.02`). */
   bevel?: number;
-  /** Alias for `bevel`. */
-  bevelSize?: number;
   /** Quarter-circle bevel subdivisions (default `2`). */
   bevelSegs?: number;
   /** Horizontal line alignment (default `'center'`). */

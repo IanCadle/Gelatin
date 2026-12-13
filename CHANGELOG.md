@@ -98,6 +98,7 @@ An old setting name warns in the console and says what to write; a removed funct
 | `inspect()` | numbers even when nothing was measured | null, with the reason in `unknown`; `drawn` says whether there was a frame |
 | Scatter from `loadGLB` | hidden beyond 220 m | always shown |
 | NaN or unknown options in a physics body | ignored | throws |
+| Images on shapes | upside down, except on `plane` | upright: v = 0 is the top row. Remove `uvScale: [1, -1]`, and turn v around (`1 - v`) where you use `uv` of a shape in `defineMaterial()` |
 | Order of placement rules | mattered | does not |
 | `side` and `offset` of `against` | world axes | the target's own faces |
 | `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |

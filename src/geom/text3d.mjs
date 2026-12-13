@@ -1098,7 +1098,7 @@ const KERNING = Object.freeze({
 });
 
 export const TEXT3D_OPTS = new Set([
-  'size', 'depth', 'bevel', 'bevelSize', 'bevelSegs', 'align',
+  'size', 'depth', 'bevel', 'bevelSegs', 'align',
   'verticalAlign', 'letterSpacing', 'lineHeight', 'smallCapsScale', 'centerZ',
 ]);
 
@@ -1122,12 +1122,12 @@ function resolveGlyph(ch, smallCapsScale, unsupported) {
  * Supports all 94 printable ASCII characters (U+0020–U+007E) plus multi-line `\n` breaks.
  */
 export function text3D(text, opts = {}) {
-  validateOpts('text3D', opts, TEXT3D_OPTS);
+  validateOpts('text3D', opts, TEXT3D_OPTS, { align: ['left', 'center', 'right'], verticalAlign: ['baseline', 'center', 'top'] });
   opts = opts ?? {};
   const str = String(text ?? '');
   const rawSize = opts.size ?? 1.0;
   const rawDepth = opts.depth ?? 0.18;
-  const rawBevel = opts.bevel ?? opts.bevelSize ?? 0.02;
+  const rawBevel = opts.bevel ?? 0.02;
   if (typeof rawSize !== 'number' || !Number.isFinite(rawSize) || rawSize <= 0) {
     throw new RangeError(`text3D: size must be a positive finite number, got ${rawSize}`);
   }
@@ -1147,13 +1147,13 @@ export function text3D(text, opts = {}) {
   const smallCapsScale = clamp(opts.smallCapsScale ?? 0.78, 0.5, 1.0);
   const centerZ = opts.centerZ !== false;
 
-  const lines = str.replace(/\r\n/g, '\n').split('\n');
+  const lines = str.split(/\r\n?|\n/);
   const lineCount = lines.length;
   const lineLayouts = [];
   const unsupported = new Set();
 
   for (let li = 0; li < lineCount; li++) {
-    const line = lines[li];
+    const line = [...lines[li]];
     const items = [];
     let cursorX = 0;
     let prevKey = '';
@@ -1236,7 +1236,7 @@ export function text3D(text, opts = {}) {
 
     // Default 'baseline': bottom line rests cleanly at y = 0, upper lines stack upward
     let baseY = (lineCount - 1 - li) * lineStep;
-    if (verticalAlign === 'center' || verticalAlign === 'middle') {
+    if (verticalAlign === 'center') {
       baseY -= totalHeight * 0.5;
     } else if (verticalAlign === 'top') {
       baseY -= totalHeight;
