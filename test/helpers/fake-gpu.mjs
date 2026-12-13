@@ -16,39 +16,40 @@ let uid = 0;
 /** draws: ['drawIndexed', ...args]. calls: the same draws with their pass, pipeline, bind groups and buffers. */
 export const log = { submits: 0, errors: [], shaderLayers: [], draws: [], calls: [] };
 export const hash = (...parts) => { const h = createHash('md5'); for (const p of parts) h.update(ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) : p instanceof ArrayBuffer ? new Uint8Array(p) : String(p)); return h.digest('hex').slice(0, 10); };
-const err = (m) => { log.errors.push(m); };
 const extent = (s) => (Array.isArray(s) ? [s[0], s[1] ?? 1, s[2] ?? 1] : [s.width, s.height ?? 1, s.depthOrArrayLayers ?? 1]);
 const images = new WeakMap();
 const imageTag = (s) => { const d = s.data ?? s.rgba; if (d) return hash(s.width, s.height, d); if (!images.has(s)) images.set(s, `image#${++uid}`); return images.get(s); };
 
 /** Options: limits, workDone() (when the card "finishes"), shaderError(code) => message, readTexel(texture, origin) => u32. */
 export function makeDevice(o = {}) {
-  let lose; const lost = new Promise((r) => { lose = r; });
-  const live = new Set();
+  let done, dead = false; const lost = new Promise((r) => { done = r; }), lose = (info) => { dead = true; live.clear(); done(info); };
+  // A lost device accepts everything, reports nothing and holds nothing. What it made fits no other device.
+  const live = new Set(), err = (m) => { if (!dead) log.errors.push(m); };
+  const foreign = (what, r) => { if (r?.live && r.live !== live) err(`${what}: ${r.kind} #${r.id} belongs to another device`); };
   const limits = { maxTextureDimension2D: 8192, maxTextureArrayLayers: 2048, maxStorageBufferBindingSize: 1 << 30, maxBufferSize: 1 << 30, maxUniformBufferBindingSize: 65536, ...o.limits };
 
   const buf = (d) => {
     if (!(d.size <= limits.maxBufferSize)) err(`createBuffer size ${d.size} is over the limit`);
     const ranges = [];
-    const b = { kind: 'buffer', id: ++uid, size: d.size, usage: d.usage, mem: new Uint8Array(d.size), destroyed: false,
+    const b = { kind: 'buffer', live, id: ++uid, size: d.size, usage: d.usage, mem: new Uint8Array(d.size), destroyed: false,
       destroy() { this.destroyed = true; live.delete(this); },
-      async mapAsync() { if (this.destroyed) throw new Error(`mapAsync on destroyed buffer #${this.id}`); },
+      async mapAsync() { if (this.destroyed || dead) throw new Error(`mapAsync on destroyed buffer #${this.id}`); },
       getMappedRange(a = 0, n) { const ab = this.mem.buffer.slice(a, n ? a + n : undefined); ranges.push([a, ab]); return ab; },
       unmap() { for (const [a, ab] of ranges.splice(0)) this.mem.set(new Uint8Array(ab), a); } };
-    live.add(b); return b;
+    if (!dead) live.add(b); return b;
   };
   const tex = (d) => {
     const [w, h, layers] = extent(d.size);
     if (w > limits.maxTextureDimension2D || h > limits.maxTextureDimension2D) err(`createTexture ${w}x${h} is over the limit`);
     if (layers > limits.maxTextureArrayLayers) err(`createTexture with ${layers} layers is over the limit`);
     // content: "layer/mip" -> which source images this picture was made from
-    const t = { kind: 'texture', id: ++uid, d, format: d.format, width: w, height: h, layers, bytes: w * h * layers * 4 * (d.sampleCount ?? 1), content: new Map(), destroyed: false,
+    const t = { kind: 'texture', live, usage: d.usage, id: ++uid, d, format: d.format, width: w, height: h, layers, bytes: w * h * layers * 4 * (d.sampleCount ?? 1), content: new Map(), destroyed: false,
       destroy() { this.destroyed = true; live.delete(this); },
       createView(v) {
         if ((v?.baseArrayLayer ?? 0) + (v?.arrayLayerCount ?? 1) > layers) err(`view of layer ${v.baseArrayLayer}+${v.arrayLayerCount} in texture #${t.id} with ${layers} layers`);
         return { kind: 'view', tex: t, v };
       } };
-    live.add(t); return t;
+    if (!dead) live.add(t); return t;
   };
   const at = (v) => `${v.v?.baseArrayLayer ?? 0}/${v.v?.baseMipLevel ?? 0}`;
   const resOf = (e) => e.resource?.buffer ?? e.resource?.tex ?? null;
@@ -65,6 +66,8 @@ export function makeDevice(o = {}) {
       log.draws.push([k, ...a]); check(k);
       const ib = st.indexBuffer;
       if (k.startsWith('drawIndexed') && !ib) err(`${k} without an index buffer`);
+      const shape = st.pipeline?.d?.primitive;
+      if (k.startsWith('drawIndexed') && ib && shape?.topology?.endsWith('strip') && shape.stripIndexFormat !== ib.format) err(`${k}: a ${shape.topology} pipeline has strip index format ${shape.stripIndexFormat}, the indices are ${ib.format}`);
       st.pipeline?.d?.vertex?.buffers?.forEach((_, i) => { if (!st.vertexBuffers[i]) err(`${k}: no vertex buffer in slot ${i}`); });
       if (k === 'drawIndexed' && ib && ((a[2] ?? 0) + a[0]) * 4 > ib.buffer.size) err(`drawIndexed reads past the index buffer`);
       log.calls.push({ kind: k, args: a, pass: desc, pipeline: st.pipeline, groups: [...st.groups], vertexBuffers: [...st.vertexBuffers], indexBuffer: ib });
@@ -133,13 +136,13 @@ export function makeDevice(o = {}) {
     copyExternalImageToTexture(src, dst) { dst.texture.content?.set(`${dst.origin?.[2] ?? 0}/${dst.mipLevel ?? 0}`, imageTag(src.source)); },
     submit(cbs) {
       log.submits++;
-      for (const c of cbs) { for (const r of c.used) if (r.destroyed) err(`submit uses destroyed ${r.kind} #${r.id}`); for (const f of c.ops) f(); }
+      for (const c of cbs) { for (const r of c.used) foreign('submit', r); for (const r of c.used) if (r.destroyed) err(`submit uses destroyed ${r.kind} #${r.id}`); for (const f of c.ops) f(); }
     },
     onSubmittedWorkDone: o.workDone ?? (() => new Promise((r) => setTimeout(r, 1))),
   };
   const group = (d) => {
     for (const e of d.entries) {
-      const r = e.resource;
+      const r = e.resource; foreign(`createBindGroup: binding ${e.binding}`, r?.buffer ?? r?.tex);
       if (r === undefined || r === null || (typeof r === 'object' && 'buffer' in r && !r.buffer)) err(`createBindGroup: binding ${e.binding} has no resource`);
       else if (r.buffer && (r.offset ?? 0) + (r.size ?? 0) > r.buffer.size) err(`createBindGroup: binding ${e.binding} reaches past buffer #${r.buffer.id}`);
     }
@@ -157,7 +160,7 @@ export function makeDevice(o = {}) {
     createRenderPipeline: pipe('rp'), createComputePipeline: pipe('cp'), createRenderPipelineAsync: pipeAsync('rp'), createComputePipelineAsync: pipeAsync('cp'),
     createCommandEncoder: encoder,
     pushErrorScope() {}, popErrorScope: async () => null, addEventListener() {},
-    destroy() { this.isDestroyed = true; for (const r of [...live]) r.destroy(); } };
+    destroy() { this.isDestroyed = dead = true; for (const r of [...live]) r.destroy(); } };
 }
 
 /** What is still allocated: a leak test compares two of these. */

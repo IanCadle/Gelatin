@@ -153,7 +153,7 @@ export class GpuScene extends LiveScene {
   openGeometry(e) {
     super.openGeometry(e);
     const m = e.source, pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, ix = m.indices;
-    e.morphAt = 0;
+    e.morphAt = e.morphRoom = 0;
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
@@ -182,7 +182,8 @@ export class GpuScene extends LiveScene {
     if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = w ? (w[v * 4 + k] ?? 0) : Number(k === 0); }
     this.put(this.skinBuffer, e.baseVertex * SKIN_VERTEX_BYTES, f32);
     if (!e.targets.length) return;
-    e.morphAt = this.reserve(this.morphs, e.targets.length * vc * 2, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
+    e.morphRoom = e.targets.length * vc * 2; // kept, because the list belongs to the caller, who may change it
+    e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
     const d = new Float32Array(e.targets.length * vc * 8);
     e.targets.forEach((t, k) => {
       const dp = t?.positions ?? t?.positionDeltas ?? t, dn = t?.normals ?? t?.normalDeltas;
@@ -193,7 +194,7 @@ export class GpuScene extends LiveScene {
 
   closeGeometry(e) {
     this.verts.release(e.baseVertex, e.vertices); this.indices.release(e.firstIndex, e.count);
-    this.morphs.release(e.morphAt, e.targets.length * e.vertices * 2);
+    this.morphs.release(e.morphAt, e.morphRoom);
   }
 
   // --- materials ---
@@ -355,6 +356,8 @@ export class GpuScene extends LiveScene {
     const variant = kind === 'blend' ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? 'cutout' : 'opaque';
     const g = { dead: false, single: sk, mesh, sk, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [] };
     let key = g.pipe;
+    if (m.look.fieldGraph?.wgsl && (line || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
+    if (line && (kind === 'blend' || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
     if (line) { g.pipe = key = line; g.pick = null; }
     else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
@@ -435,11 +438,14 @@ export class GpuScene extends LiveScene {
     }
     if (this.listsDirty) { this.listsDirty = false; this.buildLists(); }
     const instances = this.instances.flush(), materials = this.materials.flush(), ext = this.materialExt.flush();
+    this.skinGroupsStale ||= instances;
     if (this.skinned.length) {
-      const joints = this.joints.flush(), morphs = this.morphMeta.flush(), stale = this.skinGroupsStale || instances || joints || morphs;
+      const joints = this.joints.flush(), morphs = this.morphMeta.flush();
+      // Also of those that are hidden now: they come back later and must not hold a buffer that is gone.
+      if (this.skinGroupsStale || joints || morphs) for (const r of this.records) r.skinGroup = null;
       this.skinGroupsStale = false;
       this.morphBuffer ??= this.makeBuffer(32, this.storageUsage);
-      for (const r of this.skinned) if (stale || !r.skinGroup) {
+      for (const r of this.skinned) if (!r.skinGroup) {
         r.skinGroup = this.device.createBindGroup({ layout: this.layouts.ms, entries: [
           { buffer: this.instances.buffer }, { buffer: this.joints.buffer, offset: r.skin.at * SLOT, size: r.skin.joints * 64 },
           { buffer: this.morphBuffer }, { buffer: this.morphMeta.buffer, offset: r.morphSlot * SLOT, size: SKIN_META_BYTES },
