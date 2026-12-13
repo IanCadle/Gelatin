@@ -21,7 +21,7 @@ const viewer = await mountViewer('#stage', scene, { onTick: (dt, time, v) => v.u
 - **Ids:** edit by id. A number means the pick id of an object, or the index `scene.addMaterial()` returned for a material, never a position in `scene.objects`.
 - **Presets:** `coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`. Wind is `windSpeed` in metres per second.
 - **Lights:** `scene.addLight({ pos, color, intensity, range })`, up to 256. With `dir` it is a spot light, with `outerCone` and `innerCone` in radians from its middle. `type: 'directional'` has a `dir` and no `pos`.
-- **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`. An image is the right way up on `geom.plane`, and upside down on the sides of the other shapes: add `uvScale: [1, -1]` there.
+- **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`. An image stands upright on every shape; v = 0 is its top row.
 
 ## 3. Modules
 The names listed for core, field, geom, constraints, ir, viewer and wasm also come from `@gelatin/engine`. Import the rest from their own path.

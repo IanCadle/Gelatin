@@ -3,11 +3,23 @@
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
 import {
-  didYouMean, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
+  didYouMean, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack, warnUnknownKeys,
 } from '../core/index.mjs';
 import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
 
 const ZERO3 = Object.freeze([0, 0, 0]);
+
+function finite(value, what) {
+  if (!Number.isFinite(value)) throw new RangeError(`${what} must be a finite number, got ${typeof value === 'object' ? JSON.stringify(value) : value}`);
+  return value;
+}
+
+// Names other engines use for the place of a thing. Ignoring them would leave it at its starting place.
+const OTHER_NAMES = { position: 'pos', translation: 'pos', rotation: 'rot', quaternion: 'quat' };
+function checkPlace(thing, what) {
+  const key = Object.keys(OTHER_NAMES).find((k) => k in thing && !(OTHER_NAMES[k] in thing));
+  if (key) throw new TypeError(`${what} has "${key}". Use "${OTHER_NAMES[key]}".`);
+}
 
 // `rot` is YXZ Euler angles or a quaternion; missing means no turn.
 function writeRotInput(rot, out, off) {
@@ -78,6 +90,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
       );
     }
     names[i] = j.name ?? `joint_${i}`;
+    checkPlace(j, `createSkeleton: joint "${names[i]}"`);
     if (!nameToIndex.has(names[i])) nameToIndex.set(names[i], i);
     if (typeof j.nodeIndex === 'number' && !nodeIndexToJoint.has(j.nodeIndex)) nodeIndexToJoint.set(j.nodeIndex, i);
   }
@@ -114,8 +127,8 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
 
   for (let i = 0; i < jointCount; i++) {
     const j = joints[i];
-    bindPos.set(j.pos ?? j.translation ?? ZERO3, i * 3);
-    writeRotInput(j.rot ?? j.rotation, bindRot, i * 4);
+    bindPos.set(j.pos ?? ZERO3, i * 3);
+    writeRotInput(j.rot, bindRot, i * 4);
     bindScale.set(j.scale ?? [1, 1, 1], i * 3);
   }
   const localPos = bindPos.slice();
@@ -173,14 +186,12 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
 
   function setJointPose(idxOrName, pose) {
     const i = resolveJoint(idxOrName);
-    if (i < 0 || !pose) return false;
-    const p = pose.pos ?? pose.translation;
-    const r = pose.rot ?? pose.rotation;
-    if (p) pos[i].set(p);
-    if (r) writeRotInput(r, localRot, i * 4);
+    if (i < 0) throw new Error(`setJointPose: the skeleton has no joint ${JSON.stringify(idxOrName)}.${typeof idxOrName === 'string' ? didYouMean(idxOrName, names) : ''}`);
+    checkPlace(pose, `setJointPose: the pose of "${names[i]}"`);
+    if (pose.pos) pos[i].set(pose.pos);
+    if (pose.rot) writeRotInput(pose.rot, localRot, i * 4);
     if (pose.scale) scale[i].set(pose.scale);
     dirty = true;
-    return true;
   }
 
   function resetToBindPose() {
@@ -252,7 +263,6 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     setInvMeshMatrix,
     resolveJoint,
     resolveNodeIndex,
-    getJointIndex: resolveJoint,
     setJointPose,
     resetToBindPose,
     update,
@@ -265,12 +275,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
 // 2. Animation Clip (O(log N) Keyframe Search, Slerp, Step & Cubic-Hermite)
 // ============================================================================
 
-const TRACK_PATHS = {
-  translation: 'translation', pos: 'translation', position: 'translation',
-  rotation: 'rotation', rot: 'rotation', quat: 'rotation',
-  scale: 'scale',
-  weights: 'weights', morphWeights: 'weights',
-};
+const TRACK_PATHS = ['translation', 'rotation', 'scale', 'weights'];
 const INTERPOLATIONS = ['LINEAR', 'STEP', 'CUBICSPLINE'];
 
 /**
@@ -282,11 +287,11 @@ export function createAnimationClip(name, tracks = []) {
   let duration = 0;
 
   const normalizedTracks = Array.from(tracks, (raw, i) => {
-    const path = Object.hasOwn(TRACK_PATHS, raw.path) ? TRACK_PATHS[raw.path] : null;
+    const { path } = raw;
     const interpolation = String(raw.interpolation ?? 'LINEAR').toUpperCase();
     const target = raw.target ?? raw.targetNode;
     const where = `Animation clip "${clipName}" track[${i}] (${JSON.stringify(target)} ${raw.path}, ${interpolation})`;
-    if (!path) throw new Error(`${where} has an unsupported path (expected translation, rotation, scale or weights)`);
+    if (!TRACK_PATHS.includes(path)) throw new Error(`${where} has an unsupported path (expected ${TRACK_PATHS.join(', ')})`);
     if (!INTERPOLATIONS.includes(interpolation)) {
       throw new Error(`${where} has an unsupported interpolation (expected ${INTERPOLATIONS.join(', ')})`);
     }
@@ -335,7 +340,7 @@ export function createAnimationClip(name, tracks = []) {
 
 function normalizeLoopMode(loop) {
   if (loop === undefined || loop === true || loop === 'repeat') return 'repeat';
-  if (loop === false || loop === 'once' || loop === 'clamp') return 'once';
+  if (loop === false || loop === 'once') return 'once';
   if (loop === 'pingpong') return 'pingpong';
   throw new Error(`Unsupported animation loop mode: "${loop}" (expected 'repeat', 'once', 'pingpong', or boolean)`);
 }
@@ -462,8 +467,9 @@ function createTargetsRig(entries) {
   objects.forEach((obj, i) => {
     const t = obj.transform ?? obj;
     const s = t.scale ?? 1;
-    rest.pos.set(t.pos ?? t.translation ?? ZERO3, i * 3);
-    writeRotInput(t.quat ?? t.rot ?? t.rotation, rest.rot, i * 4);
+    checkPlace(t, `createAnimationMixer: target "${names[i]}"`);
+    rest.pos.set(t.pos ?? ZERO3, i * 3);
+    writeRotInput(t.quat ?? t.rot, rest.rot, i * 4);
     rest.scale.set(typeof s === 'number' ? [s, s, s] : s, i * 3);
   });
 
@@ -488,7 +494,7 @@ function createTargetsRig(entries) {
     },
     morphObjects(i) {
       const obj = objects[i];
-      return obj.morphWeights || obj.mesh?.targets ? { objects: [obj], rest: obj.morphWeights ?? [] } : null;
+      return obj.morphWeights || obj.mesh?.morphTargets ? { objects: [obj], rest: obj.morphWeights ?? [] } : null;
     },
     apply(viewer) {
       for (let i = 0; i < count; i++) {
@@ -500,10 +506,9 @@ function createTargetsRig(entries) {
           placeObject(obj, matrix, { pos, quat: rot, scale }, viewer);
           continue;
         }
-        write(obj, 'translation' in obj && !('pos' in obj) ? 'translation' : 'pos', pos);
+        write(obj, 'pos', pos);
         write(obj, 'scale', scale);
         if (obj.rot?.length === 4 && !obj.quat) write(obj, 'rot', rot);
-        else if (obj.rotation?.length === 4 && !obj.quat) write(obj, 'rotation', rot);
         else {
           write(obj, 'quat', rot);
           if (obj.rot) write(obj, 'rot', quatToEuler(rot));
@@ -572,7 +577,7 @@ function createModelRig(model) {
       return nameToIndex.get(track.target) ?? -1;
     },
     morphObjects(i) {
-      const objects = model.objects.filter((o) => o.nodeIndex === i && o.mesh.targets);
+      const objects = model.objects.filter((o) => o.nodeIndex === i && o.mesh.morphTargets);
       return objects.length > 0 ? { objects, rest: nodes[i].weights ?? objects[0].mesh.morphWeights ?? [] } : null;
     },
     setRootMatrix(m) {
@@ -650,7 +655,7 @@ function listTargets(targets) {
  *   mixer.play('Walk');
  *   await mountViewer('#stage', asset.scene, { onTick: (dt, time, viewer) => mixer.update(dt, viewer) });
  *
- * Also accepts a skeleton, scene objects to move by id, or { skeleton, targets, morphWeights, morphTargetCount }.
+ * Also accepts a skeleton, a scene or a list of its objects to move by id, or { skeleton, targets, morphWeights }.
  */
 export function createAnimationMixer(target = null) {
   const model = target?.scene ?? target;
@@ -665,16 +670,17 @@ export function createAnimationMixer(target = null) {
   } else if (isSkeleton(target)) {
     skeleton = target;
   } else if (target) {
-    const isConfig = ['skeleton', 'morphWeights', 'morphTargetCount', 'targets', 'objects'].some((k) => k in target);
-    const isOne = ['pos', 'translation', 'rot', 'quat', 'transform'].some((k) => k in target);
+    const isConfig = ['skeleton', 'morphWeights', 'targets'].some((k) => k in target);
+    const isOne = ['pos', 'rot', 'quat', 'transform', ...Object.keys(OTHER_NAMES)].some((k) => k in target);
     if (isConfig) {
+      warnUnknownKeys(target, ['skeleton', 'morphWeights', 'targets'], 'createAnimationMixer options');
       if (target.skeleton && !isSkeleton(target.skeleton)) {
         throw new TypeError('createAnimationMixer: `skeleton` must come from createSkeleton()');
       }
       skeleton = target.skeleton ?? null;
-      ownMorphWeights = target.morphWeights ?? (target.morphTargetCount > 0 ? new Float32Array(target.morphTargetCount) : null);
+      ownMorphWeights = target.morphWeights ?? null;
     }
-    const list = isConfig ? target.targets ?? target.objects : isOne ? [target] : target;
+    const list = isConfig ? target.targets : Array.isArray(model.objects) ? model.objects : isOne ? [target] : target;
     const entries = list ? listTargets(list) : [];
     for (const [name, obj] of entries) {
       if (!obj || typeof obj !== 'object') throw new TypeError(`createAnimationMixer: target "${name}" is not an object to move`);
@@ -770,7 +776,7 @@ export function createAnimationMixer(target = null) {
     }
     const ready = clip.tracks.every((t) =>
       t.stride !== undefined && t.times instanceof Float32Array && t.values instanceof Float32Array
-      && TRACK_PATHS[t.path] === t.path && INTERPOLATIONS.includes(t.interpolation));
+      && TRACK_PATHS.includes(t.path) && INTERPOLATIONS.includes(t.interpolation));
     const normClip = ready ? clip : createAnimationClip(clip.name, clip.tracks);
     const name = alias || normClip.name;
     if (!name) throw new Error('addClip requires a clip with a name or an explicit alias');
@@ -831,8 +837,15 @@ export function createAnimationMixer(target = null) {
     action._lastFoldedTime = time;
   }
 
+  function readPlayOptions(opts, where) {
+    warnUnknownKeys(opts, ['loop', 'weight', 'speed', 'time'], `${where} options`);
+    for (const key of ['weight', 'speed', 'time']) if (opts[key] !== undefined) finite(opts[key], `${where}: ${key}`);
+    if (opts.loop !== undefined) normalizeLoopMode(opts.loop);
+  }
+
   function play(name, opts = {}) {
     const action = getAction(name);
+    readPlayOptions(opts, 'play');
     action.active = true;
     action.paused = false;
     action.loop = normalizeLoopMode(opts.loop);
@@ -864,6 +877,8 @@ export function createAnimationMixer(target = null) {
 
   function crossFadeTo(name, fadeDuration = 0.25, opts = {}) {
     const target = getAction(name);
+    finite(fadeDuration, 'crossFadeTo(name, seconds, options): seconds');
+    readPlayOptions(opts, 'crossFadeTo');
     const weight = Math.max(0, opts.weight ?? 1);
     for (const a of actionList) {
       if (a === target || !a.active) continue;
@@ -898,13 +913,13 @@ export function createAnimationMixer(target = null) {
 
   function setWeight(name, w) {
     const action = getAction(name);
-    action.weight = Math.max(0, w);
+    action.weight = Math.max(0, finite(w, 'setWeight: weight'));
     action.fading = false;
     action.stopOnFadeEnd = false;
   }
 
   function setTimeScale(s) {
-    timeScale = Number.isFinite(s) ? s : 1;
+    timeScale = finite(s, 'setTimeScale: scale');
   }
 
   // Places the whole model or skeleton in the world; null puts it back where the file has it.
@@ -960,7 +975,7 @@ export function createAnimationMixer(target = null) {
     if (viewer && typeof viewer.updateTransform !== 'function') {
       throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
     }
-    const scaledDt = (Number.isFinite(dt) ? dt : 0) * timeScale;
+    const scaledDt = finite(dt, 'mixer.update(dt, viewer): dt') * timeScale;
     for (const rig of rigs) rig.blender.reset();
     for (const channel of channels) channel.reset();
     activeClips.length = 0;
@@ -1247,6 +1262,11 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
   const c = skeleton.resolveJoint(endJoint);
   if (a < 0 || b < 0 || c < 0) {
     throw new Error(`applyTwoBoneIK: unresolved joint(s) (${rootJoint}, ${midJoint}, ${endJoint})`);
+  }
+  const below = (j, top) => { do j = skeleton.parents[j]; while (j >= 0 && j !== top); return j === top; };
+  if (!below(b, a) || !below(c, b)) throw new Error(`applyTwoBoneIK: each joint must hang below the one before it, such as hip, knee, foot; got ${rootJoint}, ${midJoint}, ${endJoint}`);
+  for (const [name, p] of [['targetPos', targetPos], ['polePos', polePos ?? [0, 0, 0]]]) {
+    if (p?.length !== 3 || !Array.prototype.every.call(p, Number.isFinite)) throw new TypeError(`applyTwoBoneIK: ${name} must be [x, y, z] with finite numbers, got ${p}`);
   }
 
   skeleton.update();

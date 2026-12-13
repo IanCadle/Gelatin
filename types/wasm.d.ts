@@ -23,7 +23,7 @@ export interface WasmKernelExports {
 }
 
 export interface ErodeHeightfieldOptions {
-  /** Distance between samples (default 1). */
+  /** Distance between samples. Default `worldSize / (side - 1)`, or 1 without a worldSize. */
   cellSize?: number;
   /** 0..256, default 24. */
   steps?: number;

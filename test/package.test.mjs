@@ -1,5 +1,6 @@
-// What an app gets from a bundler. package.json says "sideEffects": false, so a bundler leaves out every module that
-// nothing is taken from. That is only right while no module does its work by being imported.
+// What an app gets from a bundler. package.json says which modules have "sideEffects", so a bundler leaves out every other one
+// that nothing is taken from. That is only right while no other module does its work by being imported. The main entry is on the
+// list because esbuild otherwise never fills in the tables of the shapes: lathe, extrude2D, text3D and others then throw.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -42,6 +43,14 @@ test('a bundled page that uses three functions draws its ball', async () => {
   const drawn = drawnObjects(log.calls);
   viewer.dispose(); // before the check: a viewer left open keeps the test running
   assert.equal(Object.keys(drawn).length, 1);
+});
+
+test('every shape works in a bundled page, as geom.name and by its name', async () => {
+  const { module: { geom, extrude2D, text3D } } = await bundle(`export { geom, extrude2D, text3D, mountViewer } from './src/index.mjs';`);
+  const square = [[0, 0], [1, 0], [1, 1], [0, 1]], size = (mesh) => mesh.bounds.size.map((v) => Math.round(v * 1e3) / 1e3);
+  for (const extrude of [geom.extrude2D, extrude2D]) assert.deepEqual(size(extrude(square, 2, { axis: 'z' })), [1, 1, 2]);
+  for (const text of [geom.text3D, text3D]) assert.ok(text('A').vertexCount > 0);
+  assert.equal(geom.involuteGear({ teeth: 12, module: 0.1 }).gearMeta.teeth, 12);
 });
 
 test('a page pays only for what it takes', async () => {

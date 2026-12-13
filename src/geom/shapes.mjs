@@ -3,10 +3,11 @@
 export {
   computeNormals,
   computeSurfaceDerivatives,
+  buildMeshData as raw,
   mergeMeshes,
   transformMesh,
 } from './derivatives.mjs';
-export { raw, bevelBox, sphere, cylinder, torus, plane } from './primitives.mjs';
+export { bevelBox, sphere, cylinder, torus, plane } from './primitives.mjs';
 export { lathe, extrude2D, loftSpline, tubeSpline } from './parametric.mjs';
 export { involuteGear } from './gear.mjs';
 export { sdfMesh } from './sdf-mesh.mjs';

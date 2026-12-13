@@ -3,7 +3,7 @@
   "version": "4.0.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": ["./src/index.mjs"],
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"

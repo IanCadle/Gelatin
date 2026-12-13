@@ -1,8 +1,6 @@
 {
  "private": {},
- "exports": {
-  "loadSolidWasm": 1
- },
+ "exports": {},
  "catch": {
   "src/gpu/pbr-baker.mjs": 5
  }
