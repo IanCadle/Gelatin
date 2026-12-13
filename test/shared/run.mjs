@@ -12,6 +12,7 @@ const out = path.resolve(ROOT, option('--out', 'dist/shared')), known = JSON.par
 fs.mkdirSync(out, { recursive: true });
 
 const server = await serve(), page = `${server.url}test/shared/page.html`, results = {}, problems = [];
+let told = false;
 let chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true });
 try {
   await chrome.goto(`${page}?list`, 'window.done'); const names = await chrome.evaluate('window.result');
@@ -20,12 +21,13 @@ try {
   console.log('Drawing with:', chrome.adapters);
   if (!chrome.adapters.WebGPU && engines.some((e) => e !== 'gelatin-webgl2')) throw new Error('This Chrome offers no WebGPU adapter. Use another one (GELATIN_CHROME), or only --engine gelatin-webgl2');
   for (const test of only ?? names.filter((t) => t.startsWith('perf_') === perf)) for (const engine of engines) {
-    let r, time = performance.now();
+    let r, time = performance.now(); chrome.logs.length = 0;
     try { await chrome.goto(`${page}?engine=${engine}&test=${test}${cpu ? '&cpu' : ''}`, 'window.done', cpu ? 180000 : 60000); r = await chrome.evaluate('window.result'); await chrome.screenshot(path.join(out, `${test}.${engine}.png`)); } catch (e) {
       r = { status: 'error', why: e.message.slice(0, 300) }; // the page may hang for good, so start afresh
       await chrome.close(); chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true });
     }
     r.seconds = +((performance.now() - time) / 1000).toFixed(1); (results[test] ??= {})[engine] = r;
+    if (r.status === 'error' && !told) { told = true; console.error([...chrome.logs.map((l) => l.text), chrome.said()].join('\n')); } // once: the first one is the cause
     const excuse = known[engine]?.[test], good = r.status === 'pass' || r.status === 'info';
     const wrong = excuse ? good && `passes now: take it out of known.json ("${excuse}")` : !good && 'not expected';
     if (wrong) problems.push(`${test} ${engine}: ${wrong}`);
