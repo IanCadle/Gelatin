@@ -252,3 +252,9 @@ test('holding the jump key jumps once', () => {
   let speed = player.velocity[1];
   for (let i = 0; i < 12; i++) { player.move([0, 0, 0], 1 / 60, { jump: true }); assert.ok(player.velocity[1] < speed, 'it only slows down on the way up'); speed = player.velocity[1]; }
 });
+
+test('a WebGL 2 viewer on a canvas of the page gives everything back, joints of skins included', async () => {
+  const n = box.positions.length / 3, skinned = { ...box, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => Number(i % 4 === 0)) };
+  const left = await mounted({ objects: [at('a', [0, 0, 0], { mesh: skinned, skinIndex: 0 })], skins: [{ id: 's', jointMatrices: Float32Array.from({ length: 16 }, (_, i) => Number(i % 5 === 0)) }] }, (v, c) => c.gl.live, { backend: 'webgl2' });
+  assert.deepEqual([...left].map((r) => r.kind), []);
+});

@@ -666,7 +666,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (!this.gl) return;
     this.canvas.removeEventListener?.('webglcontextlost', this._onLost);
     this.canvas.removeEventListener?.('webglcontextrestored', this._onRestored);
-    for (const owner of [this._own, ...[...this._items, ...this._meshes.values(), ...this._textures.values(), this._backdrop].map((o) => o?.own ?? [])]) this._free(owner);
+    for (const owner of [this._own, ...[...this._items, ...this._meshes.values(), ...this._textures.values(), ...this._skins.values(), this._backdrop].map((o) => o?.own ?? [])]) this._free(owner);
     // Browsers keep few contexts alive, so give this one back when the canvas goes away with the viewer.
     if (this.opts.ownsCanvas !== false) this.gl.getExtension('WEBGL_lose_context')?.loseContext();
     this._forget();
