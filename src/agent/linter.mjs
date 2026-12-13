@@ -3,16 +3,19 @@
 // Reading, building and solving a document is the job of src/ir; this file reports what that pipeline found and then
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
-import { computeBounds, mat4, sourceTag as makeSourceTag, transformBounds } from '../core/index.mjs';
+import {
+  closestName, COMPACT_SCATTER_BYTES, computeBounds, ENVIRONMENT_KEYS, ENVIRONMENT_PRESETS, findMaterial, MATERIAL_KEYS, MAX_CLUSTER_LIGHTS,
+  normalizeEnvironment, normalizeTransform, parseColorLinear, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS,
+  sourceTag as makeSourceTag, transformBounds,
+} from '../core/index.mjs';
 import { computeNodeOBB, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
 import { analyzeFieldGraph } from '../field/index.mjs';
-import { constraintNodes, IR_SCHEMA, isIRDocument, readIR, socketHost } from '../ir/document.mjs';
-import { isTransparent, materialProblems, readColor } from '../ir/material.mjs';
+import { constraintNodes, IR_SCHEMA, isIRDocument, readAnchor, readIR } from '../ir/document.mjs';
+import { layerOf, materialProblems } from '../ir/material.mjs';
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { checkContext, sceneFromSolved, solveIR } from '../ir/scene.mjs';
-import { closestName, didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
-import { analyzeCoverage, renderSoftware } from '../viewer/index.mjs';
-import { KNOWN_MATERIAL_KEYS, unpackCompactScatter } from '../viewer/software.mjs';
+import { didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
+import { analyzeCoverage, renderSoftware, unpackCompactScatter } from '../viewer/software.mjs';
 
 const DEFAULT_BUDGETS = Object.freeze({ maxParts: 512, maxTriangles: 2_000_000, hoistThreshold: 20 });
 const OPTION_KEYS = [
@@ -23,12 +26,13 @@ const OPTION_KEYS = [
 const CONTACT_KINDS = ['on', 'against', 'span', 'coaxial', 'tangent', 'revolute'];
 const DARK_ALBEDO = 0.008;
 const BRIGHT_ALBEDO = 0.95;
-const COMPACT_SCATTER_BYTES = 32;
+// What defineMaterial() adds next to the field graph it compiles.
+const FIELD_MATERIAL_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
 
 const luminance = (rgb) => 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
 const emittedLight = (mat) => {
-  const rgb = readColor(mat?.emissive, true);
-  return rgb ? luminance(rgb) * (mat.emissiveIntensity ?? mat.emissiveStrength ?? 1) : 0;
+  const rgb = parseColorLinear(mat?.emissive);
+  return rgb ? luminance(rgb) * (mat.emissiveIntensity ?? 1) : 0;
 };
 const isVec3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.prototype.every.call(v, Number.isFinite);
 const fixed = (v) => v.map((x) => Number(x.toFixed(3))).join(', ');
@@ -95,6 +99,7 @@ export function lintScene(scene, opts = {}) {
   if (opts.checkGrounding !== false) checkSupport(view, links, ground, lint);
   const layers = checkScatterLayers(view, ground, lint);
   checkMaterials(view, lint);
+  checkEnvironment(view, lint);
   checkLights(view, lint);
   const coverage = checkCamera(view, lint) && opts.checkFraming !== false ? checkFraming(view, layers, lint) : null;
   return summarize(lint, objects.length, triangles, coverage);
@@ -124,6 +129,9 @@ function shapeProblem(scene) {
   const keys = Object.keys(scene);
   if (!Array.isArray(list) && keys.length > 0) {
     return problem('INVALID_SCENE_SHAPE', null, `Unrecognized document shape: found ${keys.join(', ')} but no "objects", "nodes" or IR "base".${keys.includes('meshes') ? ' Did you mean "objects"?' : ''}`, example);
+  }
+  if (scene.materials !== undefined && !Array.isArray(scene.materials)) {
+    return problem('INVALID_SCENE_SHAPE', null, 'Scene "materials" must be an array', 'Use materials: [{ id, color, ... }] and refer to them by materialIndex');
   }
   return list?.length || scene.scatterLayers?.length ? null : problem('EMPTY_SCENE', null, 'Scene has no objects', 'Add at least one object with scene.add(id, mesh, material)');
 }
@@ -172,13 +180,6 @@ function overlapProblem(a, b, { penetrationDepth, penetrationVector }, coinciden
 
 function viewOfScene(input, context, lint) {
   const scene = Array.isArray(input) ? { objects: input } : input;
-  const materialOf = (o) => {
-    if (isObject(o.material)) return o.material;
-    const list = scene.materials ?? [];
-    const key = o.material ?? o.materialId ?? o.materialIndex;
-    if (!Array.isArray(list)) return list[key] ?? null;
-    return (typeof key === 'number' ? list[key] : list.find((m) => key !== undefined && (m?.id === key || m?.name === key))) ?? null;
-  };
   const meshChecks = new Map(); // scenes often draw one mesh many times
   const seen = new Set();
   const objects = [];
@@ -189,7 +190,7 @@ function viewOfScene(input, context, lint) {
     }
     if (raw.visible === false) return;
     const id = String(raw.id ?? raw.name ?? `obj_${index}`);
-    const material = materialOf(raw);
+    const material = isObject(raw.material) ? raw.material : findMaterial(scene, raw.materialIndex ?? raw.material);
     const sourceTag = tagOf(raw.sourceTag ?? material?.sourceTag, id, raw.generator ?? 'node');
     if (seen.has(id)) {
       lint.add('error', 'DUPLICATE', id, `Two objects have the id "${id}" (objects[${index}] is the second)`, 'Give each object its own id; picking, updates and constraints need it', sourceTag);
@@ -202,17 +203,13 @@ function viewOfScene(input, context, lint) {
     const found = meshChecks.get(mesh);
     for (const p of found) lint.report({ ...p, semanticId: id, message: `Object "${id}" ${p.message}` }, sourceTag);
 
-    const t = raw.transform ?? raw;
-    const scale = typeof t.scale === 'number' ? [t.scale, t.scale, t.scale] : t.scale ?? [1, 1, 1];
-    const pos = t.pos ?? [0, 0, 0];
-    const matrix = raw.matrix ? Float32Array.from(raw.matrix) : mat4.fromTRS(pos, t.rot ?? [0, 0, 0], scale, t.quat ?? null);
-    const finite = matrix.length === 16 && matrix.every(Number.isFinite);
-    if (!finite) lint.add('error', 'NON_FINITE_VALUE', id, `Object "${id}" has NaN/Infinity in its transform`, 'Check pos, rot and scale', sourceTag);
+    const placed = readTransform(raw, `Object "${id}"`, id, sourceTag, lint);
+    const { pos, matrix } = placed ?? normalizeTransform();
     const localBounds = raw.bounds ?? mesh?.bounds ?? (isDrawable(found) ? computeBounds(mesh.positions) : boxBounds(raw.size));
-    const layer = raw.layer ?? material?.layer ?? (material?.transmission > 0.05 ? 'glass' : 'opaque');
+    const layer = raw.layer ?? layerOf(material);
     objects.push({
       id, mesh, material, layer, sourceTag, matrix, pos, localBounds, source: raw,
-      valid: finite && isDrawable(found),
+      valid: Boolean(placed) && isDrawable(found),
       worldBounds: raw.worldBounds ?? transformBounds(localBounds, matrix),
       obb: raw.obb ?? computeNodeOBB(localBounds, matrix),
       instances: Array.isArray(raw.instances) && raw.instances.length > 0 ? raw.instances : null,
@@ -234,6 +231,18 @@ function viewOfScene(input, context, lint) {
     camera: lint.opts.camera ?? scene.camera,
     sampleHeight: context.env?.sampleHeight ?? scene.sampleHeight,
   };
+}
+
+/** The transform of an object or instance, read as the engine does, or null after reporting why it cannot be read. */
+function readTransform(raw, name, id, sourceTag, lint) {
+  try {
+    return normalizeTransform(raw.matrix ? { matrix: raw.matrix } : raw.transform ?? raw, null, name);
+  } catch (err) {
+    const t = raw.transform ?? raw;
+    const broken = nonFinitePath([raw.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
+    lint.add('error', broken ? 'NON_FINITE_VALUE' : 'INVALID_TRANSFORM', id, broken ? `${name} has NaN/Infinity in its transform` : err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians, scale: a number or [x, y, z]', sourceTag);
+    return null;
+  }
 }
 
 function boxBounds(size = [1, 1, 1]) {
@@ -279,7 +288,7 @@ function linksBetween({ objects, constraints, pins }) {
   }
   for (const pin of pins) {
     if (pin.space === 'world') grounded.add(pin.target);
-    if (pin.space === 'socket' && typeof pin.socket === 'string') link(pin.target, socketHost(pin.socket));
+    if (pin.space === 'socket' && typeof pin.socket === 'string') link(pin.target, readAnchor(pin.socket, byId).node);
   }
   return { byId, contact, neighbours, grounded };
 }
@@ -292,7 +301,7 @@ function checkPins({ objects, pins }, { byId }, lint) {
     const held = byId[pin.target];
     const pos = pin.space === 'world' && pin.worldPos ? pin.worldPos : held?.pos;
     if (!(radius > 0) || !pos) continue;
-    const host = pin.space === 'socket' && typeof pin.socket === 'string' ? socketHost(pin.socket) : null;
+    const host = pin.space === 'socket' && typeof pin.socket === 'string' ? readAnchor(pin.socket, byId).node : null;
     const low = held ? held.worldBounds.min[1] : pos[1];
     const high = held ? held.worldBounds.max[1] : pos[1];
     for (const o of objects) {
@@ -398,18 +407,16 @@ function checkSupport({ objects }, { neighbours, grounded }, ground, lint) {
 }
 
 function checkInstances(o, ground, floatThreshold, lint) {
-  const boxes = o.instances.filter(isObject).map((inst) => {
-    const t = inst.transform ?? inst;
-    const scale = typeof t.scale === 'number' ? [t.scale, t.scale, t.scale] : t.scale ?? [1, 1, 1];
-    return transformBounds(o.localBounds, inst.matrix ? Float32Array.from(inst.matrix) : mat4.fromTRS(t.pos ?? [0, 0, 0], t.rot ?? [0, 0, 0], scale, t.quat ?? null));
-  });
-  const broken = boxes.findIndex((b) => nonFinitePath([b.min, b.max], 'bounds'));
-  if (broken >= 0) {
-    o.valid = false;
-    lint.add('error', 'NON_FINITE_VALUE', o.id, `Instance ${broken} of "${o.id}" has NaN/Infinity in its transform`, 'Check the pos, rot and scale of each instance', o.sourceTag);
-  } else {
-    reportFloating(boxes, o, ground, floatThreshold, lint);
+  const boxes = [];
+  for (const [i, inst] of o.instances.entries()) {
+    const placed = readTransform(inst ?? {}, `Instance ${i} of "${o.id}"`, o.id, o.sourceTag, lint);
+    if (!placed) {
+      o.valid = false;
+      return;
+    }
+    boxes.push(transformBounds(o.localBounds, placed.matrix));
   }
+  reportFloating(boxes, o, ground, floatThreshold, lint);
 }
 
 function reportFloating(boxes, owner, ground, floatThreshold, lint) {
@@ -442,7 +449,7 @@ function checkScatterLayers({ scene }, ground, lint) {
     const found = meshProblems(raw?.mesh);
     for (const p of found) lint.report({ ...p, semanticId: id, message: `Scatter layer "${id}" ${p.message}` }, sourceTag);
 
-    const records = readScatterRecords(raw?.compact32 ?? raw?.records ?? raw?.buffer);
+    const records = readScatterRecords(raw?.records);
     if (!records) return bad('INVALID_SCATTER', 'has no records', 'Build them with packCompactScatter()');
     const { count = records.length } = raw;
     if (!Number.isInteger(count) || count < 0 || count > records.length) {
@@ -454,7 +461,7 @@ function checkScatterLayers({ scene }, ground, lint) {
     if (!isDrawable(found)) return false;
     if (checkGrounding !== false && raw.floatingAllowed !== true) {
       const bounds = raw.mesh.bounds ?? computeBounds(raw.mesh.positions);
-      const boxes = used.map(({ pos, scale = 1, quat = null }) => transformBounds(bounds, mat4.fromTRS(pos, [0, 0, 0], [scale, scale, scale], quat)));
+      const boxes = used.map(({ pos, scale = 1, quat = null }) => transformBounds(bounds, normalizeTransform({ pos, scale, quat }).matrix));
       reportFloating(boxes, { id, sourceTag }, ground, floatThreshold, lint);
     }
     return true;
@@ -466,13 +473,13 @@ function checkScatterLayers({ scene }, ground, lint) {
 // ---------------------------------------------------------------------------
 function checkMaterials({ scene, solved, objects }, lint) {
   const seen = new Set(); // by identity: two different materials may carry the same id
-  const check = (mat, id, tag, layer) => {
+  const check = (mat, id, tag, layer = layerOf(mat)) => {
     if (!isObject(mat) || seen.has(mat)) return;
     seen.add(mat);
     const sourceTag = tagOf(mat.sourceTag ?? tag, id, 'material');
-    if (!solved) for (const p of materialProblems(mat, id, layer)) lint.report(p, sourceTag);
-    checkMaterialLook(mat, id, mat.layer ?? layer ?? 'opaque', sourceTag, lint);
-    if (!mat.baked && !mat.textureBaked) checkField(mat.fieldGraph, id, sourceTag, lint);
+    if (!solved) for (const p of materialProblems(mat, id)) lint.report(p, sourceTag);
+    checkMaterialLook(mat, id, layer, sourceTag, lint);
+    checkField(mat.fieldGraph, id, sourceTag, lint);
   };
   for (const o of objects) {
     check(o.material, o.id, o.sourceTag, o.layer);
@@ -480,26 +487,22 @@ function checkMaterials({ scene, solved, objects }, lint) {
   }
   for (const layer of (scene.scatterLayers ?? []).filter(isObject)) {
     const id = String(layer.id ?? 'scatter');
-    check(layer.material ?? scene.materials?.[layer.materialIndex], id, tagOf(layer.sourceTag, id, 'scatter'));
+    check(layer.material ?? findMaterial(scene, layer.materialIndex), id, tagOf(layer.sourceTag, id, 'scatter'));
   }
-  for (const [key, mat] of Object.entries(scene.materials ?? {})) check(mat, String(mat?.id ?? mat?.name ?? `material_${key}`));
+  (scene.materials ?? []).forEach((mat, i) => check(mat, String(mat?.id ?? mat?.name ?? `material_${i}`)));
   (Array.isArray(scene.fields) ? scene.fields : []).forEach((field, i) => checkField(field, `field_${i}`, makeSourceTag(`field_${i}`, { kind: 'field' }), lint));
 }
 
 /** Materials that are valid but will probably not look as intended. */
 function checkMaterialLook(mat, id, layer, tag, lint) {
   const warn = (code, message, fixHint) => lint.add('warn', code, id, message, fixHint, tag);
-  for (const k of Object.keys(mat)) {
-    if (k.startsWith('_') || KNOWN_MATERIAL_KEYS.has(k)) continue;
-    const near = closestName(k, KNOWN_MATERIAL_KEYS);
-    warn('UNKNOWN', `Unknown material property "${k}" on "${id}"${near ? ` (did you mean "${near}"?)` : ''}`, near ? `Rename "${k}" to "${near}"` : `Remove "${k}"; nothing reads it`);
-  }
+  reportUnknownKeys(mat, mat.fieldGraph ? [...MATERIAL_KEYS, ...FIELD_MATERIAL_KEYS] : MATERIAL_KEYS, REMOVED_MATERIAL_KEYS, `material property`, id, tag, lint);
 
-  const rgb = readColor(mat.albedo ?? mat.baseColor ?? mat.color);
+  const rgb = mat.color === undefined ? null : parseColorLinear(mat.color);
   const glass = layer === 'glass' || mat.transmission > 0.05;
   if (rgb && !glass && layer !== 'water' && emittedLight(mat) < 0.5) {
     const lum = luminance(rgb);
-    const metal = (mat.metallic ?? mat.metalness ?? 0) >= 0.5;
+    const metal = mat.metallic >= 0.5;
     if (lum < DARK_ALBEDO) {
       warn('ALBEDO_BLACK_CRUSH', `${metal ? 'Metal' : 'Material'} on "${id}" has linear albedo ${lum.toFixed(4)}, below ${DARK_ALBEDO}; it will look like a hole`, metal ? 'Real metals reflect some light, for example dark titanium "#3a3e44"' : 'Use "#1a1a1a" or lighter, even for black rubber');
     } else if (!metal && lum > BRIGHT_ALBEDO) {
@@ -507,12 +510,20 @@ function checkMaterialLook(mat, id, layer, tag, lint) {
     }
   }
   if (!glass) return;
-  if (mat.ior === undefined || mat.ior === null) {
-    if (mat.kind !== 'MaterialDesc') warn('GLASS_MISSING_IOR', `Glass on "${id}" has no ior`, 'Set ior (water 1.333, crown glass 1.5, sapphire 1.77)');
-  } else if (!(mat.ior > 1 && mat.ior <= 3)) {
-    warn('GLASS_INVALID_IOR', `Glass on "${id}" has ior = ${mat.ior}, which no real material has`, 'Set ior above 1 and at most 3 (crown glass 1.5)');
-  }
+  if (mat.ior > 3) warn('GLASS_INVALID_IOR', `Glass on "${id}" has ior = ${mat.ior}, which no real material has`, 'Set ior to at most 3 (water 1.333, crown glass 1.5, sapphire 1.77)');
   if (layer === 'opaque') warn('GLASS_WRONG_LAYER', `Material on "${id}" has transmission = ${mat.transmission} but is drawn in the opaque layer`, `Set layer: 'glass' on "${id}"`);
+}
+
+/** Names the engine does not read, with the name to use when there is one. */
+function reportUnknownKeys(value, known, removed, what, id, tag, lint) {
+  const names = [...known];
+  for (const k of Object.keys(value)) {
+    if (k.startsWith('_') || names.includes(k)) continue;
+    const old = Object.hasOwn(removed, k) ? removed[k] : null;
+    const near = old ?? closestName(k, names);
+    const on = id === null ? '' : ` on "${id}"`;
+    lint.add('warn', 'UNKNOWN', id, `Unknown ${what} "${k}"${on}${near && !near.includes(' ') ? ` (did you mean "${near}"?)` : ''}`, !near ? `Remove "${k}"; nothing reads it` : near.includes(' ') ? near : `Rename "${k}" to "${near}"`, tag);
+  }
 }
 
 /** Static parts of a field that cost enough per pixel to be worth baking into a texture. */
@@ -528,6 +539,36 @@ function checkField(field, id, tag, lint) {
 }
 
 // ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+const ENVIRONMENT_TAG = makeSourceTag('environment', { kind: 'environment' });
+const DIRECTIONS = ['sunDir', 'windDir'];
+
+/** What normalizeEnvironment would ignore or replace. */
+function checkEnvironment({ scene }, lint) {
+  const env = typeof scene.environment === 'string' ? { preset: scene.environment } : scene.environment ?? {};
+  const bad = (code, message, fixHint) => lint.add('error', code, null, `Environment ${message}`, fixHint, ENVIRONMENT_TAG);
+  reportUnknownKeys(env, ENVIRONMENT_KEYS, REMOVED_ENVIRONMENT_KEYS, 'environment property', null, ENVIRONMENT_TAG, lint);
+  const presets = Object.keys(ENVIRONMENT_PRESETS);
+  if (env.preset != null && !presets.includes(env.preset)) bad('INVALID_ENVIRONMENT', `preset "${env.preset}" does not exist${didYouMean(env.preset, presets)}`, `Use one of: ${presets.join(', ')}`);
+  for (const [key, usual] of Object.entries(normalizeEnvironment())) {
+    const value = env[key];
+    if (value == null) continue;
+    if (DIRECTIONS.includes(key)) {
+      const ok = value.length >= usual.length && Array.prototype.every.call(value, Number.isFinite) && Math.hypot(...value) > 0;
+      if (!ok) bad('INVALID_ENVIRONMENT', `"${key}" must be a direction of ${usual.length} finite numbers`, `Example: ${key}: [${usual.map((v) => Number(v.toFixed(2))).join(', ')}]`);
+    } else if (typeof usual === 'number' && !Number.isFinite(value)) {
+      bad('NON_FINITE_VALUE', `"${key}" must be a finite number, got ${String(value)}`, `The usual value is ${usual}`);
+    } else if (key === 'softboxes') {
+      if (!Array.isArray(value)) bad('INVALID_ENVIRONMENT', '"softboxes" must be an array', 'Example: softboxes: [{ dir: [0, 1, 0], intensity: 2 }]');
+      else if (value.length > 3) lint.add('warn', 'INVALID_ENVIRONMENT', null, `Environment has ${value.length} softboxes; only the first 3 are drawn`, 'Remove the others, or use lights', ENVIRONMENT_TAG);
+    } else if (Array.isArray(usual) && !parseColorLinear(value)) {
+      bad('INVALID_COLOR', `"${key}" is not a color: ${[value].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Lights
 // ---------------------------------------------------------------------------
 const LIGHT_TYPES = ['point', 'spot', 'directional'];
@@ -537,6 +578,9 @@ const LIGHT_KEYS = ['id', 'name', 'type', 'color', 'spot', 'enabled', ...LIGHT_V
 
 function checkLights({ scene, objects }, lint) {
   const lights = Array.isArray(scene.lights) ? scene.lights : [];
+  if (lights.length > MAX_CLUSTER_LIGHTS) {
+    lint.add('warn', 'BUDGET_LIGHTS_EXCEEDED', null, `Scene has ${lights.length} lights; only ${MAX_CLUSTER_LIGHTS} are drawn`, 'Remove lights, or make small ones emissive instead');
+  }
   lights.forEach((light, i) => {
     const id = String(light?.id ?? light?.name ?? `light_${i}`);
     const tag = makeSourceTag(id, { kind: 'light' });
@@ -559,17 +603,16 @@ function checkLights({ scene, objects }, lint) {
       if (!Number.isFinite(light[k])) bad('NON_FINITE_VALUE', `needs a finite number in "${k}", got ${String(light[k])}`, `Set ${k} to a number >= 0`);
       else if (light[k] < 0) bad('RANGE', `has ${k} = ${light[k]}`, `Set ${k} to a number >= 0`);
     }
-    if (light.color !== undefined && !readColor(light.color, true)) bad('INVALID_COLOR', `has the invalid color ${[light.color].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
+    if (light.color !== undefined && !parseColorLinear(light.color)) bad('INVALID_COLOR', `has the invalid color ${[light.color].flat().map(String).join(', ')}`, 'Use "#RRGGBB", a CSS color name or linear [r, g, b]');
   });
 
-  const env = scene.environment ?? scene.env;
-  if (!isObject(env) || !(env.sunIntensity <= 0) || !(env.ambientIntensity <= 0)) return;
-  const lit = env.hdri || env.hdriUrl ||
-    (Array.isArray(env.softboxes) && env.softboxes.some((s) => s?.intensity > 0)) ||
+  const env = normalizeEnvironment(scene.environment);
+  if (env.sunIntensity > 0 || env.ambientIntensity > 0) return;
+  const lit = env.hdri || env.softboxes.some((s) => s.intensity > 0) ||
     lights.some((l) => l?.enabled !== false && (l?.intensity ?? l?.power ?? 1) > 0) ||
     objects.some((o) => emittedLight(o.material) > 0.05);
   if (!lit) {
-    lint.add('warn', 'LIGHT', null, 'Nothing lights the scene (sunIntensity and ambientIntensity are 0 and there are no lights)', 'Raise sunIntensity or ambientIntensity, or add a light with scene.addLight()', makeSourceTag('lighting', { kind: 'environment' }));
+    lint.add('warn', 'LIGHT', null, 'Nothing lights the scene (sunIntensity and ambientIntensity are 0 and there are no lights)', 'Raise sunIntensity or ambientIntensity, or add a light with scene.addLight()', ENVIRONMENT_TAG);
   }
 }
 

@@ -8,7 +8,7 @@
 // scene.mjs), so an edit that is approved here also passes a later check.
 
 import { canonicalJsonHash, stableStringify, vec3 } from '../core/index.mjs';
-import { constraintNodes, IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, socketHost, writeParam } from './document.mjs';
+import { constraintNodes, IR_SCHEMA, parseIR, readAnchor, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
 import { asConflicts, checkContext, solveIR } from './scene.mjs';
 import { clone, didYouMean, isObject } from './util.mjs';
 
@@ -46,7 +46,7 @@ const publicResult = ({ solved, problems }) => ({
 // ---------------------------------------------------------------------------
 // Patch operations
 // ---------------------------------------------------------------------------
-const ENTRY_OP = ['target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'scale', 'size', 'sockets', 'version', 'material', 'layer', 'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
+const ENTRY_OP = ['target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'quat', 'scale', 'size', 'sockets', 'version', 'material', 'layer', 'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
 const CONSTRAINT_REF = ['index', 'constraintId', 'subject', 'kind'];
 const PIN_OP = ['pinId', 'id', 'target', 'pin', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius'];
 const OP_KEYS = {
@@ -332,7 +332,7 @@ function danglingRemedy(before, candidate) {
     .map((c) => candidate.layout.constraints.indexOf(c))
     .reverse(); // from the last to the first, so that each removal leaves the other indices alone
   const pinIds = Object.values(candidate.pins)
-    .filter((pin) => [pin.target, ...(pin.space === 'socket' ? [socketHost(pin.socket)] : [])].some((id) => !Object.hasOwn(candidate.base, id)))
+    .filter((pin) => [pin.target, ...(pin.space === 'socket' ? [readAnchor(pin.socket, candidate.base).node] : [])].some((id) => !Object.hasOwn(candidate.base, id)))
     .map((pin) => pin.id);
   if (constraintIndices.length + pinIds.length === 0) return [];
   return [{

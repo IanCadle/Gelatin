@@ -1,9 +1,9 @@
 // The one pipeline behind planning, checking, stills and scene building:
 // canonical document -> real meshes -> constraint solver -> problems and, when wanted, a drawable scene.
 
-import { resolveUniquePickId, sourceTag } from '../core/index.mjs';
+import { createScene, sourceTag } from '../core/index.mjs';
 import { solveConstraints } from '../constraints/index.mjs';
-import { anchorNode, constraintNodes, parseIR, SPAN_PARAMS, spanParamKey, socketHost } from './document.mjs';
+import { constraintNodes, parseIR, readAnchor, SPAN_PARAMS, spanParamKey } from './document.mjs';
 import { buildEntryMesh, estimateEntryWork, geometryKey, resolveGeneratorName } from './generators.mjs';
 import { materialProblems } from './material.mjs';
 import { createOverlapTest, isDrawable } from './mesh-check.mjs';
@@ -11,15 +11,17 @@ import { didYouMean, isObject, problem } from './util.mjs';
 
 const isGround = (entry) => entry.isGround ?? (resolveGeneratorName(entry.generator) === 'terrainMesh' || entry.layer === 'water');
 
-/** Throws when building and checking this many triangles at once would go over `maxWork`. */
+const seconds = (work) => `${(work / 1e6).toFixed(1)}s`;
+
+/** Throws when building and checking these objects would take more than `maxWork` microseconds, roughly. */
 function checkWork(base, maxWork) {
   if (maxWork === undefined) return;
   const costs = Object.values(base).map((e) => [e.id, estimateEntryWork(e)]).sort((a, b) => b[1] - a[1]);
   const total = costs.reduce((sum, [, cost]) => sum + cost, 0);
   if (total <= maxWork) return;
-  const top = costs.slice(0, 3).map(([id, cost]) => `"${id}" (~${Math.round(cost / 1000)}k)`).join(', ');
+  const top = costs.slice(0, 3).map(([id, cost]) => `"${id}" (${seconds(cost)})`).join(', ');
   throw Object.assign(new RangeError(
-    `The document needs about ${Math.round(total / 1000)}k triangles of work, the limit is ${Math.round(maxWork / 1000)}k. Heaviest: ${top}. Lower their segments, resolution, teeth or text length, or split the request.`,
+    `The document would take about ${seconds(total)}, the limit is ${seconds(maxWork)}. Heaviest: ${top}. Lower their segments, resolution, teeth or text length, or split the document.`,
   ), { code: 'WORK_LIMIT_EXCEEDED' });
 }
 
@@ -29,8 +31,8 @@ function solverConstraint(c, base, meshes) {
   // Whole ids win over "node.socket", so ids with a dot work: hand anchors over as { node, socket }.
   for (const key of c.kind === 'span' ? ['from', 'to'] : c.kind === 'facing' ? ['target'] : []) {
     if (typeof c[key] !== 'string') continue;
-    const node = anchorNode(c[key], base);
-    out[key] = node === c[key] ? { node } : { node, socket: c[key].slice(node.length + 1) };
+    const { node, socket } = readAnchor(c[key], base);
+    out[key] = socket === null ? { node } : { node, socket };
   }
   if (c.kind === 'span' && Object.hasOwn(base, c.subject)) {
     const entry = base[c.subject];
@@ -77,7 +79,7 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
     } catch (err) {
       problems.push(problem(err.code, id, `Cannot build "${id}": ${err.message}`, err.fixHint));
     }
-    problems.push(...materialProblems(entry.material, id, entry.layer));
+    problems.push(...materialProblems(entry.material, id));
     const mesh = meshes.get(id);
     return {
       id,
@@ -119,6 +121,7 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
     }
     const { scale } = node;
     if (!node.matrix.every(Number.isFinite)) {
+      meshes.delete(id);
       problems.push(problem('NON_FINITE_VALUE', id, `Object "${id}" has NaN/Infinity in its transform`, 'Check pos, rot and scale'));
     } else if (scale.some((s) => Math.abs(s) < 1e-9)) {
       problems.push(problem('SCALE', id, `Object "${id}" has degenerate zero scale [${scale.join(', ')}]`, 'Use a non-zero scale on all 3 axes'));
@@ -156,9 +159,9 @@ function pinConflicts(ir, pins, nodes) {
   for (const pin of pins) {
     if (!Object.hasOwn(ir.base, pin.target)) missing(pin, pin.target, `missing node "${pin.target}"`);
     if (pin.space === 'socket') {
-      const host = socketHost(pin.socket);
-      if (!Object.hasOwn(ir.base, host)) missing(pin, host, `a socket on missing node "${host}"`);
-      else if (!Object.hasOwn(nodes[host].worldSockets, pin.socket.slice(host.length + 1))) missing(pin, pin.socket, `unknown socket "${pin.socket}"`);
+      const { node: host, socket } = readAnchor(pin.socket, ir.base);
+      if (!Object.hasOwn(ir.base, host)) missing(pin, host, `a socket on a missing node: "${pin.socket}"`);
+      else if (!Object.hasOwn(nodes[host].worldSockets, socket)) missing(pin, pin.socket, `unknown socket "${pin.socket}"`);
     }
     if (pin.space === 'world' && pin.lock === false) continue; // only keeps a clearance, does not hold the object
     if (holder.has(pin.target)) {
@@ -200,47 +203,38 @@ export function checkContext(buildContext) {
   return buildContext ?? {};
 }
 
-/** Scene objects for a solved canonical document. Objects that could not be built are left out. */
+/** The drawable scene of a solved canonical document. Objects that could not be built are left out. */
 export function sceneFromSolved(ir, { solved, meshes }) {
-  const usedPickIds = new Set();
-  const objects = [];
+  const scene = createScene(ir.meta.environment);
   for (const [id, mesh] of meshes) {
     const entry = ir.base[id];
     const node = solved.resolvedNodes[id];
-    const material = entry.material ?? { color: '#9aa4b0', roughness: 0.55 };
-    const layer = entry.layer ?? material.layer ?? (material.transmission > 0.05 ? 'glass' : 'opaque');
     const tag = entry.sourceTag;
-    objects.push({
-      id,
-      name: entry.name ?? id,
-      pickId: resolveUniquePickId(id, usedPickIds),
-      mesh,
-      matrix: node.matrix,
-      transform: { pos: [...node.pos], rot: [...node.rot], scale: [...node.scale] },
+    const object = scene.add(id, mesh, entry.material ?? { color: '#9aa4b0' }, {
+      name: entry.name,
+      pos: node.pos,
+      rot: node.rot,
+      scale: node.scale,
+      layer: entry.layer,
+      allowOverlap: entry.allowOverlap,
+      isGround: isGround(entry),
+      floatingAllowed: entry.floatingAllowed,
+      sourceTag: isObject(tag) ? tag : sourceTag(tag ?? id, { kind: entry.generator }),
+    });
+    Object.assign(object, {
+      generator: entry.generator,
       bounds: node.localBounds,
       worldBounds: node.worldBounds,
       obb: node.obb,
-      material,
-      layer,
-      generator: entry.generator,
       collidable: entry.collidable !== false,
-      allowOverlap: entry.allowOverlap === true,
       ignorePinClearance: entry.ignorePinClearance === true,
-      isGround: isGround(entry),
-      floatingAllowed: entry.floatingAllowed === true,
-      sourceTag: isObject(tag) ? tag : sourceTag(tag ?? id, { kind: entry.generator }),
     });
   }
-  return {
-    objects,
-    environment: ir.meta.environment ?? 'coastal',
-    camera: ir.meta.camera ?? null,
-    conflicts: solved.conflicts,
-  };
+  return Object.assign(scene, { camera: ir.meta.camera ?? null, conflicts: solved.conflicts });
 }
 
 /**
- * Turn an IR document into a drawable scene { objects, environment, camera, conflicts }.
+ * Turn an IR document into a drawable scene, made with createScene(), plus { camera, conflicts }.
  * Throws when the document cannot be read or an object cannot be built. Layout problems do not stop a drawing: they are
  * listed in `conflicts`. Meshes are shared between scenes built from the same parameters, so treat them as read-only.
  */

@@ -7,8 +7,8 @@
 //   - the width, deckThickness and lateralShift of a span are parameters of the spanning object
 // The rest of src/ir relies on that shape and does not check it again.
 
+import { normalizeTransform, RENDER_LAYERS, splitDottedId } from '../core/index.mjs';
 import { paramTargets, resolveGeneratorName, takesSize } from './generators.mjs';
-import { LAYERS } from './material.mjs';
 import { clone, didYouMean, isObject, nonFinitePath, problem } from './util.mjs';
 
 export const IR_SCHEMA = 'gelatin.ir.v1';
@@ -16,14 +16,14 @@ export const IR_SCHEMA = 'gelatin.ir.v1';
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const ROOT_KEYS = ['schema', 'revision', 'base', 'layout', 'patches', 'pins', 'tombstones', 'meta'];
 const ENTRY_KEYS = [
-  'id', 'name', 'generator', 'version', 'params', 'pos', 'rot', 'scale', 'size', 'material', 'layer', 'sockets',
+  'id', 'name', 'generator', 'version', 'params', 'pos', 'rot', 'quat', 'scale', 'size', 'material', 'layer', 'sockets',
   'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed', 'sourceTag',
 ];
 const PIN_KEYS = ['id', 'target', 'space', 'worldPos', 'socket', 'offset', 'lock', 'clearanceRadius'];
 const TOMBSTONE_KEYS = ['id', 'deletedAtRevision', 'reason', 'snapshot'];
 const FLAGS = ['collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
 const LOCKS = [true, false, 'position', 'world', 'socket', 'all'];
-export const TRANSFORM_KEYS = ['pos', 'rot', 'scale'];
+const TRANSFORM_KEYS = ['pos', 'rot', 'quat', 'scale'];
 export const SPAN_PARAMS = ['width', 'deckThickness', 'lateralShift'];
 
 /** Does this JSON value claim to be an IR document (rather than a scene with `objects`)? */
@@ -148,7 +148,17 @@ export function readIR(raw) {
     } catch (err) {
       bad('IR_INVALID_PARAM', id, `${where}: ${err.message}`, 'Set each value once, under its own name');
     }
-    for (const k of [...TRANSFORM_KEYS, 'size']) if (e[k] !== undefined) checkVec3(e[k], id, `"${k}" of ${where}`);
+    const given = Object.fromEntries(TRANSFORM_KEYS.filter((k) => e[k] !== undefined).map((k) => [k, e[k]]));
+    try {
+      const full = normalizeTransform(given, null, where);
+      for (const k of TRANSFORM_KEYS) delete e[k];
+      if (given.pos != null) e.pos = full.pos;
+      if (given.rot != null || given.quat != null) e.rot = full.rot; // the solver turns objects by their angles
+      if (given.scale != null) e.scale = full.scale;
+    } catch (err) {
+      bad('IR_INVALID_TRANSFORM', id, err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians and scale: a number or [x, y, z]');
+    }
+    if (e.size !== undefined) checkVec3(e.size, id, `"size" of ${where}`);
     if (Array.isArray(e.size) && !e.size.every((v) => v > 0)) {
       bad('IR_INVALID_PARAM', id, `"size" of ${where} must be positive, got ${show(e.size)}`, 'Give [width, height, length] in metres');
     }
@@ -156,8 +166,8 @@ export function readIR(raw) {
     for (const k of FLAGS) {
       if (e[k] !== undefined && typeof e[k] !== 'boolean') bad('IR_INVALID_FLAG', id, `"${k}" of ${where} must be true or false, got ${show(e[k])}`, `Set ${k} to true or false`);
     }
-    if (e.layer !== undefined && !LAYERS.includes(e.layer)) {
-      bad('INVALID_LAYER', id, `layer ${show(e.layer)} of ${where} does not exist${didYouMean(e.layer, LAYERS)}`, `Use one of: ${LAYERS.join(', ')}`);
+    if (e.layer !== undefined && !RENDER_LAYERS.includes(e.layer)) {
+      bad('INVALID_LAYER', id, `layer ${show(e.layer)} of ${where} does not exist${didYouMean(e.layer, RENDER_LAYERS)}`, `Use one of: ${RENDER_LAYERS.join(', ')}`);
     }
     if (e.material !== undefined && !isObject(e.material)) {
       bad('IR_INVALID_MATERIAL', id, `material of ${where} must be an object, got ${show(e.material)}`, 'Use material: { color: "#rrggbb", roughness: 0.5 }');
@@ -258,17 +268,18 @@ export function parseIR(raw) {
 // ---------------------------------------------------------------------------
 // References between parts of a document
 // ---------------------------------------------------------------------------
-/** The node that "<node>.<socket>" belongs to. Node ids may hold dots; socket names may not. */
-export const socketHost = (ref) => ref.slice(0, ref.lastIndexOf('.'));
-
-/** The node an anchor points at, or null for a fixed position. An id that exists as a whole wins over "node.socket". */
-export function anchorNode(ref, base) {
-  if (isObject(ref)) return typeof ref.node === 'string' ? ref.node : null;
+/**
+ * What an anchor points at, as { node, socket }, or null for a fixed position. `socket` is null for a whole node.
+ * When nothing matches, `node` is the text itself, which is then reported as missing.
+ */
+export function readAnchor(ref, base) {
+  if (isObject(ref)) return typeof ref.node === 'string' ? { node: ref.node, socket: ref.socket ?? null } : null;
   if (typeof ref !== 'string') return null;
-  return !Object.hasOwn(base, ref) && ref.includes('.') ? socketHost(ref) : ref;
+  const found = splitDottedId(ref, (id) => Object.hasOwn(base, id));
+  return found ? { node: found.id, socket: found.part } : { node: ref, socket: null };
 }
 
 /** Every node a constraint needs, subject first. */
 export function constraintNodes(c, base) {
-  return [c.subject, anchorNode(c.target, base), anchorNode(c.from, base), anchorNode(c.to, base)].filter((id) => id !== null);
+  return [c.subject, ...[c.target, c.from, c.to].map((ref) => readAnchor(ref, base)?.node).filter((id) => id !== undefined)];
 }

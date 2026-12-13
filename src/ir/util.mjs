@@ -1,4 +1,5 @@
 // Small helpers shared by the IR files.
+import { closestName } from '../core/index.mjs';
 
 export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
 
@@ -10,32 +11,6 @@ export function clone(v) {
   const out = {};
   for (const k of Object.keys(v)) if (v[k] !== undefined) out[k] = clone(v[k]);
   return out;
-}
-
-function editDistance(a, b) {
-  const row = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    let diag = row[0];
-    row[0] = i;
-    for (let j = 1; j <= b.length; j++) {
-      const up = row[j];
-      row[j] = a[i - 1] === b[j - 1] ? diag : 1 + Math.min(diag, up, row[j - 1]);
-      diag = up;
-    }
-  }
-  return row[b.length];
-}
-
-/** The candidate nearest to `word`, or null when nothing is close enough to be a likely typo. */
-export function closestName(word, candidates) {
-  const low = String(word).toLowerCase();
-  let best = null;
-  let bestD = Math.max(2, Math.floor(low.length * 0.4)) + 1;
-  for (const c of candidates) {
-    const d = editDistance(low, c.toLowerCase());
-    if (d < bestD) { bestD = d; best = c; }
-  }
-  return best;
 }
 
 export function didYouMean(word, candidates) {

@@ -9,7 +9,7 @@ import {
   involuteGear, sdfMesh, terrainMesh, text3D, raw,
 } from '../geom/index.mjs';
 import { stableStringify } from '../core/index.mjs';
-import { closestName, didYouMean } from './util.mjs';
+import { didYouMean } from './util.mjs';
 import { sdfFromPrimitives } from './sdf.mjs';
 import { meshProblems } from './mesh-check.mjs';
 
@@ -62,7 +62,7 @@ const count = (list) => (Array.isArray(list) ? list.length : 0);
  * size:    the parameters that a `size` value sets
  * caps:    allowed [min, max] of a number, or of each number in an array
  * lengths: longest allowed list or text
- * work:    rough cost of the build, in triangles
+ * work:    rough cost of building, checking and drawing the object once, in microseconds on an ordinary computer
  */
 const GENERATORS = {
   bevelBox: {
@@ -70,7 +70,7 @@ const GENERATORS = {
     aliases: { w: 'width', h: 'height', thickness: 'height', deckThickness: 'height', depth: 'length', d: 'length' },
     size: ['width', 'height', 'length'],
     caps: { bevelSegs: [0, L.maxSubdivisions] },
-    work: ({ bevelSegs = 1 }) => 12 + 48 * (bevelSegs + 1) ** 2,
+    work: ({ bevelSegs = 1 }) => 3 * (12 + 48 * (bevelSegs + 1) ** 2),
     // The geom default bevel is 4 cm, which rounds a thin plank into a rod. Documents get 4% of the thinnest side.
     build: ({ width = 1, height = 1, length = 1, bevel = Math.max(0, Math.min(width, height, length) * 0.04), bevelSegs = 1 }) =>
       bevelBox(width, height, length, bevel, bevelSegs),
@@ -79,14 +79,14 @@ const GENERATORS = {
     keys: ['radius', 'widthSegs', 'heightSegs'],
     aliases: { r: 'radius', segments: 'widthSegs' },
     caps: { widthSegs: [3, L.maxSegments], heightSegs: [2, L.maxSegments] },
-    work: ({ widthSegs = 32, heightSegs = 20 }) => 2 * widthSegs * heightSegs,
+    work: ({ widthSegs = 32, heightSegs = 20 }) => 8 * widthSegs * heightSegs,
     build: ({ radius, widthSegs, heightSegs }) => sphere(radius, widthSegs, heightSegs),
   },
   cylinder: {
     keys: ['radius', 'rTop', 'rBot', 'height', 'segs', 'bevel'],
     aliases: { r: 'radius', radiusTop: 'rTop', radiusBottom: 'rBot', h: 'height', segments: 'segs', radialSegs: 'segs' },
     caps: { segs: [3, L.maxSegments] },
-    work: ({ segs = 32 }) => 12 * segs,
+    work: ({ segs = 32 }) => 60 * segs,
     build: ({ radius, rTop = radius, rBot = radius, height, segs, bevel }) => {
       if (radius !== undefined && rTop !== radius && rBot !== radius) {
         throw new RangeError('"radius" has no effect when rTop and rBot are both set; remove it');
@@ -98,7 +98,7 @@ const GENERATORS = {
     keys: ['majorR', 'minorR', 'majorSegs', 'minorSegs'],
     aliases: { radius: 'majorR', tube: 'minorR', segments: 'majorSegs' },
     caps: { majorSegs: [3, L.maxSegments], minorSegs: [3, L.maxMinorSegments] },
-    work: ({ majorSegs = 40, minorSegs = 20 }) => 2 * majorSegs * minorSegs,
+    work: ({ majorSegs = 40, minorSegs = 20 }) => 8 * majorSegs * minorSegs,
     build: ({ majorR, minorR, majorSegs, minorSegs }) => torus(majorR, minorR, majorSegs, minorSegs),
   },
   plane: {
@@ -106,7 +106,7 @@ const GENERATORS = {
     aliases: { w: 'width', d: 'depth', length: 'depth', segmentsX: 'segX', widthSegments: 'segX', segmentsZ: 'segZ', heightSegments: 'segZ' },
     size: ['width', 'depth'],
     caps: { segX: [1, L.maxSegments], segZ: [1, L.maxSegments] },
-    work: ({ segX = 1, segZ = 1 }) => 2 * segX * segZ,
+    work: ({ segX = 1, segZ = 1 }) => 8 * segX * segZ,
     build: ({ width, depth, segX, segZ }) => plane(width, depth, segX, segZ),
   },
   lathe: {
@@ -114,7 +114,7 @@ const GENERATORS = {
     aliases: { profile: 'profile2D', points: 'profile2D', segments: 'segs' },
     caps: { segs: [3, L.maxSegments] },
     lengths: { profile2D: L.maxProfilePoints },
-    work: ({ profile2D, segs = 48 }) => 2 * count(profile2D) * segs,
+    work: ({ profile2D, segs = 48 }) => 12 * count(profile2D) * segs,
     build: ({ profile2D, segs, ...opts }) => lathe(profile2D, segs, opts),
   },
   extrude2D: {
@@ -124,7 +124,7 @@ const GENERATORS = {
     lengths: { points2D: L.maxSplinePoints, holes: L.maxProfilePoints },
     work: ({ points2D, holes, bevelSegs = 2 }) => {
       const n = count(points2D) + (Array.isArray(holes) ? holes.reduce((s, h) => s + count(h), 0) : 0);
-      return 4 * n * (bevelSegs + 2) + n * n; // the second term is the polygon triangulation
+      return 100 * n * (bevelSegs + 2) + n * n; // the second term is the polygon triangulation
     },
     build: ({ points2D, depth, ...opts }) => extrude2D(points2D, depth, opts),
   },
@@ -132,7 +132,7 @@ const GENERATORS = {
     args: ['rings3D'],
     aliases: { rings: 'rings3D', sections: 'rings3D' },
     lengths: { rings3D: L.maxLoftRings },
-    work: ({ rings3D }) => 2 * count(rings3D) * Math.max(0, ...(Array.isArray(rings3D) ? rings3D.map(count) : [])),
+    work: ({ rings3D }) => 20 * count(rings3D) * Math.max(0, ...(Array.isArray(rings3D) ? rings3D.map(count) : [])),
     build: ({ rings3D, ...opts }) => {
       if (Array.isArray(rings3D) && rings3D.some((r) => count(r) > L.maxSegments)) {
         throw limitError(`each ring of "rings3D" may have at most ${L.maxSegments} points`);
@@ -145,20 +145,20 @@ const GENERATORS = {
     aliases: { path: 'pathPoints3D', points: 'pathPoints3D', r: 'radius', segs: 'radialSegs', segments: 'radialSegs' },
     caps: { radialSegs: [3, L.maxMinorSegments], subdivisions: [1, 64] },
     lengths: { pathPoints3D: L.maxSplinePoints },
-    work: ({ pathPoints3D, radialSegs = 12, smooth, subdivisions = smooth ? 6 : 1 }) => 2 * count(pathPoints3D) * radialSegs * subdivisions,
+    work: ({ pathPoints3D, radialSegs = 12, smooth, subdivisions = smooth ? 6 : 1 }) => 20 * count(pathPoints3D) * radialSegs * subdivisions,
     build: ({ pathPoints3D, radius, ...opts }) => tubeSpline(pathPoints3D, radius, opts),
   },
   involuteGear: {
     args: [],
     caps: { teeth: [6, L.maxTeeth], spokes: [0, L.maxSpokes], toothSteps: [2, L.maxToothSteps] },
-    work: ({ teeth = 24, toothSteps = 4 }) => 24 * teeth * (toothSteps + 2),
+    work: ({ teeth = 24, toothSteps = 4 }) => 350 * teeth * (toothSteps + 2),
     build: (opts) => involuteGear(opts),
   },
   sdfMesh: {
     args: ['primitives'],
     caps: { resolution: [4, L.maxSdfResolution], aoSteps: [0, 8] },
     lengths: { primitives: L.maxSdfPrimitives },
-    work: (p) => (sdfCells(p) * (1 + count(p.primitives))) / 4,
+    work: (p) => sdfCells(p) * (3 + count(p.primitives) / 4),
     build: ({ sdfFn, primitives, ...opts }) => {
       if (sdfFn && primitives) throw new TypeError('give either "primitives" or "sdfFn", not both');
       return sdfMesh(sdfFn ?? sdfFromPrimitives(primitives), opts);
@@ -169,7 +169,7 @@ const GENERATORS = {
     aliases: { resolution: 'side' },
     caps: { side: [2, L.maxTerrainSide] },
     lengths: { heightfield: L.maxTerrainSide ** 2 },
-    work: ({ heightfield, side = 33 }) => 2 * (count(heightfield) || side * side),
+    work: ({ heightfield, side = 33 }) => 8 * (count(heightfield) || side * side),
     build: ({ heightfield, moisture, curvature, seed, amplitude, side = heightfield ? undefined : 33, ...opts }) => {
       if (heightfield && (seed !== undefined || amplitude !== undefined)) {
         throw new TypeError('"seed" and "amplitude" shape the default terrain and have no effect next to a heightfield; remove them');
@@ -182,7 +182,7 @@ const GENERATORS = {
     aliases: { bevelSize: 'bevel' },
     caps: { bevelSegs: [0, L.maxSubdivisions] },
     lengths: { text: L.maxTextLength },
-    work: ({ text, bevelSegs = 2 }) => 250 * String(text ?? '').length * (bevelSegs + 1),
+    work: ({ text, bevelSegs = 2 }) => 2500 * String(text ?? '').length * (bevelSegs + 1),
     build: ({ text, ...opts }) => {
       if (typeof text !== 'string' || !text.trim()) throw new TypeError('"text" must be a non-empty string');
       return text3D(text, opts);
@@ -191,7 +191,7 @@ const GENERATORS = {
   raw: {
     keys: ['positions', 'normals', 'uvs', 'attributes', 'indices', 'computeDerivatives'],
     lengths: { positions: L.maxRawFloats, indices: L.maxRawFloats },
-    work: ({ positions, indices }) => (count(indices) || count(positions)) / 3,
+    work: ({ positions, indices }) => count(indices) || count(positions),
     build: (p) => raw(p),
   },
 };
@@ -246,7 +246,7 @@ function recipe(entry) {
   return { name, spec: GENERATORS[name], params };
 }
 
-/** Rough cost of building an entry, in triangles. Zero when the build would be refused straight away. */
+/** Rough cost of an entry, in microseconds. Zero when the build would be refused straight away. */
 export function estimateEntryWork(entry) {
   const { spec, params } = recipe(entry);
   if (!spec) return 0;

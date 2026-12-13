@@ -187,7 +187,7 @@ export interface IRBuildContext {
   env?: SolveConstraintsEnv;
   /** Saved entities; a plan lists those whose anchor it changes. */
   saves?: readonly SavedEntityAnchor[];
-  /** Refuse a document that needs more work than this, in triangles. Throws with `code: 'WORK_LIMIT_EXCEEDED'`. */
+  /** Refuse a document that would take longer than this, in estimated microseconds. Throws with `code: 'WORK_LIMIT_EXCEEDED'`. */
   maxWork?: number;
 }
 
