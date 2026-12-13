@@ -19,61 +19,21 @@ export const CYLINDER = 5;
 export const ALL_LAYERS = 0xffffffff;
 
 // The keys each description may have.
-const BODY_KEYS = [
-  'id',
-  'objectId',
-  'type',
-  'shape',
-  'pos',
-  'position',
-  'quat',
-  'rotation',
-  'rot',
-  'linVel',
-  'velocity',
-  'angVel',
-  'layer',
-  'mask',
-];
+const BODY_KEYS = ['id', 'objectId', 'type', 'shape', 'pos', 'quat', 'rot', 'linVel', 'angVel', 'layer', 'mask'];
 
-const RIGID_KEYS = [
-  'mass',
-  'restitution',
-  'friction',
-  'linearDamping',
-  'angularDamping',
-  'canSleep',
-  'ccd',
-  'enableCcd',
-  'sensor',
-  'isSensor',
-  'lockRotation',
-];
+const RIGID_KEYS = ['mass', 'restitution', 'friction', 'linearDamping', 'angularDamping', 'canSleep', 'ccd', 'sensor', 'lockRotation'];
 
 // In the order of SHAPE_TYPES.
 const SHAPE_KEYS = [
   ['radius'],
-  ['halfExtents', 'size'],
-  ['radius', 'halfHeight', 'height'],
+  ['halfExtents'],
+  ['radius', 'halfHeight'],
   HEIGHTFIELD_KEYS,
   ['mesh', 'positions', 'indices'],
-  ['radius', 'halfHeight', 'height'],
+  ['radius', 'halfHeight'],
 ];
 
-export const TRIGGER_KEYS = [
-  'id',
-  'shape',
-  'pos',
-  'position',
-  'quat',
-  'rotation',
-  'rot',
-  'halfExtents',
-  'size',
-  'radius',
-  'mask',
-  'includeStatic',
-];
+export const TRIGGER_KEYS = ['id', 'shape', 'pos', 'quat', 'rot', 'halfExtents', 'radius', 'mask', 'includeStatic'];
 
 export function readBody(desc, id, rigid) {
   const who = `addBody("${id}")`;
@@ -115,11 +75,7 @@ export function readBody(desc, id, rigid) {
   } else {
     const isCapsule = kind === CAPSULE;
     const radius = checkPositive(spec.radius ?? (isCapsule ? 0.35 : 0.5), who, 'radius');
-    let halfHeight = spec.halfHeight;
-    if (halfHeight == null) {
-      if (spec.height == null) halfHeight = 0.5;
-      else halfHeight = isCapsule ? max(0, checkPositive(spec.height, who, 'height') * 0.5 - radius) : spec.height * 0.5;
-    }
+    const halfHeight = spec.halfHeight ?? 0.5;
     dim = [radius, isCapsule ? checkNumber(halfHeight, who, 'halfHeight', 0) : checkPositive(halfHeight, who, 'halfHeight'), 0];
     reach = isCapsule ? radius + halfHeight : hypot(radius, halfHeight);
   }
@@ -131,7 +87,7 @@ export function readBody(desc, id, rigid) {
     data,
     reach,
     ...readPose(desc, who),
-    linVel: [...checkVector(desc.linVel ?? desc.velocity ?? ORIGIN, who, 'linVel')],
+    linVel: [...checkVector(desc.linVel ?? ORIGIN, who, 'linVel')],
     angVel: [...checkVector(desc.angVel ?? ORIGIN, who, 'angVel')],
     layer: checkBits(desc.layer ?? 1, who, 'layer'),
     mask: checkBits(desc.mask ?? ALL_LAYERS, who, 'mask'),
@@ -145,8 +101,8 @@ export function readBody(desc, id, rigid) {
       reject(who, 'lockRotation', 'true, false or three of them', lock);
     Object.assign(body, {
       canSleep: desc.canSleep !== false,
-      ccd: !!(desc.ccd ?? desc.enableCcd),
-      sensor: !!(desc.sensor ?? desc.isSensor),
+      ccd: !!desc.ccd,
+      sensor: !!desc.sensor,
       lock: Array.isArray(lock) ? lock : [lock, lock, lock],
     });
   }
@@ -154,10 +110,8 @@ export function readBody(desc, id, rigid) {
 }
 
 export function readHalfExtents(spec, who) {
-  const name = spec.halfExtents != null ? 'halfExtents' : 'size';
-  const value = spec[name] ?? 1;
-  const scale = name === 'size' ? 0.5 : 1;
-  return (typeof value === 'number' ? [value, value, value] : [...checkVector(value, who, name)].slice(0, 3)).map(
-    (side) => checkPositive(side, who, name) * scale,
-  );
+  const value = spec.halfExtents ?? 0.5;
+  const half = typeof value === 'number' ? [value, value, value] : [...checkVector(value, who, 'halfExtents')].slice(0, 3);
+  for (const side of half) checkPositive(side, who, 'halfExtents');
+  return half;
 }

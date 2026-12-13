@@ -6,7 +6,7 @@ export { BODY_TYPES, SHAPE_TYPES } from './bodies.mjs';
 export { buildTrimeshBVH, raycast, sphereCast } from './bvh.mjs';
 export { createHeightfieldCollider } from './heightfield.mjs';
 export { createSpatialWorld } from './spatial-world.mjs';
-export { createRapierPhysicsWorld, createPhysicsWorld } from './rapier-world.mjs';
+export { createPhysicsWorld } from './rapier-world.mjs';
 export { createCharacterController } from './character.mjs';
 export { FixedTimestepLoop, createFixedLoop } from './loop.mjs';
 export { createInputManager } from './input.mjs';

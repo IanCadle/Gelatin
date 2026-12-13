@@ -8,21 +8,22 @@ import { createWorld } from './world.mjs';
 
 const COLLIDER_AXES = new Float32Array(9); // scratch
 
-export function createRapierPhysicsWorld(RAPIER, options = {}) {
+export function createPhysicsWorld(options = {}) {
+  const RAPIER = options?.rapier;
   if (!RAPIER?.World)
     throw new Error(
       'A physics world requires @dimforge/rapier3d-compat: npm i @dimforge/rapier3d-compat, await RAPIER.init(), createPhysicsWorld({ rapier: RAPIER }). For zero-dep queries use createSpatialWorld().',
     );
-  checkKeys(options, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier', 'RAPIER'], 'createRapierPhysicsWorld()');
+  checkKeys(options, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier'], 'createPhysicsWorld()');
   if (!RAPIER.World.prototype.propagateModifiedBodyPositionsToColliders || !RAPIER.Collider?.prototype.contactShape)
-    throw new Error('createRapierPhysicsWorld() needs a newer @dimforge/rapier3d-compat (tested with 0.21).');
+    throw new Error('createPhysicsWorld() needs a newer @dimforge/rapier3d-compat (tested with 0.21).');
   const NO_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
   const NOWHERE = { x: 0, y: 0, z: 0 };
   const toVector = (a) => ({ x: a[0], y: a[1], z: a[2] });
   const toQuaternion = (q) => ({ x: q[0], y: q[1], z: q[2], w: q[3] });
   const fromVector = (value) => [value.x, value.y, value.z];
   const fromQuaternion = (value) => [value.x, value.y, value.z, value.w];
-  const gravity = new Float32Array(checkVector(options.gravity ?? [0, -9.81, 0], 'createRapierPhysicsWorld()', 'gravity'));
+  const gravity = new Float32Array(checkVector(options.gravity ?? [0, -9.81, 0], 'createPhysicsWorld()', 'gravity'));
   let rapierWorld;
   try {
     rapierWorld = new RAPIER.World(toVector(gravity));
@@ -363,7 +364,7 @@ export function createRapierPhysicsWorld(RAPIER, options = {}) {
           mass: dynamic ? rigidBody.mass() : 0,
           friction: collider.friction(),
           restitution: collider.restitution(),
-          isSensor: collider.isSensor(),
+          sensor: collider.isSensor(),
         };
       },
       each(callback) {
@@ -459,6 +460,3 @@ export function createRapierPhysicsWorld(RAPIER, options = {}) {
   rapierWorld.timestep = world.fixedDt;
   return world;
 }
-
-export const createPhysicsWorld = (opts = {}, rapierOpts = {}) =>
-  opts?.World ? createRapierPhysicsWorld(opts, rapierOpts) : createRapierPhysicsWorld(opts?.rapier ?? opts?.RAPIER, opts ?? {});

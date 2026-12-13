@@ -11,7 +11,7 @@ const NUMBER_OPTIONS = ['radius', 'height', 'maxSlopeDeg', 'stepHeight', 'gravit
 export function createCharacterController(world, options = {}) {
   if (!world?._sweep) throw new Error('createCharacterController() requires a SpatialWorld or Rapier PhysicsWorld.');
   const who = 'createCharacterController()';
-  checkKeys(options, ['id', 'pos', 'position', 'ignore', 'syncBody', 'mask', ...NUMBER_OPTIONS], who);
+  checkKeys(options, ['id', 'pos', 'ignore', 'syncBody', 'mask', ...NUMBER_OPTIONS], who);
   for (const name of NUMBER_OPTIONS) if (options[name] != null) checkNumber(options[name], who, name, name === 'gravity' ? -Infinity : 0);
   const {
     radius: givenRadius = 0.35,
@@ -33,7 +33,7 @@ export function createCharacterController(world, options = {}) {
   const syncId = options.syncBody == null ? null : idOf(options.syncBody);
   const ignored = idSet(options.ignore) ?? new Set();
   if (syncId !== null) ignored.add(syncId);
-  const feet = new Float32Array(checkVector(options.pos ?? options.position ?? ORIGIN, who, 'pos'));
+  const feet = new Float32Array(checkVector(options.pos ?? ORIGIN, who, 'pos'));
   const velocity = new Float32Array(3);
   const groundNormal = new Float32Array([0, 1, 0]);
   const left = new Float32Array(3); // the part of this move still to do

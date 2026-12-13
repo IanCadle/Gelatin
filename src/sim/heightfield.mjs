@@ -11,13 +11,10 @@ export const HEIGHTFIELD_KEYS = [
   'type',
   'heightfield',
   'heights',
-  'data',
   'cols',
   'rows',
-  'side',
   'sizeX',
   'sizeZ',
-  'size',
   'originX',
   'originZ',
   'heightAt',
@@ -32,8 +29,8 @@ export const cellIndex = (value, origin, size, count) => clamp(floor((value - or
 export function readHeightfield(desc, who) {
   const given = desc.heightfield;
   if (given?._field) return given._field;
-  if (given && !Array.isArray(given)) checkKeys(given, HEIGHTFIELD_KEYS, `${who}.heightfield`);
-  const spec = given && !Array.isArray(given) ? { ...desc, ...given } : (given ?? desc);
+  if (given) checkKeys(given, HEIGHTFIELD_KEYS, `${who}.heightfield`);
+  const spec = { ...desc, ...given };
   if (typeof spec.heightAt === 'function') {
     const limits = spec.bounds ?? {};
     const FAR = 1e4;
@@ -45,29 +42,18 @@ export function readHeightfield(desc, who) {
       bounds: boundKeys.map((name, i) => checkNumber(limits[name] ?? (i < 3 ? -FAR : FAR), who, `bounds.${name}`)),
     };
   }
-  const size = typeof spec.size === 'number' ? [spec.size, spec.size] : spec.size;
-  const [heights, givenCols, givenRows, givenX, givenZ, givenOriginX, givenOriginZ] = Array.isArray(spec)
-    ? spec
-    : [
-        spec.heights ?? spec.data,
-        spec.cols ?? spec.side,
-        spec.rows ?? spec.side,
-        spec.sizeX ?? size?.[0],
-        spec.sizeZ ?? size?.[1],
-        spec.originX,
-        spec.originZ,
-      ];
+  const { heights } = spec;
   if (!heights?.length) reject(who, 'heights', 'a list of numbers', heights);
-  const cols = givenCols ?? Math.round(sqrt(heights.length));
-  const rows = givenRows ?? heights.length / cols;
+  const cols = spec.cols ?? Math.round(sqrt(heights.length));
+  const rows = spec.rows ?? heights.length / cols;
   if (!(Number.isInteger(cols) && Number.isInteger(rows) && cols > 1 && rows > 1 && heights.length === cols * rows))
     throw new RangeError(
       `${who}: ${heights.length} heights do not fill a grid of ${cols} columns by ${rows} rows (each must be 2 or more).`,
     );
-  const sizeX = checkPositive(givenX ?? cols - 1, who, 'sizeX');
-  const sizeZ = checkPositive(givenZ ?? sizeX, who, 'sizeZ');
-  const originX = checkNumber(givenOriginX ?? -sizeX * 0.5, who, 'originX');
-  const originZ = checkNumber(givenOriginZ ?? -sizeZ * 0.5, who, 'originZ');
+  const sizeX = checkPositive(spec.sizeX ?? cols - 1, who, 'sizeX');
+  const sizeZ = checkPositive(spec.sizeZ ?? sizeX, who, 'sizeZ');
+  const originX = checkNumber(spec.originX ?? -sizeX * 0.5, who, 'originX');
+  const originZ = checkNumber(spec.originZ ?? -sizeZ * 0.5, who, 'originZ');
   const grid = heights instanceof Float32Array ? heights : new Float32Array(heights);
   let minY = Infinity;
   let maxY = -Infinity;
@@ -346,8 +332,8 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
 }
 
 export function createHeightfieldCollider(desc) {
-  if (!desc?._field && !Array.isArray(desc)) checkKeys(desc, HEIGHTFIELD_KEYS, 'createHeightfieldCollider()');
-  const field = readHeightfield(Array.isArray(desc) ? { heightfield: desc } : desc, 'createHeightfieldCollider()');
+  if (!desc?._field) checkKeys(desc, HEIGHTFIELD_KEYS, 'createHeightfieldCollider()');
+  const field = readHeightfield(desc, 'createHeightfieldCollider()');
   const bounds = field.bounds;
   return {
     _isHeightfieldCollider: true,
