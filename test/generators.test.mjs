@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { geom } from '../src/geom/index.mjs';
 import { createIR, evaluateIR, planPatch } from '../src/ir/index.mjs';
 import { handleMcpRequest, lintScene, materializeIRToScene } from '../src/agent/index.mjs';
-import { testWithKnownFaults } from './helpers/known-faults.mjs';
 
 const square = [[0, 0], [2, 0], [2, 1], [0, 1]];
 const ring = (y) => [[-1, y, -1], [-1, y, 1], [1, y, 1], [1, y, -1]];
@@ -50,9 +49,6 @@ const openEdges = (m) => {
   return [...edges.values()].filter((n) => n !== 2).length;
 };
 
-const guessed = 'the planner guesses the size from the names of the options instead of building the mesh';
-const check = testWithKnownFaults(Object.fromEntries(['lathe', 'extrude2D', 'loftSpline', 'tubeSpline', 'sdfMesh', 'terrainMesh', 'text3D', 'plane', 'raw'].map((name) => [`${name}: planning uses the size of the mesh`, guessed])));
-
 test('every generator that a document may name is in the table', async () => {
   const { result } = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gelatin_capabilities', arguments: {} } });
   assert.deepEqual([...result.structuredContent.geometryGenerators].sort(), Object.keys(SHAPES).sort());
@@ -91,7 +87,7 @@ for (const [name, { params, mesh, size, volume }] of Object.entries(SHAPES)) {
     const found = lintScene(ir()).diagnostics.filter((d) => d.severity === 'error');
     assert.deepEqual(found.map((d) => `${d.code} ${d.message}`), []);
   });
-  check(`${name}: planning uses the size of the mesh`, () => {
+  test(`${name}: planning uses the size of the mesh`, () => {
     const node = evaluateIR(ir()).resolvedNodes.a, { size: real } = mesh().bounds;
     sameSize(node.localBounds.size, real, 'the planned size');
     const plan = planPatch(ir(), { ops: [{ op: 'set_param', target: 'a', pos: [3, 0, 0] }] });

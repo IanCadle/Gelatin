@@ -150,7 +150,7 @@ export async function openChrome({ cpu = false, width = 1280, height = 720, unca
         await open(new URL(EMPTY, url).href, loaded, timeout);
         const adapters = await evaluate(ADAPTERS), real = Object.entries(adapters).filter(([, name]) => name && !SOFTWARE.test(name));
         if (cpu && real.length) throw new Error(`--cpu was asked for, but Chrome offers ${real.map(([api, name]) => `"${name}" for ${api}`).join(' and ')}`);
-        this.adapters = adapters;
+        this.adapters = adapters; logs.length = 0; // Chrome warns about the question itself
       }
       await open(url, ready, timeout);
     },
