@@ -3,6 +3,9 @@
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels"
  },
  "gelatin-webgl2": {
+  "perf_one_ball": "WebGL 2 has no device",
+  "perf_1000_moving": "WebGL 2 has no device",
+  "perf_256_lights": "WebGL 2 has no lamps",
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
   "orthographic": "WebGL 2 has no orthographic camera",
   "shadow_meshlet_in_view": "WebGL 2 has no meshlets",

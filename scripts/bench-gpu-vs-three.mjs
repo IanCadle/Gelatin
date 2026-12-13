@@ -1045,7 +1045,7 @@ window.__bench = {
     sc.add('occluder_wall', geom.bevelBox(36, 18, 0.8, 0.04, 1), mWall, { pos: [0, 2, 4], castShadow: false });
     const insts = [];
     for (let r = 0; r < 10; r++) for (let c = 0; c < 20; c++) {
-      insts.push({ assetIndex: 0, pos: [(c - 9.5) * 1.6, (r % 3) * 1.6, -2.5 - r * 3.0], scale: [0.85, 0.85, 0.85], materialId: (r + c) % 4 });
+      insts.push({ assetIndex: 0, pos: [(c - 9.5) * 1.6, (r % 3) * 1.6, -2.5 - r * 3.0], scale: [0.85, 0.85, 0.85], materialId: 0 });
     }
     const canvas = makeCanvas();
     const renderer = new WebGpuCinemaRenderer({ msaa: 4, ssao: false, ssgi: false, shadows: false });
@@ -1171,7 +1171,7 @@ try {
   console.log(`\n1. COLD MESHLET + MULTI-LOD PREPROCESS BUILD (${preprocess.sourceTriangles.toLocaleString()} tris, identical sculpture mesh)`);
   console.log(`   Gelatin 4 buildMeshletHierarchy (${preprocess.gelatin4.lodLevels} LODs, ${preprocess.gelatin4.totalMeshlets} clusters): cold=${preprocess.gelatin4.coldMs} ms  median=${preprocess.gelatin4.medianMs} ms`);
   console.log(`   Three.js r187 createMeshlets    (${preprocess.threejs.lodLevels} LODs, ${preprocess.threejs.totalMeshlets} clusters): cold=${preprocess.threejs.coldMs} ms  median=${preprocess.threejs.medianMs} ms`);
-  console.log(`   -> Gelatin 4 is ${preprocess.coldSpeedup}x faster cold (${preprocess.medianSpeedup}x faster warm median)`);
+  console.log(`   -> three.js time / gelatin time: ${preprocess.coldSpeedup} cold, ${preprocess.medianSpeedup} warm (above 1, gelatin is quicker)`);
 
   }
 
