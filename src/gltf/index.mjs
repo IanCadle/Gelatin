@@ -16,6 +16,8 @@ import {
   computeSurfaceDerivatives,
   computeTriplanarUVs,
 } from '../geom/derivatives.mjs';
+import { createAnimationClip } from '../anim/index.mjs';
+import { decomposeMatrix, parentFirstOrder, quatFromToUnit, quatNormalize, quatToEuler } from '../anim/math.mjs';
 import {
   decodeMeshoptVertexBuffer,
   decodeMeshoptIndexBuffer,
@@ -161,32 +163,9 @@ function toUint8View(input) {
 }
 
 function decodeBase64(b64) {
-  const clean = b64.replace(/\s+/g, '');
-  if (typeof atob === 'function') {
-    const bin = atob(clean);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const lookup = new Int16Array(128).fill(-1);
-  for (let i = 0; i < 64; i++) lookup[alphabet.charCodeAt(i)] = i;
-  let pad = 0;
-  if (clean.endsWith('==')) pad = 2;
-  else if (clean.endsWith('=')) pad = 1;
-  const outLen = ((clean.length * 3) >> 2) - pad;
-  const out = new Uint8Array(outLen);
-  let p = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const a = lookup[clean.charCodeAt(i)] & 63;
-    const b = lookup[clean.charCodeAt(i + 1)] & 63;
-    const c = i + 2 < clean.length && clean[i + 2] !== '=' ? (lookup[clean.charCodeAt(i + 2)] & 63) : 0;
-    const d = i + 3 < clean.length && clean[i + 3] !== '=' ? (lookup[clean.charCodeAt(i + 3)] & 63) : 0;
-    const triple = (a << 18) | (b << 12) | (c << 6) | d;
-    if (p < outLen) out[p++] = (triple >> 16) & 0xff;
-    if (p < outLen) out[p++] = (triple >> 8) & 0xff;
-    if (p < outLen) out[p++] = triple & 0xff;
-  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
@@ -248,67 +227,6 @@ function parseLinearRGB(input, fallback = [1, 1, 1], allowHdr = false) {
     return [input.r ?? fallback[0], input.g ?? fallback[1], input.b ?? fallback[2]];
   }
   return [fallback[0], fallback[1], fallback[2]];
-}
-
-// Column-major 4x4 matrix inversion (returns Float32Array(16), identity if singular)
-function invertMat4(m) {
-  const out = new Float32Array(16);
-  const a00 = m[0],  a01 = m[1],  a02 = m[2],  a03 = m[3];
-  const a10 = m[4],  a11 = m[5],  a12 = m[6],  a13 = m[7];
-  const a20 = m[8],  a21 = m[9],  a22 = m[10], a23 = m[11];
-  const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
-
-  const b00 = a00 * a11 - a01 * a10;
-  const b01 = a00 * a12 - a02 * a10;
-  const b02 = a00 * a13 - a03 * a10;
-  const b03 = a01 * a12 - a02 * a11;
-  const b04 = a01 * a13 - a03 * a11;
-  const b05 = a02 * a13 - a03 * a12;
-  const b06 = a20 * a31 - a21 * a30;
-  const b07 = a20 * a32 - a22 * a30;
-  const b08 = a20 * a33 - a23 * a30;
-  const b09 = a21 * a32 - a22 * a31;
-  const b10 = a21 * a33 - a23 * a31;
-  const b11 = a22 * a33 - a23 * a32;
-
-  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-  if (Math.abs(det) < 1e-12) {
-    out[0] = out[5] = out[10] = out[15] = 1;
-    return out;
-  }
-  det = 1 / det;
-
-  out[0]  = (a11 * b11 - a12 * b10 + a13 * b09) * det;
-  out[1]  = (a02 * b10 - a01 * b11 - a03 * b09) * det;
-  out[2]  = (a31 * b05 - a32 * b04 + a33 * b03) * det;
-  out[3]  = (a22 * b04 - a21 * b05 - a23 * b03) * det;
-  out[4]  = (a12 * b08 - a10 * b11 - a13 * b07) * det;
-  out[5]  = (a00 * b11 - a02 * b08 + a03 * b07) * det;
-  out[6]  = (a32 * b02 - a30 * b05 - a33 * b01) * det;
-  out[7]  = (a20 * b05 - a22 * b02 + a23 * b01) * det;
-  out[8]  = (a10 * b10 - a11 * b08 + a13 * b06) * det;
-  out[9]  = (a01 * b08 - a00 * b10 - a03 * b06) * det;
-  out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
-  out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
-  out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
-  out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
-  out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
-  out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
-  return out;
-}
-
-// Shortest-arc unit quaternion rotating glTF default light forward [0, 0, -1] to desired unit direction
-function quatFromNegZToDir(dir) {
-  const len = Math.hypot(dir[0], dir[1], dir[2]);
-  if (len < 1e-8) return [0, 0, 0, 1];
-  const dx = dir[0] / len;
-  const dy = dir[1] / len;
-  const dz = dir[2] / len;
-  const dot = -dz; // dot([0,0,-1], [dx,dy,dz])
-  if (dot >= 1 - 1e-6) return [0, 0, 0, 1];
-  if (dot <= -1 + 1e-6) return [0, 1, 0, 0];
-  // cross([0,0,-1], [dx,dy,dz]) = [dy, -dx, 0]
-  return normalizeQuat([dy, -dx, 0, 1 + dot]);
 }
 
 // Zero-dependency synchronous PNG encoder (stored DEFLATE blocks) for embedding inline rgba/bitmap textures in exportGLB
@@ -466,253 +384,6 @@ function detectImageMimeType(bytes, uri, fallback = 'application/octet-stream') 
   return fallback;
 }
 
-// Local track sampler so imported GltfAsset animation clips implement AnimationClip.sampleTrack() with zero coupling to /anim
-const TRACK_PATH_CODE = Object.freeze({ translation: 0, rotation: 1, scale: 2, weights: 3 });
-const TRACK_INTERP_CODE = Object.freeze({ LINEAR: 0, STEP: 1, CUBICSPLINE: 2 });
-
-function sampleGltfTrack(track, time, out = null, outOff = 0) {
-  const times = track.times;
-  const values = track.values;
-  const stride = track.stride;
-  const n = times.length;
-  const dst = out ?? new Float32Array(stride);
-  if (n === 0 || stride === 0) return dst;
-  const isRot = track._pathCode === 1;
-  const interp = track._interpCode;
-
-  const normQ = () => {
-    const len = Math.hypot(dst[outOff], dst[outOff + 1], dst[outOff + 2], dst[outOff + 3]);
-    if (len > 1e-8) {
-      const inv = 1 / len;
-      dst[outOff] *= inv; dst[outOff + 1] *= inv; dst[outOff + 2] *= inv; dst[outOff + 3] *= inv;
-    } else {
-      dst[outOff] = 0; dst[outOff + 1] = 0; dst[outOff + 2] = 0; dst[outOff + 3] = 1;
-    }
-  };
-
-  if (n === 1 || time <= times[0]) {
-    const off = interp === 2 ? stride : 0;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[off + k];
-    if (isRot) normQ();
-    return dst;
-  }
-  const last = n - 1;
-  if (time >= times[last]) {
-    const off = interp === 2 ? (last * 3 + 1) * stride : last * stride;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[off + k];
-    if (isRot) normQ();
-    return dst;
-  }
-  let lo = 0, hi = last;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (times[mid] <= time) lo = mid; else hi = mid;
-  }
-  const i0 = lo, i1 = lo + 1, dt = times[i1] - times[i0];
-  if (interp === 1 || dt <= 1e-12) {
-    const off = interp === 2 ? (i0 * 3 + 1) * stride : i0 * stride;
-    for (let k = 0; k < stride; k++) dst[outOff + k] = values[off + k];
-    if (isRot) normQ();
-    return dst;
-  }
-  const s = (time - times[i0]) / dt;
-  if (interp === 0) {
-    const o0 = i0 * stride, o1 = i1 * stride;
-    if (isRot) {
-      let ax = values[o0], ay = values[o0 + 1], az = values[o0 + 2], aw = values[o0 + 3];
-      let bx = values[o1], by = values[o1 + 1], bz = values[o1 + 2], bw = values[o1 + 3];
-      let dot = ax * bx + ay * by + az * bz + aw * bw;
-      if (dot < 0) { dot = -dot; bx = -bx; by = -by; bz = -bz; bw = -bw; }
-      if (dot > 0.9995) {
-        dst[outOff] = ax + (bx - ax) * s; dst[outOff + 1] = ay + (by - ay) * s;
-        dst[outOff + 2] = az + (bz - az) * s; dst[outOff + 3] = aw + (bw - aw) * s;
-      } else {
-        const theta = Math.acos(Math.min(1, dot));
-        const sinT = Math.sin(theta) || 1;
-        const s0 = Math.sin((1 - s) * theta) / sinT, s1 = Math.sin(s * theta) / sinT;
-        dst[outOff] = s0 * ax + s1 * bx; dst[outOff + 1] = s0 * ay + s1 * by;
-        dst[outOff + 2] = s0 * az + s1 * bz; dst[outOff + 3] = s0 * aw + s1 * bw;
-      }
-      normQ();
-    } else {
-      for (let k = 0; k < stride; k++) dst[outOff + k] = values[o0 + k] + (values[o1 + k] - values[o0 + k]) * s;
-    }
-    return dst;
-  }
-  const s2 = s * s, s3 = s2 * s;
-  const h00 = 2 * s3 - 3 * s2 + 1, h10 = (s3 - 2 * s2 + s) * dt, h01 = -2 * s3 + 3 * s2, h11 = (s3 - s2) * dt;
-  const v0Off = (i0 * 3 + 1) * stride, b0Off = (i0 * 3 + 2) * stride;
-  const a1Off = (i1 * 3 + 0) * stride, v1Off = (i1 * 3 + 1) * stride;
-  for (let k = 0; k < stride; k++) {
-    dst[outOff + k] = h00 * values[v0Off + k] + h10 * values[b0Off + k] + h01 * values[v1Off + k] + h11 * values[a1Off + k];
-  }
-  if (isRot) normQ();
-  return dst;
-}
-
-// Attach non-enumerable live aliases to imported materials so `albedo` is the single canonical
-// enumerable color property copied by `{ ...m }` in renderer.mjs (GLTF-19), while reading/writing
-// `baseColor`, `color`, `baseColorFactor`, or `*Factor` always stays synchronized live.
-function attachLiveMaterialAliases(mat) {
-  Object.defineProperties(mat, {
-    baseColor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.albedo; },
-      set(v) { this.albedo = v; },
-    },
-    color: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.albedo; },
-      set(v) { this.albedo = v; },
-    },
-    baseColorFactor: {
-      enumerable: false,
-      configurable: true,
-      get() {
-        const rgb = parseLinearRGB(this.albedo, [1, 1, 1]);
-        return [rgb[0], rgb[1], rgb[2], this.opacity ?? 1];
-      },
-      set(v) {
-        if (v && v.length >= 3) {
-          this.albedo = [v[0], v[1], v[2]];
-          if (v.length >= 4) this.opacity = v[3];
-        }
-      },
-    },
-    metallicFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.metallic; },
-      set(v) { this.metallic = v; },
-    },
-    roughnessFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.roughness; },
-      set(v) { this.roughness = v; },
-    },
-    emissiveFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.emissive; },
-      set(v) { this.emissive = v; },
-    },
-    transmissionFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.transmission; },
-      set(v) { this.transmission = v; },
-    },
-    clearcoatFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.clearcoat; },
-      set(v) { this.clearcoat = v; },
-    },
-    clearcoatRoughnessFactor: {
-      enumerable: false,
-      configurable: true,
-      get() { return this.clearcoatRoughness; },
-      set(v) { this.clearcoatRoughness = v; },
-    },
-  });
-  return mat;
-}
-
-function normalizeQuat(q) {
-  const len = Math.hypot(q[0], q[1], q[2], q[3]);
-  if (len < 1e-10) return [0, 0, 0, 1];
-  const inv = 1 / len;
-  return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
-}
-
-// Convert unit quaternion [x,y,z,w] to YXZ Euler [rx,ry,rz] matching core/index.mjs eulerToQuat
-function quatToEuler(q) {
-  const [x, y, z, w] = normalizeQuat(q);
-  const x2 = x + x, y2 = y + y, z2 = z + z;
-  const xx = x * x2, xy = x * y2, xz = x * z2;
-  const yy = y * y2, yz = y * z2, zz = z * z2;
-  const wx = w * x2, wy = w * y2, wz = w * z2;
-
-  const r00 = 1 - (yy + zz);
-  const r10 = xy + wz;
-  const r20 = xz - wy;
-  const r11 = 1 - (xx + zz);
-  const r02 = xz + wy;
-  const r12 = yz - wx;
-  const r22 = 1 - (xx + yy);
-
-  const sinX = Math.max(-1, Math.min(1, -r12));
-  const rx = Math.asin(sinX);
-  let ry, rz;
-  if (Math.abs(sinX) < 0.999999) {
-    ry = Math.atan2(r02, r22);
-    rz = Math.atan2(r10, r11);
-  } else {
-    ry = Math.atan2(-r20, r00);
-    rz = 0;
-  }
-  return [rx, ry, rz];
-}
-
-// Decompose column-major 4x4 affine matrix into { translation, rotation (quat), scale }
-function decomposeMatrix(m) {
-  const tx = m[12], ty = m[13], tz = m[14];
-  let sx = Math.hypot(m[0], m[1], m[2]);
-  const sy = Math.hypot(m[4], m[5], m[6]);
-  const sz = Math.hypot(m[8], m[9], m[10]);
-
-  const det =
-    m[0] * (m[5] * m[10] - m[6] * m[9]) -
-    m[4] * (m[1] * m[10] - m[2] * m[9]) +
-    m[8] * (m[1] * m[6] - m[2] * m[5]);
-  if (det < 0) sx = -sx;
-
-  const invSx = Math.abs(sx) > 1e-10 ? 1 / sx : 0;
-  const invSy = Math.abs(sy) > 1e-10 ? 1 / sy : 0;
-  const invSz = Math.abs(sz) > 1e-10 ? 1 / sz : 0;
-
-  const r00 = m[0] * invSx, r10 = m[1] * invSx, r20 = m[2] * invSx;
-  const r01 = m[4] * invSy, r11 = m[5] * invSy, r21 = m[6] * invSy;
-  const r02 = m[8] * invSz, r12 = m[9] * invSz, r22 = m[10] * invSz;
-
-  const trace = r00 + r11 + r22;
-  let qx, qy, qz, qw;
-  if (trace > 0) {
-    const s = 0.5 / Math.sqrt(trace + 1.0);
-    qw = 0.25 / s;
-    qx = (r21 - r12) * s;
-    qy = (r02 - r20) * s;
-    qz = (r10 - r01) * s;
-  } else if (r00 > r11 && r00 > r22) {
-    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r00 - r11 - r22));
-    qw = (r21 - r12) / s;
-    qx = 0.25 * s;
-    qy = (r01 + r10) / s;
-    qz = (r02 + r20) / s;
-  } else if (r11 > r22) {
-    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r11 - r00 - r22));
-    qw = (r02 - r20) / s;
-    qx = (r01 + r10) / s;
-    qy = 0.25 * s;
-    qz = (r12 + r21) / s;
-  } else {
-    const s = 2.0 * Math.sqrt(Math.max(1e-12, 1.0 + r22 - r00 - r11));
-    qw = (r10 - r01) / s;
-    qx = (r02 + r20) / s;
-    qy = (r12 + r21) / s;
-    qz = 0.25 * s;
-  }
-
-  return {
-    translation: [tx, ty, tz],
-    rotation: normalizeQuat([qx, qy, qz, qw]),
-    scale: [sx, sy, sz],
-  };
-}
-
 function isNearVec3(a, bx, by, bz, eps = 1e-6) {
   return Math.abs(a[0] - bx) <= eps && Math.abs(a[1] - by) <= eps && Math.abs(a[2] - bz) <= eps;
 }
@@ -735,11 +406,21 @@ function isNearIdentityMatrix(m, eps = 1e-6) {
   return true;
 }
 
-function matricesClose(a, b, eps = 1e-4) {
+// Compared relative to the size of `a`, so small models are not all "close" to each other.
+function matricesClose(a, b, eps = 1e-5) {
+  let size = 0;
+  for (let i = 0; i < 11; i++) size = Math.max(size, Math.abs(a[i]));
+  const offset = Math.max(size, Math.abs(a[12]), Math.abs(a[13]), Math.abs(a[14]));
   for (let i = 0; i < 16; i++) {
-    if (Math.abs(a[i] - b[i]) > eps) return false;
+    if (Math.abs(a[i] - b[i]) > eps * (i < 12 ? size : offset)) return false;
   }
   return true;
+}
+
+// The inverse, or null for a matrix that flattens space. `mat4.invert` gives identity for those.
+function invertOrNull(m) {
+  const inverse = mat4.invert(m);
+  return isNearIdentityMatrix(inverse, 0) && !isNearIdentityMatrix(m) ? null : inverse;
 }
 
 function unpackCompactScatterBuffer(raw) {
@@ -770,7 +451,7 @@ function unpackCompactScatterBuffer(raw) {
     out[i] = {
       pos: [px, py, pz],
       scale: sc,
-      quat: normalizeQuat([qx, qy, qz, qw]),
+      quat: quatNormalize([qx, qy, qz, qw]),
     };
   }
   return out;
@@ -861,7 +542,27 @@ function readElementInto(dv, elemOffset, layout, componentType, normalized, out,
   }
 }
 
-function createAccessorReader(json, resolvedBuffers) {
+// A few bytes of JSON can claim gigabytes of data, so everything decoded is paid for out of a budget
+// that grows with the real size of the file. Compressed and shared data stays far below this ratio.
+const BUDGET_BASE_BYTES = 64 * 1024 * 1024;
+const BUDGET_BYTES_PER_FILE_BYTE = 256;
+
+function createAccessorReader(json, resolvedBuffers, maxDecodedBytes = undefined) {
+  const fileBytes = resolvedBuffers.reduce((sum, b) => sum + (b?.byteLength ?? 0), 0);
+  const budget = maxDecodedBytes ?? BUDGET_BASE_BYTES + BUDGET_BYTES_PER_FILE_BYTE * fileBytes;
+  let spent = 0;
+
+  // Call before reserving memory.
+  function spend(bytes, what) {
+    if (!(bytes >= 0)) throw new Error(`${what} has an invalid size`);
+    spent += bytes;
+    if (spent > budget) {
+      throw new Error(
+        `${what} needs ${bytes} bytes, which takes this model over its limit of ${budget} decoded bytes for ${fileBytes} bytes of data. If the file is trusted, raise opts.maxDecodedBytes.`,
+      );
+    }
+  }
+
   const accessors = json.accessors ?? [];
   const bufferViews = json.bufferViews ?? [];
   const decodedBufferViews = new Map();
@@ -874,13 +575,14 @@ function createAccessorReader(json, resolvedBuffers) {
     }
     const off = ext.byteOffset ?? 0;
     const len = ext.byteLength;
-    if (off + len > srcBuf.byteLength) {
+    if (!(off >= 0 && len >= 0 && off + len <= srcBuf.byteLength)) {
       throw new Error(`EXT_meshopt_compression bufferView[${bvIndex}] out of bounds (${off + len} > ${srcBuf.byteLength})`);
     }
     const src = srcBuf.subarray(off, off + len);
     const count = ext.count;
     const byteStride = ext.byteStride;
     const mode = ext.mode;
+    spend(count * byteStride, `EXT_meshopt_compression bufferView[${bvIndex}] with ${count} elements`);
 
     let decoded;
     if (mode === 'ATTRIBUTES') {
@@ -922,7 +624,7 @@ function createAccessorReader(json, resolvedBuffers) {
     if (!buf) throw new Error(`Missing glTF buffer at index ${bv.buffer}`);
     const offset = bv.byteOffset ?? 0;
     const length = bv.byteLength;
-    if (offset + length > buf.byteLength) {
+    if (!(offset >= 0 && length >= 0 && offset + length <= buf.byteLength)) {
       throw new Error(`glTF bufferView[${bvIndex}] out of bounds (${offset + length} > ${buf.byteLength})`);
     }
     return {
@@ -932,37 +634,48 @@ function createAccessorReader(json, resolvedBuffers) {
     };
   }
 
+  function checkAccessorView(accessorIndex, acc, layout, count) {
+    const { bv, bytes, dv } = getBufferViewSlice(acc.bufferView);
+    const baseOff = acc.byteOffset ?? 0;
+    const stride = bv.byteStride ?? layout.elemByteSize;
+    if (!Number.isInteger(baseOff) || baseOff < 0 || !Number.isInteger(stride) || stride < layout.elemByteSize) {
+      throw new Error(
+        `glTF accessor[${accessorIndex}] has invalid byteOffset (${baseOff}) or byteStride (${stride}) for bufferView[${acc.bufferView}]`,
+      );
+    }
+    const requiredEnd = baseOff + (count - 1) * stride + layout.elemByteSize;
+    if (requiredEnd > bytes.byteLength) {
+      throw new Error(
+        `glTF accessor[${accessorIndex}] out of bounds for bufferView[${acc.bufferView}] (requires ${requiredEnd} bytes, bufferView has ${bytes.byteLength} bytes)`,
+      );
+    }
+    return { bytes, dv, baseOff, stride };
+  }
+
   function readAccessor(accessorIndex, forceFloat = false) {
     const acc = accessors[accessorIndex];
     if (!acc) throw new Error(`Missing glTF accessor at index ${accessorIndex}`);
 
     const count = acc.count ?? 0;
+    if (!Number.isInteger(count) || count < 0) {
+      throw new Error(`glTF accessor[${accessorIndex}] has an invalid count (${count})`);
+    }
     const componentType = acc.componentType;
     const normalized = Boolean(acc.normalized);
     const layout = getElementLayout(acc.type, componentType);
     const totalComps = count * layout.numComps;
     const asFloat = forceFloat || normalized || componentType === 5126;
+    const view = acc.bufferView !== undefined && count > 0
+      ? checkAccessorView(accessorIndex, acc, layout, count)
+      : null;
+    spend(totalComps * (asFloat ? 4 : layout.compSize), `glTF accessor[${accessorIndex}] with ${count} ${acc.type} elements`);
     const out = asFloat
       ? new Float32Array(totalComps)
       : createTypedArrayForComponentType(componentType, totalComps);
 
     // Base bufferView (optional per glTF 2.0 spec; omitted => zero-initialized)
-    if (acc.bufferView !== undefined && count > 0) {
-      const { bv, bytes, dv } = getBufferViewSlice(acc.bufferView);
-      const baseOff = acc.byteOffset ?? 0;
-      const stride = bv.byteStride ?? layout.elemByteSize;
-      if (baseOff < 0 || stride < layout.elemByteSize) {
-        throw new Error(
-          `glTF accessor[${accessorIndex}] has invalid byteOffset (${baseOff}) or byteStride (${stride}) for bufferView[${acc.bufferView}]`,
-        );
-      }
-      const requiredEnd = baseOff + (count - 1) * stride + layout.elemByteSize;
-      if (requiredEnd > bytes.byteLength) {
-        throw new Error(
-          `glTF accessor[${accessorIndex}] out of bounds for bufferView[${acc.bufferView}] (requires ${requiredEnd} bytes, bufferView has ${bytes.byteLength} bytes)`,
-        );
-      }
-
+    if (view) {
+      const { bytes, dv, baseOff, stride } = view;
       // Fast path: tightly packed, aligned, little-endian, matching type
       if (
         IS_LITTLE_ENDIAN &&
@@ -1028,45 +741,25 @@ function createAccessorReader(json, resolvedBuffers) {
       }
     }
 
-    return {
-      data: out,
-      count,
-      type: acc.type,
-      componentType,
-      normalized,
-      numComponents: layout.numComps,
-      min: acc.min ?? null,
-      max: acc.max ?? null,
-    };
-  }
-
-  function readFloat32(accessorIndex) {
-    const r = readAccessor(accessorIndex, true);
-    return r.data instanceof Float32Array ? r.data : new Float32Array(r.data);
-  }
-
-  function readUint16(accessorIndex) {
-    const r = readAccessor(accessorIndex, false);
-    if (r.data instanceof Uint16Array) return r.data;
-    const out = new Uint16Array(r.data.length);
-    for (let i = 0; i < r.data.length; i++) out[i] = r.data[i];
     return out;
   }
 
-  function readUint32(accessorIndex) {
-    const r = readAccessor(accessorIndex, false);
-    if (r.data instanceof Uint32Array) return r.data;
-    const out = new Uint32Array(r.data.length);
-    for (let i = 0; i < r.data.length; i++) out[i] = r.data[i];
-    return out;
+  // `what` names the part of the model that needs the data, for the error message.
+  function read(accessorIndex, types, what, forceFloat) {
+    const acc = accessors[accessorIndex];
+    if (!acc) throw new Error(`${what} uses accessor[${accessorIndex}], but the file has ${accessors.length} accessors`);
+    if (!types.includes(acc.type)) {
+      throw new Error(`${what} needs ${types.join(' or ')} data, but accessor[${accessorIndex}] holds ${acc.type}`);
+    }
+    return readAccessor(accessorIndex, forceFloat);
   }
 
   return {
+    spend,
     getBufferViewSlice,
-    readAccessor,
-    readFloat32,
-    readUint16,
-    readUint32,
+    readFloat32: (accessorIndex, types, what) => read(accessorIndex, types, what, true),
+    readUint16: (accessorIndex, types, what) => toUint16Attr(read(accessorIndex, types, what, false)),
+    readUint32: (accessorIndex, types, what) => toUint32Attr(read(accessorIndex, types, what, false)),
   };
 }
 
@@ -1143,7 +836,7 @@ function createCompatibleScene({
     if (opts.primitiveIndex !== undefined) entry.primitiveIndex = opts.primitiveIndex;
     if (opts.skinIndex !== undefined && opts.skinIndex !== null) {
       entry.skinIndex = opts.skinIndex;
-      if (skins[opts.skinIndex]) entry.skin = skins[opts.skinIndex];
+      entry.skin = skins[opts.skinIndex];
     }
     objects.push(entry);
     return entry;
@@ -1272,7 +965,7 @@ function convertIndicesForMode(rawIndices, vertexCount, mode) {
 // Compute flat face normals per glTF 2.0 section 3.7.2.1 when NORMAL is omitted.
 // Preserves original vertex/index layout when all faces sharing a vertex have the same normal
 // (e.g. coplanar quads/strips); un-indexes only when shared vertices have conflicting face normals.
-function generateFlatNormals(positions, indices, extraAttrs, morphTargets) {
+function generateFlatNormals(positions, indices, extraAttrs, morphTargets, spend) {
   const vertexCount = (positions.length / 3) | 0;
   const triCount = (indices.length / 3) | 0;
   const faceNormals = new Float32Array(triCount * 3);
@@ -1334,6 +1027,8 @@ function generateFlatNormals(positions, indices, extraAttrs, morphTargets) {
   }
 
   const newVertCount = triCount * 3;
+  const floatsPerVertex = 24 + (morphTargets?.length ?? 0) * 9; // all attributes, at most
+  spend(newVertCount * floatsPerVertex * 4, 'Giving every face of a mesh without normals its own vertices');
   const remapFloat = (arr, stride) => {
     if (!arr) return null;
     const out = new Float32Array(newVertCount * stride);
@@ -1432,6 +1127,9 @@ function applyUvTransform(uvs, t) {
   return out;
 }
 
+// What one scene object costs against the decoded size limit: a few bytes of JSON can ask for millions.
+const OBJECT_BYTES = 1024;
+
 const HANDLED_MATERIAL_EXTS = new Set([
   'KHR_materials_transmission',
   'KHR_materials_ior',
@@ -1472,7 +1170,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   const emissiveStrength = ext.KHR_materials_emissive_strength?.emissiveStrength ?? 1.0;
 
   const alphaMode = glMat.alphaMode ?? 'OPAQUE';
-  // GLTF-1: only apply alphaCutoff when alphaMode === 'MASK', otherwise 0
+  // Only apply alphaCutoff when alphaMode === 'MASK', otherwise 0
   const alphaCutoff = alphaMode === 'MASK' ? (glMat.alphaCutoff ?? 0.5) : 0;
   const doubleSided = Boolean(glMat.doubleSided);
 
@@ -1491,7 +1189,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   const dispExt = ext.KHR_materials_dispersion ?? null;
 
   const id = glMat.name ? `${glMat.name}` : `material_${idx}`;
-  // GLTF-3: omit `layer: 'opaque'` so untextured opaque materials never fall back to procedural plaster
+  // Omit `layer: 'opaque'` so untextured opaque materials never fall back to procedural plaster
   const nonOpaqueLayer =
     transmissionFactor > 0.05 ? 'glass'
       : alphaMode === 'MASK' ? 'cutout'
@@ -1504,9 +1202,12 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     const t = textures[ref.index] ?? null;
     const tt = ref.extensions?.KHR_texture_transform ?? null;
     const texCoord = tt?.texCoord ?? ref.texCoord ?? 0;
-    if (texCoord > 0) {
-      warnOnce?.('texcoord_1', `Material "${id}" references texCoord ${texCoord}; the GPU renderer currently samples TEXCOORD_0.`);
+    if (texCoord > 1) {
+      warnOnce?.('texcoord_high', `Material "${id}" uses texture coordinate set ${texCoord}; only sets 0 (mesh.uvs) and 1 (mesh.uvs1) are kept.`);
+    } else if (texCoord === 1) {
+      warnOnce?.('texcoord_1', `Material "${id}" uses texture coordinate set 1 (kept as mesh.uvs1); the renderers currently sample set 0.`);
     }
+    if (!t) warnOnce?.(`missing_texture_${ref.index}`, `Material "${id}" uses texture[${ref.index}], which is not in the file.`);
     if (t?.sampler) {
       const ws = t.sampler.wrapS;
       const wt = t.sampler.wrapT;
@@ -1535,8 +1236,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   const mat = {
     id,
     name: glMat.name ?? id,
-    // Canonical live PBR fields (GLTF-19: aliases baseColor/color/*Factor are live non-enumerable accessors)
-    albedo: [baseColorFactor[0], baseColorFactor[1], baseColorFactor[2]],
+    color: [baseColorFactor[0], baseColorFactor[1], baseColorFactor[2]],
     opacity: (glMat.alphaMode ?? 'OPAQUE') === 'OPAQUE' ? 1 : baseColorFactor[3],
     metallic: clamp01(metallicFactor),
     roughness: clamp01(roughnessFactor),
@@ -1551,7 +1251,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     ior,
     clearcoat: clamp01(clearcoatFactor),
     clearcoatRoughness: clamp01(clearcoatRoughnessFactor),
-    // GLTF-3: disable procedural edge wear & cavity darkening on imported glTF assets
+    // Disable procedural edge wear & cavity darkening on imported glTF assets
     edgeWear: 0,
     cavityDarken: 0,
   };
@@ -1566,7 +1266,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     const attDist = volumeExt.attenuationDistance;
     if (volumeExt.attenuationColor) mat.attenuationColor = [...attColor];
     if (attDist !== undefined) mat.attenuationDistance = attDist;
-    // GLTF-14: convert Beer-Lambert attenuationColor/attenuationDistance to absorption = -ln(color) / distance
+    // Convert Beer-Lambert attenuationColor/attenuationDistance to absorption = -ln(color) / distance
     if (typeof attDist === 'number' && Number.isFinite(attDist) && attDist > 0) {
       mat.absorption = [
         -Math.log(Math.max(attColor[0], 1e-6)) / attDist,
@@ -1588,7 +1288,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   }
   if (ext.KHR_materials_unlit !== undefined) mat.unlit = true;
 
-  // Preserve unsupported material extensions in metadata and warn once per extension (GLTF-23)
+  // Preserve unsupported material extensions in metadata and warn once per extension
   let preservedExts = null;
   for (const extName of Object.keys(ext)) {
     if (HANDLED_MATERIAL_EXTS.has(extName)) continue;
@@ -1618,7 +1318,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     warnOnce?.('clearcoat_tex', `Material "${id}" uses KHR_materials_clearcoat texture maps which are not sampled by the GPU shader.`);
   }
 
-  // GLTF-3: prevent untextured non-opaque layers (cutout/wboit/glass) from falling back to procedural plaster
+  // Prevent untextured non-opaque layers (cutout/wboit/glass) from falling back to procedural plaster
   const hasAnyExternalTex = Boolean(
     mat.baseColorTexture || mat.metallicRoughnessTexture || mat.normalTexture || mat.occlusionTexture || mat.emissiveTexture,
   );
@@ -1626,7 +1326,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     mat.texture = 'none';
   }
 
-  // GLTF-10: detect shared vs per-slot KHR_texture_transform
+  // Detect shared vs per-slot KHR_texture_transform
   const withTransform = slotRefs.filter((r) => r.uvTransform && !isIdentityUvTransform(r.uvTransform));
   if (withTransform.length > 0) {
     const first = withTransform[0].uvTransform;
@@ -1644,7 +1344,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     }
   }
 
-  return attachLiveMaterialAliases(mat);
+  return mat;
 }
 
 function resolveGltfBuffers(json, binBuffers, opts) {
@@ -1674,6 +1374,12 @@ function resolveGltfBuffers(json, binBuffers, opts) {
   return resolvedBuffers;
 }
 
+function checkFinite(values, what) {
+  for (let i = 0; i < values.length; i++) {
+    if (!Number.isFinite(values[i])) throw new Error(`${what} has a non-finite number (${values[i]}) at index ${i}`);
+  }
+}
+
 function toFloat32Attr(v) {
   if (!v) return null;
   return v instanceof Float32Array ? v : new Float32Array(v);
@@ -1698,6 +1404,11 @@ function toUint16Attr(v) {
  * @param {object} [opts={}]
  */
 export function parseGLTF(json, binBuffers = [], opts = {}) {
+  return finishKtx2Images(buildAsset(json, binBuffers, opts));
+}
+
+// `preloaded` holds what loadGLTF() had to wait for: { images: Map(index -> { bytes, mimeType }), draco: Map(key -> primitive) }.
+function buildAsset(json, binBuffers, opts, preloaded = {}) {
   if (!json || typeof json !== 'object') {
     throw new Error('parseGLTF requires a valid glTF 2.0 JSON object');
   }
@@ -1721,7 +1432,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
   for (const extName of extensionsRequired) {
     if (SUPPORTED_EXT_SET.has(extName)) continue;
     if (extName === 'KHR_draco_mesh_compression') {
-      if (typeof opts.dracoDecoder !== 'function' && !opts._predecodedDraco) {
+      if (typeof opts.dracoDecoder !== 'function') {
         warnOnce('draco_required', 'glTF requires KHR_draco_mesh_compression; pass opts.dracoDecoder to decode compressed primitives.');
         warnedDraco = true;
       }
@@ -1738,11 +1449,10 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
 
   // 1. Resolve buffers
   const resolvedBuffers = resolveGltfBuffers(json, binBuffers, opts);
-  const reader = createAccessorReader(json, resolvedBuffers);
+  const reader = createAccessorReader(json, resolvedBuffers, opts.maxDecodedBytes);
   const explicitComputeDerivs = opts.computeDerivatives;
 
   // 2. Extract embedded & pre-resolved external images & textures (KTX2, WebP, AVIF, PNG, JPEG)
-  const resolvedImageMap = opts._resolvedImages instanceof Map ? opts._resolvedImages : null;
   const images = (json.images ?? []).map((img, i) => {
     let bytes = null;
     let mimeType = img.mimeType ?? null;
@@ -1750,14 +1460,14 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
 
     if (img.bufferView !== undefined) {
       const slice = reader.getBufferViewSlice(img.bufferView);
-      bytes = new Uint8Array(slice.bytes.byteLength);
-      bytes.set(slice.bytes);
+      reader.spend(slice.bytes.byteLength, `Image[${i}]`);
+      bytes = slice.bytes.slice();
     } else if (typeof img.uri === 'string' && img.uri.startsWith('data:')) {
       const decoded = decodeDataUri(img.uri);
       bytes = decoded.bytes;
       if (!mimeType) mimeType = decoded.mimeType;
-    } else if (resolvedImageMap && resolvedImageMap.has(i)) {
-      const extImg = resolvedImageMap.get(i);
+    } else if (preloaded.images?.has(i)) {
+      const extImg = preloaded.images.get(i);
       bytes = extImg.bytes;
       if (!mimeType && extImg.mimeType) mimeType = extImg.mimeType;
     }
@@ -1784,17 +1494,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
       entry.height = ktx2.height;
       entry.srgb = ktx2.srgb;
       entry.ktx2 = ktx2;
-      Object.defineProperty(entry, '_rawBytes', { value: bytes, enumerable: false, configurable: true });
-      if (ktx2.rgba) {
-        entry.rgba = ktx2.rgba;
-      } else if (!opts._deferKtx2Warning) {
-        const fmtDesc = ktx2.basisFormat ?? ktx2.gpuFormat ?? `vkFormat=${ktx2.vkFormat}`;
-        warnOnce(
-          `ktx2_no_rgba_${i}`,
-          `KTX2 image[${i}] ("${entry.name}", ${fmtDesc}) cannot be decoded synchronously without RGBA pixels; use loadGLB()/loadGLTF() with opts.ktx2Transcoder.`,
-        );
-        entry.bytes = null;
-      }
+      if (ktx2.rgba) entry.rgba = ktx2.rgba;
     }
 
     return entry;
@@ -1809,16 +1509,13 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
     if (img.rgba) target.rgba = img.rgba;
     if (img.srgb !== undefined) target.srgb = img.srgb;
     if (img.ktx2) target.ktx2 = img.ktx2;
-    if (img._rawBytes) {
-      Object.defineProperty(target, '_rawBytes', { value: img._rawBytes, enumerable: false, configurable: true });
-    }
     return target;
   };
 
   let textures;
   if (glTextures.length > 0) {
     textures = glTextures.map((tex, ti) => {
-      // GLTF-13: support KHR_texture_basisu, EXT_texture_webp, EXT_texture_avif, and standard source
+      // Support KHR_texture_basisu, EXT_texture_webp, EXT_texture_avif, and standard source
       const sourceIdx =
         tex.extensions?.KHR_texture_basisu?.source ??
         tex.extensions?.EXT_texture_webp?.source ??
@@ -1865,11 +1562,11 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
   function getDefaultMaterialIndex() {
     if (defaultMaterialIndex === null) {
       defaultMaterialIndex = materials.length;
-      // GLTF-1, GLTF-3, GLTF-19, GLTF-28: glTF 2.0 spec default material (metallic 1, roughness 1, alphaCutoff 0, no plaster/wear)
-      materials.push(attachLiveMaterialAliases({
+      // GlTF 2.0 spec default material (metallic 1, roughness 1, alphaCutoff 0, no plaster/wear)
+      materials.push({
         id: 'gltf_default',
         name: 'gltf_default',
-        albedo: [1, 1, 1],
+        color: [1, 1, 1],
         opacity: 1,
         metallic: 1.0,
         roughness: 1.0,
@@ -1887,7 +1584,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
         edgeWear: 0,
         cavityDarken: 0,
         texture: 'none',
-      }));
+      });
     }
     return defaultMaterialIndex;
   }
@@ -1900,6 +1597,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
 
     for (let pi = 0; pi < (glMesh.primitives ?? []).length; pi++) {
       const prim = glMesh.primitives[pi];
+      const where = `glTF mesh[${mi}] ("${meshName}") primitive[${pi}]`;
       const mode = prim.mode ?? PRIMITIVE_MODES.TRIANGLES;
 
       const attrs = prim.attributes ?? {};
@@ -1917,7 +1615,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
 
       if (dracoExt) {
         const dracoKey = `${mi}:${pi}`;
-        let decoded = opts._predecodedDraco?.get(dracoKey) ?? null;
+        let decoded = preloaded.draco?.get(dracoKey) ?? null;
         if (!decoded && typeof opts.dracoDecoder === 'function') {
           const slice = reader.getBufferViewSlice(dracoExt.bufferView);
           const maybeRes = opts.dracoDecoder(slice.bytes, dracoExt, prim, json);
@@ -1946,27 +1644,50 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
         colorsIn = toFloat32Attr(da.COLOR_0 ?? decoded.colors);
       } else {
         if (attrs.POSITION === undefined) continue;
-        positions = reader.readFloat32(attrs.POSITION);
-        rawIndices = prim.indices !== undefined ? reader.readUint32(prim.indices) : null;
-        if (attrs.NORMAL !== undefined) normalsIn = reader.readFloat32(attrs.NORMAL);
-        if (attrs.TEXCOORD_0 !== undefined) uvsIn = reader.readFloat32(attrs.TEXCOORD_0);
-        if (attrs.TEXCOORD_1 !== undefined) uvs1In = reader.readFloat32(attrs.TEXCOORD_1);
-        if (attrs.TANGENT !== undefined) tangentsIn = reader.readFloat32(attrs.TANGENT);
-        if (attrs.JOINTS_0 !== undefined) jointsIn = reader.readUint16(attrs.JOINTS_0);
-        if (attrs.WEIGHTS_0 !== undefined) weightsIn = reader.readFloat32(attrs.WEIGHTS_0);
-        if (attrs.COLOR_0 !== undefined) colorsIn = reader.readFloat32(attrs.COLOR_0);
+        const floats = (name, types) => (attrs[name] === undefined ? null : reader.readFloat32(attrs[name], types, `${where} ${name}`));
+        positions = floats('POSITION', ['VEC3']);
+        rawIndices = prim.indices !== undefined ? reader.readUint32(prim.indices, ['SCALAR'], `${where} indices`) : null;
+        normalsIn = floats('NORMAL', ['VEC3']);
+        uvsIn = floats('TEXCOORD_0', ['VEC2']);
+        uvs1In = floats('TEXCOORD_1', ['VEC2']);
+        tangentsIn = floats('TANGENT', ['VEC4']);
+        if (attrs.JOINTS_0 !== undefined) jointsIn = reader.readUint16(attrs.JOINTS_0, ['VEC4'], `${where} JOINTS_0`);
+        weightsIn = floats('WEIGHTS_0', ['VEC4']);
+        colorsIn = floats('COLOR_0', ['VEC3', 'VEC4']);
       }
 
       let vertexCount = (positions.length / 3) | 0;
 
-      // GLTF-29: validate every index against vertexCount with clear error naming mesh & accessor
+      checkFinite(positions, `${where} POSITION`);
+      const checkLength = (name, values, ...sizes) => {
+        if (values && !sizes.some((size) => values.length === vertexCount * size)) {
+          throw new Error(`${where} has ${vertexCount} positions, but its ${name} data is for ${values.length / sizes[0]} vertices`);
+        }
+      };
+      for (const [name, values, ...sizes] of [
+        ['NORMAL', normalsIn, 3], ['TEXCOORD_0', uvsIn, 2], ['TEXCOORD_1', uvs1In, 2], ['TANGENT', tangentsIn, 4],
+        ['WEIGHTS_0', weightsIn, 4], ['COLOR_0', colorsIn, 3, 4],
+      ]) {
+        checkLength(name, values, ...sizes);
+        let bad = 0;
+        for (let k = 0; k < (values?.length ?? 0); k++) if (!Number.isFinite(values[k])) { values[k] = 0; bad++; }
+        if (bad > 0) warnOnce(`non_finite_${mi}_${pi}_${name}`, `${where} ${name} has ${bad} non-finite numbers; using 0 for them.`);
+      }
+      checkLength('JOINTS_0', jointsIn, 4);
+      // Skinning needs weights that add up to 1. A vertex without any follows its first joint.
+      for (let k = 0; weightsIn && k < weightsIn.length; k += 4) {
+        const sum = weightsIn[k] + weightsIn[k + 1] + weightsIn[k + 2] + weightsIn[k + 3];
+        if (sum > 0) for (let c = k; c < k + 4; c++) weightsIn[c] /= sum;
+        else weightsIn[k] = 1;
+      }
+
       if (rawIndices) {
         for (let k = 0; k < rawIndices.length; k++) {
           const idx = rawIndices[k];
           if (idx >= vertexCount) {
             const accDesc = prim.indices !== undefined ? `indices accessor[${prim.indices}]` : 'draco indices';
             throw new Error(
-              `glTF mesh[${mi}] ("${meshName}") primitive[${pi}] index ${idx} out of range [0, ${vertexCount}) (${accDesc})`,
+              `${where} index ${idx} out of range [0, ${vertexCount}) (${accDesc})`,
             );
           }
         }
@@ -1994,19 +1715,22 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
             `Mesh "${meshName}" has ${prim.targets.length} morph targets; all targets are parsed, GPU shader evaluates up to 4 simultaneously.`,
           );
         }
-        morphTargets = prim.targets.map((t) => {
-          const targetObj = {
-            positionDeltas: t.POSITION !== undefined ? reader.readFloat32(t.POSITION) : null,
-            normalDeltas: t.NORMAL !== undefined ? reader.readFloat32(t.NORMAL) : null,
+        morphTargets = prim.targets.map((t, ti) => {
+          const deltas = (name) => {
+            if (t[name] === undefined) return null;
+            const what = `${where} morph target[${ti}] ${name}`;
+            const values = reader.readFloat32(t[name], ['VEC3'], what);
+            checkLength(`morph target[${ti}] ${name}`, values, 3);
+            checkFinite(values, what);
+            return values;
           };
-          if (t.TANGENT !== undefined) {
-            targetObj.tangentDeltas = reader.readFloat32(t.TANGENT);
-          }
-          return targetObj;
+          const target = { positionDeltas: deltas('POSITION'), normalDeltas: deltas('NORMAL') };
+          if (t.TANGENT !== undefined) target.tangentDeltas = deltas('TANGENT');
+          return target;
         });
       }
 
-      // GLTF-27: when NORMAL is omitted on triangles, generate flat face normals per glTF 2.0 spec 3.7.2.1
+      // When NORMAL is omitted on triangles, generate flat face normals per glTF 2.0 spec 3.7.2.1
       let normals;
       if (normalsIn) {
         normals = normalsIn;
@@ -2016,6 +1740,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
           indices,
           { uvsIn, uvs1In, tangentsIn, jointsIn, weightsIn, colorsIn },
           morphTargets,
+          reader.spend,
         );
         positions = flat.positions;
         normals = flat.normals;
@@ -2036,17 +1761,20 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
       const bounds = computeBounds(positions);
       let uvs = uvsIn ?? computeTriplanarUVs(positions, normals, bounds);
 
-      const materialIndex = prim.material !== undefined ? prim.material : getDefaultMaterialIndex();
+      if (prim.material !== undefined && !json.materials?.[prim.material]) {
+        warnOnce(`missing_material_${prim.material}`, `${where} uses material[${prim.material}], which is not in the file; using the default material.`);
+      }
+      const materialIndex = json.materials?.[prim.material] ? prim.material : getDefaultMaterialIndex();
       const primMat = materials[materialIndex];
 
-      // GLTF-10: if all textured slots on this primitive's material share a single KHR_texture_transform, bake into UVs
+      // If all textured slots on this primitive's material share a single KHR_texture_transform, bake into UVs
       let rawUvsForExport = null;
       if (primMat?._sharedUvTransform && uvs) {
         rawUvsForExport = uvs;
         uvs = applyUvTransform(uvs, primMat._sharedUvTransform);
       }
 
-      // GLTF-30: skip expensive O(V) surface derivative Sets/Maps unless explicitly requested or material uses wear/cavity
+      // Skip expensive O(V) surface derivative Sets/Maps unless explicitly requested or material uses wear/cavity
       const wantDerivs = explicitComputeDerivs === true || (
         explicitComputeDerivs === undefined &&
         ((primMat?.edgeWear ?? 0) > 0 || (primMat?.cavityDarken ?? 0) > 0)
@@ -2080,8 +1808,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
         meshData.primitiveMode = mode;
       }
       if (rawUvsForExport) {
-        Object.defineProperty(meshData, '_rawUvs', { value: rawUvsForExport, enumerable: false, configurable: true });
-        Object.defineProperty(meshData, '_uvTransformBaked', { value: true, enumerable: false, configurable: true });
+        meshData.unbakedUvs = rawUvsForExport;
       }
 
       if (uvs1In) meshData.uvs1 = uvs1In;
@@ -2110,17 +1837,26 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
     };
   });
 
-  // 5. Build node hierarchy & world transforms (iterative to avoid stack overflow on 20,000-deep chains)
+  // 5. Build node hierarchy & world transforms. glTF nodes form trees; links that break that are cut.
   const glNodes = json.nodes ?? [];
   const parentOf = new Int32Array(glNodes.length).fill(-1);
-  for (let i = 0; i < glNodes.length; i++) {
-    const children = glNodes[i].children;
-    if (Array.isArray(children)) {
-      for (const c of children) {
-        if (c >= 0 && c < glNodes.length) parentOf[c] = i;
-      }
+  const childrenOf = glNodes.map((glNode, i) => (Array.isArray(glNode.children) ? glNode.children : []).filter((c) => {
+    if (glNodes[c] && parentOf[c] < 0) {
+      parentOf[c] = i;
+      return true;
     }
-  }
+    warnOnce(`child_${c}`, glNodes[c]
+      ? `Node[${c}] is listed as a child more than once; only its first parent (node[${parentOf[c]}]) is kept.`
+      : `Node[${i}] lists child ${c}, which is not in the file.`);
+    return false;
+  }));
+  const claimedParents = parentOf.slice();
+  const nodeOrder = parentFirstOrder(parentOf);
+  claimedParents.forEach((p, i) => {
+    if (p === parentOf[i]) return;
+    childrenOf[p] = childrenOf[p].filter((c) => c !== i);
+    warnOnce(`cycle_${i}`, `Node[${i}] is its own ancestor; its link to parent node[${p}] is cut.`);
+  });
 
   const nodes = glNodes.map((glNode, i) => {
     let translation, rotation, scale, localMatrix;
@@ -2133,17 +1869,16 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
       scale = dec.scale;
     } else {
       translation = glNode.translation ? [glNode.translation[0], glNode.translation[1], glNode.translation[2]] : [0, 0, 0];
-      rotation = glNode.rotation ? normalizeQuat(glNode.rotation) : [0, 0, 0, 1];
+      rotation = glNode.rotation ? quatNormalize(glNode.rotation) : [0, 0, 0, 1];
       scale = glNode.scale ? [glNode.scale[0], glNode.scale[1], glNode.scale[2]] : [1, 1, 1];
       localMatrix = mat4.fromTRS(translation, [0, 0, 0], scale, rotation);
     }
 
-    // GLTF-31: emit meshIndex/skinIndex matching GltfNode types, plus non-enumerable mesh/skin back-compat aliases
-    const nodeObj = {
+    return {
       index: i,
       name: glNode.name ?? `node_${i}`,
       parent: parentOf[i],
-      children: Array.isArray(glNode.children) ? [...glNode.children] : [],
+      children: childrenOf[i],
       translation,
       rotation,
       scale,
@@ -2157,240 +1892,116 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
       extensions: glNode.extensions ?? null,
       extras: glNode.extras ?? null,
     };
-    Object.defineProperties(nodeObj, {
-      mesh: {
-        enumerable: false,
-        configurable: true,
-        get() { return this.meshIndex; },
-        set(v) { this.meshIndex = v; },
-      },
-      skin: {
-        enumerable: false,
-        configurable: true,
-        get() { return this.skinIndex; },
-        set(v) { this.skinIndex = v; },
-      },
-    });
-    return nodeObj;
   });
 
-  const visited = new Uint8Array(nodes.length);
-  function computeWorldIterative(startIdx) {
-    const stack = [[startIdx, null]];
-    while (stack.length > 0) {
-      const [nodeIdx, parentWorld] = stack.pop();
-      if (nodeIdx < 0 || nodeIdx >= nodes.length || visited[nodeIdx]) continue;
-      visited[nodeIdx] = 1;
-      const node = nodes[nodeIdx];
-      if (parentWorld) {
-        mat4.multiply(parentWorld, node.localMatrix, node.worldMatrix);
-      } else {
-        node.worldMatrix.set(node.localMatrix);
-      }
-      const ch = node.children;
-      for (let c = ch.length - 1; c >= 0; c--) {
-        stack.push([ch[c], node.worldMatrix]);
-      }
+  for (const i of nodeOrder) {
+    const node = nodes[i];
+    if (node.parent < 0) node.worldMatrix.set(node.localMatrix);
+    else mat4.multiply(nodes[node.parent].worldMatrix, node.localMatrix, node.worldMatrix);
+    checkFinite(node.worldMatrix, `glTF node[${i}] ("${node.name}") transform`);
+    for (const [kind, index, list] of [['mesh', node.meshIndex, json.meshes], ['skin', node.skinIndex, json.skins]]) {
+      if (index !== null && !list?.[index]) warnOnce(`node_${kind}_${index}`, `Node "${node.name}" uses ${kind}[${index}], which is not in the file.`);
     }
   }
 
-  for (let i = 0; i < nodes.length; i++) {
-    if (nodes[i].parent < 0) computeWorldIterative(i);
-  }
-  // Fallback for any cyclic/orphan nodes
-  for (let i = 0; i < nodes.length; i++) {
-    if (!visited[i]) computeWorldIterative(i);
-  }
-
-  // 6. Parse Skins — GLTF-5 / ANIM-01 / ANIM-05 / ANIM-07 / GLTF-16 / GLTF-31 / DOC-1
-  const skinPrimaryMeshNode = new Map();
-  for (let i = 0; i < nodes.length; i++) {
-    const si = nodes[i].skinIndex;
-    if (si !== null && si >= 0 && !skinPrimaryMeshNode.has(si)) {
-      skinPrimaryMeshNode.set(si, i);
-    }
-  }
-
+  // 6. Parse skins. glTF places a skinned mesh by its joints alone, ignoring the node that holds it.
+  // Every object of a skin is put at one placement, the world matrix of the first node that uses the
+  // skin, and the joint matrices undo it: placement * jointMatrix = jointWorld * inverseBind.
   const skins = (json.skins ?? []).map((glSkin, si) => {
+    const name = glSkin.name ?? `skin_${si}`;
+    const where = `glTF skin[${si}] ("${name}")`;
     const jointNodeIndices = Array.isArray(glSkin.joints) ? [...glSkin.joints] : [];
     const jointCount = jointNodeIndices.length;
-    const nodeToSkinJoint = new Map();
-    for (let j = 0; j < jointCount; j++) {
-      nodeToSkinJoint.set(jointNodeIndices[j], j);
-    }
+    const jointOfNode = new Map();
+    jointNodeIndices.forEach((n, j) => {
+      if (!nodes[n]) throw new Error(`${where} joint[${j}] is node ${n}, but the file has ${nodes.length} nodes`);
+      jointOfNode.set(n, j);
+    });
 
     let inverseBindMatrices;
     if (glSkin.inverseBindMatrices !== undefined) {
-      inverseBindMatrices = reader.readFloat32(glSkin.inverseBindMatrices);
+      inverseBindMatrices = reader.readFloat32(glSkin.inverseBindMatrices, ['MAT4'], `${where} inverseBindMatrices`);
+      if (inverseBindMatrices.length < jointCount * 16) {
+        throw new Error(`${where} has ${jointCount} joints, but only ${inverseBindMatrices.length / 16} inverse bind matrices`);
+      }
+      checkFinite(inverseBindMatrices, `${where} inverseBindMatrices`);
     } else {
       inverseBindMatrices = new Float32Array(jointCount * 16);
-      for (let j = 0; j < jointCount; j++) {
-        inverseBindMatrices[j * 16 + 0] = 1;
-        inverseBindMatrices[j * 16 + 5] = 1;
-        inverseBindMatrices[j * 16 + 10] = 1;
-        inverseBindMatrices[j * 16 + 15] = 1;
-      }
+      for (let j = 0; j < jointCount; j++) mat4.identity(inverseBindMatrices.subarray(j * 16, j * 16 + 16));
     }
 
-    // Primary skinned mesh node's inverse worldMatrix (so object.matrix * jointMatrix = jointWorld * IBM)
-    const meshNodeIdx = skinPrimaryMeshNode.get(si);
-    const meshNode = meshNodeIdx !== undefined ? nodes[meshNodeIdx] : null;
+    const meshNode = nodes.find((n) => n.skinIndex === si && n.meshIndex !== null);
     const invMeshMatrix = meshNode && !isNearIdentityMatrix(meshNode.worldMatrix)
-      ? invertMat4(meshNode.worldMatrix)
+      ? invertOrNull(meshNode.worldMatrix)
       : null;
 
-    // Detect non-skin parent worldMatrix for skeleton roots (so createSkeleton(skin.joints) reproduces exact world pose)
-    let firstRootParentWorld = null;
-    let allRootsShareParent = true;
-    let firstRootParentIdx = -2;
-
-    const joints = new Array(jointCount);
-    const jointNames = new Array(jointCount);
     const jointMatrices = new Float32Array(jointCount * 16);
-    const tmpJointMat = new Float32Array(16);
-
-    for (let j = 0; j < jointCount; j++) {
-      const ni = jointNodeIndices[j];
+    const joints = jointNodeIndices.map((ni, j) => {
       const n = nodes[ni];
-      const jName = n?.name ?? `node_${ni}`;
-      jointNames[j] = jName;
-      const rawParent = n ? n.parent : -1;
-      const parentJointIdx = rawParent >= 0 && nodeToSkinJoint.has(rawParent)
-        ? nodeToSkinJoint.get(rawParent)
-        : -1;
+      const inverseBindMatrix = inverseBindMatrices.subarray(j * 16, j * 16 + 16);
+      const jointMatrix = jointMatrices.subarray(j * 16, j * 16 + 16);
+      mat4.multiply(n.worldMatrix, inverseBindMatrix, jointMatrix);
+      if (invMeshMatrix) mat4.multiply(invMeshMatrix, jointMatrix, jointMatrix);
 
-      let parentWorldMatrix = null;
-      if (parentJointIdx < 0) {
-        if (firstRootParentIdx === -2) {
-          firstRootParentIdx = rawParent;
-          if (rawParent >= 0 && nodes[rawParent] && !isNearIdentityMatrix(nodes[rawParent].worldMatrix)) {
-            firstRootParentWorld = new Float32Array(nodes[rawParent].worldMatrix);
-          }
-        } else if (rawParent !== firstRootParentIdx) {
-          allRootsShareParent = false;
-        }
-        if (rawParent >= 0 && nodes[rawParent] && !isNearIdentityMatrix(nodes[rawParent].worldMatrix)) {
-          parentWorldMatrix = new Float32Array(nodes[rawParent].worldMatrix);
-        }
-      }
-
-      const desc = {
+      const joint = {
         index: j,
-        name: jName,
-        parent: parentJointIdx,
-        pos: n ? [n.translation[0], n.translation[1], n.translation[2]] : [0, 0, 0],
-        rot: n ? [n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]] : [0, 0, 0, 1],
-        scale: n ? [n.scale[0], n.scale[1], n.scale[2]] : [1, 1, 1],
+        name: n.name,
+        parent: jointOfNode.get(n.parent) ?? -1,
+        pos: [...n.translation],
+        rot: [...n.rotation],
+        scale: [...n.scale],
         nodeIndex: ni,
-        inverseBindMatrix: inverseBindMatrices.subarray(j * 16, j * 16 + 16),
+        inverseBindMatrix,
       };
-      if (parentWorldMatrix) desc.parentWorldMatrix = parentWorldMatrix;
-      joints[j] = desc;
-
-      // Compute glTF 2.0 rest-pose skinning matrix: inv(meshWorld) * jointWorld * IBM
-      const ibmSlice = inverseBindMatrices.subarray(j * 16, j * 16 + 16);
-      if (n) {
-        mat4.multiply(n.worldMatrix, ibmSlice, tmpJointMat);
-      } else {
-        tmpJointMat.set(ibmSlice);
+      // Joints can hang off nodes that are not joints; their placement is needed to pose the skin alone.
+      if (joint.parent < 0 && n.parent >= 0 && !isNearIdentityMatrix(nodes[n.parent].worldMatrix)) {
+        joint.parentWorldMatrix = nodes[n.parent].worldMatrix.slice();
       }
-      if (invMeshMatrix) {
-        mat4.multiply(invMeshMatrix, tmpJointMat, jointMatrices.subarray(j * 16, j * 16 + 16));
-      } else {
-        jointMatrices.set(tmpJointMat, j * 16);
-      }
-    }
-
-    const rootMatrix = allRootsShareParent ? firstRootParentWorld : null;
-    // Attach non-enumerable metadata onto `joints` array so `createSkeleton(asset.skins[0].joints)`
-    // automatically preserves rootMatrix & invMeshMatrix without changing array enumeration or types.
-    Object.defineProperties(joints, {
-      _rootMatrix: { value: rootMatrix, enumerable: false, configurable: true },
-      _invMeshMatrix: { value: invMeshMatrix, enumerable: false, configurable: true },
+      return joint;
     });
 
-    const skinObj = {
+    return {
       index: si,
-      name: glSkin.name ?? `skin_${si}`,
+      name,
       skeletonRoot: glSkin.skeleton ?? null,
       jointNodeIndices,
       joints,
-      jointNames,
+      jointNames: joints.map((j) => j.name),
       jointCount,
       inverseBindMatrices,
       jointMatrices,
-      initialJointMatrices: jointMatrices,
-      rootMatrix,
       invMeshMatrix,
     };
-    Object.defineProperty(skinObj, 'skeleton', {
-      enumerable: false,
-      configurable: true,
-      get() { return this.skeletonRoot; },
-      set(v) { this.skeletonRoot = v; },
-    });
-    return skinObj;
   });
 
-  // 7. Parse Animations — GLTF-5 / ANIM-01 / DOC-1 (emits ready-to-bind AnimationClips with target, stride, _pathCode, _interpCode, sampleTrack)
+  // 7. Parse animations into clips. Names are made unique, because mixers address clips by name.
+  const clipNames = new Set();
   const animations = (json.animations ?? []).map((glAnim, ai) => {
-    const samplers = glAnim.samplers ?? [];
-    const channels = glAnim.channels ?? [];
+    let name = glAnim.name ?? `animation_${ai}`;
+    if (clipNames.has(name)) name = `${name}_${ai}`;
+    clipNames.add(name);
+
     const tracks = [];
-    let duration = 0;
-
-    for (const ch of channels) {
-      if (!ch.target || ch.target.node === undefined || !ch.target.path) continue;
-      const sampler = samplers[ch.sampler];
-      if (!sampler || sampler.input === undefined || sampler.output === undefined) continue;
-
-      const path = ch.target.path;
-      const pathCode = TRACK_PATH_CODE[path];
-      if (pathCode === undefined) {
-        warnOnce(`anim_path_${path}`, `Skipping unsupported animation channel path "${path}".`);
-        continue;
+    (glAnim.channels ?? []).forEach((ch, ci) => {
+      const where = `glTF animation "${name}" channel[${ci}]`;
+      const node = nodes[ch.target?.node];
+      const path = ch.target?.path;
+      const sampler = glAnim.samplers?.[ch.sampler];
+      if (!node || !sampler || !['translation', 'rotation', 'scale', 'weights'].includes(path)) {
+        // Channels without a node belong to extensions such as KHR_animation_pointer.
+        warnOnce(`anim_${ai}_${path}`, `Skipping ${where}: it needs a node, a sampler and a known path (node ${ch.target?.node}, sampler ${ch.sampler}, path "${path}").`);
+        return;
       }
-
-      const times = reader.readFloat32(sampler.input);
-      const values = reader.readFloat32(sampler.output);
-      for (let k = 0; k < times.length; k++) {
-        if (times[k] > duration) duration = times[k];
-      }
-
-      const interpolation = (sampler.interpolation ?? 'LINEAR').toUpperCase();
-      const interpCode = TRACK_INTERP_CODE[interpolation] ?? 0;
-      const mult = interpCode === 2 ? 3 : 1;
-      let stride;
-      if (pathCode === 0 || pathCode === 2) stride = 3;
-      else if (pathCode === 1) stride = 4;
-      else stride = times.length > 0 ? Math.max(1, Math.round(values.length / (times.length * mult))) : 0;
-
-      const targetNodeName = nodes[ch.target.node]?.name ?? `node_${ch.target.node}`;
       tracks.push({
-        target: targetNodeName,
-        targetNode: ch.target.node,
-        targetNodeName,
+        target: node.name,
+        targetNode: node.index,
         path,
-        interpolation,
-        times,
-        values,
-        stride,
-        _pathCode: pathCode,
-        _interpCode: interpCode,
+        interpolation: sampler.interpolation,
+        times: reader.readFloat32(sampler.input, ['SCALAR'], `${where} input`),
+        values: reader.readFloat32(sampler.output, [{ rotation: 'VEC4', weights: 'SCALAR' }[path] ?? 'VEC3'], `${where} output`),
       });
-    }
-
-    return {
-      index: ai,
-      name: glAnim.name ?? `animation_${ai}`,
-      duration,
-      tracks,
-      sampleTrack(trackOrIndex, time, out = null, outOff = 0) {
-        const tr = typeof trackOrIndex === 'number' ? tracks[trackOrIndex] : trackOrIndex;
-        if (!tr) return out;
-        return sampleGltfTrack(tr, time, out, outOff);
-      },
-    };
+    });
+    return { index: ai, ...createAnimationClip(name, tracks) };
   });
 
   // 8. Parse optional KHR_lights_punctual and Cameras
@@ -2410,7 +2021,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
     : [{ name: 'default', nodes: nodes.filter((n) => n.parent < 0).map((n) => n.index) }];
 
   const activeSceneDef = glScenes[defaultSceneIdx] ?? glScenes[0];
-  // GLTF-18: leave scene.environment undefined unless opts.environment is explicitly passed
+  // Leave scene.environment undefined unless opts.environment is explicitly passed
   const scene = createCompatibleScene({
     environment: opts.environment,
     materials,
@@ -2449,26 +2060,18 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
         // glTF lights point down local -Z
         const dir = [-wm[8], -wm[9], -wm[10]];
         const dirLen = Math.hypot(dir[0], dir[1], dir[2]) || 1;
-        const lType = def.type ?? 'point';
-        const lIntensity = def.intensity ?? 1.0;
-        const hasExplicitRange = def.range !== undefined && def.range !== null;
-        // GLTF-20: derive a generous physically-based range when KHR_lights_punctual omits `range` (infinite by spec)
-        const derivedRange = hasExplicitRange
-          ? def.range
-          : (lType === 'directional' ? 1e6 : Math.max(45, Math.sqrt(Math.max(1, lIntensity) / 0.005)));
-        const lightObj = {
+        scene.addLight({
           id: def.name ?? node.name,
-          type: lType,
+          type: def.type ?? 'point',
           color: def.color ? [...def.color] : [1, 1, 1],
-          intensity: lIntensity,
-          range: derivedRange,
+          intensity: def.intensity ?? 1.0,
+          // Without a range the light reaches as far as it can; the renderer decides how far that is.
+          ...(def.range != null ? { range: def.range } : {}),
           pos: [wm[12], wm[13], wm[14]],
           direction: [dir[0] / dirLen, dir[1] / dirLen, dir[2] / dirLen],
           spot: def.spot ?? null,
           nodeIndex: nodeIdx,
-        };
-        Object.defineProperty(lightObj, '_explicitRange', { value: hasExplicitRange, enumerable: false, configurable: true });
-        scene.addLight(lightObj);
+        });
       }
 
       // Mesh on node (either EXT_mesh_gpu_instancing scatter/objects OR regular renderable object)
@@ -2478,17 +2081,23 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
 
         if (gpuInst && gpuInst.attributes) {
           const instAttrs = gpuInst.attributes;
-          const tData = instAttrs.TRANSLATION !== undefined ? reader.readFloat32(instAttrs.TRANSLATION) : null;
-          const rData = instAttrs.ROTATION !== undefined ? reader.readFloat32(instAttrs.ROTATION) : null;
-          const sData = instAttrs.SCALE !== undefined ? reader.readFloat32(instAttrs.SCALE) : null;
+          const readInstances = (name, type) => {
+            if (instAttrs[name] === undefined) return null;
+            const what = `glTF node "${node.name}" instance ${name}`;
+            const values = reader.readFloat32(instAttrs[name], [type], what);
+            checkFinite(values, what);
+            return values;
+          };
+          const tData = readInstances('TRANSLATION', 'VEC3');
+          const rData = readInstances('ROTATION', 'VEC4');
+          const sData = readInstances('SCALE', 'VEC3');
 
-          const instCount = tData
-            ? (tData.length / 3) | 0
-            : rData
-              ? (rData.length / 4) | 0
-              : sData
-                ? (sData.length / 3) | 0
-                : 0;
+          const counts = [tData && tData.length / 3, rData && rData.length / 4, sData && sData.length / 3].filter((c) => c !== null);
+          const instCount = counts[0] ?? 0;
+          if (counts.some((c) => c !== instCount)) {
+            throw new Error(`glTF node "${node.name}" has instance data of different lengths (${counts.join(', ')})`);
+          }
+          reader.spend(instCount * glMesh.primitives.length * OBJECT_BYTES, `glTF node "${node.name}" with ${instCount} instances`);
 
           if (instCount > 0) {
             const hasNodeTransform = !isNearIdentityMatrix(node.worldMatrix);
@@ -2496,24 +2105,22 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
             const worldRotations = new Float32Array(instCount * 4);
             const worldScales = new Float32Array(instCount * 3);
             const worldMatricesList = new Array(instCount);
-            const tmpLocal = new Float32Array(16);
+            const instanceMatrices = new Array(instCount);
             let allUniformPositive = true;
 
             for (let k = 0; k < instCount; k++) {
               let pos = tData ? [tData[k * 3], tData[k * 3 + 1], tData[k * 3 + 2]] : [0, 0, 0];
-              let quat = rData ? normalizeQuat([rData[k * 4], rData[k * 4 + 1], rData[k * 4 + 2], rData[k * 4 + 3]]) : [0, 0, 0, 1];
+              let quat = rData ? quatNormalize([rData[k * 4], rData[k * 4 + 1], rData[k * 4 + 2], rData[k * 4 + 3]]) : [0, 0, 0, 1];
               let scl = sData ? [sData[k * 3], sData[k * 3 + 1], sData[k * 3 + 2]] : [1, 1, 1];
 
-              const instWorld = new Float32Array(16);
+              const instLocal = mat4.fromTRS(pos, [0, 0, 0], scl, quat);
+              const instWorld = mat4.multiply(node.worldMatrix, instLocal);
+              instanceMatrices[k] = instLocal;
               if (hasNodeTransform) {
-                mat4.fromTRS(pos, [0, 0, 0], scl, quat, tmpLocal);
-                mat4.multiply(node.worldMatrix, tmpLocal, instWorld);
                 const dec = decomposeMatrix(instWorld);
                 pos = dec.translation;
                 quat = dec.rotation;
                 scl = dec.scale;
-              } else {
-                mat4.fromTRS(pos, [0, 0, 0], scl, quat, instWorld);
               }
               worldMatricesList[k] = instWorld;
 
@@ -2568,7 +2175,7 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
                 });
               }
             } else {
-              // GLTF-26: non-uniform or negative per-instance scales require full 4x4 matrices (GPU auto-instances them)
+              // Non-uniform or negative per-instance scales require full 4x4 matrices (GPU auto-instances them)
               for (let pi = 0; pi < glMesh.primitives.length; pi++) {
                 const prim = glMesh.primitives[pi];
                 for (let k = 0; k < instCount; k++) {
@@ -2587,8 +2194,8 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
                     nodeIndex: nodeIdx,
                     meshIndex: node.meshIndex,
                     primitiveIndex: prim.primitiveIndex,
-                    skinIndex: node.skinIndex,
                   });
+                  entry.instanceMatrix = instanceMatrices[k];
                   if (node.weights) entry.morphWeights = new Float32Array(node.weights);
                   else if (prim.mesh.morphWeights) entry.morphWeights = new Float32Array(prim.mesh.morphWeights);
                 }
@@ -2596,24 +2203,27 @@ export function parseGLTF(json, binBuffers = [], opts = {}) {
             }
           }
         } else {
-          const worldDec = decomposeMatrix(node.worldMatrix);
-          const worldRot = quatToEuler(worldDec.rotation);
-
           for (let pi = 0; pi < glMesh.primitives.length; pi++) {
             const prim = glMesh.primitives[pi];
+            reader.spend(OBJECT_BYTES, `glTF node "${node.name}"`);
+            const skin = prim.mesh.joints && prim.mesh.weights ? skins[node.skinIndex] : undefined;
+            const placement = skin
+              ? (skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity())
+              : node.worldMatrix.slice();
+            const { translation, rotation, scale } = decomposeMatrix(placement);
             const baseName = glMesh.primitives.length > 1 ? `${node.name}_p${pi}` : node.name;
             const objId = allocUniqueId(baseName);
             const entry = scene.add(objId, prim.mesh, prim.materialIndex, {
               name: baseName,
-              pos: worldDec.translation,
-              rot: worldRot,
-              scale: worldDec.scale,
-              quat: worldDec.rotation,
-              matrix: new Float32Array(node.worldMatrix),
+              pos: translation,
+              rot: quatToEuler(rotation),
+              scale,
+              quat: rotation,
+              matrix: placement,
               nodeIndex: nodeIdx,
               meshIndex: node.meshIndex,
               primitiveIndex: prim.primitiveIndex,
-              skinIndex: node.skinIndex,
+              skinIndex: skin?.index,
             });
             if (node.weights) entry.morphWeights = new Float32Array(node.weights);
             else if (prim.mesh.morphWeights) entry.morphWeights = new Float32Array(prim.mesh.morphWeights);
@@ -2671,39 +2281,18 @@ function isJsonGltfBytes(bytes) {
   return false;
 }
 
+// Folder that a model's relative buffer and image paths start from, or null when there is none.
 function deriveBaseUrl(input) {
-  if (typeof Response !== 'undefined' && input instanceof Response) {
-    if (input.url) return deriveBaseUrl(input.url);
-    return { baseUrl: null, isNodeLocal: false };
-  }
-  if (input instanceof URL) {
-    if (input.protocol === 'blob:' || input.protocol === 'data:') return { baseUrl: null, isNodeLocal: false };
-    return { baseUrl: new URL('./', input).href, isNodeLocal: input.protocol === 'file:' && isNodeRuntime() };
-  }
-  if (typeof input === 'string') {
-    if (/^(data:|blob:)/i.test(input)) return { baseUrl: null, isNodeLocal: false };
-    if (/^https?:/i.test(input)) {
-      return { baseUrl: new URL('./', input).href, isNodeLocal: false };
-    }
-    if (/^file:/i.test(input)) {
-      return { baseUrl: new URL('./', input).href, isNodeLocal: isNodeRuntime() };
-    }
-    if (isNodeRuntime()) {
-      const idx = Math.max(input.lastIndexOf('/'), input.lastIndexOf('\\'));
-      return { baseUrl: idx >= 0 ? input.slice(0, idx + 1) : '.', isNodeLocal: true };
-    }
-    if (typeof location !== 'undefined' && location.href) {
-      try {
-        return { baseUrl: new URL('./', new URL(input, location.href)).href, isNodeLocal: false };
-      } catch {}
-    }
-    const slash = input.lastIndexOf('/');
-    return { baseUrl: slash >= 0 ? input.slice(0, slash + 1) : '', isNodeLocal: false };
-  }
-  return { baseUrl: null, isNodeLocal: false };
+  const href = input instanceof URL ? input.href
+    : typeof Response !== 'undefined' && input instanceof Response ? input.url
+    : input;
+  if (typeof href !== 'string' || href === '' || /^(data:|blob:)/i.test(href)) return null;
+  if (/^(https?|file):/i.test(href)) return new URL('./', href).href;
+  if (!isNodeRuntime() && globalThis.location?.href) return new URL('./', new URL(href, location.href)).href;
+  return href.slice(0, Math.max(href.lastIndexOf('/'), href.lastIndexOf('\\')) + 1) || './';
 }
 
-async function fetchExternalResourceBytes(uri, baseUrl, isNodeLocal) {
+async function fetchExternalResourceBytes(uri, baseUrl) {
   if (typeof uri !== 'string' || uri.length === 0) return null;
   if (uri.startsWith('data:')) {
     const d = decodeDataUri(uri);
@@ -2733,12 +2322,12 @@ async function fetchExternalResourceBytes(uri, baseUrl, isNodeLocal) {
     return { bytes: u8, mimeType: ct || detectImageMimeType(u8, uri, null) };
   }
 
-  if (!baseUrl) return null;
+  if (typeof baseUrl !== 'string') return null;
 
   const baseIsFileUrl = /^file:/i.test(baseUrl);
-  const baseIsHttp = /^(https?:|blob:)/i.test(baseUrl);
+  const baseIsHttp = /^(https?:|blob:|data:)/i.test(baseUrl);
 
-  if ((isNodeLocal || baseIsFileUrl) && !baseIsHttp && isNodeRuntime()) {
+  if (!baseIsHttp && isNodeRuntime()) {
     const fsSpec = 'node:fs/promises';
     const pathSpec = 'node:path';
     const urlSpec = 'node:url';
@@ -2851,52 +2440,35 @@ function gltfNeedsAsyncDecode(json, assetOrNull, opts) {
 }
 
 async function decodeAsyncKtx2Images(asset, opts) {
-  let warnedKtx2 = false;
   for (const img of asset.images) {
     if (!img.ktx2 || img.rgba) continue;
-    const rawBytes = img._rawBytes ?? img.bytes;
-    const needZlib = img.ktx2.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB;
-    const needTranscode = (img.ktx2.needsTranscoder || img.ktx2.compressed) && typeof opts.ktx2Transcoder === 'function';
+    const decoded = await parseKTX2(img.ktx2.bytes, opts);
+    Object.assign(img, { width: decoded.width, height: decoded.height, srgb: decoded.srgb, ktx2: decoded });
+    if (decoded.rgba) img.rgba = decoded.rgba;
+  }
+  return finishKtx2Images(asset);
+}
 
-    if (rawBytes && (needZlib || needTranscode)) {
-      const decoded = await parseKTX2(rawBytes, opts);
-      img.width = decoded.width;
-      img.height = decoded.height;
-      img.srgb = decoded.srgb;
-      img.ktx2 = decoded;
-      if (decoded.rgba) {
-        img.rgba = decoded.rgba;
-        img.bytes = rawBytes;
-      }
-    }
-
-    // GLTF-12: if KTX2 still has no RGBA pixels (e.g. BasisU/BC7/ETC2/ASTC without ktx2Transcoder),
-    // warn clearly naming ktx2Transcoder and avoid handing raw KTX2 bytes to createImageBitmap!
+// Hands decoded pixels to the textures. An image that is still compressed has no `bytes`: they are
+// not a picture a browser can decode, and stay available as `ktx2.bytes`.
+function finishKtx2Images(asset) {
+  const compressed = [];
+  for (const img of asset.images) {
+    if (!img.ktx2) continue;
     if (!img.rgba) {
-      const fmtDesc = img.ktx2.basisFormat ?? img.ktx2.gpuFormat ?? `vkFormat=${img.ktx2.vkFormat}`;
-      const msg = `KTX2 image[${img.index}] ("${img.name}", ${fmtDesc}) has no decoded RGBA pixels; pass opts.ktx2Transcoder to decode compressed KTX2 textures.`;
-      if (!asset.warnings.includes(msg)) asset.warnings.push(msg);
-      if (!warnedKtx2) {
-        console.warn(`[Gelatin4/gltf] ${msg}`);
-        warnedKtx2 = true;
-      }
       img.bytes = null;
+      compressed.push(`"${img.name}" (${img.ktx2.basisFormat ?? img.ktx2.gpuFormat ?? `vkFormat=${img.ktx2.vkFormat}`})`);
     }
-
     for (const tex of asset.textures) {
-      if (tex.imageIndex === img.index) {
-        tex.width = img.width;
-        tex.height = img.height;
-        tex.srgb = img.srgb;
-        tex.ktx2 = img.ktx2;
-        if (img.rgba) {
-          tex.rgba = img.rgba;
-          if (img.bytes) tex.bytes = img.bytes;
-        } else {
-          tex.bytes = null;
-        }
-      }
+      if (tex.imageIndex !== img.index) continue;
+      const { width, height, srgb, ktx2, bytes, rgba } = img;
+      Object.assign(tex, { width, height, srgb, ktx2, bytes }, rgba ? { rgba } : {});
     }
+  }
+  if (compressed.length > 0) {
+    const msg = `${compressed.length} KTX2 image(s) have no decoded pixels and will not show: ${compressed.slice(0, 3).join(', ')}${compressed.length > 3 ? ', ...' : ''}. Load the file with \`await loadGLB(file, { ktx2Transcoder })\`.`;
+    asset.warnings.push(msg);
+    console.warn(`[Gelatin4/gltf] ${msg}`);
   }
   return asset;
 }
@@ -2916,10 +2488,9 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
   const inputBins = Array.isArray(binBuffers)
     ? [...binBuffers]
     : (binBuffers ? [binBuffers] : []);
-  const baseUrl = opts.baseUrl ?? null;
-  const isNodeLocal = Boolean(opts._isNodeLocal ?? (typeof baseUrl === 'string' && !/^(https?:|blob:|data:)/i.test(baseUrl) && isNodeRuntime()));
+  const baseUrl = opts.baseUrl == null ? null : String(opts.baseUrl);
 
-  // GLTF-7: asynchronously fetch any unresolved external buffers referenced by buffer.uri
+  // Asynchronously fetch any unresolved external buffers referenced by buffer.uri
   const glBuffers = json?.buffers ?? [];
   for (let i = 0; i < glBuffers.length; i++) {
     if (inputBins[i] !== undefined && inputBins[i] !== null) continue;
@@ -2927,34 +2498,26 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
     const bDesc = glBuffers[i];
     if (!bDesc || typeof bDesc.uri !== 'string' || bDesc.uri.startsWith('data:')) continue;
     if (bDesc.extensions?.EXT_meshopt_compression?.fallback) continue;
-    const fetched = await fetchExternalResourceBytes(bDesc.uri, baseUrl, isNodeLocal);
+    const fetched = await fetchExternalResourceBytes(bDesc.uri, baseUrl);
     if (fetched) inputBins[i] = fetched.bytes;
   }
 
-  // GLTF-7: asynchronously fetch any external images referenced by image.uri (absolute/blob or relative to baseUrl)
+  // Asynchronously fetch any external images referenced by image.uri (absolute/blob or relative to baseUrl)
   const glImages = json?.images ?? [];
-  let resolvedImages = null;
+  const preloaded = { images: new Map(), draco: new Map() };
   for (let i = 0; i < glImages.length; i++) {
     const img = glImages[i];
     if (!img || img.bufferView !== undefined || typeof img.uri !== 'string' || img.uri.startsWith('data:')) continue;
     try {
-      const fetched = await fetchExternalResourceBytes(img.uri, baseUrl, isNodeLocal);
-      if (fetched) {
-        if (!resolvedImages) resolvedImages = new Map();
-        resolvedImages.set(i, fetched);
-      }
+      const fetched = await fetchExternalResourceBytes(img.uri, baseUrl);
+      if (fetched) preloaded.images.set(i, fetched);
     } catch (err) {
       console.warn(`[Gelatin4/gltf] Failed to load external image[${i}] ("${img.uri}"): ${err.message}`);
     }
   }
 
-  let parseOpts = { ...opts, _deferKtx2Warning: true };
-  if (resolvedImages) parseOpts._resolvedImages = resolvedImages;
-
   if (typeof opts.dracoDecoder === 'function') {
-    const resolvedBuffers = resolveGltfBuffers(json, inputBins, parseOpts);
-    const reader = createAccessorReader(json, resolvedBuffers);
-    const predecoded = new Map();
+    const reader = createAccessorReader(json, resolveGltfBuffers(json, inputBins, opts), opts.maxDecodedBytes);
     const glMeshes = json.meshes ?? [];
     for (let mi = 0; mi < glMeshes.length; mi++) {
       const prims = glMeshes[mi]?.primitives ?? [];
@@ -2964,16 +2527,12 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
         if (!dracoExt) continue;
         const slice = reader.getBufferViewSlice(dracoExt.bufferView);
         const decoded = await opts.dracoDecoder(slice.bytes, dracoExt, prim, json);
-        if (decoded) predecoded.set(`${mi}:${pi}`, decoded);
+        if (decoded) preloaded.draco.set(`${mi}:${pi}`, decoded);
       }
-    }
-    if (predecoded.size > 0) {
-      parseOpts._predecodedDraco = predecoded;
     }
   }
 
-  const asset = parseGLTF(json, inputBins, parseOpts);
-  return decodeAsyncKtx2Images(asset, opts);
+  return decodeAsyncKtx2Images(buildAsset(json, inputBins, opts, preloaded), opts);
 }
 
 /**
@@ -3004,7 +2563,7 @@ export function loadGLB(input, opts = {}) {
   }
   if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     const bytes = toUint8View(input);
-    // GLTF-7: detect JSON .gltf bytes when not GLB magic
+    // Detect JSON .gltf bytes when not GLB magic
     if (!isGLBBytes(bytes) && isJsonGltfBytes(bytes)) {
       const json = JSON.parse(textDecoder.decode(bytes));
       return loadGLTF(json, [], opts);
@@ -3013,29 +2572,13 @@ export function loadGLB(input, opts = {}) {
     if (gltfNeedsAsyncDecode(json, null, opts)) {
       return loadGLTF(json, binChunks, opts);
     }
-    const asset = parseGLTF(json, binChunks, { ...opts, _deferKtx2Warning: true });
-    if (gltfNeedsAsyncDecode(json, asset, opts)) {
-      return decodeAsyncKtx2Images(asset, opts);
-    }
-    // Finalize any untranscoded KTX2 warnings synchronously for GLB binary inputs
-    for (const img of asset.images) {
-      if (img.ktx2 && !img.rgba) {
-        const fmtDesc = img.ktx2.basisFormat ?? img.ktx2.gpuFormat ?? `vkFormat=${img.ktx2.vkFormat}`;
-        const msg = `KTX2 image[${img.index}] ("${img.name}", ${fmtDesc}) has no decoded RGBA pixels; pass opts.ktx2Transcoder to decode compressed KTX2 textures.`;
-        asset.warnings.push(msg);
-        console.warn(`[Gelatin4/gltf] ${msg}`);
-        img.bytes = null;
-        for (const tex of asset.textures) {
-          if (tex.imageIndex === img.index) tex.bytes = null;
-        }
-      }
-    }
-    return asset;
+    const asset = buildAsset(json, binChunks, opts);
+    return gltfNeedsAsyncDecode(json, asset, opts) ? decodeAsyncKtx2Images(asset, opts) : finishKtx2Images(asset);
   }
 
   return (async () => {
     let rawBin;
-    let derived = deriveBaseUrl(input);
+    let baseUrl = deriveBaseUrl(input);
     if (typeof Blob !== 'undefined' && input instanceof Blob) {
       rawBin = await input.arrayBuffer();
     } else if (typeof Response !== 'undefined' && input instanceof Response) {
@@ -3062,7 +2605,7 @@ export function loadGLB(input, opts = {}) {
         } else if (typeof fetch === 'function') {
           const res = await fetch(input);
           if (!res.ok) throw new Error(`Failed to fetch GLB "${str}" (${res.status})`);
-          if (res.url) derived = deriveBaseUrl(res.url);
+          if (res.url) baseUrl = deriveBaseUrl(res.url);
           rawBin = await res.arrayBuffer();
         } else {
           throw new Error(`Cannot load GLB from "${str}" in this runtime`);
@@ -3073,11 +2616,9 @@ export function loadGLB(input, opts = {}) {
     }
 
     const rawBytes = toUint8View(rawBin);
-    const loadOpts = opts.baseUrl !== undefined
-      ? opts
-      : { ...opts, baseUrl: derived.baseUrl, _isNodeLocal: derived.isNodeLocal };
+    const loadOpts = { ...opts, baseUrl: opts.baseUrl ?? baseUrl };
 
-    // GLTF-7: parse as JSON .gltf when bytes start with '{' instead of GLB magic
+    // Parse as JSON .gltf when bytes start with '{' instead of GLB magic
     if (!isGLBBytes(rawBytes) && isJsonGltfBytes(rawBytes)) {
       const json = JSON.parse(textDecoder.decode(rawBytes));
       return loadGLTF(json, [], loadOpts);
@@ -3242,7 +2783,7 @@ function flattenInverseBindMatrices(ibmInput, jointCount) {
 
 function writeTransformToGltfNode(glNode, { pos, rot, quat, scale, matrix }, forceTRS = false) {
   let t = pos ? [pos[0], pos[1], pos[2]] : null;
-  let r = quat ? normalizeQuat(quat) : (rot ? normalizeQuat(eulerToQuat(rot[0], rot[1], rot[2])) : null);
+  let r = quat ? quatNormalize(quat) : (rot ? quatNormalize(eulerToQuat(rot[0], rot[1], rot[2])) : null);
   let s = scale ? [scale[0], scale[1], scale[2]] : null;
 
   if (matrix) {
@@ -3301,7 +2842,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const builder = new BinaryBufferBuilder();
   const extensionsUsed = new Set();
 
-  // 1. Export embedded & inline textures/images (GLTF-13, GLTF-21)
+  // 1. Export embedded & inline textures/images
   const glImages = [];
   const glTextures = [];
   const glSamplers = [];
@@ -3356,7 +2897,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   function resolveInlineTextureBytes(srcObj) {
     if (!srcObj || typeof srcObj !== 'object') return null;
-    const rawBin = srcObj.bytes ?? srcObj._rawBytes ?? null;
+    const rawBin = srcObj.bytes ?? srcObj.ktx2?.bytes ?? null;
     if (rawBin && (rawBin instanceof ArrayBuffer || ArrayBuffer.isView(rawBin)) && rawBin.byteLength > 0) {
       const u8 = toUint8View(rawBin);
       const mimeType = srcObj.mimeType ?? detectImageMimeType(u8, srcObj.uri, 'image/png');
@@ -3418,7 +2959,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   function registerMaterial(matObj) {
     if (!matObj || typeof matObj !== 'object') {
       if (allMaterials.length === 0) {
-        allMaterials.push({ name: 'default', albedo: [1, 1, 1], metallic: 1, roughness: 1 });
+        allMaterials.push({ name: 'default', color: [1, 1, 1], metallic: 1, roughness: 1 });
       }
       return 0;
     }
@@ -3451,7 +2992,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const scatterMatIndices = inputScatter.map(resolveObjectMaterialIndex);
 
   const glMaterials = allMaterials.map((m, i) => {
-    // GLTF-19 & GLTF-21: read live fields first (not stale *Factor) and normalize [0..255] sRGB arrays
+    // Read live fields first (not stale *Factor) and normalize [0..255] sRGB arrays
     const rawColor = m.baseColor ?? m.color ?? m.albedo ?? m.baseColorFactor;
     const rgb = parseLinearRGB(rawColor, [1, 1, 1], false);
     const fallbackAlpha = Array.isArray(m.baseColorFactor) && m.baseColorFactor.length >= 4
@@ -3483,7 +3024,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       for (const k of extraKeys) {
         if (ref[k] !== undefined) out[k] = ref[k];
       }
-      // GLTF-10: preserve KHR_texture_transform on texture slots
+      // Preserve KHR_texture_transform on texture slots
       let uvTr = ref.uvTransform ?? ref.extensions?.KHR_texture_transform ?? null;
       if (!uvTr && fallbackUvScale !== null && fallbackUvScale !== undefined) {
         if (typeof fallbackUvScale === 'number' && Math.abs(fallbackUvScale - 1) > 1e-6) {
@@ -3528,7 +3069,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const emTex = remapTexInfo(m.emissiveTexture, [], m.uvScale);
     if (emTex) glMat.emissiveTexture = emTex;
 
-    // GLTF-21: warn when unexportable procedural fieldGraph or procedural texture preset is present
+    // Warn when unexportable procedural fieldGraph or procedural texture preset is present
     if (m.fieldGraph) {
       console.warn(`[Gelatin4/gltf] exportGLB: material "${glMat.name}" uses a procedural fieldGraph; exporting sampled PBR constants only.`);
     }
@@ -3574,7 +3115,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
     if (m.doubleSided) glMat.doubleSided = true;
 
-    // KHR_materials_transmission (GLTF-19: live field wins)
+    // KHR_materials_transmission (live field wins)
     const transmission = clamp01(m.transmission ?? m.transmissionFactor ?? 0.0);
     if (transmission > 0) {
       const trExt = { transmissionFactor: transmission };
@@ -3591,7 +3132,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       extensionsUsed.add('KHR_materials_ior');
     }
 
-    // KHR_materials_volume (GLTF-14, GLTF-21: export thickness & inverse Beer-Lambert absorption)
+    // KHR_materials_volume (export thickness & inverse Beer-Lambert absorption)
     const thickness = m.thickness ?? m.thicknessFactor ?? 0;
     const absVec = Array.isArray(m.absorption ?? m.beerLambert) ? (m.absorption ?? m.beerLambert) : null;
     const hasAbsorption = Boolean(absVec && (absVec[0] > 1e-6 || absVec[1] > 1e-6 || absVec[2] > 1e-6));
@@ -3647,13 +3188,13 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       extensionsUsed.add('KHR_materials_volume');
     }
 
-    // KHR_materials_dispersion (GLTF-21, GLTF-23)
+    // KHR_materials_dispersion
     if (typeof m.dispersion === 'number' && Number.isFinite(m.dispersion) && m.dispersion > 0) {
       matExtensions.KHR_materials_dispersion = { dispersion: m.dispersion };
       extensionsUsed.add('KHR_materials_dispersion');
     }
 
-    // KHR_materials_anisotropy (GLTF-23)
+    // KHR_materials_anisotropy
     if (typeof m.anisotropy === 'number' && Number.isFinite(m.anisotropy) && m.anisotropy > 0) {
       const anisoExt = { anisotropyStrength: clamp01(m.anisotropy) };
       const anisoRot = m.anisoAngle ?? m.anisotropyRotation;
@@ -3666,7 +3207,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       extensionsUsed.add('KHR_materials_anisotropy');
     }
 
-    // KHR_materials_clearcoat (GLTF-19: live field wins)
+    // KHR_materials_clearcoat (live field wins)
     const clearcoat = clamp01(m.clearcoat ?? m.clearcoatFactor ?? 0.0);
     if (clearcoat > 0) {
       const ccExt = {
@@ -3720,8 +3261,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         });
       }
 
-      // GLTF-10: write unbaked _rawUvs when KHR_texture_transform was baked for GPU preview
-      const uvSrc = (mesh._uvTransformBaked && mesh._rawUvs) ? mesh._rawUvs : mesh.uvs;
+      const uvSrc = mesh.unbakedUvs ?? mesh.uvs;
       if (uvSrc && uvSrc.length >= vertexCount * 2) {
         const uv = uvSrc instanceof Float32Array ? uvSrc : new Float32Array(uvSrc);
         attributes.TEXCOORD_0 = builder.addAccessor(uv, {
@@ -3801,7 +3341,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         }
       }
 
-      // GLTF-21: accept both `mesh.targets` (glTF importer) and `mesh.morphTargets` (hand-built)
+      // Accept both `mesh.targets` (glTF importer) and `mesh.morphTargets` (hand-built)
       const rawTargets = (Array.isArray(mesh.targets) && mesh.targets.length > 0)
         ? mesh.targets
         : (Array.isArray(mesh.morphTargets) && mesh.morphTargets.length > 0 ? mesh.morphTargets : null);
@@ -3875,192 +3415,153 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
   }
 
-  // 5. Build glTF Meshes & Nodes
+  // 5. Export cameras, before the nodes that point at them
+  const glCameras = [];
+  const cameraIndex = new Map();
+  for (let ci = 0; ci < inputCameras.length; ci++) {
+    const cam = inputCameras[ci];
+    if (!cam) continue;
+    if (cam.type === 'orthographic' && (cam.orthographic || (cam.xmag !== undefined && cam.ymag !== undefined))) {
+      const o = cam.orthographic ?? cam;
+      cameraIndex.set(ci, glCameras.length);
+      glCameras.push({
+        ...(cam.name ? { name: cam.name } : {}),
+        type: 'orthographic',
+        orthographic: {
+          xmag: o.xmag ?? 1,
+          ymag: o.ymag ?? 1,
+          znear: o.znear ?? 0.01,
+          zfar: o.zfar ?? 1000,
+        },
+      });
+    } else if (cam.type === 'perspective' || cam.perspective || cam.yfov !== undefined) {
+      const p = cam.perspective ?? cam;
+      const persp = {
+        yfov: p.yfov ?? 0.7853981633974483,
+        znear: p.znear ?? 0.01,
+      };
+      if (p.aspectRatio !== undefined && p.aspectRatio !== null) persp.aspectRatio = p.aspectRatio;
+      if (p.zfar !== undefined && p.zfar !== null) persp.zfar = p.zfar;
+      cameraIndex.set(ci, glCameras.length);
+      glCameras.push({
+        ...(cam.name ? { name: cam.name } : {}),
+        type: 'perspective',
+        perspective: persp,
+      });
+    }
+  }
+
+  // 6. Build glTF Meshes & Nodes
   const glMeshes = [];
   const glNodes = [];
   const nodeNameToIndex = new Map();
 
-  if (inputNodes && inputNodes.length > 0) {
-    // Preserve exact node hierarchy & indices (crucial for skins & animation targetNode round-tripping!)
-    const objectsByNode = new Map();
-    const unattachedObjects = [];
-    for (let i = 0; i < inputObjects.length; i++) {
-      const obj = inputObjects[i];
-      if (!obj || !obj.mesh) continue;
-      if (obj.visible === false && !opts.includeHidden) {
-        console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden object "${obj.id ?? obj.name ?? i}" (visible: false; pass opts.includeHidden: true to export).`);
-        continue;
-      }
-      if (typeof obj.nodeIndex === 'number' && obj.nodeIndex >= 0 && obj.nodeIndex < inputNodes.length) {
-        if (!objectsByNode.has(obj.nodeIndex)) objectsByNode.set(obj.nodeIndex, []);
-        objectsByNode.get(obj.nodeIndex).push({ obj, matIdx: objectMatIndices[i] });
-      } else {
-        unattachedObjects.push({ obj, matIdx: objectMatIndices[i] });
-      }
-    }
-
-    for (let i = 0; i < inputNodes.length; i++) {
-      const n = inputNodes[i];
-      const glNode = {};
-      if (n.name) {
-        glNode.name = n.name;
-        if (!nodeNameToIndex.has(n.name)) nodeNameToIndex.set(n.name, i);
-      }
-      if (Array.isArray(n.children) && n.children.length > 0) {
-        glNode.children = [...n.children];
-      }
-
-      const nSkin = n.skinIndex ?? n.skin;
-      const attached = objectsByNode.get(i);
-      let useObjTransform = false;
-      let attachedObj = null;
-      const isRootNode = n.parent === null || n.parent === undefined || n.parent < 0;
-      if (attached && attached.length > 0) {
-        attachedObj = attached[0].obj;
-        if (isRootNode && nSkin == null && attachedObj.skinIndex == null) {
-          const objMat = attachedObj.matrix ?? (attachedObj.transform
-            ? mat4.fromTRS(attachedObj.transform.pos, attachedObj.transform.rot, attachedObj.transform.scale, attachedObj.transform.quat)
-            : null);
-          if (objMat && !matricesClose(objMat, n.worldMatrix, 1e-4)) {
-            useObjTransform = true;
-          }
-        }
-      }
-
-      if (useObjTransform && attachedObj) {
-        writeTransformToGltfNode(
-          glNode,
-          {
-            pos: attachedObj.transform?.pos,
-            rot: attachedObj.transform?.rot,
-            quat: attachedObj.transform?.quat,
-            scale: attachedObj.transform?.scale,
-            matrix: attachedObj.matrix,
-          },
-          animatedNodeSet.has(i),
-        );
-      } else {
-        writeTransformToGltfNode(
-          glNode,
-          {
-            pos: n.translation,
-            quat: n.rotation,
-            scale: n.scale,
-            matrix: n.hasMatrix ? n.localMatrix : null,
-          },
-          animatedNodeSet.has(i),
-        );
-      }
-
-      if (attached && attached.length > 0) {
-        const primitives = attached.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx));
-        const glMesh = {
-          name: n.name ?? attached[0].obj.id ?? `mesh_${glMeshes.length}`,
-          primitives,
-        };
-        const mw = attached[0].obj.mesh.morphWeights;
-        if (mw && mw.length > 0) glMesh.weights = Array.from(mw);
-        const meshIdx = glMeshes.length;
-        glMeshes.push(glMesh);
-        glNode.mesh = meshIdx;
-
-        const explicitSkin = attached[0].obj.skinIndex ?? nSkin;
-        if (typeof explicitSkin === 'number' && explicitSkin >= 0) glNode.skin = explicitSkin;
-      } else if (typeof nSkin === 'number' && nSkin >= 0) {
-        glNode.skin = nSkin;
-      }
-
-      if (typeof n.camera === 'number' && n.camera >= 0) {
-        glNode.camera = n.camera;
-      }
-
-      if (n.weights && n.weights.length > 0) {
-        glNode.weights = Array.from(n.weights);
-      }
-
-      glNodes.push(glNode);
-    }
-
-    for (const { obj, matIdx } of unattachedObjects) {
-      const prim = buildPrimitiveFromMesh(obj.mesh, matIdx);
-      const glMesh = { name: obj.id ?? obj.name ?? `mesh_${glMeshes.length}`, primitives: [prim] };
-      if (obj.mesh.morphWeights?.length) glMesh.weights = Array.from(obj.mesh.morphWeights);
-      const meshIdx = glMeshes.length;
-      glMeshes.push(glMesh);
-
-      const nodeIdx = glNodes.length;
-      const glNode = { name: obj.id ?? obj.name ?? `node_${nodeIdx}`, mesh: meshIdx };
-      writeTransformToGltfNode(
-        glNode,
-        {
-          pos: obj.transform?.pos,
-          rot: obj.transform?.rot,
-          quat: obj.transform?.quat,
-          scale: obj.transform?.scale,
-          matrix: obj.matrix,
-        },
-        animatedNodeSet.has(nodeIdx),
-      );
-      if (typeof obj.skinIndex === 'number' && obj.skinIndex >= 0) glNode.skin = obj.skinIndex;
-      if (glNode.name && !nodeNameToIndex.has(glNode.name)) nodeNameToIndex.set(glNode.name, nodeIdx);
-      glNodes.push(glNode);
-    }
-  } else {
-    // Build glTF nodes directly from scene objects
-    for (let i = 0; i < inputObjects.length; i++) {
-      const obj = inputObjects[i];
-      if (!obj || !obj.mesh) continue;
-      if (obj.visible === false && !opts.includeHidden) {
-        console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden object "${obj.id ?? obj.name ?? i}" (visible: false; pass opts.includeHidden: true to export).`);
-        continue;
-      }
-
-      const prim = buildPrimitiveFromMesh(obj.mesh, objectMatIndices[i]);
-      const glMesh = { name: obj.id ?? obj.name ?? `mesh_${glMeshes.length}`, primitives: [prim] };
-      if (obj.mesh.morphWeights?.length) glMesh.weights = Array.from(obj.mesh.morphWeights);
-      const meshIdx = glMeshes.length;
-      glMeshes.push(glMesh);
-
-      const nodeIdx = glNodes.length;
-      const glNode = {
-        name: obj.id ?? obj.name ?? `node_${nodeIdx}`,
-        mesh: meshIdx,
-      };
-
-      writeTransformToGltfNode(
-        glNode,
-        {
-          pos: obj.transform?.pos,
-          rot: obj.transform?.rot,
-          quat: obj.transform?.quat,
-          scale: obj.transform?.scale,
-          matrix: obj.matrix,
-        },
-        animatedNodeSet.has(nodeIdx),
-      );
-
-      if (typeof obj.skinIndex === 'number' && obj.skinIndex >= 0) {
-        glNode.skin = obj.skinIndex;
-      } else if (typeof obj.skin === 'number' && obj.skin >= 0) {
-        glNode.skin = obj.skin;
-      } else if (obj.skin && typeof obj.skin === 'object') {
-        let sIdx = inputSkins.indexOf(obj.skin);
-        if (sIdx === -1) {
-          sIdx = inputSkins.length;
-          inputSkins.push(obj.skin);
-        }
-        glNode.skin = sIdx;
-      } else if (obj.mesh.joints && inputSkins.length === 1) {
-        glNode.skin = 0;
-      }
-
-      if (obj.morphWeights?.length) glNode.weights = Array.from(obj.morphWeights);
-      if (glNode.name && !nodeNameToIndex.has(glNode.name)) nodeNameToIndex.set(glNode.name, nodeIdx);
-      glNodes.push(glNode);
-    }
+  function addNode(glNode) {
+    const idx = glNodes.length;
+    glNodes.push(glNode);
+    if (glNode.name && !nodeNameToIndex.has(glNode.name)) nodeNameToIndex.set(glNode.name, idx);
+    return idx;
   }
 
-  // 6. Export scatter layers via EXT_mesh_gpu_instancing
+  function addMesh(name, entries) {
+    const glMesh = { name, primitives: entries.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx)) };
+    const weights = entries[0].obj.mesh.morphWeights;
+    if (weights?.length) glMesh.weights = Array.from(weights);
+    return glMeshes.push(glMesh) - 1;
+  }
+
+  function skinIndexOf(obj) {
+    const ref = obj.skinIndex ?? obj.skin;
+    if (typeof ref === 'number') return ref >= 0 ? ref : undefined;
+    if (ref && typeof ref === 'object') {
+      if (!inputSkins.includes(ref)) inputSkins.push(ref);
+      return inputSkins.indexOf(ref);
+    }
+    return obj.mesh.joints && inputSkins.length === 1 ? 0 : undefined;
+  }
+
+  function matrixOf({ matrix, transform: t }) {
+    return matrix ?? mat4.fromTRS(t?.pos, t?.rot, t?.scale, t?.quat);
+  }
+
+  // A node of its own for one object. `local` replaces the object's placement when it gets a parent.
+  function addObjectNode({ obj, matIdx }, local = null) {
+    const name = obj.id ?? obj.name ?? `node_${glNodes.length}`;
+    const glNode = { name, mesh: addMesh(name, [{ obj, matIdx }]) };
+    const t = local ? {} : obj.transform ?? {};
+    writeTransformToGltfNode(
+      glNode,
+      { pos: t.pos, rot: t.rot, quat: t.quat, scale: t.scale, matrix: local ?? obj.matrix },
+      animatedNodeSet.has(glNodes.length),
+    );
+    const skin = skinIndexOf(obj);
+    if (skin !== undefined) glNode.skin = skin;
+    if (obj.morphWeights?.length) glNode.weights = Array.from(obj.morphWeights);
+    return addNode(glNode);
+  }
+
+  const exported = [];
+  inputObjects.forEach((obj, i) => {
+    if (!obj || !obj.mesh) return;
+    if (obj.visible === false && !opts.includeHidden) {
+      console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden object "${obj.id ?? obj.name ?? i}" (visible: false; pass opts.includeHidden: true to export).`);
+      return;
+    }
+    exported.push({ obj, matIdx: objectMatIndices[i] });
+  });
+  const sourceNodes = inputNodes ?? [];
+  const onNode = sourceNodes.map(() => []);
+  const ownNode = [];
+  for (const entry of exported) (onNode[entry.obj.nodeIndex] ?? ownNode).push(entry);
+
+  // Imported nodes keep their index, parent and rest transform, because skins and clips refer to them.
+  // An object still where its node puts it becomes part of the node's mesh; one that was moved, or
+  // that is one of several instances, becomes a child node.
+  const moved = [];
+  sourceNodes.forEach((n, i) => {
+    const glNode = {};
+    if (n.name) glNode.name = n.name;
+    if (n.children?.length > 0) glNode.children = [...n.children];
+    writeTransformToGltfNode(
+      glNode,
+      { pos: n.translation, quat: n.rotation, scale: n.scale, matrix: n.hasMatrix ? n.localMatrix : null },
+      animatedNodeSet.has(i),
+    );
+
+    const inPlace = onNode[i].filter((entry) => {
+      const { obj } = entry;
+      const skin = inputSkins[obj.skinIndex];
+      const world = matrixOf(obj);
+      if (skin) {
+        if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
+          console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
+        }
+        return true;
+      }
+      if (matricesClose(n.worldMatrix, world)) return true;
+      moved.push({ entry, i, world });
+      return false;
+    });
+    if (inPlace.length > 0) {
+      glNode.mesh = addMesh(n.name ?? inPlace[0].obj.id, inPlace);
+      const skin = inPlace[0].obj.skinIndex ?? n.skinIndex;
+      if (typeof skin === 'number') glNode.skin = skin;
+    }
+    if (cameraIndex.has(n.camera)) glNode.camera = cameraIndex.get(n.camera);
+    else if (typeof n.camera === 'number') {
+      console.warn(`[Gelatin4/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
+    }
+    if (n.weights?.length > 0) glNode.weights = Array.from(n.weights);
+    addNode(glNode);
+  });
+  for (const { entry, i, world } of moved) {
+    const inverse = invertOrNull(sourceNodes[i].worldMatrix);
+    const idx = addObjectNode(entry, inverse ? mat4.multiply(inverse, world) : world);
+    if (inverse) (glNodes[i].children ??= []).push(idx);
+  }
+  for (const entry of ownNode) addObjectNode(entry);
+
+  // 7. Export scatter layers via EXT_mesh_gpu_instancing
   for (let s = 0; s < inputScatter.length; s++) {
     const sl = inputScatter[s];
     if (!sl || !sl.mesh) continue;
@@ -4111,7 +3612,6 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
 
     extensionsUsed.add('EXT_mesh_gpu_instancing');
-    const nodeIdx = glNodes.length;
     const glNode = {
       name: sl.id ?? `scatter_${s}`,
       mesh: meshIdx,
@@ -4119,24 +3619,18 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         EXT_mesh_gpu_instancing: { attributes: instAttrs },
       },
     };
-    const hostParent = inputNodes?.[sl.nodeIndex]?.parent;
-    if (
-      typeof sl.nodeIndex === 'number' &&
-      sl.nodeIndex >= 0 &&
-      sl.nodeIndex < glNodes.length &&
-      glNodes[sl.nodeIndex].mesh === undefined &&
-      (!inputNodes || hostParent === null || hostParent === undefined || hostParent < 0)
-    ) {
-      // Instance transforms are stored in world space, so ensure the host scatter node is identity
-      delete glNodes[sl.nodeIndex].translation;
-      delete glNodes[sl.nodeIndex].rotation;
-      delete glNodes[sl.nodeIndex].scale;
-      delete glNodes[sl.nodeIndex].matrix;
-      glNodes[sl.nodeIndex].mesh = meshIdx;
-      glNodes[sl.nodeIndex].extensions = glNode.extensions;
+    // Instances are stored in world space, so their node has to sit at the origin. The node they came
+    // from is reset and reused only when nothing else depends on where it is.
+    const host = glNodes[sl.nodeIndex];
+    const hostIsFree = host && host.mesh === undefined && host.camera === undefined && !host.children?.length
+      && !(sourceNodes[sl.nodeIndex]?.parent >= 0) && !animatedNodeSet.has(sl.nodeIndex)
+      && !inputLights.some((l) => l?.nodeIndex === sl.nodeIndex);
+    if (hostIsFree) {
+      for (const key of ['translation', 'rotation', 'scale', 'matrix']) delete host[key];
+      host.mesh = glNode.mesh;
+      host.extensions = glNode.extensions;
     } else {
-      glNodes.push(glNode);
-      if (!nodeNameToIndex.has(glNode.name)) nodeNameToIndex.set(glNode.name, nodeIdx);
+      addNode(glNode);
     }
   }
 
@@ -4181,7 +3675,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return null;
   }
 
-  // 7. Export Skins (GLTF-22: reuse imported node indices & wire joint.parent -> children for hand-built rigs)
+  // 8. Export Skins (reuse imported node indices & wire joint.parent -> children for hand-built rigs)
   const glSkins = [];
   const isImportedHierarchy = Boolean(inputNodes && inputNodes.length > 0);
   for (let si = 0; si < inputSkins.length; si++) {
@@ -4204,7 +3698,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       return idx;
     });
 
-    // Wire JointDescriptor.parent into glTF node `children` arrays so hierarchy is preserved (GLTF-22)
+    // Wire JointDescriptor.parent into glTF node `children` arrays so hierarchy is preserved
     if (!isImportedHierarchy) {
       for (let ji = 0; ji < skin.joints.length; ji++) {
         const j = skin.joints[ji];
@@ -4227,7 +3721,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       joints: jointIndices,
     };
 
-    const skelRef = skin.skeletonRoot ?? skin.skeleton;
+    const skelRef = skin.skeletonRoot;
     if (skelRef !== undefined && skelRef !== null && (typeof skelRef !== 'number' || skelRef >= 0)) {
       const skelIdx = (isImportedHierarchy && typeof skelRef === 'number' && skelRef < glNodes.length)
         ? skelRef
@@ -4250,7 +3744,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     glSkins.push(glSkin);
   }
 
-  // 8. Export Animations (GLTF-22: map hand-built joint-index targets through glSkins[0].joints)
+  // 9. Export Animations (map hand-built joint-index targets through glSkins[0].joints)
   const glAnimations = [];
   for (let ai = 0; ai < inputAnimations.length; ai++) {
     const anim = inputAnimations[ai];
@@ -4262,7 +3756,8 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     for (const track of anim.tracks) {
       if (!track || !track.path || !track.times || !track.values) continue;
       let targetNodeIdx = null;
-      if (typeof track.targetNode === 'number' && track.targetNode >= 0) {
+      // Node numbers belong to the file the clip came from, so in an imported scene the name has to agree.
+      if (typeof track.targetNode === 'number' && (!isImportedHierarchy || sourceNodes[track.targetNode]?.name === track.target)) {
         targetNodeIdx = ensureNodeIndex(track.targetNode, 'node');
       } else if (
         !isImportedHierarchy &&
@@ -4274,7 +3769,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       ) {
         targetNodeIdx = glSkins[0].joints[track.target];
       } else {
-        targetNodeIdx = ensureNodeIndex(track.target ?? track.targetNodeName, 'node');
+        targetNodeIdx = ensureNodeIndex(track.target, 'node');
       }
       if (targetNodeIdx === null) continue;
 
@@ -4323,7 +3818,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
   }
 
-  // 9. Export optional KHR_lights_punctual lights (GLTF-20, GLTF-21: spot cones + direction rotation)
+  // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
   const glLights = [];
   for (let li = 0; li < inputLights.length; li++) {
     const light = inputLights[li];
@@ -4337,7 +3832,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       color: parseLinearRGB(light.color, [1, 1, 1], false),
       intensity: light.intensity ?? 1.0,
     };
-    if (light.range !== undefined && light.range !== null && light._explicitRange !== false) {
+    if (light.range !== undefined && light.range !== null) {
       lightDef.range = light.range;
     }
     if (type === 'spot') {
@@ -4366,47 +3861,15 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       if (pos) lNode.translation = [pos[0], pos[1], pos[2]];
       const dir = light.dir ?? light.direction;
       if ((type === 'spot' || type === 'directional') && Array.isArray(dir) && dir.length >= 3) {
-        const q = quatFromNegZToDir(dir);
+        const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+        const q = quatFromToUnit([0, 0, -1], [dir[0] / len, dir[1] / len, dir[2] / len]); // glTF lights shine along -Z
         if (!isNearIdentityQuat(q)) lNode.rotation = [q[0], q[1], q[2], q[3]];
       }
       glNodes.push(lNode);
     }
   }
 
-  // 9b. Export optional cameras
-  const glCameras = [];
-  for (let ci = 0; ci < inputCameras.length; ci++) {
-    const cam = inputCameras[ci];
-    if (!cam) continue;
-    if (cam.type === 'orthographic' && (cam.orthographic || (cam.xmag !== undefined && cam.ymag !== undefined))) {
-      const o = cam.orthographic ?? cam;
-      glCameras.push({
-        ...(cam.name ? { name: cam.name } : {}),
-        type: 'orthographic',
-        orthographic: {
-          xmag: o.xmag ?? 1,
-          ymag: o.ymag ?? 1,
-          znear: o.znear ?? 0.01,
-          zfar: o.zfar ?? 1000,
-        },
-      });
-    } else if (cam.type === 'perspective' || cam.perspective || cam.yfov !== undefined) {
-      const p = cam.perspective ?? cam;
-      const persp = {
-        yfov: p.yfov ?? 0.7853981633974483,
-        znear: p.znear ?? 0.01,
-      };
-      if (p.aspectRatio !== undefined && p.aspectRatio !== null) persp.aspectRatio = p.aspectRatio;
-      if (p.zfar !== undefined && p.zfar !== null) persp.zfar = p.zfar;
-      glCameras.push({
-        ...(cam.name ? { name: cam.name } : {}),
-        type: 'perspective',
-        perspective: persp,
-      });
-    }
-  }
-
-  // 10. Determine scene root nodes (all nodes not referenced as a child of another node)
+  // 11. Determine scene root nodes (all nodes not referenced as a child of another node)
   const childSet = new Set();
   for (const n of glNodes) {
     if (Array.isArray(n.children)) {
@@ -4418,7 +3881,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (!childSet.has(i)) rootNodes.push(i);
   }
 
-  // 11. Assemble glTF 2.0 JSON + 4-byte-aligned GLB container
+  // 12. Assemble glTF 2.0 JSON + 4-byte-aligned GLB container
   const binBytes = builder.finalize();
   const gltf = {
     asset: {
