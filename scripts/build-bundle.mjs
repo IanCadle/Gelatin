@@ -52,7 +52,8 @@ const optionalSubs = [
   { name: '@gelatin/engine/anim (skeleton, blend trees, 2-bone IK)', entry: 'src/anim/index.mjs', out: 'dist/bundles/anim.min.mjs', budgetKB: 15 },
   { name: '@gelatin/engine/fx (GPU particles, spatial audio)', entry: 'src/fx/index.mjs', out: 'dist/bundles/fx.min.mjs', budgetKB: 13 },
   { name: '@gelatin/engine/meshlet (Nanite QEM + Shadows + Hi-Z)', entry: 'src/meshlet/index.mjs', out: 'dist/bundles/meshlet.min.mjs', budgetKB: 46 },
-  { name: '@gelatin/engine/sim (spatial queries, char ctrl, Rapier)', entry: 'src/sim/index.mjs', out: 'dist/bundles/sim.min.mjs', budgetKB: 20 },
+  // 22, not 20: shared core helpers, the Rapier fixes, exact shape checks and input checks added about 3.3 KB.
+  { name: '@gelatin/engine/sim (spatial queries, char ctrl, Rapier)', entry: 'src/sim/index.mjs', out: 'dist/bundles/sim.min.mjs', budgetKB: 22 },
 ];
 for (const b of optionalSubs) {
   await build({
