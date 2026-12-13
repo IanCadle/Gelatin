@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { difference, drawnObjects, drawnObjectsGl, frameOf, frameOfGl } from './helpers/drawn.mjs';
-import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG, stablePickId } from '../src/index.mjs';
+import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });
@@ -53,7 +54,7 @@ const EDITS = {
   hide: (v, w, r) => { const o = w.objects[pick(r, w.objects.length)]; o.visible = r.next() < 0.5; v.setVisible(o.id, o.visible); return `${o.visible ? 'show' : 'hide'} ${o.id}`; },
   setMesh: (v, w, r) => { const o = w.objects[pick(r, w.objects.length)]; o.mesh = o.mesh.joints ? SKINS[pick(r, 2)] : MESHES[pick(r, MESHES.length)]; v.setMesh(o.id, o.mesh); return `setMesh ${o.id} ${MESHES.indexOf(o.mesh)}`; },
   updateMaterial: (v, w, r) => { const m = w.materials[pick(r, 2)], p = { color: [r.next(), r.next(), r.next()], roughness: r.next() }; Object.assign(m, p); v.updateMaterial(m.id, { ...p }); return `updateMaterial ${m.id}`; },
-  setTexture: (v, w, r) => { const m = w.materials[[0, 1, 5][pick(r, 3)]]; m.baseColorTexture = IMAGES[pick(r, IMAGES.length)]; v.setTexture(m.id, 'baseColor', m.baseColorTexture); return `setTexture ${m.id} ${IMAGES.indexOf(m.baseColorTexture)}`; },
+  setTexture: (v, w, r) => { const m = w.materials[[0, 1, 5][pick(r, 3)]]; m.baseColorTexture = IMAGES[pick(r, IMAGES.length)]; v.setTexture(m.id, 'baseColorTexture', m.baseColorTexture); return `setTexture ${m.id} ${IMAGES.indexOf(m.baseColorTexture)}`; },
   setUniform: (v, w, r) => { const m = w.materials[6], glow = r.next(); m.uniforms = { glow }; v.setUniform(m.id, { glow }); return `setUniform ${glow}`; },
 };
 const pick = (r, n) => Math.floor(r.next() * n);

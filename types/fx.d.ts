@@ -8,38 +8,8 @@ import type { ColorInput, NumericArray, Vec3 } from './core.js';
 import type { WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export declare const PARTICLE_STRIDE_FLOATS: 8;
-export declare const PARTICLE_STRIDE_BYTES: 32;
-export declare const PARTICLE_COMPUTE_WGSL: string;
-export declare const PARTICLE_RENDER_WGSL: string;
-
 export type ParticlePresetName = 'sparks' | 'fireflies' | 'fountain' | 'smoke' | 'aurora';
 export type ParticleBlendMode = 'additive' | 'alpha' | 'premultiplied';
-
-export interface ParticlePresetConfig {
-  readonly mode: number;
-  readonly blend: ParticleBlendMode;
-  readonly origin: Vec3;
-  readonly spread: Vec3;
-  readonly gravity: Vec3;
-  readonly curlStrength: number;
-  readonly speedMin: number;
-  readonly speedMax: number;
-  readonly drag: number;
-  readonly colorStart: Vec3;
-  readonly colorEnd: Vec3;
-  readonly size: number;
-  readonly lifeMin: number;
-  readonly lifeMax: number;
-  readonly hdrGain: number;
-  readonly stretch: number;
-  readonly softness: number;
-  readonly opacity: number;
-  readonly growOverLife: number;
-  readonly twinkle: number;
-}
-
-export declare const PARTICLE_PRESETS: Readonly<Record<ParticlePresetName, ParticlePresetConfig>>;
 
 export interface ParticleSystemOptions {
   id?: string;
@@ -121,7 +91,7 @@ export interface ParticleSystemHandle {
   attach(viewer?: ViewerHandle | WebGpuCinemaRenderer | null): boolean;
   setOrigin(pos: NumericArray | { x?: number; y?: number; z?: number }): Vec3;
   burst(strength?: number): number;
-  updateOptions(patch: Partial<ParticleSystemOptions>): void;
+  updateOptions(patch: Omit<ParticleSystemOptions, 'id' | 'count' | 'seed' | 'autoAttach'>): void;
   pause(): void;
   resume(): void;
   getState(): ParticleSystemState;
@@ -226,10 +196,3 @@ export declare function createParticleSystem(
 
 /** Create a 3D HRTF `PannerNode` spatial audio manager (safe headless no-op outside browser AudioContext). */
 export declare function createSpatialAudio(opts?: SpatialAudioOptions): SpatialAudioHandle;
-
-declare const fxDefault: {
-  readonly createParticleSystem: typeof createParticleSystem;
-  readonly createSpatialAudio: typeof createSpatialAudio;
-  readonly PARTICLE_PRESETS: typeof PARTICLE_PRESETS;
-};
-export default fxDefault;

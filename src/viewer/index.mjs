@@ -1,17 +1,15 @@
 // @gelatin/engine/viewer — `mountViewer`: a scene in a page element, drawn with WebGPU, WebGL 2 or in software, with picking,
 // live edits, a clock that can be stepped, and answers about what is on screen. Also the `<gelatin-viewer>` element.
 import {
-  computeBounds, didYouMean, encodePNG, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, normalizeTransform, REMOVED_ENVIRONMENT_KEYS,
-  REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
+  ANYTHING, computeBounds, didYouMean, encodePNG, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, normalizeTransform, numberFrom,
+  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
 import { renderSoftware, SoftwareRenderer } from './software.mjs';
 
-export { OrbitCameraController, AOV_HOTKEY_MODES, resolveBounds } from './camera.mjs';
-export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
+export { OrbitCameraController } from './camera.mjs';
 export { renderSoftware, analyzeCoverage } from './software.mjs';
-export { WebGl2FallbackRenderer } from './webgl2.mjs';
 
 const PROFILES = {
   mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
@@ -24,20 +22,24 @@ const PROFILES = {
 // Options that go to the renderer as they are, or from the quality profile when they are not given.
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
-  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'softwareMaxDim',
+  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode',
 ];
 const MOUNT_OPTIONS = new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
-  'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug', 'onPick', 'onAovChange', 'onBackendSelected', 'onTick',
+  'softwareMaxDim', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug', 'onPick', 'onAovChange', 'onBackendSelected', 'onTick',
   'onDeviceLost', 'onDeviceRestored',
 ]);
 
-/** Short names that `setTexture` takes as well. */
-const TEXTURE_SHORT = {
-  baseColor: 'baseColorTexture', albedo: 'baseColorTexture', normal: 'normalTexture', mr: 'metallicRoughnessTexture', orm: 'metallicRoughnessTexture',
-  metallicRoughness: 'metallicRoughnessTexture', occ: 'occlusionTexture', occlusion: 'occlusionTexture', emissive: 'emissiveTexture',
-  trans: 'transmissionTexture', transmission: 'transmissionTexture',
-};
+/** The settings of each call of the viewer, see readOptions(). */
+const SETTINGS = /* @__PURE__ */ (() => {
+  const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), view = numberFrom(0);
+  return {
+    setScene: { autoFrame: ANYTHING, padding: numberFrom(0.01) }, pickAt: { space }, project: { space, view }, inspect: { samplePixels: ANYTHING },
+    setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: ANYTHING, size: ANYTHING }, drawLines: { color: ANYTHING, closed: ANYTHING, pairs: ANYTHING },
+    renderToTexture: { width: pixels, height: pixels, texture: ANYTHING }, advance: { maxStep: numberFrom(0), waitGpu: ANYTHING, resumeRealtime: ANYTHING },
+    capturePNG: { width: pixels, height: pixels, aov: ANYTHING, useSoftware: ANYTHING }, setViews: { rect: ANYTHING, camera: ANYTHING },
+  };
+})();
 
 /** A scene from anything `setScene` takes. Every object gets an id and a pick id, which is how everything else refers to it. */
 function readScene(input) {
@@ -102,7 +104,9 @@ const worldMatrix = (o) => o.matrix ?? normalizeTransform(o.transform ?? { pos: 
 export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const host = resolveContainer(container), warnings = [];
   const note = (text) => { warnOnce(text); if (warnings.length < 50 && !warnings.includes(text)) warnings.push(text); };
-  const checkKeys = (obj, keys, where, removed) => { for (const k of warnUnknownKeys(obj, keys, where, removed)) note(`Unknown key "${k}" in ${where}.`); };
+  const checkKeys = (obj, keys, where, removed) => { warnUnknownKeys(obj, keys, (_code, text, key) => note(`${where}: "${key}" ${text}`), removed); };
+  const read = (call, obj) => readOptions(obj, SETTINGS[call], call, null, note);
+  const checkLights = (lights) => { if (Array.isArray(lights)) lights.forEach((light, i) => readLight(light, i, note)); else if (lights != null) note(`Lights must be a list, got ${typeof lights}.`); };
   const oneOf = (value, names, what) => {
     const found = names.find((n) => n.toLowerCase() === String(value).toLowerCase());
     if (found) return found;
@@ -137,7 +141,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const make = {
     async webgpu() {
       if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-      const r = new (await import('../gpu/index.mjs')).WebGpuCinemaRenderer(rendererOptions);
+      const r = new (await import('../gpu/renderer.mjs')).WebGpuCinemaRenderer(rendererOptions);
       await r.init(canvas);
       return r;
     },
@@ -146,7 +150,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       await r.init(canvas);
       return r;
     },
-    async software() { return new SoftwareRenderer(canvas, rendererOptions).init(); },
+    async software() { return new SoftwareRenderer(canvas, { ...rendererOptions, softwareMaxDim: opts.softwareMaxDim ?? profile.softwareMaxDim }).init(); },
   };
   const order = ['webgpu', 'webgl2', 'software'], failed = [];
   let renderer = null, backend = null;
@@ -162,7 +166,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
   renderer.resize(size.backingW, size.backingH, size.dpr);
   renderer.setAOVMode(aov);
-  const camera = new OrbitCameraController({ ...(opts.camera ?? {}), reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH });
+  const camera = new OrbitCameraController({ ...opts.camera, reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH, onWarning: note });
   const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
   const times = new FrameTimes();
   let scene = readScene(null), mounting = true, loads = 0, framed = false;
@@ -221,7 +225,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     dirty = true;
     return result;
   };
-  const read = (name, miss) => () => renderer[name]?.() ?? miss;
+  const ask = (name, miss) => () => renderer[name]?.() ?? miss;
 
   /** Where a world point lands on screen, in view `index` of setViews(). */
   const projector = (space, index = 0) => {
@@ -263,13 +267,15 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     get renderer() { return renderer; },
     capabilities() { return { ...renderer.capabilities(), fallbackHistory: [...failed] }; },
 
-    async setScene(next, { autoFrame, padding = 1.25 } = {}) {
+    async setScene(next, settings) {
       if (disposed) return null;
+      const { autoFrame, padding } = read('setScene', settings);
       const turn = ++loads, first = mounting, given = typeof next === 'function' ? await next(handle) : await next;
       if (disposed || turn !== loads) return null;
       const loaded = readScene(given);
       for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
       checkEnvironment(loaded.environment);
+      checkLights(loaded.lights);
       // Edits made while the shaders compile already belong to the new scene.
       scene = loaded;
       const ready = renderer.setScene(scene);
@@ -298,18 +304,25 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
     setUniform: call('setUniform', false),
     /** `setTexture(ref, source)` sets the colour map; `setTexture(ref, slot, source)` any map. A null source takes it away. */
-    setTexture(ref, slot, source) { return call('setTexture', false)(ref, typeof slot === 'string' && Object.hasOwn(TEXTURE_SHORT, slot) ? TEXTURE_SHORT[slot] : slot, source); },
+    setTexture: call('setTexture', false),
     updateSkinMatrices: call('updateSkinMatrices', false),
     updateMorphWeights: call('updateMorphWeights', false),
-    updateLights: call('updateLights'),
-    setLights: call('setLights'),
+    /** `updateLights(list)` replaces them all; `updateLights(index, changes)` changes one. */
+    updateLights(lights, changes) {
+      if (typeof lights === 'number') readLight(changes, lights, note); else checkLights(lights);
+      return call('updateLights')(lights, changes);
+    },
+    setLights(lights) { checkLights(lights); call('setLights')(lights); },
 
     /** What is drawn at a pixel. `reason` says why a miss means nothing, when no frame could be looked at. */
-    pickAt(x, y, { space } = {}) {
+    pickAt(x, y, settings) {
+      const { space } = read('pickAt', settings);
+      if (!Number.isFinite(x + y)) note(`pickAt needs two numbers, got ${x}, ${y}.`);
       const next = picks.then(async () => {
         const k = space === 'css' ? size.dpr : 1, px = x * k, py = y * k;
         const unknown = () => ({ hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: Math.floor(px), y: Math.floor(py), reason: whyNotDrawn() });
         if (disposed) return unknown();
+        if (!Number.isFinite(px + py)) return { ...unknown(), reason: 'x and y are not numbers' };
         commitResize();
         if (dirty && !draw()) return unknown();
         if (!views.length) return renderer.pickAt(px, py, view());
@@ -330,7 +343,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
     whenTexturesReady: later('whenTexturesReady'),
     whenHdriReady: later('whenHdriReady', null),
-    setHDRI: later('setHDRI', null),
+    setHDRI(source, settings) { return later('setHDRI', null)(source, read('setHDRI', settings)); },
     setTAA: later('setTAA'),
     setSSR: later('setSSR'),
     resetTAA: call('resetTAA'),
@@ -346,8 +359,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
      * Draw lines through `points`, `[[x, y, z], ...]` or a flat array, as an object of the scene. The same id again replaces them,
      * and `remove(id)` takes them away. With `pairs` every two points are a line of their own.
      */
-    drawLines(id, points, { color = '#ffffff', closed = false, pairs = false } = {}) {
+    drawLines(id, points, settings) {
       if (disposed) return false;
+      const { color = '#ffffff', closed = false, pairs = false } = read('drawLines', settings);
       const positions = Float32Array.from(Array.isArray(points) ? points.flat() : points ?? []), n = positions.length / 3;
       if (!Number.isInteger(n) || n < 2 || (pairs && n % 2) || !positions.every(Number.isFinite)) { note(`drawLines("${id}") needs at least two points of three numbers${pairs ? ', two for every line' : ''}.`); return false; }
       const count = pairs ? n : (closed ? n : n - 1) * 2;
@@ -366,7 +380,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (list?.length && backend !== 'webgpu') { note(`setViews() needs WebGPU; this viewer draws with ${backend} and shows the main camera only.`); return false; }
       const bad = (list ?? []).find(({ rect } = {}) => !(rect?.length === 4 && rect.every((v) => v >= 0 && v <= 1) && rect[2] > 0 && rect[3] > 0));
       if (bad !== undefined) { note(`setViews: rect is [x, y, width, height] with numbers from 0 to 1, got ${JSON.stringify(bad?.rect)}.`); return false; }
-      views = (list ?? []).map((v) => ({ rect: [...v.rect], camera: v.camera ? new OrbitCameraController({ ...v.camera }) : camera }));
+      for (const v of list ?? []) read('setViews', v);
+      views = (list ?? []).map((v) => ({ rect: [...v.rect], camera: v.camera ? new OrbitCameraController({ ...v.camera, onWarning: note }) : camera }));
       dirty = true;
       return true;
     },
@@ -375,9 +390,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
      * Draw what `camera` sees into a texture, for a mirror, a screen in the scene or a map. Give the result to setTexture(). To keep
      * it up to date, pass it back as `texture` and set it again. On the fallbacks it is drawn in software, so keep it small there.
      */
-    renderToTexture(pose, { width = 512, height = 512, texture = null } = {}) {
+    renderToTexture(pose, settings) {
       if (disposed) return null;
-      const state = new OrbitCameraController({ ...pose }).getCameraState(width / height);
+      const { width = 512, height = 512, texture = null } = read('renderToTexture', settings);
+      const state = new OrbitCameraController({ ...pose, onWarning: note }).getCameraState(width / height);
       dirty = true;
       if (renderer.renderToTexture) return renderer.renderToTexture(state, elapsed, { width, height, texture });
       const r = renderSoftware(scene, state, { width, height, time: elapsed, environment: renderer.environment });
@@ -395,13 +411,13 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     registerShadowBounds: call('registerShadowBounds'),
     unregisterShadowBounds: call('unregisterShadowBounds'),
     requestDepthResolve: call('requestDepthResolve'),
-    getMainSceneBindGroupLayout: read('getMainSceneBindGroupLayout', null),
-    getMainSceneBindGroup: read('getMainSceneBindGroup', null),
-    getFrameBuffer: read('getFrameBuffer', null),
-    getMsaaCount: read('getMsaaCount', 1),
-    getResolvedDepthView: read('getResolvedDepthView', null),
-    getPrevViewProj: read('getPrevViewProj', null),
-    hasValidPrevDepth: read('hasValidPrevDepth', false),
+    getMainSceneBindGroupLayout: ask('getMainSceneBindGroupLayout', null),
+    getMainSceneBindGroup: ask('getMainSceneBindGroup', null),
+    getFrameBuffer: ask('getFrameBuffer', null),
+    getMsaaCount: ask('getMsaaCount', 1),
+    getResolvedDepthView: ask('getResolvedDepthView', null),
+    getPrevViewProj: ask('getPrevViewProj', null),
+    hasValidPrevDepth: ask('hasValidPrevDepth', false),
 
     async runGpuBenchmark(frameCount = 120) {
       const n = Math.max(1, Number(frameCount) | 0);
@@ -414,10 +430,12 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return { frames: n, totalMs: round(ms, 2), wallMsPerFrame: round(ms / n, 3), uncappedFps: round((1000 * n) / ms, 1) };
     },
 
-    /** Point the camera at the scene, at given bounds, or at the scene with another padding. */
-    frame(what = null, padding = 1.25) {
+    /** Point the camera at the scene, at an object (its id or name), at given bounds, or at the scene with another padding. */
+    frame(what = null, padding = undefined) {
       if (disposed) return null;
-      const number = typeof what === 'number', state = camera.frameBounds(number ? scene : what ?? scene, number ? what : padding, { aspect: aspect() });
+      const number = typeof what === 'number', target = number ? scene : typeof what === 'string' ? findObject(scene, what) : what ?? scene;
+      if (!target) { note(`frame: unknown object "${what}".${didYouMean(what, scene.objects.map((o) => o.id))}`); return null; }
+      const state = camera.frameBounds(target, number ? what : padding, { aspect: aspect() });
       framed = dirty = true;
       return state;
     },
@@ -434,7 +452,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     /** Move the clock by `seconds` and draw. The clock then stands still until the next call, unless `resumeRealtime` is set. */
-    async advance(seconds = 1 / 60, { maxStep = 0, waitGpu = true, resumeRealtime = false } = {}) {
+    async advance(seconds = 1 / 60, settings) {
+      const { maxStep = 0, waitGpu = true, resumeRealtime = false } = read('advance', settings);
+      if (!(seconds >= 0)) note(`advance needs a number of seconds from 0 up, got ${seconds}. The clock stays.`);
       if (disposed) return { time: elapsed, frameIndex: frames, rendered: false };
       commitResize();
       stepped = !resumeRealtime;
@@ -446,7 +466,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     /** Where a world point, or an object given by id, name or pick id, is on screen. */
-    project(what, { space, view: index } = {}) {
+    project(what, settings) {
+      const { space, view: index } = read('project', settings);
       const p = projector(space, index);
       if (Array.isArray(what) || ArrayBuffer.isView(what)) { const at = p.point(what); return { ...at, visible: at.inView, bboxPx: null }; }
       const o = findObject(scene, what);
@@ -454,7 +475,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     /** What is on screen, as data. Whatever could not be found out is null, and `unknown` says why. */
-    inspect({ samplePixels: sample = true } = {}) {
+    inspect(settings) {
+      const { samplePixels: sample = true } = read('inspect', settings);
       commitResize();
       const unknown = {}, drawn = dirty || (sample && backend !== 'software') ? draw() : true, p = projector(), { state } = p, tel = handle.getTelemetry();
       let pixels = { canvasBlack: null, nonBgPixelPct: null, meanLuma: null };
@@ -486,7 +508,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
      * A picture of the current view as PNG bytes. `backend` on the result says what drew it: the software renderer steps in
      * when the canvas cannot be drawn or read, and then `reason` says why. Waits for pictures and shaders that are on their way.
      */
-    async capturePNG(o = {}) {
+    async capturePNG(settings) {
+      const o = read('capturePNG', settings);
       if (!disposed) await renderer.whenTexturesReady();
       if (disposed) throw new Error('[Gelatin4] capturePNG: the viewer is disposed.');
       commitResize();
@@ -524,11 +547,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       scene = readScene(null);
     },
   };
-  // Other names for the same calls.
-  Object.assign(handle, {
-    addObject: handle.add, removeObject: handle.remove, updateMesh: handle.setMesh, updateTexture: handle.setTexture, updateObjectTransform: handle.updateTransform, pick: handle.pickAt,
-  });
-
   if (opts.interactive !== false) {
     camera.attach(canvas, {
       onChange() { dirty = true; },

@@ -6,41 +6,7 @@
 
 export * from './core.js';
 
-export {
-  field,
-  compileField,
-  defineMaterial,
-  compileSdfCpu,
-  float,
-  vec2,
-  vec3 as fvec3,
-  vec4 as fvec4,
-  color,
-  tag,
-  pos,
-  position,
-  normal,
-  uv,
-  time,
-  curvature,
-  cavity,
-  thickness,
-  noise3D,
-  noise,
-  fbm,
-  ridged,
-  voronoi,
-  checker,
-  sdfSphere,
-  sdfBox,
-  sdfCylinder,
-  sdfTorus,
-  sdfCapsule,
-  smoothUnion,
-  smoothSubtract,
-  smoothIntersect,
-  repeat,
-} from './field.js';
+export { compileSdfCpu, defineMaterial } from './field.js';
 export type {
   Expr,
   ExprInput,
@@ -53,7 +19,6 @@ export type {
   MaterialChannelsInput,
   DefineMaterialOptions,
   MaterialDesc,
-  CompiledField,
   CompiledSdf,
 } from './field.js';
 
@@ -93,11 +58,7 @@ export {
   solveConstraints,
   checkReachability,
   computeGearRatioAngle,
-  computeTangentGearPose,
-  getGearMeta,
-  computeNodeOBB,
   testObbOverlap,
-  testObbPinClearance,
 } from './constraints.js';
 export type {
   Constraint,
@@ -113,7 +74,6 @@ export type {
 } from './constraints.js';
 
 export {
-  IR_SCHEMA,
   createIR,
   hashIR,
   evaluateIR,
@@ -122,6 +82,7 @@ export {
   undoPatch,
   saveEntityAnchor,
   restoreEntityAnchor,
+  materializeIRToScene,
 } from './ir.js';
 export type {
   IRDocument,
@@ -144,7 +105,6 @@ export {
   renderSoftware,
   analyzeCoverage,
   OrbitCameraController,
-  WebGl2FallbackRenderer,
 } from './viewer.js';
 export type {
   ViewerBackend,
@@ -172,7 +132,6 @@ export {
   loadSpatialWasm,
   loadAllWasm,
   erodeHeightfieldWasm,
-  buildSdfMeshWasm,
   poissonScatterWasm,
   setWasmBaseUrl,
   isWasmLoaded,
@@ -181,7 +140,6 @@ export {
 export {
   sampleOceanHeight,
   sampleOceanState,
-  AOV_MODES,
 } from './gpu.js';
 export type {
   AOVModeName,

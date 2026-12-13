@@ -9,18 +9,7 @@ import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from '
 import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export declare const MESHLET_DESC_BYTES: 80;
-export declare const MESHLET_INSTANCE_BYTES: 96;
-
-export type MeshletVizMode = 'beauty' | 'clusters' | 'meshlets' | 'nanite' | 'lod' | 'heatmap' | 0 | 1 | 2;
-
-export declare const MESHLET_OBJECT_CULL_WGSL: string;
-export declare const MESHLET_CULL_WGSL: string;
-export declare const MESHLET_SHADOW_WGSL: string;
-export declare const MESHLET_PICK_WGSL: string;
-export declare const MESHLET_RENDER_WGSL: string;
-export declare const HIZ_COPY_WGSL: string;
-export declare const HIZ_DOWN_WGSL: string;
+export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
 
 export interface MeshletBuildOptions {
   /** Maximum triangles per meshlet cluster (`4..128`, default `64`). */
@@ -146,8 +135,6 @@ export interface MeshletStats {
 export interface MeshletAttachOptions {
   /** One or more `MeshletAsset` hierarchies built by `buildMeshletHierarchy()`. */
   assets?: MeshletAsset | readonly MeshletAsset[];
-  /** Convenience alias for attaching a single `MeshletAsset`. */
-  asset?: MeshletAsset;
   /** World-space instances sharing the attached meshlet asset(s). */
   instances?: readonly MeshletInstanceDesc[];
   /** Materials of its own, indexed by `instance.materialIndex`. Left out, instances use `scene.materials`. */
@@ -242,7 +229,7 @@ export declare function attachMeshletRuntime(
 export declare function attachMeshletRuntime(
   renderer: ViewerHandle | WebGpuCinemaRenderer,
   assetOrAssets: MeshletAsset | readonly MeshletAsset[],
-  opts?: Omit<MeshletAttachOptions, 'asset' | 'assets'>,
+  opts?: Omit<MeshletAttachOptions, 'assets'>,
 ): MeshletRuntimeController;
 
 export interface SplitMeshIntoTilesOptions {
@@ -256,9 +243,6 @@ export interface TiledMeshletAssetsResult {
   instances: Array<{ assetIndex: number }>;
   tileCount: number;
 }
-
-/** Split a large mesh (e.g. terrain) into an XZ grid of tile meshes for per-tile Cluster-LOD cuts. */
-export declare function splitMeshIntoTiles(mesh: MeshData, opts?: SplitMeshIntoTilesOptions): MeshData[];
 
 /** Split a large mesh into XZ tiles and build an independent `MeshletAsset` hierarchy per tile. */
 export declare function buildTiledMeshletAssets(

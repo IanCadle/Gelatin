@@ -7,8 +7,6 @@
 import type { MeshData, NumericArray } from './core.js';
 import type { SdfShape } from './geom.js';
 
-export declare const WASM_ABI_VERSION: 5;
-
 export type WasmKernelSource = WebAssembly.Module | Uint8Array | ArrayBuffer | string | URL | undefined;
 export type ComputeBackend = 'wasm' | 'js';
 
@@ -49,15 +47,6 @@ export interface ErodeHeightfieldResult {
   backend: ComputeBackend;
   /** Bilinear height at world (x, z), clamped to the edge. */
   sampleHeight(x: number, z: number): number;
-}
-
-export interface BuildSdfMeshWasmOptions {
-  /** Cells per side, integer 4..96 (default 32). */
-  resolution?: number;
-  /** The shapes are meshed inside the cube -boundsHalf..+boundsHalf and cut flat at its faces (default 1.5). */
-  boundsHalf?: number;
-  /** Use the JavaScript copy even when the kernel is loaded. */
-  forceJs?: boolean;
 }
 
 export interface PoissonScatterWasmOptions {
@@ -103,7 +92,5 @@ export declare function loadAllWasm(sources?: { terrain?: WasmKernelSource; soli
 
 /** Hydraulic + thermal erosion of a side x side heightfield. The input is not changed. */
 export declare function erodeHeightfieldWasm(heightfield: NumericArray, side: number, opts?: ErodeHeightfieldOptions): ErodeHeightfieldResult;
-/** Mesh a list of SDF shapes, the same list `sdfFromOps` takes. Throws when the result is empty. */
-export declare function buildSdfMeshWasm(ops: readonly SdfShape[], opts?: BuildSdfMeshWasmOptions): MeshData & { backend: ComputeBackend };
 /** Scatter points at least `minDist` apart, optionally only where a heightfield allows. */
 export declare function poissonScatterWasm(opts?: PoissonScatterWasmOptions): PoissonScatterResult;

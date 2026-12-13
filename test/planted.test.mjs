@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { drawnObjects, frameOf } from './helpers/drawn.mjs';
-import { mountViewer, geom, packSceneV2, packCompactScatter, parseColorLinear, stablePickId } from '../src/index.mjs';
+import { mountViewer, geom, packCompactScatter, parseColorLinear } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 import { packLights } from '../src/gpu/light-pack.mjs';
 import { compileField, compileSdfCpu } from '../src/field/index.mjs';
 import { createIR, applyPatch } from '../src/ir/index.mjs';
@@ -42,11 +43,6 @@ test('a hue below 0 goes round the wheel', () => {
   for (const [h, same] of [[-120, 240], [-30, 330], [-400, 320]]) assert.deepEqual(parseColorLinear(`hsl(${h} 80% 50%)`), parseColorLinear(`hsl(${same} 80% 50%)`));
 });
 
-test('packSceneV2 keeps cast and receive apart', () => {
-  const flags = (o) => new Uint32Array(packSceneV2([{ id: 'a', mesh: box, ...o }]).instanceBuffer)[14] & 7;
-  assert.deepEqual([flags({}), flags({ castShadow: false }), flags({ receiveShadow: false }), flags({ visible: false })], [7, 5, 3, 6]);
-});
-
 test('see-through things are drawn from far to near, on both graphics backends', async () => {
   const glass = { materials: [{ id: 'm', color: '#888', opacity: 0.5, transparent: true }], objects: [at('near', [0, 0, 9]), at('far', [0, 0, -9]), at('middle', [0, 0, 1])] };
   const order = [stablePickId('far'), stablePickId('middle'), stablePickId('near')];
@@ -80,7 +76,7 @@ test('memory comes back after adding and removing morphing objects, and after re
     const round = async (i) => {
       for (let k = 0; k < 8; k++) v.add(at(`f${i}_${k}`, [k, 0, 0], { mesh: face, material: { id: `t${i}_${k}`, color: '#fff', baseColorTexture: picture(20 + i * 8 + k) } }));
       for (let k = 0; k < 40; k++) v.setMesh('a', geom.sphere(0.5 + k / 50 + i, 24, 16));
-      v.setTexture('photo', 'baseColor', picture(100 + i));
+      v.setTexture('photo', 'baseColorTexture', picture(100 + i));
       await settle();
       for (let k = 0; k < 8; k++) v.remove(`f${i}_${k}`);
       await settle();
@@ -255,4 +251,10 @@ test('holding the jump key jumps once', () => {
   player.move([0, 0, 0], 1 / 60, { jump: true });
   let speed = player.velocity[1];
   for (let i = 0; i < 12; i++) { player.move([0, 0, 0], 1 / 60, { jump: true }); assert.ok(player.velocity[1] < speed, 'it only slows down on the way up'); speed = player.velocity[1]; }
+});
+
+test('a WebGL 2 viewer on a canvas of the page gives everything back, joints of skins included', async () => {
+  const n = box.positions.length / 3, skinned = { ...box, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => Number(i % 4 === 0)) };
+  const left = await mounted({ objects: [at('a', [0, 0, 0], { mesh: skinned, skinIndex: 0 })], skins: [{ id: 's', jointMatrices: Float32Array.from({ length: 16 }, (_, i) => Number(i % 5 === 0)) }] }, (v, c) => c.gl.live, { backend: 'webgl2' });
+  assert.deepEqual([...left].map((r) => r.kind), []);
 });

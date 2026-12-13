@@ -23,14 +23,14 @@ import {
   undoPatch,
   loadAllWasm,
   erodeHeightfieldWasm,
-  packSceneV2,
   packCompactScatter,
   packCompactScatterFlat,
   createPRNG,
   eulerToQuat,
   isWasmLoaded,
 } from '../src/index.mjs';
-import { packMaterialGpu, MATERIAL_GPU_BYTES } from '../src/gpu/index.mjs';
+import { packMaterialGpu } from '../src/gpu/material-pack.mjs';
+import { MATERIAL_GPU_BYTES } from '../src/gpu/shaders.mjs';
 
 const ROOT = resolve(process.cwd());
 
@@ -226,7 +226,7 @@ async function benchSceneConstruction() {
     ]);
     const tGears = performance.now();
 
-    // C. 25,000 grass instances packed to 32 B CompactScatterRecord + packSceneV2 mega-buffer
+    // C. 25,000 grass instances packed to 32 B CompactScatterRecord
     const grassGeo = (() => {
       const rng = createPRNG(7), P = [], N = [], UV = [], A = [], I = [];
       for (let b = 0; b < 5; b++) {
@@ -251,7 +251,6 @@ async function benchSceneConstruction() {
       const rn = solved.resolvedNodes[g.id];
       scene.add(g.id, g.mesh, { id: 'brass', texture: 'brass', metallic: 0.96 }, { pos: rn.pos, rot: rn.rot });
     }
-    const packed = packSceneV2(scene.objects);
     const tEnd = performance.now();
 
     return {
@@ -260,10 +259,9 @@ async function benchSceneConstruction() {
       gearsMs: tGears - tTerrain,
       scatterAndPackMs: tEnd - tGears,
       erosionBackend: eroded.backend,
-      sceneV2Bytes: packed.binary.byteLength,
       scatterBytes: compactBuf.byteLength,
       bytesPerInstance: compactBuf.byteLength / GRASS_COUNT,
-      totalTriangles: packed.stats.totalTriangles + (grassGeo.indexCount / 3) * GRASS_COUNT,
+      totalTriangles: scene.objects.reduce((n, o) => n + o.mesh.indexCount / 3, 0) + (grassGeo.indexCount / 3) * GRASS_COUNT,
       gearConflicts: solved.conflicts.length,
     };
   }
@@ -356,7 +354,6 @@ async function benchSceneConstruction() {
     scatterBytes: gRuns[0].scatterBytes,
     scatterKB: kb(gRuns[0].scatterBytes),
     bytesPerInstance: gRuns[0].bytesPerInstance,
-    sceneV2KB: kb(gRuns[0].sceneV2Bytes),
     gearConflicts: gRuns[0].gearConflicts,
   };
   const tMed = {
@@ -649,7 +646,7 @@ console.log(line);
   console.log(`   ${'Total build + pack (median ms)'.padEnd(42)} ${(sceneBuild.gelatin4.totalMs + ' ms').padStart(18)} ${(sceneBuild.threejs.totalMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTotal).padStart(20)}`);
   console.log(`   ${'  Terrain erosion + mesh (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.terrainMs + ' ms [' + sceneBuild.gelatin4.erosionBackend + ']').padStart(18)} ${(sceneBuild.threejs.terrainMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTerrain).padStart(20)}`);
   console.log(`   ${'  5 involute gears + solve (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.gearsMs + ' ms').padStart(18)} ${(sceneBuild.threejs.gearsMs + ' ms').padStart(14)} ${fmtSpeed(Number((sceneBuild.threejs.gearsMs / Math.max(0.01, sceneBuild.gelatin4.gearsMs)).toFixed(2))).padStart(20)}`);
-  console.log(`   ${'  25,000 grass pack + SceneV2 (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterAndPackMs + ' ms').padStart(18)} ${(sceneBuild.threejs.scatterAndPackMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupScatter).padStart(20)}`);
+  console.log(`   ${'  25,000 grass pack (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterAndPackMs + ' ms').padStart(18)} ${(sceneBuild.threejs.scatterAndPackMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupScatter).padStart(20)}`);
   console.log(`   ${'25,000-instance GPU buffer (KB)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterKB + ' KB (32B)').padStart(18)} ${(sceneBuild.threejs.scatterKB + ' KB (64B)').padStart(14)} ${(sceneBuild.instanceMemorySavings + 'x less VRAM').padStart(20)}`);
 
 console.log('\n2. MATERIAL HOT-UPDATE & CREATION (1,000 iterations)');

@@ -4,7 +4,7 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, didYouMean, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  computeBounds, didYouMean, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
@@ -541,9 +541,9 @@ function checkEnvironment({ scene }, lint) {
 // Lights
 // ---------------------------------------------------------------------------
 const LIGHT_TYPES = ['point', 'spot', 'directional'];
-const LIGHT_VECTORS = ['pos', 'position', 'dir', 'direction'];
-const LIGHT_NUMBERS = ['intensity', 'power', 'range', 'radius', 'innerCone', 'outerCone', 'innerAngle', 'outerAngle', 'angle'];
-const LIGHT_KEYS = ['id', 'name', 'type', 'color', 'spot', 'enabled', ...LIGHT_VECTORS, ...LIGHT_NUMBERS];
+const LIGHT_VECTORS = ['pos', 'dir'];
+const LIGHT_NUMBERS = ['intensity', 'range', 'radius', 'innerCone', 'outerCone'];
+const LIGHT_KEYS = /* @__PURE__ */ (() => Object.keys(LIGHT_SETTINGS))();
 
 function checkLights({ scene, objects }, lint) {
   const lights = Array.isArray(scene.lights) ? scene.lights : [];
@@ -578,7 +578,7 @@ function checkLights({ scene, objects }, lint) {
   const env = normalizeEnvironment(scene.environment, null, QUIET);
   if (env.sunIntensity > 0 || env.ambientIntensity > 0) return;
   const lit = env.hdri || env.softboxes.some((s) => s.intensity > 0) ||
-    lights.some((l) => l?.enabled !== false && (l?.intensity ?? l?.power ?? 1) > 0) ||
+    lights.some((l) => l?.enabled !== false && (l?.intensity ?? 1) > 0) ||
     objects.some((o) => emittedLight(o.material) > 0.05);
   if (!lit) {
     lint.add('warn', 'LIGHT', null, 'Nothing lights the scene (sunIntensity and ambientIntensity are 0 and there are no lights)', 'Raise sunIntensity or ambientIntensity, or add a light with scene.addLight()', ENVIRONMENT_TAG);

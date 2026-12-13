@@ -1,5 +1,7 @@
 // @gelatin/engine/gpu/hdri — Radiance HDR (.hdr) RGBE Codec & Baseline WebGPU 1.0 PMREM/Irradiance Baker
 
+import { ANYTHING, numberFrom, readOptions } from '../core/names.mjs';
+
 const TWO_PI = Math.PI * 2;
 const MAX_HDR = 65000;
 const EXP_LUT = new Float64Array(256);
@@ -171,7 +173,11 @@ export function encodeHDR(width, height, rgbaFloat32) {
 const norm3 = (x, y, z) => { const l = Math.hypot(x, y, z) || 1; return [x / l, y / l, z / l]; };
 const sstep = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
-export function createProceduralStudioHDRI(width = 256, height = 128, opts = {}) {
+const STUDIO = /* @__PURE__ */ (() => Object.fromEntries(['exposure', 'keyIntensity', 'fillIntensity', 'rimIntensity', 'sunIntensity'].map((k) => [k, numberFrom(0)])))();
+
+export function createProceduralStudioHDRI(width = 256, height = 128, settings = {}) {
+  readOptions({ width, height }, { width: numberFrom(8), height: numberFrom(4) }, 'createProceduralStudioHDRI(width, height, settings)');
+  const opts = readOptions(settings, STUDIO, 'createProceduralStudioHDRI settings');
   const w = Math.max(8, width | 0), h = Math.max(4, height | 0), exp = opts.exposure ?? 1;
   const panels = [
     [[0.68, 0.52, 0.52], [1, 0.84, 0.62], (opts.keyIntensity ?? 15) * exp, 0.36, 0.24],
@@ -243,7 +249,7 @@ export function float32ToFloat16Array(f32) {
 const v2d = (t, b = 0, c = 1) => t.createView({ dimension: '2d', baseMipLevel: b, mipLevelCount: c });
 const mkTex = (d, w, h, m, usage) => d.createTexture({ size: [w, h, 1], mipLevelCount: m, format: 'rgba16float', usage });
 const eqSamp = (d) => d.createSampler({ addressModeU: 'repeat', addressModeV: 'clamp-to-edge', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
-const kill = (...xs) => { for (const x of xs) try { x?.destroy(); } catch {} };
+const kill = (...xs) => { for (const x of xs) try { x?.destroy(); } catch { /* already gone with its device */ } };
 
 export function createDefaultHdriFallback(device) {
   const blk = new Uint16Array([0, 0, 0, 0x3c00]);
@@ -280,7 +286,10 @@ function getHdriPipelines(device) {
   return cached;
 }
 
-export async function createHdriEnvironment(device, source, opts = {}) {
+const BAKE = /* @__PURE__ */ (() => ({ size: ANYTHING, mipCount: numberFrom(1), samples: numberFrom(8), irradianceSamples: numberFrom(16), keepBg: ANYTHING }))();
+
+export async function createHdriEnvironment(device, source, settings = {}) {
+  const opts = readOptions(settings, BAKE, 'setHDRI');
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()), t0 = now();
   let parsed;
   if (typeof source === 'string') {

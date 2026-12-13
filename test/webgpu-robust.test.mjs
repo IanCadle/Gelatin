@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canvas, devices, install, log, makeDevice, memory } from './helpers/fake-gpu.mjs';
 import { drawnObjects } from './helpers/drawn.mjs';
-import { createScene, defineMaterial, geom, mountViewer, packCompactScatter, stablePickId } from '../src/index.mjs';
+import { createScene, defineMaterial, geom, mountViewer, packCompactScatter } from '../src/index.mjs';
+import { stablePickId } from '../src/core/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
 

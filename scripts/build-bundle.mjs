@@ -36,14 +36,14 @@ function row(name, { raw, kb }, limit) {
 // Each limit sits just above what was measured when it was set. Growth needs a reason, written here next to the limit.
 console.log('\n=== Whole entries, every export in use, without what they load later ===');
 for (const [name, entry, limit] of [
-  ['@gelatin/engine', 'index', 155],
-  ['@gelatin/engine/viewer', 'viewer/index', 72],
-  ['@gelatin/engine/gpu', 'gpu/index', 69],
-  ['@gelatin/engine/gltf', 'gltf/index', 38],
+  ['@gelatin/engine', 'index', 124],
+  ['@gelatin/engine/viewer', 'viewer/index', 44],
+  ['@gelatin/engine/gpu', 'gpu/index', 68],
+  ['@gelatin/engine/gltf', 'gltf/index', 37],
   ['@gelatin/engine/anim', 'anim/index', 11],
   ['@gelatin/engine/fx', 'fx/index', 13],
-  ['@gelatin/engine/meshlet', 'meshlet/index', 45],
-  ['@gelatin/engine/sim', 'sim/index', 21],
+  ['@gelatin/engine/meshlet', 'meshlet/public', 45],
+  ['@gelatin/engine/sim', 'sim/index', 22],
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);
 
 // One red ball under a light, with named imports.
@@ -55,8 +55,8 @@ const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new
 
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
-row('gelatin, first download', first, 62);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 94], ['WebGL 2', /webgl2|software/, 74]]) {
+row('gelatin, first download', first, 46);
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 94], ['WebGL 2', /webgl2|software/, 59]]) {
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);

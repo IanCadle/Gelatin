@@ -8,28 +8,11 @@
 
 import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
-export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
 export type BodyTypeName = 'static' | 'dynamic' | 'kinematic';
 export type SpatialBodyTypeName = 'static' | 'kinematic';
 export type ShapeTypeName = 'sphere' | 'box' | 'capsule' | 'heightfield' | 'trimesh' | 'cylinder';
 
-export declare const BODY_TYPES: Readonly<{
-  static: 0;
-  dynamic: 1;
-  kinematic: 2;
-}>;
-
-export declare const SHAPE_TYPES: Readonly<{
-  sphere: 0;
-  box: 1;
-  capsule: 2;
-  heightfield: 3;
-  trimesh: 4;
-  cylinder: 5;
-}>;
-
-/** A body or trigger id. Ids are strings; a number or an object with an `id` names the same thing as its text. */
 export type BodyRef = string | number | { readonly id: string | number };
 
 export interface TrimeshBVH {
@@ -488,10 +471,9 @@ export interface FixedLoopSnapshot {
   alpha: number;
 }
 
-export declare class FixedTimestepLoop {
+export interface FixedTimestepLoop {
   readonly fixedDt: number;
   readonly maxSubSteps: number;
-  constructor(opts?: FixedLoopOptions | number);
   readonly tick: number;
   readonly accumulator: number;
   readonly alpha: number;

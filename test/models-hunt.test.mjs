@@ -5,7 +5,7 @@ import { applyTwoBoneIK, createAnimationClip, createAnimationMixer, createSkelet
 import { createScene, mat4, packCompactScatter, transformBounds } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
 import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
-import { resolveExternalTexSource } from '../src/gpu/pbr-baker.mjs';
+import { resolveExternalTexSource } from '../src/gpu/texture-source.mjs';
 import { TRIANGLE, UP, channel, glbBuilder, near, warningsOf } from './helpers/glb.mjs';
 
 const box = geom.bevelBox(1, 1, 1, 0);
@@ -76,14 +76,14 @@ test('hidden scatter layers are left out of an export like hidden objects', () =
 test('lights are exported as they are drawn', () => {
   const scene = createScene();
   scene.addLight({ id: 'lamp' });
-  scene.addLight({ id: 'beam', dir: new Float32Array([0, 0, 2]), power: 4, outerAngle: 0.5 });
+  scene.addLight({ id: 'beam', dir: new Float32Array([0, 0, 2]), intensity: 4, outerCone: 0.5 });
   scene.addLight({ id: 'off', enabled: false });
   const asset = reload(scene);
   const [lamp, beam] = asset.lights;
   assert.equal(asset.lights.length, 2);
   assert.deepEqual([lamp.type, lamp.intensity, lamp.color, lamp.pos], ['point', 10, [1, 0.85, 0.55], [0, 5, 0]]);
-  assert.deepEqual([beam.type, beam.intensity, beam.spot], ['spot', 4, { innerConeAngle: 0.325, outerConeAngle: 0.5 }]);
-  near(beam.direction, [0, 0, 1]);
+  assert.deepEqual([beam.type, beam.intensity, beam.innerCone, beam.outerCone], ['spot', 4, 0.325, 0.5]);
+  near(beam.dir, [0, 0, 1]);
   lamp.pos = [7, 8, 9];
   near(reload(asset).lights.find((l) => l.id === 'lamp').pos, [7, 8, 9]);
 });
@@ -92,7 +92,7 @@ test('a glTF spot light without cone angles gets those of the format', () => {
   const asset = parseGLTF({
     asset: { version: '2.0' }, nodes: [{ extensions: { KHR_lights_punctual: { light: 0 } } }], extensions: { KHR_lights_punctual: { lights: [{ type: 'spot' }] } },
   });
-  assert.deepEqual(asset.lights[0].spot, { innerConeAngle: 0, outerConeAngle: Math.PI / 4 });
+  assert.deepEqual([asset.lights[0].innerCone, asset.lights[0].outerCone], [0, Math.PI / 4]);
 });
 
 test('an export refuses what would make a broken file, by name', () => {
