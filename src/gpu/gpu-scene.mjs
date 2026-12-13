@@ -605,11 +605,11 @@ export class GpuScene {
     const { STORAGE, INDIRECT, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
     const group = (layout, ...buffers) => this.device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
     for (const s of made) {
-      const f = new Float32Array(s.words.buffer), reach = s.mesh.bounds.radius || 1;
-      s.low = [Infinity, Infinity, Infinity]; s.high = [-Infinity, -Infinity, -Infinity];
-      for (let k = 0; k < s.count; k++) for (let c = 0; c < 3; c++) {
-        const p = f[k * 8 + c], r = reach * Math.abs(f[k * 8 + 3]);
-        if (p - r < s.low[c]) s.low[c] = p - r; if (p + r > s.high[c]) s.high[c] = p + r;
+      const f = new Float32Array(s.words.buffer);
+      s.low = [Infinity, Infinity, Infinity]; s.high = [-Infinity, -Infinity, -Infinity]; s.size = 0; // where copies stand, and the largest scale
+      for (let k = 0; k < s.count; k++) {
+        for (let c = 0; c < 3; c++) { const p = f[k * 8 + c]; if (p < s.low[c]) s.low[c] = p; if (p > s.high[c]) s.high[c] = p; }
+        s.size = Math.max(s.size, Math.abs(f[k * 8 + 3]));
       }
       s.records = this.makeBuffer(s.words.byteLength, STORAGE | COPY_DST, s.words); s.visibleIndices = this.makeBuffer(s.count * 4, STORAGE);
       s.drawReset = this.makeBuffer(20, COPY_SRC | COPY_DST); s.draw = this.makeBuffer(20, INDIRECT | STORAGE | COPY_DST | COPY_SRC);
@@ -772,7 +772,11 @@ export class GpuScene {
         const { center: c, radius: q } = r;
         for (let k = 0; k < 3; k++) { if (c[k] - q < lo[k]) lo[k] = c[k] - q; if (c[k] + q > hi[k]) hi[k] = c[k] + q; }
       }
-      for (const s of this.scatter) if (s.castShadow) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], s.low[k]); hi[k] = Math.max(hi[k], s.high[k]); }
+      for (const s of this.scatter) if (s.castShadow) {
+        // Copies turn around their own origin, which can be far from the middle of the mesh.
+        const { center, radius } = s.mesh.bounds, reach = (Math.hypot(...center) + radius) * s.size;
+        for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], s.low[k] - reach); hi[k] = Math.max(hi[k], s.high[k] + reach); }
+      }
       this.box = { lo, hi };
     }
     return this.box;

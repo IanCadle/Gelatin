@@ -155,6 +155,16 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   r.dispose();
 });
 
+test('sun shadows reach the top of scattered plants that stand on their origin, also after their mesh grew', async () => {
+  const at = (h) => { const m = geom.bevelBox(0.1, h, 0.1, 0.01, 1); return m.positions.map((v, i) => (i % 3 === 1 ? v + h / 2 : v)); };
+  const mesh = { ...geom.bevelBox(0.1, 4, 0.1, 0.01, 1), positions: at(4) };
+  const r = await open({ objects: [{ id: 'a', mesh, material: {}, visible: false }], scatterLayers: [{ id: 'reed', mesh, count: 1, records: packCompactScatter([{ pos: [0, 0, 0], scale: 2 }]) }] });
+  assert.ok(r._world.shadowBox().hi[1] >= 8);
+  mesh.positions = at(20); r.setMesh('a', mesh);
+  assert.ok(r._world.shadowBox().hi[1] >= 40);
+  r.dispose();
+});
+
 test('updateMorphWeights() refuses what is not a list of finite numbers', async () => {
   const mesh = { ...BALL, morphTargets: [{ positions: BALL.positions.map((v) => v * 0.5) }] };
   const r = await open(one({}, { mesh, morphWeights: [0.25] }));
