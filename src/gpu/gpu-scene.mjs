@@ -556,6 +556,7 @@ export class GpuScene {
 
   setMorph(r, weights) {
     if (!r.mesh.targets.length) return warn(`Object "${r.id}" has no morph targets.`);
+    if (!(weights?.length >= 0) || !Array.prototype.every.call(weights, Number.isFinite)) return warn(`updateMorphWeights("${r.id}") needs a list of finite numbers, one for each morph target.`);
     r.obj.morphWeights = Array.from(weights);
     this.writeMorph(r);
     return true;

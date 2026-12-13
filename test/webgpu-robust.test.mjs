@@ -155,6 +155,15 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   r.dispose();
 });
 
+test('updateMorphWeights() refuses what is not a list of finite numbers', async () => {
+  const mesh = { ...BALL, morphTargets: [{ positions: BALL.positions.map((v) => v * 0.5) }] };
+  const r = await open(one({}, { mesh, morphWeights: [0.25] }));
+  for (const bad of [[NaN], null, 1, ['x']]) assert.equal(r.updateMorphWeights('a', bad), false);
+  warned(/finite numbers/);
+  assert.equal(r.updateMorphWeights('a', [1]), true);
+  r.dispose();
+});
+
 test('a picture larger than the card can draw is made as large as it can', async () => {
   const r = await open(one());
   r.resize(9000, 20); assert.deepEqual([r.width, r.height], [8192, 20]); warned(/9000 x 20/);
