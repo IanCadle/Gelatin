@@ -1,13 +1,13 @@
 // The one pipeline behind planning, checking, stills and scene building:
 // canonical document -> real meshes -> constraint solver -> problems and, when wanted, a drawable scene.
 
-import { createScene, sourceTag } from '../core/index.mjs';
+import { createScene, didYouMean, sourceTag } from '../core/index.mjs';
 import { solveConstraints } from '../constraints/index.mjs';
 import { parseIR } from './document.mjs';
 import { buildEntryMesh, estimateEntryWork, geometryKey, resolveGeneratorName, spanParams } from './generators.mjs';
 import { materialProblems } from './material.mjs';
 import { createOverlapTest, isDrawable } from './mesh-check.mjs';
-import { didYouMean, isObject, problem } from './util.mjs';
+import { isObject, problem } from './util.mjs';
 
 const isGround = (entry) => entry.isGround ?? (resolveGeneratorName(entry.generator) === 'terrainMesh' || entry.layer === 'water');
 
@@ -145,7 +145,7 @@ export const asConflicts = (problems) => problems
 const CONTEXT_KEYS = ['env', 'saves', 'maxWork'];
 export function checkContext(buildContext) {
   for (const k of Object.keys(buildContext ?? {})) {
-    if (!CONTEXT_KEYS.includes(k)) throw new TypeError(`Unknown build context key "${k}"${didYouMean(k, CONTEXT_KEYS)}. Allowed keys: ${CONTEXT_KEYS.join(', ')}`);
+    if (!CONTEXT_KEYS.includes(k)) throw new TypeError(`Unknown build context key "${k}".${didYouMean(k, CONTEXT_KEYS)} Allowed keys: ${CONTEXT_KEYS.join(', ')}`);
   }
   return buildContext ?? {};
 }

@@ -7,9 +7,9 @@
 //   - the width, deckThickness and lateralShift of a span are parameters of the spanning object
 // The rest of src/ir relies on that shape and does not check it again.
 
-import { normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
+import { didYouMean, normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
 import { paramTargets, resolveGeneratorName, takesSize } from './generators.mjs';
-import { clone, didYouMean, isObject, nonFinitePath, problem } from './util.mjs';
+import { clone, isObject, nonFinitePath, problem } from './util.mjs';
 
 export const IR_SCHEMA = 'gelatin.ir.v1';
 
@@ -67,7 +67,7 @@ export function readIR(raw) {
   const checkKeys = (obj, allowed, id, where) => {
     for (const k of Object.keys(obj)) {
       if (!allowed.includes(k)) {
-        bad('IR_UNKNOWN_KEY', id, `Unknown key "${k}" on ${where}${didYouMean(k, allowed)}`, `Allowed keys: ${allowed.join(', ')}`);
+        bad('IR_UNKNOWN_KEY', id, `Unknown key "${k}" on ${where}.${didYouMean(k, allowed)}`, `Allowed keys: ${allowed.join(', ')}`);
       }
     }
   };
@@ -165,7 +165,7 @@ export function readIR(raw) {
       if (e[k] !== undefined && typeof e[k] !== 'boolean') bad('IR_INVALID_FLAG', id, `"${k}" of ${where} must be true or false, got ${show(e[k])}`, `Set ${k} to true or false`);
     }
     if (e.layer !== undefined && !RENDER_LAYERS.includes(e.layer)) {
-      bad('INVALID_LAYER', id, `layer ${show(e.layer)} of ${where} does not exist${didYouMean(e.layer, RENDER_LAYERS)}`, `Use one of: ${RENDER_LAYERS.join(', ')}`);
+      bad('INVALID_LAYER', id, `layer ${show(e.layer)} of ${where} does not exist.${didYouMean(e.layer, RENDER_LAYERS)}`, `Use one of: ${RENDER_LAYERS.join(', ')}`);
     }
     if (e.material !== undefined && !isObject(e.material)) {
       bad('IR_INVALID_MATERIAL', id, `material of ${where} must be an object, got ${show(e.material)}`, 'Use material: { color: "#rrggbb", roughness: 0.5 }');

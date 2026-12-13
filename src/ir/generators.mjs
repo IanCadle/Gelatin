@@ -14,8 +14,7 @@ import { SDF_MESH_OPTS } from '../geom/sdf-mesh.mjs';
 import { sdfFromOps } from '../geom/sdf-ops.mjs';
 import { TERRAIN_OPTS } from '../geom/terrain.mjs';
 import { TEXT3D_OPTS } from '../geom/text3d.mjs';
-import { stableStringify } from '../core/index.mjs';
-import { didYouMean } from './util.mjs';
+import { didYouMean, stableStringify } from '../core/index.mjs';
 import { meshProblems } from './mesh-check.mjs';
 
 /** Largest values one entry may ask for. They keep a single object from stalling or exhausting the process. */
@@ -287,7 +286,7 @@ export function geometryKey(entry) {
 export function buildEntryMesh(entry) {
   const { name, spec, params } = recipe(entry);
   if (!spec) {
-    throw Object.assign(new Error(`unknown generator "${entry.generator}"${didYouMean(entry.generator, CANONICAL_GENERATORS)}`), {
+    throw Object.assign(new Error(`unknown generator "${entry.generator}".${didYouMean(entry.generator, CANONICAL_GENERATORS)}`), {
       code: 'IR_UNKNOWN_GENERATOR',
       fixHint: `Use one of: ${CANONICAL_GENERATORS.join(', ')}`,
     });
@@ -305,7 +304,7 @@ export function buildEntryMesh(entry) {
     checkLimits(spec, params);
     for (const k of Object.keys(params)) {
       if (!spec.keys.includes(k)) {
-        throw Object.assign(new TypeError(`unknown parameter "${k}"${didYouMean(k, spec.keys)}`), { code: 'IR_UNKNOWN_PARAM' });
+        throw Object.assign(new TypeError(`unknown parameter "${k}".${didYouMean(k, spec.keys)}`), { code: 'IR_UNKNOWN_PARAM' });
       }
     }
     mesh = spec.build(params);

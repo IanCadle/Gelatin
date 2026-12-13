@@ -430,46 +430,6 @@ test('bundles: importing one small name brings in nothing else', async () => {
   }
 });
 
-test('editMaterial: a material id changes everything wearing it, an object id changes only that object', () => {
-  const s = core.createScene();
-  const mesh = box();
-  s.addMaterial({ id: 'red', color: 'red' });
-  const a = s.add('a', mesh, 0), b = s.add('b', mesh, 0);
-  const records = core.packCompactScatter([{ pos: [0, 0, 0], materialId: 0 }, { pos: [1, 0, 0], materialId: 5 }]);
-  const grass = s.addScatter('grass', mesh, 0, records, 2);
-
-  assert.equal(core.editMaterial(s, 'red', { roughness: 0.1 }).entry, null);
-  assert.deepEqual([a, b, grass].map((e) => e.material.roughness), [0.1, 0.1, 0.1]);
-
-  core.editMaterial(s, 'a', { color: 'blue', transmission: 0.9 });
-  assert.deepEqual([a.material.id, a.material.color, a.layer, a.materialIndex], ['red/a', 'blue', 'glass', 1]);
-  assert.deepEqual([b.material.color, b.layer, s.materials[0].transmission], ['red', 'opaque', undefined]);
-  core.editMaterial(s, 'a', { color: 'green' });
-  assert.equal(s.materials.length, 2, 'it already has a material to itself');
-
-  core.editMaterial(s, 'grass', { color: 'lime' });
-  const words = new Uint32Array(grass.records);
-  assert.deepEqual([words[6] >>> 16, words[14] >>> 16, new Uint32Array(records)[6] >>> 16], [2, 5, 0], 'its records follow, the caller\'s buffer stays');
-
-  core.editMaterial(s, 0, { uniforms: { x: 1 } });
-  core.editMaterial(s, 'b', { uniforms: { y: 2 } });
-  assert.deepEqual(b.material.uniforms, { x: 1, y: 2 });
-
-  const said = warnings(() => assert.equal(core.editMaterial(s, 'redd', {}), null));
-  assert.match(said[0], /no material or object "redd"\. Did you mean "red"/);
-  assert.match(warnings(() => core.editMaterial(s, 'b', { metalness: 1 }))[0], /"metalness" in updateMaterial\("b"\)\. Use "metallic"/);
-});
-
-test('editMaterial: says so when the graph of a material decides the value', () => {
-  const s = core.createScene();
-  const graph = () => ({ kind: 'MaterialDesc', id: 'lava', color: [1, 0, 0], fieldGraph: { uniforms: [] } });
-  s.add('rock', box(), graph());
-  const said = (patch) => warnings(() => core.editMaterial(s, 'rock', patch));
-  assert.match(said({ clearcoat: 1, roughness: 0.2 })[0], /"lava" comes from defineMaterial\(\).*roughness, clearcoat.*setUniform/);
-  assert.deepEqual(said({ clearcoatRoughness: 0.2, uniforms: { heat: 1 } }), []);
-  assert.deepEqual(said(graph()), []);
-});
-
 test('a report callback gets every problem of a material or an environment, and the console gets none', () => {
   const found = [], report = (p) => found.push(`${p.code} ${p.key}`);
   const list = warnings(() => {

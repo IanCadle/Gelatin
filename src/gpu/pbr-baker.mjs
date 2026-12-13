@@ -56,7 +56,7 @@ if(u.isN!=0u){let n=(a.xyz+c.xyz+d.xyz+e.xyz)*0.5-vec3f(1.0);o=vec4f(select(vec3
 export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(5)var cT:texture_2d<f32>;
 @compute @workgroup_size(8,8,1)fn cs_ext_pack(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(u.sz);let a=textureSampleLevel(aT,sp,uv,0.0);var o=a;
 if((u.fl&1u)!=0u){o=vec4f(select(pow((a.rgb+0.055)/1.055,vec3f(2.4)),a.rgb/12.92,a.rgb<=vec3f(0.04045)),a.a);}
-if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(select(1.0,a.r,(u.fl&8u)!=0u),b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}textureStore(dT,vec2i(g.xy),o);}`;
+if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(1.0,b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}textureStore(dT,vec2i(g.xy),o);}`;
 
 const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
 const isGpuTex = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
@@ -120,24 +120,24 @@ export function resolveExternalTexSource(ref, scene) {
   if (typeof ref === 'number') { const s = scene?.textures?.[ref] ?? scene?.images?.[ref]; return s ? resolveExternalTexSource(s, scene) : null; }
   if (typeof ref === 'string') {
     const url = ref.trim();
-    return url ? { url, bitmap: null, rgba: null, bytes: null, gpuTexture: null, width: 0, height: 0, _key: `url:${url}` } : null;
+    return url ? { url, bitmap: null, rgba: null, bytes: null, gpuTexture: null, width: 0, height: 0, key: `url:${url}` } : null;
   }
   if (typeof ref !== 'object') return null;
   if (isDrawable(ref)) {
     const w = (ref.width || ref.naturalWidth || 0) | 0, h = (ref.height || ref.naturalHeight || 0) | 0;
-    return { bitmap: ref, rgba: null, bytes: null, gpuTexture: null, url: null, width: w, height: h, _key: ref };
+    return { bitmap: ref, rgba: null, bytes: null, gpuTexture: null, url: null, width: w, height: h, key: ref };
   }
   if (isGpuTex(ref)) {
-    return { gpuTexture: ref, bitmap: null, rgba: null, bytes: null, url: null, width: ref.width | 0, height: ref.height | 0, _key: ref };
+    return { gpuTexture: ref, bitmap: null, rgba: null, bytes: null, url: null, width: ref.width | 0, height: ref.height | 0, key: ref };
   }
   if (ref instanceof ArrayBuffer || ArrayBuffer.isView(ref)) {
     const bytes = toU8(ref);
     const sn = sniffImageDimensions(bytes);
-    return { bytes, bitmap: null, rgba: null, gpuTexture: null, url: null, mimeType: 'image/png', width: sn.width, height: sn.height, isKtx2: sn.isKtx2, _key: ref };
+    return { bytes, bitmap: null, rgba: null, gpuTexture: null, url: null, mimeType: 'image/png', width: sn.width, height: sn.height, isKtx2: sn.isKtx2, key: ref };
   }
 
   if (ref.texture && isGpuTex(ref.texture)) {
-    return mergeTexMeta({ gpuTexture: ref.texture, bitmap: null, rgba: null, bytes: null, url: null, width: ref.texture.width | 0, height: ref.texture.height | 0, _key: ref.texture }, ref);
+    return mergeTexMeta({ gpuTexture: ref.texture, bitmap: null, rgba: null, bytes: null, url: null, width: ref.texture.width | 0, height: ref.texture.height | 0, key: ref.texture }, ref);
   }
 
   const raw = ref.rgba || ref.bytes || ref.bitmap || ref.image || ref.data || ref.url || ref.uri;
@@ -166,11 +166,11 @@ export function resolveExternalTexSource(ref, scene) {
     const bm = ref.bitmap ?? null;
     const w = (ref.width || (bm ? (bm.width || bm.naturalWidth || 0) : 0) || sn.width || 0) | 0;
     const h = (ref.height || (bm ? (bm.height || bm.naturalHeight || 0) : 0) || sn.height || 0) | 0;
-    const _key = bm ?? rgba ?? rawBytes ?? (url ? `url:${url}` : ref);
+    const key = bm ?? rgba ?? rawBytes ?? (url ? `url:${url}` : ref);
     return mergeTexMeta({
       bitmap: bm, rgba, bytes, gpuTexture: null, url: url || null,
       mimeType: ref.mimeType ?? 'image/png', width: w, height: h,
-      isKtx2: sn.isKtx2 || ref.mimeType === 'image/ktx2', _key,
+      isKtx2: sn.isKtx2 || ref.mimeType === 'image/ktx2', key,
     }, ref);
   }
   return null;
@@ -188,6 +188,16 @@ function runMipChain(device, encoder, pipe, bgl, uniBuf, size, mips, targets) {
     for (const [tex, layer, isN] of targets) { p.setBindGroup(0, mkBg3(device, bgl, uniBuf, (m - 1) * 2 + isN, v2d(tex, layer, m - 1), v2d(tex, layer, m))); p.dispatchWorkgroups(wg, wg, 1); }
     p.end();
   }
+}
+
+/** Every uniform as four numbers, in the order the shader declares them. */
+export function packUniforms(fields, values) {
+  const out = new Float32Array(fields.length * 4);
+  fields.forEach((f, k) => {
+    const v = values?.[f.name] ?? f.defaultValue ?? 0;
+    if (typeof v === 'object') out.set(Array.prototype.slice.call(v, 0, 4), k * 4); else out.fill(Number(v), k * 4, k * 4 + 4);
+  });
+  return out;
 }
 
 export function extractFieldUniforms(fg) {
@@ -395,7 +405,9 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
   return baker;
 }
 
-const EXT_FLAGS = [0, 1, 2, 6, 10, 18, 22, 26];
+// What the pack shader does for a layer: 1 turns sRGB into linear light; 2 packs occlusion, roughness, metal and transmission, with 4 when
+// there is an occlusion picture and 16 when there is one for transmission.
+const EXT_FLAGS = [0, 1, 2, 6, 18, 22];
 
 function getExtCtx(device, baker) {
   if (baker._extCtx) return baker._extCtx;
@@ -417,10 +429,10 @@ function getExtCtx(device, baker) {
   return (baker._extCtx = { bgl, pipeline, wTex, wV: wTex.createView(), nTex, nV: nTex.createView(), sampler });
 }
 
-function upTex2D(device, src, dec, temps, cache) {
+function upTex2D(device, src, temps, cache) {
   if (!src) return null;
   if (src.gpuTexture) return src.gpuTexture.createView();
-  let bm = dec?.get(src) ?? (cache && src._key != null ? cache.get(src._key) : null) ?? src.bitmap ?? null;
+  let bm = (cache && src.key != null ? cache.get(src.key) : null) ?? src.bitmap ?? null;
   if (bm && typeof HTMLImageElement !== 'undefined' && bm instanceof HTMLImageElement && (!bm.complete || !bm.naturalWidth)) bm = null;
   if (bm) {
     const w = Math.max(1, (bm.width || bm.naturalWidth || 1) | 0), h = Math.max(1, (bm.height || bm.naturalHeight || 1) | 0);
@@ -451,7 +463,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     for (const s of extSpecs) {
       for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans]) {
         if (!src) continue;
-        const cb = cache && src._key != null ? cache.get(src._key) : null;
+        const cb = cache && src.key != null ? cache.get(src.key) : null;
         const w = (cb?.width || src.width || src.bitmap?.width || src.bitmap?.naturalWidth || 0) | 0;
         const h = (cb?.height || src.height || src.bitmap?.height || src.bitmap?.naturalHeight || 0) | 0;
         if (w > mx) mx = w;
@@ -471,7 +483,6 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     console.error(`[Gelatin4] External texture layer count (${totalLayers}) exceeds device maxTextureArrayLayers (${maxLayers}); clamping overflow layers.`);
     totalLayers = maxLayers;
   }
-  let usedLayers = Math.min(baseCount + neededExt, totalLayers);
 
   const albedoArray = mkArrTex(device, size, totalLayers, mipCount);
   const normalArray = mkArrTex(device, size, totalLayers, mipCount);
@@ -494,7 +505,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     mipBuf = ownMipBuf;
   }
 
-  const runSpecs = (enc, specs, dec, temps) => {
+  const runSpecs = (enc, specs, temps) => {
     const mips = [], p = enc.beginComputePass();
     p.setPipeline(ctx.pipeline);
     const pk = (slot, a, b, c, dst, l) => {
@@ -513,19 +524,17 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     };
     for (const s of specs) {
       if (s.baseLayer >= totalLayers) continue;
-      const aV = upTex2D(device, s.baseColor, dec, temps, cache);
-      const nV = upTex2D(device, s.normal, dec, temps, cache);
-      const mV = upTex2D(device, s.mr, dec, temps, cache);
-      const oV = upTex2D(device, s.occ, dec, temps, cache);
-      const tV = upTex2D(device, s.trans, dec, temps, cache);
+      const aV = upTex2D(device, s.baseColor, temps, cache);
+      const nV = upTex2D(device, s.normal, temps, cache);
+      const mV = upTex2D(device, s.mr, temps, cache);
+      const oV = upTex2D(device, s.occ, temps, cache);
+      const tV = upTex2D(device, s.trans, temps, cache);
       pk(aV && s.baseColor?.srgb !== false ? 1 : 0, aV ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer);
       pk(0, nV ?? ctx.nV, ctx.wV, ctx.wV, normalArray, s.baseLayer);
-      const ormBaseSlot = oV ? 3 : (s.isOrm && mV ? 4 : 2);
-      const ormSlot = tV ? (ormBaseSlot + 3) : ormBaseSlot;
-      pk(ormSlot, mV ?? ctx.wV, oV ?? ctx.wV, tV ?? ctx.wV, ormArray, s.baseLayer);
+      pk(2 + (oV ? 1 : 0) + (tV ? 2 : 0), mV ?? ctx.wV, oV ?? ctx.wV, tV ?? ctx.wV, ormArray, s.baseLayer);
       mips.push([albedoArray, s.baseLayer, 0], [normalArray, s.baseLayer, 1], [ormArray, s.baseLayer, 0]);
       if (s.hasEmissive && s.baseLayer + 1 < totalLayers) {
-        const eV = upTex2D(device, s.emissive, dec, temps, cache);
+        const eV = upTex2D(device, s.emissive, temps, cache);
         pk(eV && s.emissive?.srgb !== false ? 1 : 0, eV ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1);
         mips.push([albedoArray, s.baseLayer + 1, 0]);
       }
@@ -566,40 +575,19 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       if (mips.length && mipCount > 1) runMipChain(device, enc, baker._mipPipeline, baker._texToStoBgl, mipBuf, size, mipCount, mips);
     }
   }
-  const t0 = []; runSpecs(enc, extSpecs, null, t0); device.queue.submit([enc.finish()]);
+  const t0 = []; runSpecs(enc, extSpecs, t0); device.queue.submit([enc.finish()]);
   if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch {} });
-
-  const pendingAsync = [], seen = new Set();
-  for (const s of extSpecs) for (const src of [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans]) {
-    if (!src || seen.has(src)) continue;
-    if (src.gpuTexture) continue;
-    if (cache && src._key != null && cache.has(src._key)) continue;
-    const needImg = src.bitmap && typeof HTMLImageElement !== 'undefined' && src.bitmap instanceof HTMLImageElement && (!src.bitmap.complete || !src.bitmap.naturalWidth);
-    if ((!src.bitmap && !src.rgba && (src.bytes || src.url)) || needImg) { seen.add(src); pendingAsync.push(src); }
-  }
 
   let dead = false;
   return {
     albedoArray, normalArray, ormArray,
     albedoView: arrV(albedoArray, totalLayers, mipCount), normalView: arrV(normalArray, totalLayers, mipCount), ormView: arrV(ormArray, totalLayers, mipCount),
-    layerCount: totalLayers, baseCount, size, mipCount, pendingAsync,
-    get usedLayers() { return usedLayers; },
-    allocateLayers(n = 1) {
-      if (usedLayers + n > totalLayers) return -1;
-      const base = usedLayers; usedLayers += n; return base;
-    },
-    updateSpec(spec, dec = null) {
+    layerCount: totalLayers, baseCount, size, mipCount,
+    updateSpec(spec) {
       if (dead || !spec || spec.baseLayer >= totalLayers) return false;
-      const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], dec, tp); device.queue.submit([e.finish()]);
+      const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], tp); device.queue.submit([e.finish()]);
       if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
       return true;
-    },
-    applyDecoded(dec) {
-      if (dead || !dec?.size) return;
-      const dirty = extSpecs.filter((s) => [s.baseColor, s.normal, s.mr, s.occ, s.emissive, s.trans].some((x) => x && dec.has(x)));
-      if (!dirty.length) return;
-      const e = device.createCommandEncoder(), tp = []; runSpecs(e, dirty, dec, tp); device.queue.submit([e.finish()]);
-      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch {} });
     },
     destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch {} },
   };

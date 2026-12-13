@@ -1,5 +1,5 @@
 // The built-in procedural textures: names, layer numbers, and the average look a backend without them draws instead.
-import { closestName, warnOnce } from './names.mjs';
+import { didYouMean, warnOnce } from './names.mjs';
 
 /** In layer order. The first name is the main one. Colours are linear averages of what the baker draws. */
 export const BUILTIN_TEXTURES = /* @__PURE__ */ Object.freeze([
@@ -28,7 +28,7 @@ export function resolveTextureLayer(ref, custom = null) {
   const layer = BUILTIN_TEXTURES.findIndex((t) => t.names.some((n) => n.toLowerCase() === low));
   if (layer >= 0) return layer;
   for (const [key, value] of custom ?? []) if (key.toLowerCase() === low) return value;
-  const all = [...BUILTIN_TEXTURES.flatMap((t) => t.names), ...(custom?.keys() ?? [])], near = closestName(name, all);
-  warnOnce(`Unknown texture "${name}"; drawn without one (built in: ${BUILTIN_TEXTURES.map((t) => t.names[0]).join(', ')}).${near ? ` Did you mean "${near}"?` : ''}`);
+  const all = [...BUILTIN_TEXTURES.flatMap((t) => t.names), ...(custom?.keys() ?? [])];
+  warnOnce(`Unknown texture "${name}"; drawn without one (built in: ${BUILTIN_TEXTURES.map((t) => t.names[0]).join(', ')}).${didYouMean(name, all)}`);
   return -1;
 }

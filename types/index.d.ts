@@ -151,6 +151,7 @@ export type {
   ViewerQuality,
   MountViewerOptions,
   ViewerHandle,
+  FallbackTelemetry,
   GelatinViewerElement,
   CameraState,
   CameraPose,

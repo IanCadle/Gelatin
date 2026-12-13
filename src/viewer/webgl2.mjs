@@ -1,10 +1,11 @@
 // @gelatin/engine/viewer/webgl2: stands in for WebGPU with the same surface, sky, water and glass formulas, one sun shadow map and
 // no post effects. What it leaves out is listed in BACKEND_SUPPORT.
-import { AOV_MODES, clamp, ENV_MODES, mat4, vec3, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce } from '../core/index.mjs';
-import { extractFieldUniforms } from '../gpu/pbr-baker.mjs';
+import { AOV_MODES, clamp, ENV_MODES, mat4, vec3, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { writePose } from '../gpu/live-scene.mjs';
+import { extractFieldUniforms, packUniforms } from '../gpu/pbr-baker.mjs';
 import { OCEAN_WAVES } from '../gpu/shaders.mjs';
-import { resolveBounds } from './camera.mjs';
-import { describe, FallbackRenderer, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter } from './fallback.mjs';
+import { shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
+import { describe, FallbackRenderer, indicesOf, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readScatter } from './fallback.mjs';
 
 const glf = (n) => (Number.isInteger(n) ? `${n}.` : String(n));
 
@@ -123,7 +124,7 @@ vec3 c=b*exp(-M[7].rgb*(th/max(ct,.15)))*mix(vec3(1.),bc,.55)*((1.-F)*tr)+bc/PI*
 c+=env(N,V,rg,ir)+sky(reflect(-V,N),true)*(pow(1.-nv,4.)*(.18+.35*clamp(at.x,0.,1.))*tr)+M[2].rgb;fc=show(max(air(c),vec3(0.)),1.);}`;
 
 const FS_SHADOW = `void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;}`;
-const FS_PICK = `in vec3 wp;layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid,floatBitsToUint(wp));}`;
+const FS_PICK = `layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid);}`;
 
 const VS_SKY = `#version 300 es
 out vec2 n;void main(){n=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(n,1.,1.);}`;
@@ -195,8 +196,6 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this.canvas = canvas?.getContext ? canvas : null;
     this.gl = null;
     this.shadowSize = this.opts.shadows === false ? 0 : this.opts.shadowSize ?? 1024;
-    this.contextLost = false;
-    this._skinData = new Map();
     this._forget();
   }
 
@@ -206,9 +205,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this._programs = new Map();
     this._meshes = new Map();  // mesh -> its buffers
     this._textures = new Map(); // image -> { tex, ready }
-    this._skins = new Map();   // skin index -> { tex, joints }
+    this._skins = new Map();   // skin of the scene -> { tex }
     this._items = [];
-    this._bounds = this._shadow = this._backdrop = this._pick = null;
+    this._shadow = this._backdrop = this._pick = null;
     this._loading = [];
   }
 
@@ -220,20 +219,27 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this.gl = this.canvas.getContext('webgl2', { antialias: antialias !== false, alpha: false, preserveDrawingBuffer: preserveDrawingBuffer === true, powerPreference: powerPreference ?? 'high-performance' });
     if (!this.gl) throw new Error('WebGL 2 is not available.');
     this.resize(this.canvas.width || 300, this.canvas.height || 150);
-    this._onLost = (e) => { e.preventDefault(); this.contextLost = true; this._forget(); };
+    this._onLost = (e) => {
+      e.preventDefault();
+      this.deviceLost = true;
+      this._forget();
+      this.opts.onDeviceLost?.({ reason: 'unknown', message: e.statusMessage || 'The WebGL 2 context was lost.' });
+    };
     this._onRestored = () => {
-      this.contextLost = false;
+      this.deviceLost = false;
       this._upload();
+      this.opts.onDeviceRestored?.();
       if (this._camera) this.render(this._camera, this._time);
     };
     this.canvas.addEventListener?.('webglcontextlost', this._onLost);
     this.canvas.addEventListener?.('webglcontextrestored', this._onRestored);
     this._program('plain', false); // a shader that does not compile must fail here, so the viewer can try the next backend
     this._upload();
+    this.initialized = true;
     return this;
   }
 
-  get _live() { return Boolean(this.gl && !this.contextLost); }
+  get _live() { return Boolean(this.gl && !this.deviceLost); }
 
   _make(kind, owner = this._own) {
     const object = this.gl[`create${kind}`]();
@@ -299,13 +305,13 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _mesh(mesh) {
     let m = this._meshes.get(mesh);
     if (m) return m;
-    const gl = this.gl, own = [], indices = mesh.indices instanceof Uint32Array ? mesh.indices : Uint32Array.from(mesh.indices);
+    const gl = this.gl, own = [], list = indicesOf(mesh), indices = list instanceof Uint32Array ? list : Uint32Array.from(list);
     gl.bindVertexArray(null);
     const buffer = (data, Type = Float32Array) => (data ? this._buffer(own, gl.ARRAY_BUFFER, data instanceof Type ? data : Type.from(data)) : null);
     const vertices = packVertices(mesh), weights = mesh.weights ?? mesh.joints?.map((_, i) => Number(i % 4 === 0));
     m = {
-      own, vertices, count: mesh.indexCount ?? indices.length, mode: TOPOLOGY[mesh.topology] ?? 4, targets: mesh.morphTargets ?? mesh.targets ?? [],
-      radius: resolveBounds(mesh).radius, vbo: buffer(vertices), ibo: this._buffer(own, gl.ELEMENT_ARRAY_BUFFER, indices),
+      own, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? mesh.targets ?? [],
+      vbo: buffer(vertices), ibo: this._buffer(own, gl.ELEMENT_ARRAY_BUFFER, indices),
       joints: buffer(mesh.joints, Uint16Array), weights: buffer(mesh.joints && weights),
       colors: buffer(mesh.colors), colorSize: mesh.colors ? Math.round(mesh.colors.length / (mesh.positions.length / 3)) : 0, uvs1: buffer(mesh.uvs1),
     };
@@ -332,35 +338,27 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   _upload() {
     if (!this._live) return;
-    for (const item of this._items) this._free(item.own);
-    for (const m of this._meshes.values()) this._free(m.own);
-    this._meshes.clear();
+    for (const owner of [...this._items, ...this._meshes.values()]) this._free(owner.own);
     this._items = [];
-    this._bounds = null;
-    (this.scene.skins ?? []).forEach((skin, i) => {
-      const matrices = ArrayBuffer.isView(skin) ? skin : skin?.jointMatrices;
-      if (matrices?.length) this._skinData.set(i, matrices);
-    });
-    for (const [index, matrices] of this._skinData) this._uploadSkin(index, matrices);
-    (this.scene.objects ?? []).forEach((entry, i) => this._addObject(entry, i));
-    (this.scene.scatterLayers ?? []).forEach((entry, i) => this._addScatter(entry, i));
+    this._meshes.clear();
+    for (const r of this._world.records) this._addObject(r);
+    for (const s of this._world.scatter) this._addScatter(s);
     this._dropUnused();
   }
 
-  _addObject(entry, index) {
-    if (!entry?.mesh) return;
-    const item = { ...readObject(this.scene, entry, index), own: [], gm: this._mesh(entry.mesh) };
-    item.vao = item.gm.vao;
+  _addObject(r) {
+    const gm = this._mesh(r.mesh.source), item = { ...describe(this.scene, r.obj, 0), id: r.id, pickId: r.pickId, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPOLOGY[r.topology] ?? 4, skin: gm.joints ? r.skin : null };
+    r.item = item;
     this._place(item);
     this._dress(item);
-    if (entry.morphWeights) this._morph(item);
+    if (item.skin && !this._skins.has(item.skin)) this._pose(item.skin);
+    if (gm.targets.length) this._morph(item);
     this._items.push(item);
   }
 
-  _addScatter(entry, index) {
-    if (!entry?.mesh) return;
-    for (const group of readScatter(this.scene, entry, index)) {
-      const item = { ...group, own: [], gm: this._mesh(entry.mesh) }, data = new Float32Array(group.instances.length * 14);
+  _addScatter(s) {
+    for (const group of readScatter(this.scene, s.obj, 0)) {
+      const item = { ...group, id: s.id, own: [], gm: this._mesh(s.mesh.source), radius: s.mesh.bounds.radius, mode: 4 }, data = new Float32Array(group.instances.length * 14);
       group.instances.forEach(({ matrix: m, seed, bend }, i) => {
         for (let row = 0; row < 3; row++) for (let col = 0; col < 4; col++) data[i * 14 + row * 4 + col] = m[col * 4 + row];
         data[i * 14 + 12] = seed; data[i * 14 + 13] = bend;
@@ -381,14 +379,15 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   /** Read the material again: its numbers, image and shader. */
   _dress(item) {
-    Object.assign(item, describe(this.scene, item.entry, item.index, item.recordMaterial));
+    const { raw, material, layer } = describe(this.scene, item.entry, item.index, item.named);
+    Object.assign(item, { raw, material, layer });
     item.image = this._texture(item);
     item.graph = item.material.fieldGraph?.glsl ? item.material.fieldGraph : null;
     item.look = null; // packed when drawn, because the image may still be loading
   }
 
   _texture(item) {
-    const source = openTexture(this.backend, this.scene, item);
+    const source = openTexture(this.backend, this.scene, item, this._errors);
     if (!source) return null;
     if (this._textures.has(source.key)) return this._textures.get(source.key);
     const gl = this.gl, image = { own: [], ready: false };
@@ -414,40 +413,31 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   whenTexturesReady() { return Promise.all(this._loading.splice(0)).then(() => {}); }
 
-  _uploadSkin(index, matrices) {
-    const gl = this.gl, joints = Math.floor(matrices.length / 16), data = matrices instanceof Float32Array ? matrices : Float32Array.from(matrices);
-    let skin = this._skins.get(index);
+  /** Four texels for each joint of a skin. One without a pose of its own has none, and its meshes keep their rest pose. */
+  _pose(skin) {
+    if (skin.source === this._world.restSkin) return;
+    const gl = this.gl, data = writePose(skin, new Float32Array(skin.joints * 16));
+    const known = this._skins.get(skin), own = [], tex = known?.tex ?? this._make('Texture', own);
     gl.activeTexture(gl.TEXTURE0 + UNITS.jt);
-    if (!skin) {
-      skin = { tex: this._make('Texture'), joints: 0 };
-      this._skins.set(index, skin);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (known) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, skin.joints * 4, 1, gl.RGBA, gl.FLOAT, data);
+      return;
     }
-    gl.bindTexture(gl.TEXTURE_2D, skin.tex);
-    if (skin.joints === joints) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, joints * 4, 1, gl.RGBA, gl.FLOAT, data);
-    else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, joints * 4, 1, 0, gl.RGBA, gl.FLOAT, data);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      skin.joints = joints;
-    }
-  }
-
-  /** `ref` is the index of a skin, or the id of an object that wears one. */
-  updateSkinMatrices(ref, matrices) {
-    const index = typeof ref === 'number' ? ref : this._find(ref, 'updateSkinMatrices')?.skinIndex ?? null;
-    if (index === null || !matrices?.length) return false;
-    this._skinData.set(index, matrices);
-    if (this._live) this._uploadSkin(index, matrices);
-    return true;
+    this._skins.set(skin, { own, tex });
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, skin.joints * 4, 1, 0, gl.RGBA, gl.FLOAT, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   }
 
   /** Move the vertices of one object towards its targets. The mesh may be shared, so the object gets its own vertex buffer. */
   _morph(item) {
-    const { vertices, targets } = item.gm, weights = item.entry.morphWeights, out = vertices.slice(), gl = this.gl;
+    const { vertices, targets } = item.gm, weights = item.entry.morphWeights ?? item.entry.mesh.morphWeights, out = vertices.slice(), gl = this.gl;
+    if (!weights) return;
     targets.forEach((target, t) => {
       const w = weights[t] ?? 0;
       if (w === 0) return;
-      for (const [deltas, at] of [[target.positions, 0], [target.normals, 3]]) {
+      for (const [deltas, at] of [[target.positions ?? target.positionDeltas ?? target, 0], [target.normals ?? target.normalDeltas, 3]]) {
         if (deltas) for (let i = 0; i < deltas.length; i++) out[Math.floor(i / 3) * VERTEX_STRIDE_FLOATS + at + (i % 3)] += deltas[i] * w;
       }
     });
@@ -461,44 +451,43 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
   }
 
-  _changed(what, target, patch) {
-    if (what === 'scene') this._skinData.clear();
-    if (what !== 'material' && what !== 'morph') this._bounds = null;
+  _changed(what, x, patch) {
     if (!this._live) return;
-    if (what === 'scene') { this._upload(); return; }
-    const mine = this._items.filter((item) => item.entry === target);
-    if (what === 'transform') {
-      for (const item of mine) { item.matrix = Float32Array.from(target.matrix); this._place(item); }
-    } else if (what === 'morph') {
-      for (const item of mine) this._morph(item);
-    } else if (what === 'material') {
-      // The same canvas may hold a new picture, so an image that is set again is uploaded again.
-      const again = patch?.baseColorTexture == null ? null : openTexture(this.backend, this.scene, { id: target.material.id, material: patch });
-      const old = this._textures.get(again?.key);
-      if (old) {
-        this._free(old.own);
-        this._textures.delete(again.key);
-        for (const item of this._items) if (item.image === old) { item.image = this._texture(item); item.look = null; }
-      }
-      if (target.entry?.records) this._redo(target.entry); // its records may name another material now
-      for (const item of this._items) if (item.raw === target.material || item.entry === target.entry) this._dress(item);
+    if (what === 'scene') this._upload();
+    else if (what === 'moved') this._place(x.item);
+    else if (what === 'morphed') this._morph(x.item);
+    else if (what === 'posed') this._pose(x);
+    else if (what === 'dressed') this._redress(x, patch);
+    else if (what === 'rescattered') {
+      this._items = this._items.filter((item) => !item.instances || this._free(item.own));
+      for (const s of this._world.scatter) this._addScatter(s);
       this._dropUnused();
-    } else if (what !== 'visible') this._redo(target); // mesh, added, removed
+    } else if (what === 'closeGeometry') {
+      this._free(this._meshes.get(x.source)?.own ?? []);
+      this._meshes.delete(x.source);
+    } else if (what !== 'reworn') { // an object was added, removed or got another mesh
+      if (what !== 'added') this._items = this._items.filter((item) => item !== x.item || this._free(item.own));
+      if (what !== 'removed') this._addObject(x);
+      this._dropUnused();
+    }
   }
 
-  _redo(entry) {
-    this._items = this._items.filter((item) => item.entry !== entry || this._free(item.own));
-    const at = (this.scene.objects ?? []).indexOf(entry), layer = (this.scene.scatterLayers ?? []).indexOf(entry);
-    if (at >= 0) this._addObject(entry, at);
-    if (layer >= 0) this._addScatter(entry, layer);
+  _redress(m, patch) {
+    // The same canvas may hold a new picture, so an image that is set again is uploaded again.
+    const again = patch.baseColorTexture == null ? null : openTexture(this.backend, this.scene, { id: m.id, material: patch }), old = this._textures.get(again?.key);
+    if (old) {
+      this._free(old.own);
+      this._textures.delete(again.key);
+      for (const item of this._items) if (item.image === old) { item.image = this._texture(item); item.look = null; }
+    }
+    for (const item of this._items) if ((item.named ? this.scene.materials[item.named] : wornMaterial(this.scene, item.entry)) === m.source) this._dress(item);
     this._dropUnused();
   }
 
   _dropUnused() {
-    const used = new Set(this._items.flatMap((item) => [item.gm, item.image]));
-    for (const cache of [this._meshes, this._textures]) {
-      for (const [key, value] of cache) if (!used.has(value)) { this._free(value.own); cache.delete(key); }
-    }
+    const images = new Set(this._items.map((item) => item.image)), skins = new Set(this._world.skins.values());
+    for (const [key, image] of this._textures) if (!images.has(image)) { this._free(image.own); this._textures.delete(key); }
+    for (const [skin, { own }] of this._skins) if (!skins.has(skin)) { this._free(own); this._skins.delete(skin); }
   }
 
   // --- drawing ---
@@ -515,19 +504,11 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     return { tex, fbo };
   }
 
-  /** One map over the scene, or over what the camera looks at when the scene is large. shadowRange sets the distance by hand. */
+  /** Where the shadow map looks: the wide one of the two that WebGPU draws. */
   _sunView(cam) {
-    const env = this.environment, b = (this._bounds ??= resolveBounds(this.scene, { excludeWater: true })), sun = env.sunDir;
-    let radius = Math.max(b.radius * 1.15, 0.08), center = b.center;
-    if (env.shadowRange > 0) radius = Math.max(0.08, env.shadowRange * 1.4);
-    else if (b.radius > 120) {
-      const reach = vec3.len(vec3.sub(cam.target ?? b.center, cam.eye)), v = cam.view;
-      radius = clamp(reach * 1.85, 70, 180);
-      center = vec3.add(cam.eye, vec3.scale([-v[2], -v[6], -v[10]], Math.min(reach, radius * 0.65)));
-    }
-    const far = radius * 6, from = vec3.add(center, vec3.scale(sun, far / 2)), up = Math.abs(sun[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0];
-    const texel = 2 * radius / this.shadowSize;
-    return { matrix: mat4.multiply(mat4.orthoGL(-radius, radius, -radius, radius, 0, far), mat4.lookAt(from, center, up)), shift: [texel * 1.5, texel * 1.5 / far, 1 / this.shadowSize] };
+    const [, area] = sunAreas(shadowSphere(this._world.shadowBox()), cam.eye, cam.target, this.environment.shadowRange), texel = 2 * area.radius / this.shadowSize;
+    this._shadowArea = area;
+    return { matrix: sunMatrix(area, this.environment.sunDir, this.shadowSize, mat4.orthoGL), shift: [texel * 1.5, texel * 1.5 / (area.far - area.near), 1 / this.shadowSize] };
   }
 
   _draw(item, name, frame, back = false) {
@@ -544,13 +525,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const image = item.image?.ready ? item.image : null;
     gl.uniform4fv(at.M, (item.look ??= packMaterial(m, image)));
     gl.uniform1ui(at.pid, item.pickId);
-    gl.uniform4f(at.far, item.maxDistance ?? 0, item.gm.radius, 0, m.windFreq);
+    gl.uniform4f(at.far, item.maxDistance ?? 0, item.radius, 0, m.windFreq);
     if (at.back) gl.uniform1i(at.back, Number(back));
-    if (p.fields.length) {
-      const data = new Float32Array(p.fields.length * 4);
-      p.fields.forEach((f, i) => { const v = m.uniforms?.[f.name] ?? f.defaultValue ?? 0; data.set(typeof v === 'object' ? v : [Number(v)], i * 4); });
-      gl.uniform4fv(at.U, data);
-    }
+    if (p.fields.length) gl.uniform4fv(at.U, packUniforms(p.fields, m.uniforms));
     if (image) {
       const wrap = [gl.REPEAT, gl.CLAMP_TO_EDGE, gl.MIRRORED_REPEAT];
       gl.activeTexture(gl.TEXTURE0);
@@ -559,24 +536,21 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap[m.wrapT]);
     }
     if (!item.instances) {
-      const skin = item.gm.joints ? this._skins.get(item.entry.skinIndex ?? 0) : null;
+      const joints = item.skin && this._skins.get(item.skin);
       gl.uniformMatrix4fv(at.W, false, item.matrix);
       gl.uniformMatrix3fv(at.NM, false, item.normals);
-      gl.uniform1i(at.joints, skin?.joints ?? 0);
+      gl.uniform1i(at.joints, joints ? item.skin.joints : 0);
       gl.uniform1f(at.shaded, Number(item.receiveShadow));
-      if (skin) { gl.activeTexture(gl.TEXTURE0 + UNITS.jt); gl.bindTexture(gl.TEXTURE_2D, skin.tex); }
+      if (joints) { gl.activeTexture(gl.TEXTURE0 + UNITS.jt); gl.bindTexture(gl.TEXTURE_2D, joints.tex); }
     }
     if (name !== 'glass' && isTwoSided(item)) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
     gl.cullFace(back ? gl.FRONT : gl.BACK);
     gl.frontFace(item.mirrored ? gl.CW : gl.CCW);
     gl.bindVertexArray(item.vao);
     const instances = item.instances ? item.count : 1;
-    if (item.instances) gl.drawElementsInstanced(item.gm.mode, item.gm.count, gl.UNSIGNED_INT, 0, instances);
-    else gl.drawElements(item.gm.mode, item.gm.count, gl.UNSIGNED_INT, 0);
-    const n = this._counts;
-    n.drawCalls++;
-    n.triangles += Math.floor(item.gm.count / 3) * instances;
-    n.instances += instances;
+    if (item.instances) gl.drawElementsInstanced(item.mode, item.gm.count, gl.UNSIGNED_INT, 0, instances);
+    else gl.drawElements(item.mode, item.gm.count, gl.UNSIGNED_INT, 0);
+    this._calls++;
   }
 
   render(camera, time = 0) {
@@ -584,9 +558,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const gl = this.gl, started = performance.now(), aov = AOV_MODES[this.aovMode], strength = this.shadowSize > 0 ? this.environment.shadowStrength : 0;
     this._camera = camera;
     this._time = time;
-    this._counts = { drawCalls: 0, triangles: 0, instances: 0 };
+    this._calls = 0;
     gl.vertexAttrib4f(8, 1, 1, 1, 1); // meshes without vertex colours are white
     const visible = this._items.filter((item) => item.entry.visible !== false), sun = this._sunView(camera);
+    if (!(strength > 0)) this._shadowArea = null;
     const data = packFrame(this.environment, camera, time, strength);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
 
@@ -629,7 +604,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     for (const item of sorted('wboit')) this._draw(item, 'plain', frame);
     gl.depthMask(true);
     gl.bindVertexArray(null);
-    this._frameTimeMs = performance.now() - started;
+    this._drawn(started, this._calls, visible.reduce((n, { gm, mode, count = 1 }) => n + (mode === 4 ? (gm.count / 3) * count : 0), 0));
     return true;
   }
 
@@ -642,7 +617,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.disable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    this._counts.drawCalls++;
+    this._calls++;
   }
 
   _copyPicture() {
@@ -661,10 +636,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
   }
 
-  /** Draw one pixel of ids and world positions. */
+  /** What is at a pixel, seen by `camera` as things stand now. */
   async pickAt(x, y, camera = this._camera) {
-    const px = clamp(Math.floor(x || 0), 0, this.width - 1), py = clamp(Math.floor(y || 0), 0, this.height - 1);
-    if (!this._live || !camera) return this._hit(px, py);
+    const [px, py] = this._pixel(x, y), blocked = this._blocked();
+    if (blocked) return this._miss(px, py, blocked);
     const gl = this.gl;
     if (!this._pick) {
       this._pick = this._target(1, 1, gl.RGBA32UI, gl.RGBA_INTEGER, gl.UNSIGNED_INT, gl.COLOR_ATTACHMENT0);
@@ -673,7 +648,6 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, 1, 1);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
     }
-    this._counts = { drawCalls: 0, triangles: 0, instances: 0 };
     gl.bindFramebuffer(gl.FRAMEBUFFER, this._pick.fbo);
     gl.viewport(-px, py + 1 - this.height, this.width, this.height);
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
@@ -684,12 +658,11 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindVertexArray(null);
-    return this._hit(px, py, this._items.find((item) => item.pickId === out[0]), { worldPos: Array.from(new Float32Array(out.buffer, 4, 3)) });
+    return out[0] ? this._hit(px, py, out[0], this._world.picked(out[0])) : this._miss(px, py);
   }
 
-  getTelemetry() { return { ...super.getTelemetry(), ...this._counts, contextLost: this.contextLost }; }
-
   dispose() {
+    this.disposed = true; this.initialized = false;
     if (!this.gl) return;
     this.canvas.removeEventListener?.('webglcontextlost', this._onLost);
     this.canvas.removeEventListener?.('webglcontextrestored', this._onRestored);

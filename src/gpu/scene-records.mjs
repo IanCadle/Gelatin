@@ -1,7 +1,7 @@
 // One record per object, held by id. A record is the only place the WebGPU renderer keeps what it knows about an
 // object: transform, bounds, flags, pick id, and which shared mesh, material and skin it uses. Draw lists and buffer
 // slots are worked out from the records and can be thrown away at any time.
-import { closestName, mat4, normalizeTransform, quatToEuler, stablePickId } from '../core/index.mjs';
+import { mat4, normalizeTransform, quatToEuler, stablePickId } from '../core/index.mjs';
 
 /** Pick ids the scatter shader can produce: 0x100000 + two 16-bit numbers. Objects never get an id in this range. */
 export const SCATTER_PICK_BASE = 0x100000, SCATTER_PICK_COUNT = 0x20000;
@@ -49,9 +49,6 @@ export class Index {
     else if (v instanceof Set) { v.delete(e); if (!v.size) this.map.delete(k); }
   }
 }
-
-/** ` Did you mean "x"?` for the closest of `names`, or an empty string. */
-export const hint = (bad, names) => { const near = closestName(bad, names); return near === null ? '' : ` Did you mean "${near}"?`; };
 
 const finite = (v, n) => { if (v?.length !== n) return false; for (let k = 0; k < n; k++) if (!Number.isFinite(v[k])) return false; return true; };
 const isMirrored = (m) => m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]) < 0;
