@@ -320,7 +320,7 @@ export const MCP_TOOLS = Object.freeze([
       required: ['ir', 'patch'],
       properties: {
         ir: { type: 'object', description: 'Current gelatin.ir.v1 document.' },
-        patch: { type: 'object', description: `Patch with optional baseRevision and op or ops[]. Operations: ${IR_PATCH_OPS.join(', ')}.` },
+        patch: { type: 'object', description: `Patch with optional baseRevision and op or ops[]. Operations: ${IR_PATCH_OPS.join(', ')}. Example: { op: "set_param", target: "door", pos: [1, 0, 2], params: { width: 0.9 } }.` },
         includeFull: { type: 'boolean', description: 'Include full candidateIR in response (default false).' },
         buildContext: BUILD_CONTEXT_SCHEMA,
       },

@@ -144,6 +144,7 @@ export interface CreateIROptions {
   pins?: Record<string, Partial<IRPin>> | readonly (Partial<IRPin> & { id: string })[];
   tombstones?: Record<string, IRTombstone> | readonly IRTombstone[];
   revision?: number;
+  /** `environment` (a preset name or settings) and `camera` are used for pictures and checks. Anything else is yours. */
   meta?: Record<string, unknown>;
 }
 
