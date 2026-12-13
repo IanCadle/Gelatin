@@ -107,7 +107,7 @@ test('overlaps are found at every size, and in boxes whose faces share a plane',
 });
 
 test('hundreds of parts in one place are all compared by shape, and when there are too many the answer says so', () => {
-  const placed = (entries) => materializeIRToScene({ base: Object.fromEntries(entries.map((e, i) => [`p${i}`, e])) }).objects;
+  const placed = (entries) => materializeIRToScene({ base: Object.fromEntries(entries.map((e, i) => [`p${i}`, e])) }).objects.map((o) => ({ ...o, matrix: matrixOf(o) }));
   const answers = (objects, test) => objects.flatMap((a, i) => objects.slice(i + 1).map((b) => test(a, b)));
   const pile = placed(Array.from({ length: 300 }, (_, i) => ball(0.5, { pos: [i * 1e-4, 0, 0] })));
   assert.deepEqual([...new Set(answers(pile, createOverlapTest()))].sort(), ['coincident', 'cross']);
