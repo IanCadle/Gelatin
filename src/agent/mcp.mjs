@@ -13,6 +13,8 @@ import { encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '../core/inde
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
+import { isDrawable, meshProblems } from '../ir/mesh-check.mjs';
+import { cameraProblems } from '../ir/scene.mjs';
 import { didYouMean, isObject } from '../ir/util.mjs';
 import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
@@ -117,7 +119,21 @@ export function toScene(doc, buildContext) {
   if (!Array.isArray(doc.objects ?? doc.nodes) || (doc.objects ?? doc.nodes).length === 0) {
     throw new TypeError('Expected a scene with a non-empty "objects" array, or an IR document with a "base" map');
   }
+  // The renderer trusts its meshes, and an empty picture would look like success.
+  for (const [what, list] of [['Object', doc.objects ?? doc.nodes], ['Scatter layer', doc.scatterLayers ?? []]]) {
+    if (!Array.isArray(list)) throw new TypeError('"scatterLayers" must be an array');
+    list.forEach((o, i) => {
+      const broken = meshProblems(o?.mesh).find((p) => !isDrawable([p]));
+      if (broken) throw new TypeError(`${what} "${o?.id ?? i}" ${broken.message}. ${broken.fixHint}`);
+    });
+  }
   return doc;
+}
+
+/** Throws when a camera cannot be used, and says why. */
+export function checkCamera(camera) {
+  const broken = cameraProblems(camera)[0];
+  if (broken) throw new SandboxError('INVALID_PARAMS', `${broken.message} ${broken.fixHint}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -182,8 +198,9 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
     );
   }
 
-  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, and names such as NUL.png are devices.
-  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => part.includes(':') || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))) {
+  // On Windows "notes.txt:x.png" is a hidden stream of notes.txt, and names such as NUL.png are devices. A
+  // folder whose name ends in a dot or a space can be made, but hardly ever opened or deleted again.
+  if (process.platform === 'win32' && path.relative(rootReal, candidate).split(path.sep).some((part) => part.includes(':') || /[. ]$|^(con|prn|aux|nul|conin\$|conout\$|com[\d¹²³]|lpt[\d¹²³]) *(\.|$)/i.test(part))) {
     throw new SandboxError('INVALID_PATH', `outPath "${userPath}" is not a regular file name on Windows`);
   }
 
@@ -248,7 +265,6 @@ const CAMERA_SCHEMA = {
     target: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
     up: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
     fovDeg: { type: 'number', minimum: 1, maximum: 179 },
-    fov: { type: 'number', minimum: 1, maximum: 179 },
     near: { type: 'number', exclusiveMinimum: 0 },
     far: { type: 'number', exclusiveMinimum: 0 },
   },
@@ -546,15 +562,6 @@ function checkEnvironmentArg(env) {
   if (wrong) throw new SandboxError('INVALID_PARAMS', wrong.message);
 }
 
-function checkCameraArg(camera) {
-  if (camera?.eye && camera.target && Math.hypot(...camera.eye.map((v, k) => v - camera.target[k])) < 1e-6) {
-    throw new SandboxError('INVALID_PARAMS', 'camera.eye must not equal camera.target');
-  }
-  if (camera?.near !== undefined && camera.far !== undefined && camera.far <= camera.near) {
-    throw new SandboxError('INVALID_PARAMS', 'camera.far must be greater than camera.near');
-  }
-}
-
 // Microseconds per pixel for the sky and tone mapping, and for each time a surface is shaded over it.
 const PIXEL_COST = 2.5;
 const SHADE_COST = 1.5;
@@ -563,7 +570,7 @@ async function toolRenderStill(args, { root }) {
   const { width = 320, height = 240, aov = 'beauty', environment } = args;
   const target = targetOf(args, 'gelatin_render_still');
   checkEnvironmentArg(environment);
-  checkCameraArg(args.camera);
+  checkCamera(args.camera ?? target.camera ?? target.meta?.camera);
   // A refused path must not cost a drawing, nor touch the disk.
   const savedPath = args.outPath === undefined ? null : await resolveSandboxedWritePngPath(args.outPath, root);
 

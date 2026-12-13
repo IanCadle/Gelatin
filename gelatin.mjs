@@ -15,7 +15,7 @@ import { IR_PATCH_OPS, IR_SCHEMA, planPatch } from './src/ir/index.mjs';
 import { AOV_HOTKEY_MODES } from './src/viewer/camera.mjs';
 import { analyzeCoverage, renderSoftware } from './src/viewer/software.mjs';
 import { formatCompactResult, lintScene, MCP_LIMITS, startMcpServer } from './src/agent/index.mjs';
-import { coverageSummary, enforcePartLimit, planSummary, toScene, validateUntrustedValue } from './src/agent/mcp.mjs';
+import { checkCamera, coverageSummary, enforcePartLimit, planSummary, toScene, validateUntrustedValue } from './src/agent/mcp.mjs';
 
 const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v4.0.0) — Stateless AI & Developer Verification Tool
 
@@ -238,6 +238,7 @@ async function cmdStills(rest) {
   const { resolved, data } = await readJsonLimited(irPath);
   enforcePartLimit(data);
   const scene = toScene(data);
+  checkCamera(scene.camera);
 
   const outDir = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(path.dirname(resolved), 'stills'));
   await fs.mkdir(outDir, { recursive: true });

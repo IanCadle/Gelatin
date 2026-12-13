@@ -7,12 +7,14 @@ import {
   computeBounds, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
+import { overlapSlack } from '../constraints/boxes.mjs';
+import { createSurfaces, groundUnder } from '../constraints/contact.mjs';
 import { computeNodeOBB, CONSTRAINT_RULES, constraintTargets, resolveReference, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
 import { analyzeFieldGraph } from '../field/index.mjs';
 import { IR_SCHEMA, isIRDocument, readIR } from '../ir/document.mjs';
 import { environmentProblems, layerOf, materialProblems } from '../ir/material.mjs';
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
-import { checkContext, sceneFromSolved, solveIR } from '../ir/scene.mjs';
+import { cameraProblems, checkContext, partProblems, sceneFromSolved, solveIR } from '../ir/scene.mjs';
 import { didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 
@@ -91,7 +93,7 @@ export function lintScene(scene, opts = {}) {
     const crowded = checkPins(view, links, lint);
     if (opts.checkOverlaps !== false) checkOverlaps(view, links, crowded, lint);
   }
-  const ground = groundUnder(view, opts);
+  const ground = groundOf(view, opts);
   if (opts.checkGrounding !== false) checkSupport(view, links, ground, lint);
   const layers = checkScatterLayers(view, ground, lint);
   checkMaterials(view, lint);
@@ -135,7 +137,12 @@ function shapeProblem(scene) {
 function viewOfDocument(raw, context, lint) {
   const { ir, issues } = readIR(raw);
   issues.forEach((p) => lint.report(p));
-  if (issues.length > 0) return null;
+  if (issues.length > 0) {
+    const rest = partProblems(ir, new Set(issues.map((p) => p.semanticId)));
+    rest.problems.forEach((p) => lint.report(p));
+    rest.conflicts.forEach((c) => lint.report(fromConflict(c)));
+    return null;
+  }
   const { overlapTolerance, checkOverlaps: wanted } = lint.opts;
   const env = { ...context.env, ...(overlapTolerance !== undefined ? { overlapTolerance } : {}), ...(wanted === false ? { checkOverlaps: false } : {}) };
   const result = solveIR(ir, { ...context, env });
@@ -149,7 +156,7 @@ function viewOfDocument(raw, context, lint) {
   return {
     scene,
     solved: true,
-    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, pos: o.transform.pos, instances: null })),
+    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, pos: o.transform.pos })),
     constraints: ir.layout.constraints,
     pins: Object.values(ir.pins),
     camera: lint.opts.camera ?? scene.camera,
@@ -217,7 +224,6 @@ function viewOfScene(input, context, lint) {
       valid: Boolean(placed) && isDrawable(found),
       worldBounds: raw.worldBounds ?? transformBounds(localBounds, matrix),
       obb: raw.obb ?? computeNodeOBB(localBounds, matrix),
-      instances: Array.isArray(raw.instances) && raw.instances.length > 0 ? raw.instances : null,
       fieldGraph: raw.fieldGraph,
       collidable: raw.collidable !== false,
       allowOverlap: raw.allowOverlap === true,
@@ -238,7 +244,7 @@ function viewOfScene(input, context, lint) {
   };
 }
 
-/** The transform of an object or instance, read as the engine does, or null after reporting why it cannot be read. */
+/** The transform of an object, read as the engine does, or null after reporting why it cannot be read. */
 function readTransform(raw, name, id, sourceTag, lint) {
   try {
     return normalizeTransform(raw.matrix ? { matrix: raw.matrix } : raw.transform ?? raw, null, name);
@@ -324,13 +330,13 @@ function checkPins({ objects, pins }, { byId }, lint) {
 }
 
 function checkOverlaps({ objects }, { contact }, crowded, lint) {
-  const tolerance = lint.opts.overlapTolerance ?? 1e-3;
   const test = createOverlapTest();
-  const solid = objects.filter((o) => o.valid && o.collidable && !o.allowOverlap && !o.isGround && !o.instances);
+  const solid = objects.filter((o) => o.valid && o.collidable && !o.allowOverlap && !o.isGround);
   for (let i = 0; i < solid.length; i++) {
     for (let j = i + 1; j < solid.length; j++) {
       const a = solid[i];
       const b = solid[j];
+      const tolerance = lint.opts.overlapTolerance ?? overlapSlack(a.worldBounds, b.worldBounds);
       if (boxGap(a.worldBounds, b.worldBounds) >= -tolerance) continue;
       const key = pairKey(a.id, b.id);
       if ((a.id !== b.id && contact.has(key)) || crowded.has(key)) continue;
@@ -352,46 +358,48 @@ function boxGap(a, b) {
 // ---------------------------------------------------------------------------
 // Support
 // ---------------------------------------------------------------------------
-/** Returns (bounds, self) => { y, flat }: the ground height below a box, and whether it is known to be flat there. */
-function groundUnder({ objects, sampleHeight }, opts) {
-  const grounds = objects.filter((o) => o.isGround && o.layer !== 'water');
-  return ({ center: [x, , z] }, self) => {
+/** Returns (bounds) => { y, node, flat }: the height and owner of the ground under the middle of a box, and whether it is flat there. */
+function groundOf({ objects, sampleHeight }, opts) {
+  const grounds = objects.filter((o) => o.isGround && o.valid && o.layer !== 'water');
+  const surfaces = createSurfaces();
+  return ({ min, max, center: [x, y, z] }) => {
     if (typeof sampleHeight === 'function') return { y: sampleHeight(x, z), flat: true };
-    let best = null;
-    for (const g of grounds) {
-      const { min, max } = g.worldBounds;
-      if (g === self || x < min[0] - 0.05 || x > max[0] + 0.05 || z < min[2] - 0.05 || z > max[2] + 0.05) continue;
-      if (!best || max[1] > best.y) best = { y: max[1], flat: max[1] - min[1] < 0.05 };
-    }
-    return best ?? { y: opts.groundY ?? 0, flat: false };
+    const here = groundUnder(grounds, surfaces, x, y, z);
+    if (!here) return { y: opts.groundY ?? 0, flat: false };
+    return {
+      ...here,
+      get flat() {
+        const corners = [min[0], max[0]].flatMap((cx) => [min[2], max[2]].map((cz) => surfaces.heightAt(here.node, cx, cz) ?? here.y));
+        return Math.max(here.y, ...corners) - Math.min(here.y, ...corners) < 0.05;
+      },
+    };
   };
 }
 
 function checkSupport({ objects }, { neighbours, grounded }, ground, lint) {
   const { groundTolerance = 0.04, floatThreshold = 0.08, contactTolerance = 0.05 } = lint.opts;
   const free = (o) => !o.isGround && !o.floatingAllowed;
+  const under = new Map(objects.map((o) => [o, o.isGround ? null : ground(o.worldBounds)]));
+  // Above hilly ground the two boxes meet long before the shapes do.
+  const isOver = (o, g) => under.get(o)?.node === g && o.worldBounds.min[1] > under.get(o).y + contactTolerance;
 
   for (let i = 0; i < objects.length; i++) {
     for (let j = i + 1; j < objects.length; j++) {
-      if (boxGap(objects[i].worldBounds, objects[j].worldBounds) > contactTolerance) continue;
+      if (boxGap(objects[i].worldBounds, objects[j].worldBounds) > contactTolerance || isOver(objects[i], objects[j]) || isOver(objects[j], objects[i])) continue;
       neighbours.get(objects[i]).add(objects[j]);
       neighbours.get(objects[j]).add(objects[i]);
     }
   }
   // Everything that stands on the ground, or is connected to something that does.
   const held = new Set(objects.filter((o) => {
-    if (!free(o) || o.instances || grounded.has(o.id)) return true;
-    const { y } = ground(o.worldBounds, o);
+    if (!free(o) || grounded.has(o.id)) return true;
+    const { y } = under.get(o);
     return o.worldBounds.min[1] <= y + groundTolerance && o.worldBounds.max[1] >= y - groundTolerance;
   }));
   for (const o of held) for (const next of neighbours.get(o)) held.add(next); // the loop also visits what it adds
 
   for (const o of objects.filter(free)) {
-    if (o.instances) {
-      checkInstances(o, ground, floatThreshold, lint);
-      continue;
-    }
-    const { y, flat } = ground(o.worldBounds, o);
+    const { y, flat } = under.get(o);
     const { min, max } = o.worldBounds;
     const gap = min[1] - y;
     const height = max[1] - min[1];
@@ -409,21 +417,8 @@ function checkSupport({ objects }, { neighbours, grounded }, ground, lint) {
   }
 }
 
-function checkInstances(o, ground, floatThreshold, lint) {
-  const boxes = [];
-  for (const [i, inst] of o.instances.entries()) {
-    const placed = readTransform(inst ?? {}, `Instance ${i} of "${o.id}"`, o.id, o.sourceTag, lint);
-    if (!placed) {
-      o.valid = false;
-      return;
-    }
-    boxes.push(transformBounds(o.localBounds, placed.matrix));
-  }
-  reportFloating(boxes, o, ground, floatThreshold, lint);
-}
-
 function reportFloating(boxes, owner, ground, floatThreshold, lint) {
-  const gaps = boxes.map((b) => b.min[1] - ground(b, owner).y).filter((gap) => gap > floatThreshold);
+  const gaps = boxes.map((b) => b.min[1] - ground(b).y).filter((gap) => gap > floatThreshold);
   if (gaps.length === 0) return;
   const highest = gaps.reduce((a, b) => Math.max(a, b));
   lint.add('warn', 'FLOATING_GEOMETRY', owner.id, `${gaps.length} of ${boxes.length} copies of "${owner.id}" float, up to ${highest.toFixed(3)}m above the ground`, 'Sample the ground height for each copy, or set floatingAllowed: true', owner.sourceTag);
@@ -592,21 +587,9 @@ const CAMERA_TAG = makeSourceTag('camera', { kind: 'camera' });
 
 /** Returns false when the camera cannot be used. */
 function checkCamera({ camera }, lint) {
-  if (!isObject(camera)) return true;
-  const { eye, target, near, far } = camera;
-  const fov = camera.fovDeg ?? camera.fov;
-  const before = lint.diagnostics.length;
-  const bad = (message, fixHint) => lint.add('error', 'CAMERA', 'camera', message, fixHint, CAMERA_TAG);
-  for (const k of ['eye', 'target']) {
-    if (camera[k] !== undefined && !isVec3(camera[k])) bad(`camera.${k} must be three finite numbers, got ${JSON.stringify(camera[k])}`, `Set camera.${k}: [x, y, z]`);
-  }
-  if (isVec3(eye) && isVec3(target) && Math.hypot(eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]) < 1e-6) {
-    bad(`Camera eye and target are both at [${Array.from(eye).join(', ')}], so it looks nowhere`, 'Move camera.eye away from camera.target');
-  }
-  if (fov !== undefined && !(fov > 0 && fov < 180)) bad(`Invalid camera fov ${fov}`, 'Set camera.fovDeg between 10 and 120');
-  if (near !== undefined && !(near > 0 && near < Infinity)) bad(`Invalid camera near ${near}`, 'Set camera.near above 0');
-  if (far !== undefined && !(far > (near ?? 0) && far < Infinity)) bad(`Invalid camera far ${far}`, 'Set camera.far above camera.near');
-  return lint.diagnostics.length === before;
+  const found = cameraProblems(camera);
+  for (const p of found) lint.report(p, CAMERA_TAG);
+  return found.every((p) => p.severity !== 'error');
 }
 
 /** Draw a small image on the CPU and look at what is visible. */
@@ -629,19 +612,20 @@ function checkFraming({ scene, camera, objects }, scatterLayers, lint) {
 
   const percent = coverage.sceneCoveragePercent;
   if (percent < 1) {
-    add('warn', 'CAMERA_EMPTY_FRAME', null, `The camera sees almost nothing (${percent.toFixed(2)}% of the image)`, 'Use camera.frameBounds(scene, 1.25), or check eye, target, near and far');
+    add('warn', 'CAMERA_EMPTY_FRAME', null, `The camera sees almost nothing (${percent.toFixed(2)}% of the image)`, 'Check eye, target, near and far of the camera, or leave the camera out: then the whole scene is framed');
   } else if (percent > 96) {
-    add(objects.some((o) => o.isGround) ? 'hint' : 'warn', 'CAMERA_OVERFILLED', null, `Geometry fills ${percent.toFixed(1)}% of the image; the camera may be inside an object`, 'Move the camera back or use camera.frameBounds(scene, 1.3)');
+    add(objects.some((o) => o.isGround) ? 'hint' : 'warn', 'CAMERA_OVERFILLED', null, `Geometry fills ${percent.toFixed(1)}% of the image; the camera may be inside an object`, 'Move camera.eye back, or leave the camera out: then the whole scene is framed');
   }
   if (coverage.objects.length > 64) return coverage;
   const grounds = new Set(objects.filter((o) => o.isGround).map((o) => o.id));
   for (const o of coverage.objects) {
     if (o.occluded) {
-      add('warn', 'OBJECT_OCCLUDED_OR_OFFSCREEN', o.id, `Object "${o.id}" has no visible pixels`, 'Move the camera, or whatever is in front of the object');
+      // Nobody chose the automatic view, so it says little about the scene.
+      add(camera ? 'warn' : 'hint', 'OBJECT_OCCLUDED_OR_OFFSCREEN', o.id, `Object "${o.id}" has no visible pixels${camera ? '' : ' when the whole scene is framed'}`, 'Move the camera, or whatever is in front of the object');
     } else if (o.tiny && !grounds.has(o.id)) {
       add('hint', 'OBJECT_TINY_COVERAGE', o.id, `Object "${o.id}" covers only ${o.percent.toFixed(2)}% of the image`, 'Move the camera closer if this object matters');
     } else if (o.clipped && o.clippedEdges.length >= 2 && !grounds.has(o.id)) {
-      add('hint', 'OBJECT_EDGE_CLIPPED', o.id, `Object "${o.id}" is cut off at the ${o.clippedEdges.join(', ')} edge`, 'Use more padding, for example camera.frameBounds(scene, 1.35)');
+      add('hint', 'OBJECT_EDGE_CLIPPED', o.id, `Object "${o.id}" is cut off at the ${o.clippedEdges.join(', ')} edge`, 'Move camera.eye back, or aim camera.target at the object');
     }
   }
   return coverage;
