@@ -35,3 +35,67 @@ test('a line strip is drawn without a mistake', async () => {
   assert.deepEqual(log.errors, []);
   r.dispose();
 });
+
+test('dispose() while the renderer starts leaves nothing on the graphics card, and init() says so', async () => {
+  let early = 0;
+  for (let wait = 0; wait < 80; wait += 2) {
+    // Every second time on a device of the caller, which dispose() leaves running.
+    const device = wait % 4 ? makeDevice() : null;
+    const r = new WebGpuCinemaRenderer(device ? { gpu: { adapter: {}, device } } : {}), count = devices.length, starting = r.init(canvas()).then(() => '', (e) => e.message);
+    for (let i = 0; i < wait; i++) await Promise.resolve();
+    r.dispose();
+    const why = await starting;
+    if (why) { early++; assert.match(why, /disposed while it was starting/); }
+    await tick(5);
+    for (const d of device ? [device] : devices.slice(count)) assert.equal(memory(d).bytes, 0, `disposed after ${wait} steps`);
+  }
+  assert.ok(early > 0);
+});
+
+test('a card lost while the renderer starts is replaced', async () => {
+  for (let wait = 0; wait < 60; wait += 3) {
+    const r = new WebGpuCinemaRenderer(), starting = r.init(canvas()), count = devices.length;
+    for (let i = 0; i < wait; i++) await Promise.resolve();
+    devices[count]?.lose({ reason: 'unknown', message: 'test' });
+    await starting; await r.setScene(one()); await settle(r);
+    assert.equal(Object.keys(drawn(r)).length, 1);
+    assert.deepEqual(log.errors, [], `lost after ${wait} steps`);
+    r.dispose();
+  }
+});
+
+test('a size, a scene and a custom pass given while the card is lost are there on the next one', async () => {
+  const r = await open(one());
+  let restored = 0; r.opts.onDeviceRestored = () => { restored++; };
+  await lose();
+  r.resize(200, 100);
+  const made = [];
+  r.addRenderPass({ id: 'mine', wgsl: '//', createResources: () => { made.push(devices.at(-1)); return {}; }, draw() {} });
+  const loading = r.setScene({ objects: [{ id: 'new', mesh: BALL }, { id: 'next', mesh: BALL }] });
+  r.resize(120, 80);
+  await r.whenTexturesReady();
+  assert.equal(restored, 1, 'whenTexturesReady() waits for the next card');
+  await loading;
+  assert.deepEqual([r.width, r.height], [120, 80]);
+  assert.deepEqual(Object.keys(drawn(r)).sort(), ['new', 'next'].map((id) => String(stablePickId(id))).sort());
+  assert.deepEqual(made, [devices.at(-1)]);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+test('a card lost while pictures load, and again while it is replaced, mixes nothing of two cards', async () => {
+  const r = await open(one({ id: 'm', baseColorTexture: picture(40) }));
+  for (let i = 0; i < 3; i++) {
+    r.setTexture('m', 'baseColor', picture(80 + i));
+    await lose();
+    r.addObject({ id: `o${i}`, mesh: BALL, material: 'm' }); r.setTAA(i % 2 === 0);
+    if (i === 1) { await tick(); await lose(); }
+    await r.whenTexturesReady();
+  }
+  assert.equal(r.getTelemetry().deviceLost, false);
+  await settle(r);
+  assert.equal(Object.keys(drawn(r)).length, 4);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+  for (const d of devices.slice(-4)) assert.equal(memory(d).bytes, 0);
+});

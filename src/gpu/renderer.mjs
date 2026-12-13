@@ -58,8 +58,8 @@ export class WebGpuCinemaRenderer {
     this._rt = {}; this._bg = {};
     this._hdri = this._hdriFallback = null; this._hdriLoad = 0; this._hdriOptions = {}; this._hdriReady = Promise.resolve(null);
     this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
-    this._frame = this._time = this._inFlight = 0; this._benchmarking = false; this._camera = null; this._shadowArea = null;
-    this._pickQueue = Promise.resolve(); this._recovering = false;
+    this._frame = this._time = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._shadowArea = null;
+    this._pickQueue = Promise.resolve(); this._recovery = null;
     this._lightData = new Float32Array(MAX_CLUSTER_LIGHTS * 16); this._lightMatrices = new Float32Array(MAX_LOCAL_SHADOWS * 16);
     this._lightsDirty = true; this._localShadows = 0;
     this._frameData = new ArrayBuffer(FRAME_UNIFORM_BYTES);
@@ -116,7 +116,19 @@ export class WebGpuCinemaRenderer {
     if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('WebGPU unavailable');
     this.canvas = canvas;
     this._readOptions(opts);
-    await this._boot(Math.max(1, opts.width ?? canvas.width ?? canvas.clientWidth ?? 1280), Math.max(1, opts.height ?? canvas.height ?? canvas.clientHeight ?? 720));
+    this.width = Math.max(1, opts.width ?? canvas.width ?? canvas.clientWidth ?? 1280); this.height = Math.max(1, opts.height ?? canvas.height ?? canvas.clientHeight ?? 720);
+    for (let left = 3; ; left--) {
+      this.deviceLost = false;
+      try {
+        await this._boot();
+        this._stillWanted();
+        if (!this.deviceLost) break;
+        throw new Error('[Gelatin4] The graphics card was lost while the renderer was starting.');
+      } catch (e) {
+        if (!this.deviceLost || this.disposed || left === 1) { this._free(); throw e; }
+        this.opts.gpu = null;
+      }
+    }
     this._world = this._makeWorld({ objects: [] });
     this._sync();
     this.initialized = true;
@@ -143,16 +155,21 @@ export class WebGpuCinemaRenderer {
     this._ownsDevice = true;
   }
 
-  /** Everything that lives on the graphics card and does not depend on the scene. */
-  async _boot(width, height) {
+  _stillWanted() { if (this.disposed) throw new Error('[Gelatin4] The renderer was disposed while it was starting.'); }
+
+  /** Everything that lives on the graphics card and does not depend on the scene. Until it is done there are no `_pipes`. */
+  async _boot() {
+    this._textures?.dispose(); this._textures = this._pipes = null; this._rt = {}; this._inFlight = 0;
     await this._openDevice();
+    this._stillWanted();
     const d = this.device, s = this._settings;
     d.lost.then((info) => {
       if (this.disposed || this.device !== d) return;
       this.deviceLost = true; this.initialized = false;
       console.warn('[Gelatin4] WebGPU device lost:', info.reason, info.message);
       this.opts.onDeviceLost?.(info);
-      this._recover();
+      // Without a scene, init() is still at work and starts again itself.
+      if (this._world) this._recovery ??= this._recover().finally(() => { this._recovery = null; });
     });
     const most = d.limits?.maxTextureDimension2D ?? 8192;
     if (s.shadows && s.shadowSize > most) warnOnce(`shadowSize ${s.shadowSize} is more than this graphics card allows; ${most} is used.`);
@@ -192,19 +209,21 @@ export class WebGpuCinemaRenderer {
     this._sunShadow = this._texture(this._shadowSize, this._shadowSize, 'depth32float', DEPTH, 1, 2);
     this._localShadow = this._texture(1, 1, 'depth32float', DEPTH);
     this._sunSlices = this._slices(this._sunShadow, 2); this._localShadowSlices = null;
-    this._lightsDirty = true; this._localShadows = 0; this._rt = {}; this._prevViewProj = null;
+    this._lightsDirty = true; this._localShadows = 0; this._prevViewProj = null;
 
-    this._pipes = new Pipelines(d, { msaa: s.msaa, swapFormat: this.swapFormat, onReady: () => this.opts.onNeedsFrame?.() });
-    const first = ['sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp', ...(this.opts.prewarmPipelines ?? []).filter((k) => k in this._pipes.described)];
+    const pipes = new Pipelines(d, { msaa: s.msaa, swapFormat: this.swapFormat, onReady: () => this.opts.onNeedsFrame?.() });
+    const first = ['sky', 'pO', 'bBr', 'bDn', 'bUp', 'comp', ...(this.opts.prewarmPipelines ?? []).filter((k) => k in pipes.described)];
     if (s.shadows) first.push('shO');
     if (s.msaa > 1) first.push('dRes');
     if (s.ssao || s.ssgi) first.push('sGen', 'sBlr');
     if (s.ssr) first.push('ssr');
     if (s.taa) first.push('taa');
-    const [baker] = await Promise.all([baking, this._pipes.ensure([...new Set(first)])]);
+    const [baker] = await Promise.all([baking, pipes.ensure([...new Set(first)])]);
     this.pbrBaker = baker;
+    this._stillWanted();
+    this._pipes = pipes;
     this._textures = new MaterialTextures(d, baker, { lazyBase: Array.isArray(this.opts.pbrLayers), onReady: () => { this._world.texturesDirty = true; this.opts.onNeedsFrame?.(); } });
-    this.resize(width, height);
+    this.resize(this.width, this.height);
   }
 
   _makeWorld(scene) {
@@ -220,29 +239,24 @@ export class WebGpuCinemaRenderer {
    * while it was away count too.
    */
   async _recover() {
-    if (this._recovering) return;
-    this._recovering = true;
-    try {
-      for (let left = 3; left > 0 && this.deviceLost && !this.disposed; left--) {
-        try {
-          const old = this._world;
-          this.opts.gpu = null; this.deviceLost = false;
-          await this._boot(this.width, this.height);
-          if (this.disposed) { this._freeDevice(); return; }
-          this._world = this._makeWorld(old.scene);
-          const loading = this._sync(), hdri = this._loadHdri();
-          for (const kind of KINDS) for (const { desc } of [...this._passes[kind].values()]) this._addPass(kind, desc);
-          await Promise.all([loading, hdri, this.whenTexturesReady()]);
-          if (this.deviceLost) continue;
-          this.initialized = true;
-          this.opts.onDeviceRestored?.();
-          if (this._camera) this.render(this._camera, this._time, { force: true });
-        } catch (e) {
-          this.deviceLost = true;
-          console.error('[Gelatin4] WebGPU device recovery failed:', e);
-        }
+    for (let left = 3; left > 0 && this.deviceLost && !this.disposed; left--) {
+      try {
+        this.opts.gpu = null; this.deviceLost = false;
+        await this._boot();
+        this._world = this._makeWorld(this._world.scene);
+        const loading = this._sync(), hdri = this._loadHdri();
+        for (const kind of KINDS) for (const { desc } of [...this._passes[kind].values()]) this._addPass(kind, desc);
+        await Promise.all([loading, hdri, this._loaded()]);
+        if (this.deviceLost || this.disposed) continue;
+        this.initialized = true;
+        this.opts.onDeviceRestored?.();
+        if (this._camera) this.render(this._camera, this._time, { force: true });
+      } catch (e) {
+        if (this.disposed) { this._free(); return; }
+        this.deviceLost = true;
+        console.error('[Gelatin4] WebGPU device recovery failed:', e);
       }
-    } finally { this._recovering = false; }
+    }
   }
 
   // --- settings ---
@@ -277,7 +291,7 @@ export class WebGpuCinemaRenderer {
     if (!this._textures || !source) { if (this._hdri) use(null); return (this._hdriReady = Promise.resolve(null)); }
     return (this._hdriReady = createHdriEnvironment(device, source, { keepBg: true, ...this._hdriOptions }).then(use, (e) => {
       console.error('[Gelatin4] HDRI load failed:', e);
-      this._textures.errors.push({ materialId: '', slot: 'hdri', url: typeof source === 'string' ? source : null, error: `HDRI load failed: ${e.message}` });
+      this._textures?.errors.push({ materialId: '', slot: 'hdri', url: typeof source === 'string' ? source : null, error: `HDRI load failed: ${e.message}` });
       return null;
     }));
   }
@@ -323,8 +337,14 @@ export class WebGpuCinemaRenderer {
 
   /** Show `input`. Resolves when its shaders are compiled; pictures can arrive later, see whenTexturesReady(). */
   setScene(input) {
-    if (!this.initialized) throw new Error('setScene before init');
+    if (!this._world || this.disposed) throw new Error(`setScene ${this.disposed ? 'after dispose' : 'before init'}`);
     const scene = asScene(input), env = normalizeEnvironment(scene.environment ?? this.opts.environment);
+    if (!this.initialized) {
+      // The graphics card is lost. Edits go to this scene from now on, and the next card starts with it.
+      this._world = new GpuScene(scene, this._world);
+      this._applyEnvironment(env); this.setLights(scene.lights);
+      return Promise.resolve(this._recovery);
+    }
     this._world.dispose(); this._textures.restart();
     try { this._world = this._makeWorld(scene); } catch (e) { this._world = this._makeWorld({ objects: [] }); this._sync(); throw e; }
     this._applyEnvironment(env); this.setLights(scene.lights);
@@ -344,8 +364,9 @@ export class WebGpuCinemaRenderer {
   }
 
   /** Resolves when every picture and shader the scene needs is there. */
-  whenTexturesReady() {
-    if (!this._world || this.deviceLost) return Promise.resolve();
+  whenTexturesReady() { return this._recovery ? this._recovery.then(() => this.whenTexturesReady()) : this._loaded(); }
+  _loaded() {
+    if (!this._world || !this._pipes || this.deviceLost) return Promise.resolve();
     const loading = this._sync();
     return Promise.all([loading, this._textures.ready, this._pipes.idle()]).then(() => { if (!this.disposed) this._sync(); });
   }
@@ -459,7 +480,7 @@ export class WebGpuCinemaRenderer {
     if (w === this.width && h === this.height && this._rt.h) return;
     this.width = w; this.height = h;
     if (this.canvas) { if (this.canvas.width !== w) this.canvas.width = w; if (this.canvas.height !== h) this.canvas.height = h; }
-    if (!this._pipes || this.deviceLost) return;
+    if (!this._pipes || this.deviceLost || this.disposed) return;
     this._freeTargets();
     const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
     const msaa = this._settings.msaa;
@@ -489,7 +510,8 @@ export class WebGpuCinemaRenderer {
   /** Make every bind group again. Needed after a buffer or texture they hold was replaced. */
   _bind() {
     const rt = this._rt, w = this._world;
-    if (!rt.h || !w?.instances.buffer) return;
+    // While a lost graphics card is replaced, the scene still belongs to the old one.
+    if (!rt.h || !w?.instances.buffer || w.device !== this.device) return;
     const l = this._pipes.layouts, g = (layout, ...resources) => this._group(l[layout], resources), part = (buffer, slot, size) => ({ buffer, offset: slot * 256, size });
     const frame = { buffer: this._frameBuffer }, materials = { buffer: w.materials.buffer }, ext = { buffer: w.materialExt.buffer };
     const { main, ext: apart } = this._textures.views(), plain = this._plain;
@@ -519,13 +541,19 @@ export class WebGpuCinemaRenderer {
 
   _addPass(kind, idOrDesc, opts) {
     const name = `add${kind[0].toUpperCase()}${kind.slice(1)}Pass`;
-    if (!this._pipes) throw new Error(`[Gelatin4] ${name} before init`);
-    const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = this.device, l = this._pipes.layouts;
+    if (!this._world) throw new Error(`[Gelatin4] ${name} before init`);
+    const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = this.device, l = this._pipes?.layouts;
     if (!desc?.id || (kind !== 'pick' && !desc.wgsl)) throw new Error(`[Gelatin4] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
     this._dropPass(kind, desc.id);
+    if (!l) {
+      // The graphics card is lost; _recover() makes the pass on the next one.
+      const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
+      this._passes[kind].set(desc.id, waiting);
+      return waiting;
+    }
     const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
     const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
-    let pipeline = desc.pipeline ?? null, own = null, module = null;
+    let pipeline = desc.pipeline ?? null, own = null, module = null, problem = null;
     if (desc.wgsl && !pipeline) {
       d.pushErrorScope?.('validation');
       module = d.createShaderModule({ code: desc.wgsl });
@@ -546,6 +574,8 @@ export class WebGpuCinemaRenderer {
       }
       // A shader without resources of its own has no such group.
       if (!own) try { own = pipeline.getBindGroupLayout(first ? 1 : 0); } catch { own = null; }
+      // Ask now, so that a mistake in createResources() below is not taken for one in the shader.
+      problem = shaderProblem(d, module);
     }
     const entry = {
       id: desc.id, kind, desc, pipeline, bindGroupLayout: own, broken: false, stage: desc.stage === 'transparent' ? 'transparent' : 'postOpaque', depthWrite: Boolean(desc.depthWrite),
@@ -556,7 +586,7 @@ export class WebGpuCinemaRenderer {
         mainSceneBindGroup: this._bg.mainScene, msaa: this._settings.msaa, renderer: this,
       }) ?? {},
     };
-    if (module) shaderProblem(d, module).then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin4] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
+    problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin4] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
     this._passes[kind].set(desc.id, entry);
     return entry;
   }
@@ -957,7 +987,8 @@ export class WebGpuCinemaRenderer {
     p.end();
     enc.copyTextureToBuffer({ texture: rt.pk, origin: [x, y, 0] }, { buffer, bytesPerRow: 256 }, [1, 1, 1]);
     d.queue.submit([enc.finish()]);
-    try { await buffer.mapAsync(GPUMapMode.READ); } catch (e) { if (blocked()) return miss(blocked()); throw e; }
+    // Only dispose() and the loss of the graphics card can stop this, and the news of a loss may come later.
+    try { await buffer.mapAsync(GPUMapMode.READ); } catch { return miss(blocked() ?? 'the graphics card is lost'); }
     const pickId = new Uint32Array(buffer.getMappedRange(0, 4))[0];
     buffer.unmap();
     if (!pickId) return miss();
@@ -979,7 +1010,7 @@ export class WebGpuCinemaRenderer {
       drawCalls: c.drawCalls, triangles: c.triangles, totalInstances: w?.instanceCount ?? 0, culledInstances: c.culledInstances,
       batches: w?.lists ? ['main', 'water', 'glass', 'blend'].reduce((n, k) => n + w.lists[k].length, w.scatter.length) : 0,
       customPasses: KINDS.reduce((n, k) => n + this._passes[k].size, 0), vramEstimateMB: Number(((targets + pictures + (w?.bytes ?? 0)) / 1048576).toFixed(2)), aovMode: AOV_NAMES[s.aov],
-      msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: s.ssr, taa: s.taa, hdri: Boolean(this._hdri), shadowCascades: 2, deviceLost: this.deviceLost || this._recovering,
+      msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: s.ssr, taa: s.taa, hdri: Boolean(this._hdri), shadowCascades: 2, deviceLost: this.deviceLost || Boolean(this._recovery),
     };
   }
 
@@ -1008,6 +1039,9 @@ export class WebGpuCinemaRenderer {
   dispose() {
     if (this.disposed) return;
     this.disposed = true; this.initialized = false;
+    this._free();
+  }
+  _free() {
     this.clearCustomPasses(); this._shadowBounds.clear();
     this._world?.dispose(); this._textures?.dispose(); this._freeTargets();
     destroyAll([
