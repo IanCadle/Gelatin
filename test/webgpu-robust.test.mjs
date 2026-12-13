@@ -99,3 +99,44 @@ test('a card lost while pictures load, and again while it is replaced, mixes not
   r.dispose();
   for (const d of devices.slice(-4)) assert.equal(memory(d).bytes, 0);
 });
+
+test('whenTexturesReady() waits for a picture that began to load for the scene before', async () => {
+  let arrive; const real = globalThis.createImageBitmap, realFetch = globalThis.fetch;
+  globalThis.fetch = () => new Promise((r) => { arrive = () => r({ ok: true, status: 200, blob: async () => ({}) }); });
+  globalThis.createImageBitmap = async () => ({ width: 16, height: 16, close() {} });
+  try {
+    const r = new WebGpuCinemaRenderer({ environment: 'studio' });
+    await r.init(canvas());
+    await r.setScene(one({ baseColorTexture: 'http://x.test/a.png' }));
+    await r.setScene(one({ baseColorTexture: 'http://x.test/a.png' }));
+    let ready = false; const waiting = r.whenTexturesReady().then(() => { ready = true; });
+    await tick(5);
+    assert.equal(ready, false);
+    arrive(); await waiting;
+    r.dispose();
+  } finally { globalThis.createImageBitmap = real; globalThis.fetch = realFetch; }
+});
+
+test('a texture of a lost graphics card is refused by name, and a new one works', async () => {
+  const r = await open(one({ id: 'm' }));
+  r.setTexture('m', 'baseColorTexture', onCard()); await settle(r);
+  await lose(); await r.whenTexturesReady(); await settle(r);
+  assert.deepEqual(log.errors, []);
+  warned(/baseColorTexture.*"m".*another graphics device/);
+  assert.equal(r.getLoadErrors().length, 1);
+  assert.equal(r.setTexture('m', 'baseColorTexture', onCard()), true);
+  await settle(r);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+});
+
+test('the caller can destroy its texture after giving it to a material', async () => {
+  const r = await open(one({ id: 'm' })), given = onCard();
+  r.setTexture('m', 'baseColorTexture', given); await settle(r);
+  given.destroy();
+  for (let i = 0; i < 40; i++) r.addObject({ id: `p${i}`, mesh: BALL, material: { id: `p${i}`, baseColorTexture: picture(i) } });
+  await settle(r); // more layers: the arrays are made again
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+  assert.equal(memory(devices.at(-1)).bytes, 0);
+});

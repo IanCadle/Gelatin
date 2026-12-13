@@ -6,7 +6,7 @@ import { createDefaultHdriFallback, createHdriEnvironment } from './hdri.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
-import { MaterialTextures, TEXTURE_SLOTS } from './material-textures.mjs';
+import { homeOf, MaterialTextures, TEXTURE_SLOTS } from './material-textures.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { BLEND, Pipelines, shaderProblem } from './pipelines.mjs';
 import { hint } from './scene-records.mjs';
@@ -69,7 +69,7 @@ export class WebGpuCinemaRenderer {
     this._viewProj = new Float32Array(16); this._steadyViewProj = new Float32Array(16); this._prevViewProj = null; this._invViewProj = new Float32Array(16);
     this._sunMatrices = [new Float32Array(16), new Float32Array(16)]; this._sunPlanes = [new Float32Array(24), new Float32Array(24)];
     this._frustum = new Float32Array(24);
-    this._times = new FrameTimes(); this._readingBack = this._aside = false; this._targets = new WeakMap();
+    this._times = new FrameTimes(); this._readingBack = this._aside = false;
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
   }
 
@@ -919,11 +919,11 @@ export class WebGpuCinemaRenderer {
   renderToTexture(camera, time = this._time, { width = 512, height = 512, texture = null } = {}) {
     if (!this.initialized || this.disposed || this.deviceLost) return null;
     const size = [width, height].map((v) => clamp(Math.round(v) || 1, 1, this.device.limits?.maxTextureDimension2D ?? 8192));
-    let to = this._targets.get(texture) === this.device && texture.width === size[0] && texture.height === size[1] ? texture : null;
+    let to = homeOf.get(texture) === this.device && texture.width === size[0] && texture.height === size[1] ? texture : null;
     if (!to) {
       texture?.destroy();
       to = this.device.createTexture({ size, format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
-      this._targets.set(to, this.device);
+      homeOf.set(to, this.device);
     }
     const main = this._camera, steady = this._steadyViewProj.slice(), previous = this._prevViewProj?.slice() ?? null;
     this._aside = true;
