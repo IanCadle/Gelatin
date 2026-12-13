@@ -2,9 +2,9 @@
 // the result is checked. The solver, the IR and the linter all read this table.
 
 import { clamp, vec3 } from '../core/index.mjs';
-import { obbDistance, obbTopAt } from './boxes.mjs';
+import { moveToGap, obbDistance, topNormal } from './boxes.mjs';
 import {
-  AXIS_INDEX, angleBetween, axisOf, compose, headingOf, intoFrame, intoWorld, rotationOf, spinAbout, standOn,
+  AXIS_INDEX, angleBetween, axisOf, compose, headingOf, intoFrame, intoWorld, rotationOf, spinAbout,
   turnBetween, unit, wrapPi,
 } from './frames.mjs';
 import { computeGearRatioAngle, computeTangentGearPose } from './gears.mjs';
@@ -27,12 +27,14 @@ function groundAt(env, x, z) {
   return isNumber(h) ? h : null;
 }
 
-function groundNormalAt(env, x, z) {
-  if (typeof env.sampleNormal === 'function') return vec3.normalize(env.sampleNormal(x, z));
+// Upward normal measured from the heights alone, scaled to rise by 1
+function slopeAt(env, x, z) {
   const e = 0.05;
   const h = (dx, dz) => groundAt(env, x + dx, z + dz) ?? groundAt(env, x, z) ?? 0;
-  return vec3.normalize([h(-e, 0) - h(e, 0), 2 * e, h(0, -e) - h(0, e)]);
+  return [(h(-e, 0) - h(e, 0)) / (2 * e), 1, (h(0, -e) - h(0, e)) / (2 * e)];
 }
+
+const groundNormalAt = (env, x, z) => vec3.normalize(typeof env.sampleNormal === 'function' ? env.sampleNormal(x, z) : slopeAt(env, x, z));
 
 /** World position a resolved reference points at, or null while its socket does not exist. */
 export function anchorPosition(at, s) {
@@ -43,6 +45,18 @@ export function anchorPosition(at, s) {
 
 // From the node's lowest point up to its origin
 const lift = (n) => n.pos[1] - n.worldBounds.min[1];
+
+// A claim holds its subject on planes. Each says how far the subject still has to go (`step`) in the direction `way`,
+// and which way the plane it has to reach faces there (`normal`, scaled so that normal . way = 1).
+const planeThrough = (way, point, n) => ({ way, normal: way, step: vec3.dot(way, vec3.sub(point, n.pos)) });
+
+/** The planes a claim holds: its own list, or the world axes its rule controls. */
+export const planesOf = (r, claim, n) => claim.hold ?? r.row.axes(r).map((i) => planeThrough(unit(i), claim.at, n));
+
+/** The two directions across an axle, and the axle itself when something says where along it. */
+const axlePlanes = (tilt, i, at, n, { across = true, along }) => [
+  ...(across ? [(i + 1) % 3, (i + 2) % 3] : []), ...(along ? [i] : []),
+].map((k) => planeThrough(axisOf(tilt, k), at, n));
 
 // ---------------------------------------------------------------------------
 // Turning. `o` collects one node's orientation: its `own` Euler angles, inside a `frame` when something tilts it,
@@ -62,6 +76,8 @@ function holdAll(o, frame, own, r) {
   o.own = own;
   o.held = [r, r, r];
 }
+
+const headingError = ({ target }, n) => Math.abs(wrapPi(headingOf(n.rot) - headingOf(target.rot)));
 
 // Upside down, the front points the other way for the same yaw.
 const holdHeading = (o, heading, r) => holdAngle(o, 1, heading + (Math.cos(o.own[0]) < 0 ? Math.PI : 0), r);
@@ -196,19 +212,20 @@ function driven({ c, target }, n) {
 }
 
 // ---------------------------------------------------------------------------
-// clearance and avoid: they hold nothing. In 'resolve' mode they slide the subject along axes no other rule holds.
+// clearance and avoid: they hold nothing. In 'resolve' mode they slide the subject where no other rule holds it.
 // ---------------------------------------------------------------------------
 const keepApart = {
   references: { target: NODE },
   options: { minDistance: NOT_NEGATIVE, mode: oneOf('check', 'resolve') },
   follows: (c) => c.mode === 'resolve',
-  push({ c, target }, n, free) {
+  push({ c, target }, n, held) {
     const need = c.minDistance ?? 0.5;
     const now = obbDistance(target.obb, n.obb);
-    if (c.mode !== 'resolve' || now.distance >= need - 1e-9 || !free.some(Boolean)) return null;
-    const along = (v) => ALL.map((i) => (free[i] ? v[i] : 0));
+    if (c.mode !== 'resolve' || now.distance >= need - 1e-9 || held.length > 2) return null;
+    const along = (v) => held.reduce((left, d) => vec3.sub(left, vec3.scale(d, vec3.dot(d, v))), v);
     const apart = vec3.sub(n.obb.center, target.obb.center);
-    const way = vec3.normalize([along(now.direction), along(apart)].find((v) => vec3.len(v) > 1e-6) ?? unit(free.indexOf(true)));
+    const way = vec3.normalize([along(now.direction), along(apart)].find((v) => vec3.len(v) > 1e-6)
+      ?? ALL.map((i) => along(unit(i))).find((v) => vec3.len(v) > 0.5));
     // The gap along a straight line is convex, so stepping by its slope lands on the first place that is clear.
     const far = need + vec3.len(apart) + vec3.len(n.obb.halfExtents) + vec3.len(target.obb.halfExtents);
     let step = 0, gap = now;
@@ -254,12 +271,14 @@ const keepApart = {
 //   touches     the pair is meant to touch, so contact is not an overlap
 //   aims        its turn depends on where the subject ends up
 //   follows     false when it only looks at the target and never moves with it
-//   axes        world axes whose position it controls. On any other axis its claim is only a default
-//   holds       the same, where it takes the solved target to know
+//   axes        world axes whose position it controls, as far as can be told before solving
 //   sameAxis    each axis depends only on the same axis of the target
+//   targetAxes  its axes are the target's own, so a target that gets turned changes them
 //   turn        set the orientation
-//   claim       where the subject's origin belongs on axis `i` (x and z are settled before y), or null
-//   push        a last move along axes nothing holds
+//   claim       where the subject belongs from where it is now, or null. `at` is the spot it would choose (null on axes
+//               it has no opinion on) and `hold` the planes it insists on: its `axes` through `at` when left out.
+//               Anything in `at` that is not held is only a default
+//   push        a last move in directions nothing holds (`held` lists the others, at right angles to each other)
 //   turned      radians between the orientation and what the rule wants
 //   check       anything else worth reporting. Position and orientation are checked from claim and turned
 // ---------------------------------------------------------------------------
@@ -314,7 +333,7 @@ export const RULES = {
       });
       holdAll(o, null, [pitch, yaw, 0], r);
     },
-    claim: (r, { spanFrame: f }, s, i) => f.deckTopCenter[i] - f.up[i] * f.thickness * 0.5,
+    claim: (r, { spanFrame: f }) => ({ at: vec3.sub(f.deckTopCenter, vec3.scale(f.up, f.thickness * 0.5)) }),
     turned: (r, n) => turnBetween(rotationOf(n.rot), rotationOf([n.spanFrame.pitch, n.spanFrame.yaw, 0])),
     check({ c }, { id, spanFrame: f }, s, out) {
       if ((c.slopePitch ? f.spanLength3D : f.horizLength) < 1e-6) {
@@ -350,9 +369,9 @@ export const RULES = {
       return target ? [rotationOf(target.rot), only(i, angle)] : [null, home.rot.map((a, k) => (k === i ? angle : a))];
     },
     turn: (r, n, s, o) => holdAll(o, ...RULES.revolute.hinge(r), r),
-    claim({ c, refs, target }, n, s, i) {
+    claim({ c, refs, target }, n, s) {
       const pivot = c.pivot ?? (target ? anchorPosition(refs.target, s) : [0, 0, 0]);
-      return pivot[i] + intoWorld(rotationOf(n.rot), c.armOffset ?? [0, 0, 0])[i];
+      return { at: vec3.add(pivot, intoWorld(rotationOf(n.rot), c.armOffset ?? [0, 0, 0])) };
     },
     turned(r, n) {
       const [frame, own] = RULES.revolute.hinge(r);
@@ -369,11 +388,6 @@ export const RULES = {
     touches: true,
     aims: (c) => c.theta === undefined,
     axes: () => ALL,
-    // Without theta any place around the target will do, so other rules may choose it.
-    holds(r, n, i) {
-      const { axis } = spinAbout(r.target.rot, tangentAxis(r, n));
-      return (Math.abs(axis[i]) > 0.9999 ? r.c.axialOffset : r.c.theta) !== undefined;
-    },
     turn(r, n, s, o) {
       const { i, along, pose, radiusA, radiusB, teethA, teethB } = gearPair(r, n);
       shareAxle(o, n, r.home, i, along);
@@ -384,9 +398,12 @@ export const RULES = {
         teethA, teethB, radiusA, radiusB,
       };
     },
-    claim(r, n, s, i) {
-      const { along, pose } = gearPair(r, n, r.c.theta ?? 0);
-      return r.target.pos[i] + intoWorld(along.tilt, pose.posB)[i];
+    // Without theta any place around the target will do, so other rules may choose it.
+    claim(r, n) {
+      const { c, target } = r;
+      const { i, along, pose } = gearPair(r, n, c.theta ?? 0);
+      const at = vec3.add(target.pos, intoWorld(along.tilt, pose.posB));
+      return { at, hold: axlePlanes(along.tilt, i, at, n, { across: c.theta !== undefined, along: c.axialOffset !== undefined }) };
     },
     turned(r, n) {
       const i = tangentAxis(r, n);
@@ -401,18 +418,18 @@ export const RULES = {
     clash: (c) => (c.phase !== undefined && !c.lockRotation ? 'phase needs lockRotation: true' : null),
     touches: true,
     axes: () => ALL,
-    // Without axialOffset another rule may slide it along an axle that follows a world axis.
-    holds: (r, n, i) => r.c.axialOffset !== undefined
-      || Math.abs(spinAbout(r.target.rot, coaxialAxis(r, n)).axis[i]) < 0.9999,
     turn(r, n, s, o) {
       const i = coaxialAxis(r, n);
       if (r.c.lockRotation) holdAll(o, rotationOf(r.target.rot), only(i, r.c.phase ?? 0), r);
       else shareAxle(o, n, r.home, i, spinAbout(r.target.rot, i));
     },
-    claim(r, n, s, i) {
+    // Without axialOffset another rule may slide it along the axle, whichever way the axle leans.
+    claim(r, n) {
       const { c, target, home } = r;
-      const { axis } = spinAbout(target.rot, coaxialAxis(r, n));
-      return target.pos[i] + axis[i] * (c.axialOffset ?? vec3.dot(vec3.sub(home.pos, target.pos), axis));
+      const i = coaxialAxis(r, n);
+      const { axis, tilt } = spinAbout(target.rot, i);
+      const at = vec3.add(target.pos, vec3.scale(axis, c.axialOffset ?? vec3.dot(vec3.sub(home.pos, target.pos), axis)));
+      return { at, hold: axlePlanes(tilt, i, at, n, { along: c.axialOffset !== undefined }) };
     },
     turned(r, n) {
       const { c, target, home } = r;
@@ -423,45 +440,87 @@ export const RULES = {
     },
   },
 
+  // Sides and offsets are the target's own: '+z' is its front face, wherever that points once the target is turned.
   against: {
     references: { target: NODE },
-    options: { side: oneOf('+x', '-x', '+y', '-y', '+z', '-z'), gap: NUMBER, offset: VEC3 },
+    options: { side: oneOf('+x', '-x', '+y', '-y', '+z', '-z'), gap: NUMBER, offset: VEC3, alignYaw: BOOLEAN },
     touches: true,
     sameAxis: true,
-    axes: (c) => ALL.filter((i) => i === AXIS_INDEX[(c.side ?? '+x')[1]] || c.offset?.[i]),
-    claim({ c, target }, n, s, i) {
-      const [sign, axis] = c.side ?? '+x', { min, max, center } = target.worldBounds;
-      const off = c.offset?.[i] ?? 0, gap = c.gap ?? 0;
-      if (i !== AXIS_INDEX[axis]) return center[i] + off;
-      return sign === '+'
-        ? max[i] + gap + off + n.pos[i] - n.worldBounds.min[i]
-        : min[i] - gap + off + n.pos[i] - n.worldBounds.max[i];
+    targetAxes: true,
+    // None when the target is turned off the world axes: then a circle shows as rules that never settle.
+    axes({ c, target }) {
+      const own = ALL.filter((i) => i === AXIS_INDEX[(c.side ?? '+x')[1]] || c.offset?.[i]);
+      const world = own.map((i) => ALL.find((k) => Math.abs(target.obb.axes[i][k]) > 1 - 1e-9));
+      return world.includes(undefined) ? [] : world;
+    },
+    // Something nobody has turned stands flush, unless another rule turns it. alignYaw insists, or rules it out.
+    turn(r, n, s, o) {
+      const { c, target, home } = r;
+      if (c.alignYaw) holdHeading(o, headingOf(target.rot), r);
+      else if (c.alignYaw === undefined && home.rot.every((a) => a === 0)) o.flush ??= headingOf(target.rot);
+    },
+    // Move out from the face until the real shapes are `gap` apart. A negative gap sinks it in from where they touch.
+    reach({ c, target }, n) {
+      const [sign, name] = c.side ?? '+x', face = AXIS_INDEX[name], out = sign === '+' ? 1 : -1;
+      const way = vec3.scale(target.obb.axes[face], out);
+      const gap = (c.gap ?? 0) + out * (c.offset?.[face] ?? 0);
+      const { step, normal, miss } = moveToGap(target.obb, n.obb, way, Math.max(gap, 0));
+      return { face, way, normal, step: step + Math.min(gap, 0), miss };
+    },
+    claim(r, n) {
+      const { center, axes } = r.target.obb, offset = r.c.offset ?? [0, 0, 0];
+      const { face, way, normal, step } = RULES.against.reach(r, n);
+      const along = ALL.filter((i) => i !== face);
+      const spot = along.reduce((p, i) => vec3.add(p, vec3.scale(axes[i], offset[i])), center);
+      const at = vec3.add(spot, vec3.scale(way, vec3.dot(normal, vec3.sub(n.pos, spot)) + step));
+      return { at, hold: [{ way, normal, step }, ...along.filter((i) => offset[i]).map((i) => planeThrough(axes[i], spot, n))] };
+    },
+    turned: (r, n) => (r.c.alignYaw ? headingError(r, n) : 0),
+    check(r, n, s, out) {
+      const { way, miss } = RULES.against.reach(r, n);
+      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is beside that face, ${miss.toFixed(4)}m from "${r.target.id}" at the closest` });
+      const degrees = Math.min(...n.obb.axes.map((a) => angleBetween(a, way)).map((a) => Math.min(a, Math.PI - a))) * 180 / Math.PI;
+      if (degrees > 0.1) {
+        out.diagnostic({
+          kind: 'against_not_flush',
+          subject: n.id,
+          target: r.target.id,
+          degrees,
+          message: `${r.label} touches at a corner or edge: "${n.id}" is turned ${degrees.toFixed(1)} degrees from that face of "${r.target.id}"`,
+        });
+      }
     },
   },
 
   on: {
     references: { target: NODE },
-    options: { socket: STRING, uv: VEC2, offset: VEC3, alignYaw: BOOLEAN },
+    options: { socket: STRING, uv: VEC2, offset: VEC3, alignYaw: BOOLEAN, alignToNormal: BOOLEAN },
     clash: (c) => (c.socket && c.uv ? 'socket and uv both pick the spot; keep one' : null),
     touches: true,
-    axes: (c) => ALL.filter((i) => i === 1 || c.socket || c.uv || c.offset?.[i]),
+    axes: ({ c }) => ALL.filter((i) => i === 1 || c.socket || c.uv || c.offset?.[i]),
     turn(r, n, s, o) {
       if (r.c.alignYaw) holdHeading(o, headingOf(r.target.rot), r);
+      if (r.c.alignToNormal) o.slope ??= topNormal(r.target.obb);
     },
-    claim({ c, refs, target }, n, s, i) {
-      const off = c.offset?.[i] ?? 0;
-      if (c.socket) return anchorPosition(refs.target, s)[i] + off + (i === 1 ? lift(n) : 0);
-      if (i === 1) return obbTopAt(target.obb, n.pos[0], n.pos[2]) + off + lift(n);
-      if (!c.uv) return target.worldBounds.center[i] + off;
+    // Lower it until the real shapes touch, so nothing is sunk into a slope. A socket is a spot, not a shape.
+    claim(r, n, s) {
+      const { c, refs, target } = r;
+      const offset = c.offset ?? [0, 0, 0];
+      if (c.socket) return { at: vec3.add(vec3.add(anchorPosition(refs.target, s), offset), [0, lift(n), 0]) };
       const { min, max, size } = target.localBounds;
-      return intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]])[i] + off;
+      const spot = c.uv ? intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]]) : target.obb.center;
+      const { step, normal } = moveToGap(target.obb, n.obb, unit(1), 0);
+      const at = [spot[0] + offset[0], n.pos[1] + step + offset[1], spot[2] + offset[2]];
+      return { at, hold: RULES.on.axes(r).map((i) => (i === 1 ? { way: unit(1), normal, step: step + offset[1] } : planeThrough(unit(i), at, n))) };
     },
-    turned: ({ c, target }, n) => (c.alignYaw ? Math.abs(wrapPi(headingOf(n.rot) - headingOf(target.rot))) : 0),
+    turned: (r, n) => Math.max(
+      r.c.alignYaw ? headingError(r, n) : 0,
+      r.c.alignToNormal ? angleBetween(axisOf(rotationOf(n.rot), 1), topNormal(r.target.obb)) : 0,
+    ),
     check({ c, target }, n, s, out) {
       if (c.socket) return;
-      const t = target.worldBounds, b = n.worldBounds;
-      const beside = Math.max(...[0, 2].map((i) => Math.max(t.min[i] - b.max[i], b.min[i] - t.max[i])));
-      out.unsatisfied({ meters: beside, text: `it is ${beside.toFixed(4)}m to the side of "${target.id}", over nothing` });
+      const { miss } = moveToGap(target.obb, n.obb, unit(1), 0);
+      if (miss !== null) out.unsatisfied({ meters: miss, text: `it is ${miss.toFixed(4)}m to the side of "${target.id}", over nothing` });
     },
   },
 
@@ -471,15 +530,16 @@ export const RULES = {
     aims: (c) => c.alignToNormal === true,
     axes: () => [1],
     turn(r, n, s, o) {
-      if (r.c.alignToNormal) o.slope = groundNormalAt(s.env, n.pos[0], n.pos[2]);
+      if (r.c.alignToNormal) o.slope ??= groundNormalAt(s.env, n.pos[0], n.pos[2]);
     },
-    claim({ c }, n, s, i) {
-      const [x, , z] = n.pos;
-      const h = i === 1 ? groundAt(s.env, x, z) : null;
+    claim({ c }, n, s) {
+      const [x, y, z] = n.pos;
+      const h = groundAt(s.env, x, z);
       if (h === null) return null;
       // Standing on the slope, the whole base lies in the ground plane. Upright, the lowest point touches it.
       const up = c.alignToNormal ? -n.localBounds.min[1] * n.scale[1] / groundNormalAt(s.env, x, z)[1] : lift(n);
-      return h + up - (c.sink ?? 0);
+      const step = h + up - (c.sink ?? 0) - y;
+      return { at: [null, y + step, null], hold: [{ way: unit(1), normal: slopeAt(s.env, x, z), step }] };
     },
     turned: ({ c }, n, s) => (c.alignToNormal
       ? angleBetween(axisOf(rotationOf(n.rot), 1), groundNormalAt(s.env, n.pos[0], n.pos[2])) : 0),
@@ -495,10 +555,10 @@ export const RULES = {
     references: { target: NODE },
     options: { axes: listOf(...AXIS.values), mode: oneOf('center', 'min', 'max') },
     sameAxis: true,
-    axes: (c) => (c.axes ?? ['x', 'z']).map((a) => AXIS_INDEX[a]),
-    claim({ c, target }, n, s, i) {
-      const edge = c.mode ?? 'center';
-      return RULES.align.axes(c).includes(i) ? n.pos[i] + target.worldBounds[edge][i] - n.worldBounds[edge][i] : null;
+    axes: ({ c }) => (c.axes ?? ['x', 'z']).map((a) => AXIS_INDEX[a]),
+    claim(r, n) {
+      const edge = r.c.mode ?? 'center', axes = RULES.align.axes(r);
+      return { at: ALL.map((i) => (axes.includes(i) ? n.pos[i] + r.target.worldBounds[edge][i] - n.worldBounds[edge][i] : null)) };
     },
   },
 
@@ -535,7 +595,13 @@ export const RULES = {
       if (c.pitch) holdAngle(o, 0, -Math.atan2(dy, across), r);
       if (across < 1e-6) return; // straight above or below, every heading faces it
       const now = headingOf(n.rot);
-      holdHeading(o, now + s.ease * wrapPi(Math.atan2(dx, dz) + (c.yawOffset ?? 0) - now), r);
+      const left = wrapPi(Math.atan2(dx, dz) + (c.yawOffset ?? 0) - now);
+      // Turning can also move it. Close to the target that overshoots, so when the error swings across, turn less.
+      const last = s.swings.get(r) ?? { left: 0, share: 1 };
+      const swung = left * last.left < 0 && Math.abs(left - last.left) < Math.PI;
+      const share = !swung ? Math.min(1, last.share * 1.2) : Math.abs(left) > 0.5 * Math.abs(last.left) ? last.share / 2 : last.share;
+      s.swings.set(r, { left, share });
+      holdHeading(o, now + share * left, r);
     },
     turned({ c, refs }, n, s) {
       const [dx, dy, dz] = vec3.sub(anchorPosition(refs.target, s), n.pos);
@@ -554,13 +620,13 @@ export const RULES = {
 // Pins are solved with the rules and outrank them.
 export const PIN_RULES = {
   world: {
-    axes: (pin) => (pin.lock === false ? [] : ALL),
-    claim: ({ c, home }, n, s, i) => (c.lock === false ? null : (c.worldPos ?? home.pos)[i]),
+    axes: ({ c }) => (c.lock === false ? [] : ALL),
+    claim: ({ c, home }) => (c.lock === false ? null : { at: [...(c.worldPos ?? home.pos)] }),
   },
   socket: {
     touches: true,
     axes: () => ALL,
-    claim: ({ c, refs }, n, s, i) => anchorPosition(refs.target, s)[i] + (c.offset?.[i] ?? 0) + (i === 1 ? lift(n) : 0),
+    claim: ({ c, refs }, n, s) => ({ at: vec3.add(vec3.add(anchorPosition(refs.target, s), c.offset ?? [0, 0, 0]), [0, lift(n), 0]) }),
   },
 };
 

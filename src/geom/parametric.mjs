@@ -1,12 +1,9 @@
 // @gelatin/engine/geom/parametric — Mathematical parametric geometry:
-// lathe, extrude2D (ear-clipping with holes & bevels), loftSpline, tubeSpline (Bishop frames),
-// and exact ISO/AGMA involuteGear with spokes, hub, bore, and horological bevels.
+// lathe, extrude2D (ear-clipping with holes & bevels), loftSpline and tubeSpline (Bishop frames).
 
-import { buildMeshData, computeNormals, computeSurfaceDerivatives } from './derivatives.mjs';
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
+import { buildMeshData, computeNormals } from './derivatives.mjs';
+import { clamp, polygonArea, warnOnce } from '../core/index.mjs';
+import { validateOpts } from './util.mjs';
 
 function pt2(p) {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) {
@@ -44,17 +41,29 @@ function pt3(p) {
   throw new TypeError(`Invalid 3D point: ${p}`);
 }
 
-function validateOpts(fnName, opts, allowed, suggestions = {}) {
-  if (!opts || typeof opts !== 'object') return;
-  for (const k of Object.keys(opts)) {
-    if (!allowed.has(k)) {
-      const hint = suggestions[k] ? ` (did you mean "${suggestions[k]}"?)` : '';
-      throw new TypeError(`${fnName}: unknown option "${k}"${hint}. Valid options: ${[...allowed].join(', ')}`);
-    }
-  }
-}
+export const LATHE_OPTS = new Set(['capBottom', 'capTop', 'creaseAngleDeg', 'phiStart', 'phiLength']);
 
-const LATHE_OPTS = new Set(['capBottom', 'capTop', 'creaseAngleDeg', 'phiStart', 'phiLength']);
+/**
+ * True when the disc that would close either end of a profile runs through the profile itself,
+ * or both discs lie in one plane, so the points must be the cross-section of a ring.
+ */
+function isRingSection(pts, eps) {
+  const a = pts[0], b = pts[pts.length - 1];
+  if (a[0] > eps && b[0] > eps && Math.abs(a[1] - b[1]) < eps) return true;
+  return [a, b].some(([rEnd, y]) => {
+    if (rEnd <= eps) return false;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [r0, y0] = pts[i], [r1, y1] = pts[i + 1];
+      if ((y0 < y - eps && y1 < y - eps) || (y0 > y + eps && y1 > y + eps)) continue;
+      const flat = Math.abs(y1 - y0) < eps;
+      const at = r0 + (r1 - r0) * clamp((y - y0) / (y1 - y0), 0, 1);
+      const lo = flat ? Math.min(r0, r1) : at;
+      const hi = flat ? Math.max(r0, r1) : at;
+      if (lo < rEnd - eps && hi > eps) return true;
+    }
+    return false;
+  });
+}
 
 // ============================================================================
 // 1. LATHE (Axis-symmetric revolution around Y with crease splitting & arc-length UVs)
@@ -88,43 +97,31 @@ export function lathe(profile2D, segs = 48, opts = {}) {
   }
 
   // Deduplicate adjacent identical points
+  const box = boundsOf(pts);
+  const eps = Math.max(box.maxX, box.maxY - box.minY) * 1e-6;
+  const samePoint = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= eps;
   const cleaned = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
-    const prev = cleaned[cleaned.length - 1];
-    if (Math.hypot(pts[i][0] - prev[0], pts[i][1] - prev[1]) > 1e-7) {
-      cleaned.push(pts[i]);
-    }
+    if (!samePoint(pts[i], cleaned[cleaned.length - 1])) cleaned.push(pts[i]);
   }
   pts = cleaned;
   if (pts.length < 2) {
     throw new RangeError('lathe requires at least 2 distinct profile points');
   }
+  pts = pts.map(([r, y]) => [r <= eps ? 0 : r, y]);
 
-  // Auto-orient profiles so outward normals point radially outward (GEOM-13)
-  const isClosedProfile = Math.hypot(
-    pts[0][0] - pts[pts.length - 1][0],
-    pts[0][1] - pts[pts.length - 1][1]
-  ) < 1e-5;
-
-  if (isClosedProfile && pts.length >= 4) {
-    // Ensure positive orientation so right-hand tangent normal (dy, -dr) points outward
-    let area2 = 0;
-    for (let i = 0; i < pts.length - 1; i++) {
-      area2 += pts[i][0] * pts[i + 1][1] - pts[i + 1][0] * pts[i][1];
-    }
-    if (area2 < 0) pts.reverse();
-  } else if (Math.abs(pts[pts.length - 1][1] - pts[0][1]) < 1e-6 && pts.length >= 3) {
-    // Open profile whose start and end lie at the same height (e.g. hollow tube cross-section):
-    // use closed signed area to determine CCW outward orientation!
-    let area2 = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const q = pts[(i + 1) % pts.length];
-      area2 += pts[i][0] * q[1] - q[0] * pts[i][1];
-    }
-    if (area2 < 0) pts.reverse();
-  } else if (pts[pts.length - 1][1] < pts[0][1]) {
-    pts.reverse();
+  // The surface encloses a solid either by a disc at each end, or, for the cross-section of a
+  // ring, by joining the two ends. It is a ring when a disc would cut through the profile.
+  if (!samePoint(pts[0], pts[pts.length - 1]) && capBottom && capTop && isRingSection(pts, eps)) {
+    pts.push([pts[0][0], pts[0][1]]);
   }
+  const isClosedProfile = pts.length >= 3 && samePoint(pts[0], pts[pts.length - 1]);
+
+  // Counter-clockwise around that solid puts the normal (dy, -dr) on the outside.
+  const outline = isClosedProfile || isRingSection(pts, eps)
+    ? pts
+    : [...pts, [0, pts[pts.length - 1][1]], [0, pts[0][1]]];
+  if (polygonArea(outline) < 0) pts.reverse();
 
   // Compute segment normals & cumulative arc lengths
   const nPts = pts.length;
@@ -141,34 +138,27 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     segNr[i] = dy / len;
     segNy[i] = -dr / len;
   }
-  const totalArc = Math.max(arcLen[nPts - 1], 1e-6);
+  const totalArc = arcLen[nPts - 1];
   const cosCrease = Math.cos((creaseAngleDeg * Math.PI) / 180);
 
   // Build ring definitions with crease splitting
   const ringDefs = [];
   for (let i = 0; i < nPts; i++) {
-    const r = Math.max(0, pts[i][0]);
+    const r = pts[i][0];
     const y = pts[i][1];
-    const vCoord = arcLen[i] / totalArc;
-
-    if (i === 0) {
-      ringDefs.push({ r, y, nr: segNr[0], ny: segNy[0], v: vCoord, connectFromPrev: false });
-    } else if (i === nPts - 1) {
-      ringDefs.push({ r, y, nr: segNr[i - 1], ny: segNy[i - 1], v: vCoord, connectFromPrev: true });
+    const v = arcLen[i] / totalArc;
+    const starts = i === 0, ends = i === nPts - 1;
+    // Segments on each side of the point; a closed profile wraps around its seam.
+    const before = starts ? (isClosedProfile ? nPts - 2 : 0) : i - 1;
+    const after = ends ? (isClosedProfile ? 0 : nPts - 2) : i;
+    const n0r = segNr[before], n0y = segNy[before];
+    const n1r = segNr[after], n1y = segNy[after];
+    if (n0r * n1r + n0y * n1y < cosCrease) {
+      if (!starts) ringDefs.push({ r, y, nr: n0r, ny: n0y, v, connectFromPrev: true });
+      if (!ends) ringDefs.push({ r, y, nr: n1r, ny: n1y, v, connectFromPrev: false });
     } else {
-      const n0r = segNr[i - 1], n0y = segNy[i - 1];
-      const n1r = segNr[i], n1y = segNy[i];
-      const dot = n0r * n1r + n0y * n1y;
-      if (dot < cosCrease) {
-        // Sharp crease: emit split rings
-        ringDefs.push({ r, y, nr: n0r, ny: n0y, v: vCoord, connectFromPrev: true });
-        ringDefs.push({ r, y, nr: n1r, ny: n1y, v: vCoord, connectFromPrev: false });
-      } else {
-        let nr = n0r + n1r;
-        let ny = n0y + n1y;
-        const l = Math.hypot(nr, ny) || 1;
-        ringDefs.push({ r, y, nr: nr / l, ny: ny / l, v: vCoord, connectFromPrev: true });
-      }
+      const l = Math.hypot(n0r + n1r, n0y + n1y) || 1;
+      ringDefs.push({ r, y, nr: (n0r + n1r) / l, ny: (n0y + n1y) / l, v, connectFromPrev: !starts });
     }
   }
 
@@ -177,6 +167,13 @@ export function lathe(profile2D, segs = 48, opts = {}) {
   const uvs = [];
   const indices = [];
 
+  // A full turn ends on the exact numbers it started with, so the seam has no gap
+  const fullTurn = Math.abs(phiLength - Math.PI * 2) < 1e-9;
+  const spin = Array.from({ length: s + 1 }, (_, i) => {
+    const theta = phiStart + (fullTurn && i === s ? 0 : (i / s) * phiLength);
+    return [Math.sin(theta), Math.cos(theta)];
+  });
+
   const ringStarts = [];
   for (let k = 0; k < ringDefs.length; k++) {
     const def = ringDefs[k];
@@ -184,9 +181,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     ringStarts.push(start);
     for (let i = 0; i <= s; i++) {
       const u = i / s;
-      const theta = phiStart + u * phiLength;
-      const st = Math.sin(theta);
-      const ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(def.r * st, def.y, def.r * ct);
       normals.push(def.nr * st, def.ny, def.nr * ct);
       uvs.push(u, def.v);
@@ -198,14 +193,14 @@ export function lathe(profile2D, segs = 48, opts = {}) {
       for (let i = 0; i < s; i++) {
         const a0 = prevStart + i, a1 = a0 + 1;
         const b0 = start + i, b1 = b0 + 1;
-        if (rPrev > 1e-6) indices.push(a0, a1, b1);
-        if (rCurr > 1e-6) indices.push(a0, b1, b0);
+        if (rPrev > 0) indices.push(a0, a1, b1);
+        if (rCurr > 0) indices.push(a0, b1, b0);
       }
     }
   }
 
   // Optional bottom cap (-Y)
-  if (!isClosedProfile && capBottom && pts[0][0] > 1e-6) {
+  if (!isClosedProfile && capBottom && pts[0][0] > 0) {
     const r0 = pts[0][0], y0 = pts[0][1];
     const cIdx = positions.length / 3;
     positions.push(0, y0, 0);
@@ -213,8 +208,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     uvs.push(0.5, 0.5);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = phiStart + (i / s) * phiLength;
-      const st = Math.sin(theta), ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(r0 * st, y0, r0 * ct);
       normals.push(0, -1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
@@ -226,7 +220,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
 
   // Optional top cap (+Y)
   const lastPt = pts[nPts - 1];
-  if (!isClosedProfile && capTop && lastPt[0] > 1e-6) {
+  if (!isClosedProfile && capTop && lastPt[0] > 0) {
     const r1 = lastPt[0], y1 = lastPt[1];
     const cIdx = positions.length / 3;
     positions.push(0, y1, 0);
@@ -234,8 +228,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     uvs.push(0.5, 0.5);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = phiStart + (i / s) * phiLength;
-      const st = Math.sin(theta), ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(r1 * st, y1, r1 * ct);
       normals.push(0, 1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
@@ -257,16 +250,6 @@ export function lathe(profile2D, segs = 48, opts = {}) {
 // ============================================================================
 // 2. 2D POLYGON TRIANGULATION (Eberly Hole Bridging + Ear Clipping) & EXTRUDE2D
 // ============================================================================
-function signedArea2D(poly) {
-  let a = 0;
-  for (let i = 0, n = poly.length; i < n; i++) {
-    const p = poly[i];
-    const q = poly[(i + 1) % n];
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a * 0.5;
-}
-
 function cleanPolygon2D(rawPts, eps = 1e-9) {
   const pts = rawPts.map(pt2);
   const out = [];
@@ -301,20 +284,41 @@ function pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, eps = 1e-12) {
 export function triangulatePolygon2D(outerRaw, holesRaw = []) {
   const outer = cleanPolygon2D(outerRaw);
   if (outer.length < 3) return { vertices: outer, triangles: [] };
-  if (signedArea2D(outer) < 0) outer.reverse();
+  if (polygonArea(outer) < 0) outer.reverse();
 
   const holes = [];
   for (const hRaw of holesRaw) {
     const h = cleanPolygon2D(hRaw);
     if (h.length < 3) continue;
-    if (signedArea2D(h) > 0) h.reverse(); // holes must be CW
+    if (polygonArea(h) > 0) h.reverse(); // holes must be CW
     holes.push(h);
   }
 
+  const contours = [outer, ...holes];
+  return { vertices: contours.flat(), triangles: triangulateContours(contours) };
+}
+
+/**
+ * Triangulate contours[0] (CCW) minus the other contours (CW) without dropping a point.
+ * Returns CCW triangles that index the concatenated contour points.
+ */
+function triangulateContours(contours) {
+  // Work in a unit box so the tolerances below mean the same at every scale.
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of contours[0]) {
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  const span = Math.max(maxX - minX, maxY - minY);
+  if (!(span > 0)) return [];
+  const toUnit = (p) => [(p[0] - minX) / span, (p[1] - minY) / span];
+  const outer = contours[0].map(toUnit);
+  const holes = contours.slice(1).map((h) => h.map(toUnit));
+
   // Flat vertex table so indices stay exact across bridges
-  const vertices = outer.map((p) => [p[0], p[1]]);
+  const vertices = outer.slice();
   // Polygon chain stored as indices into `vertices`
-  let chain = outer.map((_, idx) => idx);
+  const chain = outer.map((_, idx) => idx);
 
   // Sort holes by descending maximum X (Eberly's guarantee against bridge crossings)
   const holeInfos = holes.map((h) => {
@@ -440,40 +444,62 @@ export function triangulatePolygon2D(outerRaw, holesRaw = []) {
   let pass = 0;
   const maxGuard = m * m + 64;
 
+  // Only a reflex or flat corner can lie inside an ear, so those go in a grid for quick lookup.
+  // A bridge end is in the chain twice, and each half can look convex, so it always counts.
+  const uses = new Uint8Array(vertices.length);
+  for (const id of chain) uses[id]++;
+  const reflex = new Uint8Array(m);
+  const isReflex = (node) => {
+    if (uses[chain[node]] > 1) return 1;
+    const a = vertices[chain[prevArr[node]]], b = vertices[chain[node]], c = vertices[chain[nextArr[node]]];
+    return cross2(a[0], a[1], b[0], b[1], c[0], c[1]) <= 1e-12 ? 1 : 0;
+  };
+  const cells = Math.max(1, Math.ceil(Math.sqrt(m / 2)));
+  const cellOf = (v) => clamp(Math.floor(v * cells), 0, cells - 1);
+  const cellHead = new Int32Array(cells * cells).fill(-1);
+  const cellNext = new Int32Array(m).fill(-1);
+  for (let i = 0; i < m; i++) {
+    reflex[i] = isReflex(i);
+    if (!reflex[i]) continue;
+    const p = vertices[chain[i]];
+    const c = cellOf(p[1]) * cells + cellOf(p[0]);
+    cellNext[i] = cellHead[c];
+    cellHead[c] = i;
+  }
+
   const isEar = (node, strict) => {
-    const pNode = prevArr[node];
-    const nNode = nextArr[node];
-    const ia = chain[pNode], ib = chain[node], ic = chain[nNode];
+    const ia = chain[prevArr[node]], ib = chain[node], ic = chain[nextArr[node]];
     const a = vertices[ia], b = vertices[ib], c = vertices[ic];
     const area2 = cross2(a[0], a[1], b[0], b[1], c[0], c[1]);
     if (strict ? area2 <= 1e-14 : area2 < -1e-12) return false;
 
-    // Bounding box early reject
-    const minX = Math.min(a[0], b[0], c[0]) - 1e-11;
-    const maxX = Math.max(a[0], b[0], c[0]) + 1e-11;
-    const minY = Math.min(a[1], b[1], c[1]) - 1e-11;
-    const maxY = Math.max(a[1], b[1], c[1]) + 1e-11;
-
-    let scan = nextArr[nNode];
-    while (scan !== pNode) {
-      const ip = chain[scan];
-      if (ip !== ia && ip !== ib && ip !== ic) {
-        const p = vertices[ip];
-        if (p[0] >= minX && p[0] <= maxX && p[1] >= minY && p[1] <= maxY) {
-          // Ignore vertices spatially identical to triangle corners (bridge duplicates)
-          const da = (p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2;
-          const db = (p[0] - b[0]) ** 2 + (p[1] - b[1]) ** 2;
-          const dc = (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2;
-          if (da > 1e-18 && db > 1e-18 && dc > 1e-18) {
-            if (pointInTriangle2D(p[0], p[1], a[0], a[1], b[0], b[1], c[0], c[1], 1e-12)) {
-              return false;
-            }
-          }
+    const x0 = cellOf(Math.min(a[0], b[0], c[0]) - 1e-11), x1 = cellOf(Math.max(a[0], b[0], c[0]) + 1e-11);
+    const y0 = cellOf(Math.min(a[1], b[1], c[1]) - 1e-11), y1 = cellOf(Math.max(a[1], b[1], c[1]) + 1e-11);
+    for (let cy = y0; cy <= y1; cy++) {
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let k = cellHead[cy * cells + cx]; k >= 0; k = cellNext[k]) {
+          const ip = chain[k];
+          if (!active[k] || !reflex[k] || ip === ia || ip === ib || ip === ic) continue;
+          const p = vertices[ip];
+          if (!pointInTriangle2D(p[0], p[1], a[0], a[1], b[0], b[1], c[0], c[1], 1e-12)) continue;
+          // A point lying on a corner of the ear is the other side of a bridge
+          const onCorner = [a, b, c].some((q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 <= 1e-18);
+          if (!onCorner) return false;
         }
       }
-      scan = nextArr[scan];
     }
     return true;
+  };
+
+  const clip = (node) => {
+    const pNode = prevArr[node], nNode = nextArr[node];
+    nextArr[pNode] = nNode;
+    prevArr[nNode] = pNode;
+    active[node] = 0;
+    remaining--;
+    if (reflex[pNode]) reflex[pNode] = isReflex(pNode);
+    if (reflex[nNode]) reflex[nNode] = isReflex(nNode);
+    return nNode;
   };
 
   let sinceClip = 0;
@@ -492,11 +518,7 @@ export function triangulatePolygon2D(outerRaw, holesRaw = []) {
       if (Math.abs(cross2(a[0], a[1], b[0], b[1], c[0], c[1])) > 1e-15) {
         triangles.push(ia, ib, ic);
       }
-      nextArr[pNode] = nNode;
-      prevArr[nNode] = pNode;
-      active[curr] = 0;
-      remaining--;
-      curr = nNode;
+      curr = clip(curr);
       sinceClip = 0;
       pass = 0;
     } else {
@@ -527,11 +549,7 @@ export function triangulatePolygon2D(outerRaw, holesRaw = []) {
           if (bestArea > 1e-15) {
             triangles.push(chain[pNode], chain[bestNode], chain[nNode]);
           }
-          nextArr[pNode] = nNode;
-          prevArr[nNode] = pNode;
-          active[bestNode] = 0;
-          remaining--;
-          curr = nNode;
+          curr = clip(bestNode);
           sinceClip = 0;
           pass = 0;
         }
@@ -549,7 +567,7 @@ export function triangulatePolygon2D(outerRaw, holesRaw = []) {
     }
   }
 
-  return { vertices, triangles };
+  return triangles;
 }
 
 /**
@@ -605,7 +623,7 @@ function offsetContour2D(poly, inset) {
   return out;
 }
 
-// --- 2D Geometry Validation Helpers (GEOM-12) ---
+// --- 2D Geometry Validation Helpers ---
 function pointInPoly2D(px, py, poly) {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -650,64 +668,76 @@ function segsIntersect2D(a, b, c, d, eps = 1e-10) {
   return false;
 }
 
-function polyMinDistance2D(polyA, polyB) {
-  let minD = Infinity;
-  for (let i = 0; i < polyA.length; i++) {
-    const a0 = polyA[i], a1 = polyA[(i + 1) % polyA.length];
-    for (let j = 0; j < polyB.length; j++) {
-      const b0 = polyB[j], b1 = polyB[(j + 1) % polyB.length];
-      if (segsIntersect2D(a0, a1, b0, b1)) return 0;
-      const d = Math.min(
-        pointToSegDist2D(a0[0], a0[1], b0[0], b0[1], b1[0], b1[1]),
-        pointToSegDist2D(b0[0], b0[1], a0[0], a0[1], a1[0], a1[1]),
-      );
-      if (d < minD) minD = d;
-    }
+function boundsOf(points) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of points) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
   }
-  return minD;
+  return { minX, minY, maxX, maxY };
 }
 
-function polySelfIntersects2D(poly) {
-  const n = poly.length;
-  for (let i = 0; i < n; i++) {
-    const a = poly[i], b = poly[(i + 1) % n];
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      if (segsIntersect2D(a, b, poly[j], poly[(j + 1) % n])) return true;
+const contourEdges = (poly) => poly.map((a, index) => {
+  const b = poly[(index + 1) % poly.length];
+  return {
+    a, b, index, poly,
+    minX: Math.min(a[0], b[0]), maxX: Math.max(a[0], b[0]),
+    minY: Math.min(a[1], b[1]), maxY: Math.max(a[1], b[1]),
+  };
+});
+
+/** Never more than the true distance between two boxes. */
+const boxGap = (p, q) => Math.max(p.minX - q.maxX, q.minX - p.maxX, p.minY - q.maxY, q.minY - p.maxY);
+
+/** Distance between two { box, edges } contours, or `limit` when they are at least that far apart. */
+function contourGap(A, B, limit) {
+  if (boxGap(A.box, B.box) >= limit) return limit;
+  let best = limit;
+  for (const e of A.edges) {
+    if (boxGap(e, B.box) >= best) continue;
+    for (const f of B.edges) {
+      if (boxGap(e, f) >= best) continue;
+      if (segsIntersect2D(e.a, e.b, f.a, f.b)) return 0;
+      best = Math.min(
+        best,
+        pointToSegDist2D(e.a[0], e.a[1], f.a[0], f.a[1], f.b[0], f.b[1]),
+        pointToSegDist2D(e.b[0], e.b[1], f.a[0], f.a[1], f.b[0], f.b[1]),
+        pointToSegDist2D(f.a[0], f.a[1], e.a[0], e.a[1], e.b[0], e.b[1]),
+        pointToSegDist2D(f.b[0], f.b[1], e.a[0], e.a[1], e.b[0], e.b[1]),
+      );
+    }
+  }
+  return best;
+}
+
+/** True when any two edges cross or touch, other than neighbours in one contour. */
+function contoursTouch(contours) {
+  const edges = contours.flatMap(contourEdges);
+  edges.sort((p, q) => p.minX - q.minX);
+  const eps = 1e-10;
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    for (let j = i + 1; j < edges.length && edges[j].minX <= e.maxX + eps; j++) {
+      const f = edges[j];
+      if (f.minY > e.maxY + eps || e.minY > f.maxY + eps) continue;
+      const n = e.poly.length, step = Math.abs(e.index - f.index);
+      if (e.poly === f.poly && (step === 1 || step === n - 1)) continue;
+      if (segsIntersect2D(e.a, e.b, f.a, f.b, eps)) return true;
     }
   }
   return false;
 }
 
-function contoursValid2D(outer, holes) {
-  if (signedArea2D(outer) <= 1e-12) return false;
-  if (outer.length <= 256 && polySelfIntersects2D(outer)) return false;
-  for (let i = 0; i < holes.length; i++) {
-    const h = holes[i];
-    if (signedArea2D(h) >= -1e-12) return false;
-    if (h.length <= 256 && polySelfIntersects2D(h)) return false;
-    // Check all hole vertices strictly inside outer and no edge crosses outer
-    for (let k = 0; k < h.length; k++) {
-      if (!pointInPoly2D(h[k][0], h[k][1], outer)) return false;
-    }
-    if (polyMinDistance2D(outer, h) <= 1e-9) return false;
-    for (let j = i + 1; j < holes.length; j++) {
-      const h2 = holes[j];
-      if (polyMinDistance2D(h, h2) <= 1e-9) return false;
-      if (pointInPoly2D(h[0][0], h[0][1], h2) || pointInPoly2D(h2[0][0], h2[0][1], h)) return false;
-    }
-  }
-  return true;
-}
-
-const EXTRUDE2D_OPTS = new Set(['bevelSize', 'bevelSegs', 'holes', 'centerZ', 'axis', 'computeDerivatives']);
+export const EXTRUDE2D_OPTS = new Set(['bevelSize', 'bevelSegs', 'holes', 'centerZ', 'axis', 'computeDerivatives']);
 
 /**
  * Extrude a 2D polygon (convex or concave, with optional holes and quarter-circle side bevels).
  * Default extrudes XY along Z (`[-depth/2, +depth/2]`); pass `axis: 'y'` for XZ extrusion along Y.
  */
 export function extrude2D(points2D, depth = 1, opts = {}) {
-  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS, { bevel: 'bevelSize', bevelThickness: 'bevelSize', bevelSegments: 'bevelSegs' });
+  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS);
   if (typeof depth !== 'number' || !Number.isFinite(depth) || depth <= 0) {
     throw new RangeError(`extrude2D: depth must be a positive finite number, got ${depth}`);
   }
@@ -731,8 +761,8 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   if (outer.length < 3) {
     throw new RangeError('extrude2D requires at least 3 distinct points');
   }
-  if (signedArea2D(outer) < 0) outer.reverse();
-  if (Math.abs(signedArea2D(outer)) <= 1e-14) {
+  if (polygonArea(outer) < 0) outer.reverse();
+  if (Math.abs(polygonArea(outer)) <= 1e-14) {
     throw new RangeError('extrude2D: outer polygon has zero area');
   }
 
@@ -740,226 +770,168 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   for (const h of holes) {
     const ch = cleanPolygon2D(h);
     if (ch.length < 3) continue;
-    if (signedArea2D(ch) > 0) ch.reverse();
+    if (polygonArea(ch) > 0) ch.reverse();
     cleanHoles.push(ch);
   }
 
-  // Validate holes are strictly inside outer and mutually disjoint (GEOM-12)
+  const box = boundsOf(outer);
+  const minSpan = Math.min(box.maxX - box.minX, box.maxY - box.minY);
+  let bSize = bevelSize > 1e-8 ? Math.min(bevelSize, depth * 0.42, minSpan * 0.44) : 0;
+
+  // Holes must lie inside the outline and apart from each other. A bevel takes 42% of the
+  // thinnest wall at most, so walls thicker than this limit need no exact measurement.
+  const limit = Math.max(bSize / 0.42, 1e-8);
+  let minWall = limit;
+  const measured = (points) => ({ box: boundsOf(points), edges: contourEdges(points) });
+  const outerEdges = measured(outer);
+  const holeEdges = cleanHoles.map(measured);
   for (let i = 0; i < cleanHoles.length; i++) {
     const h = cleanHoles[i];
-    // Fast bbox reject + exact containment & edge intersection check
-    let minD = Infinity;
-    for (let k = 0; k < h.length; k++) {
-      if (!pointInPoly2D(h[k][0], h[k][1], outer)) {
-        throw new RangeError(`extrude2D: hole ${i} lies outside the outer contour`);
-      }
+    if (!pointInPoly2D(h[0][0], h[0][1], outer)) {
+      throw new RangeError(`extrude2D: hole ${i} lies outside the outer contour`);
     }
-    minD = polyMinDistance2D(outer, h);
-    if (minD <= 1e-9) {
+    const gap = contourGap(holeEdges[i], outerEdges, limit);
+    if (gap <= 1e-9) {
       throw new RangeError(`extrude2D: hole ${i} intersects or touches the outer contour`);
     }
+    minWall = Math.min(minWall, gap);
     for (let j = i + 1; j < cleanHoles.length; j++) {
       const h2 = cleanHoles[j];
-      // Fast bbox pre-check before exact O(m*n) test (keeps 100-hole benchmarks super fast!)
-      let minAx = Infinity, minAy = Infinity, maxAx = -Infinity, maxAy = -Infinity;
-      for (const p of h) { if (p[0] < minAx) minAx = p[0]; if (p[0] > maxAx) maxAx = p[0]; if (p[1] < minAy) minAy = p[1]; if (p[1] > maxAy) maxAy = p[1]; }
-      let minBx = Infinity, minBy = Infinity, maxBx = -Infinity, maxBy = -Infinity;
-      for (const p of h2) { if (p[0] < minBx) minBx = p[0]; if (p[0] > maxBx) maxBx = p[0]; if (p[1] < minBy) minBy = p[1]; if (p[1] > maxBy) maxBy = p[1]; }
-      if (maxAx < minBx - 1e-9 || maxBx < minAx - 1e-9 || maxAy < minBy - 1e-9 || maxBy < minAy - 1e-9) {
-        continue;
-      }
-      const dHH = polyMinDistance2D(h, h2);
-      if (dHH <= 1e-9 || pointInPoly2D(h[0][0], h[0][1], h2) || pointInPoly2D(h2[0][0], h2[0][1], h)) {
+      const holeGap = contourGap(holeEdges[i], holeEdges[j], limit);
+      if (holeGap <= 1e-9 || pointInPoly2D(h[0][0], h[0][1], h2) || pointInPoly2D(h2[0][0], h2[0][1], h)) {
         throw new RangeError(`extrude2D: holes ${i} and ${j} overlap or touch each other`);
       }
+      minWall = Math.min(minWall, holeGap);
     }
   }
+  if (bSize > 0) bSize = Math.min(bSize, minWall * 0.42);
 
-  // Compute 2D bounds for cap UVs and safe bevel clamping
-  let minU = Infinity, minV = Infinity, maxU = -Infinity, maxV = -Infinity;
-  for (const p of outer) {
-    if (p[0] < minU) minU = p[0]; if (p[0] > maxU) maxU = p[0];
-    if (p[1] < minV) minV = p[1]; if (p[1] > maxV) maxV = p[1];
+  const contours = [outer, ...cleanHoles];
+  if (contoursTouch(contours)) {
+    warnOnce('extrude2D: an outline or hole crosses or touches itself, so its end faces may overlap and it gets no bevel. Give points that trace a simple loop.');
+    bSize = 0;
   }
-  const spanU = Math.max(maxU - minU, 1e-6);
-  const spanV = Math.max(maxV - minV, 1e-6);
 
-  const bSegsRaw = bevelSize > 1e-8 ? Math.max(1, Math.round(bevelSegs)) : 0;
-  let bSize = bSegsRaw > 0 ? Math.min(bevelSize, depth * 0.42, Math.min(spanU, spanV) * 0.44) : 0;
-
-  if (bSize > 1e-9) {
-    // Limit bevel by smallest wall gap between outer & holes and between pairs of holes (GEOM-12)
-    let minWall = Math.min(spanU, spanV);
-    for (let i = 0; i < cleanHoles.length; i++) {
-      const dOH = polyMinDistance2D(outer, cleanHoles[i]);
-      if (dOH < minWall) minWall = dOH;
-      for (let j = i + 1; j < cleanHoles.length; j++) {
-        const dHH = polyMinDistance2D(cleanHoles[i], cleanHoles[j]);
-        if (dHH < minWall) minWall = dHH;
-      }
-    }
-    bSize = Math.min(bSize, minWall * 0.42);
-
-    // Verify that inset outer + expanded holes remain strictly valid without inversion or crossing
-    if (bSize > 1e-9) {
-      let testOuter = offsetContour2D(outer, bSize);
-      let testHoles = cleanHoles.map((h) => offsetContour2D(h, bSize));
-      let shrinkIt = 0;
-      while (!contoursValid2D(testOuter, testHoles) && shrinkIt++ < 16) {
-        bSize *= 0.5;
-        if (bSize <= 1e-9) { bSize = 0; break; }
-        testOuter = offsetContour2D(outer, bSize);
-        testHoles = cleanHoles.map((h) => offsetContour2D(h, bSize));
-      }
-    }
+  // Halve the bevel until the inset outline and the grown holes stay simple and apart.
+  const insetBy = (inset) => contours.map((c) => offsetContour2D(c, inset));
+  while (bSize > 0) {
+    const inset = insetBy(bSize);
+    if (inset.every((c, i) => polygonArea(c) * (i === 0 ? 1 : -1) > 0) && !contoursTouch(inset)) break;
+    bSize = bSize > 1e-9 ? bSize * 0.5 : 0;
   }
-  const bSegs = bSize > 1e-9 ? bSegsRaw : 0;
-
-  // Map 2D (u, v) + extrusion height w -> 3D (x, y, z) keeping right-handed CCW:
-  // axis === 'z': (u, v, w) -> (+X, +Y, +Z), cap +w has normal (0, 0, +1)
-  // axis === 'y': (u, w, -v) -> (+X, +Y, -Z), wait: check (+X) x (-Z) = +Y!
-  //   Verify: in 2D CCW (u, v), (du, dv) = (1,0) x (0,1) -> (1,0,0) x (0,0,-1) = (0,+1,0) = +Y!
-  //   And (u, v) = (r*cos(theta), r*sin(theta)) maps to (r*cos(theta), w, -r*sin(theta)),
-  //   matching Gelatin 4's exact right-handed Y-up polar convention!
-  const to3D = axis === 'y'
-    ? (u, v, w) => [u, w, -v]
-    : (u, v, w) => [u, v, w];
-  const capFrontNormal = axis === 'y' ? [0, 1, 0] : [0, 0, 1];
-  const capBackNormal = axis === 'y' ? [0, -1, 0] : [0, 0, -1];
+  const bSegs = bSize > 0 ? Math.max(1, Math.round(bevelSegs)) : 0;
 
   const wMin = centerZ ? -depth * 0.5 : 0;
-  const wMax = centerZ ? depth * 0.5 : depth;
+  const wMax = wMin + depth;
 
-  // Build bevel slice stack from back cap (wMin) to front cap (wMax)
-  const slices = []; // { w, inset }
-  if (bSegs > 0) {
-    for (let k = 0; k <= bSegs; k++) {
-      const a = (k / bSegs) * Math.PI * 0.5; // 0 = cap edge (max inset), PI/2 = side wall (0 inset)
-      slices.push({
-        w: wMin + bSize * (1 - Math.cos(a)),
-        inset: bSize * (1 - Math.sin(a)),
-      });
-    }
-    for (let k = 0; k <= bSegs; k++) {
-      const a = (k / bSegs) * Math.PI * 0.5; // 0 = side wall (0 inset), PI/2 = cap edge (max inset)
-      slices.push({
-        w: wMax - bSize * (1 - Math.sin(a)),
-        inset: bSize * (1 - Math.cos(a)),
-      });
-    }
-  } else {
-    slices.push({ w: wMin, inset: 0 });
-    slices.push({ w: wMax, inset: 0 });
+  // Quarter-circle bevel slices from the back cap (wMin) to the front cap (wMax)
+  const slices = [];
+  for (let k = 0; k <= bSegs; k++) {
+    const a = bSegs > 0 ? (k / bSegs) * Math.PI * 0.5 : Math.PI * 0.5;
+    slices.push({ w: wMin + bSize * (1 - Math.cos(a)), contours: insetBy(bSize * (1 - Math.sin(a))) });
+  }
+  for (let k = 0; k <= bSegs; k++) {
+    const a = bSegs > 0 ? (k / bSegs) * Math.PI * 0.5 : 0;
+    slices.push({ w: wMax - bSize * (1 - Math.sin(a)), contours: insetBy(bSize * (1 - Math.cos(a))) });
   }
 
-  const positions = [];
-  const normals = [];
-  const uvs = [];
+  const capContours = slices[0].contours;
+  return buildExtrusion({
+    contours,
+    slices,
+    cap: { vertices: capContours.flat(), triangles: triangulateContours(capContours) },
+    axis,
+    computeDerivatives,
+  });
+}
+
+/**
+ * Join matching contours into a closed solid: both end caps plus one wall strip per slice gap.
+ * `contours` are the full-size outlines (outer CCW first, then holes CW). Each slice holds the
+ * same contours, point for point, at height `w`. `cap` is the triangulated end face.
+ */
+function buildExtrusion({ contours, slices, cap, axis, computeDerivatives = true }) {
+  // axis 'z': (u, v, w) -> (x, y, z). axis 'y': (u, w, -v), where CCW still faces +w = +Y.
+  const alongY = axis === 'y';
+  const wMin = slices[0].w, wMax = slices[slices.length - 1].w;
+  const depth = wMax - wMin;
+  const { minX, minY, maxX, maxY } = boundsOf(contours[0]);
+  const spanU = maxX - minX, spanV = maxY - minY;
+
+  const capVerts = cap.vertices.length;
+  const quads = contours.reduce((sum, c) => sum + c.length, 0) * (slices.length - 1);
+  const positions = new Float32Array((capVerts * 2 + quads * 4) * 3);
+  const normals = new Float32Array(positions.length);
+  const uvs = new Float32Array((positions.length / 3) * 2);
   const indices = [];
+  let count = 0;
+  const put = (p, w, u, v) => {
+    const o = count * 3;
+    positions[o] = p[0];
+    positions[o + 1] = alongY ? w : p[1];
+    positions[o + 2] = alongY ? -p[1] : w;
+    uvs[count * 2] = u;
+    uvs[count * 2 + 1] = v;
+    return count++;
+  };
 
-  // 1. Triangulate inset cap polygon (outer + holes)
-  const capOuter = offsetContour2D(outer, bSize);
-  const capHoles = cleanHoles.map((h) => offsetContour2D(h, bSize));
-  const tri = triangulatePolygon2D(capOuter, capHoles);
-
-  // Front cap (+wMax, CCW)
-  const frontBase = positions.length / 3;
-  for (const p of tri.vertices) {
-    const q = to3D(p[0], p[1], wMax);
-    positions.push(q[0], q[1], q[2]);
-    normals.push(capFrontNormal[0], capFrontNormal[1], capFrontNormal[2]);
-    uvs.push((p[0] - minU) / spanU, (p[1] - minV) / spanV);
-  }
-  for (let i = 0; i < tri.triangles.length; i += 3) {
-    indices.push(frontBase + tri.triangles[i], frontBase + tri.triangles[i + 1], frontBase + tri.triangles[i + 2]);
-  }
-
-  // Back cap (wMin, reversed winding)
-  const backBase = positions.length / 3;
-  for (const p of tri.vertices) {
-    const q = to3D(p[0], p[1], wMin);
-    positions.push(q[0], q[1], q[2]);
-    normals.push(capBackNormal[0], capBackNormal[1], capBackNormal[2]);
-    uvs.push((p[0] - minU) / spanU, (p[1] - minV) / spanV);
-  }
-  for (let i = 0; i < tri.triangles.length; i += 3) {
-    indices.push(backBase + tri.triangles[i], backBase + tri.triangles[i + 2], backBase + tri.triangles[i + 1]);
+  for (const [w, facing] of [[wMax, 1], [wMin, -1]]) {
+    const base = count;
+    for (const p of cap.vertices) {
+      const id = put(p, w, (p[0] - minX) / spanU, (p[1] - minY) / spanV);
+      normals[id * 3 + (alongY ? 1 : 2)] = facing;
+    }
+    const t = cap.triangles;
+    for (let i = 0; i < t.length; i += 3) {
+      if (facing > 0) indices.push(base + t[i], base + t[i + 1], base + t[i + 2]);
+      else indices.push(base + t[i], base + t[i + 2], base + t[i + 1]);
+    }
   }
 
-  // 2. Stitch side walls & bevel strips for outer contour + every hole contour
-  const allContours = [outer, ...cleanHoles];
-  const invDepth = 1 / Math.max(depth, 1e-6);
+  const P = positions;
+  const areaVector = (a, b, c) => {
+    const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2];
+    const bx = P[b * 3] - ax, by = P[b * 3 + 1] - ay, bz = P[b * 3 + 2] - az;
+    const cx = P[c * 3] - ax, cy = P[c * 3 + 1] - ay, cz = P[c * 3 + 2] - az;
+    return [by * cz - bz * cy, bz * cx - bx * cz, bx * cy - by * cx];
+  };
 
-  for (const contour of allContours) {
+  for (let c = 0; c < contours.length; c++) {
+    const contour = contours[c];
     const n = contour.length;
-    // Precompute perimeter arc lengths for arc-length UVs
     const arc = new Float64Array(n + 1);
     for (let i = 0; i < n; i++) {
-      const a = contour[i];
-      const b = contour[(i + 1) % n];
+      const a = contour[i], b = contour[(i + 1) % n];
       arc[i + 1] = arc[i] + Math.hypot(b[0] - a[0], b[1] - a[1]);
     }
-    const perim = Math.max(arc[n], 1e-6);
-
-    const ringConts = slices.map((sl) => offsetContour2D(contour, sl.inset));
-
-    // Build per-edge faceted/smooth wall strips (split at sharp 2D corners > 42 deg so crisp corners stay sharp)
-    const cosCorner = Math.cos((42 * Math.PI) / 180);
-    const edgeDirs = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const a = contour[i], b = contour[(i + 1) % n];
-      const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-      edgeDirs[i] = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
-    }
-
-    // Emit each quad strip around contour
-    for (let i = 0; i < n; i++) {
-      const iNext = (i + 1) % n;
-      const u0 = arc[i] / perim;
-      const u1 = arc[i + 1] / perim;
-
-      for (let sIdx = 0; sIdx < slices.length - 1; sIdx++) {
-        const w0 = slices[sIdx].w;
-        const w1 = slices[sIdx + 1].w;
-        const p00 = to3D(ringConts[sIdx][i][0], ringConts[sIdx][i][1], w0);
-        const p10 = to3D(ringConts[sIdx][iNext][0], ringConts[sIdx][iNext][1], w0);
-        const p11 = to3D(ringConts[sIdx + 1][iNext][0], ringConts[sIdx + 1][iNext][1], w1);
-        const p01 = to3D(ringConts[sIdx + 1][i][0], ringConts[sIdx + 1][i][1], w1);
-
-        // Compute quad outward normal via CCW cross: (p10 - p00) x (p11 - p00)
-        // Check: for outer CCW contour, edge i->iNext goes CCW; w goes w0 -> w1 (+Z or +Y).
-        // (+tangent) x (+w) points OUTWARD!
-        // For CW hole contour, edge i->iNext goes CW; (+tangent) x (+w) points INWARD into the hole!
-        const e1x = p10[0] - p00[0], e1y = p10[1] - p00[1], e1z = p10[2] - p00[2];
-        const e2x = p01[0] - p00[0], e2y = p01[1] - p00[1], e2z = p01[2] - p00[2];
-        let nx = e1y * e2z - e1z * e2y;
-        let ny = e1z * e2x - e1x * e2z;
-        let nz = e1x * e2y - e1y * e2x;
-        const nl = Math.hypot(nx, ny, nz);
-        if (nl < 1e-12) continue;
-        nx /= nl; ny /= nl; nz /= nl;
-
-        const v0 = (w0 - wMin) * invDepth;
-        const v1 = (w1 - wMin) * invDepth;
-
-        const base = positions.length / 3;
-        positions.push(p00[0], p00[1], p00[2]);
-        positions.push(p10[0], p10[1], p10[2]);
-        positions.push(p11[0], p11[1], p11[2]);
-        positions.push(p01[0], p01[1], p01[2]);
-
-        for (let k = 0; k < 4; k++) normals.push(nx, ny, nz);
-        uvs.push(u0, v0, u1, v0, u1, v1, u0, v1);
-
-        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    for (let k = 0; k < slices.length - 1; k++) {
+      const lower = slices[k], upper = slices[k + 1];
+      const v0 = (lower.w - wMin) / depth, v1 = (upper.w - wMin) / depth;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const u0 = arc[i] / arc[n], u1 = arc[i + 1] / arc[n];
+        const p00 = put(lower.contours[c][i], lower.w, u0, v0);
+        const p10 = put(lower.contours[c][j], lower.w, u1, v0);
+        const p11 = put(upper.contours[c][j], upper.w, u1, v1);
+        const p01 = put(upper.contours[c][i], upper.w, u0, v1);
+        const t0 = areaVector(p00, p10, p11), t1 = areaVector(p00, p11, p01);
+        const nx = t0[0] + t1[0], ny = t0[1] + t1[1], nz = t0[2] + t1[2];
+        const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (!(len > 0)) { count -= 4; continue; }
+        for (let o = p00 * 3; o < count * 3; o += 3) {
+          normals[o] = nx / len; normals[o + 1] = ny / len; normals[o + 2] = nz / len;
+        }
+        // A bevel can shrink an edge to nothing, which leaves one triangle of the quad
+        if (t0[0] || t0[1] || t0[2]) indices.push(p00, p10, p11);
+        if (t1[0] || t1[1] || t1[2]) indices.push(p00, p11, p01);
       }
     }
   }
 
   return buildMeshData({
-    positions,
-    normals,
-    uvs,
+    positions: positions.slice(0, count * 3),
+    normals: normals.slice(0, count * 3),
+    uvs: uvs.slice(0, count * 2),
     indices,
     computeDerivatives,
   });
@@ -997,72 +969,51 @@ function resampleRing3D(ring, targetCount, closedRing) {
   return out;
 }
 
-const LOFT_OPTS = new Set(['closed', 'ringClosed', 'capStart', 'capEnd', 'creaseAngleDeg']);
+export const LOFT_OPTS = new Set(['closed', 'ringClosed', 'capStart', 'capEnd', 'creaseAngleDeg']);
 
 function newellNormal3D(ring) {
   let nx = 0, ny = 0, nz = 0;
   const n = ring.length;
+  const o = ring[0];
   for (let i = 0; i < n; i++) {
     const a = ring[i], b = ring[(i + 1) % n];
-    nx += (a[1] - b[1]) * (a[2] + b[2]);
-    ny += (a[2] - b[2]) * (a[0] + b[0]);
-    nz += (a[0] - b[0]) * (a[1] + b[1]);
+    nx += (a[1] - b[1]) * (a[2] + b[2] - 2 * o[2]);
+    ny += (a[2] - b[2]) * (a[0] + b[0] - 2 * o[0]);
+    nz += (a[0] - b[0]) * (a[1] + b[1] - 2 * o[1]);
   }
   const l = Math.hypot(nx, ny, nz);
-  return l > 0 ? [nx / l, ny / l, nz / l] : [0, 0, 1];
+  return l > 0 ? [nx / l, ny / l, nz / l] : null;
 }
 
-function appendPlanarCap(ring, desiredNormal, positions, normals, uvs, indices) {
-  const n = ring.length;
-  if (n < 3) return;
-  let cx = 0, cy = 0, cz = 0;
-  for (const p of ring) { cx += p[0]; cy += p[1]; cz += p[2]; }
-  cx /= n; cy /= n; cz /= n;
-
-  // Build orthonormal tangent basis (U, V) with U x V = desiredNormal
-  const N = desiredNormal;
+/**
+ * Close a loft end with the ring's own points, so the cap meets the side walls exactly even when
+ * the ring is not flat. The plane is only used to choose the triangles.
+ */
+function appendRingCap(ring, reversed, positions, normals, uvs, indices) {
+  const N = newellNormal3D(ring);
+  if (!N) return; // collapsed to a point or a line: nothing to close
   const ref = Math.abs(N[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
-  let ux = ref[1] * N[2] - ref[2] * N[1];
-  let uy = ref[2] * N[0] - ref[0] * N[2];
-  let uz = ref[0] * N[1] - ref[1] * N[0];
-  const ul = Math.hypot(ux, uy, uz) || 1;
-  ux /= ul; uy /= ul; uz /= ul;
-  const vx = N[1] * uz - N[2] * uy;
-  const vy = N[2] * ux - N[0] * uz;
-  const vz = N[0] * uy - N[1] * ux;
+  let U = [ref[1] * N[2] - ref[2] * N[1], ref[2] * N[0] - ref[0] * N[2], ref[0] * N[1] - ref[1] * N[0]];
+  const ul = Math.hypot(...U);
+  U = U.map((c) => c / ul);
+  const V = [N[1] * U[2] - N[2] * U[1], N[2] * U[0] - N[0] * U[2], N[0] * U[1] - N[1] * U[0]];
 
-  // Project ring onto 2D plane (u, v)
-  const poly2D = new Array(n);
-  let minU = Infinity, minV = Infinity, maxU = -Infinity, maxV = -Infinity;
-  for (let i = 0; i < n; i++) {
-    const dx = ring[i][0] - cx, dy = ring[i][1] - cy, dz = ring[i][2] - cz;
-    const u = dx * ux + dy * uy + dz * uz;
-    const v = dx * vx + dy * vy + dz * vz;
-    poly2D[i] = [u, v];
-    if (u < minU) minU = u; if (u > maxU) maxU = u;
-    if (v < minV) minV = v; if (v > maxV) maxV = v;
-  }
-  const area = signedArea2D(poly2D);
-  if (Math.abs(area) <= 1e-14) return;
-  const spanU = Math.max(maxU - minU, 1e-6);
-  const spanV = Math.max(maxV - minV, 1e-6);
+  const flat = ring.map((p) => {
+    const d = [p[0] - ring[0][0], p[1] - ring[0][1], p[2] - ring[0][2]];
+    return [d[0] * U[0] + d[1] * U[1] + d[2] * U[2], d[0] * V[0] + d[1] * V[1] + d[2] * V[2]];
+  });
+  const triangles = triangulateContours([flat]);
+  if (reversed) triangles.reverse();
 
-  // Triangulate in 2D (triangulatePolygon2D reverses CW -> CCW automatically, so lift back cleanly)
-  const orientedPts = area < 0 ? ring.slice().reverse() : ring;
-  const oriented2D = area < 0 ? poly2D.slice().reverse() : poly2D;
-  const tri = triangulatePolygon2D(oriented2D, []);
-  if (tri.triangles.length === 0) return;
-
-  // Map clean triangulated vertices back to 3D via plane basis (exact for planar rings)
+  const { minX, minY, maxX, maxY } = boundsOf(flat);
+  const capNormals = computeNormals(new Float32Array(ring.flat()), new Uint32Array(triangles));
   const base = positions.length / 3;
-  for (const q of tri.vertices) {
-    positions.push(cx + q[0] * ux + q[1] * vx, cy + q[0] * uy + q[1] * vy, cz + q[0] * uz + q[1] * vz);
-    normals.push(N[0], N[1], N[2]);
-    uvs.push((q[0] - minU) / spanU, (q[1] - minV) / spanV);
-  }
-  for (let i = 0; i < tri.triangles.length; i += 3) {
-    indices.push(base + tri.triangles[i], base + tri.triangles[i + 1], base + tri.triangles[i + 2]);
-  }
+  ring.forEach((p, i) => {
+    positions.push(p[0], p[1], p[2]);
+    normals.push(capNormals[i * 3], capNormals[i * 3 + 1], capNormals[i * 3 + 2]);
+    uvs.push((flat[i][0] - minX) / (maxX - minX), (flat[i][1] - minY) / (maxY - minY));
+  });
+  for (const t of triangles) indices.push(base + t);
 }
 
 export function loftSpline(rings3D, opts = {}) {
@@ -1075,6 +1026,9 @@ export function loftSpline(rings3D, opts = {}) {
     creaseAngleDeg = 65,
   } = opts || {};
 
+  if ((capStart || capEnd) && (closed || !ringClosed)) {
+    warnOnce('loftSpline: capStart and capEnd only apply to an open loft of closed rings (closed: false, ringClosed: true), so they were ignored.');
+  }
   if (!Array.isArray(rings3D) || rings3D.length < 2) {
     throw new RangeError('loftSpline requires at least 2 cross-section rings');
   }
@@ -1128,216 +1082,123 @@ export function loftSpline(rings3D, opts = {}) {
     ringUCoords.push(normU);
   }
 
-  // Compute quad area-weighted normals & verify outward orientation relative to ring centroids
-  const quadNx = new Float64Array(ringSteps * segCols);
-  const quadNy = new Float64Array(ringSteps * segCols);
-  const quadNz = new Float64Array(ringSteps * segCols);
-  const quadUx = new Float64Array(ringSteps * segCols);
-  const quadUy = new Float64Array(ringSteps * segCols);
-  const quadUz = new Float64Array(ringSteps * segCols);
-  let outwardScore = 0;
-
+  // Area-weighted normal of each quad, plus its unit length copy for the crease test
+  const quadCount = ringSteps * segCols;
+  const quadN = new Float64Array(quadCount * 3);
+  const quadU = new Float64Array(quadCount * 3);
+  const origin = centroids[0];
+  let outwardScore = 0; // open ribbons: do faces look away from their own middle line?
+  let volume = 0; // closed rings: six times the enclosed volume
+  const addVolume = (a, b, c) => {
+    const ax = a[0] - origin[0], ay = a[1] - origin[1], az = a[2] - origin[2];
+    const bx = b[0] - origin[0], by = b[1] - origin[1], bz = b[2] - origin[2];
+    const cx = c[0] - origin[0], cy = c[1] - origin[1], cz = c[2] - origin[2];
+    volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+  };
   for (let rIdx = 0; rIdx < ringSteps; rIdx++) {
-    const ring0 = rings[rIdx % numRings];
+    const ring0 = rings[rIdx];
     const ring1 = rings[(rIdx + 1) % numRings];
-    const c = centroids[rIdx % numRings];
+    const c = centroids[rIdx];
     for (let j = 0; j < segCols; j++) {
-      const p00 = ring0[j % ringN];
+      const p00 = ring0[j];
       const p10 = ring0[(j + 1) % ringN];
       const p11 = ring1[(j + 1) % ringN];
-      const p01 = ring1[j % ringN];
-      // Sum both triangle cross products for exact quad area-weighted normal
-      const e1x = p10[0] - p00[0], e1y = p10[1] - p00[1], e1z = p10[2] - p00[2];
-      const e2x = p11[0] - p00[0], e2y = p11[1] - p00[1], e2z = p11[2] - p00[2];
-      const e3x = p01[0] - p00[0], e3y = p01[1] - p00[1], e3z = p01[2] - p00[2];
-      const nx = (e1y * e2z - e1z * e2y) + (e2y * e3z - e2z * e3y);
-      const ny = (e1z * e2x - e1x * e2z) + (e2z * e3x - e2x * e3z);
-      const nz = (e1x * e2y - e1y * e2x) + (e2x * e3y - e2y * e3x);
-      const qi = rIdx * segCols + j;
-      quadNx[qi] = nx; quadNy[qi] = ny; quadNz[qi] = nz;
-      const mx = (p00[0] + p10[0] + p11[0] + p01[0]) * 0.25 - c[0];
-      const my = (p00[1] + p10[1] + p11[1] + p01[1]) * 0.25 - c[1];
-      const mz = (p00[2] + p10[2] + p11[2] + p01[2]) * 0.25 - c[2];
-      outwardScore += nx * mx + ny * my + nz * mz;
+      const p01 = ring1[j];
+      // Cross product of the diagonals = sum of both triangles
+      const dx = p11[0] - p00[0], dy = p11[1] - p00[1], dz = p11[2] - p00[2];
+      const ex = p01[0] - p10[0], ey = p01[1] - p10[1], ez = p01[2] - p10[2];
+      const nx = dy * ez - dz * ey, ny = dz * ex - dx * ez, nz = dx * ey - dy * ex;
+      const l = Math.hypot(nx, ny, nz);
+      const q = (rIdx * segCols + j) * 3;
+      quadN[q] = nx; quadN[q + 1] = ny; quadN[q + 2] = nz;
+      if (l > 0) { quadU[q] = nx / l; quadU[q + 1] = ny / l; quadU[q + 2] = nz / l; }
+      outwardScore += nx * ((p00[0] + p10[0] + p11[0] + p01[0]) * 0.25 - c[0])
+        + ny * ((p00[1] + p10[1] + p11[1] + p01[1]) * 0.25 - c[1])
+        + nz * ((p00[2] + p10[2] + p11[2] + p01[2]) * 0.25 - c[2]);
+      addVolume(p00, p10, p11);
+      addVolume(p00, p11, p01);
+      if (!closed && rIdx === 0) addVolume(centroids[0], p10, p00);
+      if (!closed && rIdx === ringSteps - 1) addVolume(centroids[numRings - 1], p01, p11);
     }
   }
 
-  const flipped = outwardScore < 0;
-  for (let qi = 0; qi < ringSteps * segCols; qi++) {
-    if (flipped) {
-      quadNx[qi] = -quadNx[qi];
-      quadNy[qi] = -quadNy[qi];
-      quadNz[qi] = -quadNz[qi];
-    }
-    const l = Math.hypot(quadNx[qi], quadNy[qi], quadNz[qi]);
-    if (l > 0) {
-      quadUx[qi] = quadNx[qi] / l;
-      quadUy[qi] = quadNy[qi] / l;
-      quadUz[qi] = quadNz[qi] / l;
-    } else {
-      quadUx[qi] = 0; quadUy[qi] = 1; quadUz[qi] = 0;
-    }
+  const flipped = (ringClosed ? volume : outwardScore) < 0;
+  if (flipped) {
+    for (let i = 0; i < quadN.length; i++) { quadN[i] = -quadN[i]; quadU[i] = -quadU[i]; }
   }
 
-  // Detect sharp circumferential creases per column (GEOM-14) while smoothing round UV/ring seams (GEOM-4)
-  const cosCrease = Math.cos((clamp(creaseAngleDeg, 0, 180) * Math.PI) / 180);
-  const colCrease = new Uint8Array(segCols + 1);
-  for (let j = 0; j < segCols; j++) {
-    if (!ringClosed && j === 0) continue;
-    const jPrev = (j - 1 + segCols) % segCols;
-    let sharp = false;
-    for (let rIdx = 0; rIdx < ringSteps; rIdx++) {
-      const q0 = rIdx * segCols + jPrev;
-      const q1 = rIdx * segCols + j;
-      const l0 = Math.hypot(quadNx[q0], quadNy[q0], quadNz[q0]);
-      const l1 = Math.hypot(quadNx[q1], quadNy[q1], quadNz[q1]);
-      if (l0 > 0 && l1 > 0) {
-        const dot = quadUx[q0] * quadUx[q1] + quadUy[q0] * quadUy[q1] + quadUz[q0] * quadUz[q1];
-        if (dot < cosCrease) { sharp = true; break; }
-      }
-    }
-    if (sharp) colCrease[j] = 1;
-  }
-  if (ringClosed) colCrease[segCols] = colCrease[0];
-
-  // Emit side quads: split vertices across sharp creases, smooth across smooth columns & seams!
   const positions = [];
   const normals = [];
   const uvs = [];
   const indices = [];
 
-  // Build vertex normal for vertex corner (rIdx, j, side) where side = 0 (left of j) or 1 (right of j)
-  // Smooth averaging spans adjacent rings (wrapping if closed) and adjacent columns (wrapping if ringClosed and not creased!)
-  const calcVertexNormal = (rIdx, colJ, side) => {
-    const rList = [];
-    if (closed) {
-      rList.push((rIdx - 1 + ringSteps) % ringSteps, rIdx % ringSteps);
-    } else {
-      if (rIdx > 0) rList.push(rIdx - 1);
-      if (rIdx < ringSteps) rList.push(rIdx);
+  // Every face corner averages the faces around its point that lie within the crease angle of the
+  // face itself. Corners that average the same faces share one vertex, so an edge can be hard on
+  // one ring and smooth on the next.
+  const cosCrease = Math.cos((clamp(creaseAngleDeg, 0, 180) * Math.PI) / 180) - 1e-9;
+  const shared = new Map();
+  const corner = (row, col, own) => {
+    let used = 0, sx = 0, sy = 0, sz = 0;
+    for (let k = 0; k < 4; k++) {
+      let r = row - (k >> 1), c = col - (k & 1);
+      if (closed) r = (r + ringSteps) % ringSteps;
+      if (ringClosed) c = (c + segCols) % segCols;
+      if (r < 0 || r >= ringSteps || c < 0 || c >= segCols) continue;
+      const q = (r * segCols + c) * 3;
+      if (quadU[q] * quadU[own] + quadU[q + 1] * quadU[own + 1] + quadU[q + 2] * quadU[own + 2] < cosCrease) continue;
+      used |= 1 << k;
+      sx += quadN[q]; sy += quadN[q + 1]; sz += quadN[q + 2];
     }
-    const cList = [];
-    if (colCrease[colJ]) {
-      // Hard crease: only include the face on the requested side!
-      cList.push(side === 0 ? ((colJ - 1 + segCols) % segCols) : (colJ % segCols));
-    } else {
-      if (ringClosed) {
-        cList.push((colJ - 1 + segCols) % segCols, colJ % segCols);
-      } else {
-        if (colJ > 0) cList.push(colJ - 1);
-        if (colJ < segCols) cList.push(colJ);
-      }
+    const key = (row * (segCols + 1) + col) * 16 + used;
+    let id = shared.get(key);
+    if (id === undefined) {
+      id = positions.length / 3;
+      shared.set(key, id);
+      const p = rings[row % numRings][col % ringN];
+      const l = Math.hypot(sx, sy, sz);
+      positions.push(p[0], p[1], p[2]);
+      normals.push(sx / l, sy / l, sz / l);
+      uvs.push(ringUCoords[row][col], vArc[row] / totalV);
     }
-    // Check longitudinal crease against the primary reference quad
-    const refR = rList[rList.length - 1];
-    const refC = cList[0];
-    const refQ = refR * segCols + refC;
-    const rux = quadUx[refQ], ruy = quadUy[refQ], ruz = quadUz[refQ];
-
-    let sx = 0, sy = 0, sz = 0;
-    for (const r of rList) {
-      for (const c of cList) {
-        const qi = r * segCols + c;
-        const dot = quadUx[qi] * rux + quadUy[qi] * ruy + quadUz[qi] * ruz;
-        if (dot >= cosCrease || rList.length === 1) {
-          sx += quadNx[qi];
-          sy += quadNy[qi];
-          sz += quadNz[qi];
-        }
-      }
-    }
-    const l = Math.hypot(sx, sy, sz);
-    return l > 0 ? [sx / l, sy / l, sz / l] : [rux, ruy, ruz];
+    return id;
   };
+  const isFlat = (q) => !(quadU[q] || quadU[q + 1] || quadU[q + 2]);
+  const samePoint = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 
-  // Build column vertex strips (each segment j uses left-side vertices at col j with side=1, and right-side at col j+1 with side=0)
-  // Share vertices along smooth columns for compact indexed mesh!
-  const hasAnyCrease = colCrease.some((v) => v === 1);
-  if (!hasAnyCrease) {
-    const uCols = segCols + 1;
-    for (let rIdx = 0; rIdx <= ringSteps; rIdx++) {
-      const ring = rings[rIdx % numRings];
-      const vCoord = vArc[rIdx] / totalV;
-      const uNorm = ringUCoords[rIdx];
-      for (let j = 0; j < uCols; j++) {
-        const p = ring[j % ringN];
-        const nrm = calcVertexNormal(rIdx, j % segCols, 1);
-        positions.push(p[0], p[1], p[2]);
-        normals.push(nrm[0], nrm[1], nrm[2]);
-        uvs.push(uNorm[j], vCoord);
+  // Vertices first, ring by ring
+  for (let row = 0; row <= ringSteps; row++) {
+    for (let col = 0; col <= segCols; col++) {
+      for (let k = 0; k < 4; k++) {
+        const r = row - (k >> 1), c = col - (k & 1);
+        const q = (r * segCols + c) * 3;
+        if (r >= 0 && r < ringSteps && c >= 0 && c < segCols && !isFlat(q)) corner(row, col, q);
       }
     }
-    for (let rIdx = 0; rIdx < ringSteps; rIdx++) {
-      const row0 = rIdx * uCols;
-      const row1 = (rIdx + 1) * uCols;
-      for (let j = 0; j < segCols; j++) {
-        const a0 = row0 + j, a1 = a0 + 1;
-        const b0 = row1 + j, b1 = b0 + 1;
-        if (flipped) indices.push(a0, b1, a1, a0, b0, b1);
-        else indices.push(a0, a1, b1, a0, b1, b0);
-      }
-    }
-  } else {
-    // Emit each smooth strip between creases with split corner vertices (crisp 0-deg error on square/L sections!)
+  }
+
+  for (let rIdx = 0; rIdx < ringSteps; rIdx++) {
+    const ring0 = rings[rIdx], ring1 = rings[(rIdx + 1) % numRings];
     for (let j = 0; j < segCols; j++) {
-      const jNext = j + 1;
-      for (let rIdx = 0; rIdx < ringSteps; rIdx++) {
-        const ring0 = rings[rIdx % numRings];
-        const ring1 = rings[(rIdx + 1) % numRings];
-        const p00 = ring0[j % ringN];
-        const p10 = ring0[jNext % ringN];
-        const p11 = ring1[jNext % ringN];
-        const p01 = ring1[j % ringN];
-
-        const n00 = calcVertexNormal(rIdx, j, 1);
-        const n10 = calcVertexNormal(rIdx, jNext, 0);
-        const n11 = calcVertexNormal(rIdx + 1, jNext, 0);
-        const n01 = calcVertexNormal(rIdx + 1, j, 1);
-
-        const v0 = vArc[rIdx] / totalV;
-        const v1 = vArc[rIdx + 1] / totalV;
-        const u00 = ringUCoords[rIdx][j], u10 = ringUCoords[rIdx][jNext];
-        const u01 = ringUCoords[rIdx + 1][j], u11 = ringUCoords[rIdx + 1][jNext];
-
-        const base = positions.length / 3;
-        positions.push(p00[0], p00[1], p00[2], p10[0], p10[1], p10[2], p11[0], p11[1], p11[2], p01[0], p01[1], p01[2]);
-        normals.push(n00[0], n00[1], n00[2], n10[0], n10[1], n10[2], n11[0], n11[1], n11[2], n01[0], n01[1], n01[2]);
-        uvs.push(u00, v0, u10, v0, u11, v1, u01, v1);
-
-        if (flipped) indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
-        else indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
-      }
+      const own = (rIdx * segCols + j) * 3;
+      if (isFlat(own)) continue;
+      const a0 = corner(rIdx, j, own), a1 = corner(rIdx, j + 1, own);
+      const b0 = corner(rIdx + 1, j, own), b1 = corner(rIdx + 1, j + 1, own);
+      // An edge that shrinks to a point leaves one triangle of the quad
+      const next = (j + 1) % ringN;
+      if (!samePoint(ring0[j], ring0[next])) indices.push(a0, flipped ? b1 : a1, flipped ? a1 : b1);
+      if (!samePoint(ring1[j], ring1[next])) indices.push(a0, flipped ? b0 : b1, flipped ? b1 : b0);
     }
   }
 
-  // Optional start & end planar triangulated caps (works on BOTH convex & concave L/C sections!)
-  if (!closed && capStart && ringClosed) {
-    const startN = newellNormal3D(rings[0]);
-    const dirToNext = [centroids[1][0] - centroids[0][0], centroids[1][1] - centroids[0][1], centroids[1][2] - centroids[0][2]];
-    const dotS = startN[0] * dirToNext[0] + startN[1] * dirToNext[1] + startN[2] * dirToNext[2];
-    const desiredStartN = dotS > 0 ? [-startN[0], -startN[1], -startN[2]] : startN;
-    appendPlanarCap(rings[0], desiredStartN, positions, normals, uvs, indices);
+  if (!closed && ringClosed) {
+    if (capStart) appendRingCap(rings[0], !flipped, positions, normals, uvs, indices);
+    if (capEnd) appendRingCap(rings[numRings - 1], flipped, positions, normals, uvs, indices);
   }
 
-  if (!closed && capEnd && ringClosed) {
-    const last = numRings - 1;
-    const endN = newellNormal3D(rings[last]);
-    const dirFromPrev = [centroids[last][0] - centroids[last - 1][0], centroids[last][1] - centroids[last - 1][1], centroids[last][2] - centroids[last - 1][2]];
-    const dotE = endN[0] * dirFromPrev[0] + endN[1] * dirFromPrev[1] + endN[2] * dirFromPrev[2];
-    const desiredEndN = dotE < 0 ? [-endN[0], -endN[1], -endN[2]] : endN;
-    appendPlanarCap(rings[last], desiredEndN, positions, normals, uvs, indices);
-  }
-
-  return buildMeshData({
-    positions: new Float32Array(positions),
-    normals: new Float32Array(normals),
-    uvs,
-    indices: new Uint32Array(indices),
-    computeDerivatives: true,
-  });
+  return buildMeshData({ positions, normals, uvs, indices, computeDerivatives: true });
 }
 
-const TUBE_OPTS = new Set(['radialSegs', 'closed', 'radiusFn', 'capEnds', 'smooth', 'subdivisions', 'miterLimit']);
+export const TUBE_OPTS = new Set(['radialSegs', 'closed', 'radiusFn', 'capEnds', 'smooth', 'subdivisions', 'miterLimit']);
 
 function sampleCatmullRom3D(pts, closed, subdivisions) {
   const n = pts.length;
@@ -1426,7 +1287,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
   }
   const totalLen = Math.max(arc[segCount], 1e-12);
 
-  // Vertex bisector tangents & in-plane corner mitre axes (GEOM-9)
+  // Vertex bisector tangents & in-plane corner mitre axes
   const tangents = new Array(n);
   const miterAxes = new Array(n);
   const miterScales = new Float64Array(n);
@@ -1546,13 +1407,13 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
 
     for (let j = 0; j <= rSegs; j++) {
       const u = j / rSegs;
-      const phi = u * Math.PI * 2;
+      const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
       const cp = Math.cos(phi), sp = Math.sin(phi);
       const rx = cp * N[0] + sp * B[0];
       const ry = cp * N[1] + sp * B[1];
       const rz = cp * N[2] + sp * B[2];
       // Stretch along the in-plane bend axis M by 1/cos(halfAngle) so the circular cross-section
-      // maintains full radius `rad` through sharp corners without pinching (GEOM-9)!
+      // maintains full radius `rad` through sharp corners without pinching!
       let ox = rx, oy = ry, oz = rz;
       if (M && mScale > 1.0001) {
         const projM = rx * M[0] + ry * M[1] + rz * M[2];
@@ -1589,7 +1450,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
       uvs.push(0.5, 0.5);
       const rim = positions.length / 3;
       for (let j = 0; j <= rSegs; j++) {
-        const phi = (j / rSegs) * Math.PI * 2;
+        const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
         const cp = Math.cos(phi), sp = Math.sin(phi);
         positions.push(p[0] + rStart * (cp * N[0] + sp * B[0]), p[1] + rStart * (cp * N[1] + sp * B[1]), p[2] + rStart * (cp * N[2] + sp * B[2]));
         normals.push(-T[0], -T[1], -T[2]);
@@ -1610,7 +1471,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
       uvs.push(0.5, 0.5);
       const rim = positions.length / 3;
       for (let j = 0; j <= rSegs; j++) {
-        const phi = (j / rSegs) * Math.PI * 2;
+        const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
         const cp = Math.cos(phi), sp = Math.sin(phi);
         positions.push(p[0] + rEnd * (cp * N[0] + sp * B[0]), p[1] + rEnd * (cp * N[1] + sp * B[1]), p[2] + rEnd * (cp * N[2] + sp * B[2]));
         normals.push(T[0], T[1], T[2]);
@@ -1629,309 +1490,4 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
     indices,
     computeDerivatives: true,
   });
-}
-
-const GEAR_OPTS = new Set([
-  'teeth', 'module', 'thickness', 'boreRadius', 'spokes', 'rimWidth',
-  'bevel', 'pressureAngleDeg', 'hubRadius', 'toothSteps', 'backlash',
-]);
-
-// ============================================================================
-// 5. TRUE MATHEMATICAL INVOLUTE GEAR (ISO / AGMA metric spur gear in XZ plane, Y axis)
-// ============================================================================
-/**
- * Generate a true mathematical involute spur gear in the XZ plane rotating around Y.
- * Tooth #0 centerline points along +X (theta = 0); polar angle maps (x = r*cos(theta), z = -r*sin(theta))
- * so positive rotY directly advances theta (right-handed CCW around +Y).
- */
-export function involuteGear(opts = {}) {
-  validateOpts('involuteGear', opts, GEAR_OPTS, { numTeeth: 'teeth', bore: 'boreRadius', pressureAngle: 'pressureAngleDeg' });
-  const {
-    teeth = 24,
-    module: rawModule = 0.0005,
-    thickness: rawThickness,
-    boreRadius: rawBoreRadius,
-    spokes = 5,
-    rimWidth = null,
-    bevel: rawBevel,
-    pressureAngleDeg = 20,
-    hubRadius = null,
-    toothSteps: rawToothSteps,
-    backlash = 0.025,
-  } = opts || {};
-
-  if (typeof teeth !== 'number' || !Number.isFinite(teeth) || !Number.isInteger(teeth) || teeth < 6) {
-    throw new RangeError(`involuteGear: teeth must be an integer >= 6, got ${teeth}`);
-  }
-  if (typeof rawModule !== 'number' || !Number.isFinite(rawModule) || rawModule <= 0) {
-    throw new RangeError(`involuteGear: module must be a positive finite number, got ${rawModule}`);
-  }
-  if (typeof pressureAngleDeg !== 'number' || !Number.isFinite(pressureAngleDeg) || pressureAngleDeg <= 5 || pressureAngleDeg >= 45) {
-    throw new RangeError(`involuteGear: pressureAngleDeg must be in (5, 45), got ${pressureAngleDeg}`);
-  }
-
-  const z = teeth;
-  const m = rawModule;
-  const alpha = (pressureAngleDeg * Math.PI) / 180;
-  const invAlpha = Math.tan(alpha) - alpha;
-
-  const pitchRadius = 0.5 * m * z;
-  const addendum = 1.0 * m;
-  const dedendum = 1.25 * m;
-  const baseRadius = pitchRadius * Math.cos(alpha);
-  let outerRadius = pitchRadius + addendum;
-  const rootRadius = Math.max(pitchRadius - dedendum, m * 0.5);
-
-  // Derive scale-consistent defaults from module `m` (GEOM-7)
-  const thickness = rawThickness !== undefined ? rawThickness : (m * 2.4);
-  if (typeof thickness !== 'number' || !Number.isFinite(thickness) || thickness <= 0) {
-    throw new RangeError(`involuteGear: thickness must be a positive finite number, got ${thickness}`);
-  }
-  const boreRadius = rawBoreRadius !== undefined
-    ? rawBoreRadius
-    : Math.min(m * 2.0, rootRadius * 0.45);
-  if (typeof boreRadius !== 'number' || !Number.isFinite(boreRadius) || boreRadius < 0) {
-    throw new RangeError(`involuteGear: boreRadius must be a non-negative finite number, got ${boreRadius}`);
-  }
-  // Reject bore that does not safely fit underneath the tooth root circle (GEOM-7)
-  const maxSafeBore = rootRadius * 0.88;
-  if (boreRadius > maxSafeBore) {
-    throw new RangeError(
-      `involuteGear: boreRadius (${boreRadius}) does not fit under rootRadius (${rootRadius.toFixed(6)}); maximum allowed bore is ${maxSafeBore.toFixed(6)}`
-    );
-  }
-  const bevel = rawBevel !== undefined ? rawBevel : (m * 0.16);
-  if (typeof bevel !== 'number' || !Number.isFinite(bevel) || bevel < 0) {
-    throw new RangeError(`involuteGear: bevel must be a non-negative finite number, got ${bevel}`);
-  }
-
-  const tau = (2 * Math.PI) / z; // angular pitch per tooth
-  // Half tooth angular thickness at pitch circle (with slight mechanical backlash so gears never clip)
-  const halfPitchAngle = tau * 0.25 * (1 - backlash);
-  const halfBaseAngle = halfPitchAngle + invAlpha;
-
-  // Guard against pointed/crossing involute tip on low-tooth-count pinions
-  const maxSafeBeta = 0.025 * tau;
-  const betaInvoluteAt = (r) => {
-    if (r <= baseRadius) return halfBaseAngle;
-    const phi = Math.acos(clamp(baseRadius / r, 0, 1));
-    return halfBaseAngle - (Math.tan(phi) - phi);
-  };
-
-  // Exact hobbed rack-tip trochoidal undercut for low-tooth pinions (z < 2/sin^2(alpha)) (GEOM-8)
-  // Guarantees zero interference against any mating gear from z=6 up to a rack (z=Infinity)!
-  const sinA = Math.sin(alpha);
-  const zMinUndercut = 2.0 / (sinA * sinA);
-  const needsUndercut = z < zMinUndercut;
-  const rRackMin = pitchRadius - 1.02 * m; // rack tip addendum + tiny chord margin
-  const xTip0 = pitchRadius * halfPitchAngle + 1.02 * m * Math.tan(alpha);
-  const betaTrochAt = (r) => {
-    if (!needsUndercut) return Infinity;
-    if (r <= rRackMin) return xTip0 / pitchRadius;
-    const q = Math.sqrt(Math.max(0, r * r - rRackMin * rRackMin));
-    return (xTip0 + q) / pitchRadius - Math.atan2(q, rRackMin);
-  };
-  const betaAt = (r) => {
-    const bInv = betaInvoluteAt(r);
-    if (!needsUndercut) return bInv;
-    return Math.max(0.015 * tau, Math.min(bInv, betaTrochAt(r)));
-  };
-
-  if (betaAt(outerRadius) < maxSafeBeta) {
-    let lo = baseRadius, hi = outerRadius;
-    for (let it = 0; it < 20; it++) {
-      const mid = (lo + hi) * 0.5;
-      if (betaAt(mid) >= maxSafeBeta) lo = mid; else hi = mid;
-    }
-    outerRadius = lo;
-  }
-
-  // Generate 2D CCW outer involute tooth profile (in 2D u,v -> mapped to 3D x=u, z=-v)
-  const outer2D = [];
-  const invStartR = Math.max(rootRadius, baseRadius);
-  // Scale default flank steps with tooth count so large gears (e.g. 40/100) never suffer chordal overlap (GEOM-8)
-  const steps = rawToothSteps !== undefined
-    ? Math.max(2, Math.round(rawToothSteps))
-    : Math.max(8, Math.min(20, Math.ceil(z / 5)));
-
-  // Build undercut radial samples below invStartR when needed
-  const underRadii = [];
-  if (rootRadius < invStartR - 1e-9) {
-    if (needsUndercut) {
-      const uSteps = 6;
-      const rStart = Math.max(rootRadius + 1e-6 * m, rRackMin);
-      for (let k = 0; k <= uSteps; k++) {
-        const r = rStart + (invStartR - rStart) * (k / uSteps);
-        if (r > rootRadius + 1e-7 * m && r < invStartR - 1e-7 * m) underRadii.push(r);
-      }
-      underRadii.push(invStartR);
-    } else {
-      underRadii.push(invStartR);
-    }
-  }
-
-  for (let tIdx = 0; tIdx < z; tIdx++) {
-    const centerAng = tIdx * tau;
-    const valleyPrev = centerAng - tau * 0.5;
-    const baseFillet = needsUndercut
-      ? Math.min(tau * 0.44, betaAt(Math.max(rootRadius, rRackMin)) + 0.01 * tau)
-      : Math.min(tau * 0.44, halfBaseAngle + (rootRadius < baseRadius ? 0.045 * tau : 0.015 * tau));
-
-    // Root valley leading into right-hand side of tooth (negative angle offset from tooth centerline)
-    const rValleyStart = centerAng - baseFillet;
-    if (rValleyStart > valleyPrev + 1e-5) {
-      outer2D.push([rootRadius * Math.cos(valleyPrev), rootRadius * Math.sin(valleyPrev)]);
-    }
-    outer2D.push([rootRadius * Math.cos(rValleyStart), rootRadius * Math.sin(rValleyStart)]);
-
-    // Root-to-base / undercut transition on - side
-    for (let k = 0; k < underRadii.length; k++) {
-      const r = underRadii[k];
-      const a = centerAng - betaAt(r);
-      outer2D.push([r * Math.cos(a), r * Math.sin(a)]);
-    }
-
-    // Rising involute flank (from invStartR to outerRadius on -beta side)
-    for (let s = 1; s <= steps; s++) {
-      const r = invStartR + (outerRadius - invStartR) * (s / steps);
-      const a = centerAng - betaAt(r);
-      outer2D.push([r * Math.cos(a), r * Math.sin(a)]);
-    }
-
-    // Falling involute flank (from outerRadius down to invStartR on +beta side)
-    for (let s = steps; s >= 1; s--) {
-      const r = invStartR + (outerRadius - invStartR) * (s / steps);
-      const a = centerAng + betaAt(r);
-      outer2D.push([r * Math.cos(a), r * Math.sin(a)]);
-    }
-
-    // Base-to-root / undercut transition on + side
-    for (let k = underRadii.length - 1; k >= 0; k--) {
-      const r = underRadii[k];
-      const a = centerAng + betaAt(r);
-      outer2D.push([r * Math.cos(a), r * Math.sin(a)]);
-    }
-
-    const rValleyEnd = centerAng + baseFillet;
-    outer2D.push([rootRadius * Math.cos(rValleyEnd), rootRadius * Math.sin(rValleyEnd)]);
-  }
-
-  // Generate inner holes: central bore + optional lightening spoke cutouts
-  const holes = [];
-  const effectiveBore = boreRadius;
-  if (effectiveBore > 1e-7) {
-    const boreSegs = Math.max(16, Math.min(48, z));
-    const boreHole = [];
-    for (let i = 0; i < boreSegs; i++) {
-      // CW winding for hole
-      const a = -(i / boreSegs) * Math.PI * 2;
-      boreHole.push([effectiveBore * Math.cos(a), effectiveBore * Math.sin(a)]);
-    }
-    holes.push(boreHole);
-  }
-
-  const effectiveRim = rimWidth ?? Math.max(m * 2.1, (rootRadius - effectiveBore) * 0.22);
-  const innerRimR = rootRadius - effectiveRim;
-  const effectiveHubR = hubRadius ?? Math.max(effectiveBore * 1.65, effectiveBore + m * 1.4, rootRadius * 0.24);
-  const spokeCount = Math.max(0, Math.round(spokes));
-
-  // Only add spoke windows when hub strictly clears bore AND rim strictly clears hub & root
-  if (spokeCount >= 2 && effectiveHubR > effectiveBore + m * 0.35 && innerRimR > effectiveHubR + m * 1.35 && innerRimR < rootRadius - m * 0.35) {
-    const sectorAng = (2 * Math.PI) / spokeCount;
-    // Spoke bar physical half-width at hub & rim
-    const spokeHalfW = Math.max(m * 0.85, (innerRimR - effectiveHubR) * 0.14);
-    const arcSegs = Math.max(5, Math.round(28 / spokeCount));
-
-    for (let sp = 0; sp < spokeCount; sp++) {
-      const baseA = sp * sectorAng;
-      const padInner = Math.asin(clamp(spokeHalfW / effectiveHubR, 0.05, 0.75));
-      const padOuter = Math.asin(clamp(spokeHalfW / innerRimR, 0.05, 0.65));
-      const aIn0 = baseA + padInner;
-      const aIn1 = baseA + sectorAng - padInner;
-      const aOut0 = baseA + padOuter;
-      const aOut1 = baseA + sectorAng - padOuter;
-      if (aIn1 <= aIn0 + 0.08 || aOut1 <= aOut0 + 0.08) continue;
-
-      // Build CW lightening window hole (outer arc CW from aOut1 -> aOut0, inner arc CCW from aIn0 -> aIn1)
-      const win = [];
-      for (let k = 0; k <= arcSegs; k++) {
-        const a = aOut1 - (aOut1 - aOut0) * (k / arcSegs);
-        win.push([innerRimR * Math.cos(a), innerRimR * Math.sin(a)]);
-      }
-      for (let k = 0; k <= arcSegs; k++) {
-        const a = aIn0 + (aIn1 - aIn0) * (k / arcSegs);
-        win.push([effectiveHubR * Math.cos(a), effectiveHubR * Math.sin(a)]);
-      }
-      holes.push(win);
-    }
-  }
-
-  // Clamp bevel cleanly against tooth tip half-width and thickness so teeth stay crisp & manifold
-  const tipHalfWidth = Math.max(1e-7, outerRadius * betaAt(outerRadius));
-  const safeBevel = Math.min(Math.max(0, bevel), thickness * 0.32, tipHalfWidth * 0.55, m * 0.28);
-
-  const mesh = extrude2D(outer2D, thickness, {
-    bevelSize: safeBevel,
-    bevelSegs: safeBevel > 1e-7 ? 1 : 0,
-    holes,
-    centerZ: true,
-    axis: 'y',
-    computeDerivatives: false,
-  });
-
-  // Compute geometric derivatives, then enhance horological tooth-tip curvature & tooth-root cavity AO!
-  const attrs = computeSurfaceDerivatives(mesh.positions, mesh.normals, mesh.indices, null);
-  const halfT = thickness * 0.5;
-  const bevelBand = Math.max(safeBevel * 1.4, thickness * 0.08);
-  const rSpan = Math.max(outerRadius - rootRadius, 1e-6);
-
-  for (let v = 0; v < mesh.vertexCount; v++) {
-    const p = v * 3;
-    const o = v * 4;
-    const x = mesh.positions[p];
-    const y = mesh.positions[p + 1];
-    const zPos = mesh.positions[p + 2];
-    const r = Math.hypot(x, zPos);
-    const nearEdgeY = Math.abs(Math.abs(y) - halfT) <= bevelBand;
-
-    // Bright curvature on tooth tips and beveled edges
-    if (r >= pitchRadius) {
-      const tipFrac = clamp((r - pitchRadius) / Math.max(outerRadius - pitchRadius, 1e-6), 0, 1);
-      attrs[o] = Math.max(attrs[o], clamp(0.45 + 0.52 * tipFrac + (nearEdgeY ? 0.18 : 0), 0, 1));
-    } else if (nearEdgeY && Math.abs(mesh.normals[p + 1]) < 0.96) {
-      // Bevel chamfer facets on rim, spokes, and bore
-      attrs[o] = Math.max(attrs[o], 0.78);
-    }
-
-    // Dark cavity AO in tooth roots & spoke interior walls
-    if (r <= pitchRadius && r >= rootRadius - m * 0.15) {
-      const rootFrac = clamp((pitchRadius - r) / Math.max(pitchRadius - rootRadius, 1e-6), 0, 1);
-      const rootAO = clamp(0.88 - 0.62 * rootFrac, 0.18, 1.0);
-      attrs[o + 1] = Math.min(attrs[o + 1], rootAO);
-    }
-    if (spokeCount >= 2 && r > effectiveHubR - m * 0.3 && r < innerRimR + m * 0.3 && Math.abs(mesh.normals[p + 1]) < 0.5) {
-      // Spoke cutout inner walls carry subtle metallic crevice shading
-      attrs[o + 1] = Math.min(attrs[o + 1], 0.58);
-    }
-
-    // Thickness channel: solid web/rim = 1.0, slender tooth tips slightly thinner = 0.75
-    attrs[o + 3] = clamp(1.0 - 0.25 * clamp((r - rootRadius) / rSpan, 0, 1), 0.5, 1.0);
-  }
-
-  mesh.attributes = attrs;
-  mesh.gearMeta = {
-    teeth: z,
-    module: m,
-    pitchRadius,
-    outerRadius,
-    rootRadius,
-    baseRadius,
-    thickness,
-    boreRadius: effectiveBore,
-    spokes: spokeCount,
-    pressureAngleDeg,
-    toothPitchAngle: tau,
-    axis: 'y',
-  };
-  return mesh;
 }

@@ -2,12 +2,9 @@
 // with exact central-difference SDF gradient normals, analytical Laplacian mean curvature,
 // and 6-ray hemisphere SDF Ambient Occlusion.
 
-import { computeBounds } from '../core/index.mjs';
+import { clamp, computeBounds, warnOnce } from '../core/index.mjs';
 import { computeNormals, computeTriplanarUVs } from './derivatives.mjs';
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
+import { validateOpts } from './util.mjs';
 
 // 12 edges of a unit cube indexed by corners 0..7 (bit0=x, bit1=y, bit2=z)
 const CUBE_EDGES = [
@@ -43,7 +40,7 @@ const CORNER_OFFSETS = [
   [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
 ];
 
-const SDF_ALLOWED_OPTS = new Set([
+export const SDF_MESH_OPTS = new Set([
   'bounds', 'resolution', 'iso', 'aoRadius', 'aoSteps', 'projectToSurface',
 ]);
 
@@ -62,8 +59,38 @@ const AO_DIRS_LOCAL = (() => {
 })();
 
 /**
+ * Thickness of a wall thinner than `cell` at a point on (or just outside) the surface with
+ * outward unit normal (nx, ny, nz), or Infinity. One step of `cell` inward must come out on a
+ * face that looks the other way: a step across a sharp corner does not count.
+ */
+export function thinWallAt(sample, cell, x, y, z, nx, ny, nz) {
+  const px = x - nx * cell, py = y - ny * cell, pz = z - nz * cell;
+  const beyond = sample(px, py, pz);
+  if (!(beyond > 0)) return Infinity;
+  const h = cell * 0.05;
+  const gx = sample(px + h, py, pz) - sample(px - h, py, pz);
+  const gy = sample(px, py + h, pz) - sample(px, py - h, pz);
+  const gz = sample(px, py, pz + h) - sample(px, py, pz - h);
+  const len = Math.hypot(gx, gy, gz);
+  if (!(len > 0) || gx * nx + gy * ny + gz * nz > -0.9 * len) return Infinity;
+  return Math.max(0, cell - (beyond * 2 * h) / len);
+}
+
+/** Warn when any `thinWallAt` result is finite: such walls are lost or damaged on this grid. */
+export function warnThinWalls(name, walls, cell, resolution) {
+  const thin = walls.filter(Number.isFinite).sort((a, b) => a - b);
+  if (thin.length === 0) return;
+  const thickness = thin[thin.length >> 1];
+  const enough = Math.ceil((resolution * cell * 1.5) / Math.max(thickness, cell / 16));
+  warnOnce(
+    `${name}: a wall about ${thickness.toPrecision(2)} thick is thinner than one grid cell (${cell.toPrecision(2)}), so it can have holes, missing parts or wrong shading. ` +
+    `Make the wall thicker, use smaller bounds, or raise resolution from ${resolution} to ${enough} or more.`
+  );
+}
+
+/**
  * Extract a watertight 3D MeshData from an implicit Signed Distance Function (negative inside,
- * positive outside) using Surface Nets.
+ * positive outside) using Surface Nets. Infinity is a valid distance; NaN throws.
  *
  * @param {(x: number, y: number, z: number) => number} sdfFn
  * @param {{
@@ -79,13 +106,7 @@ export function sdfMesh(sdfFn, opts = {}) {
   if (typeof sdfFn !== 'function') {
     throw new TypeError(`sdfMesh: first argument must be an SDF function (x, y, z) => number, got ${typeof sdfFn}`);
   }
-  if (opts && typeof opts === 'object') {
-    for (const k of Object.keys(opts)) {
-      if (!SDF_ALLOWED_OPTS.has(k)) {
-        throw new TypeError(`sdfMesh: unknown option "${k}". Valid options: ${[...SDF_ALLOWED_OPTS].join(', ')}`);
-      }
-    }
-  }
+  validateOpts('sdfMesh', opts, SDF_MESH_OPTS);
   const {
     bounds = [-1, -1, -1, 1, 1, 1],
     resolution = 32,
@@ -138,7 +159,18 @@ export function sdfMesh(sdfFn, opts = {}) {
   const minCell = Math.min(dx, dy, dz);
   const cellDiag = Math.hypot(dx, dy, dz);
 
-  // 1. Sample SDF on user grid corners, checking for non-finite values and boundary clipping
+  // Signed distance to the iso surface. Infinity becomes one cell diagonal so it can be interpolated.
+  const sample = (x, y, z) => {
+    const d = sdfFn(x, y, z);
+    if (typeof d !== 'number' || d !== d) {
+      throw new RangeError(`sdfMesh: sdfFn(${x.toFixed(3)}, ${y.toFixed(3)}, ${z.toFixed(3)}) must return a number, got ${d}`);
+    }
+    if (d === Infinity) return cellDiag;
+    if (d === -Infinity) return -cellDiag;
+    return clamp(d - iso, -1e30, 1e30);
+  };
+
+  // 1. Sample SDF on user grid corners, checking for boundary clipping
   const ugx = userNx + 1;
   const ugy = userNy + 1;
   const ugz = userNz + 1;
@@ -157,11 +189,7 @@ export function sdfMesh(sdfFn, opts = {}) {
       const onYZ = onZ || iy === 0 || iy === userNy;
       for (let ix = 0; ix < ugx; ix++) {
         const x = minX + ix * dx;
-        const raw = sdfFn(x, y, z);
-        if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-          throw new RangeError(`sdfMesh: sdfFn(${x.toFixed(3)}, ${y.toFixed(3)}, ${z.toFixed(3)}) returned non-finite value (${raw})`);
-        }
-        const val = raw - iso;
+        const val = sample(x, y, z);
         userGrid[yzOff + ix] = val;
         if (val < 0 && (onYZ || ix === 0 || ix === userNx)) {
           clippedAtBounds = true;
@@ -171,7 +199,7 @@ export function sdfMesh(sdfFn, opts = {}) {
   }
 
   // If the solid touches or exits the bounding box, pad by 1 exterior shell of positive samples
-  // so Surface Nets caps the boundary cuts cleanly and remains strictly watertight (GEOM-6).
+  // so Surface Nets caps the boundary cuts cleanly and remains strictly watertight.
   let nx = userNx, ny = userNy, nz = userNz;
   let gx = ugx, gy = ugy, gz = ugz;
   let grid = userGrid;
@@ -180,7 +208,7 @@ export function sdfMesh(sdfFn, opts = {}) {
 
   if (clippedAtBounds) {
     padded = true;
-    console.warn('[Gelatin4] sdfMesh: SDF extends past bounds and was capped at the bounding box; expand bounds to avoid clipping.');
+    warnOnce('sdfMesh: SDF extends past bounds and was capped at the bounding box; expand bounds to avoid clipping.');
     nx = userNx + 2;
     ny = userNy + 2;
     nz = userNz + 2;
@@ -328,11 +356,11 @@ export function sdfMesh(sdfFn, opts = {}) {
             vy = clamp(vy, minY, maxY);
             vz = clamp(vz, minZ, maxZ);
           } else if (projectToSurface && compRoots.length === 1) {
-            const f = sdfFn(vx, vy, vz) - iso;
+            const f = sample(vx, vy, vz);
             const h = minCell * 0.2;
-            const gxF = (sdfFn(vx + h, vy, vz) - sdfFn(vx - h, vy, vz)) / (2 * h);
-            const gyF = (sdfFn(vx, vy + h, vz) - sdfFn(vx, vy - h, vz)) / (2 * h);
-            const gzF = (sdfFn(vx, vy, vz + h) - sdfFn(vx, vy, vz - h)) / (2 * h);
+            const gxF = (sample(vx + h, vy, vz) - sample(vx - h, vy, vz)) / (2 * h);
+            const gyF = (sample(vx, vy + h, vz) - sample(vx, vy - h, vz)) / (2 * h);
+            const gzF = (sample(vx, vy, vz + h) - sample(vx, vy, vz - h)) / (2 * h);
             const g2 = gxF * gxF + gyF * gyF + gzF * gzF;
             if (g2 > 1e-8) {
               const step = clamp(f / g2, -0.35 * cellDiag, 0.35 * cellDiag);
@@ -462,7 +490,7 @@ export function sdfMesh(sdfFn, opts = {}) {
 
   const indices = new Uint32Array(idxList);
   if (vCount === 0 || indices.length === 0) {
-    console.warn('[Gelatin4] sdfMesh: zero surface crossings found within bounds (feature may be thinner than cell size or outside bounds).');
+    warnOnce('sdfMesh: zero surface crossings found within bounds (feature may be thinner than cell size or outside bounds).');
   }
 
   const meshNormals = vCount > 0 ? computeNormals(positions, indices) : new Float32Array(0);
@@ -478,18 +506,20 @@ export function sdfMesh(sdfFn, opts = {}) {
   const effAoRadius = aoRadius ?? Math.max(minCell * 5.0, Math.min(maxX - minX, maxY - minY, maxZ - minZ) * 0.22);
   const steps = Math.max(2, Math.round(aoSteps));
   const thickProbe = minCell * 2.2;
+  const maxCell = Math.max(dx, dy, dz);
+  const walls = [];
 
   for (let v = 0; v < vCount; v++) {
     const o = v * 3;
     const x = positions[o], y = positions[o + 1], z = positions[o + 2];
 
-    const f0 = sdfFn(x, y, z) - iso;
-    const fxp = sdfFn(x + h, y, z) - iso;
-    const fxm = sdfFn(x - h, y, z) - iso;
-    const fyp = sdfFn(x, y + h, z) - iso;
-    const fym = sdfFn(x, y - h, z) - iso;
-    const fzp = sdfFn(x, y, z + h) - iso;
-    const fzm = sdfFn(x, y, z - h) - iso;
+    const f0 = sample(x, y, z);
+    const fxp = sample(x + h, y, z);
+    const fxm = sample(x - h, y, z);
+    const fyp = sample(x, y + h, z);
+    const fym = sample(x, y - h, z);
+    const fzp = sample(x, y, z + h);
+    const fzm = sample(x, y, z - h);
 
     let nxV = (fxp - fxm) * inv2H;
     let nyV = (fyp - fym) * inv2H;
@@ -512,6 +542,10 @@ export function sdfMesh(sdfFn, opts = {}) {
     normals[o] = nxV;
     normals[o + 1] = nyV;
     normals[o + 2] = nzV;
+
+    if (!vertIsCap[v]) {
+      walls.push(thinWallAt(sample, maxCell, x, y, z, nxV, nyV, nzV));
+    }
 
     // Analytical Laplacian mean curvature (2*H = Δf / |∇f|)
     const laplacian = ((fxp + fxm + fyp + fym + fzp + fzm - 6 * f0) * invH2) / Math.max(gLen, 0.25);
@@ -545,7 +579,7 @@ export function sdfMesh(sdfFn, opts = {}) {
       for (let s = 1; s <= steps; s++) {
         const dist = effAoRadius * ((s * s) / (steps * steps));
         const expected = Math.max(dist * cosTilt, 1e-6);
-        const dSample = sdfFn(x + rx * dist, y + ry * dist, z + rz * dist) - iso;
+        const dSample = sample(x + rx * dist, y + ry * dist, z + rz * dist);
         rayOcc += weight * Math.max(0, (expected - dSample) / expected);
         weight *= 0.62;
       }
@@ -554,7 +588,7 @@ export function sdfMesh(sdfFn, opts = {}) {
     const cavityAO = clamp(1.0 - (occAccum / 6) * 0.95, 0.06, 1.0);
 
     // Back-side thickness probe for subsurface scattering
-    const backD = sdfFn(x - nxV * thickProbe, y - nyV * thickProbe, z - nzV * thickProbe) - iso;
+    const backD = sample(x - nxV * thickProbe, y - nyV * thickProbe, z - nzV * thickProbe);
     const thickness = clamp(-backD / thickProbe, 0.08, 1.0);
 
     const aoOff = v * 4;
@@ -563,6 +597,34 @@ export function sdfMesh(sdfFn, opts = {}) {
     attributes[aoOff + 2] = 0.0;
     attributes[aoOff + 3] = thickness;
   }
+
+  // A wall can also slip between the samples: look for positive samples within half a cell of
+  // a surface whose neighbours are all positive too.
+  for (let iz = 1; iz < userNz; iz++) {
+    for (let iy = 1; iy < userNy; iy++) {
+      for (let ix = 1; ix < userNx; ix++) {
+        const i = iz * uStrideZ + iy * uStrideY + ix;
+        const f = userGrid[i];
+        const x0 = userGrid[i - 1], x1 = userGrid[i + 1];
+        const y0 = userGrid[i - uStrideY], y1 = userGrid[i + uStrideY];
+        const z0 = userGrid[i - uStrideZ], z1 = userGrid[i + uStrideZ];
+        if (f < 0 || x0 < 0 || x1 < 0 || y0 < 0 || y1 < 0 || z0 < 0 || z1 < 0) continue;
+        // Steepest one-sided slope: a thin wall between two samples hides from a central difference
+        const slope = Math.max(Math.abs(f - x0), Math.abs(f - x1), Math.abs(f - y0), Math.abs(f - y1), Math.abs(f - z0), Math.abs(f - z1));
+        if (f > slope) continue;
+        const x = minX + ix * dx, y = minY + iy * dy, z = minZ + iz * dz;
+        const gx = sample(x + h, y, z) - sample(x - h, y, z);
+        const gy = sample(x, y + h, z) - sample(x, y - h, z);
+        const gz = sample(x, y, z + h) - sample(x, y, z - h);
+        const len = Math.hypot(gx, gy, gz);
+        const reach = (f * 2 * h) / len;
+        if (!(reach < maxCell)) continue;
+        const ax = gx / len, ay = gy / len, az = gz / len;
+        walls.push(thinWallAt(sample, maxCell, x - ax * reach, y - ay * reach, z - az * reach, ax, ay, az));
+      }
+    }
+  }
+  warnThinWalls('sdfMesh', walls, maxCell, Math.max(userNx, userNy, userNz));
 
   const meshBounds = computeBounds(positions);
   const uvs = computeTriplanarUVs(positions, normals, meshBounds);

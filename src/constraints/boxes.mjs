@@ -30,21 +30,11 @@ export function obbTopYAt(obb, x, z, marginAxis0 = 0, marginAxis2 = 0) {
   return Number.isFinite(yMax) ? yMax : null;
 }
 
-/**
- * Height of the surface a thing at (x, z) would rest on. Beside the box this continues the plane of its
- * upward face, kept within that face's own height range, so a point on the rim never jumps to the far end.
- */
-export function obbTopAt(obb, x, z) {
-  const hit = obbTopYAt(obb, x, z);
-  if (hit !== null) return hit;
-  const { center, axes, halfExtents } = obb;
-  const rise = axes.map((a) => Math.abs(a[1]));
-  const k = rise.indexOf(Math.max(...rise));
-  const up = axes[k][1] < 0 ? vec3.scale(axes[k], -1) : axes[k];
-  const face = vec3.add(center, vec3.scale(up, halfExtents[k]));
-  const y = face[1] - ((x - face[0]) * up[0] + (z - face[2]) * up[2]) / up[1];
-  const range = rise.reduce((sum, r, i) => (i === k ? sum : sum + r * halfExtents[i]), 0);
-  return clamp(y, face[1] - range, face[1] + range);
+/** Outward direction of the face that makes up most of the box as seen from above. */
+export function topNormal({ axes, halfExtents }) {
+  const seen = axes.map((a, i) => Math.abs(a[1]) * halfExtents[(i + 1) % 3] * halfExtents[(i + 2) % 3]);
+  const up = axes[seen.indexOf(Math.max(...seen))];
+  return up[1] < 0 ? vec3.scale(up, -1) : up;
 }
 
 // Closest point on OBB to world point p
@@ -270,10 +260,37 @@ export function obbDistance(a, b) {
   const ca = obbCorners(a), cb = obbCorners(b);
   for (const p of ca) consider(p, closestPointOnObb(b, p));
   for (const q of cb) consider(closestPointOnObb(a, q), q);
-  for (const [i, j] of EDGES) {
+  // Edges cannot do better once the planes through the closest points, at right angles to the line between them, have
+  // all of each box on its own side.
+  const way = vec3.sub(to, from);
+  const proven = best < 1e-9 || Math.min(...cb.map((q) => vec3.dot(q, way))) - Math.max(...ca.map((p) => vec3.dot(p, way))) >= best * (best - 1e-12);
+  for (const [i, j] of proven ? [] : EDGES) {
     for (const [k, l] of EDGES) consider(...closestOnSegments(ca[i], ca[j], cb[k], cb[l]));
   }
   const apart = best > 1e-9 ? vec3.sub(to, from) : vec3.sub(b.center, a.center);
   const len = vec3.len(apart);
   return { distance: best, direction: len > 1e-9 ? vec3.scale(apart, 1 / len) : [0, 1, 0] };
+}
+
+/**
+ * Bring box B towards box A from the far side along the unit direction `way`, until the closest points are `gap`
+ * apart. Returns how far B moves (`step`), and the `normal` of the contact, scaled so that normal . way = 1: sliding B
+ * at right angles to it keeps the gap. When B passes by without ever getting that close, `miss` is the closest it got
+ * and `step` only brings it level with A.
+ */
+export function moveToGap(a, b, way, gap) {
+  const reach = (box) => box.axes.reduce((sum, axis, k) => sum + Math.abs(vec3.dot(axis, way)) * box.halfExtents[k], 0);
+  const level = vec3.dot(vec3.sub(a.center, b.center), way) + reach(a) + reach(b) + gap;
+  let step = level, normal = way, closest = Infinity;
+  // The distance along a straight line is convex, so stepping by its slope from outside never jumps past the contact.
+  for (let k = 0; k < 60; k++) {
+    const { distance, direction } = obbDistance(a, { ...b, center: vec3.add(b.center, vec3.scale(way, step)) });
+    const slope = vec3.dot(direction, way);
+    if (distance > 1e-9 && slope > 1e-6) normal = vec3.scale(direction, 1 / slope);
+    if (distance <= gap + 1e-9) return { step, normal, miss: null };
+    closest = Math.min(closest, distance);
+    if (slope <= 1e-6) break;
+    step -= (distance - gap) / slope;
+  }
+  return { step: level, normal: way, miss: closest };
 }
