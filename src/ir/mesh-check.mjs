@@ -124,6 +124,8 @@ function worldPositions({ mesh, matrix: m }) {
   return out;
 }
 
+const squared = (x, y, z) => x * x + y * y + z * z;
+
 /** Does the segment p0-p1 pass through the inside of triangle abc? Touching an edge does not count. */
 function segmentHitsTriangle(s, i, j, t) {
   const px = s[i], py = s[i + 1], pz = s[i + 2];
@@ -132,7 +134,7 @@ function segmentHitsTriangle(s, i, j, t) {
   const e2x = t[6] - t[0], e2y = t[7] - t[1], e2z = t[8] - t[2];
   const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
   const det = e1x * hx + e1y * hy + e1z * hz;
-  if (Math.abs(det) <= 1e-9 * Math.hypot(dx, dy, dz) * Math.hypot(e1x, e1y, e1z) * Math.hypot(e2x, e2y, e2z)) return false;
+  if (det * det <= 1e-18 * squared(dx, dy, dz) * squared(e1x, e1y, e1z) * squared(e2x, e2y, e2z)) return false;
   const f = 1 / det;
   const sx = px - t[0], sy = py - t[1], sz = pz - t[2];
   const u = f * (sx * hx + sy * hy + sz * hz);
@@ -186,7 +188,7 @@ function isInside([ox, oy, oz], wp, idx) {
       const e2x = wp[c] - ax, e2y = wp[c + 1] - ay, e2z = wp[c + 2] - az;
       const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
       const det = e1x * hx + e1y * hy + e1z * hz;
-      if (Math.abs(det) <= 1e-10 * Math.hypot(e1x, e1y, e1z) * Math.hypot(e2x, e2y, e2z)) continue;
+      if (det * det <= 1e-20 * squared(e1x, e1y, e1z) * squared(e2x, e2y, e2z)) continue;
       const f = 1 / det;
       const sx = ox - ax, sy = oy - ay, sz = oz - az;
       const u = f * (sx * hx + sy * hy + sz * hz);
@@ -239,6 +241,11 @@ export function createOverlapTest(budget = 40_000_000) {
 
     const lo = [0, 1, 2].map((k) => Math.max(a.worldBounds.min[k], b.worldBounds.min[k]) - 1e-4);
     const hi = [0, 1, 2].map((k) => Math.min(a.worldBounds.max[k], b.worldBounds.max[k]) + 1e-4);
+    const holdBoth = (at) => {
+      const p = at.map((f, k) => lo[k] + f * (hi[k] - lo[k]));
+      return isInside(p, wpA, idxA) && isInside(p, wpB, idxB);
+    };
+    if (holdBoth(SAMPLES[0])) return 'cross'; // much cheaper than looking for triangles that cross
     const inA = trianglesInBox(wpA, idxA, lo, hi);
     const inB = trianglesInBox(wpB, idxB, lo, hi);
 
@@ -273,10 +280,6 @@ export function createOverlapTest(budget = 40_000_000) {
     }
     if ((inA.length && isInside(middleOf(inA[0]), wpB, idxB)) || (inB.length && isInside(middleOf(inB[0]), wpA, idxA))) return 'cross';
     // Boxes with faces in one plane overlap without any edge passing through the inside of a face.
-    for (const at of SAMPLES) {
-      const p = at.map((f, k) => lo[k] + f * (hi[k] - lo[k]));
-      if (isInside(p, wpA, idxA) && isInside(p, wpB, idxB)) return 'cross';
-    }
-    return 'none';
+    return SAMPLES.slice(1).some(holdBoth) ? 'cross' : 'none';
   };
 }
