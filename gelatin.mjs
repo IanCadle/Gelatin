@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin 4.
-// Commands: help | schema | check | plan-patch | stills | port | mcp
+// Commands: help | schema | check | plan-patch | stills | mcp
 
 import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -20,7 +20,6 @@ import {
   lintScene,
   materializeIRToScene,
   validateIRDocument,
-  analyzeThreeSource,
   startMcpServer,
   formatCompactResult,
   MCP_LIMITS,
@@ -48,7 +47,6 @@ COMMANDS
   node gelatin.mjs check <ir.json> [--no-framing] [--max-lines 20]
   node gelatin.mjs plan-patch <ir.json> <patch.json>
   node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]
-  node gelatin.mjs port --analyze <three-file.js>
   node gelatin.mjs mcp [--root dir]`;
 
 const SCHEMAS = {
@@ -351,21 +349,6 @@ async function cmdStills(rest) {
   return 0;
 }
 
-async function cmdPort(rest) {
-  const { positional, flags } = parseCommandArgs(rest, {
-    analyze: { type: 'string' },
-  });
-  const targetFile = typeof flags.analyze === 'string' ? flags.analyze : positional[0];
-  if (!targetFile || (typeof flags.analyze === 'string' && positional.length > 0) || positional.length > 1) {
-    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs port --analyze <three-file.js>' }));
-    return 1;
-  }
-  const { resolved, text } = await readTextLimited(targetFile);
-  const report = analyzeThreeSource(text, path.basename(resolved));
-  console.log(JSON.stringify(report, null, 2));
-  return 0;
-}
-
 async function cmdMcp(rest) {
   const { positional, flags } = parseCommandArgs(rest, {
     root: { type: 'string' },
@@ -405,8 +388,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         return await cmdPlanPatch(rest);
       case 'stills':
         return await cmdStills(rest);
-      case 'port':
-        return await cmdPort(rest);
       case 'mcp':
         return await cmdMcp(rest);
       default:

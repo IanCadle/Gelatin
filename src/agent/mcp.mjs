@@ -26,7 +26,6 @@ import {
   CANONICAL_GENERATORS,
   GENERATOR_LIMITS,
 } from './linter.mjs';
-import { analyzeThreeSource } from './port-three.mjs';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_SERVER_INFO = Object.freeze({
@@ -259,48 +258,6 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
   return candidate;
 }
 
-async function resolveSandboxedReadFilePath(userPath, sandboxRoot) {
-  if (typeof userPath !== 'string' || userPath.trim().length === 0) {
-    throw new SandboxError('INVALID_PATH', 'filePath must be a non-empty string');
-  }
-  if (userPath.includes('\0')) {
-    throw new SandboxError('INVALID_PATH', 'filePath contains null byte');
-  }
-
-  const rootReal = resolveSandboxRoot(sandboxRoot);
-  const candidate = path.resolve(rootReal, userPath);
-  if (!isInsideSandbox(rootReal, candidate)) {
-    throw new SandboxError(
-      'PATH_OUTSIDE_SANDBOX',
-      `filePath "${userPath}" resolves outside sandbox root "${rootReal}"`
-    );
-  }
-
-  let st;
-  try {
-    st = await fs.stat(candidate);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      throw new SandboxError('FILE_NOT_FOUND', `Source file "${userPath}" does not exist inside sandbox`);
-    }
-    throw new SandboxError('INVALID_PATH', `Cannot access "${userPath}": ${err?.message ?? String(err)}`);
-  }
-
-  if (!st.isFile()) {
-    throw new SandboxError('INVALID_PATH', `filePath "${userPath}" must be a regular file, not a directory`);
-  }
-
-  const realTarget = await fs.realpath(candidate);
-  if (!isInsideSandbox(rootReal, realTarget)) {
-    throw new SandboxError(
-      'PATH_OUTSIDE_SANDBOX',
-      `filePath "${userPath}" resolves outside sandbox root via symlink`
-    );
-  }
-
-  return { resolved: realTarget, stat: st };
-}
-
 function normalizeIRArg(ir) {
   if (!ir || typeof ir !== 'object' || Array.isArray(ir)) {
     throw new SandboxError('INVALID_IR', 'Expected a Gelatin IR object (gelatin.ir.v1)');
@@ -408,19 +365,6 @@ export const MCP_TOOLS = Object.freeze([
         environment: { type: ['string', 'object'] },
         outPath: { type: 'string', description: 'Optional sandboxed .png path to write encoded PNG bytes.' },
         includeBase64: { type: 'boolean', default: false, description: 'When true, returns a native MCP { type: "image", mimeType: "image/png" } content block.' },
-      },
-    },
-  },
-  {
-    name: 'gelatin_port_analyze',
-    description: 'Run deterministic static Three.js / R3F pre-analyzer and emit a PortContract v1 migration report.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        source: { type: 'string', description: 'Three.js / R3F JS/TS/HTML source snippet.' },
-        filePath: { type: 'string', description: 'Sandboxed path to Three.js / R3F source file.' },
-        filename: { type: 'string', description: 'Display filename for the PortContract report.' },
       },
     },
   },
@@ -778,33 +722,6 @@ async function toolRenderStill(args = {}, ctx = {}) {
   return { _mcpToolResult: true, data: out, imageBase64 };
 }
 
-async function toolPortAnalyze(args = {}, ctx = {}) {
-  let source = args.source;
-  let filename = args.filename ?? args.filePath ?? 'snippet.js';
-
-  if (typeof source !== 'string') {
-    if (typeof args.filePath !== 'string' || !args.filePath.trim()) {
-      throw new SandboxError('INVALID_PARAMS', 'gelatin_port_analyze requires "source" string or "filePath"');
-    }
-    const { resolved, stat } = await resolveSandboxedReadFilePath(args.filePath, ctx.root);
-    if (stat.size > MCP_LIMITS.maxPayloadBytes) {
-      throw new SandboxError(
-        'PAYLOAD_TOO_LARGE',
-        `Source file (${stat.size} bytes) exceeds sandbox limit (${MCP_LIMITS.maxPayloadBytes} bytes)`
-      );
-    }
-    source = await fs.readFile(resolved, 'utf8');
-    filename = args.filename ?? path.basename(resolved);
-  } else if (Buffer.byteLength(source, 'utf8') > MCP_LIMITS.maxPayloadBytes) {
-    throw new SandboxError(
-      'PAYLOAD_TOO_LARGE',
-      `Source string exceeds sandbox limit (${MCP_LIMITS.maxPayloadBytes} bytes)`
-    );
-  }
-
-  return analyzeThreeSource(source, filename);
-}
-
 // ============================================================================
 // JSON-RPC 2.0 Request Dispatcher (Directly Testable Without Child Processes!)
 // ============================================================================
@@ -939,9 +856,6 @@ export async function handleMcpRequest(rawReq, opts = {}) {
             break;
           case 'gelatin_render_still':
             res = await toolRenderStill(toolArgs, ctx);
-            break;
-          case 'gelatin_port_analyze':
-            res = await toolPortAnalyze(toolArgs, ctx);
             break;
         }
 

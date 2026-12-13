@@ -22,7 +22,7 @@ import {
   createSkeleton, createAnimationClip, createAnimationMixer,
   sampleTrack, createArticulatedRigFixture, applyTwoBoneIK,
 } from '../src/anim/index.mjs';
-import { lintScene, analyzeThreeSource } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/index.mjs';
 import { createSpatialWorld } from '../src/sim/index.mjs';
 import { createParticleSystem } from '../src/fx/index.mjs';
@@ -485,11 +485,6 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
   assert.ok(Array.isArray(glbAsset.lights) && Array.isArray(glbAsset.cameras) && Array.isArray(glbAsset.warnings));
   assert.ok(Array.isArray(glbAsset.meshes[0].primitives));
   assert.ok('meshIndex' in glbAsset.nodes[0] && 'skinIndex' in glbAsset.nodes[0]);
-
-  const port = analyzeThreeSource("import * as THREE from 'three';\nnew THREE.WebGLRenderer();\nnew THREE.MeshStandardMaterial();", 'a.js');
-  assert.ok(Array.isArray(port.detectedImports) && Array.isArray(port.unknown) && port.savings && port.conversionHints.length > 0);
-  const h0 = port.conversionHints[0];
-  assert.ok(typeof h0.category === 'string' && typeof h0.line === 'number' && typeof h0.snippet === 'string' && typeof h0.replacement === 'string' && typeof h0.details === 'string');
 
   const fRes = compileField(({ pos, fbm }) => fbm(pos.mul(2), 4).add(fbm(pos.mul(3), 4)));
   assert.ok(fRes.hoistCandidates.length > 0);
