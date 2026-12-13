@@ -20,7 +20,7 @@ const viewer = await mountViewer('#stage', scene, { onTick: (dt, time, v) => v.u
 - **Layer:** leave `layer` out and the first match decides: `transmission` above 0.05 is `'glass'`; then `alphaMode`; `alphaCutoff` above 0 is `'cutout'`; `opacity` below 1 is see-through. For water, set `layer: 'water'`. Glass also needs a real `ior` (water 1.333, glass 1.5, sapphire 1.77).
 - **Ids:** edit by id. A number means the pick id of an object, or the index `scene.addMaterial()` returned for a material, never a position in `scene.objects`.
 - **Presets:** `coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`. Wind is `windSpeed` in metres per second. Add lights with `scene.addLight()`, up to 256.
-- **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`.
+- **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`. An image is the right way up on `geom.plane`, and upside down on the sides of the other shapes: add `uvScale: [1, -1]` there.
 
 ## 3. Modules
 The names listed for core, field, geom, constraints, ir, viewer and wasm also come from `@gelatin/engine`. Import the rest from their own path.
