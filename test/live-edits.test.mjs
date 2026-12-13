@@ -1,10 +1,10 @@
 // The rule: a scene loaded whole and the same scene built by live edits give the same data on the graphics card.
 // Random edits run on a viewer and on a plain list; the list is then loaded into a fresh viewer, and what each
 // object draws is compared. Runs on stand-ins for WebGPU and WebGL 2, so it needs no browser.
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
+import { testWithKnownFaults } from './helpers/known-faults.mjs';
 import { difference, drawnObjects, drawnObjectsGl, frameOf, frameOfGl } from './helpers/drawn.mjs';
 import { mountViewer, geom, mat4, packCompactScatter, defineMaterial, createPRNG } from '../src/index.mjs';
 
@@ -98,7 +98,7 @@ const RULES = {
   'everything together': [Object.keys(EDITS), { withScatter: true, steps: 24 }],
 };
 // Known faults, with the reason. A fixed one must be taken out of this list.
-const TODO = {
+const KNOWN_FAULTS = {
   'webgpu: skinned objects': 'a skinned object added live is drawn without its joints',
   'webgpu: everything together': 'a skinned object added live is drawn without its joints',
   'webgl2: everything together': 'setUniform is forgotten when no object uses the material yet',
@@ -117,13 +117,8 @@ const TODO = {
   'webgl2: light and sky of a second scene replace the first': 'a scene without an environment keeps the old one',
   'webgl2: adding and removing over and over keeps no memory': 'the buffers of a removed object are freed at the next setScene only',
 };
-const eachBackend = (name, run) => {
-  for (const [backend, b] of Object.entries(BACKENDS)) test(`${backend}: ${name}`, async (t) => {
-    const reason = TODO[`${backend}: ${name}`];
-    try { await run(backend, b); } catch (e) { if (reason) t.todo(reason); throw e; }
-    assert.equal(reason, undefined, 'this works now: take its line out of TODO');
-  });
-};
+const check = testWithKnownFaults(KNOWN_FAULTS);
+const eachBackend = (name, run) => { for (const [backend, b] of Object.entries(BACKENDS)) check(`${backend}: ${name}`, () => run(backend, b)); };
 for (const [name, [edits, opts]] of Object.entries(RULES)) eachBackend(name, (backend) => compare(backend, edits, opts));
 
 // --- One edit each, for what the random ones do not reach ---

@@ -67,26 +67,44 @@ test('wasm: zero-crate SIMD128 terrain, solid & spatial kernels + JS fallback + 
       h[z * side + x] = Math.max(0, 8 * (1 - Math.hypot(dx, dz)));
     }
   }
-  const eroded = erodeHeightfieldWasm(h, side, { cellSize: 1.5, steps: 12 });
-  assert.equal(eroded.backend, expectedBackend);
-  assert.equal(eroded.height.length, side * side);
-  assert.equal(eroded.quantized.length, side * side);
-  assert.ok(Number.isFinite(eroded.sampleHeight(0, 0)));
+  // Each kernel and the JavaScript that stands in for it give the same answer.
+  const largest = (a, b) => { assert.equal(a.length, b.length); let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+  const both = (run) => {
+    const own = run({}), js = run({ forceJs: true });
+    assert.equal(own.backend, expectedBackend); assert.equal(js.backend, 'js');
+    return [own, js];
+  };
+  const [eroded, erodedJs] = both((o) => erodeHeightfieldWasm(h, side, { cellSize: 0.2, steps: 12, ...o }));
+  for (const plane of ['height', 'moisture', 'curvature', 'quantized']) assert.ok(largest(eroded[plane], erodedJs[plane]) < 1e-4, plane);
+  const sum = (a) => a.reduce((t, v) => t + v, 0);
+  assert.ok(largest(eroded.height, h) > 0.05, 'erosion moves earth');
+  assert.ok(Math.abs(sum(eroded.height) / sum(h) - 1) < 0.02, 'and neither makes nor loses much of it');
+  assert.ok(Math.abs(eroded.sampleHeight(0, 0) - eroded.height[32 * side + 32]) < 1e-5);
+  assert.equal(eroded.quantized[eroded.height.indexOf(eroded.maxHeight)], 65535);
 
-  const gear = buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003 });
-  assert.equal(gear.backend, expectedBackend);
-  assert.ok(gear.vertexCount > 100 && gear.indexCount > 300);
+  const reach = (m, k) => { let r = 0; for (let i = k; i < m.positions.length; i += 3) r = Math.max(r, Math.abs(m.positions[i])); return r; };
+  const sameMesh = ([a, b]) => { assert.deepEqual(a.indices, b.indices); for (const k of ['positions', 'normals', 'attributes']) assert.ok(largest(a[k], b[k]) < 1e-4, k); return a; };
+  const gear = sameMesh(both((o) => buildInvoluteGearWasm({ teeth: 24, module: 0.001, thickness: 0.002, boreRadius: 0.003, ...o })));
+  assert.ok(Math.abs(reach(gear, 0) - 0.013) < 1e-4, 'the tips reach half of module x teeth, and one module more');
+  assert.ok(Math.abs(reach(gear, 1) - 0.001) < 1e-6);
 
-  const sdf = buildSdfMeshWasm([
+  const sdf = sameMesh(both((o) => buildSdfMeshWasm([
     { prim: 'sphere', combine: 'union', pos: [0, 0, 0], params: [0.8, 0, 0] },
     { prim: 'box', combine: 'smoothSubtract', pos: [0.4, 0, 0], params: [0.45, 0.45, 0.45], smoothK: 0.1 },
-  ], { resolution: 20, boundsHalf: 1.2 });
-  assert.equal(sdf.backend, expectedBackend);
-  assert.ok(sdf.vertexCount > 50);
+  ], { resolution: 20, boundsHalf: 1.2, ...o })));
+  for (let i = 0; i < sdf.positions.length; i += 3) {
+    const [x, y, z] = sdf.positions.subarray(i, i + 3);
+    assert.ok(Math.hypot(x, y, z) < 0.8 + 0.06, 'every point is in the ball, give or take half a cell');
+    assert.ok(Math.max(Math.abs(x - 0.4), Math.abs(y), Math.abs(z)) > 0.4, 'and outside the box that was cut away');
+  }
 
-  const pts = poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42 });
-  assert.equal(pts.backend, expectedBackend);
-  assert.ok(pts.count > 50);
+  const [pts, ptsJs] = both((o) => poissonScatterWasm({ countMax: 150, minDist: 2.0, worldSize: 60, seed: 42, ...o }));
+  assert.equal(pts.count, 150);
+  assert.ok(largest(pts.points, ptsJs.points) < 1e-4);
+  for (let i = 0; i < pts.count; i++) for (let j = 0; j < i; j++) {
+    const [x, z] = pts.points.subarray(i * 2), [u, w] = pts.points.subarray(j * 2);
+    assert.ok(Math.hypot(x - u, z - w) >= 2 - 1e-4, 'no two points are closer than minDist');
+  }
 
   assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 65, steps: 9, hasWebGPU: true, needsCpuReadback: true, hasWasm: true }), 'wasm');
   assert.equal(selectExecutionBackend({ kind: 'erosion', gridSize: 257, steps: 24, hasWebGPU: true, needsCpuReadback: false, hasWasm: true }), 'webgpu');
@@ -110,22 +128,28 @@ test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with 
   assert.ok(mat.fieldGraph.hoistCandidates.length >= 1);
   assert.ok(mat.fieldGraph.sourceTags.some((t) => t.semanticId === 'wood_warp'));
 
-  const out = mat.fieldGraph.cpu({ pos: [0.3, 0.7, -0.2], curvature: 0.8, cavity: 0.9, time: 0 });
-  assert.equal(out.color.length, 3);
-  assert.ok(out.color.every((c) => Number.isFinite(c) && c >= 0));
+  // The same material worked out step by step from its parts.
+  const pos = [0.3, 0.7, -0.2], number = (f) => compileField(f).cpu({ pos });
+  const grain = Math.sin(pos[0] * 50 + number(({ pos: p, fbm }) => fbm(p.mul(2.5), 3)) * 0.35 * 6) * 0.5 + 0.5;
+  const linear = (hex) => [1, 3, 5].map((i) => { const c = parseInt(hex.slice(i, i + 2), 16) / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  const blend = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const want = blend(blend(linear('#402010'), linear('#AD7942'), grain), linear('#E6C896'), 0.8 * 0.5).map((v) => v * (0.9 * 0.5 + 0.5));
+  const out = mat.fieldGraph.cpu({ pos, curvature: 0.8, cavity: 0.9, time: 0 });
+  want.forEach((v, i) => assert.ok(Math.abs(out.color[i] - v) < 1e-5, `${out.color}, expected ${want}`));
+  assert.ok(Math.abs(out.roughness - (number(({ pos: p, noise }) => noise(p.mul(80))) * 0.25 + 0.35)) < 1e-5);
+  assert.equal(out.metallic, 0);
 
   const sdf = compileSdfCpu(({ pos, sdfSphere, smoothSubtract, sdfBox }) =>
     smoothSubtract(sdfSphere(pos, 1.0), sdfBox(pos.sub([0.5, 0, 0]), [0.4, 0.4, 0.4]), 0.1)
   );
-  assert.ok(sdf.eval(0, 0, 0) < 0);
-  assert.ok(sdf.eval(2, 0, 0) > 0);
+  for (const [x, d] of [[0, -0.1], [2, 1], [0.5, 0.4]]) assert.ok(Math.abs(sdf.eval(x, 0, 0) - d) < 1e-5, `${sdf.eval(x, 0, 0)} at ${x}, expected ${d}`);
   assert.ok(sdf.wgsl.includes('g4_smooth_subtract'));
 });
 
 test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/grass composition & 4-layer pin conflict/undo', () => {
   const gearA = geom.involuteGear({ teeth: 36, module: 0.0005, thickness: 0.001, boreRadius: 0.002 });
   const gearB = geom.involuteGear({ teeth: 18, module: 0.0005, thickness: 0.001, boreRadius: 0.001 });
-  assert.ok(gearA.gearMeta.pitchRadius > 0 && gearB.gearMeta.pitchRadius > 0);
+  assert.ok(Math.abs(gearA.gearMeta.pitchRadius - 0.009) < 1e-9 && Math.abs(gearB.gearMeta.pitchRadius - 0.0045) < 1e-9);
 
   const solved = solveConstraints(
     [
@@ -142,15 +166,13 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
   const expectedDist = gearA.gearMeta.pitchRadius + gearB.gearMeta.pitchRadius;
   assert.ok(Math.abs(Math.hypot(posB[0], posB[2]) - expectedDist) < 1e-6);
 
-  const rock = geom.sdfMesh((x, y, z) => Math.hypot(x, y, z) - 0.8, { bounds: [-1.1, -1.1, -1.1, 1.1, 1.1, 1.1], resolution: 14 });
-  assert.ok(rock.vertexCount > 40 && rock.attributes.length === rock.vertexCount * 4);
-
   // tree3D & grassClump were removed from core geom (composed from tubeSpline + mergeMeshes + raw per Cookbook #12)
   assert.equal('tree3D' in geom, false);
   assert.equal('grassClump' in geom, false);
   const branch = geom.tubeSpline([[0, 0, 0], [0, 1.5, 0], [0.4, 3.0, 0.2]], 0.14, { radialSegs: 8, radiusFn: (t) => 0.14 * (1 - 0.65 * t) });
   const merged = geom.mergeMeshes([branch]);
-  assert.ok(merged.vertexCount > 24 && merged.indexCount > 60);
+  assert.deepEqual(merged.positions, branch.positions);
+  assert.deepEqual(merged.indices, branch.indices);
 });
 
 test('agent + software rasterizer + MCP + port-from-three', async () => {
@@ -172,13 +194,20 @@ test('agent + software rasterizer + MCP + port-from-three', async () => {
   scene.add('hero_box', geom.bevelBox(2, 2, 2, 0.1), { id: 'pbr', albedo: [0.4, 0.5, 0.6], roughness: 0.4, metallic: 0.1 });
   const sw = renderSoftware(scene, { eye: [4, 3, 5], target: [0, 0, 0] }, { width: 160, height: 120 });
   const cov = analyzeCoverage(sw.pickIds, sw.idMap);
-  assert.ok(cov.objects.some((o) => o.id === 'hero_box' && o.pixels > 50));
+  assert.deepEqual(cov.objects.map((o) => o.id), ['hero_box']);
+  const { minX, maxX, minY, maxY } = cov.objects[0].bbox, [box] = cov.objects;
+  assert.ok(Math.abs((minX + maxX) / 2 - 80) < 2 && Math.abs((minY + maxY) / 2 - 60) < 5, `a box at the point the camera looks at is in the middle, not at ${[minX, maxX, minY, maxY]}`);
+  assert.ok(box.pixels > 2500 && box.pixels < 2950, `${box.pixels} pixels`);
   const png = encodePNG(sw.rgba, sw.width, sw.height);
   assert.deepEqual([...png.slice(0, 4)], [137, 80, 78, 71]);
 
   const lint = lintScene(scene, { camera: { eye: [4, 3, 5], target: [0, 0, 0] } });
-  assert.ok(['ok', 'warn', 'error'].includes(lint.status));
-  assert.ok(Number.isFinite(sampleOceanHeight(2.5, -1.2, 1.0, 9.0, 0.0)));
+  assert.deepEqual([lint.status, lint.diagnostics], ['ok', []]);
+
+  const wave = (t, wind, level) => sampleOceanHeight(2.5, -1.2, t, wind, level);
+  assert.ok(Math.abs(wave(1, 0, 0)) < 0.2 * Math.abs(wave(1, 9, 0)) + 0.01, 'without wind the water is nearly flat');
+  assert.notEqual(wave(1, 9, 0), wave(2, 9, 0));
+  assert.ok(Math.abs(wave(1, 9, 1) - wave(1, 9, 0) - 1) < 1e-6, 'the waves ride on the water level');
 });
 
 test('showcases: Beacon Cove, Chronograph Watch, and 100K Compute Nebula construct & patch cleanly', async () => {
@@ -240,9 +269,17 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
   const loaded = await loadGLB(glbBytes);
   assert.equal(loaded.objects.length, 1);
   assert.equal(loaded.objects[0].mesh.vertexCount, rig.mesh.vertexCount);
-  assert.ok(loaded.objects[0].mesh.joints.length === rig.mesh.joints.length);
-  assert.ok(loaded.skins.length === 1);
-  assert.ok(loaded.animations.length === 1);
+  const [back] = loaded.objects, material = loaded.scene.materials[back.materialIndex];
+  for (const list of ['positions', 'joints', 'indices']) assert.deepEqual([...back.mesh[list]], [...rig.mesh[list]], list);
+  back.mesh.weights.forEach((w, i) => assert.ok(Math.abs(w - rig.mesh.weights[i]) < 1e-2, 'weights'));
+  [[material.roughness, 0.25], [material.metallic, 0.9], [material.albedo[0], 0.9], [material.albedo[2], 0.36]].forEach(([is, want]) => assert.ok(Math.abs(is - want) < 1e-3, `${is}, expected ${want}`));
+  assert.equal(loaded.skins.length, 1);
+  assert.deepEqual(loaded.skins[0].joints.map((j) => j.parent), rig.skeleton.joints.map((j) => j.parent));
+  // The loaded clip on the loaded skeleton puts the joints where the original put them.
+  const replay = createAnimationMixer(createSkeleton(loaded.skins[0].joints));
+  replay.addClip(loaded.animations[0]);
+  replay.play(loaded.animations[0].name, { loop: 'repeat', weight: 1 });
+  replay.update(0.5).jointMatrices.forEach((v, i) => assert.ok(Math.abs(v - jointMatrices[i]) < 1e-3, `joint matrices differ at ${i}`));
 });
 
 test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, spatial audio & fast scatter', () => {
@@ -257,7 +294,9 @@ test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, s
     rotY: new Float32Array(64).fill(0.5),
     materialId: 1,
   });
+  const one = packCompactScatter(Array.from({ length: 64 }, () => ({ pos: [0, 0, 0], scale: 1, rot: [0, 0.5, 0], materialId: 1, archetypeId: 0 })));
   assert.equal(flat.byteLength, 64 * COMPACT_SCATTER_BYTES);
+  assert.deepEqual(new Uint8Array(flat.buffer ?? flat), new Uint8Array(one.buffer ?? one));
 
   const audio = createSpatialAudio();
   audio.setListener([0, 1.7, 4], [0, 0, -1], [0, 1, 0]);
