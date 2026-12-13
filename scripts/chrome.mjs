@@ -59,7 +59,9 @@ function findChrome() {
 
 // Chrome on Windows offers no SwiftShader adapter for WebGPU while WebGL uses SwiftShader too. WARP, the software
 // renderer of Windows, takes WebGL there. Without a flag for it, WebGL would use the graphics card.
-const CPU_ARGS = ['--use-webgpu-adapter=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', `--use-angle=${process.platform === 'win32' ? 'd3d11-warp' : 'swiftshader'}`];
+// On Linux the page itself must be drawn with Vulkan too, or the first WebGPU picture on a page ends Chrome's graphics process.
+const CPU_ARGS = ['--use-webgpu-adapter=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', `--use-angle=${process.platform === 'win32' ? 'd3d11-warp' : 'swiftshader'}`,
+  ...(process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-vulkan=swiftshader'] : [])];
 const SOFTWARE = /swiftshader|basic render|warp|llvmpipe/i;
 const ADAPTERS = `(async () => {
   const name = async (o) => { const i = (await navigator.gpu?.requestAdapter(o))?.info; return i ? [i.vendor, i.architecture, i.device, i.description].join(' ').trim() || 'unnamed' : ''; };
@@ -72,6 +74,7 @@ const ADAPTERS = `(async () => {
  * Starts a headless Chrome with one page.
  * goto(url, ready): loads an address and waits until the expression `ready` is true in the page.
  * adapters: what draws, by name, '' for what Chrome does not offer. Known after the first goto.
+ * said(): the last lines that Chrome itself wrote, for when its graphics process ends.
  * evaluate(code), screenshot(file?) -> base64 PNG, logs: [{ type, text }] of warnings, errors and uncaught exceptions.
  */
 export async function openChrome({ cpu = false, width = 1280, height = 720, uncapped = false } = {}) {
@@ -146,7 +149,7 @@ export async function openChrome({ cpu = false, width = 1280, height = 720, unca
   };
   const loaded = 'document.readyState === "complete"';
   return {
-    logs, evaluate, close, adapters: null,
+    logs, evaluate, close, adapters: null, said: () => stderr.trim(),
     async goto(url, ready = loaded, timeout = 60000) {
       if (!this.adapters) {
         await open(new URL(EMPTY, url).href, loaded, timeout);
