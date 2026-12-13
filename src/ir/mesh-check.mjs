@@ -65,7 +65,7 @@ function insideOutReason({ positions: p, normals: n, indices: idx }) {
     minZ = Math.min(minZ, p[i + 2]); maxZ = Math.max(maxZ, p[i + 2]);
   }
   const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
-  const grid = 1e4 / Math.max(1e-4, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ));
+  const grid = 1e4 / Math.max(1e-12, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ));
   const corner = (v) => `${Math.round(p[v * 3] * grid)},${Math.round(p[v * 3 + 1] * grid)},${Math.round(p[v * 3 + 2] * grid)}`;
   const addEdge = (a, b) => {
     if (a === b) return;
@@ -114,7 +114,7 @@ function insideOutReason({ positions: p, normals: n, indices: idx }) {
 // ---------------------------------------------------------------------------
 function worldPositions({ mesh, matrix: m }) {
   const p = mesh.positions;
-  const out = new Float32Array(p.length);
+  const out = new Float64Array(p.length);
   for (let i = 0; i + 2 < p.length; i += 3) {
     const x = p[i], y = p[i + 1], z = p[i + 2];
     out[i] = m[0] * x + m[4] * y + m[8] * z + m[12];
@@ -132,7 +132,7 @@ function segmentHitsTriangle(s, i, j, t) {
   const e2x = t[6] - t[0], e2y = t[7] - t[1], e2z = t[8] - t[2];
   const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
   const det = e1x * hx + e1y * hy + e1z * hz;
-  if (det > -1e-9 && det < 1e-9) return false;
+  if (Math.abs(det) <= 1e-9 * Math.hypot(dx, dy, dz) * Math.hypot(e1x, e1y, e1z) * Math.hypot(e2x, e2y, e2z)) return false;
   const f = 1 / det;
   const sx = px - t[0], sy = py - t[1], sz = pz - t[2];
   const u = f * (sx * hx + sy * hy + sz * hz);
@@ -175,8 +175,7 @@ const PROBES = [
   [0.29183, -0.47129, 0.83228],
 ];
 
-function isInside(tri, wp, idx) {
-  const ox = (tri[0] + tri[3] + tri[6]) / 3, oy = (tri[1] + tri[4] + tri[7]) / 3, oz = (tri[2] + tri[5] + tri[8]) / 3;
+function isInside([ox, oy, oz], wp, idx) {
   let votes = 0;
   for (const [dx, dy, dz] of PROBES) {
     let hits = 0;
@@ -187,7 +186,7 @@ function isInside(tri, wp, idx) {
       const e2x = wp[c] - ax, e2y = wp[c + 1] - ay, e2z = wp[c + 2] - az;
       const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
       const det = e1x * hx + e1y * hy + e1z * hz;
-      if (det > -1e-10 && det < 1e-10) continue;
+      if (Math.abs(det) <= 1e-10 * Math.hypot(e1x, e1y, e1z) * Math.hypot(e2x, e2y, e2z)) continue;
       const f = 1 / det;
       const sx = ox - ax, sy = oy - ay, sz = oz - az;
       const u = f * (sx * hx + sy * hy + sz * hz);
@@ -195,17 +194,22 @@ function isInside(tri, wp, idx) {
       const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
       const v = f * (dx * qx + dy * qy + dz * qz);
       if (v < 0 || u + v > 1) continue;
-      if (f * (e2x * qx + e2y * qy + e2z * qz) > 1e-6) hits++;
+      if (f * (e2x * qx + e2y * qy + e2z * qz) > 0) hits++;
     }
     votes += hits & 1;
   }
   return votes >= 2;
 }
 
+const middleOf = (t) => [0, 1, 2].map((k) => (t[k] + t[k + 3] + t[k + 6]) / 3);
+
+// Where in the box two shapes share to look for a point inside both: the middle first, then halfway to each corner.
+const SAMPLES = [[0.5, 0.5, 0.5], ...[0, 1, 2, 3, 4, 5, 6, 7].map((b) => [1, 2, 4].map((bit) => (b & bit ? 0.75 : 0.25)))];
+
 /** Same box and at least one shared corner: two copies in the same place, which flicker when drawn. */
 function areCoincident(a, b, wpA, wpB) {
   const wa = a.worldBounds, wb = b.worldBounds;
-  const tol = 1e-3 * Math.max(1e-3, Math.hypot(...wa.size), Math.hypot(...wb.size));
+  const tol = 1e-3 * Math.max(Math.hypot(...wa.size), Math.hypot(...wb.size));
   for (let k = 0; k < 3; k++) {
     if (Math.abs(wa.min[k] - wb.min[k]) > tol || Math.abs(wa.max[k] - wb.max[k]) > tol) return false;
   }
@@ -267,7 +271,12 @@ export function createOverlapTest(budget = 40_000_000) {
       if (hit) return 'cross';
       if (budget < 0) return 'unknown';
     }
-    if ((inA.length && isInside(inA[0], wpB, idxB)) || (inB.length && isInside(inB[0], wpA, idxA))) return 'cross';
+    if ((inA.length && isInside(middleOf(inA[0]), wpB, idxB)) || (inB.length && isInside(middleOf(inB[0]), wpA, idxA))) return 'cross';
+    // Boxes with faces in one plane overlap without any edge passing through the inside of a face.
+    for (const at of SAMPLES) {
+      const p = at.map((f, k) => lo[k] + f * (hi[k] - lo[k]));
+      if (isInside(p, wpA, idxA) && isInside(p, wpB, idxB)) return 'cross';
+    }
     return 'none';
   };
 }
