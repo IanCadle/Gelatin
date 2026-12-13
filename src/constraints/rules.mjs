@@ -1,7 +1,7 @@
 // One row per rule type: what it points at, which options it takes, how it turns and places its subject, and how
 // the result is checked. The solver, the IR and the linter all read this table.
 
-import { vec3 } from '../core/index.mjs';
+import { clamp, vec3 } from '../core/index.mjs';
 import { obbDistance, obbTopAt } from './boxes.mjs';
 import {
   AXIS_INDEX, angleBetween, axisOf, compose, headingOf, intoFrame, intoWorld, rotationOf, spinAbout, standOn,
@@ -346,7 +346,7 @@ export const RULES = {
     // Inside the target's frame, or the subject's own authored frame without one. Returns [frame, own angles].
     hinge({ c, target, home }) {
       const i = axleIndex(c.axis);
-      const angle = Math.min(c.maxAngle ?? Infinity, Math.max(c.minAngle ?? -Infinity, c.angle ?? home.rot[i]));
+      const angle = clamp(c.angle ?? home.rot[i], c.minAngle ?? -Infinity, c.maxAngle ?? Infinity);
       return target ? [rotationOf(target.rot), only(i, angle)] : [null, home.rot.map((a, k) => (k === i ? angle : a))];
     },
     turn: (r, n, s, o) => holdAll(o, ...RULES.revolute.hinge(r), r),
@@ -542,7 +542,7 @@ export const RULES = {
       const across = Math.hypot(dx, dz);
       const front = axisOf(rotationOf(n.rot), 2);
       const yaw = across < 1e-6 ? 0 : wrapPi(headingOf(n.rot) - Math.atan2(dx, dz) - (c.yawOffset ?? 0));
-      const pitch = c.pitch ? Math.asin(Math.max(-1, Math.min(1, front[1]))) - Math.atan2(dy, across) : 0;
+      const pitch = c.pitch ? Math.asin(clamp(front[1], -1, 1)) - Math.atan2(dy, across) : 0;
       return Math.max(Math.abs(yaw), Math.abs(pitch));
     },
   },

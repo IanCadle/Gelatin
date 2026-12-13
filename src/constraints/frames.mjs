@@ -1,7 +1,6 @@
 // Orientation helpers for the solver. Angles are YXZ Euler (R = Ry * Rx * Rz), as in mat4.fromTRS.
 
-import { mat4, vec3 } from '../core/index.mjs';
-import { clamp } from './boxes.mjs';
+import { clamp, mat4, vec3 } from '../core/index.mjs';
 
 const UNIT = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
 export const AXIS_INDEX = { x: 0, y: 1, z: 2 };

@@ -1,8 +1,6 @@
 // Oriented box geometry shared by the solver and the reachability search.
 
-import { mat4, vec3 } from '../core/index.mjs';
-
-export const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+import { clamp, mat4, vec3 } from '../core/index.mjs';
 
 // Exact vertical raycast onto top surface of an OBB at world (x, z); returns null if (x, z) misses OBB footprint
 export function obbTopYAt(obb, x, z, marginAxis0 = 0, marginAxis2 = 0) {
