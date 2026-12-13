@@ -1,16 +1,16 @@
 // @gelatin/engine/gpu/shaders — 100% Baseline WebGPU 1.0 Cinema WGSL Shader Suite
+export { ENV_MODES, MAX_CLUSTER_LIGHTS } from '../core/index.mjs';
+
 export const FRAME_UNIFORM_BYTES = 1280;
 export const MATERIAL_GPU_BYTES = 160;
 export const CULL_UNIFORM_BYTES = 144;
 export const BLOOM_UNIFORM_BYTES = 32;
 export const SSAO_BLUR_UNIFORM_BYTES = 16;
 export const SKIN_META_BYTES = 80;
-export const MAX_CLUSTER_LIGHTS = 256;
 export const CLUSTER_COUNT = 2304;
 export const CLUSTER_MAX_LIGHTS = 64;
 
 export const AOV_MODES = Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
-export const ENV_MODES = Object.freeze({ coastal: 0, dusk: 1, dawn: 2, night: 3, alpine: 4, studio: 5, outdoor: 0, sunset: 1, overcast: 0 });
 
 export const OCEAN_WAVES = Object.freeze([
   [0.86, 0.51, 0.22, 26, 0.36, 1], [0.34, 0.94, 0.14, 15.5, 0.32, 1.08],
@@ -63,6 +63,12 @@ export const SHADOW_WGSL = `${SHD_H}${G1_I}@vertex fn vs_shadow_mesh(v:VertexIn,
 export const SHADOW_SKINNED_WGSL = `${SHD_H}${SKIN_G1}${SKIN_H_NOCOL}@vertex fn vs_shadow_mesh_skinned(v:VertexInSkinnedNC,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShO{let n=instances[ii];let m=materials[n.ids.y];let sg=evSkNC(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShO(shC(wp),v.uv,n.ids.y);}`;
 export const SHADOW_SCATTER_WGSL = `${SHD_H}@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;@vertex fn vs_shadow_scatter(v:VertexIn,@builtin(instance_index)ii:u32)->ShO{let r=scatterRecords[ii];let mid=r.packed.z>>16u;let m=materials[mid];return ShO(shC(scWp(r,uScQ(r),v.position,v.attr.z,m,u_frame)),v.uv,mid);}`;
 
+// Same, but leaves out the instances that cs_cull_scatter leaves out for distance, so an object past maxDistance has no shadow.
+// Group 1 also holds the layer's cull uniform (cam.w is maxDistance, 0 for any distance).
+export const SHADOW_SCATTER_RANGE_WGSL = SHADOW_SCATTER_WGSL
+  .replace('@vertex', 'struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};@group(1)@binding(1)var<uniform>u_cull:CU;@vertex')
+  .replace('let mid=', 'if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u);}let mid=');
+
 export const SKY_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(2)var hdriSampler:sampler;struct SkyO{@builtin(position)clip:vec4f,@location(0)ndc:vec2f};
 @vertex fn vs_sky(@builtin(vertex_index)vi:u32)->SkyO{let p=vec2f(f32((vi<<1u)&2u),f32(vi&2u))*2.0-1.0;return SkyO(vec4f(p,0.0,1.0),p);}
 @fragment fn fs_sky(i:SkyO)->@location(0)vec4f{let a=u_frame.modeParams.y;if(a!=0u){if(a==6u){return vec4f(0.0,0.0,0.0,1.0);}if(a==7u){return vec4f(0.03,0.04,0.06,1.0);}return vec4f(0.02,0.025,0.035,1.0);}
@@ -102,9 +108,7 @@ let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity
 if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
 let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
-if(m.anisoParams.w>0.005&&u_frame.modeParams.x!=5u){let mp=fbm2(i.worldPos.xz*0.35+vec2f(4.1,2.7));let mm=clamp(smoothstep(0.56,0.86,N.y)*smoothstep(u_frame.waterWind.x+0.65,u_frame.waterWind.x+2.2,i.worldPos.y)*smoothstep(0.32,0.72,mp)*m.anisoParams.w,0.0,0.85);al=mix(al,mix(vec3f(0.055,0.125,0.042),vec3f(0.135,0.215,0.068),mp),mm);rg=mix(rg,0.86,mm);mt*=(1.0-mm);}
-var cc=m.metalClearcoat.y;var cr=clamp(m.metalClearcoat.z,0.03,0.95);
-if(m.anisoParams.z>0.005&&u_frame.modeParams.x!=5u){let wb=(1.0-smoothstep(-0.15,0.52,i.worldPos.y-(u_frame.waterWind.x+0.08*sin(u_frame.camPosTime.w*1.4+i.worldPos.x*0.4+i.worldPos.z*0.3))))*m.anisoParams.z;if(wb>0.005){al*=mix(1.0,0.42,wb*(1.0-mt));rg=mix(rg,0.1,wb*0.88);cc=max(cc,wb*0.75);cr=mix(cr,0.06,wb);}}
+let cc=m.metalClearcoat.y;let cr=clamp(m.metalClearcoat.z,0.03,0.95);
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eUv=txUv(i.uv,us,i.materialId);let eGx=txUvD(ux,us,i.materialId);let eGy=txUvD(uy,us,i.materialId);if(uExt){em*=textureSampleGrad(extAlbedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}else{em*=textureSampleGrad(albedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let res=shadePbrSurface(pv,m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);
@@ -167,11 +171,11 @@ let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(n0,-n0,!ff&&m
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
 let fi=G4FieldInput(i.worldPos,Ng,i.uv,u_frame.camPosTime.w,i.attr.x,i.attr.y,i.attr.w${hCam ? ',Vf,u_frame.camPosTime.xyz' : ''});
 ${uniSetup}
-var N=Ng;${hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-10)*(mt.texMapping.w*0.35),Ng);' : ''}
+var N=Ng;${hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(mt.texMapping.w*0.35),Ng);' : ''}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
 let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
-let res=shadePbrSurface(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,clamp(fo.roughness,0.03,0.98),clamp(fo.metallic,0.0,1.0),${hCo ? 'max(mt.metalClearcoat.y,clamp(fo.clearcoat,0.0,1.0))' : 'mt.metalClearcoat.y'},clamp(mt.metalClearcoat.z,0.03,0.95),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'});
+let res=shadePbrSurface(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,clamp(fo.roughness,0.03,0.98),clamp(fo.metallic,0.0,1.0),${hCo ? 'max(mt.metalClearcoat.y,clamp(fo.clearcoat,0.0,1.0))' : 'mt.metalClearcoat.y'},clamp(mt.metalClearcoat.z,0.03,0.95),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'});
 if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);return vec4f(res.rgb,select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}
@@ -303,7 +307,7 @@ export const DEPTH_RESOLVE_WGSL = `@group(0)@binding(0)var dM:texture_depth_mult
 
 const POST_VS = `struct PostOut{@builtin(position)clip:vec4f,@location(0)uv:vec2f};@vertex fn vs_post(@builtin(vertex_index)v:u32)->PostOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return PostOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}`;
 
-// Multi-step horizon-based GTAO with linear-Z normal reconstruction & world-space radius (GPU-22)
+// Multi-step horizon-based GTAO with linear-Z normal reconstruction and a world-space radius.
 export const SSAO_GEN_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var dT:texture_depth_2d;@group(0)@binding(2)var cT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;${POST_VS}
 fn vpZ(uv:vec2f,lz:f32)->vec3f{let nd=vec2f(uv.x*2.0-1.0,1.0-uv.y*2.0);return(u_frame.camFwdFov.xyz+nd.x*u_frame.camRightNear.xyz+nd.y*u_frame.camUpFar.xyz)*lz;}
 @fragment fn fs_ssao_gen(i:PostOut)->@location(0)vec4f{let vp=u_frame.viewport.xy;let mx=vec2i(vp)-vec2i(1);let fp=clamp(vec2i(i.uv*vp),vec2i(0),mx);let d0=textureLoad(dT,fp,0);if(d0<=1e-6){return vec4f(0.0,0.0,0.0,1.0);}
@@ -332,9 +336,9 @@ for(var sl=0u;sl<4u;sl++){
       if(ds<wr*1.65){
         let sh=dot(v,N)*id;
         let rn=ds*invWr*0.6;let fo=clamp(1.0-rn*rn,0.0,1.0);
-        let h=max(sh-0.04,0.0)*fo;
+        let h=max(sh,0.0)*fo;
         if(h>mxH){mxH=h;}
-        if(gi&&sh>0.1){let ba=smoothstep(wr*0.15,wr*0.45,ds)*fo*(sh-0.08);
+        if(gi&&sh>0.0){let ba=smoothstep(wr*0.15,wr*0.45,ds)*fo*sh;
           if(ba>1e-4){let rc=max(textureSampleLevel(cT,sL,su,0.0).rgb,vec3f(0.0));bs+=rc/(1.0+dot(rc,vec3f(0.2126,0.7152,0.0722))*1.15)*ba;}}
       }
     }

@@ -240,6 +240,8 @@ export declare function linearToSrgb(c: number): number;
  * gives `fallback` and one warning that starts with `where`.
  */
 export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+/** Warn when a surface colour is above 1 (brighter than white), naming the usual mistake: 0..255 bytes in an array. `input` is what the caller was given. */
+export declare function warnAboveWhite(linear: readonly number[], input: unknown, where: string): void;
 /** The alpha a colour carries (`#rrggbbaa`, `rgb(r g b / a)`, `[r, g, b, a]`), or null when it has none. */
 export declare function parseColorAlpha(input: ColorInput | null | undefined): number | null;
 /** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
@@ -330,6 +332,11 @@ export declare const RENDER_LAYERS: readonly RenderLayer[];
 export declare const MATERIAL_KEYS: ReadonlySet<string>;
 /** Old material names: the name to use now, or a sentence when there is none. */
 export declare const REMOVED_MATERIAL_KEYS: Readonly<Record<string, string>>;
+
+/** The built-in procedural textures in layer order. The first name is the main one; the colour is the linear average, which software draws. */
+export declare const BUILTIN_TEXTURES: ReadonlyArray<{ names: readonly string[]; color: readonly [number, number, number]; roughness: number; metallic: number }>;
+/** Layer of a material's `texture`: a built-in name in any case, a name in `custom`, or a layer number. -1 is untextured; an unknown name also warns. */
+export declare function resolveTextureLayer(ref: string | number | null | undefined, custom?: ReadonlyMap<string, number> | null): number;
 
 /** An image, URL or glTF texture reference, with the glTF per-slot strengths where they apply. */
 export type TextureInput = string | object;
