@@ -13,27 +13,8 @@ export const CLUSTER_MAX_LIGHTS = 64;
 import { AOV_MODES } from '../core/index.mjs';
 export { AOV_MODES };
 
-export const OCEAN_WAVES = Object.freeze([
-  [0.86, 0.51, 0.22, 26, 0.36, 1], [0.34, 0.94, 0.14, 15.5, 0.32, 1.08],
-  [-0.58, 0.815, 0.09, 9.2, 0.26, 1.15], [0.96, -0.28, 0.055, 5.4, 0.22, 1.22],
-  [-0.25, -0.968, 0.032, 3.1, 0.18, 1.3], [0.707, -0.707, 0.018, 1.85, 0.14, 1.4],
-].map(Object.freeze));
-
-export function sampleOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0) {
-  const ws = Math.max(0.15, Math.min(2.2, windSpeed / 8)), as = Math.pow(ws, 0.85), ss = 0.7 + 0.3 * ws;
-  let dx = 0, dy = 0, dz = 0, hx = 0, hz = 0;
-  for (let i = 0; i < 6; i++) {
-    const [wx, wz, a0, wl, st, sm] = OCEAN_WAVES[i], k = 6.283185307179586 / wl, a = a0 * as;
-    const ph = k * (wx * x + wz * z) - Math.sqrt(9.81 * k) * sm * ss * time, s = Math.sin(ph), c = Math.cos(ph);
-    dx += st * a * wx * c; dz += st * a * wz * c; dy += a * s; hx += k * a * wx * c; hz += k * a * wz * c;
-  }
-  const nL = Math.hypot(-hx, 1, -hz) || 1;
-  return { height: waterLevel + dy, displacement: [dx, dy, dz], normal: [-hx / nL, 1 / nL, -hz / nL] };
-}
-export const sampleOceanHeight = (x, z, t = 0, ws = 8, wl = 0) => sampleOceanState(x, z, t, ws, wl).height;
-
 import { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL } from './pbr-include.mjs';
-import { extractFieldUniforms } from './pbr-baker.mjs';
+import { extractFieldUniforms } from './field-uniforms.mjs';
 export { COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL };
 
 const G1_I = `@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;`;
@@ -431,7 +412,7 @@ let histC=yCoCgToRgb(clamp(rgbToYCoCg(tMap(sampleCatmullRom(pUv,vp,iv))),mnC,mxC
 let curM=tMap(cur);let blended=tInv(mix(histC,curM,clamp(u_frame.postParams.y,0.04,0.5)));
 return vec4f(max(blended,vec3f(0.0)),cRaw.a);}`;
 
-// Standard AgX tone mapping (matches WebGL2 & Three.js r187 AgX without extra shadow crush, GPU-32)
+// Standard AgX tone mapping (matches WebGL2 & Three.js r187 AgX, without darker shadows)
 export const COMPOSITE_AGX_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;${POST_VS}
 fn lm(c:vec3f)->f32{return dot(c,vec3f(0.2126,0.7152,0.0722));}
 fn agx(ci:vec3f)->vec3f{let c=max(ci,vec3f(0.0));var v=vec3f(dot(vec3f(0.84248,0.07843,0.07922),c),dot(vec3f(0.04233,0.87847,0.07917),c),dot(vec3f(0.04238,0.07843,0.87914),c));

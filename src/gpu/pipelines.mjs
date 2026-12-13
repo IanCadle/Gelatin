@@ -1,6 +1,6 @@
 // Every bind group layout and pipeline of the WebGPU renderer. A pipeline is compiled when something first needs it.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
-import { extractFieldUniforms } from './pbr-baker.mjs';
+import { extractFieldUniforms } from './field-uniforms.mjs';
 import {
   SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_RANGE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
   WATER_WGSL, GLASS_WGSL, GLASS_SKINNED_WGSL, CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,

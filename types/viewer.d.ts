@@ -2,7 +2,7 @@
  * @module @gelatin/engine/viewer
  * Unified interactive 3D viewer (`mountViewer`), `<gelatin-viewer>` Shadow-DOM Custom Element,
  * accessible `OrbitCameraController`, WebGL 2 fallback renderer, and zero-GPU deterministic
- * software rasterizer (`renderSoftware`, `analyzeCoverage`, `encodePNG`).
+ * software rasterizer (`renderSoftware`, `analyzeCoverage`).
  */
 
 import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
@@ -11,13 +11,12 @@ import type {
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
   HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
 } from './gpu.js';
-
-export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from './core.js';
+import type {
+  GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
+} from './webgpu.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
-
-export declare const AOV_HOTKEY_MODES: readonly AOVModeName[];
 
 export interface CameraState {
   eye: Vec3;
@@ -64,6 +63,8 @@ export interface OrbitCameraOptions extends CameraPose {
   damping?: number;
   enableAovHotkeys?: boolean;
   reducedMotion?: boolean;
+  /** Gets what is wrong with a setting or a pose, as text. Left out, it goes to the console. */
+  onWarning?: (message: string) => void;
 }
 
 export interface OrbitCameraCallbacks {
@@ -108,7 +109,7 @@ export declare class OrbitCameraController {
   frameBounds(
     boundsInput: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null,
     padding?: number,
-    opts?: { aspect?: number; yaw?: number; pitch?: number; animate?: boolean; saveHome?: boolean },
+    opts?: { aspect?: number; yaw?: number; pitch?: number; includeWater?: boolean; animate?: boolean; saveHome?: boolean },
   ): CameraState;
   orbit(deltaYaw: number, deltaPitch: number): void;
   zoom(factor: number): void;
@@ -236,6 +237,7 @@ export interface ViewerCapabilities {
   [key: string]: unknown;
 }
 
+/** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
 export interface ViewerTelemetry {
   backend: ViewerBackend;
   quality: ViewerQuality;
@@ -245,13 +247,29 @@ export interface ViewerTelemetry {
   dpr: number;
   paused: boolean;
   reducedMotion: boolean;
-  drawCalls?: number;
-  triangles?: number;
   fps: number | null;
   frameMsP50: number | null;
   frameMsP95: number | null;
+  cpuSubmitMs: number;
+  drawCalls: number;
+  triangles: number;
+  totalInstances: number;
   deviceLost: boolean;
-  [key: string]: unknown;
+  /** From here on WebGPU only. */
+  culledInstances?: number;
+  batches?: number;
+  customPasses?: number;
+  vramEstimateMB?: number;
+  msaa?: number;
+  ssao?: boolean;
+  ssgi?: boolean;
+  ssr?: boolean;
+  taa?: boolean;
+  hdri?: boolean;
+  shadowCascades?: number;
+  /** The software renderer draws at this size and stretches the picture. */
+  renderWidth?: number;
+  renderHeight?: number;
 }
 
 export interface CapturePngOptions {
@@ -342,17 +360,7 @@ export interface ViewerHandle extends SceneEdits {
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   add(object: RenderObjectInput): boolean;
-  /** Another name for `add`. */
-  addObject(object: RenderObjectInput): boolean;
   remove(ref: string | number): boolean;
-  /** Another name for `remove`. */
-  removeObject(ref: string | number): boolean;
-  /** Another name for `setMesh`. */
-  updateMesh: SceneEdits['setMesh'];
-  /** Another name for `setTexture`. */
-  updateTexture: SceneEdits['setTexture'];
-  /** Another name for `updateTransform`. */
-  updateObjectTransform: SceneEdits['updateTransform'];
   setLights(lights: readonly LightDesc[]): void;
   updateLights(lights: readonly LightDesc[]): void;
   updateLights(index: number, light: Partial<LightDesc>): boolean;
@@ -361,8 +369,6 @@ export interface ViewerHandle extends SceneEdits {
   setAOVMode(mode: AOVModeName | number): void;
 
   pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
-  /** Another name for `pickAt`. */
-  pick(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
 
   /**
    * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
@@ -407,8 +413,8 @@ export interface ViewerHandle extends SceneEdits {
   removeCustomPass(id: string): void;
   clearCustomPasses(): void;
 
-  /** Point the camera at the scene, at given bounds, or at the scene with another padding. */
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+  /** Point the camera at the scene, at an object (its id or name), at given bounds, or at the scene with another padding. Null for an unknown object. */
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   getCamera(): CameraState;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   getTelemetry(): ViewerTelemetry;
@@ -430,7 +436,7 @@ export interface GelatinViewerElement extends HTMLElement {
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
   setAOVMode(mode: AOVModeName | number): void;
-  frame(boundsOrPadding?: Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
+  frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
 }
 
@@ -512,17 +518,13 @@ export interface FallbackTelemetry {
   deviceLost: boolean;
 }
 
-export interface WebGl2FallbackRenderer extends SceneEdits {}
-
 /** WebGL 2 fallback renderer. What it does not draw is named once in a warning. */
-export declare class WebGl2FallbackRenderer {
+export interface WebGl2FallbackRenderer extends SceneEdits {
   canvas: HTMLCanvasElement | null;
   backend: 'webgl2';
   width: number;
   height: number;
 
-  /** The options of `mountViewer` that a renderer uses, such as `onDeviceLost`, go to the constructor or to `init`. */
-  constructor(canvasOrOpts?: HTMLCanvasElement | Record<string, unknown> | null, opts?: Record<string, unknown>);
   init(canvas?: HTMLCanvasElement | null, opts?: Record<string, unknown>): Promise<this>;
   readonly deviceLost: boolean;
   readonly lightCount: number;
@@ -558,8 +560,6 @@ export declare function mountViewer(
 
 /** Register the `<gelatin-viewer>` Shadow-DOM Custom Element (safe no-op in SSR/Node). */
 export declare function defineGelatinElement(tagName?: string): (new () => GelatinViewerElement) | null;
-
-export declare function resolveBounds(input: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null | undefined): Bounds;
 /** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */
 export declare function renderSoftware(
   scene: RenderSceneInput | null,

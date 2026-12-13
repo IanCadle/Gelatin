@@ -16,7 +16,7 @@ test('fx: particle colours follow the one rule in core', () => {
   }
   const ps = createParticleSystem(null, {});
   const before = ps.getState().colorStart;
-  assert.match(warnings(() => ps.updateOptions({ colorStart: 'ornage' })), /updateOptions colorStart.*ornage.*orange/);
+  assert.match(warnings(() => ps.updateOptions({ colorStart: 'ornage' })), /updateOptions.*colorStart.*ornage.*orange/);
   assert.deepEqual(ps.getState().colorStart, before, 'a bad colour leaves the old one');
 });
 

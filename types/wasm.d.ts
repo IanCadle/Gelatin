@@ -7,8 +7,6 @@
 import type { MeshData, NumericArray } from './core.js';
 import type { SdfShape } from './geom.js';
 
-export declare const WASM_ABI_VERSION: 5;
-
 export type WasmKernelSource = WebAssembly.Module | Uint8Array | ArrayBuffer | string | URL | undefined;
 export type ComputeBackend = 'wasm' | 'js';
 

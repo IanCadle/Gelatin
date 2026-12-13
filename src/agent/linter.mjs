@@ -4,7 +4,7 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, didYouMean, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  computeBounds, didYouMean, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
@@ -167,6 +167,7 @@ function viewOfDocument(raw, context, lint) {
 // Notes of the solver about rules that hold, but may look wrong.
 const LAYOUT_HINTS = {
   against_not_flush: 'Set alignYaw: true on the constraint, or turn the object, so that the two faces meet flat',
+  span_end_inside: 'Give the object a socket on its top and span to "id.socket", span to a point, or set elevationOffset on the span',
   span_abutment_delta_y: 'Set slopePitch: true on the span, or bring both ends to the same height',
 };
 
@@ -176,17 +177,21 @@ function fromConflict(c) {
   if (c.code === 'PIN_CLEARANCE_VIOLATION') {
     return problem(c.code, c.offenderId, c.message, `Move "${c.offenderId}" at least ${c.requiredClearance}m away from "${c.pinNodeId}"; planPatch() suggests how`, severity);
   }
-  if (c.code === 'OBB_OVERLAP') return overlapProblem(c.nodeA, c.nodeB, c, c.coincident);
+  if (c.code === 'OBB_OVERLAP') return overlapProblem(c.nodeA, c.nodeB, c, c.coincident ? 'coincident' : c.boxesOnly ? 'unknown' : 'cross');
   const id = c.subject ?? c.nodeId ?? c.gearA ?? c.nodeA;
   return problem(c.code, typeof id === 'string' ? id : null, c.message, c.fixHint ?? 'Change or remove the constraint, or move one of the objects', severity);
 }
 
-function overlapProblem(a, b, { penetrationDepth, penetrationVector }, coincident) {
+const OVERLAP_KINDS = {
+  coincident: 'Two copies in the same place', cross: 'Overlap', unknown: 'Overlap of boxes; too many parts are close together to compare the shapes of them all',
+};
+
+function overlapProblem(a, b, { penetrationDepth, penetrationVector }, result) {
   return problem(
     'OBB_INTERPENETRATION', a,
-    `${coincident ? 'Two copies in the same place' : 'Overlap'}: "${a}" and "${b}" (depth=${penetrationDepth.toFixed(4)}m)`,
+    `${OVERLAP_KINDS[result]}: "${a}" and "${b}" (depth=${penetrationDepth.toFixed(4)}m)`,
     `Move "${b}" by [${fixed(penetrationVector)}], or set allowOverlap: true if this is intended`,
-    coincident ? 'error' : 'hint',
+    result === 'coincident' ? 'error' : 'hint',
   );
 }
 
@@ -343,7 +348,7 @@ function checkOverlaps({ objects }, { contact }, crowded, lint) {
       const boxes = testObbOverlap(a.obb, b.obb, tolerance);
       if (!boxes.overlaps) continue;
       const result = test(a, b);
-      if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result === 'coincident'), a.sourceTag);
+      if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result), a.sourceTag);
     }
   }
 }
@@ -536,9 +541,9 @@ function checkEnvironment({ scene }, lint) {
 // Lights
 // ---------------------------------------------------------------------------
 const LIGHT_TYPES = ['point', 'spot', 'directional'];
-const LIGHT_VECTORS = ['pos', 'position', 'dir', 'direction'];
-const LIGHT_NUMBERS = ['intensity', 'power', 'range', 'radius', 'innerCone', 'outerCone', 'innerAngle', 'outerAngle', 'angle'];
-const LIGHT_KEYS = ['id', 'name', 'type', 'color', 'spot', 'enabled', ...LIGHT_VECTORS, ...LIGHT_NUMBERS];
+const LIGHT_VECTORS = ['pos', 'dir'];
+const LIGHT_NUMBERS = ['intensity', 'range', 'radius', 'innerCone', 'outerCone'];
+const LIGHT_KEYS = /* @__PURE__ */ (() => Object.keys(LIGHT_SETTINGS))();
 
 function checkLights({ scene, objects }, lint) {
   const lights = Array.isArray(scene.lights) ? scene.lights : [];
@@ -573,7 +578,7 @@ function checkLights({ scene, objects }, lint) {
   const env = normalizeEnvironment(scene.environment, null, QUIET);
   if (env.sunIntensity > 0 || env.ambientIntensity > 0) return;
   const lit = env.hdri || env.softboxes.some((s) => s.intensity > 0) ||
-    lights.some((l) => l?.enabled !== false && (l?.intensity ?? l?.power ?? 1) > 0) ||
+    lights.some((l) => l?.enabled !== false && (l?.intensity ?? 1) > 0) ||
     objects.some((o) => emittedLight(o.material) > 0.05);
   if (!lit) {
     lint.add('warn', 'LIGHT', null, 'Nothing lights the scene (sunIntensity and ambientIntensity are 0 and there are no lights)', 'Raise sunIntensity or ambientIntensity, or add a light with scene.addLight()', ENVIRONMENT_TAG);

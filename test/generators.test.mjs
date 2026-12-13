@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { geom } from '../src/geom/index.mjs';
 import { createIR, evaluateIR, materializeIRToScene, planPatch } from '../src/ir/index.mjs';
-import { handleMcpRequest, lintScene } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
+import { handleMcpRequest } from '../src/agent/mcp.mjs';
 
 const square = [[0, 0], [2, 0], [2, 1], [0, 1]];
 const ring = (y) => [[-1, y, -1], [-1, y, 1], [1, y, 1], [1, y, -1]];
@@ -54,7 +55,7 @@ test('every generator that a document may name is in the table', async () => {
   assert.deepEqual([...result.structuredContent.geometryGenerators].sort(), Object.keys(SHAPES).sort());
 });
 test('every shape function is in the table', () => {
-  const tools = ['buildMeshData', 'computeNormals', 'computeSurfaceDerivatives', 'computeTriplanarUVs', 'mergeMeshes', 'sdfFromOps', 'transformMesh'];
+  const tools = ['computeNormals', 'computeSurfaceDerivatives', 'mergeMeshes', 'sdfFromOps', 'transformMesh'];
   assert.deepEqual(Object.keys(geom).filter((k) => typeof geom[k] === 'function' && !SHAPES[k] && !tools.includes(k)), []);
 });
 

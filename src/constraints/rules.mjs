@@ -287,6 +287,9 @@ const keepApart = {
 //   turned      radians between the orientation and what the rule wants
 //   check       anything else worth reporting. Position and orientation are checked from claim and turned
 // ---------------------------------------------------------------------------
+/** From the origin of a node to its middle: text and outlines are often drawn from a corner. A gear turns about its origin. */
+const offCentre = (n) => (n.gear ? [0, 0, 0] : vec3.sub(n.obb.center, n.pos));
+
 export const RULES = {
   span: {
     references: { from: ANCHOR, to: ANCHOR },
@@ -340,7 +343,8 @@ export const RULES = {
     },
     claim: (r, { spanFrame: f }) => ({ at: vec3.sub(f.deckTopCenter, vec3.scale(f.up, f.thickness * 0.5)) }),
     turned: (r, n) => turnBetween(rotationOf(n.rot), rotationOf([n.spanFrame.pitch, n.spanFrame.yaw, 0])),
-    check({ c }, { id, spanFrame: f }, s, out) {
+    check(r, { id, spanFrame: f }, s, out) {
+      const { c } = r;
       if ((c.slopePitch ? f.spanLength3D : f.horizLength) < 1e-6) {
         out.unsatisfied({
           meters: Infinity,
@@ -353,6 +357,16 @@ export const RULES = {
           abutmentDeltaY: f.abutmentDeltaY,
           message: `Horizontal span "${id}" connects anchors differing in height by ${f.abutmentDeltaY.toFixed(3)}m (set slopePitch: true for a pitched ramp)`,
         });
+      }
+      // An object's id stands for its origin, which for most shapes is halfway down inside it.
+      for (const [end, at] of Object.entries(r.refs)) {
+        const depth = at.point || at.socket !== null ? 0 : s.nodes.get(at.nodeId).worldBounds.max[1] - f[end][1] - (c.elevationOffset ?? 0);
+        if (depth > f.thickness) {
+          out.diagnostic({
+            kind: 'span_end_inside', subject: id, target: at.nodeId, depth,
+            message: `${r.label}: the deck ends ${depth.toFixed(3)}m below the top of "${at.nodeId}", at its origin`,
+          });
+        }
       }
     },
   },
@@ -477,7 +491,7 @@ export const RULES = {
       const { face, way, normal, step } = RULES.against.reach(r, n, s);
       const along = ALL.filter((i) => i !== face);
       const own = r.home.placed && !along.some((i) => offset[i]);
-      const spot = own ? r.home.pos : along.reduce((p, i) => vec3.add(p, vec3.scale(axes[i], offset[i])), center);
+      const spot = own ? r.home.pos : along.reduce((p, i) => vec3.add(p, vec3.scale(axes[i], offset[i])), vec3.sub(center, offCentre(n)));
       const at = vec3.add(spot, vec3.scale(way, vec3.dot(normal, vec3.sub(n.pos, spot)) + step));
       return { at, hold: [{ way, normal, step }, ...along.filter((i) => offset[i]).map((i) => planeThrough(axes[i], spot, n))] };
     },
@@ -514,8 +528,9 @@ export const RULES = {
       const offset = c.offset ?? [0, 0, 0];
       if (c.socket) return { at: vec3.add(vec3.add(anchorPosition(refs.target, s), offset), [0, lift(n), 0]) };
       const { min, max, size } = target.localBounds;
-      const spot = c.uv ? intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]])
-        : r.home.placed && !offset[0] && !offset[2] ? r.home.pos : target.obb.center;
+      const own = r.home.placed && !c.uv && !offset[0] && !offset[2];
+      const spot = own ? r.home.pos
+        : vec3.sub(c.uv ? intoWorld(target.matrix, [min[0] + c.uv[0] * size[0], max[1], min[2] + c.uv[1] * size[2]]) : target.obb.center, offCentre(n));
       const { step, normal } = s.surfaces.contact(target, n, unit(1), 0);
       const at = [spot[0] + offset[0], n.pos[1] + step + offset[1], spot[2] + offset[2]];
       return { at, hold: RULES.on.axes(r).map((i) => (i === 1 ? { way: unit(1), normal, step: step + offset[1] } : planeThrough(unit(i), at, n))) };

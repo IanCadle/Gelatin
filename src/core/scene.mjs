@@ -1,7 +1,7 @@
 // The scene container, object transforms, and the one way to look things up by id.
 import { materialLayer, RENDER_LAYERS } from './material.mjs';
 import { mat4, quatNormalize, quatToEuler } from './math.mjs';
-import { didYouMean, warnOnce, warnUnknownKeys } from './names.mjs';
+import { ANYTHING, didYouMean, DIRECTION, numberFrom, oneOf, readOptions, TRIPLE, warnOnce, warnUnknownKeys } from './names.mjs';
 import { resolveUniquePickId } from './random.mjs';
 
 /** Where in the source a node, mesh or material came from, for diagnostics. */
@@ -146,6 +146,20 @@ const SCATTER_KEYS = /* @__PURE__ */ (() => ['pickId', 'name', 'boundsRadius', '
 const MATERIAL_SETS_CUTOFF = 'Set alphaCutoff on the material.';
 const REMOVED_SCATTER_KEYS = { maxDrawDist: 'maxDistance', alphaCutoff: MATERIAL_SETS_CUTOFF, alphaCutout: MATERIAL_SETS_CUTOFF };
 
+const HALF_ANGLE = [(v) => v >= 0 && v < Math.PI, 'radians from 0 to pi'];
+/** Every setting of a light, with what it must be. `nodeIndex` is the glTF node that an imported light came from. */
+export const LIGHT_SETTINGS = /* @__PURE__ */ (() => ({
+  id: ANYTHING, name: ANYTHING, type: oneOf(['point', 'spot', 'directional']), pos: TRIPLE, dir: DIRECTION, color: ANYTHING, intensity: numberFrom(0), range: numberFrom(0.001),
+  radius: numberFrom(0), innerCone: HALF_ANGLE, outerCone: HALF_ANGLE, castShadow: ANYTHING, enabled: ANYTHING, nodeIndex: ANYTHING,
+}))();
+const CONES = 'Use outerCone and innerCone, half angles in radians.';
+const OLD_LIGHT_KEYS = {
+  position: 'pos', direction: 'dir', power: 'intensity', shadow: 'castShadow', angle: 'outerCone', outerAngle: 'outerCone', innerAngle: 'innerCone', spot: CONES, penumbra: CONES,
+  target: 'Use dir, the way from the light to what it lights.', distance: 'range',
+};
+/** The usable settings of light number `i`. */
+export const readLight = (light, i, say = warnOnce) => readOptions(light, LIGHT_SETTINGS, `light "${light?.id ?? light?.name ?? i}"`, OLD_LIGHT_KEYS, say);
+
 /**
  * Create a scene: plain lists plus functions that fill them in.
  *
@@ -241,7 +255,7 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
     return entry;
   }
 
-  const addLight = (light) => lights.push(light) - 1;
+  const addLight = (light) => { readLight(light, lights.length); return lights.push(light) - 1; };
 
   return { environment, objects, materials, scatterLayers, lights, addMaterial, add, addScatter, addLight };
 }

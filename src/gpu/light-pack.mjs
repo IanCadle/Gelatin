@@ -24,7 +24,7 @@ export function packLights(lights, withShadows, out, matrices) {
   let slices = 0;
   out.fill(0);
   lights.forEach((light, i) => {
-    const o = i * 16, l = normalizeLight(light, light?.id ?? light?.name ?? i);
+    const o = i * 16, l = normalizeLight(light, i);
     if (!l) return;
     const { type, pos, intensity: power } = l, d = type === 'point' ? [0, -1, 0] : l.dir;
     out.set(l.color, o + 4); out[o + 7] = power;

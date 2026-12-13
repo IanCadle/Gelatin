@@ -145,6 +145,8 @@ export function makeDevice(o = {}) {
       const r = e.resource; foreign(`createBindGroup: binding ${e.binding}`, r?.buffer ?? r?.tex);
       if (r === undefined || r === null || (typeof r === 'object' && 'buffer' in r && !r.buffer)) err(`createBindGroup: binding ${e.binding} has no resource`);
       else if (r.buffer && (r.offset ?? 0) + (r.size ?? 0) > r.buffer.size) err(`createBindGroup: binding ${e.binding} reaches past buffer #${r.buffer.id}`);
+      const res = resOf(e);
+      if (res && !res.destroyed && !live.has(res)) err(`createBindGroup: binding ${e.binding} belongs to another device`);
     }
     const want = d.layout?.entries;
     if (want && (want.length !== d.entries.length || want.some((l) => !d.entries.some((e) => e.binding === l.binding)))) err(`createBindGroup: ${d.entries.length} entries for a layout with ${want.length}`);

@@ -2,14 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createPRNG, mat4, vec3, packSceneV2, unpackSceneV2Header, packCompactScatter, packCompactScatterFlat,
-  SCENE_V2_MAGIC, SCENE_V2_VERSION, RENDER_INSTANCE_BYTES, BOUNDS_SPHERE_BYTES, COMPACT_SCATTER_BYTES,
-  defineMaterial, compileField, compileSdfCpu,
+  createPRNG, mat4, vec3, packCompactScatter, packCompactScatterFlat,
+  defineMaterial, compileSdfCpu,
   geom, constrain, solveConstraints, checkReachability,
   createIR, hashIR, planPatch, applyPatch, undoPatch, saveEntityAnchor, restoreEntityAnchor,
   renderSoftware, analyzeCoverage, encodePNG,
   sampleOceanHeight, createScene,
 } from '../src/index.mjs';
+import { COMPACT_SCATTER_BYTES } from '../src/core/index.mjs';
+import { compileField } from '../src/field/index.mjs';
 import { loadGLB, exportGLB } from '../src/gltf/index.mjs';
 import {
   createSkeleton, createAnimationClip, createAnimationMixer,
@@ -22,30 +23,21 @@ import {
 import {
   createSpatialWorld, createPhysicsWorld, createCharacterController,
 } from '../src/sim/index.mjs';
-import { lintScene, handleMcpRequest } from '../src/agent/index.mjs';
+import { lintScene } from '../src/agent/index.mjs';
+import { handleMcpRequest } from '../src/agent/mcp.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
 import { createArticulatedRigFixture, skinPositions } from './helpers/rig.mjs';
 import { createHighPolyMeshletDemoMesh } from './helpers/dense-mesh.mjs';
 
-test('core: deterministic PRNG & gelatin.scene.v2 binary packing', () => {
+test('core: deterministic PRNG and scatter packing', () => {
   const r1 = createPRNG(42);
   const r2 = createPRNG(42);
   for (let i = 0; i < 20; i++) assert.equal(r1.next(), r2.next());
 
-  const scene = createScene({ preset: 'studio' });
-  scene.add('box_a', geom.bevelBox(2, 1, 2, 0.08), { id: 'steel', color: [0.5, 0.5, 0.55], metallic: 0.9, roughness: 0.25 });
-  const packed = packSceneV2(scene.objects);
-  const hdr = unpackSceneV2Header(packed.binary);
-  assert.equal(hdr.version, SCENE_V2_VERSION);
-  assert.equal(hdr.instanceCount, 1);
-  assert.equal(packed.instanceBuffer.byteLength, RENDER_INSTANCE_BYTES);
-  assert.equal(packed.boundsBuffer.byteLength, BOUNDS_SPHERE_BYTES);
-
   const scatter = packCompactScatter([{ pos: [1, 2, 3], scale: 1.5, rot: [0, 0.5, 0], materialId: 2, archetypeId: 1 }]);
   assert.equal(scatter.byteLength, COMPACT_SCATTER_BYTES);
-  assert.equal(new Uint32Array(packed.binary, 0, 1)[0], SCENE_V2_MAGIC);
 });
 
 test('field: unified AST compiles to WGSL + GLSL 300 es + bit-exact CPU JS with hoist report', () => {

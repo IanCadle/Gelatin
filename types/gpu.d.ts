@@ -12,158 +12,11 @@ import type {
   ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, TextureInput, TransformInput, Vec3, Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
-
-export { ENV_MODES, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from './core.js';
-
-// Minimal ambient WebGPU stubs so `tsc --noEmit` passes with zero extra dependencies
-// while merging cleanly when `@webgpu/types` is also installed.
-declare global {
-  interface GPUAdapter {
-    readonly limits?: Record<string, number>;
-    requestDevice?(descriptor?: Record<string, unknown>): Promise<GPUDevice>;
-  }
-  interface GPUQueue {
-    submit(commandBuffers: Iterable<unknown>): void;
-    writeBuffer(
-      buffer: GPUBuffer,
-      bufferOffset: number,
-      data: BufferSource | SharedArrayBuffer,
-      dataOffset?: number,
-      size?: number,
-    ): void;
-    writeTexture?(...args: unknown[]): void;
-    onSubmittedWorkDone(): Promise<undefined | void>;
-  }
-  interface GPUDevice {
-    readonly queue: GPUQueue;
-    readonly limits?: Record<string, number>;
-    readonly lost?: Promise<{ reason?: string; message?: string }>;
-    createBuffer(descriptor: { label?: string; size: number; usage: number; mappedAtCreation?: boolean }): GPUBuffer;
-    createBindGroup(descriptor: {
-      label?: string;
-      layout: GPUBindGroupLayout | null;
-      entries: Iterable<GPUBindGroupEntry>;
-    }): GPUBindGroup;
-    createBindGroupLayout(descriptor: { label?: string; entries: Iterable<GPUBindGroupLayoutEntry> }): GPUBindGroupLayout;
-    createPipelineLayout(descriptor: { label?: string; bindGroupLayouts: Iterable<GPUBindGroupLayout | null> }): GPUPipelineLayout;
-    createShaderModule(descriptor: { label?: string; code: string }): GPUShaderModule;
-    createComputePipeline(descriptor: Record<string, unknown>): GPUComputePipeline;
-    createRenderPipeline(descriptor: Record<string, unknown>): GPURenderPipeline;
-    createTexture(descriptor: Record<string, unknown>): GPUTexture;
-    createSampler(descriptor?: Record<string, unknown>): GPUSampler;
-    createCommandEncoder(descriptor?: { label?: string }): GPUCommandEncoder;
-    pushErrorScope?(filter: 'validation' | 'out-of-memory' | 'internal'): void;
-    popErrorScope?(): Promise<{ message: string } | null>;
-    destroy?(): void;
-  }
-  interface GPUBuffer {
-    readonly size?: number;
-    readonly usage?: number;
-    mapAsync?(mode: number, offset?: number, size?: number): Promise<void>;
-    getMappedRange?(offset?: number, size?: number): ArrayBuffer;
-    unmap?(): void;
-    destroy?(): void;
-  }
-  interface GPUTexture {
-    createView?(descriptor?: Record<string, unknown>): GPUTextureView;
-    destroy?(): void;
-  }
-  interface GPUTextureView {}
-  interface GPUSampler {}
-  interface GPUBindGroup {}
-  interface GPUBindGroupEntry {
-    binding: number;
-    resource: GPUSampler | GPUTextureView | { buffer: GPUBuffer | null; offset?: number; size?: number } | unknown;
-  }
-  interface GPUBindGroupLayout {}
-  interface GPUBindGroupLayoutEntry {
-    binding: number;
-    visibility: number;
-    buffer?: { type?: 'uniform' | 'storage' | 'read-only-storage'; hasDynamicOffset?: boolean; minBindingSize?: number };
-    sampler?: { type?: 'filtering' | 'non-filtering' | 'comparison' };
-    texture?: { sampleType?: string; viewDimension?: string; multisampled?: boolean };
-    storageTexture?: { access?: string; format: string; viewDimension?: string };
-    externalTexture?: Record<string, unknown>;
-  }
-  interface GPUPipelineLayout {}
-  interface GPUShaderModule {
-    getCompilationInfo?(): Promise<{ messages: ReadonlyArray<{ type: string; message: string; lineNum?: number; linePos?: number }> }>;
-  }
-  interface GPURenderPipeline {
-    getBindGroupLayout?(index: number): GPUBindGroupLayout;
-  }
-  interface GPUComputePipeline {
-    getBindGroupLayout?(index: number): GPUBindGroupLayout;
-  }
-  interface GPURenderPassEncoder {
-    setPipeline(pipeline: GPURenderPipeline): void;
-    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
-    setVertexBuffer(slot: number, buffer: GPUBuffer | null, offset?: number, size?: number): void;
-    setIndexBuffer(buffer: GPUBuffer, indexFormat: 'uint16' | 'uint32', offset?: number, size?: number): void;
-    draw(vertexCount: number, instanceCount?: number, firstVertex?: number, firstInstance?: number): void;
-    drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
-    drawIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    drawIndexedIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    end(): void;
-  }
-  interface GPUComputePassEncoder {
-    setPipeline(pipeline: GPUComputePipeline): void;
-    setBindGroup(index: number, bindGroup: GPUBindGroup | null | undefined, dynamicOffsets?: Iterable<number>): void;
-    dispatchWorkgroups(workgroupCountX: number, workgroupCountY?: number, workgroupCountZ?: number): void;
-    dispatchWorkgroupsIndirect?(indirectBuffer: GPUBuffer, indirectOffset: number): void;
-    end(): void;
-  }
-  interface GPUCommandEncoder {
-    beginRenderPass(descriptor: Record<string, unknown>): GPURenderPassEncoder;
-    beginComputePass(descriptor?: Record<string, unknown>): GPUComputePassEncoder;
-    copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer, destinationOffset: number, size: number): void;
-    finish(descriptor?: { label?: string }): unknown;
-  }
-  interface GPUCanvasContext {}
-  interface GPUVertexBufferLayout {}
-  interface GPUBlendState {}
-  interface GPUMultisampleState {}
-
-  var GPUBufferUsage: {
-    readonly MAP_READ: number;
-    readonly MAP_WRITE: number;
-    readonly COPY_SRC: number;
-    readonly COPY_DST: number;
-    readonly INDEX: number;
-    readonly VERTEX: number;
-    readonly UNIFORM: number;
-    readonly STORAGE: number;
-    readonly INDIRECT: number;
-    readonly QUERY_RESOLVE: number;
-  };
-  var GPUShaderStage: {
-    readonly VERTEX: number;
-    readonly FRAGMENT: number;
-    readonly COMPUTE: number;
-  };
-  var GPUMapMode: {
-    readonly READ: number;
-    readonly WRITE: number;
-  };
-  var GPUTextureUsage: {
-    readonly COPY_SRC: number;
-    readonly COPY_DST: number;
-    readonly TEXTURE_BINDING: number;
-    readonly STORAGE_BINDING: number;
-    readonly RENDER_ATTACHMENT: number;
-  };
-}
-
-export declare const FRAME_UNIFORM_BYTES: 1280;
-export declare const MATERIAL_GPU_BYTES: 160;
-export declare const CULL_UNIFORM_BYTES: 144;
-export declare const BLOOM_UNIFORM_BYTES: 32;
-export declare const SKIN_META_BYTES: number;
-export declare const CLUSTER_COUNT: 2304;
-export declare const CLUSTER_MAX_LIGHTS: 64;
-export declare const PBR_TEX_SIZE: 512;
-export declare const PBR_TEX_MIPS: 10;
-export declare const PBR_BASE_LAYER_COUNT: 10;
+import type {
+  GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBindGroupLayoutEntry, GPUBlendState, GPUBuffer, GPUCanvasContext, GPUCommandEncoder,
+  GPUComputePassEncoder, GPUComputePipeline, GPUDevice, GPUMultisampleState, GPUQueue, GPURenderPassEncoder, GPURenderPipeline, GPUSampler,
+  GPUTexture, GPUTextureView, GPUVertexBufferLayout,
+} from './webgpu.js';
 
 export type AOVModeName =
   | 'beauty'
@@ -174,9 +27,6 @@ export type AOVModeName =
   | 'cavity'
   | 'depth'
   | 'pickId';
-
-export declare const AOV_MODES: Readonly<Record<AOVModeName, number>>;
-export declare const OCEAN_WAVES: ReadonlyArray<readonly [number, number, number, number, number, number]>;
 
 export interface HdriImageData {
   width: number;
@@ -224,7 +74,8 @@ export interface CustomPassHandle<Kind extends string, Desc, Pipeline> {
   pipeline: Pipeline;
   bindGroupLayout: GPUBindGroupLayout | null;
   broken: boolean;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 export type CustomShadowPassHandle = CustomPassHandle<'shadow', CustomShadowPassDesc, GPURenderPipeline>;
 
@@ -242,7 +93,8 @@ export interface CustomPickDrawContext {
   pickColorFormat: 'r32uint';
   pickDepthFormat: 'depth32float';
   pipeline: GPURenderPipeline | null;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 
 /** Writes pick ids of things the scene does not know. */
@@ -261,54 +113,33 @@ export interface CustomPickPassDesc extends CustomPipelineDesc {
 }
 export type CustomPickPassHandle = CustomPassHandle<'pick', CustomPickPassDesc, GPURenderPipeline | null>;
 
-/** Dynamic point, spot, or directional light supported by the Forward+ clustered lighting pipeline (up to 256 lights). */
+/** A light besides the sun. Up to 256 in a scene, on WebGPU only. */
 export interface LightDesc {
-  type?: 'point' | 'spot' | 'directional' | (string & {});
+  id?: string;
+  name?: string;
+  /** Left out: `'spot'` with a `dir`, else `'point'`. */
+  type?: 'point' | 'spot' | 'directional';
+  /** Default `[0, 5, 0]`. A directional light has none. */
   pos?: Vec3Input;
-  position?: Vec3Input;
+  /** Way the light shines, for spot and directional lights. Default straight down. */
+  dir?: Vec3Input;
   color?: ColorInput;
+  /** Default 10. */
   intensity?: number;
-  power?: number;
   /** Metres. Left out, the light reaches as far as it can still be seen. */
   range?: number;
+  /** Size of the lamp in metres, for soft highlights (default 0.25). */
   radius?: number;
-  /** Spot or directional light world direction. */
-  dir?: Vec3Input;
-  direction?: Vec3Input;
-  /** Inner cone half-angle in radians (spot light). */
+  /** Half angle in radians within which a spot light is at full strength. Default 0.65 of `outerCone`. */
   innerCone?: number;
-  /** Outer cone half-angle in radians (spot light). */
+  /** Half angle in radians where a spot light ends (default 0.45). */
   outerCone?: number;
-  innerAngle?: number;
-  outerAngle?: number;
-  angle?: number;
-  spot?: { innerConeAngle?: number; outerConeAngle?: number };
+  /** False turns the light off. */
   enabled?: boolean;
   /** Point and spot lights. Twelve shadow maps are shared: a spot takes one, a point light six. */
   castShadow?: boolean;
-}
-
-/** A light with every setting filled in. `range` is null when none is given. */
-export interface NormalizedLight {
-  type: 'point' | 'spot' | 'directional';
-  color: [number, number, number];
-  intensity: number;
-  pos: number[];
-  dir: number[];
-  range: number | null;
-  radius: number;
-  innerCone: number;
-  outerCone: number;
-  castShadow: boolean;
-}
-
-export interface PointLightDesc extends LightDesc {
-  type?: 'point';
-}
-
-export interface SpotLightDesc extends LightDesc {
-  type: 'spot';
-  dir: Vec3Input;
+  /** The glTF node an imported light came from. */
+  nodeIndex?: number;
 }
 
 /** Picture for a material texture slot: a URL, encoded bytes, raw pixels `{ rgba, width, height }`, an image, or a glTF texture reference. */
@@ -318,19 +149,6 @@ export interface OceanState {
   height: number;
   displacement: Vec3;
   normal: Vec3;
-}
-
-export interface ProceduralMaterialArrayBake {
-  albedoArray: GPUTexture;
-  albedoView: GPUTextureView;
-  normalArray: GPUTexture;
-  normalView: GPUTextureView;
-  ormArray: GPUTexture;
-  ormView: GPUTextureView;
-  layerCount: number;
-  customLayerMap: Map<string, number>;
-  bakeMs: number;
-  dispose(): void;
 }
 
 export interface CustomPassContext {
@@ -368,7 +186,8 @@ export interface CustomPassUpdateContext {
   frameUniformBuffer: GPUBuffer;
   frameBindGroup: GPUBindGroup;
   mainSceneBindGroup: GPUBindGroup;
-  resources: CustomPassResources;
+  /** What `createResources()` returned. */
+  resources: Record<string, any>;
 }
 
 export interface CustomPassResources {
@@ -495,8 +314,14 @@ export interface GpuTelemetry {
   aovMode: AOVModeName;
   cpuSubmitMs: number;
   vramEstimateMB: number;
+  ssao: boolean;
+  ssgi: boolean;
+  ssr: boolean;
+  taa: boolean;
+  /** Whether an HDR picture lights the scene. */
+  hdri: boolean;
+  shadowCascades: number;
   deviceLost: boolean;
-  [key: string]: unknown;
 }
 
 export interface GpuBenchmarkResult {
@@ -620,10 +445,8 @@ export interface HdriOptions {
   /** Radians. */
   rotation?: number;
   background?: boolean;
-  hdriIntensity?: number;
-  hdriRotation?: number;
-  hdriBackground?: boolean;
-  size?: number;
+  /** Width of the baked picture in pixels, or `[width, height]`. Left out, it follows the source. */
+  size?: number | readonly [number, number];
 }
 
 export interface RenderFrameOptions {
@@ -656,7 +479,6 @@ export declare class WebGpuCinemaRenderer {
   context: GPUCanvasContext | null;
   adapter: GPUAdapter | null;
   device: GPUDevice | null;
-  pbrBaker: ProceduralMaterialArrayBake | null;
   swapFormat: string;
   width: number;
   height: number;
@@ -739,120 +561,23 @@ export declare class WebGpuCinemaRenderer {
   dispose(): void;
 }
 
-/**
- * Write the 160 bytes of a material from `normalizeMaterial()` at `out[o]`. `images` says where its pictures are, null when it has
- * none: flags 1 pictures, 2 emissive picture, 16 in the separate arrays, 32 transmission map.
- */
-export declare function packMaterialGpu(
-  look: ResolvedMaterial, out: Float32Array, o?: number,
-  opts?: { images?: { layer: number; flags: number } | null; customLayerMap?: ReadonlyMap<string, number> | null },
-): Float32Array;
-export declare function extractReversedZFrustumPlanes(vp: NumericArray, out: Float32Array): void;
-
-export declare function bakeProceduralMaterialArrays(
-  device: GPUDevice,
-  extraFieldMaterials?: WebGpuCinemaRendererOptions['extraFieldMaterials'],
-): Promise<ProceduralMaterialArrayBake>;
-export declare function resolveTextureLayer(nameOrIndex: string | number | null | undefined, customLayerMap?: Map<string, number> | null): number;
-
-export interface ResolvedExternalTexture {
-  bitmap?: ImageBitmap | HTMLImageElement | HTMLCanvasElement | null;
-  rgba?: Uint8Array | Uint8ClampedArray | null;
-  width?: number;
-  height?: number;
-  bytes?: Uint8Array | null;
-  mimeType?: string;
-  uri?: string | null;
-  srgb?: boolean;
-  texCoord?: number;
-}
-
-export interface ExternalMaterialTextureSpec {
-  baseLayer: number;
-  hasEmissive?: boolean;
-  isOrm?: boolean;
-  baseColor?: ResolvedExternalTexture | null;
-  normal?: ResolvedExternalTexture | null;
-  mr?: ResolvedExternalTexture | null;
-  occ?: ResolvedExternalTexture | null;
-  emissive?: ResolvedExternalTexture | null;
-}
-
-export interface ExternalMaterialArrays {
-  albedoArray: GPUTexture;
-  normalArray: GPUTexture;
-  ormArray: GPUTexture;
-  albedoView: GPUTextureView;
-  normalView: GPUTextureView;
-  ormView: GPUTextureView;
-  layerCount: number;
-  pendingAsync: ResolvedExternalTexture[];
-  applyDecoded(decodedMap: Map<ResolvedExternalTexture, ImageBitmap | HTMLImageElement | { rgba: Uint8Array; width: number; height: number }>): void;
-  destroy(): void;
-}
-
-export declare function resolveExternalTexSource(
-  ref: ExternalTextureSource | number | null | undefined,
-  scene?: RenderSceneInput | null,
-): ResolvedExternalTexture | null;
-
-export declare function createExternalMaterialArrays(
-  device: GPUDevice,
-  baker: ProceduralMaterialArrayBake,
-  extSpecs: readonly ExternalMaterialTextureSpec[],
-  opts?: Record<string, unknown>,
-): ExternalMaterialArrays;
-
-export declare function extractFieldUniforms(
-  fg: unknown,
-): Array<{ name: string; type: string; defaultValue: number | number[] | boolean }>;
-
-export declare function sniffImageDimensions(
-  bytes: ArrayBuffer | ArrayBufferView,
-): { width: number; height: number; isKtx2: boolean };
-
-/** Build a custom live-WGSL PBR pipeline shader from a `defineMaterial()` field graph fragment. */
-export declare function buildCustomFieldPbrWgsl(
-  fieldWgsl: string,
-  mode?: 'mesh' | 'scatter' | 'skinned',
-): string;
-
 /** Sample exact Gerstner ocean height at `(x, z, time)` matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanHeight(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): number;
 /** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): OceanState;
+/** Brightness of each lamp in the studio. */
+export interface StudioHdriSettings {
+  /** Times everything (default 1). */
+  exposure?: number;
+  /** Default 15. */
+  keyIntensity?: number;
+  /** Default 6.5. */
+  fillIntensity?: number;
+  /** Default 9.5. */
+  rimIntensity?: number;
+  /** Default 8. */
+  sunIntensity?: number;
+}
 
-export declare function isHDR(bytes: ArrayBuffer | Uint8Array): boolean;
-export declare function parseHDR(input: ArrayBuffer | Uint8Array): HdriImageData & { data: Float32Array; exposure: number; gamma: number };
-export declare function encodeHDR(width: number, height: number, rgbaFloat32: Float32Array): Uint8Array;
-export declare function createProceduralStudioHDRI(width?: number, height?: number, opts?: Record<string, unknown>): { width: number; height: number; data: Float32Array };
-export declare function float32ToFloat16Array(f32: Float32Array): Uint16Array;
-export declare function createDefaultHdriFallback(device: GPUDevice): HdriEnvironment;
-export declare function createHdriEnvironment(device: GPUDevice, source: HdriSource, opts?: { size?: number }): Promise<HdriEnvironment>;
-
-export declare const BAKE_BUILTIN_WGSL: string;
-export declare const BAKE_NORMAL_WGSL: string;
-export declare const MIP_DOWNSAMPLE_WGSL: string;
-export declare const EXT_PACK_WGSL: string;
+export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
 export declare const COMMON_WGSL: string;
-export declare const PBR_GROUP0_BINDINGS_WGSL: string;
-export declare const PBR_SHADING_INCLUDE_WGSL: string;
-export declare const SHADOW_WGSL: string;
-export declare const SHADOW_SKINNED_WGSL: string;
-export declare const SHADOW_SCATTER_WGSL: string;
-export declare const SKY_WGSL: string;
-export declare const PBR_MESH_WGSL: string;
-export declare const PBR_MESH_SKINNED_WGSL: string;
-export declare const PBR_SCATTER_WGSL: string;
-export declare const WATER_WGSL: string;
-export declare const GLASS_WGSL: string;
-export declare const GLASS_SKINNED_WGSL: string;
-export declare const CLUSTER_LIGHTS_WGSL: string;
-export declare const CULL_COMPUTE_WGSL: string;
-export declare const SSR_WGSL: string;
-export declare const TAA_WGSL: string;
-export declare const BLOOM_WGSL: string;
-export declare const COMPOSITE_AGX_WGSL: string;
-export declare const PICK_MESH_WGSL: string;
-export declare const PICK_SKINNED_WGSL: string;
-export declare const PICK_SCATTER_WGSL: string;

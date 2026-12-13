@@ -341,7 +341,7 @@ function buildHorizonOceanMesh(outerRadius = 640, innerRadius = 78, innerRings =
     }
   }
 
-  return geom.buildMeshData({ positions, normals, uvs, indices, computeDerivatives: false });
+  return geom.raw({ positions, normals, uvs, indices, computeDerivatives: false });
 }
 
 /**
@@ -566,7 +566,7 @@ function buildCoastalPineArchetype({ seed = 101, height = 7.4, trunkRadius = 0.2
     }
   }
 
-  const canopyMesh = geom.buildMeshData({
+  const canopyMesh = geom.raw({
     positions,
     normals,
     uvs,

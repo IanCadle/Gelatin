@@ -1,7 +1,7 @@
 # What breaks in old code
 
 For code written against commit `6fdca40`. Change the names in the first two sections, then read "Same name, other meaning": many of those give no error.
-An old setting name warns in the console and says what to write; a removed function is simply missing.
+An old setting name warns in the console and says what to write (in physics and in object transforms it throws); a removed function is simply missing.
 
 ## 1. Settings
 
@@ -37,6 +37,16 @@ An old setting name warns in the console and says what to write; a removed funct
 | `intensity`, `rotation`, `background` | `hdriIntensity`, `hdriRotation`, `hdriBackground` |
 | `lights` | `scene.addLight()` |
 | `cyclorama` | `preset: 'studio'` |
+| **Lights** | |
+| `position` / `direction` / `power` / `shadow` | `pos` / `dir` / `intensity` / `castShadow` |
+| `angle`, `outerAngle` / `innerAngle` / `distance` | `outerCone` / `innerCone`, half angles in radians / `range` |
+| **Viewer** | |
+| `setCamera({ position, fov, fovY })` | `setCamera({ eye, fovDeg })`, in degrees |
+| `setHDRI(url, { hdriIntensity, hdriRotation, hdriBackground })` | `{ intensity, rotation, background }` |
+| `setTexture(id, 'baseColor', image)` and the other short slot names | the name of the setting: `'baseColorTexture'`, `'normalTexture'` |
+| `mountViewer(..., { picking })` | remove it; picking always works |
+| `attachMeshletRuntime(viewer, { asset })` | `assets: [asset]` |
+| `vizMode: 'meshlets'`, `'nanite'` / `'heatmap'` | `'clusters'` / `'lod'` |
 | **Scene** | |
 | `position`, `translation` / `rotation` / `quaternion` | `pos` / `rot` / `quat`. The old names throw |
 | `scene.add(..., { tags, meta })` / `{ bounds }` | `userData` / `mesh.bounds` |
@@ -54,8 +64,19 @@ An old setting name warns in the console and says what to write; a removed funct
 | `margin`, `radius` of `clearance` and `avoid` | `minDistance` |
 | `angle` of `tangent` | `theta` |
 | pin `lock: 'world'` or a list | `'all'`, or `'position'` to let it turn |
+| **Patches of a scene document** (the old names throw) | |
+| `update_base` / `tombstone` / `rebind_pin` | `set_param` / `delete_base` / `set_pin` |
+| `id` in an operation | `target`; for a pin `pinId` |
+| `key` and `value` in `set_param` | `params: { key: value }`, or `pos`, `rot`, `scale` by themselves |
+| `entry` in `add_base` / `constraint` in `update_constraint` | `node` / `changes` |
+| `pin: { ... }` in `set_pin` | its fields, next to `pinId` |
 | **Physics** | |
-| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)` |
+| `position` / `rotation` / `velocity` | `pos` / `rot` / `linVel` |
+| `quat` with three angles | `rot`, in radians. `quat` takes four numbers |
+| `size` / `height` of a body | `halfExtents` / `halfHeight`, half of it; on a capsule, half of the straight part |
+| `enableCcd` / `isSensor` / `RAPIER` | `ccd` / `sensor` / `rapier` |
+| `data` / `side` / `size` of terrain | `heights` / `cols` / `sizeX` and `sizeZ` |
+| `syncToScene(scene, viewer)`, `syncToScene(scene, { alpha, viewer })` | `syncToScene(scene, 1, viewer)`: `alpha` comes second, then the viewer |
 
 ## 2. Functions
 
@@ -74,9 +95,16 @@ An old setting name warns in the console and says what to write; a removed funct
 | `validateIRDocument` / `materializeIRToScene` from `/agent` | `lintScene(ir)` from `/agent` / `materializeIRToScene` from `/ir` |
 | `createDeterministicRNG`, `createSeededRng` | `createPRNG(seed)`; read and write its `state` to save it |
 | `createReplayRecorder` | an array with the input of every step |
-| `createRapierAdapter` / `attachRapierPhysics(RAPIER, scene, viewer)` | `createPhysicsWorld({ rapier: RAPIER })` / the same, then `world.syncToScene(scene, 1, viewer)` |
+| `createRapierAdapter`, `createRapierPhysicsWorld`, `createPhysicsWorld(RAPIER, opts)` | `createPhysicsWorld({ rapier: RAPIER, ...opts })` |
+| `attachRapierPhysics(RAPIER, scene, viewer)` | the same, then `world.syncToScene(scene, 1, viewer)` |
 | `createBVH` | `buildTrimeshBVH` |
 | `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
+| `viewer.addObject`, `removeObject`, `updateMesh`, `updateTexture`, `updateObjectTransform`, `pick` | `viewer.add`, `remove`, `setMesh`, `setTexture`, `updateTransform`, `pickAt` |
+| `field`, `compileField`, `float`, `fvec3`, `fbm`, `sdfBox` and every other field function as an import | the argument of the callback: `defineMaterial(({ pos, fbm, vec3 }) => ...)` |
+| `encodePNG`, `ENVIRONMENT_PRESETS` from `/viewer`; `ENVIRONMENT_PRESETS` from `/gpu` | the same from `/core` |
+| `geom.buildMeshData` | `geom.raw` |
+| `FixedTimestepLoop` | `createFixedLoop` |
+| `packSceneV2`, `normalizeMaterial`, `normalizeEnvironment`, `stablePickId`, `warnOnce`, `AOV_MODES`, `WebGl2FallbackRenderer`, the shader texts, the byte sizes and other parts of the inside | gone, or no longer public |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
 | `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
 | `analyzeThreeSource`, `node gelatin.mjs port` | gone |
@@ -109,6 +137,11 @@ An old setting name warns in the console and says what to write; a removed funct
 | The matrix of a skinned object from `loadGLB` | that of its node, often 1/100 of the size | where the character really stands, in its real size |
 | Order of placement rules | mattered | does not |
 | `side` and `offset` of `against` | world axes | the target's own faces |
+| `ground` in a scene document | height 0 | the terrain or `isGround` floor under the object; height 0 when there is none |
+| `on` and `against` for a subject with a `pos` | moved it to the middle of the target | keep its place across the target. Leave `pos` out for the middle |
+| Distance of `on` and `against` | between boxes | between the real shapes |
+| `on` and `against` for a shape drawn from a corner, such as text | put its origin in the middle of the target | puts its middle there |
+| `meta.camera` with `position`, `lookAt` or `fov` | ignored | warns. Write `eye`, `target`, `fovDeg` |
 | World pin with `lock: 'position'` | held the turn too | holds the position only. `true` and `'all'` hold both |
 | Planner: `cone`, `pillar`, `column`, `post`, `drum`, `lantern`, `dome`, `ring`, `floor`, `ground`, `water` as `generator` | allowed | unknown. Use `cylinder`, `sphere`, `torus`, `plane` |
 | Checker: floors, and things that hang in the air | guessed from names | say `isGround: true` or `floatingAllowed: true` |

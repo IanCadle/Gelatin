@@ -3,7 +3,7 @@
   "version": "4.0.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": ["./src/index.mjs"],
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
@@ -19,13 +19,13 @@
     },
     "./core": {
       "types": "./types/core.d.ts",
-      "import": "./src/core/index.mjs",
-      "default": "./src/core/index.mjs"
+      "import": "./src/core/public.mjs",
+      "default": "./src/core/public.mjs"
     },
     "./field": {
       "types": "./types/field.d.ts",
-      "import": "./src/field/index.mjs",
-      "default": "./src/field/index.mjs"
+      "import": "./src/field/public.mjs",
+      "default": "./src/field/public.mjs"
     },
     "./geom": {
       "types": "./types/geom.d.ts",
@@ -34,13 +34,13 @@
     },
     "./constraints": {
       "types": "./types/constraints.d.ts",
-      "import": "./src/constraints/index.mjs",
-      "default": "./src/constraints/index.mjs"
+      "import": "./src/constraints/public.mjs",
+      "default": "./src/constraints/public.mjs"
     },
     "./ir": {
       "types": "./types/ir.d.ts",
-      "import": "./src/ir/index.mjs",
-      "default": "./src/ir/index.mjs"
+      "import": "./src/ir/public.mjs",
+      "default": "./src/ir/public.mjs"
     },
     "./gpu": {
       "types": "./types/gpu.d.ts",
@@ -54,8 +54,8 @@
     },
     "./wasm": {
       "types": "./types/wasm.d.ts",
-      "import": "./src/wasm/index.mjs",
-      "default": "./src/wasm/index.mjs"
+      "import": "./src/wasm/public.mjs",
+      "default": "./src/wasm/public.mjs"
     },
     "./gltf": {
       "types": "./types/gltf.d.ts",
@@ -74,8 +74,8 @@
     },
     "./meshlet": {
       "types": "./types/meshlet.d.ts",
-      "import": "./src/meshlet/index.mjs",
-      "default": "./src/meshlet/index.mjs"
+      "import": "./src/meshlet/public.mjs",
+      "default": "./src/meshlet/public.mjs"
     },
     "./sim": {
       "types": "./types/sim.d.ts",
@@ -108,7 +108,7 @@
     "test": "node --test \"test/*.test.mjs\"",
     "check:rules": "node scripts/check-rules.mjs",
     "test:shared": "node test/shared/run.mjs",
-    "check:types": "npx --yes --package=typescript@5 tsc --noEmit --project tsconfig.json && node scripts/check-doc-types.mjs",
+    "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
     "serve": "node scripts/serve.mjs",

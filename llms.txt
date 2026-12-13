@@ -19,24 +19,25 @@ const viewer = await mountViewer('#stage', scene, { onTick: (dt, time, v) => v.u
 - **Colours:** text is sRGB (`'#d4a24c'`, `'tomato'`, `'hsl(30 80% 50%)'`). Arrays are linear, 0 to 1. A whole number above 100 is hex (`0xd4a24c`); any other number is grey brightness. Keep non-metals between `#1a1a1a` (charcoal) and `#f5f5f5` (snow).
 - **Layer:** leave `layer` out and the first match decides: `transmission` above 0.05 is `'glass'`; then `alphaMode`; `alphaCutoff` above 0 is `'cutout'`; `opacity` below 1 is see-through. For water, set `layer: 'water'`. Glass also needs a real `ior` (water 1.333, glass 1.5, sapphire 1.77).
 - **Ids:** edit by id. A number means the pick id of an object, or the index `scene.addMaterial()` returned for a material, never a position in `scene.objects`.
-- **Presets:** `coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`. Wind is `windSpeed` in metres per second. Add lights with `scene.addLight()`, up to 256.
+- **Presets:** `coastal`, `outdoor`, `dusk`, `sunset`, `dawn`, `night`, `alpine`, `overcast`, `studio`. Wind is `windSpeed` in metres per second.
+- **Lights:** `scene.addLight({ pos, color, intensity, range })`, up to 256. With `dir` it is a spot light, with `outerCone` and `innerCone` in radians from its middle. `type: 'directional'` has a `dir` and no `pos`.
 - **Textures:** built-in `texture` names are `plaster`, `basalt`, `timber`, `masonry`, `sand`, `titanium`, `bark`, `brass`, `foliage`, `slate`. Your own images go in `baseColorTexture`, `normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`, `emissiveTexture`. An image stands upright on every shape; v = 0 is its top row.
 
 ## 3. Modules
 The names listed for core, field, geom, constraints, ir, viewer and wasm also come from `@gelatin/engine`. Import the rest from their own path.
-- `@gelatin/engine/core`: `createScene`, `createPRNG`, `vec3`, `mat4`, `eulerToQuat`, `parseColorLinear`, `packCompactScatter`, `encodePNG`.
+- `@gelatin/engine/core`: `createScene`, `createPRNG`, `vec3`, `mat4`, `eulerToQuat`, `parseColorLinear`, `packCompactScatter`, `encodePNG`. Also `quatToEuler`, `quatNormalize`, `quatSlerp`, `sampleTrack` (one key-frame track), `computeBounds(positions)`, `srgbToLinear`, `linearToSrgb`, `sunDirFromAngles(elevation, azimuth)`, `ENVIRONMENT_PRESETS` (what each preset sets) and `unpackCompactScatter`.
 - `@gelatin/engine/field`: `defineMaterial` turns one graph of maths into live shaders for meshes, skinned models and scatter; `compileSdfCpu` turns one into a shape for an SDF mesh.
-- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `sdfFromOps`, `terrainMesh`, `text3D`, `raw`, `mergeMeshes`, `transformMesh`. Also grouped as `geom`.
-- `@gelatin/engine/constraints`: `constrain`, `solveConstraints`, `checkReachability`.
-- `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor`. A scene as JSON, with edits that can be checked first and undone.
-- `@gelatin/engine/viewer`: `mountViewer`, `renderSoftware`, `analyzeCoverage`, `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
-- `@gelatin/engine/gpu`: `createProceduralStudioHDRI`, `sampleOceanHeight`, and the WebGPU renderer behind the viewer.
-- `@gelatin/engine/gltf`: `loadGLB`, `exportGLB`.
-- `@gelatin/engine/anim`: `createAnimationMixer`, `createSkeleton`, `applyTwoBoneIK`.
-- `@gelatin/engine/sim`: `createSpatialWorld`, `createCharacterController`, `createInputManager` (keys and pointer as named actions), `createFixedLoop` (steps of equal length) need nothing; `createPhysicsWorld` needs Rapier.
+- `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `sdfFromOps`, `terrainMesh`, `text3D`, `raw`, `mergeMeshes`, `transformMesh`. Also grouped as `geom`. After moving vertices yourself: `computeNormals`, then `computeSurfaceDerivatives` for curvature and cavity.
+- `@gelatin/engine/constraints`: `constrain`, `solveConstraints`, `checkReachability`, `testObbOverlap` (two turned boxes), `computeGearRatioAngle` (where the second gear stands).
+- `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor`, `materializeIRToScene` (makes it drawable), `hashIR` (the same for the same content). A scene as JSON, with edits that can be checked first and undone.
+- `@gelatin/engine/viewer`: `mountViewer`, `renderSoftware`, `analyzeCoverage`, `OrbitCameraController` (for a frame loop of your own), `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
+- `@gelatin/engine/gpu`: `createProceduralStudioHDRI`, `sampleOceanHeight`, `sampleOceanState` (slope and drift too), `COMMON_WGSL` (shader helpers for passes of your own), and `WebGpuCinemaRenderer`, which is behind the viewer.
+- `@gelatin/engine/gltf`: `loadGLB`, `loadGLTF` (a JSON document and its buffers), `exportGLB`. `parseGLB` and `parseGLTF` answer at once, without files that need a decoder.
+- `@gelatin/engine/anim`: `createAnimationMixer`, `createAnimationClip(name, tracks)`, `createSkeleton`, `applyTwoBoneIK`.
+- `@gelatin/engine/sim`: `createSpatialWorld`, `createCharacterController`, `createInputManager` (keys and pointer as named actions), `createFixedLoop` (steps of equal length) need nothing; `createPhysicsWorld` needs Rapier. Without a world: `raycast` and `sphereCast` against `buildTrimeshBVH(positions, indices)`, and `createHeightfieldCollider` for the height of terrain.
 - `@gelatin/engine/fx`: `createParticleSystem` (WebGPU only), `createSpatialAudio`.
-- `@gelatin/engine/meshlet`: `buildMeshletHierarchy`, `attachMeshletRuntime` (WebGPU only), for meshes of 500,000 triangles and more.
-- `@gelatin/engine/wasm`: `loadAllWasm`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`, `buildSdfMeshWasm`. Optional; each has a JavaScript copy.
+- `@gelatin/engine/meshlet`: `buildMeshletHierarchy`, `buildTiledMeshletAssets` (terrain, in tiles), `attachMeshletRuntime` (WebGPU only), for meshes of 500,000 triangles and more.
+- `@gelatin/engine/wasm`: `loadAllWasm`, or only one of `loadTerrainWasm`, `loadSolidWasm`, `loadSpatialWasm`; `isWasmLoaded`, `setWasmBaseUrl`, `erodeHeightfieldWasm`, `poissonScatterWasm`, `buildSdfMeshWasm`. Optional; each has a JavaScript copy.
 - Which mesher for distance fields: `geom.sdfMesh` (any function and box, best normals), or `buildSdfMeshWasm` when a list of `sdfFromOps` shapes is meshed again and again, as in an editor (several times faster).
 - `@gelatin/engine/agent`: `lintScene`, `formatCompactResult`, `startMcpServer`.
 
@@ -45,9 +46,9 @@ The names listed for core, field, geom, constraints, ir, viewer and wasm also co
 - **New kinds of material appear a little later**, when their shader is built. `await viewer.whenTexturesReady()` waits for pictures and shaders.
 - **Materials are shared:** `updateMaterial('paint', { roughness: 0.6 })` changes everything that wears `paint`. With the id of an object or a scatter layer, `updateMaterial('ball', ...)` changes only that one: if others wear its material, it first gets its own copy, `'paint/ball'`. `setUniform` and `setTexture` follow the same rule.
 - **`defineMaterial` graphs decide** `color`, `roughness`, `metallic`, `height`, `emissive` and `clearcoat`, so `updateMaterial` cannot change those. Put a `uniform()` in the graph and use `setUniform`.
-- **Look:** `viewer.setCamera({ eye, target, fovDeg })`, `viewer.frame()`, `viewer.setHDRI(url)`, `viewer.setTAA(on)`, `viewer.setSSR(on)`.
+- **Look:** `viewer.setCamera({ eye, target, fovDeg })`, `viewer.frame()` or `viewer.frame(id)`, `viewer.setHDRI(url, { intensity, rotation, background })`, `viewer.setTAA(on)`, `viewer.setSSR(on)`.
 - **More to see:** `viewer.drawLines(id, points, { color, closed, pairs })` (not in software), `viewer.setViews([{ rect: [x, y, width, height], camera }])` (WebGPU only), `viewer.renderToTexture(camera, { width, height, texture })` for a screen or a map. Cookbook recipes 30 to 33.
-- **Check your work:** `viewer.inspect()` (what is on screen, warnings, black canvas; a null is explained in `unknown`), `await viewer.advance(seconds)` (exact clock, then draw), `viewer.project(id)` (where it is on screen), `await viewer.pickAt(x, y)`, `await viewer.capturePNG()`.
+- **Check your work:** `viewer.inspect()` (what is on screen, warnings, black canvas; a null is explained in `unknown`), `await viewer.advance(seconds)` (exact clock, then draw), `viewer.project(id)` (where it is on screen), `await viewer.pickAt(x, y)`, `await viewer.capturePNG()`, `viewer.setAOVMode('normal')` (show one thing: `beauty`, `albedo`, `normal`, `roughness`, `curvature`, `cavity`, `depth` or `pickId`).
 - **Extend (WebGPU only):** `viewer.addComputePass(desc)` and `viewer.addRenderPass(desc)` take your own WGSL, and return null elsewhere. Check `viewer.backend`.
 - **Without WebGPU** some things are left out, with one warning each. WebGL 2 and software both skip built-in `texture` patterns (you get the average colour), every image except `baseColorTexture`, `triplanar`, HDR photos, clouds, bloom, vignette, ambient occlusion, bounced light, reflections of the scene, TAA and added lights (only sun and sky light it). Software also skips shadows, bumps, skinning, morphs, anisotropy and dispersion.
 
@@ -80,6 +81,7 @@ if (conflicts.length) throw new Error(conflicts[0].message);
 const { matrix } = resolvedNodes.lamp; // scene.add('lamp', lamp, material, { matrix })
 ```
 Rules: `on`, `against`, `span`, `ground`, `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`. Gears are cookbook recipe 11.
+`ground` stands a thing on the terrain or `isGround: true` floor under it, or at height 0 when there is none. `on` and `against` let the real shapes touch; a subject with its own `pos` keeps that place across the target, one without goes to the middle.
 
 ### An animated model
 ```js

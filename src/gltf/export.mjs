@@ -1137,9 +1137,9 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
   const glLights = [];
   inputLights.forEach((light, li) => {
-    const name = light?.id ?? light?.name ?? `light_${li}`, l = normalizeLight(light, name);
+    const l = normalizeLight(light, li);
     if (!l) return;
-    const { type, pos } = l;
+    const { type, pos } = l, name = light.id ?? light.name ?? `light_${li}`;
     const lightDef = {
       name,
       type,

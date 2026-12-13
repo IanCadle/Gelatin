@@ -1,18 +1,7 @@
 {
  "private": {},
- "exports": {
-  "fvec3": 1,
-  "fvec4": 1,
-  "loadSolidWasm": 1,
-  "unpackSceneV2Header": 1,
-  "TYPES": 1,
-  "PBR_TEX_MIPS": 1,
-  "PARTICLE_STRIDE_BYTES": 1
- },
+ "exports": {},
  "catch": {
-  "gelatin.mjs": 1,
-  "src/fx/index.mjs": 19,
-  "src/gpu/hdri.mjs": 1,
   "src/gpu/pbr-baker.mjs": 5
  }
 }

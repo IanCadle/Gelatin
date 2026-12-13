@@ -5,7 +5,7 @@ import {
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { asScene, LiveScene, SceneEdits } from '../gpu/live-scene.mjs';
-import { resolveExternalTexSource } from '../gpu/pbr-baker.mjs';
+import { resolveExternalTexSource } from '../gpu/texture-source.mjs';
 
 const WHAT = 'the plain numbers of the material are used', SMOOTH = 'the surface stays smooth', SKY = 'the sky colours light the scene';
 
