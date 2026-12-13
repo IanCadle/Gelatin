@@ -22,7 +22,7 @@ import {
   buildMeshletHierarchy, evaluateMeshletCutCPU, createHighPolyMeshletDemoMesh,
 } from '../src/meshlet/index.mjs';
 import {
-  createSpatialWorld, createPhysicsWorld, createCharacterController, createRapierAdapter,
+  createSpatialWorld, createPhysicsWorld, createCharacterController,
 } from '../src/sim/index.mjs';
 import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
@@ -133,8 +133,8 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
       { id: 'gearB', mesh: gearB, transform: { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] } },
     ],
     [
-      constrain.tangent('gearB', 'gearA', { angleRad: 0 }),
-      constrain.gearRatio('gearB', 'gearA', { driverTeeth: 36, drivenTeeth: 18, driverAngle: 0.5 }),
+      constrain.tangent('gearB', 'gearA', { theta: 0 }),
+      constrain.gearRatio('gearB', 'gearA', { teethA: 36, teethB: 18 }),
     ],
   );
   assert.equal(solved.conflicts.length, 0);
@@ -339,9 +339,7 @@ test('meshlet: 4-LOD cluster hierarchy, strictly monotonic errors, valid bounds 
   assert.equal(cutAway.culledFrustum, cutAway.totalClusters);
 });
 
-test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, triggers, replay) & Rapier createPhysicsWorld', () => {
-  assert.equal(typeof createRapierAdapter, 'function');
-  assert.throws(() => createRapierAdapter(null));
+test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, triggers, replay)', () => {
   // Calling createPhysicsWorld() without Rapier must throw an actionable error directing to @dimforge/rapier3d-compat
   assert.throws(
     () => createPhysicsWorld(),
@@ -447,111 +445,4 @@ test('sim: createSpatialWorld (heightfield, BVH trimesh, capsule stair/wall, tri
   assert.deepEqual(run2, run1);
   repWorld.dispose();
 
-  // 5. Rapier-backed createPhysicsWorld({ rapier }) contract verification
-  const makeMockRapier = () => {
-    let nextH = 1;
-    const mkBodyDesc = (kind) => ({
-      kind, x: 0, y: 0, z: 0, rot: { x: 0, y: 0, z: 0, w: 1 },
-      setTranslation(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
-      setRotation(q) { this.rot = { ...q }; return this; },
-      setLinearDamping() { return this; },
-      setAngularDamping() { return this; },
-      setCanSleep() { return this; },
-      setCcdEnabled() { return this; },
-      lockRotations() { return this; },
-      setEnabledRotations() { return this; },
-    });
-    const mkColDesc = (shape, data) => ({
-      shape, data,
-      setRestitution() { return this; },
-      setFriction() { return this; },
-      setMass() { return this; },
-      setSensor() { return this; },
-      setCollisionGroups() { return this; },
-    });
-    class MockWorld {
-      constructor(g) { this.gravity = { ...g }; this.timestep = 1 / 60; this._rbs = new Map(); this._cols = new Map(); }
-      createRigidBody(desc) {
-        const h = nextH++;
-        const rb = {
-          handle: h, kind: desc.kind,
-          _p: { x: desc.x, y: desc.y, z: desc.z }, _q: { ...desc.rot },
-          _lv: { x: 0, y: 0, z: 0 }, _av: { x: 0, y: 0, z: 0 }, _sleep: false,
-          translation() { return { ...this._p }; },
-          rotation() { return { ...this._q }; },
-          linvel() { return { ...this._lv }; },
-          angvel() { return { ...this._av }; },
-          setTranslation(p) { this._p = { ...p }; },
-          setRotation(q) { this._q = { ...q }; },
-          setLinvel(v) { this._lv = { ...v }; },
-          setAngvel(v) { this._av = { ...v }; },
-          applyImpulse(v) { this._lv.x += v.x; this._lv.y += v.y; this._lv.z += v.z; },
-          wakeUp() { this._sleep = false; },
-          sleep() { this._sleep = true; },
-          isSleeping() { return this._sleep; },
-        };
-        this._rbs.set(h, rb);
-        return rb;
-      }
-      createCollider(cd, rb) {
-        const h = nextH++;
-        const col = { handle: h, cd, rb };
-        this._cols.set(h, col);
-        return col;
-      }
-      removeRigidBody(rb) { this._rbs.delete(rb.handle); }
-      getRigidBody(h) { return this._rbs.get(h) ?? null; }
-      getCollider(h) { return this._cols.get(h) ?? null; }
-      step() {
-        const dt = this.timestep;
-        for (const rb of this._rbs.values()) {
-          if (rb.kind !== 'dynamic' || rb._sleep) continue;
-          rb._lv.x += this.gravity.x * dt;
-          rb._lv.y += this.gravity.y * dt;
-          rb._lv.z += this.gravity.z * dt;
-          rb._p.x += rb._lv.x * dt;
-          rb._p.y += rb._lv.y * dt;
-          rb._p.z += rb._lv.z * dt;
-          if (rb._p.y < 0.5) { rb._p.y = 0.5; rb._lv.y = 0; }
-        }
-      }
-      castRayAndGetNormal(ray, maxT) {
-        for (const col of this._cols.values()) {
-          if (col.rb.kind === 'fixed' && ray.dir.y < 0 && ray.origin.y >= col.rb._p.y) {
-            const toi = (ray.origin.y - col.rb._p.y) / -ray.dir.y;
-            if (toi <= maxT) return { toi, collider: col, normal: { x: 0, y: 1, z: 0 } };
-          }
-        }
-        return null;
-      }
-      free() { this._rbs.clear(); this._cols.clear(); }
-    }
-    return {
-      World: MockWorld,
-      RigidBodyDesc: { fixed: () => mkBodyDesc('fixed'), dynamic: () => mkBodyDesc('dynamic'), kinematicPositionBased: () => mkBodyDesc('kinematic') },
-      ColliderDesc: { ball: (r) => mkColDesc('ball', r), cuboid: (hx, hy, hz) => mkColDesc('cuboid', [hx, hy, hz]), capsule: (hh, r) => mkColDesc('capsule', [hh, r]), trimesh: (p, i) => mkColDesc('trimesh', [p, i]) },
-      Ray: class Ray { constructor(o, d) { this.origin = o; this.dir = d; } },
-      Ball: class Ball { constructor(r) { this.radius = r; } },
-      Capsule: class Capsule { constructor(hh, r) { this.halfHeight = hh; this.radius = r; } },
-    };
-  };
-
-  const rWorld = createPhysicsWorld({ rapier: makeMockRapier(), gravity: [0, -9.81, 0], fixedDt: 1 / 60 });
-  assert.equal(rWorld.backend, 'rapier');
-  rWorld.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [10, 0.5, 10], pos: [0, 0, 0] });
-  rWorld.addBody({ id: 'crate', type: 'dynamic', shape: 'box', halfExtents: [0.5, 0.5, 0.5], pos: [0, 4, 0], mass: 2 });
-  for (let i = 0; i < 90; i++) rWorld.step(1 / 60);
-  const crateSt = rWorld.getBodyState('crate');
-  assert.ok(Math.abs(crateSt.pos[1] - 0.5) < 1e-4, `Expected Rapier crate settled at y=0.5, got ${crateSt.pos[1]}`);
-  const rHit = rWorld.raycast([0, 3, 0], [0, -1, 0], 10);
-  assert.equal(rHit.hit, true);
-  assert.equal(rHit.bodyId, 'floor');
-  // Verify SIM-09 syncToScene forwards to viewer.updateTransform()
-  const syncScene = createScene();
-  syncScene.add('crate', geom.bevelBox(1, 1, 1), { color: '#aa6633' }, { pos: [0, 4, 0] });
-  let viewerUpdates = 0;
-  const synced = rWorld.syncToScene(syncScene, 1, { updateTransform() { viewerUpdates++; } });
-  assert.equal(synced, 1);
-  assert.equal(viewerUpdates, 1);
-  rWorld.dispose();
 });

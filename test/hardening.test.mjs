@@ -246,16 +246,15 @@ test('hardening[6]: glTF material spec defaults (metallic=1, roughness=1), BLEND
   assert.equal(byName.n_default.material.alphaCutoff, 0);
   assert.equal(byName.n_default.layer, 'opaque');
 
-  // OPAQUE material: alphaCutoff=0, transparent=false, layer='opaque', doubleSided=false
+  // OPAQUE material: alphaMode OPAQUE, alphaCutoff=0, layer='opaque', doubleSided=false
   assert.equal(byName.n_opaque.material.alphaCutoff, 0);
-  assert.equal(byName.n_opaque.material.alphaCutout, 0);
-  assert.equal(byName.n_opaque.material.transparent, false);
+  assert.equal(byName.n_opaque.material.alphaMode, 'OPAQUE');
   assert.equal(byName.n_opaque.material.doubleSided, false);
   assert.equal(byName.n_opaque.layer, 'opaque');
 
-  // BLEND material: opacity < 1, transparent=true, layer='wboit'
+  // BLEND material: opacity < 1, alphaMode BLEND, layer='wboit'
   approx(byName.n_blend.material.opacity, 0.35, 1e-6, 'BLEND opacity');
-  assert.equal(byName.n_blend.material.transparent, true);
+  assert.equal(byName.n_blend.material.alphaMode, 'BLEND');
   assert.equal(byName.n_blend.layer, 'wboit');
 
   // MASK material: alphaCutoff=0.42, layer='cutout'

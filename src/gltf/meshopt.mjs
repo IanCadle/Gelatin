@@ -180,6 +180,12 @@ export function decodeMeshoptVertexBuffer(input, count, stride) {
     throw new Error(`meshopt vertex: unsupported version ${version}`);
   }
 
+  checkCount('vertex', count);
+  // A vertex takes at least 2 bits per 16 values (v0), or a control byte per 256x4 values (v1).
+  if (count * stride > src.byteLength * (version === 0 ? 64 : 1024)) {
+    throw new Error(`meshopt vertex: ${src.byteLength} bytes cannot hold ${count} vertices of ${stride} bytes`);
+  }
+
   const channelCount = stride >>> 2;
   const tailSize = version === 0
     ? (stride < TAIL_MIN_V0 ? TAIL_MIN_V0 : stride)
@@ -344,6 +350,10 @@ export function decodeMeshoptVertexBuffer(input, count, stride) {
 // Index Buffer & Index Sequence Decoders (meshoptimizer indexcodec.cpp v0 & v1)
 // ============================================================================
 
+function checkCount(what, count) {
+  if (!Number.isInteger(count) || count < 0) throw new Error(`meshopt ${what}: invalid count ${count}`);
+}
+
 function decodeVByte(src, state, dataEnd) {
   if (state.pos >= dataEnd) throw new Error('meshopt index: truncated VByte');
   const lead = src[state.pos++];
@@ -387,6 +397,7 @@ export function decodeMeshoptIndexBuffer(input, count, indexSize) {
   if (indexSize !== 2 && indexSize !== 4) {
     throw new Error(`meshopt index: invalid indexSize ${indexSize} (expected 2 or 4)`);
   }
+  checkCount('index', count);
   if (count % 3 !== 0) {
     throw new Error(`meshopt index: count ${count} must be a multiple of 3`);
   }
@@ -539,8 +550,12 @@ export function decodeMeshoptIndexSequence(input, count, indexSize) {
     throw new Error(`meshopt sequence: unsupported version ${version}`);
   }
 
-  const out = new Uint8Array(count * indexSize);
   const dataEnd = src.byteLength - SEQUENCE_TAIL_SIZE;
+  checkCount('sequence', count);
+  if (1 + count > dataEnd) {
+    throw new Error(`meshopt sequence: ${src.byteLength} bytes cannot hold ${count} indices`);
+  }
+  const out = new Uint8Array(count * indexSize);
   const state = { pos: 1 };
   let last0 = 0;
   let last1 = 0;

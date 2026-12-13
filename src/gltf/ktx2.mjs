@@ -84,6 +84,8 @@ const VK_FORMAT_TABLE = new Map([
   [158, ['astc-4x4-unorm-srgb', true, true, null]],
 ]);
 
+const MAX_SIDE = 16384; // no GPU takes a larger 2D texture
+
 const textDecoder = new TextDecoder('utf-8');
 
 function toU8(input) {
@@ -155,7 +157,6 @@ function decodeBC1BlockColor(dv, off, forceOpaque4Color, allowPunchthroughAlpha,
 function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
-  if (data.byteLength < bxCount * byCount * 8) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(width * height * 4);
   const palR = new Uint8Array(4);
@@ -190,7 +191,6 @@ function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
 function decodeBC3ToRGBA8(data, width, height) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
-  if (data.byteLength < bxCount * byCount * 16) return null;
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const out = new Uint8Array(width * height * 4);
   const palR = new Uint8Array(4);
@@ -248,26 +248,27 @@ function decodeBC3ToRGBA8(data, width, height) {
   return out;
 }
 
+const PIXEL_BYTES = { rgba8: 4, bgra8: 4, rgb8: 3, rg8: 2, r8: 1, rgba16f: 8 };
+const BLOCK_BYTES = { 'bc1-rgb': 8, 'bc1-rgba': 8, bc3: 16 };
+
 function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   const pixelCount = width * height;
-  if (!decodeKind || pixelCount <= 0) return null;
+  const needed = BLOCK_BYTES[decodeKind]
+    ? Math.ceil(width / 4) * Math.ceil(height / 4) * BLOCK_BYTES[decodeKind]
+    : pixelCount * PIXEL_BYTES[decodeKind];
+  if (data.byteLength < needed) {
+    throw new Error(`Invalid KTX2: a ${width}x${height} ${decodeKind} image needs ${needed} bytes, the file has ${data.byteLength}`);
+  }
 
   if (decodeKind === 'bc1-rgb') return decodeBC1ToRGBA8(data, width, height, false);
   if (decodeKind === 'bc1-rgba') return decodeBC1ToRGBA8(data, width, height, true);
   if (decodeKind === 'bc3') return decodeBC3ToRGBA8(data, width, height);
 
-  if (decodeKind === 'rgba8') {
-    const needed = pixelCount * 4;
-    if (data.byteLength < needed) return null;
-    const out = new Uint8Array(needed);
-    out.set(data.subarray(0, needed));
-    return out;
-  }
+  if (decodeKind === 'rgba8') return data.slice(0, needed);
 
   const out = new Uint8Array(pixelCount * 4);
 
   if (decodeKind === 'bgra8') {
-    if (data.byteLength < pixelCount * 4) return null;
     for (let i = 0; i < pixelCount; i++) {
       const o = i << 2;
       out[o] = data[o + 2];
@@ -279,7 +280,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rgb8') {
-    if (data.byteLength < pixelCount * 3) return null;
     for (let i = 0; i < pixelCount; i++) {
       const s = i * 3;
       const d = i << 2;
@@ -292,7 +292,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rg8') {
-    if (data.byteLength < pixelCount * 2) return null;
     for (let i = 0; i < pixelCount; i++) {
       const s = i << 1;
       const d = i << 2;
@@ -305,7 +304,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'r8') {
-    if (data.byteLength < pixelCount) return null;
     for (let i = 0; i < pixelCount; i++) {
       const v = data[i];
       const d = i << 2;
@@ -318,7 +316,6 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
   }
 
   if (decodeKind === 'rgba16f') {
-    if (data.byteLength < pixelCount * 8) return null;
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
     for (let i = 0; i < pixelCount * 4; i++) {
       const f = float16ToFloat32(dv.getUint16(i << 1, true));
@@ -327,34 +324,33 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
     }
     return out;
   }
-
-  return null;
 }
 
-async function inflateZlib(bytes) {
-  if (typeof DecompressionStream === 'function') {
-    const ds = new DecompressionStream('deflate');
-    const writer = ds.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    const reader = ds.readable.getReader();
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      total += value.byteLength;
-    }
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      out.set(c, off);
-      off += c.byteLength;
-    }
-    return out;
+// Stops as soon as the data grows past `maxBytes`, the size the file claims for it.
+async function inflateZlib(bytes, maxBytes) {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('ktx2: Zlib supercompression requires DecompressionStream("deflate")');
   }
-  throw new Error('ktx2: Zlib supercompression requires DecompressionStream("deflate")');
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(`Invalid KTX2: Zlib level inflates past its claimed ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }
 
 function parseDFD(bytes, dv, offset, length) {
@@ -487,6 +483,9 @@ export function parseKTX2Sync(input) {
   const sgdByteOffset = readU64LE(dv, 64);
   const sgdByteLength = readU64LE(dv, 72);
 
+  if (pixelWidth === 0 || pixelWidth > MAX_SIDE || pixelHeight > MAX_SIDE) {
+    throw new Error(`Invalid KTX2: image is ${pixelWidth}x${pixelHeight} pixels (each side must be 1 to ${MAX_SIDE})`);
+  }
   if (80 + levelCount * 24 > bytes.byteLength) {
     throw new Error(`Invalid KTX2: truncated level index (${levelCount} levels)`);
   }
@@ -538,11 +537,12 @@ export function parseKTX2Sync(input) {
 
   if (basisFormat !== null || supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
     needsTranscoder = true;
-  } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind && mipLevels[0]) {
+  } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind) {
     rgba = decodeUncompressedToRGBA8(mipLevels[0].data, width, height, decodeKind);
   }
 
   return {
+    bytes,
     width,
     height,
     pixelWidth,
@@ -589,13 +589,13 @@ export async function parseKTX2(input, opts = {}) {
   // Inflate Zlib supercompression natively
   if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) {
     for (let i = 0; i < parsed.mipLevels.length; i++) {
-      const inflated = await inflateZlib(parsed.mipLevels[i].data);
+      const inflated = await inflateZlib(parsed.mipLevels[i].data, parsed.mipLevels[i].uncompressedByteLength);
       parsed.mipLevels[i] = {
         ...parsed.mipLevels[i],
         data: inflated,
       };
     }
-    if (decodeKind && parsed.mipLevels[0]) {
+    if (decodeKind) {
       parsed.rgba = decodeUncompressedToRGBA8(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind);
     }
   }

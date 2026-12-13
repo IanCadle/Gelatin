@@ -1,0 +1,1276 @@
+// GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
+
+import { COMPACT_SCATTER_BYTES, encodePNG, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize } from '../core/index.mjs';
+import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
+import { HANDLED_MATERIAL_EXTS } from './import.mjs';
+import { isKTX2 } from './ktx2.mjs';
+import {
+  COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION, IS_LITTLE_ENDIAN, PRIMITIVE_MODES, TYPE_COMPONENTS,
+  detectImageMimeType, textEncoder, toUint8View,
+} from './read.mjs';
+
+const TARGET_ARRAY_BUFFER = 34962;
+const TARGET_ELEMENT_ARRAY_BUFFER = 34963;
+const WRAP_CODES = [10497, 33071, 33648]; // repeat, clamp, mirror
+
+function isDrawableImage(v) {
+  if (!v || typeof v !== 'object') return false;
+  return (
+    (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) ||
+    (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) ||
+    (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) ||
+    (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas)
+  );
+}
+
+function extractDrawableToPNG(drawable) {
+  const w = Math.max(1, (drawable.width || drawable.naturalWidth || 0) | 0);
+  const h = Math.max(1, (drawable.height || drawable.naturalHeight || 0) | 0);
+  if (!w || !h) return null;
+  let canvas = null;
+  if (typeof OffscreenCanvas !== 'undefined') {
+    canvas = new OffscreenCanvas(w, h);
+  } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+  }
+  if (!canvas) return null;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(drawable, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  return encodePNG(imgData.data, w, h);
+}
+
+function isNearVec3(a, bx, by, bz, eps = 1e-6) {
+  return Math.abs(a[0] - bx) <= eps && Math.abs(a[1] - by) <= eps && Math.abs(a[2] - bz) <= eps;
+}
+
+function isNearIdentityQuat(q, eps = 1e-6) {
+  const sign = q[3] < 0 ? -1 : 1;
+  return (
+    Math.abs(q[0] * sign) <= eps &&
+    Math.abs(q[1] * sign) <= eps &&
+    Math.abs(q[2] * sign) <= eps &&
+    Math.abs(q[3] * sign - 1) <= eps
+  );
+}
+
+// Compared relative to the size of `a`, so small models are not all "close" to each other.
+function matricesClose(a, b, eps = 1e-5) {
+  let size = 0;
+  for (let i = 0; i < 11; i++) size = Math.max(size, Math.abs(a[i]));
+  const offset = Math.max(size, Math.abs(a[12]), Math.abs(a[13]), Math.abs(a[14]));
+  for (let i = 0; i < 16; i++) {
+    if (Math.abs(a[i] - b[i]) > eps * (i < 12 ? size : offset)) return false;
+  }
+  return true;
+}
+
+function unpackCompactScatterBuffer(raw) {
+  let buf, byteOffset = 0, byteLength = 0;
+  if (raw instanceof ArrayBuffer) {
+    buf = raw;
+    byteLength = raw.byteLength;
+  } else if (ArrayBuffer.isView(raw)) {
+    buf = raw.buffer;
+    byteOffset = raw.byteOffset;
+    byteLength = raw.byteLength;
+  } else {
+    return [];
+  }
+  const count = Math.floor(byteLength / COMPACT_SCATTER_BYTES);
+  const dv = new DataView(buf, byteOffset, count * COMPACT_SCATTER_BYTES);
+  const out = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const o = i * COMPACT_SCATTER_BYTES;
+    const px = dv.getFloat32(o, true);
+    const py = dv.getFloat32(o + 4, true);
+    const pz = dv.getFloat32(o + 8, true);
+    const sc = dv.getFloat32(o + 12, true);
+    const qx = dv.getInt16(o + 16, true) / 32767;
+    const qy = dv.getInt16(o + 18, true) / 32767;
+    const qz = dv.getInt16(o + 20, true) / 32767;
+    const qw = dv.getInt16(o + 22, true) / 32767;
+    out[i] = {
+      pos: [px, py, pz],
+      scale: sc,
+      quat: quatNormalize([qx, qy, qz, qw]),
+    };
+  }
+  return out;
+}
+
+class BinaryBufferBuilder {
+  constructor() {
+    this.chunks = [];
+    this.byteLength = 0;
+    this.bufferViews = [];
+    this.accessors = [];
+  }
+
+  align(alignment = 4) {
+    const rem = this.byteLength % alignment;
+    if (rem !== 0) {
+      const pad = alignment - rem;
+      this.chunks.push(new Uint8Array(pad));
+      this.byteLength += pad;
+    }
+  }
+
+  appendRawBytes(u8, alignment = 4) {
+    this.align(alignment);
+    const byteOffset = this.byteLength;
+    const copy = new Uint8Array(u8.byteLength);
+    copy.set(u8);
+    this.chunks.push(copy);
+    this.byteLength += copy.byteLength;
+    return { byteOffset, byteLength: copy.byteLength };
+  }
+
+  appendTypedArray(typedArray, alignment = 4) {
+    this.align(alignment);
+    const byteOffset = this.byteLength;
+    const byteLength = typedArray.byteLength;
+    let bytes;
+    if (IS_LITTLE_ENDIAN) {
+      bytes = new Uint8Array(byteLength);
+      bytes.set(new Uint8Array(typedArray.buffer, typedArray.byteOffset, byteLength));
+    } else {
+      bytes = new Uint8Array(byteLength);
+      const dv = new DataView(bytes.buffer);
+      const bpe = typedArray.BYTES_PER_ELEMENT;
+      for (let i = 0; i < typedArray.length; i++) {
+        const o = i * bpe;
+        if (typedArray instanceof Float32Array) dv.setFloat32(o, typedArray[i], true);
+        else if (typedArray instanceof Uint32Array) dv.setUint32(o, typedArray[i], true);
+        else if (typedArray instanceof Uint16Array) dv.setUint16(o, typedArray[i], true);
+        else if (typedArray instanceof Int16Array) dv.setInt16(o, typedArray[i], true);
+        else if (typedArray instanceof Int8Array) dv.setInt8(o, typedArray[i]);
+        else dv.setUint8(o, typedArray[i]);
+      }
+    }
+    this.chunks.push(bytes);
+    this.byteLength += byteLength;
+    return { byteOffset, byteLength };
+  }
+
+  addBufferViewFromBytes(u8, { target = undefined, name = undefined, align = 4 } = {}) {
+    const { byteOffset, byteLength } = this.appendRawBytes(u8, align);
+    const bv = { buffer: 0, byteOffset, byteLength };
+    if (target !== undefined) bv.target = target;
+    if (name) bv.name = name;
+    const idx = this.bufferViews.length;
+    this.bufferViews.push(bv);
+    return idx;
+  }
+
+  addAccessor(typedArray, {
+    componentType,
+    type,
+    target = undefined,
+    normalized = false,
+    includeMinMax = false,
+    name = undefined,
+  }) {
+    const numComps = TYPE_COMPONENTS[type];
+    const count = Math.floor(typedArray.length / numComps);
+    const { byteOffset, byteLength } = this.appendTypedArray(typedArray, 4);
+
+    const bv = { buffer: 0, byteOffset, byteLength };
+    if (target !== undefined) bv.target = target;
+    const bvIdx = this.bufferViews.length;
+    this.bufferViews.push(bv);
+
+    const acc = {
+      bufferView: bvIdx,
+      componentType,
+      count,
+      type,
+    };
+    if (normalized) acc.normalized = true;
+    if (name) acc.name = name;
+
+    if (includeMinMax && count > 0) {
+      const min = new Array(numComps).fill(Infinity);
+      const max = new Array(numComps).fill(-Infinity);
+      for (let i = 0; i < count; i++) {
+        const base = i * numComps;
+        for (let c = 0; c < numComps; c++) {
+          const v = typedArray[base + c];
+          if (v < min[c]) min[c] = v;
+          if (v > max[c]) max[c] = v;
+        }
+      }
+      acc.min = min;
+      acc.max = max;
+    }
+
+    const idx = this.accessors.length;
+    this.accessors.push(acc);
+    return idx;
+  }
+
+  finalize() {
+    this.align(4);
+    const out = new Uint8Array(this.byteLength);
+    let off = 0;
+    for (const chunk of this.chunks) {
+      out.set(chunk, off);
+      off += chunk.byteLength;
+    }
+    return out;
+  }
+}
+
+function flattenInverseBindMatrices(ibmInput, jointCount) {
+  if (!ibmInput) return null;
+  if (ibmInput instanceof Float32Array) return ibmInput;
+  if (Array.isArray(ibmInput)) {
+    if (ibmInput.length > 0 && (Array.isArray(ibmInput[0]) || ArrayBuffer.isView(ibmInput[0]))) {
+      const out = new Float32Array(ibmInput.length * 16);
+      for (let i = 0; i < ibmInput.length; i++) {
+        out.set(ibmInput[i], i * 16);
+      }
+      return out;
+    }
+    return Float32Array.from(ibmInput);
+  }
+  if (ArrayBuffer.isView(ibmInput)) {
+    return new Float32Array(ibmInput);
+  }
+  if (jointCount > 0) {
+    const out = new Float32Array(jointCount * 16);
+    for (let j = 0; j < jointCount; j++) {
+      out[j * 16] = out[j * 16 + 5] = out[j * 16 + 10] = out[j * 16 + 15] = 1;
+    }
+    return out;
+  }
+  return null;
+}
+
+function writeTransformToGltfNode(glNode, { pos, rot, quat, scale, matrix }, forceTRS = false) {
+  let t = pos ? [pos[0], pos[1], pos[2]] : null;
+  let r = quat ? quatNormalize(quat) : (rot ? quatNormalize(eulerToQuat(rot[0], rot[1], rot[2])) : null);
+  let s = scale ? [scale[0], scale[1], scale[2]] : null;
+
+  if (matrix) {
+    const trsMat = mat4.fromTRS(t, null, s, r);
+    if (!t && !r && !s || !matricesClose(matrix, trsMat, 1e-4)) {
+      const { pos: p, quat: q, scale: k } = mat4.decompose(matrix);
+      if (!forceTRS && !matricesClose(matrix, mat4.compose(p, q, k), 1e-4)) {
+        if (!isNearIdentityMatrix(matrix)) glNode.matrix = Array.from(matrix);
+        return;
+      }
+      [t, r, s] = [p, q, k];
+    }
+  }
+
+  if (t && !isNearVec3(t, 0, 0, 0)) glNode.translation = [t[0], t[1], t[2]];
+  if (r && !isNearIdentityQuat(r)) glNode.rotation = [r[0], r[1], r[2], r[3]];
+  if (s && !isNearVec3(s, 1, 1, 1)) glNode.scale = [s[0], s[1], s[2]];
+}
+
+/**
+ * Export a Gelatin 4 scene (from `createScene` or `loadGLB`) OR `{ objects, materials, skins, animations }`
+ * into a spec-compliant, 4-byte-aligned GLB 2.0 binary `Uint8Array`.
+ *
+ * @param {object} sceneOrAsset
+ * @param {object} [opts={}]
+ * @returns {Uint8Array}
+ */
+export function exportGLB(sceneOrAsset, opts = {}) {
+  if (!sceneOrAsset || typeof sceneOrAsset !== 'object') {
+    throw new TypeError('exportGLB requires a Gelatin scene or asset descriptor');
+  }
+
+  // Unwrap loadGLB() result or accept bare mesh / scene descriptor
+  const src = sceneOrAsset.scene && Array.isArray(sceneOrAsset.scene.objects)
+    ? sceneOrAsset.scene
+    : sceneOrAsset;
+
+  const isBareMesh = Boolean(src.positions && !Array.isArray(src.objects));
+  const inputObjects = isBareMesh
+    ? [{ id: src.name ?? 'mesh_0', mesh: src, materialIndex: 0 }]
+    : (src.objects ?? []);
+  const inputMaterials = Array.isArray(src.materials) ? [...src.materials] : [];
+  const inputSkins = Array.isArray(src.skins) ? [...src.skins] : (Array.isArray(sceneOrAsset.skins) ? [...sceneOrAsset.skins] : []);
+  const inputAnimations = Array.isArray(src.animations) ? [...src.animations] : (Array.isArray(sceneOrAsset.animations) ? [...sceneOrAsset.animations] : []);
+  const inputTextures = Array.isArray(src.textures) ? [...src.textures] : (Array.isArray(sceneOrAsset.textures) ? [...sceneOrAsset.textures] : []);
+  const inputNodes = Array.isArray(src.nodes) ? src.nodes : (Array.isArray(sceneOrAsset.nodes) ? sceneOrAsset.nodes : null);
+  const inputScatter = Array.isArray(src.scatterLayers) ? src.scatterLayers : (Array.isArray(src.scatters) ? src.scatters : []);
+  const inputLights = Array.isArray(src.lights) ? src.lights : (Array.isArray(sceneOrAsset.lights) ? sceneOrAsset.lights : []);
+  const inputCameras = Array.isArray(src.cameras) ? src.cameras : (Array.isArray(sceneOrAsset.cameras) ? sceneOrAsset.cameras : []);
+
+  const builder = new BinaryBufferBuilder();
+  const extensionsUsed = new Set();
+
+  // 1. Export embedded & inline textures/images
+  const glImages = [];
+  const glTextures = [];
+  const glSamplers = [];
+  const imageBytesCache = new Map();
+  const inlineTexCache = new Map();
+  const textureIndexRemap = new Map();
+
+  function addTextureFromRawBytes(rawBytes, mimeType, { name = undefined, sampler = undefined, cacheKey = undefined } = {}) {
+    const u8 = toUint8View(rawBytes);
+    const resolvedMime = mimeType ?? detectImageMimeType(u8, undefined, 'image/png');
+    const isKtx2Img = resolvedMime === 'image/ktx2' || isKTX2(u8);
+    const isWebpImg = resolvedMime === 'image/webp';
+    const isAvifImg = resolvedMime === 'image/avif';
+
+    const key = cacheKey ?? u8;
+    let imgIdx = imageBytesCache.get(key);
+    if (imgIdx === undefined) {
+      const bvIdx = builder.addBufferViewFromBytes(u8, { align: 4 });
+      imgIdx = glImages.length;
+      const imgEntry = {
+        bufferView: bvIdx,
+        mimeType: isKtx2Img ? 'image/ktx2' : resolvedMime,
+      };
+      if (name) imgEntry.name = name;
+      glImages.push(imgEntry);
+      imageBytesCache.set(key, imgIdx);
+    }
+
+    let texEntry;
+    if (isKtx2Img) {
+      texEntry = { extensions: { KHR_texture_basisu: { source: imgIdx } } };
+      extensionsUsed.add('KHR_texture_basisu');
+    } else if (isWebpImg) {
+      texEntry = { extensions: { EXT_texture_webp: { source: imgIdx } } };
+      extensionsUsed.add('EXT_texture_webp');
+    } else if (isAvifImg) {
+      texEntry = { extensions: { EXT_texture_avif: { source: imgIdx } } };
+      extensionsUsed.add('EXT_texture_avif');
+    } else {
+      texEntry = { source: imgIdx };
+    }
+    if (name) texEntry.name = name;
+    if (sampler && typeof sampler === 'object') {
+      const sIdx = glSamplers.length;
+      glSamplers.push({ ...sampler });
+      texEntry.sampler = sIdx;
+    }
+    const newTexIdx = glTextures.length;
+    glTextures.push(texEntry);
+    return newTexIdx;
+  }
+
+  function resolveInlineTextureBytes(srcObj) {
+    if (!srcObj || typeof srcObj !== 'object') return null;
+    const rawBin = srcObj.bytes ?? srcObj.ktx2?.bytes ?? null;
+    if (rawBin && (rawBin instanceof ArrayBuffer || ArrayBuffer.isView(rawBin)) && rawBin.byteLength > 0) {
+      const u8 = toUint8View(rawBin);
+      const mimeType = srcObj.mimeType ?? detectImageMimeType(u8, srcObj.uri, 'image/png');
+      return { bytes: u8, mimeType, cacheKey: rawBin };
+    }
+    const rgbaBuf = srcObj.rgba ?? srcObj.data ?? null;
+    if (rgbaBuf && srcObj.width > 0 && srcObj.height > 0) {
+      const pngBytes = encodePNG(rgbaBuf, srcObj.width, srcObj.height);
+      return { bytes: pngBytes, mimeType: 'image/png', cacheKey: rgbaBuf };
+    }
+    const drawable = srcObj.bitmap ?? (isDrawableImage(srcObj) ? srcObj : (isDrawableImage(srcObj.image) ? srcObj.image : null));
+    if (drawable) {
+      const pngBytes = extractDrawableToPNG(drawable);
+      if (pngBytes) {
+        return { bytes: pngBytes, mimeType: 'image/png', cacheKey: drawable };
+      }
+      console.warn('[Gelatin4/gltf] exportGLB: unable to rasterize inline drawable texture (no 2D canvas available in this runtime).');
+    }
+    return null;
+  }
+
+  function embedInlineTexture(ref) {
+    if (!ref || typeof ref !== 'object') return null;
+    if (inlineTexCache.has(ref)) return inlineTexCache.get(ref);
+    const resolved = resolveInlineTextureBytes(ref);
+    if (!resolved) return null;
+    if (inlineTexCache.has(resolved.cacheKey)) {
+      const existing = inlineTexCache.get(resolved.cacheKey);
+      inlineTexCache.set(ref, existing);
+      return existing;
+    }
+    const newTexIdx = addTextureFromRawBytes(resolved.bytes, resolved.mimeType, {
+      name: ref.textureName ?? ref.name,
+      sampler: ref.sampler,
+      cacheKey: resolved.cacheKey,
+    });
+    inlineTexCache.set(resolved.cacheKey, newTexIdx);
+    inlineTexCache.set(ref, newTexIdx);
+    return newTexIdx;
+  }
+
+  for (let i = 0; i < inputTextures.length; i++) {
+    const tex = inputTextures[i];
+    if (!tex) continue;
+    const resolved = resolveInlineTextureBytes(tex);
+    if (!resolved) continue;
+    const newTexIdx = addTextureFromRawBytes(resolved.bytes, resolved.mimeType, {
+      name: tex.name,
+      sampler: tex.sampler,
+      cacheKey: resolved.cacheKey,
+    });
+    textureIndexRemap.set(i, newTexIdx);
+  }
+
+  // 2. Collect & export materials (including inline object materials not in inputMaterials)
+  const materialMap = new Map();
+  const allMaterials = [];
+
+  function registerMaterial(matObj) {
+    if (!matObj || typeof matObj !== 'object') {
+      if (allMaterials.length === 0) {
+        allMaterials.push({ name: 'default' });
+      }
+      return 0;
+    }
+    if (materialMap.has(matObj)) return materialMap.get(matObj);
+    const idx = allMaterials.length;
+    allMaterials.push(matObj);
+    materialMap.set(matObj, idx);
+    return idx;
+  }
+
+  for (const m of inputMaterials) registerMaterial(m);
+
+  function resolveObjectMaterialIndex(obj) {
+    if (typeof obj.materialIndex === 'number' && obj.materialIndex >= 0 && obj.materialIndex < allMaterials.length) {
+      return obj.materialIndex;
+    }
+    if (typeof obj.material === 'number' && obj.material >= 0 && obj.material < allMaterials.length) {
+      return obj.material;
+    }
+    if (obj.material && typeof obj.material === 'object') {
+      return registerMaterial(obj.material);
+    }
+    return registerMaterial(null);
+  }
+
+  // Ensure every visible object & scatter material is registered before exporting glMaterials
+  const objectMatIndices = inputObjects.map((obj) => (
+    obj && (obj.visible !== false || opts.includeHidden) ? resolveObjectMaterialIndex(obj) : -1
+  ));
+  const scatterMatIndices = inputScatter.map(resolveObjectMaterialIndex);
+
+  // A glTF texture slot for `ref`, or null when its image cannot be written.
+  function textureSlot(ref, m, extra = {}) {
+    if (!ref || typeof ref !== 'object') return null;
+    const index = textureIndexRemap.get(ref.index) ?? embedInlineTexture(ref);
+    if (index == null) return null;
+    if (m.wrapS + m.wrapT > 0 && glTextures[index].sampler === undefined) {
+      glTextures[index].sampler = glSamplers.push({ wrapS: WRAP_CODES[m.wrapS], wrapT: WRAP_CODES[m.wrapT] }) - 1;
+    }
+    const out = { index, ...extra };
+    if (ref.texCoord) out.texCoord = ref.texCoord;
+    const { offset: [u, v], scale: [su, sv], rotation } = ref.uvTransform
+      ?? { offset: m.uvOffset, scale: m.uvScale, rotation: m.uvRotation };
+    const transform = {
+      ...(u !== 0 || v !== 0 ? { offset: [u, v] } : {}),
+      ...(su !== 1 || sv !== 1 ? { scale: [su, sv] } : {}),
+      ...(rotation !== 0 ? { rotation } : {}),
+    };
+    if (Object.keys(transform).length > 0) {
+      out.extensions = { KHR_texture_transform: transform };
+      extensionsUsed.add('KHR_texture_transform');
+    }
+    return out;
+  }
+
+  // Extension data kept as it was read; only its texture numbers change.
+  function keptExtension(value) {
+    const out = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (!key.endsWith('Texture') || v?.index === undefined) out[key] = v;
+      else if (textureIndexRemap.has(v.index)) out[key] = { ...v, index: textureIndexRemap.get(v.index) };
+      if (out[key]?.extensions?.KHR_texture_transform) extensionsUsed.add('KHR_texture_transform');
+    }
+    return out;
+  }
+
+  const glMaterials = allMaterials.map((desc, i) => {
+    const m = normalizeMaterial(desc); // what the renderers draw
+    const name = m.name ?? `material_${i}`;
+    const slot = (key, extra) => {
+      const value = textureSlot(m[key], m, extra);
+      return value ? { [key]: value } : {};
+    };
+    if (m.fieldGraph) {
+      console.warn(`[Gelatin4/gltf] exportGLB: material "${name}" uses a procedural fieldGraph; exporting sampled PBR constants only.`);
+    }
+    if (m.texture !== null && !m.baseColorTexture) {
+      console.warn(`[Gelatin4/gltf] exportGLB: material "${name}" uses procedural texture "${m.texture}", which has no native glTF representation.`);
+    }
+
+    // glTF splits brightness above 1 off into an extension.
+    const glow = m.emissive.map((c) => c * m.emissiveIntensity);
+    const strength = Math.max(1, ...glow);
+    // On the glass and water layers see-through is a separate choice, which only the description records.
+    const alphaMode = m.layer === 'cutout' ? 'MASK'
+      : m.layer === 'wboit' ? 'BLEND'
+      : m.layer === 'opaque' ? 'OPAQUE'
+      : desc.alphaMode ?? (m.opacity < 1 ? 'BLEND' : 'OPAQUE');
+
+    const extensions = {};
+    const extend = (key, value) => { extensions[key] = value; };
+    if (strength > 1) extend('KHR_materials_emissive_strength', { emissiveStrength: strength });
+    if (m.ior !== 1.5) extend('KHR_materials_ior', { ior: m.ior });
+    if (m.transmission > 0) {
+      extend('KHR_materials_transmission', { transmissionFactor: m.transmission, ...slot('transmissionTexture') });
+      // Absorption a per metre is the same as keeping exp(-a * d) of the light over a distance d.
+      const strongest = Math.max(...m.absorption);
+      if (strongest > 0) {
+        const distance = strongest > 4 ? 4 / strongest : 1;
+        extend('KHR_materials_volume', {
+          thicknessFactor: m.thickness,
+          attenuationDistance: distance,
+          attenuationColor: m.absorption.map((a) => Math.exp(-a * distance)),
+        });
+      } else if (m.thickness > 0) extend('KHR_materials_volume', { thicknessFactor: m.thickness });
+      if (m.dispersion > 0) extend('KHR_materials_dispersion', { dispersion: m.dispersion });
+    }
+    if (m.anisotropy !== 0) {
+      // glTF has no negative strength: it is the same stretch turned by 90 degrees.
+      extend('KHR_materials_anisotropy', {
+        anisotropyStrength: Math.abs(m.anisotropy),
+        anisotropyRotation: m.anisoAngle + (m.anisotropy < 0 ? Math.PI / 2 : 0),
+      });
+    }
+    if (m.clearcoat > 0) extend('KHR_materials_clearcoat', { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness });
+    if (m.unlit) extend('KHR_materials_unlit', {});
+    for (const [key, value] of Object.entries(desc.extensions ?? {})) {
+      if (extensions[key]) Object.assign(extensions[key], keptExtension(value));
+      else if (!HANDLED_MATERIAL_EXTS.has(key)) extend(key, keptExtension(value));
+    }
+    for (const key of Object.keys(extensions)) extensionsUsed.add(key);
+
+    return {
+      name,
+      pbrMetallicRoughness: {
+        baseColorFactor: [...m.color, m.opacity],
+        metallicFactor: m.metallic,
+        roughnessFactor: m.roughness,
+        ...slot('baseColorTexture'),
+        ...slot('metallicRoughnessTexture'),
+      },
+      ...slot('normalTexture', m.normalStrength !== 1 ? { scale: m.normalStrength } : {}),
+      ...slot('occlusionTexture', m.aoStrength !== 1 ? { strength: m.aoStrength } : {}),
+      ...slot('emissiveTexture'),
+      ...(glow.some((c) => c > 0) ? { emissiveFactor: glow.map((c) => c / strength) } : {}),
+      ...(alphaMode !== 'OPAQUE' ? { alphaMode } : {}),
+      ...(alphaMode === 'MASK' ? { alphaCutoff: m.alphaCutoff || (desc.alphaCutoff ?? 0.5) } : {}),
+      ...(m.doubleSided ? { doubleSided: true } : {}),
+      ...(Object.keys(extensions).length > 0 ? { extensions } : {}),
+    };
+  });
+
+  // 3. Mesh primitive accessor packer (caches geometry accessors per mesh instance)
+  const meshAccessorsCache = new Map();
+
+  function buildPrimitiveFromMesh(mesh, materialIndex) {
+    let cached = meshAccessorsCache.get(mesh);
+    if (!cached) {
+      const pos = mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(mesh.positions);
+      const vertexCount = (pos.length / 3) | 0;
+      const attributes = {};
+
+      attributes.POSITION = builder.addAccessor(pos, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: 'VEC3',
+        target: TARGET_ARRAY_BUFFER,
+        includeMinMax: true,
+      });
+
+      if (mesh.normals && mesh.normals.length >= vertexCount * 3) {
+        const nrm = mesh.normals instanceof Float32Array ? mesh.normals : new Float32Array(mesh.normals);
+        attributes.NORMAL = builder.addAccessor(nrm, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: 'VEC3',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      const uvSrc = mesh.uvs;
+      if (uvSrc && uvSrc.length >= vertexCount * 2) {
+        const uv = uvSrc instanceof Float32Array ? uvSrc : new Float32Array(uvSrc);
+        attributes.TEXCOORD_0 = builder.addAccessor(uv, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: 'VEC2',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      if (mesh.uvs1 && mesh.uvs1.length >= vertexCount * 2) {
+        const uv1 = mesh.uvs1 instanceof Float32Array ? mesh.uvs1 : new Float32Array(mesh.uvs1);
+        attributes.TEXCOORD_1 = builder.addAccessor(uv1, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: 'VEC2',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      if (mesh.tangents && mesh.tangents.length >= vertexCount * 4) {
+        const tan = mesh.tangents instanceof Float32Array ? mesh.tangents : new Float32Array(mesh.tangents);
+        attributes.TANGENT = builder.addAccessor(tan, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: 'VEC4',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      if (mesh.colors && mesh.colors.length >= vertexCount * 3) {
+        const col = mesh.colors instanceof Float32Array ? mesh.colors : new Float32Array(mesh.colors);
+        const colType = col.length >= vertexCount * 4 ? 'VEC4' : 'VEC3';
+        attributes.COLOR_0 = builder.addAccessor(col, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: colType,
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      if (mesh.joints && mesh.joints.length >= vertexCount * 4) {
+        const jnt = mesh.joints instanceof Uint16Array ? mesh.joints : Uint16Array.from(mesh.joints);
+        attributes.JOINTS_0 = builder.addAccessor(jnt, {
+          componentType: COMPONENT_TYPES.UNSIGNED_SHORT,
+          type: 'VEC4',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      if (mesh.weights && mesh.weights.length >= vertexCount * 4) {
+        const wgt = mesh.weights instanceof Float32Array ? mesh.weights : new Float32Array(mesh.weights);
+        attributes.WEIGHTS_0 = builder.addAccessor(wgt, {
+          componentType: COMPONENT_TYPES.FLOAT,
+          type: 'VEC4',
+          target: TARGET_ARRAY_BUFFER,
+        });
+      }
+
+      let indicesAccessor;
+      if (mesh.indices && mesh.indices.length > 0) {
+        let maxIdx = 0;
+        for (let k = 0; k < mesh.indices.length; k++) {
+          if (mesh.indices[k] > maxIdx) maxIdx = mesh.indices[k];
+        }
+        // Per glTF 2.0 spec, 0xFFFF (65535) is reserved as primitive restart in UNSIGNED_SHORT
+        if (maxIdx < 65535) {
+          const idx16 = mesh.indices instanceof Uint16Array ? mesh.indices : Uint16Array.from(mesh.indices);
+          indicesAccessor = builder.addAccessor(idx16, {
+            componentType: COMPONENT_TYPES.UNSIGNED_SHORT,
+            type: 'SCALAR',
+            target: TARGET_ELEMENT_ARRAY_BUFFER,
+          });
+        } else {
+          const idx32 = mesh.indices instanceof Uint32Array ? mesh.indices : Uint32Array.from(mesh.indices);
+          indicesAccessor = builder.addAccessor(idx32, {
+            componentType: COMPONENT_TYPES.UNSIGNED_INT,
+            type: 'SCALAR',
+            target: TARGET_ELEMENT_ARRAY_BUFFER,
+          });
+        }
+      }
+
+      // Accept both `mesh.targets` (glTF importer) and `mesh.morphTargets` (hand-built)
+      const rawTargets = (Array.isArray(mesh.targets) && mesh.targets.length > 0)
+        ? mesh.targets
+        : (Array.isArray(mesh.morphTargets) && mesh.morphTargets.length > 0 ? mesh.morphTargets : null);
+      let targets = null;
+      if (rawTargets) {
+        targets = rawTargets.map((t) => {
+          const gt = {};
+          const pdSrc = t.positionDeltas ?? t.positions;
+          if (pdSrc) {
+            const pd = pdSrc instanceof Float32Array ? pdSrc : new Float32Array(pdSrc);
+            gt.POSITION = builder.addAccessor(pd, {
+              componentType: COMPONENT_TYPES.FLOAT,
+              type: 'VEC3',
+              target: TARGET_ARRAY_BUFFER,
+              includeMinMax: true,
+            });
+          }
+          const ndSrc = t.normalDeltas ?? t.normals;
+          if (ndSrc) {
+            const nd = ndSrc instanceof Float32Array ? ndSrc : new Float32Array(ndSrc);
+            gt.NORMAL = builder.addAccessor(nd, {
+              componentType: COMPONENT_TYPES.FLOAT,
+              type: 'VEC3',
+              target: TARGET_ARRAY_BUFFER,
+            });
+          }
+          const tdSrc = t.tangentDeltas ?? t.tangents;
+          if (tdSrc) {
+            const td = tdSrc instanceof Float32Array ? tdSrc : new Float32Array(tdSrc);
+            gt.TANGENT = builder.addAccessor(td, {
+              componentType: COMPONENT_TYPES.FLOAT,
+              type: 'VEC3',
+              target: TARGET_ARRAY_BUFFER,
+            });
+          }
+          return gt;
+        });
+      }
+
+      let mode = PRIMITIVE_MODES.TRIANGLES;
+      if (typeof mesh.primitiveMode === 'number') {
+        mode = mesh.primitiveMode;
+      } else if (mesh.topology === 'point-list') {
+        mode = PRIMITIVE_MODES.POINTS;
+      } else if (mesh.topology === 'line-list') {
+        mode = PRIMITIVE_MODES.LINES;
+      } else if (mesh.topology === 'line-strip') {
+        mode = PRIMITIVE_MODES.LINE_STRIP;
+      }
+
+      cached = { attributes, indicesAccessor, targets, mode };
+      meshAccessorsCache.set(mesh, cached);
+    }
+
+    const prim = {
+      attributes: { ...cached.attributes },
+      mode: cached.mode,
+    };
+    if (cached.indicesAccessor !== undefined) prim.indices = cached.indicesAccessor;
+    if (materialIndex !== undefined && materialIndex !== null && materialIndex >= 0) prim.material = materialIndex;
+    if (cached.targets) prim.targets = cached.targets;
+    return prim;
+  }
+
+  // 4. Determine which node indices are targeted by animations (must use TRS, never `matrix`)
+  const animatedNodeSet = new Set();
+  for (const anim of inputAnimations) {
+    for (const track of (anim.tracks ?? [])) {
+      const tRef = track.targetNode ?? track.target;
+      if (typeof tRef === 'number') animatedNodeSet.add(tRef);
+    }
+  }
+
+  // 5. Export cameras, before the nodes that point at them
+  const glCameras = [];
+  const cameraIndex = new Map();
+  for (let ci = 0; ci < inputCameras.length; ci++) {
+    const cam = inputCameras[ci];
+    if (!cam) continue;
+    if (cam.type === 'orthographic' && (cam.orthographic || (cam.xmag !== undefined && cam.ymag !== undefined))) {
+      const o = cam.orthographic ?? cam;
+      cameraIndex.set(ci, glCameras.length);
+      glCameras.push({
+        ...(cam.name ? { name: cam.name } : {}),
+        type: 'orthographic',
+        orthographic: {
+          xmag: o.xmag ?? 1,
+          ymag: o.ymag ?? 1,
+          znear: o.znear ?? 0.01,
+          zfar: o.zfar ?? 1000,
+        },
+      });
+    } else if (cam.type === 'perspective' || cam.perspective || cam.yfov !== undefined) {
+      const p = cam.perspective ?? cam;
+      const persp = {
+        yfov: p.yfov ?? 0.7853981633974483,
+        znear: p.znear ?? 0.01,
+      };
+      if (p.aspectRatio !== undefined && p.aspectRatio !== null) persp.aspectRatio = p.aspectRatio;
+      if (p.zfar !== undefined && p.zfar !== null) persp.zfar = p.zfar;
+      cameraIndex.set(ci, glCameras.length);
+      glCameras.push({
+        ...(cam.name ? { name: cam.name } : {}),
+        type: 'perspective',
+        perspective: persp,
+      });
+    }
+  }
+
+  // 6. Build glTF Meshes & Nodes
+  const glMeshes = [];
+  const glNodes = [];
+  const nodeNameToIndex = new Map();
+
+  function addNode(glNode) {
+    const idx = glNodes.length;
+    glNodes.push(glNode);
+    if (glNode.name && !nodeNameToIndex.has(glNode.name)) nodeNameToIndex.set(glNode.name, idx);
+    return idx;
+  }
+
+  function addMesh(name, entries) {
+    const glMesh = { name, primitives: entries.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx)) };
+    const weights = entries[0].obj.mesh.morphWeights;
+    if (weights?.length) glMesh.weights = Array.from(weights);
+    return glMeshes.push(glMesh) - 1;
+  }
+
+  function skinIndexOf(obj) {
+    const ref = obj.skinIndex ?? obj.skin;
+    if (typeof ref === 'number') return ref >= 0 ? ref : undefined;
+    if (ref && typeof ref === 'object') {
+      if (!inputSkins.includes(ref)) inputSkins.push(ref);
+      return inputSkins.indexOf(ref);
+    }
+    return obj.mesh.joints && inputSkins.length === 1 ? 0 : undefined;
+  }
+
+  function matrixOf({ matrix, transform: t }) {
+    return matrix ?? mat4.fromTRS(t?.pos, t?.rot, t?.scale, t?.quat);
+  }
+
+  // A node of its own for one object. `local` replaces the object's placement when it gets a parent.
+  function addObjectNode({ obj, matIdx }, local = null) {
+    const name = obj.id ?? obj.name ?? `node_${glNodes.length}`;
+    const glNode = { name, mesh: addMesh(name, [{ obj, matIdx }]) };
+    const t = local ? {} : obj.transform ?? {};
+    writeTransformToGltfNode(
+      glNode,
+      { pos: t.pos, rot: t.rot, quat: t.quat, scale: t.scale, matrix: local ?? obj.matrix },
+      animatedNodeSet.has(glNodes.length),
+    );
+    const skin = skinIndexOf(obj);
+    if (skin !== undefined) glNode.skin = skin;
+    if (obj.morphWeights?.length) glNode.weights = Array.from(obj.morphWeights);
+    return addNode(glNode);
+  }
+
+  const exported = [];
+  inputObjects.forEach((obj, i) => {
+    if (!obj || !obj.mesh) return;
+    if (obj.visible === false && !opts.includeHidden) {
+      console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden object "${obj.id ?? obj.name ?? i}" (visible: false; pass opts.includeHidden: true to export).`);
+      return;
+    }
+    exported.push({ obj, matIdx: objectMatIndices[i] });
+  });
+  const sourceNodes = inputNodes ?? [];
+  const onNode = sourceNodes.map(() => []);
+  const ownNode = [];
+  for (const entry of exported) (onNode[entry.obj.nodeIndex] ?? ownNode).push(entry);
+
+  // Imported nodes keep their index, parent and rest transform, because skins and clips refer to them.
+  // An object still where its node puts it becomes part of the node's mesh; one that was moved, or
+  // that is one of several instances, becomes a child node.
+  const moved = [];
+  sourceNodes.forEach((n, i) => {
+    const glNode = {};
+    if (n.name) glNode.name = n.name;
+    if (n.children?.length > 0) glNode.children = [...n.children];
+    writeTransformToGltfNode(
+      glNode,
+      { pos: n.translation, quat: n.rotation, scale: n.scale, matrix: n.hasMatrix ? n.localMatrix : null },
+      animatedNodeSet.has(i),
+    );
+
+    const inPlace = onNode[i].filter((entry) => {
+      const { obj } = entry;
+      const skin = inputSkins[obj.skinIndex];
+      const world = matrixOf(obj);
+      if (skin) {
+        if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
+          console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
+        }
+        return true;
+      }
+      if (matricesClose(n.worldMatrix, world)) return true;
+      moved.push({ entry, i, world });
+      return false;
+    });
+    if (inPlace.length > 0) {
+      glNode.mesh = addMesh(n.name ?? inPlace[0].obj.id, inPlace);
+      const skin = inPlace[0].obj.skinIndex ?? n.skinIndex;
+      if (typeof skin === 'number') glNode.skin = skin;
+    }
+    if (cameraIndex.has(n.camera)) glNode.camera = cameraIndex.get(n.camera);
+    else if (typeof n.camera === 'number') {
+      console.warn(`[Gelatin4/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
+    }
+    if (n.weights?.length > 0) glNode.weights = Array.from(n.weights);
+    addNode(glNode);
+  });
+  for (const { entry, i, world } of moved) {
+    const inverse = invertOrNull(sourceNodes[i].worldMatrix);
+    const idx = addObjectNode(entry, inverse ? mat4.multiply(inverse, world) : world);
+    if (inverse) (glNodes[i].children ??= []).push(idx);
+  }
+  for (const entry of ownNode) addObjectNode(entry);
+
+  // 7. Export scatter layers via EXT_mesh_gpu_instancing
+  for (let s = 0; s < inputScatter.length; s++) {
+    const sl = inputScatter[s];
+    if (!sl || !sl.mesh) continue;
+    let translations = sl.instanceTransforms?.translations ?? null;
+    let rotations = sl.instanceTransforms?.rotations ?? null;
+    let scales = sl.instanceTransforms?.scales ?? null;
+
+    if (!translations) {
+      const rawBuf = sl.records;
+      const recs = Array.isArray(rawBuf) ? rawBuf : unpackCompactScatterBuffer(rawBuf);
+      const count = recs.length;
+      if (count === 0) continue;
+      translations = new Float32Array(count * 3);
+      rotations = new Float32Array(count * 4);
+      scales = new Float32Array(count * 3);
+      for (let k = 0; k < count; k++) {
+        const r = recs[k];
+        const p = r.pos ?? [0, 0, 0];
+        const q = r.quat ?? (r.rot ? eulerToQuat(r.rot[0], r.rot[1], r.rot[2]) : [0, 0, 0, 1]);
+        const sc = r.scale ?? 1.0;
+        translations[k * 3] = p[0]; translations[k * 3 + 1] = p[1]; translations[k * 3 + 2] = p[2];
+        rotations[k * 4] = q[0]; rotations[k * 4 + 1] = q[1]; rotations[k * 4 + 2] = q[2]; rotations[k * 4 + 3] = q[3];
+        scales[k * 3] = sc; scales[k * 3 + 1] = sc; scales[k * 3 + 2] = sc;
+      }
+    }
+
+    const prim = buildPrimitiveFromMesh(sl.mesh, scatterMatIndices[s]);
+    const meshIdx = glMeshes.length;
+    glMeshes.push({ name: sl.id ?? `scatter_mesh_${s}`, primitives: [prim] });
+
+    const instAttrs = {
+      TRANSLATION: builder.addAccessor(
+        translations instanceof Float32Array ? translations : new Float32Array(translations),
+        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC3' },
+      ),
+    };
+    if (rotations) {
+      instAttrs.ROTATION = builder.addAccessor(
+        rotations instanceof Float32Array ? rotations : new Float32Array(rotations),
+        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC4' },
+      );
+    }
+    if (scales) {
+      instAttrs.SCALE = builder.addAccessor(
+        scales instanceof Float32Array ? scales : new Float32Array(scales),
+        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC3' },
+      );
+    }
+
+    extensionsUsed.add('EXT_mesh_gpu_instancing');
+    const glNode = {
+      name: sl.id ?? `scatter_${s}`,
+      mesh: meshIdx,
+      extensions: {
+        EXT_mesh_gpu_instancing: { attributes: instAttrs },
+      },
+    };
+    // Instances are stored in world space, so their node has to sit at the origin. The node they came
+    // from is reset and reused only when nothing else depends on where it is.
+    const host = glNodes[sl.nodeIndex];
+    const hostIsFree = host && host.mesh === undefined && host.camera === undefined && !host.children?.length
+      && !(sourceNodes[sl.nodeIndex]?.parent >= 0) && !animatedNodeSet.has(sl.nodeIndex)
+      && !inputLights.some((l) => l?.nodeIndex === sl.nodeIndex);
+    if (hostIsFree) {
+      for (const key of ['translation', 'rotation', 'scale', 'matrix']) delete host[key];
+      host.mesh = glNode.mesh;
+      host.extensions = glNode.extensions;
+    } else {
+      addNode(glNode);
+    }
+  }
+
+  // Helper to ensure referenced node indices exist (supports scenes created without explicit `scene.nodes`)
+  function ensureNodeIndex(ref, fallbackNamePrefix = 'joint') {
+    if (typeof ref === 'number' && Number.isInteger(ref) && ref >= 0) {
+      while (glNodes.length <= ref) {
+        const idx = glNodes.length;
+        const name = `${fallbackNamePrefix}_${idx}`;
+        glNodes.push({ name });
+        if (!nodeNameToIndex.has(name)) nodeNameToIndex.set(name, idx);
+      }
+      return ref;
+    }
+    if (typeof ref === 'string') {
+      if (nodeNameToIndex.has(ref)) return nodeNameToIndex.get(ref);
+      const idx = glNodes.length;
+      glNodes.push({ name: ref });
+      nodeNameToIndex.set(ref, idx);
+      return idx;
+    }
+    if (ref && typeof ref === 'object') {
+      const idx = glNodes.length;
+      const name = ref.name ?? `${fallbackNamePrefix}_${idx}`;
+      const glNode = { name };
+      const rotIsQuat = Array.isArray(ref.rot) || ArrayBuffer.isView(ref.rot) ? ref.rot.length === 4 : false;
+      writeTransformToGltfNode(
+        glNode,
+        {
+          pos: ref.translation ?? ref.pos,
+          rot: rotIsQuat ? null : ref.rot,
+          quat: ref.rotation ?? ref.quat ?? (rotIsQuat ? ref.rot : null),
+          scale: ref.scale,
+          matrix: ref.localMatrix ?? ref.matrix,
+        },
+        true,
+      );
+      glNodes.push(glNode);
+      if (!nodeNameToIndex.has(name)) nodeNameToIndex.set(name, idx);
+      return idx;
+    }
+    return null;
+  }
+
+  // 8. Export Skins (reuse imported node indices & wire joint.parent -> children for hand-built rigs)
+  const glSkins = [];
+  const isImportedHierarchy = Boolean(inputNodes && inputNodes.length > 0);
+  for (let si = 0; si < inputSkins.length; si++) {
+    const skin = inputSkins[si];
+    if (!skin || !Array.isArray(skin.joints) || skin.joints.length === 0) continue;
+
+    const jointIndices = skin.joints.map((j, ji) => {
+      let idx;
+      if (isImportedHierarchy && j && typeof j === 'object' && typeof j.nodeIndex === 'number' && j.nodeIndex >= 0 && j.nodeIndex < glNodes.length) {
+        idx = j.nodeIndex;
+      } else if (isImportedHierarchy && Array.isArray(skin.jointNodeIndices) && typeof skin.jointNodeIndices[ji] === 'number' && skin.jointNodeIndices[ji] >= 0 && skin.jointNodeIndices[ji] < glNodes.length) {
+        idx = skin.jointNodeIndices[ji];
+      } else {
+        idx = ensureNodeIndex(j, 'joint');
+      }
+      if (skin.jointNames?.[ji] && glNodes[idx] && (!glNodes[idx].name || glNodes[idx].name.startsWith('joint_'))) {
+        glNodes[idx].name = skin.jointNames[ji];
+        nodeNameToIndex.set(skin.jointNames[ji], idx);
+      }
+      return idx;
+    });
+
+    // Wire JointDescriptor.parent into glTF node `children` arrays so hierarchy is preserved
+    if (!isImportedHierarchy) {
+      for (let ji = 0; ji < skin.joints.length; ji++) {
+        const j = skin.joints[ji];
+        if (!j || typeof j !== 'object') continue;
+        const pLocal = j.parent;
+        if (typeof pLocal === 'number' && pLocal >= 0 && pLocal < jointIndices.length && pLocal !== ji) {
+          const parentNodeIdx = jointIndices[pLocal];
+          const childNodeIdx = jointIndices[ji];
+          const pNode = glNodes[parentNodeIdx];
+          if (pNode) {
+            if (!Array.isArray(pNode.children)) pNode.children = [];
+            if (!pNode.children.includes(childNodeIdx)) pNode.children.push(childNodeIdx);
+          }
+        }
+      }
+    }
+
+    const glSkin = {
+      name: skin.name ?? `skin_${si}`,
+      joints: jointIndices,
+    };
+
+    const skelRef = skin.skeletonRoot;
+    if (skelRef !== undefined && skelRef !== null && (typeof skelRef !== 'number' || skelRef >= 0)) {
+      const skelIdx = (isImportedHierarchy && typeof skelRef === 'number' && skelRef < glNodes.length)
+        ? skelRef
+        : ensureNodeIndex(skelRef, 'skeleton');
+      if (skelIdx !== null) glSkin.skeleton = skelIdx;
+    }
+
+    let rawIbm = skin.inverseBindMatrices;
+    if (!rawIbm && skin.joints.every((j) => j && typeof j === 'object' && j.inverseBindMatrix)) {
+      rawIbm = skin.joints.map((j) => j.inverseBindMatrix);
+    }
+    const ibm = flattenInverseBindMatrices(rawIbm, jointIndices.length);
+    if (ibm && ibm.length >= jointIndices.length * 16) {
+      glSkin.inverseBindMatrices = builder.addAccessor(ibm, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: 'MAT4',
+      });
+    }
+
+    glSkins.push(glSkin);
+  }
+
+  // 9. Export Animations (map hand-built joint-index targets through glSkins[0].joints)
+  const glAnimations = [];
+  for (let ai = 0; ai < inputAnimations.length; ai++) {
+    const anim = inputAnimations[ai];
+    if (!anim || !Array.isArray(anim.tracks) || anim.tracks.length === 0) continue;
+
+    const samplers = [];
+    const channels = [];
+
+    for (const track of anim.tracks) {
+      if (!track || !track.path || !track.times || !track.values) continue;
+      let targetNodeIdx = null;
+      // Node numbers belong to the file the clip came from, so in an imported scene the name has to agree.
+      if (typeof track.targetNode === 'number' && (!isImportedHierarchy || sourceNodes[track.targetNode]?.name === track.target)) {
+        targetNodeIdx = ensureNodeIndex(track.targetNode, 'node');
+      } else if (
+        !isImportedHierarchy &&
+        typeof track.target === 'number' &&
+        track.path !== 'weights' &&
+        glSkins.length > 0 &&
+        track.target >= 0 &&
+        track.target < glSkins[0].joints.length
+      ) {
+        targetNodeIdx = glSkins[0].joints[track.target];
+      } else {
+        targetNodeIdx = ensureNodeIndex(track.target, 'node');
+      }
+      if (targetNodeIdx === null) continue;
+
+      const times = track.times instanceof Float32Array ? track.times : Float32Array.from(track.times);
+      const values = track.values instanceof Float32Array ? track.values : Float32Array.from(track.values);
+      if (times.length === 0 || values.length === 0) continue;
+
+      const valueType =
+        track.path === 'rotation' ? 'VEC4'
+          : track.path === 'weights' ? 'SCALAR'
+          : 'VEC3';
+
+      const inputAcc = builder.addAccessor(times, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: 'SCALAR',
+        includeMinMax: true,
+      });
+
+      const outputAcc = builder.addAccessor(values, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: valueType,
+      });
+
+      const samplerIdx = samplers.length;
+      samplers.push({
+        input: inputAcc,
+        interpolation: track.interpolation ?? 'LINEAR',
+        output: outputAcc,
+      });
+
+      channels.push({
+        sampler: samplerIdx,
+        target: {
+          node: targetNodeIdx,
+          path: track.path,
+        },
+      });
+    }
+
+    if (channels.length > 0) {
+      glAnimations.push({
+        name: anim.name ?? `animation_${ai}`,
+        channels,
+        samplers,
+      });
+    }
+  }
+
+  // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
+  const glLights = [];
+  for (let li = 0; li < inputLights.length; li++) {
+    const light = inputLights[li];
+    if (!light) continue;
+    const type = light.type ?? 'point';
+    if (type !== 'directional' && type !== 'point' && type !== 'spot') continue;
+
+    const lightDef = {
+      name: light.id ?? light.name ?? `light_${li}`,
+      type,
+      color: parseColorLinear(light.color, [1, 1, 1], `light "${light.id ?? li}"`),
+      intensity: light.intensity ?? 1.0,
+    };
+    if (light.range !== undefined && light.range !== null) {
+      lightDef.range = light.range;
+    }
+    if (type === 'spot') {
+      const inner = light.spot?.innerConeAngle ?? light.innerCone ?? light.innerConeAngle;
+      const outer = light.spot?.outerConeAngle ?? light.outerCone ?? light.outerConeAngle ?? light.angle;
+      const spotObj = {};
+      if (typeof inner === 'number' && Number.isFinite(inner)) spotObj.innerConeAngle = inner;
+      if (typeof outer === 'number' && Number.isFinite(outer)) spotObj.outerConeAngle = outer;
+      if (Object.keys(spotObj).length > 0) lightDef.spot = spotObj;
+    }
+    const lightIdx = glLights.length;
+    glLights.push(lightDef);
+    extensionsUsed.add('KHR_lights_punctual');
+
+    const attachNode = typeof light.nodeIndex === 'number' && glNodes[light.nodeIndex]
+      ? glNodes[light.nodeIndex]
+      : null;
+    if (attachNode) {
+      attachNode.extensions = { ...(attachNode.extensions ?? {}), KHR_lights_punctual: { light: lightIdx } };
+    } else {
+      const lNode = {
+        name: lightDef.name,
+        extensions: { KHR_lights_punctual: { light: lightIdx } },
+      };
+      const pos = light.pos ?? light.position;
+      if (pos) lNode.translation = [pos[0], pos[1], pos[2]];
+      const dir = light.dir ?? light.direction;
+      if ((type === 'spot' || type === 'directional') && Array.isArray(dir) && dir.length >= 3) {
+        const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+        const q = quatFromToUnit([0, 0, -1], [dir[0] / len, dir[1] / len, dir[2] / len]); // glTF lights shine along -Z
+        if (!isNearIdentityQuat(q)) lNode.rotation = [q[0], q[1], q[2], q[3]];
+      }
+      glNodes.push(lNode);
+    }
+  }
+
+  // 11. Determine scene root nodes (all nodes not referenced as a child of another node)
+  const childSet = new Set();
+  for (const n of glNodes) {
+    if (Array.isArray(n.children)) {
+      for (const c of n.children) childSet.add(c);
+    }
+  }
+  const rootNodes = [];
+  for (let i = 0; i < glNodes.length; i++) {
+    if (!childSet.has(i)) rootNodes.push(i);
+  }
+
+  // 12. Assemble glTF 2.0 JSON + 4-byte-aligned GLB container
+  const binBytes = builder.finalize();
+  const gltf = {
+    asset: {
+      version: '2.0',
+      generator: opts.generator ?? 'Gelatin 4 glTF 2.0 Exporter',
+    },
+    scene: 0,
+    scenes: [{ name: opts.sceneName ?? 'Scene', nodes: rootNodes }],
+  };
+
+  if (glNodes.length > 0) gltf.nodes = glNodes;
+  if (glMeshes.length > 0) gltf.meshes = glMeshes;
+  if (glMaterials.length > 0) gltf.materials = glMaterials;
+  if (glTextures.length > 0) gltf.textures = glTextures;
+  if (glImages.length > 0) gltf.images = glImages;
+  if (glSamplers.length > 0) gltf.samplers = glSamplers;
+  if (glSkins.length > 0) gltf.skins = glSkins;
+  if (glAnimations.length > 0) gltf.animations = glAnimations;
+  if (glCameras.length > 0) gltf.cameras = glCameras;
+  if (builder.accessors.length > 0) gltf.accessors = builder.accessors;
+  if (builder.bufferViews.length > 0) gltf.bufferViews = builder.bufferViews;
+  if (binBytes.byteLength > 0) gltf.buffers = [{ byteLength: binBytes.byteLength }];
+  if (glLights.length > 0) {
+    gltf.extensions = { KHR_lights_punctual: { lights: glLights } };
+  }
+  if (extensionsUsed.size > 0) {
+    gltf.extensionsUsed = Array.from(extensionsUsed);
+  }
+
+  const jsonRaw = textEncoder.encode(JSON.stringify(gltf));
+  const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
+  const jsonChunkLen = jsonRaw.byteLength + jsonPad;
+  const hasBin = binBytes.byteLength > 0;
+  const totalLen = 12 + 8 + jsonChunkLen + (hasBin ? 8 + binBytes.byteLength : 0);
+
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+
+  // 12-byte GLB header
+  dv.setUint32(0, GLB_MAGIC, true);
+  dv.setUint32(4, GLB_VERSION, true);
+  dv.setUint32(8, totalLen, true);
+
+  // JSON chunk (padded with 0x20 space per glTF 2.0 spec)
+  dv.setUint32(12, jsonChunkLen, true);
+  dv.setUint32(16, GLB_CHUNK_JSON, true);
+  out.set(jsonRaw, 20);
+  for (let p = 0; p < jsonPad; p++) {
+    out[20 + jsonRaw.byteLength + p] = 0x20;
+  }
+
+  // BIN chunk (already 4-byte aligned with 0x00 padding)
+  if (hasBin) {
+    const binOff = 20 + jsonChunkLen;
+    dv.setUint32(binOff, binBytes.byteLength, true);
+    dv.setUint32(binOff + 4, GLB_CHUNK_BIN, true);
+    out.set(binBytes, binOff + 8);
+  }
+
+  return out;
+}
