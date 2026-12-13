@@ -72,9 +72,9 @@ test('check reports problems and sets the exit code', () => {
 
 test('plan-patch says whether a patch fits, and how to fix it', () => {
   file('doc.json', DOC);
-  const good = data(run('plan-patch', 'doc.json', file('good.json', { op: 'update_base', target: 'a', pos: [0, 0.5, 4] })));
+  const good = data(run('plan-patch', 'doc.json', file('good.json', { op: 'set_param', target: 'a', pos: [0, 0.5, 4] })));
   assert.deepEqual([good.status, good.collisionRebuilt, 'candidateIR' in good], ['ok', ['a'], false]);
-  const bad = data(run('plan-patch', 'doc.json', file('into.json', { op: 'update_base', target: 'a', pos: [2.6, 0.5, 0] })), 1);
+  const bad = data(run('plan-patch', 'doc.json', file('into.json', { op: 'set_param', target: 'a', pos: [2.6, 0.5, 0] })), 1);
   assert.deepEqual([bad.status, bad.conflicts[0].code], ['error', 'OBB_OVERLAP']);
   assert.match(errorOf(run('plan-patch', 'doc.json', file('typo.json', { op: 'set_parm', target: 'a' }))), /"set_parm".*"set_param"/);
   assert.match(errorOf(run('plan-patch', 'doc.json')), /Usage/);

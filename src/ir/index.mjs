@@ -47,23 +47,28 @@ const publicResult = ({ solved, problems }) => ({
 // ---------------------------------------------------------------------------
 // Patch operations
 // ---------------------------------------------------------------------------
-const ENTRY_OP = ['target', 'id', 'params', 'key', 'value', 'pos', 'rot', 'quat', 'scale', 'size', 'sockets', 'version', 'material', 'layer', 'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
+const ENTRY_OP = ['target', 'params', 'pos', 'rot', 'quat', 'scale', 'size', 'sockets', 'version', 'material', 'layer', 'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
 const CONSTRAINT_REF = ['index', 'constraintId', 'subject', 'kind'];
-const PIN_OP = ['pinId', 'id', 'target', 'pin', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius'];
 const OP_KEYS = {
   set_param: ENTRY_OP,
-  update_base: ENTRY_OP,
-  set_material: ['target', 'id', 'material', 'replace'],
-  add_base: ['target', 'id', 'node', 'entry'],
-  delete_base: ['target', 'id', 'reason'],
-  tombstone: ['target', 'id', 'reason'],
-  restore_tombstone: ['target', 'id'],
+  set_material: ['target', 'material', 'replace'],
+  add_base: ['target', 'node'],
+  delete_base: ['target', 'reason'],
+  restore_tombstone: ['target'],
   add_constraint: ['constraint'],
-  update_constraint: [...CONSTRAINT_REF, 'changes', 'constraint'],
+  update_constraint: [...CONSTRAINT_REF, 'changes'],
   remove_constraint: CONSTRAINT_REF,
-  set_pin: PIN_OP,
-  rebind_pin: PIN_OP,
-  remove_pin: ['pinId', 'id', 'target'],
+  set_pin: ['pinId', 'target', 'space', 'socket', 'worldPos', 'offset', 'lock', 'clearanceRadius'],
+  remove_pin: ['pinId'],
+};
+// What people write for an operation or key that goes by another name, where the spelling alone would not lead there.
+const OTHER_NAMES = {
+  update_base: 'set_param', tombstone: 'delete_base', rebind_pin: 'set_pin', id: 'target', key: 'params', value: 'params', entry: 'node',
+  constraint: 'changes',
+};
+const suggest = (word, names) => {
+  const name = word === 'id' && names.includes('pinId') ? 'pinId' : OTHER_NAMES[word];
+  return names.includes(name) ? `; write it as "${name}"` : didYouMean(word, names);
 };
 /** Every patch operation, by name. */
 export const IR_PATCH_OPS = Object.freeze(Object.keys(OP_KEYS));
@@ -83,25 +88,24 @@ function readOps(patch) {
     if (!Array.isArray(patch.ops) || patch.ops.length === 0) throw new TypeError('Patch "ops" must be a non-empty array of operations');
     ops = patch.ops;
   } else {
-    const { baseRevision, description, ...op } = patch;
-    // In the one-op form "id" names the patch when the op already says what it acts on.
-    if (op.op?.endsWith?.('_pin') ? op.pinId !== undefined : op.target !== undefined) delete op.id;
+    const { id, baseRevision, description, ...op } = patch;
     ops = [op];
   }
   return ops.map((op, i) => {
     const keys = isObject(op) && Object.hasOwn(OP_KEYS, op.op) ? OP_KEYS[op.op] : null;
     if (!keys) {
-      throw new TypeError(`Unsupported IR patch op ${JSON.stringify(op?.op)} at ops[${i}]${didYouMean(op?.op, IR_PATCH_OPS)}. Valid ops: ${IR_PATCH_OPS.join(', ')}`);
+      throw new TypeError(`Unsupported IR patch op ${JSON.stringify(op?.op)} at ops[${i}]${suggest(op?.op, IR_PATCH_OPS)}. Valid ops: ${IR_PATCH_OPS.join(', ')}`);
     }
     for (const k of Object.keys(op)) {
-      if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}"${didYouMean(k, keys)}. Allowed keys: ${keys.join(', ')}`);
+      if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}"${suggest(k, keys)}. Allowed keys: ${keys.join(', ')}`);
     }
     return clone(op);
   });
 }
 
 function entryOf(ir, op) {
-  const id = op.target ?? op.id;
+  const id = op.target;
+  if (id === undefined) throw new TypeError(`${op.op} needs a "target", the id of the object to change`);
   if (typeof id !== 'string' || !Object.hasOwn(ir.base, id)) {
     throw new Error(`${op.op}: "${id}" does not exist in the IR base layer${didYouMean(id ?? '', Object.keys(ir.base))}`);
   }
@@ -115,7 +119,7 @@ function constraintIndex(ir, op) {
     (op.constraintId !== undefined && c.id === op.constraintId) ||
     (op.subject !== undefined && c.subject === op.subject && (op.kind === undefined || c.kind === op.kind)));
   if (at < 0 || at >= list.length) {
-    throw new Error(`${op.op}: no constraint matches ${JSON.stringify({ ...op, op: undefined, changes: undefined, constraint: undefined })}`);
+    throw new Error(`${op.op}: no constraint matches ${JSON.stringify({ ...op, op: undefined, changes: undefined })}`);
   }
   return at;
 }
@@ -136,16 +140,14 @@ const mergeMaterial = (old, next) => (isObject(old) && isObject(next) ? { ...old
 /** Run one operation on `ir` in place. Only lookups are checked here; the result is read again as a whole. */
 function runOp(ir, op) {
   switch (op.op) {
-    case 'set_param':
-    case 'update_base': {
+    case 'set_param': {
       const entry = entryOf(ir, op);
-      const { op: name, target, id, params, key, value, material, ...fields } = op;
-      if (params === undefined && key === undefined && material === undefined && Object.keys(fields).length === 0) {
-        throw new TypeError(`IR op "${name}" on "${entry.id}" changes nothing (give params, key/value, pos, rot, scale, size, material or a flag)`);
+      const { op: name, target, params, material, ...fields } = op;
+      if (params === undefined && material === undefined && Object.keys(fields).length === 0) {
+        throw new TypeError(`IR op "${name}" on "${entry.id}" changes nothing (give params, pos, rot, scale, size, material or a flag)`);
       }
       if (params !== undefined && !isObject(params)) throw new TypeError(`IR op "${name}" on "${entry.id}" needs "params" to be an object`);
-      if (key !== undefined && value === undefined) throw new TypeError(`IR op "${name}" on "${entry.id}" has "key" but no "value"`);
-      for (const [k, v] of [...Object.entries(params ?? {}), ...(key !== undefined ? [[key, value]] : [])]) writeParam(entry, k, v);
+      for (const [k, v] of Object.entries(params ?? {})) writeParam(entry, k, v);
       if (fields.size !== undefined && entry.size === undefined) {
         writeParam(entry, 'size', fields.size);
         delete fields.size;
@@ -161,24 +163,24 @@ function runOp(ir, op) {
       return;
     }
     case 'add_base': {
-      const entry = op.node ?? op.entry;
+      const entry = op.node;
       if (!isObject(entry)) throw new TypeError('add_base needs a "node" object');
-      const id = entry.id ?? op.target ?? op.id;
+      const id = op.target ?? entry.id;
+      if (entry.id !== undefined && entry.id !== id) throw new TypeError(`add_base: "target" is "${id}" and node.id is "${entry.id}"; give one of them`);
       if (typeof id !== 'string' || !id.trim()) throw new TypeError('add_base needs an id (in the node, or as "target")');
-      if (Object.hasOwn(ir.base, id)) throw new Error(`add_base: "${id}" already exists; use update_base to change it, or delete_base first`);
+      if (Object.hasOwn(ir.base, id)) throw new Error(`add_base: "${id}" already exists; use set_param to change it, or delete_base first`);
       ir.base[id] = { ...entry, id };
       delete ir.tombstones[id];
       return;
     }
-    case 'delete_base':
-    case 'tombstone': {
+    case 'delete_base': {
       const { id } = entryOf(ir, op);
       ir.tombstones[id] = { id, deletedAtRevision: ir.revision + 1, reason: op.reason ?? 'deleted', snapshot: ir.base[id] };
       delete ir.base[id];
       return;
     }
     case 'restore_tombstone': {
-      const id = op.target ?? op.id;
+      const id = op.target;
       const snapshot = Object.hasOwn(ir.tombstones, id ?? '') ? ir.tombstones[id].snapshot : null;
       if (!isObject(snapshot)) throw new Error(`No tombstone with a snapshot found for "${id}"${didYouMean(id ?? '', Object.keys(ir.tombstones))}`);
       ir.base[id] = snapshot;
@@ -193,7 +195,7 @@ function runOp(ir, op) {
       return;
     }
     case 'update_constraint': {
-      const changes = op.changes ?? op.constraint;
+      const { changes } = op;
       if (!isObject(changes) || Object.keys(changes).length === 0) throw new TypeError('update_constraint needs a non-empty "changes" object');
       writeConstraint(ir, ir.layout.constraints[constraintIndex(ir, op)], changes);
       return;
@@ -201,20 +203,16 @@ function runOp(ir, op) {
     case 'remove_constraint':
       ir.layout.constraints.splice(constraintIndex(ir, op), 1);
       return;
-    case 'set_pin':
-    case 'rebind_pin': {
-      const { op: name, pinId, id, pin, ...fields } = op;
-      const key = pinId ?? id ?? pin?.id ?? op.target;
-      if (typeof key !== 'string' || !key.trim()) throw new TypeError(`${name} needs a pinId, id, pin.id or target`);
-      const old = Object.hasOwn(ir.pins, key) ? ir.pins[key] : {};
-      if (name === 'rebind_pin' && old.id === undefined) throw new Error(`rebind_pin: pin "${key}" not found${didYouMean(key, Object.keys(ir.pins))}`);
-      ir.pins[key] = { ...old, ...fields, ...pin, id: key };
+    case 'set_pin': {
+      const { op: name, pinId, ...fields } = op;
+      if (typeof pinId !== 'string' || !pinId.trim()) throw new TypeError('set_pin needs a "pinId", the name of the pin');
+      ir.pins[pinId] = { ...(Object.hasOwn(ir.pins, pinId) ? ir.pins[pinId] : {}), ...fields, id: pinId };
       return;
     }
     case 'remove_pin': {
-      const key = op.pinId ?? op.id ?? op.target;
-      if (!Object.hasOwn(ir.pins, key ?? '')) throw new Error(`Pin "${key}" not found${didYouMean(key ?? '', Object.keys(ir.pins))}`);
-      delete ir.pins[key];
+      const { pinId } = op;
+      if (!Object.hasOwn(ir.pins, pinId ?? '')) throw new Error(`remove_pin: no pin "${pinId}"${didYouMean(pinId ?? '', Object.keys(ir.pins))}`);
+      delete ir.pins[pinId];
     }
   }
 }
@@ -307,12 +305,12 @@ function clearanceRemedies(group, offenderId, before, candidate, node) {
       strategy: 'asymmetric_expand',
       nextPos,
       description: `Move "${offenderId}" to [${nextPos.join(', ')}] so that it clears ${pinId}.`,
-      ops: [{ op: 'update_base', target: offenderId, pos: nextPos }],
+      ops: [{ op: 'set_param', target: offenderId, pos: nextPos }],
     });
   }
   const sockets = group.map((cf) => nearestSocket(node, cf.pinPos));
   if (sockets.every(Boolean)) {
-    const ops = group.map((cf, i) => ({ op: 'rebind_pin', pinId: cf.pinId, space: 'socket', socket: `${offenderId}.${sockets[i]}`, offset: [0, 0, 0] }));
+    const ops = group.map((cf, i) => ({ op: 'set_pin', pinId: cf.pinId, space: 'socket', socket: `${offenderId}.${sockets[i]}`, offset: [0, 0, 0] }));
     out.push({
       ...common,
       strategy: 'rebind_pin',
@@ -391,9 +389,7 @@ function compareResults(before, after, beforeIR, afterIR, saves) {
 /** Run a patch on a canonical document. `baseline` is the solved document before the patch. */
 function plan(ir, beforeHash, patch, context, baseline, withRemedies) {
   const ops = readOps(patch);
-  const { op, target, pinId } = patch;
-  const patchId = patch.id !== undefined && (patch.ops !== undefined || (op.endsWith('_pin') ? pinId : target) !== undefined)
-    ? patch.id : `patch_${ir.revision + 1}_${beforeHash.slice(-6)}`;
+  const patchId = patch.id ?? `patch_${ir.revision + 1}_${beforeHash.slice(-6)}`;
 
   const edited = clone(ir);
   for (const o of ops) runOp(edited, o);

@@ -73,32 +73,29 @@ export declare const IR_PATCH_OPS: ReadonlyArray<IRPatchOpKind>;
 
 export type IRPatchOpKind =
   | 'set_param'
-  | 'update_base'
   | 'set_material'
   | 'add_base'
   | 'delete_base'
-  | 'tombstone'
   | 'restore_tombstone'
   | 'add_constraint'
   | 'update_constraint'
   | 'remove_constraint'
   | 'set_pin'
-  | 'rebind_pin'
   | 'remove_pin';
 
 type EntryFields = Partial<Omit<IRBaseEntry, 'id' | 'name' | 'generator' | 'sourceTag'>>;
 
 export type IRPatchOp =
-  | ({ op: 'set_param' | 'update_base'; target?: string; id?: string; key?: string; value?: unknown } & EntryFields)
-  | { op: 'set_material'; target?: string; id?: string; material: Record<string, unknown>; replace?: boolean }
-  | { op: 'add_base'; target?: string; id?: string; node?: Partial<IRBaseEntry>; entry?: Partial<IRBaseEntry> }
-  | { op: 'delete_base' | 'tombstone'; target?: string; id?: string; reason?: string }
-  | { op: 'restore_tombstone'; target?: string; id?: string }
+  | ({ op: 'set_param'; target: string } & EntryFields)
+  | { op: 'set_material'; target: string; material: Record<string, unknown>; replace?: boolean }
+  | { op: 'add_base'; /** Left out: `node.id`. */ target?: string; node: Partial<IRBaseEntry> }
+  | { op: 'delete_base'; target: string; reason?: string }
+  | { op: 'restore_tombstone'; target: string }
   | { op: 'add_constraint'; constraint: Constraint }
-  | { op: 'update_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string; changes?: Partial<Constraint>; constraint?: Partial<Constraint> }
+  | { op: 'update_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string; changes: Partial<Constraint> }
   | { op: 'remove_constraint'; index?: number; constraintId?: string; subject?: string; kind?: string }
-  | { op: 'set_pin' | 'rebind_pin'; pinId?: string; id?: string; target?: string; pin?: Partial<IRPin>; space?: 'world' | 'socket'; socket?: string; worldPos?: Vec3Input; offset?: Vec3Input; lock?: PinLockMode; clearanceRadius?: number }
-  | { op: 'remove_pin'; pinId?: string; id?: string; target?: string };
+  | { op: 'set_pin'; pinId: string; target?: string; space?: 'world' | 'socket'; socket?: string; worldPos?: Vec3Input; offset?: Vec3Input; lock?: PinLockMode; clearanceRadius?: number }
+  | { op: 'remove_pin'; pinId: string };
 
 export interface IRPatchRecord {
   id: string;
