@@ -13,9 +13,9 @@ import {
   constrain,
   solveConstraints,
   computeGearRatioAngle,
-  ENVIRONMENT_PRESETS,
   mat4,
 } from '../src/index.mjs';
+import { ENVIRONMENT_PRESETS } from '../src/core/index.mjs';
 
 const GEAR_MODULE = 0.00185; // 10x studio macro scale (watch diameter ~0.43m for razor-sharp shadows & closeups)
 
@@ -451,7 +451,7 @@ export async function createChronographWatchShowcase() {
     { id: 'gear_barrel', teeth: 48, spokes: 6, thickness: 0.0074, boreRadius: 0.0090, matKey: 'rhodium' },
     { id: 'gear_third',  teeth: 24, spokes: 5, thickness: 0.0066, boreRadius: 0.0048, matKey: 'brass' },
     { id: 'gear_fourth', teeth: 18, spokes: 4, thickness: 0.0064, boreRadius: 0.0038, matKey: 'roseGold' },
-    { id: 'gear_escape', teeth: 15, spokes: 3, thickness: 0.0062, boreRadius: 0.0032, matKey: 'brass' },
+    { id: 'gear_escape', teeth: 15, spokes: 3, thickness: 0.0062, boreRadius: 0.0032, hubRadius: 0.0042, matKey: 'brass' },
   ];
 
   const gearMeshes = {};
@@ -464,6 +464,7 @@ export async function createChronographWatchShowcase() {
       module: GEAR_MODULE,
       thickness: sp.thickness,
       boreRadius: sp.boreRadius,
+      hubRadius: sp.hubRadius,
       spokes: sp.spokes,
       bevel: 0.00055,
       pressureAngleDeg: 20,

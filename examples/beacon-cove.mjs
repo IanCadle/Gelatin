@@ -22,12 +22,12 @@ import {
   loadSpatialWasm,
   packCompactScatter,
   sampleOceanState,
-  ENVIRONMENT_PRESETS,
   createPRNG,
   eulerToQuat,
   mat4,
   vec3,
 } from '../src/index.mjs';
+import { ENVIRONMENT_PRESETS } from '../src/core/index.mjs';
 import { tree3D, grassClump } from './beacon-cove-foliage.mjs';
 
 const TERRAIN_SIDE = 129;

@@ -11,10 +11,10 @@ import {
   createScene,
   geom,
   packCompactScatter,
-  ENVIRONMENT_PRESETS,
   createPRNG,
   eulerToQuat,
 } from '../src/index.mjs';
+import { ENVIRONMENT_PRESETS } from '../src/core/index.mjs';
 import { COMMON_WGSL } from '../src/gpu/index.mjs';
 
 export const PARTICLE_COUNT = 100_000;
