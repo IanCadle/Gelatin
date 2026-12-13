@@ -1,7 +1,7 @@
 // @gelatin/engine/viewer/camera — Smooth OrbitCameraController with mouse/touch/keyboard accessibility,
 // prefers-reduced-motion support, automatic bounds framing, and dual WebGPU Reversed-Z / WebGL 2 matrices.
 
-import { AOV_MODES, clamp, mat4, vec3, computeBounds, transformBounds, unpackCompactScatter } from '../core/index.mjs';
+import { AOV_MODES, clamp, mat4, vec3, computeBounds, entryTransform, transformBounds, unpackCompactScatter } from '../core/index.mjs';
 
 /** Keys 1 to 8 pick these, in order. */
 export const AOV_HOTKEY_MODES = /* @__PURE__ */ Object.keys(AOV_MODES);
@@ -29,7 +29,7 @@ export function resolveBounds(input, { excludeWater = false } = {}) {
     }
   };
   const placed = ({ pos, rot, scale, quat }) => mat4.fromTRS(pos, rot, scale, quat);
-  for (const o of Array.isArray(input) ? input : input?.objects ?? []) include(o, () => [o.matrix ?? (o.transform ? placed(o.transform) : null)]);
+  for (const o of Array.isArray(input) ? input : input?.objects ?? []) include(o, () => [o.mesh ? entryTransform(o).matrix : null]);
   for (const s of input?.scatterLayers ?? []) include(s, ({ records }) => (Array.isArray(records) ? records : unpackCompactScatter(records)).map(placed));
   const corners = land.length ? land : water;
   if (corners.length) {

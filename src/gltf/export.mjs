@@ -1,6 +1,6 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
-import { encodePNG, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter } from '../core/index.mjs';
+import { encodePNG, entryTransform, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
 import { isKTX2, toUint8View } from './ktx2.mjs';
@@ -777,18 +777,13 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return obj.mesh.joints && inputSkins.length === 1 ? 0 : undefined;
   }
 
-  function matrixOf({ matrix, transform: t }) {
-    return matrix ?? mat4.fromTRS(t?.pos, t?.rot, t?.scale, t?.quat);
-  }
-
   // A node of its own for one object. `local` replaces the object's placement when it gets a parent.
   function addObjectNode({ obj, matIdx }, local = null) {
     const name = obj.id ?? obj.name ?? `node_${glNodes.length}`;
     const glNode = { name, mesh: addMesh(name, [{ obj, matIdx }]) };
-    const t = local ? {} : obj.transform ?? {};
     writeTransformToGltfNode(
       glNode,
-      { pos: t.pos, rot: t.rot, quat: t.quat, scale: t.scale, matrix: local ?? obj.matrix },
+      local ? { matrix: local } : entryTransform(obj),
       animatedNodeSet.has(glNodes.length),
     );
     const skin = skinIndexOf(obj);
@@ -828,7 +823,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const inPlace = onNode[i].filter((entry) => {
       const { obj } = entry;
       const skin = inputSkins[obj.skinIndex];
-      const world = matrixOf(obj);
+      const world = entryTransform(obj).matrix;
       if (skin) {
         if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
           console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);

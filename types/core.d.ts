@@ -577,7 +577,7 @@ export interface TransformInput {
   /** Wins over `rot`. */
   quat?: QuatInput | null;
   scale?: Vec3Input | number;
-  /** Column-major. Wins over everything else. */
+  /** Column-major. Wins over everything but `pos`, which moves it. */
   matrix?: NumericArray;
 }
 /** A complete transform. `quat` is null when the turn was given as angles; `rot` is always filled. */
@@ -586,7 +586,15 @@ export interface ResolvedTransform { pos: Vec3; rot: Vec3; scale: Vec3; quat: Qu
  * Complete a partial transform. Parts left out come from `prev`, else from identity.
  * Throws, starting with `where`, on old names (position, rotation, quaternion), wrong lengths and non-finite numbers.
  */
-export declare function normalizeTransform(input?: TransformInput | null, prev?: Omit<ResolvedTransform, 'matrix'> | null, where?: string): ResolvedTransform;
+export declare function normalizeTransform(input?: TransformInput | NumericArray | null, prev?: Omit<ResolvedTransform, 'matrix'> | null, where?: string): ResolvedTransform;
+
+/** Where an object of a scene is, complete and with its matrix: its `transform`, or the same settings on the entry when it has none. */
+export declare function entryTransform(entry: TransformInput & { id?: string; transform?: TransformInput }, where?: string): ResolvedTransform;
+/**
+ * Give an object of a scene another place: 16 numbers, or any part of a transform, where what is left out stays. Writes
+ * `entry.transform` and returns the matrix. Nothing on screen moves: that is `viewer.updateTransform`, which does this as well.
+ */
+export declare function moveEntry(entry: TransformInput & { id?: string; transform?: TransformInput }, change: TransformInput | NumericArray, out?: Float32Array): Float32Array;
 
 export interface SceneAddOptions extends TransformInput {
   /** Default: the id. */
@@ -624,8 +632,12 @@ export interface SceneObjectEntry {
   mesh: MeshData;
   material: MaterialInput;
   materialIndex: number;
-  transform: Omit<ResolvedTransform, 'matrix'>;
-  matrix: Float32Array;
+  /**
+   * Where it is: `{ pos, rot, scale }`, or `{ matrix }` for a skewed matrix. Nothing else holds the place. Set it, or a part of it, before
+   * the scene is shown or give the scene to `viewer.setScene` again; `viewer.updateTransform` moves it on screen and here.
+   * `entryTransform(entry)` gives the complete one, with its matrix.
+   */
+  transform: TransformInput;
   layer: RenderLayer;
   castShadow: boolean;
   receiveShadow: boolean;

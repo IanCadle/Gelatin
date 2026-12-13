@@ -1,17 +1,17 @@
 // @gelatin/engine/viewer — `mountViewer`: a scene in a page element, drawn with WebGPU, WebGL 2 or in software, with picking,
 // live edits, a clock that can be stepped, and answers about what is on screen. Also the `<gelatin-viewer>` element.
 import {
-  computeBounds, didYouMean, encodePNG, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, normalizeTransform, REMOVED_ENVIRONMENT_KEYS,
+  computeBounds, didYouMean, encodePNG, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, REMOVED_ENVIRONMENT_KEYS,
   REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
-import { renderSoftware, SoftwareRenderer } from './software.mjs';
+
+// The renderers are loaded when one is mounted, so that a page does not fetch the ones it does not draw with.
+const software = () => import('./software.mjs');
 
 export { OrbitCameraController, AOV_HOTKEY_MODES, resolveBounds } from './camera.mjs';
 export { encodePNG, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial } from '../core/index.mjs';
-export { renderSoftware, analyzeCoverage } from './software.mjs';
-export { WebGl2FallbackRenderer } from './webgl2.mjs';
 
 const PROFILES = {
   mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
@@ -93,7 +93,7 @@ function worldBounds(o) {
   const local = o.mesh?.bounds ?? (o.mesh?.positions ? computeBounds(o.mesh.positions) : null);
   return local && transformBounds(local, worldMatrix(o));
 }
-const worldMatrix = (o) => o.matrix ?? normalizeTransform(o.transform ?? { pos: o.pos, rot: o.rot, quat: o.quat, scale: o.scale }).matrix;
+const worldMatrix = (o) => entryTransform(o).matrix;
 
 /**
  * Show a scene in `container` (an element, a canvas or a CSS selector). `scene` is a scene, a list of objects, a mesh, or a
@@ -146,7 +146,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       await r.init(canvas);
       return r;
     },
-    async software() { return new SoftwareRenderer(canvas, rendererOptions).init(); },
+    async software() { return new (await software()).SoftwareRenderer(canvas, rendererOptions).init(); },
   };
   const order = ['webgpu', 'webgl2', 'software'], failed = [];
   let renderer = null, backend = null;
@@ -160,6 +160,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   }
   if (!renderer) throw new Error(`No viewer backend initialized (${failed.map((e) => `${e.backend}: ${e.error}`).join('; ')})`);
 
+  // renderToTexture() answers at once, so what it draws with on a fallback has to be here already.
+  const softwarePicture = renderer.renderToTexture ? null : (await software()).renderSoftware;
   renderer.resize(size.backingW, size.backingH, size.dpr);
   renderer.setAOVMode(aov);
   const camera = new OrbitCameraController({ ...(opts.camera ?? {}), reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH });
@@ -378,7 +380,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const state = new OrbitCameraController({ ...pose }).getCameraState(width / height);
       dirty = true;
       if (renderer.renderToTexture) return renderer.renderToTexture(state, elapsed, { width, height, texture });
-      const r = renderSoftware(scene, state, { width, height, time: elapsed, environment: renderer.environment });
+      const r = softwarePicture(scene, state, { width, height, time: elapsed, environment: renderer.environment });
       return { rgba: r.rgba, width: r.width, height: r.height };
     },
 
@@ -505,7 +507,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         if (copy) try { return Object.assign(await canvasPng(copy), { backend }); } catch (e) { reason = e.message; }
         warnOnce(`capturePNG: ${reason}; the picture is drawn in software instead.`);
       }
-      const r = renderSoftware(scene, state, { width, height, aov: mode, time: elapsed, environment: renderer.environment });
+      const r = (await software()).renderSoftware(scene, state, { width, height, aov: mode, time: elapsed, environment: renderer.environment });
       return Object.assign(encodePNG(r.rgba, r.width, r.height), { backend: 'software', ...(reason ? { reason } : {}) });
     },
 

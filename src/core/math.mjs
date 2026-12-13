@@ -60,7 +60,7 @@ export const mat4 = {
   /** Position, quaternion and scale to a matrix. Offsets address packed joint or instance arrays. */
   compose(pos, quat, scale, out = new Float32Array(16), pOff = 0, qOff = 0, sOff = 0, outOff = 0) {
     let qx = quat[qOff], qy = quat[qOff + 1], qz = quat[qOff + 2], qw = quat[qOff + 3];
-    const len = Math.hypot(qx, qy, qz, qw);
+    const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw); // faster than hypot(), and it runs for every object that moves
     if (len > 1e-12) { qx /= len; qy /= len; qz /= len; qw /= len; } else { qx = qy = qz = 0; qw = 1; }
     const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
     const xx = qx * x2, xy = qx * y2, xz = qx * z2;

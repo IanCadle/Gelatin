@@ -4,7 +4,7 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, didYouMean, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  computeBounds, didYouMean, entryTransform, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
   sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { computeNodeOBB, CONSTRAINT_RULES, constraintTargets, resolveReference, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
@@ -149,7 +149,7 @@ function viewOfDocument(raw, context, lint) {
   return {
     scene,
     solved: true,
-    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, pos: o.transform.pos, instances: null })),
+    objects: scene.objects.map((o) => ({ ...o, source: o, valid: true, localBounds: o.bounds, ...entryTransform(o), instances: null })),
     constraints: ir.layout.constraints,
     pins: Object.values(ir.pins),
     camera: lint.opts.camera ?? scene.camera,
@@ -241,10 +241,10 @@ function viewOfScene(input, context, lint) {
 /** The transform of an object or instance, read as the engine does, or null after reporting why it cannot be read. */
 function readTransform(raw, name, id, sourceTag, lint) {
   try {
-    return normalizeTransform(raw.matrix ? { matrix: raw.matrix } : raw.transform ?? raw, null, name);
+    return entryTransform(raw, name);
   } catch (err) {
     const t = raw.transform ?? raw;
-    const broken = nonFinitePath([raw.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
+    const broken = nonFinitePath([t.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
     lint.add('error', broken ? 'NON_FINITE_VALUE' : 'INVALID_TRANSFORM', id, broken ? `${name} has NaN/Infinity in its transform` : err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians, scale: a number or [x, y, z]', sourceTag);
     return null;
   }

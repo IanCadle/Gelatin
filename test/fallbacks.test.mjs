@@ -449,3 +449,12 @@ test('camera: a scene of scattered things only is framed around them', () => {
   sc.addScatter('sea', geom.plane(500, 500), { layer: 'water' }, [{ pos: [0, 0, 0] }], 1);
   assert.equal(resolveBounds(sc, { excludeWater: true }).radius, b.radius);
 });
+
+test('fallbacks: moving 10,000 objects does not read the whole list for each', () => both(() => createScene('studio'), ({ backend, r }) => {
+  const sc = createScene('studio'), mesh = geom.bevelBox(1, 1, 1);
+  for (let i = 0; i < 10000; i++) sc.add(`o${i}`, mesh, i ? 0 : {}, { pos: [i, 0, 0] });
+  r.setScene(sc);
+  let best = Infinity;
+  for (let n = 0; n < 6; n++) { const start = performance.now(); for (const o of sc.objects) r.updateTransform(o.id, { pos: [n, 0, 0] }); best = Math.min(best, performance.now() - start); }
+  assert.ok(best < 500, `${backend}: ${best.toFixed(1)} ms`); // 1,800 ms and more when each move reads the list
+}));

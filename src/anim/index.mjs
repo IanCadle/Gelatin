@@ -3,7 +3,7 @@
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
 import {
-  didYouMean, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
+  didYouMean, entryTransform, eulerToQuat, mat4, moveEntry, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
 } from '../core/index.mjs';
 import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
 
@@ -420,10 +420,9 @@ const createPose = (count) => ({
 const poseViews = (pose) => ({ pos: sliceViews(pose.pos, 3), rot: sliceViews(pose.rot, 4), scale: sliceViews(pose.scale, 3) });
 
 // Moves a scene object here and, when there is a viewer, on screen.
-function placeObject(obj, matrix, { pos, quat, scale }, viewer) {
-  viewer?.updateTransform(obj.id, matrix);
-  obj.matrix = Float32Array.from(matrix);
-  obj.transform = { pos: [...pos], rot: quatToEuler(quat), scale: [...scale], quat: [...quat] };
+function placeObject(obj, place, viewer) {
+  viewer?.updateTransform(obj.id, place);
+  moveEntry(obj, place);
 }
 
 // A rig is something a clip can move. `find` turns a track into an index into `rest` and `pose`
@@ -460,7 +459,7 @@ function createTargetsRig(entries) {
   const objects = entries.map(([, obj]) => obj);
 
   objects.forEach((obj, i) => {
-    const t = obj.transform ?? obj;
+    const t = obj.transform ? entryTransform(obj) : obj;
     const s = t.scale ?? 1;
     rest.pos.set(t.pos ?? t.translation ?? ZERO3, i * 3);
     writeRotInput(t.quat ?? t.rot ?? t.rotation, rest.rot, i * 4);
@@ -495,9 +494,8 @@ function createTargetsRig(entries) {
         if (!bound[i]) continue;
         const obj = objects[i];
         const pos = view.pos[i], rot = view.rot[i], scale = view.scale[i];
-        mat4.compose(pos, rot, scale, matrix);
         if (obj.transform) {
-          placeObject(obj, matrix, { pos, quat: rot, scale }, viewer);
+          placeObject(obj, { pos, quat: rot, scale }, viewer);
           continue;
         }
         write(obj, 'translation' in obj && !('pos' in obj) ? 'translation' : 'pos', pos);
@@ -508,7 +506,7 @@ function createTargetsRig(entries) {
           write(obj, 'quat', rot);
           if (obj.rot) write(obj, 'rot', quatToEuler(rot));
         }
-        if (obj.matrix) write(obj, 'matrix', matrix);
+        if (obj.matrix) write(obj, 'matrix', mat4.compose(pos, rot, scale, matrix));
       }
     },
   };
@@ -553,10 +551,6 @@ function createModelRig(model) {
       if (dst[k] !== matrix[k]) { dst[k] = matrix[k]; changed = true; }
     }
     return changed;
-  }
-
-  function place(obj, matrix, viewer) {
-    placeObject(obj, matrix, mat4.decompose(matrix), viewer);
   }
 
   return {
@@ -606,7 +600,7 @@ function createModelRig(model) {
         if (root) matrix = mat4.multiply(root, modelMatrices[i], scratch);
         if (!store(matrix, node.worldMatrix)) continue;
         for (const obj of rigid[i]) {
-          place(obj, obj.instanceMatrix ? mat4.multiply(node.worldMatrix, obj.instanceMatrix) : node.worldMatrix, viewer);
+          placeObject(obj, obj.instanceMatrix ? mat4.multiply(node.worldMatrix, obj.instanceMatrix) : node.worldMatrix, viewer);
         }
       }
 
@@ -626,7 +620,7 @@ function createModelRig(model) {
         for (const obj of skinned) {
           const inv = skins[obj.skinIndex].invMeshMatrix;
           const rest = inv ? mat4.invert(inv) : mat4.identity();
-          place(obj, root ? mat4.multiply(root, rest) : rest, viewer);
+          placeObject(obj, root ? mat4.multiply(root, rest) : rest, viewer);
         }
       }
     },

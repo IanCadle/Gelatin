@@ -69,6 +69,7 @@ An old setting name warns in the console and says what to write; a removed funct
 | `createBVH` | `buildTrimeshBVH` |
 | `createHighPolyMeshletDemoMesh` | any dense mesh, such as `geom.torus(2.4, 0.85, 400, 160)` |
 | `viewer.expandShadowBounds` | `viewer.registerShadowBounds` |
+| `renderSoftware`, `analyzeCoverage` from `/viewer` | the same names from `@gelatin/engine` |
 | `parseKTX2`, `encodeKTX2RGBA8`, the meshopt encoders and decoders, the glTF constants | `loadGLB` and `exportGLB` do this inside |
 | `analyzeThreeSource`, `node gelatin.mjs port` | gone |
 | `selectExecutionBackend`, `bakeShoreMapWasm`, `quantizeHeightfieldWasm`, `skinMeshCPU`, `createArticulatedRigFixture` | gone |

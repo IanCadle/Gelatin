@@ -29,7 +29,8 @@ The names listed for core, field, geom, constraints, ir, viewer and wasm also co
 - `@gelatin/engine/geom`: `bevelBox`, `sphere`, `cylinder`, `torus`, `plane`, `lathe`, `extrude2D`, `loftSpline`, `tubeSpline`, `involuteGear`, `sdfMesh`, `sdfFromOps`, `terrainMesh`, `text3D`, `raw`, `mergeMeshes`, `transformMesh`. Also grouped as `geom`.
 - `@gelatin/engine/constraints`: `constrain`, `solveConstraints`, `checkReachability`.
 - `@gelatin/engine/ir`: `createIR`, `evaluateIR`, `planPatch`, `applyPatch`, `undoPatch`, `saveEntityAnchor`, `restoreEntityAnchor`. A scene as JSON, with edits that can be checked first and undone.
-- `@gelatin/engine/viewer`: `mountViewer`, `renderSoftware`, `analyzeCoverage`, `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
+- `@gelatin/engine/viewer`: `mountViewer`, `defineGelatinElement` (call it once to use `<gelatin-viewer src>`).
+- `@gelatin/engine`: `renderSoftware`, `analyzeCoverage` (only here). A still picture without a page.
 - `@gelatin/engine/gpu`: `createProceduralStudioHDRI`, `sampleOceanHeight`, and the WebGPU renderer behind the viewer.
 - `@gelatin/engine/gltf`: `loadGLB`, `exportGLB`.
 - `@gelatin/engine/anim`: `createAnimationMixer`, `createSkeleton`, `applyTwoBoneIK`.

@@ -2,6 +2,7 @@
 import { mat4, computeBounds, transformBounds } from './math.mjs';
 import { RENDER_LAYERS } from './material.mjs';
 import { warnOnce } from './names.mjs';
+import { entryTransform } from './scene.mjs';
 import { stablePickId } from './random.mjs';
 
 export const SCENE_V2_MAGIC = 0x4E544C47; // "GLTN" little-endian
@@ -335,7 +336,7 @@ export function packSceneV2(sceneObjects) {
 
   for (let i = 0; i < instCount; i++) {
     const obj = sceneObjects[i];
-    const m = obj.matrix ?? mat4.fromTRS(obj.transform?.pos, obj.transform?.rot, obj.transform?.scale, obj.transform?.quat);
+    const m = entryTransform(obj, `packSceneV2: object "${obj.id ?? i}"`).matrix;
     const sliceId = meshMap.get(obj.mesh);
     const fOff = i * 16;
     // Row-major 3x4 affine rows extracted from column-major mat4

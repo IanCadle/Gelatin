@@ -29,9 +29,10 @@ export {
 } from './ir/index.mjs';
 export {
   mountViewer, defineGelatinElement,
-  renderSoftware, analyzeCoverage, encodePNG,
-  OrbitCameraController, WebGl2FallbackRenderer,
+  encodePNG,
+  OrbitCameraController,
 } from './viewer/index.mjs';
+export { renderSoftware, analyzeCoverage } from './viewer/software.mjs';
 export {
   loadTerrainWasm, loadSolidWasm, loadSpatialWasm, loadAllWasm,
   erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm,

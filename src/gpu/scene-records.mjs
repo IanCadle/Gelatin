@@ -1,7 +1,7 @@
 // One record per object, held by id. A record is the only place the WebGPU renderer keeps what it knows about an
 // object: transform, bounds, flags, pick id, and which shared mesh, material and skin it uses. Draw lists and buffer
 // slots are worked out from the records and can be thrown away at any time.
-import { mat4, normalizeTransform, quatToEuler, stablePickId } from '../core/index.mjs';
+import { entryTransform, moveEntry, stablePickId } from '../core/index.mjs';
 
 /** Pick ids the scatter shader can produce: 0x100000 + two 16-bit numbers. Objects never get an id in this range. */
 export const SCATTER_PICK_BASE = 0x100000, SCATTER_PICK_COUNT = 0x20000;
@@ -50,48 +50,10 @@ export class Index {
   }
 }
 
-const finite = (v, n) => { if (v?.length !== n) return false; for (let k = 0; k < n; k++) if (!Number.isFinite(v[k])) return false; return true; };
 const isMirrored = (m) => m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]) < 0;
-const parts = ({ pos, rot, scale, quat }) => ({ pos, rot, scale, quat });
-
-/** Position, angles, scale and quaternion of a record: what the object was given, unless its matrix says something else. */
-function partsOf(r) {
-  if (r.trs) return r.trs;
-  const t = r.given && normalizeTransform({ ...r.given, matrix: null });
-  return (r.trs = parts(t?.matrix.every((v, k) => Math.abs(v - r.matrix[k]) <= 1e-4 * Math.max(1, Math.abs(v))) ? t : normalizeTransform({ matrix: r.matrix })));
-}
-
-/** Let the scene's entry show where the object is now. The parts of a matrix are worked out only when they are read. */
-export function showTransform(r) {
-  if (r.shown) return;
-  r.shown = true; r.obj.matrix = r.matrix;
-  Object.defineProperty(r.obj, 'transform', { enumerable: true, configurable: true, get: () => partsOf(r), set: (t) => { r.trs = t; } });
-}
-
-/**
- * Move a record. `tm` is 16 numbers, `{ matrix }`, or any of `{ pos, rot, scale, quat }`; what is left out keeps its value.
- * Throws when `tm` is wrong, and then nothing has changed.
- */
+/** Move a record and the scene's entry. `tm` is what moveEntry() takes. Throws when it is wrong, and then nothing has changed. */
 export function moveRecord(r, tm) {
-  const matrix = tm.length === 16 ? tm : tm.matrix;
-  if (finite(matrix, 16)) { r.matrix.set(matrix); r.trs = r.given = null; }
-  else {
-    const t = partsOf(r), { pos, rot, quat } = tm, scale = typeof tm.scale === 'number' ? [tm.scale, tm.scale, tm.scale] : tm.scale;
-    // Thousands of plain moves per frame skip the full check; anything unusual goes to it and gets its error text.
-    const plain = matrix == null && (pos == null || finite(pos, 3)) && (rot == null || finite(rot, 3)) && (scale == null || finite(scale, 3)) && (quat == null || finite(quat, 4))
-      && (pos ?? rot ?? scale ?? quat) != null && !tm.position && !tm.translation && !tm.rotation && !tm.quaternion;
-    if (!plain) {
-      const n = normalizeTransform(matrix == null ? tm : { matrix }, t, `transform of "${r.id}"`);
-      r.matrix.set(n.matrix); r.trs = parts(n);
-    } else {
-      if (pos) { t.pos[0] = pos[0]; t.pos[1] = pos[1]; t.pos[2] = pos[2]; }
-      if (scale) t.scale = [scale[0], scale[1], scale[2]];
-      if (quat) { t.quat = [quat[0], quat[1], quat[2], quat[3]]; t.rot = quatToEuler(t.quat); } else if (rot) { t.rot = [rot[0], rot[1], rot[2]]; t.quat = null; }
-      if (rot || scale || quat) mat4.fromTRS(t.pos, t.rot, t.scale, t.quat, r.matrix);
-      else { r.matrix[12] = t.pos[0]; r.matrix[13] = t.pos[1]; r.matrix[14] = t.pos[2]; }
-    }
-  }
-  showTransform(r);
+  moveEntry(r.obj, tm, r.matrix);
   placeRecord(r);
 }
 
@@ -124,7 +86,7 @@ export class SceneRecords {
 
   /** Make the record of `obj` under a free `id`. Throws when its transform is wrong. */
   insert(obj, id, mesh) {
-    const t = obj.transform ?? obj, { matrix, ...trs } = normalizeTransform({ ...t, matrix: obj.matrix ?? t.matrix }, null, `object "${id}"`);
+    const { matrix } = entryTransform(obj, `object "${id}"`);
     let pickId = ((obj.pickId ?? stablePickId(id)) >>> 0) || 1;
     for (;;) {
       if (pickId >= SCATTER_PICK_BASE && pickId < SCATTER_PICK_BASE + SCATTER_PICK_COUNT) pickId = SCATTER_PICK_BASE + SCATTER_PICK_COUNT;
@@ -132,7 +94,7 @@ export class SceneRecords {
       pickId = pickId >= 0xffffff ? 1 : pickId + 1;
     }
     const r = {
-      id, name: obj.name ?? id, obj, mesh, material: null, skin: null, matrix, trs: obj.matrix ? null : trs, given: obj.transform ?? null, shown: false, center: [0, 0, 0], radius: 0, mirrored: false,
+      id, name: obj.name ?? id, obj, mesh, material: null, skin: null, matrix, center: [0, 0, 0], radius: 0, mirrored: false,
       visible: obj.visible !== false, castShadow: obj.castShadow !== false, receiveShadow: obj.receiveShadow !== false,
       layer: null, topology: obj.topology ?? mesh.source.topology ?? 'triangle-list', pickId,
       slot: -1, morphSlot: -1, skinGroup: null, group: null,

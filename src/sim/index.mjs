@@ -4,7 +4,7 @@
 // @dimforge/rapier3d-compat rigid-body physics adapter.
 // Conventions: right-handed Y-up metres, [x, y, z, w] quaternions, column-major mat4.
 
-import { clamp, closestName, eulerToQuat, quatNormalize, quatSlerp, quatToEuler, warnOnce } from '../core/index.mjs';
+import { clamp, closestName, eulerToQuat, moveEntry, quatNormalize, quatSlerp, warnOnce } from '../core/index.mjs';
 
 const frz = Object.freeze, isFin = Number.isFinite, isArr = Array.isArray, F32 = Float32Array, U32 = Uint32Array, I32 = Int32Array, f32 = (n) => new F32(n);
 const { min, max, abs, sqrt, hypot, sin, cos, ceil, floor } = Math;
@@ -120,15 +120,8 @@ function syncToScene(w, scene, alpha, viewer) {
   w.each((id, objectId) => {
     const obj = byId.get(objectId);
     if (!obj) return;
-    const { transform, matrix } = obj;
-    if (!transform || !matrix) throw new TypeError(`syncToScene(): object "${obj.id}" has no transform. Add it with scene.add().`);
-    const { pos, quat } = w.transform(id, alpha, transform);
-    transform.rot = quatToEuler(quat);
-    qToM3(quat, 0, _satC, 0);
-    for (let axis = 0; axis < 3; axis++) {
-      for (let k = 0; k < 3; k++) matrix[axis * 4 + k] = _satC[axis * 3 + k] * transform.scale[axis];
-      matrix[12 + axis] = pos[axis];
-    }
+    const { pos, quat } = w.transform(id, alpha);
+    moveEntry(obj, { pos, quat });
     edits.push({ id: obj.id, pos, quat });
   });
   viewer?.updateTransforms(edits);

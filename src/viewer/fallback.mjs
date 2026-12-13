@@ -1,6 +1,6 @@
 // What the WebGL 2 and software backends share: the list of what they leave out, how they read a scene, and live editing.
 import {
-  AOV_MODES, aovName, BUILTIN_TEXTURES, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
+  AOV_MODES, aovName, BUILTIN_TEXTURES, entryTransform, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
   unpackCompactScatter, vec3, warnOnce, wornMaterial,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
@@ -113,8 +113,7 @@ export const isTwoSided = (item) => item.material.doubleSided || item.layer === 
 
 /** Everything a backend needs to draw one object of a scene. */
 export function readObject(scene, entry, index) {
-  const t = entry.transform ?? entry, matrix = normalizeTransform({ ...t, matrix: entry.matrix ?? t.matrix }, null, `object "${entry.id ?? index}"`).matrix;
-  return { ...describe(scene, entry, index), matrix, receiveShadow: entry.receiveShadow !== false };
+  return { ...describe(scene, entry, index), matrix: entryTransform(entry, `object "${entry.id ?? index}"`).matrix, receiveShadow: entry.receiveShadow !== false };
 }
 
 /** The same for a scatter layer: one description for each material its records name, with their instances. */

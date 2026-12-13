@@ -1,7 +1,7 @@
 // glTF import and export: limits on untrusted files, node trees, materials, UV sets, round trips.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MATERIAL_KEYS, createScene, mat4, normalizeMaterial, packCompactScatter } from '../src/core/index.mjs';
+import { entryTransform, MATERIAL_KEYS, createScene, mat4, normalizeMaterial, packCompactScatter } from '../src/core/index.mjs';
 import { geom } from '../src/geom/index.mjs';
 import { exportGLB, loadGLB, parseGLB, parseGLTF } from '../src/gltf/index.mjs';
 import { parseKTX2Sync } from '../src/gltf/ktx2.mjs';
@@ -114,7 +114,7 @@ test('loops, second parents and missing children are cut with a warning', () => 
   assert.match(said, /Node\[3\].*more than once.*node\[1\]/);
   assert.match(said, /child 99/);
   assert.equal(asset.objects.length, 4);
-  near(at(asset.objects.find((o) => o.id === 'shared').matrix), [1, 1, 0]);
+  near(at(entryTransform(asset.objects.find((o) => o.id === 'shared')).matrix), [1, 1, 0]);
 });
 
 test('clip names are made unique, so every clip can be played', () => {
@@ -288,8 +288,8 @@ test('objects moved after import are exported where they are, and their children
     nodes: [{ name: 'root', mesh: 0, translation: [1, 0, 0], children: [1] }, { name: 'child', mesh: 0, translation: [0, 2, 0] }],
   }));
   const root = asset.objects.find((o) => o.id === 'root');
-  root.matrix = mat4.fromTRS([7, 7, 7]);
-  const places = quiet(exportGLB(asset)).objects.map((o) => at(o.matrix).join()).sort();
+  root.transform = { matrix: mat4.fromTRS([7, 7, 7]) };
+  const places = quiet(exportGLB(asset)).objects.map((o) => at(entryTransform(o).matrix).join()).sort();
   assert.deepEqual(places, ['1,2,0', '7,7,7']);
 });
 
@@ -310,7 +310,7 @@ test('instances keep their places through import and export, also under a moved 
   const objects = parseGLB(b.finish(json({ SCALE: stretch })));
   assert.equal(objects.objects.length, 2, 'uneven scales need a full matrix each');
   const back = quiet(exportGLB(objects)).objects;
-  assert.deepEqual(back.map((o) => at(o.matrix).join()).sort(), ['0,5,0', '1,5,0']);
+  assert.deepEqual(back.map((o) => at(entryTransform(o).matrix).join()).sort(), ['0,5,0', '1,5,0']);
 });
 
 test('a camera that is not in the export is dropped with a warning, not left dangling', () => {

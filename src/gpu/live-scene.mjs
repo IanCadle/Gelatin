@@ -6,7 +6,7 @@ import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
   TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
-import { Index, moveRecord, placeRecord, SceneRecords, showTransform } from './scene-records.mjs';
+import { Index, moveRecord, placeRecord, SceneRecords } from './scene-records.mjs';
 
 /** Warn, and answer false: what a refused edit returns. */
 export const refuse = (text) => { warnOnce(text.replace('[Gelatin4] ', '')); return false; };
@@ -320,8 +320,7 @@ export class LiveScene {
     const at = this.declared.indexOf(m);
     Object.assign(obj, { name: r.name, pickId: r.pickId, material: m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
     if (at < 0) delete obj.materialIndex;
-    for (const k of ['pos', 'rot', 'quat', 'scale']) delete obj[k];
-    showTransform(r);
+    moveRecord(r, obj.transform ?? obj);
     list.push(obj);
     this.added(r);
     return true;
