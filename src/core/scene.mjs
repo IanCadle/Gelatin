@@ -86,24 +86,25 @@ export function entryTransform(entry, where = `object "${entry.id}"`) {
   return normalizeTransform(entry.transform, null, where);
 }
 
-const three = (v) => [v[0], v[1], v[2]];
-const finite = (v, n) => { if (v?.length !== n) return false; for (let k = 0; k < n; k++) if (!Number.isFinite(v[k])) return false; return true; };
+const sound = (v) => v?.length === 3 && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
+const own = (v, given) => (given ? [v[0], v[1], v[2]] : v);
 
 /**
  * Give an object of a scene another place: 16 numbers, `{ matrix }`, or any of `{ pos, rot, quat, scale }`, where what is left out stays.
  * Writes `entry.transform` and puts the matrix in `out`, which it returns. Throws when `change` is wrong, and then nothing has changed.
  */
 export function moveEntry(entry, change, out = new Float32Array(16)) {
-  const now = entry.transform, t = now?.length === 16 ? { matrix: now } : now, { pos, rot, quat } = change, scale = typeof change.scale === 'number' ? [change.scale, change.scale, change.scale] : change.scale;
+  const now = entry.transform, t = now?.length === 16 ? { matrix: now } : now, { quat } = change;
   // Thousands of plain moves per frame skip the full check; anything unusual goes to it and gets its error text.
-  if (t && t.matrix == null && t.quat == null && (t.pos == null || finite(t.pos, 3)) && (t.rot == null || finite(t.rot, 3)) && (t.scale == null || finite(t.scale, 3)) && change.length === undefined && change.matrix == null
-    && (pos ?? rot ?? scale ?? quat) != null && (pos == null || finite(pos, 3)) && (scale == null || finite(scale, 3))
-    && (quat == null ? rot == null || finite(rot, 3) : rot == null && finite(quat, 4) && vec3.len(quat) + Math.abs(quat[3]) > 0)
-    && !change.position && !change.translation && !change.rotation && !change.quaternion) {
-    const next = { pos: pos ? three(pos) : t.pos ?? [0, 0, 0], rot: quat ? quatToEuler(quat) : rot ? three(rot) : t.rot ?? [0, 0, 0], scale: scale ? three(scale) : t.scale ?? [1, 1, 1] };
-    entry.transform = next;
-    return mat4.fromTRS(next.pos, next.rot, next.scale, quat, out);
+  if (t && t.matrix == null && t.quat == null && change.length === undefined && change.matrix == null && (change.pos ?? change.rot ?? change.scale ?? quat) != null
+    && (quat == null || (change.rot == null && quat.length === 4 && Math.hypot(...quat) > 0)) && !change.position && !change.translation && !change.rotation && !change.quaternion) {
+    const pos = change.pos ?? t.pos ?? [0, 0, 0], rot = quat ? quatToEuler(quat) : change.rot ?? t.rot ?? [0, 0, 0], size = change.scale ?? t.scale ?? 1, scale = typeof size === 'number' ? [size, size, size] : size;
+    if (sound(pos) && sound(rot) && sound(scale)) {
+      entry.transform = { pos: own(pos, change.pos), rot: own(rot, change.rot), scale: own(scale, change.scale) };
+      return mat4.fromTRS(pos, rot, scale, quat, out);
+    }
   }
+  const { pos, rot, scale } = change;
   const where = `transform of "${entry.id}"`, given = change.length === 16 || change.matrix != null, skewed = t?.matrix != null && 'matrix' in kept(entryTransform(entry), true);
   // Only a place can be given to a skewed matrix without losing the skew.
   const moves = skewed && !given && pos != null && (rot ?? quat ?? scale) == null;
