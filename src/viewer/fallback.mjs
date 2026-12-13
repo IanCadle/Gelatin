@@ -144,20 +144,19 @@ export const isMirrored = (m) => vec3.dot([m[0], m[1], m[2]], vec3.cross([m[4], 
 export function openTexture(backend, scene, item, errors = null) {
   const ref = item.material.baseColorTexture;
   if (ref == null) return null;
-  const src = resolveExternalTexSource(ref, scene), fail = (why) => {
+  let src = null;
+  const fail = (why) => {
     const error = `The colour texture of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`;
     warnOnce(error);
     if (errors && !errors.some((e) => e.error === error)) errors.push({ materialId: String(item.material.name ?? item.id), slot: 'baseColorTexture', url: src?.url ?? null, error });
     return null;
   };
-  if (!src) return fail('it is not an image, a URL, or pixel data');
-  if (src.isKtx2) return fail('KTX2 images need WebGPU');
+  src = resolveExternalTexSource(ref, scene, fail);
+  if (!src) return null;
   if (src.gpuTexture) return fail('it is a WebGPU texture');
   const { width, height, rgba, bitmap } = src;
-  if (rgba && !(rgba.byteLength >= width * height * 4)) return fail(`${width} x ${height} pixels need ${width * height * 4} bytes, and it has ${rgba.byteLength}`);
   return {
-    key: src.key, srgb: src.srgb !== false, width, height, fail,
-    rgba: rgba && (rgba instanceof ArrayBuffer ? new Uint8Array(rgba) : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength)),
+    key: src.key, srgb: src.srgb !== false, width, height, fail, rgba,
     bitmap: bitmap && (bitmap.complete ?? true) && width > 0 ? bitmap : null,
     async load() {
       if (bitmap) { await bitmap.decode(); return bitmap; }

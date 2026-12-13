@@ -6,6 +6,7 @@ import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
   TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
+import { resolveExternalTexSource } from './pbr-baker.mjs';
 import { Index, moveRecord, placeRecord, SceneRecords } from './scene-records.mjs';
 
 /** Warn, and answer false: what a refused edit returns. */
@@ -199,6 +200,10 @@ export class LiveScene {
     if (!patch || typeof patch !== 'object') return refuse(`${call}("${ref}") needs an object with the settings to change.`);
     const bad = patch.uniforms && !patch.fieldGraph && uniformProblem(found.look.fieldGraph, patch.uniforms);
     if (bad) return refuse(`${call}, material "${found.label}": ${bad} Nothing was changed.`);
+    for (const slot of TEXTURE_SLOTS) {
+      let why = '';
+      if (patch[slot] != null && !resolveExternalTexSource(patch[slot], this.scene, (reason) => { why = reason; })) return refuse(`${call}, material "${found.label}", ${slot}: ${why}. Nothing was changed.`);
+    }
     const { id: _, uniforms, ...rest } = patch;
     for (const key of warnUnknownKeys(rest, materialKeysFor(patch), `${call}("${ref}")`, REMOVED_MATERIAL_KEYS)) delete rest[key];
     if (found.look.fieldGraph && !patch.fieldGraph) {

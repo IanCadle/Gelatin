@@ -356,7 +356,11 @@ export declare const BUILTIN_TEXTURES: ReadonlyArray<{ names: readonly string[];
 /** Layer of a material's `texture`: a built-in name in any case, a name in `custom`, or a layer number. -1 is untextured; an unknown name also warns. */
 export declare function resolveTextureLayer(ref: string | number | null | undefined, custom?: ReadonlyMap<string, number> | null): number;
 
-/** An image, URL or glTF texture reference, with the glTF per-slot strengths where they apply. */
+/**
+ * A picture for a material's texture slot: a URL (string or `URL`); a PNG, JPEG, WebP or AVIF file as a `File`, `Blob`, `ArrayBuffer`,
+ * `Uint8Array` or `{ bytes, mimeType }`; raw pixels `{ rgba, width, height }` or an `ImageData`; an `<img>`, a canvas or an `ImageBitmap`;
+ * or `{ index }`, a place in the `textures` of the scene. WebGPU also takes a `GPUTexture`. A glTF reference can add the strengths of its slot.
+ */
 export type TextureInput = string | object;
 
 /** Material settings. Everything is optional; `normalizeMaterial` holds the defaults. */

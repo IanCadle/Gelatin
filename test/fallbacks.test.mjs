@@ -197,9 +197,11 @@ test('fallbacks: an unknown AOV name is refused, with the list', () => both(twin
   assert.match(list.join(), /beauty, albedo, normal/);
 }));
 
-test('fallbacks: a colour texture that cannot be shown is named, and the object is still drawn', () => both(twins, ({ backend, r, colours }) => {
-  const { list } = warnings(() => { r.updateMaterial('left', { baseColorTexture: { index: 40 + backend.length } }); r.updateMaterial('right', { baseColorTexture: Uint8Array.of(0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a) }); colours(); });
-  assert.match(list.join('\n'), /texture of "left" cannot be shown.*not an image/);
+test('fallbacks: a colour texture that cannot be shown is named, and the object is still drawn', () => both(twins, ({ backend, r, scene, colours }) => {
+  const ktx2 = Uint8Array.of(0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a);
+  for (const [i, baseColorTexture] of [{ index: 40 + backend.length }, ktx2].entries()) scene.objects[i].material = scene.materials[scene.addMaterial({ ...scene.materials[0], id: `bad ${i}`, baseColorTexture })];
+  const { list } = warnings(() => { r.setScene(scene); colours(); });
+  assert.match(list.join('\n'), /texture of "left" cannot be shown.*the scene has no texture/);
   assert.match(list.join('\n'), /texture of "right" cannot be shown.*KTX2/);
   assert.deepEqual(colours(), { left: RED, right: RED });
 }));
