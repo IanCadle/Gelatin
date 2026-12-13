@@ -1,6 +1,7 @@
 // The pictures materials use: which array layer holds which maps, how many materials use them, and the one loader every
 // path goes through (scene load, live add, updateMaterial, setTexture). A layer nobody uses is handed out again.
-import { resolveExternalTexSource, resolveTextureLayer, createExternalMaterialArrays, PBR_BASE_LAYER_COUNT } from './pbr-baker.mjs';
+import { resolveTextureLayer } from '../core/index.mjs';
+import { resolveExternalTexSource, createExternalMaterialArrays, PBR_BASE_LAYER_COUNT } from './pbr-baker.mjs';
 import { RangeAllocator } from './scene-records.mjs';
 
 const MB512 = 512 * 1024 * 1024;

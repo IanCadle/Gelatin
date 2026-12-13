@@ -598,7 +598,7 @@ export class GpuScene {
       s.drawReset = this.makeBuffer(20, COPY_SRC | COPY_DST); s.draw = this.makeBuffer(20, INDIRECT | STORAGE | COPY_DST | COPY_SRC);
       s.readback = this.makeBuffer(20, MAP_READ | COPY_DST); s.cull = this.makeBuffer(CULL_UNIFORM_BYTES, UNIFORM | COPY_DST);
       s.cullGroup = group(this.layouts.cl, s.cull, s.records, s.visibleIndices, s.draw);
-      s.drawGroup = group(this.layouts.sc, s.records, s.visibleIndices); s.shadowGroup = group(this.layouts.mi, s.records);
+      s.drawGroup = group(this.layouts.sc, s.records, s.visibleIndices); s.shadowGroup = group(this.layouts.ss, s.records, s.cull);
       s.words = null;
       this.writeScatterDraw(s);
     }

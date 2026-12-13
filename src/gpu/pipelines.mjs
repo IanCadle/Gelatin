@@ -2,7 +2,7 @@
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
 import { extractFieldUniforms } from './pbr-baker.mjs';
 import {
-  SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
+  SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_RANGE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
   WATER_WGSL, GLASS_WGSL, GLASS_SKINNED_WGSL, CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,
   SSR_WGSL, TAA_WGSL, BLOOM_WGSL, COMPOSITE_AGX_WGSL, PICK_MESH_WGSL, PICK_SKINNED_WGSL, PICK_SCATTER_WGSL, buildCustomFieldPbrWgsl,
 } from './shaders.mjs';
@@ -59,7 +59,7 @@ function createLayouts(device) {
       [VF, bU], [VF, bR], [F, t2], [F, d2], [F, sF], [F, dA], [F, sC], [F, t2], [F, sF],
       [F, bR], [F, bR], [F, bR], [F, tA], [F, tA], [F, sF], [F, tA], [F, tA], [F, bR], [F, bU], [F, dA],
     ]),
-    mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]),
+    mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]), ss: mk([[V, bR], [V, bU]]),
     fUni: mk([[F, bU]]),
     cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),
     sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
@@ -76,7 +76,7 @@ function describePipelines(device, layouts, msaa, swapFormat) {
   const vb1 = [VB_STD], vbC = [VB_STD, VB_COL], vbS = [VB_STD, VB_SKIN], vbSC = [VB_STD, VB_SKIN, VB_COL_SK];
   const mods = new Map(), mod = (code) => { let m = mods.get(code); if (!m) { m = d.createShaderModule({ code }); mods.set(code, m); } return m; };
   const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts;
-  const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms);
+  const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plShSc = pl(b.sh, b.ss);
   const plP = pl(b.mainScene, b.mi), plPS = pl(b.mainScene, b.ms), plPSc = pl(b.mainScene, b.sc);
   const plTr = pl(b.tr, b.mi), plTrS = pl(b.tr, b.ms), plBl = pl(b.bl), plCl = pl(b.cl);
   const plPk = pl(b.pk, b.mi), plPkS = pl(b.pk, b.ms), plPkSc = pl(b.pk, b.sc);
@@ -104,8 +104,8 @@ function describePipelines(device, layouts, msaa, swapFormat) {
     shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ds: dsSh }),
     shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbS, c: 'back', ff: 'cw', ds: dsSh }),
     shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbS, t: [], ds: dsSh }),
-    shScO: rp(plSh, SHADOW_SCATTER_WGSL, 'vs_shadow_scatter', null, { vb: vb1, c: 'back', ds: dsSh }),
-    shScC: rp(plSh, SHADOW_SCATTER_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
+    shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vb1, c: 'back', ds: dsSh }),
+    shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vb1, t: [], ds: dsSh }),
     sky: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky', { ds: dsEq, m: 1 }),
     pO: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
     pOCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
