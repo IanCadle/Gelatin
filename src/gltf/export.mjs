@@ -1,6 +1,6 @@
 // GLB export: a Gelatin scene, a loaded asset or a bare mesh as one GLB 2.0 file.
 
-import { encodePNG, entryTransform, eulerToQuat, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter } from '../core/index.mjs';
+import { encodePNG, entryTransform, eulerToQuat, findMaterial, mat4, normalizeMaterial, parseColorLinear, quatNormalize, unpackCompactScatter, vec3, warnUnknownKeys } from '../core/index.mjs';
 import { invertOrNull, isNearIdentityMatrix, quatFromToUnit } from '../anim/math.mjs';
 import { HANDLED_MATERIAL_EXTS } from './import.mjs';
 import { isKTX2, toUint8View } from './ktx2.mjs';
@@ -8,6 +8,8 @@ import {
   COMPONENT_TYPES, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GLB_VERSION, IS_LITTLE_ENDIAN, PRIMITIVE_MODES, TYPE_COMPONENTS,
   detectImageMimeType, textEncoder,
 } from './read.mjs';
+
+const EXPORT_OPTIONS = new Set(['generator', 'copyright', 'sceneName', 'includeHidden']);
 
 const TARGET_ARRAY_BUFFER = 34962;
 const TARGET_ELEMENT_ARRAY_BUFFER = 34963;
@@ -226,7 +228,8 @@ function writeTransformToGltfNode(glNode, { pos, rot, quat, scale, matrix }, for
     if (!t && !r && !s || !matricesClose(matrix, trsMat, 1e-4)) {
       const { pos: p, quat: q, scale: k } = mat4.decompose(matrix);
       if (!forceTRS && !matricesClose(matrix, mat4.compose(p, q, k), 1e-4)) {
-        if (!isNearIdentityMatrix(matrix)) glNode.matrix = Array.from(matrix);
+        glNode.matrix = Array.from(matrix);
+        console.warn(`[Gelatin4/gltf] exportGLB: node "${glNode.name}" is sheared, which glTF does not allow; other programs may draw it without the shear.`);
         return;
       }
       [t, r, s] = [p, q, k];
@@ -250,6 +253,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   if (!sceneOrAsset || typeof sceneOrAsset !== 'object') {
     throw new TypeError('exportGLB requires a Gelatin scene or asset descriptor');
   }
+  warnUnknownKeys(opts, EXPORT_OPTIONS, 'exportGLB options');
 
   // Unwrap loadGLB() result or accept bare mesh / scene descriptor
   const src = sceneOrAsset.scene && Array.isArray(sceneOrAsset.scene.objects)
@@ -257,6 +261,9 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     : sceneOrAsset;
 
   const isBareMesh = Boolean(src.positions && !Array.isArray(src.objects));
+  if (!isBareMesh && ![src.objects, src.scatterLayers, src.nodes].some(Array.isArray)) {
+    throw new TypeError('exportGLB found nothing to export: pass a scene from createScene() or loadGLB(), or a mesh');
+  }
   const inputObjects = isBareMesh
     ? [{ id: src.name ?? 'mesh_0', mesh: src, materialIndex: 0 }]
     : (src.objects ?? []);
@@ -265,7 +272,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const inputAnimations = Array.isArray(src.animations) ? [...src.animations] : (Array.isArray(sceneOrAsset.animations) ? [...sceneOrAsset.animations] : []);
   const inputTextures = Array.isArray(src.textures) ? [...src.textures] : (Array.isArray(sceneOrAsset.textures) ? [...sceneOrAsset.textures] : []);
   const inputNodes = Array.isArray(src.nodes) ? src.nodes : (Array.isArray(sceneOrAsset.nodes) ? sceneOrAsset.nodes : null);
-  const inputScatter = Array.isArray(src.scatterLayers) ? src.scatterLayers : (Array.isArray(src.scatters) ? src.scatters : []);
+  const inputScatter = Array.isArray(src.scatterLayers) ? src.scatterLayers : [];
   const inputLights = Array.isArray(src.lights) ? src.lights : (Array.isArray(sceneOrAsset.lights) ? sceneOrAsset.lights : []);
   const inputCameras = Array.isArray(src.cameras) ? src.cameras : (Array.isArray(sceneOrAsset.cameras) ? sceneOrAsset.cameras : []);
 
@@ -387,12 +394,6 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const allMaterials = [];
 
   function registerMaterial(matObj) {
-    if (!matObj || typeof matObj !== 'object') {
-      if (allMaterials.length === 0) {
-        allMaterials.push({ name: 'default' });
-      }
-      return 0;
-    }
     if (materialMap.has(matObj)) return materialMap.get(matObj);
     const idx = allMaterials.length;
     allMaterials.push(matObj);
@@ -400,26 +401,70 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return idx;
   }
 
-  for (const m of inputMaterials) registerMaterial(m);
+  inputMaterials.forEach((m, i) => { allMaterials.push(m); if (!materialMap.has(m)) materialMap.set(m, i); });
 
-  function resolveObjectMaterialIndex(obj) {
-    if (typeof obj.materialIndex === 'number' && obj.materialIndex >= 0 && obj.materialIndex < allMaterials.length) {
-      return obj.materialIndex;
+  // The same choice the renderers make: the object's own material, else the listed one, else the first in the scene.
+  const plain = { name: 'default' };
+  function materialIndexOf(obj, what) {
+    const ref = obj.material ?? obj.materialIndex;
+    if (ref && typeof ref === 'object') return registerMaterial(ref);
+    const found = findMaterial({ materials: inputMaterials }, ref ?? 0);
+    if (!found && ref != null && !(ref === 0 && inputMaterials.length === 0)) {
+      console.warn(`[Gelatin4/gltf] exportGLB: ${what} uses material ${JSON.stringify(ref)}, which is not in the scene; exporting it with the default material.`);
     }
-    if (typeof obj.material === 'number' && obj.material >= 0 && obj.material < allMaterials.length) {
-      return obj.material;
-    }
-    if (obj.material && typeof obj.material === 'object') {
-      return registerMaterial(obj.material);
-    }
-    return registerMaterial(null);
+    return registerMaterial(found ?? plain);
   }
 
-  // Ensure every visible object & scatter material is registered before exporting glMaterials
-  const objectMatIndices = inputObjects.map((obj) => (
-    obj && (obj.visible !== false || opts.includeHidden) ? resolveObjectMaterialIndex(obj) : -1
-  ));
-  const scatterMatIndices = inputScatter.map(resolveObjectMaterialIndex);
+  // Hidden things are left out, unless asked for.
+  function shown(entry, what) {
+    if (!entry?.mesh) {
+      console.warn(`[Gelatin4/gltf] exportGLB: ${what} has no mesh and is left out.`);
+      return false;
+    }
+    const { positions, indices } = entry.mesh;
+    let broken = positions?.length >= 3 && positions.length % 3 === 0 ? null : 'has no list of positions, three numbers each';
+    for (let k = 0; !broken && k < positions.length; k++) if (!Number.isFinite(positions[k])) broken = `has a position that is not a number (${positions[k]} at ${k})`;
+    for (let k = 0; !broken && k < indices?.length; k++) if (!(indices[k] * 3 < positions.length)) broken = `has index ${indices[k]}, but only ${positions.length / 3} vertices`;
+    if (broken) throw new Error(`exportGLB: the mesh of ${what} ${broken}`);
+    if (entry.visible !== false || opts.includeHidden) return true;
+    console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden ${what} (visible: false; pass opts.includeHidden: true to export).`);
+    return false;
+  }
+
+  // Every material has to be known before they are written
+  const exported = [];
+  inputObjects.forEach((obj, i) => {
+    const what = `object "${obj?.id ?? obj?.name ?? i}"`;
+    if (shown(obj, what)) exported.push({ obj, matIdx: materialIndexOf(obj, what) });
+  });
+  const scatter = [];
+  inputScatter.forEach((sl, i) => {
+    const what = `scatter layer "${sl?.id ?? i}"`;
+    if (!shown(sl, what)) return;
+    const own = sl.material !== undefined || sl.materialIndex !== undefined ? materialIndexOf(sl, what) : null;
+    if (sl.instanceTransforms?.translations) {
+      scatter.push({ sl, matIdx: own ?? materialIndexOf({}, what), transforms: sl.instanceTransforms });
+      return;
+    }
+    // Each record can name a material of its own; instances in one node share one, so there is a node for each.
+    const groups = new Map();
+    for (const r of Array.isArray(sl.records) ? sl.records : sl.records ? unpackCompactScatter(sl.records) : []) {
+      const matIdx = r.materialId > 0 || own === null ? materialIndexOf({ materialIndex: r.materialId ?? 0 }, what) : own;
+      if (!groups.has(matIdx)) groups.set(matIdx, []);
+      groups.get(matIdx).push(r);
+    }
+    for (const [matIdx, recs] of groups) {
+      scatter.push({
+        sl,
+        matIdx,
+        transforms: {
+          translations: Float32Array.from(recs.flatMap((r) => r.pos ?? [0, 0, 0])),
+          rotations: Float32Array.from(recs.flatMap((r) => r.quat ?? (r.rot ? eulerToQuat(...r.rot) : [0, 0, 0, 1]))),
+          scales: Float32Array.from(recs.flatMap((r) => Array(3).fill(r.scale ?? 1))),
+        },
+      });
+    }
+  });
 
   // A glTF texture slot for `ref`, or null when its image cannot be written.
   function textureSlot(ref, m, extra = {}) {
@@ -638,15 +683,12 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         }
       }
 
-      // Accept both `mesh.targets` (glTF importer) and `mesh.morphTargets` (hand-built)
-      const rawTargets = (Array.isArray(mesh.targets) && mesh.targets.length > 0)
-        ? mesh.targets
-        : (Array.isArray(mesh.morphTargets) && mesh.morphTargets.length > 0 ? mesh.morphTargets : null);
+      const rawTargets = mesh.morphTargets?.length > 0 ? mesh.morphTargets : null;
       let targets = null;
       if (rawTargets) {
         targets = rawTargets.map((t) => {
           const gt = {};
-          const pdSrc = t.positionDeltas ?? t.positions;
+          const pdSrc = t.positions;
           if (pdSrc) {
             const pd = pdSrc instanceof Float32Array ? pdSrc : new Float32Array(pdSrc);
             gt.POSITION = builder.addAccessor(pd, {
@@ -656,7 +698,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
               includeMinMax: true,
             });
           }
-          const ndSrc = t.normalDeltas ?? t.normals;
+          const ndSrc = t.normals;
           if (ndSrc) {
             const nd = ndSrc instanceof Float32Array ? ndSrc : new Float32Array(ndSrc);
             gt.NORMAL = builder.addAccessor(nd, {
@@ -665,7 +707,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
               target: TARGET_ARRAY_BUFFER,
             });
           }
-          const tdSrc = t.tangentDeltas ?? t.tangents;
+          const tdSrc = t.tangents;
           if (tdSrc) {
             const td = tdSrc instanceof Float32Array ? tdSrc : new Float32Array(tdSrc);
             gt.TANGENT = builder.addAccessor(td, {
@@ -679,9 +721,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       }
 
       let mode = PRIMITIVE_MODES.TRIANGLES;
-      if (typeof mesh.primitiveMode === 'number') {
-        mode = mesh.primitiveMode;
-      } else if (mesh.topology === 'point-list') {
+      if (mesh.topology === 'point-list') {
         mode = PRIMITIVE_MODES.POINTS;
       } else if (mesh.topology === 'line-list') {
         mode = PRIMITIVE_MODES.LINES;
@@ -787,20 +827,25 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       animatedNodeSet.has(glNodes.length),
     );
     const skin = skinIndexOf(obj);
-    if (skin !== undefined) glNode.skin = skin;
+    if (skin !== undefined) {
+      glNode.skin = skin;
+      placeSkin(skin, obj);
+    }
     if (obj.morphWeights?.length) glNode.weights = Array.from(obj.morphWeights);
     return addNode(glNode);
   }
 
-  const exported = [];
-  inputObjects.forEach((obj, i) => {
-    if (!obj || !obj.mesh) return;
-    if (obj.visible === false && !opts.includeHidden) {
-      console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden object "${obj.id ?? obj.name ?? i}" (visible: false; pass opts.includeHidden: true to export).`);
-      return;
+  // glTF puts a skinned mesh where its joints are and ignores the node that holds it, so the joints have to carry the placement.
+  const skinPlacement = new Map();
+  function placeSkin(index, obj) {
+    const skin = inputSkins[index], world = entryTransform(obj).matrix;
+    const matrix = skin?.invMeshMatrix ? mat4.multiply(world, skin.invMeshMatrix) : world;
+    if (!skinPlacement.has(index)) skinPlacement.set(index, matrix);
+    else if (!matricesClose(skinPlacement.get(index), matrix)) {
+      console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" shares its skeleton with one that stands elsewhere; glTF draws both in the same place. Give each its own skin.`);
     }
-    exported.push({ obj, matIdx: objectMatIndices[i] });
-  });
+  }
+
   const sourceNodes = inputNodes ?? [];
   const onNode = sourceNodes.map(() => []);
   const ownNode = [];
@@ -843,7 +888,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     else if (typeof n.camera === 'number') {
       console.warn(`[Gelatin4/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
     }
-    if (n.weights?.length > 0) glNode.weights = Array.from(n.weights);
+    // Where a clip plays, the object holds the weights of the moment and the node those at rest.
+    const posed = inputAnimations.some((a) => a?.tracks?.some((t) => t.path === 'weights' && t.targetNode === i));
+    const weights = posed ? n.weights : inPlace[0]?.obj.morphWeights ?? n.weights;
+    if (weights?.length > 0) glNode.weights = Array.from(weights);
     addNode(glNode);
   });
   for (const { entry, i, world } of moved) {
@@ -854,52 +902,14 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   for (const entry of ownNode) addObjectNode(entry);
 
   // 7. Export scatter layers via EXT_mesh_gpu_instancing
-  for (let s = 0; s < inputScatter.length; s++) {
-    const sl = inputScatter[s];
-    if (!sl?.mesh) continue;
-    let translations = sl.instanceTransforms?.translations ?? null;
-    let rotations = sl.instanceTransforms?.rotations ?? null;
-    let scales = sl.instanceTransforms?.scales ?? null;
-
-    if (!translations) {
-      const recs = Array.isArray(sl.records) ? sl.records : sl.records ? unpackCompactScatter(sl.records) : [];
-      const count = recs.length;
-      if (count === 0) continue;
-      translations = new Float32Array(count * 3);
-      rotations = new Float32Array(count * 4);
-      scales = new Float32Array(count * 3);
-      for (let k = 0; k < count; k++) {
-        const r = recs[k];
-        const p = r.pos ?? [0, 0, 0];
-        const q = r.quat ?? (r.rot ? eulerToQuat(r.rot[0], r.rot[1], r.rot[2]) : [0, 0, 0, 1]);
-        const sc = r.scale ?? 1.0;
-        translations[k * 3] = p[0]; translations[k * 3 + 1] = p[1]; translations[k * 3 + 2] = p[2];
-        rotations[k * 4] = q[0]; rotations[k * 4 + 1] = q[1]; rotations[k * 4 + 2] = q[2]; rotations[k * 4 + 3] = q[3];
-        scales[k * 3] = sc; scales[k * 3 + 1] = sc; scales[k * 3 + 2] = sc;
-      }
-    }
-
-    const prim = buildPrimitiveFromMesh(sl.mesh, scatterMatIndices[s]);
+  scatter.forEach(({ sl, matIdx, transforms }, s) => {
+    const prim = buildPrimitiveFromMesh(sl.mesh, matIdx);
     const meshIdx = glMeshes.length;
     glMeshes.push({ name: sl.id ?? `scatter_mesh_${s}`, primitives: [prim] });
 
-    const instAttrs = {
-      TRANSLATION: builder.addAccessor(
-        translations instanceof Float32Array ? translations : new Float32Array(translations),
-        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC3' },
-      ),
-    };
-    if (rotations) {
-      instAttrs.ROTATION = builder.addAccessor(
-        rotations instanceof Float32Array ? rotations : new Float32Array(rotations),
-        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC4' },
-      );
-    }
-    if (scales) {
-      instAttrs.SCALE = builder.addAccessor(
-        scales instanceof Float32Array ? scales : new Float32Array(scales),
-        { componentType: COMPONENT_TYPES.FLOAT, type: 'VEC3' },
-      );
+    const instAttrs = {};
+    for (const [name, values, type] of [['TRANSLATION', transforms.translations, 'VEC3'], ['ROTATION', transforms.rotations, 'VEC4'], ['SCALE', transforms.scales, 'VEC3']]) {
+      if (values) instAttrs[name] = builder.addAccessor(Float32Array.from(values), { componentType: COMPONENT_TYPES.FLOAT, type });
     }
 
     extensionsUsed.add('EXT_mesh_gpu_instancing');
@@ -923,7 +933,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     } else {
       addNode(glNode);
     }
-  }
+  });
 
   // Helper to ensure referenced node indices exist (supports scenes created without explicit `scene.nodes`)
   function ensureNodeIndex(ref, fallbackNamePrefix = 'joint') {
@@ -982,7 +992,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       } else {
         idx = ensureNodeIndex(j, 'joint');
       }
-      if (skin.jointNames?.[ji] && glNodes[idx] && (!glNodes[idx].name || glNodes[idx].name.startsWith('joint_'))) {
+      if (skin.jointNames?.[ji] && glNodes[idx] && (!glNodes[idx].name || String(glNodes[idx].name).startsWith('joint_'))) {
         glNodes[idx].name = skin.jointNames[ji];
         nodeNameToIndex.set(skin.jointNames[ji], idx);
       }
@@ -1011,6 +1021,16 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       name: skin.name ?? `skin_${si}`,
       joints: jointIndices,
     };
+
+    // Joints that nothing else holds go under a node with the placement of the mesh.
+    const placement = isImportedHierarchy ? null : skinPlacement.get(si);
+    const root = skin.rootMatrix && placement ? mat4.multiply(placement, skin.rootMatrix) : placement;
+    if (root && !isNearIdentityMatrix(root)) {
+      const held = new Set(glNodes.flatMap((n) => n.children ?? []));
+      const holder = { name: `${glSkin.name}_root`, children: [...new Set(jointIndices)].filter((j) => !held.has(j)) };
+      writeTransformToGltfNode(holder, { matrix: root });
+      addNode(holder);
+    }
 
     const skelRef = skin.skeletonRoot;
     if (skelRef !== undefined && skelRef !== null && (typeof skelRef !== 'number' || skelRef >= 0)) {
@@ -1111,54 +1131,47 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // 10. Export optional KHR_lights_punctual lights (spot cones + direction rotation)
   const glLights = [];
-  for (let li = 0; li < inputLights.length; li++) {
-    const light = inputLights[li];
-    if (!light) continue;
-    const type = light.type ?? 'point';
-    if (type !== 'directional' && type !== 'point' && type !== 'spot') continue;
-
+  inputLights.forEach((light, li) => {
+    if (!light || light.enabled === false) return;
+    // The names and defaults are those of the renderer, in src/gpu/light-pack.mjs.
+    const name = light.id ?? light.name ?? `light_${li}`;
+    const given = light.dir ?? light.direction;
+    const type = light.type ? String(light.type).toLowerCase() : given ? 'spot' : 'point';
+    if (!['directional', 'point', 'spot'].includes(type)) {
+      console.warn(`[Gelatin4/gltf] exportGLB: light "${name}" has the unsupported type "${light.type}" and is left out.`);
+      return;
+    }
     const lightDef = {
-      name: light.id ?? light.name ?? `light_${li}`,
+      name,
       type,
-      color: parseColorLinear(light.color, [1, 1, 1], `light "${light.id ?? li}"`),
-      intensity: light.intensity ?? 1.0,
+      color: parseColorLinear(light.color, [1, 0.85, 0.55], `light "${name}"`),
+      intensity: light.intensity ?? light.power ?? 10,
+      ...(light.range > 0 && Number.isFinite(light.range) && type !== 'directional' ? { range: light.range } : {}),
     };
-    if (light.range !== undefined && light.range !== null) {
-      lightDef.range = light.range;
-    }
     if (type === 'spot') {
-      const inner = light.spot?.innerConeAngle ?? light.innerCone ?? light.innerConeAngle;
-      const outer = light.spot?.outerConeAngle ?? light.outerCone ?? light.outerConeAngle ?? light.angle;
-      const spotObj = {};
-      if (typeof inner === 'number' && Number.isFinite(inner)) spotObj.innerConeAngle = inner;
-      if (typeof outer === 'number' && Number.isFinite(outer)) spotObj.outerConeAngle = outer;
-      if (Object.keys(spotObj).length > 0) lightDef.spot = spotObj;
+      const outer = light.outerCone ?? light.outerAngle ?? light.spot?.outerConeAngle ?? light.angle ?? 0.45;
+      const inner = light.innerCone ?? light.innerAngle ?? light.spot?.innerConeAngle ?? outer * 0.65;
+      lightDef.spot = { innerConeAngle: inner, outerConeAngle: outer };
     }
-    const lightIdx = glLights.length;
-    glLights.push(lightDef);
     extensionsUsed.add('KHR_lights_punctual');
+    const extension = { light: glLights.push(lightDef) - 1 };
 
-    const attachNode = typeof light.nodeIndex === 'number' && glNodes[light.nodeIndex]
-      ? glNodes[light.nodeIndex]
-      : null;
-    if (attachNode) {
-      attachNode.extensions = { ...(attachNode.extensions ?? {}), KHR_lights_punctual: { light: lightIdx } };
+    // An imported light stays on its node for as long as it is still where that node puts it. glTF lights shine along -Z.
+    const pos = Array.from(light.pos ?? light.position ?? [0, 5, 0]);
+    const dir = quatFromToUnit([0, 0, -1], vec3.normalize(given ?? [0, -1, 0]));
+    const placement = mat4.compose(pos, type === 'point' ? [0, 0, 0, 1] : dir, [1, 1, 1]);
+    const shines = (m) => (type === 'point' ? [0, 0, 0] : vec3.normalize([m[8], m[9], m[10]]));
+    const here = (m) => [0, 0, 0, 0, 0, 0, 0, 0, ...shines(m), 0, m[12], m[13], m[14], 1];
+    const node = sourceNodes[light.nodeIndex];
+    if (node && matricesClose(here(node.worldMatrix), here(placement))) {
+      const host = glNodes[light.nodeIndex];
+      host.extensions = { ...host.extensions, KHR_lights_punctual: extension };
     } else {
-      const lNode = {
-        name: lightDef.name,
-        extensions: { KHR_lights_punctual: { light: lightIdx } },
-      };
-      const pos = light.pos ?? light.position;
-      if (pos) lNode.translation = [pos[0], pos[1], pos[2]];
-      const dir = light.dir ?? light.direction;
-      if ((type === 'spot' || type === 'directional') && Array.isArray(dir) && dir.length >= 3) {
-        const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
-        const q = quatFromToUnit([0, 0, -1], [dir[0] / len, dir[1] / len, dir[2] / len]); // glTF lights shine along -Z
-        if (!isNearIdentityQuat(q)) lNode.rotation = [q[0], q[1], q[2], q[3]];
-      }
-      glNodes.push(lNode);
+      const own = { name, extensions: { KHR_lights_punctual: extension } };
+      writeTransformToGltfNode(own, { matrix: placement });
+      glNodes.push(own);
     }
-  }
+  });
 
   // 11. Determine scene root nodes (all nodes not referenced as a child of another node)
   const childSet = new Set();
@@ -1178,6 +1191,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     asset: {
       version: '2.0',
       generator: opts.generator ?? 'Gelatin 4 glTF 2.0 Exporter',
+      ...(opts.copyright ? { copyright: String(opts.copyright) } : {}),
     },
     scene: 0,
     scenes: [{ name: opts.sceneName ?? 'Scene', nodes: rootNodes }],

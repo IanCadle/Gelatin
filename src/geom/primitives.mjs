@@ -4,33 +4,9 @@
 
 import { buildMeshData } from './derivatives.mjs';
 
-/**
- * Full escape hatch for arbitrary LLM/procedural geometry.
- * Automatically fills missing normals, triplanar UVs, and surface derivatives unless disabled.
- */
-export function raw({
-  positions,
-  normals = null,
-  uvs = null,
-  attributes = null,
-  indices = null,
-  computeDerivatives = true,
-  sourceTag = undefined,
-}) {
-  return buildMeshData({
-    positions,
-    normals,
-    uvs,
-    attributes,
-    indices,
-    computeDerivatives,
-    sourceTag,
-  });
-}
-
 function assertPosNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
-    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a positive finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
 }
 
@@ -41,7 +17,7 @@ function ringAngle(i, n) {
 
 function assertNonNegNum(v, name, fn) {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    throw new RangeError(`${fn}: "${name}" must be a non-negative finite number, got ${typeof v === 'number' ? v : JSON.stringify(v)}`);
   }
 }
 
@@ -80,10 +56,10 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
       const base = positions.length / 3;
       const { r, u, f, hr, hu, hf } = face;
       const corners = [
-        [-1, -1, 0, 0],
-        [ 1, -1, 1, 0],
-        [ 1,  1, 1, 1],
-        [-1,  1, 0, 1],
+        [-1, -1, 0, 1],
+        [ 1, -1, 1, 1],
+        [ 1,  1, 1, 0],
+        [-1,  1, 0, 0],
       ];
       for (const [sr, su, tu, tv] of corners) {
         positions.push(
@@ -157,7 +133,7 @@ export function bevelBox(w = 1, h = 1, d = 1, bevel = 0.04, bevelSegs = 2) {
         // Projected face-local metric UVs (no stretching across bevel)
         const localR = px * r[0] + py * r[1] + pz * r[2];
         const localU = px * u[0] + py * u[1] + pz * u[2];
-        uvs.push((localR + hr) / Math.max(hr * 2, 1e-5), (localU + hu) / Math.max(hu * 2, 1e-5));
+        uvs.push((localR + hr) / (hr * 2), (hu - localU) / (hu * 2));
 
         // Analytical curvature highlight on fillets & 3-way corners
         const maxAxis = Math.max(Math.abs(nx), Math.abs(ny), Math.abs(nz));
@@ -221,7 +197,7 @@ export function sphere(r = 0.5, widthSegs = 32, heightSegs = 20) {
 
       positions.push(r * nx, r * ny, r * nz);
       normals.push(nx, ny, nz);
-      uvs.push(u, 1 - v);
+      uvs.push(u, v);
       attrs.push(0.28, 1.0, 0.0, 1.0);
     }
   }
@@ -315,7 +291,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const nr = Math.sin(a);
       const ny = -Math.cos(a);
       const curv = k === 0 ? 0.15 : 0.78;
-      prevList.push(pushRing(rad, y, nr, ny, (y + halfH) / Math.max(h, 1e-5), curv));
+      prevList.push(pushRing(rad, y, nr, ny, (halfH - y) / h, curv));
     }
     // Top bevel from (rTop, +halfH - b) curving to (rTop - b, +halfH)
     for (let k = 0; k <= bSegs; k++) {
@@ -325,14 +301,14 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const nr = Math.cos(a);
       const ny = Math.sin(a);
       const curv = k === bSegs ? 0.15 : 0.78;
-      prevList.push(pushRing(rad, y, nr, ny, (y + halfH) / Math.max(h, 1e-5), curv));
+      prevList.push(pushRing(rad, y, nr, ny, (halfH - y) / h, curv));
     }
     for (let k = 0; k < prevList.length - 1; k++) {
       stitchRings(prevList[k], prevList[k + 1]);
     }
   } else {
-    const r0 = pushRing(rBot, -halfH, sideNr, sideNy, 0, 0.25);
-    const r1 = pushRing(rTop, halfH, sideNr, sideNy, 1, 0.25);
+    const r0 = pushRing(rBot, -halfH, sideNr, sideNy, 1, 0.25);
+    const r1 = pushRing(rTop, halfH, sideNr, sideNy, 0, 0.25);
     stitchRings(r0, r1, rBot, rTop);
   }
 
@@ -350,7 +326,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capBotR * st, -halfH, capBotR * ct);
       normals.push(0, -1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
       attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
@@ -372,7 +348,7 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0) {
       const st = Math.sin(theta), ct = Math.cos(theta);
       positions.push(capTopR * st, halfH, capTopR * ct);
       normals.push(0, 1, 0);
-      uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
+      uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
       attrs.push(beveled ? 0.2 : 0.65, 1.0, 0.0, 1.0);
     }
     for (let i = 0; i < s; i++) {
@@ -414,7 +390,7 @@ export function torus(majorR = 0.5, minorR = 0.15, majorSegs = 40, minorSegs = 2
       const radial = majorR + minorR * ct;
       positions.push(radial * sp, minorR * st, radial * cp);
       normals.push(ct * sp, st, ct * cp);
-      uvs.push(u, v);
+      uvs.push(u, 1 - v);
 
       // Outer rim (ct = +1) is doubly convex; inner hole (ct = -1) is saddle-concave with subtle AO
       const curv = Math.min(1, Math.max(0.05, 0.42 + 0.28 * ct));
