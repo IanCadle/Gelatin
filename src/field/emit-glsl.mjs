@@ -3,7 +3,7 @@
 
 import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
-const GLSL_TYPE = Object.freeze({
+const GLSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'float',
   vec2: 'vec2',
   vec3: 'vec3',
@@ -55,7 +55,7 @@ const GLSL_HELPER_ORDER = [
   'repeat',
 ];
 
-const GLSL_HELPERS = Object.freeze({
+const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
   pow2_f32: `float g4_pow2_f32(float x) { return x * x; }`,
   pow2_vec2: `vec2 g4_pow2_vec2(vec2 x) { return x * x; }`,
   pow2_vec3: `vec3 g4_pow2_vec3(vec3 x) { return x * x; }`,

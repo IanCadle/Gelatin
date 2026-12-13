@@ -257,7 +257,7 @@ function mapVec3(a, b, c, fn) {
   return out;
 }
 
-export const FIELD_JS_RUNTIME = Object.freeze({
+export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   // Scalar helpers
   mod: s_mod,
   fract: s_fract,
@@ -381,7 +381,7 @@ function jsNum(n) {
   return String(n);
 }
 
-const BUILTIN_INPUT_KEYS = new Set([...Object.keys(INPUT_TYPES), 'position', 'uniforms']);
+const BUILTIN_INPUT_KEYS = /* @__PURE__ */ (() => new Set([...Object.keys(INPUT_TYPES), 'position', 'uniforms']))();
 
 function emitJsNode(node, ref, mode) {
   const a = node.args.map(ref);

@@ -115,10 +115,11 @@ const sameMaterial = (a, b) => {
 
 // Copied to the entry as given. The last three are read by the scene linter.
 const ADD_EXTRAS = ['userData', 'sharedPickId', 'skinIndex', 'nodeIndex', 'meshIndex', 'primitiveIndex', 'allowOverlap', 'isGround', 'floatingAllowed'];
-const ADD_KEYS = /* @__PURE__ */ new Set([
+// A spread keeps a pure call alive in bundlers unless it is inside a function.
+const ADD_KEYS = /* @__PURE__ */ (() => new Set([
   'pos', 'rot', 'quat', 'scale', 'matrix', 'layer', 'castShadow', 'receiveShadow', 'visible',
   'pickId', 'name', 'morphWeights', 'sourceTag', ...ADD_EXTRAS,
-]);
+]))();
 const REMOVED_ADD_KEYS = { tags: 'userData', meta: 'userData', bounds: 'Bounds belong to the mesh: set mesh.bounds.' };
 const SCATTER_KEYS = ['pickId', 'name', 'boundsRadius', 'maxDistance', 'castShadow', 'visible', 'userData', 'nodeIndex', 'instanceTransforms'];
 const MATERIAL_SETS_CUTOFF = 'Set alphaCutoff on the material.';
