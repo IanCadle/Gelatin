@@ -556,6 +556,7 @@ export function transformMesh(mesh, matrix) {
   // Moves of a point are turned and stretched, not shifted; moves of a normal shrink with the normal
   for (const t of out.morphTargets ?? []) {
     if (t.positions) t.positions = addTurned(linear, t.positions, new Float32Array(vc * 3));
+    if (t.tangents) t.tangents = addTurned(linear, t.tangents, new Float32Array(vc * 3));
     if (t.normals) t.normals = addTurned(cofactor, t.normals, new Float32Array(vc * 3)).map((d, i) => d / (lengthAt(out.normals, i - (i % 3)) || 1));
   }
   for (let o = 0; o < vc * 3; o += 3) {

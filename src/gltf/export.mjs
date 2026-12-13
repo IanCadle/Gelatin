@@ -688,7 +688,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       if (rawTargets) {
         targets = rawTargets.map((t) => {
           const gt = {};
-          const pdSrc = t.positionDeltas ?? t.positions;
+          const pdSrc = t.positions;
           if (pdSrc) {
             const pd = pdSrc instanceof Float32Array ? pdSrc : new Float32Array(pdSrc);
             gt.POSITION = builder.addAccessor(pd, {
@@ -698,7 +698,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
               includeMinMax: true,
             });
           }
-          const ndSrc = t.normalDeltas ?? t.normals;
+          const ndSrc = t.normals;
           if (ndSrc) {
             const nd = ndSrc instanceof Float32Array ? ndSrc : new Float32Array(ndSrc);
             gt.NORMAL = builder.addAccessor(nd, {
@@ -707,7 +707,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
               target: TARGET_ARRAY_BUFFER,
             });
           }
-          const tdSrc = t.tangentDeltas ?? t.tangents;
+          const tdSrc = t.tangents;
           if (tdSrc) {
             const td = tdSrc instanceof Float32Array ? tdSrc : new Float32Array(tdSrc);
             gt.TANGENT = builder.addAccessor(td, {

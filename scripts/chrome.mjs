@@ -102,7 +102,9 @@ export async function openChrome({ cpu = false, width = 1280, height = 720, unca
   try {
     let address;
     for (const end = Date.now() + 30000; !address;) {
-      const file = path.join(userDir, 'DevToolsActivePort'), m = fs.existsSync(file) && /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(fs.readFileSync(file, 'utf8'));
+      let written = '';
+      try { written = fs.readFileSync(path.join(userDir, 'DevToolsActivePort'), 'utf8'); } catch { /* not there yet, or Chrome is still writing it */ }
+      const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(written);
       if (m) address = `ws://127.0.0.1:${m[1]}${m[2]}`;
       else if (Date.now() > end || proc.exitCode !== null) throw new Error(`Chrome did not start. ${stderr}`);
       else await sleep(50);

@@ -85,7 +85,7 @@ test('a lost graphics card is reported by inspect(), pickAt() and getTelemetry()
 test('a range of sun shadows that is not known is null, not true', async () => {
   const sw = await mount('software'), seen = sw.inspect();
   assert.deepEqual(seen.objects.map((o) => o.inShadowRange), [null, null]);
-  assert.match(seen.unknown.inShadowRange, /software/);
+  assert.match(seen.unknown.inShadowRange, /no sun shadow/);
   sw.dispose();
   const gpu = await mount('webgpu');
   assert.equal(gpu.inspect().objects[0].inShadowRange, true);
@@ -262,8 +262,8 @@ test('drawLines() draws, replaces and takes away lines', async () => {
 
   const s = await mount('software');
   warnings.length = 0;
-  assert.equal(s.drawLines('path', [[0, 0, 0], [1, 0, 0]]), false);
-  assert.ok(warnings.some((w) => /drawLines\(\) needs WebGPU or WebGL 2/.test(w)));
+  assert.equal(s.drawLines('path', [[0, 0, 0], [1, 0, 0]]), true);
+  assert.ok(warnings.some((w) => /software backend does not draw "topology": lines and points are not shown/.test(w)));
   s.dispose();
 });
 

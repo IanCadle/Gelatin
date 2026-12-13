@@ -37,7 +37,6 @@ export interface CameraState {
   projGL: Float32Array;
   viewProjReversedZ: Float32Array;
   viewProjGL: Float32Array;
-  frustumPlanes: Vec4[];
 }
 
 export interface CameraPose {
@@ -368,7 +367,7 @@ export interface ViewerHandle extends SceneEdits {
 
   /**
    * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
-   * WebGPU and WebGL 2; software warns and returns false.
+   * The software renderer keeps them in the scene but does not show them, and says so once.
    */
   drawLines(id: string, points: ReadonlyArray<Vec3Input> | NumericArray, opts?: {
     color?: ColorInput;
@@ -498,6 +497,22 @@ export interface CoverageReport {
   byId: Record<string, CoverageObjectReport>;
 }
 
+/** Numbers of the last frame of a fallback, with the names that `GpuTelemetry` gives them. */
+export interface FallbackTelemetry {
+  backend: 'webgl2' | 'software';
+  width: number;
+  height: number;
+  fps: number | null;
+  frameMsP50: number | null;
+  frameMsP95: number | null;
+  cpuSubmitMs: number;
+  drawCalls: number;
+  triangles: number;
+  totalInstances: number;
+  aovMode: AOVModeName;
+  deviceLost: boolean;
+}
+
 export interface WebGl2FallbackRenderer extends SceneEdits {}
 
 /** WebGL 2 fallback renderer. What it does not draw is named once in a warning. */
@@ -507,20 +522,31 @@ export declare class WebGl2FallbackRenderer {
   width: number;
   height: number;
 
+  /** The options of `mountViewer` that a renderer uses, such as `onDeviceLost`, go to the constructor or to `init`. */
   constructor(canvasOrOpts?: HTMLCanvasElement | Record<string, unknown> | null, opts?: Record<string, unknown>);
   init(canvas?: HTMLCanvasElement | null, opts?: Record<string, unknown>): Promise<this>;
+  readonly deviceLost: boolean;
+  readonly lightCount: number;
   capabilities(): Record<string, unknown>;
   setScene(scene: SceneSource): void;
   whenTexturesReady(): Promise<void>;
+  /** What could not be loaded since the last `setScene`. */
+  getLoadErrors(): GpuLoadError[];
+  /** Add a copy of `object`. False, with a warning that says why, when it cannot be added. */
   addObject(object: RenderObjectInput): boolean;
   removeObject(ref: string | number): boolean;
   setLights(lights?: readonly LightDesc[]): void;
+  updateLights(lights: readonly LightDesc[]): void;
+  updateLights(index: number, light: Partial<LightDesc>): boolean;
+  updateLight(index: number, light: Partial<LightDesc>): boolean;
+  /** Whether the sun's shadows reached this point in the last frame; null without a frame or a sun shadow. */
+  isInShadowRange(point: Vec3Input): boolean | null;
   setEnvironment(env: EnvironmentInput | PresetName): void;
-  setAOVMode(mode: AOVModeName | number): void;
+  setAOVMode(mode: AOVModeName | number): boolean;
   resize(width: number, height: number, dpr?: number): void;
   render(camera: RenderCameraInput, timeSec?: number): boolean;
   pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit>;
-  getTelemetry(): Record<string, unknown>;
+  getTelemetry(): FallbackTelemetry;
   dispose(): void;
 }
 
@@ -534,7 +560,6 @@ export declare function mountViewer(
 /** Register the `<gelatin-viewer>` Shadow-DOM Custom Element (safe no-op in SSR/Node). */
 export declare function defineGelatinElement(tagName?: string): (new () => GelatinViewerElement) | null;
 
-export declare function extractFrustumPlanes(m: NumericArray): Vec4[];
 export declare function resolveBounds(input: Bounds | MeshData | RenderSceneInput | readonly unknown[] | null | undefined): Bounds;
 /** Deterministic zero-GPU CPU software rasterizer for offline verification, stills, and AI visual checks. */
 export declare function renderSoftware(

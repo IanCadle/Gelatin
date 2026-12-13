@@ -188,21 +188,10 @@ export interface GltfMaterial extends MaterialInput {
   transmissionTexture?: GltfTextureRef;
 }
 
-export interface GltfMorphTarget {
-  positionDeltas: Float32Array | null;
-  normalDeltas: Float32Array | null;
-  tangentDeltas?: Float32Array | null;
-}
-
 /** An imported mesh primitive. */
 export interface GltfMeshData extends MeshData {
   name: string;
-  /** Second UV set, when the file has one. */
-  uvs1?: Float32Array;
   tangents?: Float32Array;
-  /** Vertex colours, 3 or 4 numbers per vertex. */
-  colors?: Float32Array;
-  targets?: GltfMorphTarget[];
   /** Rest weight of each morph target. */
   morphWeights?: Float32Array;
   /** Set for points and lines; absent for triangles. */

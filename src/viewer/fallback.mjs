@@ -1,8 +1,10 @@
 // What the WebGL 2 and software backends share: the list of what they leave out, how they read a scene, and live editing.
 import {
-  AOV_MODES, BUILTIN_TEXTURES, closestName, editMaterial, ENVIRONMENT_PRESETS, findObject, MATERIAL_KEYS, normalizeEnvironment,
-  normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId, unpackCompactScatter, vec3, warnOnce,
+  AOV_MODES, aovName, BUILTIN_TEXTURES, ENVIRONMENT_PRESETS, normalizeEnvironment, normalizeMaterial, normalizeTransform, resolveTextureLayer, stablePickId,
+  unpackCompactScatter, vec3, warnOnce, wornMaterial,
 } from '../core/index.mjs';
+import { FrameTimes } from '../gpu/frame-times.mjs';
+import { asScene, LiveScene, SceneEdits } from '../gpu/live-scene.mjs';
 import { resolveExternalTexSource } from '../gpu/pbr-baker.mjs';
 
 const WHAT = 'the plain numbers of the material are used', SMOOTH = 'the surface stays smooth', SKY = 'the sky colours light the scene';
@@ -37,6 +39,7 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   lights: [false, false, 'only the sun and the sky light the scene'],
   skinning: [true, false, 'the mesh keeps its rest pose'],
   morphWeights: [true, false, 'the mesh keeps its base shape'],
+  topology: [true, false, 'lines and points are not shown'],
   shadows: [true, false, 'nothing casts a shadow'],
   taa: [false, false, 'frames are not blended'],
 });
@@ -60,23 +63,18 @@ const warnEnvironment = (backend, env) => {
   if (env && typeof env === 'object') warnDropped(backend, env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
 };
 
-/** A scene, a bare mesh or a list of objects, as something with `objects`. */
-export function asScene(input) {
-  if (!input) return { objects: [] };
-  if (Array.isArray(input)) return { objects: input };
-  if (input.positions && input.indices) return { objects: [{ id: input.id ?? 'mesh_0', mesh: input }] };
-  if (!input.objects && !input.scatterLayers) {
-    warnOnce('The scene has no "objects" list, so nothing is drawn. Pass a scene from createScene(), a mesh, or a list of objects.');
-  }
-  return input;
-}
+/** Whether a `topology` is one of triangles. Lines and points have no area. */
+export const isFilled = (topology) => !topology || topology.startsWith('triangle');
 
 /** Tell the author of a scene what `backend` will leave out. */
 export function warnScene(backend, scene) {
   warnEnvironment(backend, scene.environment);
   warnDropped(backend, { lights: scene.lights, skinning: scene.skins ?? scene.objects?.some((o) => o?.mesh?.joints) });
-  for (const o of scene.objects ?? []) if (o?.mesh?.morphTargets ?? o?.mesh?.targets) warnDropped(backend, { morphWeights: o.morphWeights?.some?.((w) => w !== 0) });
-  for (const m of new Set([...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o?.material)])) warnMaterial(backend, m);
+  for (const { mesh, morphWeights: weights, topology = mesh?.topology } of (scene.objects ?? []).filter(Boolean)) {
+    if (mesh?.morphTargets ?? mesh?.targets) warnDropped(backend, { morphWeights: weights?.some?.((w) => w !== 0) });
+    if (!isFilled(topology)) warnDropped(backend, { topology });
+  }
+  for (const m of new Set([...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o && wornMaterial(scene, o))])) warnMaterial(backend, m);
 }
 
 function warnMaterial(backend, m) {
@@ -98,12 +96,14 @@ function plainMaterial(raw, layer) {
   return m;
 }
 
-/** Who an object or scatter layer (index below 0) is, and what it looks like. `recordMaterial` is the one its records name, if any. */
-export function describe(scene, entry, index, recordMaterial = null) {
+/**
+ * Who an object or scatter layer (index below 0) is, and what it looks like. `named` is the place in `scene.materials` that scatter
+ * records give, 0 for the layer's own material.
+ */
+export function describe(scene, entry, index, named = 0) {
   const id = String(entry.id ?? entry.name ?? (index < 0 ? `scatter_${-1 - index}` : `obj_${index}`));
-  const raw = recordMaterial ?? scene.materials?.[entry.materialIndex] ?? entry.material ?? {};
-  const material = plainMaterial(raw, entry.layer);
-  return { entry, index, recordMaterial, id, name: entry.name ?? id, pickId: (entry.pickId >>> 0) || stablePickId(id), raw, material, layer: material.layer, castShadow: entry.castShadow !== false };
+  const raw = (named ? scene.materials?.[named] : wornMaterial(scene, entry)) ?? {}, material = plainMaterial(raw, entry.layer);
+  return { entry, index, named, id, name: entry.name ?? id, pickId: (entry.pickId >>> 0) || stablePickId(id), raw, material, layer: material.layer, castShadow: entry.castShadow !== false };
 }
 
 /** Whether something hides what is behind it. Water, glass and blended layers do not. */
@@ -113,22 +113,23 @@ export const isTwoSided = (item) => item.material.doubleSided || item.layer === 
 
 /** Everything a backend needs to draw one object of a scene. */
 export function readObject(scene, entry, index) {
-  const matrix = Float32Array.from(entry.matrix ?? normalizeTransform(entry.transform, null, `object "${entry.id ?? index}"`).matrix);
+  const t = entry.transform ?? entry, matrix = normalizeTransform({ ...t, matrix: entry.matrix ?? t.matrix }, null, `object "${entry.id ?? index}"`).matrix;
   return { ...describe(scene, entry, index), matrix, receiveShadow: entry.receiveShadow !== false };
 }
 
 /** The same for a scatter layer: one description for each material its records name, with their instances. */
 export function readScatter(scene, entry, index) {
-  const list = Array.isArray(entry.records) ? entry.records : unpackCompactScatter(entry.records);
   const groups = new Map();
-  for (const r of list) {
-    const own = r.materialId ? scene.materials?.[r.materialId] : null;
-    if (!groups.has(own)) groups.set(own, []);
-    const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale ?? 1, ...(r.quat ? { quat: r.quat } : { rot: r.rot ?? [0, 0, 0] }) }, null, `scatter "${entry.id ?? index}"`);
-    groups.get(own).push({ matrix, seed: (r.seed ?? 0) / 65535, bend: r.bend ?? 0.5 });
+  for (const r of unpackCompactScatter(entry.records)) {
+    if (!groups.has(r.materialId)) groups.set(r.materialId, []);
+    const { matrix } = normalizeTransform({ pos: r.pos, scale: r.scale, quat: r.quat }, null, `scatter "${entry.id ?? index}"`);
+    groups.get(r.materialId).push({ matrix, seed: r.seed / 65535, bend: r.bend });
   }
-  return [...groups].map(([own, instances]) => ({ ...describe(scene, entry, -1 - index, own), instances, maxDistance: entry.maxDistance ?? 0 }));
+  return [...groups].map(([named, instances]) => ({ ...describe(scene, entry, -1 - index, named), instances, maxDistance: entry.maxDistance ?? 0 }));
 }
+
+/** The triangles of a mesh. One without indices uses its vertices in order. */
+export const indicesOf = (mesh) => mesh.indices ?? Uint32Array.from({ length: mesh.positions.length / 3 }, (_, i) => i);
 
 /** The 3x3 that turns normals with a matrix: they stay at right angles to the surface when it is squashed or mirrored. */
 export function normalMatrix(m) {
@@ -139,23 +140,24 @@ export const isMirrored = (m) => vec3.dot([m[0], m[1], m[2]], vec3.cross([m[4], 
 
 /**
  * The colour image of an item, ready to copy (`rgba` or `bitmap`) or still to `load()`. Null when it has none, or none that can be shown.
- * `key` is the same for everything that uses the same image.
+ * `key` is the same for everything that uses the same image. `errors` collects what went wrong, for getLoadErrors().
  */
-export function openTexture(backend, scene, item) {
+export function openTexture(backend, scene, item, errors = null) {
   const ref = item.material.baseColorTexture;
   if (ref == null) return null;
-  const fail = (why) => {
-    warnOnce(`The colour texture of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`);
+  const src = resolveExternalTexSource(ref, scene), fail = (why) => {
+    const error = `The colour texture of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`;
+    warnOnce(error);
+    if (errors && !errors.some((e) => e.error === error)) errors.push({ materialId: String(item.material.name ?? item.id), slot: 'baseColorTexture', url: src?.url ?? null, error });
     return null;
   };
-  const src = resolveExternalTexSource(ref, scene);
   if (!src) return fail('it is not an image, a URL, or pixel data');
   if (src.isKtx2) return fail('KTX2 images need WebGPU');
   if (src.gpuTexture) return fail('it is a WebGPU texture');
   const { width, height, rgba, bitmap } = src;
   if (rgba && !(rgba.byteLength >= width * height * 4)) return fail(`${width} x ${height} pixels need ${width * height * 4} bytes, and it has ${rgba.byteLength}`);
   return {
-    key: src._key, srgb: src.srgb !== false, width, height, fail,
+    key: src.key, srgb: src.srgb !== false, width, height, fail,
     rgba: rgba && (rgba instanceof ArrayBuffer ? new Uint8Array(rgba) : new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength)),
     bitmap: bitmap && (bitmap.complete ?? true) && width > 0 ? bitmap : null,
     async load() {
@@ -171,39 +173,53 @@ export function openTexture(backend, scene, item) {
   };
 }
 
-/** The AOV_MODES name that `mode` (a name in any case, or a number) stands for, or null with a warning. */
-export function aovName(mode) {
-  const names = Object.keys(AOV_MODES), name = names[mode] ?? names.find((n) => n.toLowerCase() === String(mode).trim().toLowerCase());
-  if (!name) warnOnce(`Unknown AOV mode ${JSON.stringify(mode)}. Use one of ${names.join(', ')}.`);
-  return name ?? null;
+/** The scene of a fallback. It tells its renderer what an edit changed; `what` is the name of the hook in LiveScene. */
+class FallbackScene extends LiveScene {
+  constructor(scene, tell) {
+    super(scene);
+    this.fill();
+    for (const what of ['dressed', 'reworn', 'posed', 'morphed', 'moved', 'remeshed', 'added', 'removed', 'closeGeometry', 'rescattered']) this[what] = (x, _, patch) => tell(what, x, patch);
+  }
+  /** Scatter layers are drawn with one id each, so which instance was hit is not known. */
+  pickedScatter(id) {
+    const s = this.scatter.find((x) => ((x.obj.pickId >>> 0) || stablePickId(x.id)) === id);
+    return s ? [s, null] : null;
+  }
 }
 
 /**
- * Live editing for a fallback. An edit changes the scene itself, so it is the same on both and survives a new frame, a lost
- * context and a capture. A backend that keeps its own copy of the scene overrides `_changed` to bring that copy up to date.
+ * The parts of a renderer that both fallbacks share. The calls that edit a scene are those of SceneEdits. What one changes is in the
+ * scene itself, so it survives a new frame, a lost context and a capture. A backend with a copy of the scene of its own overrides
+ * `_changed` to bring that copy up to date.
  */
-export class FallbackRenderer {
+export class FallbackRenderer extends SceneEdits {
   constructor(backend, opts = {}) {
+    super();
     this.backend = backend;
     this.opts = opts;
     this.width = this.height = this.dpr = 1;
     this.aovMode = 'beauty';
-    this._frameTimeMs = 0;
-    this.scene = asScene(null);
+    this._settings = { lights: [] };
+    this._times = new FrameTimes();
+    this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0 };
+    this._errors = [];
+    this._world = new FallbackScene(asScene(null), () => {});
     this.environment = normalizeEnvironment(opts.environment);
     warnEnvironment(backend, opts.environment);
   }
 
-  /**
-   * `what` is 'scene', 'material', 'transform', 'mesh', 'visible', 'morph', 'added' or 'removed'. `target` is the changed entry of the
-   * scene, or { material, entry } from editMaterial(), with the `patch` that was applied.
-   */
-  _changed(_what, _target, _patch) {}
+  get scene() { return this._world.scene; }
+
+  /** `what` is 'scene' or the name of a hook of LiveScene, `x` what it is called with, `patch` the edit of a material. */
+  _changed(_what, _x, _patch) {}
 
   setScene(input) {
-    this.scene = asScene(input);
-    this.environment = normalizeEnvironment(this.scene.environment ?? this.opts.environment);
-    warnScene(this.backend, this.scene);
+    const scene = asScene(input);
+    this._errors = [];
+    this._world = new FallbackScene(scene, (what, x, patch) => this._changed(what, x, patch));
+    this.environment = normalizeEnvironment(scene.environment ?? this.opts.environment);
+    super.setLights(scene.lights);
+    warnScene(this.backend, scene);
     this._changed('scene');
   }
 
@@ -212,104 +228,51 @@ export class FallbackRenderer {
     this.environment = normalizeEnvironment(patch, this.environment);
   }
 
-  _find(ref, where) {
-    const entry = findObject(this.scene, ref);
-    if (!entry) {
-      const near = typeof ref === 'string' ? closestName(ref, (this.scene.objects ?? []).map((o) => o.id).filter(Boolean)) : null;
-      warnOnce(`${where}: there is no object ${JSON.stringify(ref)}.${near ? ` Did you mean "${near}"?` : ''}`);
-    }
-    return entry;
+  // An edit of something that is not drawn is kept all the same, and the warning says that it does not show.
+
+  addObject(object) {
+    const done = super.addObject(object);
+    if (done) warnScene(this.backend, { materials: this.scene.materials, objects: this.scene.objects.slice(-1) });
+    return done;
   }
-
-  _edit(ref, patch, where) {
-    const hit = editMaterial(this.scene, ref, patch, where);
-    if (!hit) return false;
-    warnMaterial(this.backend, patch);
-    this._changed('material', hit, patch);
-    return true;
+  _edit(ref, patch, call) {
+    const done = super._edit(ref, patch, call);
+    if (done) warnMaterial(this.backend, patch);
+    return done;
   }
-
-  updateMaterial(ref, patch) { return this._edit(ref, patch, 'updateMaterial'); }
-
-  setUniform(ref, nameOrMap, value) {
-    return this._edit(ref, { uniforms: typeof nameOrMap === 'string' ? { [nameOrMap]: value } : nameOrMap }, 'setUniform');
+  setMesh(ref, mesh) {
+    const done = super.setMesh(ref, mesh);
+    if (done) warnScene(this.backend, { objects: [{ mesh }] });
+    return done;
   }
-
-  /** updateTexture(ref, image) sets the base colour; updateTexture(ref, 'normal' or 'normalTexture', image) names the slot. */
-  updateTexture(ref, slot, image) {
-    if (image === undefined) return this._edit(ref, { baseColorTexture: slot }, 'updateTexture');
-    const key = MATERIAL_KEYS.has(slot) && /texture$/i.test(slot) ? slot : `${slot}Texture`;
-    return this._edit(ref, { [key]: image }, 'updateTexture');
-  }
-
-  setTexture(ref, slot, image) { return this.updateTexture(ref, slot, image); }
-
-  updateTransform(ref, transform) {
-    const entry = transform ? this._find(ref, 'updateTransform') : null;
-    if (!entry) return false;
-    const input = transform.length >= 16 ? { matrix: transform } : transform;
-    const { matrix, ...parts } = normalizeTransform(input, entry.transform, `updateTransform(${JSON.stringify(entry.id)})`);
-    entry.transform = parts;
-    entry.matrix = matrix;
-    this._changed('transform', entry);
-    return true;
-  }
-
-  updateObjectTransform(ref, transform) { return this.updateTransform(ref, transform); }
-
-  setVisible(ref, visible) {
-    const entry = this._find(ref, 'setVisible');
-    if (!entry) return false;
-    entry.visible = Boolean(visible);
-    this._changed('visible', entry);
-    return true;
-  }
-
-  updateMesh(ref, mesh) {
-    const entry = mesh?.positions ? this._find(ref, 'updateMesh') : null;
-    if (!entry) return false;
-    entry.mesh = mesh;
-    this._changed('mesh', entry);
-    return true;
-  }
-
-  setMesh(ref, mesh) { return this.updateMesh(ref, mesh); }
-
-  /** Add an entry of the same shape as `scene.objects` holds. Returns its position in that list, or -1. */
-  addObject(entry) {
-    if (!entry?.mesh) return -1;
-    const objects = (this.scene.objects ??= []);
-    if (!objects.includes(entry)) objects.push(entry);
-    warnScene(this.backend, { objects: [entry] });
-    this._changed('added', entry);
-    return objects.indexOf(entry);
-  }
-
-  removeObject(ref) {
-    const entry = this._find(ref, 'removeObject');
-    if (!entry) return false;
-    this.scene.objects.splice(this.scene.objects.indexOf(entry), 1);
-    this._changed('removed', entry);
-    return true;
-  }
-
   updateMorphWeights(ref, weights) {
     warnDropped(this.backend, { morphWeights: weights });
-    const entry = weights ? this._find(ref, 'updateMorphWeights') : null;
-    if (!entry || !supports(this.backend, 'morphWeights')) return false;
-    entry.morphWeights = Float32Array.from(weights);
-    this._changed('morph', entry);
-    return true;
+    return super.updateMorphWeights(ref, weights);
   }
-
-  updateSkinMatrices(_skin, _matrices) { warnDropped(this.backend, { skinning: true }); return false; }
-  setLights(lights) { warnDropped(this.backend, { lights }); }
-  updateLights(lights) { warnDropped(this.backend, { lights: typeof lights === 'number' || lights }); }
+  updateSkinMatrices(ref, matrices) {
+    warnDropped(this.backend, { skinning: true });
+    return super.updateSkinMatrices(ref, matrices);
+  }
+  setLights(lights) {
+    warnDropped(this.backend, { lights });
+    super.setLights(lights);
+  }
+  updateLight(index, patch) {
+    warnDropped(this.backend, { lights: true });
+    return super.updateLight(index, patch);
+  }
   setHDRI(source) { warnDropped(this.backend, { hdri: source }); return Promise.resolve(null); }
   setTAA(on) { warnDropped(this.backend, { taa: on }); return Promise.resolve(); }
   setSSR(on) { warnDropped(this.backend, { ssrStrength: on }); return Promise.resolve(); }
-  /** One of AOV_MODES, by name in any case or by number. */
-  setAOVMode(mode) { this.aovMode = aovName(mode) ?? this.aovMode; }
+  /** There are no blended frames to forget. */
+  resetTAA() {}
+
+  /** One of AOV_MODES, by name in any case or by number. False for a name that is none of them. */
+  setAOVMode(mode) {
+    const name = aovName(mode);
+    this.aovMode = name ?? this.aovMode;
+    return name !== null;
+  }
 
   resize(width, height, dpr = 1) {
     this.width = Math.max(1, Math.round(width));
@@ -330,28 +293,21 @@ export class FallbackRenderer {
     };
   }
 
+  /** Call when a frame was drawn that began at `started`. */
+  _drawn(started, drawCalls, triangles) {
+    this._frame++;
+    this._times.add(started);
+    this._counts = { cpuSubmitMs: Number((performance.now() - started).toFixed(2)), drawCalls, triangles };
+  }
+
   getTelemetry() {
     return {
-      backend: this.backend, width: this.width, height: this.height, dpr: this.dpr, frameTimeMs: this._frameTimeMs,
-      fps: this._frameTimeMs > 0 ? Math.min(120, 1000 / this._frameTimeMs) : 0, aovMode: this.aovMode, capabilities: this.capabilities(),
+      backend: this.backend, width: this.width, height: this.height, ...this._times.stats(), ...this._counts, totalInstances: this._world.instanceCount,
+      aovMode: this.aovMode, deviceLost: this.deviceLost,
     };
   }
 
-  /** What pickAt() answers. `item` is undefined where nothing was drawn. */
-  _hit(x, y, item, details = null) {
-    if (!item) return { hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x, y };
-    const { pickId, id, name, layer, index } = item;
-    return { hit: true, pickId, id, objectId: id, name, layer, objectIndex: index, x, y, ...details };
-  }
-
-  whenTexturesReady() { return Promise.resolve(); }
+  /** What could not be loaded since setScene(): `[{ materialId, slot, url, error }]`. */
+  getLoadErrors() { return [...this._errors]; }
   whenHdriReady() { return Promise.resolve(null); }
-
-  // Parts of the WebGPU renderer's interface that have nothing to do here.
-  resetTAA() {}
-  expandShadowBounds() {}
-  requestDepthResolve() {}
-  getResolvedDepthView() { return null; }
-  getPrevViewProj() { return null; }
-  hasValidPrevDepth() { return false; }
 }

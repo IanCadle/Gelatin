@@ -218,11 +218,7 @@ function generateFlatNormals(positions, indices, extraAttrs, morphTargets, spend
   };
 
   const newTargets = morphTargets
-    ? morphTargets.map((t) => ({
-      positionDeltas: remapFloat(t.positionDeltas, 3),
-      normalDeltas: remapFloat(t.normalDeltas, 3),
-      ...(t.tangentDeltas ? { tangentDeltas: remapFloat(t.tangentDeltas, 3) } : {}),
-    }))
+    ? morphTargets.map((t) => Object.fromEntries(Object.entries(t).map(([name, deltas]) => [name, remapFloat(deltas, 3)])))
     : null;
 
   return { positions: newPositions, normals: newNormals, indices: newIndices, extraAttrs: newExtra, morphTargets: newTargets };
@@ -671,23 +667,22 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       // Read morph targets before potential flat-normal un-indexing so deltas stay aligned
       let morphTargets = null;
       if (Array.isArray(prim.targets) && prim.targets.length > 0) {
-        if (prim.targets.length > 4) {
+        if (prim.targets.length > 8) {
           warnOnce(
-            'morph_gt_4',
-            `Mesh "${meshName}" has ${prim.targets.length} morph targets; all targets are parsed, GPU shader evaluates up to 4 simultaneously.`,
+            'morph_many',
+            `Mesh "${meshName}" has ${prim.targets.length} morph targets. WebGPU draws the 8 with the highest weights at any moment.`,
           );
         }
         morphTargets = prim.targets.map((t, ti) => {
-          const deltas = (name) => {
-            if (t?.[name] === undefined) return null;
+          const target = {};
+          for (const [key, name] of [['positions', 'POSITION'], ['normals', 'NORMAL'], ['tangents', 'TANGENT']]) {
+            if (t?.[name] === undefined) continue;
             const what = `${where} morph target[${ti}] ${name}`;
             const values = reader.readFloat32(t[name], ['VEC3'], what);
             checkLength(`morph target[${ti}] ${name}`, values, 3);
             checkFinite(values, what);
-            return values;
-          };
-          const target = { positionDeltas: deltas('POSITION'), normalDeltas: deltas('NORMAL') };
-          if (t?.TANGENT !== undefined) target.tangentDeltas = deltas('TANGENT');
+            target[key] = values;
+          }
           return target;
         });
       }

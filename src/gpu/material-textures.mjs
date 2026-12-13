@@ -1,6 +1,6 @@
 // The pictures materials use: which array layer holds which maps, how many materials use them, and the one loader every
 // path goes through (scene load, live add, updateMaterial, setTexture). A layer nobody uses is handed out again.
-import { resolveTextureLayer } from '../core/index.mjs';
+import { resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
 import { resolveExternalTexSource, createExternalMaterialArrays, PBR_BASE_LAYER_COUNT } from './pbr-baker.mjs';
 import { RangeAllocator } from './scene-records.mjs';
 
@@ -11,10 +11,10 @@ const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
 };
-export const TEXTURE_SLOTS = Object.keys(MAPS);
+export { TEXTURE_SLOTS };
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
-const sameSource = (a, b) => (a?._key ?? null) === (b?._key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
+const sameSource = (a, b) => (a?.key ?? null) === (b?.key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
 const isImg = (b) => typeof HTMLImageElement !== 'undefined' && b instanceof HTMLImageElement;
 
 export class MaterialTextures {
@@ -38,7 +38,7 @@ export class MaterialTextures {
   restart() { this.errors = []; this.ready = Promise.resolve(); this.outdated = true; }
 
   hasImage(src) {
-    if (src.gpuTexture || src.rgba || this.images.has(src._key)) return true;
+    if (src.gpuTexture || src.rgba || this.images.has(src.key)) return true;
     return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
   }
 
@@ -84,7 +84,7 @@ export class MaterialTextures {
   place(materials) {
     for (const s of this.sets) if (!s.users) { this.sets.delete(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
     const live = new Set();
-    for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src._key);
+    for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src.key);
     for (const [k, bm] of this.images) if (!live.has(k)) { this.images.delete(k); bm.close?.(); }
 
     const names = materials.filter((m) => !m.textures && resolveTextureLayer(m.look.texture, this.baker.customLayerMap) >= 0).map((m) => m.look.texture);
@@ -126,7 +126,7 @@ export class MaterialTextures {
   }
 
   sizeOf(src) {
-    const b = this.images.get(src._key) ?? src.bitmap;
+    const b = this.images.get(src.key) ?? src.bitmap;
     return Math.max(b?.width || b?.naturalWidth || 0, b?.height || b?.naturalHeight || 0, src.width || 0, src.height || 0);
   }
 
@@ -163,12 +163,12 @@ export class MaterialTextures {
     const jobs = [];
     for (const s of this.sets) for (const [slot, key] of Object.entries(MAPS)) {
       const src = s[key];
-      if (!src || this.hasImage(src) || this.loading.has(src._key) || src._failed) continue;
+      if (!src || this.hasImage(src) || this.loading.has(src.key) || src._failed) continue;
       const p = this.decode(src).then((bm) => { if (bm) this.arrived(src, bm); }, (e) => {
         src._failed = true;
         if (!this.disposed) this.fail(s.label, slot, src.url ?? null, `Texture load failed for material "${s.label}" (${src.url ?? slot}): ${e?.message ?? e}`);
-      }).finally(() => this.loading.delete(src._key));
-      this.loading.set(src._key, p); jobs.push(p);
+      }).finally(() => this.loading.delete(src.key));
+      this.loading.set(src.key, p); jobs.push(p);
     }
     if (!jobs.length) return;
     // Show a batch together, so a model does not change map by map.
@@ -193,8 +193,8 @@ export class MaterialTextures {
 
   arrived(src, bm) {
     let wanted = false;
-    for (const s of this.sets) if (sourcesOf(s).some((x) => x._key === src._key)) { s.stale = true; wanted = true; }
-    if (wanted && !this.disposed) this.images.set(src._key, bm);
+    for (const s of this.sets) if (sourcesOf(s).some((x) => x.key === src.key)) { s.stale = true; wanted = true; }
+    if (wanted && !this.disposed) this.images.set(src.key, bm);
     else if (bm !== src.bitmap) bm.close?.();
   }
 

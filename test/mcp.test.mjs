@@ -73,7 +73,7 @@ test('gelatin_lint gives the same verdict as lintScene', async () => {
   }
   const plain = { objects: [{ id: 'tri', mesh: { positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 7] } }] };
   assert.equal((await ok('gelatin_lint', { scene: plain, opts: { checkFraming: false } })).status, 'error');
-  assert.match(await refused('gelatin_lint', { ir: DOC, opts: { checkFrame: true } }, 'INVALID_PARAMS'), /did you mean "checkFraming"/);
+  assert.match(await refused('gelatin_lint', { ir: DOC, opts: { checkFrame: true } }, 'INVALID_PARAMS'), /Did you mean "checkFraming"/);
   assert.match(await refused('gelatin_lint', {}, 'INVALID_PARAMS'), /"scene" or "ir"/);
   await refused('gelatin_lint', { ir: DOC, scene: DOC }, 'INVALID_PARAMS');
 });
