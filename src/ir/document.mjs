@@ -7,8 +7,8 @@
 //   - the width, deckThickness and lateralShift of a span are parameters of the spanning object
 // The rest of src/ir relies on that shape and does not check it again.
 
-import { normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
-import { paramTargets, resolveGeneratorName, takesSize } from './generators.mjs';
+import { MATERIAL_KEYS, normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
+import { paramTargets, resolveGeneratorName, takesParam, takesSize } from './generators.mjs';
 import { clone, didYouMean, isObject, nonFinitePath, problem } from './util.mjs';
 
 export const IR_SCHEMA = 'gelatin.ir.v1';
@@ -19,6 +19,9 @@ const ENTRY_KEYS = [
   'id', 'name', 'generator', 'version', 'params', 'pos', 'rot', 'quat', 'scale', 'size', 'material', 'layer', 'sockets',
   'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed', 'sourceTag',
 ];
+// Where a setting belongs that is easily written one level too high, or under the name it has elsewhere.
+const ROOT_HOMES = { camera: 'meta.camera', environment: 'meta.environment', constraints: 'layout.constraints' };
+const ENTRY_HOMES = { position: 'pos', rotation: 'rot', type: 'generator', kind: 'generator' };
 const TOMBSTONE_KEYS = ['id', 'deletedAtRevision', 'reason', 'snapshot'];
 const FLAGS = ['collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
 const TRANSFORM_KEYS = ['pos', 'rot', 'quat', 'scale'];
@@ -64,10 +67,11 @@ export function readIR(raw) {
     return { ir, issues };
   }
 
-  const checkKeys = (obj, allowed, id, where) => {
+  const checkKeys = (obj, allowed, id, where, homeOf = () => null) => {
     for (const k of Object.keys(obj)) {
       if (!allowed.includes(k)) {
-        bad('IR_UNKNOWN_KEY', id, `Unknown key "${k}" on ${where}${didYouMean(k, allowed)}`, `Allowed keys: ${allowed.join(', ')}`);
+        const home = homeOf(k);
+        bad('IR_UNKNOWN_KEY', id, `Unknown key "${k}" on ${where}${home ? `; write it as "${home}"` : didYouMean(k, allowed)}`, `Allowed keys: ${allowed.join(', ')}`);
       }
     }
   };
@@ -84,7 +88,7 @@ export function readIR(raw) {
   const readItems = (layer, name, what) => {
     if (layer === undefined) return [];
     if (layer === null || typeof layer !== 'object') {
-      bad(`IR_INVALID_${name.toUpperCase()}`, null, `IR "${name}" must be a map of ${what}s by id, got ${show(layer)}`, `Use { "${what}Id": { ... } }`);
+      bad(`IR_INVALID_${name.toUpperCase()}`, null, `IR "${name}" must be a map of ${what === 'entry' ? 'entries' : `${what}s`} by id, got ${show(layer)}`, `Use { "${what}Id": { ... } }`);
       return [];
     }
     const seen = new Set();
@@ -106,7 +110,7 @@ export function readIR(raw) {
     return out;
   };
 
-  checkKeys(raw, ROOT_KEYS, null, 'the IR document');
+  checkKeys(raw, ROOT_KEYS, null, 'the IR document', (k) => ROOT_HOMES[k]);
   if (raw.schema !== undefined && raw.schema !== IR_SCHEMA) {
     bad('IR_SCHEMA_MISMATCH', null, `Invalid IR schema ${show(raw.schema)} (expected "${IR_SCHEMA}")`, `Set schema to "${IR_SCHEMA}"`);
   }
@@ -119,7 +123,7 @@ export function readIR(raw) {
 
   const readEntry = (id, e) => {
     const where = `base entry "${id}"`;
-    checkKeys(e, ENTRY_KEYS, id, where);
+    checkKeys(e, ENTRY_KEYS, id, where, (k) => ENTRY_HOMES[k] ?? (takesParam(e.generator, k) ? `params.${k}` : MATERIAL_KEYS.has(k) ? `material.${k}` : null));
     e.version ??= '1.0.0';
     e.generator ??= 'primitive';
     e.params ??= {};
@@ -231,7 +235,12 @@ export function readIR(raw) {
     else bad('IR_INVALID_PATCHES', null, `IR "patches" must be an array, got ${show(raw.patches)}`, 'Start with patches: []');
   }
   if (raw.meta !== undefined) {
-    if (isObject(raw.meta)) ir.meta = clone(raw.meta);
+    if (isObject(raw.meta)) {
+      ir.meta = clone(raw.meta);
+      const { environment, camera } = raw.meta;
+      if (environment != null && typeof environment !== 'string' && !isObject(environment)) bad('INVALID_ENVIRONMENT', null, `meta.environment must be a preset name or an object, got ${show(environment)}`, 'Use meta: { environment: "studio" }');
+      if (camera != null && !isObject(camera)) bad('CAMERA', null, `meta.camera must be an object, got ${show(camera)}`, 'Use meta: { camera: { eye: [x, y, z], target: [x, y, z] } }');
+    }
     else bad('IR_INVALID_META', null, `IR "meta" must be an object, got ${show(raw.meta)}`, 'Use meta: {}');
   }
   return { ir, issues };
