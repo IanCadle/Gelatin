@@ -3,8 +3,8 @@
 
 import { createScene, sourceTag } from '../core/index.mjs';
 import { solveConstraints } from '../constraints/index.mjs';
-import { constraintNodes, parseIR, readAnchor, SPAN_PARAMS, spanParamKey } from './document.mjs';
-import { buildEntryMesh, estimateEntryWork, geometryKey, resolveGeneratorName } from './generators.mjs';
+import { parseIR } from './document.mjs';
+import { buildEntryMesh, estimateEntryWork, geometryKey, resolveGeneratorName, spanParams } from './generators.mjs';
 import { materialProblems } from './material.mjs';
 import { createOverlapTest, isDrawable } from './mesh-check.mjs';
 import { didYouMean, isObject, problem } from './util.mjs';
@@ -25,34 +25,13 @@ function checkWork(base, maxWork) {
   ), { code: 'WORK_LIMIT_EXCEEDED' });
 }
 
-/** What the solver needs to know about a constraint, with the span values read from their owner, the base entry. */
-function solverConstraint(c, base, meshes) {
-  const out = { ...c };
-  // Whole ids win over "node.socket", so ids with a dot work: hand anchors over as { node, socket }.
-  for (const key of c.kind === 'span' ? ['from', 'to'] : c.kind === 'facing' ? ['target'] : []) {
-    if (typeof c[key] !== 'string') continue;
-    const { node, socket } = readAnchor(c[key], base);
-    out[key] = socket === null ? { node } : { node, socket };
-  }
-  if (c.kind === 'span' && Object.hasOwn(base, c.subject)) {
-    const entry = base[c.subject];
-    const size = meshes.get(c.subject)?.bounds.size;
-    for (const key of SPAN_PARAMS) out[key] = entry.params[spanParamKey(entry, key)];
-    if (size) {
-      // The solver resets the scale of a span, so the size it works with already includes it.
-      out.width = size[0] * Math.abs(entry.scale?.[0] ?? 1);
-      out.deckThickness = size[1] * Math.abs(entry.scale?.[1] ?? 1);
-    }
-  }
-  return out;
-}
-
 /** The mesh of a spanning object in the size the solver gave it, or null when its shape cannot take that size. */
 function stretchToSpan(entry, mesh, size) {
-  if ([0, 1, 2].every((k) => Math.abs(mesh.bounds.min[k] + size[k] / 2) < 1e-6 && Math.abs(mesh.bounds.max[k] - size[k] / 2) < 1e-6)) return mesh;
-  if (resolveGeneratorName(entry.generator) !== 'bevelBox') return null;
-  const [width, height, length] = size;
-  return buildEntryMesh({ ...entry, params: { ...entry.params, width, height, length } }).mesh;
+  const fits = ({ bounds }) => [0, 1, 2].every((k) => Math.abs(bounds.min[k] + size[k] / 2) < 1e-5 && Math.abs(bounds.max[k] - size[k] / 2) < 1e-5);
+  if (fits(mesh)) return mesh;
+  const params = spanParams(entry, size);
+  const stretched = params && buildEntryMesh({ ...entry, params }).mesh;
+  return stretched && fits(stretched) ? stretched : null;
 }
 
 /**
@@ -98,14 +77,16 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
     };
   });
 
-  const pins = Object.keys(ir.pins).sort().map((id) => ir.pins[id]);
-  const solved = solveConstraints(nodes, ir.layout.constraints.map((c) => solverConstraint(c, ir.base, meshes)), pins, env);
+  const solved = solveConstraints(nodes, ir.layout.constraints, Object.values(ir.pins), env);
 
   for (const id of ids) {
     const node = solved.resolvedNodes[id];
     if (node.spanFrame && meshes.has(id)) {
-      const size = node.localBounds.size;
+      const { size } = node;
       const mesh = stretchToSpan(ir.base[id], meshes.get(id), size);
+      if (ir.base[id].scale?.some((v) => v !== 1)) {
+        problems.push(problem('SPAN_IGNORES_SCALE', id, `The scale of "${id}" has no effect, because its span sets its size`, 'Set width and height instead, and remove scale', 'warn'));
+      }
       if (mesh) {
         meshes.set(id, mesh);
         shapes.set(id, `${shapes.get(id)}${JSON.stringify(size)}`);
@@ -114,8 +95,8 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
           code: 'SPAN_CANNOT_STRETCH',
           severity: 'error',
           subject: id,
-          message: `"${id}" must span ${size[2].toFixed(3)}m, but a ${ir.base[id].generator} cannot be stretched to that length`,
-          fixHint: 'Use a bevelBox for the span, or model the object at its full length and place it without a span constraint',
+          message: `"${id}" must span ${size[2].toFixed(3)}m, but a ${ir.base[id].generator} cannot be stretched to ${size.map((v) => v.toFixed(3)).join(' x ')}m`,
+          fixHint: 'Use a bevelBox (or an extrude2D, along its depth) for the span, or model the object at its full length and place it without a span constraint',
         });
       }
     }
@@ -129,8 +110,6 @@ export function solveIR(ir, { env = {}, maxWork } = {}) {
   }
 
   confirmOverlaps(solved, meshes);
-  solved.conflicts.push(...pinConflicts(ir, pins, solved.resolvedNodes));
-  for (const c of solved.conflicts) if (c.code === 'UNKNOWN_REFERENCE') c.fixHint ??= referenceHint(c, ir);
   return { solved, meshes, shapes, problems };
 }
 
@@ -148,46 +127,6 @@ function confirmOverlaps(solved, meshes) {
     if (result === 'coincident') c.coincident = true;
     return result !== 'none';
   });
-}
-
-function pinConflicts(ir, pins, nodes) {
-  const out = [];
-  const missing = (pin, target, what) => out.push({
-    code: 'UNKNOWN_REFERENCE', severity: 'error', pinId: pin.id, target, message: `Pin "${pin.id}" references ${what}`,
-  });
-  const holder = new Map();
-  for (const pin of pins) {
-    if (!Object.hasOwn(ir.base, pin.target)) missing(pin, pin.target, `missing node "${pin.target}"`);
-    if (pin.space === 'socket') {
-      const { node: host, socket } = readAnchor(pin.socket, ir.base);
-      if (!Object.hasOwn(ir.base, host)) missing(pin, host, `a socket on a missing node: "${pin.socket}"`);
-      else if (!Object.hasOwn(nodes[host].worldSockets, socket)) missing(pin, pin.socket, `unknown socket "${pin.socket}"`);
-    }
-    if (pin.space === 'world' && pin.lock === false) continue; // only keeps a clearance, does not hold the object
-    if (holder.has(pin.target)) {
-      const first = holder.get(pin.target);
-      out.push({
-        code: 'DUPLICATE_PIN',
-        severity: 'error',
-        pinId: pin.id,
-        target: pin.target,
-        message: `Pins "${first}" and "${pin.id}" both hold "${pin.target}"`,
-        fixHint: `Remove one of the two pins, or rebind "${first}" instead of adding a second pin`,
-      });
-    } else {
-      holder.set(pin.target, pin.id);
-    }
-  }
-  return out;
-}
-
-function referenceHint(conflict, ir) {
-  const ids = Object.keys(ir.base);
-  const c = ir.layout.constraints.find((x) => x.subject === conflict.subject && x.kind === conflict.kind);
-  const wanted = conflict.pinId !== undefined ? [conflict.target] : c ? constraintNodes(c, ir.base) : [conflict.subject];
-  const lost = wanted.find((id) => typeof id === 'string' && !Object.hasOwn(ir.base, id));
-  if (lost === undefined) return 'Name a socket that exists on the target object';
-  return `"${lost}" is not in base${didYouMean(lost, ids)}. Objects: ${ids.slice(0, 20).join(', ')}${ids.length > 20 ? ', …' : ''}`;
 }
 
 /** Problems in the form of solver conflicts, so that a plan lists both the same way. */

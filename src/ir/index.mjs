@@ -8,7 +8,8 @@
 // scene.mjs), so an edit that is approved here also passes a later check.
 
 import { canonicalJsonHash, stableStringify, vec3 } from '../core/index.mjs';
-import { constraintNodes, IR_SCHEMA, parseIR, readAnchor, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
+import { resolveReference, validateConstraint } from '../constraints/index.mjs';
+import { IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
 import { asConflicts, checkContext, solveIR } from './scene.mjs';
 import { clone, didYouMean, isObject } from './util.mjs';
 
@@ -207,10 +208,7 @@ function runOp(ir, op) {
       if (typeof key !== 'string' || !key.trim()) throw new TypeError(`${name} needs a pinId, id, pin.id or target`);
       const old = Object.hasOwn(ir.pins, key) ? ir.pins[key] : {};
       if (name === 'rebind_pin' && old.id === undefined) throw new Error(`rebind_pin: pin "${key}" not found${didYouMean(key, Object.keys(ir.pins))}`);
-      const next = { ...old, ...fields, ...pin, id: key };
-      // A pin that moves to the other space takes that space's default lock, unless the patch names one.
-      if (next.space !== old.space && fields.lock === undefined && pin?.lock === undefined) delete next.lock;
-      ir.pins[key] = next;
+      ir.pins[key] = { ...old, ...fields, ...pin, id: key };
       return;
     }
     case 'remove_pin': {
@@ -246,17 +244,19 @@ function restoreRecord(before, after) {
 /** Two conflicts with the same signature are the same problem, before and after an edit. */
 function conflictSignature(c) {
   const pair = [c.nodeA ?? c.gearA ?? '', c.nodeB ?? c.gearB ?? ''].sort();
-  return stableStringify([c.code, c.severity, c.coincident, c.kind, c.subject, c.target, c.nodeId, c.property, c.pinId, c.offenderId, ...pair]);
+  return stableStringify([c.code, c.severity, c.coincident, c.kind, c.subject, c.target, c.nodeId, c.property, c.pinId, c.offenderId, c.option, c.nodes, ...pair]);
 }
 
-const conflictDepth = (c) => (Number.isFinite(c.penetrationDepth) ? c.penetrationDepth : 0);
+/** How bad a conflict is, in metres and degrees. */
+const conflictDepth = (c) => [Math.max(c.penetrationDepth ?? 0, c.errorMeters ?? 0), c.errorDegrees ?? 0];
 const isBlocking = (c) => (c.severity ?? 'error') === 'error' && (!c.preExisting || Boolean(c.worsened));
 
 function conflictDepths(conflicts) {
   const map = new Map();
   for (const c of conflicts) {
     const key = conflictSignature(c);
-    map.set(key, Math.max(map.get(key) ?? 0, conflictDepth(c)));
+    const known = map.get(key) ?? [0, 0];
+    map.set(key, conflictDepth(c).map((v, i) => Math.max(v, known[i])));
   }
   return map;
 }
@@ -270,6 +270,7 @@ function nearestSocket(node, pos) {
 
 const round4 = (v) => Number(v.toFixed(4));
 const CLEARANCE_MARGIN = 0.025;
+const MAX_REMEDIES = 16; // trying one solves the whole document again
 
 /** Ways to get `offender` out of the clearance zones of the pins in `group` (PIN_CLEARANCE_VIOLATION conflicts). */
 function clearanceRemedies(group, offenderId, before, candidate, node) {
@@ -325,14 +326,18 @@ function clearanceRemedies(group, offenderId, before, candidate, node) {
 
 /** Constraints and pins of `candidate` that point at objects that do not exist, unless they already did before. */
 function danglingRemedy(before, candidate) {
-  const dangling = (ir) => ir.layout.constraints.filter((c) => constraintNodes(c, ir.base).some((id) => !Object.hasOwn(ir.base, id)));
+  const ids = new Set(Object.keys(candidate.base));
+  const dangling = (ir) => {
+    const known = new Set(Object.keys(ir.base));
+    return ir.layout.constraints.filter((c) => validateConstraint(c, known).some((p) => p.code === 'UNKNOWN_REFERENCE'));
+  };
   const old = new Set(dangling(before).map(stableStringify));
   const constraintIndices = dangling(candidate)
     .filter((c) => !old.has(stableStringify(c)))
     .map((c) => candidate.layout.constraints.indexOf(c))
     .reverse(); // from the last to the first, so that each removal leaves the other indices alone
   const pinIds = Object.values(candidate.pins)
-    .filter((pin) => [pin.target, ...(pin.space === 'socket' ? [readAnchor(pin.socket, candidate.base).node] : [])].some((id) => !Object.hasOwn(candidate.base, id)))
+    .filter((pin) => (pin.target !== undefined && !ids.has(pin.target)) || (pin.space === 'socket' && !resolveReference(pin.socket, ids).ok))
     .map((pin) => pin.id);
   if (constraintIndices.length + pinIds.length === 0) return [];
   return [{
@@ -351,13 +356,11 @@ function suggestRemedies(conflicts, before, candidate, nodes) {
   const blocking = conflicts.filter(isBlocking);
   const byOffender = Map.groupBy(blocking.filter((cf) => cf.code === 'PIN_CLEARANCE_VIOLATION'), (cf) => cf.offenderId);
   for (const [offenderId, group] of byOffender) {
-    for (const part of [...group.map((cf) => [cf]), ...(group.length > 1 ? [group] : [])]) {
-      for (const remedy of clearanceRemedies(part, offenderId, before, candidate, nodes[offenderId])) out.push([part[0], remedy]);
-    }
+    for (const remedy of clearanceRemedies(group, offenderId, before, candidate, nodes[offenderId])) out.push([group[0], remedy]);
   }
   const lost = blocking.find((cf) => cf.code === 'UNKNOWN_REFERENCE');
   if (lost) for (const remedy of danglingRemedy(before, candidate)) out.push([lost, remedy]);
-  return out;
+  return out.slice(0, MAX_REMEDIES);
 }
 
 // ---------------------------------------------------------------------------
@@ -410,19 +413,15 @@ function plan(ir, beforeHash, patch, context, baseline, withRemedies) {
   const known = conflictDepths(publicResult(baseline).conflicts);
   const conflicts = resolvedScene.conflicts.map((c) => {
     const depth = known.get(conflictSignature(c));
-    const worsened = depth !== undefined && conflictDepth(c) > depth + 1e-4;
+    const worsened = depth !== undefined && conflictDepth(c).some((v, i) => v > depth[i] + 1e-4);
     return { ...c, preExisting: depth !== undefined, ...(worsened ? { worsened } : {}), remediations: [] };
   });
   const ok = !conflicts.some(isBlocking);
 
   const remediations = [];
   if (!ok && withRemedies) {
-    const tried = new Set();
     for (const [conflict, { ops: fix, ...remedy }] of suggestRemedies(conflicts, ir, candidateIR, resolvedScene.resolvedNodes)) {
       const suggestedPatch = { baseRevision: ir.revision, description: remedy.description, ops: [...ops, ...fix] };
-      const key = stableStringify(fix);
-      if (tried.has(key)) continue;
-      tried.add(key);
       let works = false;
       try {
         works = plan(ir, beforeHash, suggestedPatch, context, baseline, false).ok;

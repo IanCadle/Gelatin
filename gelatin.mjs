@@ -8,27 +8,14 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { IR_SCHEMA, createIR, planPatch } from './src/ir/index.mjs';
-import { ENVIRONMENT_PRESETS } from './src/gpu/index.mjs';
-import {
-  AOV_HOTKEY_MODES,
-  renderSoftware,
-  analyzeCoverage,
-  encodePNG,
-} from './src/viewer/index.mjs';
-import {
-  lintScene,
-  materializeIRToScene,
-  startMcpServer,
-  formatCompactResult,
-  MCP_LIMITS,
-} from './src/agent/index.mjs';
-import {
-  validateUntrustedValue,
-  enforcePartLimit,
-  validatePatchObject,
-  VALID_PATCH_OPS,
-} from './src/agent/mcp.mjs';
+import { CONSTRAINT_RULES } from './src/constraints/index.mjs';
+import { encodePNG, ENVIRONMENT_PRESETS, MATERIAL_KEYS, RENDER_LAYERS } from './src/core/index.mjs';
+import { CANONICAL_GENERATORS } from './src/ir/generators.mjs';
+import { IR_PATCH_OPS, IR_SCHEMA, planPatch } from './src/ir/index.mjs';
+import { AOV_HOTKEY_MODES } from './src/viewer/camera.mjs';
+import { analyzeCoverage, renderSoftware } from './src/viewer/software.mjs';
+import { formatCompactResult, lintScene, MCP_LIMITS, startMcpServer } from './src/agent/index.mjs';
+import { coverageSummary, enforcePartLimit, planSummary, toScene, validateUntrustedValue } from './src/agent/mcp.mjs';
 
 const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v4.0.0) — Stateless AI & Developer Verification Tool
 
@@ -52,13 +39,14 @@ const SCHEMAS = {
   ir: {
     schema: IR_SCHEMA,
     layers: {
-      base: 'Record<semanticId, { id, generator, version (semver), params, pos?, rot?, scale?, material?, layer?, sockets? }>',
+      base: 'Record<semanticId, { id, name?, generator, version? (semver), params, pos?, rot? (radians), scale?, size?, material?, layer?, sockets?, collidable?, allowOverlap?, isGround?, floatingAllowed?, ignorePinClearance?, sourceTag? }>',
       layout: '{ constraints: Constraint[] }',
       patches: 'Array<{ id, baseRevision, appliedRevision, description?, ops }>',
-      pins: 'Record<pinId, { id, target, space: "world"|"socket", worldPos?, socket?, offset?, lock, clearanceRadius }>',
+      pins: 'Record<pinId, { id, target?, space: "world"|"socket", worldPos?, socket?, offset?, lock?, clearanceRadius? }>',
       tombstones: 'Record<semanticId, { id, deletedAtRevision, reason, snapshot }>',
     },
-    patchOps: [...VALID_PATCH_OPS],
+    generators: [...CANONICAL_GENERATORS],
+    patchOps: [...IR_PATCH_OPS],
     example: {
       schema: IR_SCHEMA,
       revision: 0,
@@ -73,41 +61,25 @@ const SCHEMAS = {
   },
   material: {
     kind: 'MaterialDesc',
-    channels: {
-      color: 'vec3 linear RGB or "#hex" sRGB (auto-converted); dielectric luminance 0.008..0.95',
-      roughness: 'f32 [0.02..1.0]',
-      metallic: 'f32 [0.0..1.0]',
-      height: 'f32 bump/height',
-      clearcoat: 'f32 [0.0..1.0]',
-      emissive: 'vec3 HDR linear RGB',
+    units: {
+      color: '"#hex", a CSS color name or linear [r, g, b]; luminance 0.008..0.95 unless metal',
+      roughness: '0..1',
+      metallic: '0..1',
+      clearcoat: '0..1',
+      emissive: 'color; emissiveIntensity scales it and may exceed 1',
+      layer: RENDER_LAYERS.join(' | '),
+      transmission: '0..1; layer "glass" when it is above 0',
+      ior: '>= 1 (water 1.333, crown glass 1.5, sapphire 1.77)',
+      thickness: 'metres of glass or water that light passes through',
+      anisotropy: '-1..1, with anisoMode radial | lathe',
     },
-    optics: {
-      layer: 'opaque | cutout | water | glass | wboit',
-      transmission: 'f32 [0..1] (glass requires layer:"glass", depthWrite:false, ior > 1.0)',
-      ior: 'f32 (water: 1.333, crown glass: 1.50, sapphire: 1.77)',
-      thickness: 'f32 metres (Beer-Lambert absorption path)',
-      dispersion: 'f32 [0..0.18] RGB chromatic dispersion',
-      anisotropy: 'f32 [-0.95..0.95], anisoMode: 0|radial|lathe',
-    },
+    keys: [...MATERIAL_KEYS],
     fieldInputs: ['pos', 'normal', 'uv', 'time', 'curvature', 'cavity', 'thickness', 'viewDir', 'cameraPos'],
     fieldOps: ['fbm', 'ridged', 'voronoi', 'noise3D', 'checker', 'sdfSphere', 'sdfBox', 'sdfCylinder', 'sdfTorus', 'sdfCapsule', 'smoothUnion', 'smoothSubtract', 'repeat'],
   },
   constraints: {
-    kinds: {
-      on: '{ kind: "on", subject, target, socket?, uv?: [u,v], offset?: [x,y,z], alignYaw? }',
-      against: '{ kind: "against", subject, target, side?: "+x"|"-x"|"+y"|"-y"|"+z"|"-z", gap?, offset? }',
-      span: '{ kind: "span", subject, from, to, width?, deckThickness?, lateralShift?, slopePitch? }',
-      ground: '{ kind: "ground", subject, sink?, alignToNormal? }',
-      facing: '{ kind: "facing", subject, target, yawOffset?, pitch? }',
-      align: '{ kind: "align", subject, target, axes?: ["x","z"], mode?: "center"|"min"|"max" }',
-      clearance: '{ kind: "clearance", subject, target, minDistance, mode?: "check"|"resolve" }',
-      avoid: '{ kind: "avoid", subject, target, minDistance, mode?: "check"|"resolve" }',
-      coaxial: '{ kind: "coaxial", subject, target, axis?: "x"|"y"|"z", axialOffset?, lockRotation? }',
-      tangent: '{ kind: "tangent", subject, target, theta?, axis?, backlashGap?, alignPhase? }',
-      gearRatio: '{ kind: "gearRatio", subject, target, teethA?, teethB?, ratio?, phase? }',
-      revolute: '{ kind: "revolute", subject, target?, pivot?, axis?, angle?, minAngle?, maxAngle?, armOffset? }',
-    },
-    diagnostics: ['PIN_CLEARANCE_VIOLATION', 'OBB_OVERLAP', 'GEAR_INTERPENETRATION', 'GEAR_TOOTH_COLLISION', 'CLEARANCE_VIOLATION', 'AVOID_VIOLATION'],
+    usage: 'A constraint is { kind, subject, ...references, ...options }. A reference is an id, "id.socket", { node, socket } or [x, y, z].',
+    kinds: CONSTRAINT_RULES,
   },
   scene: {
     units: 'Right-handed Y-up metres; CCW outward triangle winding',
@@ -146,16 +118,24 @@ async function readTextLimited(filePath) {
   const resolved = path.resolve(filePath);
   const st = await fs.stat(resolved);
   if (st.size > MCP_LIMITS.maxPayloadBytes) {
-    throw new Error(`File "${filePath}" (${st.size} bytes) exceeds 2 MB limit`);
+    throw new Error(`File "${filePath}" (${st.size} bytes) exceeds the limit of ${MCP_LIMITS.maxPayloadBytes} bytes`);
   }
   return { resolved, text: await fs.readFile(resolved, 'utf8') };
 }
 
 async function readJsonLimited(filePath) {
   const { resolved, text } = await readTextLimited(filePath);
-  const parsed = JSON.parse(text);
-  validateUntrustedValue(parsed);
-  return { resolved, data: parsed };
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`"${filePath}" is not valid JSON: ${err.message}`);
+  }
+  validateUntrustedValue(data);
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`"${filePath}" must hold a JSON object, got ${data === null ? 'null' : Array.isArray(data) ? 'array' : typeof data}`);
+  }
+  return { resolved, data };
 }
 
 async function cmdSchema(rest) {
@@ -196,7 +176,7 @@ async function cmdCheck(rest) {
     : 20;
 
   const { data } = await readJsonLimited(filePath);
-  if (data && typeof data === 'object') enforcePartLimit(data);
+  enforcePartLimit(data);
   const res = lintScene(data, {
     checkFraming: flags['no-framing'] ? false : true,
   });
@@ -211,35 +191,11 @@ async function cmdPlanPatch(rest) {
     console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs plan-patch <ir.json> <patch.json>' }));
     return 1;
   }
-  const { data: rawIR } = await readJsonLimited(irPath);
+  const { data: ir } = await readJsonLimited(irPath);
   const { data: patch } = await readJsonLimited(patchPath);
-  if (!rawIR || typeof rawIR !== 'object' || Array.isArray(rawIR)) {
-    throw new Error(`Invalid IR JSON in "${irPath}": expected an object, got ${rawIR === null ? 'null' : Array.isArray(rawIR) ? 'array' : typeof rawIR}`);
-  }
-  enforcePartLimit(rawIR);
-  validatePatchObject(patch);
-
-  const ir = (rawIR.schema === IR_SCHEMA && rawIR.base && rawIR.layout && rawIR.pins && rawIR.tombstones && Array.isArray(rawIR.patches))
-    ? rawIR
-    : createIR(rawIR);
+  enforcePartLimit(ir);
   const plan = planPatch(ir, patch);
-
-  const out = {
-    status: plan.ok ? 'ok' : 'error',
-    ok: plan.ok,
-    baseRevision: plan.baseRevision,
-    nextRevision: plan.nextRevision,
-    beforeHash: plan.beforeHash,
-    afterHash: plan.afterHash,
-    geometryRebuilt: plan.geometryRebuilt,
-    geometryUnchanged: plan.geometryUnchanged,
-    materialsUpdated: plan.materialsUpdated,
-    collisionRebuilt: plan.collisionRebuilt,
-    savesAffected: plan.savesAffected,
-    conflicts: plan.conflicts,
-    remediations: plan.remediations,
-  };
-  console.log(JSON.stringify(out, null, 2));
+  console.log(JSON.stringify(planSummary(plan), null, 2));
   return plan.ok ? 0 : 1;
 }
 
@@ -280,31 +236,15 @@ async function cmdStills(rest) {
   }
 
   const { resolved, data } = await readJsonLimited(irPath);
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error(`Invalid scene/IR JSON in "${irPath}": expected an object, got ${data === null ? 'null' : Array.isArray(data) ? 'array' : typeof data}`);
-  }
   enforcePartLimit(data);
-
-  const isIR = !Array.isArray(data.objects) && !Array.isArray(data.nodes) && (
-    data.schema !== undefined || data.base !== undefined || (data.layout !== undefined && typeof data.layout === 'object')
-  );
-  let scene;
-  if (isIR) {
-    scene = materializeIRToScene(data);
-  } else {
-    const objs = data.objects ?? data.nodes;
-    if (!Array.isArray(objs) || objs.length === 0) {
-      throw new Error(`Invalid scene JSON in "${irPath}": expected non-empty "objects" array or IR "base" map`);
-    }
-    scene = data;
-  }
+  const scene = toScene(data);
 
   const outDir = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(path.dirname(resolved), 'stills'));
   await fs.mkdir(outDir, { recursive: true });
 
   const stem = path.basename(resolved, path.extname(resolved));
   const files = [];
-  let coverageSummary = null;
+  let coverage = null;
 
   for (const aov of aovs) {
     const res = renderSoftware(scene, scene.camera ?? null, { width, height, aov });
@@ -317,19 +257,7 @@ async function cmdStills(rest) {
       bytes: png.byteLength,
       renderTimeMs: Number(res.stats.renderTimeMs.toFixed(2)),
     });
-    if (!coverageSummary) {
-      const cov = analyzeCoverage(res.pickIds, res.idMap, { width: res.width, height: res.height });
-      coverageSummary = {
-        sceneCoveragePercent: cov.sceneCoveragePercent,
-        backgroundPercent: cov.backgroundPercent,
-        objects: cov.objects.slice(0, 16).map((o) => ({
-          id: o.id,
-          percent: o.percent,
-          occluded: o.occluded,
-          clipped: o.clipped,
-        })),
-      };
-    }
+    coverage ??= coverageSummary(analyzeCoverage(res.pickIds, res.idMap, { width: res.width, height: res.height }));
   }
 
   console.log(JSON.stringify({
@@ -338,7 +266,8 @@ async function cmdStills(rest) {
     height,
     outDir,
     files,
-    coverage: coverageSummary,
+    coverage,
+    conflicts: scene.conflicts ?? [],
   }, null, 2));
   return 0;
 }
@@ -392,13 +321,9 @@ export async function runCli(argv = process.argv.slice(2)) {
         return 1;
     }
   } catch (err) {
-    let message = err?.message ?? String(err);
-    if (/Unsupported IR patch op/.test(message) && !message.includes('Valid ops:')) {
-      message += `. Valid ops: ${VALID_PATCH_OPS.join(', ')}`;
-    }
     console.error(JSON.stringify({
       status: 'error',
-      message,
+      message: err?.message ?? String(err),
     }));
     return 1;
   }

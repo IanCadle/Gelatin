@@ -47,13 +47,14 @@ export interface IRBaseEntry {
 
 export interface IRPin {
   id: string;
-  target: string;
+  /** The object it holds. A pin without one only keeps its place clear. */
+  target?: string;
   space: 'world' | 'socket';
   worldPos?: Vec3Input;
   socket?: string;
   offset?: Vec3Input;
-  lock: PinLockMode;
-  clearanceRadius: number;
+  lock?: PinLockMode;
+  clearanceRadius?: number;
 }
 
 export interface IRTombstone {

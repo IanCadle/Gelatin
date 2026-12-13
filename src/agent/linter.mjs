@@ -8,9 +8,9 @@ import {
   normalizeEnvironment, normalizeTransform, parseColorLinear, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS,
   sourceTag as makeSourceTag, transformBounds,
 } from '../core/index.mjs';
-import { computeNodeOBB, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
+import { computeNodeOBB, CONSTRAINT_RULES, constraintTargets, resolveReference, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
 import { analyzeFieldGraph } from '../field/index.mjs';
-import { constraintNodes, IR_SCHEMA, isIRDocument, readAnchor, readIR } from '../ir/document.mjs';
+import { IR_SCHEMA, isIRDocument, readIR } from '../ir/document.mjs';
 import { layerOf, materialProblems } from '../ir/material.mjs';
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { checkContext, sceneFromSolved, solveIR } from '../ir/scene.mjs';
@@ -22,8 +22,6 @@ const OPTION_KEYS = [
   'budgets', 'overlapTolerance', 'groundTolerance', 'floatThreshold', 'contactTolerance', 'groundY', 'hoistThreshold',
   'checkFraming', 'checkOverlaps', 'checkGrounding', 'renderWidth', 'renderHeight', 'camera', 'buildContext',
 ];
-// Constraints that put two objects in contact on purpose.
-const CONTACT_KINDS = ['on', 'against', 'span', 'coaxial', 'tangent', 'revolute'];
 const DARK_ALBEDO = 0.008;
 const BRIGHT_ALBEDO = 0.95;
 // What defineMaterial() adds next to the field graph it compiles.
@@ -165,7 +163,7 @@ function fromConflict(c) {
     return problem(c.code, c.offenderId, c.message, `Move "${c.offenderId}" at least ${c.requiredClearance}m away from "${c.pinNodeId}"; planPatch() suggests how`, severity);
   }
   if (c.code === 'OBB_OVERLAP') return overlapProblem(c.nodeA, c.nodeB, c, c.coincident);
-  const id = c.subject ?? c.gearA ?? c.nodeA ?? c.target;
+  const id = c.subject ?? c.nodeId ?? c.gearA ?? c.nodeA;
   return problem(c.code, typeof id === 'string' ? id : null, c.message, c.fixHint ?? 'Change or remove the constraint, or move one of the objects', severity);
 }
 
@@ -270,25 +268,23 @@ function checkTransform(o, solved, lint) {
 
 /** Which objects belong together, from constraints and socket pins. */
 function linksBetween({ objects, constraints, pins }) {
-  const byId = Object.fromEntries(objects.map((o) => [o.id, o]));
+  const byId = new Map(objects.map((o) => [o.id, o]));
   const contact = new Set();
   const neighbours = new Map(objects.map((o) => [o, new Set()]));
   const grounded = new Set();
   const link = (a, b) => {
-    if (a === b) return;
+    if (a === b || !byId.has(a) || !byId.has(b)) return;
     contact.add(pairKey(a, b));
-    if (Object.hasOwn(byId, a) && Object.hasOwn(byId, b)) {
-      neighbours.get(byId[a]).add(byId[b]);
-      neighbours.get(byId[b]).add(byId[a]);
-    }
+    neighbours.get(byId.get(a)).add(byId.get(b));
+    neighbours.get(byId.get(b)).add(byId.get(a));
   };
   for (const c of constraints) {
     if (c.kind === 'ground' || c.kind === 'span') grounded.add(c.subject);
-    if (CONTACT_KINDS.includes(c.kind)) for (const other of constraintNodes(c, byId).slice(1)) link(c.subject, other);
+    if (CONSTRAINT_RULES[c.kind]?.touches) for (const other of constraintTargets(c, byId)) link(c.subject, other);
   }
   for (const pin of pins) {
     if (pin.space === 'world') grounded.add(pin.target);
-    if (pin.space === 'socket' && typeof pin.socket === 'string') link(pin.target, readAnchor(pin.socket, byId).node);
+    if (pin.space === 'socket') link(pin.target, resolveReference(pin.socket, byId).nodeId);
   }
   return { byId, contact, neighbours, grounded };
 }
@@ -298,10 +294,10 @@ function checkPins({ objects, pins }, { byId }, lint) {
   const reported = new Set();
   for (const pin of pins) {
     const radius = pin.clearanceRadius ?? 0;
-    const held = byId[pin.target];
+    const held = byId.get(pin.target);
     const pos = pin.space === 'world' && pin.worldPos ? pin.worldPos : held?.pos;
     if (!(radius > 0) || !pos) continue;
-    const host = pin.space === 'socket' && typeof pin.socket === 'string' ? readAnchor(pin.socket, byId).node : null;
+    const host = pin.space === 'socket' ? resolveReference(pin.socket, byId).nodeId : null;
     const low = held ? held.worldBounds.min[1] : pos[1];
     const high = held ? held.worldBounds.max[1] : pos[1];
     for (const o of objects) {

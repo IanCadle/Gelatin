@@ -7,7 +7,7 @@
 //   - the width, deckThickness and lateralShift of a span are parameters of the spanning object
 // The rest of src/ir relies on that shape and does not check it again.
 
-import { normalizeTransform, RENDER_LAYERS, splitDottedId } from '../core/index.mjs';
+import { normalizeTransform, RENDER_LAYERS } from '../core/index.mjs';
 import { paramTargets, resolveGeneratorName, takesSize } from './generators.mjs';
 import { clone, didYouMean, isObject, nonFinitePath, problem } from './util.mjs';
 
@@ -19,10 +19,8 @@ const ENTRY_KEYS = [
   'id', 'name', 'generator', 'version', 'params', 'pos', 'rot', 'quat', 'scale', 'size', 'material', 'layer', 'sockets',
   'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed', 'sourceTag',
 ];
-const PIN_KEYS = ['id', 'target', 'space', 'worldPos', 'socket', 'offset', 'lock', 'clearanceRadius'];
 const TOMBSTONE_KEYS = ['id', 'deletedAtRevision', 'reason', 'snapshot'];
 const FLAGS = ['collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed'];
-const LOCKS = [true, false, 'position', 'world', 'socket', 'all'];
 const TRANSFORM_KEYS = ['pos', 'rot', 'quat', 'scale'];
 export const SPAN_PARAMS = ['width', 'deckThickness', 'lateralShift'];
 
@@ -192,7 +190,7 @@ export function readIR(raw) {
     ir.tombstones[id] = tomb;
   }
 
-  // Constraint kinds, options and references are the solver's business; it reports them as conflicts.
+  // The solver checks kinds, options and references, and reports what is wrong as conflicts.
   const constraints = Array.isArray(raw.layout) ? raw.layout : isObject(raw.layout) || raw.layout === undefined ? raw.layout?.constraints ?? [] : null;
   if (isObject(raw.layout)) checkKeys(raw.layout, ['constraints'], null, '"layout"');
   if (!Array.isArray(constraints)) {
@@ -200,11 +198,10 @@ export function readIR(raw) {
   } else {
     ir.layout.constraints = constraints.map((source, i) => {
       const c = clone(source);
-      if (!isObject(c) || typeof c.kind !== 'string' || typeof c.subject !== 'string' || !c.subject) {
-        bad('IR_INVALID_CONSTRAINT', c?.subject ?? null, `layout.constraints[${i}] must be an object with a string "kind" and "subject", got ${JSON.stringify(c)}`, 'Example: { kind: "ground", subject: "deck" }');
+      if (!isObject(c)) {
+        bad('IR_INVALID_CONSTRAINT', null, `layout.constraints[${i}] must be an object, got ${show(c)}`, 'Example: { kind: "ground", subject: "deck" }');
         return c;
       }
-      checkFinite(c, c.subject, `layout.constraints[${i}]`);
       const subject = Object.hasOwn(ir.base, c.subject) ? ir.base[c.subject] : null;
       if (c.kind === 'span' && subject && isObject(subject.params)) {
         for (const key of SPAN_PARAMS) {
@@ -221,27 +218,11 @@ export function readIR(raw) {
     });
   }
 
+  // The solver checks the fields of a pin. A pin named after an object holds that object, also once it is deleted.
   for (const [id, pin] of readItems(raw.pins, 'pins', 'pin')) {
-    const where = `pin "${id}"`;
-    checkKeys(pin, PIN_KEYS, id, where);
-    pin.target ??= id;
+    if (pin.target === undefined && Object.hasOwn(ir.base, id)) pin.target = id;
     pin.space ??= pin.socket ? 'socket' : 'world';
-    pin.lock ??= pin.space === 'world' ? 'position' : 'socket';
-    pin.clearanceRadius ??= 0;
-    if (typeof pin.target !== 'string' || !pin.target) bad('IR_INVALID_PIN', id, `target of ${where} must be an object id, got ${show(pin.target)}`, 'Set target to an id from base');
-    if (pin.space === 'world') {
-      delete pin.socket;
-    } else if (pin.space === 'socket') {
-      delete pin.worldPos;
-      if (typeof pin.socket !== 'string' || !(pin.socket.lastIndexOf('.') > 0)) {
-        bad('IR_INVALID_PIN', id, `socket of ${where} must be "<object>.<socket>", got ${show(pin.socket)}`, 'Example: socket: "deck.rail_left"');
-      }
-    } else {
-      bad('IR_INVALID_PIN', id, `space of ${where} must be "world" or "socket", got ${show(pin.space)}`, 'Set space to "world" or "socket"');
-    }
-    for (const k of ['worldPos', 'offset']) if (pin[k] !== undefined) checkVec3(pin[k], id, `"${k}" of ${where}`);
-    if (![pin.lock].flat().every((l) => LOCKS.includes(l))) bad('IR_INVALID_PIN', id, `lock of ${where} is ${show(pin.lock)}`, `Use one of: ${LOCKS.join(', ')}`);
-    if (!Number.isFinite(pin.clearanceRadius) || pin.clearanceRadius < 0) bad('IR_INVALID_PIN', id, `clearanceRadius of ${where} must be a number >= 0, got ${show(pin.clearanceRadius)}`, 'Give a radius in metres');
+    delete pin[pin.space === 'socket' ? 'worldPos' : 'socket'];
     ir.pins[id] = pin;
   }
 
@@ -263,23 +244,4 @@ export function parseIR(raw) {
     throw Object.assign(new TypeError(issues.map((p) => `${p.code}: ${p.message}`).join('\n')), { code: issues[0].code, issues });
   }
   return ir;
-}
-
-// ---------------------------------------------------------------------------
-// References between parts of a document
-// ---------------------------------------------------------------------------
-/**
- * What an anchor points at, as { node, socket }, or null for a fixed position. `socket` is null for a whole node.
- * When nothing matches, `node` is the text itself, which is then reported as missing.
- */
-export function readAnchor(ref, base) {
-  if (isObject(ref)) return typeof ref.node === 'string' ? { node: ref.node, socket: ref.socket ?? null } : null;
-  if (typeof ref !== 'string') return null;
-  const found = splitDottedId(ref, (id) => Object.hasOwn(base, id));
-  return found ? { node: found.id, socket: found.part } : { node: ref, socket: null };
-}
-
-/** Every node a constraint needs, subject first. */
-export function constraintNodes(c, base) {
-  return [c.subject, ...[c.target, c.from, c.to].map((ref) => readAnchor(ref, base)?.node).filter((id) => id !== undefined)];
 }

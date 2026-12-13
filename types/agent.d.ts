@@ -1,7 +1,6 @@
 /**
  * @module @gelatin/engine/agent
- * AI Agent Interface: physical/spatial/optical scene linter, sandboxed offline stdio MCP
- * server, and <= 20-line compact JSON formatter.
+ * The scene checker, the offline MCP server over stdio, and a compact JSON formatter.
  */
 
 import type { SourceTag } from './core.js';
@@ -22,6 +21,8 @@ export declare const MCP_LIMITS: Readonly<{
   maxJsonDepth: number;
   maxParts: number;
   maxRenderDim: number;
+  /** Estimated work of one request, in microseconds. Requests above it are refused before they start. */
+  maxWork: number;
 }>;
 
 export type LintSeverity = 'error' | 'warn' | 'hint';
@@ -103,19 +104,34 @@ export interface McpResponse {
   };
 }
 
-export interface McpServerOptions {
+export interface McpRequestOptions {
+  /** The only folder images may be written to. Default: the current folder. */
+  root?: string;
+  /** Default: `MCP_LIMITS.maxPayloadBytes`. */
+  maxPayloadBytes?: number;
+}
+
+export interface McpServerOptions extends McpRequestOptions {
+  /** A readable stream. Default: `process.stdin`. */
   input?: unknown;
+  /** A writable stream. Default: `process.stdout`. */
   output?: unknown;
+}
+
+export interface McpServer {
+  stop(): void;
+  /** Resolves when every request received so far is answered. */
+  flush(): Promise<void>;
 }
 
 /** Run automatic physical, spatial, optical, framing, and static-field lint checks on a scene or IR document. */
 export declare function lintScene(scene: RenderSceneInput | IRDocument, opts?: LintOptions): LintResult;
 
-/** Dispatch a single JSON-RPC 2.0 MCP request programmatically (sandboxed: 2 MB, depth <= 16, parts <= 512). */
-export declare function handleMcpRequest(rawReq: McpRequest | string): Promise<McpResponse>;
+/** Answer one JSON-RPC 2.0 request, given as an object or as JSON text. Returns `null` for notifications. */
+export declare function handleMcpRequest(rawReq: McpRequest | string, opts?: McpRequestOptions): Promise<McpResponse | null>;
 
-/** Start the offline local stdio JSON-RPC 2.0 MCP server. */
-export declare function startMcpServer(opts?: McpServerOptions): void;
+/** Serve MCP requests from stdin, one at a time. Messages are lines of JSON, or have a Content-Length header. */
+export declare function startMcpServer(opts?: McpServerOptions): McpServer;
 
 /** Format any lint, check, patch, or still result into a strict `<= maxLines` compact JSON string. */
 export declare function formatCompactResult(result: unknown, opts?: { maxLines?: number }): string;

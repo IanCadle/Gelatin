@@ -223,6 +223,13 @@ export function paramTargets(generator, key, value) {
   return [[spec.aliases?.[key] ?? key, value]];
 }
 
+/** The parameters that give a spanning object the solved size [width, height, length], or null for other shapes. */
+export function spanParams({ generator, params }, [width, height, length]) {
+  const name = resolveGeneratorName(generator);
+  if (name === 'bevelBox') return { ...params, width, height, length };
+  return name === 'extrude2D' ? { ...params, depth: length } : null;
+}
+
 export const takesSize = (generator) => Boolean(GENERATORS[resolveGeneratorName(generator)]?.size);
 
 const limitError = (message) => Object.assign(new RangeError(message), { code: 'BUDGET_PARAM_EXCEEDED' });
