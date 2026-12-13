@@ -2,7 +2,7 @@
 // static/dynamic dependency & cost analysis, CSE planning, and SourceTag attribution.
 
 import {
-  canonicalJsonHash, closestName, linearToSrgb, MATERIAL_KEYS, parseColorLinear, REMOVED_MATERIAL_KEYS,
+  canonicalJsonHash, didYouMean, linearToSrgb, MATERIAL_KEYS, parseColorLinear, REMOVED_MATERIAL_KEYS,
   sourceTag as makeSourceTag, srgbToLinear, warnAboveWhite,
 } from '../core/index.mjs';
 
@@ -880,8 +880,7 @@ export function normalizeMaterialChannels(raw) {
   for (const key of Object.keys(raw)) {
     if (Object.hasOwn(MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
     const old = CHANNEL_SUGGESTIONS[key] ?? REMOVED_MATERIAL_KEYS[key];
-    const near = old ? null : closestName(key, [...Object.keys(MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
-    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : near ? ` Did you mean "${near}"?` : '';
+    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, [...Object.keys(MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
     throw new TypeError(`Unknown material channel "${key}".${hint} Channels: ${Object.keys(MATERIAL_CHANNELS).join(', ')}.`);
   }
   const out = {};

@@ -38,6 +38,7 @@ export function closestName(name, candidates) {
   const low = String(name).toLowerCase();
   let best = null, bestDist = Infinity;
   for (const cand of candidates) {
+    if (cand == null) continue;
     const c = String(cand).toLowerCase();
     let d = editDistance(low, c);
     if (low.length >= 4 && c.length >= 4 && (c.includes(low) || low.includes(c))) d = Math.min(d, 2);
@@ -46,6 +47,12 @@ export function closestName(name, candidates) {
   // Half of a short name may be wrong at most, or every short name would be "close" to every other.
   const length = Math.max(low.length, String(best).length);
   return best !== null && bestDist <= Math.min(length >> 1, Math.max(2, Math.floor(length * 0.45))) ? best : null;
+}
+
+/** ` Did you mean "x"?` for the closest of `candidates`, ready to follow the end of a sentence, or an empty string. */
+export function didYouMean(name, candidates) {
+  const near = typeof name === 'string' ? closestName(name, candidates) : null;
+  return near === null ? '' : ` Did you mean "${near}"?`;
 }
 
 /**
@@ -59,8 +66,7 @@ export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = nul
   const unknown = Object.keys(obj).filter((k) => k[0] !== '_' && !known.has(k));
   for (const key of unknown) {
     const old = removed && Object.hasOwn(removed, key) ? removed[key] : null;
-    const near = old ? null : closestName(key, known);
-    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : near ? ` Did you mean "${near}"?` : '';
+    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, known);
     if (typeof where === 'function') where('UNKNOWN', `is not a known setting.${hint}`, key);
     else warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
   }

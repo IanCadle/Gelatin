@@ -225,7 +225,7 @@ export declare function stableStringify(val: unknown, tagSpecial?: boolean): str
 /** Console warning with the `[Gelatin4]` prefix, printed once per distinct text. */
 export declare function warnOnce(message: string): void;
 /** What can be wrong with a setting. */
-export type SettingProblemCode = 'UNKNOWN' | 'UNUSED' | 'NON_FINITE_VALUE' | 'RANGE' | 'INVALID_COLOR' | 'AMBIGUOUS_COLOR' | 'INVALID_NAME' | 'INVALID_LAYER' | 'INVALID_ENVIRONMENT';
+export type SettingProblemCode = 'UNKNOWN' | 'UNUSED' | 'NON_FINITE_VALUE' | 'RANGE' | 'INVALID_COLOR' | 'AMBIGUOUS_COLOR' | 'INVALID_NAME' | 'INVALID_LAYER' | 'INVALID_UNIFORM' | 'INVALID_ENVIRONMENT';
 /** One finding of `normalizeMaterial` or `normalizeEnvironment`. `text` reads on from the name of the setting. */
 export interface SettingProblem { code: SettingProblemCode; key: string; text: string }
 /** Where a problem goes: the words its console warning starts with, or a function that gets it instead. */
@@ -233,7 +233,9 @@ export type ProblemPlace = string | ((code: SettingProblemCode, text: string) =>
 /** Report a problem to its place. */
 export declare function tell(where: ProblemPlace, code: SettingProblemCode, text: string): void;
 /** The candidate most like `name` (case ignored), or null when nothing is close enough to be a likely typo. */
-export declare function closestName(name: string, candidates: Iterable<string>): string | null;
+export declare function closestName(name: string, candidates: Iterable<string | null | undefined>): string | null;
+/** ` Did you mean "x"?` for the closest of `candidates`, ready to follow the end of a sentence, or an empty string. */
+export declare function didYouMean(name: unknown, candidates: Iterable<string | null | undefined>): string;
 /**
  * Warn once per key of `obj` not in `knownKeys` and return those keys. Keys starting with `_` are skipped.
  * `removed` maps an old name to its replacement, or to a sentence when it has none.
@@ -338,6 +340,10 @@ export declare function packSceneV2(sceneObjects: readonly SceneObjectLike[]): P
 export declare function unpackSceneV2Header(binary: ArrayBuffer): SceneV2Header;
 /** Draw layers, in the order of their codes in packed instance flags. */
 export declare const RENDER_LAYERS: readonly RenderLayer[];
+/** The settings of a material that hold a picture. */
+export declare const TEXTURE_SLOTS: readonly string[];
+/** Why `values` cannot be given to the uniforms of a `defineMaterial()` graph, or null when they can. */
+export declare function uniformProblem(graph: object | null | undefined, values: Readonly<Record<string, unknown>>): string | null;
 /** Every setting name a material accepts. */
 export declare const MATERIAL_KEYS: ReadonlySet<string>;
 /** `MATERIAL_KEYS`, plus the keys `defineMaterial()` writes when `material` came from it. */
@@ -483,6 +489,8 @@ export type PresetName = 'coastal' | 'outdoor' | 'dusk' | 'sunset' | 'dawn' | 'n
 export declare const ENV_MODES: Readonly<Record<PresetName, number>>;
 /** What a renderer can show: the finished picture, or one of its ingredients. */
 export declare const AOV_MODES: Readonly<Record<'beauty' | 'albedo' | 'normal' | 'roughness' | 'curvature' | 'cavity' | 'depth' | 'pickId', number>>;
+/** The `AOV_MODES` name that `mode` (a name in any case, or a number) stands for, or null after a warning. */
+export declare function aovName(mode: string | number): keyof typeof AOV_MODES | null;
 /** Every setting name an environment accepts. */
 export declare const ENVIRONMENT_KEYS: ReadonlySet<string>;
 /** Old environment names: the name to use now, or a sentence when there is none. */
@@ -703,16 +711,9 @@ export declare function findObject(scene: GelatinScene, ref: string | number | S
  */
 export declare function findMaterial(scene: GelatinScene, ref: string | number | MaterialInput): MaterialInput | null;
 /**
- * Change a material of a live scene: the rule behind `updateMaterial`, `setUniform` and `updateTexture` on every backend.
- *
- * - A **material** id, name or index changes that material, so everything wearing it changes.
- * - An **object** (or scatter layer) id changes only that object. If something else wears the same material, the object first gets
- *   its own copy, added to `scene.materials` with the id `'<material>/<object>'`.
- *
- * `uniforms` are merged; any other key replaces the old value. Entries drawn in the layer their material asked for follow it to its
- * new layer. A `defineMaterial()` graph decides color, roughness, metallic, height, emissive and clearcoat by itself, so setting one
- * of those on such a material changes nothing and warns: use `uniform()` and `setUniform`. Returns the changed material and the entry `ref` named (null for a material), or null after a warning.
+ * The material an object or scatter layer asks for: its `material` when that is one, else the one at `materialIndex`, else the one
+ * `material` gives the id, name or index of, else the first of the scene. Null when the scene has no such material.
  */
-export declare function editMaterial(scene: GelatinScene, ref: string | number | MaterialInput, patch: Partial<MaterialInput>, where?: string): { material: MaterialInput; entry: SceneObjectEntry | SceneScatterEntry | null } | null;
+export declare function wornMaterial(scene: { materials?: readonly MaterialInput[] }, entry: { material?: unknown; materialIndex?: number }, find?: (ref: string | number) => MaterialInput | null | undefined): MaterialInput | null;
 /** Split `'id.part'` where ids may contain dots: the whole text first, then the longest id that exists. Null when none does. */
 export declare function splitDottedId(ref: string, hasId: (id: string) => boolean): { id: string; part: string | null } | null;

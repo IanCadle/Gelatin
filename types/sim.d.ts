@@ -6,7 +6,7 @@
  * first-class optional `@dimforge/rapier3d-compat` rigid-body physics adapter.
  */
 
-import type { GelatinScene, MeshData, NumericArray, PRNG, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
+import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
 
 export declare const SIM_SCHEMA: 'gelatin.sim.v1';
 
@@ -515,35 +515,6 @@ export declare class FixedTimestepLoop {
   restore(snap: FixedLoopSnapshot): void;
 }
 
-export interface SeededRngSnapshot {
-  schema: 'gelatin.sim.v1';
-  kind: 'rng';
-  state: number;
-}
-
-/** Core's `PRNG` with the same snapshot and restore as everything else here. */
-export interface SeededRng extends PRNG {
-  snapshot(): SeededRngSnapshot;
-  restore(snap: SeededRngSnapshot): void;
-}
-
-export interface ReplayData<T = unknown> {
-  schema: 'gelatin.sim.v1';
-  kind: 'replay';
-  meta: Record<string, unknown>;
-  frames: Array<{ tick: number; input: T }>;
-}
-
-export interface ReplayRecorder<T = unknown> {
-  readonly length: number;
-  record(tick: number, input: T): void;
-  getInput(tick: number): T | null;
-  hasTick(tick: number): boolean;
-  reset(): void;
-  export(): ReplayData<T>;
-  import(data: ReplayData<T>): void;
-}
-
 export interface InputPointerState {
   x: number;
   y: number;
@@ -622,12 +593,6 @@ export declare function sphereCast(
 
 /** Create a deterministic fixed-timestep simulation loop. */
 export declare function createFixedLoop(opts?: FixedLoopOptions | number): FixedTimestepLoop;
-
-/** Create a deterministic, snapshot-capable PRNG (Mulberry32). */
-export declare function createSeededRng(seed?: number | string): SeededRng;
-
-/** Create a per-tick input replay recorder with JSON-serializable export/import. */
-export declare function createReplayRecorder<T = unknown>(opts?: { meta?: Record<string, unknown> }): ReplayRecorder<T>;
 
 /** Create a headless-safe keyboard/pointer input manager with action bindings and snapshot/restore. */
 export declare function createInputManager(target?: EventTarget | null, opts?: InputManagerOptions): InputManager;

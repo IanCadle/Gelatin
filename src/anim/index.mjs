@@ -3,16 +3,11 @@
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
 import {
-  closestName, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
+  didYouMean, eulerToQuat, mat4, quatNormalize, quatSlerp, quatToEuler, sampleTrack,
 } from '../core/index.mjs';
 import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
 
 const ZERO3 = Object.freeze([0, 0, 0]);
-
-const didYouMean = (name, candidates) => {
-  const near = closestName(name, candidates);
-  return near === null ? '' : ` Did you mean "${near}"?`;
-};
 
 // `rot` is YXZ Euler angles or a quaternion; missing means no turn.
 function writeRotInput(rot, out, off) {
@@ -98,7 +93,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     const p = typeof parent === 'string' ? nameToIndex.get(parent) : parent;
     if (!Number.isInteger(p) || p >= jointCount) {
       throw new Error(
-        `createSkeleton: joint "${names[i]}" has unknown parent ${JSON.stringify(parent)}.${typeof parent === 'string' ? didYouMean(parent, names) : ''}`,
+        `createSkeleton: joint "${names[i]}" has unknown parent ${JSON.stringify(parent)}.${didYouMean(parent, names)}`,
       );
     }
     if (p >= 0) parents[i] = p;

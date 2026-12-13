@@ -10,39 +10,6 @@ const DEG2RAD = Math.PI / 180;
 const MAX_PITCH = Math.PI * 0.5 - 0.02;
 
 /**
- * Extract 6 inward-facing normalized frustum planes [nx, ny, nz, d]
- * from a column-major OpenGL clip-space matrix (NDC x,y,z in [-1, 1]).
- * A point p is inside when dot(n, p) + d >= 0 for all planes.
- */
-export function extractFrustumPlanes(m) {
-  const planes = [
-    // Left:   row3 + row0
-    [m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]],
-    // Right:  row3 - row0
-    [m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]],
-    // Bottom: row3 + row1
-    [m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]],
-    // Top:    row3 - row1
-    [m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]],
-    // Near:   row3 + row2
-    [m[3] + m[2], m[7] + m[6], m[11] + m[10], m[15] + m[14]],
-    // Far:    row3 - row2
-    [m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]],
-  ];
-  for (let i = 0; i < 6; i++) {
-    const p = planes[i];
-    const len = Math.hypot(p[0], p[1], p[2]);
-    if (len > 1e-8) {
-      p[0] /= len;
-      p[1] /= len;
-      p[2] /= len;
-      p[3] /= len;
-    }
-  }
-  return planes;
-}
-
-/**
  * The world-space box and sphere around a scene, a list of objects, a mesh, or bounds themselves; hidden things do not count.
  * With `excludeWater`, water only counts when there is nothing else (it is often far larger than what the camera should show).
  */
@@ -384,7 +351,6 @@ export class OrbitCameraController {
     const projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far);
     const viewProjReversedZ = mat4.multiply(projReversedZ, view);
     const viewProjGL = mat4.multiply(projGL, view);
-    const frustumPlanes = extractFrustumPlanes(viewProjGL);
 
     return {
       eye,
@@ -404,7 +370,6 @@ export class OrbitCameraController {
       projGL,
       viewProjReversedZ,
       viewProjGL,
-      frustumPlanes,
     };
   }
 

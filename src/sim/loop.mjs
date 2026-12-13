@@ -1,6 +1,6 @@
-// The fixed-step loop, the seeded random numbers and the replay recorder.
+// The fixed-step loop.
 
-import { clamp, createPRNG } from '../core/index.mjs';
+import { clamp } from '../core/index.mjs';
 import { checkCount, checkNumber, checkPositive } from './checks.mjs';
 import { max, min } from './math.mjs';
 import { checkSnapshot, stamp } from './snapshot.mjs';
@@ -61,46 +61,3 @@ export class FixedTimestepLoop {
 }
 
 export const createFixedLoop = (opts = {}) => new FixedTimestepLoop(opts);
-
-// The engine's one random generator (`createPRNG`), plus saving and loading.
-export function createSeededRng(seed = 1) {
-  const rng = createPRNG(seed);
-  return Object.assign(rng, {
-    snapshot: () => stamp('rng', { state: rng.state }),
-    restore(saved) {
-      checkSnapshot(saved, 'rng');
-      rng.state = saved.state;
-    },
-  });
-}
-
-export function createReplayRecorder(opts = {}) {
-  let frames = new Map();
-  let meta = opts.meta ? { ...opts.meta } : {};
-  const copy = (value) => (value && typeof value === 'object' ? structuredClone(value) : value);
-  return {
-    get length() {
-      return frames.size;
-    },
-    record: (tick, input) => {
-      frames.set(tick | 0, copy(input));
-    },
-    getInput: (tick) => (frames.has(tick | 0) ? copy(frames.get(tick | 0)) : null),
-    hasTick: (tick) => frames.has(tick | 0),
-    reset: () => {
-      frames.clear();
-    },
-    export: () =>
-      stamp('replay', {
-        meta: copy(meta),
-        frames: [...frames.entries()].sort((a, b) => a[0] - b[0]).map(([tick, input]) => ({ tick, input: copy(input) })),
-      }),
-    import(saved) {
-      checkSnapshot(saved, 'replay');
-      if (!Array.isArray(saved.frames)) throw new Error('Invalid replay data.');
-      frames = new Map();
-      meta = saved.meta ? copy(saved.meta) : {};
-      for (const frame of saved.frames) frames.set(frame.tick | 0, copy(frame.input));
-    },
-  };
-}

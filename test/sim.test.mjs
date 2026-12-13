@@ -8,7 +8,7 @@ import { openPage, stage } from './helpers/page.mjs';
 import { createPRNG, createScene, geom, mat4, mountViewer } from '../src/index.mjs';
 import {
   buildTrimeshBVH, createCharacterController, createFixedLoop, createHeightfieldCollider, createInputManager,
-  createPhysicsWorld, createReplayRecorder, createSeededRng, createSpatialWorld, raycast,
+  createPhysicsWorld, createSpatialWorld, raycast,
 } from '../src/sim/index.mjs';
 
 await RAPIER.init();
@@ -757,11 +757,11 @@ test('sim: editing a body that is not there says so once, with the closest id', 
   }
 });
 
-// ------------------------------------------------------------------ saving, seeds
+// ------------------------------------------------------------------ saving
 
 test('sim: a snapshot of one kind never loads as another', () => {
-  const s = spatial(), r = weightless(), rec = createReplayRecorder();
-  const all = { spatial: s, rapier: r, loop: createFixedLoop(), rng: createSeededRng(1), character: createCharacterController(s), input: createInputManager(null), replay: { snapshot: rec.export, restore: rec.import } };
+  const s = spatial(), r = weightless();
+  const all = { spatial: s, rapier: r, loop: createFixedLoop(), character: createCharacterController(s), input: createInputManager(null) };
   s.addBody({ id: 'keep' });
   r.addBody({ id: 'keep' });
   for (const from in all) for (const to in all) {
@@ -823,20 +823,6 @@ test('sim: both worlds replay bit for bit from a snapshot, also in a new world',
 
 test('sim: automatic ids step around ids already taken', () => {
   for (const [, make] of BOTH) { const w = make(); w.addBody({ id: 'body_0' }); assert.equal(w.addBody(), 'body_1'); }
-});
-
-test('sim: the seeded generator is the engine one, so every seed counts', () => {
-  const take = (r) => Array.from({ length: 5 }, r.next);
-  for (const seed of ['a', 'b', 'forest', 0, 1, 0.5, 0.25, -3]) assert.deepEqual(take(createSeededRng(seed)), take(createPRNG(seed)), String(seed));
-  const r = createSeededRng('forest');
-  r.next();
-  r.int(1, 6);
-  const s = JSON.parse(JSON.stringify(r.snapshot())), a = take(r), other = createSeededRng(9);
-  r.restore(s);
-  assert.deepEqual(take(r), a);
-  other.restore(s);
-  assert.deepEqual(take(other), a);
-  assert.equal(r.pick([]), undefined);
 });
 
 test('sim: standalone terrain answers the same as terrain in a world', () => {

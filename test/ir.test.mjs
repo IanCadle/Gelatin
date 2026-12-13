@@ -369,7 +369,7 @@ test('patches are checked like documents', () => {
     [{ op: 'set_param', target: 'a' }, /changes nothing/],
     [{ op: 'set_param', target: 'aa', params: { width: 1 } }, /"aa" does not exist.*"a"/],
     [{ op: 'set_parm', target: 'a', params: { width: 1 } }, /Unsupported IR patch op "set_parm".*set_param/],
-    [{ operations: [] }, /did you mean "ops"/],
+    [{ operations: [] }, /Did you mean "ops"/],
     [{ ops: [] }, /non-empty/],
     [{ op: 'add_base', target: 'a', node: box(1, 1, 1) }, /already exists/],
     ...['__restore_base', '__raw', 'constructor', 'toString'].map((op) => [{ op, target: 'a', value: {} }, /Unsupported IR patch op/]),
