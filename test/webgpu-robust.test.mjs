@@ -227,6 +227,13 @@ test('a mesh that got more morph targets since it was loaded gives back only the
   r.dispose();
 });
 
+test('a mesh whose indices point past its vertices is reported', async () => {
+  const r = await open(one());
+  r.setMesh('a', { positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 9] });
+  warned(/3 vertices uses vertex 9/);
+  r.dispose();
+});
+
 test('a character that was hidden while buffers grew is drawn when it is shown again', async () => {
   const n = BALL.positions.length / 3, mesh = { ...BALL, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => Number(i % 4 === 0)) };
   for (const others of [1, 0]) { // with and without another character on screen
