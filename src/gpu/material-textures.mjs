@@ -10,9 +10,7 @@ const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
 };
-const ALIASES = { albedoTexture: 'baseColorTexture', ormTexture: 'metallicRoughnessTexture' };
-export const TEXTURE_SLOTS = [...Object.keys(MAPS), ...Object.keys(ALIASES)];
-export const canonicalSlot = (slot) => ALIASES[slot] ?? slot;
+export const TEXTURE_SLOTS = Object.keys(MAPS);
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
 const sameSource = (a, b) => (a?._key ?? null) === (b?._key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
@@ -40,23 +38,17 @@ export class MaterialTextures {
     return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
   }
 
-  /** Give `mat` the layer set its description asks for. The caller runs `place` afterwards. */
+  /** Give `mat` the layer set its look asks for. The caller runs `place` afterwards. */
   attach(mat, scene) {
-    const d = mat.desc, id = mat.label, maps = {};
-    let first = null;
+    const id = mat.label, maps = {};
     for (const [slot, key] of Object.entries(MAPS)) {
-      const alias = Object.keys(ALIASES).find((a) => ALIASES[a] === slot);
-      const ref = d[slot] ?? (alias ? d[alias] : undefined);
+      const ref = mat.look[slot];
       maps[key] = ref == null ? null : resolveExternalTexSource(ref, scene);
       if (ref != null && !maps[key]) this.fail(id, slot, null, `Unrecognized texture source on material "${id}" slot "${slot}"`);
-      first ??= maps[key];
     }
-    d._uvTransform = mat.source._uvTransform ?? first?.uvTransform;
-    d._wrapS = mat.source._wrapS ?? first?.wrapS; d._wrapT = mat.source._wrapT ?? first?.wrapT;
     let set = null;
-    if (first) {
-      maps.isOrm = !d.metallicRoughnessTexture && Boolean(d.ormTexture);
-      for (const s of this.sets) if (s.isOrm === maps.isOrm && Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
+    if (sourcesOf(maps).length) {
+      for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
         set = { ...maps, hasEmissive: Boolean(maps.emissive), size: maps.emissive ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
@@ -87,8 +79,7 @@ export class MaterialTextures {
     for (const s of this.sets) for (const src of sourcesOf(s)) live.add(src._key);
     for (const [k, bm] of this.images) if (!live.has(k)) { this.images.delete(k); bm.close?.(); }
 
-    const names = materials.map((m) => m.desc).filter((d) => TEXTURE_SLOTS.every((k) => d[k] == null)).map((d) => d.texture ?? d.textureLayer ?? d.pbrLayer)
-      .filter((v) => v != null && v !== 'none' && v !== 'solid' && resolveTextureLayer(v, this.baker.customLayerMap) >= 0);
+    const names = materials.filter((m) => !m.textures && resolveTextureLayer(m.look.texture, this.baker.customLayerMap) >= 0).map((m) => m.look.texture);
     const usesBase = names.length > 0 || this.baker.layerCount > PBR_BASE_LAYER_COUNT;
     const baked = this.bakeNames(names), changed = [];
     let replaced = false;
@@ -111,9 +102,9 @@ export class MaterialTextures {
     for (const m of materials) {
       if (m.oldTextures && (!m.textures || m.textures.settled)) { this.drop(m.oldTextures); m.oldTextures = null; }
       const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
-      const layer = has ? s.baseLayer : undefined, flags = has ? 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) : undefined;
-      if (m.desc._extLayer === layer && m.desc._extFlags === flags) continue;
-      m.desc._extLayer = layer; m.desc._extFlags = flags; changed.push(m);
+      const images = has ? { layer: s.baseLayer, flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) } : null;
+      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags) continue;
+      m.images = images; changed.push(m);
     }
     return { replaced, changed, baked };
   }

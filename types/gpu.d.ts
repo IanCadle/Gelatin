@@ -876,7 +876,6 @@ export declare class WebGpuCinemaRenderer {
   dispose(): void;
 }
 
-export declare function parseColorLinear(input: ColorInput | null | undefined, fallback?: Vec3Input, allowHdr?: boolean): Vec3;
 export declare function packMaterialGpu(desc: PbrMaterialDesc | MaterialDesc | null | undefined, out: Float32Array, o?: number, customLayerMap?: Map<string, number> | null): Float32Array;
 export declare function extractReversedZFrustumPlanes(vp: NumericArray, out: Float32Array): void;
 
