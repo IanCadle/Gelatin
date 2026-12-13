@@ -511,7 +511,7 @@ test('hardening[10]: all 15 subpaths match .d.ts exports and declared runtime re
 
   assert.equal(Object.keys(ENVIRONMENT_PRESETS).length, 9);
   const env = normalizeEnvironment('overcast');
-  for (const k of ['preset', 'sunDir', 'sunElevation', 'fogDensity', 'windSpeed', 'softboxes', 'bloomStrength', 'shadowStrength']) {
+  for (const k of ['preset', 'sunDir', 'skyHorizon', 'windSpeed', 'windDir', 'bloomStrength', 'shadowStrength']) {
     assert.ok(k in env, `normalizeEnvironment missing "${k}"`);
   }
 

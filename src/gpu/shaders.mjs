@@ -10,7 +10,8 @@ export const SKIN_META_BYTES = 80;
 export const CLUSTER_COUNT = 2304;
 export const CLUSTER_MAX_LIGHTS = 64;
 
-export const AOV_MODES = Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
+import { AOV_MODES } from '../core/index.mjs';
+export { AOV_MODES };
 
 export const OCEAN_WAVES = Object.freeze([
   [0.86, 0.51, 0.22, 26, 0.36, 1], [0.34, 0.94, 0.14, 15.5, 0.32, 1.08],
@@ -31,7 +32,7 @@ export function sampleOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0) 
 }
 export const sampleOceanHeight = (x, z, t = 0, ws = 8, wl = 0) => sampleOceanState(x, z, t, ws, wl).height;
 
-import { G0_F, G0_FM, COMMON_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL } from './pbr-include.mjs';
+import { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL } from './pbr-include.mjs';
 import { extractFieldUniforms } from './pbr-baker.mjs';
 export { COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL };
 
@@ -56,8 +57,8 @@ fn evSkNC(v:VertexInSkinnedNC,vi:u32)->SkG{return evSkCore(v.position,v.normal,v
 const SHD_H = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var<uniform>u_cascade:vec4u;@group(0)@binding(5)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(6)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(7)var<storage,read>matExt:array<vec4f>;
 struct ShO{@builtin(position)clip:vec4f,@location(0)uv:vec2f,@location(1)@interpolate(flat)mid:u32};
 fn shC(wp:vec3f)->vec4f{if(u_cascade.x==0u){return u_frame.shadowViewProj0*vec4f(wp,1.0);}if(u_cascade.x==1u){return u_frame.shadowViewProj1*vec4f(wp,1.0);}return localShadowMats[min(u_cascade.x-2u,11u)]*vec4f(wp,1.0);}
-fn shUv(uv:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return uv*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=uv.x*e0.z;let sv=uv.y*e0.w;let u=su*e1.x+sv*e1.y+e0.x;let v=-su*e1.y+sv*e1.x+e0.y;let wm=u32(round(max(e1.z,0.0)));return vec2f(wrap1(u,wm&3u),wrap1(v,(wm>>2u)&3u));}
-@fragment fn fs_shadow_cutout(i:ShO){let m=materials[i.mid];let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=shUv(i.uv,max(m.texMapping.y,0.001),i.mid);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op<c){discard;}}}`;
+${MAT_UV_WGSL}
+@fragment fn fs_shadow_cutout(i:ShO){let m=materials[i.mid];let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=matUv(i.uv,max(m.texMapping.y,0.001),i.mid,0.0);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op<c){discard;}}}`;
 
 export const SHADOW_WGSL = `${SHD_H}${G1_I}@vertex fn vs_shadow_mesh(v:VertexIn,@builtin(instance_index)ii:u32)->ShO{let n=instances[ii];let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShO(shC(wp),v.uv,n.ids.y);}`;
 export const SHADOW_SKINNED_WGSL = `${SHD_H}${SKIN_G1}${SKIN_H_NOCOL}@vertex fn vs_shadow_mesh_skinned(v:VertexInSkinnedNC,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShO{let n=instances[ii];let m=materials[n.ids.y];let sg=evSkNC(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShO(shC(wp),v.uv,n.ids.y);}`;
@@ -86,7 +87,7 @@ let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=li>=0;
 let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
 let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);
 var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,1.0);var N=Ng;
-if(ht){if(tw<0.01){let uv=txUv(i.uv,us,i.materialId);let gx=txUvD(ux,us,i.materialId);let gy=txUvD(uy,us,i.materialId);
+if(ht){if(tw<0.01){let gx=matUvD(ux,us,i.materialId);let gy=matUvD(uy,us,i.materialId);let uv=matUv(i.uv,us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));
 var tn=vec3f(0.0,0.0,1.0);
 if(uExt){ta=textureSampleGrad(extAlbedoTex,texSampler,uv,lu,gx,gy);tn=textureSampleGrad(extNormalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;to=textureSampleGrad(extOrmTex,texSampler,uv,lu,gx,gy);}
 else{ta=textureSampleGrad(albedoTex,texSampler,uv,lu,gx,gy);tn=textureSampleGrad(normalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;to=textureSampleGrad(ormTex,texSampler,uv,lu,gx,gy);}
@@ -97,7 +98,7 @@ if(bw.x>0.015){if(uExt){tra+=textureSampleGrad(extAlbedoTex,texSampler,tp.zy,lu,
 if(bw.y>0.015){if(uExt){tra+=textureSampleGrad(extAlbedoTex,texSampler,tp.xz,lu,px.xz,py.xz)*bw.y;tro+=textureSampleGrad(extOrmTex,texSampler,tp.xz,lu,px.xz,py.xz)*bw.y;let nY=textureSampleGrad(extNormalTex,texSampler,tp.xz,lu,px.xz,py.xz).xyz*2.0-1.0;let tY=vec3f(nY.xy*ns+Ng.xz,abs(nY.z)*Ng.y);tnS+=vec3f(tY.x,tY.z,tY.y)*bw.y;}else{tra+=textureSampleGrad(albedoTex,texSampler,tp.xz,lu,px.xz,py.xz)*bw.y;tro+=textureSampleGrad(ormTex,texSampler,tp.xz,lu,px.xz,py.xz)*bw.y;let nY=textureSampleGrad(normalTex,texSampler,tp.xz,lu,px.xz,py.xz).xyz*2.0-1.0;let tY=vec3f(nY.xy*ns+Ng.xz,abs(nY.z)*Ng.y);tnS+=vec3f(tY.x,tY.z,tY.y)*bw.y;}}
 if(bw.z>0.015){if(uExt){tra+=textureSampleGrad(extAlbedoTex,texSampler,tp.xy,lu,px.xy,py.xy)*bw.z;tro+=textureSampleGrad(extOrmTex,texSampler,tp.xy,lu,px.xy,py.xy)*bw.z;let nZ=textureSampleGrad(extNormalTex,texSampler,tp.xy,lu,px.xy,py.xy).xyz*2.0-1.0;tnS+=vec3f(nZ.xy*ns+Ng.xy,abs(nZ.z)*Ng.z)*bw.z;}else{tra+=textureSampleGrad(albedoTex,texSampler,tp.xy,lu,px.xy,py.xy)*bw.z;tro+=textureSampleGrad(ormTex,texSampler,tp.xy,lu,px.xy,py.xy)*bw.z;let nZ=textureSampleGrad(normalTex,texSampler,tp.xy,lu,px.xy,py.xy).xyz*2.0-1.0;tnS+=vec3f(nZ.xy*ns+Ng.xy,abs(nZ.z)*Ng.z)*bw.z;}}
 let trN=safeNormalize(tnS,Ng);
-if(tw>0.99){ta=tra;to=tro;N=trN;}else{let uv=txUv(i.uv,us,i.materialId);let gx=txUvD(ux,us,i.materialId);let gy=txUvD(uy,us,i.materialId);var ua=vec4f(1.0);var uo=vec4f(1.0);var un=vec3f(0.0,0.0,1.0);if(uExt){ua=textureSampleGrad(extAlbedoTex,texSampler,uv,lu,gx,gy);uo=textureSampleGrad(extOrmTex,texSampler,uv,lu,gx,gy);un=textureSampleGrad(extNormalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;}else{ua=textureSampleGrad(albedoTex,texSampler,uv,lu,gx,gy);uo=textureSampleGrad(ormTex,texSampler,uv,lu,gx,gy);un=textureSampleGrad(normalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;}ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(un.xy*ns,max(un.z,0.05)),Ng),trN,tw),Ng);}}}
+if(tw>0.99){ta=tra;to=tro;N=trN;}else{let gx=matUvD(ux,us,i.materialId);let gy=matUvD(uy,us,i.materialId);let uv=matUv(i.uv,us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));var ua=vec4f(1.0);var uo=vec4f(1.0);var un=vec3f(0.0,0.0,1.0);if(uExt){ua=textureSampleGrad(extAlbedoTex,texSampler,uv,lu,gx,gy);uo=textureSampleGrad(extOrmTex,texSampler,uv,lu,gx,gy);un=textureSampleGrad(extNormalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;}else{ua=textureSampleGrad(albedoTex,texSampler,uv,lu,gx,gy);uo=textureSampleGrad(ormTex,texSampler,uv,lu,gx,gy);un=textureSampleGrad(normalTex,texSampler,uv,lu,gx,gy).xyz*2.0-1.0;}ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(un.xy*ns,max(un.z,0.05)),Ng),trN,tw),Ng);}}}
 let alpha=clamp(ta.a*op*i.vCol.a,0.0,1.0);
 if(!isBlend&&m.optics.w>0.001&&alpha<m.optics.w){discard;}
 var al=m.baseColorRough.rgb*ta.rgb*i.vCol.rgb;
@@ -109,7 +110,7 @@ if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*
 let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
 let cc=m.metalClearcoat.y;let cr=clamp(m.metalClearcoat.z,0.03,0.95);
-var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eUv=txUv(i.uv,us,i.materialId);let eGx=txUvD(ux,us,i.materialId);let eGy=txUvD(uy,us,i.materialId);if(uExt){em*=textureSampleGrad(extAlbedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}else{em*=textureSampleGrad(albedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}}
+var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eGx=matUvD(ux,us,i.materialId);let eGy=matUvD(uy,us,i.materialId);let eUv=matUv(i.uv,us,i.materialId,max(max(abs(eGx.x),abs(eGx.y)),max(abs(eGy.x),abs(eGy.y))));if(uExt){em*=textureSampleGrad(extAlbedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}else{em*=textureSampleGrad(albedoTex,texSampler,eUv,lu+1u,eGx,eGy).rgb;}}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let res=shadePbrSurface(pv,m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);
 if(isBlend){return vec4f(res.rgb,select(alpha,1.0,u_frame.modeParams.y!=0u));}
@@ -184,7 +185,7 @@ return res;}
 
 const TRANS_BGL = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var opqTex:texture_2d<f32>;@group(0)@binding(3)var opqDep:texture_depth_2d;@group(0)@binding(4)var linS:sampler;@group(0)@binding(5)var shadowMap:texture_depth_2d_array;@group(0)@binding(6)var shadowSampler:sampler_comparison;@group(0)@binding(7)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(8)var hdriSampler:sampler;@group(0)@binding(9)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(10)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(11)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(12)var albedoTex:texture_2d_array<f32>;@group(0)@binding(13)var ormTex:texture_2d_array<f32>;@group(0)@binding(14)var texSampler:sampler;@group(0)@binding(15)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;@group(0)@binding(17)var<storage,read>matExt:array<vec4f>;@group(0)@binding(18)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(19)var localShadowMap:texture_depth_2d_array;
 fn trEnv(d:vec3f,lod:f32)->vec3f{if(u_frame.hdriParams.w>0.5){return textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(d,u_frame.hdriParams.y),clamp(lod,0.0,u_frame.hdriParams.z)).rgb*u_frame.hdriParams.x;}return evalSkyRadiance(d,u_frame,true);}
-fn trUv(uv:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return uv*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=uv.x*e0.z;let sv=uv.y*e0.w;let u=su*e1.x+sv*e1.y+e0.x;let v=-su*e1.y+sv*e1.x+e0.y;let wm=u32(round(max(e1.z,0.0)));return vec2f(wrap1(u,wm&3u),wrap1(v,(wm>>2u)&3u));}`;
+${MAT_UV_WGSL}`;
 const TRANS_HDR = `${TRANS_BGL}${G1_I}`;
 
 export const WATER_WGSL = `${TRANS_HDR}struct WO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)wn:vec3f,@location(2)cr:f32,@location(3)@interpolate(flat)mid:u32,@location(4)@interpolate(flat)pid:u32};
@@ -256,7 +257,7 @@ else{let cuv=clamp(clip.xy*u_frame.viewport.zw,vec2f(0.0),vec2f(0.999999));let z
 let cl=clusterGrid[min(u32(cuv.x*16.0),15u)+min(u32(cuv.y*9.0),8u)*16u+min(u32(max(log(max(lz,zn)/zn)/log(zf/zn)*16.0,0.0)),15u)*144u];
 let cn=min(cl.y,64u);for(var ci=0u;ci<cn;ci++){rf+=gLt(clusterLights[clusterIndices[cl.x+ci]],N,V,nv,a,ir,wp);}}
 return rf;}
-fn gSampleTex(m:MaterialGpu,uv:vec2f,mid:u32)->vec4f{let li=i32(round(m.texMapping.x));if(li<0){return vec4f(1.0);}let mf=u32(round(max(m.windFlags.w,0.0)));let tu=trUv(uv,max(m.texMapping.y,0.001),mid);var ta=vec4f(1.0);var trm=1.0;
+fn gSampleTex(m:MaterialGpu,uv:vec2f,mid:u32)->vec4f{let li=i32(round(m.texMapping.x));if(li<0){return vec4f(1.0);}let mf=u32(round(max(m.windFlags.w,0.0)));let tu=matUv(uv,max(m.texMapping.y,0.001),mid,0.0);var ta=vec4f(1.0);var trm=1.0;
 if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(extOrmTex,texSampler,tu,li,0.0).a;}}
 else{ta=textureSampleLevel(albedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(ormTex,texSampler,tu,li,0.0).a;}}
 return vec4f(ta.rgb,trm);}
@@ -453,9 +454,9 @@ let v=i.uv*2.0-1.0;return vec4f(agx(h*max(u_frame.renderParams.x,0.05)*clamp(1.0
 
 const PICK_HDR = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(5)var<storage,read>matExt:array<vec4f>;`;
 const PICK_TAIL = `struct PO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32,@location(1)uv:vec2f,@location(2)@interpolate(flat)mid:u32,@location(3)vColA:f32};
-fn pkUv(uv:vec2f,us:f32,mid:u32)->vec2f{let n=arrayLength(&matExt);if(mid*2u+1u>=n){return uv*us;}let e0=matExt[mid*2u];let e1=matExt[mid*2u+1u];let su=uv.x*e0.z;let sv=uv.y*e0.w;let u=su*e1.x+sv*e1.y+e0.x;let v=-su*e1.y+sv*e1.x+e0.y;let wm=u32(round(max(e1.z,0.0)));return vec2f(wrap1(u,wm&3u),wrap1(v,(wm>>2u)&3u));}
+${MAT_UV_WGSL}
 @fragment fn fs_pick(i:PO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}
-@fragment fn fs_pick_cutout(i:PO)->@location(0)vec4u{let m=materials[i.mid];let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=pkUv(i.uv,max(m.texMapping.y,0.001),i.mid);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op*i.vColA<c){discard;}}return vec4u(i.pid,0u,0u,1u);}`;
+@fragment fn fs_pick_cutout(i:PO)->@location(0)vec4u{let m=materials[i.mid];let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=matUv(i.uv,max(m.texMapping.y,0.001),i.mid,0.0);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op*i.vColA<c){discard;}}return vec4u(i.pid,0u,0u,1u);}`;
 export const PICK_MESH_WGSL = `${PICK_HDR}${G1_I}${V_COL}${PICK_TAIL}@vertex fn vs_pick_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];let m=materials[n.ids.y];return PO(u_frame.viewProj*vec4f(wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame),1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a);}`;
 export const PICK_SKINNED_WGSL = `${PICK_HDR}${SKIN_G1}${SKIN_H}${PICK_TAIL}@vertex fn vs_pick_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];let m=materials[n.ids.y];let sg=evSk(v,vi);return PO(u_frame.viewProj*vec4f(wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame),1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a);}`;
 export const PICK_SCATTER_WGSL = `${PICK_HDR}${G1_SC}${PICK_TAIL}@vertex fn vs_pick_scatter(v:VertexIn,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let mid=r.packed.z>>16u;return PO(u_frame.viewProj*vec4f(scWp(r,uScQ(r),v.position,v.attr.z,materials[mid],u_frame),1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,1.0);}`;

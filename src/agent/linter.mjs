@@ -4,8 +4,8 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  COMPACT_SCATTER_BYTES, computeBounds, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
-  sourceTag as makeSourceTag, transformBounds,
+  computeBounds, findMaterial, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
 } from '../core/index.mjs';
 import { computeNodeOBB, CONSTRAINT_RULES, constraintTargets, resolveReference, testObbOverlap, testObbPinClearance } from '../constraints/index.mjs';
 import { analyzeFieldGraph } from '../field/index.mjs';
@@ -14,7 +14,7 @@ import { environmentProblems, layerOf, materialProblems } from '../ir/material.m
 import { createOverlapTest, isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { checkContext, sceneFromSolved, solveIR } from '../ir/scene.mjs';
 import { didYouMean, isObject, nonFinitePath, problem } from '../ir/util.mjs';
-import { analyzeCoverage, renderSoftware, unpackCompactScatter } from '../viewer/software.mjs';
+import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 
 const DEFAULT_BUDGETS = Object.freeze({ maxParts: 512, maxTriangles: 2_000_000, hoistThreshold: 20 });
 const OPTION_KEYS = [
@@ -434,9 +434,7 @@ function reportFloating(boxes, owner, ground, floatThreshold, lint) {
 // ---------------------------------------------------------------------------
 function readScatterRecords(data) {
   if (Array.isArray(data)) return data;
-  const [buffer, offset, bytes] = data instanceof ArrayBuffer ? [data, 0, data.byteLength]
-    : ArrayBuffer.isView(data) ? [data.buffer, data.byteOffset, data.byteLength] : [];
-  return buffer ? unpackCompactScatter(buffer.slice(offset, offset + bytes - (bytes % COMPACT_SCATTER_BYTES))) : null;
+  return data instanceof ArrayBuffer || ArrayBuffer.isView(data) ? unpackCompactScatter(data) : null;
 }
 
 /** Returns the layers that can be drawn. */
