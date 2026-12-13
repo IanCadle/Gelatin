@@ -4,19 +4,22 @@ import assert from 'node:assert/strict';
 import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
 import { webgl2Canvas } from './helpers/fake-webgl2.mjs';
 import { drawnObjects, frameOf } from './helpers/drawn.mjs';
-import { mountViewer, geom, packCompactScatter, parseColorLinear } from '../src/index.mjs';
-import { stablePickId } from '../src/core/index.mjs';
+import { Euler, Quaternion } from 'three';
+import { mountViewer, geom, packCompactScatter, parseColorLinear, createPRNG } from '../src/index.mjs';
+import { computeBounds, normalizeMaterial, stablePickId } from '../src/core/index.mjs';
 import { packLights } from '../src/gpu/light-pack.mjs';
 import { compileField, compileSdfCpu } from '../src/field/index.mjs';
-import { createIR, applyPatch } from '../src/ir/index.mjs';
-import { lintScene } from '../src/agent/index.mjs';
+import { createIR, applyPatch, materializeIRToScene, restoreEntityAnchor, saveEntityAnchor } from '../src/ir/index.mjs';
+import { PassThrough } from 'node:stream';
+import { lintScene, startMcpServer } from '../src/agent/index.mjs';
 import { createAnimationClip, createAnimationMixer } from '../src/anim/index.mjs';
-import { createCharacterController, createSpatialWorld } from '../src/sim/index.mjs';
-import { createParticleSystem } from '../src/fx/index.mjs';
-import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
-import { solveConstraints } from '../src/constraints/index.mjs';
+import { createCharacterController, createFixedLoop, createInputManager, createSpatialWorld } from '../src/sim/index.mjs';
+import { createParticleSystem, createSpatialAudio } from '../src/fx/index.mjs';
+import { attachMeshletRuntime, buildMeshletHierarchy, evaluateMeshletCutCPU } from '../src/meshlet/index.mjs';
+import { checkReachability, solveConstraints } from '../src/constraints/index.mjs';
 import { OrbitCameraController } from '../src/viewer/camera.mjs';
 import { RangeAllocator } from '../src/gpu/scene-records.mjs';
+import { sunAreas } from '../src/gpu/sun-shadow.mjs';
 import { exportGLB, loadGLB } from '../src/gltf/index.mjs';
 import { parseKTX2 } from '../src/gltf/ktx2.mjs';
 import { decodeMeshoptVertexBuffer } from '../src/gltf/meshopt.mjs';
@@ -38,6 +41,8 @@ async function mounted(scene, use, { backend = 'webgpu', size = [320, 180] } = {
   await settle();
   try { return await use(v, c, settle); } finally { v.dispose(); }
 }
+
+const close = (a, b, eps = 1e-5, what = '') => assert.ok(Math.abs(a - b) <= eps, `${what} ${a}, expected ${b}`);
 
 test('a hue below 0 goes round the wheel', () => {
   for (const [h, same] of [[-120, 240], [-30, 330], [-400, 320]]) assert.deepEqual(parseColorLinear(`hsl(${h} 80% 50%)`), parseColorLinear(`hsl(${same} 80% 50%)`));
@@ -257,4 +262,195 @@ test('a WebGL 2 viewer on a canvas of the page gives everything back, joints of 
   const n = box.positions.length / 3, skinned = { ...box, joints: new Uint16Array(n * 4), weights: Float32Array.from({ length: n * 4 }, (_, i) => Number(i % 4 === 0)) };
   const left = await mounted({ objects: [at('a', [0, 0, 0], { mesh: skinned, skinIndex: 0 })], skins: [{ id: 's', jointMatrices: Float32Array.from({ length: 16 }, (_, i) => Number(i % 5 === 0)) }] }, (v, c) => c.gl.live, { backend: 'webgl2' });
   assert.deepEqual([...left].map((r) => r.kind), []);
+});
+
+// --- the second round ---
+
+test('streams forked from different seeds differ', () => {
+  const first = (seed) => createPRNG(seed).fork('trees').next();
+  assert.equal(first(1), first(1)); assert.notEqual(first(1), first(2));
+});
+
+test('a ball of radius 2 has a mean curvature of 1 / 2', () => {
+  const ball = compileSdfCpu(({ pos, length }) => length(pos).sub(2));
+  for (const p of [[2, 0, 0], [0, -2, 0], [1.2, 1.6, 0]]) close(ball.curvature(...p), 0.5, 1e-2);
+});
+
+test('a slope has the same normal everywhere, edges and corners too', () => {
+  for (const along of ['x', 'z']) {
+    const side = 5, size = 8, step = size / (side - 1), m = geom.terrainMesh(Float32Array.from({ length: side * side }, (_, i) => (along === 'x' ? i % side : Math.floor(i / side)) * step), null, null, { size, side });
+    for (let i = 0; i < side * side; i++) for (const [k, v] of [[along === 'x' ? 0 : 2, -Math.SQRT1_2], [1, Math.SQRT1_2]]) close(m.normals[i * 3 + k], v, 1e-5, `vertex ${i}`);
+  }
+});
+
+test('text aligned right ends at 0, and text aligned left starts there', () => {
+  const b = (align) => computeBounds(geom.text3D('HIL', { align }).positions);
+  const right = b('right'), left = b('left');
+  close(right.max[0], 0, 0.12); assert.ok(right.min[0] < -0.5);
+  close(left.min[0], 0, 0.12); assert.ok(left.max[0] > 0.5);
+});
+
+test('sun shadows reach what the camera looks at, also away from the scene', () => {
+  const target = [60, 0, 0], [, wide] = sunAreas({ center: [0, 0, 0], radius: 2 }, [60, 0, 20], target);
+  const spread = Math.hypot(...target.map((v, k) => v - wide.center[k]));
+  assert.ok(wide.radius >= spread + 4, `${wide.radius} around, ${spread} away`);
+});
+
+test('a place next to a deck keeps its distance from the edge when the deck gets wider', () => {
+  const deck = (width) => [{ id: 'deck', center: [0, 1, 0], width, length: 10 }];
+  for (const x of [3, -3]) { const saved = saveEntityAnchor([x, 1, 2], deck(4)); assert.deepEqual(restoreEntityAnchor(saved, deck(8)).pos.map((v) => +v.toFixed(6)), [Math.sign(x) * 5, 1, 2]); }
+});
+
+test('a clip that plays to and fro turns at its end', () => {
+  const door = { id: 'door', pos: [0, 0, 0] }, mixer = createAnimationMixer([door]);
+  mixer.addClip(createAnimationClip('swing', [{ target: 'door', path: 'translation', times: [0, 1], values: [0, 0, 0, 10, 0, 0] }]));
+  mixer.play('swing', { loop: 'pingpong' });
+  const seen = []; for (let i = 0; i < 8; i++) { mixer.update(0.25); seen.push(Math.round(door.pos[0] * 10) / 10); }
+  assert.deepEqual(seen, [2.5, 5, 7.5, 10, 7.5, 5, 2.5, 0]);
+});
+
+test('a key held when the window loses focus is no longer held', () => {
+  const on = {}, host = { addEventListener: (k, f) => { on[k] = f; }, removeEventListener() {} }, input = createInputManager(host);
+  on.keydown({ code: 'KeyW' }); assert.equal(input.isDown('forward'), true);
+  on.blur({}); assert.equal(input.isDown('forward'), false);
+});
+
+test('the rest of a step says how far the picture is between two ticks', () => {
+  const loop = createFixedLoop({ fixedDt: 0.1 });
+  close(loop.step(0.125).alpha, 0.25, 1e-9);
+});
+
+test('a push wears off by the clock, not by the number of steps', () => {
+  const after = (rate) => {
+    const world = createSpatialWorld(); world.addBody({ id: 'floor', type: 'static', shape: 'box', halfExtents: [50, 0.5, 50], pos: [0, -0.5, 0] });
+    const p = createCharacterController(world, { pos: [0, 0.01, 0] });
+    for (let i = 0; i < 5; i++) p.move([0, 0, 0], 1 / 60);
+    p.setVelocity([4, 0, 0]); for (let i = 0; i < rate / 5; i++) p.move([0, 0, 0], 1 / rate);
+    return p.position[0];
+  };
+  assert.ok(after(60) > 0.1); close(after(120), after(60), after(60) * 0.12);
+});
+
+test('no part of a detailed mesh is left out while one of its triangles faces the camera', () => {
+  let culled = 0;
+  for (const mesh of [geom.sphere(1, 16, 10), geom.sphere(1, 64, 40), geom.torus(1, 0.4, 20, 10), geom.bevelBox(1, 1, 1, 0.2, 2)]) {
+    const h = buildMeshletHierarchy(mesh), mesh0 = h.lodRanges[0], d = h.meshletDescriptorsU32, corner = (k) => { const o = h.triangleIndices[k] * 12; return [...h.vertexData.subarray(o, o + 3)]; };
+    for (const eye of [[0, 0, 2], [2, 0.5, 0], [0.4, -2, 0.3], [-3, 3, 3], [0, 9, 1]]) {
+      const cut = evaluateMeshletCutCPU(h, [{}], { eye, target: [0, 0, 0] }, { enableFrustumCull: false, forcedLod: 0 }), drawn = new Set(cut.visible.map((v) => v.localMeshletIndex));
+      culled += cut.culledCone;
+      for (let m = mesh0.start; m < mesh0.start + mesh0.count; m++) if (!drawn.has(m)) for (let t = 0; t < d[m * 20 + 17]; t++) {
+        const [a, b, c] = [0, 1, 2].map((k) => corner(d[m * 20 + 16] + t * 3 + k)), u = b.map((v, k) => v - a[k]), w = c.map((v, k) => v - a[k]);
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], towards = n[0] * (eye[0] - a[0]) + n[1] * (eye[1] - a[1]) + n[2] * (eye[2] - a[2]);
+        assert.ok(towards <= 1e-7, `part ${m}, seen from ${eye}`);
+      }
+    }
+  }
+  assert.ok(culled > 0, 'and some parts are left out');
+});
+
+test('scattered copies turn around all three axes as objects do (the YXZ order of three.js)', () => {
+  for (const rot of [[0.4, 0.7, 1.1], [-1.2, 0.3, 2.5], [0.9, -0.8, -0.6]]) {
+    const q = new Quaternion().setFromEuler(new Euler(...rot, 'YXZ')), got = [...new Int16Array(packCompactScatter([{ pos: [0, 0, 0], rot }])).subarray(8, 12)].map((v) => v / 32767);
+    const same = Math.sign(got[0] * q.x + got[1] * q.y + got[2] * q.z + got[3] * q.w);
+    q.toArray().forEach((v, k) => close(got[k] * same, v, 1e-4, String(rot)));
+  }
+});
+
+test('an exported mesh with more than 65,535 corners points at the right ones', () => {
+  for (const count of [65535, 65536, 65537]) {
+    const positions = new Float32Array(count * 3), normals = new Float32Array(count * 3).fill(1), last = count - 1; positions.set([7, 8, 9], last * 3); positions[3] = 1;
+    const glb = exportGLB({ objects: [{ id: 'a', mesh: { positions, normals, uvs: new Float32Array(count * 2), indices: new Uint32Array([0, 1, last]) }, material: 'm' }], materials: [{ id: 'm' }] });
+    const dv = new DataView(glb.buffer, glb.byteOffset), len = dv.getUint32(12, true), json = JSON.parse(new TextDecoder().decode(glb.subarray(20, 20 + len)));
+    const a = json.accessors[json.meshes[0].primitives[0].indices], at = 28 + len + (json.bufferViews[a.bufferView].byteOffset ?? 0) + (a.byteOffset ?? 0);
+    const read = (k) => (a.componentType === 5123 ? dv.getUint16(at + k * 2, true) : dv.getUint32(at + k * 4, true));
+    assert.deepEqual([0, 1, 2].map(read), [0, 1, last]); assert.ok(a.componentType === 5125 || last < 65535, 'the last number of 16 bits is taken');
+  }
+});
+
+test('a picture keeps the wrap mode of each direction', () => {
+  const m = normalizeMaterial({ baseColorTexture: { ...picture(1), wrapS: 'clamp', wrapT: 'mirror' } });
+  assert.deepEqual([m.wrapS, m.wrapT], [normalizeMaterial({ wrapS: 'clamp' }).wrapS, normalizeMaterial({ wrapT: 'mirror' }).wrapT]); assert.notEqual(m.wrapS, m.wrapT);
+});
+
+test('GLSL rounds a half to the even number, as WGSL and the CPU do', () => {
+  const made = compileField(({ pos, round, vec3 }) => ({ color: vec3(round(pos.x), 0, 0) }));
+  assert.match(String(made.glsl), /[^a-zA-Z]roundEven\([^)]*pos\.x/); // GLSL leaves the way round() takes for a half to the graphics card
+});
+
+test('a person does not fit under a low ceiling, and says where', () => {
+  const table = { id: 'table', center: [0, 1.25, 0], halfExtents: [3, 0.05, 3] }, sampleHeight = () => 0;
+  const go = (more) => checkReachability([0, 0], [8, 0], { sampleHeight, obstacles: [table], ...more });
+  assert.equal(go({}).blockedReason, 'START_NOT_WALKABLE');
+  assert.equal(go({ capsuleHeight: 1 }).reachable, true);
+});
+
+test('answers with letters of more than one byte carry the right length', async () => {
+  const input = new PassThrough(), output = new PassThrough(), said = [];
+  output.on('data', (d) => said.push(d));
+  startMcpServer({ input, output });
+  const json = JSON.stringify({ jsonrpc: '2.0', id: 'Grüße', method: 'ping' });
+  input.write(`Content-Length: ${new TextEncoder().encode(json).length}\r\n\r\n${json}`);
+  for (let i = 0; i < 100 && !said.length; i++) await new Promise((r) => setTimeout(r, 10));
+  const all = Buffer.concat(said), head = all.indexOf('\r\n\r\n'), length = Number(/Content-Length: (\d+)/.exec(all.subarray(0, head))[1]);
+  assert.equal(length, all.length - head - 4); assert.equal(JSON.parse(all.subarray(head + 4)).id, 'Grüße');
+});
+
+test('two objects that ask for the same pick id get two, and each is found by its own', async () => {
+  await mounted({ objects: [at('a', [0, 0, 0], { pickId: 77 }), at('b', [2, 0, 0], { pickId: 77 }), at('c', [4, 0, 0], { pickId: 0xffffff }), at('d', [6, 0, 0], { pickId: 0xffffff })] }, async (v) => {
+    log.calls.length = 0; await v.advance(0);
+    assert.equal(Object.keys(drawnObjects(log.calls)).filter((id) => Number(id) > 0).length, 4);
+  });
+});
+
+test('vertex colours brighter than 1 stay white', async () => {
+  const n = box.positions.length / 3;
+  await mounted({ objects: [at('a', [0, 0, 0], { mesh: { ...box, colors: new Float32Array(n * 3).fill(1.5) } })] }, async (v) => {
+    log.calls.length = 0; await v.advance(0);
+    const c = log.calls.find((x) => x.kind === 'drawIndexed' && x.pipeline.d.vertex.buffers.some((b) => b.attributes.some((a) => a.format === 'unorm8x4')));
+    const slot = c.pipeline.d.vertex.buffers.findIndex((b) => b.attributes.some((a) => a.format === 'unorm8x4')), { buffer, offset } = c.vertexBuffers[slot];
+    const first = new Uint32Array(c.indexBuffer.buffer.mem.slice(c.indexBuffer.offset + c.args[2] * 4, c.indexBuffer.offset + c.args[2] * 4 + 4).buffer)[0] + c.args[3];
+    assert.deepEqual([...buffer.mem.subarray(offset + first * 12, offset + first * 12 + 4)], [255, 255, 255, 255]);
+  });
+});
+
+test('a built-in texture is repeated by the first number of uvScale', async () => {
+  const values = (uvScale) => mounted({ materials: [{ id: 'm', color: '#fff', texture: 'basalt', uvScale }], objects: [at('a', [0, 0, 0])] }, async (v) => { log.calls.length = 0; await v.advance(0); return drawnObjects(log.calls)[stablePickId('a')].looks[0].material.values; });
+  assert.deepEqual(await values([3, 7]), await values([3, 1])); assert.notDeepEqual(await values([3, 1]), await values([1, 1]));
+});
+
+test('sound comes from where its emitter stands', () => {
+  const P = () => ({ value: 0, setValueAtTime(v) { this.value = v; }, setTargetAtTime(v) { this.value = v; }, cancelScheduledValues() {}, linearRampToValueAtTime(v) { this.value = v; } });
+  const node = (more) => ({ connect() {}, disconnect() {}, ...more });
+  const ctx = { currentTime: 0, state: 'running', destination: node(), listener: Object.fromEntries(['positionX', 'positionY', 'positionZ', 'forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ'].map((k) => [k, P()])), createGain: () => node({ gain: P() }), createPanner: () => node({ positionX: P(), positionY: P(), positionZ: P() }) };
+  const audio = createSpatialAudio({ audioContext: ctx }); audio.createEmitter('bell', { pos: [1, 2, 3] });
+  const { panner } = audio.getEmitter('bell'); assert.deepEqual(['X', 'Y', 'Z'].map((k) => panner[`position${k}`].value), [1, 2, 3]);
+});
+
+test('particles start with speeds from the lowest to the highest', async () => {
+  await mounted({ objects: [at('a', [0, 0, 0])] }, async (v) => {
+    const device = devices.at(-1), before = new Set(device.live);
+    const ps = createParticleSystem(v, { count: 64, speedMin: 1.25, speedMax: 7.75 }); await v.advance(1 / 60);
+    const uniforms = [...device.live].filter((b) => !before.has(b) && b.kind === 'buffer').map((b) => [b.label ?? b.d?.label, new Float32Array(b.mem.slice(0, 96).buffer).slice(0, 24)]);
+    assert.ok(uniforms.some(([, f]) => f[17] === 1.25 && f[18] === 7.75));
+    ps.dispose();
+  });
+});
+
+test('a document cannot ask for a shape of a million parts', () => {
+  for (const [generator, key, params] of [['involuteGear', 'teeth', {}], ['sphere', 'widthSegs', {}], ['cylinder', 'segs', {}], ['torus', 'minorSegs', {}], ['plane', 'segX', {}], ['bevelBox', 'bevelSegs', {}], ['lathe', 'segs', { profile2D: [[1, 0], [1, 1]] }]]) {
+    assert.throws(() => materializeIRToScene({ base: { a: { generator, params: { ...params, [key]: 1e6 } } } }), new RegExp(`BUDGET_PARAM_EXCEEDED.*"${key}"`), generator);
+  }
+});
+
+test('a pick on WebGL 2 draws the pixel that was asked for', async () => {
+  const places = [[-6, 3, 0], [5, -4, 0], [0, 0, 0]];
+  await mounted({ objects: places.map((pos, i) => at(`o${i}`, pos)) }, async (v, c) => {
+    for (const place of places) {
+      const views = [], p = v.project(place); c.gl.viewport = (...a) => views.push(a);
+      await v.pickAt(p.x, p.y);
+      // The one pixel of the picture is the first from the left and from below; y of the page goes down.
+      const [x, y, w, h] = views.at(-1), from = [x + (p.x / 320) * w, y + (1 - p.y / 180) * h];
+      assert.ok(from.every((q) => q >= 0 && q <= 1), `${place} lands on ${from}`);
+    }
+  }, { backend: 'webgl2' });
 });
