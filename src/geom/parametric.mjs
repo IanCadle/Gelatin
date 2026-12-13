@@ -2,7 +2,8 @@
 // lathe, extrude2D (ear-clipping with holes & bevels), loftSpline and tubeSpline (Bishop frames).
 
 import { buildMeshData, computeNormals } from './derivatives.mjs';
-import { clamp, validateOpts } from './util.mjs';
+import { clamp, polygonArea, warnOnce } from '../core/index.mjs';
+import { validateOpts } from './util.mjs';
 
 function pt2(p) {
   if (Array.isArray(p) || ArrayBuffer.isView(p)) {
@@ -46,9 +47,8 @@ export const LATHE_OPTS = new Set(['capBottom', 'capTop', 'creaseAngleDeg', 'phi
  * True when the disc that would close either end of a profile runs through the profile itself,
  * or both discs lie in one plane, so the points must be the cross-section of a ring.
  */
-function isRingSection(pts) {
+function isRingSection(pts, eps) {
   const a = pts[0], b = pts[pts.length - 1];
-  const eps = 1e-6;
   if (a[0] > eps && b[0] > eps && Math.abs(a[1] - b[1]) < eps) return true;
   return [a, b].some(([rEnd, y]) => {
     if (rEnd <= eps) return false;
@@ -97,31 +97,31 @@ export function lathe(profile2D, segs = 48, opts = {}) {
   }
 
   // Deduplicate adjacent identical points
+  const box = boundsOf(pts);
+  const eps = Math.max(box.maxX, box.maxY - box.minY) * 1e-6;
+  const samePoint = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= eps;
   const cleaned = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
-    const prev = cleaned[cleaned.length - 1];
-    if (Math.hypot(pts[i][0] - prev[0], pts[i][1] - prev[1]) > 1e-7) {
-      cleaned.push(pts[i]);
-    }
+    if (!samePoint(pts[i], cleaned[cleaned.length - 1])) cleaned.push(pts[i]);
   }
   pts = cleaned;
   if (pts.length < 2) {
     throw new RangeError('lathe requires at least 2 distinct profile points');
   }
+  pts = pts.map(([r, y]) => [r <= eps ? 0 : r, y]);
 
   // The surface encloses a solid either by a disc at each end, or, for the cross-section of a
   // ring, by joining the two ends. It is a ring when a disc would cut through the profile.
-  const samePoint = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-5;
-  if (!samePoint(pts[0], pts[pts.length - 1]) && capBottom && capTop && isRingSection(pts)) {
+  if (!samePoint(pts[0], pts[pts.length - 1]) && capBottom && capTop && isRingSection(pts, eps)) {
     pts.push([pts[0][0], pts[0][1]]);
   }
   const isClosedProfile = pts.length >= 3 && samePoint(pts[0], pts[pts.length - 1]);
 
   // Counter-clockwise around that solid puts the normal (dy, -dr) on the outside.
-  const outline = isClosedProfile || isRingSection(pts)
+  const outline = isClosedProfile || isRingSection(pts, eps)
     ? pts
     : [...pts, [0, pts[pts.length - 1][1]], [0, pts[0][1]]];
-  if (signedArea2D(outline) < 0) pts.reverse();
+  if (polygonArea(outline) < 0) pts.reverse();
 
   // Compute segment normals & cumulative arc lengths
   const nPts = pts.length;
@@ -138,13 +138,13 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     segNr[i] = dy / len;
     segNy[i] = -dr / len;
   }
-  const totalArc = Math.max(arcLen[nPts - 1], 1e-6);
+  const totalArc = arcLen[nPts - 1];
   const cosCrease = Math.cos((creaseAngleDeg * Math.PI) / 180);
 
   // Build ring definitions with crease splitting
   const ringDefs = [];
   for (let i = 0; i < nPts; i++) {
-    const r = Math.max(0, pts[i][0]);
+    const r = pts[i][0];
     const y = pts[i][1];
     const v = arcLen[i] / totalArc;
     const starts = i === 0, ends = i === nPts - 1;
@@ -167,6 +167,13 @@ export function lathe(profile2D, segs = 48, opts = {}) {
   const uvs = [];
   const indices = [];
 
+  // A full turn ends on the exact numbers it started with, so the seam has no gap
+  const fullTurn = Math.abs(phiLength - Math.PI * 2) < 1e-9;
+  const spin = Array.from({ length: s + 1 }, (_, i) => {
+    const theta = phiStart + (fullTurn && i === s ? 0 : (i / s) * phiLength);
+    return [Math.sin(theta), Math.cos(theta)];
+  });
+
   const ringStarts = [];
   for (let k = 0; k < ringDefs.length; k++) {
     const def = ringDefs[k];
@@ -174,9 +181,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     ringStarts.push(start);
     for (let i = 0; i <= s; i++) {
       const u = i / s;
-      const theta = phiStart + u * phiLength;
-      const st = Math.sin(theta);
-      const ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(def.r * st, def.y, def.r * ct);
       normals.push(def.nr * st, def.ny, def.nr * ct);
       uvs.push(u, def.v);
@@ -188,14 +193,14 @@ export function lathe(profile2D, segs = 48, opts = {}) {
       for (let i = 0; i < s; i++) {
         const a0 = prevStart + i, a1 = a0 + 1;
         const b0 = start + i, b1 = b0 + 1;
-        if (rPrev > 1e-6) indices.push(a0, a1, b1);
-        if (rCurr > 1e-6) indices.push(a0, b1, b0);
+        if (rPrev > 0) indices.push(a0, a1, b1);
+        if (rCurr > 0) indices.push(a0, b1, b0);
       }
     }
   }
 
   // Optional bottom cap (-Y)
-  if (!isClosedProfile && capBottom && pts[0][0] > 1e-6) {
+  if (!isClosedProfile && capBottom && pts[0][0] > 0) {
     const r0 = pts[0][0], y0 = pts[0][1];
     const cIdx = positions.length / 3;
     positions.push(0, y0, 0);
@@ -203,8 +208,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     uvs.push(0.5, 0.5);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = phiStart + (i / s) * phiLength;
-      const st = Math.sin(theta), ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(r0 * st, y0, r0 * ct);
       normals.push(0, -1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 + 0.5 * ct);
@@ -216,7 +220,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
 
   // Optional top cap (+Y)
   const lastPt = pts[nPts - 1];
-  if (!isClosedProfile && capTop && lastPt[0] > 1e-6) {
+  if (!isClosedProfile && capTop && lastPt[0] > 0) {
     const r1 = lastPt[0], y1 = lastPt[1];
     const cIdx = positions.length / 3;
     positions.push(0, y1, 0);
@@ -224,8 +228,7 @@ export function lathe(profile2D, segs = 48, opts = {}) {
     uvs.push(0.5, 0.5);
     const rimStart = positions.length / 3;
     for (let i = 0; i <= s; i++) {
-      const theta = phiStart + (i / s) * phiLength;
-      const st = Math.sin(theta), ct = Math.cos(theta);
+      const [st, ct] = spin[i];
       positions.push(r1 * st, y1, r1 * ct);
       normals.push(0, 1, 0);
       uvs.push(0.5 + 0.5 * st, 0.5 - 0.5 * ct);
@@ -247,16 +250,6 @@ export function lathe(profile2D, segs = 48, opts = {}) {
 // ============================================================================
 // 2. 2D POLYGON TRIANGULATION (Eberly Hole Bridging + Ear Clipping) & EXTRUDE2D
 // ============================================================================
-function signedArea2D(poly) {
-  let a = 0;
-  for (let i = 0, n = poly.length; i < n; i++) {
-    const p = poly[i];
-    const q = poly[(i + 1) % n];
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a * 0.5;
-}
-
 function cleanPolygon2D(rawPts, eps = 1e-9) {
   const pts = rawPts.map(pt2);
   const out = [];
@@ -291,13 +284,13 @@ function pointInTriangle2D(px, py, ax, ay, bx, by, cx, cy, eps = 1e-12) {
 export function triangulatePolygon2D(outerRaw, holesRaw = []) {
   const outer = cleanPolygon2D(outerRaw);
   if (outer.length < 3) return { vertices: outer, triangles: [] };
-  if (signedArea2D(outer) < 0) outer.reverse();
+  if (polygonArea(outer) < 0) outer.reverse();
 
   const holes = [];
   for (const hRaw of holesRaw) {
     const h = cleanPolygon2D(hRaw);
     if (h.length < 3) continue;
-    if (signedArea2D(h) > 0) h.reverse(); // holes must be CW
+    if (polygonArea(h) > 0) h.reverse(); // holes must be CW
     holes.push(h);
   }
 
@@ -744,7 +737,7 @@ export const EXTRUDE2D_OPTS = new Set(['bevelSize', 'bevelSegs', 'holes', 'cente
  * Default extrudes XY along Z (`[-depth/2, +depth/2]`); pass `axis: 'y'` for XZ extrusion along Y.
  */
 export function extrude2D(points2D, depth = 1, opts = {}) {
-  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS, { bevel: 'bevelSize', bevelThickness: 'bevelSize', bevelSegments: 'bevelSegs' });
+  validateOpts('extrude2D', opts, EXTRUDE2D_OPTS);
   if (typeof depth !== 'number' || !Number.isFinite(depth) || depth <= 0) {
     throw new RangeError(`extrude2D: depth must be a positive finite number, got ${depth}`);
   }
@@ -768,8 +761,8 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   if (outer.length < 3) {
     throw new RangeError('extrude2D requires at least 3 distinct points');
   }
-  if (signedArea2D(outer) < 0) outer.reverse();
-  if (Math.abs(signedArea2D(outer)) <= 1e-14) {
+  if (polygonArea(outer) < 0) outer.reverse();
+  if (Math.abs(polygonArea(outer)) <= 1e-14) {
     throw new RangeError('extrude2D: outer polygon has zero area');
   }
 
@@ -777,7 +770,7 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   for (const h of holes) {
     const ch = cleanPolygon2D(h);
     if (ch.length < 3) continue;
-    if (signedArea2D(ch) > 0) ch.reverse();
+    if (polygonArea(ch) > 0) ch.reverse();
     cleanHoles.push(ch);
   }
 
@@ -815,7 +808,7 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
 
   const contours = [outer, ...cleanHoles];
   if (contoursTouch(contours)) {
-    console.warn('[gelatin] extrude2D: an outline or hole crosses or touches itself, so its end faces may overlap and it gets no bevel. Give points that trace a simple loop.');
+    warnOnce('extrude2D: an outline or hole crosses or touches itself, so its end faces may overlap and it gets no bevel. Give points that trace a simple loop.');
     bSize = 0;
   }
 
@@ -823,7 +816,7 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
   const insetBy = (inset) => contours.map((c) => offsetContour2D(c, inset));
   while (bSize > 0) {
     const inset = insetBy(bSize);
-    if (inset.every((c, i) => signedArea2D(c) * (i === 0 ? 1 : -1) > 0) && !contoursTouch(inset)) break;
+    if (inset.every((c, i) => polygonArea(c) * (i === 0 ? 1 : -1) > 0) && !contoursTouch(inset)) break;
     bSize = bSize > 1e-9 ? bSize * 0.5 : 0;
   }
   const bSegs = bSize > 0 ? Math.max(1, Math.round(bevelSegs)) : 0;
@@ -1034,7 +1027,7 @@ export function loftSpline(rings3D, opts = {}) {
   } = opts || {};
 
   if ((capStart || capEnd) && (closed || !ringClosed)) {
-    console.warn('[gelatin] loftSpline: capStart and capEnd only apply to an open loft of closed rings (closed: false, ringClosed: true), so they were ignored.');
+    warnOnce('loftSpline: capStart and capEnd only apply to an open loft of closed rings (closed: false, ringClosed: true), so they were ignored.');
   }
   if (!Array.isArray(rings3D) || rings3D.length < 2) {
     throw new RangeError('loftSpline requires at least 2 cross-section rings');
@@ -1414,7 +1407,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
 
     for (let j = 0; j <= rSegs; j++) {
       const u = j / rSegs;
-      const phi = u * Math.PI * 2;
+      const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
       const cp = Math.cos(phi), sp = Math.sin(phi);
       const rx = cp * N[0] + sp * B[0];
       const ry = cp * N[1] + sp * B[1];
@@ -1457,7 +1450,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
       uvs.push(0.5, 0.5);
       const rim = positions.length / 3;
       for (let j = 0; j <= rSegs; j++) {
-        const phi = (j / rSegs) * Math.PI * 2;
+        const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
         const cp = Math.cos(phi), sp = Math.sin(phi);
         positions.push(p[0] + rStart * (cp * N[0] + sp * B[0]), p[1] + rStart * (cp * N[1] + sp * B[1]), p[2] + rStart * (cp * N[2] + sp * B[2]));
         normals.push(-T[0], -T[1], -T[2]);
@@ -1478,7 +1471,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
       uvs.push(0.5, 0.5);
       const rim = positions.length / 3;
       for (let j = 0; j <= rSegs; j++) {
-        const phi = (j / rSegs) * Math.PI * 2;
+        const phi = ((j % rSegs) / rSegs) * Math.PI * 2;
         const cp = Math.cos(phi), sp = Math.sin(phi);
         positions.push(p[0] + rEnd * (cp * N[0] + sp * B[0]), p[1] + rEnd * (cp * N[1] + sp * B[1]), p[2] + rEnd * (cp * N[2] + sp * B[2]));
         normals.push(T[0], T[1], T[2]);

@@ -1,5 +1,6 @@
 import { extrude2D } from './parametric.mjs';
-import { clamp, validateOpts } from './util.mjs';
+import { clamp, warnOnce } from '../core/index.mjs';
+import { validateOpts } from './util.mjs';
 
 export const GEAR_OPTS = new Set([
   'teeth', 'module', 'thickness', 'boreRadius', 'spokes', 'rimWidth',
@@ -14,7 +15,7 @@ const TAU = Math.PI * 2;
  * rotY advances the teeth.
  */
 export function involuteGear(opts = {}) {
-  validateOpts('involuteGear', opts, GEAR_OPTS, { numTeeth: 'teeth', bore: 'boreRadius', pressureAngle: 'pressureAngleDeg' });
+  validateOpts('involuteGear', opts, GEAR_OPTS);
   const o = opts ?? {};
   const read = (name, fallback, ok, wanted) => {
     const value = o[name] ?? fallback;
@@ -122,8 +123,8 @@ export function involuteGear(opts = {}) {
   const windows = spokes > 0 ? spokeWindows({ spokes, m, boreRadius, hubRadius, rootRadius, rimRadius: rootRadius - rimWidth }) : [];
   holes.push(...windows);
   if (spokes > 0 && windows.length === 0 && (o.spokes ?? o.hubRadius ?? o.rimWidth) != null) {
-    console.warn(
-      `[gelatin] involuteGear: ${spokes} spokes do not fit between hubRadius ${hubRadius.toPrecision(3)} and the rim at ${(rootRadius - rimWidth).toPrecision(3)}, so the web is solid. ` +
+    warnOnce(
+      `involuteGear: ${spokes} spokes do not fit between hubRadius ${hubRadius.toPrecision(3)} and the rim at ${(rootRadius - rimWidth).toPrecision(3)}, so the web is solid. ` +
       'Use fewer spokes, a smaller hubRadius or rimWidth, or spokes: 0.'
     );
   }

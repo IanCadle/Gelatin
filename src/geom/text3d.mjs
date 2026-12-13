@@ -2,30 +2,20 @@
 // Clean, watertight, beveled 3D vector glyphs (A-Z, a-z small-caps, 0-9, common punctuation)
 // with kerning, multi-line layout, alignment, outward CCW normals, UVs, and surface derivatives.
 
-import { mat4 } from '../core/index.mjs';
+import { clamp, mat4, polygonArea } from '../core/index.mjs';
 import { buildMeshData, computeSurfaceDerivatives, mergeMeshes, transformMesh } from './derivatives.mjs';
 import { extrude2D } from './parametric.mjs';
-import { clamp, validateOpts } from './util.mjs';
+import { validateOpts } from './util.mjs';
 
 const SW = 0.142; // Standard stroke width relative to cap height (1.0)
 const HW = SW * 0.5;
 
-function signedArea2(poly) {
-  let a = 0;
-  for (let i = 0, n = poly.length; i < n; i++) {
-    const p = poly[i];
-    const q = poly[(i + 1) % n];
-    a += p[0] * q[1] - q[0] * p[1];
-  }
-  return a * 0.5;
-}
-
 function ensureCCW(poly) {
-  return signedArea2(poly) < 0 ? poly.slice().reverse() : poly;
+  return polygonArea(poly) < 0 ? poly.slice().reverse() : poly;
 }
 
 function ensureCW(poly) {
-  return signedArea2(poly) > 0 ? poly.slice().reverse() : poly;
+  return polygonArea(poly) > 0 ? poly.slice().reverse() : poly;
 }
 
 function cleanLoop(pts, eps = 1e-5) {
