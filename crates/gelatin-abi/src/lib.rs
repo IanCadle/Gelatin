@@ -1,28 +1,16 @@
 //! Shared Gelatin 4 C-ABI constants and bounded instance-owned staging helpers.
 //! No raw pointer provided by the host is ever dereferenced inside WASM kernels.
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Maximum heightfield grid dimension (513x513 = 2^9 + 1, power-of-two + 1 LOD grid).
 pub const MAX_GRID: usize = 513;
 
-/// Maximum packed vertices returned by geometry kernels.
-pub const MAX_VERTS: usize = 131_072;
-
-/// Maximum u32 triangle indices returned by geometry kernels.
-pub const MAX_INDICES: usize = 393_216;
-
 /// Packed vertex stride in f32s: pos(3) + norm(3) + uv(2) + attr(4: curvature, cavityAO, wind, thickness).
 pub const VERTEX_STRIDE: usize = 12;
 
-/// Maximum SDF CSG operations per mesh build (12 f32s per op).
+/// Maximum SDF CSG operations per mesh build.
 pub const MAX_SDF_OPS: usize = 256;
-
-/// Maximum spatial AABBs per overlap/sweep query (6 f32s per AABB).
-pub const MAX_AABBS: usize = 65_536;
-
-/// Maximum overlapping AABB pairs written per query (5 f32s per pair).
-pub const MAX_OVERLAPS: usize = 262_144;
 
 /// Maximum 2D Poisson-disk scatter samples (2 f32s per sample).
 pub const MAX_SCATTER: usize = 131_072;

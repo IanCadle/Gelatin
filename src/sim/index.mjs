@@ -13,13 +13,11 @@ export const SIM_SCHEMA = 'gelatin.sim.v1';
 export const BODY_TYPES = frz({ static: 0, dynamic: 1, kinematic: 2 });
 export const SHAPE_TYPES = frz({ sphere: 0, box: 1, capsule: 2, heightfield: 3, trimesh: 4, cylinder: 5 });
 
-const B_STAT = 0, B_KIN = 2, S_SPH = 0, S_BOX = 1, S_CAP = 2, S_HF = 3, S_TRI = 4, S_CYL = 5;
+const S_SPH = 0, S_BOX = 1, S_CAP = 2, S_HF = 3, S_TRI = 4, S_CYL = 5;
 const EPS = 1e-8, ALL = 0xffffffff, Z3 = [0, 0, 0], IQ = [0, 0, 0, 1], EMPTY_EV = frz([]);
-const B_NAMES = frz(['static', 'dynamic', 'kinematic']);
-const S_NAMES = frz(['sphere', 'box', 'capsule', 'heightfield', 'trimesh', 'cylinder']);
+const B_NAMES = Object.keys(BODY_TYPES), S_NAMES = Object.keys(SHAPE_TYPES);
 const NO_HIT = () => ({ hit: false, bodyId: null, distance: Infinity, point: null, normal: null });
 const HIT = (bodyId, distance, point, normal) => ({ hit: true, bodyId, distance, point, normal });
-const hitFrom = (a) => HIT(null, a[0], [a[1], a[2], a[3]], [a[4], a[5], a[6]]);
 const cellIdx = (v, o, c, n) => clamp(floor((v - o) / c), 0, n - 2);
 const invD = (x) => (abs(x) > 1e-12 ? 1 / x : 1e12);
 const rN = (a, o, n) => [...a.subarray(o, o + n)];
@@ -101,10 +99,9 @@ function drift(p, po, q, qo, lv, lo, av, ao, dt) {
 }
 
 function lerpTr(p0, o0, p1, o1, q0, qo0, q1, qo1, alpha, out) {
-  const t = clamp(alpha, 0, 1), po = out?.pos ?? [0, 0, 0], qo = out?.quat ?? [0, 0, 0, 1];
+  const t = clamp(alpha, 0, 1), o = out ?? {}, po = (o.pos ??= [0, 0, 0]);
   for (let k = 0; k < 3; k++) po[k] = p0[o0 + k] + (p1[o1 + k] - p0[o0 + k]) * t;
-  quatSlerp(q0, q1, t, qo, qo0, qo1);
-  return out ? ((out.pos = po), (out.quat = qo), out) : { pos: po, quat: qo };
+  quatSlerp(q0, q1, t, (o.quat ??= [0, 0, 0, 1]), qo0, qo1); return o;
 }
 
 const dotM = (m, o, x, y, z) => m[o] * x + m[o + 1] * y + m[o + 2] * z;
@@ -182,7 +179,7 @@ function mkWorld(backend, opts, w) {
   }
 
   const queryOf = (q, who) => {
-    if (q) for (const k in q) if (k !== 'mask' && k !== 'ignore') chkKeys(q, ['mask', 'ignore'], who);
+    if (q) chkKeys(q, ['mask', 'ignore'], who);
     return [bits(q?.mask ?? ALL, who, 'mask'), idSet(q?.ignore)];
   };
   const cast = (o, d, r, maxD, q, who) => {
@@ -339,10 +336,9 @@ function distPtCap(lx, ly, lz, r, hh) {
 function distPtBox(lx, ly, lz, hx, hy, hz) {
   const d = setPB(clamp(lx, -hx, hx), clamp(ly, -hy, hy), clamp(lz, -hz, hz), lx, ly, lz);
   if (d > 1e-6) return d;
-  const px = hx - abs(lx), py = hy - abs(ly), pz = hz - abs(lz), a = px <= py && px <= pz ? 0 : py <= pz ? 1 : 2;
-  const s = (a === 0 ? lx : a === 1 ? ly : lz) >= 0 ? 1 : -1;
-  _PB[3] = _PB[4] = _PB[5] = 0; _PB[3 + a] = s; _PB[a] = s * (a === 0 ? hx : a === 1 ? hy : hz);
-  return -(a === 0 ? px : a === 1 ? py : pz);
+  const p = [lx, ly, lz], h = [hx, hy, hz], gap = p.map((x, k) => h[k] - abs(x)), inside = min(...gap), a = gap.indexOf(inside), s = p[a] >= 0 ? 1 : -1; // out through the nearest face
+  _PB[3] = _PB[4] = _PB[5] = 0; _PB[3 + a] = s; _PB[a] = s * h[a];
+  return -inside;
 }
 
 function distPtCyl(lx, ly, lz, r, hh) {
@@ -433,8 +429,8 @@ function triOverlapsAabb(hx, hy, hz) {
   const [a0, a1, a2, b0, b1, b2, c0, c1, c2] = _pl;
   const sat = (ux, uy, uz) => { const p0 = ux * a0 + uy * a1 + uz * a2, p1 = ux * b0 + uy * b1 + uz * b2, p2 = ux * c0 + uy * c1 + uz * c2, r = abs(ux) * hx + abs(uy) * hy + abs(uz) * hz; return min(p0, p1, p2) <= r && max(p0, p1, p2) >= -r; };
   if (!sat(1, 0, 0) || !sat(0, 1, 0) || !sat(0, 0, 1)) return false;
-  const E = [[b0 - a0, b1 - a1, b2 - a2], [c0 - b0, c1 - b1, c2 - b2], [a0 - c0, a1 - c1, a2 - c2]];
-  if (!sat(E[0][1] * (c2 - a2) - E[0][2] * (c1 - a1), E[0][2] * (c0 - a0) - E[0][0] * (c2 - a2), E[0][0] * (c1 - a1) - E[0][1] * (c0 - a0))) return false;
+  const E = [[b0 - a0, b1 - a1, b2 - a2], [c0 - b0, c1 - b1, c2 - b2], [a0 - c0, a1 - c1, a2 - c2]], [[ux, uy, uz], [vx, vy, vz]] = E;
+  if (!sat(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)) return false;
   for (const [ex, ey, ez] of E) if (!sat(0, -ez, ey) || !sat(ez, 0, -ex) || !sat(-ey, ex, 0)) return false;
   return true;
 }
@@ -657,12 +653,15 @@ export function createHeightfieldCollider(desc) {
     _isHeightfieldCollider: true, _hf: hf, isAnalytic: !!hf.fn, cols: hf.fn ? 0 : hf.c, rows: hf.fn ? 0 : hf.r,
     bounds: frz({ minX: b[0], maxX: b[3], minY: b[1], maxY: b[4], minZ: b[2], maxZ: b[5] }),
     sample: (x, z) => (sampleHFLocal(hf, x, z) ? { height: _HF[0], normal: [_HF[1], _HF[2], _HF[3]] } : null),
-    raycast(o, d, maxD = 1000) {
-      const dl = chkRay(o, d, maxD, 'raycast()'); if (!dl) return NO_HIT();
-      let hit = false; castHF(hf, 0, 0, 0, null, 0, o[0], o[1], o[2], d[0] / dl, d[1] / dl, d[2] / dl, 0, 0, maxD, () => { hit = true; });
-      return hit ? hitFrom(_H) : NO_HIT();
-    },
+    raycast: (o, d, maxD = 1000) => castOne((...a) => castHF(hf, ...a), o, d, 0, maxD),
   };
+}
+
+/** One ray or ball against one shape that stands at the origin, outside any world. */
+function castOne(cast, o, d, r, maxD) {
+  const l = chkRay(o, d, maxD, r ? 'sphereCast()' : 'raycast()'); let hit = false; _SW[0] = maxD + 1;
+  if (l) cast(0, 0, 0, null, 0, o[0], o[1], o[2], d[0] / l, d[1] / l, d[2] / l, 0, r, maxD, () => { if (_H[0] < _SW[0]) { _SW.set(_H); hit = true; } });
+  return hit ? HIT(null, _SW[0], rN(_SW, 1, 3), rN(_SW, 4, 3)) : NO_HIT();
 }
 
 function castBvhRaw(b, tx, ty, tz, rm, rmo, ox, oy, oz, dx, dy, dz, L, r, maxT, onHit) {
@@ -684,12 +683,7 @@ function castBvhRaw(b, tx, ty, tz, rm, rmo, ox, oy, oz, dx, dy, dz, L, r, maxT, 
 function castAny(target, o, d, r, maxD, opts) {
   if (!target) return NO_HIT();
   if (r > 0 ? target.sphereCast : target.raycast) return r > 0 ? target.sphereCast(o, d, r, maxD, opts) : target.raycast(o, d, maxD, opts);
-  if (target.bvhMin && target.positions) {
-    const dl = chkRay(o, d, maxD, 'raycast()'); if (!dl) return NO_HIT();
-    let hit = false; _SW[0] = maxD + 1;
-    castBvhRaw(target, 0, 0, 0, null, 0, o[0], o[1], o[2], d[0] / dl, d[1] / dl, d[2] / dl, 0, r, maxD, () => { if (_H[0] < _SW[0]) { _SW.set(_H); hit = true; } });
-    return hit ? hitFrom(_SW) : NO_HIT();
-  }
+  if (target.bvhMin && target.positions) return castOne((...a) => castBvhRaw(target, ...a), o, d, r, maxD);
   throw new TypeError('Expected a SpatialWorld, PhysicsWorld, or TrimeshBVH.');
 }
 export const raycast = (target, origin, dir, maxDist = 1000, opts = {}) => castAny(target, origin, dir, 0, maxDist, opts);
@@ -792,11 +786,28 @@ export function createSpatialWorld(opts = {}) {
   const sData = [], bIds = [], oIds = [], idMap = new Map(), free = [];
 
   const isAct = (i) => (fl[i] & ACTIVE) !== 0, btOf = (i) => (fl[i] >> 3) & 3, stOf = (i) => (fl[i] >> 5) & 7;
-  const hitAabb = (o6, x0, y0, z0, x1, y1, z1) => !(aabb[o6 + 3] < x0 || aabb[o6] > x1 || aabb[o6 + 4] < y0 || aabb[o6 + 1] > y1 || aabb[o6 + 5] < z0 || aabb[o6 + 2] > z1);
+  const inBox = (x0, y0, z0, x1, y1, z1) => (mn, a, mx, b) => (mx[b] < x0 || mn[a] > x1 || mx[b + 1] < y0 || mn[a + 1] > y1 || mx[b + 2] < z0 || mn[a + 2] > z1 ? -1 : 0);
   const toLocal = (i, x, y, z, out) => { const o3 = i * 3; rotT(rotM, i * 9, x - pos[o3], y - pos[o3 + 1], z - pos[o3 + 2], out); };
   const bodyRec = (i) => ({ id: bIds[i], objectId: oIds[i], type: B_NAMES[btOf(i)], shape: S_NAMES[stOf(i)], pos: rN(pos, i * 3, 3), quat: rN(quat, i * 4, 4), linVel: rN(linVel, i * 3, 3), angVel: rN(angVel, i * 3, 3), layer: lm[i * 2], mask: lm[i * 2 + 1] });
   const keepPose = (i) => { const o3 = i * 3, o4 = i * 4; for (let k = 0; k < 3; k++) prevPos[o3 + k] = pos[o3 + k]; for (let k = 0; k < 4; k++) prevQuat[o4 + k] = quat[o4 + k]; };
-  const clear = () => { fl.fill(0); idMap.clear(); free.length = sData.length = bIds.length = oIds.length = 0; slotLimit = 0; };
+  const clear = () => { fl.fill(0); idMap.clear(); free.length = sData.length = bIds.length = oIds.length = 0; slotLimit = 0; movers.clear(); tree = null; asked = 0; };
+
+  // Static bodies in a tree: each box is a flat triangle between its two corners, which is how `aabb` already lies in memory.
+  // It is thrown away when a static body changes, and built again after 20 queries without it,
+  // which is about what building costs: a level that changes all the time is never much slower than having no tree.
+  let tree = null, asked = 0; const movers = new Set();
+  const changed = (i) => { if (!btOf(i)) { tree = null; asked = 0; } };
+  /** Slots of the bodies whose bounds pass `test` (0 or more), lowest first, so an answer never depends on how it was found. */
+  function near(test) {
+    const out = [], look = (i) => { if (test(aabb, i * 6, aabb, i * 6 + 3) >= 0) out.push(i); };
+    if (!tree && idMap.size > 32 && ++asked > 20) {
+      const at = [...idMap.values()].filter((i) => !btOf(i)); tree = mkBVH({ positions: aabb, indices: U32.from(at.flatMap((i) => [i * 2, i * 2 + 1, i * 2])) }); tree.at = at;
+    }
+    if (!tree) { for (let i = 0; i < slotLimit; i++) if (isAct(i)) look(i); return out; }
+    walkBvhNodes(tree, (n) => test(tree.bvhMin, n * 3, tree.bvhMax, n * 3), (s, e) => { for (let k = s; k < e; k++) look(tree.at[tree.triOrder[k]]); });
+    for (const i of movers) look(i);
+    return out.sort((a, b) => a - b);
+  }
 
   function updateDerived(i) {
     const o3 = i * 3, o6 = i * 6, o9 = i * 9, st = stOf(i);
@@ -822,7 +833,8 @@ export function createSpatialWorld(opts = {}) {
     wN(sParam, o3, b.dim, 3); wN(linVel, o3, b.linVel, 3); wN(angVel, o3, b.angVel, 3);
     wN(pos, o3, b.pos, 3); wN(prevPos, o3, b.prevPos ?? b.pos, 3); wN(quat, o4, b.quat, 4); wN(prevQuat, o4, b.prevQuat ?? b.quat, 4);
     if (b.placed) fl[i] |= PLACED;
-    updateDerived(i);
+    if (btOf(i)) movers.add(i);
+    updateDerived(i); changed(i);
   }
 
   // Calls `cb` with each triangle (in `_T`, world space) of terrain or mesh `i` that may touch a world box, until it returns false.
@@ -849,8 +861,8 @@ export function createSpatialWorld(opts = {}) {
   // Terrain is solid underneath: a shape whose centre is below the surface counts as touching it.
   const buried = (i, x, y, z) => { if (stOf(i) !== S_HF) return false; toLocal(i, x, y, z, _v1); return sampleHFLocal(sData[i], _v1[0], _v1[2]) && _v1[1] <= _HF[0]; };
 
-  let _swR = 0, _swBody = 0, _dpMax = 0, _dpSlot = -1;
-  const _dpV = f32(3), _dpP = f32(3), _bv = new Float64Array(3), _bm = new Float64Array(9);
+  let _swBody = 0;
+  const _bv = new Float64Array(3), _bm = new Float64Array(9);
 
   function distCapBody(px, py, pz) {
     const i = _swBody, o3 = i * 3, o9 = i * 9, st = stOf(i), bx = pos[o3], by = pos[o3 + 1], bz = pos[o3 + 2], p0 = sParam[o3], p1 = sParam[o3 + 1];
@@ -861,9 +873,7 @@ export function createSpatialWorld(opts = {}) {
     _CD[1] = bx + _v2[0]; _CD[2] = by + _v2[1]; _CD[3] = bz + _v2[2]; wN(_CD, 4, _v1, 3);
   }
 
-  function boxHitsBody(i, [cx, cy, cz], rm, [hx, hy, hz]) {
-    aabbExt(rm, 0, hx, hy, hz, _v0); const [ex, ey, ez] = _v0;
-    if (!hitAabb(i * 6, cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez)) return false;
+  function boxHitsBody(i, [cx, cy, cz], rm, [hx, hy, hz], [ex, ey, ez]) {
     const o3 = i * 3, o9 = i * 9, st = stOf(i), bx = pos[o3], by = pos[o3 + 1], bz = pos[o3 + 2];
     if (st === S_SPH || st === S_CAP) {
       const hh = st === S_CAP ? sParam[o3 + 1] : 0, sx = rotM[o9 + 3] * hh, sy = rotM[o9 + 4] * hh, sz = rotM[o9 + 5] * hh;
@@ -884,7 +894,6 @@ export function createSpatialWorld(opts = {}) {
   }
 
   function sphereHitsBody(i, [cx, cy, cz], r) {
-    if (!hitAabb(i * 6, cx - r, cy - r, cz - r, cx + r, cy + r, cz + r)) return false;
     const st = stOf(i);
     if (st !== S_HF && st !== S_TRI) { _capL = 0; _swBody = i; distCapBody(cx, cy, cz); return _CD[0] <= r; }
     let hit = buried(i, cx, cy, cz);
@@ -897,63 +906,60 @@ export function createSpatialWorld(opts = {}) {
       if (!isAct(i)) continue;
       const o3 = i * 3, o4 = i * 4;
       if (fl[i] & PLACED) fl[i] &= ~PLACED; else keepPose(i);
-      if (btOf(i) !== B_KIN || !(linVel[o3] || linVel[o3 + 1] || linVel[o3 + 2] || angVel[o3] || angVel[o3 + 1] || angVel[o3 + 2])) continue;
+      if (!btOf(i) || !(linVel[o3] || linVel[o3 + 1] || linVel[o3 + 2] || angVel[o3] || angVel[o3 + 1] || angVel[o3 + 2])) continue;
       drift(pos, o3, quat, o4, linVel, o3, angVel, o3, dt); updateDerived(i);
     }
   }
 
   function sweep(ox, oy, oz, L, r, dx, dy, dz, maxT, qM, ig) {
-    let slot = -1; _SW[0] = maxT + 1; _capL = L; const pad = r + 0.01;
-    for (let i = 0; i < slotLimit; i++) {
-      if (!isAct(i) || (lm[i * 2] & qM) === 0 || ig?.has(bIds[i])) continue;
-      const o3 = i * 3, o6 = i * 6, o9 = i * 9, st = stOf(i), cm = min(maxT, _SW[0]), rec = () => { if (_H[0] < _SW[0]) { _SW.set(_H); slot = i; } };
+    let slot = -1; _SW[0] = maxT + 1; _capL = L; const pad = r + 0.01; setRay(ox, oy, oz, dx, dy, dz);
+    for (const i of near((mn, a, mx, b) => rayBox(mn[a] - pad, mn[a + 1] - L - pad, mn[a + 2] - pad, mx[b] + pad, mx[b + 1] + pad, mx[b + 2] + pad, maxT))) {
+      if ((lm[i * 2] & qM) === 0 || ig?.has(bIds[i])) continue;
+      const o3 = i * 3, o6 = i * 6, st = stOf(i), cm = min(maxT, _SW[0]), rec = () => { if (_H[0] < _SW[0]) { _SW.set(_H); slot = i; } };
       setRay(ox, oy, oz, dx, dy, dz);
       if (rayBox(aabb[o6] - pad, aabb[o6 + 1] - L - pad, aabb[o6 + 2] - pad, aabb[o6 + 3] + pad, aabb[o6 + 4] + pad, aabb[o6 + 5] + pad, cm) < 0) continue;
-      if (st === S_HF) castHF(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, o9, ox, oy, oz, dx, dy, dz, L, r, cm, rec);
-      else if (st === S_TRI) castBvhRaw(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, o9, ox, oy, oz, dx, dy, dz, L, r, cm, rec);
+      if (st === S_HF || st === S_TRI) (st === S_HF ? castHF : castBvhRaw)(sData[i], pos[o3], pos[o3 + 1], pos[o3 + 2], rotM, i * 9, ox, oy, oz, dx, dy, dz, L, r, cm, rec);
       else { _swBody = i; if (caSweep(ox, oy, oz, dx, dy, dz, r, cm, distCapBody)) rec(); }
     }
     return slot < 0 ? null : [_SW[0], bIds[slot], _SW[4], _SW[5], _SW[6], _SW[1], _SW[2], _SW[3]];
   }
 
-  const recDep = (slot, pen, nx, ny, nz) => { if (pen > _dpMax) { _dpMax = pen; _dpSlot = slot; _dpV[0] = nx * pen; _dpV[1] = ny * pen; _dpV[2] = nz * pen; } };
   function depen(p, r, L, qM, ig, hits, skin) {
-    const tR = r + skin; _capL = L; _swR = tR;
+    const tR = r + skin; _capL = L;
     for (let pass = 0; pass < 4; pass++) {
-      _dpMax = 0; _dpSlot = -1; const ox = p[0], oy = p[1] + r, oz = p[2], y0 = p[1] - skin, y1 = p[1] + L + 2 * r + skin;
-      _dpP[0] = ox; _dpP[1] = oy; _dpP[2] = oz;
-      for (let i = 0; i < slotLimit; i++) {
-        if (!isAct(i) || (lm[i * 2] & qM) === 0 || ig?.has(bIds[i]) || !hitAabb(i * 6, ox - tR, y0, oz - tR, ox + tR, y1, oz + tR)) continue;
-        const o9 = i * 9, st = stOf(i);
+      const [ox, y, oz] = p, oy = y + r, y0 = y - skin, y1 = y + L + 2 * r + skin; let pen = 1e-5, slot = -1, push;
+      const rec = (i, dist, nx, ny, nz) => { const d = tR - dist; if (d > pen) { pen = d; slot = i; push = [nx * d, ny * d, nz * d]; } };
+      for (const i of near(inBox(ox - tR, y0, oz - tR, ox + tR, y1, oz + tR))) {
+        if ((lm[i * 2] & qM) === 0 || ig?.has(bIds[i])) continue;
+        const st = stOf(i);
         if (st === S_HF && sData[i].fn) {
-          toLocal(i, ox, oy, oz, _v0); const dist = sampleHFClosest(sData[i], _v0[0], _v0[1], _v0[2]);
-          if (dist < Infinity) { rotW(rotM, o9, _HF[1], _HF[2], _HF[3], _v2); recDep(i, tR - dist, _v2[0], _v2[1], _v2[2]); }
-        } else if (st === S_HF || st === S_TRI) eachTri(i, ox, (y0 + y1) * 0.5, oz, tR, (y1 - y0) * 0.5, tR, () => { distCapTri(_dpP[0], _dpP[1], _dpP[2]); recDep(i, _swR - _CD[0], _CD[4], _CD[5], _CD[6]); });
-        else { _swBody = i; distCapBody(ox, oy, oz); recDep(i, tR - _CD[0], _CD[4], _CD[5], _CD[6]); }
+          toLocal(i, ox, oy, oz, _v0); const dist = sampleHFClosest(sData[i], _v0[0], _v0[1], _v0[2]); rotW(rotM, i * 9, _HF[1], _HF[2], _HF[3], _v2); rec(i, dist, ..._v2);
+        } else if (st === S_HF || st === S_TRI) eachTri(i, ox, (y0 + y1) * 0.5, oz, tR, (y1 - y0) * 0.5, tR, () => { distCapTri(ox, oy, oz); rec(i, _CD[0], _CD[4], _CD[5], _CD[6]); });
+        else { _swBody = i; distCapBody(ox, oy, oz); rec(i, _CD[0], _CD[4], _CD[5], _CD[6]); }
       }
-      if (_dpMax <= 1e-5) break;
-      p[0] += _dpV[0]; p[1] += _dpV[1]; p[2] += _dpV[2]; if (_dpSlot >= 0) hits?.add(bIds[_dpSlot]);
+      if (slot < 0) break;
+      for (let k = 0; k < 3; k++) p[k] += push[k]; hits?.add(bIds[slot]);
     }
   }
 
   return mkWorld('spatial', opts, {
     has: (id) => idMap.has(id), ids: () => idMap.keys(), add, tick, sweep, depen, clear,
-    remove(id) { const i = idMap.get(id); fl[i] = 0; idMap.delete(id); bIds[i] = oIds[i] = sData[i] = null; free.push(i); },
+    remove(id) { const i = idMap.get(id); changed(i); movers.delete(i); fl[i] = 0; idMap.delete(id); bIds[i] = oIds[i] = sData[i] = null; free.push(i); },
     place(id, p, q, teleport) {
-      const i = idMap.get(id), o3 = i * 3, o4 = i * 4, jump = teleport ?? (btOf(i) !== B_KIN);
+      const i = idMap.get(id), o3 = i * 3, o4 = i * 4, jump = teleport ?? !btOf(i);
       if (!jump && !(fl[i] & PLACED)) keepPose(i);
       wN(pos, o3, p, 3); if (q) wN(quat, o4, q, 4);
       if (jump) keepPose(i);
-      fl[i] = jump ? fl[i] & ~PLACED : fl[i] | PLACED; updateDerived(i);
+      fl[i] = jump ? fl[i] & ~PLACED : fl[i] | PLACED; updateDerived(i); changed(i);
     },
     setVel(id, lv, av) { const o3 = idMap.get(id) * 3; lv && wN(linVel, o3, lv, 3); av && wN(angVel, o3, av, 3); },
     transform(id, alpha, out) { const i = idMap.get(id); return i === undefined ? null : lerpTr(prevPos, i * 3, pos, i * 3, prevQuat, i * 4, quat, i * 4, alpha, out); },
     state(id) { const i = idMap.get(id); return i === undefined ? null : bodyRec(i); },
     each(fn) { for (let i = 0; i < slotLimit; i++) if (isAct(i)) fn(bIds[i], oIds[i]); },
     overlap(v, ok) {
-      const out = [];
-      for (let i = 0; i < slotLimit; i++) if (isAct(i) && ok(lm[i * 2], B_NAMES[btOf(i)], bIds[i]) && (v.halfExtents ? boxHitsBody(i, v.pos, v.rm, v.halfExtents) : sphereHitsBody(i, v.pos, v.radius))) out.push(bIds[i]);
-      return out;
+      const { pos: c, halfExtents: h } = v; if (h) aabbExt(v.rm, 0, h[0], h[1], h[2], _v0); else _v0.fill(v.radius);
+      const e = [..._v0], out = near(inBox(c[0] - e[0], c[1] - e[1], c[2] - e[2], c[0] + e[0], c[1] + e[1], c[2] + e[2]));
+      return out.filter((i) => ok(lm[i * 2], B_NAMES[btOf(i)], bIds[i]) && (h ? boxHitsBody(i, c, v.rm, h, e) : sphereHitsBody(i, c, v.radius))).map((i) => bIds[i]);
     },
     save() {
       const bodies = [];
@@ -1111,7 +1117,7 @@ export function createCharacterController(world, opts = {}) {
 // ============================================================================
 
 export function createRapierPhysicsWorld(RAPIER, opts = {}) {
-  if (!RAPIER?.World) throw new Error('createRapierPhysicsWorld() requires initialized @dimforge/rapier3d-compat.');
+  if (!RAPIER?.World) throw new Error('A physics world requires @dimforge/rapier3d-compat: npm i @dimforge/rapier3d-compat, await RAPIER.init(), createPhysicsWorld({ rapier: RAPIER }). For zero-dep queries use createSpatialWorld().');
   chkKeys(opts, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier', 'RAPIER', 'scene', 'viewer'], 'createRapierPhysicsWorld()');
   if (!RAPIER.World.prototype.propagateModifiedBodyPositionsToColliders || !RAPIER.Collider?.prototype.contactShape) throw new Error('createRapierPhysicsWorld() needs a newer @dimforge/rapier3d-compat (tested with 0.21).');
   const IDQ = { x: 0, y: 0, z: 0, w: 1 }, O3 = { x: 0, y: 0, z: 0 };
@@ -1284,20 +1290,12 @@ export function createRapierPhysicsWorld(RAPIER, opts = {}) {
   return world;
 }
 
-
-export function createPhysicsWorld(optsOrRapier = {}, maybeOpts = {}) {
-  if (optsOrRapier?.World) return createRapierPhysicsWorld(optsOrRapier, maybeOpts);
-  const rapier = optsOrRapier?.rapier ?? optsOrRapier?.RAPIER;
-  if (rapier?.World) return createRapierPhysicsWorld(rapier, optsOrRapier);
-  throw new Error('createPhysicsWorld() requires @dimforge/rapier3d-compat: npm i @dimforge/rapier3d-compat, await RAPIER.init(), pass { rapier: RAPIER }. For zero-dep queries use createSpatialWorld().');
-}
+export const createPhysicsWorld = (opts = {}, rapierOpts = {}) => (opts?.World ? createRapierPhysicsWorld(opts, rapierOpts) : createRapierPhysicsWorld(opts?.rapier ?? opts?.RAPIER, opts ?? {}));
 
 export function attachRapierPhysics(RAPIER, sceneOrOpts, viewerOrOpts = null, maybeOpts = {}) {
-  const isCfg = sceneOrOpts && typeof sceneOrOpts === 'object' && ('scene' in sceneOrOpts || 'viewer' in sceneOrOpts) && !isArr(sceneOrOpts.objects);
-  const scene = isCfg ? sceneOrOpts.scene : sceneOrOpts;
-  const isV = typeof viewerOrOpts?.updateTransform === 'function';
-  const viewer = isCfg ? sceneOrOpts.viewer : (isV ? viewerOrOpts : viewerOrOpts?.viewer);
-  const world = createRapierPhysicsWorld(RAPIER, isCfg ? sceneOrOpts : (isV ? maybeOpts : (viewerOrOpts ?? {})));
-  world.sync = (alpha = 1) => (scene ? world.syncToScene(scene, alpha, viewer) : 0);
+  const both = sceneOrOpts && typeof sceneOrOpts === 'object' && ('scene' in sceneOrOpts || 'viewer' in sceneOrOpts) && !isArr(sceneOrOpts.objects);
+  const opts = both ? sceneOrOpts : typeof viewerOrOpts?.updateTransform === 'function' ? { ...maybeOpts, viewer: viewerOrOpts } : (viewerOrOpts ?? {});
+  const scene = both ? opts.scene : sceneOrOpts, world = createRapierPhysicsWorld(RAPIER, opts);
+  world.sync = (alpha = 1) => (scene ? world.syncToScene(scene, alpha, opts.viewer) : 0);
   return world;
 }

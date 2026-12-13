@@ -14,7 +14,7 @@ export { geom } from './geom/index.mjs';
 export {
   bevelBox, sphere, cylinder, torus, plane, raw,
   lathe, extrude2D, loftSpline, tubeSpline, involuteGear,
-  sdfMesh, terrainMesh, text3D,
+  sdfMesh, sdfFromOps, terrainMesh, text3D,
   computeNormals, computeSurfaceDerivatives, mergeMeshes, transformMesh,
 } from './geom/index.mjs';
 export {
@@ -34,9 +34,8 @@ export {
 } from './viewer/index.mjs';
 export {
   loadTerrainWasm, loadSolidWasm, loadSpatialWasm, loadAllWasm,
-  erodeHeightfieldWasm, buildInvoluteGearWasm, buildSdfMeshWasm,
-  poissonScatterWasm, checkOverlapsWasm, capsuleSweepHeightfieldWasm,
-  selectExecutionBackend, setWasmBaseUrl, isWasmLoaded,
+  erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm,
+  setWasmBaseUrl, isWasmLoaded,
 } from './wasm/index.mjs';
 export { sampleOceanHeight, sampleOceanState, AOV_MODES } from './gpu/index.mjs';
 export { createScene } from './core/index.mjs';

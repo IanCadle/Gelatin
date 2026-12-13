@@ -5,10 +5,10 @@
 
 import { mat4, stableStringify, transformBounds, vec3, warnUnknownKeys } from '../core/index.mjs';
 import { computeNodeOBB, testObbOverlap, testObbPinClearance } from './boxes.mjs';
-import { compose, eulerOf, headingOf, intoWorld, rotationOf, standOn } from './frames.mjs';
+import { compose, eulerOf, headingOf, intoWorld, rotationOf, standOn, unit } from './frames.mjs';
 import { getGearMeta } from './gears.mjs';
 import { isNumbers } from './options.mjs';
-import { PIN_RULES, RULES, anchorPosition, locksRotation, readConstraint, readPin } from './rules.mjs';
+import { PIN_RULES, RULES, anchorPosition, locksRotation, planesOf, readConstraint, readPin } from './rules.mjs';
 
 export { computeNodeOBB, testObbOverlap, testObbPinClearance } from './boxes.mjs';
 export { computeGearRatioAngle, computeTangentGearPose, getGearMeta } from './gears.mjs';
@@ -159,8 +159,12 @@ function dropCircles(rules, ids, conflict) {
   const fixed = new Set(rules.filter((r) => r.pin && r.row === PIN_RULES.world && r.c.lock !== false).map((r) => r.subject));
   const edges = new Map();
   const key = (id, axis) => `${axis}${id}`;
-  const linksOf = (r) => (!r.row.claim || fixed.has(r.subject) ? [] : r.row.axes(r.c).flatMap((i) => targetsOf(r)
-    .flatMap((id) => (r.row.sameAxis ? [i] : [0, 1, 2]).map((k) => [key(r.subject, i), key(id, k)]))));
+  const turning = new Set(rules.filter((r) => r.row.turn).map((r) => r.subject));
+  const linksOf = (r) => {
+    if (!r.row.claim || fixed.has(r.subject) || (r.row.targetAxes && turning.has(r.target.id))) return [];
+    return r.row.axes(r).flatMap((i) => targetsOf(r)
+      .flatMap((id) => (r.row.sameAxis ? [i] : [0, 1, 2]).map((k) => [key(r.subject, i), key(id, k)])));
+  };
   for (const r of rules) {
     for (const [from, to] of linksOf(r)) {
       if (!edges.has(from)) edges.set(from, []);
@@ -187,7 +191,64 @@ function dropCircles(rules, ids, conflict) {
 // Solving
 // ---------------------------------------------------------------------------
 const isMissingSocket = (r, s) => Object.values(r.refs).some((at) => anchorPosition(at, s) === null);
-const controls = (r, n, i) => (r.row.holds ? r.row.holds(r, n, i) : r.row.axes(r.c).includes(i));
+
+/**
+ * The point that lies on every plane asked for, or as many as can be met, first come first served. A plane nearly
+ * parallel to those before it is refused: where it would cross them is nowhere near.
+ */
+function meetingPoint() {
+  const held = []; // directions at right angles to each other, and how far along each the point is
+  return {
+    held,
+    add(normal, distance, least) {
+      let rest = normal, at = distance;
+      for (const h of held) {
+        const k = vec3.dot(normal, h.way);
+        rest = vec3.sub(rest, vec3.scale(h.way, k));
+        at -= k * h.at;
+      }
+      const length = vec3.len(rest);
+      if (length < least) return false;
+      held.push({ way: vec3.scale(rest, 1 / length), at: at / length });
+      return true;
+    },
+    point: () => held.reduce((p, h) => vec3.add(p, vec3.scale(h.way, h.at)), [0, 0, 0]),
+  };
+}
+
+// The next guess is worked out on the tangent plane. Past about 70 degrees that is worse than a blunter one.
+function soften({ way, normal }) {
+  const lean = vec3.sub(normal, way), steep = vec3.len(lean);
+  return steep > 2.8 ? vec3.add(way, vec3.scale(lean, 2.8 / steep)) : normal;
+}
+
+/**
+ * Move a node to where its rules want it: first every plane a rule holds, by priority, then the defaults for what is
+ * left free. Heights and contacts depend on where along a surface the node ends up, so this repeats until it stays.
+ */
+function settlePosition(n, ready, s) {
+  const home = s.home.get(n.id);
+  for (let pass = 0; ; pass++) {
+    const meeting = meetingPoint();
+    const at = [null, null, null], won = [];
+    for (const r of ready) {
+      const claim = r.row.claim?.(r, n, s);
+      if (!claim) continue;
+      for (const i of [0, 1, 2]) at[i] ??= claim.at[i];
+      for (const plane of planesOf(r, claim, n)) {
+        const normal = soften(plane);
+        if (meeting.add(normal, vec3.dot(normal, n.pos) + plane.step, 0.01)) won.push({ r, way: plane.way });
+      }
+    }
+    const held = meeting.held.map((h) => h.way);
+    for (const i of [0, 2, 1]) meeting.add(unit(i), at[i] ?? home.pos[i], 0.3);
+    const before = n.pos;
+    n.pos = meeting.point();
+    derive(n);
+    // A limit only for rules that keep undoing each other. What they miss is reported by the check.
+    if (vec3.dist(before, n.pos) < 1e-10 || pass === 50) return { won, held };
+  }
+}
 
 /** Put one node where its rules want it, given where everything it refers to is now. Returns how far it moved. */
 function place(n, rules, s) {
@@ -195,47 +256,30 @@ function place(n, rules, s) {
   const home = s.home.get(n.id);
   const ready = rules.filter((r) => !isMissingSocket(r, s));
 
-  const o = { own: [...home.rot], held: [null, null, null], frame: null, slope: null };
+  const o = { own: [...home.rot], held: [null, null, null], frame: null, slope: null, flush: null };
   n.kinematics = null;
   for (const r of ready) r.row.turn?.(r, n, s, o);
+  if (o.flush !== null && !o.frame && !o.held[1]) o.own[1] = o.flush;
   if (home.keepsRotation) n.rot = [...home.rot];
   else if (o.frame) n.rot = eulerOf(compose(o.frame, rotationOf(o.own)));
   else if (o.slope) n.rot = eulerOf(standOn(o.slope, headingOf(o.own)));
   else n.rot = o.own;
   derive(n);
 
-  const holders = [null, null, null];
-  for (const i of [0, 2, 1]) { // height last: it depends on what is below
-    let at = null;
-    for (const r of ready) {
-      if (!r.row.claim) continue;
-      const held = controls(r, n, i);
-      if (!held && at !== null) continue;
-      const claim = r.row.claim(r, n, s, i);
-      if (claim === null) continue;
-      at = claim;
-      if (held) {
-        holders[i] = r;
-        break;
-      }
-    }
-    n.pos[i] = at ?? home.pos[i];
-  }
-  derive(n);
+  const { won, held } = settlePosition(n, ready, s);
   const pushes = ready.filter((r) => r.row.push);
-  const free = holders.map((h) => h === null);
   // Moving clear of one thing can bring it too close to another.
   for (let k = 0, moved = pushes.length > 0; moved && k < 8; k++) {
     moved = false;
     for (const r of pushes) {
-      const step = r.row.push(r, n, free);
+      const step = r.row.push(r, n, held);
       if (!step) continue;
       n.pos = vec3.add(n.pos, step);
       derive(n);
       moved = true;
     }
   }
-  s.holders.set(n.id, { position: holders, turn: o.held });
+  s.holders.set(n.id, { position: won, turn: o.held });
   return [...n.matrix, ...n.size].reduce((most, v, k) => Math.max(most, Math.abs(v - before[k])), 0);
 }
 
@@ -247,7 +291,6 @@ function place(n, rules, s) {
 function settle(group, rulesOf, s, conflict) {
   const rules = group.flatMap((id) => rulesOf.get(id) ?? []);
   const step = () => group.reduce((most, id) => Math.max(most, place(s.nodes.get(id), rulesOf.get(id) ?? [], s)), 0);
-  s.ease = 1;
   let moved = step();
   if (group.length === 1 && !rules.some((r) => r.row.aims?.(r.c))) return;
   const limit = 100 + group.length;
@@ -260,7 +303,6 @@ function settle(group, rulesOf, s, conflict) {
       });
       return;
     }
-    if (k === 30) s.ease = 0.5; // close to a target, full turns can overshoot for ever
     moved = step();
   }
 }
@@ -268,6 +310,9 @@ function settle(group, rulesOf, s, conflict) {
 // ---------------------------------------------------------------------------
 // Checking
 // ---------------------------------------------------------------------------
+const nameOf = (way) => AXIS_NAMES.find((_, i) => Math.abs(way[i]) > 0.9999)
+  ?? `the direction [${way.map((v) => Number(v.toFixed(2))).join(', ')}]`;
+
 /** Ask each rule whether the finished layout is what it wanted, looking only at what it controls. */
 function checkRule(r, s, conflict, diagnostics) {
   const n = s.nodes.get(r.subject);
@@ -294,17 +339,17 @@ function checkRule(r, s, conflict, diagnostics) {
     });
   };
 
-  const off = [0, 1, 2].map((i) => {
-    const want = r.row.claim && controls(r, n, i) ? r.row.claim(r, n, s, i) : null;
-    return want === null ? 0 : want - n.pos[i];
-  });
+  const claim = r.row.claim?.(r, n, s);
+  const planes = claim ? planesOf(r, claim, n) : [];
   const degrees = (r.row.turned?.(r, n, s) ?? 0) * 180 / Math.PI;
-  const winners = [0, 1, 2].filter((i) => Math.abs(off[i]) > tolerance && holders.position[i] && holders.position[i] !== r)
-    .map((i) => `${AXIS_NAMES[i]} is set by ${holders.position[i].label}`);
+  const winners = planes.filter((p) => Math.abs(p.step) > tolerance).flatMap((p) => {
+    const others = holders.position.filter((w) => w.r !== r && Math.abs(vec3.dot(w.way, p.way)) > 1e-3).map((w) => w.r.label);
+    return others.length > 0 ? [`${nameOf(p.way)} is set by ${[...new Set(others)].join(' and ')}`] : [];
+  });
   if (degrees > 0.1) {
     for (const other of new Set(holders.turn)) if (other && other !== r) winners.push(`the turn is set by ${other.label}`);
   }
-  unsatisfied({ meters: vec3.len(off), degrees, text: winners.join(', ') });
+  unsatisfied({ meters: Math.hypot(...planes.map((p) => p.step)), degrees, text: winners.join(', ') });
   r.row.check?.(r, n, s, {
     unsatisfied,
     conflict: (code, extra) => conflict(r, code, extra),
@@ -387,7 +432,7 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     ...extra,
   });
 
-  const s = { nodes: new Map(), home: new Map(), holders: new Map(), env: env ?? {}, ease: 1 };
+  const s = { nodes: new Map(), home: new Map(), holders: new Map(), swings: new Map(), env: env ?? {} };
   const list = Array.isArray(nodesInput) ? nodesInput : Object.entries(nodesInput ?? {}).map(([id, n]) => ({ ...n, id }));
   for (const raw of list) {
     if (s.nodes.has(raw.id)) {
