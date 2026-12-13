@@ -9,6 +9,7 @@ import { normalizeMaterial, stablePickId } from '../src/core/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import { packMaterialGpu } from '../src/gpu/material-pack.mjs';
 import { attachMeshletRuntime, buildMeshletHierarchy } from '../src/meshlet/index.mjs';
+import { assertQuick } from './helpers/quick.mjs';
 
 let texel = 0;
 install({ readTexel: () => texel });
@@ -172,23 +173,13 @@ test('10,000 objects: moving all, and adding, hiding or removing one, is quick',
   const n = 10000, objects = Array.from({ length: n }, (_, i) => ({ id: `o${i}`, mesh: i % 2 ? BOX : BALL, transform: { pos: [i % 100, 0, Math.floor(i / 100)] } }));
   const r = await open({ materials: [{}], objects });
   const lists = [0, 1].map((y) => objects.map((o, i) => ({ id: o.id, pos: [i % 100, y, Math.floor(i / 100)] })));
-  // How fast this machine is right now: find each object by its id and write a matrix for it, as a move has to do at least.
-  const places = new Map(objects.map((o, i) => [o.id, i])), matrices = new Float32Array(n * 16);
-  const plainLoop = (i) => { for (const { id, pos } of lists[i % 2]) { const at = places.get(id) * 16; for (let k = 0; k < 16; k++) matrices[at + k] = pos[k % 3] * 2 + k; } };
-  const work = {
-    plainLoop, frame: () => frame(r),
+  assertQuick(t, {
+    frame: () => frame(r),
     move: (i) => { assert.equal(r.updateTransforms(lists[i % 2]), n); },
     add: (i) => { r.addObject({ id: `new${i}`, mesh: BOX }); frame(r); },
     hide: (i) => { r.setVisible('o50', i % 2 === 1); frame(r); },
     remove: (i) => { r.removeObject(`new${i}`); frame(r); },
-  };
-  // In turns, and the best of many, so that a busy moment does not land on one of them alone.
-  const best = Object.fromEntries(Object.keys(work).map((k) => [k, Infinity]));
-  for (let i = 0; i < 30; i++) for (const [k, run] of Object.entries(work)) { const start = performance.now(); run(i); best[k] = Math.min(best[k], performance.now() - start); }
-  const loops = { move: best.move / best.plainLoop, ...Object.fromEntries(['add', 'hide', 'remove'].map((k) => [k, (best[k] - best.frame) / best.plainLoop])) };
-  t.diagnostic(`plain loop ${best.plainLoop.toFixed(2)} ms; in loops: ${Object.entries(loops).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(', ')}`);
-  assert.ok(loops.move < 8, `moving all took ${loops.move.toFixed(1)} plain loops over them`);
-  for (const k of ['add', 'hide', 'remove']) assert.ok(loops[k] < 6, `${k} took ${loops[k].toFixed(1)} plain loops over all objects`);
+  }, { move: 3.4, add: 2.6, hide: 3.7, remove: 2.1 });
   r.dispose();
 });
 
