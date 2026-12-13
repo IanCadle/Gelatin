@@ -1,7 +1,7 @@
 // Name checking shared by every module that takes options: closest match, one-time warnings, unknown keys.
 
 // ponytail: grows by one short string per distinct warning; cap it if a page ever makes millions of them.
-const warned = new Set();
+const warned = /* @__PURE__ */ new Set();
 
 /** Console warning with the engine prefix, printed once per distinct text. */
 export function warnOnce(message) {

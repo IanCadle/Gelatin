@@ -3,6 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import * as core from '../src/core/index.mjs';
 import { defineMaterial } from '../src/field/index.mjs';
 import { geom } from '../src/geom/index.mjs';
@@ -412,4 +414,14 @@ test('colour: a zero-padded colour code read as a brightness says so, with the t
   assert.match(said(() => core.normalizeMaterial({ id: 'three', color: 3 })), /material "three" color: \[3,3,3\] is above 1/);
   assert.equal(said(() => core.normalizeMaterial({ id: 'lamp', emissive: 5, color: 1, edgeWearColor: 0xff8000 })), '');
   assert.equal(said(() => core.normalizeMaterial({ id: 'sun', emissive: [51, 51, 51] })), '');
+});
+
+test('bundles: importing one small name brings in nothing else', async () => {
+  for (const [file, name] of [['core', 'clamp'], ['field', 'srgbToLinear'], ['fx', 'PARTICLE_STRIDE_BYTES']]) {
+    const out = await build({
+      stdin: { contents: `import { ${name} } from './src/${file}/index.mjs'; globalThis.x = ${name};`, resolveDir: fileURLToPath(new URL('..', import.meta.url)) },
+      bundle: true, write: false, minify: true, format: 'esm',
+    });
+    assert.ok(out.outputFiles[0].text.length < 100, `${file}: ${out.outputFiles[0].text.length} bytes for ${name}`);
+  }
 });

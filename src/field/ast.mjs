@@ -8,7 +8,7 @@ import {
 
 export { srgbToLinear, linearToSrgb };
 
-export const TYPES = Object.freeze({
+export const TYPES = /* @__PURE__ */ Object.freeze({
   f32: 'f32',
   vec2: 'vec2',
   vec3: 'vec3',
@@ -16,7 +16,7 @@ export const TYPES = Object.freeze({
   bool: 'bool',
 });
 
-export const TYPE_WIDTH = Object.freeze({
+export const TYPE_WIDTH = /* @__PURE__ */ Object.freeze({
   f32: 1,
   vec2: 2,
   vec3: 3,
@@ -24,9 +24,9 @@ export const TYPE_WIDTH = Object.freeze({
   bool: 1,
 });
 
-export const DYNAMIC_INPUTS = new Set(['time', 'viewDir', 'cameraPos']);
+export const DYNAMIC_INPUTS = /* @__PURE__ */ new Set(['time', 'viewDir', 'cameraPos']);
 
-export const INPUT_TYPES = Object.freeze({
+export const INPUT_TYPES = /* @__PURE__ */ Object.freeze({
   pos: 'vec3',
   normal: 'vec3',
   uv: 'vec2',
@@ -38,7 +38,7 @@ export const INPUT_TYPES = Object.freeze({
   cameraPos: 'vec3',
 });
 
-const OP_SELF_COST = Object.freeze({
+const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
   const: 0,
   input: 0,
   uniform: 0,
@@ -562,16 +562,16 @@ export function uniform(name, type = 'f32', defaultValue = null, opts = {}) {
   });
 }
 
-export const pos = input('pos', 'vec3');
+export const pos = /* @__PURE__ */ input('pos', 'vec3');
 export const position = pos;
-export const normal = input('normal', 'vec3');
-export const uv = input('uv', 'vec2');
-export const time = input('time', 'f32');
-export const curvature = input('curvature', 'f32');
-export const cavity = input('cavity', 'f32');
-export const thickness = input('thickness', 'f32');
-export const viewDir = input('viewDir', 'vec3');
-export const cameraPos = input('cameraPos', 'vec3');
+export const normal = /* @__PURE__ */ input('normal', 'vec3');
+export const uv = /* @__PURE__ */ input('uv', 'vec2');
+export const time = /* @__PURE__ */ input('time', 'f32');
+export const curvature = /* @__PURE__ */ input('curvature', 'f32');
+export const cavity = /* @__PURE__ */ input('cavity', 'f32');
+export const thickness = /* @__PURE__ */ input('thickness', 'f32');
+export const viewDir = /* @__PURE__ */ input('viewDir', 'vec3');
+export const cameraPos = /* @__PURE__ */ input('cameraPos', 'vec3');
 
 export function tag(expr, label, file = null, line = null) {
   return asExpr(expr).tag(label, file, line);
@@ -747,7 +747,7 @@ export function noise3D(p) {
 
 export const noise = noise3D;
 
-const FBM_OPTION_KEYS = new Set(['octaves', 'lacunarity', 'gain']);
+const FBM_OPTION_KEYS = /* @__PURE__ */ new Set(['octaves', 'lacunarity', 'gain']);
 
 function parseFractalOpts(opName, octaves, lacunarity, gain) {
   let oct = octaves, lac = lacunarity, g = gain;
@@ -856,7 +856,7 @@ export function repeat(p, c) {
 }
 
 // --- Material & Root Normalization ---
-export const MATERIAL_CHANNELS = Object.freeze({
+export const MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
   color: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.8, 0.8, 0.8]) },
   roughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.5) },
   metallic: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },

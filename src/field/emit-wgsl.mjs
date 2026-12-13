@@ -3,7 +3,7 @@
 
 import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
-const WGSL_TYPE = Object.freeze({
+const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'f32',
   vec2: 'vec2<f32>',
   vec3: 'vec3<f32>',
@@ -79,7 +79,7 @@ const WGSL_HELPER_ORDER = [
   'repeat',
 ];
 
-const WGSL_HELPERS = Object.freeze({
+const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   mod_f32: `fn g4_mod_f32(x: f32, y: f32) -> f32 {
   return x - y * floor(x / y);
 }`,
