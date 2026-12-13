@@ -2,6 +2,10 @@
 // nothing is taken from. That is only right while no module does its work by being imported.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { install, canvas, log } from './helpers/fake-gpu.mjs';
@@ -44,4 +48,14 @@ test('a page pays only for what it takes', async () => {
   const { size, module } = await bundle(`export { createScene } from './src/index.mjs';`);
   assert.equal(module.createScene().objects.length, 0);
   assert.ok(size < 30_000, `createScene alone is ${size} bytes`);
+});
+
+test('the command works through a link, as npm installs it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-'));
+  try {
+    fs.symlinkSync(resolveDir, path.join(dir, 'engine'), 'junction');
+    const { status, stdout } = spawnSync(process.execPath, [path.join(dir, 'engine', 'gelatin.mjs'), 'help'], { encoding: 'utf8' });
+    assert.equal(status, 0);
+    assert.match(stdout, /gelatin\.mjs check/);
+  } finally { fs.unlinkSync(path.join(dir, 'engine')); fs.rmdirSync(dir); }
 });

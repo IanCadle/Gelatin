@@ -3,8 +3,7 @@
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
   "lines": "no line primitive",
   "two_views": "no viewport/scissor or second camera per frame",
-  "render_to_texture": "no render-to-texture API",
-  "field_tag_with_line_breaks": "a tag name with a line break other than \\r or \\n breaks the WGSL"
+  "render_to_texture": "no render-to-texture API"
  },
  "gelatin-webgl2": {
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",

@@ -67,6 +67,7 @@ npm install
 npm test               # all tests, without a graphics card
 npm run check:types    # the type declarations, and the code in these docs against them
 npm run build          # bundles, and their size limits
+npm run test:shared    # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu     # checks real pixels in Chrome, on your graphics card
 npm run bench          # building a scene, against three.js
 npm run bench:gpu      # drawing it, against three.js

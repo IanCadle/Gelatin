@@ -1,5 +1,7 @@
 {
- "private": {},
+ "private": {
+  "src/viewer/fallback.mjs: _key": 1
+ },
  "exports": {
   "fvec3": 1,
   "fvec4": 1,
@@ -13,7 +15,13 @@
   "MESHLET_VERTEX_STRIDE_FLOATS": 1,
   "MESHLET_VIZ_MODES": 1,
   "createFixedLoop": 1,
-  "createInputManager": 1
+  "createInputManager": 1,
+  "triangulatePolygon2D": 1,
+  "evaluateMeshletCutCPU": 1,
+  "attachRapierPhysics": 1,
+  "createBVH": 1,
+  "createReplayRecorder": 1,
+  "createSeededRng": 1
  },
  "catch": {
   "gelatin.mjs": 1,

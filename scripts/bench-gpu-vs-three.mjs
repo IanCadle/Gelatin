@@ -164,9 +164,8 @@ import {
   loadTerrainWasm, computeNormals, computeSurfaceDerivatives,
 } from '/src/index.mjs';
 import { WebGpuCinemaRenderer } from '/src/gpu/index.mjs';
-import {
-  buildMeshletHierarchy, attachMeshletRuntime, createHighPolyMeshletDemoMesh,
-} from '/src/meshlet/index.mjs';
+import { buildMeshletHierarchy, attachMeshletRuntime } from '/src/meshlet/index.mjs';
+import { createHighPolyMeshletDemoMesh } from '/test/helpers/dense-mesh.mjs';
 
 const { THREE, TSL, MeshletDrawingPipeline, createMeshlets, clusterProcessingReady, bloom, ao } = THREE_MOD;
 const stage = document.getElementById('stage');
@@ -193,7 +192,6 @@ function median(arr) {
 
 // Shared exact procedural sculpture mesh (125,440 triangles, watertight indexed PBR mesh)
 const SCULPTURE_MESH = createHighPolyMeshletDemoMesh({
-  preset: 'sculpture',
   segmentsU: 256,
   segmentsV: 245,
   radius: 1.15,
@@ -564,10 +562,10 @@ window.__bench = {
     let meshletRt = null;
     try {
       const meshletMats = [
-        { baseColor: [0.82, 0.64, 0.34], metallic: 0.88, roughness: 0.24, edgeWear: 0.35, cavityDarken: 0.62 },
-        { baseColor: [0.74, 0.78, 0.84], metallic: 0.90, roughness: 0.22, edgeWear: 0.32, cavityDarken: 0.58 },
-        { baseColor: [0.76, 0.44, 0.32], metallic: 0.84, roughness: 0.28, edgeWear: 0.35, cavityDarken: 0.62 },
-        { baseColor: [0.32, 0.58, 0.76], metallic: 0.75, roughness: 0.26, edgeWear: 0.32, cavityDarken: 0.58 },
+        { color: [0.82, 0.64, 0.34], metallic: 0.88, roughness: 0.24, edgeWear: 0.35, cavityDarken: 0.62 },
+        { color: [0.74, 0.78, 0.84], metallic: 0.90, roughness: 0.22, edgeWear: 0.32, cavityDarken: 0.58 },
+        { color: [0.76, 0.44, 0.32], metallic: 0.84, roughness: 0.28, edgeWear: 0.35, cavityDarken: 0.62 },
+        { color: [0.32, 0.58, 0.76], metallic: 0.75, roughness: 0.26, edgeWear: 0.32, cavityDarken: 0.58 },
       ];
       meshletRt = attachMeshletRuntime(renderer, {
         assets: [cachedGelatinAsset],
@@ -1352,6 +1350,7 @@ try {
   console.log(`\n   Report written: ${reportPath}`);
   console.log(`   Screenshots:    ${SHOTS_DIR}`);
   console.log(`   Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
+  for (const text of new Set([...consoleErrors, ...consoleWarnings])) console.log(`     ${text}`);
   // Both engines hold a failed test back as { ok: false }, so that one does not hide the rest.
   const failed = [];
   const walk = (o, at) => { if (o && typeof o === 'object') { if (o.ok === false) failed.push(`${at}: ${o.gpuError || o.error}`); else for (const [k, v] of Object.entries(o)) walk(v, `${at}/${k}`); } };

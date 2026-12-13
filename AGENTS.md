@@ -9,6 +9,7 @@ This file is for **changing** the engine.
 npm test                                      # all tests, without a graphics card
 npm run check:types                           # the type declarations, and the code in the docs against them
 npm run build                                 # bundles, and their size limits
+npm run test:shared                           # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu                            # real pixels in Chrome, on the graphics card
 npm run bench:gpu                             # speed against three.js, on the graphics card
 node gelatin.mjs help                         # check, plan-patch, stills, schema, mcp
