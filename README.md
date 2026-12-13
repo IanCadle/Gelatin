@@ -34,7 +34,7 @@ await mountViewer('#stage', scene, { autoFrame: true });
 | `/meshlet` | Meshes of millions of triangles, with detail picked on the graphics card (WebGPU only). |
 | `/agent` | A scene checker and an MCP server, also as `node gelatin.mjs`. |
 
-WebGL 2 and the software renderer draw less than WebGPU. They warn once for each thing they leave out.
+WebGL 2 and the software renderer draw less than WebGPU: no HDR photos, added lights, bloom, reflections of the scene or images other than the colour texture, and the software renderer also has no shadows, bumps or moving skins. They warn once for each thing they leave out; `llms.txt` has the full list.
 
 ## Download size
 
@@ -65,7 +65,7 @@ One ball on screen, minified and compressed with Brotli:
 ```bash
 npm install
 npm test               # all tests, without a graphics card
-npx --yes --package=typescript tsc --noEmit   # the type declarations
+npm run check:types    # the type declarations, and the code in these docs against them
 npm run build          # bundles, and their size limits
 npm run verify:gpu     # checks real pixels in Chrome, on your graphics card
 npm run bench          # building a scene, against three.js
