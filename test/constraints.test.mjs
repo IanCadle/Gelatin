@@ -20,6 +20,34 @@ const low = (n, i) => Math.min(...cornersOf(n).map((p) => p[i]));
 const high = (n, i) => Math.max(...cornersOf(n).map((p) => p[i]));
 const mid = (n, i) => (low(n, i) + high(n, i)) / 2;
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const minus = (a, b) => a.map((v, i) => v - b[i]);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+
+// The gap between two boxes by brute force on their corners, negative when they overlap. No direction can separate them
+// by more than their distance, and one between two features (corner, edge or face) does so exactly, so try them all.
+const EDGES = [0, 1, 2, 3, 4, 5, 6, 7].flatMap((b) => [1, 2, 4].filter((bit) => !(b & bit)).map((bit) => [b, b | bit]));
+function gapBetween(a, b, move = [0, 0, 0]) {
+  const ca = cornersOf(a), cb = cornersOf(b).map((p) => p.map((v, i) => v + move[i]));
+  const ways = [0, 1, 2].flatMap((i) => [column(a, i), column(b, i), ...[0, 1, 2].map((j) => cross(column(a, i), column(b, j)))]);
+  const toEdge = (p, [q, r]) => {
+    const d = minus(r, q), k = Math.max(0, Math.min(1, dot(minus(p, q), d) / dot(d, d)));
+    return minus(p, q.map((v, i) => v + d[i] * k));
+  };
+  for (const [ps, qs] of [[ca, cb], [cb, ca]]) for (const p of ps) for (const [i, j] of EDGES) ways.push(toEdge(p, [qs[i], qs[j]]));
+  let most = -Infinity;
+  for (const way of ways) {
+    const length = Math.hypot(...way);
+    if (length < 1e-6) continue;
+    const A = ca.map((p) => dot(p, way) / length), B = cb.map((p) => dot(p, way) / length);
+    most = Math.max(most, Math.min(...B) - Math.max(...A), Math.min(...A) - Math.max(...B));
+  }
+  return most;
+}
+/** `n` rests on `t`: no gap, nothing sunk in, and the contact is underneath. */
+function restsUpon(n, t, what) {
+  near(gapBetween(t, n), 0, `${what}: gap`, 2e-5);
+  assert.ok(gapBetween(t, n, [0, -0.01, 0]) < -1e-4, `${what}: the contact is underneath`);
+}
 const angleGap = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
 const frontError = (n, p) => angleGap(Math.atan2(column(n, 2)[0], column(n, 2)[2]), Math.atan2(p[0] - n.pos[0], p[2] - n.pos[2]));
 function shuffle(rng, list) {
@@ -46,30 +74,33 @@ function randomLayout(seed) {
   const add = (n) => { nodes.push(n); return n; };
   add({ id: 'floor', size: [200, 0.2, 200], pos: [0, -1, 0] });
   add({ id: 'ramp', size: [30, 0.3, 30], pos: [80, 3, 0], rot: [pick([30, 45]) * DEG, rng.range(-3, 3), 0] });
-  add({ id: 'wall.x', size: [0.2, 3, 60], pos: [-30, 1, 0] });
-  add({ id: 'wall.z', size: [60, 3, 0.2], pos: [0, 1, -30] });
+  // A leaning post, a turned and leaning wall, and two turned walls that meet in a corner.
+  const roomYaw = rng.range(-3, 3), c = Math.cos(roomYaw), s = Math.sin(roomYaw);
+  add({ id: 'post', size: [0.1, 40, 0.1], pos: [0, 0, 60], rot: [rng.range(-1, 1), rng.range(-3, 3), rng.range(-1, 1)] });
+  add({ id: 'wall.1', size: [60, 3, 0.2], pos: [0, 0.5, -60], rot: [rng.range(-0.35, 0.35), rng.range(-3, 3), 0] });
+  add({ id: 'wall.x', size: [0.2, 4, 60], pos: [-30 * c, 0.5, 30 * s], rot: [0, roomYaw, 0] });
+  add({ id: 'wall.z', size: [60, 4, 0.2], pos: [-30 * s, 0.5, -30 * c], rot: [0, roomYaw, 0] });
   const solid = ['floor', 'ramp'];
   const count = 4 + Math.floor(rng.range(0, 10));
   for (let k = 0; k < count; k++) {
     // Dots, and an id that starts with another id, are both normal.
     const id = pick(['box', 'item.', 'prop.part.']) + k;
-    const n = add({ id, size: size(), pos: [rng.range(-20, 20), rng.range(0, 3), rng.range(-20, 20)], rot: [0, rng.range(-3, 3), 0], sockets: { top: { pos: [0.1, 0.5, 0] } } });
+    const n = add({ id, size: size(), pos: [rng.range(-20, 20), rng.range(0, 3), rng.range(-20, 20)], rot: rng.range(0, 1) < 0.5 ? undefined : [0, rng.range(-3, 3), 0], sockets: { top: { pos: [0.1, 0.5, 0] } } });
     const want = (fn) => oracles.push([`seed ${seed} ${id}`, (r) => fn(r.resolvedNodes[id], r.resolvedNodes)]);
     const offset = () => [rng.range(1, 9) * pick([-1, 1]), 0, rng.range(1, 9) * pick([-1, 1])];
-    const under = (t) => (m, all) => {
-      // Straight up from inside the box, the way out is the lowest of its upward faces.
-      const top = all[t];
-      const exits = [0, 1, 2].map((i) => {
-        const up = column(top, i), side = up[1] > 0 ? 'max' : 'min', p = [0, 0, 0];
-        if (Math.abs(up[1]) < 1e-6) return Infinity;
-        p[i] = top.localBounds[side][i];
-        const face = toWorld(top, p);
-        return face[1] - ((m.pos[0] - face[0]) * up[0] + (m.pos[2] - face[2]) * up[2]) / up[1];
-      });
-      near(low(m, 1), Math.min(...exits), `${id} on ${t}`);
+    const under = (t) => (m, all) => restsUpon(m, all[t], `${id} on ${t}`);
+    // On the named side of the target, at the true gap, and flush if nothing has turned it.
+    const beside = (t, side, gap, along = {}) => (m, all) => {
+      const i = 'xyz'.indexOf(side[1]), out = column(all[t], i).map((v) => (side[0] === '+' ? v : -v));
+      near(gapBetween(all[t], m), gap, `${id} against ${t}`, 2e-5);
+      assert.ok(dot(minus(m.pos, all[t].pos), out) > 0, `${id} is on side ${side} of ${t}`);
+      for (const [k, v] of Object.entries(along)) near(dot(minus(m.pos, all[t].pos), column(all[t], k)), v, 'along the face');
+      if (!n.rot && !rules.some((c) => c.subject === id && c.kind === 'facing')) {
+        near(angleGap(Math.atan2(column(m, 2)[0], column(m, 2)[2]), Math.atan2(column(all[t], 2)[0], column(all[t], 2)[2])), 0, 'stands flush');
+      }
     };
     let turns = true;
-    switch (pick(['floor', 'ramp', 'stack', 'ground', 'slope', 'wall', 'corner', 'pin', 'socket', 'hinge', 'axle', 'span', 'aligned'])) {
+    switch (pick(['floor', 'ramp', 'stack', 'flat', 'ground', 'slope', 'wall', 'side', 'corner', 'pole', 'pin', 'socket', 'hinge', 'axle', 'span', 'aligned'])) {
       case 'floor': rules.push(C.on(id, 'floor', { offset: offset() })); want(under('floor')); break;
       case 'ramp': rules.push(C.on(id, 'ramp', { uv: [rng.range(0, 1), rng.range(0, 1)] })); want(under('ramp')); break;
       case 'stack': {
@@ -87,23 +118,37 @@ function randomLayout(seed) {
           near(up[2] / up[1], -(hill(x, z + e) - hill(x, z - e)) / (2 * e), 'slope z', 1e-3);
         });
         break;
+      case 'flat':
+        rules.push(C.on(id, 'ramp', { uv: [rng.range(0.1, 0.9), rng.range(0.1, 0.9)], alignToNormal: true }));
+        want((m, all) => { under('ramp')(m, all); nearVec(column(m, 1), column(all.ramp, 1), 'lies flat'); });
+        break;
       case 'wall': {
-        const gap = rng.range(0, 0.5), z = rng.range(-20, 20);
-        rules.push(C.against(id, 'wall.x', { side: '+x', gap, offset: [0, 0, z] }), C.on(id, 'floor'));
-        want((m, all) => {
-          near(low(m, 0), high(all['wall.x'], 0) + gap, 'wall side');
-          near(m.pos[2], z, 'along the wall');
-          under('floor')(m, all);
-        });
+        const gap = pick([0, rng.range(0, 0.5)]), side = pick(['+z', '-z']), x = rng.range(1, 20) * pick([-1, 1]);
+        rules.push(C.against(id, 'wall.1', { side, gap, offset: [x, 0, 0] }), C.on(id, 'floor'));
+        want((m, all) => { beside('wall.1', side, gap, { 0: x })(m, all); under('floor')(m, all); });
+        break;
+      }
+      case 'side': {
+        const t = pick(solid.slice(1)), side = pick(['+x', '-x', '+y', '-y', '+z', '-z']), gap = pick([0, rng.range(0, 0.5)]);
+        rules.push(C.against(id, t, { side, gap }));
+        want(beside(t, side, gap));
         break;
       }
       case 'corner':
         rules.push(C.against(id, 'wall.x', { side: '+x' }), C.against(id, 'wall.z', { side: '+z' }), C.ground(id));
         want((m, all) => {
-          near(low(m, 0), high(all['wall.x'], 0), 'corner x');
-          near(low(m, 2), high(all['wall.z'], 2), 'corner z');
+          beside('wall.x', '+x', 0)(m, all);
+          beside('wall.z', '+z', 0)(m, all);
           near(low(m, 1), hill(m.pos[0], m.pos[2]), 'corner ground');
         });
+        break;
+      case 'pole':
+        rules.push(C.coaxial(id, 'post'), C.ground(id));
+        want((m, all) => {
+          near(Math.hypot(...cross(minus(m.pos, all.post.pos), column(all.post, 1))), 0, 'on the post');
+          near(low(m, 1), hill(m.pos[0], m.pos[2]), 'at its foot');
+        });
+        turns = false;
         break;
       case 'pin': {
         const worldPos = [rng.range(-20, 20), rng.range(0, 3), rng.range(-20, 20)];
@@ -283,13 +328,16 @@ test('a door turns once, on walls at any angle and with or without its own angle
 test('things stand on 30 and 45 degree ramps, out to the rim', () => {
   for (const deg of [30, 45]) {
     for (const rot of [[deg * DEG, 0, 0], [0, 0, deg * DEG], [deg * DEG, 0.7, 0]]) {
-      for (const opts of [{}, { uv: [0, 0] }, { uv: [1, 1] }, { uv: [0.2, 0.7] }, { offset: [0.8, 0, -0.5] }]) {
+      for (const opts of [{}, { uv: [0, 0] }, { uv: [1, 1] }, { uv: [0.2, 0.7] }, { offset: [0.8, 0, -0.5] }, { alignToNormal: true }]) {
         const r = solve([{ id: 'ramp', size: [6, 0.4, 6], pos: [1, 2, 3], rot }, { id: 'box', size: [0.5, 0.5, 0.5], rot: [0.2, 0.4, 0] }], [C.on('box', 'ramp', opts)]);
         clean(r);
         const { ramp, box } = r.resolvedNodes, up = column(ramp, 1);
-        const foot = [box.pos[0], low(box, 1), box.pos[2]];
-        near(dot(up, foot.map((v, i) => v - toWorld(ramp, [0, 0.2, 0])[i])), 0, `${deg} ${JSON.stringify(opts)}`);
-        if (opts.uv) nearVec(foot, toWorld(ramp, [opts.uv[0] * 6 - 3, 0.2, opts.uv[1] * 6 - 3]), 'uv spot');
+        restsUpon(box, ramp, `${deg} ${JSON.stringify(opts)}`);
+        if (opts.alignToNormal) nearVec(column(box, 1), up, 'lies flat');
+        if (opts.uv) {
+          const spot = toWorld(ramp, [opts.uv[0] * 6 - 3, 0.2, opts.uv[1] * 6 - 3]);
+          nearVec([box.pos[0], box.pos[2]], [spot[0], spot[2]], 'uv spot');
+        }
       }
     }
   }
@@ -328,6 +376,82 @@ test('coaxial follows the axle, not how far the target has spun', () => {
   clean(tilted);
   nearVec(column(tilted.resolvedNodes.hub, 1), column(tilted.resolvedNodes.axle, 1), 'hub leans with the axle');
   nearVec(tilted.resolvedNodes.hub.pos, [-0.5, Math.cos(30 * DEG), 0], 'hub along the axle');
+});
+
+test('a shelf stands flush against a wall turned any way, on the face that was named', () => {
+  for (const yaw of [0, 30, 45, 90, 135, 200]) {
+    const wall = { id: 'wall', size: [4, 3, 0.2], pos: [1, 1.5, 2], rot: [0, yaw * DEG, 0] };
+    const shelf = { id: 'shelf', size: [1, 2, 0.4] };
+    const rules = [C.against('shelf', 'wall', { side: '+z', offset: [0.5, 0, 0] }), C.ground('shelf')];
+    const want = toWorld({ matrix: solve([wall], []).resolvedNodes.wall.matrix }, [0.5, -0.5, 0.3]);
+    // Left alone, or already turned to match: the same place, not turned twice.
+    for (const node of [shelf, { ...shelf, rot: [0, yaw * DEG, 0] }]) {
+      const r = solve([wall, node], rules);
+      clean(r);
+      assert.deepEqual(r.diagnostics, []);
+      nearVec(r.resolvedNodes.shelf.pos, want, `wall at ${yaw}`);
+      near(angleGap(r.resolvedNodes.shelf.rot[1], yaw * DEG), 0, 'turned with the wall');
+    }
+  }
+});
+
+test('against: who turns the subject, and what is said when it does not stand flush', () => {
+  const wall = { id: 'wall', size: [4, 3, 0.2], rot: [0, 30 * DEG, 0] }, box = { id: 'box', size: [1, 1, 1] };
+  const run = (opts, rules = [], more = {}) => solve([wall, { ...box, ...more }], [C.against('box', 'wall', { side: '+z', ...opts }), ...rules]);
+  const yaw = (r) => r.resolvedNodes.box.rot[1] / DEG;
+
+  for (const r of [run({ alignYaw: false }), run({}, [], { rot: [0, 10 * DEG, 0] }), run({}, [C.facing('box', [9, 0, 2])])]) {
+    clean(r);
+    near(gapBetween(r.resolvedNodes.wall, r.resolvedNodes.box), 0, 'it still touches');
+    assert.deepEqual(r.diagnostics.map((d) => d.kind), ['against_not_flush']);
+  }
+  near(yaw(run({ alignYaw: false })), 0, 'alignYaw: false leaves it');
+  near(yaw(run({}, [], { rot: [0, 10 * DEG, 0] })), 10, 'a turn someone chose is kept');
+  near(run({ alignYaw: false }).diagnostics[0].degrees, 30, 'degrees');
+
+  const forced = run({ alignYaw: true }, [C.facing('box', [9, 0, 2])], { rot: [0, 10 * DEG, 0] });
+  near(yaw(forced), 30, 'alignYaw: true insists');
+  assert.deepEqual(forced.conflicts.map((c) => c.kind), ['facing']);
+});
+
+test('against measures the gap between the real shapes', () => {
+  // A crate turned 45 degrees against a thin post: its corner would pass the post, so it is its side that touches.
+  const post = { id: 'post', size: [0.1, 2, 0.1] }, crate = { id: 'crate', size: [1, 1, 1], rot: [0, 45 * DEG, 0] };
+  for (const offset of [[0, 0, 0], [0.3, 0, 0], [0.3, 0.2, 0]]) {
+    const r = solve([post, crate], [C.against('crate', 'post', { side: '+z', gap: 0.1, offset })]);
+    clean(r);
+    near(gapBetween(r.resolvedNodes.post, r.resolvedNodes.crate), 0.1, 'gap');
+  }
+  const sunk = solve([post, { ...crate, rot: undefined }], [C.against('crate', 'post', { side: '+z', gap: -0.02 })]);
+  clean(sunk);
+  near(gapBetween(sunk.resolvedNodes.post, sunk.resolvedNodes.crate), -0.02, 'a negative gap sinks it in');
+
+  const missed = solve([post, crate], [C.against('crate', 'post', { side: '+z', offset: [3, 0, 0] })]);
+  assert.match(missed.conflicts[0].message, /against\("crate", "post"\) unsatisfied by 2\.\d+m: it is beside that face/);
+});
+
+test('coaxial and ground: it slides down a leaning axle, or says why it cannot', () => {
+  const hub = { id: 'hub', size: [0.6, 0.2, 0.6] };
+  const axle = (rot, pos = [0, 2, 0]) => ({ id: 'axle', size: [0.1, 8, 0.1], pos, rot });
+  for (const deg of [5, 30, 70]) {
+    for (const env of [{}, { sampleHeight: (x, z) => 0.5 * x - 0.3 * z }, { sampleHeight: hill }]) {
+      const r = solve([axle([0.2, 0.5, deg * DEG]), hub], [C.ground('hub'), C.coaxial('hub', 'axle')], [], env);
+      clean(r);
+      const { hub: h, axle: a } = r.resolvedNodes;
+      near(Math.hypot(...cross(minus(h.pos, a.pos), column(a, 1))), 0, `${deg}: on the axle`);
+      near(low(h, 1), env.sampleHeight?.(h.pos[0], h.pos[2]) ?? 0, `${deg}: on the ground`);
+    }
+  }
+  const ramp = { id: 'ramp', size: [20, 0.2, 20], rot: [30 * DEG, 0, 0] };
+  const onRamp = solve([axle([0, 0, 40 * DEG]), hub, ramp], [C.coaxial('hub', 'axle'), C.on('hub', 'ramp')]);
+  clean(onRamp);
+  restsUpon(onRamp.resolvedNodes.hub, onRamp.resolvedNodes.ramp, 'hub on the ramp');
+
+  const said = (rules, rot) => solve([axle(rot), hub], rules).conflicts.map((c) => c.message);
+  assert.deepEqual(said([C.ground('hub'), C.coaxial('hub', 'axle')], [0, 0, 90 * DEG]),
+    ['ground("hub") unsatisfied by 1.7000m: y is set by coaxial("hub", "axle")']);
+  assert.match(said([C.ground('hub'), C.coaxial('hub', 'axle', { axialOffset: 1 })], [0, 0, 30 * DEG])[0],
+    /^ground\("hub"\) unsatisfied by .*m: y is set by coaxial/);
 });
 
 test('coaxial and gearRatio on one gear give the same turn in either order', () => {
@@ -508,7 +632,7 @@ test('ids may contain dots: the whole id first, then id.socket', () => {
 test('the exported table is what the solver validates with', () => {
   const { CONSTRAINT_RULES, validateConstraint, constraintTargets } = constraints;
   assert.deepEqual(Object.keys(CONSTRAINT_RULES).sort(), Object.keys(C).sort());
-  assert.deepEqual(Object.keys(CONSTRAINT_RULES.on.options), ['socket', 'uv', 'offset', 'alignYaw']);
+  assert.deepEqual(Object.keys(CONSTRAINT_RULES.on.options), ['socket', 'uv', 'offset', 'alignYaw', 'alignToNormal']);
   const ids = new Set(['a', 'b.c']);
   assert.deepEqual(validateConstraint(C.on('a', 'b.c'), ids), []);
   assert.deepEqual(validateConstraint(C.on('a', 'b.c.top'), ids).map((c) => c.code), ['UNKNOWN_REFERENCE']);
