@@ -1,8 +1,8 @@
 // @gelatin/engine/agent — AI Agent Interface: Physical/Spatial/Optical Linter,
-// Three.js Static Pre-Analyzer, Offline Local MCP Server, and Compact Output Formatter.
+// offline local MCP server, and compact output formatter.
 
-export { lintScene, materializeIRToScene, validateIRDocument } from './linter.mjs';
-export { analyzeThreeSource, PORT_CONTRACT_SCHEMA } from './port-three.mjs';
+export { lintScene } from './linter.mjs';
+export { materializeIRToScene } from '../ir/scene.mjs';
 export {
   startMcpServer,
   handleMcpRequest,
@@ -13,7 +13,7 @@ export {
 } from './mcp.mjs';
 
 /**
- * Format any Gelatin 4 lint / check / patch / still / port result into a strict
+ * Format any Gelatin 4 lint / check / patch / still result into a strict
  * <= 20-line compact JSON string (with `status: 'ok' | 'warn' | 'error'`), safe for
  * low-token AI agent verification loops.
  */

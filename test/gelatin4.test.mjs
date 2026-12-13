@@ -22,7 +22,7 @@ import {
 import {
   createSpatialWorld, createPhysicsWorld, createCharacterController,
 } from '../src/sim/index.mjs';
-import { lintScene, analyzeThreeSource, handleMcpRequest } from '../src/agent/index.mjs';
+import { lintScene, handleMcpRequest } from '../src/agent/index.mjs';
 import { createBeaconCoveShowcase } from '../examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '../examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '../examples/compute-nebula.mjs';
@@ -111,18 +111,7 @@ test('geom + constraints + ir: gear meshing, watertight SDF, procedural tree/gra
   assert.deepEqual(merged.indices, branch.indices);
 });
 
-test('agent + software rasterizer + MCP + port-from-three', async () => {
-  const threeCode = `
-    import * as THREE from 'three';
-    const mat = new THREE.MeshPhysicalMaterial({ color: 0xad7942, transmission: 0.9, ior: 1.52 });
-    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1), mat, 1000);
-    mesh.position.set(0, 2, 0);
-  `;
-  const port = analyzeThreeSource(threeCode, 'sample.js');
-  assert.equal(port.schema, 'gelatin.port-contract.v1');
-  assert.ok(port.preserved.length >= 2);
-  assert.ok(port.conversionHints.length >= 1);
-
+test('agent + software rasterizer + MCP', async () => {
   const caps = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'gelatin_capabilities', arguments: {} } });
   assert.ok(!caps.error);
 
