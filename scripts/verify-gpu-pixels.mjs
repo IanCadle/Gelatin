@@ -8,43 +8,17 @@
 //   5. Automatic GPU auto-instancing (400 separate rocks w/ 400 unique materials -> drawCalls < 20 + exact `pickAt`)
 //   6. Forward+ 128 dynamic point & spot lights (`CLUSTER_LIGHTS_WGSL`) illuminating dark gallery floor & pillars
 //   7. External PBR texture binding inside GLB 2.0 (embedded PNG baseColorTexture + emissiveTexture) on WebGPU & WebGL 2
-//   8. Nanite GPU meshlet Cluster-LOD (`@gelatin/engine/meshlet`, 120K+ tris, Beauty + Cluster viz + cullPercent > 40%)
+//   8. Nanite GPU meshlet Cluster-LOD (`@gelatin/engine/meshlet`, 120K+ tris, Beauty + Cluster viz + clusters culled inside the chosen detail level)
+//   9. HDRI light, 10. SSR + TAA, 11. compressed GLB, 12. meshlet shadows and Hi-Z
+//
+//   --only 1A,2,7B   run some tests     --cpu   software rendering, a quarter of the picture size, without the three heavy meshlet tests
 
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CPU = flag('--cpu');
 const OUT_DIR = path.join(ROOT, 'dist', 'shots');
-fs.mkdirSync(OUT_DIR, { recursive: true });
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function resolveChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-  ].filter(Boolean);
-  const found = candidates.find((p) => fs.existsSync(p));
-  if (!found) throw new Error('Chrome/Chromium binary not found; set CHROME_PATH.');
-  return found;
-}
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.json': 'application/json; charset=utf-8',
-};
+const [WIDTH, HEIGHT] = CPU ? [640, 360] : [1280, 720];
 
 const VERIFY_HTML = `<!doctype html>
 <html><head><meta charset="utf-8"><link rel="icon" href="data:,"><style>html,body,#vp{margin:0;width:100%;height:100%;overflow:hidden;background:#05080f;}</style></head>
@@ -66,13 +40,16 @@ import {
 import { createBeaconCoveShowcase } from '/examples/beacon-cove.mjs';
 import { createChronographWatchShowcase } from '/examples/chronograph-watch.mjs';
 import { createComputeNebulaShowcase } from '/examples/compute-nebula.mjs';
+import { frameCounter } from '/scripts/frames.mjs';
+
+const counter = frameCounter();
 
 const vp = document.getElementById('vp');
 let activeViewer = null;
 let activeCleanup = null;
 
 function disposeActive() {
-  if (activeCleanup) { try { activeCleanup(); } catch {} activeCleanup = null; }
+  if (activeCleanup) { activeCleanup(); activeCleanup = null; }
   if (activeViewer) { activeViewer.dispose(); activeViewer = null; }
   vp.innerHTML = '';
 }
@@ -160,7 +137,6 @@ window.__verify = {
     });
     activeViewer.setCamera({ eye: [0.4, 0.8, 3.8], target: [0, 0.5, 0], fovDeg: 45 }, { immediate: true });
 
-    const fx = createParticleSystem(activeViewer, { preset: 'sparks', count: 2048, origin: [0, 0.4, 0] });
     const skel = createSkeleton(rig.skeleton.joints);
     const mixer = createAnimationMixer(skel);
     mixer.addClip(rig.waveClip);
@@ -170,10 +146,15 @@ window.__verify = {
     activeViewer.updateSkinMatrices(0, f0.jointMatrices);
     for (let i = 0; i < 5; i++) await raf();
 
+    // The arm and the sparks are shown one after the other, so that neither can pass for the other.
+    window.__showSparks = async () => {
+      const fx = createParticleSystem(activeViewer, { preset: 'sparks', count: 2048, origin: [0, 0.4, 0] });
+      fx.burst(0.8);
+      for (let i = 0; i < 6; i++) await raf();
+    };
     window.__advanceSkin = async () => {
       const f1 = mixer.update(0.65);
       activeViewer.updateSkinMatrices(0, f1.jointMatrices);
-      fx.burst(0.8);
       for (let i = 0; i < 6; i++) await raf();
       return { glbBytes: glbBytes.byteLength, skins: loaded.skins.length, anims: loaded.animations.length };
     };
@@ -181,7 +162,7 @@ window.__verify = {
   },
 
   // Test 3 — Uncapped GPU Headroom Benchmarks + Proof Stills on all 3 Flagship Showcases
-  async benchShowcase(name) {
+  async benchShowcase(name, frames) {
     disposeActive();
     let sc;
     if (name === 'beacon-cove') sc = await createBeaconCoveShowcase();
@@ -194,17 +175,29 @@ window.__verify = {
       quality: 'cinema',
       continuous: true,
       autoFrame: false,
-      onTick(dt, t, handle) { sc.onTick?.(dt, t, handle); },
+      onTick(dt, t, handle) { sc?.onTick?.(dt, t, handle); },
     });
     if (typeof sc.attachToViewer === 'function') await sc.attachToViewer(activeViewer);
     else await activeViewer.setScene(sc.scene, { autoFrame: false });
     activeViewer.setCamera(sc.camera, { immediate: true });
 
     for (let i = 0; i < 12; i++) await raf();
-    const bench = await activeViewer.runGpuBenchmark(120);
+    const before = counter.sent;
+    const bench = await activeViewer.runGpuBenchmark(frames);
+    const framesSent = counter.sent - before;
     for (let i = 0; i < 4; i++) await raf();
+    // The same view with the showcase taken out: the picture has to come from the showcase, not from the sky.
+    window.__emptyShowcase = async () => {
+      const { environment } = sc.scene;
+      sc = null; // stops its onTick, which moves objects that are about to go
+      activeViewer.clearCustomPasses();
+      await activeViewer.setScene({ environment, objects: [] }, { autoFrame: false });
+      for (let i = 0; i < 4; i++) await raf();
+    };
     return {
       name,
+      frames: bench.frames,
+      framesSent,
       backend: activeViewer.backend,
       msaa: activeViewer.capabilities?.()?.msaa ?? 4,
       wallMsPerFrame: Number(bench.wallMsPerFrame.toFixed(3)),
@@ -319,19 +312,17 @@ window.__verify = {
 
     renderer.setScene(scene);
     const cam = { eye: [0, 0.65, 2.8], target: [0, 0, 0], fov: 48, near: 0.05, far: 200 };
-    for (let i = 0; i < 5; i++) renderer.render(cam, i / 60);
+    for (let i = 0; i < 5; i++) counter.draw(() => renderer.render(cam, i / 60, { force: true }));
     await renderer.device.queue.onSubmittedWorkDone();
     await raf();
 
     const tel = renderer.getTelemetry();
-    const opaqueBatches = renderer._bO?.length ?? -1;
     const pick = await renderer.pickAt(640, 360);
     return {
       backend: 'webgpu',
       objects: scene.objects.length,
       materials: scene.materials.length,
       drawCalls: tel.drawCalls,
-      opaqueBatches,
       pick,
     };
   },
@@ -547,8 +538,9 @@ window.__verify = {
     activeViewer.setCamera({ eye: [0, 0.2, 5.0], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
     await activeViewer.setHDRI(hdrBytes, { intensity: 1.15, background: true });
     for (let i = 0; i < 6; i++) await raf();
-    return { hdrBytes: hdrBytes.byteLength, hdriActive: activeViewer.getTelemetry().hdri === true };
+    return { hdrBytes: hdrBytes.byteLength };
   },
+  hdriActive: () => activeViewer.getTelemetry().hdri === true,
 
   // Test 10: Screen-Space Reflections (SSR) + Temporal Anti-Aliasing (TAA)
   async testSsrAndTaa() {
@@ -720,340 +712,141 @@ window.__verify = {
 window.__verifyReady = true;
 </script></body></html>`;
 
-const server = http.createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-  if (urlPath === '/__verify.html') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(VERIFY_HTML);
-    return;
+const server = await serve({ pages: { '/__verify.html': VERIFY_HTML } });
+let chrome; // a fresh one for every test, so that nothing of one test can reach the next
+const evaluate = (code) => chrome.evaluate(code);
+const snap = (filename) => chrome.screenshot(filename && path.join(OUT_DIR, filename));
+/** Pixel counts below are for 1280x720. */
+const px = (n) => Math.round((n * WIDTH * HEIGHT) / (1280 * 720));
+const must = (ok, message) => { if (!ok) throw new Error(message); };
+
+/** Reads base64 PNGs in the page and hands their pixels to `code`, a function body with `a` and `b`. */
+const readPixels = (code, ...pngs) => evaluate(`(async () => {
+  const [a, b] = await Promise.all(${JSON.stringify(pngs)}.map(async (png) => {
+    const img = new Image(); img.src = 'data:image/png;base64,' + png; await img.decode();
+    const c = new OffscreenCanvas(img.width, img.height).getContext('2d', { willReadFrequently: true });
+    c.drawImage(img, 0, 0); return c.getImageData(0, 0, img.width, img.height).data;
+  }));
+  ${code}
+})()`);
+const colors = (png) => readPixels(`
+  const n = { redPx: 0, greenPx: 0, bluePx: 0, colorfulPx: 0 }, hues = new Set();
+  for (let i = 0; i < a.length; i += 4) {
+    const r = a[i], g = a[i + 1], b = a[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (r > 130 && r > g + 45 && r > b + 45) n.redPx++;
+    if (g > 130 && g > r + 40 && g > b + 35) n.greenPx++;
+    if (b > 125 && b > r + 45 && b > g + 30) n.bluePx++;
+    if (mx > 70 && mx - mn > 45) { n.colorfulPx++; hues.add(((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5)); }
   }
-  const full = path.resolve(ROOT, urlPath.replace(/^\/+/, ''));
-  if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-    res.writeHead(404);
-    res.end('Not found');
-    return;
-  }
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
-  res.end(fs.readFileSync(full));
-});
+  return { ...n, distinctColors: hues.size };`, png);
+const changed = (one, two) => readPixels(`let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) n++; return n;`, one, two);
+const darkened = (one, two) => readPixels(`let n = 0; for (let i = 0; i < a.length; i += 4) if (a[i] + a[i + 1] + a[i + 2] - b[i] - b[i + 1] - b[i + 2] > 60) n++; return n;`, one, two);
+const redInLowerHalf = (png) => readPixels(`let n = 0; for (let i = a.length / 2; i < a.length; i += 4) if (a[i] > 90 && a[i] > a[i + 1] * 1.8 && a[i] > a[i + 2] * 1.8) n++; return n;`, png);
 
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const port = server.address().port;
+const verify = (name, ...args) => evaluate(`window.__verify.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
+/** One picture that must hold enough pixels of two or three colours. */
+async function colorTest(name, args, file, least) {
+  await verify(name, ...args);
+  const c = await colors(await snap(file));
+  for (const [k, n] of Object.entries(least)) must(c[k] >= px(n), `${k} is ${c[k]}, expected at least ${px(n)}`);
+  return Object.keys(least).map((k) => `${k}=${c[k]}`).join('  ');
+}
 
-const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-gpu-verify-'));
-const proc = spawn(resolveChrome(), [
-  '--headless=new', '--enable-unsafe-webgpu', '--window-size=1280,720',
-  '--remote-debugging-port=0', `--user-data-dir=${userDir}`,
-  '--no-first-run', '--no-default-browser-check', 'about:blank',
-], { stdio: 'ignore', windowsHide: true });
+const noise = { redPx: 1000, greenPx: 1000 }, grass = { redPx: 800, bluePx: 800 }, checker = { redPx: 2000, bluePx: 2000 };
+/** [number, what, run]: run throws when the test fails and returns a line for the log. */
+const TESTS = [
+  ['1A', 'WebGPU defineMaterial', () => colorTest('testCustomMaterial', ['webgpu'], 'verify-custom-material-webgpu.png', noise)],
+  ['1B', 'WebGL2 defineMaterial', () => colorTest('testCustomMaterial', ['webgl2'], 'verify-custom-material-webgl2.png', noise)],
+  ['2', 'GLB + skin + text3D + particles', async () => {
+    await verify('testGlbSkinnedAndText');
+    const rest = await snap('verify-glb-skinned-t0.png'), still = await changed(rest, await snap());
+    const meta = await evaluate('window.__advanceSkin()');
+    const moved = await snap('verify-glb-skinned-t1.png'), deformed = await changed(rest, moved);
+    must(deformed >= px(500) && deformed > still * 4, `skinning moved ${deformed} pixels, and ${still} change when nothing moves`);
+    await evaluate('window.__showSparks()');
+    const sparks = await changed(moved, await snap('verify-particles.png'));
+    must(sparks >= px(60) && sparks > still * 4, `the particles changed ${sparks} pixels, and ${still} change without them`);
+    return `glb=${meta.glbBytes} B  skins=${meta.skins}  anims=${meta.anims}  deformedPx=${deformed}  particlePx=${sparks}  stillPx=${still}`;
+  }],
+  ...[['beacon-cove', 'beacon-cove-golden.png'], ['chronograph-watch', 'chronograph-watch.png'], ['compute-nebula', 'compute-nebula-100k.png']].map(([name, file], i) => [`3${'ABC'[i]}`, name, async () => {
+    const frames = CPU ? 2 : 120, b = await verify('benchShowcase', name, frames), full = await snap(file);
+    must(b.frames === frames && b.framesSent >= frames, `the speed is for ${frames} frames, but ${b.framesSent} were sent to the graphics card`);
+    await evaluate('window.__emptyShowcase()');
+    const shown = await changed(full, await snap());
+    must(shown >= px(40000), `taking the showcase away changes ${shown} pixels, expected at least ${px(40000)}`);
+    return `${b.wallMsPerFrame.toFixed(2)} ms/frame (${b.uncappedFps} uncapped FPS over ${b.framesSent} frames)  showcasePx=${shown}`;
+  }]),
+  ['4A', 'WebGPU scatter field', () => colorTest('testScatterCustomMaterial', ['webgpu'], 'verify-scatter-material-webgpu.png', grass)],
+  ['4B', 'WebGL2 scatter field', () => colorTest('testScatterCustomMaterial', ['webgl2'], null, grass)],
+  ['5', 'GPU auto-instancing', async () => {
+    const a = await verify('testAutoInstancingAndPick');
+    must(a.drawCalls < 20, `${a.objects} objects took ${a.drawCalls} draw calls, expected fewer than 20`);
+    must(a.pick?.hit && a.pick.objectId === 'rock_0' && a.pick.objectIndex === 0, `pickAt found ${JSON.stringify(a.pick)}`);
+    return `objs=${a.objects}  mats=${a.materials}  drawCalls=${a.drawCalls}  pick=${a.pick.objectId}#${a.pick.objectIndex}`;
+  }],
+  ['6', 'Forward+ 128 lights', () => colorTest('testClustered128Lights', [], 'verify-clustered-128lights.png', { redPx: 1500, greenPx: 1500, bluePx: 1500 })],
+  ['7A', 'WebGPU GLB textures', () => colorTest('testGlbExternalTextures', ['webgpu'], 'verify-glb-textures-webgpu.png', checker)],
+  ['7B', 'WebGL2 GLB textures', async () => {
+    const line = await colorTest('testGlbExternalTextures', ['webgl2'], null, checker);
+    must(chrome.logs.some((l) => l.text.includes(FALLBACK)), 'WebGL 2 did not say that it leaves out emissiveTexture');
+    return line;
+  }],
+  ['8', 'Nanite GPU meshlets', async () => {
+    const m = await verify('testMeshletNanite');
+    await snap('verify-meshlet-beauty.png');
+    const st = await evaluate(`window.__setMeshletViz('clusters')`), c = await colors(await snap('verify-meshlet-clusters.png'));
+    // Clusters of the detail levels that were not chosen are never candidates, so they do not count as culled.
+    const culled = st.culledFrustum + st.culledCone + st.culledOcclusion, share = (100 * culled) / (culled + st.visibleClusters);
+    must(st.visibleClusters > 0 && share > 10, `${culled} of ${culled + st.visibleClusters} clusters of the chosen detail level were culled, expected more than 10%`);
+    must(c.colorfulPx >= px(4000) && c.distinctColors >= 20, `cluster picture: colorfulPx=${c.colorfulPx}, distinctColors=${c.distinctColors}`);
+    return `srcTris=${m.sourceTriangles}  visClusters=${st.visibleClusters}  culled=${share.toFixed(1)}%  colorfulPx=${c.colorfulPx}  distinctCols=${c.distinctColors}`;
+  }],
+  ['9', 'HDRI RGBE PMREM IBL', async () => {
+    const line = await colorTest('testHdriIbl', [], 'verify-hdri-ibl.png', { redPx: 4000, bluePx: 4000 });
+    must(await evaluate('window.__verify.hdriActive()'), 'the renderer does not report an HDRI');
+    return line;
+  }],
+  ['10', 'SSR + TAA', async () => {
+    await verify('testSsrAndTaa');
+    const off = await redInLowerHalf(await snap()), state = await evaluate('window.__enableSsrTaa()'), on = await redInLowerHalf(await snap('verify-ssr-taa.png'));
+    must(state.ssr && state.taa && on >= off + px(2000), `ssr=${state.ssr}, taa=${state.taa}, red pixels on the floor: ${off} without and ${on} with reflections`);
+    return `floorRedOff=${off}  floorRedSSR=${on}`;
+  }],
+  ['11', 'KTX2 + meshopt + quantized GLB', () => colorTest('testCompressedKtx2MeshoptGlb', [], 'verify-ktx2-meshopt.png', checker)],
+  ['12A', 'Meshlet shadows + PBR', async () => {
+    await verify('testMeshletShadowsPbrAndHiZ');
+    const off = await snap(); await evaluate('window.__meshletCastOn()');
+    const on = await snap('verify-meshlet-shadows-pbr.png'), c = await colors(on), dark = await darkened(off, on);
+    must(c.redPx >= px(1500) && c.bluePx >= px(1500) && dark >= px(2500), `red=${c.redPx}, blue=${c.bluePx}, darkened by shadow=${dark}`);
+    return `redPx=${c.redPx}  bluePx=${c.bluePx}  shadowDarkenedPx=${dark}`;
+  }],
+  ['12B', 'Meshlet Hi-Z culling', async () => {
+    await verify('testMeshletShadowsPbrAndHiZ');
+    const { off, on } = await evaluate('window.__testHiZ()');
+    must(off.visibleClusters > 0 && on.culledOcclusion > 20 && on.visibleClusters < off.visibleClusters * 0.4, `off=${JSON.stringify(off)}, on=${JSON.stringify(on)}`);
+    return `HiZ_OFF: vis=${off.visibleClusters}  HiZ_ON: vis=${on.visibleClusters}  occluded=${on.culledOcclusion}`;
+  }],
+];
+const FALLBACK = '[Gelatin4 WebGL2] emissiveTexture';
 
-let wsUrl = null;
-for (let i = 0; i < 200 && !wsUrl; i++) {
+// These take minutes on the processor: the showcases and the detailed meshes.
+const HEAVY = ['3A', '3B', '3C', '8', '12A', '12B'];
+const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
+for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
+console.log(`\n=== Gelatin 4: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
+let failed = 0, adapter;
+for (const [id, what, run] of TESTS) {
+  if (!only.includes(id)) continue;
+  const label = `[${id} ${what}]`.padEnd(38);
   try {
-    const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(
-      fs.readFileSync(path.join(userDir, 'DevToolsActivePort'), 'utf8'),
-    );
-    if (m) wsUrl = `ws://127.0.0.1:${m[1]}${m[2]}`;
-  } catch {}
-  if (!wsUrl) await sleep(50);
+    chrome = await openChrome({ cpu: CPU, width: WIDTH, height: HEIGHT });
+    const name = await chrome.goto(`${server.url}__verify.html`, 'window.__verifyReady');
+    if (name !== adapter) console.log(`  Drawing with: ${adapter = name}`);
+    const line = await run(), surprises = chrome.logs.filter((l) => !l.text.includes(FALLBACK));
+    must(!surprises.length, surprises.map((l) => `${l.type}: ${l.text}`).join('\n    '));
+    console.log(`  PASS ${label} ${line}`);
+  } catch (e) { failed++; console.error(`  FAIL ${label} ${e.message}`); } finally { await chrome?.close(); }
 }
-
-const ws = new WebSocket(wsUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-let nid = 1;
-const pend = new Map();
-const logs = [];
-ws.onmessage = (ev) => {
-  const msg = JSON.parse(ev.data);
-  if (msg.id && pend.has(msg.id)) {
-    const { resolve, reject } = pend.get(msg.id);
-    pend.delete(msg.id);
-    msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
-  } else if (msg.method === 'Runtime.consoleAPICalled' && (msg.params.type === 'error' || msg.params.type === 'warning')) {
-    logs.push(`${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(' ')}`);
-  } else if (msg.method === 'Log.entryAdded' && (msg.params.entry.level === 'warning' || msg.params.entry.level === 'error')) {
-    logs.push(`log.${msg.params.entry.level}: ${msg.params.entry.text}`);
-  } else if (msg.method === 'Runtime.exceptionThrown') {
-    logs.push(`exception: ${msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text}`);
-  }
-};
-const send = (method, params = {}, sid) => new Promise((resolve, reject) => {
-  const id = nid++;
-  pend.set(id, { resolve, reject });
-  ws.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }));
-});
-
-// Minimal PNG RGB & cluster color diversity analyzer via headless 2D canvas inside Chrome (zero Node PNG deps!)
-async function analyzePngColors(evalJs, base64Png) {
-  return evalJs(`(async () => {
-    const img = new Image();
-    img.src = 'data:image/png;base64,${base64Png}';
-    await img.decode();
-    const c = document.createElement('canvas');
-    c.width = img.width; c.height = img.height;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0);
-    const d = ctx.getImageData(0, 0, c.width, c.height).data;
-    let redPx = 0, greenPx = 0, bluePx = 0, colorfulPx = 0;
-    const hueBuckets = new Set();
-    for (let i = 0; i < d.length; i += 4) {
-      const r = d[i], g = d[i + 1], b = d[i + 2];
-      if (r > 130 && r > g + 45 && r > b + 45) redPx++;
-      if (g > 130 && g > r + 40 && g > b + 35) greenPx++;
-      if (b > 125 && b > r + 45 && b > g + 30) bluePx++;
-      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-      if (mx > 70 && (mx - mn) > 45) {
-        colorfulPx++;
-        hueBuckets.add(((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5));
-      }
-    }
-    return { redPx, greenPx, bluePx, colorfulPx, distinctColors: hueBuckets.size, width: c.width, height: c.height };
-  })()`);
-}
-
-async function diffPngs(evalJs, b64A, b64B) {
-  return evalJs(`(async () => {
-    const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
-    const [a, b] = await Promise.all([load('${b64A}'), load('${b64B}')]);
-    const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
-    ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
-    let changed = 0;
-    for (let i = 0; i < da.length; i += 4) {
-      if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 24) changed++;
-    }
-    return { changedPixels: changed };
-  })()`);
-}
-
-try {
-  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-  await send('Runtime.enable', {}, sessionId);
-  await send('Log.enable', {}, sessionId);
-  await send('Page.enable', {}, sessionId);
-  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }, sessionId);
-
-  const evalJs = async (expr) => {
-    const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, sessionId);
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  };
-  const snap = async (filename) => {
-    const { data } = await send('Page.captureScreenshot', { format: 'png' }, sessionId);
-    if (filename) fs.writeFileSync(path.join(OUT_DIR, filename), Buffer.from(data, 'base64'));
-    return data;
-  };
-
-  await send('Page.navigate', { url: `http://127.0.0.1:${port}/__verify.html` }, sessionId);
-  for (let i = 0; i < 100; i++) {
-    if (await evalJs('!!window.__verifyReady').catch(() => false)) break;
-    await sleep(50);
-  }
-
-  console.log('\n=== Gelatin 4 — Real Hardware GPU Pixel Verification ===');
-
-  // 1A. Live defineMaterial() red/green procedural noise on WebGPU
-  const resGpu = await evalJs(`window.__verify.testCustomMaterial('webgpu')`);
-  const b64Gpu = await snap('verify-custom-material-webgpu.png');
-  const pxGpu = await analyzePngColors(evalJs, b64Gpu);
-  console.log(`  [Test 1A WebGPU defineMaterial]   redPx=${pxGpu.redPx}  greenPx=${pxGpu.greenPx}  (${resGpu.backend})`);
-  if (pxGpu.redPx < 1000 || pxGpu.greenPx < 1000) {
-    throw new Error(`WebGPU defineMaterial failed pixel check: red=${pxGpu.redPx}, green=${pxGpu.greenPx}`);
-  }
-
-  // 1B. Live defineMaterial() red/green procedural noise on WebGL 2
-  const resGl = await evalJs(`window.__verify.testCustomMaterial('webgl2')`);
-  const b64Gl = await snap('verify-custom-material-webgl2.png');
-  const pxGl = await analyzePngColors(evalJs, b64Gl);
-  console.log(`  [Test 1B WebGL2 defineMaterial]   redPx=${pxGl.redPx}  greenPx=${pxGl.greenPx}  (${resGl.backend})`);
-  if (pxGl.redPx < 1000 || pxGl.greenPx < 1000) {
-    throw new Error(`WebGL2 defineMaterial failed pixel check: red=${pxGl.redPx}, green=${pxGl.greenPx}`);
-  }
-
-  // 2. GLB 2.0 round-trip + GPU linear-blend skinning + geom.text3D + fx particles
-  await evalJs(`window.__verify.testGlbSkinnedAndText()`);
-  const skinT0 = await snap('verify-glb-skinned-t0.png');
-  const skinMeta = await evalJs(`window.__advanceSkin()`);
-  const skinT1 = await snap('verify-glb-skinned-t1.png');
-  const skinDiff = await diffPngs(evalJs, skinT0, skinT1);
-  console.log(`  [Test 2  GLB + Skin + text3D]     glb=${skinMeta.glbBytes} B  skins=${skinMeta.skins}  anims=${skinMeta.anims}  deformedPx=${skinDiff.changedPixels}`);
-  if (skinDiff.changedPixels < 500) {
-    throw new Error(`GPU skinning failed pixel motion check: changedPixels=${skinDiff.changedPixels}`);
-  }
-
-  // 3. Uncapped GPU Headroom Benchmarks + Proof Stills on all 3 Flagship Showcases
-  console.log('\n=== Uncapped Hardware WebGPU Frame Rates (1280x720 · 4x MSAA · GTAO+SSGI · 2-Cascade CSM · Dual-Kawase Bloom) ===');
-  for (const scName of ['beacon-cove', 'chronograph-watch', 'compute-nebula']) {
-    const b = await evalJs(`window.__verify.benchShowcase(${JSON.stringify(scName)})`);
-    await snap(scName === 'beacon-cove' ? 'beacon-cove-golden.png' : scName === 'chronograph-watch' ? 'chronograph-watch.png' : 'compute-nebula-100k.png');
-    console.log(`  ${scName.padEnd(20)} ${b.wallMsPerFrame.toFixed(2).padStart(6)} ms/frame  (${String(b.uncappedFps).padStart(4)} uncapped FPS)`);
-  }
-
-  console.log('\n=== Extended Hardware GPU Pixel Tests (Tests 4 - 8) ===');
-
-  // 4A. Scattered Foliage Live defineMaterial() on WebGPU
-  const resScGpu = await evalJs(`window.__verify.testScatterCustomMaterial('webgpu')`);
-  const b64ScGpu = await snap('verify-scatter-material-webgpu.png');
-  const pxScGpu = await analyzePngColors(evalJs, b64ScGpu);
-  console.log(`  [Test 4A WebGPU Scatter Field]    redPx=${pxScGpu.redPx}  bluePx=${pxScGpu.bluePx}  (${resScGpu.count} inst, ${resScGpu.backend})`);
-  if (pxScGpu.redPx < 800 || pxScGpu.bluePx < 800) {
-    throw new Error(`WebGPU scatter defineMaterial failed pixel check: red=${pxScGpu.redPx}, blue=${pxScGpu.bluePx}`);
-  }
-
-  // 4B. Scattered Foliage Live defineMaterial() on WebGL 2
-  const resScGl = await evalJs(`window.__verify.testScatterCustomMaterial('webgl2')`);
-  const b64ScGl = await snap(null);
-  const pxScGl = await analyzePngColors(evalJs, b64ScGl);
-  console.log(`  [Test 4B WebGL2 Scatter Field]    redPx=${pxScGl.redPx}  bluePx=${pxScGl.bluePx}  (${resScGl.count} inst, ${resScGl.backend})`);
-  if (pxScGl.redPx < 800 || pxScGl.bluePx < 800) {
-    throw new Error(`WebGL2 scatter defineMaterial failed pixel check: red=${pxScGl.redPx}, blue=${pxScGl.bluePx}`);
-  }
-
-  // 5. Automatic GPU Auto-Instancing (400 separate rocks w/ 400 unique materials + exact pickAt)
-  const autoRes = await evalJs(`window.__verify.testAutoInstancingAndPick()`);
-  console.log(`  [Test 5  GPU Auto-Instancing]     objs=${autoRes.objects}  mats=${autoRes.materials}  drawCalls=${autoRes.drawCalls}  opaqueBatches=${autoRes.opaqueBatches}  pick=${autoRes.pick.objectId}#${autoRes.pick.objectIndex}`);
-  if (!(autoRes.drawCalls < 20)) {
-    throw new Error(`Auto-instancing failed drawCalls < 20 check: drawCalls=${autoRes.drawCalls}`);
-  }
-  if (!autoRes.pick?.hit || autoRes.pick.objectId !== 'rock_0' || autoRes.pick.objectIndex !== 0) {
-    throw new Error(`Auto-instancing pickAt mismatch: ${JSON.stringify(autoRes.pick)}`);
-  }
-
-  // 6. Forward+ 128 Dynamic Point & Spot Lights
-  const lightRes = await evalJs(`window.__verify.testClustered128Lights()`);
-  const b64Lights = await snap('verify-clustered-128lights.png');
-  const pxLights = await analyzePngColors(evalJs, b64Lights);
-  console.log(`  [Test 6  Forward+ 128 Lights]     lights=${lightRes.lightCount}  redPx=${pxLights.redPx}  greenPx=${pxLights.greenPx}  bluePx=${pxLights.bluePx}`);
-  if (pxLights.redPx < 1500 || pxLights.greenPx < 1500 || pxLights.bluePx < 1500) {
-    throw new Error(`Forward+ 128 clustered lights failed RGB pixel check: R=${pxLights.redPx}, G=${pxLights.greenPx}, B=${pxLights.bluePx}`);
-  }
-
-  // 7A. External PBR Texture Binding inside GLB 2.0 on WebGPU
-  const texGpu = await evalJs(`window.__verify.testGlbExternalTextures('webgpu')`);
-  const b64TexGpu = await snap('verify-glb-textures-webgpu.png');
-  const pxTexGpu = await analyzePngColors(evalJs, b64TexGpu);
-  console.log(`  [Test 7A WebGPU GLB Textures]     glb=${texGpu.glbBytes} B  tex=${texGpu.loadedTextures}  redPx=${pxTexGpu.redPx}  bluePx=${pxTexGpu.bluePx}`);
-  if (pxTexGpu.redPx < 2000 || pxTexGpu.bluePx < 2000) {
-    throw new Error(`WebGPU GLB external texture failed pixel check: red=${pxTexGpu.redPx}, blue=${pxTexGpu.bluePx}`);
-  }
-
-  // 7B. External PBR Texture Binding inside GLB 2.0 on WebGL 2
-  const texGl = await evalJs(`window.__verify.testGlbExternalTextures('webgl2')`);
-  const b64TexGl = await snap(null);
-  const pxTexGl = await analyzePngColors(evalJs, b64TexGl);
-  console.log(`  [Test 7B WebGL2 GLB Textures]     glb=${texGl.glbBytes} B  tex=${texGl.loadedTextures}  redPx=${pxTexGl.redPx}  bluePx=${pxTexGl.bluePx}`);
-  if (pxTexGl.redPx < 2000 || pxTexGl.bluePx < 2000) {
-    throw new Error(`WebGL2 GLB external texture failed pixel check: red=${pxTexGl.redPx}, blue=${pxTexGl.bluePx}`);
-  }
-
-  // 8. Nanite GPU Meshlet Cluster-LOD (120K+ tris, Beauty + Cluster viz + cullPercent > 40%)
-  const mRes = await evalJs(`window.__verify.testMeshletNanite()`);
-  await snap('verify-meshlet-beauty.png');
-  const mClusterStats = await evalJs(`window.__setMeshletViz('clusters')`);
-  const b64Clusters = await snap('verify-meshlet-clusters.png');
-  const pxClusters = await analyzePngColors(evalJs, b64Clusters);
-  const st = mClusterStats || mRes.stats;
-  console.log(`  [Test 8  Nanite GPU Meshlets]     srcTris=${mRes.sourceTriangles.toLocaleString()}  visClusters=${st.visibleClusters}/${st.totalClusters}  cull=${st.cullPercent}%  colorfulPx=${pxClusters.colorfulPx}  distinctCols=${pxClusters.distinctColors}`);
-  if (!(st.visibleClusters > 0) || !(st.cullPercent > 40)) {
-    throw new Error(`Nanite GPU Meshlet stats check failed: visibleClusters=${st.visibleClusters}, cullPercent=${st.cullPercent}%`);
-  }
-  if (pxClusters.colorfulPx < 4000 || pxClusters.distinctColors < 20) {
-    throw new Error(`Nanite GPU Meshlet cluster visualization failed color check: colorfulPx=${pxClusters.colorfulPx}, distinctColors=${pxClusters.distinctColors}`);
-  }
-
-  // 9. Real Radiance .hdr RGBE -> GPU PMREM Specular + Diffuse HDRI IBL + Skybox
-  const hdriRes = await evalJs(`window.__verify.testHdriIbl()`);
-  const b64Hdri = await snap('verify-hdri-ibl.png');
-  const pxHdri = await analyzePngColors(evalJs, b64Hdri);
-  console.log(`  [Test 9  HDRI RGBE PMREM IBL]     hdr=${hdriRes.hdrBytes} B  active=${hdriRes.hdriActive}  redPx=${pxHdri.redPx}  bluePx=${pxHdri.bluePx}`);
-  if (!hdriRes.hdriActive || pxHdri.redPx < 4000 || pxHdri.bluePx < 4000) {
-    throw new Error(`HDRI IBL failed pixel check: active=${hdriRes.hdriActive}, red=${pxHdri.redPx}, blue=${pxHdri.bluePx}`);
-  }
-
-  // 10. Screen-Space Reflections (SSR) + Temporal Anti-Aliasing (TAA)
-  await evalJs(`window.__verify.testSsrAndTaa()`);
-  const b64NoSsr = await snap(null);
-  const ssrState = await evalJs(`window.__enableSsrTaa()`);
-  const b64Ssr = await snap('verify-ssr-taa.png');
-  const ssrDiff = await evalJs(`(async () => {
-    const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
-    const [a, b] = await Promise.all([load('${b64NoSsr}'), load('${b64Ssr}')]);
-    const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, c.height >> 1, c.width, c.height >> 1).data;
-    ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, c.height >> 1, c.width, c.height >> 1).data;
-    let redA = 0, redB = 0;
-    for (let i = 0; i < da.length; i += 4) {
-      if (da[i] > 90 && da[i] > da[i + 1] * 1.8 && da[i] > da[i + 2] * 1.8) redA++;
-      if (db[i] > 90 && db[i] > db[i + 1] * 1.8 && db[i] > db[i + 2] * 1.8) redB++;
-    }
-    return { redA, redB };
-  })()`);
-  console.log(`  [Test 10 SSR + TAA]               ssr=${ssrState.ssr}  taa=${ssrState.taa}  floorRedOff=${ssrDiff.redA}  floorRedSSR=${ssrDiff.redB}`);
-  if (!ssrState.ssr || !ssrState.taa || ssrDiff.redB < ssrDiff.redA + 2000) {
-    throw new Error(`SSR + TAA failed reflection check: off=${ssrDiff.redA}, ssr=${ssrDiff.redB}`);
-  }
-
-  // 11. Compressed GLB 2.0 (EXT_meshopt_compression + KHR_mesh_quantization + KTX2)
-  const ktxRes = await evalJs(`window.__verify.testCompressedKtx2MeshoptGlb()`);
-  const b64Ktx = await snap('verify-ktx2-meshopt.png');
-  const pxKtx = await analyzePngColors(evalJs, b64Ktx);
-  console.log(`  [Test 11 KTX2+Meshopt+Quant GLB]  glb=${ktxRes.glbBytes} B  ktx=${ktxRes.ktxWidth}px  redPx=${pxKtx.redPx}  bluePx=${pxKtx.bluePx}`);
-  if (pxKtx.redPx < 2000 || pxKtx.bluePx < 2000) {
-    throw new Error(`KTX2+Meshopt GLB failed pixel check: red=${pxKtx.redPx}, blue=${pxKtx.bluePx}`);
-  }
-
-  // 12A. Nanite Meshlet 2-Cascade Shadows + Full PBR Textures
-  await evalJs(`window.__verify.testMeshletShadowsPbrAndHiZ()`);
-  const b64ShOff = await snap(null);
-  await evalJs(`window.__meshletCastOn()`);
-  const b64ShOn = await snap('verify-meshlet-shadows-pbr.png');
-  const pxMSh = await analyzePngColors(evalJs, b64ShOn);
-  const shDiff = await evalJs(`(async () => {
-    const load = async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); return im; };
-    const [a, b] = await Promise.all([load('${b64ShOff}'), load('${b64ShOn}')]);
-    const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
-    const ctx = c.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
-    ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
-    let darkened = 0;
-    for (let i = 0; i < da.length; i += 4) {
-      const la = da[i] + da[i + 1] + da[i + 2], lb = db[i] + db[i + 1] + db[i + 2];
-      if (la - lb > 60) darkened++;
-    }
-    return { darkened };
-  })()`);
-  console.log(`  [Test 12A Meshlet Shadows + PBR]  redPx=${pxMSh.redPx}  bluePx=${pxMSh.bluePx}  shadowDarkenedPx=${shDiff.darkened}`);
-  if (pxMSh.redPx < 1500 || pxMSh.bluePx < 1500 || shDiff.darkened < 2500) {
-    throw new Error(`Meshlet Shadows + PBR failed check: red=${pxMSh.redPx}, blue=${pxMSh.bluePx}, shadowDarkened=${shDiff.darkened}`);
-  }
-
-  // 12B. Nanite Meshlet Toggleable GPU Hi-Z Occlusion Culling
-  const hizRes = await evalJs(`window.__testHiZ()`);
-  console.log(`  [Test 12B Meshlet GPU Hi-Z Cull]  HiZ_OFF: vis=${hizRes.off.visibleClusters}  HiZ_ON: vis=${hizRes.on.visibleClusters}  occluded=${hizRes.on.culledOcclusion}`);
-  if (!(hizRes.off.visibleClusters > 0) || !(hizRes.on.culledOcclusion > 20) || !(hizRes.on.visibleClusters < hizRes.off.visibleClusters * 0.4)) {
-    throw new Error(`Meshlet GPU Hi-Z Occlusion Culling failed: off=${JSON.stringify(hizRes.off)}, on=${JSON.stringify(hizRes.on)}`);
-  }
-
-  const expectedFallbackLogs = logs.filter((l) => l.includes('[Gelatin4 WebGL2] emissiveTexture'));
-  const unexpectedLogs = logs.filter((l) => !l.includes('[Gelatin4 WebGL2] emissiveTexture'));
-  console.log(`\n  Expected WebGL2 Fallback Warnings: ${expectedFallbackLogs.length}  |  Unexpected Errors & Warnings: ${unexpectedLogs.length}`);
-  if (expectedFallbackLogs.length === 0) {
-    console.error('Expected WebGL2 emissiveTexture fallback warning did not fire on Test 7B.');
-    process.exitCode = 1;
-  } else if (unexpectedLogs.length > 0) {
-    console.error(unexpectedLogs);
-    process.exitCode = 1;
-  } else {
-    console.log('  ALL 12 HARDWARE GPU PIXEL VERIFICATIONS (TESTS 1 - 12) PASSED!\n');
-  }
-} finally {
-  try { await send('Browser.close'); } catch {}
-  ws.close();
-  proc.kill();
-  server.close();
-  await sleep(250);
-  fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-}
+server.close();
+console.log(failed ? `\n  ${failed} of ${only.length} tests failed.\n` : `\n  All ${only.length} tests passed.\n`);
+if (failed) process.exitCode = 1;

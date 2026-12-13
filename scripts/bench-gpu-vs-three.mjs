@@ -10,47 +10,36 @@
 //      - Tier 4: 501.8M tris (4,000 instances, 64x64 megalith city)
 //      Three.js r187 WebGPURenderer + MeshletDrawingPipeline + static BundleGroup
 //      vs Gelatin 4 WebGpuCinemaRenderer + @gelatin/engine/meshlet
-//   4. Benchmark 2 — Claude's Exact Matched Scene (129x129 Terrain + 400 Rocks + 25,000 Grass Blades, 1280x720):
+//   4. Benchmark 2 — Matched Scene (129x129 Terrain + 400 Rocks + 25,000 Grass Blades, 1280x720):
 //      - Gelatin 4 WebGPU (400 naive scene.add rocks -> GPU auto-instanced + 25K compact scatter grass)
 //      - Three.js r187 WebGPURenderer (tuned: InstancedMesh rocks + InstancedMesh grass)
 //      - Three.js r187 WebGPURenderer (untuned: 400 separate Mesh rocks + InstancedMesh grass)
 //      Tested BOTH With Post Effects ON and No Post Effects.
+//   5. Benchmark 3 (shadowed, textured meshlets) and Benchmark 4 (Hi-Z occlusion)
+//
+// Every timed frame is forced and counted (scripts/frames.mjs): a frame that is not drawn stops the run.
+//   --only build,ladder,scene2,shadows,city   run some parts (default: all; with --cpu: scene2)
+//   --frames N                                timed frames per test (default 120)
+//   --cpu                                     software rendering with a small scene: shows that the script works, its times mean nothing
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { build } from 'esbuild';
+import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CPU = flag('--cpu');
+const FRAMES = Number(option('--frames', CPU ? 3 : 120));
+const PARTS = new Set(option('--only', CPU ? 'scene2' : 'build,ladder,scene2,shadows,city').split(','));
 const DIST_DIR = path.join(ROOT, 'dist');
 const SHOTS_DIR = path.join(DIST_DIR, 'shots');
-fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const kb = (bytes) => Number((bytes / 1024).toFixed(2));
 
 function brotliSize(buf) {
   return brotliCompressSync(buf, {
     params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
   }).length;
-}
-
-function resolveChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-  ].filter(Boolean);
-  const found = candidates.find((p) => fs.existsSync(p));
-  if (!found) throw new Error('Chrome/Chromium binary not found; set CHROME_PATH.');
-  return found;
 }
 
 // ============================================================================
@@ -168,6 +157,7 @@ const BENCH_HTML = `<!doctype html>
 <div id="stage"></div>
 <script type="module">
 import * as THREE_MOD from '/__three_r187.mjs';
+import { frameCounter } from '/scripts/frames.mjs';
 import {
   createScene, geom, ENVIRONMENT_PRESETS,
   createPRNG, packCompactScatterFlat, erodeHeightfieldWasm,
@@ -180,6 +170,8 @@ import {
 
 const { THREE, TSL, MeshletDrawingPipeline, createMeshlets, clusterProcessingReady, bloom, ao } = THREE_MOD;
 const stage = document.getElementById('stage');
+const counter = frameCounter();
+const query = new URLSearchParams(location.search);
 
 function makeCanvas() {
   stage.innerHTML = '';
@@ -192,9 +184,7 @@ function makeCanvas() {
 
 const raf = () => new Promise((r) => requestAnimationFrame(r));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const round3 = (n) => Number(Number(n).toFixed(3));
 const round2 = (n) => Number(Number(n).toFixed(2));
-const round1 = (n) => Number(Number(n).toFixed(1));
 
 function median(arr) {
   const s = [...arr].sort((a, b) => a - b);
@@ -381,7 +371,7 @@ async function getScene2Data() {
   })();
 
   const rng = createPRNG(4242);
-  const ROCK_COUNT = 400;
+  const ROCK_COUNT = Number(query.get('rocks') ?? 400);
   const rocks = new Array(ROCK_COUNT);
   for (let i = 0; i < ROCK_COUNT; i++) {
     const x = rng.range(-40, 40);
@@ -395,7 +385,7 @@ async function getScene2Data() {
     };
   }
 
-  const GRASS_COUNT = 25000;
+  const GRASS_COUNT = Number(query.get('grass') ?? 25000);
   const gPos = new Float32Array(GRASS_COUNT * 3);
   const gScale = new Float32Array(GRASS_COUNT);
   const gYaw = new Float32Array(GRASS_COUNT);
@@ -590,28 +580,12 @@ window.__bench = {
 
       const viewsResult = {};
       for (const [vName, cam] of Object.entries(tier.views)) {
-        // Warmup & check single frame speed to adapt frame count if >100ms/frame
-        for (let w = 0; w < 6; w++) renderer.render(cam, w / 60);
-        await device.queue.onSubmittedWorkDone();
-
-        const probeT0 = performance.now();
-        for (let p = 0; p < 4; p++) renderer.render(cam, (p + 6) / 60);
-        await device.queue.onSubmittedWorkDone();
-        const probeMs = (performance.now() - probeT0) / 4;
-        const nFrames = probeMs > 80 ? Math.min(frames, 30) : frames;
-
-        const t0 = performance.now();
-        for (let f = 0; f < nFrames; f++) renderer.render(cam, (f + 10) / 60);
-        await device.queue.onSubmittedWorkDone();
-        const totalMs = performance.now() - t0;
-        const wallMs = totalMs / nFrames;
+        const draw = (f) => renderer.render(cam, f / 60, { force: true });
+        await counter.time(device.queue, 6, draw); // warm up
+        const probe = await counter.time(device.queue, 4, (f) => draw(f + 6)); // fewer frames when one is very slow
+        const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, (f) => draw(f + 10));
         const stats = await meshletRt.readStats();
-        viewsResult[vName] = {
-          frames: nFrames,
-          wallMsPerFrame: round3(wallMs),
-          uncappedFps: round1(1000 / Math.max(0.001, wallMs)),
-          stats,
-        };
+        viewsResult[vName] = { ...timed, stats };
       }
 
       const oomErr = await device.popErrorScope();
@@ -622,12 +596,12 @@ window.__bench = {
       if (captureView && tier.views[captureView]) {
         const capCam = tier.views[captureView];
         meshletRt.setVizMode('beauty');
-        renderer.render(capCam, 0.2);
+        counter.draw(() => renderer.render(capCam, 0.2, { force: true }));
         await device.queue.onSubmittedWorkDone();
         await raf();
         window.__setGelatinViz = async (mode) => {
           meshletRt.setVizMode(mode);
-          renderer.render(capCam, 0.2);
+          counter.draw(() => renderer.render(capCam, 0.2, { force: true }));
           await device.queue.onSubmittedWorkDone();
           await raf();
         };
@@ -810,28 +784,15 @@ window.__bench = {
         camera.lookAt(...c.target);
         camera.updateMatrixWorld();
 
-        // Warmup frames so BundleGroup captures, HZB occlusion primes, and queue budget stabilizes!
-        for (let w = 0; w < 12; w++) stepThreeFrame();
-        await device.queue.onSubmittedWorkDone();
-
-        const probeT0 = performance.now();
-        for (let p = 0; p < 4; p++) stepThreeFrame();
-        await device.queue.onSubmittedWorkDone();
-        const probeMs = (performance.now() - probeT0) / 4;
-        const nFrames = probeMs > 80 ? Math.min(frames, 30) : frames;
-
-        const t0 = performance.now();
-        for (let f = 0; f < nFrames; f++) stepThreeFrame();
-        await device.queue.onSubmittedWorkDone();
-        const totalMs = performance.now() - t0;
-        const wallMs = totalMs / nFrames;
+        // BundleGroup records, HZB occlusion fills and the queue settles during the first frames
+        await counter.time(device.queue, 12, stepThreeFrame);
+        const probe = await counter.time(device.queue, 4, stepThreeFrame);
+        const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, stepThreeFrame);
         const lastDrawCalls = renderer.info.render.drawCalls ?? 0;
         // Let async counter readback settle
         await sleep(25);
         viewsResult[vName] = {
-          frames: nFrames,
-          wallMsPerFrame: round3(wallMs),
-          uncappedFps: round1(1000 / Math.max(0.001, wallMs)),
+          ...timed,
           pipelineInfo: { clusters: pipeline.info.clusters, triangles: pipeline.info.triangles },
           drawCalls: lastDrawCalls,
         };
@@ -942,19 +903,10 @@ window.__bench = {
     device.pushErrorScope('validation');
     device.pushErrorScope('out-of-memory');
 
-    for (let w = 0; w < 8; w++) renderer.render(d.camera, w / 60);
-    await device.queue.onSubmittedWorkDone();
-
-    const t0 = performance.now();
-    for (let f = 0; f < frames; f++) renderer.render(d.camera, (f + 8) / 60);
-    await device.queue.onSubmittedWorkDone();
-    const totalMs = performance.now() - t0;
-    const wallMs = totalMs / frames;
-    const tel = renderer.getTelemetry();
-    const opaqueBatches = renderer._bO?.length ?? 0;
-    const cutoutBatches = renderer._bC?.length ?? 0;
-    const scatterBatches = renderer._scatterLayers?.length ?? 0;
-    const geoBatchDraws = opaqueBatches + cutoutBatches + scatterBatches;
+    const draw = (f) => renderer.render(d.camera, f / 60, { force: true });
+    await counter.time(device.queue, 8, draw); // warm up
+    const timed = await counter.time(device.queue, frames, (f) => draw(f + 8));
+    const { drawCalls } = renderer.getTelemetry();
 
     const oomErr = await device.popErrorScope();
     const valErr = await device.popErrorScope();
@@ -974,12 +926,8 @@ window.__bench = {
       activeEffects: postEffectsOn
         ? '4x MSAA + half-res GTAO+SSGI + 2-cascade CSM (2x1536) + Dual-Kawase Bloom + AgX'
         : '1x MSAA + no shadows + no GTAO/SSGI + no Bloom (AgX composite only)',
-      frames,
-      wallMsPerFrame: round3(wallMs),
-      uncappedFps: round1(1000 / Math.max(0.001, wallMs)),
-      totalPassDrawCalls: tel.drawCalls,
-      mainGeometryDrawCalls: geoBatchDraws,
-      autoInstancedOpaqueBatches: opaqueBatches,
+      ...timed,
+      drawCalls,
       sceneStats: d.stats,
     };
   },
@@ -1121,14 +1069,8 @@ window.__bench = {
         if (renderPipeline) renderPipeline.render();
         else renderer.render(scene, camera);
       };
-      for (let w = 0; w < 8; w++) doFrame();
-      await device.queue.onSubmittedWorkDone();
-
-      const t0 = performance.now();
-      for (let f = 0; f < frames; f++) doFrame();
-      await device.queue.onSubmittedWorkDone();
-      const totalMs = performance.now() - t0;
-      const wallMs = totalMs / frames;
+      await counter.time(device.queue, 8, doFrame); // warm up
+      const timed = await counter.time(device.queue, frames, doFrame);
       const drawCalls = renderer.info.render.drawCalls ?? 0;
 
       const oomErr = await device.popErrorScope();
@@ -1158,9 +1100,7 @@ window.__bench = {
         activeEffects: postEffectsOn
           ? '4x MSAA + 2048 PCF shadow map + RenderPipeline (half-res 8-sample GTAO + 5-mip Bloom) + AgX'
           : '1x MSAA + no shadows + direct renderer.render (no PostProcessing)',
-        frames,
-        wallMsPerFrame: round3(wallMs),
-        uncappedFps: round1(1000 / Math.max(0.001, wallMs)),
+        ...timed,
         drawCalls,
       };
     } catch (e) {
@@ -1200,15 +1140,12 @@ window.__bench = {
     await renderer.setScene(sc);
     const rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
     const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
-    for (let w = 0; w < 8; w++) renderer.render(cam, w / 60);
-    await renderer.device.queue.onSubmittedWorkDone();
-    const t0 = performance.now();
-    for (let f = 0; f < frames; f++) renderer.render(cam, (f + 8) / 60);
-    await renderer.device.queue.onSubmittedWorkDone();
-    const wallMs = (performance.now() - t0) / frames;
+    const draw = (f) => renderer.render(cam, f / 60, { force: true });
+    await counter.time(renderer.device.queue, 8, draw); // warm up
+    const timed = await counter.time(renderer.device.queue, frames, (f) => draw(f + 8));
     const stats = await rt.readStats();
     rt.dispose(); renderer.dispose();
-    return { ok: true, occlusionCulling, wallMsPerFrame: round3(wallMs), uncappedFps: round1(1000 / Math.max(0.001, wallMs)), stats };
+    return { ok: true, occlusionCulling, ...timed, stats };
   },
 
   clearActive,
@@ -1223,211 +1160,89 @@ window.__benchReady = true;
 // ============================================================================
 const { wireSizes, threeBundleJs } = await buildWireSizesAndBrowserBundle();
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.json': 'application/json; charset=utf-8',
-};
-
-const server = http.createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-  if (urlPath === '/__bench.html') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(BENCH_HTML);
-    return;
-  }
-  if (urlPath === '/__three_r187.mjs') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
-    res.end(threeBundleJs);
-    return;
-  }
-  const full = path.resolve(ROOT, urlPath.replace(/^\/+/, ''));
-  if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-    res.writeHead(404);
-    res.end('Not found');
-    return;
-  }
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
-  res.end(fs.readFileSync(full));
-});
-
-await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const port = server.address().port;
-
-const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-gpu-bench-'));
-const proc = spawn(resolveChrome(), [
-  '--headless=new', '--enable-unsafe-webgpu', '--window-size=1280,720',
-  '--remote-debugging-port=0', `--user-data-dir=${userDir}`,
-  '--no-first-run', '--no-default-browser-check', 'about:blank',
-], { stdio: 'ignore', windowsHide: true });
-
-let wsUrl = null;
-for (let i = 0; i < 200 && !wsUrl; i++) {
-  try {
-    const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(
-      fs.readFileSync(path.join(userDir, 'DevToolsActivePort'), 'utf8'),
-    );
-    if (m) wsUrl = `ws://127.0.0.1:${m[1]}${m[2]}`;
-  } catch {}
-  if (!wsUrl) await sleep(50);
-}
-if (!wsUrl) throw new Error('Failed to connect to Chrome DevTools WebSocket');
-
-const ws = new WebSocket(wsUrl);
-await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
-let nid = 1;
-const pend = new Map();
-const consoleErrors = [];
-const consoleWarnings = [];
-ws.onmessage = (ev) => {
-  const msg = JSON.parse(ev.data);
-  if (msg.id && pend.has(msg.id)) {
-    const { resolve, reject } = pend.get(msg.id);
-    pend.delete(msg.id);
-    msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
-  } else if (msg.method === 'Runtime.consoleAPICalled') {
-    const txt = msg.params.args.map((a) => a.value ?? a.description).join(' ');
-    if (msg.params.type === 'error') consoleErrors.push(txt);
-    else if (msg.params.type === 'warning') consoleWarnings.push(txt);
-  } else if (msg.method === 'Runtime.exceptionThrown') {
-    consoleErrors.push(`exception: ${msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text}`);
-  }
-};
-
-const send = (method, params = {}, sid) => new Promise((resolve, reject) => {
-  const id = nid++;
-  pend.set(id, { resolve, reject });
-  ws.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }));
-});
+const server = await serve({ pages: { '/__bench.html': BENCH_HTML, '/__three_r187.mjs': threeBundleJs } });
+const chrome = await openChrome({ cpu: CPU });
 
 try {
-  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-  await send('Runtime.enable', {}, sessionId);
-  await send('Page.enable', {}, sessionId);
-  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false }, sessionId);
+  const snap = (filename) => chrome.screenshot(path.join(SHOTS_DIR, filename));
+  const run = (name, ...args) => chrome.evaluate(`window.__bench.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
+  // A test leaves its last picture up when it is given a name for a screenshot.
+  const shoot = async (filename, result) => { if (result.ok) await snap(filename); await run('clearActive'); return result; };
 
-  const evalJs = async (expr) => {
-    const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, sessionId);
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
-  };
-  const snap = async (filename) => {
-    const { data } = await send('Page.captureScreenshot', { format: 'png' }, sessionId);
-    const outPath = path.join(SHOTS_DIR, filename);
-    fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
-    return outPath;
-  };
-
-  await send('Page.navigate', { url: `http://127.0.0.1:${port}/__bench.html` }, sessionId);
-  for (let i = 0; i < 160; i++) {
-    if (await evalJs('!!window.__benchReady').catch(() => false)) break;
-    await sleep(50);
-  }
-  if (!(await evalJs('!!window.__benchReady'))) throw new Error('Benchmark page failed to initialize');
-
-  const gpuInfo = await evalJs('window.__bench.getGpuInfo()');
-  const preprocess = await evalJs('window.__bench.benchPreprocessBuild()');
+  await chrome.goto(`${server.url}__bench.html${CPU ? '?rocks=20&grass=500' : ''}`, 'window.__benchReady');
+  const gpuInfo = await run('getGpuInfo');
+  const preprocess = PARTS.has('build') ? await run('benchPreprocessBuild') : null;
 
   // --- Benchmark 1: Multi-Scale Nanite Stress Ladder ---
   const ladder = {};
-
-  // Tier 1: 2M tris (16 instances — Close / Mid / Far + Beauty & Cluster PNGs!)
-  const g2mMatched = await evalJs(`window.__bench.runGelatinMeshletTier('2M', { cinema: false, frames: 120, captureView: 'mid' })`);
-  await snap('bench-2m-gelatin-beauty.png');
-  await evalJs(`window.__setGelatinViz('clusters')`);
-  await snap('bench-2m-gelatin-clusters.png');
-  await evalJs(`window.__bench.clearActive()`);
-
-  const g2mCinema = await evalJs(`window.__bench.runGelatinMeshletTier('2M', { cinema: true, frames: 120 })`);
-
-  const t2mOccOn = await evalJs(`window.__bench.runThreeMeshletTier('2M', { occlusionCulling: true, frames: 120, captureView: 'mid' })`);
-  await snap('bench-2m-three-beauty.png');
-  await evalJs(`window.__setThreeDebug(true)`);
-  await snap('bench-2m-three-clusters.png');
-  await evalJs(`window.__bench.clearActive()`);
-
-  const t2mOccOff = await evalJs(`window.__bench.runThreeMeshletTier('2M', { occlusionCulling: false, frames: 120 })`);
-
-  ladder['2M'] = {
-    gelatin4Matched: g2mMatched,
-    gelatin4Cinema: g2mCinema,
-    threeOccOn: t2mOccOn,
-    threeOccOff: t2mOccOff,
-  };
-
-  // Tiers 2 - 6: 25M, 100M, 500M, 1B, 10B triangles!
-  for (const tierKey of ['25M', '100M', '500M', '1B', '10B']) {
-    const capture = (tierKey === '500M' || tierKey === '10B') ? 'overview' : null;
-    const slug = tierKey.toLowerCase();
-    const gRes = await evalJs(`window.__bench.runGelatinMeshletTier(${JSON.stringify(tierKey)}, { cinema: false, frames: 120, captureView: ${JSON.stringify(capture)} })`);
-    if (capture && gRes.ok) {
-      await snap(`bench-${slug}-gelatin.png`);
-      await evalJs(`window.__bench.clearActive()`);
+  if (PARTS.has('ladder')) {
+    const gelatin4Matched = await run('runGelatinMeshletTier', '2M', { cinema: false, frames: FRAMES, captureView: 'mid' });
+    if (gelatin4Matched.ok) {
+      await snap('bench-2m-gelatin-beauty.png');
+      await chrome.evaluate(`window.__setGelatinViz('clusters')`);
     }
-    const tOccOn = await evalJs(`window.__bench.runThreeMeshletTier(${JSON.stringify(tierKey)}, { occlusionCulling: true, frames: 120, captureView: ${JSON.stringify(capture)} })`);
-    if (capture && tOccOn.ok) {
-      await snap(`bench-${slug}-three.png`);
-      await evalJs(`window.__bench.clearActive()`);
+    await shoot('bench-2m-gelatin-clusters.png', gelatin4Matched);
+    const gelatin4Cinema = await run('runGelatinMeshletTier', '2M', { cinema: true, frames: FRAMES });
+    const threeOccOn = await run('runThreeMeshletTier', '2M', { occlusionCulling: true, frames: FRAMES, captureView: 'mid' });
+    if (threeOccOn.ok) {
+      await snap('bench-2m-three-beauty.png');
+      await chrome.evaluate('window.__setThreeDebug(true)');
     }
-    const tOccOff = await evalJs(`window.__bench.runThreeMeshletTier(${JSON.stringify(tierKey)}, { occlusionCulling: false, frames: 120 })`);
-    ladder[tierKey] = {
-      gelatin4Matched: gRes,
-      threeOccOn: tOccOn,
-      threeOccOff: tOccOff,
-    };
+    await shoot('bench-2m-three-clusters.png', threeOccOn);
+    ladder['2M'] = { gelatin4Matched, gelatin4Cinema, threeOccOn, threeOccOff: await run('runThreeMeshletTier', '2M', { occlusionCulling: false, frames: FRAMES }) };
+
+    for (const tier of ['25M', '100M', '500M', '1B', '10B']) {
+      const captureView = tier === '500M' || tier === '10B' ? 'overview' : null, slug = tier.toLowerCase();
+      ladder[tier] = {
+        gelatin4Matched: await shoot(`bench-${slug}-gelatin.png`, await run('runGelatinMeshletTier', tier, { cinema: false, frames: FRAMES, captureView })),
+        threeOccOn: await shoot(`bench-${slug}-three.png`, await run('runThreeMeshletTier', tier, { occlusionCulling: true, frames: FRAMES, captureView })),
+        threeOccOff: await run('runThreeMeshletTier', tier, { occlusionCulling: false, frames: FRAMES }),
+      };
+    }
   }
 
-  // --- Benchmark 2: Claude's Exact Matched Scene (Terrain + 400 Rocks + 25K Grass) ---
-  const s2GelatinPost = await evalJs(`window.__bench.runScene2Gelatin(true, 120, { keepForCapture: true })`);
-  await snap('bench-scene2-gelatin-post.png');
-  await evalJs(`window.__bench.clearActive()`);
-
-  const s2ThreeTunedPost = await evalJs(`window.__bench.runScene2Three(true, true, 120, { keepForCapture: true })`);
-  await snap('bench-scene2-three-post.png');
-  await evalJs(`window.__bench.clearActive()`);
-
-  const scene2 = {
+  // --- Benchmark 2: the matched scene (terrain, rocks, grass) ---
+  const scene2 = !PARTS.has('scene2') ? null : {
     withPostEffects: {
-      gelatin4: s2GelatinPost,
-      threeTuned: s2ThreeTunedPost,
-      threeUntuned: await evalJs(`window.__bench.runScene2Three(false, true, 120)`),
+      gelatin4: await shoot('bench-scene2-gelatin-post.png', await run('runScene2Gelatin', true, FRAMES, { keepForCapture: true })),
+      threeTuned: await shoot('bench-scene2-three-post.png', await run('runScene2Three', true, true, FRAMES, { keepForCapture: true })),
+      threeUntuned: await run('runScene2Three', false, true, FRAMES),
     },
     noPostEffects: {
-      gelatin4: await evalJs(`window.__bench.runScene2Gelatin(false, 120)`),
-      threeTuned: await evalJs(`window.__bench.runScene2Three(true, false, 120)`),
-      threeUntuned: await evalJs(`window.__bench.runScene2Three(false, false, 120)`),
+      gelatin4: await run('runScene2Gelatin', false, FRAMES),
+      threeTuned: await run('runScene2Three', true, false, FRAMES),
+      threeUntuned: await run('runScene2Three', false, false, FRAMES),
     },
   };
 
-  // --- Benchmark 3: Shadowed + Textured PBR Meshlets (25M tris, BOTH sides with real shadows + PBR textures!) ---
-  const b3Gelatin = await evalJs(`window.__bench.runGelatinMeshletTier('25M', { cinema: false, shadows: true, textured: true, frames: 90, captureView: 'overview' })`);
-  if (b3Gelatin.ok) { await snap('bench-25m-shadow-tex-gelatin.png'); await evalJs(`window.__bench.clearActive()`); }
-  const b3Three = await evalJs(`window.__bench.runThreeMeshletTier('25M', { occlusionCulling: false, shadows: true, textured: true, frames: 90, captureView: 'overview' })`);
-  if (b3Three.ok) { await snap('bench-25m-shadow-tex-three.png'); await evalJs(`window.__bench.clearActive()`); }
+  // --- Benchmark 3: shadowed and textured PBR meshlets, 25M triangles, on both sides ---
+  const shadows = !PARTS.has('shadows') ? null : {
+    gelatin4: await shoot('bench-25m-shadow-tex-gelatin.png', await run('runGelatinMeshletTier', '25M', { cinema: false, shadows: true, textured: true, frames: FRAMES, captureView: 'overview' })),
+    threejs: await shoot('bench-25m-shadow-tex-three.png', await run('runThreeMeshletTier', '25M', { occlusionCulling: false, shadows: true, textured: true, frames: FRAMES, captureView: 'overview' })),
+  };
 
-  // --- Benchmark 4: Occluded City (25M tris behind solid occluder wall: Gelatin Hi-Z OFF vs Hi-Z ON) ---
-  const b4Off = await evalJs(`window.__bench.runOccludedCityGelatin(false, 120)`);
-  const b4On = await evalJs(`window.__bench.runOccludedCityGelatin(true, 120)`);
+  // --- Benchmark 4: 25M triangles behind a wall, Hi-Z off and on ---
+  const city = !PARTS.has('city') ? null : { hizOff: await run('runOccludedCityGelatin', false, FRAMES), hizOn: await run('runOccludedCityGelatin', true, FRAMES) };
 
+  const consoleErrors = chrome.logs.filter((l) => l.type !== 'warning').map((l) => l.text);
+  const consoleWarnings = chrome.logs.filter((l) => l.type === 'warning').map((l) => l.text);
   const report = {
     timestamp: new Date().toISOString(),
     resolution: '1280x720',
     gpu: gpuInfo,
     wireSizes,
+    softwareRendering: CPU,
     preprocessBuild: preprocess,
     benchmark1_naniteLadder: ladder,
     benchmark2_matchedScene: scene2,
-    benchmark3_shadowedTexturedMeshlets25M: { gelatin4: b3Gelatin, threejs: b3Three },
-    benchmark4_occludedCity25M: { hizOff: b4Off, hizOn: b4On },
+    benchmark3_shadowedTexturedMeshlets25M: shadows,
+    benchmark4_occludedCity25M: city,
     consoleErrors,
     consoleWarnings,
   };
 
-  const reportPath = path.join(DIST_DIR, 'gpu-bench-report.json');
+  const reportPath = path.join(DIST_DIR, CPU ? 'gpu-bench-report-cpu.json' : 'gpu-bench-report.json');
+  fs.mkdirSync(DIST_DIR, { recursive: true });
   fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
 
   // ==========================================================================
@@ -1436,7 +1251,7 @@ try {
   const hr = '═'.repeat(104);
   const sub = '─'.repeat(104);
   console.log(`\n${hr}`);
-  console.log(`  GELATIN 4 vs THREE.JS r187 — REAL HARDWARE WEBGPU HEAD-TO-HEAD BENCHMARK (1280x720 · Uncapped GPU)`);
+  console.log(`  GELATIN 4 vs THREE.JS r187 — ${CPU ? 'SOFTWARE RENDERING, TIMES MEAN NOTHING' : 'REAL HARDWARE WEBGPU HEAD-TO-HEAD BENCHMARK'} (1280x720 · Uncapped GPU)`);
   console.log(`  GPU: ${gpuInfo.vendor} / ${gpuInfo.architecture} / ${gpuInfo.description || gpuInfo.device}`);
   console.log(hr);
 
@@ -1447,11 +1262,15 @@ try {
   }
   console.log(`   -> Three.js r187 Meshlet vs Gelatin 4 WebGPU+Meshlet: ${wireSizes.ratios.threeMeshletVsGelatinWebgpuMeshlet}x smaller on Gelatin 4`);
 
+  if (preprocess) {
   console.log(`\n2. COLD MESHLET + MULTI-LOD PREPROCESS BUILD (${preprocess.sourceTriangles.toLocaleString()} tris, identical sculpture mesh)`);
   console.log(`   Gelatin 4 buildMeshletHierarchy (${preprocess.gelatin4.lodLevels} LODs, ${preprocess.gelatin4.totalMeshlets} clusters): cold=${preprocess.gelatin4.coldMs} ms  median=${preprocess.gelatin4.medianMs} ms`);
   console.log(`   Three.js r187 createMeshlets    (${preprocess.threejs.lodLevels} LODs, ${preprocess.threejs.totalMeshlets} clusters): cold=${preprocess.threejs.coldMs} ms  median=${preprocess.threejs.medianMs} ms`);
   console.log(`   -> Gelatin 4 is ${preprocess.coldSpeedup}x faster cold (${preprocess.medianSpeedup}x faster warm median)`);
 
+  }
+
+  if (PARTS.has('ladder')) {
   console.log(`\n3. BENCHMARK 1 — MULTI-SCALE NANITE STRESS LADDER (4x MSAA, lodThreshold=1.5, uncapped onSubmittedWorkDone)`);
   console.log(sub);
   console.log(`   [Tier 1 — 2,007,040 Tris (16 instances, 4x4 gallery)]`);
@@ -1490,7 +1309,10 @@ try {
     );
   }
 
-  console.log(`\n4. BENCHMARK 2 — CLAUDE'S MATCHED SCENE (129x129 Terrain + 400 Rocks + 25,000 Grass = ${scene2.withPostEffects.gelatin4.sceneStats.totalTris.toLocaleString()} Tris)`);
+  }
+
+  if (scene2) {
+  console.log(`\n4. BENCHMARK 2 — MATCHED SCENE (129x129 Terrain + ${CPU ? '20 Rocks + 500' : '400 Rocks + 25,000'} Grass = ${scene2.withPostEffects.gelatin4.sceneStats?.totalTris.toLocaleString()} Tris)`);
   console.log(sub);
   for (const [label, grp] of [['WITH POST EFFECTS ON', scene2.withPostEffects], ['NO POST EFFECTS', scene2.noPostEffects]]) {
     console.log(`   [${label}]`);
@@ -1500,16 +1322,17 @@ try {
       ['Three.js r187 WebGPU (untuned: 400 Mesh rocks)', grp.threeUntuned],
     ];
     for (const [name, r] of rows) {
-      const draws = r.mainGeometryDrawCalls !== undefined
-        ? `geoDraws=${r.mainGeometryDrawCalls} (passDraws=${r.totalPassDrawCalls})`
-        : `draws=${r.drawCalls}`;
       const stat = r.ok
-        ? `${r.wallMsPerFrame.toFixed(3).padStart(7)} ms/frame (${String(Math.round(r.uncappedFps)).padStart(4)} FPS)  ${draws}`
+        ? `${r.wallMsPerFrame.toFixed(3).padStart(7)} ms/frame (${String(Math.round(r.uncappedFps)).padStart(4)} FPS)  frames=${r.frames}  draws=${r.drawCalls}`
         : `FAIL: ${r.gpuError || r.error}`;
       console.log(`     ${name.padEnd(48)} ${stat}`);
     }
   }
 
+  }
+
+  if (shadows) {
+  const { gelatin4: b3Gelatin, threejs: b3Three } = shadows;
   console.log(`\n5. BENCHMARK 3 — SHADOWED + TEXTURED PBR MESHLETS (25.1M Tris, Shadows + PBR Textures ON on BOTH)`);
   console.log(sub);
   const g3v = b3Gelatin.ok ? b3Gelatin.views?.overview : null;
@@ -1517,24 +1340,29 @@ try {
   console.log(`   Gelatin 4 (2-Cascade CSM + Triplanar PBR)         ${g3v ? `${g3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(g3v.uncappedFps)}fps) visClusters=${g3v.stats.visibleClusters}` : 'FAIL: ' + (b3Gelatin.gpuError || b3Gelatin.error)}`);
   console.log(`   Three.js r187 (PCF Shadow + PBR Texture)          ${t3v ? `${t3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(t3v.uncappedFps)}fps) clusters=${t3v.pipelineInfo.clusters}` : 'FAIL: ' + (b3Three.gpuError || b3Three.error)}`);
 
+  }
+
+  if (city) {
+  const { hizOff: b4Off, hizOn: b4On } = city;
   console.log(`\n6. BENCHMARK 4 — OCCLUDED CITY (25.1M Tris behind foreground wall · GPU Hi-Z Occlusion Culling)`);
   console.log(sub);
   console.log(`   Gelatin 4 Hi-Z OFF                                ${b4Off.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4Off.uncappedFps)}fps)  visClusters=${b4Off.stats.visibleClusters}  occluded=${b4Off.stats.culledOcclusion}`);
   console.log(`   Gelatin 4 Hi-Z ON                                 ${b4On.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4On.uncappedFps)}fps)  visClusters=${b4On.stats.visibleClusters}  occluded=${b4On.stats.culledOcclusion}`);
 
+  }
+
   console.log(`\n   Report written: ${reportPath}`);
   console.log(`   Screenshots:    ${SHOTS_DIR}`);
   console.log(`   Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
-  if (consoleErrors.length > 0) {
-    console.error('   ERRORS:', consoleErrors);
-    process.exitCode = 1;
-  }
+  // Both engines hold a failed test back as { ok: false }, so that one does not hide the rest.
+  const failed = [];
+  const walk = (o, at) => { if (o && typeof o === 'object') { if (o.ok === false) failed.push(`${at}: ${o.gpuError || o.error}`); else for (const [k, v] of Object.entries(o)) walk(v, `${at}/${k}`); } };
+  walk({ ladder, scene2, shadows, city }, '');
+  for (const f of failed) console.error(`   FAILED ${f}`);
+  for (const e of consoleErrors) console.error(`   ERROR ${e}`);
+  if (failed.length || consoleErrors.length) process.exitCode = 1;
   console.log(`${hr}\n`);
 } finally {
-  try { await send('Browser.close'); } catch {}
-  ws.close();
-  proc.kill();
+  await chrome.close();
   server.close();
-  await sleep(250);
-  fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
