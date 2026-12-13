@@ -442,7 +442,7 @@ export async function createComputeNebulaShowcase(opts = {}) {
     const matObsidian = scene.addMaterial({
       id: 'obsidian_attractor',
       texture: 'slate',
-      albedo: [0.14, 0.17, 0.24],
+      color: [0.14, 0.17, 0.24],
       roughness: 0.14,
       metallic: 0.94,
       clearcoat: 1.0,
@@ -455,7 +455,7 @@ export async function createComputeNebulaShowcase(opts = {}) {
     });
     const matPlasmaCore = scene.addMaterial({
       id: 'singularity_core',
-      albedo: [0.55, 0.95, 1.0],
+      color: [0.55, 0.95, 1.0],
       roughness: 0.08,
       metallic: 0.0,
       emissive: [0.32, 0.88, 1.0],
@@ -464,7 +464,7 @@ export async function createComputeNebulaShowcase(opts = {}) {
     const matCyanRing = scene.addMaterial({
       id: 'containment_ring_cyan',
       texture: 'titanium',
-      albedo: [0.45, 0.88, 1.0],
+      color: [0.45, 0.88, 1.0],
       roughness: 0.18,
       metallic: 0.96,
       emissive: [0.14, 0.72, 1.0],
@@ -473,23 +473,17 @@ export async function createComputeNebulaShowcase(opts = {}) {
     const matGoldRing = scene.addMaterial({
       id: 'containment_ring_gold',
       texture: 'brass',
-      albedo: [1.0, 0.78, 0.35],
+      color: [1.0, 0.78, 0.35],
       roughness: 0.20,
       metallic: 0.96,
       emissive: [1.0, 0.58, 0.14],
       emissiveIntensity: 2.2,
     });
 
-    const coreEntry = scene.add('nebula/obsidian_core', coreGeo, matObsidian, { pos: [0, 0, 0] });
+    scene.add('nebula/obsidian_core', coreGeo, matObsidian, { pos: [0, 0, 0] });
     scene.add('nebula/plasma_heart', innerBeaconGeo, matPlasmaCore, { pos: [0, 0, 0], castShadow: false });
-    const ringAEntry = scene.add('nebula/gyro_ring_outer', outerRingGeo, matCyanRing, { pos: [0, 0, 0], rot: [0.42, 0, 0.28] });
-    const ringBEntry = scene.add('nebula/gyro_ring_inner', innerRingGeo, matGoldRing, { pos: [0, 0, 0], rot: [-0.55, 0.4, -0.35] });
-
-    const indices = {
-      coreIdx: scene.objects.indexOf(coreEntry),
-      ringAIdx: scene.objects.indexOf(ringAEntry),
-      ringBIdx: scene.objects.indexOf(ringBEntry),
-    };
+    scene.add('nebula/gyro_ring_outer', outerRingGeo, matCyanRing, { pos: [0, 0, 0], rot: [0.42, 0, 0.28] });
+    scene.add('nebula/gyro_ring_inner', innerRingGeo, matGoldRing, { pos: [0, 0, 0], rot: [-0.55, 0.4, -0.35] });
 
     // Graceful WebGL 2 / Software fallback: 5,000 instanced glowing nebula sparks!
     if (includeFallbackSprites) {
@@ -497,7 +491,7 @@ export async function createComputeNebulaShowcase(opts = {}) {
       const sparkGeo = geom.sphere(0.048, 6, 4);
       const matSpark = scene.addMaterial({
         id: 'nebula_fallback_spark',
-        albedo: [0.25, 0.85, 1.0],
+        color: [0.25, 0.85, 1.0],
         roughness: 0.2,
         emissive: [0.35, 0.82, 1.0],
         emissiveIntensity: 2.8,
@@ -516,22 +510,17 @@ export async function createComputeNebulaShowcase(opts = {}) {
           seed: i & 0xffff,
         };
       }
-      const compactBuf = packCompactScatter(recs);
-      const layer = scene.addScatter('nebula/fallback_5k_sparks', sparkGeo, matSpark, compactBuf, fallbackCount, {
+      scene.addScatter('nebula/fallback_5k_sparks', sparkGeo, matSpark, packCompactScatter(recs), fallbackCount, {
         boundsRadius: 0.1,
         maxDistance: 120,
         castShadow: false,
       });
-      layer.records = compactBuf;
-      layer.buffer = compactBuf;
-      layer.maxDrawDist = 120;
-      scene.scatters = scene.scatterLayers;
     }
 
-    return { scene, indices };
+    return scene;
   }
 
-  let { scene, indices } = buildBaseScene(false);
+  let scene = buildBaseScene(false);
   let vortexMode = 0;
   let burstPulse = 0;
   let pendingReset = false;
@@ -550,17 +539,13 @@ export async function createComputeNebulaShowcase(opts = {}) {
     attachedGpuPasses = false;
 
     if (viewer.backend !== 'webgpu') {
-      const fb = buildBaseScene(true);
-      scene = fb.scene;
-      indices = fb.indices;
+      scene = buildBaseScene(true);
       await viewer.setScene(scene, { autoFrame: false });
       return { mode: 'fallback-5k', particles: opts.fallbackCount ?? 5000 };
     }
 
     // Ensure clean WebGPU scene without fallback sprites
-    const main = buildBaseScene(false);
-    scene = main.scene;
-    indices = main.indices;
+    scene = buildBaseScene(false);
     await viewer.setScene(scene, { autoFrame: false });
 
     let sharedParticleBuffer = null;
@@ -703,20 +688,15 @@ export async function createComputeNebulaShowcase(opts = {}) {
   function onTick(dt, t, viewer) {
     if (!viewer) return;
     // Gently spin the sculpted obsidian SDF core & counter-rotating luminous containment rings
-    viewer.updateTransform(indices.coreIdx, {
+    viewer.updateTransform('nebula/obsidian_core', {
       pos: [0, Math.sin(t * 0.9) * 0.08, 0],
       rot: [t * 0.18, t * 0.32, Math.sin(t * 0.4) * 0.15],
-      scale: [1, 1, 1],
     });
-    viewer.updateTransform(indices.ringAIdx, {
-      pos: [0, 0, 0],
+    viewer.updateTransform('nebula/gyro_ring_outer', {
       rot: [0.42 + t * 0.35, t * 0.55, 0.28],
-      scale: [1, 1, 1],
     });
-    viewer.updateTransform(indices.ringBIdx, {
-      pos: [0, 0, 0],
+    viewer.updateTransform('nebula/gyro_ring_inner', {
       rot: [-0.55 - t * 0.48, 0.4 - t * 0.62, -0.35],
-      scale: [1, 1, 1],
     });
   }
 

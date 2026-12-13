@@ -594,7 +594,7 @@ export async function createChronographWatchShowcase() {
   const matPlinth = scene.addMaterial({
     id: 'obsidian_plinth',
     texture: 'titanium',
-    albedo: [0.065, 0.072, 0.088],
+    color: [0.065, 0.072, 0.088],
     roughness: 0.48,
     metallic: 0.32,
     anisotropy: 0.42,
@@ -608,8 +608,7 @@ export async function createChronographWatchShowcase() {
   const matTitanium = scene.addMaterial({
     id: 'brushed_titanium',
     texture: 'titanium',
-    bakePreset: 'titanium',
-    albedo: [0.86, 0.89, 0.93],
+    color: [0.86, 0.89, 0.93],
     roughness: 0.24,
     metallic: 0.95,
     anisotropy: 0.78,
@@ -621,8 +620,7 @@ export async function createChronographWatchShowcase() {
   const matRoseGold = scene.addMaterial({
     id: 'rose_gold_18k',
     texture: 'brass',
-    bakePreset: 'brass',
-    albedo: [0.98, 0.67, 0.53],
+    color: [0.98, 0.67, 0.53],
     roughness: 0.13,
     metallic: 0.98,
     clearcoat: 0.32,
@@ -634,8 +632,7 @@ export async function createChronographWatchShowcase() {
   const matBrassGear = scene.addMaterial({
     id: 'horological_brass',
     texture: 'brass',
-    bakePreset: 'brass',
-    albedo: [0.98, 0.90, 0.66],
+    color: [0.98, 0.90, 0.66],
     roughness: 0.20,
     metallic: 0.96,
     anisotropy: 0.62,
@@ -647,8 +644,7 @@ export async function createChronographWatchShowcase() {
   const matRhodium = scene.addMaterial({
     id: 'rhodium_steel',
     texture: 'titanium',
-    bakePreset: 'titanium',
-    albedo: [0.92, 0.94, 0.98],
+    color: [0.92, 0.94, 0.98],
     roughness: 0.16,
     metallic: 0.98,
     anisotropy: 0.72,
@@ -660,7 +656,7 @@ export async function createChronographWatchShowcase() {
   const matMainplate = scene.addMaterial({
     id: 'anthracite_mainplate',
     texture: 'titanium',
-    albedo: [0.16, 0.18, 0.22],
+    color: [0.16, 0.18, 0.22],
     roughness: 0.34,
     metallic: 0.90,
     anisotropy: 0.45,
@@ -672,8 +668,7 @@ export async function createChronographWatchShowcase() {
   const matSunburstDial = scene.addMaterial({
     id: 'sunburst_dial',
     texture: 'titanium',
-    bakePreset: 'titanium',
-    albedo: [0.15, 0.22, 0.34],
+    color: [0.15, 0.22, 0.34],
     roughness: 0.24,
     metallic: 0.90,
     anisotropy: 0.88,
@@ -688,7 +683,7 @@ export async function createChronographWatchShowcase() {
   const matBluedSteel = scene.addMaterial({
     id: 'heat_blued_steel',
     texture: 'titanium',
-    albedo: [0.12, 0.38, 0.96],
+    color: [0.12, 0.38, 0.96],
     roughness: 0.12,
     metallic: 0.97,
     clearcoat: 0.45,
@@ -699,7 +694,7 @@ export async function createChronographWatchShowcase() {
   });
   const matRuby = scene.addMaterial({
     id: 'synthetic_ruby',
-    albedo: [0.85, 0.04, 0.16],
+    color: [0.85, 0.04, 0.16],
     roughness: 0.06,
     metallic: 0.05,
     clearcoat: 1.0,
@@ -710,7 +705,7 @@ export async function createChronographWatchShowcase() {
   });
   const matLume = scene.addMaterial({
     id: 'super_luminova',
-    albedo: [0.82, 0.98, 0.92],
+    color: [0.82, 0.98, 0.92],
     roughness: 0.35,
     metallic: 0.0,
     emissive: [0.42, 0.96, 0.82],
@@ -719,7 +714,7 @@ export async function createChronographWatchShowcase() {
   const matStrap = scene.addMaterial({
     id: 'alligator_strap',
     texture: 'slate',
-    albedo: [0.22, 0.20, 0.19],
+    color: [0.22, 0.20, 0.19],
     roughness: 0.72,
     metallic: 0.0,
     edgeWear: 0.28,
@@ -728,8 +723,8 @@ export async function createChronographWatchShowcase() {
   });
   const matSapphire = scene.addMaterial({
     id: 'optical_sapphire',
-    kind: 'glass',
-    albedo: [0.98, 0.99, 1.0],
+    layer: 'glass',
+    color: [0.98, 0.99, 1.0],
     roughness: 0.02,
     metallic: 0.0,
     ior: 1.77,
@@ -739,71 +734,65 @@ export async function createChronographWatchShowcase() {
     absorption: [0.02, 0.03, 0.05],
   });
 
-  // 5. Assemble Complete Watch Scene & Track Numeric Indices for 0.02 ms Live Transform Updates!
-  const idxMap = {};
-  const addTracked = (id, mesh, mat, opts = {}) => {
-    const entry = scene.add(id, mesh, mat, opts);
-    idxMap[id] = scene.objects.indexOf(entry);
-    return entry;
-  };
+  // 5. Assemble Complete Watch Scene
 
-  addTracked('watch/display_plinth', plinthGeo, matPlinth, { pos: [0, -0.014, 0], castShadow: false });
-  addTracked('watch/titanium_case', caseGeo, matTitanium);
-  addTracked('watch/rose_gold_bezel', bezelGeo, matRoseGold);
-  addTracked('watch/sculpted_lugs', lugsGeo, matTitanium);
-  addTracked('watch/strap_stubs', strapsGeo, matStrap);
-  addTracked('watch/winding_crown', crownGeo, matRoseGold, { pos: [0.222, 0.046, 0] });
+  scene.add('watch/display_plinth', plinthGeo, matPlinth, { pos: [0, -0.014, 0], castShadow: false });
+  scene.add('watch/titanium_case', caseGeo, matTitanium);
+  scene.add('watch/rose_gold_bezel', bezelGeo, matRoseGold);
+  scene.add('watch/sculpted_lugs', lugsGeo, matTitanium);
+  scene.add('watch/strap_stubs', strapsGeo, matStrap);
+  scene.add('watch/winding_crown', crownGeo, matRoseGold, { pos: [0.222, 0.046, 0] });
 
   // Chronograph pushers at 2 o'clock (-32 deg) and 4 o'clock (+32 deg)
   for (const [name, ang] of [['watch/pusher_start', -0.56], ['watch/pusher_reset', 0.56]]) {
     const r = 0.206;
-    addTracked(name, pusherGeo, matRoseGold, {
+    scene.add(name, pusherGeo, matRoseGold, {
       pos: [Math.cos(ang) * r, 0.046, Math.sin(ang) * r],
       rot: [0, -ang, 0],
     });
   }
 
-  addTracked('watch/mainplate', mainplateGeo, matMainplate, { pos: [0, 0.026, 0] });
-  addTracked('watch/movement_bridges', bridgesGeo, matRhodium);
-  addTracked('watch/sunburst_dial', dialGeo, matSunburstDial, { pos: [0, 0.0675, 0] });
-  addTracked('watch/dial_indices', goldFurniture, matRoseGold);
-  addTracked('watch/dial_lume', lumeInlays, matLume, { castShadow: false });
+  scene.add('watch/mainplate', mainplateGeo, matMainplate, { pos: [0, 0.026, 0] });
+  scene.add('watch/movement_bridges', bridgesGeo, matRhodium);
+  scene.add('watch/sunburst_dial', dialGeo, matSunburstDial, { pos: [0, 0.0675, 0] });
+  scene.add('watch/dial_indices', goldFurniture, matRoseGold);
+  scene.add('watch/dial_lume', lumeInlays, matLume, { castShadow: false });
 
   // 5 Real Meshing Involute Gears + Coaxial Synthetic Ruby Bearings!
   const matByKey = { brass: matBrassGear, rhodium: matRhodium, roseGold: matRoseGold };
   for (const sp of gearSpecs) {
     const gp = gearPoses[sp.id];
     const rn = solved.resolvedNodes[sp.id];
-    addTracked(`watch/${sp.id}`, gearMeshes[sp.id], matByKey[sp.matKey], {
+    scene.add(`watch/${sp.id}`, gearMeshes[sp.id], matByKey[sp.matKey], {
       pos: rn.pos,
       rot: rn.rot,
     });
     // Coaxial ruby jewel bearing & rose-gold chaton sitting cleanly on every arbor!
-    addTracked(`watch/${sp.id}_ruby`, rubyJewelGeo, matRuby, {
+    scene.add(`watch/${sp.id}_ruby`, rubyJewelGeo, matRuby, {
       pos: [gp.pos[0], gp.pos[1] + 0.0052, gp.pos[2]],
       castShadow: false,
     });
-    addTracked(`watch/${sp.id}_chaton`, chatonGeo, matRoseGold, {
+    scene.add(`watch/${sp.id}_chaton`, chatonGeo, matRoseGold, {
       pos: [gp.pos[0], gp.pos[1] + 0.0052, gp.pos[2]],
       castShadow: false,
     });
   }
 
   // Oscillating Balance Wheel, Blued-Steel Hairspring & Balance Cap Ruby Jewel
-  addTracked('watch/balance_wheel', balanceWheelGeo, matRoseGold, { pos: balancePos });
-  addTracked('watch/hairspring', hairspringGeo, matBluedSteel, { pos: [balancePos[0], balancePos[1] + 0.0038, balancePos[2]] });
-  addTracked('watch/balance_ruby', rubyJewelGeo, matRuby, {
+  scene.add('watch/balance_wheel', balanceWheelGeo, matRoseGold, { pos: balancePos });
+  scene.add('watch/hairspring', hairspringGeo, matBluedSteel, { pos: [balancePos[0], balancePos[1] + 0.0038, balancePos[2]] });
+  scene.add('watch/balance_ruby', rubyJewelGeo, matRuby, {
     pos: [balancePos[0], 0.0645, balancePos[2]],
     castShadow: false,
   });
-  addTracked('watch/balance_chaton', chatonGeo, matRoseGold, {
+  scene.add('watch/balance_chaton', chatonGeo, matRoseGold, {
     pos: [balancePos[0], 0.0645, balancePos[2]],
     castShadow: false,
   });
 
   // Decorative heat-blued bridge screws
   for (const [i, sp] of [[0, [-0.105, 0.0545, -0.048]], [1, [0.095, 0.0545, -0.042]], [2, [-0.108, 0.0645, 0.072]]]) {
-    addTracked(`watch/blued_screw_${i}`, bluedScrewGeo, matBluedSteel, { pos: sp, castShadow: false });
+    scene.add(`watch/blued_screw_${i}`, bluedScrewGeo, matBluedSteel, { pos: sp, castShadow: false });
   }
 
   // Coaxial Hands (10:09:38 classic horological commercial pose initially!)
@@ -821,17 +810,13 @@ export async function createChronographWatchShowcase() {
   });
   const initHands = computeHandAngles();
 
-  addTracked('watch/hand_hour', hourHandGeo, matRoseGold, { pos: [0, 0.078, 0], rot: [0, initHands.hrAngle, 0] });
-  addTracked('watch/hand_minute', minuteHandGeo, matRoseGold, { pos: [0, 0.084, 0], rot: [0, initHands.minAngle, 0] });
-  addTracked('watch/hand_seconds', secondsHandGeo, matBluedSteel, { pos: [0, 0.090, 0], rot: [0, initHands.secAngle, 0] });
-  addTracked('watch/subdial_hand', subHandGeo, matRoseGold, { pos: subdialCenter, rot: [0, initHands.subAngle, 0] });
+  scene.add('watch/hand_hour', hourHandGeo, matRoseGold, { pos: [0, 0.078, 0], rot: [0, initHands.hrAngle, 0] });
+  scene.add('watch/hand_minute', minuteHandGeo, matRoseGold, { pos: [0, 0.084, 0], rot: [0, initHands.minAngle, 0] });
+  scene.add('watch/hand_seconds', secondsHandGeo, matBluedSteel, { pos: [0, 0.090, 0], rot: [0, initHands.secAngle, 0] });
+  scene.add('watch/subdial_hand', subHandGeo, matRoseGold, { pos: subdialCenter, rot: [0, initHands.subAngle, 0] });
 
   // Domed Optical Sapphire Crystal (`layer: 'glass'`)
-  addTracked('watch/sapphire_crystal', sapphireGeo, matSapphire, {
-    pos: [0, 0, 0],
-    layer: 'glass',
-    castShadow: false,
-  });
+  scene.add('watch/sapphire_crystal', sapphireGeo, matSapphire, { castShadow: false });
 
   // 6. Live Mechanical Animation & Interactive Controls
   const heroCamera = {
@@ -859,17 +844,17 @@ export async function createChronographWatchShowcase() {
     const fourthRot = computeGearRatioAngle(thirdRot,  24, 18, gearPoses.gear_fourth.phaseOffset);
     const escapeRot = computeGearRatioAngle(fourthRot, 18, 15, gearPoses.gear_escape.phaseOffset);
 
-    viewer.updateTransform(idxMap['watch/gear_center'], { pos: gearPoses.gear_center.pos, rot: [0, centerRot, 0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/gear_barrel'], { pos: gearPoses.gear_barrel.pos, rot: [0, barrelRot, 0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/gear_third'],  { pos: gearPoses.gear_third.pos,  rot: [0, thirdRot,  0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/gear_fourth'], { pos: gearPoses.gear_fourth.pos, rot: [0, fourthRot, 0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/gear_escape'], { pos: gearPoses.gear_escape.pos, rot: [0, escapeRot, 0], scale: [1, 1, 1] });
+    viewer.updateTransform('watch/gear_center', { pos: gearPoses.gear_center.pos, rot: [0, centerRot, 0] });
+    viewer.updateTransform('watch/gear_barrel', { pos: gearPoses.gear_barrel.pos, rot: [0, barrelRot, 0] });
+    viewer.updateTransform('watch/gear_third',  { pos: gearPoses.gear_third.pos,  rot: [0, thirdRot,  0] });
+    viewer.updateTransform('watch/gear_fourth', { pos: gearPoses.gear_fourth.pos, rot: [0, fourthRot, 0] });
+    viewer.updateTransform('watch/gear_escape', { pos: gearPoses.gear_escape.pos, rot: [0, escapeRot, 0] });
 
     // 4 Hz (28,800 vph) oscillating balance wheel + gently breathing hairspring!
     const oscAngle = speedMultiplier === 0 ? 0 : Math.sin(simTimeSec * Math.PI * 8.0) * 1.15;
-    viewer.updateTransform(idxMap['watch/balance_wheel'], { pos: balancePos, rot: [0, oscAngle, 0], scale: [1, 1, 1] });
+    viewer.updateTransform('watch/balance_wheel', { pos: balancePos, rot: [0, oscAngle, 0] });
     const breath = 1.0 + oscAngle * 0.032;
-    viewer.updateTransform(idxMap['watch/hairspring'], {
+    viewer.updateTransform('watch/hairspring', {
       pos: [balancePos[0], balancePos[1] + 0.0038, balancePos[2]],
       rot: [0, oscAngle * 0.22, 0],
       scale: [breath, 1.0, breath],
@@ -877,16 +862,15 @@ export async function createChronographWatchShowcase() {
 
     // Coaxial watch hands & 30-min chronograph subdial hand
     const h = computeHandAngles();
-    viewer.updateTransform(idxMap['watch/hand_hour'],    { pos: [0, 0.078, 0], rot: [0, h.hrAngle,  0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/hand_minute'],  { pos: [0, 0.084, 0], rot: [0, h.minAngle, 0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/hand_seconds'], { pos: [0, 0.090, 0], rot: [0, h.secAngle, 0], scale: [1, 1, 1] });
-    viewer.updateTransform(idxMap['watch/subdial_hand'], { pos: subdialCenter,  rot: [0, h.subAngle, 0], scale: [1, 1, 1] });
+    viewer.updateTransform('watch/hand_hour',    { pos: [0, 0.078, 0], rot: [0, h.hrAngle,  0] });
+    viewer.updateTransform('watch/hand_minute',  { pos: [0, 0.084, 0], rot: [0, h.minAngle, 0] });
+    viewer.updateTransform('watch/hand_seconds', { pos: [0, 0.090, 0], rot: [0, h.secAngle, 0] });
+    viewer.updateTransform('watch/subdial_hand', { pos: subdialCenter,  rot: [0, h.subAngle, 0] });
 
     // Knurled crown rotation feedback when winding!
-    viewer.updateTransform(idxMap['watch/winding_crown'], {
+    viewer.updateTransform('watch/winding_crown', {
       pos: [0.222, 0.046, 0],
       rot: [crownSpinAngle, 0, 0],
-      scale: [1, 1, 1],
     });
   }
 
@@ -900,14 +884,7 @@ export async function createChronographWatchShowcase() {
 
   function toggleSapphire(viewer = null) {
     sapphireVisible = !sapphireVisible;
-    if (viewer) {
-      const s = sapphireVisible ? 1 : 0;
-      viewer.updateTransform(idxMap['watch/sapphire_crystal'], {
-        pos: [0, sapphireVisible ? 0 : -10, 0],
-        rot: [0, 0, 0],
-        scale: [s, s, s],
-      });
-    }
+    viewer?.setVisible('watch/sapphire_crystal', sapphireVisible);
     return { sapphireVisible };
   }
 
