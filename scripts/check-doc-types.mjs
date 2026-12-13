@@ -12,12 +12,13 @@ try {
   // What a recipe may use without making it, as test/docs.test.mjs gives it when it runs the recipe.
   fs.writeFileSync(`${dir}/given.d.ts`, `declare const viewer: import('@gelatin/engine').ViewerHandle;
 declare const scene: import('@gelatin/engine').GelatinScene;
-declare module '@dimforge/rapier3d-compat' { const RAPIER: any; export default RAPIER; }
 declare module 'node:fs/promises' { export const readFile: any, writeFile: any; }
 `);
   const paths = Object.fromEntries(Object.entries(PACKAGE.exports).filter(([, e]) => e.types).map(([name, e]) => [`@gelatin/engine${name.slice(1)}`, [`../${e.types}`]]));
   const { compilerOptions } = JSON.parse(fs.readFileSync(new URL('tsconfig.json', ROOT), 'utf8'));
-  fs.writeFileSync(`${dir}/tsconfig.json`, JSON.stringify({ compilerOptions: { ...compilerOptions, types: [], paths }, include: ['*.ts'] }));
+  // Rapier's own declarations use Symbol.dispose.
+  const lib = [...compilerOptions.lib, 'ESNext.Disposable'];
+  fs.writeFileSync(`${dir}/tsconfig.json`, JSON.stringify({ compilerOptions: { ...compilerOptions, lib, types: [], paths }, include: ['*.ts'] }));
   try {
     execSync('npx --yes --package=typescript@5 tsc --project tsconfig.json --pretty false', { cwd: dir, encoding: 'utf8' });
     console.log(`${recipes.length} recipes type check.`);
