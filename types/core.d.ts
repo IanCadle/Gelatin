@@ -4,6 +4,8 @@
  * Conventions: right-handed Y-up metres, column-major `mat4`, CCW outward triangle winding.
  */
 
+import type { HdriSource, LightDesc } from './gpu.js';
+
 export declare const SCENE_V2_MAGIC: 0x4e544c47;
 export declare const SCENE_V2_VERSION: 2;
 export declare const VERTEX_STRIDE_FLOATS: 12;
@@ -24,8 +26,11 @@ export type QuatInput = Quat | readonly number[] | Float32Array;
 /** Column-major 4x4 matrix stored in a 16-element float array. */
 export type Mat4 = Float32Array;
 export type NumericArray = ArrayLike<number>;
-/** Color accepted as linear `[r, g, b]` tuple/array, `#hex` or CSS color string, `rgb()`/`hsl()`, or 24-bit sRGB integer `0xRRGGBB`. */
-export type ColorInput = readonly [number, number, number] | readonly [number, number, number, number] | readonly number[] | Float32Array | string | number;
+/**
+ * A colour. Strings (`#hex`, CSS names, `rgb()`, `hsl()`) are sRGB. Arrays and `{ r, g, b }` are linear light, never bytes.
+ * A number from 0 to 100, or any fraction, is linear grey brightness; a whole number from 101 up is an sRGB `0xRRGGBB` code.
+ */
+export type ColorInput = readonly [number, number, number] | readonly [number, number, number, number] | readonly number[] | Float32Array | Float64Array | { r: number; g: number; b: number; a?: number } | string | number;
 
 /** Render pass bucket controlling depth, transparency, and sorting behavior. */
 export type RenderLayer = 'opaque' | 'cutout' | 'water' | 'glass' | 'wboit';
@@ -40,8 +45,12 @@ export interface PRNG {
   int(min: number, max: number): number;
   /** Uniform float in `[-1, 1)`. */
   signed(): number;
+  /** A random element, or undefined for an empty list. */
+  pick<T>(list: ArrayLike<T>): T;
   /** Derive an independent deterministic child PRNG salted by `salt`. */
   fork(salt: string | number): PRNG;
+  /** Position in the stream (u32). Save it and assign it back to replay from that point. */
+  state: number;
 }
 
 export interface SourceTagMeta {
@@ -199,6 +208,8 @@ export interface SceneV2Header {
   boundsOffset: number;
 }
 
+/** Any seed as a non-zero u32: whole numbers wrap, fractions and text are hashed, 0 gets a fixed constant. */
+export declare function seedToU32(seed: number | string): number;
 /** Create a deterministic PRNG seeded by an integer, float, or string. */
 export declare function createPRNG(seed?: number | string): PRNG;
 /** 32-bit FNV-1a string hash. */
@@ -211,12 +222,35 @@ export declare function resolveUniquePickId(semanticId: string, usedSet?: Set<nu
 export declare function canonicalJsonHash(obj: unknown): string;
 /** Canonical key-sorted JSON serialization. */
 export declare function stableStringify(val: unknown, tagSpecial?: boolean): string;
-/** Warn once per unknown option key with a Levenshtein closest-match suggestion; returns the unknown keys. */
-export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string> | Set<string>, where?: string): string[];
-/** Parse linear RGB, hex (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`), `0xRRGGBB`, CSS color names, `rgb()`, or `hsl()` into linear `[r, g, b]`. */
-export declare function parseColorLinear(input: ColorInput | null | undefined, fallback?: Vec3Input, allowHdr?: boolean): Vec3;
+/** Console warning with the `[Gelatin4]` prefix, printed once per distinct text. */
+export declare function warnOnce(message: string): void;
+/** The candidate most like `name` (case ignored), or null when nothing is close enough to be a likely typo. */
+export declare function closestName(name: string, candidates: Iterable<string>): string | null;
+/**
+ * Warn once per key of `obj` not in `knownKeys` and return those keys. Keys starting with `_` are skipped.
+ * `removed` maps an old name to its replacement, or to a sentence when it has none.
+ */
+export declare function warnUnknownKeys(obj: unknown, knownKeys: Iterable<string>, where?: string, removed?: Readonly<Record<string, string>> | null): string[];
+/** One sRGB channel (0..1) to linear light. */
+export declare function srgbToLinear(c: number): number;
+/** One linear channel to sRGB (0..1). */
+export declare function linearToSrgb(c: number): number;
+/**
+ * Read any `ColorInput` as linear `[r, g, b]`. `null` and `undefined` give `fallback` quietly; anything that is not a colour
+ * gives `fallback` and one warning that starts with `where`.
+ */
+export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+/** The alpha a colour carries (`#rrggbbaa`, `rgb(r g b / a)`, `[r, g, b, a]`), or null when it has none. */
+export declare function parseColorAlpha(input: ColorInput | null | undefined): number | null;
+/** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
+export declare function encodePNG(rgba: ArrayBuffer | ArrayBufferView | ArrayLike<number>, width: number, height: number): Uint8Array;
+
 /** Create a source-mapped diagnostic tag. */
 export declare function sourceTag(semanticId: string, meta?: SourceTagMeta): SourceTag;
+
+export declare function clamp(v: number, lo: number, hi: number): number;
+/** Signed area of a closed 2D polygon `[[x, y], ...]`: positive when counter-clockwise. */
+export declare function polygonArea(points: ArrayLike<ArrayLike<number>>): number;
 
 /** Allocation-light 3D vector math utilities. */
 export declare const vec3: {
@@ -235,8 +269,14 @@ export declare const vec3: {
 /** Column-major 4x4 matrix math utilities supporting WebGPU Reversed-Z and WebGL 2 NDC. */
 export declare const mat4: {
   identity(out?: Float32Array): Float32Array;
-  multiply(a: NumericArray, b: NumericArray, out?: Float32Array): Float32Array;
-  fromTRS(pos?: NumericArray, rot?: NumericArray, scale?: NumericArray | number, quat?: NumericArray | null, out?: Float32Array): Float32Array;
+  /** `a * b`. Offsets address one matrix inside a packed buffer. `out` may be `a`, not `b`. */
+  multiply(a: NumericArray, b: NumericArray, out?: Float32Array, aOff?: number, bOff?: number, outOff?: number): Float32Array;
+  /** `rot` is YXZ Euler radians; `quat` wins when both are given and need not be unit length. */
+  fromTRS(pos?: NumericArray | null, rot?: NumericArray | null, scale?: NumericArray | number | null, quat?: NumericArray | null, out?: Float32Array): Float32Array;
+  /** `fromTRS` for packed joint or instance arrays, with offsets. */
+  compose(pos: NumericArray, quat: NumericArray, scale: NumericArray, out?: Float32Array, pOff?: number, qOff?: number, sOff?: number, outOff?: number): Float32Array;
+  /** Split an affine matrix. A mirrored matrix gets a negative x scale; shear is lost. */
+  decompose(m: NumericArray, off?: number): { pos: Vec3; quat: Quat; scale: Vec3 };
   /** WebGPU Reversed-Z perspective projection (depth 1 at near, 0 at far). */
   perspectiveReversedZ(fovYRad: number, aspect: number, near: number, far: number, out?: Float32Array): Float32Array;
   /** Standard WebGL 2 perspective projection (`[-1, 1]` NDC). */
@@ -246,12 +286,32 @@ export declare const mat4: {
   /** WebGL 2 `[-1, 1]` depth orthographic projection. */
   orthoGL(left: number, right: number, bottom: number, top: number, near: number, far: number, out?: Float32Array): Float32Array;
   lookAt(eye: NumericArray, target: NumericArray, up?: NumericArray, out?: Float32Array): Float32Array;
-  invert(m: NumericArray, out?: Float32Array): Float32Array;
+  /** Inverse at any scale, or identity when the matrix is singular. `out` may be `m`. */
+  invert(m: NumericArray, out?: Float32Array, mOff?: number, outOff?: number): Float32Array;
   transformPoint(m: NumericArray, p: NumericArray): Vec3;
 };
 
 /** Convert YXZ Euler angles (radians) to a unit quaternion `[x, y, z, w]`. */
 export declare function eulerToQuat(rx: number, ry: number, rz: number): Quat;
+/** YXZ Euler angles of a quaternion: the inverse of `eulerToQuat`. */
+export declare function quatToEuler(q: NumericArray): Vec3;
+/** Write `q` at unit length into `out` and return it. A zero quaternion becomes identity. `out` may be `q`. */
+export declare function quatNormalize<T extends { [i: number]: number } = Quat>(q: NumericArray, out?: T, off?: number, outOff?: number): T;
+/** Shortest-path slerp of two unit quaternions. `out` may be `a` or `b`. */
+export declare function quatSlerp<T extends { [i: number]: number } = Float32Array>(a: NumericArray, b: NumericArray, t: number, out?: T, aOff?: number, bOff?: number, outOff?: number): T;
+
+/** glTF-style keyframe track. `CUBICSPLINE` values are stored as in-tangent, value, out-tangent per key. */
+export interface KeyframeTrack {
+  path: 'translation' | 'rotation' | 'scale' | 'weights';
+  interpolation: 'LINEAR' | 'STEP' | 'CUBICSPLINE';
+  times: NumericArray;
+  values: NumericArray;
+  /** Numbers per key value: 3, 4 for rotation, or the number of morph targets. */
+  stride: number;
+}
+/** Sample a track into `out[outOff ..]`, clamped to its first and last key. Allocates only when `out` is null. */
+export declare function sampleTrack<T extends { [i: number]: number } = Float32Array>(track: KeyframeTrack, time: number, out?: T | null, outOff?: number): T;
+
 /** Compute exact AABB and enclosing bounding sphere for flat `[x, y, z, ...]` positions. */
 export declare function computeBounds(positions: NumericArray): Bounds;
 /** Transform an AABB by a column-major 4x4 matrix and return its enclosing world `Bounds`. */
@@ -264,15 +324,347 @@ export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions)
 export declare function packSceneV2(sceneObjects: readonly SceneObjectLike[]): PackedSceneV2;
 /** Validate and decode the 64-byte header of a `gelatin.scene.v2` binary buffer. */
 export declare function unpackSceneV2Header(binary: ArrayBuffer): SceneV2Header;
-/** Create a zero-preset declarative scene container (`objects`, `materials`, `scatterLayers`, `lights`). */
-export declare function createScene(environment?: Record<string, unknown> | string): {
-  environment: Record<string, unknown> | string;
-  objects: Array<Record<string, unknown>>;
-  materials: Array<Record<string, unknown>>;
-  scatterLayers: Array<Record<string, unknown>>;
-  lights: Array<Record<string, unknown>>;
-  addMaterial(matDesc: Record<string, unknown>): number;
-  add(id: string, mesh: MeshData, material: number | Record<string, unknown>, opts?: Record<string, unknown>): Record<string, unknown>;
-  addScatter(id: string, mesh: MeshData, material: number | Record<string, unknown>, compact32Buffer: ArrayBuffer, count: number, opts?: Record<string, unknown>): Record<string, unknown>;
-  addLight(light: Record<string, unknown>): number;
-};
+/** Draw layers, in the order of their codes in packed instance flags. */
+export declare const RENDER_LAYERS: readonly RenderLayer[];
+/** Every setting name a material accepts. */
+export declare const MATERIAL_KEYS: ReadonlySet<string>;
+/** Old material names: the name to use now, or a sentence when there is none. */
+export declare const REMOVED_MATERIAL_KEYS: Readonly<Record<string, string>>;
+
+/** An image, URL or glTF texture reference, with the glTF per-slot strengths where they apply. */
+export type TextureInput = string | object;
+
+/** Material settings. Everything is optional; `normalizeMaterial` holds the defaults. */
+export interface MaterialInput {
+  id?: string;
+  name?: string;
+  /** Where it is drawn. Left out, it follows from `transmission`, `alphaMode`, `alphaCutoff` and `opacity`. */
+  layer?: RenderLayer;
+  alphaMode?: 'OPAQUE' | 'MASK' | 'BLEND';
+  /** Cut texels whose texture alpha times opacity is below this. Cutout layer only; default 0.5. */
+  alphaCutoff?: number;
+  /** 0..1. Default: the alpha of `color`, else 1. */
+  opacity?: number;
+  doubleSided?: boolean;
+  unlit?: boolean;
+  color?: ColorInput;
+  roughness?: number;
+  metallic?: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
+  emissive?: ColorInput;
+  emissiveIntensity?: number;
+  ior?: number;
+  transmission?: number;
+  thickness?: number;
+  dispersion?: number;
+  /** Beer-Lambert absorption per metre. */
+  absorption?: ColorInput;
+  /** Built-in procedural texture, by name or layer index. `'none'` means no texture. */
+  texture?: string | number;
+  baseColorTexture?: TextureInput | null;
+  normalTexture?: TextureInput | null;
+  metallicRoughnessTexture?: TextureInput | null;
+  occlusionTexture?: TextureInput | null;
+  emissiveTexture?: TextureInput | null;
+  transmissionTexture?: TextureInput | null;
+  uvScale?: number | Vec2Input;
+  uvOffset?: Vec2Input;
+  /** Radians. */
+  uvRotation?: number;
+  wrapS?: 'repeat' | 'clamp' | 'mirror' | number;
+  wrapT?: 'repeat' | 'clamp' | 'mirror' | number;
+  triplanar?: boolean | number;
+  normalStrength?: number;
+  aoStrength?: number;
+  edgeWear?: number;
+  edgeWearColor?: ColorInput;
+  edgeWearRoughDelta?: number;
+  cavityDarken?: number;
+  anisotropy?: number;
+  anisoMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
+  /** Radians. */
+  anisoAngle?: number;
+  sss?: number;
+  wind?: number;
+  windFreq?: number;
+  uniforms?: Record<string, unknown>;
+  fieldGraph?: object;
+  sourceTag?: SourceTag;
+  extensions?: Record<string, unknown>;
+  extras?: unknown;
+}
+
+/** What `normalizeMaterial` returns: every setting resolved to the form backends pack. */
+export interface ResolvedMaterial {
+  id: string | null;
+  name: string | null;
+  layer: RenderLayer;
+  /** 0 on every layer but cutout. */
+  alphaCutoff: number;
+  /** 1 on the opaque layer. */
+  opacity: number;
+  doubleSided: boolean;
+  unlit: boolean;
+  color: Vec3;
+  roughness: number;
+  metallic: number;
+  clearcoat: number;
+  clearcoatRoughness: number;
+  emissive: Vec3;
+  emissiveIntensity: number;
+  ior: number;
+  transmission: number;
+  thickness: number;
+  dispersion: number;
+  absorption: Vec3;
+  texture: string | number | null;
+  baseColorTexture: TextureInput | null;
+  normalTexture: TextureInput | null;
+  metallicRoughnessTexture: TextureInput | null;
+  occlusionTexture: TextureInput | null;
+  emissiveTexture: TextureInput | null;
+  transmissionTexture: TextureInput | null;
+  uvScale: Vec2;
+  uvOffset: Vec2;
+  uvRotation: number;
+  /** 0 repeat, 1 clamp, 2 mirror. */
+  wrapS: 0 | 1 | 2;
+  wrapT: 0 | 1 | 2;
+  triplanar: number;
+  normalStrength: number;
+  aoStrength: number;
+  edgeWear: number;
+  edgeWearColor: Vec3;
+  edgeWearRoughDelta: number;
+  cavityDarken: number;
+  anisotropy: number;
+  /** 0 straight, 1 radial, 2 ring. */
+  anisoMode: number;
+  anisoAngle: number;
+  sss: number;
+  wind: number;
+  windFreq: number;
+  uniforms: Record<string, unknown> | null;
+  fieldGraph: object | null;
+}
+
+/** The layer a material is drawn in: explicit `layer`, then transmission, `alphaMode`, `alphaCutoff`, and opacity below 1. */
+export declare function materialLayer(desc: MaterialInput | null | undefined): RenderLayer;
+/** Resolve a material to plain numbers with one set of defaults. Pure. Bad keys and values warn once and use the default. */
+export declare function normalizeMaterial(desc?: MaterialInput | null): ResolvedMaterial;
+
+/** Most lights a scene can have. */
+export declare const MAX_CLUSTER_LIGHTS: 256;
+export type PresetName = 'coastal' | 'outdoor' | 'dusk' | 'sunset' | 'dawn' | 'night' | 'alpine' | 'overcast' | 'studio';
+/** Shader code of the sky drawn for each preset. */
+export declare const ENV_MODES: Readonly<Record<PresetName, number>>;
+/** Every setting name an environment accepts. */
+export declare const ENVIRONMENT_KEYS: ReadonlySet<string>;
+/** Old environment names: the name to use now, or a sentence when there is none. */
+export declare const REMOVED_ENVIRONMENT_KEYS: Readonly<Record<string, string>>;
+
+export interface Softbox {
+  dir?: Vec3Input;
+  color?: ColorInput;
+  intensity?: number;
+  width?: number;
+}
+
+/** Environment settings. Everything is optional and starts from the preset. */
+export interface EnvironmentInput {
+  /** Default 'outdoor'. */
+  preset?: PresetName;
+  /** Degrees above the horizon. */
+  sunElevation?: number;
+  /** Degrees; 0 is +Z, 90 is +X. */
+  sunAzimuth?: number;
+  /** Direction towards the sun. Wins over the angles. */
+  sunDir?: Vec3Input;
+  sunColor?: ColorInput;
+  sunIntensity?: number;
+  ambientIntensity?: number;
+  skyZenith?: ColorInput;
+  /** Also the colour fog fades to. */
+  skyHorizon?: ColorInput;
+  groundColor?: ColorInput;
+  cloudCoverage?: number;
+  fogDensity?: number;
+  fogHeightFalloff?: number;
+  waterLevel?: number;
+  /** Metres per second. */
+  windSpeed?: number;
+  /** [x, z], or a 3D direction whose y is ignored. */
+  windDir?: Vec2Input | Vec3Input;
+  exposure?: number;
+  bloomStrength?: number;
+  bloomThreshold?: number;
+  vignette?: number;
+  shadowStrength?: number;
+  /** Metres; 0 fits the shadows to what the camera sees. */
+  shadowRange?: number;
+  ssaoStrength?: number;
+  ssaoRadius?: number;
+  ssgiStrength?: number;
+  ssrStrength?: number;
+  hdri?: HdriSource | null;
+  hdriIntensity?: number;
+  /** Radians. */
+  hdriRotation?: number;
+  hdriBackground?: boolean;
+  /** Up to three studio lights; [] means none. */
+  softboxes?: readonly Softbox[];
+}
+
+/** What `normalizeEnvironment` returns: a value for every setting. Itself valid input. */
+export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'windDir' | 'softboxes'>> {
+  sunDir: Vec3;
+  sunColor: Vec3;
+  skyZenith: Vec3;
+  skyHorizon: Vec3;
+  groundColor: Vec3;
+  windDir: Vec2;
+  softboxes: Array<{ dir: Vec3; color: Vec3; intensity: number; width: number }>;
+}
+
+/** Full settings of each preset, using only names an environment accepts. */
+export declare const ENVIRONMENT_PRESETS: Readonly<Record<PresetName, Readonly<EnvironmentInput>>>;
+/** Unit vector towards the sun from angles in degrees. */
+export declare function sunDirFromAngles(elevation: number, azimuth: number): Vec3;
+/**
+ * Resolve an environment. Call it with one argument whenever a scene is set, so nothing carries over from the last scene.
+ * Only a live edit passes `current`, the last result; naming a preset there starts fresh.
+ */
+export declare function normalizeEnvironment(input?: EnvironmentInput | PresetName | null, current?: ResolvedEnvironment | null): ResolvedEnvironment;
+
+/** Partial transform accepted by `normalizeTransform`, `scene.add` and live edits. */
+export interface TransformInput {
+  pos?: Vec3Input;
+  /** YXZ Euler radians, or a quaternion when it has four numbers. */
+  rot?: Vec3Input | QuatInput;
+  /** Wins over `rot`. */
+  quat?: QuatInput | null;
+  scale?: Vec3Input | number;
+  /** Column-major. Wins over everything else. */
+  matrix?: NumericArray;
+}
+/** A complete transform. `quat` is null when the turn was given as angles; `rot` is always filled. */
+export interface ResolvedTransform { pos: Vec3; rot: Vec3; scale: Vec3; quat: Quat | null; matrix: Float32Array }
+/**
+ * Complete a partial transform. Parts left out come from `prev`, else from identity.
+ * Throws, starting with `where`, on old names (position, rotation, quaternion), wrong lengths and non-finite numbers.
+ */
+export declare function normalizeTransform(input?: TransformInput | null, prev?: Omit<ResolvedTransform, 'matrix'> | null, where?: string): ResolvedTransform;
+
+export interface SceneAddOptions extends TransformInput {
+  /** Default: the id. */
+  name?: string;
+  /** Default: the layer of the material. */
+  layer?: RenderLayer;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
+  visible?: boolean;
+  pickId?: number;
+  /** Keep `pickId` even when another object has it, so a group picks as one. */
+  sharedPickId?: boolean;
+  skinIndex?: number | null;
+  morphWeights?: NumericArray;
+  /** Anything of yours; the engine never reads it. */
+  userData?: unknown;
+  sourceTag?: SourceTag;
+  nodeIndex?: number;
+  meshIndex?: number;
+  primitiveIndex?: number;
+  /** Tell the scene linter this object may touch others, is the ground, or may float. */
+  allowOverlap?: boolean;
+  isGround?: boolean;
+  floatingAllowed?: boolean;
+}
+
+export interface SceneObjectEntry {
+  id: string;
+  name: string;
+  pickId: number;
+  mesh: MeshData;
+  material: MaterialInput;
+  materialIndex: number;
+  transform: Omit<ResolvedTransform, 'matrix'>;
+  matrix: Float32Array;
+  layer: RenderLayer;
+  castShadow: boolean;
+  receiveShadow: boolean;
+  visible: boolean;
+  sourceTag: SourceTag;
+  sharedPickId?: boolean;
+  skinIndex?: number;
+  morphWeights?: Float32Array;
+  userData?: unknown;
+  nodeIndex?: number;
+  meshIndex?: number;
+  primitiveIndex?: number;
+  allowOverlap?: boolean;
+  isGround?: boolean;
+  floatingAllowed?: boolean;
+}
+
+export interface SceneScatterOptions {
+  name?: string;
+  pickId?: number;
+  boundsRadius?: number;
+  /** Metres; 0 (the default) draws at any distance. */
+  maxDistance?: number;
+  castShadow?: boolean;
+  visible?: boolean;
+  userData?: unknown;
+  nodeIndex?: number;
+  instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+}
+
+export interface SceneScatterEntry {
+  id: string;
+  name: string;
+  pickId: number;
+  mesh: MeshData;
+  material: MaterialInput;
+  materialIndex: number;
+  layer: RenderLayer;
+  /** 32-byte records from `packCompactScatter`. */
+  records: ArrayBuffer;
+  count: number;
+  boundsRadius: number;
+  maxDistance: number;
+  castShadow: boolean;
+  visible: boolean;
+  userData?: unknown;
+  nodeIndex?: number;
+  instanceTransforms?: { translations: Float32Array; rotations: Float32Array; scales: Float32Array };
+}
+
+/** What `createScene` returns: plain lists plus functions that fill them in. */
+export interface GelatinScene {
+  environment: EnvironmentInput | PresetName | null;
+  objects: SceneObjectEntry[];
+  materials: MaterialInput[];
+  scatterLayers: SceneScatterEntry[];
+  lights: LightDesc[];
+  /** Returns the material's index. The same id with the same settings returns the first index; with other settings it warns and gets a free id. */
+  addMaterial(desc: MaterialInput): number;
+  add(id: string, mesh: MeshData, material: MaterialInput | number, opts?: SceneAddOptions): SceneObjectEntry;
+  addScatter(id: string, mesh: MeshData, material: MaterialInput | number, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
+  addLight(light: LightDesc): number;
+}
+
+/**
+ * Create a scene. `environment` is a preset name or settings; null leaves the choice to the viewer.
+ * `materials` is an optional ready list whose positions are kept, for loaders whose meshes already refer to them by index.
+ */
+export declare function createScene(environment?: EnvironmentInput | PresetName | null, opts?: { materials?: readonly MaterialInput[] }): GelatinScene;
+
+/**
+ * Find an object: a string is the whole id, then a name; a number is a pick id, never a position in the list; an entry finds itself.
+ */
+export declare function findObject(scene: GelatinScene, ref: string | number | SceneObjectEntry): SceneObjectEntry | null;
+/** Find a material: a string is an object id first, then a material id, then a name; a number is the index `addMaterial` returned. */
+export declare function findMaterial(scene: GelatinScene, ref: string | number | MaterialInput): MaterialInput | null;
+/** Split `'id.part'` where ids may contain dots: the whole text first, then the longest id that exists. Null when none does. */
+export declare function splitDottedId(ref: string, hasId: (id: string) => boolean): { id: string; part: string | null } | null;
