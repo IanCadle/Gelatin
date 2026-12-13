@@ -689,3 +689,9 @@ test('avoid in resolve mode slides along what no other rule holds', () => {
   near(low(r.resolvedNodes.cup, 1), 0.5, 'still on the table');
   near(Math.hypot(r.resolvedNodes.cup.pos[0], r.resolvedNodes.cup.pos[2]), 0.25, 'just clear of the lamp');
 });
+
+test('a flat object can span without NaN', () => {
+  const { sheet } = solve([{ id: 'sheet', size: [2, 0, 1] }], [C.span('sheet', [0, 0, 0], [0, 0, 4])]).resolvedNodes;
+  assert.deepEqual(sheet.size, [2, 0, 4]);
+  assert.ok([...sheet.matrix].every(Number.isFinite));
+});
