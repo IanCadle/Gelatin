@@ -1,6 +1,7 @@
 {
  "gelatin": {
-  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels"
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
+  "device_lost": "the frame's bind groups are made once with buffers of the lost device"
  },
  "gelatin-webgl2": {
   "far_from_origin": "positions lose precision far from the origin: steps jitter by 1.5 pixels",
@@ -34,5 +35,18 @@
   "meshlet_hard_edges_and_uv": "WebGL 2 has no meshlets",
   "meshlet_occlusion_still": "WebGL 2 has no meshlets"
  },
- "three": {}
+ "three": {
+  "depth_far": "three.js uses a plain depth buffer unless told otherwise",
+  "far_from_origin": "positions lose precision far from the origin: steps jitter by 1 pixel",
+  "device_lost": "three.js does not start again by itself",
+  "smoke": "checks the gelatin viewer",
+  "field_functions": "checks the gelatin field compiler",
+  "field_tag_with_line_breaks": "checks the gelatin field compiler"
+ },
+ "gelatin on the processor": {
+  "lines": "Chrome's software rendering draws a one-pixel line on the edge of two rows at a fraction of its colour"
+ },
+ "three on the processor": {
+  "lines": "Chrome's software rendering draws a one-pixel line on the edge of two rows at a fraction of its colour"
+ }
 }
