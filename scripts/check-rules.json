@@ -9,13 +9,7 @@
   "unpackSceneV2Header": 1,
   "TYPES": 1,
   "PBR_TEX_MIPS": 1,
-  "PARTICLE_STRIDE_BYTES": 1,
-  "createFixedLoop": 1,
-  "createInputManager": 1,
-  "triangulatePolygon2D": 1,
-  "evaluateMeshletCutCPU": 1,
-  "createReplayRecorder": 1,
-  "createSeededRng": 1
+  "PARTICLE_STRIDE_BYTES": 1
  },
  "catch": {
   "gelatin.mjs": 1,

@@ -1,10 +1,10 @@
 // @gelatin/engine/sim — Zero-dependency spatial queries (BVH trimesh, 2D-DDA heightfield,
 // raycast, sphereCast, overlaps, exact triggers), fixed-timestep loop, input manager,
-// deterministic RNG/replay, swept-capsule character controller, and first-class optional
+// swept-capsule character controller, and first-class optional
 // @dimforge/rapier3d-compat rigid-body physics adapter.
 // Conventions: right-handed Y-up metres, [x, y, z, w] quaternions, column-major mat4.
 
-import { clamp, closestName, createPRNG, eulerToQuat, quatNormalize, quatSlerp, quatToEuler, warnOnce } from '../core/index.mjs';
+import { clamp, closestName, eulerToQuat, quatNormalize, quatSlerp, quatToEuler, warnOnce } from '../core/index.mjs';
 
 const frz = Object.freeze, isFin = Number.isFinite, isArr = Array.isArray, F32 = Float32Array, U32 = Uint32Array, I32 = Int32Array, f32 = (n) => new F32(n);
 const { min, max, abs, sqrt, hypot, sin, cos, ceil, floor } = Math;
@@ -690,7 +690,7 @@ export const raycast = (target, origin, dir, maxDist = 1000, opts = {}) => castA
 export const sphereCast = (target, origin, dir, radius, maxDist = 1000, opts = {}) => castAny(target, origin, dir, max(1e-4, num(radius, 'sphereCast()', 'radius', 0)), maxDist, opts);
 
 // ============================================================================
-// 2. Fixed-Timestep Loop, Seeded RNG, Replay Recorder & Input Manager
+// 2. Fixed-Timestep Loop & Input Manager
 // ============================================================================
 
 export class FixedTimestepLoop {
@@ -716,23 +716,6 @@ export class FixedTimestepLoop {
   _set(tick, acc) { this._t = tick; this._a = acc; this._p = clamp(acc / this.fixedDt, 0, 1); }
 }
 export const createFixedLoop = (opts = {}) => new FixedTimestepLoop(opts);
-
-// The engine's one random generator (`createPRNG`), plus saving and loading.
-export function createSeededRng(seed = 1) {
-  const rng = createPRNG(seed);
-  return Object.assign(rng, { snapshot: () => stamp('rng', { state: rng.state }), restore(s) { chkSnap(s, 'rng'); rng.state = s.state; } });
-}
-
-export function createReplayRecorder(opts = {}) {
-  let frames = new Map(), meta = opts.meta ? { ...opts.meta } : {};
-  const cl = (v) => (v && typeof v === 'object' ? structuredClone(v) : v);
-  return {
-    get length() { return frames.size; }, record: (t, i) => { frames.set(t | 0, cl(i)); }, getInput: (t) => (frames.has(t | 0) ? cl(frames.get(t | 0)) : null),
-    hasTick: (t) => frames.has(t | 0), reset: () => { frames.clear(); },
-    export: () => stamp('replay', { meta: cl(meta), frames: [...frames.entries()].sort((a, b) => a[0] - b[0]).map(([tick, input]) => ({ tick, input: cl(input) })) }),
-    import(d) { chkSnap(d, 'replay'); if (!isArr(d.frames)) throw new Error('Invalid replay data.'); frames = new Map(); meta = d.meta ? cl(d.meta) : {}; for (const f of d.frames) frames.set(f.tick | 0, cl(f.input)); },
-  };
-}
 
 const DEF_ACT = { forward: ['KeyW', 'ArrowUp'], backward: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'], jump: ['Space'], sprint: ['ShiftLeft', 'ShiftRight'], crouch: ['ControlLeft', 'KeyC'] };
 export function createInputManager(target = null, opts = {}) {
