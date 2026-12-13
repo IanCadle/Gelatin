@@ -29,8 +29,8 @@ export declare const SHAPE_TYPES: Readonly<{
   cylinder: 5;
 }>;
 
-/** String identifier returned by `world.addBody()` and accepted by all body mutators and queries. */
-export type BodyHandle = string;
+/** A body or trigger id. Ids are strings; a number or an object with an `id` names the same thing as its text. */
+export type BodyRef = string | number | { readonly id: string | number };
 
 export interface TrimeshBVH {
   readonly positions: Float32Array;
@@ -94,8 +94,9 @@ export type ShapeSpecObject =
   | { type: 'trimesh'; mesh?: MeshData | TrimeshBVH; positions?: NumericArray; indices?: NumericArray };
 
 export interface SpatialBodyDesc {
-  id?: string;
-  objectId?: string;
+  id?: string | number;
+  /** Scene object this body moves in `syncToScene()`. Defaults to `id`. */
+  objectId?: string | number;
   type?: SpatialBodyTypeName;
   shape?: ShapeTypeName | ShapeSpecObject;
   /** Sphere, capsule, or cylinder radius in metres. */
@@ -128,18 +129,22 @@ export interface SpatialBodyDesc {
   indices?: NumericArray;
   pos?: Vec3Input;
   position?: Vec3Input;
-  quat?: QuatInput;
-  rotation?: QuatInput;
+  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
+  quat?: Vec3Input | QuatInput;
+  rotation?: Vec3Input | QuatInput;
   rot?: Vec3Input | QuatInput;
   linVel?: Vec3Input;
   velocity?: Vec3Input;
   angVel?: Vec3Input;
+  /** Bits naming the layers this body is in (default 1). 32 in `createSpatialWorld()`; Rapier has 16, and a higher bit throws. */
   layer?: number;
+  /** Bits of the layers this body collides with (default all). Only Rapier bodies collide with each other. */
   mask?: number;
 }
 
 export interface BodyDesc extends Omit<SpatialBodyDesc, 'type'> {
   type?: BodyTypeName;
+  /** In kilograms. Left out, Rapier works it out from the shape. 0 makes the body static. */
   mass?: number;
   restitution?: number;
   friction?: number;
@@ -191,13 +196,15 @@ export interface BodyState {
   mask: number;
 }
 
+/** A zone that reports bodies going in and out. It is not solid and queries do not see it. */
 export interface TriggerDesc {
-  id?: string;
+  id?: string | number;
   shape?: 'box' | 'sphere';
   pos?: Vec3Input;
   position?: Vec3Input;
-  quat?: QuatInput;
-  rotation?: QuatInput;
+  /** Four numbers are a quaternion, three are XYZ Euler angles in radians. `rotation` and `rot` mean the same. */
+  quat?: Vec3Input | QuatInput;
+  rotation?: Vec3Input | QuatInput;
   rot?: Vec3Input | QuatInput;
   halfExtents?: Vec3Input | number;
   size?: Vec3Input | number;
@@ -222,7 +229,7 @@ export interface StepResult {
 
 export interface SpatialQueryOptions {
   mask?: number;
-  ignore?: string | readonly string[] | Set<string> | null;
+  ignore?: BodyRef | Iterable<BodyRef> | null;
 }
 
 export interface RaycastHit {
@@ -233,21 +240,14 @@ export interface RaycastHit {
   normal: Vec3 | null;
 }
 
-export interface SpatialBodySnapshot {
-  id: string;
-  objectId: string;
-  type: SpatialBodyTypeName;
+export interface SpatialBodySnapshot extends Omit<SpatialBodyState, 'shape'> {
   shape: Record<string, unknown>;
-  layer: number;
-  mask: number;
-  pos: Vec3;
   prevPos: Vec3;
-  quat: Quat;
   prevQuat: Quat;
-  linVel: Vec3;
-  angVel: Vec3;
+  placed: boolean;
 }
 
+/** Gelatin's side of a Rapier body. Where it is and how it moves is in `RapierSnapshot.raw`. */
 export interface RapierBodySnapshot {
   id: string;
   objectId: string;
@@ -255,37 +255,29 @@ export interface RapierBodySnapshot {
   shape: ShapeTypeName;
   layer: number;
   mask: number;
-  isSensor: boolean;
-  mass: number;
-  friction: number;
-  restitution: number;
-  rbHandle: number | null;
-  colHandle: number | null;
-  order: number;
-  pP: Vec3;
-  pQ: Quat;
+  prevPos: Vec3;
+  prevQuat: Quat;
+  /** Rapier's own number for the body. */
+  handle: number;
+  [internal: string]: unknown;
 }
 
 export interface TriggerSnapshot {
   id: string;
-  shape?: 'box' | 'sphere';
-  pos?: Vec3;
-  quat?: Quat;
-  halfExtents?: Vec3;
-  radius?: number;
-  mask?: number;
-  includeStatic?: boolean;
-  rbHandle?: number | null;
-  colHandle?: number | null;
-  order?: number;
-  pP?: Vec3;
-  pQ?: Quat;
+  shape: 'box' | 'sphere';
+  pos: Vec3;
+  quat: Quat;
+  halfExtents: Vec3 | null;
+  radius: number;
+  mask: number;
+  includeStatic: boolean;
   inside: string[];
 }
 
 export interface CharacterControllerSnapshot {
   schema: 'gelatin.sim.v1';
-  id: string | null;
+  kind: 'character';
+  id: string;
   position: Vec3;
   velocity: Vec3;
   grounded: boolean;
@@ -294,14 +286,17 @@ export interface CharacterControllerSnapshot {
   coyoteTimer: number;
   extVel: [number, number];
   groundBodyId: string | null;
-  lastGroundPos: Vec3 | null;
+  /** Where the body underfoot was after the last move. */
+  groundAt: { pos: Vec3; quat: Quat } | null;
 }
 
 export interface SpatialSnapshot {
   schema: 'gelatin.sim.v1';
-  backend: 'spatial';
+  kind: 'spatial';
   tick: number;
   accumulator: number;
+  /** How many ids were handed out, so new ones never repeat. */
+  made: Record<string, number>;
   bodies: SpatialBodySnapshot[];
   triggers: TriggerSnapshot[];
   controllers: CharacterControllerSnapshot[];
@@ -309,14 +304,17 @@ export interface SpatialSnapshot {
 
 export interface RapierSnapshot {
   schema: 'gelatin.sim.v1';
-  backend: 'rapier';
+  kind: 'rapier';
   tick: number;
   accumulator: number;
+  /** How many ids were handed out, so new ones never repeat. */
+  made: Record<string, number>;
   gravity: Vec3;
   bodies: RapierBodySnapshot[];
   triggers: TriggerSnapshot[];
   controllers: CharacterControllerSnapshot[];
-  raw: number[] | null;
+  /** Rapier's saved world, byte by byte. */
+  raw: number[];
 }
 
 export type SimSnapshot = SpatialSnapshot | RapierSnapshot;
@@ -363,18 +361,20 @@ export interface SpatialWorld {
   readonly bodyCount: number;
   readonly fixedDt: number;
   readonly soa: SpatialWorldSoA;
-  addBody(desc?: SpatialBodyDesc): BodyHandle;
-  removeBody(idOrHandle: BodyHandle): boolean;
-  hasBody(id: BodyHandle): boolean;
-  getBodyTransform(idOrHandle: BodyHandle, alpha?: number, out?: BodyTransform | null): BodyTransform | null;
-  getBodyState(idOrHandle: BodyHandle): SpatialBodyState | null;
-  setBodyPosition(idOrHandle: BodyHandle, p: NumericArray, qDesc?: NumericArray | null, opts?: { teleport?: boolean } | null): void;
-  setLinearVelocity(idOrHandle: BodyHandle, v: NumericArray): void;
-  setAngularVelocity(idOrHandle: BodyHandle, v: NumericArray): void;
-  setBodyVelocity(idOrHandle: BodyHandle, linVel?: NumericArray | null, angVel?: NumericArray | null): void;
+  /** Returns the body's id. Throws on unknown keys and on values that are not finite numbers. */
+  addBody(desc?: SpatialBodyDesc): string;
+  removeBody(id: BodyRef): boolean;
+  hasBody(id: BodyRef): boolean;
+  getBodyTransform(id: BodyRef, alpha?: number, out?: BodyTransform | null): BodyTransform | null;
+  getBodyState(id: BodyRef): SpatialBodyState | null;
+  /** Moves a body, gliding there between frames unless `teleport` is set. Three rotation numbers are Euler angles, four a quaternion. */
+  setBodyPosition(id: BodyRef, p: NumericArray, rotation?: NumericArray | null, opts?: { teleport?: boolean } | null): void;
+  setLinearVelocity(id: BodyRef, v: NumericArray): void;
+  setAngularVelocity(id: BodyRef, v: NumericArray): void;
+  setBodyVelocity(id: BodyRef, linVel?: NumericArray | null, angVel?: NumericArray | null): void;
   addTrigger(desc?: TriggerDesc): string;
-  removeTrigger(id: string): boolean;
-  setTriggerPosition(id: string, p: NumericArray, qDesc?: NumericArray | null): void;
+  removeTrigger(id: BodyRef): boolean;
+  setTriggerPosition(id: BodyRef, p: NumericArray, rotation?: NumericArray | null): void;
   onTrigger(cb: (event: TriggerEvent) => void): () => void;
   step(dt?: number): StepResult;
   raycast(origin: NumericArray, dir: NumericArray, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
@@ -396,23 +396,30 @@ export interface PhysicsWorld {
   readonly gravity: Float32Array;
   readonly rawWorld: unknown;
   setGravity(gravity: NumericArray): void;
-  addBody(desc?: BodyDesc): BodyHandle;
-  removeBody(idOrHandle: BodyHandle): boolean;
-  hasBody(id: BodyHandle): boolean;
-  getBodyTransform(idOrHandle: BodyHandle, alpha?: number, out?: BodyTransform | null): BodyTransform | null;
-  getBodyState(idOrHandle: BodyHandle): BodyState | null;
-  setBodyPosition(idOrHandle: BodyHandle, p: NumericArray, qDesc?: NumericArray | null, opts?: { teleport?: boolean } | null): void;
-  setLinearVelocity(idOrHandle: BodyHandle, v: NumericArray): void;
-  setAngularVelocity(idOrHandle: BodyHandle, v: NumericArray): void;
-  setBodyVelocity(idOrHandle: BodyHandle, linVel?: NumericArray | null, angVel?: NumericArray | null): void;
-  applyImpulse(idOrHandle: BodyHandle, impulse: NumericArray, worldPt?: NumericArray | null): void;
-  applyForce(idOrHandle: BodyHandle, force: NumericArray, worldPt?: NumericArray | null): void;
-  wakeBody(idOrHandle: BodyHandle): void;
-  sleepBody(idOrHandle: BodyHandle): void;
-  isSleeping(idOrHandle: BodyHandle): boolean;
+  /** Returns the body's id. Throws on unknown keys and on values that are not finite numbers. */
+  addBody(desc?: BodyDesc): string;
+  removeBody(id: BodyRef): boolean;
+  hasBody(id: BodyRef): boolean;
+  getBodyTransform(id: BodyRef, alpha?: number, out?: BodyTransform | null): BodyTransform | null;
+  getBodyState(id: BodyRef): BodyState | null;
+  /**
+   * Moves a body. A kinematic body arrives at the end of the next step and pushes what is in its way; any other
+   * body, or `teleport: true`, is there at once.
+   */
+  setBodyPosition(id: BodyRef, p: NumericArray, rotation?: NumericArray | null, opts?: { teleport?: boolean } | null): void;
+  setLinearVelocity(id: BodyRef, v: NumericArray): void;
+  setAngularVelocity(id: BodyRef, v: NumericArray): void;
+  setBodyVelocity(id: BodyRef, linVel?: NumericArray | null, angVel?: NumericArray | null): void;
+  /** Changes momentum at once, in newton seconds. At `worldPt` it also turns the body. */
+  applyImpulse(id: BodyRef, impulse: NumericArray, worldPt?: NumericArray | null): void;
+  /** Pushes, in newtons, for the next `step()` call only: call it every frame to keep pushing. */
+  applyForce(id: BodyRef, force: NumericArray, worldPt?: NumericArray | null): void;
+  wakeBody(id: BodyRef): void;
+  sleepBody(id: BodyRef): void;
+  isSleeping(id: BodyRef): boolean;
   addTrigger(desc?: TriggerDesc): string;
-  removeTrigger(id: string): boolean;
-  setTriggerPosition(id: string, p: NumericArray, qDesc?: NumericArray | null): void;
+  removeTrigger(id: BodyRef): boolean;
+  setTriggerPosition(id: BodyRef, p: NumericArray, rotation?: NumericArray | null): void;
   onTrigger(cb: (event: TriggerEvent) => void): () => void;
   step(dt?: number): StepResult;
   raycast(origin: NumericArray, dir: NumericArray, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
@@ -431,7 +438,7 @@ export interface AttachedRapierPhysicsWorld extends PhysicsWorld {
 }
 
 export interface CharacterControllerOptions {
-  id?: string;
+  id?: string | number;
   radius?: number;
   height?: number;
   maxSlopeDeg?: number;
@@ -443,9 +450,9 @@ export interface CharacterControllerOptions {
   skinWidth?: number;
   snapDistance?: number;
   mask?: number;
-  ignore?: string | readonly string[] | Set<string> | null;
+  ignore?: BodyRef | Iterable<BodyRef> | null;
   /** Optional kinematic proxy body ID updated each `move()` so the character activates world triggers (automatically excluded from self-collision). */
-  syncBody?: BodyHandle | null;
+  syncBody?: BodyRef | null;
   position?: Vec3Input;
   pos?: Vec3Input;
 }
@@ -468,7 +475,7 @@ export interface CharacterMoveResult {
 
 /** First-class swept-capsule character controller with collide-and-slide, stair step-up, slope limit, moving-platform carry, and coyote jump. */
 export interface CharacterController {
-  id: string | null;
+  readonly id: string;
   readonly radius: number;
   readonly height: number;
   readonly position: Vec3;
@@ -498,6 +505,7 @@ export interface FixedLoopStepResult {
 
 export interface FixedLoopSnapshot {
   schema: 'gelatin.sim.v1';
+  kind: 'loop';
   fixedDt: number;
   tick: number;
   accumulator: number;
@@ -519,6 +527,7 @@ export declare class FixedTimestepLoop {
 
 export interface SeededRngSnapshot {
   schema: 'gelatin.sim.v1';
+  kind: 'rng';
   state: number;
 }
 
@@ -534,6 +543,7 @@ export interface SeededRng {
 
 export interface ReplayData<T = unknown> {
   schema: 'gelatin.sim.v1';
+  kind: 'replay';
   meta: Record<string, unknown>;
   frames: Array<{ tick: number; input: T }>;
 }
@@ -563,6 +573,7 @@ export interface InputManagerOptions {
 
 export interface InputManagerSnapshot {
   schema: 'gelatin.sim.v1';
+  kind: 'input';
   down: string[];
   pressed: string[];
   released: string[];
@@ -630,10 +641,7 @@ export declare function sphereCast(
 export declare function createFixedLoop(opts?: FixedLoopOptions | number): FixedTimestepLoop;
 
 /** Create a deterministic, snapshot-capable PRNG (Mulberry32). */
-export declare function createSeededRng(seed?: number): SeededRng;
-
-/** Alias for `createSeededRng`. */
-export declare const createDeterministicRNG: typeof createSeededRng;
+export declare function createSeededRng(seed?: number | string): SeededRng;
 
 /** Create a per-tick input replay recorder with JSON-serializable export/import. */
 export declare function createReplayRecorder<T = unknown>(opts?: { meta?: Record<string, unknown> }): ReplayRecorder<T>;
@@ -652,9 +660,6 @@ export declare function createCharacterController(
 
 /** Wrap an initialized `@dimforge/rapier3d-compat` module behind Gelatin's ergonomic `PhysicsWorld` API. */
 export declare function createRapierPhysicsWorld(RAPIER: unknown, opts?: RapierPhysicsWorldOptions): PhysicsWorld;
-
-/** Alias for `createRapierPhysicsWorld`. */
-export declare const createRapierAdapter: typeof createRapierPhysicsWorld;
 
 /**
  * Create a Rapier-backed rigid-body `PhysicsWorld`.
