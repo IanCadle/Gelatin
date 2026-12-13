@@ -114,7 +114,12 @@ export interface MorphTarget {
 export interface MeshData {
   positions: Float32Array;
   normals: Float32Array;
+  /** Two per vertex: u runs left to right, v from the top row of a picture (0) to the bottom (1). */
   uvs: Float32Array;
+  /** Second set, for textures with `texCoord: 1`. */
+  uvs1?: Float32Array;
+  /** 3 (RGB) or 4 (RGBA) linear values per vertex, multiplied with the material colour. */
+  colors?: Float32Array;
   attributes: Float32Array;
   indices: Uint32Array;
   bounds: Bounds;
