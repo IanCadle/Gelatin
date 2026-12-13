@@ -829,7 +829,7 @@ const TESTS = [
 const FALLBACK = '[Gelatin4 WebGL2] emissiveTexture';
 
 // These take minutes on the processor: the showcases and the detailed meshes.
-const HEAVY = ['3A', '3B', '3C', '8', '12A', '12B'];
+const HEAVY = ['3A', '3B', '3C', '8'];
 const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
 for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
 console.log(`\n=== Gelatin 4: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
