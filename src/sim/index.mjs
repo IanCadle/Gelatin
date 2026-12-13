@@ -688,12 +688,13 @@ export function createSpatialWorld(opts = {}) {
     if (st === S_HF) { toLocal(i, cx, cy, cz, _v1); return sampleHFLocal(sData[i], _v1[0], _v1[2]) && _v1[1] - ey <= _HF[0]; }
     let hit = false;
     walkBvh(i, cx - ex, cy - ey, cz - ez, cx + ex, cy + ey, cz + ez, () => {
-      for (let v = 0; v < 9; v += 3) { rotT(rm, 0, _T[v] - cx, _T[v + 1] - cy, _T[v + 2] - cz, _v1); _pl.set(_v1, v); }
+      for (let v = 0; v < 9; v += 3) { rotT(rm, 0, _T[v] - cx, _T[v + 1] - cy, _T[v + 2] - cz, _bv); _pl.set(_bv, v); }
       return triOverlapsAabb(hx, hy, hz) ? (hit = true, false) : true;
     });
     return hit;
   }
 
+  const _bv = new Float64Array(3);
   function sphereHitsBody(i, cx, cy, cz, r) {
     if (!hitAabb(i * 6, cx - r, cy - r, cz - r, cx + r, cy + r, cz + r)) return false;
     const st = stOf(i);
@@ -1009,7 +1010,7 @@ export function createRapierPhysicsWorld(RAPIER, opts = {}) {
 
   function mkFlt(q = {}) {
     const qM = q?.mask !== undefined ? (q.mask >>> 0) : null, ig = q?.ignore ?? null, single = typeof ig === 'string' ? bodies.get(ig) : null;
-    const pred = (col) => { const bid = colId.get(col?.handle); if (!bid) return true; if (ignored(bid, ig)) return false; if (qM !== null) { const e = bodies.get(bid); if (e && (e.m.layer & qM) === 0) return false; } return true; };
+    const pred = (col) => { const bid = colId.get(col?.handle); if (!bid) return !col?.isSensor?.(); if (ignored(bid, ig)) return false; if (qM !== null) { const e = bodies.get(bid); if (e && (e.m.layer & qM) === 0) return false; } return true; };
     return [undefined, qM !== null ? packG(0xffff, qM) : undefined, single?.col, single?.rb, pred];
   }
 

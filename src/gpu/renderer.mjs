@@ -274,7 +274,7 @@ export function packMaterialGpu(desc, out, o = 0, customLayerMap = null) {
 
 function packMaterialExt(desc, out, o = 0) {
   const m = desc || {};
-  const xf = m.uvTransform ?? m._uvTransform
+  const xf = m._sharedUvTransform ? null : m.uvTransform ?? m._uvTransform
     ?? m.baseColorTexture?.uvTransform ?? m.baseColorTexture?.extensions?.KHR_texture_transform
     ?? m.albedoTexture?.uvTransform ?? m.normalTexture?.uvTransform ?? m.metallicRoughnessTexture?.uvTransform ?? null;
   const offU = xf?.offset?.[0] ?? m.uvOffset?.[0] ?? 0;
@@ -1537,7 +1537,7 @@ export class WebGpuCinemaRenderer {
       if (!slMesh.has(sid)) {
         slMesh.set(sid, m);
         this._meshToSlice.set(m, sid);
-        const sl = this._slices[sid];
+        const sl = this._slices[sid]; if (sl) sl.mesh = m;
         if (sl) packVertexColors(m, vCol, sl.baseVertex, sl.vertexCount);
       }
       if (m.joints || m.morphTargets?.length || m.targets?.length) hasSk = true;
@@ -1955,7 +1955,7 @@ export class WebGpuCinemaRenderer {
       // GPU-15: Merge partial transform with cached TRS!
       const prev = this._trsCache[idx] ?? { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1], quat: null };
       const pos = tm.pos ?? prev.pos;
-      const scale = tm.scale ?? prev.scale;
+      const scale = typeof tm.scale === 'number' ? [tm.scale, tm.scale, tm.scale] : tm.scale ?? prev.scale;
       let rot = prev.rot, quat = prev.quat;
       if (tm.quat !== undefined) { quat = tm.quat; if (tm.rot !== undefined) rot = tm.rot; }
       else if (tm.rot !== undefined) { rot = tm.rot; quat = null; }
@@ -1978,7 +1978,7 @@ export class WebGpuCinemaRenderer {
     this.device.queue.writeBuffer(this._instanceBuffer, slot * RENDER_INSTANCE_BYTES, r);
 
     // MAIN-4: Write back to live object & scene.objects
-    const obj = this._objects[idx], scObj = this._scene?.objects?.[idx];
+    const obj = this._objects[idx], scObj = null;
     const trsCopy = this._trsCache[idx];
     const matCopy = new Float32Array(m);
     if (obj) { obj.matrix = matCopy; if (trsCopy) obj.transform = { pos: [...trsCopy.pos], rot: [...trsCopy.rot], scale: [...trsCopy.scale], quat: trsCopy.quat ? [...trsCopy.quat] : null }; }
@@ -1995,7 +1995,7 @@ export class WebGpuCinemaRenderer {
 
     // GPU-6: Check if determinant sign flipped
     const neg = det3ColMajor(m) < 0;
-    const it = this._items.find((x) => x && !x.removed && x.i === idx);
+    const at = this._items[idx], it = at?.i === idx && !at.removed ? at : this._items.find((x) => x && !x.removed && x.i === idx);
     if (it && it.negDet !== neg) {
       it.negDet = neg;
       this._rebuildDrawLists();
@@ -2016,7 +2016,6 @@ export class WebGpuCinemaRenderer {
     if (!it) return false;
     it.vis = vis;
     if (this._objects[idx]) this._objects[idx].visible = vis;
-    if (this._scene?.objects?.[idx]) this._scene.objects[idx].visible = vis;
     const uo = it.slot * 16 + 14;
     if (this._instU32) {
       this._instU32[uo] = vis ? (this._instU32[uo] | 1) : (this._instU32[uo] & ~1);
@@ -2095,6 +2094,7 @@ export class WebGpuCinemaRenderer {
         this._mCache.push(m);
         if (Array.isArray(this._scene?.materials)) this._scene.materials.push(m);
       }
+      (this._addedMats ??= new Set()).add(m);
       if (m.id !== undefined) this._matIdToIdx.set(String(m.id), mid);
       if (m.name !== undefined) this._matIdToIdx.set(String(m.name), mid);
       if (this._mCache.length > this._matCap) {
@@ -2127,6 +2127,7 @@ export class WebGpuCinemaRenderer {
       }
       if (reuseIdx >= 0) {
         const sl = this._slices[reuseIdx];
+        this._meshToSlice.delete(sl.mesh);
         const info = this._uploadMeshData(mesh, sl.baseVertex, sl.firstIndex);
         sl.vertexCount = info.vc; sl.indexCount = info.ic; sl.bounds = info.bounds;
         sid = reuseIdx;
@@ -2139,6 +2140,7 @@ export class WebGpuCinemaRenderer {
         this._slices.push({ baseVertex, firstIndex, vertexCount: info.vc, indexCount: info.ic, capVerts: info.vc, capIndices: info.ic, bounds: info.bounds });
       }
       this._meshToSlice.set(mesh, sid);
+      this._slices[sid].mesh = mesh;
     }
     const sl = this._slices[sid];
 
@@ -2224,7 +2226,7 @@ export class WebGpuCinemaRenderer {
     this._freeSlots.push(it.slot);
     if (it.mid > 0 && !this._items.some((x) => x && !x.removed && x.mid === it.mid)) {
       const deadM = this._mCache[it.mid];
-      if (deadM && !deadM._extSpec && !deadM.fieldGraph) {
+      if (deadM && this._addedMats?.has(deadM) && !deadM._extSpec && !deadM.fieldGraph) {
         if (deadM.id !== undefined) this._matIdToIdx.delete(String(deadM.id));
         if (deadM.name !== undefined) this._matIdToIdx.delete(String(deadM.name));
         if (!this._freeMatSlots.includes(it.mid)) this._freeMatSlots.push(it.mid);
@@ -2260,6 +2262,7 @@ export class WebGpuCinemaRenderer {
 
     let sl = curSl;
     if (!shared && curSl && vc <= curSl.capVerts && ic <= curSl.capIndices) {
+      this._meshToSlice.delete(this._objects[idx]?.mesh);
       const info = this._uploadMeshData(mesh, curSl.baseVertex, curSl.firstIndex);
       curSl.vertexCount = info.vc; curSl.indexCount = info.ic; curSl.bounds = info.bounds;
     } else {
@@ -2277,8 +2280,8 @@ export class WebGpuCinemaRenderer {
       }
     }
     this._meshToSlice.set(mesh, it.sid);
+    it.sl.mesh = mesh;
     if (this._objects[idx]) this._objects[idx].mesh = mesh;
-    if (this._scene?.objects?.[idx]) this._scene.objects[idx].mesh = mesh;
     this._objBoundsLocal[idx] = sl.bounds;
     this._rebuildDrawLists();
     return true;

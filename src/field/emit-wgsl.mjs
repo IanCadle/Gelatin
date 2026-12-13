@@ -319,11 +319,11 @@ const WGSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `fn g4_repeat(p: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
-  let active: vec3<bool> = abs(c) > vec3<f32>(1e-8);
-  let safeC: vec3<f32> = select(vec3<f32>(1.0), c, active);
+  let isOn: vec3<bool> = abs(c) > vec3<f32>(1e-8);
+  let safeC: vec3<f32> = select(vec3<f32>(1.0), c, isOn);
   let q: vec3<f32> = p + safeC * 0.5;
   let rep: vec3<f32> = (q - safeC * floor(q / safeC)) - safeC * 0.5;
-  return select(p, rep, active);
+  return select(p, rep, isOn);
 }`,
 });
 

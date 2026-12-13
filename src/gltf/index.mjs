@@ -1537,7 +1537,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     name: glMat.name ?? id,
     // Canonical live PBR fields (GLTF-19: aliases baseColor/color/*Factor are live non-enumerable accessors)
     albedo: [baseColorFactor[0], baseColorFactor[1], baseColorFactor[2]],
-    opacity: baseColorFactor[3],
+    opacity: (glMat.alphaMode ?? 'OPAQUE') === 'OPAQUE' ? 1 : baseColorFactor[3],
     metallic: clamp01(metallicFactor),
     roughness: clamp01(roughnessFactor),
     emissive: [emissiveFactor[0], emissiveFactor[1], emissiveFactor[2]],
@@ -1635,7 +1635,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     );
     mat.uvTransform = { offset: [...first.offset], scale: [...first.scale], rotation: first.rotation };
     if (allMatch) {
-      Object.defineProperty(mat, '_sharedUvTransform', { value: first, enumerable: false, configurable: true });
+      Object.defineProperty(mat, '_sharedUvTransform', { value: first, enumerable: true, configurable: true });
     } else {
       warnOnce?.(
         'uv_transform_multi',

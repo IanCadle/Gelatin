@@ -262,11 +262,11 @@ const GLSL_HELPERS = Object.freeze({
   return mix(b, a, h) + kk * h * (1.0 - h);
 }`,
   repeat: `vec3 g4_repeat(vec3 p, vec3 c) {
-  bvec3 active = greaterThan(abs(c), vec3(1e-8));
-  vec3 safeC = mix(vec3(1.0), c, vec3(active));
+  bvec3 isOn = greaterThan(abs(c), vec3(1e-8));
+  vec3 safeC = mix(vec3(1.0), c, vec3(isOn));
   vec3 q = p + safeC * 0.5;
   vec3 rep = mod(q, safeC) - safeC * 0.5;
-  return mix(p, rep, vec3(active));
+  return mix(p, rep, vec3(isOn));
 }`,
 });
 
