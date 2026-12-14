@@ -16,6 +16,9 @@
 //      Tested BOTH With Post Effects ON and No Post Effects.
 //   4. Benchmark 3 (shadowed, textured meshlets) and Benchmark 4 (Hi-Z occlusion)
 //
+// Both sides draw the same colours, pictures and one sun. What still differs: gelatin reflects and lights with its sky and has
+// two shadow maps that follow the camera; three.js has a light of two colours for the sky and one shadow map.
+//
 // Every timed frame is forced and counted (scripts/frames.mjs): a frame that is not drawn stops the run.
 //   --only build,ladder,scene2,shadows,city   run some parts (default: all; with --cpu: scene2)
 //   --frames N                                timed frames per test (default 120)
@@ -115,6 +118,13 @@ const SCULPTURE_MESH = createHighPolyMeshletDemoMesh({
   tube: 0.42,
   detailAmp: 0.09,
 });
+
+// The one picture of the textured meshlets, on both sides.
+const PICTURE = new Uint8Array(256 * 256 * 4);
+for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+  const v = 165 + (((x ^ y) & 31) * 2);
+  PICTURE.set([v, Math.round(v * 0.85), Math.round(v * 0.52), 255], (y * 256 + x) * 4);
+}
 
 function toThreeGeometry(mesh) {
   const geo = new THREE.BufferGeometry();
@@ -442,7 +452,7 @@ window.__bench = {
       rot: t.rot,
       scale: t.scale,
       materialId: i % 4,
-      ...(withTextures ? { materialIndex: i % 4 } : {}),
+      ...(withTextures ? { materialIndex: 0 } : {}),
       pickId: i + 1,
     }));
 
@@ -464,14 +474,12 @@ window.__bench = {
       bloomStrength: cinema ? 0.22 : 0.0,
       shadowStrength: withShadows ? 1.0 : 0.0,
       exposure: 1.08,
+      ...(cinema ? {} : { softboxes: [] }), // one sun, as on the three.js side
     });
     if (withTextures) {
-      sc.addMaterial({ texture: 'brass', color: [0.85, 0.68, 0.36], metallic: 0.88, roughness: 0.24, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'titanium', color: [0.76, 0.80, 0.86], metallic: 0.90, roughness: 0.22, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'basalt', color: [0.68, 0.56, 0.48], metallic: 0.12, roughness: 0.55, triplanar: true, uvScale: 1.8 });
-      sc.addMaterial({ texture: 'slate', color: [0.36, 0.54, 0.72], metallic: 0.35, roughness: 0.32, triplanar: true, uvScale: 1.8 });
+      sc.addMaterial({ color: '#d4aa5c', metallic: 0.86, roughness: 0.25, baseColorTexture: { rgba: PICTURE, width: 256, height: 256 } });
       if (withShadows) {
-        const floorM = sc.addMaterial({ texture: 'plaster', color: [0.55, 0.56, 0.60], roughness: 0.82, triplanar: true, uvScale: 0.25 });
+        const floorM = sc.addMaterial({ color: '#8e9199', roughness: 0.82 });
         sc.add('shadow_floor', geom.bevelBox(180, 0.4, 180, 0.05, 1), floorM, { pos: [0, -1.6, 0], castShadow: false });
       }
     }
@@ -629,12 +637,7 @@ window.__bench = {
     const geo = toThreeGeometry(SCULPTURE_MESH);
     let texMap = null;
     if (withTextures) {
-      const sz = 256, px = new Uint8Array(sz * sz * 4);
-      for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
-        const o = (y * sz + x) * 4, v = 165 + (((x ^ y) & 31) * 2);
-        px[o] = v; px[o + 1] = Math.round(v * 0.85); px[o + 2] = Math.round(v * 0.52); px[o + 3] = 255;
-      }
-      texMap = new THREE.DataTexture(px, sz, sz, THREE.RGBAFormat);
+      texMap = new THREE.DataTexture(PICTURE, 256, 256, THREE.RGBAFormat);
       texMap.wrapS = texMap.wrapT = THREE.RepeatWrapping;
       texMap.colorSpace = THREE.SRGBColorSpace;
       texMap.needsUpdate = true;
@@ -786,13 +789,15 @@ window.__bench = {
       shadowStrength: postEffectsOn ? 1.0 : 0.0,
       cloudCoverage: postEffectsOn ? 0.4 : 0.0,
       exposure: 1.08,
+      fogDensity: 0, // three.js draws no fog here
     });
 
-    const terrainMat = scene.addMaterial({ id: 'terrain_basalt', texture: 'basalt', roughness: 0.82, metallic: 0.02, uvScale: 10 });
+    // The same plain colours as on the three.js side.
+    const terrainMat = scene.addMaterial({ id: 'terrain', color: '#3b4248', roughness: 0.82, metallic: 0.02 });
     scene.add('terrain', d.terrainMesh, terrainMat, { pos: [0, 0, 0], castShadow: postEffectsOn });
 
     // 400 separate rock objects passed naively to scene.add() -> Gelatin automatically GPU auto-instances them!
-    const rockMat = scene.addMaterial({ id: 'rock_slate', texture: 'slate', roughness: 0.76, metallic: 0.04, color: [0.34, 0.36, 0.38] });
+    const rockMat = scene.addMaterial({ id: 'rock', color: '#575c61', roughness: 0.76, metallic: 0.04 });
     for (let i = 0; i < d.rocks.length; i++) {
       const r = d.rocks[i];
       scene.add('rock_' + i, d.rockMesh, rockMat, { pos: r.pos, rot: r.rot, scale: r.scale, castShadow: postEffectsOn });

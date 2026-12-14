@@ -191,6 +191,20 @@ test('a meshlet runtime whose passes were removed does not remove those of the n
   assert.equal(memory(devices.at(-1)).bytes, 0);
 });
 
+test('only a meshlet shader whose materials have holes may discard, also when a material changes later', async () => {
+  const r = await open({ materials: [{ id: 'solid' }], objects: [{ id: 'a', mesh: BALL, material: 'solid' }] }), instances = [{ materialIndex: 0 }];
+  const scenes = attachMeshletRuntime(r, ASSET, { id: 'of-scene', instances }), own = attachMeshletRuntime(r, ASSET, { id: 'of-own', instances, materials: [{ color: '#fff' }] });
+  const discards = () => [scenes, own].map((rt) => r._passes.render.get(`${rt.id}-draw`).desc.wgsl.includes('discard'));
+  await settle(r); assert.deepEqual(discards(), [false, false]);
+  r.updateMaterial('solid', { alphaCutoff: 0.5 }); own.updateMaterial(0, { alphaCutoff: 0.5 });
+  await settle(r); assert.deepEqual(discards(), [true, true]);
+  r.updateMaterial('solid', { alphaCutoff: 0 }); own.updateMaterial(0, { alphaCutoff: 0 });
+  await settle(r); assert.deepEqual(discards(), [false, false]);
+  assert.deepEqual(log.errors, []);
+  scenes.dispose(); own.dispose(); r.dispose();
+  assert.equal(memory(devices.at(-1)).bytes, 0);
+});
+
 test('meshlets take the shader and the sides of materials that come with later instances, also while the card is lost', async () => {
   const field = defineMaterial(({ vec3 }) => ({ color: vec3(1, 0, 0) }));
   const r = await open({ materials: [{ id: 'plain' }, { ...field, id: 'f', doubleSided: true }], objects: [{ id: 'a', mesh: BALL, material: 'plain' }] });

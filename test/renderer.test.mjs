@@ -338,7 +338,7 @@ test('meshlets load textures of their own with the loader of the scene, and surv
   };
   const first = await look();
   assert.ok(first.picture && first.picture !== 'empty');
-  assert.equal(first.flags & 1, 1);
+  assert.equal(first.flags & (1 | 64 | 128), 1 | 64 | 128, 'it has a colour picture, so the blank others are not read');
   assert.equal(first.builtIn, 1);
   assert.equal(rt.updateMaterial(0, { baseColorTexture: PICTURES[3] }), true);
   const second = await look();
