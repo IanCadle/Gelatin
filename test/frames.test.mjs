@@ -18,3 +18,8 @@ test('a benchmark stops when a frame sends nothing', async () => {
   const { counter, queue } = card();
   await assert.rejects(counter.time(queue, 5, () => {}), /sent nothing/);
 });
+test('a benchmark warms up for a time, not for a number of frames', async () => {
+  const { counter, queue } = card(), start = performance.now();
+  await counter.warmUp(queue, () => { queue.submit([]); }, 30);
+  assert.ok(performance.now() - start >= 30 && counter.sent >= 8);
+});

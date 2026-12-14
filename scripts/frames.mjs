@@ -21,5 +21,7 @@ export function frameCounter(Queue = globalThis.GPUQueue) {
       const ms = Math.max(0.001, (performance.now() - start) / drawn);
       return { frames: drawn, wallMsPerFrame: Number(ms.toFixed(3)), uncappedFps: Number((1000 / ms).toFixed(1)) };
     },
+    /** Draws for `ms` milliseconds. A card lowers its clock when it has nothing to do, such as while shaders are built, and takes a while to raise it. */
+    async warmUp(queue, render, ms = 1000) { for (const end = performance.now() + ms; performance.now() < end;) await this.time(queue, 8, render); },
   };
 }

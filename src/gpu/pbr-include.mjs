@@ -144,7 +144,8 @@ if(am==1u){rt=i.worldRad-N*dot(i.worldRad,N);}else if(am==2u){rt=cross(select(ve
 T=safeNormalize(rt-N*dot(rt,N),select(vec3f(1.0,0.0,0.0),vec3f(0.0,0.0,1.0),abs(N.x)>0.9));B=cross(N,T);let ag=m.anisoParams.y;if(abs(ag)>0.001){let ca=cos(ag);let sa=sin(ag);let t2=T*ca+B*sa;B=-T*sa+B*ca;T=t2;}}
 let V=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let nv=max(dot(N,V),1e-4);let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let ss=m.absorptionSss.w;
 let recSh=i.instSeed>=-0.0005;
-let sh=select(1.0,evSh(i.worldPos,Ng,i.clip.xy),recSh)*mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-max(dot(N,sd),0.0)));
+var sh=1.0;if(recSh&&(dot(N,sd)>0.0||(G4_SSS&&ss>0.005))){sh=evSh(i.worldPos,Ng,i.clip.xy);}
+sh*=mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-max(dot(N,sd),0.0)));
 var rd=evalDirectBRDF(N,T,B,V,sd,al,rg,mt,an,cc,cr,ss)*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));
 if(G4_BOXES&&u_frame.modeParams.x==5u){rd+=evalBoxes(N,T,B,V,al,rg,mt,an,cc,cr,u_frame);}
 let tl=min(u_frame.modeParams.z,256u);

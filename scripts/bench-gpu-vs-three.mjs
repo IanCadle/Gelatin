@@ -352,10 +352,10 @@ async function getScene2Data() {
 }
 
 // Shaders are built in the background, and what needs them is left out until then: draw, wait for them, then warm up.
-async function settle(renderer, queue, frames, draw) {
+async function settle(renderer, queue, draw) {
   counter.draw(() => draw(0));
   await renderer.whenTexturesReady();
-  await counter.time(queue, frames, draw);
+  await counter.warmUp(queue, draw);
 }
 
 window.__bench = {
@@ -511,7 +511,7 @@ window.__bench = {
       const viewsResult = {};
       for (const [vName, cam] of Object.entries(tier.views)) {
         const draw = (f) => renderer.render(cam, f / 60, { force: true });
-        await settle(renderer, device.queue, 6, draw);
+        await settle(renderer, device.queue, draw);
         const probe = await counter.time(device.queue, 4, (f) => draw(f + 6)); // fewer frames when one is very slow
         const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, (f) => draw(f + 10));
         const stats = await meshletRt.readStats();
@@ -708,7 +708,7 @@ window.__bench = {
         camera.updateMatrixWorld();
 
         // BundleGroup records, HZB occlusion fills and the queue settles during the first frames
-        await counter.time(device.queue, 12, stepThreeFrame);
+        await counter.warmUp(device.queue, stepThreeFrame);
         const probe = await counter.time(device.queue, 4, stepThreeFrame);
         const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, stepThreeFrame);
         const lastDrawCalls = renderer.info.render.drawCalls ?? 0;
@@ -828,7 +828,7 @@ window.__bench = {
     device.pushErrorScope('out-of-memory');
 
     const draw = (f) => renderer.render(d.camera, f / 60, { force: true });
-    await settle(renderer, device.queue, 8, draw);
+    await settle(renderer, device.queue, draw);
     const timed = await counter.time(device.queue, frames, (f) => draw(f + 8));
     const { drawCalls } = renderer.getTelemetry();
 
@@ -993,7 +993,7 @@ window.__bench = {
         if (renderPipeline) renderPipeline.render();
         else renderer.render(scene, camera);
       };
-      await counter.time(device.queue, 8, doFrame); // warm up
+      await counter.warmUp(device.queue, doFrame);
       const timed = await counter.time(device.queue, frames, doFrame);
       const drawCalls = renderer.info.render.drawCalls ?? 0;
 
@@ -1064,7 +1064,7 @@ window.__bench = {
     const rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
     const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
     const draw = (f) => renderer.render(cam, f / 60, { force: true });
-    await settle(renderer, renderer.device.queue, 8, draw);
+    await settle(renderer, renderer.device.queue, draw);
     const timed = await counter.time(renderer.device.queue, frames, (f) => draw(f + 8));
     const stats = await rt.readStats();
     rt.dispose(); renderer.dispose();
@@ -1263,8 +1263,8 @@ try {
   console.log(sub);
   const g3v = b3Gelatin.ok ? b3Gelatin.views?.overview : null;
   const t3v = b3Three.ok ? b3Three.views?.overview : null;
-  console.log(`   Gelatin 4 (2-Cascade CSM + Triplanar PBR)         ${g3v ? `${g3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(g3v.uncappedFps)}fps) visClusters=${g3v.stats.visibleClusters}` : 'FAIL: ' + (b3Gelatin.gpuError || b3Gelatin.error)}`);
-  console.log(`   Three.js r187 (PCF Shadow + PBR Texture)          ${t3v ? `${t3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(t3v.uncappedFps)}fps) clusters=${t3v.pipelineInfo.clusters}` : 'FAIL: ' + (b3Three.gpuError || b3Three.error)}`);
+  console.log(`   Gelatin 4 (two sun shadow maps, one picture)        ${g3v ? `${g3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(g3v.uncappedFps)}fps) visClusters=${g3v.stats.visibleClusters}` : 'FAIL: ' + (b3Gelatin.gpuError || b3Gelatin.error)}`);
+  console.log(`   Three.js r187 (one shadow map, one picture)        ${t3v ? `${t3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(t3v.uncappedFps)}fps) clusters=${t3v.pipelineInfo.clusters}` : 'FAIL: ' + (b3Three.gpuError || b3Three.error)}`);
 
   }
 
