@@ -371,8 +371,35 @@ test('a new kind of material is compiled once, in the background, and left out u
   assert.deepEqual(seen().sort(), [...ids].sort());
   assert.ok(wanted > 0, 'the owner is told to draw again');
   assert.equal(now.length, 0, 'nothing is compiled in the middle of a frame');
-  assert.equal(new Set(made.map((x) => JSON.stringify([x.vertex.module.code, x.vertex.entryPoint, x.fragment?.entryPoint, x.primitive, x.depthStencil]))).size, made.length);
-  assert.ok(made.length <= 5, `${made.length} pipelines for two materials`);
+  assert.equal(new Set(made.map((x) => JSON.stringify([x.vertex.module.code, x.vertex.entryPoint, x.fragment?.entryPoint, x.primitive, x.depthStencil, x.fragment?.constants]))).size, made.length);
+  const full = made.filter((x) => !x.fragment?.constants);
+  assert.ok(full.length <= 5, `${full.length} pipelines for two materials`);
+  r.dispose();
+});
+
+test('a scene is drawn with the full surface shader until one with only what it uses is there, and that one only ever gains', async () => {
+  const r = await open({ environment: { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, shadowStrength: 0 }, materials: [{ id: 'red', color: '#c00' }], objects: [{ id: 'a', mesh: BOX, material: 'red' }] });
+  const d = devices.at(-1), asked = d.createRenderPipelineAsync, made = [];
+  d.createRenderPipelineAsync = (x) => { made.push(x.fragment?.constants); return asked(x); };
+  const uses = () => {
+    log.calls.length = 0; frame(r);
+    const { constants } = log.calls.find((c) => c.pipeline?.d.fragment?.entryPoint === 'fs_pbr').pipeline.d.fragment;
+    return constants ? Object.keys(constants).filter((k) => constants[k]).map((k) => k.slice(3)).join(' ') : 'everything';
+  };
+  assert.equal(uses(), 'SKY');
+  r.setLights([{ type: 'point', pos: [0, 2, 0], color: [1, 1, 1], intensity: 5, range: 9 }]);
+  assert.equal(uses(), 'everything', 'the lamp shows at once');
+  await r.whenTexturesReady();
+  assert.equal(uses(), 'SKY LAMPS');
+  r.setLights([]); const before = made.length;
+  assert.equal(uses(), 'SKY LAMPS', 'a lamp that goes out builds nothing');
+  assert.equal(made.length, before);
+  r.updateMaterial('red', { clearcoat: 1, anisotropy: 0.5, baseColorTexture: PICTURES[2] });
+  await r.whenTexturesReady(); frame(r); await r.whenTexturesReady();
+  assert.equal(uses(), 'SKY LAMPS ANISO COAT PICTURES');
+  await r.setScene({ environment: 'studio', objects: [{ id: 'a', mesh: BOX }] }); frame(r); await r.whenTexturesReady();
+  assert.match(uses(), /^STUDIO BOXES/, 'a new scene starts again');
+  assert.deepEqual(log.errors, []);
   r.dispose();
 });
 

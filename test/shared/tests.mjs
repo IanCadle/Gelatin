@@ -107,7 +107,7 @@ export const tests = {
     return { ok: a > 500 && near(a, b, a * .02), why: `area far ${a}, near ${b} (must match)` };
   },
   // Half a pixel up, so that it does not lie between two rows and colour both by half.
-  async lines(E) { await E.scene({ env: flat, objects: [] }); E.cam(V([0, 0, 5])); E.prim('line', { points: [[-1, .006, 0], [1, .006, 0]], color: [1, 0, 0] }); const n = (await E.shot(4)).count(isRed); return { ok: n > 100, why: `${n} line pixels` }; },
+  async lines(E) { await E.scene({ env: flat, objects: [] }); E.cam(V([0, 0, 5])); await E.prim('line', { points: [[-1, .006, 0], [1, .006, 0]], color: [1, 0, 0] }); const n = (await E.shot(4)).count(isRed); return { ok: n > 100, why: `${n} line pixels` }; },
 
   // ---------- shadows ----------
   shadow_in_view: (E) => shadow(E, {}, [0, 7, 12], [2, 0, 0]),

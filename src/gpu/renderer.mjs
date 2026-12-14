@@ -11,6 +11,7 @@ import { homeOf, MaterialTextures } from './material-textures.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { BLEND, Pipelines, shaderProblem } from './pipelines.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
+import { traitBits } from './pbr-include.mjs';
 import { AOV_MODES, BLOOM_UNIFORM_BYTES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders.mjs';
 
 const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
@@ -45,7 +46,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._settings = { environment: normalizeEnvironment(opts.environment), lights: [], aov: AOV_MODES.beauty, msaa: 4, ssao: true, ssgi: true, ssr: false, taa: false, shadows: true, shadowSize: 1536 };
     this.opts = {};
     this._readOptions(opts);
-    this._passes = Object.fromEntries(KINDS.map((k) => [k, new Map()]));
+    this._passes = Object.fromEntries(KINDS.map((k) => [k, new Map()])); this._passCount = 0;
     this._shadowBounds = new Map();
     this._textures = this._pipes = null;
     this._rt = {}; this._bg = {};
@@ -462,7 +463,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     }
     const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
     const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
-    let pipeline = desc.pipeline ?? null, own = null, module = null, problem = null;
+    let pipeline = desc.pipeline ?? null, own = null, module = null, problem = null, described = null;
     if (desc.wgsl && !pipeline) {
       d.pushErrorScope?.('validation');
       module = d.createShaderModule({ code: desc.wgsl });
@@ -474,12 +475,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
           : { depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite), depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal' };
         const entry = { render: ['vs_main', 'fs_main'], shadow: ['vs_shadow', null], pick: ['vs_pick', 'fs_pick'] }[kind], fragment = desc.fragmentEntry ?? entry[1];
-        pipeline = d.createRenderPipeline({
+        described = {
           layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
           ...(fragment ? { fragment: { module, entryPoint: fragment, targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', blend }] } } : {}),
           primitive: { topology: desc.topology ?? 'triangle-list', cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
           depthStencil: { format: 'depth32float', ...depth }, ...(kind === 'render' ? { multisample: desc.multisample ?? { count: this._settings.msaa } } : {}),
-        });
+        };
+        pipeline = d.createRenderPipeline(described);
       }
       // A shader without resources of its own has no such group.
       if (!own) try { own = pipeline.getBindGroupLayout(first ? 1 : 0); } catch { own = null; }
@@ -487,7 +489,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       problem = shaderProblem(d, module);
     }
     const entry = {
-      id: desc.id, kind, desc, pipeline, bindGroupLayout: own, broken: false, stage: desc.stage === 'transparent' ? 'transparent' : 'postOpaque', depthWrite: Boolean(desc.depthWrite),
+      id: desc.id, kind, desc, pipeline, described, serial: ++this._passCount, bindGroupLayout: own, broken: false, stage: desc.stage === 'transparent' ? 'transparent' : 'postOpaque', depthWrite: Boolean(desc.depthWrite),
       includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
       updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
       resources: desc.createResources?.({
@@ -579,6 +581,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       this._has('ssr') ? e.ssrStrength : 0, taa ? (this._taaReset ? 1 : 0.1) : 0, jx, jy,
     ], 312);
     this.device.queue.writeBuffer(this._frameBuffer, 0, this._frameData);
+    // Only ever more, until the next scene: a light that blinks must not have shaders built over and over.
+    const studio = e.preset === 'studio';
+    this._world.traits |= traitBits({
+      STUDIO: studio, SKY: !studio, BOXES: studio && e.softboxes.some((b) => b.intensity > 0), HDRI: hdri, CLOUDS: e.cloudCoverage > 0, FOG: e.fogDensity > 0, SHADOW: shadow > 0,
+      LAMPS: s.lights.length, MANY_LAMPS: s.lights.length > MAX_UNIFORM_LIGHTS, LAMP_SHADOWS: this._localShadows, VIEWS: s.aov !== 0,
+    });
     this._farTexel = (2 * wide.radius) / Math.max(this._shadowSize, 256);
     return eye;
   }
@@ -692,6 +700,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     };
     const custom = this._working('render'), computes = this._working('compute');
     for (const c of [...computes, ...custom]) c.updateUniforms?.({ ...ctx, resources: c.resources });
+    for (const c of custom) w.traits |= c.desc.traits?.() ?? 0;
+    pipes.traits = w.traits;
     let calls = 0, triangles = w.triangles;
 
     for (const c of computes) {
@@ -725,7 +735,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const drawCustom = (pass, stage, depthWrite) => {
       for (const c of custom) {
         if (c.stage !== stage || (depthWrite !== undefined && c.depthWrite !== depthWrite)) continue;
-        pass.setPipeline(c.pipeline);
+        // A pass that shades with materialTraits() in mind can do without what the scene does not use.
+        pass.setPipeline(c.desc.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline);
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
         c.draw?.(pass, { ...ctx, pipeline: c.pipeline, resources: c.resources }); calls++;
       }
@@ -743,7 +754,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       solid.drawIndexedIndirect(c.draw, 0); triangles += Math.round((c.mesh.count / 3) * c.visible);
     });
     drawCustom(solid, 'postOpaque', true);
-    solid.setPipeline(pipes.get('sky')); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++;
+    solid.setPipeline(pipes.trimmed('sky', pipes.get('sky'), pipes.described.sky)); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++;
     drawCustom(solid, 'postOpaque', false);
     solid.end();
 

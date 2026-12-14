@@ -59,7 +59,8 @@ export async function make(stage, o = {}, backend = 'webgpu') {
     canvas: () => v.canvas, device: () => (only('device'), r.device), setTAA: (b) => v.setTAA(b),
     viewport(c, x, y, w, h) { only('second view'); live(v.setViews([{ rect: [0, 0, 1, 1] }, { rect: [x / W, y / H, w / W, h / H], camera: pose(c) }]), 'viewer.setViews'); },
     renderTarget(id, c) { const t = v.renderToTexture(pose(c), { width: 256, height: 256 }); live(Boolean(t) && v.setTexture(id, 'baseColorTexture', t), 'viewer.renderToTexture and setTexture'); },
-    prim(k, p) { if (k !== 'line') throw new Unsupported(`no ${k} primitive`); live(v.drawLines('lines', p.points, { color: p.color }), 'viewer.drawLines'); },
+    // The shader for lines is built when the first one is drawn, and a frame does not wait for it.
+    async prim(k, p) { if (k !== 'line') throw new Unsupported(`no ${k} primitive`); live(v.drawLines('lines', p.points, { color: p.color }), 'viewer.drawLines'); e.draw(); await v.whenTexturesReady(); },
     async glb(url, o2 = {}) {
       const { loadGLB } = await import(R + 'gltf/index.mjs'), a = await loadGLB(url);
       Object.assign(a.scene.environment ??= {}, { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunDir: [.3, .8, .5], sunIntensity: 3, ambientIntensity: .6, shadowStrength: 0, skyZenith: [.25, .3, .4], skyHorizon: [.25, .3, .4], groundColor: [.25, .3, .4] });

@@ -1,6 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. A pipeline is compiled when something first needs it.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
 import { extractFieldUniforms } from './field-uniforms.mjs';
+import { traitConstants } from './pbr-include.mjs';
 import {
   SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_RANGE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
   WATER_WGSL, GLASS_WGSL, GLASS_SKINNED_WGSL, CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,
@@ -185,7 +186,8 @@ export class Pipelines {
   constructor(device, { msaa, swapFormat, onReady = () => {} }) {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat;
     this.layouts = createLayouts(device); this.described = describePipelines(device, this.layouts, msaa, swapFormat);
-    this.ready = new Map(); this.building = new Map(); this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
+    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; // -1: everything
+    this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
   /** Compile these in the background. Rejects when one fails, after saying so. */
@@ -214,8 +216,25 @@ export class Pipelines {
   /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
   use(k) {
     const p = this.ready.get(k);
-    if (!p && !this.building.has(k)) this.start([k]);
-    return p ?? null;
+    if (p) return this.trimmed(k, p, this.described[k]);
+    if (!this.building.has(k)) this.start([k]);
+    return null;
+  }
+
+  /**
+   * `full` with only what the scene uses of the surface shader (`traits`), or `full` itself until that has been compiled. `name` is
+   * its own, and `describe()` says how `full` was made.
+   */
+  trimmed(name, full, describe) {
+    const id = `${name} ${this.traits}`, known = this.small.get(id);
+    if (known) return known;
+    this.small.set(id, full);
+    const desc = describe();
+    if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
+    this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+      .then((made) => { this.small.set(id, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .finally(() => this.building.delete(id)));
+    return full;
   }
 
   /** Resolves when nothing is being compiled any more. */

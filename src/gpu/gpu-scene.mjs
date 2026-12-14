@@ -5,6 +5,7 @@ import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp
 import { extractFieldUniforms, packUniforms } from './field-uniforms.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
 import { packMaterialGpu, packMaterialExt } from './material-pack.mjs';
+import { materialTraits } from './pbr-include.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders.mjs';
 import { RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
 
@@ -109,6 +110,7 @@ export class GpuScene extends LiveScene {
     this.instances = new Mirror(device, RENDER_INSTANCE_BYTES, this.storageUsage, Math.ceil(list.length * 1.5) + 32);
     this.groups = new Map(); this.skinned = []; this.lists = null; this.triangles = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
+    this.traits = 0; // what this scene has used of the surface shader so far, see traitBits()
     /** Shaders and pictures still on their way. A load waits for them; live edits do not. */
     this.waits = new Set();
 
@@ -221,7 +223,9 @@ export class GpuScene extends LiveScene {
   }
 
   writeMaterial(m) {
-    packMaterialGpu(m.look, this.materials.f32, (m.slot * MATERIAL_GPU_BYTES) / 4, { images: m.images, customLayerMap: this.baker.customLayerMap });
+    const at = (m.slot * MATERIAL_GPU_BYTES) / 4;
+    packMaterialGpu(m.look, this.materials.f32, at, { images: m.images, customLayerMap: this.baker.customLayerMap });
+    this.traits |= materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph));
     packMaterialExt(m.look, this.materialExt.f32, (m.slot * EXT_BYTES) / 4);
     this.materials.touch(m.slot); this.materialExt.touch(m.slot);
   }

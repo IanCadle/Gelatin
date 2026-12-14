@@ -71,12 +71,12 @@ fn glowMap(uExt:bool,lu:u32,q:TexUv)->vec3f{if(uExt){return textureSampleGrad(ex
 fn evalPbrCore(i:MeshVsOut,ff:bool,isBlend:bool,holes:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let d0=vec4f(ux,uy);let d1=vec4f(dpdx(i.uv1),dpdy(i.uv1));let m=materials[i.materialId];
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(Ng0,-Ng0,!ff&&m.windFlags.z>0.5);
-let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;
+let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;
 let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
 let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);
 var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,1.0);var N=Ng;var tre=vec3f(0.0);let glows=ht&&(mf&2u)!=0u;
 if(ht){let tB=slotUv(i,us,d0,d1,0u);var tN=tB;var tM=tB;var tO=tB;if(uvMask(i.materialId)!=0u){tN=slotUv(i,us,d0,d1,1u);tM=slotUv(i,us,d0,d1,2u);tO=slotUv(i,us,d0,d1,3u);}
-if(tw<0.01){let t=uvMaps(mf,lu,tB,tN,tM,tO);ta=t.a;to=t.o;N=safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng);}
+if(!G4_TRIPLANAR||tw<0.01){let t=uvMaps(mf,lu,tB,tN,tM,tO);ta=t.a;to=t.o;N=safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng);}
 else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let sg=select(vec3f(-1.0),vec3f(1.0),Ng>=vec3f(0.0));
 var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);
 var rt=array<vec3f,3>(vec3f(0.0,0.0,-sg.x),vec3f(1.0,0.0,0.0),vec3f(sg.z,0.0,0.0));var dn=array<vec3f,3>(vec3f(0.0,-1.0,0.0),vec3f(0.0,0.0,sg.y),vec3f(0.0,-1.0,0.0));
