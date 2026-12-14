@@ -110,41 +110,62 @@ function readNode(raw, id, report, diagnostics) {
 }
 
 // ---------------------------------------------------------------------------
-// Order
+// Order — integer-ID iterative Tarjan SCC
 // ---------------------------------------------------------------------------
 /**
- * Groups of keys that depend on each other in a circle, dependencies first (Tarjan). A key outside any circle is a
- * group of one. Iterative, because a tall stack of objects is a long chain.
+ * Strongly connected components of integer vertices `0..count-1`, dependencies first (Tarjan).
+ * Iterative and typed-array backed so tall stacks of thousands of objects never overflow or allocate Maps.
  */
-function dependencyGroups(keys, dependsOn) {
-  const order = new Map(), low = new Map(), open = new Set(), stack = [], groups = [];
-  for (const root of keys) {
-    if (order.has(root)) continue;
-    const walk = [];
-    const enter = (key) => {
-      order.set(key, order.size);
-      low.set(key, order.get(key));
-      stack.push(key);
-      open.add(key);
-      walk.push({ key, next: dependsOn(key)[Symbol.iterator]() });
-    };
-    enter(root);
-    while (walk.length > 0) {
-      const { key, next } = walk[walk.length - 1];
-      const step = next.next();
-      if (!step.done) {
-        if (!order.has(step.value)) enter(step.value);
-        else if (open.has(step.value)) low.set(key, Math.min(low.get(key), order.get(step.value)));
+function dependencyGroupsInt(count, adj) {
+  const order = new Int32Array(count).fill(-1);
+  const low = new Int32Array(count);
+  const onStack = new Uint8Array(count);
+  const stack = new Int32Array(count);
+  const walkNode = new Int32Array(count);
+  const walkPos = new Int32Array(count);
+  let nextOrder = 0, stackLen = 0, walkLen = 0;
+  const groups = [];
+  for (let root = 0; root < count; root++) {
+    if (order[root] !== -1) continue;
+    order[root] = low[root] = nextOrder++;
+    stack[stackLen++] = root;
+    onStack[root] = 1;
+    walkNode[walkLen] = root;
+    walkPos[walkLen] = 0;
+    walkLen++;
+    while (walkLen > 0) {
+      const top = walkLen - 1;
+      const u = walkNode[top];
+      const edges = adj[u];
+      const pos = walkPos[top];
+      if (edges && pos < edges.length) {
+        walkPos[top] = pos + 1;
+        const v = edges[pos];
+        if (order[v] === -1) {
+          order[v] = low[v] = nextOrder++;
+          stack[stackLen++] = v;
+          onStack[v] = 1;
+          walkNode[walkLen] = v;
+          walkPos[walkLen] = 0;
+          walkLen++;
+        } else if (onStack[v] && order[v] < low[u]) {
+          low[u] = order[v];
+        }
         continue;
       }
-      walk.pop();
-      if (walk.length > 0) {
-        const parent = walk[walk.length - 1].key;
-        low.set(parent, Math.min(low.get(parent), low.get(key)));
+      walkLen--;
+      if (walkLen > 0) {
+        const parent = walkNode[walkLen - 1];
+        if (low[u] < low[parent]) low[parent] = low[u];
       }
-      if (low.get(key) !== order.get(key)) continue;
-      const group = stack.splice(stack.lastIndexOf(key)).reverse();
-      for (const member of group) open.delete(member);
+      if (low[u] !== order[u]) continue;
+      const group = [];
+      while (true) {
+        const w = stack[--stackLen];
+        onStack[w] = 0;
+        group.push(w);
+        if (w === u) break;
+      }
       groups.push(group);
     }
   }
@@ -157,35 +178,67 @@ const targetsOf = (r) => Object.values(r.refs).map((at) => at.nodeId).filter((id
  * Drop rules that place things in a circle, and report them. Positions are followed axis by axis, so lining up A with
  * B in x and B with A in z is fine. Rules that only turn their subject, or only look, place nothing.
  */
-function dropCircles(rules, ids, conflict) {
-  const fixed = new Set(rules.filter((r) => r.pin && r.row === PIN_RULES.world && r.c.lock !== false).map((r) => r.subject));
-  const edges = new Map();
-  const key = (id, axis) => `${axis}${id}`;
-  const turning = new Set(rules.filter((r) => r.row.turn).map((r) => r.subject));
+function dropCircles(rules, ids, idToIdx, conflict) {
+  const n = ids.length;
+  const fixed = new Uint8Array(n);
+  const turning = new Uint8Array(n);
+  for (const r of rules) {
+    if (r.pin && r.row === PIN_RULES.world && r.c.lock !== false) fixed[r.subjectIdx] = 1;
+    if (r.row.turn) turning[r.subjectIdx] = 1;
+  }
+  const adj = new Array(n * 3);
   const linksOf = (r) => {
-    if (!r.row.claim || fixed.has(r.subject) || (r.row.targetAxes && turning.has(r.target.id))) return [];
-    return r.row.axes(r).flatMap((i) => targetsOf(r)
-      .flatMap((id) => (r.row.sameAxis ? [i] : [0, 1, 2]).map((k) => [key(r.subject, i), key(id, k)])));
+    if (!r.row.claim || fixed[r.subjectIdx] || (r.row.targetAxes && r.targetIdx >= 0 && turning[r.targetIdx])) return [];
+    const axes = r.row.axes(r);
+    const out = [];
+    for (let ai = 0; ai < axes.length; ai++) {
+      const i = axes[ai];
+      const from = r.subjectIdx * 3 + i;
+      for (let ti = 0; ti < r.targetIndices.length; ti++) {
+        const tIdx = r.targetIndices[ti];
+        if (r.row.sameAxis) {
+          out.push([from, tIdx * 3 + i]);
+        } else {
+          out.push([from, tIdx * 3], [from, tIdx * 3 + 1], [from, tIdx * 3 + 2]);
+        }
+      }
+    }
+    return out;
   };
   for (const r of rules) {
-    for (const [from, to] of linksOf(r)) {
-      if (!edges.has(from)) edges.set(from, []);
-      edges.get(from).push(to);
+    const links = linksOf(r);
+    for (let i = 0; i < links.length; i++) {
+      const [from, to] = links[i];
+      if (!adj[from]) adj[from] = [to];
+      else adj[from].push(to);
     }
   }
-  const circleOf = new Map();
-  for (const group of dependencyGroups(ids.flatMap((id) => [0, 1, 2].map((i) => key(id, i))), (k) => edges.get(k) ?? [])) {
-    if (group.length > 1) for (const k of group) circleOf.set(k, group);
+  const circleId = new Int32Array(n * 3).fill(-1);
+  const circleNodes = [];
+  for (const group of dependencyGroupsInt(n * 3, adj)) {
+    if (group.length <= 1) continue;
+    const cid = circleNodes.length;
+    const nodeSet = new Set();
+    for (let i = 0; i < group.length; i++) {
+      circleId[group[i]] = cid;
+      nodeSet.add(ids[(group[i] / 3) | 0]);
+    }
+    circleNodes.push([...nodeSet].sort());
   }
   return rules.filter((r) => {
-    const link = linksOf(r).find(([from, to]) => circleOf.has(from) && circleOf.get(from) === circleOf.get(to));
-    if (!link) return true;
-    const nodes = [...new Set(circleOf.get(link[0]).map((k) => k.slice(1)))].sort();
-    conflict(r, 'CONSTRAINT_CYCLE', {
-      nodes,
-      message: `${r.label} is part of a circle: the positions of ${listed(nodes.map((id) => `"${id}"`))} all wait for each other`,
-    });
-    return false;
+    const links = linksOf(r);
+    for (let i = 0; i < links.length; i++) {
+      const cid = circleId[links[i][0]];
+      if (cid >= 0 && cid === circleId[links[i][1]]) {
+        const nodes = circleNodes[cid];
+        conflict(r, 'CONSTRAINT_CYCLE', {
+          nodes,
+          message: `${r.label} is part of a circle: the positions of ${listed(nodes.map((id) => `"${id}"`))} all wait for each other`,
+        });
+        return false;
+      }
+    }
+    return true;
   });
 }
 
@@ -194,18 +247,30 @@ function dropCircles(rules, ids, conflict) {
  * counts, so the order is always clear; ground that has a ground rule itself stands on ground without rules.
  */
 function findGrounds(rules, s) {
-  const all = [...s.nodes.values()].filter((n) => n.isGround);
+  const all = s.nodesByIdx.filter((n) => n.isGround);
   if (typeof s.env.sampleHeight === 'function' || all.length === 0) return;
-  const rulesOf = Map.groupBy(rules, (r) => r.subject), known = new Map();
-  const isBase = (id) => {
-    if (!known.has(id)) {
-      known.set(id, false);
-      known.set(id, s.nodes.get(id).isGround === true && (rulesOf.get(id) ?? []).every((r) => targetsOf(r).every(isBase)));
-    }
-    return known.get(id);
+  const nCount = s.nodesByIdx.length;
+  const rulesOfIdx = new Array(nCount);
+  for (const r of rules) {
+    if (!rulesOfIdx[r.subjectIdx]) rulesOfIdx[r.subjectIdx] = [r];
+    else rulesOfIdx[r.subjectIdx].push(r);
+  }
+  const state = new Int8Array(nCount); // 0 = unknown, 1 = false, 2 = true
+  const isBase = (idx) => {
+    if (state[idx] !== 0) return state[idx] === 2;
+    state[idx] = 1;
+    const ok = s.nodesByIdx[idx].isGround === true &&
+      (rulesOfIdx[idx] ?? []).every((r) => r.targetIndices.every(isBase));
+    state[idx] = ok ? 2 : 1;
+    return ok;
   };
-  const base = all.filter((n) => isBase(n.id)), fixed = base.filter((n) => !rulesOf.has(n.id));
-  for (const r of rules) if (r.kind === 'ground' || Object.values(r.refs).some((at) => at.point?.[1] === null)) r.grounds = known.get(r.subject) ? fixed : base;
+  const base = all.filter((n) => isBase(s.idToIdx.get(n.id)));
+  const fixed = base.filter((n) => !rulesOfIdx[s.idToIdx.get(n.id)]);
+  for (const r of rules) {
+    if (r.kind === 'ground' || Object.values(r.refs).some((at) => at.point?.[1] === null)) {
+      r.grounds = state[r.subjectIdx] === 2 ? fixed : base;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,44 +308,63 @@ function soften({ way, normal }) {
   return steep > 2.8 ? vec3.add(way, vec3.scale(lean, 2.8 / steep)) : normal;
 }
 
+const isPositionDependentClaim = (r) =>
+  r.kind === 'against' || r.kind === 'ground' || (r.kind === 'on' && !r.c.socket);
+
 /**
  * Move a node to where its rules want it: first every plane a rule holds, by priority, then the defaults for what is
  * left free. Heights and contacts depend on where along a surface the node ends up, so this repeats until it stays.
  */
-function settlePosition(n, ready, s) {
-  const home = s.home.get(n.id);
+function settlePosition(n, home, ready, s) {
+  let posDependent = false;
+  for (let i = 0; i < ready.length; i++) {
+    if (isPositionDependentClaim(ready[i])) { posDependent = true; break; }
+  }
   for (let pass = 0; ; pass++) {
     s.effort += ready.length;
     const meeting = meetingPoint();
     const at = [null, null, null], won = [];
-    for (const r of ready) {
+    for (let ri = 0; ri < ready.length; ri++) {
+      const r = ready[ri];
       const claim = r.row.claim?.(r, n, s);
       if (!claim) continue;
-      for (const i of [0, 1, 2]) at[i] ??= claim.at[i];
-      for (const plane of planesOf(r, claim, n)) {
+      if (at[0] === null && claim.at[0] !== null && claim.at[0] !== undefined) at[0] = claim.at[0];
+      if (at[1] === null && claim.at[1] !== null && claim.at[1] !== undefined) at[1] = claim.at[1];
+      if (at[2] === null && claim.at[2] !== null && claim.at[2] !== undefined) at[2] = claim.at[2];
+      const planes = planesOf(r, claim, n);
+      for (let pi = 0; pi < planes.length; pi++) {
+        const plane = planes[pi];
         const normal = soften(plane);
         if (meeting.add(normal, vec3.dot(normal, n.pos) + plane.step, 0.01)) won.push({ r, way: plane.way });
       }
     }
     const held = meeting.held.map((h) => h.way);
-    for (const i of [0, 2, 1]) meeting.add(unit(i), at[i] ?? home.pos[i], 0.3);
+    meeting.add(unit(0), at[0] ?? home.pos[0], 0.3);
+    meeting.add(unit(2), at[2] ?? home.pos[2], 0.3);
+    meeting.add(unit(1), at[1] ?? home.pos[1], 0.3);
     const before = n.pos;
-    n.pos = meeting.point();
-    derive(n);
-    // A limit only for rules that keep undoing each other. What they miss is reported by the check.
-    if (vec3.dist(before, n.pos) < 1e-10 || pass === 50) return { won, held };
+    const nextPos = meeting.point();
+    const moved = Math.hypot(nextPos[0] - before[0], nextPos[1] - before[1], nextPos[2] - before[2]);
+    if (moved > 0) {
+      n.pos = nextPos;
+      derive(n);
+    }
+    // Linear/constant claims settle in one exact pass; contact/ground claims iterate until fixed point.
+    if (!posDependent || moved < 1e-10 || pass === 50) return { won, held };
   }
 }
 
-/** Put one node where its rules want it, given where everything it refers to is now. Returns how far it moved. */
-function place(n, rules, s) {
-  const before = [...n.matrix, ...n.size];
-  const home = s.home.get(n.id);
+/** Put one node where its rules want it, given where everything it refers to is now. Returns { moved, needsMore }. */
+function place(idx, rules, s) {
+  const n = s.nodesByIdx[idx];
+  const home = s.homeByIdx[idx];
+  const prevMat = new Float64Array(n.matrix);
+  const prevSize0 = n.size[0], prevSize1 = n.size[1], prevSize2 = n.size[2];
   const ready = rules.filter((r) => !isMissingSocket(r, s));
 
   const o = { own: [...home.rot], held: [null, null, null], frame: null, slope: null, flush: null };
   n.kinematics = null;
-  for (const r of ready) r.row.turn?.(r, n, s, o);
+  for (let i = 0; i < ready.length; i++) ready[i].row.turn?.(ready[i], n, s, o);
   if (o.flush !== null && !o.frame && !o.held[1]) o.own[1] = o.flush;
   if (home.keepsRotation) n.rot = [...home.rot];
   else if (o.frame) n.rot = eulerOf(compose(o.frame, rotationOf(o.own)));
@@ -288,45 +372,143 @@ function place(n, rules, s) {
   else n.rot = o.own;
   derive(n);
 
-  const { won, held } = settlePosition(n, ready, s);
+  const { won, held } = settlePosition(n, home, ready, s);
   const pushes = ready.filter((r) => r.row.push);
   // Moving clear of one thing can bring it too close to another.
-  for (let k = 0, moved = pushes.length > 0; moved && k < 8; k++) {
-    moved = false;
+  let pushMoved = false;
+  let pushK = 0;
+  for (pushK = 0, pushMoved = pushes.length > 0; pushMoved && pushK < 8; pushK++) {
+    pushMoved = false;
     s.effort += pushes.length;
-    for (const r of pushes) {
-      const step = r.row.push(r, n, held);
+    for (let i = 0; i < pushes.length; i++) {
+      const step = pushes[i].row.push(pushes[i], n, held);
       if (!step) continue;
       n.pos = vec3.add(n.pos, step);
       derive(n);
-      moved = true;
+      pushMoved = true;
     }
   }
-  s.holders.set(n.id, { position: won, turn: o.held });
-  return [...n.matrix, ...n.size].reduce((most, v, k) => Math.max(most, Math.abs(v - before[k])), 0);
+  s.holdersByIdx[idx] = { position: won, turn: o.held };
+  let most = Math.max(
+    Math.abs(n.size[0] - prevSize0),
+    Math.abs(n.size[1] - prevSize1),
+    Math.abs(n.size[2] - prevSize2),
+  );
+  const m = n.matrix;
+  for (let k = 0; k < 16; k++) {
+    const d = Math.abs(m[k] - prevMat[k]);
+    if (d > most) most = d;
+  }
+  return { moved: most, needsMore: pushMoved && pushK === 8 };
 }
 
 /**
- * Solve a group of nodes whose rules are all in. Normally that is one node, placed once. Where a turn depends on
- * where its own node ends up (a chair against a wall, facing a table), or two nodes face each other, position and
- * turn define each other, so they are followed until they agree.
+ * Solve a strongly connected group of integer node indices using a dirty bitset and reverse dependency adjacency.
+ * Normally that is one node, placed once. In multi-node coupled SCCs (facing each other, mutual avoidance), only
+ * nodes whose inputs actually changed are re-evaluated on subsequent passes until all dirty bits clear.
  */
-function settle(group, rulesOf, s, conflict) {
-  const rules = group.flatMap((id) => rulesOf.get(id) ?? []);
-  const step = () => group.reduce((most, id) => Math.max(most, place(s.nodes.get(id), rulesOf.get(id) ?? [], s)), 0);
-  let moved = step();
-  if (group.length === 1 && !rules.some((r) => r.row.aims?.(r.c))) return;
-  const limit = 100 + group.length;
-  for (let k = 0; moved > 1e-9; k++) {
-    if (k === limit || s.effort > s.maxEffort) {
-      const names = listed(group.map((id) => `"${id}"`).sort());
+function settle(group, rulesByIdx, dependentsByIdx, s, conflict) {
+  const gLen = group.length;
+  if (gLen === 1) {
+    const idx = group[0];
+    const uRules = rulesByIdx[idx];
+    if (!uRules || uRules.length === 0) return;
+    let res = place(idx, uRules, s);
+    if (!res.needsMore && !uRules.some((r) => r.row.aims?.(r.c))) return;
+    const limit = 101;
+    for (let k = 0; res.moved > 1e-9 || res.needsMore; k++) {
+      if (k === limit || s.effort > s.maxEffort) {
+        const id = s.ids[idx];
+        conflict(uRules[0], 'CONSTRAINT_CYCLE', {
+          nodes: [id],
+          message: `The rules on "${id}" never settle: each move changes what another rule asks for (${listed(uRules.map((r) => r.label))})`,
+        });
+        return;
+      }
+      res = place(idx, uRules, s);
+    }
+    return;
+  }
+
+  // Multi-node SCC: build local index map + local reverse adjacency + dirty bitset wave
+  const localOf = s.localScratch;
+  const selfAims = new Uint8Array(gLen);
+  const words = (gLen + 31) >>> 5;
+  let curDirty = new Uint32Array(words);
+  let nextDirty = new Uint32Array(words);
+
+  for (let li = 0; li < gLen; li++) {
+    const idx = group[li];
+    localOf[idx] = li;
+    const uRules = rulesByIdx[idx];
+    if (uRules && uRules.length > 0) {
+      curDirty[li >>> 5] |= 1 << (li & 31);
+      for (let ri = 0; ri < uRules.length; ri++) {
+        if (uRules[ri].row.aims?.(uRules[ri].c)) { selfAims[li] = 1; break; }
+      }
+    }
+  }
+
+  const localDeps = new Array(gLen);
+  for (let li = 0; li < gLen; li++) {
+    const rev = dependentsByIdx[group[li]];
+    if (!rev || rev.length === 0) { localDeps[li] = null; continue; }
+    const out = [];
+    for (let j = 0; j < rev.length; j++) {
+      const dli = localOf[rev[j]];
+      if (dli >= 0 && rulesByIdx[rev[j]]?.length > 0) out.push(dli);
+    }
+    localDeps[li] = out.length > 0 ? out : null;
+  }
+
+  const clearScratch = () => {
+    for (let li = 0; li < gLen; li++) localOf[group[li]] = -1;
+  };
+
+  const limit = 100 + gLen;
+  for (let k = 0; ; k++) {
+    let anyDirty = false;
+    for (let w = 0; w < words; w++) if (curDirty[w] !== 0) { anyDirty = true; break; }
+    if (!anyDirty) { clearScratch(); return; }
+    if (k > limit || s.effort > s.maxEffort) {
+      clearScratch();
+      const groupIds = group.map((idx) => s.ids[idx]);
+      const rules = group.flatMap((idx) => rulesByIdx[idx] ?? []);
+      const names = listed(groupIds.map((id) => `"${id}"`).sort());
       conflict(rules[0], 'CONSTRAINT_CYCLE', {
-        nodes: [...group].sort(),
+        nodes: [...groupIds].sort(),
         message: `The rules on ${names} never settle: each move changes what another rule asks for (${listed(rules.map((r) => r.label))})`,
       });
       return;
     }
-    moved = step();
+
+    nextDirty.fill(0);
+    for (let w = 0; w < words; w++) {
+      let bits = curDirty[w];
+      while (bits !== 0) {
+        const lsb = bits & -bits;
+        const bit = 31 - Math.clz32(lsb);
+        bits ^= lsb;
+        const li = (w << 5) + bit;
+        const idx = group[li];
+        const res = place(idx, rulesByIdx[idx], s);
+        if (res.moved > 1e-9 || res.needsMore) {
+          const deps = localDeps[li];
+          if (deps) {
+            for (let j = 0; j < deps.length; j++) {
+              const dli = deps[j];
+              nextDirty[dli >>> 5] |= 1 << (dli & 31);
+            }
+          }
+          if (selfAims[li] || res.needsMore) {
+            nextDirty[li >>> 5] |= 1 << (li & 31);
+          }
+        }
+      }
+    }
+    const tmp = curDirty;
+    curDirty = nextDirty;
+    nextDirty = tmp;
   }
 }
 
@@ -338,7 +520,7 @@ const nameOf = (way) => AXIS_NAMES.find((_, i) => Math.abs(way[i]) > 0.9999)
 
 /** Ask each rule whether the finished layout is what it wanted, looking only at what it controls. */
 function checkRule(r, s, conflict, diagnostics) {
-  const n = s.nodes.get(r.subject);
+  const n = s.nodesByIdx[r.subjectIdx];
   if (isMissingSocket(r, s)) {
     const at = Object.values(r.refs).find((ref) => anchorPosition(ref, s, r) === null);
     const known = Object.keys(s.nodes.get(at.nodeId).worldSockets);
@@ -350,7 +532,7 @@ function checkRule(r, s, conflict, diagnostics) {
   }
   // Authored numbers are rounded to about a millimetre, but a millimetre is a lot on a watch hand.
   const tolerance = Math.min(2e-3, Math.max(1e-5, 0.01 * Math.max(...n.worldBounds.size)));
-  const holders = s.holders.get(r.subject);
+  const holders = s.holdersByIdx[r.subjectIdx] ?? { position: [], turn: [] };
   const unsatisfied = ({ meters = 0, degrees = 0, text, tolerance: slack = tolerance }) => {
     if (meters <= slack && degrees <= 0.1) return;
     const by = [meters > slack && Number.isFinite(meters) ? `${meters.toFixed(4)}m` : null, degrees > 0.1 ? `${degrees.toFixed(2)} degrees` : null]
@@ -418,15 +600,35 @@ function checkPinClearances(pins, s, report) {
 
 const pairKey = (a, b) => JSON.stringify(a < b ? [a, b] : [b, a]);
 
+function bestSweepAxis(list) {
+  let sx = 0, sy = 0, sz = 0, sx2 = 0, sy2 = 0, sz2 = 0;
+  const inv = 1 / list.length;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i].worldBounds.center;
+    sx += c[0]; sy += c[1]; sz += c[2];
+    sx2 += c[0] * c[0]; sy2 += c[1] * c[1]; sz2 += c[2] * c[2];
+  }
+  const vx = sx2 * inv - (sx * inv) ** 2;
+  const vy = sy2 * inv - (sy * inv) ** 2;
+  const vz = sz2 * inv - (sz * inv) ** 2;
+  return vy > vx && vy >= vz ? 1 : vz > vx && vz > vy ? 2 : 0;
+}
+
 function checkOverlaps(nodes, skip, tolerance, report) {
   const rank = new Map(nodes.map((n, i) => [n, i])), found = [];
-  // Along x, only things that start before this one ends can touch it.
-  const solid = nodes.filter((n) => n.collidable !== false && !n.allowOverlap).sort((a, b) => a.worldBounds.min[0] - b.worldBounds.min[0]);
+  const solid = nodes.filter((n) => n.collidable !== false && !n.allowOverlap);
+  if (solid.length < 2) return;
+  const axis = bestSweepAxis(solid);
+  const a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+  const pad = tolerance != null && tolerance < 0 ? -tolerance : 0;
+  solid.sort((a, b) => a.worldBounds.min[axis] - b.worldBounds.min[axis]);
   for (let i = 0; i < solid.length; i++) {
     const { min, max } = solid[i].worldBounds;
-    for (let j = i + 1; j < solid.length && solid[j].worldBounds.min[0] < max[0]; j++) {
+    const limit = max[axis] + pad;
+    for (let j = i + 1; j < solid.length && solid[j].worldBounds.min[axis] < limit; j++) {
       const other = solid[j].worldBounds;
-      if (other.min[2] >= max[2] || other.max[2] <= min[2] || other.min[1] >= max[1] || other.max[1] <= min[1]) continue;
+      if (other.min[a1] >= max[a1] + pad || other.max[a1] <= min[a1] - pad ||
+          other.min[a2] >= max[a2] + pad || other.max[a2] <= min[a2] - pad) continue;
       const [a, b] = rank.get(solid[i]) < rank.get(solid[j]) ? [solid[i], solid[j]] : [solid[j], solid[i]];
       if (skip.has(pairKey(a.id, b.id))) continue;
       const hit = testObbOverlap(a.obb, b.obb, tolerance ?? overlapSlack(a.worldBounds, b.worldBounds));
@@ -462,7 +664,21 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     ...extra,
   });
 
-  const s = { nodes: new Map(), home: new Map(), holders: new Map(), swings: new Map(), surfaces: createSurfaces(), effort: 0, maxEffort: 200_000, env: env ?? {} };
+  const s = {
+    nodes: new Map(),
+    home: new Map(),
+    swings: new Map(),
+    surfaces: createSurfaces(),
+    effort: 0,
+    maxEffort: 200_000,
+    env: env ?? {},
+    ids: [],
+    idToIdx: new Map(),
+    nodesByIdx: [],
+    homeByIdx: [],
+    holdersByIdx: [],
+    localScratch: null,
+  };
   const list = Array.isArray(nodesInput) ? nodesInput : Object.entries(nodesInput ?? {}).map(([id, n]) => ({ ...n, id }));
   for (const [i, raw] of list.entries()) {
     if (typeof raw?.id !== 'string' || raw.id === '') {
@@ -475,6 +691,21 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
     const n = readNode(raw, raw.id, report, diagnostics);
     s.nodes.set(raw.id, n);
     s.home.set(raw.id, { pos: [...n.pos], rot: [...n.rot], placed: raw.pos != null, keepsRotation: false });
+  }
+
+  // Assign deterministic compact integer IDs 0..N-1 in sorted node-ID order.
+  const ids = [...s.nodes.keys()].sort();
+  const nCount = ids.length;
+  s.ids = ids;
+  s.nodesByIdx = new Array(nCount);
+  s.homeByIdx = new Array(nCount);
+  s.holdersByIdx = new Array(nCount);
+  s.localScratch = new Int32Array(nCount).fill(-1);
+  for (let i = 0; i < nCount; i++) {
+    const id = ids[i];
+    s.idToIdx.set(id, i);
+    s.nodesByIdx[i] = s.nodes.get(id);
+    s.homeByIdx[i] = s.home.get(id);
   }
 
   // Pins first, then rules by priority and content, so the order they were listed in cannot matter.
@@ -496,28 +727,61 @@ export function solveConstraints(nodesInput, constraints = [], pins = [], env = 
   });
   const all = [...pinList.filter((r) => r.subject !== null), ...ruleList];
   for (const r of all) {
+    r.subjectIdx = s.idToIdx.get(r.subject);
     r.target = s.nodes.get(r.refs.target?.nodeId);
-    r.home = s.home.get(r.subject);
+    r.targetIdx = r.refs.target?.nodeId !== undefined && r.refs.target?.nodeId !== null ? s.idToIdx.get(r.refs.target.nodeId) : -1;
+    r.targetIndices = targetsOf(r).map((id) => s.idToIdx.get(id));
+    r.home = s.homeByIdx[r.subjectIdx];
     r.grounds = [];
     if (r.pin && locksRotation(r.c)) r.home.keepsRotation = true;
   }
 
   findGrounds(all, s);
-  const ids = [...s.nodes.keys()].sort();
-  const rules = dropCircles(all, ids, conflict);
+  const rules = dropCircles(all, ids, s.idToIdx, conflict);
   s.maxEffort += 20 * rules.length;
-  const rulesOf = new Map();
-  const dependencies = new Map();
-  for (const r of rules) {
-    if (!rulesOf.has(r.subject)) {
-      rulesOf.set(r.subject, []);
-      dependencies.set(r.subject, []);
+
+  // Build integer-indexed rule lists, forward dependencies, and reverse dependent adjacency
+  const rulesByIdx = new Array(nCount);
+  const depsByIdx = new Array(nCount);
+  const dependentsByIdx = new Array(nCount);
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    const u = r.subjectIdx;
+    if (!rulesByIdx[u]) {
+      rulesByIdx[u] = [r];
+      depsByIdx[u] = [];
+    } else {
+      rulesByIdx[u].push(r);
     }
-    rulesOf.get(r.subject).push(r);
-    if (r.row.follows?.(r.c) !== false) dependencies.get(r.subject).push(...targetsOf(r), ...r.grounds.map((g) => g.id));
+    if (r.row.follows?.(r.c) !== false) {
+      const deps = depsByIdx[u];
+      for (let t = 0; t < r.targetIndices.length; t++) {
+        const v = r.targetIndices[t];
+        deps.push(v);
+        if (!dependentsByIdx[v]) dependentsByIdx[v] = [u];
+        else dependentsByIdx[v].push(u);
+      }
+      for (let g = 0; g < r.grounds.length; g++) {
+        const gv = s.idToIdx.get(r.grounds[g].id);
+        deps.push(gv);
+        if (!dependentsByIdx[gv]) dependentsByIdx[gv] = [u];
+        else dependentsByIdx[gv].push(u);
+      }
+    }
   }
-  for (const group of dependencyGroups(ids, (id) => dependencies.get(id) ?? [])) {
-    if (rulesOf.has(group[0])) settle(group, rulesOf, s, conflict);
+  // Deduplicate reverse adjacency deterministically so dirty propagation never visits duplicates
+  for (let v = 0; v < nCount; v++) {
+    const rev = dependentsByIdx[v];
+    if (rev && rev.length > 1) {
+      rev.sort((a, b) => a - b);
+      let w = 1;
+      for (let r = 1; r < rev.length; r++) if (rev[r] !== rev[w - 1]) rev[w++] = rev[r];
+      rev.length = w;
+    }
+  }
+
+  for (const group of dependencyGroupsInt(nCount, depsByIdx)) {
+    if (group.length > 1 || rulesByIdx[group[0]]) settle(group, rulesByIdx, dependentsByIdx, s, conflict);
   }
 
   for (const r of rules) checkRule(r, s, conflict, diagnostics);

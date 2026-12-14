@@ -37,6 +37,10 @@ export interface ParticleSystemOptions {
   twinkle?: number;
   /** Optional world-space Y floor plane for particle bounce (`null` disables floor bounce, default `null`). */
   floorY?: number | null;
+  /** Enable soft-particle depth fade against resolved opaque depth (or pass fade distance in metres). */
+  depthFade?: boolean | number;
+  /** Soft-particle depth fade distance in metres. */
+  depthFadeDistance?: number;
   autoAttach?: boolean;
 }
 
@@ -69,6 +73,8 @@ export interface ParticleSystemState {
   growOverLife: number;
   twinkle: number;
   floorY: number | null;
+  depthFade: boolean;
+  depthFadeDistance: number;
   pendingBurst: number;
 }
 
@@ -101,14 +107,59 @@ export interface ParticleSystemHandle {
 export type SpatialPanningModel = 'HRTF' | 'equalpower';
 export type SpatialDistanceModel = 'linear' | 'inverse' | 'exponential';
 
+export interface RoomAcousticsOptions {
+  enabled?: boolean;
+  dimensions?: NumericArray;
+  absorption?: number | NumericArray | { low: number; mid: number; high: number };
+  wetGain?: number;
+  rt60?: number | NumericArray | { low: number; mid: number; high: number };
+  earlyReflections?: boolean | number;
+  formula?: 'eyring' | 'sabine';
+  seed?: number | string;
+}
+
+export interface RoomAcousticsState {
+  enabled: boolean;
+  active: boolean;
+  formula: 'eyring' | 'sabine';
+  dimensions: Vec3;
+  volume: number;
+  surfaceArea: number;
+  absorption: Vec3;
+  rt60: number;
+  rt60Bands: { low: number; mid: number; high: number };
+  wetGain: number;
+  earlyReflections: number;
+  seed: number;
+  irLength: number;
+  sampleRate: number;
+}
+
+export interface AudioParamUpdateOptions {
+  immediate?: boolean;
+}
+
+export interface HrtfStats {
+  activeHrtf: number;
+  maxHrtfPanners: number;
+  equalpowerFallback: number;
+  totalEmitters: number;
+}
+
 export interface SpatialAudioOptions {
   audioContext?: AudioContext | null;
   masterGain?: number;
   panningModel?: SpatialPanningModel;
+  maxHrtfPanners?: number;
+  room?: RoomAcousticsOptions | null;
+  onError?: (err: Error) => void;
 }
 
 export interface SpatialEmitterOptions {
   pos?: NumericArray;
+  orientation?: NumericArray;
+  occlusion?: number;
+  reverbSend?: number;
   refDistance?: number;
   maxDistance?: number;
   rolloffFactor?: number;
@@ -130,6 +181,8 @@ export interface ToneOptions {
   attack?: number;
   release?: number;
   gain?: number;
+  when?: number;
+  syncOutputLatency?: boolean;
 }
 
 export interface PlayBufferOptions {
@@ -138,6 +191,8 @@ export interface PlayBufferOptions {
   gain?: number;
   offset?: number;
   duration?: number;
+  when?: number;
+  syncOutputLatency?: boolean;
 }
 
 export interface AudioPlaybackHandle {
@@ -146,14 +201,21 @@ export interface AudioPlaybackHandle {
   emitterId?: string;
   oscillator?: OscillatorNode;
   source?: AudioBufferSourceNode;
+  startTime?: number;
   stop(): void;
 }
 
 export interface SpatialEmitterHandle {
   readonly id: string;
   readonly pos: Vec3;
-  setPos(nextPos: NumericArray): boolean;
-  setGain(gain: number): void;
+  readonly orientation: Vec3;
+  readonly occlusion: number;
+  readonly reverbSend: number;
+  setPos(nextPos: NumericArray, opts?: AudioParamUpdateOptions): boolean;
+  setOrientation(dir: NumericArray, opts?: AudioParamUpdateOptions): boolean;
+  setOcclusion(amount: number, opts?: AudioParamUpdateOptions): boolean;
+  setReverbSend(amount: number, opts?: AudioParamUpdateOptions): boolean;
+  setGain(gain: number, opts?: AudioParamUpdateOptions): void;
   playTone(toneOpts?: ToneOptions): AudioPlaybackHandle;
   playBuffer(buffer: AudioBuffer, playOpts?: PlayBufferOptions): AudioPlaybackHandle;
   dispose(): boolean;
@@ -163,16 +225,28 @@ export interface SpatialAudioHandle {
   readonly supported: boolean;
   readonly context: AudioContext | null;
   readonly disposed: boolean;
-  setListener(pos: NumericArray, forward?: NumericArray, up?: NumericArray): { pos: Vec3; forward: Vec3; up: Vec3 };
+  setListener(pos: NumericArray, forward?: NumericArray, up?: NumericArray, opts?: AudioParamUpdateOptions): { pos: Vec3; forward: Vec3; up: Vec3 };
   createEmitter(id: string, opts?: SpatialEmitterOptions): SpatialEmitterHandle;
-  updateEmitterPos(id: string, pos: NumericArray): boolean;
+  updateEmitterPos(id: string, pos: NumericArray, opts?: AudioParamUpdateOptions): boolean;
+  setEmitterOrientation(id: string, dir: NumericArray, opts?: AudioParamUpdateOptions): boolean;
+  setEmitterOcclusion(id: string, amount: number, opts?: AudioParamUpdateOptions): boolean;
+  setEmitterReverbSend(id: string, amount: number, opts?: AudioParamUpdateOptions): boolean;
+  setRoomAcoustics(opts: RoomAcousticsOptions | null | false): RoomAcousticsState;
+  getRoomAcoustics(): RoomAcousticsState;
+  updateOcclusion(
+    raycastTarget: unknown,
+    opts?: { occludedAmount?: number; clearAmount?: number; epsilon?: number; mask?: number; ignore?: unknown; immediate?: boolean; raycast?: (...args: unknown[]) => unknown },
+  ): Record<string, number>;
+  getHrtfStats(): HrtfStats;
+  getLastError(): Error | null;
+  getOutputTime(): number;
   removeEmitter(id: string): boolean;
   getEmitter(id: string): Record<string, unknown> | null;
   playTone(idOrOpts: string | ToneOptions, toneOpts?: ToneOptions): AudioPlaybackHandle;
   playBuffer(id: string, audioBuffer: AudioBuffer, playOpts?: PlayBufferOptions): AudioPlaybackHandle;
-  setMasterGain(value: number): void;
-  resume(): Promise<boolean>;
-  suspend(): Promise<boolean>;
+  setMasterGain(value: number, opts?: AudioParamUpdateOptions): void;
+  resume(opts?: { throwOnError?: boolean }): Promise<boolean>;
+  suspend(opts?: { throwOnError?: boolean }): Promise<boolean>;
   getState(): {
     supported: boolean;
     state: AudioContextState | 'headless';

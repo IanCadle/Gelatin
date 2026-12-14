@@ -241,8 +241,13 @@ test('the second asset of a detailed mesh finds its own vertices', async () => {
     const bytes = (ball.stats.totalMeshlets + ring.stats.totalMeshlets) * 80;
     const buffer = [...device.live].find((b) => !before.has(b) && b.kind === 'buffer' && b.size === bytes);
     const words = new Uint32Array(buffer.mem.slice().buffer), first = ball.stats.totalMeshlets * 20;
-    assert.equal(words[first + 16] - ring.meshletDescriptorsU32[16], ball.triangleIndices.length);
-    assert.equal(words[first + 18] - ring.meshletDescriptorsU32[18], ball.vertexData.length / 12);
+    assert.equal(words[first + 14] - ring.clodDescriptors[14], ball.quantized.meshletVerts.length);
+    assert.equal(words[first + 15] - ring.clodDescriptors[15], ball.quantized.meshletTris.length);
+    const slabBytes = ((ball.quantized.vertexCount + ring.quantized.vertexCount) * 4 + ball.quantized.meshletVerts.length + ring.quantized.meshletVerts.length + ball.quantized.meshletTris.length + ring.quantized.meshletTris.length + (ball.stats.totalMeshlets + ring.stats.totalMeshlets) * 20) * 4;
+    const slabBuf = [...device.live].find((b) => !before.has(b) && b.kind === 'buffer' && b.size === slabBytes);
+    const slabWords = new Uint32Array(slabBuf.mem.slice().buffer);
+    const ringVertIdxOff = (ball.quantized.vertexCount + ring.quantized.vertexCount) * 4 + ball.quantized.meshletVerts.length;
+    assert.equal(slabWords[ringVertIdxOff] - ring.quantized.meshletVerts[0], ball.quantized.vertexCount);
     rt.dispose();
   });
 });

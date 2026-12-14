@@ -20,7 +20,15 @@ export function createPRNG(seed = 42) {
     range: (min, max) => min + (max - min) * next(),
     int: (min, max) => Math.floor(min + (max - min + 1) * next()),
     signed: () => next() * 2 - 1,
-    pick: (list) => list[Math.floor(next() * list.length)],
+    pick: (list, where = 'PRNG.pick') => {
+      if (!list || typeof list.length !== 'number') {
+        throw new Error(`[Gelatin4] ${where}: expected a non-empty array-like list, got ${list === null ? 'null' : typeof list}.`);
+      }
+      if (list.length === 0) {
+        throw new Error(`[Gelatin4] ${where}: cannot pick from an empty list.`);
+      }
+      return list[Math.floor(next() * list.length)];
+    },
     fork: (salt) => createPRNG(hashString(String(salt), state)),
   };
 }
@@ -39,14 +47,22 @@ export function stablePickId(semanticId) {
   return (hashString(String(semanticId ?? '')) & 0x00ffffff) || 1;
 }
 
+const MAX_PICK_IDS = 0x00ffffff;
+
 export function resolveUniquePickId(semanticId, usedSet = null, explicitPickId = null) {
   let pid = explicitPickId != null ? ((explicitPickId >>> 0) || 1) : stablePickId(semanticId);
   if (usedSet) {
     if (explicitPickId == null && usedSet.has(pid)) {
+      if (usedSet.size >= MAX_PICK_IDS) {
+        throw new Error(`[Gelatin4] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
+      }
       let probe = pid;
       do {
-        probe = (probe & 0x00ffffff) + 1;
-        if (probe > 0x00ffffff) probe = 1;
+        probe = (probe & MAX_PICK_IDS) + 1;
+        if (probe > MAX_PICK_IDS) probe = 1;
+        if (probe === pid) {
+          throw new Error(`[Gelatin4] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
+        }
       } while (usedSet.has(probe));
       pid = probe;
     }
@@ -69,6 +85,19 @@ export function canonicalJsonHash(obj) {
   return 'g4h:' + (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
 }
 
+let hexLut = null;
+function bytesToHex(bytes) {
+  if (!hexLut) {
+    hexLut = new Array(256);
+    for (let i = 0; i < 256; i++) hexLut[i] = i.toString(16).padStart(2, '0');
+  }
+  const n = bytes.length;
+  let out = '';
+  // Chunk string concatenation to stay O(N) without huge intermediate arrays.
+  for (let i = 0; i < n; i++) out += hexLut[bytes[i]];
+  return out;
+}
+
 export function stableStringify(val, tagSpecial = false) {
   if (val === undefined) return 'undefined';
   if (typeof val === 'number') {
@@ -84,6 +113,13 @@ export function stableStringify(val, tagSpecial = false) {
   if (val instanceof Set) {
     const items = Array.from(val.values()).map((v) => (v === undefined ? 'null' : stableStringify(v, tagSpecial)));
     return `{"$set":[${items.join(',')}]}`;
+  }
+  if (ArrayBuffer.isView(val)) {
+    const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    return `{"$ta":${JSON.stringify(val.constructor?.name ?? 'TypedArray')},"b":"${bytesToHex(bytes)}"}`;
+  }
+  if (val instanceof ArrayBuffer) {
+    return `{"$ab":"${bytesToHex(new Uint8Array(val))}"}`;
   }
   if (Array.isArray(val)) return '[' + val.map((v) => (v === undefined ? 'null' : stableStringify(v, tagSpecial))).join(',') + ']';
   const keys = Object.keys(val).sort();

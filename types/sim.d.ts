@@ -1,9 +1,9 @@
 /**
  * @module @gelatin/engine/sim
- * Zero-dependency spatial queries (flat spatial-midpoint BVH trimesh, 2D-DDA heightfields,
- * raycast, sphereCast, overlaps, exact triggers), fixed-timestep loop, input manager,
- * deterministic RNG & replay recorder, swept-capsule character controller, and
- * first-class optional `@dimforge/rapier3d-compat` rigid-body physics adapter.
+ * Zero-dependency spatial queries (16-bin SAH BVH trimesh with watertight Woop–Benthin–Wald rays and `closestPoint`,
+ * DynamicAABBTree broadphase, 2D-DDA heightfields, GJK-Ray continuous sweeps, overlaps, exact triggers),
+ * fixed-timestep loop, keyboard/pointer-lock/gamepad input manager, swept-capsule character controller,
+ * deterministic 3D `verifyWalkability()` playtester, and optional `@dimforge/rapier3d-compat` physics adapter.
  */
 
 import type { GelatinScene, MeshData, NumericArray, Quat, QuatInput, Vec3, Vec3Input } from './core.js';
@@ -210,6 +210,48 @@ export interface RaycastHit {
   normal: Vec3 | null;
 }
 
+export interface ClosestPointResult {
+  point: Vec3;
+  normal: Vec3;
+  distance: number;
+  triIndex: number;
+  barycentric: Vec3;
+}
+
+export interface WalkabilityCapsuleOptions {
+  radius?: number;
+  height?: number;
+  stepHeight?: number;
+  maxSlopeDeg?: number;
+}
+
+export interface WalkabilityOptions {
+  from?: Vec3Input;
+  to?: Vec3Input;
+  waypoints?: readonly Vec3Input[];
+  capsule?: WalkabilityCapsuleOptions;
+  maxSeconds?: number;
+  speed?: number;
+  fixedDt?: number;
+  goalTolerance?: number;
+  ignore?: BodyRef | Iterable<BodyRef> | null;
+}
+
+export interface WalkabilityResult {
+  ok: boolean;
+  reached: boolean;
+  elapsedSeconds: number;
+  stuckAt: Vec3 | null;
+  blockingObjectIds: string[];
+  maxPenetration: number;
+  pathSamples: Vec3[];
+  remediations: string[];
+  distanceRemaining: number;
+  waypointsReached: number;
+  totalWaypoints: number;
+  steppedUpCount: number;
+}
+
 export interface SpatialBodySnapshot extends Omit<SpatialBodyState, 'shape'> {
   shape: Record<string, unknown>;
   prevPos: Vec3;
@@ -258,6 +300,9 @@ export interface CharacterControllerSnapshot {
   groundBodyId: string | null;
   /** Where the body underfoot was after the last move. */
   groundAt: { pos: Vec3; quat: Quat } | null;
+  height?: number;
+  crouching?: boolean;
+  mask?: number;
 }
 
 export interface SpatialSnapshot {
@@ -401,6 +446,7 @@ export interface CharacterControllerOptions {
   id?: string | number;
   radius?: number;
   height?: number;
+  crouchHeight?: number;
   maxSlopeDeg?: number;
   stepHeight?: number;
   /** Vertical gravity acceleration in m/s² (negative pulls downward, e.g. `-22`; positive floats upward). */
@@ -420,6 +466,7 @@ export interface CharacterMoveOptions {
   jump?: boolean;
   /** Per-step vertical gravity override in m/s² (negative pulls downward, `0` disables gravity). */
   gravity?: number;
+  crouch?: boolean;
 }
 
 export interface CharacterMoveResult {
@@ -432,11 +479,15 @@ export interface CharacterMoveResult {
   hitBodies: string[];
 }
 
-/** First-class swept-capsule character controller with collide-and-slide, stair step-up, slope limit, moving-platform carry, and coyote jump. */
+/** First-class swept-capsule character controller with collide-and-slide, stair step-up, crouch clearance, slope limit, moving-platform carry, and coyote jump. */
 export interface CharacterController {
   readonly id: string;
   readonly radius: number;
   readonly height: number;
+  readonly standingHeight: number;
+  readonly crouchHeight: number;
+  readonly crouching: boolean;
+  readonly mask: number;
   readonly position: Vec3;
   readonly velocity: Vec3;
   readonly grounded: boolean;
@@ -444,6 +495,12 @@ export interface CharacterController {
   readonly groundNormal: Vec3;
   readonly coyoteTimer: number;
   move(wishVel: NumericArray, dt?: number, opts?: CharacterMoveOptions): CharacterMoveResult;
+  setHeight(nextHeight: number): boolean;
+  setCrouch(crouch: boolean): boolean;
+  setMask(mask: number): void;
+  setIgnore(ids: BodyRef | Iterable<BodyRef> | null): void;
+  addIgnore(id: BodyRef): void;
+  removeIgnore(id: BodyRef): void;
   teleport(p: NumericArray): void;
   setVelocity(v: NumericArray): void;
   snapshot(): CharacterControllerSnapshot;
@@ -492,8 +549,23 @@ export interface InputPointerState {
   wheel: number;
 }
 
+export interface GamepadSnapshot {
+  connected: boolean;
+  id: string | null;
+  leftStick: [number, number];
+  rightStick: [number, number];
+  leftTrigger: number;
+  rightTrigger: number;
+  buttons: boolean[];
+}
+
 export interface InputManagerOptions {
   bindings?: Record<string, string | readonly string[]>;
+  sensitivity?: number;
+  preventDefault?: boolean;
+  gamepadDeadzone?: number;
+  gamepadIndex?: number;
+  getGamepads?: () => ArrayLike<unknown>;
 }
 
 export interface InputManagerSnapshot {
@@ -507,6 +579,13 @@ export interface InputManagerSnapshot {
 
 export interface InputManager {
   readonly disposed: boolean;
+  readonly sensitivity: number;
+  readonly isPointerLocked: boolean;
+  setSensitivity(value: number): void;
+  requestPointerLock(element?: EventTarget): Promise<boolean>;
+  exitPointerLock(): void;
+  pollGamepads(index?: number): GamepadSnapshot;
+  getGamepad(index?: number): GamepadSnapshot;
   bind(action: string, keys: string | readonly string[]): void;
   setKey(code: string, isDown: boolean): void;
   setPointer(patch?: Partial<InputPointerState>): void;
@@ -530,8 +609,20 @@ export interface PhysicsWorldOptions {
   maxSubSteps?: number;
 }
 
-/** Build a flat spatial-midpoint BVH over static triangle geometry for fast trimesh raycasts and sweeps. */
+/** Build a 16-bin SAH BVH over static triangle geometry for fast trimesh raycasts, sweeps, and `closestPoint`. */
 export declare function buildTrimeshBVH(positions: NumericArray, indices?: NumericArray | null): TrimeshBVH;
+
+/** Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface. */
+export declare function closestPoint(
+  meshOrBvh: TrimeshBVH | Pick<MeshData, 'positions' | 'indices'>,
+  point: Vec3Input,
+): ClosestPointResult | null;
+
+/** Deterministic zero-GPU 3D walkability playtester stepping a swept-capsule character over full 3D geometry. */
+export declare function verifyWalkability(
+  worldOrScene: SpatialWorld | PhysicsWorld | Pick<GelatinScene, 'objects'>,
+  opts?: WalkabilityOptions,
+): WalkabilityResult;
 
 /** Build a standalone heightfield collider supporting exact 2D-DDA raycasts and height/normal sampling. */
 export declare function createHeightfieldCollider(desc: HeightfieldShapeSpec): HeightfieldCollider;
@@ -575,3 +666,98 @@ export declare function createCharacterController(
  * Throws an actionable error if an initialized `@dimforge/rapier3d-compat` module is not provided.
  */
 export declare function createPhysicsWorld(opts: PhysicsWorldOptions): PhysicsWorld;
+
+export type XpbdAnalyticCollider =
+  | { shape?: 'plane'; normal?: Vec3Input; d?: number; y?: number; height?: number }
+  | { shape: 'sphere'; pos?: Vec3Input; center?: Vec3Input; radius: number }
+  | { shape: 'box'; pos?: Vec3Input; center?: Vec3Input; halfExtents: Vec3Input | number; quat?: QuatInput; rot?: Vec3Input }
+  | { shape: 'capsule'; pos?: Vec3Input; center?: Vec3Input; radius: number; halfHeight: number; quat?: QuatInput; rot?: Vec3Input };
+
+export type XpbdColliderInput =
+  | XpbdAnalyticCollider
+  | TrimeshBVH
+  | MeshData
+  | HeightfieldCollider
+  | SpatialWorld
+  | PhysicsWorld
+  | Pick<GelatinScene, 'objects'>;
+
+export interface DrapeClothOptions {
+  steps?: number;
+  dt?: number;
+  substeps?: number;
+  iterations?: number;
+  gravity?: Vec3Input | number;
+  wind?: Vec3Input;
+  damping?: number;
+  stretchCompliance?: number;
+  bendCompliance?: number;
+  friction?: number;
+  thickness?: number;
+  pins?: readonly number[] | Set<number> | ((index: number, x: number, y: number, z: number) => boolean) | null;
+  settleThreshold?: number;
+}
+
+export interface DrapeClothResult {
+  mesh: MeshData;
+  positions: Float32Array;
+  normals: Float32Array;
+  stepsRun: number;
+  constraintCount: number;
+  maxDisplacement: number;
+  settled: boolean;
+  kineticEnergy: number;
+}
+
+export type DropToRestTarget =
+  | MeshData
+  | { mesh: MeshData; pos?: Vec3Input; rot?: Vec3Input; quat?: QuatInput; scale?: Vec3Input | number }
+  | { halfExtents?: Vec3Input | number; size?: Vec3Input | number; pos?: Vec3Input; rot?: Vec3Input; quat?: QuatInput; scale?: Vec3Input | number };
+
+export interface DropToRestOptions {
+  pos?: Vec3Input;
+  rot?: Vec3Input;
+  quat?: QuatInput;
+  scale?: Vec3Input | number;
+  gravity?: number;
+  dt?: number;
+  maxSteps?: number;
+  maxSeconds?: number;
+  iterations?: number;
+  friction?: number;
+  restitution?: number;
+  linearDamping?: number;
+  angularDamping?: number;
+  settleVel?: number;
+  settleAngVel?: number;
+  ignore?: BodyRef | Iterable<BodyRef> | null;
+}
+
+export interface DropToRestResult {
+  pos: Vec3;
+  rot: Vec3;
+  quat: Quat;
+  scale: Vec3;
+  matrix: Float32Array;
+  transform: { pos: Vec3; rot: Vec3; scale: Vec3 };
+  settled: boolean;
+  steps: number;
+  elapsedSeconds: number;
+  restNormal: Vec3;
+  minClearance: number | null;
+  supportPoints: number;
+}
+
+/** Substepped XPBD cloth drape (Macklin et al., SCA 2019 — stiffness independent of iteration count). */
+export declare function drapeCloth(
+  mesh: MeshData,
+  colliders?: XpbdColliderInput | readonly XpbdColliderInput[],
+  opts?: DrapeClothOptions,
+): DrapeClothResult;
+
+/** Build-time rigid prop settle dropping a mesh or OBB until it rests naturally on surfaces/slopes. */
+export declare function dropToRest(
+  meshOrBox: DropToRestTarget,
+  worldOrBvh?: XpbdColliderInput | readonly XpbdColliderInput[],
+  opts?: DropToRestOptions,
+): DropToRestResult;

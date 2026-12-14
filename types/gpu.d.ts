@@ -8,8 +8,9 @@
  */
 
 import type {
-  ColorInput, EnvironmentInput, GelatinScene, MaterialInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment,
-  ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, TextureInput, TransformInput, Vec3, Vec3Input,
+  AreaLightDesc, AreaLightEntry, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, GelatinScene, GiVolumeDesc, MaterialInput, MeshData,
+  NumericArray, PresetName, RenderLayer, ResolvedEnvironment, ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry,
+  SceneStyleInput, TextureInput, TransformInput, Vec3, Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 import type {
@@ -251,6 +252,62 @@ export interface CustomRenderPassDesc extends CustomPipelineDesc {
 }
 export type CustomRenderPassHandle = CustomPassHandle<'render', CustomRenderPassDesc, GPURenderPipeline>;
 
+export type ToneMappingMode = 'agx' | 'pbr-neutral' | 'none' | 'extended';
+
+export interface FrameGraphTargets {
+  width: number;
+  height: number;
+  msaa: number;
+  swapFormat: string;
+  isDirectSwapchain: boolean;
+  swapView: GPUTextureView | null;
+  clearDepthFirst: boolean;
+  colorTexture: GPUTexture | null;
+  colorView: GPUTextureView | null;
+  opaqueColorTexture: GPUTexture | null;
+  opaqueColorView: GPUTextureView | null;
+  depthTexture: GPUTexture | null;
+  depthView: GPUTextureView | null;
+  resolvedDepthTexture: GPUTexture | null;
+  resolvedDepthView: GPUTextureView | null;
+  motionTexture: GPUTexture | null;
+  motionView: GPUTextureView | null;
+  normalTexture: GPUTexture | null;
+  normalView: GPUTextureView | null;
+  reactiveTexture: GPUTexture | null;
+  reactiveView: GPUTextureView | null;
+  frameUniformBuffer: GPUBuffer | null;
+  mainSceneBindGroupLayout: GPUBindGroupLayout | null;
+  mainSceneBindGroup: GPUBindGroup | null;
+  prevViewProj: Float32Array;
+  viewProj: Float32Array;
+  hasValidPrevDepth: boolean;
+}
+
+export interface VisBufferProvider {
+  id: string;
+  supportsDirectSwapchain?: boolean;
+  resolveDrawsSky?: boolean;
+  usePrimitiveIndex?: boolean;
+  maxStorageBuffersPerStage?: number;
+  maxSampledTexturesPerStage?: number;
+  enabled?: () => boolean;
+  isActive?: () => boolean;
+  prepare?: (ctx: Record<string, unknown>) => void;
+  renderVisBuffer?: (encoder: GPUCommandEncoder, ctx: Record<string, unknown>) => void;
+  rasterPass?: (encoder: GPUCommandEncoder, ctx: Record<string, unknown>) => void;
+  resolveShading?: (encoder: GPUCommandEncoder, ctx: Record<string, unknown>) => void;
+  resolvePass?: (encoder: GPUCommandEncoder, ctx: Record<string, unknown>) => void;
+  getVisBufferView?: () => GPUTextureView | null;
+  getDepthView?: () => GPUTextureView | null;
+  getMotionView?: () => GPUTextureView | null;
+  getNormalView?: () => GPUTextureView | null;
+  destroy?: () => void;
+  dispose?: () => void;
+}
+
+export type PreLightingHook = (ctx: Record<string, unknown>) => void;
+
 export interface WebGpuCinemaRendererOptions {
   antialias?: boolean;
   msaa?: 1 | 4;
@@ -259,15 +316,44 @@ export interface WebGpuCinemaRendererOptions {
   ssr?: boolean;
   taa?: boolean;
   shadows?: boolean;
-  pbrTexSize?: 128 | 256 | 512;
+  contactShadows?: boolean;
+  pbrTexSize?: 128 | 256 | 512 | 1024 | 2048;
   pbrLayers?: readonly (string | number)[];
   prewarmPipelines?: readonly string[];
   gpu?: Promise<{ adapter: GPUAdapter; device: GPUDevice } | null> | { adapter: GPUAdapter; device: GPUDevice } | null;
   shadowSize?: number;
   powerPreference?: 'high-performance' | 'low-power';
   alphaMode?: 'opaque' | 'premultiplied';
+  toneMapping?: ToneMappingMode;
+  autoExposure?: boolean | Record<string, unknown>;
+  taau?: boolean | Record<string, unknown>;
+  xegtao?: boolean | Record<string, unknown>;
+  froxelFog?: boolean | Record<string, unknown>;
+  gi?: boolean | Record<string, unknown>;
+  pathTrace?: boolean | Record<string, unknown>;
+  decals?: readonly DecalDesc[] | readonly DecalEntry[];
+  areaLights?: readonly AreaLightDesc[] | readonly AreaLightEntry[];
+  dof?: boolean | Record<string, unknown>;
+  reflectionProbes?: readonly Record<string, unknown>[];
+  ssrVndf?: boolean | Record<string, unknown>;
+  preSkin?: boolean | Record<string, unknown>;
+  style?: SceneStyleInput;
+  oceanIfft?: boolean | Record<string, unknown>;
+  wboit?: boolean;
+  preLightingHook?: PreLightingHook | null;
+  localShadowAtlas?: boolean | Record<string, unknown>;
+  cameraExposure?: Record<string, unknown>;
+  /** Force baseline WebGPU 1.0 path with all optional accelerators disabled (Policy R1 CI toggle). */
+  forceBaseline?: boolean;
+  /** Force automatic GPU compute frustum/Hi-Z culling + `drawIndexedIndirect` regardless of scene object count. */
+  gpuCull?: boolean;
+  /** Exponential-backoff delays (ms) for TDR device-loss recovery (default `[200, 600, 1500]`). */
+  recoveryBackoffMs?: readonly number[];
+  /** Maximum cached custom field material pipelines before LRU eviction. */
+  maxFieldPipelines?: number;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
-  onDeviceRestored?: () => void;
+  onDeviceRestored?: (info?: { device: GPUDevice; lostCount: number; invalidateTextures: boolean }) => void;
+  onDeviceLostPermanent?: (error: Error) => void;
   /** A shader or picture that a frame was waiting for has arrived: draw again. Until then its object is left out, or shows its old picture. */
   onNeedsFrame?: () => void;
   environment?: EnvironmentInput | PresetName;
@@ -292,6 +378,16 @@ export interface WebGpuCapabilities {
   computePasses: true;
   skinning: true;
   aovModes: AOVModeName[];
+  gpuCulling: boolean;
+  directSwapchain: boolean;
+  rteFloat64: boolean;
+  optionalFeatures: string[];
+  isMobileTbdr: boolean;
+  hdrCanvas: boolean;
+  wboit: boolean;
+  preSkinning: boolean;
+  zBinning: boolean;
+  visBufferHook: boolean;
   [feature: string]: unknown;
 }
 
@@ -406,6 +502,10 @@ export interface RenderSceneInput extends Partial<Pick<GelatinScene, 'environmen
   materials?: RenderMaterialInput[];
   scatterLayers?: RenderScatterInput[];
   skins?: RenderSkinInput[];
+  giVolumes?: readonly GiVolumeDesc[];
+  style?: SceneStyleInput;
+  decals?: readonly DecalEntry[];
+  areaLights?: readonly AreaLightEntry[];
   textures?: Array<{ index?: number; name?: string; mimeType?: string; bytes?: Uint8Array | null; uri?: string | null }>;
 }
 
@@ -431,6 +531,10 @@ export interface SceneEdits {
   setTexture(ref: string | number, source: ExternalTextureSource | null): boolean;
   setTexture(ref: string | number, slot: string, source: ExternalTextureSource | null): boolean;
   updateTransform(ref: string | number, transform: NumericArray | TransformInput): boolean;
+  /** Fast zero-allocation position-only transform update by numeric coordinates. */
+  updateTransformXYZ(ref: string | number, x: number, y: number, z: number): boolean;
+  /** Batch zero-allocation position update: `ids[i]` -> `(xyz[i*3], xyz[i*3+1], xyz[i*3+2])`. Returns how many were moved. */
+  updatePositions(ids: readonly (string | number)[], xyz: NumericArray): number;
   /** Move many objects in one call. Returns how many were moved. */
   updateTransforms(edits: readonly TransformEdit[]): number;
   setVisible(ref: string | number, visible: boolean): boolean;
@@ -531,6 +635,25 @@ export declare class WebGpuCinemaRenderer {
   sceneMaterial(index: number): { slot: number; look: ResolvedMaterial } | null;
   /** Ask for single-sample reversed-Z depth every frame, or with false stop asking. Calls are counted. */
   requestDepthResolve(enable?: boolean): void;
+  /** Ask for `rg16float` raster motion vectors every frame, or with false stop asking. Calls are counted. */
+  requestMotionVectors(enable?: boolean): void;
+  setPreLightingHook(fn: PreLightingHook | null): void;
+  setToneMapping(mode?: ToneMappingMode): boolean;
+  registerVisBufferProvider(provider: VisBufferProvider): () => void;
+  unregisterVisBufferProvider(id: string): void;
+  getFrameGraphTargets(): FrameGraphTargets;
+  setTAAU(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setXeGTAO(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setFroxelFog(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setDecals(list: readonly DecalDesc[] | readonly DecalEntry[] | null): Promise<unknown>;
+  setAreaLights(list: readonly AreaLightDesc[] | readonly AreaLightEntry[] | null): Promise<unknown>;
+  setDoF(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setReflectionProbes(list: readonly Record<string, unknown>[] | null): Promise<unknown>;
+  setStyle(style: SceneStyleInput | null): Promise<unknown>;
+  setGI(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setOceanIfft(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setPreSkin(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  renderPathTraced(camera: RenderCameraInput, opts?: Record<string, unknown>): Promise<unknown>;
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array;
   hasValidPrevDepth(): boolean;
@@ -557,6 +680,8 @@ export declare class WebGpuCinemaRenderer {
   renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | null;
   pickAt(x: number, y: number): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
+  getTelemetry(opts: { exact: true }): Promise<GpuTelemetry>;
+  getTelemetry(opts?: { exact?: boolean }): GpuTelemetry | Promise<GpuTelemetry>;
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;
   dispose(): void;
 }

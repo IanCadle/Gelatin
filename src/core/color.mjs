@@ -2,8 +2,8 @@
 import { clamp } from './math.mjs';
 import { didYouMean, tell } from './names.mjs';
 
-export const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-export const linearToSrgb = (c) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055);
+export const srgbToLinear = (c) => (c <= 0 ? 0 : c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+export const linearToSrgb = (c) => (c <= 0 ? 0 : c <= 0.0031308 ? c * 12.92 : 1.055 * (c ** (1 / 2.4)) - 0.055);
 
 const CSS_COLORS = /* @__PURE__ */ Object.freeze({
   aliceblue: 0xf0f8ff, antiquewhite: 0xfaebd7, aqua: 0x00ffff, aquamarine: 0x7fffd4, azure: 0xf0ffff,
@@ -38,12 +38,52 @@ const CSS_COLORS = /* @__PURE__ */ Object.freeze({
   whitesmoke: 0xf5f5f5, yellow: 0xffff00, yellowgreen: 0x9acd32,
 });
 
-const bytes = (n) => [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => srgbToLinear(c / 255));
+const bytes = (n) => [srgbToLinear(((n >> 16) & 255) / 255), srgbToLinear(((n >> 8) & 255) / 255), srgbToLinear((n & 255) / 255)];
+
+function hexNib(cc) {
+  if (cc >= 48 && cc <= 57) return cc - 48;
+  if (cc >= 97 && cc <= 102) return cc - 87;
+  if (cc >= 65 && cc <= 70) return cc - 55;
+  return -1;
+}
 
 const hslChannel = (n, h, s, l) => {
   const k = (n + (((h % 360) + 360) % 360) / 30) % 12;
   return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
 };
+
+const NUM_TOK = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?(%|deg|rad|grad|turn)?$/;
+
+function parseAngleDeg(t) {
+  if (t === 'none') return 0;
+  const v = parseFloat(t);
+  if (!Number.isFinite(v)) return NaN;
+  if (t.endsWith('rad')) return v * (180 / Math.PI);
+  if (t.endsWith('grad')) return v * 0.9;
+  if (t.endsWith('turn')) return v * 360;
+  return v;
+}
+
+function parseChannel(t, pctScale, rawScale = 1) {
+  if (t === 'none') return 0;
+  const v = parseFloat(t);
+  if (!Number.isFinite(v)) return NaN;
+  return t.endsWith('%') ? (v / 100) * pctScale : v / rawScale;
+}
+
+function oklabToLinearSrgb(L, a, b) {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return [
+    clamp(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, 0, 1),
+    clamp(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, 0, 1),
+    clamp(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s, 0, 1),
+  ];
+}
 
 // Returns [r, g, b, alpha | null], or null for anything that is not a colour.
 function read(input) {
@@ -53,6 +93,20 @@ function read(input) {
     return input <= 0xffffff ? [...bytes(input), null] : null;
   }
   if (typeof input === 'string') {
+    // Fast-path canonical 7-char `#rrggbb` without trim/regex/intermediate arrays.
+    if (input.length === 7 && input.charCodeAt(0) === 35) {
+      const r1 = hexNib(input.charCodeAt(1)), r2 = hexNib(input.charCodeAt(2));
+      const g1 = hexNib(input.charCodeAt(3)), g2 = hexNib(input.charCodeAt(4));
+      const b1 = hexNib(input.charCodeAt(5)), b2 = hexNib(input.charCodeAt(6));
+      if ((r1 | r2 | g1 | g2 | b1 | b2) >= 0) {
+        return [
+          srgbToLinear(((r1 << 4) | r2) / 255),
+          srgbToLinear(((g1 << 4) | g2) / 255),
+          srgbToLinear(((b1 << 4) | b2) / 255),
+          null,
+        ];
+      }
+    }
     const s = input.trim().toLowerCase();
     if (Object.hasOwn(CSS_COLORS, s)) return [...bytes(CSS_COLORS[s]), null];
     let h = /^(?:#|0x)?([0-9a-f]+)$/.exec(s)?.[1];
@@ -60,15 +114,62 @@ function read(input) {
     if (h && (h.length === 6 || h.length === 8)) {
       return [...bytes(parseInt(h.slice(0, 6), 16)), h.length === 8 ? parseInt(h.slice(6), 16) / 255 : null];
     }
-    const fn = /^(rgb|hsl)a?\(([^)]*)\)$/.exec(s);
+    const fn = /^(rgb|hsl|oklab|oklch|color)a?\(([^)]*)\)$/.exec(s);
     if (!fn) return null;
-    const tok = fn[2].trim().split(/[\s,/]+/);
-    if (tok.length < 3 || tok.length > 4 || !tok.every((t) => /^[+-]?(\d+\.?\d*|\.\d+)(%|deg)?$/.test(t))) return null;
-    const unit = (t, full) => clamp(parseFloat(t) / (t.endsWith('%') ? 100 : full), 0, 1);
-    const alpha = tok.length === 4 ? unit(tok[3], 1) : null;
-    if (fn[1] === 'rgb') return [...tok.slice(0, 3).map((t) => srgbToLinear(unit(t, 255))), alpha];
-    const hue = parseFloat(tok[0]), sat = unit(tok[1], 100), light = unit(tok[2], 100);
-    return [...[0, 8, 4].map((n) => srgbToLinear(hslChannel(n, hue, sat, light))), alpha];
+    const kind = fn[1];
+    const tok = fn[2].trim().split(/[\s,/]+/).filter(Boolean);
+    if (kind === 'color') {
+      if (tok.length < 4 || tok.length > 5) return null;
+      const space = tok[0];
+      const vals = tok.slice(1);
+      if (!vals.every((t) => t === 'none' || NUM_TOK.test(t))) return null;
+      const alpha = vals.length === 4 ? clamp(parseChannel(vals[3], 1, 1), 0, 1) : null;
+      const c0 = parseChannel(vals[0], 1, 1);
+      const c1 = parseChannel(vals[1], 1, 1);
+      const c2 = parseChannel(vals[2], 1, 1);
+      if (!Number.isFinite(c0) || !Number.isFinite(c1) || !Number.isFinite(c2)) return null;
+      if (space === 'display-p3') {
+        const rp = srgbToLinear(c0), gp = srgbToLinear(c1), bp = srgbToLinear(c2);
+        return [
+          clamp(1.2249401763 * rp - 0.2249401763 * gp, 0, 1),
+          clamp(-0.0420569547 * rp + 1.0420569547 * gp, 0, 1),
+          clamp(-0.0196375546 * rp - 0.0786360456 * gp + 1.0982736002 * bp, 0, 1),
+          alpha,
+        ];
+      }
+      if (space === 'srgb') return [srgbToLinear(c0), srgbToLinear(c1), srgbToLinear(c2), alpha];
+      if (space === 'srgb-linear') return [Math.max(0, c0), Math.max(0, c1), Math.max(0, c2), alpha];
+      return null;
+    }
+    if (tok.length < 3 || tok.length > 4 || !tok.every((t) => t === 'none' || NUM_TOK.test(t))) return null;
+    const alpha = tok.length === 4 ? clamp(parseChannel(tok[3], 1, 1), 0, 1) : null;
+    if (kind === 'rgb') {
+      return [
+        srgbToLinear(clamp(parseChannel(tok[0], 1, 255), 0, 1)),
+        srgbToLinear(clamp(parseChannel(tok[1], 1, 255), 0, 1)),
+        srgbToLinear(clamp(parseChannel(tok[2], 1, 255), 0, 1)),
+        alpha,
+      ];
+    }
+    if (kind === 'hsl') {
+      const hue = parseAngleDeg(tok[0]);
+      const sat = clamp(parseChannel(tok[1], 1, 100), 0, 1);
+      const light = clamp(parseChannel(tok[2], 1, 100), 0, 1);
+      return [...[0, 8, 4].map((n) => srgbToLinear(hslChannel(n, hue, sat, light))), alpha];
+    }
+    if (kind === 'oklab') {
+      const L = clamp(parseChannel(tok[0], 1, 1), 0, 1);
+      const a = parseChannel(tok[1], 0.4, 1);
+      const b = parseChannel(tok[2], 0.4, 1);
+      return [...oklabToLinearSrgb(L, a, b), alpha];
+    }
+    if (kind === 'oklch') {
+      const L = clamp(parseChannel(tok[0], 1, 1), 0, 1);
+      const C = Math.max(0, parseChannel(tok[1], 0.4, 1));
+      const H = parseAngleDeg(tok[2]) * (Math.PI / 180);
+      return [...oklabToLinearSrgb(L, C * Math.cos(H), C * Math.sin(H)), alpha];
+    }
+    return null;
   }
   if (!input || typeof input !== 'object') return null;
   const [r, g, b, a] = input.length >= 3 ? input : [input.r, input.g, input.b, input.a];
@@ -108,4 +209,11 @@ export function warnAboveWhite(linear, input, where) {
 }
 
 /** The alpha a colour carries ('#rrggbbaa', 'rgb(r g b / a)', [r, g, b, a]), or null when it has none. */
-export const parseColorAlpha = (input) => read(input)?.[3] ?? null;
+export function parseColorAlpha(input) {
+  if (input == null || typeof input === 'number') return null;
+  if (Array.isArray(input) || ArrayBuffer.isView(input)) {
+    return input.length >= 4 && Number.isFinite(input[0]) && Number.isFinite(input[1]) && Number.isFinite(input[2]) && input[0] >= 0 && input[1] >= 0 && input[2] >= 0 && Number.isFinite(input[3])
+      ? clamp(input[3], 0, 1) : null;
+  }
+  return read(input)?.[3] ?? null;
+}

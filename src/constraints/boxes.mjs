@@ -181,47 +181,104 @@ export function testObbOverlap(obbA, obbB, tolerance = 1e-4) {
       !Number.isFinite(obbB.center[0]) || !Number.isFinite(obbB.center[1]) || !Number.isFinite(obbB.center[2])) {
     return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
   }
-  const T = vec3.sub(obbB.center, obbA.center);
-  const axesToTest = [];
+  const a0 = obbA.axes[0], a1 = obbA.axes[1], a2 = obbA.axes[2];
+  const b0 = obbB.axes[0], b1 = obbB.axes[1], b2 = obbB.axes[2];
+  const ha0 = obbA.halfExtents[0], ha1 = obbA.halfExtents[1], ha2 = obbA.halfExtents[2];
+  const hb0 = obbB.halfExtents[0], hb1 = obbB.halfExtents[1], hb2 = obbB.halfExtents[2];
+  const tx = obbB.center[0] - obbA.center[0];
+  const ty = obbB.center[1] - obbA.center[1];
+  const tz = obbB.center[2] - obbA.center[2];
 
-  for (let i = 0; i < 3; i++) axesToTest.push(obbA.axes[i]);
-  for (let i = 0; i < 3; i++) axesToTest.push(obbB.axes[i]);
-  for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-      const c = vec3.cross(obbA.axes[i], obbB.axes[j]);
-      const l = vec3.len(c);
-      if (l > 1e-5) axesToTest.push([c[0] / l, c[1] / l, c[2] / l]);
-    }
-  }
+  // Relative rotation matrix R[i][j] = dot(A[i], B[j]) and its absolute values
+  const r00 = a0[0] * b0[0] + a0[1] * b0[1] + a0[2] * b0[2];
+  const r01 = a0[0] * b1[0] + a0[1] * b1[1] + a0[2] * b1[2];
+  const r02 = a0[0] * b2[0] + a0[1] * b2[1] + a0[2] * b2[2];
+  const r10 = a1[0] * b0[0] + a1[1] * b0[1] + a1[2] * b0[2];
+  const r11 = a1[0] * b1[0] + a1[1] * b1[1] + a1[2] * b1[2];
+  const r12 = a1[0] * b2[0] + a1[1] * b2[1] + a1[2] * b2[2];
+  const r20 = a2[0] * b0[0] + a2[1] * b0[1] + a2[2] * b0[2];
+  const r21 = a2[0] * b1[0] + a2[1] * b1[1] + a2[2] * b1[2];
+  const r22 = a2[0] * b2[0] + a2[1] * b2[1] + a2[2] * b2[2];
+
+  const ar00 = Math.abs(r00), ar01 = Math.abs(r01), ar02 = Math.abs(r02);
+  const ar10 = Math.abs(r10), ar11 = Math.abs(r11), ar12 = Math.abs(r12);
+  const ar20 = Math.abs(r20), ar21 = Math.abs(r21), ar22 = Math.abs(r22);
 
   let minOverlap = Infinity;
-  let bestAxis = [0, 1, 0];
+  let bestX = 0, bestY = 1, bestZ = 0;
 
-  for (const axis of axesToTest) {
-    const rA =
-      Math.abs(vec3.dot(axis, obbA.axes[0])) * obbA.halfExtents[0] +
-      Math.abs(vec3.dot(axis, obbA.axes[1])) * obbA.halfExtents[1] +
-      Math.abs(vec3.dot(axis, obbA.axes[2])) * obbA.halfExtents[2];
-    const rB =
-      Math.abs(vec3.dot(axis, obbB.axes[0])) * obbB.halfExtents[0] +
-      Math.abs(vec3.dot(axis, obbB.axes[1])) * obbB.halfExtents[1] +
-      Math.abs(vec3.dot(axis, obbB.axes[2])) * obbB.halfExtents[2];
-    const dist = Math.abs(vec3.dot(T, axis));
-    const overlap = rA + rB - dist;
-    if (!Number.isFinite(overlap) || overlap <= tolerance) {
-      return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
-    }
+  const testAxis = (ax, ay, az, rA, rB, projT) => {
+    const overlap = rA + rB - Math.abs(projT);
+    if (!Number.isFinite(overlap) || overlap <= tolerance) return false;
     if (overlap < minOverlap) {
       minOverlap = overlap;
-      bestAxis = vec3.dot(T, axis) >= 0 ? axis : vec3.scale(axis, -1);
+      if (projT >= 0) { bestX = ax; bestY = ay; bestZ = az; }
+      else { bestX = -ax; bestY = -ay; bestZ = -az; }
+    }
+    return true;
+  };
+
+  // 3 face axes of A
+  const ta0 = tx * a0[0] + ty * a0[1] + tz * a0[2];
+  if (!testAxis(a0[0], a0[1], a0[2], ha0, ar00 * hb0 + ar01 * hb1 + ar02 * hb2, ta0)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+  const ta1 = tx * a1[0] + ty * a1[1] + tz * a1[2];
+  if (!testAxis(a1[0], a1[1], a1[2], ha1, ar10 * hb0 + ar11 * hb1 + ar12 * hb2, ta1)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+  const ta2 = tx * a2[0] + ty * a2[1] + tz * a2[2];
+  if (!testAxis(a2[0], a2[1], a2[2], ha2, ar20 * hb0 + ar21 * hb1 + ar22 * hb2, ta2)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+
+  // 3 face axes of B
+  const tb0 = tx * b0[0] + ty * b0[1] + tz * b0[2];
+  if (!testAxis(b0[0], b0[1], b0[2], ar00 * ha0 + ar10 * ha1 + ar20 * ha2, hb0, tb0)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+  const tb1 = tx * b1[0] + ty * b1[1] + tz * b1[2];
+  if (!testAxis(b1[0], b1[1], b1[2], ar01 * ha0 + ar11 * ha1 + ar21 * ha2, hb1, tb1)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+  const tb2 = tx * b2[0] + ty * b2[1] + tz * b2[2];
+  if (!testAxis(b2[0], b2[1], b2[2], ar02 * ha0 + ar12 * ha1 + ar22 * ha2, hb2, tb2)) {
+    return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+  }
+
+  // 9 edge cross-product axes A[i] x B[j]
+  const axesA = obbA.axes, axesB = obbB.axes;
+  for (let i = 0; i < 3; i++) {
+    const ai = axesA[i];
+    for (let j = 0; j < 3; j++) {
+      const bj = axesB[j];
+      const cx = ai[1] * bj[2] - ai[2] * bj[1];
+      const cy = ai[2] * bj[0] - ai[0] * bj[2];
+      const cz = ai[0] * bj[1] - ai[1] * bj[0];
+      const lenSq = cx * cx + cy * cy + cz * cz;
+      if (lenSq <= 1e-10) continue;
+      const invL = 1 / Math.sqrt(lenSq);
+      const ax = cx * invL, ay = cy * invL, az = cz * invL;
+      const rA =
+        Math.abs(ax * a0[0] + ay * a0[1] + az * a0[2]) * ha0 +
+        Math.abs(ax * a1[0] + ay * a1[1] + az * a1[2]) * ha1 +
+        Math.abs(ax * a2[0] + ay * a2[1] + az * a2[2]) * ha2;
+      const rB =
+        Math.abs(ax * b0[0] + ay * b0[1] + az * b0[2]) * hb0 +
+        Math.abs(ax * b1[0] + ay * b1[1] + az * b1[2]) * hb1 +
+        Math.abs(ax * b2[0] + ay * b2[1] + az * b2[2]) * hb2;
+      const projT = tx * ax + ty * ay + tz * az;
+      if (!testAxis(ax, ay, az, rA, rB, projT)) {
+        return { overlaps: false, penetrationDepth: 0, penetrationVector: [0, 0, 0], axis: [0, 0, 0] };
+      }
     }
   }
 
   return {
     overlaps: true,
     penetrationDepth: minOverlap,
-    penetrationVector: vec3.scale(bestAxis, minOverlap),
-    axis: bestAxis,
+    penetrationVector: [bestX * minOverlap, bestY * minOverlap, bestZ * minOverlap],
+    axis: [bestX, bestY, bestZ],
   };
 }
 
@@ -247,14 +304,8 @@ function closestOnSegments(p0, p1, q0, q1) {
   return [vec3.add(p0, vec3.scale(d1, s)), vec3.add(q0, vec3.scale(d2, t))];
 }
 
-/**
- * Exact distance between two boxes, negative when they overlap, and the direction that moves B away from A.
- * The closest points of two separate convex boxes are always corner to box or edge to edge, so trying those
- * pairs is exact where an iterative projection stalls on long, nearly parallel boxes.
- */
-export function obbDistance(a, b) {
-  const sat = testObbOverlap(a, b, 1e-7);
-  if (sat.overlaps) return { distance: -sat.penetrationDepth, direction: sat.axis };
+// Exact brute-force fallback for degenerate/near-coplanar edge cases where GJK does not certify in 32 iterations
+function obbDistanceExactFallback(a, b) {
   let best = Infinity, from = a.center, to = b.center;
   const consider = (p, q) => {
     const d = vec3.dist(p, q);
@@ -263,8 +314,6 @@ export function obbDistance(a, b) {
   const ca = obbCorners(a), cb = obbCorners(b);
   for (const p of ca) consider(p, closestPointOnObb(b, p));
   for (const q of cb) consider(closestPointOnObb(a, q), q);
-  // Edges cannot do better once the planes through the closest points, at right angles to the line between them, have
-  // all of each box on its own side.
   const way = vec3.sub(to, from);
   const proven = best < 1e-9 || Math.min(...cb.map((q) => vec3.dot(q, way))) - Math.max(...ca.map((p) => vec3.dot(p, way))) >= best * (best - 1e-12);
   for (const [i, j] of proven ? [] : EDGES) {
@@ -275,6 +324,239 @@ export function obbDistance(a, b) {
   return { distance: best, direction: len > 1e-9 ? vec3.scale(apart, 1 / len) : [0, 1, 0] };
 }
 
+// Reused scratch storage for zero-allocation GJK on OBB pairs
+const GJK_S = new Float64Array(12); // up to 4 simplex vertices (xyz)
+const GJK_V = new Float64Array(3);  // closest point to origin on simplex
+const GJK_W = new Float64Array(3);  // latest Minkowski support point (B - A)
+
+/** Support point of Minkowski difference (B - A) along direction (dx, dy, dz), written to GJK_W. */
+function supportDiff(a, b, dx, dy, dz) {
+  const b0 = b.axes[0], b1 = b.axes[1], b2 = b.axes[2];
+  const hb0 = b.halfExtents[0], hb1 = b.halfExtents[1], hb2 = b.halfExtents[2];
+  const sb0 = (dx * b0[0] + dy * b0[1] + dz * b0[2]) >= 0 ? hb0 : -hb0;
+  const sb1 = (dx * b1[0] + dy * b1[1] + dz * b1[2]) >= 0 ? hb1 : -hb1;
+  const sb2 = (dx * b2[0] + dy * b2[1] + dz * b2[2]) >= 0 ? hb2 : -hb2;
+
+  const a0 = a.axes[0], a1 = a.axes[1], a2 = a.axes[2];
+  const ha0 = a.halfExtents[0], ha1 = a.halfExtents[1], ha2 = a.halfExtents[2];
+  // Support of A along -d
+  const sa0 = (dx * a0[0] + dy * a0[1] + dz * a0[2]) >= 0 ? -ha0 : ha0;
+  const sa1 = (dx * a1[0] + dy * a1[1] + dz * a1[2]) >= 0 ? -ha1 : ha1;
+  const sa2 = (dx * a2[0] + dy * a2[1] + dz * a2[2]) >= 0 ? -ha2 : ha2;
+
+  GJK_W[0] = (b.center[0] + b0[0] * sb0 + b1[0] * sb1 + b2[0] * sb2) - (a.center[0] + a0[0] * sa0 + a1[0] * sa1 + a2[0] * sa2);
+  GJK_W[1] = (b.center[1] + b0[1] * sb0 + b1[1] * sb1 + b2[1] * sb2) - (a.center[1] + a0[1] * sa0 + a1[1] * sa1 + a2[1] * sa2);
+  GJK_W[2] = (b.center[2] + b0[2] * sb0 + b1[2] * sb1 + b2[2] * sb2) - (a.center[2] + a0[2] * sa0 + a1[2] * sa1 + a2[2] * sa2);
+}
+
+/** Closest point to origin on triangle (A, B, C) in GJK_S[ia..], writes into GJK_V, compacts simplex, returns new vertex count. */
+function nearestTriangle(ax, ay, az, bx, by, bz, cx, cy, cz) {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const d1 = -(abx * ax + aby * ay + abz * az);
+  const d2 = -(acx * ax + acy * ay + acz * az);
+  if (d1 <= 0 && d2 <= 0) {
+    GJK_S[0] = ax; GJK_S[1] = ay; GJK_S[2] = az;
+    GJK_V[0] = ax; GJK_V[1] = ay; GJK_V[2] = az;
+    return 1;
+  }
+  const d3 = -(abx * bx + aby * by + abz * bz);
+  const d4 = -(acx * bx + acy * by + acz * bz);
+  if (d3 >= 0 && d4 <= d3) {
+    GJK_S[0] = bx; GJK_S[1] = by; GJK_S[2] = bz;
+    GJK_V[0] = bx; GJK_V[1] = by; GJK_V[2] = bz;
+    return 1;
+  }
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+    const v = d1 / (d1 - d3);
+    GJK_S[0] = ax; GJK_S[1] = ay; GJK_S[2] = az;
+    GJK_S[3] = bx; GJK_S[4] = by; GJK_S[5] = bz;
+    GJK_V[0] = ax + v * abx; GJK_V[1] = ay + v * aby; GJK_V[2] = az + v * abz;
+    return 2;
+  }
+  const d5 = -(abx * cx + aby * cy + abz * cz);
+  const d6 = -(acx * cx + acy * cy + acz * cz);
+  if (d6 >= 0 && d5 <= d6) {
+    GJK_S[0] = cx; GJK_S[1] = cy; GJK_S[2] = cz;
+    GJK_V[0] = cx; GJK_V[1] = cy; GJK_V[2] = cz;
+    return 1;
+  }
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+    const w = d2 / (d2 - d6);
+    GJK_S[0] = ax; GJK_S[1] = ay; GJK_S[2] = az;
+    GJK_S[3] = cx; GJK_S[4] = cy; GJK_S[5] = cz;
+    GJK_V[0] = ax + w * acx; GJK_V[1] = ay + w * acy; GJK_V[2] = az + w * acz;
+    return 2;
+  }
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+    const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+    GJK_S[0] = bx; GJK_S[1] = by; GJK_S[2] = bz;
+    GJK_S[3] = cx; GJK_S[4] = cy; GJK_S[5] = cz;
+    GJK_V[0] = bx + w * (cx - bx); GJK_V[1] = by + w * (cy - by); GJK_V[2] = bz + w * (cz - bz);
+    return 2;
+  }
+  const denom = 1 / (va + vb + vc);
+  const v = vb * denom, w = vc * denom;
+  GJK_S[0] = ax; GJK_S[1] = ay; GJK_S[2] = az;
+  GJK_S[3] = bx; GJK_S[4] = by; GJK_S[5] = bz;
+  GJK_S[6] = cx; GJK_S[7] = cy; GJK_S[8] = cz;
+  GJK_V[0] = ax + abx * v + acx * w;
+  GJK_V[1] = ay + aby * v + acy * w;
+  GJK_V[2] = az + abz * v + acz * w;
+  return 3;
+}
+
+/** Reduce simplex of n (1..4) points in GJK_S to minimal sub-simplex closest to origin. Returns new n, or -1 if origin is inside tetrahedron. */
+function reduceSimplex(n) {
+  if (n === 1) {
+    GJK_V[0] = GJK_S[0]; GJK_V[1] = GJK_S[1]; GJK_V[2] = GJK_S[2];
+    return 1;
+  }
+  if (n === 2) {
+    const ax = GJK_S[0], ay = GJK_S[1], az = GJK_S[2];
+    const bx = GJK_S[3], by = GJK_S[4], bz = GJK_S[5];
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const t = -(ax * abx + ay * aby + az * abz);
+    if (t <= 0) {
+      GJK_V[0] = ax; GJK_V[1] = ay; GJK_V[2] = az;
+      return 1;
+    }
+    const abSq = abx * abx + aby * aby + abz * abz;
+    if (t >= abSq) {
+      GJK_S[0] = bx; GJK_S[1] = by; GJK_S[2] = bz;
+      GJK_V[0] = bx; GJK_V[1] = by; GJK_V[2] = bz;
+      return 1;
+    }
+    const u = t / abSq;
+    GJK_V[0] = ax + abx * u; GJK_V[1] = ay + aby * u; GJK_V[2] = az + abz * u;
+    return 2;
+  }
+  if (n === 3) {
+    return nearestTriangle(
+      GJK_S[0], GJK_S[1], GJK_S[2],
+      GJK_S[3], GJK_S[4], GJK_S[5],
+      GJK_S[6], GJK_S[7], GJK_S[8],
+    );
+  }
+  // n === 4: tetrahedron (A, B, C, D) where D is newest vertex at index 9..11
+  const ax = GJK_S[0], ay = GJK_S[1], az = GJK_S[2];
+  const bx = GJK_S[3], by = GJK_S[4], bz = GJK_S[5];
+  const cx = GJK_S[6], cy = GJK_S[7], cz = GJK_S[8];
+  const dx = GJK_S[9], dy = GJK_S[10], dz = GJK_S[11];
+
+  // Signed orientation of point relative to face (p, q, r) vs opposite vertex o
+  const outsideFace = (px, py, pz, qx, qy, qz, rx, ry, rz, ox, oy, oz) => {
+    const nx = (qy - py) * (rz - pz) - (qz - pz) * (ry - py);
+    const ny = (qz - pz) * (rx - px) - (qx - px) * (rz - pz);
+    const nz = (qx - px) * (ry - py) - (qy - py) * (rx - px);
+    const sOrigin = -(px * nx + py * ny + pz * nz);
+    const sOpp = (ox - px) * nx + (oy - py) * ny + (oz - pz) * nz;
+    return sOrigin * sOpp < 0;
+  };
+
+  let bestDistSq = Infinity;
+  let bestCount = -1;
+  let bx0 = 0, by0 = 0, bz0 = 0, bx1 = 0, by1 = 0, bz1 = 0, bx2 = 0, by2 = 0, bz2 = 0;
+  let bvx = 0, bvy = 0, bvz = 0;
+
+  const checkFace = (px, py, pz, qx, qy, qz, rx, ry, rz, ox, oy, oz) => {
+    if (!outsideFace(px, py, pz, qx, qy, qz, rx, ry, rz, ox, oy, oz)) return;
+    const cnt = nearestTriangle(px, py, pz, qx, qy, qz, rx, ry, rz);
+    const dSq = GJK_V[0] * GJK_V[0] + GJK_V[1] * GJK_V[1] + GJK_V[2] * GJK_V[2];
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestCount = cnt;
+      bvx = GJK_V[0]; bvy = GJK_V[1]; bvz = GJK_V[2];
+      bx0 = GJK_S[0]; by0 = GJK_S[1]; bz0 = GJK_S[2];
+      bx1 = GJK_S[3]; by1 = GJK_S[4]; bz1 = GJK_S[5];
+      bx2 = GJK_S[6]; by2 = GJK_S[7]; bz2 = GJK_S[8];
+    }
+  };
+
+  checkFace(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+  checkFace(ax, ay, az, cx, cy, cz, dx, dy, dz, bx, by, bz);
+  checkFace(ax, ay, az, dx, dy, dz, bx, by, bz, cx, cy, cz);
+  checkFace(bx, by, bz, dx, dy, dz, cx, cy, cz, ax, ay, az);
+
+  if (bestCount < 0) return -1; // origin is inside tetrahedron
+  GJK_V[0] = bvx; GJK_V[1] = bvy; GJK_V[2] = bvz;
+  GJK_S[0] = bx0; GJK_S[1] = by0; GJK_S[2] = bz0;
+  GJK_S[3] = bx1; GJK_S[4] = by1; GJK_S[5] = bz1;
+  GJK_S[6] = bx2; GJK_S[7] = by2; GJK_S[8] = bz2;
+  return bestCount;
+}
+
+/**
+ * Exact distance between two boxes, negative when they overlap, and the direction that moves B away from A.
+ * Uses zero-allocation GJK on the Minkowski difference B - A with a duality-gap certificate (exact to 1e-12 even
+ * on long, nearly parallel boxes), falling back to SAT on overlap and exact corner/edge distance on degeneracy.
+ */
+export function obbDistance(a, b, hintDir = null) {
+  let dx, dy, dz;
+  if (hintDir) {
+    dx = -hintDir[0]; dy = -hintDir[1]; dz = -hintDir[2];
+  } else {
+    dx = a.center[0] - b.center[0];
+    dy = a.center[1] - b.center[1];
+    dz = a.center[2] - b.center[2];
+  }
+  if (dx * dx + dy * dy + dz * dz < 1e-24) { dx = 1; dy = 0; dz = 0; }
+
+  supportDiff(a, b, dx, dy, dz);
+  GJK_S[0] = GJK_W[0]; GJK_S[1] = GJK_W[1]; GJK_S[2] = GJK_W[2];
+  GJK_V[0] = GJK_W[0]; GJK_V[1] = GJK_W[1]; GJK_V[2] = GJK_W[2];
+  let n = 1;
+
+  for (let iter = 0; iter < 32; iter++) {
+    const vx = GJK_V[0], vy = GJK_V[1], vz = GJK_V[2];
+    const vLenSq = vx * vx + vy * vy + vz * vz;
+    if (vLenSq <= 1e-18) {
+      const sat = testObbOverlap(a, b, 1e-7);
+      if (sat.overlaps) return { distance: -sat.penetrationDepth, direction: sat.axis };
+      const apart = vec3.sub(b.center, a.center);
+      const len = vec3.len(apart);
+      return { distance: Math.sqrt(vLenSq), direction: len > 1e-9 ? vec3.scale(apart, 1 / len) : [0, 1, 0] };
+    }
+    supportDiff(a, b, -vx, -vy, -vz);
+    const wx = GJK_W[0], wy = GJK_W[1], wz = GJK_W[2];
+    const vw = vx * wx + vy * wy + vz * wz;
+    const dist = Math.sqrt(vLenSq);
+    // Duality-gap certificate: |v| - dot(w, v)/|v| = (vLenSq - vw)/|v| bounds true distance error
+    if (vLenSq - vw <= 1e-12 * dist * Math.max(1, dist)) {
+      if (dist <= 1e-9) {
+        const sat = testObbOverlap(a, b, 1e-7);
+        if (sat.overlaps) return { distance: -sat.penetrationDepth, direction: sat.axis };
+        const apart = vec3.sub(b.center, a.center);
+        const len = vec3.len(apart);
+        return { distance: dist, direction: len > 1e-9 ? vec3.scale(apart, 1 / len) : [0, 1, 0] };
+      }
+      return { distance: dist, direction: [vx / dist, vy / dist, vz / dist] };
+    }
+    // Check if support vertex is already in simplex
+    let dup = false;
+    const dupTol = 1e-22 * Math.max(1, vLenSq);
+    for (let k = 0; k < n; k++) {
+      const ex = wx - GJK_S[k * 3], ey = wy - GJK_S[k * 3 + 1], ez = wz - GJK_S[k * 3 + 2];
+      if (ex * ex + ey * ey + ez * ez <= dupTol) { dup = true; break; }
+    }
+    if (dup) break;
+    GJK_S[n * 3] = wx; GJK_S[n * 3 + 1] = wy; GJK_S[n * 3 + 2] = wz;
+    n = reduceSimplex(n + 1);
+    if (n < 0) {
+      const sat = testObbOverlap(a, b, 1e-7);
+      if (sat.overlaps) return { distance: -sat.penetrationDepth, direction: sat.axis };
+      return obbDistanceExactFallback(a, b);
+    }
+  }
+
+  const sat = testObbOverlap(a, b, 1e-7);
+  if (sat.overlaps) return { distance: -sat.penetrationDepth, direction: sat.axis };
+  return obbDistanceExactFallback(a, b);
+}
+
 /**
  * Bring box B towards box A from the far side along the unit direction `way`, until the closest points are `gap`
  * apart. Returns how far B moves (`step`), and the `normal` of the contact, scaled so that normal . way = 1: sliding B
@@ -282,16 +564,33 @@ export function obbDistance(a, b) {
  * and `step` only brings it level with A.
  */
 export function moveToGap(a, b, way, gap) {
-  const reach = (box) => box.axes.reduce((sum, axis, k) => sum + Math.abs(vec3.dot(axis, way)) * box.halfExtents[k], 0);
-  const level = vec3.dot(vec3.sub(a.center, b.center), way) + reach(a) + reach(b) + gap;
+  const wx = way[0], wy = way[1], wz = way[2];
+  const a0 = a.axes[0], a1 = a.axes[1], a2 = a.axes[2];
+  const b0 = b.axes[0], b1 = b.axes[1], b2 = b.axes[2];
+  const reachA =
+    Math.abs(a0[0] * wx + a0[1] * wy + a0[2] * wz) * a.halfExtents[0] +
+    Math.abs(a1[0] * wx + a1[1] * wy + a1[2] * wz) * a.halfExtents[1] +
+    Math.abs(a2[0] * wx + a2[1] * wy + a2[2] * wz) * a.halfExtents[2];
+  const reachB =
+    Math.abs(b0[0] * wx + b0[1] * wy + b0[2] * wz) * b.halfExtents[0] +
+    Math.abs(b1[0] * wx + b1[1] * wy + b1[2] * wz) * b.halfExtents[1] +
+    Math.abs(b2[0] * wx + b2[1] * wy + b2[2] * wz) * b.halfExtents[2];
+  const level = (a.center[0] - b.center[0]) * wx + (a.center[1] - b.center[1]) * wy + (a.center[2] - b.center[2]) * wz + reachA + reachB + gap;
   let step = level, normal = way, closest = Infinity;
+  let hintDir = way;
+  const shiftedCenter = [0, 0, 0];
+  const shiftedB = { center: shiftedCenter, axes: b.axes, halfExtents: b.halfExtents };
   // The distance along a straight line is convex, so stepping by its slope from outside never jumps past the contact.
   for (let k = 0; k < 60; k++) {
-    const { distance, direction } = obbDistance(a, { ...b, center: vec3.add(b.center, vec3.scale(way, step)) });
-    const slope = vec3.dot(direction, way);
-    if (distance > 1e-9 && slope > 1e-6) normal = vec3.scale(direction, 1 / slope);
+    shiftedCenter[0] = b.center[0] + wx * step;
+    shiftedCenter[1] = b.center[1] + wy * step;
+    shiftedCenter[2] = b.center[2] + wz * step;
+    const { distance, direction } = obbDistance(a, shiftedB, hintDir);
+    hintDir = direction;
+    const slope = direction[0] * wx + direction[1] * wy + direction[2] * wz;
+    if (distance > 1e-9 && slope > 1e-6) normal = [direction[0] / slope, direction[1] / slope, direction[2] / slope];
     if (distance <= gap + 1e-9) return { step, normal, miss: null };
-    closest = Math.min(closest, distance);
+    if (distance < closest) closest = distance;
     if (slope <= 1e-6) break;
     step -= (distance - gap) / slope;
   }

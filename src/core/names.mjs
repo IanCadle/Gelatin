@@ -63,12 +63,21 @@ export function didYouMean(name, candidates) {
 export function warnUnknownKeys(obj, knownKeys, where = 'options', removed = null) {
   if (!obj || typeof obj !== 'object') return [];
   const known = knownKeys instanceof Set ? knownKeys : new Set(knownKeys);
-  const unknown = Object.keys(obj).filter((k) => k[0] !== '_' && !known.has(k));
-  for (const key of unknown) {
+  let unknown = null;
+  for (const k in obj) {
+    if (Object.hasOwn(obj, k) && k.charCodeAt(0) !== 95 && !known.has(k)) {
+      if (!unknown) unknown = [];
+      unknown.push(k);
+    }
+  }
+  if (!unknown) return [];
+  const loc = typeof where === 'function' ? where : String(where);
+  for (let i = 0; i < unknown.length; i++) {
+    const key = unknown[i];
     const old = removed && Object.hasOwn(removed, key) ? removed[key] : null;
     const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, known);
-    if (typeof where === 'function') where('UNKNOWN', `is not a known setting.${hint}`, key);
-    else warnOnce(`Unknown key "${key}" in ${where}.${hint}`);
+    if (typeof loc === 'function') loc('UNKNOWN', `is not a known setting.${hint}`, key);
+    else warnOnce(`Unknown key "${key}" in ${loc}.${hint}`);
   }
   return unknown;
 }

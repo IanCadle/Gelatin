@@ -25,14 +25,19 @@ Each folder in `src/` is one import, and `types/` has a file of the same name.
 - `geom`: shapes. Every mesh carries curvature, cavity, wind and thickness per vertex.
 - `constraints`: the placement solver. `ir`: scenes as JSON, built on it. `agent`: the checker and the MCP server, built on both.
 - `gpu`: the WebGPU renderer. `viewer`: `mountViewer`, the WebGL 2 and software renderers, live edits.
+- `react`: SSR-safe React 18/19 StrictMode viewer hook and canvas adapter (zero hard `react` runtime dependency).
+- `@gelatin/engine/react`: `createGelatinReact`, `useGelatinViewer`, `mountViewerWithAbort`, `isAbortError`
 - `gltf`, `anim`, `sim`, `fx`, `meshlet`: optional, and nothing in the root import may import them.
 - `wasm`: loads `dist/kernels/*.wasm`, built from `crates/`. Each kernel has a JavaScript copy that gives the same result.
+- `scripts/chrome.mjs` and `scripts/frames.mjs`: headless Chrome harness, cross-process GPU mutex, and frame tools.
+- `@gelatin/engine/testing`: `openChrome`, `serve`, `acquireGpuLock`, `withGpuLock`, `isPidAlive`, `DEFAULT_GPU_LOCK_PATH`, `ROOT`, `sleep`, `flag`, `option`
 
 ## Rules
 - Metres, right-handed, Y up, triangles counter-clockwise from outside. Angles in radians, except sun angles and `maxSlopeDeg`.
-- No dependencies at run time. Rapier is passed in by the user.
-- The renderer may not ask for optional WebGPU features or special page headers.
-- Never fail silently: throw, or warn once and say what to write instead.
+- No dependencies at run time. Rapier (`@gelatin/engine/sim`) and React (`@gelatin/engine/react`) are passed in by the user.
+- **Locked Policy R1 (WebGPU baseline + feature-detected accelerators):** Baseline WebGPU 1.0 is mandatory on every code path, and the renderer may never require special page headers (COOP/COEP are permitted only on local benchmark/test pages, never in production apps). Optional WebGPU accelerators — `texture-compression-bc`, `texture-compression-etc2`, `texture-compression-astc`, `subgroups` (validated across subgroup sizes 8, 16, 32, and 64), `shader-f16`, and `primitive_index` — may be requested **only** when `adapter.features.has(...)` reports them, and every accelerated path **must** maintain a baseline WGSL 1.0 twin verified with all optional features force-disabled in CI. Never bind baseline-illegal `STORAGE_BINDING` formats (`rg8unorm`, `r8unorm`, `rg16float`, `rg16uint`) and stay within baseline WebGPU 1.0 limits (`<= 8` storage buffers and `<= 16` sampled textures per shader stage, `<= 4` bind groups).
+- **Code-splitting & zero-side-effect packaging (v4.0):** `package.json` declares `"sideEffects": false`; modules in `src/` must not perform work at import time, `@gelatin/engine/react` must remain SSR-safe (no top-level `window`, `document`, or `Worker` access), and heavy optional GPU passes/features must stay behind lazy dynamic `import()` boundaries so `npm run build` Brotli budgets hold.
+- **Zero silent failures:** Never fail silently — throw on broken contracts or unrecoverable errors, or warn once with a concrete fix and surface omitted features / load errors explicitly. Every empty `catch` must explain why ignoring the error is safe (`npm run check:rules`).
 - One name per setting, and one place that owns it.
 - No demo content in `src/`. Scenes go in `examples/`, test models in `test/helpers/`.
 - A fix comes with a test that failed before it. When you change an option, change `types/`, and the docs where they mention it; `test/docs.test.mjs` runs them. What breaks old code also gets a line in `CHANGELOG.md`.

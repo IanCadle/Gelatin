@@ -1,13 +1,20 @@
-// @gelatin/engine/anim — Zero-dependency runtime skeletal animation, multi-clip blend tree,
-// and analytical 2-bone IK.
+// @gelatin/engine/anim — Zero-dependency runtime skeletal animation, hemisphere-aligned Nlerp
+// & additive blend tree, Bollo inertialization, bone masks, root motion, DQS/LBS, and analytic 2-bone + FABRIK IK.
 // Conventions: column-major Float32Array(16) matrices, right-handed Y-up metres, [x, y, z, w] quaternions.
 
 import {
-  didYouMean, entryTransform, eulerToQuat, mat4, moveEntry, quatNormalize, quatSlerp, quatToEuler, sampleTrack, warnUnknownKeys,
+  createTrackCursor, didYouMean, entryTransform, eulerToQuat, mat4, moveEntry,
+  quatNormalize, quatToEuler, sampleTrack, warnUnknownKeys,
 } from '../core/index.mjs';
-import { EPS, parentFirstOrder, quatFromToUnit, quatMultiply } from './math.mjs';
+import {
+  EPS, clampQuinticVelocity, mat4ToDualQuat, mat4ToQuat, parentFirstOrder,
+  quatConjugate, quatExp, quatExtractTwistY, quatFromAxisAngle, quatFromToUnit,
+  quatLog, quatMultiply, quatRotateVec3, quatScaleAngle, quinticInertialValue,
+  skinVerticesDualQuat, skinVerticesLBS, solveFABRIK, stepSpringDamper,
+} from './math.mjs';
 
 const ZERO3 = Object.freeze([0, 0, 0]);
+const ID_QUAT = Object.freeze([0, 0, 0, 1]);
 
 function finite(value, what) {
   if (!Number.isFinite(value)) throw new RangeError(`${what} must be a finite number, got ${typeof value === 'object' ? JSON.stringify(value) : value}`);
@@ -23,34 +30,7 @@ function checkPlace(thing, what) {
 
 // `rot` is YXZ Euler angles or a quaternion; missing means no turn.
 function writeRotInput(rot, out, off) {
-  quatNormalize(rot?.length === 3 ? eulerToQuat(...rot) : rot ?? [0, 0, 0, 1], out, 0, off);
-}
-
-function quatRotateVec3(q, v) {
-  const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
-  const vx = v[0], vy = v[1], vz = v[2];
-  // t = 2 * cross(q.xyz, v); v' = v + qw * t + cross(q.xyz, t)
-  const tx = 2 * (qy * vz - qz * vy);
-  const ty = 2 * (qz * vx - qx * vz);
-  const tz = 2 * (qx * vy - qy * vx);
-  return [
-    vx + qw * tx + (qy * tz - qz * ty),
-    vy + qw * ty + (qz * tx - qx * tz),
-    vz + qw * tz + (qx * ty - qy * tx),
-  ];
-}
-
-function quatFromAxisAngle(axis, angle) {
-  const half = angle * 0.5;
-  const s = Math.sin(half);
-  const len = Math.hypot(axis[0], axis[1], axis[2]);
-  if (len < EPS) return [0, 0, 0, 1];
-  const inv = s / len;
-  return [axis[0] * inv, axis[1] * inv, axis[2] * inv, Math.cos(half)];
-}
-
-function quatConjugate(q) {
-  return [-q[0], -q[1], -q[2], q[3]];
+  quatNormalize(rot?.length === 3 ? eulerToQuat(...rot) : rot ?? ID_QUAT, out, 0, off);
 }
 
 // One view per `stride`-long slice, made once so per-frame matrix code allocates nothing.
@@ -64,8 +44,18 @@ function toMatrix(m, what) {
   return Float32Array.from(m);
 }
 
+function checkEnum(val, def, a, b, label, where) {
+  if (val === undefined || val === a) return val ?? def;
+  if (val === b) return b;
+  throw new RangeError(`${where}: ${label} must be "${a}" or "${b}", got ${JSON.stringify(val)}`);
+}
+const checkSkinningMode = (m, w) => checkEnum(m, 'lbs', 'lbs', 'dqs', 'skinningMode', w);
+const checkBlendMode = (m, w) => checkEnum(m, 'override', 'override', 'additive', 'blendMode', w);
+const checkFadeMode = (m, w) => checkEnum(m, 'crossfade', 'crossfade', 'inertial', 'fadeMode', w);
+const checkInertialMode = (m, w) => checkEnum(m, 'quintic', 'quintic', 'spring', 'inertialMode', w);
+
 // ============================================================================
-// 1. Skeleton (Hierarchical Joint Pose, Auto-IBM, Zero-GC Skinning Matrices)
+// 1. Skeleton (SoA Dirty-Flagged Joint Pose, DQS/LBS, Double-Buffered prevJoints)
 // ============================================================================
 
 /**
@@ -120,10 +110,13 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   const worldMatrices = new Float32Array(jointCount * 16);
   const inverseBindMatrices = new Float32Array(jointCount * 16);
   const jointMatrices = new Float32Array(jointCount * 16);
+  const prevJointMatrices = new Float32Array(jointCount * 16);
+  const localDirty = new Uint8Array(jointCount).fill(1);
+  const worldDirty = new Uint8Array(jointCount).fill(1);
   const local = sliceViews(localMatrices, 16);
   const world = sliceViews(worldMatrices, 16);
   const inverseBind = sliceViews(inverseBindMatrices, 16);
-  const skinning = sliceViews(jointMatrices, 16);
+  const mulScratch = new Float32Array(16);
 
   for (let i = 0; i < jointCount; i++) {
     const j = joints[i];
@@ -134,27 +127,30 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   const localPos = bindPos.slice();
   const localRot = bindRot.slice();
   const localScale = bindScale.slice();
+  const cachedPos = localPos.slice();
+  const cachedRot = localRot.slice();
+  const cachedScale = localScale.slice();
   const pos = sliceViews(localPos, 3);
-  const rot = sliceViews(localRot, 4);
   const scale = sliceViews(localScale, 3);
 
+  let skinningMode = checkSkinningMode(opts?.skinningMode, 'createSkeleton');
+  let dualQuatPalette = skinningMode === 'dqs' ? new Float32Array(jointCount * 8) : null;
+  let prevDualQuatPalette = skinningMode === 'dqs' ? new Float32Array(jointCount * 8) : null;
   let rootMatrix = null;
   let invMeshMatrix = null;
-  let dirty = false;
+  let dirty = true;
+  let rootDirty = true;
+  let invMeshDirty = true;
+  let initialized = false;
+  let lastUpdatedJointCount = 0;
 
-  // World matrices of the local pose; `above(i)` is the matrix above root joint i, if any.
-  function composeWorld(above) {
-    for (let k = 0; k < jointCount; k++) {
-      const i = order[k];
-      mat4.compose(pos[i], rot[i], scale[i], local[i]);
-      const parent = parents[i] >= 0 ? world[parents[i]] : above(i);
-      if (parent) mat4.multiply(parent, local[i], world[i]);
-      else world[i].set(local[i]);
-    }
+  // Bind-pose world matrices and automatic inverse bind matrices.
+  for (let k = 0; k < jointCount; k++) {
+    const i = order[k];
+    mat4.compose(localPos, localRot, localScale, localMatrices, i * 3, i * 4, i * 3, i * 16);
+    if (parents[i] >= 0) mat4.multiply(worldMatrices, localMatrices, worldMatrices, parents[i] * 16, i * 16, i * 16);
+    else world[i].set(local[i]);
   }
-
-  // Joints without an inverse bind matrix are bound where the list itself places them.
-  composeWorld(() => null);
   for (let i = 0; i < jointCount; i++) {
     const ibm = joints[i].inverseBindMatrix ?? skin?.inverseBindMatrices?.subarray(i * 16, i * 16 + 16);
     if (ibm) inverseBind[i].set(toMatrix(ibm, `createSkeleton: inverse bind matrix of joint "${names[i]}"`));
@@ -163,15 +159,33 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
 
   const importedParents = joints.map((j, i) =>
     (parents[i] < 0 ? toMatrix(j.parentWorldMatrix, `createSkeleton: parentWorldMatrix of joint "${names[i]}"`) : null));
-  const aboveRoot = (i) => rootMatrix ?? importedParents[i];
+
+  function ensureDualQuats() {
+    if (!dualQuatPalette) {
+      dualQuatPalette = new Float32Array(jointCount * 8);
+      prevDualQuatPalette = new Float32Array(jointCount * 8);
+      for (let i = 0; i < jointCount; i++) {
+        mat4ToDualQuat(jointMatrices, dualQuatPalette, i * 16, i * 8);
+        mat4ToDualQuat(prevJointMatrices, prevDualQuatPalette, i * 16, i * 8);
+      }
+    }
+    return dualQuatPalette;
+  }
+
+  function setSkinningMode(mode) {
+    skinningMode = checkSkinningMode(mode, 'setSkinningMode');
+    if (skinningMode === 'dqs') ensureDualQuats();
+  }
 
   function setRootMatrix(m) {
     rootMatrix = toMatrix(m, 'setRootMatrix');
+    rootDirty = true;
     dirty = true;
   }
 
   function setInvMeshMatrix(m) {
     invMeshMatrix = toMatrix(m, 'setInvMeshMatrix');
+    invMeshDirty = true;
     dirty = true;
   }
 
@@ -184,6 +198,17 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     return nodeIndexToJoint.get(nodeIdx) ?? -1;
   }
 
+  function markJointDirty(idxOrName = null) {
+    if (idxOrName === null || idxOrName === undefined) {
+      localDirty.fill(1);
+    } else {
+      const i = resolveJoint(idxOrName);
+      if (i < 0) return;
+      localDirty[i] = 1;
+    }
+    dirty = true;
+  }
+
   function setJointPose(idxOrName, pose) {
     const i = resolveJoint(idxOrName);
     if (i < 0) throw new Error(`setJointPose: the skeleton has no joint ${JSON.stringify(idxOrName)}.${typeof idxOrName === 'string' ? didYouMean(idxOrName, names) : ''}`);
@@ -191,6 +216,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     if (pose.pos) pos[i].set(pose.pos);
     if (pose.rot) writeRotInput(pose.rot, localRot, i * 4);
     if (pose.scale) scale[i].set(pose.scale);
+    localDirty[i] = 1;
     dirty = true;
   }
 
@@ -198,19 +224,84 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     localPos.set(bindPos);
     localRot.set(bindRot);
     localScale.set(bindScale);
+    localDirty.fill(1);
     dirty = true;
   }
 
+  function capturePrevJointMatrices() {
+    prevJointMatrices.set(jointMatrices);
+    if (prevDualQuatPalette && dualQuatPalette) prevDualQuatPalette.set(dualQuatPalette);
+  }
+
   // Passing rootMatrix/invMeshMatrix stores them, so later mixer.update() calls keep them.
-  function update(newRootMatrix = undefined, newInvMeshMatrix = undefined) {
+  function update(newRootMatrix = undefined, newInvMeshMatrix = undefined, updateOpts = null) {
     if (newRootMatrix !== undefined) setRootMatrix(newRootMatrix);
     if (newInvMeshMatrix !== undefined) setInvMeshMatrix(newInvMeshMatrix);
-    composeWorld(aboveRoot);
-    for (let i = 0; i < jointCount; i++) {
-      mat4.multiply(world[i], inverseBind[i], skinning[i]);
-      if (invMeshMatrix) mat4.multiply(invMeshMatrix, skinning[i], skinning[i]);
+    if (initialized && !updateOpts?.preservePrev) capturePrevJointMatrices();
+
+    if (!updateOpts?.trustDirty) {
+      for (let i = 0; i < jointCount; i++) {
+        if (localDirty[i]) continue;
+        const p3 = i * 3, r4 = i * 4;
+        if (
+          localPos[p3] !== cachedPos[p3] || localPos[p3 + 1] !== cachedPos[p3 + 1] || localPos[p3 + 2] !== cachedPos[p3 + 2]
+          || localRot[r4] !== cachedRot[r4] || localRot[r4 + 1] !== cachedRot[r4 + 1]
+          || localRot[r4 + 2] !== cachedRot[r4 + 2] || localRot[r4 + 3] !== cachedRot[r4 + 3]
+          || localScale[p3] !== cachedScale[p3] || localScale[p3 + 1] !== cachedScale[p3 + 1] || localScale[p3 + 2] !== cachedScale[p3 + 2]
+        ) {
+          localDirty[i] = 1;
+        }
+      }
     }
+
+    let updated = 0;
+    for (let k = 0; k < jointCount; k++) {
+      const i = order[k];
+      const p = parents[i];
+      const lDirty = localDirty[i];
+      const pDirty = p >= 0 ? worldDirty[p] : rootDirty;
+      const mOff = i * 16;
+      if (lDirty) {
+        const p3 = i * 3, r4 = i * 4;
+        cachedPos[p3] = localPos[p3]; cachedPos[p3 + 1] = localPos[p3 + 1]; cachedPos[p3 + 2] = localPos[p3 + 2];
+        cachedRot[r4] = localRot[r4]; cachedRot[r4 + 1] = localRot[r4 + 1]; cachedRot[r4 + 2] = localRot[r4 + 2]; cachedRot[r4 + 3] = localRot[r4 + 3];
+        cachedScale[p3] = localScale[p3]; cachedScale[p3 + 1] = localScale[p3 + 1]; cachedScale[p3 + 2] = localScale[p3 + 2];
+        mat4.compose(localPos, localRot, localScale, localMatrices, p3, r4, p3, mOff);
+        localDirty[i] = 0;
+      }
+      if (lDirty || pDirty) {
+        worldDirty[i] = 1;
+        if (p >= 0) {
+          mat4.multiply(worldMatrices, localMatrices, worldMatrices, p * 16, mOff, mOff);
+        } else {
+          const above = rootMatrix ?? importedParents[i];
+          if (above) mat4.multiply(above, localMatrices, worldMatrices, 0, mOff, mOff);
+          else world[i].set(local[i]);
+        }
+      } else {
+        worldDirty[i] = 0;
+      }
+      if (worldDirty[i] || invMeshDirty) {
+        if (invMeshMatrix) {
+          // Use scratch buffer to avoid mat4.multiply out === b aliasing.
+          mat4.multiply(worldMatrices, inverseBindMatrices, mulScratch, mOff, mOff, 0);
+          mat4.multiply(invMeshMatrix, mulScratch, jointMatrices, 0, 0, mOff);
+        } else {
+          mat4.multiply(worldMatrices, inverseBindMatrices, jointMatrices, mOff, mOff, mOff);
+        }
+        if (dualQuatPalette && skinningMode === 'dqs') mat4ToDualQuat(jointMatrices, dualQuatPalette, mOff, i * 8);
+        updated++;
+      }
+    }
+
+    rootDirty = false;
+    invMeshDirty = false;
     dirty = false;
+    lastUpdatedJointCount = updated;
+    if (!initialized) {
+      capturePrevJointMatrices();
+      initialized = true;
+    }
     return jointMatrices;
   }
   update(opts?.rootMatrix, opts?.invMeshMatrix ?? skin?.invMeshMatrix);
@@ -218,7 +309,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   function getJointWorldPosition(idxOrName, out = [0, 0, 0]) {
     const i = resolveJoint(idxOrName);
     if (i < 0) return null;
-    if (dirty) update();
+    if (dirty) update(undefined, undefined, { preservePrev: true });
     out[0] = world[i][12];
     out[1] = world[i][13];
     out[2] = world[i][14];
@@ -228,12 +319,24 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   function getJointWorldMatrix(idxOrName, out = new Float32Array(16)) {
     const i = resolveJoint(idxOrName);
     if (i < 0) return null;
-    if (dirty) update();
+    if (dirty) update(undefined, undefined, { preservePrev: true });
     out.set(world[i]);
     return out;
   }
 
-  return {
+  function skinVertices(mesh, outPositions = null, outNormals = null) {
+    if (dirty) update(undefined, undefined, { preservePrev: true });
+    const dstPos = outPositions ?? new Float32Array(mesh.positions.length);
+    const dstNorm = outNormals ?? (mesh.normals ? new Float32Array(mesh.normals.length) : null);
+    if (skinningMode === 'dqs') {
+      skinVerticesDualQuat(mesh.positions, mesh.normals, mesh.joints, mesh.weights, ensureDualQuats(), dstPos, dstNorm);
+    } else {
+      skinVerticesLBS(mesh.positions, mesh.normals, mesh.joints, mesh.weights, jointMatrices, dstPos, dstNorm);
+    }
+    return { positions: dstPos, normals: dstNorm };
+  }
+
+  const api = {
     jointCount,
     joints: names.map((name, i) => ({
       index: i,
@@ -257,8 +360,20 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     worldMatrices,
     inverseBindMatrices,
     jointMatrices,
+    prevJointMatrices,
+    localDirty,
+    worldDirty,
+    get dualQuatPalette() { return dualQuatPalette; },
+    get prevDualQuatPalette() { return prevDualQuatPalette; },
+    get skinningMode() { return skinningMode; },
+    get lastUpdatedJointCount() { return lastUpdatedJointCount; },
     get rootMatrix() { return rootMatrix; },
     get invMeshMatrix() { return invMeshMatrix; },
+    setSkinningMode,
+    getDualQuatPalette: ensureDualQuats,
+    getPrevJointMatrices() { return prevJointMatrices; },
+    capturePrevJointMatrices,
+    markJointDirty,
     setRootMatrix,
     setInvMeshMatrix,
     resolveJoint,
@@ -268,18 +383,26 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     update,
     getJointWorldPosition,
     getJointWorldMatrix,
+    skinVertices,
+    applyTwoBoneIK(rootJoint, midJoint, endJoint, targetPos, polePos = null) {
+      return applyTwoBoneIK(api, rootJoint, midJoint, endJoint, targetPos, polePos);
+    },
+    applyFABRIK(jointChain, targetPos, ikOpts = null) {
+      return applyFABRIK(api, jointChain, targetPos, ikOpts);
+    },
   };
+  return api;
 }
 
 // ============================================================================
-// 2. Animation Clip (O(log N) Keyframe Search, Slerp, Step & Cubic-Hermite)
+// 2. Animation Clip (O(1) Cursor-Hinted / O(log N) Keyframe Sampling)
 // ============================================================================
 
 const TRACK_PATHS = ['translation', 'rotation', 'scale', 'weights'];
 const INTERPOLATIONS = ['LINEAR', 'STEP', 'CUBICSPLINE'];
 
 /**
- * Create an immutable animation clip with O(log N) binary search keyframe sampling.
+ * Create an immutable animation clip with O(1) cursor-hinted (and O(log N) fallback) keyframe sampling.
  * Track times and values must be finite and times must not go backwards.
  */
 export function createAnimationClip(name, tracks = []) {
@@ -326,16 +449,16 @@ export function createAnimationClip(name, tracks = []) {
     name: clipName,
     duration,
     tracks: normalizedTracks,
-    sampleTrack(trackOrIndex, time, out = null, outOff = 0) {
+    sampleTrack(trackOrIndex, time, out = null, outOff = 0, cursor = null, cursorOff = 0) {
       const track = typeof trackOrIndex === 'number' ? normalizedTracks[trackOrIndex] : trackOrIndex;
       if (!track) throw new Error(`Animation clip "${clipName}" has no track ${trackOrIndex} (it has ${normalizedTracks.length})`);
-      return sampleTrack(track, time, out, outOff);
+      return sampleTrack(track, time, out, outOff, cursor, cursorOff);
     },
   };
 }
 
 // ============================================================================
-// 3. Animation Mixer (Multi-Clip Blend Tree, CrossFade)
+// 3. Animation Mixer (Hemisphere-Aligned Nlerp, Additive, Masks, Inertialization, Root Motion)
 // ============================================================================
 
 function normalizeLoopMode(loop) {
@@ -345,66 +468,361 @@ function normalizeLoopMode(loop) {
   throw new Error(`Unsupported animation loop mode: "${loop}" (expected 'repeat', 'once', 'pingpong', or boolean)`);
 }
 
-// Finish a weighted sum: clips that add up to less than full weight leave the rest to the rest value.
-function finishBlend(sum, w, rest, out, o, n) {
-  const scale = w > 1 ? 1 / w : 1;
-  const restWeight = w < 1 ? 1 - w : 0;
-  for (let k = o; k < o + n; k++) out[k] = sum[k] * scale + rest[k] * restWeight;
-}
-
-// Blends weighted translations, rotations and scales for `count` joints, nodes or objects.
+// Blends base weighted translations, rotations (hemisphere-aligned Nlerp) and scales + additive layers.
 function createPoseBlender(count) {
   const posSum = new Float64Array(count * 3), posW = new Float64Array(count);
-  const rotSum = new Float64Array(count * 4), rotW = new Float64Array(count);
+  const rotSum = new Float64Array(count * 4), rotRef = new Float64Array(count * 4), rotW = new Float64Array(count);
   const scaleSum = new Float64Array(count * 3), scaleW = new Float64Array(count);
 
-  function addVec3(sum, weights, i, v, w) {
-    for (let k = 0; k < 3; k++) sum[i * 3 + k] += v[k] * w;
-    weights[i] += w;
+  let hasAdditive = false;
+  let addPos = null, addPosMask = null, addRot = null, addRotMask = null, addScale = null, addScaleMask = null;
+  const qRefInv = new Float64Array(4), qDelta = new Float64Array(4), qScaled = new Float64Array(4), qTmp = new Float64Array(4);
+
+  function ensureAdditive() {
+    if (!addPos) {
+      addPos = new Float64Array(count * 3);
+      addPosMask = new Uint8Array(count);
+      addRot = new Float64Array(count * 4);
+      addRotMask = new Uint8Array(count);
+      addScale = new Float64Array(count * 3);
+      addScaleMask = new Uint8Array(count);
+    }
+    hasAdditive = true;
   }
 
   return {
     reset() {
-      posSum.fill(0); posW.fill(0); rotW.fill(0); scaleSum.fill(0); scaleW.fill(0);
-    },
-    add(i, path, v, w) {
-      if (path === 'translation') addVec3(posSum, posW, i, v, w);
-      else if (path === 'scale') addVec3(scaleSum, scaleW, i, v, w);
-      else {
-        const total = rotW[i] + w;
-        if (rotW[i] === 0) for (let k = 0; k < 4; k++) rotSum[i * 4 + k] = v[k];
-        else quatSlerp(rotSum, v, w / total, rotSum, i * 4, 0, i * 4);
-        rotW[i] = total;
+      posSum.fill(0); posW.fill(0);
+      rotSum.fill(0); rotW.fill(0);
+      scaleSum.fill(0); scaleW.fill(0);
+      if (hasAdditive) {
+        addPos.fill(0); addPosMask.fill(0);
+        addRotMask.fill(0);
+        addScale.fill(0); addScaleMask.fill(0);
+        hasAdditive = false;
       }
     },
-    resolve(rest, out) {
+    add(i, path, v, w) {
+      if (path === 'translation') {
+        const o = i * 3;
+        posSum[o] += v[0] * w; posSum[o + 1] += v[1] * w; posSum[o + 2] += v[2] * w;
+        posW[i] += w;
+      } else if (path === 'scale') {
+        const o = i * 3;
+        scaleSum[o] += v[0] * w; scaleSum[o + 1] += v[1] * w; scaleSum[o + 2] += v[2] * w;
+        scaleW[i] += w;
+      } else {
+        const o = i * 4;
+        if (rotW[i] === 0) {
+          rotRef[o] = v[0]; rotRef[o + 1] = v[1]; rotRef[o + 2] = v[2]; rotRef[o + 3] = v[3];
+          rotSum[o] = v[0] * w; rotSum[o + 1] = v[1] * w; rotSum[o + 2] = v[2] * w; rotSum[o + 3] = v[3] * w;
+        } else {
+          const dot = rotRef[o] * v[0] + rotRef[o + 1] * v[1] + rotRef[o + 2] * v[2] + rotRef[o + 3] * v[3];
+          const s = dot < 0 ? -w : w;
+          rotSum[o] += v[0] * s; rotSum[o + 1] += v[1] * s; rotSum[o + 2] += v[2] * s; rotSum[o + 3] += v[3] * s;
+        }
+        rotW[i] += w;
+      }
+    },
+    addAdditive(i, path, v, w, refBuf, refOff) {
+      ensureAdditive();
+      if (path === 'translation') {
+        const o = i * 3;
+        addPos[o]     += (v[0] - refBuf[refOff]) * w;
+        addPos[o + 1] += (v[1] - refBuf[refOff + 1]) * w;
+        addPos[o + 2] += (v[2] - refBuf[refOff + 2]) * w;
+        addPosMask[i] = 1;
+      } else if (path === 'scale') {
+        const o = i * 3;
+        const r0 = refBuf[refOff], r1 = refBuf[refOff + 1], r2 = refBuf[refOff + 2];
+        addScale[o]     += ((r0 !== 0 ? v[0] / r0 : 1) - 1) * w;
+        addScale[o + 1] += ((r1 !== 0 ? v[1] / r1 : 1) - 1) * w;
+        addScale[o + 2] += ((r2 !== 0 ? v[2] / r2 : 1) - 1) * w;
+        addScaleMask[i] = 1;
+      } else {
+        const o = i * 4;
+        quatConjugate(refBuf, qRefInv, refOff, 0);
+        quatMultiply(qRefInv, v, qDelta, 0, 0, 0);
+        quatScaleAngle(qDelta, w, qScaled, 0, 0);
+        if (!addRotMask[i]) {
+          addRot[o] = qScaled[0]; addRot[o + 1] = qScaled[1]; addRot[o + 2] = qScaled[2]; addRot[o + 3] = qScaled[3];
+          addRotMask[i] = 1;
+        } else {
+          quatMultiply(addRot, qScaled, qTmp, o, 0, 0);
+          quatNormalize(qTmp, addRot, 0, o);
+        }
+      }
+    },
+    resolve(rest, out, dirtyFlags = null) {
+      const rp = rest.pos, rr = rest.rot, rs = rest.scale;
+      const op = out.pos, or = out.rot, os = out.scale;
       for (let i = 0; i < count; i++) {
-        finishBlend(posSum, posW[i], rest.pos, out.pos, i * 3, 3);
-        finishBlend(scaleSum, scaleW[i], rest.scale, out.scale, i * 3, 3);
-        if (rotW[i] > 0 && rotW[i] < 1) quatSlerp(rest.rot, rotSum, rotW[i], out.rot, i * 4, i * 4, i * 4);
-        else for (let k = i * 4; k < i * 4 + 4; k++) out.rot[k] = rotW[i] > 0 ? rotSum[k] : rest.rot[k];
+        const p3 = i * 3, r4 = i * 4;
+        // Translation
+        let pw = posW[i], px, py, pz;
+        if (pw === 0) {
+          px = rp[p3]; py = rp[p3 + 1]; pz = rp[p3 + 2];
+        } else {
+          const sc = pw > 1 ? 1 / pw : 1, rw = pw < 1 ? 1 - pw : 0;
+          px = posSum[p3] * sc + rp[p3] * rw;
+          py = posSum[p3 + 1] * sc + rp[p3 + 1] * rw;
+          pz = posSum[p3 + 2] * sc + rp[p3 + 2] * rw;
+        }
+        if (hasAdditive && addPosMask[i]) {
+          px += addPos[p3]; py += addPos[p3 + 1]; pz += addPos[p3 + 2];
+        }
+
+        // Scale
+        let sw = scaleW[i], sx, sy, sz;
+        if (sw === 0) {
+          sx = rs[p3]; sy = rs[p3 + 1]; sz = rs[p3 + 2];
+        } else {
+          const sc = sw > 1 ? 1 / sw : 1, rw = sw < 1 ? 1 - sw : 0;
+          sx = scaleSum[p3] * sc + rs[p3] * rw;
+          sy = scaleSum[p3 + 1] * sc + rs[p3 + 1] * rw;
+          sz = scaleSum[p3 + 2] * sc + rs[p3 + 2] * rw;
+        }
+        if (hasAdditive && addScaleMask[i]) {
+          sx *= 1 + addScale[p3]; sy *= 1 + addScale[p3 + 1]; sz *= 1 + addScale[p3 + 2];
+        }
+
+        // Rotation (order-independent hemisphere-aligned Nlerp)
+        const rw = rotW[i];
+        let qx, qy, qz, qw;
+        if (rw === 0) {
+          qx = rr[r4]; qy = rr[r4 + 1]; qz = rr[r4 + 2]; qw = rr[r4 + 3];
+        } else {
+          const len = Math.hypot(rotSum[r4], rotSum[r4 + 1], rotSum[r4 + 2], rotSum[r4 + 3]);
+          if (len > 1e-12) {
+            const inv = 1 / len;
+            qx = rotSum[r4] * inv; qy = rotSum[r4 + 1] * inv; qz = rotSum[r4 + 2] * inv; qw = rotSum[r4 + 3] * inv;
+          } else {
+            qx = rr[r4]; qy = rr[r4 + 1]; qz = rr[r4 + 2]; qw = rr[r4 + 3];
+          }
+          if (rw < 1) {
+            const restW = 1 - rw;
+            const dotR = qx * rr[r4] + qy * rr[r4 + 1] + qz * rr[r4 + 2] + qw * rr[r4 + 3];
+            const s = dotR < 0 ? -restW : restW;
+            qx = qx * rw + rr[r4] * s;
+            qy = qy * rw + rr[r4 + 1] * s;
+            qz = qz * rw + rr[r4 + 2] * s;
+            qw = qw * rw + rr[r4 + 3] * s;
+            const l2 = Math.hypot(qx, qy, qz, qw);
+            if (l2 > 1e-12) { const inv2 = 1 / l2; qx *= inv2; qy *= inv2; qz *= inv2; qw *= inv2; }
+            else { qx = rr[r4]; qy = rr[r4 + 1]; qz = rr[r4 + 2]; qw = rr[r4 + 3]; }
+          }
+          // Canonicalize sign to rest hemisphere when unambiguous so permutation outputs match component-wise.
+          const canonDot = qx * rr[r4] + qy * rr[r4 + 1] + qz * rr[r4 + 2] + qw * rr[r4 + 3];
+          if (canonDot < -1e-6) { qx = -qx; qy = -qy; qz = -qz; qw = -qw; }
+        }
+        if (hasAdditive && addRotMask[i]) {
+          qTmp[0] = qx; qTmp[1] = qy; qTmp[2] = qz; qTmp[3] = qw;
+          quatMultiply(qTmp, addRot, qDelta, 0, r4, 0);
+          quatNormalize(qDelta, qDelta, 0, 0);
+          qx = qDelta[0]; qy = qDelta[1]; qz = qDelta[2]; qw = qDelta[3];
+        }
+
+        if (dirtyFlags) {
+          if (
+            op[p3] !== px || op[p3 + 1] !== py || op[p3 + 2] !== pz
+            || or[r4] !== qx || or[r4 + 1] !== qy || or[r4 + 2] !== qz || or[r4 + 3] !== qw
+            || os[p3] !== sx || os[p3 + 1] !== sy || os[p3 + 2] !== sz
+          ) {
+            dirtyFlags[i] = 1;
+          }
+        }
+        op[p3] = px; op[p3 + 1] = py; op[p3 + 2] = pz;
+        or[r4] = qx; or[r4 + 1] = qy; or[r4 + 2] = qz; or[r4 + 3] = qw;
+        os[p3] = sx; os[p3 + 1] = sy; os[p3 + 2] = sz;
       }
     },
   };
 }
 
-// Blends morph weights into `out` and hands them to the scene objects that share them.
+// Per-rig inertialization state (Bollo 2016/2018 C2 quintic + Holden critically-damped spring).
+function createInertializer(count) {
+  const prevPos = new Float64Array(count * 3);
+  const prevRot = new Float64Array(count * 4);
+  const prevScale = new Float64Array(count * 3);
+  const velPos = new Float64Array(count * 3);
+  const velRot = new Float64Array(count * 3);
+  const velScale = new Float64Array(count * 3);
+  let hasPrev = false;
+
+  // Snapshot & offset buffers allocated lazily on first transition.
+  let snapPos = null, snapRot = null, snapScale = null;
+  let snapVelPos = null, snapVelRot = null, snapVelScale = null;
+  let offPos = null, offRot = null, offScale = null;
+  let offVelPos = null, offVelRot = null, offVelScale = null;
+
+  const qInv = new Float64Array(4), qDiff = new Float64Array(4), qOff = new Float64Array(4), qOut = new Float64Array(4);
+  const vRot = new Float64Array(3);
+
+  let pending = false;
+  let active = false;
+  let elapsed = 0;
+  let duration = 0;
+  let mode = 'quintic';
+  let halflife = 0.0625;
+
+  function ensureBuffers() {
+    if (snapPos) return;
+    snapPos = new Float64Array(count * 3);
+    snapRot = new Float64Array(count * 4);
+    snapScale = new Float64Array(count * 3);
+    snapVelPos = new Float64Array(count * 3);
+    snapVelRot = new Float64Array(count * 3);
+    snapVelScale = new Float64Array(count * 3);
+    offPos = new Float64Array(count * 3);
+    offRot = new Float64Array(count * 3);
+    offScale = new Float64Array(count * 3);
+    offVelPos = new Float64Array(count * 3);
+    offVelRot = new Float64Array(count * 3);
+    offVelScale = new Float64Array(count * 3);
+  }
+
+  return {
+    get active() { return active || pending; },
+    trigger(currentPose, dur, opts = null) {
+      if (dur <= 0) { pending = false; active = false; return; }
+      ensureBuffers();
+      if (hasPrev) {
+        snapPos.set(prevPos); snapRot.set(prevRot); snapScale.set(prevScale);
+        snapVelPos.set(velPos); snapVelRot.set(velRot); snapVelScale.set(velScale);
+      } else {
+        snapPos.set(currentPose.pos); snapRot.set(currentPose.rot); snapScale.set(currentPose.scale);
+        snapVelPos.fill(0); snapVelRot.fill(0); snapVelScale.fill(0);
+      }
+      duration = dur;
+      mode = checkInertialMode(opts?.inertialMode, 'transitionTo');
+      halflife = opts?.halflife !== undefined ? Math.max(1e-4, finite(opts.halflife, 'halflife')) : Math.max(1e-4, dur * 0.25);
+      pending = true;
+      active = false;
+      elapsed = 0;
+    },
+    cancel() { pending = false; active = false; },
+    apply(pose, stepDt, dirtyFlags = null) {
+      const pp = pose.pos, pr = pose.rot, ps = pose.scale;
+      if (pending) {
+        for (let i = 0; i < count; i++) {
+          const p3 = i * 3, r4 = i * 4;
+          for (let k = 0; k < 3; k++) {
+            const dx = snapPos[p3 + k] - pp[p3 + k];
+            const ds = snapScale[p3 + k] - ps[p3 + k];
+            offPos[p3 + k] = dx;
+            offScale[p3 + k] = ds;
+            offVelPos[p3 + k] = mode === 'quintic' ? clampQuinticVelocity(dx, snapVelPos[p3 + k], duration) : snapVelPos[p3 + k];
+            offVelScale[p3 + k] = mode === 'quintic' ? clampQuinticVelocity(ds, snapVelScale[p3 + k], duration) : snapVelScale[p3 + k];
+          }
+          quatConjugate(pr, qInv, r4, 0);
+          quatMultiply(snapRot, qInv, qDiff, r4, 0, 0);
+          quatLog(qDiff, vRot, 0, 0);
+          for (let k = 0; k < 3; k++) {
+            offRot[p3 + k] = vRot[k];
+            offVelRot[p3 + k] = mode === 'quintic' ? clampQuinticVelocity(vRot[k], snapVelRot[p3 + k], duration) : snapVelRot[p3 + k];
+          }
+        }
+        pending = false;
+        active = true;
+        elapsed = 0;
+      }
+
+      if (active) {
+        if (mode === 'quintic') {
+          elapsed += stepDt;
+          const u = duration > 0 ? Math.min(1, elapsed / duration) : 1;
+          if (u >= 1) {
+            active = false;
+          } else {
+            for (let i = 0; i < count; i++) {
+              const p3 = i * 3, r4 = i * 4;
+              for (let k = 0; k < 3; k++) {
+                pp[p3 + k] += quinticInertialValue(offPos[p3 + k], offVelPos[p3 + k], u, duration);
+                ps[p3 + k] += quinticInertialValue(offScale[p3 + k], offVelScale[p3 + k], u, duration);
+                vRot[k] = quinticInertialValue(offRot[p3 + k], offVelRot[p3 + k], u, duration);
+              }
+              quatExp(vRot, qOff, 0, 0);
+              quatMultiply(qOff, pr, qOut, 0, r4, 0);
+              quatNormalize(qOut, pr, 0, r4);
+              if (dirtyFlags) dirtyFlags[i] = 1;
+            }
+          }
+        } else {
+          const maxP = stepSpringDamper(offPos, offVelPos, count * 3, stepDt, halflife);
+          const maxR = stepSpringDamper(offRot, offVelRot, count * 3, stepDt, halflife);
+          const maxS = stepSpringDamper(offScale, offVelScale, count * 3, stepDt, halflife);
+          if (maxP < 1e-5 && maxR < 1e-5 && maxS < 1e-5) {
+            active = false;
+          } else {
+            for (let i = 0; i < count; i++) {
+              const p3 = i * 3, r4 = i * 4;
+              pp[p3] += offPos[p3]; pp[p3 + 1] += offPos[p3 + 1]; pp[p3 + 2] += offPos[p3 + 2];
+              ps[p3] += offScale[p3]; ps[p3 + 1] += offScale[p3 + 1]; ps[p3 + 2] += offScale[p3 + 2];
+              quatExp(offRot, qOff, p3, 0);
+              quatMultiply(qOff, pr, qOut, 0, r4, 0);
+              quatNormalize(qOut, pr, 0, r4);
+              if (dirtyFlags) dirtyFlags[i] = 1;
+            }
+          }
+        }
+      }
+
+      // Record displayed pose & velocity for any subsequent transition.
+      if (hasPrev && stepDt > 1e-6) {
+        const invDt = 1 / stepDt;
+        for (let i = 0; i < count; i++) {
+          const p3 = i * 3, r4 = i * 4;
+          for (let k = 0; k < 3; k++) {
+            velPos[p3 + k] = (pp[p3 + k] - prevPos[p3 + k]) * invDt;
+            velScale[p3 + k] = (ps[p3 + k] - prevScale[p3 + k]) * invDt;
+          }
+          quatConjugate(prevRot, qInv, r4, 0);
+          quatMultiply(pr, qInv, qDiff, r4, 0, 0);
+          quatLog(qDiff, vRot, 0, 0);
+          velRot[p3] = vRot[0] * invDt; velRot[p3 + 1] = vRot[1] * invDt; velRot[p3 + 2] = vRot[2] * invDt;
+        }
+      } else if (!hasPrev) {
+        velPos.fill(0); velRot.fill(0); velScale.fill(0);
+      }
+      prevPos.set(pp); prevRot.set(pr); prevScale.set(ps);
+      hasPrev = true;
+    },
+  };
+}
+
+// Blends morph weights into `out` (base + additive) and hands them to the scene objects that share them.
 function createMorphChannel(out, objects) {
   const rest = Float32Array.from(out);
   const sum = new Float32Array(out.length);
   const weight = new Float32Array(out.length);
+  const addSum = new Float32Array(out.length);
   const shown = objects.map(() => null);
+  let hasAdd = false;
   return {
     out,
-    reset() { sum.fill(0); weight.fill(0); },
+    rest,
+    reset() {
+      sum.fill(0); weight.fill(0);
+      if (hasAdd) { addSum.fill(0); hasAdd = false; }
+    },
     add(v, count, w) {
       for (let m = 0; m < Math.min(count, sum.length); m++) {
         sum[m] += v[m] * w;
         weight[m] += w;
       }
     },
+    addAdditive(v, count, w, ref = rest) {
+      hasAdd = true;
+      for (let m = 0; m < Math.min(count, addSum.length); m++) {
+        addSum[m] += (v[m] - (ref[m] ?? 0)) * w;
+      }
+    },
     resolve(viewer) {
-      for (let m = 0; m < out.length; m++) finishBlend(sum, weight[m], rest, out, m, 1);
+      for (let m = 0; m < out.length; m++) {
+        const w = weight[m];
+        const sc = w > 1 ? 1 / w : 1, rw = w < 1 ? 1 - w : 0;
+        out[m] = sum[m] * sc + rest[m] * rw + (hasAdd ? addSum[m] : 0);
+      }
       for (let i = 0; i < objects.length; i++) {
         if (shown[i]?.every((v, m) => v === out[m])) continue;
         shown[i] ??= new Float32Array(out.length);
@@ -424,30 +842,47 @@ const createPose = (count) => ({
 
 const poseViews = (pose) => ({ pos: sliceViews(pose.pos, 3), rot: sliceViews(pose.rot, 4), scale: sliceViews(pose.scale, 3) });
 
-// Moves a scene object here and, when there is a viewer, on screen.
-function placeObject(obj, place, viewer) {
-  viewer?.updateTransform(obj.id, place);
-  moveEntry(obj, place);
+// Flush a batched list of transform updates to the viewer (uses `updateTransforms` when available).
+function flushTransformBatch(batch, viewer) {
+  if (!viewer || batch.length === 0) { batch.length = 0; return; }
+  if (typeof viewer.updateTransforms === 'function') {
+    viewer.updateTransforms(batch);
+  } else {
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      viewer.updateTransform(item.id, item.matrix ?? item);
+    }
+  }
+  batch.length = 0;
 }
 
 // A rig is something a clip can move. `find` turns a track into an index into `rest` and `pose`
 // (-1 when the track is not for this rig); `apply` shows the blended pose.
 
 function createSkeletonRig(skeleton) {
+  let lastViewer = null;
   return {
     names: skeleton.names,
     count: skeleton.jointCount,
     rest: { pos: skeleton.bindPos, rot: skeleton.bindRot, scale: skeleton.bindScale },
     pose: { pos: skeleton.localPos, rot: skeleton.localRot, scale: skeleton.localScale },
+    dirtyFlags: skeleton.localDirty,
     find(track) {
       const i = skeleton.resolveNodeIndex(track.targetNode);
       // Node numbers belong to the file the clip came from, so the name has to agree.
       return i >= 0 && skeleton.names[i] === track.target ? i : skeleton.resolveJoint(track.target);
     },
     setRootMatrix: skeleton.setRootMatrix,
+    capturePrev() { skeleton.capturePrevJointMatrices(); },
+    setSkinningMode(mode) { skeleton.setSkinningMode(mode); },
+    getPrevJointMatrices() { return skeleton.prevJointMatrices; },
+    getDualQuatPalette() { return skeleton.getDualQuatPalette(); },
     apply(viewer) {
-      skeleton.update();
-      viewer?.updateSkinMatrices(skeleton.skinIndex, skeleton.jointMatrices);
+      skeleton.update(undefined, undefined, { preservePrev: true, trustDirty: true });
+      if (viewer && (viewer !== lastViewer || skeleton.lastUpdatedJointCount > 0)) {
+        lastViewer = viewer;
+        viewer.updateSkinMatrices(skeleton.skinIndex, skeleton.jointMatrices);
+      }
     },
   };
 }
@@ -459,9 +894,12 @@ function createTargetsRig(entries) {
   const pose = createPose(count);
   const view = poseViews(pose);
   const bound = new Uint8Array(count);
+  const dirtyFlags = new Uint8Array(count).fill(1);
   const matrix = new Float32Array(16);
   const names = entries.map(([name]) => name);
   const objects = entries.map(([, obj]) => obj);
+  const batchEntries = objects.map((obj, i) => ({ id: obj.id, pos: view.pos[i], quat: view.rot[i], scale: view.scale[i] }));
+  const batch = [];
 
   objects.forEach((obj, i) => {
     const t = obj.transform ? entryTransform(obj) : obj;
@@ -471,6 +909,7 @@ function createTargetsRig(entries) {
     writeRotInput(t.quat ?? t.rot, rest.rot, i * 4);
     rest.scale.set(typeof s === 'number' ? [s, s, s] : s, i * 3);
   });
+  pose.pos.set(rest.pos); pose.rot.set(rest.rot); pose.scale.set(rest.scale);
 
   function write(obj, key, values) {
     const dst = obj[key];
@@ -484,6 +923,7 @@ function createTargetsRig(entries) {
     rest,
     pose,
     bound,
+    dirtyFlags,
     find(track) {
       const i = typeof track.target === 'number' ? track.target : names.indexOf(track.target);
       const obj = objects[i];
@@ -496,12 +936,15 @@ function createTargetsRig(entries) {
       return obj.morphWeights || obj.mesh?.morphTargets ? { objects: [obj], rest: obj.morphWeights ?? [] } : null;
     },
     apply(viewer) {
+      batch.length = 0;
       for (let i = 0; i < count; i++) {
-        if (!bound[i]) continue;
+        if (!bound[i] || !dirtyFlags[i]) continue;
+        dirtyFlags[i] = 0;
         const obj = objects[i];
         const pos = view.pos[i], rot = view.rot[i], scale = view.scale[i];
         if (obj.transform) {
-          placeObject(obj, { pos, quat: rot, scale }, viewer);
+          moveEntry(obj, { pos, quat: rot, scale });
+          if (viewer) batch.push(batchEntries[i]);
           continue;
         }
         write(obj, 'pos', pos);
@@ -513,50 +956,109 @@ function createTargetsRig(entries) {
         }
         if (obj.matrix) write(obj, 'matrix', mat4.compose(pos, rot, scale, matrix));
       }
+      flushTransformBatch(batch, viewer);
     },
   };
 }
 
 // An imported model: clips move its nodes, and the nodes place its objects and skins.
-function createModelRig(model) {
+function createModelRig(model, initialSkinningMode = 'lbs') {
   const { nodes, skins } = model;
   const count = nodes.length;
   const parents = Int32Array.from(nodes, (n) => n.parent);
   const order = parentFirstOrder(parents);
   const rest = createPose(count);
-  const restView = poseViews(rest);
   const pose = createPose(count);
-  const view = poseViews(pose);
   const bound = new Uint8Array(count);
+  const localDirty = new Uint8Array(count).fill(1);
+  const worldDirty = new Uint8Array(count).fill(1);
   const moved = new Uint8Array(count);
-  // Node matrices inside the model, before `root` places the whole model in the world.
-  const modelMatrices = sliceViews(new Float32Array(count * 16), 16);
-  const scratch = new Float32Array(16);
+  // Node local & model-space matrices (SoA flat buffers), before `root` places the whole model in the world.
+  const localMatrices = new Float32Array(count * 16);
+  const modelMatricesBuf = new Float32Array(count * 16);
+  const modelMatrices = sliceViews(modelMatricesBuf, 16);
+  const scratchA = new Float32Array(16);
+  const scratchB = new Float32Array(16);
   let root = null;
   let rootChanged = false;
+  let skinningMode = initialSkinningMode;
 
   const nameToIndex = new Map();
-  nodes.forEach((n, i) => { if (!nameToIndex.has(n.name)) nameToIndex.set(n.name, i); });
+  for (let i = 0; i < count; i++) {
+    if (!nameToIndex.has(nodes[i].name)) nameToIndex.set(nodes[i].name, i);
+  }
 
   const rigid = nodes.map(() => []);
   const skinned = [];
+  const instanceOut = new Map();
   for (const obj of model.objects) {
     if (skins[obj.skinIndex]) skinned.push(obj);
-    else if (nodes[obj.nodeIndex]) rigid[obj.nodeIndex].push(obj);
+    else if (nodes[obj.nodeIndex]) {
+      rigid[obj.nodeIndex].push(obj);
+      if (obj.instanceMatrix) instanceOut.set(obj, new Float32Array(16));
+    }
   }
-  const jointViews = skins.map((skin) => ({
-    inverseBind: sliceViews(skin.inverseBindMatrices, 16),
-    out: sliceViews(skin.jointMatrices, 16),
-  }));
+  const skinnedOut = new Map();
+  for (const obj of skinned) skinnedOut.set(obj, new Float32Array(16));
+
+  const skinData = skins.map((skin) => {
+    const prev = Float32Array.from(skin.jointMatrices);
+    skin.prevJointMatrices = prev;
+    let dq = null, prevDq = null;
+    if (skinningMode === 'dqs') {
+      dq = new Float32Array(skin.jointCount * 8);
+      prevDq = new Float32Array(skin.jointCount * 8);
+      for (let j = 0; j < skin.jointCount; j++) mat4ToDualQuat(skin.jointMatrices, dq, j * 16, j * 8);
+      prevDq.set(dq);
+      skin.dualQuatPalette = dq;
+      skin.prevDualQuatPalette = prevDq;
+    }
+    return {
+      skin,
+      inverseBind: skin.inverseBindMatrices,
+      out: skin.jointMatrices,
+      prev,
+      dq,
+      prevDq,
+    };
+  });
+
+  const batch = [];
+
+  function ensureSkinDQ(entry) {
+    if (!entry.dq) {
+      entry.dq = new Float32Array(entry.skin.jointCount * 8);
+      entry.prevDq = new Float32Array(entry.skin.jointCount * 8);
+      for (let j = 0; j < entry.skin.jointCount; j++) {
+        mat4ToDualQuat(entry.out, entry.dq, j * 16, j * 8);
+        mat4ToDualQuat(entry.prev, entry.prevDq, j * 16, j * 8);
+      }
+      entry.skin.dualQuatPalette = entry.dq;
+      entry.skin.prevDualQuatPalette = entry.prevDq;
+    }
+    return entry.dq;
+  }
 
   // Copies `matrix` into `dst` and says whether that changed anything.
-  function store(matrix, dst) {
+  function store(matrix, dst, mOff = 0) {
     let changed = false;
     for (let k = 0; k < 16; k++) {
-      if (dst[k] !== matrix[k]) { dst[k] = matrix[k]; changed = true; }
+      if (dst[k] !== matrix[mOff + k]) { dst[k] = matrix[mOff + k]; changed = true; }
     }
     return changed;
   }
+
+  function readRest() {
+    for (let i = 0; i < count; i++) {
+      const n = nodes[i], p3 = i * 3, r4 = i * 4;
+      const t = n.translation, r = n.rotation, s = n.scale;
+      rest.pos[p3] = t[0]; rest.pos[p3 + 1] = t[1]; rest.pos[p3 + 2] = t[2];
+      rest.rot[r4] = r[0]; rest.rot[r4 + 1] = r[1]; rest.rot[r4 + 2] = r[2]; rest.rot[r4 + 3] = r[3];
+      rest.scale[p3] = s[0]; rest.scale[p3 + 1] = s[1]; rest.scale[p3 + 2] = s[2];
+    }
+  }
+  readRest();
+  pose.pos.set(rest.pos); pose.rot.set(rest.rot); pose.scale.set(rest.scale);
 
   return {
     names: nodes.map((n) => n.name),
@@ -564,6 +1066,7 @@ function createModelRig(model) {
     rest,
     pose,
     bound,
+    dirtyFlags: localDirty,
     find(track) {
       // Node numbers belong to the file the clip came from, so the name has to agree.
       if (nodes[track.targetNode]?.name === track.target) return track.targetNode;
@@ -578,6 +1081,24 @@ function createModelRig(model) {
       root = toMatrix(m, 'setRootMatrix');
       rootChanged = true;
     },
+    capturePrev() {
+      for (let s = 0; s < skinData.length; s++) {
+        const entry = skinData[s];
+        entry.prev.set(entry.out);
+        if (entry.prevDq && entry.dq) entry.prevDq.set(entry.dq);
+      }
+    },
+    setSkinningMode(mode) {
+      skinningMode = checkSkinningMode(mode, 'setSkinningMode');
+      if (skinningMode === 'dqs') {
+        for (let s = 0; s < skinData.length; s++) ensureSkinDQ(skinData[s]);
+      }
+    },
+    getPrevJointMatrices(skinIndex = 0) { return skinData[skinIndex]?.prev ?? null; },
+    getDualQuatPalette(skinIndex = 0) {
+      const entry = skinData[skinIndex];
+      return entry ? ensureSkinDQ(entry) : null;
+    },
     // What sits on a moving node but cannot be moved by the mixer.
     unmovable() {
       const moves = bound.slice();
@@ -587,47 +1108,95 @@ function createModelRig(model) {
         ...(model.lights ?? []).filter((l) => moves[l.nodeIndex]).map((l) => `light "${l.id}"`),
       ];
     },
-    readRest() {
-      nodes.forEach((n, i) => {
-        restView.pos[i].set(n.translation);
-        restView.rot[i].set(n.rotation);
-        restView.scale[i].set(n.scale);
-      });
-    },
+    readRest,
     apply(viewer) {
+      batch.length = 0;
       for (let k = 0; k < count; k++) {
         const i = order[k], node = nodes[i], parent = parents[i];
-        let matrix = node.hasMatrix && !bound[i]
-          ? node.localMatrix
-          : mat4.compose(view.pos[i], view.rot[i], view.scale[i], scratch);
-        if (parent >= 0) matrix = mat4.multiply(modelMatrices[parent], matrix, scratch);
-        moved[i] = store(matrix, modelMatrices[i]) ? 1 : 0;
-        if (root) matrix = mat4.multiply(root, modelMatrices[i], scratch);
-        if (!store(matrix, node.worldMatrix)) continue;
-        for (const obj of rigid[i]) {
-          placeObject(obj, obj.instanceMatrix ? mat4.multiply(node.worldMatrix, obj.instanceMatrix) : node.worldMatrix, viewer);
+        const lDirty = localDirty[i];
+        const pDirty = parent >= 0 ? worldDirty[parent] : false;
+        const mOff = i * 16;
+
+        if (!lDirty && !pDirty && !rootChanged) {
+          worldDirty[i] = 0;
+          moved[i] = 0;
+          continue;
+        }
+        if (lDirty) {
+          if (node.hasMatrix && !bound[i]) {
+            localMatrices.set(node.localMatrix, mOff);
+          } else {
+            mat4.compose(pose.pos, pose.rot, pose.scale, localMatrices, i * 3, i * 4, i * 3, mOff);
+          }
+          localDirty[i] = 0;
+        }
+
+        if (lDirty || pDirty) {
+          if (parent >= 0) {
+            mat4.multiply(modelMatricesBuf, localMatrices, scratchA, parent * 16, mOff, 0);
+            moved[i] = store(scratchA, modelMatrices[i]) ? 1 : 0;
+          } else {
+            moved[i] = store(localMatrices, modelMatrices[i], mOff) ? 1 : 0;
+          }
+          worldDirty[i] = moved[i] || rootChanged ? 1 : 0;
+        } else {
+          moved[i] = 0;
+          worldDirty[i] = rootChanged ? 1 : 0;
+        }
+
+        let worldSrc = modelMatrices[i];
+        if (root) {
+          mat4.multiply(root, modelMatrices[i], scratchB);
+          worldSrc = scratchB;
+        }
+        if (!store(worldSrc, node.worldMatrix)) continue;
+        for (let r = 0; r < rigid[i].length; r++) {
+          const obj = rigid[i][r];
+          let place = node.worldMatrix;
+          if (obj.instanceMatrix) {
+            place = instanceOut.get(obj);
+            mat4.multiply(node.worldMatrix, obj.instanceMatrix, place);
+          }
+          moveEntry(obj, place);
+          if (viewer) batch.push({ id: obj.id, matrix: place });
         }
       }
 
-      skins.forEach((skin, s) => {
-        const { inverseBind, out } = jointViews[s];
+      for (let s = 0; s < skinData.length; s++) {
+        const entry = skinData[s];
+        const { skin, inverseBind, out } = entry;
         let changed = false;
-        skin.jointNodeIndices.forEach((n, j) => {
-          if (!moved[n]) return;
-          mat4.multiply(modelMatrices[n], inverseBind[j], out[j]);
-          if (skin.invMeshMatrix) mat4.multiply(skin.invMeshMatrix, out[j], out[j]);
+        const jni = skin.jointNodeIndices;
+        for (let j = 0; j < jni.length; j++) {
+          const n = jni[j];
+          if (!moved[n]) continue;
+          const jOff = j * 16;
+          if (skin.invMeshMatrix) {
+            mat4.multiply(modelMatricesBuf, inverseBind, scratchA, n * 16, jOff, 0);
+            mat4.multiply(skin.invMeshMatrix, scratchA, out, 0, 0, jOff);
+          } else {
+            mat4.multiply(modelMatricesBuf, inverseBind, out, n * 16, jOff, jOff);
+          }
+          if (entry.dq && skinningMode === 'dqs') mat4ToDualQuat(out, entry.dq, jOff, j * 8);
           changed = true;
-        });
-        if (changed) viewer?.updateSkinMatrices(s, skin.jointMatrices);
-      });
+        }
+        if (changed) viewer?.updateSkinMatrices(s, out);
+      }
+
       if (rootChanged) {
         rootChanged = false;
-        for (const obj of skinned) {
+        for (let i = 0; i < skinned.length; i++) {
+          const obj = skinned[i];
           const inv = skins[obj.skinIndex].invMeshMatrix;
-          const rest = inv ? mat4.invert(inv) : mat4.identity();
-          placeObject(obj, root ? mat4.multiply(root, rest) : rest, viewer);
+          const restMat = inv ? mat4.invert(inv, scratchA) : mat4.identity(scratchA);
+          const place = skinnedOut.get(obj);
+          if (root) mat4.multiply(root, restMat, place);
+          else place.set(restMat);
+          moveEntry(obj, place);
+          if (viewer) batch.push({ id: obj.id, matrix: place });
         }
       }
+      flushTransformBatch(batch, viewer);
     },
   };
 }
@@ -638,8 +1207,45 @@ function listTargets(targets) {
   return targets instanceof Map ? [...targets].map(([k, v]) => [String(k), v]) : Object.entries(targets);
 }
 
+// Resolve a bone/node mask (null, Set, Array, Map, plain Record<name, weight>, or TypedArray) into per-binding weights.
+function buildBindingMaskWeights(bindings, mask) {
+  if (mask == null) return null;
+  const out = new Float32Array(bindings.length);
+  const isSet = mask instanceof Set;
+  const isArr = Array.isArray(mask);
+  const isMap = mask instanceof Map;
+  const isView = ArrayBuffer.isView(mask);
+  const setLookup = isArr ? new Set(mask) : null;
+
+  for (let b = 0; b < bindings.length; b++) {
+    const { track, rig, index } = bindings[b];
+    const name = rig ? rig.names[index] : track.target;
+    let w = 0;
+    if (isView) {
+      w = rig && index >= 0 && index < mask.length ? mask[index] : 0;
+    } else if (isSet) {
+      w = (mask.has(name) || (rig && mask.has(index)) || mask.has(track.target)) ? 1 : 0;
+    } else if (setLookup) {
+      w = (setLookup.has(name) || (rig && setLookup.has(index)) || setLookup.has(track.target)) ? 1 : 0;
+    } else if (isMap) {
+      if (mask.has(name)) w = mask.get(name);
+      else if (rig && mask.has(index)) w = mask.get(index);
+      else if (mask.has(track.target)) w = mask.get(track.target);
+    } else if (typeof mask === 'object') {
+      if (name !== undefined && Object.hasOwn(mask, name)) w = mask[name];
+      else if (rig && Object.hasOwn(mask, index)) w = mask[index];
+      else if (Object.hasOwn(mask, track.target)) w = mask[track.target];
+    } else {
+      throw new TypeError('Animation mask must be null, a Set, Array, Map, TypedArray, or { jointName: weight } object');
+    }
+    finite(w, `mask weight for "${name}"`);
+    out[b] = w < 0 ? 0 : w > 1 ? 1 : w;
+  }
+  return out;
+}
+
 /**
- * Create a mixer that plays, blends and cross-fades clips.
+ * Create a mixer that plays, blends, inertializes, masks, and extracts root motion from clips.
  *
  * For an imported model pass the loaded asset. Its clips are added, and every update moves all of
  * its parts (rigid, skinned and morphed) in the scene and in the viewer:
@@ -651,28 +1257,43 @@ function listTargets(targets) {
  *
  * Also accepts a skeleton, a scene or a list of its objects to move by id, or { skeleton, targets, morphWeights }.
  */
-export function createAnimationMixer(target = null) {
+export function createAnimationMixer(target = null, opts = null) {
   const model = target?.scene ?? target;
   const isModel = [model?.nodes, model?.objects, model?.skins].every(Array.isArray) && model.nodes.length > 0;
   const isSkeleton = (x) => typeof x?.update === 'function' && x.jointMatrices instanceof Float32Array;
+
+  let skinningMode = checkSkinningMode(opts?.skinningMode, 'createAnimationMixer');
+  let defaultFadeMode = checkFadeMode(opts?.fadeMode, 'createAnimationMixer');
+  let initialRootMotion = opts?.rootMotion ?? null;
 
   const rigs = [];
   let skeleton = null;
   let ownMorphWeights = null;
   if (isModel) {
-    rigs.push(createModelRig(model));
+    rigs.push(createModelRig(model, skinningMode));
   } else if (isSkeleton(target)) {
     skeleton = target;
+    if (opts?.skinningMode !== undefined) skeleton.setSkinningMode(skinningMode);
+    else skinningMode = skeleton.skinningMode ?? 'lbs';
   } else if (target) {
-    const isConfig = ['skeleton', 'morphWeights', 'targets'].some((k) => k in target);
+    const CONFIG_KEYS = ['skeleton', 'morphWeights', 'targets', 'rootMotion', 'skinningMode', 'fadeMode'];
+    const isConfig = CONFIG_KEYS.some((k) => k in target);
     const isOne = ['pos', 'rot', 'quat', 'transform', ...Object.keys(OTHER_NAMES)].some((k) => k in target);
     if (isConfig) {
-      warnUnknownKeys(target, ['skeleton', 'morphWeights', 'targets'], 'createAnimationMixer options');
+      warnUnknownKeys(target, CONFIG_KEYS, 'createAnimationMixer options');
       if (target.skeleton && !isSkeleton(target.skeleton)) {
         throw new TypeError('createAnimationMixer: `skeleton` must come from createSkeleton()');
       }
       skeleton = target.skeleton ?? null;
       ownMorphWeights = target.morphWeights ?? null;
+      if (target.skinningMode !== undefined) {
+        skinningMode = checkSkinningMode(target.skinningMode, 'createAnimationMixer');
+        skeleton?.setSkinningMode(skinningMode);
+      } else if (skeleton) {
+        skinningMode = skeleton.skinningMode ?? 'lbs';
+      }
+      if (target.fadeMode !== undefined) defaultFadeMode = checkFadeMode(target.fadeMode, 'createAnimationMixer');
+      if (target.rootMotion !== undefined) initialRootMotion = target.rootMotion;
     }
     const list = isConfig ? target.targets : Array.isArray(model.objects) ? model.objects : isOne ? [target] : target;
     const entries = list ? listTargets(list) : [];
@@ -682,7 +1303,10 @@ export function createAnimationMixer(target = null) {
     if (entries.length > 0) rigs.push(createTargetsRig(entries));
   }
   if (skeleton) rigs.unshift(createSkeletonRig(skeleton));
-  for (const rig of rigs) rig.blender = createPoseBlender(rig.count);
+  for (const rig of rigs) {
+    rig.blender = createPoseBlender(rig.count);
+    rig.inertial = createInertializer(rig.count);
+  }
 
   const channels = [];
   const channelByObject = new Map();
@@ -695,11 +1319,83 @@ export function createAnimationMixer(target = null) {
   const actionList = [];
   let timeScale = 1;
 
+  // Root motion extraction state (zero-GC per step).
+  let rootMotionCfg = null;
+  const rmDeltaPos = new Float32Array(3);
+  const rmDeltaQuat = new Float32Array([0, 0, 0, 1]);
+  const rootMotionOut = { deltaPos: rmDeltaPos, deltaQuat: rmDeltaQuat };
+  const rmPosSum = new Float64Array(3);
+  const rmRotSum = new Float64Array(4);
+  const rmRotRef = new Float64Array(4);
+  const rmS0 = new Float32Array(4), rmS1 = new Float32Array(4), rmS2 = new Float32Array(4), rmS3 = new Float32Array(4);
+  const rmQ0 = new Float64Array(4), rmQ1 = new Float64Array(4), rmQ2 = new Float64Array(4), rmQ3 = new Float64Array(4);
+
+  function setRootMotion(cfg) {
+    if (!cfg || cfg === false || cfg.enabled === false) {
+      rootMotionCfg = null;
+      rmDeltaPos.fill(0);
+      rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+      return;
+    }
+    const raw = typeof cfg === 'object' ? cfg : { root: cfg };
+    const mode = raw.mode ?? 'horizontal';
+    if (mode !== 'horizontal' && mode !== 'full') {
+      throw new RangeError(`setRootMotion: mode must be "horizontal" or "full", got ${JSON.stringify(mode)}`);
+    }
+    const targetRef = raw.root ?? 0;
+    let foundRig = null, foundIdx = -1;
+    for (const rig of rigs) {
+      if (typeof targetRef === 'number') {
+        if (Number.isInteger(targetRef) && targetRef >= 0 && targetRef < rig.count) {
+          foundRig = rig; foundIdx = targetRef; break;
+        }
+      } else {
+        const idx = rig.names.indexOf(targetRef);
+        if (idx >= 0) { foundRig = rig; foundIdx = idx; break; }
+      }
+    }
+    if (!foundRig) {
+      const allNames = rigs.flatMap((r) => r.names);
+      throw new Error(`setRootMotion: unknown root joint/node ${JSON.stringify(targetRef)}.${typeof targetRef === 'string' ? didYouMean(targetRef, allNames) : ''}`);
+    }
+    rootMotionCfg = {
+      rig: foundRig,
+      index: foundIdx,
+      mode,
+      extractTranslation: raw.extractTranslation !== false,
+      extractRotation: raw.extractRotation !== false,
+      zeroPose: raw.zeroPose !== false,
+    };
+  }
+  if (initialRootMotion) setRootMotion(initialRootMotion);
+
+  function getPrevJointMatrices(skinIndex = 0) {
+    for (const rig of rigs) {
+      if (rig.getPrevJointMatrices) return rig.getPrevJointMatrices(skinIndex);
+    }
+    return null;
+  }
+
+  function getDualQuatPalette(skinIndex = 0) {
+    for (const rig of rigs) {
+      if (rig.getDualQuatPalette) return rig.getDualQuatPalette(skinIndex);
+    }
+    return null;
+  }
+
+  function setSkinningMode(mode) {
+    skinningMode = checkSkinningMode(mode, 'setSkinningMode');
+    for (const rig of rigs) rig.setSkinningMode?.(skinningMode);
+  }
+
   const activeClips = [];
   const updateResult = {
     jointMatrices: skeleton?.jointMatrices ?? (isModel ? model.skins[0]?.jointMatrices : null) ?? null,
+    get prevJointMatrices() { return getPrevJointMatrices(0); },
+    get dualQuatPalette() { return skinningMode === 'dqs' ? getDualQuatPalette(0) : null; },
     get morphWeights() { return sharedChannel?.out ?? null; },
     activeClips,
+    rootMotion: rootMotionOut,
   };
 
   // Weights tracks go to the objects they name. A skeleton has no objects, so there one target's
@@ -729,13 +1425,13 @@ export function createAnimationMixer(target = null) {
   function bindTrack(track) {
     if (track.path === 'weights') {
       const channel = findMorphChannel(track);
-      return channel && { track, channel };
+      return channel && { track, channel, firstFrame: null };
     }
     for (const rig of rigs) {
       const index = rig.find(track);
       if (index < 0) continue;
       if (rig.bound) rig.bound[index] = 1;
-      return { track, rig, index };
+      return { track, rig, index, firstFrame: null };
     }
     return null;
   }
@@ -776,6 +1472,7 @@ export function createAnimationMixer(target = null) {
     if (!name) throw new Error('addClip requires a clip with a name or an explicit alias');
 
     const bindings = bindClip(normClip, name);
+    const cursors = createTrackCursor(bindings.length);
     const existing = actionsByName.get(name);
     if (existing) {
       console.warn(
@@ -783,12 +1480,15 @@ export function createAnimationMixer(target = null) {
       );
       existing.clip = normClip;
       existing.bindings = bindings;
+      existing._cursors = cursors;
+      existing._maskWeights = existing.mask ? buildBindingMaskWeights(bindings, existing.mask) : null;
       return existing;
     }
     const action = {
       name,
       clip: normClip,
       bindings,
+      _cursors: cursors,
       active: false,
       paused: false,
       time: 0,
@@ -798,6 +1498,10 @@ export function createAnimationMixer(target = null) {
       speed: 1,
       loop: 'repeat',
       direction: 1,
+      blendMode: 'override',
+      additiveRef: 'rest',
+      mask: null,
+      _maskWeights: null,
       fading: false,
       fadeStartWeight: 0,
       fadeTargetWeight: 0,
@@ -831,10 +1535,22 @@ export function createAnimationMixer(target = null) {
     action._lastFoldedTime = time;
   }
 
+  const PLAY_KEYS = ['loop', 'weight', 'speed', 'time', 'blendMode', 'additiveRef', 'mask', 'fadeMode', 'inertialMode', 'halflife'];
   function readPlayOptions(opts, where) {
-    warnUnknownKeys(opts, ['loop', 'weight', 'speed', 'time'], `${where} options`);
-    for (const key of ['weight', 'speed', 'time']) if (opts[key] !== undefined) finite(opts[key], `${where}: ${key}`);
+    warnUnknownKeys(opts, PLAY_KEYS, `${where} options`);
+    for (const key of ['weight', 'speed', 'time', 'halflife']) if (opts[key] !== undefined) finite(opts[key], `${where}: ${key}`);
     if (opts.loop !== undefined) normalizeLoopMode(opts.loop);
+    if (opts.blendMode !== undefined) checkBlendMode(opts.blendMode, where);
+    if (opts.additiveRef !== undefined && opts.additiveRef !== 'rest' && opts.additiveRef !== 'firstFrame') {
+      throw new RangeError(`${where}: additiveRef must be "rest" or "firstFrame", got ${JSON.stringify(opts.additiveRef)}`);
+    }
+    if (opts.fadeMode !== undefined) checkFadeMode(opts.fadeMode, where);
+    if (opts.inertialMode !== undefined) checkInertialMode(opts.inertialMode, where);
+  }
+
+  function applyMaskToAction(action, mask) {
+    action.mask = mask ?? null;
+    action._maskWeights = buildBindingMaskWeights(action.bindings, action.mask);
   }
 
   function play(name, opts = {}) {
@@ -845,7 +1561,11 @@ export function createAnimationMixer(target = null) {
     action.loop = normalizeLoopMode(opts.loop);
     action.weight = Math.max(0, opts.weight ?? 1);
     action.speed = opts.speed ?? 1;
+    if (opts.blendMode !== undefined) action.blendMode = checkBlendMode(opts.blendMode, 'play');
+    if (opts.additiveRef !== undefined) action.additiveRef = opts.additiveRef;
+    if ('mask' in opts) applyMaskToAction(action, opts.mask);
     setActionTime(action, opts.time ?? 0);
+    action._cursors.fill(0);
     action.direction = 1;
     action.fading = false;
     action.stopOnFadeEnd = false;
@@ -856,6 +1576,7 @@ export function createAnimationMixer(target = null) {
     action.active = false;
     action.weight = 0;
     setActionTime(action, 0);
+    action._cursors.fill(0);
     action.fading = false;
     action.stopOnFadeEnd = false;
   }
@@ -869,25 +1590,79 @@ export function createAnimationMixer(target = null) {
     action.stopOnFadeEnd = stopAtEnd;
   }
 
+  function inertialize(duration = 0.25, opts = {}) {
+    finite(duration, 'inertialize(duration): duration');
+    if (opts?.inertialMode !== undefined) checkInertialMode(opts.inertialMode, 'inertialize');
+    if (opts?.halflife !== undefined) finite(opts.halflife, 'inertialize: halflife');
+    for (const rig of rigs) rig.inertial.trigger(rig.pose, duration, opts);
+  }
+
+  function transitionTo(name, duration = 0.25, opts = {}) {
+    const target = getAction(name);
+    finite(duration, 'transitionTo(name, seconds, options): seconds');
+    readPlayOptions(opts, 'transitionTo');
+    if (opts.fadeMode === 'crossfade') return crossFadeTo(name, duration, opts);
+
+    if (duration > 0) {
+      for (const rig of rigs) rig.inertial.trigger(rig.pose, duration, opts);
+    } else {
+      for (const rig of rigs) rig.inertial.cancel();
+    }
+
+    const weight = Math.max(0, opts.weight ?? 1);
+    const targetMode = opts.blendMode !== undefined ? checkBlendMode(opts.blendMode, 'transitionTo') : target.blendMode;
+    for (const a of actionList) {
+      if (a === target || !a.active) continue;
+      if (targetMode === 'override' && a.blendMode === 'override') stopAction(a);
+    }
+
+    if (!target.active) {
+      setActionTime(target, 0);
+      target._cursors.fill(0);
+      target.direction = 1;
+    }
+    if (opts.time !== undefined) setActionTime(target, opts.time);
+    if (opts.loop !== undefined) target.loop = normalizeLoopMode(opts.loop);
+    if (opts.speed !== undefined) target.speed = opts.speed;
+    target.blendMode = targetMode;
+    if (opts.additiveRef !== undefined) target.additiveRef = opts.additiveRef;
+    if ('mask' in opts) applyMaskToAction(target, opts.mask);
+    target.active = true;
+    target.paused = false;
+    target.weight = weight;
+    target.fading = false;
+    target.stopOnFadeEnd = false;
+    return target;
+  }
+
   function crossFadeTo(name, fadeDuration = 0.25, opts = {}) {
     const target = getAction(name);
     finite(fadeDuration, 'crossFadeTo(name, seconds, options): seconds');
     readPlayOptions(opts, 'crossFadeTo');
+    const mode = opts.fadeMode ?? defaultFadeMode;
+    if (mode === 'inertial') return transitionTo(name, fadeDuration, { ...opts, fadeMode: 'inertial' });
+
     const weight = Math.max(0, opts.weight ?? 1);
+    const targetMode = opts.blendMode !== undefined ? checkBlendMode(opts.blendMode, 'crossFadeTo') : target.blendMode;
     for (const a of actionList) {
       if (a === target || !a.active) continue;
+      if (targetMode === 'override' && a.blendMode !== 'override') continue;
       if (fadeDuration > 0) startFade(a, 0, fadeDuration, true);
       else stopAction(a);
     }
 
     if (!target.active) {
       setActionTime(target, 0);
+      target._cursors.fill(0);
       target.direction = 1;
       target.weight = 0;
     }
     if (opts.time !== undefined) setActionTime(target, opts.time);
     if (opts.loop !== undefined) target.loop = normalizeLoopMode(opts.loop);
     if (opts.speed !== undefined) target.speed = opts.speed;
+    target.blendMode = targetMode;
+    if (opts.additiveRef !== undefined) target.additiveRef = opts.additiveRef;
+    if ('mask' in opts) applyMaskToAction(target, opts.mask);
     target.active = true;
     target.paused = false;
     if (fadeDuration > 0) {
@@ -901,8 +1676,12 @@ export function createAnimationMixer(target = null) {
   }
 
   function stop(name = null) {
-    if (name === null) actionList.forEach(stopAction);
-    else stopAction(getAction(name));
+    if (name === null) {
+      actionList.forEach(stopAction);
+      for (const rig of rigs) rig.inertial.cancel();
+    } else {
+      stopAction(getAction(name));
+    }
   }
 
   function setWeight(name, w) {
@@ -910,6 +1689,21 @@ export function createAnimationMixer(target = null) {
     action.weight = Math.max(0, finite(w, 'setWeight: weight'));
     action.fading = false;
     action.stopOnFadeEnd = false;
+  }
+
+  function setMask(name, mask) {
+    applyMaskToAction(getAction(name), mask);
+  }
+
+  function setBlendMode(name, mode, additiveRef = undefined) {
+    const action = getAction(name);
+    action.blendMode = checkBlendMode(mode, 'setBlendMode');
+    if (additiveRef !== undefined) {
+      if (additiveRef !== 'rest' && additiveRef !== 'firstFrame') {
+        throw new RangeError(`setBlendMode: additiveRef must be "rest" or "firstFrame", got ${JSON.stringify(additiveRef)}`);
+      }
+      action.additiveRef = additiveRef;
+    }
   }
 
   function setTimeScale(s) {
@@ -931,7 +1725,7 @@ export function createAnimationMixer(target = null) {
       action.time = 0;
       action._phase = 0;
       action._lastFoldedTime = 0;
-      return;
+      return 0;
     }
     const mode = action.loop;
     if (mode === 'pingpong') {
@@ -950,35 +1744,106 @@ export function createAnimationMixer(target = null) {
         action.direction = -1;
       }
       action._lastFoldedTime = action.time;
-      return;
+      return 0;
     }
 
-    let t = action.time + scaledDt * action.speed;
+    const rawT = action.time + scaledDt * action.speed;
+    let wraps = 0;
     if (mode === 'repeat') {
-      action.time = ((t % dur) + dur) % dur;
+      wraps = Math.floor(rawT / dur);
+      action.time = ((rawT % dur) + dur) % dur;
     } else {
       // 'once' — clamp cleanly at ends
-      action.time = t < 0 ? 0 : t > dur ? dur : t;
+      action.time = rawT < 0 ? 0 : rawT > dur ? dur : rawT;
     }
     action._phase = action.time;
     action._lastFoldedTime = action.time;
+    return wraps;
+  }
+
+  // Accumulate loop-aware root motion delta for one root-bound track over prevTime -> currTime.
+  function accumulateRootTrackDelta(track, prevTime, currTime, dur, wraps, w, posAccum, rotAccum) {
+    const forward = wraps > 0, extra = Math.abs(wraps) - 1;
+    if (track.path === 'translation' && rootMotionCfg.extractTranslation) {
+      sampleTrack(track, prevTime, rmS0, 0);
+      sampleTrack(track, currTime, rmS1, 0);
+      if (wraps === 0) {
+        for (let k = 0; k < 3; k++) rmPosSum[k] += (rmS1[k] - rmS0[k]) * w;
+      } else {
+        sampleTrack(track, forward ? 0 : dur, rmS2, 0);
+        sampleTrack(track, forward ? dur : 0, rmS3, 0);
+        for (let k = 0; k < 3; k++) {
+          rmPosSum[k] += ((rmS3[k] - rmS0[k]) + extra * (rmS3[k] - rmS2[k]) + (rmS1[k] - rmS2[k])) * w;
+        }
+      }
+      return posAccum + w;
+    }
+    if (track.path === 'rotation' && rootMotionCfg.extractRotation) {
+      sampleTrack(track, prevTime, rmS0, 0);
+      sampleTrack(track, currTime, rmS1, 0);
+      if (wraps === 0) {
+        quatConjugate(rmS0, rmQ0, 0, 0);
+        quatMultiply(rmS1, rmQ0, rmQ1, 0, 0, 0);
+      } else {
+        sampleTrack(track, forward ? 0 : dur, rmS2, 0);
+        sampleTrack(track, forward ? dur : 0, rmS3, 0);
+        quatConjugate(rmS0, rmQ0, 0, 0);
+        quatMultiply(rmS3, rmQ0, rmQ2, 0, 0, 0);
+        quatConjugate(rmS2, rmQ0, 0, 0);
+        quatMultiply(rmS1, rmQ0, rmQ3, 0, 0, 0);
+        if (extra > 0) {
+          quatMultiply(rmS3, rmQ0, rmQ1, 0, 0, 0);
+          quatScaleAngle(rmQ1, extra, rmQ1, 0, 0);
+          quatMultiply(rmQ1, rmQ2, rmQ2, 0, 0, 0);
+        }
+        quatMultiply(rmQ3, rmQ2, rmQ1, 0, 0, 0);
+      }
+      quatNormalize(rmQ1, rmQ1, 0, 0);
+      if (rmQ1[3] < 0) for (let k = 0; k < 4; k++) rmQ1[k] = -rmQ1[k];
+      if (rotAccum === 0) {
+        rmRotRef.set(rmQ1);
+        for (let k = 0; k < 4; k++) rmRotSum[k] = rmQ1[k] * w;
+      } else {
+        const dot = rmRotRef[0] * rmQ1[0] + rmRotRef[1] * rmQ1[1] + rmRotRef[2] * rmQ1[2] + rmRotRef[3] * rmQ1[3];
+        const s = dot < 0 ? -w : w;
+        for (let k = 0; k < 4; k++) rmRotSum[k] += rmQ1[k] * s;
+      }
+      return rotAccum + w;
+    }
+    return 0;
   }
 
   // Advance playback and show the blended pose. With a viewer, what moved is also moved on screen.
   function update(dt = 0, viewer = null) {
-    if (viewer && typeof viewer.updateTransform !== 'function') {
+    if (viewer && typeof viewer.updateTransform !== 'function' && typeof viewer.updateTransforms !== 'function') {
       throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
     }
     const scaledDt = finite(dt, 'mixer.update(dt, viewer): dt') * timeScale;
-    for (const rig of rigs) rig.blender.reset();
+    const stepDt = Math.abs(scaledDt);
+
+    // Snapshot previous-frame joint matrices once per mixer step (before applying this frame's pose).
+    for (const rig of rigs) {
+      rig.capturePrev?.();
+      rig.readRest?.();
+      rig.blender.reset();
+    }
     for (const channel of channels) channel.reset();
     activeClips.length = 0;
 
-    for (const action of actionList) {
+    let rmPosW = 0, rmRotW = 0;
+    if (rootMotionCfg) {
+      rmPosSum.fill(0);
+      rmRotSum.fill(0);
+      rmDeltaPos.fill(0);
+      rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+    }
+
+    for (let ai = 0; ai < actionList.length; ai++) {
+      const action = actionList[ai];
       if (!action.active) continue;
 
       if (action.fading) {
-        action.fadeElapsed += Math.abs(scaledDt);
+        action.fadeElapsed += stepDt;
         const f = action.fadeDuration > 0 ? Math.min(1, action.fadeElapsed / action.fadeDuration) : 1;
         action.weight = action.fadeStartWeight + (action.fadeTargetWeight - action.fadeStartWeight) * f;
         if (f >= 1) {
@@ -992,20 +1857,110 @@ export function createAnimationMixer(target = null) {
         }
       }
 
-      if (!action.paused) advanceActionTime(action, scaledDt);
+      const prevTime = action.time;
+      const wraps = action.paused ? 0 : advanceActionTime(action, scaledDt);
       if (action.weight <= 0) continue;
       activeClips.push(action.name);
 
-      for (const { track, rig, index, channel } of action.bindings) {
-        sampleTrack(track, action.time, sample, 0);
-        if (channel) channel.add(sample, track.stride, action.weight);
-        else rig.blender.add(index, track.path, sample, action.weight);
+      const bindings = action.bindings;
+      const cursors = action._cursors;
+      const maskW = action._maskWeights;
+      const isAdditive = action.blendMode === 'additive';
+      const useFirstFrame = isAdditive && action.additiveRef === 'firstFrame';
+      const checkRM = Boolean(rootMotionCfg && !isAdditive && !action.paused && scaledDt !== 0);
+
+      for (let b = 0; b < bindings.length; b++) {
+        const bw = maskW ? maskW[b] : 1;
+        const w = action.weight * bw;
+        if (w <= 0) continue;
+        const binding = bindings[b];
+        const { track, rig, index, channel } = binding;
+        sampleTrack(track, action.time, sample, 0, cursors, b);
+        if (channel) {
+          if (isAdditive) {
+            if (useFirstFrame) {
+              binding.firstFrame ??= sampleTrack(track, track.times[0] ?? 0, new Float32Array(track.stride), 0);
+              channel.addAdditive(sample, track.stride, w, binding.firstFrame);
+            } else {
+              channel.addAdditive(sample, track.stride, w, channel.rest);
+            }
+          } else {
+            channel.add(sample, track.stride, w);
+          }
+        } else {
+          if (isAdditive) {
+            if (useFirstFrame) {
+              binding.firstFrame ??= sampleTrack(track, track.times[0] ?? 0, new Float32Array(track.stride), 0);
+              rig.blender.addAdditive(index, track.path, sample, w, binding.firstFrame, 0);
+            } else {
+              const refBuf = track.path === 'translation' ? rig.rest.pos
+                : track.path === 'scale' ? rig.rest.scale : rig.rest.rot;
+              const refOff = track.path === 'rotation' ? index * 4 : index * 3;
+              rig.blender.addAdditive(index, track.path, sample, w, refBuf, refOff);
+            }
+          } else {
+            rig.blender.add(index, track.path, sample, w);
+          }
+          if (checkRM && rig === rootMotionCfg.rig && index === rootMotionCfg.index) {
+            if (track.path === 'translation') {
+              rmPosW = accumulateRootTrackDelta(track, prevTime, action.time, action.clip.duration, wraps, w, rmPosW, rmRotW);
+            } else if (track.path === 'rotation') {
+              rmRotW = accumulateRootTrackDelta(track, prevTime, action.time, action.clip.duration, wraps, w, rmPosW, rmRotW);
+            }
+          }
+        }
+      }
+    }
+
+    // Finalize root motion deltas.
+    if (rootMotionCfg) {
+      if (rmPosW > 0) {
+        const inv = rmPosW > 1 ? 1 / rmPosW : 1;
+        rmDeltaPos[0] = rmPosSum[0] * inv;
+        rmDeltaPos[1] = rootMotionCfg.mode === 'full' ? rmPosSum[1] * inv : 0;
+        rmDeltaPos[2] = rmPosSum[2] * inv;
+      }
+      if (rmRotW > 0) {
+        const len = Math.hypot(rmRotSum[0], rmRotSum[1], rmRotSum[2], rmRotSum[3]);
+        if (len > 1e-12) {
+          const inv = 1 / len;
+          rmQ0[0] = rmRotSum[0] * inv; rmQ0[1] = rmRotSum[1] * inv; rmQ0[2] = rmRotSum[2] * inv; rmQ0[3] = rmRotSum[3] * inv;
+          if (rmRotW < 1) {
+            const rw = 1 - rmRotW;
+            const s = rmQ0[3] < 0 ? -rw : rw;
+            rmQ0[0] *= rmRotW; rmQ0[1] *= rmRotW; rmQ0[2] *= rmRotW; rmQ0[3] = rmQ0[3] * rmRotW + s;
+            quatNormalize(rmQ0, rmQ0, 0, 0);
+          }
+          if (rootMotionCfg.mode === 'horizontal') quatExtractTwistY(rmQ0, rmDeltaQuat, 0, 0);
+          else { rmDeltaQuat[0] = rmQ0[0]; rmDeltaQuat[1] = rmQ0[1]; rmDeltaQuat[2] = rmQ0[2]; rmDeltaQuat[3] = rmQ0[3]; }
+        }
       }
     }
 
     for (const rig of rigs) {
-      rig.readRest?.();
-      rig.blender.resolve(rig.rest, rig.pose);
+      rig.blender.resolve(rig.rest, rig.pose, rig.dirtyFlags);
+      if (rootMotionCfg && rootMotionCfg.zeroPose && rig === rootMotionCfg.rig) {
+        const idx = rootMotionCfg.index, p3 = idx * 3, r4 = idx * 4;
+        if (rootMotionCfg.extractTranslation) {
+          rig.pose.pos[p3] = rig.rest.pos[p3];
+          if (rootMotionCfg.mode === 'full') rig.pose.pos[p3 + 1] = rig.rest.pos[p3 + 1];
+          rig.pose.pos[p3 + 2] = rig.rest.pos[p3 + 2];
+        }
+        if (rootMotionCfg.extractRotation) {
+          if (rootMotionCfg.mode === 'full') {
+            for (let k = 0; k < 4; k++) rig.pose.rot[r4 + k] = rig.rest.rot[r4 + k];
+          } else {
+            quatExtractTwistY(rig.pose.rot, rmQ0, r4, 0);
+            quatExtractTwistY(rig.rest.rot, rmQ1, r4, 0);
+            quatConjugate(rmQ0, rmQ2, 0, 0);
+            quatMultiply(rmQ2, rig.pose.rot, rmQ3, 0, r4, 0); // swing
+            quatMultiply(rmQ1, rmQ3, rmQ2, 0, 0, 0);          // restYaw * swing
+            quatNormalize(rmQ2, rig.pose.rot, 0, r4);
+          }
+        }
+        if (rig.dirtyFlags) rig.dirtyFlags[idx] = 1;
+      }
+      rig.inertial.apply(rig.pose, stepDt, rig.dirtyFlags);
       rig.apply(viewer);
     }
     for (const channel of channels) channel.resolve(viewer);
@@ -1019,33 +1974,61 @@ export function createAnimationMixer(target = null) {
     get morphWeights() { return sharedChannel?.out ?? null; },
     get timeScale() { return timeScale; },
     get clipNames() { return [...actionsByName.keys()]; },
+    get skinningMode() { return skinningMode; },
+    get isInertializing() { return rigs.some((r) => r.inertial.active); },
+    get rootMotion() { return rootMotionOut; },
+    get prevJointMatrices() { return getPrevJointMatrices(0); },
     addClip,
     play,
     crossFadeTo,
+    transitionTo,
+    inertialize,
     stop,
     setWeight,
+    setMask,
+    setBlendMode,
+    setRootMotion,
+    setSkinningMode,
     setTimeScale,
     setRootMatrix,
+    getRootMotion() { return rootMotionOut; },
+    getPrevJointMatrices,
+    getDualQuatPalette,
     getAction(name) { return actionsByName.get(name) ?? null; },
     update,
   };
 }
 
 // ============================================================================
-// 4. Analytical Law-of-Cosines 2-Bone IK Solver (C1 Smooth Reach Clamping)
+// 4. Analytic Local-Space 2-Bone IK & Multi-Joint FABRIK Solver
 // ============================================================================
+
+const IK_ROOT = new Float64Array(3);
+const IK_MID = new Float64Array(3);
+const IK_END = new Float64Array(3);
+const IK_QA_PARENT = new Float64Array(4);
+const IK_QA_OLD = new Float64Array(4);
+const IK_QB_PARENT = new Float64Array(4);
+const IK_QB_OLD = new Float64Array(4);
+const IK_Q_TMP1 = new Float64Array(4);
+const IK_Q_TMP2 = new Float64Array(4);
+const IK_Q_CONJ = new Float64Array(4);
+
+// Recover world rotation of `jointIdx`'s parent without mat4.decompose or heap allocations.
+function worldParentQuatInto(skeleton, jointIdx, out) {
+  const p = skeleton.parents[jointIdx];
+  if (p >= 0) return mat4ToQuat(skeleton.worldMatrices, out, p * 16, 0);
+  mat4ToQuat(skeleton.worldMatrices, IK_Q_TMP1, jointIdx * 16, 0);
+  quatConjugate(skeleton.localRot, IK_Q_TMP2, jointIdx * 4, 0);
+  quatMultiply(IK_Q_TMP1, IK_Q_TMP2, out, 0, 0, 0);
+  return quatNormalize(out, out, 0, 0);
+}
 
 /**
  * Exact analytical law-of-cosines 2-bone inverse kinematics solver with smooth reach clamping.
- * Never NaNs or hyperextends, and returns local-hierarchy-ready `upperQuat` & `lowerQuat`
- * such that rotating `(midPos - rootPos)` by `upperQuat` produces `solvedMid - rootPos` and
- * rotating `(endPos - midPos)` by `quatMultiply(upperQuat, lowerQuat)` produces `solvedEnd - solvedMid`.
- *
- * @param {number[] | Float32Array} rootPos
- * @param {number[] | Float32Array} midPos
- * @param {number[] | Float32Array} endPos
- * @param {number[] | Float32Array} targetPos
- * @param {number[] | Float32Array | null} [polePos=null]
+ * Never NaNs or hyperextends, and returns `upperQuat` & `lowerQuat` such that rotating `(midPos - rootPos)`
+ * by `upperQuat` produces `solvedMid - rootPos` and rotating `(endPos - midPos)` by `quatMultiply(upperQuat, lowerQuat)`
+ * produces `solvedEnd - solvedMid`.
  */
 function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
   const ax = rootPos[0], ay = rootPos[1], az = rootPos[2];
@@ -1071,27 +2054,19 @@ function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
   const d1 = [v1x / L1, v1y / L1, v1z / L1];
   const d2 = [v2x / L2, v2y / L2, v2z / L2];
 
-  // Target vector & raw distance
   let ux = tx - ax, uy = ty - ay, uz = tz - az;
   const dRaw = Math.hypot(ux, uy, uz);
-
   if (dRaw > EPS) {
     const invD = 1 / dRaw;
-    ux *= invD;
-    uy *= invD;
-    uz *= invD;
+    ux *= invD; uy *= invD; uz *= invD;
   } else {
-    // Target coincides with root: fall back smoothly to initial root->end or upper bone direction
     const ex = cx - ax, ey = cy - ay, ez = cz - az;
     const eLen = Math.hypot(ex, ey, ez);
-    if (eLen > EPS) {
-      ux = ex / eLen; uy = ey / eLen; uz = ez / eLen;
-    } else {
-      ux = d1[0]; uy = d1[1]; uz = d1[2];
-    }
+    if (eLen > EPS) { ux = ex / eLen; uy = ey / eLen; uz = ez / eLen; }
+    else { ux = d1[0]; uy = d1[1]; uz = d1[2]; }
   }
 
-  // C1-smooth reach clamping inside (|L1 - L2|, L1 + L2) so acos never singularities or hyperextends
+  // C1-smooth reach clamping inside (|L1 - L2|, L1 + L2)
   const dMin = Math.abs(L1 - L2);
   const dMax = L1 + L2;
   const reachTol = Math.max(1e-4, 1e-4 * dMax);
@@ -1113,87 +2088,45 @@ function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
     d = dRaw;
   }
 
-  // Exact Law of Cosines for angle alpha between target axis u and upper bone
   let cosAlpha = (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d);
   if (cosAlpha > 1) cosAlpha = 1;
   else if (cosAlpha < -1) cosAlpha = -1;
   const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
 
-  // Build orthonormal bend-plane direction `p` perpendicular to target axis `u`
-  let px, py, pz;
-  if (polePos) {
-    px = polePos[0] - ax;
-    py = polePos[1] - ay;
-    pz = polePos[2] - az;
-  } else {
-    px = v1x;
-    py = v1y;
-    pz = v1z;
-  }
-
+  let px = polePos ? polePos[0] - ax : v1x;
+  let py = polePos ? polePos[1] - ay : v1y;
+  let pz = polePos ? polePos[2] - az : v1z;
   let proj = px * ux + py * uy + pz * uz;
-  px -= proj * ux;
-  py -= proj * uy;
-  pz -= proj * uz;
+  px -= proj * ux; py -= proj * uy; pz -= proj * uz;
   let pLen = Math.hypot(px, py, pz);
 
-  // Fallback 1: initial bend direction perpendicular to u
   if (pLen < 1e-6) {
     proj = v1x * ux + v1y * uy + v1z * uz;
-    px = v1x - proj * ux;
-    py = v1y - proj * uy;
-    pz = v1z - proj * uz;
+    px = v1x - proj * ux; py = v1y - proj * uy; pz = v1z - proj * uz;
     pLen = Math.hypot(px, py, pz);
   }
-  // Fallback 2: guaranteed non-collinear world axis
   if (pLen < 1e-6) {
-    const refX = Math.abs(uz) < 0.9 ? 0 : 1;
-    const refY = 0;
-    const refZ = Math.abs(uz) < 0.9 ? 1 : 0;
-    proj = refX * ux + refY * uy + refZ * uz;
-    px = refX - proj * ux;
-    py = refY - proj * uy;
-    pz = refZ - proj * uz;
+    const refX = Math.abs(uz) < 0.9 ? 0 : 1, refZ = Math.abs(uz) < 0.9 ? 1 : 0;
+    proj = refX * ux + refZ * uz;
+    px = refX - proj * ux; py = -proj * uy; pz = refZ - proj * uz;
     pLen = Math.hypot(px, py, pz) || 1;
   }
-  px /= pLen;
-  py /= pLen;
-  pz /= pLen;
+  px /= pLen; py /= pLen; pz /= pLen;
 
-  // Solved world-space mid and end positions
   const solvedMid = [
     ax + (L1 * cosAlpha) * ux + (L1 * sinAlpha) * px,
     ay + (L1 * cosAlpha) * uy + (L1 * sinAlpha) * py,
     az + (L1 * cosAlpha) * uz + (L1 * sinAlpha) * pz,
   ];
-  const solvedEnd = [
-    ax + d * ux,
-    ay + d * uy,
-    az + d * uz,
-  ];
+  const solvedEnd = [ax + d * ux, ay + d * uy, az + d * uz];
 
-  // Solved unit bone directions
-  const nd1 = [
-    (solvedMid[0] - ax) / L1,
-    (solvedMid[1] - ay) / L1,
-    (solvedMid[2] - az) / L1,
-  ];
-  const nd2 = [
-    (solvedEnd[0] - solvedMid[0]) / L2,
-    (solvedEnd[1] - solvedMid[1]) / L2,
-    (solvedEnd[2] - solvedMid[2]) / L2,
-  ];
+  const nd1 = [(solvedMid[0] - ax) / L1, (solvedMid[1] - ay) / L1, (solvedMid[2] - az) / L1];
+  const nd2 = [(solvedEnd[0] - solvedMid[0]) / L2, (solvedEnd[1] - solvedMid[1]) / L2, (solvedEnd[2] - solvedMid[2]) / L2];
 
-  // Solved bend-plane normal n' = normalize(u x p)
-  const nSolvedX = uy * pz - uz * py;
-  const nSolvedY = uz * px - ux * pz;
-  const nSolvedZ = ux * py - uy * px;
+  const nSolvedX = uy * pz - uz * py, nSolvedY = uz * px - ux * pz, nSolvedZ = ux * py - uy * px;
   const nSolvedLen = Math.hypot(nSolvedX, nSolvedY, nSolvedZ);
-  const nSolved = nSolvedLen > EPS
-    ? [nSolvedX / nSolvedLen, nSolvedY / nSolvedLen, nSolvedZ / nSolvedLen]
-    : null;
+  const nSolved = nSolvedLen > EPS ? [nSolvedX / nSolvedLen, nSolvedY / nSolvedLen, nSolvedZ / nSolvedLen] : null;
 
-  // Upper bone rotation: align rest d1 -> solved nd1 (and preserve bend-plane normal if rest pose was bent)
   let upperQuat = quatFromToUnit(d1, nd1, nSolved);
 
   const nRestX = d1[1] * d2[2] - d1[2] * d2[1];
@@ -1203,11 +2136,8 @@ function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
   if (nRestLen > 1e-5 && nSolved) {
     const nRest = [nRestX / nRestLen, nRestY / nRestLen, nRestZ / nRestLen];
     const nSwung = quatRotateVec3(upperQuat, nRest);
-    // Project nSwung orthogonal to nd1 and measure signed twist angle to nSolved
     const dProj = nSwung[0] * nd1[0] + nSwung[1] * nd1[1] + nSwung[2] * nd1[2];
-    const sx = nSwung[0] - dProj * nd1[0];
-    const sy = nSwung[1] - dProj * nd1[1];
-    const sz = nSwung[2] - dProj * nd1[2];
+    const sx = nSwung[0] - dProj * nd1[0], sy = nSwung[1] - dProj * nd1[1], sz = nSwung[2] - dProj * nd1[2];
     const sLen = Math.hypot(sx, sy, sz);
     if (sLen > 1e-6) {
       const ux0 = sx / sLen, uy0 = sy / sLen, uz0 = sz / sLen;
@@ -1215,40 +2145,31 @@ function solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos = null) {
       const cxT = uy0 * nSolved[2] - uz0 * nSolved[1];
       const cyT = uz0 * nSolved[0] - ux0 * nSolved[2];
       const czT = ux0 * nSolved[1] - uy0 * nSolved[0];
-      const sinT = cxT * nd1[0] + cyT * nd1[1] + czT * nd1[2];
-      const twistAngle = Math.atan2(sinT, cosT);
+      const twistAngle = Math.atan2(cxT * nd1[0] + cyT * nd1[1] + czT * nd1[2], cosT);
       if (Math.abs(twistAngle) > 1e-7) {
         upperQuat = quatNormalize(quatMultiply(quatFromAxisAngle(nd1, twistAngle), upperQuat));
       }
     }
   }
 
-  // Lower bone local rotation: satisfies quatRotateVec3(upperQuat * lowerQuat, d2) === nd2
   const invUpper = [-upperQuat[0], -upperQuat[1], -upperQuat[2], upperQuat[3]];
   const localTargetD2 = quatRotateVec3(invUpper, nd2);
   const localHingeAxis = nSolved ? quatRotateVec3(invUpper, nSolved) : null;
   const lowerQuat = quatFromToUnit(d2, localTargetD2, localHingeAxis);
 
-  return {
-    midPos: solvedMid,
-    endPos: solvedEnd,
-    upperQuat,
-    lowerQuat,
-    reached,
-  };
+  return { midPos: solvedMid, endPos: solvedEnd, upperQuat, lowerQuat, reached };
+}
+
+function isDescendant(skeleton, child, ancestor) {
+  let j = child;
+  do j = skeleton.parents[j];
+  while (j >= 0 && j !== ancestor);
+  return j === ancestor;
 }
 
 /**
- * Solve 2-bone IK directly on a hierarchical `skeleton` and apply the converted
- * local joint rotations to `rootJoint` and `midJoint`, properly honoring arbitrary
- * parent/rest rotations and skeleton root transforms.
- *
- * @param {object} skeleton - Skeleton created by `createSkeleton()`
- * @param {number | string} rootJoint
- * @param {number | string} midJoint
- * @param {number | string} endJoint
- * @param {number[] | Float32Array} targetPos - Target world position
- * @param {number[] | Float32Array | null} [polePos=null] - Optional pole world position
+ * Solve 2-bone IK directly on a hierarchical `skeleton` using fast analytic local-space conversion:
+ * zero `mat4.decompose` calls and a single dirty-flagged `skeleton.update()` pass.
  */
 export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPos, polePos = null) {
   const a = skeleton.resolveJoint(rootJoint);
@@ -1257,55 +2178,127 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
   if (a < 0 || b < 0 || c < 0) {
     throw new Error(`applyTwoBoneIK: unresolved joint(s) (${rootJoint}, ${midJoint}, ${endJoint})`);
   }
-  const below = (j, top) => { do j = skeleton.parents[j]; while (j >= 0 && j !== top); return j === top; };
-  if (!below(b, a) || !below(c, b)) throw new Error(`applyTwoBoneIK: each joint must hang below the one before it, such as hip, knee, foot; got ${rootJoint}, ${midJoint}, ${endJoint}`);
-  for (const [name, p] of [['targetPos', targetPos], ['polePos', polePos ?? [0, 0, 0]]]) {
-    if (p?.length !== 3 || !Array.prototype.every.call(p, Number.isFinite)) throw new TypeError(`applyTwoBoneIK: ${name} must be [x, y, z] with finite numbers, got ${p}`);
+  if (!isDescendant(skeleton, b, a) || !isDescendant(skeleton, c, b)) {
+    throw new Error(`applyTwoBoneIK: each joint must hang below the one before it, such as hip, knee, foot; got ${rootJoint}, ${midJoint}, ${endJoint}`);
+  }
+  for (const [name, p] of [['targetPos', targetPos], ['polePos', polePos ?? ZERO3]]) {
+    if (p?.length !== 3 || !Array.prototype.every.call(p, Number.isFinite)) {
+      throw new TypeError(`applyTwoBoneIK: ${name} must be [x, y, z] with finite numbers, got ${p}`);
+    }
   }
 
-  skeleton.update();
-  const rootPos = skeleton.getJointWorldPosition(a);
-  const midPos = skeleton.getJointWorldPosition(b);
-  const endPos = skeleton.getJointWorldPosition(c);
+  // Refresh world matrices only if skeleton is currently dirty, without clobbering prevJointMatrices.
+  skeleton.getJointWorldPosition(a, IK_ROOT);
+  const wm = skeleton.worldMatrices;
+  IK_MID[0] = wm[b * 16 + 12]; IK_MID[1] = wm[b * 16 + 13]; IK_MID[2] = wm[b * 16 + 14];
+  IK_END[0] = wm[c * 16 + 12]; IK_END[1] = wm[c * 16 + 13]; IK_END[2] = wm[c * 16 + 14];
 
-  const ik = solveTwoBoneIK(rootPos, midPos, endPos, targetPos, polePos);
+  const ik = solveTwoBoneIK(IK_ROOT, IK_MID, IK_END, targetPos, polePos);
 
-  const worldParentQuat = (jointIdx) => {
-    const p = skeleton.parents[jointIdx];
-    if (p >= 0) return mat4.decompose(skeleton.worldMatrices, p * 16).quat;
-    // Recover effective root-ancestor rotation (handles both skeleton.rootMatrix and per-root parentWorldMatrix)
-    const jWorld = mat4.decompose(skeleton.worldMatrices, jointIdx * 16).quat;
-    const jLocal = [
-      skeleton.localRot[jointIdx * 4],
-      skeleton.localRot[jointIdx * 4 + 1],
-      skeleton.localRot[jointIdx * 4 + 2],
-      skeleton.localRot[jointIdx * 4 + 3],
-    ];
-    return quatNormalize(quatMultiply(jWorld, quatConjugate(jLocal)));
-  };
+  // Analytic local-space conversion: qBParentNew = upperQuat * qBParentOld, so upperQuat cancels out exactly!
+  worldParentQuatInto(skeleton, a, IK_QA_PARENT);
+  quatMultiply(IK_QA_PARENT, skeleton.localRot, IK_QA_OLD, 0, a * 4, 0);
 
-  // Convert upper world-space delta rotation into joint `a`'s local rotation
-  const qAParentWorld = worldParentQuat(a);
-  const qAWorldOld = mat4.decompose(skeleton.worldMatrices, a * 16).quat;
-  const qBWorldOld = mat4.decompose(skeleton.worldMatrices, b * 16).quat;
-  const upperLocalQuat = quatNormalize(
-    quatMultiply(quatConjugate(qAParentWorld), quatMultiply(ik.upperQuat, qAWorldOld)),
-  );
+  if (skeleton.parents[b] === a) {
+    IK_QB_PARENT.set(IK_QA_OLD);
+  } else {
+    mat4ToQuat(wm, IK_QB_PARENT, skeleton.parents[b] * 16, 0);
+  }
+  quatMultiply(IK_QB_PARENT, skeleton.localRot, IK_QB_OLD, 0, b * 4, 0);
+
+  quatConjugate(IK_QA_PARENT, IK_Q_CONJ, 0, 0);
+  quatMultiply(ik.upperQuat, IK_QA_OLD, IK_Q_TMP1, 0, 0, 0);
+  const upperLocalQuat = quatNormalize(quatMultiply(IK_Q_CONJ, IK_Q_TMP1));
+
+  quatConjugate(IK_QB_PARENT, IK_Q_CONJ, 0, 0);
+  quatMultiply(ik.lowerQuat, IK_QB_OLD, IK_Q_TMP1, 0, 0, 0);
+  const lowerLocalQuat = quatNormalize(quatMultiply(IK_Q_CONJ, IK_Q_TMP1));
+
   skeleton.setJointPose(a, { rot: upperLocalQuat });
-  skeleton.update();
-
-  // Convert lower world-space delta rotation (upperQuat * lowerQuat) into joint `b`'s local rotation
-  const qBParentWorldNew = worldParentQuat(b);
-  const lowerWorldDelta = quatNormalize(quatMultiply(ik.upperQuat, ik.lowerQuat));
-  const lowerLocalQuat = quatNormalize(
-    quatMultiply(quatConjugate(qBParentWorldNew), quatMultiply(lowerWorldDelta, qBWorldOld)),
-  );
   skeleton.setJointPose(b, { rot: lowerLocalQuat });
   skeleton.update();
 
-  return {
-    ...ik,
-    upperLocalQuat,
-    lowerLocalQuat,
-  };
+  return { ...ik, upperLocalQuat, lowerLocalQuat };
+}
+
+/**
+ * Solve multi-joint FABRIK on a hierarchical `skeleton` chain `[root, ..., end]` and apply exact
+ * analytic local rotations in a single parent-to-child pass with one final `skeleton.update()`.
+ */
+function applyFABRIK(skeleton, jointChain, targetPos, opts = null) {
+  if (!Array.isArray(jointChain) || jointChain.length < 2) {
+    throw new RangeError(`applyFABRIK: jointChain must have at least 2 joints, got ${jointChain?.length}`);
+  }
+  const n = jointChain.length;
+  const ids = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    ids[i] = skeleton.resolveJoint(jointChain[i]);
+    if (ids[i] < 0) throw new Error(`applyFABRIK: unresolved joint ${JSON.stringify(jointChain[i])}`);
+    if (i > 0 && !isDescendant(skeleton, ids[i], ids[i - 1])) {
+      throw new Error(`applyFABRIK: joint ${JSON.stringify(jointChain[i])} must hang below ${JSON.stringify(jointChain[i - 1])}`);
+    }
+  }
+  if (targetPos?.length !== 3 || !Array.prototype.every.call(targetPos, Number.isFinite)) {
+    throw new TypeError(`applyFABRIK: targetPos must be [x, y, z] with finite numbers, got ${targetPos}`);
+  }
+  if (opts?.polePos != null && (opts.polePos.length !== 3 || !Array.prototype.every.call(opts.polePos, Number.isFinite))) {
+    throw new TypeError(`applyFABRIK: polePos must be [x, y, z] with finite numbers, got ${opts.polePos}`);
+  }
+
+  skeleton.getJointWorldPosition(ids[0], IK_ROOT);
+  const wm = skeleton.worldMatrices;
+  const origPositions = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = ids[i] * 16;
+    origPositions[i] = [wm[o + 12], wm[o + 13], wm[o + 14]];
+  }
+
+  const solved = solveFABRIK(origPositions, targetPos, opts);
+  let poleNormal = null;
+  if (opts?.polePos) {
+    const ux = targetPos[0] - origPositions[0][0], uy = targetPos[1] - origPositions[0][1], uz = targetPos[2] - origPositions[0][2];
+    const px = opts.polePos[0] - origPositions[0][0], py = opts.polePos[1] - origPositions[0][1], pz = opts.polePos[2] - origPositions[0][2];
+    const nx = uy * pz - uz * py, ny = uz * px - ux * pz, nz = ux * py - uy * px;
+    const nLen = Math.hypot(nx, ny, nz);
+    if (nLen > EPS) poleNormal = [nx / nLen, ny / nLen, nz / nLen];
+  }
+
+  let qAccum = [0, 0, 0, 1];
+  const localQuats = new Array(n - 1);
+  for (let k = 0; k < n - 1; k++) {
+    const j = ids[k];
+    const p0 = origPositions[k], p1 = origPositions[k + 1];
+    const s0 = solved.positions[k], s1 = solved.positions[k + 1];
+    const ox = p1[0] - p0[0], oy = p1[1] - p0[1], oz = p1[2] - p0[2];
+    const sx = s1[0] - s0[0], sy = s1[1] - s0[1], sz = s1[2] - s0[2];
+    const oLen = Math.hypot(ox, oy, oz), sLen = Math.hypot(sx, sy, sz);
+    if (oLen < EPS || sLen < EPS) {
+      localQuats[k] = [
+        skeleton.localRot[j * 4], skeleton.localRot[j * 4 + 1],
+        skeleton.localRot[j * 4 + 2], skeleton.localRot[j * 4 + 3],
+      ];
+      continue;
+    }
+    const dOld = [ox / oLen, oy / oLen, oz / oLen];
+    const dNew = [sx / sLen, sy / sLen, sz / sLen];
+    const dCur = quatRotateVec3(qAccum, dOld);
+    const qStep = quatFromToUnit(dCur, dNew, poleNormal);
+    const qNewAccum = quatNormalize(quatMultiply(qStep, qAccum));
+
+    // Exact single-pass conversion: qLocalNew = conj(qJParentOld) * (conj(qAccum) * qStep * qAccum) * qJWorldOld
+    worldParentQuatInto(skeleton, j, IK_QA_PARENT);
+    quatMultiply(IK_QA_PARENT, skeleton.localRot, IK_QA_OLD, 0, j * 4, 0);
+    quatConjugate(qAccum, IK_Q_CONJ, 0, 0);
+    quatMultiply(IK_Q_CONJ, qNewAccum, IK_Q_TMP1, 0, 0, 0);
+    quatMultiply(IK_Q_TMP1, IK_QA_OLD, IK_Q_TMP2, 0, 0, 0);
+    quatConjugate(IK_QA_PARENT, IK_Q_CONJ, 0, 0);
+    const localQ = quatNormalize(quatMultiply(IK_Q_CONJ, IK_Q_TMP2));
+
+    skeleton.setJointPose(j, { rot: localQ });
+    localQuats[k] = localQ;
+    qAccum = qNewAccum;
+  }
+
+  skeleton.update();
+  return { ...solved, localQuats };
 }

@@ -15,7 +15,7 @@ import type {
 } from './webgpu.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
-export type ViewerQuality = 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
+export type ViewerQuality = 'auto' | 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
 
 export interface CameraState {
   eye: Vec3;
@@ -35,6 +35,8 @@ export interface CameraState {
   projGL: Float32Array;
   viewProjReversedZ: Float32Array;
   viewProjGL: Float32Array;
+  readonly ortho?: boolean;
+  readonly orthoHeight?: number;
 }
 
 export interface CameraPose {
@@ -48,6 +50,8 @@ export interface CameraPose {
   fovDeg?: number;
   near?: number;
   far?: number;
+  ortho?: boolean;
+  orthoHeight?: number | null;
 }
 
 export interface OrbitCameraOptions extends CameraPose {
@@ -308,7 +312,7 @@ export interface MountViewerOptions {
   ssr?: boolean;
   taa?: boolean;
   shadows?: boolean;
-  pbrTexSize?: 128 | 256 | 512;
+  pbrTexSize?: 128 | 256 | 512 | 1024 | 2048;
   pbrLayers?: readonly (string | number)[];
   preserveDrawingBuffer?: boolean;
   interactive?: boolean;
@@ -326,12 +330,29 @@ export interface MountViewerOptions {
   ariaLabel?: string;
   debug?: boolean;
   alphaMode?: 'opaque' | 'premultiplied';
+  /** AbortSignal for React 18/19 StrictMode and SPA navigation cancellation. */
+  signal?: AbortSignal | null;
+  /** Enable Dynamic Resolution Scaling (DRS) frame-time governor (default true on mobile profile). */
+  drs?: boolean;
+  /** Target frame budget in milliseconds for DRS scaling. */
+  targetFrameMs?: number;
+  /** Optional world-space ground reference grid overlay. */
+  grid?: boolean | { size?: number; step?: number; color?: string; y?: number };
+  /** Force baseline WebGPU 1.0 path with all optional accelerators disabled (Policy R1 CI toggle). */
+  forceBaseline?: boolean;
+  /** Force GPU compute frustum/Hi-Z culling + `drawIndexedIndirect`. */
+  gpuCull?: boolean;
+  /** Exponential-backoff delays (ms) for TDR device-loss recovery. */
+  recoveryBackoffMs?: readonly number[];
+  /** Maximum cached custom field pipelines before LRU eviction. */
+  maxFieldPipelines?: number;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
   onTick?: (dt: number, elapsedSec: number, viewer: ViewerHandle) => void;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
-  onDeviceRestored?: () => void;
+  onDeviceRestored?: (info?: { device?: GPUDevice; lostCount?: number; invalidateTextures?: boolean }) => void;
+  onDeviceLostPermanent?: (error: Error) => void;
 }
 
 export interface ViewInput {
@@ -380,7 +401,7 @@ export interface ViewerHandle extends SceneEdits {
     /** Every two points are a line of their own. */
     pairs?: boolean;
   }): boolean;
-  /** Show several cameras in one canvas, drawn in order. An empty list shows the main camera alone. WebGPU only; the others warn and return false. */
+  /** Show several cameras in one canvas, drawn in order. An empty list shows the main camera alone. WebGPU and WebGL 2; software warns and returns false. */
   setViews(views: readonly ViewInput[] | null): boolean;
   /**
    * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
@@ -426,6 +447,8 @@ export interface ViewerHandle extends SceneEdits {
   inspect(opts?: InspectOptions): InspectResult;
   /** A picture of what is shown. One drawn in software shows the main camera only. Rejects after `dispose()`. */
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
+  getDrsScale(): number;
+  setDrsEnabled(enabled: boolean): void;
   dispose(): void;
 }
 
@@ -514,6 +537,7 @@ export interface FallbackTelemetry {
   drawCalls: number;
   triangles: number;
   totalInstances: number;
+  readonly culledInstances?: number;
   aovMode: AOVModeName;
   deviceLost: boolean;
 }
@@ -531,6 +555,8 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   capabilities(): Record<string, unknown>;
   setScene(scene: SceneSource): void;
   whenTexturesReady(): Promise<void>;
+  whenHdriReady(): Promise<unknown>;
+  setHDRI(source: HdriSource | null, opts?: HdriOptions & { mipCount?: number }): Promise<unknown>;
   /** What could not be loaded since the last `setScene`. */
   getLoadErrors(): GpuLoadError[];
   /** Add a copy of `object`. False, with a warning that says why, when it cannot be added. */
@@ -545,7 +571,7 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setAOVMode(mode: AOVModeName | number): boolean;
   resize(width: number, height: number, dpr?: number): void;
-  render(camera: RenderCameraInput, timeSec?: number): boolean;
+  render(camera: RenderCameraInput, timeSec?: number, opts?: { viewport?: readonly [number, number, number, number]; clear?: boolean }): boolean;
   pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit>;
   getTelemetry(): FallbackTelemetry;
   dispose(): void;

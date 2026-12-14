@@ -10,7 +10,7 @@
 import { canonicalJsonHash, didYouMean, stableStringify, vec3 } from '../core/index.mjs';
 import { resolveReference, validateConstraint } from '../constraints/index.mjs';
 import { IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
-import { asConflicts, checkContext, solveIR, solveWork } from './scene.mjs';
+import { asConflicts, checkContext, solveIR, solveIRIncremental, solveWork } from './scene.mjs';
 import { clone, isObject } from './util.mjs';
 
 export { IR_SCHEMA };
@@ -404,7 +404,7 @@ function plan(ir, beforeHash, patch, context, baseline, withRemedies) {
     ops,
   });
 
-  const result = solveIR(candidateIR, context);
+  const result = solveIRIncremental(ir, candidateIR, baseline, context);
   const resolvedScene = publicResult(result);
   const known = conflictDepths(publicResult(baseline).conflicts);
   const conflicts = resolvedScene.conflicts.map((c) => {

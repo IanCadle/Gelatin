@@ -1,20 +1,25 @@
-// The pictures materials use: which array layer holds which maps, how many materials use them, and the one loader every
-// path goes through (scene load, live add, updateMaterial, setTexture). A layer nobody uses is handed out again.
-import { resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
-import { createExternalMaterialArrays, PBR_BASE_LAYER_COUNT } from './pbr-baker.mjs';
+// The pictures materials use: which 2D-array atlas layer holds which maps, how many materials use them, and the one loader every
+// path goes through (scene load, live add, updateMaterial, setTexture). Lazily dynamic-imports pbr-baker.mjs only when needed!
+import { BUILTIN_TEXTURES, resolveTextureLayer } from '../core/index.mjs';
 import { resolveExternalTexSource } from './texture-source.mjs';
-import { RangeAllocator } from './scene-records.mjs';
+import { homeOf, RangeAllocator } from './scene-records.mjs';
+export { homeOf };
 
+const PBR_BASE_LAYER_COUNT = BUILTIN_TEXTURES.length;
 const MB512 = 512 * 1024 * 1024;
+
+let bakerModCache = null;
+let bakerModPromise = null;
+function loadBakerMod() {
+  if (bakerModCache) return Promise.resolve(bakerModCache);
+  return (bakerModPromise ??= import('./pbr-baker.mjs').then((m) => { bakerModCache = m; return m; }));
+}
 
 /** Material key -> map name inside a layer set. */
 const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
 };
-
-/** The device each texture of the graphics card was first seen on. It cannot be read on another one, for example after a loss. */
-export const homeOf = new WeakMap();
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
 const sameSource = (a, b) => (a?.key ?? null) === (b?.key ?? null) && (a?.srgb !== false) === (b?.srgb !== false);
@@ -29,7 +34,7 @@ export class MaterialTextures {
     this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
     this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
     this.arrays = null; this.separate = false; this.layers = null; this.disposed = false;
-    this.errors = []; this.ready = Promise.resolve(); this.awaited = new Set(); // `ready` waits for these
+    this.errors = []; this.ready = Promise.resolve(); this.awaited = new Set();
   }
 
   fail(materialId, slot, url, error) {
@@ -41,7 +46,7 @@ export class MaterialTextures {
   restart() { this.errors = []; this.ready = Promise.resolve(); this.awaited.clear(); this.outdated = true; }
 
   hasImage(src) {
-    if (src.gpuTexture || src.rgba || this.images.has(src.key)) return true;
+    if (src.gpuTexture || src.rgba || src.compressed || this.images.has(src.key)) return true;
     return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
   }
 
@@ -97,9 +102,7 @@ export class MaterialTextures {
   detach(mat) { this.drop(mat.textures); this.drop(mat.oldTextures); mat.textures = mat.oldTextures = null; }
 
   /**
-   * Hand out layers, build or grow the arrays, upload what is there and start loading the rest. `materials` is every
-   * material of the scene. Returns whether the arrays are new ones, the materials whose layer changed, and a promise
-   * for built-in layers that still have to be drawn.
+   * Hand out layers, build or grow the 2D-array atlas pages, upload what is there and start loading the rest.
    */
   place(materials) {
     for (const s of this.sets) if (!s.users) { this.sets.delete(s); this.forget(s); if (s.baseLayer >= 0 && this.layers) this.layers.release(s.baseLayer, s.size); for (const o of this.sets) o.noRoom = false; }
@@ -113,15 +116,28 @@ export class MaterialTextures {
     let replaced = false;
     if (!this.sets.size) {
       if (this.arrays) { this.arrays.destroy(); this.arrays = this.layers = null; this.separate = false; replaced = true; }
+    } else if (!bakerModCache) {
+      // Lazy dynamic-import of pbr-baker.mjs on first external texture use; triggers onReady once loaded.
+      const wait = loadBakerMod().then(() => {
+        if (this.disposed) return;
+        this.outdated = true;
+        this.onReady();
+      });
+      if (!this.awaited.has(wait)) {
+        this.awaited.add(wait);
+        this.ready = Promise.all([this.ready, wait]).then(() => undefined);
+      }
+      this.load();
     } else {
       const size = this.wantedSize(usesBase);
-      let rebuild = this.outdated || !this.arrays || size > this.arrays.size || (usesBase && !this.separate && !this.arrays.baseCount);
+      const wantBase = usesBase && this.baker.layerCount > 0;
+      let rebuild = this.outdated || !this.arrays || size > this.arrays.size || (wantBase && !this.separate && !this.arrays.baseCount);
       if (!rebuild) for (const s of this.sets) {
         if (s.baseLayer >= 0 || s.noRoom) continue;
         s.baseLayer = this.layers.alloc(s.size);
         if (s.baseLayer < 0) { rebuild = true; break; }
       }
-      if (rebuild) { this.build(size, usesBase); replaced = true; }
+      if (rebuild) { this.build(size, wantBase); replaced = true; }
       else for (const s of this.sets) if (s.stale && s.baseLayer >= 0) this.arrays.updateSpec(s);
       for (const s of this.sets) { s.stale = false; s.settled = this.settled(s); }
       this.load();
@@ -141,8 +157,16 @@ export class MaterialTextures {
     const fresh = names.filter((n) => !this.namesBaked.has(n));
     if (!this.lazyBase || !fresh.length) return null;
     for (const n of fresh) this.namesBaked.add(n);
-    // The arrays copied the built-in layers before these were drawn, so they have to be copied again.
-    return this.baker.ensureLayers(fresh).then(() => { if (!this.disposed && this.arrays?.baseCount) { this.outdated = true; this.onReady(); } });
+    const p = this.baker.ensureLayers(fresh).then(() => {
+      if (this.disposed) return;
+      this.outdated = true;
+      this.onReady();
+    });
+    if (!this.awaited.has(p)) {
+      this.awaited.add(p);
+      this.ready = Promise.all([this.ready, p]).then(() => undefined);
+    }
+    return p;
   }
 
   sizeOf(src) {
@@ -152,9 +176,9 @@ export class MaterialTextures {
 
   wantedSize(usesBase) {
     const maxDim = Math.min(2048, this.device.limits?.maxTextureDimension2D ?? 2048);
-    let big = 0, layers = usesBase ? this.baker.layerCount : 0;
+    let big = 0, layers = usesBase ? Math.max(this.baker.layerCount, PBR_BASE_LAYER_COUNT) : 0;
     for (const s of this.sets) { layers += s.size; for (const src of sourcesOf(s)) big = Math.max(big, this.sizeOf(src)); }
-    if (!big) return this.baker.size;
+    if (!big) return Math.max(64, this.baker.size || 512);
     let size = 64;
     while (size < big && size < maxDim) size <<= 1;
     while (layers > 32 && size > 256 && layers * size * size * 16 > MB512) size >>= 1;
@@ -164,7 +188,8 @@ export class MaterialTextures {
   build(size, usesBase) {
     const maxLayers = this.device.limits?.maxTextureArrayLayers ?? 256;
     this.separate = usesBase && !this.oneSet && size > 1024;
-    const includeBase = usesBase && !this.separate, base = includeBase ? this.baker.layerCount : 0;
+    const includeBase = usesBase && !this.separate && this.baker.layerCount > 0;
+    const base = includeBase ? this.baker.layerCount : 0;
     let next = base;
     const fit = [];
     for (const s of this.sets) {
@@ -174,7 +199,7 @@ export class MaterialTextures {
       else { next += s.size; fit.push(s); }
     }
     const old = this.arrays;
-    this.arrays = createExternalMaterialArrays(this.device, this.baker, fit, { size, includeBase, spareLayers: Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images });
+    this.arrays = bakerModCache.createExternalMaterialArrays(this.device, this.baker, fit, { size, includeBase, spareLayers: Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images });
     this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(next);
     old?.destroy();
   }

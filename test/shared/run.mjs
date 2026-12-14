@@ -11,9 +11,9 @@ if (perf && cpu) throw new Error('--perf measures speed, so it needs --gpu');
 const out = path.resolve(ROOT, option('--out', 'dist/shared')), known = JSON.parse(fs.readFileSync(new URL('./known.json', import.meta.url), 'utf8'));
 fs.mkdirSync(out, { recursive: true });
 
-const server = await serve(), page = `${server.url}test/shared/page.html`, results = {}, problems = [];
+const server = await serve({ coopCoep: perf }), page = `${server.url}test/shared/page.html`, results = {}, problems = [];
 let told = false;
-let chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true });
+let chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true, developerFeatures: perf && !cpu, lockLabel: 'test:shared' });
 try {
   await chrome.goto(`${page}?list`, 'window.done'); const names = await chrome.evaluate('window.result');
   const unknown = [...(only ?? []), ...Object.values(known).flatMap(Object.keys)].filter((t) => !names.includes(t));
@@ -24,7 +24,7 @@ try {
     let r, time = performance.now(); chrome.logs.length = 0;
     try { await chrome.goto(`${page}?engine=${engine}&test=${test}${cpu ? '&cpu' : ''}`, 'window.done', cpu ? 180000 : 60000); r = await chrome.evaluate('window.result'); await chrome.screenshot(path.join(out, `${test}.${engine}.png`)); } catch (e) {
       r = { status: 'error', why: e.message.slice(0, 300) }; // the page may hang for good, so start afresh
-      await chrome.close(); chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true });
+      await chrome.close(); chrome = await openChrome({ cpu, width: 640, height: 360, uncapped: true, developerFeatures: perf && !cpu, lockLabel: 'test:shared' });
     }
     r.seconds = +((performance.now() - time) / 1000).toFixed(1); (results[test] ??= {})[engine] = r;
     if (r.status === 'error' && !told) { told = true; console.error([...chrome.logs.map((l) => l.text), chrome.said()].join('\n')); } // once: the first one is the cause

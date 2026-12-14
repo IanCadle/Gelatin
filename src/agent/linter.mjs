@@ -4,8 +4,8 @@
 // looks at the resulting scene: overlaps, support, pins, materials, lights, scatter layers, camera and framing.
 
 import {
-  computeBounds, didYouMean, entryTransform, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
-  sourceTag as makeSourceTag, transformBounds, unpackCompactScatter,
+  COMPACT_SCATTER_BYTES, computeBounds, didYouMean, entryTransform, findMaterial, LIGHT_SETTINGS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, normalizeTransform, parseColorLinear,
+  sourceTag as makeSourceTag, transformBounds,
 } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
 import { createSurfaces, groundUnder } from '../constraints/contact.mjs';
@@ -334,22 +334,79 @@ function checkPins({ objects, pins }, { byId }, lint) {
   return reported;
 }
 
+/** Pick the world axis (0=X, 1=Y, 2=Z) with the largest spread of object centres for Sweep-and-Prune. */
+function bestSweepAxis(items) {
+  let sx = 0, sy = 0, sz = 0, sx2 = 0, sy2 = 0, sz2 = 0;
+  const inv = 1 / items.length;
+  for (let i = 0; i < items.length; i++) {
+    const c = items[i].worldBounds.center;
+    sx += c[0]; sy += c[1]; sz += c[2];
+    sx2 += c[0] * c[0]; sy2 += c[1] * c[1]; sz2 += c[2] * c[2];
+  }
+  const vx = sx2 * inv - (sx * inv) ** 2;
+  const vy = sy2 * inv - (sy * inv) ** 2;
+  const vz = sz2 * inv - (sz * inv) ** 2;
+  return vy > vx && vy >= vz ? 1 : vz > vx && vz > vy ? 2 : 0;
+}
+
+/**
+ * Sweep-and-Prune (SAP) broadphase over items with `worldBounds`.
+ * Sorts intervals on the highest-variance axis and calls `onPair(a, b, idxA, idxB)` with `idxA < idxB`
+ * for every pair whose AABBs are within `pad` along all three axes.
+ */
+function sweepPairs(items, pad, onPair) {
+  const n = items.length;
+  if (n < 2) return;
+  const axis = bestSweepAxis(items);
+  const a1 = (axis + 1) % 3;
+  const a2 = (axis + 2) % 3;
+  const entries = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const b = items[i].worldBounds;
+    entries[i] = {
+      item: items[i],
+      idx: i,
+      lo: b.min[axis],
+      hi: b.max[axis],
+      min1: b.min[a1],
+      max1: b.max[a1],
+      min2: b.min[a2],
+      max2: b.max[a2],
+    };
+  }
+  entries.sort((p, q) => p.lo - q.lo || p.idx - q.idx);
+  for (let i = 0; i < n; i++) {
+    const eA = entries[i];
+    const limit = eA.hi + pad;
+    for (let j = i + 1; j < n && entries[j].lo <= limit; j++) {
+      const eB = entries[j];
+      if (eB.min1 > eA.max1 + pad || eB.max1 < eA.min1 - pad ||
+          eB.min2 > eA.max2 + pad || eB.max2 < eA.min2 - pad) continue;
+      if (eA.idx < eB.idx) onPair(eA.item, eB.item, eA.idx, eB.idx);
+      else onPair(eB.item, eA.item, eB.idx, eA.idx);
+    }
+  }
+}
+
 function checkOverlaps({ objects }, { contact }, crowded, lint) {
   const test = createOverlapTest();
   const solid = objects.filter((o) => o.valid && o.collidable && !o.allowOverlap && !o.isGround);
-  for (let i = 0; i < solid.length; i++) {
-    for (let j = i + 1; j < solid.length; j++) {
-      const a = solid[i];
-      const b = solid[j];
-      const tolerance = lint.opts.overlapTolerance ?? overlapSlack(a.worldBounds, b.worldBounds);
-      if (boxGap(a.worldBounds, b.worldBounds) >= -tolerance) continue;
-      const key = pairKey(a.id, b.id);
-      if ((a.id !== b.id && contact.has(key)) || crowded.has(key)) continue;
-      const boxes = testObbOverlap(a.obb, b.obb, tolerance);
-      if (!boxes.overlaps) continue;
-      const result = test(a, b);
-      if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result), a.sourceTag);
-    }
+  const pad = Math.max(0, -(lint.opts.overlapTolerance ?? 0));
+  const candidates = [];
+  sweepPairs(solid, pad, (a, b, idxA, idxB) => {
+    const tolerance = lint.opts.overlapTolerance ?? overlapSlack(a.worldBounds, b.worldBounds);
+    if (boxGap(a.worldBounds, b.worldBounds) >= -tolerance) return;
+    const key = pairKey(a.id, b.id);
+    if ((a.id !== b.id && contact.has(key)) || crowded.has(key)) return;
+    const boxes = testObbOverlap(a.obb, b.obb, tolerance);
+    if (!boxes.overlaps) return;
+    candidates.push({ a, b, idxA, idxB, boxes });
+  });
+  candidates.sort((p, q) => p.idxA - q.idxA || p.idxB - q.idxB);
+  for (let i = 0; i < candidates.length; i++) {
+    const { a, b, boxes } = candidates[i];
+    const result = test(a, b);
+    if (result !== 'none') lint.report(overlapProblem(a.id, b.id, boxes, result), a.sourceTag);
   }
 }
 
@@ -388,13 +445,11 @@ function checkSupport({ objects }, { neighbours, grounded }, ground, lint) {
   // Above hilly ground the two boxes meet long before the shapes do.
   const isOver = (o, g) => under.get(o)?.node === g && o.worldBounds.min[1] > under.get(o).y + contactTolerance;
 
-  for (let i = 0; i < objects.length; i++) {
-    for (let j = i + 1; j < objects.length; j++) {
-      if (boxGap(objects[i].worldBounds, objects[j].worldBounds) > contactTolerance || isOver(objects[i], objects[j]) || isOver(objects[j], objects[i])) continue;
-      neighbours.get(objects[i]).add(objects[j]);
-      neighbours.get(objects[j]).add(objects[i]);
-    }
-  }
+  sweepPairs(objects, Math.max(0, contactTolerance), (a, b) => {
+    if (boxGap(a.worldBounds, b.worldBounds) > contactTolerance || isOver(a, b) || isOver(b, a)) return;
+    neighbours.get(a).add(b);
+    neighbours.get(b).add(a);
+  });
   // Everything that stands on the ground, or is connected to something that does.
   const held = new Set(objects.filter((o) => {
     if (!free(o) || grounded.has(o.id)) return true;
@@ -422,19 +477,82 @@ function checkSupport({ objects }, { neighbours, grounded }, ground, lint) {
   }
 }
 
-function reportFloating(boxes, owner, ground, floatThreshold, lint) {
-  const gaps = boxes.map((b) => b.min[1] - ground(b).y).filter((gap) => gap > floatThreshold);
-  if (gaps.length === 0) return;
-  const highest = gaps.reduce((a, b) => Math.max(a, b));
-  lint.add('warn', 'FLOATING_GEOMETRY', owner.id, `${gaps.length} of ${boxes.length} copies of "${owner.id}" float, up to ${highest.toFixed(3)}m above the ground`, 'Sample the ground height for each copy, or set floatingAllowed: true', owner.sourceTag);
+function reportFloatingSummary(floatingCount, totalCount, highestGap, owner, lint) {
+  if (floatingCount === 0) return;
+  lint.add('warn', 'FLOATING_GEOMETRY', owner.id, `${floatingCount} of ${totalCount} copies of "${owner.id}" float, up to ${highestGap.toFixed(3)}m above the ground`, 'Sample the ground height for each copy, or set floatingAllowed: true', owner.sourceTag);
 }
 
 // ---------------------------------------------------------------------------
-// Scatter layers
+// Scatter layers — zero-unpacking binary DataView inspection
 // ---------------------------------------------------------------------------
-function readScatterRecords(data) {
-  if (Array.isArray(data)) return data;
-  return data instanceof ArrayBuffer || ArrayBuffer.isView(data) ? unpackCompactScatter(data) : null;
+function toScatterView(data) {
+  if (data instanceof ArrayBuffer) return new DataView(data, 0, data.byteLength);
+  if (ArrayBuffer.isView(data)) return new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
+/**
+ * Inspect packed 32-byte CompactScatterRecord buffer directly via DataView without allocating
+ * unpacked JS record objects or per-instance matrices/bounds.
+ */
+function checkPackedScatterGrounding(view, count, bounds, ground, floatThreshold, owner, lint) {
+  const lcx = (bounds.min[0] + bounds.max[0]) * 0.5;
+  const lcy = (bounds.min[1] + bounds.max[1]) * 0.5;
+  const lcz = (bounds.min[2] + bounds.max[2]) * 0.5;
+  const lhx = (bounds.max[0] - bounds.min[0]) * 0.5;
+  const lhy = (bounds.max[1] - bounds.min[1]) * 0.5;
+  const lhz = (bounds.max[2] - bounds.min[2]) * 0.5;
+  const scratchMin = [0, 0, 0];
+  const scratchMax = [0, 0, 0];
+  const scratchCenter = [0, 0, 0];
+  const scratchBox = { min: scratchMin, max: scratchMax, center: scratchCenter };
+
+  let floatingCount = 0;
+  let highestGap = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const off = i * COMPACT_SCATTER_BYTES;
+    const px = view.getFloat32(off, true);
+    const py = view.getFloat32(off + 4, true);
+    const pz = view.getFloat32(off + 8, true);
+    const sc = view.getFloat32(off + 12, true);
+    let qx = view.getInt16(off + 16, true);
+    let qy = view.getInt16(off + 18, true);
+    let qz = view.getInt16(off + 20, true);
+    let qw = view.getInt16(off + 22, true);
+    const qLen = Math.hypot(qx, qy, qz, qw);
+    if (qLen > 1e-12) { qx /= qLen; qy /= qLen; qz /= qLen; qw /= qLen; }
+    else { qx = 0; qy = 0; qz = 0; qw = 1; }
+
+    // Rotation matrix matching mat4.compose() in src/core/math.mjs
+    const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+    const xx = qx * x2, xy = qx * y2, xz = qx * z2;
+    const yy = qy * y2, yz = qy * z2, zz = qz * z2;
+    const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+
+    const r00 = 1 - (yy + zz), r01 = xy - wz, r02 = xz + wy;
+    const r10 = xy + wz,       r11 = 1 - (xx + zz), r12 = yz - wx;
+    const r20 = xz - wy,       r21 = yz + wx,       r22 = 1 - (xx + yy);
+
+    const cx = px + sc * (r00 * lcx + r01 * lcy + r02 * lcz);
+    const cy = py + sc * (r10 * lcx + r11 * lcy + r12 * lcz);
+    const cz = pz + sc * (r20 * lcx + r21 * lcy + r22 * lcz);
+    const asc = Math.abs(sc);
+    const hx = asc * (Math.abs(r00) * lhx + Math.abs(r01) * lhy + Math.abs(r02) * lhz);
+    const hy = asc * (Math.abs(r10) * lhx + Math.abs(r11) * lhy + Math.abs(r12) * lhz);
+    const hz = asc * (Math.abs(r20) * lhx + Math.abs(r21) * lhy + Math.abs(r22) * lhz);
+
+    scratchMin[0] = cx - hx; scratchMax[0] = cx + hx;
+    scratchMin[1] = cy - hy; scratchMax[1] = cy + hy;
+    scratchMin[2] = cz - hz; scratchMax[2] = cz + hz;
+    scratchCenter[0] = cx; scratchCenter[1] = cy; scratchCenter[2] = cz;
+
+    const gap = scratchMin[1] - ground(scratchBox).y;
+    if (gap > floatThreshold) {
+      floatingCount++;
+      if (gap > highestGap) highestGap = gap;
+    }
+  }
+  reportFloatingSummary(floatingCount, count, highestGap, owner, lint);
 }
 
 /** Returns the layers that can be drawn. */
@@ -450,20 +568,58 @@ function checkScatterLayers({ scene }, ground, lint) {
     const found = meshProblems(raw?.mesh);
     for (const p of found) lint.report({ ...p, semanticId: id, message: `Scatter layer "${id}" ${p.message}` }, sourceTag);
 
-    const records = readScatterRecords(raw?.records);
-    if (!records) return bad('INVALID_SCATTER', 'has no records', 'Build them with packCompactScatter()');
-    const { count = records.length } = raw;
-    if (!Number.isInteger(count) || count < 0 || count > records.length) {
-      return bad('INVALID_SCATTER', `says count = ${count} but holds ${records.length} records`, 'Pass the number of packed records as count');
+    const data = raw?.records;
+    const view = toScatterView(data);
+    if (view) {
+      const total = Math.floor(view.byteLength / COMPACT_SCATTER_BYTES);
+      const count = raw.count ?? total;
+      if (!Number.isInteger(count) || count < 0 || count > total) {
+        return bad('INVALID_SCATTER', `says count = ${count} but holds ${total} records`, 'Pass the number of packed records as count');
+      }
+      for (let i = 0; i < count; i++) {
+        const off = i * COMPACT_SCATTER_BYTES;
+        const px = view.getFloat32(off, true);
+        const py = view.getFloat32(off + 4, true);
+        const pz = view.getFloat32(off + 8, true);
+        const sc = view.getFloat32(off + 12, true);
+        if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz) || !Number.isFinite(sc)) {
+          return bad('NON_FINITE_VALUE', `has NaN/Infinity in record ${i}`, 'Give every record a finite pos and scale');
+        }
+      }
+      if (!isDrawable(found)) return false;
+      if (checkGrounding !== false && raw.floatingAllowed !== true && count > 0) {
+        const bounds = raw.mesh.bounds ?? computeBounds(raw.mesh.positions);
+        checkPackedScatterGrounding(view, count, bounds, ground, floatThreshold, { id, sourceTag }, lint);
+      }
+      return true;
     }
-    const used = records.slice(0, count);
-    const broken = used.findIndex((r) => !isVec3(r?.pos) || !Number.isFinite(r.scale ?? 1));
-    if (broken >= 0) return bad('NON_FINITE_VALUE', `has NaN/Infinity in record ${broken}`, 'Give every record a finite pos and scale');
+
+    if (!Array.isArray(data)) return bad('INVALID_SCATTER', 'has no records', 'Build them with packCompactScatter()');
+    const count = raw.count ?? data.length;
+    if (!Number.isInteger(count) || count < 0 || count > data.length) {
+      return bad('INVALID_SCATTER', `says count = ${count} but holds ${data.length} records`, 'Pass the number of packed records as count');
+    }
+    for (let i = 0; i < count; i++) {
+      const r = data[i];
+      if (!isVec3(r?.pos) || !Number.isFinite(r.scale ?? 1)) {
+        return bad('NON_FINITE_VALUE', `has NaN/Infinity in record ${i}`, 'Give every record a finite pos and scale');
+      }
+    }
     if (!isDrawable(found)) return false;
-    if (checkGrounding !== false && raw.floatingAllowed !== true) {
+    if (checkGrounding !== false && raw.floatingAllowed !== true && count > 0) {
       const bounds = raw.mesh.bounds ?? computeBounds(raw.mesh.positions);
-      const boxes = used.map(({ pos, scale = 1, quat = null }) => transformBounds(bounds, normalizeTransform({ pos, scale, quat }).matrix));
-      reportFloating(boxes, { id, sourceTag }, ground, floatThreshold, lint);
+      let floatingCount = 0;
+      let highestGap = -Infinity;
+      for (let i = 0; i < count; i++) {
+        const { pos, scale = 1, quat = null } = data[i];
+        const box = transformBounds(bounds, normalizeTransform({ pos, scale, quat }).matrix);
+        const gap = box.min[1] - ground(box).y;
+        if (gap > floatThreshold) {
+          floatingCount++;
+          if (gap > highestGap) highestGap = gap;
+        }
+      }
+      reportFloatingSummary(floatingCount, count, highestGap, { id, sourceTag }, lint);
     }
     return true;
   });

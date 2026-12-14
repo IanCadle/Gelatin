@@ -1,4 +1,6 @@
 // The world on top of @dimforge/rapier3d-compat, which the caller passes in.
+// Uses native 32-bit interactionGroups + QueryFilterFlags.EXCLUDE_SENSORS + persistent scratch shapes/vectors
+// to avoid per-collider WASM<->JS callback thrashing and per-query allocations.
 
 import { clamp, warnOnce } from '../core/index.mjs';
 import { BOX, CAPSULE, CYLINDER, SHAPE_NAMES, SPHERE, TRIMESH } from './bodies.mjs';
@@ -17,6 +19,8 @@ export function createPhysicsWorld(options = {}) {
   checkKeys(options, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier'], 'createPhysicsWorld()');
   if (!RAPIER.World.prototype.propagateModifiedBodyPositionsToColliders || !RAPIER.Collider?.prototype.contactShape)
     throw new Error('createPhysicsWorld() needs a newer @dimforge/rapier3d-compat (tested with 0.21).');
+  const EXCLUDE_SENSORS = RAPIER.QueryFilterFlags?.EXCLUDE_SENSORS ?? 8;
+  const EXCLUDE_FIXED = RAPIER.QueryFilterFlags?.EXCLUDE_FIXED ?? 1;
   const NO_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
   const NOWHERE = { x: 0, y: 0, z: 0 };
   const toVector = (a) => ({ x: a[0], y: a[1], z: a[2] });
@@ -31,12 +35,22 @@ export function createPhysicsWorld(options = {}) {
     throw new Error('Rapier is not ready: call `await RAPIER.init()` before creating a physics world.', { cause });
   }
 
+  // Persistent scratch objects reused across every query (zero per-query WASM wrapper allocations).
+  const scratchCenter = { x: 0, y: 0, z: 0 };
+  const scratchDir = { x: 0, y: 0, z: 0 };
+  const scratchRot = { x: 0, y: 0, z: 0, w: 1 };
+  const scratchRay = new RAPIER.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: -1, z: 0 });
+  const scratchBall = new RAPIER.Ball(0.5);
+  const scratchCapsule = new RAPIER.Capsule(0.5, 0.35);
+  const scratchCuboid = new RAPIER.Cuboid(0.5, 0.5, 0.5);
+
   const bodies = new Map();
   const byCollider = new Map();
   const pushed = new Set(); // bodies with a force or a momentum waiting
   // Rapier only adds new and teleported bodies to its search tree during a step. Until then they are stale, and tested one by one here.
   const stale = new Set();
   let added = 0;
+  let zeroMaskBodies = 0; // bodies with (mask & 0xffff) === 0 cannot match native interactionGroups filter
   let unsynced = false; // the collider of a stale body has not followed it yet
   let ticksLeft = 0;
 
@@ -61,6 +75,7 @@ export function createPhysicsWorld(options = {}) {
     const record = { ...body, rigidBody, collider: rigidBody.collider(0), order: added++ };
     bodies.set(record.id, record);
     byCollider.set(record.collider.handle, record);
+    if ((record.mask & 0xffff) === 0) zeroMaskBodies++;
     return record;
   };
 
@@ -128,7 +143,7 @@ export function createPhysicsWorld(options = {}) {
     );
   }
 
-  // One filter for every query: `accepts(record)` decides, colliders made through `rawWorld` count unless they are sensors.
+  // One filter for fallback cases (stale bodies, >1 ignored bodies, or zero-mask bodies).
   const filter = (accepts) => (collider) => {
     const record = byCollider.get(collider.handle);
     return record ? !stale.has(record) && accepts(record) : !collider.isSensor();
@@ -136,8 +151,33 @@ export function createPhysicsWorld(options = {}) {
 
   const solid = (mask, ignored) => (record) => (record.layer & mask) !== 0 && !ignored?.has(record.id) && !record.collider.isSensor();
 
+  /** Build native Rapier query filter arguments to avoid WASM<->JS callback crossings whenever possible. */
+  function buildNativeFilter(mask, ignored, extraFlags = 0) {
+    const flags = EXCLUDE_SENSORS | extraFlags;
+    const mask16 = mask & 0xffff;
+    // Native 32-bit interactionGroups: query membership 0xffff (matches any non-zero collider mask) & filter mask16 (matches collider layer).
+    const useGroups = zeroMaskBodies === 0;
+    const groups = useGroups ? (((0xffff << 16) | mask16) >>> 0) : undefined;
+    let excludeCollider = undefined;
+    let needIgnorePred = false;
+    if (ignored && ignored.size > 0) {
+      if (ignored.size === 1) {
+        for (const igId of ignored) {
+          const rec = bodies.get(igId);
+          if (rec) excludeCollider = rec.collider;
+        }
+      } else {
+        needIgnorePred = true;
+      }
+    }
+    // Zero WASM->JS callbacks when no stale bodies, no zero-mask bodies, and at most 1 ignored body!
+    const needPred = stale.size > 0 || !useGroups || needIgnorePred;
+    return { flags, groups, excludeCollider, needPred };
+  }
+
   /** Bodies the search tree does not know yet that `accepts` takes and that may touch a ball swept along `direction`. */
   function* fresh(accepts, from, radius, direction = ORIGIN, maxDist = 0) {
+    if (stale.size === 0) return;
     if (unsynced) {
       rapierWorld.propagateModifiedBodyPositionsToColliders();
       unsynced = false;
@@ -157,48 +197,67 @@ export function createPhysicsWorld(options = {}) {
 
   /** The first body a capsule meets: distance, id, direction away from it, point. */
   function sweep(ox, oy, oz, length, radius, dx, dy, dz, maxDist, mask, ignored) {
-    const center = { x: ox, y: oy + length * 0.5, z: oz };
-    const direction = { x: dx, y: dy, z: dz };
-    const accepts = solid(mask, ignored);
-    const filters = [undefined, undefined, undefined, undefined, filter(accepts)];
-    const shape = radius > 0 ? (length > 0 ? new RAPIER.Capsule(length * 0.5, radius) : new RAPIER.Ball(radius)) : null;
-    const ray = shape ? null : new RAPIER.Ray(center, direction);
+    scratchCenter.x = ox; scratchCenter.y = oy + length * 0.5; scratchCenter.z = oz;
+    scratchDir.x = dx; scratchDir.y = dy; scratchDir.z = dz;
+    const { flags, groups, excludeCollider, needPred } = buildNativeFilter(mask, ignored);
+    const accepts = needPred || stale.size > 0 ? solid(mask, ignored) : null;
+    const pred = needPred ? filter(accepts) : undefined;
+
+    let shape = null;
+    let ray = null;
+    if (radius > 0) {
+      if (length > 0) {
+        scratchCapsule.halfHeight = length * 0.5;
+        scratchCapsule.radius = radius;
+        shape = scratchCapsule;
+      } else {
+        scratchBall.radius = radius;
+        shape = scratchBall;
+      }
+    } else {
+      scratchRay.origin.x = ox; scratchRay.origin.y = oy; scratchRay.origin.z = oz;
+      scratchRay.dir.x = dx; scratchRay.dir.y = dy; scratchRay.dir.z = dz;
+      ray = scratchRay;
+    }
+
     maxDist = min(maxDist, 1e30);
     let best = null;
     // A ray that starts inside a body has no surface direction, so it gets the way back.
     const take = (distance, id, normal, point) => {
       if (!best || distance < best[0]) best = [distance, id, ...(hypot(...normal) > 0.5 ? normal : [-dx, -dy, -dz]), ...point];
     };
-    const at = (distance) => [center.x + dx * distance, center.y + dy * distance, center.z + dz * distance];
+    const at = (distance) => [scratchCenter.x + dx * distance, scratchCenter.y + dy * distance, scratchCenter.z + dz * distance];
     const hit = shape
-      ? rapierWorld.castShape(center, NO_ROTATION, direction, shape, 0, maxDist, false, ...filters)
-      : rapierWorld.castRayAndGetNormal(ray, maxDist, true, ...filters);
+      ? rapierWorld.castShape(scratchCenter, NO_ROTATION, scratchDir, shape, 0, maxDist, false, flags, groups, excludeCollider, undefined, pred)
+      : rapierWorld.castRayAndGetNormal(ray, maxDist, true, flags, groups, excludeCollider, undefined, pred);
     if (hit) {
       const id = byCollider.get(hit.collider.handle)?.id ?? null;
       if (shape) take(hit.time_of_impact, id, fromVector(hit.normal1), fromVector(hit.witness1));
       else take(hit.timeOfImpact, id, fromVector(hit.normal), at(hit.timeOfImpact));
     }
-    for (const record of fresh(accepts, center, radius + length * 0.5, [dx, dy, dz], maxDist)) {
-      if (ray) {
-        const found = record.collider.castRayAndGetNormal(ray, maxDist, true);
-        if (found) take(found.timeOfImpact, record.id, fromVector(found.normal), at(found.timeOfImpact));
-        continue;
+    if (stale.size > 0) {
+      for (const record of fresh(accepts, scratchCenter, radius + length * 0.5, [dx, dy, dz], maxDist)) {
+        if (ray) {
+          const found = record.collider.castRayAndGetNormal(ray, maxDist, true);
+          if (found) take(found.timeOfImpact, record.id, fromVector(found.normal), at(found.timeOfImpact));
+          continue;
+        }
+        const found = record.collider.castShape(NOWHERE, shape, scratchCenter, NO_ROTATION, scratchDir, 0, maxDist, false);
+        if (!found) continue;
+        const origin = record.collider.translation();
+        const normal = [0, 0, 0];
+        const point = [0, 0, 0];
+        quatToAxes(fromQuaternion(record.collider.rotation()), 0, COLLIDER_AXES, 0); // this one answers in the collider's own space
+        toWorld(COLLIDER_AXES, 0, ...fromVector(found.normal1), normal);
+        toWorld(COLLIDER_AXES, 0, ...fromVector(found.witness1), point);
+        take(found.time_of_impact, record.id, normal, [point[0] + origin.x, point[1] + origin.y, point[2] + origin.z]);
       }
-      const found = record.collider.castShape(NOWHERE, shape, center, NO_ROTATION, direction, 0, maxDist, false);
-      if (!found) continue;
-      const origin = record.collider.translation();
-      const normal = [0, 0, 0];
-      const point = [0, 0, 0];
-      quatToAxes(fromQuaternion(record.collider.rotation()), 0, COLLIDER_AXES, 0); // this one answers in the collider's own space
-      toWorld(COLLIDER_AXES, 0, ...fromVector(found.normal1), normal);
-      toWorld(COLLIDER_AXES, 0, ...fromVector(found.witness1), point);
-      take(found.time_of_impact, record.id, normal, [point[0] + origin.x, point[1] + origin.y, point[2] + origin.z]);
     }
     return best;
   }
 
   /** Records of the bodies a shape touches, in the order they were added. */
-  function touching(center, rotation, shape, radius, accepts) {
+  function touching(center, rotation, shape, radius, accepts, filterFlags = undefined, filterGroups = undefined, excludeCollider = undefined, pred = undefined) {
     const found = [];
     rapierWorld.intersectionsWithShape(
       center,
@@ -209,26 +268,31 @@ export function createPhysicsWorld(options = {}) {
         if (record) found.push(record);
         return true;
       },
+      filterFlags,
+      filterGroups,
+      excludeCollider,
       undefined,
-      undefined,
-      undefined,
-      undefined,
-      filter(accepts),
+      pred,
     );
-    for (const record of fresh(accepts, center, radius)) if (record.collider.intersectsShape(shape, center, rotation)) found.push(record);
+    if (stale.size > 0) {
+      for (const record of fresh(accepts, center, radius)) if (record.collider.intersectsShape(shape, center, rotation)) found.push(record);
+    }
     return found.sort((a, b) => a.order - b.order);
   }
 
   /** Move `feet` until the capsule stands `margin` clear of everything, out of the deepest body first. */
   function pushOut(feet, radius, length, mask, ignored, hits, margin) {
-    const shape = new RAPIER.Capsule(length * 0.5, radius + margin);
-    const accepts = solid(mask, ignored);
+    scratchCapsule.halfHeight = length * 0.5;
+    scratchCapsule.radius = radius + margin;
+    const { flags, groups, excludeCollider, needPred } = buildNativeFilter(mask, ignored);
+    const accepts = needPred || stale.size > 0 ? solid(mask, ignored) : null;
+    const pred = needPred ? filter(accepts) : undefined;
     for (let pass = 0; pass < 4; pass++) {
-      const center = { x: feet[0], y: feet[1] + radius + length * 0.5, z: feet[2] };
+      scratchCenter.x = feet[0]; scratchCenter.y = feet[1] + radius + length * 0.5; scratchCenter.z = feet[2];
       let deepest = null;
       let id = null;
-      for (const record of touching(center, NO_ROTATION, shape, radius + margin + length * 0.5, accepts)) {
-        const contact = record.collider.contactShape(shape, center, NO_ROTATION, 0);
+      for (const record of touching(scratchCenter, NO_ROTATION, scratchCapsule, radius + margin + length * 0.5, accepts, flags, groups, excludeCollider, pred)) {
+        const contact = record.collider.contactShape(scratchCapsule, scratchCenter, NO_ROTATION, 0);
         if (contact && contact.distance < (deepest?.distance ?? -1e-5)) {
           deepest = contact;
           id = record.id;
@@ -294,10 +358,12 @@ export function createPhysicsWorld(options = {}) {
       clear() {
         rapierWorld?.free();
         rapierWorld = null;
+        zeroMaskBodies = 0;
         for (const list of [bodies, byCollider, pushed, stale]) list.clear();
       },
       remove(id) {
         const record = bodies.get(id);
+        if ((record.mask & 0xffff) === 0) zeroMaskBodies = max(0, zeroMaskBodies - 1);
         bodies.delete(id);
         byCollider.delete(record.collider.handle);
         pushed.delete(record);
@@ -370,14 +436,31 @@ export function createPhysicsWorld(options = {}) {
       each(callback) {
         for (const record of bodies.values()) callback(record.id, record.objectId);
       },
-      overlap: (volume, accepts) =>
-        touching(
-          toVector(volume.pos),
-          volume.halfExtents ? toQuaternion(volume.quat) : NO_ROTATION,
-          volume.halfExtents ? new RAPIER.Cuboid(...volume.halfExtents) : new RAPIER.Ball(volume.radius),
-          volume.halfExtents ? hypot(...volume.halfExtents) : volume.radius,
-          (record) => accepts(record.layer, record.type, record.id, record.collider.isSensor()),
-        ).map((record) => record.id),
+      overlap(volume, accepts) {
+        scratchCenter.x = volume.pos[0]; scratchCenter.y = volume.pos[1]; scratchCenter.z = volume.pos[2];
+        let shape, rot, radius;
+        if (volume.halfExtents) {
+          scratchCuboid.halfExtents.x = volume.halfExtents[0];
+          scratchCuboid.halfExtents.y = volume.halfExtents[1];
+          scratchCuboid.halfExtents.z = volume.halfExtents[2];
+          shape = scratchCuboid;
+          scratchRot.x = volume.quat[0]; scratchRot.y = volume.quat[1]; scratchRot.z = volume.quat[2]; scratchRot.w = volume.quat[3];
+          rot = scratchRot;
+          radius = hypot(volume.halfExtents[0], volume.halfExtents[1], volume.halfExtents[2]);
+        } else {
+          scratchBall.radius = volume.radius;
+          shape = scratchBall;
+          rot = NO_ROTATION;
+          radius = volume.radius;
+        }
+        const acceptsRecord = (record) => accepts(record.layer, record.type, record.id, record.collider.isSensor());
+        // Pass native EXCLUDE_FIXED when a trigger explicitly excludes static bodies, and native interactionGroups when mask is on volume.
+        const isTrigger = volume.includeStatic !== undefined;
+        const flags = isTrigger ? (volume.includeStatic ? undefined : EXCLUDE_FIXED) : EXCLUDE_SENSORS;
+        const groups = isTrigger && zeroMaskBodies === 0 ? (((0xffff << 16) | (volume.mask & 0xffff)) >>> 0) : undefined;
+        const pred = isTrigger && stale.size === 0 && zeroMaskBodies === 0 ? undefined : filter(acceptsRecord);
+        return touching(scratchCenter, rot, shape, radius, acceptsRecord, flags, groups, undefined, pred).map((record) => record.id);
+      },
       save: () => ({
         gravity: [...gravity],
         raw: [...rapierWorld.takeSnapshot()],
@@ -390,6 +473,7 @@ export function createPhysicsWorld(options = {}) {
         const next = RAPIER.World.restoreSnapshot(new Uint8Array(snapshot.raw));
         if (!next) throw new Error('restore(): Rapier could not read this snapshot. Was it saved with another version?');
         for (const list of [bodies, byCollider, pushed, stale]) list.clear();
+        zeroMaskBodies = 0;
         rapierWorld.free();
         rapierWorld = next;
         rapierWorld.timestep = world.fixedDt;

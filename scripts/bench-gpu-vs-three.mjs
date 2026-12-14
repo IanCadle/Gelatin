@@ -1,102 +1,274 @@
 #!/usr/bin/env node
-// Gelatin 4 vs Three.js r187 — Real Hardware RTX 3060 WebGPU Head-to-Head Benchmark
-// Runs uncapped GPU-synchronized (`device.queue.onSubmittedWorkDone()`) benchmarks in live headless Chrome:
-//   1. Cold Meshlet + Multi-LOD Preprocess Build Time on identical 125,440-tri sculpture mesh
-//   2. Benchmark 1 — Multi-Scale Nanite Stress Ladder:
-//      - Tier 1:   2.0M tris (   16 instances, 4x4 gallery — Close / Mid / Far + side-by-side Beauty & Cluster PNGs)
-//      - Tier 2:  25.1M tris (  200 instances, 20x10 sculptural field)
-//      - Tier 3: 100.4M tris (  800 instances, 40x20 sculptural expanse)
-//      - Tier 4: 501.8M tris (4,000 instances, 64x64 megalith city)
-//      Three.js r187 WebGPURenderer + MeshletDrawingPipeline + static BundleGroup
-//      vs Gelatin 4 WebGpuCinemaRenderer + @gelatin/engine/meshlet
-//   3. Benchmark 2 — Matched Scene (129x129 Terrain + 400 Rocks + 25,000 Grass Blades, 1280x720):
-//      - Gelatin 4 WebGPU (400 naive scene.add rocks -> GPU auto-instanced + 25K compact scatter grass)
-//      - Three.js r187 WebGPURenderer (tuned: InstancedMesh rocks + InstancedMesh grass)
-//      - Three.js r187 WebGPURenderer (untuned: 400 separate Mesh rocks + InstancedMesh grass)
-//      Tested BOTH With Post Effects ON and No Post Effects.
-//   4. Benchmark 3 (shadowed, textured meshlets) and Benchmark 4 (Hi-Z occlusion)
+// Gelatin 4 vs Three.js — Statistically Sound WebGPU Head-to-Head Benchmark & Policy R4 CI Gate
 //
-// Both sides draw the same colours, pictures and one sun. What still differs: gelatin reflects and lights with its sky and has
-// two shadow maps that follow the camera; three.js has a light of two colours for the sky and one shadow map.
+// Features (Phase 0A):
+//   - Interleaved ABBA runs (--runs 10 default in gate mode; --quick for 2 runs / 400ms windows)
+//   - Timed sample windows (>= 2000ms in gate mode) in TDR-safe bounded GPU chunks
+//   - Median, IQR, p95/p99, and paired bootstrap 95% CI of speedup ratios (bench/stats.mjs)
+//   - Shared-device harness-only WebGPU timestamp-query (--enable-webgpu-developer-features) neutrally
+//     wrapping beginRenderPass / beginComputePass for both engines -> GPU ms + CPU encode/JS ms +
+//     raw wall ms + rAF-presented p50/p95/p99 (Policy R4 — NO floor subtraction!)
+//   - Cold (P-16a, fresh user-data-dir + disabled shader cache) vs Warm (P-16b) first-frame timing (no rAF jitter)
+//   - No pre-warmed Three.js meshopt WASM before tColdT0 (separate lazy meshlet chunk)
+//   - Three.js counterpart for Occluded City (P-17), 5 live-edit rows (P-18..P-22), P-23 (10k moving),
+//     P-25 neutral hookGpu() VRAM (asset VRAM vs total VRAM), and P-27 (TAA moving on textured background)
+//   - Offline --gate CI mode reading committed JSON & comparing pinned package.json Three.js version (no npm network check)
+//   - Cross-process GPU mutex lock via scripts/chrome.mjs (@gelatin/engine/testing)
 //
-// Every timed frame is forced and counted (scripts/frames.mjs): a frame that is not drawn stops the run.
-//   --only build,ladder,scene2,shadows,city   run some parts (default: all; with --cpu: scene2)
-//   --frames N                                timed frames per test (default 120)
-//   --cpu                                     software rendering with a small scene: shows that the script works, its times mean nothing
+// Usage:
+//   node scripts/bench-gpu-vs-three.mjs [--quick] [--runs 10] [--window-ms 2000] [--res 1920x1080]
+//     [--only build,ladder,scene2,shadows,city,moving,edits,firstframe,taa] [--no-raf] [--no-timestamps] [--cpu]
+//   node scripts/bench-gpu-vs-three.mjs --gate [dist/gpu-bench-report.json] [--strict-ci] [--report-only] [--markdown out.md]
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { build } from 'esbuild';
 import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
+import { abbaPairs, aggregatePairedMetric, summarize } from '../bench/stats.mjs';
+import { evaluateGateReport, formatGateMarkdown } from '../bench/gate.mjs';
 
-const CPU = flag('--cpu');
-const FRAMES = Number(option('--frames', CPU ? 3 : 120));
-const PARTS = new Set(option('--only', CPU ? 'scene2' : 'build,ladder,scene2,shadows,city').split(','));
 const DIST_DIR = path.join(ROOT, 'dist');
 const SHOTS_DIR = path.join(DIST_DIR, 'shots');
 
 // ============================================================================
-// Three.js r187 with its add-ons, as one module for the page (sizes of downloads: scripts/build-bundle.mjs)
+// 0. Offline CI Gate Mode (`--gate [reportPath]`)
 // ============================================================================
-async function bundleThree() {
-  const { outputFiles } = await build({
-    stdin: {
-      contents: `
-        export * as THREE from 'three/webgpu';
-        export * as TSL from 'three/tsl';
-        export { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js';
-        export { createMeshlets, ready as clusterProcessingReady } from 'three/addons/utils/MeshletGeometryUtils.js';
-        export { bloom } from 'three/addons/tsl/display/BloomNode.js';
-        export { ao } from 'three/addons/tsl/display/GTAONode.js';
-      `,
-      resolveDir: ROOT,
-      loader: 'js',
+if (flag('--gate')) {
+  const gateIdx = process.argv.indexOf('--gate');
+  const nextArg = process.argv[gateIdx + 1];
+  const reportArg = nextArg && !nextArg.startsWith('--') ? nextArg : option('--report', path.join('dist', 'gpu-bench-report.json'));
+  const reportPath = path.resolve(ROOT, reportArg);
+  if (!fs.existsSync(reportPath)) {
+    console.error(`Gate report not found: ${reportPath}`);
+    process.exit(1);
+  }
+  const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+  const perfPath = path.join(DIST_DIR, 'shared', 'perf.json');
+  const perfReport = fs.existsSync(perfPath) ? JSON.parse(fs.readFileSync(perfPath, 'utf8')) : null;
+  const evaluation = evaluateGateReport(report, {
+    rootDir: ROOT,
+    perfReport,
+    strictCi: flag('--strict-ci'),
+    requireAllMeasured: flag('--require-all'),
+  });
+  const md = formatGateMarkdown(evaluation, report);
+  console.log(md);
+  const mdOut = option('--markdown', null);
+  if (mdOut) {
+    const outFile = path.resolve(ROOT, mdOut);
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    fs.writeFileSync(outFile, md, 'utf8');
+    console.log(`Markdown tracker written to ${outFile}`);
+  }
+  if (!evaluation.passed && !flag('--report-only')) {
+    console.error(`GATE FAILED: ${evaluation.counts.green}/${evaluation.totalRows} green (${evaluation.counts.yellow} yellow, ${evaluation.counts.red} red, ${evaluation.counts.unmeasured} unmeasured); Three.js pinned match=${evaluation.versionCheck.match}.`);
+    process.exitCode = 1;
+  }
+  process.exit(process.exitCode ?? 0);
+}
+
+// ============================================================================
+// 1. Configuration & CLI Flags
+// ============================================================================
+const CPU = flag('--cpu');
+const QUICK = flag('--quick');
+const ALL_PARTS = ['build', 'ladder', 'scene2', 'shadows', 'city', 'moving', 'edits', 'firstframe', 'taa'];
+const PARTS = new Set(option('--only', CPU ? 'scene2' : ALL_PARTS.join(',')).split(',').filter(Boolean));
+const RUNS = Math.max(1, Number(option('--runs', CPU ? 1 : QUICK ? 2 : 10)));
+const WINDOW_MS = Math.max(0, Number(option('--window-ms', CPU ? 0 : QUICK ? 400 : 2000)));
+const MIN_FRAMES = Math.max(1, Number(option('--frames', CPU ? 3 : QUICK ? 6 : 10)));
+const DO_RAF = !CPU && !QUICK && !flag('--no-raf');
+const TIMESTAMPS = !CPU && !flag('--no-timestamps');
+const FORCE_BASELINE = flag('--force-baseline');
+const SKIP_10B = QUICK && !flag('--all-tiers');
+const RES_STR = option('--res', CPU ? '640x360' : QUICK ? '1280x720' : '1920x1080');
+const [WIDTH, HEIGHT] = RES_STR.split('x').map((n) => Math.max(64, Number(n) || 1280));
+
+const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+const PINNED_THREE = pkgJson.devDependencies?.three ?? pkgJson.dependencies?.three ?? 'unknown';
+
+// ============================================================================
+// 2. Split Three.js Bundles (Core vs Lazy Meshlets -> NO pre-warmed WASM!)
+// ============================================================================
+async function buildThreeVirtualFiles() {
+  const res = await build({
+    absWorkingDir: ROOT,
+    entryPoints: {
+      three_core: path.join(ROOT, 'node_modules/three/build/three.webgpu.js'),
+      three_tsl: path.join(ROOT, 'node_modules/three/build/three.tsl.js'),
+      three_bloom: path.join(ROOT, 'node_modules/three/examples/jsm/tsl/display/BloomNode.js'),
+      three_ao: path.join(ROOT, 'node_modules/three/examples/jsm/tsl/display/GTAONode.js'),
+      three_traa: path.join(ROOT, 'node_modules/three/examples/jsm/tsl/display/TRAANode.js'),
+      three_meshlets: path.join(ROOT, 'node_modules/three/examples/jsm/utils/MeshletGeometryUtils.js'),
+      three_meshlet_pipe: path.join(ROOT, 'node_modules/three/examples/jsm/pipelines/MeshletDrawingPipeline.js'),
     },
+    outdir: 'virtual_three',
     bundle: true,
+    splitting: true,
     minify: false,
     write: false,
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
   });
-  return Buffer.from(outputFiles[0].contents);
+  const pages = {};
+  for (const f of res.outputFiles) {
+    const rel = path.relative(path.join(ROOT, 'virtual_three'), f.path).replace(/\\/g, '/');
+    pages[`/__three/${rel}`] = Buffer.from(f.contents);
+  }
+  return pages;
 }
 
 // ============================================================================
-// 2. Headless Chrome WebGPU Benchmark Page
+// 3. Dedicated First-Frame Page (`/__firstframe.html`) for P-16a (Cold) & P-16b (Warm)
+//    Zero `await raf()` phase jitter — times mount through first `onSubmittedWorkDone()`.
+// ============================================================================
+const FIRST_FRAME_HTML = `<!doctype html>
+<html><head><meta charset="utf-8">
+<style>html,body,#stage{margin:0;padding:0;width:${WIDTH}px;height:${HEIGHT}px;overflow:hidden;background:#070a10;}canvas{width:100%;height:100%;display:block;}</style>
+</head>
+<body><div id="stage"></div>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const engine = q.get('engine');
+const stage = document.getElementById('stage');
+const W = Number(q.get('w') || ${WIDTH}), H = Number(q.get('h') || ${HEIGHT});
+stage.style.width = W + 'px'; stage.style.height = H + 'px';
+
+try {
+  if (engine === 'gelatin') {
+    const t0 = performance.now();
+    const { mountViewer, createScene, geom } = await import('/src/index.mjs');
+    const tImport = performance.now();
+    const sc = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunDir: [0.3, 0.8, 0.5], sunIntensity: 3, ambientIntensity: 0.6, shadowStrength: 1 });
+    const floorM = sc.addMaterial({ color: [0.8, 0.8, 0.8], roughness: 0.8 });
+    const ballM = sc.addMaterial({ color: [0.8, 0.02, 0.02], roughness: 0.4 });
+    sc.add('f', geom.plane(40, 40, 1, 1), floorM, { pos: [0, 0, 0], castShadow: false });
+    sc.add('a', geom.sphere(1, 48, 32), ballM, { pos: [0, 1, 0] });
+    const v = await mountViewer(stage, sc, { preferredBackend: 'webgpu', strictBackend: true, maxDpr: 1, continuous: false, autoFrame: false, pauseWhenHidden: false, msaa: 4, ssao: false, ssgi: false, shadowSize: 2048 });
+    v.setCamera({ eye: [0, 3, 8], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+    await v.whenTexturesReady();
+    const tDraw0 = performance.now();
+    await v.advance(1 / 60, { waitGpu: false });
+    await v.renderer.device.queue.onSubmittedWorkDone();
+    const tEnd = performance.now();
+    window.__firstFrameResult = {
+      ok: true,
+      engine: 'gelatin',
+      totalMs: Number((tEnd - t0).toFixed(3)),
+      mountToPixelMs: Number((tEnd - tImport).toFixed(3)),
+      importMs: Number((tImport - t0).toFixed(3)),
+      firstDrawMs: Number((tEnd - tDraw0).toFixed(3)),
+    };
+    v.dispose();
+  } else if (engine === 'three') {
+    const t0 = performance.now();
+    const THREE = await import('/__three/three_core.js');
+    const tImport = performance.now();
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    stage.appendChild(canvas);
+    const r = new THREE.WebGPURenderer({ canvas, antialias: true });
+    r.setPixelRatio(1); r.setSize(W, H, false);
+    r.toneMapping = THREE.AgXToneMapping;
+    r.shadowMap.enabled = true;
+    await r.init();
+    const s = new THREE.Scene();
+    s.background = new THREE.Color(0.25, 0.3, 0.4);
+    const L = new THREE.DirectionalLight(0xffffff, 3);
+    L.position.set(18, 48, 30); L.castShadow = true; L.shadow.mapSize.set(2048, 2048);
+    s.add(L, new THREE.AmbientLight(0xffffff, 0.6));
+    const fl = new THREE.Mesh(new THREE.PlaneGeometry(40, 40).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.8 }));
+    fl.position.set(0, 0, 0); fl.receiveShadow = true;
+    const sp = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.MeshStandardMaterial({ color: 0xcc0505, roughness: 0.4 }));
+    sp.position.set(0, 1, 0); sp.castShadow = true; sp.receiveShadow = true;
+    s.add(fl, sp);
+    const cam = new THREE.PerspectiveCamera(45, W / H, 0.1, 200);
+    cam.position.set(0, 3, 8); cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+    const tDraw0 = performance.now();
+    r.render(s, cam);
+    await r.backend.device.queue.onSubmittedWorkDone();
+    const tEnd = performance.now();
+    window.__firstFrameResult = {
+      ok: true,
+      engine: 'three',
+      totalMs: Number((tEnd - t0).toFixed(3)),
+      mountToPixelMs: Number((tEnd - tImport).toFixed(3)),
+      importMs: Number((tImport - t0).toFixed(3)),
+      firstDrawMs: Number((tEnd - tDraw0).toFixed(3)),
+    };
+    await r.dispose();
+  } else {
+    window.__firstFrameResult = { ok: false, error: 'Unknown engine: ' + engine };
+  }
+} catch (e) {
+  window.__firstFrameResult = { ok: false, engine, error: e?.message || String(e) };
+}
+window.__firstFrameDone = true;
+</script></body></html>`;
+
+// ============================================================================
+// 4. Main Headless Chrome Benchmark Page (`/__bench.html`)
 // ============================================================================
 const BENCH_HTML = `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-  html, body { margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden; background: #070a10; }
-  #stage { width: 1280px; height: 720px; position: relative; }
-  canvas { width: 1280px; height: 720px; display: block; }
+  html, body { margin: 0; padding: 0; width: ${WIDTH}px; height: ${HEIGHT}px; overflow: hidden; background: #070a10; }
+  #stage { width: ${WIDTH}px; height: ${HEIGHT}px; position: relative; }
+  canvas { width: ${WIDTH}px; height: ${HEIGHT}px; display: block; }
 </style>
 </head>
 <body>
 <div id="stage"></div>
 <script type="module">
-import * as THREE_MOD from '/__three_r187.mjs';
-import { frameCounter } from '/scripts/frames.mjs';
+// Install neutral VRAM tracking BEFORE any GPUDevice or engine initializes (P-25).
+import { hookGpu, gpu, box as neutralBox, quad as neutralQuad } from '/test/shared/lib.mjs';
+hookGpu();
+
+import * as THREE from '/__three/three_core.js';
+import * as TSL from '/__three/three_tsl.js';
+import { bloom } from '/__three/three_bloom.js';
+import { ao } from '/__three/three_ao.js';
+import { traa } from '/__three/three_traa.js';
+import { frameCounter, createSharedGpuHarness } from '/scripts/frames.mjs';
+import { summarize } from '/bench/stats.mjs';
 import {
-  createScene, geom, ENVIRONMENT_PRESETS,
+  createScene, geom, mountViewer, ENVIRONMENT_PRESETS,
   createPRNG, packCompactScatterFlat, erodeHeightfieldWasm,
   loadTerrainWasm, computeNormals, computeSurfaceDerivatives,
 } from '/src/index.mjs';
 import { WebGpuCinemaRenderer } from '/src/gpu/index.mjs';
-import { buildMeshletHierarchy, attachMeshletRuntime } from '/src/meshlet/index.mjs';
 import { createHighPolyMeshletDemoMesh } from '/test/helpers/dense-mesh.mjs';
 
-const { THREE, TSL, MeshletDrawingPipeline, createMeshlets, clusterProcessingReady, bloom, ao } = THREE_MOD;
 const stage = document.getElementById('stage');
 const counter = frameCounter();
 const query = new URLSearchParams(location.search);
+const W = Number(query.get('w') || ${WIDTH});
+const H = Number(query.get('h') || ${HEIGHT});
+const ENABLE_TS = query.get('ts') === '1';
+const FORCE_BASELINE = query.get('baseline') === '1';
+const IS_CPU = query.get('cpu') === '1';
+
+// Lazy meshlet modules — NOT imported at page load so Three.js meshopt WASM is NEVER pre-warmed before tColdT0!
+let gelatinMeshletMod = null;
+let threeMeshletsMod = null;
+let threeMeshletPipeMod = null;
+let cachedGelatinAsset = null;
+
+// One shared harness-owned GPUDevice with neutral pass-level timestamp-query (Policy R4)
+let sharedGpu = null;
+async function getSharedGpu() {
+  if (sharedGpu) return sharedGpu;
+  sharedGpu = await createSharedGpuHarness({ enableTimestamps: ENABLE_TS, forceBaseline: FORCE_BASELINE });
+  return sharedGpu;
+}
 
 function makeCanvas() {
   stage.innerHTML = '';
   const c = document.createElement('canvas');
-  c.width = 1280;
-  c.height = 720;
+  c.width = W;
+  c.height = H;
   stage.appendChild(c);
   return c;
 }
@@ -104,27 +276,32 @@ function makeCanvas() {
 const raf = () => new Promise((r) => requestAnimationFrame(r));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const round2 = (n) => Number(Number(n).toFixed(2));
+const round3 = (n) => (n == null || !Number.isFinite(n) ? null : Number(n.toFixed(3)));
 
-function median(arr) {
-  const s = [...arr].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
-}
-
-// Shared exact procedural sculpture mesh (125,440 triangles, watertight indexed PBR mesh)
 const SCULPTURE_MESH = createHighPolyMeshletDemoMesh({
-  segmentsU: 256,
-  segmentsV: 245,
-  radius: 1.15,
-  tube: 0.42,
-  detailAmp: 0.09,
+  segmentsU: 256, segmentsV: 245, radius: 1.15, tube: 0.42, detailAmp: 0.09,
 });
 
-// The one picture of the textured meshlets, on both sides.
 const PICTURE = new Uint8Array(256 * 256 * 4);
 for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
   const v = 165 + (((x ^ y) & 31) * 2);
   PICTURE.set([v, Math.round(v * 0.85), Math.round(v * 0.52), 255], (y * 256 + x) * 4);
 }
+
+const CHECKER_TEX = new Uint8Array(256 * 256 * 4);
+for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+  const c = ((x >> 4) ^ (y >> 4)) & 1 ? [210, 215, 225, 255] : [45, 58, 78, 255];
+  CHECKER_TEX.set(c, (y * 256 + x) * 4);
+}
+
+const toGelatinRaw = (m) => geom.raw({
+  positions: m.P,
+  normals: m.N,
+  uvs: m.U.map((v, i) => (i & 1) ? 1 - v : v),
+  indices: m.I,
+});
+const makeGelBox = (w, h, d) => toGelatinRaw(neutralBox(w, h, d));
+const makeGelQuad = (w, h, n = 1) => toGelatinRaw(neutralQuad(w, h, n));
 
 function toThreeGeometry(mesh) {
   const geo = new THREE.BufferGeometry();
@@ -147,22 +324,15 @@ function makeGridPositions(count, cols, spacing = 4.2) {
     const row = Math.floor(i / cols);
     const x = col * spacing - halfX;
     const z = row * spacing - halfZ;
-    // Slight deterministic yaw variation so gallery looks natural while preserving determinant > 0
     const yaw = ((col * 7 + row * 13) % 12) * (Math.PI / 6);
     out[i] = { pos: [x, 0, z], rot: [0, yaw, 0], scale: [1, 1, 1] };
   }
   return out;
 }
 
-// ============================================================================
-// Tier Definitions (Multi-Scale Nanite Stress Ladder)
-// ============================================================================
 const TIERS = {
   '2M': {
-    label: '2M tris (16 instances, 4x4 gallery)',
-    count: 16,
-    cols: 4,
-    spacing: 4.2,
+    label: '2M tris (16 instances, 4x4 gallery)', count: 16, cols: 4, spacing: 4.2,
     views: {
       close: { eye: [0.0, 2.2, 9.6], target: [0.0, 0.0, 2.1], fov: 48, near: 0.1, far: 1500 },
       mid:   { eye: [0.0, 12.5, 19.5], target: [0.0, 0.0, 0.0], fov: 48, near: 0.1, far: 1500 },
@@ -170,125 +340,73 @@ const TIERS = {
     },
   },
   '25M': {
-    label: '25M tris (200 instances, 20x10 field)',
-    count: 200,
-    cols: 20,
-    spacing: 4.2,
-    views: {
-      overview: { eye: [0.0, 14.0, 34.0], target: [0.0, 0.0, -6.0], fov: 48, near: 0.1, far: 1500 },
-    },
+    label: '25M tris (200 instances, 20x10 field)', count: 200, cols: 20, spacing: 4.2,
+    views: { overview: { eye: [0.0, 14.0, 34.0], target: [0.0, 0.0, -6.0], fov: 48, near: 0.1, far: 1500 } },
   },
   '100M': {
-    label: '100M tris (800 instances, 40x20 expanse)',
-    count: 800,
-    cols: 40,
-    spacing: 4.2,
-    views: {
-      overview: { eye: [0.0, 20.0, 62.0], target: [0.0, 0.0, -14.0], fov: 48, near: 0.1, far: 1500 },
-    },
+    label: '100M tris (800 instances, 40x20 expanse)', count: 800, cols: 40, spacing: 4.2,
+    views: { overview: { eye: [0.0, 20.0, 62.0], target: [0.0, 0.0, -14.0], fov: 48, near: 0.1, far: 1500 } },
   },
   '500M': {
-    label: '500M tris (4,000 instances, 64x64 megalith city)',
-    count: 4000,
-    cols: 64,
-    spacing: 4.2,
-    views: {
-      overview: { eye: [0.0, 28.0, 152.0], target: [0.0, 0.0, -18.0], fov: 48, near: 0.1, far: 2500 },
-    },
+    label: '500M tris (4,000 instances, 64x64 megalith city)', count: 4000, cols: 64, spacing: 4.2,
+    views: { overview: { eye: [0.0, 28.0, 152.0], target: [0.0, 0.0, -18.0], fov: 48, near: 0.1, far: 2500 } },
   },
   '1B': {
-    label: '1.0B tris (8,000 instances, 100x80 expanse)',
-    count: 8000,
-    cols: 100,
-    spacing: 4.2,
-    views: {
-      overview: { eye: [0.0, 36.0, 200.0], target: [0.0, 0.0, -25.0], fov: 48, near: 0.2, far: 3000 },
-    },
+    label: '1.0B tris (8,000 instances, 100x80 expanse)', count: 8000, cols: 100, spacing: 4.2,
+    views: { overview: { eye: [0.0, 36.0, 200.0], target: [0.0, 0.0, -25.0], fov: 48, near: 0.2, far: 3000 } },
   },
   '10B': {
-    label: '10.0B tris (80,000 instances, 320x250 megastructure)',
-    count: 80000,
-    cols: 320,
-    spacing: 4.2,
-    views: {
-      overview: { eye: [0.0, 68.0, 560.0], target: [0.0, 0.0, -40.0], fov: 48, near: 0.5, far: 4500 },
-    },
+    label: '10.0B tris (80,000 instances, 320x250 megastructure)', count: 80000, cols: 320, spacing: 4.2,
+    views: { overview: { eye: [0.0, 68.0, 560.0], target: [0.0, 0.0, -40.0], fov: 48, near: 0.5, far: 4500 } },
   },
 };
 
-// Keep active state so the Node driver can snap screenshots cleanly between views!
 let activeCleanup = null;
-/** Cleaning up after a failed test. What fails here only follows from the failure that is reported. */
-async function cleanUp(...steps) { for (const step of steps) await Promise.resolve().then(step).catch(() => null); }
+async function cleanUp(...steps) {
+  for (const step of steps) await Promise.resolve().then(step).catch(() => { /* cleanup error after prior failure */ });
+}
 function clearActive() {
-  if (activeCleanup) {
-    activeCleanup();
-    activeCleanup = null;
-  }
+  if (activeCleanup) { activeCleanup(); activeCleanup = null; }
   stage.innerHTML = '';
 }
 
-let cachedGelatinAsset = null;
-
-// ============================================================================
-// Benchmark 2 Shared Scene Data Builder (129x129 Terrain + 400 Rocks + 25K Grass)
-// ============================================================================
 let cachedScene2Data = null;
 async function getScene2Data() {
   if (cachedScene2Data) return cachedScene2Data;
   await Promise.allSettled([loadTerrainWasm()]);
-  const SIDE = 129;
-  const WORLD = 112.0;
-  const HALF = WORLD * 0.5;
+  const SIDE = 129, WORLD = 112.0;
   const rawHf = new Float32Array(SIDE * SIDE);
   for (let iz = 0; iz < SIDE; iz++) {
     const z = (iz / (SIDE - 1) - 0.5) * WORLD;
     for (let ix = 0; ix < SIDE; ix++) {
       const x = (ix / (SIDE - 1) - 0.5) * WORLD;
       const r2 = (x * x + z * z) / (38 * 38);
-      const hill = Math.exp(-r2) * 9.5 - 1.5;
-      const ridge = Math.sin(x * 0.11) * Math.cos(z * 0.10) * 2.4 + Math.sin((x - z) * 0.21) * 0.85;
-      rawHf[iz * SIDE + ix] = hill + ridge;
+      rawHf[iz * SIDE + ix] = Math.exp(-r2) * 9.5 - 1.5 + Math.sin(x * 0.11) * Math.cos(z * 0.10) * 2.4 + Math.sin((x - z) * 0.21) * 0.85;
     }
   }
   const eroded = erodeHeightfieldWasm(rawHf, SIDE, { cellSize: WORLD / (SIDE - 1), steps: 20, worldSize: WORLD });
   const height = eroded.height;
   const terrainMesh = geom.terrainMesh(height, eroded.moisture, eroded.curvature, { size: WORLD, side: SIDE });
-
   const sampleH = (x, z) => {
     const maxI = SIDE - 1;
     const u = Math.max(0, Math.min(1, x / WORLD + 0.5)) * maxI;
     const v = Math.max(0, Math.min(1, z / WORLD + 0.5)) * maxI;
-    const x0 = Math.min(SIDE - 2, Math.floor(u));
-    const z0 = Math.min(SIDE - 2, Math.floor(v));
-    const fx = u - x0, fz = v - z0;
-    const r0 = z0 * SIDE + x0, r1 = r0 + SIDE;
+    const x0 = Math.min(SIDE - 2, Math.floor(u)), z0 = Math.min(SIDE - 2, Math.floor(v));
+    const fx = u - x0, fz = v - z0, r0 = z0 * SIDE + x0, r1 = r0 + SIDE;
     const h0 = height[r0] + (height[r0 + 1] - height[r0]) * fx;
     const h1 = height[r1] + (height[r1 + 1] - height[r1]) * fx;
     return h0 + (h1 - h0) * fz;
   };
-
-  // Craggy basalt rock mesh: sphere(0.65, 16, 11) => exactly 320 triangles!
   const rockRaw = geom.sphere(0.65, 16, 11);
   const rPos = new Float32Array(rockRaw.positions);
   for (let v = 0; v < rockRaw.vertexCount; v++) {
     const x = rPos[v * 3], y = rPos[v * 3 + 1], z = rPos[v * 3 + 2];
     const n = 1.0 + 0.18 * Math.sin(x * 5.2 + z * 3.7) * Math.cos(y * 4.8) + 0.08 * Math.cos(x * 11.3 - y * 9.1 + z * 7.4);
-    rPos[v * 3] = x * n * 1.15;
-    rPos[v * 3 + 1] = y * n * 0.78;
-    rPos[v * 3 + 2] = z * n * 1.08;
+    rPos[v * 3] = x * n * 1.15; rPos[v * 3 + 1] = y * n * 0.78; rPos[v * 3 + 2] = z * n * 1.08;
   }
   const rNorms = computeNormals(rPos, rockRaw.indices);
   const rAttrs = computeSurfaceDerivatives(rPos, rNorms, rockRaw.indices);
-  const rockMesh = {
-    ...rockRaw,
-    positions: rPos,
-    normals: rNorms,
-    attributes: rAttrs,
-    attrs: rAttrs,
-  };
-
-  // Single curved 3-triangle grass blade (25,000 * 3 = 75,000 tris — right inside 50K-125K range!)
+  const rockMesh = { ...rockRaw, positions: rPos, normals: rNorms, attributes: rAttrs, attrs: rAttrs };
   const grassMesh = (() => {
     const rng = createPRNG(7), a = rng.range(0, 6.283), dx = Math.cos(a), dz = Math.sin(a), h = 0.65;
     const P = [], N = [], UV = [], A = [], I = [0, 1, 3, 0, 3, 2, 2, 3, 4];
@@ -296,48 +414,23 @@ async function getScene2Data() {
     P.push(dx * h * 0.35, h, dz * h * 0.35); N.push(-dx * 0.6, 0.8, -dz * 0.6); UV.push(0.5, 1); A.push(0.5, 1, 1, 0.1);
     return geom.raw({ positions: P, normals: N, uvs: UV, attributes: A, indices: I, computeDerivatives: false });
   })();
-
   const rng = createPRNG(4242);
   const ROCK_COUNT = Number(query.get('rocks') ?? 400);
   const rocks = new Array(ROCK_COUNT);
   for (let i = 0; i < ROCK_COUNT; i++) {
-    const x = rng.range(-40, 40);
-    const z = rng.range(-42, 26);
-    const s = rng.range(0.55, 1.85);
-    const y = sampleH(x, z) + s * 0.18;
-    rocks[i] = {
-      pos: [x, y, z],
-      rot: [rng.range(-0.25, 0.25), rng.range(0, Math.PI * 2), rng.range(-0.25, 0.25)],
-      scale: [s * rng.range(0.85, 1.25), s * rng.range(0.75, 1.15), s * rng.range(0.85, 1.25)],
-    };
+    const x = rng.range(-40, 40), z = rng.range(-42, 26), s = rng.range(0.55, 1.85);
+    rocks[i] = { pos: [x, sampleH(x, z) + s * 0.18, z], rot: [rng.range(-0.25, 0.25), rng.range(0, Math.PI * 2), rng.range(-0.25, 0.25)], scale: [s * rng.range(0.85, 1.25), s * rng.range(0.75, 1.15), s * rng.range(0.85, 1.25)] };
   }
-
   const GRASS_COUNT = Number(query.get('grass') ?? 25000);
-  const gPos = new Float32Array(GRASS_COUNT * 3);
-  const gScale = new Float32Array(GRASS_COUNT);
-  const gYaw = new Float32Array(GRASS_COUNT);
-  const gSeed = new Uint16Array(GRASS_COUNT);
+  const gPos = new Float32Array(GRASS_COUNT * 3), gScale = new Float32Array(GRASS_COUNT), gYaw = new Float32Array(GRASS_COUNT), gSeed = new Uint16Array(GRASS_COUNT);
   for (let i = 0; i < GRASS_COUNT; i++) {
-    const x = rng.range(-44, 44);
-    const z = rng.range(-44, 30);
-    const y = sampleH(x, z) - 0.03;
-    gPos[i * 3] = x; gPos[i * 3 + 1] = y; gPos[i * 3 + 2] = z;
-    gScale[i] = rng.range(0.7, 1.45);
-    gYaw[i] = rng.range(0, Math.PI * 2);
-    gSeed[i] = i & 0xffff;
+    const x = rng.range(-44, 44), z = rng.range(-44, 30);
+    gPos[i * 3] = x; gPos[i * 3 + 1] = sampleH(x, z) - 0.03; gPos[i * 3 + 2] = z;
+    gScale[i] = rng.range(0.7, 1.45); gYaw[i] = rng.range(0, Math.PI * 2); gSeed[i] = i & 0xffff;
   }
-  const grassCompact = packCompactScatterFlat({
-    count: GRASS_COUNT, positions: gPos, scales: gScale, rotY: gYaw, seeds: gSeed, bends: 0.85,
-  });
-
+  const grassCompact = packCompactScatterFlat({ count: GRASS_COUNT, positions: gPos, scales: gScale, rotY: gYaw, seeds: gSeed, bends: 0.85 });
   cachedScene2Data = {
-    terrainMesh,
-    rockMesh,
-    grassMesh,
-    rocks,
-    grassCount: GRASS_COUNT,
-    gPos, gScale, gYaw,
-    grassCompact,
+    terrainMesh, rockMesh, grassMesh, rocks, grassCount: GRASS_COUNT, gPos, gScale, gYaw, grassCompact,
     camera: { eye: [0, 14.5, 36.0], target: [0, 2.0, -6.0], fov: 48, near: 0.1, far: 1500 },
     stats: {
       terrainTris: terrainMesh.indexCount / 3,
@@ -351,24 +444,39 @@ async function getScene2Data() {
   return cachedScene2Data;
 }
 
-// Shaders are built in the background, and what needs them is left out until then: draw, wait for them, then warm up.
-async function settle(renderer, queue, draw) {
+async function settleGelatin(renderer, queue, draw, warmMs) {
   counter.draw(() => draw(0));
   await renderer.whenTexturesReady();
-  await counter.warmUp(queue, draw);
+  await counter.warmUp(queue, draw, warmMs);
+}
+
+async function measureLoop(queue, draw, opts = {}) {
+  const shared = await getSharedGpu();
+  const minMs = opts.windowMs ?? ${WINDOW_MS};
+  const minFrames = opts.frames ?? ${MIN_FRAMES};
+  const timed = minMs > 0
+    ? await counter.timeWindow(queue, draw, { minMs, minFrames, profiler: shared.profiler })
+    : await counter.time(queue, minFrames, draw);
+  let rafStats = null;
+  if (opts.doRaf) {
+    rafStats = await counter.timeRaf(draw, { minMs: Math.min(1000, Math.max(400, minMs / 2)), minFrames: 24, maxFrames: 400 });
+  }
+  return { ...timed, raf: rafStats };
 }
 
 window.__bench = {
   async getGpuInfo() {
-    const isWin = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
-    const adapter = await navigator.gpu.requestAdapter(isWin ? undefined : { powerPreference: 'high-performance' });
-    const info = adapter?.info ?? {};
-    const limits = adapter?.limits ?? {};
+    const shared = await getSharedGpu();
+    const info = shared.adapter.info ?? {};
+    const limits = shared.adapter.limits ?? {};
     return {
       vendor: info.vendor || 'unknown',
       architecture: info.architecture || 'unknown',
       device: info.device || 'unknown',
       description: info.description || 'unknown',
+      threeRevision: THREE.REVISION,
+      hasTimestampQuery: shared.hasTimestamps,
+      features: shared.features,
       maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize,
       maxBufferSize: limits.maxBufferSize,
       maxComputeWorkgroupsPerDimension: limits.maxComputeWorkgroupsPerDimension,
@@ -377,104 +485,122 @@ window.__bench = {
     };
   },
 
-  async benchPreprocessBuild() {
-    await clusterProcessingReady;
+  // --------------------------------------------------------------------------
+  // P-14: Preprocess Meshlet Build — NO pre-warmed Three.js WASM before tColdT0!
+  // --------------------------------------------------------------------------
+  async benchPreprocessBuild(warmRuns = 5) {
     const threeGeo = toThreeGeometry(SCULPTURE_MESH);
 
-    // Cold builds (first invocation on the exact 125,440-triangle mesh)
+    // Cold Gelatin: includes first module load + SIMD128 meshlet.wasm instantiation + first hierarchy build
+    // (exact parity with Three.js's lazy meshoptimizer WASM ready + createMeshlets below!)
     const gColdT0 = performance.now();
-    const gAsset0 = buildMeshletHierarchy(SCULPTURE_MESH);
+    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    const gelatinWasmLoaded = Boolean(await gelatinMeshletMod.primeMeshletWasm?.());
+    const gAsset0 = gelatinMeshletMod.buildMeshletHierarchy(SCULPTURE_MESH);
     const gColdMs = performance.now() - gColdT0;
     cachedGelatinAsset = gAsset0;
 
+    // Cold Three.js: includes lazy meshopt WASM instantiation (clusterProcessingReady) + first createMeshlets!
     const tColdT0 = performance.now();
-    const tAsset0 = createMeshlets(threeGeo);
+    threeMeshletsMod ??= await import('/__three/three_meshlets.js');
+    await threeMeshletsMod.ready;
+    const tAsset0 = threeMeshletsMod.createMeshlets(threeGeo);
     const tColdMs = performance.now() - tColdT0;
 
-    // 3 warm runs for median stability
+    // Interleaved ABBA warm runs
     const gRuns = [], tRuns = [];
-    for (let i = 0; i < 3; i++) {
-      const a0 = performance.now();
-      buildMeshletHierarchy(SCULPTURE_MESH);
-      gRuns.push(performance.now() - a0);
-
-      const b0 = performance.now();
-      createMeshlets(threeGeo);
-      tRuns.push(performance.now() - b0);
+    for (let i = 0; i < warmRuns; i++) {
+      const order = (i & 1) === 0 ? ['g', 't'] : ['t', 'g'];
+      for (const who of order) {
+        if (who === 'g') {
+          const a0 = performance.now();
+          gelatinMeshletMod.buildMeshletHierarchy(SCULPTURE_MESH);
+          gRuns.push(performance.now() - a0);
+        } else {
+          const b0 = performance.now();
+          threeMeshletsMod.createMeshlets(threeGeo);
+          tRuns.push(performance.now() - b0);
+        }
+      }
     }
     threeGeo.dispose();
 
-    const gMed = median(gRuns);
-    const tMed = median(tRuns);
+    const gSt = summarize(gRuns);
+    const tSt = summarize(tRuns);
     return {
       sourceTriangles: SCULPTURE_MESH.indexCount / 3,
       sourceVertices: SCULPTURE_MESH.vertexCount,
       gelatin4: {
         coldMs: round2(gColdMs),
-        medianMs: round2(gMed),
+        medianMs: round2(gSt.median),
+        iqrMs: round2(gSt.iqr),
+        p95Ms: round2(gSt.p95),
+        samples: gRuns.map(round2),
+        wasmLoaded: gelatinWasmLoaded,
         lodLevels: gAsset0.stats.lodLevels,
         lod0Meshlets: gAsset0.stats.lod0Meshlets,
         totalMeshlets: gAsset0.stats.totalMeshlets,
-        perLodMeshlets: gAsset0.stats.perLodMeshlets,
-        perLodTriangles: gAsset0.stats.perLodTriangles,
       },
       threejs: {
         coldMs: round2(tColdMs),
-        medianMs: round2(tMed),
+        medianMs: round2(tSt.median),
+        iqrMs: round2(tSt.iqr),
+        p95Ms: round2(tSt.p95),
+        samples: tRuns.map(round2),
         lodLevels: tAsset0.lodCount,
         lod0Meshlets: tAsset0.maxChunks,
         totalMeshlets: tAsset0.chunkCount,
       },
       coldSpeedup: round2(tColdMs / Math.max(0.01, gColdMs)),
-      medianSpeedup: round2(tMed / Math.max(0.01, gMed)),
+      medianSpeedup: round2(tSt.median / Math.max(0.01, gSt.median)),
     };
   },
 
   // --------------------------------------------------------------------------
-  // Benchmark 1A — Gelatin 4 @gelatin/engine/meshlet (any tier, matched or cinema)
+  // Benchmark 1A & 3A — Gelatin 4 Meshlet Tier (shared device + VRAM + timestamps)
   // --------------------------------------------------------------------------
   async runGelatinMeshletTier(tierKey, opts = {}) {
     clearActive();
+    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    const { buildMeshletHierarchy, attachMeshletRuntime } = gelatinMeshletMod;
+    const shared = await getSharedGpu();
     const tier = TIERS[tierKey];
     const cinema = Boolean(opts.cinema);
+    const msaa = opts.msaa ?? (cinema ? 4 : 1);
     const withShadows = Boolean(opts.shadows);
     const withTextures = Boolean(opts.textured);
     const occlusionCulling = Boolean(opts.occlusionCulling);
-    const frames = opts.frames ?? 120;
     const captureView = opts.captureView ?? null;
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
 
     if (!cachedGelatinAsset) {
+      await gelatinMeshletMod.primeMeshletWasm?.();
       cachedGelatinAsset = buildMeshletHierarchy(SCULPTURE_MESH);
     }
+    if (msaa <= 1 && opts.visBuffer !== false) await gelatinMeshletMod.loadVisBufferModule?.();
+    const meshletMats = opts.materials ?? [
+      { color: [0.831, 0.667, 0.361], metallic: 0.86, roughness: 0.25 },
+    ];
+    const matCount = meshletMats.length;
     const instances = makeGridPositions(tier.count, tier.cols, tier.spacing).map((t, i) => ({
-      assetIndex: 0,
-      pos: t.pos,
-      rot: t.rot,
-      scale: t.scale,
-      materialId: i % 4,
-      ...(withTextures ? { materialIndex: 0 } : {}),
-      pickId: i + 1,
+      assetIndex: 0, pos: t.pos, rot: t.rot, scale: t.scale,
+      materialId: i % matCount, ...(withTextures ? { materialIndex: 0 } : {}), pickId: i + 1,
     }));
+
+    const vramBase = gpu.snapshot();
+    gpu.resetPeak();
 
     const canvas = makeCanvas();
     const renderer = new WebGpuCinemaRenderer({
-      msaa: 4,
-      ssao: cinema,
-      ssgi: cinema,
-      shadows: withShadows,
-      shadowSize: 1536,
+      msaa, ssao: cinema, ssgi: cinema, shadows: withShadows, shadowSize: 1536,
+      gpu: { adapter: shared.adapter, device: shared.device },
     });
-    await renderer.init(canvas, { width: 1280, height: 720 });
+    await renderer.init(canvas, { width: W, height: H });
     const sc = createScene({
       ...ENVIRONMENT_PRESETS.studio,
-      sunElevation: 42,
-      sunAzimuth: 38,
-      sunIntensity: 3.0,
-      ambientIntensity: 0.72,
-      bloomStrength: cinema ? 0.22 : 0.0,
-      shadowStrength: withShadows ? 1.0 : 0.0,
-      exposure: 1.08,
-      ...(cinema ? {} : { softboxes: [] }), // one sun, as on the three.js side
+      sunElevation: 42, sunAzimuth: 38, sunIntensity: 3.0, ambientIntensity: 0.72,
+      bloomStrength: cinema ? 0.22 : 0.0, shadowStrength: withShadows ? 1.0 : 0.0,
+      exposure: 1.08, ...(cinema ? {} : { softboxes: [] }),
     });
     if (withTextures) {
       sc.addMaterial({ color: '#d4aa5c', metallic: 0.86, roughness: 0.25, baseColorTexture: { rgba: PICTURE, width: 256, height: 256 } });
@@ -491,38 +617,30 @@ window.__bench = {
 
     let meshletRt = null;
     try {
-      const meshletMats = [
-        { color: [0.82, 0.64, 0.34], metallic: 0.88, roughness: 0.24, edgeWear: 0.35, cavityDarken: 0.62 },
-        { color: [0.74, 0.78, 0.84], metallic: 0.90, roughness: 0.22, edgeWear: 0.32, cavityDarken: 0.58 },
-        { color: [0.76, 0.44, 0.32], metallic: 0.84, roughness: 0.28, edgeWear: 0.35, cavityDarken: 0.62 },
-        { color: [0.32, 0.58, 0.76], metallic: 0.75, roughness: 0.26, edgeWear: 0.32, cavityDarken: 0.58 },
-      ];
       meshletRt = attachMeshletRuntime(renderer, {
-        assets: [cachedGelatinAsset],
-        instances,
+        assets: [cachedGelatinAsset], instances,
         materials: withTextures ? undefined : meshletMats,
-        useSceneMaterials: withTextures,
-        castShadow: withShadows,
-        occlusionCulling,
-        errorThresholdPx: 1.5,
-        vizMode: 'beauty',
+        useSceneMaterials: withTextures, castShadow: withShadows, occlusionCulling,
+        errorThresholdPx: 1.5, vizMode: 'beauty',
+        ...(opts.visBuffer !== undefined ? { visBuffer: opts.visBuffer } : {}),
       });
+      // Let already-loaded lazy VisBuffer controller finish microtask registration before frame 0.
+      if (msaa <= 1 && opts.visBuffer !== false) await Promise.resolve();
 
       const viewsResult = {};
       for (const [vName, cam] of Object.entries(tier.views)) {
         const draw = (f) => renderer.render(cam, f / 60, { force: true });
-        await settle(renderer, device.queue, draw);
-        const probe = await counter.time(device.queue, 4, (f) => draw(f + 6)); // fewer frames when one is very slow
-        const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, (f) => draw(f + 10));
+        await settleGelatin(renderer, device.queue, draw, warmMs);
+        const timed = await measureLoop(device.queue, (f) => draw(f + 10), opts);
         const stats = await meshletRt.readStats();
         viewsResult[vName] = { ...timed, stats };
       }
 
+      const vram = gpu.deltaFrom(vramBase);
       const oomErr = await device.popErrorScope();
       const valErr = await device.popErrorScope();
       const gpuError = oomErr?.message || valErr?.message || null;
 
-      // Leave renderer mounted on captureView if caller wants screenshots!
       if (captureView && tier.views[captureView]) {
         const capCam = tier.views[captureView];
         meshletRt.setVizMode('beauty');
@@ -535,61 +653,54 @@ window.__bench = {
           await device.queue.onSubmittedWorkDone();
           await raf();
         };
-        activeCleanup = () => {
-          window.__setGelatinViz = null;
-          meshletRt?.dispose();
-          renderer.dispose();
-        };
+        activeCleanup = () => { window.__setGelatinViz = null; meshletRt?.dispose(); renderer.dispose(); };
       } else {
         meshletRt?.dispose();
         renderer.dispose();
       }
 
       return {
-        ok: !gpuError,
-        gpuError,
-        tier: tierKey,
-        mode: cinema ? 'cinema_4xMSAA_GTAO_SSGI_Bloom' : 'matched_4xMSAA_directPBR',
+        ok: !gpuError, gpuError, tier: tierKey,
+        mode: cinema ? 'cinema_4xMSAA_GTAO_SSGI_Bloom' : (msaa <= 1 ? 'matched_1x_visbuffer_directPBR' : 'matched_4xMSAA_directPBR'),
+        msaa,
         instances: tier.count,
         sourceTriangles: tier.count * (SCULPTURE_MESH.indexCount / 3),
-        totalClustersDispatched: tier.count * cachedGelatinAsset.stats.totalMeshlets,
-        visibleBufferMB: round2((Math.min(Math.max(tier.count * cachedGelatinAsset.stats.totalMeshlets, 256), 262144) * 8) / 1048576),
+        vram,
         views: viewsResult,
       };
     } catch (e) {
       await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
       await cleanUp(() => meshletRt?.dispose(), () => renderer.dispose());
-      return {
-        ok: false,
-        error: e?.message || String(e),
-        tier: tierKey,
-        instances: tier.count,
-        sourceTriangles: tier.count * (SCULPTURE_MESH.indexCount / 3),
-        visibleBufferMB: round2((tier.count * cachedGelatinAsset.stats.totalMeshlets * 8) / 1048576),
-      };
+      return { ok: false, error: e?.message || String(e), tier: tierKey, instances: tier.count };
     }
   },
 
   // --------------------------------------------------------------------------
-  // Benchmark 1B — Three.js r187 WebGPURenderer + MeshletDrawingPipeline + BundleGroup
+  // Benchmark 1B & 3B — Three.js Meshlet Tier (shared device + VRAM + timestamps)
   // --------------------------------------------------------------------------
   async runThreeMeshletTier(tierKey, opts = {}) {
     clearActive();
-    await clusterProcessingReady;
+    threeMeshletsMod ??= await import('/__three/three_meshlets.js');
+    threeMeshletPipeMod ??= await import('/__three/three_meshlet_pipe.js');
+    await threeMeshletsMod.ready;
+    const { MeshletDrawingPipeline } = threeMeshletPipeMod;
+
+    const shared = await getSharedGpu();
     const tier = TIERS[tierKey];
+    const antialias = opts.antialias ?? false;
     const occlusionCulling = opts.occlusionCulling !== false;
     const withShadows = Boolean(opts.shadows);
     const withTextures = Boolean(opts.textured);
-    const frames = opts.frames ?? 120;
     const captureView = opts.captureView ?? null;
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+
+    const vramBase = gpu.snapshot();
+    gpu.resetPeak();
 
     const canvas = makeCanvas();
-    const renderer = new THREE.WebGPURenderer({
-      canvas,
-      antialias: true,
-    });
+    const renderer = new THREE.WebGPURenderer({ canvas, antialias, device: shared.device });
     renderer.setPixelRatio(1);
-    renderer.setSize(1280, 720, false);
+    renderer.setSize(W, H, false);
     renderer.shadowMap.enabled = withShadows;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.AgXToneMapping;
@@ -609,30 +720,22 @@ window.__bench = {
     device.pushErrorScope('out-of-memory');
 
     const pipeline = new MeshletDrawingPipeline({
-      lodThreshold: 1.5,
-      occlusionCulling,
-      coarseScreenRadius: 0.015,
-      minScreenRadius: 0.002,
-      debug: false,
+      lodThreshold: 1.5, occlusionCulling, coarseScreenRadius: 12, minScreenRadius: 0.45, debug: false,
     });
     renderer.drawingPipeline = pipeline;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0b0f18);
-
     const sun = new THREE.DirectionalLight(0xfff5e8, 3.0);
     sun.position.set(18, 26, 22);
     if (withShadows) {
       sun.castShadow = true;
       sun.shadow.mapSize.set(1536, 1536);
-      sun.shadow.camera.near = 1;
-      sun.shadow.camera.far = 160;
+      sun.shadow.camera.near = 1; sun.shadow.camera.far = 160;
       sun.shadow.camera.left = -65; sun.shadow.camera.right = 65;
       sun.shadow.camera.top = 65; sun.shadow.camera.bottom = -65;
     }
-    scene.add(sun);
-    const hemi = new THREE.HemisphereLight(0xbcd4f5, 0x202632, 0.95);
-    scene.add(hemi);
+    scene.add(sun, new THREE.HemisphereLight(0xbcd4f5, 0x202632, 0.95));
 
     const geo = toThreeGeometry(SCULPTURE_MESH);
     let texMap = null;
@@ -642,34 +745,25 @@ window.__bench = {
       texMap.colorSpace = THREE.SRGBColorSpace;
       texMap.needsUpdate = true;
     }
-    // Single shared MeshStandardMaterial so Three.js MeshletDrawingPipeline merges all instances into 1 optimal batch!
-    const mat = new THREE.MeshStandardMaterial({
-      color: 0xd4aa5c,
-      metalness: 0.86,
-      roughness: 0.25,
-      ...(texMap ? { map: texMap } : {}),
-    });
+    const mat = new THREE.MeshStandardMaterial({ color: 0xd4aa5c, metalness: 0.86, roughness: 0.25, ...(texMap ? { map: texMap } : {}) });
+    let flMesh = null;
     if (withShadows) {
-      const fl = new THREE.Mesh(new THREE.BoxGeometry(180, 0.4, 180), new THREE.MeshStandardMaterial({ color: 0x8e9199, roughness: 0.82 }));
-      fl.position.set(0, -1.6, 0); fl.receiveShadow = true;
-      scene.add(fl);
+      flMesh = new THREE.Mesh(new THREE.BoxGeometry(180, 0.4, 180), new THREE.MeshStandardMaterial({ color: 0x8e9199, roughness: 0.82 }));
+      flMesh.position.set(0, -1.6, 0); flMesh.receiveShadow = true;
+      scene.add(flMesh);
     }
 
     const bundleGroup = new THREE.BundleGroup();
     const transforms = makeGridPositions(tier.count, tier.cols, tier.spacing);
     let instMesh = null;
     if (tier.count >= 8000) {
-      // Use InstancedMesh inside static BundleGroup for >=8K objects (1B / 10B) to give Three.js r187 maximum speed & minimal JS overhead
       instMesh = new THREE.InstancedMesh(geo, mat, tier.count);
       instMesh.castShadow = withShadows; instMesh.receiveShadow = withShadows;
       const dm = new THREE.Matrix4(), dp = new THREE.Vector3(), dq = new THREE.Quaternion(), de = new THREE.Euler(), ds = new THREE.Vector3(1, 1, 1);
       for (let i = 0; i < tier.count; i++) {
         const t = transforms[i];
-        dp.set(t.pos[0], t.pos[1], t.pos[2]);
-        de.set(t.rot[0], t.rot[1], t.rot[2]);
-        dq.setFromEuler(de);
-        dm.compose(dp, dq, ds);
-        instMesh.setMatrixAt(i, dm);
+        dp.set(t.pos[0], t.pos[1], t.pos[2]); de.set(t.rot[0], t.rot[1], t.rot[2]); dq.setFromEuler(de);
+        dm.compose(dp, dq, ds); instMesh.setMatrixAt(i, dm);
       }
       instMesh.instanceMatrix.needsUpdate = true;
       instMesh.frustumCulled = false;
@@ -679,41 +773,33 @@ window.__bench = {
         const t = transforms[i];
         const m = new THREE.Mesh(geo, mat);
         m.castShadow = withShadows; m.receiveShadow = withShadows;
-        m.position.set(t.pos[0], t.pos[1], t.pos[2]);
-        m.rotation.set(t.rot[0], t.rot[1], t.rot[2]);
-        m.updateMatrix();
-        m.matrixAutoUpdate = false;
+        m.position.set(t.pos[0], t.pos[1], t.pos[2]); m.rotation.set(t.rot[0], t.rot[1], t.rot[2]);
+        m.updateMatrix(); m.matrixAutoUpdate = false;
         bundleGroup.add(m);
       }
     }
     scene.add(bundleGroup);
 
     const firstCamCfg = Object.values(tier.views)[0];
-    const camera = new THREE.PerspectiveCamera(firstCamCfg.fov, 1280 / 720, firstCamCfg.near, firstCamCfg.far);
-    camera.position.set(...firstCamCfg.eye);
-    camera.lookAt(...firstCamCfg.target);
-    camera.updateMatrixWorld();
+    const camera = new THREE.PerspectiveCamera(firstCamCfg.fov, W / H, firstCamCfg.near, firstCamCfg.far);
+    camera.position.set(...firstCamCfg.eye); camera.lookAt(...firstCamCfg.target); camera.updateMatrixWorld();
+
+    const disposeThree = () => {
+      instMesh?.dispose(); texMap?.dispose();
+      flMesh?.geometry?.dispose(); flMesh?.material?.dispose();
+      geo.dispose(); mat.dispose(); renderer.dispose();
+    };
 
     try {
       await renderer.compileAsync(scene, camera);
-
       const viewsResult = {};
       for (const [vName, c] of Object.entries(tier.views)) {
-        camera.fov = c.fov;
-        camera.near = c.near;
-        camera.far = c.far;
-        camera.updateProjectionMatrix();
-        camera.position.set(...c.eye);
-        camera.lookAt(...c.target);
-        camera.updateMatrixWorld();
-
-        // BundleGroup records, HZB occlusion fills and the queue settles during the first frames
-        await counter.warmUp(device.queue, stepThreeFrame);
-        const probe = await counter.time(device.queue, 4, stepThreeFrame);
-        const timed = await counter.time(device.queue, probe.wallMsPerFrame > 80 ? Math.min(frames, 30) : frames, stepThreeFrame);
+        camera.fov = c.fov; camera.near = c.near; camera.far = c.far; camera.updateProjectionMatrix();
+        camera.position.set(...c.eye); camera.lookAt(...c.target); camera.updateMatrixWorld();
+        await counter.warmUp(device.queue, stepThreeFrame, warmMs);
+        const timed = await measureLoop(device.queue, stepThreeFrame, opts);
         const lastDrawCalls = renderer.info.render.drawCalls ?? 0;
-        // Let async counter readback settle
-        await sleep(25);
+        await sleep(20);
         viewsResult[vName] = {
           ...timed,
           pipelineInfo: { clusters: pipeline.info.clusters, triangles: pipeline.info.triangles },
@@ -721,15 +807,14 @@ window.__bench = {
         };
       }
 
+      const vram = gpu.deltaFrom(vramBase);
       const oomErr = await device.popErrorScope();
       const valErr = await device.popErrorScope();
       const gpuError = oomErr?.message || valErr?.message || null;
 
       if (captureView && tier.views[captureView]) {
         const c = tier.views[captureView];
-        camera.position.set(...c.eye);
-        camera.lookAt(...c.target);
-        camera.updateMatrixWorld();
+        camera.position.set(...c.eye); camera.lookAt(...c.target); camera.updateMatrixWorld();
         pipeline.debug = false;
         for (let w = 0; w < 6; w++) stepThreeFrame();
         await device.queue.onSubmittedWorkDone();
@@ -740,234 +825,145 @@ window.__bench = {
           await device.queue.onSubmittedWorkDone();
           await raf();
         };
-        activeCleanup = () => {
-          window.__setThreeDebug = null;
-          instMesh?.dispose();
-          geo.dispose();
-          mat.dispose();
-          renderer.dispose();
-        };
+        activeCleanup = () => { window.__setThreeDebug = null; disposeThree(); };
       } else {
-        instMesh?.dispose();
-        geo.dispose();
-        mat.dispose();
-        renderer.dispose();
+        disposeThree();
       }
 
       return {
-        ok: !gpuError,
-        gpuError,
-        tier: tierKey,
-        occlusionCulling,
-        instances: tier.count,
-        sourceTriangles: tier.count * (SCULPTURE_MESH.indexCount / 3),
-        views: viewsResult,
+        ok: !gpuError, gpuError, tier: tierKey, antialias, occlusionCulling,
+        instances: tier.count, sourceTriangles: tier.count * (SCULPTURE_MESH.indexCount / 3),
+        vram, views: viewsResult,
       };
     } catch (e) {
       await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
-      await cleanUp(() => { instMesh?.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); });
-      return {
-        ok: false,
-        error: e?.message || String(e),
-        tier: tierKey,
-        occlusionCulling,
-        instances: tier.count,
-        sourceTriangles: tier.count * (SCULPTURE_MESH.indexCount / 3),
-      };
+      await cleanUp(disposeThree);
+      return { ok: false, error: e?.message || String(e), tier: tierKey, occlusionCulling, instances: tier.count };
     }
   },
 
   // --------------------------------------------------------------------------
-  // Benchmark 2A — Gelatin 4 Matched Scene (Terrain + 400 Naive Rocks + 25K Grass)
+  // Benchmark 2A & 2B — Matched Scene (P-08 effects ON, P-12 effects OFF [R4])
   // --------------------------------------------------------------------------
-  async runScene2Gelatin(postEffectsOn, frames = 120, opts = {}) {
+  async runScene2Gelatin(postEffectsOn, opts = {}) {
     clearActive();
+    const shared = await getSharedGpu();
     const d = await getScene2Data();
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+    const vramBase = gpu.snapshot(); gpu.resetPeak();
+
     const scene = createScene({
       ...ENVIRONMENT_PRESETS.coastal,
       bloomStrength: postEffectsOn ? 0.22 : 0.0,
       shadowStrength: postEffectsOn ? 1.0 : 0.0,
       cloudCoverage: postEffectsOn ? 0.4 : 0.0,
-      exposure: 1.08,
-      fogDensity: 0, // three.js draws no fog here
+      exposure: 1.08, fogDensity: 0,
     });
-
-    // The same plain colours as on the three.js side.
     const terrainMat = scene.addMaterial({ id: 'terrain', color: '#3b4248', roughness: 0.82, metallic: 0.02 });
     scene.add('terrain', d.terrainMesh, terrainMat, { pos: [0, 0, 0], castShadow: postEffectsOn });
-
-    // 400 separate rock objects passed naively to scene.add() -> Gelatin automatically GPU auto-instances them!
     const rockMat = scene.addMaterial({ id: 'rock', color: '#575c61', roughness: 0.76, metallic: 0.04 });
     for (let i = 0; i < d.rocks.length; i++) {
       const r = d.rocks[i];
       scene.add('rock_' + i, d.rockMesh, rockMat, { pos: r.pos, rot: r.rot, scale: r.scale, castShadow: postEffectsOn });
     }
-
-    // 25,000 grass blades via 32B compact scatter buffer + GPU frustum cull
-    const grassMat = scene.addMaterial({
-      id: 'grass_foliage', color: [0.22, 0.44, 0.14], roughness: 0.65, metallic: 0.0, sss: 0.35, wind: 0.45, doubleSided: true,
-    });
-    scene.addScatter('grass_25k', d.grassMesh, grassMat, d.grassCompact, d.grassCount, {
-      castShadow: postEffectsOn,
-      maxDistance: 160,
-    });
+    const grassMat = scene.addMaterial({ id: 'grass_foliage', color: [0.22, 0.44, 0.14], roughness: 0.65, metallic: 0.0, sss: 0.35, wind: 0.45, doubleSided: true });
+    scene.addScatter('grass_25k', d.grassMesh, grassMat, d.grassCompact, d.grassCount, { castShadow: postEffectsOn, maxDistance: 160 });
 
     const canvas = makeCanvas();
     const renderer = new WebGpuCinemaRenderer({
-      msaa: postEffectsOn ? 4 : 1,
-      ssao: postEffectsOn,
-      ssgi: postEffectsOn,
-      shadows: postEffectsOn,
-      shadowSize: 1536,
+      msaa: postEffectsOn ? 4 : 1, ssao: postEffectsOn, ssgi: postEffectsOn, shadows: postEffectsOn, shadowSize: 1536,
+      gpu: { adapter: shared.adapter, device: shared.device },
     });
-    await renderer.init(canvas, { width: 1280, height: 720 });
+    await renderer.init(canvas, { width: W, height: H });
     await renderer.setScene(scene);
 
     const device = renderer.device;
-    device.pushErrorScope('validation');
-    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
 
     const draw = (f) => renderer.render(d.camera, f / 60, { force: true });
-    await settle(renderer, device.queue, draw);
-    const timed = await counter.time(device.queue, frames, (f) => draw(f + 8));
+    await settleGelatin(renderer, device.queue, draw, warmMs);
+    const timed = await measureLoop(device.queue, (f) => draw(f + 8), opts);
     const { drawCalls } = renderer.getTelemetry();
+    const vram = gpu.deltaFrom(vramBase);
 
     const oomErr = await device.popErrorScope();
     const valErr = await device.popErrorScope();
     const gpuError = oomErr?.message || valErr?.message || null;
-    if (opts.keepForCapture) {
-      await raf();
-      activeCleanup = () => renderer.dispose();
-    } else {
-      renderer.dispose();
-    }
+    if (opts.keepForCapture) { await raf(); activeCleanup = () => renderer.dispose(); }
+    else renderer.dispose();
 
-    return {
-      ok: !gpuError,
-      gpuError,
-      config: 'gelatin4_auto_instanced',
-      postEffectsOn,
-      activeEffects: postEffectsOn
-        ? '4x MSAA + half-res GTAO+SSGI + 2-cascade CSM (2x1536) + Dual-Kawase Bloom + AgX'
-        : '1x MSAA + no shadows + no GTAO/SSGI + no Bloom (AgX composite only)',
-      ...timed,
-      drawCalls,
-      sceneStats: d.stats,
-    };
+    return { ok: !gpuError, gpuError, config: 'gelatin4_auto_instanced', postEffectsOn, ...timed, drawCalls, vram, sceneStats: d.stats };
   },
 
-  // --------------------------------------------------------------------------
-  // Benchmark 2B — Three.js r187 Matched Scene (Tuned InstancedMesh vs Untuned 400 Mesh)
-  // --------------------------------------------------------------------------
-  async runScene2Three(tuned, postEffectsOn, frames = 120, opts = {}) {
+  async runScene2Three(tuned, postEffectsOn, opts = {}) {
     clearActive();
+    const shared = await getSharedGpu();
     const d = await getScene2Data();
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+    const vramBase = gpu.snapshot(); gpu.resetPeak();
 
     const canvas = makeCanvas();
-    const renderer = new THREE.WebGPURenderer({
-      canvas,
-      antialias: postEffectsOn,
-      powerPreference: 'high-performance',
-    });
-    renderer.setPixelRatio(1);
-    renderer.setSize(1280, 720, false);
-    renderer.shadowMap.enabled = postEffectsOn;
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-    renderer.toneMapping = THREE.AgXToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    const renderer = new THREE.WebGPURenderer({ canvas, antialias: postEffectsOn, device: shared.device });
+    renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+    renderer.shadowMap.enabled = postEffectsOn; renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.toneMapping = THREE.AgXToneMapping; renderer.toneMappingExposure = 1.08;
     renderer.info.autoReset = false;
     await renderer.init();
 
     const device = renderer.backend.device;
-    device.pushErrorScope('validation');
-    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x6e98c4);
-
-    const sun = new THREE.DirectionalLight(0xffe6bd, 3.6);
-    sun.position.set(38, 32, 30);
+    const scene = new THREE.Scene(); scene.background = new THREE.Color(0x6e98c4);
+    const sun = new THREE.DirectionalLight(0xffe6bd, 3.6); sun.position.set(38, 32, 30);
     if (postEffectsOn) {
-      sun.castShadow = true;
-      sun.shadow.mapSize.set(2048, 2048);
-      sun.shadow.camera.near = 2;
-      sun.shadow.camera.far = 160;
-      const ext = 52;
-      sun.shadow.camera.left = -ext;
-      sun.shadow.camera.right = ext;
-      sun.shadow.camera.top = ext;
-      sun.shadow.camera.bottom = -ext;
+      sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+      sun.shadow.camera.near = 2; sun.shadow.camera.far = 160;
+      const ext = 52; sun.shadow.camera.left = -ext; sun.shadow.camera.right = ext; sun.shadow.camera.top = ext; sun.shadow.camera.bottom = -ext;
       sun.shadow.bias = -0.0005;
     }
-    scene.add(sun);
-    scene.add(new THREE.HemisphereLight(0x94beeb, 0x243038, 0.95));
+    scene.add(sun, new THREE.HemisphereLight(0x94beeb, 0x243038, 0.95));
 
     const terrainGeo = toThreeGeometry(d.terrainMesh);
     const terrainMat = new THREE.MeshStandardMaterial({ color: 0x3b4248, roughness: 0.82, metalness: 0.02 });
     const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
-    terrainMesh.receiveShadow = postEffectsOn;
-    terrainMesh.castShadow = postEffectsOn;
+    terrainMesh.receiveShadow = postEffectsOn; terrainMesh.castShadow = postEffectsOn;
     scene.add(terrainMesh);
 
     const rockGeo = toThreeGeometry(d.rockMesh);
     const rockMat = new THREE.MeshStandardMaterial({ color: 0x575c61, roughness: 0.76, metalness: 0.04 });
-    const dummyM = new THREE.Matrix4();
-    const dummyP = new THREE.Vector3();
-    const dummyQ = new THREE.Quaternion();
-    const dummyE = new THREE.Euler();
-    const dummyS = new THREE.Vector3();
+    const dummyM = new THREE.Matrix4(), dummyP = new THREE.Vector3(), dummyQ = new THREE.Quaternion(), dummyE = new THREE.Euler(), dummyS = new THREE.Vector3();
 
     let rockInst = null;
     if (tuned) {
       rockInst = new THREE.InstancedMesh(rockGeo, rockMat, d.rocks.length);
       for (let i = 0; i < d.rocks.length; i++) {
         const r = d.rocks[i];
-        dummyP.set(...r.pos);
-        dummyE.set(...r.rot);
-        dummyQ.setFromEuler(dummyE);
-        dummyS.set(...r.scale);
-        dummyM.compose(dummyP, dummyQ, dummyS);
-        rockInst.setMatrixAt(i, dummyM);
+        dummyP.set(...r.pos); dummyE.set(...r.rot); dummyQ.setFromEuler(dummyE); dummyS.set(...r.scale);
+        dummyM.compose(dummyP, dummyQ, dummyS); rockInst.setMatrixAt(i, dummyM);
       }
-      rockInst.instanceMatrix.needsUpdate = true;
-      rockInst.castShadow = postEffectsOn;
-      rockInst.receiveShadow = postEffectsOn;
+      rockInst.instanceMatrix.needsUpdate = true; rockInst.castShadow = postEffectsOn; rockInst.receiveShadow = postEffectsOn;
       scene.add(rockInst);
     } else {
       for (let i = 0; i < d.rocks.length; i++) {
-        const r = d.rocks[i];
-        const m = new THREE.Mesh(rockGeo, rockMat);
-        m.position.set(...r.pos);
-        m.rotation.set(...r.rot);
-        m.scale.set(...r.scale);
-        m.castShadow = postEffectsOn;
-        m.receiveShadow = postEffectsOn;
-        scene.add(m);
+        const r = d.rocks[i], m = new THREE.Mesh(rockGeo, rockMat);
+        m.position.set(...r.pos); m.rotation.set(...r.rot); m.scale.set(...r.scale);
+        m.castShadow = postEffectsOn; m.receiveShadow = postEffectsOn; scene.add(m);
       }
     }
 
     const grassGeo = toThreeGeometry(d.grassMesh);
-    const grassMat = new THREE.MeshStandardMaterial({
-      color: 0x387024, roughness: 0.65, metalness: 0.0, side: THREE.DoubleSide,
-    });
+    const grassMat = new THREE.MeshStandardMaterial({ color: 0x387024, roughness: 0.65, metalness: 0.0, side: THREE.DoubleSide });
     const grassInst = new THREE.InstancedMesh(grassGeo, grassMat, d.grassCount);
     for (let i = 0; i < d.grassCount; i++) {
       dummyP.set(d.gPos[i * 3], d.gPos[i * 3 + 1], d.gPos[i * 3 + 2]);
-      dummyE.set(0, d.gYaw[i], 0);
-      dummyQ.setFromEuler(dummyE);
-      dummyS.setScalar(d.gScale[i]);
-      dummyM.compose(dummyP, dummyQ, dummyS);
-      grassInst.setMatrixAt(i, dummyM);
+      dummyE.set(0, d.gYaw[i], 0); dummyQ.setFromEuler(dummyE); dummyS.setScalar(d.gScale[i]);
+      dummyM.compose(dummyP, dummyQ, dummyS); grassInst.setMatrixAt(i, dummyM);
     }
-    grassInst.instanceMatrix.needsUpdate = true;
-    grassInst.castShadow = postEffectsOn;
-    grassInst.receiveShadow = postEffectsOn;
+    grassInst.instanceMatrix.needsUpdate = true; grassInst.castShadow = postEffectsOn; grassInst.receiveShadow = postEffectsOn;
     scene.add(grassInst);
 
-    const camera = new THREE.PerspectiveCamera(d.camera.fov, 1280 / 720, d.camera.near, d.camera.far);
-    camera.position.set(...d.camera.eye);
-    camera.lookAt(...d.camera.target);
-    camera.updateMatrixWorld();
+    const camera = new THREE.PerspectiveCamera(d.camera.fov, W / H, d.camera.near, d.camera.far);
+    camera.position.set(...d.camera.eye); camera.lookAt(...d.camera.target); camera.updateMatrixWorld();
 
     let renderPipeline = null;
     if (postEffectsOn) {
@@ -976,99 +972,569 @@ window.__bench = {
       const scenePassColor = scenePass.getTextureNode('output');
       const scenePassDepth = scenePass.getTextureNode('depth');
       const aoPass = ao(scenePassDepth, null, camera);
-      aoPass.resolutionScale = 0.5;
-      aoPass.samples.value = 8;
+      aoPass.resolutionScale = 0.5; aoPass.samples.value = 8;
       const aoTex = aoPass.getTextureNode();
       const bloomPass = bloom(scenePassColor, 0.22, 0.55, 1.15);
       renderPipeline.outputNode = TSL.vec4(scenePassColor.rgb.mul(aoTex.r), 1.0).add(bloomPass);
     }
 
+    const cleanup = () => {
+      renderPipeline?.dispose(); terrainGeo.dispose(); terrainMat.dispose();
+      rockGeo.dispose(); rockMat.dispose(); grassGeo.dispose(); grassMat.dispose();
+      rockInst?.dispose(); grassInst.dispose(); renderer.dispose();
+    };
+
     try {
       const doFrame = () => {
-        // Advance Three.js nodeFrame.frameId every frame so PassNode, ShadowNode, GTAONode & BloomNode
-        // actually re-execute on every timed iteration instead of caching frame 0!
         renderer.info.reset();
         renderer._nodes.nodeFrame.update();
         renderer.info.frame = renderer._nodes.nodeFrame.frameId;
         if (renderPipeline) renderPipeline.render();
         else renderer.render(scene, camera);
       };
-      await counter.warmUp(device.queue, doFrame);
-      const timed = await counter.time(device.queue, frames, doFrame);
+      await counter.warmUp(device.queue, doFrame, warmMs);
+      const timed = await measureLoop(device.queue, doFrame, opts);
       const drawCalls = renderer.info.render.drawCalls ?? 0;
-
+      const vram = gpu.deltaFrom(vramBase);
       const oomErr = await device.popErrorScope();
       const valErr = await device.popErrorScope();
       const gpuError = oomErr?.message || valErr?.message || null;
-
-      const cleanup = () => {
-        renderPipeline?.dispose();
-        terrainGeo.dispose(); terrainMat.dispose();
-        rockGeo.dispose(); rockMat.dispose();
-        grassGeo.dispose(); grassMat.dispose();
-        rockInst?.dispose(); grassInst.dispose();
-        renderer.dispose();
-      };
-      if (opts.keepForCapture) {
-        await raf();
-        activeCleanup = cleanup;
-      } else {
-        cleanup();
-      }
-
-      return {
-        ok: !gpuError,
-        gpuError,
-        config: tuned ? 'three_r187_tuned_instanced' : 'three_r187_untuned_400mesh',
-        postEffectsOn,
-        activeEffects: postEffectsOn
-          ? '4x MSAA + 2048 PCF shadow map + RenderPipeline (half-res 8-sample GTAO + 5-mip Bloom) + AgX'
-          : '1x MSAA + no shadows + direct renderer.render (no PostProcessing)',
-        ...timed,
-        drawCalls,
-      };
+      if (opts.keepForCapture) { await raf(); activeCleanup = cleanup; } else cleanup();
+      return { ok: !gpuError, gpuError, config: tuned ? 'three_r187_tuned_instanced' : 'three_r187_untuned_400mesh', postEffectsOn, ...timed, drawCalls, vram };
     } catch (e) {
-      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope());
-      await cleanUp(() => {
-        renderPipeline?.dispose();
-        terrainGeo.dispose(); terrainMat.dispose();
-        rockGeo.dispose(); rockMat.dispose();
-        grassGeo.dispose(); grassMat.dispose();
-        rockInst?.dispose(); grassInst.dispose();
-        renderer.dispose();
-      });
-      return {
-        ok: false,
-        error: e?.message || String(e),
-        config: tuned ? 'three_r187_tuned_instanced' : 'three_r187_untuned_400mesh',
-        postEffectsOn,
-      };
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope(), cleanup);
+      return { ok: false, error: e?.message || String(e), config: tuned ? 'three_r187_tuned_instanced' : 'three_r187_untuned_400mesh', postEffectsOn };
     }
   },
 
-  // Benchmark 4: Occluded City (200 meshlets = 25M tris behind a foreground occluder wall)
-  async runOccludedCityGelatin(occlusionCulling, frames = 120) {
+  // --------------------------------------------------------------------------
+  // Benchmark 4 (P-17) — Occluded City (25M tris behind foreground wall) BOTH engines!
+  // --------------------------------------------------------------------------
+  async runOccludedCityGelatin(occlusionCulling, opts = {}) {
     clearActive();
-    if (!cachedGelatinAsset) cachedGelatinAsset = buildMeshletHierarchy(SCULPTURE_MESH);
-    const sc = createScene({ ...ENVIRONMENT_PRESETS.studio, bloomStrength: 0.0, shadowStrength: 0.0 });
+    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    const { buildMeshletHierarchy, attachMeshletRuntime } = gelatinMeshletMod;
+    const shared = await getSharedGpu();
+    const msaa = opts.msaa ?? 1;
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+    if (!cachedGelatinAsset) {
+      await gelatinMeshletMod.primeMeshletWasm?.();
+      cachedGelatinAsset = buildMeshletHierarchy(SCULPTURE_MESH);
+    }
+    if (msaa <= 1 && opts.visBuffer !== false) await gelatinMeshletMod.loadVisBufferModule?.();
+
+    const sc = createScene({ ...ENVIRONMENT_PRESETS.studio, bloomStrength: 0.0, shadowStrength: 0.0, softboxes: [] });
     const mWall = sc.addMaterial({ color: [0.22, 0.25, 0.30], roughness: 0.7 });
     sc.add('occluder_wall', geom.bevelBox(36, 18, 0.8, 0.04, 1), mWall, { pos: [0, 2, 4], castShadow: false });
     const insts = [];
     for (let r = 0; r < 10; r++) for (let c = 0; c < 20; c++) {
       insts.push({ assetIndex: 0, pos: [(c - 9.5) * 1.6, (r % 3) * 1.6, -2.5 - r * 3.0], scale: [0.85, 0.85, 0.85], materialId: 0 });
     }
+
     const canvas = makeCanvas();
-    const renderer = new WebGpuCinemaRenderer({ msaa: 4, ssao: false, ssgi: false, shadows: false });
-    await renderer.init(canvas, { width: 1280, height: 720 });
+    const renderer = new WebGpuCinemaRenderer({ msaa, ssao: false, ssgi: false, shadows: false, gpu: { adapter: shared.adapter, device: shared.device } });
+    await renderer.init(canvas, { width: W, height: H });
     await renderer.setScene(sc);
-    const rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
-    const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
-    const draw = (f) => renderer.render(cam, f / 60, { force: true });
-    await settle(renderer, renderer.device.queue, draw);
-    const timed = await counter.time(renderer.device.queue, frames, (f) => draw(f + 8));
-    const stats = await rt.readStats();
-    rt.dispose(); renderer.dispose();
-    return { ok: true, occlusionCulling, ...timed, stats };
+    const device = renderer.device;
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
+    let rt = null;
+    try {
+      rt = attachMeshletRuntime(renderer, { assets: [cachedGelatinAsset], instances: insts, castShadow: false, occlusionCulling, errorThresholdPx: 1.5 });
+      if (msaa <= 1 && opts.visBuffer !== false) await Promise.resolve();
+      const cam = { eye: [0, 2.5, 11.5], target: [0, 1.5, -15], fov: 50, near: 0.1, far: 300 };
+      const draw = (f) => renderer.render(cam, f / 60, { force: true });
+      await settleGelatin(renderer, device.queue, draw, warmMs);
+      const timed = await measureLoop(device.queue, (f) => draw(f + 8), opts);
+      const stats = await rt.readStats();
+      const oomErr = await device.popErrorScope();
+      const valErr = await device.popErrorScope();
+      const gpuError = oomErr?.message || valErr?.message || null;
+      rt.dispose(); renderer.dispose();
+      return { ok: !gpuError, gpuError, msaa, occlusionCulling, ...timed, stats };
+    } catch (e) {
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope(), () => rt?.dispose(), () => renderer.dispose());
+      return { ok: false, error: e?.message || String(e), msaa, occlusionCulling };
+    }
+  },
+
+  async runOccludedCityThree(occlusionCulling, opts = {}) {
+    clearActive();
+    threeMeshletsMod ??= await import('/__three/three_meshlets.js');
+    threeMeshletPipeMod ??= await import('/__three/three_meshlet_pipe.js');
+    await threeMeshletsMod.ready;
+    const { MeshletDrawingPipeline } = threeMeshletPipeMod;
+    const shared = await getSharedGpu();
+    const antialias = opts.antialias ?? false;
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+
+    const canvas = makeCanvas();
+    const renderer = new THREE.WebGPURenderer({ canvas, antialias, device: shared.device });
+    renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+    renderer.toneMapping = THREE.AgXToneMapping; renderer.toneMappingExposure = 1.08;
+    renderer.info.autoReset = false;
+    await renderer.init();
+
+    const device = renderer.backend.device;
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
+
+    const pipeline = new MeshletDrawingPipeline({ lodThreshold: 1.5, occlusionCulling, coarseScreenRadius: 12, minScreenRadius: 0.45, debug: false });
+    renderer.drawingPipeline = pipeline;
+
+    const scene = new THREE.Scene(); scene.background = new THREE.Color(0x0b0f18);
+    const sun = new THREE.DirectionalLight(0xfff5e8, 3.0); sun.position.set(18, 26, 22);
+    scene.add(sun, new THREE.HemisphereLight(0xbcd4f5, 0x202632, 0.95));
+
+    const wallGeo = new THREE.BoxGeometry(36, 18, 0.8);
+    const wallMat = new THREE.MeshStandardMaterial({ color: new THREE.Color(0.22, 0.25, 0.30), roughness: 0.7 });
+    const wall = new THREE.Mesh(wallGeo, wallMat); wall.position.set(0, 2, 4);
+    scene.add(wall);
+
+    const geo = toThreeGeometry(SCULPTURE_MESH);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xd4aa5c, metalness: 0.86, roughness: 0.25 });
+    const bundleGroup = new THREE.BundleGroup();
+    for (let r = 0; r < 10; r++) for (let c = 0; c < 20; c++) {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set((c - 9.5) * 1.6, (r % 3) * 1.6, -2.5 - r * 3.0);
+      m.scale.set(0.85, 0.85, 0.85);
+      m.updateMatrix(); m.matrixAutoUpdate = false;
+      bundleGroup.add(m);
+    }
+    scene.add(bundleGroup);
+
+    const camera = new THREE.PerspectiveCamera(50, W / H, 0.1, 300);
+    camera.position.set(0, 2.5, 11.5); camera.lookAt(0, 1.5, -15); camera.updateMatrixWorld();
+
+    const stepThreeFrame = () => {
+      renderer.info.reset();
+      renderer._nodes.nodeFrame.update();
+      renderer.info.frame = renderer._nodes.nodeFrame.frameId;
+      renderer.render(scene, camera);
+    };
+
+    try {
+      await renderer.compileAsync(scene, camera);
+      await counter.warmUp(device.queue, stepThreeFrame, warmMs);
+      const timed = await measureLoop(device.queue, stepThreeFrame, opts);
+      await sleep(20);
+      const pipelineInfo = { clusters: pipeline.info.clusters, triangles: pipeline.info.triangles };
+      const oomErr = await device.popErrorScope();
+      const valErr = await device.popErrorScope();
+      const gpuError = oomErr?.message || valErr?.message || null;
+      wallGeo.dispose(); wallMat.dispose(); geo.dispose(); mat.dispose(); renderer.dispose();
+      return { ok: !gpuError, gpuError, antialias, occlusionCulling, ...timed, pipelineInfo };
+    } catch (e) {
+      await cleanUp(() => device.popErrorScope(), () => device.popErrorScope(), () => { wallGeo.dispose(); wallMat.dispose(); geo.dispose(); mat.dispose(); renderer.dispose(); });
+      return { ok: false, antialias, occlusionCulling, error: e?.message || String(e) };
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // Benchmark 5 — Shared Micro/Scale Scenes: P-10 (1 ball), P-01 (1k moving), P-23 (10k moving), P-05 (256 lights)
+  // --------------------------------------------------------------------------
+  async runMovingOrLightScene(kind, engine, opts = {}) {
+    clearActive();
+    const shared = await getSharedGpu();
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+    const count = kind === 'P-23' ? 10000 : kind === 'P-01' ? 1000 : 1;
+    const cols = kind === 'P-23' ? 100 : 40;
+    const half = cols / 2;
+
+    if (engine === 'gelatin') {
+      const sc = createScene({
+        preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000,
+        sunDir: [0.3, 0.8, 0.5], sunIntensity: kind === 'P-05' ? 0 : 3, ambientIntensity: kind === 'P-05' ? 0 : 0.6,
+        shadowStrength: kind === 'P-10' ? 1 : 0, skyZenith: kind === 'P-05' ? [0, 0, 0] : [0.25, 0.3, 0.4],
+        skyHorizon: kind === 'P-05' ? [0, 0, 0] : [0.25, 0.3, 0.4], groundColor: [0.2, 0.2, 0.25],
+      });
+      let cam = { eye: [0, 0, 5], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 300 };
+      const ids = [];
+      if (kind === 'P-10') {
+        const m = sc.addMaterial({ color: [0.8, 0.02, 0.02], roughness: 0.4 });
+        sc.add('ball', geom.sphere(1, 48, 32), m, { pos: [0, 0, 0] });
+      } else if (kind === 'P-05') {
+        const fm = sc.addMaterial({ color: [0.8, 0.8, 0.8], roughness: 0.8 });
+        sc.add('floor', makeGelBox(30, 0.2, 30), fm, { pos: [0, -0.1, 0], castShadow: false });
+        sc.lights = [];
+        for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+          sc.lights.push({ type: 'point', pos: [(i - 7.5) * 1.4, 0.6, (j - 7.5) * 1.4], color: [1, 0.1, 0.1], intensity: 1.5, range: 1.6 });
+        }
+        cam = { eye: [0, 30, 0.01], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 200 };
+      } else {
+        const gBox = makeGelBox(0.38, 0.38, 0.38);
+        const fm = sc.addMaterial({ color: [0.8, 0.8, 0.8], roughness: 0.8 });
+        sc.add('floor', makeGelBox(cols * 1.4, 0.2, cols * 1.4), fm, { pos: [0, -2, 0], castShadow: false });
+        const mats = [
+          sc.addMaterial({ color: [0.8, 0.2, 0.2], roughness: 0.6 }),
+          sc.addMaterial({ color: [0.2, 0.7, 0.3], roughness: 0.6 }),
+          sc.addMaterial({ color: [0.2, 0.3, 0.8], roughness: 0.6 }),
+          sc.addMaterial({ color: [0.8, 0.7, 0.2], roughness: 0.6 }),
+        ];
+        for (let i = 0; i < count; i++) {
+          const id = 'o' + i;
+          ids.push(id);
+          sc.add(id, gBox, mats[i & 3], { pos: [(i % cols) - half, 0, Math.floor(i / cols) - half], castShadow: false });
+        }
+        cam = kind === 'P-23'
+          ? { eye: [0, 48, 72], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 400 }
+          : { eye: [0, 20, 30], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 300 };
+      }
+
+      const v = await mountViewer(stage, sc, {
+        preferredBackend: 'webgpu', strictBackend: true, maxDpr: 1, continuous: false, autoFrame: false, pauseWhenHidden: false,
+        msaa: 4, ssao: false, ssgi: false, shadowSize: 2048,
+        gpu: { adapter: shared.adapter, device: shared.device },
+      });
+      v.setCamera(cam, { immediate: true });
+      await v.whenTexturesReady();
+
+      const xyz = (kind === 'P-01' || kind === 'P-23') ? new Float32Array(count * 3) : null;
+      const tPose = { pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1] };
+      const draw = (f) => {
+        if (kind === 'P-01' || kind === 'P-23') {
+          if (typeof v.updatePositions === 'function') {
+            for (let i = 0; i < count; i++) {
+              const o = i * 3;
+              xyz[o] = (i % cols) - half;
+              xyz[o + 1] = Math.sin(f * 0.1 + i * 0.37);
+              xyz[o + 2] = Math.floor(i / cols) - half;
+            }
+            v.updatePositions(ids, xyz);
+          } else {
+            for (let i = 0; i < count; i++) {
+              tPose.pos[0] = (i % cols) - half;
+              tPose.pos[1] = Math.sin(f * 0.1 + i * 0.37);
+              tPose.pos[2] = Math.floor(i / cols) - half;
+              v.updateTransform(ids[i], tPose);
+            }
+          }
+        }
+        v.advance(1 / 60, { waitGpu: false });
+      };
+      await counter.warmUp(shared.device.queue, draw, warmMs);
+      const timed = await measureLoop(shared.device.queue, draw, opts);
+      v.dispose();
+      return { ok: true, kind, engine, ...timed };
+    }
+
+    // Tuned Three.js counterpart (InstancedMesh for P-01 & P-23; real PointLights for P-05)
+    const canvas = makeCanvas();
+    const r = new THREE.WebGPURenderer({ canvas, antialias: true, device: shared.device });
+    r.setPixelRatio(1); r.setSize(W, H, false);
+    r.toneMapping = THREE.AgXToneMapping; r.shadowMap.enabled = kind === 'P-10';
+    r.info.autoReset = false;
+    await r.init();
+
+    const s = new THREE.Scene();
+    s.background = new THREE.Color(kind === 'P-05' ? 0x000000 : 0x404c66);
+    if (kind !== 'P-05') {
+      const L = new THREE.DirectionalLight(0xffffff, 3); L.position.set(18, 48, 30);
+      L.castShadow = kind === 'P-10'; if (kind === 'P-10') L.shadow.mapSize.set(2048, 2048);
+      s.add(L, new THREE.AmbientLight(0xffffff, 0.6));
+    }
+
+    const disposables = [];
+    let inst = null;
+    let cam = new THREE.PerspectiveCamera(45, W / H, 0.1, 300);
+    if (kind === 'P-10') {
+      const g = new THREE.SphereGeometry(1, 48, 32), m = new THREE.MeshStandardMaterial({ color: 0xcc0505, roughness: 0.4 });
+      disposables.push(g, m);
+      s.add(new THREE.Mesh(g, m));
+      cam.position.set(0, 0, 5); cam.lookAt(0, 0, 0);
+    } else if (kind === 'P-05') {
+      const fg = new THREE.BoxGeometry(30, 0.2, 30), fm = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.8 });
+      disposables.push(fg, fm);
+      const fl = new THREE.Mesh(fg, fm); fl.position.set(0, -0.1, 0); s.add(fl);
+      for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+        const p = new THREE.PointLight(0xff1a1a, 1.5, 1.6, 2);
+        p.position.set((i - 7.5) * 1.4, 0.6, (j - 7.5) * 1.4);
+        s.add(p);
+      }
+      cam.position.set(0, 30, 0.01); cam.lookAt(0, 0, 0);
+    } else {
+      const fg = new THREE.BoxGeometry(cols * 1.4, 0.2, cols * 1.4), fm = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.8 });
+      const bg = new THREE.BoxGeometry(0.38, 0.38, 0.38), bm = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 });
+      disposables.push(fg, fm, bg, bm);
+      const fl = new THREE.Mesh(fg, fm); fl.position.set(0, -2, 0); s.add(fl);
+      inst = new THREE.InstancedMesh(bg, bm, count);
+      const col = new THREE.Color(), palette = [0xcc3333, 0x33b34d, 0x334dcc, 0xccb333];
+      for (let i = 0; i < count; i++) { col.setHex(palette[i & 3]); inst.setColorAt(i, col); }
+      inst.instanceColor.needsUpdate = true;
+      inst.frustumCulled = false;
+      s.add(inst);
+      cam = new THREE.PerspectiveCamera(45, W / H, 0.1, kind === 'P-23' ? 400 : 300);
+      if (kind === 'P-23') cam.position.set(0, 48, 72); else cam.position.set(0, 20, 30);
+      cam.lookAt(0, 0, 0);
+    }
+    cam.updateMatrixWorld();
+
+    const mat4 = new THREE.Matrix4();
+    const stepThree = (f) => {
+      if (inst) {
+        const arr = inst.instanceMatrix.array;
+        for (let i = 0; i < count; i++) {
+          const o = i * 16;
+          arr[o] = 1; arr[o + 1] = 0; arr[o + 2] = 0; arr[o + 3] = 0;
+          arr[o + 4] = 0; arr[o + 5] = 1; arr[o + 6] = 0; arr[o + 7] = 0;
+          arr[o + 8] = 0; arr[o + 9] = 0; arr[o + 10] = 1; arr[o + 11] = 0;
+          arr[o + 12] = (i % cols) - half;
+          arr[o + 13] = Math.sin(f * 0.1 + i * 0.37);
+          arr[o + 14] = Math.floor(i / cols) - half;
+          arr[o + 15] = 1;
+        }
+        inst.instanceMatrix.needsUpdate = true;
+      }
+      r.info.reset();
+      r._nodes.nodeFrame.update();
+      r.info.frame = r._nodes.nodeFrame.frameId;
+      r.render(s, cam);
+    };
+
+    try {
+      await r.compileAsync(s, cam);
+      await counter.warmUp(shared.device.queue, stepThree, warmMs);
+      const timed = await measureLoop(shared.device.queue, stepThree, opts);
+      inst?.dispose(); disposables.forEach((d) => d.dispose()); r.dispose();
+      return { ok: true, kind, engine, ...timed };
+    } catch (e) {
+      await cleanUp(() => { inst?.dispose(); disposables.forEach((d) => d.dispose()); r.dispose(); });
+      return { ok: false, kind, engine, error: e?.message || String(e) };
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // Benchmark 6 (P-18..P-22) — 5 Live-Edit Costs vs Three.js Counterparts (COOP/COEP 5us timer)
+  // --------------------------------------------------------------------------
+  async runLiveEdit(opId, engine, iterations = 12) {
+    clearActive();
+    const shared = await getSharedGpu();
+    const texA = new Uint8Array(256 * 256 * 4);
+    const texB = new Uint8Array(256 * 256 * 4);
+    for (let i = 0; i < 256 * 256; i++) {
+      texA.set([220, 40, 40, 255], i * 4);
+      texB.set([40, 200, 60, 255], i * 4);
+    }
+
+    const totalMs = [], cpuMs = [];
+    if (engine === 'gelatin') {
+      const sp = geom.sphere(0.3, 24, 16);
+      const qMesh0 = makeGelQuad(1, 1, 40);
+      const sc = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunIntensity: 0, ambientIntensity: 1.5, shadowStrength: 0 });
+      const baseM = sc.addMaterial({ color: [1, 1, 1], roughness: 0.7 });
+      const texM = sc.addMaterial({ color: [1, 1, 1], roughness: 0.7, baseColorTexture: { rgba: PICTURE, width: 256, height: 256, srgb: true } });
+      for (let i = 0; i < 300; i++) {
+        sc.add('o' + i, sp, i < 8 ? texM : baseM, { pos: [(i % 20) - 10, Math.floor(i / 20) - 7, -6], castShadow: false });
+      }
+      if (opId === 'P-21') sc.add('target', makeGelQuad(2, 2, 1), sc.addMaterial({ color: [1, 1, 1], baseColorTexture: { rgba: texA, width: 256, height: 256, srgb: true } }), { pos: [0, 0, 4] });
+      if (opId === 'P-22') sc.add('target', qMesh0, sc.addMaterial({ color: [0.8, 0.1, 0.1] }), { pos: [0, 0, 4] });
+
+      const v = await mountViewer(stage, sc, {
+        preferredBackend: 'webgpu', strictBackend: true, maxDpr: 1, continuous: false, autoFrame: false, pauseWhenHidden: false,
+        msaa: 4, ssao: false, ssgi: false, shadows: false, gpu: { adapter: shared.adapter, device: shared.device },
+      });
+      v.setCamera({ eye: [0, 0, 14], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+      await v.whenTexturesReady();
+      for (let w = 0; w < 4; w++) { v.advance(1 / 60, { waitGpu: false }); await shared.device.queue.onSubmittedWorkDone(); }
+
+      const addMesh = geom.sphere(0.5, 24, 16);
+      const deformMeshes = opId === 'P-22' ? Array.from({ length: iterations }, (_, k) => makeGelQuad(1 + k * 0.1, 1, 40)) : [];
+
+      for (let i = 0; i < iterations; i++) {
+        const t0 = performance.now();
+        if (opId === 'P-18') v.add({ id: 'new_' + i, mesh: addMesh, material: { color: [0.8, 0.05, 0.05] }, transform: { pos: [0, 0, 3], scale: [1, 1, 1] }, castShadow: false });
+        else if (opId === 'P-19') v.remove('o' + i);
+        else if (opId === 'P-20') v.setVisible('o' + i, false);
+        else if (opId === 'P-21') { v.setTexture('target', 'baseColorTexture', { rgba: (i & 1) ? texA : texB, width: 256, height: 256, srgb: true }); await v.whenTexturesReady(); }
+        else if (opId === 'P-22') v.setMesh('target', deformMeshes[i]);
+        const cMs = performance.now() - t0;
+        v.advance(1 / 60, { waitGpu: false });
+        await shared.device.queue.onSubmittedWorkDone();
+        totalMs.push(performance.now() - t0);
+        cpuMs.push(cMs);
+      }
+      v.dispose();
+    } else {
+      const canvas = makeCanvas();
+      const r = new THREE.WebGPURenderer({ canvas, antialias: true, device: shared.device });
+      r.setPixelRatio(1); r.setSize(W, H, false); r.toneMapping = THREE.AgXToneMapping; r.info.autoReset = false;
+      await r.init();
+      const s = new THREE.Scene(); s.background = new THREE.Color(0.25, 0.3, 0.4);
+      s.add(new THREE.AmbientLight(0xffffff, 1.5));
+      const spGeo = new THREE.SphereGeometry(0.3, 24, 16);
+      const baseMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 });
+      const picTex = new THREE.DataTexture(PICTURE, 256, 256, THREE.RGBAFormat); picTex.colorSpace = THREE.SRGBColorSpace; picTex.needsUpdate = true;
+      const texMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7, map: picTex });
+      const byId = new Map();
+      for (let i = 0; i < 300; i++) {
+        const m = new THREE.Mesh(spGeo, i < 8 ? texMat : baseMat);
+        m.position.set((i % 20) - 10, Math.floor(i / 20) - 7, -6);
+        s.add(m); byId.set('o' + i, m);
+      }
+      let targetMesh = null;
+      if (opId === 'P-21') {
+        const t0Tex = new THREE.DataTexture(texA, 256, 256, THREE.RGBAFormat); t0Tex.colorSpace = THREE.SRGBColorSpace; t0Tex.needsUpdate = true;
+        targetMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2, 1, 1), new THREE.MeshStandardMaterial({ map: t0Tex }));
+        targetMesh.position.set(0, 0, 4); s.add(targetMesh);
+      } else if (opId === 'P-22') {
+        targetMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, 40, 40), new THREE.MeshStandardMaterial({ color: 0xcc1a1a }));
+        targetMesh.position.set(0, 0, 4); s.add(targetMesh);
+      }
+      const cam = new THREE.PerspectiveCamera(45, W / H, 0.1, 200);
+      cam.position.set(0, 0, 14); cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+      const step = () => { r._nodes.nodeFrame.update(); r.render(s, cam); };
+      for (let w = 0; w < 4; w++) { step(); await shared.device.queue.onSubmittedWorkDone(); }
+
+      const addGeo = new THREE.SphereGeometry(0.5, 24, 16);
+      const addMat = new THREE.MeshStandardMaterial({ color: 0xcc0c0c });
+      const deformGeos = opId === 'P-22' ? Array.from({ length: iterations }, (_, k) => new THREE.PlaneGeometry(1 + k * 0.1, 1, 40, 40)) : [];
+
+      for (let i = 0; i < iterations; i++) {
+        const t0 = performance.now();
+        if (opId === 'P-18') { const m = new THREE.Mesh(addGeo, addMat); m.position.set(0, 0, 3); s.add(m); }
+        else if (opId === 'P-19') { const m = byId.get('o' + i); s.remove(m); byId.delete('o' + i); }
+        else if (opId === 'P-20') { byId.get('o' + i).visible = false; }
+        else if (opId === 'P-21') {
+          targetMesh.material.map?.dispose();
+          const nt = new THREE.DataTexture((i & 1) ? texA : texB, 256, 256, THREE.RGBAFormat);
+          nt.colorSpace = THREE.SRGBColorSpace; nt.generateMipmaps = true; nt.needsUpdate = true;
+          targetMesh.material.map = nt; targetMesh.material.needsUpdate = true;
+        } else if (opId === 'P-22') {
+          targetMesh.geometry.dispose();
+          targetMesh.geometry = deformGeos[i];
+        }
+        const cMs = performance.now() - t0;
+        step();
+        await shared.device.queue.onSubmittedWorkDone();
+        totalMs.push(performance.now() - t0);
+        cpuMs.push(cMs);
+      }
+      spGeo.dispose(); baseMat.dispose(); texMat.dispose(); picTex.dispose(); addGeo.dispose(); addMat.dispose();
+      targetMesh?.geometry?.dispose(); targetMesh?.material?.map?.dispose(); targetMesh?.material?.dispose();
+      r.dispose();
+    }
+
+    const st = summarize(totalMs);
+    const cst = summarize(cpuMs);
+    return {
+      ok: true, opId, engine, iterations,
+      wallMsPerFrame: round3(st.median),
+      iqrMs: round3(st.iqr),
+      p95Ms: round3(st.p95),
+      p99Ms: round3(st.p99),
+      cpuMsPerFrame: round3(cst.median),
+    };
+  },
+
+  // --------------------------------------------------------------------------
+  // Benchmark 8 (P-27) — Moving Object under TAA on High-Contrast Textured Background
+  // --------------------------------------------------------------------------
+  async runTaaTextured(engine, opts = {}) {
+    clearActive();
+    const shared = await getSharedGpu();
+    const warmMs = opts.warmMs ?? (IS_CPU ? 0 : 400);
+
+    const grabShot = (cv) => {
+      const c = new OffscreenCanvas(W, H), x = c.getContext('2d', { willReadFrequently: true });
+      x.drawImage(cv, 0, 0, W, H);
+      return x.getImageData(0, 0, W, H).data;
+    };
+    const countGhosts = (refData, curData, ballPxX, ballPxY) => {
+      let n = 0;
+      const r2 = 52 * 52;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const dx = x - ballPxX, dy = y - ballPxY;
+        if (dx * dx + dy * dy <= r2) continue;
+        const o = (y * W + x) * 4;
+        if (Math.max(Math.abs(curData[o] - refData[o]), Math.abs(curData[o + 1] - refData[o + 1]), Math.abs(curData[o + 2] - refData[o + 2])) > 24) n++;
+      }
+      return n;
+    };
+
+    if (engine === 'gelatin') {
+      const mkScene = (withBall) => {
+        const sc = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunIntensity: 0, ambientIntensity: 1.5, shadowStrength: 0 });
+        const bgM = sc.addMaterial({ color: [1, 1, 1], roughness: 0.9, baseColorTexture: { rgba: CHECKER_TEX, width: 256, height: 256, srgb: true } });
+        sc.add('bg', makeGelQuad(16, 10, 1), bgM, { pos: [0, 0, -2], castShadow: false });
+        if (withBall) {
+          const bm = sc.addMaterial({ color: [0, 0, 0], emissive: [1, 0, 0], emissiveIntensity: 1 });
+          sc.add('ball', geom.sphere(0.6, 32, 24), bm, { pos: [-3, 0, 0], castShadow: false });
+        }
+        return sc;
+      };
+      const v = await mountViewer(stage, mkScene(false), {
+        preferredBackend: 'webgpu', strictBackend: true, maxDpr: 1, continuous: false, autoFrame: false, pauseWhenHidden: false,
+        msaa: 1, taa: true, ssao: false, ssgi: false, shadows: false, gpu: { adapter: shared.adapter, device: shared.device },
+      });
+      v.setCamera({ eye: [0, 0, 8], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+      await v.whenTexturesReady();
+      for (let i = 0; i < 10; i++) { v.advance(1 / 60, { waitGpu: false }); await raf(); }
+      await shared.device.queue.onSubmittedWorkDone();
+      const refData = grabShot(v.canvas);
+
+      await v.setScene(mkScene(true), { autoFrame: false });
+      await v.whenTexturesReady();
+      for (let i = 0; i < 10; i++) { v.advance(1 / 60, { waitGpu: false }); await raf(); }
+      for (let i = 0; i < 24; i++) {
+        v.updateTransform('ball', { pos: [-3 + i * 0.2, 0, 0], scale: [1, 1, 1] });
+        v.advance(1 / 60, { waitGpu: false });
+        await raf();
+      }
+      await shared.device.queue.onSubmittedWorkDone();
+      const curData = grabShot(v.canvas);
+      const proj = v.project('ball');
+      const ghostPixels = countGhosts(refData, curData, proj.x, proj.y);
+
+      const draw = (f) => {
+        v.updateTransform('ball', { pos: [-3 + ((f % 48) * 0.125), 0, 0], scale: [1, 1, 1] });
+        v.advance(1 / 60, { waitGpu: false });
+      };
+      await counter.warmUp(shared.device.queue, draw, warmMs);
+      const timed = await measureLoop(shared.device.queue, draw, opts);
+      v.dispose();
+      return { ok: true, engine, ghostPixels, ...timed };
+    }
+
+    // Three.js TRAANode counterpart on textured background
+    const canvas = makeCanvas();
+    const r = new THREE.WebGPURenderer({ canvas, antialias: false, device: shared.device });
+    r.setPixelRatio(1); r.setSize(W, H, false); r.toneMapping = THREE.AgXToneMapping; r.info.autoReset = false;
+    await r.init();
+    const s = new THREE.Scene(); s.background = new THREE.Color(0.25, 0.3, 0.4);
+    s.add(new THREE.AmbientLight(0xffffff, 1.5));
+    const chk = new THREE.DataTexture(CHECKER_TEX, 256, 256, THREE.RGBAFormat); chk.colorSpace = THREE.SRGBColorSpace; chk.needsUpdate = true;
+    const bgGeo = new THREE.PlaneGeometry(16, 10), bgMat = new THREE.MeshStandardNodeMaterial({ map: chk, roughness: 0.9 });
+    const bg = new THREE.Mesh(bgGeo, bgMat); bg.position.set(0, 0, -2); s.add(bg);
+    const ballGeo = new THREE.SphereGeometry(0.6, 32, 24), ballMat = new THREE.MeshStandardNodeMaterial({ color: 0x000000, emissive: 0xff0000 });
+    const ball = new THREE.Mesh(ballGeo, ballMat); ball.position.set(-3, 0, 0); ball.visible = false; s.add(ball);
+
+    const cam = new THREE.PerspectiveCamera(45, W / H, 0.1, 200);
+    cam.position.set(0, 0, 8); cam.lookAt(0, 0, 0); cam.updateMatrixWorld();
+
+    const pipe = new THREE.RenderPipeline(r);
+    const sp = TSL.pass(s, cam);
+    sp.setMRT(TSL.mrt({ output: TSL.output, velocity: TSL.velocity }));
+    pipe.outputNode = traa(sp.getTextureNode('output'), sp.getTextureNode('depth'), sp.getTextureNode('velocity'), cam);
+    const step = () => { r._nodes.nodeFrame.update(); pipe.render(); };
+
+    for (let i = 0; i < 10; i++) { step(); await raf(); }
+    await shared.device.queue.onSubmittedWorkDone();
+    const refData = grabShot(canvas);
+
+    ball.visible = true;
+    for (let i = 0; i < 10; i++) { step(); await raf(); }
+    for (let i = 0; i < 24; i++) { ball.position.set(-3 + i * 0.2, 0, 0); step(); await raf(); }
+    await shared.device.queue.onSubmittedWorkDone();
+    const curData = grabShot(canvas);
+    const ndc = ball.position.clone().project(cam);
+    const ghostPixels = countGhosts(refData, curData, (ndc.x * 0.5 + 0.5) * W, (0.5 - ndc.y * 0.5) * H);
+
+    const draw = (f) => { ball.position.set(-3 + ((f % 48) * 0.125), 0, 0); step(); };
+    await counter.warmUp(shared.device.queue, draw, warmMs);
+    const timed = await measureLoop(shared.device.queue, draw, opts);
+
+    pipe.dispose(); chk.dispose(); bgGeo.dispose(); bgMat.dispose(); ballGeo.dispose(); ballMat.dispose(); r.dispose();
+    return { ok: true, engine, ghostPixels, ...timed };
   },
 
   clearActive,
@@ -1079,217 +1545,435 @@ window.__benchReady = true;
 </body></html>`;
 
 // ============================================================================
-// 3. Ephemeral HTTP Server + Headless Chrome CDP Harness
+// 5. ABBA Interleaved Runner & Aggregation Helpers
 // ============================================================================
-const threeBundleJs = await bundleThree();
+function extractMetric(runResult, viewKey = null) {
+  if (!runResult?.ok) return null;
+  const v = viewKey ? runResult.views?.[viewKey] : runResult;
+  if (!v) return null;
+  return {
+    wall: v.wallMsPerFrame,
+    cpu: v.cpuMsPerFrame ?? null,
+    gpu: v.gpuMsPerFrame ?? null,
+    rafP50: v.raf?.p50 ?? null,
+    rafP95: v.raf?.p95 ?? null,
+    rafP99: v.raf?.p99 ?? null,
+    vram: runResult.vram ?? null,
+    ghostPixels: runResult.ghostPixels ?? null,
+  };
+}
 
-const server = await serve({ pages: { '/__bench.html': BENCH_HTML, '/__three_r187.mjs': threeBundleJs } });
-const chrome = await openChrome({ cpu: CPU });
+function buildPairedRow(id, gList, tList, { viewKey = null, extra = {} } = {}) {
+  const gMetrics = gList.map((r) => extractMetric(r, viewKey)).filter(Boolean);
+  const tMetrics = tList.map((r) => extractMetric(r, viewKey)).filter(Boolean);
+  const n = Math.min(gMetrics.length, tMetrics.length);
+  if (!n) {
+    const err = gList.find((r) => r && !r.ok)?.error || gList.find((r) => r && !r.ok)?.gpuError
+      || tList.find((r) => r && !r.ok)?.error || tList.find((r) => r && !r.ok)?.gpuError || 'no valid samples';
+    return { id, ok: false, error: err, ...extra };
+  }
+
+  const wall = aggregatePairedMetric(tMetrics.slice(0, n).map((m) => m.wall), gMetrics.slice(0, n).map((m) => m.wall));
+  const cpuT = tMetrics.slice(0, n).map((m) => m.cpu), cpuG = gMetrics.slice(0, n).map((m) => m.cpu);
+  const cpu = cpuT.every((v) => v > 0) && cpuG.every((v) => v > 0) ? aggregatePairedMetric(cpuT, cpuG) : null;
+  const gpuT = tMetrics.slice(0, n).map((m) => m.gpu), gpuG = gMetrics.slice(0, n).map((m) => m.gpu);
+  const gpuAgg = gpuT.every((v) => v > 0) && gpuG.every((v) => v > 0) ? aggregatePairedMetric(gpuT, gpuG) : null;
+  const rafP50G = summarize(gMetrics.map((m) => m.rafP50));
+  const rafP95G = summarize(gMetrics.map((m) => m.rafP95));
+  const rafP99G = summarize(gMetrics.map((m) => m.rafP99));
+  const rafP50T = summarize(tMetrics.map((m) => m.rafP50));
+  const rafP95T = summarize(tMetrics.map((m) => m.rafP95));
+  const rafP99T = summarize(tMetrics.map((m) => m.rafP99));
+
+  const round2 = (v) => (v == null ? null : Number(v.toFixed(2)));
+  const round3 = (v) => (v == null ? null : Number(v.toFixed(3)));
+  const roundCi = (ci) => (ci ? [Number(ci[0].toFixed(2)), Number(ci[1].toFixed(2))] : null);
+
+  return {
+    id,
+    ok: true,
+    runs: n,
+    gelatinMs: round3(wall.gelatin.median),
+    gelatinIqrMs: round3(wall.gelatin.iqr),
+    gelatinP95Ms: round3(wall.gelatin.p95),
+    gelatinP99Ms: round3(wall.gelatin.p99),
+    threeMs: round3(wall.three.median),
+    threeIqrMs: round3(wall.three.iqr),
+    threeP95Ms: round3(wall.three.p95),
+    threeP99Ms: round3(wall.three.p99),
+    wallRatio: round2(wall.medianRatio),
+    wallRatioOfMedians: round2(wall.ratioOfMedians),
+    wallCi95: roundCi(wall.ci95),
+    gelatinCpuMs: round3(cpu?.gelatin.median),
+    threeCpuMs: round3(cpu?.three.median),
+    cpuRatio: round2(cpu?.medianRatio),
+    cpuCi95: roundCi(cpu?.ci95),
+    gelatinGpuMs: round3(gpuAgg?.gelatin.median),
+    threeGpuMs: round3(gpuAgg?.three.median),
+    gpuRatio: round2(gpuAgg?.medianRatio),
+    gpuCi95: roundCi(gpuAgg?.ci95),
+    gelatinRafP50: round3(rafP50G.median),
+    gelatinRafP95: round3(rafP95G.median),
+    gelatinRafP99: round3(rafP99G.median),
+    threeRafP50: round3(rafP50T.median),
+    threeRafP95: round3(rafP95T.median),
+    threeRafP99: round3(rafP99T.median),
+    ...extra,
+  };
+}
+
+async function runABBA(runs, runG, runT) {
+  const gResults = [];
+  const tResults = [];
+  const pairs = abbaPairs(runs);
+  for (let i = 0; i < pairs.length; i++) {
+    for (const who of pairs[i]) {
+      if (who === 'gelatin') gResults.push(await runG(i));
+      else tResults.push(await runT(i));
+    }
+  }
+  return { gResults, tResults };
+}
+
+// ============================================================================
+// 6. Ephemeral HTTP Server (COOP/COEP for ~5us harness timers, Policy R2) + Chrome
+// ============================================================================
+const threePages = await buildThreeVirtualFiles();
+const server = await serve({
+  coopCoep: true,
+  pages: {
+    '/__bench.html': BENCH_HTML,
+    '/__firstframe.html': FIRST_FRAME_HTML,
+    ...threePages,
+  },
+});
+
+const benchUrl = `${server.url}__bench.html?w=${WIDTH}&h=${HEIGHT}&ts=${TIMESTAMPS ? 1 : 0}&baseline=${FORCE_BASELINE ? 1 : 0}&cpu=${CPU ? 1 : 0}${CPU ? '&rocks=20&grass=500' : ''}`;
+const runOpts = { windowMs: WINDOW_MS, frames: MIN_FRAMES, doRaf: DO_RAF };
+
+const rows = {};
+let gpuInfo = null;
+let preprocess = null;
+const ladder = {};
+let scene2 = null;
+let shadows = null;
+let city = null;
+let moving = null;
+let edits = null;
+let firstFrame = null;
+let taa = null;
+let consoleErrors = [];
+let consoleWarnings = [];
+
+const chrome = await openChrome({
+  cpu: CPU, width: WIDTH, height: HEIGHT, uncapped: true,
+  developerFeatures: TIMESTAMPS, lockLabel: 'bench:gpu',
+});
 
 try {
   const snap = (filename) => chrome.screenshot(path.join(SHOTS_DIR, filename));
   const run = (name, ...args) => chrome.evaluate(`window.__bench.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
-  // A speed means nothing when the picture is empty, so a screenshot with hardly any difference in brightness is a failure.
+
+  // Single getImageData(0, 0, 64, 36) call (replaces the old 2,304x getImageData(x, y, 1, 1) loop!)
   const filled = (filename) => chrome.evaluate(`(async () => {
     const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,${fs.readFileSync(path.join(SHOTS_DIR, filename)).toString('base64')}')).blob());
-    const c = new OffscreenCanvas(64, 36).getContext('2d', { willReadFrequently: true }); c.drawImage(bitmap, 0, 0, 64, 36);
-    const light = Array.from({ length: 64 * 36 }, (_, i) => Math.max(...c.getImageData(i % 64, Math.floor(i / 64), 1, 1).data.subarray(0, 3)));
-    return Math.max(...light) - Math.min(...light) > 40;
+    const c = new OffscreenCanvas(64, 36).getContext('2d', { willReadFrequently: true });
+    c.drawImage(bitmap, 0, 0, 64, 36);
+    const d = c.getImageData(0, 0, 64, 36).data;
+    let lo = 255, hi = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const v = Math.max(d[i], d[i + 1], d[i + 2]);
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    return hi - lo > 40;
   })()`);
-  // A test leaves its last picture up when it is given a name for a screenshot.
+
   const shoot = async (filename, result) => {
-    if (result.ok) { await snap(filename); if (!await filled(filename)) Object.assign(result, { ok: false, error: `${filename} is empty, so the times mean nothing` }); }
+    if (result?.ok) {
+      await snap(filename);
+      if (!await filled(filename)) Object.assign(result, { ok: false, error: `${filename} is empty, so the times mean nothing` });
+    }
     await run('clearActive');
     return result;
   };
 
-  await chrome.goto(`${server.url}__bench.html${CPU ? '?rocks=20&grass=500' : ''}`, 'window.__benchReady');
-  const gpuInfo = await run('getGpuInfo');
-  const preprocess = PARTS.has('build') ? await run('benchPreprocessBuild') : null;
+  await chrome.goto(benchUrl, 'window.__benchReady', 120000);
+  gpuInfo = await run('getGpuInfo');
 
-  // --- Benchmark 1: Multi-Scale Nanite Stress Ladder ---
-  const ladder = {};
+  // --- P-14: Preprocess Build (NO pre-warmed Three.js WASM before tColdT0) ---
+  if (PARTS.has('build')) {
+    preprocess = await run('benchPreprocessBuild', Math.max(3, RUNS));
+    const agg = aggregatePairedMetric(preprocess.threejs.samples, preprocess.gelatin4.samples);
+    rows['P-14'] = {
+      id: 'P-14', ok: true, runs: agg.n,
+      gelatinMs: preprocess.gelatin4.medianMs, threeMs: preprocess.threejs.medianMs,
+      gelatinColdMs: preprocess.gelatin4.coldMs, threeColdMs: preprocess.threejs.coldMs,
+      gelatinWasmLoaded: preprocess.gelatin4.wasmLoaded,
+      wallRatio: Number(agg.medianRatio.toFixed(2)),
+      wallCi95: agg.ci95.map((x) => Number(x.toFixed(2))),
+    };
+  }
+
+  // --- Benchmark 1: Multi-Scale Nanite Stress Ladder (ABBA interleaved) ---
   if (PARTS.has('ladder')) {
-    const gelatin4Matched = await run('runGelatinMeshletTier', '2M', { cinema: false, frames: FRAMES, captureView: 'mid' });
-    if (gelatin4Matched.ok) {
-      await snap('bench-2m-gelatin-beauty.png');
-      await chrome.evaluate(`window.__setGelatinViz('clusters')`);
+    const tierIds = SKIP_10B ? ['2M', '25M', '100M', '500M', '1B'] : ['2M', '25M', '100M', '500M', '1B', '10B'];
+    for (const tier of tierIds) {
+      const slug = tier.toLowerCase();
+      const capView = tier === '2M' ? 'mid' : 'overview';
+      const { gResults, tResults } = await runABBA(
+        RUNS,
+        async (i) => {
+          const r = await run('runGelatinMeshletTier', tier, { ...runOpts, cinema: false, captureView: i === 0 ? capView : null });
+          if (i === 0) {
+            if (tier === '2M' && r.ok) {
+              await snap('bench-2m-gelatin-beauty.png');
+              await chrome.evaluate(`window.__setGelatinViz('clusters')`);
+              await shoot('bench-2m-gelatin-clusters.png', r);
+            } else {
+              await shoot(`bench-${slug}-gelatin.png`, r);
+            }
+          }
+          return r;
+        },
+        async (i) => {
+          const r = await run('runThreeMeshletTier', tier, { ...runOpts, occlusionCulling: false, captureView: i === 0 ? capView : null });
+          if (i === 0) {
+            if (tier === '2M' && r.ok) {
+              await snap('bench-2m-three-beauty.png');
+              await chrome.evaluate('window.__setThreeDebug(true)');
+              await shoot('bench-2m-three-clusters.png', r);
+            } else {
+              await shoot(`bench-${slug}-three.png`, r);
+            }
+          }
+          return r;
+        },
+      );
+      ladder[tier] = { gelatin4Matched: gResults[0], threeOccOff: tResults[0], runs: { gelatin: gResults, three: tResults } };
+      if (tier === '2M') {
+        rows['P-13'] = buildPairedRow('P-13', gResults, tResults, { viewKey: 'close' });
+        rows['P-07'] = buildPairedRow('P-07', gResults, tResults, { viewKey: 'mid' });
+        rows['P-06'] = buildPairedRow('P-06', gResults, tResults, { viewKey: 'far' });
+      } else {
+        const map = { '25M': 'P-11', '100M': 'P-09', '500M': 'P-04', '1B': 'P-02', '10B': 'P-03' };
+        rows[map[tier]] = buildPairedRow(map[tier], gResults, tResults, { viewKey: 'overview' });
+      }
     }
-    await shoot('bench-2m-gelatin-clusters.png', gelatin4Matched);
-    const gelatin4Cinema = await run('runGelatinMeshletTier', '2M', { cinema: true, frames: FRAMES });
-    const threeOccOn = await run('runThreeMeshletTier', '2M', { occlusionCulling: true, frames: FRAMES, captureView: 'mid' });
-    if (threeOccOn.ok) {
-      await snap('bench-2m-three-beauty.png');
-      await chrome.evaluate('window.__setThreeDebug(true)');
-    }
-    await shoot('bench-2m-three-clusters.png', threeOccOn);
-    ladder['2M'] = { gelatin4Matched, gelatin4Cinema, threeOccOn, threeOccOff: await run('runThreeMeshletTier', '2M', { occlusionCulling: false, frames: FRAMES }) };
+  }
 
-    for (const tier of ['25M', '100M', '500M', '1B', '10B']) {
-      const captureView = 'overview', slug = tier.toLowerCase();
-      ladder[tier] = {
-        gelatin4Matched: await shoot(`bench-${slug}-gelatin.png`, await run('runGelatinMeshletTier', tier, { cinema: false, frames: FRAMES, captureView })),
-        threeOccOn: await shoot(`bench-${slug}-three.png`, await run('runThreeMeshletTier', tier, { occlusionCulling: true, frames: FRAMES, captureView })),
-        threeOccOff: await run('runThreeMeshletTier', tier, { occlusionCulling: false, frames: FRAMES }),
+  // --- Benchmark 2: Matched Scene (P-08 effects ON, P-12 effects OFF [R4]) ---
+  if (PARTS.has('scene2')) {
+    const post = await runABBA(
+      RUNS,
+      async (i) => {
+        const r = await run('runScene2Gelatin', true, { ...runOpts, keepForCapture: i === 0 });
+        if (i === 0) await shoot('bench-scene2-gelatin-post.png', r);
+        return r;
+      },
+      async (i) => {
+        const r = await run('runScene2Three', true, true, { ...runOpts, keepForCapture: i === 0 });
+        if (i === 0) await shoot('bench-scene2-three-post.png', r);
+        return r;
+      },
+    );
+    const noPost = await runABBA(
+      RUNS,
+      () => run('runScene2Gelatin', false, runOpts),
+      () => run('runScene2Three', true, false, runOpts),
+    );
+    scene2 = {
+      withPostEffects: { gelatin4: post.gResults[0], threeTuned: post.tResults[0], runs: post },
+      noPostEffects: { gelatin4: noPost.gResults[0], threeTuned: noPost.tResults[0], runs: noPost },
+    };
+    rows['P-08'] = buildPairedRow('P-08', post.gResults, post.tResults);
+    rows['P-12'] = buildPairedRow('P-12', noPost.gResults, noPost.tResults);
+  }
+
+  // --- Benchmark 3 (P-15 & P-25 VRAM): 25M Shadowed + Textured Meshlets ---
+  if (PARTS.has('shadows')) {
+    const sh = await runABBA(
+      RUNS,
+      async (i) => {
+        const r = await run('runGelatinMeshletTier', '25M', { ...runOpts, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
+        if (i === 0) await shoot('bench-25m-shadow-tex-gelatin.png', r);
+        return r;
+      },
+      async (i) => {
+        const r = await run('runThreeMeshletTier', '25M', { ...runOpts, occlusionCulling: false, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
+        if (i === 0) await shoot('bench-25m-shadow-tex-three.png', r);
+        return r;
+      },
+    );
+    shadows = { gelatin4: sh.gResults[0], threejs: sh.tResults[0], runs: sh };
+    rows['P-15'] = buildPairedRow('P-15', sh.gResults, sh.tResults, { viewKey: 'overview' });
+
+    // P-25: Neutral hookGpu() VRAM accounting (asset VRAM vs total peak VRAM reported separately!)
+    const gVram = sh.gResults.find((r) => r?.ok && r.vram)?.vram;
+    const tVram = sh.tResults.find((r) => r?.ok && r.vram)?.vram;
+    if (gVram && tVram && gVram.peakTotalMB > 0 && tVram.peakTotalMB > 0) {
+      rows['P-25'] = {
+        id: 'P-25', ok: true,
+        gelatinAssetMB: gVram.peakAssetMB, gelatinTotalMB: gVram.peakTotalMB, gelatinRenderTargetMB: gVram.peakRenderTargetMB,
+        threeAssetMB: tVram.peakAssetMB, threeTotalMB: tVram.peakTotalMB, threeRenderTargetMB: tVram.peakRenderTargetMB,
+        assetRatio: Number((tVram.peakAssetMB / Math.max(0.01, gVram.peakAssetMB)).toFixed(2)),
+        totalRatio: Number((tVram.peakTotalMB / Math.max(0.01, gVram.peakTotalMB)).toFixed(2)),
       };
     }
   }
 
-  // --- Benchmark 2: the matched scene (terrain, rocks, grass) ---
-  const scene2 = !PARTS.has('scene2') ? null : {
-    withPostEffects: {
-      gelatin4: await shoot('bench-scene2-gelatin-post.png', await run('runScene2Gelatin', true, FRAMES, { keepForCapture: true })),
-      threeTuned: await shoot('bench-scene2-three-post.png', await run('runScene2Three', true, true, FRAMES, { keepForCapture: true })),
-      threeUntuned: await run('runScene2Three', false, true, FRAMES),
-    },
-    noPostEffects: {
-      gelatin4: await run('runScene2Gelatin', false, FRAMES),
-      threeTuned: await run('runScene2Three', true, false, FRAMES),
-      threeUntuned: await run('runScene2Three', false, false, FRAMES),
-    },
-  };
-
-  // --- Benchmark 3: shadowed and textured PBR meshlets, 25M triangles, on both sides ---
-  const shadows = !PARTS.has('shadows') ? null : {
-    gelatin4: await shoot('bench-25m-shadow-tex-gelatin.png', await run('runGelatinMeshletTier', '25M', { cinema: false, shadows: true, textured: true, frames: FRAMES, captureView: 'overview' })),
-    threejs: await shoot('bench-25m-shadow-tex-three.png', await run('runThreeMeshletTier', '25M', { occlusionCulling: false, shadows: true, textured: true, frames: FRAMES, captureView: 'overview' })),
-  };
-
-  // --- Benchmark 4: 25M triangles behind a wall, Hi-Z off and on ---
-  const city = !PARTS.has('city') ? null : { hizOff: await run('runOccludedCityGelatin', false, FRAMES), hizOn: await run('runOccludedCityGelatin', true, FRAMES) };
-
-  const consoleErrors = chrome.logs.filter((l) => l.type !== 'warning').map((l) => l.text);
-  const consoleWarnings = chrome.logs.filter((l) => l.type === 'warning').map((l) => l.text);
-  const report = {
-    timestamp: new Date().toISOString(),
-    resolution: '1280x720',
-    gpu: gpuInfo,
-    softwareRendering: CPU,
-    preprocessBuild: preprocess,
-    benchmark1_naniteLadder: ladder,
-    benchmark2_matchedScene: scene2,
-    benchmark3_shadowedTexturedMeshlets25M: shadows,
-    benchmark4_occludedCity25M: city,
-    consoleErrors,
-    consoleWarnings,
-  };
-
-  const reportPath = path.join(DIST_DIR, CPU ? 'gpu-bench-report-cpu.json' : 'gpu-bench-report.json');
-  fs.mkdirSync(DIST_DIR, { recursive: true });
-  fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
-
-  // ==========================================================================
-  // Formatted Terminal Summary
-  // ==========================================================================
-  const hr = '═'.repeat(104);
-  const sub = '─'.repeat(104);
-  console.log(`\n${hr}`);
-  console.log(`  GELATIN 4 vs THREE.JS r187 — ${CPU ? 'SOFTWARE RENDERING, TIMES MEAN NOTHING' : 'REAL HARDWARE WEBGPU HEAD-TO-HEAD BENCHMARK'} (1280x720 · Uncapped GPU)`);
-  console.log(`  GPU: ${gpuInfo.vendor} / ${gpuInfo.architecture} / ${gpuInfo.description || gpuInfo.device}`);
-  console.log(hr);
-
-  if (preprocess) {
-  console.log(`\n1. COLD MESHLET + MULTI-LOD PREPROCESS BUILD (${preprocess.sourceTriangles.toLocaleString()} tris, identical sculpture mesh)`);
-  console.log(`   Gelatin 4 buildMeshletHierarchy (${preprocess.gelatin4.lodLevels} LODs, ${preprocess.gelatin4.totalMeshlets} clusters): cold=${preprocess.gelatin4.coldMs} ms  median=${preprocess.gelatin4.medianMs} ms`);
-  console.log(`   Three.js r187 createMeshlets    (${preprocess.threejs.lodLevels} LODs, ${preprocess.threejs.totalMeshlets} clusters): cold=${preprocess.threejs.coldMs} ms  median=${preprocess.threejs.medianMs} ms`);
-  console.log(`   -> three.js time / gelatin time: ${preprocess.coldSpeedup} cold, ${preprocess.medianSpeedup} warm (above 1, gelatin is quicker)`);
-
+  // --- Benchmark 4 (P-17): Occluded City 25M (Gelatin vs Three.js, Hi-Z ON) ---
+  if (PARTS.has('city')) {
+    const hizOn = await runABBA(
+      RUNS,
+      () => run('runOccludedCityGelatin', true, runOpts),
+      () => run('runOccludedCityThree', true, runOpts),
+    );
+    const hizOffG = await run('runOccludedCityGelatin', false, { ...runOpts, doRaf: false });
+    const hizOffT = await run('runOccludedCityThree', false, { ...runOpts, doRaf: false });
+    city = { hizOn: hizOn.gResults[0], threeHizOn: hizOn.tResults[0], hizOff: hizOffG, threeHizOff: hizOffT, runs: hizOn };
+    rows['P-17'] = buildPairedRow('P-17', hizOn.gResults, hizOn.tResults);
   }
 
-  if (PARTS.has('ladder')) {
-  console.log(`\n2. BENCHMARK 1 — MULTI-SCALE NANITE STRESS LADDER (4x MSAA, lodThreshold=1.5, uncapped onSubmittedWorkDone)`);
-  console.log(sub);
-  console.log(`   [Tier 1 — 2,007,040 Tris (16 instances, 4x4 gallery)]`);
-  console.log(`   ${'View'.padEnd(10)} ${'Gelatin4 Direct'.padStart(18)} ${'Gelatin4 Cinema'.padStart(18)} ${'Three r187 OccON'.padStart(18)} ${'Three r187 OccOFF'.padStart(18)} ${'G4 Cull %'.padStart(12)}`);
-  for (const v of ['close', 'mid', 'far']) {
-    const gd = ladder['2M'].gelatin4Matched.views?.[v];
-    const gc = ladder['2M'].gelatin4Cinema.views?.[v];
-    const to = ladder['2M'].threeOccOn.views?.[v];
-    const tf = ladder['2M'].threeOccOff.views?.[v];
-    const fmt = (x) => (x ? `${x.wallMsPerFrame.toFixed(2)}ms (${Math.round(x.uncappedFps)}fps)` : 'ERR');
-    console.log(
-      `   ${v.padEnd(10)} ${fmt(gd).padStart(18)} ${fmt(gc).padStart(18)} ${fmt(to).padStart(18)} ${fmt(tf).padStart(18)} ${(gd ? gd.stats.cullPercent + '%' : '-').padStart(12)}`,
-    );
-    if (gd?.stats) {
-      const s = gd.stats;
-      console.log(`      G4 readStats(${v}): total=${s.totalClusters.toLocaleString()} vis=${s.visibleClusters.toLocaleString()} visTris=${s.visibleTriangles.toLocaleString()} cull=${s.cullPercent}% lods=${JSON.stringify(s.perLodVisible)} | Three info: clusters=${to?.pipelineInfo?.clusters ?? 0} tris=${to?.pipelineInfo?.triangles ?? 0}`);
+  // --- Benchmark 5: P-10 (One Ball [R4]), P-01 (1k Moving), P-05 (256 Lights), P-23 (10k Moving) ---
+  if (PARTS.has('moving')) {
+    moving = {};
+    for (const id of ['P-10', 'P-01', 'P-05', 'P-23']) {
+      const res = await runABBA(
+        RUNS,
+        () => run('runMovingOrLightScene', id, 'gelatin', runOpts),
+        () => run('runMovingOrLightScene', id, 'three', runOpts),
+      );
+      moving[id] = res;
+      rows[id] = buildPairedRow(id, res.gResults, res.tResults);
     }
   }
 
-  console.log(`\n   [Stress Ladder Overview: 2M -> 25M -> 100M -> 500M -> 1B -> 10B Triangles]`);
-  console.log(`   ${'Tier'.padEnd(8)} ${'Source Tris'.padStart(16)} ${'Gelatin4 Direct'.padStart(20)} ${'Three r187 OccON'.padStart(20)} ${'Three r187 OccOFF'.padStart(20)} ${'G4 Vis / Cull'.padStart(18)}`);
-  for (const tk of ['2M', '25M', '100M', '500M', '1B', '10B']) {
-    const vk = tk === '2M' ? 'mid' : 'overview';
-    const g = ladder[tk].gelatin4Matched;
-    const tOn = ladder[tk].threeOccOn;
-    const tOff = ladder[tk].threeOccOff;
-    const fmtRes = (r) => {
-      if (!r?.ok) return `FAIL: ${(r?.gpuError || r?.error || 'err').slice(0, 14)}`;
-      const v = r.views?.[vk];
-      return v ? `${v.wallMsPerFrame.toFixed(2)}ms (${Math.round(v.uncappedFps)}fps)` : 'N/A';
-    };
-    const gs = g?.ok ? g.views?.[vk]?.stats : null;
-    const gInfo = gs ? `${gs.visibleClusters.toLocaleString()} (${gs.cullPercent}%)` : (g?.gpuError || g?.error || 'FAIL').slice(0, 18);
-    console.log(
-      `   ${tk.padEnd(8)} ${(g?.sourceTriangles ?? 0).toLocaleString().padStart(16)} ${fmtRes(g).padStart(20)} ${fmtRes(tOn).padStart(20)} ${fmtRes(tOff).padStart(20)} ${gInfo.padStart(18)}`,
-    );
-  }
-
-  }
-
-  if (scene2) {
-  console.log(`\n3. BENCHMARK 2 — MATCHED SCENE (129x129 Terrain + ${CPU ? '20 Rocks + 500' : '400 Rocks + 25,000'} Grass = ${scene2.withPostEffects.gelatin4.sceneStats?.totalTris.toLocaleString()} Tris)`);
-  console.log(sub);
-  for (const [label, grp] of [['WITH POST EFFECTS ON', scene2.withPostEffects], ['NO POST EFFECTS', scene2.noPostEffects]]) {
-    console.log(`   [${label}]`);
-    const rows = [
-      ['Gelatin 4 WebGPU (400 naive rocks -> auto-inst)', grp.gelatin4],
-      ['Three.js r187 WebGPU (tuned: InstancedMesh)', grp.threeTuned],
-      ['Three.js r187 WebGPU (untuned: 400 Mesh rocks)', grp.threeUntuned],
-    ];
-    for (const [name, r] of rows) {
-      const stat = r.ok
-        ? `${r.wallMsPerFrame.toFixed(3).padStart(7)} ms/frame (${String(Math.round(r.uncappedFps)).padStart(4)} FPS)  frames=${r.frames}  draws=${r.drawCalls}`
-        : `FAIL: ${r.gpuError || r.error}`;
-      console.log(`     ${name.padEnd(48)} ${stat}`);
+  // --- Benchmark 6 (P-18..P-22): 5 Live-Edit Costs vs Three.js Counterparts ---
+  if (PARTS.has('edits')) {
+    edits = {};
+    const iters = QUICK ? 6 : 12;
+    for (const id of ['P-18', 'P-19', 'P-20', 'P-21', 'P-22']) {
+      const res = await runABBA(
+        RUNS,
+        () => run('runLiveEdit', id, 'gelatin', iters),
+        () => run('runLiveEdit', id, 'three', iters),
+      );
+      edits[id] = res;
+      rows[id] = buildPairedRow(id, res.gResults, res.tResults);
     }
   }
 
+  // --- Benchmark 8 (P-27): Moving Object under TAA on Textured Background ---
+  if (PARTS.has('taa')) {
+    const res = await runABBA(
+      RUNS,
+      () => run('runTaaTextured', 'gelatin', runOpts),
+      () => run('runTaaTextured', 'three', runOpts),
+    );
+    taa = res;
+    rows['P-27'] = buildPairedRow('P-27', res.gResults, res.tResults, {
+      extra: {
+        gelatinGhostPixels: res.gResults[0]?.ghostPixels ?? null,
+        threeGhostPixels: res.tResults[0]?.ghostPixels ?? null,
+      },
+    });
   }
 
-  if (shadows) {
-  const { gelatin4: b3Gelatin, threejs: b3Three } = shadows;
-  console.log(`\n4. BENCHMARK 3 — SHADOWED + TEXTURED PBR MESHLETS (25.1M Tris, Shadows + PBR Textures ON on BOTH)`);
-  console.log(sub);
-  const g3v = b3Gelatin.ok ? b3Gelatin.views?.overview : null;
-  const t3v = b3Three.ok ? b3Three.views?.overview : null;
-  console.log(`   Gelatin 4 (two sun shadow maps, one picture)        ${g3v ? `${g3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(g3v.uncappedFps)}fps) visClusters=${g3v.stats.visibleClusters}` : 'FAIL: ' + (b3Gelatin.gpuError || b3Gelatin.error)}`);
-  console.log(`   Three.js r187 (one shadow map, one picture)        ${t3v ? `${t3v.wallMsPerFrame.toFixed(2)}ms (${Math.round(t3v.uncappedFps)}fps) clusters=${t3v.pipelineInfo.clusters}` : 'FAIL: ' + (b3Three.gpuError || b3Three.error)}`);
-
-  }
-
-  if (city) {
-  const { hizOff: b4Off, hizOn: b4On } = city;
-  console.log(`\n5. BENCHMARK 4 — OCCLUDED CITY (25.1M Tris behind foreground wall · GPU Hi-Z Occlusion Culling)`);
-  console.log(sub);
-  console.log(`   Gelatin 4 Hi-Z OFF                                ${b4Off.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4Off.uncappedFps)}fps)  visClusters=${b4Off.stats.visibleClusters}  occluded=${b4Off.stats.culledOcclusion}`);
-  console.log(`   Gelatin 4 Hi-Z ON                                 ${b4On.wallMsPerFrame.toFixed(2)}ms (${Math.round(b4On.uncappedFps)}fps)  visClusters=${b4On.stats.visibleClusters}  occluded=${b4On.stats.culledOcclusion}`);
-
-  }
-
-  console.log(`\n   Report written: ${reportPath}`);
-  console.log(`   Screenshots:    ${SHOTS_DIR}`);
-  console.log(`   Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
-  for (const text of new Set([...consoleErrors, ...consoleWarnings])) console.log(`     ${text}`);
-  // Both engines hold a failed test back as { ok: false }, so that one does not hide the rest.
-  const failed = [];
-  const walk = (o, at) => { if (o && typeof o === 'object') { if (o.ok === false) failed.push(`${at}: ${o.gpuError || o.error}`); else for (const [k, v] of Object.entries(o)) walk(v, `${at}/${k}`); } };
-  walk({ ladder, scene2, shadows, city }, '');
-  for (const f of failed) console.error(`   FAILED ${f}`);
-  for (const e of consoleErrors) console.error(`   ERROR ${e}`);
-  if (failed.length || consoleErrors.length) process.exitCode = 1;
-  console.log(`${hr}\n`);
+  consoleErrors = chrome.logs.filter((l) => l.type !== 'warning').map((l) => l.text);
+  consoleWarnings = chrome.logs.filter((l) => l.type === 'warning').map((l) => l.text);
 } finally {
   await chrome.close();
-  server.close();
 }
+
+// --- Benchmark 7 (P-16a Cold vs P-16b Warm First Frame) — runs sequentially under our GPU mutex! ---
+if (PARTS.has('firstframe') && !CPU) {
+  const ffRuns = QUICK ? 2 : RUNS;
+  const runFirstFrameOnce = async (engine, { cold, userDataDir }) => {
+    const c = await openChrome({
+      cpu: false, width: WIDTH, height: HEIGHT, uncapped: true,
+      disableShaderCache: cold, userDataDir: cold ? null : userDataDir,
+      lockLabel: `bench:firstframe:${cold ? 'cold' : 'warm'}:${engine}`,
+    });
+    try {
+      await c.goto(`${server.url}__firstframe.html?engine=${engine}&w=${WIDTH}&h=${HEIGHT}`, 'window.__firstFrameDone', 60000);
+      return await c.evaluate('window.__firstFrameResult');
+    } finally {
+      await c.close();
+    }
+  };
+
+  // P-16a: Cold shader cache (fresh profile + disabled GPU shader disk cache every run)
+  const cold = await runABBA(
+    ffRuns,
+    () => runFirstFrameOnce('gelatin', { cold: true }),
+    () => runFirstFrameOnce('three', { cold: true }),
+  );
+
+  // P-16b: Warm shader cache (persistent profile warmed once per engine, then interleaved ABBA)
+  const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-warm-cache-'));
+  let warm = { gResults: [], tResults: [] };
+  try {
+    await runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir });
+    await runFirstFrameOnce('three', { cold: false, userDataDir: warmDir });
+    warm = await runABBA(
+      ffRuns,
+      () => runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir }),
+      () => runFirstFrameOnce('three', { cold: false, userDataDir: warmDir }),
+    );
+  } finally {
+    try { fs.rmSync(warmDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* temp warm profile cleanup */ }
+  }
+
+  firstFrame = { cold, warm };
+  const toWall = (list) => list.map((r) => (r?.ok ? { ok: true, wallMsPerFrame: r.mountToPixelMs, cpuMsPerFrame: r.mountToPixelMs } : r));
+  rows['P-16a'] = buildPairedRow('P-16a', toWall(cold.gResults), toWall(cold.tResults));
+  rows['P-16b'] = buildPairedRow('P-16b', toWall(warm.gResults), toWall(warm.tResults));
+}
+
+server.close();
+
+// ============================================================================
+// 7. Persist Report & Print Policy R4 Summary Table
+// ============================================================================
+const report = {
+  schemaVersion: 4,
+  timestamp: new Date().toISOString(),
+  resolution: `${WIDTH}x${HEIGHT}`,
+  runs: RUNS,
+  windowMs: WINDOW_MS,
+  doRaf: DO_RAF,
+  timestampsEnabled: TIMESTAMPS,
+  forceBaseline: FORCE_BASELINE,
+  softwareRendering: CPU,
+  threeVersion: gpuInfo?.threeRevision ? `r${gpuInfo.threeRevision}` : PINNED_THREE,
+  pinnedThree: PINNED_THREE,
+  gpu: gpuInfo,
+  rows,
+  preprocessBuild: preprocess,
+  benchmark1_naniteLadder: ladder,
+  benchmark2_matchedScene: scene2,
+  benchmark3_shadowedTexturedMeshlets25M: shadows,
+  benchmark4_occludedCity25M: city,
+  benchmark5_movingAndLights: moving,
+  benchmark6_liveEdits: edits,
+  benchmark7_firstFrame: firstFrame,
+  benchmark8_taaTextured: taa,
+  consoleErrors,
+  consoleWarnings,
+};
+
+const reportPath = path.resolve(ROOT, option('--out', path.join('dist', CPU ? 'gpu-bench-report-cpu.json' : 'gpu-bench-report.json')));
+fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
+
+const evaluation = evaluateGateReport(report, { rootDir: ROOT });
+console.log('\n' + formatGateMarkdown(evaluation, report));
+console.log(`Report written: ${reportPath}`);
+console.log(`Screenshots:    ${SHOTS_DIR}`);
+console.log(`Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
+for (const text of new Set([...consoleErrors, ...consoleWarnings])) console.log(`  ${text}`);
+
+const failedRows = Object.values(rows).filter((r) => r && r.ok === false);
+for (const f of failedRows) console.error(`FAILED ${f.id}: ${f.error}`);
+if (failedRows.length || consoleErrors.length) process.exitCode = 1;

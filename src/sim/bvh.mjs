@@ -1,19 +1,34 @@
-// A tree of boxes over triangles, so a query looks at a few of them instead of all. Meshes use it, and the static bodies of a world.
+// Binned-SAH (16-bin, Wald 2007) BVH over triangles with reentrant pooled traversal stacks,
+// immediate pop-pruning, tight local-frame capsule AABBs, and best-first closestPoint().
 
-import { HIT, KEPT, capsuleToTriangle, castOne, noHit, rayBox, rayTriangle, setHit, setRay, sweepShape } from './casts.mjs';
-import { checkNumber, reject } from './checks.mjs';
-import { VEC_A, VEC_B, max, min, toLocal } from './math.mjs';
-import { loadTriangle } from './shapes.mjs';
+import { HIT, KEPT, castOne, noHit, rayBox, rayTriangle, setHit, setRay, sweepCapsuleTriangle } from './casts.mjs';
+import { checkNumber, checkVector, reject } from './checks.mjs';
+import { VEC_A, VEC_B, hypot, max, min, sqrt, toLocal } from './math.mjs';
+import { TRI_BARY, TRI_POINT, closestOnTrianglePoints, loadTriangle } from './shapes.mjs';
 
-let stack = new Int32Array(64); // nodes still to visit
+const SAH_BINS = 16;
 
-const growStack = (size) => {
-  if (size > stack.length) {
-    const bigger = new Int32Array(max(size, stack.length * 2));
-    bigger.set(stack);
-    stack = bigger;
-  }
-};
+// Reentrant stack pool: each traversal checks out its own stack pair and returns it in `finally`.
+const STACK_POOL = [];
+function rentStacks() {
+  return STACK_POOL.length ? STACK_POOL.pop() : { nodes: new Int32Array(64), dists: new Float64Array(64) };
+}
+function ensureStackCap(st, needed) {
+  if (needed <= st.nodes.length) return;
+  const cap = max(needed, st.nodes.length * 2);
+  const n = new Int32Array(cap);
+  const d = new Float64Array(cap);
+  n.set(st.nodes);
+  d.set(st.dists);
+  st.nodes = n;
+  st.dists = d;
+}
+function releaseStacks(st) {
+  if (STACK_POOL.length < 16) STACK_POOL.push(st);
+}
+
+// WeakMap cache so calling closestPoint(mesh, p) repeatedly on raw MeshData builds the SAH BVH once.
+const MESH_BVH_CACHE = /* @__PURE__ */ new WeakMap();
 
 export function buildTrimeshBVH(positions, indices = null) {
   return buildBVH(readTriangles(positions, indices, 'buildTrimeshBVH()'));
@@ -37,8 +52,9 @@ export function readTriangles(positions, indices, who) {
 }
 
 /**
- * A node is a box and two numbers: its two child nodes, or for a leaf `-(first + 1)` and how many of `triOrder` it holds.
- * Each split is at the middle of the longest side.
+ * Build a flat 16-bin Surface Area Heuristic (SAH) BVH over triangles.
+ * Internal node: `bvhLeft[n] >= 0` & `bvhRight[n] >= 0` are child node indices.
+ * Leaf node: `bvhLeft[n] = -(start + 1)`, `bvhRight[n] = count` into `triOrder`.
  */
 export function buildBVH({ positions: points, indices: corners }) {
   const triCount = (corners.length / 3) | 0;
@@ -47,36 +63,193 @@ export function buildBVH({ positions: points, indices: corners }) {
   const bvhMax = new Float32Array(maxNodes * 3);
   const bvhLeft = new Int32Array(maxNodes);
   const bvhRight = new Int32Array(maxNodes);
-  const triOrder = Uint32Array.from({ length: triCount }, (_, i) => i);
+  const triOrder = new Uint32Array(triCount);
+
+  if (triCount === 0) {
+    bvhLeft[0] = -1;
+    return {
+      positions: points,
+      indices: corners,
+      triCount: 0,
+      nodeCount: 1,
+      triOrder,
+      bvhMin: bvhMin.subarray(0, 3),
+      bvhMax: bvhMax.subarray(0, 3),
+      bvhLeft: bvhLeft.subarray(0, 1),
+      bvhRight: bvhRight.subarray(0, 1),
+    };
+  }
+
+  // Precompute per-triangle AABBs and centroids once (O(N) flat arrays, zero per-node vertex indirection).
+  const triMin = new Float32Array(triCount * 3);
+  const triMax = new Float32Array(triCount * 3);
+  const triCent = new Float32Array(triCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    triOrder[t] = t;
+    const ti = t * 3;
+    const i0 = corners[ti] * 3, i1 = corners[ti + 1] * 3, i2 = corners[ti + 2] * 3;
+    const x0 = points[i0], y0 = points[i0 + 1], z0 = points[i0 + 2];
+    const x1 = points[i1], y1 = points[i1 + 1], z1 = points[i1 + 2];
+    const x2 = points[i2], y2 = points[i2 + 1], z2 = points[i2 + 2];
+    const mnX = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    const mnY = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    const mnZ = z0 < z1 ? (z0 < z2 ? z0 : z2) : (z1 < z2 ? z1 : z2);
+    const mxX = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    const mxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    const mxZ = z0 > z1 ? (z0 > z2 ? z0 : z2) : (z1 > z2 ? z1 : z2);
+    triMin[ti] = mnX; triMin[ti + 1] = mnY; triMin[ti + 2] = mnZ;
+    triMax[ti] = mxX; triMax[ti + 1] = mxY; triMax[ti + 2] = mxZ;
+    triCent[ti] = (mnX + mxX) * 0.5;
+    triCent[ti + 1] = (mnY + mxY) * 0.5;
+    triCent[ti + 2] = (mnZ + mxZ) * 0.5;
+  }
+
+  // Reusable per-build SAH bin scratch (zero heap allocations during recursion).
+  const binCount = new Int32Array(SAH_BINS);
+  const binMinX = new Float32Array(SAH_BINS);
+  const binMinY = new Float32Array(SAH_BINS);
+  const binMinZ = new Float32Array(SAH_BINS);
+  const binMaxX = new Float32Array(SAH_BINS);
+  const binMaxY = new Float32Array(SAH_BINS);
+  const binMaxZ = new Float32Array(SAH_BINS);
+  const leftArea = new Float32Array(SAH_BINS - 1);
+  const leftCount = new Int32Array(SAH_BINS - 1);
+
   let nodeCount = 0;
+
   function build(start, count) {
     const node = nodeCount++;
     const at = node * 3;
-    bvhMin.fill(Infinity, at, at + 3);
-    bvhMax.fill(-Infinity, at, at + 3);
-    for (let i = start; i < start + count; i++)
-      for (let triAt = triOrder[i] * 3, corner = 0; corner < 3; corner++) {
-        const pointAt = corners[triAt + corner] * 3;
-        for (let a = 0; a < 3; a++) {
-          bvhMin[at + a] = min(bvhMin[at + a], points[pointAt + a]);
-          bvhMax[at + a] = max(bvhMax[at + a], points[pointAt + a]);
-        }
-      }
-    if (count <= 4) {
+    let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
+    let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
+    let cMnX = Infinity, cMnY = Infinity, cMnZ = Infinity;
+    let cMxX = -Infinity, cMxY = -Infinity, cMxZ = -Infinity;
+
+    const end = start + count;
+    for (let i = start; i < end; i++) {
+      const ti = triOrder[i] * 3;
+      const a = triMin[ti], b = triMin[ti + 1], c = triMin[ti + 2];
+      const d = triMax[ti], e = triMax[ti + 1], f = triMax[ti + 2];
+      if (a < mnX) mnX = a; if (b < mnY) mnY = b; if (c < mnZ) mnZ = c;
+      if (d > mxX) mxX = d; if (e > mxY) mxY = e; if (f > mxZ) mxZ = f;
+      const cx = triCent[ti], cy = triCent[ti + 1], cz = triCent[ti + 2];
+      if (cx < cMnX) cMnX = cx; if (cy < cMnY) cMnY = cy; if (cz < cMnZ) cMnZ = cz;
+      if (cx > cMxX) cMxX = cx; if (cy > cMxY) cMxY = cy; if (cz > cMxZ) cMxZ = cz;
+    }
+    bvhMin[at] = mnX; bvhMin[at + 1] = mnY; bvhMin[at + 2] = mnZ;
+    bvhMax[at] = mxX; bvhMax[at + 1] = mxY; bvhMax[at + 2] = mxZ;
+
+    if (count <= 2) {
       bvhLeft[node] = -(start + 1);
       bvhRight[node] = count;
       return node;
     }
-    const dx = bvhMax[at] - bvhMin[at];
-    const dy = bvhMax[at + 1] - bvhMin[at + 1];
-    const dz = bvhMax[at + 2] - bvhMin[at + 2];
-    const axis = dx >= dy && dx >= dz ? 0 : dy >= dz ? 1 : 2;
-    const split = (bvhMin[at + axis] + bvhMax[at + axis]) * 1.5;
+
+    const ex = mxX - mnX, ey = mxY - mnY, ez = mxZ - mnZ;
+    const parentHalfArea = ex * ey + ey * ez + ez * ex;
+    const leafCost = parentHalfArea * count;
+
+    let bestAxis = -1;
+    let bestSplit = 0;
+    let bestCost = Infinity;
+
+    for (let axis = 0; axis < 3; axis++) {
+      const cMin = axis === 0 ? cMnX : axis === 1 ? cMnY : cMnZ;
+      const cMax = axis === 0 ? cMxX : axis === 1 ? cMxY : cMxZ;
+      const cExtent = cMax - cMin;
+      if (cExtent <= 1e-7) continue;
+
+      binCount.fill(0);
+      binMinX.fill(Infinity); binMinY.fill(Infinity); binMinZ.fill(Infinity);
+      binMaxX.fill(-Infinity); binMaxY.fill(-Infinity); binMaxZ.fill(-Infinity);
+
+      const scale = SAH_BINS / cExtent;
+      for (let i = start; i < end; i++) {
+        const ti = triOrder[i] * 3;
+        let bIdx = ((triCent[ti + axis] - cMin) * scale) | 0;
+        if (bIdx >= SAH_BINS) bIdx = SAH_BINS - 1;
+        else if (bIdx < 0) bIdx = 0;
+        binCount[bIdx]++;
+        const a = triMin[ti], b = triMin[ti + 1], c = triMin[ti + 2];
+        const d = triMax[ti], e = triMax[ti + 1], f = triMax[ti + 2];
+        if (a < binMinX[bIdx]) binMinX[bIdx] = a;
+        if (b < binMinY[bIdx]) binMinY[bIdx] = b;
+        if (c < binMinZ[bIdx]) binMinZ[bIdx] = c;
+        if (d > binMaxX[bIdx]) binMaxX[bIdx] = d;
+        if (e > binMaxY[bIdx]) binMaxY[bIdx] = e;
+        if (f > binMaxZ[bIdx]) binMaxZ[bIdx] = f;
+      }
+
+      // Left-to-right prefix areas & counts.
+      let lMnX = Infinity, lMnY = Infinity, lMnZ = Infinity;
+      let lMxX = -Infinity, lMxY = -Infinity, lMxZ = -Infinity;
+      let lCnt = 0;
+      for (let b = 0; b < SAH_BINS - 1; b++) {
+        if (binCount[b] > 0) {
+          lCnt += binCount[b];
+          if (binMinX[b] < lMnX) lMnX = binMinX[b];
+          if (binMinY[b] < lMnY) lMnY = binMinY[b];
+          if (binMinZ[b] < lMnZ) lMnZ = binMinZ[b];
+          if (binMaxX[b] > lMxX) lMxX = binMaxX[b];
+          if (binMaxY[b] > lMxY) lMxY = binMaxY[b];
+          if (binMaxZ[b] > lMxZ) lMxZ = binMaxZ[b];
+        }
+        leftCount[b] = lCnt;
+        if (lCnt > 0) {
+          const lx = lMxX - lMnX, ly = lMxY - lMnY, lz = lMxZ - lMnZ;
+          leftArea[b] = lx * ly + ly * lz + lz * lx;
+        } else {
+          leftArea[b] = 0;
+        }
+      }
+
+      // Right-to-left suffix sweep & SAH evaluation (C_trav = 0.25 * parentArea + C_isect = 1.0).
+      let rMnX = Infinity, rMnY = Infinity, rMnZ = Infinity;
+      let rMxX = -Infinity, rMxY = -Infinity, rMxZ = -Infinity;
+      let rCnt = 0;
+      const binWidth = cExtent / SAH_BINS;
+      for (let b = SAH_BINS - 1; b >= 1; b--) {
+        if (binCount[b] > 0) {
+          rCnt += binCount[b];
+          if (binMinX[b] < rMnX) rMnX = binMinX[b];
+          if (binMinY[b] < rMnY) rMnY = binMinY[b];
+          if (binMinZ[b] < rMnZ) rMnZ = binMinZ[b];
+          if (binMaxX[b] > rMxX) rMxX = binMaxX[b];
+          if (binMaxY[b] > rMxY) rMxY = binMaxY[b];
+          if (binMaxZ[b] > rMxZ) rMxZ = binMaxZ[b];
+        }
+        const lC = leftCount[b - 1];
+        if (lC > 0 && rCnt > 0) {
+          const rx = rMxX - rMnX, ry = rMxY - rMnY, rz = rMxZ - rMnZ;
+          const rArea = rx * ry + ry * rz + rz * rx;
+          const cost = 0.25 * parentHalfArea + lC * leftArea[b - 1] + rCnt * rArea;
+          if (cost < bestCost) {
+            bestCost = cost;
+            bestAxis = axis;
+            bestSplit = cMin + b * binWidth;
+          }
+        }
+      }
+    }
+
+    // Terminate early into a small leaf when SAH says splitting doesn't help (keeping leaves <= 8 tris).
+    if (bestAxis < 0 || (count <= 8 && bestCost >= leafCost)) {
+      if (count <= 8) {
+        bvhLeft[node] = -(start + 1);
+        bvhRight[node] = count;
+        return node;
+      }
+      // Large degenerate pile of coincident centroids: split evenly in half.
+      const middle = start + (count >> 1);
+      bvhLeft[node] = build(start, middle - start);
+      bvhRight[node] = build(middle, end - middle);
+      return node;
+    }
+
     let i = start;
-    let j = start + count - 1;
+    let j = end - 1;
     while (i <= j) {
-      const triAt = triOrder[i] * 3;
-      if (points[corners[triAt] * 3 + axis] + points[corners[triAt + 1] * 3 + axis] + points[corners[triAt + 2] * 3 + axis] < split) i++;
+      if (triCent[triOrder[i] * 3 + bestAxis] < bestSplit) i++;
       else {
         const swapped = triOrder[i];
         triOrder[i] = triOrder[j];
@@ -84,16 +257,13 @@ export function buildBVH({ positions: points, indices: corners }) {
         j--;
       }
     }
-    const middle = i > start && i < start + count ? i : start + (count >> 1);
+    const middle = i > start && i < end ? i : start + (count >> 1);
     bvhLeft[node] = build(start, middle - start);
-    bvhRight[node] = build(middle, start + count - middle);
+    bvhRight[node] = build(middle, end - middle);
     return node;
   }
-  if (triCount) build(0, triCount);
-  else {
-    bvhLeft[0] = -1;
-    nodeCount = 1;
-  }
+
+  build(0, triCount);
   return {
     positions: points,
     indices: corners,
@@ -107,81 +277,297 @@ export function buildBVH({ positions: points, indices: corners }) {
   };
 }
 
-/** Visit the leaves whose box passes `test` (0 or more, nearer ones first), until `onLeaf` returns false. */
-export function walkBVH(bvh, test, onLeaf) {
+/**
+ * Reentrant traversal visiting leaves whose box passes `test(node) >= 0` (nearer first) until `onLeaf` returns false.
+ * Optional `getLimit` allows pop-pruning when caller tightens the max distance during traversal.
+ */
+export function walkBVH(bvh, test, onLeaf, getLimit = null) {
   if (!bvh?.triCount) return;
   const { bvhLeft: left, bvhRight: right } = bvh;
-  let top = 0;
-  if (test(0) >= 0) stack[top++] = 0;
-  while (top > 0) {
-    const node = stack[--top];
-    const near = left[node];
-    if (near < 0) {
-      if (onLeaf(-near - 1, -near - 1 + right[node]) === false) return;
-    } else {
-      const far = right[node];
-      const nearAt = test(near);
-      const farAt = test(far);
-      growStack(top + 2);
-      if (nearAt >= 0 && farAt >= 0) {
-        stack[top++] = nearAt < farAt ? far : near;
-        stack[top++] = nearAt < farAt ? near : far;
-      } else if (nearAt >= 0) stack[top++] = near;
-      else if (farAt >= 0) stack[top++] = far;
+  const st = rentStacks();
+  try {
+    let top = 0;
+    const rootAt = test(0);
+    if (rootAt >= 0) {
+      st.nodes[0] = 0;
+      st.dists[0] = rootAt;
+      top = 1;
     }
+    while (top > 0) {
+      top--;
+      const node = st.nodes[top];
+      if (getLimit && st.dists[top] >= getLimit()) continue;
+      const near = left[node];
+      if (near < 0) {
+        if (onLeaf(-near - 1, -near - 1 + right[node]) === false) return;
+      } else {
+        const far = right[node];
+        const nearAt = test(near);
+        const farAt = test(far);
+        ensureStackCap(st, top + 2);
+        if (nearAt >= 0 && farAt >= 0) {
+          if (nearAt < farAt) {
+            st.nodes[top] = far; st.dists[top++] = farAt;
+            st.nodes[top] = near; st.dists[top++] = nearAt;
+          } else {
+            st.nodes[top] = near; st.dists[top++] = nearAt;
+            st.nodes[top] = far; st.dists[top++] = farAt;
+          }
+        } else if (nearAt >= 0) {
+          st.nodes[top] = near; st.dists[top++] = nearAt;
+        } else if (farAt >= 0) {
+          st.nodes[top] = far; st.dists[top++] = farAt;
+        }
+      }
+    }
+  } finally {
+    releaseStacks(st);
   }
 }
 
-/** Ray or capsule against a mesh that stands at `at`, turned by `axes`. Calls `onHit` with the hit in `HIT`. */
-export function castBVH(bvh, atX, atY, atZ, axes, axesAt, ox, oy, oz, dx, dy, dz, length, radius, maxT, onHit) {
+/**
+ * Zero-closure, reentrant BVH ray/capsule cast with immediate `farAt >= nearest` pop-pruning
+ * and tight local-frame capsule AABB padding (fixes horizontal capsule-length bloat!).
+ */
+export function castBVH(bvh, atX, atY, atZ, axes, axesAt, ox, oy, oz, dx, dy, dz, length, radius, maxT, onHit, stats = null) {
+  if (!bvh?.triCount) return;
   const isRay = radius === 0 && length === 0;
-  const margin = radius + length + 0.01;
   if (axes) {
     toLocal(axes, axesAt, ox - atX, oy - atY, oz - atZ, VEC_A);
     toLocal(axes, axesAt, dx, dy, dz, VEC_B);
     setRay(VEC_A[0], VEC_A[1], VEC_A[2], VEC_B[0], VEC_B[1], VEC_B[2]);
-  } else setRay(ox - atX, oy - atY, oz - atZ, dx, dy, dz);
-  const { positions: points, indices: corners, bvhMin: boxMin, bvhMax: boxMax, triOrder: order } = bvh;
+  } else {
+    setRay(ox - atX, oy - atY, oz - atZ, dx, dy, dz);
+  }
+
+  // Exact local-frame Minkowski AABB expansion for upright world capsule segment (0, length, 0):
+  // world +Y in local space is (axes[at+1], axes[at+4], axes[at+7]), or (0, 1, 0) when unrotated.
+  let negX = 0, posX = 0, negY = 0, posY = 0, negZ = 0, posZ = 0;
+  if (!isRay) {
+    const padR = radius + 0.01;
+    const ux = axes ? axes[axesAt + 1] * length : 0;
+    const uy = axes ? axes[axesAt + 4] * length : length;
+    const uz = axes ? axes[axesAt + 7] * length : 0;
+    negX = (ux > 0 ? ux : 0) + padR;
+    posX = (ux < 0 ? -ux : 0) + padR;
+    negY = (uy > 0 ? uy : 0) + padR;
+    posY = (uy < 0 ? -uy : 0) + padR;
+    negZ = (uz > 0 ? uz : 0) + padR;
+    posZ = (uz < 0 ? -uz : 0) + padR;
+  }
+
+  const { positions: points, indices: corners, bvhMin: boxMin, bvhMax: boxMax, bvhLeft: left, bvhRight: right, triOrder: order } = bvh;
   let nearest = maxT;
   let hit = false;
-  walkBVH(
-    bvh,
-    (node) => {
-      const at = node * 3;
-      return rayBox(
-        boxMin[at] - margin,
-        boxMin[at + 1] - margin,
-        boxMin[at + 2] - margin,
-        boxMax[at] + margin,
-        boxMax[at + 1] + margin,
-        boxMax[at + 2] + margin,
-        nearest,
-      );
-    },
-    (start, end) => {
-      for (let k = start; k < end; k++) {
-        const triAt = order[k] * 3;
+  let triTests = 0;
+  let nodeTests = 0;
+
+  const st = rentStacks();
+  try {
+    let top = 0;
+    const rootT = isRay
+      ? rayBox(boxMin[0], boxMin[1], boxMin[2], boxMax[0], boxMax[1], boxMax[2], nearest)
+      : rayBox(boxMin[0] - negX, boxMin[1] - negY, boxMin[2] - negZ, boxMax[0] + posX, boxMax[1] + posY, boxMax[2] + posZ, nearest);
+    nodeTests++;
+    if (rootT >= 0 && rootT < nearest) {
+      st.nodes[0] = 0;
+      st.dists[0] = rootT;
+      top = 1;
+    }
+
+    while (top > 0) {
+      top--;
+      // Immediate pop-pruning: skip subtrees farther than the best hit found so far!
+      if (st.dists[top] >= nearest) continue;
+      const node = st.nodes[top];
+      const l = left[node];
+      if (l < 0) {
+        const start = -l - 1;
+        const end = start + right[node];
         if (isRay) {
-          loadTriangle(points, corners, triAt, 0, 0, 0, null, 0);
-          if (rayTriangle(nearest) && HIT[0] < nearest) {
-            nearest = HIT[0];
-            KEPT.set(HIT);
-            hit = true;
+          for (let k = start; k < end; k++) {
+            triTests++;
+            loadTriangle(points, corners, order[k] * 3, 0, 0, 0, null, 0);
+            if (rayTriangle(nearest) && HIT[0] < nearest) {
+              nearest = HIT[0];
+              KEPT.set(HIT);
+              hit = true;
+            }
           }
         } else {
-          loadTriangle(points, corners, triAt, atX, atY, atZ, axes, axesAt);
-          if (sweepShape(ox, oy, oz, dx, dy, dz, radius, nearest, capsuleToTriangle, length) && HIT[0] < nearest) {
-            nearest = HIT[0];
-            onHit();
+          for (let k = start; k < end; k++) {
+            triTests++;
+            loadTriangle(points, corners, order[k] * 3, atX, atY, atZ, axes, axesAt);
+            if (sweepCapsuleTriangle(ox, oy, oz, dx, dy, dz, radius, length, nearest) && HIT[0] < nearest) {
+              nearest = HIT[0];
+              onHit();
+            }
+          }
+        }
+      } else {
+        const r = right[node];
+        const lAt = l * 3;
+        const rAt = r * 3;
+        nodeTests += 2;
+        const lT = isRay
+          ? rayBox(boxMin[lAt], boxMin[lAt + 1], boxMin[lAt + 2], boxMax[lAt], boxMax[lAt + 1], boxMax[lAt + 2], nearest)
+          : rayBox(
+              boxMin[lAt] - negX, boxMin[lAt + 1] - negY, boxMin[lAt + 2] - negZ,
+              boxMax[lAt] + posX, boxMax[lAt + 1] + posY, boxMax[lAt + 2] + posZ,
+              nearest,
+            );
+        const rT = isRay
+          ? rayBox(boxMin[rAt], boxMin[rAt + 1], boxMin[rAt + 2], boxMax[rAt], boxMax[rAt + 1], boxMax[rAt + 2], nearest)
+          : rayBox(
+              boxMin[rAt] - negX, boxMin[rAt + 1] - negY, boxMin[rAt + 2] - negZ,
+              boxMax[rAt] + posX, boxMax[rAt + 1] + posY, boxMax[rAt + 2] + posZ,
+              nearest,
+            );
+        const lOk = lT >= 0 && lT < nearest;
+        const rOk = rT >= 0 && rT < nearest;
+        if (lOk || rOk) {
+          ensureStackCap(st, top + 2);
+          if (lOk && rOk) {
+            if (lT < rT) {
+              st.nodes[top] = r; st.dists[top++] = rT;
+              st.nodes[top] = l; st.dists[top++] = lT;
+            } else {
+              st.nodes[top] = l; st.dists[top++] = lT;
+              st.nodes[top] = r; st.dists[top++] = rT;
+            }
+          } else if (lOk) {
+            st.nodes[top] = l; st.dists[top++] = lT;
+          } else {
+            st.nodes[top] = r; st.dists[top++] = rT;
           }
         }
       }
-    },
-  );
+    }
+  } finally {
+    releaseStacks(st);
+  }
+
+  if (stats) {
+    stats.triTests = (stats.triTests ?? 0) + triTests;
+    stats.nodeTests = (stats.nodeTests ?? 0) + nodeTests;
+  }
   if (isRay && hit) {
     setHit(nearest, ox + dx * nearest, oy + dy * nearest, oz + dz * nearest, KEPT[4], KEPT[5], KEPT[6], axes, axesAt);
     onHit();
   }
+}
+
+/**
+ * Best-first closest-point query on a `TrimeshBVH` or raw `MeshData` (`{ positions, indices }`).
+ * Returns `{ point, normal, distance, triIndex, barycentric }` (or `null` for an empty mesh).
+ */
+export function closestPoint(meshOrBvh, point) {
+  if (!meshOrBvh || typeof meshOrBvh !== 'object') {
+    throw new TypeError('closestPoint(): expected a TrimeshBVH or MeshData object.');
+  }
+  checkVector(point, 'closestPoint()', 'point');
+  let bvh = meshOrBvh;
+  if (!bvh.bvhMin) {
+    let cached = MESH_BVH_CACHE.get(meshOrBvh);
+    if (!cached) {
+      cached = buildTrimeshBVH(meshOrBvh.positions, meshOrBvh.indices ?? null);
+      MESH_BVH_CACHE.set(meshOrBvh, cached);
+    }
+    bvh = cached;
+  }
+  if (!bvh.triCount) return null;
+
+  const px = point[0], py = point[1], pz = point[2];
+  const { positions: points, indices: corners, bvhMin: boxMin, bvhMax: boxMax, bvhLeft: left, bvhRight: right, triOrder: order } = bvh;
+
+  const boxDistSq = (at) => {
+    const dx = px < boxMin[at] ? boxMin[at] - px : px > boxMax[at] ? px - boxMax[at] : 0;
+    const dy = py < boxMin[at + 1] ? boxMin[at + 1] - py : py > boxMax[at + 1] ? py - boxMax[at + 1] : 0;
+    const dz = pz < boxMin[at + 2] ? boxMin[at + 2] - pz : pz > boxMax[at + 2] ? pz - boxMax[at + 2] : 0;
+    return dx * dx + dy * dy + dz * dz;
+  };
+
+  let bestDistSq = Infinity;
+  let bestTri = -1;
+  let bestPx = 0, bestPy = 0, bestPz = 0;
+  let bestW = 1, bestU = 0, bestV = 0;
+
+  const st = rentStacks();
+  try {
+    st.nodes[0] = 0;
+    st.dists[0] = boxDistSq(0);
+    let top = 1;
+    while (top > 0) {
+      top--;
+      if (st.dists[top] >= bestDistSq) continue;
+      const node = st.nodes[top];
+      const l = left[node];
+      if (l < 0) {
+        const start = -l - 1;
+        const end = start + right[node];
+        for (let k = start; k < end; k++) {
+          const triIdx = order[k];
+          const ti = triIdx * 3;
+          const i0 = corners[ti] * 3, i1 = corners[ti + 1] * 3, i2 = corners[ti + 2] * 3;
+          const dSq = closestOnTrianglePoints(
+            px, py, pz,
+            points[i0], points[i0 + 1], points[i0 + 2],
+            points[i1], points[i1 + 1], points[i1 + 2],
+            points[i2], points[i2 + 1], points[i2 + 2],
+          );
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestTri = triIdx;
+            bestPx = TRI_POINT[0]; bestPy = TRI_POINT[1]; bestPz = TRI_POINT[2];
+            bestW = TRI_BARY[0]; bestU = TRI_BARY[1]; bestV = TRI_BARY[2];
+            if (bestDistSq === 0) break;
+          }
+        }
+        if (bestDistSq === 0) break;
+      } else {
+        const r = right[node];
+        const lD = boxDistSq(l * 3);
+        const rD = boxDistSq(r * 3);
+        const lOk = lD < bestDistSq;
+        const rOk = rD < bestDistSq;
+        if (lOk || rOk) {
+          ensureStackCap(st, top + 2);
+          if (lOk && rOk) {
+            if (lD < rD) {
+              st.nodes[top] = r; st.dists[top++] = rD;
+              st.nodes[top] = l; st.dists[top++] = lD;
+            } else {
+              st.nodes[top] = l; st.dists[top++] = lD;
+              st.nodes[top] = r; st.dists[top++] = rD;
+            }
+          } else if (lOk) {
+            st.nodes[top] = l; st.dists[top++] = lD;
+          } else {
+            st.nodes[top] = r; st.dists[top++] = rD;
+          }
+        }
+      }
+    }
+  } finally {
+    releaseStacks(st);
+  }
+
+  if (bestTri < 0) return null;
+  const ti = bestTri * 3;
+  const i0 = corners[ti] * 3, i1 = corners[ti + 1] * 3, i2 = corners[ti + 2] * 3;
+  const e1x = points[i1] - points[i0], e1y = points[i1 + 1] - points[i0 + 1], e1z = points[i1 + 2] - points[i0 + 2];
+  const e2x = points[i2] - points[i0], e2y = points[i2 + 1] - points[i0 + 1], e2z = points[i2 + 2] - points[i0 + 2];
+  const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+  const nLen = hypot(nx, ny, nz);
+  const normal = nLen > 1e-12 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 1, 0];
+
+  return {
+    point: [bestPx, bestPy, bestPz],
+    normal,
+    distance: sqrt(bestDistSq),
+    triIndex: bestTri,
+    barycentric: [bestW, bestU, bestV],
+  };
 }
 
 /** `target` is a world, a terrain collider or a tree of triangles. */

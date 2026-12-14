@@ -6,8 +6,47 @@ import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
   TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
-import { Index, moveRecord, placeRecord, SceneRecords } from './scene-records.mjs';
-import { resolveExternalTexSource } from './texture-source.mjs';
+import { Index, moveRecord, moveRecordFast, moveRecordPosOnly, placeRecord, SceneRecords } from './scene-records.mjs';
+
+const isDrawableTex = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
+const isGpuTexRef = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
+const toU8Tex = (v) => (v instanceof Uint8Array ? v : v instanceof ArrayBuffer || Array.isArray(v) ? new Uint8Array(v) : ArrayBuffer.isView(v) && !(v.BYTES_PER_ELEMENT > 1) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null);
+const isKtx2Bytes = (u) => u && u.length >= 6 && u[0] === 0xab && u[1] === 0x4b && u[2] === 0x54 && u[3] === 0x58 && u[4] === 0x20 && u[5] === 0x32;
+const KTX2_MSG = 'a KTX2 picture can only be shown from a GLB, loaded with loadGLB(file, { ktx2Transcoder })';
+
+function checkTexPatch(ref, scene, fail) {
+  const no = (w) => { fail(w); return false; };
+  const file = (d, t) => {
+    if (d instanceof Blob) return t === 'image/ktx2' || d.type === 'image/ktx2' || /\.ktx2$/i.test(d.name) ? no(KTX2_MSG) : true;
+    const u = toU8Tex(d);
+    if (!u?.length) return no('its bytes are not those of a file: give a Blob, an ArrayBuffer or a Uint8Array');
+    return isKtx2Bytes(u) || t === 'image/ktx2' ? no(KTX2_MSG) : true;
+  };
+  const drawn = (b) => ((b.naturalWidth ?? b.width) | 0) > 0 && ((b.naturalHeight ?? b.height) | 0) > 0 || typeof b.decode === 'function' ? true : no('the picture is 0 pixels wide or high, or was closed');
+  const listed = (e, nm) => (e && e !== ref ? checkTexPatch(e, scene, fail) : no(`the scene has no ${nm}`));
+  if (typeof ref === 'number') return listed(scene?.textures?.[ref] ?? scene?.images?.[ref], `texture ${ref}`);
+  if (typeof ref === 'string' || ref instanceof URL) return String(ref).trim() ? true : no('its URL is empty');
+  if (!ref || typeof ref !== 'object') return no(`${ref} is not a picture`);
+  if (isDrawableTex(ref)) return drawn(ref);
+  if (isGpuTexRef(ref) || isGpuTexRef(ref.texture)) return true;
+  if (ref instanceof ArrayBuffer || ArrayBuffer.isView(ref) || ref instanceof Blob) return file(ref);
+  if (ref.compressed && ref.gpuFormat && Array.isArray(ref.mipLevels) && ref.mipLevels.length > 0 && ref.width > 0 && ref.height > 0) return true;
+  const px = ref.rgba ?? (ref.width > 0 && ref.height > 0 ? ref.data : null), bytes = ref.bytes ?? ref.data, url = ref.url ?? ref.uri;
+  if (px) {
+    const u = toU8Tex(px), w = ref.width | 0, h = ref.height | 0, n = w * h * 4;
+    if (!u) return no('its pixels are not bytes: give a Uint8Array with red, green, blue and alpha from 0 to 255');
+    if (!(w > 0 && h > 0)) return no('its pixels need a width and a height');
+    return u.length < n ? no(`${w} x ${h} pixels need ${n} bytes, and it has ${u.length}`) : true;
+  }
+  if (bytes) return file(bytes, ref.mimeType);
+  if (ref.bitmap) return drawn(ref.bitmap);
+  if (ref.image) return checkTexPatch(ref.image, scene, fail);
+  if (ref.ktx2) return no(KTX2_MSG);
+  if (url) return String(url).trim() ? true : no('its URL is empty');
+  if (typeof ref.index === 'number') return listed(scene?.textures?.[ref.index] ?? scene?.images?.[ref.index], `texture ${ref.index}`);
+  if (typeof ref.imageIndex === 'number') return listed(scene?.images?.[ref.imageIndex], `image ${ref.imageIndex}`);
+  return no('it is not a picture: give a URL, a File or Blob, the bytes of a file, { rgba, width, height }, an image, a canvas or a texture');
+}
 
 /** Warn, and answer false: what a refused edit returns. */
 export const refuse = (text) => { warnOnce(text.replace('[Gelatin4] ', '')); return false; };
@@ -48,6 +87,7 @@ export class LiveScene {
     this.records = new SceneRecords((scene.objects ??= []));
     this.scatter = []; this.box = null;
     this.listsDirty = this.boundsDirty = true;
+    this.shadowVersion = 1;
   }
 
   fill() {
@@ -67,9 +107,12 @@ export class LiveScene {
   posed(_s) {}
   morphed(_r) {}
   moved(_r, _flipped) {}
+  movedFast(r) { this.moved(r, false); }
   remeshed(_r) {}
   added(_r) {}
-  removed(_r) {}
+  removed(_r) { return false; }
+  visibilityChanged(_r, _visible) { return false; }
+  updateGeometryInPlace(_r, _source) { return false; }
   closeGeometry(_mesh) {}
   closeScatter(_s) {}
   /** `s` is one layer, or undefined when all were read again. */
@@ -202,7 +245,7 @@ export class LiveScene {
     if (bad) return refuse(`${call}, material "${found.label}": ${bad} Nothing was changed.`);
     for (const slot of TEXTURE_SLOTS) {
       let why = '';
-      if (patch[slot] != null && !resolveExternalTexSource(patch[slot], this.scene, (reason) => { why = reason; })) return refuse(`${call}, material "${found.label}", ${slot}: ${why}. Nothing was changed.`);
+      if (patch[slot] != null && !checkTexPatch(patch[slot], this.scene, (reason) => { why = reason; })) return refuse(`${call}, material "${found.label}", ${slot}: ${why}. Nothing was changed.`);
     }
     const { id: _, uniforms, ...rest } = patch;
     for (const key of warnUnknownKeys(rest, materialKeysFor(patch), `${call}("${ref}")`, REMOVED_MATERIAL_KEYS)) delete rest[key];
@@ -223,8 +266,11 @@ export class LiveScene {
     }
     if (m.look.layer !== before.layer) {
       this.boundsDirty = true;
+      this.shadowVersion++;
       // `layer` is null for what is drawn in its material's own layer.
       for (const y of this.wearers(m)) if (y.layer === null) { if (y.obj.layer != null) y.obj.layer = m.look.layer; } else if (y.layer === m.look.layer) y.layer = null;
+    } else if (m.look.alphaCutoff !== before.alphaCutoff || m.look.doubleSided !== before.doubleSided || m.look.baseColorTexture !== before.baseColorTexture || m.look.opacity !== before.opacity) {
+      this.shadowVersion++;
     }
     this.dressed(m, before, patch);
     return true;
@@ -282,7 +328,7 @@ export class LiveScene {
     if (pose.length > room * 16) return refuse(`Skin "${ref}" has ${room} joints, got matrices for ${pose.length / 16}.`);
     // The scene keeps the pose, so an object added later, or a lost graphics device, starts from it.
     if (kept !== pose) { if (kept?.length >= pose.length) for (let k = 0; k < pose.length; k++) kept[k] = pose[k]; else source.jointMatrices = Float32Array.from(pose); }
-    if (s) this.posed(s);
+    if (s) { this.posed(s); this.shadowVersion++; }
     return true;
   }
 
@@ -299,7 +345,7 @@ export class LiveScene {
     // The name of a material that came with another object means nothing once that object is gone.
     if (typeof obj.material === 'string' && !material.declared && material.source !== this.noMaterial) obj.material = material.source;
     if (mesh.deforms) this.deform(r);
-    this.listsDirty = this.boundsDirty = true;
+    if (r.visible && r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
     return r;
   }
 
@@ -311,7 +357,7 @@ export class LiveScene {
     if (this.records.byObject.has(obj)) obj = list[i] = { ...obj };
     const wanted = obj.id !== undefined ? String(obj.id) : `obj_${i}`, id = this.records.freeId(wanted);
     if (id !== wanted) { refuse(`Two objects have the id "${wanted}"; the second one is now "${id}".`); obj.id = id; }
-    try { this.insert(obj, id, this.materialOrPlain(obj, `Object "${id}"`)); } catch (e) { return refuse(`${e.message} The object is not drawn.`); }
+    try { this.insert(obj, id, this.materialOrPlain(obj, `Object "${id}"`)); this.listsDirty = true; } catch (e) { return refuse(`${e.message} The object is not drawn.`); }
     return true;
   }
 
@@ -330,38 +376,103 @@ export class LiveScene {
     const at = this.declared.indexOf(m);
     Object.assign(obj, { name: r.name, pickId: r.pickId, material: m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
     if (at < 0) delete obj.materialIndex;
-    moveRecord(r, obj.transform ?? obj);
+    const t = obj.transform;
+    if (t && typeof t === 'object' && t.length === undefined && t.matrix == null && t.quat == null
+        && t.position === undefined && t.translation === undefined && t.rotation === undefined && t.quaternion === undefined
+        && obj.pos === undefined && obj.rot === undefined && obj.scale === undefined && obj.quat === undefined && obj.matrix === undefined
+        && obj.position === undefined && obj.translation === undefined && obj.rotation === undefined && obj.quaternion === undefined) {
+      const p = t.pos ?? [0, 0, 0], rt = t.rot ?? [0, 0, 0], sc = t.scale ?? 1;
+      obj.transform = {
+        pos: [p[0], p[1], p[2]],
+        rot: [rt[0], rt[1], rt[2]],
+        scale: typeof sc === 'number' ? [sc, sc, sc] : [sc[0], sc[1], sc[2]],
+      };
+      r._tPos = obj.transform.pos;
+      r._posOwned = true;
+      r._fastTrs = true;
+    } else {
+      moveRecord(r, obj.transform ?? obj);
+    }
     list.push(obj);
-    this.added(r);
+    if (!this.added(r)) this.listsDirty = true;
     return true;
   }
 
   remove(r) {
     this.records.remove(r);
     r.mesh.users--; r.material.users--;
-    this.removed(r);
+    const fast = this.removed(r);
     if (r.skin) this.useSkin(r, null);
     this.freeMesh(r.mesh); this.freeMaterial(r.material);
-    this.listsDirty = this.boundsDirty = true;
+    if (!fast) this.listsDirty = true;
+    if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
   move(r, tm) {
-    const was = r.mirrored;
     if (!tm || typeof tm !== 'object') return refuse(`The transform of "${r.id}" needs { pos, rot, quat, scale } or 16 numbers.`);
+    if (moveRecordFast(r, tm)) {
+      this.movedFast(r);
+      if (r.visible && r.castShadow) {
+        this.shadowVersion++;
+        if (!this.boundsDirty) {
+          const box = this.box;
+          if (!box || this.records.size < 64) this.boundsDirty = true;
+          else {
+            const c = r.center, q = r.radius, lo = box.lo, hi = box.hi;
+            if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
+            if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
+            if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
+            if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
+            if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
+            if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
+          }
+        }
+      }
+      return true;
+    }
+    const was = r.mirrored;
     try { moveRecord(r, tm); } catch (e) { return refuse(`${e.message} The object was not moved.`); }
     this.moved(r, r.mirrored !== was);
-    if (r.visible && r.castShadow) this.boundsDirty = true;
+    if (r.visible && r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
+    return true;
+  }
+
+  /** Fast numeric position-only update (`updateTransformXYZ` / `updatePositions`). */
+  movePosOnly(r, x, y, z) {
+    if (!moveRecordPosOnly(r, x, y, z)) return refuse(`The transform of "${r.id}" needs finite [x, y, z] numbers.`);
+    this.movedFast(r);
+    if (r.visible && r.castShadow) {
+      this.shadowVersion++;
+      if (!this.boundsDirty) {
+        const box = this.box;
+        if (!box || this.records.size < 64) this.boundsDirty = true;
+        else {
+          const c = r.center, q = r.radius, lo = box.lo, hi = box.hi;
+          if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
+          if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
+          if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
+          if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
+          if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
+          if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
+        }
+      }
+    }
     return true;
   }
 
   show(r, visible) {
     if (r.visible === visible) return;
     r.visible = r.obj.visible = visible;
-    this.listsDirty = this.boundsDirty = true;
+    if (!this.visibilityChanged(r, visible)) this.listsDirty = true;
+    if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
-  /** A mesh that is set again is read again: its arrays may have changed. */
+  /** A mesh that is set again is read again: its arrays may have changed. Uses in-place GPU upload when vertex/index counts match. */
   setMesh(r, source) {
+    if (this.updateGeometryInPlace(r, source)) {
+      if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
+      return;
+    }
     const old = r.mesh, again = old.source === source;
     if (again) { this.closeGeometry(old); this.openGeometry(old); }
     else {
@@ -371,6 +482,7 @@ export class LiveScene {
     for (const x of again ? this.records : [r]) if (x.mesh === r.mesh) { this.deform(x); placeRecord(x); this.remeshed(x); }
     if (again) for (const s of this.scatter) if (s.mesh === old) this.rescattered(s);
     this.listsDirty = this.boundsDirty = true;
+    this.shadowVersion++;
   }
 
   setMorph(r, weights) {
@@ -378,6 +490,7 @@ export class LiveScene {
     if (!weights?.length || !Array.prototype.every.call(weights, Number.isFinite)) return refuse(`updateMorphWeights("${r.id}") needs a list of finite numbers, one for each morph target.`);
     r.obj.morphWeights = Array.from(weights);
     this.morphed(r);
+    if (r.visible && r.castShadow) this.shadowVersion++;
     return true;
   }
 
@@ -417,7 +530,7 @@ export class LiveScene {
   /** Read the layers again, after the records of one changed. What both readings use stays loaded. */
   reloadScatter() {
     const old = this.scatter;
-    this.scatter = this.loadScatter(this.scene.scatterLayers); this.listsDirty = true;
+    this.scatter = this.loadScatter(this.scene.scatterLayers); this.listsDirty = true; this.boundsDirty = true; this.shadowVersion++;
     for (const s of old) {
       s.mesh.users--; this.freeMesh(s.mesh);
       for (const m of s.wears) { m.users--; this.freeMaterial(m); }
@@ -440,18 +553,21 @@ export class LiveScene {
   shadowBox() {
     if (this.boundsDirty) {
       this.boundsDirty = false;
-      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-      for (const r of this.records) {
+      let lo0 = Infinity, lo1 = Infinity, lo2 = Infinity, hi0 = -Infinity, hi1 = -Infinity, hi2 = -Infinity;
+      for (const r of this.records.byId.values()) {
         if (!r.visible || !r.castShadow || (r.layer ?? r.material.look.layer) === 'water') continue;
-        const { center: c, radius: q } = r;
-        for (let k = 0; k < 3; k++) { if (c[k] - q < lo[k]) lo[k] = c[k] - q; if (c[k] + q > hi[k]) hi[k] = c[k] + q; }
+        const c = r.center, q = r.radius;
+        const x0 = c[0] - q, y0 = c[1] - q, z0 = c[2] - q, x1 = c[0] + q, y1 = c[1] + q, z1 = c[2] + q;
+        if (x0 < lo0) lo0 = x0; if (y0 < lo1) lo1 = y0; if (z0 < lo2) lo2 = z0;
+        if (x1 > hi0) hi0 = x1; if (y1 > hi1) hi1 = y1; if (z1 > hi2) hi2 = z1;
       }
       for (const s of this.scatter) if (s.castShadow) {
         // Copies turn around their own origin, which can be far from the middle of the mesh.
         const { center, radius } = s.mesh.bounds, reach = (Math.hypot(...center) + radius) * s.size;
-        for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], s.low[k] - reach); hi[k] = Math.max(hi[k], s.high[k] + reach); }
+        if (s.low[0] - reach < lo0) lo0 = s.low[0] - reach; if (s.low[1] - reach < lo1) lo1 = s.low[1] - reach; if (s.low[2] - reach < lo2) lo2 = s.low[2] - reach;
+        if (s.high[0] + reach > hi0) hi0 = s.high[0] + reach; if (s.high[1] + reach > hi1) hi1 = s.high[1] + reach; if (s.high[2] + reach > hi2) hi2 = s.high[2] + reach;
       }
-      this.box = { lo, hi };
+      this.box = { lo: [lo0, lo1, lo2], hi: [hi0, hi1, hi2] };
     }
     return this.box;
   }
@@ -480,24 +596,67 @@ export class SceneEdits {
   /** Add a copy of `object` to the scene. False, with a warning that says why, when it cannot be added. */
   addObject(object) { return this._world ? this._world.add(object) : refuse('addObject before init.'); }
   removeObject(ref) {
+    const w = this._world;
+    if (w && typeof ref === 'string') {
+      const r = w.records.byId.get(ref);
+      if (r !== undefined) { w.remove(r); return true; }
+    }
     const r = this._object(ref, 'removeObject');
-    if (r) this._world.remove(r);
+    if (r) w.remove(r);
     return Boolean(r);
   }
   /** Move an object: 16 numbers, or any of `{ pos, rot, quat, scale, matrix }`. What is left out keeps its value. */
   updateTransform(ref, transform) {
+    const w = this._world;
+    if (w !== null && typeof ref === 'string') {
+      const r = w.records.getById(ref);
+      if (r !== undefined) return w.move(r, transform);
+    }
     const r = this._object(ref, 'updateTransform');
-    return r ? this._world.move(r, transform) : false;
+    return r ? w.move(r, transform) : false;
+  }
+  /** Fast zero-allocation position-only transform update by numeric coordinates (P-01 / P-23). */
+  updateTransformXYZ(ref, x, y, z) {
+    const w = this._world;
+    if (w !== null && typeof ref === 'string') {
+      const r = w.records.getById(ref);
+      if (r !== undefined) return w.movePosOnly(r, x, y, z);
+    }
+    const r = this._object(ref, 'updateTransformXYZ');
+    return r ? w.movePosOnly(r, x, y, z) : false;
+  }
+  /** Batch zero-allocation position update: `ids[i]` -> `(xyz[i*3], xyz[i*3+1], xyz[i*3+2])`. */
+  updatePositions(ids, xyz) {
+    const w = this._world;
+    if (!w || !ids || !xyz) return 0;
+    if (w.movePosBatch) return w.movePosBatch(ids, xyz);
+    const recs = w.records, n = Math.min(ids.length, Math.floor(xyz.length / 3));
+    let moved = 0;
+    for (let i = 0; i < n; i++) {
+      const id = ids[i], r = typeof id === 'string' ? recs.getById(id) : this._object(id, 'updatePositions');
+      if (r !== undefined && w.movePosOnly(r, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2])) moved++;
+    }
+    return moved;
   }
   /** Move many objects: `[{ id, pos, rot, quat, scale, matrix }]`. Returns how many were moved. */
   updateTransforms(list) {
+    const w = this._world, byId = w?.records.byId;
     let moved = 0;
-    for (const t of list) { const r = this._object(t?.id, 'updateTransforms'); if (r && this._world.move(r, t)) moved++; }
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i], id = t?.id;
+      const r = byId && typeof id === 'string' ? (byId.get(id) ?? this._object(id, 'updateTransforms')) : this._object(id, 'updateTransforms');
+      if (r && w.move(r, t)) moved++;
+    }
     return moved;
   }
   setVisible(ref, visible) {
+    const w = this._world;
+    if (w && typeof ref === 'string') {
+      const r = w.records.byId.get(ref);
+      if (r !== undefined) { w.show(r, Boolean(visible)); return true; }
+    }
     const r = this._object(ref, 'setVisible');
-    if (r) this._world.show(r, Boolean(visible));
+    if (r) w.show(r, Boolean(visible));
     return Boolean(r);
   }
   setMesh(ref, mesh) {

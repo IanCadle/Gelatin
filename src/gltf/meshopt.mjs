@@ -1,6 +1,6 @@
-// @gelatin/engine/gltf/meshopt — Zero-dependency, bit-exact EXT_meshopt_compression
-// decoder implementing meshoptimizer v0.21 vertex (v0/v1), index (v0/v1), index sequence
-// (v0/v1), and OCTAHEDRAL / QUATERNION / EXPONENTIAL post-decompression filters.
+// @gelatin/engine/gltf/meshopt — Zero-dependency, bit-exact KHR/EXT_meshopt_compression
+// decoder implementing meshoptimizer v0.22+/v1.x vertex (v0/v1), index (v0/v1), index sequence
+// (v0/v1), and OCTAHEDRAL / QUATERNION / EXPONENTIAL / COLOR post-decompression filters.
 
 const VERTEX_HEADER = 0xa0;
 const INDEX_HEADER = 0xe0;
@@ -575,12 +575,12 @@ function nearestEven(x) {
 const QUAT_SCALE_CONST_F32 = Math.fround(32767.0 / Math.fround(Math.SQRT2));
 
 /**
- * Apply an EXT_meshopt_compression post-decompression filter in-place.
+ * Apply a KHR/EXT_meshopt_compression post-decompression filter in-place.
  *
  * @param {Uint8Array} bytes - Decoded vertex bytes (modified in-place)
  * @param {number} count - Number of elements
  * @param {number} stride - Element byte stride
- * @param {'NONE' | 'OCTAHEDRAL' | 'QUATERNION' | 'EXPONENTIAL' | undefined | null} filter
+ * @param {'NONE' | 'OCTAHEDRAL' | 'QUATERNION' | 'EXPONENTIAL' | 'COLOR' | undefined | null} filter
  * @returns {Uint8Array}
  */
 export function applyMeshoptFilter(bytes, count, stride, filter) {
@@ -676,6 +676,50 @@ export function applyMeshoptFilter(bytes, count, stride, filter) {
       dv.setFloat32(o, Math.pow(2, exp) * mantissa, true);
     }
     return bytes;
+  }
+
+  if (filter === 'COLOR') {
+    if (stride === 4) {
+      for (let i = 0; i < count; i++) {
+        const o = i << 2;
+        const y = bytes[o];
+        const co = (bytes[o + 1] << 24) >> 24;
+        const cg = (bytes[o + 2] << 24) >> 24;
+        const a = bytes[o + 3];
+        const max = a ? (1 << (32 - Math.clz32(a))) - 1 : 0;
+        const scale = max ? f32(255.0 / f32(max)) : 0;
+        const r = y + co - cg;
+        const g = y + cg;
+        const b = y - co - cg;
+        const aa = ((a << 1) | (a & 1)) & max;
+        bytes[o] = nearestEven(f32(f32(r) * scale)) & 0xff;
+        bytes[o + 1] = nearestEven(f32(f32(g) * scale)) & 0xff;
+        bytes[o + 2] = nearestEven(f32(f32(b) * scale)) & 0xff;
+        bytes[o + 3] = nearestEven(f32(f32(aa) * scale)) & 0xff;
+      }
+      return bytes;
+    }
+    if (stride === 8) {
+      for (let i = 0; i < count; i++) {
+        const o = i << 3;
+        const y = dv.getUint16(o, true);
+        const co = dv.getInt16(o + 2, true);
+        const cg = dv.getInt16(o + 4, true);
+        const a = dv.getUint16(o + 6, true);
+        const max = a ? (1 << (32 - Math.clz32(a))) - 1 : 0;
+        const scale = max ? f32(65535.0 / f32(max)) : 0;
+        const r = y + co - cg;
+        const g = y + cg;
+        const b = y - co - cg;
+        const aa = ((a << 1) | (a & 1)) & max;
+        dv.setUint16(o, nearestEven(f32(f32(r) * scale)) & 0xffff, true);
+        dv.setUint16(o + 2, nearestEven(f32(f32(g) * scale)) & 0xffff, true);
+        dv.setUint16(o + 4, nearestEven(f32(f32(b) * scale)) & 0xffff, true);
+        dv.setUint16(o + 6, nearestEven(f32(f32(aa) * scale)) & 0xffff, true);
+      }
+      return bytes;
+    }
+    throw new Error(`meshopt COLOR filter requires stride 4 or 8 (got ${stride})`);
   }
 
   throw new Error(`meshopt: unknown filter "${filter}"`);

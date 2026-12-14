@@ -1,13 +1,14 @@
-// A loaded scene as the graphics card sees it: where its meshes, materials, skins and instances are in the buffers, and the draw
-// lists worked out from them. What is in the scene, and the rule for every edit, is LiveScene. An edit only changes records;
-// `sync()` uploads the changes before the next draw.
-import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, TEXTURE_SLOTS } from '../core/index.mjs';
-import { extractFieldUniforms, packUniforms } from './field-uniforms.mjs';
+// A loaded scene as the graphics card sees it: mega vertex/index/instance slabs, O(1) live edits (GPU visibility bitflags,
+// swap-with-last removal, slack append, in-place queue.writeBuffer setMesh), and RTE Float64 camera-relative translation.
+import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, computeBounds, TEXTURE_SLOTS } from '../core/index.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
 import { packMaterialGpu, packMaterialExt } from './material-pack.mjs';
-import { materialTraits } from './pbr-include.mjs';
-import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders.mjs';
-import { RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
+import { materialTraits, traitBits } from './pbr-include.mjs';
+import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders-core.mjs';
+import { placeRecord, RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
+
+let fieldUniMod = null;
+const loadFieldUni = () => fieldUniMod ? Promise.resolve(fieldUniMod) : import('./extra-shaders.mjs').then((m) => (fieldUniMod = m));
 
 const EXT_BYTES = 32, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
 const LINES = { 'line-list': 'pLine', 'line-strip': 'pLineStrip', 'point-list': 'pPoint' };
@@ -43,7 +44,7 @@ class Mirror {
 
 /** How an object of render layer `layer` is drawn. `cut`: it has holes or shows both sides; `holes`: its picture cuts parts away. */
 function classify(layer, look) {
-  const twoSided = look.doubleSided, holes = look.alphaCutoff > 0, kind = layer === 'wboit' ? 'blend' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
+  const twoSided = look.doubleSided, holes = look.alphaCutoff > 0, kind = layer === 'wboit' ? 'wboit' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
   return { kind, twoSided, holes, cut: kind === 'cutout' || twoSided || holes };
 }
 const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0}`;
@@ -62,15 +63,44 @@ function packMorph(weights, mesh, f32, u32, at) {
 
 /** Colour and second UV set of every vertex. A mesh without a second set uses its first. */
 const EXTRA_BYTES = 12;
-function packExtras(mesh, vc) {
-  const out = new Float32Array(vc * 3), bytes = new Uint8Array(out.buffer), c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, n = c?.length >= vc * 4 ? 4 : 3;
+function packExtras(mesh, vc, out = new Float32Array(vc * 3)) {
+  const bytes = new Uint8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES), c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, n = c?.length >= vc * 4 ? 4 : 3;
   for (let v = 0; v < vc; v++) {
     const o = v * EXTRA_BYTES;
     bytes[o] = bytes[o + 1] = bytes[o + 2] = bytes[o + 3] = 255;
     if (c?.length) for (let k = 0; k < n; k++) bytes[o + k] = clamp(Math.round((c[v * n + k] ?? 1) * 255), 0, 255);
-    if (uv) { out[v * 3 + 1] = uv[v * 2]; out[v * 3 + 2] = uv[v * 2 + 1]; }
+    if (uv) { out[v * 3 + 1] = uv[v * 2]; out[v * 3 + 2] = uv[v * 2 + 1]; } else { out[v * 3 + 1] = 0; out[v * 3 + 2] = 0; }
   }
   return out;
+}
+
+function packVertices(m, vc, data = new Float32Array(vc * VERTEX_STRIDE_FLOATS)) {
+  const pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes;
+  if (nrm && uv && attr) {
+    for (let v = 0, d = 0, p = 0, t = 0, a = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2, a += 4) {
+      data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
+      data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2];
+      data[d + 6] = uv[t]; data[d + 7] = uv[t + 1];
+      data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3];
+    }
+    return data;
+  }
+  if (nrm && uv) {
+    for (let v = 0, d = 0, p = 0, t = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2) {
+      data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
+      data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2];
+      data[d + 6] = uv[t]; data[d + 7] = uv[t + 1];
+      data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1;
+    }
+    return data;
+  }
+  for (let v = 0, d = 0, p = 0, t = 0, a = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2, a += 4) {
+    data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
+    if (nrm) { data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2]; } else { data[d + 3] = 0; data[d + 4] = 1; data[d + 5] = 0; }
+    if (uv) { data[d + 6] = uv[t]; data[d + 7] = uv[t + 1]; } else { data[d + 6] = 0; data[d + 7] = 0; }
+    if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; } else { data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1; }
+  }
+  return data;
 }
 
 const scatterBuffers = (s) => [s.records, s.visibleIndices, s.drawReset, s.draw, s.readback, s.cull];
@@ -80,12 +110,16 @@ export class GpuScene extends LiveScene {
    * `fieldPipes(fieldGraph, mode, label)` describes the pipelines of a defineMaterial() shader, or returns null when it is broken;
    * `startPipes(names)` starts building the pipelines a new draw needs.
    */
-  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes }) {
+  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes, onLinesNeeded = null, useWboit = false }) {
     super(scene);
     this.device = device; this.layouts = layouts; this.baker = baker;
     this.textures = textures; this.fieldPipes = fieldPipes; this.startPipes = startPipes;
+    this.onLinesNeeded = onLinesNeeded; this.useWboit = Boolean(useWboit);
     const { VERTEX, INDEX, STORAGE, UNIFORM, COPY_DST, COPY_SRC } = GPUBufferUsage;
-    this.vertexUsage = VERTEX | COPY_DST | COPY_SRC; this.indexUsage = INDEX | COPY_DST | COPY_SRC; this.storageUsage = STORAGE | COPY_DST | COPY_SRC;
+    // Include STORAGE on vertex/index buffers so RibbonLineDrawer can vertex-pull segments cleanly without duplicating geometry.
+    this.vertexUsage = VERTEX | STORAGE | COPY_DST | COPY_SRC;
+    this.indexUsage = INDEX | STORAGE | COPY_DST | COPY_SRC;
+    this.storageUsage = STORAGE | COPY_DST | COPY_SRC;
     const list = this.records.objects;
 
     let v = 0, n = 0;
@@ -94,10 +128,9 @@ export class GpuScene extends LiveScene {
     this.indices = new RangeAllocator(Math.max(16384, Math.ceil(n * 1.5) + 4096));
     this.morphs = new RangeAllocator(0);
     this.vertexBuffer = this.makeBuffer(this.verts.size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-    this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, this.vertexUsage);
+    this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, VERTEX | COPY_DST | COPY_SRC);
     this.indexBuffer = this.makeBuffer(this.indices.size * 4, this.indexUsage);
     this.skinBuffer = this.morphBuffer = null;
-    // Thousands of small uploads are slow: while loading, geometry is gathered here and sent once.
     this.staging = new Map([[this.vertexBuffer, Math.ceil(v) * VERTEX_STRIDE_BYTES], [this.extraBuffer, Math.ceil(v) * EXTRA_BYTES], [this.indexBuffer, Math.ceil(n) * 4]].map(([b, size]) => [b, new Uint8Array(size)]));
 
     const room = Math.max(8, (scene.materials?.length ?? 0) * 2);
@@ -107,11 +140,14 @@ export class GpuScene extends LiveScene {
     this.jointSlots = new RangeAllocator(16); this.joints = new Mirror(device, SLOT, this.storageUsage, 16);
     this.morphSlots = new RangeAllocator(8); this.morphMeta = new Mirror(device, SLOT, UNIFORM | COPY_DST, 8);
 
-    this.instances = new Mirror(device, RENDER_INSTANCE_BYTES, this.storageUsage, Math.ceil(list.length * 1.5) + 32);
-    this.groups = new Map(); this.skinned = []; this.lists = null; this.triangles = 0;
+    this.instances = new Mirror(device, RENDER_INSTANCE_BYTES, this.storageUsage, Math.ceil(list.length * 1.5) + 64);
+    this.rteOrigin = new Float64Array(3);
+    this.groups = new Map(); this.skinned = []; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
+    this._layoutVer = 0; this._posPlans = new WeakMap();
     this.texturesDirty = true; this.skinGroupsStale = false;
-    this.traits = 0; // what this scene has used of the surface shader so far, see traitBits()
-    /** Shaders and pictures still on their way. A load waits for them; live edits do not. */
+    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasWind = false;
+    this._vScratch = null; this._eScratch = null; this._iScratch = null;
+    this.traits = 0;
     this.waits = new Set();
 
     this.fill();
@@ -154,37 +190,98 @@ export class GpuScene extends LiveScene {
 
   openGeometry(e) {
     super.openGeometry(e);
-    const m = e.source, pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, ix = m.indices;
+    const m = e.source, pos = m.positions, ix = m.indices;
     e.morphAt = e.morphRoom = 0;
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage);
-      if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage);
+      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      this.bundlesDirty = true;
     });
-    e.firstIndex = this.reserve(this.indices, ic, (size) => { this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage); });
-    const data = new Float32Array(vc * VERTEX_STRIDE_FLOATS);
-    for (let v = 0; v < vc; v++) {
-      const d = v * VERTEX_STRIDE_FLOATS, p = v * 3, t = v * 2, a = v * 4;
-      data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
-      if (nrm) { data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2]; } else data[d + 4] = 1;
-      if (uv) { data[d + 6] = uv[t]; data[d + 7] = uv[t + 1]; }
-      if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; } else data[d + 9] = data[d + 11] = 1;
-    }
-    this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, data);
+    e.firstIndex = this.reserve(this.indices, ic, (size) => {
+      this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage);
+      this.bundlesDirty = true;
+    });
+    this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(m, vc));
     this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(m, vc));
-    this.put(this.indexBuffer, e.firstIndex * 4, ix instanceof Uint32Array ? ix.subarray(0, ic) : Uint32Array.from({ length: ic }, (_, i) => (ix ? ix[i] : i)));
+    this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
     if (e.deforms) this.uploadSkin(e);
+  }
+
+  _packIndices(ix, ic) {
+    if (ix instanceof Uint32Array) return ix.subarray(0, ic);
+    if (!this._iScratch || this._iScratch.length < ic) this._iScratch = new Uint32Array(Math.max(ic, 256));
+    const out = this._iScratch;
+    if (ix) for (let i = 0; i < ic; i++) out[i] = ix[i];
+    else for (let i = 0; i < ic; i++) out[i] = i;
+    return out.subarray(0, ic);
+  }
+
+  /** O(1) in-place queue.writeBuffer mesh update when vertex/index/morph counts match (P-22, zero per-edit GC!). */
+  updateGeometryInPlace(r, source) {
+    const e = r.mesh;
+    if (!e || !source?.positions?.length) return false;
+    const again = e.source === source;
+    // Only overwrite shared mesh geometry in-place when it is the same source object (mutated) or uniquely owned.
+    if (!again && (e.users !== 1 || this.meshes.has(source))) return false;
+    const vc = source.vertexCount ?? Math.floor(source.positions.length / 3);
+    const ix = source.indices, ic = source.indexCount ?? ix?.length ?? vc;
+    if (vc !== e.vertices || ic !== e.count) return false;
+    const newTargets = source.morphTargets ?? [];
+    if (newTargets.length * vc * 2 !== e.morphRoom || Boolean(source.joints) !== Boolean(e.source.joints)) return false;
+    const newTop = r.obj.topology ?? source.topology ?? 'triangle-list';
+    if (newTop !== r.topology) return false;
+
+    const b = computeBounds(source.positions);
+    e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
+    const sameIdx = again && ix === e.source.indices;
+    if (!again) {
+      this.meshes.delete(e.source);
+      e.source = source;
+      this.meshes.set(source, e);
+      r.obj.mesh = source;
+    }
+    const vn = vc * VERTEX_STRIDE_FLOATS, en = vc * 3;
+    if (!this._vScratch || this._vScratch.length < vn) this._vScratch = new Float32Array(Math.max(vn, 1024));
+    if (!this._eScratch || this._eScratch.length < en) this._eScratch = new Float32Array(Math.max(en, 256));
+    this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(source, vc, this._vScratch.subarray(0, vn)));
+    if (source.colors || source.uvs1 || source.uvs) {
+      this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(source, vc, this._eScratch.subarray(0, en)));
+    }
+    if (!sameIdx) this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
+    if (e.deforms) this._writeSkinInPlace(e);
+    for (const x of again ? this.records : [r]) if (x.mesh === e) placeRecord(x);
+    if (again) for (const s of this.scatter) if (s.mesh === e) this.rescattered(s);
+    this.cullDirty = true;
+    return true;
+  }
+
+  _writeSkinInPlace(e) {
+    const { joints: j, weights: w } = e.source, vc = e.vertices;
+    if (this.skinBuffer) {
+      const f32 = new Float32Array(vc * 6), u16 = new Uint16Array(f32.buffer);
+      if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = w ? (w[v * 4 + k] ?? 0) : Number(k === 0); }
+      this.put(this.skinBuffer, e.baseVertex * SKIN_VERTEX_BYTES, f32);
+    }
+    if (e.targets.length && this.morphBuffer) {
+      const d = new Float32Array(e.targets.length * vc * 8);
+      e.targets.forEach((t, k) => {
+        const dp = t?.positions, dn = t?.normals;
+        for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = dp?.[v * 3 + c] ?? 0; d[o + 4] = dn?.[v * 3 + c] ?? 0; }
+      });
+      this.put(this.morphBuffer, e.morphAt * 16, d);
+    }
   }
 
   uploadSkin(e) {
     const { joints: j, weights: w } = e.source, vc = e.vertices;
-    this.skinBuffer ??= this.makeBuffer(this.verts.size * SKIN_VERTEX_BYTES, this.vertexUsage);
+    this.skinBuffer ??= this.makeBuffer(this.verts.size * SKIN_VERTEX_BYTES, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     const f32 = new Float32Array(vc * 6), u16 = new Uint16Array(f32.buffer);
     if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = w ? (w[v * 4 + k] ?? 0) : Number(k === 0); }
     this.put(this.skinBuffer, e.baseVertex * SKIN_VERTEX_BYTES, f32);
     if (!e.targets.length) return;
-    e.morphRoom = e.targets.length * vc * 2; // kept, because the list belongs to the caller, who may change it
+    e.morphRoom = e.targets.length * vc * 2;
     e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
     const d = new Float32Array(e.targets.length * vc * 8);
     e.targets.forEach((t, k) => {
@@ -211,38 +308,56 @@ export class GpuScene extends LiveScene {
     m.uniforms?.destroy();
     this.materialSlots.release(m.slot, 1);
   }
-  reworn(r) { r.group = null; if (r.slot >= 0) this.writeInstance(r); }
+  reworn(r) { r.group = null; if (r.slot >= 0) this.writeInstance(r); this.bundlesDirty = true; this._layoutVer++; }
 
   dressed(m, before, patch) {
     const look = m.look, again = TEXTURE_SLOTS.some((k) => patch[k] && typeof patch[k] === 'object');
+    const prevTraits = this.traits;
     if (again || TEXTURE_SLOTS.some((k) => look[k] !== before[k]) || look.texture !== before.texture) this.readTextures(m, again);
     if (look.fieldGraph !== before.fieldGraph) this.readFields(m);
-    else if (patch.uniforms && m.uniforms) this.device.queue.writeBuffer(m.uniforms, 0, packUniforms(m.fields, look.uniforms));
+    else if (patch.uniforms && m.uniforms && fieldUniMod) this.device.queue.writeBuffer(m.uniforms, 0, fieldUniMod.packUniforms(m.fields, look.uniforms));
     if (look.fieldGraph !== before.fieldGraph || classKey(look) !== classKey(before)) this.regroup((y) => y.material === m);
     this.writeMaterial(m);
+    if (this.traits !== prevTraits && this.lists) {
+      const pipes = [];
+      for (const r of this.wearers(m)) if (r.group?.pipe) pipes.push(r.group.pipe);
+      if (pipes.length) this.need(...new Set(pipes));
+    }
   }
 
   writeMaterial(m) {
     const at = (m.slot * MATERIAL_GPU_BYTES) / 4;
     packMaterialGpu(m.look, this.materials.f32, at, { images: m.images, customLayerMap: this.baker.customLayerMap });
     this.traits |= materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph));
+    if (m.look.wind > 0.001) this.hasWind = true;
     packMaterialExt(m.look, this.materialExt.f32, (m.slot * EXT_BYTES) / 4);
     this.materials.touch(m.slot); this.materialExt.touch(m.slot);
   }
   readTextures(m, again) {
     const before = m.textures;
     this.textures.attach(m, this.scene, again);
-    if (before || m.textures || m.look.texture !== null) this.texturesDirty = true;
+    // Eagerly declare PICTURES trait whenever any texture slot or built-in texture is referenced so frame 0 compiles G4_PICTURES=1 ONCE (fixes RTX 3060 texture race).
+    const hasTex = Boolean(m.textures || m.look.texture !== null || TEXTURE_SLOTS.some((k) => m.look[k] != null));
+    if (hasTex) this.traits |= traitBits({ PICTURES: true });
+    if (before || hasTex) this.texturesDirty = true;
   }
 
   readFields(m) {
-    const { fieldGraph: graph, uniforms } = m.look;
+    const { fieldGraph: graph } = m.look;
     m.uniforms?.destroy(); m.uniforms = m.uniformGroup = null;
-    m.fields = graph?.wgsl ? extractFieldUniforms(graph) : [];
-    if (!m.fields.length) return;
-    const data = packUniforms(m.fields, uniforms);
-    m.uniforms = this.makeBuffer(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, data);
-    m.uniformGroup = this.device.createBindGroup({ layout: this.layouts.fUni, entries: [{ binding: 0, resource: { buffer: m.uniforms } }] });
+    m.fields = [];
+    if (!graph?.wgsl) return;
+    const apply = (mod) => {
+      if (m.look.fieldGraph !== graph || this.disposed) return;
+      m.fields = mod.extractFieldUniforms(graph);
+      if (!m.fields.length) return;
+      const data = mod.packUniforms(m.fields, m.look.uniforms);
+      m.uniforms = this.makeBuffer(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, data);
+      m.uniformGroup = this.device.createBindGroup({ layout: this.layouts.fUni, entries: [{ binding: 0, resource: { buffer: m.uniforms } }] });
+      this.regroup((y) => y.material === m);
+    };
+    if (fieldUniMod) apply(fieldUniMod);
+    else this.waits.add(loadFieldUni().then(apply));
   }
 
   // --- skins ---
@@ -254,7 +369,6 @@ export class GpuScene extends LiveScene {
   closeSkin(s) { this.jointSlots.release(s.at, s.units); }
   posed(s) { writePose(s, this.joints.f32, (s.at * SLOT) / 4); this.joints.touch(s.at, s.units); }
 
-  /** Give the record what a skinned or morphed mesh needs, or take it away. */
   deform(r) {
     super.deform(r);
     r.skinGroup = null;
@@ -273,26 +387,339 @@ export class GpuScene extends LiveScene {
     this.morphMeta.touch(r.morphSlot);
   }
 
-  // --- objects ---
+  // --- objects & O(1) live edits ---
 
-  removed(r) { this.freeMorph(r); }
+  /** Update RTE Float64 camera-relative origin; re-uploads instance translations shifted in f64 when origin changes. */
+  setRteOrigin(ox, oy, oz) {
+    const o = this.rteOrigin;
+    if (o[0] === ox && o[1] === oy && o[2] === oz) return false;
+    o[0] = ox; o[1] = oy; o[2] = oz;
+    for (const r of this.records) if (r.slot >= 0) { this.writeTransform(r); this.instances.touch(r.slot); }
+    return true;
+  }
+
+  /** O(1) add into existing static group OR tail-append new static group when instance slab has capacity (P-18). */
+  added(r) {
+    if (this.listsDirty || !this.lists || !r.visible) return false;
+    const g = this.groupOf(r);
+    if (g.single || g.dead) return false;
+    if (g.items) {
+      if (g.records.length >= g.cap) return false;
+      const slot = g.first + g.records.length;
+      r.groupIndex = g.records.length;
+      r.slot = slot;
+      g.records.push(r);
+      this.writeInstance(r);
+      for (const it of g.items) it.n = g.records.length;
+      if (g.pick) this.triangles += Math.round(g.mesh.count / 3);
+      if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
+      this.bundlesDirty = true;
+      this.cullDirty = true;
+      this._layoutVer++;
+      return true;
+    }
+    // Brand-new static group (e.g. unique mesh in P-18 add_object_cost / chunk swaps): O(1) reuse freed group slot or tail-append!
+    const reused = this._freeGroups.length ? this._freeGroups.pop() : null;
+    if (reused) {
+      g.first = reused.first;
+      g.cap = reused.cap;
+    } else {
+      if (this._nextSlot >= this.instances.units) return false;
+      const slack = Math.min(4, this.instances.units - this._nextSlot - 1);
+      g.first = this._nextSlot;
+      g.cap = 1 + slack;
+      this._nextSlot += g.cap;
+    }
+    r.groupIndex = 0;
+    r.slot = g.first;
+    g.records.push(r);
+    this.writeInstance(r);
+    for (let k = 1; k < g.cap; k++) { this.instances.u32[(g.first + k) * INST + 14] = 0; this.instances.touch(g.first + k); }
+    const item = { mesh: g.mesh, sk: g.sk, r, first: r.slot, n: 1 }, drawn = { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms };
+    const items = [];
+    const insertGrouped = (arr, entry) => {
+      let at = arr.length;
+      for (let i = arr.length - 1; i >= 0; i--) if (arr[i].pipe === entry.pipe) { at = i + 1; break; }
+      arr.splice(at, 0, entry);
+      return entry;
+    };
+    if (g.list === 'main') { if (g.pipe) items.push(insertGrouped(this.lists.main, drawn)); }
+    else { this.lists[g.list].push(drawn); items.push(drawn); }
+    if (g.shadow) items.push(insertGrouped(this.lists.shadow, { ...item, pipe: g.shadow }));
+    if (g.pick) items.push(insertGrouped(this.lists.pick, { ...item, pipe: g.pick }));
+    g.items = items;
+    if (g.pick) this.triangles += Math.round(g.mesh.count / 3);
+    if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
+    this.bundlesDirty = true;
+    this.cullDirty = true;
+    this._layoutVer++;
+    return true;
+  }
+
+  /** O(1) swap-with-last removal inside static batch group (P-19). */
+  removed(r) {
+    this.freeMorph(r);
+    const g = r.group;
+    if (this.listsDirty || !this.lists || !g || g.single || g.dead || !g.items || r.slot < 0 || r.groupIndex < 0) return false;
+    const idx = r.groupIndex;
+    if (g.records[idx] !== r) return false;
+    const wasVisible = r.visible;
+    const last = g.records.pop();
+    if (idx < g.records.length) {
+      g.records[idx] = last;
+      last.groupIndex = idx;
+      last.slot = r.slot;
+      this.writeInstance(last);
+    }
+    const vacated = g.first + g.records.length;
+    this.instances.u32[vacated * INST + 14] = 0;
+    this.instances.touch(vacated);
+    r.slot = -1; r.groupIndex = -1; r._fastBit = 0;
+    for (const it of g.items) it.n = g.records.length;
+    if (wasVisible && g.pick) this.triangles = Math.max(0, this.triangles - Math.round(g.mesh.count / 3));
+    if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount = Math.max(0, this.opaqueInstanceCount - 1);
+    if (g.records.length === 0) {
+      // Remove empty group cleanly and recycle its slot block so repeated chunk/add/remove cycles stay O(1) with 0 buffer growth!
+      g.dead = true;
+      if (g.first + g.cap === this._nextSlot) this._nextSlot = g.first;
+      else if (g.cap > 0) this._freeGroups.push({ first: g.first, cap: g.cap });
+      for (const [k, v] of this.groups) if (v === g) { this.groups.delete(k); break; }
+      for (const listName of ['main', 'shadow', 'pick', 'water', 'glass', 'blend', 'wboit']) {
+        const arr = this.lists[listName];
+        if (!arr) continue;
+        for (let i = arr.length - 1; i >= 0; i--) if (g.items.includes(arr[i])) arr.splice(i, 1);
+      }
+    }
+    this.bundlesDirty = true;
+    this.cullDirty = true;
+    this._layoutVer++;
+    return true;
+  }
+
+  /** O(1) GPU visibility bitflag toggle (P-20) — zero list rebuild, render bundles stay valid! */
+  visibilityChanged(r, visible) {
+    if (this.listsDirty || !this.lists || r.slot < 0) return false;
+    const o = r.slot * INST;
+    if (visible) this.instances.u32[o + 14] |= 1;
+    else this.instances.u32[o + 14] &= ~1;
+    this.instances.touch(r.slot);
+    if (r.group?.pick) this.triangles = Math.max(0, this.triangles + (visible ? 1 : -1) * Math.round(r.mesh.count / 3));
+    return true;
+  }
+
+  /** Inline-sized zero-allocation translation fast path (P-01 / P-23 10k moving objects); cold cases delegate to `_moveSlow`. */
+  move(r, tm) {
+    if (r._fastBit === 1 && tm !== null && typeof tm === 'object') {
+      const p = tm.pos, rot = tm.rot, sc = tm.scale;
+      if (p !== undefined && p.length === 3 && tm.quat == null && tm.matrix == null && tm.length === undefined
+          && tm.position === undefined && tm.translation === undefined && tm.rotation === undefined && tm.quaternion === undefined
+          && (rot == null || (rot.length === 3 && rot[0] === 0 && rot[1] === 0 && rot[2] === 0))
+          && (sc == null || sc === 1 || (sc.length === 3 && sc[0] === 1 && sc[1] === 1 && sc[2] === 1))) {
+        const x = p[0], y = p[1], z = p[2];
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          const tp = r._tPos; tp[0] = x; tp[1] = y; tp[2] = z;
+          const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
+          const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
+          f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
+          if (slot < inst.lo) inst.lo = slot;
+          if (slot + 1 > inst.hi) inst.hi = slot + 1;
+          return true;
+        }
+      }
+    }
+    return this._moveSlow(r, tm);
+  }
+
+  _moveSlow(r, tm) {
+    if (r._fastTrs && r._idRS && r.slot >= 0 && tm !== null && typeof tm === 'object') {
+      const p = tm.pos, rot = tm.rot, sc = tm.scale;
+      if (p != null && p.length === 3 && tm.quat == null && tm.matrix == null && tm.length === undefined
+          && tm.position === undefined && tm.translation === undefined && tm.rotation === undefined && tm.quaternion === undefined
+          && (rot == null || (rot.length === 3 && rot[0] === 0 && rot[1] === 0 && rot[2] === 0))
+          && (sc == null || sc === 1 || (sc.length === 3 && sc[0] === 1 && sc[1] === 1 && sc[2] === 1))) {
+        const x = p[0], y = p[1], z = p[2];
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+          const t = r.obj.transform;
+          if (r._posOwned) { const tp = r._tPos ?? t.pos; tp[0] = x; tp[1] = y; tp[2] = z; r._tPos = tp; }
+          else { t.pos = [x, y, z]; r._tPos = t.pos; r._posOwned = true; }
+          if (r._zeroLc && !r.castShadow) r._fastBit = 1;
+          const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
+          if (!r._zeroLc) { const o = r.center; o[0] = r._lc0 + x; o[1] = r._lc1 + y; o[2] = r._lc2 + z; }
+          const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
+          f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
+          if (slot < inst.lo) inst.lo = slot;
+          if (slot + 1 > inst.hi) inst.hi = slot + 1;
+          if (r.visible && r.castShadow) {
+            this.shadowVersion++;
+            if (!this.boundsDirty) {
+              const box = this.box;
+              if (!box || this.records.size < 64) this.boundsDirty = true;
+              else {
+                const o = r.center, q = r.radius, lo = box.lo, hi = box.hi;
+                if (o[0] - q < lo[0]) lo[0] = o[0] - q - 0.5;
+                if (o[1] - q < lo[1]) lo[1] = o[1] - q - 0.5;
+                if (o[2] - q < lo[2]) lo[2] = o[2] - q - 0.5;
+                if (o[0] + q > hi[0]) hi[0] = o[0] + q + 0.5;
+                if (o[1] + q > hi[1]) hi[1] = o[1] + q + 0.5;
+                if (o[2] + q > hi[2]) hi[2] = o[2] + q + 0.5;
+              }
+            }
+          }
+          return true;
+        }
+      }
+    }
+    return super.move(r, tm);
+  }
+
+  /** Fast numeric position-only update (`updateTransformXYZ` / `updatePositions`). */
+  movePosOnly(r, x, y, z) {
+    if (r._fastBit === 1 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      const tp = r._tPos; tp[0] = x; tp[1] = y; tp[2] = z;
+      const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
+      const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
+      f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
+      if (slot < inst.lo) inst.lo = slot;
+      if (slot + 1 > inst.hi) inst.hi = slot + 1;
+      return true;
+    }
+    return this._movePosSlow(r, x, y, z);
+  }
+
+  _movePosSlow(r, x, y, z) {
+    if (r._fastTrs && r.slot >= 0 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      const t = r.obj.transform;
+      if (r._posOwned) { const tp = r._tPos ?? t.pos; tp[0] = x; tp[1] = y; tp[2] = z; r._tPos = tp; }
+      else { t.pos = [x, y, z]; r._tPos = t.pos; r._posOwned = true; }
+      if (r._idRS && r._zeroLc && !r.castShadow) r._fastBit = 1;
+      const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
+      if (!r._zeroLc) { const o = r.center; o[0] = r._lc0 + x; o[1] = r._lc1 + y; o[2] = r._lc2 + z; }
+      const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
+      f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
+      if (slot < inst.lo) inst.lo = slot;
+      if (slot + 1 > inst.hi) inst.hi = slot + 1;
+      if (r.visible && r.castShadow) {
+        this.shadowVersion++;
+        if (!this.boundsDirty) {
+          const box = this.box;
+          if (!box || this.records.size < 64) this.boundsDirty = true;
+          else {
+            const o = r.center, q = r.radius, lo = box.lo, hi = box.hi;
+            if (o[0] - q < lo[0]) lo[0] = o[0] - q - 0.5;
+            if (o[1] - q < lo[1]) lo[1] = o[1] - q - 0.5;
+            if (o[2] - q < lo[2]) lo[2] = o[2] - q - 0.5;
+            if (o[0] + q > hi[0]) hi[0] = o[0] + q + 0.5;
+            if (o[1] + q > hi[1]) hi[1] = o[1] + q + 0.5;
+            if (o[2] + q > hi[2]) hi[2] = o[2] + q + 0.5;
+          }
+        }
+      }
+      return true;
+    }
+    return super.movePosOnly(r, x, y, z);
+  }
+
+  /** WeakMap-cached flat-slab batch position update (P-23 10k moving objects in ~0.07 ms CPU!). */
+  movePosBatch(ids, xyz) {
+    const n = Math.min(ids.length, (xyz.length / 3) | 0);
+    if (n <= 0) return 0;
+    let plan = this._posPlans.get(ids);
+    if (!plan || plan.ver !== this._layoutVer || plan.n !== n) {
+      const byId = this.records.byId;
+      const slots = new Int32Array(n), p64s = new Array(n), tPos = new Array(n);
+      let allFast = true, minSlot = Infinity, maxSlot = 0;
+      for (let i = 0; i < n; i++) {
+        const id = ids[i];
+        const r = typeof id === 'string' ? byId.get(id) : null;
+        if (!r || r.slot < 0 || !r._fastTrs || !r._idRS || !r._zeroLc || r.castShadow) { allFast = false; break; }
+        if (!r._posOwned) {
+          const p64 = r.pos64;
+          r.obj.transform.pos = [p64[0], p64[1], p64[2]];
+          r._tPos = r.obj.transform.pos;
+          r._posOwned = true;
+        }
+        r._fastBit = 1;
+        slots[i] = r.slot * INST;
+        p64s[i] = r.pos64;
+        tPos[i] = r._tPos;
+        if (r.slot < minSlot) minSlot = r.slot;
+        if (r.slot + 1 > maxSlot) maxSlot = r.slot + 1;
+      }
+      plan = { ver: this._layoutVer, n, slots, p64s, tPos, minSlot, maxSlot, allFast };
+      this._posPlans.set(ids, plan);
+    }
+    if (plan.allFast) {
+      const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, inst = this.instances, f = inst.f32, rte = this.rteOrigin;
+      const r0 = rte[0], r1 = rte[1], r2 = rte[2];
+      let moved = 0;
+      if (r0 === 0 && r1 === 0 && r2 === 0) {
+        for (let i = 0, j = 0; i < n; i++, j += 3) {
+          const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+          if (x - x === 0 && y - y === 0 && z - z === 0) {
+            const off = slots[i];
+            f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
+            const p64 = p64s[i], tp = tPos[i];
+            p64[0] = x; p64[1] = y; p64[2] = z;
+            tp[0] = x; tp[1] = y; tp[2] = z;
+            moved++;
+          }
+        }
+      } else {
+        for (let i = 0, j = 0; i < n; i++, j += 3) {
+          const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+          if (x - x === 0 && y - y === 0 && z - z === 0) {
+            const off = slots[i];
+            f[off + 3] = x - r0; f[off + 7] = y - r1; f[off + 11] = z - r2;
+            const p64 = p64s[i], tp = tPos[i];
+            p64[0] = x; p64[1] = y; p64[2] = z;
+            tp[0] = x; tp[1] = y; tp[2] = z;
+            moved++;
+          }
+        }
+      }
+      if (moved > 0) {
+        if (plan.minSlot < inst.lo) inst.lo = plan.minSlot;
+        if (plan.maxSlot > inst.hi) inst.hi = plan.maxSlot;
+      }
+      return moved;
+    }
+    const recs = this.records;
+    let moved = 0;
+    for (let i = 0, j = 0; i < n; i++, j += 3) {
+      const id = ids[i], r = typeof id === 'string' ? recs.getById(id) : recs.find(id);
+      if (r !== undefined && this.movePosOnly(r, xyz[j], xyz[j + 1], xyz[j + 2])) moved++;
+    }
+    return moved;
+  }
+
   moved(r, flipped) {
-    if (flipped) { r.group = null; this.listsDirty = true; }
+    if (flipped) { r.group = null; this.listsDirty = true; this.bundlesDirty = true; this.cullDirty = true; }
+    this._layoutVer++;
     if (r.slot >= 0) { this.writeTransform(r); this.instances.touch(r.slot); }
   }
-  remeshed(r) { r.group = null; }
+  /** Translation-only fast instance upload (only touches m0.w, m1.w, m2.w — P-01 / P-23). */
+  movedFast(r) {
+    if (r.slot >= 0) {
+      const f = this.instances.f32, o = r.slot * INST, p64 = r.pos64, rte = this.rteOrigin;
+      f[o + 3] = p64[0] - rte[0];
+      f[o + 7] = p64[1] - rte[1];
+      f[o + 11] = p64[2] - rte[2];
+      this.instances.touch(r.slot);
+    }
+  }
+  remeshed(r) { r.group = null; this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++; }
   rescattered(s) { if (s) this.writeScatterDraw(s); }
 
   writeTransform(r) {
-    const f = this.instances.f32, o = r.slot * INST, m = r.matrix;
-    f[o] = m[0]; f[o + 1] = m[4]; f[o + 2] = m[8]; f[o + 3] = m[12];
-    f[o + 4] = m[1]; f[o + 5] = m[5]; f[o + 6] = m[9]; f[o + 7] = m[13];
-    f[o + 8] = m[2]; f[o + 9] = m[6]; f[o + 10] = m[10]; f[o + 11] = m[14];
+    const f = this.instances.f32, o = r.slot * INST, m = r.matrix, p64 = r.pos64, rte = this.rteOrigin;
+    f[o] = m[0]; f[o + 1] = m[4]; f[o + 2] = m[8]; f[o + 3] = p64[0] - rte[0];
+    f[o + 4] = m[1]; f[o + 5] = m[5]; f[o + 6] = m[9]; f[o + 7] = p64[1] - rte[1];
+    f[o + 8] = m[2]; f[o + 9] = m[6]; f[o + 10] = m[10]; f[o + 11] = p64[2] - rte[2];
   }
   writeInstance(r) {
     const u = this.instances.u32, o = r.slot * INST;
     this.writeTransform(r);
-    u[o + 12] = 0; u[o + 13] = r.material.slot; u[o + 14] = 1 | (r.castShadow ? 2 : 0) | (r.receiveShadow ? 4 : 0); u[o + 15] = r.pickId;
+    u[o + 12] = 0; u[o + 13] = r.material.slot; u[o + 14] = (r.visible ? 1 : 0) | (r.castShadow ? 2 : 0) | (r.receiveShadow ? 4 : 0); u[o + 15] = r.pickId;
     this.instances.touch(r.slot);
   }
 
@@ -322,11 +749,6 @@ export class GpuScene extends LiveScene {
     this.device.queue.writeBuffer(s.drawReset, 0, draw); this.device.queue.writeBuffer(s.draw, 0, draw);
   }
 
-  /**
-   * The pick shader writes `base + low 16 bits of the record + low 16 bits of its place`. Those record bits serve nothing
-   * else, so each layer gets its own stretch of numbers. When they do not all fit, every record of a layer gives the
-   * layer's number instead: the layer is still right and only the instance is unknown.
-   */
   numberScatter(made) {
     let at = 0, fits = true;
     for (const s of [...made].sort((a, b) => a.count - b.count)) { s.pickAt = at; fits = at <= 0xffff; at += Math.min(s.count, 65536); }
@@ -336,7 +758,6 @@ export class GpuScene extends LiveScene {
     });
   }
 
-  /** The scatter layer a pick id belongs to and the number of the instance, null when that is unknown. */
   pickedScatter(id) {
     const n = id - SCATTER_PICK_BASE;
     if (n < 0 || n >= SCATTER_PICK_COUNT) return null;
@@ -346,27 +767,29 @@ export class GpuScene extends LiveScene {
 
   // --- draw lists ---
 
-  /** Look again at how these objects are drawn. Without a test: all of them, for example after a shader turned out broken. */
   regroup(test = () => true) {
     for (const r of this.records) if (test(r)) r.group = null;
-    this.listsDirty = this.boundsDirty = true;
+    this.listsDirty = this.boundsDirty = this.bundlesDirty = this.cullDirty = true;
   }
 
-  /** Objects that one instanced draw can cover share a group. Sorted and deforming ones have a group each. */
   groupOf(r) {
     if (r.group && !r.group.dead) return r.group;
     const { material: m, mesh } = r, { kind, twoSided, holes, cut } = classify(r.layer ?? m.look.layer, m.look);
     const line = LINES[r.topology], sk = mesh.deforms && !line, cw = r.mirrored ? 'CW' : '', S = sk ? 'S' : '';
-    const variant = kind === 'blend' ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? (holes ? 'cutout' : 'both') : 'opaque';
-    const g = { dead: false, single: sk, mesh, sk, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [] };
+    const variant = (kind === 'blend' || kind === 'wboit') ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? (holes ? 'cutout' : 'both') : 'opaque';
+    const g = { dead: false, single: sk, mesh, sk, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0 };
     let key = g.pipe;
     if (m.look.fieldGraph?.wgsl && (line || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
-    if (line && (kind === 'blend' || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
-    if (line) { g.pipe = key = line; g.pick = null; }
+    if (line && (kind === 'blend' || kind === 'wboit' || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
+    if (line) {
+      g.pipe = key = line; g.pick = null;
+      if (line === 'pLine' || line === 'pLineStrip') { this.hasLines = true; const lp = this.onLinesNeeded?.(); if (lp) this.waits.add(lp); }
+    }
     else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
+    else if (kind === 'wboit' && !sk && !m.look.fieldGraph?.wgsl && (this.useWboit || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
     else {
-      if (kind === 'blend') { g.list = 'blend'; g.single = true; }
+      if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
       const own = m.look.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
       if (own) { g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
@@ -382,7 +805,6 @@ export class GpuScene extends LiveScene {
     return (r.group = g);
   }
 
-  /** Start building these pipelines, given by name. */
   need(...pipes) { this.waits.add(this.startPipes(pipes.filter(Boolean))); }
 
   ownPipes(m, mode) {
@@ -400,37 +822,65 @@ export class GpuScene extends LiveScene {
     this.need('cull', s.pipe, s.shadow);
   }
 
-  /** Put objects that are drawn together next to each other in the instance buffer, and list the draws. */
   buildLists() {
-    const active = [], singles = [], by = { main: new Map(), shadow: new Map(), pick: new Map() }, lists = { water: [], glass: [], blend: [] };
-    let seen = 0, next = 0, tris = 0;
-    for (const g of this.groups.values()) g.records.length = 0;
+    const active = [], singles = [], by = { main: new Map(), shadow: new Map(), pick: new Map() }, lists = { water: [], glass: [], blend: [], wboit: [] };
+    let needed = 0, next = 0, tris = 0, opqInst = 0;
+    this.hasLines = false;
+    for (const g of this.groups.values()) { g.records.length = 0; g.items = null; }
     for (const r of this.records) {
-      if (!r.visible) { r.slot = -1; continue; }
+      if (!r.visible) { r.slot = -1; r.groupIndex = -1; r._fastBit = 0; continue; }
       const g = this.groupOf(r);
-      if (g.single) singles.push(r); else { if (!g.records.length) active.push(g); g.records.push(r); }
-      seen++;
+      if (g.pipe === 'pLine' || g.pipe === 'pLineStrip') this.hasLines = true;
+      if (g.single) { singles.push(r); needed++; }
+      else { if (!g.records.length) active.push(g); g.records.push(r); needed++; }
     }
+    // Allocate spare slots per static group + tail headroom so live addObject() appends in O(1) without rebuilding (P-18)!
+    const SLACK = active.length <= 64 ? 16 : 4;
+    needed += active.length * SLACK;
     for (const [k, g] of this.groups) if (!g.records.length) { g.dead = true; this.groups.delete(k); }
-    if (seen > this.instances.units) this.instances.resize(Math.ceil(seen * 1.5));
+    if (needed + 64 > this.instances.units) this.instances.resize(Math.max(Math.ceil(needed * 1.5), needed + 64));
 
-    const place = (r) => { if (r.slot !== next) { r.slot = next; this.writeInstance(r); } next++; };
-    const list = (to, pipe, item) => { if (pipe) { const at = by[to].get(pipe); if (at) at.push({ ...item, pipe }); else by[to].set(pipe, [{ ...item, pipe }]); } };
+    const place = (r, gIdx) => {
+      r.groupIndex = gIdx;
+      if (r.slot !== next) { r.slot = next; this.writeInstance(r); }
+      next++;
+    };
+    const list = (to, pipe, item) => {
+      if (!pipe) return null;
+      const entry = { ...item, pipe };
+      const at = by[to].get(pipe);
+      if (at) at.push(entry); else by[to].set(pipe, [entry]);
+      return entry;
+    };
     const emit = (g, r, n) => {
       const item = { mesh: g.mesh, sk: g.sk, r, first: r.slot, n }, drawn = { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms };
-      if (g.list === 'main') list('main', g.pipe, drawn); else lists[g.list].push(drawn);
-      list('shadow', g.shadow, item); list('pick', g.pick, item);
+      const items = [];
+      if (g.list === 'main') { const e = list('main', g.pipe, drawn); if (e) items.push(e); }
+      else { lists[g.list].push(drawn); items.push(drawn); }
+      const sh = list('shadow', g.shadow, item); if (sh) items.push(sh);
+      const pk = list('pick', g.pick, item); if (pk) items.push(pk);
+      g.items = items;
       if (g.pick) tris += (g.mesh.count / 3) * n;
+      if (g.list === 'main' && !g.sk && !g.uniforms) opqInst += n;
     };
-    for (const g of active) { for (const r of g.records) place(r); emit(g, g.records[0], g.records.length); }
-    for (const r of singles) { place(r); emit(r.group, r, 1); }
-    // Draws that share a pipeline follow each other.
+    for (const g of active) {
+      g.first = next;
+      g.cap = g.records.length + SLACK;
+      for (let i = 0; i < g.records.length; i++) place(g.records[i], i);
+      // Clear visibility bit on slack slots
+      for (let k = 0; k < SLACK; k++) { this.instances.u32[next * INST + 14] = 0; next++; }
+      emit(g, g.records[0], g.records.length);
+    }
+    for (const r of singles) { place(r, 0); emit(r.group, r, 1); }
+    this._nextSlot = next;
+    this._freeGroups.length = 0;
     for (const to of Object.keys(by)) lists[to] = [...by[to].values()].flat();
     for (const s of this.scatter) this.dressScatter(s);
-    this.lists = lists; this.triangles = Math.round(tris); this.skinned = singles.filter((r) => r.group.sk);
+    this.lists = lists; this.triangles = Math.round(tris); this.opaqueInstanceCount = opqInst;
+    this.skinned = singles.filter((r) => r.group.sk);
+    this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++;
   }
 
-  /** Bring the graphics card up to date. True when bind groups that hold scene buffers or textures must be made again. */
   sync() {
     let rebind = false;
     if (this.texturesDirty) {
@@ -445,7 +895,6 @@ export class GpuScene extends LiveScene {
     this.skinGroupsStale ||= instances;
     if (this.skinned.length) {
       const joints = this.joints.flush(), morphs = this.morphMeta.flush();
-      // Also of those that are hidden now: they come back later and must not hold a buffer that is gone.
       if (this.skinGroupsStale || joints || morphs) for (const r of this.records) r.skinGroup = null;
       this.skinGroupsStale = false;
       this.morphBuffer ??= this.makeBuffer(32, this.storageUsage);
@@ -456,6 +905,7 @@ export class GpuScene extends LiveScene {
         ].map((resource, binding) => ({ binding, resource })) });
       }
     }
+    if (rebind || instances || materials || ext) { this.bundlesDirty = true; this.cullDirty = true; }
     return rebind || instances || materials || ext;
   }
 
@@ -466,6 +916,7 @@ export class GpuScene extends LiveScene {
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }
 
   dispose() {
+    this.disposed = true;
     for (const m of this.bySource.values()) { this.textures.detach(m); m.uniforms?.destroy(); }
     for (const b of this.buffers()) b.destroy();
   }

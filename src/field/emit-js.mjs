@@ -6,19 +6,101 @@ import { analyzeFieldGraph, invokeBuilder, TYPE_WIDTH, INPUT_TYPES } from './ast
 import { emitWGSL } from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
 
-// --- 1:1 Deterministic Runtime Matching WGSL & GLSL 300 es ---
-function g4_hash_u32(n) {
-  n = n >>> 0;
-  n = ((n ^ 61) ^ (n >>> 16)) >>> 0;
-  n = (n + ((n << 3) >>> 0)) >>> 0;
-  n = (n ^ (n >>> 4)) >>> 0;
-  n = Math.imul(n, 0x27d4eb2d) >>> 0;
-  n = (n ^ (n >>> 15)) >>> 0;
-  return n;
+// --- 1:1 Deterministic Runtime Matching WGSL & GLSL 300 es (PCG3D/2D + Quilez Voronoi) ---
+const pcgScratch = /* @__PURE__ */ new Uint32Array(3);
+const INV_24 = 1.0 / 16777216.0;
+
+function g4_pcg3d_into(ix, iy, iz) {
+  let x = (Math.imul(ix | 0, 1664525) + 1013904223) >>> 0;
+  let y = (Math.imul(iy | 0, 1664525) + 1013904223) >>> 0;
+  let z = (Math.imul(iz | 0, 1664525) + 1013904223) >>> 0;
+  x = (x + Math.imul(y, z)) >>> 0;
+  y = (y + Math.imul(z, x)) >>> 0;
+  z = (z + Math.imul(x, y)) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  y = (y ^ (y >>> 16)) >>> 0;
+  z = (z ^ (z >>> 16)) >>> 0;
+  x = (x + Math.imul(y, z)) >>> 0;
+  y = (y + Math.imul(z, x)) >>> 0;
+  z = (z + Math.imul(x, y)) >>> 0;
+  pcgScratch[0] = x;
+  pcgScratch[1] = y;
+  pcgScratch[2] = z;
+}
+
+function g4_pcg2d_into(ix, iy) {
+  let x = (Math.imul(ix | 0, 1664525) + 1013904223) >>> 0;
+  let y = (Math.imul(iy | 0, 1664525) + 1013904223) >>> 0;
+  x = (x + Math.imul(y, 1664525)) >>> 0;
+  y = (y + Math.imul(x, 1664525)) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  y = (y ^ (y >>> 16)) >>> 0;
+  x = (x + Math.imul(y, 1664525)) >>> 0;
+  y = (y + Math.imul(x, 1664525)) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  y = (y ^ (y >>> 16)) >>> 0;
+  pcgScratch[0] = x;
+  pcgScratch[1] = y;
 }
 
 function g4_hash_lat(ix, iy, iz) {
-  return g4_hash_u32((ix >>> 0) ^ g4_hash_u32((iy >>> 0) ^ g4_hash_u32(iz >>> 0)));
+  g4_pcg3d_into(ix, iy, iz);
+  return pcgScratch[0];
+}
+
+function g4_hash_lat2(ix, iy) {
+  g4_pcg2d_into(ix, iy);
+  return pcgScratch[0];
+}
+
+function g4_hash33(ix, iy, iz) {
+  g4_pcg3d_into(ix, iy, iz);
+  return [(pcgScratch[0] >>> 8) * INV_24, (pcgScratch[1] >>> 8) * INV_24, (pcgScratch[2] >>> 8) * INV_24];
+}
+
+function g4_hash3(ix, iy, iz) {
+  g4_pcg3d_into(ix, iy, iz);
+  return (((pcgScratch[0] ^ pcgScratch[1] ^ pcgScratch[2]) >>> 0) >>> 8) * INV_24;
+}
+
+function g4_hash22(ix, iy) {
+  g4_pcg2d_into(ix, iy);
+  return [(pcgScratch[0] >>> 8) * INV_24, (pcgScratch[1] >>> 8) * INV_24];
+}
+
+function g4_hash2(ix, iy) {
+  g4_pcg2d_into(ix, iy);
+  return (((pcgScratch[0] ^ pcgScratch[1]) >>> 0) >>> 8) * INV_24;
+}
+
+function g4_grad2(h, px, py) {
+  const g = h & 7;
+  const a = (g & 1) === 0 ? 1.0 : -1.0;
+  const b = (g & 2) === 0 ? 0.5 : -0.5;
+  return g < 4 ? (a * px + b * py) : (b * px + a * py);
+}
+
+function g4_noise2d_xy(px, py) {
+  const flx = Math.floor(px);
+  const fly = Math.floor(py);
+  const ix = flx | 0;
+  const iy = fly | 0;
+  const fx = px - flx;
+  const fy = py - fly;
+  const ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+  const uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+  const n00 = g4_grad2(g4_hash_lat2(ix,     iy),     fx,       fy);
+  const n10 = g4_grad2(g4_hash_lat2(ix + 1, iy),     fx - 1.0, fy);
+  const n01 = g4_grad2(g4_hash_lat2(ix,     iy + 1), fx,       fy - 1.0);
+  const n11 = g4_grad2(g4_hash_lat2(ix + 1, iy + 1), fx - 1.0, fy - 1.0);
+  const nx0 = n00 + (n10 - n00) * ux;
+  const nx1 = n01 + (n11 - n01) * ux;
+  const val = (nx0 + (nx1 - nx0) * uy) * 0.5 + 0.5;
+  return val < 0.0 ? 0.0 : (val > 1.0 ? 1.0 : val);
+}
+
+function g4_noise2d(p) {
+  return g4_noise2d_xy(p[0], p[1]);
 }
 
 function g4_grad3(h, px, py, pz) {
@@ -82,6 +164,22 @@ function g4_fbm(p, octaves, lacunarity, gain) {
   return sum / (norm > 1e-6 ? norm : 1e-6);
 }
 
+function g4_fbm2d(p, octaves, lacunarity, gain) {
+  let sum = 0.0;
+  let amp = 0.5;
+  let norm = 0.0;
+  let qx = p[0], qy = p[1];
+  const n = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+  for (let i = 0; i < n; i++) {
+    sum += amp * g4_noise2d_xy(qx, qy);
+    norm += amp;
+    qx = qx * lacunarity + 17.13;
+    qy = qy * lacunarity + 31.71;
+    amp *= gain;
+  }
+  return sum / (norm > 1e-6 ? norm : 1e-6);
+}
+
 function g4_ridged(p, octaves, lacunarity, gain) {
   let sum = 0.0;
   let amp = 0.5;
@@ -100,6 +198,89 @@ function g4_ridged(p, octaves, lacunarity, gain) {
   return sum / (norm > 1e-6 ? norm : 1e-6);
 }
 
+function g4_ridged2d(p, octaves, lacunarity, gain) {
+  let sum = 0.0;
+  let amp = 0.5;
+  let norm = 0.0;
+  let qx = p[0], qy = p[1];
+  const n = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+  for (let i = 0; i < n; i++) {
+    const r = 1.0 - Math.abs(g4_noise2d_xy(qx, qy) * 2.0 - 1.0);
+    sum += amp * r * r;
+    norm += amp;
+    qx = qx * lacunarity + 17.13;
+    qy = qy * lacunarity + 31.71;
+    amp *= gain;
+  }
+  return sum / (norm > 1e-6 ? norm : 1e-6);
+}
+
+function g4_voronoi2d(p) {
+  const flx = Math.floor(p[0]);
+  const fly = Math.floor(p[1]);
+  const ix = flx | 0;
+  const iy = fly | 0;
+  const fpx = p[0] - flx;
+  const fpy = p[1] - fly;
+  let md = 8.0;
+  for (let y = -1; y <= 1; y++) {
+    for (let x = -1; x <= 1; x++) {
+      g4_pcg2d_into(ix + x, iy + y);
+      const rx = x + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+      const ry = y + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+      const d = rx * rx + ry * ry;
+      if (d < md) md = d;
+    }
+  }
+  const r = Math.sqrt(md);
+  return r > 1.0 ? 1.0 : r;
+}
+
+function g4_voronoi2_ext(p) {
+  const flx = Math.floor(p[0]);
+  const fly = Math.floor(p[1]);
+  const ix = flx | 0;
+  const iy = fly | 0;
+  const fpx = p[0] - flx;
+  const fpy = p[1] - fly;
+  let md = 8.0;
+  let mrx = 0.0, mry = 0.0;
+  let mgx = 0, mgy = 0;
+  for (let y = -1; y <= 1; y++) {
+    for (let x = -1; x <= 1; x++) {
+      g4_pcg2d_into(ix + x, iy + y);
+      const rx = x + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+      const ry = y + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+      const d = rx * rx + ry * ry;
+      if (d < md) {
+        md = d;
+        mrx = rx; mry = ry;
+        mgx = x; mgy = y;
+      }
+    }
+  }
+  let md2 = 8.0;
+  for (let y = -2; y <= 2; y++) {
+    for (let x = -2; x <= 2; x++) {
+      if (x === 0 && y === 0) continue;
+      const gx = mgx + x, gy = mgy + y;
+      g4_pcg2d_into(ix + gx, iy + gy);
+      const rx = gx + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+      const ry = gy + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+      const dfx = rx - mrx, dfy = ry - mry;
+      const dl = dfx * dfx + dfy * dfy;
+      if (dl > 1e-6) {
+        const invL = 1.0 / Math.sqrt(dl);
+        const dist = (0.5 * (mrx + rx) * dfx + 0.5 * (mry + ry) * dfy) * invL;
+        if (dist < md2) md2 = dist;
+      }
+    }
+  }
+  const f1 = Math.sqrt(md);
+  const cid = g4_hash2(ix + mgx, iy + mgy);
+  return [f1 > 1.0 ? 1.0 : f1, md2 > 0.0 ? md2 : 0.0, cid];
+}
+
 function g4_voronoi(p) {
   const flx = Math.floor(p[0]);
   const fly = Math.floor(p[1]);
@@ -111,16 +292,13 @@ function g4_voronoi(p) {
   const fpy = p[1] - fly;
   const fpz = p[2] - flz;
   let md = 8.0;
-  const inv = 1.0 / 16777216.0;
   for (let z = -1; z <= 1; z++) {
     for (let y = -1; y <= 1; y++) {
       for (let x = -1; x <= 1; x++) {
-        const hx = g4_hash_lat(ix + x, iy + y, iz + z);
-        const hy = g4_hash_u32(hx ^ 0x9e3779b9);
-        const hz = g4_hash_u32(hy ^ 0x85ebca6b);
-        const rx = x + (hx & 0x00ffffff) * inv - fpx;
-        const ry = y + (hy & 0x00ffffff) * inv - fpy;
-        const rz = z + (hz & 0x00ffffff) * inv - fpz;
+        g4_pcg3d_into(ix + x, iy + y, iz + z);
+        const rx = x + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+        const ry = y + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+        const rz = z + (pcgScratch[2] >>> 8) * INV_24 - fpz;
         const d = rx * rx + ry * ry + rz * rz;
         if (d < md) md = d;
       }
@@ -128,6 +306,60 @@ function g4_voronoi(p) {
   }
   const r = Math.sqrt(md);
   return r > 1.0 ? 1.0 : r;
+}
+
+function g4_voronoi3_ext(p) {
+  const flx = Math.floor(p[0]);
+  const fly = Math.floor(p[1]);
+  const flz = Math.floor(p[2]);
+  const ix = flx | 0;
+  const iy = fly | 0;
+  const iz = flz | 0;
+  const fpx = p[0] - flx;
+  const fpy = p[1] - fly;
+  const fpz = p[2] - flz;
+  let md = 8.0;
+  let mrx = 0.0, mry = 0.0, mrz = 0.0;
+  let mgx = 0, mgy = 0, mgz = 0;
+  for (let z = -1; z <= 1; z++) {
+    for (let y = -1; y <= 1; y++) {
+      for (let x = -1; x <= 1; x++) {
+        g4_pcg3d_into(ix + x, iy + y, iz + z);
+        const rx = x + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+        const ry = y + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+        const rz = z + (pcgScratch[2] >>> 8) * INV_24 - fpz;
+        const d = rx * rx + ry * ry + rz * rz;
+        if (d < md) {
+          md = d;
+          mrx = rx; mry = ry; mrz = rz;
+          mgx = x; mgy = y; mgz = z;
+        }
+      }
+    }
+  }
+  let md2 = 8.0;
+  for (let z = -1; z <= 1; z++) {
+    for (let y = -1; y <= 1; y++) {
+      for (let x = -1; x <= 1; x++) {
+        if (x === 0 && y === 0 && z === 0) continue;
+        const gx = mgx + x, gy = mgy + y, gz = mgz + z;
+        g4_pcg3d_into(ix + gx, iy + gy, iz + gz);
+        const rx = gx + (pcgScratch[0] >>> 8) * INV_24 - fpx;
+        const ry = gy + (pcgScratch[1] >>> 8) * INV_24 - fpy;
+        const rz = gz + (pcgScratch[2] >>> 8) * INV_24 - fpz;
+        const dfx = rx - mrx, dfy = ry - mry, dfz = rz - mrz;
+        const dl = dfx * dfx + dfy * dfy + dfz * dfz;
+        if (dl > 1e-6) {
+          const invL = 1.0 / Math.sqrt(dl);
+          const dist = (0.5 * (mrx + rx) * dfx + 0.5 * (mry + ry) * dfy + 0.5 * (mrz + rz) * dfz) * invL;
+          if (dist < md2) md2 = dist;
+        }
+      }
+    }
+  }
+  const f1 = Math.sqrt(md);
+  const cid = g4_hash3(ix + mgx, iy + mgy, iz + mgz);
+  return [f1 > 1.0 ? 1.0 : f1, md2 > 0.0 ? md2 : 0.0, cid];
 }
 
 function g4_checker(p) {
@@ -227,6 +459,22 @@ function s_round(x) {
   if (d < 0.5) return f;
   return (f % 2 === 0) ? f : f + 1;
 }
+function s_pow(x, y) {
+  if (y === 0.0) return 1.0;
+  if (Math.abs(x) < 1e-12) {
+    if (y < 0.0) return 1e30;
+    return 0.0;
+  }
+  if (x < 0.0) {
+    const r = s_round(y);
+    if (Math.abs(y - r) < 1e-6) {
+      const p = Math.pow(-x, r);
+      const odd = Math.abs(r - 2.0 * Math.floor(r * 0.5)) > 0.5;
+      return odd ? -p : p;
+    }
+  }
+  return Math.pow(x, y);
+}
 function s_smoothstep(e0, e1, x) {
   const d = e1 - e0;
   if (d === 0.0) return x < e0 ? 0.0 : 1.0;
@@ -260,6 +508,7 @@ function mapVec3(a, b, c, fn) {
 export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   // Scalar helpers
   mod: s_mod,
+  pow: s_pow,
   fract: s_fract,
   clamp: s_clamp,
   sat: s_sat,
@@ -285,7 +534,7 @@ export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   vdivs: (v, s) => mapVec1(v, (x) => x / s),
   vneg: (v) => mapVec1(v, (x) => -x),
   vmod: (a, b) => mapVec2(a, b, s_mod),
-  vpow: (a, b) => mapVec2(a, b, Math.pow),
+  vpow: (a, b) => mapVec2(a, b, s_pow),
   vsqrt: (v) => mapVec1(v, Math.sqrt),
   vabs: (v) => mapVec1(v, Math.abs),
   vmin: (a, b) => mapVec2(a, b, Math.min),
@@ -356,11 +605,20 @@ export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
   },
 
   // Procedural & SDF
-  hash_u32: g4_hash_u32,
+  hash33: g4_hash33,
+  hash3: g4_hash3,
+  hash22: g4_hash22,
+  hash2: g4_hash2,
+  noise2d: g4_noise2d,
   noise3d: g4_noise3d,
   fbm: g4_fbm,
+  fbm2d: g4_fbm2d,
   ridged: g4_ridged,
+  ridged2d: g4_ridged2d,
   voronoi: g4_voronoi,
+  voronoi2d: g4_voronoi2d,
+  voronoi3Ext: g4_voronoi3_ext,
+  voronoi2Ext: g4_voronoi2_ext,
   checker: g4_checker,
   sdfSphere: g4_sdf_sphere,
   sdfBox: g4_sdf_box,
@@ -434,7 +692,7 @@ function emitJsNode(node, ref, mode) {
     }
     case 'neg': return isScalar ? `(-(${a[0]}))` : `rt.vneg(${a[0]})`;
     case 'mod': return isScalar ? `rt.mod(${a[0]}, ${a[1]})` : `rt.vmod(${a[0]}, ${a[1]})`;
-    case 'pow': return isScalar ? `Math.pow(${a[0]}, ${a[1]})` : `rt.vpow(${a[0]}, ${a[1]})`;
+    case 'pow': return isScalar ? `rt.pow(${a[0]}, ${a[1]})` : `rt.vpow(${a[0]}, ${a[1]})`;
     case 'sqrt': return isScalar ? `Math.sqrt(${a[0]})` : `rt.vsqrt(${a[0]})`;
     case 'abs': return isScalar ? `Math.abs(${a[0]})` : `rt.vabs(${a[0]})`;
     case 'min': return isScalar ? `Math.min(${a[0]}, ${a[1]})` : `rt.vmin(${a[0]}, ${a[1]})`;
@@ -478,10 +736,16 @@ function emitJsNode(node, ref, mode) {
       const condExpr = node.args[0].type === 'bool' ? a[0] : `(${a[0]} > 0.0)`;
       return `((${condExpr}) ? (${a[1]}) : (${a[2]}))`;
     }
+    case 'noise2D': return `rt.noise2d(${a[0]})`;
     case 'noise3D': return `rt.noise3d(${a[0]})`;
     case 'fbm': return `rt.fbm(${a[0]}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)})`;
+    case 'fbm2D': return `rt.fbm2d(${a[0]}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)})`;
     case 'ridged': return `rt.ridged(${a[0]}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)})`;
+    case 'ridged2D': return `rt.ridged2d(${a[0]}, ${node.value.octaves}, ${jsNum(node.value.lacunarity)}, ${jsNum(node.value.gain)})`;
     case 'voronoi': return `rt.voronoi(${a[0]})`;
+    case 'voronoi2D': return `rt.voronoi2d(${a[0]})`;
+    case 'voronoi3Ext': return `rt.voronoi3Ext(${a[0]})`;
+    case 'voronoi2Ext': return `rt.voronoi2Ext(${a[0]})`;
     case 'checker': return `rt.checker(${a[0]})`;
     case 'sdfSphere': return `rt.sdfSphere(${a[0]}, ${a[1]})`;
     case 'sdfBox': return `rt.sdfBox(${a[0]}, ${a[1]})`;
@@ -678,7 +942,7 @@ export function evalGraphCpu(graph, ctx) {
       }
       case 'neg': { const a0 = vals.get(args[0].key); v = isScalar ? -a0 : rt.vneg(a0); break; }
       case 'mod': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? rt.mod(a0, a1) : rt.vmod(a0, a1); break; }
-      case 'pow': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.pow(a0, a1) : rt.vpow(a0, a1); break; }
+      case 'pow': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? rt.pow(a0, a1) : rt.vpow(a0, a1); break; }
       case 'sqrt': { const a0 = vals.get(args[0].key); v = isScalar ? Math.sqrt(a0) : rt.vsqrt(a0); break; }
       case 'abs': { const a0 = vals.get(args[0].key); v = isScalar ? Math.abs(a0) : rt.vabs(a0); break; }
       case 'min': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.min(a0, a1) : rt.vmin(a0, a1); break; }
@@ -725,10 +989,16 @@ export function evalGraphCpu(graph, ctx) {
         v = cond ? vals.get(args[1].key) : vals.get(args[2].key);
         break;
       }
+      case 'noise2D': v = rt.noise2d(vals.get(args[0].key)); break;
       case 'noise3D': v = rt.noise3d(vals.get(args[0].key)); break;
       case 'fbm': v = rt.fbm(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
+      case 'fbm2D': v = rt.fbm2d(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
       case 'ridged': v = rt.ridged(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
+      case 'ridged2D': v = rt.ridged2d(vals.get(args[0].key), node.value.octaves, node.value.lacunarity, node.value.gain); break;
       case 'voronoi': v = rt.voronoi(vals.get(args[0].key)); break;
+      case 'voronoi2D': v = rt.voronoi2d(vals.get(args[0].key)); break;
+      case 'voronoi3Ext': v = rt.voronoi3Ext(vals.get(args[0].key)); break;
+      case 'voronoi2Ext': v = rt.voronoi2Ext(vals.get(args[0].key)); break;
       case 'checker': v = rt.checker(vals.get(args[0].key)); break;
       case 'sdfSphere': v = rt.sdfSphere(vals.get(args[0].key), vals.get(args[1].key)); break;
       case 'sdfBox': v = rt.sdfBox(vals.get(args[0].key), vals.get(args[1].key)); break;

@@ -1,0 +1,484 @@
+// Fast zero-copy `.g4pack` snapshot hydrator:
+// validates untrusted binary input, decompresses compressed slabs with bomb guards,
+// creates zero-copy typed-array views over 16-byte aligned slabs, and hydrates a live Gelatin `Scene`
+// plus pre-built CLOD meshlet DAGs, 8-wide CWBVH BLAS, baked DDGI probes, skins, and animations.
+
+import { createScene } from '../core/index.mjs';
+import { formatCwbvhResult } from '../wasm/bvh-js.mjs';
+import { formatMeshletDagResult } from '../wasm/meshlet-js.mjs';
+import {
+  assertSafeManifestValue,
+  decodeG4Pack,
+  decodeUtf8,
+  G4PACK_LIMITS,
+  G4PACK_SECTION,
+  inspectG4Pack,
+  readSlabBytesView,
+  readSlabTypedView,
+} from './format.mjs';
+
+function nowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function hydrateTexture(rec, texSlab, index) {
+  const tex = {};
+  const copyKeys = [
+    'name', 'width', 'height', 'srgb', 'gpuFormat', 'compressed', 'hdr', 'mimeType', 'uri',
+    'wrapS', 'wrapT', 'magFilter', 'minFilter', 'texCoord', 'repeat', 'offset', 'rotation',
+    'strength', 'scale', 'flipY',
+  ];
+  for (let i = 0; i < copyKeys.length; i++) {
+    const k = copyKeys[i];
+    if (rec[k] !== undefined) tex[k] = rec[k];
+  }
+  if (rec.rgba) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.rgba = readSlabTypedView(texSlab, rec.rgba, `textures[${index}].rgba`);
+  }
+  if (rec.floatData) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.floatData = readSlabTypedView(texSlab, rec.floatData, `textures[${index}].floatData`);
+    tex.float32 = tex.floatData;
+  }
+  if (rec.float16) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.float16 = readSlabTypedView(texSlab, rec.float16, `textures[${index}].float16`);
+    tex.rawFloat16 = tex.float16;
+  }
+  if (rec.ktx2Bytes) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    const ktxBytes = readSlabBytesView(texSlab, rec.ktx2Bytes, `textures[${index}].ktx2Bytes`);
+    tex.ktx2 = { ...(rec.ktx2Meta ?? {}), bytes: ktxBytes };
+  }
+  if (rec.bytes) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.bytes = readSlabBytesView(texSlab, rec.bytes, `textures[${index}].bytes`);
+  }
+  if (Array.isArray(rec.mipLevels)) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.mipLevels = rec.mipLevels.map((m, mi) => ({
+      width: m.width,
+      height: m.height,
+      data: readSlabBytesView(texSlab, m.data, `textures[${index}].mipLevels[${mi}]`),
+    }));
+    if (tex.mipLevels.length > 0) tex.compressedData = tex.mipLevels[0].data;
+  } else if (rec.compressedData) {
+    if (!texSlab) throw new RangeError(`g4pack: texture[${index}] references missing TEXTURE_SLAB.`);
+    tex.compressedData = readSlabBytesView(texSlab, rec.compressedData, `textures[${index}].compressedData`);
+  }
+  return tex;
+}
+
+function hydrateMaterial(rec, textures, index) {
+  const mat = {};
+  const keys = Object.keys(rec);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = rec[k];
+    if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.$texIndex === 'number') {
+      const ti = v.$texIndex;
+      if (!Number.isInteger(ti) || ti < 0 || ti >= textures.length) {
+        throw new RangeError(`g4pack: material[${index}].${k} references out-of-bounds texture index ${ti}.`);
+      }
+      mat[k] = textures[ti];
+    } else {
+      mat[k] = v;
+    }
+  }
+  return mat;
+}
+
+function hydrateEnvironment(env, textures, texSlab) {
+  if (env == null || typeof env === 'string') return env ?? 'studio';
+  const out = {};
+  const keys = Object.keys(env);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = env[k];
+    if (k === 'hdri' && v && typeof v === 'object' && v.$hdriInline) {
+      const h = v.$hdriInline;
+      if (!texSlab) throw new RangeError('g4pack: environment.hdri references missing TEXTURE_SLAB.');
+      const hdri = { width: h.width, height: h.height };
+      if (h.name != null) hdri.name = h.name;
+      if (h.data) hdri.data = readSlabTypedView(texSlab, h.data, 'environment.hdri.data');
+      if (h.floatData) hdri.floatData = readSlabTypedView(texSlab, h.floatData, 'environment.hdri.floatData');
+      if (h.rgba) hdri.rgba = readSlabTypedView(texSlab, h.rgba, 'environment.hdri.rgba');
+      if (h.bytes) hdri.bytes = readSlabBytesView(texSlab, h.bytes, 'environment.hdri.bytes');
+      out.hdri = hdri;
+    } else if (v && typeof v === 'object' && !Array.isArray(v) && typeof v.$texIndex === 'number') {
+      const ti = v.$texIndex;
+      if (!Number.isInteger(ti) || ti < 0 || ti >= textures.length) {
+        throw new RangeError(`g4pack: environment.${k} references out-of-bounds texture index ${ti}.`);
+      }
+      out[k] = textures[ti];
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function hydrateMesh(rec, geomSlab, index) {
+  const mesh = {
+    vertexCount: rec.vertexCount | 0,
+    indexCount: rec.indexCount | 0,
+    bounds: rec.bounds ?? null,
+    topology: rec.topology ?? 'triangle-list',
+  };
+  if (rec.flatShaded) mesh.flatShaded = true;
+  if (rec.hasNormals !== undefined) mesh.hasNormals = Boolean(rec.hasNormals);
+  if (rec.gearMeta) mesh.gearMeta = rec.gearMeta;
+
+  const attrKeys = ['positions', 'normals', 'uvs', 'uvs1', 'attributes', 'colors', 'tangents', 'joints', 'weights', 'bakedLight', 'indices'];
+  for (let i = 0; i < attrKeys.length; i++) {
+    const k = attrKeys[i];
+    if (rec[k]) {
+      if (!geomSlab) throw new RangeError(`g4pack: meshes[${index}].${k} references missing GEOM_SLAB.`);
+      mesh[k] = readSlabTypedView(geomSlab, rec[k], `meshes[${index}].${k}`);
+    }
+  }
+  if (Array.isArray(rec.morphTargets)) {
+    if (!geomSlab) throw new RangeError(`g4pack: meshes[${index}].morphTargets references missing GEOM_SLAB.`);
+    mesh.morphTargets = rec.morphTargets.map((mt, ti) => {
+      const out = { name: mt.name ?? null };
+      if (mt.positions) out.positions = readSlabTypedView(geomSlab, mt.positions, `meshes[${index}].morphTargets[${ti}].positions`);
+      if (mt.normals) out.normals = readSlabTypedView(geomSlab, mt.normals, `meshes[${index}].morphTargets[${ti}].normals`);
+      if (mt.tangents) out.tangents = readSlabTypedView(geomSlab, mt.tangents, `meshes[${index}].morphTargets[${ti}].tangents`);
+      return out;
+    });
+  }
+  return mesh;
+}
+
+function hydrateClodAssets(clodManifest, meshletSlab) {
+  if (!Array.isArray(clodManifest) || clodManifest.length === 0) return [];
+  if (!meshletSlab) throw new RangeError('g4pack: manifest declares clodAssets but MESHLET_SLAB section is missing.');
+  const out = new Array(clodManifest.length);
+  for (let i = 0; i < clodManifest.length; i++) {
+    const rec = clodManifest[i];
+    const header = readSlabTypedView(meshletSlab, rec.header, `clodAssets[${i}].header`);
+    const quantVerts = readSlabTypedView(meshletSlab, rec.quantVerts, `clodAssets[${i}].quantVerts`);
+    const meshletVerts = readSlabTypedView(meshletSlab, rec.meshletVerts, `clodAssets[${i}].meshletVerts`);
+    const meshletTris = readSlabTypedView(meshletSlab, rec.meshletTris, `clodAssets[${i}].meshletTris`);
+    const descriptors = readSlabTypedView(meshletSlab, rec.descriptors, `clodAssets[${i}].descriptors`);
+    const bvhNodes = readSlabTypedView(meshletSlab, rec.bvhNodes, `clodAssets[${i}].bvhNodes`);
+    const formatted = formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'g4pack');
+    formatted.meshIndex = rec.meshIndex;
+    formatted.objectIds = Array.isArray(rec.objectIds) ? rec.objectIds : [];
+    formatted.sourceBackend = rec.backend ?? 'js';
+    out[i] = formatted;
+  }
+  return out;
+}
+
+function hydrateCwbvhBlas(cwbvhManifest, cwbvhSlab) {
+  if (!Array.isArray(cwbvhManifest) || cwbvhManifest.length === 0) return [];
+  if (!cwbvhSlab) throw new RangeError('g4pack: manifest declares cwbvhBlas but CWBVH_SLAB section is missing.');
+  const out = new Array(cwbvhManifest.length);
+  for (let i = 0; i < cwbvhManifest.length; i++) {
+    const rec = cwbvhManifest[i];
+    const header = readSlabTypedView(cwbvhSlab, rec.header, `cwbvhBlas[${i}].header`);
+    const nodes = readSlabTypedView(cwbvhSlab, rec.nodes, `cwbvhBlas[${i}].nodes`);
+    const triIndices = readSlabTypedView(cwbvhSlab, rec.triIndices, `cwbvhBlas[${i}].triIndices`);
+    const formatted = formatCwbvhResult(header, nodes, triIndices, 'g4pack');
+    formatted.meshIndex = rec.meshIndex;
+    formatted.objectIds = Array.isArray(rec.objectIds) ? rec.objectIds : [];
+    formatted.sourceBackend = rec.backend ?? 'js';
+    out[i] = formatted;
+  }
+  return out;
+}
+
+function hydrateProbes(probesManifest, probesSlab) {
+  if (!Array.isArray(probesManifest) || probesManifest.length === 0) return [];
+  const arrayKeys = ['irradiance', 'distance', 'visibility', 'sh', 'offsets', 'states', 'positions'];
+  const out = new Array(probesManifest.length);
+  for (let i = 0; i < probesManifest.length; i++) {
+    const rec = probesManifest[i];
+    const vol = { ...rec };
+    for (let k = 0; k < arrayKeys.length; k++) {
+      const key = arrayKeys[k];
+      if (rec[key]) {
+        if (!probesSlab) throw new RangeError(`g4pack: bakedProbes[${i}].${key} references missing PROBES_SLAB.`);
+        vol[key] = readSlabTypedView(probesSlab, rec[key], `bakedProbes[${i}].${key}`);
+      }
+    }
+    out[i] = vol;
+  }
+  return out;
+}
+
+function hydrateSkinsAndAnims(skinsManifest, animsManifest, animSlab) {
+  const skins = [];
+  if (Array.isArray(skinsManifest)) {
+    for (let i = 0; i < skinsManifest.length; i++) {
+      const rec = skinsManifest[i];
+      const sk = { ...rec };
+      for (const k of ['parents', 'inverseBindMatrices', 'restPos', 'restQuat', 'restScale']) {
+        if (rec[k]) {
+          if (!animSlab) throw new RangeError(`g4pack: skins[${i}].${k} references missing ANIM_SLAB.`);
+          sk[k] = readSlabTypedView(animSlab, rec[k], `skins[${i}].${k}`);
+        }
+      }
+      skins.push(sk);
+    }
+  }
+  const animations = [];
+  if (Array.isArray(animsManifest)) {
+    for (let i = 0; i < animsManifest.length; i++) {
+      const clip = animsManifest[i];
+      const tracks = [];
+      const rawTracks = clip.tracks ?? [];
+      for (let t = 0; t < rawTracks.length; t++) {
+        const tr = rawTracks[t];
+        if (!animSlab) throw new RangeError(`g4pack: animations[${i}].tracks[${t}] references missing ANIM_SLAB.`);
+        tracks.push({
+          target: tr.target,
+          path: tr.path,
+          interpolation: tr.interpolation ?? 'LINEAR',
+          stride: tr.stride,
+          times: readSlabTypedView(animSlab, tr.times, `animations[${i}].tracks[${t}].times`),
+          values: readSlabTypedView(animSlab, tr.values, `animations[${i}].tracks[${t}].values`),
+        });
+      }
+      animations.push({ name: clip.name, duration: clip.duration, tracks });
+    }
+  }
+  return { skins, animations };
+}
+
+/**
+ * Synchronously inspect a `.g4pack` buffer's header, TOC, content hash, and section sizes
+ * without decompressing heavy binary slabs.
+ */
+export function inspectSceneSnapshot(arrayBufferOrUint8, opts = {}) {
+  const info = inspectG4Pack(arrayBufferOrUint8, opts);
+  return {
+    version: info.version,
+    flags: info.flags,
+    sectionCount: info.sectionCount,
+    totalByteLength: info.totalByteLength,
+    totalRawBytes: info.totalRawBytes,
+    contentHash: info.contentHash,
+    sections: info.sections,
+  };
+}
+
+/**
+ * Load & zero-copy hydrate a `.g4pack` binary snapshot into a live Gelatin `Scene`
+ * plus pre-built `clodAssets`, `cwbvhBlas`, `bakedProbes`, and `manifest`.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} arrayBufferOrUint8
+ * @param {object} [opts]
+ * @returns {Promise<{ scene: object, clodAssets: object[], cwbvhBlas: object[], bakedProbes: object[], ir: object | null, manifest: object, loadMs: number }>}
+ */
+export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
+  const t0 = nowMs();
+  const decoded = await decodeG4Pack(arrayBufferOrUint8, opts);
+
+  const manifestBytes = decoded.byKind.get(G4PACK_SECTION.MANIFEST);
+  if (!manifestBytes) {
+    throw new RangeError('g4pack: missing required MANIFEST section.');
+  }
+  const maxManifestBytes = opts.maxManifestBytes ?? G4PACK_LIMITS.maxManifestBytes;
+  if (manifestBytes.byteLength > maxManifestBytes) {
+    throw new RangeError(`g4pack: MANIFEST section (${manifestBytes.byteLength} bytes) exceeds limit (${maxManifestBytes}).`);
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(decodeUtf8(manifestBytes));
+  } catch (err) {
+    throw new RangeError(`g4pack: corrupt MANIFEST JSON (${err?.message ?? err}).`);
+  }
+  assertSafeManifestValue(manifest);
+  if (!manifest || typeof manifest !== 'object' || manifest.format !== 'gelatin.g4pack.v1') {
+    throw new RangeError(`g4pack: unexpected manifest format "${manifest?.format}".`);
+  }
+
+  const geomSlab = decoded.byKind.get(G4PACK_SECTION.GEOM_SLAB) ?? null;
+  const meshletSlab = decoded.byKind.get(G4PACK_SECTION.MESHLET_SLAB) ?? null;
+  const cwbvhSlab = decoded.byKind.get(G4PACK_SECTION.CWBVH_SLAB) ?? null;
+  const texSlab = decoded.byKind.get(G4PACK_SECTION.TEXTURE_SLAB) ?? null;
+  const probesSlab = decoded.byKind.get(G4PACK_SECTION.PROBES_SLAB) ?? null;
+  const scatterSlab = decoded.byKind.get(G4PACK_SECTION.SCATTER_SLAB) ?? null;
+  const animSlab = decoded.byKind.get(G4PACK_SECTION.ANIM_SLAB) ?? null;
+  const irBytes = decoded.byKind.get(G4PACK_SECTION.IR_JSON) ?? null;
+
+  // 1. Textures (zero-copy views over TEXTURE_SLAB)
+  const rawTextures = Array.isArray(manifest.textures) ? manifest.textures : [];
+  const textures = new Array(rawTextures.length);
+  for (let i = 0; i < rawTextures.length; i++) {
+    textures[i] = hydrateTexture(rawTextures[i], texSlab, i);
+  }
+
+  // 2. Scene + Environment + Camera + Style + GI Volumes + Lights
+  const env = hydrateEnvironment(manifest.environment, textures, texSlab);
+  const scene = createScene(env);
+  if (manifest.camera) scene.camera = manifest.camera;
+  if (manifest.style !== undefined) scene.style = manifest.style;
+  if (Array.isArray(manifest.giVolumes)) {
+    for (let i = 0; i < manifest.giVolumes.length; i++) {
+      scene.addGiVolume(manifest.giVolumes[i]);
+    }
+  }
+  if (Array.isArray(manifest.decals)) {
+    for (let i = 0; i < manifest.decals.length; i++) {
+      scene.addDecal(hydrateMaterial(manifest.decals[i], textures, i));
+    }
+  }
+  if (Array.isArray(manifest.lights)) {
+    for (let i = 0; i < manifest.lights.length; i++) {
+      scene.addLight(manifest.lights[i]);
+    }
+  }
+  if (Array.isArray(manifest.areaLights)) {
+    for (let i = 0; i < manifest.areaLights.length; i++) {
+      scene.addAreaLight(manifest.areaLights[i]);
+    }
+  }
+
+  // 3. Materials (preserving exact indices)
+  const rawMaterials = Array.isArray(manifest.materials) ? manifest.materials : [];
+  for (let i = 0; i < rawMaterials.length; i++) {
+    const mat = hydrateMaterial(rawMaterials[i], textures, i);
+    scene.materials.push(mat);
+  }
+
+  // 4. Unique Meshes (zero-copy views over GEOM_SLAB)
+  const rawMeshes = Array.isArray(manifest.meshes) ? manifest.meshes : [];
+  const meshes = new Array(rawMeshes.length);
+  for (let i = 0; i < rawMeshes.length; i++) {
+    meshes[i] = hydrateMesh(rawMeshes[i], geomSlab, i);
+  }
+
+  // 5. Solved Objects (zero-copy matrix views directly from flat Float32Array in GEOM_SLAB)
+  const rawObjects = Array.isArray(manifest.objects) ? manifest.objects : [];
+  let objectMatrices = null;
+  if (manifest.objectMatrices && rawObjects.length > 0) {
+    if (!geomSlab) throw new RangeError('g4pack: objectMatrices references missing GEOM_SLAB.');
+    objectMatrices = readSlabTypedView(geomSlab, manifest.objectMatrices, 'objectMatrices');
+    if (objectMatrices.length !== rawObjects.length * 16) {
+      throw new RangeError(`g4pack: objectMatrices length (${objectMatrices.length}) != ${rawObjects.length * 16}.`);
+    }
+  }
+
+  for (let i = 0; i < rawObjects.length; i++) {
+    const o = rawObjects[i];
+    const mi = o.meshIndex;
+    if (!Number.isInteger(mi) || mi < -1 || mi >= meshes.length) {
+      throw new RangeError(`g4pack: objects[${i}].meshIndex ${mi} out of bounds.`);
+    }
+    const matIdx = o.materialIndex | 0;
+    const mat = scene.materials[matIdx] ?? null;
+    const solvedMat = objectMatrices ? objectMatrices.subarray(i * 16, i * 16 + 16) : null;
+    const tf = o.skewed && solvedMat
+      ? { matrix: solvedMat }
+      : o.quat
+        ? { pos: o.pos ?? [0, 0, 0], quat: o.quat, scale: o.scale ?? [1, 1, 1] }
+        : { pos: o.pos ?? [0, 0, 0], rot: o.rot ?? [0, 0, 0], scale: o.scale ?? [1, 1, 1] };
+
+    const entry = {
+      id: o.id,
+      name: o.name ?? o.id,
+      pickId: o.pickId ?? (i + 1),
+      mesh: mi >= 0 ? meshes[mi] : null,
+      material: mat,
+      materialIndex: matIdx,
+      transform: tf,
+      layer: o.layer ?? 'opaque',
+      castShadow: o.castShadow !== false,
+      receiveShadow: o.receiveShadow !== false,
+      visible: o.visible !== false,
+      sourceTag: o.sourceTag ?? { semanticId: o.id, file: null, line: null, kind: 'mesh' },
+    };
+    if (solvedMat) entry.solvedMatrix = solvedMat;
+    if (o.skinIndex !== undefined) entry.skinIndex = o.skinIndex;
+    if (o.isGround) entry.isGround = true;
+    if (o.floatingAllowed) entry.floatingAllowed = true;
+    if (o.collidable === false) entry.collidable = false;
+    if (o.allowOverlap) entry.allowOverlap = true;
+    if (o.ignorePinClearance) entry.ignorePinClearance = true;
+    if (o.morphWeights) entry.morphWeights = Float32Array.from(o.morphWeights);
+    scene.objects.push(entry);
+  }
+
+  // 6. Scatter Layers (zero-copy views over SCATTER_SLAB)
+  const rawScatter = Array.isArray(manifest.scatterLayers) ? manifest.scatterLayers : [];
+  for (let i = 0; i < rawScatter.length; i++) {
+    const sl = rawScatter[i];
+    if (!scatterSlab) throw new RangeError(`g4pack: scatterLayers[${i}] references missing SCATTER_SLAB.`);
+    const mi = sl.meshIndex;
+    if (!Number.isInteger(mi) || mi < -1 || mi >= meshes.length) {
+      throw new RangeError(`g4pack: scatterLayers[${i}].meshIndex ${mi} out of bounds.`);
+    }
+    const matIdx = sl.materialIndex | 0;
+    const records = readSlabBytesView(scatterSlab, sl.records, `scatterLayers[${i}].records`);
+    scene.scatterLayers.push({
+      id: sl.id,
+      name: sl.name ?? sl.id,
+      pickId: sl.pickId,
+      mesh: mi >= 0 ? meshes[mi] : null,
+      material: scene.materials[matIdx] ?? null,
+      materialIndex: matIdx,
+      layer: sl.layer ?? 'opaque',
+      records,
+      count: sl.count | 0,
+      boundsRadius: sl.boundsRadius ?? 1,
+      maxDistance: sl.maxDistance ?? 0,
+      castShadow: sl.castShadow !== false,
+      visible: sl.visible !== false,
+    });
+  }
+
+  // 7. Pre-built CLOD Meshlet DAGs, 8-wide CWBVH BLAS, Baked Probes, Skins & Animations
+  const clodAssets = hydrateClodAssets(manifest.clodAssets, meshletSlab);
+  const cwbvhBlas = hydrateCwbvhBlas(manifest.cwbvhBlas, cwbvhSlab);
+  const bakedProbes = hydrateProbes(manifest.bakedProbes, probesSlab);
+  const { skins, animations } = hydrateSkinsAndAnims(manifest.skins, manifest.animations, animSlab);
+
+  // Attach convenient references onto meshes & scene
+  for (let i = 0; i < clodAssets.length; i++) {
+    const mi = clodAssets[i].meshIndex;
+    if (mi >= 0 && mi < meshes.length) meshes[mi].clodAsset = clodAssets[i];
+  }
+  for (let i = 0; i < cwbvhBlas.length; i++) {
+    const mi = cwbvhBlas[i].meshIndex;
+    if (mi >= 0 && mi < meshes.length) meshes[mi].cwbvh = cwbvhBlas[i];
+  }
+  if (clodAssets.length) scene.clodAssets = clodAssets;
+  if (cwbvhBlas.length) scene.cwbvhBlas = cwbvhBlas;
+  if (bakedProbes.length) scene.bakedProbes = bakedProbes;
+  if (skins.length) scene.skins = skins;
+  if (animations.length) scene.animations = animations;
+
+  let ir = null;
+  if (irBytes) {
+    try {
+      ir = JSON.parse(decodeUtf8(irBytes));
+    } catch (err) {
+      throw new RangeError(`g4pack: corrupt IR_JSON section (${err?.message ?? err}).`);
+    }
+    assertSafeManifestValue(ir);
+  }
+
+  const loadMs = Number((nowMs() - t0).toFixed(3));
+  return {
+    scene,
+    clodAssets,
+    cwbvhBlas,
+    bakedProbes,
+    ir,
+    manifest: {
+      ...manifest,
+      contentHash: decoded.contentHash,
+      sections: decoded.sections,
+      totalByteLength: decoded.totalByteLength,
+      totalRawBytes: decoded.totalRawBytes,
+    },
+    loadMs,
+  };
+}

@@ -98,8 +98,12 @@ const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
   smoothUnion: 7,
   smoothSubtract: 7,
   smoothIntersect: 7,
+  noise2D: 14,
   noise3D: 24,
   voronoi: 95,
+  voronoi2D: 35,
+  voronoi3Ext: 165,
+  voronoi2Ext: 75,
 });
 
 let nextExprId = 1;
@@ -129,7 +133,9 @@ function validateFiniteConst(v, label = 'Field constant') {
 
 function computeSelfCost(op, value) {
   if (op === 'fbm') return (value?.octaves ?? 4) * 26;
+  if (op === 'fbm2D') return (value?.octaves ?? 4) * 16;
   if (op === 'ridged') return (value?.octaves ?? 4) * 28;
+  if (op === 'ridged2D') return (value?.octaves ?? 4) * 18;
   return OP_SELF_COST[op] ?? 1;
 }
 
@@ -192,7 +198,7 @@ function buildCanonicalKey(op, type, value, args) {
     return `uniform<${type}>${value.name}`;
   } else if (op === 'swizzle') {
     vPart = String(value);
-  } else if (op === 'fbm' || op === 'ridged') {
+  } else if (op === 'fbm' || op === 'fbm2D' || op === 'ridged' || op === 'ridged2D') {
     vPart = `${value.octaves}:${fmtExactConstKey(value.lacunarity)}:${fmtExactConstKey(value.gain)}`;
   }
   const sig = `${op}<${type}>${vPart}(${args.map((a) => a.key).join(',')})`;
@@ -357,10 +363,13 @@ export class Expr {
   select(a, b) { return select(this, a, b); }
 
   // --- Fluent procedural ops ---
+  noise2D() { return noise2D(this); }
   noise3D() { return noise3D(this); }
   fbm(octaves = 4, lacunarity = 2.03, gain = 0.5) { return fbm(this, octaves, lacunarity, gain); }
   ridged(octaves = 4, lacunarity = 2.03, gain = 0.5) { return ridged(this, octaves, lacunarity, gain); }
-  voronoi() { return voronoi(this); }
+  voronoi(opts) { return voronoi(this, opts); }
+  voronoiEdge() { return voronoiEdge(this); }
+  voronoiCell() { return voronoiCell(this); }
   checker() { return checker(this); }
   repeat(c) { return repeat(this, c); }
 }
@@ -412,6 +421,14 @@ function ensureVec3Pos(p) {
   if (e.type === 'f32') return vec3(e, 0.0, 0.0);
   if (e.type === 'vec4') return e.xyz;
   throw new TypeError(`Expected vec3 position, got '${e.type}'`);
+}
+
+function ensureVec2Pos(p) {
+  const e = asExpr(p);
+  if (e.type === 'vec2') return e;
+  if (e.type === 'f32') return vec2(e, 0.0);
+  if (e.type === 'vec3' || e.type === 'vec4') return e.xy;
+  throw new TypeError(`Expected vec2 position, got '${e.type}'`);
 }
 
 function ensureFloat(v, label = 'argument') {
@@ -741,11 +758,19 @@ export function select(cond, a, b) {
 }
 
 // --- Procedural Math Ops ---
+export function noise2D(p) {
+  return new Expr('noise2D', 'f32', [ensureVec2Pos(p)]);
+}
+
 export function noise3D(p) {
   return new Expr('noise3D', 'f32', [ensureVec3Pos(p)]);
 }
 
-export const noise = noise3D;
+export function noise(p) {
+  const e = asExpr(p);
+  if (e.type === 'vec2') return noise2D(e);
+  return noise3D(e);
+}
 
 const FBM_OPTION_KEYS = /* @__PURE__ */ new Set(['octaves', 'lacunarity', 'gain']);
 
@@ -780,16 +805,55 @@ function parseFractalOpts(opName, octaves, lacunarity, gain) {
 
 export function fbm(p, octaves = 4, lacunarity = 2.03, gain = 0.5) {
   const opts = parseFractalOpts('fbm', octaves, lacunarity, gain);
-  return new Expr('fbm', 'f32', [ensureVec3Pos(p)], opts);
+  const e = asExpr(p);
+  if (e.type === 'vec2') return new Expr('fbm2D', 'f32', [e], opts);
+  return new Expr('fbm', 'f32', [ensureVec3Pos(e)], opts);
 }
 
 export function ridged(p, octaves = 4, lacunarity = 2.03, gain = 0.5) {
   const opts = parseFractalOpts('ridged', octaves, lacunarity, gain);
-  return new Expr('ridged', 'f32', [ensureVec3Pos(p)], opts);
+  const e = asExpr(p);
+  if (e.type === 'vec2') return new Expr('ridged2D', 'f32', [e], opts);
+  return new Expr('ridged', 'f32', [ensureVec3Pos(e)], opts);
 }
 
-export function voronoi(p) {
-  return new Expr('voronoi', 'f32', [ensureVec3Pos(p)]);
+function parseVoronoiMode(opts) {
+  if (opts === undefined || opts === null) return 'f1';
+  let raw = opts;
+  if (typeof opts === 'object' && !(opts instanceof Expr)) {
+    raw = opts.mode ?? 'f1';
+  }
+  const mode = String(raw).toLowerCase();
+  if (mode === 'f1') return 'f1';
+  if (mode === 'edge' || mode === 'f2-f1') return 'edge';
+  if (mode === 'id' || mode === 'cell') return 'id';
+  if (mode === 'all' || mode === 'vec3') return 'all';
+  throw new TypeError(`Unknown voronoi() mode "${raw}". Valid modes: 'f1', 'edge', 'f2-f1', 'id', 'all', 'vec3'`);
+}
+
+export function voronoi(p, opts) {
+  const e = asExpr(p);
+  const mode = parseVoronoiMode(opts);
+  const is2D = e.type === 'vec2';
+  if (mode === 'f1') {
+    return is2D ? new Expr('voronoi2D', 'f32', [e]) : new Expr('voronoi', 'f32', [ensureVec3Pos(e)]);
+  }
+  const ext = is2D ? new Expr('voronoi2Ext', 'vec3', [e]) : new Expr('voronoi3Ext', 'vec3', [ensureVec3Pos(e)]);
+  if (mode === 'edge') return ext.y;
+  if (mode === 'id') return ext.z;
+  return ext;
+}
+
+export function voronoi2D(p, opts) {
+  return voronoi(ensureVec2Pos(p), opts);
+}
+
+export function voronoiEdge(p) {
+  return voronoi(p, 'edge');
+}
+
+export function voronoiCell(p) {
+  return voronoi(p, 'id');
 }
 
 export function checker(p) {
@@ -865,6 +929,12 @@ export const MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
   clearcoat: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
 });
 
+export const OPTIONAL_MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
+  ao: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
+  sheen: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
+  transmission: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
+});
+
 // Other words people use for a channel.
 const CHANNEL_SUGGESTIONS = {
   emission: 'emissive', emissiveColor: 'emissive', metal: 'metallic', specular: 'roughness',
@@ -878,9 +948,9 @@ export function isMaterialOutput(obj) {
 
 export function normalizeMaterialChannels(raw) {
   for (const key of Object.keys(raw)) {
-    if (Object.hasOwn(MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
+    if (Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
     const old = CHANNEL_SUGGESTIONS[key] ?? REMOVED_MATERIAL_KEYS[key];
-    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, [...Object.keys(MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
+    const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, [...Object.keys(MATERIAL_CHANNELS), ...Object.keys(OPTIONAL_MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
     throw new TypeError(`Unknown material channel "${key}".${hint} Channels: ${Object.keys(MATERIAL_CHANNELS).join(', ')}.`);
   }
   const out = {};
@@ -891,6 +961,10 @@ export function normalizeMaterialChannels(raw) {
       out[ch] = color(val);
       if (ch === 'color' && out[ch].op === 'const') warnAboveWhite(out[ch].value, val, 'defineMaterial color');
     } else out[ch] = ensureFloat(val, `material.${ch}`);
+  }
+  for (const [ch] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
+    const val = raw[ch];
+    if (val != null) out[ch] = ensureFloat(val, `material.${ch}`);
   }
   return out;
 }
@@ -938,30 +1012,67 @@ function addHelperDeps(usedHelpers, node, isConstExpr) {
     case 'acos':
       if (isConstExpr) usedHelpers.add(`${op}_${type}`);
       break;
+    case 'noise2D':
+      usedHelpers.add('pcg2d');
+      usedHelpers.add('hash_lat2');
+      usedHelpers.add('grad2_vec');
+      usedHelpers.add('noise2d');
+      break;
     case 'noise3D':
-      usedHelpers.add('hash_u32');
+      usedHelpers.add('pcg3d');
       usedHelpers.add('hash_lat');
       usedHelpers.add('grad3');
       usedHelpers.add('noise3d');
       break;
     case 'fbm':
-      usedHelpers.add('hash_u32');
+      usedHelpers.add('pcg3d');
       usedHelpers.add('hash_lat');
       usedHelpers.add('grad3');
       usedHelpers.add('noise3d');
-      usedHelpers.add('fbm');
+      usedHelpers.add(`fbm_${node.value.octaves}`);
+      break;
+    case 'fbm2D':
+      usedHelpers.add('pcg2d');
+      usedHelpers.add('hash_lat2');
+      usedHelpers.add('grad2_vec');
+      usedHelpers.add('noise2d');
+      usedHelpers.add(`fbm2d_${node.value.octaves}`);
       break;
     case 'ridged':
-      usedHelpers.add('hash_u32');
+      usedHelpers.add('pcg3d');
       usedHelpers.add('hash_lat');
       usedHelpers.add('grad3');
       usedHelpers.add('noise3d');
-      usedHelpers.add('ridged');
+      usedHelpers.add(`ridged_${node.value.octaves}`);
+      break;
+    case 'ridged2D':
+      usedHelpers.add('pcg2d');
+      usedHelpers.add('hash_lat2');
+      usedHelpers.add('grad2_vec');
+      usedHelpers.add('noise2d');
+      usedHelpers.add(`ridged2d_${node.value.octaves}`);
       break;
     case 'voronoi':
-      usedHelpers.add('hash_u32');
+      usedHelpers.add('pcg3d');
       usedHelpers.add('hash33');
       usedHelpers.add('voronoi');
+      break;
+    case 'voronoi2D':
+      usedHelpers.add('pcg2d');
+      usedHelpers.add('hash22');
+      usedHelpers.add('voronoi2d');
+      break;
+    case 'voronoi3Ext':
+      usedHelpers.add('pcg3d');
+      usedHelpers.add('hash33');
+      usedHelpers.add('hash3');
+      usedHelpers.add('voronoi3_ext');
+      break;
+    case 'voronoi2Ext':
+      usedHelpers.add('pcg2d');
+      usedHelpers.add('hash22');
+      usedHelpers.add('hash2');
+      usedHelpers.add('voronoi2_ext');
       break;
     case 'checker':
       usedHelpers.add('checker');

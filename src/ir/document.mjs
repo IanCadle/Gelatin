@@ -14,7 +14,7 @@ import { clone, isObject, nonFinitePath, problem } from './util.mjs';
 export const IR_SCHEMA = 'gelatin.ir.v1';
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const ROOT_KEYS = ['schema', 'revision', 'base', 'layout', 'patches', 'pins', 'tombstones', 'meta'];
+const ROOT_KEYS = ['schema', 'revision', 'base', 'layout', 'patches', 'pins', 'tombstones', 'meta', 'giVolumes'];
 const ENTRY_KEYS = [
   'id', 'name', 'generator', 'version', 'params', 'pos', 'rot', 'quat', 'scale', 'size', 'material', 'layer', 'sockets',
   'collidable', 'allowOverlap', 'ignorePinClearance', 'isGround', 'floatingAllowed', 'sourceTag',
@@ -242,6 +242,29 @@ export function readIR(raw) {
       if (camera != null && !isObject(camera)) bad('CAMERA', null, `meta.camera must be an object, got ${show(camera)}`, 'Use meta: { camera: { eye: [x, y, z], target: [x, y, z] } }');
     }
     else bad('IR_INVALID_META', null, `IR "meta" must be an object, got ${show(raw.meta)}`, 'Use meta: {}');
+  }
+  if (raw.giVolumes !== undefined) {
+    if (!Array.isArray(raw.giVolumes)) {
+      bad('IR_INVALID_GI_VOLUMES', null, `IR "giVolumes" must be an array of GI volume boxes, got ${show(raw.giVolumes)}`, 'Use giVolumes: [{ id: "room", min: [-5, 0, -5], max: [5, 3, 5] }]');
+    } else {
+      ir.giVolumes = raw.giVolumes.map((vol, i) => {
+        if (!isObject(vol)) {
+          bad('IR_INVALID_GI_VOLUMES', null, `giVolumes[${i}] must be an object, got ${show(vol)}`, 'Give each GI volume as { id?, min, max } or { id?, center, halfExtents }');
+          return clone(vol);
+        }
+        const vid = typeof vol.id === 'string' ? vol.id : null;
+        checkFinite(vol, vid, `giVolumes[${i}]`);
+        for (const k of ['min', 'max', 'center', 'halfExtents', 'size']) {
+          if (vol[k] !== undefined) checkVec3(vol[k], vid, `giVolumes[${i}].${k}`);
+        }
+        if (Array.isArray(vol.min) && Array.isArray(vol.max) && vol.min.length === 3 && vol.max.length === 3 &&
+            vol.min.every(Number.isFinite) && vol.max.every(Number.isFinite) &&
+            (vol.min[0] >= vol.max[0] || vol.min[1] >= vol.max[1] || vol.min[2] >= vol.max[2])) {
+          bad('IR_INVALID_GI_VOLUMES', vid, `giVolumes[${i}].min must be strictly less than max on all axes`, 'Ensure min[k] < max[k] for x, y, z');
+        }
+        return clone(vol);
+      });
+    }
   }
   return { ir, issues };
 }

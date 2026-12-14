@@ -61,6 +61,9 @@ export function isNodeRuntime() {
 }
 
 function decodeBase64(b64) {
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -260,7 +263,7 @@ export function createAccessorReader(json, resolvedBuffers, maxDecodedBytes = un
     const bv = bufferViews[bvIndex];
     if (!bv) throw new Error(`Missing glTF bufferView at index ${bvIndex}`);
 
-    const meshoptExt = bv.extensions?.EXT_meshopt_compression;
+    const meshoptExt = bv.extensions?.KHR_meshopt_compression ?? bv.extensions?.EXT_meshopt_compression;
     if (meshoptExt) {
       if (decodedBufferViews.has(bvIndex)) return decodedBufferViews.get(bvIndex);
       const decodedSlice = decodeMeshoptBufferView(bvIndex, bv, meshoptExt);
@@ -429,7 +432,7 @@ export function resolveGltfBuffers(json, binBuffers, opts) {
       resolvedBuffers[i] = decodeDataUri(bDesc.uri).bytes;
     } else if (opts.buffers && opts.buffers[i]) {
       resolvedBuffers[i] = toUint8View(opts.buffers[i]);
-    } else if (bDesc.extensions?.EXT_meshopt_compression?.fallback) {
+    } else if (bDesc.extensions?.KHR_meshopt_compression?.fallback || bDesc.extensions?.EXT_meshopt_compression?.fallback) {
       resolvedBuffers[i] = null;
     } else {
       throw new Error(`Unresolved external glTF buffer[${i}]${bDesc.uri ? ` (${bDesc.uri})` : ''}`);
@@ -529,6 +532,7 @@ export async function fetchExternalResourceBytes(uri, baseUrl) {
     try {
       resolvedUrl = new URL(uri, baseUrl).href;
     } catch {
+      // Relative or non-standard baseUrl; concatenate directly.
       resolvedUrl = baseUrl.endsWith('/') ? `${baseUrl}${uri}` : `${baseUrl}/${uri}`;
     }
     const res = await fetch(resolvedUrl);

@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONSTRAINT_RULES } from '../constraints/index.mjs';
-import { didYouMean, encodePNG, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS } from '../core/index.mjs';
+import { didYouMean, encodePNG, entryTransform, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, wornMaterial } from '../core/index.mjs';
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
@@ -17,11 +17,19 @@ import { isDrawable, meshProblems } from '../ir/mesh-check.mjs';
 import { cameraProblems } from '../ir/scene.mjs';
 import { isObject } from '../ir/util.mjs';
 import { AOV_HOTKEY_MODES } from '../viewer/camera.mjs';
+import { BACKEND_SUPPORT, isFilled, supports } from '../viewer/fallback.mjs';
 import { analyzeCoverage, renderSoftware } from '../viewer/software.mjs';
 import { isWasmLoaded, WASM_ABI_VERSION } from '../wasm/index.mjs';
 import { lintScene } from './linter.mjs';
 
-const MCP_PROTOCOL_VERSION = '2024-11-05';
+const MCP_PROTOCOL_VERSION = '2025-11-25';
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
+  '2024-11-05',
+  '2025-03-26',
+  '2025-06-18',
+  '2025-11-25',
+  '2026-07-28',
+]);
 const MCP_SERVER_INFO = Object.freeze({
   name: 'gelatin4-mcp',
   version: '4.0.0',
@@ -266,16 +274,36 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
   return candidate;
 }
 
+/** Write PNG bytes atomically via a sibling temp file + rename, cleaning up the temp file on failure. */
+async function writePngAtomic(savedPath, png) {
+  const dir = path.dirname(savedPath);
+  await fs.mkdir(dir, { recursive: true });
+  const base = path.basename(savedPath);
+  const tmpPath = path.join(dir, `.${base}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    await fs.writeFile(tmpPath, png);
+    await fs.rename(tmpPath, savedPath);
+  } catch (err) {
+    try {
+      await fs.unlink(tmpPath);
+    } catch { /* temp file may not have been created or was already removed */ }
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tools
 // ---------------------------------------------------------------------------
+const VEC3_SCHEMA = { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } };
+const POINT_SCHEMA = { type: 'array', minItems: 2, maxItems: 3, items: { type: 'number' } };
+
 const CAMERA_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    eye: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
-    target: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
-    up: { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } },
+    eye: VEC3_SCHEMA,
+    target: VEC3_SCHEMA,
+    up: VEC3_SCHEMA,
     fovDeg: { type: 'number', minimum: 1, maximum: 179 },
     near: { type: 'number', exclusiveMinimum: 0 },
     far: { type: 'number', exclusiveMinimum: 0 },
@@ -293,15 +321,51 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'gelatin_capabilities',
     description: 'Return compact 1-screen Gelatin 4 superpower index, active WASM/GPU limits, and sandbox caps.',
+    annotations: {
+      title: 'Gelatin Capabilities',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object',
+      required: ['engine', 'version', 'schema', 'protocolVersion', 'supportedProtocolVersions', 'backends', 'constraints', 'patchOps', 'geometryGenerators', 'aovModes', 'environmentPresets', 'sandboxLimits'],
+      properties: {
+        engine: { type: 'string' },
+        version: { type: 'string' },
+        schema: { type: 'string' },
+        protocolVersion: { type: 'string' },
+        supportedProtocolVersions: { type: 'array', items: { type: 'string' } },
+        superpowers: { type: 'array', items: { type: 'string' } },
+        backends: { type: 'array', items: { type: 'string' } },
+        gpuBaseline: { type: 'object' },
+        wasm: { type: 'object' },
+        constraints: { type: 'array', items: { type: 'string' } },
+        patchOps: { type: 'array', items: { type: 'string' } },
+        geometryGenerators: { type: 'array', items: { type: 'string' } },
+        aovModes: { type: 'array', items: { type: 'string' } },
+        environmentPresets: { type: 'array', items: { type: 'string' } },
+        generatorLimits: { type: 'object' },
+        sandboxLimits: { type: 'object' },
+      },
+    },
   },
   {
     name: 'gelatin_lint',
     description: 'Run automatic physical, spatial, optical, framing, and static-field lint checks on a Gelatin scene or IR JSON.',
+    annotations: {
+      title: 'Lint Gelatin Scene',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -322,10 +386,28 @@ export const MCP_TOOLS = Object.freeze([
         },
       },
     },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'summary', 'diagnostics'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'warn', 'error'] },
+        summary: { type: 'object' },
+        diagnostics: { type: 'array', items: { type: 'object' } },
+        truncated: { type: ['integer', 'null'] },
+        coverage: { type: ['object', 'null'] },
+      },
+    },
   },
   {
     name: 'gelatin_plan_patch',
     description: 'Dry-run 4-layer IR patch impact analysis (blast radius, pin conflict detection, and actionable remediations).',
+    annotations: {
+      title: 'Plan IR Patch',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -337,10 +419,39 @@ export const MCP_TOOLS = Object.freeze([
         buildContext: BUILD_CONTEXT_SCHEMA,
       },
     },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'ok', 'baseRevision', 'nextRevision', 'beforeHash', 'afterHash', 'geometryRebuilt', 'geometryUnchanged', 'materialsUpdated', 'collisionRebuilt', 'savesAffected', 'conflicts', 'remediations'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'error'] },
+        ok: { type: 'boolean' },
+        baseRevision: { type: 'integer' },
+        nextRevision: { type: 'integer' },
+        beforeHash: { type: 'string' },
+        afterHash: { type: 'string' },
+        geometryRebuilt: { type: 'array', items: { type: 'string' } },
+        geometryUnchanged: { type: 'array', items: { type: 'string' } },
+        materialsUpdated: { type: 'array', items: { type: 'string' } },
+        collisionRebuilt: { type: 'array', items: { type: 'string' } },
+        savesAffected: { type: 'array', items: { type: 'string' } },
+        conflicts: { type: 'array', items: { type: 'object' } },
+        truncated: { type: ['integer', 'null'] },
+        remediations: { type: 'array', items: { type: 'object' } },
+        candidateIR: { type: ['object', 'null'] },
+        inversePatch: { type: ['object', 'null'] },
+      },
+    },
   },
   {
     name: 'gelatin_apply_patch',
     description: 'Atomically apply a reversible patch to a gelatin.ir.v1 document and return updated IR + inversePatch.',
+    annotations: {
+      title: 'Apply IR Patch',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -351,23 +462,219 @@ export const MCP_TOOLS = Object.freeze([
         buildContext: BUILD_CONTEXT_SCHEMA,
       },
     },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'ok', 'ir', 'inversePatch', 'conflicts', 'remediations', 'impact'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'error'] },
+        ok: { type: 'boolean' },
+        ir: { type: 'object' },
+        inversePatch: { type: ['object', 'null'] },
+        conflicts: { type: 'array', items: { type: 'object' } },
+        truncated: { type: ['integer', 'null'] },
+        remediations: { type: 'array', items: { type: 'object' } },
+        impact: { type: 'object' },
+      },
+    },
   },
   {
     name: 'gelatin_render_still',
-    description: 'Render deterministic zero-GPU software still + AOV + semantic viewport coverage analysis + optional sandboxed PNG save or native MCP image content.',
+    description: 'Render deterministic software (default) or headless WebGPU still + AOV + omitted-feature report + semantic coverage + atomic sandboxed PNG save or native MCP image content.',
+    annotations: {
+      title: 'Render Still Image',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         scene: { type: 'object', description: 'Gelatin scene object or IR document.' },
         ir: { type: 'object', description: '4-layer gelatin.ir.v1 document.' },
+        backend: { type: 'string', enum: ['software', 'webgpu'], default: 'software', description: 'Rendering backend: "software" (zero-GPU default) or "webgpu" (headless Chrome WebGPU).' },
         camera: { ...CAMERA_SCHEMA, description: 'Optional { eye, target, fovDeg, near, far }.' },
         width: { type: 'integer', minimum: 16, maximum: MCP_LIMITS.maxRenderDim, default: 320 },
         height: { type: 'integer', minimum: 16, maximum: MCP_LIMITS.maxRenderDim, default: 240 },
         aov: { type: 'string', enum: [...AOV_HOTKEY_MODES], default: 'beauty' },
         environment: { type: ['string', 'object'] },
-        outPath: { type: 'string', description: 'Optional sandboxed .png path to write encoded PNG bytes.' },
+        outPath: { type: 'string', description: 'Optional sandboxed .png path to write encoded PNG bytes atomically.' },
         includeBase64: { type: 'boolean', default: false, description: 'When true, returns a native MCP { type: "image", mimeType: "image/png" } content block.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'backend', 'width', 'height', 'aov', 'pngBytes', 'savedPath', 'omittedFeatures', 'conflicts'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'error'] },
+        backend: { type: 'string', enum: ['software', 'webgpu'] },
+        width: { type: 'integer' },
+        height: { type: 'integer' },
+        aov: { type: 'string' },
+        pngBytes: { type: 'integer' },
+        savedPath: { type: ['string', 'null'] },
+        omittedFeatures: { type: 'array', items: { type: 'string' } },
+        stats: { type: 'object' },
+        coverage: { type: ['object', 'null'] },
+        conflicts: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    name: 'gelatin_check_walkability',
+    description: 'Sweep a 3D character capsule over real scene trimesh geometry (doorways, stairs, clutter) between start/goal or waypoints and report reachability, stuck position, blocking objects, and remediations.',
+    annotations: {
+      title: 'Check 3D Walkability',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        scene: { type: 'object', description: 'Gelatin scene object or IR document.' },
+        ir: { type: 'object', description: '4-layer gelatin.ir.v1 document.' },
+        from: { ...POINT_SCHEMA, description: 'Start feet position [x, y, z] or [x, z].' },
+        to: { ...POINT_SCHEMA, description: 'Goal feet position [x, y, z] or [x, z].' },
+        waypoints: { type: 'array', items: POINT_SCHEMA, description: 'Optional sequence of waypoints [x, y, z] or [x, z].' },
+        capsule: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            radius: { type: 'number', exclusiveMinimum: 0 },
+            height: { type: 'number', exclusiveMinimum: 0 },
+            stepHeight: { type: 'number', minimum: 0 },
+            maxSlopeDeg: { type: 'number', minimum: 0, maximum: 89 },
+          },
+        },
+        maxSeconds: { type: 'number', exclusiveMinimum: 0, maximum: 120, default: 20 },
+        speed: { type: 'number', exclusiveMinimum: 0, maximum: 50, default: 3.5 },
+        ignore: { type: 'array', items: { type: 'string' }, description: 'Object IDs to ignore during collision.' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'ok', 'reached', 'elapsedSeconds', 'stuckAt', 'blockingObjectIds', 'maxPenetration', 'pathSamples', 'remediations', 'distanceRemaining', 'waypointsReached', 'totalWaypoints', 'steppedUpCount'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'error'] },
+        ok: { type: 'boolean' },
+        reached: { type: 'boolean' },
+        elapsedSeconds: { type: 'number' },
+        stuckAt: { type: ['array', 'null'], items: { type: 'number' } },
+        blockingObjectIds: { type: 'array', items: { type: 'string' } },
+        maxPenetration: { type: 'number' },
+        pathSamples: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+        remediations: { type: 'array', items: { type: 'object' } },
+        distanceRemaining: { type: 'number' },
+        waypointsReached: { type: 'integer' },
+        totalWaypoints: { type: 'integer' },
+        steppedUpCount: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'gelatin_step_sim',
+    description: 'Materialize a scene/IR into a deterministic SpatialWorld, step optional character controller, kinematic bodies, and trigger volumes for a fixed duration/tick count, and return final poses, hits, and trigger events.',
+    annotations: {
+      title: 'Step Spatial Simulation',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        scene: { type: 'object', description: 'Gelatin scene object or IR document.' },
+        ir: { type: 'object', description: '4-layer gelatin.ir.v1 document.' },
+        seconds: { type: 'number', exclusiveMinimum: 0, maximum: 30, description: 'Simulation time in seconds (default 1.0 when steps is omitted).' },
+        steps: { type: 'integer', minimum: 1, maximum: 1800, description: 'Exact number of fixed simulation ticks.' },
+        fixedDt: { type: 'number', exclusiveMinimum: 0, maximum: 0.25, description: 'Fixed tick duration in seconds (default 1/60).' },
+        character: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string' },
+            pos: VEC3_SCHEMA,
+            radius: { type: 'number', exclusiveMinimum: 0 },
+            height: { type: 'number', exclusiveMinimum: 0 },
+            stepHeight: { type: 'number', minimum: 0 },
+            maxSlopeDeg: { type: 'number', minimum: 0, maximum: 89 },
+            gravity: { type: 'number' },
+            jumpSpeed: { type: 'number', minimum: 0 },
+            ignore: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        wishVel: { ...VEC3_SCHEMA, description: 'Wished character velocity [vx, vy, vz] during stepping.' },
+        jump: { type: 'boolean', description: 'Trigger a character jump on the first tick.' },
+        actions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              atTick: { type: 'integer', minimum: 0 },
+              atSecond: { type: 'number', minimum: 0 },
+              wishVel: VEC3_SCHEMA,
+              jump: { type: 'boolean' },
+              bodyId: { type: 'string' },
+              pos: VEC3_SCHEMA,
+              linVel: VEC3_SCHEMA,
+              angVel: VEC3_SCHEMA,
+            },
+          },
+        },
+        bodies: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string' },
+              type: { type: 'string', enum: ['static', 'kinematic'] },
+              shape: { type: 'string', enum: ['box', 'sphere', 'capsule', 'cylinder'] },
+              pos: VEC3_SCHEMA,
+              rot: VEC3_SCHEMA,
+              halfExtents: VEC3_SCHEMA,
+              radius: { type: 'number', exclusiveMinimum: 0 },
+              halfHeight: { type: 'number', minimum: 0 },
+              linVel: VEC3_SCHEMA,
+              angVel: VEC3_SCHEMA,
+            },
+          },
+        },
+        triggers: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string' },
+              shape: { type: 'string', enum: ['box', 'sphere'] },
+              pos: VEC3_SCHEMA,
+              halfExtents: VEC3_SCHEMA,
+              radius: { type: 'number', exclusiveMinimum: 0 },
+              includeStatic: { type: 'boolean' },
+            },
+          },
+        },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      required: ['status', 'ticks', 'elapsedSeconds', 'fixedDt', 'bodies', 'character', 'triggerEvents'],
+      properties: {
+        status: { type: 'string', enum: ['ok', 'error'] },
+        ticks: { type: 'integer' },
+        elapsedSeconds: { type: 'number' },
+        fixedDt: { type: 'number' },
+        bodies: { type: 'array', items: { type: 'object' } },
+        character: { type: ['object', 'null'] },
+        triggerEvents: { type: 'array', items: { type: 'object' } },
       },
     },
   },
@@ -494,12 +801,15 @@ async function toolCapabilities() {
     engine: '@gelatin/engine',
     version: '4.0.0',
     schema: IR_SCHEMA,
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
     superpowers: [
       'Unified GPU/CPU Field Compiler (WGSL + GLSL 300 es + JIT CPU JS, static-hoist Texture2DArray)',
       'Mathematical Geometry with automatic curvature/cavityAO/wind/thickness (involuteGear, sdfMesh, text3D, raw)',
-      'Spatial + Kinematic Constraint Solver (12 constraints, 15-axis OBB SAT, gear meshing, A* reachability)',
-      '4-Layer Non-Destructive IR (base, layout, reversible patches, world/socket pins, save anchors)',
+      'Spatial + Kinematic Constraint Solver (12 constraints, 15-axis OBB SAT, GJK contact, gear meshing, JPS reachability)',
+      '4-Layer Non-Destructive IR (base, layout, connected-component incremental patches, world/socket pins, save anchors)',
       'Baseline WebGPU Cinema Graph -> WebGL 2 -> Zero-GPU Software Rasterizer (AgX, 3-level Bloom, 2-cascade CSM, glass, ocean)',
+      '3D Spatial Simulation & Walkability Verification (Trimesh BVH, Character Controller, fixed-step loop, trigger volumes)',
       'Rust/WASM SIMD kernels (terrain erosion, solid involute/SDF, spatial scatter/overlaps) with pure-JS fallback',
     ],
     backends: ['webgpu', 'webgl2', 'software'],
@@ -584,12 +894,166 @@ function checkEnvironmentArg(env) {
   if (wrong) throw new SandboxError('INVALID_PARAMS', wrong.message);
 }
 
+const QUIET = () => {};
+const isFeatureSet = (v) => v != null && v !== false && v !== 0 && v !== 'none' && v !== 'solid' && (!Array.isArray(v) || v.length > 0);
+
+/**
+ * Derive the sorted list of scene/environment/material features omitted by `backend` using public
+ * `BACKEND_SUPPORT` / `supports` / `isFilled` exports from `src/viewer/fallback.mjs`.
+ */
+function collectOmittedFeatures(backend, scene, environmentOverride) {
+  const omitted = new Set();
+  const checkInput = (input) => {
+    if (!input || typeof input !== 'object') return;
+    for (const [name, value] of Object.entries(input)) {
+      if (!Object.hasOwn(BACKEND_SUPPORT, name)) continue;
+      if (!supports(backend, name) && isFeatureSet(value)) omitted.add(name);
+    }
+  };
+  const envInput = environmentOverride ?? scene.environment;
+  const resolvedEnv = normalizeEnvironment(envInput, null, QUIET);
+  checkInput(resolvedEnv);
+  if (envInput && typeof envInput === 'object') checkInput(envInput);
+
+  const objects = (scene.objects ?? scene.nodes ?? []).filter(Boolean);
+  checkInput({
+    lights: scene.lights,
+    skinning: scene.skins ?? objects.some((o) => Boolean(o.mesh?.joints)),
+  });
+  for (const o of objects) {
+    if (o.mesh?.morphTargets && o.morphWeights?.some?.((w) => w !== 0)) checkInput({ morphWeights: true });
+    const topology = o.topology ?? o.mesh?.topology;
+    if (!isFilled(topology)) checkInput({ topology });
+  }
+  const materials = new Set();
+  for (const m of scene.materials ?? []) if (m) materials.add(m);
+  for (const o of objects) {
+    const m = wornMaterial(scene, o);
+    if (m) materials.add(m);
+  }
+  for (const layer of scene.scatterLayers ?? []) {
+    if (!layer) continue;
+    const m = layer.material ?? wornMaterial(scene, layer);
+    if (m) materials.add(m);
+  }
+  for (const m of materials) {
+    const heightAst = m.fieldGraph?.ast?.height;
+    checkInput(heightAst ? { ...m, height: heightAst.op !== 'const' } : m);
+  }
+  return [...omitted].sort();
+}
+
+/** Serialize a plain scene with typed arrays into a JSON-safe payload for headless Chrome rendering. */
+function serializePlainScene(scene) {
+  const arr = (v) => (v && ArrayBuffer.isView(v) ? Array.from(v) : v);
+  return {
+    environment: scene.environment,
+    lights: scene.lights ?? [],
+    materials: scene.materials ?? [],
+    objects: (scene.objects ?? scene.nodes ?? []).map((o) => ({
+      id: o.id,
+      name: o.name,
+      layer: o.layer,
+      transform: o.transform,
+      pos: o.pos,
+      rot: o.rot,
+      quat: o.quat,
+      scale: o.scale,
+      matrix: arr(o.matrix),
+      material: o.material,
+      materialIndex: o.materialIndex,
+      mesh: o.mesh ? {
+        positions: arr(o.mesh.positions),
+        normals: arr(o.mesh.normals),
+        uvs: arr(o.mesh.uvs),
+        indices: arr(o.mesh.indices),
+        attributes: arr(o.mesh.attributes),
+        bounds: o.mesh.bounds,
+      } : null,
+    })),
+  };
+}
+
+/** Render a still frame via headless Chrome WebGPU (`scripts/chrome.mjs`). Never runs inside `node --test`. */
+async function renderStillViaChrome({ ir, scene, camera, width, height, aov, environment }) {
+  if (Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test')) {
+    throw new Error('WebGPU still rendering via headless Chrome is disabled under node --test. Pass opts.webgpuRenderer for unit tests, or use backend: "software".');
+  }
+  let chrome = null;
+  let server = null;
+  try {
+    const { openChrome, serve } = await import('../../scripts/chrome.mjs');
+    const payload = JSON.stringify({
+      ir: ir ?? null,
+      plainScene: ir ? null : serializePlainScene(scene),
+      camera,
+      width,
+      height,
+      aov,
+      environment: environment ?? null,
+    });
+    const html = [
+      '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;overflow:hidden;background:#000}canvas{display:block}</style></head><body>',
+      `<canvas id="c" width="${width}" height="${height}" style="width:${width}px;height:${height}px"></canvas>`,
+      '<script type="module">',
+      'import { mountViewer } from "/src/index.mjs";',
+      'import { materializeIRToScene } from "/src/ir/index.mjs";',
+      `const cfg = ${payload};`,
+      '(async () => {',
+      '  try {',
+      '    const scene = cfg.ir ? materializeIRToScene(cfg.ir) : cfg.plainScene;',
+      '    if (cfg.plainScene) {',
+      '      for (const o of scene.objects) {',
+      '        if (!o.mesh) continue;',
+      '        o.mesh.positions = new Float32Array(o.mesh.positions);',
+      '        if (o.mesh.normals) o.mesh.normals = new Float32Array(o.mesh.normals);',
+      '        if (o.mesh.uvs) o.mesh.uvs = new Float32Array(o.mesh.uvs);',
+      '        if (o.mesh.indices) o.mesh.indices = new Uint32Array(o.mesh.indices);',
+      '        if (o.mesh.attributes) o.mesh.attributes = new Float32Array(o.mesh.attributes);',
+      '      }',
+      '    }',
+      '    const canvas = document.getElementById("c");',
+      '    const viewer = await mountViewer(canvas, scene, {',
+      '      preferredBackend: "webgpu", strictBackend: true, continuous: false,',
+      '      autoFrame: !cfg.camera, camera: cfg.camera || undefined, environment: cfg.environment || undefined,',
+      '    });',
+      '    if (cfg.aov && cfg.aov !== "beauty") viewer.setAOVMode?.(cfg.aov);',
+      '    await viewer.advance(0);',
+      '    await viewer.advance(0);',
+      '    window.__G4_TELEMETRY = viewer.getTelemetry?.() ?? {};',
+      '    window.__G4_READY = true;',
+      '  } catch (err) {',
+      '    window.__G4_ERROR = err?.message ?? String(err);',
+      '  }',
+      '})();',
+      '</script></body></html>',
+    ].join('\n');
+    server = await serve({ pages: { '/__mcp_render.html': html } });
+    chrome = await openChrome({ width, height });
+    await chrome.goto(`${server.url}__mcp_render.html`, 'window.__G4_READY || window.__G4_ERROR', 30000);
+    const pageError = await chrome.evaluate('window.__G4_ERROR || null');
+    if (pageError) throw new Error(pageError);
+    const telemetry = await chrome.evaluate('window.__G4_TELEMETRY || {}');
+    const b64 = await chrome.screenshot();
+    return { png: Buffer.from(b64, 'base64'), stats: telemetry };
+  } catch (err) {
+    throw new Error(`WebGPU still rendering unavailable: ${err.message}. Ensure Chrome with WebGPU is installed (or set GELATIN_CHROME), or use backend: "software".`);
+  } finally {
+    if (chrome) {
+      try { await chrome.close(); } catch { /* ignore cleanup error on shutdown */ }
+    }
+    if (server) {
+      try { server.close(); } catch { /* ignore server close error */ }
+    }
+  }
+}
+
 // Microseconds per pixel for the sky and tone mapping, and for each time a surface is shaded over it.
 const PIXEL_COST = 2.5;
 const SHADE_COST = 1.5;
 
-async function toolRenderStill(args, { root }) {
-  const { width = 320, height = 240, aov = 'beauty', environment } = args;
+async function toolRenderStill(args, { root, webgpuRenderer }) {
+  const { width = 320, height = 240, aov = 'beauty', environment, backend = 'software' } = args;
   const target = targetOf(args, 'gelatin_render_still');
   checkEnvironmentArg(environment);
   checkCamera(args.camera ?? target.camera ?? target.meta?.camera);
@@ -598,6 +1062,40 @@ async function toolRenderStill(args, { root }) {
 
   const scene = toScene(target, { maxWork: MCP_LIMITS.maxWork });
   const camera = args.camera ?? scene.camera ?? null;
+
+  if (backend === 'webgpu') {
+    const rendered = typeof webgpuRenderer === 'function'
+      ? await webgpuRenderer({ scene, camera, width, height, aov, environment, ir: isIRDocument(target) ? target : null })
+      : await renderStillViaChrome({ ir: isIRDocument(target) ? target : null, scene, camera, width, height, aov, environment });
+    const outW = rendered?.width ?? width;
+    const outH = rendered?.height ?? height;
+    const png = rendered?.png
+      ? Buffer.from(rendered.png)
+      : rendered?.rgba
+        ? Buffer.from(encodePNG(rendered.rgba, outW, outH))
+        : null;
+    if (!png || png.byteLength < 8) {
+      throw new Error('WebGPU renderer returned neither a valid PNG buffer nor RGBA pixel data');
+    }
+    if (savedPath) await writePngAtomic(savedPath, png);
+    return {
+      data: {
+        status: 'ok',
+        backend: 'webgpu',
+        width: outW,
+        height: outH,
+        aov,
+        pngBytes: png.byteLength,
+        savedPath,
+        omittedFeatures: [],
+        stats: rendered.stats ?? {},
+        coverage: rendered.coverage ?? null,
+        conflicts: scene.conflicts ?? [],
+      },
+      imageBase64: args.includeBase64 ? png.toString('base64') : null,
+    };
+  }
+
   // Surfaces that cover each other are all shaded, so a tiny drawing tells what the real one will cost.
   const probe = renderSoftware(scene, camera, { width: 32, height: Math.max(8, Math.round((32 * height) / width)), aov, environment });
   const layers = probe.stats.pixelsShaded / (probe.width * probe.height);
@@ -605,19 +1103,18 @@ async function toolRenderStill(args, { root }) {
 
   const image = renderSoftware(scene, camera, { width, height, aov, environment });
   const png = encodePNG(image.rgba, image.width, image.height);
-  if (savedPath) {
-    await fs.mkdir(path.dirname(savedPath), { recursive: true });
-    await fs.writeFile(savedPath, png);
-  }
+  if (savedPath) await writePngAtomic(savedPath, png);
   const { trianglesSubmitted, trianglesRasterized, renderTimeMs } = image.stats;
   return {
     data: {
       status: 'ok',
+      backend: 'software',
       width: image.width,
       height: image.height,
       aov,
       pngBytes: png.byteLength,
       savedPath,
+      omittedFeatures: collectOmittedFeatures('software', scene, environment),
       stats: { trianglesSubmitted, trianglesRasterized, renderTimeMs: Number(renderTimeMs.toFixed(2)) },
       coverage: coverageSummary(analyzeCoverage(image.pickIds, image.idMap, { width: image.width, height: image.height })),
       conflicts: scene.conflicts ?? [],
@@ -627,12 +1124,200 @@ async function toolRenderStill(args, { root }) {
   };
 }
 
+async function toolCheckWalkability(args) {
+  const target = targetOf(args, 'gelatin_check_walkability');
+  const hasWaypoints = Array.isArray(args.waypoints) && args.waypoints.length >= 2;
+  if (!hasWaypoints && (!args.from || !args.to)) {
+    throw new SandboxError('INVALID_PARAMS', 'gelatin_check_walkability requires "from" and "to", or "waypoints" with at least 2 points');
+  }
+  const scene = toScene(target, { maxWork: MCP_LIMITS.maxWork });
+  const sim = await import('../sim/index.mjs');
+  if (typeof sim.verifyWalkability !== 'function') {
+    throw new Error('verifyWalkability is not exported by @gelatin/engine/sim');
+  }
+  const result = sim.verifyWalkability(scene, {
+    from: args.from,
+    to: args.to,
+    waypoints: args.waypoints,
+    capsule: args.capsule,
+    maxSeconds: args.maxSeconds,
+    speed: args.speed,
+    ignore: args.ignore,
+  });
+  return {
+    data: {
+      status: result.ok ? 'ok' : 'error',
+      ...result,
+    },
+  };
+}
+
+async function toolStepSim(args) {
+  const target = targetOf(args, 'gelatin_step_sim');
+  const scene = toScene(target, { maxWork: MCP_LIMITS.maxWork });
+  const fixedDt = args.fixedDt ?? (1 / 60);
+  const requestedSteps = args.steps ?? Math.max(1, Math.round((args.seconds ?? 1) / fixedDt));
+  if (requestedSteps > 1800) {
+    throw new SandboxError('WORK_LIMIT_EXCEEDED', `Requested simulation requires ${requestedSteps} ticks (limit 1800). Lower seconds or raise fixedDt.`);
+  }
+
+  const { createSpatialWorld, createCharacterController, createFixedLoop } = await import('../sim/index.mjs');
+  const world = createSpatialWorld({ fixedDt, maxSubSteps: 1 });
+  const trackedBodies = [];
+  const trackedSet = new Set();
+  const trackBody = (id) => {
+    if (!trackedSet.has(id)) { trackedSet.add(id); trackedBodies.push(id); }
+  };
+
+  try {
+    // Load collidable scene meshes into the spatial world, baking non-unit scale into vertex positions
+    const objects = (scene.objects ?? scene.nodes ?? []).filter(Boolean);
+    for (let i = 0; i < objects.length; i++) {
+      const o = objects[i];
+      if (o.visible === false || o.collidable === false) continue;
+      if (!o.mesh?.positions || o.mesh.positions.length < 9) continue;
+      const baseId = String(o.id ?? `obj_${i}`);
+      let bodyId = baseId;
+      for (let suffix = 2; world.hasBody(bodyId); suffix++) bodyId = `${baseId}_${suffix}`;
+      const tf = entryTransform(o, `object "${baseId}"`);
+      const [sx, sy, sz] = tf.scale;
+      let positions = o.mesh.positions;
+      if (Math.abs(sx - 1) > 1e-6 || Math.abs(sy - 1) > 1e-6 || Math.abs(sz - 1) > 1e-6) {
+        const scaled = new Float32Array(positions.length);
+        for (let k = 0; k < positions.length; k += 3) {
+          scaled[k] = positions[k] * sx;
+          scaled[k + 1] = positions[k + 1] * sy;
+          scaled[k + 2] = positions[k + 2] * sz;
+        }
+        positions = scaled;
+      }
+      const indices = o.mesh.indices ?? Uint32Array.from({ length: Math.floor(positions.length / 3) }, (_, k) => k);
+      world.addBody({
+        id: bodyId,
+        objectId: baseId,
+        type: 'static',
+        pos: tf.pos,
+        ...(tf.quat ? { quat: tf.quat } : { rot: tf.rot }),
+        shape: { type: 'trimesh', positions, indices },
+      });
+    }
+
+    // Spawn optional user-defined bodies
+    for (const b of args.bodies ?? []) {
+      const id = world.addBody(b);
+      trackBody(id);
+    }
+
+    // Register optional trigger volumes
+    const triggerEvents = [];
+    for (const t of args.triggers ?? []) world.addTrigger(t);
+    if ((args.triggers ?? []).length > 0) {
+      world.onTrigger((ev) => {
+        if (triggerEvents.length < 500) triggerEvents.push(ev);
+      });
+    }
+
+    // Optional character controller (created when `character`, `wishVel`, `jump`, or character actions are given)
+    const hasCharacterAction = (args.actions ?? []).some((a) => a.wishVel !== undefined || a.jump !== undefined);
+    let character = null;
+    if (args.character || args.wishVel || args.jump !== undefined || hasCharacterAction) {
+      const charOpts = { ...(args.character ?? {}) };
+      if ((args.triggers ?? []).length > 0 && !charOpts.syncBody) {
+        const radius = Math.max(0.05, charOpts.radius ?? 0.35);
+        const height = Math.max(radius * 2 + 0.01, charOpts.height ?? 1.8);
+        const halfHeight = Math.max(0, (height - 2 * radius) * 0.5);
+        const startPos = charOpts.pos ?? [0, 0, 0];
+        const syncId = world.addBody({
+          id: charOpts.id ? `${charOpts.id}_body` : '__character_body',
+          type: 'kinematic',
+          shape: 'capsule',
+          radius,
+          halfHeight,
+          pos: [startPos[0], startPos[1] + height * 0.5, startPos[2]],
+        });
+        charOpts.syncBody = syncId;
+      }
+      character = createCharacterController(world, charOpts);
+    }
+
+    // Group timed actions by tick index
+    const actionsByTick = new Map();
+    for (const act of args.actions ?? []) {
+      const tickIdx = act.atTick !== undefined ? act.atTick : Math.max(0, Math.round((act.atSecond ?? 0) / fixedDt));
+      if (!actionsByTick.has(tickIdx)) actionsByTick.set(tickIdx, [act]);
+      else actionsByTick.get(tickIdx).push(act);
+    }
+
+    let curWishVel = args.wishVel ? [...args.wishVel] : [0, 0, 0];
+    let pendingJump = args.jump === true;
+    let steppedUpCount = 0;
+    const hitBodies = new Set();
+
+    const loop = createFixedLoop({ fixedDt, maxSubSteps: 1 });
+    for (let stepIdx = 0; stepIdx < requestedSteps; stepIdx++) {
+      loop.step(fixedDt, (tickDt, tick) => {
+        let tickJump = pendingJump;
+        pendingJump = false;
+        const scheduled = actionsByTick.get(tick);
+        if (scheduled) {
+          for (const act of scheduled) {
+            if (act.wishVel !== undefined) curWishVel = [...act.wishVel];
+            if (act.jump === true) tickJump = true;
+            if (act.bodyId !== undefined) {
+              trackBody(act.bodyId);
+              if (act.pos !== undefined) world.setBodyPosition(act.bodyId, act.pos);
+              if (act.linVel !== undefined || act.angVel !== undefined) {
+                world.setBodyVelocity(act.bodyId, act.linVel ?? null, act.angVel ?? null);
+              }
+            }
+          }
+        }
+        world.step(tickDt);
+        if (character) {
+          const res = character.move(curWishVel, tickDt, { jump: tickJump });
+          if (res.steppedUp) steppedUpCount++;
+          for (const hb of res.hitBodies) hitBodies.add(hb);
+        }
+      });
+    }
+
+    const bodies = trackedBodies
+      .map((id) => world.getBodyState(id))
+      .filter(Boolean)
+      .map(({ id, type, shape, pos, quat, linVel, angVel }) => ({ id, type, shape, pos, quat, linVel, angVel }));
+
+    return {
+      data: {
+        status: 'ok',
+        ticks: loop.tick,
+        elapsedSeconds: Number((loop.tick * fixedDt).toFixed(6)),
+        fixedDt,
+        bodies,
+        character: character ? {
+          position: character.position,
+          velocity: character.velocity,
+          grounded: character.grounded,
+          onSlope: character.onSlope,
+          groundNormal: character.groundNormal,
+          steppedUpCount,
+          hitBodies: [...hitBodies].sort(),
+        } : null,
+        triggerEvents,
+      },
+    };
+  } finally {
+    world.dispose();
+  }
+}
+
 const TOOLS = {
   gelatin_capabilities: async () => ({ data: await toolCapabilities() }),
   gelatin_lint: (args) => ({ data: toolLint(args) }),
   gelatin_plan_patch: (args) => ({ data: toolPlanPatch(args) }),
   gelatin_apply_patch: (args) => ({ data: toolApplyPatch(args) }),
   gelatin_render_still: toolRenderStill,
+  gelatin_check_walkability: toolCheckWalkability,
+  gelatin_step_sim: toolStepSim,
 };
 
 // ---------------------------------------------------------------------------
@@ -753,14 +1438,19 @@ export async function handleMcpRequest(rawReq, opts = {}) {
   const { method, params } = req;
   if (!hasId) return null; // a notification; nothing here acts on one
   switch (method) {
-    case 'initialize':
-      return jsonRpcOk(id, { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: MCP_SERVER_INFO });
+    case 'initialize': {
+      const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : null;
+      const protocolVersion = requested && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+        ? requested
+        : MCP_PROTOCOL_VERSION;
+      return jsonRpcOk(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: MCP_SERVER_INFO });
+    }
     case 'ping':
       return jsonRpcOk(id, {});
     case 'tools/list':
       return jsonRpcOk(id, { tools: MCP_TOOLS });
     case 'tools/call':
-      return callTool(id, params?.name, params?.arguments ?? {}, { root: opts.root });
+      return callTool(id, params?.name, params?.arguments ?? {}, { root: opts.root, webgpuRenderer: opts.webgpuRenderer });
     default:
       return jsonRpcError(id, -32601, `Method not found: "${method}"`);
   }
@@ -802,6 +1492,7 @@ export function startMcpServer(opts = {}) {
   const output = opts.output ?? process.stdout;
   const maxBytes = opts.maxPayloadBytes ?? MCP_LIMITS.maxPayloadBytes;
   const root = path.resolve(opts.root ?? process.cwd());
+  const webgpuRenderer = opts.webgpuRenderer;
 
   let pending = Buffer.alloc(0);
   let skipped = null; // an oversized message being read past: { left, bytes, scanner }; left is Infinity for a line
@@ -818,7 +1509,7 @@ export function startMcpServer(opts = {}) {
   };
   const handle = (bytes) => {
     const text = bytes.toString('utf8').trim();
-    if (text) reply(() => handleMcpRequest(text, { root, maxPayloadBytes: maxBytes }));
+    if (text) reply(() => handleMcpRequest(text, { root, maxPayloadBytes: maxBytes, webgpuRenderer }));
   };
   const skip = (left) => {
     skipped = { left, bytes: 0, scanner: createIdScanner() };

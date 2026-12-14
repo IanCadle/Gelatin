@@ -2,7 +2,7 @@
  * @module @gelatin/engine/constraints
  * General-purpose spatial + kinematic constraint solver (`on`, `against`, `span`, `ground`,
  * `facing`, `align`, `clearance`, `avoid`, `coaxial`, `tangent`, `gearRatio`, `revolute`)
- * with 15-axis OBB SAT overlap tests, pin clearance vectors, and 2.5D A* reachability.
+ * with 15-axis OBB SAT + GJK distance checks, pin clearance vectors, and 2.5D Jump Point Search (JPS) reachability.
  */
 
 import type { Bounds, GearMeta, MeshData, NumericArray, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
@@ -473,5 +473,5 @@ export declare function solveConstraints(
   env?: SolveConstraintsEnv,
 ): SolveConstraintsResult;
 
-/** Deterministic 2.5D A* capsule-swept reachability & bridge abutment step-error verifier. */
+/** Deterministic 2.5D Jump Point Search (JPS) capsule-swept reachability & bridge abutment step-error verifier. */
 export declare function checkReachability(startXZ: Vec2Input, goalXZ: Vec2Input, opts?: ReachabilityOptions): ReachabilityResult;

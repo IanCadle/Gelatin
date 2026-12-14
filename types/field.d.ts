@@ -23,6 +23,9 @@ export type FieldInputName =
 
 export type ExprInput = Expr | number | boolean | string | readonly (number | Expr)[];
 
+export type VoronoiMode = 'f1' | 'edge' | 'f2-f1' | 'id' | 'cell' | 'all' | 'vec3';
+export type VoronoiOptions = VoronoiMode | { mode?: VoronoiMode };
+
 export interface FbmOptions {
   octaves?: number;
   lacunarity?: number;
@@ -124,13 +127,18 @@ export interface Expr {
   ne(other: ExprInput): Expr;
   select(a: ExprInput, b: ExprInput): Expr;
 
+  noise2D(): Expr;
   noise3D(): Expr;
-  /** Multi-octave fractional Brownian motion returning `[0, 1]`. */
+  /** Multi-octave fractional Brownian motion returning `[0, 1]` (auto-dispatches 2D or 3D). */
   fbm(octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-  /** Ridged multifractal noise returning `[0, 1]`. */
+  /** Ridged multifractal noise returning `[0, 1]` (auto-dispatches 2D or 3D). */
   ridged(octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-  /** 3D cellular Voronoi distance field returning `[0, 1]`. */
-  voronoi(): Expr;
+  /** Cellular Voronoi distance (`F1`, exact Quilez `F2 - F1` border edge, cell ID, or `vec3`). */
+  voronoi(opts?: VoronoiOptions): Expr;
+  /** Exact Quilez perpendicular-bisector Voronoi cell-edge distance (`F2 - F1`). */
+  voronoiEdge(): Expr;
+  /** Deterministic Voronoi cell ID in `[0, 1]`. */
+  voronoiCell(): Expr;
   checker(): Expr;
   repeat(c: ExprInput): Expr;
 }
@@ -209,16 +217,16 @@ export interface FieldBuilderContext {
   ge(a: ExprInput, b: ExprInput): Expr;
   eq(a: ExprInput, b: ExprInput): Expr;
   ne(a: ExprInput, b: ExprInput): Expr;
-  /** The same as `noise3D`. */
+  /** PCG2D/PCG3D gradient noise returning `[0, 1]`; auto-dispatches 2D for `vec2` and 3D for `vec3`. */
   noise(p: ExprInput): Expr;
-  /** Smooth 3D value noise returning `[0, 1]`. */
+  /** Smooth 3D PCG3D value/gradient noise returning `[0, 1]`. */
   noise3D(p: ExprInput): Expr;
-  /** Multi-octave 3D fractional Brownian motion returning `[0, 1]`. */
+  /** Multi-octave fractional Brownian motion returning `[0, 1]` (auto-dispatches 2D or 3D; compile-time unrolled for constant octaves). */
   fbm(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-  /** Multi-octave 3D ridged multifractal noise returning `[0, 1]`. */
+  /** Multi-octave ridged multifractal noise returning `[0, 1]` (auto-dispatches 2D or 3D; compile-time unrolled for constant octaves). */
   ridged(p: ExprInput, octaves?: number | FbmOptions, lacunarity?: number, gain?: number): Expr;
-  /** 3D cellular Voronoi distance returning `[0, 1]`. */
-  voronoi(p: ExprInput): Expr;
+  /** Cellular Voronoi returning `F1` (`[0, 1]`), exact Quilez `F2 - F1` edge distance, cell ID, or `vec3(F1, F2-F1, cellId)` for 2D or 3D `p`. */
+  voronoi(p: ExprInput, opts?: VoronoiOptions): Expr;
   /** 3D procedural checker pattern returning `0` or `1`. */
   checker(p: ExprInput): Expr;
   sdfSphere(p: ExprInput, r?: ExprInput): Expr;
@@ -247,7 +255,7 @@ export type MaterialSettings = Pick<MaterialInput,
   | 'extensions' | 'extras'>;
 
 /** What a `defineMaterial()` builder returns: expressions for the channels, plus any plain material setting. */
-export interface MaterialChannelsInput extends MaterialSettings {
+export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission'> {
   color?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
@@ -255,6 +263,9 @@ export interface MaterialChannelsInput extends MaterialSettings {
   height?: ExprInput;
   emissive?: ExprInput;
   clearcoat?: ExprInput;
+  ao?: ExprInput;
+  sheen?: ExprInput;
+  transmission?: ExprInput;
 }
 
 export interface NormalizedMaterialChannels {
@@ -264,6 +275,9 @@ export interface NormalizedMaterialChannels {
   height: Expr;
   emissive: Expr;
   clearcoat: Expr;
+  ao?: Expr;
+  sheen?: Expr;
+  transmission?: Expr;
 }
 
 export interface FieldEvalInputs {
@@ -287,6 +301,46 @@ export interface MaterialSample {
   height: number;
   emissive: Vec3;
   clearcoat: number;
+  ao?: number;
+  sheen?: number;
+  transmission?: number;
+}
+
+export interface Std140FieldLayout {
+  name: string;
+  type: FieldType;
+  offset: number;
+  floatOffset: number;
+  size: number;
+  align: number;
+  components: number;
+}
+
+export interface FieldUniformLayoutStd140 {
+  fields: Std140FieldLayout[];
+  byName: Record<string, Std140FieldLayout>;
+  byteLength: number;
+  floatCount: number;
+  alignment: number;
+}
+
+export interface HoistBakeSlice {
+  sliceIndex: number;
+  fnName: string;
+  channels: string[];
+  candidates: HoistCandidate[];
+}
+
+export interface HoistBakeResult {
+  wgsl: string;
+  fnName: string;
+  isFullyStatic: boolean;
+  staticChannels: string[];
+  dynamicChannels: string[];
+  hoistCandidates: HoistCandidate[];
+  slices: HoistBakeSlice[];
+  sliceCount: number;
+  usedHelpers: string[];
 }
 
 export interface FieldUniformDesc {
@@ -337,6 +391,10 @@ export interface MaterialFieldGraph {
   glsl: string;
   cpu: (inputs?: FieldEvalInputs) => MaterialSample;
   uniforms: FieldUniformDesc[];
+  uniformLayout: FieldUniformLayoutStd140;
+  hasAnalyticalHeightGrad: boolean;
+  heightGradFn: string | null;
+  extendedChannels?: string[];
   isDynamic: boolean;
   estimatedCost: number;
   hoistCandidates: HoistCandidate[];
@@ -397,6 +455,37 @@ export type FieldBuilderFn<R = Expr | MaterialChannelsInput> = (ctx: FieldBuilde
 export type FieldPosBuilderFn<R = Expr | MaterialChannelsInput> = (p: Expr, ctx: FieldBuilderContext) => R;
 export declare function compileSdfCpu(sdfBuilderFn: FieldBuilderFn<Expr> | Expr, opts?: CompileFieldOptions): CompiledSdf;
 export declare function compileSdfCpu(sdfBuilderFn: FieldPosBuilderFn<Expr>, opts?: CompileFieldOptions): CompiledSdf;
+
+export interface Std430StructFieldLayout {
+  name: string;
+  type: FieldType | 'u32' | 'i32';
+  offset: number;
+  size: number;
+  align: number;
+}
+
+export interface Std430StructLayout {
+  fields: Std430StructFieldLayout[];
+  byName: Record<string, Std430StructFieldLayout>;
+  byteStride: number;
+  alignment: number;
+}
+
+export interface CompiledComputeGraph {
+  id: string;
+  passes: Array<{
+    name: string;
+    kind: 'map' | 'reduce' | 'prefixSum' | 'compact' | 'radixSort';
+    wgsl: string;
+    entryPoint: string;
+    workgroupSize: number;
+    storageBindings: number;
+    indirect?: boolean;
+  }>;
+  packedSlab: boolean;
+  fusedCount: number;
+  hash: string;
+}
 
 /** Define a live programmable PBR material executing on WebGPU, WebGL 2, and CPU software renderer. */
 export declare function defineMaterial(builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;

@@ -18,6 +18,36 @@ const subscribe = (list, callback) => {
   };
 };
 
+// Cached O(1) id -> object lookup per scene, eliminating per-frame `new Map(scene.objects.map(...))` rebuilds.
+const SCENE_OBJ_MAPS = /* @__PURE__ */ new WeakMap();
+
+function getSceneObjectMap(scene) {
+  const objects = scene.objects;
+  const len = objects.length;
+  const first = len ? objects[0] : undefined;
+  const last = len ? objects[len - 1] : undefined;
+  let cache = SCENE_OBJ_MAPS.get(scene);
+  if (cache && cache.arr === objects && cache.len === len && cache.first === first && cache.last === last) {
+    return cache.byId;
+  }
+  const byId = cache ? cache.byId : new Map();
+  byId.clear();
+  for (let i = 0; i < len; i++) {
+    const obj = objects[i];
+    if (obj) byId.set(obj.id, obj);
+  }
+  if (!cache) {
+    cache = { arr: objects, len, first, last, byId };
+    SCENE_OBJ_MAPS.set(scene, cache);
+  } else {
+    cache.arr = objects;
+    cache.len = len;
+    cache.first = first;
+    cache.last = last;
+  }
+  return byId;
+}
+
 /** Put the scene's objects where the `bodies` of a world are. Each object keeps its scale; the rest of its place is rewritten. */
 function syncToScene(bodies, scene, alpha, viewer) {
   if (!Array.isArray(scene?.objects))
@@ -25,7 +55,7 @@ function syncToScene(bodies, scene, alpha, viewer) {
   if (viewer && !viewer.updateTransforms)
     throw new TypeError('syncToScene(): the third argument must be the viewer, as mountViewer() made it.');
   checkNumber(alpha, 'syncToScene()', 'alpha');
-  const byId = new Map(scene.objects.map((obj) => [obj.id, obj]));
+  const byId = getSceneObjectMap(scene);
   const edits = [];
   bodies.each((id, objectId) => {
     const obj = byId.get(objectId);

@@ -1,9 +1,10 @@
-// Light descriptions -> the 64 bytes per light the shaders read, and the shadow maps the lights ask for.
+// Light descriptions as the GPU buffers hold them, and the camera matrices of the lights that cast shadows.
+// (Extended Z-binning, 2D tile bitmasks, Wronski spot spheres & 2D local shadow atlas live in lazy shadow-light-grid.mjs.)
 import { clamp, mat4, normalizeLight, warnOnce } from '../core/index.mjs';
 
-/** Lights that always reach the shader; more than these go through the clustered light lists. */
+/** Lights that always reach the shader; more than these are sorted into the cluster grid on the graphics card. */
 export const MAX_UNIFORM_LIGHTS = 8;
-/** Shadow map slices for lights other than the sun: a spot takes one, a point light six. */
+/** Shadow maps for lights: one per spot, six per point. */
 export const MAX_LOCAL_SHADOWS = 12;
 
 const CUBE_FACES = [
@@ -12,7 +13,6 @@ const CUBE_FACES = [
   [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]],
 ];
 
-// Depth 0 at the near plane and 1 at the far one, as shadow maps use it.
 function perspective01(fovY, near, far) {
   const f = 1 / Math.tan(fovY * 0.5), nf = 1 / (near - far), out = new Float32Array(16);
   out[0] = out[5] = f; out[10] = far * nf; out[11] = -1; out[14] = near * far * nf;
@@ -32,7 +32,6 @@ export function packLights(lights, withShadows, out, matrices) {
     out[o + 13] = l.radius; out[o + 15] = 1;
     if (type === 'directional') { out[o + 3] = 1e6; out[o + 13] = 0.25; out[o + 15] = 2; return; }
 
-    // Without a range, light reaches as far as it can still be seen.
     const range = l.range ?? clamp(Math.sqrt(Math.max(power, 0.1) / 0.002), 45, 5000);
     out.set(pos, o); out[o + 3] = range;
     const near = clamp(range * 0.01, 0.1, 0.5), wantsShadow = l.castShadow && withShadows;
@@ -42,10 +41,10 @@ export function packLights(lights, withShadows, out, matrices) {
     if (type === 'spot') {
       out[o + 11] = Math.cos(l.outerCone); out[o + 12] = Math.cos(l.innerCone);
       if (!wantsShadow || !room) return;
-      out[o + 14] = slices + 1; // above 0: the slice of a spot light
+      out[o + 14] = slices + 1;
       look(perspective01(clamp(l.outerCone * 2 + 0.08, 0.2, 2.95), near, range), d, Math.abs(d[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0]);
     } else if (wantsShadow && room) {
-      out[o + 14] = -(slices + 1); // below 0: the first of a point light's six faces
+      out[o + 14] = -(slices + 1);
       const projection = perspective01(Math.PI * 0.5, near, range);
       for (const [towards, up] of CUBE_FACES) look(projection, towards, up);
     }

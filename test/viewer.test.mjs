@@ -245,13 +245,19 @@ async function framesOf(v, run) {
 
 test('drawLines() draws, replaces and takes away lines', async () => {
   const v = await mount('webgpu');
-  const lineDraws = async () => { await v.advance(0); await new Promise((r) => setTimeout(r, 1)); log.calls.length = 0; await v.advance(0); return log.calls.filter((c) => c.pipeline?.d.primitive?.topology === 'line-list'); };
+  const lineDraws = async () => {
+    await v.advance(0);
+    await new Promise((r) => setTimeout(r, 15));
+    log.calls.length = 0;
+    await v.advance(0);
+    return log.calls.filter((c) => c.pipeline?.d.vertex?.entryPoint === 'vs_ribbon_line' || c.pipeline?.d.primitive?.topology === 'line-list');
+  };
   assert.equal(v.drawLines('path', [[0, 0, 0], [1, 0, 0], [1, 1, 0]], { color: '#ff0000', closed: true }), true);
   let draws = await lineDraws();
-  assert.deepEqual(draws.map((c) => c.args[0]), [6], 'three lines of two points');
+  assert.deepEqual(draws.map((c) => c.args[0]), [18], 'three ribbon segments (6 vertices each)');
   assert.equal(v.drawLines('path', new Float32Array([0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0]), { pairs: true }), true, 'the same id replaces');
   draws = await lineDraws();
-  assert.deepEqual(draws.map((c) => c.args[0]), [4]);
+  assert.deepEqual(draws.map((c) => c.args[0]), [12], 'two ribbon segments (6 vertices each)');
   assert.equal(draws.length, 1);
   assert.equal(v.remove('path'), true);
   assert.equal((await lineDraws()).length, 0);

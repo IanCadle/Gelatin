@@ -3,12 +3,17 @@
 export {
   computeNormals,
   computeSurfaceDerivatives,
+  computePrincipalCurvature,
   buildMeshData as raw,
   mergeMeshes,
   transformMesh,
 } from './derivatives.mjs';
-export { bevelBox, sphere, cylinder, torus, plane } from './primitives.mjs';
-export { lathe, extrude2D, loftSpline, tubeSpline } from './parametric.mjs';
+export { validate } from './util.mjs';
+export { MeshBuilder } from './builder.mjs';
+export { bevelBox, sphere, cylinder, torus, plane, panel, grid } from './primitives.mjs';
+export { lathe, extrude2D, loftSpline, tubeSpline, sweep, samplePathFrames } from './parametric.mjs';
+export { polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine } from './polygon.mjs';
+export { convexHull3D, voronoiFracture } from './hull.mjs';
 export { involuteGear } from './gear.mjs';
 export { sdfMesh } from './sdf-mesh.mjs';
 export { sdfFromOps } from './sdf-ops.mjs';

@@ -109,6 +109,24 @@ export interface IRInversePatch {
   };
 }
 
+export interface IRGiVolume {
+  id?: string;
+  min?: Vec3Input;
+  max?: Vec3Input;
+  center?: Vec3Input;
+  halfExtents?: Vec3Input;
+  size?: Vec3Input;
+  probeSpacing?: number;
+  probeCounts?: Vec3Input;
+  priority?: number;
+  fadeDistance?: number;
+  normalBias?: number;
+  viewBias?: number;
+  enabled?: boolean;
+  portals?: unknown[];
+  userData?: unknown;
+}
+
 export interface IRDocument {
   schema: 'gelatin.ir.v1';
   revision: number;
@@ -117,6 +135,7 @@ export interface IRDocument {
   patches: IRPatchRecord[];
   pins: Record<string, IRPin>;
   tombstones: Record<string, IRTombstone>;
+  giVolumes?: IRGiVolume[];
   meta: Record<string, unknown>;
 }
 
@@ -126,6 +145,7 @@ export interface CreateIROptions {
   patches?: readonly IRPatchRecord[];
   pins?: Record<string, Partial<IRPin>> | readonly (Partial<IRPin> & { id: string })[];
   tombstones?: Record<string, IRTombstone> | readonly IRTombstone[];
+  giVolumes?: readonly IRGiVolume[];
   revision?: number;
   /** `environment` (a preset name or settings) and `camera` are used for pictures and checks. Anything else is yours. */
   meta?: Record<string, unknown>;

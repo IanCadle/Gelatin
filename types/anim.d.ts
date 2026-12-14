@@ -1,14 +1,53 @@
 /**
  * @module @gelatin/engine/anim
- * Zero-dependency runtime skeletal animation, multi-clip slerp blend trees,
- * and analytical 2-bone IK.
+ * Zero-dependency runtime skeletal animation: hemisphere-aligned Nlerp blend trees,
+ * Bollo C2 quintic & spring inertialization, additive layers, bone masks, root motion extraction,
+ * dual-quaternion skinning (DQS), double-buffered `prevJointMatrices`, analytical 2-bone IK, and FABRIK.
  */
 
-import type { NumericArray, Quat, Vec3 } from './core.js';
+import type { NumericArray, Quat, QuatInput, TrackCursor, Vec3, Vec3Input } from './core.js';
 
 export type AnimationPath = 'translation' | 'rotation' | 'scale' | 'weights';
 export type AnimationInterpolation = 'LINEAR' | 'STEP' | 'CUBICSPLINE';
 export type LoopMode = 'repeat' | 'once' | 'pingpong';
+export type SkinningMode = 'lbs' | 'dqs';
+export type BlendMode = 'override' | 'additive';
+export type AdditiveRef = 'rest' | 'firstFrame';
+export type FadeMode = 'crossfade' | 'inertial';
+export type InertialMode = 'quintic' | 'spring';
+export type BoneMask = Set<string | number> | readonly (string | number)[] | Map<string | number, number> | Record<string, number> | Float32Array | null;
+
+export interface RootMotionConfig {
+  root?: number | string;
+  enabled?: boolean;
+  mode?: 'horizontal' | 'full';
+  extractTranslation?: boolean;
+  extractRotation?: boolean;
+  zeroPose?: boolean;
+}
+
+export interface RootMotionDelta {
+  readonly deltaPos: Float32Array;
+  readonly deltaQuat: Float32Array;
+}
+
+export interface FABRIKOptions {
+  polePos?: NumericArray | null;
+  maxIterations?: number;
+  tolerance?: number;
+  maxAngles?: readonly number[] | null;
+}
+
+export interface FABRIKResult {
+  positions: Vec3[];
+  iterations: number;
+  reached: boolean;
+  error: number;
+}
+
+export interface FABRIKApplyResult extends FABRIKResult {
+  localQuats: Quat[];
+}
 
 export interface JointInput {
   name?: string;
@@ -66,18 +105,44 @@ export interface Skeleton {
   readonly inverseBindMatrices: Float32Array;
   /** Contiguous `jointCount * 16` column-major skinning matrices ready for `viewer.updateSkinMatrices()`. */
   readonly jointMatrices: Float32Array;
+  /** Previous-frame skinning matrices for motion vectors / TAA. */
+  readonly prevJointMatrices: Float32Array;
+  readonly localDirty: Uint8Array;
+  readonly worldDirty: Uint8Array;
+  readonly dualQuatPalette: Float32Array | null;
+  readonly prevDualQuatPalette: Float32Array | null;
+  readonly skinningMode: SkinningMode;
+  readonly lastUpdatedJointCount: number;
   readonly rootMatrix: Float32Array | null;
   readonly invMeshMatrix: Float32Array | null;
   setRootMatrix(m: NumericArray | null): void;
   setInvMeshMatrix(m: NumericArray | null): void;
+  setSkinningMode(mode: SkinningMode): void;
+  getDualQuatPalette(): Float32Array;
+  getPrevJointMatrices(): Float32Array;
+  capturePrevJointMatrices(): void;
+  markJointDirty(idxOrName?: number | string | null): void;
   resolveJoint(idxOrName: number | string): number;
   resolveNodeIndex(nodeIdx: number): number;
   /** Throws when the skeleton has no such joint. */
   setJointPose(idxOrName: number | string, pose: JointPosePatch): void;
   resetToBindPose(): void;
-  update(rootMatrix?: NumericArray | null, invMeshMatrix?: NumericArray | null): Float32Array;
+  update(rootMatrix?: NumericArray | null, invMeshMatrix?: NumericArray | null, opts?: { preservePrev?: boolean; trustDirty?: boolean } | null): Float32Array;
   getJointWorldPosition(idxOrName: number | string, out?: Float32Array | number[] | null): Vec3 | Float32Array | null;
   getJointWorldMatrix(idxOrName: number | string, out?: Float32Array): Float32Array | null;
+  skinVertices(
+    mesh: { positions: NumericArray; normals?: NumericArray | null; joints: NumericArray; weights: NumericArray },
+    outPositions?: Float32Array | null,
+    outNormals?: Float32Array | null,
+  ): { positions: Float32Array; normals: Float32Array | null };
+  applyTwoBoneIK(
+    rootJoint: number | string,
+    midJoint: number | string,
+    endJoint: number | string,
+    targetPos: NumericArray,
+    polePos?: NumericArray | null,
+  ): TwoBoneIKApplyResult;
+  applyFABRIK(jointChain: readonly (number | string)[], targetPos: NumericArray, opts?: FABRIKOptions | null): FABRIKApplyResult;
 }
 
 export interface AnimationTrackInput {
@@ -109,7 +174,7 @@ export interface AnimationClip {
   readonly duration: number;
   readonly tracks: AnimationTrack[];
   /** Throws when the clip has no such track. */
-  sampleTrack(trackOrIndex: number | AnimationTrack, time: number, out?: Float32Array | null, outOff?: number): Float32Array;
+  sampleTrack(trackOrIndex: number | AnimationTrack, time: number, out?: Float32Array | null, outOff?: number, cursor?: TrackCursor | null, cursorOff?: number): Float32Array;
 }
 
 export interface PlayOptions {
@@ -117,6 +182,12 @@ export interface PlayOptions {
   weight?: number;
   speed?: number;
   time?: number;
+  blendMode?: BlendMode;
+  additiveRef?: AdditiveRef;
+  mask?: BoneMask;
+  fadeMode?: FadeMode;
+  inertialMode?: InertialMode;
+  halflife?: number;
 }
 
 export interface MixerAction {
@@ -129,20 +200,37 @@ export interface MixerAction {
   speed: number;
   time: number;
   direction: 1 | -1;
+  blendMode: BlendMode;
+  additiveRef: AdditiveRef;
+  mask: BoneMask;
 }
 
 export interface MixerUpdateResult {
   /** Matrices of the skeleton, or of the model's first skin. */
   jointMatrices: Float32Array | null;
+  /** Previous-frame skinning matrices for TAA motion vectors. */
+  prevJointMatrices: Float32Array | null;
+  /** Dual-quaternion skinning palette when `skinningMode === 'dqs'`, else null. */
+  dualQuatPalette: Float32Array | null;
   /** Blended weights when the mixer has no scene objects to give them to; null otherwise. */
   morphWeights: Float32Array | null;
   activeClips: string[];
+  rootMotion: RootMotionDelta;
 }
 
 export interface AnimationMixerConfig {
   skeleton?: Skeleton | null;
   morphWeights?: Float32Array;
   targets?: readonly unknown[] | Record<string, unknown> | Map<string, unknown>;
+  rootMotion?: RootMotionConfig | string | number | false | null;
+  skinningMode?: SkinningMode;
+  fadeMode?: FadeMode;
+}
+
+export interface AnimationMixerOptions {
+  rootMotion?: RootMotionConfig | string | number | false | null;
+  skinningMode?: SkinningMode;
+  fadeMode?: FadeMode;
 }
 
 /** What the mixer needs of an imported model: the result of `loadGLB()`, or its `scene`. */
@@ -156,22 +244,36 @@ export interface AnimationModel {
 /** The parts of a viewer that `mixer.update(dt, viewer)` calls. */
 export interface AnimationViewer {
   updateTransform(id: string, matrix: Float32Array): unknown;
+  updateTransforms?(list: readonly { id: string; matrix?: Float32Array; pos?: Vec3Input; quat?: QuatInput; scale?: Vec3Input | number }[]): unknown;
   updateSkinMatrices(skinIndex: number, jointMatrices: Float32Array): unknown;
   updateMorphWeights(id: string | number, weights: Float32Array): unknown;
 }
 
-/** Plays, blends and cross-fades clips on a model, a skeleton, morph weights or scene objects. */
+/** Plays, blends, inertializes, and cross-fades clips on a model, a skeleton, morph weights or scene objects. */
 export interface AnimationMixer {
   readonly skeleton: Skeleton | null;
   readonly morphWeights: Float32Array | null;
   readonly timeScale: number;
   readonly clipNames: string[];
+  readonly skinningMode: SkinningMode;
+  readonly isInertializing: boolean;
+  readonly rootMotion: RootMotionDelta;
+  readonly prevJointMatrices: Float32Array | null;
   /** Warns when some tracks of the clip match nothing the mixer moves. */
   addClip(clip: AnimationClip, alias?: string): MixerAction;
   play(name: string | AnimationClip, opts?: PlayOptions): MixerAction;
   crossFadeTo(name: string | AnimationClip, fadeDuration?: number, opts?: PlayOptions): MixerAction;
+  transitionTo(name: string | AnimationClip, duration?: number, opts?: PlayOptions): MixerAction;
+  inertialize(duration?: number, opts?: { inertialMode?: InertialMode; halflife?: number }): void;
   stop(name?: string | null): void;
   setWeight(name: string | AnimationClip, weight: number): void;
+  setMask(name: string | AnimationClip, mask: BoneMask): void;
+  setBlendMode(name: string | AnimationClip, mode: BlendMode, additiveRef?: AdditiveRef): void;
+  setRootMotion(cfg: RootMotionConfig | string | number | false | null): void;
+  setSkinningMode(mode: SkinningMode): void;
+  getRootMotion(): RootMotionDelta;
+  getPrevJointMatrices(skinIndex?: number): Float32Array | null;
+  getDualQuatPalette(skinIndex?: number): Float32Array | null;
   setTimeScale(scale: number): void;
   /** Place the whole model or skeleton in the world; null puts it back where the file has it. `exportGLB` does not write this. */
   setRootMatrix(matrix: NumericArray | null): void;
@@ -199,7 +301,7 @@ export interface TwoBoneIKApplyResult extends TwoBoneIKResult {
  */
 export declare function createSkeleton(
   skinOrJoints?: SkinInput | readonly JointInput[],
-  opts?: { rootMatrix?: NumericArray | null; invMeshMatrix?: NumericArray | null },
+  opts?: { rootMatrix?: NumericArray | null; invMeshMatrix?: NumericArray | null; skinningMode?: SkinningMode },
 ): Skeleton;
 /**
  * Create an animation clip. Throws, naming the track, on an unknown path or interpolation, a wrong number of values,
@@ -220,6 +322,7 @@ export declare function createAnimationClip(name: string, tracks?: readonly Anim
  */
 export declare function createAnimationMixer(
   target?: AnimationModel | { scene: AnimationModel } | Skeleton | AnimationMixerConfig | readonly unknown[] | Record<string, unknown> | Map<string, unknown> | null,
+  opts?: AnimationMixerOptions | null,
 ): AnimationMixer;
 /** Solve 2-bone IK directly on a hierarchical `skeleton` and apply converted local rotations to `rootJoint` and `midJoint`. */
 export declare function applyTwoBoneIK(

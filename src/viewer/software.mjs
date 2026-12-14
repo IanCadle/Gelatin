@@ -11,11 +11,25 @@ import { createLight, toneMap } from './software-light.mjs';
 // What a vertex carries: clip position (4), world position (3), normal (3), uv (2), uv of the image (2), curvature, cavity, thickness, colour (4).
 const STRIDE = 21, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17;
 const LINEAR = /* @__PURE__ */ Float32Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
-const WHITE = [1, 1, 1, 1];
+const WHITE = [1, 1, 1, 1], WATER_AOV = [0.03, 0.24, 0.34];
+// Reusable module-level scratch buffers for zero-GC vertex placement, near-plane clipping, and rasterization.
+let SCRATCH_VERTS = /* @__PURE__ */ new Float64Array(0);
+const TRI_DEPTH = /* @__PURE__ */ new Float64Array(3);
+const TRI_CORNERS = /* @__PURE__ */ new Int32Array(3);
+const TRI_KEPT = /* @__PURE__ */ new Int32Array(4);
+const TRI_PARTS = /* @__PURE__ */ new Int32Array(6);
 
-// --- images ---
+// --- images (bounded LRU cache) ---
 
-const IMAGES = /* @__PURE__ */ new Map(); // ponytail: images stay until the page closes; give each renderer its own list if pages come to load many
+export const MAX_SOFTWARE_IMAGES = 64;
+const IMAGES = /* @__PURE__ */ new Map();
+/** Drop all cached decoded images from the software renderer LRU cache. */
+export function clearSoftwareImageCache() { IMAGES.clear(); }
+function putImage(key, image) {
+  IMAGES.delete(key);
+  IMAGES.set(key, image);
+  while (IMAGES.size > MAX_SOFTWARE_IMAGES) IMAGES.delete(IMAGES.keys().next().value);
+}
 
 /** The pixels of an item's colour image, or null when it has none or they are still loading. `loading` collects what to wait for. */
 function imageOf(scene, item, loading, errors) {
@@ -23,9 +37,12 @@ function imageOf(scene, item, loading, errors) {
   if (!source) return null;
   const { width, height, srgb } = source;
   if (source.rgba) return { rgba: source.rgba, width, height, srgb };
-  if (!IMAGES.has(source.key)) {
-    const image = { srgb };
-    IMAGES.set(source.key, image);
+  let image = IMAGES.get(source.key);
+  if (image) {
+    putImage(source.key, image);
+  } else {
+    image = { srgb };
+    putImage(source.key, image);
     const read = (bitmap) => {
       const [w, h] = pictureSize(bitmap), canvas = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(w, h) : document.createElement('canvas');
       Object.assign(canvas, { width: w, height: h });
@@ -38,7 +55,6 @@ function imageOf(scene, item, loading, errors) {
     else if (typeof createImageBitmap === 'undefined') failed('only a browser can decode it; pass { rgba, width, height }');
     else image.loading = source.load().then(read).catch(failed);
   }
-  const image = IMAGES.get(source.key);
   if (image.error) source.fail(image.error);
   if (image.loading) loading?.push(image.loading);
   return image.rgba ? image : null;
@@ -61,7 +77,9 @@ function sample(image, m, u, v, out) {
 /** Everything that moves one copy of a mesh to the screen. `copy` is an instance of a scatter layer, or null. */
 function placeVertices(item, copy, env, cam, time) {
   const { mesh } = item.entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, m = copy?.matrix ?? item.matrix, look = item.material;
-  const count = Math.floor(pos.length / 3), out = new Float64Array((count + 4) * STRIDE); // four more for a triangle cut by the near plane
+  const count = Math.floor(pos.length / 3), need = (count + 4) * STRIDE; // four more for a triangle cut by the near plane
+  if (SCRATCH_VERTS.length < need) SCRATCH_VERTS = new Float64Array(need);
+  const out = SCRATCH_VERTS;
   const n = normalMatrix(m), vp = cam.viewProjGL, channels = colors ? Math.round(colors.length / count) : 0, imageUvs = look.baseColorTexture?.texCoord === 1 ? uvs1 : uvs;
   const c = Math.cos(look.uvRotation), s = Math.sin(look.uvRotation), [wx, wz] = env.windDir, sea = item.layer === 'water';
   const beat = time * Math.max(look.windFreq, 0.4) * (0.65 + 0.055 * env.windSpeed), gust = clamp(env.windSpeed * 0.11, 0.15, 2.5);
@@ -93,12 +111,12 @@ function placeVertices(item, copy, env, cam, time) {
     }
     for (let k = 0; k < 4; k++) out[o + k] = vp[k] * x + vp[4 + k] * y + vp[8 + k] * z + vp[12 + k];
     out[o + 4] = x; out[o + 5] = y; out[o + 6] = z; out[o + 7] = nx; out[o + 8] = ny; out[o + 9] = nz;
-    if (uvs) { out[o + 10] = uvs[i * 2]; out[o + 11] = uvs[i * 2 + 1]; }
+    if (uvs) { out[o + 10] = uvs[i * 2]; out[o + 11] = uvs[i * 2 + 1]; } else { out[o + 10] = 0; out[o + 11] = 0; }
     if (imageUvs) {
       const u = imageUvs[i * 2] * look.uvScale[0], v = imageUvs[i * 2 + 1] * look.uvScale[1];
       out[o + IMAGE_U] = u * c + v * s + look.uvOffset[0];
       out[o + IMAGE_U + 1] = v * c - u * s + look.uvOffset[1];
-    }
+    } else { out[o + IMAGE_U] = 0; out[o + IMAGE_U + 1] = 0; }
     out[o + CURVATURE] = curvature; out[o + CAVITY] = attr ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr ? attr[i * 4 + 3] : 1;
     for (let k = 0; k < 4; k++) out[o + COLOR + k] = k < channels && !copy ? colors[i * channels + k] : 1;
   }
@@ -106,20 +124,30 @@ function placeVertices(item, copy, env, cam, time) {
 }
 const clampStep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 
-/** The parts of a triangle in front of the camera, as a list of vertex numbers, three for each triangle. New corners go behind the mesh's own. */
-function cutNear({ data, count }, corners) {
-  const depth = corners.map((v) => data[v * STRIDE + 2] + data[v * STRIDE + 3]);
-  if (depth.every((d) => d >= 0)) return corners;
-  const kept = [];
-  for (let i = 0, extra = count; i < 3; i++) {
-    const a = corners[i], b = corners[(i + 1) % 3], da = depth[i], db = depth[(i + 1) % 3];
-    if (da >= 0) kept.push(a);
-    if (da >= 0 === db >= 0) continue;
-    const t = da / (da - db);
-    for (let k = 0; k < STRIDE; k++) data[extra * STRIDE + k] = data[a * STRIDE + k] + (data[b * STRIDE + k] - data[a * STRIDE + k]) * t;
-    kept.push(extra++);
+/** Clip triangle (c0, c1, c2) against the near plane into TRI_PARTS without allocating. Returns index count (0, 3, or 6). */
+function cutNear(data, count, c0, c1, c2) {
+  const d0 = data[c0 * STRIDE + 2] + data[c0 * STRIDE + 3];
+  const d1 = data[c1 * STRIDE + 2] + data[c1 * STRIDE + 3];
+  const d2 = data[c2 * STRIDE + 2] + data[c2 * STRIDE + 3];
+  if (d0 >= 0 && d1 >= 0 && d2 >= 0) { TRI_PARTS[0] = c0; TRI_PARTS[1] = c1; TRI_PARTS[2] = c2; return 3; }
+  TRI_CORNERS[0] = c0; TRI_CORNERS[1] = c1; TRI_CORNERS[2] = c2;
+  TRI_DEPTH[0] = d0; TRI_DEPTH[1] = d1; TRI_DEPTH[2] = d2;
+  let kept = 0, extra = count;
+  for (let i = 0; i < 3; i++) {
+    const j = i === 2 ? 0 : i + 1, a = TRI_CORNERS[i], b = TRI_CORNERS[j], da = TRI_DEPTH[i], db = TRI_DEPTH[j];
+    if (da >= 0) TRI_KEPT[kept++] = a;
+    if ((da >= 0) === (db >= 0)) continue;
+    const t = da / (da - db), ao = a * STRIDE, bo = b * STRIDE, eo = extra * STRIDE;
+    for (let k = 0; k < STRIDE; k++) data[eo + k] = data[ao + k] + (data[bo + k] - data[ao + k]) * t;
+    TRI_KEPT[kept++] = extra++;
   }
-  return kept.length === 4 ? [kept[0], kept[1], kept[2], kept[0], kept[2], kept[3]] : kept;
+  if (kept === 3) { TRI_PARTS[0] = TRI_KEPT[0]; TRI_PARTS[1] = TRI_KEPT[1]; TRI_PARTS[2] = TRI_KEPT[2]; return 3; }
+  if (kept === 4) {
+    TRI_PARTS[0] = TRI_KEPT[0]; TRI_PARTS[1] = TRI_KEPT[1]; TRI_PARTS[2] = TRI_KEPT[2];
+    TRI_PARTS[3] = TRI_KEPT[0]; TRI_PARTS[4] = TRI_KEPT[2]; TRI_PARTS[5] = TRI_KEPT[3];
+    return 6;
+  }
+  return 0;
 }
 
 // --- drawing ---
@@ -170,13 +198,19 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const picture = new Float32Array(pixels * 3), depth = new Float32Array(pixels).fill(cam.far), pickIds = Object.assign(new Uint32Array(pixels), { width, height }), normals = new Float32Array(pixels * 3), idMap = new Map();
   const stats = { width, height, aov, trianglesSubmitted: 0, trianglesCulled: 0, trianglesRasterized: 0, pixelsShaded: 0, renderTimeMs: 0 };
   const light = createLight(env, cam, time), v = cam.view, right = [v[0], v[4], v[8]], up = [v[1], v[5], v[9]], [ex, ey, ez] = cam.eye, c = [0, 0, 0];
+  const isOrtho = cam.projGL?.[15] === 1;
 
   if (mode === 0) {
-    const tall = Math.tan(cam.fovY / 2), wide = tall * cam.aspect;
-    for (let y = 0, o = 0; y < height; y++) for (let x = 0; x < width; x++, o += 3) {
-      const a = (2 * (x + 0.5) / width - 1) * wide, b = (1 - 2 * (y + 0.5) / height) * tall;
-      light.sky(right[0] * a + up[0] * b - v[2], right[1] * a + up[1] * b - v[6], right[2] * a + up[2] * b - v[10], true, c);
-      picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2];
+    if (isOrtho) {
+      light.sky(-v[2], -v[6], -v[10], true, c);
+      for (let o = 0; o < picture.length; o += 3) { picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2]; }
+    } else {
+      const tall = Math.tan(cam.fovY / 2), wide = tall * cam.aspect;
+      for (let y = 0, o = 0; y < height; y++) for (let x = 0; x < width; x++, o += 3) {
+        const a = (2 * (x + 0.5) / width - 1) * wide, b = (1 - 2 * (y + 0.5) / height) * tall;
+        light.sky(right[0] * a + up[0] * b - v[2], right[1] * a + up[1] * b - v[6], right[2] * a + up[2] * b - v[10], true, c);
+        picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2];
+      }
     }
   } else {
     const back = mode === AOV_MODES.depth ? [0, 0, 0] : mode === AOV_MODES.pickId ? [0.03, 0.04, 0.06] : mode === AOV_MODES.albedo ? [0.151, 0.172, 0.205] : [0.02, 0.025, 0.035];
@@ -190,11 +224,12 @@ export function renderSoftware(input, camera = null, opts = {}) {
   }
 
   const P = new Float64Array(STRIDE), texel = [1, 1, 1, 1], albedo = [0, 0, 0], glowing = [0, 0, 0];
-  let backdrop = null, nearest = depth;
-  const behind = (x, y, dx, dy, out) => {
-    const o = (clamp(Math.floor(y + 0.5 - dy * height), 0, height - 1) * width + clamp(Math.floor(x + 0.5 + dx * width), 0, width - 1)) * 3;
-    for (let i = 0; i < 3; i++) out[i] = backdrop[o + i];
+  let backdrop = null, nearest = depth, curX = 0, curY = 0;
+  const behind = (dx, dy, out) => {
+    const o = (clamp(Math.floor(curY + 0.5 - dy * height), 0, height - 1) * width + clamp(Math.floor(curX + 0.5 + dx * width), 0, width - 1)) * 3;
+    out[0] = backdrop[o]; out[1] = backdrop[o + 1]; out[2] = backdrop[o + 2];
   };
+  const fieldInput = { pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null };
 
   /** The colour of one pixel goes into `c`. Returns how much it covers what is behind, or 0 for nothing at all. */
   const shade = (item, copy, kind, isBack, x, y, distance) => {
@@ -208,31 +243,35 @@ export function renderSoftware(input, camera = null, opts = {}) {
       normals[pixel * 3] = nx; normals[pixel * 3 + 1] = ny; normals[pixel * 3 + 2] = nz;
     }
     stats.pixelsShaded++;
-    for (let i = 0; i < 3; i++) albedo[i] = m.color[i] * t[i] * P[COLOR + i];
+    albedo[0] = m.color[0] * t[0] * P[COLOR]; albedo[1] = m.color[1] * t[1] * P[COLOR + 1]; albedo[2] = m.color[2] * t[2] * P[COLOR + 2];
     if (kind === 'water') {
       if (mode === 0) light.water(px, py, pz, nx, ny, nz, m, curvature, c);
-      else ingredient(mode, [0.03, 0.24, 0.34], nx, ny, nz, 0.06, 0, 1, distance, item.pickId, c);
+      else ingredient(mode, WATER_AOV, nx, ny, nz, 0.06, 0, 1, distance, item.pickId, c);
       return 1;
     }
     if (kind === 'glass') {
-      if (mode === 0) light.glass(px, py, pz, nx, ny, nz, m, albedo, P[THICKNESS], curvature, isBack, right, up, (dx, dy, out) => behind(x, y, dx, dy, out), c);
+      if (mode === 0) { curX = x; curY = y; light.glass(px, py, pz, nx, ny, nz, m, albedo, P[THICKNESS], curvature, isBack, right, up, behind, c); }
       else ingredient(mode, albedo, nx, ny, nz, m.roughness, curvature, P[CAVITY], distance, item.pickId, c);
       return 1;
     }
     let rough = clamp(m.roughness, 0.03, 0.98), metal = m.metallic, coat = m.clearcoat, ao;
     if (m.fieldGraph?.cpu) {
       const dx = ex - px, dy = ey - py, dz = ez - pz, far = Math.hypot(dx, dy, dz) || 1;
-      const f = m.fieldGraph.cpu({
-        pos: [px, py, pz], normal: [nx, ny, nz], uv: [P[10], P[11]], time, curvature, cavity: P[CAVITY], thickness: P[THICKNESS],
-        viewDir: [dx / far, dy / far, dz / far], cameraPos: cam.eye, uniforms: m.uniforms,
-      });
+      fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz;
+      fieldInput.normal[0] = nx; fieldInput.normal[1] = ny; fieldInput.normal[2] = nz;
+      fieldInput.uv[0] = P[10]; fieldInput.uv[1] = P[11];
+      fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
+      fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
+      fieldInput.uniforms = m.uniforms;
+      const f = m.fieldGraph.cpu(fieldInput);
       for (let i = 0; i < 3; i++) { albedo[i] = Math.max(f.color[i], 0) * P[COLOR + i]; glowing[i] = Math.max(f.emissive[i], 0) * m.emissiveIntensity; }
       rough = clamp(f.roughness, 0.03, 0.98); metal = clamp(f.metallic, 0, 1); coat = clamp(f.clearcoat, 0, 1);
       ao = clamp(1 + (cavity - 1) * clamp(m.cavityDarken * 0.45, 0, 1), 0.08, 1);
     } else {
       const worn = clamp(curvature * 1.65, 0, 1) * m.edgeWear, dirt = 1 + (0.45 + 0.55 * cavity - 1) * clamp(m.cavityDarken * 0.55, 0, 0.85), seed = copy ? Math.max(copy.seed, 0.01) : 0;
       if (copy) { albedo[0] *= 0.86 + 0.26 * seed; albedo[1] *= 0.92 + 0.14 * seed; albedo[2] *= 0.84 + 0.1 * seed; }
-      for (let i = 0; i < 3; i++) { albedo[i] = (albedo[i] + (m.edgeWearColor[i] - albedo[i]) * (worn > 0.002 ? worn * 0.72 : 0)) * dirt; glowing[i] = m.emissive[i]; }
+      const wMix = worn > 0.002 ? worn * 0.72 : 0;
+      for (let i = 0; i < 3; i++) { albedo[i] = (albedo[i] + (m.edgeWearColor[i] - albedo[i]) * wMix) * dirt; glowing[i] = m.emissive[i]; }
       if (worn > 0.002) rough = clamp(rough + m.edgeWearRoughDelta * worn, 0.04, 0.98);
       ao = clamp(1 + (cavity - 1) * m.cavityDarken, 0.1, 1);
     }
@@ -245,18 +284,26 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const draw = (item, copy, kind, sides) => {
     const { mesh } = item.entry, indices = indicesOf(mesh);
     if (!isFilled(item.entry.topology ?? mesh.topology)) return;
-    const placed = placeVertices(item, copy, env, cam, time), { data } = placed, mirrored = isMirrored(copy?.matrix ?? item.matrix);
+    const placed = placeVertices(item, copy, env, cam, time), { data, count } = placed, mirrored = isMirrored(copy?.matrix ?? item.matrix);
     const total = Math.floor((mesh.indexCount ?? indices.length) / 3);
     stats.trianglesSubmitted += total;
-    for (let t = 0; t < total; t++) {
-      const corners = [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]], [i0, i1, i2] = corners.map((i) => i * STRIDE);
-      const outside = (axis, sign) => sign * data[i0 + axis] > data[i0 + 3] && sign * data[i1 + axis] > data[i1 + 3] && sign * data[i2 + axis] > data[i2 + 3];
-      if (!(Math.max(...corners) < placed.count) || outside(0, 1) || outside(0, -1) || outside(1, 1) || outside(1, -1) || outside(2, 1) || outside(2, -1)) { stats.trianglesCulled++; continue; }
-      const parts = cutNear(placed, corners);
-      for (let p = 0; p < parts.length; p += 3) fill(item, copy, kind, sides, data, parts[p] * STRIDE, parts[p + 1] * STRIDE, parts[p + 2] * STRIDE, mirrored);
+    for (let t = 0, b3 = 0; t < total; t++, b3 += 3) {
+      const c0 = indices[b3], c1 = indices[b3 + 1], c2 = indices[b3 + 2];
+      if (c0 >= count || c1 >= count || c2 >= count) { stats.trianglesCulled++; continue; }
+      const i0 = c0 * STRIDE, i1 = c1 * STRIDE, i2 = c2 * STRIDE;
+      const w0 = data[i0 + 3], w1 = data[i1 + 3], w2 = data[i2 + 3];
+      const x0c = data[i0], x1c = data[i1], x2c = data[i2];
+      const y0c = data[i0 + 1], y1c = data[i1 + 1], y2c = data[i2 + 1];
+      const z0c = data[i0 + 2], z1c = data[i1 + 2], z2c = data[i2 + 2];
+      if ((x0c > w0 && x1c > w1 && x2c > w2) || (-x0c > w0 && -x1c > w1 && -x2c > w2)
+        || (y0c > w0 && y1c > w1 && y2c > w2) || (-y0c > w0 && -y1c > w1 && -y2c > w2)
+        || (z0c > w0 && z1c > w1 && z2c > w2) || (-z0c > w0 && -z1c > w1 && -z2c > w2)) { stats.trianglesCulled++; continue; }
+      const nParts = cutNear(data, count, c0, c1, c2);
+      for (let p = 0; p < nParts; p += 3) fill(item, copy, kind, sides, data, TRI_PARTS[p] * STRIDE, TRI_PARTS[p + 1] * STRIDE, TRI_PARTS[p + 2] * STRIDE, mirrored);
     }
   };
 
+  const nearZ = cam.near, zSpan = cam.far - cam.near;
   const fill = (item, copy, kind, sides, data, a, b, d, mirrored) => {
     const wa = 1 / Math.max(data[a + 3], 1e-6), xa = (data[a] * wa * 0.5 + 0.5) * width, ya = (0.5 - data[a + 1] * wa * 0.5) * height;
     let wb = 1 / Math.max(data[b + 3], 1e-6), xb = (data[b] * wb * 0.5 + 0.5) * width, yb = (0.5 - data[b + 1] * wb * 0.5) * height;
@@ -265,23 +312,48 @@ export function renderSoftware(input, camera = null, opts = {}) {
     let area = (xb - xa) * (yd - ya) - (yb - ya) * (xd - xa);
     const isBack = (area > 0) !== mirrored;
     if (!(Math.abs(area) >= 1e-5) || sides === (isBack ? 'front' : 'back')) { stats.trianglesCulled++; return; }
-    if (area > 0) { [b, d] = [d, b]; [wb, wd] = [wd, wb]; [xb, xd] = [xd, xb]; [yb, yd] = [yd, yb]; area = -area; }
+    if (area > 0) {
+      let tmp = b; b = d; d = tmp;
+      tmp = wb; wb = wd; wd = tmp;
+      tmp = xb; xb = xd; xd = tmp;
+      tmp = yb; yb = yd; yd = tmp;
+      area = -area;
+    }
     const x0 = Math.max(0, Math.floor(Math.min(xa, xb, xd))), x1 = Math.min(width - 1, Math.ceil(Math.max(xa, xb, xd)) - 1);
     const y0 = Math.max(0, Math.floor(Math.min(ya, yb, yd))), y1 = Math.min(height - 1, Math.ceil(Math.max(ya, yb, yd)) - 1);
     if (x0 > x1 || y0 > y1) { stats.trianglesCulled++; return; }
     stats.trianglesRasterized++;
-    for (let y = y0; y <= y1; y++) {
-      const sy = y + 0.5, ea = (xd - xb) * (sy - yb), eb = (xa - xd) * (sy - yd), ed = (xb - xa) * (sy - ya);
-      for (let x = x0; x <= x1; x++) {
-        const sx = x + 0.5, ka = ea - (yd - yb) * (sx - xb), kb = eb - (ya - yd) * (sx - xd), kd = ed - (yb - ya) * (sx - xa);
-        if (ka > 0 || kb > 0 || kd > 0) continue;
-        const qa = ka / area * wa, qb = kb / area * wb, qd = kd / area * wd, distance = 1 / Math.max(qa + qb + qd, 1e-6), pixel = y * width + x;
-        if (distance < cam.near || distance >= depth[pixel]) continue;
-        const fa = qa * distance, fb = qb * distance, fd = qd * distance;
+    // Incremental Pineda edge stepping across the bounding box.
+    const dx12 = xd - xb, dy12 = yd - yb, dx20 = xa - xd, dy20 = ya - yd, dx01 = xb - xa, dy01 = yb - ya;
+    const invArea = 1 / area, waA = wa * invArea, wbA = wb * invArea, wdA = wd * invArea;
+    const sx0 = x0 + 0.5, sy0 = y0 + 0.5;
+    let r0 = dx12 * (sy0 - yb) - dy12 * (sx0 - xb);
+    let r1 = dx20 * (sy0 - yd) - dy20 * (sx0 - xd);
+    let r2 = dx01 * (sy0 - ya) - dy01 * (sx0 - xa);
+    const za = data[a + 2], zb = data[b + 2], zd = data[d + 2];
+    for (let y = y0; y <= y1; y++, r0 += dx12, r1 += dx20, r2 += dx01) {
+      let e0 = r0, e1 = r1, e2 = r2;
+      const rowPix = y * width;
+      for (let x = x0; x <= x1; x++, e0 -= dy12, e1 -= dy20, e2 -= dy01) {
+        if (e0 > 0 || e1 > 0 || e2 > 0) continue;
+        let fa, fb, fd, distance;
+        if (isOrtho) {
+          fa = e0 * invArea; fb = e1 * invArea; fd = e2 * invArea;
+          distance = nearZ + ((fa * za + fb * zb + fd * zd) * 0.5 + 0.5) * zSpan;
+        } else {
+          const qa = e0 * waA, qb = e1 * wbA, qd = e2 * wdA;
+          distance = 1 / Math.max(qa + qb + qd, 1e-6);
+          fa = qa * distance; fb = qb * distance; fd = qd * distance;
+        }
+        const pixel = rowPix + x;
+        if (distance < nearZ || distance >= depth[pixel]) continue;
         for (let k = 4; k < STRIDE; k++) P[k] = fa * data[a + k] + fb * data[b + k] + fd * data[d + k];
-        const cover = shade(item, copy, kind, isBack, x, y, distance), o = pixel * 3;
+        const cover = shade(item, copy, kind, isBack, x, y, distance);
         if (cover === 0) continue;
-        for (let i = 0; i < 3; i++) picture[o + i] += (c[i] - picture[o + i]) * cover;
+        const o = pixel * 3;
+        picture[o] += (c[0] - picture[o]) * cover;
+        picture[o + 1] += (c[1] - picture[o + 1]) * cover;
+        picture[o + 2] += (c[2] - picture[o + 2]) * cover;
       }
     }
   };

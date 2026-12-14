@@ -352,11 +352,11 @@ test('meshlet runtime API: options, toggles, materialIndex/overrides, shadow pas
     cullPass.beforeDispatch({ encoder: mockEnc });
     assert.equal(hiZDispatches, 0);
 
-    // Frame 1 (prev depth valid -> builds 512x256 10-mip Hi-Z pyramid!)
+    // Frame 1 (prev depth valid -> builds 512x256 10-mip Hi-Z pyramid in 3 workgroup multi-mip dispatches: 4+4+2 mips!)
     hasPrevDepth = true;
     cullPass.updateUniforms({ queue: mockQueue, width: 1280, height: 720, camera: {} });
     cullPass.beforeDispatch({ encoder: mockEnc });
-    assert.equal(hiZDispatches, 10, 'Expected 1 copy + 9 downsample dispatches for 512x256 Hi-Z pyramid');
+    assert.equal(hiZDispatches, 3, 'Expected 3 workgroup multi-mip dispatches (4+4+2 mips) for 512x256 Hi-Z pyramid');
     const hizTex = createdTextures.find((t) => t.size[0] === 512 && t.size[1] === 256);
     assert.ok(hizTex && hizTex.format === 'r32float' && hizTex.mipLevelCount === 10);
 

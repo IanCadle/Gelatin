@@ -582,20 +582,33 @@ test('KTX2: encodeKTX2RGBA8 -> isKTX2 -> parseKTX2 (sRGB, linear, Zlib, BC7, UAS
     assert.equal(parsed.mipLevels[0].data.byteLength, 16);
   }
 
-  // UASTC metadata without transcoder vs with opts.ktx2Transcoder
+  // UASTC sync metadata, native async decode, and opts.ktx2Transcoder override
   {
     const base = encodeKTX2RGBA8(4, 4, new Uint8Array(64), { srgb: true });
     const uastc = new Uint8Array(196 + 16);
     uastc.set(base.subarray(0, 196), 0);
+    // Mode 8 void-extent solid RGBA8 block (5-bit code 0x17, then R=120, G=180, B=60, A=255)
+    const blk = uastc.subarray(196, 212);
+    blk[0] = 0x17 | ((120 & 7) << 5);
+    blk[1] = (120 >>> 3) | ((180 & 7) << 5);
+    blk[2] = (180 >>> 3) | ((60 & 7) << 5);
+    blk[3] = (60 >>> 3) | ((255 & 7) << 5);
+    blk[4] = 255 >>> 3;
     const dv = new DataView(uastc.buffer);
     dv.setUint32(12, 0, true);
     uastc[104 + 12] = DF_MODEL_UASTC;
     dv.setUint32(88, 16, true);
     dv.setUint32(96, 16, true);
 
-    const noTrans = await parseKTX2(uastc);
-    assert.equal(noTrans.needsTranscoder, true);
-    assert.equal(noTrans.basisFormat, 'uastc');
+    const syncMeta = parseKTX2Sync(uastc);
+    assert.equal(syncMeta.needsTranscoder, true);
+    assert.equal(syncMeta.basisFormat, 'uastc');
+
+    const nativeDec = await parseKTX2(uastc);
+    assert.equal(nativeDec.needsTranscoder, false);
+    assert.equal(nativeDec.basisFormat, 'uastc');
+    assert.equal(nativeDec.rgba.byteLength, 64);
+    assert.deepEqual(Array.from(nativeDec.rgba.subarray(0, 4)), [120, 180, 60, 255]);
 
     const withTrans = await parseKTX2(uastc, {
       ktx2Transcoder: async (meta) => ({

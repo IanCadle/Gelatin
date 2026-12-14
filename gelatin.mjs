@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin 4.
-// Commands: help | schema | check | plan-patch | stills | mcp
+// Commands: help | schema | check | plan-patch | stills | bake | build-meshlets | mcp
 
 import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -8,8 +8,10 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { bakeSceneSnapshot, loadSceneSnapshot } from './src/bake/index.mjs';
 import { CONSTRAINT_RULES } from './src/constraints/index.mjs';
 import { encodePNG, ENVIRONMENT_PRESETS, MATERIAL_KEYS, RENDER_LAYERS } from './src/core/index.mjs';
+import { loadGLB } from './src/gltf/index.mjs';
 import { CANONICAL_GENERATORS } from './src/ir/generators.mjs';
 import { IR_PATCH_OPS, IR_SCHEMA, planPatch } from './src/ir/index.mjs';
 import { AOV_HOTKEY_MODES } from './src/viewer/camera.mjs';
@@ -33,6 +35,8 @@ COMMANDS
   node gelatin.mjs check <ir.json> [--no-framing] [--max-lines 20]
   node gelatin.mjs plan-patch <ir.json> <patch.json>
   node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]
+  node gelatin.mjs bake <input.json|.glb> --out <scene.g4pack> [--meshlets] [--cwbvh] [--compress]
+  node gelatin.mjs build-meshlets <input.json|.glb> --out <meshlets.g4pack> [--cwbvh] [--compress]
   node gelatin.mjs mcp [--root dir]`;
 
 const SCHEMAS = {
@@ -273,6 +277,132 @@ async function cmdStills(rest) {
   return 0;
 }
 
+async function writeBytesAtomic(outPath, bytes) {
+  const dir = path.dirname(outPath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${outPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, bytes);
+    await fs.rename(tmpPath, outPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {
+      // Best-effort cleanup of temp file after failed atomic write.
+    });
+    throw err;
+  }
+}
+
+async function loadBakeInput(filePath) {
+  const resolved = path.resolve(filePath);
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext === '.glb' || ext === '.gltf') {
+    const asset = await loadGLB(resolved);
+    return { resolved, input: asset, inputKind: ext.slice(1) };
+  }
+  if (ext === '.g4pack') {
+    const buf = await fs.readFile(resolved);
+    const loaded = await loadSceneSnapshot(buf);
+    return { resolved, input: loaded.scene, inputKind: 'g4pack' };
+  }
+  const { data } = await readJsonLimited(filePath);
+  enforcePartLimit(data);
+  return { resolved, input: data, inputKind: 'json' };
+}
+
+function resolveCliCompression(flags) {
+  if (typeof flags.codec === 'string') {
+    const c = flags.codec.trim().toLowerCase();
+    if (c !== 'none' && c !== 'deflate-raw' && c !== 'gzip') {
+      throw new Error(`Invalid --codec "${flags.codec}" (expected none, deflate-raw, or gzip)`);
+    }
+    return c;
+  }
+  return flags.compress ? 'deflate-raw' : 'none';
+}
+
+async function cmdBake(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    out: { type: 'string' },
+    meshlets: { type: 'boolean', default: false },
+    cwbvh: { type: 'boolean', default: false },
+    compress: { type: 'boolean', default: false },
+    codec: { type: 'string' },
+    'include-ir': { type: 'boolean', default: false },
+  });
+  const inputPath = positional[0];
+  if (!inputPath || positional.length > 1) {
+    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs bake <input.json|.glb> --out <scene.g4pack> [--meshlets] [--cwbvh] [--compress]' }));
+    return 1;
+  }
+  const { resolved, input, inputKind } = await loadBakeInput(inputPath);
+  const stem = path.basename(resolved, path.extname(resolved));
+  const outPath = path.resolve(typeof flags.out === 'string' && flags.out.trim() ? flags.out : path.join(path.dirname(resolved), `${stem}.g4pack`));
+  const compress = resolveCliCompression(flags);
+
+  const baked = await bakeSceneSnapshot(input, {
+    meshlets: Boolean(flags.meshlets),
+    cwbvh: Boolean(flags.cwbvh),
+    compress,
+    includeIr: Boolean(flags['include-ir']),
+    loadWasm: Boolean(flags.meshlets || flags.cwbvh),
+  });
+  await writeBytesAtomic(outPath, baked.bytes);
+
+  console.log(JSON.stringify({
+    status: 'ok',
+    command: 'bake',
+    input: resolved,
+    inputKind,
+    out: outPath,
+    bytes: baked.bytes.byteLength,
+    compression: compress,
+    contentHash: baked.manifest.contentHash,
+    stats: baked.stats,
+  }, null, 2));
+  return 0;
+}
+
+async function cmdBuildMeshlets(rest) {
+  const { positional, flags } = parseCommandArgs(rest, {
+    out: { type: 'string' },
+    cwbvh: { type: 'boolean', default: false },
+    compress: { type: 'boolean', default: false },
+    codec: { type: 'string' },
+    'include-geometry': { type: 'boolean', default: false },
+  });
+  const inputPath = positional[0];
+  if (!inputPath || positional.length > 1) {
+    console.error(JSON.stringify({ status: 'error', message: 'Usage: node gelatin.mjs build-meshlets <input.json|.glb> --out <meshlets.g4pack> [--cwbvh] [--compress]' }));
+    return 1;
+  }
+  const { resolved, input, inputKind } = await loadBakeInput(inputPath);
+  const stem = path.basename(resolved, path.extname(resolved));
+  const outPath = path.resolve(typeof flags.out === 'string' && flags.out.trim() ? flags.out : path.join(path.dirname(resolved), `${stem}.meshlets.g4pack`));
+  const compress = resolveCliCompression(flags);
+
+  const baked = await bakeSceneSnapshot(input, {
+    meshlets: true,
+    cwbvh: Boolean(flags.cwbvh),
+    includeGeometry: Boolean(flags['include-geometry']),
+    compress,
+    loadWasm: true,
+  });
+  await writeBytesAtomic(outPath, baked.bytes);
+
+  console.log(JSON.stringify({
+    status: 'ok',
+    command: 'build-meshlets',
+    input: resolved,
+    inputKind,
+    out: outPath,
+    bytes: baked.bytes.byteLength,
+    compression: compress,
+    contentHash: baked.manifest.contentHash,
+    stats: baked.stats,
+  }, null, 2));
+  return 0;
+}
+
 async function cmdMcp(rest) {
   const { positional, flags } = parseCommandArgs(rest, {
     root: { type: 'string' },
@@ -312,6 +442,10 @@ export async function runCli(argv = process.argv.slice(2)) {
         return await cmdPlanPatch(rest);
       case 'stills':
         return await cmdStills(rest);
+      case 'bake':
+        return await cmdBake(rest);
+      case 'build-meshlets':
+        return await cmdBuildMeshlets(rest);
       case 'mcp':
         return await cmdMcp(rest);
       default:

@@ -1,13 +1,15 @@
 // One shape against a point or another shape, in the space of the shape. Nothing here knows about worlds.
 
 import { clamp } from '../core/index.mjs';
-import { EPSILON, TURN_A, VEC_C, abs, dotRow, hypot, max, min, toWorld } from './math.mjs';
+import { EPSILON, TURN_A, VEC_C, abs, dotRow, hypot, max, min, sqrt, toWorld } from './math.mjs';
 
 // Results and scratch.
 export const NEAR = new Float32Array(6); // nearest point on the shape, then the direction away from it
 export const TRI = new Float32Array(9); // the triangle at hand: three corners
 export const TRI_NORMAL = new Float32Array(3);
 export const TRI_POINT = new Float32Array(3); // its point nearest to the one asked about
+export const TRI_BARY = new Float64Array(3); // [w, u, v] barycentric weights of TRI_POINT
+export const SEG_PAIR = new Float64Array(6); // closest points [c1x, c1y, c1z, c2x, c2y, c2z] for closestSegmentSegment
 const TURN_B = new Float32Array(9);
 const OFFSET = new Float32Array(3);
 export const PLANES = new Float32Array(18); // three corners, or the walls a character touches
@@ -85,15 +87,16 @@ export function distanceToCapsule(lx, ly, lz, r, hh) {
 export function distanceToBox(lx, ly, lz, hx, hy, hz) {
   const outside = setNearest(clamp(lx, -hx, hx), clamp(ly, -hy, hy), clamp(lz, -hz, hz), lx, ly, lz);
   if (outside > 1e-6) return outside;
-  const point = [lx, ly, lz];
-  const half = [hx, hy, hz];
-  const gap = point.map((x, k) => half[k] - abs(x));
-  const inside = min(...gap);
-  const axis = gap.indexOf(inside);
-  const side = point[axis] >= 0 ? 1 : -1; // out through the nearest face
+  const gx = hx - abs(lx);
+  const gy = hy - abs(ly);
+  const gz = hz - abs(lz);
+  let inside, axis, side, halfVal;
+  if (gx <= gy && gx <= gz) { inside = gx; axis = 0; side = lx >= 0 ? 1 : -1; halfVal = hx; }
+  else if (gy <= gz) { inside = gy; axis = 1; side = ly >= 0 ? 1 : -1; halfVal = hy; }
+  else { inside = gz; axis = 2; side = lz >= 0 ? 1 : -1; halfVal = hz; }
   NEAR[3] = NEAR[4] = NEAR[5] = 0;
   NEAR[3 + axis] = side;
-  NEAR[axis] = side * half[axis];
+  NEAR[axis] = side * halfVal;
   return -inside;
 }
 
@@ -126,71 +129,244 @@ export function distanceToCylinder(lx, ly, lz, r, hh) {
   return distance;
 }
 
-/** Write the point of `TRI` nearest to `p` into `TRI_POINT`. */
-export function closestOnTriangle(px, py, pz) {
-  const ax = TRI[0];
-  const ay = TRI[1];
-  const az = TRI[2];
-  const abx = TRI[3] - ax;
-  const aby = TRI[4] - ay;
-  const abz = TRI[5] - az;
-  const acx = TRI[6] - ax;
-  const acy = TRI[7] - ay;
-  const acz = TRI[8] - az;
-  const along = (ux, uy, uz, corner) => ux * (px - TRI[corner]) + uy * (py - TRI[corner + 1]) + uz * (pz - TRI[corner + 2]);
-  const d1 = along(abx, aby, abz, 0);
-  const d2 = along(acx, acy, acz, 0);
+/**
+ * Exact closest point on triangle (ax,ay,az)-(bx,by,bz)-(cx,cy,cz) to point (px,py,pz) (Ericson RTCD §5.1.5).
+ * Writes closest point to `TRI_POINT` and barycentric `[1-u-v, u, v]` to `TRI_BARY`. Returns squared distance.
+ */
+export function closestOnTrianglePoints(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const apx = px - ax, apy = py - ay, apz = pz - az;
+  const d1 = abx * apx + aby * apy + abz * apz;
+  const d2 = acx * apx + acy * apy + acz * apz;
   let u = 0;
   let v = 0;
   if (d1 > 0 || d2 > 0) {
-    const d3 = along(abx, aby, abz, 3);
-    const d4 = along(acx, acy, acz, 3);
-    const vc = d1 * d4 - d3 * d2;
-    if (d3 >= 0 && d4 <= d3) u = 1;
-    else if (vc <= 0 && d1 >= 0 && d3 <= 0) u = d1 / (d1 - d3);
-    else {
-      const d5 = along(abx, aby, abz, 6);
-      const d6 = along(acx, acy, acz, 6);
-      const vb = d5 * d2 - d1 * d6;
-      if (d6 >= 0 && d5 <= d6) v = 1;
-      else if (vb <= 0 && d2 >= 0 && d6 <= 0) v = d2 / (d2 - d6);
-      else {
-        const va = d3 * d6 - d5 * d4;
-        if (va <= 0 && d4 >= d3 && d5 >= d6) {
-          v = (d4 - d3) / (d4 - d3 + d5 - d6);
-          u = 1 - v;
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) {
+      u = 1;
+    } else {
+      const vc = d1 * d4 - d3 * d2;
+      if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        u = d1 / (d1 - d3);
+      } else {
+        const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+        const d5 = abx * cpx + aby * cpy + abz * cpz;
+        const d6 = acx * cpx + acy * cpy + acz * cpz;
+        if (d6 >= 0 && d5 <= d6) {
+          v = 1;
         } else {
-          const k = 1 / (va + vb + vc);
-          u = vb * k;
-          v = vc * k;
+          const vb = d5 * d2 - d1 * d6;
+          if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+            v = d2 / (d2 - d6);
+          } else {
+            const va = d3 * d6 - d5 * d4;
+            if (va <= 0 && d4 >= d3 && d5 >= d6) {
+              const denom = d4 - d3 + (d5 - d6);
+              v = denom > 0 ? (d4 - d3) / denom : 0;
+              u = 1 - v;
+            } else {
+              const denom = va + vb + vc;
+              if (denom > 0) {
+                const k = 1 / denom;
+                u = vb * k;
+                v = vc * k;
+              }
+            }
+          }
         }
       }
     }
   }
-  TRI_POINT[0] = ax + abx * u + acx * v;
-  TRI_POINT[1] = ay + aby * u + acy * v;
-  TRI_POINT[2] = az + abz * u + acz * v;
+  const qx = ax + abx * u + acx * v;
+  const qy = ay + aby * u + acy * v;
+  const qz = az + abz * u + acz * v;
+  TRI_POINT[0] = qx;
+  TRI_POINT[1] = qy;
+  TRI_POINT[2] = qz;
+  TRI_BARY[0] = 1 - u - v;
+  TRI_BARY[1] = u;
+  TRI_BARY[2] = v;
+  const dx = px - qx, dy = py - qy, dz = pz - qz;
+  return dx * dx + dy * dy + dz * dz;
 }
 
-/** The least distance from a segment to a convex shape: it has one lowest place, which 16 rounds of golden-section search find. */
+/** Write the point of `TRI` nearest to `p` into `TRI_POINT` (and barycentrics into `TRI_BARY`). */
+export function closestOnTriangle(px, py, pz) {
+  return closestOnTrianglePoints(px, py, pz, TRI[0], TRI[1], TRI[2], TRI[3], TRI[4], TRI[5], TRI[6], TRI[7], TRI[8]);
+}
+
+/**
+ * Analytic closest points between two 3D line segments P1-Q1 and P2-Q2 (Ericson RTCD §5.1.9).
+ * Writes [c1x, c1y, c1z, c2x, c2y, c2z] into `SEG_PAIR` and returns squared distance.
+ */
+export function closestSegmentSegment(p1x, p1y, p1z, q1x, q1y, q1z, p2x, p2y, p2z, q2x, q2y, q2z) {
+  const d1x = q1x - p1x, d1y = q1y - p1y, d1z = q1z - p1z;
+  const d2x = q2x - p2x, d2y = q2y - p2y, d2z = q2z - p2z;
+  const rx = p1x - p2x, ry = p1y - p2y, rz = p1z - p2z;
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+  let s, t;
+  if (a <= 1e-14 && e <= 1e-14) {
+    s = t = 0;
+  } else if (a <= 1e-14) {
+    s = 0;
+    t = clamp(f / e, 0, 1);
+  } else {
+    const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e <= 1e-14) {
+      t = 0;
+      s = clamp(-c / a, 0, 1);
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const denom = a * e - b * b;
+      s = denom > 1e-14 ? clamp((b * f - c * e) / denom, 0, 1) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = clamp(-c / a, 0, 1);
+      } else if (t > 1) {
+        t = 1;
+        s = clamp((b - c) / a, 0, 1);
+      }
+    }
+  }
+  const c1x = p1x + d1x * s, c1y = p1y + d1y * s, c1z = p1z + d1z * s;
+  const c2x = p2x + d2x * t, c2y = p2y + d2y * t, c2z = p2z + d2z * t;
+  SEG_PAIR[0] = c1x; SEG_PAIR[1] = c1y; SEG_PAIR[2] = c1z;
+  SEG_PAIR[3] = c2x; SEG_PAIR[4] = c2y; SEG_PAIR[5] = c2z;
+  const dx = c1x - c2x, dy = c1y - c2y, dz = c1z - c2z;
+  return dx * dx + dy * dy + dz * dz;
+}
+
+/**
+ * Exact analytic closest distance between a 3D segment P0=(ax,ay,az) -> P1=(ax+ux,ay+uy,az+uz) and `TRI`.
+ * Checks plane pierce, both endpoints vs triangle, and segment vs all 3 triangle edges (Ericson RTCD §5.1.9).
+ * Writes closest point on `TRI` and outward unit normal into `NEAR` and returns distance.
+ */
+export function segmentToTriangle(ax, ay, az, ux, uy, uz) {
+  const segLenSq = ux * ux + uy * uy + uz * uz;
+  if (segLenSq <= 1e-12) {
+    const dSq = closestOnTriangle(ax, ay, az);
+    const d = sqrt(dSq);
+    setNearest(TRI_POINT[0], TRI_POINT[1], TRI_POINT[2], ax, ay, az);
+    if (d <= 1e-6) { NEAR[3] = TRI_NORMAL[0]; NEAR[4] = TRI_NORMAL[1]; NEAR[5] = TRI_NORMAL[2]; }
+    return d;
+  }
+
+  let bestSq = Infinity;
+  let bestCx = 0, bestCy = 0, bestCz = 0;
+  let bestLx = ax, bestLy = ay, bestLz = az;
+
+  // 1. Check if segment pierces triangle plane (distance 0 if inside triangle).
+  const denom = ux * TRI_NORMAL[0] + uy * TRI_NORMAL[1] + uz * TRI_NORMAL[2];
+  if (abs(denom) > 1e-9) {
+    const num = (TRI[0] - ax) * TRI_NORMAL[0] + (TRI[1] - ay) * TRI_NORMAL[1] + (TRI[2] - az) * TRI_NORMAL[2];
+    const t = num / denom;
+    if (t > 0 && t < 1) {
+      const ix = ax + ux * t, iy = ay + uy * t, iz = az + uz * t;
+      const dSq = closestOnTriangle(ix, iy, iz);
+      if (dSq < bestSq) {
+        bestSq = dSq;
+        bestCx = TRI_POINT[0]; bestCy = TRI_POINT[1]; bestCz = TRI_POINT[2];
+        bestLx = ix; bestLy = iy; bestLz = iz;
+        if (bestSq <= 1e-12) {
+          NEAR[0] = bestCx; NEAR[1] = bestCy; NEAR[2] = bestCz;
+          NEAR[3] = TRI_NORMAL[0]; NEAR[4] = TRI_NORMAL[1]; NEAR[5] = TRI_NORMAL[2];
+          return 0;
+        }
+      }
+    }
+  }
+
+  // 2. Endpoint P0 vs triangle.
+  let dSq = closestOnTriangle(ax, ay, az);
+  if (dSq < bestSq) {
+    bestSq = dSq;
+    bestCx = TRI_POINT[0]; bestCy = TRI_POINT[1]; bestCz = TRI_POINT[2];
+    bestLx = ax; bestLy = ay; bestLz = az;
+  }
+
+  // 3. Endpoint P1 vs triangle.
+  const bx = ax + ux, by = ay + uy, bz = az + uz;
+  dSq = closestOnTriangle(bx, by, bz);
+  if (dSq < bestSq) {
+    bestSq = dSq;
+    bestCx = TRI_POINT[0]; bestCy = TRI_POINT[1]; bestCz = TRI_POINT[2];
+    bestLx = bx; bestLy = by; bestLz = bz;
+  }
+
+  // 4. Segment vs each of the 3 triangle edges (Ericson RTCD §5.1.9).
+  dSq = closestSegmentSegment(ax, ay, az, bx, by, bz, TRI[0], TRI[1], TRI[2], TRI[3], TRI[4], TRI[5]);
+  if (dSq < bestSq) {
+    bestSq = dSq;
+    bestLx = SEG_PAIR[0]; bestLy = SEG_PAIR[1]; bestLz = SEG_PAIR[2];
+    bestCx = SEG_PAIR[3]; bestCy = SEG_PAIR[4]; bestCz = SEG_PAIR[5];
+  }
+  dSq = closestSegmentSegment(ax, ay, az, bx, by, bz, TRI[3], TRI[4], TRI[5], TRI[6], TRI[7], TRI[8]);
+  if (dSq < bestSq) {
+    bestSq = dSq;
+    bestLx = SEG_PAIR[0]; bestLy = SEG_PAIR[1]; bestLz = SEG_PAIR[2];
+    bestCx = SEG_PAIR[3]; bestCy = SEG_PAIR[4]; bestCz = SEG_PAIR[5];
+  }
+  dSq = closestSegmentSegment(ax, ay, az, bx, by, bz, TRI[6], TRI[7], TRI[8], TRI[0], TRI[1], TRI[2]);
+  if (dSq < bestSq) {
+    bestSq = dSq;
+    bestLx = SEG_PAIR[0]; bestLy = SEG_PAIR[1]; bestLz = SEG_PAIR[2];
+    bestCx = SEG_PAIR[3]; bestCy = SEG_PAIR[4]; bestCz = SEG_PAIR[5];
+  }
+
+  const dist = setNearest(bestCx, bestCy, bestCz, bestLx, bestLy, bestLz);
+  if (dist <= 1e-6) {
+    NEAR[3] = TRI_NORMAL[0]; NEAR[4] = TRI_NORMAL[1]; NEAR[5] = TRI_NORMAL[2];
+  }
+  return dist;
+}
+
+/**
+ * Unimodal minimum along a segment against a convex primitive (box/cylinder) using Brent/golden refinement
+ * with cached function evaluations (1 eval per iteration instead of 2).
+ */
 export function minAlongSegment(distanceAt, ax, ay, az, ux, uy, uz) {
   if (hypot(ux, uy, uz) <= 1e-6) return distanceAt(ax, ay, az);
+  const PHI = 0.6180339887498949;
+  const RESPHI = 1 - PHI;
   let lo = 0;
   let hi = 1;
-  for (let k = 0; k < 16; k++) {
-    const m1 = lo + (hi - lo) * 0.382;
-    const m2 = lo + (hi - lo) * 0.618;
-    if (distanceAt(ax + ux * m1, ay + uy * m1, az + uz * m1) < distanceAt(ax + ux * m2, ay + uy * m2, az + uz * m2)) hi = m2;
-    else lo = m1;
+  let x1 = lo + RESPHI * (hi - lo);
+  let x2 = hi - RESPHI * (hi - lo);
+  let f1 = distanceAt(ax + ux * x1, ay + uy * x1, az + uz * x1);
+  let f2 = distanceAt(ax + ux * x2, ay + uy * x2, az + uz * x2);
+  for (let k = 0; k < 20; k++) {
+    if (f1 < f2) {
+      hi = x2;
+      x2 = x1;
+      f2 = f1;
+      x1 = lo + RESPHI * (hi - lo);
+      f1 = distanceAt(ax + ux * x1, ay + uy * x1, az + uz * x1);
+    } else {
+      lo = x1;
+      x1 = x2;
+      f1 = f2;
+      x2 = hi - RESPHI * (hi - lo);
+      f2 = distanceAt(ax + ux * x2, ay + uy * x2, az + uz * x2);
+    }
   }
-  let best = (lo + hi) * 0.5;
-  let bestDistance = distanceAt(ax + ux * best, ay + uy * best, az + uz * best);
-  let startDistance = distanceAt(ax, ay, az);
+  let best = f1 < f2 ? x1 : x2;
+  let bestDistance = f1 < f2 ? f1 : f2;
+  const startDistance = distanceAt(ax, ay, az);
   if (startDistance < bestDistance) {
     bestDistance = startDistance;
     best = 0;
   }
-  if (distanceAt(ax + ux, ay + uy, az + uz) < bestDistance) best = 1;
+  const endDistance = distanceAt(ax + ux, ay + uy, az + uz);
+  if (endDistance < bestDistance) {
+    bestDistance = endDistance;
+    best = 1;
+  }
   return distanceAt(ax + ux * best, ay + uy * best, az + uz * best);
 }
 

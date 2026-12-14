@@ -1,259 +1,485 @@
-// @gelatin/engine/geom/derivatives — Smooth normals, automatic geometric curvature & cavity AO,
-// mesh merging, and exact cofactor-matrix baking.
+// @gelatin/engine/geom/derivatives — Angle-weighted smooth normals, CSR cotangent-weighted
+// curvature & cavity AO (Meyer et al. 2003), principal curvature, mesh merging, and baking.
 
-import { computeBounds, warnOnce } from '../core/index.mjs';
-import { validateOpts } from './util.mjs';
+import { clamp, computeBounds, warnOnce } from '../core/index.mjs';
+import { validateOpts, weldVertices } from './util.mjs';
 
 function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+const NORMALS_OPTS = new Set(['weighting', 'creaseAngleDeg', 'split']);
+
+function triUnitAndWeights(P, i0, i1, i2, useArea) {
+  const ax = P[i0], ay = P[i0 + 1], az = P[i0 + 2];
+  const e1x = P[i1] - ax, e1y = P[i1 + 1] - ay, e1z = P[i1 + 2] - az;
+  const e2x = P[i2] - ax, e2y = P[i2 + 1] - ay, e2z = P[i2 + 2] - az;
+  const nx = e1y * e2z - e1z * e2y;
+  const ny = e1z * e2x - e1x * e2z;
+  const nz = e1x * e2y - e1y * e2x;
+  const fLen = Math.hypot(nx, ny, nz);
+  if (!(fLen > 0)) return null;
+  const invF = 1 / fLen;
+  const ux = nx * invF, uy = ny * invF, uz = nz * invF;
+  if (useArea) return [ux, uy, uz, fLen, fLen, fLen];
+  const e3x = P[i2] - P[i1], e3y = P[i2 + 1] - P[i1 + 1], e3z = P[i2 + 2] - P[i1 + 2];
+  const l1 = Math.hypot(e1x, e1y, e1z), l2 = Math.hypot(e2x, e2y, e2z), l3 = Math.hypot(e3x, e3y, e3z);
+  if (!(l1 > 0 && l2 > 0 && l3 > 0)) return null;
+  const w0 = Math.acos(clamp((e1x * e2x + e1y * e2y + e1z * e2z) / (l1 * l2), -1, 1));
+  const w1 = Math.acos(clamp(-(e1x * e3x + e1y * e3y + e1z * e3z) / (l1 * l3), -1, 1));
+  return [ux, uy, uz, w0, w1, Math.max(0, Math.PI - w0 - w1)];
+}
+
 /**
- * Compute smooth area-weighted unit vertex normals for an indexed triangle mesh.
- * Assumes CCW front winding.
+ * Compute smooth angle-weighted (Thürmer–Wüthrich 1998) unit vertex normals for an indexed triangle mesh.
+ * Assumes CCW front winding. Pass `{ weighting: 'area' }` for area-weighted normals, or
+ * `{ creaseAngleDeg }` for crease-aware normals (add `{ split: true }` to split vertices at hard creases).
  * @param {Float32Array | number[]} positions
  * @param {Uint32Array | number[]} indices
- * @returns {Float32Array}
+ * @param {{ weighting?: 'angle' | 'area', creaseAngleDeg?: number, split?: boolean }} [opts]
+ * @returns {Float32Array | { positions: Float32Array, normals: Float32Array, indices: Uint32Array, vertexMap: Uint32Array }}
  */
-export function computeNormals(positions, indices) {
+export function computeNormals(positions, indices, opts) {
+  if (opts !== undefined && opts !== null) {
+    validateOpts('computeNormals', opts, NORMALS_OPTS, { weighting: ['angle', 'area'] });
+  }
   const vCount = (positions.length / 3) | 0;
-  const accum = new Float64Array(vCount * 3);
+  const useArea = opts?.weighting === 'area';
+  const creaseDeg = opts?.creaseAngleDeg;
 
-  for (let i = 0; i < indices.length; i += 3) {
-    const i0 = indices[i] * 3;
-    const i1 = indices[i + 1] * 3;
-    const i2 = indices[i + 2] * 3;
-
-    const ax = positions[i0], ay = positions[i0 + 1], az = positions[i0 + 2];
-    const e1x = positions[i1] - ax, e1y = positions[i1 + 1] - ay, e1z = positions[i1 + 2] - az;
-    const e2x = positions[i2] - ax, e2y = positions[i2 + 1] - ay, e2z = positions[i2 + 2] - az;
-
-    // Raw cross product magnitude = 2 * triangle area (exact area weighting in f64)
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-
-    accum[i0] += nx; accum[i0 + 1] += ny; accum[i0 + 2] += nz;
-    accum[i1] += nx; accum[i1 + 1] += ny; accum[i1 + 2] += nz;
-    accum[i2] += nx; accum[i2 + 1] += ny; accum[i2 + 2] += nz;
+  if (creaseDeg == null) {
+    const accum = new Float64Array(vCount * 3);
+    for (let i = 0; i < indices.length; i += 3) {
+      const i0 = indices[i] * 3, i1 = indices[i + 1] * 3, i2 = indices[i + 2] * 3;
+      const r = triUnitAndWeights(positions, i0, i1, i2, useArea);
+      if (!r) continue;
+      const [ux, uy, uz, w0, w1, w2] = r;
+      accum[i0] += ux * w0; accum[i0 + 1] += uy * w0; accum[i0 + 2] += uz * w0;
+      accum[i1] += ux * w1; accum[i1 + 1] += uy * w1; accum[i1 + 2] += uz * w1;
+      accum[i2] += ux * w2; accum[i2 + 1] += uy * w2; accum[i2 + 2] += uz * w2;
+    }
+    const normals = new Float32Array(vCount * 3);
+    for (let v = 0; v < vCount; v++) {
+      const o = v * 3;
+      const nx = accum[o], ny = accum[o + 1], nz = accum[o + 2];
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 0) {
+        const inv = 1 / len;
+        normals[o] = nx * inv; normals[o + 1] = ny * inv; normals[o + 2] = nz * inv;
+      } else {
+        normals[o] = 0; normals[o + 1] = 1; normals[o + 2] = 0;
+      }
+    }
+    return normals;
   }
 
+  // Crease-aware path: spatially weld to smooth across seams while keeping hard creases crisp
+  const cosCrease = Math.cos((clamp(creaseDeg, 0, 180) * Math.PI) / 180) - 1e-6;
+  const tCount = (indices.length / 3) | 0;
+  const triN = new Float64Array(tCount * 3);
+  const cornerW = new Float64Array(tCount * 3);
+  const { vToWeld, wCount } = weldVertices(positions);
+  const wHead = new Int32Array(wCount).fill(-1);
+  const cNext = new Int32Array(tCount * 3);
+
+  for (let t = 0; t < tCount; t++) {
+    const c0 = t * 3;
+    const r = triUnitAndWeights(positions, indices[c0] * 3, indices[c0 + 1] * 3, indices[c0 + 2] * 3, useArea);
+    if (!r) continue;
+    triN[c0] = r[0]; triN[c0 + 1] = r[1]; triN[c0 + 2] = r[2];
+    cornerW[c0] = r[3]; cornerW[c0 + 1] = r[4]; cornerW[c0 + 2] = r[5];
+    for (let k = 0; k < 3; k++) {
+      const w = vToWeld[indices[c0 + k]];
+      cNext[c0 + k] = wHead[w];
+      wHead[w] = c0 + k;
+    }
+  }
+
+  const smoothAt = (w, ownT) => {
+    const onx = triN[ownT * 3], ony = triN[ownT * 3 + 1], onz = triN[ownT * 3 + 2];
+    let sx = 0, sy = 0, sz = 0;
+    for (let c = wHead[w]; c >= 0; c = cNext[c]) {
+      const nt = (c / 3) | 0;
+      const d = triN[nt * 3] * onx + triN[nt * 3 + 1] * ony + triN[nt * 3 + 2] * onz;
+      if (d >= cosCrease) {
+        const wt = cornerW[c];
+        sx += triN[nt * 3] * wt;
+        sy += triN[nt * 3 + 1] * wt;
+        sz += triN[nt * 3 + 2] * wt;
+      }
+    }
+    const l = Math.hypot(sx, sy, sz);
+    return l > 0 ? [sx / l, sy / l, sz / l] : [onx || 0, ony || 1, onz || 0];
+  };
+
+  if (opts?.split) {
+    const outPos = [], outNrm = [], outMap = [];
+    const outIdx = new Uint32Array(indices.length);
+    const keyMap = new Map();
+    for (let c = 0; c < indices.length; c++) {
+      const v = indices[c], t = (c / 3) | 0;
+      const [nx, ny, nz] = smoothAt(vToWeld[v], t);
+      const qx = Math.round(nx * 1e4), qy = Math.round(ny * 1e4), qz = Math.round(nz * 1e4);
+      const key = `${v}:${qx},${qy},${qz}`;
+      let nv = keyMap.get(key);
+      if (nv === undefined) {
+        nv = outMap.length;
+        keyMap.set(key, nv);
+        outPos.push(positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]);
+        outNrm.push(nx, ny, nz);
+        outMap.push(v);
+      }
+      outIdx[c] = nv;
+    }
+    return {
+      positions: new Float32Array(outPos),
+      normals: new Float32Array(outNrm),
+      indices: outIdx,
+      vertexMap: new Uint32Array(outMap),
+    };
+  }
+
+  // Per-vertex crease normals (returns Float32Array(vCount * 3)): pick dominant incident face per vertex
+  const domTri = new Int32Array(vCount).fill(-1);
+  const domW = new Float64Array(vCount);
+  for (let c = 0; c < indices.length; c++) {
+    const v = indices[c];
+    if (cornerW[c] > domW[v]) {
+      domW[v] = cornerW[c];
+      domTri[v] = (c / 3) | 0;
+    }
+  }
   const normals = new Float32Array(vCount * 3);
   for (let v = 0; v < vCount; v++) {
-    const o = v * 3;
-    const nx = accum[o], ny = accum[o + 1], nz = accum[o + 2];
-    const len = Math.hypot(nx, ny, nz);
-    if (len > 0) {
-      const inv = 1 / len;
-      normals[o] = nx * inv;
-      normals[o + 1] = ny * inv;
-      normals[o + 2] = nz * inv;
+    const t = domTri[v];
+    if (t < 0) {
+      normals[v * 3 + 1] = 1;
     } else {
-      normals[o] = 0;
-      normals[o + 1] = 1;
-      normals[o + 2] = 0;
+      const [nx, ny, nz] = smoothAt(vToWeld[v], t);
+      normals[v * 3] = nx; normals[v * 3 + 1] = ny; normals[v * 3 + 2] = nz;
     }
   }
   return normals;
 }
 
 /**
+ * Core CSR + Meyer et al. (2003) cotangent Laplace-Beltrami & mixed Voronoi area analyzer.
+ */
+function analyzeSurface(positions, indices) {
+  const { vToWeld, wPos, wCount } = weldVertices(positions);
+  const tCount = (indices.length / 3) | 0;
+  const maxE = Math.max(1, tCount * 3);
+
+  let eCap = 16;
+  while (eCap < maxE * 2) eCap <<= 1;
+  const eMask = eCap - 1;
+  const eHead = new Int32Array(eCap).fill(-1);
+  const eLo = new Int32Array(maxE);
+  const eHi = new Int32Array(maxE);
+  const eNext = new Int32Array(maxE);
+  const eCount = new Uint8Array(maxE);
+  const eNx = new Float32Array(maxE);
+  const eNy = new Float32Array(maxE);
+  const eNz = new Float32Array(maxE);
+  const eA = new Int32Array(maxE);
+  let numEdges = 0;
+
+  const deg = new Int32Array(wCount);
+  const wNorm = new Float64Array(wCount * 3);
+  const cotLap = new Float64Array(wCount * 3);
+  const aMixed = new Float64Array(wCount);
+  const angleSum = new Float64Array(wCount);
+  const maxConvexDihedral = new Float32Array(wCount);
+  const maxConcaveDihedral = new Float32Array(wCount);
+
+  const addEdge = (a, b, opp, ux, uy, uz) => {
+    const lo = a < b ? a : b;
+    const hi = a < b ? b : a;
+    const eh = (Math.imul(lo, 73856093) ^ Math.imul(hi, 19349663)) & eMask;
+    let eid = eHead[eh];
+    while (eid >= 0 && (eLo[eid] !== lo || eHi[eid] !== hi)) eid = eNext[eid];
+    if (eid < 0) {
+      eid = numEdges++;
+      eLo[eid] = lo; eHi[eid] = hi;
+      eNext[eid] = eHead[eh]; eHead[eh] = eid;
+      eCount[eid] = 1;
+      eNx[eid] = ux; eNy[eid] = uy; eNz[eid] = uz; eA[eid] = a;
+      deg[lo]++; deg[hi]++;
+    } else {
+      if (eCount[eid] < 255) eCount[eid]++;
+      const pnx = eNx[eid], pny = eNy[eid], pnz = eNz[eid];
+      const angle = Math.acos(clamp(pnx * ux + pny * uy + pnz * uz, -1, 1));
+      if (angle > 1e-4) {
+        const pa = eA[eid] * 3, po = opp * 3;
+        const side = (wPos[po] - wPos[pa]) * pnx + (wPos[po + 1] - wPos[pa + 1]) * pny + (wPos[po + 2] - wPos[pa + 2]) * pnz;
+        if (side <= 0) {
+          if (angle > maxConvexDihedral[a]) maxConvexDihedral[a] = angle;
+          if (angle > maxConvexDihedral[b]) maxConvexDihedral[b] = angle;
+        } else {
+          if (angle > maxConcaveDihedral[a]) maxConcaveDihedral[a] = angle;
+          if (angle > maxConcaveDihedral[b]) maxConcaveDihedral[b] = angle;
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < indices.length; i += 3) {
+    const w0 = vToWeld[indices[i]], w1 = vToWeld[indices[i + 1]], w2 = vToWeld[indices[i + 2]];
+    if (w0 === w1 || w1 === w2 || w2 === w0) continue;
+
+    const p0 = w0 * 3, p1 = w1 * 3, p2 = w2 * 3;
+    const ax = wPos[p0], ay = wPos[p0 + 1], az = wPos[p0 + 2];
+    const bx = wPos[p1], by = wPos[p1 + 1], bz = wPos[p1 + 2];
+    const cx = wPos[p2], cy = wPos[p2 + 1], cz = wPos[p2 + 2];
+
+    const e01x = bx - ax, e01y = by - ay, e01z = bz - az;
+    const e02x = cx - ax, e02y = cy - ay, e02z = cz - az;
+    const fnx = e01y * e02z - e01z * e02y;
+    const fny = e01z * e02x - e01x * e02z;
+    const fnz = e01x * e02y - e01y * e02x;
+    const twoA = Math.hypot(fnx, fny, fnz);
+    if (!(twoA > 1e-20)) continue;
+
+    const invTwoA = 1 / twoA;
+    const ux = fnx * invTwoA, uy = fny * invTwoA, uz = fnz * invTwoA;
+    const e12x = cx - bx, e12y = cy - by, e12z = cz - bz;
+    const l01sq = e01x * e01x + e01y * e01y + e01z * e01z;
+    const l02sq = e02x * e02x + e02y * e02y + e02z * e02z;
+    const l12sq = e12x * e12x + e12y * e12y + e12z * e12z;
+    const l01 = Math.sqrt(l01sq), l02 = Math.sqrt(l02sq), l12 = Math.sqrt(l12sq);
+
+    const dot0 = e01x * e02x + e01y * e02y + e01z * e02z;
+    const dot1 = -(e01x * e12x + e01y * e12y + e01z * e12z);
+    const dot2 = e02x * e12x + e02y * e12y + e02z * e12z;
+
+    const ang0 = Math.acos(clamp(dot0 / (l01 * l02), -1, 1));
+    const ang1 = Math.acos(clamp(dot1 / (l01 * l12), -1, 1));
+    const ang2 = Math.max(0, Math.PI - ang0 - ang1);
+
+    angleSum[w0] += ang0; angleSum[w1] += ang1; angleSum[w2] += ang2;
+    wNorm[p0] += ux * ang0; wNorm[p0 + 1] += uy * ang0; wNorm[p0 + 2] += uz * ang0;
+    wNorm[p1] += ux * ang1; wNorm[p1 + 1] += uy * ang1; wNorm[p1 + 2] += uz * ang1;
+    wNorm[p2] += ux * ang2; wNorm[p2 + 1] += uy * ang2; wNorm[p2 + 2] += uz * ang2;
+
+    // Meyer et al. (2003) cotangent weights & mixed Voronoi area
+    const cot0 = clamp(dot0 * invTwoA, -1e4, 1e4);
+    const cot1 = clamp(dot1 * invTwoA, -1e4, 1e4);
+    const cot2 = clamp(dot2 * invTwoA, -1e4, 1e4);
+
+    if (dot0 >= 0 && dot1 >= 0 && dot2 >= 0) {
+      aMixed[w0] += 0.125 * (l01sq * cot2 + l02sq * cot1);
+      aMixed[w1] += 0.125 * (l12sq * cot0 + l01sq * cot2);
+      aMixed[w2] += 0.125 * (l02sq * cot1 + l12sq * cot0);
+    } else {
+      const area = twoA * 0.5;
+      if (dot0 < 0) { aMixed[w0] += area * 0.5; aMixed[w1] += area * 0.25; aMixed[w2] += area * 0.25; }
+      else if (dot1 < 0) { aMixed[w1] += area * 0.5; aMixed[w0] += area * 0.25; aMixed[w2] += area * 0.25; }
+      else { aMixed[w2] += area * 0.5; aMixed[w0] += area * 0.25; aMixed[w1] += area * 0.25; }
+    }
+
+    // Cotangent Laplacian: sum cot(opp) * (p_i - p_j)
+    cotLap[p1] -= cot0 * e12x; cotLap[p1 + 1] -= cot0 * e12y; cotLap[p1 + 2] -= cot0 * e12z;
+    cotLap[p2] += cot0 * e12x; cotLap[p2 + 1] += cot0 * e12y; cotLap[p2 + 2] += cot0 * e12z;
+    cotLap[p0] -= cot1 * e02x; cotLap[p0 + 1] -= cot1 * e02y; cotLap[p0 + 2] -= cot1 * e02z;
+    cotLap[p2] += cot1 * e02x; cotLap[p2 + 1] += cot1 * e02y; cotLap[p2 + 2] += cot1 * e02z;
+    cotLap[p0] -= cot2 * e01x; cotLap[p0 + 1] -= cot2 * e01y; cotLap[p0 + 2] -= cot2 * e01z;
+    cotLap[p1] += cot2 * e01x; cotLap[p1 + 1] += cot2 * e01y; cotLap[p1 + 2] += cot2 * e01z;
+
+    addEdge(w0, w1, w2, ux, uy, uz);
+    addEdge(w1, w2, w0, ux, uy, uz);
+    addEdge(w2, w0, w1, ux, uy, uz);
+  }
+
+  // Build deduplicated CSR 1-ring adjacency & boundary flags
+  const rowPtr = new Int32Array(wCount + 1);
+  for (let w = 0; w < wCount; w++) rowPtr[w + 1] = rowPtr[w] + deg[w];
+  const colIdx = new Int32Array(rowPtr[wCount]);
+  const cursor = rowPtr.subarray(0, wCount).slice();
+  const isBoundary = new Uint8Array(wCount);
+  for (let eid = 0; eid < numEdges; eid++) {
+    const lo = eLo[eid], hi = eHi[eid];
+    colIdx[cursor[lo]++] = hi;
+    colIdx[cursor[hi]++] = lo;
+    if (eCount[eid] === 1) { isBoundary[lo] = 1; isBoundary[hi] = 1; }
+  }
+
+  // Normalize welded normals and evaluate discrete Mean (H) & Gaussian (K) curvature
+  const meanCurv = new Float64Array(wCount);
+  const gaussCurv = new Float64Array(wCount);
+  for (let w = 0; w < wCount; w++) {
+    const o = w * 3;
+    const len = Math.hypot(wNorm[o], wNorm[o + 1], wNorm[o + 2]);
+    if (len > 0) {
+      const inv = 1 / len;
+      wNorm[o] *= inv; wNorm[o + 1] *= inv; wNorm[o + 2] *= inv;
+    } else {
+      wNorm[o] = 0; wNorm[o + 1] = 1; wNorm[o + 2] = 0;
+    }
+    const am = aMixed[w];
+    if (am > 1e-24) {
+      meanCurv[w] = (cotLap[o] * wNorm[o] + cotLap[o + 1] * wNorm[o + 1] + cotLap[o + 2] * wNorm[o + 2]) / (4 * am);
+      gaussCurv[w] = isBoundary[w] ? 0 : (Math.PI * 2 - angleSum[w]) / am;
+    }
+  }
+
+  return { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, aMixed, meanCurv, gaussCurv, maxConvexDihedral, maxConcaveDihedral };
+}
+
+/**
+ * Compute principal curvatures (k1, k2) and orthonormal principal tangent directions (dir1, dir2)
+ * using Meyer et al. (2003) cotangent Mean/Gaussian curvature and local 2nd-fundamental-form fit.
+ */
+export function computePrincipalCurvature(positions, normals, indices, pre = null) {
+  const vCount = (positions.length / 3) | 0;
+  const meanCurvature = new Float32Array(vCount);
+  const gaussianCurvature = new Float32Array(vCount);
+  const k1 = new Float32Array(vCount);
+  const k2 = new Float32Array(vCount);
+  const dir1 = new Float32Array(vCount * 3);
+  const dir2 = new Float32Array(vCount * 3);
+  if (vCount === 0) return { meanCurvature, gaussianCurvature, k1, k2, dir1, dir2 };
+
+  const a = pre ?? analyzeSurface(positions, indices);
+  const { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, meanCurv, gaussCurv } = a;
+  const wK1 = new Float32Array(wCount);
+  const wK2 = new Float32Array(wCount);
+  const wD1 = new Float32Array(wCount * 3);
+  const wD2 = new Float32Array(wCount * 3);
+
+  for (let w = 0; w < wCount; w++) {
+    const H = meanCurv[w], K = gaussCurv[w];
+    const disc = Math.sqrt(Math.max(0, H * H - K));
+    wK1[w] = H + disc;
+    wK2[w] = H - disc;
+
+    const o = w * 3;
+    const nx = wNorm[o], ny = wNorm[o + 1], nz = wNorm[o + 2];
+    // Orthonormal tangent basis (e1, e2) perpendicular to n
+    let e1x, e1y, e1z;
+    if (Math.abs(ny) < 0.9) {
+      const l = Math.hypot(nz, nx) || 1;
+      e1x = nz / l; e1y = 0; e1z = -nx / l;
+    } else {
+      const l = Math.hypot(nz, ny) || 1;
+      e1x = 0; e1y = -nz / l; e1z = ny / l;
+    }
+    const e2x = ny * e1z - nz * e1y;
+    const e2y = nz * e1x - nx * e1z;
+    const e2z = nx * e1y - ny * e1x;
+
+    // Weighted least-squares fit of 2x2 symmetric shape operator [[A, B], [B, C]] in (e1, e2)
+    // Normal equation for k(u, v) = A*u^2 + 2*B*u*v + C*v^2
+    let m00 = 0, m01 = 0, m02 = 0, m11 = 0, m12 = 0, m22 = 0;
+    let r0 = 0, r1 = 0, r2 = 0;
+    const px = wPos[o], py = wPos[o + 1], pz = wPos[o + 2];
+    const start = rowPtr[w], end = rowPtr[w + 1];
+    for (let idx = start; idx < end; idx++) {
+      const nb = colIdx[idx] * 3;
+      const dx = wPos[nb] - px, dy = wPos[nb + 1] - py, dz = wPos[nb + 2] - pz;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < 1e-20) continue;
+      const dn = dx * nx + dy * ny + dz * nz;
+      const kn = (-2 * dn) / d2; // directional normal curvature (>0 convex)
+      const tx = dx - dn * nx, ty = dy - dn * ny, tz = dz - dn * nz;
+      const tl = Math.hypot(tx, ty, tz);
+      if (tl < 1e-12) continue;
+      const u = (tx * e1x + ty * e1y + tz * e1z) / tl;
+      const v = (tx * e2x + ty * e2y + tz * e2z) / tl;
+      const c0 = u * u, c1 = 2 * u * v, c2 = v * v;
+      m00 += c0 * c0; m01 += c0 * c1; m02 += c0 * c2;
+      m11 += c1 * c1; m12 += c1 * c2; m22 += c2 * c2;
+      r0 += c0 * kn; r1 += c1 * kn; r2 += c2 * kn;
+    }
+
+    // Solve 3x3 symmetric normal equations via Cramer's rule
+    const det = m00 * (m11 * m22 - m12 * m12) - m01 * (m01 * m22 - m12 * m02) + m02 * (m01 * m12 - m11 * m02);
+    let ang = 0;
+    if (Math.abs(det) > 1e-12) {
+      const A = (r0 * (m11 * m22 - m12 * m12) - m01 * (r1 * m22 - m12 * r2) + m02 * (r1 * m12 - m11 * r2)) / det;
+      const B = (m00 * (r1 * m22 - m12 * r2) - r0 * (m01 * m22 - m12 * m02) + m02 * (m01 * r2 - r1 * m02)) / det;
+      const C = (m00 * (m11 * r2 - r1 * m12) - m01 * (m01 * r2 - r1 * m02) + r0 * (m01 * m12 - m11 * m02)) / det;
+      ang = 0.5 * Math.atan2(2 * B, A - C);
+    }
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    wD1[o] = ca * e1x + sa * e2x; wD1[o + 1] = ca * e1y + sa * e2y; wD1[o + 2] = ca * e1z + sa * e2z;
+    wD2[o] = -sa * e1x + ca * e2x; wD2[o + 1] = -sa * e1y + ca * e2y; wD2[o + 2] = -sa * e1z + ca * e2z;
+  }
+
+  for (let v = 0; v < vCount; v++) {
+    const wid = vToWeld[v], wo = wid * 3, vo = v * 3;
+    meanCurvature[v] = meanCurv[wid];
+    gaussianCurvature[v] = gaussCurv[wid];
+    k1[v] = wK1[wid];
+    k2[v] = wK2[wid];
+    dir1[vo] = wD1[wo]; dir1[vo + 1] = wD1[wo + 1]; dir1[vo + 2] = wD1[wo + 2];
+    dir2[vo] = wD2[wo]; dir2[vo + 1] = wD2[wo + 1]; dir2[vo + 2] = wD2[wo + 2];
+  }
+  return { meanCurvature, gaussianCurvature, k1, k2, dir1, dir2 };
+}
+
+/**
  * Compute automatic geometric curvature (attr[0], 0..1: bright on convex edges/bevels/teeth)
  * and geometric cavity AO (attr[1], 0..1: dark in concave crevices/roots) for ANY mesh,
- * welding spatially coincident vertices across UV/hard-edge seams so creases are properly detected.
+ * using numeric spatial welding, flat CSR typed-array 1-rings, and Meyer et al. (2003)
+ * cotangent-weighted mean curvature.
  *
- * Preserves existing windFactor (attr[2]) and thickness (attr[3]) if existingAttrs is supplied,
- * and combines with existing curvature/AO (max curvature, multiplicative AO) when present.
- *
- * @param {Float32Array | number[]} positions
- * @param {Float32Array | number[]} normals
- * @param {Uint32Array | number[]} indices
- * @param {Float32Array | number[] | null} [existingAttrs=null]
- * @param {{ overwriteExisting?: boolean }} [opts]
- * @returns {Float32Array}
+ * Preserves existing windFactor (attr[2]) and thickness (attr[3]) if existingAttrs is supplied.
+ * Pass `{ principalCurvature: true }` to attach `.principalCurvature` (`{ k1, k2, dir1, dir2, meanCurvature, gaussianCurvature }`).
  */
 export function computeSurfaceDerivatives(positions, normals, indices, existingAttrs = null, opts = {}) {
   const vCount = (positions.length / 3) | 0;
   const out = new Float32Array(vCount * 4);
   if (vCount === 0) return out;
 
-  const bounds = computeBounds(positions);
-  const scale = Math.max(bounds.radius, 1e-4);
-  const invQuant = 1 / Math.max(scale * 2e-5, 1e-7);
+  const analysis = analyzeSurface(positions, indices);
+  const { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, aMixed, meanCurv, maxConvexDihedral, maxConcaveDihedral } = analysis;
 
-  // 1. Spatially weld vertices across UV seams and hard edges
-  const weldMap = new Map();
-  const vToWeld = new Int32Array(vCount);
-  const wPosX = [];
-  const wPosY = [];
-  const wPosZ = [];
-  const wNormX = [];
-  const wNormY = [];
-  const wNormZ = [];
-
-  for (let v = 0; v < vCount; v++) {
-    const o = v * 3;
-    const x = positions[o], y = positions[o + 1], z = positions[o + 2];
-    const qx = Math.round(x * invQuant);
-    const qy = Math.round(y * invQuant);
-    const qz = Math.round(z * invQuant);
-    const key = `${qx},${qy},${qz}`;
-    let wid = weldMap.get(key);
-    if (wid === undefined) {
-      wid = wPosX.length;
-      weldMap.set(key, wid);
-      wPosX.push(x);
-      wPosY.push(y);
-      wPosZ.push(z);
-      wNormX.push(0);
-      wNormY.push(0);
-      wNormZ.push(0);
-    }
-    vToWeld[v] = wid;
-  }
-
-  const wCount = wPosX.length;
-  const neighbors = Array.from({ length: wCount }, () => new Set());
-  // Edge map for dihedral angles: key "minW,maxW" -> first face record { nx, ny, nz, a, b, c }
-  const edgeFace = new Map();
-  const maxConvexDihedral = new Float32Array(wCount);
-  const maxConcaveDihedral = new Float32Array(wCount);
-
-  // 2. Gather welded area-weighted normals, 1-ring graph, and shared-edge dihedral angles
-  for (let i = 0; i < indices.length; i += 3) {
-    const i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
-    const w0 = vToWeld[i0], w1 = vToWeld[i1], w2 = vToWeld[i2];
-    if (w0 === w1 || w1 === w2 || w2 === w0) continue;
-
-    const ax = wPosX[w0], ay = wPosY[w0], az = wPosZ[w0];
-    const bx = wPosX[w1], by = wPosY[w1], bz = wPosZ[w1];
-    const cx = wPosX[w2], cy = wPosY[w2], cz = wPosZ[w2];
-
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-    const fnx = e1y * e2z - e1z * e2y;
-    const fny = e1z * e2x - e1x * e2z;
-    const fnz = e1x * e2y - e1y * e2x;
-    const fLen = Math.hypot(fnx, fny, fnz);
-    if (!(fLen > 0)) continue;
-
-    wNormX[w0] += fnx; wNormY[w0] += fny; wNormZ[w0] += fnz;
-    wNormX[w1] += fnx; wNormY[w1] += fny; wNormZ[w1] += fnz;
-    wNormX[w2] += fnx; wNormY[w2] += fny; wNormZ[w2] += fnz;
-
-    const invF = 1 / fLen;
-    const ux = fnx * invF, uy = fny * invF, uz = fnz * invF;
-
-    neighbors[w0].add(w1); neighbors[w0].add(w2);
-    neighbors[w1].add(w0); neighbors[w1].add(w2);
-    neighbors[w2].add(w0); neighbors[w2].add(w1);
-
-    const triEdges = [
-      [w0, w1, w2],
-      [w1, w2, w0],
-      [w2, w0, w1],
-    ];
-    for (let e = 0; e < 3; e++) {
-      const a = triEdges[e][0];
-      const b = triEdges[e][1];
-      const opp = triEdges[e][2];
-      const lo = a < b ? a : b;
-      const hi = a < b ? b : a;
-      const eKey = lo * 100000007 + hi; // exact safe int key for < 90M welded verts
-      const prev = edgeFace.get(eKey);
-      if (prev === undefined) {
-        edgeFace.set(eKey, { nx: ux, ny: uy, nz: uz, a, b, opp });
-      } else {
-        // Compute signed dihedral angle between prev face and current face
-        const cosA = Math.max(-1, Math.min(1, prev.nx * ux + prev.ny * uy + prev.nz * uz));
-        const angle = Math.acos(cosA);
-        if (angle > 1e-4) {
-          // Determine convexity: test if current opposite vertex lies behind prev face plane
-          const dx = wPosX[opp] - wPosX[prev.a];
-          const dy = wPosY[opp] - wPosY[prev.a];
-          const dz = wPosZ[opp] - wPosZ[prev.a];
-          const side = dx * prev.nx + dy * prev.ny + dz * prev.nz;
-          if (side <= 0) {
-            // Convex edge
-            if (angle > maxConvexDihedral[a]) maxConvexDihedral[a] = angle;
-            if (angle > maxConvexDihedral[b]) maxConvexDihedral[b] = angle;
-          } else {
-            // Concave crease
-            if (angle > maxConcaveDihedral[a]) maxConcaveDihedral[a] = angle;
-            if (angle > maxConcaveDihedral[b]) maxConcaveDihedral[b] = angle;
-          }
-        }
-      }
-    }
-  }
-
-  // Normalize welded vertex normals (fall back to vertex normal if isolated)
-  for (let w = 0; w < wCount; w++) {
-    const len = Math.hypot(wNormX[w], wNormY[w], wNormZ[w]);
-    if (len > 0) {
-      const inv = 1 / len;
-      wNormX[w] *= inv;
-      wNormY[w] *= inv;
-      wNormZ[w] *= inv;
-    } else {
-      wNormX[w] = 0; wNormY[w] = 1; wNormZ[w] = 0;
-    }
-  }
-
-  // 3. Evaluate discrete mean Laplacian curvature + discrete hemisphere cavity AO per welded vertex
   const wCurvature = new Float32Array(wCount);
   const wCavityAO = new Float32Array(wCount);
+  const stamp = new Int32Array(wCount);
 
   for (let w = 0; w < wCount; w++) {
-    const ring = neighbors[w];
-    const deg = ring.size;
+    const start = rowPtr[w], end = rowPtr[w + 1];
+    const deg = end - start;
     if (deg === 0) {
       wCurvature[w] = 0;
       wCavityAO[w] = 1;
       continue;
     }
 
-    const px = wPosX[w], py = wPosY[w], pz = wPosZ[w];
-    const nx = wNormX[w], ny = wNormY[w], nz = wNormZ[w];
+    const o = w * 3;
+    const px = wPos[o], py = wPos[o + 1], pz = wPos[o + 2];
+    const nx = wNorm[o], ny = wNorm[o + 1], nz = wNorm[o + 2];
+    const tag = w + 1;
+    stamp[w] = tag;
 
-    let sumDx = 0, sumDy = 0, sumDz = 0;
-    let sumDist = 0;
-    let horizonOcc = 0;
-    let horizonSamples = 0;
-    let convexDotSum = 0;
-
-    for (const nb of ring) {
-      const dx = wPosX[nb] - px;
-      const dy = wPosY[nb] - py;
-      const dz = wPosZ[nb] - pz;
+    let horizonOcc = 0, horizonSamples = 0, convexDotSum = 0;
+    for (let idx = start; idx < end; idx++) {
+      const nb = colIdx[idx];
+      stamp[nb] = tag;
+      const no = nb * 3;
+      const dx = wPos[no] - px, dy = wPos[no + 1] - py, dz = wPos[no + 2] - pz;
       const dist = Math.hypot(dx, dy, dz);
       if (dist < 1e-9) continue;
-
-      sumDx += dx; sumDy += dy; sumDz += dz;
-      sumDist += dist;
-
-      // Elevation above tangent plane: >0 means neighbor sits in front (concave occlusion)
       const proj = (dx * nx + dy * ny + dz * nz) / dist;
-      if (proj > 0) {
-        horizonOcc += proj;
-      } else {
-        convexDotSum += -proj;
-      }
+      if (proj > 0) horizonOcc += proj;
+      else convexDotSum += -proj;
       horizonSamples++;
     }
 
-    // Also probe 2-ring neighborhood for smoother crevice AO on subdivided meshes
-    let occ2 = 0;
-    let samples2 = 0;
+    // 2-ring horizon probe via flat CSR + stamp array (zero Set allocations)
+    let occ2 = 0, samples2 = 0;
     if (deg <= 16) {
-      for (const nb of ring) {
-        const ring2 = neighbors[nb];
+      for (let idx = start; idx < end; idx++) {
+        const nb = colIdx[idx];
+        const s2 = rowPtr[nb], e2 = rowPtr[nb + 1];
         let count = 0;
-        for (const nb2 of ring2) {
-          if (nb2 === w || ring.has(nb2)) continue;
-          const dx = wPosX[nb2] - px;
-          const dy = wPosY[nb2] - py;
-          const dz = wPosZ[nb2] - pz;
+        for (let j = s2; j < e2; j++) {
+          const nb2 = colIdx[j];
+          if (stamp[nb2] === tag) continue;
+          stamp[nb2] = tag;
+          const no = nb2 * 3;
+          const dx = wPos[no] - px, dy = wPos[no + 1] - py, dz = wPos[no + 2] - pz;
           const dist = Math.hypot(dx, dy, dz);
           if (dist < 1e-9) continue;
           const proj = (dx * nx + dy * ny + dz * nz) / dist;
@@ -264,23 +490,20 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
       }
     }
 
-    const avgDist = horizonSamples > 0 ? sumDist / horizonSamples : 1;
     const invN = horizonSamples > 0 ? 1 / horizonSamples : 0;
-    // Signed Laplacian offset projected onto outward normal (>0 convex, <0 concave)
-    const lapProj = -((sumDx * invN) * nx + (sumDy * invN) * ny + (sumDz * invN) * nz) / Math.max(avgDist, 1e-6);
-
-    const dihedralConvex = maxConvexDihedral[w] / (Math.PI * 0.65); // 90deg -> ~0.77, 120deg -> ~1.0
+    // Scale-invariant dimensionless cotangent mean curvature
+    const cotProj = meanCurv[w] * Math.sqrt(Math.max(aMixed[w], 1e-24));
+    const dihedralConvex = maxConvexDihedral[w] / (Math.PI * 0.65);
     const dihedralConcave = maxConcaveDihedral[w] / (Math.PI * 0.65);
 
-    const lapConvex = Math.max(0, lapProj) * 1.45;
+    const lapConvex = Math.max(0, cotProj) * 1.45;
     const meanConvex = (convexDotSum * invN) * 1.15;
     const rawCurv = Math.max(dihedralConvex, lapConvex, meanConvex * 0.85);
-    // Smooth tone-map into 0..1 so bevels/teeth pop cleanly while flat surfaces stay near 0
     wCurvature[w] = clamp01(rawCurv / (0.55 + rawCurv * 0.55));
 
     const occ1Norm = horizonSamples > 0 ? horizonOcc / horizonSamples : 0;
     const occ2Norm = samples2 > 0 ? occ2 / samples2 : occ1Norm;
-    const lapConcave = Math.max(0, -lapProj);
+    const lapConcave = Math.max(0, -cotProj);
     const totalOcc = Math.max(
       dihedralConcave * 0.72,
       occ1Norm * 1.35 + occ2Norm * 0.55 + lapConcave * 0.45
@@ -288,8 +511,7 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
     wCavityAO[w] = clamp01(1.0 - Math.min(0.92, totalOcc * 0.85));
   }
 
-  // 4. Write attributes per original vertex (respecting existing wind/thickness and optional AO/curvature)
-  const overwrite = opts.overwriteExisting === true;
+  const overwrite = opts?.overwriteExisting === true;
   for (let v = 0; v < vCount; v++) {
     const wid = vToWeld[v];
     const o = v * 4;
@@ -298,9 +520,9 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
     let wind = 0;
     let thickness = 1;
 
-    // If vertex normal deviates strongly from welded normal (sharp hard-edge crease), boost edge convexity signal
     if (normals && normals.length >= (v + 1) * 3) {
-      const dotN = normals[v * 3] * wNormX[wid] + normals[v * 3 + 1] * wNormY[wid] + normals[v * 3 + 2] * wNormZ[wid];
+      const wo = wid * 3;
+      const dotN = normals[v * 3] * wNorm[wo] + normals[v * 3 + 1] * wNorm[wo + 1] + normals[v * 3 + 2] * wNorm[wo + 2];
       if (dotN < 0.96 && maxConvexDihedral[wid] >= maxConcaveDihedral[wid]) {
         curv = Math.max(curv, clamp01((1 - dotN) * 2.4));
       }
@@ -323,21 +545,20 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
     out[o + 3] = thickness;
   }
 
+  if (opts?.principalCurvature) {
+    out.principalCurvature = computePrincipalCurvature(positions, normals, indices, analysis);
+  }
   return out;
 }
 
 /**
  * UVs for a mesh without any: pictures laid on from the six sides, like the paper of an unfolded box.
- * The front shows the picture upright from its left edge, the other sides carry on from there.
- * @param {Float32Array} positions
- * @param {Float32Array} normals
- * @param {{ size: number[], min: number[] }} bounds
- * @returns {Float32Array}
+ * Pass `metric = true` for world-metre UVs (1 UV unit = 1 metre).
  */
-export function computeTriplanarUVs(positions, normals, bounds) {
+export function computeTriplanarUVs(positions, normals, bounds, metric = false) {
   const vCount = (positions.length / 3) | 0;
   const uvs = new Float32Array(vCount * 2);
-  const invScale = 1 / (Math.max(...bounds.size) || 1);
+  const invScale = metric ? 1 : 1 / (Math.max(...bounds.size) || 1);
   const [sx, sy, sz] = bounds.size;
 
   for (let v = 0; v < vCount; v++) {
@@ -366,7 +587,7 @@ export function computeTriplanarUVs(positions, normals, bounds) {
 const EXTRAS = { uvs1: Float32Array, colors: Float32Array, joints: Uint16Array, weights: Float32Array };
 const MESH_PARTS = new Set([
   'positions', 'normals', 'uvs', 'attributes', 'indices', ...Object.keys(EXTRAS), 'morphTargets', 'gearMeta', 'sourceTag',
-  'computeDerivatives', 'allowEmpty', 'bounds', 'vertexCount', 'indexCount',
+  'computeDerivatives', 'uvMode', 'allowEmpty', 'bounds', 'vertexCount', 'indexCount',
 ]);
 
 /**
@@ -374,8 +595,8 @@ const MESH_PARTS = new Set([
  * channels and bounds that are not given.
  */
 export function buildMeshData(parts) {
-  validateOpts('buildMeshData', parts, MESH_PARTS);
-  const { positions, normals, uvs, attributes, indices, computeDerivatives = true, allowEmpty = false } = parts ?? {};
+  validateOpts('buildMeshData', parts, MESH_PARTS, { uvMode: ['unit', 'metric'] });
+  const { positions, normals, uvs, attributes, indices, computeDerivatives = true, uvMode = 'unit', allowEmpty = false } = parts ?? {};
   if (!positions || typeof positions.length !== 'number') {
     throw new TypeError('buildMeshData: positions must be a Float32Array or number[]');
   }
@@ -421,7 +642,6 @@ export function buildMeshData(parts) {
     ? (normals instanceof Float32Array ? normals : new Float32Array(normals))
     : computeNormals(pos, idx);
 
-  // Unit normals
   for (let v = 0; v < vertexCount; v++) {
     const o = v * 3;
     const l = Math.hypot(nrm[o], nrm[o + 1], nrm[o + 2]);
@@ -436,7 +656,7 @@ export function buildMeshData(parts) {
   const bounds = computeBounds(pos);
   const uv = uvs
     ? (uvs instanceof Float32Array ? uvs : new Float32Array(uvs))
-    : computeTriplanarUVs(pos, nrm, bounds);
+    : computeTriplanarUVs(pos, nrm, bounds, uvMode === 'metric');
 
   let attr;
   const exAttr = attributes
@@ -504,7 +724,6 @@ export function mergeMeshes(meshes) {
   for (const m of valid) {
     const count = m.positions.length / 3;
     for (const [name, size] of Object.entries(lists)) {
-      // A mesh without its own: the first UV set, white, and the first joint
       const list = m[name] ?? (name === 'uvs1' ? m.uvs : null), from = list ? list.length / count : 0;
       if (from === size) out[name].set(list, first * size);
       else for (let v = 0; v < count; v++) for (let k = 0; k < size; k++) {
@@ -536,16 +755,14 @@ export function transformMesh(mesh, matrix) {
   const { positions, normals, indices, tangents, ...rest } = complete(mesh);
   const m = matrix, vc = positions.length / 3;
   const linear = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
-  // Cofactors of `linear`: they turn normals, also when an axis is stretched or flat
   const det = m[0] * (m[5] * m[10] - m[6] * m[9]) + m[1] * (m[6] * m[8] - m[4] * m[10]) + m[2] * (m[4] * m[9] - m[5] * m[8]);
-  const side = det < 0 ? -1 : 1; // a mirrored mesh keeps its outside
+  const side = det < 0 ? -1 : 1;
   const cofactor = [
     m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8],
     m[9] * m[2] - m[10] * m[1], m[10] * m[0] - m[8] * m[2], m[8] * m[1] - m[9] * m[0],
     m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4],
   ].map((v) => v * side);
 
-  // Everything is copied, so the two meshes share nothing
   const out = { positions: new Float32Array(vc * 3), normals: new Float32Array(vc * 3), indices: new Uint32Array(indices), ...structuredClone(rest) };
   if (side < 0 && (mesh.topology ?? 'triangle-list') === 'triangle-list') {
     for (let i = 1; i < indices.length; i += 3) [out.indices[i], out.indices[i + 1]] = [indices[i + 1], indices[i]];
@@ -553,7 +770,6 @@ export function transformMesh(mesh, matrix) {
   for (let o = 0; o < vc * 3; o += 3) for (let k = 0; k < 3; k++) out.positions[o + k] = m[12 + k];
   addTurned(linear, positions, out.positions);
   addTurned(cofactor, normals, out.normals);
-  // Moves of a point are turned and stretched, not shifted; moves of a normal shrink with the normal
   for (const t of out.morphTargets ?? []) {
     if (t.positions) t.positions = addTurned(linear, t.positions, new Float32Array(vc * 3));
     if (t.tangents) t.tangents = addTurned(linear, t.tangents, new Float32Array(vc * 3));

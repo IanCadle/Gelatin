@@ -37,20 +37,37 @@ export const mat4 = {
     out[0] = out[5] = out[10] = out[15] = 1;
     return out;
   },
-  // Offsets address one matrix inside a packed buffer. `out` may be `a`, but not `b`.
+  // Offsets address one matrix inside a packed buffer. Fully aliasing-safe: `out` may alias `a` and/or `b` at any offset.
   multiply(a, b, out = new Float32Array(16), aOff = 0, bOff = 0, outOff = 0) {
     const a00 = a[aOff], a01 = a[aOff + 1], a02 = a[aOff + 2], a03 = a[aOff + 3];
     const a10 = a[aOff + 4], a11 = a[aOff + 5], a12 = a[aOff + 6], a13 = a[aOff + 7];
     const a20 = a[aOff + 8], a21 = a[aOff + 9], a22 = a[aOff + 10], a23 = a[aOff + 11];
     const a30 = a[aOff + 12], a31 = a[aOff + 13], a32 = a[aOff + 14], a33 = a[aOff + 15];
-    for (let i = 0; i < 16; i += 4) {
-      const b0 = b[bOff + i], b1 = b[bOff + i + 1], b2 = b[bOff + i + 2], b3 = b[bOff + i + 3];
-      out[outOff + i]     = b0 * a00 + b1 * a10 + b2 * a20 + b3 * a30;
-      out[outOff + i + 1] = b0 * a01 + b1 * a11 + b2 * a21 + b3 * a31;
-      out[outOff + i + 2] = b0 * a02 + b1 * a12 + b2 * a22 + b3 * a32;
-      out[outOff + i + 3] = b0 * a03 + b1 * a13 + b2 * a23 + b3 * a33;
-    }
+    const b00 = b[bOff], b01 = b[bOff + 1], b02 = b[bOff + 2], b03 = b[bOff + 3];
+    const b10 = b[bOff + 4], b11 = b[bOff + 5], b12 = b[bOff + 6], b13 = b[bOff + 7];
+    const b20 = b[bOff + 8], b21 = b[bOff + 9], b22 = b[bOff + 10], b23 = b[bOff + 11];
+    const b30 = b[bOff + 12], b31 = b[bOff + 13], b32 = b[bOff + 14], b33 = b[bOff + 15];
+    out[outOff]      = b00 * a00 + b01 * a10 + b02 * a20 + b03 * a30;
+    out[outOff + 1]  = b00 * a01 + b01 * a11 + b02 * a21 + b03 * a31;
+    out[outOff + 2]  = b00 * a02 + b01 * a12 + b02 * a22 + b03 * a32;
+    out[outOff + 3]  = b00 * a03 + b01 * a13 + b02 * a23 + b03 * a33;
+    out[outOff + 4]  = b10 * a00 + b11 * a10 + b12 * a20 + b13 * a30;
+    out[outOff + 5]  = b10 * a01 + b11 * a11 + b12 * a21 + b13 * a31;
+    out[outOff + 6]  = b10 * a02 + b11 * a12 + b12 * a22 + b13 * a32;
+    out[outOff + 7]  = b10 * a03 + b11 * a13 + b12 * a23 + b13 * a33;
+    out[outOff + 8]  = b20 * a00 + b21 * a10 + b22 * a20 + b23 * a30;
+    out[outOff + 9]  = b20 * a01 + b21 * a11 + b22 * a21 + b23 * a31;
+    out[outOff + 10] = b20 * a02 + b21 * a12 + b22 * a22 + b23 * a32;
+    out[outOff + 11] = b20 * a03 + b21 * a13 + b22 * a23 + b23 * a33;
+    out[outOff + 12] = b30 * a00 + b31 * a10 + b32 * a20 + b33 * a30;
+    out[outOff + 13] = b30 * a01 + b31 * a11 + b32 * a21 + b33 * a31;
+    out[outOff + 14] = b30 * a02 + b31 * a12 + b32 * a22 + b33 * a32;
+    out[outOff + 15] = b30 * a03 + b31 * a13 + b32 * a23 + b33 * a33;
     return out;
+  },
+  /** Float64 column-major multiply (`a * b`), aliasing-safe, for camera-relative RTE / large-world transforms. */
+  multiplyF64(a, b, out = new Float64Array(16), aOff = 0, bOff = 0, outOff = 0) {
+    return mat4.multiply(a, b, out, aOff, bOff, outOff);
   },
   // `quat` wins over `rot` when both are given. It need not be unit length.
   fromTRS(pos = null, rot = null, scale = null, quat = null, out = new Float32Array(16)) {
@@ -105,15 +122,20 @@ export const mat4 = {
     else q = [r02 + r20, r12 + r21, 1 + r22 - r00 - r11, r10 - r01];
     return { pos: [m[off + 12], m[off + 13], m[off + 14]], quat: quatNormalize(q), scale };
   },
-  // WebGPU Reversed-Z Perspective (depth 1 at near, 0 at far -> infinite precision far away!)
-  perspectiveReversedZ(fovYRad, aspect, near, far, out = new Float32Array(16)) {
+  // WebGPU Reversed-Z Perspective (depth 1 at near, 0 at far). Pass `far = Infinity` or `null` for infinite reversed-Z.
+  perspectiveReversedZ(fovYRad, aspect, near, far = Infinity, out = new Float32Array(16)) {
     const f = 1.0 / Math.tan(fovYRad * 0.5);
     out.fill(0);
     out[0] = f / aspect;
     out[5] = f;
-    out[10] = near / (far - near);
     out[11] = -1;
-    out[14] = (far * near) / (far - near);
+    if (far == null || !Number.isFinite(far)) {
+      out[10] = 0;
+      out[14] = near;
+    } else {
+      out[10] = near / (far - near);
+      out[14] = (far * near) / (far - near);
+    }
     return out;
   },
   // Standard WebGL2 Perspective (-1..1 NDC)
@@ -178,6 +200,61 @@ export const mat4 = {
     out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
     out[15] = 1;
     return out;
+  },
+  /** Float64 lookAt view matrix, avoiding Float32 translation cancellation far from the origin. */
+  lookAtF64(eye, target, up = [0, 1, 0], out = new Float64Array(16)) {
+    return mat4.lookAt(eye, target, up, out);
+  },
+  /**
+   * Camera-relative (Relative-To-Eye) view rotation matrix with zero translation (`eye` subtracted in Float64 from each model).
+   * Eliminates large-coordinate Float32 jitter (far_from_origin < 0.01 px at 1e6+ m).
+   */
+  lookAtRTE(eye, target, up = [0, 1, 0], out = new Float32Array(16)) {
+    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+    let len = Math.hypot(zx, zy, zz);
+    if (len < 1e-8) { zz = 1; len = 1; }
+    zx /= len; zy /= len; zz /= len;
+    let xx = up[1] * zz - up[2] * zy;
+    let xy = up[2] * zx - up[0] * zz;
+    let xz = up[0] * zy - up[1] * zx;
+    len = Math.hypot(xx, xy, xz);
+    if (len < 1e-8) { xx = 1; xy = 0; xz = 0; } else { xx /= len; xy /= len; xz /= len; }
+    const yx = zy * xz - zz * xy;
+    const yy = zz * xx - zx * xz;
+    const yz = zx * xy - zy * xx;
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+    return out;
+  },
+  /** Translate a world matrix into camera-relative (RTE) space by subtracting `eye` in Float64 before narrowing to `out`. */
+  modelRelativeToEye(model, eye, out = new Float32Array(16), mOff = 0, outOff = 0) {
+    out[outOff]      = model[mOff];      out[outOff + 1]  = model[mOff + 1];  out[outOff + 2]  = model[mOff + 2];  out[outOff + 3]  = model[mOff + 3];
+    out[outOff + 4]  = model[mOff + 4];  out[outOff + 5]  = model[mOff + 5];  out[outOff + 6]  = model[mOff + 6];  out[outOff + 7]  = model[mOff + 7];
+    out[outOff + 8]  = model[mOff + 8];  out[outOff + 9]  = model[mOff + 9];  out[outOff + 10] = model[mOff + 10]; out[outOff + 11] = model[mOff + 11];
+    out[outOff + 12] = model[mOff + 12] - eye[0];
+    out[outOff + 13] = model[mOff + 13] - eye[1];
+    out[outOff + 14] = model[mOff + 14] - eye[2];
+    out[outOff + 15] = model[mOff + 15];
+    return out;
+  },
+  /** Compose a model matrix directly in camera-relative (RTE) space by computing `pos - eye` in Float64. */
+  fromTRSRTE(pos = null, rot = null, scale = null, quat = null, eye = [0, 0, 0], out = new Float32Array(16)) {
+    const rx = (pos ? (pos[0] ?? 0) : 0) - (eye[0] ?? 0);
+    const ry = (pos ? (pos[1] ?? 0) : 0) - (eye[1] ?? 0);
+    const rz = (pos ? (pos[2] ?? 0) : 0) - (eye[2] ?? 0);
+    return mat4.fromTRS([rx, ry, rz], rot, scale, quat, out);
+  },
+  /** Compute `proj * lookAtRTE(eye, target, up)` in Float64 before storing into `out`. */
+  viewProjRTE(eye, target, up, proj, out = new Float32Array(16)) {
+    const view64 = mat4.lookAtRTE(eye, target, up, new Float64Array(16));
+    return mat4.multiply(proj, view64, out);
+  },
+  /** Compute `viewProjRTE * modelRelativeToEye(model, eye)` in Float64 before storing into `out`. */
+  modelViewProjRTE(model, eye, viewProjRTE, out = new Float32Array(16)) {
+    const rel64 = mat4.modelRelativeToEye(model, eye, new Float64Array(16));
+    return mat4.multiply(viewProjRTE, rel64, out);
   },
   // Singularity is judged relative to the size of the terms, so tiny scales still invert. Singular input gives identity.
   invert(m, out = new Float32Array(16), mOff = 0, outOff = 0) {
@@ -278,6 +355,25 @@ export function quatToEuler(q) {
   ];
 }
 
+/** Extract YXZ Euler angles [rx, ry, rz] directly from a column-major 4x4 affine matrix (handles scale & mirroring). */
+export function matrixToEuler(m, off = 0) {
+  let c0x = m[off], c0y = m[off + 1], c0z = m[off + 2];
+  let c1x = m[off + 4], c1y = m[off + 5], c1z = m[off + 6];
+  let c2x = m[off + 8], c2y = m[off + 9], c2z = m[off + 10];
+  let s0 = Math.hypot(c0x, c0y, c0z);
+  const s1 = Math.hypot(c1x, c1y, c1z);
+  const s2 = Math.hypot(c2x, c2y, c2z);
+  // Mirror sign matches mat4.decompose: flip X column when determinant < 0.
+  const det = c0x * (c1y * c2z - c1z * c2y) + c0y * (c1z * c2x - c1x * c2z) + c0z * (c1x * c2y - c1y * c2x);
+  if (det < 0) s0 = -s0;
+  const r00 = s0 ? c0x / s0 : 1, r10 = s0 ? c0y / s0 : 0, r20 = s0 ? c0z / s0 : 0;
+  const r11 = s1 ? c1y / s1 : 1;
+  const r02 = s2 ? c2x / s2 : 0, r12 = s2 ? c2y / s2 : 0, r22 = s2 ? c2z / s2 : 1;
+  const sinX = clamp(-r12, -1, 1);
+  if (Math.abs(sinX) > 0.999999) return [Math.asin(sinX), Math.atan2(-r20, r00), 0];
+  return [Math.asin(sinX), Math.atan2(r02, r22), Math.atan2(r10, r11)];
+}
+
 // --- Bounds Helpers ---
 export function computeBounds(positions) {
   let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -312,26 +408,23 @@ export function computeBounds(positions) {
   };
 }
 
+/** Transform an AABB by an affine 4x4 matrix using Arvo (1990) (18 multiplies instead of 8-corner 72 multiplies). */
 export function transformBounds(bounds, m) {
   const [x0, y0, z0] = bounds.min;
   const [x1, y1, z1] = bounds.max;
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let ix = 0; ix < 2; ix++) {
-    const x = ix ? x1 : x0;
-    for (let iy = 0; iy < 2; iy++) {
-      const y = iy ? y1 : y0;
-      for (let iz = 0; iz < 2; iz++) {
-        const z = iz ? z1 : z0;
-        const wx = m[0] * x + m[4] * y + m[8] * z + m[12];
-        const wy = m[1] * x + m[5] * y + m[9] * z + m[13];
-        const wz = m[2] * x + m[6] * y + m[10] * z + m[14];
-        if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
-        if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
-        if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
-      }
-    }
-  }
+  let minX = m[12], maxX = m[12];
+  let minY = m[13], maxY = m[13];
+  let minZ = m[14], maxZ = m[14];
+  let a, b;
+  a = m[0] * x0; b = m[0] * x1; if (a < b) { minX += a; maxX += b; } else { minX += b; maxX += a; }
+  a = m[1] * x0; b = m[1] * x1; if (a < b) { minY += a; maxY += b; } else { minY += b; maxY += a; }
+  a = m[2] * x0; b = m[2] * x1; if (a < b) { minZ += a; maxZ += b; } else { minZ += b; maxZ += a; }
+  a = m[4] * y0; b = m[4] * y1; if (a < b) { minX += a; maxX += b; } else { minX += b; maxX += a; }
+  a = m[5] * y0; b = m[5] * y1; if (a < b) { minY += a; maxY += b; } else { minY += b; maxY += a; }
+  a = m[6] * y0; b = m[6] * y1; if (a < b) { minZ += a; maxZ += b; } else { minZ += b; maxZ += a; }
+  a = m[8] * z0; b = m[8] * z1; if (a < b) { minX += a; maxX += b; } else { minX += b; maxX += a; }
+  a = m[9] * z0; b = m[9] * z1; if (a < b) { minY += a; maxY += b; } else { minY += b; maxY += a; }
+  a = m[10] * z0; b = m[10] * z1; if (a < b) { minZ += a; maxZ += b; } else { minZ += b; maxZ += a; }
   const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
   return {
     min: [minX, minY, minZ],

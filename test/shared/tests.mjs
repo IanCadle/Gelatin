@@ -1,5 +1,6 @@
 // Each test is engine neutral: it describes a scene, then checks pixels or state. Returns { ok, why, ...numbers }.
 import { SLOW, Unsupported, W, H, C, Cam, box, sphere, quad, floor, image, isRed, isGreen, isBlue, gpu, raf } from './lib.mjs';
+import { summarize } from '../../bench/stats.mjs';
 import { helmet, runner, robot } from './models.mjs';
 
 const V = (eye, target = [0, 0, 0], o = {}) => new Cam({ eye, target, ...o });
@@ -53,20 +54,74 @@ async function manyLights(E, n) {
 }
 // Cost of one live edit in a 300 object textured scene. Must stay under 16 ms, and the picture must be right.
 async function edit(E, fn, check, extra = []) {
-  const t = noise(256), g = sphere(.3, 32, 24), os = [...extra], ms = []; let how;
+  const t = noise(256), g = sphere(.3, 32, 24), os = [...extra], ms = [], cpuMs = []; let how;
   for (let i = 0; i < 300; i++) os.push(O('o' + i, g, [1, 1, 1], { pos: [i % 20 - 10, (i / 20 | 0) - 7, -6], mat: i < 8 ? { map: t } : {} }));
   await E.scene({ env: flat, objects: os }); E.cam(V([0, 0, 14])); await E.shot(4);
-  for (let i = 0; i < (SLOW ? 2 : 8); i++) { const a = performance.now(); how = await fn(i); E.draw(); await E.device().queue.onSubmittedWorkDone(); ms.push(performance.now() - a); }
-  ms.sort((a, b) => a - b); const s = await E.shot(3), right = check(s), m = ms[ms.length >> 1];
-  return { ok: right && (SLOW || m < 16), ms: +m.toFixed(1), why: `${SLOW ? 'picture checked, speed not judged' : `median ${m.toFixed(1)} ms per edit`} (${how})${right ? '' : ', WRONG PICTURE'}` };
+  for (let i = 0; i < (SLOW ? 2 : 10); i++) {
+    const a = performance.now();
+    how = await fn(i);
+    const c = performance.now() - a;
+    E.draw();
+    await E.device().queue.onSubmittedWorkDone();
+    ms.push(performance.now() - a);
+    cpuMs.push(c);
+  }
+  const s = await E.shot(3), right = check(s), st = summarize(ms), cst = summarize(cpuMs), m = st.median;
+  return {
+    ok: right && (SLOW || m < 16),
+    ms: +m.toFixed(2),
+    iqr: +st.iqr.toFixed(2),
+    p95: +st.p95.toFixed(2),
+    p99: +st.p99.toFixed(2),
+    cpuMs: +cst.median.toFixed(2),
+    why: `${SLOW ? 'picture checked, speed not judged' : `median ${m.toFixed(2)} ms (IQR ${st.iqr.toFixed(2)}, p95 ${st.p95.toFixed(2)}) per edit`} (${how})${right ? '' : ', WRONG PICTURE'}`,
+  };
 }
-async function perf(E, n, fn) {
+// Continuous timed-window throughput measurement in TDR-safe bounded chunks (no every-4th-frame drain bubble).
+async function perf(E, minFrames, fn, { minMs = SLOW ? 0 : 2000, chunkMs = 180, maxChunkFrames = 512 } = {}) {
   const q = E.device().queue;
-  for (const end = performance.now() + 1000; performance.now() < end;) { E.draw(); await q.onSubmittedWorkDone(); } // until the card has raised its clock
-  await q.onSubmittedWorkDone(); let cpu = 0; const t = performance.now();
-  for (let i = 0; i < n; i++) { const a = performance.now(); fn?.(i); E.draw(); cpu += performance.now() - a; if (i % 4 === 3) await q.onSubmittedWorkDone(); }
-  await q.onSubmittedWorkDone(); const ms = (performance.now() - t) / n;
-  return { ok: true, info: true, ms: +ms.toFixed(2), cpu: +(cpu / n).toFixed(2), why: `${ms.toFixed(2)} ms per frame, of which JavaScript ${(cpu / n).toFixed(2)} ms` };
+  for (const end = performance.now() + (SLOW ? 0 : 1000); performance.now() < end;) { fn?.(0); E.draw(); await q.onSubmittedWorkDone(); } // until the card has raised its clock
+  await q.onSubmittedWorkDone();
+  // Quick 2-frame probe to choose a TDR-safe chunk size (~chunkMs per submit drain).
+  const p0 = performance.now();
+  for (let i = 0; i < 2; i++) { fn?.(i); E.draw(); }
+  await q.onSubmittedWorkDone();
+  const probeMs = Math.max(0.05, (performance.now() - p0) / 2);
+  let chunkFrames = Math.max(1, Math.min(maxChunkFrames, Math.floor(chunkMs / probeMs)));
+  if (probeMs > 80) chunkFrames = Math.min(chunkFrames, 4);
+
+  const cpuSamples = [];
+  let totalFrames = 0, totalWallMs = 0, chunks = 0;
+  while (totalFrames < minFrames || totalWallMs < minMs) {
+    const t0 = performance.now();
+    for (let i = 0; i < chunkFrames; i++) {
+      const a = performance.now();
+      fn?.(totalFrames + i);
+      E.draw();
+      cpuSamples.push(performance.now() - a);
+    }
+    await q.onSubmittedWorkDone();
+    totalWallMs += Math.max(0.001, performance.now() - t0);
+    totalFrames += chunkFrames;
+    chunks++;
+    if (totalFrames >= 60000) break;
+  }
+  const ms = totalWallMs / totalFrames;
+  const cpuSt = summarize(cpuSamples);
+  return {
+    ok: true,
+    info: true,
+    frames: totalFrames,
+    chunks,
+    elapsedMs: +totalWallMs.toFixed(1),
+    ms: +ms.toFixed(3),
+    cpu: +cpuSt.mean.toFixed(3),
+    cpuMedian: +cpuSt.median.toFixed(3),
+    cpuIqr: +cpuSt.iqr.toFixed(3),
+    cpuP95: +cpuSt.p95.toFixed(3),
+    cpuP99: +cpuSt.p99.toFixed(3),
+    why: `${ms.toFixed(3)} ms/frame (${totalFrames} frames in ${(totalWallMs / 1000).toFixed(2)}s), JS ${cpuSt.mean.toFixed(3)} ms (p95 ${cpuSt.p95.toFixed(3)})`,
+  };
 }
 // Silhouette of a glTF model: what changes against the same view without it.
 async function model(E, url, o, cam) {
@@ -98,10 +153,10 @@ export const tests = {
     const c = V([0, 0, 2000], [0, 0, 0], { fov: 2, far: 5000 }), s = await go(E, { env: flat, objects: [O('back', quad(40, 40), C.red), O('front', quad(40, 40), C.green, { pos: [0, 0, .5] })] }, c), bad = s.count(isRed), good = s.count(isGreen);
     return { ok: good > 1000 && bad < good * .002, why: `wrong pixels ${bad}, right ${good}` };
   },
-  async far_from_origin(E) { // 100 km out, camera sliding smoothly
+  async far_from_origin(E) { // 100 km out, camera sliding smoothly (intensity-weighted red centroid avoids D3D12 4x MSAA binary-threshold 1 px aliasing even at o=0)
     const o = 1e5, xs = []; await E.scene({ env: flat, objects: [O('a', box(), C.red, { pos: [o, 0, 0] })] });
-    for (let i = 0; i < 12; i++) { const d = i * .004; E.cam(V([o + d, 0, 5], [o + d, 0, 0])); const s = await E.shot(1); let m = 0, n = 0; s.count((r, g, b, x) => { if (isRed(r, g, b)) { m += x; n++; } }); xs.push(m / n); }
-    const st = xs.slice(1).map((v, i) => v - xs[i]), j = Math.max(...st) - Math.min(...st); return { ok: j < 1, why: `step jitter ${j.toFixed(2)} px` };
+    for (let i = 0; i < 12; i++) { const d = i * .004; E.cam(V([o + d, 0, 5], [o + d, 0, 0])); const s = await E.shot(1); let m = 0, n = 0; s.count((r, g, b, x) => { const w = Math.max(0, r - Math.max(g, b)); if (w > 0) { m += x * w; n += w; } }); xs.push(m / n); }
+    const st = xs.slice(1).map((v, i) => v - xs[i]), j = Math.max(...st) - Math.min(...st); return { ok: j < .8, why: `step jitter ${j.toFixed(2)} px` };
   },
   async orthographic(E) {
     await E.scene({ env: dark, objects: [O('a', sphere(1), [0, 0, 0], { mat: { emissive: [1, 0, 0] } })] }); E.cam(V([0, 0, 10], [0, 0, 0], { ortho: 6, far: 50 }));
@@ -236,7 +291,7 @@ export const tests = {
   },
   async device_lost(E) {
     await E.scene({ env: flat, objects: [O('a', sphere(1), C.red)] }); E.cam(V([0, 0, 5])); await E.shot(3); const heard = [], w = console.error, q = console.warn; console.error = console.warn = (...a) => heard.push(a.join(' ').slice(0, 90));
-    E.device().destroy(); await new Promise((r) => setTimeout(r, SLOW ? 6000 : 1500)); let s, err = ''; try { s = await Promise.race([E.shot(3), new Promise((_, r) => setTimeout(() => r(new Error('hangs')), 3000))]); } catch (e) { err = e.message.slice(0, 80); } console.error = w; console.warn = q;
+    if (E.loseDevice) E.loseDevice(); else E.device().destroy(); await new Promise((r) => setTimeout(r, SLOW ? 6000 : 1500)); let s, err = ''; try { s = await Promise.race([E.shot(3), new Promise((_, r) => setTimeout(() => r(new Error('hangs')), 3000))]); } catch (e) { err = e.message.slice(0, 80); } console.error = w; console.warn = q;
     const ok = !!s && isRed(...mid(s)); return { ok, why: ok ? 'recovered by itself' : `no picture; ${err || 'draw returns normally'}; page was told: ${heard[0] ?? 'nothing'}` };
   },
 
@@ -284,6 +339,42 @@ export const tests = {
   // ---------- speed: only with --perf, and only on a graphics card ----------
   async perf_one_ball(E) { await E.scene({ objects: [O('a', sphere(1), C.red)] }); E.cam(V([0, 0, 5])); await E.frames(10); return perf(E, 300); },
   async perf_1000_moving(E) { const g = box(.4, .4, .4), os = []; for (let i = 0; i < 1000; i++) os.push(O('o' + i, g, [rnd(), rnd(), rnd()], { pos: [i % 40 - 20, 0, (i / 40 | 0) - 12] })); await E.scene({ objects: [O('f', floor(60), C.white, { pos: [0, -2, 0] }), ...os] }); E.cam(V([0, 20, 30])); await E.frames(10); return perf(E, 120, (f) => { for (let i = 0; i < 1000; i++) E.move('o' + i, { pos: [i % 40 - 20, Math.sin(f * .1 + i), (i / 40 | 0) - 12] }); }); },
+  async perf_10000_moving(E) { // P-23: 10,000 moving objects
+    const g = box(.35, .35, .35), os = [];
+    for (let i = 0; i < 10000; i++) os.push(O('o' + i, g, [rnd(), rnd(), rnd()], { pos: [i % 100 - 50, 0, (i / 100 | 0) - 50] }));
+    await E.scene({ objects: [O('f', floor(140), C.white, { pos: [0, -2, 0] }), ...os] }); E.cam(V([0, 48, 72])); await E.frames(6);
+    return perf(E, 60, (f) => { for (let i = 0; i < 10000; i++) E.move('o' + i, { pos: [i % 100 - 50, Math.sin(f * .1 + i * .37), (i / 100 | 0) - 50] }); });
+  },
   async perf_256_lights(E) { await manyLights(E, 16); return perf(E, 200); },
-  async perf_first_frame(E, make, stage) { await E.dispose(); stage.replaceChildren(); const t = performance.now(), F = await make(stage); await F.scene({ objects: [O('f', floor(), C.white, { pos: [0, -.1, 0] }), O('a', sphere(1), C.red, { pos: [0, 1, 0] })] }); F.cam(V([0, 3, 8])); await F.frames(1); const ms = performance.now() - t; return { ok: true, info: true, ms: +ms.toFixed(0), why: `${ms.toFixed(0)} ms from mount to first finished frame` }; },
+  // P-16: Time from mount to first finished GPU frame — NO `await raf()` phase jitter!
+  async perf_first_frame(E, make, stage) {
+    await E.dispose(); stage.replaceChildren();
+    const t = performance.now();
+    const F = await make(stage);
+    await F.scene({ objects: [O('f', floor(), C.white, { pos: [0, -.1, 0] }), O('a', sphere(1), C.red, { pos: [0, 1, 0] })] });
+    F.cam(V([0, 3, 8]));
+    await F.firstFrame();
+    const ms = performance.now() - t;
+    return { ok: true, info: true, ms: +ms.toFixed(2), why: `${ms.toFixed(2)} ms from mount to first finished frame (no rAF jitter)` };
+  },
+  // P-27: Moving object under TAA on a high-contrast textured background (fixes black-bg blind spot of taa_moving_object).
+  async perf_taa_moving_textured(E, make, stage) {
+    await E.dispose(); stage.replaceChildren();
+    const checker = image(256, 256, (x, y) => ((x >> 4) ^ (y >> 4)) & 1 ? [210, 215, 225, 255] : [45, 58, 78, 255]);
+    const c = V([0, 0, 8]), A = await make(stage, { taa: true });
+    // Capture reference textured background without the moving sphere
+    await A.scene({ env: flat, objects: [O('bg', quad(14, 9), [1, 1, 1], { pos: [0, 0, -2], mat: { map: checker } })] });
+    A.cam(c); const bgRef = await A.shot(12);
+    await reset(A, { env: flat, objects: [O('bg', quad(14, 9), [1, 1, 1], { pos: [0, 0, -2], mat: { map: checker } }), O('a', sphere(.6), [0, 0, 0], { pos: [-3, 0, 0], mat: { emissive: [1, 0, 0] } })] });
+    A.cam(c); await A.shot(12);
+    for (let i = 0; i < 24; i++) { A.move('a', { pos: [-3 + i * .2, 0, 0] }); A.draw(); await raf(); }
+    const s = await A.shot(0), x = c.project([1.6, 0, 0]);
+    const ghostPixels = s.count((r, g, b, X, Y) => {
+      if (Math.hypot(X - x[0], Y - x[1]) <= 42) return false;
+      const o = (Y * W + X) * 4;
+      return Math.max(Math.abs(r - bgRef.d[o]), Math.abs(g - bgRef.d[o + 1]), Math.abs(b - bgRef.d[o + 2])) > 24;
+    });
+    const timing = await perf(A, 120, (f) => { A.move('a', { pos: [-3 + ((f % 48) * .125), 0, 0] }); });
+    return { ...timing, ghostPixels, why: `${timing.ms.toFixed(3)} ms/frame, ${ghostPixels} ghost pixels on textured background` };
+  },
 };

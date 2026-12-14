@@ -84,7 +84,7 @@ test('shader: one function moves and wraps UVs, and a clamped texture never show
 // --- both fallbacks ---
 
 const W = 64, H = 48;
-const looking = (eye = [0, 0, 4], target = [0, 0, 0]) => new OrbitCameraController({ eye, target, fovDeg: 45, far: 100 }).getCameraState(W / H);
+const looking = (eye = [0, 0, 4], target = [0, 0, 0], far = 100) => new OrbitCameraController({ eye, target, fovDeg: 45, far }).getCameraState(W / H);
 
 /** A WebGL 2 context that draws nothing and keeps what it was told: every draw with its uniforms, vertex array and buffers. */
 function fakeCanvas() {
@@ -98,10 +98,11 @@ function fakeCanvas() {
       return p.names.length;
     },
     getActiveUniform: (p, i) => ({ name: p.names[i] }), getUniformLocation: (p, name) => ({ p, name }), useProgram: (p) => { program = p; },
-    createBuffer: () => ({ id: ++n }), createVertexArray: () => ({ id: ++n, at: {} }), createTexture: () => ({ id: ++n }), bindVertexArray: (v) => { vao = v; },
+    createBuffer: () => ({ id: ++n }), createVertexArray: () => ({ id: ++n, at: {}, off: {} }), createTexture: () => ({ id: ++n }), bindVertexArray: (v) => { vao = v; },
     bindBuffer: (target, b) => { if (target === 'ARRAY_BUFFER') arrayBuffer = b; }, bufferData: (target, data) => { if (target === 'ARRAY_BUFFER') arrayBuffer.data = data.slice(); },
-    bufferSubData: (target, _, data) => { arrayBuffer.data = data.slice(); }, vertexAttribPointer: (at) => { vao.at[at] = arrayBuffer; }, isContextLost: () => false,
-    getExtension: () => null, drawElements: () => draws.push({ program, vao, ...program.values }), drawElementsInstanced: () => draws.push({ program, vao, instanced: true, ...program.values }),
+    bufferSubData: (target, _, data) => { arrayBuffer.data = data.slice(); }, vertexAttribPointer: (at, _sz, _t, _n, _s, off = 0) => { vao.at[at] = arrayBuffer; vao.off[at] = off; }, isContextLost: () => false,
+    getExtension: () => null, drawElements: () => draws.push({ program, vao, ...program.values }),
+    drawElementsInstanced: (_m, _c, _t, _o, count = 0) => draws.push({ program, vao, instanced: true, count, batchOff: vao?.off?.[4] ?? 0, batchData: vao?.at?.[4]?.data, ...program.values }),
   };
   canvas.getContext = () => new Proxy({}, {
     get: (_, key) => {
@@ -111,6 +112,19 @@ function fakeCanvas() {
     },
   });
   return Object.assign(canvas, { draws, calls });
+}
+
+/** True when a recorded WebGL 2 draw call (individual or auto-instanced) covers `o`. */
+function drawMatches(d, o) {
+  if (d.pid === o.pickId) return true;
+  if (!d.instanced || d.pid !== 0 || !d.batchData) return false;
+  const p = o.transform?.pos ?? (o.matrix?.length === 16 ? [o.matrix[12], o.matrix[13], o.matrix[14]] : [0, 0, 0]);
+  const base = d.batchOff >> 2;
+  for (let i = 0; i < d.count; i++) {
+    const k = base + i * 16;
+    if (Math.abs(d.batchData[k + 12] - p[0]) < 1e-4 && Math.abs(d.batchData[k + 13] - p[1]) < 1e-4 && Math.abs(d.batchData[k + 14] - p[2]) < 1e-4) return true;
+  }
+  return false;
 }
 
 /** Both fallbacks showing a scene. `colours()` tells the material colour each object was drawn with. */
@@ -128,7 +142,7 @@ async function both(make, each) {
       r.render(camera, 0);
       for (const o of scene.objects) {
         if (canvas) {
-          const d = canvas.draws.find((x) => x.pid === o.pickId);
+          const d = canvas.draws.find((x) => drawMatches(x, o));
           if (d) seen[o.id] = Array.from(d.M.slice(0, 3), (v) => Number(v.toFixed(2)));
         } else {
           const i = r.frame.pickIds.indexOf(o.pickId);
@@ -172,8 +186,11 @@ test('fallbacks: adding, moving, reshaping and removing an object all show', () 
   const extra = { id: 'extra', mesh: geom.sphere(0.4), material: { color: BLUE }, transform: { pos: [0, 1, 0] }, pickId: 77 };
   assert.equal(r.addObject(extra), true);
   assert.deepEqual(colours().extra, BLUE);
+  r.updateTransform('extra', { pos: [0, 0.5, 0] });
+  assert.deepEqual(colours().extra, BLUE);
+  if (canvas) assert.equal(canvas.draws.find((d) => d.pid === 77).W[13], 0.5);
   r.updateTransform('extra', { pos: [0, 100, 0] });
-  if (canvas) { colours(); assert.equal(canvas.draws.find((d) => d.pid === 77).W[13], 100); } else assert.equal(colours().extra, undefined);
+  assert.equal(colours().extra, undefined);
   assert.equal(r.setMesh('left', geom.sphere(0.5)), true);
   assert.equal(r.removeObject('extra'), true);
   assert.deepEqual(Object.keys(colours()), ['left', 'right']);
@@ -182,13 +199,16 @@ test('fallbacks: adding, moving, reshaping and removing an object all show', () 
   assert.match(list.join(), /Unknown object "lef+t+".*Did you mean "left"/);
 }));
 
-test('fallbacks: say once what they leave out, whether it comes with the scene or later', () => both(() => createScene('studio'), ({ backend, r }) => {
+test('fallbacks: say once what they leave out, whether it comes with the scene or later', () => both(() => createScene('studio'), async ({ backend, r }) => {
   const title = backend === 'webgl2' ? 'WebGL 2' : 'software', sc = twins();
   sc.materials[0].normalTexture = { rgba: new Uint8Array(4), width: 1, height: 1 };
   sc.addLight({ type: 'point', pos: [0, 1, 0] });
-  const { list } = warnings(() => { r.setScene(sc); r.setScene(sc); r.updateMaterial('paint', { triplanar: true }); r.setHDRI('sky.hdr'); r.setTAA(true); r.setEnvironment({ bloomStrength: 0.4 }); });
-  for (const name of ['normalTexture', 'lights', 'triplanar', 'hdri', 'taa', 'bloomStrength']) assert.equal(list.filter((m) => m.includes(title) && m.includes(`"${name}"`)).length, 1, name);
-  assert.equal(list.length, 6, list.join('\n'));
+  const hdri = { width: 2, height: 1, data: new Float32Array(8).fill(1) };
+  const { list } = warnings(() => { r.setScene(sc); r.setScene(sc); r.updateMaterial('paint', { triplanar: true }); r.setHDRI(hdri); r.setTAA(true); r.setEnvironment({ bloomStrength: 0.4 }); });
+  await r.whenHdriReady?.();
+  const expected = backend === 'webgl2' ? ['triplanar', 'taa', 'bloomStrength'] : ['normalTexture', 'lights', 'triplanar', 'hdri', 'taa', 'bloomStrength'];
+  for (const name of expected) assert.equal(list.filter((m) => m.includes(title) && m.includes(`"${name}"`)).length, 1, name);
+  assert.equal(list.length, expected.length, list.join('\n'));
 }));
 
 test('fallbacks: an unknown AOV name is refused, with the list', () => both(twins, ({ r }) => {
@@ -236,7 +256,7 @@ test('webgl2: the sun shadow covers the wide area of the WebGPU renderer, for a 
   sc.add('far', sc.objects[0].mesh, 0, { pos: [400, 0, 0] });
   const { r, canvas } = await webgl2(sc);
   for (const [eye, range] of [[[0, 0, 4], 0], [[0, 90, 160], 0], [[0, 0, 4], 12]]) {
-    const camera = looking(eye);
+    const camera = looking(eye, [0, 0, 0], 500);
     r.setEnvironment({ shadowRange: range });
     canvas.draws.length = 0;
     r.render(camera, 0);
@@ -264,7 +284,7 @@ async function webgl2(scene, time = 0, camera = looking()) {
   await r.init(canvas);
   r.setScene(scene);
   r.render(camera, time);
-  return { canvas, r, camera, drawn: (id) => canvas.draws.filter((d) => d.pid === scene.objects.concat(scene.scatterLayers).find((o) => o.id === id).pickId) };
+  return { canvas, r, camera, drawn: (id) => { const o = scene.objects.concat(scene.scatterLayers).find((x) => x.id === id); return canvas.draws.filter((d) => drawMatches(d, o)); } };
 }
 
 test('webgl2: morphing one object leaves the others that share its mesh alone', async () => {

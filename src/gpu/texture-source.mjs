@@ -1,5 +1,7 @@
-// What a texture setting points at: an address, bytes, pixels, an image element or a GPU texture. It is apart from the baker, whose
-// shaders a page without WebGPU should not download.
+// What a texture setting points at: an address, bytes, pixels, compressed KTX2 blocks, an image element or a GPU texture.
+// Kept apart from the baker so a page without WebGPU or textures never downloads baker shaders.
+import { warnOnce } from '../core/index.mjs';
+
 const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
 const isGpuTex = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
 const toU8 = (v) => {
@@ -52,13 +54,12 @@ export function sniffImageDimensions(bytes) {
 const KTX2 = 'a KTX2 picture can only be shown from a GLB, loaded with loadGLB(file, { ktx2Transcoder })';
 
 /**
- * The picture behind a material's texture slot, in one form for every renderer: pixels (`rgba`), a `bitmap` to copy, a `gpuTexture`,
- * or a file to decode (`bytes`, which can be a Blob, or `url`). `key` is the same for everything that uses the same picture.
- * Null when there is none to be had, after `refuse` is told why.
+ * The picture behind a material's texture slot, in one form for every renderer: pixels (`rgba`), native compressed blocks
+ * (`compressed` + `gpuFormat` + `mipLevels`), a `bitmap` to copy, a `gpuTexture`, or a file to decode (`bytes` or `url`).
  */
 export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(`A material's texture is left out: ${why}.`)) {
   const no = (why) => { refuse(why); return null; };
-  const source = (key, parts) => ({ bitmap: null, rgba: null, bytes: null, gpuTexture: null, url: null, width: 0, height: 0, key, ...parts });
+  const source = (key, parts) => ({ bitmap: null, rgba: null, bytes: null, gpuTexture: null, url: null, compressed: false, gpuFormat: null, mipLevels: null, width: 0, height: 0, key, ...parts });
   const listed = (entry, name) => (entry && entry !== ref ? resolveExternalTexSource(entry, scene, refuse) : no(`the scene has no ${name}`));
   const textureAt = (i) => listed(scene?.textures?.[i] ?? scene?.images?.[i], `texture ${i}`);
   const web = (url) => (url ? source(`url:${url}`, { url }) : no('its URL is empty'));
@@ -86,6 +87,14 @@ export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(
   const pixels = ref.rgba ?? (ref.width > 0 && ref.height > 0 ? ref.data : null), bytes = ref.bytes ?? ref.data, url = ref.url ?? ref.uri;
   const found = () => {
     if (isGpuTex(ref.texture)) return source(ref.texture, { gpuTexture: ref.texture, width: ref.texture.width, height: ref.texture.height });
+    // Policy R1 native block-compressed KTX2 passthrough (optional rgba baseline fallback attached when available).
+    if (ref.compressed && ref.gpuFormat && Array.isArray(ref.mipLevels) && ref.mipLevels.length > 0 && ref.width > 0 && ref.height > 0) {
+      const rgba = pixels ? toU8(pixels) : null;
+      return source(ref.mipLevels[0]?.data ?? ref.mipLevels[0] ?? ref, {
+        compressed: true, gpuFormat: String(ref.gpuFormat), mipLevels: ref.mipLevels,
+        rgba, width: ref.width | 0, height: ref.height | 0,
+      });
+    }
     if (pixels) {
       const rgba = toU8(pixels), width = ref.width | 0, height = ref.height | 0, needs = width * height * 4;
       if (!rgba) return no('its pixels are not bytes: give a Uint8Array with red, green, blue and alpha from 0 to 255');

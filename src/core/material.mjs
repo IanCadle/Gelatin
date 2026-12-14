@@ -78,19 +78,28 @@ const oneOf = (value, names, where, code = 'INVALID_NAME') => {
   return null;
 };
 
+const ALPHA_MODES = /* @__PURE__ */ Object.freeze(['OPAQUE', 'MASK', 'BLEND']);
+
 /**
  * The layer a material is drawn in. First match wins: an explicit `layer`; transmission above 0.05 is glass;
  * `alphaMode`; an `alphaCutoff` above 0 is cutout; opacity (or colour alpha) below 1 is see-through; otherwise opaque.
  */
 export function materialLayer(desc, report = null) {
-  const m = desc ?? {}, at = places(m, report);
-  const layer = oneOf(m.layer, RENDER_LAYERS, at('layer'), 'INVALID_LAYER');
-  if (layer) return layer;
+  const m = desc ?? {};
+  if (m.layer != null) {
+    if (RENDER_LAYERS.includes(m.layer)) return m.layer;
+    oneOf(m.layer, RENDER_LAYERS, places(m, report)('layer'), 'INVALID_LAYER');
+  }
   if (m.transmission > 0.05) return 'glass';
-  const mode = oneOf(m.alphaMode, ['OPAQUE', 'MASK', 'BLEND'], at('alphaMode'));
-  if (mode) return mode === 'MASK' ? 'cutout' : mode === 'BLEND' ? 'wboit' : 'opaque';
+  if (m.alphaMode != null) {
+    if (m.alphaMode === 'MASK') return 'cutout';
+    if (m.alphaMode === 'BLEND') return 'wboit';
+    if (m.alphaMode === 'OPAQUE') return 'opaque';
+    oneOf(m.alphaMode, ALPHA_MODES, places(m, report)('alphaMode'));
+  }
   if (m.alphaCutoff > 0) return 'cutout';
-  return (m.opacity ?? parseColorAlpha(m.color) ?? 1) < 1 ? 'wboit' : 'opaque';
+  const alpha = m.opacity ?? parseColorAlpha(m.color) ?? 1;
+  return alpha < 1 ? 'wboit' : 'opaque';
 }
 
 const ANISO_MODES = { radial: 1, sunburst: 1, lathe: 2, cylindrical: 2, ring: 2 };

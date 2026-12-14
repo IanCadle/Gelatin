@@ -3,8 +3,15 @@ import { Shot, Unsupported, W, H, raf } from './lib.mjs';
 export async function make(stage, o = {}) {
   const T = await import('three/webgpu'), X = await import('three/tsl');
   const canvas = document.createElement('canvas'); stage.append(canvas);
-  const r = new T.WebGPURenderer({ canvas, antialias: !o.taa }); r.setPixelRatio(1); r.setSize(W, H, false); r.toneMapping = T.AgXToneMapping; r.shadowMap.enabled = true; await r.init();
+  const r = new T.WebGPURenderer({ canvas, antialias: !o.taa, ...(o.device ? { device: o.device } : {}) }); r.setPixelRatio(1); r.setSize(W, H, false); r.toneMapping = T.AgXToneMapping; r.shadowMap.enabled = true; await r.init();
   const s = new T.Scene(), e = { name: 'three', r, s, T, by: new Map() }; let cam, draw = () => r.render(s, cam);
+  const stepFrame = () => {
+    if (r._nodes?.nodeFrame) {
+      r._nodes.nodeFrame.update();
+      r.info.frame = r._nodes.nodeFrame.frameId;
+    }
+    draw();
+  };
   const tex = (i, srgb) => { if (i.url) return new T.TextureLoader().loadAsync(i.url).then((t) => (t.colorSpace = 'srgb', t)); const t = new T.DataTexture(i.rgba, i.width, i.height); if (srgb) t.colorSpace = 'srgb'; t.wrapS = t.wrapT = T.RepeatWrapping; t.magFilter = T.LinearFilter; t.minFilter = T.LinearMipmapLinearFilter; t.generateMipmaps = true; t.anisotropy = 8; t.flipY = true; t.needsUpdate = true; return t; };
   const geo = (m) => { if (m.three) return m.three; const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(m.P, 3)); g.setAttribute('normal', new T.Float32BufferAttribute(m.N, 3)); g.setAttribute('uv', new T.Float32BufferAttribute(m.U, 2)); g.setIndex(new T.Uint32BufferAttribute(m.I, 1)); return m.three = g; };
   const mat = async (m) => { const q = m.glass ? new T.MeshPhysicalNodeMaterial({ transmission: 1, ior: 1.01, thickness: .05, roughness: 0 }) : new T.MeshStandardNodeMaterial({ roughness: m.rough ?? .8, metalness: m.metal ?? 0 }); if (!m.glass) q.color.setRGB(...(m.color ?? [.8, .8, .8])); if (m.emissive) q.emissive.setRGB(...m.emissive); if (m.map) q.map = await tex(m.map, true); if (m.normalMap) q.normalMap = await tex(m.normalMap); if (m.alphaCutoff) q.alphaTest = m.alphaCutoff; if (m.opacity !== undefined) { q.transparent = true; q.opacity = m.opacity; } if (m.doubleSided) q.side = T.DoubleSide; return q; };
@@ -22,9 +29,11 @@ export async function make(stage, o = {}) {
     },
     cam(c) { e.c = c; const a = W / H; cam = c.ortho ? new T.OrthographicCamera(-c.ortho / 2 * a, c.ortho / 2 * a, c.ortho / 2, -c.ortho / 2, c.near, c.far) : new T.PerspectiveCamera(c.fov, a, c.near, c.far); cam.up.set(...c.up); cam.position.set(...c.eye); cam.lookAt(...c.target); cam.updateMatrixWorld(); e.camera = cam;
       if (o.taa && !e.pp) e.pp = import('three/addons/tsl/display/TRAANode.js').then(({ traa }) => { const p = new T.RenderPipeline(r), sp = X.pass(s, cam); sp.setMRT(X.mrt({ output: X.output, velocity: X.velocity })); p.outputNode = traa(sp.getTextureNode('output'), sp.getTextureNode('depth'), sp.getTextureNode('velocity'), cam); draw = () => p.render(); }); },
-    draw() { draw(); },
-    async frames(n = 3) { await e.pp; for (let i = 0; i < n; i++) { draw(); await raf(); } await r.backend.device.queue.onSubmittedWorkDone(); },
-    async shot(n = 3) { await e.frames(n); draw(); const c = new OffscreenCanvas(W, H), x = c.getContext('2d'); x.drawImage(canvas, 0, 0, W, H); return new Shot(x.getImageData(0, 0, W, H).data); },
+    draw() { stepFrame(); },
+    /** Draws one frame and waits directly for GPU completion without `await raf()` phase jitter (for P-16). */
+    async firstFrame() { await e.pp; stepFrame(); await r.backend.device.queue.onSubmittedWorkDone(); },
+    async frames(n = 3) { await e.pp; for (let i = 0; i < n; i++) { stepFrame(); await raf(); } await r.backend.device.queue.onSubmittedWorkDone(); },
+    async shot(n = 3) { await e.frames(n); stepFrame(); const c = new OffscreenCanvas(W, H), x = c.getContext('2d'); x.drawImage(canvas, 0, 0, W, H); return new Shot(x.getImageData(0, 0, W, H).data); },
     move(id, t) { put(e.by.get(id), t); }, moveById(id, t) { put(e.by.get(id), t); return true; },
     color(id, c) { e.by.get(id).material.color.setRGB(...c); }, async add(x) { await add(x); return 'scene.add'; },
     async remove(id) { const m = e.by.get(id); s.remove(m); m.geometry.dispose(); m.material.dispose(); e.by.delete(id); return 'scene.remove'; },

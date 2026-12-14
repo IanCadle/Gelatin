@@ -5,12 +5,101 @@
  * `attributes` (`[curvature, cavityAO, windFactor, thickness]`).
  */
 
-import type { Bounds, GearMeta, MeshData, MorphTarget, NumericArray, SourceTag, Vec2, Vec3Input } from './core.js';
+import type { Bounds, GearMeta, MeshData, MorphTarget, NumericArray, SourceTag, Vec2, Vec3, Vec3Input } from './core.js';
 
 export type Point2D = readonly [number, number] | readonly number[] | { x?: number; r?: number; y?: number };
+export type UvMode = 'unit' | 'metric';
+export type BoxFaceName = '+x' | '-x' | '+y' | '-y' | '+z' | '-z' | 'right' | 'left' | 'top' | 'bottom' | 'front' | 'back';
+
+export interface ComputeNormalsOptions {
+  weighting?: 'angle' | 'area';
+  creaseAngleDeg?: number;
+  split?: boolean;
+}
 
 export interface SurfaceDerivativesOptions {
   overwriteExisting?: boolean;
+  principalCurvature?: boolean;
+}
+
+export interface PrincipalCurvatureResult {
+  k1: Float32Array;
+  k2: Float32Array;
+  mean: Float32Array;
+  gaussian: Float32Array;
+  dir1: Float32Array;
+  dir2: Float32Array;
+}
+
+export interface ValidateMeshOptions {
+  requireWatertight?: boolean;
+  allowDegenerate?: boolean;
+}
+
+export interface ValidateMeshStats {
+  vertexCount: number;
+  triangleCount: number;
+  degenerateTriangles: number;
+  invertedNormals: number;
+  nonManifoldEdges: number;
+  openBorderEdges: number;
+  unreferencedVertices: number;
+  duplicateVertices: number;
+  isWatertight: boolean;
+}
+
+export interface ValidateMeshResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  stats: ValidateMeshStats;
+}
+
+export interface PrimitiveOptions {
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
+}
+
+export interface BevelBoxOptions extends PrimitiveOptions {
+  omitFaces?: readonly BoxFaceName[];
+}
+
+export interface PanelOptions extends PrimitiveOptions {
+  segX?: number;
+  segY?: number;
+  facing?: '+z' | '-z' | '+x' | '-x' | '+y' | '-y';
+  doubleSided?: boolean;
+}
+
+export interface GridOptions extends PrimitiveOptions {
+  wrapU?: boolean;
+  wrapV?: boolean;
+}
+
+export interface MeshBuilderBuildOptions {
+  computeDerivatives?: boolean;
+  computeNormals?: boolean;
+  uvMode?: UvMode;
+}
+
+/** High-throughput geometric-growth typed-array mesh builder for stamping thousands of meshes without GC churn. */
+export declare class MeshBuilder {
+  constructor(initialVerts?: number, initialIndices?: number);
+  readonly vertexCount: number;
+  readonly indexCount: number;
+  readonly triangleCount: number;
+  reserve(vertCount: number, indexCount?: number): this;
+  addVertex(
+    x: number, y: number, z: number,
+    nx?: number, ny?: number, nz?: number,
+    u?: number, v?: number,
+    curv?: number, ao?: number, wind?: number, thick?: number,
+  ): number;
+  addTriangle(a: number, b: number, c: number): this;
+  addQuad(a: number, b: number, c: number, d: number): this;
+  addMesh(mesh: MeshData, matrix?: NumericArray | null): this;
+  clear(): this;
+  build(opts?: MeshBuilderBuildOptions): MeshData;
 }
 
 export interface BuildMeshDataOptions {
@@ -35,6 +124,8 @@ export interface LatheOptions {
   creaseAngleDeg?: number;
   phiStart?: number;
   phiLength?: number;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
 }
 
 export interface Extrude2DOptions {
@@ -43,6 +134,8 @@ export interface Extrude2DOptions {
   holes?: readonly (readonly Point2D[])[];
   centerZ?: boolean;
   axis?: 'z' | 'y';
+  creaseAngleDeg?: number;
+  uvMode?: UvMode;
   computeDerivatives?: boolean;
 }
 
@@ -52,6 +145,40 @@ export interface LoftSplineOptions {
   capStart?: boolean;
   capEnd?: boolean;
   creaseAngleDeg?: number;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
+}
+
+export interface PathFrame {
+  pos: Vec3;
+  tangent: Vec3;
+  normal: Vec3;
+  binormal: Vec3;
+  t: number;
+  arcLength: number;
+}
+
+export interface SamplePathFramesOptions {
+  closed?: boolean;
+  smooth?: boolean;
+  subdivisions?: number;
+  upHint?: Vec3Input;
+}
+
+export interface SweepOptions {
+  closed?: boolean;
+  profileClosed?: boolean;
+  capStart?: boolean;
+  capEnd?: boolean;
+  smooth?: boolean;
+  subdivisions?: number;
+  miterLimit?: number;
+  creaseAngleDeg?: number;
+  scaleFn?: ((t: number, segmentIndex: number) => number | readonly [number, number]) | null;
+  twistFn?: ((t: number, segmentIndex: number) => number) | null;
+  upHint?: Vec3Input;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
 }
 
 export interface TubeSplineOptions {
@@ -65,6 +192,36 @@ export interface TubeSplineOptions {
   subdivisions?: number;
   /** Longest corner stretch, as a multiple of the radius (default 3.5). */
   miterLimit?: number;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
+}
+
+export interface OffsetPolygonOptions {
+  join?: 'miter' | 'round' | 'square' | 'bevel';
+  miterLimit?: number;
+  arcTolerance?: number;
+  multi?: boolean;
+}
+
+export interface ConvexHull3DOptions {
+  mergeCoplanar?: boolean;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
+}
+
+export interface VoronoiFractureOptions {
+  seed?: number | string;
+  uvMode?: UvMode;
+  computeDerivatives?: boolean;
+  minVolume?: number;
+}
+
+export interface VoronoiShard {
+  mesh: MeshData;
+  site: Vec3;
+  center: Vec3;
+  volume: number;
+  index: number;
 }
 
 export interface InvoluteGearOptions {
@@ -126,12 +283,22 @@ export type TerrainAttributeInput =
   | ((x: number, z: number, index: number) => number)
   | null;
 
+export type TerrainHoleSpec =
+  | { minX: number; maxX: number; minZ: number; maxZ: number }
+  | { x: number; z: number; width: number; depth: number }
+  | { polygon: readonly Point2D[] }
+  | readonly Point2D[]
+  | ((x: number, z: number) => boolean);
+
 export interface TerrainMeshOptions {
   size?: number;
   side?: number;
   /** Without a moisture map, ground within 4 units above this height is shaded as wet (default 0). */
   waterLevel?: number;
   uvTile?: number;
+  uvMode?: UvMode;
+  holes?: readonly TerrainHoleSpec[];
+  computeDerivatives?: boolean;
 }
 
 export type Text3DAlign = 'left' | 'center' | 'right';
@@ -160,7 +327,7 @@ export interface Text3DOptions {
   centerZ?: boolean;
 }
 
-export declare function computeNormals(positions: NumericArray, indices: NumericArray): Float32Array;
+export declare function computeNormals(positions: NumericArray, indices: NumericArray, opts?: ComputeNormalsOptions): Float32Array;
 export declare function computeSurfaceDerivatives(
   positions: NumericArray,
   normals: NumericArray | null,
@@ -168,30 +335,63 @@ export declare function computeSurfaceDerivatives(
   existingAttrs?: NumericArray | null,
   opts?: SurfaceDerivativesOptions,
 ): Float32Array;
+export declare function computePrincipalCurvature(
+  positions: NumericArray,
+  normals: NumericArray | null,
+  indices: NumericArray,
+): PrincipalCurvatureResult;
+export declare function validate(mesh: MeshData, opts?: ValidateMeshOptions): ValidateMeshResult;
 export declare function mergeMeshes(meshes: readonly (MeshData | null | undefined)[]): MeshData;
 export declare function transformMesh(mesh: MeshData, matrix: NumericArray): MeshData;
 
 /** Escape hatch for arbitrary raw vertex/index buffers with automatic normals, UVs, and curvature/AO. */
 export declare function raw(opts: BuildMeshDataOptions): MeshData;
 /** Analytical filleted/beveled box with watertight corners and exact edge curvature. */
-export declare function bevelBox(w?: number, h?: number, d?: number, bevel?: number, bevelSegs?: number): MeshData;
+export declare function bevelBox(w?: number, h?: number, d?: number, bevel?: number, bevelSegs?: number, opts?: BevelBoxOptions): MeshData;
 /** UV sphere centered at origin with analytical unit normals. */
-export declare function sphere(r?: number, widthSegs?: number, heightSegs?: number): MeshData;
+export declare function sphere(r?: number, widthSegs?: number, heightSegs?: number, opts?: PrimitiveOptions): MeshData;
 /** Cylinder, frustum, or cone along Y with optional beveled rims. */
-export declare function cylinder(rTop?: number, rBot?: number, h?: number, segs?: number, bevel?: number): MeshData;
+export declare function cylinder(rTop?: number, rBot?: number, h?: number, segs?: number, bevel?: number, opts?: PrimitiveOptions): MeshData;
 /** Torus in the XZ plane (axis along Y) with analytical curvature and inner-ring cavity AO. */
-export declare function torus(majorR?: number, minorR?: number, majorSegs?: number, minorSegs?: number): MeshData;
+export declare function torus(majorR?: number, minorR?: number, majorSegs?: number, minorSegs?: number, opts?: PrimitiveOptions): MeshData;
 /** Horizontal XZ plane centered at origin facing `+Y`. */
-export declare function plane(w?: number, d?: number, segX?: number, segZ?: number): MeshData;
+export declare function plane(w?: number, d?: number, segX?: number, segZ?: number, opts?: PrimitiveOptions): MeshData;
+/** Vertical or axis-oriented rectangular panel centered at origin with upright UVs. */
+export declare function panel(width?: number, height?: number, opts?: PanelOptions): MeshData;
+/** Parametric `(u, v) => [x, y, z]` surface grid with optional seam wrapping and metric UVs. */
+export declare function grid(
+  uSegs?: number,
+  vSegs?: number,
+  fn?: (u: number, v: number) => Vec3Input,
+  opts?: GridOptions,
+): MeshData;
 
 /** Axis-symmetric surface of revolution around Y with crease splitting and arc-length UVs. */
 export declare function lathe(profile2D: readonly Point2D[], segs?: number, opts?: LatheOptions): MeshData;
-/** Extrude a 2D polygon with optional holes and quarter-circle bevels. */
+/** Extrude a 2D polygon with optional holes and quarter-circle bevels (Earcut + Lawson CDT caps). */
 export declare function extrude2D(points2D: readonly Point2D[], depth?: number, opts?: Extrude2DOptions): MeshData;
 /** Loft a smooth 3D mesh through a sequence of cross-section rings. */
 export declare function loftSpline(rings3D: readonly (readonly Vec3Input[])[], opts?: LoftSplineOptions): MeshData;
-/** Sweep a circular tube along a 3D path using twist-free parallel transport (Bishop) frames. */
+/** Sample Wang (2008) double-reflection rotation-minimizing frames (RMF) along a 3D path. */
+export declare function samplePathFrames(pathPoints3D: readonly Vec3Input[], opts?: SamplePathFramesOptions): PathFrame[];
+/** Sweep a circular tube along a 3D path using twist-free parallel transport frames. */
 export declare function tubeSpline(pathPoints3D: readonly Vec3Input[], radius?: number, opts?: TubeSplineOptions): MeshData;
+/** Sweep an arbitrary 2D cross-section profile along a 3D path with miter/bevel joins, scale, and twist. */
+export declare function sweep(profile2D: readonly Point2D[], pathPoints3D: readonly Vec3Input[], opts?: SweepOptions): MeshData;
+/** Signed area of a 2D polygon (positive for CCW winding). */
+export declare function polygonArea(points2D: readonly Point2D[]): number;
+/** Returns true when 2D point `pt` lies inside `polygon` and outside every ring in optional `holes`. */
+export declare function pointInPolygon(pt: Point2D, polygon: readonly Point2D[], holes?: readonly (readonly Point2D[])[] | null): boolean;
+/** Clipper2-style 2D polygon offsetting with miter/round/square/bevel joins and self-intersection cleanup. */
+export declare function offsetPolygon(pts: readonly Point2D[], delta: number, opts?: OffsetPolygonOptions & { multi?: false }): Vec2[];
+export declare function offsetPolygon(pts: readonly Point2D[], delta: number, opts: OffsetPolygonOptions & { multi: true }): Vec2[][];
+export declare function offsetPolygon(pts: readonly Point2D[], delta: number, opts?: OffsetPolygonOptions): Vec2[] | Vec2[][];
+/** Clip a (possibly concave) 2D polygon against the positive half-plane of `(lineOrigin, lineDir)`. */
+export declare function clipPolygonByLine(pts: readonly Point2D[], lineOrigin: Point2D, lineDir: Point2D): Vec2[][];
+/** Watertight 3D convex hull solid via Quickhull with coplanar face merging. */
+export declare function convexHull3D(points: NumericArray | readonly Vec3Input[], opts?: ConvexHull3DOptions): MeshData;
+/** Watertight 3D Voronoi half-space fracture splitting `mesh` into CDT-capped shards around `sites`. */
+export declare function voronoiFracture(mesh: MeshData, sites: number | readonly Vec3Input[], opts?: VoronoiFractureOptions): VoronoiShard[];
 /** Generate a precision ISO/AGMA involute spur gear in the XZ plane with spokes, bore, bevels, and `gearMeta`. */
 export declare function involuteGear(opts?: InvoluteGearOptions): InvoluteGearMeshData;
 
@@ -202,7 +402,7 @@ export declare function involuteGear(opts?: InvoluteGearOptions): InvoluteGearMe
 export declare function sdfMesh(sdfFn: (x: number, y: number, z: number) => number, opts?: SdfMeshOptions): MeshData;
 /** Turn a list of shapes into one SDF, for `sdfMesh(sdfFromOps(shapes), opts)`. Throws on an unknown name, key or bad size. */
 export declare function sdfFromOps(ops: readonly SdfShape[]): (x: number, y: number, z: number) => number;
-/** Build an attribute-rich terrain mesh from a square heightfield with optional moisture and curvature maps. */
+/** Build an attribute-rich terrain mesh from a square heightfield with optional moisture, curvature, and hole cutouts. */
 export declare function terrainMesh(
   heightfield: NumericArray,
   moisture?: TerrainAttributeInput,
@@ -216,6 +416,9 @@ export declare function text3D(text: string, opts?: Text3DOptions): MeshData;
 export declare const geom: {
   readonly computeNormals: typeof computeNormals;
   readonly computeSurfaceDerivatives: typeof computeSurfaceDerivatives;
+  readonly computePrincipalCurvature: typeof computePrincipalCurvature;
+  readonly validate: typeof validate;
+  readonly MeshBuilder: typeof MeshBuilder;
   readonly mergeMeshes: typeof mergeMeshes;
   readonly transformMesh: typeof transformMesh;
   readonly raw: typeof raw;
@@ -224,10 +427,20 @@ export declare const geom: {
   readonly cylinder: typeof cylinder;
   readonly torus: typeof torus;
   readonly plane: typeof plane;
+  readonly panel: typeof panel;
+  readonly grid: typeof grid;
   readonly lathe: typeof lathe;
   readonly extrude2D: typeof extrude2D;
   readonly loftSpline: typeof loftSpline;
+  readonly samplePathFrames: typeof samplePathFrames;
   readonly tubeSpline: typeof tubeSpline;
+  readonly sweep: typeof sweep;
+  readonly polygonArea: typeof polygonArea;
+  readonly pointInPolygon: typeof pointInPolygon;
+  readonly offsetPolygon: typeof offsetPolygon;
+  readonly clipPolygonByLine: typeof clipPolygonByLine;
+  readonly convexHull3D: typeof convexHull3D;
+  readonly voronoiFracture: typeof voronoiFracture;
   readonly involuteGear: typeof involuteGear;
   readonly sdfMesh: typeof sdfMesh;
   readonly sdfFromOps: typeof sdfFromOps;

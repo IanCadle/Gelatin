@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Compiles Gelatin 4 zero-crate Rust WASM kernels with wasm32 SIMD128 and copies
-// release binaries into dist/kernels/{terrain,solid,spatial}.wasm with raw & Brotli sizes.
+// Compiles Gelatin 4 `#![no_std]` zero-crate Rust WASM kernels with wasm32 SIMD128 and copies
+// release binaries into dist/kernels/{terrain,solid,spatial,meshlet,bvh}.wasm with raw & Brotli sizes.
 
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -54,10 +54,37 @@ execFileSync(
   },
 );
 
+for (const crate of ['gelatin-meshlet', 'gelatin-bvh']) {
+  const manifest = join(rootDir, 'crates', crate, 'Cargo.toml');
+  if (existsSync(manifest)) {
+    execFileSync(
+      cargo,
+      [
+        'build',
+        '--manifest-path',
+        manifest,
+        '--offline',
+        '--release',
+        '--target',
+        target,
+        '--target-dir',
+        targetDir,
+      ],
+      {
+        cwd: rootDir,
+        env,
+        stdio: 'inherit',
+      },
+    );
+  }
+}
+
 const kernels = [
   ['gelatin_terrain.wasm', 'terrain.wasm'],
   ['gelatin_solid.wasm', 'solid.wasm'],
   ['gelatin_spatial.wasm', 'spatial.wasm'],
+  ['gelatin_meshlet.wasm', 'meshlet.wasm'],
+  ['gelatin_bvh.wasm', 'bvh.wasm'],
 ];
 
 let totalRaw = 0;

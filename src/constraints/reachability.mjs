@@ -1,4 +1,4 @@
-// Deterministic A* capsule-swept reachability and bridge abutment checks.
+// Deterministic Jump Point Search (JPS) capsule-swept reachability and bridge abutment checks.
 
 import { warnUnknownKeys } from '../core/index.mjs';
 import { obbTopYAt, testObbPinClearance } from './boxes.mjs';
@@ -8,23 +8,29 @@ const REACHABILITY_OPTIONS = [
   'gridStep', 'capsuleRadius', 'capsuleHeight', 'bounds', 'maxNodes',
 ];
 
-function obbVerticalBounds(obb) {
-  const halfY =
-    Math.abs(obb.axes[0][1]) * obb.halfExtents[0] +
-    Math.abs(obb.axes[1][1]) * obb.halfExtents[1] +
-    Math.abs(obb.axes[2][1]) * obb.halfExtents[2];
-  return [obb.center[1] - halfY, obb.center[1] + halfY];
+function obbAxisBounds(obb, axisIdx) {
+  const half =
+    Math.abs(obb.axes[0][axisIdx]) * obb.halfExtents[0] +
+    Math.abs(obb.axes[1][axisIdx]) * obb.halfExtents[1] +
+    Math.abs(obb.axes[2][axisIdx]) * obb.halfExtents[2];
+  return [obb.center[axisIdx] - half, obb.center[axisIdx] + half];
 }
 
 // Segment vs horizontally-expanded OBB with vertical capsule range check
 function segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, radius, capsuleHeight) {
-  const obb = ob.obb;
-  const minFootY = Math.min(y0, y1);
-  const maxFootY = Math.max(y0, y1);
+  const minX = x0 < x1 ? x0 : x1;
+  const maxX = x0 > x1 ? x0 : x1;
+  if (maxX + radius < ob.minX || minX - radius > ob.maxX) return false;
+  const minZ = z0 < z1 ? z0 : z1;
+  const maxZ = z0 > z1 ? z0 : z1;
+  if (maxZ + radius < ob.minZ || minZ - radius > ob.maxZ) return false;
+  const minFootY = y0 < y1 ? y0 : y1;
+  const maxFootY = y0 > y1 ? y0 : y1;
   // Skip obstacles entirely above the capsule head or below the capsule feet
   if (ob.minY >= maxFootY + capsuleHeight - 1e-4 || ob.maxY <= minFootY + 1e-4) {
     return false;
   }
+  const obb = ob.obb;
   // Transform segment endpoints into OBB local frame and run exact 3D slab test against expanded box
   const p0x = x0 - obb.center[0], p0y = (y0 + capsuleHeight * 0.5) - obb.center[1], p0z = z0 - obb.center[2];
   const p1x = x1 - obb.center[0], p1y = (y1 + capsuleHeight * 0.5) - obb.center[1], p1z = z1 - obb.center[2];
@@ -72,9 +78,11 @@ function normalizeWalkableBox(box, idx) {
     const halfExtents = [(max[0] - min[0]) * 0.5, (max[1] - min[1]) * 0.5, (max[2] - min[2]) * 0.5];
     obb = { center, axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], halfExtents };
   }
-  const [minY, maxY] = obbVerticalBounds(obb);
+  const [minX, maxX] = obbAxisBounds(obb, 0);
+  const [minY, maxY] = obbAxisBounds(obb, 1);
+  const [minZ, maxZ] = obbAxisBounds(obb, 2);
   const explicitTopY = box.topY ?? null;
-  return { id, obb, minY, maxY, topY: explicitTopY ?? maxY, explicitTopY };
+  return { id, obb, minX, maxX, minY, maxY, minZ, maxZ, topY: explicitTopY ?? maxY, explicitTopY };
 }
 
 function sampleWalkableBoxTopY(x, z, wb, margin = 0) {
@@ -185,11 +193,35 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   const stateKey = (gx, gz, layer) => (gz * cols + gx) * layerCount + layer;
 
   const pointBlockedByObs = (x, y, z) => {
-    for (const ob of obsBoxes) {
+    for (let i = 0; i < obsBoxes.length; i++) {
+      const ob = obsBoxes[i];
+      if (x + capsuleRadius < ob.minX || x - capsuleRadius > ob.maxX || z + capsuleRadius < ob.minZ || z - capsuleRadius > ob.maxZ) continue;
       if (ob.minY >= y + capsuleHeight - 1e-4 || ob.maxY <= y + 1e-4) continue;
       if (testObbPinClearance(ob.obb, [x, y + capsuleHeight * 0.5, z], capsuleRadius, { horizontalOnly: true }).violated) {
         return true;
       }
+    }
+    return false;
+  };
+
+  // Precompute per-box lateral margin and padded grid bounds for O(1) layer-transition zone detection
+  const boxMargins = boxes.map((wb) => {
+    const minHalfHoriz = Math.min(
+      wb.obb.halfExtents[0] * Math.hypot(wb.obb.axes[0][0], wb.obb.axes[0][2]),
+      wb.obb.halfExtents[2] * Math.hypot(wb.obb.axes[2][0], wb.obb.axes[2][2]),
+    );
+    return Math.min(capsuleRadius * 0.45, minHalfHoriz * 0.35);
+  });
+  const boxGridBounds = boxes.map((wb) => ({
+    minGX: Math.floor((wb.minX - minX) / gridStep) - 1,
+    maxGX: Math.ceil((wb.maxX - minX) / gridStep) + 1,
+    minGZ: Math.floor((wb.minZ - minZ) / gridStep) - 1,
+    maxGZ: Math.ceil((wb.maxZ - minZ) / gridStep) + 1,
+  }));
+  const nearAnyBox = (gx, gz) => {
+    for (let i = 0; i < boxGridBounds.length; i++) {
+      const bg = boxGridBounds[i];
+      if (gx >= bg.minGX && gx <= bg.maxGX && gz >= bg.minGZ && gz <= bg.maxGZ) return true;
     }
     return false;
   };
@@ -203,12 +235,8 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     }
     for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
       const wb = boxes[bIdx];
-      const minHalfHoriz = Math.min(
-        wb.obb.halfExtents[0] * Math.hypot(wb.obb.axes[0][0], wb.obb.axes[0][2]),
-        wb.obb.halfExtents[2] * Math.hypot(wb.obb.axes[2][0], wb.obb.axes[2][2])
-      );
-      const margin = Math.min(capsuleRadius * 0.45, minHalfHoriz * 0.35);
-      const topY = sampleWalkableBoxTopY(x, z, wb, margin);
+      if (x < wb.minX || x > wb.maxX || z < wb.minZ || z > wb.maxZ) continue;
+      const topY = sampleWalkableBoxTopY(x, z, wb, boxMargins[bIdx]);
       if (topY !== null && topY >= waterMinY && !pointBlockedByObs(x, topY, z)) {
         out.push({ layer: bIdx + 1, y: topY });
       }
@@ -216,12 +244,32 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     return out;
   };
 
+  const EMPTY_SURFS = Object.freeze([]);
+  const surfaceCache = new Map();
+  const getCellSurfaces = (gx, gz) => {
+    if (gx < 0 || gx >= cols || gz < 0 || gz >= rows) return EMPTY_SURFS;
+    const cKey = gz * cols + gx;
+    let cached = surfaceCache.get(cKey);
+    if (cached === undefined) {
+      cached = sampleSurfaces(minX + gx * gridStep, minZ + gz * gridStep);
+      surfaceCache.set(cKey, cached);
+    }
+    return cached;
+  };
+  const surfaceOnLayer = (gx, gz, layer) => {
+    const surfs = getCellSurfaces(gx, gz);
+    for (let i = 0; i < surfs.length; i++) {
+      if (surfs[i].layer === layer) return surfs[i];
+    }
+    return null;
+  };
+
   // Validate continuous transition between (x0, y0, z0, layer0) and (x1, y1, z1, layer1):
   // - Checks segment against all obstacles (prevents tunneling thin walls at large gridStep)
   // - Distinguishes smooth slopes (<= maxSlopeDeg) from sudden steps/cliffs (> maxStepHeight)
   const canTraverse = (x0, y0, z0, layer0, x1, y1, z1, layer1, stepDist) => {
-    for (const ob of obsBoxes) {
-      if (segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, capsuleRadius, capsuleHeight)) {
+    for (let i = 0; i < obsBoxes.length; i++) {
+      if (segmentHitsObstacle(x0, y0, z0, x1, y1, z1, obsBoxes[i], capsuleRadius, capsuleHeight)) {
         return false;
       }
     }
@@ -307,14 +355,127 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     };
   }
 
-  // Binary min-heap for fast deterministic multi-layer 2.5D A*
+  // Seed surface cache for start and goal grid cells
+  surfaceCache.set(sz * cols + sx, startSurfs);
+  if (gxGoal >= 0 && gxGoal < cols && gzGoal >= 0 && gzGoal < rows) {
+    surfaceCache.set(gzGoal * cols + gxGoal, goalSurfs);
+  }
+
+  // Single-step traversability check on the same layer
+  const canStep = (ax, az, aY, bx, bz, layer) => {
+    const bSurf = surfaceOnLayer(bx, bz, layer);
+    if (!bSurf) return null;
+    const stepDist = (ax !== bx && az !== bz ? Math.SQRT2 : 1) * gridStep;
+    return canTraverse(minX + ax * gridStep, aY, minZ + az * gridStep, layer, minX + bx * gridStep, bSurf.y, minZ + bz * gridStep, layer, stepDist)
+      ? bSurf : null;
+  };
+
+  // Iterative Jump Point Search (Harabor & Grastien) with 2.5D height & multi-layer bridge safety:
+  // jumps freely across flat single-layer regions and stops at goals, forced neighbors, elevation changes, or bridge zones.
+  const jump = (cx, cz, dx, dz, layer, cy) => {
+    let px = cx, pz = cz, py = cy;
+    let dist = 0;
+    const stepBase = (dx !== 0 && dz !== 0 ? Math.SQRT2 : 1) * gridStep;
+    while (true) {
+      const nx = px + dx, nz = pz + dz;
+      const nextSurf = canStep(px, pz, py, nx, nz, layer);
+      if (!nextSurf) return null;
+      const ny = nextSurf.y;
+      const dy = Math.abs(ny - py);
+      dist += dy > 0 ? Math.hypot(stepBase, dy) : stepBase;
+      const nonFlat = dy > 1e-4;
+
+      // Stop at goal neighborhood, bridge/ramp layer-transition zones, or non-flat terrain (preserves 3D optimality)
+      if ((Math.abs(nx - gxGoal) <= 1 && Math.abs(nz - gzGoal) <= 1) || nearAnyBox(nx, nz) || nonFlat) {
+        return { gx: nx, gz: nz, y: ny, dist, nonFlat };
+      }
+
+      if (dx !== 0 && dz !== 0) {
+        // Diagonal forced-neighbor checks
+        const b1 = !canStep(px, pz, py, px, nz, layer) || !canStep(nx, nz, ny, px, nz, layer);
+        if (b1 && canStep(nx, nz, ny, px, nz + dz, layer)) return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        const b2 = !canStep(px, pz, py, nx, pz, layer) || !canStep(nx, nz, ny, nx, pz, layer);
+        if (b2 && canStep(nx, nz, ny, nx + dx, pz, layer)) return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        // Recursive cardinal jumps (depth 1 max: cardinal jumps never recurse!)
+        if (jump(nx, nz, dx, 0, layer, ny) !== null || jump(nx, nz, 0, dz, layer, ny) !== null) {
+          return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        }
+      } else if (dx !== 0) {
+        // Horizontal cardinal forced-neighbor checks (handles both corner-cutting and blocked-flank openings)
+        if ((!canStep(nx, nz, ny, nx, nz + 1, layer) && canStep(nx, nz, ny, nx + dx, nz + 1, layer)) ||
+            (!canStep(px, pz, py, px, nz + 1, layer) && canStep(nx, nz, ny, nx, nz + 1, layer))) {
+          return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        }
+        if ((!canStep(nx, nz, ny, nx, nz - 1, layer) && canStep(nx, nz, ny, nx + dx, nz - 1, layer)) ||
+            (!canStep(px, pz, py, px, nz - 1, layer) && canStep(nx, nz, ny, nx, nz - 1, layer))) {
+          return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        }
+      } else {
+        // Vertical cardinal forced-neighbor checks
+        if ((!canStep(nx, nz, ny, nx + 1, nz, layer) && canStep(nx, nz, ny, nx + 1, nz + dz, layer)) ||
+            (!canStep(px, pz, py, nx + 1, pz, layer) && canStep(nx, nz, ny, nx + 1, nz, layer))) {
+          return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        }
+        if ((!canStep(nx, nz, ny, nx - 1, nz, layer) && canStep(nx, nz, ny, nx - 1, nz + dz, layer)) ||
+            (!canStep(px, pz, py, nx - 1, pz, layer) && canStep(nx, nz, ny, nx - 1, nz, layer))) {
+          return { gx: nx, gz: nz, y: ny, dist, nonFlat: false };
+        }
+      }
+      px = nx;
+      pz = nz;
+      py = ny;
+    }
+  };
+
+  const dirs = [
+    [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+    [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2],
+  ];
+
+  // JPS pruned natural + forced neighbor directions for a node arrived from (fromDx, fromDz)
+  const prunedDirections = (curr, currY) => {
+    const { gx, gz, layer, fromDx, fromDz, fromLayer, nonFlat } = curr;
+    if ((fromDx === 0 && fromDz === 0) || fromLayer !== layer || nonFlat || nearAnyBox(gx, gz)) {
+      return dirs;
+    }
+    const out = [];
+    if (fromDx !== 0 && fromDz !== 0) {
+      out.push([fromDx, 0], [0, fromDz], [fromDx, fromDz]);
+      if (!canStep(gx, gz, currY, gx - fromDx, gz, layer) || !canStep(gx - fromDx, gz - fromDz, currY, gx - fromDx, gz, layer)) {
+        out.push([-fromDx, fromDz]);
+      }
+      if (!canStep(gx, gz, currY, gx, gz - fromDz, layer) || !canStep(gx - fromDx, gz - fromDz, currY, gx, gz - fromDz, layer)) {
+        out.push([fromDx, -fromDz]);
+      }
+    } else if (fromDx !== 0) {
+      out.push([fromDx, 0]);
+      if (!canStep(gx, gz, currY, gx, gz + 1, layer) || !canStep(gx - fromDx, gz, currY, gx - fromDx, gz + 1, layer)) {
+        out.push([fromDx, 1], [0, 1]);
+      }
+      if (!canStep(gx, gz, currY, gx, gz - 1, layer) || !canStep(gx - fromDx, gz, currY, gx - fromDx, gz - 1, layer)) {
+        out.push([fromDx, -1], [0, -1]);
+      }
+    } else {
+      out.push([0, fromDz]);
+      if (!canStep(gx, gz, currY, gx + 1, gz, layer) || !canStep(gx, gz - fromDz, currY, gx + 1, gz - fromDz, layer)) {
+        out.push([1, fromDz], [1, 0]);
+      }
+      if (!canStep(gx, gz, currY, gx - 1, gz, layer) || !canStep(gx, gz - fromDz, currY, gx - 1, gz - fromDz, layer)) {
+        out.push([-1, fromDz], [-1, 0]);
+      }
+    }
+    return out;
+  };
+
+  // Binary min-heap with deterministic tie-breaking (f, then h, then key)
   const heap = [];
+  const less = (a, b) => a.f < b.f || (a.f === b.f && (a.h < b.h || (a.h === b.h && a.key < b.key)));
   const heapPush = (node) => {
     heap.push(node);
     let i = heap.length - 1;
     while (i > 0) {
       const p = (i - 1) >> 1;
-      if (heap[p].f <= heap[i].f) break;
+      if (!less(heap[i], heap[p])) break;
       const tmp = heap[p]; heap[p] = heap[i]; heap[i] = tmp;
       i = p;
     }
@@ -329,8 +490,8 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
       while (true) {
         const l = i * 2 + 1, r = l + 1;
         let sm = i;
-        if (l < len && heap[l].f < heap[sm].f) sm = l;
-        if (r < len && heap[r].f < heap[sm].f) sm = r;
+        if (l < len && less(heap[l], heap[sm])) sm = l;
+        if (r < len && less(heap[r], heap[sm])) sm = r;
         if (sm === i) break;
         const tmp = heap[i]; heap[i] = heap[sm]; heap[sm] = tmp;
         i = sm;
@@ -344,21 +505,36 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   const elevMap = new Map();
   const closed = new Set();
 
-  const heur = (cx, cz) => Math.hypot((gxGoal - cx) * gridStep, (gzGoal - cz) * gridStep);
+  // Admissible & consistent octile distance heuristic for 8-connected grids
+  const SQRT2_MINUS_1 = Math.SQRT2 - 1;
+  const heur = (cx, cz) => {
+    const adx = Math.abs(gxGoal - cx);
+    const adz = Math.abs(gzGoal - cz);
+    return (adx > adz ? adx + SQRT2_MINUS_1 * adz : adz + SQRT2_MINUS_1 * adx) * gridStep;
+  };
+
   for (const s of startSurfs) {
     const k = stateKey(sx, sz, s.layer);
+    const h = heur(sx, sz);
     gScore.set(k, 0);
     elevMap.set(k, s.y);
-    heapPush({ gx: sx, gz: sz, layer: s.layer, key: k, f: heur(sx, sz) });
+    heapPush({ gx: sx, gz: sz, layer: s.layer, key: k, f: h, h, fromDx: 0, fromDz: 0, fromLayer: s.layer, nonFlat: false });
   }
-
-  const dirs = [
-    [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
-    [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2],
-  ];
 
   let explored = 0;
   let reachedKey = null;
+
+  const relax = (nx, nz, layer, ny, tentativeG, parentKey, fromDx, fromDz, fromLayer, nonFlat) => {
+    const nKey = stateKey(nx, nz, layer);
+    if (closed.has(nKey)) return;
+    if (tentativeG < (gScore.get(nKey) ?? Infinity)) {
+      gScore.set(nKey, tentativeG);
+      cameFrom.set(nKey, parentKey);
+      elevMap.set(nKey, ny);
+      const h = heur(nx, nz);
+      heapPush({ gx: nx, gz: nz, layer, key: nKey, f: tentativeG + h, h, fromDx, fromDz, fromLayer, nonFlat });
+    }
+  };
 
   while (heap.length > 0 && explored < maxNodes) {
     const curr = heapPop();
@@ -387,31 +563,31 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
 
     const currG = gScore.get(curr.key);
 
-    for (let d = 0; d < 8; d++) {
-      const nx = curr.gx + dirs[d][0];
-      const nz = curr.gz + dirs[d][1];
-      if (nx < 0 || nx >= cols || nz < 0 || nz >= rows) continue;
+    // 1. Same-layer JPS successors
+    const nextDirs = prunedDirections(curr, currY);
+    for (let d = 0; d < nextDirs.length; d++) {
+      const dx = nextDirs[d][0], dz = nextDirs[d][1];
+      const jp = jump(curr.gx, curr.gz, dx, dz, curr.layer, currY);
+      if (jp) {
+        relax(jp.gx, jp.gz, curr.layer, jp.y, currG + jp.dist, curr.key, dx, dz, curr.layer, jp.nonFlat);
+      }
+    }
 
-      const [wx, wz] = toWorldXZ(nx, nz);
-      const nextSurfs = sampleSurfaces(wx, wz);
-      if (nextSurfs.length === 0) continue;
-
-      const stepDist = dirs[d][2] * gridStep;
-      for (const surf of nextSurfs) {
-        const nKey = stateKey(nx, nz, surf.layer);
-        if (closed.has(nKey)) continue;
-
-        if (!canTraverse(currWX, currY, currWZ, curr.layer, wx, surf.y, wz, surf.layer, stepDist)) {
-          continue;
-        }
-
-        const dy = Math.abs(surf.y - currY);
-        const tentativeG = currG + Math.hypot(stepDist, dy);
-        if (tentativeG < (gScore.get(nKey) ?? Infinity)) {
-          gScore.set(nKey, tentativeG);
-          cameFrom.set(nKey, curr.key);
-          elevMap.set(nKey, surf.y);
-          heapPush({ gx: nx, gz: nz, layer: surf.layer, key: nKey, f: tentativeG + heur(nx, nz) });
+    // 2. Cross-layer transitions (terrain <-> walkable bridge/ramp decks) when near any walkableBox
+    if (nearAnyBox(curr.gx, curr.gz)) {
+      for (let d = 0; d < 8; d++) {
+        const dx = dirs[d][0], dz = dirs[d][1];
+        const nx = curr.gx + dx, nz = curr.gz + dz;
+        const nextSurfs = getCellSurfaces(nx, nz);
+        if (nextSurfs.length === 0) continue;
+        const stepDist = dirs[d][2] * gridStep;
+        const wx = minX + nx * gridStep, wz = minZ + nz * gridStep;
+        for (let si = 0; si < nextSurfs.length; si++) {
+          const surf = nextSurfs[si];
+          if (surf.layer === curr.layer) continue;
+          if (!canTraverse(currWX, currY, currWZ, curr.layer, wx, surf.y, wz, surf.layer, stepDist)) continue;
+          const dy = Math.abs(surf.y - currY);
+          relax(nx, nz, surf.layer, surf.y, currG + Math.hypot(stepDist, dy), curr.key, dx, dz, curr.layer, true);
         }
       }
     }
@@ -430,24 +606,47 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     };
   }
 
-  // Reconstruct 3D path & exact telemetry
-  const rev = [];
+  // Reconstruct 3D path (interpolating grid cells along straight/diagonal JPS jumps) & exact telemetry
+  const keyChain = [];
   let k = reachedKey;
   while (k !== undefined) {
     const cellIdx = Math.floor(k / layerCount);
+    const layer = k - cellIdx * layerCount;
     const gz = Math.floor(cellIdx / cols);
     const gx = cellIdx - gz * cols;
-    const [wx, wz] = toWorldXZ(gx, gz);
-    rev.push([wx, elevMap.get(k) ?? 0, wz]);
+    keyChain.push({ gx, gz, layer, y: elevMap.get(k) ?? 0 });
     k = cameFrom.get(k);
   }
-  rev.reverse();
+  keyChain.reverse();
+
+  const path = [];
+  for (let i = 0; i < keyChain.length; i++) {
+    const node = keyChain[i];
+    if (i > 0) {
+      const prev = keyChain[i - 1];
+      const stepCount = Math.max(Math.abs(node.gx - prev.gx), Math.abs(node.gz - prev.gz));
+      if (stepCount > 1 && prev.layer === node.layer) {
+        const sdx = Math.sign(node.gx - prev.gx);
+        const sdz = Math.sign(node.gz - prev.gz);
+        for (let s = 1; s < stepCount; s++) {
+          const ix = prev.gx + sdx * s;
+          const iz = prev.gz + sdz * s;
+          const [wx, wz] = toWorldXZ(ix, iz);
+          const surf = surfaceOnLayer(ix, iz, node.layer);
+          const iy = surf ? surf.y : prev.y + ((node.y - prev.y) * s) / stepCount;
+          path.push([wx, iy, wz]);
+        }
+      }
+    }
+    const [wx, wz] = toWorldXZ(node.gx, node.gz);
+    path.push([wx, node.y, wz]);
+  }
 
   let pathLength = 0;
   let maxObservedStep = 0;
   let maxObservedSlopeDeg = 0;
-  for (let i = 1; i < rev.length; i++) {
-    const a = rev[i - 1], b = rev[i];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1], b = path[i];
     const horiz = Math.hypot(b[0] - a[0], b[2] - a[2]);
     const dy = Math.abs(b[1] - a[1]);
     pathLength += Math.hypot(horiz, dy);
@@ -460,7 +659,7 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
 
   return {
     reachable: true,
-    path: rev,
+    path,
     pathLength,
     maxObservedStep,
     maxObservedSlopeDeg,

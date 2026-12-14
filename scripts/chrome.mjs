@@ -1,4 +1,4 @@
-// The one Chrome launcher and the one small file server, used by every script that needs a real browser.
+// The one Chrome launcher, cross-process GPU mutex, and small file server (`@gelatin/engine/testing`).
 // `cpu: true` (--cpu on the command line) draws on the processor, for WebGPU and WebGL 2, and stops before the page
 // is opened when Chrome offers the graphics card for either of them.
 import fs from 'node:fs';
@@ -9,9 +9,169 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const DEFAULT_GPU_LOCK_PATH = path.join(os.tmpdir(), 'gelatin-gpu-mutex.lock');
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const flag = (name) => process.argv.includes(name);
 export const option = (name, fallback) => { const i = process.argv.indexOf(name); return i < 0 ? fallback : process.argv[i + 1]; };
+
+// ---------------------------------------------------------------------------
+// Cross-process GPU mutex lock (prevents Windows GPU driver starvation / TDR 0x133)
+// ---------------------------------------------------------------------------
+const activeLocks = new Set();
+const activeProcs = new Set();
+let signalHooksInstalled = false;
+
+/** Returns true when `pid` refers to a currently live OS process. */
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means the process exists but belongs to another user or higher privilege level.
+    return e?.code === 'EPERM';
+  }
+}
+
+function cleanupAllSync() {
+  for (const proc of [...activeProcs]) {
+    try { proc.kill(); } catch { /* process already exited */ }
+    activeProcs.delete(proc);
+  }
+  for (const lock of [...activeLocks]) {
+    try { lock.release(); } catch { /* best-effort synchronous cleanup during process exit */ }
+  }
+}
+
+function installSignalHooks() {
+  if (signalHooksInstalled) return;
+  signalHooksInstalled = true;
+  process.on('exit', cleanupAllSync);
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ...(process.platform === 'win32' ? [] : [['SIGHUP', 129]])]) {
+    process.on(sig, () => {
+      cleanupAllSync();
+      if (process.listenerCount(sig) <= 1) process.exit(code);
+    });
+  }
+}
+
+function readLockInfo(lockPath) {
+  try {
+    const stat = fs.statSync(lockPath);
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    let parsed = null;
+    if (raw.trim()) {
+      try { parsed = JSON.parse(raw); } catch { /* corrupt or half-written lockfile; handled via mtime grace */ }
+    }
+    return { stat, raw, parsed };
+  } catch (e) {
+    if (e?.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+function reclaimStaleLock(lockPath) {
+  const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+  try {
+    fs.renameSync(lockPath, stalePath);
+    try { fs.unlinkSync(stalePath); } catch { /* another cleaner or OS already removed the moved file */ }
+    return true;
+  } catch (e) {
+    if (e?.code === 'ENOENT') return true;
+    // On Windows rename can occasionally hit EPERM/EBUSY right as a dead process handle closes; fall back to unlink.
+    try { fs.unlinkSync(lockPath); return true; } catch { /* raced with another waiter or holder */ return false; }
+  }
+}
+
+/**
+ * Acquires a cross-process filesystem mutex using atomic `wx` lockfile creation,
+ * with stale-PID detection and automatic cleanup on exit/SIGINT/SIGTERM.
+ */
+export async function acquireGpuLock({
+  lockPath = process.env.GELATIN_GPU_LOCK_PATH || DEFAULT_GPU_LOCK_PATH,
+  timeoutMs = 600_000,
+  pollMs = 100,
+  staleMs = 1_800_000,
+  label = 'gpu',
+} = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      const createdAt = Date.now();
+      const payload = JSON.stringify({
+        pid: process.pid,
+        token,
+        host: os.hostname(),
+        createdAt,
+        label,
+        argv: process.argv.slice(1, 5),
+      });
+      try {
+        fs.writeSync(fd, payload, 0, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      let released = false;
+      const handle = {
+        lockPath,
+        pid: process.pid,
+        token,
+        label,
+        acquiredAt: createdAt,
+        get released() { return released; },
+        release() {
+          if (released) return;
+          released = true;
+          activeLocks.delete(handle);
+          const current = readLockInfo(lockPath);
+          if (current?.parsed?.token === token) {
+            try { fs.unlinkSync(lockPath); } catch { /* lock already removed */ }
+          }
+        },
+      };
+      activeLocks.add(handle);
+      installSignalHooks();
+      return handle;
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e;
+    }
+
+    const existing = readLockInfo(lockPath);
+    if (!existing) continue;
+
+    const now = Date.now();
+    const { stat, parsed } = existing;
+    const pidDead = parsed && Number.isInteger(parsed.pid) && !isPidAlive(parsed.pid);
+    const expired = parsed && Number.isFinite(parsed.createdAt) && (now - parsed.createdAt > staleMs);
+    const corruptAndOld = !parsed && (now - stat.mtimeMs > 2000);
+
+    if (pidDead || expired || corruptAndOld) {
+      if (reclaimStaleLock(lockPath)) continue;
+    }
+
+    if (now >= deadline) {
+      const holder = parsed ? `pid=${parsed.pid} label=${parsed.label ?? '?'} since=${new Date(parsed.createdAt).toISOString()}` : 'unreadable lockfile';
+      throw new Error(`Timed out after ${timeoutMs} ms waiting for GPU lock (${lockPath}; held by ${holder}).`);
+    }
+    const jitter = pollMs > 10 ? Math.floor(Math.random() * Math.min(25, pollMs)) : 0;
+    await sleep(pollMs + jitter);
+  }
+}
+
+/** Runs `fn(lock)` while holding the cross-process GPU mutex, always releasing it on completion or error. */
+export async function withGpuLock(fn, opts = {}) {
+  const lock = await acquireGpuLock(opts);
+  try {
+    return await fn(lock);
+  } finally {
+    lock.release();
+  }
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
@@ -21,11 +181,22 @@ const MIME = {
 
 /**
  * Serves the repository on 127.0.0.1. `pages` maps an address to text kept in memory, `folders` maps an address
- * prefix to another folder.
+ * prefix to another folder. Local benchmark pages may pass `coopCoep: true` (Policy R2) for ~5 us `performance.now()`.
  */
-export async function serve({ port = 0, pages = {}, folders = {} } = {}) {
+export async function serve({ port = 0, pages = {}, folders = {}, coopCoep = false, headers = {} } = {}) {
+  const extraHeaders = {
+    ...(coopCoep ? {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    } : {}),
+    ...headers,
+  };
   const server = http.createServer((req, res) => {
-    const send = (status, body, type = 'text/plain; charset=utf-8') => { res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-cache' }); res.end(body); };
+    const send = (status, body, type = 'text/plain; charset=utf-8') => {
+      res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-cache', ...extraHeaders });
+      res.end(body);
+    };
     try {
       const url = decodeURIComponent((req.url || '/').split('?')[0]);
       if (url === '/favicon.ico') return send(204, '');
@@ -71,36 +242,93 @@ const ADAPTERS = `(async () => {
 })()`;
 
 /**
- * Starts a headless Chrome with one page.
- * goto(url, ready): loads an address and waits until the expression `ready` is true in the page.
- * adapters: what draws, by name, '' for what Chrome does not offer. Known after the first goto.
- * said(): the last lines that Chrome itself wrote, for when its graphics process ends.
- * evaluate(code), screenshot(file?) -> base64 PNG, logs: [{ type, text }] of warnings, errors and uncaught exceptions.
+ * Starts a headless Chrome with one page, automatically serializing real-GPU launches behind the cross-process GPU mutex.
+ * Options:
+ *   cpu: software rendering (SwiftShader / WARP)
+ *   width, height: viewport size
+ *   uncapped: disable vsync & frame-rate limit
+ *   developerFeatures: pass --enable-webgpu-developer-features (unquantized WebGPU timestamp-query in harness)
+ *   disableShaderCache: disable GPU shader disk cache (cold P-16a runs)
+ *   userDataDir: persistent profile directory (warm P-16b runs; caller owns cleanup)
+ *   gpuLock: hold cross-process GPU mutex (default `!cpu`)
+ *   lockPath, lockTimeoutMs, lockLabel: GPU mutex options
+ *   extraArgs: additional Chrome CLI flags
  */
-export async function openChrome({ cpu = false, width = 1280, height = 720, uncapped = false } = {}) {
-  const userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-chrome-'));
-  const proc = spawn(findChrome(), [
-    '--headless=new', '--enable-unsafe-webgpu', ...(cpu ? CPU_ARGS : []),
-    ...(uncapped ? ['--disable-gpu-vsync', '--disable-frame-rate-limit'] : []),
-    ...(process.platform === 'linux' ? ['--no-sandbox'] : []), // the sandbox needs rights that a CI container does not have
-    `--window-size=${width},${height}`, '--remote-debugging-port=0', `--user-data-dir=${userDir}`,
-    '--no-first-run', '--no-default-browser-check', 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-  let stderr = '', ws = null;
-  proc.stderr.on('data', (c) => { stderr = (stderr + c).slice(-1200); });
+export async function openChrome({
+  cpu = false,
+  width = 1280,
+  height = 720,
+  uncapped = false,
+  developerFeatures = false,
+  disableShaderCache = false,
+  userDataDir = null,
+  gpuLock = !cpu,
+  lockPath,
+  lockTimeoutMs,
+  lockLabel,
+  extraArgs = [],
+} = {}) {
+  const lock = gpuLock ? await acquireGpuLock({ lockPath, timeoutMs: lockTimeoutMs, label: lockLabel || `openChrome(${width}x${height})` }) : null;
+  const ownsUserDir = !userDataDir;
+  let userDir = userDataDir;
+  let proc = null;
+  let ws = null;
+  let closed = false;
 
-  const close = async () => {
-    if (ws?.readyState === WebSocket.OPEN) await Promise.race([send('Browser.close').catch(() => { /* it closes before it answers */ }), sleep(2000)]);
-    ws?.close(); proc.kill(); await sleep(250);
-    try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* Windows may hold the profile a little longer; it is in the temp folder */ }
-  };
+  try {
+    if (userDir) fs.mkdirSync(userDir, { recursive: true });
+    else userDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-chrome-'));
+
+    // Stale DevToolsActivePort from a previous warm profile launch must not confuse startup polling.
+    try { fs.unlinkSync(path.join(userDir, 'DevToolsActivePort')); } catch { /* no previous DevToolsActivePort file */ }
+
+    proc = spawn(findChrome(), [
+      '--headless=new', '--enable-unsafe-webgpu',
+      ...(cpu ? CPU_ARGS : []),
+      ...(uncapped ? ['--disable-gpu-vsync', '--disable-frame-rate-limit'] : []),
+      ...(developerFeatures ? ['--enable-webgpu-developer-features'] : []),
+      ...(disableShaderCache ? ['--disable-gpu-shader-disk-cache', '--disable-gpu-program-cache', '--disk-cache-size=0'] : []),
+      ...(process.platform === 'linux' ? ['--no-sandbox'] : []), // the sandbox needs rights that a CI container does not have
+      `--window-size=${width},${height}`, '--remote-debugging-port=0', `--user-data-dir=${userDir}`,
+      '--no-first-run', '--no-default-browser-check',
+      ...extraArgs,
+      'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    activeProcs.add(proc);
+    installSignalHooks();
+  } catch (e) {
+    lock?.release();
+    throw e;
+  }
+
+  let stderr = '';
+  proc.stderr.on('data', (c) => { stderr = (stderr + c).slice(-1200); });
+  proc.on('exit', () => { activeProcs.delete(proc); });
 
   let id = 0, sessionId;
   const pending = new Map(), logs = [];
   const send = (method, params = {}, session = sessionId) => new Promise((resolve, reject) => {
-    pending.set(++id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params, ...(session && { sessionId: session }) }));
+    pending.set(++id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params, ...(session && { sessionId: session }) }));
   });
   const failAll = (why) => { for (const p of pending.values()) p.reject(new Error(why)); pending.clear(); };
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (ws?.readyState === WebSocket.OPEN) await Promise.race([send('Browser.close').catch(() => { /* it closes before it answers */ }), sleep(2000)]);
+      ws?.close();
+      try { proc.kill(); } catch { /* process already exited */ }
+      activeProcs.delete(proc);
+      await sleep(250);
+      if (ownsUserDir && userDir) {
+        try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* Windows may hold the profile a little longer; it is in the temp folder */ }
+      }
+    } finally {
+      lock?.release();
+    }
+  };
 
   try {
     let address;
@@ -149,7 +377,7 @@ export async function openChrome({ cpu = false, width = 1280, height = 720, unca
   };
   const loaded = 'document.readyState === "complete"';
   return {
-    logs, evaluate, close, adapters: null, said: () => stderr.trim(),
+    logs, evaluate, close, adapters: null, userDir, gpuLock: lock, said: () => stderr.trim(),
     async goto(url, ready = loaded, timeout = 60000) {
       if (!this.adapters) {
         await open(new URL(EMPTY, url).href, loaded, timeout);

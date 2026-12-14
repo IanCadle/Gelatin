@@ -1,6 +1,7 @@
 // @gelatin/engine/field — Unified whole-graph mathematical field & programmable material compiler.
 // Compiles ONE authored expression graph simultaneously to WGSL (WebGPU), GLSL 300 es (WebGL 2),
-// and fast JIT CPU JavaScript with 1:1 deterministic math and static-hoist optimization analysis.
+// and fast JIT CPU JavaScript with 1:1 deterministic math, std140 uniform layout, analytical AD
+// bump gradients, and static-hoist Texture2DArray bake codegen.
 
 import { clamp as clampNumber, MATERIAL_KEYS, REMOVED_MATERIAL_KEYS, sourceTag as makeSourceTag, warnUnknownKeys } from '../core/index.mjs';
 import {
@@ -10,6 +11,7 @@ import {
   DYNAMIC_INPUTS,
   INPUT_TYPES,
   MATERIAL_CHANNELS,
+  OPTIONAL_MATERIAL_CHANNELS,
   srgbToLinear,
   linearToSrgb,
   fmtFloat,
@@ -76,11 +78,15 @@ import {
   eq,
   ne,
   select,
+  noise2D,
   noise3D,
   noise,
   fbm,
   ridged,
   voronoi,
+  voronoi2D,
+  voronoiEdge,
+  voronoiCell,
   checker,
   sdfSphere,
   sdfBox,
@@ -97,7 +103,14 @@ import {
   createBuilderContext,
   invokeBuilder,
 } from './ast.mjs';
-import { emitWGSL } from './emit-wgsl.mjs';
+import {
+  emitWGSL,
+  emitNodeExprWgsl,
+  collectWgslHelpers,
+  fmtWgslLiteral,
+  FIELD_INPUT_STRUCT_WGSL,
+  WGSL_TYPE,
+} from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
 import { emitJS, compileSdfCpu, evalGraphCpu, FIELD_JS_RUNTIME } from './emit-js.mjs';
 
@@ -108,6 +121,7 @@ export {
   DYNAMIC_INPUTS,
   INPUT_TYPES,
   MATERIAL_CHANNELS,
+  OPTIONAL_MATERIAL_CHANNELS,
   srgbToLinear,
   linearToSrgb,
   fmtFloat,
@@ -174,11 +188,15 @@ export {
   eq,
   ne,
   select,
+  noise2D,
   noise3D,
   noise,
   fbm,
   ridged,
   voronoi,
+  voronoi2D,
+  voronoiEdge,
+  voronoiCell,
   checker,
   sdfSphere,
   sdfBox,
@@ -197,8 +215,129 @@ export {
   emitGLSL,
   emitJS,
   compileSdfCpu,
+  evalGraphCpu,
   FIELD_JS_RUNTIME,
 };
+
+export {
+  defineComputeGraph,
+  compileComputeGraph,
+  ComputeGraphRunner,
+  layoutStructStd430,
+  packStructStd430,
+  unpackStructStd430,
+  serializeComputeGraph,
+  deserializeComputeGraph,
+} from './compute-graph.mjs';
+
+// --- std140 Uniform Buffer Layout & Packing (WebGPU / WebGL 2 UBO compatible) ---
+const STD140_SPEC = /* @__PURE__ */ Object.freeze({
+  f32: { align: 4, size: 4, width: 1 },
+  bool: { align: 4, size: 4, width: 1 },
+  vec2: { align: 8, size: 8, width: 2 },
+  vec3: { align: 16, size: 12, width: 3 },
+  vec4: { align: 16, size: 16, width: 4 },
+});
+
+function resolveUniformList(uniformsOrGraph) {
+  if (Array.isArray(uniformsOrGraph)) return uniformsOrGraph;
+  if (Array.isArray(uniformsOrGraph?.fieldGraph?.uniforms)) return uniformsOrGraph.fieldGraph.uniforms;
+  if (Array.isArray(uniformsOrGraph?.uniforms)) return uniformsOrGraph.uniforms;
+  return [];
+}
+
+/** Compute exact std140 uniform buffer byte offsets, sizes, alignments, and 16-byte padded byteLength. */
+export function layoutFieldUniformsStd140(uniforms = []) {
+  const list = resolveUniformList(uniforms);
+  const fields = [];
+  const byName = {};
+  let cursor = 0;
+  for (const u of list) {
+    if (!u || !u.name) continue;
+    const type = u.type in STD140_SPEC ? u.type : 'f32';
+    const spec = STD140_SPEC[type];
+    const offset = (cursor + spec.align - 1) & ~(spec.align - 1);
+    const entry = {
+      name: u.name,
+      type,
+      offset,
+      size: spec.size,
+      align: spec.align,
+      width: spec.width,
+      defaultValue: Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue,
+    };
+    fields.push(entry);
+    byName[u.name] = entry;
+    cursor = offset + spec.size;
+  }
+  const byteLength = fields.length === 0 ? 0 : ((cursor + 15) & ~15);
+  return {
+    fields,
+    byName,
+    byteLength,
+    floatCount: byteLength >> 2,
+    alignment: 16,
+  };
+}
+
+/** Pack field uniform values into a std140-aligned ArrayBuffer / Float32Array (creating or writing into outBuf). */
+export function packFieldUniformsStd140(uniforms, values = null, outBuf = null) {
+  const layout = (uniforms && Array.isArray(uniforms.fields) && typeof uniforms.byteLength === 'number')
+    ? uniforms
+    : layoutFieldUniformsStd140(uniforms);
+
+  let ab;
+  let byteOffset = 0;
+  let ret;
+  if (outBuf == null) {
+    ab = new ArrayBuffer(layout.byteLength);
+    ret = new Float32Array(ab);
+  } else if (outBuf instanceof ArrayBuffer) {
+    if (outBuf.byteLength < layout.byteLength) {
+      throw new RangeError(`packFieldUniformsStd140: outBuf (${outBuf.byteLength}B) is smaller than required ${layout.byteLength}B`);
+    }
+    ab = outBuf;
+    ret = new Float32Array(ab, 0, layout.byteLength >> 2);
+  } else if (ArrayBuffer.isView(outBuf)) {
+    if (outBuf.byteLength < layout.byteLength) {
+      throw new RangeError(`packFieldUniformsStd140: outBuf (${outBuf.byteLength}B) is smaller than required ${layout.byteLength}B`);
+    }
+    if ((outBuf.byteOffset & 3) !== 0) {
+      throw new RangeError(`packFieldUniformsStd140: outBuf byteOffset (${outBuf.byteOffset}) must be 4-byte aligned`);
+    }
+    ab = outBuf.buffer;
+    byteOffset = outBuf.byteOffset;
+    ret = outBuf;
+  } else {
+    throw new TypeError('packFieldUniformsStd140: outBuf must be an ArrayBuffer or TypedArray');
+  }
+
+  if (layout.byteLength > 0) {
+    const count = layout.byteLength >> 2;
+    const f32 = new Float32Array(ab, byteOffset, count);
+    const u32 = new Uint32Array(ab, byteOffset, count);
+    u32.fill(0);
+    for (const f of layout.fields) {
+      const raw = (values && values[f.name] !== undefined) ? values[f.name] : f.defaultValue;
+      const idx = f.offset >> 2;
+      if (f.type === 'bool') {
+        u32[idx] = raw ? 1 : 0;
+      } else if (f.type === 'f32') {
+        const n = (Array.isArray(raw) || ArrayBuffer.isView(raw)) ? Number(raw[0] ?? 0) : Number(raw ?? 0);
+        f32[idx] = Number.isFinite(n) ? n : 0;
+      } else if (typeof raw === 'number') {
+        const n = Number.isFinite(raw) ? raw : 0;
+        for (let k = 0; k < f.width; k++) f32[idx + k] = n;
+      } else if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+        for (let k = 0; k < f.width; k++) {
+          const n = Number(raw[k] ?? 0);
+          f32[idx + k] = Number.isFinite(n) ? n : 0;
+        }
+      }
+    }
+  }
+  return ret;
+}
 
 // --- Unified Triple-Target Field Compiler (WGSL + GLSL 300 es + CPU JS) ---
 export function compileField(builderFn, opts = {}) {
@@ -215,6 +354,7 @@ export function compileField(builderFn, opts = {}) {
     type: u.type,
     defaultValue: Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue,
   }));
+  const uniformLayout = layoutFieldUniformsStd140(uniforms);
 
   return {
     ast,
@@ -223,6 +363,9 @@ export function compileField(builderFn, opts = {}) {
     glsl: glslRes.code,
     cpu: jsRes.fn,
     uniforms,
+    uniformLayout,
+    hasAnalyticalHeightGrad: wgslRes.hasAnalyticalHeightGrad,
+    heightGradFn: wgslRes.heightGradFn,
     isDynamic: graph.isDynamic,
     estimatedCost: graph.totalEstimatedCost,
     hoistCandidates: graph.hoistCandidates,
@@ -231,6 +374,214 @@ export function compileField(builderFn, opts = {}) {
     usedInputs: Array.from(graph.usedInputs),
     usedHelpers: wgslRes.usedHelpers,
     hash: graph.hash,
+  };
+}
+
+/** Compile a material channel graph (including optional ao/sheen/transmission) to WGSL + GLSL + CPU JS. */
+export function compileMaterial(builderFn, opts = {}) {
+  const raw = invokeBuilder(builderFn);
+  if (!isMaterialOutput(raw) || !Object.keys(raw).length) {
+    throw new TypeError(
+      'compileMaterial() must return an object with at least one PBR channel (color, roughness, metallic, height, clearcoat, emissive, ao, sheen, transmission)'
+    );
+  }
+  const channels = normalizeMaterialChannels(raw);
+  return compileField(channels, { ...opts, fnName: opts.fnName ?? 'g4_eval_material' });
+}
+
+// --- Static-Hoist PBR Texture2DArray Bake WGSL Generator (connects @hoist-candidate to pbr-baker.mjs) ---
+const HOIST_BAKE_OUT_STRUCT = `struct G4HoistBakeOut {
+  albedo: vec3<f32>,
+  roughness: f32,
+  metallic: f32,
+  height: f32,
+  ao: f32,
+  sheen: f32,
+  transmission: f32,
+};`;
+
+function emitStaticBodyLines(subGraph) {
+  const exprCache = new Map();
+  const ref = (child) => subGraph.boundVars.get(child.key) ?? exprCache.get(child.key);
+  const lines = [];
+  for (const node of subGraph.topoNodes) {
+    const isCE = subGraph.constExprKeys ? subGraph.constExprKeys.has(node.key) : false;
+    const code = emitNodeExprWgsl(node, ref, 'struct', isCE);
+    const varName = subGraph.boundVars.get(node.key);
+    if (varName) {
+      lines.push(`  let ${varName}: ${WGSL_TYPE[node.type]} = ${code};`);
+      exprCache.set(node.key, varName);
+    } else {
+      exprCache.set(node.key, code);
+    }
+  }
+  return { lines, ref };
+}
+
+/**
+ * Generates a ready-to-compile WGSL snippet for `pbr-baker.mjs` that evaluates static/hoistable
+ * material channels (`albedo`, `roughness`, `metallic`, `height`, `ao`, `sheen`, `transmission`)
+ * over `(pos, normal, uv)`, plus RGBA `vec4<f32>` slice evaluators for `@hoist-candidate` static subgraphs.
+ */
+export function buildHoistBakeWgsl(fieldGraphOrMat, opts = {}) {
+  const fg = fieldGraphOrMat?.fieldGraph ?? fieldGraphOrMat;
+  const rawAst = fg?.ast ?? fieldGraphOrMat;
+  if (!rawAst) {
+    throw new TypeError('buildHoistBakeWgsl() expects a compiled fieldGraph, MaterialDesc, or field AST');
+  }
+
+  const fnName = opts.fnName ?? 'g4_eval_hoist_bake';
+  const sliceFnPrefix = opts.sliceFnPrefix ?? 'g4_eval_hoist_slice';
+  const includeStructs = opts.includeStructs !== false;
+  const uniformOverrides = opts.uniforms ?? fieldGraphOrMat?.uniforms ?? {};
+
+  const fullGraph = analyzeFieldGraph(rawAst, { hoistThreshold: opts.hoistThreshold });
+  const staticChannels = [];
+  const dynamicChannels = [];
+
+  // Map material (or single-expr) static channels to standard PBR bake channels
+  const bakeChannelExprs = {
+    color: MATERIAL_CHANNELS.color.defaultExpr(),
+    roughness: MATERIAL_CHANNELS.roughness.defaultExpr(),
+    metallic: MATERIAL_CHANNELS.metallic.defaultExpr(),
+    height: MATERIAL_CHANNELS.height.defaultExpr(),
+    ao: OPTIONAL_MATERIAL_CHANNELS.ao.defaultExpr(),
+    sheen: OPTIONAL_MATERIAL_CHANNELS.sheen.defaultExpr(),
+    transmission: OPTIONAL_MATERIAL_CHANNELS.transmission.defaultExpr(),
+  };
+
+  if (fullGraph.isMaterial) {
+    for (const [chName, chExpr] of Object.entries(fullGraph.channels)) {
+      if (chExpr.isDynamic) {
+        dynamicChannels.push(chName);
+      } else {
+        staticChannels.push(chName);
+        if (Object.hasOwn(bakeChannelExprs, chName)) {
+          bakeChannelExprs[chName] = chExpr;
+        }
+      }
+    }
+  } else {
+    const root = fullGraph.rootEntries[0].expr;
+    if (root.isDynamic) {
+      dynamicChannels.push('value');
+    } else {
+      staticChannels.push('value');
+      if (root.type === 'vec3') bakeChannelExprs.color = root;
+      else if (root.type === 'f32') bakeChannelExprs.height = root;
+    }
+  }
+
+  const bakeGraph = analyzeFieldGraph(bakeChannelExprs, { hoistThreshold: opts.hoistThreshold });
+
+  // Pack @hoist-candidate static subgraphs into RGBA vec4<f32> Texture2DArray slices
+  const slices = [];
+  const sliceGraphs = [];
+  const hoistList = fullGraph.hoistCandidates;
+  for (const hc of hoistList) {
+    const hcNode = fullGraph.keyToNode.get(hc.key);
+    if (!hcNode || hcNode.isDynamic) continue;
+    const expr = hcNode.type === 'bool' ? select(hcNode, 1.0, 0.0) : hcNode;
+    const width = TYPE_WIDTH[expr.type] ?? 1;
+    let targetSlice = slices.find((s) => s.usedWidth + width <= 4);
+    if (!targetSlice) {
+      targetSlice = { slice: slices.length, fnName: `${sliceFnPrefix}_${slices.length}`, usedWidth: 0, entries: [], exprs: [] };
+      slices.push(targetSlice);
+    }
+    targetSlice.entries.push({
+      id: hc.id,
+      tempVar: hc.tempVar,
+      channel: hc.channel,
+      type: expr.type,
+      offset: targetSlice.usedWidth,
+      width,
+      estimatedCost: hc.estimatedCost,
+    });
+    targetSlice.exprs.push(expr);
+    targetSlice.usedWidth += width;
+  }
+
+  for (const s of slices) {
+    const parts = [...s.exprs];
+    for (let pad = s.usedWidth; pad < 4; pad++) parts.push(float(pad === 3 ? 1.0 : 0.0));
+    const packedExpr = parts.length === 1 && parts[0].type === 'vec4' ? parts[0] : vec4(...parts);
+    sliceGraphs.push(analyzeFieldGraph(packedExpr, { hoistThreshold: opts.hoistThreshold }));
+  }
+
+  // Merge helpers & static uniforms across bake graph and slice graphs
+  const mergedHelpers = new Set(bakeGraph.usedHelpers);
+  const mergedUniforms = new Map(bakeGraph.usedUniforms);
+  for (const sg of sliceGraphs) {
+    for (const h of sg.usedHelpers) mergedHelpers.add(h);
+    for (const [k, u] of sg.usedUniforms) if (!mergedUniforms.has(k)) mergedUniforms.set(k, u);
+  }
+
+  const sections = [];
+  if (includeStructs) {
+    sections.push(FIELD_INPUT_STRUCT_WGSL);
+    sections.push(HOIST_BAKE_OUT_STRUCT);
+    if (mergedUniforms.size > 0) {
+      const uList = Array.from(mergedUniforms.values());
+      const fields = uList.map((u) => `  u_${u.name}: ${WGSL_TYPE[u.type]},`).join('\n');
+      const defaults = uList.map((u) => {
+        const val = uniformOverrides[u.name] !== undefined ? uniformOverrides[u.name] : u.defaultValue;
+        return fmtWgslLiteral(u.type, val);
+      }).join(', ');
+      sections.push(`struct G4FieldUniforms {\n${fields}\n};`);
+      sections.push(`fn g4_hoist_uniforms() -> G4FieldUniforms {\n  return G4FieldUniforms(${defaults});\n}`);
+    }
+  }
+
+  const { names: usedHelpers, blocks: helperBlocks } = collectWgslHelpers(mergedHelpers);
+  if (helperBlocks.length > 0) sections.push(helperBlocks.join('\n\n'));
+
+  const makeInpInit = (needsUniforms) => {
+    const init = [
+      '  let inp: G4FieldInput = G4FieldInput(pos, normal, uv, 0.0, 0.0, 1.0, 1.0, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 2.0));',
+    ];
+    if (needsUniforms) init.push('  let u: G4FieldUniforms = g4_hoist_uniforms();');
+    return init;
+  };
+
+  // Emit main static material bake evaluator
+  const bakeBody = emitStaticBodyLines(bakeGraph);
+  const bakeLines = [
+    ...makeInpInit(bakeGraph.usedUniforms.size > 0),
+    ...bakeBody.lines,
+    '  var outBake: G4HoistBakeOut;',
+    `  outBake.albedo = ${bakeBody.ref(bakeGraph.channels.color)};`,
+    `  outBake.roughness = ${bakeBody.ref(bakeGraph.channels.roughness)};`,
+    `  outBake.metallic = ${bakeBody.ref(bakeGraph.channels.metallic)};`,
+    `  outBake.height = ${bakeBody.ref(bakeGraph.channels.height)};`,
+    `  outBake.ao = ${bakeBody.ref(bakeGraph.channels.ao)};`,
+    `  outBake.sheen = ${bakeBody.ref(bakeGraph.channels.sheen)};`,
+    `  outBake.transmission = ${bakeBody.ref(bakeGraph.channels.transmission)};`,
+    '  return outBake;',
+  ];
+  sections.push(`fn ${fnName}(pos: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>) -> G4HoistBakeOut {\n${bakeLines.join('\n')}\n}`);
+
+  // Emit per-slice @hoist-candidate evaluators
+  for (let i = 0; i < slices.length; i++) {
+    const sg = sliceGraphs[i];
+    const sb = emitStaticBodyLines(sg);
+    const sLines = [
+      ...makeInpInit(sg.usedUniforms.size > 0),
+      ...sb.lines,
+      `  return ${sb.ref(sg.rootEntries[0].expr)};`,
+    ];
+    sections.push(`fn ${slices[i].fnName}(pos: vec3<f32>, normal: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {\n${sLines.join('\n')}\n}`);
+  }
+
+  return {
+    wgsl: sections.join('\n\n') + '\n',
+    fnName,
+    isFullyStatic: !fullGraph.isDynamic,
+    staticChannels,
+    dynamicChannels,
+    hoistCandidates: hoistList,
+    slices: slices.map(({ slice, fnName: sFn, usedWidth, entries }) => ({ slice, fnName: sFn, usedWidth, entries })),
+    sliceCount: slices.length,
+    usedHelpers,
   };
 }
 
@@ -302,11 +653,15 @@ export const field = /* @__PURE__ */ (() => {
     eq,
     ne,
     select,
+    noise2D,
     noise3D,
     noise,
     fbm,
     ridged,
     voronoi,
+    voronoi2D,
+    voronoiEdge,
+    voronoiCell,
     checker,
     sdfSphere,
     sdfBox,
@@ -318,6 +673,7 @@ export const field = /* @__PURE__ */ (() => {
     smoothIntersect,
     repeat,
     compile: compileField,
+    compileMaterial,
     compileSdf: compileSdfCpu,
   };
   for (const [k, v] of Object.entries(props)) Object.defineProperty(build, k, { value: v, enumerable: true, configurable: true, writable: false });
@@ -354,7 +710,11 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
 
   const channels = normalizeMaterialChannels(raw);
-  warnUnknownKeys(raw, new Set([...SETTING_KEYS, ...Object.keys(MATERIAL_CHANNELS)]), 'defineMaterial result', REMOVED_SETTINGS);
+  const allowedResultKeys = new Set([...SETTING_KEYS, ...Object.keys(MATERIAL_CHANNELS), ...Object.keys(OPTIONAL_MATERIAL_CHANNELS)]);
+  const removedResultKeys = { ...REMOVED_SETTINGS };
+  delete removedResultKeys.ao;
+  delete removedResultKeys.sheen;
+  warnUnknownKeys(raw, allowedResultKeys, 'defineMaterial result', removedResultKeys);
   const graph = analyzeFieldGraph(channels, opts);
   const compiled = compileField(channels, {
     ...opts,
@@ -387,12 +747,17 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       : opts.sourceTag)
     : makeSourceTag(id, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' });
 
+  const unit = (v) => clampNumber(v, 0, 1);
   const settings = {};
   for (const key of SETTING_KEYS) {
-    const value = opts[key] ?? raw[key];
+    let value = opts[key] ?? raw[key];
+    if (value instanceof Expr && key in sample) {
+      value = unit(sample[key]);
+    }
     if (value != null) settings[key] = value;
   }
-  const unit = (v) => clampNumber(v, 0, 1);
+
+  const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => Object.hasOwn(channels, ch));
 
   return {
     kind: 'MaterialDesc',
@@ -417,6 +782,10 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       glsl: compiled.glsl,
       cpu: compiled.cpu,
       uniforms: compiled.uniforms,
+      uniformLayout: compiled.uniformLayout,
+      hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad,
+      heightGradFn: compiled.heightGradFn,
+      extendedChannels,
       isDynamic: compiled.isDynamic,
       estimatedCost: compiled.estimatedCost,
       hoistCandidates: compiled.hoistCandidates,

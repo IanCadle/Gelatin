@@ -7,6 +7,8 @@ const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); retu
 const pow5 = (v) => { const c = clamp(1 - v, 0, 1), c2 = c * c; return c2 * c2 * c; };
 const GGX = (nh, a) => { const q = a * a, d = nh * nh * (q - 1) + 1; return q / max(PI * d * d, 1e-7); };
 const visible = (nv, nl, a) => { const q = a * a; return 0.5 / max(nl * sqrt(nv * nv * (1 - q) + q) + nv * sqrt(nl * nl * (1 - q) + q), 1e-5); };
+/** Directional albedo Ess(rough, N.V) for Turquin/Kulla-Conty multi-scatter GGX energy compensation. */
+const essGgx = (rough, nv) => { const a = rough * rough, k = 1 - nv; return clamp(1 - a * (0.285 + 0.3 * k * k) / (1 + 0.1 * a), 0.2, 1); };
 /** Reflectance of glass or water for light that arrives at cosine `ci`. */
 function dielectric(ci, ior) {
   const c = clamp(ci, 0, 1), q = ior * ior - 1 + c * c;
@@ -46,6 +48,7 @@ const SEA = [0.42, 0.135, 0.058], FOAMY = [0.04, 0.36, 0.34]; // what water soak
 export function createLight(env, cam, time) {
   const mode = ENV_MODES[env.preset] ?? 0, studio = mode === 5, night = mode === 3;
   const [sx, sy, sz] = env.sunDir, [ex, ey, ez] = cam.eye, { sunColor, sunIntensity, skyZenith, skyHorizon, groundColor, fogDensity } = env;
+  const isOrtho = cam.projGL?.[15] === 1, ovx = cam.view[2], ovy = cam.view[6], ovz = cam.view[10];
   const ambient = max(env.ambientIntensity, 0.05), clear = studio || fogDensity <= 1e-5;
   const boxes = env.softboxes.filter((b) => b.intensity > 0.001).map((b) => {
     const x = vec3.normalize(vec3.cross(abs(b.dir[1]) > 0.94 ? [1, 0, 0] : [0, 1, 0], b.dir));
@@ -128,11 +131,12 @@ export function createLight(env, cam, time) {
   /** p: the point. n: its normal. m: the material. Everything else is what the pixel itself says. */
   function surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, out) {
     if (m.unlit) { for (let i = 0; i < 3; i++) out[i] = albedo[i] + glowing[i]; return; }
-    let vx = ex - px, vy = ey - py, vz = ez - pz;
-    const vl = Math.hypot(vx, vy, vz) || 1;
+    let vx = isOrtho ? ovx : ex - px, vy = isOrtho ? ovy : ey - py, vz = isOrtho ? ovz : ez - pz;
+    const vl = isOrtho ? 1 : (Math.hypot(vx, vy, vz) || 1);
     vx /= vl; vy /= vl; vz /= vl;
     const facing = nx * vx + ny * vy + nz * vz, nv = max(facing, 1e-4), nl = nx * sx + ny * sy + nz * sz, alpha = max(rough * rough, 0.0025);
     const rx = 2 * facing * nx - vx, ry = 2 * facing * ny - vy, rz = 2 * facing * nz - vz, coatRough = clamp(m.clearcoatRoughness, 0.03, 0.95), coatAlpha = max(coatRough * coatRough, 0.0025);
+    const ms = 1 / essGgx(rough, nv) - 1;
     for (let i = 0; i < 3; i++) { F0[i] = 0.04 + (albedo[i] - 0.04) * metal; out[i] = 0; }
 
     const dimmed = 1 + (smoothstep(0.12, 0.68, ao) - 1) * 0.35 * (1 - max(nl, 0));
@@ -149,7 +153,8 @@ export function createLight(env, cam, time) {
     }
     if (m.sss > 0.005) through = m.sss * (max((nl + 0.55) / 1.55, 0) * 0.25 + max(-(vx * sx + vy * sy + vz * sz), 0) ** 3 * 0.65) / PI * (1 - metal);
     for (let i = 0; i < 3; i++) {
-      const f = F0[i] + (1 - F0[i]) * fresnel, direct = nl > 0 ? ((1 - f) * (1 - metal) * albedo[i] / PI + f * shine) * nl * keep + coatShine : 0;
+      const f = F0[i] + (1 - F0[i]) * fresnel, mc = 1 + F0[i] * ms;
+      const direct = nl > 0 ? ((1 - f) * (1 - metal) * albedo[i] / PI + f * shine * mc) * nl * keep + coatShine : 0;
       out[i] = (direct + albedo[i] * through) * sunColor[i] * sunIntensity * dimmed;
     }
 
@@ -169,7 +174,7 @@ export function createLight(env, cam, time) {
           gloss = (0.04 + 0.96 * f5) * coat * GGX(nh, c) * visible(nv, l, c) * l * 0.85;
         }
       }
-      for (let i = 0; i < 3; i++) out[i] += ((1 - metal) * albedo[i] / PI * base + (F0[i] + (1 - F0[i]) * f5) * spec + gloss) * b.color[i] * b.intensity;
+      for (let i = 0; i < 3; i++) out[i] += ((1 - metal) * albedo[i] / PI * base + (F0[i] + (1 - F0[i]) * f5) * spec * (1 + F0[i] * ms) + gloss) * b.color[i] * b.intensity;
     }
 
     if (studio) { const up = ny * 0.5 + 0.5; e[0] = 0.07 + 0.21 * up; e[1] = 0.08 + 0.22 * up; e[2] = 0.1 + 0.24 * up; } else {
@@ -186,7 +191,7 @@ export function createLight(env, cam, time) {
       coatScale = (0.04 * s + b) * coat;
     }
     for (let i = 0; i < 3; i++) {
-      out[i] += ambient * ((1 - F0[i]) * (1 - rim) * (1 - metal) * albedo[i] * e[i] * ao + (r0[i] * (F0[i] * scale + bias) + r1[i] * coatScale) * open) + glowing[i];
+      out[i] += ambient * ((1 - F0[i]) * (1 - rim) * (1 - metal) * albedo[i] * e[i] * ao + (r0[i] * (F0[i] * scale + bias) * (1 + F0[i] * ms) + r1[i] * coatScale) * open) + glowing[i];
     }
     fog(out, px, py, pz);
     fadeOut(out, px, py, pz);

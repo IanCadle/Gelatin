@@ -3,7 +3,7 @@
   "version": "4.0.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
-  "sideEffects": ["./src/index.mjs"],
+  "sideEffects": false,
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
@@ -87,6 +87,21 @@
       "import": "./src/agent/index.mjs",
       "default": "./src/agent/index.mjs"
     },
+    "./bake": {
+      "types": "./types/bake.d.ts",
+      "import": "./src/bake/public.mjs",
+      "default": "./src/bake/public.mjs"
+    },
+    "./react": {
+      "types": "./types/react.d.ts",
+      "import": "./src/react/index.mjs",
+      "default": "./src/react/index.mjs"
+    },
+    "./testing": {
+      "types": "./types/testing.d.ts",
+      "import": "./scripts/chrome.mjs",
+      "default": "./scripts/chrome.mjs"
+    },
     "./package.json": "./package.json"
   },
   "types": "./types/index.d.ts",
@@ -94,6 +109,9 @@
     "src/",
     "types/",
     "dist/kernels/*.wasm",
+    "scripts/chrome.mjs",
+    "scripts/frames.mjs",
+    "bench/stats.mjs",
     "gelatin.mjs",
     "llms.txt",
     "llms-cookbook.txt",
@@ -103,14 +121,16 @@
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
+    "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial','meshlet','bvh']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
     "build": "node scripts/build-bundle.mjs",
-    "test": "node --test \"test/*.test.mjs\"",
+    "test": "node --test \"test/*.test.mjs\" \"test/shared/*.test.mjs\"",
     "check:rules": "node scripts/check-rules.mjs",
     "test:shared": "node test/shared/run.mjs",
     "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
     "bench:gpu": "node scripts/bench-gpu-vs-three.mjs",
+    "bench:gpu:gate": "node scripts/bench-gpu-vs-three.mjs --gate",
+    "bench:agent": "node bench/agent-eval.mjs",
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
     "check": "npm run build:wasm && npm run check:rules && npm test && npm run build"

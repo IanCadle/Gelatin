@@ -277,6 +277,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const inputScatter = Array.isArray(src.scatterLayers) ? src.scatterLayers : [];
   const inputLights = Array.isArray(src.lights) ? src.lights : (Array.isArray(sceneOrAsset.lights) ? sceneOrAsset.lights : []);
   const inputCameras = Array.isArray(src.cameras) ? src.cameras : (Array.isArray(sceneOrAsset.cameras) ? sceneOrAsset.cameras : []);
+  const inputVariants = Array.isArray(src.materialVariants) ? src.materialVariants : (Array.isArray(sceneOrAsset.materialVariants) ? sceneOrAsset.materialVariants : []);
 
   const builder = new BinaryBufferBuilder();
   const extensionsUsed = new Set();
@@ -469,7 +470,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   });
 
   // A glTF texture slot for `ref`, or null when its image cannot be written.
-  function textureSlot(ref, m, extra = {}) {
+  function textureSlot(ref, m, extra = {}, inheritMaterialTransform = true) {
     if (!ref) return null;
     const index = textureIndexRemap.get(ref.index) ?? embedInlineTexture(ref);
     if (index == null) {
@@ -481,27 +482,40 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
     const out = { index, ...extra };
     if (ref.texCoord) out.texCoord = ref.texCoord;
-    const { offset: [u, v], scale: [su, sv], rotation } = ref.uvTransform
-      ?? { offset: m.uvOffset, scale: m.uvScale, rotation: m.uvRotation };
-    const transform = {
-      ...(u !== 0 || v !== 0 ? { offset: [u, v] } : {}),
-      ...(su !== 1 || sv !== 1 ? { scale: [su, sv] } : {}),
-      ...(rotation !== 0 ? { rotation } : {}),
-    };
-    if (Object.keys(transform).length > 0) {
-      out.extensions = { KHR_texture_transform: transform };
-      extensionsUsed.add('KHR_texture_transform');
+    const xfSrc = ref.uvTransform
+      ?? ref.extensions?.KHR_texture_transform
+      ?? (inheritMaterialTransform ? { offset: m.uvOffset, scale: m.uvScale, rotation: m.uvRotation } : null);
+    if (xfSrc) {
+      const [u, v] = xfSrc.offset ?? [0, 0];
+      const [su, sv] = xfSrc.scale ?? [1, 1];
+      const rotation = xfSrc.rotation ?? 0;
+      const transform = {
+        ...(u !== 0 || v !== 0 ? { offset: [u, v] } : {}),
+        ...(su !== 1 || sv !== 1 ? { scale: [su, sv] } : {}),
+        ...(rotation !== 0 ? { rotation } : {}),
+      };
+      if (Object.keys(transform).length > 0) {
+        out.extensions = { KHR_texture_transform: transform };
+        extensionsUsed.add('KHR_texture_transform');
+      }
     }
     return out;
   }
 
-  // Extension data kept as it was read; only its texture numbers change.
-  function keptExtension(value) {
+  // Extension data kept/normalized: remaps texture slots & per-slot KHR_texture_transform.
+  function keptExtension(value, m) {
     const out = {};
-    for (const [key, v] of Object.entries(value)) {
-      if (!key.endsWith('Texture') || v?.index === undefined) out[key] = v;
-      else if (textureIndexRemap.has(v.index)) out[key] = { ...v, index: textureIndexRemap.get(v.index) };
-      if (out[key]?.extensions?.KHR_texture_transform) extensionsUsed.add('KHR_texture_transform');
+    for (const [key, v] of Object.entries(value ?? {})) {
+      if (!key.endsWith('Texture') || !v || typeof v !== 'object') {
+        out[key] = v;
+        continue;
+      }
+      const extra = {
+        ...(v.scale !== undefined ? { scale: v.scale } : {}),
+        ...(v.strength !== undefined ? { strength: v.strength } : {}),
+      };
+      const slotVal = textureSlot(v, m, extra, false);
+      if (slotVal) out[key] = slotVal;
     }
     return out;
   }
@@ -557,8 +571,9 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (m.clearcoat > 0) extend('KHR_materials_clearcoat', { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness });
     if (m.unlit) extend('KHR_materials_unlit', {});
     for (const [key, value] of Object.entries(desc.extensions ?? {})) {
-      if (extensions[key]) Object.assign(extensions[key], keptExtension(value));
-      else if (!HANDLED_MATERIAL_EXTS.has(key)) extend(key, keptExtension(value));
+      const kept = keptExtension(value, m);
+      if (extensions[key]) Object.assign(extensions[key], kept);
+      else if (!HANDLED_MATERIAL_EXTS.has(key) || Object.keys(kept).length > 0) extend(key, kept);
     }
     for (const key of Object.keys(extensions)) extensionsUsed.add(key);
 
@@ -585,7 +600,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // 3. Mesh primitive accessor packer (caches geometry accessors per mesh instance)
   const meshAccessorsCache = new Map();
 
-  function buildPrimitiveFromMesh(mesh, materialIndex) {
+  function buildPrimitiveFromMesh(mesh, materialIndex, variantMappings = null) {
     let cached = meshAccessorsCache.get(mesh);
     if (!cached) {
       const pos = mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(mesh.positions);
@@ -599,7 +614,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         includeMinMax: true,
       });
 
-      if (mesh.normals && mesh.normals.length >= vertexCount * 3) {
+      if (mesh.hasNormals !== false && mesh.normals && mesh.normals.length >= vertexCount * 3) {
         const nrm = mesh.normals instanceof Float32Array ? mesh.normals : new Float32Array(mesh.normals);
         attributes.NORMAL = builder.addAccessor(nrm, {
           componentType: COMPONENT_TYPES.FLOAT,
@@ -745,6 +760,15 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (cached.indicesAccessor !== undefined) prim.indices = cached.indicesAccessor;
     if (materialIndex !== undefined && materialIndex !== null && materialIndex >= 0) prim.material = materialIndex;
     if (cached.targets) prim.targets = cached.targets;
+    if (Array.isArray(variantMappings) && variantMappings.length > 0 && inputVariants.length > 0) {
+      const mappings = variantMappings
+        .filter((m) => m && m.materialIndex !== undefined && Array.isArray(m.variants) && m.variants.length > 0)
+        .map((m) => ({ material: m.materialIndex, variants: [...m.variants] }));
+      if (mappings.length > 0) {
+        prim.extensions = { KHR_materials_variants: { mappings } };
+        extensionsUsed.add('KHR_materials_variants');
+      }
+    }
     return prim;
   }
 
@@ -754,6 +778,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     for (const track of (anim.tracks ?? [])) {
       const tRef = track.targetNode ?? track.target;
       if (typeof tRef === 'number') animatedNodeSet.add(tRef);
+    }
+    for (const pt of (anim.pointerTracks ?? [])) {
+      const m = typeof pt?.pointer === 'string' ? /^\/nodes\/(\d+)\/(translation|rotation|scale|weights)$/.exec(pt.pointer) : null;
+      if (m) animatedNodeSet.add(Number(m[1]));
     }
   }
 
@@ -806,7 +834,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   }
 
   function addMesh(name, entries) {
-    const glMesh = { name, primitives: entries.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx)) };
+    const glMesh = { name, primitives: entries.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx, obj.variantMappings)) };
     const weights = entries[0].obj.mesh.morphWeights;
     if (weights?.length) glMesh.weights = Array.from(weights);
     return glMeshes.push(glMesh) - 1;
@@ -837,6 +865,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       placeSkin(skin, obj);
     }
     if (obj.morphWeights?.length) glNode.weights = Array.from(obj.morphWeights);
+    if (obj.visible === false) {
+      glNode.extensions = { ...glNode.extensions, KHR_node_visibility: { visible: false } };
+      extensionsUsed.add('KHR_node_visibility');
+    }
     return addNode(glNode);
   }
 
@@ -897,6 +929,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const posed = inputAnimations.some((a) => a?.tracks?.some((t) => t.path === 'weights' && t.targetNode === i));
     const weights = posed ? n.weights : inPlace[0]?.obj.morphWeights ?? n.weights;
     if (weights?.length > 0) glNode.weights = Array.from(weights);
+    if (n.visible === false) {
+      glNode.extensions = { ...glNode.extensions, KHR_node_visibility: { visible: false } };
+      extensionsUsed.add('KHR_node_visibility');
+    }
     addNode(glNode);
   });
   for (const { entry, i, world } of moved) {
@@ -908,7 +944,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   // 7. Export scatter layers via EXT_mesh_gpu_instancing
   scatter.forEach(({ sl, matIdx, transforms }, s) => {
-    const prim = buildPrimitiveFromMesh(sl.mesh, matIdx);
+    const prim = buildPrimitiveFromMesh(sl.mesh, matIdx, sl.variantMappings);
     const meshIdx = glMeshes.length;
     glMeshes.push({ name: sl.id ?? `scatter_mesh_${s}`, primitives: [prim] });
 
@@ -925,6 +961,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         EXT_mesh_gpu_instancing: { attributes: instAttrs },
       },
     };
+    if (sl.visible === false) {
+      glNode.extensions.KHR_node_visibility = { visible: false };
+      extensionsUsed.add('KHR_node_visibility');
+    }
     // Instances are stored in world space, so their node has to sit at the origin. The node they came
     // from is reset and reused only when nothing else depends on where it is.
     const host = glNodes[sl.nodeIndex];
@@ -934,7 +974,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (hostIsFree) {
       for (const key of ['translation', 'rotation', 'scale', 'matrix']) delete host[key];
       host.mesh = glNode.mesh;
-      host.extensions = glNode.extensions;
+      host.extensions = { ...host.extensions, ...glNode.extensions };
     } else {
       addNode(glNode);
     }
@@ -1060,16 +1100,25 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     glSkins.push(glSkin);
   }
 
-  // 9. Export Animations (map hand-built joint-index targets through glSkins[0].joints)
+  // 9. Export Animations (standard node channels + KHR_animation_pointer channels)
   const glAnimations = [];
   for (let ai = 0; ai < inputAnimations.length; ai++) {
     const anim = inputAnimations[ai];
-    if (!anim || !Array.isArray(anim.tracks) || anim.tracks.length === 0) continue;
+    const hasTracks = Array.isArray(anim?.tracks) && anim.tracks.length > 0;
+    const hasPointers = Array.isArray(anim?.pointerTracks) && anim.pointerTracks.length > 0;
+    if (!hasTracks && !hasPointers) continue;
 
     const samplers = [];
     const channels = [];
+    const pointerNodePaths = new Set();
+    if (hasPointers) {
+      for (const pt of anim.pointerTracks) {
+        const m = typeof pt?.pointer === 'string' ? /^\/nodes\/(\d+)\/(translation|rotation|scale|weights)$/.exec(pt.pointer) : null;
+        if (m) pointerNodePaths.add(`${m[1]}:${m[2]}`);
+      }
+    }
 
-    for (const track of anim.tracks) {
+    for (const track of (anim.tracks ?? [])) {
       if (!track || !track.path || !track.times || !track.values) continue;
       let targetNodeIdx = null;
       // Node numbers belong to the file the clip came from, so in an imported scene the name has to agree.
@@ -1087,7 +1136,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       } else {
         targetNodeIdx = ensureNodeIndex(track.target, 'node');
       }
-      if (targetNodeIdx === null) continue;
+      if (targetNodeIdx === null || pointerNodePaths.has(`${targetNodeIdx}:${track.path}`)) continue;
 
       const times = track.times instanceof Float32Array ? track.times : Float32Array.from(track.times);
       const values = track.values instanceof Float32Array ? track.values : Float32Array.from(track.values);
@@ -1123,6 +1172,31 @@ export function exportGLB(sceneOrAsset, opts = {}) {
           path: track.path,
         },
       });
+    }
+
+    for (const pt of (anim.pointerTracks ?? [])) {
+      if (!pt || typeof pt.pointer !== 'string' || !pt.times || !pt.values) continue;
+      const times = pt.times instanceof Float32Array ? pt.times : Float32Array.from(pt.times);
+      const values = pt.values instanceof Float32Array ? pt.values : Float32Array.from(pt.values);
+      if (times.length === 0 || values.length === 0) continue;
+      const interp = pt.interpolation ?? 'LINEAR';
+      const keys = times.length * (interp === 'CUBICSPLINE' ? 3 : 1);
+      const comps = pt.stride ?? (keys > 0 ? Math.round(values.length / keys) : 1);
+      const valueType = { 1: 'SCALAR', 2: 'VEC2', 3: 'VEC3', 4: 'VEC4' }[comps] ?? 'SCALAR';
+      const samplerIdx = samplers.length;
+      samplers.push({
+        input: builder.addAccessor(times, { componentType: COMPONENT_TYPES.FLOAT, type: 'SCALAR', includeMinMax: true }),
+        interpolation: interp,
+        output: builder.addAccessor(values, { componentType: COMPONENT_TYPES.FLOAT, type: valueType }),
+      });
+      channels.push({
+        sampler: samplerIdx,
+        target: {
+          path: 'pointer',
+          extensions: { KHR_animation_pointer: { pointer: pt.pointer } },
+        },
+      });
+      extensionsUsed.add('KHR_animation_pointer');
     }
 
     if (channels.length > 0) {
@@ -1204,7 +1278,13 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   if (builder.bufferViews.length > 0) gltf.bufferViews = builder.bufferViews;
   if (binBytes.byteLength > 0) gltf.buffers = [{ byteLength: binBytes.byteLength }];
   if (glLights.length > 0) {
-    gltf.extensions = { KHR_lights_punctual: { lights: glLights } };
+    (gltf.extensions ??= {}).KHR_lights_punctual = { lights: glLights };
+  }
+  if (inputVariants.length > 0) {
+    (gltf.extensions ??= {}).KHR_materials_variants = {
+      variants: inputVariants.map((v, i) => ({ name: typeof v === 'string' ? v : (v?.name ?? `variant_${i}`) })),
+    };
+    extensionsUsed.add('KHR_materials_variants');
   }
   if (extensionsUsed.size > 0) {
     gltf.extensionsUsed = Array.from(extensionsUsed);

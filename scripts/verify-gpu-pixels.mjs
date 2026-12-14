@@ -448,6 +448,38 @@ window.__verify = {
     };
   },
 
+  // Test 7B dark-room emissiveTexture verification: proves WebGL 2 natively renders GLB emissiveTexture with all lights off.
+  async testGlbEmissiveOnly(backend) {
+    disposeActive();
+    const emissivePng = makeCheckerPng(64, 4, [24, 240, 48, 255], [16, 180, 32, 255]);
+    const srcScene = createScene({ ...ENVIRONMENT_PRESETS.studio, sunIntensity: 0, ambientIntensity: 0, bloomStrength: 0, skyZenith: [0, 0, 0], skyHorizon: [0, 0, 0], groundColor: [0, 0, 0] });
+    srcScene.textures = [{ name: 'emissive_green', mimeType: 'image/png', bytes: emissivePng }];
+    const texMat = srcScene.addMaterial({
+      id: 'emissive_only_mat',
+      color: [0, 0, 0],
+      roughness: 0.9,
+      metallic: 0.0,
+      emissive: [1, 1, 1],
+      emissiveIntensity: 1.0,
+      emissiveTexture: { index: 0 },
+    });
+    srcScene.add('emissive_panel', geom.bevelBox(2.2, 2.2, 0.35, 0.04), texMat, { pos: [0, 0, 0] });
+    const glbBytes = exportGLB(srcScene);
+    const loaded = await loadGLB(glbBytes);
+    loaded.scene.environment = {
+      ...ENVIRONMENT_PRESETS.studio,
+      sunIntensity: 0, ambientIntensity: 0, bloomStrength: 0, exposure: 1.0,
+      skyZenith: [0, 0, 0], skyHorizon: [0, 0, 0], groundColor: [0, 0, 0],
+    };
+    activeViewer = await mountViewer(vp, loaded.scene, {
+      preferredBackend: backend, strictBackend: true, quality: 'cinema', continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 0.15, 3.6], target: [0, 0, 0], fovDeg: 44 }, { immediate: true });
+    await activeViewer.whenTexturesReady();
+    for (let i = 0; i < 8; i++) await raf();
+    return { backend: activeViewer.backend, glbBytes: glbBytes.byteLength };
+  },
+
   // Test 8 — Nanite GPU Meshlet Cluster-LOD (120K+ tris, Beauty + Cluster viz + readStats)
   async testMeshletNanite() {
     disposeActive();
@@ -781,9 +813,10 @@ const TESTS = [
   ['6', 'Forward+ 128 lights', () => colorTest('testClustered128Lights', [], 'verify-clustered-128lights.png', { redPx: 1500, greenPx: 1500, bluePx: 1500 })],
   ['7A', 'WebGPU GLB textures', () => colorTest('testGlbExternalTextures', ['webgpu'], 'verify-glb-textures-webgpu.png', checker)],
   ['7B', 'WebGL2 GLB textures', async () => {
-    const line = await colorTest('testGlbExternalTextures', ['webgl2'], null, checker);
-    must(chrome.logs.some((l) => l.text.includes(`${FALLBACK} "emissiveTexture"`)), 'WebGL 2 did not say that it leaves out emissiveTexture');
-    return line;
+    const line = await colorTest('testGlbExternalTextures', ['webgl2'], 'verify-glb-textures-webgl2.png', checker);
+    must(!chrome.logs.some((l) => l.text.includes(`${FALLBACK} "emissiveTexture"`)), 'WebGL 2 unexpectedly warned that emissiveTexture is unsupported');
+    const emLine = await colorTest('testGlbEmissiveOnly', ['webgl2'], null, { greenPx: 2000 });
+    return `${line}  emissive(${emLine})`;
   }],
   ['8', 'Nanite GPU meshlets', async () => {
     const m = await verify('testMeshletNanite');

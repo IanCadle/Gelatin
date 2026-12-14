@@ -16,17 +16,17 @@ const WHAT = 'the plain numbers of the material are used', SMOOTH = 'the surface
 export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   // materials
   texture: [false, false, 'its average colour and roughness are used'],
-  normalTexture: [false, false, SMOOTH],
-  metallicRoughnessTexture: [false, false, WHAT],
-  occlusionTexture: [false, false, 'creases are not darkened'],
-  emissiveTexture: [false, false, 'the surface does not glow'],
+  normalTexture: [true, false, SMOOTH],
+  metallicRoughnessTexture: [true, false, WHAT],
+  occlusionTexture: [true, false, 'creases are not darkened'],
+  emissiveTexture: [true, false, 'the surface does not glow'],
   transmissionTexture: [false, false, 'light passes evenly'],
   triplanar: [false, false, 'the texture follows the UVs'],
   dispersion: [true, false, 'colours do not split'],
   anisotropy: [true, false, 'highlights stay round'],
   height: [true, false, SMOOTH],
   // environments
-  hdri: [false, false, SKY],
+  hdri: [true, false, SKY],
   cloudCoverage: [false, false, 'the sky is clear'],
   bloomStrength: [false, false, 'bright areas do not bleed'],
   vignette: [false, false, 'corners are as bright as the middle'],
@@ -36,11 +36,13 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   shadowStrength: [true, false, 'nothing casts a shadow'],
   shadowRange: [true, false, 'nothing casts a shadow'],
   // scenes and viewers
-  lights: [false, false, 'only the sun and the sky light the scene'],
+  lights: [true, false, 'only the sun and the sky light the scene'],
   skinning: [true, false, 'the mesh keeps its rest pose'],
   morphWeights: [true, false, 'the mesh keeps its base shape'],
   topology: [true, false, 'lines and points are not shown'],
   shadows: [true, false, 'nothing casts a shadow'],
+  views: [true, false, 'only the main view is drawn'],
+  ortho: [true, true, 'perspective projection is used'],
   taa: [false, false, 'frames are not blended'],
 });
 
@@ -66,24 +68,43 @@ const warnEnvironment = (backend, env) => {
 /** Whether a `topology` is one of triangles. Lines and points have no area. */
 export const isFilled = (topology) => !topology || topology.startsWith('triangle');
 
-/** Tell the author of a scene what `backend` will leave out. */
-export function warnScene(backend, scene) {
-  warnEnvironment(backend, scene.environment);
-  warnDropped(backend, { lights: scene.lights, skinning: scene.skins ?? scene.objects?.some((o) => o?.mesh?.joints) });
-  for (const { mesh, morphWeights: weights, topology = mesh?.topology } of (scene.objects ?? []).filter(Boolean)) {
-    if (mesh?.morphTargets) warnDropped(backend, { morphWeights: weights?.some?.((w) => w !== 0) });
-    if (!isFilled(topology)) warnDropped(backend, { topology });
+const scanScene = (backend, scene, opts, hit) => {
+  const env = opts?.environment ?? scene?.environment;
+  if (env && typeof env === 'object') hit(env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
+  hit({
+    lights: opts?.lights ?? scene?.lights,
+    skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints),
+    ...(opts ? { hdri: opts.hdri, taa: opts.taa, ssrStrength: opts.ssr, shadows: opts.shadows, views: opts.views?.length > 1, ortho: opts.ortho ?? opts.camera?.ortho } : {}),
+  });
+  for (const { mesh, morphWeights: w, topology = mesh?.topology } of (scene?.objects ?? []).filter(Boolean)) {
+    if (mesh?.morphTargets?.length) hit({ morphWeights: w?.some?.((v) => v !== 0) });
+    if (!isFilled(topology)) hit({ topology });
   }
-  for (const m of new Set([...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o && wornMaterial(scene, o))])) warnMaterial(backend, m);
-}
+  for (const m of new Set([...(scene?.materials ?? []), ...(scene?.objects ?? []).map((o) => o && wornMaterial(scene, o))])) {
+    const h = m?.fieldGraph?.ast?.height;
+    hit(h ? { ...m, height: h.op !== 'const' } : m);
+  }
+};
+
+/** Tell the author of a scene what `backend` will leave out. */
+export function warnScene(backend, scene) { scanScene(backend, scene, null, (x, u) => warnDropped(backend, x, u)); }
 
 function warnMaterial(backend, m) {
-  const height = m?.fieldGraph?.ast?.height;
-  warnDropped(backend, height ? { ...m, height: height.op !== 'const' } : m);
+  const h = m?.fieldGraph?.ast?.height;
+  warnDropped(backend, h ? { ...m, height: h.op !== 'const' } : m);
+}
+
+/** Deterministic sorted list of BACKEND_SUPPORT feature names that `scene`/`opts` use but `backend` omits. */
+export function collectOmittedFeatures(backend, scene = null, opts = {}) {
+  const out = new Set();
+  scanScene(backend, scene, opts, (x, u = {}) => {
+    for (const [k, v] of Object.entries(x ?? {})) if (!supports(backend, k) && isSet(v) && v !== u[k]) out.add(k);
+  });
+  return [...out].sort();
 }
 
 /** normalizeMaterial() with a built-in texture folded into the plain numbers the way the WebGPU shader multiplies it in. */
-function plainMaterial(raw, layer) {
+function plainMaterial(raw, layer, keepEmissiveMap = false) {
   const m = normalizeMaterial(layer ? { ...raw, layer } : raw);
   const t = m.texture === null || m.baseColorTexture ? null : BUILTIN_TEXTURES[resolveTextureLayer(m.texture)];
   if (t) {
@@ -91,7 +112,7 @@ function plainMaterial(raw, layer) {
     m.roughness = Math.min(1, m.roughness * (0.65 + 0.7 * t.roughness));
     if (m.metallic > 0.5) m.metallic = Math.min(1, m.metallic * (0.88 + 0.18 * t.metallic));
   }
-  const glow = m.emissiveTexture ? 0 : m.emissiveIntensity;
+  const glow = m.emissiveTexture && !keepEmissiveMap ? 0 : m.emissiveIntensity;
   m.emissive = m.emissive.map((c) => c * glow);
   return m;
 }
@@ -100,9 +121,9 @@ function plainMaterial(raw, layer) {
  * Who an object or scatter layer (index below 0) is, and what it looks like. `named` is the place in `scene.materials` that scatter
  * records give, 0 for the layer's own material.
  */
-export function describe(scene, entry, index, named = 0) {
+export function describe(scene, entry, index, named = 0, keepEmissiveMap = false) {
   const id = String(entry.id ?? entry.name ?? (index < 0 ? `scatter_${-1 - index}` : `obj_${index}`));
-  const raw = (named ? scene.materials?.[named] : wornMaterial(scene, entry)) ?? {}, material = plainMaterial(raw, entry.layer);
+  const raw = (named ? scene.materials?.[named] : wornMaterial(scene, entry)) ?? {}, material = plainMaterial(raw, entry.layer, keepEmissiveMap);
   return { entry, index, named, id, name: entry.name ?? id, pickId: (entry.pickId >>> 0) || stablePickId(id), raw, material, layer: material.layer, castShadow: entry.castShadow !== false };
 }
 
@@ -138,25 +159,28 @@ export function normalMatrix(m) {
 export const isMirrored = (m) => vec3.dot([m[0], m[1], m[2]], vec3.cross([m[4], m[5], m[6]], [m[8], m[9], m[10]])) < 0;
 
 /**
- * The colour image of an item, ready to copy (`rgba` or `bitmap`) or still to `load()`. Null when it has none, or none that can be shown.
+ * One texture slot of an item, ready to copy (`rgba` or `bitmap`) or still to `load()`. Null when it has none, or none that can be shown.
  * `key` is the same for everything that uses the same image. `errors` collects what went wrong, for getLoadErrors().
  */
-export function openTexture(backend, scene, item, errors = null) {
-  const ref = item.material.baseColorTexture;
+export function openTexture(backend, scene, item, errors = null, slot = 'baseColorTexture') {
+  const ref = item.material[slot];
   if (ref == null) return null;
   let src = null;
+  const label = slot === 'baseColorTexture' ? 'colour texture' : slot;
   const fail = (why) => {
-    const error = `The colour texture of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`;
+    const error = `The ${label} of "${item.id}" cannot be shown by the ${TITLES[backend]} backend: ${why}. The object is drawn without it.`;
     warnOnce(error);
-    if (errors && !errors.some((e) => e.error === error)) errors.push({ materialId: String(item.material.name ?? item.id), slot: 'baseColorTexture', url: src?.url ?? null, error });
+    if (errors && !errors.some((e) => e.error === error)) errors.push({ materialId: String(item.material.name ?? item.id), slot, url: src?.url ?? null, error });
     return null;
   };
   src = resolveExternalTexSource(ref, scene, fail);
   if (!src) return null;
   if (src.gpuTexture) return fail('it is a WebGPU texture');
+  if (src.compressed && !src.rgba) return fail('compressed KTX2 needs an RGBA fallback');
   const { width, height, rgba, bitmap } = src;
+  const srgb = src.srgb !== undefined ? Boolean(src.srgb) : (slot === 'baseColorTexture' || slot === 'emissiveTexture');
   return {
-    key: src.key, srgb: src.srgb !== false, width, height, fail, rgba,
+    key: src.key, srgb, width, height, fail, rgba,
     bitmap: bitmap && (bitmap.complete ?? true) && width > 0 ? bitmap : null,
     async load() {
       if (bitmap) { await bitmap.decode(); return bitmap; }
@@ -284,9 +308,10 @@ export class FallbackRenderer extends SceneEdits {
   capabilities() {
     const can = (name) => supports(this.backend, name);
     return {
-      backend: this.backend, instancing: true, computePasses: false, liveFieldMaterials: true, shadows: can('shadows'), skinning: can('skinning'),
-      clusteredLighting: can('lights'), maxLights: 0, hdri: can('hdri'), bloom: can('bloomStrength'), vignette: can('vignette'),
-      ssao: can('ssaoStrength'), ssgi: can('ssgiStrength'), ssr: can('ssrStrength'), taa: can('taa'),
+      backend: this.backend, instancing: true, autoInstancing: this.backend === 'webgl2', computePasses: false, liveFieldMaterials: true,
+      shadows: can('shadows'), skinning: can('skinning'), clusteredLighting: can('lights'), lights: can('lights'), maxLights: can('lights') ? 64 : 0,
+      hdri: can('hdri'), normalMap: can('normalTexture'), views: can('views'), ortho: can('ortho'),
+      bloom: can('bloomStrength'), vignette: can('vignette'), ssao: can('ssaoStrength'), ssgi: can('ssgiStrength'), ssr: can('ssrStrength'), taa: can('taa'),
       pbrTextureSlots: ['baseColorTexture', ...Object.keys(BACKEND_SUPPORT).filter((name) => name.endsWith('Texture') && can(name))], aovModes: Object.keys(AOV_MODES),
     };
   }

@@ -72,6 +72,12 @@ export interface Ktx2ParseResult {
   kvd: Record<string, string | Uint8Array>;
   mipLevels: Ktx2MipLevel[];
   rgba: Uint8Array | null;
+  hdr?: boolean;
+  floatData?: Float32Array | ArrayBufferView | null;
+  float32?: Float32Array | null;
+  float16?: ArrayBufferView | null;
+  rawFloat16?: Uint16Array | null;
+  compressedData?: Uint8Array;
   basisFormat: 'etc1s' | 'uastc' | null;
   needsTranscoder: boolean;
   /** The KTX2 file itself. */
@@ -124,6 +130,15 @@ export interface GltfImage {
   height?: number;
   rgba?: Uint8Array;
   srgb?: boolean;
+  hdr?: boolean;
+  floatData?: Float32Array | ArrayBufferView | null;
+  float32?: Float32Array | null;
+  float16?: ArrayBufferView | null;
+  rawFloat16?: Uint16Array | null;
+  gpuFormat?: string | null;
+  compressed?: boolean;
+  mipLevels?: Ktx2MipLevel[];
+  compressedData?: Uint8Array;
   ktx2?: Ktx2ParseResult;
 }
 
@@ -140,6 +155,15 @@ export interface GltfTexture {
   height?: number;
   rgba?: Uint8Array;
   srgb?: boolean;
+  hdr?: boolean;
+  floatData?: Float32Array | ArrayBufferView | null;
+  float32?: Float32Array | null;
+  float16?: ArrayBufferView | null;
+  rawFloat16?: Uint16Array | null;
+  gpuFormat?: string | null;
+  compressed?: boolean;
+  mipLevels?: Ktx2MipLevel[];
+  compressedData?: Uint8Array;
   ktx2?: Ktx2ParseResult;
 }
 
@@ -198,12 +222,42 @@ export interface GltfMeshData extends MeshData {
   morphWeights?: Float32Array;
   /** Set for points and lines; absent for triangles. */
   topology?: string;
+  /** False when the glTF primitive omitted `NORMAL` (preserves shared indices for `dpdx/dpdy` flat shading). */
+  hasNormals?: boolean;
+  /** True when the mesh should use flat face normals. */
+  flatShaded?: boolean;
+}
+
+export interface GltfMaterialVariant {
+  index: number;
+  name: string;
+}
+
+export interface GltfVariantMapping {
+  materialIndex: number;
+  variants: number[];
+}
+
+export interface GltfPointerTrack {
+  pointer: string;
+  segments: string[];
+  path: 'pointer';
+  interpolation: string;
+  times: Float32Array;
+  values: Float32Array;
+  stride: number;
+}
+
+export interface GltfAnimationClip extends AnimationClip {
+  pointerTracks?: GltfPointerTrack[];
 }
 
 export interface GltfPrimitiveEntry {
   primitiveIndex: number;
   materialIndex: number;
   mesh: GltfMeshData;
+  variantMappings?: GltfVariantMapping[];
+  defaultMaterialIndex?: number;
 }
 
 export interface GltfMeshEntry {
@@ -251,6 +305,8 @@ export interface GltfNode {
   skinIndex: number | null;
   camera: number | null;
   weights: Float32Array | null;
+  visible: boolean;
+  worldVisible: boolean;
   extensions: Record<string, unknown> | null;
   extras: unknown;
 }
@@ -274,6 +330,8 @@ export interface GltfSceneObject extends SceneObjectEntry {
   mesh: GltfMeshData;
   /** Placement relative to its node, for an object that is one of several instances of a node. */
   instanceMatrix?: Float32Array;
+  variantMappings?: GltfVariantMapping[];
+  defaultMaterialIndex?: number;
 }
 
 /** A scene from `createScene`, plus the rest of the file. */
@@ -281,10 +339,11 @@ export interface GltfScene extends GelatinScene {
   objects: GltfSceneObject[];
   materials: GltfMaterial[];
   skins: GltfSkin[];
-  animations: AnimationClip[];
+  animations: GltfAnimationClip[];
   textures: GltfTexture[];
   images: GltfImage[];
   nodes: GltfNode[];
+  materialVariants?: GltfMaterialVariant[];
 }
 
 export interface GltfAsset {
@@ -293,12 +352,14 @@ export interface GltfAsset {
   objects: GltfSceneObject[];
   meshes: GltfMeshEntry[];
   materials: GltfMaterial[];
+  materialVariants: GltfMaterialVariant[];
+  applyMaterialVariant(variant?: number | string | null): number;
   textures: GltfTexture[];
   images: GltfImage[];
   nodes: GltfNode[];
   skins: GltfSkin[];
   /** Clip names are unique: a repeated name gets the clip's number added. */
-  animations: AnimationClip[];
+  animations: GltfAnimationClip[];
   scatterLayers: GltfScene['scatterLayers'];
   lights: LightDesc[];
   cameras: GltfCamera[];

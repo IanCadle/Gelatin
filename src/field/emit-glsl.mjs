@@ -1,5 +1,5 @@
 // @gelatin/engine/field/emit-glsl — CSE-deduplicated GLSL 300 es (WebGL 2) compiler
-// with tree-shaken helpers matching WGSL and CPU JS math 1:1.
+// with tree-shaken helpers (PCG3D/2D, Quilez Voronoi, unrolled fbm/ridged) matching WGSL and CPU JS 1:1.
 
 import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
 
@@ -35,14 +35,22 @@ const GLSL_HELPER_ORDER = [
   'atan2_vec2',
   'atan2_vec3',
   'atan2_vec4',
-  'hash_u32',
+  'pcg2d',
+  'hash_lat2',
+  'hash22',
+  'hash2',
+  'grad2_vec',
+  'noise2d',
+  'pcg3d',
   'hash_lat',
+  'hash33',
+  'hash3',
   'grad3',
   'noise3d',
-  'fbm',
-  'ridged',
-  'hash33',
+  'voronoi2d',
+  'voronoi2_ext',
   'voronoi',
+  'voronoi3_ext',
   'checker',
   'sdf_sphere',
   'sdf_box',
@@ -66,8 +74,8 @@ const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
   pow3_vec4: `vec4 g4_pow3_vec4(vec4 x) { return x * x * x; }`,
   pow_f32: `float g4_pow_f32(float x, float y) {
   if (y == 0.0) return 1.0;
-  if (x == 0.0) {
-    if (y < 0.0) return 1.0 / abs(x);
+  if (abs(x) < 1e-12) {
+    if (y < 0.0) return 1e30;
     return 0.0;
   }
   if (x < 0.0) {
@@ -129,16 +137,67 @@ const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
   atan2_vec4: `vec4 g4_atan2_vec4(vec4 y, vec4 x) {
   return vec4(g4_atan2_f32(y.x, x.x), g4_atan2_f32(y.y, x.y), g4_atan2_f32(y.z, x.z), g4_atan2_f32(y.w, x.w));
 }`,
-  hash_u32: `uint g4_hash_u32(uint n) {
-  n = (n ^ 61u) ^ (n >> 16u);
-  n = n + (n << 3u);
-  n = n ^ (n >> 4u);
-  n = n * 0x27d4eb2du;
-  n = n ^ (n >> 15u);
-  return n;
+  pcg2d: `uvec2 g4_pcg2d(uvec2 v) {
+  v = v * 1664525u + uvec2(1013904223u);
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= (v >> uvec2(16u));
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= (v >> uvec2(16u));
+  return v;
+}`,
+  hash_lat2: `uint g4_hash_lat2(ivec2 ip) {
+  return g4_pcg2d(uvec2(ip)).x;
+}`,
+  hash22: `vec2 g4_hash22(ivec2 ip) {
+  uvec2 v = g4_pcg2d(uvec2(ip));
+  return vec2(v >> uvec2(8u)) * (1.0 / 16777216.0);
+}`,
+  hash2: `float g4_hash2(ivec2 ip) {
+  uvec2 v = g4_pcg2d(uvec2(ip));
+  return float((v.x ^ v.y) >> 8u) * (1.0 / 16777216.0);
+}`,
+  grad2_vec: `vec2 g4_grad2_vec(uint h) {
+  uint g = h & 7u;
+  float a = ((g & 1u) == 0u) ? 1.0 : -1.0;
+  float b = ((g & 2u) == 0u) ? 0.5 : -0.5;
+  return (g < 4u) ? vec2(a, b) : vec2(b, a);
+}`,
+  noise2d: `float g4_noise2d(vec2 p) {
+  vec2 fl = floor(p);
+  ivec2 ip = ivec2(fl);
+  vec2 f = p - fl;
+  vec2 u = f * f * f * (f * (f * 6.0 - vec2(15.0)) + vec2(10.0));
+  float n00 = dot(g4_grad2_vec(g4_hash_lat2(ip + ivec2(0, 0))), f - vec2(0.0, 0.0));
+  float n10 = dot(g4_grad2_vec(g4_hash_lat2(ip + ivec2(1, 0))), f - vec2(1.0, 0.0));
+  float n01 = dot(g4_grad2_vec(g4_hash_lat2(ip + ivec2(0, 1))), f - vec2(0.0, 1.0));
+  float n11 = dot(g4_grad2_vec(g4_hash_lat2(ip + ivec2(1, 1))), f - vec2(1.0, 1.0));
+  float nx0 = mix(n00, n10, u.x);
+  float nx1 = mix(n01, n11, u.x);
+  return clamp(mix(nx0, nx1, u.y) * 0.5 + 0.5, 0.0, 1.0);
+}`,
+  pcg3d: `uvec3 g4_pcg3d(uvec3 v) {
+  v = v * 1664525u + uvec3(1013904223u);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= (v >> uvec3(16u));
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v;
 }`,
   hash_lat: `uint g4_hash_lat(ivec3 ip) {
-  return g4_hash_u32(uint(ip.x) ^ g4_hash_u32(uint(ip.y) ^ g4_hash_u32(uint(ip.z))));
+  return g4_pcg3d(uvec3(ip)).x;
+}`,
+  hash33: `vec3 g4_hash33(ivec3 ip) {
+  uvec3 v = g4_pcg3d(uvec3(ip));
+  return vec3(v >> uvec3(8u)) * (1.0 / 16777216.0);
+}`,
+  hash3: `float g4_hash3(ivec3 ip) {
+  uvec3 v = g4_pcg3d(uvec3(ip));
+  return float((v.x ^ v.y ^ v.z) >> 8u) * (1.0 / 16777216.0);
 }`,
   grad3: `float g4_grad3(uint h, vec3 p) {
   uint g = h & 15u;
@@ -169,40 +228,58 @@ const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
   float nxy1 = mix(nx01, nx11, u.y);
   return clamp(mix(nxy0, nxy1, u.z) * 0.5 + 0.5, 0.0, 1.0);
 }`,
-  fbm: `float g4_fbm(vec3 p, int octaves, float lacunarity, float gain) {
-  float sum = 0.0;
-  float amp = 0.5;
-  float norm = 0.0;
-  vec3 q = p;
-  for (int i = 0; i < 12; i++) {
-    if (i >= octaves) break;
-    sum += amp * g4_noise3d(q);
-    norm += amp;
-    q = q * lacunarity + vec3(17.13, 31.71, 47.29);
-    amp *= gain;
+  voronoi2d: `float g4_voronoi2(vec2 p) {
+  vec2 fl = floor(p);
+  ivec2 ip = ivec2(fl);
+  vec2 fp = p - fl;
+  float md = 8.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      ivec2 g = ivec2(x, y);
+      vec2 o = g4_hash22(ip + g);
+      vec2 r = vec2(g) + o - fp;
+      float d = dot(r, r);
+      md = min(md, d);
+    }
   }
-  return sum / max(norm, 1e-6);
+  return min(sqrt(md), 1.0);
 }`,
-  ridged: `float g4_ridged(vec3 p, int octaves, float lacunarity, float gain) {
-  float sum = 0.0;
-  float amp = 0.5;
-  float norm = 0.0;
-  vec3 q = p;
-  for (int i = 0; i < 12; i++) {
-    if (i >= octaves) break;
-    float n = 1.0 - abs(g4_noise3d(q) * 2.0 - 1.0);
-    sum += amp * n * n;
-    norm += amp;
-    q = q * lacunarity + vec3(17.13, 31.71, 47.29);
-    amp *= gain;
+  voronoi2_ext: `vec3 g4_voronoi2_ext(vec2 p) {
+  vec2 fl = floor(p);
+  ivec2 ip = ivec2(fl);
+  vec2 fp = p - fl;
+  float md = 8.0;
+  vec2 mr = vec2(0.0);
+  ivec2 mg = ivec2(0);
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      ivec2 g = ivec2(x, y);
+      vec2 o = g4_hash22(ip + g);
+      vec2 r = vec2(g) + o - fp;
+      float d = dot(r, r);
+      if (d < md) {
+        md = d;
+        mr = r;
+        mg = g;
+      }
+    }
   }
-  return sum / max(norm, 1e-6);
-}`,
-  hash33: `vec3 g4_hash33(ivec3 ip) {
-  uint hx = g4_hash_u32(uint(ip.x) ^ g4_hash_u32(uint(ip.y) ^ g4_hash_u32(uint(ip.z))));
-  uint hy = g4_hash_u32(hx ^ 0x9e3779b9u);
-  uint hz = g4_hash_u32(hy ^ 0x85ebca6bu);
-  return vec3(float(hx & 0x00ffffffu), float(hy & 0x00ffffffu), float(hz & 0x00ffffffu)) * (1.0 / 16777216.0);
+  float md2 = 8.0;
+  for (int y = -2; y <= 2; y++) {
+    for (int x = -2; x <= 2; x++) {
+      if (x == 0 && y == 0) continue;
+      ivec2 g = mg + ivec2(x, y);
+      vec2 o = g4_hash22(ip + g);
+      vec2 r = vec2(g) + o - fp;
+      vec2 df = r - mr;
+      float dl = dot(df, df);
+      if (dl > 1e-6) {
+        md2 = min(md2, dot(0.5 * (mr + r), df / sqrt(dl)));
+      }
+    }
+  }
+  float cid = g4_hash2(ip + mg);
+  return vec3(min(sqrt(md), 1.0), max(md2, 0.0), cid);
 }`,
   voronoi: `float g4_voronoi(vec3 p) {
   vec3 fl = floor(p);
@@ -221,6 +298,47 @@ const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
     }
   }
   return min(sqrt(md), 1.0);
+}`,
+  voronoi3_ext: `vec3 g4_voronoi3_ext(vec3 p) {
+  vec3 fl = floor(p);
+  ivec3 ip = ivec3(fl);
+  vec3 fp = p - fl;
+  float md = 8.0;
+  vec3 mr = vec3(0.0);
+  ivec3 mg = ivec3(0);
+  for (int z = -1; z <= 1; z++) {
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        ivec3 g = ivec3(x, y, z);
+        vec3 o = g4_hash33(ip + g);
+        vec3 r = vec3(g) + o - fp;
+        float d = dot(r, r);
+        if (d < md) {
+          md = d;
+          mr = r;
+          mg = g;
+        }
+      }
+    }
+  }
+  float md2 = 8.0;
+  for (int z = -1; z <= 1; z++) {
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0 && z == 0) continue;
+        ivec3 g = mg + ivec3(x, y, z);
+        vec3 o = g4_hash33(ip + g);
+        vec3 r = vec3(g) + o - fp;
+        vec3 df = r - mr;
+        float dl = dot(df, df);
+        if (dl > 1e-6) {
+          md2 = min(md2, dot(0.5 * (mr + r), df / sqrt(dl)));
+        }
+      }
+    }
+  }
+  float cid = g4_hash3(ip + mg);
+  return vec3(min(sqrt(md), 1.0), max(md2, 0.0), cid);
 }`,
   checker: `float g4_checker(vec3 p) {
   return fract((floor(p.x) + floor(p.y) + floor(p.z)) * 0.5) * 2.0;
@@ -270,6 +388,47 @@ const GLSL_HELPERS = /* @__PURE__ */ Object.freeze({
 }`,
 });
 
+function buildUnrolledFractalGlsl(key) {
+  const m = /^(fbm2d|ridged2d|fbm|ridged)_(\d+)$/.exec(key);
+  if (!m) return null;
+  const kind = m[1];
+  const oct = Number(m[2]);
+  const is2D = kind.includes('2d');
+  const isRidged = kind.startsWith('ridged');
+  const pType = is2D ? 'vec2' : 'vec3';
+  const shift = is2D ? 'vec2(17.13, 31.71)' : 'vec3(17.13, 31.71, 47.29)';
+  const noiseFn = is2D ? 'g4_noise2d' : 'g4_noise3d';
+
+  if (oct === 1) {
+    if (!isRidged) return `float g4_${key}(${pType} p, float lac, float gn) {\n  return ${noiseFn}(p);\n}`;
+    return `float g4_${key}(${pType} p, float lac, float gn) {\n  float r0 = 1.0 - abs(${noiseFn}(p) * 2.0 - 1.0);\n  return r0 * r0;\n}`;
+  }
+
+  const lines = [
+    `float g4_${key}(${pType} p, float lac, float gn) {`,
+    `  float acc = 0.0;`,
+    `  float amp = 0.5;`,
+    `  float nrm = 0.0;`,
+    `  ${pType} q = p;`,
+  ];
+  for (let i = 0; i < oct; i++) {
+    if (!isRidged) {
+      lines.push(`  acc += amp * ${noiseFn}(q);`);
+    } else {
+      lines.push(`  float r${i} = 1.0 - abs(${noiseFn}(q) * 2.0 - 1.0);`);
+      lines.push(`  acc += amp * r${i} * r${i};`);
+    }
+    lines.push(`  nrm += amp;`);
+    if (i < oct - 1) {
+      lines.push(`  q = q * lac + ${shift};`);
+      lines.push(`  amp *= gn;`);
+    }
+  }
+  lines.push(`  return acc / max(nrm, 1e-6);`);
+  lines.push(`}`);
+  return lines.join('\n');
+}
+
 const FIELD_INPUT_STRUCT = `struct G4FieldInput {
   vec3 pos;
   vec3 normal;
@@ -280,15 +439,6 @@ const FIELD_INPUT_STRUCT = `struct G4FieldInput {
   float thickness;
   vec3 viewDir;
   vec3 cameraPos;
-};`;
-
-const MATERIAL_OUT_STRUCT = `struct G4MaterialOut {
-  vec3 color;
-  float roughness;
-  float metallic;
-  float height;
-  vec3 emissive;
-  float clearcoat;
 };`;
 
 function fmtGlslLiteral(type, val) {
@@ -372,12 +522,20 @@ function emitNodeExpr(node, ref, inputMode) {
       const condExpr = node.args[0].type === 'bool' ? a[0] : `(${a[0]} > 0.0)`;
       return `((${condExpr}) ? (${a[1]}) : (${a[2]}))`;
     }
+    case 'noise2D': return `g4_noise2d(${a[0]})`;
     case 'noise3D': return `g4_noise3d(${a[0]})`;
     case 'fbm':
-      return `g4_fbm(${a[0]}, ${node.value.octaves}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      return `g4_fbm_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+    case 'fbm2D':
+      return `g4_fbm2d_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
     case 'ridged':
-      return `g4_ridged(${a[0]}, ${node.value.octaves}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      return `g4_ridged_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+    case 'ridged2D':
+      return `g4_ridged2d_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
     case 'voronoi': return `g4_voronoi(${a[0]})`;
+    case 'voronoi2D': return `g4_voronoi2(${a[0]})`;
+    case 'voronoi3Ext': return `g4_voronoi3_ext(${a[0]})`;
+    case 'voronoi2Ext': return `g4_voronoi2_ext(${a[0]})`;
     case 'checker': return `g4_checker(${a[0]})`;
     case 'sdfSphere': return `g4_sdf_sphere(${a[0]}, ${a[1]})`;
     case 'sdfBox': return `g4_sdf_box(${a[0]}, ${a[1]})`;
@@ -412,7 +570,12 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
 
   if (includeStructs) {
     if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT);
-    if (graph.isMaterial) sections.push(MATERIAL_OUT_STRUCT);
+    if (graph.isMaterial) {
+      const matFields = graph.rootEntries
+        .map((r) => `  ${GLSL_TYPE[r.expr.type]} ${r.name};`)
+        .join('\n');
+      sections.push(`struct G4MaterialOut {\n${matFields}\n};`);
+    }
     if (graph.usedUniforms.size > 0) {
       const uList = Array.from(graph.usedUniforms.values());
       const fields = uList
@@ -424,13 +587,25 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
     }
   }
 
-  // Tree-shaken GLSL helpers
+  // Tree-shaken GLSL helpers (static + unrolled fractals)
   const emittedHelperNames = [];
   const helperBlocks = [];
   for (const hKey of GLSL_HELPER_ORDER) {
     if (graph.usedHelpers.has(hKey)) {
       emittedHelperNames.push(hKey);
       helperBlocks.push(GLSL_HELPERS[hKey]);
+    }
+  }
+  const dynKeys = [];
+  for (const hKey of graph.usedHelpers) {
+    if (!Object.hasOwn(GLSL_HELPERS, hKey)) dynKeys.push(hKey);
+  }
+  dynKeys.sort();
+  for (const hKey of dynKeys) {
+    const fnCode = buildUnrolledFractalGlsl(hKey);
+    if (fnCode) {
+      emittedHelperNames.push(hKey);
+      helperBlocks.push(fnCode);
     }
   }
   if (helperBlocks.length > 0) {

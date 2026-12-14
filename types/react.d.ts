@@ -1,0 +1,132 @@
+/**
+ * @module @gelatin/engine/react
+ * SSR-safe React 18/19 StrictMode viewer hook and canvas adapter with zero hard `react` runtime dependency.
+ */
+
+import type { EnvironmentInput, PresetName } from './core.js';
+import type { AOVModeName } from './gpu.js';
+import type {
+  MountViewerOptions, OrbitCameraOptions, PickHit, SceneFactory, SceneSource, SetSceneOptions, ViewerBackend,
+  ViewerCapabilities, ViewerHandle, ViewerQuality, mountViewer,
+} from './viewer.js';
+
+/** Ref container compatible with React 18 and React 19 `useRef` objects. */
+export interface ReactRefObject<T> {
+  current: T | null;
+}
+
+/** Minimal React 18/19 hooks surface required by `useGelatinViewer`. */
+export interface ReactHooksApi {
+  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void;
+  useRef<T>(initialValue: T): { current: T };
+  useState<S>(initialState: S | (() => S)): readonly [S, (value: S | ((prev: S) => S)) => void];
+}
+
+/** Minimal React 18/19 module surface required by `createGelatinReact`. */
+export interface ReactApi extends ReactHooksApi {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  createElement(type: string, props?: Record<string, any> | null, ...children: any[]): any;
+}
+
+export interface MountViewerWithAbortOptions extends MountViewerOptions {
+  /** Cancels an in-flight mount and disposes any late-resolving handle cleanly. */
+  signal?: AbortSignal | null;
+  /** Optional custom mount implementation (defaults to lazy `@gelatin/engine/viewer` `mountViewer`). */
+  mount?: typeof mountViewer;
+}
+
+export interface UseGelatinViewerOptions extends MountViewerWithAbortOptions {
+  /** Set to `false` to defer mounting or unmount the active viewer. Default `true`. */
+  enabled?: boolean;
+  /** Changing `mountKey` disposes the active viewer and mounts a fresh instance. */
+  mountKey?: string | number;
+  /** Options forwarded to `viewer.setScene(...)` when `scene` updates on an already-mounted viewer. */
+  setSceneOptions?: SetSceneOptions;
+  /** Called once the viewer is mounted and ready. */
+  onReady?: (viewer: ViewerHandle) => void;
+  /** Called when mounting or live scene updates fail with a non-abort error. */
+  onError?: (error: Error) => void;
+}
+
+export interface UseGelatinViewerResult {
+  readonly viewer: ViewerHandle | null;
+  readonly backend: ViewerBackend | null;
+  readonly ready: boolean;
+  readonly error: Error | null;
+}
+
+export interface GelatinCanvasProps {
+  scene?: SceneSource | Promise<SceneSource> | SceneFactory;
+  options?: UseGelatinViewerOptions;
+  preferredBackend?: 'auto' | ViewerBackend;
+  strictBackend?: boolean;
+  quality?: ViewerQuality;
+  environment?: EnvironmentInput | PresetName;
+  aov?: AOVModeName;
+  camera?: OrbitCameraOptions;
+  autoFrame?: boolean;
+  continuous?: boolean;
+  interactive?: boolean;
+  shadows?: boolean;
+  enabled?: boolean;
+  mountKey?: string | number;
+  setSceneOptions?: SetSceneOptions;
+  signal?: AbortSignal | null;
+  mount?: typeof mountViewer;
+  onPick?: (hit: PickHit | null) => void;
+  onAovChange?: (mode: AOVModeName) => void;
+  onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
+  onTick?: (dt: number, elapsedSec: number, viewer: ViewerHandle) => void;
+  onDeviceLost?: (info: { reason?: string; message?: string }) => void;
+  onDeviceRestored?: () => void;
+  onReady?: (viewer: ViewerHandle) => void;
+  onError?: (error: Error) => void;
+  /** Optional SSR/loading placeholder rendered until `ready` is true (or `error` is set). */
+  fallback?: unknown;
+  id?: string;
+  className?: string;
+  style?: Record<string, string | number | undefined>;
+  title?: string;
+  role?: string;
+  'aria-label'?: string;
+  [key: string]: unknown;
+}
+
+export interface GelatinReactBindings {
+  useGelatinViewer(
+    containerRef: ReactRefObject<HTMLElement | HTMLCanvasElement>,
+    sceneOrFactory?: SceneSource | Promise<SceneSource> | SceneFactory,
+    opts?: UseGelatinViewerOptions,
+  ): UseGelatinViewerResult;
+  GelatinCanvas(props?: GelatinCanvasProps): unknown;
+}
+
+/** Returns true when `error` represents an `AbortSignal` cancellation. */
+export declare function isAbortError(error: unknown): boolean;
+
+/**
+ * Mounts a Gelatin 4 viewer with `AbortSignal` cancellation for React 18/19 StrictMode safety.
+ * Resolves to `null` (and disposes any late-arriving handle) if `signal` aborts before mount completes.
+ */
+export declare function mountViewerWithAbort(
+  container: HTMLElement | HTMLCanvasElement | string,
+  sceneOrFactory?: SceneSource | Promise<SceneSource> | SceneFactory,
+  opts?: MountViewerWithAbortOptions,
+): Promise<ViewerHandle | null>;
+
+/**
+ * React 18/19 StrictMode-safe and SSR-safe hook that mounts a Gelatin 4 viewer into `containerRef`.
+ * Dynamic `scene`, `environment`, and `aov` updates sync onto the live viewer without remounting WebGPU.
+ */
+export declare function useGelatinViewer(
+  react: ReactHooksApi,
+  containerRef: ReactRefObject<HTMLElement | HTMLCanvasElement>,
+  sceneOrFactory?: SceneSource | Promise<SceneSource> | SceneFactory,
+  opts?: UseGelatinViewerOptions,
+): UseGelatinViewerResult;
+
+/**
+ * Binds Gelatin 4 React helpers to the caller's React 18/19 module without adding a runtime dependency.
+ * Returns `{ useGelatinViewer, GelatinCanvas }`.
+ */
+export declare function createGelatinReact(react: ReactApi): GelatinReactBindings;

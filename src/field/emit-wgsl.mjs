@@ -1,15 +1,26 @@
-// @gelatin/engine/field/emit-wgsl — CSE-deduplicated WGSL compiler with tree-shaken helpers
-// and static-hoist optimization report for GPU Texture2DArray baking.
+// @gelatin/engine/field/emit-wgsl — CSE-deduplicated WGSL compiler with tree-shaken helpers,
+// PCG3D/2D hashing, exact Quilez Voronoi, compile-time unrolled fbm/ridged,
+// forward-mode analytical AD height gradients, and static-hoist optimization report.
 
-import { analyzeFieldGraph, fmtFloat, tagComment } from './ast.mjs';
+import { analyzeFieldGraph, fmtFloat, tagComment, TYPE_WIDTH } from './ast.mjs';
 
-const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
+export const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
   f32: 'f32',
   vec2: 'vec2<f32>',
   vec3: 'vec3<f32>',
   vec4: 'vec4<f32>',
   bool: 'bool',
 });
+
+const WGSL_AD_DER_TYPE = /* @__PURE__ */ Object.freeze({
+  f32: 'vec3<f32>',
+  vec2: 'mat2x3<f32>',
+  vec3: 'mat3x3<f32>',
+  vec4: 'mat4x3<f32>',
+});
+
+const COMP = ['x', 'y', 'z', 'w'];
+const SWIZ_IDX = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
 
 const WGSL_HELPER_ORDER = [
   'mod_f32',
@@ -35,6 +46,7 @@ const WGSL_HELPER_ORDER = [
   'smoothstep_vec2',
   'smoothstep_vec3',
   'smoothstep_vec4',
+  'dsmoothstep',
   'atan2_f32',
   'atan2_vec2',
   'atan2_vec3',
@@ -59,14 +71,25 @@ const WGSL_HELPER_ORDER = [
   'acos_vec2',
   'acos_vec3',
   'acos_vec4',
-  'hash_u32',
+  'pcg2d',
+  'hash_lat2',
+  'hash22',
+  'hash2',
+  'grad2_vec',
+  'noise2d',
+  'noise2d_d',
+  'pcg3d',
   'hash_lat',
-  'grad3',
-  'noise3d',
-  'fbm',
-  'ridged',
   'hash33',
+  'hash3',
+  'grad3',
+  'grad3_vec',
+  'noise3d',
+  'noise3d_d',
+  'voronoi2d',
+  'voronoi2_ext',
   'voronoi',
+  'voronoi3_ext',
   'checker',
   'sdf_sphere',
   'sdf_box',
@@ -102,8 +125,8 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   pow3_vec4: `fn g4_pow3_vec4(x: vec4<f32>) -> vec4<f32> { return x * x * x; }`,
   pow_f32: `fn g4_pow_f32(x: f32, y: f32) -> f32 {
   if (y == 0.0) { return 1.0; }
-  if (x == 0.0) {
-    if (y < 0.0) { return 1.0 / abs(x); }
+  if (abs(x) < 1e-12) {
+    if (y < 0.0) { return 1e30; }
     return 0.0;
   }
   if (x < 0.0) {
@@ -152,6 +175,14 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   smoothstep_vec4: `fn g4_smoothstep_vec4(e0: vec4<f32>, e1: vec4<f32>, x: vec4<f32>) -> vec4<f32> {
   return vec4<f32>(g4_smoothstep_f32(e0.x, e1.x, x.x), g4_smoothstep_f32(e0.y, e1.y, x.y), g4_smoothstep_f32(e0.z, e1.z, x.z), g4_smoothstep_f32(e0.w, e1.w, x.w));
 }`,
+  dsmoothstep: `fn g4_dsmoothstep(e0: f32, de0: vec3<f32>, e1: f32, de1: vec3<f32>, x: f32, dx: vec3<f32>) -> vec3<f32> {
+  let d: f32 = e1 - e0;
+  if (abs(d) <= 1e-12) { return vec3<f32>(0.0); }
+  let u: f32 = (x - e0) / d;
+  if (u <= 0.0 || u >= 1.0) { return vec3<f32>(0.0); }
+  let du: vec3<f32> = ((dx - de0) - u * (de1 - de0)) / d;
+  return du * (6.0 * u * (1.0 - u));
+}`,
   atan2_f32: `fn g4_atan2_f32(y: f32, x: f32) -> f32 {
   if (x == 0.0 && y == 0.0) { return 0.0; }
   return atan2(y, x);
@@ -185,17 +216,90 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   acos_vec2: `fn g4_acos_vec2(x: vec2<f32>) -> vec2<f32> { return acos(x); }`,
   acos_vec3: `fn g4_acos_vec3(x: vec3<f32>) -> vec3<f32> { return acos(x); }`,
   acos_vec4: `fn g4_acos_vec4(x: vec4<f32>) -> vec4<f32> { return acos(x); }`,
-  hash_u32: `fn g4_hash_u32(n_in: u32) -> u32 {
-  var n: u32 = n_in;
-  n = (n ^ 61u) ^ (n >> 16u);
-  n = n + (n << 3u);
-  n = n ^ (n >> 4u);
-  n = n * 0x27d4eb2du;
-  n = n ^ (n >> 15u);
-  return n;
+  pcg2d: `fn g4_pcg2d(v_in: vec2<u32>) -> vec2<u32> {
+  var v: vec2<u32> = v_in * 1664525u + vec2<u32>(1013904223u);
+  v.x = v.x + v.y * 1664525u;
+  v.y = v.y + v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  v.x = v.x + v.y * 1664525u;
+  v.y = v.y + v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  return v;
+}`,
+  hash_lat2: `fn g4_hash_lat2(ip: vec2<i32>) -> u32 {
+  return g4_pcg2d(bitcast<vec2<u32>>(ip)).x;
+}`,
+  hash22: `fn g4_hash22(ip: vec2<i32>) -> vec2<f32> {
+  let v: vec2<u32> = g4_pcg2d(bitcast<vec2<u32>>(ip));
+  return vec2<f32>(v >> vec2<u32>(8u)) * (1.0 / 16777216.0);
+}`,
+  hash2: `fn g4_hash2(ip: vec2<i32>) -> f32 {
+  let v: vec2<u32> = g4_pcg2d(bitcast<vec2<u32>>(ip));
+  return f32((v.x ^ v.y) >> 8u) * (1.0 / 16777216.0);
+}`,
+  grad2_vec: `fn g4_grad2_vec(h: u32) -> vec2<f32> {
+  let g: u32 = h & 7u;
+  let a: f32 = select(-1.0, 1.0, (g & 1u) == 0u);
+  let b: f32 = select(-0.5, 0.5, (g & 2u) == 0u);
+  return select(vec2<f32>(b, a), vec2<f32>(a, b), g < 4u);
+}`,
+  noise2d: `fn g4_noise2d(p: vec2<f32>) -> f32 {
+  let fl: vec2<f32> = floor(p);
+  let ip: vec2<i32> = vec2<i32>(fl);
+  let f: vec2<f32> = p - fl;
+  let u: vec2<f32> = f * f * f * (f * (f * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
+  let n00: f32 = dot(g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(0, 0))), f - vec2<f32>(0.0, 0.0));
+  let n10: f32 = dot(g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(1, 0))), f - vec2<f32>(1.0, 0.0));
+  let n01: f32 = dot(g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(0, 1))), f - vec2<f32>(0.0, 1.0));
+  let n11: f32 = dot(g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(1, 1))), f - vec2<f32>(1.0, 1.0));
+  let nx0: f32 = mix(n00, n10, u.x);
+  let nx1: f32 = mix(n01, n11, u.x);
+  return clamp(mix(nx0, nx1, u.y) * 0.5 + 0.5, 0.0, 1.0);
+}`,
+  noise2d_d: `fn g4_noise2d_d(p: vec2<f32>) -> vec3<f32> {
+  let fl: vec2<f32> = floor(p);
+  let ip: vec2<i32> = vec2<i32>(fl);
+  let f: vec2<f32> = p - fl;
+  let u: vec2<f32> = f * f * f * (f * (f * 6.0 - vec2<f32>(15.0)) + vec2<f32>(10.0));
+  let du: vec2<f32> = 30.0 * f * f * (f * (f - vec2<f32>(2.0)) + vec2<f32>(1.0));
+  let g00: vec2<f32> = g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(0, 0)));
+  let g10: vec2<f32> = g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(1, 0)));
+  let g01: vec2<f32> = g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(0, 1)));
+  let g11: vec2<f32> = g4_grad2_vec(g4_hash_lat2(ip + vec2<i32>(1, 1)));
+  let n00: f32 = dot(g00, f - vec2<f32>(0.0, 0.0));
+  let n10: f32 = dot(g10, f - vec2<f32>(1.0, 0.0));
+  let n01: f32 = dot(g01, f - vec2<f32>(0.0, 1.0));
+  let n11: f32 = dot(g11, f - vec2<f32>(1.0, 1.0));
+  let k1: f32 = n10 - n00;
+  let k2: f32 = n01 - n00;
+  let k3: f32 = n00 - n10 - n01 + n11;
+  let raw: f32 = n00 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+  let grd: vec2<f32> = mix(mix(g00, g10, u.x), mix(g01, g11, u.x), u.y) + du * vec2<f32>(k1 + k3 * u.y, k2 + k3 * u.x);
+  let val: f32 = clamp(raw * 0.5 + 0.5, 0.0, 1.0);
+  let drv: vec2<f32> = select(vec2<f32>(0.0), grd * 0.5, raw > -1.0 && raw < 1.0);
+  return vec3<f32>(val, drv);
+}`,
+  pcg3d: `fn g4_pcg3d(v_in: vec3<u32>) -> vec3<u32> {
+  var v: vec3<u32> = v_in * 1664525u + vec3<u32>(1013904223u);
+  v.x = v.x + v.y * v.z;
+  v.y = v.y + v.z * v.x;
+  v.z = v.z + v.x * v.y;
+  v = v ^ (v >> vec3<u32>(16u));
+  v.x = v.x + v.y * v.z;
+  v.y = v.y + v.z * v.x;
+  v.z = v.z + v.x * v.y;
+  return v;
 }`,
   hash_lat: `fn g4_hash_lat(ip: vec3<i32>) -> u32 {
-  return g4_hash_u32(bitcast<u32>(ip.x) ^ g4_hash_u32(bitcast<u32>(ip.y) ^ g4_hash_u32(bitcast<u32>(ip.z))));
+  return g4_pcg3d(bitcast<vec3<u32>>(ip)).x;
+}`,
+  hash33: `fn g4_hash33(ip: vec3<i32>) -> vec3<f32> {
+  let v: vec3<u32> = g4_pcg3d(bitcast<vec3<u32>>(ip));
+  return vec3<f32>(v >> vec3<u32>(8u)) * (1.0 / 16777216.0);
+}`,
+  hash3: `fn g4_hash3(ip: vec3<i32>) -> f32 {
+  let v: vec3<u32> = g4_pcg3d(bitcast<vec3<u32>>(ip));
+  return f32((v.x ^ v.y ^ v.z) >> 8u) * (1.0 / 16777216.0);
 }`,
   grad3: `fn g4_grad3(h: u32, p: vec3<f32>) -> f32 {
   let g: u32 = h & 15u;
@@ -204,6 +308,15 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   let a: f32 = select(-u, u, (g & 1u) == 0u);
   let b: f32 = select(-v, v, (g & 2u) == 0u);
   return a + b;
+}`,
+  grad3_vec: `fn g4_grad3_vec(h: u32) -> vec3<f32> {
+  let g: u32 = h & 15u;
+  let a: f32 = select(-1.0, 1.0, (g & 1u) == 0u);
+  let b: f32 = select(-1.0, 1.0, (g & 2u) == 0u);
+  if (g < 4u) { return vec3<f32>(a, b, 0.0); }
+  if (g < 8u) { return vec3<f32>(a, 0.0, b); }
+  if (g == 12u || g == 14u) { return vec3<f32>(b, a, 0.0); }
+  return vec3<f32>(0.0, a, b);
 }`,
   noise3d: `fn g4_noise3d(p: vec3<f32>) -> f32 {
   let fl: vec3<f32> = floor(p);
@@ -226,40 +339,99 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
   let nxy1: f32 = mix(nx01, nx11, u.y);
   return clamp(mix(nxy0, nxy1, u.z) * 0.5 + 0.5, 0.0, 1.0);
 }`,
-  fbm: `fn g4_fbm(p: vec3<f32>, octaves: i32, lacunarity: f32, gain: f32) -> f32 {
-  var sum: f32 = 0.0;
-  var amp: f32 = 0.5;
-  var norm: f32 = 0.0;
-  var q: vec3<f32> = p;
-  for (var i: i32 = 0; i < 12; i = i + 1) {
-    if (i >= octaves) { break; }
-    sum = sum + amp * g4_noise3d(q);
-    norm = norm + amp;
-    q = q * lacunarity + vec3<f32>(17.13, 31.71, 47.29);
-    amp = amp * gain;
-  }
-  return sum / max(norm, 1e-6);
+  noise3d_d: `fn g4_noise3d_d(p: vec3<f32>) -> vec4<f32> {
+  let fl: vec3<f32> = floor(p);
+  let ip: vec3<i32> = vec3<i32>(fl);
+  let f: vec3<f32> = p - fl;
+  let u: vec3<f32> = f * f * f * (f * (f * 6.0 - vec3<f32>(15.0)) + vec3<f32>(10.0));
+  let du: vec3<f32> = 30.0 * f * f * (f * (f - vec3<f32>(2.0)) + vec3<f32>(1.0));
+  let g000: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(0, 0, 0)));
+  let g100: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(1, 0, 0)));
+  let g010: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(0, 1, 0)));
+  let g110: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(1, 1, 0)));
+  let g001: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(0, 0, 1)));
+  let g101: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(1, 0, 1)));
+  let g011: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(0, 1, 1)));
+  let g111: vec3<f32> = g4_grad3_vec(g4_hash_lat(ip + vec3<i32>(1, 1, 1)));
+  let n000: f32 = dot(g000, f - vec3<f32>(0.0, 0.0, 0.0));
+  let n100: f32 = dot(g100, f - vec3<f32>(1.0, 0.0, 0.0));
+  let n010: f32 = dot(g010, f - vec3<f32>(0.0, 1.0, 0.0));
+  let n110: f32 = dot(g110, f - vec3<f32>(1.0, 1.0, 0.0));
+  let n001: f32 = dot(g001, f - vec3<f32>(0.0, 0.0, 1.0));
+  let n101: f32 = dot(g101, f - vec3<f32>(1.0, 0.0, 1.0));
+  let n011: f32 = dot(g011, f - vec3<f32>(0.0, 1.0, 1.0));
+  let n111: f32 = dot(g111, f - vec3<f32>(1.0, 1.0, 1.0));
+  let k1: f32 = n100 - n000;
+  let k2: f32 = n010 - n000;
+  let k3: f32 = n001 - n000;
+  let k4: f32 = n000 - n100 - n010 + n110;
+  let k5: f32 = n000 - n010 - n001 + n011;
+  let k6: f32 = n000 - n100 - n001 + n101;
+  let k7: f32 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+  let raw: f32 = n000 + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+  let gx00: vec3<f32> = mix(g000, g100, u.x);
+  let gx10: vec3<f32> = mix(g010, g110, u.x);
+  let gx01: vec3<f32> = mix(g001, g101, u.x);
+  let gx11: vec3<f32> = mix(g011, g111, u.x);
+  let gxy0: vec3<f32> = mix(gx00, gx10, u.y);
+  let gxy1: vec3<f32> = mix(gx01, gx11, u.y);
+  let grd: vec3<f32> = mix(gxy0, gxy1, u.z) + du * vec3<f32>(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z, k2 + k4 * u.x + k5 * u.z + k7 * u.x * u.z, k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+  let val: f32 = clamp(raw * 0.5 + 0.5, 0.0, 1.0);
+  let drv: vec3<f32> = select(vec3<f32>(0.0), grd * 0.5, raw > -1.0 && raw < 1.0);
+  return vec4<f32>(val, drv);
 }`,
-  ridged: `fn g4_ridged(p: vec3<f32>, octaves: i32, lacunarity: f32, gain: f32) -> f32 {
-  var sum: f32 = 0.0;
-  var amp: f32 = 0.5;
-  var norm: f32 = 0.0;
-  var q: vec3<f32> = p;
-  for (var i: i32 = 0; i < 12; i = i + 1) {
-    if (i >= octaves) { break; }
-    let n: f32 = 1.0 - abs(g4_noise3d(q) * 2.0 - 1.0);
-    sum = sum + amp * n * n;
-    norm = norm + amp;
-    q = q * lacunarity + vec3<f32>(17.13, 31.71, 47.29);
-    amp = amp * gain;
+  voronoi2d: `fn g4_voronoi2(p: vec2<f32>) -> f32 {
+  let fl: vec2<f32> = floor(p);
+  let ip: vec2<i32> = vec2<i32>(fl);
+  let fp: vec2<f32> = p - fl;
+  var md: f32 = 8.0;
+  for (var y: i32 = -1; y <= 1; y = y + 1) {
+    for (var x: i32 = -1; x <= 1; x = x + 1) {
+      let g: vec2<i32> = vec2<i32>(x, y);
+      let o: vec2<f32> = g4_hash22(ip + g);
+      let r: vec2<f32> = vec2<f32>(g) + o - fp;
+      let d: f32 = dot(r, r);
+      md = min(md, d);
+    }
   }
-  return sum / max(norm, 1e-6);
+  return min(sqrt(md), 1.0);
 }`,
-  hash33: `fn g4_hash33(ip: vec3<i32>) -> vec3<f32> {
-  let hx: u32 = g4_hash_u32(bitcast<u32>(ip.x) ^ g4_hash_u32(bitcast<u32>(ip.y) ^ g4_hash_u32(bitcast<u32>(ip.z))));
-  let hy: u32 = g4_hash_u32(hx ^ 0x9e3779b9u);
-  let hz: u32 = g4_hash_u32(hy ^ 0x85ebca6bu);
-  return vec3<f32>(f32(hx & 0x00ffffffu), f32(hy & 0x00ffffffu), f32(hz & 0x00ffffffu)) * (1.0 / 16777216.0);
+  voronoi2_ext: `fn g4_voronoi2_ext(p: vec2<f32>) -> vec3<f32> {
+  let fl: vec2<f32> = floor(p);
+  let ip: vec2<i32> = vec2<i32>(fl);
+  let fp: vec2<f32> = p - fl;
+  var md: f32 = 8.0;
+  var mr: vec2<f32> = vec2<f32>(0.0);
+  var mg: vec2<i32> = vec2<i32>(0);
+  for (var y: i32 = -1; y <= 1; y = y + 1) {
+    for (var x: i32 = -1; x <= 1; x = x + 1) {
+      let g: vec2<i32> = vec2<i32>(x, y);
+      let o: vec2<f32> = g4_hash22(ip + g);
+      let r: vec2<f32> = vec2<f32>(g) + o - fp;
+      let d: f32 = dot(r, r);
+      if (d < md) {
+        md = d;
+        mr = r;
+        mg = g;
+      }
+    }
+  }
+  var md2: f32 = 8.0;
+  for (var y: i32 = -2; y <= 2; y = y + 1) {
+    for (var x: i32 = -2; x <= 2; x = x + 1) {
+      if (x == 0 && y == 0) { continue; }
+      let g: vec2<i32> = mg + vec2<i32>(x, y);
+      let o: vec2<f32> = g4_hash22(ip + g);
+      let r: vec2<f32> = vec2<f32>(g) + o - fp;
+      let df: vec2<f32> = r - mr;
+      let dl: f32 = dot(df, df);
+      if (dl > 1e-6) {
+        md2 = min(md2, dot(0.5 * (mr + r), df / sqrt(dl)));
+      }
+    }
+  }
+  let cid: f32 = g4_hash2(ip + mg);
+  return vec3<f32>(min(sqrt(md), 1.0), max(md2, 0.0), cid);
 }`,
   voronoi: `fn g4_voronoi(p: vec3<f32>) -> f32 {
   let fl: vec3<f32> = floor(p);
@@ -278,6 +450,47 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
     }
   }
   return min(sqrt(md), 1.0);
+}`,
+  voronoi3_ext: `fn g4_voronoi3_ext(p: vec3<f32>) -> vec3<f32> {
+  let fl: vec3<f32> = floor(p);
+  let ip: vec3<i32> = vec3<i32>(fl);
+  let fp: vec3<f32> = p - fl;
+  var md: f32 = 8.0;
+  var mr: vec3<f32> = vec3<f32>(0.0);
+  var mg: vec3<i32> = vec3<i32>(0);
+  for (var z: i32 = -1; z <= 1; z = z + 1) {
+    for (var y: i32 = -1; y <= 1; y = y + 1) {
+      for (var x: i32 = -1; x <= 1; x = x + 1) {
+        let g: vec3<i32> = vec3<i32>(x, y, z);
+        let o: vec3<f32> = g4_hash33(ip + g);
+        let r: vec3<f32> = vec3<f32>(g) + o - fp;
+        let d: f32 = dot(r, r);
+        if (d < md) {
+          md = d;
+          mr = r;
+          mg = g;
+        }
+      }
+    }
+  }
+  var md2: f32 = 8.0;
+  for (var z: i32 = -1; z <= 1; z = z + 1) {
+    for (var y: i32 = -1; y <= 1; y = y + 1) {
+      for (var x: i32 = -1; x <= 1; x = x + 1) {
+        if (x == 0 && y == 0 && z == 0) { continue; }
+        let g: vec3<i32> = mg + vec3<i32>(x, y, z);
+        let o: vec3<f32> = g4_hash33(ip + g);
+        let r: vec3<f32> = vec3<f32>(g) + o - fp;
+        let df: vec3<f32> = r - mr;
+        let dl: f32 = dot(df, df);
+        if (dl > 1e-6) {
+          md2 = min(md2, dot(0.5 * (mr + r), df / sqrt(dl)));
+        }
+      }
+    }
+  }
+  let cid: f32 = g4_hash3(ip + mg);
+  return vec3<f32>(min(sqrt(md), 1.0), max(md2, 0.0), cid);
 }`,
   checker: `fn g4_checker(p: vec3<f32>) -> f32 {
   return fract((floor(p.x) + floor(p.y) + floor(p.z)) * 0.5) * 2.0;
@@ -327,7 +540,80 @@ const WGSL_HELPERS = /* @__PURE__ */ Object.freeze({
 }`,
 });
 
-const FIELD_INPUT_STRUCT = `struct G4FieldInput {
+function buildUnrolledFractalWgsl(key) {
+  const m = /^(fbm2d_d|ridged2d_d|fbm_d|ridged_d|fbm2d|ridged2d|fbm|ridged)_(\d+)$/.exec(key);
+  if (!m) return null;
+  const kind = m[1];
+  const oct = Number(m[2]);
+  const is2D = kind.includes('2d');
+  const isRidged = kind.startsWith('ridged');
+  const isAd = kind.endsWith('_d');
+  const pType = is2D ? 'vec2<f32>' : 'vec3<f32>';
+  const shift = is2D ? 'vec2<f32>(17.13, 31.71)' : 'vec3<f32>(17.13, 31.71, 47.29)';
+  const noiseFn = is2D ? (isAd ? 'g4_noise2d_d' : 'g4_noise2d') : (isAd ? 'g4_noise3d_d' : 'g4_noise3d');
+  const retType = isAd ? (is2D ? 'vec3<f32>' : 'vec4<f32>') : 'f32';
+  const gSwiz = is2D ? 'yz' : 'yzw';
+
+  if (oct === 1) {
+    if (!isAd && !isRidged) {
+      return `fn g4_${key}(p: ${pType}, lac: f32, gn: f32) -> f32 {\n  return ${noiseFn}(p);\n}`;
+    }
+    if (!isAd && isRidged) {
+      return `fn g4_${key}(p: ${pType}, lac: f32, gn: f32) -> f32 {\n  let r0: f32 = 1.0 - abs(${noiseFn}(p) * 2.0 - 1.0);\n  return r0 * r0;\n}`;
+    }
+    if (isAd && !isRidged) {
+      return `fn g4_${key}(p: ${pType}, lac: f32, gn: f32) -> ${retType} {\n  return ${noiseFn}(p);\n}`;
+    }
+    return `fn g4_${key}(p: ${pType}, lac: f32, gn: f32) -> ${retType} {\n  let d0: ${retType} = ${noiseFn}(p);\n  let s0: f32 = d0.x * 2.0 - 1.0;\n  let r0: f32 = 1.0 - abs(s0);\n  return ${retType}(r0 * r0, (-4.0 * r0 * sign(s0)) * d0.${gSwiz});\n}`;
+  }
+
+  const lines = [
+    `fn g4_${key}(p: ${pType}, lac: f32, gn: f32) -> ${retType} {`,
+    `  var acc: f32 = 0.0;`,
+    ...(isAd ? [`  var grd: ${pType} = ${pType}(0.0);`] : []),
+    `  var amp: f32 = 0.5;`,
+    ...(isAd ? [`  var frq: f32 = 1.0;`] : []),
+    `  var nrm: f32 = 0.0;`,
+    `  var q: ${pType} = p;`,
+  ];
+  for (let i = 0; i < oct; i++) {
+    if (!isAd) {
+      if (!isRidged) {
+        lines.push(`  acc = acc + amp * ${noiseFn}(q);`);
+      } else {
+        lines.push(`  let r${i}: f32 = 1.0 - abs(${noiseFn}(q) * 2.0 - 1.0);`);
+        lines.push(`  acc = acc + amp * r${i} * r${i};`);
+      }
+    } else {
+      lines.push(`  let d${i}: ${retType} = ${noiseFn}(q);`);
+      if (!isRidged) {
+        lines.push(`  acc = acc + amp * d${i}.x;`);
+        lines.push(`  grd = grd + (amp * frq) * d${i}.${gSwiz};`);
+      } else {
+        lines.push(`  let s${i}: f32 = d${i}.x * 2.0 - 1.0;`);
+        lines.push(`  let r${i}: f32 = 1.0 - abs(s${i});`);
+        lines.push(`  acc = acc + amp * r${i} * r${i};`);
+        lines.push(`  grd = grd + (amp * frq * (-4.0 * r${i} * sign(s${i}))) * d${i}.${gSwiz};`);
+      }
+    }
+    lines.push(`  nrm = nrm + amp;`);
+    if (i < oct - 1) {
+      lines.push(`  q = q * lac + ${shift};`);
+      lines.push(`  amp = amp * gn;`);
+      if (isAd) lines.push(`  frq = frq * lac;`);
+    }
+  }
+  if (isAd) {
+    lines.push(`  let invN: f32 = 1.0 / max(nrm, 1e-6);`);
+    lines.push(`  return ${retType}(acc * invN, grd * invN);`);
+  } else {
+    lines.push(`  return acc / max(nrm, 1e-6);`);
+  }
+  lines.push(`}`);
+  return lines.join('\n');
+}
+
+export const FIELD_INPUT_STRUCT_WGSL = `struct G4FieldInput {
   pos: vec3<f32>,
   normal: vec3<f32>,
   uv: vec2<f32>,
@@ -339,22 +625,37 @@ const FIELD_INPUT_STRUCT = `struct G4FieldInput {
   cameraPos: vec3<f32>,
 };`;
 
-const MATERIAL_OUT_STRUCT = `struct G4MaterialOut {
-  color: vec3<f32>,
-  roughness: f32,
-  metallic: f32,
-  height: f32,
-  emissive: vec3<f32>,
-  clearcoat: f32,
-};`;
-
-function fmtWgslLiteral(type, val) {
+export function fmtWgslLiteral(type, val) {
   if (type === 'bool') return val ? 'true' : 'false';
   if (type === 'f32') return fmtFloat(val);
   return `${WGSL_TYPE[type]}(${val.map(fmtFloat).join(', ')})`;
 }
 
-function emitNodeExpr(node, ref, inputMode, isConstExpr) {
+export function collectWgslHelpers(helperSet) {
+  const names = [];
+  const blocks = [];
+  for (const hKey of WGSL_HELPER_ORDER) {
+    if (helperSet.has(hKey)) {
+      names.push(hKey);
+      blocks.push(WGSL_HELPERS[hKey]);
+    }
+  }
+  const dynKeys = [];
+  for (const hKey of helperSet) {
+    if (!Object.hasOwn(WGSL_HELPERS, hKey)) dynKeys.push(hKey);
+  }
+  dynKeys.sort();
+  for (const hKey of dynKeys) {
+    const code = buildUnrolledFractalWgsl(hKey);
+    if (code) {
+      names.push(hKey);
+      blocks.push(code);
+    }
+  }
+  return { names, blocks };
+}
+
+export function emitNodeExprWgsl(node, ref, inputMode, isConstExpr) {
   const t = WGSL_TYPE[node.type];
   const a = node.args.map(ref);
 
@@ -432,12 +733,20 @@ function emitNodeExpr(node, ref, inputMode, isConstExpr) {
       // WGSL built-in order is select(falseValue, trueValue, cond)
       return `select(${a[2]}, ${a[1]}, ${condExpr})`;
     }
+    case 'noise2D': return `g4_noise2d(${a[0]})`;
     case 'noise3D': return `g4_noise3d(${a[0]})`;
     case 'fbm':
-      return `g4_fbm(${a[0]}, ${node.value.octaves}i, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      return `g4_fbm_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+    case 'fbm2D':
+      return `g4_fbm2d_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
     case 'ridged':
-      return `g4_ridged(${a[0]}, ${node.value.octaves}i, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      return `g4_ridged_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+    case 'ridged2D':
+      return `g4_ridged2d_${node.value.octaves}(${a[0]}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
     case 'voronoi': return `g4_voronoi(${a[0]})`;
+    case 'voronoi2D': return `g4_voronoi2(${a[0]})`;
+    case 'voronoi3Ext': return `g4_voronoi3_ext(${a[0]})`;
+    case 'voronoi2Ext': return `g4_voronoi2_ext(${a[0]})`;
     case 'checker': return `g4_checker(${a[0]})`;
     case 'sdfSphere': return `g4_sdf_sphere(${a[0]}, ${a[1]})`;
     case 'sdfBox': return `g4_sdf_box(${a[0]}, ${a[1]})`;
@@ -453,6 +762,394 @@ function emitNodeExpr(node, ref, inputMode, isConstExpr) {
   }
 }
 
+// --- Forward-Mode Analytical AD for Height Bump Gradients (d/dpos) ---
+const AD_SUPPORTED_OPS = /* @__PURE__ */ new Set([
+  'const', 'input', 'uniform', 'construct', 'splat', 'swizzle',
+  'add', 'sub', 'mul', 'div', 'neg', 'pow', 'sqrt', 'abs',
+  'sin', 'cos', 'tan', 'exp', 'log',
+  'min', 'max', 'clamp', 'saturate', 'mix', 'smoothstep',
+  'dot', 'length', 'distance',
+  'noise2D', 'noise3D', 'fbm', 'fbm2D', 'ridged', 'ridged2D',
+  'repeat', 'sdfSphere', 'sdfBox',
+]);
+
+function collectHeightSubgraph(heightExpr) {
+  if (!heightExpr || heightExpr.op === 'const' || heightExpr.type !== 'f32') return null;
+  const visited = new Set();
+  const topo = [];
+  const stack = [{ node: heightExpr, idx: 0 }];
+  const inStack = new Set();
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    const n = top.node;
+    if (top.idx === 0) {
+      if (visited.has(n.key)) { stack.pop(); continue; }
+      if (!AD_SUPPORTED_OPS.has(n.op) || n.type === 'bool') return null;
+      inStack.add(n.key);
+    }
+    if (top.idx < n.args.length) {
+      const c = n.args[top.idx++];
+      if (!visited.has(c.key) && !inStack.has(c.key)) stack.push({ node: c, idx: 0 });
+    } else {
+      stack.pop();
+      inStack.delete(n.key);
+      if (!visited.has(n.key)) {
+        visited.add(n.key);
+        topo.push(n);
+      }
+    }
+  }
+  const dependsOnPos = new Set();
+  for (const n of topo) {
+    if (n.op === 'input' && n.value === 'pos') dependsOnPos.add(n.key);
+    else if (n.args.some((c) => dependsOnPos.has(c.key))) dependsOnPos.add(n.key);
+  }
+  if (!dependsOnPos.has(heightExpr.key)) return null;
+  return { topo, dependsOnPos };
+}
+
+function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKeys) {
+  const sub = collectHeightSubgraph(heightExpr);
+  if (!sub) return null;
+  const { topo, dependsOnPos } = sub;
+
+  const vName = new Map();
+  const dName = new Map();
+  const lines = [];
+
+  const valComp = (node, k) => {
+    const v = vName.get(node.key);
+    return node.type === 'f32' ? v : `${v}.${COMP[k]}`;
+  };
+  const derComp = (node, k) => {
+    if (!dependsOnPos.has(node.key)) return 'vec3<f32>(0.0)';
+    const d = dName.get(node.key);
+    return node.type === 'f32' ? d : `${d}[${k}]`;
+  };
+  const packDer = (type, comps) => (type === 'f32' ? comps[0] : `${WGSL_AD_DER_TYPE[type]}(${comps.join(', ')})`);
+  const refV = (c) => vName.get(c.key);
+
+  for (let i = 0; i < topo.length; i++) {
+    const node = topo[i];
+    const vn = `av${i}`;
+    const dn = `ad${i}`;
+    const w = TYPE_WIDTH[node.type];
+    const hasD = dependsOnPos.has(node.key);
+    const isCE = constExprKeys ? constExprKeys.has(node.key) : false;
+    vName.set(node.key, vn);
+    if (hasD) dName.set(node.key, dn);
+
+    // Special fused primal + derivative ops (noise / fractal / sdf)
+    if (hasD && (node.op === 'noise2D' || node.op === 'noise3D' || node.op === 'fbm' || node.op === 'fbm2D' || node.op === 'ridged' || node.op === 'ridged2D')) {
+      const a0 = node.args[0];
+      const da0 = dName.get(a0.key);
+      const va0 = vName.get(a0.key);
+      let call;
+      let is2 = false;
+      if (node.op === 'noise2D') {
+        is2 = true;
+        helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
+        call = `g4_noise2d_d(${va0})`;
+      } else if (node.op === 'noise3D') {
+        helperSet.add('pcg3d'); helperSet.add('hash_lat'); helperSet.add('grad3_vec'); helperSet.add('noise3d_d');
+        call = `g4_noise3d_d(${va0})`;
+      } else if (node.op === 'fbm') {
+        helperSet.add('pcg3d'); helperSet.add('hash_lat'); helperSet.add('grad3_vec'); helperSet.add('noise3d_d');
+        helperSet.add(`fbm_d_${node.value.octaves}`);
+        call = `g4_fbm_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      } else if (node.op === 'fbm2D') {
+        is2 = true;
+        helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
+        helperSet.add(`fbm2d_d_${node.value.octaves}`);
+        call = `g4_fbm2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      } else if (node.op === 'ridged') {
+        helperSet.add('pcg3d'); helperSet.add('hash_lat'); helperSet.add('grad3_vec'); helperSet.add('noise3d_d');
+        helperSet.add(`ridged_d_${node.value.octaves}`);
+        call = `g4_ridged_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      } else {
+        is2 = true;
+        helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec'); helperSet.add('noise2d_d');
+        helperSet.add(`ridged2d_d_${node.value.octaves}`);
+        call = `g4_ridged2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      }
+      const dType = is2 ? 'vec3<f32>' : 'vec4<f32>';
+      const gSwiz = is2 ? 'yz' : 'yzw';
+      lines.push(`  let an_${i}: ${dType} = ${call};`);
+      lines.push(`  let ${vn}: f32 = an_${i}.x;`);
+      lines.push(`  let ${dn}: vec3<f32> = ${da0} * an_${i}.${gSwiz};`);
+      continue;
+    }
+
+    if (hasD && node.op === 'sdfSphere') {
+      const [ap, ar] = node.args;
+      const vp = vName.get(ap.key);
+      const vr = vName.get(ar.key);
+      const hasDp = dependsOnPos.has(ap.key);
+      const hasDr = dependsOnPos.has(ar.key);
+      lines.push(`  let asl_${i}: f32 = length(${vp});`);
+      lines.push(`  let ${vn}: f32 = asl_${i} - ${vr};`);
+      const pTerm = hasDp ? `select(vec3<f32>(0.0), (${dName.get(ap.key)} * ${vp}) / max(asl_${i}, 1e-8), asl_${i} > 1e-8)` : 'vec3<f32>(0.0)';
+      const rTerm = hasDr ? ` - ${dName.get(ar.key)}` : '';
+      lines.push(`  let ${dn}: vec3<f32> = ${pTerm}${rTerm};`);
+      continue;
+    }
+
+    if (hasD && node.op === 'sdfBox') {
+      const [ap, ab] = node.args;
+      const vp = vName.get(ap.key);
+      const vb = vName.get(ab.key);
+      const hasDp = dependsOnPos.has(ap.key);
+      const hasDb = dependsOnPos.has(ab.key);
+      lines.push(`  let abq_${i}: vec3<f32> = abs(${vp}) - ${vb};`);
+      lines.push(`  let abm_${i}: vec3<f32> = max(abq_${i}, vec3<f32>(0.0));`);
+      lines.push(`  let abl_${i}: f32 = length(abm_${i});`);
+      lines.push(`  let ${vn}: f32 = abl_${i} + min(max(abq_${i}.x, max(abq_${i}.y, abq_${i}.z)), 0.0);`);
+      const dqs = [0, 1, 2].map((k) => {
+        const pt = hasDp ? `(${derComp(ap, k)} * sign(${vp}.${COMP[k]}))` : '';
+        const bt = hasDb ? derComp(ab, k) : '';
+        if (pt && bt) return `(${pt} - ${bt})`;
+        if (pt) return pt;
+        return `(-${bt})`;
+      });
+      lines.push(`  let abdq_${i}: mat3x3<f32> = mat3x3<f32>(${dqs.join(', ')});`);
+      lines.push(`  let abin_${i}: vec3<f32> = select(select(abdq_${i}[2], abdq_${i}[1], abq_${i}.y >= abq_${i}.z), abdq_${i}[0], abq_${i}.x >= abq_${i}.y && abq_${i}.x >= abq_${i}.z);`);
+      lines.push(`  let ${dn}: vec3<f32> = select(abin_${i}, (abdq_${i} * abm_${i}) / max(abl_${i}, 1e-8), abl_${i} > 1e-8);`);
+      continue;
+    }
+
+    // Standard primal evaluation
+    const primalExpr = emitNodeExprWgsl(node, refV, 'struct', isCE);
+    lines.push(`  let ${vn}: ${WGSL_TYPE[node.type]} = ${primalExpr};`);
+    if (!hasD) continue;
+
+    // Forward-mode derivative rules
+    let derExpr;
+    switch (node.op) {
+      case 'input': // must be 'pos'
+        derExpr = 'mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0))';
+        break;
+      case 'splat': {
+        const da = dName.get(node.args[0].key);
+        derExpr = packDer(node.type, new Array(w).fill(da));
+        break;
+      }
+      case 'construct': {
+        const comps = [];
+        for (const arg of node.args) {
+          const aw = TYPE_WIDTH[arg.type];
+          for (let k = 0; k < aw; k++) comps.push(derComp(arg, k));
+        }
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'swizzle': {
+        const src = node.args[0];
+        const comps = Array.from(node.value).map((ch) => derComp(src, SWIZ_IDX[ch]));
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'add': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        derExpr = ha && hb ? `(${dName.get(a.key)} + ${dName.get(b.key)})` : (ha ? dName.get(a.key) : dName.get(b.key));
+        break;
+      }
+      case 'sub': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        if (ha && hb) derExpr = `(${dName.get(a.key)} - ${dName.get(b.key)})`;
+        else if (ha) derExpr = dName.get(a.key);
+        else derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(-${derComp(b, k)})`));
+        break;
+      }
+      case 'neg': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(-${derComp(a, k)})`));
+        break;
+      }
+      case 'mul': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        const comps = Array.from({ length: w }, (_, k) => {
+          const va = valComp(a, k), vb = valComp(b, k);
+          if (ha && hb) return `(${derComp(a, k)} * ${vb} + ${derComp(b, k)} * ${va})`;
+          if (ha) return `(${derComp(a, k)} * ${vb})`;
+          return `(${derComp(b, k)} * ${va})`;
+        });
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'div': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        const comps = Array.from({ length: w }, (_, k) => {
+          const va = valComp(a, k), vb = valComp(b, k);
+          const safeB = `select(1.0, ${vb}, abs(${vb}) > 1e-12)`;
+          if (ha && !hb) return `select(vec3<f32>(0.0), ${derComp(a, k)} / ${safeB}, abs(${vb}) > 1e-12)`;
+          if (!ha && hb) return `select(vec3<f32>(0.0), (${derComp(b, k)} * (-${va})) / (${safeB} * ${safeB}), abs(${vb}) > 1e-12)`;
+          return `select(vec3<f32>(0.0), (${derComp(a, k)} * ${vb} - ${derComp(b, k)} * ${va}) / (${safeB} * ${safeB}), abs(${vb}) > 1e-12)`;
+        });
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'pow': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        const isConstB = b.op === 'const';
+        const isAllVal = (v) => isConstB && (Array.isArray(b.value) ? b.value.every((x) => x === v) : b.value === v);
+        if (!isAllVal(2) && !isAllVal(3)) helperSet.add('pow_f32');
+        const comps = Array.from({ length: w }, (_, k) => {
+          const va = valComp(a, k), vb = valComp(b, k), vr = valComp(node, k);
+          if (ha && !hb && isAllVal(2)) return `((2.0 * ${va}) * ${derComp(a, k)})`;
+          if (ha && !hb && isAllVal(3)) return `((3.0 * ${va} * ${va}) * ${derComp(a, k)})`;
+          const tA = ha
+            ? `select(vec3<f32>(0.0), (${vb} * g4_pow_f32(${va}, ${vb} - 1.0)) * ${derComp(a, k)}, (${vb} != 0.0) && (abs(${va}) > 1e-12 || ${vb} >= 1.0))`
+            : '';
+          const tB = hb
+            ? `select(vec3<f32>(0.0), (${vr} * log(max(abs(${va}), 1e-12))) * ${derComp(b, k)}, ${va} > 1e-12)`
+            : '';
+          if (tA && tB) return `(${tA} + ${tB})`;
+          return tA || tB;
+        });
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'sqrt': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+          `select(vec3<f32>(0.0), ${derComp(a, k)} * (0.5 / max(${valComp(node, k)}, 1e-8)), ${valComp(a, k)} > 1e-12)`
+        ));
+        break;
+      }
+      case 'abs': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * sign(${valComp(a, k)}))`));
+        break;
+      }
+      case 'sin': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * cos(${valComp(a, k)}))`));
+        break;
+      }
+      case 'cos': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * (-sin(${valComp(a, k)})))`));
+        break;
+      }
+      case 'tan': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} / max(cos(${valComp(a, k)}) * cos(${valComp(a, k)}), 1e-8))`));
+        break;
+      }
+      case 'exp': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * ${valComp(node, k)})`));
+        break;
+      }
+      case 'log': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+          `select(vec3<f32>(0.0), ${derComp(a, k)} / max(${valComp(a, k)}, 1e-12), ${valComp(a, k)} > 1e-12)`
+        ));
+        break;
+      }
+      case 'min': {
+        const [a, b] = node.args;
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} <= ${valComp(b, k)})`));
+        break;
+      }
+      case 'max': {
+        const [a, b] = node.args;
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} >= ${valComp(b, k)})`));
+        break;
+      }
+      case 'clamp': {
+        const [x, lo, hi] = node.args;
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+          `select(select(${derComp(x, k)}, ${derComp(hi, k)}, ${valComp(x, k)} > ${valComp(hi, k)}), ${derComp(lo, k)}, ${valComp(x, k)} < ${valComp(lo, k)})`
+        ));
+        break;
+      }
+      case 'saturate': {
+        const a = node.args[0];
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+          `select(vec3<f32>(0.0), ${derComp(a, k)}, ${valComp(a, k)} > 0.0 && ${valComp(a, k)} < 1.0)`
+        ));
+        break;
+      }
+      case 'mix': {
+        const [a, b, t] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key), ht = dependsOnPos.has(t.key);
+        const comps = Array.from({ length: w }, (_, k) => {
+          const va = valComp(a, k), vb = valComp(b, k), vt = valComp(t, k);
+          const terms = [];
+          if (ha) terms.push(`(${derComp(a, k)} * (1.0 - ${vt}))`);
+          if (hb) terms.push(`(${derComp(b, k)} * ${vt})`);
+          if (ht) terms.push(`(${derComp(t, k)} * (${vb} - ${va}))`);
+          return terms.length === 1 ? terms[0] : `(${terms.join(' + ')})`;
+        });
+        derExpr = packDer(node.type, comps);
+        break;
+      }
+      case 'smoothstep': {
+        helperSet.add('dsmoothstep');
+        const [e0, e1, x] = node.args;
+        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+          `g4_dsmoothstep(${valComp(e0, k)}, ${derComp(e0, k)}, ${valComp(e1, k)}, ${derComp(e1, k)}, ${valComp(x, k)}, ${derComp(x, k)})`
+        ));
+        break;
+      }
+      case 'dot': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        if (ha && hb) derExpr = `(${dName.get(a.key)} * ${vName.get(b.key)} + ${dName.get(b.key)} * ${vName.get(a.key)})`;
+        else if (ha) derExpr = `(${dName.get(a.key)} * ${vName.get(b.key)})`;
+        else derExpr = `(${dName.get(b.key)} * ${vName.get(a.key)})`;
+        break;
+      }
+      case 'length': {
+        const a = node.args[0];
+        if (a.type === 'f32') derExpr = `(${dName.get(a.key)} * sign(${vName.get(a.key)}))`;
+        else derExpr = `select(vec3<f32>(0.0), (${dName.get(a.key)} * ${vName.get(a.key)}) / max(${vn}, 1e-8), ${vn} > 1e-8)`;
+        break;
+      }
+      case 'distance': {
+        const [a, b] = node.args;
+        const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
+        lines.push(`  let adf_${i}: ${WGSL_TYPE[a.type]} = ${vName.get(a.key)} - ${vName.get(b.key)};`);
+        let ddf;
+        if (ha && hb) ddf = `(${dName.get(a.key)} - ${dName.get(b.key)})`;
+        else if (ha) ddf = dName.get(a.key);
+        else ddf = packDer(a.type, Array.from({ length: TYPE_WIDTH[a.type] }, (_, k) => `(-${derComp(b, k)})`));
+        if (a.type === 'f32') derExpr = `(${ddf} * sign(adf_${i}))`;
+        else derExpr = `select(vec3<f32>(0.0), (${ddf} * adf_${i}) / max(${vn}, 1e-8), ${vn} > 1e-8)`;
+        break;
+      }
+      case 'repeat': {
+        const [a, c] = node.args;
+        const hc = dependsOnPos.has(c.key);
+        if (!hc) {
+          derExpr = dName.get(a.key);
+        } else {
+          const va = vName.get(a.key), vc = vName.get(c.key);
+          lines.push(`  let asc_${i}: vec3<f32> = select(vec3<f32>(1.0), ${vc}, abs(${vc}) > vec3<f32>(1e-8));`);
+          lines.push(`  let aqf_${i}: vec3<f32> = floor((${va} + asc_${i} * 0.5) / asc_${i});`);
+          derExpr = packDer('vec3', [0, 1, 2].map((k) =>
+            `select(${derComp(a, k)}, ${derComp(a, k)} - aqf_${i}.${COMP[k]} * ${derComp(c, k)}, abs(${vc}.${COMP[k]}) > 1e-8)`
+          ));
+        }
+        break;
+      }
+      default:
+        return null;
+    }
+    lines.push(`  let ${dn}: ${WGSL_AD_DER_TYPE[node.type]} = ${derExpr};`);
+  }
+
+  lines.push(`  return ${dName.get(heightExpr.key)};`);
+  return `fn ${fnName}_height_grad(${params.join(', ')}) -> vec3<f32> {\n${lines.join('\n')}\n}`;
+}
+
 export function emitWGSL(exprOrMaterial, opts = {}) {
   const graph = opts._graph ?? analyzeFieldGraph(exprOrMaterial, opts);
   const includeStructs = opts.includeStructs !== false;
@@ -464,12 +1161,29 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     Array.from(graph.usedInputs).every((inp) => inp === 'pos');
   const inputMode = (opts.inputMode === 'posOnly' && canPosOnly) ? 'posOnly' : 'struct';
 
+  const params = [];
+  params.push(inputMode === 'posOnly' ? 'p: vec3<f32>' : 'inp: G4FieldInput');
+  if (graph.usedUniforms.size > 0) params.push('u: G4FieldUniforms');
+
+  // Build helper set (including any AD helpers needed for analytical height gradients)
+  const helperSet = new Set(graph.usedHelpers);
+  let heightGradCode = null;
+  if (graph.isMaterial && opts.analyticalHeightGrad !== false) {
+    heightGradCode = buildHeightGradWgsl(graph.channels.height, fnName, params, helperSet, graph.constExprKeys);
+  }
+  const hasAnalyticalHeightGrad = heightGradCode !== null;
+
   const sections = [];
 
   // 1. Struct declarations
   if (includeStructs) {
-    if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT);
-    if (graph.isMaterial) sections.push(MATERIAL_OUT_STRUCT);
+    if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT_WGSL);
+    if (graph.isMaterial) {
+      const matFields = graph.rootEntries
+        .map((r) => `  ${r.name}: ${WGSL_TYPE[r.expr.type]},`)
+        .join('\n');
+      sections.push(`struct G4MaterialOut {\n${matFields}\n};`);
+    }
     if (graph.usedUniforms.size > 0) {
       const uList = Array.from(graph.usedUniforms.values());
       const fields = uList
@@ -481,15 +1195,8 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     }
   }
 
-  // 2. Tree-shaken helper functions
-  const emittedHelperNames = [];
-  const helperBlocks = [];
-  for (const hKey of WGSL_HELPER_ORDER) {
-    if (graph.usedHelpers.has(hKey)) {
-      emittedHelperNames.push(hKey);
-      helperBlocks.push(WGSL_HELPERS[hKey]);
-    }
-  }
+  // 2. Tree-shaken helper functions (static + unrolled fractals + AD helpers)
+  const { names: emittedHelperNames, blocks: helperBlocks } = collectWgslHelpers(helperSet);
   if (helperBlocks.length > 0) {
     sections.push(helperBlocks.join('\n\n'));
   }
@@ -510,7 +1217,7 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   const lines = [];
   for (const node of graph.topoNodes) {
     const isConstExpr = graph.constExprKeys ? graph.constExprKeys.has(node.key) : false;
-    const code = emitNodeExpr(node, ref, inputMode, isConstExpr);
+    const code = emitNodeExprWgsl(node, ref, inputMode, isConstExpr);
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
@@ -528,10 +1235,6 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     }
   }
 
-  const params = [];
-  params.push(inputMode === 'posOnly' ? 'p: vec3<f32>' : 'inp: G4FieldInput');
-  if (graph.usedUniforms.size > 0) params.push('u: G4FieldUniforms');
-
   if (graph.isMaterial) {
     lines.push('  var outMat: G4MaterialOut;');
     for (const r of graph.rootEntries) {
@@ -544,6 +1247,11 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     const retType = WGSL_TYPE[rootExpr.type];
     lines.push(`  return ${ref(rootExpr)};`);
     sections.push(`fn ${fnName}(${params.join(', ')}) -> ${retType} {\n${lines.join('\n')}\n}`);
+  }
+
+  // 4. Analytical forward-mode AD height gradient function (when height is cleanly pos-differentiable)
+  if (heightGradCode) {
+    sections.push(heightGradCode);
   }
 
   const code = sections.join('\n\n') + '\n';
@@ -560,5 +1268,7 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
     sourceTags: graph.sourceTags,
     isDynamic: graph.isDynamic,
     estimatedCost: graph.totalEstimatedCost,
+    hasAnalyticalHeightGrad,
+    heightGradFn: hasAnalyticalHeightGrad ? `${fnName}_height_grad` : null,
   };
 }

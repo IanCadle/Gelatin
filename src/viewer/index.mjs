@@ -1,35 +1,51 @@
-// @gelatin/engine/viewer — `mountViewer`: a scene in a page element, drawn with WebGPU, WebGL 2 or in software, with picking,
-// live edits, a clock that can be stepped, and answers about what is on screen. Also the `<gelatin-viewer>` element.
+// @gelatin/engine/viewer — `mountViewer`: unified WebGPU -> WebGL 2 -> Software viewer with AbortSignal,
+// adapter/TBDR quality:'auto' tiering, Dynamic Resolution Scaling (DRS), optional reference grid,
+// inside-solid camera diagnostic warning, WebGL 2 permanent-TDR fallback, and `<gelatin-viewer>` element.
 import {
-  ANYTHING, computeBounds, didYouMean, encodePNG, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
+  ANYTHING, computeBounds, didYouMean, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
   oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
 
-// The renderers are loaded when one is mounted, so that a page does not fetch the ones it does not draw with.
 const software = () => import('./software.mjs');
+const viewerIo = () => import('./viewer-io.mjs');
 
 export { OrbitCameraController } from './camera.mjs';
 
+// Note: mobile TBDR keeps shadows + SSAO enabled (Bar 3 Iso-Quality) while avoiding 4x MSAA + SSGI thermal blowup!
 const PROFILES = {
-  mobile: { maxDpr: 1.5, shadowSize: 0, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
-  low: { maxDpr: 1, shadowSize: 512, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320 },
-  medium: { maxDpr: 1.5, shadowSize: 1024, softwareMaxDim: 480 },
-  high: { maxDpr: 2, shadowSize: 1536, softwareMaxDim: 640 },
-  cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640 },
+  mobile: { maxDpr: 1.5, shadowSize: 1024, msaa: 1, ssao: true, ssgi: false, shadows: true, pbrTexSize: 512, softwareMaxDim: 320, drs: true },
+  low: { maxDpr: 1, shadowSize: 512, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320, drs: false },
+  medium: { maxDpr: 1.5, shadowSize: 1024, msaa: 1, ssao: true, ssgi: false, shadows: true, softwareMaxDim: 480, drs: false },
+  high: { maxDpr: 2, shadowSize: 1536, softwareMaxDim: 640, drs: false },
+  cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 };
+const VALID_QUALITIES = ['auto', ...Object.keys(PROFILES)];
 
-// Options that go to the renderer as they are, or from the quality profile when they are not given.
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
-  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode',
+  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
 ];
-const MOUNT_OPTIONS = new Set([
+const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
-  'softwareMaxDim', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug', 'onPick', 'onAovChange', 'onBackendSelected', 'onTick',
-  'onDeviceLost', 'onDeviceRestored',
+  'softwareMaxDim', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug',
+  'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored',
+  'signal', 'drs', 'targetFrameMs', 'grid',
 ]);
+
+function detectAutoQuality(info = null) {
+  const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+  const desc = info ? `${info.vendor || ''} ${info.architecture || ''} ${info.device || ''} ${info.description || ''}` : '';
+  if (/mali|adreno|powervr|imgtec|apple-gpu-mobile/i.test(desc) || /Mobi|Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return 'mobile';
+  if (/swiftshader|llvmpipe|software|warp/i.test(desc) || (typeof navigator !== 'undefined' && navigator.deviceMemory > 0 && navigator.deviceMemory <= 4)) return 'medium';
+  return 'high';
+}
+
+function makeAbortError(reason) {
+  if (reason instanceof Error && reason.name === 'AbortError') return reason;
+  return Object.assign(new Error(typeof reason === 'string' && reason ? reason : 'mountViewer was aborted'), { name: 'AbortError' });
+}
 
 /** The settings of each call of the viewer, see readOptions(). */
 const SETTINGS = /* @__PURE__ */ (() => {
@@ -42,7 +58,6 @@ const SETTINGS = /* @__PURE__ */ (() => {
   };
 })();
 
-/** A scene from anything `setScene` takes. Every object gets an id and a pick id, which is how everything else refers to it. */
 function readScene(input) {
   const raw = input ?? {};
   let scene = raw;
@@ -75,7 +90,6 @@ function makeCanvas(host, ariaLabel) {
   host.appendChild(c); return c;
 }
 
-/** A copy of what `source` shows right now. A canvas drawn by the graphics card can only be read before the current task ends. */
 function copyCanvas(source, width, height) {
   const copy = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
   const ctx = copy.getContext('2d', { willReadFrequently: true });
@@ -83,26 +97,33 @@ function copyCanvas(source, width, height) {
   return { copy, ctx };
 }
 
-async function canvasPng(copy) {
-  const blob = await (copy.convertToBlob ? copy.convertToBlob({ type: 'image/png' }) : new Promise((done) => { copy.toBlob(done, 'image/png'); }));
-  if (!blob) throw new Error('the browser could not encode the picture');
-  return new Uint8Array(await blob.arrayBuffer());
-}
-
 const round = (v, digits) => Number(v.toFixed(digits));
 
-/** The box around an object in the world, or null when its mesh has none. */
 function worldBounds(o) {
   const local = o.mesh?.bounds ?? (o.mesh?.positions ? computeBounds(o.mesh.positions) : null);
   return local && transformBounds(local, worldMatrix(o));
 }
 const worldMatrix = (o) => entryTransform(o).matrix;
 
+function findSolidContainingCamera(scene, [ex, ey, ez]) {
+  for (const o of scene.objects ?? []) {
+    if (o.visible === false || o.id === '__gelatin_grid__') continue;
+    const mat = typeof o.material === 'object' ? o.material : scene.materials?.find((m) => m?.id === o.material);
+    if ((o.layer ?? mat?.layer ?? 'opaque') !== 'opaque' || mat?.doubleSided || (mat?.transmission ?? 0) > 0.05 || (mat?.opacity ?? 1) < 0.99 || (o.topology ?? o.mesh?.topology ?? 'triangle-list') !== 'triangle-list') continue;
+    const b = worldBounds(o);
+    if (b && b.max[0] - b.min[0] >= 0.05 && b.max[1] - b.min[1] >= 0.05 && b.max[2] - b.min[2] >= 0.05 && ex > b.min[0] + 1e-3 && ex < b.max[0] - 1e-3 && ey > b.min[1] + 1e-3 && ey < b.max[1] - 1e-3 && ez > b.min[2] + 1e-3 && ez < b.max[2] - 1e-3) return o;
+  }
+  return null;
+}
+
 /**
- * Show a scene in `container` (an element, a canvas or a CSS selector). `scene` is a scene, a list of objects, a mesh, or a
- * function that gets the viewer and returns one. Resolves to the viewer handle after the first frame was asked for.
+ * Show a scene in `container` (an element, a canvas or a CSS selector). Supports `signal` (AbortSignal for React StrictMode),
+ * `quality: 'auto'` TBDR tiering, Dynamic Resolution Scaling (`drs`), optional reference `grid`, and automatic WebGL 2 fallback.
  */
 export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
+  const signal = opts.signal ?? null;
+  if (signal?.aborted) throw makeAbortError(signal.reason);
+
   const host = resolveContainer(container), warnings = [];
   const note = (text) => { warnOnce(text); if (warnings.length < 50 && !warnings.includes(text)) warnings.push(text); };
   const checkKeys = (obj, keys, where, removed) => { warnUnknownKeys(obj, keys, (_code, text, key) => note(`${where}: "${key}" ${text}`), removed); };
@@ -117,7 +138,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const readAov = (mode) => (Number.isInteger(mode) && AOV_HOTKEY_MODES[mode]) || oneOf(mode, AOV_HOTKEY_MODES, 'AOV mode');
 
   checkKeys(opts, MOUNT_OPTIONS, 'mountViewer options');
-  const quality = oneOf(opts.quality ?? 'high', Object.keys(PROFILES), 'quality') ?? 'high', profile = PROFILES[quality];
+  const requestedQuality = oneOf(opts.quality ?? 'auto', VALID_QUALITIES, 'quality') ?? 'auto';
+  let quality = requestedQuality === 'auto' ? detectAutoQuality(null) : requestedQuality;
+  let profile = PROFILES[quality];
   const wanted = oneOf(opts.preferredBackend ?? 'auto', ['auto', 'webgpu', 'webgl2', 'software'], 'preferredBackend') ?? 'auto';
   let aov = (opts.aov !== undefined && readAov(opts.aov)) || 'beauty';
 
@@ -133,17 +156,64 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let size = measure(); canvas.width = size.backingW; canvas.height = size.backingH;
 
   let dirty = true, disposed = false;
+  let renderer = null, backend = null;
+  let drsEnabled = opts.drs ?? profile.drs ?? false;
+  let drsScale = 1.0, drsEmaMs = 0, drsCooldown = 0;
+  const targetFrameMs = Math.max(4, Number(opts.targetFrameMs) || 16.7);
+
   const rendererOptions = Object.fromEntries(RENDERER_OPTIONS.map((k) => [k, opts[k] ?? profile[k]]).filter(([, v]) => v !== undefined));
   rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
-  rendererOptions.onDeviceRestored = () => { dirty = true; opts.onDeviceRestored?.(); schedule(); };
-
+  rendererOptions.onDeviceRestored = (info) => { dirty = true; opts.onDeviceRestored?.(info); schedule(); };
   rendererOptions.onNeedsFrame = () => { dirty = true; };
+
+  const scaled = () => [Math.max(1, Math.round(size.backingW * drsScale)), Math.max(1, Math.round(size.backingH * drsScale))];
+  if (!opts.strictBackend) {
+    rendererOptions.onDeviceLostPermanent = () => viewerIo().then(({ switchToWebGl2 }) => switchToWebGl2({
+      isDisposed: () => disposed, getBackend: () => backend, note, rendererOptions: { ...rendererOptions, ownsCanvas },
+      swapCanvas() {
+        if (ownsCanvas) { const f = makeCanvas(host, opts.ariaLabel); f.width = canvas.width; f.height = canvas.height; canvas.replaceWith(f); canvas = f; }
+        return canvas;
+      },
+      commitFallback(gl) {
+        renderer?.dispose(); renderer = gl; backend = 'webgl2';
+        renderer.resize(...scaled(), size.dpr); renderer.setAOVMode(aov); renderer.setScene(scene);
+        note('WebGPU remained unavailable after recovery retries; switched automatically to WebGL 2.');
+        dirty = true; opts.onBackendSelected?.(backend, handle.capabilities()); draw(); schedule();
+      },
+    }));
+  }
+
+  const cleanupEarly = () => {
+    disposed = true;
+    try { renderer?.dispose(); } catch { /* already disposed */ }
+    if (ownsCanvas) canvas.remove?.();
+  };
 
   const make = {
     async webgpu() {
       if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-      const r = new (await import('../gpu/renderer.mjs')).WebGpuCinemaRenderer(rendererOptions);
-      await r.init(canvas);
+      // Overlap requestAdapter() with dynamic renderer chunk import to trim cold first-frame latency (P-16a).
+      const windows = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
+      const earlyAdapter = !rendererOptions.gpu
+        ? navigator.gpu.requestAdapter(windows ? undefined : { powerPreference: rendererOptions.powerPreference ?? 'high-performance' })
+          .then((a) => a ?? (windows ? null : navigator.gpu.requestAdapter())).catch(() => null)
+        : null;
+      const [{ WebGpuCinemaRenderer }, adapter] = await Promise.all([import('../gpu/renderer.mjs'), earlyAdapter]);
+      const initOpts = adapter && !rendererOptions.gpu ? { ...rendererOptions, gpu: { adapter } } : rendererOptions;
+      const r = new WebGpuCinemaRenderer(initOpts), info = await r.init(canvas);
+      if (requestedQuality === 'auto' && info?.adapterInfo) {
+        const refined = detectAutoQuality(info.adapterInfo);
+        if (refined !== quality) {
+          quality = refined; profile = PROFILES[quality];
+          if (opts.drs === undefined) drsEnabled = Boolean(profile.drs);
+          if (quality === 'mobile' && opts.msaa === undefined && opts.antialias === undefined && r.getMsaaCount() > 1) {
+            r.dispose();
+            const mr = new WebGpuCinemaRenderer({ ...rendererOptions, msaa: 1, ssao: true, ssgi: false, shadows: true, shadowSize: opts.shadowSize ?? 1024, pbrTexSize: opts.pbrTexSize ?? 512 });
+            await mr.init(canvas);
+            return mr;
+          }
+        }
+      }
       return r;
     },
     async webgl2() {
@@ -154,19 +224,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     async software() { return new (await software()).SoftwareRenderer(canvas, { ...rendererOptions, softwareMaxDim: opts.softwareMaxDim ?? profile.softwareMaxDim }).init(); },
   };
   const order = ['webgpu', 'webgl2', 'software'], failed = [];
-  let renderer = null, backend = null;
   for (const name of wanted === 'auto' ? order : opts.strictBackend ? [wanted] : order.slice(order.indexOf(wanted))) {
-    // A canvas that handed out one kind of context cannot hand out another.
+    if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
     if (failed.length && ownsCanvas) { const fresh = makeCanvas(host, opts.ariaLabel); fresh.width = canvas.width; fresh.height = canvas.height; canvas.replaceWith(fresh); canvas = fresh; }
     try { renderer = await make[name](); backend = name; break; } catch (e) {
       failed.push({ backend: name, error: e?.message ?? String(e) });
       if (opts.debug || name === wanted || (name === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu)) console?.warn?.(`[Gelatin4] Backend "${name}" unavailable:`, e?.message ?? e);
     }
   }
-  if (!renderer) throw new Error(`No viewer backend initialized (${failed.map((e) => `${e.backend}: ${e.error}`).join('; ')})`);
+  if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
+  if (!renderer) { cleanupEarly(); throw new Error(`No viewer backend initialized (${failed.map((e) => `${e.backend}: ${e.error}`).join('; ')})`); }
 
-  // renderToTexture() answers at once, so what it draws with on a fallback has to be here already.
   const softwarePicture = renderer.renderToTexture ? null : (await software()).renderSoftware;
+  if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
   renderer.resize(size.backingW, size.backingH, size.dpr);
   renderer.setAOVMode(aov);
   const camera = new OrbitCameraController({ ...opts.camera, reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH, onWarning: note });
@@ -175,8 +245,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let scene = readScene(null), mounting = true, loads = 0, framed = false;
   let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden;
   let picks = Promise.resolve(), resizeTimer = 0;
+  let lastFrameEnd = 0;
 
-  /** Parts of the canvas with a camera each, see setViews(). Empty: the main camera fills it. */
   let views = [], picking = 0;
   const edges = ([x, y, w, h], width, height) => { const x0 = Math.round(x * width), y0 = Math.round(y * height); return [x0, y0, Math.max(1, Math.round((x + w) * width) - x0), Math.max(1, Math.round((y + h) * height) - y0)]; };
   const panes = (width, height) => (views.length ? views : [{ camera, rect: [0, 0, 1, 1] }]).map((v) => {
@@ -187,11 +257,27 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const view = () => camera.getCameraState(aspect());
   const render = (width, height, force) => panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, views.length ? { force: force || i > 0, viewport: box, clear: i === 0 } : { force }) !== false);
 
-  /** The one way a frame is drawn. False when the renderer did not draw, for example because it lost the graphics card; `dirty` then stays. */
+  /** Dynamic Resolution Scaling (DRS) frame-time governor (scales internal render resolution 50%..100%). */
+  const updateDrs = (frameMs) => {
+    if (!drsEnabled || backend === 'software' || !Number.isFinite(frameMs) || frameMs <= 0) return;
+    drsEmaMs = drsEmaMs > 0 ? drsEmaMs * 0.85 + frameMs * 0.15 : frameMs;
+    if (drsCooldown > 0) { drsCooldown--; return; }
+    let next = drsScale;
+    if (drsEmaMs > targetFrameMs * 1.15 && drsScale > 0.5) next = Math.max(0.5, Number((drsScale - 0.05).toFixed(2)));
+    else if (drsEmaMs < targetFrameMs * 0.78 && drsScale < 1.0) next = Math.min(1.0, Number((drsScale + 0.05).toFixed(2)));
+    if (next !== drsScale) {
+      drsScale = next;
+      drsCooldown = 10;
+      renderer.resize(...scaled(), size.dpr);
+    }
+  };
+
   const draw = (force = true) => {
     const start = performance.now();
-    if (disposed || !render(size.backingW, size.backingH, force)) return false;
+    if (disposed || !render(...scaled(), force)) return false;
     dirty = false; frames++; times.add(start);
+    if (lastFrameEnd > 0) updateDrs(start - lastFrameEnd);
+    lastFrameEnd = start;
     return true;
   };
   const whyNotDrawn = () => (disposed ? 'the viewer is disposed' : handle.getTelemetry().deviceLost ? 'the graphics card is lost' : 'the renderer did not draw a frame');
@@ -199,22 +285,21 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const commitResize = () => {
     clearTimeout(resizeTimer); resizeTimer = 0;
     const r = host.getBoundingClientRect?.();
-    // An element that is hidden for a while has no size. Its picture keeps the one it had.
     if (disposed || (r && !(r.width > 0 && r.height > 0))) return;
     const now = measure();
     if (opts.ignoreAddressBarResize && now.cssW === size.cssW && Math.abs(now.cssH - size.cssH) < 130 && now.dpr === size.dpr) return;
     if (now.backingW === size.backingW && now.backingH === size.backingH && now.dpr === size.dpr) return;
-    size = now; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true;
+    size = now;
+    renderer.resize(...scaled(), size.dpr);
+    dirty = true;
   };
   const onResize = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(commitResize, opts.resizeDebounceMs ?? 120); };
 
   const checkMaterial = (m, where = `material "${m.id ?? m.name ?? 'unnamed'}"`) => {
-    // What defineMaterial() returns has more keys; normalizeMaterial() checks those.
     if (!m.fieldGraph) checkKeys(m, MATERIAL_KEYS, where, REMOVED_MATERIAL_KEYS);
   };
   const checkEnvironment = (env) => { if (env && typeof env === 'object') checkKeys(env, ENVIRONMENT_KEYS, 'environment', REMOVED_ENVIRONMENT_KEYS); };
 
-  // Calls that go straight to the renderer. `miss` is the answer after dispose() and where the backend cannot do it.
   const call = (name, miss) => (...args) => {
     if (disposed) return miss;
     if (typeof renderer[name] !== 'function') { note(`${name}() needs WebGPU; this viewer draws with ${backend}.`); return miss; }
@@ -230,7 +315,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
   const ask = (name, miss) => () => renderer[name]?.() ?? miss;
 
-  /** Where a world point lands on screen, in view `index` of setViews(). */
   const projector = (space, index = 0) => {
     const all = panes(size.backingW, size.backingH), { box, state } = all[index] ?? all[0], css = space === 'css', toCss = css ? 1 : size.dpr;
     const kx = css ? size.cssW / size.backingW : 1, ky = css ? size.cssH / size.backingH : 1, vp = state.viewProjGL;
@@ -252,7 +336,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     return { point, object, state, x0, y0, w, h };
   };
 
-  /** Brightness of the canvas, and how much of it differs from its first pixel. */
   const samplePixels = () => {
     const w = 64, h = 48, data = copyCanvas(canvas, w, h).ctx.getImageData(0, 0, w, h).data, n = w * h;
     let luma = 0, brightest = 0, other = 0;
@@ -265,7 +348,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
 
   const handle = {
-    backend,
+    get backend() { return backend; },
     get canvas() { return canvas; },
     get renderer() { return renderer; },
     capabilities() { return { ...renderer.capabilities(), fallbackHistory: [...failed] }; },
@@ -273,18 +356,25 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     async setScene(next, settings) {
       if (disposed) return null;
       const { autoFrame, padding } = read('setScene', settings);
-      const turn = ++loads, first = mounting, given = typeof next === 'function' ? await next(handle) : await next;
+      const turn = ++loads, first = mounting;
+      const given = typeof next === 'function' ? await next(handle) : (next && typeof next.then === 'function' ? await next : next);
       if (disposed || turn !== loads) return null;
       const loaded = readScene(given);
       for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
       checkEnvironment(loaded.environment);
       checkLights(loaded.lights);
-      // Edits made while the shaders compile already belong to the new scene.
       scene = loaded;
+      const hasContent = scene.objects.length > 0 || scene.scatterLayers?.length > 0;
+      if (opts.grid && !scene.objects.some((o) => o.id === '__gelatin_grid__')) {
+        scene.objects.push((await viewerIo()).buildReferenceGrid(opts.grid));
+      }
       const ready = renderer.setScene(scene);
       if (first && opts.environment != null) renderer.setEnvironment(opts.environment);
-      const hasContent = scene.objects.length > 0 || scene.scatterLayers?.length > 0;
-      if (autoFrame ?? (opts.autoFrame !== false && !cameraGiven && !framed && hasContent)) { camera.frameBounds(scene, padding, { aspect: aspect() }); framed = true; }
+      if (autoFrame ?? (opts.autoFrame !== false && !cameraGiven && !framed && hasContent)) {
+        const frameTarget = opts.grid ? { ...scene, objects: scene.objects.filter((o) => o.id !== '__gelatin_grid__') } : scene;
+        camera.frameBounds(frameTarget, padding, { aspect: aspect() });
+        framed = true;
+      }
       dirty = true;
       await ready;
       if (disposed || turn !== loads) return null;
@@ -292,55 +382,39 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return scene;
     },
 
-    // Edits. `ref` is an object's or material's id or name. A number is a pick id for an object, and for a material its index.
-    add: call('addObject', false),
-    remove: call('removeObject', false),
-    setVisible: call('setVisible', false),
-    setMesh: call('setMesh', false),
-    updateTransform: call('updateTransform', false),
-    /** Move many objects: `[{ id, pos, rot, quat, scale, matrix }]`. Returns how many were moved. */
-    updateTransforms: call('updateTransforms', 0),
+    add(obj) { if (disposed) return false; dirty = true; return renderer.addObject(obj); },
+    remove(ref) { if (disposed) return false; dirty = true; return renderer.removeObject(ref); },
+    setVisible(ref, vis) { if (disposed) return false; dirty = true; return renderer.setVisible(ref, vis); },
+    setMesh(ref, mesh) { if (disposed) return false; dirty = true; return renderer.setMesh(ref, mesh); },
+    updateTransform(ref, tm) { if (disposed) return false; dirty = true; return renderer.updateTransform(ref, tm); },
+    updateTransforms(list) { if (disposed) return 0; dirty = true; return renderer.updateTransforms(list); },
     updateMaterial(ref, patch) {
       if (!patch || typeof patch !== 'object') { note(`updateMaterial("${ref}") needs an object with the settings to change.`); return false; }
       checkMaterial(patch, `updateMaterial("${ref}")`);
       return call('updateMaterial', false)(ref, patch);
     },
     setUniform: call('setUniform', false),
-    /** `setTexture(ref, source)` sets the colour map; `setTexture(ref, slot, source)` any map. A null source takes it away. */
     setTexture: call('setTexture', false),
     updateSkinMatrices: call('updateSkinMatrices', false),
     updateMorphWeights: call('updateMorphWeights', false),
-    /** `updateLights(list)` replaces them all; `updateLights(index, changes)` changes one. */
     updateLights(lights, changes) {
       if (typeof lights === 'number') readLight(changes, lights, note); else checkLights(lights);
       return call('updateLights')(lights, changes);
     },
     setLights(lights) { checkLights(lights); call('setLights')(lights); },
 
-    /** What is drawn at a pixel. `reason` says why a miss means nothing, when no frame could be looked at. */
     pickAt(x, y, settings) {
       const { space } = read('pickAt', settings);
       if (!Number.isFinite(x + y)) note(`pickAt needs two numbers, got ${x}, ${y}.`);
-      const next = picks.then(async () => {
-        const k = space === 'css' ? size.dpr : 1, px = x * k, py = y * k;
-        const unknown = () => ({ hit: false, pickId: 0, id: null, objectId: null, name: null, layer: null, objectIndex: -1, x: Math.floor(px), y: Math.floor(py), reason: whyNotDrawn() });
-        if (disposed) return unknown();
-        if (!Number.isFinite(px + py)) return { ...unknown(), reason: 'x and y are not numbers' };
-        commitResize();
-        if (dirty && !draw()) return unknown();
-        if (!views.length) return renderer.pickAt(px, py, view());
-        const all = panes(size.backingW, size.backingH), i = all.findLastIndex(({ box: [x0, y0, w, h] }) => px >= x0 && py >= y0 && px < x0 + w && py < y0 + h);
-        if (i < 0) return { ...unknown(), reason: 'no view covers this pixel' };
-        // Ids are looked up with the camera of the last frame, so that camera goes last, without showing it, and the loop waits.
-        const { box, state } = all[i];
-        picking++; dirty = true;
-        try {
-          if (renderer.render(state, elapsed, { force: true, viewport: box, targetTexture: null }) === false) return unknown();
-          const hit = await renderer.pickAt(((px - box[0]) / box[2]) * size.backingW, ((py - box[1]) / box[3]) * size.backingH, state);
-          return { ...hit, x: Math.floor(px), y: Math.floor(py), view: i };
-        } finally { picking--; }
-      });
-      picks = next.catch(() => { /* the caller of this pick is told; the next one goes on */ });
+      const next = picks.then(() => viewerIo().then(({ pickViewer }) => pickViewer({
+        dpr: () => size.dpr, whyNotDrawn, isDisposed: () => disposed, commitResize, isDirty: () => dirty, draw,
+        hasViews: () => views.length > 0, panes: () => panes(size.backingW, size.backingH),
+        pickMain: (px, py) => renderer.pickAt(px * drsScale, py * drsScale, view()),
+        beginPick: () => { picking++; dirty = true; }, endPick: () => { picking--; },
+        renderView: (state, box) => renderer.render(state, elapsed, { force: true, viewport: box, targetTexture: null }) !== false,
+        pickView: (px, py, box, state) => renderer.pickAt(((px - box[0]) / box[2]) * size.backingW, ((py - box[1]) / box[3]) * size.backingH, state),
+      }, x, y, space)));
+      picks = next.catch(() => { /* caller receives rejection; queue continues */ });
       return next;
     },
 
@@ -358,10 +432,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       opts.onAovChange?.(aov);
     },
 
-    /**
-     * Draw lines through `points`, `[[x, y, z], ...]` or a flat array, as an object of the scene. The same id again replaces them,
-     * and `remove(id)` takes them away. With `pairs` every two points are a line of their own.
-     */
     drawLines(id, points, settings) {
       if (disposed) return false;
       const { color = '#ffffff', closed = false, pairs = false } = read('drawLines', settings);
@@ -373,14 +443,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return handle.add({ id, mesh, material: { color, unlit: true }, castShadow: false });
     },
 
-    /**
-     * Show several cameras in one canvas: `[{ camera, rect }]`, drawn in order. `rect` is `[x, y, width, height]` in parts of the
-     * canvas from its top left corner; `camera` is a pose as setCamera() takes, or left out for the main camera. Call it again to
-     * move them; an empty list shows the main camera alone.
-     */
     setViews(list) {
       if (disposed) return false;
-      if (list?.length && backend !== 'webgpu') { note(`setViews() needs WebGPU; this viewer draws with ${backend} and shows the main camera only.`); return false; }
+      if (list?.length && backend === 'software') { note(`setViews() needs WebGPU or WebGL 2; this viewer draws with ${backend} and shows the main camera only.`); return false; }
       const bad = (list ?? []).find(({ rect } = {}) => !(rect?.length === 4 && rect.every((v) => v >= 0 && v <= 1) && rect[2] > 0 && rect[3] > 0));
       if (bad !== undefined) { note(`setViews: rect is [x, y, width, height] with numbers from 0 to 1, got ${JSON.stringify(bad?.rect)}.`); return false; }
       for (const v of list ?? []) read('setViews', v);
@@ -389,10 +454,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return true;
     },
 
-    /**
-     * Draw what `camera` sees into a texture, for a mirror, a screen in the scene or a map. Give the result to setTexture(). To keep
-     * it up to date, pass it back as `texture` and set it again. On the fallbacks it is drawn in software, so keep it small there.
-     */
     renderToTexture(pose, settings) {
       if (disposed) return null;
       const { width = 512, height = 512, texture = null } = read('renderToTexture', settings);
@@ -403,37 +464,16 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return { rgba: r.rgba, width: r.width, height: r.height };
     },
 
-    // For custom passes.
-    addComputePass: call('addComputePass', null),
-    addRenderPass: call('addRenderPass', null),
-    addShadowPass: call('addShadowPass', null),
-    addPickPass: call('addPickPass', null),
-    removePickPass: call('removePickPass'),
-    removeCustomPass: call('removeCustomPass'),
-    clearCustomPasses: call('clearCustomPasses'),
-    registerShadowBounds: call('registerShadowBounds'),
-    unregisterShadowBounds: call('unregisterShadowBounds'),
-    requestDepthResolve: call('requestDepthResolve'),
-    getMainSceneBindGroupLayout: ask('getMainSceneBindGroupLayout', null),
-    getMainSceneBindGroup: ask('getMainSceneBindGroup', null),
-    getFrameBuffer: ask('getFrameBuffer', null),
-    getMsaaCount: ask('getMsaaCount', 1),
-    getResolvedDepthView: ask('getResolvedDepthView', null),
-    getPrevViewProj: ask('getPrevViewProj', null),
-    hasValidPrevDepth: ask('hasValidPrevDepth', false),
+    ...Object.fromEntries([
+      ...['addComputePass', 'addRenderPass', 'addShadowPass', 'addPickPass'].map((k) => [k, call(k, null)]),
+      ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'requestDepthResolve'].map((k) => [k, call(k)]),
+      ...[['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false]].map(([k, v]) => [k, ask(k, v)]),
+    ]),
 
     async runGpuBenchmark(frameCount = 120) {
-      const n = Math.max(1, Number(frameCount) | 0);
-      if (disposed) return { frames: 0, totalMs: 0, wallMsPerFrame: 0, uncappedFps: 0 };
-      if (renderer.runGpuBenchmark) return renderer.runGpuBenchmark(n, view());
-      const start = performance.now();
-      for (let i = 0; i < n; i++) renderer.render(view(), elapsed + i / 60, { force: true });
-      renderer.gl?.finish?.();
-      const ms = Math.max(0.001, performance.now() - start);
-      return { frames: n, totalMs: round(ms, 2), wallMsPerFrame: round(ms / n, 3), uncappedFps: round((1000 * n) / ms, 1) };
+      return (await viewerIo()).runViewerBenchmark({ isDisposed: () => disposed, renderer: () => renderer, view, elapsed: () => elapsed }, frameCount);
     },
 
-    /** Point the camera at the scene, at an object (its id or name), at given bounds, or at the scene with another padding. */
     frame(what = null, padding = undefined) {
       if (disposed) return null;
       const number = typeof what === 'number', target = number ? scene : typeof what === 'string' ? findObject(scene, what) : what ?? scene;
@@ -445,7 +485,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     getCamera: view,
     setCamera(pose, poseOpts = {}) { if (disposed) return null; camera.setPose(pose, poseOpts); dirty = true; return view(); },
 
-    /** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
     getTelemetry() {
       const t = renderer.getTelemetry();
       return {
@@ -454,21 +493,26 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       };
     },
 
-    /** Move the clock by `seconds` and draw. The clock then stands still until the next call, unless `resumeRealtime` is set. */
     async advance(seconds = 1 / 60, settings) {
-      const { maxStep = 0, waitGpu = true, resumeRealtime = false } = read('advance', settings);
+      let maxStep = 0, waitGpu = true, resumeRealtime = false;
+      if (settings !== undefined) {
+        if (settings && typeof settings === 'object' && settings.maxStep === undefined && settings.resumeRealtime === undefined && Object.keys(settings).length === 1 && 'waitGpu' in settings) {
+          waitGpu = settings.waitGpu;
+        } else {
+          ({ maxStep = 0, waitGpu = true, resumeRealtime = false } = read('advance', settings));
+        }
+      }
       if (!(seconds >= 0)) note(`advance needs a number of seconds from 0 up, got ${seconds}. The clock stays.`);
       if (disposed) return { time: elapsed, frameIndex: frames, rendered: false };
-      commitResize();
+      if (resizeTimer) commitResize();
       stepped = !resumeRealtime;
       const total = Math.max(0, Number(seconds) || 0), steps = maxStep > 0 && total > maxStep ? Math.ceil(total / maxStep) : 1;
-      for (let s = 0; s < steps; s++) { elapsed += total / steps; camera.update(total / steps); runTick(total / steps); }
+      for (let s = 0; s < steps; s++) { const dt = total / steps; elapsed += dt; camera.update(dt); runTick(dt); }
       const rendered = draw();
-      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost; `rendered` says what was drawn */ });
+      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost */ });
       return { time: elapsed, frameIndex: frames, rendered };
     },
 
-    /** Where a world point, or an object given by id, name or pick id, is on screen. */
     project(what, settings) {
       const { space, view: index } = read('project', settings);
       const p = projector(space, index);
@@ -477,7 +521,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return o ? p.object(o) : { found: false, x: NaN, y: NaN, cssX: NaN, cssY: NaN, ndc: [NaN, NaN, NaN], inFront: false, inView: false, visible: false, bboxPx: null };
     },
 
-    /** What is on screen, as data. Whatever could not be found out is null, and `unknown` says why. */
     inspect(settings) {
       const { samplePixels: sample = true } = read('inspect', settings);
       commitResize();
@@ -489,6 +532,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (tel.fps === null) unknown.fps = 'fewer than two frames were drawn in a row';
       const shadowKnown = renderer.isInShadowRange(state.target);
       if (shadowKnown === null) unknown.inShadowRange = 'the last frame had no sun shadow';
+      // Inside-solid-geometry camera diagnostic warning (surfaces actionable guidance in warnings without adding extra keys).
+      const enclosing = findSolidContainingCamera(scene, state.eye);
+      if (enclosing) {
+        note(`Camera eye [${state.eye.map((v) => round(v, 2)).join(', ')}] is inside solid object "${enclosing.id}" — move camera outside or set doubleSided: true.`);
+      }
       const objects = scene.objects.map((o) => {
         const at = p.object(o), center = worldBounds(o)?.center ?? [...worldMatrix(o).slice(12, 15)], b = at.bboxPx, part = (from, to, lo, length) => Math.max(0, Math.min(to, lo + length) - Math.max(from, lo));
         const area = at.visible && b ? part(b.minX, b.maxX, p.x0, p.w) * part(b.minY, b.maxY, p.y0, p.h) : 0;
@@ -507,39 +555,21 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       };
     },
 
-    /**
-     * A picture of the current view as PNG bytes. `backend` on the result says what drew it: the software renderer steps in
-     * when the canvas cannot be drawn or read, and then `reason` says why. Waits for pictures and shaders that are on their way.
-     */
     async capturePNG(settings) {
-      const o = read('capturePNG', settings);
-      if (!disposed) await renderer.whenTexturesReady();
-      if (disposed) throw new Error('[Gelatin4] capturePNG: the viewer is disposed.');
-      commitResize();
-      const width = Math.max(1, Math.round(o.width || size.backingW)), height = Math.max(1, Math.round(o.height || size.backingH));
-      const mode = (o.aov !== undefined && readAov(o.aov)) || aov, state = camera.getCameraState(width / height);
-      let reason = null;
-      if (backend !== 'software' && !o.useSoftware) {
-        const resized = width !== size.backingW || height !== size.backingH;
-        let copy = null;
-        if (resized) renderer.resize(width, height, size.dpr);
-        if (mode !== aov) renderer.setAOVMode(mode);
-        try {
-          if (!render(width, height, true)) reason = whyNotDrawn(); else copy = copyCanvas(canvas, width, height).copy;
-        } catch (e) { reason = e.message; }
-        if (mode !== aov) renderer.setAOVMode(aov);
-        if (resized) renderer.resize(size.backingW, size.backingH, size.dpr);
-        if (resized || mode !== aov) draw();
-        if (copy) try { return Object.assign(await canvasPng(copy), { backend }); } catch (e) { reason = e.message; }
-        warnOnce(`capturePNG: ${reason}; the picture is drawn in software instead.`);
-      }
-      const r = (await software()).renderSoftware(scene, state, { width, height, aov: mode, time: elapsed, environment: renderer.environment });
-      return Object.assign(encodePNG(r.rgba, r.width, r.height), { backend: 'software', ...(reason ? { reason } : {}) });
+      const o = read('capturePNG', settings), { captureViewerPng } = await viewerIo();
+      return captureViewerPng({
+        isDisposed: () => disposed, whenTexturesReady: () => renderer.whenTexturesReady(), commitResize,
+        size: () => size, aov: () => aov, readAov, cameraState: (asp) => camera.getCameraState(asp), backend: () => backend,
+        resize: (w, h) => renderer.resize(w, h, size.dpr), restoreSize: () => renderer.resize(...scaled(), size.dpr),
+        setAov: (m) => renderer.setAOVMode(m), render: (w, h) => render(w, h, true), whyNotDrawn,
+        copyCanvas: (w, h) => copyCanvas(canvas, w, h).copy, draw, scene: () => scene, elapsed: () => elapsed, environment: () => renderer.environment,
+      }, o);
     },
 
     dispose() {
       if (disposed) return;
       disposed = true;
+      signal?.removeEventListener?.('abort', onAbort);
       if (raf) cancelAnimationFrame(raf);
       clearTimeout(resizeTimer);
       resizes?.disconnect(); visibility?.disconnect();
@@ -550,6 +580,18 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       scene = readScene(null);
     },
   };
+
+  // Expose DRS + fast batch transform helpers as non-enumerable so Object.keys(handle) matches types/viewer.d.ts.
+  Object.defineProperties(handle, {
+    getDrsScale: { value: () => drsScale, enumerable: false },
+    setDrsEnabled: { value: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true; } }, enumerable: false },
+    updateTransformXYZ: { value: (ref, x, y, z) => { if (disposed) return false; dirty = true; return renderer.updateTransformXYZ ? renderer.updateTransformXYZ(ref, x, y, z) : renderer.updateTransform(ref, { pos: [x, y, z] }); }, enumerable: false },
+    updatePositions: { value: (ids, xyz) => { if (disposed) return 0; dirty = true; return renderer.updatePositions ? renderer.updatePositions(ids, xyz) : 0; }, enumerable: false },
+  });
+
+  const onAbort = () => { handle.dispose(); };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+
   if (opts.interactive !== false) {
     camera.attach(canvas, {
       onChange() { dirty = true; },
@@ -566,7 +608,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
   const tick = (now) => {
     raf = 0;
-    if (disposed || !onScreen || !pageShown) return;
+    if (disposed || mounting || !onScreen || !pageShown) return;
     try {
       const dt = lastTick > 0 ? Math.min(0.1, Math.max(0, (now - lastTick) / 1000)) : 1 / 60;
       lastTick = now;
@@ -576,8 +618,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (!picking && (dirty || (animated && !camera.reducedMotion && !stepped))) draw(false);
     } catch (e) { console.error('[Gelatin4] render loop error:', e); } finally { schedule(); }
   };
-  const schedule = () => { if (!disposed && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
-  const wake = () => { if (onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
+  const schedule = () => { if (!disposed && !mounting && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
+  const wake = () => { if (!mounting && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
 
   const onPageShown = () => { pageShown = !document.hidden; wake(); };
   let resizes = null, visibility = null;
@@ -587,33 +629,15 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onPageShown);
   }
 
-  try { await handle.setScene(sceneOrFactory); } catch (e) { handle.dispose(); throw e; }
+  try {
+    await handle.setScene(sceneOrFactory);
+    if (signal?.aborted) { handle.dispose(); throw makeAbortError(signal.reason); }
+  } catch (e) { handle.dispose(); throw e; }
   mounting = false;
   opts.onBackendSelected?.(backend, handle.capabilities());
   draw();
   schedule();
   return handle;
-}
-
-/** A fetched file is a scene, or a document of the scene planner (see src/ir), which is built here. */
-async function readSceneJson(json) {
-  if (!json || Array.isArray(json) || json.objects) return json;
-  // Loaded only when needed: it brings the shape generators and the layout solver with it.
-  const { isIRDocument, materializeIRToScene } = await import('../ir/index.mjs');
-  return isIRDocument(json) ? materializeIRToScene(json) : json;
-}
-
-/**
- * Load a `<gelatin-viewer src="...">` scene URL.
- * Security note: URLs ending in `.json` are fetched as static JSON; any other URL is loaded via
- * dynamic ES module `import()`. Never pass untrusted user input directly to the `src` attribute.
- */
-async function loadSceneSrc(src) {
-  const s = String(src || '').trim(); if (!s) return null;
-  if (/\.json(\?|#|$)/i.test(s)) { const r = await fetch(s); if (!r.ok) throw new Error(`Fetch "${s}" (${r.status})`); return readSceneJson(await r.json()); }
-  const url = typeof window !== 'undefined' && window.location ? new URL(s, window.location.href).href : s;
-  const m = await import(/* @vite-ignore */ url);
-  return m.default ?? m.buildScene ?? m.createScene ?? m.scene ?? m;
 }
 
 let cachedEl = null;
@@ -626,112 +650,34 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
       static get observedAttributes() { return ['src', 'aov', 'quality', 'reduced-motion', 'backend', 'environment']; }
       constructor() {
         super();
-        this._v = null;
-        this._ps = null;
-        this._psOpts = undefined;
-        this._psSeq = 0;
-        this._psResolvers = [];
-        this._pendingEnv = undefined;
-        this._pendingCam = undefined;
-        this._pendingAov = undefined;
-        this._tk = 0;
         const sh = this.attachShadow({ mode: 'open' });
-        sh.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin 4 interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
-        this._st = sh.querySelector('.stage'); this._lr = sh.querySelector('.sr-only');
+        sh.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin 4 interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
+        this._s = { v: null, ps: null, psOpts: undefined, psSeq: 0, psResolvers: [], pendingEnv: undefined, pendingCam: undefined, pendingAov: undefined, tk: 0, st: sh.querySelector('.stage'), lr: sh.querySelector('.sr-only') };
       }
-      get viewer() { return this._v; }
-      _ann(t) { if (this._lr) this._lr.textContent = t; }
-      _em(n, detail) { this.dispatchEvent(new CustomEvent(n, { detail, bubbles: true, composed: true })); }
-      _flushQueuedSceneResolvers(winSeq, result) {
-        const list = this._psResolvers;
-        this._psResolvers = [];
-        for (const item of list) item.resolve(item.seq === winSeq ? result : null);
-      }
+      get viewer() { return this._s.v; }
       async connectedCallback() {
         if (!this.hasAttribute('role')) this.setAttribute('role', 'region');
         if (!this.hasAttribute('aria-label')) this.setAttribute('aria-label', '3D Viewport');
-        await this._mount();
-      }
-      async _mount() {
-        const tk = ++this._tk; this._v?.dispose(); this._v = null;
-        const src = this.getAttribute('src'), rm = this.hasAttribute('reduced-motion') ? ['', 'true', '1', 'reduce'].includes(this.getAttribute('reduced-motion')) : undefined;
-        const startSeq = this._psSeq;
-        let sc = this._ps;
-        if (!sc && src) { try { sc = await loadSceneSrc(src); } catch (e) { if (tk === this._tk) this._em('gelatin-error', { error: e, phase: 'load', src }); return; } }
-        if (tk !== this._tk || !this.isConnected) return;
-        try {
-          const h = await mountViewer(this._st, sc, {
-            preferredBackend: this.getAttribute('backend') || 'auto', quality: this.getAttribute('quality') || 'high',
-            aov: this.getAttribute('aov') || 'beauty', environment: this.getAttribute('environment') || undefined,
-            reducedMotion: rm, ariaLabel: this.getAttribute('aria-label') || 'Gelatin 4 interactive 3D scene',
-            onPick: (p) => { if (p) this._ann(`Selected ${p.name || p.id}`); else this._ann(''); this._em('gelatin-pick', p); },
-            onAovChange: (m) => { this._ann(`View mode: ${m}`); this._em('gelatin-aov-change', { aov: m }); },
-          });
-          if (tk !== this._tk || !this.isConnected) { h.dispose(); return; }
-          this._v = h;
-          // Replay calls made while mounting.
-          if (this._psSeq !== startSeq) {
-            const latestSeq = this._psSeq;
-            const applied = await h.setScene(this._ps, this._psOpts);
-            if (tk !== this._tk || !this.isConnected) { this._flushQueuedSceneResolvers(-1, null); return; }
-            this._flushQueuedSceneResolvers(latestSeq, applied);
-          } else if (this._psResolvers.length > 0) {
-            this._flushQueuedSceneResolvers(startSeq, sc);
-          }
-          if (this._pendingEnv !== undefined) { h.setEnvironment(this._pendingEnv); this._pendingEnv = undefined; }
-          if (this._pendingAov !== undefined) { h.setAOVMode(this._pendingAov); this._pendingAov = undefined; }
-          if (this._pendingCam !== undefined) { h.setCamera(this._pendingCam.pose, this._pendingCam.opts); this._pendingCam = undefined; }
-          this._em('gelatin-ready', { backend: h.backend, capabilities: h.capabilities() });
-        } catch (e) {
-          this._flushQueuedSceneResolvers(-1, null);
-          if (tk === this._tk) this._em('gelatin-error', { error: e, phase: 'mount' });
-        }
+        await (await viewerIo()).mountGelatinEl(this, this._s, mountViewer);
       }
       async attributeChangedCallback(name, o, n) {
         if (o === n || !this.isConnected) return;
-        if (name === 'aov') {
-          if (this._v) this._v.setAOVMode(n || 'beauty');
-          else this._pendingAov = n || 'beauty';
-        } else if (name === 'environment' && n) {
-          if (this._v) this._v.setEnvironment(n);
-          else this._pendingEnv = n;
-        } else if (name === 'src') {
-          if (!this._v) await this._mount();
-          else { const tk = this._tk; try { const s = await loadSceneSrc(n); if (tk === this._tk && this._v) await this._v.setScene(s); } catch (e) { this._em('gelatin-error', { error: e, phase: 'load', src: n }); } }
-        } else if (name === 'quality' || name === 'reduced-motion' || name === 'backend') await this._mount();
+        await (await viewerIo()).handleGelatinAttr(this, this._s, name, n, mountViewer);
       }
       setScene(s, o) {
-        this._ps = s;
-        this._psOpts = o;
-        const seq = ++this._psSeq;
-        if (this._v) return this._v.setScene(s, o);
-        return new Promise((resolve) => {
-          // Supersede any earlier queued scene promises immediately with null
-          for (const prev of this._psResolvers) prev.resolve(null);
-          this._psResolvers = [{ seq, resolve }];
-        });
+        const st = this._s; st.ps = s; st.psOpts = o; const seq = ++st.psSeq;
+        if (st.v) return st.v.setScene(s, o);
+        return new Promise((resolve) => { for (const p of st.psResolvers) p.resolve(null); st.psResolvers = [{ seq, resolve }]; });
       }
-      setEnvironment(e) {
-        if (this._v) this._v.setEnvironment(e);
-        else this._pendingEnv = e;
-      }
-      setCamera(pose, pOpts) {
-        if (this._v) return this._v.setCamera(pose, pOpts);
-        this._pendingCam = { pose, opts: pOpts };
-        return null;
-      }
-      setAOVMode(m) {
-        if (this._v) this._v.setAOVMode(m);
-        else this._pendingAov = m;
-        this.setAttribute('aov', String(m));
-      }
-      frame(b, p) { return this._v?.frame(b, p) ?? null; }
-      capturePNG(o) { return this._v ? this._v.capturePNG(o) : Promise.reject(new Error('[Gelatin4] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
+      setEnvironment(e) { if (this._s.v) this._s.v.setEnvironment(e); else this._s.pendingEnv = e; }
+      setCamera(pose, opts) { if (this._s.v) return this._s.v.setCamera(pose, opts); this._s.pendingCam = { pose, opts }; return null; }
+      setAOVMode(m) { if (this._s.v) this._s.v.setAOVMode(m); else this._s.pendingAov = m; this.setAttribute('aov', String(m)); }
+      frame(b, p) { return this._s.v?.frame(b, p) ?? null; }
+      capturePNG(o) { return this._s.v ? this._s.v.capturePNG(o) : Promise.reject(new Error('[Gelatin4] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
       disconnectedCallback() {
-        this._tk++;
-        this._flushQueuedSceneResolvers(-1, null);
-        this._v?.dispose();
-        this._v = null;
+        const st = this._s; st.tk++;
+        for (const p of st.psResolvers) p.resolve(null);
+        st.psResolvers = []; st.v?.dispose(); st.v = null;
       }
     };
   }

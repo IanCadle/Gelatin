@@ -1,6 +1,8 @@
 /**
  * @module @gelatin/engine/agent
- * The scene checker, the offline MCP server over stdio, and a compact JSON formatter.
+ * Scene linter, MCP `2025-11-25` stdio server (`capabilities`, `lint`, `plan_patch`, `apply_patch`,
+ * `gelatin_render_still` with `backend` + `omittedFeatures`, `gelatin_step_sim`, and `gelatin_check_walkability`),
+ * and compact JSON formatter.
  */
 
 import type { SourceTag } from './core.js';
@@ -61,11 +63,31 @@ export interface LintResult {
   coverage: CoverageReport | null;
 }
 
+export interface McpWebGpuRenderRequest {
+  scene: RenderSceneInput;
+  width: number;
+  height: number;
+  camera: Record<string, unknown>;
+}
+
+export interface McpWebGpuRenderResult {
+  png: Uint8Array;
+  width?: number;
+  height?: number;
+  omittedFeatures?: string[];
+}
+
+export type McpWebGpuRenderer = (
+  req: McpWebGpuRenderRequest,
+) => Promise<McpWebGpuRenderResult | Uint8Array> | McpWebGpuRenderResult | Uint8Array;
+
 export interface McpRequestOptions {
   /** The only folder images may be written to. Default: the current folder. */
   root?: string;
   /** Default: `MCP_LIMITS.maxPayloadBytes`. */
   maxPayloadBytes?: number;
+  /** Optional custom WebGPU still renderer invoked by `gelatin_render_still` when `backend: 'webgpu'`. */
+  webgpuRenderer?: McpWebGpuRenderer;
 }
 
 export interface McpServerOptions extends McpRequestOptions {

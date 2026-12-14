@@ -1,0 +1,21 @@
+[package]
+name = "gelatin-bvh"
+version = "4.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gelatin-abi = { path = "../gelatin-abi" }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true

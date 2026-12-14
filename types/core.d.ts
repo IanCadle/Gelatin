@@ -19,7 +19,8 @@ export type QuatInput = Quat | readonly number[] | Float32Array;
 export type Mat4 = Float32Array;
 export type NumericArray = ArrayLike<number>;
 /**
- * A colour. Strings (`#hex`, CSS names, `rgb()`, `hsl()`) are sRGB. Arrays and `{ r, g, b }` are linear light, never bytes.
+ * A colour. Strings (`#hex`, CSS names, `rgb()`, `hsl()`, `oklch()`, `oklab()`, `color(display-p3|srgb|srgb-linear ...)`) are sRGB/CSS Color 4.
+ * Arrays and `{ r, g, b }` are linear light, never bytes.
  * A number from 0 to 100, or any fraction, is linear grey brightness; a whole number from 101 up is an sRGB `0xRRGGBB` code.
  */
 export type ColorInput = readonly [number, number, number] | readonly [number, number, number, number] | readonly number[] | Float32Array | Float64Array | { r: number; g: number; b: number; a?: number } | string | number;
@@ -37,8 +38,8 @@ export interface PRNG {
   int(min: number, max: number): number;
   /** Uniform float in `[-1, 1)`. */
   signed(): number;
-  /** A random element, or undefined for an empty list. */
-  pick<T>(list: ArrayLike<T>): T;
+  /** A random element; throws (naming `where`) on an empty or non-array-like list. */
+  pick<T>(list: ArrayLike<T>, where?: string): T;
   /** Derive an independent deterministic child PRNG salted by `salt`. */
   fork(salt: string | number): PRNG;
   /** Position in the stream (u32). Save it and assign it back to replay from that point. */
@@ -152,8 +153,15 @@ export declare function linearToSrgb(c: number): number;
  * gives `fallback` and one warning that starts with `where`.
  */
 export declare function parseColorLinear<F = null>(input: ColorInput | null | undefined, fallback?: F, where?: string): Vec3 | F;
+export interface EncodePngOptions {
+  /** Scanline filter strategy: `'auto'` (adaptive minimum-entropy None/Sub/Paeth), `'none'`, `'sub'`, or `'paeth'`. */
+  filter?: 'auto' | 'none' | 'sub' | 'paeth';
+}
+
 /** Encode tightly packed RGBA8 pixels, top row first, as a PNG file. Throws on a bad size or a short buffer. */
-export declare function encodePNG(rgba: ArrayBuffer | ArrayBufferView | ArrayLike<number>, width: number, height: number): Uint8Array;
+export declare function encodePNG(rgba: ArrayBuffer | ArrayBufferView | ArrayLike<number>, width: number, height: number, opts?: EncodePngOptions | null): Uint8Array;
+/** Async PNG encoder using browser `CompressionStream('deflate')` with Node `zlib` / stored-deflate fallback. */
+export declare function encodePNGAsync(rgba: ArrayBuffer | ArrayBufferView | ArrayLike<number>, width: number, height: number, opts?: EncodePngOptions | null): Promise<Uint8Array>;
 
 /** Allocation-light 3D vector math utilities. */
 export declare const vec3: {
@@ -169,26 +177,40 @@ export declare const vec3: {
   lerp(a: NumericArray, b: NumericArray, t: number): Vec3;
 };
 
-/** Column-major 4x4 matrix math utilities supporting WebGPU Reversed-Z and WebGL 2 NDC. */
+/** Column-major 4x4 matrix math utilities supporting WebGPU Reversed-Z, WebGL 2 NDC, and Float64 RTE transforms. */
 export declare const mat4: {
   identity(out?: Float32Array): Float32Array;
-  /** `a * b`. Offsets address one matrix inside a packed buffer. `out` may be `a`, not `b`. */
-  multiply(a: NumericArray, b: NumericArray, out?: Float32Array, aOff?: number, bOff?: number, outOff?: number): Float32Array;
+  /** `a * b`. Offsets address one matrix inside a packed buffer. Aliasing-safe (`out` may be `a` or `b`). */
+  multiply<T extends Float32Array | Float64Array = Float32Array>(a: NumericArray, b: NumericArray, out?: T, aOff?: number, bOff?: number, outOff?: number): T;
+  /** Float64 column-major multiply (`a * b`), aliasing-safe, for camera-relative RTE / large-world transforms. */
+  multiplyF64(a: NumericArray, b: NumericArray, out?: Float64Array, aOff?: number, bOff?: number, outOff?: number): Float64Array;
   /** `rot` is YXZ Euler radians; `quat` wins when both are given and need not be unit length. */
   fromTRS(pos?: NumericArray | null, rot?: NumericArray | null, scale?: NumericArray | number | null, quat?: NumericArray | null, out?: Float32Array): Float32Array;
   /** `fromTRS` for packed joint or instance arrays, with offsets. */
   compose(pos: NumericArray, quat: NumericArray, scale: NumericArray, out?: Float32Array, pOff?: number, qOff?: number, sOff?: number, outOff?: number): Float32Array;
   /** Split an affine matrix. A mirrored matrix gets a negative x scale; shear is lost. */
   decompose(m: NumericArray, off?: number): { pos: Vec3; quat: Quat; scale: Vec3 };
-  /** WebGPU Reversed-Z perspective projection (depth 1 at near, 0 at far). */
-  perspectiveReversedZ(fovYRad: number, aspect: number, near: number, far: number, out?: Float32Array): Float32Array;
+  /** WebGPU Reversed-Z perspective projection (depth 1 at near, 0 at far). Omit `far` or pass `Infinity`/`null` for infinite reversed-Z. */
+  perspectiveReversedZ(fovYRad: number, aspect: number, near: number, far?: number | null, out?: Float32Array): Float32Array;
   /** Standard WebGL 2 perspective projection (`[-1, 1]` NDC). */
   perspectiveGL(fovYRad: number, aspect: number, near: number, far: number, out?: Float32Array): Float32Array;
   /** WebGPU `[0, 1]` depth orthographic projection for shadow maps. */
   ortho01(left: number, right: number, bottom: number, top: number, near: number, far: number, out?: Float32Array): Float32Array;
   /** WebGL 2 `[-1, 1]` depth orthographic projection. */
   orthoGL(left: number, right: number, bottom: number, top: number, near: number, far: number, out?: Float32Array): Float32Array;
-  lookAt(eye: NumericArray, target: NumericArray, up?: NumericArray, out?: Float32Array): Float32Array;
+  lookAt<T extends Float32Array | Float64Array = Float32Array>(eye: NumericArray, target: NumericArray, up?: NumericArray, out?: T): T;
+  /** Float64 lookAt view matrix avoiding Float32 translation cancellation far from the origin. */
+  lookAtF64(eye: NumericArray, target: NumericArray, up?: NumericArray, out?: Float64Array): Float64Array;
+  /** Camera-relative (Relative-To-Eye) view rotation matrix with zero translation. */
+  lookAtRTE<T extends Float32Array | Float64Array = Float32Array>(eye: NumericArray, target: NumericArray, up?: NumericArray, out?: T): T;
+  /** Translate a world matrix into camera-relative (RTE) space by subtracting `eye` in Float64 before narrowing to `out`. */
+  modelRelativeToEye<T extends Float32Array | Float64Array = Float32Array>(model: NumericArray, eye: NumericArray, out?: T, mOff?: number, outOff?: number): T;
+  /** Compose a model matrix directly in camera-relative (RTE) space by computing `pos - eye` in Float64. */
+  fromTRSRTE(pos?: NumericArray | null, rot?: NumericArray | null, scale?: NumericArray | number | null, quat?: NumericArray | null, eye?: NumericArray, out?: Float32Array): Float32Array;
+  /** Compute `proj * lookAtRTE(eye, target, up)` in Float64 before storing into `out`. */
+  viewProjRTE(eye: NumericArray, target: NumericArray, up: NumericArray, proj: NumericArray, out?: Float32Array): Float32Array;
+  /** Compute `viewProjRTE * modelRelativeToEye(model, eye)` in Float64 before storing into `out`. */
+  modelViewProjRTE(model: NumericArray, eye: NumericArray, viewProjRTE: NumericArray, out?: Float32Array): Float32Array;
   /** Inverse at any scale, or identity when the matrix is singular. `out` may be `m`. */
   invert(m: NumericArray, out?: Float32Array, mOff?: number, outOff?: number): Float32Array;
   transformPoint(m: NumericArray, p: NumericArray): Vec3;
@@ -198,10 +220,19 @@ export declare const mat4: {
 export declare function eulerToQuat(rx: number, ry: number, rz: number): Quat;
 /** YXZ Euler angles of a quaternion: the inverse of `eulerToQuat`. */
 export declare function quatToEuler(q: NumericArray): Vec3;
+/** Extract YXZ Euler angles (radians) directly from a column-major 4x4 matrix. */
+export declare function matrixToEuler(m: NumericArray, off?: number): Vec3;
 /** Write `q` at unit length into `out` and return it. A zero quaternion becomes identity. `out` may be `q`. */
 export declare function quatNormalize<T extends { [i: number]: number } = Quat>(q: NumericArray, out?: T, off?: number, outOff?: number): T;
 /** Shortest-path slerp of two unit quaternions. `out` may be `a` or `b`. */
 export declare function quatSlerp<T extends { [i: number]: number } = Float32Array>(a: NumericArray, b: NumericArray, t: number, out?: T, aOff?: number, bOff?: number, outOff?: number): T;
+/** Pack a unit quaternion `[x, y, z, w]` into 32 bits (smallest-three 10-10-10-2 format). */
+export declare function packQuat1010102(q: QuatInput, off?: number): number;
+/** Unpack a 32-bit smallest-three 10-10-10-2 quaternion into `out[outOff .. outOff+3]` and return `out`. */
+export declare function unpackQuat1010102<T extends { [i: number]: number } = Quat>(packed: number, out?: T, outOff?: number): T;
+
+/** Zero-GC O(1) keyframe cursor hint accepted by `sampleTrack()`. */
+export type TrackCursor = { index: number } | Int32Array | { indices: Int32Array | number[]; offset?: number };
 
 /** glTF-style keyframe track. `CUBICSPLINE` values are stored as in-tangent, value, out-tangent per key. */
 export interface KeyframeTrack {
@@ -212,8 +243,15 @@ export interface KeyframeTrack {
   /** Numbers per key value: 3, 4 for rotation, or the number of morph targets. */
   stride: number;
 }
-/** Sample a track into `out[outOff ..]`, clamped to its first and last key. Allocates only when `out` is null. */
-export declare function sampleTrack<T extends { [i: number]: number } = Float32Array>(track: KeyframeTrack, time: number, out?: T | null, outOff?: number): T;
+/** Sample a track into `out[outOff ..]`, clamped to its first and last key. Pass `cursor` for O(1) sequential playback. Allocates only when `out` is null. */
+export declare function sampleTrack<T extends { [i: number]: number } = Float32Array>(
+  track: KeyframeTrack,
+  time: number,
+  out?: T | null,
+  outOff?: number,
+  cursor?: TrackCursor | null,
+  cursorOff?: number,
+): T;
 
 /** Compute exact AABB and enclosing bounding sphere for flat `[x, y, z, ...]` positions. */
 export declare function computeBounds(positions: NumericArray): Bounds;
@@ -526,19 +564,178 @@ export interface SceneScatterEntry {
   floatingAllowed?: boolean;
 }
 
+/** Plain-data room-bounded GI volume description accepted by `scene.addGiVolume()`. */
+export interface GiVolumeDesc {
+  id?: string;
+  min: Vec3Input;
+  max: Vec3Input;
+  /** Metres between probes (default `1.5`). */
+  probeSpacing?: number;
+  probeCounts?: Vec3Input;
+  priority?: number;
+  fadeDistance?: number;
+  normalBias?: number;
+  viewBias?: number;
+  enabled?: boolean;
+  portals?: unknown[];
+  userData?: unknown;
+}
+
+/** Validated room-bounded GI volume stored on `scene.giVolumes`. */
+export interface GiVolume {
+  id: string;
+  min: Vec3;
+  max: Vec3;
+  probeSpacing: number;
+  probeCounts: Vec3;
+  priority: number;
+  fadeDistance: number;
+  normalBias: number;
+  viewBias: number;
+  enabled: boolean;
+  portals?: unknown[];
+  userData?: unknown;
+}
+
+export type SceneStyleMode = 'pbr' | 'toon' | 'lowpoly';
+
+export interface SceneStyle {
+  mode: SceneStyleMode;
+  bands?: number;
+  ramp?: readonly number[] | Float32Array;
+  shadowTint?: Vec3;
+  outlineWidth?: number;
+  outlineColor?: Vec3;
+  rimStrength?: number;
+  rimColor?: Vec3;
+  rimPower?: number;
+  specularThreshold?: number;
+  specularSmoothness?: number;
+  flattenedGi?: number;
+  lut?: unknown;
+  normalTransfer?: boolean | number;
+  faceShadowMap?: TextureInput | null;
+  flatNormals?: boolean;
+}
+
+export type SceneStyleInput =
+  | SceneStyleMode
+  | (Omit<Partial<SceneStyle>, 'shadowTint' | 'outlineColor' | 'rimColor'> & {
+      shadowTint?: ColorInput;
+      outlineColor?: ColorInput;
+      rimColor?: ColorInput;
+    });
+
+export interface DecalDesc extends TransformInput {
+  id?: string;
+  color?: ColorInput;
+  opacity?: number;
+  roughness?: number;
+  metallic?: number;
+  emissive?: ColorInput;
+  baseColorTexture?: TextureInput | null;
+  normalTexture?: TextureInput | null;
+  metallicRoughnessTexture?: TextureInput | null;
+  emissiveTexture?: TextureInput | null;
+  normalStrength?: number;
+  priority?: number;
+  fadeAngleDeg?: number;
+  layerMask?: number;
+  visible?: boolean;
+  userData?: unknown;
+}
+
+export interface DecalEntry {
+  id: string;
+  pos: Vec3;
+  rot: Vec3;
+  quat?: Quat;
+  scale: Vec3;
+  halfExtents: Vec3;
+  matrix: Float32Array;
+  invMatrix: Float32Array;
+  color: Vec3;
+  opacity: number;
+  roughness?: number;
+  metallic?: number;
+  emissive?: Vec3;
+  baseColorTexture?: TextureInput | null;
+  normalTexture?: TextureInput | null;
+  metallicRoughnessTexture?: TextureInput | null;
+  emissiveTexture?: TextureInput | null;
+  normalStrength?: number;
+  priority: number;
+  fadeAngleDeg: number;
+  layerMask: number;
+  visible: boolean;
+  userData?: unknown;
+}
+
+export type AreaLightShape = 'rect' | 'disk' | 'tube';
+
+export interface AreaLightDesc {
+  id?: string;
+  name?: string;
+  shape?: AreaLightShape;
+  type?: AreaLightShape;
+  pos?: Vec3Input;
+  dir?: Vec3Input;
+  up?: Vec3Input;
+  color?: ColorInput;
+  intensity?: number;
+  width?: number;
+  height?: number;
+  radius?: number;
+  length?: number;
+  range?: number;
+  twoSided?: boolean;
+  castShadow?: boolean;
+  enabled?: boolean;
+  userData?: unknown;
+}
+
+export interface AreaLightEntry {
+  id: string;
+  name?: string;
+  type: AreaLightShape;
+  shape: AreaLightShape;
+  pos: Vec3;
+  dir: Vec3;
+  up: Vec3;
+  color: Vec3;
+  intensity: number;
+  width?: number;
+  height?: number;
+  radius?: number;
+  length?: number;
+  range?: number;
+  twoSided: boolean;
+  castShadow: boolean;
+  enabled: boolean;
+  userData?: unknown;
+}
+
 /** What `createScene` returns: plain lists plus functions that fill them in. */
 export interface GelatinScene {
   environment: EnvironmentInput | PresetName | null;
+  style: SceneStyle;
   objects: SceneObjectEntry[];
   materials: MaterialInput[];
   scatterLayers: SceneScatterEntry[];
   lights: LightDesc[];
-  /** Returns the material's index. The same id with the same settings returns the first index; with other settings it warns and gets a free id. */
-  addMaterial(desc: MaterialInput): number;
+  giVolumes: GiVolume[];
+  decals: DecalEntry[];
+  areaLights: AreaLightEntry[];
+  /** Returns the material's index. Colliding ids with differing settings throw unless `{ allowRename: true }`. */
+  addMaterial(desc: MaterialInput, opts?: { allowRename?: boolean }): number;
   /** `material` is its settings, or the index or id of one that was added. */
   add(id: string, mesh: MeshData, material: MaterialInput | number | string, opts?: SceneAddOptions): SceneObjectEntry;
   addScatter(id: string, mesh: MeshData, material: MaterialInput | number | string, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
   addLight(light: LightDesc): number;
+  addGiVolume(desc: GiVolumeDesc): GiVolume;
+  setStyle(value: SceneStyleInput): SceneStyle;
+  addDecal(desc: DecalDesc): DecalEntry;
+  addAreaLight(desc: AreaLightDesc): AreaLightEntry;
 }
 
 /**

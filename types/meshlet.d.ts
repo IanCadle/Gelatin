@@ -6,18 +6,68 @@
  */
 
 import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from './core.js';
-import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, WebGpuCinemaRenderer } from './gpu.js';
+import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, VisBufferProvider, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
 export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
+export type MeshletRenderPath = 'forward-1x' | 'visbuffer-baseline' | 'visbuffer-prim-index';
 
 export interface MeshletBuildOptions {
-  /** Maximum triangles per meshlet cluster (`4..128`, default `64`). */
+  /** Maximum triangles per meshlet cluster (`4..128`, default `124`). */
   maxTrisPerMeshlet?: number;
-  /** Maximum hierarchy LOD levels to construct (`1..8`, default `7`). */
+  /** Maximum unique vertices per meshlet (`16..64`, default `64`). */
+  maxVertsPerMeshlet?: number;
+  /** Maximum hierarchy LOD levels to construct (`1..16`, default `8`). */
   maxLodLevels?: number;
   /** Optional uniform triangle reduction ratio per LOD step (`0.25..0.75`). */
   targetReduction?: number;
+  coneWeight?: number;
+  attrWeight?: number;
+  forceJs?: boolean;
+}
+
+export interface MeshletGroup {
+  readonly groupId: number;
+  readonly clusterStart: number;
+  readonly clusterCount: number;
+  readonly lodLevel: number;
+  readonly sphere: readonly [number, number, number, number];
+  readonly minError: number;
+  readonly maxParentError: number;
+  readonly parentGroupId?: number;
+}
+
+export interface QuantizedMeshletBuffers {
+  readonly quantVerts: Uint32Array;
+  readonly meshletVerts: Uint32Array;
+  readonly meshletTris: Uint32Array;
+  readonly boundsMin: Vec3;
+  readonly boundsExtent: number;
+}
+
+export interface MeshletBlasProxy {
+  readonly positions: Float32Array;
+  readonly indices: Uint32Array;
+  readonly triangleCount: number;
+  readonly vertexCount: number;
+  readonly lodLevel: number;
+  readonly reductionRatio: number;
+}
+
+export interface DagPageStreamer {
+  readonly pageResidentBits: Uint32Array;
+  readonly pageTable: Uint32Array;
+  processRequestMask(requestBitmaskUint32: Uint32Array, frameIndex?: number): {
+    queuedPages: number[];
+    fallbackPages: number[];
+    residentPages: number[];
+  };
+  pollGpuRequestsAsync(device: unknown, queue: unknown, gpuRequestBuffer: unknown, frameIndex?: number): Promise<unknown>;
+  resolveVisiblePage(pageId: number): number;
+  flushPending(): Promise<void>;
+  evictToBudget(): number;
+  getStats(): Record<string, unknown>;
+  dispose(): void;
 }
 
 export interface MeshletLodRange {
@@ -46,7 +96,7 @@ export interface MeshletBounds {
   readonly radius: number;
 }
 
-/** Zero-copy flat typed-array Cluster-LOD meshlet hierarchy ready for WebGPU storage upload. */
+/** Zero-copy flat typed-array Cluster-LOD DAG meshlet hierarchy ready for WebGPU multi-slab upload. */
 export interface MeshletAsset {
   /** Interleaved 48-byte Gelatin vertex buffer (`pos3 + normal3 + uv2 + attr4`). */
   readonly vertexData: Float32Array;
@@ -56,10 +106,26 @@ export interface MeshletAsset {
   readonly meshletDescriptorBuffer: ArrayBuffer;
   readonly meshletDescriptors: Float32Array;
   readonly meshletDescriptorsU32: Uint32Array;
+  readonly clodDescriptorBuffer: ArrayBuffer;
+  readonly clodDescriptors: Uint32Array;
+  readonly clodDescriptorsF32: Float32Array;
+  readonly bvhNodes: Uint32Array;
+  readonly bvhNodeCount: number;
+  readonly groups: MeshletGroup[];
+  readonly quantized: QuantizedMeshletBuffers;
+  readonly coneCullRatio: number;
+  readonly isClodDag: boolean;
+  readonly contentHash: string;
+  readonly backend: 'wasm' | 'js' | 'cache' | 'wasm-worker';
+  readonly fromCache?: boolean;
+  readonly cacheKind?: string | null;
   readonly maxTrisPerMeshlet: number;
+  readonly maxVertsPerMeshlet: number;
   readonly lodRanges: MeshletLodRange[];
   readonly bounds: MeshletBounds;
   readonly stats: MeshletHierarchyStats;
+  /** Extract a 1–5% coarse proxy mesh for Phase 3 CWBVH BLAS raytracing. */
+  getBlasProxy(opts?: { targetRatio?: number; minTriangles?: number }): MeshletBlasProxy;
 }
 
 /** One placed copy. Other keys warn; the old names `position`, `rotation`, `baseColor`, `albedo` and `metalness` are gone. */
@@ -162,6 +228,17 @@ export interface MeshletAttachOptions {
   doubleSided?: boolean;
   /** Most clusters drawn at once. `readStats().overflow` counts what did not fit. */
   maxVisibleClusters?: number;
+  /** Explicitly enable/disable desktop fragment depth-equal VisBuffer (auto-disabled on mobile TBDR and small scenes). */
+  visBuffer?: boolean;
+  preferVisBuffer?: boolean;
+  visBufferMinClusters?: number;
+  /** Maximum storage slab size in bytes (respects mobile 128 MiB limit). */
+  maxSlabBytes?: number;
+  /** Enable GPU culling counters (`override G4_STATS`). */
+  enableStats?: boolean;
+  hiZMinClusters?: number;
+  bvhMinClusters?: number;
+  streamer?: DagPageStreamer | null;
 }
 
 export interface MeshletRuntimeState {
@@ -171,6 +248,7 @@ export interface MeshletRuntimeState {
   enableConeCull: boolean;
   enableFrustumCull: boolean;
   enableLodCut: boolean;
+  enableStats: boolean;
   forcedLod: number;
   maxDrawDist: number;
   castShadow: boolean;
@@ -180,15 +258,23 @@ export interface MeshletRuntimeState {
   supported: boolean;
   instanceCount: number;
   totalClusters: number;
+  slabCount: number;
+  visBufferActive: boolean;
+  renderPath: MeshletRenderPath;
+  useBvhTraversal: boolean;
+  twoPassHiZ: boolean;
 }
 
-/** Live GPU runtime controller managing compute Cluster-LOD culling, Hi-Z occlusion, CSM shadow casting, and indirect rendering. */
+/** Live GPU runtime controller managing compute Cluster-LOD culling, Hi-Z occlusion, VisBuffer/Forward rendering, CSM shadows, and DAG streaming. */
 export interface MeshletRuntimeController {
   readonly id: string;
   readonly attached: boolean;
   /** `true` when attached to a WebGPU renderer; `false` on WebGL 2 or Software fallback. */
   readonly supported: boolean;
   readonly totalClusters: number;
+  readonly slabCount: number;
+  readonly visBufferProvider: VisBufferProvider | null;
+  readonly streamer: DagPageStreamer | null;
   setVizMode(mode: MeshletVizMode): number;
   setErrorThreshold(px: number): number;
   setConeCull(enabled: boolean): boolean;
@@ -249,3 +335,23 @@ export declare function buildTiledMeshletAssets(
   mesh: MeshData,
   opts?: SplitMeshIntoTilesOptions & MeshletBuildOptions,
 ): TiledMeshletAssetsResult;
+
+export interface VisBufferModule {
+  shouldUseVisBuffer(renderer: unknown, opts?: Record<string, unknown>, totalClusters?: number): boolean;
+  hasPrimitiveIndexFeature(device: unknown, renderer?: unknown): boolean;
+  createVisBufferController(opts: Record<string, unknown>): VisBufferProvider;
+  [key: string]: unknown;
+}
+
+export interface MeshletStreamingModule {
+  buildDagPages(asset: MeshletAsset, opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  decodeDagPage(compressedBytes: Uint8Array, pageMeta: Record<string, unknown>, opts?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  createDagPageStreamer(manifest: Record<string, unknown>, opts?: Record<string, unknown>): DagPageStreamer;
+  MultiSlabPool: new (opts?: Record<string, unknown>) => Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/** Lazily load the desktop fragment depth-equal Visibility Buffer chunk (`0 KB` in base bundle). */
+export declare function loadVisBufferModule(): Promise<VisBufferModule>;
+/** Lazily load the Phase 5 unique-geometry DAG-page streaming chunk (`0 KB` in base bundle). */
+export declare function loadMeshletStreamingModule(): Promise<MeshletStreamingModule>;

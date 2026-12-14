@@ -17,7 +17,7 @@ const MAX_PITCH = Math.PI * 0.5 - 1e-4;
 const POSE = /* @__PURE__ */ (() => ({
   eye: TRIPLE, target: TRIPLE, up: DIRECTION, yaw: numberFrom(), pitch: numberFrom(), distance: numberFrom(0),
   fovY: [(v) => v > 0 && v < Math.PI, 'radians between 0 and pi (fovDeg takes degrees)'], fovDeg: [(v) => v > 0 && v < 180, 'degrees between 0 and 180'],
-  near: numberFrom(1e-4), far: numberFrom(1e-4),
+  near: numberFrom(1e-4), far: numberFrom(1e-4), ortho: ANYTHING, orthoHeight: numberFrom(1e-4),
 }))();
 const CONTROLS = /* @__PURE__ */ (() => ({
   ...POSE, aspect: numberFrom(1e-3), minDistance: numberFrom(0), maxDistance: numberFrom(0), orbitSpeed: numberFrom(), panSpeed: numberFrom(), zoomSpeed: numberFrom(),
@@ -86,6 +86,8 @@ export class OrbitCameraController {
     this.desiredPitch = this.pitch;
 
     this.fovY = opts.fovY ?? ((opts.fovDeg ?? 45) * DEG2RAD);
+    this.ortho = Boolean(opts.ortho);
+    this.orthoHeight = opts.orthoHeight ?? null;
     this.near = opts.near ?? 0.05;
     this.far = opts.far ?? 1000;
     this.minDistance = opts.minDistance ?? 0.08;
@@ -175,6 +177,8 @@ export class OrbitCameraController {
       pitch: this.desiredPitch,
       distance: this.desiredDistance,
       fovY: this.fovY,
+      ortho: this.ortho,
+      orthoHeight: this.orthoHeight,
       near: this.near,
       far: this.far,
     };
@@ -187,6 +191,8 @@ export class OrbitCameraController {
     this.desiredPitch = this._home.pitch;
     this.desiredDistance = this._home.distance;
     this.fovY = this._home.fovY;
+    this.ortho = this._home.ortho;
+    this.orthoHeight = this._home.orthoHeight;
     this.near = this._home.near;
     this.far = this._home.far;
     if (opts.immediate || this.reducedMotion) {
@@ -236,6 +242,9 @@ export class OrbitCameraController {
     const p = readPose(pose, POSE, 'setCamera', this._say);
     readOptions(opts, { immediate: ANYTHING, saveHome: ANYTHING }, 'setCamera options', null, this._say);
     if (p.fovDeg || p.fovY) this.fovY = p.fovDeg ? p.fovDeg * DEG2RAD : p.fovY;
+    if (p.ortho !== undefined) this.ortho = Boolean(p.ortho);
+    if (pose?.orthoHeight === null) this.orthoHeight = null;
+    else if (p.orthoHeight !== undefined) this.orthoHeight = p.orthoHeight;
     if (p.near) this.near = p.near;
     if (p.far) this.far = p.far;
     if (this.far <= this.near) {
@@ -286,6 +295,7 @@ export class OrbitCameraController {
     this.minDistance = Math.min(this.minDistance, Math.max(0.01, radius * 0.05));
     this.maxDistance = Math.max(this.maxDistance, dist * 20 + radius * 10);
     this.desiredDistance = clamp(dist, this.minDistance, this.maxDistance);
+    if (this.ortho && this.orthoHeight != null) this.orthoHeight = Math.max(1e-4, radius * 2 * (opts.padding ?? 1.25) / Math.min(1, aspect));
     this.near = Math.max(0.005, Math.min(0.25, dist * 0.002));
     this.far = Math.max(100, dist * 25 + radius * 16);
 
@@ -309,6 +319,7 @@ export class OrbitCameraController {
 
   zoom(factor) {
     this.desiredDistance = clamp(this.desiredDistance * factor, this.minDistance, this.maxDistance);
+    if (this.ortho && this.orthoHeight != null) this.orthoHeight = Math.max(1e-4, this.orthoHeight * factor);
     if (this.reducedMotion) this._snapToDesired();
     this._dirty = true;
     this._callbacks.onChange?.(this);
@@ -319,7 +330,7 @@ export class OrbitCameraController {
     const forward = vec3.normalize(vec3.sub(this.desiredTarget, eye));
     const right = vec3.normalize(vec3.cross(forward, this.up));
     const camUp = vec3.normalize(vec3.cross(right, forward));
-    const spanY = 2 * this.desiredDistance * Math.tan(this.fovY * 0.5);
+    const spanY = this.ortho && this.orthoHeight > 0 ? this.orthoHeight : 2 * this.desiredDistance * Math.tan(this.fovY * 0.5);
     const spanX = spanY * this.aspect;
     const tx = -dxNorm * spanX * this.panSpeed;
     const ty = dyNorm * spanY * this.panSpeed;
@@ -393,12 +404,20 @@ export class OrbitCameraController {
     const right = vec3.normalize(vec3.cross(forward, up));
 
     const view = mat4.lookAt(eye, target, up);
-    const projReversedZ = mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far);
-    const projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far);
+    const orthoH = this.orthoHeight > 0 ? this.orthoHeight : 2 * this.distance * Math.tan(this.fovY * 0.5);
+    let projReversedZ, projGL;
+    if (this.ortho) {
+      const halfH = orthoH * 0.5, halfW = halfH * a;
+      projReversedZ = mat4.ortho01(-halfW, halfW, -halfH, halfH, this.far, this.near);
+      projGL = mat4.orthoGL(-halfW, halfW, -halfH, halfH, this.near, this.far);
+    } else {
+      projReversedZ = mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far);
+      projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far);
+    }
     const viewProjReversedZ = mat4.multiply(projReversedZ, view);
     const viewProjGL = mat4.multiply(projGL, view);
 
-    return {
+    const state = {
       eye,
       target,
       up,
@@ -417,6 +436,10 @@ export class OrbitCameraController {
       viewProjReversedZ,
       viewProjGL,
     };
+    return Object.defineProperties(state, {
+      ortho: { value: Boolean(this.ortho), enumerable: false },
+      orthoHeight: { value: this.ortho ? orthoH : null, enumerable: false },
+    });
   }
 
   /**

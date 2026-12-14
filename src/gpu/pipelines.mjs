@@ -1,14 +1,10 @@
-// Every bind group layout and pipeline of the WebGPU renderer. A pipeline is compiled when something first needs it.
+// Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
+// optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
-import { extractFieldUniforms } from './field-uniforms.mjs';
-import { traitConstants } from './pbr-include.mjs';
-import {
-  SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_RANGE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
-  WATER_WGSL, GLASS_WGSL, GLASS_SKINNED_WGSL, CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,
-  SSR_WGSL, TAA_WGSL, BLOOM_WGSL, COMPOSITE_AGX_WGSL, PICK_MESH_WGSL, PICK_SKINNED_WGSL, PICK_SCATTER_WGSL, buildCustomFieldPbrWgsl,
-} from './shaders.mjs';
+import { traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl } from './pbr-include.mjs';
+import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
-const VB_STD = Object.freeze({
+const VB_STD = /* @__PURE__ */ Object.freeze({
   arrayStride: VERTEX_STRIDE_BYTES, stepMode: 'vertex',
   attributes: [
     { shaderLocation: 0, offset: 0, format: 'float32x3' },
@@ -21,7 +17,7 @@ const colorUv = (shaderLocation) => Object.freeze({
   arrayStride: 12, stepMode: 'vertex',
   attributes: [{ shaderLocation, offset: 0, format: 'unorm8x4' }, { shaderLocation: shaderLocation + 1, offset: 4, format: 'float32x2' }],
 });
-const VB_SKIN = Object.freeze({
+const VB_SKIN = /* @__PURE__ */ Object.freeze({
   arrayStride: 24, stepMode: 'vertex',
   attributes: [
     { shaderLocation: 4, offset: 0, format: 'uint16x4' },
@@ -34,6 +30,22 @@ export const BLEND = {
   alpha: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } },
   premultiplied: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } },
 };
+
+// Lazy chunk loaders (paths do not match /gpu/, so esbuild splits them out of the minimal 1-ball bundle).
+const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'ssr', 'taa', 'taaComp', 'bBr', 'bDn', 'bUp']);
+const TRANS_KEYS = new Set(['w', 'gB', 'gBCW', 'gF', 'gFCW', 'gSB', 'gSBCW', 'gSF', 'gSFCW', 'wboit', 'wboitCW', 'wboitRes']);
+const EXTRA_KEYS = new Set([
+  'shSO', 'shSOCW', 'shSC', 'shSD', 'shScO', 'shScC', 'shScD',
+  'pSO', 'pSOCW', 'pSC', 'pSD', 'pSCCW', 'pSDCW', 'pSTr', 'pSTrCW', 'pSTrDS', 'pSTrDSCW',
+  'pScO', 'pScC', 'pScD', 'pScODirect', 'pScCDirect', 'pScDDirect', 'cull', 'cl', 'tileLights', 'pk', 'pkCW', 'pkC', 'pkS', 'pkSCW', 'pkSC', 'pkScO', 'pkScC',
+]);
+
+let postMod = null, postProm = null;
+let transMod = null, transProm = null;
+let extraMod = null, extraProm = null;
+const loadPost = () => postMod ? Promise.resolve(postMod) : (postProm ??= import('./post-shaders.mjs').then((m) => (postMod = m)));
+const loadTrans = () => transMod ? Promise.resolve(transMod) : (transProm ??= import('./trans-shaders.mjs').then((m) => (transMod = m)));
+const loadExtra = () => extraMod ? Promise.resolve(extraMod) : (extraProm ??= import('./extra-shaders.mjs').then((m) => (extraMod = m)));
 
 function createLayouts(device) {
   const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F, C = GPUShaderStage.COMPUTE;
@@ -63,13 +75,13 @@ function createLayouts(device) {
     ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
     taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF]]),
     bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2]]),
+    cs: mk([[F, bU], [F, d2]]), wboitRes: mk([[F, bU], [F, t2], [F, t2]]), tileL: mk([[C, bU], [C, bR], [C, bS], [C, bU]]),
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
   };
 }
 
-/** Name -> a function that describes the pipeline. CW: mirrored objects. S: skinned. Sc: scatter. C: cutout. D: both sides, without holes. Tr: see-through. DS: both sides. */
-function describePipelines(device, layouts, msaa, swapFormat) {
-  const d = device, samples = { count: msaa };
+function makeBuilders(device, layouts, msaa, swapFormat) {
+  const d = device, samples = { count: msaa }, oneSample = { count: 1 };
   const vb1 = [VB_STD], vbC = [VB_STD, colorUv(4)], vbSC = [VB_STD, VB_SKIN, colorUv(6)];
   const mods = new Map(), mod = (code) => { let m = mods.get(code); if (!m) { m = d.createShaderModule({ code }); mods.set(code, m); } return m; };
   const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts;
@@ -78,91 +90,122 @@ function describePipelines(device, layouts, msaa, swapFormat) {
   const plTr = pl(b.tr, b.mi), plTrS = pl(b.tr, b.ms), plBl = pl(b.bl), plCl = pl(b.cl);
   const plPk = pl(b.pk, b.mi), plPkS = pl(b.pk, b.ms), plPkSc = pl(b.pk, b.sc);
 
-  const dsSh = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
+  const dsSh = { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
   const dsM = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' };
   const dsR = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' };
   const dsEq = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' };
   const dsA = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' };
-  const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], pkT = [{ format: 'r32uint' }];
+  const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], swapT = [{ format: swapFormat }], pkT = [{ format: 'r32uint' }];
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+  const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
   const upB = { color: { srcFactor: 'one', dstFactor: 'src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' } };
   const rp = (layout, code, vs, fs, o = {}) => () => ({
     layout, vertex: { module: mod(code), entryPoint: vs, buffers: o.vb ?? [] },
     ...(fs ? { fragment: { module: mod(code), entryPoint: fs, targets: o.t ?? hdr } } : {}),
-    // An indexed draw of a strip is only valid when the pipeline names the type of the indices.
     primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw', ...(o.top === 'line-strip' ? { stripIndexFormat: 'uint32' } : {}) },
-    ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m ? { multisample: samples } : {}),
+    ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m === 1 ? { multisample: samples } : o.m === 0 ? { multisample: oneSample } : {}),
   });
   const cp = (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } });
 
-  return {
-    shO: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ds: dsSh }),
-    shOCW: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsSh }),
+  const described = {
+    shO: rp(plSh, SHADOW_OPAQUE_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ds: dsSh }),
+    shOCW: rp(plSh, SHADOW_OPAQUE_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsSh }),
     shC: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
-    shD: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, ds: dsSh }),
-    shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ds: dsSh }),
-    shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ff: 'cw', ds: dsSh }),
-    shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbSC, t: [], ds: dsSh }),
-    shSD: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, ds: dsSh }),
-    shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, c: 'back', ds: dsSh }),
-    shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
-    shScD: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, ds: dsSh }),
+    shD: rp(plSh, SHADOW_OPAQUE_WGSL, 'vs_shadow_mesh', null, { vb: vbC, ds: dsSh }),
     sky: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky', { ds: dsEq, m: 1 }),
-    pO: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
-    pOCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
-    pC: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
-    pD: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
-    pCCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_cutout', { vb: vbC, ff: 'cw', ds: dsM, m: 1 }),
-    pDCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ff: 'cw', ds: dsM, m: 1 }),
-    pTr: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', t: hdrBl, ds: dsR, m: 1 }),
-    pTrCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
-    pTrDS: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, t: hdrBl, ds: dsR, m: 1 }),
-    pTrDSCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
-    pSO: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ds: dsM, m: 1 }),
-    pSOCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
-    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ds: dsM, m: 1 }),
-    pSD: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
-    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
-    pSDCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
-    pSTr: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', t: hdrBl, ds: dsR, m: 1 }),
-    pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
-    pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 1 }),
-    pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
-    pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
-    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
-    pScD: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
+    skyDirect: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky_direct', { t: swapT, ds: dsEq, m: 1 }),
     pLine: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-list', ds: dsM, m: 1 }),
     pLineStrip: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-strip', ds: dsM, m: 1 }),
     pPoint: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'point-list', ds: dsM, m: 1 }),
-    w: rp(plTr, WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 1 }),
-    gB: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
-    gBCW: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
-    gF: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ds: dsR, m: 1 }),
-    gFCW: rp(plTr, GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ff: 'cw', ds: dsR, m: 1 }),
-    gSB: rp(plTrS, GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
-    gSBCW: rp(plTrS, GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 1 }),
-    gSF: rp(plTrS, GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ds: dsR, m: 1 }),
-    gSFCW: rp(plTrS, GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ff: 'cw', ds: dsR, m: 1 }),
-    cull: cp(plCl, CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
-    cl: cp(plCl, CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
-    dRes: rp(pl(b.dr), DEPTH_RESOLVE_WGSL, 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
-    sGen: rp(pl(b.sg), SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
-    sBlr: rp(pl(b.sb), SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
-    ssr: rp(pl(b.ssr), SSR_WGSL, 'vs_post', 'fs_ssr'),
-    taa: rp(pl(b.taa), TAA_WGSL, 'vs_post', 'fs_taa'),
-    bBr: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_bright'),
-    bDn: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_down'),
-    bUp: rp(plBl, BLOOM_WGSL, 'vs_post', 'fs_bloom_up', { t: [{ format: 'rgba16float', blend: upB }] }),
-    comp: rp(pl(b.cp), COMPOSITE_AGX_WGSL, 'vs_post', 'fs_composite', { t: [{ format: swapFormat }] }),
-    pk: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
-    pkCW: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
-    pkC: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
-    pkS: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', t: pkT, ds: dsM }),
-    pkSCW: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
-    pkSC: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick_cutout', { vb: vbSC, t: pkT, ds: dsM }),
-    pkScO: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
-    pkScC: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
+    pLineDirect: rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_direct', { vb: vbC, top: 'line-list', t: swapT, ds: dsM, m: 1 }),
+    pLineStripDirect: rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_direct', { vb: vbC, top: 'line-strip', t: swapT, ds: dsM, m: 1 }),
+    pPointDirect: rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_direct', { vb: vbC, top: 'point-list', t: swapT, ds: dsM, m: 1 }),
   };
+  for (const [k, fs, c, ff] of [['O', 'fs_pbr', 'back'], ['OCW', 'fs_pbr', 'back', 'cw'], ['C', 'fs_pbr_cutout'], ['D', 'fs_pbr'], ['CCW', 'fs_pbr_cutout', null, 'cw'], ['DCW', 'fs_pbr', null, 'cw']]) {
+    described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', fs, { vb: vbC, c: c ?? undefined, ff, ds: dsM, m: 1 });
+    described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', `${fs}_direct`, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: 1 });
+  }
+  for (const [k, c, ff] of [['Tr', 'back'], ['TrCW', 'back', 'cw'], ['TrDS'], ['TrDSCW', null, 'cw']]) {
+    described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: c ?? undefined, ff, t: hdrBl, ds: dsR, m: 0 });
+  }
+
+  const registerPost = (m) => {
+    if (described.comp) return;
+    Object.assign(described, {
+      dRes: rp(pl(b.dr), m.DEPTH_RESOLVE_WGSL, 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
+      comp: rp(pl(b.cp), m.COMPOSITE_AGX_WGSL, 'vs_post', 'fs_composite', { t: swapT }),
+      ssContact: rp(pl(b.cs), m.SS_CONTACT_SHADOW_WGSL, 'vs_post', 'fs_contact_shadow', { t: [{ format: 'r8unorm' }] }),
+      sGen: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
+      sBlr: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
+      ssr: rp(pl(b.ssr), m.SSR_WGSL, 'vs_post', 'fs_ssr'),
+      taa: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa'),
+      taaComp: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa_composite', { t: [{ format: 'rgba16float' }, { format: swapFormat }] }),
+      bBr: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_bright'),
+      bDn: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_down'),
+      bUp: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_up', { t: [{ format: 'rgba16float', blend: upB }] }),
+    });
+  };
+  const registerTrans = (m) => {
+    if (described.w) return;
+    Object.assign(described, {
+      w: rp(plTr, m.WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 0 }),
+      gB: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+      gBCW: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+      gF: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ds: dsR, m: 0 }),
+      gFCW: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ff: 'cw', ds: dsR, m: 0 }),
+      gSB: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+      gSBCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+      gSF: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ds: dsR, m: 0 }),
+      gSFCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ff: 'cw', ds: dsR, m: 0 }),
+      wboit: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
+      wboitCW: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, ff: 'cw', t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
+      wboitRes: rp(pl(b.wboitRes), m.WBOIT_RESOLVE_WGSL, 'vs_post', 'fs_wboit_resolve', { t: hdrBl }),
+    });
+  };
+  const registerExtra = (m) => {
+    if (described.pSO) return;
+    Object.assign(described, {
+      shSO: rp(plShS, m.SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ds: dsSh }),
+      shSOCW: rp(plShS, m.SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ff: 'cw', ds: dsSh }),
+      shSC: rp(plShS, m.SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbSC, t: [], ds: dsSh }),
+      shSD: rp(plShS, m.SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, ds: dsSh }),
+      shScO: rp(plShSc, m.SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, c: 'back', ds: dsSh }),
+      shScC: rp(plShSc, m.SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
+      shScD: rp(plShSc, m.SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, ds: dsSh }),
+      pSO: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ds: dsM, m: 1 }),
+      pSOCW: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
+      pSC: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ds: dsM, m: 1 }),
+      pSD: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
+      pSCCW: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+      pSDCW: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+      pSTr: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', t: hdrBl, ds: dsR, m: 0 }),
+      pSTrCW: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+      pSTrDS: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 0 }),
+      pSTrDSCW: rp(plPS, m.PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+      pScO: rp(plPSc, m.PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
+      pScC: rp(plPSc, m.PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
+      pScD: rp(plPSc, m.PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
+      pScODirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, c: 'back', t: swapT, ds: dsM, m: 1 }),
+      pScCDirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
+      pScDDirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
+      cull: cp(plCl, m.CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
+      cl: cp(plCl, m.CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
+      tileLights: cp(pl(b.tileL), m.ZBIN_TILE_LIGHTS_WGSL, 'cs_tile_light_masks'),
+      pk: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
+      pkCW: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
+      pkC: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
+      pkS: rp(plPkS, m.PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', t: pkT, ds: dsM }),
+      pkSCW: rp(plPkS, m.PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
+      pkSC: rp(plPkS, m.PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick_cutout', { vb: vbSC, t: pkT, ds: dsM }),
+      pkScO: rp(plPkSc, m.PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
+      pkScC: rp(plPkSc, m.PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
+    });
+  };
+  if (postMod) registerPost(postMod);
+  if (transMod) registerTrans(transMod);
+  if (extraMod) registerExtra(extraMod);
+
+  return { described, registerPost, registerTrans, registerExtra };
 }
 
 /** Compile errors of `module` and of everything since the matching pushErrorScope, as one text, or null. */
@@ -183,23 +226,71 @@ fn g4_default_uniforms()->G4FieldUniforms{return G4FieldUniforms(${fields.map((f
 
 export class Pipelines {
   /** `onReady` runs when a pipeline that a frame can use has been compiled. */
-  constructor(device, { msaa, swapFormat, onReady = () => {} }) {
+  constructor(device, { msaa, swapFormat, layouts = null, maxFieldPipelines = 64, onReady = () => {} }) {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat;
-    this.layouts = createLayouts(device); this.described = describePipelines(device, this.layouts, msaa, swapFormat);
-    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; // -1: everything
-    this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
+    this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
+    this.layouts = layouts ?? createLayouts(device);
+    const built = makeBuilders(device, this.layouts, msaa, swapFormat);
+    this.described = built.described;
+    this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
+    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1;
+    this._nameIds = new Map(); this._nextId = 1;
+    this._lastTrimmed = new Map();
+    this._leanMods = new Map();
+    this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
-  /** Compile these in the background. Rejects when one fails, after saying so. */
+  _leanDesc(k, desc, traits) {
+    if (traits < 0) return null;
+    if ((/^p(O|D)(CW)?Direct$/.test(k) || /^pSc[OD]Direct$/.test(k)) && (traits & LEAN_DIRECT_FORBIDDEN) === 0) {
+      const isSc = k.startsWith('pSc');
+      const mk = `${isSc ? 'pbrSc' : 'pbr'}:${traits}`;
+      let mod = this._leanMods.get(mk);
+      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanDirectPbrWgsl(traits, isSc) }); this._leanMods.set(mk, mod); }
+      return { ...desc, vertex: { ...desc.vertex, module: mod }, fragment: { ...desc.fragment, module: mod } };
+    }
+    if (k === 'skyDirect' && (traits & LEAN_SKY_FORBIDDEN) === 0) {
+      const mk = `sky:${traits}`;
+      let mod = this._leanMods.get(mk);
+      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanSkyDirectWgsl(traits) }); this._leanMods.set(mk, mod); }
+      return { ...desc, vertex: { ...desc.vertex, module: mod }, fragment: { ...desc.fragment, module: mod } };
+    }
+    return null;
+  }
+
+  /** Integer key `(nameId * 0x100000) + traits` eliminating per-draw string allocations. */
+  _key(name, traits) {
+    let id = this._nameIds.get(name);
+    if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
+    return id * 1048576 + (traits < 0 ? 1048575 : (traits & 0xfffff));
+  }
+
+  hasKnownName(k) { return k in this.described || POST_KEYS.has(k) || TRANS_KEYS.has(k) || EXTRA_KEYS.has(k) || this.ownerOf.has(k); }
+
+  async _ensureDescribed(k) {
+    if (this.described[k]) return true;
+    const own = this.ownerOf.get(k);
+    if (own?.prep) await own.prep;
+    if (this.described[k]) return true;
+    if (POST_KEYS.has(k)) { this._regPost(await loadPost()); return Boolean(this.described[k]); }
+    if (TRANS_KEYS.has(k)) { this._regTrans(await loadTrans()); return Boolean(this.described[k]); }
+    if (EXTRA_KEYS.has(k)) { this._regExtra(await loadExtra()); return Boolean(this.described[k]); }
+    return false;
+  }
+
+  /** Compile a list of pipelines in the background. Rejects when one fails, after saying so. */
   ensure(names) {
     return Promise.all(names.filter((k) => !this.ready.has(k)).map((k) => {
       let p = this.building.get(k);
       if (!p) {
-        const { _c: compute, ...desc } = this.described[k]();
-        p = (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc)).then((made) => {
+        p = (async () => {
+          const ok = await this._ensureDescribed(k);
+          if (!ok) { this.building.delete(k); return; }
+          const { _c: compute, ...desc } = this.described[k]();
+          const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
           this.ready.set(k, made); this.building.delete(k); this.onReady();
-        }, async (e) => {
-          // It stays in `building`, so it is not tried again in every frame.
+        })().catch(async (e) => {
+          // Stays in `building` so it is not retried every frame.
           const own = this.ownerOf.get(k);
           if (own) { await own.ready; own.fail(e.message); } else console.error(`[Gelatin4] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
           throw e;
@@ -210,29 +301,81 @@ export class Pipelines {
     })).then(() => undefined);
   }
 
+  /**
+   * Single-pass trait compile: compiles ONLY the trimmed variant matching `traits` (no wasted full compile before frame 0!).
+   */
+  ensureTrimmed(names, traits) {
+    return Promise.all(names.map((k) => {
+      const key = this._key(k, traits);
+      if (this.small.has(key)) return null;
+      let p = this.building.get(key);
+      if (!p) {
+        p = (async () => {
+          const ok = await this._ensureDescribed(k);
+          if (!ok) { this.building.delete(key); return; }
+          const desc = this.described[k]();
+          const lean = this._leanDesc(k, desc, traits);
+          const canTrim = !lean && traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint);
+          const finalDesc = lean ?? (canTrim ? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(traits) } } : desc);
+          const made = await this.device.createRenderPipelineAsync(finalDesc);
+          this.small.set(key, made);
+          this._lastTrimmed.set(k, made);
+          if (!canTrim && !lean) this.ready.set(k, made);
+          this.building.delete(key);
+          this.onReady();
+        })().catch((e) => {
+          this.building.delete(key);
+          console.warn(`[Gelatin4] The short version of the shader "${k}" does not compile, falling back: ${e.message}`);
+          return this.start([k]);
+        });
+        this.building.set(key, p);
+      }
+      return p;
+    })).then(() => undefined);
+  }
+
   /** The same for what can be left out of a frame: never rejects. */
   start(names) { return Promise.all(names.map((k) => this.ensure([k]).catch(() => { /* ensure() has said so */ }))).then(() => undefined); }
 
   /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
   use(k) {
+    const key = this._key(k, this.traits);
+    const exact = this.small.get(key);
+    if (exact) return exact;
     const p = this.ready.get(k);
     if (p) return this.trimmed(k, p, this.described[k]);
-    if (!this.building.has(k)) this.start([k]);
+    // Single-pass boot path: if a trimmed variant was compiled for earlier traits and full `p` isn't warmed yet, kick off new trimmed + fallback!
+    const prev = this._lastTrimmed.get(k);
+    if (prev && this.described[k]) {
+      const desc = this.described[k]();
+      if (this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
+        this.ensureTrimmed([k], this.traits);
+        if (!this.building.has(k)) this.start([k]);
+        return prev;
+      }
+    }
+    if (!this.building.has(k) && !this.building.has(key)) {
+      if (this.traits >= 0 && ((this.described[k] && /^fs_(pbr|sky|meshlet)/.test(this.described[k]().fragment?.entryPoint)) || /^pSc[OCD](Direct)?$/.test(k))) {
+        this.ensureTrimmed([k], this.traits);
+      } else {
+        this.start([k]);
+      }
+    }
     return null;
   }
 
   /**
-   * `full` with only what the scene uses of the surface shader (`traits`), or `full` itself until that has been compiled. `name` is
-   * its own, and `describe()` says how `full` was made.
+   * `full` with only what the scene uses of the surface shader (`traits`), or `full` itself until that has been compiled.
    */
   trimmed(name, full, describe) {
-    const id = `${name} ${this.traits}`, known = this.small.get(id);
+    const id = this._key(name, this.traits), known = this.small.get(id);
     if (known) return known;
     this.small.set(id, full);
     const desc = describe();
     if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
-    this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
-      .then((made) => { this.small.set(id, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+    const lean = this._leanDesc(name, desc, this.traits);
+    this.building.set(id, this.device.createRenderPipelineAsync(lean ?? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+      .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(id)));
     return full;
   }
@@ -242,13 +385,34 @@ export class Pipelines {
 
   /** The pipeline called `k` for a step that no frame can do without. Compiled on the spot when it is not there yet. */
   get(k) {
+    const key = this._key(k, this.traits);
+    const t = this.small.get(key);
+    if (t) return t;
     let p = this.ready.get(k);
-    if (!p) { p = this.device.createRenderPipeline(this.described[k]()); this.ready.set(k, p); }
-    return p;
+    if (!p && this.described[k]) {
+      const desc = this.described[k]();
+      const lean = this._leanDesc(k, desc, this.traits);
+      if (lean) {
+        p = this.device.createRenderPipeline(lean);
+        this.small.set(key, p);
+        this._lastTrimmed.set(k, p);
+        return p;
+      }
+      if (this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
+        p = this.device.createRenderPipeline({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } });
+        this.small.set(key, p);
+        this._lastTrimmed.set(k, p);
+        return p;
+      }
+      p = this.device.createRenderPipeline(desc);
+      this.ready.set(k, p);
+    }
+    return p ?? this._lastTrimmed.get(k) ?? null;
   }
 
   /** The last pass, for a target that is not the canvas. */
   composite(format) {
+    if (!this.described.comp) { this.start(['comp']); return null; }
     if (!format || format === this.swapFormat) return this.get('comp');
     let p = this.composites.get(format);
     if (!p) {
@@ -259,37 +423,113 @@ export class Pipelines {
     return p;
   }
 
+  /** Synchronous 1x direct-tonemapped pipeline for offscreen renderToTexture targets (works even before HDR passes load!). */
+  rtt(name, format = 'rgba8unorm') {
+    const dk = name === 'sky' ? 'skyDirect' : (/^(p(O|C|D)(CW)?|pLine|pLineStrip|pPoint)$/.test(name) ? `${name}Direct` : null);
+    if (!dk || !this.described[dk]) return null;
+    const key = `${dk}:${format}:${this.traits}`;
+    let p = this.rtts.get(key);
+    if (!p) {
+      const desc = this.described[dk]();
+      const lean = this._leanDesc(dk, desc, this.traits);
+      const base = lean ?? desc;
+      const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint) ? traitConstants(this.traits) : undefined;
+      p = this.device.createRenderPipeline({
+        ...base,
+        fragment: { ...base.fragment, targets: [{ format }], ...(consts ? { constants: consts } : {}) },
+        multisample: { count: 1 },
+      });
+      this.rtts.set(key, p);
+    }
+    return p;
+  }
+
+  /** Evict least-recently-used custom field pipeline entry when over cache capacity. */
+  _evictLruField() {
+    if (this.fields.size < this.maxFieldPipelines) return;
+    const oldestKey = this.fields.keys().next().value;
+    if (oldestKey === undefined) return;
+    const entry = this.fields.get(oldestKey);
+    this.fields.delete(oldestKey);
+    if (entry?.variantKeys) {
+      for (const vk of entry.variantKeys) {
+        delete this.described[vk];
+        this.ready.delete(vk);
+        this.ownerOf.delete(vk);
+        this._lastTrimmed.delete(vk);
+        const nid = this._nameIds.get(vk);
+        if (nid !== undefined) {
+          const lo = nid * 1048576, hi = lo + 1048576;
+          for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
+        }
+      }
+    }
+  }
+
   /**
-   * A defineMaterial() shader for 'mesh', 'skinned' or 'scatter': `name(variant)` is what its pipelines are called. Null when it is
-   * broken. It is checked in the background; `onBroken` runs when that fails, and from then on the answer is null.
+   * A defineMaterial() shader for 'mesh', 'skinned' or 'scatter' with LRU cache eviction.
    */
-  // ponytail: kept for as long as the renderer lives; drop unused ones if a page ever makes thousands of different shaders.
   field(graph, mode, label, onBroken) {
     const id = `${mode}:${graph.hash ?? graph.wgsl}`, known = this.fields.get(id);
-    if (known) return known.broken ? null : known;
+    if (known) {
+      // LRU touch: move to MRU end of Map
+      this.fields.delete(id);
+      this.fields.set(id, known);
+      return known.broken ? null : known;
+    }
+    this._evictLruField();
+    const variantKeys = [];
     const made = {
-      broken: false, ready: null, name: (variant) => `${id} ${variant}`,
+      broken: false, ready: null, prep: null, variantKeys,
+      name: (variant) => `${id} ${variant}`,
       fail(why) { if (made.broken) return; made.broken = true; console.error(`[Gelatin4] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); onBroken(); },
     };
     this.fields.set(id, made);
-    const d = this.device, l = this.layouts, fields = extractFieldUniforms(graph);
-    d.pushErrorScope?.('validation');
-    const module = d.createShaderModule({ code: buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, { ast: graph.ast }) });
-    made.ready = shaderProblem(d, module).then((why) => { if (why) made.fail(why); });
-    const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
-    const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]], hdr = { format: 'rgba16float' }, see = { ...hdr, blend: BLEND.alpha };
-    for (const [variant, entryPoint, target, depthWriteEnabled, cullMode] of [
-      ['opaque', 'fs_pbr', hdr, true, 'back'], ['cutout', 'fs_pbr', hdr, true, 'none'], ['blend', 'fs_pbr_blend', see, false, 'back'], ['blendDS', 'fs_pbr_blend', see, false, 'none'],
-    ]) for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {
+    const d = this.device, l = this.layouts;
+    const variants = [
+      ['opaque', 'fs_pbr', { format: 'rgba16float' }, true, 'back', this.msaa],
+      ['cutout', 'fs_pbr', { format: 'rgba16float' }, true, 'none', this.msaa],
+      ['blend', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'back', 1],
+      ['blendDS', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'none', 1],
+    ];
+    for (const [variant] of variants) for (const suffix of ['', 'CW']) {
       const k = made.name(variant + suffix);
+      variantKeys.push(k);
       this.ownerOf.set(k, made);
-      this.described[k] = () => {
-        const base = like();
-        return {
-          ...base, layout, vertex: { ...base.vertex, module }, fragment: { module, entryPoint, targets: [target] },
-          primitive: { topology: 'triangle-list', cullMode, frontFace }, depthStencil: { ...base.depthStencil, depthWriteEnabled },
-        };
-      };
+    }
+    const buildFromMod = (m) => {
+      this._regExtra(m);
+      const fields = m.extractFieldUniforms(graph);
+      d.pushErrorScope?.('validation');
+      const code = m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
+        ast: graph.ast,
+        hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
+        heightGradFn: graph.heightGradFn,
+      });
+      const module = d.createShaderModule({ code });
+      const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
+      const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];
+      for (const [variant, entryPoint, target, depthWriteEnabled, cullMode, sampleCount] of variants) {
+        for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {
+          const k = made.name(variant + suffix);
+          this.described[k] = () => {
+            const base = like();
+            return {
+              ...base, layout, vertex: { ...base.vertex, module }, fragment: { module, entryPoint, targets: [target] },
+              primitive: { topology: 'triangle-list', cullMode, frontFace },
+              depthStencil: { ...base.depthStencil, depthWriteEnabled },
+              multisample: { count: sampleCount },
+            };
+          };
+        }
+      }
+      return shaderProblem(d, module).then((why) => { if (why) made.fail(why); });
+    };
+    if (extraMod) {
+      made.ready = buildFromMod(extraMod);
+    } else {
+      made.prep = loadExtra().then((m) => buildFromMod(m));
+      made.ready = made.prep;
     }
     return made;
   }

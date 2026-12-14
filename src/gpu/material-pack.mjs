@@ -28,6 +28,7 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
   out[o + 23] = Math.max(-0.95, Math.min(0.95, m.anisotropy));
   out[o + 24] = m.anisoMode;
   out[o + 25] = m.anisoAngle;
+  out[o + 26] = out[o + 27] = 0;
   out[o + 28] = m.transmission;
   out[o + 29] = Math.max(0.001, m.thickness);
   out[o + 30] = Math.min(0.18, m.dispersion);
@@ -36,7 +37,9 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
   out[o + 35] = m.sss;
   out[o + 36] = m.wind;
   out[o + 37] = m.windFreq;
-  out[o + 38] = Number(m.doubleSided);
+  // Pack doubleSided (bit0), hashedAlpha (bit1), bakedVertexLight (bit2), lightmapUv1 (bit3) & 8-bit sheen (bits 8..15).
+  const sheen = Math.max(0, Math.min(1, Number(m.sheen ?? m.extensions?.KHR_materials_sheen?.sheenFactor ?? 0) || 0));
+  out[o + 38] = Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (Math.round(sheen * 255) << 8);
   out[o + 39] = (images?.flags ?? 0) | (m.unlit ? 4 : 0) | opacity;
   return out;
 }

@@ -1,7 +1,6 @@
 // @gelatin/engine/gltf/ktx2 — Zero-dependency, browser- and Node-22-safe native KTX2
-// container parser, uncompressed RGBA8/RGB8/RG8/R8/RGBA16F decoder, Zlib supercompression
-// inflater (via native DecompressionStream), optional BasisLZ/UASTC transcoder hook,
-// and spec-compliant KTX2 RGBA8 encoder.
+// container parser, uncompressed RGBA8/RGB8/RG8/R8/BGRA8/RGBA16F(HDR) & BC1/BC3/BC4/BC5 decoder,
+// native GPU compressed passthrough, Zlib/Zstd inflation, and lazy BasisLZ/UASTC decoding.
 
 const KTX2_MAGIC = new Uint8Array([
   0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -37,12 +36,19 @@ const VK_FORMAT_TABLE = new Map([
   [44, ['bgra8unorm', false, false, 'bgra8']],
   [50, ['bgra8unorm-srgb', true, false, 'bgra8']],
   [97, ['rgba16float', false, false, 'rgba16f']],
+  [109, ['rgba32float', false, false, 'rgba32f']],
   [131, ['bc1-rgba-unorm', false, true, 'bc1-rgb']],
   [132, ['bc1-rgba-unorm-srgb', true, true, 'bc1-rgb']],
   [133, ['bc1-rgba-unorm', false, true, 'bc1-rgba']],
   [134, ['bc1-rgba-unorm-srgb', true, true, 'bc1-rgba']],
   [137, ['bc3-rgba-unorm', false, true, 'bc3']],
   [138, ['bc3-rgba-unorm-srgb', true, true, 'bc3']],
+  [139, ['bc4-r-unorm', false, true, 'bc4']],
+  [140, ['bc4-r-snorm', false, true, 'bc4-snorm']],
+  [141, ['bc5-rg-unorm', false, true, 'bc5']],
+  [142, ['bc5-rg-snorm', false, true, 'bc5-snorm']],
+  [143, ['bc6h-rgb-ufloat', false, true, null]],
+  [144, ['bc6h-rgb-float', false, true, null]],
   [145, ['bc7-rgba-unorm', false, true, null]],
   [146, ['bc7-rgba-unorm-srgb', true, true, null]],
   [147, ['etc2-rgb8unorm', false, true, null]],
@@ -53,6 +59,10 @@ const VK_FORMAT_TABLE = new Map([
   [152, ['etc2-rgba8unorm-srgb', true, true, null]],
   [157, ['astc-4x4-unorm', false, true, null]],
   [158, ['astc-4x4-unorm-srgb', true, true, null]],
+  [165, ['astc-6x6-unorm', false, true, null]],
+  [166, ['astc-6x6-unorm-srgb', true, true, null]],
+  [171, ['astc-8x8-unorm', false, true, null]],
+  [172, ['astc-8x8-unorm-srgb', true, true, null]],
 ]);
 
 const MAX_SIDE = 16384; // no GPU takes a larger 2D texture
@@ -152,6 +162,21 @@ function decodeBC1ToRGBA8(data, width, height, allowPunchthroughAlpha) {
   return out;
 }
 
+function fillBC4Palette(data, off, pal, signed) {
+  const a0 = signed ? ((data[off] << 24) >> 24) : data[off];
+  const a1 = signed ? ((data[off + 1] << 24) >> 24) : data[off + 1];
+  const toU8 = (v) => (signed ? Math.round(((Math.max(v, -127) / 127) * 0.5 + 0.5) * 255) : v);
+  pal[0] = toU8(a0);
+  pal[1] = toU8(a1);
+  if (a0 > a1) {
+    for (let i = 1; i <= 6; i++) pal[i + 1] = toU8(Math.round(((7 - i) * a0 + i * a1) / 7));
+  } else {
+    for (let i = 1; i <= 4; i++) pal[i + 1] = toU8(Math.round(((5 - i) * a0 + i * a1) / 5));
+    pal[6] = signed ? 0 : 0;
+    pal[7] = 255;
+  }
+}
+
 function decodeBC3ToRGBA8(data, width, height) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
@@ -166,26 +191,7 @@ function decodeBC3ToRGBA8(data, width, height) {
   for (let by = 0; by < byCount; by++) {
     for (let bx = 0; bx < bxCount; bx++) {
       const off = (by * bxCount + bx) * 16;
-      const a0 = data[off];
-      const a1 = data[off + 1];
-      aPal[0] = a0;
-      aPal[1] = a1;
-      if (a0 > a1) {
-        aPal[2] = ((6 * a0 + 1 * a1 + 3) / 7) | 0;
-        aPal[3] = ((5 * a0 + 2 * a1 + 3) / 7) | 0;
-        aPal[4] = ((4 * a0 + 3 * a1 + 3) / 7) | 0;
-        aPal[5] = ((3 * a0 + 4 * a1 + 3) / 7) | 0;
-        aPal[6] = ((2 * a0 + 5 * a1 + 3) / 7) | 0;
-        aPal[7] = ((1 * a0 + 6 * a1 + 3) / 7) | 0;
-      } else {
-        aPal[2] = ((4 * a0 + 1 * a1 + 2) / 5) | 0;
-        aPal[3] = ((3 * a0 + 2 * a1 + 2) / 5) | 0;
-        aPal[4] = ((2 * a0 + 3 * a1 + 2) / 5) | 0;
-        aPal[5] = ((1 * a0 + 4 * a1 + 2) / 5) | 0;
-        aPal[6] = 0;
-        aPal[7] = 255;
-      }
-      // 48-bit little-endian alpha index table across bytes off+2..off+7 (24 bits lo + 24 bits hi)
+      fillBC4Palette(data, off, aPal, false);
       const aLo = data[off + 2] | (data[off + 3] << 8) | (data[off + 4] << 16);
       const aHi = data[off + 5] | (data[off + 6] << 8) | (data[off + 7] << 16);
 
@@ -212,10 +218,56 @@ function decodeBC3ToRGBA8(data, width, height) {
   return out;
 }
 
-const PIXEL_BYTES = { rgba8: 4, bgra8: 4, rgb8: 3, rg8: 2, r8: 1, rgba16f: 8 };
-const BLOCK_BYTES = { 'bc1-rgb': 8, 'bc1-rgba': 8, bc3: 16 };
+function decodeBC45ToRGBA8(data, width, height, channels, signed) {
+  const bxCount = Math.max(1, (width + 3) >>> 2);
+  const byCount = Math.max(1, (height + 3) >>> 2);
+  const out = new Uint8Array(width * height * 4);
+  const rPal = new Uint8Array(8);
+  const gPal = new Uint8Array(8);
+  const blkBytes = channels === 2 ? 16 : 8;
+  for (let by = 0; by < byCount; by++) {
+    for (let bx = 0; bx < bxCount; bx++) {
+      const off = (by * bxCount + bx) * blkBytes;
+      fillBC4Palette(data, off, rPal, signed);
+      const rLo = data[off + 2] | (data[off + 3] << 8) | (data[off + 4] << 16);
+      const rHi = data[off + 5] | (data[off + 6] << 8) | (data[off + 7] << 16);
+      let gLo = 0, gHi = 0;
+      if (channels === 2) {
+        fillBC4Palette(data, off + 8, gPal, signed);
+        gLo = data[off + 10] | (data[off + 11] << 8) | (data[off + 12] << 16);
+        gHi = data[off + 13] | (data[off + 14] << 8) | (data[off + 15] << 16);
+      }
+      for (let py = 0; py < 4; py++) {
+        const y = (by << 2) + py;
+        if (y >= height) break;
+        for (let px = 0; px < 4; px++) {
+          const x = (bx << 2) + px;
+          if (x >= width) break;
+          const pIdx = (py << 2) + px;
+          const rc = pIdx < 8 ? ((rLo >>> (pIdx * 3)) & 7) : ((rHi >>> ((pIdx - 8) * 3)) & 7);
+          const rv = rPal[rc];
+          const d = (y * width + x) << 2;
+          out[d] = rv;
+          if (channels === 2) {
+            const gc = pIdx < 8 ? ((gLo >>> (pIdx * 3)) & 7) : ((gHi >>> ((pIdx - 8) * 3)) & 7);
+            out[d + 1] = gPal[gc];
+            out[d + 2] = 0;
+          } else {
+            out[d + 1] = rv;
+            out[d + 2] = rv;
+          }
+          out[d + 3] = 255;
+        }
+      }
+    }
+  }
+  return out;
+}
 
-function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
+const PIXEL_BYTES = { rgba8: 4, bgra8: 4, rgb8: 3, rg8: 2, r8: 1, rgba16f: 8, rgba32f: 16 };
+const BLOCK_BYTES = { 'bc1-rgb': 8, 'bc1-rgba': 8, bc3: 16, bc4: 8, 'bc4-snorm': 8, bc5: 16, 'bc5-snorm': 16 };
+
+function decodeMipLevel(data, width, height, decodeKind) {
   const pixelCount = width * height;
   const needed = BLOCK_BYTES[decodeKind]
     ? Math.ceil(width / 4) * Math.ceil(height / 4) * BLOCK_BYTES[decodeKind]
@@ -224,11 +276,14 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
     throw new Error(`Invalid KTX2: a ${width}x${height} ${decodeKind} image needs ${needed} bytes, the file has ${data.byteLength}`);
   }
 
-  if (decodeKind === 'bc1-rgb') return decodeBC1ToRGBA8(data, width, height, false);
-  if (decodeKind === 'bc1-rgba') return decodeBC1ToRGBA8(data, width, height, true);
-  if (decodeKind === 'bc3') return decodeBC3ToRGBA8(data, width, height);
-
-  if (decodeKind === 'rgba8') return data.slice(0, needed);
+  if (decodeKind === 'bc1-rgb') return { rgba: decodeBC1ToRGBA8(data, width, height, false) };
+  if (decodeKind === 'bc1-rgba') return { rgba: decodeBC1ToRGBA8(data, width, height, true) };
+  if (decodeKind === 'bc3') return { rgba: decodeBC3ToRGBA8(data, width, height) };
+  if (decodeKind === 'bc4') return { rgba: decodeBC45ToRGBA8(data, width, height, 1, false) };
+  if (decodeKind === 'bc4-snorm') return { rgba: decodeBC45ToRGBA8(data, width, height, 1, true) };
+  if (decodeKind === 'bc5') return { rgba: decodeBC45ToRGBA8(data, width, height, 2, false) };
+  if (decodeKind === 'bc5-snorm') return { rgba: decodeBC45ToRGBA8(data, width, height, 2, true) };
+  if (decodeKind === 'rgba8') return { rgba: data.slice(0, needed) };
 
   const out = new Uint8Array(pixelCount * 4);
 
@@ -240,7 +295,7 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
       out[o + 2] = data[o];
       out[o + 3] = data[o + 3];
     }
-    return out;
+    return { rgba: out };
   }
 
   if (decodeKind === 'rgb8') {
@@ -252,7 +307,7 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
       out[d + 2] = data[s + 2];
       out[d + 3] = 255;
     }
-    return out;
+    return { rgba: out };
   }
 
   if (decodeKind === 'rg8') {
@@ -264,7 +319,7 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
       out[d + 2] = 0;
       out[d + 3] = 255;
     }
-    return out;
+    return { rgba: out };
   }
 
   if (decodeKind === 'r8') {
@@ -276,18 +331,46 @@ function decodeUncompressedToRGBA8(data, width, height, decodeKind) {
       out[d + 2] = v;
       out[d + 3] = 255;
     }
-    return out;
+    return { rgba: out };
   }
 
   if (decodeKind === 'rgba16f') {
+    const count = pixelCount * 4;
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    for (let i = 0; i < pixelCount * 4; i++) {
-      const f = float16ToFloat32(dv.getUint16(i << 1, true));
+    const rawFloat16 = new Uint16Array(count);
+    const float32 = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const h = dv.getUint16(i << 1, true);
+      rawFloat16[i] = h;
+      const f = float16ToFloat32(h);
+      float32[i] = f;
       const c = Number.isFinite(f) ? (f <= 0 ? 0 : f >= 1 ? 1 : f) : 0;
       out[i] = Math.round(c * 255);
     }
-    return out;
+    const float16 = typeof Float16Array === 'function' ? Float16Array.from(float32) : null;
+    return {
+      rgba: out,
+      hdr: true,
+      floatData: float16 ?? float32,
+      float32,
+      ...(float16 ? { float16 } : {}),
+      rawFloat16,
+    };
   }
+
+  if (decodeKind === 'rgba32f') {
+    const count = pixelCount * 4;
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const float32 = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const f = dv.getFloat32(i << 2, true);
+      float32[i] = f;
+      const c = Number.isFinite(f) ? (f <= 0 ? 0 : f >= 1 ? 1 : f) : 0;
+      out[i] = Math.round(c * 255);
+    }
+    return { rgba: out, hdr: true, floatData: float32, float32 };
+  }
+  return {};
 }
 
 // Stops as soon as the data grows past `maxBytes`, the size the file claims for it.
@@ -497,12 +580,16 @@ export function parseKTX2Sync(input) {
   const width = pixelWidth;
   const height = pixelHeight || 1;
   let rgba = null;
+  let hdr = decodeKind === 'rgba16f' || decodeKind === 'rgba32f' || vkFormat === 143 || vkFormat === 144;
+  let decodedExtras = null;
   let needsTranscoder = false;
 
   if (basisFormat !== null || supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
     needsTranscoder = true;
   } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind) {
-    rgba = decodeUncompressedToRGBA8(mipLevels[0].data, width, height, decodeKind);
+    decodedExtras = decodeMipLevel(mipLevels[0].data, width, height, decodeKind);
+    rgba = decodedExtras.rgba ?? null;
+    if (decodedExtras.hdr) hdr = true;
   }
 
   return {
@@ -519,6 +606,7 @@ export function parseKTX2Sync(input) {
     vkFormat,
     gpuFormat,
     srgb,
+    hdr,
     compressed,
     supercompressionScheme,
     dfdByteOffset,
@@ -531,15 +619,18 @@ export function parseKTX2Sync(input) {
     kvd,
     mipLevels,
     rgba,
+    ...(decodedExtras?.floatData ? { floatData: decodedExtras.floatData, float32: decodedExtras.float32 } : {}),
+    ...(decodedExtras?.float16 ? { float16: decodedExtras.float16 } : {}),
+    ...(decodedExtras?.rawFloat16 ? { rawFloat16: decodedExtras.rawFloat16 } : {}),
     basisFormat,
     needsTranscoder,
   };
 }
 
 /**
- * Parse a KTX2 binary container (supports uncompressed RGBA8/RGB8/RG8/R8/BGRA8/RGBA16F,
- * GPU block-compressed BC1/BC3/BC7/ETC2/ASTC metadata, Zlib supercompression via native
- * `DecompressionStream('deflate')`, and BasisLZ/UASTC via optional `opts.ktx2Transcoder`).
+ * Parse a KTX2 binary container (supports uncompressed RGBA8/RGB8/RG8/R8/BGRA8/RGBA16F(HDR),
+ * GPU block-compressed BC1/BC3/BC4/BC5 decode + BC7/ETC2/ASTC native passthrough, Zlib & Zstd
+ * supercompression, built-in lazy Basis Universal UASTC/ETC1S decoder, and optional `opts.ktx2Transcoder`).
  *
  * @param {ArrayBuffer | ArrayBufferView} input
  * @param {object} [opts={}]
@@ -550,21 +641,7 @@ export async function parseKTX2(input, opts = {}) {
   const parsed = parseKTX2Sync(rawBytes);
   const decodeKind = VK_FORMAT_TABLE.get(parsed.vkFormat)?.[3] ?? null;
 
-  // Inflate Zlib supercompression natively
-  if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) {
-    for (let i = 0; i < parsed.mipLevels.length; i++) {
-      const inflated = await inflateZlib(parsed.mipLevels[i].data, parsed.mipLevels[i].uncompressedByteLength);
-      parsed.mipLevels[i] = {
-        ...parsed.mipLevels[i],
-        data: inflated,
-      };
-    }
-    if (decodeKind) {
-      parsed.rgba = decodeUncompressedToRGBA8(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind);
-    }
-  }
-
-  // Optional BasisLZ / UASTC / Zstd / block-compressed transcoder callback
+  // Custom transcoder hook takes precedence when supplied
   if (
     !parsed.rgba &&
     (parsed.basisFormat !== null || parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD || parsed.compressed) &&
@@ -575,11 +652,51 @@ export async function parseKTX2(input, opts = {}) {
       if (res.width) parsed.width = res.width;
       if (res.height) parsed.height = res.height;
       if (res.rgba) parsed.rgba = toUint8View(res.rgba);
+      if (res.floatData) parsed.floatData = res.floatData;
+      if (res.float32) parsed.float32 = res.float32;
+      if (res.hdr !== undefined) parsed.hdr = Boolean(res.hdr);
       if (res.gpuFormat !== undefined) parsed.gpuFormat = res.gpuFormat;
       if (res.compressed !== undefined) parsed.compressed = Boolean(res.compressed);
       if (res.srgb !== undefined) parsed.srgb = Boolean(res.srgb);
       if (Array.isArray(res.mipLevels)) parsed.mipLevels = res.mipLevels;
       parsed.needsTranscoder = false;
+      return parsed;
+    }
+  }
+
+  // Inflate Zlib supercompression natively
+  if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) {
+    for (let i = 0; i < parsed.mipLevels.length; i++) {
+      const inflated = await inflateZlib(parsed.mipLevels[i].data, parsed.mipLevels[i].uncompressedByteLength);
+      parsed.mipLevels[i] = { ...parsed.mipLevels[i], data: inflated };
+    }
+    if (decodeKind) {
+      Object.assign(parsed, decodeMipLevel(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind));
+    }
+  }
+
+  // Lazy-load Zstandard / Basis Universal (UASTC & ETC1S/BasisLZ) decoder on demand
+  if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD || parsed.basisFormat !== null) {
+    const basisu = await import('./basisu.mjs');
+    if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
+      for (let i = 0; i < parsed.mipLevels.length; i++) {
+        const lvl = parsed.mipLevels[i];
+        const inflated = await basisu.decompressZstd(lvl.data, lvl.uncompressedByteLength);
+        parsed.mipLevels[i] = { ...lvl, data: inflated };
+      }
+      if (decodeKind) {
+        Object.assign(parsed, decodeMipLevel(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind));
+      }
+      if (parsed.basisFormat === null) parsed.needsTranscoder = false;
+    }
+    if (parsed.basisFormat !== null) {
+      const decoded = basisu.decodeBasisKTX2(parsed, rawBytes);
+      if (decoded) {
+        if (decoded.rgba) parsed.rgba = decoded.rgba;
+        if (decoded.gpuFormat !== undefined) parsed.gpuFormat = decoded.gpuFormat;
+        if (decoded.compressed !== undefined) parsed.compressed = decoded.compressed;
+        parsed.needsTranscoder = false;
+      }
     }
   }
 

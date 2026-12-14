@@ -1,6 +1,49 @@
 // Binary layouts shared with the GPU: vertices, instances and 32-byte scatter records.
 import { ANYTHING, numberFrom, readOptions, TRIPLE, warnOnce } from './names.mjs';
 
+const Q10_SCALE = 1023 * Math.SQRT1_2; // maps [-1/sqrt(2), +1/sqrt(2)] -> [-511.5, +511.5]
+const Q10_INV = Math.SQRT2 / 1023;
+
+/**
+ * Pack a unit quaternion `[x, y, z, w]` into 32 bits (smallest-three 10-10-10-2 format).
+ * Bits [31:30] store the index of the largest-magnitude component (reconstructed >= 0);
+ * bits [29:20], [19:10], [9:0] store the remaining three components quantized over `[-1/sqrt(2), +1/sqrt(2)]`.
+ */
+export function packQuat1010102(q, off = 0) {
+  let x = q[off] ?? 0, y = q[off + 1] ?? 0, z = q[off + 2] ?? 0, w = q[off + 3] ?? 1;
+  const len = Math.hypot(x, y, z, w);
+  if (len > 1e-12) { const inv = 1 / len; x *= inv; y *= inv; z *= inv; w *= inv; } else { x = 0; y = 0; z = 0; w = 1; }
+  const ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z), aw = Math.abs(w);
+  let idx = 3, maxAbs = aw, sign = w < 0 ? -1 : 1;
+  if (ax > maxAbs) { idx = 0; maxAbs = ax; sign = x < 0 ? -1 : 1; }
+  if (ay > maxAbs) { idx = 1; maxAbs = ay; sign = y < 0 ? -1 : 1; }
+  if (az > maxAbs) { idx = 2; sign = z < 0 ? -1 : 1; }
+  x *= sign; y *= sign; z *= sign; w *= sign;
+  let a, b, c;
+  if (idx === 0) { a = y; b = z; c = w; }
+  else if (idx === 1) { a = x; b = z; c = w; }
+  else if (idx === 2) { a = x; b = y; c = w; }
+  else { a = x; b = y; c = z; }
+  const qa = Math.min(1023, Math.max(0, Math.round(a * Q10_SCALE + 511.5)));
+  const qb = Math.min(1023, Math.max(0, Math.round(b * Q10_SCALE + 511.5)));
+  const qc = Math.min(1023, Math.max(0, Math.round(c * Q10_SCALE + 511.5)));
+  return ((idx << 30) | (qc << 20) | (qb << 10) | qa) >>> 0;
+}
+
+/** Unpack a 32-bit smallest-three 10-10-10-2 quaternion into `out[outOff .. outOff+3]` and return `out`. */
+export function unpackQuat1010102(packed, out = [0, 0, 0, 1], outOff = 0) {
+  const idx = (packed >>> 30) & 3;
+  const a = (packed & 1023) * Q10_INV - Math.SQRT1_2;
+  const b = ((packed >>> 10) & 1023) * Q10_INV - Math.SQRT1_2;
+  const c = ((packed >>> 20) & 1023) * Q10_INV - Math.SQRT1_2;
+  const rem = Math.sqrt(Math.max(0, 1 - (a * a + b * b + c * c)));
+  if (idx === 0) { out[outOff] = rem; out[outOff + 1] = a; out[outOff + 2] = b; out[outOff + 3] = c; }
+  else if (idx === 1) { out[outOff] = a; out[outOff + 1] = rem; out[outOff + 2] = b; out[outOff + 3] = c; }
+  else if (idx === 2) { out[outOff] = a; out[outOff + 1] = b; out[outOff + 2] = rem; out[outOff + 3] = c; }
+  else { out[outOff] = a; out[outOff + 1] = b; out[outOff + 2] = c; out[outOff + 3] = rem; }
+  return out;
+}
+
 export const VERTEX_STRIDE_FLOATS = 12; // pos(3) + normal(3) + uv(2) + attr(4: curvature, cavityAO, wind, thickness)
 export const VERTEX_STRIDE_BYTES = 48;
 export const RENDER_INSTANCE_BYTES = 64; // 3x4 affine rows (48 B) + meshSliceId + materialId + flagsLod + stablePickId

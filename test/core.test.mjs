@@ -201,8 +201,9 @@ test('scene: addMaterial never hands back a different material', () => {
   assert.deepEqual([red, blue, green].map((i) => s.materials[i].color), ['red', 'blue', 'green']);
   assert.equal(new Set(s.materials.map((m) => m.id)).size, 3);
   assert.equal(s.addMaterial({ id: 'mat_1', color: 'red' }), red);
+  assert.throws(() => s.addMaterial({ id: 'mat_1', color: 'pink' }), /"mat_1" is already used.*allowRename/);
   let other;
-  const said = warnings(() => { other = s.addMaterial({ id: 'mat_1', color: 'pink' }); });
+  const said = warnings(() => { other = s.addMaterial({ id: 'mat_1', color: 'pink' }, { allowRename: true }); });
   assert.equal(s.materials[other].color, 'pink');
   assert.match(said[0], /"mat_1" is already used.*"mat_1_2"/);
   assert.throws(() => s.addMaterial('red'), /addMaterial/);
@@ -213,8 +214,9 @@ test('scene: field materials are compared by content, so adding the same one twi
   const make = (r) => defineMaterial('rock', ({ fbm, pos }) => ({ color: [r, 0.3, 0.4], roughness: fbm(pos) }));
   const s = core.createScene();
   assert.equal(s.addMaterial(make(0.2)), s.addMaterial(make(0.2)));
+  assert.throws(() => s.addMaterial(make(0.9)), /"rock" is already used/);
   let other;
-  warnings(() => { other = s.addMaterial(make(0.9)); });
+  warnings(() => { other = s.addMaterial(make(0.9), { allowRename: true }); });
   assert.equal(other, 1);
 });
 
@@ -374,19 +376,39 @@ test('closest name: typos are found, unrelated and short contained names are not
   for (const [word, names] of [['5', ['on']], ['zz', ['on', 'a']], ['q', ['a', 'b']], ['xyz', ['on', 'a']]]) assert.equal(core.closestName(word, names), null, word);
 });
 
+const unfilterPng = (raw, width, height) => {
+  const row = width * 4, stride = row + 1, out = new Uint8Array(height * row);
+  const paeth = (a, b, c) => {
+    const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const type = raw[y * stride], dstOff = y * row, prevOff = (y - 1) * row;
+    for (let x = 0; x < row; x++) {
+      const f = raw[y * stride + 1 + x];
+      const a = x >= 4 ? out[dstOff + x - 4] : 0;
+      const b = y > 0 ? out[prevOff + x] : 0;
+      const c = y > 0 && x >= 4 ? out[prevOff + x - 4] : 0;
+      out[dstOff + x] = (f + (type === 1 ? a : type === 2 ? b : type === 3 ? ((a + b) >> 1) : type === 4 ? paeth(a, b, c) : 0)) & 0xff;
+    }
+  }
+  return out;
+};
+
 const decodePng = (png) => {
   const view = new DataView(png.buffer, png.byteOffset);
+  const width = view.getUint32(16), height = view.getUint32(20);
   const idat = png.subarray(8 + 25 + 8, 8 + 25 + 8 + view.getUint32(33));
-  return { width: view.getUint32(16), height: view.getUint32(20), raw: zlib.inflateSync(idat) };
+  const raw = zlib.inflateSync(idat);
+  return { width, height, raw, pixels: unfilterPng(raw, width, height) };
 };
 
 test('png: pixels survive, with and without zlib', () => {
   const w = 130, h = 140, rgba = Uint8Array.from({ length: w * h * 4 }, (_, i) => (i * 31) & 255); // over 64 KB: several stored blocks
-  const wanted = Buffer.concat(Array.from({ length: h }, (_, y) => Buffer.concat([Buffer.of(0), rgba.subarray(y * w * 4, (y + 1) * w * 4)])));
   const check = (png) => {
     const d = decodePng(png);
     assert.deepEqual([d.width, d.height], [w, h]);
-    assert.ok(wanted.equals(d.raw));
+    assert.ok(Buffer.from(rgba).equals(Buffer.from(d.pixels)));
   };
   check(core.encodePNG(rgba, w, h));
   check(core.encodePNG(rgba.buffer, w, h));

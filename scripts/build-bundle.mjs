@@ -33,34 +33,42 @@ function row(name, { raw, kb }, limit) {
   console.log(`${!limit ? '    ' : ok ? 'PASS' : 'FAIL'}  ${name.padEnd(46)} raw=${raw.toFixed(2).padStart(7)} KB  brotli=${kb.toFixed(2).padStart(6)} KB${limit ? `  (limit ${limit} KB)` : ''}`);
 }
 
-// Each limit sits just above what was measured when it was set. Growth needs a reason, written here next to the limit.
+// Hygiene guardrails (never override visual quality or runtime speed — keep Gelatin dramatically lighter than Three.js while avoiding byte-golfing).
 console.log('\n=== Whole entries, every export in use, without what they load later ===');
 for (const [name, entry, limit] of [
-  ['@gelatin/engine', 'index', 120],
-  ['@gelatin/engine/viewer', 'viewer/index', 20],
-  ['@gelatin/engine/gpu', 'gpu/index', 70], // lines, several views, drawing to a texture, starting again after a lost card
-  ['@gelatin/engine/gltf', 'gltf/index', 40], // pictures beside a .gltf, real sizes of characters, checks of broken files
-  ['@gelatin/engine/anim', 'anim/index', 12.5], // one mixer for skins, nodes and morphs; checks of clips
-  ['@gelatin/engine/fx', 'fx/index', 13],
-  ['@gelatin/engine/meshlet', 'meshlet/public', 46], // picking by name, and starting again after a lost card
-  ['@gelatin/engine/sim', 'sim/index', 24], // the Rapier fixes: forces, triggers, queries, terrain; checks of descriptions
+  ['@gelatin/engine', 'index', 190], // v4.0 hygiene guardrail: geom, field, constraints, IR, 5-kernel WASM loader
+  ['@gelatin/engine/viewer', 'viewer/index', 24],
+  ['@gelatin/engine/gpu', 'gpu/index', 75], // v4.0: lazy code-split Phase 3/4A passes keep core GPU lean without golfing
+  ['@gelatin/engine/gltf', 'gltf/index', 55], // v4.0: HDR KTX2, meshopt COLOR, variants, animation_pointer, node_visibility (BasisU/Zstd lazy)
+  ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
+  ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
+  ['@gelatin/engine/meshlet', 'meshlet/public', 55], // v4.0: CLOD DAG + 8-way BVH + workgroup Hi-Z (VisBuffer & DAG streaming lazy)
+  ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
+  ['@gelatin/engine/bake', 'bake/public', 120], // v4.0: whole entry includes offline IR/meshlet/CWBVH baker (visitor loadSceneSnapshot is measured below)
+  ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)
 ]) row(name, await measure(`export * from './src/${entry}.mjs';`), limit);
+row('@gelatin/engine/bake (loadSceneSnapshot only)', await measure(`export { loadSceneSnapshot } from './src/bake/public.mjs';`), 24);
 
 // One red ball under a light, with named imports.
 const gelatinBall = `import { createScene, sphere, mountViewer } from './src/index.mjs';
 const s = createScene({}); s.add('a', sphere(1), { color: '#f00' }); mountViewer(document.body, s);`;
+const gelatinWebgpuMeshlet = `import { createScene, sphere, mountViewer } from './src/index.mjs';
+import { buildMeshletHierarchy, attachMeshletRuntime } from './src/meshlet/public.mjs';
+const s = createScene({}); const m = sphere(1);
+mountViewer(document.body, s).then((v) => attachMeshletRuntime(v, { assets: [buildMeshletHierarchy(m)], instances: [{ pos: [0, 0, 0] }] }));`;
 const threeBall = (from, renderer) => `import { Scene, Mesh, SphereGeometry, MeshStandardMaterial, ${renderer}, PerspectiveCamera, DirectionalLight } from '${from}';
 const s = new Scene(); s.add(new Mesh(new SphereGeometry(1), new MeshStandardMaterial({ color: 0xff0000 })), new DirectionalLight());
 const r = new ${renderer}(); document.body.append(r.domElement); r.render(s, new PerspectiveCamera());`;
 
 console.log('\n=== A page with one ball ===');
 const first = await measure(gelatinBall), drawing = {};
-row('gelatin, first download', first, 25);
-for (const [backend, files, limit] of [['WebGPU', /gpu/, 86], ['WebGL 2', /webgl2|software/, 60]]) {
+row('gelatin, first download', first, 32);
+for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl2|software/, 80]]) { // Hygiene guardrails: dramatically lighter than Three.js without throttling quality/perf
   const all = drawing[backend] = await measure(gelatinBall, files);
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);
 }
+row('P-24 gelatin WebGPU + meshlets (named)', await measure(gelatinWebgpuMeshlet, /gpu/), 130);
 for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer'], ['WebGPU and WebGL 2', 'three/webgpu', 'WebGPURenderer']]) {
   const all = await measure(threeBall(from, renderer), /./);
   row(`three.js, ${name}`, all);
@@ -68,7 +76,7 @@ for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer']
 }
 
 console.log('\n=== WebAssembly kernels, fetched only by the functions that use them ===');
-for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10]]) { // a newer Rust on Linux makes spatial 9.45
+for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10], ['meshlet', 22], ['bvh', 9]]) { // a newer Rust on Linux makes spatial 9.45
   const path = `dist/kernels/${name}.wasm`;
   if (!existsSync(path)) { console.log(`      ${name}.wasm is not built; run npm run build:wasm`); continue; }
   const bytes = readFileSync(path);

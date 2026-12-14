@@ -1,0 +1,774 @@
+// @gelatin/engine/gpu/ssr-probes — Hybrid Reflections:
+// Dupuy-Benyoub (2023) Spherical-Cap GGX VNDF SSR + Mip-Blurred HDR Pyramid + Box-Projected Parallax Local Reflection Probes
+// Energy-conserving specular IBL replacement (zero additive/0.45 energy hacks).
+
+/**
+ * Lagarde & Zanuttini (2012) Box-Projected Cubemap Environment Mapping (BPCEM) CPU reference.
+ * Returns parallax-corrected unit direction, hit distance t, and smooth OBB blend weight in [0, 1].
+ */
+export function parallaxCorrectRay(pos, dir, probe) {
+  const px = pos[0], py = pos[1], pz = pos[2];
+  const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+  const dx = dir[0] / dl, dy = dir[1] / dl, dz = dir[2] / dl;
+  const bMin = probe.boxMin;
+  const bMax = probe.boxMax;
+  const c = probe.center;
+
+  const invX = Math.abs(dx) > 1e-6 ? 1 / dx : (dx >= 0 ? 1e6 : -1e6);
+  const invY = Math.abs(dy) > 1e-6 ? 1 / dy : (dy >= 0 ? 1e6 : -1e6);
+  const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : (dz >= 0 ? 1e6 : -1e6);
+
+  const tx1 = (bMax[0] - px) * invX, tx2 = (bMin[0] - px) * invX;
+  const ty1 = (bMax[1] - py) * invY, ty2 = (bMin[1] - py) * invY;
+  const tz1 = (bMax[2] - pz) * invZ, tz2 = (bMin[2] - pz) * invZ;
+
+  const t = Math.max(0, Math.min(Math.max(tx1, tx2), Math.max(ty1, ty2), Math.max(tz1, tz2)));
+  const hx = px + dx * t - c[0];
+  const hy = py + dy * t - c[1];
+  const hz = pz + dz * t - c[2];
+  const hl = Math.hypot(hx, hy, hz) || 1;
+
+  // Smooth OBB interior blend weight from probe bounding box walls.
+  const blendDist = Math.max(probe.blendDistance ?? 0.5, 1e-4);
+  const marginX = Math.min(px - bMin[0], bMax[0] - px);
+  const marginY = Math.min(py - bMin[1], bMax[1] - py);
+  const marginZ = Math.min(pz - bMin[2], bMax[2] - pz);
+  const minMargin = Math.min(marginX, marginY, marginZ);
+  const rawW = Math.max(0, Math.min(1, minMargin / blendDist));
+  const weight = rawW * rawW * (3 - 2 * rawW);
+
+  return {
+    direction: [hx / hl, hy / hl, hz / hl],
+    distance: t,
+    weight,
+    inside: minMargin >= 0,
+  };
+}
+
+// 6-mip Karis-weighted HDR color pyramid for rough-cone SSR sampling (rgba16float storage).
+export const HDR_PYRAMID_WGSL = `
+struct PyrParams {
+  srcSize: vec2u,
+  dstSize: vec2u,
+  mipIndex: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_pyr: PyrParams;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var linSamp: sampler;
+@group(0) @binding(3) var dstTex: texture_storage_2d<rgba16float, write>;
+
+fn pyrLuma(c: vec3f) -> f32 {
+  return dot(max(c, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hdr_pyramid_copy(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u_pyr.dstSize.x || gid.y >= u_pyr.dstSize.y) { return; }
+  let uv = (vec2f(gid.xy) + 0.5) / vec2f(u_pyr.dstSize);
+  let col = max(textureSampleLevel(srcTex, linSamp, uv, 0.0).rgb, vec3f(0.0));
+  textureStore(dstTex, vec2i(gid.xy), vec4f(min(col, vec3f(64.0)), 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_hdr_pyramid_down(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u_pyr.dstSize.x || gid.y >= u_pyr.dstSize.y) { return; }
+  let invSrc = 1.0 / max(vec2f(u_pyr.srcSize), vec2f(1.0));
+  let uv = (vec2f(gid.xy) + 0.5) / vec2f(u_pyr.dstSize);
+  let c0 = max(textureSampleLevel(srcTex, linSamp, uv + vec2f(-invSrc.x, -invSrc.y), 0.0).rgb, vec3f(0.0));
+  let c1 = max(textureSampleLevel(srcTex, linSamp, uv + vec2f(invSrc.x, -invSrc.y), 0.0).rgb, vec3f(0.0));
+  let c2 = max(textureSampleLevel(srcTex, linSamp, uv + vec2f(-invSrc.x, invSrc.y), 0.0).rgb, vec3f(0.0));
+  let c3 = max(textureSampleLevel(srcTex, linSamp, uv + vec2f(invSrc.x, invSrc.y), 0.0).rgb, vec3f(0.0));
+  let c4 = max(textureSampleLevel(srcTex, linSamp, uv, 0.0).rgb, vec3f(0.0));
+
+  let w0 = 1.0 / (1.0 + pyrLuma(c0));
+  let w1 = 1.0 / (1.0 + pyrLuma(c1));
+  let w2 = 1.0 / (1.0 + pyrLuma(c2));
+  let w3 = 1.0 / (1.0 + pyrLuma(c3));
+  let w4 = 2.0 / (1.0 + pyrLuma(c4));
+  let avg = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-4);
+  textureStore(dstTex, vec2i(gid.xy), vec4f(min(avg, vec3f(64.0)), 1.0));
+}
+`;
+
+// Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF importance-sampled Hi-Z SSR compute shader.
+export const SSR_VNDF_WGSL = `
+struct SsrUniforms {
+  viewProj: mat4x4f,
+  invViewProj: mat4x4f,
+  camPosTime: vec4f,
+  traceSize: vec2f,
+  invTraceSize: vec2f,
+  fullSize: vec2f,
+  invFullSize: vec2f,
+  nearZ: f32,
+  farZ: f32,
+  maxRoughness: f32,
+  thickness: f32,
+  maxSteps: u32,
+  maxMip: f32,
+  frameIndex: u32,
+  pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_ssr: SsrUniforms;
+@group(0) @binding(1) var hdrPyramidTex: texture_2d<f32>;
+@group(0) @binding(2) var depthTex: texture_depth_2d;
+@group(0) @binding(3) var normalRoughTex: texture_2d<f32>;
+@group(0) @binding(4) var linSamp: sampler;
+@group(0) @binding(5) var dstSsrTex: texture_storage_2d<rgba16float, write>;
+
+const TWO_PI_S: f32 = 6.28318531;
+
+fn rzLinSsr(d: f32, n: f32, f: f32) -> f32 {
+  return (f * n) / max(n + d * (f - n), 1e-6);
+}
+
+fn unprojectW(uv: vec2f, dz: f32) -> vec3f {
+  let h = u_ssr.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dz, 1.0);
+  return h.xyz / max(h.w, 1e-6);
+}
+
+fn projectS(wp: vec3f) -> vec3f {
+  let h = u_ssr.viewProj * vec4f(wp, 1.0);
+  let iw = 1.0 / max(h.w, 1e-6);
+  return vec3f(h.x * iw * 0.5 + 0.5, 0.5 - h.y * iw * 0.5, h.z * iw);
+}
+
+// Dupuy & Benyoub (2023) Bounded GGX VNDF Spherical-Cap Sampling.
+fn sampleGgxVndfSphericalCap(vLocal: vec3f, alpha: f32, u: vec2f) -> vec3f {
+  let vStd = normalize(vec3f(vLocal.xy * alpha, max(vLocal.z, 1e-4)));
+  let phi = TWO_PI_S * u.x;
+  let z = (1.0 - u.y) * (1.0 + vStd.z) - vStd.z;
+  let sinT = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+  let c = vec3f(sinT * cos(phi), sinT * sin(phi), z);
+  let hStd = c + vStd;
+  return normalize(vec3f(hStd.xy * alpha, max(hStd.z, 1e-4)));
+}
+
+fn buildOnb(n: vec3f) -> mat3x3f {
+  let up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(n.y) > 0.99);
+  let t = normalize(cross(up, n));
+  return mat3x3f(t, cross(n, t), n);
+}
+
+fn ignHash(p: vec2f, f: u32) -> vec2f {
+  let j0 = fract(52.982919 * fract(dot(p, vec2f(0.06711056, 0.00583715))) + f32(f & 63u) * 0.61803399);
+  let j1 = fract(j0 * 17.31 + f32(f & 63u) * 0.32471796);
+  return vec2f(j0, j1);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_ssr_vndf(@builtin(global_invocation_id) gid: vec3u) {
+  let tw = u32(u_ssr.traceSize.x);
+  let th = u32(u_ssr.traceSize.y);
+  if (gid.x >= tw || gid.y >= th) { return; }
+
+  let uv = (vec2f(gid.xy) + 0.5) * u_ssr.invTraceSize;
+  let maxFull = vec2i(u_ssr.fullSize) - vec2i(1);
+  let fp = clamp(vec2i(uv * u_ssr.fullSize), vec2i(0), maxFull);
+  let d0 = textureLoad(depthTex, fp, 0);
+  if (d0 <= 1e-6) {
+    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
+    return;
+  }
+
+  let nr = textureSampleLevel(normalRoughTex, linSamp, uv, 0.0);
+  let roughness = clamp(nr.a, 0.02, 1.0);
+  if (roughness >= u_ssr.maxRoughness) {
+    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
+    return;
+  }
+
+  let wp0 = unprojectW(uv, d0);
+  let vDir = normalize(u_ssr.camPosTime.xyz - wp0);
+  var nrm = normalize(nr.xyz * 2.0 - 1.0);
+  if (dot(nrm, vDir) < 0.0) { nrm = -nrm; }
+
+  let onb = buildOnb(nrm);
+  let vLocal = vec3f(dot(vDir, onb[0]), dot(vDir, onb[1]), max(dot(vDir, onb[2]), 1e-4));
+  let rnd = ignHash(vec2f(gid.xy), u_ssr.frameIndex);
+  let alpha = max(roughness * roughness, 0.0025);
+  // Trim extreme grazing tail slightly (0.85) to reduce glossy variance.
+  let hLocal = sampleGgxVndfSphericalCap(vLocal, alpha, vec2f(rnd.x, rnd.y * 0.85));
+  let hWorld = normalize(onb * hLocal);
+  let rayDir = reflect(-vDir, hWorld);
+  if (dot(rayDir, nrm) <= 0.001) {
+    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
+    return;
+  }
+
+  let camDist = length(u_ssr.camPosTime.xyz - wp0);
+  let rayLen = clamp(camDist * 2.5, 8.0, 96.0);
+  let pStart = wp0 + nrm * max(camDist * 0.006, 0.02);
+  let steps = max(u_ssr.maxSteps, 8u);
+
+  var hit = false;
+  var hitUv = vec2f(0.0);
+  var tPrev: f32 = 0.0;
+  var tCur: f32 = 0.0;
+
+  // Hi-Z style accelerated quadratic stride march + binary refinement.
+  for (var st: u32 = 0u; st < steps; st++) {
+    let frac = (f32(st) + 0.35 + 0.65 * rnd.x) / f32(steps);
+    let t = frac * frac * rayLen;
+    let sp = projectS(pStart + rayDir * t);
+    if (sp.x <= 0.002 || sp.x >= 0.998 || sp.y <= 0.002 || sp.y >= 0.998 || sp.z <= 1e-5 || sp.z >= 0.9999) {
+      break;
+    }
+    let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
+    let dz = textureLoad(depthTex, q, 0);
+    if (dz > 1e-6) {
+      let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
+      let geoZ = rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ);
+      let diff = rayZ - geoZ;
+      let thick = max(u_ssr.thickness, geoZ * 0.045 + t * 0.025);
+      if (diff > 0.0 && diff < thick) {
+        tCur = t;
+        hitUv = sp.xy;
+        hit = true;
+        break;
+      }
+    }
+    tPrev = t;
+  }
+
+  if (!hit) {
+    textureStore(dstSsrTex, vec2i(gid.xy), vec4f(0.0));
+    return;
+  }
+
+  var lo = tPrev;
+  var hi = tCur;
+  for (var bi: u32 = 0u; bi < 5u; bi++) {
+    let mid = 0.5 * (lo + hi);
+    let sp = projectS(pStart + rayDir * mid);
+    let q = clamp(vec2i(sp.xy * u_ssr.fullSize), vec2i(0), maxFull);
+    let dz = textureLoad(depthTex, q, 0);
+    let rayZ = rzLinSsr(sp.z, u_ssr.nearZ, u_ssr.farZ);
+    let geoZ = select(u_ssr.farZ, rzLinSsr(dz, u_ssr.nearZ, u_ssr.farZ), dz > 1e-6);
+    if (rayZ >= geoZ) {
+      hi = mid;
+      hitUv = sp.xy;
+    } else {
+      lo = mid;
+    }
+  }
+
+  // Cone-footprint mip selection into the blurred HDR pyramid.
+  let hitDist = max(hi, 0.01);
+  let coneWidth = hitDist * tan(clamp(roughness * 0.85, 0.005, 0.7));
+  let mip = clamp(log2(max(coneWidth * 12.0, 1.0)), 0.0, u_ssr.maxMip);
+  let reflRgb = clamp(textureSampleLevel(hdrPyramidTex, linSamp, hitUv, mip).rgb, vec3f(0.0), vec3f(24.0));
+
+  let edgeFade = smoothstep(0.0, 0.12, min(min(hitUv.x, 1.0 - hitUv.x), min(hitUv.y, 1.0 - hitUv.y)));
+  let roughFade = 1.0 - smoothstep(u_ssr.maxRoughness * 0.65, u_ssr.maxRoughness, roughness);
+  let confidence = clamp(edgeFade * roughFade, 0.0, 1.0);
+  textureStore(dstSsrTex, vec2i(gid.xy), vec4f(reflRgb, confidence));
+}
+`;
+
+// Roughness-aware spatiotemporal SSR denoise + energy-conserving specular IBL replacement.
+export const SSR_DENOISE_WGSL = `
+struct SsrDenoiseParams {
+  dstSize: vec2f,
+  invDstSize: vec2f,
+  temporalBlend: f32,
+  resetHistory: u32,
+  pad0: u32,
+  pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_sd: SsrDenoiseParams;
+@group(0) @binding(1) var rawSsrTex: texture_2d<f32>;
+@group(0) @binding(2) var histSsrTex: texture_2d<f32>;
+@group(0) @binding(3) var normalRoughTex: texture_2d<f32>;
+@group(0) @binding(4) var motionTex: texture_2d<f32>;
+@group(0) @binding(5) var linSamp: sampler;
+@group(0) @binding(6) var dstTex: texture_storage_2d<rgba16float, write>;
+
+// Energy-conserving specular IBL replacement helper:
+// replaces fallback IBL specular contribution proportionally to SSR confidence without additive brightening.
+fn applyEnergyConservingSsr(
+  sceneColor: vec3f,
+  fallbackSpecIbl: vec3f,
+  ssrRadiance: vec3f,
+  specBrdfLut: vec3f,
+  ssrConfidence: f32
+) -> vec3f {
+  let conf = clamp(ssrConfidence, 0.0, 1.0);
+  let ssrSpec = max(ssrRadiance, vec3f(0.0)) * specBrdfLut;
+  return max(sceneColor - fallbackSpecIbl * conf + ssrSpec * conf, vec3f(0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_ssr_denoise(@builtin(global_invocation_id) gid: vec3u) {
+  let w = u32(u_sd.dstSize.x);
+  let h = u32(u_sd.dstSize.y);
+  if (gid.x >= w || gid.y >= h) { return; }
+
+  let uv = (vec2f(gid.xy) + 0.5) * u_sd.invDstSize;
+  let nr0 = textureSampleLevel(normalRoughTex, linSamp, uv, 0.0);
+  let n0 = normalize(nr0.xyz * 2.0 - 1.0);
+  let r0 = clamp(nr0.a, 0.02, 1.0);
+  let kernelScale = mix(0.6, 2.4, clamp(r0 * 1.5, 0.0, 1.0));
+
+  var acc = vec4f(0.0);
+  var wSum: f32 = 0.0;
+  var mn = vec3f(1e9);
+  var mx = vec3f(-1e9);
+
+  for (var oy: i32 = -1; oy <= 1; oy++) {
+    for (var ox: i32 = -1; ox <= 1; ox++) {
+      let su = clamp(uv + vec2f(f32(ox), f32(oy)) * u_sd.invDstSize * kernelScale, vec2f(0.001), vec2f(0.999));
+      let sVal = textureSampleLevel(rawSsrTex, linSamp, su, 0.0);
+      let nrS = textureSampleLevel(normalRoughTex, linSamp, su, 0.0);
+      let nS = normalize(nrS.xyz * 2.0 - 1.0);
+      let rS = clamp(nrS.a, 0.02, 1.0);
+
+      let nW = pow(max(dot(n0, nS), 0.0), 12.0);
+      let rW = exp(-abs(rS - r0) * 14.0);
+      let wTap = max(nW * rW, 1e-4);
+      acc += sVal * wTap;
+      wSum += wTap;
+      mn = min(mn, sVal.rgb);
+      mx = max(mx, sVal.rgb);
+    }
+  }
+
+  let spatial = acc / max(wSum, 1e-4);
+  if (u_sd.resetHistory != 0u) {
+    textureStore(dstTex, vec2i(gid.xy), max(spatial, vec4f(0.0)));
+    return;
+  }
+
+  let mv = textureSampleLevel(motionTex, linSamp, uv, 0.0).xy;
+  let prevUv = uv + mv;
+  if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
+    textureStore(dstTex, vec2i(gid.xy), max(spatial, vec4f(0.0)));
+    return;
+  }
+
+  let hist = textureSampleLevel(histSsrTex, linSamp, prevUv, 0.0);
+  let clampedHist = vec4f(clamp(hist.rgb, mn, mx), clamp(hist.a, 0.0, 1.0));
+  let blend = clamp(u_sd.temporalBlend, 0.0, 0.95);
+  let resolved = mix(spatial, clampedHist, blend);
+  textureStore(dstTex, vec2i(gid.xy), max(resolved, vec4f(0.0)));
+}
+`;
+
+// Box-projected parallax-corrected local reflection probes WGSL library.
+export const LOCAL_PROBE_WGSL = `
+struct LocalProbeGpu {
+  centerPriority: vec4f,
+  boxMinBlend: vec4f,
+  boxMaxIntensity: vec4f,
+  layerFlags: vec4u,
+};
+
+@group(0) @binding(0) var<storage, read> localProbes: array<LocalProbeGpu>;
+@group(0) @binding(1) var probeEnvArray: texture_2d_array<f32>;
+@group(0) @binding(2) var probeSamp: sampler;
+
+fn probeOctUv(dirIn: vec3f) -> vec2f {
+  let d = normalize(dirIn);
+  let invL1 = 1.0 / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);
+  var p = d.xz * invL1;
+  if (d.y < 0.0) {
+    let sgn = vec2f(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+    p = (vec2f(1.0) - abs(p.yx)) * sgn;
+  }
+  return p * 0.5 + 0.5;
+}
+
+fn parallaxCorrectDir(worldPos: vec3f, reflDir: vec3f, pr: LocalProbeGpu) -> vec3f {
+  let invD = 1.0 / select(reflDir, vec3f(1e-6), abs(reflDir) < vec3f(1e-6));
+  let t1 = (pr.boxMaxIntensity.xyz - worldPos) * invD;
+  let t2 = (pr.boxMinBlend.xyz - worldPos) * invD;
+  let tmax = max(t1, t2);
+  let dist = max(min(min(tmax.x, tmax.y), tmax.z), 0.0);
+  let hitPos = worldPos + reflDir * dist;
+  return normalize(hitPos - pr.centerPriority.xyz);
+}
+
+fn probeObbWeight(worldPos: vec3f, pr: LocalProbeGpu) -> f32 {
+  let mMin = worldPos - pr.boxMinBlend.xyz;
+  let mMax = pr.boxMaxIntensity.xyz - worldPos;
+  let margin = min(min(min(mMin.x, mMax.x), min(mMin.y, mMax.y)), min(mMin.z, mMax.z));
+  if (margin <= 0.0) { return 0.0; }
+  let bd = max(pr.boxMinBlend.w, 1e-4);
+  let t = clamp(margin / bd, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+fn evalLocalProbes(worldPos: vec3f, reflDir: vec3f, roughness: f32, maxMip: f32, globalIbl: vec3f, probeCount: u32) -> vec3f {
+  var accum = vec3f(0.0);
+  var remWeight: f32 = 1.0;
+  let mip = clamp(roughness * maxMip, 0.0, maxMip);
+  let n = min(probeCount, arrayLength(&localProbes));
+  for (var i: u32 = 0u; i < n; i++) {
+    if (remWeight <= 0.001) { break; }
+    let pr = localProbes[i];
+    let w = probeObbWeight(worldPos, pr);
+    if (w > 0.001) {
+      let cDir = parallaxCorrectDir(worldPos, reflDir, pr);
+      let col = textureSampleLevel(probeEnvArray, probeSamp, probeOctUv(cDir), i32(pr.layerFlags.x), mip).rgb * pr.boxMaxIntensity.w;
+      let contrib = w * remWeight;
+      accum += col * contrib;
+      remWeight -= contrib;
+    }
+  }
+  return accum + globalIbl * remWeight;
+}
+`;
+
+export const LOCAL_PROBE_STRIDE_FLOATS = 16; // 64 bytes per probe
+
+export class LocalProbePool {
+  constructor(opts = {}) {
+    this.maxProbes = Math.max(1, (opts.maxProbes ?? 64) | 0);
+    this.probes = new Map();
+    this.gpuBuffer = null;
+    this.dirty = true;
+  }
+
+  addProbe({ id, center, boxMin, boxMax, priority = 0, blendDistance = 1.0, layerIndex = 0, intensity = 1.0 }) {
+    if (!id) throw new Error('LocalProbePool.addProbe requires an id');
+    const rec = {
+      id: String(id),
+      center: [center[0], center[1], center[2]],
+      boxMin: [boxMin[0], boxMin[1], boxMin[2]],
+      boxMax: [boxMax[0], boxMax[1], boxMax[2]],
+      priority: Number(priority) || 0,
+      blendDistance: Math.max(1e-4, Number(blendDistance) || 1.0),
+      layerIndex: Math.max(0, layerIndex | 0),
+      intensity: Math.max(0, Number(intensity) || 1.0),
+    };
+    this.probes.set(rec.id, rec);
+    this.dirty = true;
+    return rec;
+  }
+
+  removeProbe(id) {
+    const ok = this.probes.delete(String(id));
+    if (ok) this.dirty = true;
+    return ok;
+  }
+
+  getProbe(id) {
+    return this.probes.get(String(id)) ?? null;
+  }
+
+  listProbes() {
+    return [...this.probes.values()].sort((a, b) => b.priority - a.priority);
+  }
+
+  selectProbes(pos, maxCount = 4) {
+    const out = [];
+    for (const pr of this.listProbes()) {
+      const res = parallaxCorrectRay(pos, [0, 1, 0], pr);
+      if (res.inside && res.weight > 0) {
+        out.push({ probe: pr, weight: res.weight });
+        if (out.length >= maxCount) break;
+      }
+    }
+    return out;
+  }
+
+  packProbes() {
+    const sorted = this.listProbes().slice(0, this.maxProbes);
+    const count = sorted.length;
+    const byteLength = Math.max(1, count) * LOCAL_PROBE_STRIDE_FLOATS * 4;
+    const buf = new ArrayBuffer(byteLength);
+    const f32 = new Float32Array(buf);
+    const u32 = new Uint32Array(buf);
+    for (let i = 0; i < count; i++) {
+      const p = sorted[i];
+      const o = i * LOCAL_PROBE_STRIDE_FLOATS;
+      f32[o + 0] = p.center[0]; f32[o + 1] = p.center[1]; f32[o + 2] = p.center[2]; f32[o + 3] = p.priority;
+      f32[o + 4] = p.boxMin[0]; f32[o + 5] = p.boxMin[1]; f32[o + 6] = p.boxMin[2]; f32[o + 7] = p.blendDistance;
+      f32[o + 8] = p.boxMax[0]; f32[o + 9] = p.boxMax[1]; f32[o + 10] = p.boxMax[2]; f32[o + 11] = p.intensity;
+      u32[o + 12] = p.layerIndex; u32[o + 13] = 1; u32[o + 14] = 0; u32[o + 15] = 0;
+    }
+    return { buffer: buf, f32, count };
+  }
+
+  upload(device) {
+    const { buffer, count } = this.packProbes();
+    const minBytes = Math.max(64, buffer.byteLength);
+    if (!this.gpuBuffer || this.gpuBuffer.size < minBytes) {
+      try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
+      this.gpuBuffer = device.createBuffer({
+        size: minBytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+    }
+    device.queue.writeBuffer(this.gpuBuffer, 0, buffer);
+    this.dirty = false;
+    return { buffer: this.gpuBuffer, count };
+  }
+
+  destroy() {
+    try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
+    this.gpuBuffer = null;
+    this.probes.clear();
+  }
+}
+
+const PYR_MIPS = 6;
+const UNIFORM_STRIDE = 256;
+
+export class SsrHybridPass {
+  constructor(device, opts = {}) {
+    this.device = device;
+    this.disposed = false;
+    this.width = Math.max(16, (opts.width ?? 640) | 0);
+    this.height = Math.max(16, (opts.height ?? 360) | 0);
+    this.halfRes = opts.halfRes !== false;
+    this.traceW = this.halfRes ? Math.max(8, this.width >> 1) : this.width;
+    this.traceH = this.halfRes ? Math.max(8, this.height >> 1) : this.height;
+    this.maxRoughness = opts.maxRoughness ?? 0.65;
+    this.thickness = opts.thickness ?? 0.18;
+    this.maxSteps = Math.max(8, (opts.maxSteps ?? 28) | 0);
+    this.temporalBlend = opts.temporalBlend ?? 0.82;
+    this.historyIdx = 0;
+    this.hasHistory = false;
+    this.frameIndex = 0;
+
+    this.sampler = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
+    // Uniform slots: 0..5 = HDR pyramid mips, 6 = SSR trace, 7 = SSR denoise.
+    this.uniBuf = device.createBuffer({
+      size: UNIFORM_STRIDE * 8,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.uniData = new ArrayBuffer(UNIFORM_STRIDE * 8);
+
+    const RO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT;
+    this.fallbackMotionTex = device.createTexture({ size: [1, 1, 1], format: 'rg16float', usage: RO });
+    this.fallbackMotionView = this.fallbackMotionTex.createView({ dimension: '2d' });
+    device.queue.writeTexture({ texture: this.fallbackMotionTex }, new Uint16Array([0, 0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+
+    const C = GPUShaderStage.COMPUTE;
+    const mkBgl = (entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: C, ...e })) });
+    const sto2d = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
+
+    this.bglPyr = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { sampler: { type: 'filtering' } },
+      sto2d,
+    ]);
+    this.bglSsr = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { sampler: { type: 'filtering' } },
+      sto2d,
+    ]);
+    this.bglDn = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { sampler: { type: 'filtering' } },
+      sto2d,
+    ]);
+
+    const pyrMod = device.createShaderModule({ code: HDR_PYRAMID_WGSL });
+    const pyrLayout = device.createPipelineLayout({ bindGroupLayouts: [this.bglPyr] });
+    this.pPyrCopy = device.createComputePipeline({ layout: pyrLayout, compute: { module: pyrMod, entryPoint: 'cs_hdr_pyramid_copy' } });
+    this.pPyrDown = device.createComputePipeline({ layout: pyrLayout, compute: { module: pyrMod, entryPoint: 'cs_hdr_pyramid_down' } });
+    this.pSsr = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.bglSsr] }),
+      compute: { module: device.createShaderModule({ code: SSR_VNDF_WGSL }), entryPoint: 'cs_ssr_vndf' },
+    });
+    this.pDn = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.bglDn] }),
+      compute: { module: device.createShaderModule({ code: SSR_DENOISE_WGSL }), entryPoint: 'cs_ssr_denoise' },
+    });
+
+    this.pyrTex = null;
+    this.pyrView = null;
+    this.pyrMipViews = [];
+    this.rawTex = null;
+    this.rawView = null;
+    this.histTex = [null, null];
+    this.histView = [null, null];
+    this.allocateTargets();
+  }
+
+  allocateTargets() {
+    const kill = (t) => { try { t?.destroy(); } catch { /* gone with device */ } };
+    kill(this.pyrTex);
+    kill(this.rawTex);
+    kill(this.histTex[0]);
+    kill(this.histTex[1]);
+
+    const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+    const maxMips = Math.min(PYR_MIPS, Math.floor(Math.log2(Math.max(this.width, this.height))) + 1);
+    this.mipCount = Math.max(1, maxMips);
+    this.pyrTex = this.device.createTexture({
+      size: [this.width, this.height, 1],
+      mipLevelCount: this.mipCount,
+      format: 'rgba16float',
+      usage: STO,
+    });
+    this.pyrView = this.pyrTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: this.mipCount });
+    this.pyrMipViews = Array.from({ length: this.mipCount }, (_, m) => this.pyrTex.createView({
+      dimension: '2d',
+      baseMipLevel: m,
+      mipLevelCount: 1,
+    }));
+
+    this.rawTex = this.device.createTexture({ size: [this.traceW, this.traceH, 1], format: 'rgba16float', usage: STO });
+    this.rawView = this.rawTex.createView({ dimension: '2d' });
+    for (let i = 0; i < 2; i++) {
+      this.histTex[i] = this.device.createTexture({ size: [this.traceW, this.traceH, 1], format: 'rgba16float', usage: STO });
+      this.histView[i] = this.histTex[i].createView({ dimension: '2d' });
+    }
+    this.hasHistory = false;
+  }
+
+  resize(width, height) {
+    const w = Math.max(16, width | 0);
+    const h = Math.max(16, height | 0);
+    if (w === this.width && h === this.height) return;
+    this.width = w;
+    this.height = h;
+    this.traceW = this.halfRes ? Math.max(8, w >> 1) : w;
+    this.traceH = this.halfRes ? Math.max(8, h >> 1) : h;
+    this.allocateTargets();
+  }
+
+  execute(encoder, inputs) {
+    if (this.disposed) return null;
+    const frame = inputs.frameIndex ?? this.frameIndex++;
+    for (let m = 0; m < this.mipCount; m++) {
+      const u32 = new Uint32Array(this.uniData, m * UNIFORM_STRIDE, 8);
+      u32[0] = m === 0 ? this.width : Math.max(1, this.width >> (m - 1));
+      u32[1] = m === 0 ? this.height : Math.max(1, this.height >> (m - 1));
+      u32[2] = Math.max(1, this.width >> m);
+      u32[3] = Math.max(1, this.height >> m);
+      u32[4] = m;
+    }
+
+    const sf = new Float32Array(this.uniData, 6 * UNIFORM_STRIDE, 52);
+    const su = new Uint32Array(this.uniData, 6 * UNIFORM_STRIDE, 52);
+    if (inputs.viewProj) sf.set(inputs.viewProj, 0);
+    if (inputs.invViewProj) sf.set(inputs.invViewProj, 16);
+    const cam = inputs.camPos ?? [0, 0, 0];
+    sf[32] = cam[0]; sf[33] = cam[1]; sf[34] = cam[2]; sf[35] = inputs.time ?? 0;
+    sf[36] = this.traceW; sf[37] = this.traceH;
+    sf[38] = 1.0 / this.traceW; sf[39] = 1.0 / this.traceH;
+    sf[40] = this.width; sf[41] = this.height;
+    sf[42] = 1.0 / this.width; sf[43] = 1.0 / this.height;
+    sf[44] = inputs.near ?? 0.1; sf[45] = inputs.far ?? 1000.0;
+    sf[46] = this.maxRoughness; sf[47] = this.thickness;
+    su[48] = this.maxSteps;
+    sf[49] = Math.max(0, this.mipCount - 1);
+    su[50] = frame >>> 0;
+    su[51] = 0;
+
+    const df = new Float32Array(this.uniData, 7 * UNIFORM_STRIDE, 8);
+    const du = new Uint32Array(this.uniData, 7 * UNIFORM_STRIDE, 8);
+    df[0] = this.traceW; df[1] = this.traceH;
+    df[2] = 1.0 / this.traceW; df[3] = 1.0 / this.traceH;
+    df[4] = this.temporalBlend;
+    du[5] = (!this.hasHistory || inputs.reset) ? 1 : 0;
+    du[6] = 0; du[7] = 0;
+
+    this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
+
+    const pass = encoder.beginComputePass();
+    // 1. Build HDR mip pyramid.
+    pass.setPipeline(this.pPyrCopy);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.bglPyr,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 32 } },
+        { binding: 1, resource: inputs.colorView },
+        { binding: 2, resource: this.sampler },
+        { binding: 3, resource: this.pyrMipViews[0] },
+      ],
+    }));
+    pass.dispatchWorkgroups(Math.ceil(this.width / 8), Math.ceil(this.height / 8), 1);
+
+    pass.setPipeline(this.pPyrDown);
+    for (let m = 1; m < this.mipCount; m++) {
+      const dw = Math.max(1, this.width >> m);
+      const dh = Math.max(1, this.height >> m);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.bglPyr,
+        entries: [
+          { binding: 0, resource: { buffer: this.uniBuf, offset: m * UNIFORM_STRIDE, size: 32 } },
+          { binding: 1, resource: this.pyrMipViews[m - 1] },
+          { binding: 2, resource: this.sampler },
+          { binding: 3, resource: this.pyrMipViews[m] },
+        ],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(dw / 8), Math.ceil(dh / 8), 1);
+    }
+
+    // 2. VNDF SSR raymarch.
+    pass.setPipeline(this.pSsr);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.bglSsr,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniBuf, offset: 6 * UNIFORM_STRIDE, size: 208 } },
+        { binding: 1, resource: this.pyrView },
+        { binding: 2, resource: inputs.depthView },
+        { binding: 3, resource: inputs.normalRoughView },
+        { binding: 4, resource: this.sampler },
+        { binding: 5, resource: this.rawView },
+      ],
+    }));
+    pass.dispatchWorkgroups(Math.ceil(this.traceW / 8), Math.ceil(this.traceH / 8), 1);
+
+    // 3. Roughness-aware spatiotemporal denoise.
+    const prevIdx = this.historyIdx;
+    const dstIdx = 1 - prevIdx;
+    pass.setPipeline(this.pDn);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.bglDn,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniBuf, offset: 7 * UNIFORM_STRIDE, size: 32 } },
+        { binding: 1, resource: this.rawView },
+        { binding: 2, resource: this.histView[prevIdx] },
+        { binding: 3, resource: inputs.normalRoughView },
+        { binding: 4, resource: inputs.motionView ?? this.fallbackMotionView },
+        { binding: 5, resource: this.sampler },
+        { binding: 6, resource: this.histView[dstIdx] },
+      ],
+    }));
+    pass.dispatchWorkgroups(Math.ceil(this.traceW / 8), Math.ceil(this.traceH / 8), 1);
+    pass.end();
+
+    this.historyIdx = dstIdx;
+    this.hasHistory = true;
+    return {
+      outputView: this.histView[dstIdx],
+      pyramidView: this.pyrView,
+      mipCount: this.mipCount,
+    };
+  }
+
+  destroy() {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const r of [this.pyrTex, this.rawTex, this.histTex[0], this.histTex[1], this.fallbackMotionTex, this.uniBuf]) {
+      try { r?.destroy(); } catch { /* gone with device */ }
+    }
+  }
+}

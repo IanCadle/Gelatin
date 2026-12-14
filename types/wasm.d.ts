@@ -1,19 +1,27 @@
 /**
  * @module @gelatin/engine/wasm
- * Optional Rust SIMD kernels, loaded on request in Node or the browser. Every function also works
- * without them, in JavaScript, with the same result.
+ * Optional `#![no_std]` SIMD128 Rust/WASM kernels (`terrain`, `solid`, `spatial`, `meshlet`, `bvh`),
+ * loaded on request in Node or the browser via bundler-safe static URLs and SSR-safe inline `Blob` Web Workers.
+ * Every kernel has a pure-JavaScript fallback with matching output.
  */
 
-import type { MeshData, NumericArray } from './core.js';
+import type { MeshData, NumericArray, Vec2, Vec3, Vec3Input } from './core.js';
 import type { SdfShape } from './geom.js';
 
 export type WasmKernelSource = WebAssembly.Module | Uint8Array | ArrayBuffer | string | URL | undefined;
-export type ComputeBackend = 'wasm' | 'js';
+export type ComputeBackend = 'wasm' | 'js' | 'wasm-worker';
+
+export interface WasmLoadOptions {
+  /** Throw on fetch/404 failure instead of warning and falling back to pure JS. */
+  strict?: boolean;
+}
 
 export interface WasmLoadedStatus {
   terrain: boolean;
   solid: boolean;
   spatial: boolean;
+  meshlet: boolean;
+  bvh: boolean;
 }
 
 export interface WasmKernelExports {
@@ -77,6 +85,12 @@ export interface PoissonScatterWasmOptions {
   maxHeight?: number;
   /** Only place points where the mask's slope (rise over run) is at most this, >= 0. */
   maxSlope?: number;
+  /** Optional square variable-density weight grid in `[0, 1]` over the world square. */
+  density?: NumericArray | null;
+  /** Side length of `density` (or sample resolution when using `densityFn`). */
+  densitySide?: number;
+  /** Analytic variable-density callback `(x, z) => weight` in `[0, 1]`. */
+  densityFn?: ((x: number, z: number) => number) | null;
   /** Use the JavaScript copy even when the kernel is loaded. */
   forceJs?: boolean;
 }
@@ -88,20 +102,142 @@ export interface PoissonScatterResult {
   backend: ComputeBackend;
 }
 
+export interface MeshletDagMeshInput {
+  positions: NumericArray;
+  indices: NumericArray;
+  normals?: NumericArray | null;
+  uvs?: NumericArray | null;
+}
+
+export interface BuildMeshletDagOptions {
+  /** Maximum unique vertices per meshlet (16..64, default 64). */
+  maxVerts?: number;
+  /** Maximum triangles per meshlet (16..124, default 124). */
+  maxTris?: number;
+  /** Normal-cone clustering weight (default 0.5). */
+  coneWeight?: number;
+  /** Vertex-attribute QEM weight (default 0.5). */
+  attrWeight?: number;
+  /** Use the pure-JS fallback even when `meshlet.wasm` is loaded. */
+  forceJs?: boolean;
+}
+
+export interface MeshletDagResult {
+  header: Float32Array;
+  boundsMin: Vec3;
+  boundsExtent: number;
+  clusterCount: number;
+  groupCount: number;
+  bvhNodeCount: number;
+  vertexCount: number;
+  lodLevels: number;
+  coarseClusterStart: number;
+  coarseClusterCount: number;
+  leafCount: number;
+  coneCullRatio: number;
+  quantVerts: Uint32Array;
+  meshletVerts: Uint32Array;
+  meshletTris: Uint32Array;
+  descriptors: Uint32Array;
+  descriptorsF32: Float32Array;
+  bvhNodes: Uint32Array;
+  bvhNodesF32: Float32Array;
+  backend: ComputeBackend;
+}
+
+export interface BuildCwbvhOptions {
+  /** SAH histogram bin count (8..32, default 16). */
+  bins?: number;
+  /** Use the pure-JS fallback even when `bvh.wasm` is loaded. */
+  forceJs?: boolean;
+}
+
+export interface CwbvhResult {
+  header: Float32Array;
+  boundsMin: Vec3;
+  boundsMax: Vec3;
+  nodeCount: number;
+  triCount: number;
+  binCount: number;
+  leafCount: number;
+  nodeStrideBytes: number;
+  nodes: Uint32Array;
+  triIndices: Uint32Array;
+  backend: ComputeBackend;
+}
+
+export interface CwbvhRayHit {
+  hit: boolean;
+  t: number;
+  triIndex: number;
+  u: number;
+  v: number;
+  triTests: number;
+  nodeVisits: number;
+}
+
+export interface BlobWorkerHandle {
+  worker: Worker;
+  terminate(): void;
+}
+
 export declare function setWasmBaseUrl(baseUrl: string | null): void;
 export declare function isWasmLoaded(): WasmLoadedStatus;
-export declare function loadTerrainWasm(source?: WasmKernelSource): Promise<WasmKernelExports>;
-export declare function loadSolidWasm(source?: WasmKernelSource): Promise<WasmKernelExports>;
-export declare function loadSpatialWasm(source?: WasmKernelSource): Promise<WasmKernelExports>;
-export declare function loadAllWasm(sources?: { terrain?: WasmKernelSource; solid?: WasmKernelSource; spatial?: WasmKernelSource }): Promise<{
-  terrain: WasmKernelExports;
-  solid: WasmKernelExports;
-  spatial: WasmKernelExports;
+export declare function shrinkWasmArenas(): void;
+export declare function loadTerrainWasm(source?: WasmKernelSource, opts?: WasmLoadOptions): Promise<WasmKernelExports | null>;
+export declare function loadSolidWasm(source?: WasmKernelSource, opts?: WasmLoadOptions): Promise<WasmKernelExports | null>;
+export declare function loadSpatialWasm(source?: WasmKernelSource, opts?: WasmLoadOptions): Promise<WasmKernelExports | null>;
+export declare function loadMeshletWasm(source?: WasmKernelSource, opts?: WasmLoadOptions): Promise<WasmKernelExports | null>;
+export declare function loadBvhWasm(source?: WasmKernelSource, opts?: WasmLoadOptions): Promise<WasmKernelExports | null>;
+export declare function loadAllWasm(sources?: {
+  terrain?: WasmKernelSource;
+  solid?: WasmKernelSource;
+  spatial?: WasmKernelSource;
+  meshlet?: WasmKernelSource;
+  bvh?: WasmKernelSource;
+}): Promise<{
+  terrain: WasmKernelExports | null;
+  solid: WasmKernelExports | null;
+  spatial: WasmKernelExports | null;
+  meshlet: WasmKernelExports | null;
+  bvh: WasmKernelExports | null;
 }>;
 
 /** Hydraulic + thermal erosion of a side x side heightfield. The input is not changed. */
 export declare function erodeHeightfieldWasm(heightfield: NumericArray, side: number, opts?: ErodeHeightfieldOptions): ErodeHeightfieldResult;
 /** Mesh a list of SDF shapes, the same list `sdfFromOps` takes. Throws when the result is empty. */
 export declare function buildSdfMeshWasm(ops: readonly SdfShape[], opts?: BuildSdfMeshWasmOptions): MeshData & { backend: ComputeBackend };
-/** Scatter points at least `minDist` apart, optionally only where a heightfield allows. */
+/** Scatter points at least `minDist` apart, optionally filtered by a heightfield mask and variable density grid/function. */
 export declare function poissonScatterWasm(opts?: PoissonScatterWasmOptions): PoissonScatterResult;
+
+/** Build a Cluster LOD DAG + 8-way group BVH + quantized 16 B/vert & `u8x3` triangles via `gelatin-meshlet` WASM (or JS fallback). */
+export declare function buildMeshletDagWasm(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): MeshletDagResult;
+/** Build a Cluster LOD DAG off-thread inside an inline `Blob` Web Worker (Transferables only, SSR/Node safe fallback). */
+export declare function buildMeshletDagWorker(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): Promise<MeshletDagResult>;
+/** Build a 16–32 bin SAH BLAS collapsed into 8-wide 80-byte CWBVH GPU nodes via `gelatin-bvh` WASM (or JS fallback). */
+export declare function buildCwbvhWasm(meshOrInputs: MeshData | Pick<MeshletDagMeshInput, 'positions' | 'indices'>, opts?: BuildCwbvhOptions): CwbvhResult;
+/** Trace a ray against a built CWBVH BLAS. */
+export declare function traceRayCwbvhWasm(
+  cwbvh: CwbvhResult,
+  meshOrInputs: MeshData | Pick<MeshletDagMeshInput, 'positions' | 'indices'>,
+  origin: Vec3Input,
+  dir: Vec3Input,
+  tMax?: number,
+): CwbvhRayHit;
+
+/** Returns true when browser Web Workers + `Blob` object URLs are available (safe in SSR/Node). */
+export declare function isWorkerSupported(): boolean;
+/** Spawn an inline `Blob` Web Worker from JS source text (zero COOP/COEP, auto-revokes object URL). */
+export declare function createBlobWorker(sourceCode: string, opts?: { type?: 'classic' | 'module'; name?: string }): BlobWorkerHandle | null;
+/** Run a self-contained function inside a one-shot inline `Blob` Worker using Transferables, falling back on main thread when unavailable. */
+export declare function runInBlobWorker<T, R>(fn: (payload: T) => R | Promise<R>, payload: T, transferables?: Transferable[]): Promise<R>;
+
+/** Unpack one 16-byte quantized meshlet vertex into `{ position, normal, uv }`. */
+export declare function unpackQuantizedMeshletVertex(
+  quantVerts: Uint32Array,
+  idx: number,
+  boundsMin: Vec3Input,
+  boundsExtent: number,
+): { position: Vec3; normal: Vec3; uv: Vec2 };
+/** Unpack one packed `u8x3` local meshlet triangle word into `[i0, i1, i2]`. */
+export declare function unpackMeshletTriangle(packedTri: number): [number, number, number];

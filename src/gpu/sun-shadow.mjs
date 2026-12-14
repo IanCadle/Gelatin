@@ -1,4 +1,5 @@
-// Which part of the world the sun's shadow maps cover. WebGPU draws two maps, WebGL 2 only the wide one, from the same numbers.
+// The two cascades of sun shadows: where each sits and the matrix that draws into it.
+// (Extended 8x8 ClipmapDirtyGrid & Dynamic 2D LocalShadowAtlas live in lazy shadow-light-grid.mjs to keep the boot bundle lean.)
 import { clamp, mat4, vec3 } from '../core/index.mjs';
 
 /** The ball around what casts a shadow: `box` is `LiveScene.shadowBox()`, `more` are functions that return `{ center, radius }` or null. */
@@ -18,8 +19,6 @@ export function shadowSphere(box, more = []) {
  */
 export function sunAreas({ center, radius }, eye, target, shadowRange = 0) {
   const ahead = vec3.normalize(vec3.sub(target, eye)), along = (t) => [0, 1, 2].map((k) => eye[k] + ahead[k] * t), distance = Math.max(0.2, vec3.dist(eye, target));
-  // `full` reaches all that casts a shadow and what the camera looks at. `most` is how far the wide map may reach before it gets
-  // too coarse for this distance. Between one and two times that, its centre moves from the scene to the view.
   const full = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4));
   const most = shadowRange > 0 ? Math.max(0.08, shadowRange * 1.4) : clamp(distance * 1.85, 70, 180), wide = shadowRange > 0 ? most : Math.min(full, most);
   const sharp = Math.min(wide * 0.5, shadowRange > 0 ? shadowRange * 0.5 : clamp(distance * 0.6, 10, 38));
@@ -33,7 +32,7 @@ export function sunAreas({ center, radius }, eye, target, shadowRange = 0) {
 
 const VIEW = /* @__PURE__ */ new Float32Array(16), PROJECTION = /* @__PURE__ */ new Float32Array(16);
 
-/** The matrix of one sun shadow map of `size` pixels, moved in whole pixels so that edges do not shimmer. `ortho` is the projection the API wants. */
+/** The matrix of one sun shadow map of `size` pixels, moved in whole texels so edges never shimmer. */
 export function sunMatrix({ center, radius, back, near, far }, sun, size, ortho, out = new Float32Array(16)) {
   mat4.lookAt([0, 1, 2].map((k) => center[k] + sun[k] * back), center, Math.abs(sun[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0], VIEW);
   mat4.multiply(ortho(-radius, radius, -radius, radius, near, far, PROJECTION), VIEW, out);

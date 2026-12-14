@@ -9,8 +9,9 @@ import { readLight } from './scene.mjs';
 export function normalizeLight(given, i) {
   if (!given || given.enabled === false) return null;
   const light = readLight(given, i), dir = light.dir ?? [0, -1, 0], length = Math.hypot(...dir), outerCone = light.outerCone ?? 0.45;
-  return {
-    type: light.type ?? (light.dir ? 'spot' : 'point'),
+  const type = light.type ?? (light.shape ? light.shape : (light.dir ? 'spot' : 'point'));
+  const out = {
+    type,
     color: parseColorLinear(light.color, [1, 0.85, 0.55], `light "${light.id ?? light.name ?? i}" color`),
     intensity: light.intensity ?? 10,
     pos: Array.from(light.pos ?? [0, 5, 0]),
@@ -20,4 +21,19 @@ export function normalizeLight(given, i) {
     outerCone, innerCone: light.innerCone ?? outerCone * 0.65,
     castShadow: Boolean(light.castShadow),
   };
+  if (type === 'rect' || type === 'disk' || type === 'tube' || type === 'area') {
+    const shape = light.shape ?? (type === 'area' ? 'rect' : type);
+    const rawUp = light.up ?? (Math.abs(out.dir[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0]);
+    const upLen = Math.hypot(rawUp[0], rawUp[1], rawUp[2]) || 1;
+    out.shape = shape;
+    out.up = [rawUp[0] / upLen, rawUp[1] / upLen, rawUp[2] / upLen];
+    out.twoSided = Boolean(light.twoSided);
+    if (shape === 'rect') {
+      out.width = light.width ?? 1;
+      out.height = light.height ?? 1;
+    } else if (shape === 'tube') {
+      out.length = light.length ?? 1;
+    }
+  }
+  return out;
 }

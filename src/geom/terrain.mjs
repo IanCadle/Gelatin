@@ -1,17 +1,46 @@
-// @gelatin/engine/geom/terrain — Attribute-rich terrain mesh builder.
+// @gelatin/engine/geom/terrain — Attribute-rich terrain mesh builder with hole/cutout support.
 
 import { clamp, computeBounds } from '../core/index.mjs';
+import { pointInPolygon } from './polygon.mjs';
 import { validateOpts } from './util.mjs';
 
-export const TERRAIN_OPTS = new Set(['size', 'side', 'waterLevel', 'uvTile']);
+export const TERRAIN_OPTS = new Set(['size', 'side', 'waterLevel', 'uvTile', 'holes']);
+
+function buildHoleTester(holes) {
+  if (holes == null) return null;
+  if (typeof holes === 'function') return holes;
+  const list = Array.isArray(holes) ? holes : [holes];
+  if (list.length === 0) return null;
+  const preds = list.map((h, i) => {
+    if (typeof h === 'function') return h;
+    if (Array.isArray(h)) {
+      if (h.length < 3) throw new RangeError(`terrainMesh: polygon hole ${i} requires at least 3 points`);
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      for (const p of h) {
+        const x = p[0], z = p[1];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ && pointInPolygon([x, z], h);
+    }
+    if (h && typeof h === 'object' && Number.isFinite(h.minX) && Number.isFinite(h.maxX) && Number.isFinite(h.minZ) && Number.isFinite(h.maxZ)) {
+      const { minX, maxX, minZ, maxZ } = h;
+      return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+    }
+    throw new TypeError(`terrainMesh: hole ${i} must be a 2D polygon [[x, z], ...], a { minX, maxX, minZ, maxZ } box, or a (x, z) => boolean predicate`);
+  });
+  return (x, z) => {
+    for (let i = 0; i < preds.length; i++) if (preds[i](x, z)) return true;
+    return false;
+  };
+}
 
 /**
  * terrainMesh(heightfield, moisture, curvature, opts)
  * Converts a side x side heightfield into a terrain MeshData with alternating
  * quad diagonals (zero directional shading artifacts), smooth finite-difference
- * normals, and the same four vertex attributes as every other generator:
+ * normals, optional `holes` cutouts, and standard four-channel vertex attributes:
  * curvature, cavity AO (darker in wet, hollow and steep places), wind 0, thickness 1.
- * Without a moisture map, ground near opts.waterLevel counts as wet.
  */
 export function terrainMesh(heightfield, moisture = null, curvature = null, opts = {}) {
   if (!heightfield || typeof heightfield.length !== 'number') {
@@ -23,6 +52,7 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
     side: explicitSide,
     waterLevel = 0,
     uvTile = 12,
+    holes = null,
   } = opts || {};
 
   if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) {
@@ -36,6 +66,7 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
     throw new RangeError(`terrainMesh: heightfield has ${heightfield.length} heights, which is not a ${side} x ${side} square`);
   }
 
+  const inHole = buildHoleTester(holes);
   const vCount = side * side;
   const positions = new Float32Array(vCount * 3);
   const normals = new Float32Array(vCount * 3);
@@ -51,7 +82,6 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
     }
   }
 
-  // Detect if curvature array contains signed values so we map cleanly to 0..1
   let hasNegCurv = false;
   if (curvature && typeof curvature !== 'function') {
     for (let i = 0; i < vCount; i++) {
@@ -95,9 +125,7 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
       uvs[idx * 2] = (ix / (side - 1)) * uvTile;
       uvs[idx * 2 + 1] = (iz / (side - 1)) * uvTile;
 
-      // Finite-difference Laplacian for fallback curvature & concavity AO
       const lap = (hL + hR + hD + hU - 4 * y) / (step * step);
-      // Note: on a ridge (y > neighbors), lap < 0 (convex); in a gully (y < neighbors), lap > 0 (concave)
       const geomConvex = Math.max(0, -lap * step * 0.85);
       const geomConcave = Math.max(0, lap * step * 0.85);
 
@@ -121,7 +149,7 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
         moistVal = clamp(nearWater * 0.7 + clamp(geomConcave, 0, 1) * 0.4, 0, 1);
       }
 
-      const slopeFactor = clamp(1 - ny, 0, 1); // 0 flat, 1 vertical cliff
+      const slopeFactor = clamp(1 - ny, 0, 1);
       const cavityAO = clamp(
         1.0 - moistVal * 0.34 - clamp(geomConcave, 0, 1) * 0.36 - slopeFactor * 0.22,
         0.15,
@@ -136,25 +164,67 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
     }
   }
 
-  // Alternating checkerboard diagonals to eliminate directional ridge artifacts
   const quadCount = (side - 1) * (side - 1);
-  const indices = new Uint32Array(quadCount * 6);
+  let indices = new Uint32Array(quadCount * 6);
   let ptr = 0;
+  const emitTri = (a, b, c) => {
+    if (inHole) {
+      const cx = (positions[a * 3] + positions[b * 3] + positions[c * 3]) / 3;
+      const cz = (positions[a * 3 + 2] + positions[b * 3 + 2] + positions[c * 3 + 2]) / 3;
+      if (inHole(cx, cz)) return;
+    }
+    indices[ptr++] = a; indices[ptr++] = b; indices[ptr++] = c;
+  };
+
   for (let iz = 0; iz < side - 1; iz++) {
     for (let ix = 0; ix < side - 1; ix++) {
       const v00 = iz * side + ix;
       const v10 = v00 + 1;
       const v01 = v00 + side;
       const v11 = v01 + 1;
-      // (+Z) x (+X) = +Y outward
       if (((ix + iz) & 1) === 0) {
-        indices[ptr++] = v00; indices[ptr++] = v01; indices[ptr++] = v11;
-        indices[ptr++] = v00; indices[ptr++] = v11; indices[ptr++] = v10;
+        emitTri(v00, v01, v11);
+        emitTri(v00, v11, v10);
       } else {
-        indices[ptr++] = v00; indices[ptr++] = v01; indices[ptr++] = v10;
-        indices[ptr++] = v10; indices[ptr++] = v01; indices[ptr++] = v11;
+        emitTri(v00, v01, v10);
+        emitTri(v10, v01, v11);
       }
     }
+  }
+
+  if (ptr < indices.length) {
+    // Compact vertices so omitted hole areas leave zero unreferenced vertices
+    const remap = new Int32Array(vCount).fill(-1);
+    let newVC = 0;
+    const outIdx = new Uint32Array(ptr);
+    for (let i = 0; i < ptr; i++) {
+      const old = indices[i];
+      let nv = remap[old];
+      if (nv < 0) { nv = newVC++; remap[old] = nv; }
+      outIdx[i] = nv;
+    }
+    const cPos = new Float32Array(newVC * 3);
+    const cNrm = new Float32Array(newVC * 3);
+    const cUv = new Float32Array(newVC * 2);
+    const cAttr = new Float32Array(newVC * 4);
+    for (let old = 0; old < vCount; old++) {
+      const nv = remap[old];
+      if (nv < 0) continue;
+      cPos[nv * 3] = positions[old * 3]; cPos[nv * 3 + 1] = positions[old * 3 + 1]; cPos[nv * 3 + 2] = positions[old * 3 + 2];
+      cNrm[nv * 3] = normals[old * 3]; cNrm[nv * 3 + 1] = normals[old * 3 + 1]; cNrm[nv * 3 + 2] = normals[old * 3 + 2];
+      cUv[nv * 2] = uvs[old * 2]; cUv[nv * 2 + 1] = uvs[old * 2 + 1];
+      cAttr[nv * 4] = attributes[old * 4]; cAttr[nv * 4 + 1] = attributes[old * 4 + 1]; cAttr[nv * 4 + 2] = attributes[old * 4 + 2]; cAttr[nv * 4 + 3] = attributes[old * 4 + 3];
+    }
+    return {
+      positions: cPos,
+      normals: cNrm,
+      uvs: cUv,
+      attributes: cAttr,
+      indices: outIdx,
+      bounds: computeBounds(cPos),
+      vertexCount: newVC,
+      indexCount: ptr,
+    };
   }
 
   return {

@@ -13,6 +13,7 @@ import {
 const SUPPORTED_EXTENSIONS = Object.freeze([
   'KHR_mesh_quantization',
   'EXT_meshopt_compression',
+  'KHR_meshopt_compression',
   'KHR_texture_basisu',
   'EXT_texture_webp',
   'EXT_texture_avif',
@@ -25,7 +26,14 @@ const SUPPORTED_EXTENSIONS = Object.freeze([
   'KHR_materials_anisotropy',
   'KHR_materials_dispersion',
   'KHR_materials_pbrSpecularGlossiness',
+  'KHR_materials_sheen',
+  'KHR_materials_specular',
+  'KHR_materials_iridescence',
+  'KHR_materials_variants',
+  'KHR_materials_diffuse_transmission',
   'KHR_lights_punctual',
+  'KHR_node_visibility',
+  'KHR_animation_pointer',
   'EXT_mesh_gpu_instancing',
   'KHR_texture_transform',
 ]);
@@ -103,125 +111,28 @@ function convertIndicesForMode(rawIndices, vertexCount, mode) {
   return null;
 }
 
-// Compute flat face normals per glTF 2.0 section 3.7.2.1 when NORMAL is omitted.
-// Preserves original vertex/index layout when all faces sharing a vertex have the same normal
-// (e.g. coplanar quads/strips); un-indexes only when shared vertices have conflicting face normals.
-function generateFlatNormals(positions, indices, extraAttrs, morphTargets, spend) {
+// Compute area-weighted unit fallback normals without un-indexing when NORMAL is omitted.
+// Triangle primitives without NORMAL are flagged `flatShaded: true, hasNormals: false` so GPU shaders
+// can derive flat face normals via dpdx/dpdy without tripling vertex buffers.
+function computeFallbackNormals(positions, indices) {
   const vertexCount = (positions.length / 3) | 0;
-  const triCount = (indices.length / 3) | 0;
-  const faceNormals = new Float32Array(triCount * 3);
-  const faceValid = new Uint8Array(triCount);
-  const vertNormal = new Float32Array(vertexCount * 3);
-  const vertHasNormal = new Uint8Array(vertexCount);
-  let needsUnindex = false;
-
-  for (let t = 0; t < triCount; t++) {
-    const i0 = indices[t * 3];
-    const i1 = indices[t * 3 + 1];
-    const i2 = indices[t * 3 + 2];
-    const p0 = i0 * 3, p1 = i1 * 3, p2 = i2 * 3;
-    const e1x = positions[p1] - positions[p0];
-    const e1y = positions[p1 + 1] - positions[p0 + 1];
-    const e1z = positions[p1 + 2] - positions[p0 + 2];
-    const e2x = positions[p2] - positions[p0];
-    const e2y = positions[p2 + 1] - positions[p0 + 1];
-    const e2z = positions[p2 + 2] - positions[p0 + 2];
-    const cx = e1y * e2z - e1z * e2y;
-    const cy = e1z * e2x - e1x * e2z;
-    const cz = e1x * e2y - e1y * e2x;
-    const len = Math.hypot(cx, cy, cz);
-    if (len > 0) {
-      const inv = 1 / len;
-      const nx = cx * inv, ny = cy * inv, nz = cz * inv;
-      faceNormals[t * 3] = nx;
-      faceNormals[t * 3 + 1] = ny;
-      faceNormals[t * 3 + 2] = nz;
-      faceValid[t] = 1;
-      for (let c = 0; c < 3; c++) {
-        const vi = indices[t * 3 + c];
-        if (!vertHasNormal[vi]) {
-          vertHasNormal[vi] = 1;
-          vertNormal[vi * 3] = nx;
-          vertNormal[vi * 3 + 1] = ny;
-          vertNormal[vi * 3 + 2] = nz;
-        } else if (!needsUnindex) {
-          const dot = vertNormal[vi * 3] * nx + vertNormal[vi * 3 + 1] * ny + vertNormal[vi * 3 + 2] * nz;
-          if (dot < 0.9999) needsUnindex = true;
-        }
-      }
-    } else {
-      faceNormals[t * 3] = 0;
-      faceNormals[t * 3 + 1] = 1;
-      faceNormals[t * 3 + 2] = 0;
-    }
+  const normals = new Float32Array(vertexCount * 3);
+  for (let t = 0; t + 2 < indices.length; t += 3) {
+    const p0 = indices[t] * 3, p1 = indices[t + 1] * 3, p2 = indices[t + 2] * 3;
+    const e1x = positions[p1] - positions[p0], e1y = positions[p1 + 1] - positions[p0 + 1], e1z = positions[p1 + 2] - positions[p0 + 2];
+    const e2x = positions[p2] - positions[p0], e2y = positions[p2 + 1] - positions[p0 + 1], e2z = positions[p2 + 2] - positions[p0 + 2];
+    const cx = e1y * e2z - e1z * e2y, cy = e1z * e2x - e1x * e2z, cz = e1x * e2y - e1y * e2x;
+    normals[p0] += cx; normals[p0 + 1] += cy; normals[p0 + 2] += cz;
+    normals[p1] += cx; normals[p1 + 1] += cy; normals[p1 + 2] += cz;
+    normals[p2] += cx; normals[p2 + 1] += cy; normals[p2 + 2] += cz;
   }
-
-  if (!needsUnindex) {
-    for (let v = 0; v < vertexCount; v++) {
-      if (!vertHasNormal[v]) {
-        vertNormal[v * 3] = 0;
-        vertNormal[v * 3 + 1] = 1;
-        vertNormal[v * 3 + 2] = 0;
-      }
-    }
-    return { positions, normals: vertNormal, indices, extraAttrs, morphTargets };
+  for (let v = 0; v < vertexCount; v++) {
+    const o = v * 3;
+    const len = Math.hypot(normals[o], normals[o + 1], normals[o + 2]);
+    if (len > 0) { const inv = 1 / len; normals[o] *= inv; normals[o + 1] *= inv; normals[o + 2] *= inv; }
+    else normals[o + 1] = 1;
   }
-
-  const newVertCount = triCount * 3;
-  const floatsPerVertex = 24 + (morphTargets?.length ?? 0) * 9; // all attributes, at most
-  spend(newVertCount * floatsPerVertex * 4, 'Giving every face of a mesh without normals its own vertices');
-  const remapFloat = (arr, stride) => {
-    if (!arr) return null;
-    const out = new Float32Array(newVertCount * stride);
-    for (let i = 0; i < newVertCount; i++) {
-      const s = indices[i] * stride;
-      const d = i * stride;
-      for (let k = 0; k < stride; k++) out[d + k] = arr[s + k];
-    }
-    return out;
-  };
-  const remapU16 = (arr, stride) => {
-    if (!arr) return null;
-    const out = new Uint16Array(newVertCount * stride);
-    for (let i = 0; i < newVertCount; i++) {
-      const s = indices[i] * stride;
-      const d = i * stride;
-      for (let k = 0; k < stride; k++) out[d + k] = arr[s + k];
-    }
-    return out;
-  };
-
-  const newPositions = remapFloat(positions, 3);
-  const newNormals = new Float32Array(newVertCount * 3);
-  const newIndices = new Uint32Array(newVertCount);
-  for (let t = 0; t < triCount; t++) {
-    const nx = faceNormals[t * 3], ny = faceNormals[t * 3 + 1], nz = faceNormals[t * 3 + 2];
-    for (let c = 0; c < 3; c++) {
-      const vi = t * 3 + c;
-      newIndices[vi] = vi;
-      newNormals[vi * 3] = nx;
-      newNormals[vi * 3 + 1] = ny;
-      newNormals[vi * 3 + 2] = nz;
-    }
-  }
-
-  const colorStride = extraAttrs.colorsIn && vertexCount > 0
-    ? Math.max(3, Math.round(extraAttrs.colorsIn.length / vertexCount))
-    : 4;
-  const newExtra = {
-    uvsIn: remapFloat(extraAttrs.uvsIn, 2),
-    uvs1In: remapFloat(extraAttrs.uvs1In, 2),
-    tangentsIn: remapFloat(extraAttrs.tangentsIn, 4),
-    jointsIn: remapU16(extraAttrs.jointsIn, 4),
-    weightsIn: remapFloat(extraAttrs.weightsIn, 4),
-    colorsIn: remapFloat(extraAttrs.colorsIn, colorStride),
-  };
-
-  const newTargets = morphTargets
-    ? morphTargets.map((t) => Object.fromEntries(Object.entries(t).map(([name, deltas]) => [name, remapFloat(deltas, 3)])))
-    : null;
-
-  return { positions: newPositions, normals: newNormals, indices: newIndices, extraAttrs: newExtra, morphTargets: newTargets };
+  return normals;
 }
 
 // What one scene object costs against the decoded size limit: a few bytes of JSON can ask for millions.
@@ -243,6 +154,49 @@ export const HANDLED_MATERIAL_EXTS = new Set([
 // A material has one texture transform and one wrap mode, taken from the first of these it has.
 const DRAWN_TEXTURES = ['baseColorTexture', 'metallicRoughnessTexture', 'normalTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture'];
 const WRAP_REPEAT = 10497;
+
+// Ratified extended PBR extensions normalized inside `material.extensions` (keeping top-level keys within MATERIAL_KEYS).
+const STRUCTURED_MATERIAL_EXTS = {
+  KHR_materials_sheen: {
+    factors: { sheenColorFactor: [0, 0, 0], sheenRoughnessFactor: 0 },
+    textures: ['sheenColorTexture', 'sheenRoughnessTexture'],
+  },
+  KHR_materials_specular: {
+    factors: { specularFactor: 1, specularColorFactor: [1, 1, 1] },
+    textures: ['specularTexture', 'specularColorTexture'],
+  },
+  KHR_materials_iridescence: {
+    factors: { iridescenceFactor: 0, iridescenceIor: 1.3, iridescenceThicknessMinimum: 100, iridescenceThicknessMaximum: 400 },
+    textures: ['iridescenceTexture', 'iridescenceThicknessTexture'],
+  },
+  KHR_materials_diffuse_transmission: {
+    factors: { diffuseTransmissionFactor: 0, diffuseTransmissionColorFactor: [1, 1, 1] },
+    textures: ['diffuseTransmissionTexture', 'diffuseTransmissionColorTexture'],
+  },
+};
+
+function resolveTextureSlot(ref, textures, id, warnOnce, keepTransform) {
+  if (ref?.index === undefined) return null;
+  const tex = textures[ref.index];
+  if (!tex) warnOnce(`missing_texture_${ref.index}`, `Material "${id}" uses texture[${ref.index}], which is not in the file.`);
+  const xf = ref.extensions?.KHR_texture_transform;
+  const texCoord = xf?.texCoord ?? ref.texCoord ?? 0;
+  if (texCoord > 1) {
+    warnOnce('texcoord_high', `Material "${id}" uses texture coordinate set ${texCoord}; only sets 0 (mesh.uvs) and 1 (mesh.uvs1) are kept.`);
+  }
+  const slotObj = {
+    index: ref.index,
+    texCoord,
+    ...(ref.scale !== undefined ? { scale: ref.scale } : {}),
+    ...(ref.strength !== undefined ? { strength: ref.strength } : {}),
+    ...(tex ? { textureName: tex.name, mimeType: tex.mimeType } : {}),
+  };
+  const uvTransform = xf
+    ? { offset: [...(xf.offset ?? [0, 0])], scale: [...(xf.scale ?? [1, 1])], rotation: xf.rotation ?? 0 }
+    : null;
+  if (keepTransform && uvTransform) slotObj.uvTransform = uvTransform;
+  return { slotObj, tex, uvTransform };
+}
 
 function parseMaterial(glMat, idx, textures, warnOnce) {
   const pbr = glMat.pbrMetallicRoughness ?? {};
@@ -294,25 +248,12 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   };
   let first = null;
   for (const slot of DRAWN_TEXTURES) {
-    const ref = sources[slot];
-    if (ref?.index === undefined) continue;
-    const tex = textures[ref.index];
-    if (!tex) warnOnce(`missing_texture_${ref.index}`, `Material "${id}" uses texture[${ref.index}], which is not in the file.`);
-    const xf = ref.extensions?.KHR_texture_transform;
-    const texCoord = xf?.texCoord ?? ref.texCoord ?? 0;
-    if (texCoord > 1) {
-      warnOnce('texcoord_high', `Material "${id}" uses texture coordinate set ${texCoord}; only sets 0 (mesh.uvs) and 1 (mesh.uvs1) are kept.`);
-    }
+    const resolved = resolveTextureSlot(sources[slot], textures, id, warnOnce, false);
+    if (!resolved) continue;
+    const { slotObj, tex } = resolved;
+    mat[slot] = slotObj;
 
-    mat[slot] = {
-      index: ref.index,
-      texCoord,
-      ...(ref.scale !== undefined ? { scale: ref.scale } : {}),
-      ...(ref.strength !== undefined ? { strength: ref.strength } : {}),
-      ...(tex ? { textureName: tex.name, mimeType: tex.mimeType } : {}),
-    };
-
-    const uvTransform = { offset: [...(xf?.offset ?? [0, 0])], scale: [...(xf?.scale ?? [1, 1])], rotation: xf?.rotation ?? 0 };
+    const uvTransform = resolved.uvTransform ?? { offset: [0, 0], scale: [1, 1], rotation: 0 };
     const wrap = [tex?.sampler?.wrapS ?? WRAP_REPEAT, tex?.sampler?.wrapT ?? WRAP_REPEAT];
     const placed = JSON.stringify(uvTransform);
     if (!first) {
@@ -337,18 +278,41 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     warnOnce('specgloss_tex', `Material "${id}" uses a specular-glossiness texture, which is not drawn; its factors are converted to metallic-roughness.`);
   }
 
-  // What nothing draws stays in glTF form: whole unknown extensions, and the extra textures of known ones.
+  // Extended PBR extensions & extra texture slots (clearcoat*, thicknessTexture, anisotropyTexture, sheen, specular, iridescence, diffuse_transmission).
   for (const [name, raw] of Object.entries(ext)) {
     const value = raw ?? {};
+    const spec = STRUCTURED_MATERIAL_EXTS[name];
+    if (spec) {
+      const parsed = {};
+      for (const [k, def] of Object.entries(spec.factors)) {
+        const v = value[k];
+        parsed[k] = Array.isArray(def)
+          ? [...numberList(v ?? def, def.length, `Material "${id}" ${k}`)]
+          : (v ?? def);
+      }
+      for (const tKey of spec.textures) {
+        const res = resolveTextureSlot(value[tKey], textures, id, warnOnce, true);
+        if (res) parsed[tKey] = res.slotObj;
+      }
+      (mat.extensions ??= {})[name] = parsed;
+      continue;
+    }
     const known = HANDLED_MATERIAL_EXTS.has(name);
-    const rest = known
-      ? Object.fromEntries(Object.entries(value).filter(([k]) => k.endsWith('Texture') && !(k in mat) && !name.endsWith('SpecularGlossiness')))
-      : value;
-    if (known && Object.keys(rest).length === 0) continue;
-    (mat.extensions ??= {})[name] = rest;
-    warnOnce(`mat_ext_${name}`, known
-      ? `Material "${id}" uses ${Object.keys(rest).join(', ')} of ${name}, which is not drawn; it is kept in material.extensions.`
-      : `Material extension "${name}" is not drawn; it is kept in material.extensions.`);
+    if (known) {
+      const rest = {};
+      if (!name.endsWith('SpecularGlossiness')) {
+        for (const [k, v] of Object.entries(value)) {
+          if (!k.endsWith('Texture') || (k in mat)) continue;
+          const res = resolveTextureSlot(v, textures, id, warnOnce, true);
+          if (res) rest[k] = res.slotObj;
+        }
+      }
+      if (Object.keys(rest).length === 0) continue;
+      (mat.extensions ??= {})[name] = rest;
+      continue;
+    }
+    (mat.extensions ??= {})[name] = value;
+    warnOnce(`mat_ext_${name}`, `Material extension "${name}" is not drawn; it is kept in material.extensions.`);
   }
   return mat;
 }
@@ -481,12 +445,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       );
     } else if (mimeType === 'image/ktx2' || isKTX2(bytes)) {
       entry.mimeType = 'image/ktx2';
-      const ktx2 = parseKTX2Sync(bytes);
-      entry.width = ktx2.width;
-      entry.height = ktx2.height;
-      entry.srgb = ktx2.srgb;
-      entry.ktx2 = ktx2;
-      if (ktx2.rgba) entry.rgba = ktx2.rgba;
+      applyKtx2ToImage(entry, parseKTX2Sync(bytes));
     }
 
     return entry;
@@ -494,15 +453,6 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   const glTextures = json.textures ?? [];
   const samplers = json.samplers ?? [];
-  const attachImageFields = (target, img) => {
-    if (!img) return target;
-    if (img.width) target.width = img.width;
-    if (img.height) target.height = img.height;
-    if (img.rgba) target.rgba = img.rgba;
-    if (img.srgb !== undefined) target.srgb = img.srgb;
-    if (img.ktx2) target.ktx2 = img.ktx2;
-    return target;
-  };
 
   let textures;
   if (glTextures.length > 0) {
@@ -536,8 +486,12 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     }, img));
   }
 
-  // 3. Parse PBR Metallic-Roughness materials (+ KHR extensions)
+  // 3. Parse PBR Metallic-Roughness materials (+ KHR extensions & KHR_materials_variants)
   const materials = (json.materials ?? []).map((m, i) => parseMaterial(m, i, textures, warnOnce));
+  const materialVariants = (json.extensions?.KHR_materials_variants?.variants ?? []).map((v, i) => ({
+    index: i,
+    name: v?.name ?? `variant_${i}`,
+  }));
 
   let defaultMaterialIndex = null;
   function getDefaultMaterialIndex() {
@@ -688,29 +642,14 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         });
       }
 
-      // When NORMAL is omitted on triangles, generate flat face normals per glTF 2.0 spec 3.7.2.1
+      // When NORMAL is omitted, preserve original indexing (no 3x un-indexing) and flag flatShaded for dpdx/dpdy shaders.
+      const hasNormals = Boolean(normalsIn);
+      const flatShaded = !hasNormals && topo.isTriangle && indices.length >= 3;
       let normals;
       if (normalsIn) {
         normals = normalsIn;
-      } else if (topo.isTriangle && indices.length >= 3) {
-        const flat = generateFlatNormals(
-          positions,
-          indices,
-          { uvsIn, uvs1In, tangentsIn, jointsIn, weightsIn, colorsIn },
-          morphTargets,
-          reader.spend,
-        );
-        positions = flat.positions;
-        normals = flat.normals;
-        indices = flat.indices;
-        uvsIn = flat.extraAttrs.uvsIn;
-        uvs1In = flat.extraAttrs.uvs1In;
-        tangentsIn = flat.extraAttrs.tangentsIn;
-        jointsIn = flat.extraAttrs.jointsIn;
-        weightsIn = flat.extraAttrs.weightsIn;
-        colorsIn = flat.extraAttrs.colorsIn;
-        morphTargets = flat.morphTargets;
-        vertexCount = (positions.length / 3) | 0;
+      } else if (flatShaded) {
+        normals = computeFallbackNormals(positions, indices);
       } else {
         normals = new Float32Array(vertexCount * 3);
         for (let v = 0; v < vertexCount; v++) normals[v * 3 + 1] = 1;
@@ -744,6 +683,8 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         vertexCount,
         indexCount: indices.length,
       };
+      if (!hasNormals) meshData.hasNormals = false;
+      if (flatShaded) meshData.flatShaded = true;
       if (!topo.isTriangle) {
         meshData.topology = topo.topology;
       }
@@ -759,10 +700,18 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         if (defaultWeights) meshData.morphWeights = new Float32Array(defaultWeights);
       }
 
+      const rawMappings = prim.extensions?.KHR_materials_variants?.mappings;
+      const variantMappings = Array.isArray(rawMappings)
+        ? rawMappings
+          .filter((m) => m && m.material !== undefined && Array.isArray(m.variants))
+          .map((m) => ({ materialIndex: m.material, variants: [...m.variants] }))
+        : null;
+
       primitives.push({
         primitiveIndex: pi,
         materialIndex,
         mesh: meshData,
+        ...(variantMappings?.length ? { variantMappings } : {}),
       });
     }
 
@@ -823,6 +772,8 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       meshIndex: glNode.mesh ?? null,
       skinIndex: glNode.skin ?? null,
       camera: glNode.camera ?? null,
+      visible: glNode.extensions?.KHR_node_visibility?.visible !== false,
+      worldVisible: true,
       weights: glNode.weights ? Float32Array.from(numberList(glNode.weights, null, `glTF node[${i}] weights`)) : null,
       extensions: glNode.extensions ?? null,
       extras: glNode.extras ?? null,
@@ -831,8 +782,13 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   for (const i of nodeOrder) {
     const node = nodes[i];
-    if (node.parent < 0) node.worldMatrix.set(node.localMatrix);
-    else mat4.multiply(nodes[node.parent].worldMatrix, node.localMatrix, node.worldMatrix);
+    if (node.parent < 0) {
+      node.worldMatrix.set(node.localMatrix);
+      node.worldVisible = node.visible;
+    } else {
+      mat4.multiply(nodes[node.parent].worldMatrix, node.localMatrix, node.worldMatrix);
+      node.worldVisible = nodes[node.parent].worldVisible && node.visible;
+    }
     checkFinite(node.worldMatrix, `glTF node[${i}] ("${node.name}") transform`);
     for (const [kind, index, list] of [['mesh', node.meshIndex, json.meshes], ['skin', node.skinIndex, json.skins]]) {
       if (index !== null && !list?.[index]) warnOnce(`node_${kind}_${index}`, `Node "${node.name}" uses ${kind}[${index}], which is not in the file.`);
@@ -917,13 +873,31 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     clipNames.add(name);
 
     const tracks = [];
+    const pointerTracks = [];
     (glAnim.channels ?? []).forEach((ch, ci) => {
       const where = `glTF animation "${name}" channel[${ci}]`;
-      const node = nodes[ch.target?.node];
       const path = ch.target?.path;
       const sampler = glAnim.samplers?.[ch.sampler];
+      const pointer = path === 'pointer' ? ch.target?.extensions?.KHR_animation_pointer?.pointer : null;
+      if (typeof pointer === 'string' && pointer.length > 0 && sampler) {
+        const times = reader.readFloat32(sampler.input, ['SCALAR'], `${where} input`);
+        const values = reader.readFloat32(sampler.output, ['SCALAR', 'VEC2', 'VEC3', 'VEC4'], `${where} output`);
+        const interpolation = String(sampler.interpolation ?? 'LINEAR').toUpperCase();
+        const keys = times.length * (interpolation === 'CUBICSPLINE' ? 3 : 1);
+        const stride = keys > 0 ? Math.max(1, Math.round(values.length / keys)) : 1;
+        const segments = pointer.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+        pointerTracks.push({ pointer, segments, path: 'pointer', interpolation, times, values, stride });
+        // Also promote standard /nodes/<idx>/(translation|rotation|scale|weights) pointers to playable tracks.
+        if (segments.length === 3 && segments[0] === 'nodes' && ['translation', 'rotation', 'scale', 'weights'].includes(segments[2])) {
+          const pNode = nodes[Number(segments[1])];
+          if (pNode) {
+            tracks.push({ target: pNode.name, targetNode: pNode.index, path: segments[2], interpolation, times, values });
+          }
+        }
+        return;
+      }
+      const node = nodes[ch.target?.node];
       if (!node || !sampler || !['translation', 'rotation', 'scale', 'weights'].includes(path)) {
-        // Channels without a node belong to extensions such as KHR_animation_pointer.
         warnOnce(`anim_${ai}_${path}`, `Skipping ${where}: it needs a node, a sampler and a known path (node ${ch.target?.node}, sampler ${ch.sampler}, path "${path}").`);
         return;
       }
@@ -936,7 +910,14 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         values: reader.readFloat32(sampler.output, [{ rotation: 'VEC4', weights: 'SCALAR' }[path] ?? 'VEC3'], `${where} output`),
       });
     });
-    return { index: ai, ...createAnimationClip(name, tracks) };
+    const clip = { index: ai, ...createAnimationClip(name, tracks) };
+    if (pointerTracks.length > 0) {
+      clip.pointerTracks = pointerTracks;
+      for (const pt of pointerTracks) {
+        if (pt.times.length > 0) clip.duration = Math.max(clip.duration, pt.times[pt.times.length - 1]);
+      }
+    }
+    return clip;
   });
 
   // 8. Parse optional KHR_lights_punctual and Cameras
@@ -957,7 +938,10 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   const activeSceneDef = glScenes[defaultSceneIdx] ?? glScenes[0];
   // Without opts.environment the viewer picks the surroundings.
-  const scene = Object.assign(createScene(opts.environment ?? null, { materials }), { skins, animations, textures, images, nodes });
+  const scene = Object.assign(createScene(opts.environment ?? null, { materials }), {
+    skins, animations, textures, images, nodes,
+    ...(materialVariants.length > 0 ? { materialVariants } : {}),
+  });
 
   const usedObjIds = new Set();
   function allocUniqueId(base) {
@@ -1010,6 +994,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
           pos: [wm[12], wm[13], wm[14]],
           dir: [dir[0] / dirLen, dir[1] / dirLen, dir[2] / dirLen],
           ...(def.type === 'spot' ? { innerCone: def.spot?.innerConeAngle ?? 0, outerCone: def.spot?.outerConeAngle ?? Math.PI / 4 } : {}),
+          ...(!node.worldVisible ? { enabled: false } : {}),
           nodeIndex: nodeIdx,
         });
       }
@@ -1101,14 +1086,19 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
                 const scatterId = allocUniqueId(
                   glMesh.primitives.length > 1 ? `${node.name}_scatter_${pi}` : `${node.name}_scatter`,
                 );
-                scene.addScatter(scatterId, prim.mesh, prim.materialIndex, compact32, instCount, {
+                const scatter = scene.addScatter(scatterId, prim.mesh, prim.materialIndex, compact32, instCount, {
                   nodeIndex: nodeIdx,
+                  visible: node.worldVisible,
                   instanceTransforms: {
                     translations: worldTranslations,
                     rotations: worldRotations,
                     scales: worldScales,
                   },
                 });
+                if (prim.variantMappings) {
+                  scatter.variantMappings = prim.variantMappings;
+                  scatter.defaultMaterialIndex = prim.materialIndex;
+                }
               }
             } else {
               // Non-uniform or negative per-instance scales require full 4x4 matrices (GPU auto-instances them)
@@ -1120,12 +1110,17 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
                   const entry = scene.add(objId, prim.mesh, prim.materialIndex, {
                     name: baseName,
                     matrix: worldMatricesList[k],
+                    visible: node.worldVisible,
                     nodeIndex: nodeIdx,
                     meshIndex: node.meshIndex,
                     primitiveIndex: prim.primitiveIndex,
                     morphWeights: node.weights ?? prim.mesh.morphWeights,
                   });
                   entry.instanceMatrix = instanceMatrices[k];
+                  if (prim.variantMappings) {
+                    entry.variantMappings = prim.variantMappings;
+                    entry.defaultMaterialIndex = prim.materialIndex;
+                  }
                 }
               }
             }
@@ -1140,15 +1135,20 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
               : node.worldMatrix.slice();
             const baseName = glMesh.primitives.length > 1 ? `${node.name}_p${pi}` : node.name;
             const objId = allocUniqueId(baseName);
-            scene.add(objId, skin ? withJointsOf(skin, prim.mesh) : prim.mesh, prim.materialIndex, {
+            const entry = scene.add(objId, skin ? withJointsOf(skin, prim.mesh) : prim.mesh, prim.materialIndex, {
               name: baseName,
               matrix: placement,
+              visible: node.worldVisible,
               nodeIndex: nodeIdx,
               meshIndex: node.meshIndex,
               primitiveIndex: prim.primitiveIndex,
               skinIndex: skin?.index,
               morphWeights: node.weights ?? prim.mesh.morphWeights,
             });
+            if (prim.variantMappings) {
+              entry.variantMappings = prim.variantMappings;
+              entry.defaultMaterialIndex = prim.materialIndex;
+            }
           }
         }
       }
@@ -1162,12 +1162,29 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   if (activeSceneDef?.nodes) numberList(activeSceneDef.nodes, null, 'glTF scene nodes').forEach(collectSceneRoot);
 
+  const applyMaterialVariant = (variant) => {
+    const targetIdx = variant == null
+      ? -1
+      : (typeof variant === 'number' ? variant : materialVariants.findIndex((v) => v.name === variant));
+    for (const item of [...scene.objects, ...scene.scatterLayers]) {
+      if (!item.variantMappings) continue;
+      const hit = targetIdx >= 0 ? item.variantMappings.find((m) => m.variants.includes(targetIdx)) : null;
+      const nextIdx = hit ? hit.materialIndex : item.defaultMaterialIndex;
+      if (nextIdx === undefined || !scene.materials[nextIdx]) continue;
+      item.materialIndex = nextIdx;
+      item.material = scene.materials[nextIdx];
+    }
+    return targetIdx;
+  };
+
   return {
     asset: json.asset ?? { version: '2.0' },
     scene,
     objects: scene.objects,
     meshes,
     materials: scene.materials,
+    materialVariants,
+    applyMaterialVariant,
     nodes,
     skins,
     animations,
@@ -1183,6 +1200,47 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
   };
 }
 
+function applyKtx2ToImage(img, ktx2) {
+  img.width = ktx2.width;
+  img.height = ktx2.height;
+  img.srgb = ktx2.srgb;
+  img.gpuFormat = ktx2.gpuFormat;
+  img.compressed = Boolean(ktx2.compressed);
+  img.ktx2 = ktx2;
+  if (ktx2.rgba) img.rgba = ktx2.rgba;
+  if (ktx2.hdr) {
+    img.hdr = true;
+    img.floatData = ktx2.floatData;
+    img.float32 = ktx2.float32;
+    if (ktx2.float16) img.float16 = ktx2.float16;
+    if (ktx2.rawFloat16) img.rawFloat16 = ktx2.rawFloat16;
+  }
+  if (ktx2.compressed && !ktx2.needsTranscoder && ktx2.mipLevels?.length > 0) {
+    img.mipLevels = ktx2.mipLevels;
+    img.compressedData = ktx2.mipLevels[0].data;
+  } else {
+    delete img.mipLevels;
+    delete img.compressedData;
+  }
+}
+
+function attachImageFields(target, img) {
+  if (!img) return target;
+  for (const k of ['width', 'height', 'rgba', 'srgb', 'gpuFormat', 'compressed', 'hdr', 'floatData', 'float32', 'float16', 'rawFloat16', 'mipLevels', 'compressedData', 'ktx2']) {
+    if (img[k] !== undefined) target[k] = img[k];
+    else if (k === 'mipLevels' || k === 'compressedData') delete target[k];
+  }
+  return target;
+}
+
+function ktx2NeedsAsync(ktx2, opts) {
+  if (!ktx2 || ktx2.rgba) return false;
+  const sc = ktx2.supercompressionScheme;
+  if (sc === KTX2_SUPERCOMPRESSION.ZLIB || sc === KTX2_SUPERCOMPRESSION.ZSTANDARD || sc === KTX2_SUPERCOMPRESSION.BASIS_LZ) return true;
+  if (ktx2.basisFormat !== null) return true;
+  return Boolean((ktx2.needsTranscoder || ktx2.compressed) && typeof opts.ktx2Transcoder === 'function');
+}
+
 function gltfNeedsAsyncDecode(json, assetOrNull, opts) {
   if (typeof opts.dracoDecoder === 'function') {
     for (const m of (json.meshes ?? [])) {
@@ -1193,43 +1251,43 @@ function gltfNeedsAsyncDecode(json, assetOrNull, opts) {
   }
   if (assetOrNull) {
     for (const img of assetOrNull.images) {
-      if (!img.rgba && img.ktx2) {
-        if (img.ktx2.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) return true;
-        if ((img.ktx2.needsTranscoder || img.ktx2.compressed) && typeof opts.ktx2Transcoder === 'function') return true;
-      }
+      if (ktx2NeedsAsync(img.ktx2, opts)) return true;
     }
   }
   return false;
 }
 
 async function decodeAsyncKtx2Images(asset, opts) {
-  for (const img of asset.images) {
-    if (!img.ktx2 || img.rgba) continue;
+  const jobs = asset.images.filter((img) => ktx2NeedsAsync(img.ktx2, opts));
+  await Promise.all(jobs.map(async (img) => {
     const decoded = await parseKTX2(img.ktx2.bytes, opts);
-    Object.assign(img, { width: decoded.width, height: decoded.height, srgb: decoded.srgb, ktx2: decoded });
-    if (decoded.rgba) img.rgba = decoded.rgba;
-  }
+    applyKtx2ToImage(img, decoded);
+  }));
   return finishKtx2Images(asset);
 }
 
-// Hands decoded pixels to the textures. An image that is still compressed has no `bytes`: they are
-// not a picture a browser can decode, and stay available as `ktx2.bytes`.
+// Hands decoded pixels, HDR floats, or native GPU compressed block data to textures.
+// Only warns when a KTX2 has neither decoded pixels/floats nor ready GPU compressed blocks.
 function finishKtx2Images(asset) {
-  const compressed = [];
+  const dropped = [];
   for (const img of asset.images) {
     if (!img.ktx2) continue;
+    const hasGpuCompressed = Boolean(img.ktx2.compressed && img.ktx2.gpuFormat && !img.ktx2.needsTranscoder && img.ktx2.mipLevels?.length > 0);
     if (!img.rgba) {
+      // Raw KTX2 bytes are not browser-decodable as PNG/JPEG; keep original container bytes on `img.ktx2.bytes`.
       img.bytes = null;
-      compressed.push(`"${img.name}" (${img.ktx2.basisFormat ?? img.ktx2.gpuFormat ?? `vkFormat=${img.ktx2.vkFormat}`})`);
+      if (!img.floatData && !hasGpuCompressed) {
+        dropped.push(`"${img.name}" (${img.ktx2.basisFormat ?? img.ktx2.gpuFormat ?? `vkFormat=${img.ktx2.vkFormat}`})`);
+      }
     }
     for (const tex of asset.textures) {
       if (tex.imageIndex !== img.index) continue;
-      const { width, height, srgb, ktx2, bytes, rgba } = img;
-      Object.assign(tex, { width, height, srgb, ktx2, bytes }, rgba ? { rgba } : {});
+      tex.bytes = img.bytes;
+      attachImageFields(tex, img);
     }
   }
-  if (compressed.length > 0) {
-    const msg = `${compressed.length} KTX2 image(s) have no decoded pixels and will not show: ${compressed.slice(0, 3).join(', ')}${compressed.length > 3 ? ', ...' : ''}. Load the file with \`await loadGLB(file, { ktx2Transcoder })\`.`;
+  if (dropped.length > 0) {
+    const msg = `${dropped.length} KTX2 image(s) have no decoded pixels or GPU compressed blocks: ${dropped.slice(0, 3).join(', ')}${dropped.length > 3 ? ', ...' : ''}. Load with \`await loadGLB(file)\`.`;
     asset.warnings.push(msg);
     console.warn(`[Gelatin4/gltf] ${msg}`);
   }
@@ -1237,11 +1295,9 @@ function finishKtx2Images(asset) {
 }
 
 /**
- * Asynchronously parse a glTF 2.0 JSON document + binary buffers, supporting external
- * `buffer.uri` / `image.uri` fetching (via `opts.baseUrl` or absolute URIs), async
- * KTX2 Zlib inflation, optional `opts.ktx2Transcoder` (BasisLZ/UASTC), and optional
- * `opts.dracoDecoder` (`KHR_draco_mesh_compression`) in addition to `EXT_meshopt_compression`
- * and `KHR_mesh_quantization`.
+ * Asynchronously parse a glTF 2.0 JSON document + binary buffers, supporting parallel external
+ * `buffer.uri` / `image.uri` fetching, async KTX2 Zlib/Zstd/Basis Universal decoding, optional
+ * `opts.ktx2Transcoder`, optional `opts.dracoDecoder`, and `KHR_meshopt_compression` / `EXT_meshopt_compression`.
  *
  * @param {object} json
  * @param {Array<ArrayBuffer | ArrayBufferView> | ArrayBuffer | ArrayBufferView} [binBuffers=[]]
@@ -1252,35 +1308,37 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
     ? [...binBuffers]
     : (binBuffers ? [binBuffers] : []);
   const baseUrl = opts.baseUrl == null ? null : String(opts.baseUrl);
+  const preloaded = { images: new Map(), draco: new Map() };
 
-  // Asynchronously fetch any unresolved external buffers referenced by buffer.uri
+  // Fetch all external buffers and external images concurrently via Promise.all.
+  const fetchJobs = [];
   const glBuffers = json?.buffers ?? [];
   for (let i = 0; i < glBuffers.length; i++) {
     if (inputBins[i] !== undefined && inputBins[i] !== null) continue;
     if (opts.buffers && opts.buffers[i]) continue;
     const bDesc = glBuffers[i];
     if (!bDesc || typeof bDesc.uri !== 'string' || bDesc.uri.startsWith('data:')) continue;
-    if (bDesc.extensions?.EXT_meshopt_compression?.fallback) continue;
-    const fetched = await fetchExternalResourceBytes(bDesc.uri, baseUrl);
-    if (fetched) inputBins[i] = fetched.bytes;
+    if (bDesc.extensions?.KHR_meshopt_compression?.fallback || bDesc.extensions?.EXT_meshopt_compression?.fallback) continue;
+    fetchJobs.push(fetchExternalResourceBytes(bDesc.uri, baseUrl).then((fetched) => {
+      if (fetched) inputBins[i] = fetched.bytes;
+    }));
   }
 
-  // Asynchronously fetch any external images referenced by image.uri (absolute/blob or relative to baseUrl)
   const glImages = json?.images ?? [];
-  const preloaded = { images: new Map(), draco: new Map() };
   for (let i = 0; i < glImages.length; i++) {
     const img = glImages[i];
     if (!img || img.bufferView !== undefined || typeof img.uri !== 'string' || img.uri.startsWith('data:')) continue;
-    try {
-      const fetched = await fetchExternalResourceBytes(img.uri, baseUrl);
+    fetchJobs.push(fetchExternalResourceBytes(img.uri, baseUrl).then((fetched) => {
       if (fetched) preloaded.images.set(i, fetched);
-    } catch (err) {
+    }, (err) => {
       console.warn(`[Gelatin4/gltf] Failed to load external image[${i}] ("${img.uri}"): ${err.message}`);
-    }
+    }));
   }
+  await Promise.all(fetchJobs);
 
   if (typeof opts.dracoDecoder === 'function') {
     const reader = createAccessorReader(json, resolveGltfBuffers(json, inputBins, opts), opts.maxDecodedBytes);
+    const dracoJobs = [];
     const glMeshes = json.meshes ?? [];
     for (let mi = 0; mi < glMeshes.length; mi++) {
       const prims = glMeshes[mi]?.primitives ?? [];
@@ -1289,10 +1347,12 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
         const dracoExt = prim?.extensions?.KHR_draco_mesh_compression;
         if (!dracoExt) continue;
         const slice = reader.getBufferViewSlice(dracoExt.bufferView);
-        const decoded = await opts.dracoDecoder(slice.bytes, dracoExt, prim, json);
-        if (decoded) preloaded.draco.set(`${mi}:${pi}`, decoded);
+        dracoJobs.push(Promise.resolve(opts.dracoDecoder(slice.bytes, dracoExt, prim, json)).then((decoded) => {
+          if (decoded) preloaded.draco.set(`${mi}:${pi}`, decoded);
+        }));
       }
     }
+    await Promise.all(dracoJobs);
   }
 
   return decodeAsyncKtx2Images(buildAsset(json, inputBins, opts, preloaded), opts);

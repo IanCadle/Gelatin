@@ -1,0 +1,1082 @@
+// @gelatin/engine/meshlet/visbuffer — Lazy code-split Desktop Fragment Depth-Equal / Material-Binned
+// `r32uint` Visibility Buffer + Policy R1 `primitive_index` variant + Mobile TBDR 1x Forward auto-selector.
+// 100% Baseline WebGPU 1.0 legal: <= 8 total storage buffers/stage (via packed ByteAddressBuffer slabs),
+// <= 16 sampled textures/stage, zero illegal STORAGE_BINDING formats (rg16float MVs via RENDER_ATTACHMENT).
+
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL } from '../gpu/pbr-include.mjs';
+
+export const VISBUF_FORMAT = 'r32uint';
+export const VISBUF_MOTION_FORMAT = 'rg16float';
+export const VISBUF_NORMAL_FORMAT = 'rgba16float';
+export const VISBUF_DEFAULT_MIN_CLUSTERS = 256;
+
+/**
+ * Policy R1 check: enable indexed vertex-shader reuse via `primitive_index` ONLY when the device
+ * reports the feature AND baseline enforcement (`forceBaseline`) is NOT enabled.
+ */
+export function hasPrimitiveIndexFeature(device, renderer = null) {
+  if (renderer?.capabilities?.()?.forceBaseline) return false;
+  const feats = device?.features;
+  if (!feats || typeof feats.has !== 'function') return false;
+  return feats.has('primitive-index') || feats.has('chromium-experimental-primitive-id');
+}
+
+/**
+ * Automatic Desktop Fragment Depth-Equal VisBuffer vs Mobile TBDR GPU-Culled 1x Forward selector.
+ * Mobile TBDR avoids VisBuffer DRAM roundtrips; tiny scenes avoid extra pass overhead.
+ */
+export function shouldUseVisBuffer(renderer, opts = {}, totalClusters = 0) {
+  if (opts.visBuffer === false) return false;
+  if (opts.visBuffer === true) return true;
+  const caps = renderer?.capabilities?.() ?? {};
+  if (caps.isMobileTbdr === true) return false;
+  const msaa = renderer?.getFrameGraphTargets?.()?.msaa ?? 1;
+  if (msaa > 1) return false;
+  const minClusters = opts.visBufferMinClusters ?? VISBUF_DEFAULT_MIN_CLUSTERS;
+  if (totalClusters < minClusters) return false;
+  return typeof renderer?.registerVisBufferProvider === 'function' || opts.preferVisBuffer === true;
+}
+
+// ============================================================================
+// Packed 16 B/vert + u8x3 ByteAddressBuffer Slab Unpacking (WGSL 1.0 Legal)
+// ============================================================================
+
+export const QUANT_SLAB_WGSL = `
+struct VisUniforms {
+  geomOff: vec4u,   // x=qVertWordOff, y=mVertWordOff, z=mTriWordOff, w=descWordOff
+  dynOff: vec4u,    // x=instWordOff, y=prevInstWordOff, z=infoWordOff, w=matWordOff
+  screen: vec4f,    // x=width, y=height, z=1/width, w=1/height
+  cfg: vec4u,       // x=vizMode, y=useOwnMat, z=hasOwnTex, w=targetMatId
+};
+fn qOctDecode(packed: u32) -> vec3f {
+  let e = unpack2x16snorm(packed);
+  var v = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) {
+    let sx = select(-1.0, 1.0, v.x >= 0.0);
+    let sy = select(-1.0, 1.0, v.y >= 0.0);
+    v = vec3f((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z);
+  }
+  return safeNormalize(v, vec3f(0.0, 1.0, 0.0));
+}
+struct UnpackedVert {
+  pos: vec3f,
+  norm: vec3f,
+  uv: vec2f,
+  attr: vec4f,
+};
+fn readQuantVert(slab: ptr<storage, array<u32>, read>, baseWord: u32, vIdx: u32, bMin: vec3f, bExt: f32) -> UnpackedVert {
+  let o = baseWord + vIdx * 4u;
+  let w0 = (*slab)[o];
+  let w1 = (*slab)[o + 1u];
+  let w2 = (*slab)[o + 2u];
+  let w3 = (*slab)[o + 3u];
+  let sc = bExt * (1.0 / 65535.0);
+  let pos = bMin + vec3f(f32(w0 & 0xffffu), f32(w0 >> 16u), f32(w1 & 0xffffu)) * sc;
+  let ex = unpack4x8unorm(w1);
+  let norm = qOctDecode(w2);
+  let uv = unpack2x16float(w3);
+  return UnpackedVert(pos, norm, uv, vec4f(ex.z, ex.w, 0.0, 1.0));
+}
+fn readMat4x3Pos(dyn: ptr<storage, array<u32>, read>, baseWord: u32, p: vec3f) -> vec3f {
+  let q = vec4f(p, 1.0);
+  let r0 = vec4f(bitcast<f32>((*dyn)[baseWord]), bitcast<f32>((*dyn)[baseWord + 1u]), bitcast<f32>((*dyn)[baseWord + 2u]), bitcast<f32>((*dyn)[baseWord + 3u]));
+  let r1 = vec4f(bitcast<f32>((*dyn)[baseWord + 4u]), bitcast<f32>((*dyn)[baseWord + 5u]), bitcast<f32>((*dyn)[baseWord + 6u]), bitcast<f32>((*dyn)[baseWord + 7u]));
+  let r2 = vec4f(bitcast<f32>((*dyn)[baseWord + 8u]), bitcast<f32>((*dyn)[baseWord + 9u]), bitcast<f32>((*dyn)[baseWord + 10u]), bitcast<f32>((*dyn)[baseWord + 11u]));
+  return vec3f(dot(r0, q), dot(r1, q), dot(r2, q));
+}
+fn readMat4x3Norm(dyn: ptr<storage, array<u32>, read>, baseWord: u32, n: vec3f) -> vec3f {
+  let a = vec3f(bitcast<f32>((*dyn)[baseWord]), bitcast<f32>((*dyn)[baseWord + 1u]), bitcast<f32>((*dyn)[baseWord + 2u]));
+  let b = vec3f(bitcast<f32>((*dyn)[baseWord + 4u]), bitcast<f32>((*dyn)[baseWord + 5u]), bitcast<f32>((*dyn)[baseWord + 6u]));
+  let c = vec3f(bitcast<f32>((*dyn)[baseWord + 8u]), bitcast<f32>((*dyn)[baseWord + 9u]), bitcast<f32>((*dyn)[baseWord + 10u]));
+  let x = cross(b, c);
+  let y = cross(c, a);
+  let z = cross(a, b);
+  return safeNormalize(vec3f(dot(x, n), dot(y, n), dot(z, n)) * select(1.0, -1.0, dot(a, x) < 0.0), vec3f(0.0, 1.0, 0.0));
+}
+fn readAssetQuantBounds(dyn: ptr<storage, array<u32>, read>, infoOff: u32, aIdx: u32) -> vec4f {
+  let bo = infoOff + aIdx * 48u + 8u;
+  return vec4f(bitcast<f32>((*dyn)[bo]), bitcast<f32>((*dyn)[bo + 1u]), bitcast<f32>((*dyn)[bo + 2u]), bitcast<f32>((*dyn)[bo + 3u]));
+}
+`;
+
+// ============================================================================
+// 1A. Baseline WebGPU 1.0 Non-Indexed VisBuffer Raster (3 Storage Buffers Total!)
+// ============================================================================
+
+// Minimal FrameUniforms + safeNormalize header for raster/classify passes (avoids compiling full PBR/tonemap code)
+const VIS_MIN_FRAME_WGSL = `
+struct PointLightGpu{posRange:vec4f,colorPower:vec4f,dirCos:vec4f,spotExtra:vec4f};
+struct FrameUniforms{viewProj:mat4x4f,invViewProj:mat4x4f,shadowViewProj:mat4x4f,camPosTime:vec4f,camRightNear:vec4f,camUpFar:vec4f,camFwdFov:vec4f,viewport:vec4f,sunDirPower:vec4f,sunColorAmb:vec4f,skyZenith:vec4f,skyHorizon:vec4f,groundFog:vec4f,waterWind:vec4f,renderParams:vec4f,modeParams:vec4u,studioBox0Pos:vec4f,studioBox0Col:vec4f,studioBox1Pos:vec4f,studioBox1Col:vec4f,studioBox2Pos:vec4f,studioBox2Col:vec4f,shadowParams:vec4f,lights:array<PointLightGpu,8>,shadowViewProj0:mat4x4f,shadowViewProj1:mat4x4f,shadowCascade:vec4f,ssaoParams:vec4f,prevViewProj:mat4x4f,hdriParams:vec4f,postParams:vec4f};
+fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}
+`;
+
+export const VISBUF_RASTER_WGSL = `${VIS_MIN_FRAME_WGSL}
+${QUANT_SLAB_WGSL}
+@group(0)@binding(0) var<uniform> u_frame: FrameUniforms;
+@group(1)@binding(0) var<uniform> u_vis: VisUniforms;
+@group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
+@group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
+@group(1)@binding(3) var<storage,read> visList: array<vec2u>;
+
+struct VisRasterOut {
+  @builtin(position) clip: vec4f,
+  @location(0) @interpolate(flat) visId: u32,
+};
+
+@vertex fn vs_visbuf_raster(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VisRasterOut {
+  var o: VisRasterOut;
+  let pair = visList[ii];
+  let instW = u_vis.dynOff.x + pair.x * 24u;
+  let descW = u_vis.geomOff.w + pair.y * 20u;
+  let packedCnt = geomSlab[descW + 16u];
+  let triCnt = (packedCnt >> 8u) & 0xffu;
+  let triId = vi / 3u;
+  if (triId >= triCnt) {
+    o.clip = vec4f(0.0, 0.0, 2.0, 1.0);
+    o.visId = 0u;
+    return o;
+  }
+  let lane = vi - triId * 3u;
+  let instFlags = dynSlab[instW + 22u];
+  let wLane = select(lane, select(lane, 3u - lane, lane != 0u), (instFlags & 32u) != 0u);
+  let vOff = geomSlab[descW + 14u];
+  let tOff = geomSlab[descW + 15u];
+  let packedTri = geomSlab[u_vis.geomOff.z + tOff + triId];
+  let localV = extractBits(packedTri, wLane * 8u, 8u);
+  let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
+  let aIdx = dynSlab[instW + 23u];
+  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
+  let vert = readQuantVert(&geomSlab, u_vis.geomOff.x, gv, qb.xyz, qb.w);
+  let wp = readMat4x3Pos(&dynSlab, instW, vert.pos);
+  o.clip = u_frame.viewProj * vec4f(wp, 1.0);
+  o.visId = ((ii + 1u) << 7u) | (triId & 0x7fu);
+  return o;
+}
+
+@fragment fn fs_visbuf_raster(i: VisRasterOut) -> @location(0) u32 {
+  return i.visId;
+}
+`;
+
+// ============================================================================
+// 1B. Policy R1 Optional `primitive_index` Indexed VisBuffer Raster Variant
+// ============================================================================
+
+export const VISBUF_RASTER_PRIM_INDEX_WGSL = `enable primitive_index;
+${VIS_MIN_FRAME_WGSL}
+${QUANT_SLAB_WGSL}
+@group(0)@binding(0) var<uniform> u_frame: FrameUniforms;
+@group(1)@binding(0) var<uniform> u_vis: VisUniforms;
+@group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
+@group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
+@group(1)@binding(3) var<storage,read> visList: array<vec2u>;
+
+struct VisPrimOut {
+  @builtin(position) clip: vec4f,
+  @location(0) @interpolate(flat) clusterSlot: u32,
+};
+
+@vertex fn vs_visbuf_prim(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VisPrimOut {
+  var o: VisPrimOut;
+  let pair = visList[ii];
+  let instW = u_vis.dynOff.x + pair.x * 24u;
+  let descW = u_vis.geomOff.w + pair.y * 20u;
+  let packedCnt = geomSlab[descW + 16u];
+  let triCnt = (packedCnt >> 8u) & 0xffu;
+  let triId = vi / 3u;
+  if (triId >= triCnt) {
+    o.clip = vec4f(0.0, 0.0, 2.0, 1.0);
+    o.clusterSlot = 0u;
+    return o;
+  }
+  let lane = vi - triId * 3u;
+  let instFlags = dynSlab[instW + 22u];
+  let wLane = select(lane, select(lane, 3u - lane, lane != 0u), (instFlags & 32u) != 0u);
+  let vOff = geomSlab[descW + 14u];
+  let tOff = geomSlab[descW + 15u];
+  let packedTri = geomSlab[u_vis.geomOff.z + tOff + triId];
+  let localV = extractBits(packedTri, wLane * 8u, 8u);
+  let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
+  let aIdx = dynSlab[instW + 23u];
+  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
+  let vert = readQuantVert(&geomSlab, u_vis.geomOff.x, gv, qb.xyz, qb.w);
+  let wp = readMat4x3Pos(&dynSlab, instW, vert.pos);
+  o.clip = u_frame.viewProj * vec4f(wp, 1.0);
+  o.clusterSlot = ii + 1u;
+  return o;
+}
+
+@fragment fn fs_visbuf_prim(i: VisPrimOut, @builtin(primitive_index) triId: u32) -> @location(0) u32 {
+  return (i.clusterSlot << 7u) | (triId & 0x7fu);
+}
+`;
+
+// ============================================================================
+// 2. Material-ID Classification Pass (Writes Material Depth Key for Early-Z!)
+// ============================================================================
+
+export const VISBUF_CLASSIFY_WGSL = `
+fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}
+${QUANT_SLAB_WGSL}
+@group(0)@binding(0) var<uniform> u_vis: VisUniforms;
+@group(0)@binding(1) var<storage,read> dynSlab: array<u32>;
+@group(0)@binding(2) var<storage,read> visList: array<vec2u>;
+@group(0)@binding(3) var visTex: texture_2d<u32>;
+
+@vertex fn vs_visbuf_fsq(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let x = f32((vi & 1u) * 4u) - 1.0;
+  let y = f32((vi & 2u) * 2u) - 1.0;
+  return vec4f(x, y, 0.0, 1.0);
+}
+
+@fragment fn fs_visbuf_classify(@builtin(position) pos: vec4f) -> @builtin(frag_depth) f32 {
+  let vis = textureLoad(visTex, vec2i(pos.xy), 0).x;
+  if (vis == 0u) { discard; }
+  let cSlot = (vis >> 7u) - 1u;
+  let pair = visList[cSlot];
+  let instW = u_vis.dynOff.x + pair.x * 24u;
+  let matId = dynSlab[instW + 18u];
+  return clamp(f32(min(matId, 65533u) + 1u) * (1.0 / 65535.0), 1e-5, 0.9999);
+}
+`;
+
+// ============================================================================
+// 3. Fragment Depth-Equal Material Resolve (<= 8 Storage Buffers, <= 16 Sampled Tex!)
+//    Outputs HDR Color + Shading Normal (for XeGTAO) + rg16float Raster Motion Vectors!
+// ============================================================================
+
+const VISBUF_RESOLVE_PRE = `${PBR_SHADING_INCLUDE_WGSL}
+${QUANT_SLAB_WGSL}
+@group(1)@binding(0) var<uniform> u_vis: VisUniforms;
+@group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
+@group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
+@group(1)@binding(3) var<storage,read> visList: array<vec2u>;
+@group(1)@binding(4) var visTex: texture_2d<u32>;
+@group(1)@binding(5) var ownAlbedoTex: texture_2d_array<f32>;
+@group(1)@binding(6) var ownNormalTex: texture_2d_array<f32>;
+@group(1)@binding(7) var ownOrmTex: texture_2d_array<f32>;
+
+struct VisBary {
+  lambda: vec3f,
+  ddx: vec3f,
+  ddy: vec3f,
+  depth: f32,
+  ff: bool,
+};
+
+// Homogeneous 3x3 cofactor perspective-correct barycentrics + exact analytic d/dx & d/dy
+// (near-plane clipping proof — zero 1/w singularities even when a vertex has w <= 0!).
+fn computePerspBary(c0: vec4f, c1: vec4f, c2: vec4f, ndcPos: vec2f, invScreen: vec2f) -> VisBary {
+  let k0 = cross(c1.xyw, c2.xyw);
+  let k1 = cross(c2.xyw, c0.xyw);
+  let k2 = cross(c0.xyw, c1.xyw);
+  let q = vec3f(ndcPos, 1.0);
+  let wL = vec3f(dot(k0, q), dot(k1, q), dot(k2, q));
+  let sumW = wL.x + wL.y + wL.z;
+  let safeSum = select(sumW, 1e-12, abs(sumW) < 1e-12);
+  let invSum = 1.0 / safeSum;
+  let lam = wL * invSum;
+
+  let ndcDx = 2.0 * invScreen.x;
+  let ndcDy = -2.0 * invScreen.y;
+  let dwDx = vec3f(k0.x, k1.x, k2.x) * ndcDx;
+  let dwDy = vec3f(k0.y, k1.y, k2.y) * ndcDy;
+  let dSumDx = dwDx.x + dwDx.y + dwDx.z;
+  let dSumDy = dwDy.x + dwDy.y + dwDy.z;
+  let ddx = (dwDx - lam * dSumDx) * invSum;
+  let ddy = (dwDy - lam * dSumDy) * invSum;
+  let clipZ = lam.x * c0.z + lam.y * c1.z + lam.z * c2.z;
+  let clipW = lam.x * c0.w + lam.y * c1.w + lam.z * c2.w;
+  let depth = clipZ / select(clipW, 1e-6, abs(clipW) < 1e-6);
+  let ff = dot(k0, c0.xyw) >= 0.0;
+  return VisBary(lam, ddx, ddy, depth, ff);
+}
+
+fn readMaterialPacked(baseWord: u32, idx: u32) -> MaterialGpu {
+  let o = baseWord + idx * 40u;
+  return MaterialGpu(
+    vec4f(bitcast<f32>(dynSlab[o]), bitcast<f32>(dynSlab[o + 1u]), bitcast<f32>(dynSlab[o + 2u]), bitcast<f32>(dynSlab[o + 3u])),
+    vec4f(bitcast<f32>(dynSlab[o + 4u]), bitcast<f32>(dynSlab[o + 5u]), bitcast<f32>(dynSlab[o + 6u]), bitcast<f32>(dynSlab[o + 7u])),
+    vec4f(bitcast<f32>(dynSlab[o + 8u]), bitcast<f32>(dynSlab[o + 9u]), bitcast<f32>(dynSlab[o + 10u]), bitcast<f32>(dynSlab[o + 11u])),
+    vec4f(bitcast<f32>(dynSlab[o + 12u]), bitcast<f32>(dynSlab[o + 13u]), bitcast<f32>(dynSlab[o + 14u]), bitcast<f32>(dynSlab[o + 15u])),
+    vec4f(bitcast<f32>(dynSlab[o + 16u]), bitcast<f32>(dynSlab[o + 17u]), bitcast<f32>(dynSlab[o + 18u]), bitcast<f32>(dynSlab[o + 19u])),
+    vec4f(bitcast<f32>(dynSlab[o + 20u]), bitcast<f32>(dynSlab[o + 21u]), bitcast<f32>(dynSlab[o + 22u]), bitcast<f32>(dynSlab[o + 23u])),
+    vec4f(bitcast<f32>(dynSlab[o + 24u]), bitcast<f32>(dynSlab[o + 25u]), bitcast<f32>(dynSlab[o + 26u]), bitcast<f32>(dynSlab[o + 27u])),
+    vec4f(bitcast<f32>(dynSlab[o + 28u]), bitcast<f32>(dynSlab[o + 29u]), bitcast<f32>(dynSlab[o + 30u]), bitcast<f32>(dynSlab[o + 31u])),
+    vec4f(bitcast<f32>(dynSlab[o + 32u]), bitcast<f32>(dynSlab[o + 33u]), bitcast<f32>(dynSlab[o + 34u]), bitcast<f32>(dynSlab[o + 35u])),
+    vec4f(bitcast<f32>(dynSlab[o + 36u]), bitcast<f32>(dynSlab[o + 37u]), bitcast<f32>(dynSlab[o + 38u]), bitcast<f32>(dynSlab[o + 39u])),
+  );
+}
+
+fn vPcg(v: u32) -> u32 {
+  let s = v * 747796405u + 2891336453u;
+  let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+  return (w >> 22u) ^ w;
+}
+fn vClusterCol(id: u32) -> vec3f {
+  let h = vPcg(id * 2654435761u + 1013904223u);
+  let p = abs(fract(vec3f(f32(h & 1023u) / 1024.0) + vec3f(5.0, 3.0, 1.0) / 6.0) * 6.0 - 3.0);
+  let c = (0.62 + 0.34 * f32((h >> 18u) & 255u) / 255.0) * mix(vec3f(1.0), clamp(p - 1.0, vec3f(0.0), vec3f(1.0)), 0.58 + 0.34 * f32((h >> 10u) & 255u) / 255.0);
+  return c * c;
+}
+fn vAlb(uv: vec2f, ly: u32, gx: vec2f, gy: vec2f, mf: u32) -> vec4f {
+  if (u_vis.cfg.z != 0u) { return textureSampleGrad(ownAlbedoTex, texSampler, uv, ly, gx, gy); }
+  if ((mf & 16u) != 0u) { return textureSampleGrad(extAlbedoTex, texSampler, uv, ly, gx, gy); }
+  return textureSampleGrad(albedoTex, texSampler, uv, ly, gx, gy);
+}
+fn vNrm(uv: vec2f, ly: u32, gx: vec2f, gy: vec2f, mf: u32) -> vec4f {
+  if ((mf & 64u) != 0u) { return vec4f(0.5, 0.5, 1.0, 1.0); }
+  if (u_vis.cfg.z != 0u) { return textureSampleGrad(ownNormalTex, texSampler, uv, ly, gx, gy); }
+  if ((mf & 16u) != 0u) { return textureSampleGrad(extNormalTex, texSampler, uv, ly, gx, gy); }
+  return textureSampleGrad(normalTex, texSampler, uv, ly, gx, gy);
+}
+fn vOrm(uv: vec2f, ly: u32, gx: vec2f, gy: vec2f, mf: u32) -> vec4f {
+  if ((mf & 128u) != 0u) { return vec4f(1.0); }
+  if (u_vis.cfg.z != 0u) { return textureSampleGrad(ownOrmTex, texSampler, uv, ly, gx, gy); }
+  if ((mf & 16u) != 0u) { return textureSampleGrad(extOrmTex, texSampler, uv, ly, gx, gy); }
+  return textureSampleGrad(ormTex, texSampler, uv, ly, gx, gy);
+}
+
+@vertex fn vs_visbuf_resolve(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  let x = f32((vi & 1u) * 4u) - 1.0;
+  let y = f32((vi & 2u) * 2u) - 1.0;
+  let zKey = clamp(f32(min(u_vis.cfg.w, 65533u) + 1u) * (1.0 / 65535.0), 1e-5, 0.9999);
+  return vec4f(x, y, zKey, 1.0);
+}
+
+struct VisResolveMrt {
+  @location(0) color: vec4f,
+  @location(1) normal: vec4f,
+  @location(2) motion: vec2f,
+};
+`;
+
+const VISBUF_DECODE_TAIL = `
+  let safeVis = max(vis, 128u);
+  let cSlot = min((safeVis >> 7u) - 1u, max(arrayLength(&visList), 1u) - 1u);
+  let triId = safeVis & 0x7fu;
+  let pair = visList[cSlot];
+  let instW = u_vis.dynOff.x + pair.x * 24u;
+  let prevW = u_vis.dynOff.y + pair.x * 24u;
+  let descW = u_vis.geomOff.w + pair.y * 20u;
+  let vOff = geomSlab[descW + 14u];
+  let tOff = geomSlab[descW + 15u];
+  let packedCnt = geomSlab[descW + 16u];
+  let lodLevel = (packedCnt >> 16u) & 0xffu;
+  let clusterId = geomSlab[descW + 19u];
+  let packedTri = geomSlab[u_vis.geomOff.z + tOff + triId];
+  let instFlags = dynSlab[instW + 22u];
+  let flipW = (instFlags & 32u) != 0u;
+  let lv0 = extractBits(packedTri, 0u, 8u);
+  let lv1 = extractBits(packedTri, select(8u, 16u, flipW), 8u);
+  let lv2 = extractBits(packedTri, select(16u, 8u, flipW), 8u);
+  let gv0 = geomSlab[u_vis.geomOff.y + vOff + lv0];
+  let gv1 = geomSlab[u_vis.geomOff.y + vOff + lv1];
+  let gv2 = geomSlab[u_vis.geomOff.y + vOff + lv2];
+  let aIdx = dynSlab[instW + 23u];
+  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
+  let v0 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv0, qb.xyz, qb.w);
+  let v1 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv1, qb.xyz, qb.w);
+  let v2 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv2, qb.xyz, qb.w);
+  let wp0 = readMat4x3Pos(&dynSlab, instW, v0.pos);
+  let wp1 = readMat4x3Pos(&dynSlab, instW, v1.pos);
+  let wp2 = readMat4x3Pos(&dynSlab, instW, v2.pos);
+  let c0 = u_frame.viewProj * vec4f(wp0, 1.0);
+  let c1 = u_frame.viewProj * vec4f(wp1, 1.0);
+  let c2 = u_frame.viewProj * vec4f(wp2, 1.0);
+  let ndc = vec2f(pos.x * u_vis.screen.z * 2.0 - 1.0, 1.0 - pos.y * u_vis.screen.w * 2.0);
+  let bary = computePerspBary(c0, c1, c2, ndc, u_vis.screen.zw);
+  let wp = wp0 * bary.lambda.x + wp1 * bary.lambda.y + wp2 * bary.lambda.z;
+  let dx = wp0 * bary.ddx.x + wp1 * bary.ddx.y + wp2 * bary.ddx.z;
+  let dy = wp0 * bary.ddy.x + wp1 * bary.ddy.y + wp2 * bary.ddy.z;
+  let ln = safeNormalize(v0.norm * bary.lambda.x + v1.norm * bary.lambda.y + v2.norm * bary.lambda.z, vec3f(0.0, 1.0, 0.0));
+  let Ng0 = readMat4x3Norm(&dynSlab, instW, ln);
+  let uv = v0.uv * bary.lambda.x + v1.uv * bary.lambda.y + v2.uv * bary.lambda.z;
+  let ux = v0.uv * bary.ddx.x + v1.uv * bary.ddx.y + v2.uv * bary.ddx.z;
+  let uy = v0.uv * bary.ddy.x + v1.uv * bary.ddy.y + v2.uv * bary.ddy.z;
+  let attr = v0.attr * bary.lambda.x + v1.attr * bary.lambda.y + v2.attr * bary.lambda.z;
+  let lp = v0.pos * bary.lambda.x + v1.pos * bary.lambda.y + v2.pos * bary.lambda.z;
+  let prevWp = readMat4x3Pos(&dynSlab, prevW, lp);
+  let prevClip = u_frame.prevViewProj * vec4f(prevWp, 1.0);
+  let prevUv = vec2f(prevClip.x / max(abs(prevClip.w), 1e-6) * 0.5 + 0.5, 0.5 - prevClip.y / max(abs(prevClip.w), 1e-6) * 0.5);
+  let curUv = pos.xy * u_vis.screen.zw;
+  let mv = curUv - prevUv;
+  let matId = dynSlab[instW + 18u];
+  let pickId = dynSlab[instW + 19u];
+  let ipX = dynSlab[instW + 20u];
+  let ipY = dynSlab[instW + 21u];
+`;
+
+const VISBUF_DECODE_BODY = `
+  let vis = textureLoad(visTex, vec2i(pos.xy), 0).x;
+  if (vis == 0u) { discard; }
+  ${VISBUF_DECODE_TAIL}
+`;
+
+const VISBUF_INLINE_SKY = `
+  let vis = textureLoad(visTex, vec2i(pos.xy), 0).x;
+  if (vis == 0u) {
+    let sAov = u_frame.modeParams.y;
+    if (sAov != 0u) {
+      if (sAov == 6u) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+      if (sAov == 7u) { return vec4f(0.03, 0.04, 0.06, 1.0); }
+      return vec4f(0.02, 0.025, 0.035, 1.0);
+    }
+    let sNdc = vec2f(pos.x * u_vis.screen.z * 2.0 - 1.0, 1.0 - pos.y * u_vis.screen.w * 2.0);
+    let sDir = safeNormalize(u_frame.camFwdFov.xyz + sNdc.x * u_frame.camRightNear.xyz + sNdc.y * u_frame.camUpFar.xyz, vec3f(0.0, 1.0, 0.0));
+    var sRgb = evalSkyRadiance(sDir, u_frame, true);
+    if (G4_HDRI && u_frame.hdriParams.w > 1.5) {
+      sRgb = max(textureSampleLevel(hdriEnvTex, hdriSampler, hdriUv(sDir, u_frame.hdriParams.y), 0.0).rgb * u_frame.hdriParams.x, vec3f(0.0));
+    }
+    return vec4f(directTm(sRgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);
+  }
+  ${VISBUF_DECODE_TAIL}
+`;
+
+const VISBUF_SHADE_BODY = `
+  let vz = u_vis.cfg.x;
+  var outCol: vec4f;
+  var N = Ng0;
+  if (vz != 0u) {
+    let Vv = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+    let sd = safeNormalize(u_frame.sunDirPower.xyz, vec3f(0.4, 0.5, 0.7));
+    var c = vClusterCol(clusterId);
+    if (vz == 2u) {
+      var pal = array<vec3f, 8>(vec3f(0.03,0.74,0.22), vec3f(0.02,0.56,0.92), vec3f(0.95,0.44,0.02), vec3f(0.82,0.05,0.58), vec3f(0.96,0.84,0.05), vec3f(0.55,0.18,0.95), vec3f(0.95,0.22,0.22), vec3f(0.92,0.92,0.92));
+      c = pal[min(lodLevel, 7u)] * (0.9 + 0.2 * f32(vPcg(clusterId) & 255u) / 255.0);
+    }
+    outCol = vec4f(c * (0.28 + 0.72 * max(dot(Ng0, sd), 0.0) + 0.22 * (Ng0.y * 0.5 + 0.5)) * (0.46 + 0.54 * clamp(attr.y, 0.08, 1.0)) + c * (pow(1.0 - max(dot(Ng0, Vv), 0.0), 3.0) * 0.16), 1.0);
+  } else {
+    var m: MaterialGpu;
+    if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
+    else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
+    let Ng = select(Ng0, -Ng0, !bary.ff && m.windFlags.z > 0.5);
+    N = Ng;
+    let mf = u32(round(max(m.windFlags.w, 0.0)));
+    let ex = (mf & 1u) != 0u;
+    let us = max(m.texMapping.y, 0.001);
+    let li = i32(round(m.texMapping.x));
+    let ht = G4_PICTURES && ((instFlags & 16u) == 0u) && li >= 0;
+    let lu = u32(max(li, 0));
+    let ns = m.texMapping.w;
+    var ta = vec4f(1.0);
+    var to = vec4f(1.0, 1.0, 1.0, 0.5);
+    if (ht) {
+      let gx = select(matUvD(ux, us, matId), ux * us, u_vis.cfg.y != 0u);
+      let gy = select(matUvD(uy, us, matId), uy * us, u_vis.cfg.y != 0u);
+      let muv = select(matUv(uv, us, matId, max(max(abs(gx.x), abs(gx.y)), max(abs(gy.x), abs(gy.y)))), uv * us, u_vis.cfg.y != 0u);
+      ta = vAlb(muv, lu, gx, gy, mf);
+      let tn = vNrm(muv, lu, gx, gy, mf).xyz * 2.0 - 1.0;
+      to = vOrm(muv, lu, gx, gy, mf);
+      N = safeNormalize(cotF(Ng, dx, dy, gx, gy) * vec3f(tn.xy * ns, max(tn.z, 0.05)), Ng);
+    }
+    let icr = unpack4x8unorm(ipX);
+    let imt = unpack4x8unorm(ipY);
+    var al = select(m.baseColorRough.rgb, icr.rgb, (instFlags & 2u) != 0u) * ta.rgb;
+    let rB = select(m.baseColorRough.w, icr.a, (instFlags & 4u) != 0u);
+    let mB = select(m.metalClearcoat.x, imt.x, (instFlags & 8u) != 0u);
+    var rg = clamp(rB * select(select(1.0, mix(0.65, 1.35, to.g), ht), to.g, ex && ht), 0.03, 0.98);
+    var mt = clamp(mB * select(select(1.0, mix(0.88, 1.06, to.b), ht && mB > 0.5), to.b, ex && ht), 0.0, 1.0);
+    let cv = clamp(attr.y, 0.05, 1.0);
+    let ao = clamp(mix(1.0, to.r, clamp(m.wearCavity.w, 0.0, 1.0)) * mix(1.0, cv, clamp(m.wearCavity.y, 0.0, 1.0)), 0.1, 1.0);
+    let em = m.emissiveStrength.rgb * m.emissiveStrength.w;
+    let clipOut = vec4f(pos.xy, bary.depth, 1.0);
+    outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, al, rg, mt, m.metalClearcoat.y, clamp(m.metalClearcoat.z, 0.03, 0.95), ao, em);
+  }
+`;
+
+export const VISBUF_RESOLVE_WGSL = `${VISBUF_RESOLVE_PRE}
+@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> VisResolveMrt {
+  ${VISBUF_DECODE_BODY}
+  ${VISBUF_SHADE_BODY}
+  return VisResolveMrt(outCol, vec4f(N * 0.5 + 0.5, 1.0), mv);
+}
+`;
+
+export const VISBUF_RESOLVE_COLOR_ONLY_WGSL = `${VISBUF_RESOLVE_PRE}
+@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  ${VISBUF_DECODE_BODY}
+  ${VISBUF_SHADE_BODY}
+  return outCol;
+}
+`;
+
+export const VISBUF_RESOLVE_DIRECT_WGSL = `${VISBUF_RESOLVE_PRE}
+@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  ${VISBUF_DECODE_BODY}
+  ${VISBUF_SHADE_BODY}
+  return vec4f(directTm(outCol.rgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);
+}
+`;
+
+export const VISBUF_RESOLVE_DIRECT_SKY_WGSL = `${VISBUF_RESOLVE_PRE}
+@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  ${VISBUF_INLINE_SKY}
+  ${VISBUF_SHADE_BODY}
+  return vec4f(directTm(outCol.rgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);
+}
+`;
+
+/**
+ * Fragment Depth-Equal VisBuffer resolve shader for custom `defineMaterial()` field graphs.
+ * Preserves native hardware `dpdx`/`dpdy` on `fo.height` & field outputs!
+ */
+export function buildVisBufferFieldResolveWgsl(fieldWgsl, mrt = true, directTonemap = false) {
+  const s = String(fieldWgsl || '');
+  const hIn = /\bstruct\s+G4FieldInput\b/.test(s);
+  const hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
+  const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f};\n' : '')
+    + (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
+  const hCam = !hIn || /\bcameraPos\s*:/.test(s);
+  const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
+  const hAo = /\bao\s*:/.test(s);
+  const hNo = /\bnormalOffset\s*:/.test(s);
+  const hH = !hOut || /\bheight\s*:/.test(s);
+  const hEm = !hOut || /\bemissive\s*:/.test(s);
+  const hCo = !hOut || /\bclearcoat\s*:/.test(s);
+  const retType = mrt ? 'VisResolveMrt' : '@location(0) vec4f';
+  const retExpr = mrt
+    ? 'return VisResolveMrt(outCol, vec4f(N * 0.5 + 0.5, 1.0), mv);'
+    : directTonemap
+      ? 'return vec4f(directTm(outCol.rgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);'
+      : 'return outCol;';
+  return `${VISBUF_RESOLVE_PRE}\n${pre}${s}\n@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> ${retType} {
+  ${VISBUF_DECODE_BODY}
+  var m: MaterialGpu;
+  if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
+  else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
+  let Vf = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  let fi = G4FieldInput(wp, Ng0, uv, u_frame.camPosTime.w, attr.x, attr.y, attr.w${hCam ? ', Vf, u_frame.camPosTime.xyz' : ''});
+  ${hU ? (/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u = g4_default_uniforms(); let fo = g4_eval_material(fi, g4u);' : 'var g4u: G4FieldUniforms; let fo = g4_eval_material(fi, g4u);') : 'let fo = g4_eval_material(fi);'}
+  var N = Ng0;
+  ${hH ? 'let dhx = dpdx(fo.height); let dhy = dpdy(fo.height); let r1 = cross(dy, Ng0); let r2 = cross(Ng0, dx); let dt = dot(dx, r1); N = safeNormalize(N - select(vec3f(0.0), (dhx * r1 + dhy * r2) / dt, abs(dt) > 1e-10) * (m.texMapping.w * 0.35), Ng0);' : ''}
+  ${hNo ? 'N = safeNormalize(N + fo.normalOffset, Ng0);' : ''}
+  let ao = clamp(mix(1.0, clamp(attr.y, 0.05, 1.0), clamp(m.wearCavity.y * 0.45, 0.0, 1.0))${hAo ? ' * clamp(fo.ao, 0.05, 1.0)' : ''}, 0.08, 1.0);
+  let clipOut = vec4f(pos.xy, bary.depth, 1.0);
+  let outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng0, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng0, N, dx, dy, ux, uy, max(fo.color, vec3f(0.0)), clamp(fo.roughness, 0.03, 0.98), clamp(fo.metallic, 0.0, 1.0), ${hCo ? 'clamp(fo.clearcoat, 0.0, 1.0)' : 'm.metalClearcoat.y'}, clamp(m.metalClearcoat.z, 0.03, 0.95), ao, ${hEm ? 'max(fo.emissive, vec3f(0.0)) * m.emissiveStrength.w' : '(m.emissiveStrength.rgb * m.emissiveStrength.w)'});
+  ${retExpr}
+}`;
+}
+
+// ============================================================================
+// Desktop Fragment Depth-Equal VisBuffer Controller (Plugs into WebGpuCinemaRenderer)
+// ============================================================================
+
+/**
+ * Create a Desktop Fragment Depth-Equal `r32uint` VisBuffer provider implementing the
+ * `renderer.registerVisBufferProvider(provider)` contract (with full mock/GPU resource lifecycle).
+ */
+export function createVisBufferController({
+  id,
+  device,
+  queue,
+  renderer,
+  fieldWgsl = null,
+  cullMode = 'back',
+  getResources,
+  getMaterialBins,
+  getDrawParams,
+}) {
+  const usePrimIndex = hasPrimitiveIndexFeature(device, renderer);
+  const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F;
+
+  const rasterLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: V, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: V, buffer: { type: 'read-only-storage' } },
+    ],
+  });
+
+  const classifyLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: F, texture: { sampleType: 'uint', viewDimension: '2d' } },
+    ],
+  });
+
+  const resolveLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: VF, buffer: { type: 'uniform', hasDynamicOffset: true } },
+      { binding: 1, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 3, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: F, texture: { sampleType: 'uint', viewDimension: '2d' } },
+      { binding: 5, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 6, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 7, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    ],
+  });
+
+  const rasterCode = usePrimIndex ? VISBUF_RASTER_PRIM_INDEX_WGSL : VISBUF_RASTER_WGSL;
+  const resolveMrtCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, true, false) : VISBUF_RESOLVE_WGSL;
+  const resolveColorCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, false) : VISBUF_RESOLVE_COLOR_ONLY_WGSL;
+  const resolveDirectCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, true) : VISBUF_RESOLVE_DIRECT_WGSL;
+  const resolveDirectSkyCode = fieldWgsl ? resolveDirectCode : VISBUF_RESOLVE_DIRECT_SKY_WGSL;
+
+  const MAX_VIS_BINS = 64;
+  let width = 0, height = 0;
+  let visTex = null, visView = null;
+  let visDepthTex = null, visDepthView = null;
+  let matDepthTex = null, matDepthView = null;
+  let normalTex = null, normalView = null;
+  let motionTex = null, motionView = null;
+  let active = true;
+  let disposed = false;
+
+  // Dynamic 256-byte-strided uniform buffer prevents multi-material bin overwrites & enables 0-alloc cached bind groups!
+  const uniformBuf = device.createBuffer({
+    size: MAX_VIS_BINS * 256,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const uniformU32 = new Uint32Array(MAX_VIS_BINS * 64);
+  const uniformF32 = new Float32Array(uniformU32.buffer);
+
+  const frameLayout = renderer?.getFrameGraphTargets?.()?.mainSceneBindGroupLayout ?? renderer?.getMainSceneBindGroupLayout?.() ?? null;
+  const makeRenderPipe = (desc) => (typeof device.createRenderPipeline === 'function' ? device.createRenderPipeline(desc) : { kind: 'render', ...desc });
+
+  let rasterPipe = null, classifyPipe = null;
+  let resLayout = null, resMrtMod = null, resColMod = null, resDirectMod = null, resDirectSkyMod = null;
+  let resolveMrtPipe = null, resolveColorPipe = null;
+  let resolveSingleMrtPipe = null, resolveSingleColorPipe = null;
+  const directPipes = new Map();
+  const resConsts = { G4_TRIPLANAR: 0 };
+
+  if (typeof device.createShaderModule === 'function' && typeof device.createPipelineLayout === 'function') {
+    const rMod = device.createShaderModule({ code: rasterCode });
+    const frameOnlyLayout = frameLayout ?? device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }],
+    });
+    rasterPipe = makeRenderPipe({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [frameOnlyLayout, rasterLayout] }),
+      vertex: { module: rMod, entryPoint: usePrimIndex ? 'vs_visbuf_prim' : 'vs_visbuf_raster' },
+      fragment: { module: rMod, entryPoint: usePrimIndex ? 'fs_visbuf_prim' : 'fs_visbuf_raster', targets: [{ format: VISBUF_FORMAT }] },
+      primitive: { topology: 'triangle-list', cullMode },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' },
+    });
+    if (frameLayout) {
+      resLayout = device.createPipelineLayout({ bindGroupLayouts: [frameLayout, resolveLayout] });
+    }
+  }
+
+  // Lazy pipeline builders keep cold boot & direct-swapchain paths lean (only compile what's actually used!)
+  const getClassifyPipe = () => {
+    if (!classifyPipe && typeof device.createShaderModule === 'function') {
+      const cMod = device.createShaderModule({ code: VISBUF_CLASSIFY_WGSL });
+      classifyPipe = makeRenderPipe({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [classifyLayout] }),
+        vertex: { module: cMod, entryPoint: 'vs_visbuf_fsq' },
+        fragment: { module: cMod, entryPoint: 'fs_visbuf_classify', targets: [] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+      });
+    }
+    return classifyPipe;
+  };
+  const getHdrResolvePipe = (useMrt, binned) => {
+    if (!resLayout) return null;
+    const eqDepth = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' };
+    if (useMrt) {
+      if (!resMrtMod) resMrtMod = device.createShaderModule({ code: resolveMrtCode });
+      const mrtTargets = [{ format: 'rgba16float' }, { format: VISBUF_NORMAL_FORMAT }, { format: VISBUF_MOTION_FORMAT }];
+      if (binned) {
+        return (resolveMrtPipe ??= makeRenderPipe({
+          layout: resLayout,
+          vertex: { module: resMrtMod, entryPoint: 'vs_visbuf_resolve' },
+          fragment: { module: resMrtMod, entryPoint: 'fs_visbuf_resolve', targets: mrtTargets, constants: resConsts },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: eqDepth,
+        }));
+      }
+      return (resolveSingleMrtPipe ??= makeRenderPipe({
+        layout: resLayout,
+        vertex: { module: resMrtMod, entryPoint: 'vs_visbuf_resolve' },
+        fragment: { module: resMrtMod, entryPoint: 'fs_visbuf_resolve', targets: mrtTargets, constants: resConsts },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }));
+    }
+    if (!resColMod) resColMod = device.createShaderModule({ code: resolveColorCode });
+    const colTargets = [{ format: 'rgba16float' }];
+    if (binned) {
+      return (resolveColorPipe ??= makeRenderPipe({
+        layout: resLayout,
+        vertex: { module: resColMod, entryPoint: 'vs_visbuf_resolve' },
+        fragment: { module: resColMod, entryPoint: 'fs_visbuf_resolve', targets: colTargets, constants: resConsts },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: eqDepth,
+      }));
+    }
+    return (resolveSingleColorPipe ??= makeRenderPipe({
+      layout: resLayout,
+      vertex: { module: resColMod, entryPoint: 'vs_visbuf_resolve' },
+      fragment: { module: resColMod, entryPoint: 'fs_visbuf_resolve', targets: colTargets, constants: resConsts },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    }));
+  };
+  const directConstants = () => {
+    const env = renderer?.environment;
+    const mt = getDrawParams()?.matTraits;
+    const isStudio = env ? env.preset === 'studio' : true;
+    const hasBoxes = env ? (isStudio && Boolean(env.softboxes?.some((b) => b.intensity > 0.001))) : true;
+    const hasSky = env ? !isStudio : true;
+    const hasHdri = env ? Boolean(env.hdri) : true;
+    const hasClouds = env ? (hasSky && (env.cloudCoverage ?? 0) > 0.01) : true;
+    const hasFog = env ? (env.fogDensity ?? 0) > 1e-6 : true;
+    const hasShadow = env ? (env.shadowStrength ?? 0) > 0.001 : true;
+    const hasPictures = mt ? Boolean(mt.hasPictures) : true;
+    const hasCoat = mt ? Boolean(mt.hasCoat) : true;
+    const hasAniso = mt ? Boolean(mt.hasAniso) : true;
+    const hasSss = mt ? Boolean(mt.hasSss) : true;
+    const bits = (isStudio ? 1 : 0) | (hasSky ? 2 : 0) | (hasBoxes ? 4 : 0) | (hasHdri ? 8 : 0)
+      | (hasClouds ? 16 : 0) | (hasFog ? 32 : 0) | (hasShadow ? 64 : 0) | (hasPictures ? 128 : 0)
+      | (hasCoat ? 256 : 0) | (hasAniso ? 512 : 0) | (hasSss ? 1024 : 0);
+    return {
+      bits,
+      constants: {
+        G4_STUDIO: isStudio ? 1 : 0,
+        G4_SKY: hasSky ? 1 : 0,
+        G4_BOXES: hasBoxes ? 1 : 0,
+        G4_HDRI: hasHdri ? 1 : 0,
+        G4_CLOUDS: hasClouds ? 1 : 0,
+        G4_FOG: hasFog ? 1 : 0,
+        G4_SHADOW: hasShadow ? 1 : 0,
+        G4_PICTURES: hasPictures ? 1 : 0,
+        G4_COAT: hasCoat ? 1 : 0,
+        G4_ANISO: hasAniso ? 1 : 0,
+        G4_SSS: hasSss ? 1 : 0,
+        G4_VIEWS: 0,
+        G4_TRIPLANAR: 0,
+      },
+    };
+  };
+  const getDirectPipe = (format, drawSky) => {
+    if (!resLayout) return null;
+    const { bits, constants } = directConstants();
+    const key = `${format}:${drawSky ? 1 : 0}:${bits}`;
+    let p = directPipes.get(key);
+    if (!p) {
+      const mod = drawSky
+        ? (resDirectSkyMod ??= device.createShaderModule({ code: resolveDirectSkyCode }))
+        : (resDirectMod ??= device.createShaderModule({ code: resolveDirectCode }));
+      p = makeRenderPipe({
+        layout: resLayout,
+        vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
+        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets: [{ format }], constants },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      });
+      directPipes.set(key, p);
+    }
+    return p;
+  };
+
+  // Only allocate/write MRT normal+motion targets when HDR targets actually request them (TAA/SSAO/SSGI/SSR).
+  // Never force `requestMotionVectors(true)` on the renderer, which would disable zero-HDR Direct-to-Swapchain!
+  const needsMrtAux = (targets = null) => {
+    if (targets?.isDirectSwapchain) return false;
+    return Boolean(targets?.normalTexture || targets?.motionTexture || targets?.normalView || targets?.motionView);
+  };
+  // Standard PBR resolves ALL materials in ONE unified fullscreen pass (zero classifyPipe, zero matDepthTex!).
+  // Depth-equal multi-pass binning is reserved strictly for custom multi-material `defineMaterial()` WGSL shaders.
+  const needsBinnedResolve = (mats) => Boolean(fieldWgsl) && mats.length > 1;
+
+  let cachedRBg = null, cachedRKey = null;
+  let cachedCBg = null, cachedCKey = null;
+  let cachedResBg = null, cachedResKey = null;
+  const resetBindGroupCache = () => {
+    cachedRBg = cachedRKey = cachedCBg = cachedCKey = cachedResBg = cachedResKey = null;
+  };
+
+  function ensureTargets(w, h, wantMrt = false, wantMatDepth = false, wantVisDepth = false) {
+    const tw = Math.max(1, w | 0), th = Math.max(1, h | 0);
+    const R = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    if (tw !== width || th !== height || !visTex) {
+      visTex?.destroy?.();
+      visDepthTex?.destroy?.();
+      matDepthTex?.destroy?.();
+      normalTex?.destroy?.();
+      motionTex?.destroy?.();
+      visTex = visDepthTex = matDepthTex = normalTex = motionTex = null;
+      visView = visDepthView = matDepthView = normalView = motionView = null;
+      width = tw; height = th;
+      visTex = device.createTexture({ size: [tw, th, 1], format: VISBUF_FORMAT, usage: R });
+      visView = visTex.createView();
+      resetBindGroupCache();
+    }
+    if (wantVisDepth && !visDepthTex) {
+      visDepthTex = device.createTexture({ size: [tw, th, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      visDepthView = visDepthTex.createView();
+    }
+    if (wantMatDepth && !matDepthTex) {
+      matDepthTex = device.createTexture({ size: [tw, th, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      matDepthView = matDepthTex.createView();
+    }
+    if (wantMrt && !normalTex) {
+      normalTex = device.createTexture({ size: [tw, th, 1], format: VISBUF_NORMAL_FORMAT, usage: R });
+      normalView = normalTex.createView();
+      motionTex = device.createTexture({ size: [tw, th, 1], format: VISBUF_MOTION_FORMAT, usage: R });
+      motionView = motionTex.createView();
+    }
+  }
+
+  function writeVisUniformSlots(res, bins) {
+    const p = getDrawParams();
+    const n = Math.min(Math.max(1, bins.length), MAX_VIS_BINS);
+    for (let i = 0; i < n; i++) {
+      const o = i * 64;
+      uniformU32[o] = res.qVertWordOff;
+      uniformU32[o + 1] = res.mVertWordOff;
+      uniformU32[o + 2] = res.mTriWordOff;
+      uniformU32[o + 3] = res.descWordOff;
+      uniformU32[o + 4] = res.instWordOff;
+      uniformU32[o + 5] = res.prevInstWordOff;
+      uniformU32[o + 6] = res.infoWordOff;
+      uniformU32[o + 7] = res.matWordOff;
+      uniformF32[o + 8] = width;
+      uniformF32[o + 9] = height;
+      uniformF32[o + 10] = 1 / Math.max(1, width);
+      uniformF32[o + 11] = 1 / Math.max(1, height);
+      uniformU32[o + 12] = p.vizMode >>> 0;
+      uniformU32[o + 13] = p.useOwnMat ? 1 : 0;
+      uniformU32[o + 14] = p.hasOwnTex ? 1 : 0;
+      uniformU32[o + 15] = (bins[i] ?? 0) >>> 0;
+    }
+    queue.writeBuffer(uniformBuf, 0, uniformU32, 0, n * 64);
+  }
+
+  // Do not force motion-vector / resolved-depth allocations on renderer: renderer enables them on-demand
+  // when TAA/SSAO/SSGI/SSR or Hi-Z requests them, keeping VisBuffer eligible for Direct-to-Swapchain!
+  const setRendererRequests = () => {};
+
+  const renderVisBuffer = (encoder, ctx = {}) => {
+    if (!active || disposed) return false;
+    const targets = ctx.targets ?? renderer?.getFrameGraphTargets?.() ?? ctx;
+    const tw = targets.width ?? renderer?.width ?? 1280;
+    const th = targets.height ?? renderer?.height ?? 720;
+    const useSceneDepth = (targets.msaa ?? 1) <= 1 && Boolean(targets.depthView);
+    const mats = getMaterialBins();
+    const wantMrt = needsMrtAux(targets);
+    const wantOwnMrt = wantMrt && (!targets?.normalTexture || !targets?.motionTexture);
+    const wantBinned = needsBinnedResolve(mats);
+    ensureTargets(tw, th, wantOwnMrt, wantBinned, !useSceneDepth);
+    const res = getResources();
+    if (!res?.geomSlab || !res?.dynSlab || !res?.visList || !res?.drawIndirect) return false;
+    writeVisUniformSlots(res, wantBinned ? mats : [mats[0] ?? 0]);
+
+    const rasterDepthView = useSceneDepth ? targets.depthView : visDepthView;
+    const clearDepth = Boolean(!useSceneDepth || targets.clearDepthFirst || ctx.clearDepth);
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: visView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+      ...(rasterDepthView ? {
+        depthStencilAttachment: {
+          view: rasterDepthView,
+          depthLoadOp: clearDepth ? 'clear' : 'load',
+          depthStoreOp: 'store',
+          depthClearValue: 0,
+        },
+      } : {}),
+    });
+    if (rasterPipe) pass.setPipeline?.(rasterPipe);
+    if (!cachedRBg || cachedRKey[0] !== res.geomSlab || cachedRKey[1] !== res.dynSlab || cachedRKey[2] !== res.visList) {
+      cachedRKey = [res.geomSlab, res.dynSlab, res.visList];
+      cachedRBg = device.createBindGroup({
+        layout: rasterLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 1, resource: { buffer: res.geomSlab } },
+          { binding: 2, resource: { buffer: res.dynSlab } },
+          { binding: 3, resource: { buffer: res.visList } },
+        ],
+      });
+    }
+    const frameBg = targets.mainSceneBindGroup ?? ctx.mainSceneBindGroup ?? ctx.frameBindGroup;
+    if (frameBg) pass.setBindGroup?.(0, frameBg);
+    pass.setBindGroup?.(1, cachedRBg);
+    pass.drawIndirect?.(res.drawIndirect, 0);
+    pass.end?.();
+    return true;
+  };
+
+  const resolveShading = (encoder, ctx = {}) => {
+    if (!active || disposed || !visView) return false;
+    const targets = ctx.targets ?? renderer?.getFrameGraphTargets?.() ?? ctx;
+    const res = getResources();
+    if (!res?.geomSlab || !res?.dynSlab || !res?.visList) return false;
+    const mats = getMaterialBins();
+    if (!mats.length) return false;
+
+    const colorView = targets.isDirectSwapchain ? (targets.swapView ?? targets.colorView ?? ctx.colorView) : (targets.colorView ?? ctx.colorView);
+    if (!colorView) return true;
+
+    if (!cachedResBg || cachedResKey[0] !== visView || cachedResKey[1] !== res.geomSlab || cachedResKey[2] !== res.dynSlab || cachedResKey[3] !== res.visList || cachedResKey[4] !== res.ownAlbedoView || cachedResKey[5] !== res.ownNormalView || cachedResKey[6] !== res.ownOrmView) {
+      cachedResKey = [visView, res.geomSlab, res.dynSlab, res.visList, res.ownAlbedoView, res.ownNormalView, res.ownOrmView];
+      cachedResBg = device.createBindGroup({
+        layout: resolveLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 1, resource: { buffer: res.geomSlab } },
+          { binding: 2, resource: { buffer: res.dynSlab } },
+          { binding: 3, resource: { buffer: res.visList } },
+          { binding: 4, resource: visView },
+          { binding: 5, resource: res.ownAlbedoView },
+          { binding: 6, resource: res.ownNormalView },
+          { binding: 7, resource: res.ownOrmView },
+        ],
+      });
+    }
+    const mainBg = targets.mainSceneBindGroup ?? ctx.mainSceneBindGroup ?? renderer?.getMainSceneBindGroup?.();
+
+    // Direct-to-Swapchain fast path (#102 contract): single pass into swapView with inline tonemap (+ inline sky when clearDepthFirst!)
+    // Eliminates HDR rgba16float targets (~28 MB VRAM), composite pass, and classify pass -> 3 GPU passes total!
+    if (targets.isDirectSwapchain) {
+      const swapFmt = targets.swapFormat ?? 'bgra8unorm';
+      const drawSky = Boolean(targets.clearDepthFirst) && !fieldWgsl;
+      const rPass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: colorView,
+          loadOp: drawSky ? 'clear' : 'load',
+          storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }],
+      });
+      const pipe = getDirectPipe(swapFmt, drawSky);
+      if (pipe) rPass.setPipeline?.(pipe);
+      if (mainBg) rPass.setBindGroup?.(0, mainBg);
+      rPass.setBindGroup?.(1, cachedResBg, [0]);
+      rPass.draw?.(3, 1, 0, 0);
+      rPass.end?.();
+      return true;
+    }
+
+    const wantMrt = needsMrtAux(targets);
+    const outNormal = wantMrt ? (targets.normalView ?? normalView) : null;
+    const outMotion = wantMrt ? (targets.motionView ?? motionView) : null;
+    const useMrt = Boolean(outNormal) && Boolean(outMotion);
+    const binned = needsBinnedResolve(mats);
+    if (binned && !matDepthView) ensureTargets(width, height, wantMrt, true, false);
+
+    // Unified single-pass standard-PBR resolve: handles 1..N standard PBR materials in ONE pass (ZERO classifyPipe / matDepthTex!)
+    if (!binned) {
+      const rPass = encoder.beginRenderPass({
+        colorAttachments: useMrt
+          ? [
+              { view: colorView, loadOp: 'load', storeOp: 'store' },
+              { view: outNormal, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 1, a: 1 } },
+              { view: outMotion, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+            ]
+          : [{ view: colorView, loadOp: 'load', storeOp: 'store' }],
+      });
+      const pipe = getHdrResolvePipe(useMrt, false);
+      if (pipe) rPass.setPipeline?.(pipe);
+      if (mainBg) rPass.setBindGroup?.(0, mainBg);
+      rPass.setBindGroup?.(1, cachedResBg, [0]);
+      rPass.draw?.(3, 1, 0, 0);
+      rPass.end?.();
+      return true;
+    }
+
+    // Custom `defineMaterial()` multi-material path: 1. Material-ID classification pass -> per-pixel depth key
+    const cPass = encoder.beginRenderPass({
+      colorAttachments: [],
+      depthStencilAttachment: { view: matDepthView, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0 },
+    });
+    const cPipe = getClassifyPipe();
+    if (cPipe) cPass.setPipeline?.(cPipe);
+    if (!cachedCBg || cachedCKey[0] !== visView || cachedCKey[1] !== res.dynSlab || cachedCKey[2] !== res.visList) {
+      cachedCKey = [visView, res.dynSlab, res.visList];
+      cachedCBg = device.createBindGroup({
+        layout: classifyLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 1, resource: { buffer: res.dynSlab } },
+          { binding: 2, resource: { buffer: res.visList } },
+          { binding: 3, resource: visView },
+        ],
+      });
+    }
+    cPass.setBindGroup?.(0, cachedCBg);
+    cPass.draw?.(3, 1, 0, 0);
+    cPass.end?.();
+
+    // 2. Fragment Depth-Equal material-binned resolve pass (dynamic 256B uniform slot per bin!)
+    const binCount = Math.min(mats.length, MAX_VIS_BINS);
+    const pipe = getHdrResolvePipe(useMrt, true);
+    for (let m = 0; m < binCount; m++) {
+      const rPass = encoder.beginRenderPass({
+        colorAttachments: useMrt
+          ? [
+              { view: colorView, loadOp: 'load', storeOp: 'store' },
+              { view: outNormal, loadOp: m === 0 ? 'clear' : 'load', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 1, a: 1 } },
+              { view: outMotion, loadOp: m === 0 ? 'clear' : 'load', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+            ]
+          : [{ view: colorView, loadOp: 'load', storeOp: 'store' }],
+        depthStencilAttachment: { view: matDepthView, depthLoadOp: 'load', depthStoreOp: 'store' },
+      });
+      if (pipe) rPass.setPipeline?.(pipe);
+      if (mainBg) rPass.setBindGroup?.(0, mainBg);
+      rPass.setBindGroup?.(1, cachedResBg, [m * 256]);
+      rPass.draw?.(3, 1, 0, 0);
+      rPass.end?.();
+    }
+    return true;
+  };
+
+  const destroy = () => {
+    if (disposed) return;
+    disposed = true;
+    active = false;
+    setRendererRequests(false);
+    resetBindGroupCache();
+    directPipes.clear();
+    visTex?.destroy?.();
+    visDepthTex?.destroy?.();
+    matDepthTex?.destroy?.();
+    normalTex?.destroy?.();
+    motionTex?.destroy?.();
+    uniformBuf?.destroy?.();
+    visTex = visDepthTex = matDepthTex = normalTex = motionTex = null;
+    visView = visDepthView = matDepthView = normalView = motionView = null;
+  };
+
+  const provider = {
+    id,
+    usePrimitiveIndex: usePrimIndex,
+    supportsDirectSwapchain: true,
+    resolveDrawsSky: !fieldWgsl,
+    maxStorageBuffersPerStage: 8,
+    maxSampledTexturesPerStage: 14,
+    // WebGpuCinemaRenderer #45 & #102 VisBuffer Provider Contract (+ backward aliases)
+    enabled() { return active && !disposed; },
+    isActive() { return active && !disposed; },
+    setActive(v) {
+      active = Boolean(v);
+      if (!disposed) setRendererRequests(active);
+    },
+    prepare(ctx = {}) {
+      if (!active || disposed) return;
+      const targets = ctx.targets ?? renderer?.getFrameGraphTargets?.() ?? ctx;
+      const mats = getMaterialBins();
+      const wantMrt = needsMrtAux(targets);
+      const wantOwnMrt = wantMrt && (!targets?.normalTexture || !targets?.motionTexture);
+      const wantBinned = needsBinnedResolve(mats);
+      const useSceneDepth = (targets.msaa ?? 1) <= 1 && Boolean(targets.depthView);
+      ensureTargets(targets.width ?? renderer?.width ?? 1280, targets.height ?? renderer?.height ?? 720, wantOwnMrt, wantBinned, !useSceneDepth);
+      const res = getResources();
+      if (res) writeVisUniformSlots(res, wantBinned ? mats : [mats[0] ?? 0]);
+    },
+    renderVisBuffer,
+    rasterPass: renderVisBuffer,
+    resolveShading,
+    resolvePass: resolveShading,
+    getVisBufferView() { return visView; },
+    getDepthView() { return matDepthView ?? visDepthView ?? renderer?.getFrameGraphTargets?.()?.depthView ?? null; },
+    getNormalView() { return normalView; },
+    getMotionView() { return motionView; },
+    getTargetDimensions() { return { width, height }; },
+    destroy,
+    dispose: destroy,
+  };
+  return provider;
+}

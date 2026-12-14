@@ -43,10 +43,18 @@ function tempFolder(t) {
 // ---------------------------------------------------------------------------
 test('initialize, ping, tools/list, notifications and unknown methods', async () => {
   const { result } = await handleMcpRequest(request('initialize', {}));
-  assert.equal(result.protocolVersion, '2024-11-05');
+  assert.equal(result.protocolVersion, '2025-11-25');
   assert.deepEqual((await handleMcpRequest(request('ping'))).result, {});
   const { tools } = (await handleMcpRequest(request('tools/list'))).result;
-  assert.deepEqual(tools.map((t) => t.name), ['gelatin_capabilities', 'gelatin_lint', 'gelatin_plan_patch', 'gelatin_apply_patch', 'gelatin_render_still']);
+  assert.deepEqual(tools.map((t) => t.name), [
+    'gelatin_capabilities',
+    'gelatin_lint',
+    'gelatin_plan_patch',
+    'gelatin_apply_patch',
+    'gelatin_render_still',
+    'gelatin_check_walkability',
+    'gelatin_step_sim',
+  ]);
   assert.equal(await handleMcpRequest({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
   assert.equal((await handleMcpRequest(request('nope'))).error.code, -32601);
   assert.equal((await handleMcpRequest('{"jsonrpc":')).error.code, -32700);
