@@ -3,7 +3,7 @@
 // 16-byte aligned binary snapshot with pre-solved world transforms, optional CLOD meshlet DAGs,
 // optional 8-wide CWBVH BLAS, baked materials/textures, scatter slabs, animations, and baked DDGI probes.
 
-import { computeBounds, entryTransform, mat4 } from '../core/index.mjs';
+import { computeBounds, entryTransform, mat4, warnOnce } from '../core/index.mjs';
 import { isIRDocument, materializeIRToScene } from '../ir/index.mjs';
 import { buildCwbvhWasm, buildMeshletDagWasm, loadBvhWasm, loadMeshletWasm } from '../wasm/index.mjs';
 import {
@@ -151,7 +151,7 @@ function serializeTexture(tex, texSlab, texCache, texManifest) {
   return { $texIndex: idx };
 }
 
-function serializeMaterial(mat, texSlab, texCache, texManifest) {
+function serializeMaterial(mat, texSlab, texCache, texManifest, warnings, matIndex) {
   if (!mat || typeof mat !== 'object') return {};
   const out = {};
   const keys = Object.keys(mat);
@@ -169,6 +169,9 @@ function serializeMaterial(mat, texSlab, texCache, texManifest) {
     }
   }
   if (mat.fieldGraph) {
+    const msg = `g4pack bake: material "${mat.id ?? matIndex}" has a procedural fieldGraph which is stripped during .g4pack serialization (only bakedFieldMeta is preserved); bake textures or re-attach defineMaterial() after loadSceneSnapshot().`;
+    warnings.push(msg);
+    warnOnce(msg);
     out.bakedFieldMeta = {
       name: mat.fieldGraph.name ?? mat.id ?? null,
       hasAnalyticalHeightGrad: Boolean(mat.fieldGraph.hasAnalyticalHeightGrad),
@@ -367,6 +370,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
 
   const texCache = new Map();
   const texManifest = [];
+  const warnings = [];
 
   // 1. Materials & Textures
   const rawMaterials = Array.isArray(scene.materials) ? scene.materials : [];
@@ -374,7 +378,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   const materialsManifest = [];
   for (let i = 0; i < rawMaterials.length; i++) {
     matRefToIndex.set(rawMaterials[i], i);
-    materialsManifest.push(serializeMaterial(rawMaterials[i], texSlab, texCache, texManifest));
+    materialsManifest.push(serializeMaterial(rawMaterials[i], texSlab, texCache, texManifest, warnings, i));
   }
   const ensureMaterialIndex = (mat, fallbackIdx) => {
     if (typeof fallbackIdx === 'number' && fallbackIdx >= 0 && fallbackIdx < materialsManifest.length) {
@@ -384,7 +388,7 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     if (mat && typeof mat === 'object') {
       const idx = materialsManifest.length;
       matRefToIndex.set(mat, idx);
-      materialsManifest.push(serializeMaterial(mat, texSlab, texCache, texManifest));
+      materialsManifest.push(serializeMaterial(mat, texSlab, texCache, texManifest, warnings, idx));
       return idx;
     }
     return 0;
@@ -416,6 +420,14 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
   const scatterMeshIndices = new Int32Array(scatterLayers.length);
   for (let i = 0; i < scatterLayers.length; i++) {
     scatterMeshIndices[i] = registerMesh(scatterLayers[i]?.mesh, scatterLayers[i]?.id ?? `scatter_${i}`);
+  }
+
+  if (!includeGeometry && (uniqueMeshes.length > 0 || objects.length > 0)) {
+    const msg = buildMeshlets
+      ? 'g4pack bake: includeGeometry is false — vertex/index slabs are omitted so hydrated snap.scene objects cannot be drawn directly with mountViewer(); attach snap.clodAssets via attachMeshletRuntime() instead.'
+      : 'g4pack bake: includeGeometry is false and meshlets are not built — hydrated snap.scene objects will have no renderable vertex buffers.';
+    warnings.push(msg);
+    warnOnce(msg);
   }
 
   // 3. Serialize unique meshes (+ optional CLOD DAGs + optional CWBVH BLAS)
@@ -725,9 +737,11 @@ export async function bakeSceneSnapshot(sceneOrIr, opts = {}) {
     bytes: packed.bytes,
     manifest: {
       ...manifest,
+      includeGeometry,
       contentHash: packed.contentHash,
       sections: packed.sections,
     },
+    warnings,
     stats: {
       rawBytes: packed.rawBytes,
       compressedBytes: packed.compressedBytes,

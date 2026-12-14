@@ -24,8 +24,14 @@ v=(clamp(log2(max(v,vec3f(1e-6))),vec3f(-12.47393),vec3f(4.026069))+12.47393)/16
 return clamp(vec3f(dot(vec3f(1.19688,-0.09802,-0.09903),v),dot(vec3f(-0.0529,1.1519,-0.09896),v),dot(vec3f(-0.05297,-0.09804,1.15107),v)),vec3f(0.0),vec3f(1.0));}
 fn pbrNeutral(ci:vec3f)->vec3f{var c=max(ci,vec3f(0.0));let x=min(c.r,min(c.g,c.b));let ofs=select(0.04,x-6.25*x*x,x<0.08);c-=vec3f(ofs);let pk=max(c.r,max(c.g,c.b));if(pk<0.76){return clamp(c,vec3f(0.0),vec3f(1.0));}let d=0.24;let np=1.0-d*d/(pk+d-0.76);c*=np/pk;return clamp(mix(c,vec3f(np),1.0-1.0/(0.15*(pk-np)+1.0)),vec3f(0.0),vec3f(1.0));}
 fn triDither(fc:vec2f)->f32{let r1=fract(52.982919*fract(dot(fc,vec2f(0.06711056,0.00583715))));let r2=fract(52.982919*fract(dot(fc+vec2f(17.0,31.0),vec2f(0.06711056,0.00583715))));return(r1+r2-1.0)*(0.5/255.0);}
-fn tonemap(c:vec3f,tm:u32,fc:vec2f)->vec3f{if(tm==2u){return max(c,vec3f(0.0));}let m=select(agx(c),pbrNeutral(c),tm==1u);return clamp(m+vec3f(triDither(fc)),vec3f(0.0),vec3f(1.0));}
+fn tonemap(c:vec3f,tm:u32,fc:vec2f)->vec3f{if(tm==2u){return max(c,vec3f(0.0));}var m:vec3f;if(tm==1u){m=pbrNeutral(c);}else{m=agx(c);}return clamp(m+vec3f(triDither(fc)),vec3f(0.0),vec3f(1.0));}
 fn directTm(c:vec3f,fc:vec2f,iv:vec2f,ex:f32,vg:f32,tm:u32)->vec3f{let v=fc*iv*2.0-1.0;return tonemap(c*max(ex,0.05)*clamp(1.0-dot(v,v)*vg,0.72,1.0),tm,fc);}`;
+
+const AGX_ONLY_WGSL = `fn agx(ci:vec3f)->vec3f{let c=max(ci,vec3f(0.0));var v=vec3f(dot(vec3f(0.84248,0.07843,0.07922),c),dot(vec3f(0.04233,0.87847,0.07917),c),dot(vec3f(0.04238,0.07843,0.87914),c));
+v=(clamp(log2(max(v,vec3f(1e-6))),vec3f(-12.47393),vec3f(4.026069))+12.47393)/16.5;let v2=v*v;let v4=v2*v2;v=15.5*v4*v2-40.14*v4*v+31.96*v4-6.868*v2*v+0.4298*v2+0.1191*v-0.00232;
+return clamp(vec3f(dot(vec3f(1.19688,-0.09802,-0.09903),v),dot(vec3f(-0.0529,1.1519,-0.09896),v),dot(vec3f(-0.05297,-0.09804,1.15107),v)),vec3f(0.0),vec3f(1.0));}
+fn triDither(fc:vec2f)->f32{let r1=fract(52.982919*fract(dot(fc,vec2f(0.06711056,0.00583715))));let r2=fract(52.982919*fract(dot(fc+vec2f(17.0,31.0),vec2f(0.06711056,0.00583715))));return(r1+r2-1.0)*(0.5/255.0);}
+fn directTm(c:vec3f,fc:vec2f,iv:vec2f,ex:f32,vg:f32,tm:u32)->vec3f{let v=fc*iv*2.0-1.0;return clamp(agx(c*max(ex,0.05)*clamp(1.0-dot(v,v)*vg,0.72,1.0))+vec3f(triDither(fc)),vec3f(0.0),vec3f(1.0));}`;
 
 const SKY_STRUCTS = `const PI:f32=3.14159265;const INV_PI:f32=0.31830989;const TWO_PI:f32=6.28318531;
 struct PointLightGpu{posRange:vec4f,colorPower:vec4f,dirCos:vec4f,spotExtra:vec4f};
@@ -73,57 +79,98 @@ export const SKY_COMMON_WGSL = `${TRAIT_OVERRIDES}\n${BASE_STRUCTS}\n${SKY_NOISE
 export const LEAN_DIRECT_FORBIDDEN = traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1 });
 export const LEAN_SKY_FORBIDDEN = traitBits({ HDRI: 1, CLOUDS: 1, VIEWS: 1 });
 
-export function buildLeanSkyDirectWgsl(traits) {
+export function buildLeanShadowOpaqueWgsl() {
+  return `struct FrameUniforms{viewProj:mat4x4f,invViewProj:mat4x4f,shadowViewProj:mat4x4f,camPosTime:vec4f,camRightNear:vec4f,camUpFar:vec4f,camFwdFov:vec4f,viewport:vec4f,sunDirPower:vec4f,sunColorAmb:vec4f,skyZenith:vec4f,skyHorizon:vec4f,groundFog:vec4f,waterWind:vec4f,renderParams:vec4f,modeParams:vec4u,studioBox0Pos:vec4f,studioBox0Col:vec4f,studioBox1Pos:vec4f,studioBox1Col:vec4f,studioBox2Pos:vec4f,studioBox2Col:vec4f,shadowParams:vec4f,lights:array<vec4f,32>,shadowViewProj0:mat4x4f,shadowViewProj1:mat4x4f,shadowCascade:vec4f,ssaoParams:vec4f,prevViewProj:mat4x4f,hdriParams:vec4f,postParams:vec4f};
+struct RenderInstanceGpu{m0:vec4f,m1:vec4f,m2:vec4f,ids:vec4u};
+struct MaterialGpu{baseColorRough:vec4f,metalClearcoat:vec4f,emissiveStrength:vec4f,texMapping:vec4f,wearCavity:vec4f,wearColorAniso:vec4f,anisoParams:vec4f,optics:vec4f,absorptionSss:vec4f,windFlags:vec4f};
+${G0_FM}@group(0)@binding(4)var<uniform>u_cascade:vec4u;@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;
+@vertex fn vs_shadow_mesh(@location(0)pos:vec3f,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{let n=instances[ii];if((n.ids.z&1u)==0u){return vec4f(2.0,2.0,2.0,1.0);}let q=vec4f(pos,1.0);let wp=vec4f(dot(n.m0,q),dot(n.m1,q),dot(n.m2,q),1.0);if(u_cascade.x==0u){return u_frame.shadowViewProj0*wp;}return u_frame.shadowViewProj1*wp;}`;
+}
+
+export function buildLeanSkyDirectWgsl(traits, agxOnly = false) {
   const hasStudio = Boolean(traits & traitBits({ STUDIO: 1 }));
   const hasSky = Boolean(traits & traitBits({ SKY: 1 })) || !hasStudio;
   const hasBoxes = hasStudio && Boolean(traits & traitBits({ BOXES: 1 }));
+  const tmLib = agxOnly ? AGX_ONLY_WGSL : AGX_WGSL;
   const studioFn = hasStudio ? `fn evalStudio(d:vec3f,f:FrameUniforms)->vec3f{let y=clamp(d.y,-1.0,1.0);var c=mix(vec3f(0.045,0.052,0.068),vec3f(0.018,0.022,0.03),pow(max(y,0.0),0.55));c=mix(c,vec3f(0.014,0.016,0.021),smoothstep(0.04,-0.35,y))+vec3f(0.028,0.034,0.046)*pow(max(1.0-abs(y-0.06)*2.1,0.0),3.0);${hasBoxes ? `var bp=array<vec4f,3>(f.studioBox0Pos,f.studioBox1Pos,f.studioBox2Pos);var bc=array<vec4f,3>(f.studioBox0Col,f.studioBox1Col,f.studioBox2Col);for(var i=0u;i<3u;i++){let bd=safeNormalize(bp[i].xyz,vec3f(0.0,1.0,0.0));let pw=bp[i].w;if(pw<=0.001){continue;}let bx=normalize(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(bd.y)>0.94),bd));let by=cross(bd,bx);let ca=dot(d,bd);if(ca>0.05){let pr=d/ca-bd;let hw=max(bc[i].w,0.08);let hh=hw*0.55;let re=smoothstep(0.06,-0.02,max(abs(dot(pr,bx))-hw,abs(dot(pr,by))-hh));c+=bc[i].rgb*(pw*0.85*re*(1.0-0.25*clamp(length(vec2f(dot(pr,bx)/hw,dot(pr,by)/hh)),0.0,1.0)));}}` : ''}return c;}` : '';
-  const atmoFn = hasSky ? `fn evalAtmo(d:vec3f,sd:vec3f,f:FrameUniforms)->vec3f{let ct=clamp(dot(d,sd),-1.0,1.0);let h=1.0-max(d.y,0.0);let h2=h*h;let h4=h2*h2;let su=ct*0.5+0.5;var sk=mix(f.skyZenith.rgb,f.skyHorizon.rgb,h2*h*pow(h,0.2))+f.sunColorAmb.rgb*(0.55*smoothstep(0.42,-0.05,clamp(sd.y,-0.2,1.0))*h4*h2*su*su*su+0.14*h4);let dn=max(1.6084-1.56*ct,0.008);sk+=f.sunColorAmb.rgb*((0.3916/(4.0*PI*dn*sqrt(dn)))*select(0.055,0.015,f.modeParams.x==3u)*max(f.sunDirPower.w*0.32,0.25));if(d.y<0.0){sk=mix(sk,f.groundFog.rgb*max(f.sunColorAmb.w,0.2),smoothstep(0.0,-0.35,d.y));}return max(sk,vec3f(0.0));}` : '';
+  const atmoFn = hasSky ? `fn evalAtmo(d:vec3f,sd:vec3f,f:FrameUniforms)->vec3f{let ct=clamp(dot(d,sd),-1.0,1.0);let h=1.0-max(d.y,0.0);let h2=h*h;let h4=h2*h2;let su=ct*0.5+0.5;var sk=mix(f.skyZenith.rgb,f.skyHorizon.rgb,h2*h*pow(h,0.2))+f.sunColorAmb.rgb*(0.55*smoothstep(0.42,-0.05,clamp(sd.y,-0.2,1.0))*h4*h2*su*su*su+0.14*h4);let idn=inverseSqrt(max(1.6084-1.56*ct,0.008));sk+=f.sunColorAmb.rgb*((0.03116254*idn*idn*idn)*select(0.055,0.015,f.modeParams.x==3u)*max(f.sunDirPower.w*0.32,0.25));if(d.y<0.0){sk=mix(sk,f.groundFog.rgb*max(f.sunColorAmb.w,0.2),smoothstep(0.0,-0.35,d.y));}return max(sk,vec3f(0.0));}` : '';
   const evalSky = hasStudio && !hasSky ? 'let sc=evalStudio(dir,u_frame);'
     : hasSky && !hasStudio ? 'let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let ct=clamp(dot(dir,sd),-1.0,1.0);let sc=evalAtmo(dir,sd,u_frame)+u_frame.sunColorAmb.rgb*(smoothstep(0.99935,0.99982,ct)*28.0+pow(max(ct,0.0),220.0)*2.2)*max(u_frame.sunDirPower.w*0.35,0.4);'
     : 'var sc=vec3f(0.0);if(u_frame.modeParams.x==5u){sc=evalStudio(dir,u_frame);}else{let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let ct=clamp(dot(dir,sd),-1.0,1.0);sc=evalAtmo(dir,sd,u_frame)+u_frame.sunColorAmb.rgb*(smoothstep(0.99935,0.99982,ct)*28.0+pow(max(ct,0.0),220.0)*2.2)*max(u_frame.sunDirPower.w*0.35,0.4);}';
-  return `${SKY_STRUCTS}\n${AGX_WGSL}\n${G0_F}\n${studioFn}${atmoFn}
+  return `${SKY_STRUCTS}\n${tmLib}\n${G0_F}\n${studioFn}${atmoFn}
 struct SkyO{@builtin(position)clip:vec4f,@location(0)ndc:vec2f};
 @vertex fn vs_sky(@builtin(vertex_index)vi:u32)->SkyO{let p=vec2f(f32((vi<<1u)&2u),f32(vi&2u))*2.0-1.0;return SkyO(vec4f(p,0.0,1.0),p);}
 @fragment fn fs_sky_direct(i:SkyO)->@location(0)vec4f{let dir=safeNormalize(u_frame.camFwdFov.xyz+i.ndc.x*u_frame.camRightNear.xyz+i.ndc.y*u_frame.camUpFar.xyz,vec3f(0.0,1.0,0.0));${evalSky}return vec4f(directTm(sc,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
 }
 
-export function buildLeanDirectPbrWgsl(traits, isScatter = false) {
+export function buildLeanDirectPbrWgsl(traits, isScatter = false, opts = {}) {
   const hasShadow = Boolean(traits & traitBits({ SHADOW: 1 }));
   const hasStudio = Boolean(traits & traitBits({ STUDIO: 1 }));
   const hasSky = Boolean(traits & traitBits({ SKY: 1 })) || !hasStudio;
   const hasBoxes = hasStudio && Boolean(traits & traitBits({ BOXES: 1 }));
   const hasSss = Boolean(traits & traitBits({ SSS: 1 }));
+  const simpleMat = Boolean(opts.simpleMat) && !isScatter;
+  const agxOnly = Boolean(opts.agxOnly);
+  const tmLib = agxOnly ? AGX_ONLY_WGSL : AGX_WGSL;
   const shBind = hasShadow ? `@group(0)@binding(6)var shadowMap:texture_depth_2d_array;@group(0)@binding(7)var shadowSampler:sampler_comparison;` : '';
   // Lean 4-tap IGN-rotated Vogel disk PCF (2x faster cold DXC compile on P-16a + 2x faster shadow PCF on P-10).
   const shFn = hasShadow ? `const VOGEL4=array<vec2f,4>(vec2f(0.353553,0.0),vec2f(-0.451548,0.413714),vec2f(0.069116,-0.787542),vec2f(0.569147,0.742341));
 fn sPcf(wp:vec3f,N:vec3f,fc:vec2f,sv:mat4x4f,ly:i32,nb:f32,db:f32,fs:f32)->vec2f{let nl=clamp(dot(N,u_frame.sunDirPower.xyz),0.0,1.0);let sc=sv*vec4f(wp+N*(nb*(1.0+1.5*(1.0-nl))),1.0);let sp=sc.xyz/max(sc.w,1e-6);let su=vec2f(sp.x*0.5+0.5,0.5-sp.y*0.5);let mg=min(min(su.x,1.0-su.x),min(su.y,1.0-su.y));if(mg<=0.004||sp.z<=0.0||sp.z>=1.0){return vec2f(1.0,0.0);}let rd=clamp(sp.z-db*(1.0+1.2*(1.0-nl)),0.0,1.0);let ra=fract(52.982919*fract(dot(fc,vec2f(0.06711056,0.00583715))))*TWO_PI;let fr=fs/max(u_frame.shadowParams.x,256.0);let ca=cos(ra)*fr;let sa=sin(ra)*fr;var vs=0.0;for(var i=0u;i<4u;i++){let o=VOGEL4[i];let d=vec2f(o.x*ca-o.y*sa,o.x*sa+o.y*ca);vs+=textureSampleCompareLevel(shadowMap,shadowSampler,clamp(su+d,vec2f(0.001),vec2f(0.999)),ly,rd);}return vec2f(vs*0.25,smoothstep(0.004,0.08,mg));}
 fn evSh(wp:vec3f,N:vec3f,fc:vec2f)->f32{let st=u_frame.shadowParams.w;if(st<=0.001){return 1.0;}let vd=dot(wp-u_frame.camPosTime.xyz,u_frame.camFwdFov.xyz);let sd=u_frame.shadowCascade.x;let cw=1.0-smoothstep(sd-max(u_frame.shadowCascade.w,0.01),sd,vd);var c0=vec2f(1.0,0.0);if(cw>0.001){c0=sPcf(wp,N,fc,u_frame.shadowViewProj0,0,u_frame.shadowParams.y,u_frame.shadowParams.z,2.1);}let w0=c0.y*cw;if(w0>=0.999){return mix(1.0,c0.x,st);}let c1=sPcf(wp,N,fc,u_frame.shadowViewProj1,1,u_frame.shadowCascade.y,u_frame.shadowCascade.z,2.3);return mix(1.0,mix(mix(1.0,c1.x,c1.y),c0.x,w0),st);}` : '';
-  const atmoFn = hasSky ? `fn evalAtmo(d:vec3f,sd:vec3f,f:FrameUniforms)->vec3f{let ct=clamp(dot(d,sd),-1.0,1.0);let h=1.0-max(d.y,0.0);let h2=h*h;let h4=h2*h2;let su=ct*0.5+0.5;var sk=mix(f.skyZenith.rgb,f.skyHorizon.rgb,h2*h*pow(h,0.2))+f.sunColorAmb.rgb*(0.55*smoothstep(0.42,-0.05,clamp(sd.y,-0.2,1.0))*h4*h2*su*su*su+0.14*h4);let dn=max(1.6084-1.56*ct,0.008);sk+=f.sunColorAmb.rgb*((0.3916/(4.0*PI*dn*sqrt(dn)))*select(0.055,0.015,f.modeParams.x==3u)*max(f.sunDirPower.w*0.32,0.25));if(d.y<0.0){sk=mix(sk,f.groundFog.rgb*max(f.sunColorAmb.w,0.2),smoothstep(0.0,-0.35,d.y));}return max(sk,vec3f(0.0));}` : '';
+  const atmoFn = hasSky ? `fn evalAtmo(d:vec3f,sd:vec3f,f:FrameUniforms)->vec3f{let ct=clamp(dot(d,sd),-1.0,1.0);let h=1.0-max(d.y,0.0);let h2=h*h;let h4=h2*h2;let su=ct*0.5+0.5;var sk=mix(f.skyZenith.rgb,f.skyHorizon.rgb,h2*h*pow(h,0.2))+f.sunColorAmb.rgb*(0.55*smoothstep(0.42,-0.05,clamp(sd.y,-0.2,1.0))*h4*h2*su*su*su+0.14*h4);let idn=inverseSqrt(max(1.6084-1.56*ct,0.008));sk+=f.sunColorAmb.rgb*((0.03116254*idn*idn*idn)*select(0.055,0.015,f.modeParams.x==3u)*max(f.sunDirPower.w*0.32,0.25));if(d.y<0.0){sk=mix(sk,f.groundFog.rgb*max(f.sunColorAmb.w,0.2),smoothstep(0.0,-0.35,d.y));}return max(sk,vec3f(0.0));}` : '';
   const studioFn = hasStudio ? `fn evalStudio(d:vec3f,f:FrameUniforms,cards:bool)->vec3f{let y=clamp(d.y,-1.0,1.0);var c=mix(vec3f(0.045,0.052,0.068),vec3f(0.018,0.022,0.03),pow(max(y,0.0),0.55));c=mix(c,vec3f(0.014,0.016,0.021),smoothstep(0.04,-0.35,y))+vec3f(0.028,0.034,0.046)*pow(max(1.0-abs(y-0.06)*2.1,0.0),3.0);${hasBoxes ? `if(cards){var bp=array<vec4f,3>(f.studioBox0Pos,f.studioBox1Pos,f.studioBox2Pos);var bc=array<vec4f,3>(f.studioBox0Col,f.studioBox1Col,f.studioBox2Col);for(var i=0u;i<3u;i++){let bd=safeNormalize(bp[i].xyz,vec3f(0.0,1.0,0.0));let pw=bp[i].w;if(pw<=0.001){continue;}let bx=normalize(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(bd.y)>0.94),bd));let by=cross(bd,bx);let ca=dot(d,bd);if(ca>0.05){let pr=d/ca-bd;let hw=max(bc[i].w,0.08);let hh=hw*0.55;let re=smoothstep(0.06,-0.02,max(abs(dot(pr,bx))-hw,abs(dot(pr,by))-hh));c+=bc[i].rgb*(pw*0.85*re*(1.0-0.25*clamp(length(vec2f(dot(pr,bx)/hw,dot(pr,by)/hh)),0.0,1.0)));}}}` : ''}return c;}` : '';
   const boxesFn = hasBoxes ? `fn evalBoxes(N:vec3f,V:vec3f,al:vec3f,rg:f32,mt:f32,F0:vec3f,f:FrameUniforms)->vec3f{var bp=array<vec4f,3>(f.studioBox0Pos,f.studioBox1Pos,f.studioBox2Pos);var bc=array<vec4f,3>(f.studioBox0Col,f.studioBox1Col,f.studioBox2Col);let R=reflect(-V,N);var sm=vec3f(0.0);let nv=max(dot(N,V),1e-4);let a0=max(rg*rg,0.0025);for(var i=0u;i<3u;i++){let L0=safeNormalize(bp[i].xyz,vec3f(0.0,1.0,0.0));let pw=bp[i].w;if(pw<=0.001){continue;}let aw=clamp(bc[i].w,0.06,0.85);let c2r=dot(L0,R)*R-L0;let Lr=safeNormalize(L0+c2r*clamp(aw/max(length(c2r),1e-4),0.0,1.0),L0);let a1=max(clamp(rg*rg+aw*0.24,0.001225,1.0),0.0025);let nf=clamp((a0/a1)*1.15,0.22,1.0);let df=(1.0-mt)*al*INV_PI*(0.18+0.82*max(dot(N,L0),0.0));let nlr=max(dot(N,Lr),0.0);var sp=vec3f(0.0);if(nlr>0.0){let H=safeNormalize(V+Lr,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);sp=fSch(vh,F0)*(dGgx(nh,a1)*vGgx(nv,nlr,a1))*nlr*nf;}sm+=(df+sp)*bc[i].rgb*pw;}return sm;}` : '';
   const studioCheck = hasStudio && !hasSky ? 'true' : (hasSky && !hasStudio ? 'false' : 'u_frame.modeParams.x==5u');
+  // Glossy/metallic surfaces (rg < 0.55 || mt > 0.1) evaluate full evalAtmo(R) reflection (exact meshlet_matches_mesh parity);
+  // rough matte dielectrics (F0 ~ 0.04 -> < 3% specular weight) skip the 2 redundant evalAtmo calls (~2x faster P-12 / P-23 GPU!).
+  const skyEnvCode = `let su=evalAtmo(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),sd,u_frame);let di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));var spEnv=mix(u_frame.skyHorizon.rgb*0.72,su,clamp(R.y*0.5+0.45,0.0,1.0));if(rg<0.55||mt>0.1){let dim=evalAtmo(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),sd,u_frame);spEnv=mix(evalAtmo(R,sd,u_frame),dim,clamp(rg*rg*1.15,0.0,1.0));}`;
   const diCode = hasStudio && !hasSky
     ? `let di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));var spEnv=vec3f(0.16,0.18,0.22);if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}`
     : hasSky && !hasStudio
-      ? `let su=evalAtmo(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),sd,u_frame);let di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));let dim=evalAtmo(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),sd,u_frame);var spEnv=dim;if(rg<0.72){spEnv=mix(evalAtmo(R,sd,u_frame),dim,clamp(rg*rg*1.15,0.0,1.0));}`
-      : `let inSt=${studioCheck};var di=vec3f(0.0);var spEnv=vec3f(0.16,0.18,0.22);if(inSt){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}}else{let su=evalAtmo(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),sd,u_frame);di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));let dim=evalAtmo(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),sd,u_frame);spEnv=dim;if(rg<0.72){spEnv=mix(evalAtmo(R,sd,u_frame),dim,clamp(rg*rg*1.15,0.0,1.0));}}`;
-  const hdrStructs = isScatter ? `${MESH_STRUCTS}\nstruct CompactScatterRecord{posScale:vec4f,packed:vec4u};\n${SWAY_WGSL}` : `${MESH_STRUCTS}\n${MESH_SWAY_WGSL}`;
+      ? skyEnvCode
+      : `let inSt=${studioCheck};var di=vec3f(0.0);var spEnv=vec3f(0.16,0.18,0.22);if(inSt){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));if(rg<0.72){spEnv=mix(evalStudio(R,u_frame,rg<0.36),spEnv,clamp(rg*rg*1.15,0.0,1.0));}}else{let su=evalAtmo(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),sd,u_frame);di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));spEnv=mix(u_frame.skyHorizon.rgb*0.72,su,clamp(R.y*0.5+0.45,0.0,1.0));if(rg<0.55||mt>0.1){let dim=evalAtmo(vec3f(R.x*0.4,max(R.y*0.4+0.25,0.05),R.z*0.4),sd,u_frame);spEnv=mix(evalAtmo(R,sd,u_frame),dim,clamp(rg*rg*1.15,0.0,1.0));}}`;
+  const noSwayMeshHelpers = `fn xPos(i:RenderInstanceGpu,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}
+fn xNrm(i:RenderInstanceGpu,n:vec3f)->vec3f{let r0=i.m0.xyz;let r1=i.m1.xyz;let r2=i.m2.xyz;let c0=cross(r1,r2);let c1=cross(r2,r0);let c2=cross(r0,r1);return safeNormalize(vec3f(dot(c0,n),dot(c1,n),dot(c2,n))*select(1.0,-1.0,dot(r0,c0)<0.0),vec3f(0.0,1.0,0.0));}`;
+  const hdrStructs = isScatter ? `${MESH_STRUCTS}\nstruct CompactScatterRecord{posScale:vec4f,packed:vec4u};\n${SWAY_WGSL}`
+    : simpleMat ? `${MESH_STRUCTS}\n${noSwayMeshHelpers}` : `${MESH_STRUCTS}\n${MESH_SWAY_WGSL}`;
   const g1Bind = isScatter
     ? `@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;@group(1)@binding(1)var<storage,read>visibleIndices:array<u32>;`
     : `@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;`;
-  const vsFn = isScatter
-    ? `@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.attr,mid,max(f32(r.packed.w&65535u)/65535.0,0.01),v.vCol);}`
-    : `@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let n=instances[ii];if((n.ids.z&1u)==0u){return LeanOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0.0,v.vCol);}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.attr,n.ids.y,select(-2.0,0.0,(n.ids.z&4u)!=0u),v.vCol);}`;
-  const seedTint = isScatter ? `let sdAbs=abs(i.instSeed);if(sdAbs>0.001&&sdAbs<1.5){al*=mix(vec3f(0.86,0.92,0.84),vec3f(1.12,1.06,0.94),sdAbs);}` : '';
-  const sssTerm = hasSss ? `let ss=m.absorptionSss.w;if(ss>0.005){dirRd+=al*(ss*(max((dot(N,sd)+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-sd),0.0),3.0)*0.65)*INV_PI*(1.0-mt))*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}` : '';
-  return `${hdrStructs}\n${AGX_WGSL}
+  if (simpleMat) {
+    // Ultra-lean scalar-only direct WGSL fast path (P-16a cold compile + P-10/P-01/P-23): no sway/wear/cavity/emissive/sheen/unlit/pbrNeutral.
+    return `${hdrStructs}\n${tmLib}
 ${G0_FM}${shBind}${g1Bind}
 fn fSch(c:f32,F:vec3f)->vec3f{let x=clamp(1.0-c,0.0,1.0);let x2=x*x;return F+(vec3f(1.0)-F)*(x2*x2*x);}
 fn dGgx(nh:f32,a:f32)->f32{let a2=a*a;let d=nh*nh*(a2-1.0)+1.0;return a2/max(PI*d*d,1e-7);}
 fn vGgx(nv:f32,nl:f32,a:f32)->f32{let a2=a*a;return 0.5/max(nl*sqrt(nv*nv*(1.0-a2)+a2)+nv*sqrt(nl*nl*(1.0-a2)+a2),1e-5);}
 fn envBrdfAB(rg:f32,nv:f32)->vec2f{let r=rg*vec4f(-1.0,-0.0275,-0.572,0.022)+vec4f(1.0,0.0425,1.04,-0.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;return vec2f(-1.04,1.04)*a+r.zw;}
-fn envBrdf(F:vec3f,rg:f32,nv:f32)->vec3f{let ab=envBrdfAB(rg,nv);let E=max(ab.x+ab.y,0.05);return(F*ab.x+vec3f(ab.y))*(vec3f(1.0)+F*(1.0/E-1.0));}
+${atmoFn}${studioFn}${boxesFn}${shFn}
+struct VertexInCol{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)vCol:vec4f,@location(5)uv1:vec2f};
+struct LeanOut{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)@interpolate(flat)materialId:u32,@location(3)@interpolate(flat)instSeed:f32,@location(4)vCol:vec4f};
+@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let n=instances[ii];if((n.ids.z&1u)==0u){return LeanOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),0u,0.0,v.vCol);}let wp=xPos(n,v.position);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),n.ids.y,select(-2.0,0.0,(n.ids.z&4u)!=0u),v.vCol);}
+@fragment fn fs_pbr_direct(i:LeanOut)->@location(0)vec4f{
+let m=materials[i.materialId];let N=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let dnx=dpdx(N);let dny=dpdy(N);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);
+let al=m.baseColorRough.rgb*i.vCol.rgb;let mt=clamp(m.metalClearcoat.x,0.0,1.0);let r0=clamp(m.baseColorRough.w,0.03,0.98);let rg=sqrt(clamp(r0*r0+gAa,0.0009,0.9604));
+let F0=mix(vec3f(0.04),al,mt);let V=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let nv=max(dot(N,V),1e-4);let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));
+let nl=max(dot(N,sd),0.0);var sh=1.0;${hasShadow ? `if(i.instSeed>=-0.0005&&nl>0.0){sh=evSh(i.worldPos,N,i.clip.xy);}` : ''}
+let ab=envBrdfAB(rg,nv);let ms=vec3f(1.0)+F0*(1.0/max(ab.x+ab.y,0.05)-1.0);
+var dirRd=vec3f(0.0);if(nl>0.0){let H=safeNormalize(V+sd,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);let a=max(rg*rg,0.0025);dirRd=((vec3f(1.0)-F)*(1.0-mt)*al*INV_PI+F*(dGgx(nh,a)*vGgx(nv,nl,a))*ms)*(nl*u_frame.sunDirPower.w*sh)*u_frame.sunColorAmb.rgb;}
+${hasBoxes ? `if(${studioCheck}){dirRd+=evalBoxes(N,V,al,rg,mt,F0,u_frame);}` : ''}
+let ap=max(u_frame.sunColorAmb.w,0.05);let R=reflect(-V,N);${diCode}
+let indRd=((vec3f(1.0)-fSch(nv,F0))*(1.0-mt)*al*di+spEnv*(F0*ab.x+vec3f(ab.y))*ms)*ap;
+return vec4f(directTm(max(dirRd+indRd,vec3f(0.0)),i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
+  }
+  const vsFn = isScatter
+    ? `@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.attr,mid,max(f32(r.packed.w&65535u)/65535.0,0.01),v.vCol);}`
+    : `@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->LeanOut{let n=instances[ii];if((n.ids.z&1u)==0u){return LeanOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0.0,v.vCol);}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return LeanOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.attr,n.ids.y,select(-2.0,0.0,(n.ids.z&4u)!=0u),v.vCol);}`;
+  const seedTint = isScatter ? `let sdAbs=abs(i.instSeed);if(sdAbs>0.001&&sdAbs<1.5){al*=mix(vec3f(0.86,0.92,0.84),vec3f(1.12,1.06,0.94),sdAbs);}` : '';
+  const sssTerm = hasSss ? `let ss=m.absorptionSss.w;if(ss>0.005){dirRd+=al*(ss*(max((dot(N,sd)+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-sd),0.0),3.0)*0.65)*INV_PI*(1.0-mt))*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}` : '';
+  return `${hdrStructs}\n${tmLib}
+${G0_FM}${shBind}${g1Bind}
+fn fSch(c:f32,F:vec3f)->vec3f{let x=clamp(1.0-c,0.0,1.0);let x2=x*x;return F+(vec3f(1.0)-F)*(x2*x2*x);}
+fn dGgx(nh:f32,a:f32)->f32{let a2=a*a;let d=nh*nh*(a2-1.0)+1.0;return a2/max(PI*d*d,1e-7);}
+fn vGgx(nv:f32,nl:f32,a:f32)->f32{let a2=a*a;return 0.5/max(nl*sqrt(nv*nv*(1.0-a2)+a2)+nv*sqrt(nl*nl*(1.0-a2)+a2),1e-5);}
+fn envBrdfAB(rg:f32,nv:f32)->vec2f{let r=rg*vec4f(-1.0,-0.0275,-0.572,0.022)+vec4f(1.0,0.0425,1.04,-0.04);let a=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;return vec2f(-1.04,1.04)*a+r.zw;}
 ${atmoFn}${studioFn}${boxesFn}${shFn}
 struct VertexInCol{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)vCol:vec4f,@location(5)uv1:vec2f};
 struct LeanOut{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)attr:vec4f,@location(3)@interpolate(flat)materialId:u32,@location(4)@interpolate(flat)instSeed:f32,@location(5)vCol:vec4f};
@@ -136,15 +183,16 @@ let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity
 let ao=clamp(mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 if((mf&4u)!=0u){return vec4f(directTm(max(al+em,vec3f(0.0)),i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}
-rg=clamp(sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),0.03,0.98);
-let ior=max(m.metalClearcoat.w,1.0);let dF0=pow((ior-1.0)/(ior+1.0),2.0);let F0=mix(vec3f(dF0),al,mt);let shn=f32((xF>>8u)&255u)*(1.0/255.0);
+rg=sqrt(clamp(rg*rg+gAa,0.0009,0.9604));
+let ior=max(m.metalClearcoat.w,1.0);let iF=(ior-1.0)/(ior+1.0);let F0=mix(vec3f(iF*iF),al,mt);let shn=f32((xF>>8u)&255u)*(1.0/255.0);
 let V=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let nv=max(dot(N,V),1e-4);let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));
-let nl=max(dot(N,sd),0.0);var sh=1.0;${hasShadow ? `if(i.instSeed>=-0.0005&&(nl>0.0${hasSss ? '||m.absorptionSss.w>0.005' : ''})){sh=evSh(i.worldPos,N,i.clip.xy);}` : ''}sh*=mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-nl));
-var dirRd=vec3f(0.0);if(nl>0.0){let H=safeNormalize(V+sd,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);let a=max(rg*rg,0.0025);let ab=envBrdfAB(rg,nv);let ms=vec3f(1.0)+F0*(1.0/max(ab.x+ab.y,0.05)-1.0);var ly=((vec3f(1.0)-F)*(1.0-mt)*al*INV_PI+F*(dGgx(nh,a)*vGgx(nv,nl,a))*ms)*nl;if(shn>0.005){let shF=pow(clamp(1.0-nh,0.0,1.0),3.0)*shn;ly=ly*(1.0-shF*0.35)+vec3f(shF*0.42*nl*INV_PI);}dirRd=ly*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}${sssTerm}
+let nl=max(dot(N,sd),0.0);var sh=1.0;${hasShadow ? `if(i.instSeed>=-0.0005&&(nl>0.0${hasSss ? '||m.absorptionSss.w>0.005' : ''})){sh=evSh(i.worldPos,N,i.clip.xy);}` : ''}if(ao<0.999){sh*=mix(1.0,smoothstep(0.12,0.68,ao),0.35*(1.0-nl));}
+let ab=envBrdfAB(rg,nv);let ms=vec3f(1.0)+F0*(1.0/max(ab.x+ab.y,0.05)-1.0);
+var dirRd=vec3f(0.0);if(nl>0.0){let H=safeNormalize(V+sd,N);let nh=max(dot(N,H),0.0);let vh=max(dot(V,H),0.0);let F=fSch(vh,F0);let a=max(rg*rg,0.0025);var ly=((vec3f(1.0)-F)*(1.0-mt)*al*INV_PI+F*(dGgx(nh,a)*vGgx(nv,nl,a))*ms)*nl;if(shn>0.005){let shF=pow(clamp(1.0-nh,0.0,1.0),3.0)*shn;ly=ly*(1.0-shF*0.35)+vec3f(shF*0.42*nl*INV_PI);}dirRd=ly*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));}${sssTerm}
 ${hasBoxes ? `if(${studioCheck}){dirRd+=evalBoxes(N,V,al,rg,mt,F0,u_frame);}` : ''}
 let ap=max(u_frame.sunColorAmb.w,0.05);let R=reflect(-V,N);${diCode}
-let so=clamp(pow(nv+ao,exp2(-16.0*rg-1.0))-1.0+ao,0.05,1.0);
-let indRd=(vec3f(1.0)-fSch(nv,F0))*(1.0-mt)*al*di*(ap*ao)+spEnv*envBrdf(F0,rg,nv)*(ap*so);
+var so=1.0;if(ao<0.999){so=clamp(pow(nv+ao,exp2(-16.0*rg-1.0))-1.0+ao,0.05,1.0);}
+let indRd=(vec3f(1.0)-fSch(nv,F0))*(1.0-mt)*al*di*(ap*ao)+spEnv*(F0*ab.x+vec3f(ab.y))*ms*(ap*so);
 return vec4f(directTm(max(dirRd+indRd+em,vec3f(0.0)),i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
 }
 

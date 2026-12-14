@@ -10,13 +10,14 @@ npm test                                      # all tests, without a graphics ca
 npm run check:types                           # the type declarations, and the code in the docs against them
 npm run check:rules                           # unused public names, silent catches, one module in another's private fields
 npm run build                                 # bundles, and their size limits
+npm run setup:hooks                           # enables local .githooks/pre-push gate for pushes to main and v* tags
 npm run test:shared                           # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu                            # real pixels in Chrome, on the graphics card
 npm run bench:gpu                             # speed against three.js, on the graphics card
-node gelatin.mjs help                         # check, plan-patch, stills, schema, mcp
+node gelatin.mjs help                         # check, plan-patch, stills, schema, bake, build-meshlets, mcp
 ```
 - `node gelatin.mjs stills scene.ir.json --out ./stills --aov beauty,pickId` draws without a graphics card, so use it to look at a scene.
-- The MCP server has `capabilities`, `lint`, `plan_patch`, `apply_patch` and `render_still`. It reads and writes only inside `--root` (default: the current folder), and writes only `.png` files.
+- The MCP server has `capabilities`, `lint`, `plan_patch`, `apply_patch`, `render_still`, `check_walkability`, and `step_sim`. It reads and writes only inside `--root` (default: the current folder), and writes only `.png` files.
 
 ## Where things are
 Each folder in `src/` is one import, and `types/` has a file of the same name.
@@ -27,7 +28,7 @@ Each folder in `src/` is one import, and `types/` has a file of the same name.
 - `gpu`: the WebGPU renderer. `viewer`: `mountViewer`, the WebGL 2 and software renderers, live edits.
 - `react`: SSR-safe React 18/19 StrictMode viewer hook and canvas adapter (zero hard `react` runtime dependency).
 - `@gelatin/engine/react`: `createGelatinReact`, `useGelatinViewer`, `mountViewerWithAbort`, `isAbortError`
-- `gltf`, `anim`, `sim`, `fx`, `meshlet`: optional, and nothing in the root import may import them.
+- `gltf`, `anim`, `sim`, `fx`, `meshlet`, `bake`: optional, and nothing in the root import may import them.
 - `wasm`: loads `dist/kernels/*.wasm`, built from `crates/`. Each kernel has a JavaScript copy that gives the same result.
 - `scripts/chrome.mjs` and `scripts/frames.mjs`: headless Chrome harness, cross-process GPU mutex, and frame tools.
 - `@gelatin/engine/testing`: `openChrome`, `serve`, `acquireGpuLock`, `withGpuLock`, `isPidAlive`, `DEFAULT_GPU_LOCK_PATH`, `ROOT`, `sleep`, `flag`, `option`

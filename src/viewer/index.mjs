@@ -189,18 +189,49 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     if (ownsCanvas) canvas.remove?.();
   };
 
+  // Pre-parse plain initial scenes so WebGPU pipeline compilation can start immediately after init() (P-16a cold speedup).
+  const isPlainInitScene = sceneOrFactory != null && typeof sceneOrFactory !== 'function' && typeof sceneOrFactory.then !== 'function' && !opts.grid;
+  let preScene = null, earlySceneReady = null, earlySceneDone = false, earlySceneErr = null;
+  if (isPlainInitScene) {
+    try { preScene = readScene(sceneOrFactory); } catch { preScene = null; }
+  }
+  const EARLY_R1_FEATURES = ['texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc', 'subgroups', 'shader-f16'];
+
   const make = {
     async webgpu() {
       if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-      // Overlap requestAdapter() with dynamic renderer chunk import to trim cold first-frame latency (P-16a).
+      // Overlap BOTH requestAdapter() AND requestDevice() with dynamic renderer chunk import (cuts ~30-45 ms off cold P-16a!).
       const windows = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
-      const earlyAdapter = !rendererOptions.gpu
+      const earlyGpu = !rendererOptions.gpu
         ? navigator.gpu.requestAdapter(windows ? undefined : { powerPreference: rendererOptions.powerPreference ?? 'high-performance' })
-          .then((a) => a ?? (windows ? null : navigator.gpu.requestAdapter())).catch(() => null)
+          .then((a) => a ?? (windows ? null : navigator.gpu.requestAdapter()))
+          .then(async (adapter) => {
+            if (!adapter) return null;
+            const has = adapter.limits ?? {}, requiredLimits = {};
+            for (const [k, standard, most] of [['maxTextureArrayLayers', 256, 2048], ['maxTextureDimension2D', 8192, 8192], ['maxStorageBufferBindingSize', 134217728, 1073741824], ['maxBufferSize', 268435456, 2147483648]]) {
+              if (has[k] > standard && most > standard) requiredLimits[k] = Math.min(most, has[k]);
+            }
+            const requiredFeatures = rendererOptions.forceBaseline ? [] : EARLY_R1_FEATURES.filter((f) => adapter.features?.has?.(f));
+            const desc = {};
+            if (Object.keys(requiredLimits).length) desc.requiredLimits = requiredLimits;
+            if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
+            try {
+              const device = await adapter.requestDevice(desc);
+              if (signal?.aborted) { try { device.destroy(); } catch { /* gone */ } return null; }
+              return { adapter, device, ownsDevice: true };
+            } catch {
+              return { adapter };
+            }
+          }).catch(() => null)
         : null;
-      const [{ WebGpuCinemaRenderer }, adapter] = await Promise.all([import('../gpu/renderer.mjs'), earlyAdapter]);
-      const initOpts = adapter && !rendererOptions.gpu ? { ...rendererOptions, gpu: { adapter } } : rendererOptions;
-      const r = new WebGpuCinemaRenderer(initOpts), info = await r.init(canvas);
+      const [{ WebGpuCinemaRenderer }, gpuPair] = await Promise.all([import('../gpu/renderer.mjs'), earlyGpu]);
+      if (signal?.aborted) {
+        if (gpuPair?.ownsDevice) try { gpuPair.device?.destroy?.(); } catch { /* gone */ }
+        throw makeAbortError(signal.reason);
+      }
+      const initOpts = gpuPair && !rendererOptions.gpu ? { ...rendererOptions, gpu: gpuPair } : rendererOptions;
+      let r = new WebGpuCinemaRenderer(initOpts);
+      const info = await r.init(canvas);
       if (requestedQuality === 'auto' && info?.adapterInfo) {
         const refined = detectAutoQuality(info.adapterInfo);
         if (refined !== quality) {
@@ -208,11 +239,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
           if (opts.drs === undefined) drsEnabled = Boolean(profile.drs);
           if (quality === 'mobile' && opts.msaa === undefined && opts.antialias === undefined && r.getMsaaCount() > 1) {
             r.dispose();
-            const mr = new WebGpuCinemaRenderer({ ...rendererOptions, msaa: 1, ssao: true, ssgi: false, shadows: true, shadowSize: opts.shadowSize ?? 1024, pbrTexSize: opts.pbrTexSize ?? 512 });
-            await mr.init(canvas);
-            return mr;
+            r = new WebGpuCinemaRenderer({ ...rendererOptions, msaa: 1, ssao: true, ssgi: false, shadows: true, shadowSize: opts.shadowSize ?? 1024, pbrTexSize: opts.pbrTexSize ?? 512 });
+            await r.init(canvas);
           }
         }
+      }
+      if (preScene && !signal?.aborted) {
+        r.resize(size.backingW, size.backingH, size.dpr);
+        r.setAOVMode(aov);
+        try {
+          earlySceneReady = r.setScene(preScene);
+          if (opts.environment != null) r.setEnvironment(opts.environment);
+          earlySceneDone = true;
+        } catch (e) { earlySceneErr = e; }
       }
       return r;
     },
@@ -237,8 +276,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
   const softwarePicture = renderer.renderToTexture ? null : (await software()).renderSoftware;
   if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
-  renderer.resize(size.backingW, size.backingH, size.dpr);
-  renderer.setAOVMode(aov);
+  if (!earlySceneDone) {
+    renderer.resize(size.backingW, size.backingH, size.dpr);
+    renderer.setAOVMode(aov);
+  }
   const camera = new OrbitCameraController({ ...opts.camera, reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH, onWarning: note });
   const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
   const times = new FrameTimes();
@@ -253,9 +294,15 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     const box = edges(v.rect, width, height);
     return { box, state: v.camera.getCameraState(box[2] / box[3]) };
   });
-  const aspect = () => { const [, , w, h] = edges(views.find((v) => v.camera === camera)?.rect ?? [0, 0, 1, 1], size.backingW, size.backingH); return w / h; };
+  const aspect = () => {
+    if (!views.length) return size.backingW / Math.max(1, size.backingH);
+    const [, , w, h] = edges(views.find((v) => v.camera === camera)?.rect ?? [0, 0, 1, 1], size.backingW, size.backingH);
+    return w / h;
+  };
   const view = () => camera.getCameraState(aspect());
-  const render = (width, height, force) => panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, views.length ? { force: force || i > 0, viewport: box, clear: i === 0 } : { force }) !== false);
+  const render = (width, height, force) => (!views.length
+    ? renderer.render(camera.getCameraState(width / Math.max(1, height)), elapsed, { force }) !== false
+    : panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, { force: force || i > 0, viewport: box, clear: i === 0 }) !== false));
 
   /** Dynamic Resolution Scaling (DRS) frame-time governor (scales internal render resolution 50%..100%). */
   const updateDrs = (frameMs) => {
@@ -357,9 +404,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (disposed) return null;
       const { autoFrame, padding } = read('setScene', settings);
       const turn = ++loads, first = mounting;
-      const given = typeof next === 'function' ? await next(handle) : (next && typeof next.then === 'function' ? await next : next);
+      if (first && earlySceneErr) { const err = earlySceneErr; earlySceneErr = null; throw err; }
+      const usedEarly = first && earlySceneDone && next === sceneOrFactory;
+      const given = usedEarly ? preScene : (typeof next === 'function' ? await next(handle) : (next && typeof next.then === 'function' ? await next : next));
       if (disposed || turn !== loads) return null;
-      const loaded = readScene(given);
+      const loaded = usedEarly ? preScene : readScene(given);
       for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
       checkEnvironment(loaded.environment);
       checkLights(loaded.lights);
@@ -368,8 +417,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (opts.grid && !scene.objects.some((o) => o.id === '__gelatin_grid__')) {
         scene.objects.push((await viewerIo()).buildReferenceGrid(opts.grid));
       }
-      const ready = renderer.setScene(scene);
-      if (first && opts.environment != null) renderer.setEnvironment(opts.environment);
+      const ready = usedEarly ? earlySceneReady : renderer.setScene(scene);
+      if (usedEarly) { earlySceneDone = false; earlySceneReady = null; }
+      else if (first && opts.environment != null) renderer.setEnvironment(opts.environment);
       if (autoFrame ?? (opts.autoFrame !== false && !cameraGiven && !framed && hasContent)) {
         const frameTarget = opts.grid ? { ...scene, objects: scene.objects.filter((o) => o.id !== '__gelatin_grid__') } : scene;
         camera.frameBounds(frameTarget, padding, { aspect: aspect() });
@@ -476,6 +526,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
     frame(what = null, padding = undefined) {
       if (disposed) return null;
+      renderer.flushPendingPositions?.();
       const number = typeof what === 'number', target = number ? scene : typeof what === 'string' ? findObject(scene, what) : what ?? scene;
       if (!target) { note(`frame: unknown object "${what}".${didYouMean(what, scene.objects.map((o) => o.id))}`); return null; }
       const state = camera.frameBounds(target, number ? what : padding, { aspect: aspect() });
@@ -514,6 +565,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     project(what, settings) {
+      renderer.flushPendingPositions?.();
       const { space, view: index } = read('project', settings);
       const p = projector(space, index);
       if (Array.isArray(what) || ArrayBuffer.isView(what)) { const at = p.point(what); return { ...at, visible: at.inView, bboxPx: null }; }
@@ -522,6 +574,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     inspect(settings) {
+      renderer.flushPendingPositions?.();
       const { samplePixels: sample = true } = read('inspect', settings);
       commitResize();
       const unknown = {}, drawn = dirty || (sample && backend !== 'software') ? draw() : true, p = projector(), { state } = p, tel = handle.getTelemetry();

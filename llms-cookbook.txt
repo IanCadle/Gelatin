@@ -347,7 +347,7 @@ for (const warning of asset.warnings) console.log(warning); // anything that is 
 const view = await mountViewer('#stage', asset.scene, { environment: 'studio', autoFrame: true });
 await view.whenTexturesReady();
 ```
-- Meshopt, quantized and KTX2 files load as they are. Draco needs `dracoDecoder: async (bytes, ext, prim, json) => ({ positions, normals, uvs, indices })`, and Basis textures need `ktx2Transcoder: async (ktx2) => ({ width, height, rgba })`, both as options of `loadGLB`.
+- Meshopt, quantized, and KTX2 (including built-in BasisU UASTC/ETC1S) files load as they are. Draco needs `dracoDecoder: async (bytes, ext, prim, json) => ({ positions, normals, uvs, indices })` as an option of `loadGLB` (an optional `ktx2Transcoder: async (ktx2) => ({ width, height, rgba })` may still override the built-in BasisU decoder).
 - A material has one texture transform. When a file gives its textures different ones, the colour texture's is used and a warning says so.
 - A picture that uses the second set of texture coordinates (`texCoord: 1`) reads `mesh.uvs1`. Recipe 34 does it by hand.
 - `asset.scene.environment` is null, so the viewer's `environment` option lights it.
@@ -490,10 +490,10 @@ viewer.remove('marks');
 ```
 Lines are one pixel wide and have no light on them. For a thick line use `geom.tubeSpline`.
 
-### 31. Two views in one canvas. **WebGPU only**
-Elsewhere `setViews` warns, gives `false`, and the main camera stays.
+### 31. Two views in one canvas. **WebGPU and WebGL 2**
+On software `setViews` warns, gives `false`, and the main camera stays.
 ```js
-if (viewer.backend === 'webgpu') {
+if (viewer.backend !== 'software') {
   viewer.setViews([
     { rect: [0, 0, 1, 1] }, // x, y, width, height from 0 to 1, from the top left. No camera: the one the pointer moves
     { rect: [0.7, 0.05, 0.25, 0.25], camera: { eye: [0, 8, 0.01], target: [0, 0, 0] } }, // a map in the corner, drawn on top
@@ -533,7 +533,7 @@ await mountViewer('#stage', scene, {
 For grass, stones and anything else in the tens of thousands, use a scatter layer (recipe 12).
 
 ### 34. Two sets of texture coordinates
-Pictures read `mesh.uvs`, or `mesh.uvs1` when they say `texCoord: 1`. Software and WebGL 2 draw only the colour picture, with either set.
+Pictures read `mesh.uvs`, or `mesh.uvs1` when they say `texCoord: 1`. WebGPU and WebGL 2 draw normal, ORM/AO, and emissive textures in addition to colour; software draws only the colour picture, with either set.
 ```js
 import { geom } from '@gelatin/engine';
 const plate = geom.plane(2, 2);

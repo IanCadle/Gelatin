@@ -1,0 +1,43 @@
+#!/bin/sh
+# Gelatin 4 pre-push safeguard.
+# Hard-gates pushes to refs/heads/main and refs/tags/v* while keeping feature-branch pushes fast.
+# Enable locally via: npm run setup:hooks
+
+set -eu
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+NEEDS_CHECK=0
+PROTECTED_REFS=""
+
+while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+  [ -z "${remote_ref:-}" ] && continue
+  # Never block branch/tag deletions (40 zero hex chars)
+  [ "${local_sha:-}" = "$ZERO_SHA" ] && continue
+  case "$remote_ref" in
+    refs/heads/main|refs/tags/v*)
+      NEEDS_CHECK=1
+      if [ -n "$PROTECTED_REFS" ]; then
+        PROTECTED_REFS="${PROTECTED_REFS}, ${remote_ref}"
+      else
+        PROTECTED_REFS="${remote_ref}"
+      fi
+      ;;
+  esac
+done
+
+if [ "$NEEDS_CHECK" -eq 0 ]; then
+  exit 0
+fi
+
+if [ "${GELATIN_PRE_PUSH_DRY_RUN:-0}" = "1" ]; then
+  echo "GATE:${PROTECTED_REFS}"
+  exit 0
+fi
+
+if [ "${GELATIN_SKIP_PRE_PUSH:-0}" = "1" ]; then
+  echo "[pre-push] GELATIN_SKIP_PRE_PUSH=1 set; skipping gate for ${PROTECTED_REFS}." >&2
+  exit 0
+fi
+
+echo "[pre-push] Running Gelatin 4 release gate before pushing to ${PROTECTED_REFS}..." >&2
+exec node scripts/pre-push-check.mjs

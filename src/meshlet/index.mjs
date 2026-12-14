@@ -464,6 +464,9 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const id = String(opts.id ?? `meshlet_${_nextMeshletRuntimeId++}`);
   const cullId = `${id}-cull`, drawId = `${id}-draw`, shadowId = `${id}_shadow`, pickId = `${id}_pick`;
   const multiSlab = packMultiSlabAssets(assets, { maxSlabBytes: opts.maxSlabBytes });
+  if (multiSlab.slabs.length > 1) {
+    warnOnce(`attachMeshletRuntime("${id}"): packed assets span ${multiSlab.slabs.length} geometry slabs (> single-slab limit); v1.1 draws only slab 0. Split assets across separate attachMeshletRuntime() calls until multi-slab dispatch ships in v1.2+.`);
+  }
   const own = opts.materials?.length
     ? opts.materials.map((source, i) => ({ source, look: normalizeMaterial(source), label: String(source.id ?? source.name ?? `${id}[${i}]`), textures: null, oldTextures: null, images: null }))
     : null;

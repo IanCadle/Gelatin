@@ -149,7 +149,7 @@ test('Phase 3: Mobile TBDR detection, VisBuffer provider contract (#45/#46), Fra
   assert.equal(events.at(-1), 'dispose');
   desktop.dispose();
 
-  // Simulated mobile Mali GPU adapter -> isMobileTbdr === true -> TAAU auto-selects SGSR2!
+  // Simulated mobile Mali GPU adapter -> isMobileTbdr === true -> preview TAAU auto-selects SGSR2!
   const prevAdapter = navigator.gpu.requestAdapter;
   navigator.gpu.requestAdapter = async () => {
     const a = await prevAdapter();
@@ -160,7 +160,7 @@ test('Phase 3: Mobile TBDR detection, VisBuffer provider contract (#45/#46), Fra
     const mobile = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false });
     await mobile.init(canvas(160, 90), { width: 160, height: 90 });
     assert.equal(mobile.capabilities().isMobileTbdr, true);
-    const taau = await mobile.setTAAU({ preset: 'balanced' });
+    const taau = await mobile.setTAAU({ preset: 'balanced', preview: true });
     assert.equal(taau.mode, 'sgsr2', 'mobile TBDR auto-selects SGSR2 lean 2-pass upscaler');
     mobile.dispose();
   } finally {
@@ -169,35 +169,72 @@ test('Phase 3: Mobile TBDR detection, VisBuffer provider contract (#45/#46), Fra
   assert.deepEqual(log.errors, []);
 });
 
-test('Phase 3 + 4A: End-to-end lazy wiring of TAAU, XeGTAO, FroxelFog, Decals, AreaLights, DoF, Probes, Style/Toon, GI, OceanIFFT & PathTracer (0 leaks)', async () => {
+test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs, while explicit preview mode & PathTracer work with 0 leaks', async () => {
   install();
   const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false });
   await r.init(canvas(128, 72), { width: 128, height: 72 });
   const dev = devices.at(-1);
 
-  const scene = createScene();
+  assert.equal(r.capabilities().preSkinning, false, 'capabilities() honestly reports preSkinning=false until v1.2+');
+  assert.equal(r.capabilities().zBinning, false, 'capabilities() honestly reports zBinning=false until v1.2+');
+
+  const scene = createScene({ preset: 'studio', bloomStrength: 0 });
   scene.add('floor', geom.plane(10, 10), { color: '#777' });
   scene.add('hero', geom.sphere(1, 16, 12), { color: '#e65533', roughness: 0.35 }, { pos: [0, 1, 0] });
   scene.addGiVolume?.({ id: 'room', min: [-4, 0, -4], max: [4, 4, 4], counts: [2, 2, 2] });
   await r.setScene(scene);
 
+  // Default calls warn honestly, return null, allocate 0 GPU bytes, and do NOT force HDR!
+  const memBefore = memory(dev).bytes;
+  const warned = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warned.push(args.join(' ')); };
+  let deferredRes;
+  try {
+    deferredRes = await Promise.all([
+      r.setTAAU({ preset: 'quality' }),
+      r.setXeGTAO({ aoOnly: true }),
+      r.setFroxelFog({ density: 0.02 }),
+      r.setDecals([{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }]),
+      r.setAreaLights([{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }]),
+      r.setDoF({ enabled: true, focusDistance: 8 }),
+      r.setReflectionProbes([{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }]),
+      r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 }),
+      r.setOceanIfft({ resolution: 32 }),
+      r.setPreSkin(true),
+      r.setGI({ volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
+    ]);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.ok(deferredRes.every((x) => x === null), 'deferred v1.2+ hooks return null by default');
+  assert.equal(memory(dev).bytes, memBefore, 'deferred v1.2+ hooks allocate 0 unused GPU bytes');
+  assert.equal(Boolean(r._rt.h), false, 'deferred v1.2+ hooks do not silently force HDR targets');
+  assert.ok(warned.some((w) => w.includes('v1.2+')), `expected v1.2+ warning, got: ${warned.join(' | ')}`);
+
+  // Explicit { preview: true } instantiates standalone preview passes cleanly (including fixed 2-buffer MotionVectorPass & fixed encode() method calls)
   const [taau, xegtao, fog, decals, area, dof, probes, style, ocean, preSkin, gi, pt] = await Promise.all([
-    r.setTAAU({ preset: 'quality' }),
-    r.setXeGTAO({ aoOnly: true }),
-    r.setFroxelFog({ density: 0.02 }),
-    r.setDecals([{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }]),
-    r.setAreaLights([{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }]),
-    r.setDoF({ enabled: true, focusDistance: 8 }),
-    r.setReflectionProbes([{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }]),
-    r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 }),
-    r.setOceanIfft({ resolution: 32 }),
-    r.setPreSkin(true),
-    r.setGI({ volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
+    r.setTAAU({ preset: 'quality', preview: true }),
+    r.setXeGTAO({ aoOnly: true, preview: true }),
+    r.setFroxelFog({ density: 0.02, preview: true }),
+    r.setDecals({ preview: true, items: [{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }] }),
+    r.setAreaLights({ preview: true, items: [{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }] }),
+    r.setDoF({ enabled: true, focusDistance: 8, preview: true }),
+    r.setReflectionProbes({ preview: true, items: [{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }] }),
+    r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2, preview: true }),
+    r.setOceanIfft({ resolution: 32, preview: true }),
+    r.setPreSkin({ preview: true }),
+    r.setGI({ preview: true, volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
     r.renderPathTraced(CAMERA, { width: 32, height: 32, tileSize: 16 }),
   ]);
 
   assert.ok(taau && xegtao && fog && decals && area && dof && probes && style && ocean && preSkin && gi && pt);
   assert.equal(taau.mode, 'taau');
+  // Verify fixed MotionVectorPass 2-buffer VertexInCol layout (@location 0..5 across vertexBuffer + extraBuffer)
+  const mvBuffers = preSkin.motionPass.pipeline.d.vertex.buffers;
+  assert.equal(mvBuffers.length, 2, 'MotionVectorPass binds both vertexBuffer and extraBuffer');
+  assert.equal(mvBuffers[1].arrayStride, 12);
+  assert.deepEqual(mvBuffers[1].attributes.map((a) => a.shaderLocation), [4, 5]);
   assert.equal(r.render(CAMERA, 0.016, { force: true }), true);
   assert.deepEqual(log.errors, []);
 

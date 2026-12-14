@@ -1,4 +1,31 @@
-# What breaks in old code
+# Changelog
+
+## v1.1.0 — CI, Packaging, Security, API Honesty & RTX 3060 Performance Sweep
+
+- **Versioning:** Aligned `package.json` `"version"` to `"1.1.0"` (read dynamically by `gelatin.mjs` and `src/agent/mcp.mjs`, keeping "Gelatin 4" as the product generation name).
+- **CI & External Bundler Proof:**
+  - Added `scripts/test-consumer-pack.mjs` (`npm run test:pack`) verifying `npm pack`, `prepack` (`--require-wasm`), external Node ESM + 5-kernel WASM loading, real `vite build` `.wasm` asset emission, and real `vite dev` resolution.
+  - Added pure-JS missing-WASM guards for zero-Rust fresh-clone CI and `build:wasm` in Chrome `shared-tests` CI.
+  - Added `crates/gelatin-meshlet` and `crates/gelatin-bvh` to root `Cargo.toml` workspace members and a `node:zlib` fallback for KTX2 deflate in Node.
+- **Security & MCP `2025-11-25` Compliance (`src/agent/mcp.mjs`):**
+  - Escaped inline `<script type="module">` JSON (`<` -> `\u003c`, `\u2028`, `\u2029`) in headless Chrome still rendering.
+  - Fixed `gelatin_check_walkability` `outputSchema` (`remediations` is `string[]`) and added `meshlet`/`bvh` to `inspectWasmKernels()`.
+- **API Honesty, React Props & `.g4pack` Guards:**
+  - Forwarded all 9 v4.0 `MountViewerOptions` (`drs`, `targetFrameMs`, `grid`, `forceBaseline`, `gpuCull`, `recoveryBackoffMs`, `maxFieldPipelines`, `onDeviceLostPermanent`, `ariaLabel`) in `@gelatin/engine/react` `<GelatinCanvas>`.
+  - Added explicit `warnings` / `warnOnce()` in `bakeSceneSnapshot` / `loadSceneSnapshot` when procedural `fieldGraph` is stripped, `includeGeometry: false` omits vertex buffers, or `clodAssets` index mismatches occur.
+  - Made WebGPU `capabilities()` truthful, removed unread GPU work, fixed `setPreSkin(true)` vertex layout, honored `layer: 'wboit'` without extra flags, guarded multi-slab meshlets, and emitted clear `warnOnce()` notices on `v1.2+` preview hooks.
+- **RTX 3060 Performance Sweep:** Optimized 10k moving instances (`P-23`), static-camera scatter culling (`P-12`), and cold first-frame pipeline startup (`P-16a`).
+
+## v1.0.0 — First Milestone Release
+
+- **WebGPU 3-Pass Direct VisBuffer & CLOD Meshlets:** GPU-driven quantized CLOD meshlets (2M–1B tris), 2-pass workgroup Hi-Z occlusion culling, meshlet shadows + PBR, auto GPU instance culling, Float64 RTE, Multi-Scatter GGX + Specular AA + PCSS/Vogel-8, 0-ghost TAA, indirect SSAO/SSGI, energy-conserving SSR, HDRI FIS PMREM, Ribbon Lines, and MRT WBOIT.
+- **WebGL 2 & Software Parity:** WebGL 2 PBR normal/ORM/AO/emissive maps, 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews` (`51/51` supported shared tests passing alongside `69/69` RTX 3060 and `69/69` SwiftShader).
+- **5 `#![no_std]` SIMD128 WASM Kernels:** `terrain`, `solid`, `spatial`, `meshlet`, and `bvh` with 100% pure-JS fallbacks and Worker offload.
+- **New Subpaths & Tooling:** `@gelatin/engine/bake` (`.g4pack` snapshots + CLI `bake`/`build-meshlets`), `@gelatin/engine/react`, `@gelatin/engine/testing`, built-in BasisU/Zstd KTX2 transcoding, `verifyWalkability`, XPBD `drapeCloth`/`dropToRest`, and MCP `2025-11-25`.
+
+---
+
+# Earlier Migration Guide (from commit `6fdca40`)
 
 For code written against commit `6fdca40`. Change the names in the first two sections, then read "Same name, other meaning": many of those give no error.
 An old setting name warns in the console and says what to write (in physics and in object transforms it throws); a removed function is simply missing.
@@ -27,7 +54,7 @@ An old setting name warns in the console and says what to write (in physics and 
 | `attenuationColor`, `attenuationDistance` | `absorption: -ln(attenuationColor) / attenuationDistance`, per channel |
 | `sssWrap`, `subsurface` / `windAmp` | `sss` / `wind` |
 | `moss`, `mossTop`, `mossAmount`, `shorelineWetness`, `wetness` | `defineMaterial()`; cookbook recipes 4 and 9 |
-| `bakePreset`, `sheen`, `iridescence`, `specular` and the like | remove them; nothing draws them |
+| `bakePreset`, `sheen`, `iridescence`, `specular` (plain `MaterialDesc`) | use `defineMaterial()` extended channels (`sheen`, `iridescence`, `specularFactor`/`specularColor`) instead of plain `MaterialDesc` keys |
 | **Environment** | |
 | `mode`, `modeName` | `preset` |
 | `sunDirection` / `sunPower` | `sunDir` / `sunIntensity` |

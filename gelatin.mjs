@@ -2,7 +2,7 @@
 // gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin 4.
 // Commands: help | schema | check | plan-patch | stills | bake | build-meshlets | mcp
 
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,15 +19,21 @@ import { analyzeCoverage, renderSoftware } from './src/viewer/software.mjs';
 import { formatCompactResult, lintScene, startMcpServer } from './src/agent/index.mjs';
 import { checkCamera, coverageSummary, enforcePartLimit, planSummary, toScene, validateUntrustedValue, MCP_LIMITS } from './src/agent/mcp.mjs';
 
-const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v4.0.0) — Stateless AI & Developer Verification Tool
+let CLI_VERSION = '1.1.0';
+try {
+  CLI_VERSION = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8')).version ?? CLI_VERSION;
+} catch { /* fallback to default version if package.json is unavailable */ }
+
+const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v${CLI_VERSION}) — Stateless AI & Developer Verification Tool
 
 SUPERPOWERS
   - Unified Field Compiler : 1 expression -> WGSL + GLSL 300 es + JIT CPU JS + hoist baking
   - Mathematical Geometry  : bevelBox, involuteGear, sdfMesh, text3D, lathe, extrude2D, loftSpline, tubeSpline, terrainMesh, raw
-  - Spatial + Kinematics   : 12 constraints, 15-axis OBB SAT, gear meshing, A* reachability
+  - Spatial + Kinematics   : 12 constraints, 15-axis OBB SAT, gear meshing, JPS reachability
   - 4-Layer Non-Destructive: base (semver) + layout + reversible patches + world/socket pins
-  - Zero-GPU Verification  : software rasterizer + 8 AOVs + pixel coverage + PNG stills
-  - Baseline Cinema Graph  : WebGPU (0 optional features, 0 COOP/COEP) -> WebGL 2 -> Software
+  - Zero-GPU Verification  : software rasterizer + 8 AOVs + pixel coverage + PNG stills + verifyWalkability
+  - Baseline Cinema Graph  : WebGPU (baseline 1.0 + feature-detected accelerators, 0 COOP/COEP) -> WebGL 2 -> Software
+  - Cold-Boot Snapshots    : .g4pack binary scenes, CLOD meshlets, and 8-wide CWBVH BLAS
 
 COMMANDS
   node gelatin.mjs help

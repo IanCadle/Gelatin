@@ -3,7 +3,7 @@
 // creates zero-copy typed-array views over 16-byte aligned slabs, and hydrates a live Gelatin `Scene`
 // plus pre-built CLOD meshlet DAGs, 8-wide CWBVH BLAS, baked DDGI probes, skins, and animations.
 
-import { createScene } from '../core/index.mjs';
+import { createScene, warnOnce } from '../core/index.mjs';
 import { formatCwbvhResult } from '../wasm/bvh-js.mjs';
 import { formatMeshletDagResult } from '../wasm/meshlet-js.mjs';
 import {
@@ -440,14 +440,32 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   const bakedProbes = hydrateProbes(manifest.bakedProbes, probesSlab);
   const { skins, animations } = hydrateSkinsAndAnims(manifest.skins, manifest.animations, animSlab);
 
-  // Attach convenient references onto meshes & scene
+  const warnings = [];
+  const missingGeometryMeshes = meshes.filter((m) => m && !m.positions).length;
+  if (missingGeometryMeshes > 0) {
+    const msg = clodAssets.length > 0
+      ? `g4pack load: ${missingGeometryMeshes} mesh(es) were baked with includeGeometry: false (no vertex buffers on snap.scene); pass snap.clodAssets to attachMeshletRuntime() instead of mounting snap.scene directly.`
+      : `g4pack load: ${missingGeometryMeshes} mesh(es) were baked with includeGeometry: false and no clodAssets — snap.scene is not directly renderable until mesh geometry is attached.`;
+    warnings.push(msg);
+    warnOnce(msg);
+  }
+
+  // Attach convenient references onto meshes & scene.
+  // Note: `scene.clodAssets` exposes hydrated CLOD DAG buffers for `attachMeshletRuntime(viewer, { assets: snap.clodAssets, instances })`;
+  // `mountViewer(el, snap.scene)` does not automatically attach meshlet runtimes.
   for (let i = 0; i < clodAssets.length; i++) {
     const mi = clodAssets[i].meshIndex;
-    if (mi >= 0 && mi < meshes.length) meshes[mi].clodAsset = clodAssets[i];
+    if (Number.isInteger(mi) && mi >= 0 && mi < meshes.length) {
+      meshes[mi].clodAsset = clodAssets[i];
+    } else {
+      const msg = `g4pack load: clodAssets[${i}] references out-of-range meshIndex ${mi} (meshes.length=${meshes.length}); asset kept in snap.clodAssets only.`;
+      warnings.push(msg);
+      warnOnce(msg);
+    }
   }
   for (let i = 0; i < cwbvhBlas.length; i++) {
     const mi = cwbvhBlas[i].meshIndex;
-    if (mi >= 0 && mi < meshes.length) meshes[mi].cwbvh = cwbvhBlas[i];
+    if (Number.isInteger(mi) && mi >= 0 && mi < meshes.length) meshes[mi].cwbvh = cwbvhBlas[i];
   }
   if (clodAssets.length) scene.clodAssets = clodAssets;
   if (cwbvhBlas.length) scene.cwbvhBlas = cwbvhBlas;
@@ -472,6 +490,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
     cwbvhBlas,
     bakedProbes,
     ir,
+    warnings,
     manifest: {
       ...manifest,
       contentHash: decoded.contentHash,

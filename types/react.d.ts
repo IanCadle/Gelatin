@@ -68,6 +68,15 @@ export interface GelatinCanvasProps {
   continuous?: boolean;
   interactive?: boolean;
   shadows?: boolean;
+  drs?: boolean;
+  targetFrameMs?: number;
+  grid?: boolean | Record<string, unknown>;
+  forceBaseline?: boolean;
+  gpuCull?: boolean;
+  recoveryBackoffMs?: number;
+  maxFieldPipelines?: number;
+  onDeviceLostPermanent?: (info: { reason?: string; message?: string; attempts?: number }) => void;
+  ariaLabel?: string;
   enabled?: boolean;
   mountKey?: string | number;
   setSceneOptions?: SetSceneOptions;

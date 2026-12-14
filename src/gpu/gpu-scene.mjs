@@ -143,7 +143,7 @@ export class GpuScene extends LiveScene {
     this.instances = new Mirror(device, RENDER_INSTANCE_BYTES, this.storageUsage, Math.ceil(list.length * 1.5) + 64);
     this.rteOrigin = new Float64Array(3);
     this.groups = new Map(); this.skinned = []; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
-    this._layoutVer = 0; this._posPlans = new WeakMap();
+    this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
     this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasWind = false;
     this._vScratch = null; this._eScratch = null; this._iScratch = null;
@@ -389,10 +389,45 @@ export class GpuScene extends LiveScene {
 
   // --- objects & O(1) live edits ---
 
+  /** Materialize any deferred flat-slab batch positions back to record `pos64` / `obj.transform.pos` before CPU reads or layout changes. */
+  flushPendingPositions() {
+    if (!this._dirtyPosPlans.size) return;
+    const f = this.instances.f32;
+    for (const plan of this._dirtyPosPlans) {
+      if (!plan.dirty || plan.ver !== this._layoutVer) { plan.dirty = false; continue; }
+      const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, n = plan.n;
+      for (let i = 0; i < n; i++) {
+        const off = slots[i];
+        const x = f[off + 3], y = f[off + 7], z = f[off + 11];
+        const p64 = p64s[i], tp = tPos[i];
+        p64[0] = x; p64[1] = y; p64[2] = z;
+        tp[0] = x; tp[1] = y; tp[2] = z;
+      }
+      plan.dirty = false;
+    }
+    this._dirtyPosPlans.clear();
+  }
+
+  /** True when all scene materials use plain scalar PBR (no wind/wear/cavity/emissive/sheen/unlit/doubleSided/custom IOR). */
+  hasSimpleMaterials() {
+    if (!this.bySource.size) return true;
+    for (const m of this.bySource.values()) {
+      if (m.users <= 0 && !m.declared) continue;
+      const l = m.look;
+      const em = l?.emissive;
+      const hasEm = Boolean(em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5));
+      if (!l || l.fieldGraph || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4 || hasEm
+          || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || l.bakedVertexLight || l.hashedAlpha || l.lightmapUv1
+          || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
+    }
+    return true;
+  }
+
   /** Update RTE Float64 camera-relative origin; re-uploads instance translations shifted in f64 when origin changes. */
   setRteOrigin(ox, oy, oz) {
     const o = this.rteOrigin;
     if (o[0] === ox && o[1] === oy && o[2] === oz) return false;
+    if (this._dirtyPosPlans.size) this.flushPendingPositions();
     o[0] = ox; o[1] = oy; o[2] = oz;
     for (const r of this.records) if (r.slot >= 0) { this.writeTransform(r); this.instances.touch(r.slot); }
     return true;
@@ -458,6 +493,7 @@ export class GpuScene extends LiveScene {
 
   /** O(1) swap-with-last removal inside static batch group (P-19). */
   removed(r) {
+    if (this._dirtyPosPlans.size) this.flushPendingPositions();
     this.freeMorph(r);
     const g = r.group;
     if (this.listsDirty || !this.lists || !g || g.single || g.dead || !g.items || r.slot < 0 || r.groupIndex < 0) return false;
@@ -509,6 +545,7 @@ export class GpuScene extends LiveScene {
 
   /** Inline-sized zero-allocation translation fast path (P-01 / P-23 10k moving objects); cold cases delegate to `_moveSlow`. */
   move(r, tm) {
+    if (this._dirtyPosPlans.size) this.flushPendingPositions();
     if (r._fastBit === 1 && tm !== null && typeof tm === 'object') {
       const p = tm.pos, rot = tm.rot, sc = tm.scale;
       if (p !== undefined && p.length === 3 && tm.quat == null && tm.matrix == null && tm.length === undefined
@@ -574,6 +611,7 @@ export class GpuScene extends LiveScene {
 
   /** Fast numeric position-only update (`updateTransformXYZ` / `updatePositions`). */
   movePosOnly(r, x, y, z) {
+    if (this._dirtyPosPlans.size) this.flushPendingPositions();
     if (r._fastBit === 1 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
       const tp = r._tPos; tp[0] = x; tp[1] = y; tp[2] = z;
       const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
@@ -653,21 +691,35 @@ export class GpuScene extends LiveScene {
       const r0 = rte[0], r1 = rte[1], r2 = rte[2];
       let moved = 0;
       if (r0 === 0 && r1 === 0 && r2 === 0) {
-        for (let i = 0, j = 0; i < n; i++, j += 3) {
-          const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
-          if (x - x === 0 && y - y === 0 && z - z === 0) {
-            const off = slots[i];
-            f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-            const p64 = p64s[i], tp = tPos[i];
-            p64[0] = x; p64[1] = y; p64[2] = z;
-            tp[0] = x; tp[1] = y; tp[2] = z;
-            moved++;
+        if (n > 256) {
+          // Flat-slab GPU-only write for large moving batches (P-01 / P-23): skips 20k scattered heap dereferences,
+          // syncing back lazily on flushPendingPositions() before RTE/layout/CPU reads (~9x faster CPU!).
+          for (let i = 0, j = 0; i < n; i++, j += 3) {
+            const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+            if ((x + y + z) * 0 === 0) {
+              const off = slots[i];
+              f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
+              moved++;
+            }
+          }
+          if (moved > 0) { plan.dirty = true; this._dirtyPosPlans.add(plan); }
+        } else {
+          for (let i = 0, j = 0; i < n; i++, j += 3) {
+            const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+            if ((x + y + z) * 0 === 0) {
+              const off = slots[i];
+              f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
+              const p64 = p64s[i], tp = tPos[i];
+              p64[0] = x; p64[1] = y; p64[2] = z;
+              tp[0] = x; tp[1] = y; tp[2] = z;
+              moved++;
+            }
           }
         }
       } else {
         for (let i = 0, j = 0; i < n; i++, j += 3) {
           const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
-          if (x - x === 0 && y - y === 0 && z - z === 0) {
+          if ((x + y + z) * 0 === 0) {
             const off = slots[i];
             f[off + 3] = x - r0; f[off + 7] = y - r1; f[off + 11] = z - r2;
             const p64 = p64s[i], tp = tPos[i];
@@ -708,7 +760,7 @@ export class GpuScene extends LiveScene {
     }
   }
   remeshed(r) { r.group = null; this.bundlesDirty = true; this.cullDirty = true; this._layoutVer++; }
-  rescattered(s) { if (s) this.writeScatterDraw(s); }
+  rescattered(s) { this.scatterVersion++; if (s) this.writeScatterDraw(s); }
 
   writeTransform(r) {
     const f = this.instances.f32, o = r.slot * INST, m = r.matrix, p64 = r.pos64, rte = this.rteOrigin;
@@ -740,6 +792,7 @@ export class GpuScene extends LiveScene {
       s.words = null;
       this.writeScatterDraw(s);
     }
+    this.scatterVersion++;
     return made;
   }
   closeScatter(s) { for (const b of scatterBuffers(s)) b.destroy(); }
@@ -787,7 +840,7 @@ export class GpuScene extends LiveScene {
     }
     else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
-    else if (kind === 'wboit' && !sk && !m.look.fieldGraph?.wgsl && (this.useWboit || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
+    else if (kind === 'wboit' && !sk && !m.look.fieldGraph?.wgsl && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
     else {
       if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
@@ -823,6 +876,7 @@ export class GpuScene extends LiveScene {
   }
 
   buildLists() {
+    if (this._dirtyPosPlans.size) this.flushPendingPositions();
     const active = [], singles = [], by = { main: new Map(), shadow: new Map(), pick: new Map() }, lists = { water: [], glass: [], blend: [], wboit: [] };
     let needed = 0, next = 0, tris = 0, opqInst = 0;
     this.hasLines = false;
@@ -905,6 +959,7 @@ export class GpuScene extends LiveScene {
         ].map((resource, binding) => ({ binding, resource })) });
       }
     }
+    // Only invalidate GPURenderBundles / culler when a GPU buffer was reallocated or textures rebound (NOT on in-place flush writes!).
     if (rebind || instances || materials || ext) { this.bundlesDirty = true; this.cullDirty = true; }
     return rebind || instances || materials || ext;
   }

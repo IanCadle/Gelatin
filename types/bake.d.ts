@@ -93,12 +93,14 @@ export interface BakeSnapshotStats {
   meshletCount: number;
   cwbvhNodes: number;
   probeCount: number;
-  backend: string;
+  backend: { meshlet: string | null; cwbvh: string | null };
 }
 
 export interface BakeSnapshotResult {
   bytes: Uint8Array;
   manifest: Record<string, unknown>;
+  /** Non-fatal warnings emitted during bake (e.g. stripped procedural `fieldGraph` or `includeGeometry: false`). */
+  warnings: string[];
   stats: BakeSnapshotStats;
 }
 
@@ -117,10 +119,13 @@ export interface LoadSnapshotOptions extends InspectSnapshotOptions {
 
 export interface LoadedSceneSnapshot {
   scene: GelatinScene & Record<string, unknown>;
+  /** Hydrated CLOD meshlet DAG assets ready to attach via `attachMeshletRuntime(viewer, { assets: snap.clodAssets, instances })`. */
   clodAssets: MeshletDagResult[];
   cwbvhBlas: CwbvhResult[];
   bakedProbes: unknown;
   ir: IRDocument | null;
+  /** Non-fatal warnings emitted during hydration (e.g. snapshots baked with `includeGeometry: false`). */
+  warnings: string[];
   manifest: Record<string, unknown>;
   loadMs: number;
 }

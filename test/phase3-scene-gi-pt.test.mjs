@@ -112,7 +112,7 @@ test('all Phase 3 scene/TLAS/CWBVH/DDGI/pathtrace WGSL shaders satisfy baseline 
 // ============================================================================
 
 test('sceneToBuffers packs unified scene buffers, deduplicates BLAS, uses getBlasProxy(), and frees GPU memory', async () => {
-  await loadBvhWasm();
+  await loadBvhWasm().catch((e) => { if (e?.code !== 'ENOENT') throw e; });
   const box = geom.bevelBox(1, 1, 1, 0.04, 1);
   const ball = geom.sphere(0.6, 16, 12);
   const proxyMesh = geom.bevelBox(0.8, 0.8, 0.8, 0.02, 1);

@@ -4,7 +4,9 @@ members = [
   "crates/gelatin-abi",
   "crates/gelatin-terrain",
   "crates/gelatin-solid",
-  "crates/gelatin-spatial"
+  "crates/gelatin-spatial",
+  "crates/gelatin-meshlet",
+  "crates/gelatin-bvh"
 ]
 
 [profile.release]

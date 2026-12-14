@@ -27,36 +27,39 @@ await mountViewer('#stage', scene, { autoFrame: true });
 | `/ir` | A scene as JSON. Try an edit first, see what it would break, undo it exactly. |
 | `/gpu` | The WebGPU renderer: HDR photos as light, soft shadows, up to 256 lights, reflections, glass, water, bloom, your own compute and draw passes. |
 | `/viewer` | `mountViewer()`, and `<gelatin-viewer>` once you call `defineGelatinElement()`: camera, live edits, and ways to check what is on screen. |
-| `/wasm` | Faster erosion, scattering and shape meshing. Optional: JavaScript does the same without it. |
-| `/gltf` | Load and save glTF models, also Meshopt, quantized and KTX2 ones. Draco and Basis need a decoder you pass in. |
-| `/anim` | Play, blend and fade animations; reach with two-bone limbs. |
-| `/sim` | Ray casts, triggers and a walking character. With [Rapier](https://rapier.rs) also falling, bouncing bodies. |
-| `/fx` | Particles on the graphics card (WebGPU only) and sound with a place in the world. |
-| `/meshlet` | Meshes of millions of triangles, with detail picked on the graphics card (WebGPU only). |
-| `/agent` | A scene checker and an MCP server, also as `node gelatin.mjs`. |
+| `/wasm` | Faster erosion, scattering, shape meshing, CLOD meshlets, and 8-wide CWBVH (`#![no_std]` SIMD128). Optional: JavaScript does the same without it. |
+| `/gltf` | Load and save glTF models, including Meshopt, quantized, HDR KTX2, and built-in BasisU (UASTC/ETC1S) textures. Draco needs a decoder you pass in. |
+| `/anim` | Play, blend, inertialize, and fade animations; additive layers, bone masks, root motion, DQS, 2-bone IK, and FABRIK. |
+| `/sim` | Ray casts, triggers, `verifyWalkability`, XPBD `drapeCloth`/`dropToRest`, and a walking character. With [Rapier](https://rapier.rs) also falling, bouncing bodies. |
+| `/fx` | Particles on the graphics card (WebGPU only) and spatial audio with HRTF budgets, occlusion, and procedural room reverb. |
+| `/meshlet` | Meshes of millions to a billion triangles via 3-pass Direct VisBuffer & GPU-driven CLOD + Hi-Z culling (WebGPU only). |
+| `/bake` | Cold-boot binary `.g4pack` scene snapshots with pre-solved transforms, textures, CLOD DAGs, and 8-wide CWBVH BLAS. |
+| `/react` | SSR-safe React 18/19 StrictMode viewer hook (`useGelatinViewer`) and `<GelatinCanvas>` (pass your React module; zero runtime dependency). |
+| `/agent` | A scene checker and MCP `2025-11-25` server, also as `node gelatin.mjs`. |
+| `/testing` | Headless Chrome launcher and cross-process GPU mutex for automated visual/GPU verification. |
 
-WebGL 2 and the software renderer draw less than WebGPU: no HDR photos, added lights, bloom, reflections of the scene or images other than the colour texture, and the software renderer also has no shadows, bumps or moving skins. They warn once for each thing they leave out; `llms.txt` has the full list.
+WebGL 2 supports PBR normal/ORM/AO/emissive maps, up to 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews`, while skipping built-in `texture` patterns, `triplanar`, clouds, bloom, vignette, ambient occlusion, bounced light, SSR, and TAA. The software renderer also skips shadows, bumps, skinning, morphs, anisotropy, dispersion, HDRI, and added lights. Both warn once for each omitted feature; `llms.txt` has the full list.
 
 ## Download size
 
-One ball on screen, everything that is loaded until it shows, minified and compressed with Brotli:
+One ball on screen, everything that is loaded until it shows, minified and compressed with Brotli-11:
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4, drawing with WebGPU | 84 KB |
-| Gelatin 4, drawing with WebGL 2 | 58 KB |
+| Gelatin 4, drawing with WebGPU | ~84 KB |
+| Gelatin 4, drawing with WebGL 2 | ~69 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 
-These use `import { sphere }`. With `geom.sphere` the bundler may keep every shape, which adds 22 KB.
+These use `import { sphere }`. With `geom.sphere` the bundler may keep every shape, which adds ~22 KB.
 
-The first download is 24 KB of that; the renderer follows when the page knows which one it needs. The bundler has to split code at `import()`, as Vite and Rollup do.
+The first download is ~27 KB of that; the renderer follows when the page knows which one it needs. The bundler has to split code at `import()`, as Vite and Rollup do.
 
-`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet` and `/agent` add nothing until you import them. `npm run build` prints every size.
+`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/bake`, `/react`, `/agent`, and `/testing` add nothing until you import them. `npm run build` prints every size.
 
 ## Bundlers and security
 
-- **Vite's dev server** moves files, and then the WASM kernels are not found. Leave the engine out of that step:
+- **Vite (`vite build` & `vite dev`):** Production `vite build` emits all 5 `.wasm` kernels into `dist/assets/` automatically with zero config. In **`vite dev`**, exclude `@gelatin/engine` from dependency pre-bundling so Vite serves `dist/kernels/*.wasm` directly:
   ```js
   // vite.config.js
   export default { optimizeDeps: { exclude: ['@gelatin/engine'] } };
@@ -73,6 +76,8 @@ npm test               # all tests, without a graphics card
 npm run check:types    # the type declarations, and the code in these docs against them
 npm run check:rules    # unused public names, silent catches and the like
 npm run build          # bundles, and their size limits
+npm run test:pack      # packs .tgz and verifies external Node ESM + Vite build/dev + WASM loading
+npm run setup:hooks    # enables local .githooks/pre-push release gate for main and v* tags
 npm run test:shared    # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu     # checks real pixels in Chrome, on your graphics card
 npm run bench          # building a scene, against three.js

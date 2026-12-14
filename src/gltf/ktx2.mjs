@@ -375,7 +375,25 @@ function decodeMipLevel(data, width, height, decodeKind) {
 
 // Stops as soon as the data grows past `maxBytes`, the size the file claims for it.
 async function inflateZlib(bytes, maxBytes) {
-  if (typeof DecompressionStream !== 'function') {
+  if (typeof DecompressionStream !== 'function' || typeof Blob !== 'function') {
+    if (typeof process !== 'undefined' && Boolean(process.versions?.node)) {
+      const zlibSpec = 'node:zlib';
+      const { inflateSync } = await import(/* @vite-ignore */ zlibSpec);
+      const limit = Math.max(1, Math.floor(maxBytes));
+      let out;
+      try {
+        out = inflateSync(bytes, { maxOutputLength: limit });
+      } catch (err) {
+        if (err?.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new Error(`Invalid KTX2: Zlib level inflates past its claimed ${maxBytes} bytes`);
+        }
+        throw err;
+      }
+      if (out.byteLength > maxBytes) {
+        throw new Error(`Invalid KTX2: Zlib level inflates past its claimed ${maxBytes} bytes`);
+      }
+      return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    }
     throw new Error('ktx2: Zlib supercompression requires DecompressionStream("deflate")');
   }
   const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();

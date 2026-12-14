@@ -74,6 +74,10 @@ jobs:
       - name: Type check the .d.ts declarations and every recipe in the docs (strict tsc --noEmit)
         run: npm run check:types
 
+      - name: Verify npm pack tarball & external Vite build/dev consumer smoke test
+        if: matrix.os == 'ubuntu-latest'
+        run: npm run test:pack
+
   shared-tests:
     name: Shared tests in Chrome, drawn on the processor (ubuntu-latest, Node 22)
     runs-on: ubuntu-latest
@@ -88,8 +92,16 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Setup Rust stable + wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
       - name: Install dev dependencies (npm ci)
         run: npm ci
+
+      - name: Build WASM SIMD128 kernels
+        run: npm run build:wasm
 
       - name: Run the shared tests on WebGPU and WebGL 2
         run: npm run test:shared

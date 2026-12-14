@@ -7,6 +7,20 @@ name = "gelatin-abi"
 version = "4.0.0"
 
 [[package]]
+name = "gelatin-bvh"
+version = "4.0.0"
+dependencies = [
+ "gelatin-abi",
+]
+
+[[package]]
+name = "gelatin-meshlet"
+version = "4.0.0"
+dependencies = [
+ "gelatin-abi",
+]
+
+[[package]]
 name = "gelatin-solid"
 version = "4.0.0"
 dependencies = [

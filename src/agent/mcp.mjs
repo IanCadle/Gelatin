@@ -30,10 +30,28 @@ const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
   '2025-11-25',
   '2026-07-28',
 ]);
-const MCP_SERVER_INFO = Object.freeze({
-  name: 'gelatin4-mcp',
-  version: '4.0.0',
-});
+const PACKAGE_JSON_PATH = fileURLToPath(new URL('../../package.json', import.meta.url));
+let cachedPackageVersion = null;
+function getPackageVersion() {
+  if (cachedPackageVersion !== null) return cachedPackageVersion;
+  try {
+    const pkg = JSON.parse(fsSync.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
+    if (typeof pkg?.version === 'string' && pkg.version.length > 0) {
+      cachedPackageVersion = pkg.version;
+      return cachedPackageVersion;
+    }
+  } catch { /* fallback below when package.json is unavailable in bundled contexts */ }
+  cachedPackageVersion = '1.1.0';
+  return cachedPackageVersion;
+}
+
+/** Escape JSON for safe inline injection inside `<script type="module">` (blocks `</script>`, `<!--`, U+2028/U+2029). */
+export function serializeInlineScriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
 
 export const MCP_LIMITS = Object.freeze({
   maxPayloadBytes: 2 * 1024 * 1024,
@@ -567,7 +585,7 @@ export const MCP_TOOLS = Object.freeze([
         blockingObjectIds: { type: 'array', items: { type: 'string' } },
         maxPenetration: { type: 'number' },
         pathSamples: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
-        remediations: { type: 'array', items: { type: 'object' } },
+        remediations: { type: 'array', items: { type: 'string' } },
         distanceRemaining: { type: 'number' },
         waypointsReached: { type: 'integer' },
         totalWaypoints: { type: 'integer' },
@@ -783,7 +801,7 @@ function validateSchemaValue(val, schema, pathLabel) {
 async function inspectWasmKernels() {
   const loaded = isWasmLoaded();
   const kernels = {};
-  for (const name of ['terrain', 'solid', 'spatial']) {
+  for (const name of ['terrain', 'solid', 'spatial', 'meshlet', 'bvh']) {
     const filePath = path.join(KERNEL_DIR, `${name}.wasm`);
     try {
       const st = await fs.stat(filePath);
@@ -799,7 +817,7 @@ async function toolCapabilities() {
   const wasmKernels = await inspectWasmKernels();
   return {
     engine: '@gelatin/engine',
-    version: '4.0.0',
+    version: getPackageVersion(),
     schema: IR_SCHEMA,
     protocolVersion: MCP_PROTOCOL_VERSION,
     supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
@@ -810,7 +828,7 @@ async function toolCapabilities() {
       '4-Layer Non-Destructive IR (base, layout, connected-component incremental patches, world/socket pins, save anchors)',
       'Baseline WebGPU Cinema Graph -> WebGL 2 -> Zero-GPU Software Rasterizer (AgX, 3-level Bloom, 2-cascade CSM, glass, ocean)',
       '3D Spatial Simulation & Walkability Verification (Trimesh BVH, Character Controller, fixed-step loop, trigger volumes)',
-      'Rust/WASM SIMD kernels (terrain erosion, solid involute/SDF, spatial scatter/overlaps) with pure-JS fallback',
+      'Rust/WASM SIMD128 kernels (terrain, solid, spatial, meshlet CLOD, 8-wide CWBVH) with pure-JS fallback',
     ],
     backends: ['webgpu', 'webgl2', 'software'],
     gpuBaseline: {
@@ -974,6 +992,55 @@ function serializePlainScene(scene) {
   };
 }
 
+/** Build the HTML page served to headless Chrome for WebGPU still rendering (inline JSON escaped against XSS). */
+export function buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment }) {
+  const payload = serializeInlineScriptJson({
+    ir: ir ?? null,
+    plainScene: ir ? null : serializePlainScene(scene),
+    camera,
+    width,
+    height,
+    aov,
+    environment: environment ?? null,
+  });
+  return [
+    '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;overflow:hidden;background:#000}canvas{display:block}</style></head><body>',
+    `<canvas id="c" width="${width}" height="${height}" style="width:${width}px;height:${height}px"></canvas>`,
+    '<script type="module">',
+    'import { mountViewer } from "/src/index.mjs";',
+    'import { materializeIRToScene } from "/src/ir/index.mjs";',
+    `const cfg = ${payload};`,
+    '(async () => {',
+    '  try {',
+    '    const scene = cfg.ir ? materializeIRToScene(cfg.ir) : cfg.plainScene;',
+    '    if (cfg.plainScene) {',
+    '      for (const o of scene.objects) {',
+    '        if (!o.mesh) continue;',
+    '        o.mesh.positions = new Float32Array(o.mesh.positions);',
+    '        if (o.mesh.normals) o.mesh.normals = new Float32Array(o.mesh.normals);',
+    '        if (o.mesh.uvs) o.mesh.uvs = new Float32Array(o.mesh.uvs);',
+    '        if (o.mesh.indices) o.mesh.indices = new Uint32Array(o.mesh.indices);',
+    '        if (o.mesh.attributes) o.mesh.attributes = new Float32Array(o.mesh.attributes);',
+    '      }',
+    '    }',
+    '    const canvas = document.getElementById("c");',
+    '    const viewer = await mountViewer(canvas, scene, {',
+    '      preferredBackend: "webgpu", strictBackend: true, continuous: false,',
+    '      autoFrame: !cfg.camera, camera: cfg.camera || undefined, environment: cfg.environment || undefined,',
+    '    });',
+    '    if (cfg.aov && cfg.aov !== "beauty") viewer.setAOVMode?.(cfg.aov);',
+    '    await viewer.advance(0);',
+    '    await viewer.advance(0);',
+    '    window.__G4_TELEMETRY = viewer.getTelemetry?.() ?? {};',
+    '    window.__G4_READY = true;',
+    '  } catch (err) {',
+    '    window.__G4_ERROR = err?.message ?? String(err);',
+    '  }',
+    '})();',
+    '</script></body></html>',
+  ].join('\n');
+}
+
 /** Render a still frame via headless Chrome WebGPU (`scripts/chrome.mjs`). Never runs inside `node --test`. */
 async function renderStillViaChrome({ ir, scene, camera, width, height, aov, environment }) {
   if (Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes('--test')) {
@@ -983,51 +1050,7 @@ async function renderStillViaChrome({ ir, scene, camera, width, height, aov, env
   let server = null;
   try {
     const { openChrome, serve } = await import('../../scripts/chrome.mjs');
-    const payload = JSON.stringify({
-      ir: ir ?? null,
-      plainScene: ir ? null : serializePlainScene(scene),
-      camera,
-      width,
-      height,
-      aov,
-      environment: environment ?? null,
-    });
-    const html = [
-      '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;overflow:hidden;background:#000}canvas{display:block}</style></head><body>',
-      `<canvas id="c" width="${width}" height="${height}" style="width:${width}px;height:${height}px"></canvas>`,
-      '<script type="module">',
-      'import { mountViewer } from "/src/index.mjs";',
-      'import { materializeIRToScene } from "/src/ir/index.mjs";',
-      `const cfg = ${payload};`,
-      '(async () => {',
-      '  try {',
-      '    const scene = cfg.ir ? materializeIRToScene(cfg.ir) : cfg.plainScene;',
-      '    if (cfg.plainScene) {',
-      '      for (const o of scene.objects) {',
-      '        if (!o.mesh) continue;',
-      '        o.mesh.positions = new Float32Array(o.mesh.positions);',
-      '        if (o.mesh.normals) o.mesh.normals = new Float32Array(o.mesh.normals);',
-      '        if (o.mesh.uvs) o.mesh.uvs = new Float32Array(o.mesh.uvs);',
-      '        if (o.mesh.indices) o.mesh.indices = new Uint32Array(o.mesh.indices);',
-      '        if (o.mesh.attributes) o.mesh.attributes = new Float32Array(o.mesh.attributes);',
-      '      }',
-      '    }',
-      '    const canvas = document.getElementById("c");',
-      '    const viewer = await mountViewer(canvas, scene, {',
-      '      preferredBackend: "webgpu", strictBackend: true, continuous: false,',
-      '      autoFrame: !cfg.camera, camera: cfg.camera || undefined, environment: cfg.environment || undefined,',
-      '    });',
-      '    if (cfg.aov && cfg.aov !== "beauty") viewer.setAOVMode?.(cfg.aov);',
-      '    await viewer.advance(0);',
-      '    await viewer.advance(0);',
-      '    window.__G4_TELEMETRY = viewer.getTelemetry?.() ?? {};',
-      '    window.__G4_READY = true;',
-      '  } catch (err) {',
-      '    window.__G4_ERROR = err?.message ?? String(err);',
-      '  }',
-      '})();',
-      '</script></body></html>',
-    ].join('\n');
+    const html = buildChromeRenderHtml({ ir, scene, camera, width, height, aov, environment });
     server = await serve({ pages: { '/__mcp_render.html': html } });
     chrome = await openChrome({ width, height });
     await chrome.goto(`${server.url}__mcp_render.html`, 'window.__G4_READY || window.__G4_ERROR', 30000);
@@ -1443,7 +1466,7 @@ export async function handleMcpRequest(rawReq, opts = {}) {
       const protocolVersion = requested && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested
         : MCP_PROTOCOL_VERSION;
-      return jsonRpcOk(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: MCP_SERVER_INFO });
+      return jsonRpcOk(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'gelatin4-mcp', version: getPackageVersion() } });
     }
     case 'ping':
       return jsonRpcOk(id, {});

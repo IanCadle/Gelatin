@@ -115,16 +115,16 @@ export const GLASS_SKINNED_WGSL = `${TRANS_BGL}${SKIN_G1}${SKIN_H}${GLASS_CORE}
 // True Weighted Blended Order-Independent Transparency (McGuire & Bavoil 2013) — 100% WebGPU 1.0 legal!
 // MRT: @location(0) accum rgba16float (ONE, ONE) + @location(1) revealage r8unorm fragment RENDER_ATTACHMENT (ZERO, ONE_MINUS_SRC_COLOR).
 export const WBOIT_ACCUM_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_I}${PBR_FS}${PBR_M_VS}
-struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:f32};
+struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_wboit_accum(i:MeshVsOut,@builtin(front_facing)ff:bool)->WboitOut{
   let r=evalPbrCore(i,ff,true,false);let a=clamp(r.a,0.0,1.0);
   if(a<=0.002){discard;}
   let lz=rzLin(i.clip.z,u_frame.camRightNear.w,u_frame.camUpFar.w);
-  let w=clamp(pow(a,1.2)*max(1e-2,min(3e3,0.03/(1e-5+pow(lz/200.0,4.0)))),1e-2,3e3);
-  return WboitOut(vec4f(r.rgb*a,a)*w,a);
+  let w=clamp(pow(a,1.2)*max(1e-2,min(512.0,0.03/(1e-5+pow(lz/200.0,4.0)))),1e-2,512.0);
+  return WboitOut(vec4f(r.rgb*a,a)*w,vec4f(a));
 }`;
 
-export const WBOIT_RESOLVE_WGSL = `${G0_F}@group(0)@binding(1)var accumTex:texture_2d<f32>;@group(0)@binding(2)var revealTex:texture_2d<f32>;${POST_VS}
+export const WBOIT_RESOLVE_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var accumTex:texture_2d<f32>;@group(0)@binding(2)var revealTex:texture_2d<f32>;${POST_VS}
 @fragment fn fs_wboit_resolve(i:PostOut)->@location(0)vec4f{
   let fp=vec2i(i.clip.xy);let rev=textureLoad(revealTex,fp,0).r;
   if(rev>=0.9999){discard;}

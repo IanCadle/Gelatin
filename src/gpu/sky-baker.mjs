@@ -567,10 +567,6 @@ export class DynamicSkyBaker {
     pass.setBindGroup(0, this.bgSkyView);
     pass.dispatchWorkgroups(Math.ceil(192 / 8), Math.ceil(108 / 8), 1);
 
-    pass.setPipeline(this.pAerial);
-    pass.setBindGroup(0, this.bgAerial);
-    pass.dispatchWorkgroups(32 / 4, 32 / 4, 32 / 4);
-
     pass.setPipeline(this.pCube);
     pass.setBindGroup(0, this.bgCube);
     pass.dispatchWorkgroups(CUBE_SIZE / 8, CUBE_SIZE / 8, 6);
@@ -588,6 +584,17 @@ export class DynamicSkyBaker {
       pass.setBindGroup(0, this.bgPf[m]);
       pass.dispatchWorkgroups(Math.ceil(Math.max(1, ENV_W >> m) / 8), Math.ceil(Math.max(1, ENV_H >> m) / 8), 1);
     }
+    pass.end();
+    return true;
+  }
+
+  /** Opt-in 32^3 aerial-perspective LUT dispatch (scheduled for live froxel/fog wiring in v1.2+). */
+  bakeAerialPerspective(encoder) {
+    if (this.disposed) return false;
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.pAerial);
+    pass.setBindGroup(0, this.bgAerial);
+    pass.dispatchWorkgroups(32 / 4, 32 / 4, 32 / 4);
     pass.end();
     return true;
   }

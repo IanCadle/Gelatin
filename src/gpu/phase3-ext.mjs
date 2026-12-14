@@ -16,10 +16,7 @@ export class Phase3Extension {
   }
 
   _updateNeedsHdr() {
-    const s = this.state;
-    this.needsHdr = Boolean(
-      s.taau || s.xegtao || s.froxelFog || s.dof || s.style || s.autoExposure || this.motionPass
-    );
+    this.needsHdr = Boolean(this.motionPass);
   }
 
   async configure(name, arg) {
@@ -64,7 +61,7 @@ export class Phase3Extension {
     }
 
     if (name === 'decals') {
-      const list = Array.isArray(arg) ? arg : [];
+      const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!list.length) { this.state.decals?.destroy?.(); this.state.decals = null; return null; }
       const { DecalManager } = await import('./ltc-decals.mjs');
       this.state.decals?.destroy?.();
@@ -77,7 +74,7 @@ export class Phase3Extension {
     }
 
     if (name === 'areaLights') {
-      this._areaLightList = Array.isArray(arg) ? arg : [];
+      this._areaLightList = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!this._areaLightList.length) { this.state.areaLights?.destroy?.(); this.state.areaLights = null; return null; }
       const { createLtcLutTextures } = await import('./ltc-decals.mjs');
       this.state.areaLights ??= createLtcLutTextures(device);
@@ -113,7 +110,7 @@ export class Phase3Extension {
     }
 
     if (name === 'reflectionProbes') {
-      const list = Array.isArray(arg) ? arg : [];
+      const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
       if (!list.length) { this.state.reflectionProbes?.destroy?.(); this.state.reflectionProbes = null; return null; }
       const { LocalProbePool } = await import('./ssr-probes.mjs');
       this.state.reflectionProbes?.destroy?.();
@@ -167,15 +164,25 @@ export class Phase3Extension {
       const { PreSkinSystem, MotionVectorPass } = await import('./pre-skin.mjs');
       this.preSkinSystem = new PreSkinSystem(device);
       if (targets.mainSceneBindGroupLayout) {
-        const vb = [{
-          arrayStride: 48, stepMode: 'vertex',
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x3' },
-            { shaderLocation: 2, offset: 24, format: 'float32x2' },
-            { shaderLocation: 3, offset: 32, format: 'float32x4' },
-          ],
-        }];
+        // Must match VertexInCol (@location 0..5 across vertexBuffer + extraBuffer) used by vs_motion_rigid!
+        const vb = [
+          {
+            arrayStride: 48, stepMode: 'vertex',
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },
+              { shaderLocation: 1, offset: 12, format: 'float32x3' },
+              { shaderLocation: 2, offset: 24, format: 'float32x2' },
+              { shaderLocation: 3, offset: 32, format: 'float32x4' },
+            ],
+          },
+          {
+            arrayStride: 12, stepMode: 'vertex',
+            attributes: [
+              { shaderLocation: 4, offset: 0, format: 'unorm8x4' },
+              { shaderLocation: 5, offset: 4, format: 'float32x2' },
+            ],
+          },
+        ];
         this.motionPass = new MotionVectorPass(device, targets.mainSceneBindGroupLayout, vb);
       }
       this.host.requestMotionVectors(true);
@@ -221,20 +228,32 @@ export class Phase3Extension {
   encode(enc, ctx) {
     let calls = 0;
     const targets = this.host.getTargets();
-    if (this.state.oceanIfft?.step) {
-      this.state.oceanIfft.step(enc, ctx.time);
+    if (this.state.oceanIfft?.update) {
+      this.state.oceanIfft.update(enc, ctx.time);
       calls++;
     }
-    if (this.state.froxelFog?.encode && targets.resolvedDepthView) {
-      this.state.froxelFog.encode(enc, { frameBuffer: targets.frameUniformBuffer, depthView: targets.resolvedDepthView, time: ctx.time });
+    if (this.state.froxelFog?.execute && targets.resolvedDepthView) {
+      const env = this.host.getEnvironment?.();
+      this.state.froxelFog.execute(enc, {
+        prevViewProj: targets.prevViewProj,
+        camPos: ctx.camera?.eye ?? ctx.camera?.pos ?? [0, 2, 0],
+        sunDir: env?.sunDir,
+        sunPower: env?.sunIntensity,
+        sunColor: env?.sunColor,
+        time: ctx.time,
+        frameIndex: ctx.frameIndex,
+      });
       calls++;
     }
-    if (this.state.gi?.step) {
-      this.state.gi.step(enc, { time: ctx.time });
-      calls++;
+    if (this.state.gi?.scheduleFrame) {
+      this.state.gi.scheduleFrame();
+      if (ctx.giRayBuffers && this.state.gi.update) {
+        this.state.gi.update(enc, ctx.giRayBuffers);
+        calls++;
+      }
     }
-    if (this.state.autoExposure?.encode && targets.colorView) {
-      this.state.autoExposure.encode(enc, { colorView: targets.colorView, dt: ctx.dt });
+    if (this.state.autoExposure?.execute && targets.colorView) {
+      this.state.autoExposure.execute(enc, targets.colorView, targets.width, targets.height, ctx.dt);
       calls++;
     }
     return calls;

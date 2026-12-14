@@ -1,7 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
-import { traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl } from './pbr-include.mjs';
+import { traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const VB_STD = /* @__PURE__ */ Object.freeze({
@@ -74,7 +74,7 @@ function createLayouts(device) {
     sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
     ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
     taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF]]),
-    bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2]]),
+    bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2]]),
     cs: mk([[F, bU], [F, d2]]), wboitRes: mk([[F, bU], [F, t2], [F, t2]]), tileL: mk([[C, bU], [C, bR], [C, bS], [C, bU]]),
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
   };
@@ -99,12 +99,19 @@ function makeBuilders(device, layouts, msaa, swapFormat) {
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
   const upB = { color: { srcFactor: 'one', dstFactor: 'src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' } };
-  const rp = (layout, code, vs, fs, o = {}) => () => ({
-    layout, vertex: { module: mod(code), entryPoint: vs, buffers: o.vb ?? [] },
-    ...(fs ? { fragment: { module: mod(code), entryPoint: fs, targets: o.t ?? hdr } } : {}),
-    primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw', ...(o.top === 'line-strip' ? { stripIndexFormat: 'uint32' } : {}) },
-    ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m === 1 ? { multisample: samples } : o.m === 0 ? { multisample: oneSample } : {}),
-  });
+  const rp = (layout, code, vs, fs, o = {}) => {
+    const fn = (overrideMod = null) => {
+      const m = overrideMod ?? mod(code);
+      return {
+        layout, vertex: { module: m, entryPoint: vs, buffers: o.vb ?? [] },
+        ...(fs ? { fragment: { module: m, entryPoint: fs, targets: o.t ?? hdr } } : {}),
+        primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw', ...(o.top === 'line-strip' ? { stripIndexFormat: 'uint32' } : {}) },
+        ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m === 1 ? { multisample: samples } : o.m === 0 ? { multisample: oneSample } : {}),
+      };
+    };
+    fn.fs = fs;
+    return fn;
+  };
   const cp = (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } });
 
   const described = {
@@ -233,36 +240,59 @@ export class Pipelines {
     const built = makeBuilders(device, this.layouts, msaa, swapFormat);
     this.described = built.described;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
-    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1;
+    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0;
     this._nameIds = new Map(); this._nextId = 1;
     this._lastTrimmed = new Map();
     this._leanMods = new Map();
     this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
-  _leanDesc(k, desc, traits) {
+  _leanMod(k, traits) {
     if (traits < 0) return null;
+    const sf = this.simpleFlags;
     if ((/^p(O|D)(CW)?Direct$/.test(k) || /^pSc[OD]Direct$/.test(k)) && (traits & LEAN_DIRECT_FORBIDDEN) === 0) {
       const isSc = k.startsWith('pSc');
-      const mk = `${isSc ? 'pbrSc' : 'pbr'}:${traits}`;
+      const simpleMat = !isSc && (sf & 1) !== 0 && k !== 'pDDirect' && k !== 'pDCWDirect';
+      const agxOnly = (sf & 2) !== 0;
+      const mk = `${isSc ? 'pbrSc' : 'pbr'}:${traits}:${simpleMat ? 1 : 0}:${agxOnly ? 1 : 0}`;
       let mod = this._leanMods.get(mk);
-      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanDirectPbrWgsl(traits, isSc) }); this._leanMods.set(mk, mod); }
-      return { ...desc, vertex: { ...desc.vertex, module: mod }, fragment: { ...desc.fragment, module: mod } };
+      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanDirectPbrWgsl(traits, isSc, { simpleMat, agxOnly }) }); this._leanMods.set(mk, mod); }
+      return mod;
     }
     if (k === 'skyDirect' && (traits & LEAN_SKY_FORBIDDEN) === 0) {
-      const mk = `sky:${traits}`;
+      const agxOnly = (sf & 2) !== 0;
+      const mk = `sky:${traits}:${agxOnly ? 1 : 0}`;
       let mod = this._leanMods.get(mk);
-      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanSkyDirectWgsl(traits) }); this._leanMods.set(mk, mod); }
-      return { ...desc, vertex: { ...desc.vertex, module: mod }, fragment: { ...desc.fragment, module: mod } };
+      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanSkyDirectWgsl(traits, agxOnly) }); this._leanMods.set(mk, mod); }
+      return mod;
+    }
+    if ((k === 'shO' || k === 'shOCW' || k === 'shD') && (sf & 5) === 5) {
+      let mod = this._leanMods.get('shOLean');
+      if (!mod) { mod = this.device.createShaderModule({ code: buildLeanShadowOpaqueWgsl() }); this._leanMods.set('shOLean', mod); }
+      return mod;
     }
     return null;
   }
 
-  /** Integer key `(nameId * 0x100000) + traits` eliminating per-draw string allocations. */
+  _leanDesc(k, descOrFn, traits) {
+    const mod = this._leanMod(k, traits);
+    if (!mod) return null;
+    if (typeof descOrFn === 'function') return descOrFn(mod);
+    return { ...descOrFn, vertex: { ...descOrFn.vertex, module: mod }, ...(descOrFn.fragment ? { fragment: { ...descOrFn.fragment, module: mod } } : {}) };
+  }
+
+  isTrimmable(k) {
+    const fn = this.described[k];
+    if (!fn) return /^pSc[OCD](Direct)?$/.test(k);
+    if (fn.fs && /^fs_(pbr|sky|meshlet)/.test(fn.fs)) return true;
+    return (k === 'shO' || k === 'shOCW' || k === 'shD') && (this.simpleFlags & 5) === 5;
+  }
+
+  /** Integer key `(nameId * 0x100000) + traits + simpleFlags` eliminating per-draw string allocations. */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
-    return id * 1048576 + (traits < 0 ? 1048575 : (traits & 0xfffff));
+    return id * 1048576 + (traits < 0 ? 1048575 : ((traits & 0xffff) | ((this.simpleFlags & 7) << 16)));
   }
 
   hasKnownName(k) { return k in this.described || POST_KEYS.has(k) || TRANS_KEYS.has(k) || EXTRA_KEYS.has(k) || this.ownerOf.has(k); }
@@ -313,8 +343,8 @@ export class Pipelines {
         p = (async () => {
           const ok = await this._ensureDescribed(k);
           if (!ok) { this.building.delete(key); return; }
-          const desc = this.described[k]();
-          const lean = this._leanDesc(k, desc, traits);
+          const lean = this._leanDesc(k, this.described[k], traits);
+          const desc = lean ?? this.described[k]();
           const canTrim = !lean && traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint);
           const finalDesc = lean ?? (canTrim ? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(traits) } } : desc);
           const made = await this.device.createRenderPipelineAsync(finalDesc);
@@ -347,15 +377,15 @@ export class Pipelines {
     // Single-pass boot path: if a trimmed variant was compiled for earlier traits and full `p` isn't warmed yet, kick off new trimmed + fallback!
     const prev = this._lastTrimmed.get(k);
     if (prev && this.described[k]) {
-      const desc = this.described[k]();
-      if (this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
+      const fs = this.described[k].fs;
+      if (this.traits >= 0 && fs && /^fs_(pbr|sky|meshlet)/.test(fs)) {
         this.ensureTrimmed([k], this.traits);
         if (!this.building.has(k)) this.start([k]);
         return prev;
       }
     }
     if (!this.building.has(k) && !this.building.has(key)) {
-      if (this.traits >= 0 && ((this.described[k] && /^fs_(pbr|sky|meshlet)/.test(this.described[k]().fragment?.entryPoint)) || /^pSc[OCD](Direct)?$/.test(k))) {
+      if (this.traits >= 0 && this.isTrimmable(k)) {
         this.ensureTrimmed([k], this.traits);
       } else {
         this.start([k]);
@@ -371,10 +401,16 @@ export class Pipelines {
     const id = this._key(name, this.traits), known = this.small.get(id);
     if (known) return known;
     this.small.set(id, full);
-    const desc = describe();
-    if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
-    const lean = this._leanDesc(name, desc, this.traits);
-    this.building.set(id, this.device.createRenderPipelineAsync(lean ?? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+    const lean = this._leanDesc(name, describe, this.traits);
+    if (!lean) {
+      const desc = describe();
+      if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
+      this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+        .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+        .finally(() => this.building.delete(id)));
+      return full;
+    }
+    this.building.set(id, this.device.createRenderPipelineAsync(lean)
       .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(id)));
     return full;
@@ -390,14 +426,14 @@ export class Pipelines {
     if (t) return t;
     let p = this.ready.get(k);
     if (!p && this.described[k]) {
-      const desc = this.described[k]();
-      const lean = this._leanDesc(k, desc, this.traits);
+      const lean = this._leanDesc(k, this.described[k], this.traits);
       if (lean) {
         p = this.device.createRenderPipeline(lean);
         this.small.set(key, p);
         this._lastTrimmed.set(k, p);
         return p;
       }
+      const desc = this.described[k]();
       if (this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
         p = this.device.createRenderPipeline({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } });
         this.small.set(key, p);

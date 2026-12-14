@@ -75,10 +75,19 @@ for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer']
   for (const [backend, own] of Object.entries(drawing)) console.log(`        ${(all.kb / own.kb).toFixed(2)}x gelatin with ${backend}`);
 }
 
+const requireWasm = process.argv.includes('--require-wasm');
 console.log('\n=== WebAssembly kernels, fetched only by the functions that use them ===');
 for (const [name, limit] of [['terrain', 9], ['solid', 18], ['spatial', 10], ['meshlet', 22], ['bvh', 9]]) { // a newer Rust on Linux makes spatial 9.45
   const path = `dist/kernels/${name}.wasm`;
-  if (!existsSync(path)) { console.log(`      ${name}.wasm is not built; run npm run build:wasm`); continue; }
+  if (!existsSync(path)) {
+    if (requireWasm) {
+      failed = true;
+      console.error(`FAIL  ${name}.wasm is missing (--require-wasm); run npm run build:wasm`);
+    } else {
+      console.log(`      ${name}.wasm is not built; run npm run build:wasm`);
+    }
+    continue;
+  }
   const bytes = readFileSync(path);
   row(`${name}.wasm`, { raw: bytes.length / 1024, kb: brotliKB(bytes) }, limit);
 }

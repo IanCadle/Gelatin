@@ -69,7 +69,7 @@ export function bindHdrGroups({ rt, g, part, frame, materials, ext, main, xA, xO
   bg.taa = rt.tAv ? [rt.tAv, rt.tBv].map((history) => g('taa', frame, rt.hv, history, postDepth, ssr, clm)) : null;
   bg.bright = [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? bloom(0, v) : null));
   bg.bloom = rt.b1v && rt.b2v ? [bloom(1, rt.b0v), bloom(2, rt.b1v), bloom(3, rt.b2v), bloom(4, rt.b1v)] : null;
-  bg.comp = [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, rt.b0v, clm, rt.sAv, ssr) : null));
+  bg.comp = [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, rt.b0v, clm, rt.sAv, ssr, rt.csv ?? rt.b0v) : null));
   bg.wboitRes = rt.wbAv && rt.wbRv ? g('wboitRes', frame, rt.wbAv, rt.wbRv) : null;
   bg.ssContact = rt.csv && rt.odv ? g('cs', frame, rt.odv) : null;
 }

@@ -1030,12 +1030,12 @@ fn append_clusters_from_tris(
             let cx = (pa0 + pb0 + pc0) * (1.0 / 3.0);
             let cy = (pa1 + pb1 + pc1) * (1.0 / 3.0);
             let cz = (pa2 + pb2 + pc2) * (1.0 / 3.0);
-            if cx < mn[0] { mn[0] = cx; }
-            if cx > mx[0] { mx[0] = cx; }
-            if cy < mn[1] { mn[1] = cy; }
-            if cy > mx[1] { mx[1] = cy; }
-            if cz < mn[2] { mn[2] = cz; }
-            if cz > mx[2] { mx[2] = cz; }
+            mn[0] = mn[0].min(cx);
+            mx[0] = mx[0].max(cx);
+            mn[1] = mn[1].min(cy);
+            mx[1] = mx[1].max(cy);
+            mn[2] = mn[2].min(cz);
+            mx[2] = mx[2].max(cz);
 
             let e1x = pb0 - pa0;
             let e1y = pb1 - pa1;
@@ -1282,12 +1282,7 @@ fn append_clusters_from_tris(
                 let mcx = sum_cx * inv_ct;
                 let mcy = sum_cy * inv_ct;
                 let mcz = sum_cz * inv_ct;
-                let cone_scale = if cone_weight > 0.0 {
-                    let nl2 = sum_nx * sum_nx + sum_ny * sum_ny + sum_nz * sum_nz;
-                    if nl2 > 1e-12 { (cone_weight * 2.5) / sqrt_f32(nl2) } else { 0.0 }
-                } else {
-                    0.0
-                };
+                let cone_scale = (cone_weight * 2.5) * inv_ct;
 
                 let mut best_score = f32::NEG_INFINITY;
                 let mut best_idx = usize::MAX;
@@ -1334,7 +1329,7 @@ fn append_clusters_from_tris(
                     }
                     i += 1;
                     checked += 1;
-                    if checked >= 12 && best_idx != usize::MAX {
+                    if checked >= 8 && best_idx != usize::MAX {
                         break;
                     }
                 }
@@ -2208,6 +2203,9 @@ fn simplify_group_simd(
             if live_tri_count <= target_tris {
                 break;
             }
+            if pass_id == 2 && live_tri_count * 100 <= lt_cnt * 56 {
+                break;
+            }
             let mut collapsed_this_pass = 0usize;
 
             for &c in cands_s {
@@ -2221,11 +2219,11 @@ fn simplify_group_simd(
                 }
                 let mut su = src as usize;
                 let mut du = dst as usize;
-                // Allow a stationary `dst` hub to absorb up to 2 direct neighbors on pass 1 (1 on pass 2):
-                // achieves full ~42% decimation (2.3x/LOD, P-14 <= 92 ms) while preventing star-burst
-                // mega-hubs, and NEVER moves an absorbed hub (0x8000_0000 -> v_t_adj incomplete -> 0 flips!).
+                // Allow a stationary `dst` hub to absorb up to 4 direct neighbors on pass 1 (1 on pass 2):
+                // achieves full decimation in a single pass while preventing star-burst mega-hubs,
+                // and NEVER moves an absorbed hub (0x8000_0000 -> v_t_adj incomplete -> 0 flips!).
                 let (ts, td) = unsafe { (*touched_s.get_unchecked(su), *touched_s.get_unchecked(du)) };
-                let max_dst_hits: u32 = if pass_id == 1 { 3 } else { 1 };
+                let max_dst_hits: u32 = if pass_id == 1 { 4 } else { 1 };
                 let src_busy = unsafe { *locked_s.get_unchecked(su) != 0 || (ts & 0x8000_0000) != 0 };
                 let dst_full = (td & 3) == pass_id && ((td >> 4) & 15) >= max_dst_hits;
                 if src_busy || dst_full {

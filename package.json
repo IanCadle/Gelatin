@@ -1,6 +1,6 @@
 {
   "name": "@gelatin/engine",
-  "version": "4.0.0",
+  "version": "1.1.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
   "sideEffects": false,
@@ -121,9 +121,10 @@
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",
-    "prepack": "npm run build:wasm && node --input-type=commonjs -e \"const fs=require('node:fs');for(const k of ['terrain','solid','spatial','meshlet','bvh']){if(!fs.existsSync('dist/kernels/'+k+'.wasm'))throw new Error('Missing dist/kernels/'+k+'.wasm')}\"",
+    "prepack": "npm run build:wasm && node scripts/build-bundle.mjs --require-wasm",
     "build": "node scripts/build-bundle.mjs",
     "test": "node --test \"test/*.test.mjs\" \"test/shared/*.test.mjs\"",
+    "test:pack": "node scripts/test-consumer-pack.mjs",
     "check:rules": "node scripts/check-rules.mjs",
     "test:shared": "node test/shared/run.mjs",
     "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
@@ -133,6 +134,7 @@
     "bench:agent": "node bench/agent-eval.mjs",
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
+    "setup:hooks": "git config core.hooksPath .githooks",
     "check": "npm run build:wasm && npm run check:rules && npm test && npm run build"
   },
   "devDependencies": {
