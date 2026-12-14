@@ -130,7 +130,7 @@ export class MaterialTextures {
     for (const m of materials) {
       if (m.oldTextures && (!m.textures || m.textures.settled)) { this.drop(m.oldTextures); m.oldTextures = null; }
       const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
-      const images = has ? { layer: s.baseLayer, flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) } : null;
+      const images = has ? { layer: s.baseLayer, flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) } : null;
       if (m.images?.layer === images?.layer && m.images?.flags === images?.flags) continue;
       m.images = images; changed.push(m);
     }

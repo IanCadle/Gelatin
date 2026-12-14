@@ -1,6 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. A pipeline is compiled when something first needs it.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
 import { extractFieldUniforms } from './field-uniforms.mjs';
+import { traitConstants } from './pbr-include.mjs';
 import {
   SHADOW_WGSL, SHADOW_SKINNED_WGSL, SHADOW_SCATTER_RANGE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_MESH_SKINNED_WGSL, PBR_SCATTER_WGSL,
   WATER_WGSL, GLASS_WGSL, GLASS_SKINNED_WGSL, CLUSTER_LIGHTS_WGSL, CULL_COMPUTE_WGSL, DEPTH_RESOLVE_WGSL, SSAO_GEN_WGSL, SSAO_BLUR_WGSL,
@@ -66,7 +67,7 @@ function createLayouts(device) {
   };
 }
 
-/** Name -> a function that describes the pipeline. CW: mirrored objects. S: skinned. Sc: scatter. C: cutout. Tr: see-through. DS: both sides. */
+/** Name -> a function that describes the pipeline. CW: mirrored objects. S: skinned. Sc: scatter. C: cutout. D: both sides, without holes. Tr: see-through. DS: both sides. */
 function describePipelines(device, layouts, msaa, swapFormat) {
   const d = device, samples = { count: msaa };
   const vb1 = [VB_STD], vbC = [VB_STD, colorUv(4)], vbSC = [VB_STD, VB_SKIN, colorUv(6)];
@@ -98,30 +99,38 @@ function describePipelines(device, layouts, msaa, swapFormat) {
     shO: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ds: dsSh }),
     shOCW: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsSh }),
     shC: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
+    shD: rp(plSh, SHADOW_WGSL, 'vs_shadow_mesh', null, { vb: vbC, ds: dsSh }),
     shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ds: dsSh }),
     shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ff: 'cw', ds: dsSh }),
     shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbSC, t: [], ds: dsSh }),
+    shSD: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, ds: dsSh }),
     shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, c: 'back', ds: dsSh }),
     shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
+    shScD: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, ds: dsSh }),
     sky: rp(pl(b.sky), SKY_WGSL, 'vs_sky', 'fs_sky', { ds: dsEq, m: 1 }),
     pO: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
     pOCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
-    pC: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
-    pCCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ff: 'cw', ds: dsM, m: 1 }),
+    pC: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
+    pD: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
+    pCCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_cutout', { vb: vbC, ff: 'cw', ds: dsM, m: 1 }),
+    pDCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, ff: 'cw', ds: dsM, m: 1 }),
     pTr: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', t: hdrBl, ds: dsR, m: 1 }),
     pTrCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
     pTrDS: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, t: hdrBl, ds: dsR, m: 1 }),
     pTrDSCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
     pSO: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ds: dsM, m: 1 }),
     pSOCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
-    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
-    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ds: dsM, m: 1 }),
+    pSD: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
+    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+    pSDCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
     pSTr: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', t: hdrBl, ds: dsR, m: 1 }),
     pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
     pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 1 }),
     pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 1 }),
     pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
-    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
+    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
+    pScD: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
     pLine: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-list', ds: dsM, m: 1 }),
     pLineStrip: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'line-strip', ds: dsM, m: 1 }),
     pPoint: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr', { vb: vbC, top: 'point-list', ds: dsM, m: 1 }),
@@ -177,7 +186,8 @@ export class Pipelines {
   constructor(device, { msaa, swapFormat, onReady = () => {} }) {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat;
     this.layouts = createLayouts(device); this.described = describePipelines(device, this.layouts, msaa, swapFormat);
-    this.ready = new Map(); this.building = new Map(); this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
+    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; // -1: everything
+    this.composites = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
   /** Compile these in the background. Rejects when one fails, after saying so. */
@@ -206,8 +216,25 @@ export class Pipelines {
   /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
   use(k) {
     const p = this.ready.get(k);
-    if (!p && !this.building.has(k)) this.start([k]);
-    return p ?? null;
+    if (p) return this.trimmed(k, p, this.described[k]);
+    if (!this.building.has(k)) this.start([k]);
+    return null;
+  }
+
+  /**
+   * `full` with only what the scene uses of the surface shader (`traits`), or `full` itself until that has been compiled. `name` is
+   * its own, and `describe()` says how `full` was made.
+   */
+  trimmed(name, full, describe) {
+    const id = `${name} ${this.traits}`, known = this.small.get(id);
+    if (known) return known;
+    this.small.set(id, full);
+    const desc = describe();
+    if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
+    this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+      .then((made) => { this.small.set(id, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .finally(() => this.building.delete(id)));
+    return full;
   }
 
   /** Resolves when nothing is being compiled any more. */

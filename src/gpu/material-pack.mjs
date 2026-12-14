@@ -3,7 +3,7 @@ import { resolveTextureLayer, TEXTURE_SLOTS } from '../core/index.mjs';
 
 /**
  * Write the 160 bytes of `m` at `out[o]`. `images` says where its pictures are: `{ layer, flags }`, with flags 1 pictures,
- * 2 emissive picture, 16 in the separate arrays, 32 transmission map; null when it has none.
+ * 2 emissive picture, 16 in the separate arrays, 32 transmission map, 64 no normal picture, 128 no metal, roughness or occlusion picture; null when it has none.
  */
 export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap = null } = {}) {
   // Opacity sits in bits 8..19 of the flags: 12 bits are exact in a 32-bit float.

@@ -62,28 +62,30 @@ const PBR_FS = `${PBR_HDR}${MESH_VSOUT}
 struct TexUv{uv:vec2f,gx:vec2f,gy:vec2f};struct TexSet{a:vec4f,o:vec4f,n:vec3f};
 fn slotUv(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f,slot:u32)->TexUv{let mid=i.materialId;let gx=matUvD(slotPick(d0.xy,d1.xy,mid,slot),us,mid);let gy=matUvD(slotPick(d0.zw,d1.zw,mid,slot),us,mid);
 return TexUv(matUv(slotPick(i.uv,i.uv1,mid,slot),us,mid,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);}
-fn uvMaps(uExt:bool,lu:u32,b:TexUv,n:TexUv,m:TexUv,o:TexUv)->TexSet{var s:TexSet;let split=any(o.uv!=m.uv);
-if(uExt){s=TexSet(textureSampleGrad(extAlbedoTex,texSampler,b.uv,lu,b.gx,b.gy),textureSampleGrad(extOrmTex,texSampler,m.uv,lu,m.gx,m.gy),textureSampleGrad(extNormalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0);if(split){s.o.r=textureSampleGrad(extOrmTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}
-else{s=TexSet(textureSampleGrad(albedoTex,texSampler,b.uv,lu,b.gx,b.gy),textureSampleGrad(ormTex,texSampler,m.uv,lu,m.gx,m.gy),textureSampleGrad(normalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0);if(split){s.o.r=textureSampleGrad(ormTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}return s;}
+// A material without a normal picture (64), or without metal, roughness and occlusion pictures (128), does not read the blank ones.
+fn uvMaps(mf:u32,lu:u32,b:TexUv,n:TexUv,m:TexUv,o:TexUv)->TexSet{var s=TexSet(vec4f(1.0),vec4f(1.0),vec3f(0.0,0.0,1.0));
+if((mf&16u)!=0u){s.a=textureSampleGrad(extAlbedoTex,texSampler,b.uv,lu,b.gx,b.gy);if((mf&64u)==0u){s.n=textureSampleGrad(extNormalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0;}if((mf&128u)==0u){s.o=textureSampleGrad(extOrmTex,texSampler,m.uv,lu,m.gx,m.gy);if(any(o.uv!=m.uv)){s.o.r=textureSampleGrad(extOrmTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}}
+else{s.a=textureSampleGrad(albedoTex,texSampler,b.uv,lu,b.gx,b.gy);if((mf&64u)==0u){s.n=textureSampleGrad(normalTex,texSampler,n.uv,lu,n.gx,n.gy).xyz*2.0-1.0;}if((mf&128u)==0u){s.o=textureSampleGrad(ormTex,texSampler,m.uv,lu,m.gx,m.gy);if(any(o.uv!=m.uv)){s.o.r=textureSampleGrad(ormTex,texSampler,o.uv,lu,o.gx,o.gy).r;}}}return s;}
 fn glowMap(uExt:bool,lu:u32,q:TexUv)->vec3f{if(uExt){return textureSampleGrad(extAlbedoTex,texSampler,q.uv,lu+1u,q.gx,q.gy).rgb;}return textureSampleGrad(albedoTex,texSampler,q.uv,lu+1u,q.gx,q.gy).rgb;}
-fn evalPbrCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
+// holes: leave out what the picture cuts away. Only those shaders may discard: a card tests depth late for any that can.
+fn evalPbrCore(i:MeshVsOut,ff:bool,isBlend:bool,holes:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let d0=vec4f(ux,uy);let d1=vec4f(dpdx(i.uv1),dpdy(i.uv1));let m=materials[i.materialId];
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(Ng0,-Ng0,!ff&&m.windFlags.z>0.5);
-let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;
+let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;
 let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
 let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);
 var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,1.0);var N=Ng;var tre=vec3f(0.0);let glows=ht&&(mf&2u)!=0u;
 if(ht){let tB=slotUv(i,us,d0,d1,0u);var tN=tB;var tM=tB;var tO=tB;if(uvMask(i.materialId)!=0u){tN=slotUv(i,us,d0,d1,1u);tM=slotUv(i,us,d0,d1,2u);tO=slotUv(i,us,d0,d1,3u);}
-if(tw<0.01){let t=uvMaps(uExt,lu,tB,tN,tM,tO);ta=t.a;to=t.o;N=safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng);}
+if(!G4_TRIPLANAR||tw<0.01){let t=uvMaps(mf,lu,tB,tN,tM,tO);ta=t.a;to=t.o;N=safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng);}
 else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let sg=select(vec3f(-1.0),vec3f(1.0),Ng>=vec3f(0.0));
 var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);
 var rt=array<vec3f,3>(vec3f(0.0,0.0,-sg.x),vec3f(1.0,0.0,0.0),vec3f(sg.z,0.0,0.0));var dn=array<vec3f,3>(vec3f(0.0,-1.0,0.0),vec3f(0.0,0.0,sg.y),vec3f(0.0,-1.0,0.0));
 for(var k=0u;k<3u;k++){let w=bw[k];if(w<=0.015){continue;}let R=rt[k];let D=dn[k];let gx=matUvD(vec2f(dot(dx,R),dot(dx,D)),us,i.materialId);let gy=matUvD(vec2f(dot(dy,R),dot(dy,D)),us,i.materialId);
-let q=TexUv(matUv(vec2f(dot(i.worldPos,R),dot(i.worldPos,D)),us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);let s=uvMaps(uExt,lu,q,q,q,q);tra+=s.a*w;tro+=s.o*w;if(glows){tre+=glowMap(uExt,lu,q)*w;}
+let q=TexUv(matUv(vec2f(dot(i.worldPos,R),dot(i.worldPos,D)),us,i.materialId,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);let s=uvMaps(mf,lu,q,q,q,q);tra+=s.a*w;tro+=s.o*w;if(glows){tre+=glowMap(uExt,lu,q)*w;}
 var f=Ng;f[k]*=abs(s.n.z);tnS+=((R*s.n.x-D*s.n.y)*ns+f)*w;}let trN=safeNormalize(tnS,Ng);
-if(tw>0.99){ta=tra;to=tro;N=trN;}else{let t=uvMaps(uExt,lu,tB,tN,tM,tO);ta=mix(t.a,tra,tw);to=mix(t.o,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng),trN,tw),Ng);}}}
+if(tw>0.99){ta=tra;to=tro;N=trN;}else{let t=uvMaps(mf,lu,tB,tN,tM,tO);ta=mix(t.a,tra,tw);to=mix(t.o,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,tN.gx,tN.gy)*vec3f(t.n.xy*ns,max(t.n.z,0.05)),Ng),trN,tw),Ng);}}}
 let alpha=clamp(ta.a*op*i.vCol.a,0.0,1.0);
-if(!isBlend&&m.optics.w>0.001&&alpha<m.optics.w){discard;}
+if(holes&&m.optics.w>0.001&&alpha<m.optics.w){discard;}
 var al=m.baseColorRough.rgb*ta.rgb*i.vCol.rgb;
 var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);
 var mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
@@ -98,8 +100,9 @@ let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialI
 let res=shadePbrSurface(pv,m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);
 if(isBlend){return vec4f(res.rgb,select(alpha,1.0,u_frame.modeParams.y!=0u));}
 return res;}
-@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false);}
-@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true);}`;
+@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,false);}
+@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,true);}
+@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true,false);}`;
 
 const PBR_M_VS = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(v.normal,vec3f(0.0,1.0,0.0));let lr=v.position-ln*dot(v.position,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
 const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(sg.norm,vec3f(0.0,1.0,0.0));let lr=sg.pos-ln*dot(sg.pos,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;

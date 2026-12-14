@@ -61,7 +61,9 @@ async function edit(E, fn, check, extra = []) {
   return { ok: right && (SLOW || m < 16), ms: +m.toFixed(1), why: `${SLOW ? 'picture checked, speed not judged' : `median ${m.toFixed(1)} ms per edit`} (${how})${right ? '' : ', WRONG PICTURE'}` };
 }
 async function perf(E, n, fn) {
-  const q = E.device().queue; await q.onSubmittedWorkDone(); let cpu = 0; const t = performance.now();
+  const q = E.device().queue;
+  for (const end = performance.now() + 1000; performance.now() < end;) { E.draw(); await q.onSubmittedWorkDone(); } // until the card has raised its clock
+  await q.onSubmittedWorkDone(); let cpu = 0; const t = performance.now();
   for (let i = 0; i < n; i++) { const a = performance.now(); fn?.(i); E.draw(); cpu += performance.now() - a; if (i % 4 === 3) await q.onSubmittedWorkDone(); }
   await q.onSubmittedWorkDone(); const ms = (performance.now() - t) / n;
   return { ok: true, info: true, ms: +ms.toFixed(2), cpu: +(cpu / n).toFixed(2), why: `${ms.toFixed(2)} ms per frame, of which JavaScript ${(cpu / n).toFixed(2)} ms` };
@@ -107,7 +109,7 @@ export const tests = {
     return { ok: a > 500 && near(a, b, a * .02), why: `area far ${a}, near ${b} (must match)` };
   },
   // Half a pixel up, so that it does not lie between two rows and colour both by half.
-  async lines(E) { await E.scene({ env: flat, objects: [] }); E.cam(V([0, 0, 5])); E.prim('line', { points: [[-1, .006, 0], [1, .006, 0]], color: [1, 0, 0] }); const n = (await E.shot(4)).count(isRed); return { ok: n > 100, why: `${n} line pixels` }; },
+  async lines(E) { await E.scene({ env: flat, objects: [] }); E.cam(V([0, 0, 5])); await E.prim('line', { points: [[-1, .006, 0], [1, .006, 0]], color: [1, 0, 0] }); const n = (await E.shot(4)).count(isRed); return { ok: n > 100, why: `${n} line pixels` }; },
 
   // ---------- shadows ----------
   shadow_in_view: (E) => shadow(E, {}, [0, 7, 12], [2, 0, 0]),
