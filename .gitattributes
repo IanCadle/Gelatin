@@ -1,0 +1,2 @@
+# Keep POSIX shell hooks on LF across Windows/macOS/Linux checkouts.
+.githooks/* text eol=lf
