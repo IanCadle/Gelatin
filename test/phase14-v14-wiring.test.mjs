@@ -8,6 +8,7 @@
 //   6. Legacy Probe Path Tracer 3-bug fixes (scheduled probeIndices, relocated origins, shared SO(3) rayRotation)
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canvas, devices, install, log, makeDevice, memory } from './helpers/fake-gpu.mjs';
@@ -30,12 +31,14 @@ install();
 const warnings = [];
 console.warn = (...a) => { warnings.push(a.join(' ')); };
 
-// Live Rust Naga 31.0.1 WGSL validator (100% CPU-only, zero GPU!)
-const NAGA_LOADER_URL = pathToFileURL(
-  path.resolve(import.meta.dirname, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs'),
-).href;
-const { loadGlslBridge, validateWgslSync } = await import(NAGA_LOADER_URL);
-await loadGlslBridge();
+// Live Rust Naga 31.0.1 WGSL validator when sibling checkout is present (100% CPU-only, zero GPU!)
+const NAGA_LOADER_PATH = path.resolve(import.meta.dirname, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs');
+let validateWgslSync = null;
+if (fs.existsSync(NAGA_LOADER_PATH)) {
+  const mod = await import(pathToFileURL(NAGA_LOADER_PATH).href);
+  await mod.loadGlslBridge();
+  validateWgslSync = mod.validateWgslSync;
+}
 
 function extractDdgiHelpers() {
   const s = DDGI_SAMPLE_INCLUDE_WGSL.indexOf('const DDGI_PI');
@@ -52,8 +55,10 @@ function assertNagaAndWebGpu10(name, wgsl, { maxTotalStorageBufs = 8 } = {}) {
   assert.ok(storageBufs <= maxTotalStorageBufs, `${name}: storage buffers ${storageBufs} > ${maxTotalStorageBufs}`);
   assert.ok(sampledTex <= 16, `${name}: sampled textures ${sampledTex} > 16`);
   assert.ok(storageTex <= 4, `${name}: storage textures ${storageTex} > 4`);
-  const res = validateWgslSync(wgsl);
-  assert.equal(res.ok, true, `${name} failed naga 31.0.1 validation: ${JSON.stringify(res.errors ?? res)}`);
+  if (validateWgslSync) {
+    const res = validateWgslSync(wgsl);
+    assert.equal(res.ok, true, `${name} failed naga 31.0.1 validation: ${JSON.stringify(res.errors ?? res)}`);
+  }
   return { storageBufs, sampledTex, storageTex };
 }
 

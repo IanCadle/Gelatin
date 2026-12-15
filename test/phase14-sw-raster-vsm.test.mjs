@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -47,12 +48,14 @@ import {
   VirtualShadowMapSystem,
 } from '../src/gpu/vsm.mjs';
 
-// Load live Rust `naga 31.0.1` WGSL validator from sibling `gelatin-three-bridge` repo (100% CPU, zero GPU!)
-const NAGA_LOADER_URL = pathToFileURL(
-  path.resolve(import.meta.dirname, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs'),
-).href;
-const { loadGlslBridge, validateWgslSync } = await import(NAGA_LOADER_URL);
-await loadGlslBridge();
+// Load live Rust `naga 31.0.1` WGSL validator when sibling checkout is present (100% CPU, zero GPU!)
+const NAGA_LOADER_PATH = path.resolve(import.meta.dirname, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs');
+let validateWgslSync = null;
+if (fs.existsSync(NAGA_LOADER_PATH)) {
+  const mod = await import(pathToFileURL(NAGA_LOADER_PATH).href);
+  await mod.loadGlslBridge();
+  validateWgslSync = mod.validateWgslSync;
+}
 
 function assertWebGpu10Limits(name, wgsl) {
   assert.equal(/\batomic\s*<\s*[ui]64\s*>/.test(wgsl), false, `${name}: forbidden 64-bit atomic`);
@@ -67,12 +70,14 @@ function assertWebGpu10Limits(name, wgsl) {
 
 function assertNagaValid(name, wgsl) {
   assertWebGpu10Limits(name, wgsl);
-  const res = validateWgslSync(wgsl);
-  assert.equal(
-    res.ok,
-    true,
-    `${name} failed naga 31.0.1 validation: ${JSON.stringify(res.errors ?? res)}`,
-  );
+  if (validateWgslSync) {
+    const res = validateWgslSync(wgsl);
+    assert.equal(
+      res.ok,
+      true,
+      `${name} failed naga 31.0.1 validation: ${JSON.stringify(res.errors ?? res)}`,
+    );
+  }
 }
 
 function createMockGpuDevice() {
