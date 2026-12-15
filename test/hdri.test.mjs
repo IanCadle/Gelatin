@@ -397,13 +397,13 @@ test('hdri: createDefaultHdriFallback & createHdriEnvironment GPU pipeline + Wea
   assert.equal(env1.mipCount, 6);
   assert.equal(env1.isActive, true);
   assert.ok(env1.bakeTimeMs >= 0);
-  assert.equal(stats.pipelines, 3);
+  assert.equal(stats.pipelines, 4); // blit + ggx + irradiance + srcMip
   assert.equal(stats.submits, 1);
-  assert.equal(stats.passes, 3);
-  assert.equal(stats.dispatches.length, 7); // 1 blit + 5 GGX mips + 1 irradiance
+  assert.equal(stats.passes, 11); // 8 srcTex mip passes (256x128 -> 1x1) + blit + ggx + irradiance
+  assert.equal(stats.dispatches.length, 15); // 8 srcTex mips + 1 blit + 5 GGX mips + 1 irradiance
   assert.ok(stats.bgUniformOffsets.every((o) => o % 256 === 0));
 
-  // Second bake on same device must reuse cached pipelines (still 3 pipelines total!)
+  // Second bake on same device must reuse cached pipelines (still 4 pipelines total!)
   const env2 = await createHdriEnvironment(mockDevice, {
     width: 1024,
     height: 512,
@@ -412,7 +412,7 @@ test('hdri: createDefaultHdriFallback & createHdriEnvironment GPU pipeline + Wea
   assert.equal(env2.width, 512);
   assert.equal(env2.height, 256);
   assert.equal(env2.mipCount, 6);
-  assert.equal(stats.pipelines, 3, 'Compute pipelines must be WeakMap-cached per GPUDevice');
+  assert.equal(stats.pipelines, 4, 'Compute pipelines must be WeakMap-cached per GPUDevice');
 
   // Verify temporary resources clean up onSubmittedWorkDone and destroy() works
   const beforeCleanup = stats.destroyed;
@@ -434,7 +434,7 @@ test('hdri: createDefaultHdriFallback & createHdriEnvironment GPU pipeline + Wea
     assert.equal(env3.width, 128);
     assert.equal(env3.height, 64);
     assert.equal(env3.mipCount, 5);
-    assert.equal(stats.pipelines, 3);
+    assert.equal(stats.pipelines, 4);
     env3.destroy();
   } finally {
     globalThis.fetch = origFetch;

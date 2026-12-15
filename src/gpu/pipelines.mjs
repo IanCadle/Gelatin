@@ -1,8 +1,10 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
-import { traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl } from './pbr-include.mjs';
+import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
+
+const HDRI_TRAIT_BIT = traitBits({ HDRI: true });
 
 const VB_STD = /* @__PURE__ */ Object.freeze({
   arrayStride: VERTEX_STRIDE_BYTES, stepMode: 'vertex',
@@ -32,12 +34,12 @@ export const BLEND = {
 };
 
 // Lazy chunk loaders (paths do not match /gpu/, so esbuild splits them out of the minimal 1-ball bundle).
-const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'ssr', 'taa', 'taaComp', 'bBr', 'bDn', 'bUp']);
+const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'ssr', 'ssrBlr', 'taa', 'taaComp', 'bCsDn', 'bCsUp']);
 const TRANS_KEYS = new Set(['w', 'gB', 'gBCW', 'gF', 'gFCW', 'gSB', 'gSBCW', 'gSF', 'gSFCW', 'wboit', 'wboitCW', 'wboitRes']);
 const EXTRA_KEYS = new Set([
   'shSO', 'shSOCW', 'shSC', 'shSD', 'shScO', 'shScC', 'shScD',
   'pSO', 'pSOCW', 'pSC', 'pSD', 'pSCCW', 'pSDCW', 'pSTr', 'pSTrCW', 'pSTrDS', 'pSTrDSCW',
-  'pScO', 'pScC', 'pScD', 'pScODirect', 'pScCDirect', 'pScDDirect', 'cull', 'cl', 'tileLights', 'pk', 'pkCW', 'pkC', 'pkS', 'pkSCW', 'pkSC', 'pkScO', 'pkScC',
+  'pScO', 'pScC', 'pScD', 'pScODirect', 'pScCDirect', 'pScDDirect', 'cull', 'cl', 'tileLights', 'zPreO', 'zPreOCW', 'zPreD', 'pk', 'pkCW', 'pkC', 'pkS', 'pkSCW', 'pkSC', 'pkScO', 'pkScC',
 ]);
 
 let postMod = null, postProm = null;
@@ -54,6 +56,7 @@ function createLayouts(device) {
   const d2 = { texture: { sampleType: 'depth', viewDimension: '2d' } }, dA = { texture: { sampleType: 'depth', viewDimension: '2d-array' } };
   const dM = { texture: { sampleType: 'depth', viewDimension: '2d', multisampled: true } };
   const sF = { sampler: { type: 'filtering' } }, sC = { sampler: { type: 'comparison' } };
+  const s2d16 = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
   const mk = (l) => device.createBindGroupLayout({ entries: l.map(([visibility, sp], binding) => ({ binding, visibility, ...sp })) });
   return {
     frameOnly: mk([[VF, bU]]),
@@ -68,13 +71,19 @@ function createLayouts(device) {
       [VF, bU], [VF, bR], [F, t2], [F, d2], [F, sF], [F, dA], [F, sC], [F, t2], [F, sF],
       [F, bR], [F, bR], [F, bR], [F, tA], [F, tA], [F, sF], [F, tA], [F, tA], [F, bR], [F, bU], [F, dA],
     ]),
+    water: mk([
+      [VF, bU], [VF, sF], [F, sF],
+      [VF, tA], [VF, tA], [F, t2], [VF, t2], [F, t2],
+    ]),
     mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]), ss: mk([[V, bR], [V, bU]]),
     fUni: mk([[F, bU]]),
     cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),
     sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
     ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
     taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF]]),
-    bl: mk([[F, bU], [F, t2], [F, sF]]), cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2]]),
+    blDn: mk([[C, bU], [C, t2], [C, sF], [C, s2d16], [C, s2d16], [C, s2d16]]),
+    blUp: mk([[C, bU], [C, t2], [C, t2], [C, t2], [C, sF], [C, s2d16]]),
+    cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2], [F, d2], [F, t2], [F, bU]]),
     cs: mk([[F, bU], [F, d2]]), wboitRes: mk([[F, bU], [F, t2], [F, t2]]), tileL: mk([[C, bU], [C, bR], [C, bS], [C, bU]]),
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
   };
@@ -87,7 +96,7 @@ function makeBuilders(device, layouts, msaa, swapFormat) {
   const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts;
   const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plShSc = pl(b.sh, b.ss);
   const plP = pl(b.mainScene, b.mi), plPS = pl(b.mainScene, b.ms), plPSc = pl(b.mainScene, b.sc);
-  const plTr = pl(b.tr, b.mi), plTrS = pl(b.tr, b.ms), plBl = pl(b.bl), plCl = pl(b.cl);
+  const plTr = pl(b.tr, b.mi), plWater = pl(b.tr, b.mi, b.water), plTrS = pl(b.tr, b.ms), plCl = pl(b.cl);
   const plPk = pl(b.pk, b.mi), plPkS = pl(b.pk, b.ms), plPkSc = pl(b.pk, b.sc);
 
   const dsSh = { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
@@ -98,7 +107,6 @@ function makeBuilders(device, layouts, msaa, swapFormat) {
   const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], swapT = [{ format: swapFormat }], pkT = [{ format: 'r32uint' }];
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
-  const upB = { color: { srcFactor: 'one', dstFactor: 'src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' } };
   const rp = (layout, code, vs, fs, o = {}) => {
     const fn = (overrideMod = null) => {
       const m = overrideMod ?? mod(code);
@@ -145,17 +153,17 @@ function makeBuilders(device, layouts, msaa, swapFormat) {
       sGen: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
       sBlr: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
       ssr: rp(pl(b.ssr), m.SSR_WGSL, 'vs_post', 'fs_ssr'),
+      ssrBlr: rp(pl(b.sb), m.SSR_BLUR_WGSL, 'vs_post', 'fs_ssr_blur'),
       taa: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa'),
       taaComp: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa_composite', { t: [{ format: 'rgba16float' }, { format: swapFormat }] }),
-      bBr: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_bright'),
-      bDn: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_down'),
-      bUp: rp(plBl, m.BLOOM_WGSL, 'vs_post', 'fs_bloom_up', { t: [{ format: 'rgba16float', blend: upB }] }),
+      bCsDn: cp(pl(b.blDn), m.BLOOM_WGSL, 'cs_bloom_down'),
+      bCsUp: cp(pl(b.blUp), m.BLOOM_UP_WGSL, 'cs_bloom_up'),
     });
   };
   const registerTrans = (m) => {
     if (described.w) return;
     Object.assign(described, {
-      w: rp(plTr, m.WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 0 }),
+      w: rp(plWater, m.WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 0 }),
       gB: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
       gBCW: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
       gF: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ds: dsR, m: 0 }),
@@ -198,6 +206,9 @@ function makeBuilders(device, layouts, msaa, swapFormat) {
       cull: cp(plCl, m.CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
       cl: cp(plCl, m.CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
       tileLights: cp(pl(b.tileL), m.ZBIN_TILE_LIGHTS_WGSL, 'cs_tile_light_masks'),
+      zPreO: rp(plP, m.DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ds: dsM, m: 1 }),
+      zPreOCW: rp(plP, m.DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
+      zPreD: rp(plP, m.DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, ds: dsM, m: 1 }),
       pk: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM }),
       pkCW: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', ff: 'cw', t: pkT, ds: dsM }),
       pkC: rp(plPk, m.PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
@@ -240,7 +251,7 @@ export class Pipelines {
     const built = makeBuilders(device, this.layouts, msaa, swapFormat);
     this.described = built.described;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
-    this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0;
+    this.ready = new Map(); this.building = new Map(); this._bgWarm = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0;
     this._nameIds = new Map(); this._nextId = 1;
     this._lastTrimmed = new Map();
     this._leanMods = new Map();
@@ -283,16 +294,36 @@ export class Pipelines {
 
   isTrimmable(k) {
     const fn = this.described[k];
-    if (!fn) return /^pSc[OCD](Direct)?$/.test(k);
+    if (!fn) return /^pSc[OCD](Direct)?$/.test(k) || this.ownerOf.has(k);
     if (fn.fs && /^fs_(pbr|sky|meshlet)/.test(fn.fs)) return true;
     return (k === 'shO' || k === 'shOCW' || k === 'shD') && (this.simpleFlags & 5) === 5;
   }
 
-  /** Integer key `(nameId * 0x100000) + traits + simpleFlags` eliminating per-draw string allocations. */
+  _isLeanCandidate(k, traits) {
+    if (traits < 0) return false;
+    if ((/^p(O|D)(CW)?Direct$/.test(k) || /^pSc[OD]Direct$/.test(k)) && (traits & LEAN_DIRECT_FORBIDDEN) === 0) return true;
+    if (k === 'skyDirect' && (traits & LEAN_SKY_FORBIDDEN) === 0) return true;
+    if ((k === 'shO' || k === 'shOCW' || k === 'shD') && (this.simpleFlags & 5) === 5) return true;
+    return false;
+  }
+
+  /**
+   * Canonicalize traits for non-lean trimmed pipelines: strip G4_HDRI because full PBR shaders always bind HDRI/fallback
+   * textures and branch cheaply on u_frame.hdriParams.w > 0.75 — so calling setHDRI() after mountViewer() hits the
+   * already-compiled pipeline in 0 ms (eliminates ~1.2 s Dawn/FXC recompile!). Lean 1-ball direct scenes stay unaffected.
+   */
+  _effTraits(k, traits) {
+    if (traits < 0 || this._isLeanCandidate(k, traits)) return traits;
+    return traits & ~HDRI_TRAIT_BIT;
+  }
+
+  /** Integer key `(nameId * 0x200000) + (leanBit << 19) + (simpleFlags << 16) + effTraits` eliminating per-draw string allocations and lean/non-lean cache collisions. */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
-    return id * 1048576 + (traits < 0 ? 1048575 : ((traits & 0xffff) | ((this.simpleFlags & 7) << 16)));
+    const isLean = this._isLeanCandidate(name, traits);
+    const eff = this._effTraits(name, traits);
+    return id * 2097152 + (eff < 0 ? 2097151 : ((eff & 0xffff) | ((this.simpleFlags & 7) << 16) | (isLean ? 524288 : 0)));
   }
 
   hasKnownName(k) { return k in this.described || POST_KEYS.has(k) || TRANS_KEYS.has(k) || EXTRA_KEYS.has(k) || this.ownerOf.has(k); }
@@ -343,10 +374,11 @@ export class Pipelines {
         p = (async () => {
           const ok = await this._ensureDescribed(k);
           if (!ok) { this.building.delete(key); return; }
+          const eff = this._effTraits(k, traits);
           const lean = this._leanDesc(k, this.described[k], traits);
           const desc = lean ?? this.described[k]();
-          const canTrim = !lean && traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint);
-          const finalDesc = lean ?? (canTrim ? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(traits) } } : desc);
+          const canTrim = !lean && eff >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint);
+          const finalDesc = lean ?? (canTrim ? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(eff) } } : desc);
           const made = await this.device.createRenderPipelineAsync(finalDesc);
           this.small.set(key, made);
           this._lastTrimmed.set(k, made);
@@ -367,6 +399,19 @@ export class Pipelines {
   /** The same for what can be left out of a frame: never rejects. */
   start(names) { return Promise.all(names.map((k) => this.ensure([k]).catch(() => { /* ensure() has said so */ }))).then(() => undefined); }
 
+  /** Speculative low-priority warmup (e.g. full untrimmed fallback): never blocks idle()/whenTexturesReady(). */
+  warmBackground(k) {
+    if (this.ready.has(k) || this.building.has(k) || this._bgWarm.has(k)) return;
+    const p = (async () => {
+      const ok = await this._ensureDescribed(k);
+      if (!ok) return;
+      const { _c: compute, ...desc } = this.described[k]();
+      const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
+      this.ready.set(k, made); this.onReady();
+    })().catch(() => { /* best-effort background warmup */ }).finally(() => this._bgWarm.delete(k));
+    this._bgWarm.set(k, p);
+  }
+
   /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
   use(k) {
     const key = this._key(k, this.traits);
@@ -380,7 +425,6 @@ export class Pipelines {
       const fs = this.described[k].fs;
       if (this.traits >= 0 && fs && /^fs_(pbr|sky|meshlet)/.test(fs)) {
         this.ensureTrimmed([k], this.traits);
-        if (!this.building.has(k)) this.start([k]);
         return prev;
       }
     }
@@ -403,9 +447,11 @@ export class Pipelines {
     this.small.set(id, full);
     const lean = this._leanDesc(name, describe, this.traits);
     if (!lean) {
+      if (!this.isTrimmable(name)) return full;
+      const eff = this._effTraits(name, this.traits);
       const desc = describe();
-      if (this.traits === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
-      this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } })
+      if (eff === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
+      this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(eff) } })
         .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
         .finally(() => this.building.delete(id)));
       return full;
@@ -433,14 +479,14 @@ export class Pipelines {
         this._lastTrimmed.set(k, p);
         return p;
       }
-      const desc = this.described[k]();
-      if (this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
+      const { _c: compute, ...desc } = this.described[k]();
+      if (!compute && this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
         p = this.device.createRenderPipeline({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } });
         this.small.set(key, p);
         this._lastTrimmed.set(k, p);
         return p;
       }
-      p = this.device.createRenderPipeline(desc);
+      p = compute ? this.device.createComputePipeline(desc) : this.device.createRenderPipeline(desc);
       this.ready.set(k, p);
     }
     return p ?? this._lastTrimmed.get(k) ?? null;
@@ -495,7 +541,7 @@ export class Pipelines {
         this._lastTrimmed.delete(vk);
         const nid = this._nameIds.get(vk);
         if (nid !== undefined) {
-          const lo = nid * 1048576, hi = lo + 1048576;
+          const lo = nid * 2097152, hi = lo + 2097152;
           for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
         }
       }
@@ -548,7 +594,7 @@ export class Pipelines {
       for (const [variant, entryPoint, target, depthWriteEnabled, cullMode, sampleCount] of variants) {
         for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {
           const k = made.name(variant + suffix);
-          this.described[k] = () => {
+          this.described[k] = Object.assign(() => {
             const base = like();
             return {
               ...base, layout, vertex: { ...base.vertex, module }, fragment: { module, entryPoint, targets: [target] },
@@ -556,7 +602,7 @@ export class Pipelines {
               depthStencil: { ...base.depthStencil, depthWriteEnabled },
               multisample: { count: sampleCount },
             };
-          };
+          }, { fs: entryPoint });
         }
       }
       return shaderProblem(d, module).then((why) => { if (why) made.fail(why); });

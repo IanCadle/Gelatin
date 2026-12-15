@@ -19,6 +19,8 @@ export interface MeshletBuildOptions {
   maxVertsPerMeshlet?: number;
   /** Maximum hierarchy LOD levels to construct (`1..16`, default `8`). */
   maxLodLevels?: number;
+  /** Automatically compute sufficient LOD levels to collapse down to <= 2 root clusters (default `true`). */
+  autoLodLevels?: boolean;
   /** Optional uniform triangle reduction ratio per LOD step (`0.25..0.75`). */
   targetReduction?: number;
   coneWeight?: number;
@@ -80,6 +82,7 @@ export interface MeshletLodRange {
 export interface MeshletHierarchyStats {
   readonly totalTriangles: number;
   readonly lod0Triangles: number;
+  readonly lod0Tris: number;
   readonly lod0Meshlets: number;
   readonly totalMeshlets: number;
   readonly lodLevels: number;
@@ -87,7 +90,10 @@ export interface MeshletHierarchyStats {
   readonly perLodTriangles: number[];
   readonly vertexCount: number;
   readonly buildMs: number;
+  readonly buildBackend?: 'wasm' | 'js' | 'cache' | 'wasm-worker';
+  readonly backend?: 'wasm' | 'js' | 'cache' | 'wasm-worker';
 }
+export type MeshletAssetStats = MeshletHierarchyStats;
 
 export interface MeshletBounds {
   readonly min: Vec3;
@@ -185,6 +191,7 @@ export interface MeshletCutResult {
 
 export interface MeshletStats {
   readonly totalClusters: number;
+  readonly virtualTriangles: number;
   readonly visibleClusters: number;
   readonly visibleTriangles: number;
   readonly cullPercent: number;
@@ -258,6 +265,7 @@ export interface MeshletRuntimeState {
   supported: boolean;
   instanceCount: number;
   totalClusters: number;
+  virtualTriangles: number;
   slabCount: number;
   visBufferActive: boolean;
   renderPath: MeshletRenderPath;
@@ -272,6 +280,7 @@ export interface MeshletRuntimeController {
   /** `true` when attached to a WebGPU renderer; `false` on WebGL 2 or Software fallback. */
   readonly supported: boolean;
   readonly totalClusters: number;
+  readonly virtualTriangles: number;
   readonly slabCount: number;
   readonly visBufferProvider: VisBufferProvider | null;
   readonly streamer: DagPageStreamer | null;

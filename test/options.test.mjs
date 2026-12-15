@@ -209,7 +209,7 @@ test('meshlets: an unknown mode or setting is named, and the mode stays', () => 
   assert.match(said(() => r.setVizMode('cluster')).text, /"clusters"/);
   assert.equal(r.getState().vizMode, 1);
   assert.match(said(() => attachMeshletRuntime(null, { assets: asset, asset })).text, /"asset".*"assets"/);
-  assert.match(said(() => buildMeshletHierarchy(box, { maxLodLevels: 40 })).text, /maxLodLevels needs a number from 1 to 8/);
+  assert.match(said(() => buildMeshletHierarchy(box, { maxLodLevels: 40 })).text, /maxLodLevels needs a number from 1 to 16/);
   assert.match(said(() => evaluateMeshletCutCPU(asset, [{}], {}, { forceLod: 1 })).text, /"forceLod".*"forcedLod"/);
   assert.match(said(() => splitMeshIntoTiles(box, { tile: 2 })).text, /"tile".*"tiles"/);
 });

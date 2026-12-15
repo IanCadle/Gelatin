@@ -64,15 +64,18 @@ for (const backend of Object.keys(CANVAS)) {
       const s = createScene('studio');
       s.add('a', BOX, {}, place); s.add('b', BOX, 0, { pos: [0, -9, 0] });
       const v = await mountViewer(CANVAS[backend](), s, { preferredBackend: backend, strictBackend: true, continuous: false, autoFrame: false, camera: { eye: [0, 0, 9], target: [0, 0, 0] } });
-      for (const [edit, [write, want]] of Object.entries(EDITS)) {
-        const a = s.objects[0], what = `${start}, ${edit}`;
-        assert.equal(v.updateTransform('a', place), true);
-        write(a);
-        await v.setScene(s);
-        near(await shown(v, a), mat4.fromTRS(want.pos, want.rot, want.scale), what);
-        assert.equal('matrix' in a, false, 'the place is written down once');
+      try {
+        for (const [edit, [write, want]] of Object.entries(EDITS)) {
+          const a = s.objects[0], what = `${start}, ${edit}`;
+          assert.equal(v.updateTransform('a', place), true);
+          write(a);
+          await v.setScene(s);
+          near(await shown(v, a), mat4.fromTRS(want.pos, want.rot, want.scale), what);
+          assert.equal('matrix' in a, false, 'the place is written down once');
+        }
+      } finally {
+        v.dispose();
       }
-      v.dispose();
     }
   });
 }

@@ -20,6 +20,20 @@ export interface ComputeNormalsOptions {
 export interface SurfaceDerivativesOptions {
   overwriteExisting?: boolean;
   principalCurvature?: boolean;
+  forceJs?: boolean;
+}
+
+export interface OceanClipmapGridOptions {
+  /** Radial angular divisions (default `256`). */
+  spokes?: number;
+  /** Radial concentric rings (default `160`). */
+  rings?: number;
+  /** Radius of the dense sub-decimetre inner disc in metres (default `3.5`). */
+  innerRadius?: number;
+  /** Horizon outer radius in metres (default `8000`). */
+  maxRadius?: number;
+  /** Number of inner rings spanning `0..innerRadius` (default `28`). */
+  innerRings?: number;
 }
 
 export interface PrincipalCurvatureResult {
@@ -327,7 +341,9 @@ export interface Text3DOptions {
   centerZ?: boolean;
 }
 
+export declare function computeNormals(mesh: MeshData, opts?: ComputeNormalsOptions): Float32Array;
 export declare function computeNormals(positions: NumericArray, indices: NumericArray, opts?: ComputeNormalsOptions): Float32Array;
+export declare function computeSurfaceDerivatives(mesh: MeshData, opts?: SurfaceDerivativesOptions): Float32Array;
 export declare function computeSurfaceDerivatives(
   positions: NumericArray,
   normals: NumericArray | null,
@@ -370,6 +386,8 @@ export declare function grid(
 export declare function lathe(profile2D: readonly Point2D[], segs?: number, opts?: LatheOptions): MeshData;
 /** Extrude a 2D polygon with optional holes and quarter-circle bevels (Earcut + Lawson CDT caps). */
 export declare function extrude2D(points2D: readonly Point2D[], depth?: number, opts?: Extrude2DOptions): MeshData;
+/** Alias for `extrude2D`. */
+export declare const extrude: typeof extrude2D;
 /** Loft a smooth 3D mesh through a sequence of cross-section rings. */
 export declare function loftSpline(rings3D: readonly (readonly Vec3Input[])[], opts?: LoftSplineOptions): MeshData;
 /** Sample Wang (2008) double-reflection rotation-minimizing frames (RMF) along a 3D path. */
@@ -411,6 +429,8 @@ export declare function terrainMesh(
 ): MeshData;
 /** Generate a watertight, beveled 3D vector typography mesh supporting multi-line kerning and alignment. */
 export declare function text3D(text: string, opts?: Text3DOptions): MeshData;
+/** Generate a single-draw camera-centered radial polar ocean clipmap grid with C^infinity smooth horizon growth. */
+export declare function oceanClipmapGrid(opts?: OceanClipmapGridOptions): MeshData;
 
 /** Namespace bundling all Gelatin 4 geometry generators and mesh utilities. */
 export declare const geom: {
@@ -431,6 +451,7 @@ export declare const geom: {
   readonly grid: typeof grid;
   readonly lathe: typeof lathe;
   readonly extrude2D: typeof extrude2D;
+  readonly extrude: typeof extrude2D;
   readonly loftSpline: typeof loftSpline;
   readonly samplePathFrames: typeof samplePathFrames;
   readonly tubeSpline: typeof tubeSpline;
@@ -446,4 +467,5 @@ export declare const geom: {
   readonly sdfFromOps: typeof sdfFromOps;
   readonly terrainMesh: typeof terrainMesh;
   readonly text3D: typeof text3D;
+  readonly oceanClipmapGrid: typeof oceanClipmapGrid;
 };

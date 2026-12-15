@@ -2,5 +2,5 @@
 export {
   createScene, createPRNG, vec3, mat4, eulerToQuat, quatToEuler, matrixToEuler, quatNormalize, quatSlerp, sampleTrack, parseColorLinear, linearToSrgb,
   srgbToLinear, sunDirFromAngles, computeBounds, packCompactScatter, packCompactScatterFlat, unpackCompactScatter,
-  packQuat1010102, unpackQuat1010102, ENVIRONMENT_PRESETS, encodePNG, encodePNGAsync,
+  packQuat1010102, unpackQuat1010102, ENVIRONMENT_PRESETS, environmentAtTimeOfDay, lerpEnvironment, encodePNG, encodePNGAsync,
 } from './index.mjs';

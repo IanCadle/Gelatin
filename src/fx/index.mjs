@@ -60,6 +60,8 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     twinkle: 0.25,
     depthFade: false,
     depthFadeDistance: 0.35,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
   }),
   fireflies: Object.freeze({
     mode: 1,
@@ -84,6 +86,8 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     twinkle: 0.85,
     depthFade: false,
     depthFadeDistance: 0.35,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
   }),
   fountain: Object.freeze({
     mode: 2,
@@ -108,6 +112,8 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     twinkle: 0.15,
     depthFade: false,
     depthFadeDistance: 0.35,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
   }),
   smoke: Object.freeze({
     mode: 3,
@@ -132,6 +138,8 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     twinkle: 0.0,
     depthFade: true,
     depthFadeDistance: 0.65,
+    nearFadeStart: 0.6,
+    nearFadeEnd: 2.5,
   }),
   aurora: Object.freeze({
     mode: 4,
@@ -156,6 +164,60 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     twinkle: 0.35,
     depthFade: true,
     depthFadeDistance: 1.5,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
+  }),
+  mist: Object.freeze({
+    mode: 3,
+    blend: 'alpha',
+    origin: [0, 0.35, 0],
+    spread: [8.0, 0.45, 8.0],
+    gravity: [0, 0.14, 0],
+    curlStrength: 0.72,
+    speedMin: 0.12,
+    speedMax: 0.45,
+    drag: 0.85,
+    colorStart: [0.84, 0.91, 0.96],
+    colorEnd: [0.76, 0.85, 0.92],
+    size: 0.52,
+    lifeMin: 2.8,
+    lifeMax: 6.2,
+    hdrGain: 0.92,
+    stretch: 0.0,
+    softness: 2.8,
+    opacity: 0.11,
+    growOverLife: 1.45,
+    twinkle: 0.0,
+    depthFade: true,
+    depthFadeDistance: 1.4,
+    nearFadeStart: 0.6,
+    nearFadeEnd: 2.5,
+  }),
+  marineSnow: Object.freeze({
+    mode: 1,
+    blend: 'alpha',
+    origin: [0, -2.5, 0],
+    spread: [9.0, 3.5, 9.0],
+    gravity: [0, -0.04, 0],
+    curlStrength: 0.48,
+    speedMin: 0.03,
+    speedMax: 0.14,
+    drag: 1.6,
+    colorStart: [0.74, 0.92, 0.95],
+    colorEnd: [0.46, 0.76, 0.84],
+    size: 0.022,
+    lifeMin: 4.5,
+    lifeMax: 9.5,
+    hdrGain: 1.05,
+    stretch: 0.0,
+    softness: 1.9,
+    opacity: 0.34,
+    growOverLife: 0.05,
+    twinkle: 0.25,
+    depthFade: true,
+    depthFadeDistance: 0.6,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
   }),
 }))();
 
@@ -170,6 +232,7 @@ const SETTINGS = /* @__PURE__ */ (() => ({
   curlStrength: numberFrom(), speedMin: numberFrom(), speedMax: numberFrom(), drag: numberFrom(0), size: numberFrom(0.001), lifeMin: numberFrom(0.05),
   lifeMax: numberFrom(0.06), hdrGain: numberFrom(0.01), stretch: numberFrom(0), softness: numberFrom(0.01), opacity: numberFrom(0, 1),
   growOverLife: numberFrom(), twinkle: numberFrom(0, 1), depthFade: DEPTH_FADE_RULE, depthFadeDistance: numberFrom(0.001),
+  nearFadeStart: numberFrom(0), nearFadeEnd: numberFrom(0),
 }))();
 const CREATE_SETTINGS = /* @__PURE__ */ (() => ({ ...SETTINGS, id: ANYTHING, count: ANYTHING, seed: ANYTHING, autoAttach: ANYTHING }))();
 const VALID_PRESETS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS))();
@@ -454,7 +517,7 @@ struct FxRenderParams {
   colorEndGain   : vec4f, // rgb = colorEnd (linear),   w = hdrGain
   styleParams    : vec4f, // x = velocityStretch, y = softness, z = presetMode, w = timeSec
   extraParams    : vec4f, // x = opacity, y = growOverLife, z = twinkle, w = blendCode (0=alpha,1=additive,2=premul)
-  depthParams    : vec4f, // x = depthFadeDistance (m, <=0 disables), y = hasSceneDepth (>0.5), z = 0, w = 0
+  depthParams    : vec4f, // x = depthFadeDistance (m, <=0 disables), y = hasSceneDepth (>0.5), z = nearFadeStart (m), w = nearFadeEnd (m)
 };
 
 @group(0) @binding(0) var<uniform> u_frame : FrameUniforms;
@@ -512,6 +575,17 @@ fn fxSoftDepthFade(fragCoord : vec4f) -> f32 {
   return smoothstep(0.0, fadeDist, sceneLin - particleLin);
 }
 
+// Smooth camera-near fade so drifting volumetric mist/smoke never turns into an opaque curtain at the camera lens.
+fn fxNearCameraFade(fragCoord : vec4f) -> f32 {
+  let nearStart = u_fx.depthParams.z;
+  let nearEnd = u_fx.depthParams.w;
+  if (nearEnd <= nearStart + 0.001) {
+    return 1.0;
+  }
+  let viewDist = fxLinearizeReversedZ(fragCoord.z, u_frame.camRightNear.w, u_frame.camUpFar.w);
+  return smoothstep(nearStart, nearEnd, viewDist);
+}
+
 @vertex
 fn vs_fx_particles(@builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32) -> VsOut {
   let particleIdx = aliveIndices[ii];
@@ -542,6 +616,14 @@ fn vs_fx_particles(@builtin(vertex_index) vi : u32, @builtin(instance_index) ii 
   let baseSize = max(u_fx.colorStartSize.w, 0.002);
   let sizeScale = max(0.15, 1.0 + u_fx.extraParams.y * ageFrac);
   let size = baseSize * sizeScale * (0.72 + 0.28 * fadeIn);
+
+  let nearStart = u_fx.depthParams.z;
+  let nearEnd = u_fx.depthParams.w;
+  if (nearEnd > nearStart + 0.001 && length(worldPos - u_frame.camPosTime.xyz) + size <= nearStart) {
+    var culled : VsOut;
+    culled.clip = vec4f(2.0, 2.0, 2.0, 1.0);
+    return culled;
+  }
 
   let q = FX_QUAD[vi];
   var offsetWorld = vec3f(0.0);
@@ -589,7 +671,7 @@ fn fs_fx_particles(i : VsOut) -> @location(0) vec4f {
     discard;
   }
 
-  let depthFade = fxSoftDepthFade(i.clip);
+  let depthFade = fxSoftDepthFade(i.clip) * fxNearCameraFade(i.clip);
   if (depthFade <= 0.001) {
     discard;
   }
@@ -919,8 +1001,8 @@ export function createParticleSystem(viewer, opts = {}) {
 
         renderStage[16] = state.depthFade ? state.depthFadeDistance : 0.0;
         renderStage[17] = (state.depthFade && resources.boundDepthView) ? 1.0 : 0.0;
-        renderStage[18] = 0.0;
-        renderStage[19] = 0.0;
+        renderStage[18] = state.nearFadeStart ?? 0.0;
+        renderStage[19] = state.nearFadeEnd ?? 0.0;
 
         queue.writeBuffer(resources.renderUniformBuf, 0, renderStage);
       },

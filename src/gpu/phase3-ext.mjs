@@ -7,7 +7,7 @@ export class Phase3Extension {
     this.needsHdr = false;
     this.state = {
       taau: null, xegtao: null, froxelFog: null, decals: null, areaLights: null,
-      dof: null, reflectionProbes: null, style: null, gi: null, oceanIfft: null,
+      dof: null, reflectionProbes: null, style: null, gi: null,
       preSkin: null, autoExposure: null, pathTracer: null,
     };
     this.motionPass = null;
@@ -148,15 +148,6 @@ export class Phase3Extension {
       return this.state.gi;
     }
 
-    if (name === 'oceanIfft') {
-      this.state.oceanIfft?.destroy?.(); this.state.oceanIfft = null;
-      if (!arg) return null;
-      const { OceanIfftSimulation } = await import('./ocean-ifft.mjs');
-      this.state.oceanIfft = new OceanIfftSimulation(device, typeof arg === 'object' ? arg : {});
-      this.host.onNeedsFrame();
-      return this.state.oceanIfft;
-    }
-
     if (name === 'preSkin') {
       this.preSkinSystem?.destroy?.(); this.preSkinSystem = null;
       this.motionPass?.destroy?.(); this.motionPass = null;
@@ -228,10 +219,6 @@ export class Phase3Extension {
   encode(enc, ctx) {
     let calls = 0;
     const targets = this.host.getTargets();
-    if (this.state.oceanIfft?.update) {
-      this.state.oceanIfft.update(enc, ctx.time);
-      calls++;
-    }
     if (this.state.froxelFog?.execute && targets.resolvedDepthView) {
       const env = this.host.getEnvironment?.();
       this.state.froxelFog.execute(enc, {

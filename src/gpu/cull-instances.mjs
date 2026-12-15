@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/cull-instances — Automatic GPU Frustum + Hi-Z Culling & drawIndexedIndirect Batching for normal scene meshes
 // Strictly baseline WebGPU 1.0 (<= 4 storage buffers, <= 1 sampled depth texture).
-import { COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, V_COL, MESH_VSOUT, PBR_FS, PBR_FS_DIRECT } from './shaders-core.mjs';
+import { G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, V_COL, MESH_VSOUT, PBR_FS, PBR_FS_DIRECT } from './shaders-core.mjs';
 
 export const CULL_INST_UNIFORM_BYTES = 192; // 6 planes (96) + prevViewProj (64) + params vec4u (16) + extra vec4f (16)
 
@@ -56,25 +56,32 @@ const PBR_CULLED_VS = `${V_COL}@vertex fn vs_pbr_mesh_culled(v:VertexInCol,@buil
   let n=instances[visibleSlots[u_batch.x+ii]];
   let m=materials[n.ids.y];
   let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
-  let ln=safeNormalize(v.normal,vec3f(0.0,1.0,0.0));
-  let lr=v.position-ln*dot(v.position,ln);
+  let lc=vec3f(-v.position.z,0.0,v.position.x);
   let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);
-  return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);
+  return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);
 }`;
 
 export const PBR_MESH_CULLED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_CULLED}${PBR_FS}${PBR_CULLED_VS}`;
 export const PBR_MESH_CULLED_DIRECT_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_CULLED}${PBR_FS_DIRECT}${PBR_CULLED_VS}`;
+export const DEPTH_PREPASS_CULLED_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_CULLED}${V_COL}
+@vertex fn vs_depth_culled(v:VertexInCol,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{
+  let n=instances[visibleSlots[u_batch.x+ii]];
+  let m=materials[n.ids.y];
+  let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
+  return u_frame.viewProj*vec4f(wp,1.0);
+}`;
 
 /**
  * Manages GPU frustum + Hi-Z culling and `drawIndexedIndirect` command generation for normal static opaque mesh batches.
  */
 export class InstanceCuller {
-  constructor(device, mainSceneLayout, scLayout, msaa, swapFormat) {
+  constructor(device, mainSceneLayout, scLayout, msaa, swapFormat, onReady = null) {
     this.device = device;
     this.disposed = false;
     this.msaa = msaa;
     this.swapFormat = swapFormat;
     this.mainSceneLayout = mainSceneLayout;
+    this._onReady = onReady;
     const C = GPUShaderStage.COMPUTE, V = GPUShaderStage.VERTEX;
     // Dynamic-offset batch base uniform keeps indirect firstInstance === 0 (100% baseline WebGPU 1.0 legal without indirect-first-instance!).
     this.drawBgl = device.createBindGroupLayout({
@@ -114,24 +121,69 @@ export class InstanceCuller {
     this.capInstances = 0;
     this.capBatches = 0;
     this._drawPipes = new Map();
+    this._depthPipes = new Map();
+    this._pendingDraw = new Map();
+    this._pendingDepth = new Map();
     this._drawMod = null;
     this._drawModDirect = null;
+    this._depthMod = null;
+    this._drawLayout = null;
   }
 
-  /** Lazily compile a culled draw pipeline variant matching a base static opaque pipeline key. */
-  getDrawPipeline(baseKey, direct = false, constants = null) {
-    const k = `${baseKey}:${direct ? 1 : 0}:${constants ? JSON.stringify(constants) : ''}`;
-    let p = this._drawPipes.get(k);
+  /** Lazily compile a vertex-only depth-prepass pipeline asynchronously (zero sync main-thread stall!). */
+  getDepthPipeline(baseKey) {
+    if (baseKey === 'pC' || baseKey === 'pCCW') return null;
+    const p = this._depthPipes.get(baseKey);
     if (p) return p;
+    if (this._pendingDepth.has(baseKey)) return null;
+    const mod = (this._depthMod ??= this.device.createShaderModule({ code: DEPTH_PREPASS_CULLED_WGSL }));
+    const cw = baseKey.endsWith('CW');
+    const twoSided = baseKey === 'pD' || baseKey === 'pDCW';
+    const layout = (this._drawLayout ??= this.device.createPipelineLayout({ bindGroupLayouts: [this.mainSceneLayout, this.drawBgl] }));
+    const desc = {
+      layout,
+      vertex: {
+        module: mod,
+        entryPoint: 'vs_depth_culled',
+        buffers: [
+          { arrayStride: 48, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }, { shaderLocation: 3, offset: 32, format: 'float32x4' }] },
+          { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }] },
+        ],
+      },
+      primitive: { topology: 'triangle-list', cullMode: twoSided ? 'none' : 'back', frontFace: cw ? 'cw' : 'ccw' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' },
+      multisample: { count: this.msaa },
+    };
+    if (typeof this.device.createRenderPipelineAsync === 'function') {
+      const prom = this.device.createRenderPipelineAsync(desc).then((made) => {
+        if (!this.disposed) { this._depthPipes.set(baseKey, made); this._onReady?.(); }
+      }, () => { /* skipped if shader unavailable */ }).finally(() => this._pendingDepth.delete(baseKey));
+      this._pendingDepth.set(baseKey, prom);
+      return null;
+    }
+    const made = this.device.createRenderPipeline(desc);
+    this._depthPipes.set(baseKey, made);
+    return made;
+  }
+
+  /** Lazily compile a culled draw pipeline asynchronously (always includes G4_HDRI:1 so setHDRI() never recompiles!). */
+  getDrawPipeline(baseKey, direct = false, constants = null, traitsKey = -1, depthWrite = true) {
+    const cutout = baseKey === 'pC' || baseKey === 'pCCW';
+    const dw = depthWrite || cutout;
+    const effTraits = traitsKey >= 0 ? (traitsKey & ~8) : -1;
+    const effConsts = constants ? { ...constants, G4_HDRI: 0 } : null;
+    const k = effTraits >= 0 ? `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effTraits}` : `${baseKey}:${direct ? 1 : 0}:${dw ? 1 : 0}:${effConsts ? JSON.stringify(effConsts) : ''}`;
+    const p = this._drawPipes.get(k);
+    if (p) return p;
+    if (this._pendingDraw.has(k)) return null;
     const mod = direct
       ? (this._drawModDirect ??= this.device.createShaderModule({ code: PBR_MESH_CULLED_DIRECT_WGSL }))
       : (this._drawMod ??= this.device.createShaderModule({ code: PBR_MESH_CULLED_WGSL }));
     const cw = baseKey.endsWith('CW');
-    const cutout = baseKey === 'pC' || baseKey === 'pCCW';
     const twoSided = cutout || baseKey === 'pD' || baseKey === 'pDCW';
     const entryPoint = direct ? (cutout ? 'fs_pbr_cutout_direct' : 'fs_pbr_direct') : (cutout ? 'fs_pbr_cutout' : 'fs_pbr');
-    const layout = this.device.createPipelineLayout({ bindGroupLayouts: [this.mainSceneLayout, this.drawBgl] });
-    p = this.device.createRenderPipeline({
+    const layout = (this._drawLayout ??= this.device.createPipelineLayout({ bindGroupLayouts: [this.mainSceneLayout, this.drawBgl] }));
+    const desc = {
       layout,
       vertex: {
         module: mod,
@@ -145,14 +197,38 @@ export class InstanceCuller {
         module: mod,
         entryPoint,
         targets: [{ format: direct ? this.swapFormat : 'rgba16float' }],
-        ...(constants ? { constants } : {}),
+        ...(effConsts ? { constants: effConsts } : {}),
       },
       primitive: { topology: 'triangle-list', cullMode: twoSided ? 'none' : 'back', frontFace: cw ? 'cw' : 'ccw' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: dw, depthCompare: 'greater-equal' },
       multisample: { count: this.msaa },
-    });
-    this._drawPipes.set(k, p);
-    return p;
+    };
+    if (typeof this.device.createRenderPipelineAsync === 'function') {
+      const prom = this.device.createRenderPipelineAsync(desc).then((made) => {
+        if (!this.disposed) { this._drawPipes.set(k, made); this._onReady?.(); }
+      }, () => { /* skipped if shader unavailable */ }).finally(() => this._pendingDraw.delete(k));
+      this._pendingDraw.set(k, prom);
+      return null;
+    }
+    const made = this.device.createRenderPipeline(desc);
+    this._drawPipes.set(k, made);
+    return made;
+  }
+
+  /** Warm active culled pipelines asynchronously and return true only once all needed draw pipelines are compiled. */
+  warmAndReady(direct = false, constants = null, traitsKey = -1, depthWrite = true) {
+    if (!this.batches.length) return false;
+    let allReady = true;
+    const seen = new Set();
+    for (let i = 0; i < this.batches.length; i++) {
+      const pk = this.batches[i].item.pipe;
+      if (seen.has(pk)) continue;
+      seen.add(pk);
+      const p = this.getDrawPipeline(pk, direct, constants, traitsKey, depthWrite)
+        ?? (!depthWrite ? this.getDrawPipeline(pk, direct, constants, traitsKey, true) : null);
+      if (!p) allReady = false;
+    }
+    return allReady;
   }
 
   /** Rebuild compact batch & per-instance bounds metadata when scene draw lists change. */
@@ -268,5 +344,6 @@ export class InstanceCuller {
       try { r?.destroy(); } catch { /* went with the device */ }
     }
     this._drawPipes.clear();
+    this._depthPipes.clear();
   }
 }

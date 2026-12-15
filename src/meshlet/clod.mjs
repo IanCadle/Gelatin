@@ -5,6 +5,7 @@
 import { clamp, numberFrom, readOptions, warnOnce } from '../core/index.mjs';
 import {
   buildMeshletDagJs,
+  getMeshletDagWasm,
   unpackQuantizedMeshletVertex,
   unpackMeshletTriangle,
   MESHLET_DESC_WORDS,
@@ -49,10 +50,12 @@ export const DEFAULT_MAX_SLAB_BYTES = 128 * 1024 * 1024; // WebGPU 1.0 mobile ma
 const BUILD_SETTINGS = /* @__PURE__ */ (() => ({
   maxTrisPerMeshlet: numberFrom(16, 124),
   maxVertsPerMeshlet: numberFrom(16, 64),
-  maxLodLevels: numberFrom(1, 8),
+  maxLodLevels: numberFrom(1, 16),
+  autoLodLevels: [(v) => typeof v === 'boolean', 'true or false'],
   targetReduction: numberFrom(0.25, 0.75),
   coneWeight: numberFrom(0, 2),
   attrWeight: numberFrom(0, 4),
+  forceJs: [(v) => typeof v === 'boolean', 'true or false'],
 }))();
 
 export function computeSmoothNormals(pos, indices, vCount) {
@@ -113,7 +116,8 @@ export function computeMeshContentHash(mesh, opts = {}) {
   feedArr(uvs instanceof Float32Array ? uvs : null);
   feedU32((opts.maxTrisPerMeshlet ?? 64) | 0);
   feedU32((opts.maxVertsPerMeshlet ?? 64) | 0);
-  feedU32((opts.maxLodLevels ?? 12) | 0);
+  feedU32((opts.maxLodLevels ?? (opts.autoLodLevels === false ? 6 : 16)) | 0);
+  feedU32(opts.autoLodLevels === false ? 0 : 1);
   feedU32(Math.round((opts.coneWeight ?? 0.5) * 1000));
   feedU32(Math.round((opts.attrWeight ?? 0.5) * 1000));
   return [h0, h1, h2, h3].map((v) => v.toString(16).padStart(8, '0')).join('');
@@ -287,7 +291,7 @@ function buildLazyVertexData(positions, normals, uvs, attrs, vCount) {
  */
 export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
   const maxTris = (opts.maxTrisPerMeshlet ?? 64) | 0;
-  const maxLodLevels = (opts.maxLodLevels ?? 16) | 0;
+  const maxLodLevels = (opts.maxLodLevels ?? (opts.autoLodLevels === false ? 6 : 16)) | 0;
   const { positions, normals, uvs, vCount, attrs, bounds } = sanitized;
 
   // 1. Pack curvature & cavityAO extras into upper 16 bits of quantVerts word 1 (`qz | curv<<16 | ao<<24`)
@@ -485,10 +489,12 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
   let cachedTriIndices = null;
   let cachedBlasProxy = null;
   const totalUnpackedIndices = writeIdx;
+  const backend = dag.backend ?? 'js';
+  const buildBackend = dag.buildBackend ?? (backend === 'wasm' ? 'wasm' : 'js');
   const asset = {
     isClodDag: true,
     contentHash,
-    backend: dag.backend ?? 'js',
+    backend,
     get vertexData() {
       if (!cachedVertexData) cachedVertexData = buildLazyVertexData(positions, normals, uvs, attrs, vCount);
       return cachedVertexData;
@@ -541,7 +547,9 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
     stats: {
       totalTriangles: perLodTriangles.reduce((a, b) => a + b, 0),
       lod0Triangles: perLodTriangles[0] ?? 0,
+      lod0Tris: perLodTriangles[0] ?? 0,
       lod0Meshlets: perLodMeshlets[0] ?? 0,
+      rootClusters: perLodMeshlets[lodCount - 1] ?? 0,
       totalMeshlets: totalClusters,
       lodLevels: lodCount,
       groupCount: groups.length,
@@ -553,6 +561,8 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
       quantizedBytes: quantVerts.byteLength + dag.meshletVerts.byteLength + dag.meshletTris.byteLength,
       uncompressedBytes: vCount * 48 + totalUnpackedIndices * 4,
       buildMs: Number(buildMs.toFixed(2)),
+      buildBackend,
+      backend: buildBackend,
     },
     /**
      * Extract a compact 1-5% coarse DAG proxy mesh for Phase 3 CWBVH BLAS ray tracing
@@ -640,8 +650,11 @@ export function buildClodHierarchy(mesh, settings = {}) {
   const contentHash = computeMeshContentHash(mesh, opts);
 
   const dagOpts = { maxVerts, maxTris, coneWeight, attrWeight };
-  const dag = _wasmMod?.isWasmLoaded?.()?.meshlet
-    ? _wasmMod.buildMeshletDagWasm(
+  const wasmBuild = opts.forceJs
+    ? null
+    : (getMeshletDagWasm() ?? (_wasmMod?.isWasmLoaded?.()?.meshlet ? _wasmMod.buildMeshletDagWasm : null));
+  const dag = wasmBuild
+    ? wasmBuild(
         { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
         dagOpts,
       )
@@ -660,6 +673,7 @@ const MAX_MEM_CACHE = 16;
 function serializeClodCacheBlob(dag) {
   const meta = JSON.stringify({
     v: 1,
+    buildBackend: dag.buildBackend ?? (dag.backend === 'wasm' ? 'wasm' : 'js'),
     boundsMin: dag.boundsMin,
     boundsExtent: dag.boundsExtent,
     clusterCount: dag.clusterCount,
@@ -715,6 +729,7 @@ function deserializeClodCacheBlob(bytes) {
   const bvhNodes = take(meta.bLen);
   return {
     backend: 'cache',
+    buildBackend: meta.buildBackend ?? 'js',
     boundsMin: meta.boundsMin,
     boundsExtent: meta.boundsExtent,
     clusterCount: meta.clusterCount,
@@ -870,17 +885,21 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
     }
   }
 
-  const wasm = await getWasmModule();
-  if (!wasm.isWasmLoaded().meshlet) {
-    await wasm.loadMeshletWasm().catch(() => {
-      // Allow clean pure-JS fallback when WASM cannot be loaded.
-      return null;
-    });
-  }
-  const dag = await wasm.buildMeshletDagWorker(
-    { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
-    { maxVerts, maxTris, coneWeight, attrWeight },
-  );
+  const dag = opts.forceJs
+    ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, { maxVerts, maxTris, coneWeight, attrWeight })
+    : await (async () => {
+        const wasm = await getWasmModule();
+        if (!wasm.isWasmLoaded().meshlet) {
+          await wasm.loadMeshletWasm().catch(() => {
+            // Allow clean pure-JS fallback when WASM cannot be loaded.
+            return null;
+          });
+        }
+        return wasm.buildMeshletDagWorker(
+          { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
+          { maxVerts, maxTris, coneWeight, attrWeight },
+        );
+      })();
   if (cache) {
     try {
       await cache.set(contentHash, serializeClodCacheBlob(dag));

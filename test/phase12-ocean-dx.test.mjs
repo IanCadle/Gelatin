@@ -1,0 +1,723 @@
+// Gelatin v1.2.0 Stage 1 GPU Ocean iFFT, recN Normal Parity, Shoreline Wetness & Meshlet DX Verification Suite
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { install, canvas, log, devices, makeDevice, memory } from './helpers/fake-gpu.mjs';
+import { createScene, geom } from '../src/index.mjs';
+import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, buildLeanDirectPbrWgsl, traitBits } from '../src/gpu/pbr-include.mjs';
+import { PBR_MESH_WGSL } from '../src/gpu/shaders-core.mjs';
+import { WATER_WGSL } from '../src/gpu/trans-shaders.mjs';
+import { COMPOSITE_AGX_WGSL } from '../src/gpu/post-shaders.mjs';
+import {
+  OceanIfftSimulation,
+  DEFAULT_CASCADE_LENGTHS,
+  bakeShoreBathymetryData,
+  floatToHalf,
+} from '../src/gpu/ocean-ifft.mjs';
+import {
+  buildMeshletHierarchy, attachMeshletRuntime,
+  MESHLET_RENDER_WGSL, MESHLET_BVH_CULL_WGSL, MESHLET_SHADOW_WGSL, MESHLET_PICK_WGSL,
+} from '../src/meshlet/index.mjs';
+import {
+  VISBUF_RASTER_WGSL, VISBUF_RASTER_PRIM_INDEX_WGSL,
+  VISBUF_RESOLVE_WGSL, VISBUF_RESOLVE_COLOR_ONLY_WGSL, VISBUF_RESOLVE_DIRECT_WGSL, VISBUF_RESOLVE_DIRECT_SKY_WGSL,
+  createVisBufferController, shouldUseVisBuffer,
+} from '../src/meshlet/visbuffer.mjs';
+import { sunAreas } from '../src/gpu/sun-shadow.mjs';
+import {
+  HDRI_MIP_WGSL, HDRI_GGX_PREFILTER_WGSL, HDRI_CUBE_MIP_WGSL, HDRI_CUBE_FIS_PMREM_WGSL,
+  createHdriEnvironment, createCubemapPmremEnvironment,
+} from '../src/gpu/hdri.mjs';
+
+const CAMERA_ABOVE = { eye: [0, 6, 18], target: [0, 0, 0], fovDeg: 48, near: 0.1, far: 8000 };
+const CAMERA_UNDERWATER = { eye: [0, -3.5, 10], target: [0, -1.0, 0], fovDeg: 48, near: 0.1, far: 8000 };
+const ILLEGAL_STORAGE_FORMATS = new Set(['rg8unorm', 'r8unorm', 'rg16float', 'rg16uint', 'r16float']);
+
+function trackTextures(device) {
+  const created = [];
+  const orig = device.createTexture.bind(device);
+  device.createTexture = (desc) => {
+    created.push(desc);
+    return orig(desc);
+  };
+  return created;
+}
+
+test('v1.2 Root Fix #1: recN() hoisted to COMMON_WGSL with zero redefinition & 100% meshlet/VisBuffer normal parity', () => {
+  assert.match(COMMON_WGSL, /\bfn\s+recN\s*\(\s*xy\s*:\s*vec2f\s*\)\s*->\s*vec3f\b/, 'COMMON_WGSL defines recN(xy)');
+  const recNMatches = PBR_MESH_WGSL.match(/\bfn\s+recN\b/g) ?? [];
+  assert.equal(recNMatches.length, 1, `PBR_MESH_WGSL must define fn recN exactly once (got ${recNMatches.length})`);
+
+  // VisBuffer and forward/triplanar meshlet shaders must reconstruct normal Z via recN(...xy), never .xyz*2-1
+  assert.match(VISBUF_RESOLVE_WGSL, /recN\(vNrm\(muv,\s*lu,\s*gx,\s*gy,\s*mf\)\.xy\)/);
+  assert.doesNotMatch(VISBUF_RESOLVE_WGSL, /vNrm\([^)]*\)\.xyz\s*\*\s*2\.0\s*-\s*1\.0/);
+
+  const meshletRecNTaps = MESHLET_RENDER_WGSL.match(/recN\(mNrm\([^)]*\)\.xy\)/g) ?? [];
+  assert.equal(meshletRecNTaps.length, 5, `expected all 5 meshlet normal taps (tn, nX, nY, nZ, un) to use recN, got ${meshletRecNTaps.length}`);
+  assert.doesNotMatch(MESHLET_RENDER_WGSL, /mNrm\([^)]*\)\.xyz\s*\*\s*2\.0\s*-\s*1\.0/);
+
+  // Native coastal shoreline wetness wired in PBR_SHADING_INCLUDE_WGSL gated by modeParams.w bit 27
+  assert.match(PBR_SHADING_INCLUDE_WGSL, /modeParams\.w&\(1u<<27u\)/);
+});
+
+test('v1.2 Root Fix #3 GPU: meshletRt.virtualTriangles tracks exact lod0 triangle sum and updates dynamically', async () => {
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const sc = createScene({ preset: 'coastal', bloomStrength: 0 });
+  await r.setScene(sc);
+
+  const a0 = buildMeshletHierarchy(geom.sphere(1.0, 24, 16), { maxTrisPerMeshlet: 64, maxLodLevels: 4 });
+  const a1 = buildMeshletHierarchy(geom.torus(1.0, 0.3, 24, 14), { maxTrisPerMeshlet: 64, maxLodLevels: 4 });
+  const rt = attachMeshletRuntime(r, [a0, a1], {
+    id: 'vtri_test',
+    instances: [
+      { assetIndex: 0, pos: [0, 0, 0] },
+      { assetIndex: 0, pos: [3, 0, 0] },
+      { assetIndex: 1, pos: [-3, 0, 0] },
+    ],
+  });
+  const expected1 = a0.stats.lod0Triangles * 2 + a1.stats.lod0Triangles;
+  assert.equal(rt.virtualTriangles, expected1);
+  assert.equal(rt.getState().virtualTriangles, expected1);
+  assert.equal(rt.getState().enableStats, false, 'production frames keep G4_STATS=false by default');
+
+  rt.updateInstances([{ assetIndex: 1, pos: [0, 0, 0] }]);
+  assert.equal(rt.virtualTriangles, a1.stats.lod0Triangles);
+  const stats = await rt.readStats();
+  assert.equal(stats.virtualTriangles, a1.stats.lod0Triangles);
+
+  rt.dispose();
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Ocean iFFT Engine: 3 coprime cascades, 100% WebGPU 1.0 + Naga legality, LEAN mips, Voronoi foam, caustics & shore SDF', () => {
+  assert.deepEqual([...DEFAULT_CASCADE_LENGTHS], [187.0, 29.0, 4.7]);
+
+  // Verify shore bathymetry SDF math + IEEE-754 f16 encoding on a circular island (radius 20 m, peak +4 m)
+  const baked = bakeShoreBathymetryData((x, z) => 4.0 - Math.hypot(x, z) * 0.2, { resolution: 64, extent: 128, waterLevel: 0 });
+  assert.equal(baked.resolution, 64);
+  assert.equal(baked.extent, 128);
+  assert.equal(baked.data.length, 64 * 64 * 4);
+  // Helper to check sign bits of f16 values: sign bit 0x8000
+  const centerIdx = (32 * 64 + 32) * 4; // island center: seabedY > 0 (dry land), sdf < 0
+  assert.equal((baked.data[centerIdx] & 0x8000) === 0, true, 'island center height is positive');
+  assert.equal((baked.data[centerIdx + 1] & 0x8000) !== 0, true, 'island center SDF is negative (inland)');
+  const cornerIdx = (2 * 64 + 2) * 4; // offshore deep water: seabedY < 0, sdf > 0
+  assert.equal((baked.data[cornerIdx] & 0x8000) !== 0, true, 'offshore seabed height is negative');
+  assert.equal((baked.data[cornerIdx + 1] & 0x8000) === 0, true, 'offshore SDF is positive (in water)');
+  assert.equal(floatToHalf(1.0), 0x3c00);
+  assert.equal(floatToHalf(-60.0), 0xd380);
+
+  // Full 256^2 x 3 OceanIfftSimulation execution + WebGPU 1.0 storage format audit + zero leaks
+  const dev = makeDevice();
+  const created = trackTextures(dev);
+  log.errors.length = 0;
+
+  const sim = new OceanIfftSimulation(dev, { size: 256, windSpeed: 11.5 });
+  assert.equal(sim.size, 256);
+  assert.equal(sim.cascades, 3);
+  assert.equal(sim.mipCount, 9);
+
+  const dispatches = [];
+  const origEnc = dev.createCommandEncoder.bind(dev);
+  dev.createCommandEncoder = () => {
+    const enc = origEnc();
+    const origCP = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = () => {
+      const p = origCP();
+      const origSet = p.setPipeline.bind(p);
+      p.setPipeline = (pl) => { dispatches.push(pl?.d?.compute?.entryPoint); return origSet(pl); };
+      return p;
+    };
+    return enc;
+  };
+
+  const enc0 = dev.createCommandEncoder();
+  const res = sim.update(enc0, 1.0, 1 / 60, { sunDir: [0.4, 0.7, 0.5], waterLevel: 0 });
+  dev.queue.submit([enc0.finish()]);
+  assert.ok(res.displacementView && res.slopeView && res.foamView && res.causticView);
+  assert.ok(dispatches.includes('cs_bake_foam'), 'first frame bakes Voronoi cellular foam');
+  assert.ok(dispatches.includes('cs_ocean_h0'), 'first frame computes JONSWAP/TMA h0');
+  assert.ok(dispatches.some((e) => e.startsWith('cs_ifft_rows')) && dispatches.some((e) => e.startsWith('cs_ifft_cols_pack')), 'runs 2D LDS iFFT (Radix-4 for even log2Size)');
+  assert.ok(dispatches.includes('cs_ifft_rows_r4') && dispatches.includes('cs_ifft_cols_pack_r4'), 'N=64 uses 64-thread Radix-4 LDS iFFT');
+  assert.ok(dispatches.includes('cs_lean_mips'), 'generates 4-level LDS LEAN mipmaps');
+  assert.ok(dispatches.includes('cs_caustic_flux') && dispatches.includes('cs_caustic_mips'), 'computes caustic flux + mips');
+
+  // Second frame skips one-time foam bake & static h0 spectrum!
+  dispatches.length = 0;
+  const enc1 = dev.createCommandEncoder();
+  sim.update(enc1, 1.016, 1 / 60, { sunDir: [0.4, 0.7, 0.5], waterLevel: 0 });
+  dev.queue.submit([enc1.finish()]);
+  assert.equal(dispatches.includes('cs_bake_foam'), false, 'foam texture baked once only');
+  assert.equal(dispatches.includes('cs_ocean_h0'), false, 'unchanged spectrum does not re-bake h0');
+
+  // Optical-only tweak keeps h0Dirty=false; spectral tweak marks h0Dirty=true
+  sim.configure({ choppiness: 1.4, causticStrength: 2.0 });
+  assert.equal(sim.h0Dirty, false, 'optical tweak does not trigger h0 rebuild');
+  sim.configure({ windSpeed: 16.0 });
+  assert.equal(sim.h0Dirty, true, 'windSpeed change triggers h0 rebuild');
+
+  // Zero-stall spectrum preview RGBA buffer
+  const rgba = new Uint8ClampedArray(32 * 32 * 4);
+  sim.sampleSpectrumPreview(rgba, 32, 1.0, 0);
+  let nonZero = 0;
+  for (let i = 0; i < rgba.length; i += 4) if (rgba[i] + rgba[i + 1] + rgba[i + 2] > 20) nonZero++;
+  assert.ok(nonZero > 100, 'spectrum preview populates live heatmap pixels');
+
+  // Strict WebGPU 1.0 storage-texture legality check
+  for (const t of created) {
+    if ((t.usage & GPUTextureUsage.STORAGE_BINDING) !== 0) {
+      assert.equal(ILLEGAL_STORAGE_FORMATS.has(t.format), false, `illegal baseline WebGPU 1.0 storage format: ${t.format}`);
+    }
+  }
+
+  sim.destroy();
+  assert.deepEqual(memory(dev), { buffers: 0, textures: 0, bytes: 0 }, 'OceanIfftSimulation leaks zero GPU memory');
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Live Renderer Ocean Wiring: pre-render dispatch order, b.water @group(2), underwater composite, wetness bits & fallback parity', async () => {
+  // Confirm broken 54m..118m sky-fade is gone from WATER_WGSL and Snell/caustics/underwater shaders are wired
+  assert.doesNotMatch(WATER_WGSL, /min\(fp\*0\.11,\s*54\.0\)/, 'broken 54m sky-fade must be deleted');
+  assert.doesNotMatch(WATER_WGSL, /min\(fp\*0\.3,\s*118\.0\)/, 'broken 118m sky-fade must be deleted');
+  assert.match(WATER_WGSL, /@group\(2\)@binding\(0\)var<uniform>u_water:WaterUniforms/);
+  assert.match(WATER_WGSL, /@group\(2\)@binding\(7\)var oceanCausticTex:texture_2d<f32>/);
+  assert.match(WATER_WGSL, /COS_CRIT=0\.6614/, 'Snell window critical angle present for underside');
+  assert.match(COMPOSITE_AGX_WGSL, /@binding\(7\)var dT:texture_depth_2d/);
+  assert.match(COMPOSITE_AGX_WGSL, /@binding\(8\)var causticT:texture_2d<f32>/);
+  assert.match(COMPOSITE_AGX_WGSL, /@binding\(9\)var<uniform>u_water:WaterUniforms/);
+
+  // 1. Non-iFFT fallback water scene renders cleanly with zero errors & wetness bit 27 OFF
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: true, taa: true });
+  await r.init(canvas(320, 180), { width: 320, height: 180 });
+  const dev = devices[devices.length - 1];
+  const sc = createScene({ preset: 'coastal', waterLevel: 0, bloomStrength: 0.15 });
+  sc.add('seabed', geom.plane(120, 120, 4, 4), { color: '#c8b288', roughness: 0.85 }, { pos: [0, -4, 0] });
+  sc.add('sea', geom.plane(120, 120, 8, 8), { color: '#0c5268', roughness: 0.05, layer: 'water' }, { pos: [0, 0, 0], layer: 'water' });
+  await r.setScene(sc);
+  await r.whenTexturesReady();
+
+  assert.equal(r.getOceanDebugViews(), null, 'debug views null before setOceanIfft');
+  assert.equal(r.render(CAMERA_ABOVE, 0.5, { force: true }), true, 'legacy non-iFFT water frame renders cleanly');
+  assert.equal((r._fU[99] & (1 << 27)) !== 0, false, 'shoreline wetness bit stays 0 when oceanIfft is off');
+  assert.ok(r._bg.water, 'neutral fallback bg.water bound for plWater');
+
+  // 2. Enable live setOceanIfft() + bakeShoreBathymetry() -> verify compute runs BEFORE water render pass!
+  const shore = await r.bakeShoreBathymetry((x, z) => 3.5 - Math.hypot(x, z) * 0.15, { extent: 256, resolution: 64 });
+  assert.ok(shore && shore.texture && shore.view);
+  const sim = await r.setOceanIfft({ size: 64, windSpeed: 10.5, shoreWetness: 1.4, causticStrength: 1.6 });
+  assert.ok(sim, 'setOceanIfft activates live OceanIfftSimulation without preview flag');
+
+  // Hot-update in place reuses same simulation instance
+  const simSame = await r.setOceanIfft({ size: 64, windSpeed: 14.0, choppiness: 1.25 });
+  assert.equal(simSame, sim, 'hot-updating matching size/cascades reuses OceanIfftSimulation in place');
+
+  const dbg = r.getOceanDebugViews();
+  assert.ok(dbg && dbg.displacementView && dbg.slopeView && dbg.foamView && dbg.causticView && dbg.shoreView === shore.view);
+  assert.equal(typeof dbg.sampleSpectrumPreview, 'function');
+
+  // Track exact pass order: ocean compute MUST precede water render pass in the same command encoder!
+  const order = [];
+  const origEnc = dev.createCommandEncoder.bind(dev);
+  dev.createCommandEncoder = () => {
+    const enc = origEnc();
+    const origCP = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = () => {
+      const p = origCP();
+      const origSet = p.setPipeline.bind(p);
+      p.setPipeline = (pl) => {
+        if (pl?.d?.compute?.entryPoint?.startsWith('cs_ifft_cols_pack')) order.push('ocean_ifft_compute');
+        return origSet(pl);
+      };
+      return p;
+    };
+    const origRP = enc.beginRenderPass.bind(enc);
+    enc.beginRenderPass = (d) => {
+      const p = origRP(d);
+      const origSet = p.setPipeline.bind(p);
+      p.setPipeline = (pl) => {
+        if (pl?.d?.fragment?.entryPoint === 'fs_water') order.push('water_draw');
+        if (pl?.d?.fragment?.entryPoint === 'fs_composite') order.push('composite_agx');
+        return origSet(pl);
+      };
+      return p;
+    };
+    return enc;
+  };
+
+  assert.equal(r.render(CAMERA_ABOVE, 1.0, { force: true }), true);
+  assert.equal((r._fU[99] & (1 << 27)) !== 0, true, 'shoreline wetness bit 27 enabled when oceanIfft active');
+  assert.ok(order.indexOf('ocean_ifft_compute') >= 0, 'ocean iFFT compute dispatched');
+  assert.ok(order.indexOf('water_draw') > order.indexOf('ocean_ifft_compute'), `ocean compute must precede water draw: ${order.join(' -> ')}`);
+
+  // 3. Underwater camera dive: composite pass MUST execute (never fused away by TAA!)
+  order.length = 0;
+  assert.equal(r.render(CAMERA_UNDERWATER, 1.016, { force: true }), true);
+  assert.ok(order.includes('composite_agx'), `underwater dive must execute fs_composite for Beer-Lambert + god-rays: ${order.join(' -> ')}`);
+
+  // 4. Clean disable + full dispose leaks zero GPU resources
+  assert.equal(await r.setOceanIfft(null), null);
+  assert.equal(r.getOceanDebugViews(), null);
+  r.dispose();
+  assert.deepEqual(memory(dev), { buffers: 0, textures: 0, bytes: 0 }, 'zero GPU resource leaks after full ocean teardown');
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Naga & WGSL Safety Audit: zero ptr<storage, array<>> across src/gpu and src/meshlet', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const bad = [];
+  for (const dir of ['src/gpu', 'src/meshlet']) {
+    const abs = path.join(root, dir);
+    for (const f of fs.readdirSync(abs)) {
+      if (!f.endsWith('.mjs')) continue;
+      const src = fs.readFileSync(path.join(abs, f), 'utf8');
+      if (/ptr<\s*storage\s*,\s*array</.test(src)) bad.push(`${dir}/${f}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('v1.2 Bench A Root Optimizations: shadowed movePosBatch flat-slab fast path + adaptive single-cascade CSM', async () => {
+  // 1. Adaptive single-cascade CSM covers Bench A tight caster bounds in 1 cascade, expands to 2 for large scenes
+  const benchASphere = { center: [0, 0.5, 0], radius: 20.1 };
+  const [sBenchA, wBenchA] = sunAreas(benchASphere, [0, 14, 24], [0, 0.5, 0], 0);
+  assert.equal(sBenchA.singleCascade, true, 'Bench A 20.1m cluster at d=27.5m fits inside 1 crisp shadow cascade');
+  assert.ok(sBenchA.radius >= benchASphere.radius * 1.14, 'Cascade 0 strictly encloses entire shadow caster sphere');
+  assert.equal(wBenchA.singleCascade, false, 'wideArea stays continuous for _shadowArea queries');
+
+  const [sLarge] = sunAreas({ center: [0, 0, 0], radius: 60 }, [0, 14, 24], [0, 0, 0], 0);
+  assert.equal(sLarge.singleCascade, false, 'Large 60m world retains full 2-cascade CSM');
+
+  const [sExplicit] = sunAreas(benchASphere, [0, 14, 24], [0, 0.5, 0], 25);
+  assert.equal(sExplicit.singleCascade, false, 'Explicit shadowRange > 0 retains 2-cascade CSM');
+
+  // 2. evSh single-cascade short-circuit in both lean direct and full PBR shaders
+  const leanSh = buildLeanDirectPbrWgsl(traitBits({ SKY: true, SHADOW: true }), false, { simpleMat: true });
+  assert.ok(leanSh.includes('if(sd>=1e8){'), 'lean direct evSh short-circuits Cascade 1 on single-cascade frames');
+  assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('if(sd>=1e8){'), 'full PBR evSh short-circuits Cascade 1 on single-cascade frames');
+
+  // 3. Shadowed 500-box movePosBatch uses WeakMap flat-slab fast path and bumps shadowVersion ONCE per batch
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: true, environment: { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 } });
+  await r.init(canvas(320, 200), { width: 320, height: 200 });
+  const sc = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 });
+  const box = geom.bevelBox(0.42, 0.42, 0.42, 0.02, 1);
+  const N = 400;
+  const ids = new Array(N);
+  const xyz = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    ids[i] = `sb_${i}`;
+    const x = ((i % 20) - 9.5) * 0.9, z = (Math.floor(i / 20) - 9.5) * 0.9;
+    sc.add(ids[i], box, { id: 'm', color: '#d9534f', roughness: 0.45, metallic: 0.2 }, { pos: [x, 0.5, z] });
+    xyz[i * 3] = x; xyz[i * 3 + 1] = 1.25; xyz[i * 3 + 2] = z;
+  }
+  await r.setScene(sc);
+  r.render({ eye: [0, 14, 24], target: [0, 0.5, 0], fovY: Math.PI / 4 }, 0, { force: true });
+  assert.equal(r.activeSunCascades, 1, '400-box tight grid renders with 1 active sun cascade');
+  assert.equal(r._fF[288], 1e9, 'single-cascade frame writes shadowCascade.x = 1e9');
+
+  const verBefore = r._world.shadowVersion;
+  const moved = r.updatePositions(ids, xyz);
+  assert.equal(moved, N);
+  const plan = r._world._posPlans.get(ids);
+  assert.equal(plan?.allFast, true, 'shadowed batch MUST hit flat-slab allFast path');
+  assert.equal(plan?.hasShadow, true, 'plan records hasShadow');
+  assert.equal(r._world.shadowVersion, verBefore + 1, 'shadowVersion increments ONCE per 400-object batch (not 400x!)');
+
+  // Verify deferred flush syncs pos64, obj.transform.pos, and matrix[12..14] accurately
+  r.flushPendingPositions();
+  const rec0 = r._world.records.getById('sb_0');
+  assert.ok(Math.abs(rec0.pos64[1] - 1.25) < 1e-5, 'flushPendingPositions updates pos64');
+  assert.ok(Math.abs(rec0.matrix[13] - 1.25) < 1e-5, 'flushPendingPositions updates matrix[13]');
+
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Bench B Root Optimizations: pos-only vertex pulls, dead MV strip, directConstants specialization, dynamic da.vc & Mobile TBDR Direct-to-Swapchain', async () => {
+  // 1. Position-only quantized vertex unpacking in VisBuffer raster, shadow & pick shaders
+  assert.ok(VISBUF_RASTER_WGSL.includes('readQuantPos(') && !VISBUF_RASTER_WGSL.includes('= readQuantVert('), 'vs_visbuf_raster must use position-only readQuantPos');
+  assert.ok(VISBUF_RASTER_PRIM_INDEX_WGSL.includes('readQuantPos(') && !VISBUF_RASTER_PRIM_INDEX_WGSL.includes('= readQuantVert('), 'vs_visbuf_prim must use position-only readQuantPos');
+  assert.ok(MESHLET_SHADOW_WGSL.includes('qPullPos(') && !MESHLET_SHADOW_WGSL.includes('qPullVert('), 'vs_meshlet_shadow must use position-only qPullPos');
+  assert.ok(MESHLET_PICK_WGSL.includes('qPullPos(') && !MESHLET_PICK_WGSL.includes('qPullVert('), 'vs_meshlet_pick must use position-only qPullPos');
+
+  // 2. Dead prevViewProj/mv computation stripped from non-MRT VisBuffer resolve shaders
+  assert.ok(VISBUF_RESOLVE_WGSL.includes('u_frame.prevViewProj') && VISBUF_RESOLVE_WGSL.includes('readMat4x3Pos(prevW'), 'MRT VisBuffer resolve retains motion vector computation');
+  assert.ok(!VISBUF_RESOLVE_COLOR_ONLY_WGSL.includes('u_frame.prevViewProj') && !VISBUF_RESOLVE_COLOR_ONLY_WGSL.includes('readMat4x3Pos(prevW'), 'Color-only VisBuffer resolve strips dead prevViewProj/mv');
+  assert.ok(!VISBUF_RESOLVE_DIRECT_WGSL.includes('u_frame.prevViewProj') && !VISBUF_RESOLVE_DIRECT_WGSL.includes('readMat4x3Pos(prevW'), 'Direct VisBuffer resolve strips dead prevViewProj/mv');
+  assert.ok(!VISBUF_RESOLVE_DIRECT_SKY_WGSL.includes('u_frame.prevViewProj') && !VISBUF_RESOLVE_DIRECT_SKY_WGSL.includes('readMat4x3Pos(prevW'), 'Direct-sky VisBuffer resolve strips dead prevViewProj/mv');
+
+  // 3. CLOD shader dynamic exact da.vc (atomicMax) + indirect Pass-2 dispatch args + instance Hi-Z re-enabled
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('wgMaxT:atomic<u32>') && MESHLET_BVH_CULL_WGSL.includes('atomicMax(&da.vc,mt*3u)'), 'CLOD cull tracks exact max visible cluster tri count via atomicMax(&da.vc)');
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('da.pad0=(oc+63u)>>6u;'), 'cs_clamp_clod writes indirect Pass-2 workgroup count to da.pad0');
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('else if(isHiZOccluded(wC,wR))'), 'instance-level Hi-Z rejection enabled unconditionally');
+  assert.ok(MESHLET_RENDER_WGSL.includes('@fragment fn fs_meshlet_direct('), 'Forward meshlet shader exports direct-to-swapchain entry point');
+
+  // 4. VisBuffer directConstants honors shadowsEnabled: false & lightCount: 0
+  install();
+  const rDesk = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false, environment: { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 } });
+  await rDesk.init(canvas(320, 200), { width: 320, height: 200 });
+  const scD = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 });
+  scD.add('floor', geom.plane(20, 20, 1, 1), { id: 'fl', color: '#4c5661', roughness: 0.85 });
+  await rDesk.setScene(scD);
+  const directPipeDescs = [];
+  const origCrp = rDesk.device.createRenderPipeline.bind(rDesk.device);
+  rDesk.device.createRenderPipeline = (desc) => {
+    if (desc?.fragment?.entryPoint === 'fs_visbuf_resolve') directPipeDescs.push(desc);
+    return origCrp(desc);
+  };
+  const visCtrl = createVisBufferController({
+    id: 'test-vis', device: rDesk.device, queue: rDesk.device.queue, renderer: rDesk,
+    getResources: () => ({
+      geomSlab: rDesk._world.vertexBuffer, dynSlab: rDesk._world.instances.buffer, visList: rDesk._world.indexBuffer, drawIndirect: rDesk._world.indexBuffer,
+      qVertWordOff: 0, mVertWordOff: 0, mTriWordOff: 0, descWordOff: 0, instWordOff: 0, prevInstWordOff: 0, infoWordOff: 0, matWordOff: 0,
+      ownAlbedoView: rDesk.pbrBaker.albedoView, ownNormalView: rDesk.pbrBaker.normalView, ownOrmView: rDesk.pbrBaker.ormView,
+    }),
+    getMaterialBins: () => [0],
+    getDrawParams: () => ({ vizMode: 0, useOwnMat: false, hasOwnTex: false, matTraits: { hasPictures: false, hasCoat: false, hasAniso: false, hasSss: false } }),
+  });
+  const encVis = rDesk.device.createCommandEncoder();
+  const swapView = rDesk.context.getCurrentTexture().createView();
+  visCtrl.renderVisBuffer(encVis, { targets: { ...rDesk.getFrameGraphTargets(), isDirectSwapchain: true, swapView } });
+  visCtrl.resolveShading(encVis, { targets: { ...rDesk.getFrameGraphTargets(), isDirectSwapchain: true, swapView } });
+  assert.equal(directPipeDescs.length, 1);
+  const c = directPipeDescs[0].fragment.constants;
+  assert.equal(c.G4_SHADOW, 0, 'VisBuffer directConstants specializes G4_SHADOW=0 when renderer shadows are OFF');
+  assert.equal(c.G4_LAMPS, 0, 'VisBuffer directConstants specializes G4_LAMPS=0 when lightCount=0');
+  assert.equal(c.G4_MANY_LAMPS, 0, 'VisBuffer directConstants specializes G4_MANY_LAMPS=0');
+  assert.equal(c.G4_LAMP_SHADOWS, 0, 'VisBuffer directConstants specializes G4_LAMP_SHADOWS=0');
+  visCtrl.destroy();
+  rDesk.dispose();
+
+  // 5. Mobile TBDR forward-1x meshlets render via Direct-to-Swapchain (0 HDR rt.h, 0 fs_composite, uses fs_meshlet_direct!)
+  install();
+  const rMob = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false, environment: { preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 } });
+  await rMob.init(canvas(320, 200), { width: 320, height: 200 });
+  rMob._isMobileTbdr = true;
+  const scM = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 });
+  scM.add('floor', geom.plane(20, 20, 1, 1), { id: 'fl', color: '#4c5661', roughness: 0.85 });
+  await rMob.setScene(scM);
+
+  const asset = buildMeshletHierarchy(geom.sphere(0.85, 24, 16), { maxTrisPerMeshlet: 64 });
+  const mRt = attachMeshletRuntime(rMob, {
+    assets: [asset],
+    instances: [{ id: 's0', pos: [0, 1, 0] }, { id: 's1', pos: [2, 1, 0] }],
+    occlusionCulling: true,
+    castShadow: false,
+  });
+  assert.equal(mRt.getState().visBufferActive, false, 'Mobile TBDR selects forward-1x');
+  assert.equal(rMob._wantHdr(), false, 'Direct-capable forward-1x meshlet pass keeps _wantHdr() false');
+  assert.equal(Boolean(rMob._rt.h), false, 'Mobile TBDR forward-1x allocates ZERO rgba16float HDR target');
+
+  const ranEntries = [];
+  const origEncM = rMob.device.createCommandEncoder.bind(rMob.device);
+  rMob.device.createCommandEncoder = () => {
+    const enc = origEncM();
+    const origRp = enc.beginRenderPass.bind(enc);
+    enc.beginRenderPass = (desc) => {
+      const p = origRp(desc);
+      const origSet = p.setPipeline.bind(p);
+      p.setPipeline = (pl) => {
+        if (pl?.d?.fragment?.entryPoint) ranEntries.push(pl.d.fragment.entryPoint);
+        return origSet(pl);
+      };
+      return p;
+    };
+    return enc;
+  };
+  rMob.render({ eye: [0, 6, 12], target: [0, 1, 0], fovY: Math.PI / 4 }, 0, { force: true });
+  assert.ok(ranEntries.includes('fs_meshlet_direct'), `Mobile TBDR must execute fs_meshlet_direct in single swapchain pass (saw ${ranEntries.join(', ')})`);
+  assert.ok(!ranEntries.includes('fs_composite'), 'Mobile TBDR direct meshlet path skips fs_composite completely');
+  assert.equal(Boolean(rMob._rt.h), false, 'Mobile TBDR direct render never allocates HDR rt.h');
+
+  mRt.dispose();
+  rMob.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Root Fix #1-#3: HDRI FIS source mip pyramid + Storm wave folding/foam + Underwater Snell/God-Ray/RGB-Caustics', async () => {
+  // 1. HDRI FIS PMREM WGSL uses source dimensions (textureDimensions(srcTex, 0)) & mip pyramid (never dstW*dstH on 1-mip srcTex!)
+  assert.ok(HDRI_MIP_WGSL.includes('fn cs_hdri_mip'), 'HDRI_MIP_WGSL defines 4-tap box downsample');
+  assert.ok(HDRI_CUBE_MIP_WGSL.includes('fn cs_hdri_cube_mip'), 'HDRI_CUBE_MIP_WGSL defines 6-face cubemap downsample');
+  assert.ok(HDRI_GGX_PREFILTER_WGSL.includes('textureDimensions(srcTex,0)'), 'FIS prefilter computes saTexel from srcTex dimensions');
+  assert.ok(!HDRI_GGX_PREFILTER_WGSL.includes('u_hp.dstW*u_hp.dstH'), 'FIS prefilter no longer uses dstW*dstH for saTexel');
+  assert.ok(HDRI_GGX_PREFILTER_WGSL.includes('textureNumLevels(srcTex)'), 'FIS prefilter clamps LOD to srcTex mip count');
+  assert.ok(HDRI_CUBE_FIS_PMREM_WGSL.includes('textureNumLevels(srcCube)'), 'Cubemap FIS prefilter clamps LOD to srcCube mip count');
+
+  // Verify live createHdriEnvironment & createCubemapPmremEnvironment allocate full srcTex/rawCubeTex mip chains and dispatch mip passes
+  install();
+  const dev = makeDevice();
+  const createdTex = [];
+  const origTex = dev.createTexture.bind(dev);
+  dev.createTexture = (d) => { const t = origTex(d); createdTex.push(d); return t; };
+  const dispatched = [];
+  const origEnc = dev.createCommandEncoder.bind(dev);
+  dev.createCommandEncoder = () => {
+    const enc = origEnc();
+    const origCP = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = () => {
+      const p = origCP();
+      const origSet = p.setPipeline.bind(p);
+      p.setPipeline = (pl) => {
+        if (pl?.d?.compute?.entryPoint) dispatched.push(pl.d.compute.entryPoint);
+        return origSet(pl);
+      };
+      return p;
+    };
+    return enc;
+  };
+  const srcW = 64, srcH = 32;
+  const hdrPixels = new Float32Array(srcW * srcH * 4);
+  for (let i = 0; i < srcW * srcH; i++) {
+    hdrPixels[i * 4] = i === 100 ? 40000 : 0.4;
+    hdrPixels[i * 4 + 1] = i === 100 ? 32000 : 0.6;
+    hdrPixels[i * 4 + 2] = i === 100 ? 24000 : 0.9;
+    hdrPixels[i * 4 + 3] = 1.0;
+  }
+  const env = await createHdriEnvironment(dev, { width: srcW, height: srcH, data: hdrPixels }, { size: 32, mipCount: 5 });
+  const srcDesc = createdTex.find((d) => d.size[0] === srcW && d.size[1] === srcH);
+  assert.ok(srcDesc && srcDesc.mipLevelCount === Math.floor(Math.log2(srcW)) + 1 && srcDesc.mipLevelCount > 1,
+    `srcTex must allocate full mip pyramid (got ${srcDesc?.mipLevelCount})`);
+  assert.ok(dispatched.includes('cs_hdri_mip'), 'createHdriEnvironment dispatches cs_hdri_mip');
+  assert.ok(dispatched.indexOf('cs_hdri_mip') < dispatched.indexOf('cs_hdri_prefilter'),
+    'cs_hdri_mip must run before cs_hdri_prefilter');
+  env.destroy();
+
+  createdTex.length = 0;
+  dispatched.length = 0;
+  const cEnv = await createCubemapPmremEnvironment(dev, { width: srcW, height: srcH, data: hdrPixels }, { cubeSize: 32, mipCount: 4 });
+  const rawCubeDesc = createdTex.find((d) => d.size[0] === 32 && d.size[1] === 32 && d.size[2] === 6 && d.mipLevelCount === 6);
+  assert.ok(rawCubeDesc, 'rawCubeTex allocates full mipLevelCount=6 pyramid for 32px cubemap FIS');
+  assert.ok(dispatched.includes('cs_hdri_cube_mip'), 'createCubemapPmremEnvironment dispatches cs_hdri_cube_mip');
+  assert.ok(dispatched.indexOf('cs_hdri_cube_mip') < dispatched.indexOf('cs_hdri_cube_pmrem'),
+    'cs_hdri_cube_mip must run before cs_hdri_cube_pmrem');
+  cEnv.destroy();
+
+  // 2. Storm horizon folding protection + calibrated cascade Jacobian + zero above-water backface discard + procedural horizon match
+  assert.ok(WATER_WGSL.includes('farDamp') && WATER_WGSL.includes('chopAtten'), 'vs_water attenuates far-horizon storm displacement & choppiness');
+  assert.ok(!WATER_WGSL.includes('{discard;}'), 'fs_water never discards above-water wave backfaces (zero storm sky holes)');
+  assert.ok(WATER_WGSL.includes('if(!ff&&u_frame.camPosTime.y<u_water.waterLevel.x+0.35)'), 'underwater underside guarded by camera height');
+  assert.ok(WATER_WGSL.includes('foamDist') && WATER_WGSL.includes('let jac=min('), 'calibrated multi-cascade Jacobian & far foam attenuation');
+  assert.ok(WATER_WGSL.includes('fWarp') && WATER_WGSL.includes('r2XZ*0.43') && WATER_WGSL.includes('let froth='), 'domain-warped rotated 3-octave frothy sea-foam eliminates honeycomb cells');
+  assert.ok(WATER_WGSL.includes('u_frame.hdriParams.w>1.5'), 'horizon blend & Snell window honor hdriBackground flag cleanly');
+
+  // 3. Underwater dive photorealism: chromatic RGB seabed caustics, calibrated fog + Snell fogDist, 12-step smooth softer-mip god-rays
+  assert.ok(COMPOSITE_AGX_WGSL.includes('let cR=textureSampleLevel(causticT') && COMPOSITE_AGX_WGSL.includes('let cB=textureSampleLevel(causticT'),
+    'underwater seabed caustics apply chromatic RGB dispersion');
+  assert.ok(COMPOSITE_AGX_WGSL.includes('fogDist') && COMPOSITE_AGX_WGSL.includes('for(var st=0u;st<12u;st++)'),
+    'underwater composite uses calibrated fogDist + 12-step smooth volumetric god-rays');
+  assert.ok(COMPOSITE_AGX_WGSL.includes('jitOff=0.35+0.30*jit'), 'soft stratified jitter eliminates IGN diagonal checkerboard without TAA');
+  assert.deepEqual(log.errors, []);
+});
+
+test('v1.2 Wave 3 Root Perf & Quality: Apple/Firefox TBDR forward-1x routing, smooth bathymetry border, fused ocean compute & mobile Bench A cull/ALU', async () => {
+  // 1. BrowserStack Catch #1: Apple Silicon TBDR & blank-adapter-info Firefox without primitive-index route to forward-1x;
+  //    desktop discrete NVIDIA/AMD/Intel keep VisBuffer active!
+  const mockNoPrimDev = { features: new Set() };
+  const mockPrimDev = { features: new Set(['primitive-index']) };
+  const rtxDesktop = {
+    capabilities: () => ({ isMobileTbdr: false, isTbdr: false, adapterInfo: { vendor: 'nvidia', architecture: 'ampere', device: '', description: '' } }),
+    registerVisBufferProvider() {},
+    device: mockNoPrimDev,
+  };
+  const appleTbdr = {
+    capabilities: () => ({ isMobileTbdr: false, isTbdr: true, adapterInfo: { vendor: 'apple', architecture: 'common-3', device: '', description: '' } }),
+    registerVisBufferProvider() {},
+    device: mockNoPrimDev,
+  };
+  const firefoxBlankM1 = {
+    capabilities: () => ({ isMobileTbdr: false, isTbdr: false, adapterInfo: { vendor: '', architecture: '', device: '', description: '' } }),
+    registerVisBufferProvider() {},
+    device: mockNoPrimDev,
+  };
+  const firefoxBlankWithPrim = {
+    capabilities: () => ({ isMobileTbdr: false, isTbdr: false, adapterInfo: { vendor: '', architecture: '', device: '', description: '' } }),
+    registerVisBufferProvider() {},
+    device: mockPrimDev,
+  };
+  assert.equal(shouldUseVisBuffer(rtxDesktop, {}, 1000, mockNoPrimDev), true, 'RTX 3060 desktop keeps VisBuffer');
+  assert.equal(shouldUseVisBuffer(rtxDesktop, {}, 1000, mockPrimDev), true, 'RTX 3060 desktop with primitive-index keeps VisBuffer');
+  assert.equal(shouldUseVisBuffer(appleTbdr, {}, 10000, mockNoPrimDev), false, 'Apple Silicon TBDR routes to forward-1x');
+  assert.equal(shouldUseVisBuffer(firefoxBlankM1, {}, 10000, mockNoPrimDev), false, 'Blank adapter.info without primitive-index (Firefox M1) routes to forward-1x');
+  assert.equal(shouldUseVisBuffer(firefoxBlankWithPrim, {}, 10000, mockPrimDev), true, 'Blank adapter.info WITH primitive-index still allows VisBuffer');
+  assert.equal(shouldUseVisBuffer(appleTbdr, { visBuffer: true }, 10000, mockNoPrimDev), true, 'Explicit visBuffer:true override always honored');
+
+  // 2. BrowserStack Catch #3: Smooth bathymetry border fade eliminates square box ridge on open ocean
+  assert.ok(WATER_WGSL.includes('smoothstep(0.0,0.06,min(min(suv.x,1.0-suv.x),min(suv.y,1.0-suv.y)))'), 'wShoreSample applies smooth 6% border fade');
+  assert.ok(WATER_WGSL.includes('mix(-40.0,raw.x,bEdge)') && WATER_WGSL.includes('mix(200.0,raw.y,bEdge)'), 'wShoreSample blends seabed & shoreDist smoothly to deep ocean');
+
+  // 3. Wave 2 Catch: Ocean iFFT uses f16-packed 16B/cell midBuf, trimmed 5-mip dispArray, 128^2 5-mip hardware-bilinear caustics, <= 7 dispatches/frame!
+  const dev = makeDevice();
+  log.errors.length = 0;
+  const sim = new OceanIfftSimulation(dev, { size: 256, windSpeed: 10.0 });
+  assert.equal(sim.dispMipCount, 5, 'dispArray trims unused mips 5..8 (1 single 4-level LDS mip dispatch)');
+  assert.equal(sim.mipCount, 9, 'slopeArray keeps full 9 mips for exact topMip LEAN variance');
+  assert.equal(sim.causticSize, 128, 'caustic flux runs at crisp 128^2 (4x fewer threads, 3.6 cm/texel over L2=4.7m)');
+  assert.equal(sim.causticMips, 5, 'caustic mip chain fits in 1 single 4-level LDS dispatch');
+  assert.equal(sim.midBuf.size, 3 * 256 * 256 * 16, 'f16-packed vec4u midBuf halves VRAM & DRAM traffic (3.15 MB)');
+
+  let dispatchCount = 0;
+  const origEnc = dev.createCommandEncoder.bind(dev);
+  dev.createCommandEncoder = () => {
+    const enc = origEnc();
+    const origCP = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = () => {
+      const p = origCP();
+      const origDisp = p.dispatchWorkgroups.bind(p);
+      p.dispatchWorkgroups = (...a) => { dispatchCount++; return origDisp(...a); };
+      return p;
+    };
+    return enc;
+  };
+  // Frame 0 (one-time foam + h0), then Frame 1 steady-state with caustics ON, then Frame 2 with caustics OFF
+  let enc = dev.createCommandEncoder(); sim.update(enc, 1.0, 1 / 60, { sunDir: [0.4, 0.7, 0.5], waterLevel: 0 }); dev.queue.submit([enc.finish()]);
+  dispatchCount = 0;
+  enc = dev.createCommandEncoder(); sim.update(enc, 1.016, 1 / 60, { sunDir: [0.4, 0.7, 0.5], waterLevel: 0 }); dev.queue.submit([enc.finish()]);
+  assert.equal(dispatchCount, 7, `steady-state 3-cascade 256^2 iFFT + LEAN mips + caustics executes exactly 7 dispatches in 1 pass (got ${dispatchCount})`);
+
+  sim.configure({ causticStrength: 0 });
+  dispatchCount = 0;
+  enc = dev.createCommandEncoder(); sim.update(enc, 1.032, 1 / 60, { sunDir: [0.4, 0.7, 0.5], waterLevel: 0 }); dev.queue.submit([enc.finish()]);
+  assert.equal(dispatchCount, 5, `caustics disabled skips caustic flux + mip passes (5 dispatches, got ${dispatchCount})`);
+  sim.destroy();
+
+  // 4. Mobile Bench A Catch: Mobile TBDR skips unnecessary GPU compute cull when total instances <= 2048 & < 250k tris,
+  //    and buildLeanDirectPbrWgsl uses LUT-rotated ROT4 PCF + single-evalAtmo polynomial diffuse sky!
+  const leanWgsl = buildLeanDirectPbrWgsl(traitBits({ SKY: 1, SHADOW: 1 }), false, { simpleMat: true, agxOnly: true });
+  assert.ok(leanWgsl.includes('const ROT4=array<vec2f,4>'), 'lean direct shadow PCF uses branchless ROT4 LUT (zero per-pixel cos/sin!)');
+  assert.ok(leanWgsl.includes('let skyH=1.0-max(N.y*0.7+0.3,0.08)'), 'diffuse sky irradiance uses zero-sqrt polynomial fit instead of 2nd evalAtmo call');
+  assert.ok(!leanWgsl.includes('sqrt(sqrt(h))'), 'evalAtmo removes double sqrt SFU ops');
+  assert.equal((leanWgsl.match(/\bvar sh=/g) ?? []).length, 1, 'no WGSL variable shadowing on sh');
+
+  install();
+  const rMob = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: true });
+  await rMob.init(canvas(320, 180), { width: 320, height: 180 });
+  rMob._isMobileTbdr = true;
+  const scMob = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 });
+  const box = geom.bevelBox(0.4, 0.4, 0.4, 0);
+  // 20 distinct material batches but only 20 instances (<= 2048) -> Mobile TBDR skips compute cull barrier!
+  for (let i = 0; i < 20; i++) {
+    scMob.add(`m${i}`, box, { id: `mat${i}`, color: '#d9534f', roughness: 0.3 + i * 0.02 }, { pos: [i * 1.2, 0.5, 0] });
+  }
+  await rMob.setScene(scMob);
+  rMob.render(CAMERA_ABOVE, 0.1, { force: true });
+  assert.equal(rMob._culler, null, 'Mobile TBDR does not dispatch GPU compute cull for <= 2048 instances unless gpuCull:true');
+  rMob.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('Pipelines._key separates lean zero-HDRI direct pipelines from full HDRI pipelines while keeping 0 ms setHDRI() reuse on pO', async () => {
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const p = r._pipes;
+  assert.notEqual(p._key('pODirect', 2), p._key('pODirect', 2 | 8), 'lean pODirect (traits=2) must NOT collide with full HDRI pODirect (traits=2|8)');
+  assert.notEqual(p._key('skyDirect', 2), p._key('skyDirect', 2 | 8), 'lean skyDirect (traits=2) must NOT collide with full HDRI skyDirect (traits=2|8)');
+  assert.equal(p._key('pO', 0), p._key('pO', 8), 'non-lean pO keeps 0 ms setHDRI() cache hit (traits=0 === traits=8)');
+  assert.equal(p._key('pO', 2), p._key('pO', 2 | 8), 'non-lean pO keeps 0 ms setHDRI() cache hit (traits=2 === traits=2|8)');
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('Wave 9 Battle Test C root fixes: grazing IBL energy conservation, dynamic horizon fog, crisp SSAO, VisBuffer AOVs, CLOD Hi-Z/cone culling & single-batch gpuCull gate', async () => {
+  // 1. Grazing-angle IBL energy conservation (kills 1px black outlines on rough shadowed surfaces!)
+  const leanPbr = buildLeanDirectPbrWgsl(traitBits({ SKY: 1, SHADOW: 1 }), false);
+  assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('let FssEss=(F0*bp.ab.x+vec3f(bp.ab.y))*bp.ms;'), 'shadePbrSurface uses FssEss multi-scatter energy conservation');
+  assert.ok(!PBR_SHADING_INCLUDE_WGSL.includes('(vec3f(1.0)-fSch(nv,F0))*(1.0-mt)*al*di'), 'shadePbrSurface removes smooth-Fresnel grazing black hole');
+  assert.ok(leanPbr.includes('let FssEss=(F0*ab.x+vec3f(ab.y))*ms;'), 'lean direct PBR uses FssEss energy conservation');
+  assert.ok(!leanPbr.includes('(vec3f(1.0)-fSch(nv,F0))'), 'lean direct PBR removes smooth-Fresnel grazing black hole');
+
+  // 2. Aerial horizon fog scales dynamically with fogDensity (no hard 145 m foreground washout wall)
+  assert.ok(PBR_SHADING_INCLUDE_WGSL.includes('let hRef=clamp(0.85/max(u_frame.skyHorizon.w,1e-4),180.0,u_frame.camUpFar.w*0.92)'), 'horizon fog fade scales with fogDensity');
+  assert.ok(!PBR_SHADING_INCLUDE_WGSL.includes('min(u_frame.camUpFar.w*0.32,145.0)'), 'hardcoded 145m horizon fog wall removed');
+
+  // 3. Crisp crevice SSAO (bounded world/screen radius + tighter bilateral depth rejection)
+  const postSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/gpu/post-shaders.mjs'), 'utf8');
+  assert.ok(postSrc.includes('clamp(lz*0.85,0.4,12.0),0.08,0.75'), 'SSAO world radius capped at 0.75m');
+  assert.ok(postSrc.includes('4.0,28.0'), 'SSAO half-res screen radius capped at 28px');
+  assert.ok(postSrc.includes('max(z0*0.014,0.004)'), 'SSAO bilateral blur depth edge tightened');
+
+  // 4. CLOD Hi-Z screen-edge clamp, conservative non-uniform cone culling & inner BVH Hi-Z test
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('mn=clamp(mn,vec2f(0.0),vec2f(0.999999))'), 'isHiZOccluded clamps screen-edge bounds instead of aborting');
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('dot(toC,mXNorm(inst,m.cone.xyz))>cw*ds+cR'), 'cone culling uses inverse-transpose mXNorm + conservative aspect widening');
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('if(isHiZOccluded(nC,nR)){aS(8u,1u);}'), 'inner BVH nodes perform Hi-Z occlusion culling');
+
+  // 5. Single-batch 1,000-box scene (P-01/P-23) stays on fast GPURenderBundle + VisBuffer honors setAOVMode()
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false });
+  await r.init(canvas(320, 180), { width: 320, height: 180 });
+  const sc1k = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0 });
+  const unitBox = geom.bevelBox(0.5, 0.5, 0.5, 0);
+  const mat1k = sc1k.addMaterial({ id: 'm1k', color: '#cc8844', roughness: 0.5 });
+  for (let i = 0; i < 1000; i++) sc1k.add(`b${i}`, unitBox, mat1k, { pos: [(i % 40) * 1.5, 0, Math.floor(i / 40) * 1.5] });
+  await r.setScene(sc1k);
+  r.render(CAMERA_ABOVE, 0.1, { force: true });
+  assert.equal(r._culler, null, '1,000 instances in 1 batch stay on fast GPURenderBundle instead of auto-gpuCull');
+
+  const dev = r.device;
+  const createdResolveConsts = [];
+  const origMakePipe = dev.createRenderPipeline.bind(dev);
+  dev.createRenderPipeline = (desc) => {
+    if (desc.fragment?.entryPoint === 'fs_visbuf_resolve') createdResolveConsts.push(desc.fragment.constants);
+    return origMakePipe(desc);
+  };
+  const vis = createVisBufferController({
+    id: 'test_vis', device: dev, queue: dev.queue, renderer: r,
+    getResources: () => ({
+      geomSlab: dev.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE }),
+      dynSlab: dev.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE }),
+      visList: dev.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE }),
+      drawIndirect: dev.createBuffer({ size: 96, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE }),
+      qVertWordOff: 0, mVertWordOff: 0, mTriWordOff: 0, descWordOff: 0,
+      instWordOff: 0, prevInstWordOff: 0, infoWordOff: 0, matWordOff: 0,
+      ownAlbedoView: r.pbrBaker.albedoView, ownNormalView: r.pbrBaker.normalView, ownOrmView: r.pbrBaker.ormView,
+    }),
+    getMaterialBins: () => [0],
+    getDrawParams: () => ({ vizMode: 0, useOwnMat: false, hasOwnTex: false }),
+  });
+  const fakeTargets = { colorView: r._rt.hv ?? r.context.getCurrentTexture().createView(), depthView: r._rt.dv, mainSceneBindGroup: r._bg.mainScene, isDirectSwapchain: false, width: 320, height: 180 };
+  vis.prepare({ targets: fakeTargets });
+  vis.resolveShading(dev.createCommandEncoder(), fakeTargets);
+  r.setAOVMode('normal');
+  vis.resolveShading(dev.createCommandEncoder(), fakeTargets);
+  assert.equal(createdResolveConsts[0]?.G4_VIEWS, 0, 'VisBuffer resolve compiles with G4_VIEWS=0 in beauty mode');
+  assert.equal(createdResolveConsts[1]?.G4_VIEWS, 1, 'VisBuffer resolve switches to G4_VIEWS=1 when AOV mode is active');
+  vis.destroy();
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('Pipelines.get() compiles _c compute descriptors via createComputePipeline without crashing', async () => {
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const dev = r.device;
+  let computeCalls = 0, renderCalls = 0;
+  const origComp = dev.createComputePipeline.bind(dev);
+  const origRend = dev.createRenderPipeline.bind(dev);
+  dev.createComputePipeline = (desc) => {
+    assert.ok(desc.compute && !('_c' in desc), 'compute descriptor must strip internal _c flag');
+    computeCalls++;
+    return origComp(desc);
+  };
+  dev.createRenderPipeline = (desc) => {
+    assert.ok(desc.vertex, 'createRenderPipeline must never receive a compute descriptor');
+    renderCalls++;
+    return origRend(desc);
+  };
+  await r._pipes._ensureDescribed('bCsDn');
+  const pDn = r._pipes.get('bCsDn');
+  const pUp = r._pipes.get('bCsUp');
+  assert.ok(pDn && pUp, 'Pipelines.get() synchronously creates compute bloom pipelines on frame 0');
+  assert.equal(computeCalls, 2, 'bCsDn and bCsUp use createComputePipeline');
+  assert.equal(renderCalls, 0, 'createRenderPipeline not called for compute bloom pipelines');
+  assert.equal(r._pipes.use('bCsDn'), pDn, 'subsequent Pipes.use() returns cached compute pipeline');
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});

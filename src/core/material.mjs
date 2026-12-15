@@ -102,7 +102,7 @@ export function materialLayer(desc, report = null) {
   return alpha < 1 ? 'wboit' : 'opaque';
 }
 
-const ANISO_MODES = { radial: 1, sunburst: 1, lathe: 2, cylindrical: 2, ring: 2 };
+const ANISO_MODES = { straight: 0, linear: 0, radial: 1, sunburst: 1, tangential: 2, lathe: 2, cylindrical: 2, ring: 2 };
 const WRAP_MODES = { repeat: 0, 10497: 0, clamp: 1, 'clamp-to-edge': 1, 33071: 1, mirror: 2, 'mirrored-repeat': 2, 33648: 2 };
 
 const code = (value, table, where) => {

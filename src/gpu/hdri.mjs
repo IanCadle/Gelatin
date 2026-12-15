@@ -36,24 +36,32 @@ return normalize(vec3f(-u,-v,-1.0));}`;
 export const HDRI_BLIT_WGSL = `${HEAD_WGSL}
 @compute @workgroup_size(8,8,1)fn cs_hdri_blit(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}textureStore(dstTex,vec2i(gid.xy),vec4f(eqSmp(eqPx(gid.xy)),1.0));}`;
 
-// Filtered Importance Sampling (FIS) GGX prefilter over equirectangular HDR source.
+// 4-tap box downsample for equirectangular HDR source mip pyramid (eliminates sun-spike fireflies in FIS PMREM!).
+export const HDRI_MIP_WGSL = `${HEAD_WGSL}
+@compute @workgroup_size(8,8,1)fn cs_hdri_mip(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}
+let inv=vec2f(1.0/f32(u_hp.dstW),1.0/f32(u_hp.dstH));let uv=(vec2f(gid.xy)+0.5)*inv;let o=inv*0.25;
+let c=0.25*(eqSmp(uv+vec2f(-o.x,-o.y))+eqSmp(uv+vec2f(o.x,-o.y))+eqSmp(uv+vec2f(-o.x,o.y))+eqSmp(uv+vec2f(o.x,o.y)));
+textureStore(dstTex,vec2i(gid.xy),vec4f(c,1.0));}`;
+
+// Filtered Importance Sampling (FIS) GGX prefilter over mip-mapped equirectangular HDR source.
 export const HDRI_GGX_PREFILTER_WGSL = `${HEAD_WGSL}
 ${EQ_WGSL}
 fn ggxD(ndh:f32,a:f32)->f32{let a2=a*a;let d=ndh*ndh*(a2-1.0)+1.0;return a2/max(PI*d*d,1e-6);}
 fn importanceSampleGGX(xi:vec2f,onb:mat3x3f,rg:f32)->vec3f{let a=rg*rg;let a2=a*a;let phi=TWO_PI*xi.x;let ct=sqrt(clamp((1.0-xi.y)/(1.0+(a2-1.0)*xi.y),0.0,1.0));let st=sqrt(max(1.0-ct*ct,0.0));return normalize(onb*vec3f(cos(phi)*st,sin(phi)*st,ct));}
 @compute @workgroup_size(8,8,1)fn cs_hdri_prefilter(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}
 let nv=eqDir(eqPx(gid.xy));let onb=eqOnb(nv);let rg=clamp(u_hp.p2,0.02,1.0);let cnt=max(u_hp.p3,1u);let a=rg*rg;
-let saTexel=4.0*PI/max(f32(u_hp.dstW*u_hp.dstH),64.0);
+let sDim=vec2f(textureDimensions(srcTex,0));let saTexel=4.0*PI/max(sDim.x*sDim.y,64.0);
+let maxLod=max(f32(textureNumLevels(srcTex))-1.0,0.0);
 var acc=vec3f(0.0);var wSum=0.0;
 for(var i=0u;i<cnt;i++){let hv=importanceSampleGGX(hms(i,cnt),onb,rg);let lv=normalize(2.0*dot(nv,hv)*hv-nv);let ndl=max(dot(nv,lv),0.0);
-if(ndl>0.0){let ndh=max(dot(nv,hv),1e-4);let pdf=max(ggxD(ndh,a)*0.25,1e-5);let saSmp=1.0/(f32(cnt)*pdf);let lod=max(0.5*log2(max(saSmp/saTexel,1.0)),0.0);acc+=eqSmpLod(eqUv(lv),lod)*ndl;wSum+=ndl;}}
+if(ndl>0.0){let ndh=max(dot(nv,hv),1e-4);let pdf=max(ggxD(ndh,a)*0.25,1e-5);let saSmp=1.0/(f32(cnt)*pdf);let lod=clamp(0.5*log2(max(saSmp/saTexel,1.0))+1.0,0.0,maxLod);acc+=eqSmpLod(eqUv(lv),lod)*ndl;wSum+=ndl;}}
 textureStore(dstTex,vec2i(gid.xy),vec4f(eqCl(select(vec3f(0.0),acc/max(wSum,1e-5),wSum>1e-5)),1.0));}`;
 
 export const HDRI_IRRADIANCE_WGSL = `${HEAD_WGSL}
 ${EQ_WGSL}
 @compute @workgroup_size(8,8,1)fn cs_hdri_irradiance(@builtin(global_invocation_id)gid:vec3u){if(gid.x>=u_hp.dstW||gid.y>=u_hp.dstH){return;}
-let onb=eqOnb(eqDir(eqPx(gid.xy)));let cnt=max(u_hp.p3,1u);var acc=vec3f(0.0);
-for(var i=0u;i<cnt;i++){let xi=hms(i,cnt);let phi=TWO_PI*xi.x;let st=sqrt(clamp(xi.y,0.0,1.0));let ct=sqrt(max(1.0-xi.y,0.0));acc+=eqSmp(eqUv(normalize(onb*vec3f(cos(phi)*st,sin(phi)*st,ct))));}
+let onb=eqOnb(eqDir(eqPx(gid.xy)));let cnt=max(u_hp.p3,1u);let maxLod=max(f32(textureNumLevels(srcTex))-1.0,0.0);let irrLod=clamp(maxLod-3.0,0.0,maxLod);var acc=vec3f(0.0);
+for(var i=0u;i<cnt;i++){let xi=hms(i,cnt);let phi=TWO_PI*xi.x;let st=sqrt(clamp(xi.y,0.0,1.0));let ct=sqrt(max(1.0-xi.y,0.0));acc+=eqSmpLod(eqUv(normalize(onb*vec3f(cos(phi)*st,sin(phi)*st,ct))),irrLod);}
 textureStore(dstTex,vec2i(gid.xy),vec4f(eqCl(acc/f32(cnt)),1.0));}`;
 
 // Equirectangular -> 6-face Cubemap conversion + mip downsample for Cubemap PMREM FIS source pyramid.
@@ -70,6 +78,17 @@ let uv=((vec2f(gid.xy)+0.5)/f32(u_cc.dstSize))*2.0-1.0;
 let d=faceDirCube(gid.z,uv.x,uv.y);
 let col=clamp(textureSampleLevel(eqSrc,linSamp,eqUv(d),0.0).rgb,vec3f(0.0),vec3f(65000.0));
 textureStore(dstCubeArr,vec2i(gid.xy),i32(gid.z),vec4f(col,1.0));}`;
+
+// 6-face Cubemap 2D-array 4-tap box downsample for rawCubeTex FIS source mip pyramid.
+export const HDRI_CUBE_MIP_WGSL = `struct CubeMipParams{dstSize:u32,p1:u32,p2:u32,p3:u32};
+@group(0)@binding(0)var<uniform>u_cm:CubeMipParams;
+@group(0)@binding(1)var srcCubeArr:texture_2d_array<f32>;
+@group(0)@binding(2)var dstCubeArr:texture_storage_2d_array<rgba16float,write>;
+@compute @workgroup_size(8,8,1)fn cs_hdri_cube_mip(@builtin(global_invocation_id)gid:vec3u){
+if(gid.x>=u_cm.dstSize||gid.y>=u_cm.dstSize||gid.z>=6u){return;}
+let sDim=vec2i(textureDimensions(srcCubeArr,0))-vec2i(1);let b=vec2i(gid.xy)*2;let f=i32(gid.z);
+let c=0.25*(textureLoad(srcCubeArr,min(b,sDim),f,0).rgb+textureLoad(srcCubeArr,min(b+vec2i(1,0),sDim),f,0).rgb+textureLoad(srcCubeArr,min(b+vec2i(0,1),sDim),f,0).rgb+textureLoad(srcCubeArr,min(b+vec2i(1,1),sDim),f,0).rgb);
+textureStore(dstCubeArr,vec2i(gid.xy),f,vec4f(clamp(c,vec3f(0.0),vec3f(65000.0)),1.0));}`;
 
 // Cubemap Filtered Importance Sampling (FIS) GGX PMREM prefilter writing 6-face cubemap array mips.
 export const HDRI_CUBE_FIS_PMREM_WGSL = `struct CubePmremParams{dstSize:u32,srcSize:u32,roughness:f32,samples:u32};
@@ -88,10 +107,11 @@ let nv=faceDirCube(gid.z,uv.x,uv.y);
 if(u_cp.roughness<=0.01){let c0=clamp(textureSampleLevel(srcCube,cubeSamp,nv,0.0).rgb,vec3f(0.0),vec3f(65000.0));textureStore(dstCubeArr,vec2i(gid.xy),i32(gid.z),vec4f(c0,1.0));return;}
 let onb=eqOnb(nv);let rg=clamp(u_cp.roughness,0.02,1.0);let a=rg*rg;let cnt=max(u_cp.samples,1u);
 let srcRes=max(f32(u_cp.srcSize),16.0);let saTexel=4.0*PI/(6.0*srcRes*srcRes);
+let maxLod=max(f32(textureNumLevels(srcCube))-1.0,0.0);
 var acc=vec3f(0.0);var wSum=0.0;
 for(var i=0u;i<cnt;i++){
 let hv=ggxFisSample(hms(i,cnt),onb,rg);let lv=normalize(2.0*dot(nv,hv)*hv-nv);let ndl=max(dot(nv,lv),0.0);
-if(ndl>0.0){let ndh=max(dot(nv,hv),1e-4);let pdf=max(ggxNormD(ndh,a)*0.25,1e-5);let saSmp=1.0/(f32(cnt)*pdf);let lod=max(0.5*log2(max(saSmp/saTexel,1.0)),0.0);
+if(ndl>0.0){let ndh=max(dot(nv,hv),1e-4);let pdf=max(ggxNormD(ndh,a)*0.25,1e-5);let saSmp=1.0/(f32(cnt)*pdf);let lod=clamp(0.5*log2(max(saSmp/saTexel,1.0))+0.5,0.0,maxLod);
 acc+=clamp(textureSampleLevel(srcCube,cubeSamp,lv,lod).rgb,vec3f(0.0),vec3f(65000.0))*ndl;wSum+=ndl;}}
 let res=select(vec3f(0.0),acc/max(wSum,1e-5),wSum>1e-5);
 textureStore(dstCubeArr,vec2i(gid.xy),i32(gid.z),vec4f(res,1.0));}`;
@@ -374,9 +394,10 @@ function getHdriPipelines(device) {
   const mkP = (code, entryPoint) => device.createComputePipelineAsync({ layout, compute: { module: device.createShaderModule({ code }), entryPoint } });
   cached = Promise.all([
     mkP(HDRI_BLIT_WGSL, 'cs_hdri_blit'),
+    mkP(HDRI_MIP_WGSL, 'cs_hdri_mip'),
     mkP(HDRI_GGX_PREFILTER_WGSL, 'cs_hdri_prefilter'),
     mkP(HDRI_IRRADIANCE_WGSL, 'cs_hdri_irradiance'),
-  ]).then(([blitPipe, prefilterPipe, irrPipe]) => ({ bgl, blitPipe, prefilterPipe, irrPipe }))
+  ]).then(([blitPipe, mipPipe, prefilterPipe, irrPipe]) => ({ bgl, blitPipe, mipPipe, prefilterPipe, irrPipe }))
     .catch((e) => { PIPES.delete(device); throw e; });
   PIPES.set(device, cached);
   return cached;
@@ -394,6 +415,11 @@ function getCubemapPmremPipelines(device) {
     { buffer: { type: 'uniform' } },
     { texture: { sampleType: 'float', viewDimension: '2d' } },
     { sampler: { type: 'filtering' } },
+    stoArr,
+  ]);
+  const bglCubeMip = mkBgl([
+    { buffer: { type: 'uniform' } },
+    { texture: { sampleType: 'float', viewDimension: '2d-array' } },
     stoArr,
   ]);
   const bglCubePmrem = mkBgl([
@@ -424,12 +450,13 @@ function getCubemapPmremPipelines(device) {
 
   cached = Promise.all([
     mkP(bglEqToCube, HDRI_EQUIRECT_TO_CUBE_WGSL, 'cs_hdri_eq_to_cube'),
+    mkP(bglCubeMip, HDRI_CUBE_MIP_WGSL, 'cs_hdri_cube_mip'),
     mkP(bglCubePmrem, HDRI_CUBE_FIS_PMREM_WGSL, 'cs_hdri_cube_pmrem'),
     mkP(bglCubeSh, HDRI_CUBE_L2_SH_WGSL, 'cs_hdri_cube_sh'),
     mkP(bglShIrr, HDRI_SH_TO_IRR_WGSL, 'cs_hdri_sh_to_irr'),
-  ]).then(([eqToCubePipe, cubePmremPipe, cubeShPipe, shIrrPipe]) => ({
-    bglEqToCube, bglCubePmrem, bglCubeSh, bglShIrr,
-    eqToCubePipe, cubePmremPipe, cubeShPipe, shIrrPipe,
+  ]).then(([eqToCubePipe, cubeMipPipe, cubePmremPipe, cubeShPipe, shIrrPipe]) => ({
+    bglEqToCube, bglCubeMip, bglCubePmrem, bglCubeSh, bglShIrr,
+    eqToCubePipe, cubeMipPipe, cubePmremPipe, cubeShPipe, shIrrPipe,
   })).catch((e) => { CUBE_PIPES.delete(device); throw e; });
   CUBE_PIPES.set(device, cached);
   return cached;
@@ -477,14 +504,18 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
   const ggxS = Math.max(8, (opts.samples ?? 64) | 0);
 
   const [eqPipes, cubePipes] = await Promise.all([getHdriPipelines(device), getCubemapPmremPipelines(device)]);
-  const srcTex = mkTex(device, srcW, srcH, 1, 6);
-  device.queue.writeTexture({ texture: srcTex }, u16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
-  const srcView = v2d(srcTex);
+  const srcMipCount = Math.max(1, Math.floor(Math.log2(Math.max(srcW, srcH))) + 1);
+  const srcTex = mkTex(device, srcW, srcH, srcMipCount, 14);
+  device.queue.writeTexture({ texture: srcTex, mipLevel: 0 }, u16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
+  const srcView = v2d(srcTex, 0, srcMipCount);
 
   const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
-  const rawCubeTex = device.createTexture({ size: [cubeSize, cubeSize, 6], format: 'rgba16float', usage: STO });
-  const rawCubeArrView = rawCubeTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 6 });
-  const rawCubeView = rawCubeTex.createView({ dimension: 'cube' });
+  const rawCubeMipCount = Math.max(1, Math.floor(Math.log2(cubeSize)) + 1);
+  const rawCubeTex = device.createTexture({ size: [cubeSize, cubeSize, 6], mipLevelCount: rawCubeMipCount, format: 'rgba16float', usage: STO });
+  const rawCubeMipArrViews = Array.from({ length: rawCubeMipCount }, (_, m) => rawCubeTex.createView({
+    dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 6, baseMipLevel: m, mipLevelCount: 1,
+  }));
+  const rawCubeView = rawCubeTex.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: rawCubeMipCount });
 
   const pmremCubeTex = device.createTexture({ size: [cubeSize, cubeSize, 6], mipLevelCount: mipCount, format: 'rgba16float', usage: STO });
   const pmremCubeView = pmremCubeTex.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: mipCount });
@@ -504,7 +535,9 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
   const sampler = eqSamp(device);
   const cubeSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' });
 
-  const totalSlots = 1 + mipCount + mipCount;
+  const srcMipSlots = Math.max(0, srcMipCount - 1);
+  const cubeMipSlots = Math.max(0, rawCubeMipCount - 1);
+  const totalSlots = 1 + mipCount + mipCount + srcMipSlots + cubeMipSlots;
   const uniData = new ArrayBuffer(totalSlots * 256);
   const setSlot = (s, u0, u1, f2, u3) => {
     const u32 = new Uint32Array(uniData, s * 256, 4);
@@ -520,25 +553,69 @@ export async function createCubemapPmremEnvironment(device, source, settings = {
   for (let m = 1; m < mipCount; m++) {
     setSlot(eqBaseSlot + m, Math.max(1, envW >> m), Math.max(1, envH >> m), m / (mipCount - 1), ggxS);
   }
+  const srcMipBase = eqBaseSlot + mipCount;
+  for (let m = 1; m < srcMipCount; m++) {
+    setSlot(srcMipBase + m - 1, Math.max(1, srcW >> m), Math.max(1, srcH >> m), 0, 0);
+  }
+  const cubeMipBase = srcMipBase + srcMipSlots;
+  for (let m = 1; m < rawCubeMipCount; m++) {
+    setSlot(cubeMipBase + m - 1, Math.max(1, cubeSize >> m), 0, 0, 0);
+  }
 
   const uniBuf = device.createBuffer({ size: uniData.byteLength, usage: 72 });
   device.queue.writeBuffer(uniBuf, 0, uniData);
 
   const enc = device.createCommandEncoder();
-  const pass = enc.beginComputePass();
+  // 0. Build equirectangular source mip pyramid (1 pass/mip -> zero sync-scope hazards, firefly-free FIS!).
+  for (let m = 1; m < srcMipCount; m++) {
+    const mw = Math.max(1, srcW >> m), mh = Math.max(1, srcH >> m);
+    const mp = enc.beginComputePass();
+    mp.setPipeline(eqPipes.mipPipe);
+    mp.setBindGroup(0, device.createBindGroup({
+      layout: eqPipes.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: uniBuf, offset: (srcMipBase + m - 1) * 256, size: 16 } },
+        { binding: 1, resource: v2d(srcTex, m - 1, 1) },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: v2d(srcTex, m, 1) },
+      ],
+    }));
+    mp.dispatchWorkgroups(Math.ceil(mw / 8), Math.ceil(mh / 8), 1);
+    mp.end();
+  }
 
-  // 1. Equirect -> raw 6-face cubemap.
-  pass.setPipeline(cubePipes.eqToCubePipe);
-  pass.setBindGroup(0, device.createBindGroup({
+  // 1. Equirect -> raw 6-face cubemap mip 0, then generate rawCubeTex mip pyramid.
+  const pEq = enc.beginComputePass();
+  pEq.setPipeline(cubePipes.eqToCubePipe);
+  pEq.setBindGroup(0, device.createBindGroup({
     layout: cubePipes.bglEqToCube,
     entries: [
       { binding: 0, resource: { buffer: uniBuf, offset: 0, size: 16 } },
       { binding: 1, resource: srcView },
       { binding: 2, resource: sampler },
-      { binding: 3, resource: rawCubeArrView },
+      { binding: 3, resource: rawCubeMipArrViews[0] },
     ],
   }));
-  pass.dispatchWorkgroups(Math.ceil(cubeSize / 8), Math.ceil(cubeSize / 8), 6);
+  pEq.dispatchWorkgroups(Math.ceil(cubeSize / 8), Math.ceil(cubeSize / 8), 6);
+  pEq.end();
+
+  for (let m = 1; m < rawCubeMipCount; m++) {
+    const sz = Math.max(1, cubeSize >> m);
+    const mp = enc.beginComputePass();
+    mp.setPipeline(cubePipes.cubeMipPipe);
+    mp.setBindGroup(0, device.createBindGroup({
+      layout: cubePipes.bglCubeMip,
+      entries: [
+        { binding: 0, resource: { buffer: uniBuf, offset: (cubeMipBase + m - 1) * 256, size: 16 } },
+        { binding: 1, resource: rawCubeMipArrViews[m - 1] },
+        { binding: 2, resource: rawCubeMipArrViews[m] },
+      ],
+    }));
+    mp.dispatchWorkgroups(Math.ceil(sz / 8), Math.ceil(sz / 8), 6);
+    mp.end();
+  }
+
+  const pass = enc.beginComputePass();
 
   // 2. Cubemap FIS GGX PMREM across all mip levels.
   pass.setPipeline(cubePipes.cubePmremPipe);
@@ -651,14 +728,16 @@ export async function createHdriEnvironment(device, source, settings = {}) {
   const mipCount = Math.max(1, Math.min(opts.mipCount ?? 6, Math.floor(Math.log2(Math.max(envW, envH))) + 1));
   const irrW = 64, irrH = 32, ggxS = Math.max(8, (opts.samples ?? 64) | 0), irrS = Math.max(16, (opts.irradianceSamples ?? 128) | 0);
 
-  const srcTex = mkTex(device, srcW, srcH, 1, 6);
-  device.queue.writeTexture({ texture: srcTex }, u16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
-  const srcView = v2d(srcTex);
+  const srcMipCount = Math.max(1, Math.floor(Math.log2(Math.max(srcW, srcH))) + 1);
+  const srcTex = mkTex(device, srcW, srcH, srcMipCount, 14);
+  device.queue.writeTexture({ texture: srcTex, mipLevel: 0 }, u16, { bytesPerRow: srcW * 8, rowsPerImage: srcH }, [srcW, srcH, 1]);
+  const srcView = v2d(srcTex, 0, srcMipCount);
   const envTex = mkTex(device, envW, envH, mipCount, 14);
   const irrTex = mkTex(device, irrW, irrH, 1, 12);
   const sampler = eqSamp(device);
 
-  const uniData = new ArrayBuffer((mipCount + 1) * 256);
+  const srcMipSlots = Math.max(0, srcMipCount - 1);
+  const uniData = new ArrayBuffer((mipCount + 1 + srcMipSlots) * 256);
   const setSlot = (s, w, h, f2, u3) => {
     const u32 = new Uint32Array(uniData, s * 256, 4);
     u32[0] = w; u32[1] = h; new Float32Array(uniData, s * 256 + 8, 1)[0] = f2; u32[3] = u3;
@@ -666,11 +745,30 @@ export async function createHdriEnvironment(device, source, settings = {}) {
   setSlot(0, envW, envH, 0, 0);
   for (let m = 1; m < mipCount; m++) setSlot(m, Math.max(1, envW >> m), Math.max(1, envH >> m), m / (mipCount - 1), ggxS);
   setSlot(mipCount, irrW, irrH, 0, irrS);
+  const srcMipBase = mipCount + 1;
+  for (let m = 1; m < srcMipCount; m++) setSlot(srcMipBase + m - 1, Math.max(1, srcW >> m), Math.max(1, srcH >> m), 0, 0);
 
   const uniBuf = device.createBuffer({ size: uniData.byteLength, usage: 72 });
   device.queue.writeBuffer(uniBuf, 0, uniData);
 
   const enc = device.createCommandEncoder();
+  // Generate box-filtered source mip pyramid BEFORE FIS prefilter (eliminates 40,000-nit solar fireflies on rough PBR!).
+  for (let m = 1; m < srcMipCount; m++) {
+    const mw = Math.max(1, srcW >> m), mh = Math.max(1, srcH >> m);
+    const mp = enc.beginComputePass();
+    mp.setPipeline(pipes.mipPipe);
+    mp.setBindGroup(0, device.createBindGroup({
+      layout: pipes.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: uniBuf, offset: (srcMipBase + m - 1) * 256, size: 16 } },
+        { binding: 1, resource: v2d(srcTex, m - 1, 1) },
+        { binding: 2, resource: sampler },
+        { binding: 3, resource: v2d(srcTex, m, 1) },
+      ],
+    }));
+    mp.dispatchWorkgroups(Math.ceil(mw / 8), Math.ceil(mh / 8), 1);
+    mp.end();
+  }
   const run = (pipe, jobs) => {
     const pass = enc.beginComputePass();
     pass.setPipeline(pipe);

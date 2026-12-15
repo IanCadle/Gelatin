@@ -1,12 +1,21 @@
-// @gelatin/engine/gpu/ocean-ifft — CPU-Synced JONSWAP/TMA iFFT Ocean Simulation
-// Strictly WebGPU 1.0 legal: <= 8 KB workgroup shared memory in Stockham radix-2 FFT, rgba16float storage maps.
-// Preserves exact base swell parity with sampleOceanState() in src/gpu/ocean.mjs.
+// @gelatin/engine/gpu/ocean-ifft — Live 3-Cascade 256^2 JONSWAP/TMA/Swell LDS iFFT Ocean Engine
+// Strictly 100% baseline WebGPU 1.0 & Firefox/wgpu Naga legal:
+//   - 8 KB workgroup SRAM (<= 16 KB), <= 4 write-only rgba16float storage textures/dispatch
+//   - ZERO rg16float/rg8unorm/r8unorm storage textures, ZERO storage-array pointer params (Firefox Naga legal)
+//   - 3 coprime cascades (L = 187.0m, 29.0m, 4.7m), 9-mip LEAN slope second moments,
+//     GPU-baked 512x512 Voronoi cellular foam, 256x256 rgba16float wave-refracted caustics,
+//     and 512x512 rgba16float coastal bathymetry + Euclidean shore SDF baker.
 
 import { OCEAN_WAVES, sampleOceanState } from './ocean.mjs';
 
 const G_ACCEL = 9.81;
+const SIGMA_RHO = 7.4e-5;
 const TWO_PI = Math.PI * 2;
-const STRIDE = 256;
+const DEG2RAD = Math.PI / 180;
+const LOOP_SEC = 300.0;
+
+export const WATER_UNIFORM_BYTES = 160;
+export const DEFAULT_CASCADE_LENGTHS = Object.freeze([187.0, 29.0, 4.7]);
 
 /**
  * Hasselmann (1973) JONSWAP wave spectrum multiplied by Bouws (1985) TMA finite-depth attenuation factor.
@@ -47,7 +56,6 @@ export function sampleSyncedOceanState(x, z, time = 0, windSpeed = 8, waterLevel
   const as = Math.pow(ws, 0.85);
   const ss = 0.7 + 0.3 * ws;
 
-  // Analytical 2x2 horizontal displacement Jacobian for folding crest foam.
   let dxx = 1, dzz = 1, dxz = 0;
   for (let i = 0; i < OCEAN_WAVES.length; i++) {
     const [wx, wz, a0, wl, st, sm] = OCEAN_WAVES[i];
@@ -76,7 +84,6 @@ export function sampleSyncedOceanState(x, z, time = 0, windSpeed = 8, waterLevel
     };
   }
 
-  // Optional JONSWAP micro-ripple superposition when requested.
   const specScale = Math.sqrt(Math.max(jonswapSpectrum(2.2, opts.fetch ?? 100000, windSpeed, opts.depth ?? 200), 0)) * detailWeight * 0.08;
   const ripple = Math.sin(x * 1.9 + z * 1.3 - time * 4.2) * specScale;
   return {
@@ -89,468 +96,1540 @@ export function sampleSyncedOceanState(x, z, time = 0, windSpeed = 8, waterLevel
   };
 }
 
-// JONSWAP/TMA initial spectrum h0(k) and time-evolving dispersion spectrum h(k,t), Dx(k,t), Dz(k,t).
-export const OCEAN_SPECTRUM_WGSL = `
-struct OceanParams {
-  gridSize: u32,
-  log2Size: u32,
-  patchSize: f32,
-  windSpeed: f32,
-  windDir: vec2f,
-  fetch: f32,
-  depth: f32,
-  time: f32,
-  choppiness: f32,
-  foamBias: f32,
-  stageAxis: u32,
+function jonswapCoeff(windSpeed, fetchM) {
+  const U = Math.max(0.5, windSpeed);
+  const F = Math.max(200.0, fetchM);
+  return {
+    alpha: 0.076 * Math.pow((G_ACCEL * F) / (U * U), -0.22),
+    peakOmega: 22.0 * Math.pow((G_ACCEL * G_ACCEL) / (U * F), 1 / 3),
+  };
+}
+
+function dirToAngle(dir, fallback = [0.86, 0.51]) {
+  if (typeof dir === 'number' && Number.isFinite(dir)) return dir * DEG2RAD;
+  if (Array.isArray(dir) && dir.length >= 2) {
+    const x = Number(dir[0]) || 0, z = Number(dir[1]) || 0;
+    if (x * x + z * z > 1e-8) return Math.atan2(z, x);
+  }
+  return Math.atan2(fallback[1], fallback[0]);
+}
+
+function angleToVec2(angle) {
+  return [Math.cos(angle), Math.sin(angle)];
+}
+
+// ============================================================================
+// IEEE-754 float32 -> float16 encoder (zero external dependencies)
+// ============================================================================
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+export function floatToHalf(val) {
+  if (!Number.isFinite(val)) return val > 0 ? 0x7bff : val < 0 ? 0xfbff : 0;
+  _f32Scratch[0] = Math.max(-65504, Math.min(65504, val));
+  const x = _u32Scratch[0];
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 127 + 15;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >>> (1 - exp);
+    return sign | ((mant + 0x1000) >>> 13);
+  }
+  if (exp >= 31) return sign | 0x7bff;
+  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+}
+
+// ============================================================================
+// Exact O(N^2) Separable Parabolic Euclidean Distance Transform (Felzenszwalb)
+// + 512x512 rgba16float Shore Bathymetry Texture Baker
+//   R = seabedY - waterLevel (< 0 submerged, > 0 dry land)
+//   G = signedShoreDistM (> 0 offshore in water, < 0 inland on dry land)
+//   B,A = unit outward shore gradient XZ (pointing land -> water)
+// ============================================================================
+
+function edt1D(f, d, v, z, n) {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -1e30;
+  z[1] = 1e30;
+  for (let q = 1; q < n; q++) {
+    let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    while (s <= z[k]) {
+      k--;
+      s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = 1e30;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++;
+    const dq = q - v[k];
+    d[q] = dq * dq + f[v[k]];
+  }
+}
+
+function edt2D(mask, n) {
+  const INF = 1e20;
+  const grid = new Float32Array(n * n);
+  for (let i = 0; i < n * n; i++) grid[i] = mask[i] ? 0 : INF;
+  const f = new Float32Array(n), d = new Float32Array(n), z = new Float32Array(n + 1);
+  const v = new Int32Array(n);
+  // Columns
+  for (let x = 0; x < n; x++) {
+    for (let y = 0; y < n; y++) f[y] = grid[y * n + x];
+    edt1D(f, d, v, z, n);
+    for (let y = 0; y < n; y++) grid[y * n + x] = d[y];
+  }
+  // Rows
+  for (let y = 0; y < n; y++) {
+    const row = y * n;
+    for (let x = 0; x < n; x++) f[x] = grid[row + x];
+    edt1D(f, d, v, z, n);
+    for (let x = 0; x < n; x++) grid[row + x] = Math.sqrt(Math.max(0, d[x]));
+  }
+  return grid;
+}
+
+/**
+ * Sample a height function or Float32Array heightfield into a 512x512 rgba16float bathymetry + SDF buffer.
+ * Channels: R = seabedY - waterLevel, G = signedShoreDistM (+ water, - land), BA = unit shore normal XZ (land -> water).
+ */
+export function bakeShoreBathymetryData(source, opts = {}) {
+  const res = Math.max(16, Math.min(1024, Math.round(opts.resolution ?? 512)));
+  const extent = Math.max(4, Number(opts.extent ?? source?.size ?? 512));
+  const waterLevel = Number(opts.waterLevel ?? 0);
+  const cx = Number(opts.center?.[0] ?? 0);
+  const cz = Number(opts.center?.[1] ?? 0);
+
+  let sampleFn;
+  if (typeof source === 'function') {
+    sampleFn = source;
+  } else if (typeof source?.heightAt === 'function') {
+    sampleFn = (x, z) => source.heightAt(x, z);
+  } else if (source?.heights && source.width > 0 && source.height > 0) {
+    const { heights, width: hw, height: hh } = source;
+    const sz = Number(source.size ?? extent);
+    const half = sz * 0.5;
+    sampleFn = (x, z) => {
+      const u = ((x - cx) + half) / sz;
+      const v = ((z - cz) + half) / sz;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return -40;
+      const fx = Math.max(0, Math.min(hw - 1.001, u * (hw - 1)));
+      const fz = Math.max(0, Math.min(hh - 1.001, v * (hh - 1)));
+      const x0 = fx | 0, z0 = fz | 0, tx = fx - x0, tz = fz - z0;
+      const a = heights[z0 * hw + x0], b = heights[z0 * hw + x0 + 1];
+      const c = heights[(z0 + 1) * hw + x0], d = heights[(z0 + 1) * hw + x0 + 1];
+      return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
+    };
+  } else {
+    throw new Error('[Gelatin4] bakeShoreBathymetry requires a height function (x, z) => y or { heights, width, height }.');
+  }
+
+  const hGrid = new Float32Array(res * res);
+  const landMask = new Uint8Array(res * res);
+  const waterMask = new Uint8Array(res * res);
+  const cellM = extent / res;
+  const half = extent * 0.5;
+
+  let anyLand = false, anyWater = false;
+  for (let iy = 0; iy < res; iy++) {
+    const wz = cz - half + (iy + 0.5) * cellM;
+    const row = iy * res;
+    for (let ix = 0; ix < res; ix++) {
+      const wx = cx - half + (ix + 0.5) * cellM;
+      const h = Number(sampleFn(wx, wz)) - waterLevel;
+      const hf = Number.isFinite(h) ? h : -40;
+      hGrid[row + ix] = hf;
+      if (hf >= 0) { landMask[row + ix] = 1; anyLand = true; }
+      else { waterMask[row + ix] = 1; anyWater = true; }
+    }
+  }
+
+  const sdf = new Float32Array(res * res);
+  if (anyLand && anyWater) {
+    const dToLand = edt2D(landMask, res);
+    const dToWater = edt2D(waterMask, res);
+    for (let i = 0; i < res * res; i++) {
+      // Positive offshore in water, negative inland on dry land; offset by 0.5 texel for centered zero crossing.
+      sdf[i] = landMask[i] ? -(Math.max(0, dToWater[i] - 0.5) * cellM) : (Math.max(0, dToLand[i] - 0.5) * cellM);
+    }
+  } else if (anyWater) {
+    sdf.fill(extent);
+  } else {
+    sdf.fill(-extent);
+  }
+
+  const packed = new Uint16Array(res * res * 4);
+  for (let iy = 0; iy < res; iy++) {
+    const ym = Math.max(0, iy - 1), yp = Math.min(res - 1, iy + 1);
+    for (let ix = 0; ix < res; ix++) {
+      const xm = Math.max(0, ix - 1), xp = Math.min(res - 1, ix + 1);
+      // 3x3 Sobel gradient of SDF (points from land -> water, i.e. increasing signedShoreDistM)
+      const gx = (sdf[ym * res + xp] + 2 * sdf[iy * res + xp] + sdf[yp * res + xp])
+        - (sdf[ym * res + xm] + 2 * sdf[iy * res + xm] + sdf[yp * res + xm]);
+      const gz = (sdf[yp * res + xm] + 2 * sdf[yp * res + ix] + sdf[yp * res + xp])
+        - (sdf[ym * res + xm] + 2 * sdf[ym * res + ix] + sdf[ym * res + xp]);
+      const gl = Math.hypot(gx, gz);
+      const nx = gl > 1e-5 ? gx / gl : 0;
+      const nz = gl > 1e-5 ? gz / gl : 0;
+      const o = (iy * res + ix) * 4;
+      packed[o] = floatToHalf(hGrid[iy * res + ix]);
+      packed[o + 1] = floatToHalf(sdf[iy * res + ix]);
+      packed[o + 2] = floatToHalf(nx);
+      packed[o + 3] = floatToHalf(nz);
+    }
+  }
+
+  return { data: packed, resolution: res, extent, center: [cx, cz], waterLevel };
+}
+
+export function uploadShoreBathymetry(device, source, opts = {}) {
+  const baked = bakeShoreBathymetryData(source, opts);
+  const texture = device.createTexture({
+    size: [baked.resolution, baked.resolution, 1],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture(
+    { texture },
+    baked.data,
+    { bytesPerRow: baked.resolution * 8, rowsPerImage: baked.resolution },
+    [baked.resolution, baked.resolution, 1],
+  );
+  return {
+    texture,
+    view: texture.createView({ dimension: '2d' }),
+    extent: baked.extent,
+    resolution: baked.resolution,
+    center: baked.center,
+    waterLevel: baked.waterLevel,
+    destroy() { try { texture.destroy(); } catch { /* gone with device */ } },
+  };
+}
+
+// ============================================================================
+// Baseline WebGPU 1.0 WGSL Compute Shaders (100% Firefox/wgpu Naga legal!)
+// ============================================================================
+
+const OCEAN_COMMON_WGSL = /* wgsl */`
+const PI_O: f32 = 3.14159265359;
+const TWO_PI_O: f32 = 6.28318530718;
+const G_O: f32 = 9.81;
+const ST_O: f32 = 7.4e-5;
+const LOOP_F: f32 = ${LOOP_SEC.toFixed(1)};
+const W0_O: f32 = 6.28318530718 / ${LOOP_SEC.toFixed(1)};
+
+fn cmul(a: vec2f, b: vec2f) -> vec2f {
+  return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+fn dispOmega(k: f32, depth: f32) -> f32 {
+  let kh = clamp(k * max(depth, 0.5), 0.001, 20.0);
+  return sqrt((G_O * k + ST_O * k * k * k) * tanh(kh));
+}
+
+fn pack2(a: vec2f, b: vec2f) -> vec2f {
+  return vec2f(a.x - b.y, a.y + b.x);
+}
+
+struct MidPair {
+  s0: vec4f,
+  s1: vec4f,
 };
 
-@group(0) @binding(0) var<uniform> u_oc: OceanParams;
-@group(0) @binding(1) var h0SrcTex: texture_2d<f32>;
-@group(0) @binding(2) var dstTexA: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(3) var dstTexB: texture_storage_2d<rgba16float, write>;
+fn packMid(a: vec4f, b: vec4f) -> vec4u {
+  return vec4u(pack2x16float(a.xy), pack2x16float(a.zw), pack2x16float(b.xy), pack2x16float(b.zw));
+}
+fn unpackMid0(m: vec4u) -> vec4f {
+  return vec4f(unpack2x16float(m.x), unpack2x16float(m.y));
+}
+fn unpackMid1(m: vec4u) -> vec4f {
+  return vec4f(unpack2x16float(m.z), unpack2x16float(m.w));
+}
+// 16x16 tiled midBuf addressing eliminates 4 KB stride bank conflicts during vertical column iFFT reads!
+fn midIndex(c: u32, x: u32, y: u32, n: u32) -> u32 {
+  let tiles = n >> 4u;
+  let tx = x >> 4u;
+  let ty = y >> 4u;
+  return (((c * tiles + ty) * tiles + tx) << 8u) | ((y & 15u) << 4u) | (x & 15u);
+}
+fn digitRev4(vIn: u32, pairs: u32) -> u32 {
+  var v = vIn;
+  var r = 0u;
+  for (var i: u32 = 0u; i < pairs; i++) {
+    r = (r << 2u) | (v & 3u);
+    v >>= 2u;
+  }
+  return r;
+}
+fn cmul4(w: vec2f, v: vec4f) -> vec4f {
+  return vec4f(cmul(w, v.xy), cmul(w, v.zw));
+}
+fn jmul4(v: vec4f) -> vec4f {
+  return vec4f(-v.y, v.x, -v.w, v.z);
+}
+`;
 
-const PI_O: f32 = 3.14159265;
-const TWO_PI_O: f32 = 6.28318531;
-const G_O: f32 = 9.81;
+// 1. 3-Cascade JONSWAP x TMA x Directional Spreading + Swell Initial Spectrum h0(k)
+export const OCEAN_SPECTRUM_WGSL = OCEAN_COMMON_WGSL + /* wgsl */`
+struct InitUniforms {
+  specA0: vec4f,    // scale, angle, spreadBlend, swell
+  specA1: vec4f,    // swellScale, swellAngle, spreadBlend, swellTightness
+  specB0: vec4f,    // alpha, peakOmega, gamma, shortWavesFade
+  specB1: vec4f,    // swellAlpha, swellPeakOmega, gamma, shortWavesFade
+  lengths: vec4f,   // L0, L1, L2, depth
+  cuts: vec4f,      // cut0, cut1, capFade, gridSizeF
+  dims: vec4u,      // gridSize, cascades, seed, pad
+};
 
-fn hash22(p: vec2u) -> vec2f {
-  var q = fract(vec3f(f32(p.x), f32(p.y), f32(p.x ^ p.y)) * vec3f(0.1031, 0.1030, 0.0973));
-  q += dot(q, q.yzx + 33.33);
-  return clamp(fract((q.xx + q.yz) * q.zy), vec2f(1e-5), vec2f(0.99999));
+@group(0) @binding(0) var<uniform> u: InitUniforms;
+@group(0) @binding(1) var<storage, read_write> h0Buf: array<vec4f>;
+
+fn pcg2d(vIn: vec2u) -> vec2u {
+  var v = vIn * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= v >> vec2u(16u);
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v ^= v >> vec2u(16u);
+  return v;
 }
 
-fn gauss2(p: vec2u) -> vec2f {
-  let u = hash22(p);
-  let r = sqrt(-2.0 * log(u.x));
-  let th = TWO_PI_O * u.y;
-  return vec2f(r * cos(th), r * sin(th));
+fn gauss(id: vec2u, c: u32) -> vec2f {
+  let h = pcg2d(id + vec2u(c * 7919u, c * 104729u) + vec2u(u.dims.z));
+  let u1 = clamp((f32(h.x) + 1.0) / 4294967296.0, 1e-30, 1.0);
+  let u2 = f32(h.y) / 4294967296.0;
+  let r = sqrt(max(-2.0 * log(u1), 0.0));
+  return r * vec2f(cos(TWO_PI_O * u2), sin(TWO_PI_O * u2));
 }
 
-fn jonswapTmaWgsl(omega: f32, fetch: f32, wind: f32, depth: f32) -> f32 {
-  if (omega <= 1e-4) { return 0.0; }
-  let u = max(wind, 0.5);
-  let f = max(fetch, 100.0);
-  let dimF = (G_O * f) / (u * u);
-  let alpha = 0.076 * pow(dimF, -0.22);
-  let omegaP = 22.0 * pow((G_O * G_O) / (u * f), 0.33333334);
-  let sigma = select(0.09, 0.07, omega <= omegaP);
-  let d = (omega - omegaP) / max(sigma * omegaP, 1e-4);
-  let r = exp(-0.5 * d * d);
-  let om4 = pow(omegaP / omega, 4.0);
-  let pm = (alpha * G_O * G_O / pow(omega, 5.0)) * exp(-1.25 * om4);
-  let sJ = pm * pow(3.3, r);
-  let omH = omega * sqrt(max(depth, 0.5) / G_O);
+fn jonswapTma(w: f32, a: vec4f, b: vec4f, depth: f32) -> f32 {
+  let wp = max(b.y, 1e-4);
+  let sigma = select(0.09, 0.07, w <= wp);
+  let diff = w - wp;
+  let r = exp(-(diff * diff) / max(2.0 * sigma * sigma * wp * wp, 1e-6));
+  let iw = 1.0 / max(w, 1e-4);
+  let q = wp * iw;
+  let iw2 = iw * iw;
+  let q2 = q * q;
+  let sJ = a.x * b.x * G_O * G_O * (iw2 * iw2 * iw) * exp(-1.25 * q2 * q2) * pow(max(b.z, 1e-5), r);
+  let omH = w * sqrt(max(depth, 0.5) / G_O);
   var phi: f32 = 1.0;
   if (omH <= 1.0) { phi = 0.5 * omH * omH; }
-  else if (omH < 2.0) { let q = 2.0 - omH; phi = 1.0 - 0.5 * q * q; }
+  else if (omH < 2.0) { let qh = 2.0 - omH; phi = 1.0 - 0.5 * qh * qh; }
   return max(sJ * phi, 0.0);
 }
 
-fn waveVec(coord: vec2u, n: u32, patchL: f32) -> vec2f {
-  let halfN = i32(n / 2u);
-  let m = vec2f(f32(i32(coord.x) - halfN), f32(i32(coord.y) - halfN));
-  return m * (TWO_PI_O / max(patchL, 1.0));
+fn dirNorm(s: f32) -> f32 {
+  let s2 = s * s; let s3 = s2 * s; let s4 = s3 * s;
+  if (s < 5.0) { return -0.000564 * s4 + 0.00776 * s3 - 0.044 * s2 + 0.192 * s + 0.163; }
+  return -4.80e-08 * s4 + 1.07e-05 * s3 - 9.53e-04 * s2 + 5.90e-02 * s + 3.93e-01;
 }
 
-fn dispersionOmega(kLen: f32, depth: f32) -> f32 {
-  let kh = clamp(kLen * max(depth, 0.5), 0.001, 20.0);
-  return sqrt(G_O * kLen * tanh(kh));
+fn directional(theta: f32, w: f32, a: vec4f, b: vec4f) -> f32 {
+  let x = max(w / max(b.y, 1e-4), 1e-6);
+  var s = select(6.97 * pow(x, 5.0), 9.77 * pow(x, -2.5), x > 1.0);
+  s += 16.0 * tanh(min(x, 20.0)) * a.w * a.w;
+  let t = theta - a.y;
+  let ct = cos(t);
+  let ch = max(abs(cos(0.5 * t)), 1e-7);
+  let c2s = dirNorm(s) * pow(ch, 2.0 * s);
+  return mix((2.0 / PI_O) * ct * ct, c2s, a.z);
 }
 
-fn cMul(a: vec2f, b: vec2f) -> vec2f {
-  return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+fn evalH0(id: vec2u, c: u32) -> vec2f {
+  let L = max(u.lengths[c], 0.5);
+  let dk = TWO_PI_O / L;
+  let halfN = u.cuts.w * 0.5;
+  let k = (vec2f(id) - vec2f(halfN)) * dk;
+  let kl = length(k);
+  var lo: f32 = 1e-4;
+  if (c == 1u) { lo = u.cuts.x; }
+  else if (c == 2u) { lo = u.cuts.y; }
+  var hi: f32 = 1e4;
+  if (c == 0u && u.dims.y > 1u) { hi = u.cuts.x; }
+  else if (c == 1u && u.dims.y > 2u) { hi = u.cuts.y; }
+  if (kl < lo || kl > hi) { return vec2f(0.0); }
+
+  let depth = u.lengths.w;
+  let w = dispOmega(kl, depth);
+  let dwdk = (G_O + 3.0 * ST_O * kl * kl) / max(2.0 * w, 1e-4);
+  let theta = atan2(k.y, k.x);
+  var S: f32 = 0.0;
+  if (u.specA0.x > 0.0) {
+    let fade = select(u.specB0.w, u.cuts.z, c == 2u);
+    S += jonswapTma(w, u.specA0, u.specB0, depth) * directional(theta, w, u.specA0, u.specB0) * exp(-fade * fade * kl * kl);
+  }
+  if (u.specA1.x > 0.0) {
+    let fade = select(u.specB1.w, u.cuts.z, c == 2u);
+    S += jonswapTma(w, u.specA1, u.specB1, depth) * directional(theta, w, u.specA1, u.specB1) * exp(-fade * fade * kl * kl);
+  }
+  return gauss(id, c) * sqrt(max(2.0 * S * dwdk / max(kl, 1e-5) * dk * dk, 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_ocean_h0(@builtin(global_invocation_id) gid: vec3u) {
-  let n = u_oc.gridSize;
-  if (gid.x >= n || gid.y >= n) { return; }
-
-  let k = waveVec(gid.xy, n, u_oc.patchSize);
-  let kLen = length(k);
-  if (kLen < 1e-4) {
-    textureStore(dstTexA, vec2i(gid.xy), vec4f(0.0));
-    return;
-  }
-
-  let omega = dispersionOmega(kLen, u_oc.depth);
-  let dk = TWO_PI_O / max(u_oc.patchSize, 1.0);
-  let dOmegaDk = max(0.5 * G_O / max(omega, 1e-4), 1e-4);
-  let sOmega = jonswapTmaWgsl(omega, u_oc.fetch, u_oc.windSpeed, u_oc.depth);
-  let wDir = normalize(u_oc.windDir);
-  let cosTheta = dot(k / kLen, wDir);
-  let spread = mix(0.15, 1.0, pow(max(cosTheta, 0.0), 2.0));
-  let amp = sqrt(max(2.0 * sOmega * dOmegaDk / max(kLen, 1e-4) * dk * dk * spread, 0.0));
-
-  let g1 = gauss2(gid.xy);
-  let conjCoord = vec2u((n - gid.x) % n, (n - gid.y) % n);
-  let g2 = gauss2(conjCoord + vec2u(17u, 53u));
-  let h0 = g1 * (amp * 0.70710678);
-  let h0Conj = vec2f(g2.x, -g2.y) * (amp * 0.70710678);
-  textureStore(dstTexA, vec2i(gid.xy), vec4f(h0, h0Conj));
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn cs_ocean_ht(@builtin(global_invocation_id) gid: vec3u) {
-  let n = u_oc.gridSize;
-  if (gid.x >= n || gid.y >= n) { return; }
-
-  let k = waveVec(gid.xy, n, u_oc.patchSize);
-  let kLen = length(k);
-  let h0Packed = textureLoad(h0SrcTex, vec2i(gid.xy), 0);
-  let h0 = h0Packed.xy;
-  let h0Conj = h0Packed.zw;
-
-  let omega = dispersionOmega(max(kLen, 1e-4), u_oc.depth);
-  let phase = omega * u_oc.time;
-  let ePos = vec2f(cos(phase), sin(phase));
-  let eNeg = vec2f(ePos.x, -ePos.y);
-  let ht = cMul(h0, ePos) + cMul(h0Conj, eNeg);
-
-  // Horizontal choppy displacement spectra: Dx = -i * (kx/|k|) * ht, Dz = -i * (kz/|k|) * ht
-  let invK = select(0.0, 1.0 / kLen, kLen > 1e-4);
-  let iHt = vec2f(-ht.y, ht.x);
-  let dxSpec = -iHt * (k.x * invK);
-  let dzSpec = -iHt * (k.y * invK);
-
-  // dstTexA = (ht.re, ht.im, dx.re, dx.im), dstTexB = (dz.re, dz.im, 0, 0)
-  textureStore(dstTexA, vec2i(gid.xy), vec4f(ht, dxSpec));
-  textureStore(dstTexB, vec2i(gid.xy), vec4f(dzSpec, vec2f(0.0)));
+  let n = u.dims.x;
+  if (gid.x >= n || gid.y >= n || gid.z >= u.dims.y) { return; }
+  let id = gid.xy;
+  let c = gid.z;
+  let mask = n - 1u;
+  let negId = vec2u((n - id.x) & mask, (n - id.y) & mask);
+  let a = evalH0(id, c);
+  let b = evalH0(negId, c);
+  let idx = (c * n + id.y) * n + id.x;
+  h0Buf[idx] = vec4f(a, b.x, -b.y);
 }
 `;
 
-// 2D Stockham radix-2 FFT compute pass in workgroup shared memory (8 KB total <= 16 KB WebGPU 1.0 limit!).
-// Processes two complex channels packed in vec4f(c0.re, c0.im, c1.re, c1.im) simultaneously!
-export const OCEAN_FFT_WGSL = `
-struct FftParams {
-  gridSize: u32,
-  log2Size: u32,
-  axis: u32,
-  pad0: u32,
+// 2. Shared-Memory LDS Radix-2 DIT iFFT (Horizontal Evolve+Rows & Vertical Cols+Pack)
+// 8 KB workgroup SRAM (<= 16 KB baseline WebGPU 1.0), supports N = 32, 64, 128, 256!
+const SIM_UNIFORMS_WGSL = /* wgsl */`
+struct SimUniforms {
+  lengths: vec4f,      // L0, L1, L2, depth
+  timeDtChopRec: vec4f,// time, dt, choppiness, foamRecovery
+  dims: vec4u,         // gridSize, log2Size, cascades, pad
 };
+`;
 
-@group(0) @binding(0) var<uniform> u_fft: FftParams;
-@group(0) @binding(1) var srcTex: texture_2d<f32>;
-@group(0) @binding(2) var dstTex: texture_storage_2d<rgba16float, write>;
+export const OCEAN_FFT_WGSL = OCEAN_COMMON_WGSL + SIM_UNIFORMS_WGSL + /* wgsl */`
+@group(0) @binding(0) var<uniform> u: SimUniforms;
+@group(0) @binding(1) var<storage, read> h0Buf: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> midBuf: array<vec4u>;
 
-// 256 * 16 B * 2 = 8192 B (8 KB <= 16 KB baseline WebGPU 1.0 limit).
-var<workgroup> pingBuf: array<vec4f, 256>;
-var<workgroup> pongBuf: array<vec4f, 256>;
+var<workgroup> shm0: array<vec4f, 256>;
+var<workgroup> shm1: array<vec4f, 256>;
 
-const TWO_PI_F: f32 = 6.28318531;
+fn evolveAt(x: u32, y: u32, c: u32, n: u32, invL: f32) -> MidPair {
+  let halfN = f32(n) * 0.5;
+  let k = vec2f(f32(x) - halfN, f32(y) - halfN) * (TWO_PI_O * invL);
+  let kl = length(k);
+  let ik = select(0.0, 1.0 / kl, kl > 1e-6);
+  let w = dispOmega(max(kl, 1e-6), u.lengths.w);
+  let ph = TWO_PI_O * fract(floor(w / W0_O) * (u.timeDtChopRec.x / LOOP_F));
+  let e = vec2f(cos(ph), sin(ph));
+  let h0 = h0Buf[(c * n + y) * n + x];
+  let h = cmul(h0.xy, e) + cmul(h0.zw, vec2f(e.x, -e.y));
+  let ih = vec2f(-h.y, h.x);
 
-fn cMulPair(v: vec4f, tw: vec2f) -> vec4f {
-  return vec4f(
-    v.x * tw.x - v.y * tw.y,
-    v.x * tw.y + v.y * tw.x,
-    v.z * tw.x - v.w * tw.y,
-    v.z * tw.y + v.w * tw.x
-  );
+  let dx = ih * (k.x * ik);
+  let dz = ih * (k.y * ik);
+  let dxdx = -h * (k.x * k.x * ik);
+  let dzdz = -h * (k.y * k.y * ik);
+  let dxdz = -h * (k.x * k.y * ik);
+  let dydx = ih * k.x;
+  let dydz = ih * k.y;
+  return MidPair(vec4f(pack2(dx, dz), pack2(h, dxdz)), vec4f(pack2(dydx, dydz), pack2(dxdx, dzdz)));
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn cs_ocean_fft(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  let n = min(u_fft.gridSize, 256u);
-  let idx = lid.x;
-  let line = wid.x;
-  let isActive = idx < n;
+@compute @workgroup_size(128, 1, 1)
+fn cs_ifft_rows(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let n = u.dims.x;
+  let halfN = n >> 1u;
+  let stages = u.dims.y;
+  let shift = 32u - stages;
+  let tid = lid.x;
+  let y = wid.y;
+  let c = wid.z;
+  let invL = 1.0 / max(u.lengths[c], 0.5);
 
-  if (isActive) {
-    let coord = select(vec2i(i32(line), i32(idx)), vec2i(i32(idx), i32(line)), u_fft.axis == 0u);
-    pingBuf[idx] = textureLoad(srcTex, coord, 0);
+  if (tid < halfN) {
+    let x0 = tid;
+    let x1 = tid + halfN;
+    let p0 = evolveAt(x0, y, c, n, invL);
+    let p1 = evolveAt(x1, y, c, n, invL);
+    let r0 = reverseBits(x0) >> shift;
+    let r1 = reverseBits(x1) >> shift;
+    shm0[r0] = p0.s0; shm1[r0] = p0.s1;
+    shm0[r1] = p1.s0; shm1[r1] = p1.s1;
   }
   workgroupBarrier();
 
-  var usePing = true;
-  let stages = min(u_fft.log2Size, 8u);
-  for (var s: u32 = 0u; s < stages; s++) {
-    let halfSpan = 1u << s;
-    let span = halfSpan << 1u;
-    if (isActive) {
-      let k = idx & (halfSpan - 1u);
-      let j = (idx - k) >> 1u;
-      let i0 = j + k;
-      let i1 = i0 + (n >> 1u);
-      let a = select(pongBuf[i0], pingBuf[i0], usePing);
-      let b = select(pongBuf[i1], pingBuf[i1], usePing);
-      let angle = TWO_PI_F * f32(k) / f32(span);
+  for (var stage: u32 = 0u; stage < stages; stage++) {
+    if (tid < halfN) {
+      let halfSize = 1u << stage;
+      let fullSize = halfSize << 1u;
+      let block = tid >> stage;
+      let k = tid & (halfSize - 1u);
+      let evenIdx = (block << (stage + 1u)) + k;
+      let oddIdx = evenIdx + halfSize;
+      let angle = TWO_PI_O * f32(k) / f32(fullSize);
       let tw = vec2f(cos(angle), sin(angle));
-      let t = cMulPair(b, tw);
-      let isUpper = (idx & halfSpan) != 0u;
-      let val = select(a + t, a - t, isUpper);
-      if (usePing) {
-        pongBuf[idx] = val;
-      } else {
-        pingBuf[idx] = val;
-      }
+
+      let e0 = shm0[evenIdx]; let o0 = shm0[oddIdx];
+      let t0 = vec4f(cmul(tw, o0.xy), cmul(tw, o0.zw));
+      shm0[evenIdx] = e0 + t0; shm0[oddIdx] = e0 - t0;
+
+      let e1 = shm1[evenIdx]; let o1 = shm1[oddIdx];
+      let t1 = vec4f(cmul(tw, o1.xy), cmul(tw, o1.zw));
+      shm1[evenIdx] = e1 + t1; shm1[oddIdx] = e1 - t1;
     }
     workgroupBarrier();
-    usePing = !usePing;
   }
 
-  if (isActive) {
-    let res = select(pongBuf[idx], pingBuf[idx], usePing);
-    let coord = select(vec2i(i32(line), i32(idx)), vec2i(i32(idx), i32(line)), u_fft.axis == 0u);
-    textureStore(dstTex, coord, res);
+  if (tid < halfN) {
+    midBuf[midIndex(c, tid, y, n)] = packMid(shm0[tid], shm1[tid]);
+    midBuf[midIndex(c, tid + halfN, y, n)] = packMid(shm0[tid + halfN], shm1[tid + halfN]);
+  }
+}
+
+// High-occupancy Radix-4 LDS Horizontal Evolve+iFFT (4 barriers instead of 8 at N=256, 25% fewer multiplies, 64 threads = 2 full warps!)
+@compute @workgroup_size(64, 1, 1)
+fn cs_ifft_rows_r4(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let n = u.dims.x;
+  let qN = n >> 2u;
+  let pairs = u.dims.y >> 1u;
+  let tid = lid.x;
+  let y = wid.y;
+  let c = wid.z;
+  let invL = 1.0 / max(u.lengths[c], 0.5);
+
+  if (tid < qN) {
+    let x0 = tid;
+    let x1 = tid + qN;
+    let x2 = tid + (qN << 1u);
+    let x3 = tid + qN * 3u;
+    let p0 = evolveAt(x0, y, c, n, invL);
+    let p1 = evolveAt(x1, y, c, n, invL);
+    let p2 = evolveAt(x2, y, c, n, invL);
+    let p3 = evolveAt(x3, y, c, n, invL);
+    let r0 = digitRev4(x0, pairs);
+    let r1 = digitRev4(x1, pairs);
+    let r2 = digitRev4(x2, pairs);
+    let r3 = digitRev4(x3, pairs);
+    shm0[r0] = p0.s0; shm1[r0] = p0.s1;
+    shm0[r1] = p1.s0; shm1[r1] = p1.s1;
+    shm0[r2] = p2.s0; shm1[r2] = p2.s1;
+    shm0[r3] = p3.s0; shm1[r3] = p3.s1;
+  }
+  workgroupBarrier();
+
+  for (var s: u32 = 0u; s < pairs; s++) {
+    if (tid < qN) {
+      let sh2 = s << 1u;
+      let m = 1u << sh2;
+      let full = m << 2u;
+      let block = tid >> sh2;
+      let k = tid & (m - 1u);
+      let base = (block << (sh2 + 2u)) + k;
+      let i0 = base; let i1 = base + m; let i2 = base + (m << 1u); let i3 = base + m * 3u;
+      let ang = TWO_PI_O * f32(k) / f32(full);
+      let w1 = vec2f(cos(ang), sin(ang));
+      let w2 = cmul(w1, w1);
+      let w3 = cmul(w2, w1);
+
+      let a0 = shm0[i0]; let a1 = cmul4(w1, shm0[i1]); let a2 = cmul4(w2, shm0[i2]); let a3 = cmul4(w3, shm0[i3]);
+      let t0 = a0 + a2; let t1 = a0 - a2; let t2 = a1 + a3; let jt3 = jmul4(a1 - a3);
+      shm0[i0] = t0 + t2; shm0[i1] = t1 + jt3; shm0[i2] = t0 - t2; shm0[i3] = t1 - jt3;
+
+      let b0 = shm1[i0]; let b1 = cmul4(w1, shm1[i1]); let b2 = cmul4(w2, shm1[i2]); let b3 = cmul4(w3, shm1[i3]);
+      let u0 = b0 + b2; let u1 = b0 - b2; let u2 = b1 + b3; let ju3 = jmul4(b1 - b3);
+      shm1[i0] = u0 + u2; shm1[i1] = u1 + ju3; shm1[i2] = u0 - u2; shm1[i3] = u1 - ju3;
+    }
+    workgroupBarrier();
+  }
+
+  if (tid < qN) {
+    let x0 = tid;
+    let x1 = tid + qN;
+    let x2 = tid + (qN << 1u);
+    let x3 = tid + qN * 3u;
+    midBuf[midIndex(c, x0, y, n)] = packMid(shm0[x0], shm1[x0]);
+    midBuf[midIndex(c, x1, y, n)] = packMid(shm0[x1], shm1[x1]);
+    midBuf[midIndex(c, x2, y, n)] = packMid(shm0[x2], shm1[x2]);
+    midBuf[midIndex(c, x3, y, n)] = packMid(shm0[x3], shm1[x3]);
   }
 }
 `;
 
-// Generates world displacement (Dx, Dy, Dz) + folding Jacobian foam & surface normal maps.
-export const OCEAN_DISPLACE_WGSL = `
-struct OceanParams {
-  gridSize: u32,
-  log2Size: u32,
-  patchSize: f32,
-  windSpeed: f32,
-  windDir: vec2f,
-  fetch: f32,
-  depth: f32,
-  time: f32,
-  choppiness: f32,
-  foamBias: f32,
-  stageAxis: u32,
+export const OCEAN_DISPLACE_WGSL = OCEAN_COMMON_WGSL + SIM_UNIFORMS_WGSL + /* wgsl */`
+@group(0) @binding(0) var<uniform> u: SimUniforms;
+@group(0) @binding(1) var<storage, read> midBuf: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> prevTurb: array<f32>;
+@group(0) @binding(3) var dispOut: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(4) var slopeOut: texture_storage_2d_array<rgba16float, write>;
+
+var<workgroup> shm0: array<vec4f, 256>;
+var<workgroup> shm1: array<vec4f, 256>;
+
+fn assembleAndStore(x: u32, y: u32, c: u32, n: u32, raw0: vec4f, raw1: vec4f) {
+  let sign = select(-1.0, 1.0, ((x + y) & 1u) == 0u);
+  let a = raw0 * sign; // Dx, Dz, Dy, Dxz
+  let b = raw1 * sign; // Dyx, Dyz, Dxx, Dzz
+  let lam = u.timeDtChopRec.z;
+  let dxx = lam * b.z;
+  let dzz = lam * b.w;
+  let dxz = lam * a.w;
+  let jac = (1.0 + dxx) * (1.0 + dzz) - dxz * dxz;
+  let slope = b.xy / max(vec2f(1.0 + dxx, 1.0 + dzz), vec2f(0.2));
+  // Column-major prevTurb indexing gives 100% coalesced contiguous warp reads/writes in cs_ifft_cols_pack!
+  let idx = (c * n + x) * n + y;
+  let prev = prevTurb[idx];
+  let turb = clamp(min(jac, prev + u.timeDtChopRec.y * u.timeDtChopRec.w / max(jac, 0.5)), -2.0, 2.0);
+  prevTurb[idx] = turb;
+
+  textureStore(dispOut, vec2u(x, y), c, vec4f(lam * a.x, a.z, lam * a.y, turb));
+  textureStore(slopeOut, vec2u(x, y), c, vec4f(slope, slope * slope));
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn cs_ifft_cols_pack(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let n = u.dims.x;
+  let halfN = n >> 1u;
+  let stages = u.dims.y;
+  let shift = 32u - stages;
+  let tid = lid.x;
+  let x = wid.y;
+  let c = wid.z;
+
+  if (tid < halfN) {
+    let y0 = tid;
+    let y1 = tid + halfN;
+    let pk0 = midBuf[midIndex(c, x, y0, n)];
+    let pk1 = midBuf[midIndex(c, x, y1, n)];
+    let r0 = reverseBits(y0) >> shift;
+    let r1 = reverseBits(y1) >> shift;
+    shm0[r0] = unpackMid0(pk0); shm1[r0] = unpackMid1(pk0);
+    shm0[r1] = unpackMid0(pk1); shm1[r1] = unpackMid1(pk1);
+  }
+  workgroupBarrier();
+
+  for (var stage: u32 = 0u; stage < stages; stage++) {
+    if (tid < halfN) {
+      let halfSize = 1u << stage;
+      let fullSize = halfSize << 1u;
+      let block = tid >> stage;
+      let k = tid & (halfSize - 1u);
+      let evenIdx = (block << (stage + 1u)) + k;
+      let oddIdx = evenIdx + halfSize;
+      let angle = TWO_PI_O * f32(k) / f32(fullSize);
+      let tw = vec2f(cos(angle), sin(angle));
+
+      let e0 = shm0[evenIdx]; let o0 = shm0[oddIdx];
+      let t0 = vec4f(cmul(tw, o0.xy), cmul(tw, o0.zw));
+      shm0[evenIdx] = e0 + t0; shm0[oddIdx] = e0 - t0;
+
+      let e1 = shm1[evenIdx]; let o1 = shm1[oddIdx];
+      let t1 = vec4f(cmul(tw, o1.xy), cmul(tw, o1.zw));
+      shm1[evenIdx] = e1 + t1; shm1[oddIdx] = e1 - t1;
+    }
+    workgroupBarrier();
+  }
+
+  if (tid < halfN) {
+    assembleAndStore(x, tid, c, n, shm0[tid], shm1[tid]);
+    assembleAndStore(x, tid + halfN, c, n, shm0[tid + halfN], shm1[tid + halfN]);
+  }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_ifft_cols_pack_r4(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let n = u.dims.x;
+  let qN = n >> 2u;
+  let pairs = u.dims.y >> 1u;
+  let tid = lid.x;
+  let x = wid.y;
+  let c = wid.z;
+
+  if (tid < qN) {
+    let y0 = tid;
+    let y1 = tid + qN;
+    let y2 = tid + (qN << 1u);
+    let y3 = tid + qN * 3u;
+    let pk0 = midBuf[midIndex(c, x, y0, n)];
+    let pk1 = midBuf[midIndex(c, x, y1, n)];
+    let pk2 = midBuf[midIndex(c, x, y2, n)];
+    let pk3 = midBuf[midIndex(c, x, y3, n)];
+    let r0 = digitRev4(y0, pairs);
+    let r1 = digitRev4(y1, pairs);
+    let r2 = digitRev4(y2, pairs);
+    let r3 = digitRev4(y3, pairs);
+    shm0[r0] = unpackMid0(pk0); shm1[r0] = unpackMid1(pk0);
+    shm0[r1] = unpackMid0(pk1); shm1[r1] = unpackMid1(pk1);
+    shm0[r2] = unpackMid0(pk2); shm1[r2] = unpackMid1(pk2);
+    shm0[r3] = unpackMid0(pk3); shm1[r3] = unpackMid1(pk3);
+  }
+  workgroupBarrier();
+
+  for (var s: u32 = 0u; s < pairs; s++) {
+    if (tid < qN) {
+      let sh2 = s << 1u;
+      let m = 1u << sh2;
+      let full = m << 2u;
+      let block = tid >> sh2;
+      let k = tid & (m - 1u);
+      let base = (block << (sh2 + 2u)) + k;
+      let i0 = base; let i1 = base + m; let i2 = base + (m << 1u); let i3 = base + m * 3u;
+      let ang = TWO_PI_O * f32(k) / f32(full);
+      let w1 = vec2f(cos(ang), sin(ang));
+      let w2 = cmul(w1, w1);
+      let w3 = cmul(w2, w1);
+
+      let a0 = shm0[i0]; let a1 = cmul4(w1, shm0[i1]); let a2 = cmul4(w2, shm0[i2]); let a3 = cmul4(w3, shm0[i3]);
+      let t0 = a0 + a2; let t1 = a0 - a2; let t2 = a1 + a3; let jt3 = jmul4(a1 - a3);
+      shm0[i0] = t0 + t2; shm0[i1] = t1 + jt3; shm0[i2] = t0 - t2; shm0[i3] = t1 - jt3;
+
+      let b0 = shm1[i0]; let b1 = cmul4(w1, shm1[i1]); let b2 = cmul4(w2, shm1[i2]); let b3 = cmul4(w3, shm1[i3]);
+      let u0 = b0 + b2; let u1 = b0 - b2; let u2 = b1 + b3; let ju3 = jmul4(b1 - b3);
+      shm1[i0] = u0 + u2; shm1[i1] = u1 + ju3; shm1[i2] = u0 - u2; shm1[i3] = u1 - ju3;
+    }
+    workgroupBarrier();
+  }
+
+  if (tid < qN) {
+    let y0 = tid;
+    let y1 = tid + qN;
+    let y2 = tid + (qN << 1u);
+    let y3 = tid + qN * 3u;
+    assembleAndStore(x, y0, c, n, shm0[y0], shm1[y0]);
+    assembleAndStore(x, y1, c, n, shm0[y1], shm1[y1]);
+    assembleAndStore(x, y2, c, n, shm0[y2], shm1[y2]);
+    assembleAndStore(x, y3, c, n, shm0[y3], shm1[y3]);
+  }
+}
+`;
+
+// 3. 4-Level LDS Pyramid Mip Generator for texture_2d_array<rgba16float> (exact LEAN second moments!)
+// Strictly <= 4 write-only storage textures & 5.3 KB workgroup SRAM (<= 16 KB baseline WebGPU 1.0).
+const LEAN_MIPS_ARRAY_WGSL = /* wgsl */`
+struct MipCfg {
+  dstW: u32,
+  dstH: u32,
+  levels: u32,
+  pad: u32,
 };
 
-@group(0) @binding(0) var<uniform> u_oc: OceanParams;
-@group(0) @binding(1) var fftTexA: texture_2d<f32>;
-@group(0) @binding(2) var fftTexB: texture_2d<f32>;
-@group(0) @binding(3) var dstDispTex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(4) var dstNormalFoamTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(0) var<uniform> u_mip: MipCfg;
+@group(0) @binding(1) var srcTex: texture_2d_array<f32>;
+@group(0) @binding(2) var dst0: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(3) var dst1: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(4) var dst2: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(5) var dst3: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(6) var linSmp: sampler;
 
-fn dispAt(p: vec2i, n: i32, chop: f32) -> vec3f {
-  let w = vec2i((p.x + n) % n, (p.y + n) % n);
-  let signFlip = select(-1.0, 1.0, ((w.x + w.y) & 1) == 0);
-  let a = textureLoad(fftTexA, w, 0);
-  let b = textureLoad(fftTexB, w, 0);
-  return vec3f(a.z * chop, a.x, b.x * chop) * signFlip;
+var<workgroup> sh0: array<vec4f, 256>;
+var<workgroup> sh1: array<vec4f, 64>;
+var<workgroup> sh2: array<vec4f, 16>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_lean_mips(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let c = wid.z;
+  let ci = i32(c);
+  let lx = lid.x;
+  let ly = lid.y;
+  let coord0 = wid.xy * 16u + lid.xy;
+
+  var v0 = vec4f(0.0);
+  if (coord0.x < u_mip.dstW && coord0.y < u_mip.dstH) {
+    // 1 single hardware bilinear fetch equals exact 2x2 box filter on power-of-2 mips (4x fewer texture ops!)
+    let uv = (vec2f(coord0) + vec2f(0.5)) / vec2f(f32(u_mip.dstW), f32(u_mip.dstH));
+    v0 = textureSampleLevel(srcTex, linSmp, uv, ci, 0.0);
+    textureStore(dst0, coord0, c, v0);
+  }
+  sh0[ly * 16u + lx] = v0;
+  workgroupBarrier();
+
+  if (u_mip.levels > 1u && lx < 8u && ly < 8u) {
+    let c1 = wid.xy * 8u + vec2u(lx, ly);
+    let w1 = max(1u, u_mip.dstW >> 1u);
+    let h1 = max(1u, u_mip.dstH >> 1u);
+    var v1 = vec4f(0.0);
+    if (c1.x < w1 && c1.y < h1) {
+      let i00 = (ly * 2u) * 16u + (lx * 2u);
+      v1 = 0.25 * (sh0[i00] + sh0[i00 + 1u] + sh0[i00 + 16u] + sh0[i00 + 17u]);
+      textureStore(dst1, c1, c, v1);
+    }
+    sh1[ly * 8u + lx] = v1;
+  }
+  workgroupBarrier();
+
+  if (u_mip.levels > 2u && lx < 4u && ly < 4u) {
+    let c2 = wid.xy * 4u + vec2u(lx, ly);
+    let w2 = max(1u, u_mip.dstW >> 2u);
+    let h2 = max(1u, u_mip.dstH >> 2u);
+    var v2 = vec4f(0.0);
+    if (c2.x < w2 && c2.y < h2) {
+      let i00 = (ly * 2u) * 8u + (lx * 2u);
+      v2 = 0.25 * (sh1[i00] + sh1[i00 + 1u] + sh1[i00 + 8u] + sh1[i00 + 9u]);
+      textureStore(dst2, c2, c, v2);
+    }
+    sh2[ly * 4u + lx] = v2;
+  }
+  workgroupBarrier();
+
+  if (u_mip.levels > 3u && lx < 2u && ly < 2u) {
+    let c3 = wid.xy * 2u + vec2u(lx, ly);
+    let w3 = max(1u, u_mip.dstW >> 3u);
+    let h3 = max(1u, u_mip.dstH >> 3u);
+    if (c3.x < w3 && c3.y < h3) {
+      let i00 = (ly * 2u) * 4u + (lx * 2u);
+      let v3 = 0.25 * (sh2[i00] + sh2[i00 + 1u] + sh2[i00 + 4u] + sh2[i00 + 5u]);
+      textureStore(dst3, c3, c, v3);
+    }
+  }
+}
+`;
+
+// 4. Wave-Refracted Dual-Scale Caustic Flux Compute Pass (256x256 rgba16float, 100% WebGPU 1.0 legal!)
+// R = shallow focused caustic web (cascade 2, d=1.5m), G = mid caustic web (cascade 2, d=4.2m),
+// B = macro rolling sun-band caustics (cascade 1, d=8.0m), A = chromatic convergence magnitude.
+const CAUSTIC_FLUX_WGSL = /* wgsl */`
+struct CausticUniforms {
+  sunDirAndScale: vec4f, // xyz = unit sunDir, w = causticScale
+  lengthsAndN: vec4f,    // x = L0, y = L1, z = L2, w = slopeSizeF
+  dims: vec4u,           // causticSize, cascades, pad0, pad1
+};
+
+@group(0) @binding(0) var<uniform> u_c: CausticUniforms;
+@group(0) @binding(1) var slopeArray: texture_2d_array<f32>;
+@group(0) @binding(2) var causticOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var linSmp: sampler;
+
+fn sampleSlopeWrap(uv: vec2f, layer: i32, mip: f32) -> vec2f {
+  return textureSampleLevel(slopeArray, linSmp, uv, layer, mip).xy;
+}
+
+fn refrDisp(s: vec2f, sunDir: vec3f, rfOff: vec2f, depthOverL: f32) -> vec2f {
+  let n = normalize(vec3f(-s.x, 1.0, -s.y));
+  let r = refract(-sunDir, n, 0.75);
+  return (r.xz / max(-r.y, 0.14) - rfOff) * depthOverL;
+}
+
+fn evalCausticSlice(uv: vec2f, layer: i32, mip: i32, L: f32, depth: f32, sunDir: vec3f, rfOff: vec2f) -> f32 {
+  let mipF = f32(mip);
+  let dOverL = depth / max(L, 0.5);
+  let s0 = sampleSlopeWrap(uv, layer, mipF);
+  let off0 = clamp(refrDisp(s0, sunDir, rfOff, dOverL), vec2f(-0.18), vec2f(0.18));
+  let uvSrc = uv - off0;
+
+  let dimF = max(f32(textureDimensions(slopeArray, mip).x), 8.0);
+  let eps = 1.0 / dimF;
+  // 3-tap forward-difference Jacobian (40% fewer texture fetches vs 5-tap central with identical caustic sharpness!)
+  let dC = refrDisp(sampleSlopeWrap(uvSrc, layer, mipF), sunDir, rfOff, dOverL);
+  let dR = refrDisp(sampleSlopeWrap(uvSrc + vec2f(eps, 0.0), layer, mipF), sunDir, rfOff, dOverL);
+  let dU = refrDisp(sampleSlopeWrap(uvSrc + vec2f(0.0, eps), layer, mipF), sunDir, rfOff, dOverL);
+  let jx = (dR - dC) * dimF;
+  let jy = (dU - dC) * dimF;
+  let detJ = (1.0 + jx.x) * (1.0 + jy.y) - jx.y * jy.x;
+  let flux = 1.18 / (abs(detJ) + 0.18);
+  return clamp(pow(flux, 1.25), 0.12, 6.5);
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn cs_ocean_displace(@builtin(global_invocation_id) gid: vec3u) {
-  let n = u_oc.gridSize;
-  if (gid.x >= n || gid.y >= n) { return; }
+fn cs_caustic_flux(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = u_c.dims.x;
+  if (gid.x >= sz || gid.y >= sz) { return; }
+  let uv = (vec2f(gid.xy) + vec2f(0.5)) / f32(sz);
+  var sunDir = u_c.sunDirAndScale.xyz;
+  let sl = length(sunDir);
+  sunDir = select(vec3f(0.35, 0.78, 0.52), sunDir / max(sl, 1e-5), sl > 1e-4);
+  if (sunDir.y < 0.08) { sunDir = normalize(vec3f(sunDir.x, 0.08, sunDir.z)); }
+  let rf = refract(-sunDir, vec3f(0.0, 1.0, 0.0), 0.75);
+  let rfOff = rf.xz / max(-rf.y, 0.14);
 
-  let ni = i32(n);
-  let p = vec2i(gid.xy);
-  let chop = u_oc.choppiness;
-  let cellLen = max(u_oc.patchSize / f32(n), 0.01);
-  let inv2Cell = 0.5 / cellLen;
+  let fineLayer = i32(min(2u, u_c.dims.y - 1u));
+  let macroLayer = i32(min(1u, u_c.dims.y - 1u));
+  let fineL = select(u_c.lengthsAndN.x, select(u_c.lengthsAndN.y, u_c.lengthsAndN.z, u_c.dims.y >= 3u), u_c.dims.y >= 2u);
+  let macroL = select(u_c.lengthsAndN.x, u_c.lengthsAndN.y, u_c.dims.y >= 2u);
 
-  let c = dispAt(p, ni, chop);
-  let dL = dispAt(p - vec2i(1, 0), ni, chop);
-  let dR = dispAt(p + vec2i(1, 0), ni, chop);
-  let dD = dispAt(p - vec2i(0, 1), ni, chop);
-  let dU = dispAt(p + vec2i(0, 1), ni, chop);
-
-  let dDxDx = (dR.x - dL.x) * inv2Cell;
-  let dDzDz = (dU.z - dD.z) * inv2Cell;
-  let dDxDz = (dU.x - dD.x) * inv2Cell;
-  let dDzDx = (dR.z - dL.z) * inv2Cell;
-  let jacobian = (1.0 + dDxDx) * (1.0 + dDzDz) - dDxDz * dDzDx;
-  let foam = clamp(1.0 - jacobian + u_oc.foamBias, 0.0, 1.0);
-
-  let tangentX = vec3f(2.0 * cellLen + (dR.x - dL.x), dR.y - dL.y, dR.z - dL.z);
-  let tangentZ = vec3f(dU.x - dD.x, dU.y - dD.y, 2.0 * cellLen + (dU.z - dD.z));
-  let nrm = normalize(cross(tangentZ, tangentX));
-
-  textureStore(dstDispTex, p, vec4f(c, jacobian));
-  textureStore(dstNormalFoamTex, p, vec4f(nrm * 0.5 + 0.5, foam));
+  let cShallow = evalCausticSlice(uv, fineLayer, 0, fineL, 1.55, sunDir, rfOff);
+  let cMid = evalCausticSlice(uv, fineLayer, 1, fineL, 4.2, sunDir, rfOff);
+  let cDeep = evalCausticSlice(uv, macroLayer, 1, macroL, 8.5, sunDir, rfOff);
+  let dispMag = clamp(abs(cShallow - cMid) * 0.35, 0.0, 1.0);
+  textureStore(causticOut, gid.xy, vec4f(cShallow, cMid, cDeep, dispMag));
 }
 `;
+
+// 5. 4-Level LDS Mip Generator for 2D rgba16float Caustic Texture (<= 4 storage textures!)
+const CAUSTIC_MIPS_2D_WGSL = /* wgsl */`
+struct MipCfg2D {
+  dstW: u32,
+  dstH: u32,
+  levels: u32,
+  pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> u_m: MipCfg2D;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var dst0: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var dst1: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var dst2: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var dst3: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var linSmp: sampler;
+
+var<workgroup> sh0: array<vec4f, 256>;
+var<workgroup> sh1: array<vec4f, 64>;
+var<workgroup> sh2: array<vec4f, 16>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_caustic_mips(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let lx = lid.x; let ly = lid.y;
+  let coord0 = wid.xy * 16u + lid.xy;
+  var v0 = vec4f(0.0);
+  if (coord0.x < u_m.dstW && coord0.y < u_m.dstH) {
+    let uv = (vec2f(coord0) + vec2f(0.5)) / vec2f(f32(u_m.dstW), f32(u_m.dstH));
+    v0 = textureSampleLevel(srcTex, linSmp, uv, 0.0);
+    textureStore(dst0, coord0, v0);
+  }
+  sh0[ly * 16u + lx] = v0;
+  workgroupBarrier();
+
+  if (u_m.levels > 1u && lx < 8u && ly < 8u) {
+    let c1 = wid.xy * 8u + vec2u(lx, ly);
+    var v1 = vec4f(0.0);
+    if (c1.x < max(1u, u_m.dstW >> 1u) && c1.y < max(1u, u_m.dstH >> 1u)) {
+      let i00 = (ly * 2u) * 16u + (lx * 2u);
+      v1 = 0.25 * (sh0[i00] + sh0[i00 + 1u] + sh0[i00 + 16u] + sh0[i00 + 17u]);
+      textureStore(dst1, c1, v1);
+    }
+    sh1[ly * 8u + lx] = v1;
+  }
+  workgroupBarrier();
+
+  if (u_m.levels > 2u && lx < 4u && ly < 4u) {
+    let c2 = wid.xy * 4u + vec2u(lx, ly);
+    var v2 = vec4f(0.0);
+    if (c2.x < max(1u, u_m.dstW >> 2u) && c2.y < max(1u, u_m.dstH >> 2u)) {
+      let i00 = (ly * 2u) * 8u + (lx * 2u);
+      v2 = 0.25 * (sh1[i00] + sh1[i00 + 1u] + sh1[i00 + 8u] + sh1[i00 + 9u]);
+      textureStore(dst2, c2, v2);
+    }
+    sh2[ly * 4u + lx] = v2;
+  }
+  workgroupBarrier();
+
+  if (u_m.levels > 3u && lx < 2u && ly < 2u) {
+    let c3 = wid.xy * 2u + vec2u(lx, ly);
+    if (c3.x < max(1u, u_m.dstW >> 3u) && c3.y < max(1u, u_m.dstH >> 3u)) {
+      let i00 = (ly * 2u) * 4u + (lx * 2u);
+      let v3 = 0.25 * (sh2[i00] + sh2[i00 + 1u] + sh2[i00 + 4u] + sh2[i00 + 5u]);
+      textureStore(dst3, c3, v3);
+    }
+  }
+}
+`;
+
+// 6. One-Time GPU-Baked 512x512 rgba8unorm Tileable Voronoi Cellular Foam Texture + Mips
+// R = cellular lace + bubbles, G = cauliflower billow height, BA = analytical billow gradient
+const BAKE_FOAM_WGSL = /* wgsl */`
+@group(0) @binding(0) var foamOut: texture_storage_2d<rgba8unorm, write>;
+
+fn glslMod2(a: vec2f, b: f32) -> vec2f { return a - b * floor(a / b); }
+fn hash22f(p: vec2f) -> vec2f {
+  var p3 = fract(vec3f(p.x, p.y, p.x) * vec3f(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + vec3f(33.33));
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+fn voronoi(p: vec2f, period: f32) -> vec2f {
+  let i = floor(p); let f = fract(p);
+  var f1: f32 = 8.0; var f2: f32 = 8.0;
+  for (var y: i32 = -1; y <= 1; y++) {
+    for (var x: i32 = -1; x <= 1; x++) {
+      let g = vec2f(f32(x), f32(y));
+      let o = hash22f(glslMod2(i + g, period));
+      let d = length(g + o - f);
+      if (d < f1) { f2 = f1; f1 = d; }
+      else if (d < f2) { f2 = d; }
+    }
+  }
+  return vec2f(f1, f2);
+}
+fn billow(uv: vec2f) -> f32 {
+  let a = voronoi(uv * 7.0 + vec2f(0.3), 7.0);
+  let b = voronoi(uv * 17.0 + vec2f(0.7), 17.0);
+  let c = voronoi(uv * 41.0 + vec2f(0.1), 41.0);
+  return 0.50 * sqrt(clamp((a.y - a.x) * 2.2, 0.0, 1.0))
+       + 0.32 * sqrt(clamp((b.y - b.x) * 2.2, 0.0, 1.0))
+       + 0.18 * sqrt(clamp((c.y - c.x) * 2.2, 0.0, 1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_bake_foam(@builtin(global_invocation_id) gid: vec3u) {
+  let dim = textureDimensions(foamOut);
+  if (gid.x >= dim.x || gid.y >= dim.y) { return; }
+  let uv = (vec2f(gid.xy) + vec2f(0.5)) / vec2f(dim);
+  let a = voronoi(uv * 9.0, 9.0);
+  let b = voronoi(uv * 23.0 + vec2f(0.5), 23.0);
+  let c = voronoi(uv * 61.0, 61.0);
+  let lace = 1.0 - smoothstep(0.0, 0.22, a.y - a.x);
+  let fine = 1.0 - smoothstep(0.0, 0.16, b.y - b.x);
+  let bubbles = 1.0 - smoothstep(0.15, 0.55, c.x);
+  let v = lace * 0.55 + fine * 0.30 + bubbles * 0.25 + (1.0 - a.x) * 0.25;
+  let e = 1.0 / 1024.0;
+  let g = vec2f(
+    billow(uv + vec2f(e, 0.0)) - billow(uv - vec2f(e, 0.0)),
+    billow(uv + vec2f(0.0, e)) - billow(uv - vec2f(0.0, e)),
+  ) / (2.0 * e);
+  textureStore(foamOut, gid.xy, vec4f(clamp(v * 0.85, 0.0, 1.0), billow(uv), clamp(vec2f(0.5) + g / 64.0, vec2f(0.0), vec2f(1.0))));
+}
+`;
+
+const FOAM_MIPS_WGSL = /* wgsl */`
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var dstTex: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8, 1)
+fn cs_foam_mip(@builtin(global_invocation_id) gid: vec3u) {
+  let d = textureDimensions(dstTex);
+  if (gid.x >= d.x || gid.y >= d.y) { return; }
+  let p = vec2i(gid.xy) * 2;
+  let avg = 0.25 * (
+    textureLoad(srcTex, p + vec2i(0, 0), 0) + textureLoad(srcTex, p + vec2i(1, 0), 0) +
+    textureLoad(srcTex, p + vec2i(0, 1), 0) + textureLoad(srcTex, p + vec2i(1, 1), 0)
+  );
+  textureStore(dstTex, gid.xy, avg);
+}
+`;
+
+// ============================================================================
+// OceanIfftSimulation — Multi-Cascade Live GPU Compute Ocean Engine
+// ============================================================================
 
 export class OceanIfftSimulation {
   constructor(device, opts = {}) {
     this.device = device;
     this.disposed = false;
-    const rawSize = opts.size ?? 128;
+
+    const rawSize = opts.size ?? opts.resolution ?? 256;
     const log2Size = Math.max(5, Math.min(8, Math.round(Math.log2(rawSize))));
     this.size = 1 << log2Size;
     this.log2Size = log2Size;
-    this.patchSize = opts.patchSize ?? 100.0;
-    this.windSpeed = opts.windSpeed ?? 10.0;
-    this.windDir = opts.windDir ? [...opts.windDir] : [0.86, 0.51];
-    this.fetch = opts.fetch ?? 100000.0;
-    this.depth = opts.depth ?? 200.0;
-    this.choppiness = opts.choppiness ?? 1.2;
-    this.foamBias = opts.foamBias ?? 0.22;
+    this.mipCount = log2Size + 1;
+    // Displacement array only needs mips 0..4 (256->16, 1 single 4-level LDS mip dispatch!); slope array keeps full 9 mips for topMip LEAN variance.
+    this.dispMipCount = Math.min(this.mipCount, 5);
+    this.cascades = Math.max(1, Math.min(3, Math.round(opts.cascades ?? 3)));
+    // 128x128 caustics (3.6 cm/texel over L2=4.7m) + 5 mips (1 single 4-level LDS mip dispatch!) cuts caustic GPU cost ~19x with identical crisp webs.
+    this.causticSize = Math.min(128, Math.max(64, this.size));
+    this.causticMips = Math.min(5, Math.round(Math.log2(this.causticSize)) + 1);
+
+    // Default physical sea state (coprime 3-cascade lengths)
+    const defaultL = opts.cascadeLengths?.length >= this.cascades
+      ? opts.cascadeLengths.slice(0, this.cascades).map(Number)
+      : opts.patchSize != null
+        ? [Number(opts.patchSize), Number(opts.patchSize) * 0.155, Number(opts.patchSize) * 0.025].slice(0, this.cascades)
+        : DEFAULT_CASCADE_LENGTHS.slice(0, this.cascades);
+    while (defaultL.length < 3) defaultL.push(DEFAULT_CASCADE_LENGTHS[defaultL.length]);
+    this.cascadeLengths = defaultL;
+    this.patchSize = this.cascadeLengths[0];
+
+    this.windSpeed = 9.5;
+    this.windAngle = dirToAngle([0.86, 0.51]);
+    this.windDir = angleToVec2(this.windAngle);
+    this.fetch = 120000;
+    this.depth = 200;
+    this.swellScale = 0.55;
+    this.swellWindSpeed = 7.0;
+    this.swellAngle = dirToAngle([-0.25, 0.97]);
+    this.swellDir = angleToVec2(this.swellAngle);
+    this.swellFetch = 800000;
+    this.spreadBlend = 0.82;
+    this.gamma = 3.3;
+    this.shortWavesFade = 0.03;
+    this.capillaryFade = 0.05;
+    this.waveScale = 1.0;
+    this.choppiness = 1.05;
+    this.foamBias = 0.42;
+    this.foamScale = 2.6;
+    this.foamRecovery = 0.65;
+    this.foamTint = [0.92, 0.96, 0.98];
+    this.waterLevel = 0.0;
+    this.waterLevelOverride = null;
+    this.absorption = [0.42, 0.125, 0.055];
+    this.scatterColor = [0.015, 0.14, 0.18];
+    this.sssStrength = 1.15;
+    this.causticStrength = 1.35;
+    this.causticScale = 1.0;
+    this.refractStrength = 0.045;
+    this.roughness = 0.025;
+    this.glintStrength = 0.75;
+    this.shoreFoamBand = 2.8;
+    this.shoreWaveAmp = 0.35;
+    this.shoreWetness = 1.2;
+    this.underwaterFogDensity = 1.0;
+    this.godRayStrength = 0.75;
+    this.clipmapLock = true;
+    this.seed = 1337;
+    this.timeScale = 1.0;
+
+    this._lastTime = 0;
+    this._shoreInfo = { center: [0, 0], extent: 0, hasShore: false };
+    this._waterUniDirty = true;
+    this._lastWaterKey = '';
+    this._lastCausticKey = '';
     this.h0Dirty = true;
+    this.foamDirty = true;
+    this._resources = [];
 
-    // Uniform slots: 0 = ocean params, 1 = fft horiz, 2 = fft vert.
-    this.uniBuf = device.createBuffer({ size: STRIDE * 3, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.uniData = new ArrayBuffer(STRIDE * 3);
-
-    const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
-    const mk = () => device.createTexture({ size: [this.size, this.size, 1], format: 'rgba16float', usage: STO });
-    this.h0Tex = mk();
-    this.htTexA = mk();
-    this.htTexB = mk();
-    this.fftMidA = mk();
-    this.fftMidB = mk();
-    this.fftOutA = mk();
-    this.fftOutB = mk();
-    this.dispTex = mk();
-    this.normalFoamTex = mk();
-
-    this.h0View = this.h0Tex.createView({ dimension: '2d' });
-    this.htViewA = this.htTexA.createView({ dimension: '2d' });
-    this.htViewB = this.htTexB.createView({ dimension: '2d' });
-    this.fftMidViewA = this.fftMidA.createView({ dimension: '2d' });
-    this.fftMidViewB = this.fftMidB.createView({ dimension: '2d' });
-    this.fftOutViewA = this.fftOutA.createView({ dimension: '2d' });
-    this.fftOutViewB = this.fftOutB.createView({ dimension: '2d' });
-    this.dispView = this.dispTex.createView({ dimension: '2d' });
-    this.normalFoamView = this.normalFoamTex.createView({ dimension: '2d' });
-
-    const C = GPUShaderStage.COMPUTE;
-    const sto2d = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
-    this.bglSpec = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 2, visibility: C, ...sto2d },
-        { binding: 3, visibility: C, ...sto2d },
-      ],
-    });
-    this.bglFft = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 2, visibility: C, ...sto2d },
-      ],
-    });
-    this.bglDisp = device.createBindGroupLayout({
-      entries: [
-        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
-        { binding: 1, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 2, visibility: C, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 3, visibility: C, ...sto2d },
-        { binding: 4, visibility: C, ...sto2d },
-      ],
-    });
-
-    const specMod = device.createShaderModule({ code: OCEAN_SPECTRUM_WGSL });
-    const specLayout = device.createPipelineLayout({ bindGroupLayouts: [this.bglSpec] });
-    this.pH0 = device.createComputePipeline({ layout: specLayout, compute: { module: specMod, entryPoint: 'cs_ocean_h0' } });
-    this.pHt = device.createComputePipeline({ layout: specLayout, compute: { module: specMod, entryPoint: 'cs_ocean_ht' } });
-    this.pFft = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.bglFft] }),
-      compute: { module: device.createShaderModule({ code: OCEAN_FFT_WGSL }), entryPoint: 'cs_ocean_fft' },
-    });
-    this.pDisp = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.bglDisp] }),
-      compute: { module: device.createShaderModule({ code: OCEAN_DISPLACE_WGSL }), entryPoint: 'cs_ocean_displace' },
-    });
-
-    this.bgH0 = device.createBindGroup({
-      layout: this.bglSpec,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 48 } },
-        { binding: 1, resource: this.htViewA },
-        { binding: 2, resource: this.h0View },
-        { binding: 3, resource: this.htViewB },
-      ],
-    });
-    this.bgHt = device.createBindGroup({
-      layout: this.bglSpec,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 48 } },
-        { binding: 1, resource: this.h0View },
-        { binding: 2, resource: this.htViewA },
-        { binding: 3, resource: this.htViewB },
-      ],
-    });
-    const mkFftBg = (slot, srcV, dstV) => device.createBindGroup({
-      layout: this.bglFft,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: slot * STRIDE, size: 16 } },
-        { binding: 1, resource: srcV },
-        { binding: 2, resource: dstV },
-      ],
-    });
-    this.bgFftHA = mkFftBg(1, this.htViewA, this.fftMidViewA);
-    this.bgFftVA = mkFftBg(2, this.fftMidViewA, this.fftOutViewA);
-    this.bgFftHB = mkFftBg(1, this.htViewB, this.fftMidViewB);
-    this.bgFftVB = mkFftBg(2, this.fftMidViewB, this.fftOutViewB);
-    this.bgDisp = device.createBindGroup({
-      layout: this.bglDisp,
-      entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 48 } },
-        { binding: 1, resource: this.fftOutViewA },
-        { binding: 2, resource: this.fftOutViewB },
-        { binding: 3, resource: this.dispView },
-        { binding: 4, resource: this.normalFoamView },
-      ],
-    });
+    this._initGpu();
+    this.configure(opts);
   }
 
-  invalidateSpectrum() {
-    this.h0Dirty = true;
+  _track(res) { this._resources.push(res); return res; }
+
+  _initGpu() {
+    const d = this.device, N = this.size, C = this.cascades;
+    const UNI = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    const STO_BUF = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const STO_TEX = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+
+    // Uniform buffers
+    this.initUniBuf = this._track(d.createBuffer({ size: 112, usage: UNI }));
+    this.simUniBuf = this._track(d.createBuffer({ size: 48, usage: UNI }));
+    this.causticUniBuf = this._track(d.createBuffer({ size: 48, usage: UNI }));
+    this.waterUniBuf = this._track(d.createBuffer({ size: WATER_UNIFORM_BYTES, usage: UNI }));
+    this.waterUniData = new ArrayBuffer(WATER_UNIFORM_BYTES);
+    this._wF = new Float32Array(this.waterUniData);
+    this._wU = new Uint32Array(this.waterUniData);
+    this._initData = new ArrayBuffer(112);
+    this._initF = new Float32Array(this._initData);
+    this._initU = new Uint32Array(this._initData);
+    this._simData = new ArrayBuffer(48);
+    this._simF = new Float32Array(this._simData);
+    this._simU = new Uint32Array(this._simData);
+    this._causticData = new ArrayBuffer(48);
+    this._causticF = new Float32Array(this._causticData);
+    this._causticU = new Uint32Array(this._causticData);
+
+    // Storage buffers (h0, f16-packed 16B/cell midBuf fits in L2 cache!, persistent Jacobian turbulence initialized to 1.0)
+    const cells = C * N * N;
+    this.h0Buf = this._track(d.createBuffer({ size: cells * 16, usage: STO_BUF }));
+    this.midBuf = this._track(d.createBuffer({ size: cells * 16, usage: GPUBufferUsage.STORAGE }));
+    this.prevTurbBuf = this._track(d.createBuffer({ size: cells * 4, usage: STO_BUF }));
+    const initTurb = new Float32Array(cells);
+    initTurb.fill(1.0);
+    d.queue.writeBuffer(this.prevTurbBuf, 0, initTurb);
+
+    // 3-cascade rgba16float texture_2d_array (5 mips disp, 9 mips slope at 256)
+    this.dispArray = this._track(d.createTexture({ size: [N, N, C], mipLevelCount: this.dispMipCount, format: 'rgba16float', usage: STO_TEX }));
+    this.slopeArray = this._track(d.createTexture({ size: [N, N, C], mipLevelCount: this.mipCount, format: 'rgba16float', usage: STO_TEX }));
+    this.dispView = this.dispArray.createView({ dimension: '2d-array', baseMipLevel: 0, mipLevelCount: this.dispMipCount, baseArrayLayer: 0, arrayLayerCount: C });
+    this.slopeView = this.slopeArray.createView({ dimension: '2d-array', baseMipLevel: 0, mipLevelCount: this.mipCount, baseArrayLayer: 0, arrayLayerCount: C });
+    // Legacy compatibility alias
+    this.normalFoamView = this.slopeView;
+
+    // 256x256 rgba16float caustic flux texture + full mip chain
+    this.causticTex = this._track(d.createTexture({ size: [this.causticSize, this.causticSize, 1], mipLevelCount: this.causticMips, format: 'rgba16float', usage: STO_TEX }));
+    this.causticView = this.causticTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: this.causticMips });
+
+    // 512x512 rgba8unorm Voronoi cellular foam texture + 10 mips
+    this.foamSize = 512;
+    this.foamMips = 10;
+    this.foamTex = this._track(d.createTexture({ size: [this.foamSize, this.foamSize, 1], mipLevelCount: this.foamMips, format: 'rgba8unorm', usage: STO_TEX }));
+    this.foamView = this.foamTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: this.foamMips });
+
+    // Samplers (4x aniso + analytical LEAN slope-variance mips halving grazing-angle rgba16float bandwidth)
+    this.linSmp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+    this.anisoSmp = d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 4 });
+
+    // Compute layouts & pipelines
+    const CS = GPUShaderStage.COMPUTE;
+    const uB = { buffer: { type: 'uniform' } }, rB = { buffer: { type: 'read-only-storage' } }, rwB = { buffer: { type: 'storage' } };
+    const tArr = { texture: { sampleType: 'float', viewDimension: '2d-array' } };
+    const t2d = { texture: { sampleType: 'float', viewDimension: '2d' } };
+    const smp = { sampler: { type: 'filtering' } };
+    const sArr = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d-array' } };
+    const s2d16 = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
+    const s2d8 = { storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' } };
+    const mkBgl = (entries) => d.createBindGroupLayout({ entries: entries.map((sp, binding) => ({ binding, visibility: CS, ...sp })) });
+    const mkPipe = (bgl, code, entryPoint) => d.createComputePipeline({
+      layout: d.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      compute: { module: d.createShaderModule({ code }), entryPoint },
+    });
+
+    this.bglH0 = mkBgl([uB, rwB]);
+    this.bglRows = mkBgl([uB, rB, rwB]);
+    this.bglCols = mkBgl([uB, rB, rwB, sArr, sArr]);
+    this.bglLeanMip = mkBgl([uB, tArr, sArr, sArr, sArr, sArr, smp]);
+    this.bglCaustic = mkBgl([uB, tArr, s2d16, smp]);
+    this.bglCausticMip = mkBgl([uB, t2d, s2d16, s2d16, s2d16, s2d16, smp]);
+    this.bglFoamBake = mkBgl([s2d8]);
+    this.bglFoamMip = mkBgl([t2d, s2d8]);
+
+    this._useRadix4 = (this.log2Size & 1) === 0;
+    this.pH0 = mkPipe(this.bglH0, OCEAN_SPECTRUM_WGSL, 'cs_ocean_h0');
+    this.pRows = mkPipe(this.bglRows, OCEAN_FFT_WGSL, this._useRadix4 ? 'cs_ifft_rows_r4' : 'cs_ifft_rows');
+    this.pCols = mkPipe(this.bglCols, OCEAN_DISPLACE_WGSL, this._useRadix4 ? 'cs_ifft_cols_pack_r4' : 'cs_ifft_cols_pack');
+    this.pLeanMip = mkPipe(this.bglLeanMip, LEAN_MIPS_ARRAY_WGSL, 'cs_lean_mips');
+    this.pCaustic = mkPipe(this.bglCaustic, CAUSTIC_FLUX_WGSL, 'cs_caustic_flux');
+    this.pCausticMip = mkPipe(this.bglCausticMip, CAUSTIC_MIPS_2D_WGSL, 'cs_caustic_mips');
+    this.pFoamBake = mkPipe(this.bglFoamBake, BAKE_FOAM_WGSL, 'cs_bake_foam');
+    this.pFoamMip = mkPipe(this.bglFoamMip, FOAM_MIPS_WGSL, 'cs_foam_mip');
+
+    const mkBg = (layout, resources) => d.createBindGroup({ layout, entries: resources.map((resource, binding) => ({ binding, resource })) });
+    this.bgH0 = mkBg(this.bglH0, [{ buffer: this.initUniBuf }, { buffer: this.h0Buf }]);
+    this.bgRows = mkBg(this.bglRows, [{ buffer: this.simUniBuf }, { buffer: this.h0Buf }, { buffer: this.midBuf }]);
+
+    const dispMips = Array.from({ length: this.dispMipCount }, (_, m) => this.dispArray.createView({ dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: C }));
+    const slopeMips = Array.from({ length: this.mipCount }, (_, m) => this.slopeArray.createView({ dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: C }));
+    this.bgCols = mkBg(this.bglCols, [{ buffer: this.simUniBuf }, { buffer: this.midBuf }, { buffer: this.prevTurbBuf }, dispMips[0], slopeMips[0]]);
+
+    // Distinct 1x1xC & 1x1 dummy storage views prevent WebGPU writable subresource aliasing on tail mip dispatches!
+    const dummyArrViews = [0, 1, 2].map(() => this._track(d.createTexture({ size: [1, 1, C], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING })).createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: C }));
+    const dummy2dViews = [0, 1, 2].map(() => this._track(d.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING })).createView({ dimension: '2d' }));
+
+    // Build 4-level LDS mip steps: dispArray needs only step 0 (mips 1..4), slopeArray builds full mips 1..8!
+    const mipSteps = [];
+    for (let m = 1; m < this.mipCount; m += 4) mipSteps.push(m);
+    const mipUniData = new Uint32Array(mipSteps.length * 64);
+    mipSteps.forEach((m, si) => {
+      const dw = Math.max(1, N >> m), dh = Math.max(1, N >> m);
+      const cnt = Math.min(4, this.mipCount - m);
+      mipUniData.set([dw, dh, cnt, 0], si * 64);
+    });
+    this.leanMipUniBuf = this._track(d.createBuffer({ size: Math.max(256, mipUniData.byteLength), usage: UNI }));
+    d.queue.writeBuffer(this.leanMipUniBuf, 0, mipUniData);
+    this._leanMipSteps = mipSteps.map((m, si) => {
+      const dw = Math.max(1, N >> m), dh = Math.max(1, N >> m);
+      const uni = { buffer: this.leanMipUniBuf, offset: si * 256, size: 16 };
+      const bindFor = (views, count) => mkBg(this.bglLeanMip, [
+        uni, views[m - 1],
+        views[m],
+        m + 1 < count ? views[m + 1] : dummyArrViews[0],
+        m + 2 < count ? views[m + 2] : dummyArrViews[1],
+        m + 3 < count ? views[m + 3] : dummyArrViews[2],
+        this.linSmp,
+      ]);
+      return {
+        wgX: Math.ceil(dw / 16),
+        wgY: Math.ceil(dh / 16),
+        dispBg: m < this.dispMipCount ? bindFor(dispMips, this.dispMipCount) : null,
+        slopeBg: bindFor(slopeMips, this.mipCount),
+      };
+    });
+
+    // Caustic flux (hardware linear sampling!) + single 4-level LDS mip step (mips 1..4)
+    const cMips = Array.from({ length: this.causticMips }, (_, m) => this.causticTex.createView({ dimension: '2d', baseMipLevel: m, mipLevelCount: 1 }));
+    this.bgCaustic = mkBg(this.bglCaustic, [{ buffer: this.causticUniBuf }, this.slopeView, cMips[0], this.linSmp]);
+    const cSteps = [];
+    for (let m = 1; m < this.causticMips; m += 4) cSteps.push(m);
+    const cMipData = new Uint32Array(cSteps.length * 64);
+    cSteps.forEach((m, si) => {
+      const dw = Math.max(1, this.causticSize >> m);
+      cMipData.set([dw, dw, Math.min(4, this.causticMips - m), 0], si * 64);
+    });
+    this.causticMipUniBuf = this._track(d.createBuffer({ size: Math.max(256, cMipData.byteLength), usage: UNI }));
+    d.queue.writeBuffer(this.causticMipUniBuf, 0, cMipData);
+    this._causticMipSteps = cSteps.map((m, si) => {
+      const dw = Math.max(1, this.causticSize >> m);
+      return {
+        wgX: Math.ceil(dw / 16), wgY: Math.ceil(dw / 16),
+        bg: mkBg(this.bglCausticMip, [
+          { buffer: this.causticMipUniBuf, offset: si * 256, size: 16 },
+          cMips[m - 1], cMips[m],
+          m + 1 < this.causticMips ? cMips[m + 1] : dummy2dViews[0],
+          m + 2 < this.causticMips ? cMips[m + 2] : dummy2dViews[1],
+          m + 3 < this.causticMips ? cMips[m + 3] : dummy2dViews[2],
+          this.linSmp,
+        ]),
+      };
+    });
+
+    // Foam bake + 10-mip chain (dispatched once on first update!)
+    const foamMips = Array.from({ length: this.foamMips }, (_, m) => this.foamTex.createView({ dimension: '2d', baseMipLevel: m, mipLevelCount: 1 }));
+    this.bgFoamBake = mkBg(this.bglFoamBake, [foamMips[0]]);
+    this._foamMipSteps = [];
+    for (let m = 1; m < this.foamMips; m++) {
+      const dw = Math.max(1, this.foamSize >> m);
+      this._foamMipSteps.push({ wg: Math.ceil(dw / 8), bg: mkBg(this.bglFoamMip, [foamMips[m - 1], foamMips[m]]) });
+    }
   }
 
-  update(encoder, timeSec = 0) {
+  /** Update spectrum and/or optical settings in place without reallocating GPU textures! */
+  configure(opts = {}) {
+    if (!opts || typeof opts !== 'object') return this;
+    let specChanged = false;
+    const setSpec = (k, v) => { if (v !== undefined && this[k] !== v) { this[k] = v; specChanged = true; } };
+
+    if (Array.isArray(opts.cascadeLengths) && opts.cascadeLengths.length >= 1) {
+      for (let i = 0; i < 3; i++) {
+        const v = Number(opts.cascadeLengths[i] ?? this.cascadeLengths[i]);
+        if (Number.isFinite(v) && v > 0 && Math.abs(this.cascadeLengths[i] - v) > 1e-5) {
+          this.cascadeLengths[i] = v;
+          specChanged = true;
+        }
+      }
+      this.patchSize = this.cascadeLengths[0];
+    } else if (opts.patchSize != null) {
+      const p0 = Math.max(1, Number(opts.patchSize));
+      if (Math.abs(this.cascadeLengths[0] - p0) > 1e-5) {
+        this.cascadeLengths = [p0, p0 * 0.155, p0 * 0.025];
+        this.patchSize = p0;
+        specChanged = true;
+      }
+    }
+
+    if (opts.windSpeed != null) setSpec('windSpeed', Math.max(0.4, Number(opts.windSpeed)));
+    if (opts.windDir !== undefined || opts.windDirection !== undefined) {
+      const a = dirToAngle(opts.windDir ?? opts.windDirection, this.windDir);
+      if (Math.abs(a - this.windAngle) > 1e-4) { this.windAngle = a; this.windDir = angleToVec2(a); specChanged = true; }
+    }
+    if (opts.fetch != null) setSpec('fetch', Math.max(200, Number(opts.fetch)));
+    if (opts.fetchKm != null) setSpec('fetch', Math.max(200, Number(opts.fetchKm) * 1000));
+    if (opts.depth != null) setSpec('depth', Math.max(0.5, Number(opts.depth)));
+    if (opts.swellScale != null) setSpec('swellScale', Math.max(0, Number(opts.swellScale)));
+    if (opts.swellWindSpeed != null) setSpec('swellWindSpeed', Math.max(0.4, Number(opts.swellWindSpeed)));
+    if (opts.swellDir !== undefined || opts.swellDirection !== undefined) {
+      const a = dirToAngle(opts.swellDir ?? opts.swellDirection, this.swellDir);
+      if (Math.abs(a - this.swellAngle) > 1e-4) { this.swellAngle = a; this.swellDir = angleToVec2(a); specChanged = true; }
+    }
+    if (opts.swellFetch != null) setSpec('swellFetch', Math.max(200, Number(opts.swellFetch)));
+    if (opts.spreadBlend != null) setSpec('spreadBlend', Math.max(0, Math.min(1, Number(opts.spreadBlend))));
+    if (opts.gamma != null) setSpec('gamma', Math.max(1.0, Math.min(7.0, Number(opts.gamma))));
+    if (opts.waveScale != null) setSpec('waveScale', Math.max(0, Number(opts.waveScale)));
+    if (opts.shortWavesFade != null) setSpec('shortWavesFade', Math.max(0, Number(opts.shortWavesFade)));
+    if (opts.capillaryFade != null) setSpec('capillaryFade', Math.max(0, Number(opts.capillaryFade)));
+    if (opts.seed != null) setSpec('seed', Number(opts.seed) >>> 0);
+
+    // Pure optical / dynamic parameters (zero spectrum re-bake!)
+    if (opts.choppiness != null) this.choppiness = Math.max(0, Math.min(2.2, Number(opts.choppiness)));
+    if (opts.foamBias != null) this.foamBias = Number(opts.foamBias);
+    if (opts.foamScale != null) this.foamScale = Math.max(0, Number(opts.foamScale));
+    if (opts.foamRecovery != null) this.foamRecovery = Math.max(0.05, Number(opts.foamRecovery));
+    if (Array.isArray(opts.foamTint) && opts.foamTint.length >= 3) this.foamTint = opts.foamTint.slice(0, 3).map(Number);
+    if (opts.waterLevel !== undefined) {
+      this.waterLevelOverride = opts.waterLevel === null ? null : Number(opts.waterLevel);
+      if (this.waterLevelOverride != null) this.waterLevel = this.waterLevelOverride;
+    }
+    if (Array.isArray(opts.absorption) && opts.absorption.length >= 3) this.absorption = opts.absorption.slice(0, 3).map((v) => Math.max(0.001, Number(v)));
+    if (Array.isArray(opts.scatterColor) && opts.scatterColor.length >= 3) this.scatterColor = opts.scatterColor.slice(0, 3).map((v) => Math.max(0, Number(v)));
+    if (opts.sssStrength != null) this.sssStrength = Math.max(0, Number(opts.sssStrength));
+    if (opts.causticStrength != null) this.causticStrength = Math.max(0, Number(opts.causticStrength));
+    if (opts.causticScale != null) this.causticScale = Math.max(0.1, Number(opts.causticScale));
+    if (opts.refractStrength != null) this.refractStrength = Math.max(0, Number(opts.refractStrength));
+    if (opts.roughness != null) this.roughness = Math.max(0.005, Math.min(0.5, Number(opts.roughness)));
+    if (opts.glintStrength != null) this.glintStrength = Math.max(0, Number(opts.glintStrength));
+    if (opts.shoreFoamBand != null) this.shoreFoamBand = Math.max(0, Number(opts.shoreFoamBand));
+    if (opts.shoreWaveAmp != null) this.shoreWaveAmp = Math.max(0, Number(opts.shoreWaveAmp));
+    if (opts.shoreWetness !== undefined) this.shoreWetness = opts.shoreWetness === false ? 0 : (opts.shoreWetness === true ? 1.2 : Math.max(0, Number(opts.shoreWetness)));
+    if (opts.underwaterFogDensity != null) this.underwaterFogDensity = Math.max(0.05, Number(opts.underwaterFogDensity));
+    if (opts.godRayStrength != null) this.godRayStrength = Math.max(0, Number(opts.godRayStrength));
+    if (opts.clipmapLock !== undefined) this.clipmapLock = Boolean(opts.clipmapLock);
+    if (opts.timeScale != null) this.timeScale = Math.max(0, Number(opts.timeScale));
+
+    if (specChanged) this.h0Dirty = true;
+    this._waterUniDirty = true;
+    this.writeWaterUniforms();
+    return this;
+  }
+
+  setShoreInfo(info) {
+    if (!info) { this._shoreInfo = { center: [0, 0], extent: 0, hasShore: false }; this._waterUniDirty = true; return; }
+    this._shoreInfo = { center: info.center ? [...info.center] : [0, 0], extent: Number(info.extent) || 0, hasShore: Number(info.extent) > 0 };
+    this._waterUniDirty = true;
+    this.writeWaterUniforms();
+  }
+
+  invalidateSpectrum() { this.h0Dirty = true; }
+
+  writeWaterUniforms(envCtx = null) {
+    if (this.disposed) return;
+    const f = this._wF, u = this._wU;
+    const rte = envCtx?.rteOrigin ?? [0, 0, 0];
+    const wl = this.waterLevelOverride != null ? (this.waterLevelOverride - rte[1]) : (envCtx?.waterLevel ?? this.waterLevel);
+    const key = `${wl.toFixed(4)}:${rte[0].toFixed(2)},${rte[2].toFixed(2)}`;
+    if (!this._waterUniDirty && key === this._lastWaterKey) return;
+    this._waterUniDirty = false;
+    this._lastWaterKey = key;
+    const windSpd = this.windSpeed;
+    f[0] = this.cascadeLengths[0]; f[1] = this.cascadeLengths[1]; f[2] = this.cascadeLengths[2]; f[3] = this.size;
+    f[4] = wl; f[5] = this.choppiness; f[6] = this.shoreWaveAmp; f[7] = this.shoreFoamBand;
+    f[8] = this.absorption[0]; f[9] = this.absorption[1]; f[10] = this.absorption[2]; f[11] = this.underwaterFogDensity;
+    f[12] = this.scatterColor[0]; f[13] = this.scatterColor[1]; f[14] = this.scatterColor[2]; f[15] = this.sssStrength;
+    f[16] = this.foamBias; f[17] = this.foamScale; f[18] = this.glintStrength; f[19] = this.causticStrength;
+    f[20] = this.foamTint[0]; f[21] = this.foamTint[1]; f[22] = this.foamTint[2]; f[23] = this.causticScale;
+    f[24] = this.roughness; f[25] = this.refractStrength; f[26] = this.godRayStrength; f[27] = this.clipmapLock ? 1.0 : 0.0;
+    const sh = this._shoreInfo;
+    f[28] = sh.center[0] - rte[0]; f[29] = sh.center[1] - rte[2];
+    f[30] = sh.hasShore ? 1.0 / sh.extent : 0.0; f[31] = sh.hasShore ? 1.0 : 0.0;
+    f[32] = this.swellDir[0]; f[33] = this.swellDir[1]; f[34] = windSpd; f[35] = this.timeScale;
+    u[36] = 1; u[37] = this.cascades; u[38] = this.log2Size; u[39] = 0;
+    this.device.queue.writeBuffer(this.waterUniBuf, 0, this.waterUniData);
+  }
+
+  _writeInitUniforms() {
+    const f = this._initF, u = this._initU;
+    const j0 = jonswapCoeff(this.windSpeed, this.fetch);
+    const j1 = jonswapCoeff(this.swellWindSpeed, this.swellFetch);
+    const [L0, L1, L2] = this.cascadeLengths;
+    const cut0 = Math.min((Math.PI * 0.45 * this.size) / L0, (TWO_PI * 3.0) / L1);
+    const cut1 = Math.min((Math.PI * 0.45 * this.size) / L1, (TWO_PI * 3.0) / L2);
+
+    f[0] = this.waveScale; f[1] = this.windAngle; f[2] = this.spreadBlend; f[3] = 0.25;
+    f[4] = this.swellScale * this.waveScale; f[5] = this.swellAngle; f[6] = this.spreadBlend; f[7] = 1.0;
+    f[8] = j0.alpha; f[9] = j0.peakOmega; f[10] = this.gamma; f[11] = this.shortWavesFade;
+    f[12] = j1.alpha; f[13] = j1.peakOmega; f[14] = this.gamma; f[15] = this.shortWavesFade;
+    f[16] = L0; f[17] = L1; f[18] = L2; f[19] = this.depth;
+    f[20] = cut0; f[21] = cut1; f[22] = this.capillaryFade; f[23] = this.size;
+    u[24] = this.size; u[25] = this.cascades; u[26] = this.seed >>> 0; u[27] = 0;
+    this.device.queue.writeBuffer(this.initUniBuf, 0, this._initData);
+  }
+
+  /**
+   * Advance the 3-cascade GPU iFFT ocean simulation, LEAN mipmaps, one-time Voronoi foam bake,
+   * and live refracted caustic flux inside `encoder` (call BEFORE renderHdrPath!).
+   */
+  update(encoder, timeSec = 0, dtSec = null, envCtx = null) {
     if (this.disposed) return null;
-    const u0 = new Uint32Array(this.uniData, 0, 12);
-    const f0 = new Float32Array(this.uniData, 0, 12);
-    u0[0] = this.size; u0[1] = this.log2Size;
-    f0[2] = this.patchSize; f0[3] = this.windSpeed;
-    f0[4] = this.windDir[0]; f0[5] = this.windDir[1];
-    f0[6] = this.fetch; f0[7] = this.depth;
-    f0[8] = timeSec; f0[9] = this.choppiness;
-    f0[10] = this.foamBias; u0[11] = 0;
+    const dt = dtSec != null ? Math.max(0.0005, Math.min(0.05, Number(dtSec))) : Math.max(0.001, Math.min(0.05, Math.abs(timeSec - this._lastTime) || (1 / 60)));
+    this._lastTime = timeSec;
+    const simTime = timeSec * this.timeScale;
 
-    const uH = new Uint32Array(this.uniData, STRIDE, 4);
-    uH[0] = this.size; uH[1] = this.log2Size; uH[2] = 0; uH[3] = 0;
-    const uV = new Uint32Array(this.uniData, STRIDE * 2, 4);
-    uV[0] = this.size; uV[1] = this.log2Size; uV[2] = 1; uV[3] = 0;
-    this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
+    this.writeWaterUniforms(envCtx);
+
+    const sf = this._simF, su = this._simU;
+    sf[0] = this.cascadeLengths[0]; sf[1] = this.cascadeLengths[1]; sf[2] = this.cascadeLengths[2]; sf[3] = this.depth;
+    sf[4] = simTime; sf[5] = dt; sf[6] = this.choppiness; sf[7] = this.foamRecovery;
+    su[8] = this.size; su[9] = this.log2Size; su[10] = this.cascades; su[11] = 0;
+    this.device.queue.writeBuffer(this.simUniBuf, 0, this._simData);
+
+    const runCaustics = this.causticStrength > 0.001;
+    if (runCaustics) {
+      const sunDir = envCtx?.sunDir ?? [0.4, 0.72, 0.56];
+      const cKey = `${sunDir[0].toFixed(4)},${sunDir[1].toFixed(4)},${sunDir[2].toFixed(4)}:${this.causticScale.toFixed(3)}:${this.cascadeLengths[0]},${this.cascadeLengths[1]},${this.cascadeLengths[2]}`;
+      if (cKey !== this._lastCausticKey) {
+        this._lastCausticKey = cKey;
+        const cf = this._causticF, cu = this._causticU;
+        cf[0] = sunDir[0]; cf[1] = sunDir[1]; cf[2] = sunDir[2]; cf[3] = this.causticScale;
+        cf[4] = this.cascadeLengths[0]; cf[5] = this.cascadeLengths[1]; cf[6] = this.cascadeLengths[2]; cf[7] = this.size;
+        cu[8] = this.causticSize; cu[9] = this.cascades; cu[10] = 0; cu[11] = 0;
+        this.device.queue.writeBuffer(this.causticUniBuf, 0, this._causticData);
+      }
+    }
 
     const pass = encoder.beginComputePass();
     const g8 = Math.ceil(this.size / 8);
+
+    // One-time GPU Voronoi foam bake + 10-level mip chain
+    if (this.foamDirty) {
+      pass.setPipeline(this.pFoamBake);
+      pass.setBindGroup(0, this.bgFoamBake);
+      pass.dispatchWorkgroups(this.foamSize / 8, this.foamSize / 8, 1);
+      pass.setPipeline(this.pFoamMip);
+      for (const st of this._foamMipSteps) {
+        pass.setBindGroup(0, st.bg);
+        pass.dispatchWorkgroups(st.wg, st.wg, 1);
+      }
+      this.foamDirty = false;
+    }
+
+    // Recompute initial JONSWAP x TMA x Swell h0(k) only when spectral params change
     if (this.h0Dirty) {
+      this._writeInitUniforms();
       pass.setPipeline(this.pH0);
       pass.setBindGroup(0, this.bgH0);
-      pass.dispatchWorkgroups(g8, g8, 1);
+      pass.dispatchWorkgroups(g8, g8, this.cascades);
       this.h0Dirty = false;
     }
 
-    pass.setPipeline(this.pHt);
-    pass.setBindGroup(0, this.bgHt);
-    pass.dispatchWorkgroups(g8, g8, 1);
+    // 1. Evolve h(k,t) + Horizontal LDS 256-pt radix-2 iFFT across all cascades
+    pass.setPipeline(this.pRows);
+    pass.setBindGroup(0, this.bgRows);
+    pass.dispatchWorkgroups(1, this.size, this.cascades);
 
-    pass.setPipeline(this.pFft);
-    pass.setBindGroup(0, this.bgFftHA);
-    pass.dispatchWorkgroups(this.size, 1, 1);
-    pass.setBindGroup(0, this.bgFftVA);
-    pass.dispatchWorkgroups(this.size, 1, 1);
-    pass.setBindGroup(0, this.bgFftHB);
-    pass.dispatchWorkgroups(this.size, 1, 1);
-    pass.setBindGroup(0, this.bgFftVB);
-    pass.dispatchWorkgroups(this.size, 1, 1);
+    // 2. Vertical LDS 256-pt radix-2 iFFT + Jacobian foam + LEAN slope/variance pack
+    pass.setPipeline(this.pCols);
+    pass.setBindGroup(0, this.bgCols);
+    pass.dispatchWorkgroups(1, this.size, this.cascades);
 
-    pass.setPipeline(this.pDisp);
-    pass.setBindGroup(0, this.bgDisp);
-    pass.dispatchWorkgroups(g8, g8, 1);
+    // 3. 4-level LDS pyramid mipmaps preserving exact LEAN second moments (disp: 1 dispatch mips 1..4; slope: full mips 1..8!)
+    pass.setPipeline(this.pLeanMip);
+    for (const st of this._leanMipSteps) {
+      if (st.dispBg) {
+        pass.setBindGroup(0, st.dispBg);
+        pass.dispatchWorkgroups(st.wgX, st.wgY, this.cascades);
+      }
+      pass.setBindGroup(0, st.slopeBg);
+      pass.dispatchWorkgroups(st.wgX, st.wgY, this.cascades);
+    }
+
+    // 4. Live wave-refracted dual-scale caustic flux (hardware linear filter, 128^2) + single 4-level LDS mip dispatch!
+    if (runCaustics) {
+      pass.setPipeline(this.pCaustic);
+      pass.setBindGroup(0, this.bgCaustic);
+      const cg = Math.ceil(this.causticSize / 8);
+      pass.dispatchWorkgroups(cg, cg, 1);
+
+      pass.setPipeline(this.pCausticMip);
+      for (const st of this._causticMipSteps) {
+        pass.setBindGroup(0, st.bg);
+        pass.dispatchWorkgroups(st.wgX, st.wgY, 1);
+      }
+    }
     pass.end();
 
     return {
       displacementView: this.dispView,
-      normalFoamView: this.normalFoamView,
+      slopeView: this.slopeView,
+      normalFoamView: this.slopeView,
+      foamView: this.foamView,
+      causticView: this.causticView,
       size: this.size,
-      patchSize: this.patchSize,
+      cascades: this.cascades,
+      patchSize: this.cascadeLengths[0],
+      cascadeLengths: this.cascadeLengths,
     };
+  }
+
+  /**
+   * Zero-stall CPU preview of the live 2D JONSWAP/TMA/Swell directional spectrum for HUD PiP display.
+   * Writes an RGBA8 heatmap (deep navy -> cyan -> luminous gold peak) into `outRgba` (size * size * 4).
+   */
+  sampleSpectrumPreview(outRgba, res = 64, time = this._lastTime, cascade = 0) {
+    const n = Math.max(8, Math.min(256, res | 0));
+    const c = Math.max(0, Math.min(this.cascades - 1, cascade | 0));
+    const L = this.cascadeLengths[c] ?? 187.0;
+    const jPeak = jonswapCoeff(this.windSpeed, this.fetch);
+    const kPeak = Math.max(0.02, (jPeak.peakOmega * jPeak.peakOmega) / G_ACCEL);
+    // Adaptive wavenumber zoom centered on 3.2 * kPeak so both calm 4.5 m/s lagoons and 20 m/s gales fill the polar plot crisply!
+    const kMax = Math.max(kPeak * 3.2, (TWO_PI / L) * 14.0);
+    const half = n * 0.5;
+    const invHalf = 1.0 / Math.max(half, 1.0);
+    const w0x = this.windDir[0], w0z = this.windDir[1];
+    const s0x = this.swellDir[0], s0z = this.swellDir[1];
+    const t = time * this.timeScale;
+    const normGain = 1.0 / Math.max(0.015, jonswapSpectrum(jPeak.peakOmega, this.fetch, this.windSpeed, this.depth));
+
+    for (let iy = 0; iy < n; iy++) {
+      const kz = (iy - half + 0.5) * invHalf * kMax;
+      for (let ix = 0; ix < n; ix++) {
+        const kx = (ix - half + 0.5) * invHalf * kMax;
+        const kl = Math.hypot(kx, kz);
+        let energy = 0;
+        if (kl > 1e-4) {
+          const om = Math.sqrt((G_ACCEL * kl + SIGMA_RHO * kl * kl * kl) * Math.tanh(Math.min(kl * this.depth, 20)));
+          const sW = jonswapSpectrum(om, this.fetch, this.windSpeed, this.depth);
+          const sS = this.swellScale > 0 ? jonswapSpectrum(om, this.swellFetch, this.swellWindSpeed, this.depth) * this.swellScale : 0;
+          const dw = Math.max(0, (kx * w0x + kz * w0z) / kl);
+          const ds = Math.max(0, (kx * s0x + kz * s0z) / kl);
+          const dirW = 0.08 + 0.92 * Math.pow(dw, 3);
+          const dirS = 0.06 + 0.94 * Math.pow(ds, 6);
+          const raw = (sW * dirW + sS * dirS) * normGain * 3.4;
+          const phasePulse = 0.84 + 0.16 * Math.cos(om * t + (ix * 0.25 + iy * 0.35));
+          energy = Math.min(1, Math.log1p(raw * phasePulse) / 1.65);
+        }
+        // Scientific oceanography colormap: midnight navy -> teal -> electric cyan -> sunlit gold
+        const o = (iy * n + ix) * 4;
+        const r = energy < 0.52 ? 5 + energy * 34 : 23 + (energy - 0.52) / 0.48 * 232;
+        const g = energy < 0.48 ? 16 + energy * 395 : 206 + (energy - 0.48) * 88;
+        const b = energy < 0.42 ? 36 + energy * 455 : 227 - (energy - 0.42) * 145;
+        outRgba[o] = Math.max(0, Math.min(255, r | 0));
+        outRgba[o + 1] = Math.max(0, Math.min(255, g | 0));
+        outRgba[o + 2] = Math.max(0, Math.min(255, b | 0));
+        outRgba[o + 3] = 255;
+      }
+    }
   }
 
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const r of [
-      this.h0Tex, this.htTexA, this.htTexB,
-      this.fftMidA, this.fftMidB, this.fftOutA, this.fftOutB,
-      this.dispTex, this.normalFoamTex, this.uniBuf,
-    ]) {
-      try { r?.destroy(); } catch { /* gone with device */ }
+    for (const r of this._resources) {
+      try { r?.destroy?.(); } catch { /* gone with device */ }
     }
+    this._resources.length = 0;
   }
 }

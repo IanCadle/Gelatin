@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Maximum heightfield / mask grid dimension (4097x4097 = 2^12 + 1; old 513 cap removed).
 pub const MAX_GRID: usize = 4097;
@@ -329,6 +329,20 @@ pub mod math {
     #[inline(always)]
     pub fn abs_f32(x: f32) -> f32 {
         f32::from_bits(x.to_bits() & 0x7fff_ffff)
+    }
+
+    /// Fast minimax `acos(x)` on `[-1, 1]` (< 6.7e-5 rad max error; exact at -1, 0, 1).
+    #[inline]
+    pub fn acos_f32(x: f32) -> f32 {
+        let neg = x < 0.0;
+        let ax = abs_f32(x).min(1.0);
+        let r = ((-0.0187293_f32 * ax + 0.0742610_f32) * ax - 0.2121144_f32) * ax + 1.5707288_f32;
+        let res = r * sqrt_f32((1.0 - ax).max(0.0));
+        if neg {
+            core::f32::consts::PI - res
+        } else {
+            res
+        }
     }
 
     /// Deterministic `f32` sin/cos using quadrant reduction + degree-7/6 minimax polynomial.

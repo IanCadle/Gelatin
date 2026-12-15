@@ -269,6 +269,9 @@ export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions)
  */
 export type TextureInput = string | object;
 
+/** Surface brushing / anisotropy orientation mode (`0` straight/linear, `1` radial/sunburst, `2` tangential/lathe/ring). */
+export type AnisoMode = 0 | 1 | 2 | 'straight' | 'linear' | 'radial' | 'sunburst' | 'tangential' | 'lathe' | 'cylindrical' | 'ring';
+
 /** Material settings. Everything is optional; `normalizeMaterial` holds the defaults. */
 export interface MaterialInput {
   id?: string;
@@ -317,7 +320,7 @@ export interface MaterialInput {
   edgeWearRoughDelta?: number;
   cavityDarken?: number;
   anisotropy?: number;
-  anisoMode?: 0 | 1 | 2 | 'radial' | 'sunburst' | 'lathe' | 'cylindrical' | 'ring';
+  anisoMode?: AnisoMode;
   /** Radians. */
   anisoAngle?: number;
   sss?: number;
@@ -409,6 +412,8 @@ export interface EnvironmentInput {
   /** Also the colour fog fades to. */
   skyHorizon?: ColorInput;
   groundColor?: ColorInput;
+  /** Optional backdrop colour override (e.g. for `'studio'`); `null` uses the preset backdrop. */
+  backgroundColor?: ColorInput | null;
   cloudCoverage?: number;
   fogDensity?: number;
   fogHeightFalloff?: number;
@@ -438,20 +443,37 @@ export interface EnvironmentInput {
 }
 
 /** What `normalizeEnvironment` returns: a value for every setting. Itself valid input. */
-export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'windDir' | 'softboxes'>> {
+export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'backgroundColor' | 'windDir' | 'softboxes'>> {
   sunDir: Vec3;
   sunColor: Vec3;
   skyZenith: Vec3;
   skyHorizon: Vec3;
   groundColor: Vec3;
+  backgroundColor: Vec3 | null;
   windDir: Vec2;
   softboxes: Array<{ dir: Vec3; color: Vec3; intensity: number; width: number }>;
+}
+
+/** Options for `environmentAtTimeOfDay()` and `viewer.setTimeOfDay()`. */
+export interface TimeOfDayOptions extends EnvironmentInput {
+  /** Rotate the solar azimuth arc in degrees (default `0`). */
+  azimuthOffset?: number;
+  /** Observer latitude in degrees (`-80..80`, default `35`) scaling daytime solar elevation. */
+  latitude?: number;
 }
 
 /** Full settings of each preset, using only names an environment accepts. */
 export declare const ENVIRONMENT_PRESETS: Readonly<Record<PresetName, Readonly<EnvironmentInput>>>;
 /** Unit vector towards the sun from angles in degrees. */
 export declare function sunDirFromAngles(elevation: number, azimuth: number): Vec3;
+/** Smoothly interpolate between two environments using linear RGB and shortest-arc solar azimuth. */
+export declare function lerpEnvironment(
+  a: EnvironmentInput | PresetName | null | undefined,
+  b: EnvironmentInput | PresetName | null | undefined,
+  t?: number,
+): ResolvedEnvironment;
+/** Physically-tuned continuous 24-hour solar arc environment (`0..24`, wrapping modulo 24). */
+export declare function environmentAtTimeOfDay(hour?: number, opts?: TimeOfDayOptions | null): ResolvedEnvironment;
 
 /** Partial transform accepted by `normalizeTransform`, `scene.add` and live edits. */
 export interface TransformInput {

@@ -4,6 +4,8 @@ To **use** the engine, read [`llms.txt`](./llms.txt), then take what you need fr
 
 This file is for **changing** the engine.
 
+> **Standing rule — NO WORKAROUNDS:** Never work around engine bugs, shader divergences, or API limitations in scene, app, showcase, benchmark, or test code — always fix every issue properly at its root inside `@gelatin/engine`, with a regression test that failed before the fix.
+
 ## Commands
 ```bash
 npm test                                      # all tests, without a graphics card
@@ -21,7 +23,7 @@ node gelatin.mjs help                         # check, plan-patch, stills, schem
 
 ## Where things are
 Each folder in `src/` is one import, and `types/` has a file of the same name.
-- `core`: scenes, names and defaults of every setting, colours, transforms, lookups by id, random numbers. Other modules take these from here and do not keep copies.
+- `core`: scenes, names and defaults of every setting, colours, transforms, lookups by id, random numbers, continuous solar environments (`environmentAtTimeOfDay`, `lerpEnvironment`). Other modules take these from here and do not keep copies.
 - `field`: the graph compiler behind `defineMaterial`. One graph becomes WGSL, GLSL and JavaScript.
 - `geom`: shapes. Every mesh carries curvature, cavity, wind and thickness per vertex.
 - `constraints`: the placement solver. `ir`: scenes as JSON, built on it. `agent`: the checker and the MCP server, built on both.

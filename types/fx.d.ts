@@ -8,7 +8,7 @@ import type { ColorInput, NumericArray, Vec3 } from './core.js';
 import type { WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export type ParticlePresetName = 'sparks' | 'fireflies' | 'fountain' | 'smoke' | 'aurora';
+export type ParticlePresetName = 'sparks' | 'fireflies' | 'fountain' | 'smoke' | 'aurora' | 'mist' | 'marineSnow';
 export type ParticleBlendMode = 'additive' | 'alpha' | 'premultiplied';
 
 export interface ParticleSystemOptions {
@@ -41,6 +41,10 @@ export interface ParticleSystemOptions {
   depthFade?: boolean | number;
   /** Soft-particle depth fade distance in metres. */
   depthFadeDistance?: number;
+  /** Camera-near fade start distance in metres (opacity reaches 0 at or closer than this distance). */
+  nearFadeStart?: number;
+  /** Camera-near fade full-opacity distance in metres (`<= nearFadeStart` disables camera-near fade). */
+  nearFadeEnd?: number;
   autoAttach?: boolean;
 }
 
@@ -75,6 +79,8 @@ export interface ParticleSystemState {
   floorY: number | null;
   depthFade: boolean;
   depthFadeDistance: number;
+  nearFadeStart: number;
+  nearFadeEnd: number;
   pendingBurst: number;
 }
 

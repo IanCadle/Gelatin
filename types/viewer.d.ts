@@ -4,11 +4,12 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
-  HdriOptions, HdriSource, LightDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, WebGpuCinemaRenderer,
+  HdriOptions, HdriSource, LightDesc, OceanDebugViews, OceanIfftOptions, OceanIfftSimulation, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions,
+  SceneEdits, ShoreBathymetryOptions, ShoreBathymetryResult, ShoreBathymetrySource, WebGpuCinemaRenderer,
 } from './gpu.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
@@ -52,6 +53,29 @@ export interface CameraPose {
   far?: number;
   ortho?: boolean;
   orthoHeight?: number | null;
+  /** Optional app bookmark metadata ignored quietly by `setCamera()` and `flyTo()`. */
+  id?: string;
+  name?: string;
+  label?: string;
+  caption?: string;
+  description?: string;
+}
+
+export type FlyToEasing = 'linear' | 'quadInOut' | 'cubicOut' | 'cubicInOut' | 'expoOut' | ((t: number) => number);
+
+export interface FlyToOptions {
+  /** Transition duration in seconds (default `1.2`; `0` or reduced-motion snaps immediately). */
+  duration?: number;
+  /** Easing curve name or custom `(t: number) => number` function (default `'cubicInOut'`). */
+  easing?: FlyToEasing;
+  /** Save the destination pose as the camera home pose upon completion (default `false`). */
+  saveHome?: boolean;
+}
+
+export interface FlyToResult {
+  completed: boolean;
+  cancelled: boolean;
+  camera: CameraState | null;
 }
 
 export interface OrbitCameraOptions extends CameraPose {
@@ -72,6 +96,7 @@ export interface OrbitCameraOptions extends CameraPose {
 
 export interface OrbitCameraCallbacks {
   onChange?: (controller: OrbitCameraController) => void;
+  onUserInput?: (controller: OrbitCameraController) => void;
   onClick?: (info: { x: number; y: number; width: number; height: number; event: PointerEvent }) => void;
   onAovHotkey?: (mode: AOVModeName, index: number) => void;
 }
@@ -376,6 +401,7 @@ export interface ViewerHandle extends SceneEdits {
   setHDRI(source: HdriSource | null, opts?: HdriOptions): Promise<HdriEnvironment | null>;
   setTAA(enabled: boolean): Promise<void>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
+  setShadows(enabled: boolean, strength?: number): Promise<void>;
   resetTAA(): void;
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
@@ -384,8 +410,16 @@ export interface ViewerHandle extends SceneEdits {
   setLights(lights: readonly LightDesc[]): void;
   updateLights(lights: readonly LightDesc[]): void;
   updateLights(index: number, light: Partial<LightDesc>): boolean;
-  /** Parts left out keep their value; naming a preset starts from that preset. */
+  /** Parts left out keep their value; naming a preset resets atmosphere keys while preserving active HDRI unless `hdri` is passed. */
   setEnvironment(env: EnvironmentInput | PresetName): void;
+  /** Set a continuous 24-hour physical solar arc environment (`0..24`), preserving active HDRI unless overridden. */
+  setTimeOfDay(hour: number, opts?: TimeOfDayOptions | null): ResolvedEnvironment | null;
+  /** Configure live 3-cascade GPU JONSWAP/TMA iFFT ocean simulation (WebGPU; resolves `null` on fallback backends). */
+  setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
+  /** Bake a shore bathymetry distance/depth texture for breaking surf & shallow refraction (WebGPU; resolves `null` on fallbacks). */
+  bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
+  /** Return live GPU ocean spectrum/displacement/slope/foam/caustic/shore debug views (WebGPU; `null` on fallbacks). */
+  getOceanDebugViews(): OceanDebugViews | null;
   setAOVMode(mode: AOVModeName | number): void;
 
   pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
@@ -438,6 +472,8 @@ export interface ViewerHandle extends SceneEdits {
   frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   getCamera(): CameraState;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
+  /** Smoothly fly the camera to `pose`; cleanly cancels on user pointer/wheel/key input, another `flyTo`/`setCamera`, or `dispose()`. */
+  flyTo(pose: CameraPose, opts?: FlyToOptions): Promise<FlyToResult>;
   getTelemetry(): ViewerTelemetry;
   /** Move the clock by `seconds`, run `onTick` and draw. `rendered` is false when no frame was drawn. */
   advance(seconds?: number, opts?: AdvanceOptions): Promise<AdvanceResult>;
@@ -449,6 +485,8 @@ export interface ViewerHandle extends SceneEdits {
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
   getDrsScale(): number;
   setDrsEnabled(enabled: boolean): void;
+  /** Pause or resume the viewer's internal `requestAnimationFrame` loop (useful for deterministic headless/benchmark loops). */
+  setAutoRender?(enabled: boolean): void;
   dispose(): void;
 }
 

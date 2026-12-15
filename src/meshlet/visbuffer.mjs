@@ -25,15 +25,25 @@ export function hasPrimitiveIndexFeature(device, renderer = null) {
  * Automatic Desktop Fragment Depth-Equal VisBuffer vs Mobile TBDR GPU-Culled 1x Forward selector.
  * Mobile TBDR avoids VisBuffer DRAM roundtrips; tiny scenes avoid extra pass overhead.
  */
-export function shouldUseVisBuffer(renderer, opts = {}, totalClusters = 0) {
+export function shouldUseVisBuffer(renderer, opts = {}, totalClusters = 0, device = null) {
   if (opts.visBuffer === false) return false;
   if (opts.visBuffer === true) return true;
   const caps = renderer?.capabilities?.() ?? {};
-  if (caps.isMobileTbdr === true) return false;
+  if (caps.isMobileTbdr === true || caps.isTbdr === true) return false;
   const msaa = renderer?.getFrameGraphTargets?.()?.msaa ?? 1;
   if (msaa > 1) return false;
   const minClusters = opts.visBufferMinClusters ?? VISBUF_DEFAULT_MIN_CLUSTERS;
   if (totalClusters < minClusters) return false;
+  // Route TBDR (Apple Silicon / Adreno / Mali / PowerVR) and non-primitive-index Firefox / blank-adapter-info
+  // backends to forward-1x (avoids TBDR DRAM tile flush and slow wgpu/Naga non-indexed VisBuffer resolve!).
+  const ai = caps.adapterInfo ?? renderer?.adapter?.info ?? null;
+  const infoStr = ai ? `${ai.vendor ?? ''} ${ai.architecture ?? ''} ${ai.device ?? ''} ${ai.description ?? ''}`.trim() : null;
+  if (infoStr && /apple|mali|adreno|powervr|immortalis/i.test(infoStr)) return false;
+  const dev = device ?? renderer?.device ?? null;
+  const hasPrim = dev ? hasPrimitiveIndexFeature(dev, renderer) : false;
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  const isFirefox = /Firefox\//i.test(ua);
+  if (!hasPrim && (isFirefox || (ai != null && infoStr === ''))) return false;
   return typeof renderer?.registerVisBufferProvider === 'function' || opts.preferVisBuffer === true;
 }
 
@@ -67,6 +77,13 @@ struct UnpackedVert {
   uv: vec2f,
   attr: vec4f,
 };
+fn readQuantPos(baseWord: u32, vIdx: u32, bMin: vec3f, bExt: f32) -> vec3f {
+  let o = baseWord + vIdx * 4u;
+  let w0 = geomSlab[o];
+  let w1 = geomSlab[o + 1u];
+  let sc = bExt * (1.0 / 65535.0);
+  return bMin + vec3f(f32(w0 & 0xffffu), f32(w0 >> 16u), f32(w1 & 0xffffu)) * sc;
+}
 fn readQuantVert(baseWord: u32, vIdx: u32, bMin: vec3f, bExt: f32) -> UnpackedVert {
   let o = baseWord + vIdx * 4u;
   let w0 = geomSlab[o];
@@ -152,8 +169,7 @@ struct VisRasterOut {
   let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
   let aIdx = dynSlab[instW + 23u];
   let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
-  let vert = readQuantVert(u_vis.geomOff.x, gv, qb.xyz, qb.w);
-  let wp = readMat4x3Pos(instW, vert.pos);
+  let wp = readMat4x3Pos(instW, readQuantPos(u_vis.geomOff.x, gv, qb.xyz, qb.w));
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
   o.visId = ((ii + 1u) << 7u) | (triId & 0x7fu);
   return o;
@@ -206,8 +222,7 @@ struct VisPrimOut {
   let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
   let aIdx = dynSlab[instW + 23u];
   let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
-  let vert = readQuantVert(u_vis.geomOff.x, gv, qb.xyz, qb.w);
-  let wp = readMat4x3Pos(instW, vert.pos);
+  let wp = readMat4x3Pos(instW, readQuantPos(u_vis.geomOff.x, gv, qb.xyz, qb.w));
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
   o.clusterSlot = ii + 1u;
   return o;
@@ -347,7 +362,7 @@ fn vOrm(uv: vec2f, ly: u32, gx: vec2f, gy: vec2f, mf: u32) -> vec4f {
 @vertex fn vs_visbuf_resolve(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
   let x = f32((vi & 1u) * 4u) - 1.0;
   let y = f32((vi & 2u) * 2u) - 1.0;
-  let zKey = clamp(f32(min(u_vis.cfg.w, 65533u) + 1u) * (1.0 / 65535.0), 1e-5, 0.9999);
+  let zKey = select(clamp(f32(min(u_vis.cfg.w, 65533u) + 1u) * (1.0 / 65535.0), 1e-5, 0.9999), 0.0, u_vis.cfg.w == 0xffffffffu);
   return vec4f(x, y, zKey, 1.0);
 }
 
@@ -364,7 +379,6 @@ const VISBUF_DECODE_TAIL = `
   let triId = safeVis & 0x7fu;
   let pair = visList[cSlot];
   let instW = u_vis.dynOff.x + pair.x * 24u;
-  let prevW = u_vis.dynOff.y + pair.x * 24u;
   let descW = u_vis.geomOff.w + pair.y * 20u;
   let vOff = geomSlab[descW + 14u];
   let tOff = geomSlab[descW + 15u];
@@ -402,16 +416,20 @@ const VISBUF_DECODE_TAIL = `
   let ux = v0.uv * bary.ddx.x + v1.uv * bary.ddx.y + v2.uv * bary.ddx.z;
   let uy = v0.uv * bary.ddy.x + v1.uv * bary.ddy.y + v2.uv * bary.ddy.z;
   let attr = v0.attr * bary.lambda.x + v1.attr * bary.lambda.y + v2.attr * bary.lambda.z;
+  let matId = dynSlab[instW + 18u];
+  let pickId = dynSlab[instW + 19u];
+  let ipX = dynSlab[instW + 20u];
+  let ipY = dynSlab[instW + 21u];
+`;
+
+const VISBUF_MV_TAIL = `
+  let prevW = u_vis.dynOff.y + pair.x * 24u;
   let lp = v0.pos * bary.lambda.x + v1.pos * bary.lambda.y + v2.pos * bary.lambda.z;
   let prevWp = readMat4x3Pos(prevW, lp);
   let prevClip = u_frame.prevViewProj * vec4f(prevWp, 1.0);
   let prevUv = vec2f(prevClip.x / max(abs(prevClip.w), 1e-6) * 0.5 + 0.5, 0.5 - prevClip.y / max(abs(prevClip.w), 1e-6) * 0.5);
   let curUv = pos.xy * u_vis.screen.zw;
   let mv = curUv - prevUv;
-  let matId = dynSlab[instW + 18u];
-  let pickId = dynSlab[instW + 19u];
-  let ipX = dynSlab[instW + 20u];
-  let ipY = dynSlab[instW + 21u];
 `;
 
 const VISBUF_DECODE_BODY = `
@@ -473,7 +491,7 @@ const VISBUF_SHADE_BODY = `
       let gy = select(matUvD(uy, us, matId), uy * us, u_vis.cfg.y != 0u);
       let muv = select(matUv(uv, us, matId, max(max(abs(gx.x), abs(gx.y)), max(abs(gy.x), abs(gy.y)))), uv * us, u_vis.cfg.y != 0u);
       ta = vAlb(muv, lu, gx, gy, mf);
-      let tn = vNrm(muv, lu, gx, gy, mf).xyz * 2.0 - 1.0;
+      let tn = recN(vNrm(muv, lu, gx, gy, mf).xy);
       to = vOrm(muv, lu, gx, gy, mf);
       N = safeNormalize(cotF(Ng, dx, dy, gx, gy) * vec3f(tn.xy * ns, max(tn.z, 0.05)), Ng);
     }
@@ -495,6 +513,7 @@ const VISBUF_SHADE_BODY = `
 export const VISBUF_RESOLVE_WGSL = `${VISBUF_RESOLVE_PRE}
 @fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> VisResolveMrt {
   ${VISBUF_DECODE_BODY}
+  ${VISBUF_MV_TAIL}
   ${VISBUF_SHADE_BODY}
   return VisResolveMrt(outCol, vec4f(N * 0.5 + 0.5, 1.0), mv);
 }
@@ -549,6 +568,7 @@ export function buildVisBufferFieldResolveWgsl(fieldWgsl, mrt = true, directTone
       : 'return outCol;';
   return `${VISBUF_RESOLVE_PRE}\n${pre}${s}\n@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> ${retType} {
   ${VISBUF_DECODE_BODY}
+  ${mrt ? VISBUF_MV_TAIL : ''}
   var m: MaterialGpu;
   if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
   else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
@@ -683,45 +703,35 @@ export function createVisBufferController({
     }
     return classifyPipe;
   };
-  const getHdrResolvePipe = (useMrt, binned) => {
+  const hdrResolvePipes = new Map();
+  // depthMode: 0 = no depth attachment, 1 = depth-equal binned material key, 2 = read-only reversed-Z sky Early-Z rejection (0.0 < depth_buf)
+  const getHdrResolvePipe = (useMrt, depthMode) => {
     if (!resLayout) return null;
-    const eqDepth = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' };
-    if (useMrt) {
-      if (!resMrtMod) resMrtMod = device.createShaderModule({ code: resolveMrtCode });
-      const mrtTargets = [{ format: 'rgba16float' }, { format: VISBUF_NORMAL_FORMAT }, { format: VISBUF_MOTION_FORMAT }];
-      if (binned) {
-        return (resolveMrtPipe ??= makeRenderPipe({
-          layout: resLayout,
-          vertex: { module: resMrtMod, entryPoint: 'vs_visbuf_resolve' },
-          fragment: { module: resMrtMod, entryPoint: 'fs_visbuf_resolve', targets: mrtTargets, constants: resConsts },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil: eqDepth,
-        }));
-      }
-      return (resolveSingleMrtPipe ??= makeRenderPipe({
+    const { bits, constants } = directConstants();
+    const key = `${useMrt ? 1 : 0}:${depthMode}:${bits}`;
+    let p = hdrResolvePipes.get(key);
+    if (!p) {
+      const ds = depthMode === 1
+        ? { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' }
+        : depthMode === 2
+          ? { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less' }
+          : null;
+      const mod = useMrt
+        ? (resMrtMod ??= device.createShaderModule({ code: resolveMrtCode }))
+        : (resColMod ??= device.createShaderModule({ code: resolveColorCode }));
+      const targets = useMrt
+        ? [{ format: 'rgba16float' }, { format: VISBUF_NORMAL_FORMAT }, { format: VISBUF_MOTION_FORMAT }]
+        : [{ format: 'rgba16float' }];
+      p = makeRenderPipe({
         layout: resLayout,
-        vertex: { module: resMrtMod, entryPoint: 'vs_visbuf_resolve' },
-        fragment: { module: resMrtMod, entryPoint: 'fs_visbuf_resolve', targets: mrtTargets, constants: resConsts },
+        vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
+        fragment: { module: mod, entryPoint: 'fs_visbuf_resolve', targets, constants },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-      }));
+        ...(ds ? { depthStencil: ds } : {}),
+      });
+      hdrResolvePipes.set(key, p);
     }
-    if (!resColMod) resColMod = device.createShaderModule({ code: resolveColorCode });
-    const colTargets = [{ format: 'rgba16float' }];
-    if (binned) {
-      return (resolveColorPipe ??= makeRenderPipe({
-        layout: resLayout,
-        vertex: { module: resColMod, entryPoint: 'vs_visbuf_resolve' },
-        fragment: { module: resColMod, entryPoint: 'fs_visbuf_resolve', targets: colTargets, constants: resConsts },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: eqDepth,
-      }));
-    }
-    return (resolveSingleColorPipe ??= makeRenderPipe({
-      layout: resLayout,
-      vertex: { module: resColMod, entryPoint: 'vs_visbuf_resolve' },
-      fragment: { module: resColMod, entryPoint: 'fs_visbuf_resolve', targets: colTargets, constants: resConsts },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-    }));
+    return p;
   };
   const directConstants = () => {
     const env = renderer?.environment;
@@ -732,14 +742,23 @@ export function createVisBufferController({
     const hasHdri = env ? Boolean(env.hdri) : true;
     const hasClouds = env ? (hasSky && (env.cloudCoverage ?? 0) > 0.01) : true;
     const hasFog = env ? (env.fogDensity ?? 0) > 1e-6 : true;
-    const hasShadow = env ? (env.shadowStrength ?? 0) > 0.001 : true;
+    const shadowsOn = renderer?.shadowsEnabled ?? true;
+    const hasShadow = shadowsOn && (env ? (env.shadowStrength ?? 0) > 0.001 : true);
+    const lightCount = renderer?.lightCount ?? 0;
+    const hasLamps = lightCount > 0;
+    const hasManyLamps = lightCount > 8;
+    const hasLampShadows = Boolean((renderer?.localShadowCount ?? 0) > 0);
     const hasPictures = mt ? Boolean(mt.hasPictures) : true;
     const hasCoat = mt ? Boolean(mt.hasCoat) : true;
     const hasAniso = mt ? Boolean(mt.hasAniso) : true;
     const hasSss = mt ? Boolean(mt.hasSss) : true;
+    const hasTriplanar = mt ? Boolean(mt.hasTriplanar) : false;
+    const hasViews = Boolean(renderer?.aovMode);
     const bits = (isStudio ? 1 : 0) | (hasSky ? 2 : 0) | (hasBoxes ? 4 : 0) | (hasHdri ? 8 : 0)
       | (hasClouds ? 16 : 0) | (hasFog ? 32 : 0) | (hasShadow ? 64 : 0) | (hasPictures ? 128 : 0)
-      | (hasCoat ? 256 : 0) | (hasAniso ? 512 : 0) | (hasSss ? 1024 : 0);
+      | (hasCoat ? 256 : 0) | (hasAniso ? 512 : 0) | (hasSss ? 1024 : 0)
+      | (hasLamps ? 2048 : 0) | (hasManyLamps ? 4096 : 0) | (hasLampShadows ? 8192 : 0) | (hasTriplanar ? 16384 : 0)
+      | (hasViews ? 32768 : 0);
     return {
       bits,
       constants: {
@@ -750,12 +769,15 @@ export function createVisBufferController({
         G4_CLOUDS: hasClouds ? 1 : 0,
         G4_FOG: hasFog ? 1 : 0,
         G4_SHADOW: hasShadow ? 1 : 0,
+        G4_LAMPS: hasLamps ? 1 : 0,
+        G4_MANY_LAMPS: hasManyLamps ? 1 : 0,
+        G4_LAMP_SHADOWS: hasLampShadows ? 1 : 0,
         G4_PICTURES: hasPictures ? 1 : 0,
         G4_COAT: hasCoat ? 1 : 0,
         G4_ANISO: hasAniso ? 1 : 0,
         G4_SSS: hasSss ? 1 : 0,
-        G4_VIEWS: 0,
-        G4_TRIPLANAR: 0,
+        G4_VIEWS: hasViews ? 1 : 0,
+        G4_TRIPLANAR: hasTriplanar ? 1 : 0,
       },
     };
   };
@@ -792,8 +814,10 @@ export function createVisBufferController({
   let cachedRBg = null, cachedRKey = null;
   let cachedCBg = null, cachedCKey = null;
   let cachedResBg = null, cachedResKey = null;
+  let lastUniKey = '';
   const resetBindGroupCache = () => {
     cachedRBg = cachedRKey = cachedCBg = cachedCKey = cachedResBg = cachedResKey = null;
+    lastUniKey = '';
   };
 
   function ensureTargets(w, h, wantMrt = false, wantMatDepth = false, wantVisDepth = false) {
@@ -831,6 +855,9 @@ export function createVisBufferController({
   function writeVisUniformSlots(res, bins) {
     const p = getDrawParams();
     const n = Math.min(Math.max(1, bins.length), MAX_VIS_BINS);
+    const key = `${res.qVertWordOff}:${res.mVertWordOff}:${res.mTriWordOff}:${res.descWordOff}:${res.instWordOff}:${res.prevInstWordOff}:${res.infoWordOff}:${res.matWordOff}:${width}x${height}:${p.vizMode}:${p.useOwnMat ? 1 : 0}:${p.hasOwnTex ? 1 : 0}:${n}:${bins.slice(0, n).join(',')}`;
+    if (key === lastUniKey) return;
+    lastUniKey = key;
     for (let i = 0; i < n; i++) {
       const o = i * 64;
       uniformU32[o] = res.qVertWordOff;
@@ -870,7 +897,8 @@ export function createVisBufferController({
     ensureTargets(tw, th, wantOwnMrt, wantBinned, !useSceneDepth);
     const res = getResources();
     if (!res?.geomSlab || !res?.dynSlab || !res?.visList || !res?.drawIndirect) return false;
-    writeVisUniformSlots(res, wantBinned ? mats : [mats[0] ?? 0]);
+    // Tag slot 0 with 0xffffffffu when non-binned so vs_visbuf_resolve emits z=0.0 for reversed-Z Early-Z sky rejection!
+    writeVisUniformSlots(res, wantBinned ? mats : [0xffffffff]);
 
     const rasterDepthView = useSceneDepth ? targets.depthView : visDepthView;
     const clearDepth = Boolean(!useSceneDepth || targets.clearDepthFirst || ctx.clearDepth);
@@ -965,7 +993,9 @@ export function createVisBufferController({
     if (binned && !matDepthView) ensureTargets(width, height, wantMrt, true, false);
 
     // Unified single-pass standard-PBR resolve: handles 1..N standard PBR materials in ONE pass (ZERO classifyPipe / matDepthTex!)
+    // Uses read-only scene depthView with depthCompare:'less' against z=0.0 to hardware Early-Z reject 100% of empty sky pixels!
     if (!binned) {
+      const skyDepthView = (targets.msaa ?? 1) <= 1 && targets.depthView ? targets.depthView : null;
       const rPass = encoder.beginRenderPass({
         colorAttachments: useMrt
           ? [
@@ -974,8 +1004,9 @@ export function createVisBufferController({
               { view: outMotion, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } },
             ]
           : [{ view: colorView, loadOp: 'load', storeOp: 'store' }],
+        ...(skyDepthView ? { depthStencilAttachment: { view: skyDepthView, depthReadOnly: true } } : {}),
       });
-      const pipe = getHdrResolvePipe(useMrt, false);
+      const pipe = getHdrResolvePipe(useMrt, skyDepthView ? 2 : 0);
       if (pipe) rPass.setPipeline?.(pipe);
       if (mainBg) rPass.setBindGroup?.(0, mainBg);
       rPass.setBindGroup?.(1, cachedResBg, [0]);
@@ -1009,7 +1040,7 @@ export function createVisBufferController({
 
     // 2. Fragment Depth-Equal material-binned resolve pass (dynamic 256B uniform slot per bin!)
     const binCount = Math.min(mats.length, MAX_VIS_BINS);
-    const pipe = getHdrResolvePipe(useMrt, true);
+    const pipe = getHdrResolvePipe(useMrt, 1);
     for (let m = 0; m < binCount; m++) {
       const rPass = encoder.beginRenderPass({
         colorAttachments: useMrt
@@ -1037,6 +1068,7 @@ export function createVisBufferController({
     setRendererRequests(false);
     resetBindGroupCache();
     directPipes.clear();
+    hdrResolvePipes.clear();
     visTex?.destroy?.();
     visDepthTex?.destroy?.();
     matDepthTex?.destroy?.();

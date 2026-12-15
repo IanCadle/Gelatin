@@ -566,6 +566,65 @@ export interface RenderFrameOptions {
   clear?: boolean;
 }
 
+export interface OceanIfftOptions {
+  enabled?: boolean;
+  size?: 128 | 256;
+  cascades?: number;
+  cascadeLengths?: readonly number[];
+  windSpeed?: number;
+  windDir?: readonly [number, number] | Vec3Input;
+  choppiness?: number;
+  fetch?: number;
+  depth?: number;
+  swellStrength?: number;
+  foamThreshold?: number;
+  foamDecay?: number;
+  waterLevel?: number;
+  [extra: string]: unknown;
+}
+
+export interface OceanIfftSimulation {
+  readonly size: number;
+  readonly cascades: number;
+  readonly cascadeLengths: readonly number[];
+  readonly displacementView?: GPUTextureView;
+  readonly slopeView?: GPUTextureView;
+  readonly foamView?: GPUTextureView;
+  readonly causticView?: GPUTextureView;
+  [extra: string]: unknown;
+}
+
+export type ShoreBathymetrySource =
+  | ((x: number, z: number) => number)
+  | { heights: Float32Array; width: number; height: number; size?: number };
+
+export interface ShoreBathymetryOptions {
+  extent?: number;
+  resolution?: number;
+  waterLevel?: number;
+  center?: readonly [number, number];
+}
+
+export interface ShoreBathymetryResult {
+  texture: GPUTexture;
+  view: GPUTextureView;
+  extent: number;
+  resolution: number;
+  center: [number, number];
+}
+
+export interface OceanDebugViews {
+  displacementView: GPUTextureView;
+  slopeView: GPUTextureView;
+  foamView: GPUTextureView;
+  causticView: GPUTextureView;
+  shoreView: GPUTextureView;
+  size: number;
+  cascades: number;
+  cascadeLengths: readonly number[];
+  sampleSpectrumPreview(outRgba: Uint8ClampedArray, size: number, time?: number, cascade?: number): void;
+}
+
 export interface RenderToTextureOptions {
   /** Pixels (default 512). */
   width?: number;
@@ -651,7 +710,9 @@ export declare class WebGpuCinemaRenderer {
   setReflectionProbes(list: readonly Record<string, unknown>[] | null): Promise<unknown>;
   setStyle(style: SceneStyleInput | null): Promise<unknown>;
   setGI(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
-  setOceanIfft(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
+  bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
+  getOceanDebugViews(): OceanDebugViews | null;
   setPreSkin(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   renderPathTraced(camera: RenderCameraInput, opts?: Record<string, unknown>): Promise<unknown>;
   getResolvedDepthView(): GPUTextureView | null;

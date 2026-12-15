@@ -5,6 +5,7 @@
 import { clamp, computeBounds, createPRNG, seedToU32, warnOnce, VERTEX_STRIDE_FLOATS } from '../core/index.mjs';
 import { packSdfOps, sdfFromOps } from '../geom/sdf-ops.mjs';
 import { warnThinWalls } from '../geom/sdf-mesh.mjs';
+import { computeSurfaceDerivatives, registerSurfaceDerivativesWasm } from '../geom/derivatives.mjs';
 import { validateOpts } from '../geom/util.mjs';
 import {
   isWorkerSupported,
@@ -15,6 +16,7 @@ import {
 import {
   buildMeshletDagJs,
   formatMeshletDagResult,
+  registerMeshletDagWasm,
   unpackQuantizedMeshletVertex,
   unpackMeshletTriangle,
   MESHLET_DESC_WORDS,
@@ -35,14 +37,19 @@ export {
   unpackMeshletTriangle,
 };
 
-export const WASM_ABI_VERSION = 6;
+export const WASM_ABI_VERSION = 7;
 const MAX_GRID = 4097;
 
 const REQUIRED_EXPORTS = {
   terrain: ['memory', 'abi_version', 'prepare_terrain', 'erode_terrain'],
   solid: ['memory', 'abi_version', 'reserve_ops', 'sdf_grid_mesh', 'get_verts_ptr', 'get_indices_ptr', 'get_index_count', 'get_thin_wall_median'],
   spatial: ['memory', 'abi_version', 'reserve_scatter_mask', 'set_scatter_filter', 'reserve_density_grid', 'set_density_grid', 'poisson_scatter', 'get_scatter_ptr'],
-  meshlet: ['memory', 'abi_version', 'reserve_positions', 'reserve_normals', 'reserve_uvs', 'reserve_indices', 'build_meshlet_dag', 'get_header_ptr', 'get_quant_verts_ptr', 'get_meshlet_verts_ptr', 'get_meshlet_tris_ptr', 'get_descriptors_ptr', 'get_bvh_nodes_ptr'],
+  meshlet: [
+    'memory', 'abi_version', 'reserve_positions', 'reserve_normals', 'reserve_uvs', 'reserve_indices',
+    'reserve_existing_attrs', 'build_meshlet_dag', 'compute_surface_derivatives',
+    'get_header_ptr', 'get_quant_verts_ptr', 'get_meshlet_verts_ptr', 'get_meshlet_tris_ptr',
+    'get_descriptors_ptr', 'get_bvh_nodes_ptr', 'get_surface_derivatives_ptr',
+  ],
   bvh: ['memory', 'abi_version', 'reserve_positions', 'reserve_indices', 'build_cwbvh', 'get_header_ptr', 'get_nodes_ptr', 'get_tri_indices_ptr', 'trace_ray_cwbvh', 'get_ray_result_ptr'],
 };
 
@@ -220,7 +227,13 @@ function loadKernelCached(name, source, opts) {
   }
   const promise = instantiateKernel(name, source, opts)
     .then((api) => {
-      if (api) loadedKernels[name] = api;
+      if (api) {
+        loadedKernels[name] = api;
+        if (name === 'meshlet') {
+          registerSurfaceDerivativesWasm(runSurfaceDerivativesWasm);
+          registerMeshletDagWasm(buildMeshletDagWasm);
+        }
+      }
       return api;
     })
     .finally(() => {
@@ -1467,6 +1480,57 @@ export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
   return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm');
 }
 
+function runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, overwriteExisting) {
+  const api = loadedKernels.meshlet;
+  if (!api) return null;
+  const pos = positions instanceof Float32Array ? positions : new Float32Array(positions);
+  const idx = indices instanceof Uint32Array ? indices : new Uint32Array(indices);
+  const vCount = (pos.length / 3) | 0;
+  const iCount = idx.length;
+  if (vCount === 0 || iCount < 3) return new Float32Array(vCount * 4);
+
+  stage(api, api.reserve_positions(pos.length), pos, pos.length);
+  if (normals && normals.length >= pos.length) {
+    const nrm = normals instanceof Float32Array ? normals : new Float32Array(normals);
+    stage(api, api.reserve_normals(pos.length), nrm, pos.length);
+  } else {
+    api.reserve_normals(0);
+  }
+  stageU32(api, api.reserve_indices(iCount), idx, iCount);
+  if (existingAttrs && existingAttrs.length >= vCount * 4) {
+    const ex = existingAttrs instanceof Float32Array ? existingAttrs : new Float32Array(existingAttrs);
+    stage(api, api.reserve_existing_attrs(vCount * 4), ex, vCount * 4);
+  } else {
+    api.reserve_existing_attrs(0);
+  }
+
+  const written = api.compute_surface_derivatives(vCount, iCount, overwriteExisting ? 1 : 0);
+  if (!written) return null;
+  return new Float32Array(api.memory.buffer, api.get_surface_derivatives_ptr(), vCount * 4).slice();
+}
+
+const SURFACE_DERIVATIVES_WASM_OPTS = new Set(['overwriteExisting', 'forceJs']);
+
+/**
+ * Compute automatic curvature & cavity AO attributes using `#![no_std]` `gelatin-meshlet` WASM
+ * (with automatic pure-JS fallback when WASM is absent or `{ forceJs: true }` is passed).
+ */
+export function computeSurfaceDerivativesWasm(meshOrInputs, opts = {}) {
+  validateOpts('computeSurfaceDerivativesWasm', opts, SURFACE_DERIVATIVES_WASM_OPTS);
+  const { positions, normals, indices } = extractMeshInputs(meshOrInputs, 'computeSurfaceDerivativesWasm');
+  const existingAttrs = meshOrInputs?.attributes ?? null;
+  const overwriteExisting = opts.overwriteExisting === true;
+  if (!opts.forceJs && loadedKernels.meshlet) {
+    const attributes = runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, overwriteExisting);
+    if (attributes) return { attributes, backend: 'wasm' };
+  }
+  const attributes = computeSurfaceDerivatives(positions, normals, indices, existingAttrs, {
+    overwriteExisting,
+    forceJs: true,
+  });
+  return { attributes, backend: 'js' };
+}
+
 /**
  * Build a Cluster LOD DAG off-thread inside an inline `Blob` Web Worker using Transferable
  * ArrayBuffers + the compiled `gelatin-meshlet` `WebAssembly.Module`, falling back cleanly
@@ -1586,6 +1650,7 @@ export const WASM_KERNEL_API = Object.freeze({
   poissonScatterWasm,
   buildMeshletDagWasm,
   buildMeshletDagWorker,
+  computeSurfaceDerivativesWasm,
   buildCwbvhWasm,
   traceRayCwbvhWasm,
   isWorkerSupported,

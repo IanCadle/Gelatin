@@ -1,41 +1,90 @@
 // The two cascades of sun shadows: where each sits and the matrix that draws into it.
+// Adaptive single-cascade fast path skips Cascade 1 when all shadow casters fit tightly inside one crisp frustum.
 // (Extended 8x8 ClipmapDirtyGrid & Dynamic 2D LocalShadowAtlas live in lazy shadow-light-grid.mjs to keep the boot bundle lean.)
-import { clamp, mat4, vec3 } from '../core/index.mjs';
+import { clamp, mat4 } from '../core/index.mjs';
 
 /** The ball around what casts a shadow: `box` is `LiveScene.shadowBox()`, `more` are functions that return `{ center, radius }` or null. */
 export function shadowSphere(box, more = []) {
-  const lo = [...box.lo], hi = [...box.hi];
+  let lo0 = box.lo[0], lo1 = box.lo[1], lo2 = box.lo[2];
+  let hi0 = box.hi[0], hi1 = box.hi[1], hi2 = box.hi[2];
   for (const getBounds of more) {
     const b = getBounds();
-    if (b && b.radius > 0) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], b.center[k] - b.radius); hi[k] = Math.max(hi[k], b.center[k] + b.radius); }
+    if (b && b.radius > 0) {
+      const c = b.center, r = b.radius;
+      if (c[0] - r < lo0) lo0 = c[0] - r; if (c[0] + r > hi0) hi0 = c[0] + r;
+      if (c[1] - r < lo1) lo1 = c[1] - r; if (c[1] + r > hi1) hi1 = c[1] + r;
+      if (c[2] - r < lo2) lo2 = c[2] - r; if (c[2] + r > hi2) hi2 = c[2] + r;
+    }
   }
-  if (!(lo[0] <= hi[0])) return { center: [0, 0, 0], radius: 30 };
-  return { center: [0, 1, 2].map((k) => (lo[k] + hi[k]) / 2), radius: Math.max(0.05, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2) };
+  if (!(lo0 <= hi0)) return { center: [0, 0, 0], radius: 30 };
+  return {
+    center: [(lo0 + hi0) * 0.5, (lo1 + hi1) * 0.5, (lo2 + hi2) * 0.5],
+    radius: Math.max(0.05, Math.hypot(hi0 - lo0, hi1 - lo1, hi2 - lo2) * 0.5),
+  };
 }
 
 /**
  * A sharp area near what the camera looks at, and a wide one over the scene or, when that is large, over the view. Each is
  * `{ center, radius, back, near, far }`, the last three for the sun's own camera. `ahead` is how far in front of the eye the sharp one is.
+ * When all shadow casters fit tightly inside one crisp frustum (`shadowRange === 0`), returns `singleCascade: true` so Cascade 1 is skipped!
  */
-export function sunAreas({ center, radius }, eye, target, shadowRange = 0) {
-  const ahead = vec3.normalize(vec3.sub(target, eye)), along = (t) => [0, 1, 2].map((k) => eye[k] + ahead[k] * t), distance = Math.max(0.2, vec3.dist(eye, target));
-  const full = Math.max(radius * 1.15, vec3.dist(center, target) + Math.max(distance * 0.55, 4));
-  const most = shadowRange > 0 ? Math.max(0.08, shadowRange * 1.4) : clamp(distance * 1.85, 70, 180), wide = shadowRange > 0 ? most : Math.min(full, most);
+export function sunAreas({ center, radius }, eye, target, shadowRange = 0, opts = null) {
+  const dx = target[0] - eye[0], dy = target[1] - eye[1], dz = target[2] - eye[2];
+  const rawDist = Math.hypot(dx, dy, dz);
+  const invD = rawDist > 1e-8 ? 1 / rawDist : 0;
+  const ax = dx * invD, ay = dy * invD, az = dz * invD;
+  const distance = Math.max(0.2, rawDist);
+  const distCT = Math.hypot(center[0] - target[0], center[1] - target[1], center[2] - target[2]);
+  const full = Math.max(radius * 1.15, distCT + Math.max(distance * 0.55, 4));
+  const most = shadowRange > 0 ? Math.max(0.08, shadowRange * 1.4) : clamp(distance * 1.85, 70, 180);
+  const wide = shadowRange > 0 ? most : Math.min(full, most);
+
   const sharp = Math.min(wide * 0.5, shadowRange > 0 ? shadowRange * 0.5 : clamp(distance * 0.6, 10, 38));
   const focus = Math.min(distance, wide * 0.65, Math.max(sharp * 0.72, distance - sharp * 0.35));
-  const back0 = Math.max(wide * 2.5, sharp * 4.5), back1 = Math.max(wide * 2.6, Math.min(Math.max(0.08, radius) * 1.5, 450));
+  const wideFocus = Math.min(distance, wide * 0.65);
+  const tLerp = clamp(full / most - 1, 0, 1);
+  const wfX = eye[0] + ax * wideFocus, wfY = eye[1] + ay * wideFocus, wfZ = eye[2] + az * wideFocus;
+  const back0 = Math.max(wide * 2.5, sharp * 4.5);
+  const back1 = Math.max(wide * 2.6, Math.min(Math.max(0.08, radius) * 1.5, 450));
+  const wideArea = {
+    center: [center[0] + (wfX - center[0]) * tLerp, center[1] + (wfY - center[1]) * tLerp, center[2] + (wfZ - center[2]) * tLerp],
+    radius: wide, back: back1, near: Math.max(0.05, back1 * 0.05), far: back1 * 2.5, singleCascade: false,
+  };
+
+  // Adaptive single-cascade CSM: in ortho sun space, every shadow cast by objects inside `{ center, radius }`
+  // projects inside that exact radius circle. When all casters fit tightly inside one high-density cascade,
+  // Cascade 0 encloses 100% of casters directly (sharper on hero/arena scenes, 2x fewer shadow passes & PCF taps!),
+  // while `wideArea` ([1]) remains strictly C0-continuous for `_shadowArea` queries.
+  const tightR = Math.max(radius * 1.15, 0.5);
+  const maxSingle = opts?.isTbdr ? 54 : 46;
+  if (shadowRange === 0 && radius > 0 && tightR <= Math.min(most, clamp(distance * 1.15, 18, maxSingle))) {
+    const backS = Math.max(wide * 2.5, tightR * 4.0);
+    return [
+      { center: [center[0], center[1], center[2]], radius: tightR, ahead: distance, back: backS, near: Math.max(0.02, backS * 0.04), far: backS * 2.5, singleCascade: true },
+      wideArea,
+    ];
+  }
+
   return [
-    { center: along(focus), radius: sharp, ahead: focus, back: back0, near: Math.max(0.02, back0 * 0.04), far: back0 * 2.25 },
-    { center: vec3.lerp(center, along(Math.min(distance, wide * 0.65)), clamp(full / most - 1, 0, 1)), radius: wide, back: back1, near: Math.max(0.05, back1 * 0.05), far: back1 * 2.5 },
+    { center: [eye[0] + ax * focus, eye[1] + ay * focus, eye[2] + az * focus], radius: sharp, ahead: focus, back: back0, near: Math.max(0.02, back0 * 0.04), far: back0 * 2.25, singleCascade: false },
+    wideArea,
   ];
 }
 
 const VIEW = /* @__PURE__ */ new Float32Array(16), PROJECTION = /* @__PURE__ */ new Float32Array(16);
+const EYE_TMP = /* @__PURE__ */ new Float32Array(3);
+const UP_Y = /* @__PURE__ */ new Float32Array([0, 1, 0]);
+const UP_Z = /* @__PURE__ */ new Float32Array([0, 0, 1]);
 
 /** The matrix of one sun shadow map of `size` pixels, moved in whole texels so edges never shimmer. */
 export function sunMatrix({ center, radius, back, near, far }, sun, size, ortho, out = new Float32Array(16)) {
-  mat4.lookAt([0, 1, 2].map((k) => center[k] + sun[k] * back), center, Math.abs(sun[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0], VIEW);
+  EYE_TMP[0] = center[0] + sun[0] * back;
+  EYE_TMP[1] = center[1] + sun[1] * back;
+  EYE_TMP[2] = center[2] + sun[2] * back;
+  mat4.lookAt(EYE_TMP, center, Math.abs(sun[1]) > 0.96 ? UP_Z : UP_Y, VIEW);
   mat4.multiply(ortho(-radius, radius, -radius, radius, near, far, PROJECTION), VIEW, out);
-  for (const k of [12, 13]) out[k] = Math.round((out[k] * size) / 2) / (size / 2);
+  const half = size * 0.5;
+  out[12] = Math.round(out[12] * half) / half;
+  out[13] = Math.round(out[13] * half) / half;
   return out;
 }

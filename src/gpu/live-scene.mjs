@@ -583,7 +583,7 @@ export class SceneEdits {
   constructor() {
     this.initialized = this.disposed = this.deviceLost = false;
     this._world = this._shadowArea = null;
-    this._frame = 0; this._lightsDirty = true;
+    this._frame = 0; this._lightsDirty = true; this._lightsVersion = 1;
   }
 
   /** The record of an object by pick id, id or name, or undefined after a warning that names `call`. */
@@ -691,13 +691,13 @@ export class SceneEdits {
   setLights(lights = []) {
     const list = Array.isArray(lights) ? lights : [];
     if (list.length > MAX_CLUSTER_LIGHTS) warnOnce(`The scene has ${list.length} lights; the first ${MAX_CLUSTER_LIGHTS} are used.`);
-    this._settings.lights = list.slice(0, MAX_CLUSTER_LIGHTS); this._lightsDirty = true;
+    this._settings.lights = list.slice(0, MAX_CLUSTER_LIGHTS); this._lightsDirty = true; this._lightsVersion++;
   }
   /** Change light `index`, or add one at the end of the list. */
   updateLight(index, patch) {
     const list = this._settings.lights;
     if (!Number.isInteger(index) || index < 0 || index > list.length || index >= MAX_CLUSTER_LIGHTS) return refuse(`updateLight(${index}): the scene has ${list.length} lights.`);
-    list[index] = { ...list[index], ...patch }; this._lightsDirty = true;
+    list[index] = { ...list[index], ...patch }; this._lightsDirty = true; this._lightsVersion++;
     return true;
   }
   updateLights(a, b) { return typeof a === 'number' ? this.updateLight(a, b) : this.setLights(a); }

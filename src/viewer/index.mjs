@@ -3,7 +3,7 @@
 // inside-solid camera diagnostic warning, WebGL 2 permanent-TDR fallback, and `<gelatin-viewer>` element.
 import {
   ANYTHING, computeBounds, didYouMean, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
-  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, transformBounds, vec3, warnOnce, warnUnknownKeys,
+  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, timeOfDayPatch, transformBounds, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
@@ -47,6 +47,15 @@ function makeAbortError(reason) {
   return Object.assign(new Error(typeof reason === 'string' && reason ? reason : 'mountViewer was aborted'), { name: 'AbortError' });
 }
 
+/** Easing curves for `viewer.flyTo()`. */
+const FLY_EASINGS = /* @__PURE__ */ Object.freeze({
+  linear: (t) => t,
+  quadInOut: (t) => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2),
+  cubicOut: (t) => 1 - (1 - t) ** 3,
+  cubicInOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2),
+  expoOut: (t) => (t >= 1 ? 1 : 1 - (2 ** (-10 * t))),
+});
+
 /** The settings of each call of the viewer, see readOptions(). */
 const SETTINGS = /* @__PURE__ */ (() => {
   const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), view = numberFrom(0);
@@ -55,6 +64,7 @@ const SETTINGS = /* @__PURE__ */ (() => {
     setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: ANYTHING, size: ANYTHING }, drawLines: { color: ANYTHING, closed: ANYTHING, pairs: ANYTHING },
     renderToTexture: { width: pixels, height: pixels, texture: ANYTHING }, advance: { maxStep: numberFrom(0), waitGpu: ANYTHING, resumeRealtime: ANYTHING },
     capturePNG: { width: pixels, height: pixels, aov: ANYTHING, useSoftware: ANYTHING }, setViews: { rect: ANYTHING, camera: ANYTHING },
+    flyTo: { duration: numberFrom(0), easing: ANYTHING, saveHome: ANYTHING },
   };
 })();
 
@@ -284,9 +294,57 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
   const times = new FrameTimes();
   let scene = readScene(null), mounting = true, loads = 0, framed = false;
-  let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden;
+  let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden, autoRender = true;
   let picks = Promise.resolve(), resizeTimer = 0;
   let lastFrameEnd = 0;
+  let flight = null;
+  let savedShadowStrength = null;
+
+  const cancelFlight = () => {
+    if (!flight) return;
+    const f = flight;
+    flight = null;
+    f.resolve({ completed: false, cancelled: true, camera: disposed ? null : view() });
+  };
+
+  const applyFlightEnd = (f) => {
+    const endPose = {
+      target: f.endTarget, up: f.endUp, yaw: f.endYaw, pitch: f.endPitch, distance: f.endDist,
+      fovY: f.endFovY, near: f.endNear, far: f.endFar, ortho: f.endOrtho,
+      ...(f.endOrtho ? { orthoHeight: f.endOrthoHeight } : { orthoHeight: null }),
+    };
+    camera.setPose(endPose, { immediate: true, saveHome: f.saveHome });
+    dirty = true;
+  };
+
+  const stepFlight = (dt) => {
+    if (!flight) return false;
+    const f = flight;
+    f.elapsed += Math.max(0, dt);
+    const rawT = camera.reducedMotion || f.duration <= 0 ? 1 : Math.min(1, f.elapsed / f.duration);
+    if (rawT >= 1) {
+      flight = null;
+      applyFlightEnd(f);
+      f.resolve({ completed: true, cancelled: false, camera: view() });
+      return true;
+    }
+    const k = f.ease(rawT);
+    const lerp = (a, b) => a + (b - a) * k;
+    const target = [lerp(f.startTarget[0], f.endTarget[0]), lerp(f.startTarget[1], f.endTarget[1]), lerp(f.startTarget[2], f.endTarget[2])];
+    const upRaw = [lerp(f.startUp[0], f.endUp[0]), lerp(f.startUp[1], f.endUp[1]), lerp(f.startUp[2], f.endUp[2])];
+    const up = Math.hypot(upRaw[0], upRaw[1], upRaw[2]) > 1e-6 ? vec3.normalize(upRaw) : f.endUp;
+    const stepPose = {
+      target, up, yaw: f.startYaw + f.dYaw * k, pitch: lerp(f.startPitch, f.endPitch), distance: lerp(f.startDist, f.endDist),
+      fovY: lerp(f.startFovY, f.endFovY), near: lerp(f.startNear, f.endNear), far: lerp(f.startFar, f.endFar),
+      ortho: f.startOrtho && f.endOrtho,
+    };
+    if (f.startOrtho && f.endOrtho && f.startOrthoHeight != null && f.endOrthoHeight != null) {
+      stepPose.orthoHeight = lerp(f.startOrthoHeight, f.endOrthoHeight);
+    }
+    camera.setPose(stepPose, { immediate: true });
+    dirty = true;
+    return true;
+  };
 
   let views = [], picking = 0;
   const edges = ([x, y, w, h], width, height) => { const x0 = Math.round(x * width), y0 = Math.round(y * height); return [x0, y0, Math.max(1, Math.round((x + w) * width) - x0), Math.max(1, Math.round((y + h) * height) - y0)]; };
@@ -473,8 +531,47 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setHDRI(source, settings) { return later('setHDRI', null)(source, read('setHDRI', settings)); },
     setTAA: later('setTAA'),
     setSSR: later('setSSR'),
+    async setShadows(enabled, strength) {
+      if (disposed) return;
+      const on = Boolean(enabled);
+      if (typeof renderer.setShadows === 'function') {
+        dirty = true;
+        await renderer.setShadows(on, strength);
+        dirty = true;
+        return;
+      }
+      if (!on) {
+        const cur = renderer.environment?.shadowStrength;
+        if (typeof cur === 'number' && cur > 0.001) savedShadowStrength = cur;
+        renderer.setEnvironment({ shadowStrength: 0 });
+      } else {
+        if (opts.shadows === false) note('setShadows(true): shadows were disabled at mount; pass shadows: true to mountViewer() to enable shadow maps.');
+        const cur = renderer.environment?.shadowStrength;
+        const target = typeof strength === 'number' && Number.isFinite(strength)
+          ? Math.max(0, Math.min(1, strength))
+          : (savedShadowStrength && savedShadowStrength > 0.001 ? savedShadowStrength : (typeof cur === 'number' && cur > 0.001 ? cur : 1));
+        savedShadowStrength = target;
+        renderer.setEnvironment({ shadowStrength: target });
+      }
+      renderer.resetTAA?.();
+      dirty = true;
+    },
     resetTAA: call('resetTAA'),
     setEnvironment(env) { checkEnvironment(env); call('setEnvironment')(env); },
+    setTimeOfDay(hour, todOpts = null) {
+      if (disposed) return null;
+      const patch = timeOfDayPatch(hour, todOpts);
+      if (todOpts && typeof todOpts === 'object') {
+        const { azimuthOffset: _a, latitude: _l, ...rest } = todOpts;
+        Object.assign(patch, rest);
+        if (rest.sunDir == null && (rest.sunElevation != null || rest.sunAzimuth != null)) delete patch.sunDir;
+      }
+      handle.setEnvironment(patch);
+      return renderer.environment ?? patch;
+    },
+    setOceanIfft: later('setOceanIfft', null),
+    bakeShoreBathymetry: later('bakeShoreBathymetry', null),
+    getOceanDebugViews: ask('getOceanDebugViews', null),
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
       if (!found) return;
@@ -521,11 +618,20 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     ]),
 
     async runGpuBenchmark(frameCount = 120) {
-      return (await viewerIo()).runViewerBenchmark({ isDisposed: () => disposed, renderer: () => renderer, view, elapsed: () => elapsed }, frameCount);
+      const prevAuto = autoRender;
+      autoRender = false;
+      if (raf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); raf = 0; }
+      try {
+        return await (await viewerIo()).runViewerBenchmark({ isDisposed: () => disposed, renderer: () => renderer, view, elapsed: () => elapsed }, frameCount);
+      } finally {
+        autoRender = prevAuto;
+        if (autoRender && !disposed) wake();
+      }
     },
 
     frame(what = null, padding = undefined) {
       if (disposed) return null;
+      cancelFlight();
       renderer.flushPendingPositions?.();
       const number = typeof what === 'number', target = number ? scene : typeof what === 'string' ? findObject(scene, what) : what ?? scene;
       if (!target) { note(`frame: unknown object "${what}".${didYouMean(what, scene.objects.map((o) => o.id))}`); return null; }
@@ -534,7 +640,53 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return state;
     },
     getCamera: view,
-    setCamera(pose, poseOpts = {}) { if (disposed) return null; camera.setPose(pose, poseOpts); dirty = true; return view(); },
+    setCamera(pose, poseOpts = {}) { if (disposed) return null; cancelFlight(); camera.setPose(pose, poseOpts); dirty = true; return view(); },
+    flyTo(pose, flyOpts = {}) {
+      if (disposed) return Promise.resolve({ completed: false, cancelled: true, camera: null });
+      cancelFlight();
+      const { duration = 1.2, easing = 'cubicInOut', saveHome = false } = read('flyTo', flyOpts);
+      let ease = FLY_EASINGS.cubicInOut;
+      if (typeof easing === 'function') ease = easing;
+      else if (typeof easing === 'string') {
+        const names = Object.keys(FLY_EASINGS);
+        const found = names.find((n) => n.toLowerCase() === easing.toLowerCase());
+        if (found) ease = FLY_EASINGS[found];
+        else note(`flyTo: unknown easing "${easing}" (valid: ${names.join(', ')}).${didYouMean(easing, names)}`);
+      }
+      const asp = aspect(), start = camera.getCameraState(asp);
+      const probe = new OrbitCameraController({
+        target: start.target, up: start.up, yaw: start.yaw, pitch: start.pitch, distance: start.distance,
+        fovY: start.fovY, near: start.near, far: start.far, ortho: start.ortho, orthoHeight: start.orthoHeight ?? undefined,
+        minDistance: camera.minDistance, maxDistance: camera.maxDistance, aspect: asp, reducedMotion: true, onWarning: note,
+      });
+      probe.setPose(pose ?? {}, { immediate: true });
+      const end = probe.getCameraState(asp);
+      probe.dispose();
+
+      const dYaw = ((((end.yaw - start.yaw) + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+      const spec = {
+        elapsed: 0, duration, ease, saveHome: Boolean(saveHome),
+        startTarget: [...start.target], endTarget: [...end.target],
+        startUp: [...start.up], endUp: [...end.up],
+        startYaw: start.yaw, endYaw: end.yaw, dYaw,
+        startPitch: start.pitch, endPitch: end.pitch,
+        startDist: start.distance, endDist: end.distance,
+        startFovY: start.fovY, endFovY: end.fovY,
+        startNear: start.near, endNear: end.near,
+        startFar: start.far, endFar: end.far,
+        startOrtho: Boolean(start.ortho), endOrtho: Boolean(end.ortho),
+        startOrthoHeight: start.orthoHeight ?? null, endOrthoHeight: end.orthoHeight ?? null,
+      };
+      if (duration <= 0 || camera.reducedMotion) {
+        applyFlightEnd(spec);
+        return Promise.resolve({ completed: true, cancelled: false, camera: view() });
+      }
+      return new Promise((resolve) => {
+        flight = { ...spec, resolve };
+        dirty = true;
+        wake();
+      });
+    },
 
     getTelemetry() {
       const t = renderer.getTelemetry();
@@ -558,7 +710,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (resizeTimer) commitResize();
       stepped = !resumeRealtime;
       const total = Math.max(0, Number(seconds) || 0), steps = maxStep > 0 && total > maxStep ? Math.ceil(total / maxStep) : 1;
-      for (let s = 0; s < steps; s++) { const dt = total / steps; elapsed += dt; camera.update(dt); runTick(dt); }
+      for (let s = 0; s < steps; s++) { const dt = total / steps; elapsed += dt; stepFlight(dt); camera.update(dt); runTick(dt); }
       const rendered = draw();
       if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost */ });
       return { time: elapsed, frameIndex: frames, rendered };
@@ -622,8 +774,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     dispose() {
       if (disposed) return;
       disposed = true;
+      cancelFlight();
       signal?.removeEventListener?.('abort', onAbort);
-      if (raf) cancelAnimationFrame(raf);
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
       clearTimeout(resizeTimer);
       resizes?.disconnect(); visibility?.disconnect();
       if (typeof window !== 'undefined') window.removeEventListener?.('resize', onResize);
@@ -640,6 +793,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setDrsEnabled: { value: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true; } }, enumerable: false },
     updateTransformXYZ: { value: (ref, x, y, z) => { if (disposed) return false; dirty = true; return renderer.updateTransformXYZ ? renderer.updateTransformXYZ(ref, x, y, z) : renderer.updateTransform(ref, { pos: [x, y, z] }); }, enumerable: false },
     updatePositions: { value: (ids, xyz) => { if (disposed) return 0; dirty = true; return renderer.updatePositions ? renderer.updatePositions(ids, xyz) : 0; }, enumerable: false },
+    setAutoRender: { value: (flag) => { autoRender = Boolean(flag); if (!autoRender) { if (raf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); raf = 0; } } else if (!disposed) wake(); }, enumerable: false },
   });
 
   const onAbort = () => { handle.dispose(); };
@@ -648,6 +802,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   if (opts.interactive !== false) {
     camera.attach(canvas, {
       onChange() { dirty = true; },
+      onUserInput() { cancelFlight(); },
       onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin4] pickAt failed:', e)); },
       onAovHotkey(mode) { handle.setAOVMode(mode); },
     });
@@ -661,18 +816,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
   const tick = (now) => {
     raf = 0;
-    if (disposed || mounting || !onScreen || !pageShown) return;
+    if (disposed || mounting || !autoRender || !onScreen || !pageShown) return;
     try {
       const dt = lastTick > 0 ? Math.min(0.1, Math.max(0, (now - lastTick) / 1000)) : 1 / 60;
       lastTick = now;
       if (!stepped && !camera.reducedMotion) elapsed += dt;
+      if (stepFlight(dt)) dirty = true;
       if (camera.update(dt)) dirty = true;
       if (!stepped) runTick(dt);
-      if (!picking && (dirty || (animated && !camera.reducedMotion && !stepped))) draw(false);
+      if (!picking && (dirty || flight || (animated && !camera.reducedMotion && !stepped))) draw(false);
     } catch (e) { console.error('[Gelatin4] render loop error:', e); } finally { schedule(); }
   };
-  const schedule = () => { if (!disposed && !mounting && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
-  const wake = () => { if (!mounting && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
+  const schedule = () => { if (!disposed && !mounting && autoRender && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
+  const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
 
   const onPageShown = () => { pageShown = !document.hidden; wake(); };
   let resizes = null, visibility = null;

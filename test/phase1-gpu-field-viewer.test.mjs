@@ -5,8 +5,10 @@ import { canvas, devices, install, log, memory } from './helpers/fake-gpu.mjs';
 import { createScene, defineMaterial, geom, mountViewer, packCompactScatter } from '../src/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import { PBR_MAX_TEX_SIZE, TILING_NOISE_WGSL, bakeProceduralMaterialArrays, bakeHoistedMaterial, createExternalMaterialArrays } from '../src/gpu/pbr-baker.mjs';
-import { TAA_WGSL, COMPOSITE_AGX_WGSL, DEPTH_RESOLVE_WGSL, buildCustomFieldPbrWgsl } from '../src/gpu/shaders.mjs';
-import { PBR_HDR, COMMON_WGSL } from '../src/gpu/pbr-include.mjs';
+import { TAA_WGSL, COMPOSITE_AGX_WGSL, DEPTH_RESOLVE_WGSL, SSR_WGSL, SSR_BLUR_WGSL, CLUSTER_LIGHTS_WGSL, GLASS_WGSL, PBR_MESH_WGSL, CLUSTER_COUNT, buildCustomFieldPbrWgsl } from '../src/gpu/shaders.mjs';
+import { packLights } from '../src/gpu/light-pack.mjs';
+import { sunAreas } from '../src/gpu/sun-shadow.mjs';
+import { PBR_HDR, COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL } from '../src/gpu/pbr-include.mjs';
 import { DynamicSkyBaker } from '../src/gpu/sky-baker.mjs';
 import { resolveExternalTexSource } from '../src/gpu/texture-source.mjs';
 import { mat4 } from '../src/core/index.mjs';
@@ -129,25 +131,26 @@ test('O(1) live edits: GPU visibility bitflag toggle, swap-with-last removal, sl
   assert.equal(memory(devices.at(-1)).bytes, 0);
 });
 
-test('automatic GPU frustum + Hi-Z culling gates on >= 16 batches or gpuCull:true and keeps firstInstance===0 with dynamic u_batch offsets', async () => {
-  // Single-batch small scene stays on fast GPURenderBundle unless gpuCull:true
+test('automatic GPU frustum + Hi-Z culling gates on >= 512 instances or gpuCull:true and keeps firstInstance===0 with dynamic u_batch offsets', async () => {
+  // Multi-batch CAD/studio scene (< 512 instances, even 48 distinct meshes) stays on fast GPURenderBundle unless gpuCull:true
   const rSmall = new WebGpuCinemaRenderer({ environment: 'studio', ssao: false, ssgi: false, shadows: false });
   await rSmall.init(canvas());
   const sSmall = createScene({});
-  for (let i = 0; i < 72; i++) sSmall.add(`o${i}`, BOX, { color: '#66aaee' }, { pos: [(i % 12) * 2, Math.floor(i / 12) * 2, 0] });
+  for (let i = 0; i < 48; i++) sSmall.add(`o${i}`, geom.bevelBox(0.5 + i * 0.01, 0.5, 0.5, 0.02, 1), { color: '#66aaee' }, { pos: [(i % 8) * 2, Math.floor(i / 8) * 2, 0] });
   await rSmall.setScene(sSmall);
   await settle(rSmall);
-  assert.equal(rSmall._culler, null, '1-batch small-mesh scene avoids compute cull barrier overhead');
+  assert.equal(rSmall._culler, null, '48-batch < 512-instance CAD assembly stays on fast GPURenderBundle');
   rSmall.dispose();
 
-  // Multi-batch scene (>= 16 distinct meshes) automatically activates InstanceCuller with firstInstance===0 + dynamic u_batch offsets (Bug F)
-  const r = new WebGpuCinemaRenderer({ environment: 'studio', ssao: false, ssgi: false, shadows: false });
+  // Explicit gpuCull:true (or >= 512 instances) activates async InstanceCuller with firstInstance===0 + dynamic u_batch offsets
+  const r = new WebGpuCinemaRenderer({ environment: 'studio', ssao: false, ssgi: false, shadows: false, gpuCull: true });
   await r.init(canvas());
   const s = createScene({});
   for (let i = 0; i < 18; i++) s.add(`b${i}`, geom.bevelBox(0.5 + i * 0.02, 0.5, 0.5, 0.02, 1), { color: '#66aaee' }, { pos: [i * 2, 0, 0] });
   await r.setScene(s);
   await settle(r);
-  assert.ok(r._culler, 'InstanceCuller automatically loaded for >= 16 batches');
+  await settle(r); // async culled pipelines resolve cleanly without blocking main thread
+  assert.ok(r._culler, 'InstanceCuller loaded when gpuCull:true');
   assert.equal(r._culler.batches.length, 18);
 
   // Verify indirect reset buffer ALWAYS writes firstInstance === 0 (baseline WebGPU 1.0 legal without indirect-first-instance!)
@@ -495,4 +498,167 @@ test('exponential backoff TDR recovery invokes onDeviceRestored({ invalidateText
   }
   assert.equal(permanent, true, 'onDeviceLostPermanent fires after backoff retries exhaust');
   r2.dispose();
+});
+
+test('Wave 5: dynamic >8 lights re-dispatch cs_cluster_lights under static camera via monotonic _lightsVersion + tight 32-slice Z bounds', async () => {
+  assert.equal(CLUSTER_COUNT, 4608, '16x9x32 tight clustered light grid');
+  assert.match(CLUSTER_LIGHTS_WGSL, /var<workgroup>wgSp:array<vec4f,64>/, 'cluster compute caches light spheres in workgroup memory');
+  assert.match(CLUSTER_LIGHTS_WGSL, /nL=normalize/, 'cluster compute uses exact frustum side-plane culling');
+  assert.match(PBR_HDR, /struct BrdfPrep/, 'hoisted view/material BRDF prep runs once per fragment before light loop');
+  assert.match(PBR_HDR, /clusterGrid\[4608u\]/, 'fragment shader reads tight active light Z-bounds metadata');
+
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: false, taa: false, shadows: false, environment: { preset: 'studio', bloomStrength: 0.2 } });
+  await r.init(canvas(320, 180), { width: 320, height: 180 });
+  const sc = createScene({ preset: 'studio', bloomStrength: 0.2 });
+  sc.add('box', BOX, { color: '#aaa' });
+  const lights = Array.from({ length: 16 }, (_, i) => ({
+    id: `L${i}`, type: 'point', pos: [i - 8, 2, -4], color: [1, 0.8, 0.5], intensity: 12, range: 10,
+  }));
+  for (const l of lights) sc.addLight(l);
+  await r.setScene(sc);
+  await settle(r);
+
+  let clusterDispatches = 0;
+  const origEnc = r.device.createCommandEncoder.bind(r.device);
+  r.device.createCommandEncoder = (...a) => {
+    const enc = origEnc(...a);
+    const origCp = enc.beginComputePass.bind(enc);
+    enc.beginComputePass = (...ca) => {
+      const cp = origCp(...ca);
+      let curPipe = null;
+      const origSet = cp.setPipeline.bind(cp), origDisp = cp.dispatchWorkgroups.bind(cp);
+      cp.setPipeline = (p) => { curPipe = p; return origSet(p); };
+      cp.dispatchWorkgroups = (x, y, z) => {
+        if (curPipe?.d?.compute?.entryPoint === 'cs_cluster_lights') {
+          assert.equal(x, Math.ceil(CLUSTER_COUNT / 64));
+          clusterDispatches++;
+        }
+        return origDisp(x, y, z);
+      };
+      return cp;
+    };
+    return enc;
+  };
+  // Stationary camera + unchanged lights must NOT re-dispatch cs_cluster_lights
+  r.render(CAMERA, 0.1, { force: true });
+  r.render(CAMERA, 0.2, { force: true });
+  assert.equal(clusterDispatches, 0, 'stationary lights + static camera reuse cached cluster grid');
+
+  // Moving lights under a STATIC camera MUST re-dispatch cs_cluster_lights every update!
+  lights[0].pos[0] += 1.5;
+  r.updateLights(lights);
+  r.render(CAMERA, 0.3, { force: true });
+  assert.equal(clusterDispatches, 1, 'updateLights under static camera re-runs cs_cluster_lights');
+
+  lights[0].pos[2] -= 2.0;
+  r.updateLights(lights);
+  r.render(CAMERA, 0.4, { force: true });
+  assert.equal(clusterDispatches, 2, 'second updateLights under static camera re-runs cs_cluster_lights');
+  assert.ok(r._clusterZFar < 50 && r._clusterZFar >= r._clusterZBias, `tight active clusterZFar expected < 50, got ${r._clusterZFar}`);
+  r.dispose();
+});
+
+test('Wave 5: bilateral SSR denoiser + metallic tint/coplanarity guard & glass opqDep foreground-bleed rejection', async () => {
+  assert.match(SSR_WGSL, /curvGuard/, 'SSR applies world-space +-3px coplanarity curvature guard');
+  assert.match(SSR_WGSL, /metalTint/, 'SSR tints metallic reflections by surface chromaticity');
+  assert.match(SSR_BLUR_WGSL, /fn fs_ssr_blur/, 'SSR exports depth-guided bilateral denoiser pass');
+  assert.doesNotMatch(SSR_BLUR_WGSL, /texture_storage_2d/, 'SSR blur is strictly WebGPU 1.0 fragment-pass legal');
+  assert.match(GLASS_WGSL, /textureLoad\(opqDep,/, 'fs_glass_front guards refracted UV against foreground depth bleed');
+  assert.match(GLASS_WGSL, /fn trCluster/, 'glass & water share 32-slice tight Z-bounds cluster lookup');
+
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssr: true, ssao: false, ssgi: false, taa: false, environment: 'studio' });
+  await r.init(canvas(320, 180), { width: 320, height: 180 });
+  await r.setScene({ objects: [{ id: 'a', mesh: BALL }] });
+  await settle(r);
+  assert.ok(r._rt.ssr && r._rt.ssrB, 'enabling SSR allocates half-res ping-pong targets for bilateral denoiser');
+  assert.ok(r._bg.ssrBlur?.length === 2, 'SSR bilateral blur binds horizontal and vertical passes');
+  r.dispose();
+});
+
+test('Wave 5: zero-GC packLights fast path preserves typo warnings, RTE shift, shrinking tail clear, and adaptive TBDR single-cascade CSM', () => {
+  const out = new Float32Array(16 * 16);
+  const mats = new Float32Array(12 * 16);
+  const lights = [
+    { id: 'p0', type: 'point', pos: [10, 2, -5], color: [1, 0.5, 0.25], intensity: 20, range: 14 },
+    { id: 's0', type: 'spot', pos: [4, 6, 0], dir: [0, -1, 0], color: [0.2, 0.6, 1], intensity: 15, range: 12, outerCone: 0.5, innerCone: 0.3 },
+    { id: 'd0', type: 'directional', dir: [0, -1, 0], color: [1, 1, 1], intensity: 3 },
+  ];
+  assert.equal(packLights(lights, false, out, mats, [10, 0, -5]), 0);
+  // RTE shift subtracted cleanly in-place
+  assert.equal(out[0], 0); assert.equal(out[1], 2); assert.equal(out[2], 0); assert.equal(out[3], 14);
+  assert.equal(out[15], 1);
+  assert.equal(out[16 + 15], 1);
+  assert.ok(Math.abs(out[16 + 11] - Math.cos(0.5)) < 1e-6);
+  assert.equal(out[32 + 15], 2);
+
+  // Shrinking list zeroes vacated trailing slots cleanly
+  packLights(lights.slice(0, 1), false, out, mats);
+  assert.equal(out[16 + 15], 0);
+  assert.equal(out[32 + 15], 0);
+
+  // Unknown key typo still falls back to normalizeLight() and emits warning
+  const beforeWarn = warnings.length;
+  packLights([{ id: 'bad_w5', pos: [0, 1, 0], intensty: 9 }], false, out, mats);
+  assert.ok(warnings.slice(beforeWarn).some((w) => /intensty/.test(w)), 'unknown light key still warns via slow path');
+
+  // Adaptive single-cascade CSM covers 40x40 Bench A arena (radius ~32m, distance ~46m) cleanly on Desktop & TBDR
+  const [sDesk] = sunAreas({ center: [0, 0.5, 0], radius: 32 }, [0, 26, 38], [0, 0.5, 0], 0);
+  assert.equal(sDesk.singleCascade, true, '32m arena at d=46m fits inside 1 crisp desktop cascade');
+  const [sTbdr] = sunAreas({ center: [0, 0.5, 0], radius: 42 }, [0, 26, 38], [0, 0.5, 0], 0, { isTbdr: true });
+  assert.equal(sTbdr.singleCascade, true, '42m arena on TBDR fits inside 1 cascade');
+  const [sHuge] = sunAreas({ center: [0, 0, 0], radius: 60 }, [0, 26, 38], [0, 0, 0], 0, { isTbdr: true });
+  assert.equal(sHuge.singleCascade, false, '60m large scene retains full 2-cascade CSM even on TBDR');
+});
+
+test('Wave 7: radiometric glass/clearcoat softbox normalization, pinwheel-free anisotropy, zero-recompile setHDRI, studio backgroundColor, fused SSR+TAA+vignette, and truthful telemetry', async () => {
+  // 1. Glass & PBR softbox normalization + no double-softbox when HDRI active + clearcoat IBL attenuation
+  assert.match(GLASS_WGSL, /modeParams\.x==5u&&u_frame\.hdriParams\.w<=0\.75/, 'glass skips analytic softboxes when HDRI is active');
+  assert.match(GLASS_WGSL, /let fill=\(sw\*sw\)\/max\(a1\*a1,1e-5\)/, 'glass softboxes apply radiometric solid-angle normalization');
+  assert.ok(!GLASS_WGSL.includes('let rm=trEnv('), 'fs_glass_front removes redundant double-Fresnel rm term');
+  assert.ok(!GLASS_WGSL.includes('gEnv(N,V,clamp(m.baseColorRough.w,0.02,0.65)'), 'fs_glass_back uses lean env-only interior reflection');
+  assert.match(PBR_SHADING_INCLUDE_WGSL, /modeParams\.x==5u&&u_frame\.hdriParams\.w<=0\.75/, 'PBR skips analytic softboxes when HDRI is active');
+  assert.match(PBR_SHADING_INCLUDE_WGSL, /let cFill=sw2\/max\(c1\*c1,1e-5\)/, 'clearcoat softbox applies radiometric normalization');
+  assert.match(PBR_SHADING_INCLUDE_WGSL, /indRd\*=\(1\.0-ccF\)/, 'clearcoat IBL attenuates base layer by (1 - F_coat * cc)');
+  assert.match(PBR_SHADING_INCLUDE_WGSL, /dot\(rc,rc\)\/px2/, 'radial/ring anisotropy uses scale-invariant pole damping without cylinder equator singularities');
+  assert.ok(!PBR_MESH_WGSL.includes('v.position-ln*dot(v.position,ln)'), 'vs_pbr_mesh no longer projects local position onto vertex normal (eliminates pinwheels)');
+  assert.match(PBR_MESH_WGSL, /vec3f\(-v\.position\.z,0\.0,v\.position\.x\)/, 'vs_pbr_mesh passes smooth azimuthal vector around local Y');
+  assert.match(SSR_BLUR_WGSL, /s0\.a\+sL1\.a\+sR1\.a<=0\.001/, 'fs_ssr_blur early-outs empty/matte pixels before depth loads');
+  assert.match(TAA_WGSL, /fs_taa_composite[\s\S]*u_frame\.renderParams\.w/, 'fs_taa_composite applies vignette for fused SSR+TAA+vignette');
+
+  // 2. Zero-recompile setHDRI(), env.backgroundColor uniform packing, fused SSR+TAA+vignette, and truthful shadowCascades telemetry
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: true, taa: true, shadows: true, shadowSize: 512 });
+  await r.init(canvas(320, 180), { width: 320, height: 180 });
+  const sc = createScene({ preset: 'studio', backgroundColor: '#0c0e14', bloomStrength: 0, vignette: 0.18 });
+  sc.add('box', BOX, { color: '#a7aeb9', metallic: 0.96, roughness: 0.24, anisotropy: 0.78, anisoMode: 'radial' });
+  await r.setScene(sc);
+  await settle(r);
+
+  // Verify backgroundColor sets bit 23 and writes linear RGB to skyZenith in studio mode
+  assert.equal((r._fU[99] & (1 << 23)) !== 0, true, 'backgroundColor sets modeParams.w bit 23');
+  assert.ok(r._fF[76] < 0.01 && r._fF[78] < 0.02, `studio backgroundColor linear RGB packed in skyZenith: [${r._fF[76]}, ${r._fF[77]}, ${r._fF[78]}]`);
+  // Verify truthful activeSunCascades telemetry
+  assert.equal(r.getTelemetry().shadowCascades, r.activeSunCascades, 'getTelemetry().shadowCascades matches activeSunCascades');
+  assert.equal(r.getTelemetry().shadowCascades, 1, 'small studio scene truthfully reports 1 active cascade');
+
+  // Verify fused taaComp runs even with ssr:true + vignette:0.18 when bloomStrength === 0
+  log.calls.length = 0;
+  r.render(CAMERA, 0.2, { force: true });
+  const eps = log.calls.map((c) => c.pipeline?.d?.fragment?.entryPoint);
+  assert.ok(eps.includes('fs_taa_composite'), `SSR+TAA+vignette fuses into fs_taa_composite, got ${JSON.stringify(eps)}`);
+  assert.ok(!eps.includes('fs_composite'), 'fused SSR+TAA+vignette skips separate fs_composite pass');
+
+  // Verify setHDRI() triggers ZERO new PBR/sky pipeline compiles!
+  const dev = r.device;
+  let newPbrCompiles = 0;
+  const origAsync = dev.createRenderPipelineAsync.bind(dev);
+  dev.createRenderPipelineAsync = (desc) => {
+    const ep = desc?.fragment?.entryPoint || '';
+    if (/^fs_(pbr|sky)/.test(ep)) newPbrCompiles++;
+    return origAsync(desc);
+  };
+  const tinyHdri = { width: 8, height: 4, data: new Float32Array(8 * 4 * 4).fill(0.5) };
+  await r.setHDRI(tinyHdri, { intensity: 0.85, background: false });
+  await r.whenHdriReady();
+  assert.equal(newPbrCompiles, 0, `setHDRI() must NOT recompile pO/sky pipelines (got ${newPbrCompiles})`);
+  r.dispose();
 });

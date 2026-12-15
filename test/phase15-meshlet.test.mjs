@@ -13,11 +13,12 @@ import fs from 'node:fs';
 
 const hasMeshletWasm = fs.existsSync(new URL('../dist/kernels/meshlet.wasm', import.meta.url));
 
-import { sphere, torus } from '../src/geom/primitives.mjs';
+import { sphere, torus, grid } from '../src/geom/primitives.mjs';
 import {
   loadBvhWasm,
   buildCwbvhWasm,
   traceRayCwbvhWasm,
+  buildMeshletDagWasm,
   unpackQuantizedMeshletVertex,
   unpackMeshletTriangle,
 } from '../src/wasm/index.mjs';
@@ -229,6 +230,12 @@ test('Phase 1.5 CLOD DAG: SIMD128 WASM build, un-inflated RMS QEM error, high co
 
   assert.equal(asset.isClodDag, true);
   assert.equal(asset.backend, hasMeshletWasm ? 'wasm' : 'js');
+  assert.equal(asset.stats.buildBackend, hasMeshletWasm ? 'wasm' : 'js');
+  assert.equal(asset.stats.backend, hasMeshletWasm ? 'wasm' : 'js');
+  const forcedJsAsset = buildMeshletHierarchy(sphere(1.0, 24, 16, { computeDerivatives: false }), { maxTrisPerMeshlet: 64, forceJs: true });
+  assert.equal(forcedJsAsset.backend, 'js');
+  assert.equal(forcedJsAsset.stats.buildBackend, 'js');
+  assert.equal(forcedJsAsset.stats.backend, 'js');
   assert.ok(asset.stats.lodLevels >= 5);
   assert.ok(asset.bvhNodeCount > 1 && asset.bvhNodes.byteLength === asset.bvhNodeCount * MESHLET_BVH_BYTES);
   assert.ok(asset.groups.length > 1);
@@ -288,6 +295,8 @@ test('Phase 1.5 CLOD DAG: SIMD128 WASM build, un-inflated RMS QEM error, high co
   const aHit = await buildMeshletHierarchyAsync(mesh, { maxTrisPerMeshlet: 64, maxLodLevels: 6, cacheAdapter: mockOpfs });
   assert.equal(aHit.fromCache, true);
   assert.equal(aHit.cacheKind, 'opfs-mock');
+  assert.equal(aHit.stats.buildBackend, aMiss.stats.buildBackend);
+  assert.equal(aHit.stats.backend, aMiss.stats.backend);
   assert.equal(gets, 2);
   assert.equal(sets, 1);
   assert.deepEqual(Array.from(aHit.clodDescriptors), Array.from(aMiss.clodDescriptors));
@@ -522,6 +531,7 @@ test('Phase 1.5 Desktop VisBuffer (#45/#102 Direct-Swapchain + Unified Single-Pa
           colorLoadOps: desc.colorAttachments.map((a) => a.loadOp),
           colorViews: desc.colorAttachments.map((a) => a.view),
           hasDepth: Boolean(desc.depthStencilAttachment),
+          depthReadOnly: Boolean(desc.depthStencilAttachment?.depthReadOnly),
           depthLoadOp: desc.depthStencilAttachment?.depthLoadOp ?? null,
           depthView: desc.depthStencilAttachment?.view ?? null,
           draws: 0,
@@ -545,7 +555,8 @@ test('Phase 1.5 Desktop VisBuffer (#45/#102 Direct-Swapchain + Unified Single-Pa
     assert.equal(passLog[0].colorCount, 1);
     assert.equal(passLog[0].indirects, 1);
     assert.equal(passLog[1].colorCount, 3);
-    assert.equal(passLog[1].hasDepth, false);
+    assert.equal(passLog[1].depthLoadOp, null, 'Unified resolve uses read-only scene depth for sky Early-Z (never writes/clears depth)');
+    assert.equal(passLog[1].depthReadOnly, true);
     assert.equal(desk.createdTextures.filter((t) => t.format === 'depth32float').length, 0, 'Standard PBR VisBuffer must NEVER allocate matDepthTex');
     assert.equal(desk.createdTextures.filter((t) => t.format === 'r32uint').length, 1, 'VisBuffer allocates strictly 1 r32uint visTex');
 
@@ -693,6 +704,8 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
     assert.equal(bigCtx.computePipelines.find((p) => p.entryPoint === 'cs_bvh_traverse_pass1')?.constants?.G4_STATS, 1);
 
     const bigEntries = [];
+    const bigCopies = [];
+    const bigIndirectCalls = [];
     const bigEnc = {
       beginComputePass() {
         let cur = null;
@@ -702,6 +715,9 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
           dispatchWorkgroups() { if (cur) bigEntries.push(cur.entryPoint); },
           end() {},
         };
+      },
+      copyBufferToBuffer(src, srcOff, dst, dstOff, size) {
+        bigCopies.push({ src, srcOff, dst, dstOff, size });
       },
     };
     bigCtx.renderer.setHasPrevDepth(true);
@@ -713,6 +729,10 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
       setPipeline(p) { this.cur = p; },
       setBindGroup() {},
       dispatchWorkgroups() { if (this.cur) bigEntries.push(this.cur.entryPoint); },
+      dispatchWorkgroupsIndirect(buf, off) {
+        if (this.cur) bigEntries.push(this.cur.entryPoint);
+        bigIndirectCalls.push({ entry: this.cur?.entryPoint, buf, off });
+      },
     };
     bigCull.dispatch(mockPass2);
 
@@ -720,6 +740,16 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
     assert.ok(bigEntries.includes('cs_hiz_wg_chain'), 'Must chain HZB via workgroup multi-mip pass');
     assert.ok(bigEntries.includes('cs_bvh_traverse_pass1'), 'Must run single-dispatch workgroup 8-way BVH traversal');
     assert.ok(bigEntries.includes('cs_hiz_retest_pass2'), 'Must run Pass-2 Hi-Z re-test against fresh HZB');
+    assert.equal(bigCopies.length, 1, '2-pass Hi-Z must copy pass2 indirect args (12 B at offset 36) into dedicated pass2Ind buffer');
+    assert.equal(bigCopies[0].srcOff, 36);
+    assert.equal(bigCopies[0].dstOff, 0);
+    assert.equal(bigCopies[0].size, 12);
+    assert.equal(bigIndirectCalls.length, 1, 'Pass-2 Hi-Z retest must use dispatchWorkgroupsIndirect on dedicated indirect buffer');
+    assert.equal(bigIndirectCalls[0].entry, 'cs_hiz_retest_pass2');
+    assert.equal(bigIndirectCalls[0].buf, bigCopies[0].dst);
+    assert.equal(bigIndirectCalls[0].off, 0);
+    assert.equal(bigIndirectCalls[0].buf.usage & globalThis.GPUBufferUsage.STORAGE, 0,
+      'pass2Ind indirect buffer must NOT have STORAGE usage (prevents WebGPU Indirect|Storage read-write sync-scope hazard)');
 
     rtBig.dispose();
     assert.ok(bigCtx.createdTextures.every((t) => t.destroyed), 'Zero leaked textures on multi-slab dispose');
@@ -796,4 +826,128 @@ test('Phase 1.5 flat-shaded unshared-vertex sphere packs compactly (21 tris/clus
   assert.ok(aWasm.bvhNodeCount <= 500, `WASM flat sphere bloated to ${aWasm.bvhNodeCount} BVH nodes`);
   const cut = evaluateMeshletCutCPU([aWasm], [{ assetIndex: 0 }], { eye: [0, 0, 30], target: [0, 0, 0], fovDeg: 45, width: 512, height: 320 }, { errorThresholdPx: 1.5 });
   assert.ok(cut.visibleTriangles >= 14000, `Expected full front hemisphere (~15k tris) visible at 30m, got ${cut.visibleTriangles}`);
+});
+
+test('Phase 1.5 v1.2 autoLodLevels coarsens high-poly closed & open meshes to <= 2 root clusters, exposes lod0Tris, and cuts Bench B cleanly', async () => {
+  await primeMeshletWasm();
+
+  // Closed high-poly displaced rock (147k tris when WASM is built, 16k in pure-JS CI for fast test time)
+  const rockU = hasMeshletWasm ? 384 : 128;
+  const rockV = hasMeshletWasm ? 192 : 64;
+  const rock = sphere(4, rockU, rockV, { computeDerivatives: false });
+  for (let i = 0; i < rock.positions.length; i += 3) {
+    const x = rock.positions[i], y = rock.positions[i + 1], z = rock.positions[i + 2];
+    const s = 1 + 0.12 * Math.sin(x * 1.7) * Math.cos(y * 2.1) + 0.08 * Math.sin(z * 2.9);
+    rock.positions[i] *= s;
+    rock.positions[i + 1] *= s;
+    rock.positions[i + 2] *= s;
+  }
+  const rockAsset = buildMeshletHierarchy(rock);
+  assert.equal(rockAsset.stats.lod0Tris, rockAsset.stats.lod0Triangles);
+  assert.ok(rockAsset.stats.lod0Tris >= (hasMeshletWasm ? 140000 : 15000));
+  assert.ok(rockAsset.stats.rootClusters <= 2, `Expected <= 2 root clusters on rock, got ${rockAsset.stats.rootClusters}`);
+  assert.equal(rockAsset.stats.rootClusters, rockAsset.stats.perLodMeshlets[rockAsset.stats.lodLevels - 1]);
+
+  // Open displaced terrain grid also coarsens to <= 2 root clusters via super-group root unlock
+  const gridN = hasMeshletWasm ? 160 : 80;
+  const cliff = grid(gridN, gridN, (u, v) => [(u - 0.5) * 60, Math.sin(u * 6) * 4 + Math.cos(v * 5) * 3, (v - 0.5) * 60], {
+    computeDerivatives: false,
+  });
+  const cliffAsset = buildMeshletHierarchy(cliff);
+  assert.equal(cliffAsset.stats.lod0Tris, cliffAsset.stats.lod0Triangles);
+  assert.ok(cliffAsset.stats.rootClusters <= 2, `Expected <= 2 root clusters on open grid, got ${cliffAsset.stats.rootClusters}`);
+
+  // Explicit autoLodLevels: false respects legacy 6-LOD cap
+  const capped = buildMeshletHierarchy(cliff, { autoLodLevels: false });
+  assert.ok(capped.stats.lodLevels <= 6, `Expected <= 6 LODs with autoLodLevels:false, got ${capped.stats.lodLevels}`);
+
+  // Calibrated chordal sagitta prevents 66x mid-LOD inflation on Bench B (400 x 25k-tri spheres at 640x420)
+  const benchSphere = buildMeshletHierarchy(sphere(0.85, 160, 80, { computeDerivatives: false }));
+  assert.ok(benchSphere.stats.rootClusters <= 2);
+  const inst400 = [];
+  for (let r = 0; r < 20; r++) {
+    for (let c = 0; c < 20; c++) {
+      inst400.push({ pos: [(c - 9.5) * 2.4, 0, (r - 9.5) * 2.4] });
+    }
+  }
+  const farCut = evaluateMeshletCutCPU(
+    benchSphere,
+    inst400,
+    { eye: [0, 18, 28], target: [0, 0, 0], fov: 45, width: 640, height: 420 },
+    { errorThresholdPx: 1.5 },
+  );
+  assert.ok(farCut.visibleClusters > 0 && farCut.visibleClusters <= 1800,
+    `Bench B 400x cut should stay tight (<= 1800 clusters), got ${farCut.visibleClusters}`);
+  assert.ok(farCut.visibleTriangles > 0 && farCut.visibleTriangles <= 90000,
+    `Bench B 400x cut should draw <= 90k tris (was 600k!), got ${farCut.visibleTriangles}`);
+});
+
+test('Phase 1.5 hard-edge split-face cube preserves exact 24.0 m^2 surface area across EVERY LOD 0..root (WASM & JS)', async () => {
+  await primeMeshletWasm();
+  // Build 6 split-vertex 40x40 cube faces (total surface area = 6 * 2 * 2 = 24.0000 m^2, hard 90-deg creases)
+  const n = 40;
+  const pos = [], nrm = [], uv = [], idx = [];
+  const faces = [
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+    [[0, 1, 0], [1, 0, 0], [0, 0, -1]],
+    [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+    [[0, 0, 1], [1, 0, 0], [0, 1, 0]],
+    [[0, 0, -1], [-1, 0, 0], [0, 1, 0]],
+  ];
+  for (const [fN, fU, fV] of faces) {
+    const base = pos.length / 3;
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const u = (i / n) * 2 - 1, v = (j / n) * 2 - 1;
+        pos.push(fN[0] + fU[0] * u + fV[0] * v, fN[1] + fU[1] * u + fV[1] * v, fN[2] + fU[2] * u + fV[2] * v);
+        nrm.push(fN[0], fN[1], fN[2]);
+        uv.push(i / n, j / n);
+      }
+    }
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const a = base + j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
+        idx.push(a, b, d, a, d, c);
+      }
+    }
+  }
+  const box = {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(nrm),
+    uvs: new Float32Array(uv),
+    indices: new Uint32Array(idx),
+  };
+
+  const checkAllLodsArea = (dag, label) => {
+    let roots = 0;
+    const u32 = dag.descriptors, f32 = dag.descriptorsF32, p = box.positions;
+    const areaByLod = new Float64Array(dag.lodLevels);
+    for (let c = 0; c < dag.clusterCount; c++) {
+      const b = c * 20;
+      if (f32[b + 13] >= 1e8) roots++;
+      const lod = (u32[b + 16] >>> 16) & 0xff;
+      const vOff = u32[b + 14], tOff = u32[b + 15], tCnt = (u32[b + 16] >>> 8) & 0xff;
+      for (let t = 0; t < tCnt; t++) {
+        const pk = dag.meshletTris[tOff + t];
+        const i0 = dag.meshletVerts[vOff + (pk & 0xff)];
+        const i1 = dag.meshletVerts[vOff + ((pk >>> 8) & 0xff)];
+        const i2 = dag.meshletVerts[vOff + ((pk >>> 16) & 0xff)];
+        const ax = p[i1 * 3] - p[i0 * 3], ay = p[i1 * 3 + 1] - p[i0 * 3 + 1], az = p[i1 * 3 + 2] - p[i0 * 3 + 2];
+        const bx = p[i2 * 3] - p[i0 * 3], by = p[i2 * 3 + 1] - p[i0 * 3 + 1], bz = p[i2 * 3 + 2] - p[i0 * 3 + 2];
+        areaByLod[lod] += 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+      }
+    }
+    assert.ok(roots <= 6, `${label}: expected <= 6 roots (1 per orthogonal cube face), got ${roots}`);
+    for (let lod = 0; lod < dag.lodLevels; lod++) {
+      assert.ok(Math.abs(areaByLod[lod] - 24.0) < 0.05,
+        `${label} LOD ${lod}: cube surface area drifted to ${areaByLod[lod].toFixed(4)} (expected 24.0000)`);
+    }
+  };
+
+  checkAllLodsArea(buildMeshletDagWasm(box, { maxVerts: 64, maxTris: 64 }), hasMeshletWasm ? 'WASM' : 'JS');
+  checkAllLodsArea(buildMeshletDagWasm(box, { maxVerts: 64, maxTris: 64, forceJs: true }), 'forceJs');
+  const boxAsset = buildMeshletHierarchy(box);
+  assert.equal(boxAsset.stats.lod0Tris, 19200);
+  assert.ok(boxAsset.stats.rootClusters <= 6);
 });

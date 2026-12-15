@@ -145,6 +145,18 @@ export interface MeshletDagResult {
   backend: ComputeBackend;
 }
 
+export interface ComputeSurfaceDerivativesWasmOptions {
+  /** Overwrite non-zero curvature/cavity attributes already present on `mesh.attributes`. */
+  overwriteExisting?: boolean;
+  /** Force the pure-JS fallback even when `meshlet.wasm` is loaded. */
+  forceJs?: boolean;
+}
+
+export interface ComputeSurfaceDerivativesWasmResult {
+  attributes: Float32Array;
+  backend: ComputeBackend;
+}
+
 export interface BuildCwbvhOptions {
   /** SAH histogram bin count (8..32, default 16). */
   bins?: number;
@@ -214,6 +226,11 @@ export declare function poissonScatterWasm(opts?: PoissonScatterWasmOptions): Po
 export declare function buildMeshletDagWasm(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): MeshletDagResult;
 /** Build a Cluster LOD DAG off-thread inside an inline `Blob` Web Worker (Transferables only, SSR/Node safe fallback). */
 export declare function buildMeshletDagWorker(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): Promise<MeshletDagResult>;
+/** Compute Meyer (2003) cotangent curvature & cavity AO attributes via `#![no_std]` SIMD128 `meshlet.wasm` (with pure-JS fallback). */
+export declare function computeSurfaceDerivativesWasm(
+  meshOrInputs: MeshData | (MeshletDagMeshInput & { attributes?: NumericArray | null }),
+  opts?: ComputeSurfaceDerivativesWasmOptions,
+): ComputeSurfaceDerivativesWasmResult;
 /** Build a 16–32 bin SAH BLAS collapsed into 8-wide 80-byte CWBVH GPU nodes via `gelatin-bvh` WASM (or JS fallback). */
 export declare function buildCwbvhWasm(meshOrInputs: MeshData | Pick<MeshletDagMeshInput, 'positions' | 'indices'>, opts?: BuildCwbvhOptions): CwbvhResult;
 /** Trace a ray against a built CWBVH BLAS. */

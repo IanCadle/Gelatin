@@ -446,16 +446,22 @@ test('webgl2: GL state cache eliminates redundant program, cull, depth, and text
   const sc = createScene('studio'), mesh = geom.sphere(0.3);
   for (let i = 0; i < 10; i++) sc.add(`o${i}`, mesh, { color: [i / 10, 0.5, 0.5] }, { pos: [(i - 4.5) * 0.4, 0, 0] });
   r.setScene(sc);
-  // Warm up program compilation on frame 1
+  // Frame 1: cold cache sets cullFace/frontFace once across all 10 opaque objects
+  mock.resetCounts();
+  mock.draws.length = 0;
   r.render(camAt([0, 0, 8]), 0);
+  assert.equal(mock.counts.cullFace, 1, 'frame 1 sets cullFace once for all 10 opaque objects');
+  assert.equal(mock.counts.frontFace, 1, 'frame 1 sets frontFace once for all 10 opaque objects');
+
+  // Frame 2: persistent cross-frame GL state cache eliminates redundant cullFace/frontFace calls completely
   mock.resetCounts();
   mock.draws.length = 0;
   r.render(camAt([0, 0, 8]), 0);
 
   assert.equal(mock.draws.filter((d) => d.kind === 'elements').length, 10);
   assert.equal(mock.counts.useProgram, 2, 'only 2 useProgram calls (1 plain + 1 sky) for 10 objects');
-  assert.equal(mock.counts.cullFace, 1, 'cullFace set once for all 10 opaque objects');
-  assert.equal(mock.counts.frontFace, 1, 'frontFace set once for all 10 opaque objects');
+  assert.equal(mock.counts.cullFace ?? 0, 0, 'persistent state cache skips redundant cullFace on frame 2');
+  assert.equal(mock.counts.frontFace ?? 0, 0, 'persistent state cache skips redundant frontFace on frame 2');
   assert.equal(mock.counts.bindVertexArray, 2, 'shared mesh VAO bound once (+ null for sky; end-of-frame null deduplicated)');
   r.dispose();
 });

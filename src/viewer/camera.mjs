@@ -28,11 +28,29 @@ const FRAMING = /* @__PURE__ */ (() => ({
 }))();
 // What people write for the same thing in other engines.
 const NOT_OURS = { position: 'eye', pos: 'eye', from: 'eye', lookAt: 'target', at: 'target', fov: 'fovDeg', zoom: 'distance' };
+// Optional app bookmark metadata fields ignored quietly on poses passed to setCamera()/flyTo().
+const POSE_META_KEYS = /* @__PURE__ */ new Set(['id', 'name', 'label', 'caption', 'description']);
 
 /** The usable part of a pose. What getCameraState() returns is a pose with more in it. */
 function readPose(pose, rules, where, say) {
   const state = Boolean(pose?.viewProjGL);
-  const good = readOptions(state ? Object.fromEntries(Object.keys(rules).map((k) => [k, pose[k]])) : pose, rules, where, NOT_OURS, say);
+  let clean = pose;
+  let fovDegMistake = null;
+  if (state) clean = Object.fromEntries(Object.keys(rules).map((k) => [k, pose[k]]));
+  else if (pose && typeof pose === 'object' && !Array.isArray(pose)) {
+    const badFov = typeof pose.fovY === 'number' && Number.isFinite(pose.fovY) && pose.fovY >= Math.PI && pose.fovY < 180;
+    let hasMeta = badFov;
+    if (!hasMeta) for (const k of POSE_META_KEYS) if (k in pose) { hasMeta = true; break; }
+    if (hasMeta) {
+      clean = {};
+      for (const [k, v] of Object.entries(pose)) if (!POSE_META_KEYS.has(k) && !(badFov && k === 'fovY')) clean[k] = v;
+    }
+    if (badFov) fovDegMistake = pose.fovY;
+  }
+  const good = readOptions(clean, rules, where, NOT_OURS, say);
+  if (fovDegMistake !== null) {
+    say(`${where}: fovY needs radians between 0 and pi, got ${fovDegMistake} (looks like degrees — use fovDeg: ${fovDegMistake} or fovY: ${Number((fovDegMistake * DEG2RAD).toFixed(4))}). This is ignored.`);
+  }
   const extra = good.eye && !state ? ['yaw', 'pitch', 'distance'].filter((k) => k in good) : [];
   if (extra.length) say(`${where}: ${extra.join(' and ')} not used, because eye says where the camera is.`);
   return good;
@@ -499,6 +517,7 @@ export class OrbitCameraController {
       const h = Math.max(1, rect.height);
 
       if (this._pointers.size === 1) {
+        if (this._pointerMovedDist >= 2) this._callbacks.onUserInput?.(this);
         const isPan = this._dragButton === 2 || this._dragButton === 1 || (this._dragButton === 0 && e.shiftKey);
         if (isPan) {
           this.pan(dx / w, dy / h);
@@ -506,6 +525,7 @@ export class OrbitCameraController {
           this.orbit(-dx * this.orbitSpeed, dy * this.orbitSpeed);
         }
       } else if (this._pointers.size >= 2) {
+        this._callbacks.onUserInput?.(this);
         const pts = [...this._pointers.values()];
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
@@ -550,6 +570,7 @@ export class OrbitCameraController {
 
     add(element, 'wheel', (e) => {
       e.preventDefault();
+      this._callbacks.onUserInput?.(this);
       // Normalize deltaMode (0: pixels, 1: lines, 2: pages)
       let delta = e.deltaY;
       if (e.deltaMode === 1) delta *= 24;
@@ -563,31 +584,38 @@ export class OrbitCameraController {
       let handled = true;
       switch (e.key) {
         case 'ArrowLeft':
+          this._callbacks.onUserInput?.(this);
           if (e.shiftKey) this.pan(-0.06, 0);
           else this.orbit(-this.keyOrbitStep, 0);
           break;
         case 'ArrowRight':
+          this._callbacks.onUserInput?.(this);
           if (e.shiftKey) this.pan(0.06, 0);
           else this.orbit(this.keyOrbitStep, 0);
           break;
         case 'ArrowUp':
+          this._callbacks.onUserInput?.(this);
           if (e.shiftKey) this.pan(0, 0.06);
           else this.orbit(0, this.keyOrbitStep);
           break;
         case 'ArrowDown':
+          this._callbacks.onUserInput?.(this);
           if (e.shiftKey) this.pan(0, -0.06);
           else this.orbit(0, -this.keyOrbitStep);
           break;
         case '+':
         case '=':
+          this._callbacks.onUserInput?.(this);
           this.zoom(this.keyZoomFactor);
           break;
         case '-':
         case '_':
+          this._callbacks.onUserInput?.(this);
           this.zoom(1 / this.keyZoomFactor);
           break;
         case 'r':
         case 'R':
+          this._callbacks.onUserInput?.(this);
           this.reset();
           break;
         default:

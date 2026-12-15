@@ -14,6 +14,7 @@ export {
   buildSdfMeshWasm,
   buildMeshletDagWasm,
   buildMeshletDagWorker,
+  computeSurfaceDerivativesWasm,
   buildCwbvhWasm,
   traceRayCwbvhWasm,
   isWorkerSupported,

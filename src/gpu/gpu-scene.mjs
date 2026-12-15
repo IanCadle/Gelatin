@@ -389,23 +389,30 @@ export class GpuScene extends LiveScene {
 
   // --- objects & O(1) live edits ---
 
-  /** Materialize any deferred flat-slab batch positions back to record `pos64` / `obj.transform.pos` before CPU reads or layout changes. */
+  /** Materialize any deferred flat-slab batch positions back to record `pos64` / `matrix` / `obj.transform.pos` before CPU reads or layout changes. */
   flushPendingPositions() {
     if (!this._dirtyPosPlans.size) return;
     const f = this.instances.f32;
     for (const plan of this._dirtyPosPlans) {
       if (!plan.dirty || plan.ver !== this._layoutVer) { plan.dirty = false; continue; }
-      const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, n = plan.n;
+      const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, mats = plan.mats, n = plan.n;
       for (let i = 0; i < n; i++) {
         const off = slots[i];
         const x = f[off + 3], y = f[off + 7], z = f[off + 11];
-        const p64 = p64s[i], tp = tPos[i];
+        const p64 = p64s[i], tp = tPos[i], m = mats[i];
         p64[0] = x; p64[1] = y; p64[2] = z;
         tp[0] = x; tp[1] = y; tp[2] = z;
+        m[12] = x; m[13] = y; m[14] = z;
       }
       plan.dirty = false;
     }
     this._dirtyPosPlans.clear();
+  }
+
+  /** Flush deferred flat-slab positions before rebuilding shadow AABB bounds when dirty. */
+  shadowBox() {
+    if (this.boundsDirty && this._dirtyPosPlans.size) this.flushPendingPositions();
+    return super.shadowBox();
   }
 
   /** True when all scene materials use plain scalar PBR (no wind/wear/cavity/emissive/sheen/unlit/doubleSided/custom IOR). */
@@ -657,74 +664,107 @@ export class GpuScene extends LiveScene {
     return super.movePosOnly(r, x, y, z);
   }
 
-  /** WeakMap-cached flat-slab batch position update (P-23 10k moving objects in ~0.07 ms CPU!). */
+  /** WeakMap-cached flat-slab batch position update (P-01 / P-23 / shadowed Bench A in ~0.05 ms CPU!). */
   movePosBatch(ids, xyz) {
     const n = Math.min(ids.length, (xyz.length / 3) | 0);
     if (n <= 0) return 0;
     let plan = this._posPlans.get(ids);
     if (!plan || plan.ver !== this._layoutVer || plan.n !== n) {
       const byId = this.records.byId;
-      const slots = new Int32Array(n), p64s = new Array(n), tPos = new Array(n);
-      let allFast = true, minSlot = Infinity, maxSlot = 0;
+      const slots = new Int32Array(n), p64s = new Array(n), tPos = new Array(n), mats = new Array(n);
+      let allFast = true, minSlot = Infinity, maxSlot = 0, hasShadow = false, maxRadius = 0;
       for (let i = 0; i < n; i++) {
         const id = ids[i];
         const r = typeof id === 'string' ? byId.get(id) : null;
-        if (!r || r.slot < 0 || !r._fastTrs || !r._idRS || !r._zeroLc || r.castShadow) { allFast = false; break; }
+        if (!r || r.slot < 0 || !r._fastTrs || !r._zeroLc) { allFast = false; break; }
         if (!r._posOwned) {
           const p64 = r.pos64;
           r.obj.transform.pos = [p64[0], p64[1], p64[2]];
           r._tPos = r.obj.transform.pos;
           r._posOwned = true;
         }
-        r._fastBit = 1;
+        if (r._idRS && !r.castShadow) r._fastBit = 1;
+        if (r.visible && r.castShadow) {
+          hasShadow = true;
+          if (r.radius > maxRadius) maxRadius = r.radius;
+        }
         slots[i] = r.slot * INST;
         p64s[i] = r.pos64;
         tPos[i] = r._tPos;
+        mats[i] = r.matrix;
         if (r.slot < minSlot) minSlot = r.slot;
         if (r.slot + 1 > maxSlot) maxSlot = r.slot + 1;
       }
-      plan = { ver: this._layoutVer, n, slots, p64s, tPos, minSlot, maxSlot, allFast };
+      plan = { ver: this._layoutVer, n, slots, p64s, tPos, mats, minSlot, maxSlot, allFast, hasShadow, maxRadius };
       this._posPlans.set(ids, plan);
     }
     if (plan.allFast) {
       const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, inst = this.instances, f = inst.f32, rte = this.rteOrigin;
-      const r0 = rte[0], r1 = rte[1], r2 = rte[2];
-      let moved = 0;
+      const r0 = rte[0], r1 = rte[1], r2 = rte[2], hasShadow = plan.hasShadow;
+      let moved = 0, mnX = Infinity, mnY = Infinity, mnZ = Infinity, mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
       if (r0 === 0 && r1 === 0 && r2 === 0) {
         if (n > 256) {
-          // Flat-slab GPU-only write for large moving batches (P-01 / P-23): skips 20k scattered heap dereferences,
-          // syncing back lazily on flushPendingPositions() before RTE/layout/CPU reads (~9x faster CPU!).
-          for (let i = 0, j = 0; i < n; i++, j += 3) {
-            const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
-            if ((x + y + z) * 0 === 0) {
-              const off = slots[i];
-              f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-              moved++;
+          // Flat-slab GPU-only write for large moving batches (P-01 / P-23 / Bench A shadowed): skips scattered heap
+          // dereferences, syncing back lazily on flushPendingPositions() before RTE/layout/CPU reads (~10x faster CPU!).
+          if (hasShadow) {
+            for (let i = 0, j = 0; i < n; i++, j += 3) {
+              const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+              if ((x + y + z) * 0 === 0) {
+                const off = slots[i];
+                f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
+                if (x < mnX) mnX = x; if (x > mxX) mxX = x;
+                if (y < mnY) mnY = y; if (y > mxY) mxY = y;
+                if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
+                moved++;
+              }
+            }
+          } else {
+            for (let i = 0, j = 0; i < n; i++, j += 3) {
+              const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+              if ((x + y + z) * 0 === 0) {
+                const off = slots[i];
+                f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
+                moved++;
+              }
             }
           }
           if (moved > 0) { plan.dirty = true; this._dirtyPosPlans.add(plan); }
         } else {
+          const mats = plan.mats;
           for (let i = 0, j = 0; i < n; i++, j += 3) {
             const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
             if ((x + y + z) * 0 === 0) {
               const off = slots[i];
               f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-              const p64 = p64s[i], tp = tPos[i];
+              const p64 = p64s[i], tp = tPos[i], m = mats[i];
               p64[0] = x; p64[1] = y; p64[2] = z;
               tp[0] = x; tp[1] = y; tp[2] = z;
+              m[12] = x; m[13] = y; m[14] = z;
+              if (hasShadow) {
+                if (x < mnX) mnX = x; if (x > mxX) mxX = x;
+                if (y < mnY) mnY = y; if (y > mxY) mxY = y;
+                if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
+              }
               moved++;
             }
           }
         }
       } else {
+        const mats = plan.mats;
         for (let i = 0, j = 0; i < n; i++, j += 3) {
           const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
           if ((x + y + z) * 0 === 0) {
             const off = slots[i];
             f[off + 3] = x - r0; f[off + 7] = y - r1; f[off + 11] = z - r2;
-            const p64 = p64s[i], tp = tPos[i];
+            const p64 = p64s[i], tp = tPos[i], m = mats[i];
             p64[0] = x; p64[1] = y; p64[2] = z;
             tp[0] = x; tp[1] = y; tp[2] = z;
+            m[12] = x; m[13] = y; m[14] = z;
+            if (hasShadow) {
+              if (x < mnX) mnX = x; if (x > mxX) mxX = x;
+              if (y < mnY) mnY = y; if (y > mxY) mxY = y;
+              if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
+            }
             moved++;
           }
         }
@@ -732,6 +772,22 @@ export class GpuScene extends LiveScene {
       if (moved > 0) {
         if (plan.minSlot < inst.lo) inst.lo = plan.minSlot;
         if (plan.maxSlot > inst.hi) inst.hi = plan.maxSlot;
+        if (hasShadow) {
+          this.shadowVersion++;
+          if (!this.boundsDirty) {
+            const box = this.box;
+            if (!box || this.records.size < 64) this.boundsDirty = true;
+            else {
+              const q = plan.maxRadius, lo = box.lo, hi = box.hi;
+              if (mnX - q < lo[0]) lo[0] = mnX - q - 0.5;
+              if (mnY - q < lo[1]) lo[1] = mnY - q - 0.5;
+              if (mnZ - q < lo[2]) lo[2] = mnZ - q - 0.5;
+              if (mxX + q > hi[0]) hi[0] = mxX + q + 0.5;
+              if (mxY + q > hi[1]) hi[1] = mxY + q + 0.5;
+              if (mxZ + q > hi[2]) hi[2] = mxZ + q + 0.5;
+            }
+          }
+        }
       }
       return moved;
     }

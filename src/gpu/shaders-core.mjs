@@ -7,11 +7,12 @@ export const CULL_UNIFORM_BYTES = 144;
 export const BLOOM_UNIFORM_BYTES = 32;
 export const SSAO_BLUR_UNIFORM_BYTES = 16;
 export const SKIN_META_BYTES = 80;
-export const CLUSTER_COUNT = 2304;
+export const CLUSTER_Z_SLICES = 32;
+export const CLUSTER_COUNT = 4608;
 export const CLUSTER_MAX_LIGHTS = 64;
 
 import { G0_F, G0_FM, COMMON_WGSL, SHD_COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, SKY_COMMON_WGSL, MAT_UV_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL } from './pbr-include.mjs';
-export { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL };
+export { G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_HDR, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL };
 
 export const G1_I = `@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;`;
 export const V_COL = `struct VertexInCol{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)vCol:vec4f,@location(5)uv1:vec2f};`;
@@ -35,14 +36,14 @@ export const SKY_WGSL = `${SKY_COMMON_WGSL}${G0_F}@group(0)@binding(1)var hdriEn
 fn skyCol(i:SkyO)->vec4f{let a=u_frame.modeParams.y;if(a!=0u){if(a==6u){return vec4f(0.0,0.0,0.0,1.0);}if(a==7u){return vec4f(0.03,0.04,0.06,1.0);}return vec4f(0.02,0.025,0.035,1.0);}
 let dir=safeNormalize(u_frame.camFwdFov.xyz+i.ndc.x*u_frame.camRightNear.xyz+i.ndc.y*u_frame.camUpFar.xyz,vec3f(0.0,1.0,0.0));
 if(u_frame.hdriParams.w>1.5){return vec4f(max(textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(dir,u_frame.hdriParams.y),0.0).rgb*u_frame.hdriParams.x,vec3f(0.0)),0.0);}
+if((u_frame.modeParams.w&(1u<<23u))!=0u){return vec4f(select(u_frame.studioBox2Col.rgb,u_frame.skyZenith.rgb,u_frame.modeParams.x==5u),0.0);}
 return vec4f(evalSkyRadiance(dir,u_frame,true),0.0);}
 @fragment fn fs_sky(i:SkyO)->@location(0)vec4f{return skyCol(i);}
 @fragment fn fs_sky_direct(i:SkyO)->@location(0)vec4f{let s=skyCol(i);return vec4f(directTm(s.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
 
-// Normal textures use rg8unorm (2 B/px, WebGPU 1.0 legal) and reconstruct Z analytically; also works seamlessly with legacy rgba8unorm normals.
+// Normal textures use rg8unorm (2 B/px, WebGPU 1.0 legal) and reconstruct Z analytically via COMMON_WGSL recN().
 export const PBR_FS_CORE = `${PBR_HDR}${MESH_VSOUT}
 struct TexUv{uv:vec2f,gx:vec2f,gy:vec2f};struct TexSet{a:vec4f,o:vec4f,n:vec3f};
-fn recN(xy:vec2f)->vec3f{let n=xy*2.0-1.0;return vec3f(n,sqrt(max(1.0-dot(n,n),0.0025)));}
 fn slotUv(i:MeshVsOut,us:f32,d0:vec4f,d1:vec4f,slot:u32)->TexUv{let mid=i.materialId;let gx=matUvD(slotPick(d0.xy,d1.xy,mid,slot),us,mid);let gy=matUvD(slotPick(d0.zw,d1.zw,mid,slot),us,mid);
 return TexUv(matUv(slotPick(i.uv,i.uv1,mid,slot),us,mid,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y)))),gx,gy);}
 fn uvMaps(mf:u32,lu:u32,b:TexUv,n:TexUv,m:TexUv,o:TexUv)->TexSet{var s=TexSet(vec4f(1.0),vec4f(1.0),vec3f(0.0,0.0,1.0));
@@ -92,7 +93,7 @@ export const PBR_FS = `${PBR_FS_CORE}@fragment fn fs_pbr(i:MeshVsOut,@builtin(fr
 export const PBR_FS_DIRECT = `${PBR_FS_CORE}@fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,false);return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}
 @fragment fn fs_pbr_cutout_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,true);return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
 
-export const PBR_M_VS = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1);}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(v.normal,vec3f(0.0,1.0,0.0));let lr=v.position-ln*dot(v.position,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
+export const PBR_M_VS = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1);}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
 
 export const PBR_MESH_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_I}${PBR_FS}${PBR_M_VS}`;
 export const PBR_DIRECT_MESH_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_I}${PBR_FS_DIRECT}${PBR_M_VS}`;

@@ -13,6 +13,7 @@ import {
   ZBIN_COUNT, LIGHT_MASK_WORDS, MAX_ATLAS_SHADOWS,
 } from '../src/gpu/shadow-light-grid.mjs';
 import { PreSkinSystem, MotionVectorPass, PRE_SKIN_WGSL, MOTION_VECTORS_WGSL } from '../src/gpu/pre-skin.mjs';
+import { packLights } from '../src/gpu/light-pack.mjs';
 import { PBR_SHADING_INCLUDE_WGSL } from '../src/gpu/pbr-include.mjs';
 import { SS_CONTACT_SHADOW_WGSL } from '../src/gpu/post-shaders.mjs';
 import { ZBIN_TILE_LIGHTS_WGSL, CLUSTER_LIGHTS_WGSL } from '../src/gpu/extra-shaders.mjs';
@@ -314,7 +315,15 @@ test('Round-2 RTX 3060 fixes: executeBundles group-0 restore, RibbonLineDrawer f
   shadowPasses = 0;
   rB.render(CAMERA, 0.6, { force: true });
   assert.equal(rB.isSunShadowDirty(), true, 'invalidateSunShadow() marks dirty immediately');
-  assert.equal(shadowPasses, 2, 'both sun cascades re-render after invalidateSunShadow()');
+  assert.equal(rB.activeSunCascades, 1, 'tight single-box caster sphere uses adaptive 1-cascade fast path');
+  assert.equal(shadowPasses, 1, 'active sun cascade re-renders after invalidateSunShadow()');
+  // Adding a distant shadow caster (> 36m radius) automatically expands to full 2-cascade CSM
+  rB.addObject({ id: 'far_caster', mesh: geom.bevelBox(1, 1, 1), material: { color: '#22e' }, pos: [90, 0, 0] });
+  shadowPasses = 0;
+  rB.render(CAMERA, 0.7, { force: true });
+  assert.equal(rB.activeSunCascades, 2, 'large caster bounds automatically expand to 2-cascade CSM');
+  assert.equal(shadowPasses, 2, 'both sun cascades render for large scenes');
+  rB.removeObject('far_caster');
 
   // 4. Bug E2: renderToTexture draws synchronously on direct-swapchain scenes without allocating rt.h
   assert.equal(Boolean(rB._rt.h), false, 'direct scene has no HDR rt.h');
@@ -545,8 +554,7 @@ test('Round-4 fixes: direct->SSR+TAA compiles HDR pO before resolving, cloudless
   const eps = log.calls.map((c) => c.pipeline?.d?.fragment?.entryPoint);
   assert.ok(eps.includes('fs_pbr'), `frame 0 after setSSR+setTAA must draw fs_pbr immediately, got ${JSON.stringify(eps)}`);
   assert.ok(eps.includes('fs_ssr'), 'fs_ssr executed on frame 0');
-  assert.ok(eps.includes('fs_taa'), 'fs_taa executed on frame 0');
-  assert.ok(eps.includes('fs_composite'), 'fs_composite executed on frame 0');
+  assert.ok(eps.includes('fs_taa_composite') || (eps.includes('fs_taa') && eps.includes('fs_composite')), 'fused fs_taa_composite (or fs_taa + fs_composite) executed on frame 0');
   rSsr.dispose();
 
   // 2. meshlet_matches_mesh parity: _skyBaker does NOT force hdriParams.w=0.5 when cloudCoverage === 0
@@ -659,4 +667,45 @@ test('Round-4 fixes: direct->SSR+TAA compiles HDR pO before resolving, cloudless
   assert.ok(woke > 0, 'onNeedsFrame fired when comp became ready');
   r5.dispose();
   assert.deepEqual(log.errors, []);
+});
+
+test('Wave 5 hotfix: packLights shadow lookAt uses pz (not py) for target Z on spot and point lights', () => {
+  const projectPoint = (matrices, sliceIdx, x, y, z) => {
+    const o = sliceIdx * 16;
+    const cx = matrices[o + 0] * x + matrices[o + 4] * y + matrices[o + 8] * z + matrices[o + 12];
+    const cy = matrices[o + 1] * x + matrices[o + 5] * y + matrices[o + 9] * z + matrices[o + 13];
+    const cz = matrices[o + 2] * x + matrices[o + 6] * y + matrices[o + 10] * z + matrices[o + 14];
+    const cw = matrices[o + 3] * x + matrices[o + 7] * y + matrices[o + 11] * z + matrices[o + 15];
+    return [cx / cw, cy / cw, cz / cw, cw];
+  };
+
+  // Spot light at [0, 5, 0] aiming straight down [0, -1, 0]: ground origin [0, 0, 0] MUST project to NDC (0, 0)!
+  const outSpot = new Float32Array(16 * 8);
+  const matSpot = new Float32Array(16 * 12);
+  const spotSlices = packLights(
+    [{ type: 'spot', pos: [0, 5, 0], dir: [0, -1, 0], outerCone: 0.6, range: 20, intensity: 40, castShadow: true }],
+    true, outSpot, matSpot,
+  );
+  assert.equal(spotSlices, 1);
+  const [sx, sy, sz, sw] = projectPoint(matSpot, 0, 0, 0, 0);
+  assert.ok(sw > 0, `expected positive w, got ${sw}`);
+  assert.ok(Math.abs(sx) < 1e-5 && Math.abs(sy) < 1e-5, `spot shadow center drifted from (0,0): (${sx}, ${sy})`);
+  assert.ok(sz > 0 && sz < 1, `spot shadow depth out of [0,1]: ${sz}`);
+
+  // Point light at [2, 5, -3]: each cubemap face must center the point 1 unit along that face's direction.
+  const outPt = new Float32Array(16 * 8);
+  const matPt = new Float32Array(16 * 12);
+  const ptSlices = packLights(
+    [{ type: 'point', pos: [2, 5, -3], range: 20, intensity: 40, castShadow: true }],
+    true, outPt, matPt,
+  );
+  assert.equal(ptSlices, 6);
+  const dirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  for (let f = 0; f < 6; f++) {
+    const [dx, dy, dz] = dirs[f];
+    const [nx, ny, nz, nw] = projectPoint(matPt, f, 2 + dx * 3, 5 + dy * 3, -3 + dz * 3);
+    assert.ok(nw > 0, `point face ${f} invalid w=${nw}`);
+    assert.ok(Math.abs(nx) < 1e-5 && Math.abs(ny) < 1e-5, `point face ${f} center drifted: (${nx}, ${ny})`);
+    assert.ok(nz > 0 && nz < 1, `point face ${f} depth out of [0,1]: ${nz}`);
+  }
 });

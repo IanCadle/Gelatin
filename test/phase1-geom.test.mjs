@@ -649,8 +649,85 @@ test('all new Phase 1/2 functions reject unknown options cleanly', () => {
     offsetPolygon: (o) => geom.offsetPolygon(sq, 0.1, o),
     convexHull3D: (o) => geom.convexHull3D([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], o),
     voronoiFracture: (o) => geom.voronoiFracture(box, 2, o),
+    oceanClipmapGrid: (o) => geom.oceanClipmapGrid(o),
   };
   for (const [name, fn] of Object.entries(calls)) {
     assert.throws(() => fn({ bogusOpt: 1 }), new RegExp(`${name}: unknown option "bogusOpt"`), name);
   }
+});
+
+test('MeshData overloads for computeNormals, computeSurfaceDerivatives, and computePrincipalCurvature match positional signatures', () => {
+  const raw = geom.sphere(2, 24, 16, { computeDerivatives: false });
+  const mutable = {
+    positions: raw.positions.slice(),
+    normals: null,
+    indices: raw.indices.slice(),
+    attributes: null,
+  };
+  const nMesh = geom.computeNormals(mutable);
+  const nPos = geom.computeNormals(raw.positions, raw.indices);
+  assert.ok(nMesh instanceof Float32Array);
+  assert.equal(mutable.normals, nMesh);
+  assert.deepEqual(nMesh, nPos);
+
+  const aMesh = geom.computeSurfaceDerivatives(mutable);
+  const aPos = geom.computeSurfaceDerivatives(raw.positions, nPos, raw.indices);
+  assert.ok(aMesh instanceof Float32Array);
+  assert.equal(mutable.attributes, aMesh);
+  assert.deepEqual(aMesh, aPos);
+
+  const pcMesh = geom.computePrincipalCurvature(mutable);
+  const pcPos = geom.computePrincipalCurvature(raw.positions, nPos, raw.indices);
+  assert.deepEqual(pcMesh.meanCurvature, pcPos.meanCurvature);
+  assert.deepEqual(pcMesh.k1, pcPos.k1);
+
+  // Frozen MeshData returns computed arrays cleanly without throwing on assignment
+  const frozen = Object.freeze({ positions: raw.positions, normals: nPos, indices: raw.indices });
+  assert.equal(geom.computeNormals(frozen).length, raw.positions.length);
+  assert.equal(geom.computeSurfaceDerivatives(frozen).length, (raw.positions.length / 3) * 4);
+});
+
+test('geom.oceanClipmapGrid builds a C^infinity smooth 1-draw radial polar clipmap from sub-decimetre to 8 km horizon', () => {
+  const ocean = geom.oceanClipmapGrid();
+  assert.equal(ocean.positions.length / 3, 40961);
+  assert.equal(ocean.indices.length / 3, 81664);
+
+  // Validate topology, winding, and zero degenerates/NaNs/non-manifold edges at multi-scale precision
+  const val = geom.validate(ocean, { tolerance: 1e-8 });
+  assert.equal(val.valid, true, val.errors.join('; '));
+  assert.equal(val.stats.nanCount, 0);
+  assert.equal(val.stats.degenerateTriangles, 0);
+  assert.equal(val.stats.invertedNormals, 0);
+  assert.equal(val.stats.nonManifoldEdges, 0);
+  assert.equal(val.stats.openBorderEdges, 256);
+
+  // Center pole at origin with +Y normal
+  assert.equal(ocean.positions[0], 0);
+  assert.equal(ocean.positions[1], 0);
+  assert.equal(ocean.positions[2], 0);
+  assert.equal(ocean.normals[1], 1);
+
+  // Smooth strictly increasing radii: ring 1 sub-decimetre (< 0.1m), ring 28 = 3.5m, ring 160 = 8000m
+  const radii = [0];
+  for (let r = 1; r <= 160; r++) {
+    const v = 1 + (r - 1) * 256;
+    radii.push(Math.hypot(ocean.positions[v * 3], ocean.positions[v * 3 + 2]));
+  }
+  assert.ok(radii[1] > 0.04 && radii[1] < 0.10, `Expected sub-decimetre ring 1, got ${radii[1]}`);
+  assert.ok(Math.abs(radii[28] - 3.5) < 1e-3, `Expected innerRadius=3.5 at ring 28, got ${radii[28]}`);
+  assert.ok(Math.abs(radii[160] - 8000) < 1e-2, `Expected maxRadius=8000 at ring 160, got ${radii[160]}`);
+  for (let r = 2; r <= 160; r++) {
+    const stepPrev = radii[r - 1] - radii[r - 2];
+    const stepCur = radii[r] - radii[r - 1];
+    assert.ok(stepCur >= stepPrev * 0.999, `Non-monotonic ring step at r=${r}: ${stepPrev} -> ${stepCur}`);
+    assert.ok(stepCur / stepPrev < 1.15, `Sudden radial LOD snap at r=${r}: ratio=${stepCur / stepPrev}`);
+  }
+
+  // Custom options & invalid range rejection
+  const custom = geom.oceanClipmapGrid({ spokes: 64, rings: 32, innerRadius: 2, maxRadius: 500, innerRings: 8 });
+  assert.equal(custom.positions.length / 3, 1 + 64 * 32);
+  assert.equal(custom.indices.length / 3, 64 + 31 * 64 * 2);
+  assert.equal(geom.validate(custom, { tolerance: 1e-7 }).valid, true);
+  assert.throws(() => geom.oceanClipmapGrid({ innerRadius: 0 }), RangeError);
+  assert.throws(() => geom.oceanClipmapGrid({ innerRadius: 10, maxRadius: 5 }), RangeError);
 });

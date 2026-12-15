@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
 import {
-  G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
+  G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
   G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS,
 } from './shaders-core.mjs';
 import { extractFieldUniforms, packUniforms } from './field-uniforms.mjs';
@@ -25,8 +25,8 @@ export const SHADOW_SCATTER_RANGE_WGSL = SHADOW_SCATTER_WGSL
   .replace('@vertex', 'struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};@group(1)@binding(1)var<uniform>u_cull:CU;@vertex')
   .replace('let mid=', 'if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let mid=');
 
-const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1);}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let ln=safeNormalize(sg.norm,vec3f(0.0,1.0,0.0));let lr=sg.pos-ln*dot(sg.pos,ln);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
-const PBR_SC_VS = `${V_COL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);let ln=safeNormalize(v.normal,vec3f(0.0,1.0,0.0));return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,v.attr,qRot(q,v.position-ln*dot(v.position,ln)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),max(f32(r.packed.w&65535u)/65535.0,0.01),v.vCol,v.uv1);}`;
+const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1);}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);}`;
+const PBR_SC_VS = `${V_COL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),max(f32(r.packed.w&65535u)/65535.0,0.01),v.vCol,v.uv1);}`;
 
 export const PBR_MESH_SKINNED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${SKIN_G1}${SKIN_H}${PBR_FS}${PBR_SK_VS}`;
 export const PBR_SCATTER_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_SC}${PBR_FS}${PBR_SC_VS}`;
@@ -90,26 +90,64 @@ return res;}
 @fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,true);}${vs}`;
 }
 
+export const DEPTH_PREPASS_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_I}${V_COL}
+@vertex fn vs_depth_prepass(v:VertexInCol,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{
+let n=instances[ii];if((n.ids.z&1u)==0u){return vec4f(2.0,2.0,2.0,1.0);}
+let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
+return u_frame.viewProj*vec4f(wp,1.0);}`;
+
 export const CLUSTER_LIGHTS_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(2)var<storage,read_write>clusterGrid:array<vec2u>;@group(0)@binding(3)var<storage,read_write>clusterIndices:array<u32>;
-@compute @workgroup_size(64,1,1)fn cs_cluster_lights(@builtin(global_invocation_id)g:vec3u){let ci=g.x;if(ci>=2304u){return;}
-let cx=ci%16u;let cy=(ci/16u)%9u;let cz=ci/144u;let rV=u_frame.camRightNear.xyz;let uV=u_frame.camUpFar.xyz;let rL=max(length(rV),1e-5);let uL=max(length(uV),1e-5);
-let rU=rV/rL;let uU=uV/uL;let fU=safeNormalize(u_frame.camFwdFov.xyz,vec3f(0.0,0.0,-1.0));let zn=max(u_frame.camRightNear.w,0.01);let zr=max(u_frame.camUpFar.w,zn+1.0)/zn;
-let z0=zn*pow(zr,f32(cz)*0.0625);let z1=zn*pow(zr,f32(cz+1u)*0.0625);let x0=(f32(cx)*0.125-1.0)*rL;let x1=(f32(cx+1u)*0.125-1.0)*rL;
+var<workgroup>wgSp:array<vec4f,64>;var<workgroup>wgPw:array<f32,64>;
+@compute @workgroup_size(64,1,1)fn cs_cluster_lights(@builtin(global_invocation_id)g:vec3u,@builtin(local_invocation_id)lid:vec3u){
+let ci=g.x;let inB=ci<4608u;let li=lid.x;
+let cx=ci%16u;let cy=(ci/16u)%9u;let cz=min(ci/144u,31u);let rV=u_frame.camRightNear.xyz;let uV=u_frame.camUpFar.xyz;let rL=max(length(rV),1e-5);let uL=max(length(uV),1e-5);
+let rU=rV/rL;let uU=uV/uL;let fU=safeNormalize(u_frame.camFwdFov.xyz,vec3f(0.0,0.0,-1.0));let zn=max(u_frame.camRightNear.w,0.01);let zfCam=max(u_frame.camUpFar.w,zn+1.0);
+let m0=clusterGrid[4608u];let zBiasRaw=bitcast<f32>(m0.x);let zFarRaw=bitcast<f32>(m0.y);
+let useMeta=zFarRaw>zBiasRaw&&zBiasRaw>=0.005;
+let zBias=select(zn,zBiasRaw,useMeta);let zFar=select(zfCam,zFarRaw,useMeta);
+let zr=max(zFar/max(zBias,0.01),1.001);
+let z0=select(zBias*pow(zr,f32(cz-1u)*(1.0/31.0)),zn,cz==0u);
+let z1=select(zBias*pow(zr,f32(cz)*(1.0/31.0)),zBias,cz==0u);
+let x0=(f32(cx)*0.125-1.0)*rL;let x1=(f32(cx+1u)*0.125-1.0)*rL;
 let yt=(1.0-f32(cy)*(2.0/9.0))*uL;let yb=(1.0-f32(cy+1u)*(2.0/9.0))*uL;let mn=vec3f(min(x0*z0,x0*z1),min(yb*z0,yb*z1),z0);let mx=vec3f(max(x1*z0,x1*z1),max(yt*z0,yt*z1),z1);
+let nL=normalize(vec2f(1.0,-x0));let nR=normalize(vec2f(-1.0,x1));let nB=normalize(vec2f(1.0,-yb));let nT=normalize(vec2f(-1.0,yt));
 let cc=(mn+mx)*0.5;let tot=min(u_frame.modeParams.z,256u);let bs=ci*64u;
 var idxs:array<u32,64>;var scs:array<f32,64>;var cn=0u;var mnI=0u;var mnS=1e30;
-for(var i=0u;i<tot;i++){let lt=clusterLights[i];if(lt.spotExtra.w<0.5){continue;}
-var score=0.0;var hit=false;
-if(lt.spotExtra.w>1.5){hit=true;score=1e9+lt.colorPower.w;}
-else{var rn=max(lt.posRange.w,0.25);var wpC=lt.posRange.xyz;
-// Wronski (2014) tight spot-cone bounding sphere cuts false cluster hits!
-if(lt.dirCos.w>-1.5){let ca=clamp(lt.dirCos.w,-1.0,0.9999);let dr=safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0));if(ca>0.70710678){let rS=rn/(2.0*ca);wpC+=dr*rS;rn=rS;}else{wpC+=dr*(rn*ca);rn*=sqrt(max(0.0,1.0-ca*ca));}}
-let rl=wpC-u_frame.camPosTime.xyz;let lp=vec3f(dot(rl,rU),dot(rl,uU),dot(rl,fU));let d=lp-clamp(lp,mn,mx);
-if(dot(d,d)<=rn*rn){hit=true;let dc=lp-cc;score=lt.colorPower.w*max(max(lt.colorPower.r,lt.colorPower.g),max(lt.colorPower.b,0.1))/(dot(dc,dc)+0.25);}}
-if(hit){if(cn<64u){idxs[cn]=i;scs[cn]=score;if(score<mnS){mnS=score;mnI=cn;}cn+=1u;}
-else if(score>mnS){idxs[mnI]=i;scs[mnI]=score;mnS=scs[0];mnI=0u;for(var k=1u;k<64u;k++){if(scs[k]<mnS){mnS=scs[k];mnI=k;}}}}}
-for(var k=0u;k<cn;k++){clusterIndices[bs+k]=idxs[k];}
-clusterGrid[ci]=vec2u(bs,cn);}`;
+for(var base=0u;base<tot;base+=64u){
+  let idx=base+li;
+  if(idx<tot){
+    let lt=clusterLights[idx];
+    if(lt.spotExtra.w<0.5){wgSp[li]=vec4f(0.0);wgPw[li]=-1.0;}
+    else if(lt.spotExtra.w>1.5){wgSp[li]=vec4f(0.0,0.0,0.0,-1.0);wgPw[li]=1e9+lt.colorPower.w;}
+    else{
+      var rn=max(lt.posRange.w,0.25);var wpC=lt.posRange.xyz;
+      // Wronski (2014) tight spot-cone bounding sphere cuts false cluster hits!
+      if(lt.dirCos.w>-1.5){let ca=clamp(lt.dirCos.w,-1.0,0.9999);let dr=safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0));if(ca>0.70710678){let rS=rn/(2.0*ca);wpC+=dr*rS;rn=rS;}else{wpC+=dr*(rn*ca);rn*=sqrt(max(0.0,1.0-ca*ca));}}
+      let rl=wpC-u_frame.camPosTime.xyz;
+      wgSp[li]=vec4f(dot(rl,rU),dot(rl,uU),dot(rl,fU),rn);
+      wgPw[li]=lt.colorPower.w*max(max(lt.colorPower.r,lt.colorPower.g),max(lt.colorPower.b,0.1));
+    }
+  }else{wgSp[li]=vec4f(0.0);wgPw[li]=-1.0;}
+  workgroupBarrier();
+  if(inB){
+    let nChunk=min(64u,tot-base);
+    for(var j=0u;j<nChunk;j++){
+      let pw=wgPw[j];if(pw<0.0){continue;}
+      let sp=wgSp[j];var hit=false;var score=pw;
+      if(sp.w<0.0){hit=true;}
+      else if(sp.z+sp.w>=z0&&sp.z-sp.w<=z1&&sp.x*nL.x+sp.z*nL.y>=-sp.w&&sp.x*nR.x+sp.z*nR.y>=-sp.w&&sp.y*nB.x+sp.z*nB.y>=-sp.w&&sp.y*nT.x+sp.z*nT.y>=-sp.w){
+        let d=sp.xyz-clamp(sp.xyz,mn,mx);
+        if(dot(d,d)<=sp.w*sp.w){hit=true;let dc=sp.xyz-cc;score=pw/(dot(dc,dc)+0.25);}
+      }
+      if(hit){let liIdx=base+j;
+        if(cn<64u){idxs[cn]=liIdx;scs[cn]=score;if(score<mnS){mnS=score;mnI=cn;}cn+=1u;}
+        else if(score>mnS){idxs[mnI]=liIdx;scs[mnI]=score;mnS=scs[0];mnI=0u;for(var k=1u;k<64u;k++){if(scs[k]<mnS){mnS=scs[k];mnI=k;}}}
+      }
+    }
+  }
+  workgroupBarrier();
+}
+if(inB){for(var k=0u;k<cn;k++){clusterIndices[bs+k]=idxs[k];}clusterGrid[ci]=vec2u(bs,cn);}}`;
 
 // Drobot (2017) 2D 16x16 per-tile 256-light bitmask culler (8 x u32 words per tile -> ZERO silent light drops!).
 export const ZBIN_TILE_LIGHTS_WGSL = `${COMMON_WGSL}${G0_F}

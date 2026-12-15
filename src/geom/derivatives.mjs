@@ -8,6 +8,23 @@ function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+let wasmSurfaceDerivativesRunner = null;
+
+/** Internal hook registered by `@gelatin/engine/wasm` when `meshlet.wasm` loads (zero base-bundle overhead). */
+export function registerSurfaceDerivativesWasm(fn) {
+  wasmSurfaceDerivativesRunner = typeof fn === 'function' ? fn : null;
+}
+
+function isMeshDataObject(v) {
+  return v != null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v) && v.positions != null;
+}
+
+function sequentialIndices(vCount) {
+  const out = new Uint32Array(vCount);
+  for (let i = 0; i < vCount; i++) out[i] = i;
+  return out;
+}
+
 const NORMALS_OPTS = new Set(['weighting', 'creaseAngleDeg', 'split']);
 
 function triUnitAndWeights(P, i0, i1, i2, useArea) {
@@ -39,11 +56,16 @@ function triUnitAndWeights(P, i0, i1, i2, useArea) {
  * @param {{ weighting?: 'angle' | 'area', creaseAngleDeg?: number, split?: boolean }} [opts]
  * @returns {Float32Array | { positions: Float32Array, normals: Float32Array, indices: Uint32Array, vertexMap: Uint32Array }}
  */
-export function computeNormals(positions, indices, opts) {
+export function computeNormals(positionsOrMesh, indicesOrOpts, maybeOpts) {
+  const isMesh = isMeshDataObject(positionsOrMesh);
+  const meshObj = isMesh ? positionsOrMesh : null;
+  const positions = isMesh ? meshObj.positions : positionsOrMesh;
+  const vCount = (positions.length / 3) | 0;
+  const indices = isMesh ? (meshObj.indices ?? sequentialIndices(vCount)) : indicesOrOpts;
+  const opts = isMesh ? indicesOrOpts : maybeOpts;
   if (opts !== undefined && opts !== null) {
     validateOpts('computeNormals', opts, NORMALS_OPTS, { weighting: ['angle', 'area'] });
   }
-  const vCount = (positions.length / 3) | 0;
   const useArea = opts?.weighting === 'area';
   const creaseDeg = opts?.creaseAngleDeg;
 
@@ -70,6 +92,7 @@ export function computeNormals(positions, indices, opts) {
         normals[o] = 0; normals[o + 1] = 1; normals[o + 2] = 0;
       }
     }
+    if (meshObj && !Object.isFrozen(meshObj)) meshObj.normals = normals;
     return normals;
   }
 
@@ -159,6 +182,7 @@ export function computeNormals(positions, indices, opts) {
       normals[v * 3] = nx; normals[v * 3 + 1] = ny; normals[v * 3 + 2] = nz;
     }
   }
+  if (meshObj && !Object.isFrozen(meshObj)) meshObj.normals = normals;
   return normals;
 }
 
@@ -329,8 +353,13 @@ function analyzeSurface(positions, indices) {
  * Compute principal curvatures (k1, k2) and orthonormal principal tangent directions (dir1, dir2)
  * using Meyer et al. (2003) cotangent Mean/Gaussian curvature and local 2nd-fundamental-form fit.
  */
-export function computePrincipalCurvature(positions, normals, indices, pre = null) {
+export function computePrincipalCurvature(positionsOrMesh, normalsIn, indicesIn, pre = null) {
+  const isMesh = isMeshDataObject(positionsOrMesh);
+  const positions = isMesh ? positionsOrMesh.positions : positionsOrMesh;
   const vCount = (positions.length / 3) | 0;
+  const normals = isMesh ? (positionsOrMesh.normals ?? null) : normalsIn;
+  const indices = isMesh ? (positionsOrMesh.indices ?? sequentialIndices(vCount)) : indicesIn;
+  const preAnalysis = isMesh ? null : pre;
   const meanCurvature = new Float32Array(vCount);
   const gaussianCurvature = new Float32Array(vCount);
   const k1 = new Float32Array(vCount);
@@ -339,7 +368,7 @@ export function computePrincipalCurvature(positions, normals, indices, pre = nul
   const dir2 = new Float32Array(vCount * 3);
   if (vCount === 0) return { meanCurvature, gaussianCurvature, k1, k2, dir1, dir2 };
 
-  const a = pre ?? analyzeSurface(positions, indices);
+  const a = preAnalysis ?? analyzeSurface(positions, indices);
   const { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, meanCurv, gaussCurv } = a;
   const wK1 = new Float32Array(wCount);
   const wK2 = new Float32Array(wCount);
@@ -426,10 +455,28 @@ export function computePrincipalCurvature(positions, normals, indices, pre = nul
  * Preserves existing windFactor (attr[2]) and thickness (attr[3]) if existingAttrs is supplied.
  * Pass `{ principalCurvature: true }` to attach `.principalCurvature` (`{ k1, k2, dir1, dir2, meanCurvature, gaussianCurvature }`).
  */
-export function computeSurfaceDerivatives(positions, normals, indices, existingAttrs = null, opts = {}) {
+export function computeSurfaceDerivatives(positionsOrMesh, normalsOrOpts, indicesIn, existingAttrsIn = null, optsIn = {}) {
+  const isMesh = isMeshDataObject(positionsOrMesh);
+  const meshObj = isMesh ? positionsOrMesh : null;
+  const positions = isMesh ? meshObj.positions : positionsOrMesh;
   const vCount = (positions.length / 3) | 0;
+  const normals = isMesh ? (meshObj.normals ?? null) : normalsOrOpts;
+  const indices = isMesh ? (meshObj.indices ?? sequentialIndices(vCount)) : indicesIn;
+  const existingAttrs = isMesh ? (meshObj.attributes ?? null) : existingAttrsIn;
+  const opts = (isMesh ? normalsOrOpts : optsIn) ?? {};
   const out = new Float32Array(vCount * 4);
-  if (vCount === 0) return out;
+  if (vCount === 0) {
+    if (meshObj && !Object.isFrozen(meshObj)) meshObj.attributes = out;
+    return out;
+  }
+
+  if (wasmSurfaceDerivativesRunner && !opts.principalCurvature && !opts.forceJs && vCount >= 3 && indices.length >= 3) {
+    const fast = wasmSurfaceDerivativesRunner(positions, normals, indices, existingAttrs, opts.overwriteExisting === true);
+    if (fast) {
+      if (meshObj && !Object.isFrozen(meshObj)) meshObj.attributes = fast;
+      return fast;
+    }
+  }
 
   const analysis = analyzeSurface(positions, indices);
   const { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, aMixed, meanCurv, maxConvexDihedral, maxConcaveDihedral } = analysis;
@@ -548,6 +595,7 @@ export function computeSurfaceDerivatives(positions, normals, indices, existingA
   if (opts?.principalCurvature) {
     out.principalCurvature = computePrincipalCurvature(positions, normals, indices, analysis);
   }
+  if (meshObj && !Object.isFrozen(meshObj)) meshObj.attributes = out;
   return out;
 }
 

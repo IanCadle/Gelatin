@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.2.0 — 3-Cascade GPU iFFT Ocean, Cinema Render Graph Speedups, Watertight CLOD & DX Polish
+
+- **3-Cascade GPU iFFT Ocean & Shoreline Suite (`src/gpu/ocean-ifft.mjs`, `src/geom/ocean-grid.mjs`, `src/geom/shapes.mjs`):**
+  - Added `viewer.setOceanIfft()`, `viewer.bakeShoreBathymetry()`, `viewer.getOceanDebugViews()`, and `oceanClipmapGrid` (`geom.oceanClipmapGrid`) for horizon-spanning open ocean and coastal scenes.
+  - Built 3-cascade `256²` Radix-4 LDS `pack2x16float` Stockham GPU iFFT wave synthesis, `128²` hardware projected underwater caustics, shore bathymetry breaking surf & shallow-water refraction, and underwater Snell's Window + volumetric god-rays.
+- **WebGPU Cinema Render Graph & Lighting (`src/gpu/`, `src/meshlet/visbuffer.mjs`):**
+  - **1-Pass 3-Level Compute Bloom:** Merged bloom extraction + mip pyramid into a single compute dispatch.
+  - **VisBuffer Early-Z & Steady-Camera Cull Cache:** Hardware Early-Z sky rejection, steady-camera cluster cull reuse, and `setAOVMode()` inspection across VisBuffer paths.
+  - **Clustered Lighting & PBR Energy Conservation:** `16×9×32` `wgSp[64]` `BrdfPrep` Z-prepass clustered lights (`12.52×` vs Three.js `r187` at 256 lights), grazing-angle multi-scatter IBL energy conservation (`0.0` white-furnace diff on `hdri_white_furnace`), radiometric Karis softboxes, bilateral denoised SSR, and zero-recompile `setHDRI()`.
+- **Watertight CLOD Meshlets & Auto WASM (`crates/gelatin-meshlet`, `src/meshlet/`, `src/wasm/`):**
+  - Fixed coarse-LOD spikes with paired UV-seam watertight CLOD simplification, added inner-BVH Hi-Z occlusion culling and non-uniform cone culling, automatic `meshlet.wasm` loading, `autoLodLevels`, `stats.buildBackend`, `stats.lod0Tris`, and `computeSurfaceDerivativesWasm`.
+- **Time-of-Day, Camera Flight, Materials, Particles & DX (`src/core/`, `src/viewer/`, `src/fx/`, `src/geom/`):**
+  - Added `environmentAtTimeOfDay`, `lerpEnvironment`, and `viewer.setTimeOfDay()` with physically calibrated atmospheric fog densities (`0.0005`–`0.0010`).
+  - Added `viewer.flyTo()` smooth cancellable camera flight, `viewer.setShadows()`, `viewer.setAutoRender()`, root `createProceduralStudioHDRI` export, `extrude` / `geom.extrude` alias, `anisoMode: 'straight' | 'linear' | 'tangential'`, and `environment.backgroundColor`.
+  - Added `mist` and `marineSnow` GPU particle presets and smooth camera-near particle fade (`nearFadeStart` / `nearFadeEnd`).
+- **WebGL 2 Root Speedups (`src/viewer/webgl2.mjs`):**
+  - Precomputed CPU sky irradiance lobes (`evalAtmoCpu`) removing per-pixel `atmo()`/`sky()` in `FS_PLAIN`, 4-tap rotated-grid PCF shadows, post-opaque early-Z sky pass, persistent cross-frame GL state cache, and flat-slab `updatePositions()`.
+- **Verified Benchmarks & Cross-Device Release Gate:**
+  - **RTX 3060 vs Three.js `r187`:** **24/25 wins** (`P-02 1B` `12.52×`, `P-05 256 lights` `12.52×`, `P-04 500M` `7.75×`, `P-17 Hi-Z` `3.05×`, `P-06` `2.52×`, `P-13` `1.24×`); `69/69` RTX 3060, `69/69` SwiftShader, `51/51` WebGL 2 shared tests, and `18/18` pixel verification gates PASS.
+  - **BrowserStack 4-Device Real-Hardware Gate (`4/4 PASS`, `0` errors):** Samsung Galaxy S25 Adreno 830 (`197.4 FPS` 3-cascade `256²` iFFT ocean, `2.31×` 10.1M CLOD vs Three.js), Apple M1 Firefox 162 Naga (`3.75×` 10.1M CLOD, `148.5 FPS` iFFT ocean, `0.99×` WebGPU Bench A parity), macOS Tahoe Safari 26.4 & iPhone 15 Pro Max iOS 26 Safari (`2500` / `2791 FPS` WebGL 2).
+
 ## v1.1.1 — Cross-Device BrowserStack Fixes (WebGL 2 Glass, Firefox Naga WebGPU Meshlets, CWBVH Rays)
 
 - **WebGL 2 Glass Shader (`src/viewer/webgl2.mjs`):** Renamed local half-vector `H` -> `Hv` in `FS_GLASS`'s `env()` so it no longer shadows uniform `vec4 H[10]`, fixing GLSL 300 es glass compilation across Safari (macOS & iOS), Firefox, and Android Chrome.

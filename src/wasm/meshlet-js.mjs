@@ -6,6 +6,14 @@
 export const MESHLET_DESC_WORDS = 20;
 export const MESHLET_QVERT_WORDS = 4;
 export const MESHLET_BVH_WORDS = 8;
+
+let _meshletDagWasmFn = null;
+export function registerMeshletDagWasm(fn) {
+  _meshletDagWasmFn = typeof fn === 'function' ? fn : null;
+}
+export function getMeshletDagWasm() {
+  return _meshletDagWasmFn;
+}
 const ROOT_PARENT_ERROR = 1e9;
 
 const f32View = new Float32Array(1);
@@ -462,13 +470,30 @@ function partitionClustersJs(clusters, levelIndices, vCount, targetGroupSize) {
     }
     groups.push(grp.map((li) => levelIndices[li]));
   }
-  if (groups.length > 1 && groups[groups.length - 1].length === 1) {
-    groups[groups.length - 2].push(...groups.pop());
+  // Merge any singleton group (e.g. UV-seam sliver cluster) into its spatially nearest neighbor group
+  // so small seam clusters never strand at LOD 0..3 with ROOT_PARENT_ERROR.
+  if (groups.length > 1) {
+    for (let i = groups.length - 1; i >= 0 && groups.length > 1; i--) {
+      if (groups[i].length > 1) continue;
+      const sp = clusters[groups[i][0]].selfSphere;
+      let bestJ = -1, bestD2 = Infinity;
+      for (let j = 0; j < groups.length; j++) {
+        if (j === i) continue;
+        const osp = clusters[groups[j][0]].selfSphere;
+        const dx = sp[0] - osp[0], dy = sp[1] - osp[1], dz = sp[2] - osp[2];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestD2) { bestD2 = d2; bestJ = j; }
+      }
+      if (bestJ >= 0) {
+        groups[bestJ].push(...groups[i]);
+        groups.splice(i, 1);
+      }
+    }
   }
   return groups;
 }
 
-function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight) {
+function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight, relaxOpenBorders = false, creaseState = null) {
   const tCnt = groupTris.length;
   if (tCnt <= 4) return { tris: groupTris.slice(), error: 0 };
   const targetTris = Math.max(2, tCnt >> 1);
@@ -515,6 +540,54 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
     if (globalLocked[g]) locked[i] = 1;
   }
 
+  const seamTwin = new Int32Array(lvCnt);
+  seamTwin.fill(-1);
+  if (relaxOpenBorders && lvCnt >= 4) {
+    // Weld coincident smooth-normal pole/apex fans (>= 3 verts, dist2 <= 1e-8, dot > 0.999) into
+    // 1 locked watertight apex, and pair smooth UV-seam twins (== 2 verts) in `seamTwin` so both
+    // sides of a UV seam collapse in lockstep (0 open cracks, 0 shark-fin ears, exact UVs!).
+    const vOrd = Uint32Array.from({ length: lvCnt }, (_, i) => i);
+    vOrd.sort((a, b) => lpos[a * 3] - lpos[b * 3]);
+    const weld = Uint32Array.from({ length: lvCnt }, (_, i) => i);
+    const vis = new Uint8Array(lvCnt);
+    let anyWelded = false;
+    for (let i = 0; i < lvCnt; i++) {
+      const vi = vOrd[i];
+      if (vis[vi]) continue;
+      const oi = vi * 3;
+      const pix = lpos[oi], piy = lpos[oi + 1], piz = lpos[oi + 2];
+      const nix = lnrm[oi], niy = lnrm[oi + 1], niz = lnrm[oi + 2];
+      const grp = [vi];
+      for (let j = i + 1; j < lvCnt; j++) {
+        const vj = vOrd[j], oj = vj * 3;
+        if (lpos[oj] - pix > 1e-4) break;
+        if (vis[vj]) continue;
+        const dx = lpos[oj] - pix, dy = lpos[oj + 1] - piy, dz = lpos[oj + 2] - piz;
+        if (dx * dx + dy * dy + dz * dz <= 1e-8 && nix * lnrm[oj] + niy * lnrm[oj + 1] + niz * lnrm[oj + 2] > 0.999) {
+          grp.push(vj);
+        }
+      }
+      if (grp.length === 2) {
+        const v0 = grp[0], v1 = grp[1];
+        vis[v0] = vis[v1] = 1;
+        seamTwin[v0] = v1;
+        seamTwin[v1] = v0;
+      } else if (grp.length >= 3) {
+        anyWelded = true;
+        for (const vk of grp) { vis[vk] = 1; weld[vk] = vi; }
+        locked[vi] = 1;
+      }
+    }
+    if (anyWelded) {
+      let wIdx = 0;
+      for (let ti = 0; ti < lTris.length; ti++) {
+        const a = weld[lTris[ti][0]], b = weld[lTris[ti][1]], c = weld[lTris[ti][2]];
+        if (a !== b && b !== c && c !== a) lTris[wIdx++] = [a, b, c];
+      }
+      lTris.length = wIdx;
+    }
+  }
+
   const Q = new Float32Array(lvCnt * 11);
   const edgeCnt = new Map();
   const uniqueEdges = [];
@@ -545,30 +618,67 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
     }
   }
 
+  const tangentDir = (dx, dy, dz, nx, ny, nz) => {
+    const dn = dx * nx + dy * ny + dz * nz;
+    const tx = dx - dn * nx, ty = dy - dn * ny, tz = dz - dn * nz;
+    const tl2 = tx * tx + ty * ty + tz * tz;
+    if (tl2 > 1e-8) {
+      const inv = 1 / Math.sqrt(tl2);
+      return [tx * inv, ty * inv, tz * inv];
+    }
+    return [dx, dy, dz];
+  };
+
   const borderFlag = new Uint8Array(lvCnt);
-  const borderDeg = new Uint8Array(lvCnt);
-  const borderDir = new Float32Array(lvCnt * 3);
   let borderUnique = 0;
   for (const [lo, hi] of uniqueEdges) {
     if (edgeCnt.get(lo * 1048576 + hi) === 1) {
       if (!borderFlag[lo]) { borderFlag[lo] = 1; borderUnique++; }
       if (!borderFlag[hi]) { borderFlag[hi] = 1; borderUnique++; }
-      const d = norm3(lpos[hi * 3] - lpos[lo * 3], lpos[hi * 3 + 1] - lpos[lo * 3 + 1], lpos[hi * 3 + 2] - lpos[lo * 3 + 2]);
-      const dlo = ++borderDeg[lo];
-      if (dlo === 1) { borderDir[lo * 3] = d[0]; borderDir[lo * 3 + 1] = d[1]; borderDir[lo * 3 + 2] = d[2]; }
-      else if (dlo === 2) {
-        if (borderDir[lo * 3] * d[0] + borderDir[lo * 3 + 1] * d[1] + borderDir[lo * 3 + 2] * d[2] > -0.85) locked[lo] = 1;
-      } else locked[lo] = 1;
-      const dhi = ++borderDeg[hi];
-      if (dhi === 1) { borderDir[hi * 3] = -d[0]; borderDir[hi * 3 + 1] = -d[1]; borderDir[hi * 3 + 2] = -d[2]; }
-      else if (dhi === 2) {
-        if (borderDir[hi * 3] * -d[0] + borderDir[hi * 3 + 1] * -d[1] + borderDir[hi * 3 + 2] * -d[2] > -0.85) locked[hi] = 1;
-      } else locked[hi] = 1;
     }
   }
-  for (let v = 0; v < lvCnt; v++) if (borderDeg[v] === 1) locked[v] = 1;
-  if (borderUnique * 4 <= lvCnt * 3) {
+
+  let creaseUnique = borderUnique;
+  let unlockedBorder = 0;
+  if (relaxOpenBorders) {
+    creaseUnique = 0;
+    for (let v = 0; v < lvCnt; v++) {
+      if (borderFlag[v] && seamTwin[v] < 0) creaseUnique++;
+    }
+  } else {
+    for (let v = 0; v < lvCnt; v++) {
+      if (!locked[v] && borderFlag[v]) unlockedBorder++;
+    }
+  }
+
+  const hasUnlockedBorder = !relaxOpenBorders && unlockedBorder * 10 > lvCnt * 9;
+  const useCreaseTangents = hasUnlockedBorder || (relaxOpenBorders && creaseUnique > 0);
+  const preserveBorders = hasUnlockedBorder || relaxOpenBorders;
+  const cornerDotMax = hasUnlockedBorder ? -0.85 : -0.50;
+  const bcosMin = hasUnlockedBorder ? 0.995 : 0.85;
+  const borderDeg = new Uint8Array(lvCnt);
+  const borderDir = new Float32Array(lvCnt * 3);
+  if (!preserveBorders) {
     for (let v = 0; v < lvCnt; v++) if (borderFlag[v]) locked[v] = 1;
+  } else if (useCreaseTangents) {
+    for (const [lo, hi] of uniqueEdges) {
+      if (edgeCnt.get(lo * 1048576 + hi) !== 1 || !borderFlag[lo] || !borderFlag[hi]) continue;
+      if (relaxOpenBorders && (seamTwin[lo] >= 0 || seamTwin[hi] >= 0)) continue;
+      const d = norm3(lpos[hi * 3] - lpos[lo * 3], lpos[hi * 3 + 1] - lpos[lo * 3 + 1], lpos[hi * 3 + 2] - lpos[lo * 3 + 2]);
+      const tLo = tangentDir(d[0], d[1], d[2], lnrm[lo * 3], lnrm[lo * 3 + 1], lnrm[lo * 3 + 2]);
+      const dlo = ++borderDeg[lo];
+      if (dlo === 1) { borderDir[lo * 3] = tLo[0]; borderDir[lo * 3 + 1] = tLo[1]; borderDir[lo * 3 + 2] = tLo[2]; }
+      else if (dlo === 2) {
+        if (borderDir[lo * 3] * tLo[0] + borderDir[lo * 3 + 1] * tLo[1] + borderDir[lo * 3 + 2] * tLo[2] > cornerDotMax) locked[lo] = 1;
+      } else locked[lo] = 1;
+      const tHi = tangentDir(-d[0], -d[1], -d[2], lnrm[hi * 3], lnrm[hi * 3 + 1], lnrm[hi * 3 + 2]);
+      const dhi = ++borderDeg[hi];
+      if (dhi === 1) { borderDir[hi * 3] = tHi[0]; borderDir[hi * 3 + 1] = tHi[1]; borderDir[hi * 3 + 2] = tHi[2]; }
+      else if (dhi === 2) {
+        if (borderDir[hi * 3] * tHi[0] + borderDir[hi * 3 + 1] * tHi[1] + borderDir[hi * 3 + 2] * tHi[2] > cornerDotMax) locked[hi] = 1;
+      } else locked[hi] = 1;
+    }
+    for (let v = 0; v < lvCnt; v++) if (borderDeg[v] === 1) locked[v] = 1;
   }
 
   const vAdj = Array.from({ length: lvCnt }, () => []);
@@ -600,6 +710,25 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
   const absorbed = new Uint8Array(lvCnt);
   let passId = 0;
 
+  // Precompute exact pre-collapse per-edge chordal sagitta floor ONCE (matching Rust WASM parity;
+  // prevents multi-pass remapped 2L-3L edges from inflating sagittaSq 16x-81x on passes 1..5).
+  const edgeSagittaSq = new Float32Array(uniqueEdges.length);
+  const edgeRawSagSq = new Float32Array(uniqueEdges.length);
+  for (let ei = 0; ei < uniqueEdges.length; ei++) {
+    const ou = uniqueEdges[ei][0] * 3, ov = uniqueEdges[ei][1] * 3;
+    const dx = lpos[ov] - lpos[ou], dy = lpos[ov + 1] - lpos[ou + 1], dz = lpos[ov + 2] - lpos[ou + 2];
+    const duN = -(dx * lnrm[ou] + dy * lnrm[ou + 1] + dz * lnrm[ou + 2]);
+    const dvN = dx * lnrm[ov] + dy * lnrm[ov + 1] + dz * lnrm[ov + 2];
+    if (duN * dvN > 0) {
+      const symCurv = Math.min(Math.abs(duN), Math.abs(dvN));
+      const sc2 = symCurv * symCurv;
+      const nc = Math.max(0, lnrm[ou] * lnrm[ov] + lnrm[ou + 1] * lnrm[ov + 1] + lnrm[ou + 2] * lnrm[ov + 2]);
+      const n2 = nc * nc, n4 = n2 * n2, n8 = n4 * n4, n16 = n8 * n8, n32 = n16 * n16, n64 = n32 * n32, n128 = n64 * n64;
+      edgeRawSagSq[ei] = sc2;
+      edgeSagittaSq[ei] = (0.80 + 120.0 * n128) * sc2;
+    }
+  }
+
   for (let pass = 0; pass < 6 && liveTris > targetTris; pass++) {
     passId++;
     const cands = [];
@@ -612,16 +741,38 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
       const ou = u * 3, ov = v * 3;
       const dx = lpos[ov] - lpos[ou], dy = lpos[ov + 1] - lpos[ou + 1], dz = lpos[ov + 2] - lpos[ou + 2];
       const elen2 = dx * dx + dy * dy + dz * dz;
-      // Preserve open-border & hard-edge silhouettes: never pull a border vertex inward or pinch opposite borders!
-      if (bu !== bv) {
-        if (bu) lu = true; else lv = true;
-        if (lu && lv) continue;
-      } else if (bu && bv && elen2 > 1e-20) {
-        const invE = 1 / Math.sqrt(elen2);
-        const ex = dx * invE, ey = dy * invE, ez = dz * invE;
-        const cu = Math.abs(borderDir[ou] * ex + borderDir[ou + 1] * ey + borderDir[ou + 2] * ez);
-        const cv = Math.abs(borderDir[ov] * ex + borderDir[ov + 1] * ey + borderDir[ov + 2] * ez);
-        if (cu < 0.995 || cv < 0.995) continue;
+      // Preserve open-border, UV-seam & hard-edge silhouettes: never pull a border/seam vertex inward,
+      // pair smooth UV-seam edges across twins, and allow seam verts to collapse into a locked welded pole!
+      if (preserveBorders) {
+        const tu = relaxOpenBorders ? seamTwin[u] : -1;
+        const tv = relaxOpenBorders ? seamTwin[v] : -1;
+        if (bu !== bv) {
+          if (bu) {
+            if (relaxOpenBorders && tu >= 0 && lv) { if (u > tu) continue; }
+            else lu = true;
+          } else if (relaxOpenBorders && tv >= 0 && lu) {
+            if (v > tv) continue;
+          } else {
+            lv = true;
+          }
+          if (lu && lv) continue;
+        } else if (bu && bv) {
+          const eoLo = uniqueEdges[ei][0], eoHi = uniqueEdges[ei][1];
+          if (edgeCnt.get(eoLo * 1048576 + eoHi) !== 1) continue;
+          if (relaxOpenBorders && tu >= 0 && tv >= 0 && u > tu) continue;
+          if (useCreaseTangents && elen2 > 1e-20) {
+            const invE = 1 / Math.sqrt(elen2);
+            const ex = dx * invE, ey = dy * invE, ez = dz * invE;
+            if (!lu && borderDeg[u]) {
+              const tU = tangentDir(ex, ey, ez, lnrm[ou], lnrm[ou + 1], lnrm[ou + 2]);
+              if (Math.abs(borderDir[ou] * tU[0] + borderDir[ou + 1] * tU[1] + borderDir[ou + 2] * tU[2]) < bcosMin) continue;
+            }
+            if (!lv && borderDeg[v]) {
+              const tV = tangentDir(ex, ey, ez, lnrm[ov], lnrm[ov + 1], lnrm[ov + 2]);
+              if (Math.abs(borderDir[ov] * tV[0] + borderDir[ov + 1] * tV[1] + borderDir[ov + 2] * tV[2]) < bcosMin) continue;
+            }
+          }
+        }
       }
       const ndot = Math.max(-1, Math.min(1, lnrm[ou] * lnrm[ov] + lnrm[ou + 1] * lnrm[ov + 1] + lnrm[ou + 2] * lnrm[ov + 2]));
       const du = luv[u * 2] - luv[v * 2], dv = luv[u * 2 + 1] - luv[v * 2 + 1];
@@ -635,14 +786,9 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
         if (eu <= ev) { src = v; dst = u; geomErr = eu; }
         else { src = u; dst = v; geomErr = ev; }
       }
-      const duN = -(dx * lnrm[ou] + dy * lnrm[ou + 1] + dz * lnrm[ou + 2]);
-      const dvN = dx * lnrm[ov] + dy * lnrm[ov + 1] + dz * lnrm[ov + 2];
-      const symCurv = duN * dvN > 0 ? Math.min(Math.abs(duN), Math.abs(dvN)) : 0;
-      const n2 = Math.max(0, Math.min(1, ndot));
-      const n4 = n2 * n2, n8 = n4 * n4, n16 = n8 * n8, n32 = n16 * n16;
-      const sagittaSq = (0.6 + 64.0 * n32) * symCurv * symCurv;
-      const errN = Math.max(geomErr / Math.max(Q[u * 11 + 10] + Q[v * 11 + 10], 1e-6), sagittaSq);
-      cands.push({ src, dst, cost: errN + attrPen + elen2 * 1e-5, geomErr: errN });
+      const qNorm = geomErr / Math.max(Q[u * 11 + 10] + Q[v * 11 + 10], 1e-6);
+      const errN = Math.max(qNorm, edgeSagittaSq[ei]);
+      cands.push({ src, dst, cost: qNorm + edgeRawSagSq[ei] + attrPen + elen2 * 1e-4, geomErr: errN });
     }
     if (!cands.length) break;
     cands.sort((a, b) => a.cost - b.cost);
@@ -652,51 +798,91 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
       const c = cands[ci];
       const src = findRep(c.src), dst = findRep(c.dst);
       if (src === dst || locked[src] || absorbed[src] || touched[src] === passId || touched[dst] === passId) continue;
-      if (borderFlag[src]) {
-        if (!borderFlag[dst]) continue;
-        const ex = lpos[dst * 3] - lpos[src * 3], ey = lpos[dst * 3 + 1] - lpos[src * 3 + 1], ez = lpos[dst * 3 + 2] - lpos[src * 3 + 2];
-        const el2 = ex * ex + ey * ey + ez * ez;
-        if (el2 > 1e-20) {
-          const invE = 1 / Math.sqrt(el2);
-          const cs = Math.abs((borderDir[src * 3] * ex + borderDir[src * 3 + 1] * ey + borderDir[src * 3 + 2] * ez) * invE);
-          const cd = Math.abs((borderDir[dst * 3] * ex + borderDir[dst * 3 + 1] * ey + borderDir[dst * 3 + 2] * ez) * invE);
-          if (cs < 0.995 || cd < 0.995) continue;
+      const twinSRaw = relaxOpenBorders ? seamTwin[src] : -1;
+      const isPoleDst = relaxOpenBorders && twinSRaw >= 0 && locked[dst] !== 0 && !borderFlag[dst];
+      if (preserveBorders && borderFlag[src]) {
+        if (!borderFlag[dst] && !isPoleDst) continue;
+        if (useCreaseTangents && twinSRaw < 0) {
+          const ex = lpos[dst * 3] - lpos[src * 3], ey = lpos[dst * 3 + 1] - lpos[src * 3 + 1], ez = lpos[dst * 3 + 2] - lpos[src * 3 + 2];
+          const el2 = ex * ex + ey * ey + ez * ez;
+          if (el2 > 1e-20) {
+            const invE = 1 / Math.sqrt(el2);
+            const ux = ex * invE, uy = ey * invE, uz = ez * invE;
+            if (borderDeg[src]) {
+              const tS = tangentDir(ux, uy, uz, lnrm[src * 3], lnrm[src * 3 + 1], lnrm[src * 3 + 2]);
+              if (Math.abs(borderDir[src * 3] * tS[0] + borderDir[src * 3 + 1] * tS[1] + borderDir[src * 3 + 2] * tS[2]) < bcosMin) continue;
+            }
+            if (!locked[dst] && borderDeg[dst]) {
+              const tD = tangentDir(ux, uy, uz, lnrm[dst * 3], lnrm[dst * 3 + 1], lnrm[dst * 3 + 2]);
+              if (Math.abs(borderDir[dst * 3] * tD[0] + borderDir[dst * 3 + 1] * tD[1] + borderDir[dst * 3 + 2] * tD[2]) < bcosMin) continue;
+            }
+          }
         }
       }
-      const od = dst * 3, os = src * 3;
+      const sides = [[src, dst]];
+      if (twinSRaw >= 0) {
+        const tSrc = findRep(twinSRaw);
+        const twinDRaw = seamTwin[dst];
+        const tDst = twinDRaw >= 0 ? findRep(twinDRaw) : (isPoleDst ? dst : -1);
+        if (tDst < 0 || tSrc === tDst || tSrc === src || tSrc === dst) continue;
+        if (locked[tSrc] || absorbed[tSrc] || touched[tSrc] === passId || (tDst !== dst && touched[tDst] === passId)) continue;
+        sides.push([tSrc, tDst]);
+      }
       let flips = false;
-      for (const ti of vAdj[src]) {
-        if (triDead[ti]) continue;
-        const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
-        if (a === b || b === cv || cv === a || a === dst || b === dst || cv === dst) continue;
-        const [p1, p2] = a === src ? [b, cv] : b === src ? [cv, a] : [a, b];
-        const o1 = p1 * 3, o2 = p2 * 3;
-        const bx = lpos[o2] - lpos[o1], by = lpos[o2 + 1] - lpos[o1 + 1], bz = lpos[o2 + 2] - lpos[o1 + 2];
-        const ox = lpos[os] - lpos[o1], oy = lpos[os + 1] - lpos[o1 + 1], oz = lpos[os + 2] - lpos[o1 + 2];
-        const onx = oy * bz - oz * by, ony = oz * bx - ox * bz, onz = ox * by - oy * bx;
-        const ol2 = onx * onx + ony * ony + onz * onz;
-        const nx0 = lpos[od] - lpos[o1], ny0 = lpos[od + 1] - lpos[o1 + 1], nz0 = lpos[od + 2] - lpos[o1 + 2];
-        const nnx = ny0 * bz - nz0 * by, nny = nz0 * bx - nx0 * bz, nnz = nx0 * by - ny0 * bx;
-        const nl2 = nnx * nnx + nny * nny + nnz * nnz;
-        if (nl2 <= 1e-18 || (ol2 > 1e-18 && ((onx * nnx + ony * nny + onz * nnz) <= 0 || (onx * nnx + ony * nny + onz * nnz) ** 2 < 0.06 * ol2 * nl2))) {
-          flips = true;
-          break;
+      for (let si = 0; si < sides.length; si++) {
+        const sV = sides[si][0], dV = sides[si][1];
+        const od = dV * 3, os = sV * 3;
+        let sideSurv = 0, sideDead = 0;
+        for (const ti of vAdj[sV]) {
+          if (triDead[ti]) continue;
+          const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
+          if (a === b || b === cv || cv === a || a === dV || b === dV || cv === dV) { sideDead++; continue; }
+          const [p1, p2] = a === sV ? [b, cv] : b === sV ? [cv, a] : [a, b];
+          sideSurv++;
+          const o1 = p1 * 3, o2 = p2 * 3;
+          const bx = lpos[o2] - lpos[o1], by = lpos[o2 + 1] - lpos[o1 + 1], bz = lpos[o2 + 2] - lpos[o1 + 2];
+          const ox = lpos[os] - lpos[o1], oy = lpos[os + 1] - lpos[o1 + 1], oz = lpos[os + 2] - lpos[o1 + 2];
+          const onx = oy * bz - oz * by, ony = oz * bx - ox * bz, onz = ox * by - oy * bx;
+          const ol2 = onx * onx + ony * ony + onz * onz;
+          const nx0 = lpos[od] - lpos[o1], ny0 = lpos[od + 1] - lpos[o1 + 1], nz0 = lpos[od + 2] - lpos[o1 + 2];
+          const nnx = ny0 * bz - nz0 * by, nny = nz0 * bx - nx0 * bz, nnz = nx0 * by - ny0 * bx;
+          const nl2 = nnx * nnx + nny * nny + nnz * nnz;
+          const dot = onx * nnx + ony * nny + onz * nnz;
+          if (nl2 <= 1e-18 || (ol2 > 1e-18 && (dot <= 0 || dot * dot < 0.16 * ol2 * nl2))) {
+            flips = true;
+            break;
+          }
+          const vnx = lnrm[od] + lnrm[o1] + lnrm[o2];
+          const vny = lnrm[od + 1] + lnrm[o1 + 1] + lnrm[o2 + 1];
+          const vnz = lnrm[od + 2] + lnrm[o1 + 2] + lnrm[o2 + 2];
+          const vnl2 = vnx * vnx + vny * vny + vnz * vnz;
+          if (vnl2 > 0.25) {
+            const vdot = -(nnx * vnx + nny * vny + nnz * vnz);
+            if (vdot <= 0 || vdot * vdot < 0.12 * nl2 * vnl2) {
+              flips = true;
+              break;
+            }
+          }
         }
+        if (flips || sideSurv === 0 || (sides.length === 2 && sideDead === 0)) { flips = true; break; }
       }
       if (flips) continue;
-      remap[src] = dst;
-      absorbed[dst] = 1;
-      for (let k = 0; k < 11; k++) Q[dst * 11 + k] += Q[src * 11 + k];
-      touched[src] = touched[dst] = passId;
+      for (let si = 0; si < sides.length; si++) {
+        const sV = sides[si][0], dV = sides[si][1];
+        remap[sV] = dV;
+        absorbed[dV] = 1;
+        for (let k = 0; k < 11; k++) Q[dV * 11 + k] += Q[sV * 11 + k];
+        touched[sV] = touched[dV] = passId;
+        for (const ti of vAdj[sV]) {
+          if (triDead[ti]) continue;
+          const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
+          touched[a] = touched[b] = touched[cv] = passId;
+          if (a === b || b === cv || cv === a) { triDead[ti] = 1; liveTris--; }
+        }
+      }
       if (c.geomErr > maxErrSq) maxErrSq = c.geomErr;
       sumErrSq += c.geomErr;
       totalCollapsed++;
-      for (const ti of vAdj[src]) {
-        if (triDead[ti]) continue;
-        const a = findRep(lTris[ti][0]), b = findRep(lTris[ti][1]), cv = findRep(lTris[ti][2]);
-        touched[a] = touched[b] = touched[cv] = passId;
-        if (a === b || b === cv || cv === a) { triDead[ti] = 1; liveTris--; }
-      }
       collapsed++;
     }
     if (!collapsed) break;
@@ -709,7 +895,7 @@ function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrW
     if (a !== b && b !== c && c !== a) outTris.push([l2g[a], l2g[b], l2g[c]]);
   }
   const rmsSq = totalCollapsed > 0 ? sumErrSq / totalCollapsed : 0;
-  const blendedSq = 0.75 * rmsSq + 0.25 * maxErrSq;
+  const blendedSq = 0.88 * rmsSq + 0.12 * maxErrSq;
   return { tris: outTris, error: Math.sqrt(Math.max(0, blendedSq)) * extent };
 }
 
@@ -818,10 +1004,15 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
 
   const vertOwner = new Int32Array(vCount);
   const globalLocked = new Uint8Array(vCount);
+  const creaseState = { inited: false, vert: new Uint8Array(vCount) };
 
-  while (active.length > 1 && baseTris.length > 36 && lodLevel < 15) {
-    const tGrp = active.length <= 8 ? active.length : 8;
+  let forceSuperGroup = false;
+
+  while ((active.length > 2 || (active.length === 2 && !forceSuperGroup)) && baseTris.length > 36 && lodLevel < 15) {
+    const useSuper = forceSuperGroup || active.length <= 32;
+    const tGrp = useSuper ? active.length : 8;
     const parts = partitionClustersJs(allClusters, active, vCount, tGrp);
+    const relaxOpen = parts.length === 1 && (forceSuperGroup || active.length <= 32);
     vertOwner.fill(-1);
     globalLocked.fill(0);
     for (let gi = 0; gi < parts.length; gi++) {
@@ -849,7 +1040,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
       }
       if (!Number.isFinite(minChildErr)) minChildErr = 0;
       const gSphere = mergeSpheres(gSpheres);
-      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight);
+      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState);
       if (simpTris.length < gTris.length) levelReduced = true;
       const parentErr = Math.max(maxChildErr + extent * 1e-5, Math.hypot(maxChildErr, qemErr));
       const madeProgress = simpTris.length >= 2 && (simpTris.length * 10 <= gTris.length * 9 || (parts.length > 1 && lodLevel < 13) || (parts.length === 1 && simpTris.length < gTris.length));
@@ -882,10 +1073,21 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
     if (!levelReduced) {
       allClusters.length = prevClLen;
       groupsMeta.length = prevGrpLen;
+      if (parts.length > 1 && active.length <= 64 && !forceSuperGroup) {
+        forceSuperGroup = true;
+        continue;
+      }
       break;
     }
     if (!nextActive.length) { active = []; break; }
     const stalled = nextActive.length >= active.length;
+    if (stalled && parts.length > 1 && active.length <= 64 && !forceSuperGroup) {
+      allClusters.length = prevClLen;
+      groupsMeta.length = prevGrpLen;
+      forceSuperGroup = true;
+      continue;
+    }
+    forceSuperGroup = parts.length > 1 && nextActive.length <= 64 && nextActive.length * 4 > active.length * 3;
     active = nextActive;
     lodLevel = nextLevel;
     if (stalled) break;

@@ -53,12 +53,12 @@ export const ENVIRONMENT_PRESETS = /* @__PURE__ */ (() => Object.freeze({
 const DEFAULT_PRESET = 'outdoor';
 
 // Settings no preset changes. shadowRange 0 fits the shadows to what the camera sees.
-const COMMON = { shadowRange: 0, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true };
+const COMMON = { shadowRange: 0, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true, backgroundColor: null };
 
 /** Every setting an environment accepts. One name per setting. */
 export const ENVIRONMENT_KEYS = /* @__PURE__ */ new Set([
   'preset', 'sunElevation', 'sunAzimuth', 'sunDir', 'sunColor', 'sunIntensity', 'ambientIntensity',
-  'skyZenith', 'skyHorizon', 'groundColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'windDir',
+  'skyZenith', 'skyHorizon', 'groundColor', 'backgroundColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'windDir',
   'exposure', 'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange',
   'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes',
 ]);
@@ -81,7 +81,9 @@ const NUMBERS = ['sunIntensity', 'ambientIntensity', 'cloudCoverage', 'fogDensit
  * Resolve an environment (a preset name or settings) to a value for every key in ENVIRONMENT_KEYS.
  *
  * A scene's environment starts from its preset, or from 'outdoor' when it names none: call this with one argument whenever a
- * scene is set, so nothing carries over. Only a live edit passes `current`, the last result; naming a preset there starts fresh.
+ * scene is set, so nothing carries over. Only a live edit passes `current`, the last result; naming a preset there resets
+ * preset-owned atmosphere keys while preserving any active HDRI (`hdri`, `hdriIntensity`, `hdriRotation`, `hdriBackground`)
+ * unless `hdri` is explicitly provided (`hdri: null` clears it).
  * Colours come out linear, `sunDir` and `windDir` ([x, z]) unit length. An explicit `sunDir` wins over the angles and sets them.
  * The output is itself valid input. Bad keys and values warn once and leave the base value.
  * With `report`, nothing is printed: it gets { code, key, text } for each problem. The codes are UNKNOWN, NON_FINITE_VALUE,
@@ -97,7 +99,17 @@ export function normalizeEnvironment(input = null, current = null, report = null
     tell(at('preset'), 'INVALID_ENVIRONMENT', `"${name}" does not exist (valid: ${names.join(', ')}).${didYouMean(name, names)}`);
     name = null;
   }
-  const base = name === null && current ? current : { ...COMMON, ...ENVIRONMENT_PRESETS[name ?? DEFAULT_PRESET] };
+  const keepHdri = Boolean(current) && e.hdri === undefined;
+  const base = name === null && current ? current : {
+    ...COMMON,
+    ...ENVIRONMENT_PRESETS[name ?? DEFAULT_PRESET],
+    ...(keepHdri ? {
+      hdri: current.hdri ?? COMMON.hdri,
+      hdriIntensity: current.hdriIntensity ?? COMMON.hdriIntensity,
+      hdriRotation: current.hdriRotation ?? COMMON.hdriRotation,
+      hdriBackground: current.hdriBackground ?? COMMON.hdriBackground,
+    } : null),
+  };
 
   const check = (key, dflt, ok, what, code = 'INVALID_ENVIRONMENT') => {
     if (e[key] == null) return dflt;
@@ -130,6 +142,13 @@ export function normalizeEnvironment(input = null, current = null, report = null
 
   out.hdri = e.hdri !== undefined ? e.hdri : base.hdri;
   out.hdriBackground = Boolean(e.hdriBackground ?? base.hdriBackground);
+  if (e.backgroundColor === null) out.backgroundColor = null;
+  else if (e.backgroundColor !== undefined) {
+    const bg = parseColorLinear(e.backgroundColor, base.backgroundColor, at('backgroundColor'));
+    out.backgroundColor = bg ? [...bg] : null;
+  } else {
+    out.backgroundColor = base.backgroundColor ? [...base.backgroundColor] : null;
+  }
 
   const boxes = check('softboxes', base.softboxes, Array.isArray, 'an array');
   const read = (list) => list.slice(0, 3).map((b) => ({
@@ -145,4 +164,131 @@ export function normalizeEnvironment(input = null, current = null, report = null
   else if (boxes.length > 3) tell(at('softboxes'), 'UNUSED', `has ${boxes.length} boxes; only the first 3 are drawn.`);
   if (out.preset === 'studio' && out.fogDensity > 0 && out.fogDensity !== base.fogDensity) tell(at('fogDensity'), 'UNUSED', 'does nothing in the "studio" preset.');
   return out;
+}
+
+const mix = (a, b, t) => a + (b - a) * t;
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const clamp01 = (v) => (v <= 0 ? 0 : v >= 1 ? 1 : v);
+
+/**
+ * Smoothly interpolate between two environments (preset names, partial inputs, or resolved environments).
+ * Uses linear-light RGB interpolation, shortest-arc solar azimuth interpolation, and renormalized `sunDir`/`windDir`.
+ */
+export function lerpEnvironment(a, b, t = 0.5) {
+  const ea = normalizeEnvironment(a), eb = normalizeEnvironment(b);
+  const u = clamp01(Number.isFinite(t) ? t : 0);
+  const out = { preset: u < 0.5 ? ea.preset : eb.preset };
+  for (const key of NUMBERS) out[key] = mix(ea[key], eb[key], u);
+  for (const key of ['sunColor', 'skyZenith', 'skyHorizon', 'groundColor']) out[key] = mix3(ea[key], eb[key], u);
+
+  out.sunElevation = mix(ea.sunElevation, eb.sunElevation, u);
+  const dAz = ((((eb.sunAzimuth - ea.sunAzimuth) % 360) + 540) % 360) - 180;
+  out.sunAzimuth = ((ea.sunAzimuth + dAz * u) % 360 + 360) % 360;
+  out.sunDir = sunDirFromAngles(out.sunElevation, out.sunAzimuth);
+
+  const wx = mix(ea.windDir[0], eb.windDir[0], u), wz = mix(ea.windDir[1], eb.windDir[1], u);
+  const wl = Math.hypot(wx, wz);
+  out.windDir = wl > 1e-6 ? [wx / wl, wz / wl] : [...(u < 0.5 ? ea.windDir : eb.windDir)];
+
+  out.hdri = u < 0.5 ? ea.hdri : eb.hdri;
+  out.hdriBackground = u < 0.5 ? ea.hdriBackground : eb.hdriBackground;
+  out.backgroundColor = ea.backgroundColor && eb.backgroundColor
+    ? mix3(ea.backgroundColor, eb.backgroundColor, u)
+    : (u < 0.5 ? (ea.backgroundColor ? [...ea.backgroundColor] : null) : (eb.backgroundColor ? [...eb.backgroundColor] : null));
+
+  const boxCount = Math.max(ea.softboxes.length, eb.softboxes.length);
+  out.softboxes = [];
+  for (let i = 0; i < boxCount; i++) {
+    const ba = ea.softboxes[i] ?? eb.softboxes[i], bb = eb.softboxes[i] ?? ea.softboxes[i];
+    const d = mix3(ba.dir, bb.dir, u);
+    out.softboxes.push({
+      dir: Math.hypot(d[0], d[1], d[2]) > 1e-6 ? vec3.normalize(d) : [...ba.dir],
+      color: mix3(ba.color, bb.color, u),
+      intensity: mix(ba.intensity, bb.intensity, u),
+      width: mix(ba.width, bb.width, u),
+    });
+  }
+  return out;
+}
+
+// Compact 24-hour solar arc keyframes: [hour, preset, sunEl, sunAz, sunRGB(3), sunInt, ambInt, zenRGB(3), horRGB(3), gndRGB(3), clouds, fog, fogH, exp, bloom, bloomT, vig, sh]
+const TOD_MIDNIGHT = /* @__PURE__ */ Object.freeze([0, 'night', 28, 205, 0.44, 0.60, 0.94, 0.62, 0.34, 0.008, 0.015, 0.046, 0.030, 0.052, 0.105, 0.010, 0.018, 0.038, 0.28, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82]);
+const TOD_FRAMES = /* @__PURE__ */ Object.freeze([
+  TOD_MIDNIGHT,
+  Object.freeze([4.5, 'night', 5.5, 72, 0.64, 0.56, 0.72, 0.82, 0.44, 0.018, 0.032, 0.090, 0.24, 0.19, 0.32, 0.024, 0.028, 0.052, 0.34, 0.0010, 0.040, 1.18, 0.30, 0.94, 0.14, 0.85]),
+  Object.freeze([6.0, 'dawn', 8.5, 82, 1.0, 0.62, 0.36, 3.15, 0.80, 0.082, 0.165, 0.40, 0.89, 0.59, 0.48, 0.085, 0.115, 0.155, 0.38, 0.0010, 0.044, 1.09, 0.26, 1.04, 0.11, 0.94]),
+  Object.freeze([8.5, 'coastal', 30, 108, 1.0, 0.91, 0.77, 4.15, 0.94, 0.068, 0.22, 0.56, 0.58, 0.74, 0.88, 0.105, 0.155, 0.21, 0.40, 0.0006, 0.035, 1.07, 0.22, 1.15, 0.10, 1.0]),
+  Object.freeze([12.5, 'outdoor', 68, 180, 1.0, 0.97, 0.92, 4.55, 0.98, 0.064, 0.235, 0.63, 0.60, 0.77, 0.92, 0.14, 0.16, 0.17, 0.32, 0.0005, 0.030, 1.02, 0.18, 1.20, 0.08, 1.0]),
+  Object.freeze([16.5, 'coastal', 28, 242, 1.0, 0.87, 0.68, 4.1, 0.90, 0.068, 0.20, 0.52, 0.67, 0.72, 0.82, 0.11, 0.14, 0.18, 0.42, 0.00065, 0.036, 1.06, 0.23, 1.12, 0.10, 0.98]),
+  Object.freeze([18.2, 'sunset', 9.5, 262, 1.0, 0.54, 0.22, 3.6, 0.70, 0.075, 0.12, 0.32, 0.95, 0.48, 0.23, 0.10, 0.085, 0.085, 0.45, 0.0009, 0.038, 1.09, 0.29, 1.04, 0.12, 0.95]),
+  Object.freeze([19.6, 'dusk', 4.5, 274, 0.95, 0.42, 0.20, 1.85, 0.56, 0.032, 0.055, 0.175, 0.64, 0.30, 0.24, 0.042, 0.055, 0.095, 0.48, 0.0010, 0.040, 1.15, 0.31, 0.98, 0.14, 0.88]),
+  Object.freeze([21.2, 'night', 22, 225, 0.46, 0.62, 0.92, 0.68, 0.36, 0.010, 0.018, 0.052, 0.038, 0.062, 0.12, 0.012, 0.020, 0.042, 0.30, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82]),
+  Object.freeze([24.0, ...TOD_MIDNIGHT.slice(1)]),
+]);
+
+/** Lean numeric 24-hour solar arc generator (no color-table dependency; used by `viewer.setTimeOfDay` and `environmentAtTimeOfDay`). */
+export function timeOfDayPatch(hour = 12, opts = null) {
+  const h = (((Number.isFinite(hour) ? hour : 12) % 24) + 24) % 24;
+  let a = TOD_FRAMES[0], b = TOD_FRAMES[1];
+  for (let i = 0; i < TOD_FRAMES.length - 1; i++) {
+    if (h >= TOD_FRAMES[i][0] && h <= TOD_FRAMES[i + 1][0]) { a = TOD_FRAMES[i]; b = TOD_FRAMES[i + 1]; break; }
+  }
+  const rawT = clamp01((h - a[0]) / Math.max(1e-6, b[0] - a[0]));
+  const u = rawT * rawT * (3 - 2 * rawT);
+  const m = (i) => a[i] + (b[i] - a[i]) * u;
+  let sunElevation = m(2);
+  const dAz = ((((b[3] - a[3]) % 360) + 540) % 360) - 180;
+  let sunAzimuth = ((a[3] + dAz * u) % 360 + 360) % 360;
+  if (opts && typeof opts === 'object') {
+    if (Number.isFinite(opts.azimuthOffset) && opts.azimuthOffset !== 0) {
+      sunAzimuth = ((sunAzimuth + opts.azimuthOffset) % 360 + 360) % 360;
+    }
+    if (opts.latitude != null && Number.isFinite(opts.latitude) && h >= 5.2 && h <= 19.8) {
+      const latScale = Math.max(0.25, Math.min(1.25, (90 - Math.min(80, Math.abs(opts.latitude))) / 55));
+      sunElevation = Math.max(2, Math.min(85, sunElevation * latScale));
+    }
+  }
+  return {
+    preset: u < 0.5 ? a[1] : b[1],
+    sunElevation,
+    sunAzimuth,
+    sunDir: sunDirFromAngles(sunElevation, sunAzimuth),
+    sunColor: [m(4), m(5), m(6)],
+    sunIntensity: m(7),
+    ambientIntensity: m(8),
+    skyZenith: [m(9), m(10), m(11)],
+    skyHorizon: [m(12), m(13), m(14)],
+    groundColor: [m(15), m(16), m(17)],
+    cloudCoverage: m(18),
+    fogDensity: m(19),
+    fogHeightFalloff: m(20),
+    waterLevel: 0,
+    windSpeed: 7.5,
+    windDir: [0.85, 0.5268],
+    exposure: m(21),
+    bloomStrength: m(22),
+    bloomThreshold: m(23),
+    vignette: m(24),
+    shadowStrength: m(25),
+    shadowRange: COMMON.shadowRange,
+    ssaoStrength: COMMON.ssaoStrength,
+    ssaoRadius: COMMON.ssaoRadius,
+    ssgiStrength: COMMON.ssgiStrength,
+    ssrStrength: COMMON.ssrStrength,
+    softboxes: SOFTBOXES.map((s) => ({ dir: [...s.dir], color: [...s.color], intensity: s.intensity, width: s.width })),
+  };
+}
+
+/**
+ * Physically-tuned continuous 24-hour solar arc environment (0..24, wrapping modulo 24).
+ * Covers midnight -> dawn -> morning -> noon -> afternoon -> golden hour -> dusk -> night with
+ * smooth Hermite blending and optional `azimuthOffset`, `latitude`, and `EnvironmentInput` overrides.
+ */
+export function environmentAtTimeOfDay(hour = 12, opts = null) {
+  const base = { ...timeOfDayPatch(hour, opts), hdri: COMMON.hdri, hdriIntensity: COMMON.hdriIntensity, hdriRotation: COMMON.hdriRotation, hdriBackground: COMMON.hdriBackground, backgroundColor: COMMON.backgroundColor };
+  if (opts && typeof opts === 'object') {
+    const { azimuthOffset: _a, latitude: _l, ...rest } = opts;
+    if (Object.keys(rest).length > 0) return normalizeEnvironment(rest, base);
+  }
+  return base;
 }

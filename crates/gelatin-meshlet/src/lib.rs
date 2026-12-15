@@ -13,7 +13,11 @@ extern crate alloc;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use gelatin_abi::math::{oct_encode_snorm16, pack_f16x2, quant_u16, sqrt_f32};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use gelatin_abi::math::round_f32;
+use gelatin_abi::math::{
+    acos_f32, oct_encode_snorm16, pack_f16x2, quant_u16, sqrt_f32,
+};
 use gelatin_abi::{resize_staging, shrink_vec, WasmCell};
 
 #[cfg(target_arch = "wasm32")]
@@ -476,6 +480,8 @@ struct MeshletState {
     in_normals: Vec<f32>,
     in_uvs: Vec<f32>,
     in_indices: Vec<u32>,
+    in_attrs: Vec<f32>,
+    out_attrs: Vec<f32>,
     quant_verts: Vec<u32>,
     meshlet_verts: Vec<u32>,
     meshlet_tris: Vec<u32>,
@@ -493,6 +499,8 @@ impl MeshletState {
             in_normals: Vec::new(),
             in_uvs: Vec::new(),
             in_indices: Vec::new(),
+            in_attrs: Vec::new(),
+            out_attrs: Vec::new(),
             quant_verts: Vec::new(),
             meshlet_verts: Vec::new(),
             meshlet_tris: Vec::new(),
@@ -542,6 +550,23 @@ pub extern "C" fn reserve_indices(len: usize) -> *mut u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn reserve_existing_attrs(len: usize) -> *mut f32 {
+    unsafe {
+        let st = STATE.get_mut();
+        if len == 0 {
+            st.in_attrs.clear();
+            return core::ptr::null_mut();
+        }
+        resize_staging(&mut st.in_attrs, len, 64_000_000, 0.0)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn get_surface_derivatives_ptr() -> *const f32 {
+    unsafe { STATE.get_ref().out_attrs.as_ptr() }
+}
+
+#[no_mangle]
 pub extern "C" fn get_header_ptr() -> *const f32 {
     unsafe { STATE.get_ref().header.as_ptr() }
 }
@@ -579,6 +604,8 @@ pub extern "C" fn shrink_meshlet_arena() {
         shrink_vec(&mut st.in_normals);
         shrink_vec(&mut st.in_uvs);
         shrink_vec(&mut st.in_indices);
+        shrink_vec(&mut st.in_attrs);
+        shrink_vec(&mut st.out_attrs);
         shrink_vec(&mut st.quant_verts);
         shrink_vec(&mut st.meshlet_verts);
         shrink_vec(&mut st.meshlet_tris);
@@ -610,6 +637,7 @@ fn morton3d10(x: f32, y: f32, z: f32, mn: [f32; 3], inv: [f32; 3]) -> u32 {
     (expand_bits10(ix) << 2) | (expand_bits10(iy) << 1) | expand_bits10(iz)
 }
 
+#[inline(never)]
 fn radix_sort_u32_reuse(
     keys: &mut [u32],
     vals: &mut [u32],
@@ -665,6 +693,7 @@ fn norm3(x: f32, y: f32, z: f32) -> [f32; 3] {
     }
 }
 
+#[inline(never)]
 fn compute_sphere(positions: &[f32], verts: &[u32]) -> [f32; 4] {
     if verts.is_empty() {
         return [0.0, 0.0, 0.0, 1e-5];
@@ -736,6 +765,7 @@ fn compute_sphere(positions: &[f32], verts: &[u32]) -> [f32; 4] {
     [cx, cy, cz, (r * 1.0002 + 1e-5).max(1e-5)]
 }
 
+#[inline(never)]
 fn merge_spheres(spheres: &[[f32; 4]]) -> [f32; 4] {
     if spheres.is_empty() {
         return [0.0, 0.0, 0.0, 1e-5];
@@ -786,6 +816,7 @@ fn merge_spheres(spheres: &[[f32; 4]]) -> [f32; 4] {
     }
 }
 
+#[inline(never)]
 fn compute_s2_normal_cone(tri_normals: &[[f32; 3]]) -> [f32; 4] {
     let n = tri_normals.len();
     if n == 0 {
@@ -872,6 +903,7 @@ fn compute_s2_normal_cone(tri_normals: &[[f32; 3]]) -> [f32; 4] {
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn append_clusters_from_tris(
     positions: &[f32],
     v_count: usize,
@@ -1277,6 +1309,15 @@ fn append_clusters_from_tris(
             }
 
             // 2. Compact cache-local scan of q1 (1 new vertex -> single 32B TriGeom read per cand!)
+            // Keep fine/mid-LOD clusters within ~54 deg of mean normal (cos^2 >= 0.34)
+            // so curved tubes/ridges stay genuinely S^2 backface-cullable on GPU,
+            // while allowing coarse LOD 5+ super-groups to merge cleanly to 1 root cluster.
+            let cone_split_ok = cone_weight > 0.0
+                && t_count > max_tris
+                && c_tri_cnt >= 8
+                && (lod_level <= 4 || t_count > max_tris * 3);
+            let sum_n2 = sum_nx * sum_nx + sum_ny * sum_ny + sum_nz * sum_nz;
+            let cone_cos2_min = 0.34 * sum_n2;
             if next_tri == usize::MAX && c_vert_cnt + 1 <= max_verts {
                 let inv_ct = 1.0 / (c_tri_cnt as f32);
                 let mcx = sum_cx * inv_ct;
@@ -1299,12 +1340,21 @@ fn append_clusters_from_tris(
                         continue;
                     }
                     let ctg = unsafe { *tgeom_p.add(ti) };
+                    let ndot_raw = if cone_scale > 0.0 && ctg.valid != 0 {
+                        ctg.nx * sum_nx + ctg.ny * sum_ny + ctg.nz * sum_nz
+                    } else {
+                        1.0
+                    };
+                    if cone_split_ok && ctg.valid != 0 && (ndot_raw <= 0.0 || ndot_raw * ndot_raw < cone_cos2_min) {
+                        i += 1;
+                        continue;
+                    }
                     let dx = ctg.cx - mcx;
                     let dy = ctg.cy - mcy;
                     let dz = ctg.cz - mcz;
                     let dist2_tris = (dx * dx + dy * dy + dz * dz) * inv_tri_r2;
                     let ndot_scaled = if cone_scale > 0.0 && ctg.valid != 0 {
-                        (ctg.nx * sum_nx + ctg.ny * sum_ny + ctg.nz * sum_nz) * cone_scale
+                        ndot_raw * cone_scale
                     } else {
                         0.0
                     };
@@ -1322,7 +1372,7 @@ fn append_clusters_from_tris(
                             best_score = score;
                             next_tri = ti;
                             best_idx = i;
-                            if live_bonus >= 6.0 && dist2_tris <= 3.0 {
+                            if live_bonus >= 6.0 && dist2_tris <= 3.0 && ndot_raw > 0.0 {
                                 break;
                             }
                         }
@@ -1353,6 +1403,13 @@ fn append_clusters_from_tris(
                         continue;
                     }
                     let ctg = sc.cl_tgeom[ti];
+                    if cone_split_ok && ctg.valid != 0 {
+                        let nd = ctg.nx * sum_nx + ctg.ny * sum_ny + ctg.nz * sum_nz;
+                        if nd <= 0.0 || nd * nd < cone_cos2_min {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     let dx = ctg.cx - mcx;
                     let dy = ctg.cy - mcy;
                     let dz = ctg.cz - mcz;
@@ -1400,6 +1457,12 @@ fn append_clusters_from_tris(
                                 continue;
                             }
                             let ctg = sc.cl_tgeom[ti];
+                            if cone_weight > 0.0 && ctg.valid != 0 && (lod_level <= 4 || t_count > max_tris * 3) {
+                                let nd = ctg.nx * sum_nx + ctg.ny * sum_ny + ctg.nz * sum_nz;
+                                if nd <= 0.0 || (cone_split_ok && nd * nd < cone_cos2_min) {
+                                    continue;
+                                }
+                            }
                             let dx = ctg.cx - mcx;
                             let dy = ctg.cy - mcy;
                             let dz = ctg.cz - mcz;
@@ -1444,6 +1507,41 @@ fn append_clusters_from_tris(
 // ============================================================================
 // Stage 2: Zero-Alloc Flat-CSR METIS-Free `partitionClusters` (4..8 clusters/group)
 // ============================================================================
+
+#[inline(never)]
+fn part_add_li(
+    pools: &ClusterPools,
+    indices_in_level: &[usize],
+    cstamp: u32,
+    li: usize,
+    grp_buf: &mut [usize; 16],
+    grp_len: &mut usize,
+    g_c: &mut [f32; 3],
+    sc: &mut GlobalScratch,
+) {
+    sc.part_assigned[li] = 1;
+    grp_buf[*grp_len] = li;
+    *grp_len += 1;
+    let sp = pools.clusters[indices_in_level[li]].self_sphere;
+    g_c[0] += sp[0];
+    g_c[1] += sp[1];
+    g_c[2] += sp[2];
+    let s = sc.part_adj_off[li] as usize;
+    let e = sc.part_adj_off[li + 1] as usize;
+    for k in s..e {
+        let nb = sc.part_adj_nb[k] as usize;
+        if sc.part_assigned[nb] != 0 {
+            continue;
+        }
+        if sc.part_cand_stamp[nb] != cstamp {
+            sc.part_cand_stamp[nb] = cstamp;
+            sc.part_cand_w[nb] = sc.part_adj_w[k];
+            sc.part_cand_list.push(nb);
+        } else {
+            sc.part_cand_w[nb] += sc.part_adj_w[k];
+        }
+    }
+}
 
 fn partition_clusters_flat(
     pools: &ClusterPools,
@@ -1597,48 +1695,15 @@ fn partition_clusters_flat(
         sc.part_cand_list.clear();
 
         let mut grp_len = 0usize;
-        let mut g_cx = 0.0_f32;
-        let mut g_cy = 0.0_f32;
-        let mut g_cz = 0.0_f32;
+        let mut g_c = [0.0_f32; 3];
 
-        let add_li = |li: usize,
-                      grp_buf: &mut [usize; 16],
-                      grp_len: &mut usize,
-                      g_cx: &mut f32,
-                      g_cy: &mut f32,
-                      g_cz: &mut f32,
-                      sc: &mut GlobalScratch| {
-            sc.part_assigned[li] = 1;
-            grp_buf[*grp_len] = li;
-            *grp_len += 1;
-            let sp = pools.clusters[indices_in_level[li]].self_sphere;
-            *g_cx += sp[0];
-            *g_cy += sp[1];
-            *g_cz += sp[2];
-            let s = sc.part_adj_off[li] as usize;
-            let e = sc.part_adj_off[li + 1] as usize;
-            for k in s..e {
-                let nb = sc.part_adj_nb[k] as usize;
-                if sc.part_assigned[nb] != 0 {
-                    continue;
-                }
-                if sc.part_cand_stamp[nb] != cstamp {
-                    sc.part_cand_stamp[nb] = cstamp;
-                    sc.part_cand_w[nb] = sc.part_adj_w[k];
-                    sc.part_cand_list.push(nb);
-                } else {
-                    sc.part_cand_w[nb] += sc.part_adj_w[k];
-                }
-            }
-        };
-
-        add_li(seed, &mut grp_buf, &mut grp_len, &mut g_cx, &mut g_cy, &mut g_cz, sc);
+        part_add_li(pools, indices_in_level, cstamp, seed, &mut grp_buf, &mut grp_len, &mut g_c, sc);
 
         while grp_len < target_group_size {
             let inv_g = 1.0 / (grp_len as f32);
-            let mcx = g_cx * inv_g;
-            let mcy = g_cy * inv_g;
-            let mcz = g_cz * inv_g;
+            let mcx = g_c[0] * inv_g;
+            let mcy = g_c[1] * inv_g;
+            let mcz = g_c[2] * inv_g;
 
             let mut best = usize::MAX;
             let mut best_score = f32::NEG_INFINITY;
@@ -1664,7 +1729,7 @@ fn partition_clusters_flat(
             }
 
             if best != usize::MAX {
-                add_li(best, &mut grp_buf, &mut grp_len, &mut g_cx, &mut g_cy, &mut g_cz, sc);
+                part_add_li(pools, indices_in_level, cstamp, best, &mut grp_buf, &mut grp_len, &mut g_c, sc);
             } else if grp_len < 4 {
                 let mut found = usize::MAX;
                 let mut scan = cursor;
@@ -1677,7 +1742,7 @@ fn partition_clusters_flat(
                     scan += 1;
                 }
                 if found != usize::MAX {
-                    add_li(found, &mut grp_buf, &mut grp_len, &mut g_cx, &mut g_cy, &mut g_cz, sc);
+                    part_add_li(pools, indices_in_level, cstamp, found, &mut grp_buf, &mut grp_len, &mut g_c, sc);
                 } else {
                     break;
                 }
@@ -1736,11 +1801,124 @@ fn find_rep(remap: &mut [u32], v: u32) -> u32 {
     }
 }
 
+#[inline(always)]
+fn dist2_3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline(always)]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cold]
+#[inline(never)]
+fn weld_poles_and_pair_seams(sc: &mut GlobalScratch, lv_cnt: usize, lt_cnt: usize) -> usize {
+    // On whole-mesh super-groups (`relax_open_borders`), sweep all vertices in O(N) via radix sort:
+    // 1. Coincident smooth-normal fans (>= 3 verts, dist2 <= 1e-8, dot > 0.999) -> weld into 1 locked
+    //    watertight apex vertex (eliminates coarse sphere/cone polar pinholes!).
+    // 2. Coincident smooth-normal pairs (== 2 verts, UV seam twins) -> record `part_cand_w[v] = twin`
+    //    so seam edges collapse in lockstep across both sides (0 open cracks, 0 shark-fin ears, exact UVs!).
+    // Orthogonal hard creases (subdivBox, dot == 0) are untouched (`part_cand_w[v] == u32::MAX`).
+    sc.part_mkeys.resize(lv_cnt, 0);
+    sc.v_cur.resize(lv_cnt, 0);
+    sc.remap.resize(lv_cnt, 0);
+    sc.border_flag.clear();
+    sc.border_flag.resize(lv_cnt, 0);
+    sc.part_cand_w.clear();
+    sc.part_cand_w.resize(lv_cnt, u32::MAX);
+    unsafe {
+        let lpos = sc.lpos.as_ptr();
+        let lnrm = sc.lnrm.as_ptr();
+        let mkeys = sc.part_mkeys.as_mut_ptr();
+        let vcur = sc.v_cur.as_mut_ptr();
+        let remap = sc.remap.as_mut_ptr();
+        for i in 0..lv_cnt {
+            *mkeys.add(i) = ((*lpos.add(i))[0].clamp(0.0, 1.0) * 1_000_000_000.0) as u32;
+            *vcur.add(i) = i as u32;
+            *remap.add(i) = i as u32;
+        }
+        radix_sort_u32_reuse(
+            &mut sc.part_mkeys[..lv_cnt],
+            &mut sc.v_cur[..lv_cnt],
+            &mut sc.radix_ktmp,
+            &mut sc.radix_vtmp,
+        );
+        let mkeys = sc.part_mkeys.as_ptr();
+        let vcur = sc.v_cur.as_ptr();
+        let bflag = sc.border_flag.as_mut_ptr();
+        let remap = sc.remap.as_mut_ptr();
+        let locked = sc.locked.as_mut_ptr();
+        let twins = sc.part_cand_w.as_mut_ptr();
+        let mut any_welded = false;
+        for i in 0..lv_cnt {
+            let vi = *vcur.add(i) as usize;
+            if *bflag.add(vi) != 0 {
+                continue;
+            }
+            let ki = *mkeys.add(i);
+            let pi = *lpos.add(vi);
+            let ni = *lnrm.add(vi);
+            sc.edge_seen_stamp.clear();
+            sc.edge_seen_stamp.push(vi as u32);
+            let mut j = i + 1;
+            while j < lv_cnt && *mkeys.add(j) - ki <= 100_000 {
+                let vj = *vcur.add(j) as usize;
+                if *bflag.add(vj) == 0
+                    && dist2_3(pi, *lpos.add(vj)) <= 1e-8
+                    && dot3(ni, *lnrm.add(vj)) > 0.999
+                {
+                    sc.edge_seen_stamp.push(vj as u32);
+                }
+                j += 1;
+            }
+            let clen = sc.edge_seen_stamp.len();
+            if clen == 2 {
+                let v0 = *sc.edge_seen_stamp.get_unchecked(0);
+                let v1 = *sc.edge_seen_stamp.get_unchecked(1);
+                *bflag.add(v0 as usize) = 1;
+                *bflag.add(v1 as usize) = 1;
+                *twins.add(v0 as usize) = v1;
+                *twins.add(v1 as usize) = v0;
+            } else if clen >= 3 {
+                any_welded = true;
+                for &vk_u in &sc.edge_seen_stamp {
+                    let vk = vk_u as usize;
+                    *bflag.add(vk) = 1;
+                    *remap.add(vk) = vi as u32;
+                }
+                *locked.add(vi) = 1;
+            }
+        }
+        if !any_welded {
+            return lt_cnt;
+        }
+        let ltris = sc.l_tris.as_mut_ptr();
+        let mut w_idx = 0usize;
+        for ti in 0..lt_cnt {
+            let t = *ltris.add(ti);
+            let a = *remap.add(t[0] as usize);
+            let b = *remap.add(t[1] as usize);
+            let c = *remap.add(t[2] as usize);
+            if a != b && b != c && c != a {
+                *ltris.add(w_idx) = [a, b, c];
+                w_idx += 1;
+            }
+        }
+        sc.l_tris.truncate(w_idx);
+        w_idx
+    }
+}
+
 fn simplify_group_simd(
     positions: &[f32],
     normals: &[f32],
     uvs: &[f32],
     attr_weight: f32,
+    relax_open_borders: bool,
     sc: &mut GlobalScratch,
 ) -> f32 {
     sc.simp_out.clear();
@@ -1776,7 +1954,7 @@ fn simplify_group_simd(
     }
 
     let lv_cnt = sc.l2g.len();
-    let lt_cnt = sc.l_tris.len();
+    let mut lt_cnt = sc.l_tris.len();
     if lv_cnt < 4 || lt_cnt <= target_tris {
         sc.simp_out.extend_from_slice(&sc.g_tris);
         return 0.0;
@@ -1828,6 +2006,10 @@ fn simplify_group_simd(
                 *locked_s.get_unchecked_mut(i) = *glock_s.get_unchecked(gu);
             }
         }
+    }
+
+    if relax_open_borders && lv_cnt >= 4 {
+        lt_cnt = weld_poles_and_pair_seams(sc, lv_cnt, lt_cnt);
     }
 
     sc.quadrics.clear();
@@ -1961,6 +2143,7 @@ fn simplify_group_simd(
                 let vu = v as usize;
                 if unsafe { *seen_ct.get_unchecked(vu) } == 1 {
                     unsafe {
+                        sc.unique_edges.get_unchecked_mut(ei).1 = v | 0x8000_0000;
                         let bu = bflag_s.get_unchecked_mut(u);
                         if *bu == 0 { *bu = 1; border_unique += 1; }
                         let bv = bflag_s.get_unchecked_mut(vu);
@@ -1971,83 +2154,144 @@ fn simplify_group_simd(
         }
     }
 
-    let has_unlocked_border = border_unique * 4 > lv_cnt * 3;
-    if !has_unlocked_border {
+    #[inline(always)]
+    fn tangent_dir(d: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+        let dn = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+        let tx = d[0] - dn * n[0];
+        let ty = d[1] - dn * n[1];
+        let tz = d[2] - dn * n[2];
+        let tl2 = tx * tx + ty * ty + tz * tz;
+        if tl2 > 1e-8 {
+            let inv = 1.0 / sqrt_f32(tl2);
+            [tx * inv, ty * inv, tz * inv]
+        } else {
+            d
+        }
+    }
+
+    let mut crease_unique = border_unique;
+    let mut unlocked_border = 0usize;
+    if relax_open_borders {
+        crease_unique = 0;
+        for v in 0..lv_cnt {
+            if sc.border_flag[v] != 0 && sc.part_cand_w[v] == u32::MAX {
+                crease_unique += 1;
+            }
+        }
+    } else {
+        for v in 0..lv_cnt {
+            if sc.locked[v] == 0 && sc.border_flag[v] != 0 {
+                unlocked_border += 1;
+            }
+        }
+    }
+
+    let has_unlocked_border = !relax_open_borders && unlocked_border * 10 > lv_cnt * 9;
+    let use_crease_tangents = has_unlocked_border || (relax_open_borders && crease_unique > 0);
+    let preserve_borders = has_unlocked_border || relax_open_borders;
+    if !preserve_borders {
         for v in 0..lv_cnt {
             if sc.border_flag[v] != 0 {
                 sc.locked[v] = 1;
             }
         }
-    } else {
-        // Unlocked-border path (split-face boxes / hard UV seams): lock geometric corners (> 31.8 deg bend)
-        // and record straight boundary tangents so corners never move and borders only slide collinearly!
+    } else if use_crease_tangents {
+        // Unlocked-border path (split-face cubes, open terrain/cliffs, hard creases):
+        // Project incident true-crease/open-boundary edges onto each vertex's tangent plane
+        // so true geometric corners (90 deg cube/cliff corners) ALWAYS lock at every LOD,
+        // while smooth UV seams collapse in paired lockstep via `part_cand_w` twins!
+        let corner_dot_max = if has_unlocked_border { -0.85_f32 } else { -0.50_f32 };
         sc.border_deg.clear();
         sc.border_deg.resize(lv_cnt, 0);
         sc.border_dir.clear();
         sc.border_dir.resize(lv_cnt, [0.0; 3]);
-        let vto_s = &sc.v_t_off[..lv_cnt + 1];
-        let vadj_s = &sc.v_t_adj[..];
-        let l_tris_s = &sc.l_tris[..lt_cnt];
         let lpos_s = &sc.lpos[..lv_cnt];
+        let lnrm_s = &sc.lnrm[..lv_cnt];
+        let bflag_s = &sc.border_flag[..lv_cnt];
+        let twins_s = if relax_open_borders { &sc.part_cand_w[..lv_cnt] } else { &[] };
         let bdeg_s = &mut sc.border_deg[..lv_cnt];
         let bdir_s = &mut sc.border_dir[..lv_cnt];
         let locked_s = &mut sc.locked[..lv_cnt];
-        let seen_st = &mut sc.edge_seen_stamp[..lv_cnt];
-        let seen_ct = &mut sc.edge_seen_cnt[..lv_cnt];
-        seen_st.fill(0);
-        for u in 0..lv_cnt {
-            if sc.border_flag[u] == 0 { continue; }
-            let u32_id = u as u32;
-            let ustamp = u32_id + 1;
-            let (s, e) = unsafe { (*vto_s.get_unchecked(u) as usize, *vto_s.get_unchecked(u + 1) as usize) };
-            for k in s..e {
-                let t = unsafe { *l_tris_s.get_unchecked(*vadj_s.get_unchecked(k) as usize) };
-                for &v in &t {
-                    if v <= u32_id { continue; }
-                    let vu = v as usize;
-                    unsafe {
-                        let st_p = seen_st.get_unchecked_mut(vu);
-                        let ct_p = seen_ct.get_unchecked_mut(vu);
-                        if *st_p != ustamp { *st_p = ustamp; *ct_p = 1; }
-                        else { *ct_p = ct_p.saturating_add(1); }
-                    }
-                }
+        for &(u, v_raw) in &sc.unique_edges {
+            if (v_raw & 0x8000_0000) == 0 {
+                continue;
             }
-            for k in s..e {
-                let t = unsafe { *l_tris_s.get_unchecked(*vadj_s.get_unchecked(k) as usize) };
-                for &v in &t {
-                    if v <= u32_id { continue; }
-                    let vu = v as usize;
-                    unsafe {
-                        if *seen_st.get_unchecked(vu) == ustamp && *seen_ct.get_unchecked(vu) == 1 {
-                            *seen_ct.get_unchecked_mut(vu) = 2; // mark processed
-                            let pu = *lpos_s.get_unchecked(u);
-                            let pv = *lpos_s.get_unchecked(vu);
-                            let dir = norm3(pv[0] - pu[0], pv[1] - pu[1], pv[2] - pu[2]);
-                            let du = bdeg_s.get_unchecked_mut(u);
-                            *du = du.saturating_add(1);
-                            if *du == 1 { *bdir_s.get_unchecked_mut(u) = dir; }
-                            else if *du == 2 {
-                                let d0 = *bdir_s.get_unchecked(u);
-                                if d0[0] * dir[0] + d0[1] * dir[1] + d0[2] * dir[2] > -0.85 { *locked_s.get_unchecked_mut(u) = 1; }
-                            } else { *locked_s.get_unchecked_mut(u) = 1; }
-                            let ndir = [-dir[0], -dir[1], -dir[2]];
-                            let dv = bdeg_s.get_unchecked_mut(vu);
-                            *dv = dv.saturating_add(1);
-                            if *dv == 1 { *bdir_s.get_unchecked_mut(vu) = ndir; }
-                            else if *dv == 2 {
-                                let d0 = *bdir_s.get_unchecked(vu);
-                                if d0[0] * ndir[0] + d0[1] * ndir[1] + d0[2] * ndir[2] > -0.85 { *locked_s.get_unchecked_mut(vu) = 1; }
-                            } else { *locked_s.get_unchecked_mut(vu) = 1; }
+            let uu = u as usize;
+            let vu = (v_raw & 0x7fff_ffff) as usize;
+            unsafe {
+                if *bflag_s.get_unchecked(uu) == 0 || *bflag_s.get_unchecked(vu) == 0 {
+                    continue;
+                }
+                if relax_open_borders
+                    && (*twins_s.get_unchecked(uu) != u32::MAX
+                        || *twins_s.get_unchecked(vu) != u32::MAX)
+                {
+                    continue;
+                }
+                let pu = *lpos_s.get_unchecked(uu);
+                let pv = *lpos_s.get_unchecked(vu);
+                let dir = norm3(pv[0] - pu[0], pv[1] - pu[1], pv[2] - pu[2]);
+                let ndir = [-dir[0], -dir[1], -dir[2]];
+                for &(idx, d_raw) in &[(uu, dir), (vu, ndir)] {
+                    let t_d = tangent_dir(d_raw, *lnrm_s.get_unchecked(idx));
+                    let deg_p = bdeg_s.get_unchecked_mut(idx);
+                    *deg_p = deg_p.saturating_add(1);
+                    if *deg_p == 1 {
+                        *bdir_s.get_unchecked_mut(idx) = t_d;
+                    } else if *deg_p == 2 {
+                        let d0 = *bdir_s.get_unchecked(idx);
+                        if dot3(d0, t_d) > corner_dot_max {
+                            *locked_s.get_unchecked_mut(idx) = 1;
                         }
+                    } else {
+                        *locked_s.get_unchecked_mut(idx) = 1;
                     }
                 }
             }
         }
         for v in 0..lv_cnt {
-            if bdeg_s[v] == 1 { locked_s[v] = 1; }
+            if bdeg_s[v] == 1 {
+                locked_s[v] = 1;
+            }
         }
     }
+    #[inline(never)]
+    fn crease_edge_ok(
+        pu: [f32; 3],
+        pv: [f32; 3],
+        nu: [f32; 3],
+        nv: [f32; 3],
+        du: [f32; 3],
+        dv: [f32; 3],
+        check_u: bool,
+        check_v: bool,
+        bcos_min: f32,
+    ) -> bool {
+        let ex = pv[0] - pu[0];
+        let ey = pv[1] - pu[1];
+        let ez = pv[2] - pu[2];
+        let el2 = ex * ex + ey * ey + ez * ez;
+        if el2 <= 1e-20 {
+            return true;
+        }
+        let inv_e = 1.0 / sqrt_f32(el2);
+        let ed = [ex * inv_e, ey * inv_e, ez * inv_e];
+        if check_u {
+            let t_u = tangent_dir(ed, nu);
+            if dot3(du, t_u).abs() < bcos_min {
+                return false;
+            }
+        }
+        if check_v {
+            let t_v = tangent_dir(ed, nv);
+            if dot3(dv, t_v).abs() < bcos_min {
+                return false;
+            }
+        }
+        true
+    }
+
+    let bcos_min = if has_unlocked_border { 0.995_f32 } else { 0.85_f32 };
 
     sc.remap.clear();
     sc.remap.extend(0..lv_cnt as u32);
@@ -2060,7 +2304,7 @@ fn simplify_group_simd(
     let mut max_unit_err_sq = 0.0_f32;
     let mut sum_unit_err_sq = 0.0_f32;
     let mut total_collapsed = 0u32;
-    let mut bucket_hist = [0u16; 512];
+    let mut bucket_hist = [0u32; 512];
 
     // Single-pass QEM evaluation + O(N) 512-bucket sort (reused directly for pass 2 without re-scoring!)
     sc.cands.clear();
@@ -2068,14 +2312,18 @@ fn simplify_group_simd(
     {
         let locked_s = &sc.locked[..lv_cnt];
         let bflag_s = &sc.border_flag[..lv_cnt];
-        let bdir_s = if has_unlocked_border { &sc.border_dir[..lv_cnt] } else { &[] };
+        let twins_s = if relax_open_borders { &sc.part_cand_w[..lv_cnt] } else { &[] };
+        let bdir_s = if use_crease_tangents { &sc.border_dir[..lv_cnt] } else { &[] };
+        let bdeg_s = if use_crease_tangents { &sc.border_deg[..lv_cnt] } else { &[] };
         let lpos_s = &sc.lpos[..lv_cnt];
         let lnrm_s = &sc.lnrm[..lv_cnt];
         let luv_s = &sc.luv[..lv_cnt];
         let quad_s = &sc.quadrics[..lv_cnt];
         let qw_s = &sc.q_weight[..lv_cnt];
         let edges_s = &sc.unique_edges[..];
-        for &(u, v) in edges_s {
+        for &(u, v_raw) in edges_s {
+            let is_border_edge = (v_raw & 0x8000_0000) != 0;
+            let v = v_raw & 0x7fff_ffff;
             let uu = u as usize;
             let vu = v as usize;
             let (mut lu, mut lv) = unsafe { (*locked_s.get_unchecked(uu) != 0, *locked_s.get_unchecked(vu) != 0) };
@@ -2101,23 +2349,55 @@ fn simplify_group_simd(
             let dz = pv[2] - pu[2];
             let elen2 = dx * dx + dy * dy + dz * dz;
 
-            // Preserve open-border & hard-edge silhouettes when borders are unlocked:
-            if has_unlocked_border {
+            // Preserve open-border, UV-seam & hard-edge silhouettes when borders are unlocked:
+            // never pull a border/seam vertex inward, pair smooth UV-seam edges across twins,
+            // allow UV-seam verts to collapse symmetrically into a locked welded pole,
+            // and require tangent-plane collinearity on true geometric crease vertices!
+            if preserve_borders {
                 let (bu, bv) = unsafe { (*bflag_s.get_unchecked(uu) != 0, *bflag_s.get_unchecked(vu) != 0) };
+                let (tu, tv) = if relax_open_borders {
+                    unsafe { (*twins_s.get_unchecked(uu), *twins_s.get_unchecked(vu)) }
+                } else {
+                    (u32::MAX, u32::MAX)
+                };
                 if bu != bv {
-                    if bu { lu = true; } else { lv = true; }
+                    if bu {
+                        if relax_open_borders && tu != u32::MAX && lv {
+                            if u > tu { continue; }
+                        } else {
+                            lu = true;
+                        }
+                    } else if relax_open_borders && tv != u32::MAX && lu {
+                        if v > tv { continue; }
+                    } else {
+                        lv = true;
+                    }
                     if lu && lv { continue; }
-                } else if bu && bv && elen2 > 1e-20 {
-                    let inv_e = 1.0 / sqrt_f32(elen2);
-                    let ex = dx * inv_e;
-                    let ey = dy * inv_e;
-                    let ez = dz * inv_e;
-                    let d_u = unsafe { *bdir_s.get_unchecked(uu) };
-                    let d_v = unsafe { *bdir_s.get_unchecked(vu) };
-                    let cu = (d_u[0] * ex + d_u[1] * ey + d_u[2] * ez).abs();
-                    let cv = (d_v[0] * ex + d_v[1] * ey + d_v[2] * ez).abs();
-                    if cu < 0.995 || cv < 0.995 {
+                } else if bu && bv {
+                    if !is_border_edge {
                         continue;
+                    }
+                    if relax_open_borders && tu != u32::MAX && tv != u32::MAX && u > tu {
+                        continue;
+                    }
+                    if use_crease_tangents {
+                        let cu = !lu && unsafe { *bdeg_s.get_unchecked(uu) != 0 };
+                        let cv = !lv && unsafe { *bdeg_s.get_unchecked(vu) != 0 };
+                        if (cu || cv)
+                            && !crease_edge_ok(
+                                pu,
+                                pv,
+                                nu,
+                                nv,
+                                unsafe { *bdir_s.get_unchecked(uu) },
+                                unsafe { *bdir_s.get_unchecked(vu) },
+                                cu,
+                                cv,
+                                bcos_min,
+                            )
+                        {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2143,23 +2423,30 @@ fn simplify_group_simd(
             let w_norm = (wu + wv).max(1e-6);
             // Symmetric smooth-arc curvature displacement: on convex/concave silhouettes (spheres, domes,
             // cylinders), du_n = -dot(e, nu) and dv_n = +dot(e, nv) have equal sign and magnitude L^2/(2R);
-            // strictly 0 on flat planes and S-curve / bumpy inflections! High-curvature fine silhouettes
-            // (ndot -> 1) preserve subpixel rim accuracy while coarse far-LOD clusters use pure sagitta.
+            // strictly 0 on flat planes and S-curve / bumpy inflections!
             let du_n = -(dx * nu[0] + dy * nu[1] + dz * nu[2]);
             let dv_n = dx * nv[0] + dy * nv[1] + dz * nv[2];
-            let sagitta_sq = if du_n * dv_n > 0.0 {
+            let (raw_sag_sq, sagitta_sq) = if du_n * dv_n > 0.0 {
+                // Fine-silhouette convex curvature compensation (1.4 + 120 * cos^128(theta)) for error
+                // reporting, while keeping sort priority strictly monotonic in `raw_sag_sq` + `elen2`
+                // so short edges ALWAYS collapse before long edges (isotropic geodesic coarsening!).
                 let sym_curv = du_n.abs().min(dv_n.abs());
-                let n2 = ndot.clamp(0.0, 1.0);
+                let sc2 = sym_curv * sym_curv;
+                let nc = ndot.max(0.0);
+                let n2 = nc * nc;
                 let n4 = n2 * n2;
                 let n8 = n4 * n4;
                 let n16 = n8 * n8;
                 let n32 = n16 * n16;
-                (0.6 + 64.0 * n32) * sym_curv * sym_curv
+                let n64 = n32 * n32;
+                let n128 = n64 * n64;
+                (sc2, (0.80 + 120.0 * n128) * sc2)
             } else {
-                0.0
+                (0.0, 0.0)
             };
-            let err_n = (geom_err / w_norm).max(sagitta_sq);
-            let cost = (err_n + attr_pen + elen2 * 1e-5).max(0.0);
+            let q_norm = geom_err / w_norm;
+            let err_n = q_norm.max(sagitta_sq);
+            let cost = (q_norm + raw_sag_sq + attr_pen + elen2 * 1e-4).max(0.0);
             let bucket = ((cost.to_bits() >> 22) & 511) as usize;
             bucket_hist[bucket] = bucket_hist[bucket].saturating_add(1);
             sc.cands.push(Cand { src, dst, cost, geom_err: err_n });
@@ -2168,7 +2455,7 @@ fn simplify_group_simd(
 
     let n_cands = sc.cands.len();
     if n_cands > 0 {
-        let mut sum_b = 0u16;
+        let mut sum_b = 0u32;
         for h in &mut bucket_hist {
             let c = *h;
             *h = sum_b;
@@ -2179,31 +2466,35 @@ fn simplify_group_simd(
             let b = ((c.cost.to_bits() >> 22) & 511) as usize;
             let dst = bucket_hist[b] as usize;
             if dst < n_cands {
-                bucket_hist[b] = (dst + 1) as u16;
+                bucket_hist[b] = (dst + 1) as u32;
                 unsafe { *sc.cands_sorted.get_unchecked_mut(dst) = c; }
             }
         }
 
-        let mut dead_buf = [0u32; 16];
+        let mut dead_buf = [0u32; 32];
         let cands_s = &sc.cands_sorted[..n_cands];
         let remap_s = &mut sc.remap[..lv_cnt];
         let locked_s = &sc.locked[..lv_cnt];
         let bflag_s = &sc.border_flag[..lv_cnt];
-        let bdir_s = if has_unlocked_border { &sc.border_dir[..lv_cnt] } else { &[] };
+        let twins_s = if relax_open_borders { &sc.part_cand_w[..lv_cnt] } else { &[] };
+        let bdir_s = if use_crease_tangents { &sc.border_dir[..lv_cnt] } else { &[] };
+        let bdeg_s = if use_crease_tangents { &sc.border_deg[..lv_cnt] } else { &[] };
         let touched_s = &mut sc.touched[..lv_cnt];
         let lpos_s = &sc.lpos[..lv_cnt];
+        let lnrm_s = &sc.lnrm[..lv_cnt];
         let v_t_off_s = &sc.v_t_off[..lv_cnt + 1];
         let v_t_adj_s = &sc.v_t_adj[..];
         let tri_dead_s = &mut sc.tri_dead[..lt_cnt];
         let l_tris_s = &sc.l_tris[..lt_cnt];
         let quad_s = &mut sc.quadrics[..lv_cnt];
         let qw_s = &mut sc.q_weight[..lv_cnt];
+        let max_passes = if relax_open_borders { 3u32 } else { 2u32 };
 
-        for pass_id in 1u32..=2u32 {
+        for pass_id in 1u32..=max_passes {
             if live_tri_count <= target_tris {
                 break;
             }
-            if pass_id == 2 && live_tri_count * 100 <= lt_cnt * 56 {
+            if !relax_open_borders && pass_id == 2 && live_tri_count * 100 <= lt_cnt * 56 {
                 break;
             }
             let mut collapsed_this_pass = 0usize;
@@ -2219,116 +2510,197 @@ fn simplify_group_simd(
                 }
                 let mut su = src as usize;
                 let mut du = dst as usize;
-                // Allow a stationary `dst` hub to absorb up to 4 direct neighbors on pass 1 (1 on pass 2):
-                // achieves full decimation in a single pass while preventing star-burst mega-hubs,
-                // and NEVER moves an absorbed hub (0x8000_0000 -> v_t_adj incomplete -> 0 flips!).
+                // Reject stale Pass-2+ candidates whose remapped endpoints drifted > 1.4x apart
+                // so Pass 2 never collapses stretched mega-chords ahead of shorter uncollapsed edges!
+                if pass_id >= 2 && (src != c.src || dst != c.dst) {
+                    let cur_l2 = unsafe { dist2_3(*lpos_s.get_unchecked(su), *lpos_s.get_unchecked(du)) };
+                    let orig_l2 = unsafe {
+                        dist2_3(*lpos_s.get_unchecked(c.src as usize), *lpos_s.get_unchecked(c.dst as usize))
+                    };
+                    if cur_l2 > 2.0 * orig_l2 {
+                        continue;
+                    }
+                }
                 let (ts, td) = unsafe { (*touched_s.get_unchecked(su), *touched_s.get_unchecked(du)) };
-                let max_dst_hits: u32 = if pass_id == 1 { 4 } else { 1 };
-                let src_busy = unsafe { *locked_s.get_unchecked(su) != 0 || (ts & 0x8000_0000) != 0 };
+                let border_touch = use_crease_tangents && unsafe { *bdeg_s.get_unchecked(su) != 0 || *bdeg_s.get_unchecked(du) != 0 };
+                let spread_touch = border_touch || relax_open_borders;
+                let max_dst_hits: u32 = if pass_id == 1 && !spread_touch { 2 } else { 1 };
+                let src_busy = unsafe { *locked_s.get_unchecked(su) != 0 || (ts & 0x8000_0000) != 0 || (spread_touch && (ts & 3) == pass_id) };
                 let dst_full = (td & 3) == pass_id && ((td >> 4) & 15) >= max_dst_hits;
                 if src_busy || dst_full {
-                    let dst_busy = unsafe { *locked_s.get_unchecked(du) != 0 || (td & 0x8000_0000) != 0 };
+                    let dst_busy = unsafe { *locked_s.get_unchecked(du) != 0 || (td & 0x8000_0000) != 0 || (spread_touch && (td & 3) == pass_id) };
                     let src_full = (ts & 3) == pass_id && ((ts >> 4) & 15) >= max_dst_hits;
-                    if !dst_busy && !src_full && (!has_unlocked_border || unsafe { !(*bflag_s.get_unchecked(du) != 0 && *bflag_s.get_unchecked(su) == 0) }) {
+                    if !dst_busy && !src_full && (!preserve_borders || unsafe { !(*bflag_s.get_unchecked(du) != 0 && *bflag_s.get_unchecked(su) == 0) }) {
                         core::mem::swap(&mut src, &mut dst);
                         core::mem::swap(&mut su, &mut du);
                     } else {
                         continue;
                     }
                 }
-                if has_unlocked_border && unsafe { *bflag_s.get_unchecked(su) != 0 } {
-                    if unsafe { *bflag_s.get_unchecked(du) == 0 } {
+                let twin_s_raw = if relax_open_borders { unsafe { *twins_s.get_unchecked(su) } } else { u32::MAX };
+                let is_pole_dst = relax_open_borders && twin_s_raw != u32::MAX && unsafe { *locked_s.get_unchecked(du) != 0 && *bflag_s.get_unchecked(du) == 0 };
+                if preserve_borders && unsafe { *bflag_s.get_unchecked(su) != 0 } {
+                    if unsafe { *bflag_s.get_unchecked(du) == 0 } && !is_pole_dst {
                         continue;
                     }
-                    let (ps, pd0) = unsafe { (*lpos_s.get_unchecked(su), *lpos_s.get_unchecked(du)) };
-                    let ex = pd0[0] - ps[0];
-                    let ey = pd0[1] - ps[1];
-                    let ez = pd0[2] - ps[2];
-                    let el2 = ex * ex + ey * ey + ez * ez;
-                    if el2 > 1e-20 {
-                        let inv_e = 1.0 / sqrt_f32(el2);
-                        let (d_s, d_d) = unsafe { (*bdir_s.get_unchecked(su), *bdir_s.get_unchecked(du)) };
-                        let cs = ((d_s[0] * ex + d_s[1] * ey + d_s[2] * ez) * inv_e).abs();
-                        let cd = ((d_d[0] * ex + d_d[1] * ey + d_d[2] * ez) * inv_e).abs();
-                        if cs < 0.995 || cd < 0.995 {
+                    if use_crease_tangents && twin_s_raw == u32::MAX {
+                        let cs = unsafe { *bdeg_s.get_unchecked(su) != 0 };
+                        let cd = unsafe { *locked_s.get_unchecked(du) == 0 && *bdeg_s.get_unchecked(du) != 0 };
+                        if (cs || cd)
+                            && !crease_edge_ok(
+                                unsafe { *lpos_s.get_unchecked(su) },
+                                unsafe { *lpos_s.get_unchecked(du) },
+                                unsafe { *lnrm_s.get_unchecked(su) },
+                                unsafe { *lnrm_s.get_unchecked(du) },
+                                unsafe { *bdir_s.get_unchecked(su) },
+                                unsafe { *bdir_s.get_unchecked(du) },
+                                cs,
+                                cd,
+                                bcos_min,
+                            )
+                        {
                             continue;
                         }
                     }
                 }
 
-                let (pd, os, s_off, e_off) = unsafe {
-                    (
-                        *lpos_s.get_unchecked(du),
-                        *lpos_s.get_unchecked(su),
-                        *v_t_off_s.get_unchecked(su) as usize,
-                        *v_t_off_s.get_unchecked(su + 1) as usize,
-                    )
-                };
-                let mut flips = false;
-                let mut dead_cnt = 0usize;
-
-                for k in s_off..e_off {
-                    let ti = unsafe { *v_t_adj_s.get_unchecked(k) } as usize;
-                    if unsafe { *tri_dead_s.get_unchecked(ti) } != 0 {
-                        continue;
-                    }
-                    let t = unsafe { *l_tris_s.get_unchecked(ti) };
-                    let a = find_rep(remap_s, t[0]);
-                    let b = find_rep(remap_s, t[1]);
-                    let cv = find_rep(remap_s, t[2]);
-                    if a == b || b == cv || cv == a || a == dst || b == dst || cv == dst {
-                        if dead_cnt < 16 {
-                            dead_buf[dead_cnt] = ti as u32;
-                            dead_cnt += 1;
-                        }
-                        continue;
-                    }
-                    let (p1, p2) = if a == src {
-                        (b, cv)
-                    } else if b == src {
-                        (cv, a)
-                    } else if cv == src {
-                        (a, b)
+                // Pair smooth UV-seam collapses across twin seam edges so spheres/tori stay 100%
+                // watertight (0 open cracks, 0 shark-fin ears, exact u=0/u=1 UVs) across all coarse LODs!
+                let mut sides = [(src, dst), (0u32, 0u32)];
+                let mut n_sides = 1usize;
+                if twin_s_raw != u32::MAX {
+                    let t_src = find_rep(remap_s, twin_s_raw);
+                    let twin_d_raw = unsafe { *twins_s.get_unchecked(du) };
+                    let t_dst = if twin_d_raw != u32::MAX {
+                        find_rep(remap_s, twin_d_raw)
+                    } else if is_pole_dst {
+                        dst
                     } else {
                         continue;
                     };
-                    let o1 = unsafe { *lpos_s.get_unchecked(p1 as usize) };
-                    let o2 = unsafe { *lpos_s.get_unchecked(p2 as usize) };
-                    let bx = o2[0] - o1[0];
-                    let by = o2[1] - o1[1];
-                    let bz = o2[2] - o1[2];
-                    let ox = os[0] - o1[0];
-                    let oy = os[1] - o1[1];
-                    let oz = os[2] - o1[2];
-                    let onx = oy * bz - oz * by;
-                    let ony = oz * bx - ox * bz;
-                    let onz = ox * by - oy * bx;
-                    let ol2 = onx * onx + ony * ony + onz * onz;
-
-                    let nx0 = pd[0] - o1[0];
-                    let ny0 = pd[1] - o1[1];
-                    let nz0 = pd[2] - o1[2];
-                    let nnx = ny0 * bz - nz0 * by;
-                    let nny = nz0 * bx - nx0 * bz;
-                    let nnz = nx0 * by - ny0 * bx;
-                    let nl2 = nnx * nnx + nny * nny + nnz * nnz;
-                    if nl2 <= 1e-18 {
-                        flips = true;
-                        break;
+                    if t_src == t_dst || t_src == src || t_src == dst {
+                        continue;
                     }
-                    if ol2 > 1e-18 {
-                        let dot = onx * nnx + ony * nny + onz * nnz;
-                        if dot <= 0.0 || dot * dot < 0.06 * ol2 * nl2 {
+                    let tsu = t_src as usize;
+                    let tdu = t_dst as usize;
+                    let (tts, ttd) = unsafe { (*touched_s.get_unchecked(tsu), *touched_s.get_unchecked(tdu)) };
+                    if unsafe { *locked_s.get_unchecked(tsu) != 0 }
+                        || (tts & 0x8000_0000) != 0
+                        || (tts & 3) == pass_id
+                        || (t_dst != dst && (ttd & 3) == pass_id && ((ttd >> 4) & 15) >= max_dst_hits)
+                    {
+                        continue;
+                    }
+                    sides[1] = (t_src, t_dst);
+                    n_sides = 2;
+                }
+
+                let mut flips = false;
+                let mut dead_cnt = 0usize;
+                for side in 0..n_sides {
+                    let (s_v, d_v) = sides[side];
+                    let s_u = s_v as usize;
+                    let d_u = d_v as usize;
+                    let (pd, os, nd, s_off, e_off) = unsafe {
+                        (
+                            *lpos_s.get_unchecked(d_u),
+                            *lpos_s.get_unchecked(s_u),
+                            *lnrm_s.get_unchecked(d_u),
+                            *v_t_off_s.get_unchecked(s_u) as usize,
+                            *v_t_off_s.get_unchecked(s_u + 1) as usize,
+                        )
+                    };
+                    let mut side_surv = 0u32;
+                    let mut side_dead = 0u32;
+
+                    for k in s_off..e_off {
+                        let ti = unsafe { *v_t_adj_s.get_unchecked(k) } as usize;
+                        if unsafe { *tri_dead_s.get_unchecked(ti) } != 0 {
+                            continue;
+                        }
+                        let t = unsafe { *l_tris_s.get_unchecked(ti) };
+                        let a = find_rep(remap_s, t[0]);
+                        let b = find_rep(remap_s, t[1]);
+                        let cv = find_rep(remap_s, t[2]);
+                        if a == b || b == cv || cv == a || a == d_v || b == d_v || cv == d_v {
+                            if dead_cnt < 32 {
+                                dead_buf[dead_cnt] = ti as u32;
+                                dead_cnt += 1;
+                            }
+                            side_dead += 1;
+                            continue;
+                        }
+                        let (p1, p2) = if a == s_v {
+                            (b, cv)
+                        } else if b == s_v {
+                            (cv, a)
+                        } else if cv == s_v {
+                            (a, b)
+                        } else {
+                            continue;
+                        };
+                        side_surv += 1;
+                        let (o1, o2, n1, n2) = unsafe {
+                            (
+                                *lpos_s.get_unchecked(p1 as usize),
+                                *lpos_s.get_unchecked(p2 as usize),
+                                *lnrm_s.get_unchecked(p1 as usize),
+                                *lnrm_s.get_unchecked(p2 as usize),
+                            )
+                        };
+                        let bx = o2[0] - o1[0];
+                        let by = o2[1] - o1[1];
+                        let bz = o2[2] - o1[2];
+                        let ox = os[0] - o1[0];
+                        let oy = os[1] - o1[1];
+                        let oz = os[2] - o1[2];
+                        let onx = oy * bz - oz * by;
+                        let ony = oz * bx - ox * bz;
+                        let onz = ox * by - oy * bx;
+                        let ol2 = onx * onx + ony * ony + onz * onz;
+
+                        let nx0 = pd[0] - o1[0];
+                        let ny0 = pd[1] - o1[1];
+                        let nz0 = pd[2] - o1[2];
+                        let nnx = ny0 * bz - nz0 * by;
+                        let nny = nz0 * bx - nx0 * bz;
+                        let nnz = nx0 * by - ny0 * bx;
+                        let nl2 = nnx * nnx + nny * nny + nnz * nnz;
+                        if nl2 <= 1e-18 {
                             flips = true;
                             break;
                         }
+                        if ol2 > 1e-18 {
+                            let dot = onx * nnx + ony * nny + onz * nnz;
+                            if dot <= 0.0 || dot * dot < 0.16 * ol2 * nl2 {
+                                flips = true;
+                                break;
+                            }
+                        }
+                        let vnx = nd[0] + n1[0] + n2[0];
+                        let vny = nd[1] + n1[1] + n2[1];
+                        let vnz = nd[2] + n1[2] + n2[2];
+                        let vnl2 = vnx * vnx + vny * vny + vnz * vnz;
+                        if vnl2 > 0.25 {
+                            // `nn` is `(pd - o1) x (o2 - o1) = -outward_normal` for CCW `(d_v, p1, p2)`
+                            let vdot = -(nnx * vnx + nny * vny + nnz * vnz);
+                            if vdot <= 0.0 || vdot * vdot < 0.12 * nl2 * vnl2 {
+                                flips = true;
+                                break;
+                            }
+                        }
+                    }
+                    if flips || side_surv == 0 || (n_sides == 2 && side_dead == 0) {
+                        flips = true;
+                        break;
                     }
                 }
                 if flips {
                     continue;
                 }
 
-                // On pass 2, evaluate updated merged quadric error + preserve chordal sagitta floor
+                // On pass 2+, evaluate updated merged quadric error + preserve chordal sagitta floor
+                let pd = unsafe { *lpos_s.get_unchecked(du) };
                 let err_cur = if pass_id == 1 {
                     c.geom_err
                 } else {
@@ -2341,14 +2713,33 @@ fn simplify_group_simd(
                 };
 
                 unsafe {
-                    *remap_s.get_unchecked_mut(su) = dst;
-                    let q_src = *quad_s.get_unchecked(su);
-                    quad_s.get_unchecked_mut(du).add_assign(&q_src);
-                    *qw_s.get_unchecked_mut(du) += *qw_s.get_unchecked(su);
-                    let prev_d = *touched_s.get_unchecked(du);
-                    let hits = if (prev_d & 3) == pass_id { (((prev_d >> 4) & 15) + 1).min(15) } else { 1 };
-                    *touched_s.get_unchecked_mut(su) = 0x8000_0000 | pass_id;
-                    *touched_s.get_unchecked_mut(du) = 0x8000_0000 | (hits << 4) | pass_id;
+                    for side in 0..n_sides {
+                        let (s_v, d_v) = sides[side];
+                        let s_u = s_v as usize;
+                        let d_u = d_v as usize;
+                        *remap_s.get_unchecked_mut(s_u) = d_v;
+                        let q_src = *quad_s.get_unchecked(s_u);
+                        quad_s.get_unchecked_mut(d_u).add_assign(&q_src);
+                        *qw_s.get_unchecked_mut(d_u) += *qw_s.get_unchecked(s_u);
+                        let prev_d = *touched_s.get_unchecked(d_u);
+                        let hits = if (prev_d & 3) == pass_id { (((prev_d >> 4) & 15) + 1).min(15) } else { 1 };
+                        *touched_s.get_unchecked_mut(s_u) = 0x8000_0000 | pass_id;
+                        *touched_s.get_unchecked_mut(d_u) = 0x8000_0000 | (hits << 4) | pass_id;
+                        if spread_touch {
+                            let s_off = *v_t_off_s.get_unchecked(s_u) as usize;
+                            let e_off = *v_t_off_s.get_unchecked(s_u + 1) as usize;
+                            for k in s_off..e_off {
+                                let ti = *v_t_adj_s.get_unchecked(k) as usize;
+                                if *tri_dead_s.get_unchecked(ti) != 0 { continue; }
+                                let t = *l_tris_s.get_unchecked(ti);
+                                for &tv in &t {
+                                    let rv = find_rep(remap_s, tv) as usize;
+                                    let prev_t = *touched_s.get_unchecked(rv);
+                                    *touched_s.get_unchecked_mut(rv) = (prev_t & !3) | pass_id | (1 << 4);
+                                }
+                            }
+                        }
+                    }
                 }
                 if err_cur > max_unit_err_sq {
                     max_unit_err_sq = err_cur;
@@ -2388,50 +2779,13 @@ fn simplify_group_simd(
     }
 
     let rms_sq = if total_collapsed > 0 { sum_unit_err_sq / (total_collapsed as f32) } else { 0.0 };
-    let blended_sq = 0.75 * rms_sq + 0.25 * max_unit_err_sq;
+    let blended_sq = 0.88 * rms_sq + 0.12 * max_unit_err_sq;
     sqrt_f32(blended_sq.max(0.0)) * extent
 }
 
 // ============================================================================
 // Stage 4: 8-Way Group BVH (`clodBuildHierarchy`)
 // ============================================================================
-
-#[inline(never)]
-fn sort_u32_by<F: Fn(u32, u32) -> bool>(slice: &mut [u32], less: F) {
-    let n = slice.len();
-    if n <= 1 {
-        return;
-    }
-    let sift = |arr: &mut [u32], mut root: usize, end: usize| loop {
-        let child = root * 2 + 1;
-        if child >= end {
-            break;
-        }
-        let mut sw = root;
-        if less(arr[sw], arr[child]) {
-            sw = child;
-        }
-        if child + 1 < end && less(arr[sw], arr[child + 1]) {
-            sw = child + 1;
-        }
-        if sw == root {
-            break;
-        }
-        arr.swap(root, sw);
-        root = sw;
-    };
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        sift(slice, start, n);
-    }
-    let mut end = n;
-    while end > 1 {
-        end -= 1;
-        slice.swap(0, end);
-        sift(slice, 0, end);
-    }
-}
 
 struct GroupInfo {
     sphere: [f32; 4],
@@ -2444,20 +2798,20 @@ struct GroupInfo {
 fn fill_group_bvh8(
     groups: &[GroupInfo],
     order: &mut [u32],
-    spheres_buf: &mut Vec<[f32; 4]>,
+    sc: &mut GlobalScratch,
     out_nodes: &mut Vec<u32>,
     node_idx: u32,
 ) {
     let n = order.len();
-    spheres_buf.clear();
+    sc.g_spheres.clear();
     let mut min_err = f32::INFINITY;
     let mut max_perr = 0.0_f32;
     let mut mn = [f32::INFINITY; 3];
     let mut mx = [f32::NEG_INFINITY; 3];
 
     for &gi in order.iter() {
-        let g = &groups[gi as usize];
-        spheres_buf.push(g.sphere);
+        let g = unsafe { groups.get_unchecked(gi as usize) };
+        sc.g_spheres.push(g.sphere);
         if g.min_error < min_err { min_err = g.min_error; }
         if g.max_parent_error > max_perr { max_perr = g.max_parent_error; }
         for a in 0..3 {
@@ -2465,51 +2819,57 @@ fn fill_group_bvh8(
             if g.sphere[a] > mx[a] { mx[a] = g.sphere[a]; }
         }
     }
-    let sp = merge_spheres(spheres_buf);
+    let sp = merge_spheres(&sc.g_spheres);
     let base = (node_idx as usize) * BVH_NODE_STRIDE_U32;
-
-    if n <= 1 {
-        let g = &groups[order[0] as usize];
-        out_nodes[base] = sp[0].to_bits();
-        out_nodes[base + 1] = sp[1].to_bits();
-        out_nodes[base + 2] = sp[2].to_bits();
-        out_nodes[base + 3] = sp[3].to_bits();
-        out_nodes[base + 4] = min_err.to_bits();
-        out_nodes[base + 5] = max_perr.to_bits();
-        out_nodes[base + 6] = g.cluster_start;
-        out_nodes[base + 7] = 0x8000_0000 | g.cluster_count;
-        return;
+    let (w6, w7, child_cnt, first_child) = if n <= 1 {
+        let g = unsafe { groups.get_unchecked(*order.get_unchecked(0) as usize) };
+        (g.cluster_start, 0x8000_0000 | g.cluster_count, 0usize, 0u32)
+    } else {
+        let mut axis = 0usize;
+        if mx[1] - mn[1] > mx[axis] - mn[axis] { axis = 1; }
+        if mx[2] - mn[2] > mx[axis] - mn[axis] { axis = 2; }
+        let inv = 1_000_000_000.0 / (mx[axis] - mn[axis]).max(1e-6);
+        sc.part_mkeys.resize(n, 0);
+        for i in 0..n {
+            let v = unsafe { groups.get_unchecked(*order.get_unchecked(i) as usize).sphere[axis] };
+            unsafe {
+                *sc.part_mkeys.get_unchecked_mut(i) = ((v - mn[axis]) * inv).clamp(0.0, 1e9) as u32;
+            }
+        }
+        radix_sort_u32_reuse(
+            &mut sc.part_mkeys[..n],
+            order,
+            &mut sc.radix_ktmp,
+            &mut sc.radix_vtmp,
+        );
+        let cc = n.min(8);
+        let fc = (out_nodes.len() / BVH_NODE_STRIDE_U32) as u32;
+        out_nodes.resize(out_nodes.len() + cc * BVH_NODE_STRIDE_U32, 0);
+        (fc, cc as u32, cc, fc)
+    };
+    unsafe {
+        let dst = out_nodes.as_mut_ptr().add(base);
+        *dst = sp[0].to_bits();
+        *dst.add(1) = sp[1].to_bits();
+        *dst.add(2) = sp[2].to_bits();
+        *dst.add(3) = sp[3].to_bits();
+        *dst.add(4) = min_err.to_bits();
+        *dst.add(5) = max_perr.to_bits();
+        *dst.add(6) = w6;
+        *dst.add(7) = w7;
     }
-
-    let mut axis = 0usize;
-    if mx[1] - mn[1] > mx[axis] - mn[axis] { axis = 1; }
-    if mx[2] - mn[2] > mx[axis] - mn[axis] { axis = 2; }
-    sort_u32_by(order, |a, b| groups[a as usize].sphere[axis] < groups[b as usize].sphere[axis]);
-
-    let child_cnt = n.min(8);
-    let first_child = (out_nodes.len() / BVH_NODE_STRIDE_U32) as u32;
-    out_nodes.resize(out_nodes.len() + child_cnt * BVH_NODE_STRIDE_U32, 0);
-
-    out_nodes[base] = sp[0].to_bits();
-    out_nodes[base + 1] = sp[1].to_bits();
-    out_nodes[base + 2] = sp[2].to_bits();
-    out_nodes[base + 3] = sp[3].to_bits();
-    out_nodes[base + 4] = min_err.to_bits();
-    out_nodes[base + 5] = max_perr.to_bits();
-    out_nodes[base + 6] = first_child;
-    out_nodes[base + 7] = child_cnt as u32;
 
     for ci in 0..child_cnt {
         let s = (ci * n) / child_cnt;
         let e = ((ci + 1) * n) / child_cnt;
-        fill_group_bvh8(groups, &mut order[s..e], spheres_buf, out_nodes, first_child + (ci as u32));
+        fill_group_bvh8(groups, &mut order[s..e], sc, out_nodes, first_child + (ci as u32));
     }
 }
 
 fn build_group_bvh8(
     groups: &[GroupInfo],
     order: &mut [u32],
-    spheres_buf: &mut Vec<[f32; 4]>,
+    sc: &mut GlobalScratch,
     out_nodes: &mut Vec<u32>,
 ) {
     if order.is_empty() {
@@ -2517,7 +2877,7 @@ fn build_group_bvh8(
     }
     out_nodes.clear();
     out_nodes.resize(BVH_NODE_STRIDE_U32, 0);
-    fill_group_bvh8(groups, order, spheres_buf, out_nodes, 0);
+    fill_group_bvh8(groups, order, sc, out_nodes, 0);
 }
 
 // ============================================================================
@@ -2652,14 +3012,22 @@ pub extern "C" fn build_meshlet_dag(
         let leaf_count = active_indices.len();
         let mut groups_meta: Vec<GroupInfo> = Vec::with_capacity((leaf_count / 4).max(16));
         let mut lod_level = 0u32;
+        let mut force_super_group = false;
 
-        while active_indices.len() > 1 && base_len > 36 && lod_level < 15 {
-            let target_group_size = if active_indices.len() <= 8 {
+        while active_indices.len() > 2 && base_len > 36 && lod_level < 15
+            || (active_indices.len() == 2 && base_len > 36 && lod_level < 15 && !force_super_group)
+        {
+            // When <= 32 active clusters remain (or a prior multi-group level stalled / slowed on
+            // locked partition seams), merge into ONE super-group to unlock internal seams and
+            // coarsen cleanly to <= 2 root clusters!
+            let use_super = force_super_group || active_indices.len() <= 32;
+            let target_group_size = if use_super {
                 active_indices.len()
             } else {
                 8
             };
             let n_parts = partition_clusters_flat(pools, &active_indices, target_group_size, sc);
+            let relax_open = n_parts == 1 && (force_super_group || active_indices.len() <= 32);
 
             for gi in 0..n_parts {
                 let g_tag = gi as u32;
@@ -2720,7 +3088,7 @@ pub extern "C" fn build_meshlet_dag(
                 let group_sphere = merge_spheres(&sc.g_spheres);
                 let orig_tris = sc.g_tris.len();
 
-                let qem_err = simplify_group_simd(positions, normals, uvs, aw, sc);
+                let qem_err = simplify_group_simd(positions, normals, uvs, aw, relax_open, sc);
                 let simp_len = sc.simp_out.len();
                 if simp_len < orig_tris {
                     level_reduced = true;
@@ -2733,57 +3101,45 @@ pub extern "C" fn build_meshlet_dag(
                         || (n_parts > 1 && lod_level < 13)
                         || (n_parts == 1 && simp_len < orig_tris));
 
-                if !made_progress {
-                    for pi in ps..pe {
-                        let ci = sc.part_grp_cls[pi];
-                        pools.clusters[ci].group_id = group_id;
-                        pools.clusters[ci].parent_sphere = group_sphere;
-                        pools.clusters[ci].parent_error = ROOT_PARENT_ERROR;
+                let (gsp, perr) = if !made_progress {
+                    (group_sphere, ROOT_PARENT_ERROR)
+                } else {
+                    core::mem::swap(&mut sc.simp_copy, &mut sc.simp_out);
+                    let sc_ptr = sc.simp_copy.as_ptr();
+                    let sc_len = sc.simp_copy.len();
+                    let simp_slice = core::slice::from_raw_parts(sc_ptr, sc_len);
+                    let prev_next_len = next_active.len();
+                    // Keep TIGHT per-cluster bounding spheres & stronger cone affinity on LOD1+ for high S^2 backface culling!
+                    let lod_cw = cw * (1.0 + (next_level as f32) * 0.75);
+                    append_clusters_from_tris(
+                        positions, v_count, simp_slice, max_v, max_t, lod_cw, next_level, parent_err,
+                        None, sc, pools, &mut next_active,
+                    );
+                    // Expand group_sphere to strictly enclose every parent cluster's tight sphere so
+                    // parent.selfPx <= child.parentPx holds mathematically everywhere (0 cracks/holes!).
+                    let mut gsp = group_sphere;
+                    for &pci in &next_active[prev_next_len..] {
+                        let psph = pools.clusters[pci].self_sphere;
+                        let dx = psph[0] - gsp[0];
+                        let dy = psph[1] - gsp[1];
+                        let dz = psph[2] - gsp[2];
+                        let need = sqrt_f32(dx * dx + dy * dy + dz * dz) + psph[3] * 1.0005;
+                        if need > gsp[3] {
+                            gsp[3] = need;
+                        }
                     }
-                    groups_meta.push(GroupInfo {
-                        sphere: group_sphere,
-                        min_error: min_child_err,
-                        max_parent_error: ROOT_PARENT_ERROR,
-                        cluster_start: sc.part_grp_cls[ps] as u32,
-                        cluster_count: grp_len as u32,
-                    });
-                    continue;
-                }
-
-                core::mem::swap(&mut sc.simp_copy, &mut sc.simp_out);
-                let sc_ptr = sc.simp_copy.as_ptr();
-                let sc_len = sc.simp_copy.len();
-                let simp_slice = core::slice::from_raw_parts(sc_ptr, sc_len);
-                let prev_next_len = next_active.len();
-                // Keep TIGHT per-cluster bounding spheres & stronger cone affinity on LOD1+ for high S^2 backface culling!
-                let lod_cw = cw * (1.0 + (next_level as f32) * 0.75);
-                append_clusters_from_tris(
-                    positions, v_count, simp_slice, max_v, max_t, lod_cw, next_level, parent_err,
-                    None, sc, pools, &mut next_active,
-                );
-                // Expand group_sphere to strictly enclose every parent cluster's tight sphere so
-                // parent.selfPx <= child.parentPx holds mathematically everywhere (0 cracks/holes!).
-                let mut gsp = group_sphere;
-                for &pci in &next_active[prev_next_len..] {
-                    let psph = pools.clusters[pci].self_sphere;
-                    let dx = psph[0] - gsp[0];
-                    let dy = psph[1] - gsp[1];
-                    let dz = psph[2] - gsp[2];
-                    let need = sqrt_f32(dx * dx + dy * dy + dz * dz) + psph[3] * 1.0005;
-                    if need > gsp[3] {
-                        gsp[3] = need;
-                    }
-                }
+                    (gsp, parent_err)
+                };
                 for pi in ps..pe {
                     let ci = sc.part_grp_cls[pi];
                     pools.clusters[ci].group_id = group_id;
                     pools.clusters[ci].parent_sphere = gsp;
-                    pools.clusters[ci].parent_error = parent_err;
+                    pools.clusters[ci].parent_error = perr;
                 }
                 groups_meta.push(GroupInfo {
                     sphere: gsp,
                     min_error: min_child_err,
-                    max_parent_error: parent_err,
+                    max_parent_error: perr,
                     cluster_start: sc.part_grp_cls[ps] as u32,
                     cluster_count: grp_len as u32,
                 });
@@ -2810,6 +3166,10 @@ pub extern "C" fn build_meshlet_dag(
                 pools.tris.truncate(prev_tri_len);
                 pools.verts.truncate(prev_vert_len);
                 groups_meta.truncate(prev_grp_len);
+                if n_parts > 1 && active_indices.len() <= 64 && !force_super_group {
+                    force_super_group = true;
+                    continue;
+                }
                 break;
             }
             if next_active.is_empty() {
@@ -2817,6 +3177,18 @@ pub extern "C" fn build_meshlet_dag(
                 break;
             }
             let grew_or_stalled = next_active.len() >= active_indices.len();
+            if grew_or_stalled && n_parts > 1 && active_indices.len() <= 64 && !force_super_group {
+                pools.clusters.truncate(prev_cl_len);
+                pools.tris.truncate(prev_tri_len);
+                pools.verts.truncate(prev_vert_len);
+                groups_meta.truncate(prev_grp_len);
+                force_super_group = true;
+                continue;
+            }
+            let slow_shrink = n_parts > 1
+                && next_active.len() <= 64
+                && next_active.len() * 4 > active_indices.len() * 3;
+            force_super_group = slow_shrink;
             active_indices = next_active;
             lod_level = next_level;
             if grew_or_stalled {
@@ -2959,7 +3331,7 @@ pub extern "C" fn build_meshlet_dag(
         st.bvh_nodes.clear();
         if !g_order.is_empty() {
             st.bvh_nodes.reserve(g_cnt * 2 * BVH_NODE_STRIDE_U32);
-            build_group_bvh8(&groups_meta, &mut g_order, &mut sc.g_spheres, &mut st.bvh_nodes);
+            build_group_bvh8(&groups_meta, &mut g_order, sc, &mut st.bvh_nodes);
         }
 
         let bvh_node_cnt = st.bvh_nodes.len() / BVH_NODE_STRIDE_U32;
@@ -2983,5 +3355,586 @@ pub extern "C" fn build_meshlet_dag(
         ];
 
         total_clusters as u32
+    }
+}
+
+// ============================================================================
+// Surface Derivatives WASM Fast Path (Meyer et al. 2003 Cotangent Curvature + Cavity AO)
+// ============================================================================
+
+#[inline(always)]
+fn clamp01_f32(v: f32) -> f32 {
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Compute automatic geometric curvature (ch 0) and cavity AO (ch 1) in `#![no_std]` WASM,
+/// matching `src/geom/derivatives.mjs` (spatial vertex welding, flat CSR 1-ring + 2-ring horizon
+/// probe, dihedral convexity/concavity, and Meyer et al. 2003 cotangent-weighted mean curvature).
+/// Preserves existing wind (ch 2) and thickness (ch 3) from `reserve_existing_attrs` when staged.
+#[inline(always)]
+fn sqrt4_f32(a: f32, b: f32, c: f32, d: f32) -> [f32; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let v = f32x4_sqrt(f32x4(a, b, c, d));
+        [
+            f32x4_extract_lane::<0>(v),
+            f32x4_extract_lane::<1>(v),
+            f32x4_extract_lane::<2>(v),
+            f32x4_extract_lane::<3>(v),
+        ]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        [sqrt_f32(a), sqrt_f32(b), sqrt_f32(c), sqrt_f32(d)]
+    }
+}
+
+#[inline(always)]
+fn inv4_f32(a: f32, b: f32, c: f32, d: f32) -> [f32; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let v = f32x4_div(f32x4_splat(1.0), f32x4(a, b, c, d));
+        [
+            f32x4_extract_lane::<0>(v),
+            f32x4_extract_lane::<1>(v),
+            f32x4_extract_lane::<2>(v),
+            f32x4_extract_lane::<3>(v),
+        ]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        [1.0 / a, 1.0 / b, 1.0 / c, 1.0 / d]
+    }
+}
+
+#[inline(always)]
+fn quant_weld3(x: f32, y: f32, z: f32, cx: f32, cy: f32, cz: f32, inv_q: f32) -> (i32, i32, i32) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let p = f32x4(x, y, z, 0.0);
+        let c = f32x4(cx, cy, cz, 0.0);
+        let q = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(f32x4_sub(p, c), f32x4_splat(inv_q))));
+        (
+            i32x4_extract_lane::<0>(q),
+            i32x4_extract_lane::<1>(q),
+            i32x4_extract_lane::<2>(q),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        (
+            round_f32((x - cx) * inv_q) as i32,
+            round_f32((y - cy) * inv_q) as i32,
+            round_f32((z - cz) * inv_q) as i32,
+        )
+    }
+}
+
+#[inline(always)]
+fn acos_pair_f32(x0: f32, x1: f32) -> (f32, f32) {
+    let a0 = x0.abs().min(1.0);
+    let a1 = x1.abs().min(1.0);
+    let [s0, s1, _, _] = sqrt4_f32((1.0 - a0).max(0.0), (1.0 - a1).max(0.0), 0.0, 0.0);
+    let p0 = ((-0.0187293_f32 * a0 + 0.0742610) * a0 - 0.2121144) * a0 + 1.5707288;
+    let p1 = ((-0.0187293_f32 * a1 + 0.0742610) * a1 - 0.2121144) * a1 + 1.5707288;
+    let r0 = p0 * s0;
+    let r1 = p1 * s1;
+    (
+        if x0 < 0.0 { core::f32::consts::PI - r0 } else { r0 },
+        if x1 < 0.0 { core::f32::consts::PI - r1 } else { r1 },
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WeldSlot {
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    wid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SurfEdgeKey {
+    lo: u32,
+    hi: u32,
+    next: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SurfEdgeFace {
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    a: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VertAccum {
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    a_mixed: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    deg: u32,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn surf_add_edge(
+    e_head: &mut [i32],
+    e_keys: &mut Vec<SurfEdgeKey>,
+    e_faces: &mut Vec<SurfEdgeFace>,
+    w_pos: &[[f32; 3]],
+    dih: &mut [[f32; 2]],
+    va: &mut [VertAccum],
+    a: usize,
+    b: usize,
+    opp: usize,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+) {
+    let (lo, hi) = if a < b { (a as u32, b as u32) } else { (b as u32, a as u32) };
+    let d = hi - lo;
+    let eh = ((lo as usize) << 2) | (((d ^ (d >> 6) ^ (d >> 12)) & 3) as usize);
+    let mut eid = *e_head.get_unchecked(eh);
+    while eid >= 0 {
+        let eu = eid as usize;
+        let ek = *e_keys.get_unchecked(eu);
+        if ek.lo == lo && ek.hi == hi {
+            let ef = *e_faces.get_unchecked(eu);
+            let dot = ef.nx * ux + ef.ny * uy + ef.nz * uz;
+            if dot < 0.9999999 {
+                let angle = acos_f32(dot.clamp(-1.0, 1.0));
+                if angle > 1e-4 {
+                    let pa = *w_pos.get_unchecked(ef.a as usize);
+                    let po = *w_pos.get_unchecked(opp);
+                    let side = (po[0] - pa[0]) * ef.nx
+                        + (po[1] - pa[1]) * ef.ny
+                        + (po[2] - pa[2]) * ef.nz;
+                    let slot_i = if side <= 0.0 { 0 } else { 1 };
+                    let da = dih.get_unchecked_mut(a);
+                    if angle > da[slot_i] { da[slot_i] = angle; }
+                    let db = dih.get_unchecked_mut(b);
+                    if angle > db[slot_i] { db[slot_i] = angle; }
+                }
+            }
+            return;
+        }
+        eid = ek.next;
+    }
+    let new_id = e_keys.len() as i32;
+    e_keys.push(SurfEdgeKey { lo, hi, next: *e_head.get_unchecked(eh) });
+    e_faces.push(SurfEdgeFace { nx: ux, ny: uy, nz: uz, a: a as u32 });
+    *e_head.get_unchecked_mut(eh) = new_id;
+    va.get_unchecked_mut(lo as usize).deg += 1;
+    va.get_unchecked_mut(hi as usize).deg += 1;
+}
+
+#[no_mangle]
+pub extern "C" fn compute_surface_derivatives(
+    v_count: usize,
+    i_count: usize,
+    overwrite_existing: u32,
+) -> u32 {
+    if v_count == 0 {
+        unsafe { STATE.get_mut().out_attrs.clear(); }
+        return 0;
+    }
+    unsafe {
+        let st = STATE.get_mut();
+        if st.in_positions.len() < v_count * 3 || st.in_indices.len() < i_count {
+            return 0;
+        }
+        let pos = &st.in_positions[..v_count * 3];
+        let nrm = &st.in_normals[..];
+        let has_nrm = nrm.len() >= v_count * 3;
+        let idx = &st.in_indices[..i_count];
+        let ex_attrs = &st.in_attrs[..];
+        let has_ex = ex_attrs.len() >= v_count * 4;
+
+        // 1. Bounds & cache-local open-addressing spatial vertex welding (tolScale = 2e-5)
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        for v in 0..v_count {
+            let o = v * 3;
+            let x = *pos.get_unchecked(o);
+            let y = *pos.get_unchecked(o + 1);
+            let z = *pos.get_unchecked(o + 2);
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                if x < mn[0] { mn[0] = x; }
+                if x > mx[0] { mx[0] = x; }
+                if y < mn[1] { mn[1] = y; }
+                if y > mx[1] { mx[1] = y; }
+                if z < mn[2] { mn[2] = z; }
+                if z > mx[2] { mx[2] = z; }
+            }
+        }
+        let (cx, cy, cz) = if mn[0].is_finite() {
+            ((mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let mut r2_max = 0.0_f32;
+        for v in 0..v_count {
+            let o = v * 3;
+            let dx = *pos.get_unchecked(o) - cx;
+            let dy = *pos.get_unchecked(o + 1) - cy;
+            let dz = *pos.get_unchecked(o + 2) - cz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 > r2_max {
+                r2_max = d2;
+            }
+        }
+        let scale = sqrt_f32(r2_max).max(1e-4);
+        let inv_quant = 1.0 / (scale * 2e-5_f32).max(1e-7_f32);
+
+        let cap = ((v_count * 3) / 2 + 1).next_power_of_two().max(16);
+        let mask = cap - 1;
+        let mut w_table = vec![WeldSlot { qx: 0, qy: 0, qz: 0, wid: -1 }; cap];
+        let mut w_pos: Vec<[f32; 3]> = Vec::with_capacity(v_count);
+        let mut v_to_weld = vec![-1i32; v_count];
+        let mut w_count = 0usize;
+
+        for v in 0..v_count {
+            let o = v * 3;
+            let x = *pos.get_unchecked(o);
+            let y = *pos.get_unchecked(o + 1);
+            let z = *pos.get_unchecked(o + 2);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                continue;
+            }
+            let (qx, qy, qz) = quant_weld3(x, y, z, cx, cy, cz, inv_quant);
+            let mut slot = ((qx.wrapping_mul(73_856_093)
+                ^ qy.wrapping_mul(19_349_663)
+                ^ qz.wrapping_mul(83_492_791)) as usize)
+                & mask;
+            let wid = loop {
+                let e = w_table.get_unchecked_mut(slot);
+                if e.wid < 0 {
+                    let nw = w_count as i32;
+                    w_count += 1;
+                    *e = WeldSlot { qx, qy, qz, wid: nw };
+                    w_pos.push([x, y, z]);
+                    break nw;
+                }
+                if e.qx == qx && e.qy == qy && e.qz == qz {
+                    break e.wid;
+                }
+                slot = (slot + 1) & mask;
+            };
+            *v_to_weld.get_unchecked_mut(v) = wid;
+        }
+        drop(w_table);
+
+        // 2. Per-triangle SIMD128 cotangent Laplacian, mixed Voronoi area, angle-weighted normals & edges
+        // Direct 4-slot per-vertex edge table `(lo << 2) | mix(hi - lo)`: ZERO cross-vertex collisions,
+        // 100% cache-local to `lo`, and 42% smaller than power-of-two hashing!
+        let t_count = i_count / 3;
+        let mut e_head = vec![-1i32; w_count * 4];
+        let est_edges = (t_count * 3) / 2 + 64;
+        let mut e_keys: Vec<SurfEdgeKey> = Vec::with_capacity(est_edges);
+        let mut e_faces: Vec<SurfEdgeFace> = Vec::with_capacity(est_edges);
+
+        let mut va = vec![
+            VertAccum { nx: 0.0, ny: 0.0, nz: 0.0, a_mixed: 0.0, lx: 0.0, ly: 0.0, lz: 0.0, deg: 0 };
+            w_count
+        ];
+        let mut dih = vec![[0.0_f32; 2]; w_count]; // [max_convex, max_concave]
+
+        for ti in 0..t_count {
+            let i0 = *idx.get_unchecked(ti * 3) as usize;
+            let i1 = *idx.get_unchecked(ti * 3 + 1) as usize;
+            let i2 = *idx.get_unchecked(ti * 3 + 2) as usize;
+            if i0 >= v_count || i1 >= v_count || i2 >= v_count {
+                continue;
+            }
+            let w0i = *v_to_weld.get_unchecked(i0);
+            let w1i = *v_to_weld.get_unchecked(i1);
+            let w2i = *v_to_weld.get_unchecked(i2);
+            if w0i < 0 || w1i < 0 || w2i < 0 || w0i == w1i || w1i == w2i || w2i == w0i {
+                continue;
+            }
+            let (w0, w1, w2) = (w0i as usize, w1i as usize, w2i as usize);
+            let pa = *w_pos.get_unchecked(w0);
+            let pb = *w_pos.get_unchecked(w1);
+            let pc = *w_pos.get_unchecked(w2);
+
+            let e01x = pb[0] - pa[0]; let e01y = pb[1] - pa[1]; let e01z = pb[2] - pa[2];
+            let e02x = pc[0] - pa[0]; let e02y = pc[1] - pa[1]; let e02z = pc[2] - pa[2];
+            let fnx = e01y * e02z - e01z * e02y;
+            let fny = e01z * e02x - e01x * e02z;
+            let fnz = e01x * e02y - e01y * e02x;
+            let fn2 = fnx * fnx + fny * fny + fnz * fnz;
+            if !(fn2 > 1e-40) {
+                continue;
+            }
+            let e12x = pc[0] - pb[0]; let e12y = pc[1] - pb[1]; let e12z = pc[2] - pb[2];
+            let l01sq = e01x * e01x + e01y * e01y + e01z * e01z;
+            let l02sq = e02x * e02x + e02y * e02y + e02z * e02z;
+            let l12sq = e12x * e12x + e12y * e12y + e12z * e12z;
+            let [two_a, l01, l02, l12] = sqrt4_f32(fn2, l01sq, l02sq, l12sq);
+            if !(two_a > 1e-20) {
+                continue;
+            }
+            let [inv_two_a, inv_01_02, inv_01_12, _] =
+                inv4_f32(two_a, (l01 * l02).max(1e-20), (l01 * l12).max(1e-20), 1.0);
+            let ux = fnx * inv_two_a; let uy = fny * inv_two_a; let uz = fnz * inv_two_a;
+
+            let dot0 = e01x * e02x + e01y * e02y + e01z * e02z;
+            let dot1 = -(e01x * e12x + e01y * e12y + e01z * e12z);
+            let dot2 = e02x * e12x + e02y * e12y + e02z * e12z;
+
+            let (ang0, ang1) = acos_pair_f32(
+                (dot0 * inv_01_02).clamp(-1.0, 1.0),
+                (dot1 * inv_01_12).clamp(-1.0, 1.0),
+            );
+            let ang2 = (core::f32::consts::PI - ang0 - ang1).max(0.0);
+
+            let cot0 = (dot0 * inv_two_a).clamp(-1e4, 1e4);
+            let cot1 = (dot1 * inv_two_a).clamp(-1e4, 1e4);
+            let cot2 = (dot2 * inv_two_a).clamp(-1e4, 1e4);
+
+            let (am0, am1, am2) = if dot0 >= 0.0 && dot1 >= 0.0 && dot2 >= 0.0 {
+                (
+                    0.125 * (l01sq * cot2 + l02sq * cot1),
+                    0.125 * (l12sq * cot0 + l01sq * cot2),
+                    0.125 * (l02sq * cot1 + l12sq * cot0),
+                )
+            } else {
+                let area = two_a * 0.5;
+                if dot0 < 0.0 {
+                    (area * 0.5, area * 0.25, area * 0.25)
+                } else if dot1 < 0.0 {
+                    (area * 0.25, area * 0.5, area * 0.25)
+                } else {
+                    (area * 0.25, area * 0.25, area * 0.5)
+                }
+            };
+
+            {
+                let v0 = va.get_unchecked_mut(w0);
+                v0.nx += ux * ang0; v0.ny += uy * ang0; v0.nz += uz * ang0;
+                v0.a_mixed += am0;
+                v0.lx -= cot1 * e02x + cot2 * e01x;
+                v0.ly -= cot1 * e02y + cot2 * e01y;
+                v0.lz -= cot1 * e02z + cot2 * e01z;
+            }
+            {
+                let v1 = va.get_unchecked_mut(w1);
+                v1.nx += ux * ang1; v1.ny += uy * ang1; v1.nz += uz * ang1;
+                v1.a_mixed += am1;
+                v1.lx += cot2 * e01x - cot0 * e12x;
+                v1.ly += cot2 * e01y - cot0 * e12y;
+                v1.lz += cot2 * e01z - cot0 * e12z;
+            }
+            {
+                let v2 = va.get_unchecked_mut(w2);
+                v2.nx += ux * ang2; v2.ny += uy * ang2; v2.nz += uz * ang2;
+                v2.a_mixed += am2;
+                v2.lx += cot0 * e12x + cot1 * e02x;
+                v2.ly += cot0 * e12y + cot1 * e02y;
+                v2.lz += cot0 * e12z + cot1 * e02z;
+            }
+
+            surf_add_edge(&mut e_head, &mut e_keys, &mut e_faces, &w_pos, &mut dih, &mut va, w0, w1, w2, ux, uy, uz);
+            surf_add_edge(&mut e_head, &mut e_keys, &mut e_faces, &w_pos, &mut dih, &mut va, w1, w2, w0, ux, uy, uz);
+            surf_add_edge(&mut e_head, &mut e_keys, &mut e_faces, &w_pos, &mut dih, &mut va, w2, w0, w1, ux, uy, uz);
+        }
+        drop(e_head);
+        drop(e_faces);
+
+        // 3. Deduplicated CSR 1-ring adjacency + normal/curvature finalization
+        let mut row_ptr = vec![0u32; w_count + 1];
+        let mut total_adj = 0u32;
+        for w in 0..w_count {
+            let vw = va.get_unchecked_mut(w);
+            *row_ptr.get_unchecked_mut(w) = total_adj;
+            total_adj += vw.deg;
+            let l2 = vw.nx * vw.nx + vw.ny * vw.ny + vw.nz * vw.nz;
+            if l2 > 0.0 {
+                let inv = 1.0 / sqrt_f32(l2);
+                vw.nx *= inv; vw.ny *= inv; vw.nz *= inv;
+            } else {
+                vw.nx = 0.0; vw.ny = 1.0; vw.nz = 0.0;
+            }
+            // Store pre-scaled cotangent projection `cot_proj = mean_curv * sqrt(a_mixed)` in `vw.lx`!
+            let am = vw.a_mixed;
+            vw.lx = if am > 1e-24 {
+                ((vw.lx * vw.nx + vw.ly * vw.ny + vw.lz * vw.nz) / (4.0 * am)) * sqrt_f32(am)
+            } else {
+                0.0
+            };
+        }
+        *row_ptr.get_unchecked_mut(w_count) = total_adj;
+
+        let mut col_idx = vec![0u32; total_adj as usize];
+        let mut cur = row_ptr[..w_count].to_vec();
+        for ek in &e_keys {
+            let lo = ek.lo as usize;
+            let hi = ek.hi as usize;
+            let d_lo = *cur.get_unchecked(lo) as usize;
+            *cur.get_unchecked_mut(lo) = (d_lo + 1) as u32;
+            *col_idx.get_unchecked_mut(d_lo) = ek.hi;
+            let d_hi = *cur.get_unchecked(hi) as usize;
+            *cur.get_unchecked_mut(hi) = (d_hi + 1) as u32;
+            *col_idx.get_unchecked_mut(d_hi) = ek.lo;
+        }
+        drop(e_keys);
+        drop(cur);
+
+        // 4. 1-ring (4-wide SIMD128) & 2-ring horizon probe for curvature + cavity AO
+        let mut w_curv_ao = vec![[0.0_f32, 1.0_f32]; w_count];
+        let mut stamp = vec![0u32; w_count];
+        let inv_dih_scale = 1.0 / (core::f32::consts::PI * 0.65);
+
+        for w in 0..w_count {
+            let start = *row_ptr.get_unchecked(w) as usize;
+            let end = *row_ptr.get_unchecked(w + 1) as usize;
+            let d_cnt = end - start;
+            if d_cnt == 0 {
+                continue;
+            }
+            let p = *w_pos.get_unchecked(w);
+            let vw = *va.get_unchecked(w);
+            let nx = vw.nx; let ny = vw.ny; let nz = vw.nz;
+            let tag = (w as u32) + 1;
+            *stamp.get_unchecked_mut(w) = tag;
+
+            let mut horizon_occ = 0.0_f32;
+            let mut horizon_samples = 0u32;
+            let mut convex_dot_sum = 0.0_f32;
+
+            for k in start..end {
+                let nb = *col_idx.get_unchecked(k) as usize;
+                *stamp.get_unchecked_mut(nb) = tag;
+                let np = *w_pos.get_unchecked(nb);
+                let dx = np[0] - p[0]; let dy = np[1] - p[1]; let dz = np[2] - p[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 >= 1e-18 {
+                    let proj = (dx * nx + dy * ny + dz * nz) / sqrt_f32(d2);
+                    if proj > 0.0 { horizon_occ += proj; } else { convex_dot_sum += -proj; }
+                    horizon_samples += 1;
+                }
+            }
+
+            let mut occ2 = 0.0_f32;
+            let mut samples2 = 0u32;
+            if d_cnt <= 16 {
+                for k2 in start..end {
+                    let nb = *col_idx.get_unchecked(k2) as usize;
+                    let s2 = *row_ptr.get_unchecked(nb) as usize;
+                    let e2 = *row_ptr.get_unchecked(nb + 1) as usize;
+                    let mut count = 0u32;
+                    for j in s2..e2 {
+                        let nb2 = *col_idx.get_unchecked(j) as usize;
+                        if *stamp.get_unchecked(nb2) == tag {
+                            continue;
+                        }
+                        *stamp.get_unchecked_mut(nb2) = tag;
+                        let np = *w_pos.get_unchecked(nb2);
+                        let dx = np[0] - p[0]; let dy = np[1] - p[1]; let dz = np[2] - p[2];
+                        let dn = dx * nx + dy * ny + dz * nz;
+                        if dn > 0.0 {
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 >= 1e-18 {
+                                occ2 += dn / sqrt_f32(d2);
+                                samples2 += 1;
+                            }
+                        } else {
+                            samples2 += 1;
+                        }
+                        count += 1;
+                        if count >= 6 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let inv_n = if horizon_samples > 0 { 1.0 / (horizon_samples as f32) } else { 0.0 };
+            let cot_proj = vw.lx;
+            let dw = *dih.get_unchecked(w);
+            let dih_convex = dw[0] * inv_dih_scale;
+            let dih_concave = dw[1] * inv_dih_scale;
+
+            let lap_convex = cot_proj.max(0.0) * 1.45;
+            let mean_convex = (convex_dot_sum * inv_n) * 1.15;
+            let raw_curv = dih_convex.max(lap_convex).max(mean_convex * 0.85);
+            let curv_val = clamp01_f32(raw_curv / (0.55 + raw_curv * 0.55));
+
+            let occ1_norm = if horizon_samples > 0 { horizon_occ * inv_n } else { 0.0 };
+            let occ2_norm = if samples2 > 0 { occ2 / (samples2 as f32) } else { occ1_norm };
+            let lap_concave = (-cot_proj).max(0.0);
+            let total_occ = (dih_concave * 0.72)
+                .max(occ1_norm * 1.35 + occ2_norm * 0.55 + lap_concave * 0.45);
+            let ao_val = clamp01_f32(1.0 - (total_occ * 0.85).min(0.92));
+            *w_curv_ao.get_unchecked_mut(w) = [curv_val, ao_val];
+        }
+
+        // 5. Scatter to per-vertex attributes [curvature, cavityAO, wind, thickness]
+        st.out_attrs.resize(v_count * 4, 0.0);
+        let overwrite = overwrite_existing != 0;
+        for v in 0..v_count {
+            let wid_i = *v_to_weld.get_unchecked(v);
+            let o4 = v * 4;
+            let (mut curv, mut ao) = if wid_i >= 0 {
+                let ca = *w_curv_ao.get_unchecked(wid_i as usize);
+                (ca[0], ca[1])
+            } else {
+                (0.0, 1.0)
+            };
+            let mut wind = 0.0_f32;
+            let mut thickness = 1.0_f32;
+
+            if has_nrm && wid_i >= 0 {
+                let wid = wid_i as usize;
+                let o3 = v * 3;
+                let vw = *va.get_unchecked(wid);
+                let dot_n = *nrm.get_unchecked(o3) * vw.nx
+                    + *nrm.get_unchecked(o3 + 1) * vw.ny
+                    + *nrm.get_unchecked(o3 + 2) * vw.nz;
+                let dw = *dih.get_unchecked(wid);
+                if dot_n < 0.96 && dw[0] >= dw[1] {
+                    let boost = clamp01_f32((1.0 - dot_n) * 2.4);
+                    if boost > curv {
+                        curv = boost;
+                    }
+                }
+            }
+
+            if has_ex {
+                wind = clamp01_f32(*ex_attrs.get_unchecked(o4 + 2));
+                thickness = clamp01_f32(*ex_attrs.get_unchecked(o4 + 3));
+                if !overwrite {
+                    let ex_c = *ex_attrs.get_unchecked(o4);
+                    let ex_a = *ex_attrs.get_unchecked(o4 + 1);
+                    if ex_c > curv {
+                        curv = clamp01_f32(ex_c);
+                    }
+                    if ex_a < 0.999 {
+                        ao = clamp01_f32(ao * clamp01_f32(ex_a));
+                    }
+                }
+            }
+
+            *st.out_attrs.get_unchecked_mut(o4) = clamp01_f32(curv);
+            *st.out_attrs.get_unchecked_mut(o4 + 1) = clamp01_f32(ao);
+            *st.out_attrs.get_unchecked_mut(o4 + 2) = wind;
+            *st.out_attrs.get_unchecked_mut(o4 + 3) = thickness;
+        }
+        v_count as u32
     }
 }

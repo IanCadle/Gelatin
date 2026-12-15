@@ -387,7 +387,8 @@ export function extrude2D(points2D, depth = 1, opts = {}) {
     bSize = bSize > 1e-9 ? bSize * 0.5 : 0;
   }
   if (!selfTouch && bevelSize > 1e-8 && bSize < bevelSize - 1e-9) {
-    warnOnce(`extrude2D: bevelSize (${bevelSize}) was clamped to ${bSize} to fit contour geometry and depth without self-intersection.`);
+    const fmt = (v) => (Math.abs(v) >= 1e-4 ? Number(v.toFixed(4)) : Number(v.toPrecision(4)));
+    warnOnce(`extrude/extrude2D: bevelSize (${fmt(bevelSize)}) was clamped to ${fmt(bSize)} to fit contour geometry and depth without self-intersection.`);
   }
   const bSegs = bSize > 0 ? Math.max(1, Math.round(bevelSegs)) : 0;
 

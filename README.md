@@ -25,7 +25,7 @@ await mountViewer('#stage', scene, { autoFrame: true });
 | `/geom` | Boxes, spheres, lathes, extrusions, tubes, gears, terrain, 3D text, and closed meshes from blended shapes. |
 | `/constraints` | Place things by rule: on, against, facing, spanning, meshing gears. It says what went wrong and by how much. |
 | `/ir` | A scene as JSON. Try an edit first, see what it would break, undo it exactly. |
-| `/gpu` | The WebGPU renderer: HDR photos as light, soft shadows, up to 256 lights, reflections, glass, water, bloom, your own compute and draw passes. |
+| `/gpu` | The WebGPU renderer: HDR photos as light, soft shadows, up to 256 clustered lights, bilateral SSR, 1-pass compute bloom, glass, 3-cascade GPU iFFT ocean + caustics + shore bathymetry, and custom compute/draw passes. |
 | `/viewer` | `mountViewer()`, and `<gelatin-viewer>` once you call `defineGelatinElement()`: camera, live edits, and ways to check what is on screen. |
 | `/wasm` | Faster erosion, scattering, shape meshing, CLOD meshlets, and 8-wide CWBVH (`#![no_std]` SIMD128). Optional: JavaScript does the same without it. |
 | `/gltf` | Load and save glTF models, including Meshopt, quantized, HDR KTX2, and built-in BasisU (UASTC/ETC1S) textures. Draco needs a decoder you pass in. |
@@ -40,20 +40,26 @@ await mountViewer('#stage', scene, { autoFrame: true });
 
 WebGL 2 supports PBR normal/ORM/AO/emissive maps, up to 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews`, while skipping built-in `texture` patterns, `triplanar`, clouds, bloom, vignette, ambient occlusion, bounced light, SSR, and TAA. The software renderer also skips shadows, bumps, skinning, morphs, anisotropy, dispersion, HDRI, and added lights. Both warn once for each omitted feature; `llms.txt` has the full list.
 
+## What's new in v1.2.0
+
+- **3-Cascade GPU iFFT Ocean:** `viewer.setOceanIfft()`, `viewer.bakeShoreBathymetry()`, `viewer.getOceanDebugViews()`, and `oceanClipmapGrid()` deliver 3-cascade `256²` Radix-4 LDS iFFT waves, `128²` projected caustics, shore surf, and underwater Snell's Window (`197 FPS` on Galaxy S25 Adreno 830, `148 FPS` on Apple M1 Firefox Naga).
+- **Cinema Render Graph & Watertight CLOD:** 1-pass 3-level compute bloom, VisBuffer Early-Z + steady-camera cull cache, `16×9×32` Z-prepass clustered lights (`12.5×` vs three.js `r187` at 256 lights), grazing-angle multi-scatter IBL (`0.0` white-furnace diff), bilateral denoised SSR, watertight UV-seam CLOD meshlets (`3.75×` M1 / `2.31×` S25 at 10M tris), and auto-loaded `meshlet.wasm` (`28 KB` Brotli-11).
+- **Time-of-Day & Viewer DX:** `environmentAtTimeOfDay()` / `viewer.setTimeOfDay()`, smooth cancellable `viewer.flyTo()`, `viewer.setShadows()`, `viewer.setAutoRender()`, `env.backgroundColor`, `mist` / `marineSnow` particles with camera-near fade, root `createProceduralStudioHDRI`, and faster WebGL 2 sky/shadow/position paths.
+
 ## Download size
 
 One ball on screen, everything that is loaded until it shows, minified and compressed with Brotli-11:
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4, drawing with WebGPU | ~84 KB |
-| Gelatin 4, drawing with WebGL 2 | ~69 KB |
+| Gelatin 4, drawing with WebGPU | ~92 KB |
+| Gelatin 4, drawing with WebGL 2 | ~76 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 
 These use `import { sphere }`. With `geom.sphere` the bundler may keep every shape, which adds ~22 KB.
 
-The first download is ~27 KB of that; the renderer follows when the page knows which one it needs. The bundler has to split code at `import()`, as Vite and Rollup do.
+The first download is ~29 KB of that; the renderer follows when the page knows which one it needs (`meshlet.wasm` adds ~28 KB only when CLOD meshlets are used). The bundler has to split code at `import()`, as Vite and Rollup do.
 
 `/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/bake`, `/react`, `/agent`, and `/testing` add nothing until you import them. `npm run build` prints every size.
 

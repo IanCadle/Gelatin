@@ -58,12 +58,13 @@ test('every shape function is in the table', () => {
   const tools = [
     'computeNormals', 'computeSurfaceDerivatives', 'computePrincipalCurvature',
     'mergeMeshes', 'sdfFromOps', 'transformMesh',
-    'validate', 'MeshBuilder', 'panel', 'grid',
-    'sweep', 'samplePathFrames',
+    'validate', 'MeshBuilder', 'panel', 'grid', 'oceanClipmapGrid',
+    'extrude', 'sweep', 'samplePathFrames',
     'polygonArea', 'pointInPolygon', 'offsetPolygon', 'clipPolygonByLine',
     'convexHull3D', 'voronoiFracture',
   ];
   assert.deepEqual(Object.keys(geom).filter((k) => typeof geom[k] === 'function' && !SHAPES[k] && !tools.includes(k)), []);
+  assert.equal(geom.extrude, geom.extrude2D);
 });
 
 for (const [name, { params, mesh, size, volume }] of Object.entries(SHAPES)) {

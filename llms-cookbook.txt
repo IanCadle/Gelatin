@@ -542,3 +542,17 @@ const checks = { rgba: new Uint8Array([255, 255, 255, 255, 40, 40, 40, 255, 40, 
 viewer.add({ id: 'plate', mesh, material: { id: 'checks', baseColorTexture: { ...checks, texCoord: 1 } }, transform: { pos: [0, 0.01, 2] } });
 ```
 An image can also be `{ url: '/checks.png', texCoord: 1 }`.
+
+### 35. 3-cascade GPU iFFT ocean, shore bathymetry, time of day, and camera flight. **WebGPU**
+On WebGL 2 and software `setOceanIfft` and `bakeShoreBathymetry` resolve to `null` and the water falls back cleanly to analytic waves.
+```js
+import { createScene, mountViewer, oceanClipmapGrid, sphere } from '@gelatin/engine';
+const oceanScene = createScene({ preset: 'coastal' });
+oceanScene.add('island', sphere(12, 32, 16), { id: 'sand', color: '#c8b48a', roughness: 0.9 }, { pos: [0, -9.8, 0], scale: [1.4, 1, 1.4] });
+oceanScene.add('sea', oceanClipmapGrid({ spokes: 64, rings: 32, innerRadius: 4, maxRadius: 400 }), { id: 'ocean', color: '#0b4a5a', roughness: 0.06, layer: 'water', ior: 1.333 });
+const oceanViewer = await mountViewer('#stage', oceanScene, { camera: { eye: [24, 9, 28], target: [0, 0.5, 0], fovDeg: 45 } });
+oceanViewer.setTimeOfDay(17.6);
+await oceanViewer.setOceanIfft({ size: 256, windSpeed: 10, choppiness: 1.35, swellStrength: 0.45 });
+await oceanViewer.bakeShoreBathymetry((x, z) => 2.4 * Math.exp(-(x * x + z * z) / 220) - 4, { extent: 160, resolution: 128, waterLevel: 0 });
+await oceanViewer.flyTo({ eye: [14, 5, 18], target: [0, 0.5, 0], fovDeg: 45 }, { duration: 0.08, easing: 'cubicInOut' });
+```
