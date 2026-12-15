@@ -26,6 +26,7 @@ const VALID_QUALITIES = ['auto', ...Object.keys(PROFILES)];
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
   'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
+  'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
 ];
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
@@ -551,7 +552,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setSSR: later('setSSR'),
     async setShadows(enabled, strength) {
       if (disposed) return;
+      if (enabled === 'vsm' || (enabled && typeof enabled === 'object')) return later('setVsm', null)(enabled === 'vsm' ? true : enabled);
       const on = Boolean(enabled);
+      if (!on && renderer.getWorldSubsystems?.()?.vsmActive) await renderer.setVsm?.(false);
       if (typeof renderer.setShadows === 'function') {
         dirty = true;
         await renderer.setShadows(on, strength);
@@ -590,6 +593,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setOceanIfft: later('setOceanIfft', null),
     bakeShoreBathymetry: later('bakeShoreBathymetry', null),
     getOceanDebugViews: ask('getOceanDebugViews', null),
+    setGI: later('setGI', null),
+    setVsm: later('setVsm', null),
+    setRvt: later('setRvt', null),
+    setPlanetAtmosphere: later('setPlanetAtmosphere', null),
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
       if (!found) return;
@@ -632,7 +639,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     ...Object.fromEntries([
       ...['addComputePass', 'addRenderPass', 'addShadowPass', 'addPickPass'].map((k) => [k, call(k, null)]),
       ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'requestDepthResolve'].map((k) => [k, call(k)]),
-      ...[['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false]].map(([k, v]) => [k, ask(k, v)]),
+      ...[['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false], ['getFloatingOrigin', null], ['getWorldSubsystems', null]].map(([k, v]) => [k, ask(k, v)]),
     ]),
 
     async runGpuBenchmark(frameCount = 120) {

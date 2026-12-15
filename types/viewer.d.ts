@@ -4,7 +4,7 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
@@ -14,6 +14,7 @@ import type {
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
 } from './webgpu.js';
+import type { FloatingOrigin64 } from './world.js';
 
 export type ViewerBackend = 'webgpu' | 'webgl2' | 'software';
 export type ViewerQuality = 'auto' | 'mobile' | 'low' | 'medium' | 'high' | 'cinema';
@@ -36,6 +37,10 @@ export interface CameraState {
   projGL: Float32Array;
   viewProjReversedZ: Float32Array;
   viewProjGL: Float32Array;
+  /** NDC optical-axis shift `[ox, oy]` (`ox = 2*cx/W - 1`, `oy = 1 - 2*cy/H`). */
+  principalOffset: Vec2;
+  /** Camera roll in radians, right-handed about `normalize(target - eye)`. */
+  roll: number;
   readonly ortho?: boolean;
   readonly orthoHeight?: number;
 }
@@ -51,6 +56,10 @@ export interface CameraPose {
   fovDeg?: number;
   near?: number;
   far?: number;
+  /** Optional NDC optical-axis shift `[ox, oy]` (`ox = 2*cx/W - 1`, `oy = 1 - 2*cy/H`). */
+  principalOffset?: Vec2Input;
+  /** Optional camera roll in radians, right-handed about `normalize(target - eye)`. */
+  roll?: number;
   ortho?: boolean;
   orthoHeight?: number | null;
   /** Optional app bookmark metadata ignored quietly by `setCamera()` and `flyTo()`. */
@@ -112,6 +121,10 @@ export declare class OrbitCameraController {
   desiredYaw: number;
   desiredPitch: number;
   desiredDistance: number;
+  roll: number;
+  desiredRoll: number;
+  principalOffset: Vec2;
+  desiredPrincipalOffset: Vec2;
   fovY: number;
   near: number;
   far: number;
@@ -144,6 +157,10 @@ export declare class OrbitCameraController {
   pan(dxNorm: number, dyNorm: number): void;
   update(dt?: number): boolean;
   getCameraState(aspect?: number): CameraState;
+  /** Alias for `getCameraState()`. */
+  getState(aspect?: number): CameraState;
+  /** Alias for `setPose()`. */
+  setState(state?: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): void;
   attach(element: HTMLElement | HTMLCanvasElement, callbacks?: OrbitCameraCallbacks): void;
   detach(): void;
   dispose(): void;
@@ -336,7 +353,16 @@ export interface MountViewerOptions {
   ssgi?: boolean;
   ssr?: boolean;
   taa?: boolean;
-  shadows?: boolean;
+  /** Shadow rendering mode (`true`/`false` for CSM, `'vsm'` or VSM config object for Virtual Shadow Maps). */
+  shadows?: boolean | 'vsm' | Record<string, unknown>;
+  /** Global illumination mode (`'ddgi'` for toroidal cascaded DDGI, `'off'` to disable). */
+  gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
+  /** Runtime Virtual Texturing (RVT) for large procedural terrain/world blending. */
+  rvt?: boolean | Record<string, unknown>;
+  /** Atmosphere backend (`'planet'` for orbital Hillaire multi-scattering atmosphere from 0 m to 500+ km). */
+  atmosphere?: 'planet' | 'legacy' | Record<string, unknown>;
+  /** Hybrid compute software rasterization for micro-triangle meshlet clusters (`true`, `false`, or `'auto'`). */
+  swRaster?: boolean | 'auto' | Record<string, unknown>;
   pbrTexSize?: 128 | 256 | 512 | 1024 | 2048;
   pbrLayers?: readonly (string | number)[];
   preserveDrawingBuffer?: boolean;
@@ -416,6 +442,14 @@ export interface ViewerHandle extends SceneEdits {
   setTimeOfDay(hour: number, opts?: TimeOfDayOptions | null): ResolvedEnvironment | null;
   /** Configure live 3-cascade GPU JONSWAP/TMA iFFT ocean simulation (WebGPU; resolves `null` on fallback backends). */
   setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
+  /** Toggle toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options, WebGPU). */
+  setGI?(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config, WebGPU). */
+  setVsm?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Toggle Runtime Virtual Texturing (`true`/`false` or RVT config, WebGPU). */
+  setRvt?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Toggle orbital Hillaire planetary atmosphere (`true`/`false` or atmosphere parameters, WebGPU). */
+  setPlanetAtmosphere?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
   /** Bake a shore bathymetry distance/depth texture for breaking surf & shallow refraction (WebGPU; resolves `null` on fallbacks). */
   bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
   /** Return live GPU ocean spectrum/displacement/slope/foam/caustic/shore debug views (WebGPU; `null` on fallbacks). */
@@ -453,6 +487,19 @@ export interface ViewerHandle extends SceneEdits {
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array | null;
   hasValidPrevDepth(): boolean;
+  /** Return the active 64-bit sector-quantized floating-origin controller (WebGPU; `null` on fallback backends). */
+  getFloatingOrigin(): FloatingOrigin64 | null;
+  /** Return active Huge Worlds v1.4 subsystem handles and enable flags (`null` on fallback backends). */
+  getWorldSubsystems(): {
+    ddgi: unknown;
+    vsm: unknown;
+    rvt: unknown;
+    planetAtmo: unknown;
+    ddgiActive: boolean;
+    vsmActive: boolean;
+    rvtActive: boolean;
+    planetAtmoActive: boolean;
+  } | null;
   getMainSceneBindGroupLayout(): GPUBindGroupLayout | null;
   getMainSceneBindGroup(): GPUBindGroup | null;
   getFrameBuffer(): GPUBuffer | null;

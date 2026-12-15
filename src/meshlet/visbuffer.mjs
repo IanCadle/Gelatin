@@ -3,7 +3,7 @@
 // 100% Baseline WebGPU 1.0 legal: <= 8 total storage buffers/stage (via packed ByteAddressBuffer slabs),
 // <= 16 sampled textures/stage, zero illegal STORAGE_BINDING formats (rg16float MVs via RENDER_ATTACHMENT).
 
-import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL } from '../gpu/pbr-include.mjs';
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
 
 export const VISBUF_FORMAT = 'r32uint';
 export const VISBUF_MOTION_FORMAT = 'rg16float';
@@ -600,6 +600,7 @@ export function createVisBufferController({
   renderer,
   fieldWgsl = null,
   cullMode = 'back',
+  swRaster = false,
   getResources,
   getMaterialBins,
   getDrawParams,
@@ -667,10 +668,44 @@ export function createVisBufferController({
 
   let rasterPipe = null, classifyPipe = null;
   let resLayout = null, resMrtMod = null, resColMod = null, resDirectMod = null, resDirectSkyMod = null;
-  let resolveMrtPipe = null, resolveColorPipe = null;
-  let resolveSingleMrtPipe = null, resolveSingleColorPipe = null;
+  let cachedDdgiWgsl = '';
   const directPipes = new Map();
-  const resConsts = { G4_TRIPLANAR: 0 };
+  let swRasterizer = null, swLoading = null, swPixelThresholdPx = 0;
+
+  const ensureSwRaster = () => {
+    if (!swRaster || disposed || swRasterizer || swLoading) return swLoading ?? Promise.resolve(swRasterizer);
+    const swCfg = typeof swRaster === 'object' && swRaster !== null ? swRaster : {};
+    swLoading = import('./sw-raster.mjs').then((m) => {
+      if (disposed) return null;
+      const thresh = m.resolveSwPixelThreshold(renderer, {
+        ...swCfg,
+        swPixelThresholdPx: swCfg.pixelThreshold ?? swCfg.swPixelThresholdPx,
+      });
+      swPixelThresholdPx = thresh;
+      swRasterizer = new m.SwVisRasterizer(device, {
+        width: width > 0 ? width : 0,
+        height: height > 0 ? height : 0,
+        pixelThresholdPx: thresh,
+        doubleSided: cullMode === 'none',
+        hwEarlyZ: swCfg.hwEarlyZ !== false,
+        hitQueueMultiplier: swCfg.maxHitsMultiplier ?? swCfg.hitQueueMultiplier,
+      });
+      return swRasterizer;
+    }).catch(() => null);
+    return swLoading;
+  };
+  if (swRaster) ensureSwRaster();
+
+  const syncDdgiModuleCache = () => {
+    const dg = renderer?.getDdgiWgsl?.() || '';
+    if (dg !== cachedDdgiWgsl) {
+      cachedDdgiWgsl = dg;
+      resMrtMod = resColMod = resDirectMod = resDirectSkyMod = null;
+      directPipes.clear();
+      hdrResolvePipes.clear();
+    }
+  };
+  const makeResolveMod = (code) => device.createShaderModule({ code: cachedDdgiWgsl ? injectDdgiWgsl(code, cachedDdgiWgsl) : code });
 
   if (typeof device.createShaderModule === 'function' && typeof device.createPipelineLayout === 'function') {
     const rMod = device.createShaderModule({ code: rasterCode });
@@ -707,6 +742,7 @@ export function createVisBufferController({
   // depthMode: 0 = no depth attachment, 1 = depth-equal binned material key, 2 = read-only reversed-Z sky Early-Z rejection (0.0 < depth_buf)
   const getHdrResolvePipe = (useMrt, depthMode) => {
     if (!resLayout) return null;
+    syncDdgiModuleCache();
     const { bits, constants } = directConstants();
     const key = `${useMrt ? 1 : 0}:${depthMode}:${bits}`;
     let p = hdrResolvePipes.get(key);
@@ -717,8 +753,8 @@ export function createVisBufferController({
           ? { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less' }
           : null;
       const mod = useMrt
-        ? (resMrtMod ??= device.createShaderModule({ code: resolveMrtCode }))
-        : (resColMod ??= device.createShaderModule({ code: resolveColorCode }));
+        ? (resMrtMod ??= makeResolveMod(resolveMrtCode))
+        : (resColMod ??= makeResolveMod(resolveColorCode));
       const targets = useMrt
         ? [{ format: 'rgba16float' }, { format: VISBUF_NORMAL_FORMAT }, { format: VISBUF_MOTION_FORMAT }]
         : [{ format: 'rgba16float' }];
@@ -754,11 +790,12 @@ export function createVisBufferController({
     const hasSss = mt ? Boolean(mt.hasSss) : true;
     const hasTriplanar = mt ? Boolean(mt.hasTriplanar) : false;
     const hasViews = Boolean(renderer?.aovMode);
+    const hasDdgi = Boolean(renderer?.ddgiEnabled);
     const bits = (isStudio ? 1 : 0) | (hasSky ? 2 : 0) | (hasBoxes ? 4 : 0) | (hasHdri ? 8 : 0)
       | (hasClouds ? 16 : 0) | (hasFog ? 32 : 0) | (hasShadow ? 64 : 0) | (hasPictures ? 128 : 0)
       | (hasCoat ? 256 : 0) | (hasAniso ? 512 : 0) | (hasSss ? 1024 : 0)
       | (hasLamps ? 2048 : 0) | (hasManyLamps ? 4096 : 0) | (hasLampShadows ? 8192 : 0) | (hasTriplanar ? 16384 : 0)
-      | (hasViews ? 32768 : 0);
+      | (hasViews ? 32768 : 0) | (hasDdgi ? 65536 : 0);
     return {
       bits,
       constants: {
@@ -778,18 +815,20 @@ export function createVisBufferController({
         G4_SSS: hasSss ? 1 : 0,
         G4_VIEWS: hasViews ? 1 : 0,
         G4_TRIPLANAR: hasTriplanar ? 1 : 0,
+        G4_DDGI: hasDdgi ? 1 : 0,
       },
     };
   };
   const getDirectPipe = (format, drawSky) => {
     if (!resLayout) return null;
+    syncDdgiModuleCache();
     const { bits, constants } = directConstants();
     const key = `${format}:${drawSky ? 1 : 0}:${bits}`;
     let p = directPipes.get(key);
     if (!p) {
       const mod = drawSky
-        ? (resDirectSkyMod ??= device.createShaderModule({ code: resolveDirectSkyCode }))
-        : (resDirectMod ??= device.createShaderModule({ code: resolveDirectCode }));
+        ? (resDirectSkyMod ??= makeResolveMod(resolveDirectSkyCode))
+        : (resDirectMod ??= makeResolveMod(resolveDirectCode));
       p = makeRenderPipe({
         layout: resLayout,
         vertex: { module: mod, entryPoint: 'vs_visbuf_resolve' },
@@ -814,6 +853,7 @@ export function createVisBufferController({
   let cachedRBg = null, cachedRKey = null;
   let cachedCBg = null, cachedCKey = null;
   let cachedResBg = null, cachedResKey = null;
+  let lastActiveVisList = null;
   let lastUniKey = '';
   const resetBindGroupCache = () => {
     cachedRBg = cachedRKey = cachedCBg = cachedCKey = cachedResBg = cachedResKey = null;
@@ -834,10 +874,11 @@ export function createVisBufferController({
       width = tw; height = th;
       visTex = device.createTexture({ size: [tw, th, 1], format: VISBUF_FORMAT, usage: R });
       visView = visTex.createView();
+      swRasterizer?.resize?.(tw, th);
       resetBindGroupCache();
     }
     if (wantVisDepth && !visDepthTex) {
-      visDepthTex = device.createTexture({ size: [tw, th, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      visDepthTex = device.createTexture({ size: [tw, th, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       visDepthView = visDepthTex.createView();
     }
     if (wantMatDepth && !matDepthTex) {
@@ -902,6 +943,35 @@ export function createVisBufferController({
 
     const rasterDepthView = useSceneDepth ? targets.depthView : visDepthView;
     const clearDepth = Boolean(!useSceneDepth || targets.clearDepthFirst || ctx.clearDepth);
+    const frameBuf = targets.frameUniformBuffer ?? ctx.frameUniformBuffer ?? renderer?.getFrameBuffer?.();
+    const maxVisClusters = res.maxVisClusters ?? (res.visList?.size ? (res.visList.size >>> 3) : 65536);
+
+    // Hybrid SW+HW split: partition sub-threshold micro-clusters downward into SW tail of splitVisList!
+    let activeVisList = res.visList;
+    let activeDrawIndirect = res.drawIndirect;
+    let didSplit = false;
+    if (swRasterizer && rasterDepthView && frameBuf && !(ctx.swClusterCount > 0)) {
+      const split = swRasterizer.encodeSplitPass(encoder, {
+        frameBuffer: frameBuf,
+        geomSlabBuffer: res.geomSlab,
+        dynSlabBuffer: res.dynSlab,
+        srcVisListBuffer: res.visList,
+        srcDrawIndirectBuffer: res.drawIndirect,
+        width: tw,
+        height: th,
+        geomOff: [res.qVertWordOff, res.mVertWordOff, res.mTriWordOff, res.descWordOff],
+        dynOff: [res.instWordOff, res.prevInstWordOff, res.infoWordOff, maxVisClusters],
+        maxVisClusters,
+        maxInputClusters: res.maxInputClusters ?? maxVisClusters,
+      });
+      if (split) {
+        activeVisList = split.visListBuffer;
+        activeDrawIndirect = split.hwDrawIndirectBuffer;
+        didSplit = true;
+      }
+    }
+    lastActiveVisList = activeVisList;
+
     const pass = encoder.beginRenderPass({
       colorAttachments: [{ view: visView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
       ...(rasterDepthView ? {
@@ -914,23 +984,42 @@ export function createVisBufferController({
       } : {}),
     });
     if (rasterPipe) pass.setPipeline?.(rasterPipe);
-    if (!cachedRBg || cachedRKey[0] !== res.geomSlab || cachedRKey[1] !== res.dynSlab || cachedRKey[2] !== res.visList) {
-      cachedRKey = [res.geomSlab, res.dynSlab, res.visList];
+    if (!cachedRBg || cachedRKey[0] !== res.geomSlab || cachedRKey[1] !== res.dynSlab || cachedRKey[2] !== activeVisList) {
+      cachedRKey = [res.geomSlab, res.dynSlab, activeVisList];
       cachedRBg = device.createBindGroup({
         layout: rasterLayout,
         entries: [
           { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
           { binding: 1, resource: { buffer: res.geomSlab } },
           { binding: 2, resource: { buffer: res.dynSlab } },
-          { binding: 3, resource: { buffer: res.visList } },
+          { binding: 3, resource: { buffer: activeVisList } },
         ],
       });
     }
     const frameBg = targets.mainSceneBindGroup ?? ctx.mainSceneBindGroup ?? ctx.frameBindGroup;
     if (frameBg) pass.setBindGroup?.(0, frameBg);
     pass.setBindGroup?.(1, cachedRBg);
-    pass.drawIndirect?.(res.drawIndirect, 0);
+    pass.drawIndirect?.(activeDrawIndirect, 0);
     pass.end?.();
+
+    // Hybrid SW micro-triangle compute rasterizer + 16x16 tile merge into the unified visTex + depthTex!
+    if (swRasterizer && rasterDepthView && frameBuf && (didSplit || ctx.swClusterCount > 0 || ctx.indirectSwDispatch)) {
+      swRasterizer.encodePasses(encoder, {
+        frameBuffer: frameBuf,
+        geomSlabBuffer: res.geomSlab,
+        dynSlabBuffer: res.dynSlab,
+        visListBuffer: activeVisList,
+        visTexView: visView,
+        visDepthTexView: rasterDepthView,
+        width: tw,
+        height: th,
+        geomOff: [res.qVertWordOff, res.mVertWordOff, res.mTriWordOff, res.descWordOff],
+        dynOff: [res.instWordOff, res.prevInstWordOff, res.infoWordOff, maxVisClusters],
+        maxVisClusters,
+        swClusterCount: ctx.swClusterCount | 0,
+        indirectDepthDispatch: Boolean(didSplit || ctx.indirectSwDispatch),
+      });
+    }
     return true;
   };
 
@@ -945,15 +1034,16 @@ export function createVisBufferController({
     const colorView = targets.isDirectSwapchain ? (targets.swapView ?? targets.colorView ?? ctx.colorView) : (targets.colorView ?? ctx.colorView);
     if (!colorView) return true;
 
-    if (!cachedResBg || cachedResKey[0] !== visView || cachedResKey[1] !== res.geomSlab || cachedResKey[2] !== res.dynSlab || cachedResKey[3] !== res.visList || cachedResKey[4] !== res.ownAlbedoView || cachedResKey[5] !== res.ownNormalView || cachedResKey[6] !== res.ownOrmView) {
-      cachedResKey = [visView, res.geomSlab, res.dynSlab, res.visList, res.ownAlbedoView, res.ownNormalView, res.ownOrmView];
+    const resolveVisList = lastActiveVisList ?? res.visList;
+    if (!cachedResBg || cachedResKey[0] !== visView || cachedResKey[1] !== res.geomSlab || cachedResKey[2] !== res.dynSlab || cachedResKey[3] !== resolveVisList || cachedResKey[4] !== res.ownAlbedoView || cachedResKey[5] !== res.ownNormalView || cachedResKey[6] !== res.ownOrmView) {
+      cachedResKey = [visView, res.geomSlab, res.dynSlab, resolveVisList, res.ownAlbedoView, res.ownNormalView, res.ownOrmView];
       cachedResBg = device.createBindGroup({
         layout: resolveLayout,
         entries: [
           { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
           { binding: 1, resource: { buffer: res.geomSlab } },
           { binding: 2, resource: { buffer: res.dynSlab } },
-          { binding: 3, resource: { buffer: res.visList } },
+          { binding: 3, resource: { buffer: resolveVisList } },
           { binding: 4, resource: visView },
           { binding: 5, resource: res.ownAlbedoView },
           { binding: 6, resource: res.ownNormalView },
@@ -1022,14 +1112,14 @@ export function createVisBufferController({
     });
     const cPipe = getClassifyPipe();
     if (cPipe) cPass.setPipeline?.(cPipe);
-    if (!cachedCBg || cachedCKey[0] !== visView || cachedCKey[1] !== res.dynSlab || cachedCKey[2] !== res.visList) {
-      cachedCKey = [visView, res.dynSlab, res.visList];
+    if (!cachedCBg || cachedCKey[0] !== visView || cachedCKey[1] !== res.dynSlab || cachedCKey[2] !== resolveVisList) {
+      cachedCKey = [visView, res.dynSlab, resolveVisList];
       cachedCBg = device.createBindGroup({
         layout: classifyLayout,
         entries: [
           { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
           { binding: 1, resource: { buffer: res.dynSlab } },
-          { binding: 2, resource: { buffer: res.visList } },
+          { binding: 2, resource: { buffer: resolveVisList } },
           { binding: 3, resource: visView },
         ],
       });
@@ -1069,6 +1159,8 @@ export function createVisBufferController({
     resetBindGroupCache();
     directPipes.clear();
     hdrResolvePipes.clear();
+    swRasterizer?.dispose?.();
+    swRasterizer = null;
     visTex?.destroy?.();
     visDepthTex?.destroy?.();
     matDepthTex?.destroy?.();
@@ -1085,7 +1177,11 @@ export function createVisBufferController({
     supportsDirectSwapchain: true,
     resolveDrawsSky: !fieldWgsl,
     maxStorageBuffersPerStage: 8,
-    maxSampledTexturesPerStage: 14,
+    get maxSampledTexturesPerStage() { return renderer?.ddgiEnabled ? 16 : 14; },
+    get swRasterActive() { return Boolean(swRasterizer && !disposed); },
+    get swPixelThresholdPx() { return swPixelThresholdPx; },
+    getSwRasterizer() { return swRasterizer; },
+    whenSwReady() { return swLoading ?? Promise.resolve(swRasterizer); },
     // WebGpuCinemaRenderer #45 & #102 VisBuffer Provider Contract (+ backward aliases)
     enabled() { return active && !disposed; },
     isActive() { return active && !disposed; },

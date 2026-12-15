@@ -21,8 +21,8 @@ use core::arch::wasm32::*;
 
 gelatin_abi::wasm_no_std_runtime!();
 
-/// prim, combine, pos (3), inverse rotation by rows (9), params (3), smooth k.
-pub const OP_STRIDE: usize = 18;
+/// prim, combine, pos (3), inverse rotation by rows (9), params (3), smoothK, round, mirrorMask, shell.
+pub const OP_STRIDE: usize = 21;
 
 const CUBE_EDGES: [[usize; 2]; 12] = [
     [0, 1], [2, 3], [4, 5], [6, 7], // 0..3: X
@@ -153,17 +153,22 @@ fn smin(a: f32, b: f32, k: f32) -> f32 {
 
 #[inline(always)]
 fn eval_prim(op: &[f32], p: [f32; 3]) -> f32 {
-    let dx = p[0] - op[2];
-    let dy = p[1] - op[3];
-    let dz = p[2] - op[4];
+    let mirror_mask = op[19] as i32;
+    let mx = if (mirror_mask & 1) != 0 { abs_f32(p[0]) } else { p[0] };
+    let my = if (mirror_mask & 2) != 0 { abs_f32(p[1]) } else { p[1] };
+    let mz = if (mirror_mask & 4) != 0 { abs_f32(p[2]) } else { p[2] };
+    let dx = mx - op[2];
+    let dy = my - op[3];
+    let dz = mz - op[4];
     let qx = (op[5] * dx + op[6] * dy) + op[7] * dz;
     let qy = (op[8] * dx + op[9] * dy) + op[10] * dz;
     let qz = (op[11] * dx + op[12] * dy) + op[13] * dz;
+
     let a = op[14];
     let b = op[15];
     let c = op[16];
 
-    match op[0] as i32 {
+    let mut d = match op[0] as i32 {
         0 => sqrt_f32((qx * qx + qy * qy) + qz * qz) - a,
         1 => {
             let ex = abs_f32(qx) - a;
@@ -185,11 +190,66 @@ fn eval_prim(op: &[f32], p: [f32; 3]) -> f32 {
             let ring = sqrt_f32(qx * qx + qz * qz) - a;
             sqrt_f32(ring * ring + qy * qy) - b
         }
-        _ => {
+        4 => {
             let cy = qy - qy.clamp(-b, b);
             sqrt_f32((qx * qx + cy * cy) + qz * qz) - a
         }
+        5 => {
+            // ellipsoid [rx, ry, rz] (IQ bound-safe with origin guard)
+            let px = qx / a;
+            let py = qy / b;
+            let pz = qz / c;
+            let k0 = sqrt_f32((px * px + py * py) + pz * pz);
+            let rx2 = px / a;
+            let ry2 = py / b;
+            let rz2 = pz / c;
+            let k1 = sqrt_f32((rx2 * rx2 + ry2 * ry2) + rz2 * rz2);
+            if k1 < 1e-8 {
+                -(a.min(b.min(c)))
+            } else {
+                (k0 * (k0 - 1.0)) / k1
+            }
+        }
+        6 => {
+            // cappedCone [rBot, rTop, halfHeight] along +Y (IQ exact)
+            let qr = sqrt_f32(qx * qx + qz * qz);
+            let k1x = b;
+            let k1y = c;
+            let k2x = b - a;
+            let k2y = 2.0 * c;
+            let r_cap = if qy < 0.0 { a } else { b };
+            let cax = qr - qr.min(r_cap);
+            let cay = abs_f32(qy) - c;
+            let k2_dot = k2x * k2x + k2y * k2y;
+            let t = (((k1x - qr) * k2x + (k1y - qy) * k2y) / k2_dot).clamp(0.0, 1.0);
+            let cbx = (qr - k1x) + k2x * t;
+            let cby = (qy - k1y) + k2y * t;
+            let ca2 = cax * cax + cay * cay;
+            let cb2 = cbx * cbx + cby * cby;
+            let dist = sqrt_f32(ca2.min(cb2));
+            if cbx < 0.0 && cay < 0.0 { -dist } else { dist }
+        }
+        _ => {
+            // 7: roundBox [halfWidth, halfHeight, halfDepth] + round
+            let rr = op[18].min(a.min(b.min(c)));
+            let bx = (a - rr).max(0.0);
+            let by = (b - rr).max(0.0);
+            let bz = (c - rr).max(0.0);
+            let ex = abs_f32(qx) - bx;
+            let ey = abs_f32(qy) - by;
+            let ez = abs_f32(qz) - bz;
+            let ox = ex.max(0.0);
+            let oy = ey.max(0.0);
+            let oz = ez.max(0.0);
+            (sqrt_f32((ox * ox + oy * oy) + oz * oz) + ex.max(ey).max(ez).min(0.0)) - rr
+        }
+    };
+
+    let shell = op[20];
+    if shell > 0.0 {
+        d = abs_f32(d) - shell;
     }
+    d
 }
 
 fn eval_sdf(ops: &[f32], bounds_half: f32, p: [f32; 3]) -> f32 {
@@ -226,9 +286,13 @@ unsafe fn eval_sdf_x4(ops: &[f32], bounds_half: f32, px: v128, py: f32, pz: f32)
 
     let mut field = v_zero;
     for (idx, op) in ops.chunks_exact(OP_STRIDE).enumerate() {
-        let dx = f32x4_sub(px, f32x4_splat(op[2]));
-        let dy = f32x4_sub(v_py, f32x4_splat(op[3]));
-        let dz = f32x4_sub(v_pz, f32x4_splat(op[4]));
+        let mirror_mask = op[19] as i32;
+        let mx = if (mirror_mask & 1) != 0 { f32x4_abs(px) } else { px };
+        let my = if (mirror_mask & 2) != 0 { f32x4_abs(v_py) } else { v_py };
+        let mz = if (mirror_mask & 4) != 0 { f32x4_abs(v_pz) } else { v_pz };
+        let dx = f32x4_sub(mx, f32x4_splat(op[2]));
+        let dy = f32x4_sub(my, f32x4_splat(op[3]));
+        let dz = f32x4_sub(mz, f32x4_splat(op[4]));
         let qx = f32x4_add(
             f32x4_add(f32x4_mul(f32x4_splat(op[5]), dx), f32x4_mul(f32x4_splat(op[6]), dy)),
             f32x4_mul(f32x4_splat(op[7]), dz),
@@ -241,11 +305,12 @@ unsafe fn eval_sdf_x4(ops: &[f32], bounds_half: f32, px: v128, py: f32, pz: f32)
             f32x4_add(f32x4_mul(f32x4_splat(op[11]), dx), f32x4_mul(f32x4_splat(op[12]), dy)),
             f32x4_mul(f32x4_splat(op[13]), dz),
         );
+
         let va = f32x4_splat(op[14]);
         let vb = f32x4_splat(op[15]);
         let vc = f32x4_splat(op[16]);
 
-        let d = match op[0] as i32 {
+        let mut d = match op[0] as i32 {
             0 => f32x4_sub(
                 f32x4_sqrt(f32x4_add(
                     f32x4_add(f32x4_mul(qx, qx), f32x4_mul(qy, qy)),
@@ -281,7 +346,7 @@ unsafe fn eval_sdf_x4(ops: &[f32], bounds_half: f32, px: v128, py: f32, pz: f32)
                 let ring = f32x4_sub(f32x4_sqrt(f32x4_add(f32x4_mul(qx, qx), f32x4_mul(qz, qz))), va);
                 f32x4_sub(f32x4_sqrt(f32x4_add(f32x4_mul(ring, ring), f32x4_mul(qy, qy))), vb)
             }
-            _ => {
+            4 => {
                 let neg_b = f32x4_neg(vb);
                 let cy = f32x4_sub(qy, f32x4_min(f32x4_max(qy, neg_b), vb));
                 f32x4_sub(
@@ -292,7 +357,75 @@ unsafe fn eval_sdf_x4(ops: &[f32], bounds_half: f32, px: v128, py: f32, pz: f32)
                     va,
                 )
             }
+            5 => {
+                let v_eps = f32x4_splat(1e-8);
+                let v_one = f32x4_splat(1.0);
+                let p_x = f32x4_div(qx, va);
+                let p_y = f32x4_div(qy, vb);
+                let p_z = f32x4_div(qz, vc);
+                let k0 = f32x4_sqrt(f32x4_add(
+                    f32x4_add(f32x4_mul(p_x, p_x), f32x4_mul(p_y, p_y)),
+                    f32x4_mul(p_z, p_z),
+                ));
+                let r_x = f32x4_div(p_x, va);
+                let r_y = f32x4_div(p_y, vb);
+                let r_z = f32x4_div(p_z, vc);
+                let k1 = f32x4_sqrt(f32x4_add(
+                    f32x4_add(f32x4_mul(r_x, r_x), f32x4_mul(r_y, r_y)),
+                    f32x4_mul(r_z, r_z),
+                ));
+                let safe_k1 = f32x4_max(k1, v_eps);
+                let d_eval = f32x4_div(f32x4_mul(k0, f32x4_sub(k0, v_one)), safe_k1);
+                let d_org = f32x4_splat(-(op[14].min(op[15].min(op[16]))));
+                v128_bitselect(d_org, d_eval, f32x4_lt(k1, v_eps))
+            }
+            6 => {
+                let v_one = f32x4_splat(1.0);
+                let qr = f32x4_sqrt(f32x4_add(f32x4_mul(qx, qx), f32x4_mul(qz, qz)));
+                let k2x = f32x4_splat(op[15] - op[14]);
+                let k2y = f32x4_splat(2.0 * op[16]);
+                let k2_dot = f32x4_splat((op[15] - op[14]) * (op[15] - op[14]) + (2.0 * op[16]) * (2.0 * op[16]));
+                let r_cap = v128_bitselect(va, vb, f32x4_lt(qy, v_zero));
+                let cax = f32x4_sub(qr, f32x4_min(qr, r_cap));
+                let cay = f32x4_sub(f32x4_abs(qy), vc);
+                let t_num = f32x4_add(
+                    f32x4_mul(f32x4_sub(vb, qr), k2x),
+                    f32x4_mul(f32x4_sub(vc, qy), k2y),
+                );
+                let t = f32x4_min(f32x4_max(f32x4_div(t_num, k2_dot), v_zero), v_one);
+                let cbx = f32x4_add(f32x4_sub(qr, vb), f32x4_mul(k2x, t));
+                let cby = f32x4_add(f32x4_sub(qy, vc), f32x4_mul(k2y, t));
+                let ca2 = f32x4_add(f32x4_mul(cax, cax), f32x4_mul(cay, cay));
+                let cb2 = f32x4_add(f32x4_mul(cbx, cbx), f32x4_mul(cby, cby));
+                let dist = f32x4_sqrt(f32x4_min(ca2, cb2));
+                let inside = v128_and(f32x4_lt(cbx, v_zero), f32x4_lt(cay, v_zero));
+                v128_bitselect(f32x4_neg(dist), dist, inside)
+            }
+            _ => {
+                let rr_s = op[18].min(op[14].min(op[15].min(op[16])));
+                let vrr = f32x4_splat(rr_s);
+                let vbx = f32x4_splat((op[14] - rr_s).max(0.0));
+                let vby = f32x4_splat((op[15] - rr_s).max(0.0));
+                let vbz = f32x4_splat((op[16] - rr_s).max(0.0));
+                let ex = f32x4_sub(f32x4_abs(qx), vbx);
+                let ey = f32x4_sub(f32x4_abs(qy), vby);
+                let ez = f32x4_sub(f32x4_abs(qz), vbz);
+                let ox = f32x4_max(ex, v_zero);
+                let oy = f32x4_max(ey, v_zero);
+                let oz = f32x4_max(ez, v_zero);
+                let out_d = f32x4_sqrt(f32x4_add(
+                    f32x4_add(f32x4_mul(ox, ox), f32x4_mul(oy, oy)),
+                    f32x4_mul(oz, oz),
+                ));
+                let in_d = f32x4_min(f32x4_max(f32x4_max(ex, ey), ez), v_zero);
+                f32x4_sub(f32x4_add(out_d, in_d), vrr)
+            }
         };
+
+        let shell = op[20];
+        if shell > 0.0 {
+            d = f32x4_sub(f32x4_abs(d), f32x4_splat(shell));
+        }
 
         if idx == 0 {
             field = d;
@@ -358,15 +491,18 @@ fn solve_sym3(
     let c12 = a01 * a02 - a00 * a12;
     let c22 = a00 * a11 - a01 * a01;
     let det = (a00 * c00 + a01 * c01) + a02 * c02;
-    if abs_f32(det) <= 1e-12 {
+    if !det.is_finite() || abs_f32(det) <= 1e-12 {
         return [0.0, 0.0, 0.0];
     }
     let inv = 1.0 / det;
-    [
-        ((c00 * b0 + c01 * b1) + c02 * b2) * inv,
-        ((c01 * b0 + c11 * b1) + c12 * b2) * inv,
-        ((c02 * b0 + c12 * b1) + c22 * b2) * inv,
-    ]
+    let sx = ((c00 * b0 + c01 * b1) + c02 * b2) * inv;
+    let sy = ((c01 * b0 + c11 * b1) + c12 * b2) * inv;
+    let sz = ((c02 * b0 + c12 * b1) + c22 * b2) * inv;
+    if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+        [sx, sy, sz]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
 }
 
 /// In-WASM `settle_normals` matching `src/geom/sdf-mesh.mjs` `settleNormals` in exact f32 math.
@@ -524,7 +660,7 @@ fn unite(parent: &mut [u8; 12], a: usize, b: usize) {
 /// Returns vertex count (`0` on failure or empty surface).
 #[no_mangle]
 pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -> u32 {
-    if !(4..=96).contains(&res)
+    if !(4..=192).contains(&res)
         || !is_finite_pos(bounds_half)
         || !(1..=MAX_SDF_OPS).contains(&op_count)
     {
@@ -575,7 +711,7 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
                 let hx = ((x1 - x0) as f32) * 0.5 * step;
                 let half_diag = sqrt_f32((hx * hx + hy * hy) + hz * hz);
                 let d_center = eval_sdf(&ops_copy, bounds_half, [cx, cy, cz]);
-                let margin_cull = half_diag + step * 1.5;
+                let margin_cull = half_diag * 1.12 + step * 1.5;
                 if abs_f32(d_center) > margin_cull {
                     continue;
                 }
@@ -786,7 +922,12 @@ pub extern "C" fn sdf_grid_mesh(res: usize, bounds_half: f32, op_count: usize) -
                                     }
                                     let a = CUBE_EDGES[e][0];
                                     let b = CUBE_EDGES[e][1];
-                                    let t = (fc[a] / (fc[a] - fc[b])).clamp(0.0, 1.0);
+                                    let denom = fc[a] - fc[b];
+                                    let t = if abs_f32(denom) > 1e-12 {
+                                        (fc[a] / denom).clamp(0.0, 1.0)
+                                    } else {
+                                        0.5
+                                    };
                                     let oa = CORNER_OFFSETS[a];
                                     let ob = CORNER_OFFSETS[b];
                                     let px = wx0 + (oa[0] + (ob[0] - oa[0]) * t) * step;

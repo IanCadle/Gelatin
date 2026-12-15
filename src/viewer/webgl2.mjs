@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
-import { AOV_MODES, clamp, ENV_MODES, mat4, normalizeLight, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { AOV_MODES, applyCameraRoll, clamp, ENV_MODES, frustumFromViewProj, mat4, normalizeLight, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 import { writePose } from '../gpu/live-scene.mjs';
 import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
@@ -213,9 +213,10 @@ const FS_SHADOW = `void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;}`;
 const FS_PICK = `layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid);}`;
 const VS_SKY = `#version 300 es
 out vec2 n;void main(){n=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(n,1.,1.);}`;
-const FS_SKY = `in vec2 n;out vec4 fc;uniform int A;uniform vec2 px;uniform mat4 LM;uniform vec3 ST;
+const FS_SKY = `in vec2 n;out vec4 fc;uniform int A;uniform vec2 px;uniform mat4 LM,IVP;uniform vec3 ST;
 void main(){if(A!=0){fc=vec4(A==6?vec3(0.):A==7?vec3(.03,.04,.06):A==1?vec3(.151,.172,.205):vec3(.02,.025,.035),1.);return;}
-vec3 d=E[14].w>.5?cross(E[15].xyz,E[14].xyz):cross(E[15].xyz,E[14].xyz)+E[14].xyz*(n.x*px.x)+E[15].xyz*(n.y*px.y);
+vec4 q=IVP*vec4(n,0.,1.);
+vec3 d=E[14].w>.5?cross(E[15].xyz,E[14].xyz):(q.xyz/max(q.w,1e-12));
 fc=show(H[0].w>1.5?max(hSmp(d,0.),vec3(0.)):sky(d,true),1.);}`;
 
 const vsShadow = (mode, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;
@@ -406,11 +407,22 @@ function packVerts(mesh) {
 }
 
 function frustumGl(vp, out) {
-  for (let i = 0; i < 6; i++) {
-    const r = i >> 1, s = i & 1 ? -1 : 1;
-    const a = vp[3] + s * vp[r], b = vp[7] + s * vp[4 + r], c = vp[11] + s * vp[8 + r], d = vp[15] + s * vp[12 + r], l = Math.hypot(a, b, c) || 1;
-    out[i * 4] = a / l; out[i * 4 + 1] = b / l; out[i * 4 + 2] = c / l; out[i * 4 + 3] = d / l;
-  }
+  frustumFromViewProj(vp, { reversedZ: false, out });
+}
+
+function resolveGlCamera(cam, aspect, B) {
+  if (cam.view && cam.projGL && cam.viewProjGL) return cam;
+  const eye = cam.eye ?? cam.pos ?? cam.position ?? [0, 3, 10];
+  const target = cam.target ?? cam.lookAt ?? [0, 0, 0];
+  const rawUp = cam.up ?? [0, 1, 0];
+  const roll = Number.isFinite(cam.roll) ? cam.roll : 0;
+  const up = roll && !cam.view ? applyCameraRoll(eye, target, rawUp, roll) : rawUp;
+  const given = cam.fovY ?? cam.fov ?? 45, fovY = given > 3.2 ? (given * Math.PI) / 180 : given;
+  const near = cam.near ?? 0.05, far = cam.far ?? 1000;
+  const view = cam.view ?? mat4.lookAt(eye, target, up, B.cv);
+  const projGL = cam.projGL ?? mat4.perspectiveGL(fovY, aspect, near, far, B.cp, cam.principalOffset ?? null);
+  const viewProjGL = cam.viewProjGL ?? mat4.multiply(projGL, view, B.cvp);
+  return { ...cam, eye, target, up, fovY, near, far, view, projGL, viewProjGL };
 }
 
 function inFrustum(p, x, y, z, r) {
@@ -470,7 +482,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this._h = { src: null, opts: {}, seq: 0, ready: Promise.resolve(null), env: null };
     this._b = {
       fr: new Float32Array(24), fb: new Float32Array(104), lb: new Float32Array(4 + MAX_LT * 16),
-      rm: new Float32Array(16), rvp: new Float32Array(16), bd: new Float32Array(1024), sbd: new Float32Array(1024), culled: 0,
+      rm: new Float32Array(16), rvp: new Float32Array(16), ivp: new Float32Array(16), vr: new Float32Array(16),
+      cp: new Float32Array(16), cv: new Float32Array(16), cvp: new Float32Array(16),
+      bd: new Float32Array(1024), sbd: new Float32Array(1024), culled: 0,
       lsh: { mode: 0, idx: -1, m: new Float32Array(96), p: new Float32Array(16), v: new Float32Array(16) },
     };
     this._posCache = new WeakMap();
@@ -1210,9 +1224,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
   }
 
-  render(camera, time = 0, opts = {}) {
+  render(rawCamera, time = 0, opts = {}) {
     if (!this._live) return false;
     const gl = this.gl, s = this._s, B = this._b, started = performance.now(), aov = AOV_MODES[this.aovMode], sh = this.shadowSize > 0 ? this.environment.shadowStrength : 0;
+    const box = opts?.viewport?.length >= 4 ? opts.viewport : null;
+    const vw0 = box ? Math.max(1, Math.round(box[2])) : this.width, vh0 = box ? Math.max(1, Math.round(box[3])) : this.height;
+    const camera = resolveGlCamera(rawCamera, vw0 / Math.max(1, vh0), B);
     this._camera = camera; this._time = time; this._calls = B.culled = 0;
     const plan = s.planDirty || !s.plan ? this._rebuildPlan() : s.plan;
     const eye = camera.eye, rte = Math.hypot(eye[0], eye[1], eye[2]) > RTE_D ? [eye[0], eye[1], eye[2]] : null;
@@ -1339,8 +1356,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       bindTex(gl, s.st, s.hasS, UNITS.sm, s.dBlank.tex, null);
       bindTex(gl, s.st, s.hasS, UNITS.uLocSm, s.dBlank.tex, null);
     }
-    const box = opts?.viewport?.length >= 4 ? opts.viewport : null;
-    const vx = box ? Math.round(box[0]) : 0, vw = box ? Math.max(1, Math.round(box[2])) : this.width, vh = box ? Math.max(1, Math.round(box[3])) : this.height, vy = box ? this.height - Math.round(box[1]) - vh : 0;
+    const vx = box ? Math.round(box[0]) : 0, vw = vw0, vh = vh0, vy = box ? this.height - Math.round(box[1]) - vh : 0;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(vx, vy, vw, vh);
     if (box) { gl.enable(gl.SCISSOR_TEST); gl.scissor(vx, vy, vw, vh); } else gl.disable(gl.SCISSOR_TEST);
     gl.clear(opts?.clear !== false ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
@@ -1374,10 +1390,17 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
 
   _sky(f, cam, aspect) {
-    const gl = this.gl, s = this._s, p = this._prog('sky', false), half = Math.tan(cam.fovY / 2);
+    const gl = this.gl, s = this._s, B = this._b, p = this._prog('sky', false), half = Math.tan(cam.fovY / 2);
     useProg(gl, s.st, p.id);
     if (!p.uf) { if (p.at.E) gl.uniform4fv(p.at.E, f.e); if (p.at.H) gl.uniform4fv(p.at.H, f.h); }
     if (p.at.LM && f.sun) { gl.uniformMatrix4fv(p.at.LM, false, f.sun.matrix); gl.uniform3fv(p.at.ST, f.sun.shift); }
+    if (p.at.IVP) {
+      const v = cam.view, vr = B.vr;
+      vr.set(v); vr[12] = 0; vr[13] = 0; vr[14] = 0; vr[15] = 1;
+      mat4.multiply(cam.projGL, vr, B.ivp);
+      mat4.invert(B.ivp, B.ivp);
+      gl.uniformMatrix4fv(p.at.IVP, false, B.ivp);
+    }
     if (p.at.A) gl.uniform1i(p.at.A, f.aov);
     if (p.at.px) gl.uniform2f(p.at.px, half * aspect, half);
     if (p.at.uHdriMap) bindTex(gl, s.st, s.hasS, UNITS.uHdriMap, this._h.env?.tex ?? s.blank, this._h.env && !this._h.env.isRgbe ? this._samp(0, 1, true) : null);
@@ -1408,10 +1431,11 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   getTelemetry() { return Object.defineProperty(super.getTelemetry(), 'culledInstances', { value: this._b.culled, enumerable: false }); }
 
-  async pickAt(x, y, camera = this._camera) {
+  async pickAt(x, y, rawCamera = this._camera) {
     const [px, py] = this._pixel(x, y), blocked = this._blocked();
     if (blocked) return this._miss(px, py, blocked);
     const gl = this.gl, s = this._s, B = this._b;
+    const camera = resolveGlCamera(rawCamera, this.width / Math.max(1, this.height), B);
     resetState(s.st);
     if (!s.pk) {
       s.pk = this._target(1, 1, gl.RGBA32UI, gl.RGBA_INTEGER, gl.UNSIGNED_INT, gl.COLOR_ATTACHMENT0);

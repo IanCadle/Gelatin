@@ -20,10 +20,23 @@ const SHAPES = {
   cylinder: { params: { rTop: 0.5, rBot: 1, height: 3, segs: 48 }, mesh: () => geom.cylinder(0.5, 1, 3, 48), size: [2, 3, 2], volume: Math.PI * 3 * (1 + 0.5 + 0.25) / 3 },
   torus: { params: { majorR: 2, minorR: 0.5, majorSegs: 64, minorSegs: 32 }, mesh: () => geom.torus(2, 0.5, 64, 32), size: [5, 1, 5], volume: 2 * Math.PI ** 2 * 2 * 0.25 },
   plane: { params: { width: 4, depth: 6 }, mesh: () => geom.plane(4, 6), size: [4, 0, 6] },
+  panel: { params: { width: 3, height: 2, thickness: 0.4 }, mesh: () => geom.panel(3, 2, { thickness: 0.4 }), size: [3, 2, 0.4], volume: 2.4 },
   lathe: { params: { profile2D: [[0, 0], [1, 0], [1, 2], [0, 2]], segs: 48 }, mesh: () => geom.lathe([[0, 0], [1, 0], [1, 2], [0, 2]], 48), size: [2, 2, 2], volume: 2 * Math.PI },
   extrude2D: { params: { points2D: square, depth: 3 }, mesh: () => geom.extrude2D(square, 3), size: [2, 1, 3], volume: 6 },
   loftSpline: { params: { rings3D: [ring(0), ring(4)], capStart: true, capEnd: true }, mesh: () => geom.loftSpline([ring(0), ring(4)], { capStart: true, capEnd: true }), size: [2, 4, 2], volume: 16 },
   tubeSpline: { params: { pathPoints3D: [[0, 0, 0], [0, 5, 0]], radius: 0.25, radialSegs: 32 }, mesh: () => geom.tubeSpline([[0, 0, 0], [0, 5, 0]], 0.25, { radialSegs: 32 }), size: [0.5, 5, 0.5], volume: Math.PI * 0.0625 * 5 },
+  sweep: {
+    params: { profile2D: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]], pathPoints3D: [[0, 0, 0], [0, 4, 0]] },
+    mesh: () => geom.sweep([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]], [[0, 0, 0], [0, 4, 0]]),
+    size: [1, 4, 1],
+    volume: 4,
+  },
+  convexHull3D: {
+    params: { points: [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2]] },
+    mesh: () => geom.convexHull3D([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0], [0, 0, 2], [2, 0, 2], [2, 2, 2], [0, 2, 2]]),
+    size: [2, 2, 2],
+    volume: 8,
+  },
   involuteGear: { params: { teeth: 20, module: 0.1, thickness: 0.5, boreRadius: 0.3 }, mesh: () => geom.involuteGear({ teeth: 20, module: 0.1, thickness: 0.5, boreRadius: 0.3 }), size: [2.2, 0.5, 2.2] },
   sdfMesh: { params: { primitives: [{ prim: 'sphere', pos: [0, 0, 0], params: [1] }], bounds: [-1.5, -1.5, -1.5, 1.5, 1.5, 1.5], resolution: 32 }, mesh: () => geom.sdfMesh((x, y, z) => Math.hypot(x, y, z) - 1, { bounds: [-1.5, -1.5, -1.5, 1.5, 1.5, 1.5], resolution: 32 }), size: [2, 2, 2], volume: 4 / 3 * Math.PI },
   terrainMesh: { params: { heightfield: ramp, size: 20 }, mesh: () => geom.terrainMesh(ramp, null, null, { size: 20 }), size: [20, 4, 20] },
@@ -58,10 +71,10 @@ test('every shape function is in the table', () => {
   const tools = [
     'computeNormals', 'computeSurfaceDerivatives', 'computePrincipalCurvature',
     'mergeMeshes', 'sdfFromOps', 'transformMesh',
-    'validate', 'MeshBuilder', 'panel', 'grid', 'oceanClipmapGrid',
-    'extrude', 'sweep', 'samplePathFrames',
+    'validate', 'MeshBuilder', 'grid', 'oceanClipmapGrid',
+    'extrude', 'samplePathFrames',
     'polygonArea', 'pointInPolygon', 'offsetPolygon', 'clipPolygonByLine',
-    'convexHull3D', 'voronoiFracture',
+    'voronoiFracture',
   ];
   assert.deepEqual(Object.keys(geom).filter((k) => typeof geom[k] === 'function' && !SHAPES[k] && !tools.includes(k)), []);
   assert.equal(geom.extrude, geom.extrude2D);

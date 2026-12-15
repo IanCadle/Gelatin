@@ -616,3 +616,66 @@ forest.addScatter(
 );
 await mountViewer('#stage', forest, { autoFrame: true });
 ```
+
+### 38. Infinite procedural world (`@gelatin/engine/world` + `FieldGraph` vertex displacement)
+Import the Huge Worlds v1.4 subpath lazily from `@gelatin/engine/world` to pair Float64 `FloatingOrigin64` sector rebasing (`10,000 km` without Float32 jitter), frame-budgeted `createWorldStreamer`, Virtual Shadow Maps (`VirtualShadowMapSystem`), Runtime Virtual Texturing (`RuntimeVirtualTextureSystem`), orbital Hillaire atmosphere (`PlanetaryAtmosphereSystem`), and toroidal cascaded DDGI (`CascadedDdgiSystem`) alongside a `defineMaterial()` vertex-displacement graph using `Var` and TDR-bounded `Loop`. On WebGPU viewers, pass `{ gi: 'ddgi', shadows: 'vsm', rvt: true, atmosphere: 'planet', swRaster: 'auto' }` to `mountViewer` (or toggle at runtime with `setGI`, `setVsm`, `setRvt`, and `setPlanetAtmosphere`).
+```js
+import { createScene, defineMaterial, grid, mountViewer } from '@gelatin/engine';
+import {
+  CascadedDdgiSystem, createFloatingOrigin, createPlanetaryAtmosphereSystem,
+  createRuntimeVirtualTextureSystem, createWorldStreamer, VirtualShadowMapSystem,
+} from '@gelatin/engine/world';
+
+const origin = createFloatingOrigin({ sectorSize: 256, initialEye64: [10_000_000, 120, 0] });
+const vsm = new VirtualShadowMapSystem(null, { levels: 6 });
+const rvt = createRuntimeVirtualTextureSystem(null, { mipCount: 10 });
+const atmo = createPlanetaryAtmosphereSystem(null);
+const ddgi = new CascadedDdgiSystem(null, { nearSpacing: 2, farSpacing: 8 });
+
+const foliage = defineMaterial(({ pos, normal, time, Var, Loop, sin, color }) => {
+  const sway = Var(0);
+  Loop(2, ({ i }) => {
+    const freq = i.toFloat().add(1);
+    sway.addAssign(sin(pos.x.mul(freq).add(time.mul(1.8))).mul(0.04));
+  });
+  return {
+    positionOffset: normal.mul(sway),
+    maxDisplacement: 0.12,
+    color: color('#4d7c42'),
+    roughness: 0.72,
+  };
+}, { id: 'wind-foliage' });
+
+const worldScene = createScene({ preset: 'outdoor' });
+worldScene.addMaterial(foliage);
+const worldViewer = await mountViewer('#stage', worldScene, {
+  camera: { eye: [24, 18, 36], target: [0, 4, 0], fovDeg: 50 },
+});
+const streamer = createWorldStreamer(worldViewer, {
+  chunkSize: 64,
+  floatingOrigin: origin,
+  vsm,
+  rvt,
+  rings: [{ lod: 0, radiusChunks: 1, collider: true }],
+  generateChunk({ cx, cz, sizeMeters }) {
+    const mesh = grid(8, 8, (u, v) => {
+      const lx = u * sizeMeters, lz = v * sizeMeters;
+      return [lx, Math.sin((lx + cx * sizeMeters) * 0.04) * Math.cos((lz + cz * sizeMeters) * 0.04) * 3, lz];
+    });
+    return { mesh, byteLength: mesh.positions.byteLength };
+  },
+  onCommitChunk({ key, payload, relOrigin32 }) {
+    worldViewer.add({ id: key, mesh: payload.mesh, material: 'wind-foliage', transform: { pos: [relOrigin32[0], 0, relOrigin32[2]] } });
+    return key;
+  },
+  onEvictChunk({ handles }) { worldViewer.remove(String(handles)); },
+});
+streamer.update([10_000_000, 120, 0], [0, 0, -1]);
+await streamer.flushInFlight();
+streamer.update([10_000_000, 120, 0], [0, 0, -1]);
+vsm.update(origin.eye64, [0.4, 0.7, 0.5], origin.rteOrigin64);
+rvt.updateCamera(origin.eye64, origin.rteOrigin64);
+atmo.updatePlanetFrame({ eye64: origin.eye64, sunDir: [0.4, 0.7, 0.5] });
+ddgi.updateOrigin64(origin.eye64, origin.rteOrigin64);
+streamer.dispose();
+```

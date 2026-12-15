@@ -113,6 +113,16 @@ import {
 } from './emit-wgsl.mjs';
 import { emitGLSL } from './emit-glsl.mjs';
 import { emitJS, compileSdfCpu, evalGraphCpu, FIELD_JS_RUNTIME } from './emit-js.mjs';
+import {
+  MAX_LOOP_ITERATIONS,
+  VarExpr,
+  LoopIndexExpr,
+  createVertexFieldContext,
+  FIELD_VERTEX_STRUCTS_WGSL,
+  compileVertexField,
+  defineVertexMaterial,
+} from './vertex-control.mjs';
+import { buildDisplacedVertexWgsl } from './vertex-pass-wgsl.mjs';
 
 export {
   Expr,
@@ -229,6 +239,17 @@ export {
   serializeComputeGraph,
   deserializeComputeGraph,
 } from './compute-graph.mjs';
+
+export {
+  MAX_LOOP_ITERATIONS,
+  VarExpr,
+  LoopIndexExpr,
+  createVertexFieldContext,
+  FIELD_VERTEX_STRUCTS_WGSL,
+  compileVertexField,
+  defineVertexMaterial,
+  buildDisplacedVertexWgsl,
+};
 
 // --- std140 Uniform Buffer Layout & Packing (WebGPU / WebGL 2 UBO compatible) ---
 const STD140_SPEC = /* @__PURE__ */ Object.freeze({
@@ -675,6 +696,9 @@ export const field = /* @__PURE__ */ (() => {
     compile: compileField,
     compileMaterial,
     compileSdf: compileSdfCpu,
+    compileVertex: compileVertexField,
+    buildDisplacedVertexWgsl,
+    MAX_LOOP_ITERATIONS,
   };
   for (const [k, v] of Object.entries(props)) Object.defineProperty(build, k, { value: v, enumerable: true, configurable: true, writable: false });
   return build;
@@ -692,6 +716,53 @@ const REMOVED_SETTINGS = /* @__PURE__ */ (() => ({ ...REMOVED_MATERIAL_KEYS, ...
 const SETTING_KEYS = /* @__PURE__ */ (() => [...MATERIAL_KEYS].filter((k) => !Object.hasOwn(MATERIAL_CHANNELS, k) && !PAINT_KEYS.includes(k) && k !== 'sourceTag'))();
 const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold']))();
 
+const VERTEX_RESULT_KEYS = ['positionOffset', 'vertexNormal', 'maxDisplacement', 'displacementSpace'];
+
+function hashWgslStr(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys) {
+  const hasU = compiledVtx.usedUniforms.length > 0;
+  const has = (k) => surfaceKeys.has(k);
+  const parts = [
+    compiledVtx.wgsl.trim(),
+    FIELD_INPUT_STRUCT_WGSL,
+    `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n};`,
+  ];
+  if (hasU) {
+    parts.push('fn g4_default_uniforms() -> G4FieldUniforms {\n  return g4_default_vertex_uniforms();\n}');
+  }
+  const params = hasU ? 'inp: G4FieldInput, u: G4FieldUniforms' : 'inp: G4FieldInput';
+  if (compiledVtx.hasSurfaceStage) {
+    const call = hasU ? 'g4_eval_surface(vin, u)' : 'g4_eval_surface(vin)';
+    parts.push(
+      `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
+      `  let vin = G4FieldVertexIn(inp.pos, inp.normal, vec4<f32>(1.0, 0.0, 0.0, 1.0), inp.uv, inp.time, inp.time, 0.0, vec4<f32>(1.0));\n` +
+      `  let s = ${call};\n` +
+      `  return G4MaterialOut(\n` +
+      `    ${has('color') ? 's.color' : 'vec3<f32>(0.8, 0.8, 0.8)'},\n` +
+      `    ${has('roughness') ? 's.roughness' : '0.5'},\n` +
+      `    ${has('metallic') ? 's.metallic' : '0.0'},\n` +
+      `    ${has('height') ? 's.height' : '0.0'},\n` +
+      `    ${has('clearcoat') ? 's.clearcoat' : '0.0'},\n` +
+      `    ${has('emissive') ? 's.emissive' : 'vec3<f32>(0.0, 0.0, 0.0)'}\n` +
+      `  );\n}`
+    );
+  } else {
+    parts.push(
+      `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
+      `  return G4MaterialOut(vec3<f32>(0.8, 0.8, 0.8), 0.5, 0.0, 0.0, 0.0, vec3<f32>(0.0, 0.0, 0.0));\n}`
+    );
+  }
+  return parts.join('\n\n') + '\n';
+}
+
 export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts = {}) {
   let builderFn = builderOrName;
   let opts = maybeBuilderOrOpts;
@@ -702,19 +773,137 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   opts = opts || {};
   warnUnknownKeys(opts, OPTION_KEYS, 'defineMaterial options', REMOVED_SETTINGS);
 
-  const raw = invokeBuilder(builderFn);
-  if (!isMaterialOutput(raw) || !Object.keys(raw).length) {
+  let raw;
+  let vtxPreBuilt = null;
+  if (typeof builderFn === 'function') {
+    const built = createVertexFieldContext(opts);
+    raw = builderFn(built.ctx);
+    const hasVertexOrControl = Boolean(
+      built.scope.rootBlock.statements.length > 0 ||
+      (raw && typeof raw === 'object' && (
+        raw.positionOffset != null ||
+        raw.vertexNormal != null ||
+        raw.maxDisplacement != null ||
+        raw.displacementSpace != null
+      ))
+    );
+    if (hasVertexOrControl) vtxPreBuilt = { ...built, rawOut: raw };
+  } else {
+    raw = invokeBuilder(builderFn);
+  }
+
+  const hasVertexChannel = Boolean(raw && typeof raw === 'object' && (raw.positionOffset != null || raw.vertexNormal != null));
+  if ((!isMaterialOutput(raw) && !hasVertexChannel) || !Object.keys(raw).length) {
     throw new TypeError(
-      'defineMaterial() must return an object with at least one PBR channel (color, roughness, metallic, height, clearcoat, emissive)'
+      'defineMaterial() must return an object with at least one PBR channel (color, roughness, metallic, height, clearcoat, emissive) or vertex channel (positionOffset, vertexNormal)'
     );
   }
 
-  const channels = normalizeMaterialChannels(raw);
-  const allowedResultKeys = new Set([...SETTING_KEYS, ...Object.keys(MATERIAL_CHANNELS), ...Object.keys(OPTIONAL_MATERIAL_CHANNELS)]);
+  const allowedResultKeys = new Set([
+    ...SETTING_KEYS,
+    ...Object.keys(MATERIAL_CHANNELS),
+    ...Object.keys(OPTIONAL_MATERIAL_CHANNELS),
+    ...VERTEX_RESULT_KEYS,
+  ]);
   const removedResultKeys = { ...REMOVED_SETTINGS };
   delete removedResultKeys.ao;
   delete removedResultKeys.sheen;
   warnUnknownKeys(raw, allowedResultKeys, 'defineMaterial result', removedResultKeys);
+
+  const name = opts.name ?? raw.name ?? `material_${++materialSeq}`;
+  const id = opts.id ?? raw.id ?? name;
+  const matSourceTag = opts.sourceTag
+    ? (typeof opts.sourceTag === 'string'
+      ? makeSourceTag(opts.sourceTag, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' })
+      : opts.sourceTag)
+    : makeSourceTag(id, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' });
+  const unit = (v) => clampNumber(v, 0, 1);
+
+  if (vtxPreBuilt) {
+    const compiledVtx = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
+    const surfSample = compiledVtx.evalSurfaceCpu({
+      pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0,
+      curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2],
+    });
+    const surfaceKeys = new Set(Object.keys(surfSample));
+    const sampleColor = Array.isArray(surfSample.color) ? surfSample.color : [0.8, 0.8, 0.8];
+    const sampleRoughness = typeof surfSample.roughness === 'number' ? surfSample.roughness : 0.5;
+    const sampleMetallic = typeof surfSample.metallic === 'number' ? surfSample.metallic : 0;
+    const sampleHeight = typeof surfSample.height === 'number' ? surfSample.height : 0;
+    const sampleClearcoat = typeof surfSample.clearcoat === 'number' ? surfSample.clearcoat : 0;
+    const sampleEmissive = Array.isArray(surfSample.emissive) ? surfSample.emissive : [0, 0, 0];
+
+    const uniformDefaults = {};
+    for (const u of compiledVtx.usedUniforms) {
+      uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
+    }
+    const uniformLayout = layoutFieldUniformsStd140(compiledVtx.usedUniforms);
+    const settings = {};
+    for (const key of SETTING_KEYS) {
+      let value = opts[key] ?? raw[key];
+      if (value instanceof Expr && key in surfSample) value = unit(surfSample[key]);
+      if (value != null) settings[key] = value;
+    }
+    const wgslMat = buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys);
+    const hash = hashWgslStr(wgslMat + compiledVtx.wgslVertex);
+    const isDynamic = compiledVtx.usesTime || compiledVtx.usedUniforms.length > 0;
+    const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => surfaceKeys.has(ch));
+
+    return {
+      kind: 'MaterialDesc',
+      ...settings,
+      id,
+      name,
+      color: sampleColor.map(unit),
+      roughness: unit(sampleRoughness),
+      metallic: unit(sampleMetallic),
+      height: sampleHeight,
+      clearcoat: unit(sampleClearcoat),
+      emissive: sampleEmissive.map((v) => Math.max(0, v)),
+      uniforms: uniformDefaults,
+      isDynamic,
+      estimatedCost: 1,
+      sourceTag: matSourceTag,
+      hash,
+      fieldGraph: {
+        ast: null,
+        wgsl: wgslMat,
+        wgslVertex: compiledVtx.wgslVertex,
+        wgslVertexModule: compiledVtx.wgsl,
+        glsl: compiledVtx.glsl,
+        cpu: compiledVtx.evalSurfaceCpu,
+        uniforms: compiledVtx.usedUniforms,
+        uniformLayout,
+        hasAnalyticalHeightGrad: false,
+        heightGradFn: null,
+        extendedChannels,
+        hasVertexStage: compiledVtx.hasVertexStage,
+        hasSurfaceStage: compiledVtx.hasSurfaceStage,
+        hasControlFlow: compiledVtx.hasControlFlow,
+        displacementSpace: compiledVtx.displacementSpace,
+        maxDisplacement: compiledVtx.maxDisplacement,
+        maxDisplacementSource: compiledVtx.maxDisplacementSource,
+        autoDerivedNormal: compiledVtx.autoDerivedNormal,
+        usesAnalyticalAd: compiledVtx.usesAnalyticalAd,
+        evalVertexCpu: compiledVtx.evalVertexCpu,
+        evalSurfaceCpu: compiledVtx.evalSurfaceCpu,
+        vertexCompiled: compiledVtx,
+        texturesUsed: compiledVtx.texturesUsed,
+        hoistedNonUniformTextureIds: compiledVtx.hoistedNonUniformTextureIds,
+        diagnostics: compiledVtx.diagnostics,
+        isDynamic,
+        estimatedCost: 1,
+        hoistCandidates: [],
+        sourceTags: [],
+        optimizationReport: null,
+        usedInputs: compiledVtx.usedInputs,
+        usedHelpers: [],
+        hash,
+      },
+    };
+  }
+
+  const channels = normalizeMaterialChannels(raw);
   const graph = analyzeFieldGraph(channels, opts);
   const compiled = compileField(channels, {
     ...opts,
@@ -739,15 +928,6 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
   }
 
-  const name = opts.name ?? raw.name ?? `material_${++materialSeq}`;
-  const id = opts.id ?? raw.id ?? name;
-  const matSourceTag = opts.sourceTag
-    ? (typeof opts.sourceTag === 'string'
-      ? makeSourceTag(opts.sourceTag, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' })
-      : opts.sourceTag)
-    : makeSourceTag(id, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' });
-
-  const unit = (v) => clampNumber(v, 0, 1);
   const settings = {};
   for (const key of SETTING_KEYS) {
     let value = opts[key] ?? raw[key];

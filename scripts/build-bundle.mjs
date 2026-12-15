@@ -43,6 +43,7 @@ for (const [name, entry, limit] of [
   ['@gelatin/engine/anim', 'anim/index', 28], // v4.0: inertialization, additive layers, bone masks, root motion, DQS, FABRIK
   ['@gelatin/engine/fx', 'fx/index', 24], // v4.0: analytical curl + compaction + depth fade + Sabine/Eyring room reverb + HRTF budget + occlusion
   ['@gelatin/engine/meshlet', 'meshlet/public', 55], // v4.0: CLOD DAG + 8-way BVH + workgroup Hi-Z (VisBuffer & DAG streaming lazy)
+  ['@gelatin/engine/world', 'world/index', 55], // v1.4: FloatingOrigin64, WorldStreamer, VSM, RVT, Planetary Atmosphere, Cascaded DDGI, SW Raster, DAG Streamer
   ['@gelatin/engine/sim', 'sim/index', 48], // v4.0: 16-bin SAH BVH, GJK-Ray, DynamicAABBTree, verifyWalkability, XPBD drapeCloth/dropToRest
   ['@gelatin/engine/bake', 'bake/public', 120], // v4.0: whole entry includes offline IR/meshlet/CWBVH baker (visitor loadSceneSnapshot is measured below)
   ['@gelatin/engine/react', 'react/index', 5], // v4.0: SSR-safe React 18/19 StrictMode adapter (zero runtime react dep)

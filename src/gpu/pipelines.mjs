@@ -1,7 +1,7 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
-import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl } from './pbr-include.mjs';
+import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true });
@@ -68,7 +68,7 @@ function createLayouts(device) {
   const dM = { texture: { sampleType: 'depth', viewDimension: '2d', multisampled: true } };
   const sF = { sampler: { type: 'filtering' } }, sC = { sampler: { type: 'comparison' } };
   const s2d16 = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
-  const mk = (l) => device.createBindGroupLayout({ entries: l.map(([visibility, sp], binding) => ({ binding, visibility, ...sp })) });
+  const mk = (l) => device.createBindGroupLayout({ entries: l.map(([visibility, sp, b], binding) => ({ binding: b ?? binding, visibility, ...sp })) });
   return {
     frameOnly: mk([[VF, bU]]),
     sky: mk([[VF, bU], [F, t2], [F, sF]]),
@@ -77,6 +77,7 @@ function createLayouts(device) {
       [VF, bU], [VF, bR], [F, tA], [F, tA], [F, tA], [F, sF], [F, dA], [F, sC],
       [F, bR], [F, bR], [F, bR], [F, t2], [F, t2], [F, sF],
       [F, tA], [F, tA], [F, tA], [F, bR], [F, bU], [F, dA],
+      [F, tA, 23], [F, tA, 24], [F, bU, 25],
     ]),
     tr: mk([
       [VF, bU], [VF, bR], [F, t2], [F, d2], [F, sF], [F, dA], [F, sC], [F, t2], [F, sF],
@@ -87,7 +88,7 @@ function createLayouts(device) {
       [VF, tA], [VF, tA], [F, t2], [VF, t2], [F, t2],
     ]),
     mi: mk([[V, bR]]), ms: mk([[V, bR], [V, bR], [V, bR], [V, bU]]), sc: mk([[V, bR], [V, bR]]), ss: mk([[V, bR], [V, bU]]),
-    fUni: mk([[F, bU]]),
+    fUni: mk([[VF, bU]]),
     cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),
     sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
     ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
@@ -100,10 +101,18 @@ function createLayouts(device) {
   };
 }
 
-function makeBuilders(device, layouts, msaa, swapFormat) {
+export { injectDdgiWgsl };
+
+function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
   const d = device, samples = { count: msaa }, oneSample = { count: 1 };
   const vb1 = [VB_STD], vbC = [VB_STD, colorUv(4)], vbSC = [VB_STD, VB_SKIN, colorUv(6)];
-  const mods = new Map(), mod = (code) => { let m = mods.get(code); if (!m) { m = d.createShaderModule({ code }); mods.set(code, m); } return m; };
+  const mods = new Map(), mod = (code) => {
+    const dg = getDdgiWgsl?.() || '';
+    const src = dg ? injectDdgiWgsl(code, dg) : code;
+    let m = mods.get(src);
+    if (!m) { m = d.createShaderModule({ code: src }); mods.set(src, m); }
+    return m;
+  };
   const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts;
   const plSh = pl(b.sh, b.mi), plShS = pl(b.sh, b.ms), plShSc = pl(b.sh, b.ss);
   const plP = pl(b.mainScene, b.mi), plPS = pl(b.mainScene, b.ms), plPSc = pl(b.mainScene, b.sc);
@@ -259,7 +268,8 @@ export class Pipelines {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat;
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
-    const built = makeBuilders(device, this.layouts, msaa, swapFormat);
+    this.ddgiWgsl = '';
+    const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl);
     this.described = built.described;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
     this.ready = new Map(); this.building = new Map(); this._bgWarm = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0;
@@ -267,6 +277,13 @@ export class Pipelines {
     this._lastTrimmed = new Map();
     this._leanMods = new Map();
     this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
+  }
+
+  setDdgiWgsl(wgsl = '') {
+    if (this.ddgiWgsl === wgsl) return;
+    this.ddgiWgsl = wgsl;
+    this.small.clear();
+    this._lastTrimmed.clear();
   }
 
   _leanMod(k, traits) {
@@ -328,13 +345,13 @@ export class Pipelines {
     return traits & ~HDRI_TRAIT_BIT;
   }
 
-  /** Integer key `(nameId * 0x400000) + (leanBit << 20) + (simpleFlags << 17) + effTraits` (17 traits, zero collision). */
+  /** Integer key `(nameId * 0x800000) + (leanBit << 21) + (simpleFlags << 18) + effTraits` (18 traits, zero collision). */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    return id * 4194304 + (eff < 0 ? 4194303 : ((eff & 0x1ffff) | ((this.simpleFlags & 7) << 17) | (isLean ? 1048576 : 0)));
+    return id * 8388608 + (eff < 0 ? 8388607 : ((eff & 0x3ffff) | ((this.simpleFlags & 7) << 18) | (isLean ? 2097152 : 0)));
   }
 
   hasKnownName(k) { return k in this.described || POST_KEYS.has(k) || TRANS_KEYS.has(k) || EXTRA_KEYS.has(k) || this.ownerOf.has(k); }
@@ -552,7 +569,7 @@ export class Pipelines {
         this._lastTrimmed.delete(vk);
         const nid = this._nameIds.get(vk);
         if (nid !== undefined) {
-          const lo = nid * 4194304, hi = lo + 4194304;
+          const lo = nid * 8388608, hi = lo + 8388608;
           for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
         }
       }
@@ -594,11 +611,12 @@ export class Pipelines {
       this._regExtra(m);
       const fields = m.extractFieldUniforms(graph);
       d.pushErrorScope?.('validation');
-      const code = m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
+      const code = injectDdgiWgsl(m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
         ast: graph.ast,
         hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
         heightGradFn: graph.heightGradFn,
-      });
+        displacementSpace: graph.vertexCompiled?.displacementSpace,
+      }), this.ddgiWgsl);
       const module = d.createShaderModule({ code });
       const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
       const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];

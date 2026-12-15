@@ -1100,7 +1100,16 @@ export function updateProbeGridCpu(grid, traceRay, opts = {}) {
   ];
   const minFrontDist = Math.min(grid.spacing[0], grid.spacing[1], grid.spacing[2]) * 0.2;
   const sleepDist = grid.maxDistance;
-  const rayDirs = Array.from({ length: raysPerProbe }, (_, r) => fibonacciSphereDir(r, raysPerProbe));
+  const rot = opts.rayRotation ?? null;
+  const rayDirs = Array.from({ length: raysPerProbe }, (_, r) => {
+    const d = fibonacciSphereDir(r, raysPerProbe);
+    if (!rot) return d;
+    const rx = rot.row0[0] * d[0] + rot.row0[1] * d[1] + rot.row0[2] * d[2];
+    const ry = rot.row1[0] * d[0] + rot.row1[1] * d[1] + rot.row1[2] * d[2];
+    const rz = rot.row2[0] * d[0] + rot.row2[1] * d[1] + rot.row2[2] * d[2];
+    const l = Math.hypot(rx, ry, rz) || 1;
+    return [rx / l, ry / l, rz / l];
+  });
 
   const indices = opts.probeIndices ?? Array.from({ length: grid.probeCount }, (_, i) => i);
 

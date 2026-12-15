@@ -190,10 +190,10 @@ export declare const mat4: {
   compose(pos: NumericArray, quat: NumericArray, scale: NumericArray, out?: Float32Array, pOff?: number, qOff?: number, sOff?: number, outOff?: number): Float32Array;
   /** Split an affine matrix. A mirrored matrix gets a negative x scale; shear is lost. */
   decompose(m: NumericArray, off?: number): { pos: Vec3; quat: Quat; scale: Vec3 };
-  /** WebGPU Reversed-Z perspective projection (depth 1 at near, 0 at far). Omit `far` or pass `Infinity`/`null` for infinite reversed-Z. */
-  perspectiveReversedZ(fovYRad: number, aspect: number, near: number, far?: number | null, out?: Float32Array): Float32Array;
-  /** Standard WebGL 2 perspective projection (`[-1, 1]` NDC). */
-  perspectiveGL(fovYRad: number, aspect: number, near: number, far: number, out?: Float32Array): Float32Array;
+  /** WebGPU Reversed-Z perspective projection (depth 1 at near, 0 at far). Omit `far` or pass `Infinity`/`null` for infinite reversed-Z. Optional `principalOffset` (`[ox, oy]` in NDC) shifts the optical axis (`out[8] = -ox`, `out[9] = -oy`). */
+  perspectiveReversedZ(fovYRad: number, aspect: number, near: number, far?: number | null, out?: Float32Array | Vec2Input | null, principalOffset?: Vec2Input | null): Float32Array;
+  /** Standard WebGL 2 perspective projection (`[-1, 1]` NDC). Optional `principalOffset` (`[ox, oy]` in NDC) shifts the optical axis (`out[8] = -ox`, `out[9] = -oy`). */
+  perspectiveGL(fovYRad: number, aspect: number, near: number, far: number, out?: Float32Array | Vec2Input | null, principalOffset?: Vec2Input | null): Float32Array;
   /** WebGPU `[0, 1]` depth orthographic projection for shadow maps. */
   ortho01(left: number, right: number, bottom: number, top: number, near: number, far: number, out?: Float32Array): Float32Array;
   /** WebGL 2 `[-1, 1]` depth orthographic projection. */

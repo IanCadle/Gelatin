@@ -12,22 +12,28 @@ import { materialProblems } from './material.mjs';
 import { createOverlapTest, isDrawable } from './mesh-check.mjs';
 import { clone, isObject, problem } from './util.mjs';
 
-const CAMERA_KEYS = ['eye', 'target', 'up', 'fovDeg', 'fovY', 'near', 'far', 'yaw', 'pitch', 'distance'];
+const CAMERA_KEYS = ['eye', 'target', 'up', 'fovDeg', 'fovY', 'near', 'far', 'yaw', 'pitch', 'distance', 'principalOffset', 'roll'];
 const CAMERA_NAMES = { position: 'eye', pos: 'eye', lookAt: 'target', fov: 'fovDeg' };
+const isVec2 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 2 && Array.prototype.every.call(v, Number.isFinite);
 const isVec3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.prototype.every.call(v, Number.isFinite);
 
-/** What is wrong with a camera written as { eye, target, fovDeg, near, far }. */
+/** What is wrong with a camera written as { eye, target, fovDeg, near, far, principalOffset, roll }. */
 export function cameraProblems(camera) {
   if (!isObject(camera) || camera.view || camera.getCameraState) return []; // none, or one the viewer made
   const out = [];
   const bad = (message, fixHint, severity) => out.push(problem('CAMERA', 'camera', message, fixHint, severity));
   warnUnknownKeys(camera, CAMERA_KEYS, (code, text, key) => bad(`camera.${key} ${text}`, `Known settings: ${CAMERA_KEYS.join(', ')}`, 'warn'), CAMERA_NAMES);
-  const { eye, target, fovDeg, fovY, near, far } = camera;
+  const { eye, target, fovDeg, fovY, near, far, principalOffset } = camera;
   for (const k of ['eye', 'target', 'up']) {
     if (camera[k] !== undefined && !isVec3(camera[k])) bad(`camera.${k} must be three finite numbers, got ${JSON.stringify(camera[k])}`, `Set camera.${k}: [x, y, z]`);
   }
-  for (const k of ['yaw', 'pitch', 'distance']) {
-    if (camera[k] !== undefined && !Number.isFinite(camera[k])) bad(`camera.${k} must be a finite number, got ${JSON.stringify(camera[k])}`, 'Use eye and target instead');
+  if (principalOffset !== undefined && !isVec2(principalOffset)) {
+    bad(`camera.principalOffset must be two finite numbers, got ${JSON.stringify(principalOffset)}`, 'Set camera.principalOffset: [ox, oy]');
+  }
+  for (const k of ['yaw', 'pitch', 'distance', 'roll']) {
+    if (camera[k] !== undefined && !Number.isFinite(camera[k])) {
+      bad(`camera.${k} must be a finite number, got ${JSON.stringify(camera[k])}`, k === 'roll' ? 'Set camera.roll in radians' : 'Use eye and target instead');
+    }
   }
   if (isVec3(eye) && Math.hypot(...eye.map((v, k) => v - (isVec3(target) ? target[k] : 0))) < 1e-6) {
     bad(`Camera eye and target are both at [${Array.from(eye).join(', ')}], so it looks nowhere`, 'Move camera.eye away from camera.target');

@@ -143,7 +143,94 @@ export interface Expr {
   repeat(c: ExprInput): Expr;
 }
 
-/** What the callbacks of `defineMaterial()` and `compileSdfCpu()` get: the inputs of the surface, and every maths function. */
+export type DisplacementSpace = 'local' | 'world';
+export type DisplacedVertexPass = 'pbr' | 'depth' | 'vsm' | 'shadow' | 'pick' | 'visbuffer';
+
+/** Mutable scoped Region-SSA variable created by `Var(initVal)` inside a `defineMaterial` / `compileVertexField` builder. */
+export interface VarExpr extends Expr {
+  assign(val: ExprInput): VarExpr;
+  addAssign(val: ExprInput): VarExpr;
+  subAssign(val: ExprInput): VarExpr;
+  mulAssign(val: ExprInput): VarExpr;
+  divAssign(val: ExprInput): VarExpr;
+}
+
+/** Integer loop counter expression passed to `Loop(count, (i) => ...)` callbacks. */
+export interface LoopIndexExpr extends Expr {
+  toFloat(): Expr;
+}
+
+/** Chainable branch handle returned by `If(cond, () => ...)`. */
+export interface IfChain {
+  ElseIf(cond: ExprInput, bodyFn: () => void): IfChain;
+  Else(bodyFn: () => void): void;
+}
+
+export interface TextureSampleOptions {
+  texture?: string;
+  sampler?: string;
+}
+
+/** Loop iteration handle passed to `Loop(count, ({ i, Break, Continue }) => ...)` callbacks. */
+export interface LoopCallbackArg {
+  readonly i: LoopIndexExpr;
+  readonly index: LoopIndexExpr;
+  Break(): void;
+  Continue(): void;
+}
+
+export interface LoopOptions {
+  count?: number | ExprInput;
+  maxIterations?: number;
+  clampIterations?: boolean;
+}
+
+export interface VertexEvalInputs extends FieldEvalInputs {
+  tangent?: readonly [number, number, number, number];
+  prevTime?: number;
+  instanceId?: number;
+  vertexColor?: readonly [number, number, number, number];
+  sampleTexture?: (uv: readonly [number, number], opts: TextureSampleOptions) => readonly [number, number, number, number];
+}
+
+export interface VertexEvalResult {
+  positionOffset: Vec3;
+  vertexNormal: Vec3;
+  prevPositionOffset: Vec3;
+  maxDisplacement: number;
+}
+
+export interface CompiledVertexField {
+  hasVertexStage: boolean;
+  hasSurfaceStage: boolean;
+  hasControlFlow: boolean;
+  displacementSpace: DisplacementSpace;
+  maxDisplacement: number;
+  maxDisplacementSource: 'explicit' | 'interval' | 'zero' | 'fallback';
+  autoDerivedNormal: boolean;
+  usesAnalyticalAd: boolean;
+  usesTime: boolean;
+  usedInputs: string[];
+  usedUniforms: FieldUniformDesc[];
+  texturesUsed: Array<{ texture: string; sampler: string }>;
+  hoistedNonUniformTextureIds: number[];
+  diagnostics: Array<{ level: string; code: string; message: string }>;
+  wgsl: string;
+  wgslVertex: string;
+  glsl: string;
+  evalVertexCpu: (inputs?: VertexEvalInputs) => VertexEvalResult;
+  evalSurfaceCpu: (inputs?: VertexEvalInputs) => Partial<MaterialSample> & Record<string, unknown>;
+}
+
+export interface BuildDisplacedVertexWgslOptions {
+  pass?: DisplacedVertexPass;
+  includeFragment?: boolean;
+}
+
+/** Maximum legal iteration ceiling enforced by `Loop()` to prevent GPU TDR timeouts. */
+export declare const MAX_LOOP_ITERATIONS: 256;
+
+/** What the callbacks of `defineMaterial()`, `compileVertexField()`, and `compileSdfCpu()` get: the inputs of the surface/vertex, control flow, and every maths function. */
 export interface FieldBuilderContext {
   readonly pos: Expr;
   readonly position: Expr;
@@ -155,6 +242,27 @@ export interface FieldBuilderContext {
   readonly thickness: Expr;
   readonly viewDir: Expr;
   readonly cameraPos: Expr;
+  readonly tangent: Expr;
+  readonly prevTime: Expr;
+  readonly instanceId: Expr;
+  readonly vertexColor: Expr;
+  /** Declare a mutable Region-SSA variable inside `defineMaterial()` / `compileVertexField()`. */
+  Var(initVal: ExprInput, name?: string): VarExpr;
+  /** Scoped structured branch (`If(cond, () => ...).ElseIf(...).Else(...)`). */
+  If(cond: ExprInput, thenFn: () => void): IfChain;
+  /** TDR-guarded bounded loop (`count <= MAX_LOOP_ITERATIONS = 256`). */
+  Loop(countOrOpts: number | ExprInput | LoopOptions, bodyFn: (loop: LoopCallbackArg) => void): void;
+  Loop(count: number | ExprInput, opts: LoopOptions, bodyFn: (loop: LoopCallbackArg) => void): void;
+  /** Exit the innermost `Loop()`. */
+  Break(): void;
+  /** Advance to the next iteration of the innermost `Loop()`. */
+  Continue(): void;
+  /** Cast a loop index or scalar expression to `f32`. */
+  toFloat(x: ExprInput): Expr;
+  /** Uniformity-safe texture sample (auto-hoists `dpdx`/`dpdy` + `textureSampleGrad` inside `If`/`Loop`). */
+  sampleTexture(uv: ExprInput, opts?: TextureSampleOptions): Expr;
+  textureSample(uv: ExprInput, opts?: TextureSampleOptions): Expr;
+  noise2D(p: ExprInput): Expr;
   input(name: string, type?: FieldType): Expr;
   /** A value to change later with `viewer.setUniform()`. A number or array alone gives the default and the type: `uniform('tide', 0.5)`. */
   uniform(name: string, defaultValue: number | readonly number[]): Expr;
@@ -254,7 +362,7 @@ export type MaterialSettings = Pick<MaterialInput,
   | 'normalStrength' | 'aoStrength' | 'cavityDarken' | 'anisotropy' | 'anisoMode' | 'anisoAngle' | 'sss' | 'wind' | 'windFreq'
   | 'extensions' | 'extras'>;
 
-/** What a `defineMaterial()` builder returns: expressions for the channels, plus any plain material setting. */
+/** What a `defineMaterial()` builder returns: expressions for surface/vertex channels, plus any plain material setting. */
 export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission'> {
   color?: ExprInput;
   roughness?: ExprInput;
@@ -266,6 +374,14 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   ao?: ExprInput;
   sheen?: ExprInput;
   transmission?: ExprInput;
+  /** Programmable vertex position displacement offset (`vec3`, local or world space). */
+  positionOffset?: ExprInput;
+  /** Explicit displaced vertex normal (`vec3`; omitted -> auto-derived via forward-mode AD Jacobian). */
+  vertexNormal?: ExprInput;
+  /** Conservative maximum displacement radius in metres for frustum/shadow bounds inflation (omitted -> derived via interval arithmetic). */
+  maxDisplacement?: number;
+  /** Coordinate space for `positionOffset` (`'local'` default, or `'world'`). */
+  displacementSpace?: DisplacementSpace;
 }
 
 export interface NormalizedMaterialChannels {
@@ -386,21 +502,37 @@ export interface CompileFieldOptions {
 }
 
 export interface MaterialFieldGraph {
-  ast: NormalizedMaterialChannels;
+  ast: NormalizedMaterialChannels | null;
   wgsl: string;
+  wgslVertex?: string;
+  wgslVertexModule?: string;
   glsl: string;
-  cpu: (inputs?: FieldEvalInputs) => MaterialSample;
+  cpu: (inputs?: FieldEvalInputs) => MaterialSample | (Partial<MaterialSample> & Record<string, unknown>);
   uniforms: FieldUniformDesc[];
   uniformLayout: FieldUniformLayoutStd140;
   hasAnalyticalHeightGrad: boolean;
   heightGradFn: string | null;
   extendedChannels?: string[];
+  hasVertexStage?: boolean;
+  hasSurfaceStage?: boolean;
+  hasControlFlow?: boolean;
+  displacementSpace?: DisplacementSpace;
+  maxDisplacement?: number;
+  maxDisplacementSource?: 'explicit' | 'interval' | 'zero' | 'fallback';
+  autoDerivedNormal?: boolean;
+  usesAnalyticalAd?: boolean;
+  evalVertexCpu?: (inputs?: VertexEvalInputs) => VertexEvalResult;
+  evalSurfaceCpu?: (inputs?: VertexEvalInputs) => Partial<MaterialSample> & Record<string, unknown>;
+  vertexCompiled?: CompiledVertexField;
+  texturesUsed?: Array<{ texture: string; sampler: string }>;
+  hoistedNonUniformTextureIds?: number[];
+  diagnostics?: Array<{ level: string; code: string; message: string }>;
   isDynamic: boolean;
   estimatedCost: number;
   hoistCandidates: HoistCandidate[];
   sourceTags: SourceTag[];
-  optimizationReport: FieldOptimizationReport;
-  usedInputs: FieldInputName[];
+  optimizationReport: FieldOptimizationReport | null;
+  usedInputs: Array<FieldInputName | string>;
   usedHelpers: string[];
   hash: string;
 }
@@ -487,8 +619,20 @@ export interface CompiledComputeGraph {
   hash: string;
 }
 
-/** Define a live programmable PBR material executing on WebGPU, WebGL 2, and CPU software renderer. */
+/** Define a live programmable PBR (and optional vertex-displaced / control-flow) material executing on WebGPU, WebGL 2, and CPU. */
 export declare function defineMaterial(builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(name: string, builderFn: FieldBuilderFn<MaterialChannelsInput> | MaterialChannelsInput, opts?: DefineMaterialOptions): MaterialDesc;
 export declare function defineMaterial(name: string, builderFn: FieldPosBuilderFn<MaterialChannelsInput>, opts?: DefineMaterialOptions): MaterialDesc;
+
+/** Compile a programmable vertex + Region-SSA control-flow FieldGraph to WGSL, GLSL 300 es, and Float64 CPU JS. */
+export declare function compileVertexField(
+  builderFn: FieldBuilderFn<MaterialChannelsInput>,
+  opts?: { maxLoopIterations?: number; clampLoops?: boolean },
+): CompiledVertexField;
+
+/** Emit a standalone baseline WebGPU 1.0 + Naga WGSL geometry pass (`'pbr' | 'depth' | 'vsm' | 'shadow' | 'pick' | 'visbuffer'`) for a vertex-displaced FieldGraph. */
+export declare function buildDisplacedVertexWgsl(
+  compiledOrMat: CompiledVertexField | MaterialFieldGraph | MaterialDesc,
+  opts?: BuildDisplacedVertexWgslOptions,
+): string;

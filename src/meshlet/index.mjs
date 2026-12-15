@@ -7,7 +7,7 @@
 //   - Lazy Phase 5 Unique-Geometry DAG-Page Streaming (`stream.mjs`)
 // 100% Baseline WebGPU 1.0 legal (<= 8 storage buffers/stage, <= 16 sampled textures/stage, <= 16 KB workgroup mem).
 
-import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, materialTraits } from '../gpu/pbr-include.mjs';
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, materialTraits, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
 import { extractReversedZFrustumPlanes } from '../gpu/frustum.mjs';
 import { packMaterialGpu } from '../gpu/material-pack.mjs';
 import {
@@ -54,11 +54,15 @@ const prevPow2 = (n) => { let p = 1; while ((p << 1) <= n) p <<= 1; return p; };
 // Lazy dynamic chunk loaders (0 KB in base @gelatin/engine/meshlet bundle!)
 let _visBufMod = null, _visBufProm = null;
 let _streamMod = null, _streamProm = null;
+let _dagMod = null, _dagProm = null;
 export function loadVisBufferModule() {
   return _visBufMod ? Promise.resolve(_visBufMod) : (_visBufProm ??= import('./visbuffer.mjs').then((m) => (_visBufMod = m)));
 }
 export function loadMeshletStreamingModule() {
   return _streamMod ? Promise.resolve(_streamMod) : (_streamProm ??= import('./stream.mjs').then((m) => (_streamMod = m)));
+}
+export function loadDagStreamerModule() {
+  return _dagMod ? Promise.resolve(_dagMod) : (_dagProm ??= import('./dag-streamer.mjs').then((m) => (_dagMod = m)));
 }
 
 /**
@@ -97,6 +101,7 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
   const arr = list ?? [{}];
   const buf = new ArrayBuffer(Math.max(1, arr.length) * MESHLET_INSTANCE_BYTES);
   const f32 = new Float32Array(buf), u32 = new Uint32Array(buf);
+  const pos64 = new Float64Array(Math.max(1, arr.length) * 3);
   const largestLod = assets.map((a) => Math.max(a.stats.lod0Meshlets ?? 0, ...(a.lodRanges ?? []).map((l) => l.count)) || a.stats.totalMeshlets);
   const materials = new Uint32Array(arr.length), picks = new Map(), used = new Set();
   let work = 0, maxWorkTiles = 0, maxVisibleClusters = 0, lod0Tris = 0;
@@ -128,6 +133,10 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
       warnOnce(`${where}: a material is given by its place in the list, not by ${JSON.stringify(material)}. The first one is used.`);
     }
     materials[i] = material ?? 0;
+    const rawPos = inst.matrix?.length >= 16 ? [inst.matrix[12], inst.matrix[13], inst.matrix[14]] : inst.pos;
+    pos64[i * 3] = Number(rawPos?.[0] ?? m[12] ?? 0);
+    pos64[i * 3 + 1] = Number(rawPos?.[1] ?? m[13] ?? 0);
+    pos64[i * 3 + 2] = Number(rawPos?.[2] ?? m[14] ?? 0);
     f32.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], maxS, inst.errorScale ?? 1, inst.lodBias ?? 0, aspect], o);
     u32.set([
       assetStarts[aIdx], mc, materials[i], pickId,
@@ -140,7 +149,7 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
     maxWorkTiles += Math.ceil(largestLod[aIdx] / 64);
     maxVisibleClusters += largestLod[aIdx];
   }
-  return { buf, f32, u32, count: arr.length, totalWork: work, maxWorkTiles, maxVisibleClusters, lod0Tris, picks, materials, usedMaterials: [...new Set(materials)] };
+  return { buf, f32, u32, pos64, count: arr.length, totalWork: work, maxWorkTiles, maxVisibleClusters, lod0Tris, picks, materials, usedMaterials: [...new Set(materials)] };
 }
 
 function computeBatchWorldBounds(assets, batchData) {
@@ -445,7 +454,7 @@ const ATTACH_SETTINGS = /* @__PURE__ */ (() => ({
   id: ANYTHING, assets: ANYTHING, instances: ANYTHING, materials: ANYTHING, useSceneMaterials: ANYTHING,
   castShadow: ANYTHING, occlusionCulling: ANYTHING, doubleSided: ANYTHING, maxVisibleClusters: numberFrom(1),
   visBuffer: ANYTHING, preferVisBuffer: ANYTHING, visBufferMinClusters: numberFrom(0),
-  maxSlabBytes: numberFrom(4096), enableStats: ANYTHING, streamer: ANYTHING,
+  maxSlabBytes: numberFrom(4096), enableStats: ANYTHING, streamer: ANYTHING, dagStreamer: ANYTHING, swRaster: ANYTHING,
   hiZMinClusters: numberFrom(0), bvhMinClusters: numberFrom(0),
   vizMode: [(v) => VIZ_MODES.includes(v) || VIZ_MODES[v] !== undefined, `one of ${VIZ_MODES.join(', ')}, or its place in that list`, VIZ_MODES],
 }))();
@@ -515,12 +524,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   set('vizMode', opts.vizMode, 'attachMeshletRuntime');
 
   let prevBatchBuf = new Uint8Array(batch.buf).slice();
+  const rteOrigin = new Float64Array(3);
   let disposed = false, attached = false, reading = false, depthAsked = false, shadowDirty = true, runShadowCull = true, drawPassRegistered = false, visPending = false;
   let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, ranPass1InBefore = false, skipMainCull = false, device = null, queue = null;
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
   let g = {}, textures = null, texturesProm = null, texturesDirty = false, lastStats = NO_STATS;
   let visController = null;
   const streamer = opts.streamer ?? null;
+  const dagOpt = opts.dagStreamer ?? (typeof streamer?.encodeResetFeedback === 'function' ? streamer : null);
+  let dagStreamer = typeof dagOpt?.beginFrame === 'function' ? dagOpt : null;
+  let ownsDagStreamer = false, dagStreamerProm = null;
   const cullF32 = new Float32Array(60), cullU32 = new Uint32Array(cullF32.buffer);
   const shadowF32 = new Float32Array(60), shadowU32 = new Uint32Array(shadowF32.buffer);
   const pullU32 = new Uint32Array(8), pullF32 = new Float32Array(pullU32.buffer);
@@ -560,6 +573,35 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const markShadowDirty = () => { shadowDirty = true; host?.invalidateSunShadow?.(); };
   const askDepth = (on) => { if (on !== depthAsked) { depthAsked = on; renderer.requestDepthResolve(on); } };
 
+  const applyRteToBatch = (b, ox, oy, oz) => {
+    const f = b.f32, p64 = b.pos64;
+    for (let i = 0; i < b.count; i++) {
+      const o = i * 24, p = i * 3;
+      f[o + 3] = p64[p] - ox;
+      f[o + 7] = p64[p + 1] - oy;
+      f[o + 11] = p64[p + 2] - oz;
+    }
+  };
+  const setRteOrigin = (ox = 0, oy = 0, oz = 0) => {
+    const nx = Number(ox) || 0, ny = Number(oy) || 0, nz = Number(oz) || 0;
+    if (nx === rteOrigin[0] && ny === rteOrigin[1] && nz === rteOrigin[2]) return false;
+    const dx = nx - rteOrigin[0], dy = ny - rteOrigin[1], dz = nz - rteOrigin[2];
+    rteOrigin[0] = nx; rteOrigin[1] = ny; rteOrigin[2] = nz;
+    if (prevBatchBuf.byteLength === batch.buf.byteLength) {
+      const pf = new Float32Array(prevBatchBuf.buffer, prevBatchBuf.byteOffset, batch.count * 24);
+      for (let i = 0; i < batch.count; i++) {
+        const o = i * 24;
+        pf[o + 3] -= dx; pf[o + 7] -= dy; pf[o + 11] -= dz;
+      }
+    }
+    applyRteToBatch(batch, nx, ny, nz);
+    batchVer++;
+    lastCullKey = '';
+    steadyCullHits = 0;
+    markShadowDirty();
+    if (attached && g.instances) uploadInstances();
+    return true;
+  };
   const uploadInstances = () => {
     if (batch.count) {
       queue.writeBuffer(g.instances, 0, batch.buf);
@@ -738,6 +780,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       visController = null;
       state.visBufferActive = false;
     }
+    if (ownsDagStreamer && dagStreamer) {
+      dagStreamer.dispose?.();
+      dagStreamer = null;
+      ownsDagStreamer = false;
+    }
+    dagStreamerProm = null;
     if (g.geomSlabs) for (const sb of g.geomSlabs) sb?.destroy?.();
     for (const [k, made] of Object.entries(g)) {
       if (k !== 'geomSlabs') made?.destroy?.();
@@ -802,6 +850,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
     // Lazy Desktop VisBuffer activation (skipped cleanly on Mobile/Apple TBDR, Firefox/blank-adapter without primitive-index, MSAA > 1 & small scenes unless visBuffer: true!)
     const caps = host?.capabilities?.() ?? {};
+    if (dagOpt && !dagStreamer && !dagStreamerProm) {
+      const myDev = device;
+      dagStreamerProm = loadDagStreamerModule().then(({ OutOfCoreDagStreamer }) => {
+        if (disposed || device !== myDev) return null;
+        const cfg = typeof dagOpt === 'object' ? dagOpt : {};
+        dagStreamer = new OutOfCoreDagStreamer(device, { isMobile: Boolean(caps.isMobileTbdr), ...cfg });
+        ownsDagStreamer = true;
+        return dagStreamer;
+      }).catch(() => null);
+    }
     const msaaNow = host?.getFrameGraphTargets?.()?.msaa ?? 1;
     const ai = caps.adapterInfo ?? host?.adapter?.info ?? null;
     const infoStr = ai ? `${ai.vendor ?? ''} ${ai.architecture ?? ''} ${ai.device ?? ''} ${ai.description ?? ''}`.trim() : null;
@@ -818,6 +876,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       const slab0 = multiSlab.slabs[0];
       visController = visMod.createVisBufferController({
         id, device, queue, renderer: host, fieldWgsl: field, cullMode,
+        swRaster: opts.swRaster ?? host?.opts?.swRaster ?? false,
         getResources: () => {
           const own3 = textures?.views().main ?? core.pbrBaker;
           return {
@@ -825,6 +884,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
             dynSlab: g.dynSlab,
             visList: g.visible,
             drawIndirect: g.draw,
+            maxVisClusters: g.visible ? (g.visible.size >>> 3) : 65536,
             qVertWordOff: slab0.qVertWordOff,
             mVertWordOff: slab0.mVertWordOff,
             mTriWordOff: slab0.mTriWordOff,
@@ -875,8 +935,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     if (texturesDirty) placeMaterials();
     if (useSceneMaterials) syncSceneMaterials();
     if (readLooks()) queueMicrotask(() => { if (attached && !disposed) { attach(); changed(); } });
+    if (ctx.rteOrigin64) setRteOrigin(ctx.rteOrigin64[0], ctx.rteOrigin64[1], ctx.rteOrigin64[2]);
+    if (dagStreamer) {
+      dagStreamer.beginFrame?.();
+      dagStreamer.uploadDirtyPageTable?.();
+    }
     const { width, height } = ctx;
-    const { vp, eye, near, isOrtho, projScale } = readCamera(ctx.camera, width, height);
+    const camIn = (ctx.viewProj && ctx.eyeRel && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]))
+      ? { ...ctx.camera, viewProjReversedZ: ctx.viewProj, eye: ctx.eyeRel }
+      : ctx.camera;
+    const { vp, eye, near, isOrtho, projScale } = readCamera(camIn, width, height);
     const sunDirty = host?.isSunShadowDirty?.();
     runShadowCull = state.castShadow && (shadowDirty || sunDirty !== false);
     const opaqueVer = host?.opaqueVersion ?? -1;
@@ -948,6 +1016,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   // can legally call dispatchWorkgroupsIndirect(g.pass2Ind, 0) while binding g.draw as storage(read_write).
   const beforeDispatch = ({ encoder }) => {
     ranPass1InBefore = false;
+    if (dagStreamer) dagStreamer.encodeResetFeedback?.(encoder);
     if (!runHiZ) return;
     const p = encoder.beginComputePass();
     g.hiZ.passStarts.forEach((m, pi) => {
@@ -1003,9 +1072,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
     const texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
+    const rawWgsl = field ? buildMeshletFieldRenderWgsl(field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
+    const dgWgsl = host?.getDdgiWgsl?.() || '';
     renderer.addRenderPass({
       id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
-      wgsl: field ? buildMeshletFieldRenderWgsl(field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, ''),
+      wgsl: dgWgsl ? injectDdgiWgsl(rawWgsl, dgWgsl) : rawWgsl,
       vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct', traits: () => traits,
       bindGroupLayoutEntries: [...bindings([V | F, V, V, V, V, V, F], 'urrrrrr'), texture(7), texture(8), texture(9)],
       createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; return { get triangles() { return lastStats.visibleTriangles || batch.lod0Tris; } }; },
@@ -1116,7 +1187,17 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     get slabCount() { return multiSlab.slabCount; },
     get visBufferProvider() { return visController; },
     get streamer() { return streamer; },
-    async whenTexturesReady() { if (visPending && _visBufProm) await _visBufProm.catch(() => null); await texturesProm; await textures?.ready; },
+    get dagStreamer() { return dagStreamer; },
+    getDagStreamer() { return dagStreamer; },
+    get rteOrigin64() { return rteOrigin; },
+    setRteOrigin,
+    async whenTexturesReady() {
+      if (visPending && _visBufProm) await _visBufProm.catch(() => null);
+      if (dagStreamerProm) await dagStreamerProm.catch(() => null);
+      await visController?.whenSwReady?.();
+      await texturesProm;
+      await textures?.ready;
+    },
     getLoadErrors() { return [...(textures?.errors ?? [])]; },
     setVizMode(mode) { return changed(set('vizMode', mode, 'setVizMode')); },
     setErrorThreshold(px) { markShadowDirty(); return changed(set('errorThresholdPx', px, 'setErrorThreshold')); },
@@ -1139,6 +1220,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     updateInstances(next) {
       if (disposed) return;
       batch = pack(next);
+      if (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]) applyRteToBatch(batch, rteOrigin[0], rteOrigin[1], rteOrigin[2]);
       batchVer++;
       lastCullKey = '';
       steadyCullHits = 0;
@@ -1160,6 +1242,9 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         ...state, id, attached, supported: attached,
         instanceCount: batch.count, totalClusters: batch.totalWork, virtualTriangles: batch.lod0Tris,
         useBvhTraversal: useBvhTraversal(), twoPassHiZ: useTwoPassHiZ(),
+        swRasterActive: Boolean(visController?.swRasterActive),
+        swPixelThresholdPx: visController?.swPixelThresholdPx ?? 0,
+        dagStreamerActive: Boolean(dagStreamer),
       };
     },
     async readStats() {

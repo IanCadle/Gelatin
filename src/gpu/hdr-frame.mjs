@@ -53,7 +53,10 @@ export async function runSetPost(r, name) {
   r._invalidateBundles();
 }
 
-export function ensureHdrTargets({ rt, settings, width, height, halves, target, needWboit = false, needMotion = false, needContact = false, needTransDepth = false }) {
+export function ensureHdrTargets(r, needTransDepth = false) {
+  const rt = r._rt, settings = r._settings, width = r.width, height = r.height, halves = r._halves;
+  const needWboit = Boolean(r._world?.lists?.wboit?.length), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows);
+  const target = (nm, tw, th, fmt, u, sm) => r._target(nm, tw, th, fmt, u, sm);
   const e = settings.environment, msaa = settings.msaa;
   const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
   const ao = settings.ssao || settings.ssgi, bloom = e.bloomStrength > 0.001;
@@ -99,16 +102,20 @@ export function ensureHdrTargets({ rt, settings, width, height, halves, target, 
   return added;
 }
 
-export function writePostUniforms({ device, width, height, halves, bloomThreshold, bloomTmp, blurTmp, bloomBuffer, blurBuffer }) {
-  const [a, b, c] = halves;
-  bloomTmp.set([1 / width, 1 / height, 0, 0, bloomThreshold, 0.55, 1, 0], 0);
-  bloomTmp.set([1 / a[0], 1 / a[1], 1 / b[0], 1 / b[1], 1 / c[0], 1 / c[1], 0, 0], 64);
-  blurTmp[0] = 1 / a[0]; blurTmp[1] = 0; blurTmp[64] = 0; blurTmp[65] = 1 / a[1];
-  device.queue.writeBuffer(bloomBuffer, 0, bloomTmp);
-  device.queue.writeBuffer(blurBuffer, 0, blurTmp);
+export function writePostUniforms(r) {
+  const [a, b, c] = r._halves;
+  r._bloomTmp.set([1 / r.width, 1 / r.height, 0, 0, r._settings.environment.bloomThreshold, 0.55, 1, 0], 0);
+  r._bloomTmp.set([1 / a[0], 1 / a[1], 1 / b[0], 1 / b[1], 1 / c[0], 1 / c[1], 0, 0], 64);
+  r._blurTmp[0] = 1 / a[0]; r._blurTmp[1] = 0; r._blurTmp[64] = 0; r._blurTmp[65] = 1 / a[1];
+  r.device.queue.writeBuffer(r._bloomBuffer, 0, r._bloomTmp);
+  r.device.queue.writeBuffer(r._blurBuffer, 0, r._blurTmp);
 }
 
-export function bindHdrGroups({ rt, g, part, frame, materials, ext, main, xA, xO, lights, matrices, rep, clm, envSrc, sun, local, sCmp, bloomBuffer, blurBuffer, bg, msaa = 1, oceanSrc = null, shoreView = null }) {
+export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg }) {
+  const rt = r._rt, rep = r._sRep, clm = r._sClm, sCmp = r._sCmp, bloomBuffer = r._bloomBuffer, blurBuffer = r._blurBuffer, msaa = r._settings.msaa;
+  r._oceanFallback ??= makeInlineOceanFallback(r.device, rep);
+  const oceanSrc = r._oceanIfft ?? r._oceanFallback;
+  const shoreView = r._shoreMap?.view ?? r._oceanFallback?.shoreView ?? null;
   const ssr = rt.ssrv ?? rt.sAv;
   const postDepth = msaa === 1 && rt.dv && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? rt.dv : rt.odv;
   const blur = (slot, view) => g('sb', frame, view, rt.odv, part(blurBuffer, slot, SSAO_BLUR_UNIFORM_BYTES), clm);
@@ -133,34 +140,30 @@ export function bindHdrGroups({ rt, g, part, frame, materials, ext, main, xA, xO
   bg.ssContact = rt.csv && rt.odv ? g('cs', frame, rt.odv) : null;
 }
 
-export function renderHdrPath(c) {
-  const { enc, rt, bg, pipes, settings: s, lists, opts, viewport, eye, msaa, seeThrough, ao, ssr, taa, smooth, needsDepth, useGpuCull, width, height, clearValue } = c;
-  const e = s.environment;
+export function renderHdrPath(r, c) {
+  const { enc, lists, opts, viewport, eye, msaa, seeThrough, ao, ssr, taa, smooth, needsDepth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, hasCustom } = c;
+  const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
+  const oceanWl = r._oceanIfft ? (r._oceanIfft.waterLevelOverride != null ? r._oceanIfft.waterLevelOverride - r._rteOrigin[1] : e.waterLevel - r._rteOrigin[1]) : 0;
+  const oceanUnderwater = Boolean(r._oceanIfft && eye[1] < oceanWl + 0.15);
   let calls = 0, triangles = 0;
 
-  const activeVis = [];
-  if (c.visProviders?.size) {
-    for (const vp of c.visProviders.values()) {
-      const on = vp.isActive ? vp.isActive() : vp.enabled ? vp.enabled() : true;
-      if (on) activeVis.push(vp);
-    }
-  }
-  const visCtx = activeVis.length ? { ...c.ctx, targets: c.getFrameGraphTargets() } : null;
+  const activeVis = r._activeVisProviders();
+  const visCtx = activeVis.length ? { ...c.ctx, targets: r.getFrameGraphTargets() } : null;
   for (const vp of activeVis) vp.prepare?.(visCtx);
 
   // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
   let prepassRan = false;
-  if (c.wantZPrepass) {
+  if (wantZPrepass) {
     let zCalls = 0;
-    if (useGpuCull && c.culler) {
-      zCalls = c.culler.drawDepthPrepass(enc, rt.dv, c.world, bg.mainScene);
+    if (useGpuCull && r._culler) {
+      zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene);
     } else {
       const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
       if (pO) {
         const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
         const emitZ = (t) => {
           t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
-          t.setVertexBuffer(0, c.world.vertexBuffer); t.setVertexBuffer(1, c.world.extraBuffer); t.setIndexBuffer(c.world.indexBuffer, 'uint32');
+          t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer); t.setIndexBuffer(r._world.indexBuffer, 'uint32');
           let curP = null, zc = 0;
           for (const it of lists.main) {
             if (!it.n || it.sk || it.uniforms || it.back) continue;
@@ -172,12 +175,12 @@ export function renderHdrPath(c) {
           }
           return zc;
         };
-        if (typeof c.device.createRenderBundleEncoder === 'function') {
-          let cached = c.bundles.zPre;
+        if (typeof r.device.createRenderBundleEncoder === 'function') {
+          let cached = r._bundles.zPre;
           if (!cached) {
-            const bEnc = c.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: 'depth32float', sampleCount: s.msaa });
+            const bEnc = r.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: 'depth32float', sampleCount: s.msaa });
             const zc = emitZ(bEnc);
-            cached = (c.bundles.zPre = { bundle: bEnc.finish(), calls: zc });
+            cached = (r._bundles.zPre = { bundle: bEnc.finish(), calls: zc });
           }
           if (cached.calls > 0) zp.executeBundles([cached.bundle]);
           zCalls = cached.calls;
@@ -197,20 +200,20 @@ export function renderHdrPath(c) {
   });
   solid.setBindGroup(0, bg.mainScene);
   if (useGpuCull) {
-    calls += c.drawCulledMain(solid, false, !prepassRan);
+    calls += drawCulledMain(solid, false, !prepassRan);
   } else {
-    const bc = c.tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false);
-    calls += bc >= 0 ? bc : c.draw(solid, lists.main, false, Boolean(c.hasCustom || viewport));
+    const bc = r._tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false);
+    calls += bc >= 0 ? bc : r._draw(solid, lists.main, false, null, Boolean(hasCustom || viewport));
   }
   solid.setBindGroup(0, bg.mainScene);
-  calls += c.drawScatter(solid, (sc) => sc.pipe, (sc) => {
+  calls += r._drawScatter(solid, (sc) => sc.pipe, (sc) => {
     solid.setBindGroup(1, sc.drawGroup); if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
-  calls += c.drawCustom(solid, 'postOpaque', true);
+  calls += drawCustom(solid, 'postOpaque', true);
   const skyP = pipes.use('sky') ?? pipes.get('sky');
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++; }
-  calls += c.drawCustom(solid, 'postOpaque', false);
+  calls += drawCustom(solid, 'postOpaque', false);
   solid.end();
 
   // VisBuffer provider hooks (rasterPass/renderVisBuffer -> resolvePass/resolveShading for meshlet CLOD/VisBuffer).
@@ -222,7 +225,7 @@ export function renderHdrPath(c) {
 
   const size = [width, height, 1];
   // When msaa === 1 and only TAA/SSR need depth (no seeThrough/AO/contact/external depth requests), bg.taa/bg.ssr read rt.dv directly — skip the 3.7 MB depth copy!
-  const needOdCopy = needsDepth && (msaa || seeThrough || ao || s.contactShadows || c.depthRequested || activeVis.length > 0 || Boolean(c.preLightingHook));
+  const needOdCopy = needsDepth && (msaa || seeThrough || ao || s.contactShadows || r._depthRequests > 0 || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth);
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -230,31 +233,29 @@ export function renderHdrPath(c) {
       if (drPipe) { p.setPipeline(drPipe); p.setBindGroup(0, bg.dRes); p.draw(3); calls++; }
       p.end();
     } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, size);
-    c.setHasDepth(!viewport);
+    r._hasDepth = !viewport;
   } else if (needsDepth) {
-    c.setHasDepth(!viewport);
+    r._hasDepth = !viewport;
   }
+  if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, rt.odv ?? (!msaa ? rt.dv : null));
   if (seeThrough) {
     if (msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
     else enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
   }
   // Pre-lighting G-Buffer / depth-resolved hook for custom deferred decals or probe overlays.
-  if (c.preLightingHook) c.preLightingHook({ encoder: enc, targets: c.getFrameGraphTargets(), frameUniformBuffer: c.ctx.frameUniformBuffer, time: c.ctx.time, camera: c.ctx.camera });
-  if (c.motionPass && rt.mvv) calls += c.motionPass.encode(enc, c.motionCtx);
-  if (s.contactShadows && rt.csv && bg.ssContact) calls += c.fullscreen(enc, rt.csv, 'ssContact', bg.ssContact);
+  if (r._preLightingHook) r._preLightingHook({ encoder: enc, targets: r.getFrameGraphTargets(), frameUniformBuffer: c.ctx.frameUniformBuffer, time: c.ctx.time, camera: c.ctx.camera });
+  if (r._ext?.motionPass && rt.mvv) calls += r._ext.motionPass.encode(enc, r._ext.motionCtx?.(r, c.ctx) ?? null);
+  if (s.contactShadows && rt.csv && bg.ssContact) calls += r._fullscreen(enc, rt.csv, 'ssContact', bg.ssContact);
 
   if (ao) {
-    calls += c.fullscreen(enc, rt.sAv, 'sGen', seeThrough ? bg.occlusion.behind : bg.occlusion.all)
-      + c.fullscreen(enc, rt.sBv, 'sBlr', bg.blur[0]) + c.fullscreen(enc, rt.sAv, 'sBlr', bg.blur[1]);
+    calls += r._fullscreen(enc, rt.sAv, 'sGen', seeThrough ? bg.occlusion.behind : bg.occlusion.all)
+      + r._fullscreen(enc, rt.sBv, 'sBlr', bg.blur[0]) + r._fullscreen(enc, rt.sAv, 'sBlr', bg.blur[1]);
   }
   const hasWboit = lists.wboit?.length > 0;
   if (seeThrough) {
     // 1x transparent pass over resolved opaque color (rt.hv). Never alias writable depthStencilAttachment with sampled rt.odv:
-    // - 1x (!msaa): rt.d is already 1x and distinct from rt.od (copied above), so attach rt.dv directly.
-    // - MSAA + depth-writing water/custom: copy rt.od -> rt.td and attach rt.tdv while bg.tr/soft-particles read rt.odv.
-    // - MSAA + read-only transparents (glass/blend/soft-particles): attach rt.odv with depthReadOnly: true (zero extra copy!).
     const writesDepth = lists.water.length > 0 || Boolean(c.transWritesDepth);
-    const keepPostDepth = hasWboit || ssr || taa || Boolean(c.oceanUnderwater);
+    const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater;
     let transDepth;
     let wboitDepthView;
     if (!msaa) {
@@ -275,11 +276,11 @@ export function renderHdrPath(c) {
     p.setBindGroup(0, bg.tr);
     if (lists.water.length && bg.water) {
       p.setBindGroup(2, bg.water);
-      calls += c.draw(p, lists.water);
+      calls += r._draw(p, lists.water);
     }
-    calls += c.draw(p, c.sorted(lists.glass, eye));
+    calls += r._draw(p, r._sorted(lists.glass, eye));
     p.setBindGroup(0, bg.mainScene);
-    calls += c.draw(p, c.sorted(lists.blend, eye)) + c.drawCustom(p, 'transparent');
+    calls += r._draw(p, r._sorted(lists.blend, eye)) + drawCustom(p, 'transparent');
     p.end();
     // True Weighted Blended OIT MRT (rgba16float accum + r8unorm fragment revealage -> fullscreen resolve).
     if (hasWboit && rt.wbAv && rt.wbRv && bg.wboitRes) {
@@ -291,60 +292,60 @@ export function renderHdrPath(c) {
         depthStencilAttachment: { view: wboitDepthView, depthReadOnly: true },
       });
       wp.setBindGroup(0, bg.mainScene);
-      calls += c.draw(wp, lists.wboit);
+      calls += r._draw(wp, lists.wboit);
       wp.end();
-      calls += c.fullscreen(enc, rt.hv, 'wboitRes', bg.wboitRes, 'load');
+      calls += r._fullscreen(enc, rt.hv, 'wboitRes', bg.wboitRes, 'load');
     }
   }
   if (ssr) {
-    calls += c.fullscreen(enc, rt.ssrv, 'ssr', bg.ssr);
+    calls += r._fullscreen(enc, rt.ssrv, 'ssr', bg.ssr);
     if (bg.ssrBlur && pipes.use('ssrBlr')) {
-      calls += c.fullscreen(enc, rt.ssrBv, 'ssrBlr', bg.ssrBlur[0])
-        + c.fullscreen(enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1]);
+      calls += r._fullscreen(enc, rt.ssrBv, 'ssrBlr', bg.ssrBlur[0])
+        + r._fullscreen(enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1]);
     }
   }
-  if (c.runPhase3Passes) calls += c.runPhase3Passes(enc, c.ctx);
+  if (r._ext) calls += r._ext.encode(enc, c.ctx);
 
   let from = 0, composited = false;
   if (taa) {
-    const to = 1 - c.taaIndex, histOut = to ? rt.tBv : rt.tAv;
-    const canFuseTaaComp = smooth && !ao && !s.contactShadows && e.bloomStrength <= 0.001 && !c.hasExtPost && !c.oceanUnderwater
+    const to = 1 - r._taaIndex, histOut = to ? rt.tBv : rt.tAv;
+    const canFuseTaaComp = smooth && !ao && !s.contactShadows && e.bloomStrength <= 0.001 && !r._ext?.needsHdr && !oceanUnderwater
       && opts.targetTexture === undefined && !viewport && opts.clear !== false;
     const taaCompPipe = canFuseTaaComp ? pipes.use('taaComp') : null;
-    if (taaCompPipe && bg.taa?.[c.taaIndex]) {
+    if (taaCompPipe && bg.taa?.[r._taaIndex]) {
       // Fused 2-target MRT TAA + AgX/PBR-Neutral composite: writes HDR history + final swapchain in ONE pass (skips comp pass + 7.4 MB readback!).
-      const swapView = c.context.getCurrentTexture().createView();
+      const swapView = r.context.getCurrentTexture().createView();
       const tp = enc.beginRenderPass({
         colorAttachments: [
           { view: histOut, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } },
           { view: swapView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } },
         ],
       });
-      tp.setPipeline(taaCompPipe); tp.setBindGroup(0, bg.taa[c.taaIndex]); tp.draw(3); tp.end();
+      tp.setPipeline(taaCompPipe); tp.setBindGroup(0, bg.taa[r._taaIndex]); tp.draw(3); tp.end();
       calls++; composited = true;
     } else {
-      calls += c.fullscreen(enc, histOut, 'taa', bg.taa[c.taaIndex]);
+      calls += r._fullscreen(enc, histOut, 'taa', bg.taa[r._taaIndex]);
     }
-    c.commitTaa(to); from = 1 + to;
+    r._taaIndex = to; r._taaReset = false; from = 1 + to;
   }
   if (!composited && smooth && e.bloomStrength > 0.001 && bg.bloomUp && bg.bloomDn?.[from]) {
     const pDn = pipes.use('bCsDn') ?? pipes.get('bCsDn');
     const pUp = pipes.use('bCsUp') ?? pipes.get('bCsUp');
-    if (pDn && pUp && c.halves) {
+    if (pDn && pUp && r._halves) {
       const bp = enc.beginComputePass();
       bp.setPipeline(pDn); bp.setBindGroup(0, bg.bloomDn[from]);
-      bp.dispatchWorkgroups(Math.ceil(c.halves[0][0] / 16), Math.ceil(c.halves[0][1] / 16), 1);
+      bp.dispatchWorkgroups(Math.ceil(r._halves[0][0] / 16), Math.ceil(r._halves[0][1] / 16), 1);
       bp.setPipeline(pUp); bp.setBindGroup(0, bg.bloomUp);
-      bp.dispatchWorkgroups(Math.ceil(c.halves[1][0] / 16), Math.ceil(c.halves[1][1] / 16), 1);
+      bp.dispatchWorkgroups(Math.ceil(r._halves[1][0] / 16), Math.ceil(r._halves[1][1] / 16), 1);
       bp.end();
       calls += 2;
     }
   }
   if (!composited && opts.targetTexture !== null) {
-    const target = opts.targetTexture ?? c.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
+    const target = opts.targetTexture ?? r.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
     const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
     const tw = isTexture && target.width > 0 ? target.width : width, th = isTexture && target.height > 0 ? target.height : height;
-    calls += c.fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th);
+    calls += r._fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th);
   }
   return { calls, triangles };
 }

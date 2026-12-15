@@ -6,7 +6,7 @@ export const G0_FM = `${G0_F}@group(0)@binding(1)var<storage,read>materials:arra
  * What a scene may use of the surface shader. The shader with all of it is built first and can draw everything; then one with only
  * what the scene does use is built, which has far less to run through (see `Pipelines.trimmed`).
  */
-const TRAITS = ['STUDIO', 'SKY', 'BOXES', 'HDRI', 'CLOUDS', 'FOG', 'SHADOW', 'LAMPS', 'MANY_LAMPS', 'LAMP_SHADOWS', 'VIEWS', 'ANISO', 'COAT', 'SSS', 'PICTURES', 'TRIPLANAR', 'KHR_EXT'];
+const TRAITS = ['STUDIO', 'SKY', 'BOXES', 'HDRI', 'CLOUDS', 'FOG', 'SHADOW', 'LAMPS', 'MANY_LAMPS', 'LAMP_SHADOWS', 'VIEWS', 'ANISO', 'COAT', 'SSS', 'PICTURES', 'TRIPLANAR', 'KHR_EXT', 'DDGI'];
 /** The bits of these traits: `traitBits({ FOG: true })`. */
 export function traitBits(used) {
   let bits = 0;
@@ -45,7 +45,7 @@ const BASE_STRUCTS = `${MESH_STRUCTS}
 struct CompactScatterRecord{posScale:vec4f,packed:vec4u};
 struct VertexIn{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f};`;
 
-const TRAIT_OVERRIDES = TRAITS.map((name) => `override G4_${name}:bool=true;`).join('');
+const TRAIT_OVERRIDES = TRAITS.map((name) => `override G4_${name}:bool=${name === 'DDGI' ? 'false' : 'true'};`).join('');
 const XFORM_BASE = `fn xPos(i:RenderInstanceGpu,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}
 fn xNrm(i:RenderInstanceGpu,n:vec3f)->vec3f{let r0=i.m0.xyz;let r1=i.m1.xyz;let r2=i.m2.xyz;let c0=cross(r1,r2);let c1=cross(r2,r0);let c2=cross(r0,r1);return safeNormalize(vec3f(dot(c0,n),dot(c1,n),dot(c2,n))*select(1.0,-1.0,dot(r0,c0)<0.0),vec3f(0.0,1.0,0.0));}`;
 const MESH_SWAY_WGSL = `${XFORM_BASE}
@@ -87,7 +87,7 @@ export const SHD_COMMON_WGSL = `${BASE_STRUCTS}\n${SWAY_WGSL}`;
 export const SKY_COMMON_WGSL = `${TRAIT_OVERRIDES}\n${BASE_STRUCTS}\n${SKY_NOISE_WGSL}\n${AGX_WGSL}`;
 
 // Pre-strip dead WGSL before createShaderModule for minimal direct-to-swapchain scenes (P-16a cold compile + P-10/P-01/P-12 direct GPU!).
-export const LEAN_DIRECT_FORBIDDEN = traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1 });
+export const LEAN_DIRECT_FORBIDDEN = traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1, DDGI: 1 });
 export const LEAN_SKY_FORBIDDEN = traitBits({ HDRI: 1, CLOUDS: 1, VIEWS: 1 });
 
 export function buildLeanShadowOpaqueWgsl() {
@@ -314,6 +314,7 @@ if(at<=1e-4){return vec3f(0.0);}
 if(G4_LAMP_SHADOWS&&recSh&&abs(lt.spotExtra.z)>0.5){at*=evLocSh(wp,Ng,lt.spotExtra.z,lt.posRange.xyz);}
 return evalBrdfFast(N,T,B,V,L,dot(N,L),bp,al,mt,an,cc,ss,shn)*(lt.colorPower.rgb*at);}
 ${MAT_UV_WGSL}
+fn ddgiSample2(wp:vec3f,N:vec3f,V:vec3f,fb:vec3f)->vec3f{/*G4_DDGI_FN*/return fb;}
 fn shadePbrSurfaceEx(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f,vT:vec3f,vB:vec3f,hasVT:bool,anMap:vec3f)->vec4f{
 var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;
 let wetOn=(u_frame.modeParams.w&(1u<<27u))!=0u;
@@ -362,6 +363,7 @@ let hAct=u_frame.hdriParams.w>0.75;let skyBaked=!hAct&&G4_SKY&&u_frame.hdriParam
 var di=vec3f(0.0);if(useEnvTex){di=textureSampleLevel(hdriIrrTex,hdriSampler,hdriUv(N,hRot),0.0).rgb*hInt;}
 else if(${IN_STUDIO.replace('f.', 'u_frame.')}){di=mix(vec3f(0.07,0.08,0.1),vec3f(0.28,0.3,0.34),clamp(N.y*0.5+0.5,0.0,1.0));}
 else{let su=evalAtmosphereBase(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),u_frame);di=mix(u_frame.groundFog.rgb*(0.28+0.35*max(sd.y,0.05)),mix(u_frame.skyHorizon.rgb*0.72,su,0.55),smoothstep(-0.35,0.85,N.y));}
+if(G4_DDGI&&u_ddgi.globalParams.x>0.5){di=ddgiSample2(i.worldPos,N,V,di);}
 let ambScale=select(ap,1.0,hAct);
 let FssEss=(F0*bp.ab.x+vec3f(bp.ab.y))*bp.ms;let FssE=select(FssEss,mix(FssEss,irF*clamp(1.0-0.55*rg,0.25,1.0),irK),G4_KHR_EXT&&irK>0.001);
 var indRd=max(vec3f(1.0)-FssE,vec3f(0.0))*(1.0-mt)*al*di*(ambScale*ao);
@@ -382,7 +384,13 @@ if(G4_FOG&&u_frame.modeParams.x!=5u&&u_frame.skyHorizon.w>1e-5){let tf=i.worldPo
 let ssrW=clamp((1.0-smoothstep(0.04,0.48,rg))*max(mix(0.32,1.0,mt),cc*0.85),0.0,1.0);
 let outA=select(indShare,floor(indShare*15.0+0.5)*2.0+ssrW,u_frame.postParams.x>0.001);
 return vec4f(max(rd,vec3f(0.0)),outA);}
-fn shadePbrSurface(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f)->vec4f{return shadePbrSurfaceEx(i,m,Ng,N,dx,dy,ux,uy,alIn,rgIn,mt,ccIn,crIn,ao,em,vec3f(1.0,0.0,0.0),vec3f(0.0,0.0,1.0),false,vec3f(1.0,0.5,1.0));}`;`;`;
+fn shadePbrSurface(i:PbrVsOut,m:MaterialGpu,Ng:vec3f,N:vec3f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f,alIn:vec3f,rgIn:f32,mt:f32,ccIn:f32,crIn:f32,ao:f32,em:vec3f)->vec4f{return shadePbrSurfaceEx(i,m,Ng,N,dx,dy,ux,uy,alIn,rgIn,mt,ccIn,crIn,ao,em,vec3f(1.0,0.0,0.0),vec3f(0.0,0.0,1.0),false,vec3f(1.0,0.5,1.0));}`;
 
-export const PBR_GROUP0_BINDINGS_WGSL = `${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var normalTex:texture_2d_array<f32>;@group(0)@binding(4)var ormTex:texture_2d_array<f32>;@group(0)@binding(5)var texSampler:sampler;@group(0)@binding(6)var shadowMap:texture_depth_2d_array;@group(0)@binding(7)var shadowSampler:sampler_comparison;@group(0)@binding(8)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(9)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(10)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(11)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(12)var hdriIrrTex:texture_2d<f32>;@group(0)@binding(13)var hdriSampler:sampler;@group(0)@binding(14)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(15)var extNormalTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;@group(0)@binding(17)var<storage,read>matExt:array<vec4f>;@group(0)@binding(18)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(19)var localShadowMap:texture_depth_2d_array;`;
+const DDGI_MARK = 'fn ddgiSample2(wp:vec3f,N:vec3f,V:vec3f,fb:vec3f)->vec3f{/*G4_DDGI_FN*/return fb;}';
+export function injectDdgiWgsl(code, ddgiHelpers) {
+  if (!ddgiHelpers || !code.includes(DDGI_MARK)) return code;
+  return code.replace(DDGI_MARK, `${ddgiHelpers}\nfn ddgiSample2(wp:vec3f,N:vec3f,V:vec3f,fb:vec3f)->vec3f{return ddgiSampleTwoCascades(ddgiIrrArray,ddgiDistStateArray,hdriSampler,u_ddgi,wp,N,V,fb);}`);
+}
+
+export const PBR_GROUP0_BINDINGS_WGSL = `struct DdgiCascadeDesc{anchorSpacing:vec4f,countsReloc:vec4f,scrollFlags:vec4i,biasHystMaxD:vec4f};struct DdgiCascadeUniform{cascades:array<DdgiCascadeDesc,2>,globalParams:vec4f};${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var normalTex:texture_2d_array<f32>;@group(0)@binding(4)var ormTex:texture_2d_array<f32>;@group(0)@binding(5)var texSampler:sampler;@group(0)@binding(6)var shadowMap:texture_depth_2d_array;@group(0)@binding(7)var shadowSampler:sampler_comparison;@group(0)@binding(8)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(9)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(10)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(11)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(12)var hdriIrrTex:texture_2d<f32>;@group(0)@binding(13)var hdriSampler:sampler;@group(0)@binding(14)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(15)var extNormalTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;@group(0)@binding(17)var<storage,read>matExt:array<vec4f>;@group(0)@binding(18)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(19)var localShadowMap:texture_depth_2d_array;@group(0)@binding(23)var ddgiIrrArray:texture_2d_array<f32>;@group(0)@binding(24)var ddgiDistStateArray:texture_2d_array<f32>;@group(0)@binding(25)var<uniform>u_ddgi:DdgiCascadeUniform;`;
 export const PBR_SHADING_INCLUDE_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${PBR_HDR}`;

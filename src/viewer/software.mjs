@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/software: draws a scene on the processor, for Node, tests, agents and browsers without a GPU.
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
-import { AOV_MODES, aovName, clamp, linearToSrgb, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
+import { AOV_MODES, aovName, clamp, linearToSrgb, mat4, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { asScene } from '../gpu/live-scene.mjs';
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { pictureSize } from '../gpu/texture-source.mjs';
@@ -205,11 +205,31 @@ export function renderSoftware(input, camera = null, opts = {}) {
       light.sky(-v[2], -v[6], -v[10], true, c);
       for (let o = 0; o < picture.length; o += 3) { picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2]; }
     } else {
-      const tall = Math.tan(cam.fovY / 2), wide = tall * cam.aspect;
-      for (let y = 0, o = 0; y < height; y++) for (let x = 0; x < width; x++, o += 3) {
-        const a = (2 * (x + 0.5) / width - 1) * wide, b = (1 - 2 * (y + 0.5) / height) * tall;
-        light.sky(right[0] * a + up[0] * b - v[2], right[1] * a + up[1] * b - v[6], right[2] * a + up[2] * b - v[10], true, c);
-        picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2];
+      // Unproject sky rays via camera-relative invViewProj so off-axis `principalOffset`, `roll`, and asymmetric sub-frustums match WebGPU & WebGL 2 pixel-identically!
+      const hasProj = Boolean(cam.projGL);
+      let ivp;
+      if (hasProj) {
+        const vr = new Float64Array(v);
+        vr[12] = 0; vr[13] = 0; vr[14] = 0; vr[15] = 1;
+        ivp = mat4.invert(mat4.multiply(cam.projGL, vr, new Float64Array(16)), new Float64Array(16));
+      } else {
+        ivp = mat4.invert(cam.viewProjGL, new Float64Array(16));
+      }
+      const m0 = ivp[0], m1 = ivp[1], m2 = ivp[2], m3 = ivp[3];
+      const m4 = ivp[4], m5 = ivp[5], m6 = ivp[6], m7 = ivp[7];
+      const m12 = ivp[12], m13 = ivp[13], m14 = ivp[14], m15 = ivp[15];
+      for (let y = 0, o = 0; y < height; y++) {
+        const ndcY = 1 - 2 * (y + 0.5) / height;
+        const y0 = m4 * ndcY + m12, y1 = m5 * ndcY + m13, y2 = m6 * ndcY + m14, y3 = m7 * ndcY + m15;
+        for (let x = 0; x < width; x++, o += 3) {
+          const ndcX = 2 * (x + 0.5) / width - 1;
+          const iw = 1 / (m3 * ndcX + y3 || 1);
+          const dx = (m0 * ndcX + y0) * iw - (hasProj ? 0 : ex);
+          const dy = (m1 * ndcX + y1) * iw - (hasProj ? 0 : ey);
+          const dz = (m2 * ndcX + y2) * iw - (hasProj ? 0 : ez);
+          light.sky(dx, dy, dz, true, c);
+          picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2];
+        }
       }
     }
   } else {

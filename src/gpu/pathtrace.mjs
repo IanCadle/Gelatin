@@ -8,7 +8,7 @@
 import { CWBVH_TRAVERSE_WGSL, traceSceneRayCpu } from './scene-buffers.mjs';
 
 export const PT_UNIFORM_BYTES = 144; // 9 x vec4
-export const PT_PROBE_UNIFORM_BYTES = 80; // 5 x vec4
+export const PT_PROBE_UNIFORM_BYTES = 1408; // 8 x vec4 + 16 x vec4u (64 scheduled probes) + 64 x vec4f (relocated offsets)
 
 const TWO_PI = Math.PI * 2;
 const INV_PI = 1 / Math.PI;
@@ -606,7 +606,12 @@ struct PtProbeUniform {
   maxSpacingY: vec4<f32>,
   countsSpacingZ: vec4<f32>,
   rangeParams: vec4<u32>, // x = probeStart, y = probeCount, z = raysPerProbe, w = frameSeed
-  jitter: vec4<f32>,
+  listFlags: vec4<u32>,   // x = useScheduledList (0|1), y = useRelocOffsets (0|1), z = 0, w = 0
+  rayRotRow0: vec4<f32>,
+  rayRotRow1: vec4<f32>,
+  rayRotRow2: vec4<f32>,
+  scheduledProbes: array<vec4<u32>, 16>,
+  probeRelocOffsets: array<vec4<f32>, 64>,
 };
 
 @group(1) @binding(3) var<uniform> probeUni: PtProbeUniform;
@@ -620,6 +625,20 @@ fn pt_fib_dir(idx: u32, count: u32) -> vec3<f32> {
   return vec3<f32>(cos(theta) * r, y, sin(theta) * r);
 }
 
+fn pt_fib_dir_rot(idx: u32, count: u32, r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>) -> vec3<f32> {
+  let d = pt_fib_dir(idx, count);
+  return normalize(vec3<f32>(dot(r0, d), dot(r1, d), dot(r2, d)));
+}
+
+fn pt_scheduled_probe(slot: u32) -> u32 {
+  let v = probeUni.scheduledProbes[min(slot >> 2u, 15u)];
+  let lane = slot & 3u;
+  if (lane == 0u) { return v.x; }
+  if (lane == 1u) { return v.y; }
+  if (lane == 2u) { return v.z; }
+  return v.w;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs_pathtrace_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
   let raysPerProbe = probeUni.rangeParams.z;
@@ -628,7 +647,10 @@ fn cs_pathtrace_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let slot = gid.x / raysPerProbe;
   let rayIdx = gid.x - slot * raysPerProbe;
-  let probeIdx = probeUni.rangeParams.x + slot;
+  var probeIdx = probeUni.rangeParams.x + slot;
+  if (probeUni.listFlags.x != 0u && slot < 64u) {
+    probeIdx = pt_scheduled_probe(slot);
+  }
   let counts = vec3<u32>(
     u32(probeUni.countsSpacingZ.x),
     u32(probeUni.countsSpacingZ.y),
@@ -640,8 +662,12 @@ fn cs_pathtrace_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
   let py = rem / counts.x;
   let px = rem - py * counts.x;
   let spacing = vec3<f32>(probeUni.originSpacingX.w, probeUni.maxSpacingY.w, probeUni.countsSpacingZ.w);
-  let origin = probeUni.originSpacingX.xyz + vec3<f32>(f32(px), f32(py), f32(pz)) * spacing;
-  let dir = pt_fib_dir(rayIdx, raysPerProbe);
+  var relocOff = vec3<f32>(0.0);
+  if (probeUni.listFlags.y != 0u && slot < 64u) {
+    relocOff = probeUni.probeRelocOffsets[slot].xyz;
+  }
+  let origin = probeUni.originSpacingX.xyz + vec3<f32>(f32(px), f32(py), f32(pz)) * spacing + relocOff;
+  let dir = pt_fib_dir_rot(rayIdx, raysPerProbe, probeUni.rayRotRow0.xyz, probeUni.rayRotRow1.xyz, probeUni.rayRotRow2.xyz);
   var rng = (probeIdx * 1973u + rayIdx * 9277u + probeUni.rangeParams.w * 26699u + 17u) | 1u;
   outRayRadianceDist[gid.x] = pt_trace_path(origin, dir, &rng);
 }
@@ -1087,16 +1113,26 @@ export class BoundedPathTracer {
     return { dispatchedTiles: batch.tiles.length, sampleIndex: batch.sampleIndex, completedSample: batch.completedSample, rect };
   }
 
-  /** Dispatch probe-ray tracing into `outRayRadianceDistBuffer` for DDGI probe / lightmap baking. */
+  /** Dispatch probe-ray tracing into `outRayRadianceDistBuffer` for DDGI probe / lightmap baking.
+   *  Supports scheduled `updateProbeList` (`opts.probeIndices`), relocated probe origins (`ddgiGrid.probeStates`),
+   *  and shared SO(3) Fibonacci ray rotation (`opts.rayRotation`) for 1:1 trace/blend parity.
+   */
   bakeProbes(encoder, ddgiGrid, outRayRadianceDistBuffer, opts = {}) {
-    if (!this.device || !this.packedScene || !ddgiGrid) return { tracedRays: 0 };
+    if (!this.device || !this.packedScene || !ddgiGrid) return { tracedRays: 0, rayRotation: null };
     const gpu = this.packedScene.gpu ?? this.packedScene.uploadToGpu(this.device);
     const tlasBuf = opts.tlasNodesBuffer ?? gpu.tlasNodesBuffer;
+    const probeIndices = opts.probeIndices ?? null;
+    const useScheduledList = Boolean(probeIndices && probeIndices.length > 0 && probeIndices.length <= 64);
     const probeStart = (opts.probeStart ?? 0) | 0;
-    const probeCount = Math.max(0, (opts.probeCount ?? ddgiGrid.probeCount) | 0);
+    const probeCount = useScheduledList
+      ? probeIndices.length
+      : Math.max(0, (opts.probeCount ?? ddgiGrid.probeCount) | 0);
     const raysPerProbe = Math.max(1, (opts.raysPerProbe ?? ddgiGrid.raysPerProbe) | 0);
     const totalRays = probeCount * raysPerProbe;
-    if (totalRays <= 0) return { tracedRays: 0 };
+    if (totalRays <= 0) return { tracedRays: 0, rayRotation: null };
+
+    const rot = opts.rayRotation ?? { row0: [1, 0, 0], row1: [0, 1, 0], row2: [0, 0, 1] };
+    const useReloc = opts.useRelocation !== false && Boolean(ddgiGrid.probeStates) && probeCount <= 64;
 
     this.device.queue.writeBuffer(this.uniformBuf, 0, this.packUniforms(null, { x: 0, y: 0, w: 1, h: 1 }, opts.frameSeed ?? 0));
     const pAb = new ArrayBuffer(PT_PROBE_UNIFORM_BYTES);
@@ -1109,6 +1145,24 @@ export class BoundedPathTracer {
     pU[13] = probeCount >>> 0;
     pU[14] = raysPerProbe >>> 0;
     pU[15] = (opts.frameSeed ?? 0) >>> 0;
+    pU[16] = useScheduledList ? 1 : 0;
+    pU[17] = useReloc ? 1 : 0;
+    pF[20] = rot.row0[0]; pF[21] = rot.row0[1]; pF[22] = rot.row0[2];
+    pF[24] = rot.row1[0]; pF[25] = rot.row1[1]; pF[26] = rot.row1[2];
+    pF[28] = rot.row2[0]; pF[29] = rot.row2[1]; pF[30] = rot.row2[2];
+    const relocSlots = Math.min(probeCount, 64);
+    for (let s = 0; s < relocSlots; s++) {
+      const pIdx = useScheduledList ? (probeIndices[s] >>> 0) : ((probeStart + s) >>> 0);
+      if (useScheduledList) pU[32 + s] = pIdx;
+      if (useReloc) {
+        const ro = pIdx * 4;
+        const dst = 96 + s * 4;
+        pF[dst] = ddgiGrid.probeStates[ro] ?? 0;
+        pF[dst + 1] = ddgiGrid.probeStates[ro + 1] ?? 0;
+        pF[dst + 2] = ddgiGrid.probeStates[ro + 2] ?? 0;
+        pF[dst + 3] = ddgiGrid.probeStates[ro + 3] ?? 0;
+      }
+    }
     this.device.queue.writeBuffer(this.probeUniformBuf, 0, pAb);
 
     const sceneBg = this.device.createBindGroup({
@@ -1141,7 +1195,7 @@ export class BoundedPathTracer {
     pass.setBindGroup(1, probeBg);
     pass.dispatchWorkgroups(Math.ceil(totalRays / 64), 1, 1);
     pass.end();
-    return { tracedRays: totalRays };
+    return { tracedRays: totalRays, rayRotation: rot, usedScheduledList: useScheduledList, usedRelocation: useReloc };
   }
 
   getAccumTexture() {

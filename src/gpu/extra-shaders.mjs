@@ -41,8 +41,10 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const hH = !hOut || /\bheight\s*:/.test(s), hEm = !hOut || /\bemissive\s*:/.test(s), hCo = !hOut || /\bclearcoat\s*:/.test(s);
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
+  const hasVtx = m === 'mesh' && /\bfn\s+g4_eval_vertex\b/.test(s);
+  const vtxWorld = opts?.displacementSpace === 'world';
   const g1 = m === 'skinned' ? `${SKIN_G1}${SKIN_H}` : m === 'scatter' ? G1_SC : G1_I;
-  const vs = m === 'skinned' ? PBR_SK_VS : m === 'scatter' ? PBR_SC_VS : PBR_M_VS;
+  let uniDecl = '';
   let uniSetup = 'let fo=g4_eval_material(fi);';
   let gradCall = hasAnalyticGrad ? `${gradFn}(fi)` : '';
   if (hU) {
@@ -50,6 +52,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     const fields = extractFieldUniforms({ wgsl: s, uniforms: opts?.uniforms, ast: opts?.ast });
     const baseDecl = hasDefFn ? 'var g4u:G4FieldUniforms=g4_default_uniforms();' : 'var g4u:G4FieldUniforms;';
     if (hasDefFn) {
+      uniDecl = baseDecl;
       uniSetup = `${baseDecl}let fo=g4_eval_material(fi,g4u);`;
     } else {
       const fNum = (n) => { const x = Number.isFinite(Number(n)) ? Number(n) : 0; const st = String(x); return st.includes('.') || st.includes('e') || st.includes('E') ? st : st + '.0'; };
@@ -61,13 +64,19 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
         const arr = Array.isArray(val) || ArrayBuffer.isView(val) ? val : [0, 0, 0, 0];
         return `g4u.${fl.wgslField}=vec${w}<f32>(${Array.from({ length: w }, (_, j) => fNum(arr[j] ?? 0)).join(',')});`;
       }).join('');
-      uniSetup = `${baseDecl}${inits}let fo=g4_eval_material(fi,g4u);`;
+      uniDecl = `${baseDecl}${inits}`;
+      uniSetup = `${uniDecl}let fo=g4_eval_material(fi,g4u);`;
     }
     if (hasAnalyticGrad) {
       const gradTakesU = new RegExp(`\\bfn\\s+${gradFn}\\s*\\([^)]*,`).test(s);
       gradCall = gradTakesU ? `${gradFn}(fi,g4u)` : `${gradFn}(fi)`;
     }
   }
+  const vtxCall = hU ? `${uniDecl}let fvo=g4_eval_vertex(fvi,g4u);` : 'let fvo=g4_eval_vertex(fvi);';
+  const displacedMeshVs = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0));}let m=materials[n.ids.y];${vtxWorld
+    ? `let bp=xPos(n,v.position);let bn=xNrm(n,v.normal);let fvi=G4FieldVertexIn(bp,bn,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.camPosTime.w,f32(ii),v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);`
+    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.camPosTime.w,f32(ii),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);`}let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(G4_KHR_EXT){wt=xTan(n,v.tangent);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt);}`;
+  const vs = m === 'skinned' ? PBR_SK_VS : m === 'scatter' ? PBR_SC_VS : (hasVtx ? displacedMeshVs : PBR_M_VS);
   // Prefer analytical forward-mode AD bump gradient when emitted (eliminates 2x2 quad dpdx/dpdy block artifacts).
   const bumpCode = hasAnalyticGrad
     ? `let hg=${gradCall};let sg=hg-Ng*dot(hg,Ng);N=safeNormalize(N-sg*(mt.texMapping.w*0.35),Ng);`

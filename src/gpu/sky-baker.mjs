@@ -544,10 +544,11 @@ export class DynamicSkyBaker {
   }
 
   /** Returns true when sky state changed and commands were recorded onto `encoder`. */
-  bakeIfNeeded(encoder, env, timeSec) {
+  bakeIfNeeded(encoder, env, timeSec, trueAltitudeM = null) {
     if (this.disposed) return false;
     const tBucket = env.cloudCoverage > 0.01 ? Math.floor(timeSec) : 0;
-    const key = `${env.preset}|${env.sunDir.map((x) => x.toFixed(3))}|${env.sunIntensity.toFixed(2)}|${env.cloudCoverage.toFixed(2)}|${env.skyZenith.map((x) => x.toFixed(2))}|${env.skyHorizon.map((x) => x.toFixed(2))}|${tBucket}`;
+    const altBucket = Number.isFinite(trueAltitudeM) ? Math.floor(Math.max(0, trueAltitudeM) / 250) : 0;
+    const key = `${env.preset}|${env.sunDir.map((x) => x.toFixed(3))}|${env.sunIntensity.toFixed(2)}|${env.cloudCoverage.toFixed(2)}|${env.skyZenith.map((x) => x.toFixed(2))}|${env.skyHorizon.map((x) => x.toFixed(2))}|${tBucket}|${altBucket}`;
     if (key === this.lastKey) return false;
     this.lastKey = key;
 

@@ -5,11 +5,11 @@
 // positional arguments and limits how much work one entry may ask for.
 
 import {
-  bevelBox, sphere, cylinder, torus, plane, lathe, extrude2D, loftSpline, tubeSpline,
-  involuteGear, sdfMesh, terrainMesh, text3D, raw,
+  bevelBox, sphere, cylinder, torus, plane, panel, lathe, extrude2D, loftSpline, tubeSpline, sweep,
+  convexHull3D, involuteGear, sdfMesh, terrainMesh, text3D, raw,
 } from '../geom/index.mjs';
 import { GEAR_OPTS } from '../geom/gear.mjs';
-import { EXTRUDE2D_OPTS, LATHE_OPTS, LOFT_OPTS, TUBE_OPTS } from '../geom/parametric.mjs';
+import { EXTRUDE2D_OPTS, LATHE_OPTS, LOFT_OPTS, SWEEP_OPTS, TUBE_OPTS } from '../geom/parametric.mjs';
 import { SDF_MESH_OPTS } from '../geom/sdf-mesh.mjs';
 import { sdfFromOps } from '../geom/sdf-ops.mjs';
 import { TERRAIN_OPTS } from '../geom/terrain.mjs';
@@ -25,7 +25,7 @@ export const GENERATOR_LIMITS = Object.freeze({
   maxTeeth: 2048,
   maxSpokes: 64,
   maxToothSteps: 8,
-  maxSdfResolution: 64,
+  maxSdfResolution: 192,
   maxSdfPrimitives: 256,
   maxTerrainSide: 257,
   maxSplinePoints: 2048,
@@ -69,14 +69,18 @@ const count = (list) => (Array.isArray(list) ? list.length : 0);
  */
 const GENERATORS = {
   bevelBox: {
-    keys: ['width', 'height', 'length', 'bevel', 'bevelSegs'],
+    keys: ['width', 'height', 'length', 'bevel', 'bevelSegs', 'omitFaces', 'uvMode'],
     aliases: { w: 'width', h: 'height', thickness: 'height', deckThickness: 'height', depth: 'length', d: 'length' },
     size: ['width', 'height', 'length'],
     caps: { bevelSegs: [0, L.maxSubdivisions] },
     work: ({ bevelSegs = 1 }) => 3 * (12 + 48 * (bevelSegs + 1) ** 2),
     // The geom default bevel is 4 cm, which rounds a thin plank into a rod. Documents get 4% of the thinnest side.
-    build: ({ width = 1, height = 1, length = 1, bevel = Math.max(0, Math.min(width, height, length) * 0.04), bevelSegs = 1 }) =>
-      bevelBox(width, height, length, bevel, bevelSegs),
+    build: ({ width = 1, height = 1, length = 1, bevel = Math.max(0, Math.min(width, height, length) * 0.04), bevelSegs = 1, omitFaces, uvMode }) => {
+      const opts = {};
+      if (omitFaces !== undefined) opts.omitFaces = omitFaces;
+      if (uvMode !== undefined) opts.uvMode = uvMode;
+      return bevelBox(width, height, length, bevel, bevelSegs, Object.keys(opts).length ? opts : undefined);
+    },
   },
   sphere: {
     keys: ['radius', 'widthSegs', 'heightSegs'],
@@ -111,6 +115,15 @@ const GENERATORS = {
     caps: { segX: [1, L.maxSegments], segZ: [1, L.maxSegments] },
     work: ({ segX = 1, segZ = 1 }) => 8 * segX * segZ,
     build: ({ width, depth, segX, segZ }) => plane(width, depth, segX, segZ),
+  },
+  panel: {
+    keys: ['width', 'height', 'segX', 'segY', 'thickness', 'omitFaces', 'uvMode', 'computeDerivatives'],
+    aliases: { w: 'width', h: 'height', depth: 'thickness', segmentsX: 'segX', segmentsY: 'segY' },
+    size: ['width', 'height'],
+    caps: { segX: [1, L.maxSegments], segY: [1, L.maxSegments] },
+    work: ({ segX = 1, segY = 1, thickness = 0 }) =>
+      8 * segX * segY * (thickness > 0 ? 2 : 1) + (thickness > 0 ? 16 * (segX + segY) : 0),
+    build: ({ width, height, ...opts }) => panel(width, height, opts),
   },
   lathe: {
     keys: ['profile2D', 'segs', ...LATHE_OPTS],
@@ -150,6 +163,22 @@ const GENERATORS = {
     lengths: { pathPoints3D: L.maxSplinePoints },
     work: ({ pathPoints3D, radialSegs = 12, smooth, subdivisions = smooth ? 6 : 1 }) => 20 * count(pathPoints3D) * radialSegs * subdivisions,
     build: ({ pathPoints3D, radius, ...opts }) => tubeSpline(pathPoints3D, radius, opts),
+  },
+  sweep: {
+    keys: ['profile2D', 'pathPoints3D', ...SWEEP_OPTS],
+    aliases: { profile: 'profile2D', path: 'pathPoints3D', points: 'pathPoints3D', upHint: 'up' },
+    caps: { subdivisions: [1, 64] },
+    lengths: { profile2D: L.maxProfilePoints, pathPoints3D: L.maxSplinePoints },
+    work: ({ profile2D, pathPoints3D, smooth, subdivisions = smooth ? 6 : 1 }) =>
+      24 * count(profile2D) * count(pathPoints3D) * subdivisions,
+    build: ({ profile2D, pathPoints3D, ...opts }) => sweep(profile2D, pathPoints3D, opts),
+  },
+  convexHull3D: {
+    keys: ['points', 'mergeCoplanar', 'uvMode', 'computeDerivatives'],
+    aliases: { points3D: 'points', vertices: 'points' },
+    lengths: { points: L.maxSplinePoints },
+    work: ({ points }) => 40 * count(points) * Math.max(1, Math.log2(Math.max(2, count(points)))),
+    build: ({ points, ...opts }) => convexHull3D(points, opts),
   },
   involuteGear: {
     keys: [...GEAR_OPTS],
@@ -204,7 +233,7 @@ export const CANONICAL_GENERATORS = Object.freeze(Object.keys(GENERATORS));
 const NAMES = new Map([
   ...CANONICAL_GENERATORS.map((name) => [name.toLowerCase(), name]),
   ['box', 'bevelBox'], ['primitive', 'bevelBox'], ['gear', 'involuteGear'],
-  ['sdf', 'sdfMesh'], ['terrain', 'terrainMesh'], ['text', 'text3D'],
+  ['hull', 'convexHull3D'], ['sdf', 'sdfMesh'], ['terrain', 'terrainMesh'], ['text', 'text3D'],
 ]);
 
 /** The built-in generator that `name` means, or null. */

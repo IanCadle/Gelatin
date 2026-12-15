@@ -5,7 +5,7 @@
  * passes `lintScene`.
  */
 
-import type { RenderLayer, SourceTag, Vec2, Vec3, Vec3Input } from './core.js';
+import type { RenderLayer, SourceTag, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
 import type { RenderSceneInput } from './gpu.js';
 import type {
   Constraint,
@@ -18,10 +18,16 @@ import type {
   SolveConstraintsResult,
 } from './constraints.js';
 
+export type IRGeneratorName =
+  | 'bevelBox' | 'sphere' | 'cylinder' | 'torus' | 'plane' | 'panel'
+  | 'lathe' | 'extrude2D' | 'loftSpline' | 'tubeSpline' | 'sweep' | 'convexHull3D'
+  | 'involuteGear' | 'sdfMesh' | 'terrainMesh' | 'text3D' | 'raw'
+  | (string & {});
+
 export interface IRBaseEntry {
   id: string;
   name?: string;
-  generator: string;
+  generator: IRGeneratorName;
   /** SemVer string pinning generator behavior (e.g. `'1.0.0'`). */
   version: string;
   /** Generator parameters under their real names. Aliases, and transforms written here, are moved when a document is read. */
@@ -29,7 +35,7 @@ export interface IRBaseEntry {
   pos?: Vec3Input;
   rot?: Vec3Input;
   scale?: Vec3Input;
-  /** Extent of an object whose generator is not built in. For `bevelBox` and `plane` it is read into `params`. */
+  /** Extent of an object whose generator is not built in. For `bevelBox`, `plane` and `panel` it is read into `params`. */
   size?: Vec3Input;
   material?: Record<string, unknown>;
   layer?: RenderLayer;
@@ -107,6 +113,23 @@ export interface IRInversePatch {
     tombstones: Record<string, IRTombstone | null>;
     constraints?: Constraint[];
   };
+}
+
+export interface IRCamera {
+  eye?: Vec3Input;
+  target?: Vec3Input;
+  up?: Vec3Input;
+  fovDeg?: number;
+  fovY?: number;
+  near?: number;
+  far?: number;
+  yaw?: number;
+  pitch?: number;
+  distance?: number;
+  /** Optional NDC optical-axis shift `[ox, oy]` (`ox = 2*cx/W - 1`, `oy = 1 - 2*cy/H`). */
+  principalOffset?: Vec2Input;
+  /** Optional camera roll in radians, right-handed about `normalize(target - eye)`. */
+  roll?: number;
 }
 
 export interface IRGiVolume {

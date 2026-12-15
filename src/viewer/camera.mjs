@@ -2,7 +2,7 @@
 // prefers-reduced-motion support, automatic bounds framing, and dual WebGPU Reversed-Z / WebGL 2 matrices.
 
 import {
-  ANYTHING, AOV_MODES, clamp, computeBounds, DIRECTION, entryTransform, mat4, numberFrom, readOptions, transformBounds, TRIPLE, unpackCompactScatter, vec3, warnOnce,
+  ANYTHING, AOV_MODES, applyCameraRoll, clamp, computeBounds, DIRECTION, entryTransform, mat4, numberFrom, readOptions, transformBounds, TRIPLE, unpackCompactScatter, vec3, warnOnce,
 } from '../core/index.mjs';
 
 /** Keys 0 to 7 pick these, in order. */
@@ -14,10 +14,16 @@ const DEG2RAD = Math.PI / 180;
 // Just short of straight up and down, where yaw would mean nothing: a camera above its target is off by less than a ten-thousandth.
 const MAX_PITCH = Math.PI * 0.5 - 1e-4;
 
+const PAIR = [
+  (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 2 && Number.isFinite(v[0]) && Number.isFinite(v[1]),
+  'two finite numbers [ox, oy]',
+];
+
 const POSE = /* @__PURE__ */ (() => ({
   eye: TRIPLE, target: TRIPLE, up: DIRECTION, yaw: numberFrom(), pitch: numberFrom(), distance: numberFrom(0),
   fovY: [(v) => v > 0 && v < Math.PI, 'radians between 0 and pi (fovDeg takes degrees)'], fovDeg: [(v) => v > 0 && v < 180, 'degrees between 0 and 180'],
   near: numberFrom(1e-4), far: numberFrom(1e-4), ortho: ANYTHING, orthoHeight: numberFrom(1e-4),
+  principalOffset: PAIR, roll: numberFrom(),
 }))();
 const CONTROLS = /* @__PURE__ */ (() => ({
   ...POSE, aspect: numberFrom(1e-3), minDistance: numberFrom(0), maxDistance: numberFrom(0), orbitSpeed: numberFrom(), panSpeed: numberFrom(), zoomSpeed: numberFrom(),
@@ -36,7 +42,12 @@ function readPose(pose, rules, where, say) {
   const state = Boolean(pose?.viewProjGL);
   let clean = pose;
   let fovDegMistake = null;
-  if (state) clean = Object.fromEntries(Object.keys(rules).map((k) => [k, pose[k]]));
+  if (state) {
+    clean = Object.fromEntries(Object.keys(rules).map((k) => [k, pose[k]]));
+    if (pose.roll && pose.up && pose.eye && pose.target) {
+      clean.up = applyCameraRoll(pose.eye, pose.target, pose.up, -pose.roll);
+    }
+  }
   else if (pose && typeof pose === 'object' && !Array.isArray(pose)) {
     const badFov = typeof pose.fovY === 'number' && Number.isFinite(pose.fovY) && pose.fovY >= Math.PI && pose.fovY < 180;
     let hasMeta = badFov;
@@ -108,6 +119,10 @@ export class OrbitCameraController {
     this.orthoHeight = opts.orthoHeight ?? null;
     this.near = opts.near ?? 0.05;
     this.far = opts.far ?? 1000;
+    this.roll = opts.roll ?? 0;
+    this.desiredRoll = this.roll;
+    this.principalOffset = opts.principalOffset ? [opts.principalOffset[0], opts.principalOffset[1]] : [0, 0];
+    this.desiredPrincipalOffset = [this.principalOffset[0], this.principalOffset[1]];
     this.minDistance = opts.minDistance ?? 0.08;
     this.maxDistance = opts.maxDistance ?? 2000;
     this.aspect = opts.aspect ?? (16 / 9);
@@ -184,6 +199,9 @@ export class OrbitCameraController {
     this.yaw = this.desiredYaw;
     this.pitch = this.desiredPitch;
     this.distance = this.desiredDistance;
+    this.roll = this.desiredRoll;
+    this.principalOffset[0] = this.desiredPrincipalOffset[0];
+    this.principalOffset[1] = this.desiredPrincipalOffset[1];
     this._dirty = true;
   }
 
@@ -199,6 +217,8 @@ export class OrbitCameraController {
       orthoHeight: this.orthoHeight,
       near: this.near,
       far: this.far,
+      roll: this.desiredRoll,
+      principalOffset: [...this.desiredPrincipalOffset],
     };
   }
 
@@ -213,6 +233,8 @@ export class OrbitCameraController {
     this.orthoHeight = this._home.orthoHeight;
     this.near = this._home.near;
     this.far = this._home.far;
+    this.desiredRoll = this._home.roll;
+    this.desiredPrincipalOffset = [...this._home.principalOffset];
     if (opts.immediate || this.reducedMotion) {
       this._snapToDesired();
     }
@@ -270,6 +292,10 @@ export class OrbitCameraController {
       this.far = this.near * 1000;
     }
     if (p.up) this.up = vec3.normalize(p.up);
+    if (p.roll !== undefined) this.desiredRoll = p.roll;
+    if (p.principalOffset !== undefined) {
+      this.desiredPrincipalOffset = [p.principalOffset[0], p.principalOffset[1]];
+    }
 
     if (p.eye) {
       this.lookAt(p.eye, p.target ?? this.desiredTarget, this.up, opts);
@@ -346,7 +372,8 @@ export class OrbitCameraController {
   pan(dxNorm, dyNorm) {
     const eye = this._computeEye(this.desiredTarget, this.desiredYaw, this.desiredPitch, this.desiredDistance);
     const forward = vec3.normalize(vec3.sub(this.desiredTarget, eye));
-    const right = vec3.normalize(vec3.cross(forward, this.up));
+    const effUp = this.desiredRoll ? applyCameraRoll(eye, this.desiredTarget, this.up, this.desiredRoll) : this.up;
+    const right = vec3.normalize(vec3.cross(forward, effUp));
     const camUp = vec3.normalize(vec3.cross(right, forward));
     const spanY = this.ortho && this.orthoHeight > 0 ? this.orthoHeight : 2 * this.desiredDistance * Math.tan(this.fovY * 0.5);
     const spanX = spanY * this.aspect;
@@ -380,11 +407,15 @@ export class OrbitCameraController {
     const dtx = this.desiredTarget[0] - this.target[0];
     const dty = this.desiredTarget[1] - this.target[1];
     const dtz = this.desiredTarget[2] - this.target[2];
+    const droll = this.desiredRoll - this.roll;
+    const dox = this.desiredPrincipalOffset[0] - this.principalOffset[0];
+    const doy = this.desiredPrincipalOffset[1] - this.principalOffset[1];
 
     const eps = 1e-5;
     if (
       Math.abs(dyaw) > eps || Math.abs(dpitch) > eps || Math.abs(ddist) > eps ||
-      Math.abs(dtx) > eps || Math.abs(dty) > eps || Math.abs(dtz) > eps
+      Math.abs(dtx) > eps || Math.abs(dty) > eps || Math.abs(dtz) > eps ||
+      Math.abs(droll) > eps || Math.abs(dox) > eps || Math.abs(doy) > eps
     ) {
       this.yaw += dyaw * alpha;
       this.pitch += dpitch * alpha;
@@ -392,6 +423,9 @@ export class OrbitCameraController {
       this.target[0] += dtx * alpha;
       this.target[1] += dty * alpha;
       this.target[2] += dtz * alpha;
+      this.roll += droll * alpha;
+      this.principalOffset[0] += dox * alpha;
+      this.principalOffset[1] += doy * alpha;
       moved = true;
     } else {
       this._snapToDesired();
@@ -417,7 +451,10 @@ export class OrbitCameraController {
     this.aspect = a;
     const eye = this._computeEye(this.target, this.yaw, this.pitch, this.distance);
     const target = [this.target[0], this.target[1], this.target[2]];
-    const up = [this.up[0], this.up[1], this.up[2]];
+    const baseUp = [this.up[0], this.up[1], this.up[2]];
+    const roll = this.roll;
+    const up = roll ? applyCameraRoll(eye, target, baseUp, roll) : baseUp;
+    const principalOffset = [this.principalOffset[0], this.principalOffset[1]];
     const forward = vec3.normalize(vec3.sub(target, eye));
     const right = vec3.normalize(vec3.cross(forward, up));
 
@@ -429,8 +466,8 @@ export class OrbitCameraController {
       projReversedZ = mat4.ortho01(-halfW, halfW, -halfH, halfH, this.far, this.near);
       projGL = mat4.orthoGL(-halfW, halfW, -halfH, halfH, this.near, this.far);
     } else {
-      projReversedZ = mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far);
-      projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far);
+      projReversedZ = mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far, undefined, principalOffset);
+      projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far, undefined, principalOffset);
     }
     const viewProjReversedZ = mat4.multiply(projReversedZ, view);
     const viewProjGL = mat4.multiply(projGL, view);
@@ -448,6 +485,8 @@ export class OrbitCameraController {
       aspect: a,
       near: this.near,
       far: this.far,
+      principalOffset,
+      roll,
       view,
       projReversedZ,
       projGL,
@@ -458,6 +497,16 @@ export class OrbitCameraController {
       ortho: { value: Boolean(this.ortho), enumerable: false },
       orthoHeight: { value: this.ortho ? orthoH : null, enumerable: false },
     });
+  }
+
+  /** Alias for `getCameraState()` preserving full camera state including `principalOffset` and `roll`. */
+  getState(aspect = this.aspect) {
+    return this.getCameraState(aspect);
+  }
+
+  /** Alias for `setPose()` restoring full camera state including `principalOffset` and `roll`. */
+  setState(state = {}, opts = {}) {
+    return this.setPose(state, opts);
   }
 
   /**

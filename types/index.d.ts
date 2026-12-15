@@ -6,10 +6,15 @@
 
 export * from './core.js';
 
-export { compileSdfCpu, defineMaterial } from './field.js';
+export { compileSdfCpu, compileVertexField, defineMaterial, MAX_LOOP_ITERATIONS } from './field.js';
 export type {
   Expr,
   ExprInput,
+  VarExpr,
+  LoopIndexExpr,
+  IfChain,
+  DisplacementSpace,
+  DisplacedVertexPass,
   FieldType,
   FieldBuilderContext,
   FieldBuilderFn,
@@ -22,6 +27,10 @@ export type {
   DefineMaterialOptions,
   MaterialDesc,
   CompiledSdf,
+  CompiledVertexField,
+  VertexEvalInputs,
+  VertexEvalResult,
+  BuildDisplacedVertexWgslOptions,
   VoronoiMode,
   VoronoiOptions,
 } from './field.js';

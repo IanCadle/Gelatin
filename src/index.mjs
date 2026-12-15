@@ -6,7 +6,7 @@ import {
   involuteGear, sdfMesh, sdfFromOps, terrainMesh, text3D, oceanClipmapGrid,
 } from './geom/shapes.mjs';
 export * from './core/public.mjs';
-export * from './field/public.mjs';
+export { defineMaterial, compileSdfCpu, compileVertexField, MAX_LOOP_ITERATIONS } from './field/public.mjs';
 export * from './geom/shapes.mjs';
 export const geom = /* @__PURE__ */ Object.freeze({
   computeNormals, computeSurfaceDerivatives, computePrincipalCurvature, raw, mergeMeshes, transformMesh, validate,

@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.4.0 — Huge Worlds, Bleeding-Edge WebGPU Rendering & Photographic Camera / SDF Upgrades
+
+- **6 Huge Worlds & Bleeding-Edge Rendering Pillars (`src/world/`, `src/core/floating-origin.mjs`, `src/gpu/`, `src/meshlet/`, `src/field/`):**
+  - **Hybrid Compute SW + HW VisBuffer (`swRaster: 'auto'`):** Splits micro-triangles (`< 24 px` desktop / `< 8 px` mobile TBDR) into a Dawn/Naga-legal compute software depth rasterizer while routing larger clusters to hardware raster, paired with **`OutOfCoreDagStreamer`** (`DualSlabAllocator` + crack-free DAG cut evaluation) for out-of-core Cluster-LOD streaming.
+  - **6-Level Virtual Shadow Maps (`shadows: 'vsm'`, `viewer.setVsm()`):** Clipmap VSM page pool (`VsmPagePool`) with GPU depth feedback and sub-page rasterization.
+  - **Procedural Runtime Virtual Texturing (`rvt: true`, `viewer.setRvt()`):** Feedback-driven procedural terrain/surface tile baking (`RuntimeVirtualTextureSystem`) on demand.
+  - **64-Bit Floating Origin, World Streaming & Orbital Atmosphere (`FloatingOrigin64`, `createWorldStreamer`, `atmosphere: 'planet'`, `viewer.setPlanetAtmosphere()`):** Sector-quantized `256 m` Float64 RTE coordinates with `< 1e-4 px` TAA reprojection across sector jumps at `10,000+ km`, `PhysicsSector64`, `SpatialAudioOrigin64`, ring-based chunk streaming, and Hillaire (2020) multi-scattering planetary atmosphere seamless from `0 m` sea level to `500 km` LEO orbit.
+  - **2-Cascade Toroidal DDGI & Programmable Vertex FieldGraph (`gi: 'ddgi'`, `viewer.setGI('ddgi')`, `defineMaterial()`):** Fixed-budget `24 m` indoor + `160 m` outdoor toroidal probe cascades with CWBVH ray tracing, probe relocation, and Fibonacci rotation parity, plus programmable `FieldGraph` vertex control flow (`Var`, `If`/`Else`, TDR-bounded `Loop`, `positionOffset`, and auto-AD `vertexNormal`) across `pbr`/`depth`/`vsm`/`pick`/`visbuffer` passes.
+  - **Lazy `@gelatin/engine/world` (19th Subpath Export):** Zero-cost when unused (`0 KB` added to minimal renders; `47.09 KB` Brotli when imported directly).
+- **Photographic Camera, IR Generator Parity & SDF Primitives (`src/core/math.mjs`, `src/viewer/`, `src/gpu/`, `src/ir/`, `src/geom/sdf-ops.mjs`, `crates/gelatin-solid/`):**
+  - **Off-Axis Photographic Camera:** Added `principalOffset: [ox, oy]` and right-handed `roll` (radians) across `mat4`, `OrbitCameraController`, IR cameras, WebGPU, WebGL 2, and `renderSoftware`.
+  - **IR Generator Parity:** Exposed `sweep`, `panel`, `convexHull3D`, `bevelBox` `omitFaces` & `uvMode`, and `maxSdfResolution: 192` in the JSON IR scene compiler.
+  - **Extended CSG / SDF Ops & `WASM_ABI_VERSION = 7`:** Added `ellipsoid`, `cappedCone`, `roundBox`, `mirror`, and `shell` in both `sdfFromOps` (JS) and `crates/gelatin-solid` (`solid.wasm`, `10.36 KB` Brotli).
+- **Verified Local & Cross-Device Release Gate:**
+  - **CPU & Bundling (`6/6` `pre-push-check`, `npm run test:pack` PASS):** `1136/1136` WASM + `1129/1129` pure-JS tests, `tsc@5` + `tsc@7` + doc recipe typechecks, `21/21` Brotli budgets (`93.28 KB` WebGPU, `78.84 KB` WebGL 2, `30.09 KB` first download, `47.09 KB` `@gelatin/engine/world`, `10.36 KB` `solid.wasm`, `27.69 KB` `meshlet.wasm`), and isolated external Node ESM + Vite `build`/`dev` tarball verification.
+  - **GPU & Three.js Parity (`0` errors):** `18/18` `verify:gpu`, `69/69` `C-01` RTX 3060, `69/69` `C-02` SwiftShader, `51/51` `C-03` WebGL 2, and **`24/25` wins vs Three.js `r187`**.
+  - **BrowserStack 4-Device Real-Hardware Gate (`4/4` PASS, `0` errors, `0` GL errors):** Verified KHR showcase, off-axis `principalOffset` + `roll` (WebGPU & WebGL 2), `FloatingOrigin64` at `10,000,000 m` + `256 m` sector jump, `FieldGraph` vertex displacement (`Var`/`If`/`Loop`/`positionOffset`), `atmosphere: 'planet'`, and `gi: 'ddgi'` across Samsung Galaxy S25 Adreno 830 (`333.3 FPS` showcase, `0.00` WebGPU luma delta vs M1), Apple M1 Firefox 162 Naga (`150.0 FPS` showcase), iPhone 15 Pro Max iOS 26 Safari, and macOS Tahoe Safari 26.4.
+
 ## v1.3.0 — 4-Pillar Hardening: Offline Naga WGSL Validation, 49/49 Khronos glTF Parity, Chaos Resilience & Cold-Start DX
 
 - **Offline Rust `naga 31.0.1` WGSL Validation & Cross-Backend Compliance (`src/field/`, `src/gpu/`, `src/viewer/webgl2.mjs`):**

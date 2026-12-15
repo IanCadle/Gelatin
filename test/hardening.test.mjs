@@ -446,11 +446,11 @@ test('bit-exact Three.js MeshoptDecoder (v1 fec=13/14 + filters) & real Three.js
   }
 });
 
-// 10. Runtime export parity & key .d.ts return shapes across ALL 18 subpaths
-test('all 18 subpaths match .d.ts exports and declared runtime return shapes', async () => {
+// 10. Runtime export parity & key .d.ts return shapes across ALL 19 subpaths
+test('all 19 subpaths match .d.ts exports and declared runtime return shapes', async () => {
   const pkg = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const subpaths = Object.entries(pkg.exports).filter(([k]) => k !== './package.json');
-  assert.equal(subpaths.length, 18, `Expected 18 subpath exports, got ${subpaths.length}`);
+  assert.equal(subpaths.length, 19, `Expected 19 subpath exports, got ${subpaths.length}`);
 
   const coreDts = await fs.readFile(new URL('../types/core.d.ts', import.meta.url), 'utf8');
   for (const [sub, cfg] of subpaths) {

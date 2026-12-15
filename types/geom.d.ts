@@ -81,6 +81,8 @@ export interface BevelBoxOptions extends PrimitiveOptions {
 export interface PanelOptions extends PrimitiveOptions {
   segX?: number;
   segY?: number;
+  thickness?: number;
+  omitFaces?: readonly BoxFaceName[];
   facing?: '+z' | '-z' | '+x' | '-x' | '+y' | '-y';
   doubleSided?: boolean;
 }
@@ -190,6 +192,7 @@ export interface SweepOptions {
   creaseAngleDeg?: number;
   scaleFn?: ((t: number, segmentIndex: number) => number | readonly [number, number]) | null;
   twistFn?: ((t: number, segmentIndex: number) => number) | null;
+  up?: Vec3Input;
   upHint?: Vec3Input;
   uvMode?: UvMode;
   computeDerivatives?: boolean;
@@ -276,20 +279,28 @@ export interface SdfMeshOptions {
 
 /** One shape of a declarative distance field. Shapes apply in order; the first must be a union. */
 export interface SdfShape {
-  prim: 'sphere' | 'box' | 'cylinder' | 'torus' | 'capsule';
+  prim: 'sphere' | 'box' | 'cylinder' | 'torus' | 'capsule' | 'ellipsoid' | 'cappedCone' | 'roundBox';
   /** Default 'union'. */
   combine?: 'union' | 'subtract' | 'intersect' | 'smoothUnion' | 'smoothSubtract' | 'smoothIntersect';
   pos?: Vec3Input;
   /** Euler angles in radians, in the same order as node rotation. */
   rot?: Vec3Input;
   /**
-   * Sizes, all > 0: sphere [radius], box [halfWidth, halfHeight, halfDepth],
-   * cylinder [radius, halfHeight], torus [ringRadius, tubeRadius], capsule [radius, halfHeight].
-   * Cylinder, torus and capsule stand along Y.
+   * Sizes: sphere [radius], box [halfWidth, halfHeight, halfDepth],
+   * cylinder [radius, halfHeight], torus [ringRadius, tubeRadius], capsule [radius, halfHeight],
+   * ellipsoid [rx, ry, rz], cappedCone [rBot, rTop, halfHeight],
+   * roundBox [halfWidth, halfHeight, halfDepth] (optional 4th round >= 0).
+   * Cylinder, torus, capsule and cappedCone stand along Y.
    */
   params?: readonly number[];
   /** Blend width, > 0. Required by the smooth combines and not allowed with the others. */
   smoothK?: number;
+  /** Corner radius >= 0 for `roundBox` (also accepted as `params[3]`). */
+  round?: number;
+  /** Optional domain-mirror fold axes applied to the query point (`p[axis] = abs(p[axis])`) before positioning and evaluating the primitive. */
+  mirror?: readonly ('x' | 'y' | 'z')[];
+  /** Optional shell half-thickness > 0 (`d -> abs(d) - shell`) applied before combining. */
+  shell?: number;
 }
 
 export type TerrainAttributeInput =

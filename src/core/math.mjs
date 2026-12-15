@@ -31,6 +31,27 @@ export const vec3 = {
   lerp: (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t],
 };
 
+const _perspInit = (fovYRad, aspect, out, principalOffset) => {
+  if (out && out.length === 2 && principalOffset == null) {
+    principalOffset = out;
+    out = new Float32Array(16);
+  } else if (out == null) {
+    out = new Float32Array(16);
+  }
+  const f = 1.0 / Math.tan(fovYRad * 0.5);
+  out.fill(0);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[11] = -1;
+  if (principalOffset) {
+    const ox = Number(principalOffset[0]) || 0;
+    const oy = Number(principalOffset[1]) || 0;
+    if (ox) out[8] = -ox;
+    if (oy) out[9] = -oy;
+  }
+  return out;
+};
+
 export const mat4 = {
   identity(out = new Float32Array(16)) {
     out.fill(0);
@@ -123,12 +144,9 @@ export const mat4 = {
     return { pos: [m[off + 12], m[off + 13], m[off + 14]], quat: quatNormalize(q), scale };
   },
   // WebGPU Reversed-Z Perspective (depth 1 at near, 0 at far). Pass `far = Infinity` or `null` for infinite reversed-Z.
-  perspectiveReversedZ(fovYRad, aspect, near, far = Infinity, out = new Float32Array(16)) {
-    const f = 1.0 / Math.tan(fovYRad * 0.5);
-    out.fill(0);
-    out[0] = f / aspect;
-    out[5] = f;
-    out[11] = -1;
+  // Optional `principalOffset = [ox, oy]` shifts the optical axis in NDC (`ox = 2*cx/W - 1`, `oy = 1 - 2*cy/H`).
+  perspectiveReversedZ(fovYRad, aspect, near, far = Infinity, out = new Float32Array(16), principalOffset = null) {
+    out = _perspInit(fovYRad, aspect, out, principalOffset);
     if (far == null || !Number.isFinite(far)) {
       out[10] = 0;
       out[14] = near;
@@ -138,15 +156,11 @@ export const mat4 = {
     }
     return out;
   },
-  // Standard WebGL2 Perspective (-1..1 NDC)
-  perspectiveGL(fovYRad, aspect, near, far, out = new Float32Array(16)) {
-    const f = 1.0 / Math.tan(fovYRad * 0.5);
+  // Standard WebGL2 Perspective (-1..1 NDC). Optional `principalOffset = [ox, oy]` shifts the optical axis in NDC.
+  perspectiveGL(fovYRad, aspect, near, far, out = new Float32Array(16), principalOffset = null) {
+    out = _perspInit(fovYRad, aspect, out, principalOffset);
     const nf = 1 / (near - far);
-    out.fill(0);
-    out[0] = f / aspect;
-    out[5] = f;
     out[10] = (far + near) * nf;
-    out[11] = -1;
     out[14] = 2 * far * near * nf;
     return out;
   },
@@ -210,22 +224,8 @@ export const mat4 = {
    * Eliminates large-coordinate Float32 jitter (far_from_origin < 0.01 px at 1e6+ m).
    */
   lookAtRTE(eye, target, up = [0, 1, 0], out = new Float32Array(16)) {
-    let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
-    let len = Math.hypot(zx, zy, zz);
-    if (len < 1e-8) { zz = 1; len = 1; }
-    zx /= len; zy /= len; zz /= len;
-    let xx = up[1] * zz - up[2] * zy;
-    let xy = up[2] * zx - up[0] * zz;
-    let xz = up[0] * zy - up[1] * zx;
-    len = Math.hypot(xx, xy, xz);
-    if (len < 1e-8) { xx = 1; xy = 0; xz = 0; } else { xx /= len; xy /= len; xz /= len; }
-    const yx = zy * xz - zz * xy;
-    const yy = zz * xx - zx * xz;
-    const yz = zx * xy - zy * xx;
-    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
-    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
-    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
-    out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+    mat4.lookAt(eye, target, up, out);
+    out[12] = 0; out[13] = 0; out[14] = 0;
     return out;
   },
   /** Translate a world matrix into camera-relative (RTE) space by subtracting `eye` in Float64 before narrowing to `out`. */
@@ -302,6 +302,55 @@ export const mat4 = {
     ];
   },
 };
+
+/** Rotate camera `up` right-handedly by `roll` radians about `normalize(target - eye)` (Rodrigues' rotation). */
+export function applyCameraRoll(eye, target, up = [0, 1, 0], roll = 0) {
+  const ux = up?.[0] ?? 0, uy = up?.[1] ?? 1, uz = up?.[2] ?? 0;
+  if (!roll || !Number.isFinite(roll)) return [ux, uy, uz];
+  let kx = (target?.[0] ?? 0) - (eye?.[0] ?? 0);
+  let ky = (target?.[1] ?? 0) - (eye?.[1] ?? 0);
+  let kz = (target?.[2] ?? 0) - (eye?.[2] ?? 0);
+  const kl = Math.hypot(kx, ky, kz);
+  if (kl < 1e-12) return [ux, uy, uz];
+  kx /= kl; ky /= kl; kz /= kl;
+  const c = Math.cos(roll), s = Math.sin(roll), omc = 1 - c;
+  const cx = ky * uz - kz * uy;
+  const cy = kz * ux - kx * uz;
+  const cz = kx * uy - ky * ux;
+  const kdu = kx * ux + ky * uy + kz * uz;
+  return [
+    ux * c + cx * s + kx * kdu * omc,
+    uy * c + cy * s + ky * kdu * omc,
+    uz * c + cz * s + kz * kdu * omc,
+  ];
+}
+
+/**
+ * Extract the 6 inward-pointing normalized Gribb-Hartmann frustum planes `[a, b, c, d]` (24 floats)
+ * from any column-major `viewProj` matrix — exact for both symmetric and off-axis (`principalOffset`) frustums.
+ * Set `reversedZ: false` for standard OpenGL/WebGL 2 `[-1, 1]` NDC; default `reversedZ: true` for WebGPU Reversed-Z `[1, 0]`.
+ */
+export function frustumFromViewProj(vp, opts = {}) {
+  const isBuf = ArrayBuffer.isView(opts) || Array.isArray(opts);
+  const reversedZ = isBuf ? true : opts?.reversedZ !== false;
+  const out = isBuf ? opts : (opts?.out ?? new Float32Array(24));
+  const wp = (i, a, b, c, d) => {
+    const iv = 1 / (Math.hypot(a, b, c) || 1), o = i * 4;
+    out[o] = a * iv; out[o + 1] = b * iv; out[o + 2] = c * iv; out[o + 3] = d * iv;
+  };
+  wp(0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12]);
+  wp(1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12]);
+  wp(2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13]);
+  wp(3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13]);
+  if (reversedZ) {
+    wp(4, vp[2], vp[6], vp[10], vp[14]);
+    wp(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);
+  } else {
+    wp(4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14]);
+    wp(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);
+  }
+  return out;
+}
 
 export function eulerToQuat(rx, ry, rz) {
   const cx = Math.cos(rx * 0.5), sx = Math.sin(rx * 0.5);

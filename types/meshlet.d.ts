@@ -8,6 +8,8 @@
 import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from './core.js';
 import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, VisBufferProvider, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
+import type { SwVisRasterizer, OutOfCoreDagStreamer } from './world.js';
+export type { SwVisRasterizer, OutOfCoreDagStreamer };
 
 export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
 export type MeshletRenderPath = 'forward-1x' | 'visbuffer-baseline' | 'visbuffer-prim-index';
@@ -237,6 +239,8 @@ export interface MeshletAttachOptions {
   maxVisibleClusters?: number;
   /** Explicitly enable/disable desktop fragment depth-equal VisBuffer (auto-disabled on mobile TBDR and small scenes). */
   visBuffer?: boolean;
+  /** Hybrid compute software rasterizer for sub-pixel clusters (`true`, `false`, `'auto'`, or options). */
+  swRaster?: boolean | 'auto' | { pixelThreshold?: number; maxHitsMultiplier?: number; hwEarlyZ?: boolean };
   preferVisBuffer?: boolean;
   visBufferMinClusters?: number;
   /** Maximum storage slab size in bytes (respects mobile 128 MiB limit). */
@@ -245,7 +249,8 @@ export interface MeshletAttachOptions {
   enableStats?: boolean;
   hiZMinClusters?: number;
   bvhMinClusters?: number;
-  streamer?: DagPageStreamer | null;
+  streamer?: DagPageStreamer | OutOfCoreDagStreamer | null;
+  dagStreamer?: OutOfCoreDagStreamer | null;
 }
 
 export interface MeshletRuntimeState {
@@ -284,6 +289,10 @@ export interface MeshletRuntimeController {
   readonly slabCount: number;
   readonly visBufferProvider: VisBufferProvider | null;
   readonly streamer: DagPageStreamer | null;
+  readonly dagStreamer: OutOfCoreDagStreamer | null;
+  readonly rteOrigin64: Float64Array;
+  getDagStreamer(): OutOfCoreDagStreamer | null;
+  setRteOrigin(ox?: number, oy?: number, oz?: number): void;
   setVizMode(mode: MeshletVizMode): number;
   setErrorThreshold(px: number): number;
   setConeCull(enabled: boolean): boolean;

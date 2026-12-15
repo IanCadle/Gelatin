@@ -252,14 +252,15 @@ test('RTE Float64 camera-relative transforms keep far_from_origin (100,000 m) pr
   const rec = r._world.records.find('farBox');
   assert.equal(rec.pos64[0], FAR, 'exact Float64 translation retained on record');
   r.render({ eye: [FAR, 0, 5], target: [FAR, 0, 0] }, 0, { force: true });
-  // RTE origin shifted to camera eye [FAR, 0, 0] so uploaded GPU instance translation is 0 in Float32!
-  assert.equal(r._world.rteOrigin[0], FAR);
+  // Sector-quantized 256 m RTE origin snaps to floor(100000/256)*256 = 99840 so GPU instance translation is exact 160 in Float32!
+  const expectedSector = Math.floor(FAR / 256) * 256;
+  assert.equal(r._world.rteOrigin[0], expectedSector);
   const gpuTx = r._world.instances.f32[rec.slot * 16 + 3];
-  assert.equal(gpuTx, 0, 'instance translation uploaded relative to Float64 RTE origin');
+  assert.equal(gpuTx, FAR - expectedSector, 'instance translation uploaded relative to 256 m sector-quantized Float64 RTE origin');
 
-  // Verify projected NDC error of farBox (relative pos [0, 0, -5] from RTE origin [FAR, 0, 5]) is < 0.01 px on 1920x1080!
+  // Verify projected NDC error of farBox (sector-relative pos [160, 0, 0] with eyeRel [160, 0, 5]) is < 0.01 px on 1920x1080!
   const vp = r._steadyViewProj;
-  const rx = 0, ry = 0, rz = -5;
+  const rx = FAR - expectedSector, ry = 0, rz = 0;
   const cx = vp[0] * rx + vp[4] * ry + vp[8] * rz + vp[12];
   const cw = vp[3] * rx + vp[7] * ry + vp[11] * rz + vp[15];
   const pxX = ((cx / cw) * 0.5 + 0.5) * 1920;

@@ -441,13 +441,38 @@ const FIELD_INPUT_STRUCT = `struct G4FieldInput {
   vec3 cameraPos;
 };`;
 
-function fmtGlslLiteral(type, val) {
+export function fmtGlslLiteral(type, val) {
   if (type === 'bool') return val ? 'true' : 'false';
   if (type === 'f32') return fmtFloat(val);
+  if (type === 'i32') return String(Math.trunc(val));
   return `${GLSL_TYPE[type]}(${val.map(fmtFloat).join(', ')})`;
 }
 
-function emitNodeExpr(node, ref, inputMode) {
+export function collectGlslHelpers(usedHelpers) {
+  const names = [];
+  const blocks = [];
+  for (const hKey of GLSL_HELPER_ORDER) {
+    if (usedHelpers.has(hKey)) {
+      names.push(hKey);
+      blocks.push(GLSL_HELPERS[hKey]);
+    }
+  }
+  const dynKeys = [];
+  for (const hKey of usedHelpers) {
+    if (!Object.hasOwn(GLSL_HELPERS, hKey)) dynKeys.push(hKey);
+  }
+  dynKeys.sort();
+  for (const hKey of dynKeys) {
+    const fnCode = buildUnrolledFractalGlsl(hKey);
+    if (fnCode) {
+      names.push(hKey);
+      blocks.push(fnCode);
+    }
+  }
+  return { names, blocks };
+}
+
+export function emitNodeExprGlsl(node, ref, inputMode) {
   const t = GLSL_TYPE[node.type];
   const a = node.args.map(ref);
 
@@ -588,26 +613,7 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   }
 
   // Tree-shaken GLSL helpers (static + unrolled fractals)
-  const emittedHelperNames = [];
-  const helperBlocks = [];
-  for (const hKey of GLSL_HELPER_ORDER) {
-    if (graph.usedHelpers.has(hKey)) {
-      emittedHelperNames.push(hKey);
-      helperBlocks.push(GLSL_HELPERS[hKey]);
-    }
-  }
-  const dynKeys = [];
-  for (const hKey of graph.usedHelpers) {
-    if (!Object.hasOwn(GLSL_HELPERS, hKey)) dynKeys.push(hKey);
-  }
-  dynKeys.sort();
-  for (const hKey of dynKeys) {
-    const fnCode = buildUnrolledFractalGlsl(hKey);
-    if (fnCode) {
-      emittedHelperNames.push(hKey);
-      helperBlocks.push(fnCode);
-    }
-  }
+  const { names: emittedHelperNames, blocks: helperBlocks } = collectGlslHelpers(graph.usedHelpers);
   if (helperBlocks.length > 0) {
     sections.push(helperBlocks.join('\n\n'));
   }
@@ -622,7 +628,7 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
 
   const lines = [];
   for (const node of graph.topoNodes) {
-    const code = emitNodeExpr(node, ref, inputMode);
+    const code = emitNodeExprGlsl(node, ref, inputMode);
     const varName = graph.boundVars.get(node.key);
     if (varName) {
       if (debugComments) {
