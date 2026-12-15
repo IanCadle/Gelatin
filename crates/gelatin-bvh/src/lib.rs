@@ -616,9 +616,15 @@ pub extern "C" fn trace_ray_cwbvh(
         let pos = &st.in_positions;
         let idx = &st.in_indices;
 
-        let inv_dx = if abs_f32(dx) > 1e-20 { 1.0 / dx } else { 1e20_f32.copysign(dx) };
-        let inv_dy = if abs_f32(dy) > 1e-20 { 1.0 / dy } else { 1e20_f32.copysign(dy) };
-        let inv_dz = if abs_f32(dz) > 1e-20 { 1.0 / dz } else { 1e20_f32.copysign(dz) };
+        let inv_dx_raw = 1.0 / dx;
+        let inv_dy_raw = 1.0 / dy;
+        let inv_dz_raw = 1.0 / dz;
+        let has_dx = dx != 0.0 && inv_dx_raw.is_finite();
+        let has_dy = dy != 0.0 && inv_dy_raw.is_finite();
+        let has_dz = dz != 0.0 && inv_dz_raw.is_finite();
+        let inv_dx = if has_dx { inv_dx_raw } else { 0.0 };
+        let inv_dy = if has_dy { inv_dy_raw } else { 0.0 };
+        let inv_dz = if has_dz { inv_dz_raw } else { 0.0 };
 
         let mut best_t = t_max_in;
         let mut best_tri: i32 = -1;
@@ -674,16 +680,33 @@ pub extern "C" fn trace_ray_cwbvh(
                 let bz0 = pz + qz0 * sz;
                 let bz1 = pz + qz1 * sz;
 
-                let tx0 = (bx0 - ox) * inv_dx;
-                let tx1 = (bx1 - ox) * inv_dx;
-                let ty0 = (by0 - oy) * inv_dy;
-                let ty1 = (by1 - oy) * inv_dy;
-                let tz0 = (bz0 - oz) * inv_dz;
-                let tz1 = (bz1 - oz) * inv_dz;
-
-                let tmin = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(0.0);
-                let tmax = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(best_t);
-                if tmin > tmax {
+                let mut tmin = 0.0_f32;
+                let mut tmax = best_t;
+                if has_dx {
+                    let tx0 = (bx0 - ox) * inv_dx;
+                    let tx1 = (bx1 - ox) * inv_dx;
+                    tmin = tmin.max(tx0.min(tx1));
+                    tmax = tmax.min(tx0.max(tx1));
+                } else if !(ox >= bx0 && ox <= bx1) {
+                    continue;
+                }
+                if has_dy {
+                    let ty0 = (by0 - oy) * inv_dy;
+                    let ty1 = (by1 - oy) * inv_dy;
+                    tmin = tmin.max(ty0.min(ty1));
+                    tmax = tmax.min(ty0.max(ty1));
+                } else if !(oy >= by0 && oy <= by1) {
+                    continue;
+                }
+                if has_dz {
+                    let tz0 = (bz0 - oz) * inv_dz;
+                    let tz1 = (bz1 - oz) * inv_dz;
+                    tmin = tmin.max(tz0.min(tz1));
+                    tmax = tmax.min(tz0.max(tz1));
+                } else if !(oz >= bz0 && oz <= bz1) {
+                    continue;
+                }
+                if !(tmin <= tmax * 1.00000024_f32) {
                     continue;
                 }
 

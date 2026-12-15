@@ -316,3 +316,35 @@ test('gelatin-bvh: 16-32 bin SAH + 8-wide 80-byte CWBVH ray accuracy & low tri-t
   // Also test shrinking arenas cleanly
   wasm.shrinkWasmArenas();
 });
+
+test('gelatin-bvh: exact axis-aligned rays (0 / -0 direction on AABB split planes) hit identically in WASM & JS', () => {
+  const ball = sphere(1, 16, 12);
+  const bvhPrimary = wasm.buildCwbvhWasm(ball);
+  const bvhJs = wasm.buildCwbvhWasm(ball, { forceJs: true });
+  assert.equal(bvhPrimary.backend, missingWasm ? 'js' : 'wasm');
+  assert.equal(bvhJs.backend, 'js');
+
+  const cases = [
+    [[0, 0, 4], [0, 0, -1]],
+    [[0, 0, -4], [-0, -0, 1]],
+    [[4, 0, 0], [-1, 0, 0]],
+    [[-4, 0, 0], [1, -0, 0]],
+    [[0, 4, 0], [0, -1, 0]],
+    [[0, -4, 0], [-0, 1, -0]],
+  ];
+  for (const [origin, dir] of cases) {
+    const hP = wasm.traceRayCwbvhWasm(bvhPrimary, ball, origin, dir, 20);
+    const hJ = wasm.traceRayCwbvhWasm(bvhJs, ball, origin, dir, 20);
+    assert.equal(hP.hit, true, `${bvhPrimary.backend} missed axis ray ${JSON.stringify(origin)} -> ${JSON.stringify(dir)}`);
+    assert.equal(hJ.hit, true, `js missed axis ray ${JSON.stringify(origin)} -> ${JSON.stringify(dir)}`);
+    assert.ok(Math.abs(hP.t - 3.0) < 1e-3, `${bvhPrimary.backend} expected t~=3.0, got ${hP.t}`);
+    assert.ok(Math.abs(hJ.t - 3.0) < 1e-3, `js expected t~=3.0, got ${hJ.t}`);
+    assert.ok(Math.abs(hP.t - hJ.t) < 1e-5, `WASM/JS t mismatch: ${hP.t} vs ${hJ.t}`);
+  }
+
+  // Parallel axis-aligned miss outside unit sphere must still miss cleanly
+  const missP = wasm.traceRayCwbvhWasm(bvhPrimary, ball, [2, 0, 4], [0, 0, -1], 20);
+  const missJ = wasm.traceRayCwbvhWasm(bvhJs, ball, [2, 0, 4], [0, 0, -1], 20);
+  assert.equal(missP.hit, false);
+  assert.equal(missJ.hit, false);
+});

@@ -41,13 +41,16 @@ export function shouldUseVisBuffer(renderer, opts = {}, totalClusters = 0) {
 // Packed 16 B/vert + u8x3 ByteAddressBuffer Slab Unpacking (WGSL 1.0 Legal)
 // ============================================================================
 
-export const QUANT_SLAB_WGSL = `
+const VIS_UNIFORMS_WGSL = `
 struct VisUniforms {
   geomOff: vec4u,   // x=qVertWordOff, y=mVertWordOff, z=mTriWordOff, w=descWordOff
   dynOff: vec4u,    // x=instWordOff, y=prevInstWordOff, z=infoWordOff, w=matWordOff
   screen: vec4f,    // x=width, y=height, z=1/width, w=1/height
   cfg: vec4u,       // x=vizMode, y=useOwnMat, z=hasOwnTex, w=targetMatId
 };
+`;
+
+const QUANT_SLAB_FNS_WGSL = `
 fn qOctDecode(packed: u32) -> vec3f {
   let e = unpack2x16snorm(packed);
   var v = vec3f(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
@@ -64,12 +67,12 @@ struct UnpackedVert {
   uv: vec2f,
   attr: vec4f,
 };
-fn readQuantVert(slab: ptr<storage, array<u32>, read>, baseWord: u32, vIdx: u32, bMin: vec3f, bExt: f32) -> UnpackedVert {
+fn readQuantVert(baseWord: u32, vIdx: u32, bMin: vec3f, bExt: f32) -> UnpackedVert {
   let o = baseWord + vIdx * 4u;
-  let w0 = (*slab)[o];
-  let w1 = (*slab)[o + 1u];
-  let w2 = (*slab)[o + 2u];
-  let w3 = (*slab)[o + 3u];
+  let w0 = geomSlab[o];
+  let w1 = geomSlab[o + 1u];
+  let w2 = geomSlab[o + 2u];
+  let w3 = geomSlab[o + 3u];
   let sc = bExt * (1.0 / 65535.0);
   let pos = bMin + vec3f(f32(w0 & 0xffffu), f32(w0 >> 16u), f32(w1 & 0xffffu)) * sc;
   let ex = unpack4x8unorm(w1);
@@ -77,27 +80,29 @@ fn readQuantVert(slab: ptr<storage, array<u32>, read>, baseWord: u32, vIdx: u32,
   let uv = unpack2x16float(w3);
   return UnpackedVert(pos, norm, uv, vec4f(ex.z, ex.w, 0.0, 1.0));
 }
-fn readMat4x3Pos(dyn: ptr<storage, array<u32>, read>, baseWord: u32, p: vec3f) -> vec3f {
+fn readMat4x3Pos(baseWord: u32, p: vec3f) -> vec3f {
   let q = vec4f(p, 1.0);
-  let r0 = vec4f(bitcast<f32>((*dyn)[baseWord]), bitcast<f32>((*dyn)[baseWord + 1u]), bitcast<f32>((*dyn)[baseWord + 2u]), bitcast<f32>((*dyn)[baseWord + 3u]));
-  let r1 = vec4f(bitcast<f32>((*dyn)[baseWord + 4u]), bitcast<f32>((*dyn)[baseWord + 5u]), bitcast<f32>((*dyn)[baseWord + 6u]), bitcast<f32>((*dyn)[baseWord + 7u]));
-  let r2 = vec4f(bitcast<f32>((*dyn)[baseWord + 8u]), bitcast<f32>((*dyn)[baseWord + 9u]), bitcast<f32>((*dyn)[baseWord + 10u]), bitcast<f32>((*dyn)[baseWord + 11u]));
+  let r0 = vec4f(bitcast<f32>(dynSlab[baseWord]), bitcast<f32>(dynSlab[baseWord + 1u]), bitcast<f32>(dynSlab[baseWord + 2u]), bitcast<f32>(dynSlab[baseWord + 3u]));
+  let r1 = vec4f(bitcast<f32>(dynSlab[baseWord + 4u]), bitcast<f32>(dynSlab[baseWord + 5u]), bitcast<f32>(dynSlab[baseWord + 6u]), bitcast<f32>(dynSlab[baseWord + 7u]));
+  let r2 = vec4f(bitcast<f32>(dynSlab[baseWord + 8u]), bitcast<f32>(dynSlab[baseWord + 9u]), bitcast<f32>(dynSlab[baseWord + 10u]), bitcast<f32>(dynSlab[baseWord + 11u]));
   return vec3f(dot(r0, q), dot(r1, q), dot(r2, q));
 }
-fn readMat4x3Norm(dyn: ptr<storage, array<u32>, read>, baseWord: u32, n: vec3f) -> vec3f {
-  let a = vec3f(bitcast<f32>((*dyn)[baseWord]), bitcast<f32>((*dyn)[baseWord + 1u]), bitcast<f32>((*dyn)[baseWord + 2u]));
-  let b = vec3f(bitcast<f32>((*dyn)[baseWord + 4u]), bitcast<f32>((*dyn)[baseWord + 5u]), bitcast<f32>((*dyn)[baseWord + 6u]));
-  let c = vec3f(bitcast<f32>((*dyn)[baseWord + 8u]), bitcast<f32>((*dyn)[baseWord + 9u]), bitcast<f32>((*dyn)[baseWord + 10u]));
+fn readMat4x3Norm(baseWord: u32, n: vec3f) -> vec3f {
+  let a = vec3f(bitcast<f32>(dynSlab[baseWord]), bitcast<f32>(dynSlab[baseWord + 1u]), bitcast<f32>(dynSlab[baseWord + 2u]));
+  let b = vec3f(bitcast<f32>(dynSlab[baseWord + 4u]), bitcast<f32>(dynSlab[baseWord + 5u]), bitcast<f32>(dynSlab[baseWord + 6u]));
+  let c = vec3f(bitcast<f32>(dynSlab[baseWord + 8u]), bitcast<f32>(dynSlab[baseWord + 9u]), bitcast<f32>(dynSlab[baseWord + 10u]));
   let x = cross(b, c);
   let y = cross(c, a);
   let z = cross(a, b);
   return safeNormalize(vec3f(dot(x, n), dot(y, n), dot(z, n)) * select(1.0, -1.0, dot(a, x) < 0.0), vec3f(0.0, 1.0, 0.0));
 }
-fn readAssetQuantBounds(dyn: ptr<storage, array<u32>, read>, infoOff: u32, aIdx: u32) -> vec4f {
+fn readAssetQuantBounds(infoOff: u32, aIdx: u32) -> vec4f {
   let bo = infoOff + aIdx * 48u + 8u;
-  return vec4f(bitcast<f32>((*dyn)[bo]), bitcast<f32>((*dyn)[bo + 1u]), bitcast<f32>((*dyn)[bo + 2u]), bitcast<f32>((*dyn)[bo + 3u]));
+  return vec4f(bitcast<f32>(dynSlab[bo]), bitcast<f32>(dynSlab[bo + 1u]), bitcast<f32>(dynSlab[bo + 2u]), bitcast<f32>(dynSlab[bo + 3u]));
 }
 `;
+
+export const QUANT_SLAB_WGSL = `${VIS_UNIFORMS_WGSL}${QUANT_SLAB_FNS_WGSL}`;
 
 // ============================================================================
 // 1A. Baseline WebGPU 1.0 Non-Indexed VisBuffer Raster (3 Storage Buffers Total!)
@@ -111,12 +116,13 @@ fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inve
 `;
 
 export const VISBUF_RASTER_WGSL = `${VIS_MIN_FRAME_WGSL}
-${QUANT_SLAB_WGSL}
+${VIS_UNIFORMS_WGSL}
 @group(0)@binding(0) var<uniform> u_frame: FrameUniforms;
 @group(1)@binding(0) var<uniform> u_vis: VisUniforms;
 @group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
 @group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
 @group(1)@binding(3) var<storage,read> visList: array<vec2u>;
+${QUANT_SLAB_FNS_WGSL}
 
 struct VisRasterOut {
   @builtin(position) clip: vec4f,
@@ -145,9 +151,9 @@ struct VisRasterOut {
   let localV = extractBits(packedTri, wLane * 8u, 8u);
   let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
   let aIdx = dynSlab[instW + 23u];
-  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
-  let vert = readQuantVert(&geomSlab, u_vis.geomOff.x, gv, qb.xyz, qb.w);
-  let wp = readMat4x3Pos(&dynSlab, instW, vert.pos);
+  let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
+  let vert = readQuantVert(u_vis.geomOff.x, gv, qb.xyz, qb.w);
+  let wp = readMat4x3Pos(instW, vert.pos);
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
   o.visId = ((ii + 1u) << 7u) | (triId & 0x7fu);
   return o;
@@ -164,12 +170,13 @@ struct VisRasterOut {
 
 export const VISBUF_RASTER_PRIM_INDEX_WGSL = `enable primitive_index;
 ${VIS_MIN_FRAME_WGSL}
-${QUANT_SLAB_WGSL}
+${VIS_UNIFORMS_WGSL}
 @group(0)@binding(0) var<uniform> u_frame: FrameUniforms;
 @group(1)@binding(0) var<uniform> u_vis: VisUniforms;
 @group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
 @group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
 @group(1)@binding(3) var<storage,read> visList: array<vec2u>;
+${QUANT_SLAB_FNS_WGSL}
 
 struct VisPrimOut {
   @builtin(position) clip: vec4f,
@@ -198,9 +205,9 @@ struct VisPrimOut {
   let localV = extractBits(packedTri, wLane * 8u, 8u);
   let gv = geomSlab[u_vis.geomOff.y + vOff + localV];
   let aIdx = dynSlab[instW + 23u];
-  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
-  let vert = readQuantVert(&geomSlab, u_vis.geomOff.x, gv, qb.xyz, qb.w);
-  let wp = readMat4x3Pos(&dynSlab, instW, vert.pos);
+  let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
+  let vert = readQuantVert(u_vis.geomOff.x, gv, qb.xyz, qb.w);
+  let wp = readMat4x3Pos(instW, vert.pos);
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
   o.clusterSlot = ii + 1u;
   return o;
@@ -216,8 +223,7 @@ struct VisPrimOut {
 // ============================================================================
 
 export const VISBUF_CLASSIFY_WGSL = `
-fn safeNormalize(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}
-${QUANT_SLAB_WGSL}
+${VIS_UNIFORMS_WGSL}
 @group(0)@binding(0) var<uniform> u_vis: VisUniforms;
 @group(0)@binding(1) var<storage,read> dynSlab: array<u32>;
 @group(0)@binding(2) var<storage,read> visList: array<vec2u>;
@@ -246,7 +252,7 @@ ${QUANT_SLAB_WGSL}
 // ============================================================================
 
 const VISBUF_RESOLVE_PRE = `${PBR_SHADING_INCLUDE_WGSL}
-${QUANT_SLAB_WGSL}
+${VIS_UNIFORMS_WGSL}
 @group(1)@binding(0) var<uniform> u_vis: VisUniforms;
 @group(1)@binding(1) var<storage,read> geomSlab: array<u32>;
 @group(1)@binding(2) var<storage,read> dynSlab: array<u32>;
@@ -255,6 +261,7 @@ ${QUANT_SLAB_WGSL}
 @group(1)@binding(5) var ownAlbedoTex: texture_2d_array<f32>;
 @group(1)@binding(6) var ownNormalTex: texture_2d_array<f32>;
 @group(1)@binding(7) var ownOrmTex: texture_2d_array<f32>;
+${QUANT_SLAB_FNS_WGSL}
 
 struct VisBary {
   lambda: vec3f,
@@ -374,13 +381,13 @@ const VISBUF_DECODE_TAIL = `
   let gv1 = geomSlab[u_vis.geomOff.y + vOff + lv1];
   let gv2 = geomSlab[u_vis.geomOff.y + vOff + lv2];
   let aIdx = dynSlab[instW + 23u];
-  let qb = readAssetQuantBounds(&dynSlab, u_vis.dynOff.z, aIdx);
-  let v0 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv0, qb.xyz, qb.w);
-  let v1 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv1, qb.xyz, qb.w);
-  let v2 = readQuantVert(&geomSlab, u_vis.geomOff.x, gv2, qb.xyz, qb.w);
-  let wp0 = readMat4x3Pos(&dynSlab, instW, v0.pos);
-  let wp1 = readMat4x3Pos(&dynSlab, instW, v1.pos);
-  let wp2 = readMat4x3Pos(&dynSlab, instW, v2.pos);
+  let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
+  let v0 = readQuantVert(u_vis.geomOff.x, gv0, qb.xyz, qb.w);
+  let v1 = readQuantVert(u_vis.geomOff.x, gv1, qb.xyz, qb.w);
+  let v2 = readQuantVert(u_vis.geomOff.x, gv2, qb.xyz, qb.w);
+  let wp0 = readMat4x3Pos(instW, v0.pos);
+  let wp1 = readMat4x3Pos(instW, v1.pos);
+  let wp2 = readMat4x3Pos(instW, v2.pos);
   let c0 = u_frame.viewProj * vec4f(wp0, 1.0);
   let c1 = u_frame.viewProj * vec4f(wp1, 1.0);
   let c2 = u_frame.viewProj * vec4f(wp2, 1.0);
@@ -390,13 +397,13 @@ const VISBUF_DECODE_TAIL = `
   let dx = wp0 * bary.ddx.x + wp1 * bary.ddx.y + wp2 * bary.ddx.z;
   let dy = wp0 * bary.ddy.x + wp1 * bary.ddy.y + wp2 * bary.ddy.z;
   let ln = safeNormalize(v0.norm * bary.lambda.x + v1.norm * bary.lambda.y + v2.norm * bary.lambda.z, vec3f(0.0, 1.0, 0.0));
-  let Ng0 = readMat4x3Norm(&dynSlab, instW, ln);
+  let Ng0 = readMat4x3Norm(instW, ln);
   let uv = v0.uv * bary.lambda.x + v1.uv * bary.lambda.y + v2.uv * bary.lambda.z;
   let ux = v0.uv * bary.ddx.x + v1.uv * bary.ddx.y + v2.uv * bary.ddx.z;
   let uy = v0.uv * bary.ddy.x + v1.uv * bary.ddy.y + v2.uv * bary.ddy.z;
   let attr = v0.attr * bary.lambda.x + v1.attr * bary.lambda.y + v2.attr * bary.lambda.z;
   let lp = v0.pos * bary.lambda.x + v1.pos * bary.lambda.y + v2.pos * bary.lambda.z;
-  let prevWp = readMat4x3Pos(&dynSlab, prevW, lp);
+  let prevWp = readMat4x3Pos(prevW, lp);
   let prevClip = u_frame.prevViewProj * vec4f(prevWp, 1.0);
   let prevUv = vec2f(prevClip.x / max(abs(prevClip.w), 1e-6) * 0.5 + 0.5, 0.5 - prevClip.y / max(abs(prevClip.w), 1e-6) * 0.5);
   let curUv = pos.xy * u_vis.screen.zw;

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.1 — Cross-Device BrowserStack Fixes (WebGL 2 Glass, Firefox Naga WebGPU Meshlets, CWBVH Rays)
+
+- **WebGL 2 Glass Shader (`src/viewer/webgl2.mjs`):** Renamed local half-vector `H` -> `Hv` in `FS_GLASS`'s `env()` so it no longer shadows uniform `vec4 H[10]`, fixing GLSL 300 es glass compilation across Safari (macOS & iOS), Firefox, and Android Chrome.
+- **Firefox / Rust `wgpu` Naga WGSL 1.0 Compliance (`src/meshlet/index.mjs`, `src/meshlet/visbuffer.mjs`, `src/gpu/gi-probes.mjs`, `src/gpu/ltc-decals.mjs`):** Replaced runtime-sized `ptr<storage, array<...>, read>` function parameters (`qPullVert`, `readQuantVert`, `readMat4x3Pos`, `readMat4x3Norm`, `readAssetQuantBounds`, `ddgi_sample_irradiance`, `evalClusteredDecals`) with direct module-scope storage buffer reads so CLOD meshlets and Direct VisBuffer validate cleanly on Firefox/wgpu Naga as well as Chrome/Dawn Tint.
+- **CWBVH Exact Axis-Aligned Ray Fix (`crates/gelatin-bvh/src/lib.rs`, `src/wasm/bvh-js.mjs`):** Fixed IEEE-754 `0 * Infinity = NaN` child AABB slab misses on exact axis-aligned rays passing through child bounds (matching WASM and JS parity).
+
 ## v1.1.0 — CI, Packaging, Security, API Honesty & RTX 3060 Performance Sweep
 
 - **Versioning:** Aligned `package.json` `"version"` to `"1.1.0"` (read dynamically by `gelatin.mjs` and `src/agent/mcp.mjs`, keeping "Gelatin 4" as the product generation name).

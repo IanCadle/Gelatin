@@ -302,9 +302,15 @@ export function traceRayCwbvhJs(cwbvh, positions, indices, origin, dir, tMax = 1
   const { nodes, triIndices } = cwbvh;
   const [ox, oy, oz] = origin;
   const [dx, dy, dz] = dir;
-  const invDx = Math.abs(dx) > 1e-20 ? 1 / dx : (dx < 0 ? -1e20 : 1e20);
-  const invDy = Math.abs(dy) > 1e-20 ? 1 / dy : (dy < 0 ? -1e20 : 1e20);
-  const invDz = Math.abs(dz) > 1e-20 ? 1 / dz : (dz < 0 ? -1e20 : 1e20);
+  const invDxRaw = dx !== 0 ? 1 / dx : Infinity;
+  const invDyRaw = dy !== 0 ? 1 / dy : Infinity;
+  const invDzRaw = dz !== 0 ? 1 / dz : Infinity;
+  const hasDx = Number.isFinite(invDxRaw);
+  const hasDy = Number.isFinite(invDyRaw);
+  const hasDz = Number.isFinite(invDzRaw);
+  const invDx = hasDx ? invDxRaw : 0;
+  const invDy = hasDy ? invDyRaw : 0;
+  const invDz = hasDz ? invDzRaw : 0;
 
   let bestT = tMax, bestTri = -1, bestU = 0, bestV = 0, triTests = 0, nodeVisits = 0;
   const stackNode = new Uint32Array(64);
@@ -340,12 +346,33 @@ export function traceRayCwbvhJs(cwbvh, positions, indices, origin, dir, tMax = 1
       const bz0 = pz + byteAt(nodes[b + 12], nodes[b + 13], o) * sz;
       const bz1 = pz + byteAt(nodes[b + 18], nodes[b + 19], o) * sz;
 
-      const tx0 = (bx0 - ox) * invDx, tx1 = (bx1 - ox) * invDx;
-      const ty0 = (by0 - oy) * invDy, ty1 = (by1 - oy) * invDy;
-      const tz0 = (bz0 - oz) * invDz, tz1 = (bz1 - oz) * invDz;
-      const tmin = Math.max(0, Math.min(tx0, tx1), Math.min(ty0, ty1), Math.min(tz0, tz1));
-      const tmax = Math.min(bestT, Math.max(tx0, tx1), Math.max(ty0, ty1), Math.max(tz0, tz1));
-      if (tmin > tmax) continue;
+      let tmin = 0;
+      let tmax = bestT;
+      if (hasDx) {
+        const tx0 = (bx0 - ox) * invDx, tx1 = (bx1 - ox) * invDx;
+        const lo = tx0 < tx1 ? tx0 : tx1, hi = tx0 < tx1 ? tx1 : tx0;
+        if (lo > tmin) tmin = lo;
+        if (hi < tmax) tmax = hi;
+      } else if (!(ox >= bx0 && ox <= bx1)) {
+        continue;
+      }
+      if (hasDy) {
+        const ty0 = (by0 - oy) * invDy, ty1 = (by1 - oy) * invDy;
+        const lo = ty0 < ty1 ? ty0 : ty1, hi = ty0 < ty1 ? ty1 : ty0;
+        if (lo > tmin) tmin = lo;
+        if (hi < tmax) tmax = hi;
+      } else if (!(oy >= by0 && oy <= by1)) {
+        continue;
+      }
+      if (hasDz) {
+        const tz0 = (bz0 - oz) * invDz, tz1 = (bz1 - oz) * invDz;
+        const lo = tz0 < tz1 ? tz0 : tz1, hi = tz0 < tz1 ? tz1 : tz0;
+        if (lo > tmin) tmin = lo;
+        if (hi < tmax) tmax = hi;
+      } else if (!(oz >= bz0 && oz <= bz1)) {
+        continue;
+      }
+      if (!(tmin <= tmax * 1.00000024)) continue;
 
       if ((meta & 0xe0) === 0x20 && (meta & 0x1f) >= 24) {
         hitNodes[hitCnt] = childBase + ((meta & 0x1f) - 24);

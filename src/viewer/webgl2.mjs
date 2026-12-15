@@ -156,7 +156,7 @@ o=air(o);if(!STUDIO){float q=smoothstep(min(E[7].y*.11,54.),min(E[7].y*.3,118.),
 const FS_GLASS = `uniform sampler2D bg;uniform vec2 px;uniform int back;
 vec3 undo(vec3 c){vec3 y=clamp(AGX_A*c,0.,1.),s=sqrt(y),v=clamp((-.04537+s*(1.79432+s*(-2.64641+s*1.25252)))/(1.+s*(-.51816-.1177*s)),0.,1.),v2=v*v,v4=v2*v2;
 v=clamp(v-(agxP(v)-y)/max(93.*v4*v-200.7*v4+127.84*v2*v-20.604*v2+.8596*v+.1191,vec3(.08)),0.,1.);return max(AGX_B*exp2(v*16.5-12.47393),vec3(0.))/max(E[7].z,.05);}
-vec3 env(vec3 N,vec3 V,float rg,float ir){float nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.),a=max(rg*rg,.002);vec3 R=reflect(-V,N),H=normalize(V+SUN),o=envSky(R,rg*abs(H[0].z))*fD(nv,ir)+E[2].rgb*(fD(max(dot(V,H),0.),ir)*D(max(dot(N,H),0.),a)*Vs(nv,nl,a)*nl*E[1].w);
+vec3 env(vec3 N,vec3 V,float rg,float ir){float nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.),a=max(rg*rg,.002);vec3 R=reflect(-V,N),Hv=normalize(V+SUN),o=envSky(R,rg*abs(H[0].z))*fD(nv,ir)+E[2].rgb*(fD(max(dot(V,Hv),0.),ir)*D(max(dot(N,Hv),0.),a)*Vs(nv,nl,a)*nl*E[1].w);
 if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);
 if(l>0.){vec3 h=normalize(V+L);float c=max(rg*rg+w*.14,.003);o+=q.rgb*(fD(max(dot(V,h),0.),ir)*D(max(dot(N,h),0.),c)*Vs(nv,l,c)*l*b.w*.9);}}return o;}
 void main(){vec3 bc=M[0].rgb*tex().rgb*vc.rgb,N=normalize(wn),V=vDir(wp);if(A!=0){fc=vec4(aov(bc,N,M[0].w,at.x,at.y),1.);return;}

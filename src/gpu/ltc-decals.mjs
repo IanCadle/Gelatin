@@ -686,10 +686,7 @@ fn evalClusteredDecals(
   farZ: f32,
   baseAlbedo: vec3f,
   baseRough: f32,
-  baseMetal: f32,
-  decals: ptr<storage, array<DecalGpu>, read>,
-  clusterGrid: ptr<storage, array<vec2u>, read>,
-  clusterIndices: ptr<storage, array<u32>, read>
+  baseMetal: f32
 ) -> DecalApplyResult {
   var albedo = baseAlbedo;
   var rough = baseRough;
@@ -697,19 +694,19 @@ fn evalClusteredDecals(
   var totalW: f32 = 0.0;
 
   let cIdx = decalClusterIndex(screenUv, linearZ, nearZ, farZ);
-  if (cIdx >= arrayLength(clusterGrid)) {
+  if (cIdx >= arrayLength(&clusterGrid)) {
     return DecalApplyResult(albedo, rough, metal, 0.0);
   }
-  let cl = (*clusterGrid)[cIdx];
+  let cl = clusterGrid[cIdx];
   let count = min(cl.y, 32u);
   let p4 = vec4f(worldPos, 1.0);
 
   for (var i: u32 = 0u; i < count; i++) {
     let idxPos = cl.x + i;
-    if (idxPos >= arrayLength(clusterIndices)) { break; }
-    let dIdx = (*clusterIndices)[idxPos];
-    if (dIdx >= arrayLength(decals)) { continue; }
-    let d = (*decals)[dIdx];
+    if (idxPos >= arrayLength(&clusterIndices)) { break; }
+    let dIdx = clusterIndices[idxPos];
+    if (dIdx >= arrayLength(&decals)) { continue; }
+    let d = decals[dIdx];
     let localPos = vec3f(dot(d.invRow0, p4), dot(d.invRow1, p4), dot(d.invRow2, p4));
     if (abs(localPos.x) > 0.5 || abs(localPos.y) > 0.5 || abs(localPos.z) > 0.5) {
       continue;

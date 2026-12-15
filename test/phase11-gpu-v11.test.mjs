@@ -5,6 +5,9 @@
 // - P1-1: P-23 lazy flat-slab movePosBatch + bundle preservation, P-12 static-camera scatter cull cache, P-16a zero-dead-module ultra-lean direct WGSL
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { install, canvas, log, devices, makeDevice, memory } from './helpers/fake-gpu.mjs';
 import { createScene, geom, packCompactScatterFlat } from '../src/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
@@ -189,4 +192,38 @@ test('v1.1 P1-1: P-23 lazy movePosBatch preserves bundles, P-12 caches static sc
   assert.equal(cullPasses, 1, 'moving camera immediately re-runs scatter compute cull');
   r12.dispose();
   assert.deepEqual(log.errors, []);
+});
+
+test('v1.1.1 BrowserStack fixes: WebGL2 FS_GLASS never shadows uniform H[10], and zero Naga-illegal ptr<storage, array<>> WGSL params exist', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+
+  // 1. Bug #1: FS_GLASS env() must not declare a local `H` variable shadowing uniform `vec4 H[10]`
+  const webgl2Src = fs.readFileSync(path.join(root, 'src', 'viewer', 'webgl2.mjs'), 'utf8');
+  const glassMatch = webgl2Src.match(/const FS_GLASS\s*=\s*`([\s\S]*?)`;/);
+  assert.ok(glassMatch, 'FS_GLASS shader constant must exist in src/viewer/webgl2.mjs');
+  const glassBody = glassMatch[1];
+  assert.match(glassBody, /H\[0\]\.z/, 'FS_GLASS reads uniform H[0].z');
+  assert.doesNotMatch(
+    glassBody,
+    /\b(?:vec[234]|float)\s+(?:[^;]*,\s*)?H\s*=/,
+    'FS_GLASS must not declare local variable H shadowing uniform vec4 H[10]',
+  );
+
+  // 2. Bug #2: Firefox / wgpu Naga rejects runtime-sized ptr<storage, array<...>> function parameters across src/meshlet/ and src/gpu/
+  const violations = [];
+  for (const dir of ['src/meshlet', 'src/gpu']) {
+    const absDir = path.join(root, dir);
+    for (const file of fs.readdirSync(absDir)) {
+      if (!file.endsWith('.mjs')) continue;
+      const src = fs.readFileSync(path.join(absDir, file), 'utf8');
+      if (/ptr<\s*storage\s*,\s*array</.test(src)) {
+        violations.push(`${dir}/${file}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Found Naga-illegal ptr<storage, array<...>> WGSL parameters in: ${violations.join(', ')}`,
+  );
 });

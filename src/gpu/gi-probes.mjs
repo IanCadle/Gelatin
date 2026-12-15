@@ -174,8 +174,7 @@ fn ddgi_sample_irradiance(
   vol: DdgiVolumeUniform,
   irrTex: texture_2d<f32>,
   distTex: texture_2d<f32>,
-  linSampler: sampler,
-  probeStates: ptr<storage, array<vec4<f32>>, read>
+  linSampler: sampler
 ) -> vec3<f32> {
   let bMin = vol.originSpacingX.xyz;
   let bMax = vol.maxSpacingY.xyz;
@@ -203,7 +202,7 @@ fn ddgi_sample_irradiance(
     let off = vec3<u32>(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
     let pc = min(baseCoord + off, counts - vec3<u32>(1u));
     let pIdx = ddgi_probe_index(pc, counts);
-    let stateVec = (*probeStates)[pIdx];
+    let stateVec = probeStates[pIdx];
     let pState = u32(round(stateVec.w));
     if (pState == 2u) { continue; } // Skip INSIDE_SOLID probes
 
