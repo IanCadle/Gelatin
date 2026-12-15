@@ -1,6 +1,58 @@
 // @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite)
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
 
+/** Tiny inline 1x1 neutral ocean fallback (< 128 B VRAM) allocated lazily on first HDR bind. */
+export function makeInlineOceanFallback(device, anisoSmp) {
+  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const uni = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const arrZero = new Uint16Array(12);
+  const mkArr = () => {
+    const t = device.createTexture({ size: [1, 1, 3], format: 'rgba16float', usage });
+    device.queue.writeTexture({ texture: t }, arrZero, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 3]);
+    return t;
+  };
+  const dispTex = mkArr(), slopeTex = mkArr();
+  const foamTex = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage });
+  device.queue.writeTexture({ texture: foamTex }, new Uint8Array([0, 0, 128, 128]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+  const shoreTex = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
+  device.queue.writeTexture({ texture: shoreTex }, new Uint16Array([0xd380, 0x63d0, 0, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
+  const causticTex = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
+  device.queue.writeTexture({ texture: causticTex }, new Uint16Array([0x3c00, 0x3c00, 0x3c00, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
+  const linSmp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+  return {
+    waterUniBuf: uni, linSmp, anisoSmp,
+    dispView: dispTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 3 }),
+    slopeView: slopeTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 3 }),
+    foamView: foamTex.createView({ dimension: '2d' }),
+    shoreView: shoreTex.createView({ dimension: '2d' }),
+    causticView: causticTex.createView({ dimension: '2d' }),
+    destroy() {
+      for (const r of [uni, dispTex, slopeTex, foamTex, shoreTex, causticTex]) {
+        try { r.destroy(); } catch { /* gone with device */ }
+      }
+    },
+  };
+}
+
+export async function runSetPost(r, name) {
+  if (r.disposed || r.deviceLost || !r._pipes) return;
+  r._ensureOptionalTargets(true); r._bind();
+  const need = name === 'taa' ? ['taa', 'taaComp', 'comp'] : name === 'ssr' ? ['ssr', 'ssrBlr', 'comp'] : [name, 'comp'];
+  if (r._settings.msaa > 1) need.push('dRes');
+  const trimNeed = r._world ? r._activeTrimPipes() : [];
+  const extraNeed = [];
+  if (r._world?.lists) {
+    for (const it of r._world.lists.main) if (!trimNeed.includes(it.pipe)) extraNeed.push(it.pipe);
+    for (const sc of r._world.scatter) if (sc.pipe) trimNeed.push(sc.pipe);
+  }
+  await Promise.all([
+    r._pipes.ensure([...new Set([...need, ...extraNeed])]),
+    trimNeed.length ? r._pipes.ensureTrimmed([...new Set(trimNeed)], r._world.traits) : null,
+  ]);
+  r._taaReset = true;
+  r._invalidateBundles();
+}
+
 export function ensureHdrTargets({ rt, settings, width, height, halves, target, needWboit = false, needMotion = false, needContact = false, needTransDepth = false }) {
   const e = settings.environment, msaa = settings.msaa;
   const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
@@ -58,7 +110,7 @@ export function writePostUniforms({ device, width, height, halves, bloomThreshol
 
 export function bindHdrGroups({ rt, g, part, frame, materials, ext, main, xA, xO, lights, matrices, rep, clm, envSrc, sun, local, sCmp, bloomBuffer, blurBuffer, bg, msaa = 1, oceanSrc = null, shoreView = null }) {
   const ssr = rt.ssrv ?? rt.sAv;
-  const postDepth = msaa === 1 && rt.dv ? rt.dv : rt.odv;
+  const postDepth = msaa === 1 && rt.dv && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? rt.dv : rt.odv;
   const blur = (slot, view) => g('sb', frame, view, rt.odv, part(blurBuffer, slot, SSAO_BLUR_UNIFORM_BYTES), clm);
   bg.tr = g('tr', frame, materials, rt.ocv, rt.odv, clm, sun, sCmp, envSrc.envView, envSrc.sampler, ...lights, main.albedoView, main.ormView, rep, xA, xO, ext, matrices, local);
   bg.water = oceanSrc ? g('water', { buffer: oceanSrc.waterUniBuf }, oceanSrc.linSmp, oceanSrc.anisoSmp, oceanSrc.dispView, oceanSrc.slopeView, oceanSrc.foamView, shoreView ?? oceanSrc.shoreView, oceanSrc.causticView) : null;
@@ -98,8 +150,43 @@ export function renderHdrPath(c) {
 
   // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
   let prepassRan = false;
-  if (c.runOpaqueZPrepass) {
-    const zCalls = c.runOpaqueZPrepass(enc, rt.dv);
+  if (c.wantZPrepass) {
+    let zCalls = 0;
+    if (useGpuCull && c.culler) {
+      zCalls = c.culler.drawDepthPrepass(enc, rt.dv, c.world, bg.mainScene);
+    } else {
+      const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
+      if (pO) {
+        const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+        const emitZ = (t) => {
+          t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
+          t.setVertexBuffer(0, c.world.vertexBuffer); t.setVertexBuffer(1, c.world.extraBuffer); t.setIndexBuffer(c.world.indexBuffer, 'uint32');
+          let curP = null, zc = 0;
+          for (const it of lists.main) {
+            if (!it.n || it.sk || it.uniforms || it.back) continue;
+            const dp = it.pipe === 'pO' ? pO : it.pipe === 'pOCW' ? pOCW : (it.pipe === 'pD' || it.pipe === 'pDCW') ? pD : null;
+            if (!dp) continue;
+            if (dp !== curP) { curP = dp; t.setPipeline(dp); }
+            t.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+            zc++;
+          }
+          return zc;
+        };
+        if (typeof c.device.createRenderBundleEncoder === 'function') {
+          let cached = c.bundles.zPre;
+          if (!cached) {
+            const bEnc = c.device.createRenderBundleEncoder({ colorFormats: [], depthStencilFormat: 'depth32float', sampleCount: s.msaa });
+            const zc = emitZ(bEnc);
+            cached = (c.bundles.zPre = { bundle: bEnc.finish(), calls: zc });
+          }
+          if (cached.calls > 0) zp.executeBundles([cached.bundle]);
+          zCalls = cached.calls;
+        } else {
+          zCalls = emitZ(zp);
+        }
+        zp.end();
+      }
+    }
     if (zCalls > 0) { prepassRan = true; calls += zCalls; }
   }
 
@@ -113,7 +200,7 @@ export function renderHdrPath(c) {
     calls += c.drawCulledMain(solid, false, !prepassRan);
   } else {
     const bc = c.tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false);
-    calls += bc >= 0 ? bc : c.draw(solid, lists.main, false, Boolean(c.hasCustom));
+    calls += bc >= 0 ? bc : c.draw(solid, lists.main, false, Boolean(c.hasCustom || viewport));
   }
   solid.setBindGroup(0, bg.mainScene);
   calls += c.drawScatter(solid, (sc) => sc.pipe, (sc) => {
@@ -256,7 +343,8 @@ export function renderHdrPath(c) {
   if (!composited && opts.targetTexture !== null) {
     const target = opts.targetTexture ?? c.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
     const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
-    calls += c.fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport);
+    const tw = isTexture && target.width > 0 ? target.width : width, th = isTexture && target.height > 0 ? target.height : height;
+    calls += c.fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th);
   }
   return { calls, triangles };
 }

@@ -4,7 +4,7 @@
  * Conventions: right-handed Y-up metres, column-major `mat4`, CCW outward triangle winding.
  */
 
-import type { HdriSource, LightDesc } from './gpu.js';
+import type { HdriSource, LightDesc, RenderSkinInput } from './gpu.js';
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -265,7 +265,8 @@ export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions)
 /**
  * A picture for a material's texture slot: a URL (string or `URL`); a PNG, JPEG, WebP or AVIF file as a `File`, `Blob`, `ArrayBuffer`,
  * `Uint8Array` or `{ bytes, mimeType }`; raw pixels `{ rgba, width, height }` or an `ImageData`; an `<img>`, a canvas or an `ImageBitmap`;
- * or `{ index }`, a place in the `textures` of the scene. WebGPU also takes a `GPUTexture`. A glTF reference can add the strengths of its slot.
+ * or `{ index }`, a place in the `textures` of the scene. WebGPU also takes a `GPUTexture`.
+ * Object descriptors may include per-slot UV transforms (`uvOffset`, `uvScale`, `uvRotation`, `texCoord`) and slot strengths (`scale`, `strength`).
  */
 export type TextureInput = string | object;
 
@@ -298,6 +299,20 @@ export interface MaterialInput {
   dispersion?: number;
   /** Beer-Lambert absorption per metre. */
   absorption?: ColorInput;
+  /** KHR_materials_sheen fabric/velvet grazing reflectance tint (linear RGB). */
+  sheenColor?: ColorInput;
+  /** KHR_materials_sheen roughness in `[0, 1]`. */
+  sheenRoughness?: number;
+  /** KHR_materials_iridescence thin-film strength in `[0, 1]`. */
+  iridescence?: number;
+  /** KHR_materials_iridescence thin-film index of refraction (default `1.3`). */
+  iridescenceIor?: number;
+  /** KHR_materials_iridescence thin-film thickness `[minNm, maxNm]` (default `[100, 400]`). */
+  iridescenceThicknessRange?: number | Vec2Input;
+  /** KHR_materials_specular dielectric specular factor in `[0, 1]` (default `1`). */
+  specularFactor?: number;
+  /** KHR_materials_specular dielectric F0 colour tint (linear RGB, default `[1, 1, 1]`). */
+  specularColor?: ColorInput;
   /** Built-in procedural texture, by name or layer index. `'none'` means no texture. */
   texture?: string | number;
   baseColorTexture?: TextureInput | null;
@@ -306,6 +321,13 @@ export interface MaterialInput {
   occlusionTexture?: TextureInput | null;
   emissiveTexture?: TextureInput | null;
   transmissionTexture?: TextureInput | null;
+  anisotropyTexture?: TextureInput | null;
+  thicknessTexture?: TextureInput | null;
+  clearcoatNormalTexture?: TextureInput | null;
+  sheenColorTexture?: TextureInput | null;
+  sheenRoughnessTexture?: TextureInput | null;
+  iridescenceTexture?: TextureInput | null;
+  iridescenceThicknessTexture?: TextureInput | null;
   uvScale?: number | Vec2Input;
   uvOffset?: Vec2Input;
   /** Radians. */
@@ -356,6 +378,13 @@ export interface ResolvedMaterial {
   thickness: number;
   dispersion: number;
   absorption: Vec3;
+  sheenColor: Vec3;
+  sheenRoughness: number;
+  iridescence: number;
+  iridescenceIor: number;
+  iridescenceThicknessRange: Vec2;
+  specularFactor: number;
+  specularColor: Vec3;
   texture: string | number | null;
   baseColorTexture: TextureInput | null;
   normalTexture: TextureInput | null;
@@ -363,6 +392,13 @@ export interface ResolvedMaterial {
   occlusionTexture: TextureInput | null;
   emissiveTexture: TextureInput | null;
   transmissionTexture: TextureInput | null;
+  anisotropyTexture: TextureInput | null;
+  thicknessTexture: TextureInput | null;
+  clearcoatNormalTexture: TextureInput | null;
+  sheenColorTexture: TextureInput | null;
+  sheenRoughnessTexture: TextureInput | null;
+  iridescenceTexture: TextureInput | null;
+  iridescenceThicknessTexture: TextureInput | null;
   uvScale: Vec2;
   uvOffset: Vec2;
   uvRotation: number;
@@ -745,6 +781,7 @@ export interface GelatinScene {
   materials: MaterialInput[];
   scatterLayers: SceneScatterEntry[];
   lights: LightDesc[];
+  skins: RenderSkinInput[];
   giVolumes: GiVolume[];
   decals: DecalEntry[];
   areaLights: AreaLightEntry[];
@@ -754,6 +791,8 @@ export interface GelatinScene {
   add(id: string, mesh: MeshData, material: MaterialInput | number | string, opts?: SceneAddOptions): SceneObjectEntry;
   addScatter(id: string, mesh: MeshData, material: MaterialInput | number | string, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
   addLight(light: LightDesc): number;
+  /** Register a skin / `Skeleton` in `scene.skins`, assigning its index when unset, and return the assigned `skinIndex`. */
+  addSkin(skin: RenderSkinInput): number;
   addGiVolume(desc: GiVolumeDesc): GiVolume;
   setStyle(value: SceneStyleInput): SceneStyle;
   addDecal(desc: DecalDesc): DecalEntry;

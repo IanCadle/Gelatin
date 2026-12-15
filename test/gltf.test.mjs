@@ -212,17 +212,21 @@ test('a texture transform goes on the material and leaves the mesh alone', () =>
   near(back.objects[0].mesh.uvs, [0, 0, 1, 0, 0, 1]);
 });
 
-test('textures placed differently in one material: the first one wins, with a warning, and the rest survives export', () => {
+test('textures placed differently in one material keep independent per-slot UV transforms and survive export', () => {
   const glb = withMaterials([{
     name: 'cloth', pbrMetallicRoughness: { baseColorTexture: { index: 0, extensions: { KHR_texture_transform: { scale: [2, 2] } } } },
     normalTexture: { index: 0, extensions: { KHR_texture_transform: { scale: [8, 8] } } },
   }]);
   let asset;
   const said = warningsOf(() => { asset = parseGLB(glb); });
-  assert.match(said.join('\n'), /"cloth" places normalTexture differently from baseColorTexture/);
+  assert.deepEqual(said, []);
   assert.deepEqual(asset.materials[0].uvScale, [2, 2]);
+  assert.deepEqual(asset.materials[0].baseColorTexture.uvScale, [2, 2]);
+  assert.deepEqual(asset.materials[0].normalTexture.uvScale, [8, 8]);
+  assert.deepEqual(asset.materials[0].normalTexture.uvTransform.scale, [8, 8]);
   const back = quiet(exportGLB(asset)).materials[0];
   assert.deepEqual(back.uvScale, [2, 2]);
+  assert.deepEqual(back.normalTexture.uvScale, [8, 8]);
   assert.deepEqual(back.normalTexture.uvTransform.scale, [8, 8]);
 });
 

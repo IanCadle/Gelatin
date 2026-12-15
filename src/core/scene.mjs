@@ -301,17 +301,17 @@ export const readLight = (light, i, say = warnOnce) => readOptions(light, LIGHT_
  * `materials` (optional) is a ready list whose positions are kept, for loaders whose meshes already refer to them by index.
  */
 export function createScene(environment = {}, { materials: given = [] } = {}) {
-  const objects = [], materials = [], scatterLayers = [], lights = [], areaLights = [], giVolumes = [], decals = [];
+  const objects = [], materials = [], scatterLayers = [], lights = [], skins = [], areaLights = [], giVolumes = [], decals = [];
   const usedPickIds = new Set(), usedIds = new Set(), matIndexById = new Map();
   let matSyncLen = 0, matSyncFirst, matSyncLast, nextAutoMat = 0, hasManualMatPrefix = false;
   let styleState = { mode: 'pbr' };
 
   const scene = {
-    environment, objects, materials, scatterLayers, lights, areaLights, giVolumes, decals,
+    environment, objects, materials, scatterLayers, lights, skins, areaLights, giVolumes, decals,
     get style() { return styleState; },
     set style(value) { styleState = normalizeStyle(value); },
     setStyle(value) { styleState = normalizeStyle(value); return styleState; },
-    addMaterial, add, addScatter, addLight, addAreaLight, addGiVolume, addDecal,
+    addMaterial, add, addScatter, addLight, addSkin, addAreaLight, addGiVolume, addDecal,
   };
 
   function syncMatMapIfMutated() {
@@ -463,6 +463,20 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
   }
 
   function addLight(light) { readLight(light, lights.length); return lights.push(light) - 1; }
+
+  /** Register a skin / skeleton in `scene.skins`, assigning its `index` / `skinIndex` if unset, and return the index. */
+  function addSkin(skin) {
+    needObject(skin, 'addSkin');
+    const existing = skins.indexOf(skin);
+    if (existing >= 0) return existing;
+    const idx = skins.length;
+    skins.push(skin);
+    try {
+      if (skin.index == null) skin.index = idx;
+      if ('skinIndex' in skin && skin.skinIndex === 0 && idx > 0) skin.skinIndex = idx;
+    } catch { /* frozen or read-only skin descriptor */ }
+    return idx;
+  }
 
   /** Add an LTC area light (`rect`, `disk`, or `tube`) stored as plain data in `scene.areaLights`. */
   function addAreaLight(desc) {

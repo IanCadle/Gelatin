@@ -19,6 +19,7 @@ function loadBakerMod() {
 const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
+  anisotropyTexture: 'aniso', thicknessTexture: 'thick',
 };
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
@@ -71,7 +72,8 @@ export class MaterialTextures {
     if (sourcesOf(maps).length) {
       for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
-        set = { ...maps, hasEmissive: Boolean(maps.emissive), size: maps.emissive ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        const hasAux = Boolean(maps.emissive || maps.aniso || maps.thick);
+        set = { ...maps, hasEmissive: Boolean(maps.emissive), hasAux, size: hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
       }
       for (const src of sourcesOf(set)) { src._failed = false; if (src.gpuTexture && (again || !set.users)) this.keep(src); }
@@ -146,7 +148,10 @@ export class MaterialTextures {
     for (const m of materials) {
       if (m.oldTextures && (!m.textures || m.textures.settled)) { this.drop(m.oldTextures); m.oldTextures = null; }
       const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
-      const images = has ? { layer: s.baseLayer, flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) } : null;
+      const images = has ? {
+        layer: s.baseLayer,
+        flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0),
+      } : null;
       if (m.images?.layer === images?.layer && m.images?.flags === images?.flags) continue;
       m.images = images; changed.push(m);
     }

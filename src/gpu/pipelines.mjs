@@ -5,6 +5,13 @@ import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, b
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true });
+const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
+const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass)/;
+const trimDesc = (desc, eff) => ({
+  ...desc,
+  ...(/^vs_pbr/.test(desc.vertex?.entryPoint) ? { vertex: { ...desc.vertex, constants: { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } } } : null),
+  fragment: { ...desc.fragment, constants: traitConstants(eff) },
+});
 
 const VB_STD = /* @__PURE__ */ Object.freeze({
   arrayStride: VERTEX_STRIDE_BYTES, stepMode: 'vertex',
@@ -16,8 +23,12 @@ const VB_STD = /* @__PURE__ */ Object.freeze({
   ],
 });
 const colorUv = (shaderLocation) => Object.freeze({
-  arrayStride: 12, stepMode: 'vertex',
-  attributes: [{ shaderLocation, offset: 0, format: 'unorm8x4' }, { shaderLocation: shaderLocation + 1, offset: 4, format: 'float32x2' }],
+  arrayStride: 16, stepMode: 'vertex',
+  attributes: [
+    { shaderLocation, offset: 0, format: 'unorm8x4' },
+    { shaderLocation: shaderLocation + 1, offset: 4, format: 'float32x2' },
+    { shaderLocation: shaderLocation + 2, offset: 12, format: 'snorm8x4' },
+  ],
 });
 const VB_SKIN = /* @__PURE__ */ Object.freeze({
   arrayStride: 24, stepMode: 'vertex',
@@ -294,8 +305,8 @@ export class Pipelines {
 
   isTrimmable(k) {
     const fn = this.described[k];
-    if (!fn) return /^pSc[OCD](Direct)?$/.test(k) || this.ownerOf.has(k);
-    if (fn.fs && /^fs_(pbr|sky|meshlet)/.test(fn.fs)) return true;
+    if (!fn) return /^pSc[OCD](Direct)?$/.test(k) || /^gS?[BF](CW)?$/.test(k) || this.ownerOf.has(k);
+    if (fn.fs && TRIM_FS_RE.test(fn.fs)) return true;
     return (k === 'shO' || k === 'shOCW' || k === 'shD') && (this.simpleFlags & 5) === 5;
   }
 
@@ -317,13 +328,13 @@ export class Pipelines {
     return traits & ~HDRI_TRAIT_BIT;
   }
 
-  /** Integer key `(nameId * 0x200000) + (leanBit << 19) + (simpleFlags << 16) + effTraits` eliminating per-draw string allocations and lean/non-lean cache collisions. */
+  /** Integer key `(nameId * 0x400000) + (leanBit << 20) + (simpleFlags << 17) + effTraits` (17 traits, zero collision). */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    return id * 2097152 + (eff < 0 ? 2097151 : ((eff & 0xffff) | ((this.simpleFlags & 7) << 16) | (isLean ? 524288 : 0)));
+    return id * 4194304 + (eff < 0 ? 4194303 : ((eff & 0x1ffff) | ((this.simpleFlags & 7) << 17) | (isLean ? 1048576 : 0)));
   }
 
   hasKnownName(k) { return k in this.described || POST_KEYS.has(k) || TRANS_KEYS.has(k) || EXTRA_KEYS.has(k) || this.ownerOf.has(k); }
@@ -377,8 +388,8 @@ export class Pipelines {
           const eff = this._effTraits(k, traits);
           const lean = this._leanDesc(k, this.described[k], traits);
           const desc = lean ?? this.described[k]();
-          const canTrim = !lean && eff >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint);
-          const finalDesc = lean ?? (canTrim ? { ...desc, fragment: { ...desc.fragment, constants: traitConstants(eff) } } : desc);
+          const canTrim = !lean && eff >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint);
+          const finalDesc = lean ?? (canTrim ? trimDesc(desc, eff) : desc);
           const made = await this.device.createRenderPipelineAsync(finalDesc);
           this.small.set(key, made);
           this._lastTrimmed.set(k, made);
@@ -423,7 +434,7 @@ export class Pipelines {
     const prev = this._lastTrimmed.get(k);
     if (prev && this.described[k]) {
       const fs = this.described[k].fs;
-      if (this.traits >= 0 && fs && /^fs_(pbr|sky|meshlet)/.test(fs)) {
+      if (this.traits >= 0 && fs && TRIM_FS_RE.test(fs)) {
         this.ensureTrimmed([k], this.traits);
         return prev;
       }
@@ -450,8 +461,8 @@ export class Pipelines {
       if (!this.isTrimmable(name)) return full;
       const eff = this._effTraits(name, this.traits);
       const desc = describe();
-      if (eff === -1 || !/^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) return full;
-      this.building.set(id, this.device.createRenderPipelineAsync({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(eff) } })
+      if (eff === -1 || !TRIM_FS_RE.test(desc.fragment?.entryPoint)) return full;
+      this.building.set(id, this.device.createRenderPipelineAsync(trimDesc(desc, eff))
         .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
         .finally(() => this.building.delete(id)));
       return full;
@@ -480,8 +491,8 @@ export class Pipelines {
         return p;
       }
       const { _c: compute, ...desc } = this.described[k]();
-      if (!compute && this.traits >= 0 && /^fs_(pbr|sky|meshlet)/.test(desc.fragment?.entryPoint)) {
-        p = this.device.createRenderPipeline({ ...desc, fragment: { ...desc.fragment, constants: traitConstants(this.traits) } });
+      if (!compute && this.traits >= 0 && TRIM_FS_RE.test(desc.fragment?.entryPoint)) {
+        p = this.device.createRenderPipeline(trimDesc(desc, this._effTraits(k, this.traits)));
         this.small.set(key, p);
         this._lastTrimmed.set(k, p);
         return p;
@@ -541,7 +552,7 @@ export class Pipelines {
         this._lastTrimmed.delete(vk);
         const nid = this._nameIds.get(vk);
         if (nid !== undefined) {
-          const lo = nid * 2097152, hi = lo + 2097152;
+          const lo = nid * 4194304, hi = lo + 4194304;
           for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
         }
       }

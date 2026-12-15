@@ -447,7 +447,7 @@ test('pictures can use the second UV set, and scatter has vertex colours', async
   log.calls.length = 0; frame(r);
   const main = log.calls.filter((c) => c.pipeline.d.fragment?.entryPoint === 'fs_pbr');
   assert.equal(main.length, 3);
-  const extras = (c, v) => { const { buffer, offset } = c.vertexBuffers[1], at = offset + (v + (c.args[3] ?? 0)) * 12; return new DataView(buffer.mem.buffer, at, 12); };
+  const extras = (c, v) => { const { buffer, offset } = c.vertexBuffers[1], st = c.pipeline.d.vertex.buffers[1].arrayStride, at = offset + (v + (c.args[3] ?? 0)) * st; return new DataView(buffer.mem.buffer, at, st); };
   const a = main.find((c) => c.kind === 'drawIndexed' && extras(c, 0).getUint8(0) === 51);
   assert.deepEqual([extras(a, 3).getFloat32(4, true), extras(a, 3).getFloat32(8, true)], [6.5, 7.5]);
   const b = main.find((c) => c.kind === 'drawIndexed' && c !== a);

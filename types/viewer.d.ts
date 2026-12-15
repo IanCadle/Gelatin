@@ -439,7 +439,8 @@ export interface ViewerHandle extends SceneEdits {
   setViews(views: readonly ViewInput[] | null): boolean;
   /**
    * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
-   * it again. On WebGL 2 and software it is drawn in software, so keep it small there. Null when nothing was drawn.
+   * it again. On WebGPU this returns a `GPUTexture` (the caller owns `.destroy()` when discarded); on WebGL 2 and software it returns
+   * `{ rgba, width, height }` drawn in software, so keep it small there. Null when nothing was drawn.
    * After the graphics card was lost the picture is gone: draw it and set it again.
    */
   renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;

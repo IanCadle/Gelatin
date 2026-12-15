@@ -246,6 +246,7 @@ const ADAPTERS = `(async () => {
  * Options:
  *   cpu: software rendering (SwiftShader / WARP)
  *   width, height: viewport size
+ *   dpr: deviceScaleFactor for HiDPI testing (default 1)
  *   uncapped: disable vsync & frame-rate limit
  *   developerFeatures: pass --enable-webgpu-developer-features (unquantized WebGPU timestamp-query in harness)
  *   disableShaderCache: disable GPU shader disk cache (cold P-16a runs)
@@ -258,6 +259,7 @@ export async function openChrome({
   cpu = false,
   width = 1280,
   height = 720,
+  dpr = 1,
   uncapped = false,
   developerFeatures = false,
   disableShaderCache = false,
@@ -364,7 +366,7 @@ export async function openChrome({
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
     ({ sessionId } = await send('Target.attachToTarget', { targetId, flatten: true }));
     for (const domain of ['Runtime', 'Log', 'Page', 'Inspector']) await send(`${domain}.enable`);
-    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false });
   } catch (e) { await close(); throw e; }
 
   const open = async (url, ready, timeout) => {

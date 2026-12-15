@@ -40,11 +40,12 @@ await mountViewer('#stage', scene, { autoFrame: true });
 
 WebGL 2 supports PBR normal/ORM/AO/emissive maps, up to 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews`, while skipping built-in `texture` patterns, `triplanar`, clouds, bloom, vignette, ambient occlusion, bounced light, SSR, and TAA. The software renderer also skips shadows, bumps, skinning, morphs, anisotropy, dispersion, HDRI, and added lights. Both warn once for each omitted feature; `llms.txt` has the full list.
 
-## What's new in v1.2.0
+## What's new in v1.3.0
 
-- **3-Cascade GPU iFFT Ocean:** `viewer.setOceanIfft()`, `viewer.bakeShoreBathymetry()`, `viewer.getOceanDebugViews()`, and `oceanClipmapGrid()` deliver 3-cascade `256²` Radix-4 LDS iFFT waves, `128²` projected caustics, shore surf, and underwater Snell's Window (`197 FPS` on Galaxy S25 Adreno 830, `148 FPS` on Apple M1 Firefox Naga).
-- **Cinema Render Graph & Watertight CLOD:** 1-pass 3-level compute bloom, VisBuffer Early-Z + steady-camera cull cache, `16×9×32` Z-prepass clustered lights (`12.5×` vs three.js `r187` at 256 lights), grazing-angle multi-scatter IBL (`0.0` white-furnace diff), bilateral denoised SSR, watertight UV-seam CLOD meshlets (`3.75×` M1 / `2.31×` S25 at 10M tris), and auto-loaded `meshlet.wasm` (`28 KB` Brotli-11).
-- **Time-of-Day & Viewer DX:** `environmentAtTimeOfDay()` / `viewer.setTimeOfDay()`, smooth cancellable `viewer.flyTo()`, `viewer.setShadows()`, `viewer.setAutoRender()`, `env.backgroundColor`, `mist` / `marineSnow` particles with camera-near fade, root `createProceduralStudioHDRI`, and faster WebGL 2 sky/shadow/position paths.
+- **Offline Naga WGSL & Cross-Backend Compliance:** All `1,863` WebGPU WGSL shader variants validated offline through Rust `naga 31.0.1` (`0` errors), fixing Firefox `defineMaterial` analytical height-gradient crashes, `ComputeGraph` `i32::MIN`/`bool` storage buffers, and WebGL 2 `const` uniform/expression splitting.
+- **49/49 Khronos `glTF-Sample-Assets` Parity (WebGPU & WebGL 2):** Full runtime `KHR_animation_pointer` evaluation, world-scaled Beer-Lambert `KHR_materials_volume`, Charlie `KHR_materials_sheen`, Belcour-Barla `KHR_materials_iridescence`, per-slot `KHR_texture_transform`, `anisotropyTexture`, vertex `TANGENT` `.w`, 1-bit `G4_KHR_EXT` dead-strip, and early `alphaCutoff` discard.
+- **Chaos, Device-Loss & React 19 `StrictMode` Resilience:** Split-pane scissor clamp, `4× MSAA → TAA` depth rebuild ordering, WebGL 2 `_copyBg()` texture-unit fix, `onDeviceLostPermanent` + `OrbitCameraController` fallback re-attach, silent `AbortSignal` teardown, and SwiftShader `two_views` sync pipeline fallback.
+- **Cold-Start DX & Particles:** `scene.addSkin()`, automatic procedural `morphWeights` upload in `createAnimationMixer()`, `geom.mergeMeshes()` morph preservation, real `rain`/`snow`/`embers`/`dust` GPU particle presets, `openChrome({ dpr })`, fixed `lintScene()`, and cookbook Recipes 36 & 37.
 
 ## Download size
 
@@ -52,8 +53,8 @@ One ball on screen, everything that is loaded until it shows, minified and compr
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4, drawing with WebGPU | ~92 KB |
-| Gelatin 4, drawing with WebGL 2 | ~76 KB |
+| Gelatin 4, drawing with WebGPU | ~93 KB |
+| Gelatin 4, drawing with WebGL 2 | ~78 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 

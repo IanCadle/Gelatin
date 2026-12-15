@@ -1051,7 +1051,23 @@ test('Ratified material extensions, extended texture slots, per-slot KHR_texture
 
   let asset;
   const warns = warningsOf(() => { asset = parseGLB(glb); });
-  assert.deepEqual(warns, []);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /KHR_materials_diffuse_transmission/);
+
+  // Direct MaterialDesc extraction of KHR_materials_{sheen,iridescence,anisotropy,volume,clearcoat,specular}
+  const m0 = asset.materials[0];
+  near(m0.sheenColor, [0.8, 0.2, 0.4]);
+  assert.equal(m0.sheenRoughness, 0.55);
+  assert.deepEqual(m0.sheenColorTexture.uvScale, [6, 6]);
+  assert.equal(m0.iridescence, 0.65);
+  assert.equal(m0.iridescenceIor, 1.45);
+  assert.deepEqual(m0.iridescenceThicknessRange, [120, 480]);
+  assert.equal(m0.iridescenceThicknessTexture.texCoord, 1);
+  assert.equal(m0.anisotropyTexture.texCoord, 1);
+  assert.deepEqual(m0.thicknessTexture.uvScale, [2, 4]);
+  assert.equal(m0.clearcoatNormalTexture.scale, 0.6);
+  assert.equal(m0.specularFactor, 0.7);
+  near(m0.specularColor, [0.9, 0.95, 1.0]);
 
   // Strict MATERIAL_KEYS compliance & normalizeMaterial cleanliness
   for (const m of asset.materials) {

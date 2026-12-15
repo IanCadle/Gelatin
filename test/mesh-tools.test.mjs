@@ -40,7 +40,17 @@ test('merging keeps colours, second UV set and joints, and fills them in where a
   assert.deepEqual([...out.colors.slice(n * 3, n * 3 + 3), ...out.weights.slice(n * 4, n * 4 + 4)], [1, 1, 1, 1, 0, 0, 0]);
   assert.deepEqual(out.uvs1.slice(n * 2), out.uvs.slice(n * 2));
   assert.deepEqual(out.indices.slice(mesh.indexCount), plain.indices.map((i) => i + n));
-  assert.match(warningsOf(() => geom.mergeMeshes([full()])).join(), /no morph targets/);
+  // Matching morph targets are preserved across merged meshes; mismatched morph targets warn and are dropped.
+  const m1 = full(), m2 = full();
+  let mergedMorphs;
+  assert.deepEqual(warningsOf(() => { mergedMorphs = geom.mergeMeshes([m1, m2]); }), []);
+  assert.equal(mergedMorphs.morphTargets.length, 1);
+  assert.equal(mergedMorphs.morphTargets[0].name, 'puff');
+  assert.deepEqual(mergedMorphs.morphTargets[0].positions.slice(0, n * 3), m1.morphTargets[0].positions);
+  assert.deepEqual(mergedMorphs.morphTargets[0].positions.slice(n * 3), m2.morphTargets[0].positions);
+  assert.deepEqual(mergedMorphs.morphTargets[0].normals.slice(0, n * 3), m1.morphTargets[0].normals);
+  assert.deepEqual(mergedMorphs.morphTargets[0].normals.slice(n * 3), m2.morphTargets[0].normals);
+  assert.match(warningsOf(() => geom.mergeMeshes([full(), plain])).join(), /mismatched morph targets/);
   assert.throws(() => geom.mergeMeshes([{ ...plain, topology: 'line-list' }]), /only meshes made of triangles/);
 });
 

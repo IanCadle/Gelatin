@@ -696,13 +696,16 @@ function emitExprWgsl(expr, resolveParam, structs) {
   switch (expr.op) {
     case 'const':
       if (expr.type === 'u32') return `${expr.value >>> 0}u`;
-      if (expr.type === 'i32') return `${expr.value | 0}i`;
+      if (expr.type === 'i32') {
+        const v = expr.value | 0;
+        return v === -2147483648 ? '(-2147483647i - 1i)' : `${v}i`;
+      }
       if (expr.type === 'bool') return expr.value ? 'true' : 'false';
       return fmtF32(expr.value);
     case 'index':
       return 'gid.x';
     case 'uniform':
-      return `uParams.u_${expr.name}`;
+      return expr.type === 'bool' ? `(uParams.u_${expr.name} != 0u)` : `uParams.u_${expr.name}`;
     case 'param':
       return resolveParam(expr.slot, expr.sourceId);
     case 'splat': {
@@ -714,13 +717,19 @@ function emitExprWgsl(expr, resolveParam, structs) {
       return `${wgslTypeName(expr.type, structs)}(${parts})`;
     }
     case 'struct': {
-      const parts = expr.args.map((a) => emitExprWgsl(a, resolveParam, structs)).join(', ');
+      const layout = structs[expr.structName];
+      const parts = expr.args.map((a, idx) => {
+        const rhs = emitExprWgsl(a, resolveParam, structs);
+        return layout?.fields?.[idx]?.type === 'bool' ? `select(0u, 1u, ${rhs})` : rhs;
+      }).join(', ');
       return `${expr.structName}(${parts})`;
     }
     case 'swizzle':
       return `(${emitExprWgsl(expr.args[0], resolveParam, structs)}).${expr.mask}`;
-    case 'field':
-      return `(${emitExprWgsl(expr.args[0], resolveParam, structs)}).${expr.fieldName}`;
+    case 'field': {
+      const access = `(${emitExprWgsl(expr.args[0], resolveParam, structs)}).${expr.fieldName}`;
+      return expr.type === 'bool' ? `(${access} != 0u)` : access;
+    }
     case 'neg':
       return `(-(${emitExprWgsl(expr.args[0], resolveParam, structs)}))`;
     case 'cast':
@@ -832,7 +841,7 @@ function reduceIdentityWgsl(op, type) {
   if (op === 'sum') return wrap(sc === 'u32' ? '0u' : sc === 'i32' ? '0i' : '0.0');
   if (op === 'prod') return wrap(sc === 'u32' ? '1u' : sc === 'i32' ? '1i' : '1.0');
   if (op === 'min') return wrap(sc === 'u32' ? '0xffffffffu' : sc === 'i32' ? '2147483647i' : '3.4028234e38');
-  if (op === 'max') return wrap(sc === 'u32' ? '0u' : sc === 'i32' ? '-2147483648i' : '-3.4028234e38');
+  if (op === 'max') return wrap(sc === 'u32' ? '0u' : sc === 'i32' ? '(-2147483647i - 1i)' : '-3.4028234e38');
   if (op === 'bitAnd') return wrap(sc === 'u32' ? '0xffffffffu' : '-1i');
   if (op === 'bitOr' || op === 'bitXor') return wrap(sc === 'u32' ? '0u' : '0i');
   return wrap(sc === 'u32' ? '0u' : sc === 'i32' ? '0i' : '0.0');
@@ -1059,7 +1068,7 @@ function buildCompactWgsl(node, structs, uniforms) {
 fn cs_compact_flags(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
   if (idx >= uParams.count) { return; }
-  let srcVal = srcBuf[idx];
+  let srcVal = ${node.type === 'bool' ? '(srcBuf[idx] != 0u)' : 'srcBuf[idx]'};
   let keep = ${predWgsl};
   flagsOut[idx] = select(0u, 1u, keep);
 }
@@ -1484,7 +1493,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         const varName = `in_${i}`;
         bindingLines.push(`@group(0) @binding(${b}) var<storage, read> ${varName}: array<${wgslTypeName(inp.type, structs)}>;`);
         storageBindings.push({ binding: b, id: inp.id, access: 'read', type: inp.type });
-        inputReadExpr.set(inp.id, `${varName}[idx]`);
+        inputReadExpr.set(inp.id, inp.type === 'bool' ? `(${varName}[idx] != 0u)` : `${varName}[idx]`);
       }
 
       if (packedInputs.length > 0) {
@@ -1523,10 +1532,11 @@ export function compileComputeGraph(rawAst, opts = {}) {
         const rhs = emitExprWgsl(m.expr, resolveParam, structs);
         if (ci + 1 < chain.length) {
           const vName = `fused_${ci}`;
-          bodyLines.push(`  let ${vName}: ${wgslTypeName(m.type, structs)} = ${rhs};`);
+          const localType = m.type === 'bool' ? 'bool' : wgslTypeName(m.type, structs);
+          bodyLines.push(`  let ${vName}: ${localType} = ${rhs};`);
           localVarByNode.set(m.id, vName);
         } else {
-          bodyLines.push(`  outBuf[idx] = ${rhs};`);
+          bodyLines.push(`  outBuf[idx] = ${n.type === 'bool' ? `select(0u, 1u, ${rhs})` : rhs};`);
         }
       }
 

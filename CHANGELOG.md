@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.3.0 — 4-Pillar Hardening: Offline Naga WGSL Validation, 49/49 Khronos glTF Parity, Chaos Resilience & Cold-Start DX
+
+- **Offline Rust `naga 31.0.1` WGSL Validation & Cross-Backend Compliance (`src/field/`, `src/gpu/`, `src/viewer/webgl2.mjs`):**
+  - Validated all `1,863` WebGPU WGSL shader variants offline through Rust `naga 31.0.1` (`1,863/1,863` PASS, `0` errors), fixing Firefox Naga `defineMaterial()` analytical height-gradient compilation crashes, `ComputeGraph` `i32::MIN` and `bool` storage-buffer legality, and WebGL 2 `const` uniform/expression splitting across Safari, Firefox, and Adreno.
+- **49/49 Official Khronos `glTF-Sample-Assets` Parity on WebGPU & WebGL 2 (`src/gltf/`, `src/core/material.mjs`, `src/gpu/`, `src/viewer/webgl2.mjs`, `src/anim/`):**
+  - Added full runtime **`KHR_animation_pointer`** evaluation (materials, all 13 texture-slot `KHR_texture_transform` channels, lights, and `KHR_node_visibility`), world-scaled Beer-Lambert **`KHR_materials_volume`** thickness/attenuation, Charlie **`KHR_materials_sheen`**, Belcour-Barla **`KHR_materials_iridescence`**, per-slot **`KHR_texture_transform`**, **`anisotropyTexture`**, vertex `TANGENT` `.w` handedness, spec-legal HDR `specularColor`, 1-bit `G4_KHR_EXT` WGSL dead-stripping, and early `alphaCutoff` discard.
+  - Verified **`49/49` WebGPU PASS (`12/12` animated, `0` errors)** and **`49/49` WebGL 2 PASS (`12/12` animated, `0` GL errors)**.
+- **Chaos, Leak, Device-Loss & React 19 `StrictMode` Resilience (`src/gpu/`, `src/viewer/`, `src/react/`):**
+  - Fixed split-pane scissor clamping, `4× MSAA → TAA` depth texture rebuild ordering, WebGL 2 `_copyBg()` texture-unit binding (`0x502`/`0x501`), `onDeviceLostPermanent` + `OrbitCameraController` fallback re-attach, silent `AbortSignal` teardown, and SwiftShader `two_views` synchronous pipeline fallback (`src/gpu/hdr-frame.mjs`).
+- **Cold-Start DX, Particles & Documentation (`src/core/`, `src/anim/`, `src/geom/`, `src/fx/`, `src/agent/`, `scripts/chrome.mjs`, `llms-cookbook.txt`):**
+  - Added `scene.addSkin()`, automatic procedural `morphWeights` upload in `createAnimationMixer()`, morph-target preservation in `geom.mergeMeshes()`, real `rain`, `snow`, `embers`, and `dust` GPU particle presets, `openChrome({ dpr })`, fixed `lintScene()`, and cookbook Recipes 36 & 37.
+- **Verified Benchmarks & Cross-Device Release Gate:**
+  - **Local Release & GPU Suite (`6/6` PASS, `0` errors):** `pre-push-check` `6/6` (`1060/1060` WASM + `1053/1053` pure-JS, `tsc@5`+`tsc@7`+`45` doc recipes, `20/20` bundle gates: `92.89 KB` WebGPU, `77.79 KB` WebGL 2, `29.36 KB` first, `27.69 KB` `meshlet.wasm`), `verify:gpu` `18/18`, `C-01` RTX 3060 `69/69`, `C-02` SwiftShader `69/69`, `C-03` WebGL 2 `51/51`, and **`24/25` wins vs Three.js `r187`** (`P-05 256 lights` `12.97×`, `P-02 1B` `10.99×`, `P-04 500M` `7.61×`, `P-17 Hi-Z` `3.75×`, `P-06` `2.70×`, `P-16a` `2.16×`).
+  - **BrowserStack 4-Device Real-Hardware Gate (`4/4` PASS, `0` errors, `0` GL errors):** Verified Charlie sheen, Belcour-Barla iridescence, amber glass `_copyBg()`, `defineMaterial` analytical height gradient, and 3-cascade `256²` iFFT ocean across Samsung Galaxy S25 Adreno 830 (`377.4 FPS` KHR+field showcase, `194.5 FPS` iFFT ocean), Apple M1 Firefox 162 Naga (`200 FPS` WebGPU showcase, `118.8 FPS` iFFT ocean, `0.00` mean-luma diff vs Adreno), macOS Tahoe Safari 26.4 Metal, and iPhone 15 Pro Max iOS 26 Safari Mobile Metal.
+
 ## v1.2.0 — 3-Cascade GPU iFFT Ocean, Cinema Render Graph Speedups, Watertight CLOD & DX Polish
 
 - **3-Cascade GPU iFFT Ocean & Shoreline Suite (`src/gpu/ocean-ifft.mjs`, `src/geom/ocean-grid.mjs`, `src/geom/shapes.mjs`):**

@@ -2,6 +2,7 @@
 // with its images, flags, pick id and the passes that draw it. Buffer offsets, slots and indices are left out, so a
 // scene loaded whole and the same scene built by edits must give equal results.
 import { hash } from './fake-gpu.mjs';
+import { MAT_EXT_BYTES } from '../../src/gpu/material-pack.mjs';
 
 const round = (a) => Array.from(a, (x) => Math.fround(Math.round(x * 1e4) / 1e4) + 0);
 const bindings = (code) => [...code.matchAll(/@group\((\d)\)\s*@binding\((\d+)\)\s*var\s*(?:<[^>]*>)?\s*(\w+)\s*:\s*([^;]+);/g)].map((m) => ({ group: +m[1], binding: +m[2], name: m[3], type: m[4] }));
@@ -30,7 +31,7 @@ export function drawnObjects(calls) {
       if (!mats) return null;
       const f = floats(mats.subarray(i * 160, i * 160 + 160)), layer = f[12], bits = Math.round(f[39]), set = bits & 16 ? ['extAlbedoTex', 'extNormalTex', 'extOrmTex'] : ['albedoTex', 'normalTex', 'ormTex'];
       f[12] = layer < 0 ? -1 : 0; f[39] = bits & ~16;
-      return { values: round(f), ...(layer >= 0 && { images: set.map((n) => image(n, layer)), ...(bits & 2 && { emissive: image(set[0], layer + 1) }) }), ...(ext && { ext: round(floats(ext.subarray(i * 32, i * 32 + 32))) }) };
+      return { values: round(f), ...(layer >= 0 && { images: set.map((n) => image(n, layer)), ...(bits & 2 && { emissive: image(set[0], layer + 1) }) }), ...(ext && { ext: round(floats(ext.subarray(i * MAT_EXT_BYTES, i * MAT_EXT_BYTES + MAT_EXT_BYTES))) }) };
     };
     const p = d.primitive ?? {}, z = d.depthStencil, t = d.fragment?.targets ?? [];
     const pass = `${d.vertex.entryPoint}>${d.fragment?.entryPoint ?? ''} ${hash(code)} ${t.map((x) => `${x?.format}${x?.blend ? '+blend' : ''}`)} ${p.cullMode ?? 'none'} ${p.frontFace ?? 'ccw'} ${z?.depthWriteEnabled ? 'z' : ''}`;

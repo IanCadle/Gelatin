@@ -364,53 +364,59 @@ wc=applyAerialFog(mix(sb,wc,clamp(max(smoothstep(0.0,0.06,rw),fm),0.0,1.0)),i.wp
 if(u_frame.modeParams.x!=5u){let hLo=min(fp*0.42,1800.0);let hHi=min(fp*0.94,7600.0);let dH=smoothstep(hLo,max(hHi,hLo+200.0),cd);if(dH>0.001){wc=mix(wc,evalSkyRadiance(vd,u_frame,false),dH);}}
 return vec4f(max(wc,vec3f(0.0)),1.0);}`;
 
-const GLASS_CORE = `struct GO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)wn:vec3f,@location(2)at:vec4f,@location(3)@interpolate(flat)mid:u32,@location(4)@interpolate(flat)pid:u32,@location(5)uv:vec2f,@location(6)vCol:vec4f,@location(7)uv1:vec2f};
-fn gLt(lt:PointLightGpu,N:vec3f,V:vec3f,nv:f32,a:f32,ir:f32,wp:vec3f)->vec3f{if(lt.spotExtra.w<0.5){return vec3f(0.0);}
-if(lt.spotExtra.w>1.5){let L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));let Hl=safeNormalize(V+L,N);let nll=max(dot(N,L),0.0);return lt.colorPower.rgb*(fDiel(max(dot(V,Hl),0.0),ir)*dGgx(max(dot(N,Hl),0.0),a)*vGgx(nv,nll,a)*nll*lt.colorPower.w);}
+const GLASS_CORE = `struct GO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)wn:vec3f,@location(2)at:vec4f,@location(3)@interpolate(flat)mid:u32,@location(4)@interpolate(flat)pid:u32,@location(5)uv:vec2f,@location(6)vCol:vec4f,@location(7)uv1:vec2f,@location(8)@interpolate(flat)wScale:f32};
+struct GTex{c:vec3f,tr:f32,th:f32};
+fn gLt(lt:PointLightGpu,N:vec3f,V:vec3f,nv:f32,a:f32,ir:f32,Fv:vec3f,wp:vec3f)->vec3f{if(lt.spotExtra.w<0.5){return vec3f(0.0);}
+if(lt.spotExtra.w>1.5){let L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));let Hl=safeNormalize(V+L,N);let nll=max(dot(N,L),0.0);return lt.colorPower.rgb*(Fv*dGgx(max(dot(N,Hl),0.0),a)*vGgx(nv,nll,a)*nll*lt.colorPower.w);}
 let tl=lt.posRange.xyz-wp;let d2=dot(tl,tl);let rn=max(lt.posRange.w,0.5);if(d2>=rn*rn){return vec3f(0.0);}
 let L=tl/sqrt(max(d2,1e-4));let rr=d2/(rn*rn);let wn=clamp(1.0-rr*rr,0.0,1.0);var at=(lt.colorPower.w*wn*wn)/(d2+0.12);
 if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0.001),dot(-L,safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}
-let Hl=safeNormalize(V+L,N);let nll=max(dot(N,L),0.0);return lt.colorPower.rgb*(fDiel(max(dot(V,Hl),0.0),ir)*dGgx(max(dot(N,Hl),0.0),a)*vGgx(nv,nll,a)*nll*at);}
-fn gEnv(N:vec3f,V:vec3f,rg:f32,ir:f32,wp:vec3f,clip:vec4f)->vec3f{let nv=max(dot(N,V),1e-4);let R=reflect(-V,N);var rf=trEnv(R,rg*u_frame.hdriParams.z)*fDiel(nv,ir);
+let Hl=safeNormalize(V+L,N);let nll=max(dot(N,L),0.0);return lt.colorPower.rgb*(Fv*dGgx(max(dot(N,Hl),0.0),a)*vGgx(nv,nll,a)*nll*at);}
+fn gEnv(N:vec3f,V:vec3f,rg:f32,ir:f32,Fv:vec3f,wp:vec3f,clip:vec4f)->vec3f{let nv=max(dot(N,V),1e-4);let R=reflect(-V,N);var rf=trEnv(R,rg*u_frame.hdriParams.z)*Fv;
 let sn=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let H=safeNormalize(V+sn,N);let nl=max(dot(N,sn),0.0);let a=max(rg*rg,0.002);
-rf+=u_frame.sunColorAmb.rgb*(fDiel(max(dot(V,H),0.0),ir)*dGgx(max(dot(N,H),0.0),a)*vGgx(nv,nl,a)*nl*u_frame.sunDirPower.w);
+rf+=u_frame.sunColorAmb.rgb*(Fv*dGgx(max(dot(N,H),0.0),a)*vGgx(nv,nl,a)*nl*u_frame.sunDirPower.w);
 if(u_frame.modeParams.x==5u&&u_frame.hdriParams.w<=0.75){var bp=array<vec4f,3>(u_frame.studioBox0Pos,u_frame.studioBox1Pos,u_frame.studioBox2Pos);var bc=array<vec4f,3>(u_frame.studioBox0Col,u_frame.studioBox1Col,u_frame.studioBox2Col);
 for(var i=0u;i<3u;i++){let L0=safeNormalize(bp[i].xyz,vec3f(0.0,1.0,0.0));let pw=bp[i].w;if(pw<=0.001){continue;}let aw=clamp(bc[i].w,0.06,0.85);let c2r=dot(L0,R)*R-L0;let Lr=safeNormalize(L0+c2r*clamp(aw/max(length(c2r),1e-4),0.0,1.0),L0);let nlr=max(dot(N,Lr),0.0);
-if(nlr>0.0){let Hb=safeNormalize(V+Lr,N);let sw=aw*0.45;let a1=min(sqrt(a*a+sw*sw),1.0);let fill=(sw*sw)/max(a1*a1,1e-5);rf+=bc[i].rgb*(fDiel(max(dot(V,Hb),0.0),ir)*dGgx(max(dot(N,Hb),0.0),a1)*(PI*a1*a1)*clamp(4.0*nv*nlr*vGgx(nv,nlr,a1),0.0,1.0)*fill*pw);}}}
+if(nlr>0.0){let Hb=safeNormalize(V+Lr,N);let sw=aw*0.45;let a1=min(sqrt(a*a+sw*sw),1.0);let fill=(sw*sw)/max(a1*a1,1e-5);rf+=bc[i].rgb*(Fv*dGgx(max(dot(N,Hb),0.0),a1)*(PI*a1*a1)*clamp(4.0*nv*nlr*vGgx(nv,nlr,a1),0.0,1.0)*fill*pw);}}}
 let tl=min(u_frame.modeParams.z,256u);
-if(tl<=8u){for(var li=0u;li<tl;li++){rf+=gLt(u_frame.lights[li],N,V,nv,a,ir,wp);}}
+if(tl<=8u){for(var li=0u;li<tl;li++){rf+=gLt(u_frame.lights[li],N,V,nv,a,ir,Fv,wp);}}
 else{let cuv=clamp(clip.xy*u_frame.viewport.zw,vec2f(0.0),vec2f(0.999999));let zn=max(u_frame.camRightNear.w,0.01);let zf=max(u_frame.camUpFar.w,zn+1.0);let lz=rzLin(clip.z,zn,zf);
 let cl=trCluster(cuv,lz,zn,zf);
-let cn=min(cl.y,64u);for(var ci=0u;ci<cn;ci++){rf+=gLt(clusterLights[clusterIndices[cl.x+ci]],N,V,nv,a,ir,wp);}}
+let cn=min(cl.y,64u);for(var ci=0u;ci<cn;ci++){rf+=gLt(clusterLights[clusterIndices[cl.x+ci]],N,V,nv,a,ir,Fv,wp);}}
 return rf;}
-fn gSampleTex(m:MaterialGpu,uv:vec2f,uv1:vec2f,mid:u32)->vec4f{let li=i32(round(m.texMapping.x));if(li<0){return vec4f(1.0);}let mf=u32(round(max(m.windFlags.w,0.0)));let us=max(m.texMapping.y,0.001);let tu=matUv(slotPick(uv,uv1,mid,0u),us,mid,0.0);let tt=matUv(slotPick(uv,uv1,mid,5u),us,mid,0.0);var ta=vec4f(1.0);var trm=1.0;
-if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(extOrmTex,texSampler,tt,li,0.0).a;}}
-else{ta=textureSampleLevel(albedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(ormTex,texSampler,tt,li,0.0).a;}}
-return vec4f(ta.rgb,trm);}
-@fragment fn fs_glass_back(i:GO)->@location(0)vec4f{if(u_frame.modeParams.y!=0u){discard;return vec4f(0.0);}let m=materials[i.mid];let txS=gSampleTex(m,i.uv,i.uv1,i.mid);let tr=clamp(m.optics.x*txS.a,0.0,1.0);if(tr<0.01){discard;return vec4f(0.0);}let bc=m.baseColorRough.rgb*txS.rgb*i.vCol.rgb;let V=safeNormalize(u_frame.camPosTime.xyz-i.wp,vec3f(0.0,0.0,1.0));let N=-safeNormalize(i.wn,vec3f(0.0,1.0,0.0));let nv=max(dot(N,V),1e-4);let ir=max(m.metalClearcoat.w,1.05);let rg=clamp(m.baseColorRough.w,0.02,0.65);return vec4f(trEnv(reflect(-V,N),rg*u_frame.hdriParams.z)*(fDiel(nv,ir)*0.22*tr)*exp(-max(m.absorptionSss.rgb,vec3f(0.0))*max(m.optics.y*max(i.at.w,0.25),0.005))*bc,1.0);}
-@fragment fn fs_glass_front(i:GO)->@location(0)vec4f{let m=materials[i.mid];let txS=gSampleTex(m,i.uv,i.uv1,i.mid);let bc=m.baseColorRough.rgb*txS.rgb*i.vCol.rgb;let N=safeNormalize(i.wn,vec3f(0.0,1.0,0.0));let V=safeNormalize(u_frame.camPosTime.xyz-i.wp,vec3f(0.0,0.0,1.0));
+fn gSampleTex(m:MaterialGpu,uv:vec2f,uv1:vec2f,mid:u32)->GTex{let li=i32(round(m.texMapping.x));if(li<0){return GTex(vec3f(1.0),1.0,-1.0);}let mf=u32(round(max(m.windFlags.w,0.0)));let us=max(m.texMapping.y,0.001);var tu=matUv(uv,us,mid,0.0);var tt=tu;var tTh=tu;if(G4_KHR_EXT){tu=matSlotUv(slotPick(uv,uv1,mid,0u),us,mid,0u,0.0);tt=matSlotUv(slotPick(uv,uv1,mid,5u),us,mid,5u,0.0);tTh=matSlotUv(slotPick(uv,uv1,mid,7u),us,mid,5u,0.0);}var ta=vec4f(1.0);var trm=1.0;var thm=-1.0;
+if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(extOrmTex,texSampler,tt,li,0.0).a;}if(G4_KHR_EXT&&(mf&2097152u)!=0u){thm=textureSampleLevel(extOrmTex,texSampler,tTh,li+1,0.0).a;}}
+else{ta=textureSampleLevel(albedoTex,texSampler,tu,li,0.0);if((mf&32u)!=0u){trm=textureSampleLevel(ormTex,texSampler,tt,li,0.0).a;}if(G4_KHR_EXT&&(mf&2097152u)!=0u){thm=textureSampleLevel(ormTex,texSampler,tTh,li+1,0.0).a;}}
+return GTex(ta.rgb,trm,thm);}
+fn gFresnel(m:MaterialGpu,mid:u32,nv:f32,ir:f32)->vec3f{var Fv=vec3f(fDiel(nv,ir));if(G4_KHR_EXT){let irK=m.anisoParams.z;if(irK>0.001&&mid*14u+13u<arrayLength(&matExt)){let ie=matExt[mid*14u+13u];let f0s=(ir-1.0)/(ir+1.0);Fv=mix(Fv,evalIrid(1.0,ie.y,nv,ie.w,vec3f(f0s*f0s)),irK);}}return Fv;}
+fn gDepOk(u:vec2f,sd0:f32,np:f32,fp:f32,mx:vec2i)->bool{let dz=textureLoad(opqDep,clamp(vec2i(u*u_frame.viewport.xy),vec2i(0),mx),0);return select(fp,rzLin(dz,np,fp),dz>1e-6)>=sd0+0.005;}
+@fragment fn fs_glass_back(i:GO)->@location(0)vec4f{if(u_frame.modeParams.y!=0u){discard;return vec4f(0.0);}let m=materials[i.mid];let txS=gSampleTex(m,i.uv,i.uv1,i.mid);let tr=clamp(m.optics.x*txS.tr,0.0,1.0);if(tr<0.01){discard;return vec4f(0.0);}let bc=m.baseColorRough.rgb*txS.c*i.vCol.rgb;let V=safeNormalize(u_frame.camPosTime.xyz-i.wp,vec3f(0.0,0.0,1.0));let N=-safeNormalize(i.wn,vec3f(0.0,1.0,0.0));let nv=max(dot(N,V),1e-4);let ir=max(m.metalClearcoat.w,1.05);let rg=clamp(m.baseColorRough.w,0.02,0.65);let thM=select(max(i.at.w,0.25),txS.th,txS.th>=0.0);let Fv=gFresnel(m,i.mid,nv,ir);return vec4f(trEnv(reflect(-V,N),rg*u_frame.hdriParams.z)*(Fv*0.22*tr)*exp(-max(m.absorptionSss.rgb,vec3f(0.0))*max(m.optics.y*max(i.wScale,1e-4)*thM,0.005))*bc,1.0);}
+@fragment fn fs_glass_front(i:GO)->@location(0)vec4f{let m=materials[i.mid];let txS=gSampleTex(m,i.uv,i.uv1,i.mid);let bc=m.baseColorRough.rgb*txS.c*i.vCol.rgb;let N=safeNormalize(i.wn,vec3f(0.0,1.0,0.0));let V=safeNormalize(u_frame.camPosTime.xyz-i.wp,vec3f(0.0,0.0,1.0));
 if(u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,bc,N,m.baseColorRough.w,i.at.x,i.at.y,i.clip.z,i.pid,u_frame);}
-let ir=max(m.metalClearcoat.w,1.05);let rg=clamp(m.baseColorRough.w,0.02,0.85);let tr=clamp(m.optics.x*txS.a,0.0,1.0);let th=max(m.optics.y*max(i.at.w,0.25),0.004);let dp=clamp(m.optics.z,0.0,0.18);
-let nv=max(dot(N,V),1e-4);let F=fDiel(nv,ir);let uv=i.clip.xy*u_frame.viewport.zw;
+let ir=max(m.metalClearcoat.w,1.05);let rg=clamp(m.baseColorRough.w,0.02,0.85);let tr=clamp(m.optics.x*txS.tr,0.0,1.0);let thM=select(max(i.at.w,0.25),txS.th,txS.th>=0.0);let th=max(m.optics.y*max(i.wScale,1e-4)*thM,0.004);let dp=clamp(m.optics.z,0.0,0.18);
+let nv=max(dot(N,V),1e-4);let Fv=gFresnel(m,i.mid,nv,ir);let uv=i.clip.xy*u_frame.viewport.zw;
 let np=u_frame.camRightNear.w;let fp=u_frame.camUpFar.w;let sd0=rzLin(i.clip.z,np,fp);let mx=vec2i(u_frame.viewport.xy)-vec2i(1);
 let distAtten=clamp(3.0/max(sd0,0.5),0.12,1.0);
 let boRaw=vec2f(dot(N,safeNormalize(u_frame.camRightNear.xyz,vec3f(1.0,0.0,0.0))),-dot(N,safeNormalize(u_frame.camUpFar.xyz,vec3f(0.0,1.0,0.0))))*((ir-1.0)*clamp(th*0.35+0.025,0.01,0.12)*(1.0-nv*0.55)*distAtten);
-// Guard refracted UV against foreground depth bleed (if refracted sample is in front of glass, fall back to un-offset uv).
-let ruG=clamp(uv-boRaw,vec2f(0.002),vec2f(0.998));let rdzG=textureLoad(opqDep,clamp(vec2i(ruG*u_frame.viewport.xy),vec2i(0),mx),0);
-let okG=select(fp,rzLin(rdzG,np,fp),rdzG>1e-6)>=sd0-0.05;let bo=select(vec2f(0.0),boRaw,okG);
-let ruR=clamp(uv-bo*(1.0-dp*1.4),vec2f(0.002),vec2f(0.998));let ruB=clamp(uv-bo*(1.0+dp*1.4),vec2f(0.002),vec2f(0.998));
-let rdzR=textureLoad(opqDep,clamp(vec2i(ruR*u_frame.viewport.xy),vec2i(0),mx),0);let rdzB=textureLoad(opqDep,clamp(vec2i(ruB*u_frame.viewport.xy),vec2i(0),mx),0);
-let okR=select(fp,rzLin(rdzR,np,fp),rdzR>1e-6)>=sd0-0.05;let okB=select(fp,rzLin(rdzB,np,fp),rdzB>1e-6)>=sd0-0.05;
-let bg=vec3f(textureSampleLevel(opqTex,linS,select(uv,ruR,okR),0.0).r,textureSampleLevel(opqTex,linS,select(uv,ruG,okG),0.0).g,textureSampleLevel(opqTex,linS,select(uv,ruB,okB),0.0).b);
-let ct=sqrt(max(1.0-(1.0-nv*nv)/(ir*ir),0.02));let tx=bg*exp(-max(m.absorptionSss.rgb,vec3f(0.0))*(th/max(ct,0.15)))*mix(vec3f(1.0),bc,0.55)*((1.0-F)*tr);
-let sn=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let opDiff=bc*INV_PI*(max(dot(N,sn),0.0)*u_frame.sunColorAmb.rgb*u_frame.sunDirPower.w+vec3f(max(u_frame.sunColorAmb.w,0.15)*0.8))*((1.0-F)*(1.0-tr));
-return vec4f(max(applyAerialFog(tx+opDiff+gEnv(N,V,rg,ir,i.wp,i.clip)+m.emissiveStrength.rgb*m.emissiveStrength.w,i.wp,u_frame),vec3f(0.0)),0.0);}`;
+// Guard refracted ray (1/3, 2/3, 1.0) strictly behind glass (sd0+0.005); skip extra depth/chroma taps on sub-pixel offsets.
+let boPx=abs(boRaw)*u_frame.viewport.xy;let hasBo=boPx.x>=0.75||boPx.y>=0.75;
+var okG=false;var ruG=uv;
+if(hasBo){ruG=clamp(uv-boRaw,vec2f(0.002),vec2f(0.998));okG=gDepOk(ruG,sd0,np,fp,mx)&&gDepOk(clamp(uv-boRaw*0.67,vec2f(0.002),vec2f(0.998)),sd0,np,fp,mx)&&gDepOk(clamp(uv-boRaw*0.33,vec2f(0.002),vec2f(0.998)),sd0,np,fp,mx);}
+var bg:vec3f;
+if(okG&&dp>0.001){
+  let ruR=clamp(uv-boRaw*(1.0-dp*1.4),vec2f(0.002),vec2f(0.998));let ruB=clamp(uv-boRaw*(1.0+dp*1.4),vec2f(0.002),vec2f(0.998));
+  let okR=gDepOk(ruR,sd0,np,fp,mx);let okB=gDepOk(ruB,sd0,np,fp,mx);
+  bg=vec3f(textureSampleLevel(opqTex,linS,select(uv,ruR,okR),0.0).r,textureSampleLevel(opqTex,linS,ruG,0.0).g,textureSampleLevel(opqTex,linS,select(uv,ruB,okB),0.0).b);
+}else{bg=textureSampleLevel(opqTex,linS,select(uv,ruG,okG),0.0).rgb;}
+let ct=sqrt(max(1.0-(1.0-nv*nv)/(ir*ir),0.02));let tx=bg*exp(-max(m.absorptionSss.rgb,vec3f(0.0))*(th/max(ct,0.15)))*mix(vec3f(1.0),bc,0.55)*((vec3f(1.0)-Fv)*tr);
+let sn=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));let opDiff=bc*INV_PI*(max(dot(N,sn),0.0)*u_frame.sunColorAmb.rgb*u_frame.sunDirPower.w+vec3f(max(u_frame.sunColorAmb.w,0.15)*0.8))*((vec3f(1.0)-Fv)*(1.0-tr));
+return vec4f(max(applyAerialFog(tx+opDiff+gEnv(N,V,rg,ir,Fv,i.wp,i.clip)+m.emissiveStrength.rgb*m.emissiveStrength.w,i.wp,u_frame),vec3f(0.0)),0.0);}`;
 
 export const GLASS_WGSL = `${TRANS_HDR}${V_COL}${GLASS_CORE}
-@vertex fn vs_glass(v:VertexInCol,@builtin(instance_index)ii:u32)->GO{let n=instances[ii];if((n.ids.z&1u)==0u){return GO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0u,v.uv,v.vCol,v.uv1);}let wp=xPos(n,v.position);return GO(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.attr,n.ids.y,n.ids.w,v.uv,v.vCol,v.uv1);}`;
+@vertex fn vs_glass(v:VertexInCol,@builtin(instance_index)ii:u32)->GO{let n=instances[ii];if((n.ids.z&1u)==0u){return GO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0u,v.uv,v.vCol,v.uv1,1.0);}let wp=xPos(n,v.position);let ws=(length(vec3f(n.m0.x,n.m1.x,n.m2.x))+length(vec3f(n.m0.y,n.m1.y,n.m2.y))+length(vec3f(n.m0.z,n.m1.z,n.m2.z)))*(1.0/3.0);return GO(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.attr,n.ids.y,n.ids.w,v.uv,v.vCol,v.uv1,ws);}`;
 
 export const GLASS_SKINNED_WGSL = `${TRANS_BGL}${SKIN_G1}${SKIN_H}${GLASS_CORE}
-@vertex fn vs_glass_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->GO{let n=instances[ii];if((n.ids.z&1u)==0u){return GO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0u,v.uv,v.vCol,v.uv1);}let sg=evSk(v,vi);let wp=xPos(n,sg.pos);return GO(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.attr,n.ids.y,n.ids.w,v.uv,v.vCol,v.uv1);}`;
+@vertex fn vs_glass_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->GO{let n=instances[ii];if((n.ids.z&1u)==0u){return GO(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.attr,0u,0u,v.uv,v.vCol,v.uv1,1.0);}let sg=evSk(v,vi);let wp=xPos(n,sg.pos);let ws=(length(vec3f(n.m0.x,n.m1.x,n.m2.x))+length(vec3f(n.m0.y,n.m1.y,n.m2.y))+length(vec3f(n.m0.z,n.m1.z,n.m2.z)))*(1.0/3.0);return GO(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.attr,n.ids.y,n.ids.w,v.uv,v.vCol,v.uv1,ws);}`;
 
 // True Weighted Blended Order-Independent Transparency (McGuire & Bavoil 2013) — 100% WebGPU 1.0 legal!
 // MRT: @location(0) accum rgba16float (ONE, ONE) + @location(1) revealage r8unorm fragment RENDER_ATTACHMENT (ZERO, ONE_MINUS_SRC_COLOR).

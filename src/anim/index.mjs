@@ -791,16 +791,20 @@ function createInertializer(count) {
 }
 
 // Blends morph weights into `out` (base + additive) and hands them to the scene objects that share them.
-function createMorphChannel(out, objects) {
+function createMorphChannel(out, objects, refIds = null) {
   const rest = Float32Array.from(out);
   const sum = new Float32Array(out.length);
   const weight = new Float32Array(out.length);
   const addSum = new Float32Array(out.length);
   const shown = objects.map(() => null);
+  const refs = refIds ? [...refIds] : [];
+  let shownRef = null;
+  let lastRefViewer = null;
   let hasAdd = false;
   return {
     out,
     rest,
+    refs,
     reset() {
       sum.fill(0); weight.fill(0);
       if (hasAdd) { addSum.fill(0); hasAdd = false; }
@@ -827,8 +831,288 @@ function createMorphChannel(out, objects) {
         if (shown[i]?.every((v, m) => v === out[m])) continue;
         shown[i] ??= new Float32Array(out.length);
         shown[i].set(out);
-        viewer?.updateMorphWeights(objects[i].id, out);
+        viewer?.updateMorphWeights?.(objects[i].id, out);
         objects[i].morphWeights = shown[i]; // after the viewer, which stores its own copy
+      }
+      if (objects.length === 0 && refs.length > 0 && viewer?.updateMorphWeights) {
+        if (viewer !== lastRefViewer || !shownRef || !shownRef.every((v, m) => v === out[m])) {
+          lastRefViewer = viewer;
+          shownRef ??= new Float32Array(out.length);
+          shownRef.set(out);
+          for (let i = 0; i < refs.length; i++) viewer.updateMorphWeights(refs[i], out);
+        }
+      }
+    },
+  };
+}
+
+// Runtime evaluator for glTF KHR_animation_pointer tracks (materials, texture transforms, lights, node visibility).
+const POINTER_TEX_SLOTS = /* @__PURE__ */ Object.freeze({
+  baseColorTexture: 'baseColorTexture',
+  metallicRoughnessTexture: 'metallicRoughnessTexture',
+  normalTexture: 'normalTexture',
+  occlusionTexture: 'occlusionTexture',
+  emissiveTexture: 'emissiveTexture',
+  transmissionTexture: 'transmissionTexture',
+  anisotropyTexture: 'anisotropyTexture',
+  thicknessTexture: 'thicknessTexture',
+  clearcoatNormalTexture: 'clearcoatNormalTexture',
+  sheenColorTexture: 'sheenColorTexture',
+  sheenRoughnessTexture: 'sheenRoughnessTexture',
+  iridescenceTexture: 'iridescenceTexture',
+  iridescenceThicknessTexture: 'iridescenceThicknessTexture',
+});
+
+function parsePointerSegments(track) {
+  if (Array.isArray(track.segments) && track.segments.length > 0) return track.segments;
+  if (typeof track.pointer === 'string' && track.pointer.startsWith('/')) {
+    return track.pointer.slice(1).split('/').map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+  }
+  return [];
+}
+
+function readPointerRest(target, spec, stride) {
+  const out = new Float32Array(stride);
+  if (spec.kind === 'mat') {
+    const m = target;
+    if (spec.field === 'baseColorFactor') {
+      const c = m.color ?? [1, 1, 1];
+      out[0] = c[0] ?? 1; out[1] = c[1] ?? 1; out[2] = c[2] ?? 1;
+      if (stride >= 4) out[3] = m.opacity ?? 1;
+    } else if (spec.field === 'emissive' || spec.field === 'sheenColor' || spec.field === 'specularColor') {
+      const fb = spec.field === 'specularColor' ? 1 : 0;
+      const c = m[spec.field] ?? [fb, fb, fb];
+      out[0] = c[0] ?? fb; out[1] = c[1] ?? fb; out[2] = c[2] ?? fb;
+    } else if (spec.field === 'iridescenceThicknessMin') {
+      out[0] = m.iridescenceThicknessRange?.[0] ?? 100;
+    } else if (spec.field === 'iridescenceThicknessMax') {
+      out[0] = m.iridescenceThicknessRange?.[1] ?? 400;
+    } else if (spec.field === 'uvOffset' || spec.field === 'uvScale' || spec.field === 'uvRotation') {
+      const tex = spec.slot ? m[spec.slot] : null;
+      const xf = tex?.uvTransform;
+      if (spec.field === 'uvOffset') {
+        const v = tex?.uvOffset ?? xf?.offset ?? m.uvOffset ?? [0, 0];
+        out[0] = v[0] ?? 0; out[1] = v[1] ?? 0;
+      } else if (spec.field === 'uvScale') {
+        const v = tex?.uvScale ?? xf?.scale ?? m.uvScale ?? [1, 1];
+        out[0] = v[0] ?? 1; out[1] = v[1] ?? 1;
+      } else {
+        out[0] = tex?.uvRotation ?? xf?.rotation ?? m.uvRotation ?? 0;
+      }
+    } else {
+      const dflt = spec.field === 'ior' ? 1.5 : spec.field === 'iridescenceIor' ? 1.3 : spec.field === 'specularFactor' || spec.field === 'emissiveIntensity' ? 1 : 0;
+      out[0] = m[spec.field] ?? dflt;
+    }
+  } else if (spec.kind === 'light') {
+    if (spec.field === 'color') {
+      const c = target.color ?? [1, 1, 1];
+      out[0] = c[0] ?? 1; out[1] = c[1] ?? 1; out[2] = c[2] ?? 1;
+    } else {
+      out[0] = target[spec.field] ?? (spec.field === 'intensity' ? 1 : 0);
+    }
+  } else if (spec.kind === 'nodeVisible') {
+    out[0] = target.visible === false ? 0 : 1;
+  }
+  return out;
+}
+
+function createPointerSystem(model) {
+  const byKey = new Map();
+  const channels = [];
+  const matHasBaseUvTrack = new Set();
+
+  function resolvePointerSpec(track) {
+    const segs = parsePointerSegments(track);
+    if (segs.length < 3) return null;
+
+    // /materials/<idx>/...
+    if (segs[0] === 'materials' && Array.isArray(model?.materials)) {
+      const matIdx = Number(segs[1]);
+      if (!Number.isInteger(matIdx) || matIdx < 0 || matIdx >= model.materials.length) return null;
+      const mat = model.materials[matIdx];
+      const ref = mat?.id ?? matIdx;
+      const rest = segs.slice(2);
+      const joined = rest.join('/');
+
+      // Texture transform: .../<slot>/extensions/KHR_texture_transform/(offset|scale|rotation)
+      const xfIdx = rest.indexOf('KHR_texture_transform');
+      if (xfIdx >= 2 && rest[xfIdx - 1] === 'extensions' && xfIdx + 1 < rest.length) {
+        const slotName = POINTER_TEX_SLOTS[rest[xfIdx - 2]] ?? null;
+        const prop = rest[xfIdx + 1];
+        const field = prop === 'offset' ? 'uvOffset' : prop === 'scale' ? 'uvScale' : prop === 'rotation' ? 'uvRotation' : null;
+        if (slotName && field) {
+          if (slotName === 'baseColorTexture') matHasBaseUvTrack.add(matIdx);
+          return { key: `m:${matIdx}:${slotName}:${field}`, kind: 'mat', matIdx, mat, ref, slot: slotName, field };
+        }
+      }
+
+      const FIELD_MAP = {
+        'pbrMetallicRoughness/baseColorFactor': 'baseColorFactor',
+        'pbrMetallicRoughness/metallicFactor': 'metallic',
+        'pbrMetallicRoughness/roughnessFactor': 'roughness',
+        'emissiveFactor': 'emissive',
+        'extensions/KHR_materials_emissive_strength/emissiveStrength': 'emissiveIntensity',
+        'extensions/KHR_materials_transmission/transmissionFactor': 'transmission',
+        'extensions/KHR_materials_ior/ior': 'ior',
+        'extensions/KHR_materials_clearcoat/clearcoatFactor': 'clearcoat',
+        'extensions/KHR_materials_clearcoat/clearcoatRoughnessFactor': 'clearcoatRoughness',
+        'extensions/KHR_materials_sheen/sheenColorFactor': 'sheenColor',
+        'extensions/KHR_materials_sheen/sheenRoughnessFactor': 'sheenRoughness',
+        'extensions/KHR_materials_iridescence/iridescenceFactor': 'iridescence',
+        'extensions/KHR_materials_iridescence/iridescenceIor': 'iridescenceIor',
+        'extensions/KHR_materials_iridescence/iridescenceThicknessMinimum': 'iridescenceThicknessMin',
+        'extensions/KHR_materials_iridescence/iridescenceThicknessMaximum': 'iridescenceThicknessMax',
+        'extensions/KHR_materials_anisotropy/anisotropyStrength': 'anisotropy',
+        'extensions/KHR_materials_anisotropy/anisotropyRotation': 'anisoAngle',
+        'extensions/KHR_materials_dispersion/dispersion': 'dispersion',
+        'extensions/KHR_materials_specular/specularFactor': 'specularFactor',
+        'extensions/KHR_materials_specular/specularColorFactor': 'specularColor',
+      };
+      const field = FIELD_MAP[joined];
+      if (field) return { key: `m:${matIdx}:${field}`, kind: 'mat', matIdx, mat, ref, slot: null, field };
+      return null;
+    }
+
+    // /lights/<idx>/<prop> or /extensions/KHR_lights_punctual/lights/<idx>/<prop>
+    let lightIdx = -1, lightProp = null;
+    if (segs[0] === 'lights' && segs.length === 3) {
+      lightIdx = Number(segs[1]); lightProp = segs[2];
+    } else if (segs[0] === 'extensions' && segs[1] === 'KHR_lights_punctual' && segs[2] === 'lights' && segs.length === 5) {
+      lightIdx = Number(segs[3]); lightProp = segs[4];
+    }
+    if (lightIdx >= 0 && Array.isArray(model?.lights) && lightIdx < model.lights.length) {
+      if (lightProp === 'color' || lightProp === 'intensity' || lightProp === 'range') {
+        return { key: `l:${lightIdx}:${lightProp}`, kind: 'light', lightIdx, light: model.lights[lightIdx], field: lightProp };
+      }
+    }
+
+    // /nodes/<idx>/extensions/KHR_node_visibility/visible
+    if (segs[0] === 'nodes' && segs[2] === 'extensions' && segs[3] === 'KHR_node_visibility' && segs[4] === 'visible' && Array.isArray(model?.nodes)) {
+      const nodeIdx = Number(segs[1]);
+      if (Number.isInteger(nodeIdx) && nodeIdx >= 0 && nodeIdx < model.nodes.length) {
+        const objs = (model.objects ?? []).filter((o) => o.nodeIndex === nodeIdx);
+        return { key: `nv:${nodeIdx}`, kind: 'nodeVisible', node: model.nodes[nodeIdx], objects: objs, field: 'visible' };
+      }
+    }
+    return null;
+  }
+
+  function bindTrack(track) {
+    const spec = resolvePointerSpec(track);
+    if (!spec) return null;
+    let ch = byKey.get(spec.key);
+    if (!ch) {
+      const target = spec.kind === 'mat' ? spec.mat : spec.kind === 'light' ? spec.light : spec.node;
+      const stride = Math.max(1, track.stride || 1);
+      const rest = readPointerRest(target, spec, stride);
+      ch = {
+        spec,
+        stride,
+        rest,
+        sum: new Float32Array(stride),
+        out: Float32Array.from(rest),
+        shown: null,
+        weight: 0,
+      };
+      byKey.set(spec.key, ch);
+      channels.push(ch);
+    }
+    return { track, channel: ch };
+  }
+
+  const matPatches = new Map();
+  let lastViewer = null;
+
+  return {
+    get count() { return channels.length; },
+    bindTrack,
+    reset() {
+      for (let i = 0; i < channels.length; i++) {
+        channels[i].sum.fill(0);
+        channels[i].weight = 0;
+      }
+    },
+    add(channel, values, w) {
+      const n = Math.min(channel.stride, values.length);
+      for (let k = 0; k < n; k++) channel.sum[k] += values[k] * w;
+      channel.weight += w;
+    },
+    resolve(viewer) {
+      if (channels.length === 0) return;
+      const viewerChanged = viewer && viewer !== lastViewer;
+      if (viewer) lastViewer = viewer;
+      matPatches.clear();
+
+      for (let i = 0; i < channels.length; i++) {
+        const ch = channels[i];
+        if (ch.weight === 0 && !ch.shown) continue;
+        const w = ch.weight;
+        const sc = w > 1 ? 1 / w : 1, rw = w < 1 ? 1 - w : 0;
+        let dirty = viewerChanged || !ch.shown;
+        for (let k = 0; k < ch.stride; k++) {
+          const v = ch.sum[k] * sc + ch.rest[k] * rw;
+          ch.out[k] = v;
+          if (!dirty && Math.abs(v - ch.shown[k]) > 1e-6) dirty = true;
+        }
+        if (!dirty) continue;
+        ch.shown ??= new Float32Array(ch.stride);
+        ch.shown.set(ch.out);
+
+        const s = ch.spec;
+        if (s.kind === 'mat') {
+          let entry = matPatches.get(s.matIdx);
+          if (!entry) { entry = { ref: s.ref, mat: s.mat, patch: {} }; matPatches.set(s.matIdx, entry); }
+          const m = s.mat, p = entry.patch, v = ch.out;
+          if (s.field === 'baseColorFactor') {
+            const rgb = [v[0], v[1], v[2]];
+            m.color = rgb; p.color = rgb;
+            if (ch.stride >= 4 && m.alphaMode !== 'OPAQUE') { m.opacity = v[3]; p.opacity = v[3]; }
+          } else if (s.field === 'emissive' || s.field === 'sheenColor' || s.field === 'specularColor') {
+            const rgb = [v[0], v[1], v[2]];
+            m[s.field] = rgb; p[s.field] = rgb;
+          } else if (s.field === 'iridescenceThicknessMin' || s.field === 'iridescenceThicknessMax') {
+            const cur = m.iridescenceThicknessRange ? [m.iridescenceThicknessRange[0], m.iridescenceThicknessRange[1]] : [100, 400];
+            if (s.field === 'iridescenceThicknessMin') cur[0] = Math.max(0, v[0]);
+            else cur[1] = Math.max(0, v[0]);
+            m.iridescenceThicknessRange = cur; p.iridescenceThicknessRange = cur;
+          } else if (s.field === 'uvOffset' || s.field === 'uvScale' || s.field === 'uvRotation') {
+            const val = s.field === 'uvRotation' ? v[0] : [v[0], v[1]];
+            if (s.slot && m[s.slot] && typeof m[s.slot] === 'object') {
+              m[s.slot][s.field] = val;
+              if (m[s.slot].uvTransform) {
+                const tk = s.field === 'uvOffset' ? 'offset' : s.field === 'uvScale' ? 'scale' : 'rotation';
+                m[s.slot].uvTransform[tk] = val;
+              }
+            }
+            // Drive material-level UV transform directly for baseColorTexture or when no baseColorTexture pointer owns it.
+            if (s.slot === 'baseColorTexture' || !matHasBaseUvTrack.has(s.matIdx)) {
+              m[s.field] = val;
+              p[s.field] = val;
+            } else if (!('uvRotation' in p) && !('uvOffset' in p) && !('uvScale' in p)) {
+              // Trigger a lightweight material uniform repack without reloading GPU textures.
+              p.uvRotation = m.uvRotation ?? 0;
+            }
+          } else {
+            m[s.field] = v[0]; p[s.field] = v[0];
+          }
+        } else if (s.kind === 'light') {
+          const val = s.field === 'color' ? [ch.out[0], ch.out[1], ch.out[2]] : ch.out[0];
+          s.light[s.field] = val;
+          viewer?.updateLights?.(s.lightIdx, { [s.field]: val });
+        } else if (s.kind === 'nodeVisible') {
+          const vis = ch.out[0] > 0.5;
+          s.node.visible = vis;
+          for (let oi = 0; oi < s.objects.length; oi++) {
+            s.objects[oi].visible = vis;
+            viewer?.setVisible?.(s.objects[oi].id, vis);
+          }
+        }
+      }
+
+      if (viewer?.updateMaterial) {
+        for (const { ref, patch } of matPatches.values()) {
+          viewer.updateMaterial(ref, patch);
+        }
       }
     },
   };
@@ -1204,6 +1488,12 @@ function createModelRig(model, initialSkinningMode = 'lbs') {
 // The names and objects in a list, Map or { name: object } of mixer targets.
 function listTargets(targets) {
   if (Array.isArray(targets)) return targets.map((obj, i) => [obj?.id ?? obj?.name ?? `target_${i}`, obj]);
+  if (targets && typeof targets === 'object') {
+    if (Array.isArray(targets.objects)) return listTargets(targets.objects);
+    if ('id' in targets && ('mesh' in targets || 'transform' in targets || 'morphWeights' in targets)) {
+      return [[String(targets.id), targets]];
+    }
+  }
   return targets instanceof Map ? [...targets].map(([k, v]) => [String(k), v]) : Object.entries(targets);
 }
 
@@ -1269,6 +1559,8 @@ export function createAnimationMixer(target = null, opts = null) {
   const rigs = [];
   let skeleton = null;
   let ownMorphWeights = null;
+  let ownMorphRefs = [];
+  let ownMorphObjs = [];
   if (isModel) {
     rigs.push(createModelRig(model, skinningMode));
   } else if (isSkeleton(target)) {
@@ -1276,7 +1568,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if (opts?.skinningMode !== undefined) skeleton.setSkinningMode(skinningMode);
     else skinningMode = skeleton.skinningMode ?? 'lbs';
   } else if (target) {
-    const CONFIG_KEYS = ['skeleton', 'morphWeights', 'targets', 'rootMotion', 'skinningMode', 'fadeMode'];
+    const CONFIG_KEYS = ['skeleton', 'morphWeights', 'morphTarget', 'targets', 'rootMotion', 'skinningMode', 'fadeMode'];
     const isConfig = CONFIG_KEYS.some((k) => k in target);
     const isOne = ['pos', 'rot', 'quat', 'transform', ...Object.keys(OTHER_NAMES)].some((k) => k in target);
     if (isConfig) {
@@ -1286,6 +1578,13 @@ export function createAnimationMixer(target = null, opts = null) {
       }
       skeleton = target.skeleton ?? null;
       ownMorphWeights = target.morphWeights ?? null;
+      if (target.morphTarget != null) {
+        const mtList = Array.isArray(target.morphTarget) ? target.morphTarget : [target.morphTarget];
+        for (const mt of mtList) {
+          if (typeof mt === 'string' || typeof mt === 'number') ownMorphRefs.push(mt);
+          else if (mt && typeof mt === 'object' && mt.id != null) ownMorphObjs.push(mt);
+        }
+      }
       if (target.skinningMode !== undefined) {
         skinningMode = checkSkinningMode(target.skinningMode, 'createAnimationMixer');
         skeleton?.setSkinningMode(skinningMode);
@@ -1300,7 +1599,14 @@ export function createAnimationMixer(target = null, opts = null) {
     for (const [name, obj] of entries) {
       if (!obj || typeof obj !== 'object') throw new TypeError(`createAnimationMixer: target "${name}" is not an object to move`);
     }
-    if (entries.length > 0) rigs.push(createTargetsRig(entries));
+    if (entries.length > 0) {
+      rigs.push(createTargetsRig(entries));
+      if (ownMorphWeights && ownMorphObjs.length === 0 && ownMorphRefs.length === 0) {
+        for (const [, obj] of entries) {
+          if (obj.id != null && (obj.morphWeights || obj.mesh?.morphTargets)) ownMorphObjs.push(obj);
+        }
+      }
+    }
   }
   if (skeleton) rigs.unshift(createSkeletonRig(skeleton));
   for (const rig of rigs) {
@@ -1312,7 +1618,19 @@ export function createAnimationMixer(target = null, opts = null) {
   const channelByObject = new Map();
   let sharedChannel = null;
   let sharedTarget;
-  if (ownMorphWeights) channels.push(sharedChannel = createMorphChannel(ownMorphWeights, []));
+  if (ownMorphWeights) channels.push(sharedChannel = createMorphChannel(ownMorphWeights, ownMorphObjs, ownMorphRefs));
+  else if (ownMorphObjs.length > 0 || ownMorphRefs.length > 0) {
+    const restLen = ownMorphObjs[0]?.morphWeights?.length ?? ownMorphObjs[0]?.mesh?.morphTargets?.length ?? 0;
+    if (restLen > 0) {
+      const buf = new Float32Array(restLen);
+      if (ownMorphObjs[0]?.morphWeights) buf.set(ownMorphObjs[0].morphWeights);
+      channels.push(sharedChannel = createMorphChannel(buf, ownMorphObjs, ownMorphRefs));
+    }
+  }
+  if (sharedChannel) {
+    for (const o of ownMorphObjs) channelByObject.set(o, sharedChannel);
+  }
+  const pointerSystem = (isModel || Array.isArray(model?.materials) || Array.isArray(model?.lights)) ? createPointerSystem(model) : null;
 
   let sample = new Float32Array(16);
   const actionsByName = new Map();
@@ -1415,10 +1733,10 @@ export function createAnimationMixer(target = null, opts = null) {
       }
       return channelByObject.get(key);
     }
-    if (!ownMorphWeights && rigs.some((rig) => rig.morphObjects)) return null;
+    if (!ownMorphWeights && ownMorphObjs.length === 0 && ownMorphRefs.length === 0 && rigs.some((rig) => rig.morphObjects)) return null;
     if (sharedTarget !== undefined && sharedTarget !== track.target) return null;
     sharedTarget = track.target;
-    if (!sharedChannel) channels.push(sharedChannel = createMorphChannel(new Float32Array(track.stride), []));
+    if (!sharedChannel) channels.push(sharedChannel = createMorphChannel(new Float32Array(track.stride), ownMorphObjs, ownMorphRefs));
     return sharedChannel;
   }
 
@@ -1467,12 +1785,21 @@ export function createAnimationMixer(target = null, opts = null) {
     const ready = clip.tracks.every((t) =>
       t.stride !== undefined && t.times instanceof Float32Array && t.values instanceof Float32Array
       && TRACK_PATHS.includes(t.path) && INTERPOLATIONS.includes(t.interpolation));
-    const normClip = ready ? clip : createAnimationClip(clip.name, clip.tracks);
+    const normClip = ready ? clip : Object.assign(createAnimationClip(clip.name, clip.tracks), clip.pointerTracks ? { pointerTracks: clip.pointerTracks } : null);
     const name = alias || normClip.name;
     if (!name) throw new Error('addClip requires a clip with a name or an explicit alias');
 
     const bindings = bindClip(normClip, name);
+    const pointerBindings = [];
+    if (pointerSystem && Array.isArray(normClip.pointerTracks)) {
+      for (const pt of normClip.pointerTracks) {
+        if ((pt.stride || 1) > sample.length) sample = new Float32Array(pt.stride);
+        const pb = pointerSystem.bindTrack(pt);
+        if (pb) pointerBindings.push(pb);
+      }
+    }
     const cursors = createTrackCursor(bindings.length);
+    const pointerCursors = createTrackCursor(pointerBindings.length);
     const existing = actionsByName.get(name);
     if (existing) {
       console.warn(
@@ -1480,7 +1807,9 @@ export function createAnimationMixer(target = null, opts = null) {
       );
       existing.clip = normClip;
       existing.bindings = bindings;
+      existing.pointerBindings = pointerBindings;
       existing._cursors = cursors;
+      existing._pointerCursors = pointerCursors;
       existing._maskWeights = existing.mask ? buildBindingMaskWeights(bindings, existing.mask) : null;
       return existing;
     }
@@ -1488,7 +1817,9 @@ export function createAnimationMixer(target = null, opts = null) {
       name,
       clip: normClip,
       bindings,
+      pointerBindings,
       _cursors: cursors,
+      _pointerCursors: pointerCursors,
       active: false,
       paused: false,
       time: 0,
@@ -1566,6 +1897,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if ('mask' in opts) applyMaskToAction(action, opts.mask);
     setActionTime(action, opts.time ?? 0);
     action._cursors.fill(0);
+    action._pointerCursors.fill(0);
     action.direction = 1;
     action.fading = false;
     action.stopOnFadeEnd = false;
@@ -1577,6 +1909,7 @@ export function createAnimationMixer(target = null, opts = null) {
     action.weight = 0;
     setActionTime(action, 0);
     action._cursors.fill(0);
+    action._pointerCursors.fill(0);
     action.fading = false;
     action.stopOnFadeEnd = false;
   }
@@ -1619,6 +1952,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if (!target.active) {
       setActionTime(target, 0);
       target._cursors.fill(0);
+      target._pointerCursors.fill(0);
       target.direction = 1;
     }
     if (opts.time !== undefined) setActionTime(target, opts.time);
@@ -1654,6 +1988,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if (!target.active) {
       setActionTime(target, 0);
       target._cursors.fill(0);
+      target._pointerCursors.fill(0);
       target.direction = 1;
       target.weight = 0;
     }
@@ -1828,6 +2163,7 @@ export function createAnimationMixer(target = null, opts = null) {
       rig.blender.reset();
     }
     for (const channel of channels) channel.reset();
+    pointerSystem?.reset();
     activeClips.length = 0;
 
     let rmPosW = 0, rmRotW = 0;
@@ -1910,6 +2246,11 @@ export function createAnimationMixer(target = null, opts = null) {
           }
         }
       }
+      for (let pb = 0; pb < action.pointerBindings.length; pb++) {
+        const { track, channel } = action.pointerBindings[pb];
+        sampleTrack(track, action.time, sample, 0, action._pointerCursors, pb);
+        pointerSystem.add(channel, sample, action.weight);
+      }
     }
 
     // Finalize root motion deltas.
@@ -1964,6 +2305,7 @@ export function createAnimationMixer(target = null, opts = null) {
       rig.apply(viewer);
     }
     for (const channel of channels) channel.resolve(viewer);
+    pointerSystem?.resolve(viewer);
     return updateResult;
   }
 

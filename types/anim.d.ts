@@ -221,6 +221,8 @@ export interface MixerUpdateResult {
 export interface AnimationMixerConfig {
   skeleton?: Skeleton | null;
   morphWeights?: Float32Array;
+  /** Optional scene object entry, id, or list of entries/ids to auto-sync `morphWeights` onto `viewer.updateMorphWeights()`. */
+  morphTarget?: string | number | { id: string | number; morphWeights?: Float32Array } | ReadonlyArray<string | number | { id: string | number; morphWeights?: Float32Array }>;
   targets?: readonly unknown[] | Record<string, unknown> | Map<string, unknown>;
   rootMotion?: RootMotionConfig | string | number | false | null;
   skinningMode?: SkinningMode;
@@ -247,6 +249,9 @@ export interface AnimationViewer {
   updateTransforms?(list: readonly { id: string; matrix?: Float32Array; pos?: Vec3Input; quat?: QuatInput; scale?: Vec3Input | number }[]): unknown;
   updateSkinMatrices(skinIndex: number, jointMatrices: Float32Array): unknown;
   updateMorphWeights(id: string | number, weights: Float32Array): unknown;
+  updateMaterial?(ref: string | number, patch: Record<string, unknown>): unknown;
+  updateLights?(index: number, light: Record<string, unknown>): unknown;
+  setVisible?(ref: string | number, visible: boolean): unknown;
 }
 
 /** Plays, blends, inertializes, and cross-fades clips on a model, a skeleton, morph weights or scene objects. */

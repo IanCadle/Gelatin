@@ -219,6 +219,110 @@ const PARTICLE_PRESETS = /* @__PURE__ */ (() => Object.freeze({
     nearFadeStart: 0.0,
     nearFadeEnd: 0.0,
   }),
+  rain: Object.freeze({
+    mode: 5,
+    blend: 'alpha',
+    origin: [0, 12.0, 0],
+    spread: [16.0, 6.0, 16.0],
+    gravity: [0.4, -22.0, 0.2],
+    curlStrength: 0.15,
+    speedMin: 12.0,
+    speedMax: 18.0,
+    drag: 0.06,
+    colorStart: [0.76, 0.86, 0.96],
+    colorEnd: [0.58, 0.72, 0.88],
+    size: 0.012,
+    lifeMin: 0.65,
+    lifeMax: 1.45,
+    hdrGain: 1.15,
+    stretch: 14.0,
+    softness: 1.4,
+    opacity: 0.42,
+    growOverLife: 0.0,
+    twinkle: 0.0,
+    depthFade: false,
+    depthFadeDistance: 0.4,
+    nearFadeStart: 0.45,
+    nearFadeEnd: 1.4,
+  }),
+  snow: Object.freeze({
+    mode: 6,
+    blend: 'alpha',
+    origin: [0, 8.0, 0],
+    spread: [14.0, 4.5, 14.0],
+    gravity: [0.12, -0.55, 0.08],
+    curlStrength: 0.65,
+    speedMin: 0.45,
+    speedMax: 1.15,
+    drag: 0.9,
+    colorStart: [0.95, 0.97, 1.0],
+    colorEnd: [0.84, 0.90, 0.98],
+    size: 0.036,
+    lifeMin: 4.0,
+    lifeMax: 8.5,
+    hdrGain: 1.08,
+    stretch: 0.0,
+    softness: 1.6,
+    opacity: 0.78,
+    growOverLife: -0.1,
+    twinkle: 0.12,
+    depthFade: true,
+    depthFadeDistance: 0.45,
+    nearFadeStart: 0.4,
+    nearFadeEnd: 1.5,
+  }),
+  embers: Object.freeze({
+    mode: 0,
+    blend: 'additive',
+    origin: [0, 0.2, 0],
+    spread: [0.65, 0.25, 0.65],
+    gravity: [0, 1.65, 0],
+    curlStrength: 1.85,
+    speedMin: 0.55,
+    speedMax: 1.85,
+    drag: 0.65,
+    colorStart: [1.0, 0.72, 0.18],
+    colorEnd: [0.95, 0.14, 0.02],
+    size: 0.026,
+    lifeMin: 1.4,
+    lifeMax: 3.6,
+    hdrGain: 2.6,
+    stretch: 1.4,
+    softness: 1.1,
+    opacity: 0.9,
+    growOverLife: -0.45,
+    twinkle: 0.55,
+    depthFade: false,
+    depthFadeDistance: 0.35,
+    nearFadeStart: 0.0,
+    nearFadeEnd: 0.0,
+  }),
+  dust: Object.freeze({
+    mode: 1,
+    blend: 'alpha',
+    origin: [0, 1.8, 0],
+    spread: [7.5, 2.8, 7.5],
+    gravity: [0, -0.015, 0],
+    curlStrength: 0.38,
+    speedMin: 0.02,
+    speedMax: 0.10,
+    drag: 1.8,
+    colorStart: [0.96, 0.92, 0.84],
+    colorEnd: [0.80, 0.78, 0.72],
+    size: 0.018,
+    lifeMin: 4.5,
+    lifeMax: 9.5,
+    hdrGain: 1.0,
+    stretch: 0.0,
+    softness: 1.8,
+    opacity: 0.28,
+    growOverLife: 0.0,
+    twinkle: 0.30,
+    depthFade: true,
+    depthFadeDistance: 0.5,
+    nearFadeStart: 0.4,
+    nearFadeEnd: 1.8,
+  }),
 }))();
 
 const VECTOR = [(v) => typeof v !== 'string' && normalizeVec3(v, [0, 0, 0]).every(Number.isFinite), 'one number or three'];
@@ -267,7 +371,7 @@ struct FxSimParams {
   originSpreadX    : vec4f, // xyz = emitter origin, w = spread.x
   spreadYZLife     : vec4f, // x = spread.y, y = spread.z, z = lifeMin, w = lifeMax
   gravityDrag      : vec4f, // xyz = gravity (m/s^2), w = linear drag (1/s)
-  curlSpeedMode    : vec4f, // x = curlStrength, y = speedMin, z = speedMax, w = presetMode(0..4)
+  curlSpeedMode    : vec4f, // x = curlStrength, y = speedMin, z = speedMax, w = presetMode(0..6)
   flagsSeed        : vec4f, // x = burstResetFlag, y = seedOffset, z = flags (bit0=paused, bit1=floorEnabled), w = floorY
 };
 
@@ -377,13 +481,22 @@ fn spawnFxParticle(idx : u32, timeSec : f32, burstBoost : f32) -> FxParticle {
     // Smoke: buoyant softly expanding plume
     let dir = normalize(vec3f(unitSphere.x * 0.55, 0.85 + u5 * 0.5, unitSphere.z * 0.55));
     vel = dir * spd;
-  } else {
+  } else if (mode == 4u) {
     // Aurora: sweeping ribbon band along X with subtle wave undulation
     let xOff = (u1 * 2.0 - 1.0) * spread.x;
     let zWave = sin(xOff * 0.24 + timeSec * 0.35) * spread.z * 0.45 + (u2 * 2.0 - 1.0) * spread.z * 0.35;
     let yOff = (u3 * 2.0 - 1.0) * spread.y;
     pos = origin + vec3f(xOff, yOff, zWave);
     vel = vec3f((u5 - 0.5) * spd * 0.6, (0.35 + u4 * 0.65) * spd, (u6 - 0.5) * spd * 0.4);
+  } else if (mode == 5u) {
+    // Rain: uniform box distribution spawned already at terminal falling velocity (zero unstretched spawn dots)
+    pos = origin + vec3f((u1 * 2.0 - 1.0) * spread.x, (u2 * 2.0 - 1.0) * spread.y, (u3 * 2.0 - 1.0) * spread.z);
+    let g = u_sim.gravityDrag.xyz;
+    vel = vec3f(g.x * 0.12 + (u5 - 0.5) * 0.45, -spd, g.z * 0.12 + (u6 - 0.5) * 0.45);
+  } else {
+    // Snow (mode == 6u): box distribution gently descending with subtle lateral drift
+    pos = origin + vec3f((u1 * 2.0 - 1.0) * spread.x, (u2 * 2.0 - 1.0) * spread.y, (u3 * 2.0 - 1.0) * spread.z);
+    vel = vec3f((u5 - 0.5) * 0.45, -spd, (u6 - 0.5) * 0.45);
   }
 
   let totalLife = mix(lifeMin, lifeMax, u6);
@@ -698,7 +811,23 @@ fn fs_fx_particles(i : VsOut) -> @location(0) vec4f {
     return vec4f(i.colorHdr * (0.65 + 0.75 * energy) * premulScale, a);
   }
 
-  // Glowing radial halo + hot core (sparks, fireflies, fountain)
+  if (mode == 5u) {
+    // Crisp tapered falling raindrop streak
+    let streak = exp(-i.quadUv.y * i.quadUv.y * (4.5 + softness * 2.0)) * (1.0 - i.quadUv.x * i.quadUv.x);
+    let a = clamp(streak * i.alpha * depthFade, 0.0, 1.0);
+    if (a < 0.003) { discard; }
+    return vec4f(i.colorHdr * premulScale, a);
+  }
+
+  if (mode == 6u) {
+    // Soft circular snow flake
+    let flake = pow(max(1.0 - r2, 0.0), softness);
+    let a = clamp(flake * i.alpha * depthFade, 0.0, 1.0);
+    if (a < 0.003) { discard; }
+    return vec4f(i.colorHdr * premulScale, a);
+  }
+
+  // Glowing radial halo + hot core (sparks, fireflies, fountain, embers, dust, marineSnow)
   let halo = exp(-r2 * (3.6 + softness * 1.4));
   let core = exp(-r2 * 18.0);
   let col = i.colorHdr * (halo * 0.55 + core * 0.95) * premulScale;
@@ -771,7 +900,7 @@ function seedInitialParticles(count, state, seed) {
       const dx = ux * 0.55, dy = 0.85 + nextRand() * 0.5, dz = uz * 0.55;
       const l = Math.hypot(dx, dy, dz) || 1;
       vx = (dx / l) * spd; vy = (dy / l) * spd; vz = (dz / l) * spd;
-    } else {
+    } else if (mode === 4) {
       const xOff = (nextRand() * 2 - 1) * spread[0];
       const zOff = Math.sin(xOff * 0.24) * spread[2] * 0.45 + (nextRand() * 2 - 1) * spread[2] * 0.35;
       const yOff = (nextRand() * 2 - 1) * spread[1];
@@ -779,6 +908,20 @@ function seedInitialParticles(count, state, seed) {
       vx = (nextRand() - 0.5) * spd * 0.6;
       vy = (0.35 + nextRand() * 0.65) * spd;
       vz = (nextRand() - 0.5) * spd * 0.4;
+    } else if (mode === 5) {
+      px = origin[0] + (nextRand() * 2 - 1) * spread[0];
+      py = origin[1] + (nextRand() * 2 - 1) * spread[1];
+      pz = origin[2] + (nextRand() * 2 - 1) * spread[2];
+      vx = state.gravity[0] * 0.12 + (nextRand() - 0.5) * 0.45;
+      vy = -spd;
+      vz = state.gravity[2] * 0.12 + (nextRand() - 0.5) * 0.45;
+    } else {
+      px = origin[0] + (nextRand() * 2 - 1) * spread[0];
+      py = origin[1] + (nextRand() * 2 - 1) * spread[1];
+      pz = origin[2] + (nextRand() * 2 - 1) * spread[2];
+      vx = (nextRand() - 0.5) * 0.45;
+      vy = -spd;
+      vz = (nextRand() - 0.5) * 0.45;
     }
 
     const maxLife = lifeMin + (lifeMax - lifeMin) * nextRand();

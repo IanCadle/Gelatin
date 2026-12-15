@@ -30,7 +30,7 @@ const RENDERER_OPTIONS = [
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
   'softwareMaxDim', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug',
-  'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored',
+  'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored', 'onDeviceLostPermanent',
   'signal', 'drs', 'targetFrameMs', 'grid',
 ]);
 
@@ -177,20 +177,27 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   rendererOptions.onNeedsFrame = () => { dirty = true; };
 
   const scaled = () => [Math.max(1, Math.round(size.backingW * drsScale)), Math.max(1, Math.round(size.backingH * drsScale))];
+  let reattachCamera = null;
   if (!opts.strictBackend) {
-    rendererOptions.onDeviceLostPermanent = () => viewerIo().then(({ switchToWebGl2 }) => switchToWebGl2({
-      isDisposed: () => disposed, getBackend: () => backend, note, rendererOptions: { ...rendererOptions, ownsCanvas },
-      swapCanvas() {
-        if (ownsCanvas) { const f = makeCanvas(host, opts.ariaLabel); f.width = canvas.width; f.height = canvas.height; canvas.replaceWith(f); canvas = f; }
-        return canvas;
-      },
-      commitFallback(gl) {
-        renderer?.dispose(); renderer = gl; backend = 'webgl2';
-        renderer.resize(...scaled(), size.dpr); renderer.setAOVMode(aov); renderer.setScene(scene);
-        note('WebGPU remained unavailable after recovery retries; switched automatically to WebGL 2.');
-        dirty = true; opts.onBackendSelected?.(backend, handle.capabilities()); draw(); schedule();
-      },
-    }));
+    rendererOptions.onDeviceLostPermanent = (err) => {
+      opts.onDeviceLostPermanent?.(err);
+      return viewerIo().then(({ switchToWebGl2 }) => switchToWebGl2({
+        isDisposed: () => disposed, getBackend: () => backend, note, rendererOptions: { ...rendererOptions, ownsCanvas },
+        swapCanvas() {
+          if (ownsCanvas) { const f = makeCanvas(host, opts.ariaLabel); f.width = canvas.width; f.height = canvas.height; canvas.replaceWith(f); canvas = f; }
+          return canvas;
+        },
+        commitFallback(gl) {
+          renderer?.dispose(); renderer = gl; backend = 'webgl2';
+          reattachCamera?.();
+          renderer.resize(...scaled(), size.dpr); renderer.setAOVMode(aov); renderer.setScene(scene);
+          note('WebGPU remained unavailable after recovery retries; switched automatically to WebGL 2.');
+          dirty = true; opts.onBackendSelected?.(backend, handle.capabilities()); draw(); schedule();
+        },
+      }));
+    };
+  } else if (opts.onDeviceLostPermanent) {
+    rendererOptions.onDeviceLostPermanent = (err) => { opts.onDeviceLostPermanent?.(err); };
   }
 
   const cleanupEarly = () => {
@@ -277,6 +284,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
     if (failed.length && ownsCanvas) { const fresh = makeCanvas(host, opts.ariaLabel); fresh.width = canvas.width; fresh.height = canvas.height; canvas.replaceWith(fresh); canvas = fresh; }
     try { renderer = await make[name](); backend = name; break; } catch (e) {
+      if (signal?.aborted || e?.name === 'AbortError') { cleanupEarly(); throw makeAbortError(signal?.reason ?? e); }
       failed.push({ backend: name, error: e?.message ?? String(e) });
       if (opts.debug || name === wanted || (name === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu)) console?.warn?.(`[Gelatin4] Backend "${name}" unavailable:`, e?.message ?? e);
     }
@@ -347,7 +355,14 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
 
   let views = [], picking = 0;
-  const edges = ([x, y, w, h], width, height) => { const x0 = Math.round(x * width), y0 = Math.round(y * height); return [x0, y0, Math.max(1, Math.round((x + w) * width) - x0), Math.max(1, Math.round((y + h) * height) - y0)]; };
+  const edges = ([x, y, w, h], width, height) => {
+    const bw = Math.max(1, width | 0), bh = Math.max(1, height | 0);
+    const x0 = Math.min(bw - 1, Math.max(0, Math.round(x * bw)));
+    const y0 = Math.min(bh - 1, Math.max(0, Math.round(y * bh)));
+    const vw = Math.min(bw - x0, Math.max(1, Math.round((x + w) * bw) - x0));
+    const vh = Math.min(bh - y0, Math.max(1, Math.round((y + h) * bh) - y0));
+    return [x0, y0, vw, vh];
+  };
   const panes = (width, height) => (views.length ? views : [{ camera, rect: [0, 0, 1, 1] }]).map((v) => {
     const box = edges(v.rect, width, height);
     return { box, state: v.camera.getCameraState(box[2] / box[3]) };
@@ -358,9 +373,12 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     return w / h;
   };
   const view = () => camera.getCameraState(aspect());
-  const render = (width, height, force) => (!views.length
-    ? renderer.render(camera.getCameraState(width / Math.max(1, height)), elapsed, { force }) !== false
-    : panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, { force: force || i > 0, viewport: box, clear: i === 0 }) !== false));
+  const render = (width, height, force) => {
+    if (width < 1 || height < 1) return false;
+    return !views.length
+      ? renderer.render(camera.getCameraState(width / Math.max(1, height)), elapsed, { force }) !== false
+      : panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, { force: force || i > 0, viewport: box, clear: i === 0 }) !== false);
+  };
 
   /** Dynamic Resolution Scaling (DRS) frame-time governor (scales internal render resolution 50%..100%). */
   const updateDrs = (frameMs) => {
@@ -799,14 +817,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const onAbort = () => { handle.dispose(); };
   signal?.addEventListener?.('abort', onAbort, { once: true });
 
-  if (opts.interactive !== false) {
-    camera.attach(canvas, {
-      onChange() { dirty = true; },
-      onUserInput() { cancelFlight(); },
-      onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin4] pickAt failed:', e)); },
-      onAovHotkey(mode) { handle.setAOVMode(mode); },
-    });
-  } else if (canvas.style) canvas.style.touchAction = 'pan-y';
+  const bindCanvasCamera = () => {
+    camera.dispose();
+    if (opts.interactive !== false) {
+      camera.attach(canvas, {
+        onChange() { dirty = true; },
+        onUserInput() { cancelFlight(); },
+        onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin4] pickAt failed:', e)); },
+        onAovHotkey(mode) { handle.setAOVMode(mode); },
+      });
+    } else if (canvas.style) canvas.style.touchAction = 'pan-y';
+  };
+  reattachCamera = bindCanvasCamera;
+  bindCanvasCamera();
 
   const runTick = (dt) => {
     if (typeof opts.onTick !== 'function') return;

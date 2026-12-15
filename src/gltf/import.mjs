@@ -149,6 +149,9 @@ export const HANDLED_MATERIAL_EXTS = new Set([
   'KHR_materials_anisotropy',
   'KHR_materials_dispersion',
   'KHR_materials_pbrSpecularGlossiness',
+  'KHR_materials_sheen',
+  'KHR_materials_iridescence',
+  'KHR_materials_specular',
 ]);
 
 // A material has one texture transform and one wrap mode, taken from the first of these it has.
@@ -194,7 +197,12 @@ function resolveTextureSlot(ref, textures, id, warnOnce, keepTransform) {
   const uvTransform = xf
     ? { offset: [...(xf.offset ?? [0, 0])], scale: [...(xf.scale ?? [1, 1])], rotation: xf.rotation ?? 0 }
     : null;
-  if (keepTransform && uvTransform) slotObj.uvTransform = uvTransform;
+  if (uvTransform) {
+    slotObj.uvOffset = [...uvTransform.offset];
+    slotObj.uvScale = [...uvTransform.scale];
+    slotObj.uvRotation = uvTransform.rotation;
+    if (keepTransform) slotObj.uvTransform = uvTransform;
+  }
   return { slotObj, tex, uvTransform };
 }
 
@@ -206,6 +214,9 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   const volume = ext.KHR_materials_volume;
   const clearcoat = ext.KHR_materials_clearcoat;
   const aniso = ext.KHR_materials_anisotropy;
+  const sheen = ext.KHR_materials_sheen;
+  const irid = ext.KHR_materials_iridescence;
+  const specular = ext.KHR_materials_specular;
   const id = glMat.name || `material_${idx}`;
 
   const baseColor = numberList(specGloss?.diffuseFactor ?? pbr.baseColorFactor ?? [1, 1, 1, 1], 4, `Material "${id}" base colour`);
@@ -231,6 +242,36 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
   if (aniso) {
     mat.anisotropy = aniso.anisotropyStrength ?? 0;
     mat.anisoAngle = aniso.anisotropyRotation ?? 0;
+    const anisoTex = resolveTextureSlot(aniso.anisotropyTexture, textures, id, warnOnce, true);
+    if (anisoTex) mat.anisotropyTexture = anisoTex.slotObj;
+  }
+  if (clearcoat?.clearcoatNormalTexture) {
+    const ccNorm = resolveTextureSlot(clearcoat.clearcoatNormalTexture, textures, id, warnOnce, true);
+    if (ccNorm) mat.clearcoatNormalTexture = ccNorm.slotObj;
+  }
+  if (sheen) {
+    mat.sheenColor = [...numberList(sheen.sheenColorFactor ?? [0, 0, 0], 3, `Material "${id}" sheenColorFactor`)];
+    mat.sheenRoughness = sheen.sheenRoughnessFactor ?? 0;
+    const sheenColTex = resolveTextureSlot(sheen.sheenColorTexture, textures, id, warnOnce, true);
+    if (sheenColTex) mat.sheenColorTexture = sheenColTex.slotObj;
+    const sheenRghTex = resolveTextureSlot(sheen.sheenRoughnessTexture, textures, id, warnOnce, true);
+    if (sheenRghTex) mat.sheenRoughnessTexture = sheenRghTex.slotObj;
+  }
+  if (irid) {
+    mat.iridescence = irid.iridescenceFactor ?? 0;
+    mat.iridescenceIor = irid.iridescenceIor ?? 1.3;
+    mat.iridescenceThicknessRange = [
+      irid.iridescenceThicknessMinimum ?? 100,
+      irid.iridescenceThicknessMaximum ?? 400,
+    ];
+    const iridTex = resolveTextureSlot(irid.iridescenceTexture, textures, id, warnOnce, true);
+    if (iridTex) mat.iridescenceTexture = iridTex.slotObj;
+    const iridThickTex = resolveTextureSlot(irid.iridescenceThicknessTexture, textures, id, warnOnce, true);
+    if (iridThickTex) mat.iridescenceThicknessTexture = iridThickTex.slotObj;
+  }
+  if (specular) {
+    mat.specularFactor = specular.specularFactor ?? 1;
+    mat.specularColor = [...numberList(specular.specularColorFactor ?? [1, 1, 1], 3, `Material "${id}" specularColorFactor`)];
   }
   if (transmission || volume) {
     // Without a volume glTF glass is thin and clear, where a Gelatin material would get a default tint.
@@ -238,6 +279,10 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     mat.thickness = volume?.thicknessFactor ?? 0;
     mat.absorption = (volume?.attenuationColor ?? [1, 1, 1]).map((c) => (distance > 0 && c < 1 ? -Math.log(Math.max(c, 1e-6)) / distance : 0));
     mat.dispersion = ext.KHR_materials_dispersion?.dispersion ?? 0;
+    if (volume?.thicknessTexture) {
+      const thickTex = resolveTextureSlot(volume.thicknessTexture, textures, id, warnOnce, true);
+      if (thickTex) mat.thicknessTexture = thickTex.slotObj;
+    }
   }
 
   const sources = {
@@ -257,7 +302,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
     const wrap = [tex?.sampler?.wrapS ?? WRAP_REPEAT, tex?.sampler?.wrapT ?? WRAP_REPEAT];
     const placed = JSON.stringify(uvTransform);
     if (!first) {
-      first = { slot, placed, wrap };
+      first = { slot, placed, wrap, uvTransform };
       const { offset, scale, rotation } = uvTransform;
       if (offset[0] !== 0 || offset[1] !== 0) mat.uvOffset = offset;
       if (scale[0] !== 1 || scale[1] !== 1) mat.uvScale = scale;
@@ -267,8 +312,17 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
       continue;
     }
     if (placed !== first.placed) {
+      // Preserve explicit per-slot UV transform on both diverging slots and the first slot (so e.g. SheenChair's
+      // baseColor scale [7,7] never clobbers an untransformed normal/occlusion map's [1,1] transform).
+      if (mat[first.slot].uvScale === undefined) {
+        mat[first.slot].uvOffset = [...first.uvTransform.offset];
+        mat[first.slot].uvScale = [...first.uvTransform.scale];
+        mat[first.slot].uvRotation = first.uvTransform.rotation;
+      }
+      mat[slot].uvOffset = [...uvTransform.offset];
+      mat[slot].uvScale = [...uvTransform.scale];
+      mat[slot].uvRotation = uvTransform.rotation;
       mat[slot].uvTransform = uvTransform;
-      warnOnce(`uv_transform_${idx}`, `Material "${id}" places ${slot} differently from ${first.slot}. A material has one texture transform, so it is drawn with that of ${first.slot}; its own is kept as ${slot}.uvTransform for export.`);
     }
     if (`${wrap}` !== `${first.wrap}`) {
       warnOnce(`wrap_${idx}`, `Material "${id}" wraps ${slot} differently from ${first.slot}. A material has one wrap mode, so it is drawn with that of ${first.slot}.`);
@@ -295,6 +349,9 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
         if (res) parsed[tKey] = res.slotObj;
       }
       (mat.extensions ??= {})[name] = parsed;
+      if (!HANDLED_MATERIAL_EXTS.has(name)) {
+        warnOnce(`mat_ext_${name}`, `Material extension "${name}" is not drawn; it is kept in material.extensions.`);
+      }
       continue;
     }
     const known = HANDLED_MATERIAL_EXTS.has(name);
@@ -302,7 +359,7 @@ function parseMaterial(glMat, idx, textures, warnOnce) {
       const rest = {};
       if (!name.endsWith('SpecularGlossiness')) {
         for (const [k, v] of Object.entries(value)) {
-          if (!k.endsWith('Texture') || (k in mat)) continue;
+          if (!k.endsWith('Texture') || k === 'transmissionTexture') continue;
           const res = resolveTextureSlot(v, textures, id, warnOnce, true);
           if (res) rest[k] = res.slotObj;
         }

@@ -2,7 +2,7 @@
 // swap-with-last removal, slack append, in-place queue.writeBuffer setMesh), and RTE Float64 camera-relative translation.
 import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, computeBounds, TEXTURE_SLOTS } from '../core/index.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
-import { packMaterialGpu, packMaterialExt } from './material-pack.mjs';
+import { packMaterialGpu, packMaterialExt, MAT_EXT_BYTES } from './material-pack.mjs';
 import { materialTraits, traitBits } from './pbr-include.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders-core.mjs';
 import { placeRecord, RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
@@ -10,7 +10,7 @@ import { placeRecord, RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } fr
 let fieldUniMod = null;
 const loadFieldUni = () => fieldUniMod ? Promise.resolve(fieldUniMod) : import('./extra-shaders.mjs').then((m) => (fieldUniMod = m));
 
-const EXT_BYTES = 32, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
+const EXT_BYTES = MAT_EXT_BYTES, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
 const LINES = { 'line-list': 'pLine', 'line-strip': 'pLineStrip', 'point-list': 'pPoint' };
 const SHORT = { opaque: 'O', cutout: 'C', both: 'D', blend: 'Tr', blendDS: 'TrDS' };
 
@@ -61,15 +61,26 @@ function packMorph(weights, mesh, f32, u32, at) {
   return on.length;
 }
 
-/** Colour and second UV set of every vertex. A mesh without a second set uses its first. */
-const EXTRA_BYTES = 12;
-function packExtras(mesh, vc, out = new Float32Array(vc * 3)) {
-  const bytes = new Uint8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES), c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, n = c?.length >= vc * 4 ? 4 : 3;
+/** Colour (unorm8x4), second UV set (float32x2) and explicit vertex tangent (snorm8x4, w = bitangent sign) of every vertex. */
+const EXTRA_BYTES = 16;
+function packExtras(mesh, vc, out = new Float32Array(vc * 4)) {
+  const bytes = new Uint8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES);
+  const sbytes = new Int8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES);
+  const c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, tg = mesh.tangents, n = c?.length >= vc * 4 ? 4 : 3;
   for (let v = 0; v < vc; v++) {
-    const o = v * EXTRA_BYTES;
+    const o = v * EXTRA_BYTES, f = v * 4;
     bytes[o] = bytes[o + 1] = bytes[o + 2] = bytes[o + 3] = 255;
     if (c?.length) for (let k = 0; k < n; k++) bytes[o + k] = clamp(Math.round((c[v * n + k] ?? 1) * 255), 0, 255);
-    if (uv) { out[v * 3 + 1] = uv[v * 2]; out[v * 3 + 2] = uv[v * 2 + 1]; } else { out[v * 3 + 1] = 0; out[v * 3 + 2] = 0; }
+    if (uv) { out[f + 1] = uv[v * 2]; out[f + 2] = uv[v * 2 + 1]; } else { out[f + 1] = 0; out[f + 2] = 0; }
+    if (tg?.length >= (v + 1) * 4) {
+      const t = v * 4;
+      sbytes[o + 12] = clamp(Math.round(tg[t] * 127), -127, 127);
+      sbytes[o + 13] = clamp(Math.round(tg[t + 1] * 127), -127, 127);
+      sbytes[o + 14] = clamp(Math.round(tg[t + 2] * 127), -127, 127);
+      sbytes[o + 15] = tg[t + 3] < 0 ? -127 : 127;
+    } else {
+      out[f + 3] = 0;
+    }
   }
   return out;
 }
@@ -193,6 +204,7 @@ export class GpuScene extends LiveScene {
     const m = e.source, pos = m.positions, ix = m.indices;
     e.morphAt = e.morphRoom = 0;
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
+    if (m.tangents?.length >= vc * 4) this.traits |= traitBits({ KHR_EXT: true });
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
       this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
@@ -242,11 +254,11 @@ export class GpuScene extends LiveScene {
       this.meshes.set(source, e);
       r.obj.mesh = source;
     }
-    const vn = vc * VERTEX_STRIDE_FLOATS, en = vc * 3;
+    const vn = vc * VERTEX_STRIDE_FLOATS, en = vc * 4;
     if (!this._vScratch || this._vScratch.length < vn) this._vScratch = new Float32Array(Math.max(vn, 1024));
     if (!this._eScratch || this._eScratch.length < en) this._eScratch = new Float32Array(Math.max(en, 256));
     this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(source, vc, this._vScratch.subarray(0, vn)));
-    if (source.colors || source.uvs1 || source.uvs) {
+    if (source.colors || source.uvs1 || source.uvs || source.tangents) {
       this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(source, vc, this._eScratch.subarray(0, en)));
     }
     if (!sameIdx) this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
@@ -326,19 +338,20 @@ export class GpuScene extends LiveScene {
   }
 
   writeMaterial(m) {
-    const at = (m.slot * MATERIAL_GPU_BYTES) / 4;
+    const at = (m.slot * MATERIAL_GPU_BYTES) / 4, eat = (m.slot * EXT_BYTES) / 4;
     packMaterialGpu(m.look, this.materials.f32, at, { images: m.images, customLayerMap: this.baker.customLayerMap });
-    this.traits |= materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph));
+    packMaterialExt(m.look, this.materialExt.f32, eat);
+    this.traits |= materialTraits(this.materials.f32, at, Boolean(m.look.fieldGraph), this.materialExt.f32, eat);
     if (m.look.wind > 0.001) this.hasWind = true;
-    packMaterialExt(m.look, this.materialExt.f32, (m.slot * EXT_BYTES) / 4);
     this.materials.touch(m.slot); this.materialExt.touch(m.slot);
   }
   readTextures(m, again) {
     const before = m.textures;
     this.textures.attach(m, this.scene, again);
-    // Eagerly declare PICTURES trait whenever any texture slot or built-in texture is referenced so frame 0 compiles G4_PICTURES=1 ONCE (fixes RTX 3060 texture race).
+    // Eagerly declare PICTURES/KHR_EXT traits whenever referenced so frame 0 compiles trimmed pipelines ONCE.
     const hasTex = Boolean(m.textures || m.look.texture !== null || TEXTURE_SLOTS.some((k) => m.look[k] != null));
     if (hasTex) this.traits |= traitBits({ PICTURES: true });
+    if (m.look.anisotropyTexture != null || m.look.thicknessTexture != null) this.traits |= traitBits({ KHR_EXT: true });
     if (before || hasTex) this.texturesDirty = true;
   }
 
@@ -423,8 +436,11 @@ export class GpuScene extends LiveScene {
       const l = m.look;
       const em = l?.emissive;
       const hasEm = Boolean(em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5));
+      const shC = l?.sheenColor;
+      const hasSh = Boolean(shC && (shC[0] > 1e-4 || shC[1] > 1e-4 || shC[2] > 1e-4));
       if (!l || l.fieldGraph || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4 || hasEm
-          || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || l.bakedVertexLight || l.hashedAlpha || l.lightmapUv1
+          || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || hasSh || (l.iridescence ?? 0) > 1e-4
+          || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha || l.lightmapUv1
           || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
     }
     return true;

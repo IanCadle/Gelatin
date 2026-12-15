@@ -821,3 +821,179 @@ test('webgl2: local spot and 6-face point shadow maps render into uLocSm and pop
   r.dispose();
   assert.equal(mock.live.Texture.size, 0, 'all shadow/dummy textures freed on dispose');
 });
+
+test('Wave 12 P0/P1/P2: WebGL 2 _copyBg activeTexture fix, GLSL const array split, sheen/iridescence/per-slot UV/aniso/thickness & vertex TANGENT', async () => {
+  const mock = makeRichGlCanvas({ ubo: true, samplers: true });
+  const copyCaptures = [];
+  let curUnit = 0;
+  const boundByUnit = new Map();
+  const origAct = mock.gl.activeTexture.bind(mock.gl);
+  const origBind = mock.gl.bindTexture.bind(mock.gl);
+  mock.gl.activeTexture = (u) => { curUnit = u - mock.GL.TEXTURE0; return origAct(u); };
+  mock.gl.bindTexture = (t, tex) => { boundByUnit.set(curUnit, tex); return origBind(t, tex); };
+  mock.gl.copyTexSubImage2D = () => { copyCaptures.push({ unit: curUnit, tex: boundByUnit.get(curUnit) }); };
+
+  const r = new WebGl2FallbackRenderer(mock.canvas, { shadows: false });
+  await r.init(mock.canvas);
+  const px = (r0, g0, b0, a0 = 255) => ({ rgba: new Uint8Array([r0, g0, b0, a0]), width: 1, height: 1 });
+  const mesh = geom.bevelBox(1, 1, 1);
+  const nv = mesh.positions.length / 3;
+  mesh.tangents = new Float32Array(nv * 4);
+  for (let i = 0; i < nv; i++) { mesh.tangents[i * 4] = 1; mesh.tangents[i * 4 + 3] = -1; }
+
+  const sc = createScene('studio');
+  sc.add('chair', mesh, {
+    color: [0.8, 0.4, 0.2],
+    baseColorTexture: { ...px(220, 120, 80), uvScale: [7, 7] },
+    normalTexture: { ...px(128, 128, 255), uvScale: [2, 2] },
+    occlusionTexture: { ...px(200, 200, 200), uvScale: [1, 1] },
+    anisotropy: 0.75,
+    anisotropyTexture: px(255, 128, 200),
+    sheenColor: [0.9, 0.5, 0.3],
+    sheenRoughness: 0.65,
+    iridescence: 0.85,
+    iridescenceIor: 1.4,
+    iridescenceThicknessRange: [120, 480],
+  });
+  sc.add('lens', geom.sphere(0.4), {
+    layer: 'glass', color: [0.95, 0.98, 1], transmission: 1, ior: 1.5, thickness: 0.25,
+    thicknessTexture: px(0, 200, 0), iridescence: 0.9, iridescenceIor: 1.35, iridescenceThicknessRange: [150, 500],
+  }, { pos: [1.5, 0, 0], scale: [4, 4, 4] });
+  r.setScene(sc);
+
+  // Render 3 frames so opaque draw (which binds unit 0) precedes _copyBg on frames 2 & 3!
+  r.render(camAt([0, 0, 6]), 0);
+  r.render(camAt([0, 0, 6]), 0.1);
+  r.render(camAt([0, 0, 6]), 0.2);
+
+  assert.equal(copyCaptures.length, 3, 'copyTexSubImage2D ran once per frame for glass background copy');
+  for (let i = 0; i < copyCaptures.length; i++) {
+    assert.equal(copyCaptures[i].unit, 3, `frame ${i + 1}: _copyBg MUST activate unit 3 (UNITS.bg), got ${copyCaptures[i].unit}`);
+    assert.equal(copyCaptures[i].tex, r._s.bg.tex, `frame ${i + 1}: _copyBg MUST bind bg.tex on unit 3`);
+  }
+
+  // GLSL ES 3.00: no multi-array comma declaration `const vec3 wa[6]=...,wb[6]=...;`
+  for (const p of mock.programs) {
+    assert.doesNotMatch(p.src, /const\s+vec3\s+wa\[6\]=[^;]+,\s*wb\[6\]=/, 'wa[6] and wb[6] must be separate const declarations for Naga GLSL');
+  }
+
+  const plainDraw = mock.draws.find((d) => d.kind === 'elements' && d.prog.src.includes('dCh('));
+  const glassDraw = mock.draws.find((d) => d.kind === 'elements' && d.prog.src.includes('vec3 undo('));
+  assert.ok(plainDraw, 'opaque draw compiled with Charlie sheen / Belcour-Barla iridescence / per-slot UV');
+  assert.ok(glassDraw, 'glass draw compiled with iridescence / world-scaled thickness');
+  assert.ok(plainDraw.prog.src.includes('evalIrid(') && plainDraw.prog.src.includes('muvS(') && plainDraw.prog.src.includes('uAnisoMap'));
+  assert.ok(glassDraw.prog.src.includes('evalIrid(') && glassDraw.prog.src.includes('wSc') && glassDraw.prog.src.includes('uThickMap'));
+  assert.equal(plainDraw.values.M.length, 92, 'WebGL 2 material uniform M has 23 vec4s (92 floats)');
+  assert.deepEqual([...plainDraw.values.M.slice(44, 48)].map((v) => Number(v.toFixed(4))), [0.9, 0.5, 0.3, 0.65], 'M[11] carries sheenColor + sheenRoughness');
+  assert.deepEqual([...plainDraw.values.M.slice(48, 52)].map((v) => Number(v.toFixed(4))), [0.85, 1.4, 120, 480], 'M[12] carries iridescence + ior + range');
+  assert.deepEqual([...plainDraw.values.M.slice(34, 36)], [7, 7], 'baseColor UV scale [7,7]');
+  assert.deepEqual([...plainDraw.values.M.slice(54, 56)], [2, 2], 'normal UV scale [2,2]');
+  assert.deepEqual([...plainDraw.values.M.slice(70, 72)], [1, 1], 'occlusion UV scale [1,1]');
+  assert.ok(plainDraw.textures[10] && plainDraw.textures[10] !== r._s.blank, 'uAnisoMap bound on texture unit 10');
+  assert.ok(glassDraw.textures[11] && glassDraw.textures[11] !== r._s.blank, 'uThickMap bound on texture unit 11');
+  assert.ok(plainDraw.vao.at[10], 'explicit vertex TANGENT buffer bound at attribute location 10');
+  r.dispose();
+  assert.equal(mock.live.Texture.size, 0);
+});
+
+test('Wave 12 P0/P1: mountViewer onDeviceLostPermanent whitelist, WebGPU->WebGL2 camera re-attach, split-pane clamp & silent AbortSignal', async () => {
+  const { mountViewer } = await import('../src/viewer/index.mjs');
+  const origDoc = globalThis.document;
+  const origRAF = globalThis.requestAnimationFrame;
+  const origCAF = globalThis.cancelAnimationFrame;
+  const origWarn = console.warn;
+  const warns = [];
+  console.warn = (...a) => { warns.push(a.join(' ')); };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+
+  const makeMockCanvas = (w = 320, h = 180) => {
+    const m = makeRichGlCanvas({ width: w, height: h, ubo: true });
+    const swap = { kind: 'texture', id: -1, format: 'bgra8unorm', createView: () => ({ kind: 'view' }) };
+    const ev = Object.create(null);
+    Object.assign(m.canvas, {
+      style: {},
+      setAttribute() {},
+      getAttribute: () => null,
+      remove() {},
+      replaceWith(next) { this._replacedBy = next; },
+      addEventListener(name, fn) { (ev[name] ??= []).push(fn); },
+      removeEventListener(name, fn) { if (ev[name]) ev[name] = ev[name].filter((f) => f !== fn); },
+      getContext: (k) => (k === 'webgpu' ? { configure() {}, unconfigure() {}, getCurrentTexture: () => swap } : m.gl),
+      _ev: ev,
+      _mock: m,
+    });
+    return m;
+  };
+  const host = {
+    clientWidth: 320, clientHeight: 180, style: {},
+    getBoundingClientRect: () => ({ width: 320, height: 180 }),
+    appendChild() {}, querySelector: () => null,
+  };
+  const createdCanvases = [];
+  globalThis.document = {
+    hidden: false,
+    createElement: () => { const m = makeMockCanvas(); createdCanvases.push(m); return m.canvas; },
+    addEventListener() {}, removeEventListener() {},
+  };
+
+  try {
+    // 1. Pre-aborted AbortSignal rejects with AbortError and emits ZERO console.warn noise
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => mountViewer(host, createScene('studio'), { preferredBackend: 'webgl2', strictBackend: true, signal: ac.signal }),
+      (e) => e?.name === 'AbortError',
+    );
+    assert.equal(warns.length, 0, `AbortSignal cancellation must not spam console.warn (got ${warns})`);
+
+    // 2. onDeviceLostPermanent is whitelisted (zero unknown-option warning) + split-pane setViews() clamps to canvas bounds
+    const notes = [];
+    const viewer = await mountViewer(host, createScene('studio'), {
+      preferredBackend: 'webgl2', strictBackend: true, autoFrame: false,
+      onWarning: (msg) => notes.push(msg),
+      onDeviceLostPermanent() {},
+    });
+    assert.ok(!notes.some((m) => m.includes('onDeviceLostPermanent')), `onDeviceLostPermanent must be whitelisted (notes: ${notes})`);
+    const activeMock = createdCanvases.at(-1);
+    activeMock.calls.length = 0;
+    assert.equal(viewer.setViews([
+      { camera: { eye: [0, 0, 5], target: [0, 0, 0] }, rect: [0, 0, 0.5, 1] },
+      { camera: { eye: [0, 5, 0.1], target: [0, 0, 0] }, rect: [0.6, 0.5, 0.8, 0.8] },
+      { camera: { eye: [5, 0, 0], target: [0, 0, 0] }, rect: [0.999, 0.999, 0.01, 0.01] },
+    ]), true, 'setViews accepts valid [0..1] rects including overlapping x+w>1 edges');
+    await viewer.advance(1 / 60, { waitGpu: false });
+    const vpCalls = activeMock.calls.filter((c) => c[0] === 'viewport');
+    const scCalls = activeMock.calls.filter((c) => c[0] === 'scissor');
+    assert.ok(vpCalls.length >= 3 && scCalls.length >= 3, 'split-pane rendered all 3 views');
+    for (const [, x, y, w, h] of [...vpCalls, ...scCalls]) {
+      assert.ok(x >= 0 && y >= 0 && w >= 1 && h >= 1 && x + w <= 320 && y + h <= 180, `clamped rect [${x},${y},${w},${h}] inside 320x180`);
+    }
+    viewer.dispose();
+
+    // 3. WebGPU -> WebGL 2 permanent device-loss fallback fires onDeviceLostPermanent AND re-attaches OrbitCameraController to new canvas
+    const { install: installFakeGpu, devices } = await import('./helpers/fake-gpu.mjs');
+    installFakeGpu();
+    let permErr = null;
+    const wgpuViewer = await mountViewer(host, createScene('studio'), {
+      preferredBackend: 'webgpu', strictBackend: false, autoFrame: false,
+      onDeviceLostPermanent(err) { permErr = err; },
+    });
+    assert.equal(wgpuViewer.backend, 'webgpu');
+    const origCanvas = wgpuViewer.canvas;
+    assert.ok((origCanvas._ev.pointerdown?.length ?? 0) > 0, 'camera initially attached to WebGPU canvas');
+    // Trigger permanent loss callback directly on the renderer to verify fallback + camera re-attach without waiting 2.3s backoff
+    await wgpuViewer.renderer.opts.onDeviceLostPermanent(new Error('GPU gone'));
+    assert.ok(permErr instanceof Error && permErr.message === 'GPU gone', 'user onDeviceLostPermanent callback invoked');
+    assert.equal(wgpuViewer.backend, 'webgl2', 'viewer switched automatically to webgl2');
+    assert.notEqual(wgpuViewer.canvas, origCanvas, 'canvas replaced with fresh WebGL 2 canvas');
+    assert.equal(origCanvas._ev.pointerdown?.length ?? 0, 0, 'camera detached from discarded WebGPU canvas');
+    assert.ok((wgpuViewer.canvas._ev.pointerdown?.length ?? 0) > 0, 'OrbitCameraController re-attached to replacement WebGL 2 canvas');
+    wgpuViewer.dispose();
+  } finally {
+    console.warn = origWarn;
+    globalThis.document = origDoc;
+    globalThis.requestAnimationFrame = origRAF;
+    globalThis.cancelAnimationFrame = origCAF;
+  }
+});

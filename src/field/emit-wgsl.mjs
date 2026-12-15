@@ -12,13 +12,6 @@ export const WGSL_TYPE = /* @__PURE__ */ Object.freeze({
   bool: 'bool',
 });
 
-const WGSL_AD_DER_TYPE = /* @__PURE__ */ Object.freeze({
-  f32: 'vec3<f32>',
-  vec2: 'mat2x3<f32>',
-  vec3: 'mat3x3<f32>',
-  vec4: 'mat4x3<f32>',
-});
-
 const COMP = ['x', 'y', 'z', 'w'];
 const SWIZ_IDX = { x: 0, y: 1, z: 2, w: 3, r: 0, g: 1, b: 2, a: 3 };
 
@@ -814,7 +807,11 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
   const { topo, dependsOnPos } = sub;
 
   const vName = new Map();
-  const dName = new Map();
+  // Per-component vec3<f32> derivative SSA bindings (`ad{i}` for f32, `ad{i}_{k}` for vec2/3/4).
+  // Storing flat vec3<f32> components instead of mat{2,3,4}x3<f32> avoids indexing freshly composed
+  // matrices (`m[k]`), which triggers a `naga` `process_overrides` `ExpressionAlreadyInScope` bug
+  // whenever any column of a composed matrix is read more than once (Firefox/wgpu).
+  const dComps = new Map();
   const lines = [];
 
   const valComp = (node, k) => {
@@ -823,10 +820,11 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
   };
   const derComp = (node, k) => {
     if (!dependsOnPos.has(node.key)) return 'vec3<f32>(0.0)';
-    const d = dName.get(node.key);
-    return node.type === 'f32' ? d : `${d}[${k}]`;
+    const dc = dComps.get(node.key);
+    return node.type === 'f32' ? dc[0] : dc[k];
   };
-  const packDer = (type, comps) => (type === 'f32' ? comps[0] : `${WGSL_AD_DER_TYPE[type]}(${comps.join(', ')})`);
+  const derDotVec = (compExprs, vecExpr, swiz = COMP) =>
+    `(${compExprs.map((c, k) => `(${c} * ${vecExpr}.${swiz[k]})`).join(' + ')})`;
   const refV = (c) => vName.get(c.key);
 
   for (let i = 0; i < topo.length; i++) {
@@ -837,12 +835,13 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
     const hasD = dependsOnPos.has(node.key);
     const isCE = constExprKeys ? constExprKeys.has(node.key) : false;
     vName.set(node.key, vn);
-    if (hasD) dName.set(node.key, dn);
+    if (hasD) {
+      dComps.set(node.key, w === 1 ? [dn] : Array.from({ length: w }, (_, k) => `${dn}_${k}`));
+    }
 
     // Special fused primal + derivative ops (noise / fractal / sdf)
     if (hasD && (node.op === 'noise2D' || node.op === 'noise3D' || node.op === 'fbm' || node.op === 'fbm2D' || node.op === 'ridged' || node.op === 'ridged2D')) {
       const a0 = node.args[0];
-      const da0 = dName.get(a0.key);
       const va0 = vName.get(a0.key);
       let call;
       let is2 = false;
@@ -873,10 +872,13 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
         call = `g4_ridged2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
       }
       const dType = is2 ? 'vec3<f32>' : 'vec4<f32>';
-      const gSwiz = is2 ? 'yz' : 'yzw';
+      const gSwiz = is2 ? ['y', 'z'] : ['y', 'z', 'w'];
+      const da0Comps = is2
+        ? [derComp(a0, 0), derComp(a0, 1)]
+        : [derComp(a0, 0), derComp(a0, 1), derComp(a0, 2)];
       lines.push(`  let an_${i}: ${dType} = ${call};`);
       lines.push(`  let ${vn}: f32 = an_${i}.x;`);
-      lines.push(`  let ${dn}: vec3<f32> = ${da0} * an_${i}.${gSwiz};`);
+      lines.push(`  let ${dn}: vec3<f32> = ${derDotVec(da0Comps, `an_${i}`, gSwiz)};`);
       continue;
     }
 
@@ -888,8 +890,9 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
       const hasDr = dependsOnPos.has(ar.key);
       lines.push(`  let asl_${i}: f32 = length(${vp});`);
       lines.push(`  let ${vn}: f32 = asl_${i} - ${vr};`);
-      const pTerm = hasDp ? `select(vec3<f32>(0.0), (${dName.get(ap.key)} * ${vp}) / max(asl_${i}, 1e-8), asl_${i} > 1e-8)` : 'vec3<f32>(0.0)';
-      const rTerm = hasDr ? ` - ${dName.get(ar.key)}` : '';
+      const pDot = hasDp ? derDotVec([derComp(ap, 0), derComp(ap, 1), derComp(ap, 2)], vp) : '';
+      const pTerm = hasDp ? `select(vec3<f32>(0.0), ${pDot} / max(asl_${i}, 1e-8), asl_${i} > 1e-8)` : 'vec3<f32>(0.0)';
+      const rTerm = hasDr ? ` - ${derComp(ar, 0)}` : '';
       lines.push(`  let ${dn}: vec3<f32> = ${pTerm}${rTerm};`);
       continue;
     }
@@ -911,9 +914,11 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
         if (pt) return pt;
         return `(-${bt})`;
       });
-      lines.push(`  let abdq_${i}: mat3x3<f32> = mat3x3<f32>(${dqs.join(', ')});`);
-      lines.push(`  let abin_${i}: vec3<f32> = select(select(abdq_${i}[2], abdq_${i}[1], abq_${i}.y >= abq_${i}.z), abdq_${i}[0], abq_${i}.x >= abq_${i}.y && abq_${i}.x >= abq_${i}.z);`);
-      lines.push(`  let ${dn}: vec3<f32> = select(abin_${i}, (abdq_${i} * abm_${i}) / max(abl_${i}, 1e-8), abl_${i} > 1e-8);`);
+      lines.push(`  let abdq_${i}_0: vec3<f32> = ${dqs[0]};`);
+      lines.push(`  let abdq_${i}_1: vec3<f32> = ${dqs[1]};`);
+      lines.push(`  let abdq_${i}_2: vec3<f32> = ${dqs[2]};`);
+      lines.push(`  let abin_${i}: vec3<f32> = select(select(abdq_${i}_2, abdq_${i}_1, abq_${i}.y >= abq_${i}.z), abdq_${i}_0, abq_${i}.x >= abq_${i}.y && abq_${i}.x >= abq_${i}.z);`);
+      lines.push(`  let ${dn}: vec3<f32> = select(abin_${i}, ${derDotVec([`abdq_${i}_0`, `abdq_${i}_1`, `abdq_${i}_2`], `abm_${i}`)} / max(abl_${i}, 1e-8), abl_${i} > 1e-8);`);
       continue;
     }
 
@@ -922,74 +927,74 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
     lines.push(`  let ${vn}: ${WGSL_TYPE[node.type]} = ${primalExpr};`);
     if (!hasD) continue;
 
-    // Forward-mode derivative rules
-    let derExpr;
+    // Forward-mode derivative rules (always yields `w` per-component `vec3<f32>` expressions)
+    let derComps;
     switch (node.op) {
       case 'input': // must be 'pos'
-        derExpr = 'mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0))';
+        derComps = ['vec3<f32>(1.0, 0.0, 0.0)', 'vec3<f32>(0.0, 1.0, 0.0)', 'vec3<f32>(0.0, 0.0, 1.0)'];
         break;
       case 'splat': {
-        const da = dName.get(node.args[0].key);
-        derExpr = packDer(node.type, new Array(w).fill(da));
+        const da = derComp(node.args[0], 0);
+        derComps = new Array(w).fill(da);
         break;
       }
       case 'construct': {
-        const comps = [];
+        derComps = [];
         for (const arg of node.args) {
           const aw = TYPE_WIDTH[arg.type];
-          for (let k = 0; k < aw; k++) comps.push(derComp(arg, k));
+          for (let k = 0; k < aw; k++) derComps.push(derComp(arg, k));
         }
-        derExpr = packDer(node.type, comps);
         break;
       }
       case 'swizzle': {
         const src = node.args[0];
-        const comps = Array.from(node.value).map((ch) => derComp(src, SWIZ_IDX[ch]));
-        derExpr = packDer(node.type, comps);
+        derComps = Array.from(node.value).map((ch) => derComp(src, SWIZ_IDX[ch]));
         break;
       }
       case 'add': {
         const [a, b] = node.args;
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
-        derExpr = ha && hb ? `(${dName.get(a.key)} + ${dName.get(b.key)})` : (ha ? dName.get(a.key) : dName.get(b.key));
+        derComps = Array.from({ length: w }, (_, k) =>
+          (ha && hb ? `(${derComp(a, k)} + ${derComp(b, k)})` : (ha ? derComp(a, k) : derComp(b, k)))
+        );
         break;
       }
       case 'sub': {
         const [a, b] = node.args;
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
-        if (ha && hb) derExpr = `(${dName.get(a.key)} - ${dName.get(b.key)})`;
-        else if (ha) derExpr = dName.get(a.key);
-        else derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(-${derComp(b, k)})`));
+        derComps = Array.from({ length: w }, (_, k) => {
+          if (ha && hb) return `(${derComp(a, k)} - ${derComp(b, k)})`;
+          if (ha) return derComp(a, k);
+          return `(-${derComp(b, k)})`;
+        });
         break;
       }
       case 'neg': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(-${derComp(a, k)})`));
+        derComps = Array.from({ length: w }, (_, k) => `(-${derComp(a, k)})`);
         break;
       }
       case 'mul': {
         const [a, b] = node.args;
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
-        const comps = Array.from({ length: w }, (_, k) => {
+        derComps = Array.from({ length: w }, (_, k) => {
           const va = valComp(a, k), vb = valComp(b, k);
           if (ha && hb) return `(${derComp(a, k)} * ${vb} + ${derComp(b, k)} * ${va})`;
           if (ha) return `(${derComp(a, k)} * ${vb})`;
           return `(${derComp(b, k)} * ${va})`;
         });
-        derExpr = packDer(node.type, comps);
         break;
       }
       case 'div': {
         const [a, b] = node.args;
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
-        const comps = Array.from({ length: w }, (_, k) => {
+        derComps = Array.from({ length: w }, (_, k) => {
           const va = valComp(a, k), vb = valComp(b, k);
           const safeB = `select(1.0, ${vb}, abs(${vb}) > 1e-12)`;
           if (ha && !hb) return `select(vec3<f32>(0.0), ${derComp(a, k)} / ${safeB}, abs(${vb}) > 1e-12)`;
           if (!ha && hb) return `select(vec3<f32>(0.0), (${derComp(b, k)} * (-${va})) / (${safeB} * ${safeB}), abs(${vb}) > 1e-12)`;
           return `select(vec3<f32>(0.0), (${derComp(a, k)} * ${vb} - ${derComp(b, k)} * ${va}) / (${safeB} * ${safeB}), abs(${vb}) > 1e-12)`;
         });
-        derExpr = packDer(node.type, comps);
         break;
       }
       case 'pow': {
@@ -998,7 +1003,7 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
         const isConstB = b.op === 'const';
         const isAllVal = (v) => isConstB && (Array.isArray(b.value) ? b.value.every((x) => x === v) : b.value === v);
         if (!isAllVal(2) && !isAllVal(3)) helperSet.add('pow_f32');
-        const comps = Array.from({ length: w }, (_, k) => {
+        derComps = Array.from({ length: w }, (_, k) => {
           const va = valComp(a, k), vb = valComp(b, k), vr = valComp(node, k);
           if (ha && !hb && isAllVal(2)) return `((2.0 * ${va}) * ${derComp(a, k)})`;
           if (ha && !hb && isAllVal(3)) return `((3.0 * ${va} * ${va}) * ${derComp(a, k)})`;
@@ -1011,76 +1016,75 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
           if (tA && tB) return `(${tA} + ${tB})`;
           return tA || tB;
         });
-        derExpr = packDer(node.type, comps);
         break;
       }
       case 'sqrt': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+        derComps = Array.from({ length: w }, (_, k) =>
           `select(vec3<f32>(0.0), ${derComp(a, k)} * (0.5 / max(${valComp(node, k)}, 1e-8)), ${valComp(a, k)} > 1e-12)`
-        ));
+        );
         break;
       }
       case 'abs': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * sign(${valComp(a, k)}))`));
+        derComps = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * sign(${valComp(a, k)}))`);
         break;
       }
       case 'sin': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * cos(${valComp(a, k)}))`));
+        derComps = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * cos(${valComp(a, k)}))`);
         break;
       }
       case 'cos': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * (-sin(${valComp(a, k)})))`));
+        derComps = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * (-sin(${valComp(a, k)})))`);
         break;
       }
       case 'tan': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} / max(cos(${valComp(a, k)}) * cos(${valComp(a, k)}), 1e-8))`));
+        derComps = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} / max(cos(${valComp(a, k)}) * cos(${valComp(a, k)}), 1e-8))`);
         break;
       }
       case 'exp': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * ${valComp(node, k)})`));
+        derComps = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * ${valComp(node, k)})`);
         break;
       }
       case 'log': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+        derComps = Array.from({ length: w }, (_, k) =>
           `select(vec3<f32>(0.0), ${derComp(a, k)} / max(${valComp(a, k)}, 1e-12), ${valComp(a, k)} > 1e-12)`
-        ));
+        );
         break;
       }
       case 'min': {
         const [a, b] = node.args;
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} <= ${valComp(b, k)})`));
+        derComps = Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} <= ${valComp(b, k)})`);
         break;
       }
       case 'max': {
         const [a, b] = node.args;
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} >= ${valComp(b, k)})`));
+        derComps = Array.from({ length: w }, (_, k) => `select(${derComp(b, k)}, ${derComp(a, k)}, ${valComp(a, k)} >= ${valComp(b, k)})`);
         break;
       }
       case 'clamp': {
         const [x, lo, hi] = node.args;
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+        derComps = Array.from({ length: w }, (_, k) =>
           `select(select(${derComp(x, k)}, ${derComp(hi, k)}, ${valComp(x, k)} > ${valComp(hi, k)}), ${derComp(lo, k)}, ${valComp(x, k)} < ${valComp(lo, k)})`
-        ));
+        );
         break;
       }
       case 'saturate': {
         const a = node.args[0];
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+        derComps = Array.from({ length: w }, (_, k) =>
           `select(vec3<f32>(0.0), ${derComp(a, k)}, ${valComp(a, k)} > 0.0 && ${valComp(a, k)} < 1.0)`
-        ));
+        );
         break;
       }
       case 'mix': {
         const [a, b, t] = node.args;
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key), ht = dependsOnPos.has(t.key);
-        const comps = Array.from({ length: w }, (_, k) => {
+        derComps = Array.from({ length: w }, (_, k) => {
           const va = valComp(a, k), vb = valComp(b, k), vt = valComp(t, k);
           const terms = [];
           if (ha) terms.push(`(${derComp(a, k)} * (1.0 - ${vt}))`);
@@ -1088,65 +1092,78 @@ function buildHeightGradWgsl(heightExpr, fnName, params, helperSet, constExprKey
           if (ht) terms.push(`(${derComp(t, k)} * (${vb} - ${va}))`);
           return terms.length === 1 ? terms[0] : `(${terms.join(' + ')})`;
         });
-        derExpr = packDer(node.type, comps);
         break;
       }
       case 'smoothstep': {
         helperSet.add('dsmoothstep');
         const [e0, e1, x] = node.args;
-        derExpr = packDer(node.type, Array.from({ length: w }, (_, k) =>
+        derComps = Array.from({ length: w }, (_, k) =>
           `g4_dsmoothstep(${valComp(e0, k)}, ${derComp(e0, k)}, ${valComp(e1, k)}, ${derComp(e1, k)}, ${valComp(x, k)}, ${derComp(x, k)})`
-        ));
+        );
         break;
       }
       case 'dot': {
         const [a, b] = node.args;
+        const aw = TYPE_WIDTH[a.type];
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
-        if (ha && hb) derExpr = `(${dName.get(a.key)} * ${vName.get(b.key)} + ${dName.get(b.key)} * ${vName.get(a.key)})`;
-        else if (ha) derExpr = `(${dName.get(a.key)} * ${vName.get(b.key)})`;
-        else derExpr = `(${dName.get(b.key)} * ${vName.get(a.key)})`;
+        const termA = ha
+          ? (aw === 1 ? `(${derComp(a, 0)} * ${vName.get(b.key)})` : derDotVec(Array.from({ length: aw }, (_, k) => derComp(a, k)), vName.get(b.key)))
+          : '';
+        const termB = hb
+          ? (aw === 1 ? `(${derComp(b, 0)} * ${vName.get(a.key)})` : derDotVec(Array.from({ length: aw }, (_, k) => derComp(b, k)), vName.get(a.key)))
+          : '';
+        derComps = [ha && hb ? `(${termA} + ${termB})` : (termA || termB)];
         break;
       }
       case 'length': {
         const a = node.args[0];
-        if (a.type === 'f32') derExpr = `(${dName.get(a.key)} * sign(${vName.get(a.key)}))`;
-        else derExpr = `select(vec3<f32>(0.0), (${dName.get(a.key)} * ${vName.get(a.key)}) / max(${vn}, 1e-8), ${vn} > 1e-8)`;
+        const aw = TYPE_WIDTH[a.type];
+        if (aw === 1) derComps = [`(${derComp(a, 0)} * sign(${vName.get(a.key)}))`];
+        else derComps = [`select(vec3<f32>(0.0), ${derDotVec(Array.from({ length: aw }, (_, k) => derComp(a, k)), vName.get(a.key))} / max(${vn}, 1e-8), ${vn} > 1e-8)`];
         break;
       }
       case 'distance': {
         const [a, b] = node.args;
+        const aw = TYPE_WIDTH[a.type];
         const ha = dependsOnPos.has(a.key), hb = dependsOnPos.has(b.key);
         lines.push(`  let adf_${i}: ${WGSL_TYPE[a.type]} = ${vName.get(a.key)} - ${vName.get(b.key)};`);
-        let ddf;
-        if (ha && hb) ddf = `(${dName.get(a.key)} - ${dName.get(b.key)})`;
-        else if (ha) ddf = dName.get(a.key);
-        else ddf = packDer(a.type, Array.from({ length: TYPE_WIDTH[a.type] }, (_, k) => `(-${derComp(b, k)})`));
-        if (a.type === 'f32') derExpr = `(${ddf} * sign(adf_${i}))`;
-        else derExpr = `select(vec3<f32>(0.0), (${ddf} * adf_${i}) / max(${vn}, 1e-8), ${vn} > 1e-8)`;
+        const ddf = Array.from({ length: aw }, (_, k) => {
+          if (ha && hb) return `(${derComp(a, k)} - ${derComp(b, k)})`;
+          if (ha) return derComp(a, k);
+          return `(-${derComp(b, k)})`;
+        });
+        if (aw === 1) derComps = [`(${ddf[0]} * sign(adf_${i}))`];
+        else derComps = [`select(vec3<f32>(0.0), ${derDotVec(ddf, `adf_${i}`)} / max(${vn}, 1e-8), ${vn} > 1e-8)`];
         break;
       }
       case 'repeat': {
         const [a, c] = node.args;
         const hc = dependsOnPos.has(c.key);
         if (!hc) {
-          derExpr = dName.get(a.key);
+          derComps = Array.from({ length: w }, (_, k) => derComp(a, k));
         } else {
           const va = vName.get(a.key), vc = vName.get(c.key);
           lines.push(`  let asc_${i}: vec3<f32> = select(vec3<f32>(1.0), ${vc}, abs(${vc}) > vec3<f32>(1e-8));`);
           lines.push(`  let aqf_${i}: vec3<f32> = floor((${va} + asc_${i} * 0.5) / asc_${i});`);
-          derExpr = packDer('vec3', [0, 1, 2].map((k) =>
+          derComps = [0, 1, 2].map((k) =>
             `select(${derComp(a, k)}, ${derComp(a, k)} - aqf_${i}.${COMP[k]} * ${derComp(c, k)}, abs(${vc}.${COMP[k]}) > 1e-8)`
-          ));
+          );
         }
         break;
       }
       default:
         return null;
     }
-    lines.push(`  let ${dn}: ${WGSL_AD_DER_TYPE[node.type]} = ${derExpr};`);
+    if (w === 1) {
+      lines.push(`  let ${dn}: vec3<f32> = ${derComps[0]};`);
+    } else {
+      for (let k = 0; k < w; k++) {
+        lines.push(`  let ${dn}_${k}: vec3<f32> = ${derComps[k]};`);
+      }
+    }
   }
 
-  lines.push(`  return ${dName.get(heightExpr.key)};`);
+  lines.push(`  return ${derComp(heightExpr, 0)};`);
   return `fn ${fnName}_height_grad(${params.join(', ')}) -> vec3<f32> {\n${lines.join('\n')}\n}`;
 }
 

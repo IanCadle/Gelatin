@@ -679,7 +679,7 @@ function checkField(field, id, tag, lint) {
   for (const c of candidates) {
     const cost = c.estimatedCost ?? 0;
     if (c.isDynamic || cost < limit) continue;
-    lint.add('hint', 'UNBAKED_STATIC_FIELD', id, `Static field part "${c.op}" on "${id}" is computed for every pixel (cost=${cost}, channel=${c.channel ?? 'value'})`, 'Bake it once with bakeProceduralMaterialArrays()', c.sourceTag ?? tag);
+    lint.add('hint', 'UNBAKED_STATIC_FIELD', id, `Static field part "${c.op}" on "${id}" is computed for every pixel (cost=${cost}, channel=${c.channel ?? 'value'})`, 'Simplify the field graph or pass the material via mountViewer(..., { extraFieldMaterials: [mat] }) so the GPU bakes it once into the procedural texture array', c.sourceTag ?? tag);
   }
 }
 

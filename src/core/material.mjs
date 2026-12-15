@@ -11,7 +11,10 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   'id', 'name', 'layer', 'alphaMode', 'alphaCutoff', 'opacity', 'doubleSided', 'unlit',
   'color', 'roughness', 'metallic', 'clearcoat', 'clearcoatRoughness', 'emissive', 'emissiveIntensity',
   'ior', 'transmission', 'thickness', 'dispersion', 'absorption',
+  'sheenColor', 'sheenRoughness', 'iridescence', 'iridescenceIor', 'iridescenceThicknessRange',
+  'specularFactor', 'specularColor',
   'texture', 'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
+  'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture', 'sheenColorTexture', 'sheenRoughnessTexture', 'iridescenceTexture', 'iridescenceThicknessTexture',
   'uvScale', 'uvOffset', 'uvRotation', 'wrapS', 'wrapT', 'triplanar', 'normalStrength', 'aoStrength',
   'edgeWear', 'edgeWearColor', 'edgeWearRoughDelta', 'cavityDarken',
   'anisotropy', 'anisoMode', 'anisoAngle', 'sss', 'wind', 'windFreq',
@@ -19,7 +22,10 @@ export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
 ]);
 
 /** The settings of a material that hold a picture. */
-export const TEXTURE_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture'];
+export const TEXTURE_SLOTS = [
+  'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
+  'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture', 'sheenColorTexture', 'sheenRoughnessTexture', 'iridescenceTexture', 'iridescenceThicknessTexture',
+];
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
 const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
@@ -49,10 +55,10 @@ export const REMOVED_MATERIAL_KEYS = /* @__PURE__ */ Object.freeze({
   kind: 'Use "layer" to choose how a material is drawn.',
   moss: REBUILD, mossTop: REBUILD, mossAmount: REBUILD, shorelineWetness: REBUILD, wetness: REBUILD,
   depthWrite: 'The layer decides it. Remove it.', flags: UNDRAWN, bakePreset: UNDRAWN, label: UNDRAWN, baked: UNDRAWN, textureBaked: UNDRAWN,
-  bark: UNDRAWN, canopy: UNDRAWN, height: UNDRAWN, sheen: UNDRAWN, sheenColor: UNDRAWN, sheenRoughness: UNDRAWN,
-  iridescence: UNDRAWN, specular: UNDRAWN, specularFactor: UNDRAWN, specularColor: UNDRAWN,
-  clearcoatTexture: UNDRAWN, clearcoatRoughnessTexture: UNDRAWN, clearcoatNormalTexture: UNDRAWN,
-  thicknessTexture: UNDRAWN, anisotropyTexture: UNDRAWN,
+  bark: UNDRAWN, canopy: UNDRAWN, height: UNDRAWN,
+  sheen: 'Use "sheenColor" and "sheenRoughness".',
+  specular: 'Use "specularFactor" and "specularColor".',
+  clearcoatTexture: UNDRAWN, clearcoatRoughnessTexture: UNDRAWN,
 });
 
 /** Why `values` cannot be given to the uniforms of a defineMaterial() graph, or null. */
@@ -164,7 +170,18 @@ export function normalizeMaterial(desc = {}, report = null) {
   const transmission = num('transmission', glass ? 0.85 : 0);
   const opacity = num('opacity', parseColorAlpha(m.color) ?? 1);
   const base = reflectance('color', [0.78, 0.78, 0.78]);
-  const images = Boolean(m.baseColorTexture ?? m.normalTexture ?? m.metallicRoughnessTexture ?? m.occlusionTexture ?? m.emissiveTexture);
+  const rangePair = (key, dflt) => {
+    const v = m[key];
+    if (v == null) return [dflt[0], dflt[1]];
+    const p = typeof v === 'number' ? [v, v] : v;
+    if (Number.isFinite(p?.[0]) && Number.isFinite(p?.[1])) {
+      if (p[0] < 0 || p[1] < 0) tell(at(key), 'RANGE', `${JSON.stringify([p[0], p[1]])} must be >= 0; clamped.`);
+      return [Math.max(0, p[0]), Math.max(0, p[1])];
+    }
+    tell(at(key), 'NON_FINITE_VALUE', `must be a number or [min, max]; using [${dflt[0]}, ${dflt[1]}].`);
+    return [dflt[0], dflt[1]];
+  };
+  const images = TEXTURE_SLOTS.some((k) => m[k] != null);
   const texture = m.texture == null || m.texture === 'none' || m.texture === 'solid' ? null : m.texture;
   const procedural = texture !== null && !images;
 
@@ -191,6 +208,14 @@ export function normalizeMaterial(desc = {}, report = null) {
     dispersion: num('dispersion', transmission > 0.1 ? 0.025 : 0, 0, Infinity),
     absorption: color('absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]),
 
+    sheenColor: reflectance('sheenColor', [0, 0, 0]),
+    sheenRoughness: num('sheenRoughness', 0),
+    iridescence: num('iridescence', 0),
+    iridescenceIor: num('iridescenceIor', 1.3, 1, Infinity),
+    iridescenceThicknessRange: rangePair('iridescenceThicknessRange', [100, 400]),
+    specularFactor: num('specularFactor', 1),
+    specularColor: color('specularColor', [1, 1, 1]),
+
     texture,
     baseColorTexture: m.baseColorTexture ?? null,
     normalTexture: m.normalTexture ?? null,
@@ -198,6 +223,13 @@ export function normalizeMaterial(desc = {}, report = null) {
     occlusionTexture: m.occlusionTexture ?? null,
     emissiveTexture: m.emissiveTexture ?? null,
     transmissionTexture: m.transmissionTexture ?? null,
+    anisotropyTexture: m.anisotropyTexture ?? null,
+    thicknessTexture: m.thicknessTexture ?? null,
+    clearcoatNormalTexture: m.clearcoatNormalTexture ?? null,
+    sheenColorTexture: m.sheenColorTexture ?? null,
+    sheenRoughnessTexture: m.sheenRoughnessTexture ?? null,
+    iridescenceTexture: m.iridescenceTexture ?? null,
+    iridescenceThicknessTexture: m.iridescenceThicknessTexture ?? null,
     uvScale: pair('uvScale', 1),
     uvOffset: pair('uvOffset', 0),
     uvRotation: num('uvRotation', 0, -Infinity, Infinity),

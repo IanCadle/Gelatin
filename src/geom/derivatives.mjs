@@ -748,7 +748,7 @@ const complete = (mesh) => (mesh.normals && mesh.uvs && mesh.attributes && mesh.
 
 /**
  * Join meshes into one. A second UV set, vertex colours and joints are kept when any of them has
- * them; morph targets are not.
+ * them; morph targets are merged when every input mesh has matching morph target counts and names.
  * @param {Array<object>} meshes
  */
 export function mergeMeshes(meshes) {
@@ -757,16 +757,42 @@ export function mergeMeshes(meshes) {
   if (valid.some((m) => m.uvs1)) lists.uvs1 = 2;
   if (valid.some((m) => m.colors)) lists.colors = valid.some((m) => m.colors?.length === (m.positions.length / 3) * 4) ? 4 : 3;
   if (valid.some((m) => m.joints)) lists.joints = lists.weights = 4;
-  if (valid.some((m) => m.morphTargets?.length)) {
-    warnOnce('mergeMeshes: a merged mesh has no morph targets, so they are dropped. Keep meshes that morph apart.');
-  }
   if (valid.some((m) => (m.topology ?? 'triangle-list') !== 'triangle-list')) {
     throw new TypeError('mergeMeshes: only meshes made of triangles can be merged, not points or lines');
+  }
+
+  const anyMorph = valid.some((m) => m.morphTargets?.length > 0);
+  const targetCount = valid[0]?.morphTargets?.length ?? 0;
+  let canMergeMorphs = anyMorph && targetCount > 0 && valid.every((m) => m.morphTargets?.length === targetCount);
+  if (canMergeMorphs) {
+    for (let ti = 0; ti < targetCount; ti++) {
+      const refName = valid[0].morphTargets[ti]?.name;
+      if (refName !== undefined && valid.some((m) => m.morphTargets[ti]?.name !== undefined && m.morphTargets[ti].name !== refName)) {
+        canMergeMorphs = false;
+        break;
+      }
+    }
+  }
+  if (anyMorph && !canMergeMorphs) {
+    warnOnce('mergeMeshes: meshes have mismatched morph targets, so they are dropped. Give every merged mesh matching morph targets or keep them apart.');
   }
 
   const vertexCount = valid.reduce((sum, m) => sum + m.positions.length / 3, 0);
   const out = { positions: null, normals: null, uvs: null, attributes: null, indices: new Uint32Array(valid.reduce((sum, m) => sum + m.indices.length, 0)) };
   for (const [name, size] of Object.entries(lists)) out[name] = new (EXTRAS[name] ?? Float32Array)(vertexCount * size);
+
+  let morphTargets = null;
+  if (canMergeMorphs) {
+    morphTargets = Array.from({ length: targetCount }, (_, ti) => {
+      const name = valid.map((m) => m.morphTargets[ti]?.name).find((n) => n !== undefined);
+      const t = {};
+      if (name !== undefined) t.name = name;
+      if (valid.some((m) => m.morphTargets[ti]?.positions?.length)) t.positions = new Float32Array(vertexCount * 3);
+      if (valid.some((m) => m.morphTargets[ti]?.normals?.length)) t.normals = new Float32Array(vertexCount * 3);
+      if (valid.some((m) => m.morphTargets[ti]?.tangents?.length)) t.tangents = new Float32Array(vertexCount * 3);
+      return t;
+    });
+  }
 
   let first = 0, end = 0;
   for (const m of valid) {
@@ -778,10 +804,18 @@ export function mergeMeshes(meshes) {
         out[name][(first + v) * size + k] = k < from ? list[v * from + k] : Number(name === 'colors' || (name === 'weights' && k === 0));
       }
     }
+    if (morphTargets) {
+      for (let ti = 0; ti < targetCount; ti++) {
+        const src = m.morphTargets[ti], dst = morphTargets[ti];
+        if (dst.positions && src?.positions) dst.positions.set(src.positions.subarray ? src.positions.subarray(0, count * 3) : src.positions.slice(0, count * 3), first * 3);
+        if (dst.normals && src?.normals) dst.normals.set(src.normals.subarray ? src.normals.subarray(0, count * 3) : src.normals.slice(0, count * 3), first * 3);
+        if (dst.tangents && src?.tangents) dst.tangents.set(src.tangents.subarray ? src.tangents.subarray(0, count * 3) : src.tangents.slice(0, count * 3), first * 3);
+      }
+    }
     for (let i = 0; i < m.indices.length; i++) out.indices[end++] = m.indices[i] + first;
     first += count;
   }
-  return { ...out, bounds: computeBounds(out.positions), vertexCount, indexCount: end };
+  return { ...out, ...(morphTargets ? { morphTargets } : {}), bounds: computeBounds(out.positions), vertexCount, indexCount: end };
 }
 
 const lengthAt = (list, o) => Math.hypot(list[o], list[o + 1], list[o + 2]);

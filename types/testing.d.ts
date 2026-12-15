@@ -86,6 +86,8 @@ export interface OpenChromeOptions {
   width?: number;
   /** Viewport height in CSS pixels. Default `720`. */
   height?: number;
+  /** Device pixel ratio (`Emulation.setDeviceMetricsOverride` `deviceScaleFactor`) for HiDPI testing. Default `1`. */
+  dpr?: number;
   /** Disable vsync and frame-rate limiting (`--disable-gpu-vsync`, `--disable-frame-rate-limit`). Default `false`. */
   uncapped?: boolean;
   /** Enable `--enable-webgpu-developer-features` for unquantized timestamp queries. Default `false`. */

@@ -58,7 +58,7 @@ const PBR_CULLED_VS = `${V_COL}@vertex fn vs_pbr_mesh_culled(v:VertexInCol,@buil
   let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);
   let lc=vec3f(-v.position.z,0.0,v.position.x);
   let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);
-  return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1);
+  return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,xTan(n,v.tangent));
 }`;
 
 export const PBR_MESH_CULLED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_CULLED}${PBR_FS}${PBR_CULLED_VS}`;
@@ -147,7 +147,7 @@ export class InstanceCuller {
         entryPoint: 'vs_depth_culled',
         buffers: [
           { arrayStride: 48, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }, { shaderLocation: 3, offset: 32, format: 'float32x4' }] },
-          { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }] },
+          { arrayStride: 16, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }, { shaderLocation: 6, offset: 12, format: 'snorm8x4' }] },
         ],
       },
       primitive: { topology: 'triangle-list', cullMode: twoSided ? 'none' : 'back', frontFace: cw ? 'cw' : 'ccw' },
@@ -190,7 +190,7 @@ export class InstanceCuller {
         entryPoint: 'vs_pbr_mesh_culled',
         buffers: [
           { arrayStride: 48, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }, { shaderLocation: 3, offset: 32, format: 'float32x4' }] },
-          { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }] },
+          { arrayStride: 16, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }, { shaderLocation: 6, offset: 12, format: 'snorm8x4' }] },
         ],
       },
       fragment: {
@@ -335,6 +335,76 @@ export class InstanceCuller {
     pass.setBindGroup(0, this.cullBg);
     pass.dispatchWorkgroups(Math.ceil(this.totalInstances / 64), 1, 1);
     pass.end();
+  }
+
+  /** Encode indirect main opaque/cutout draw calls (with front-to-back sort under > 8 lights) plus non-culled items. */
+  drawMain(pass, { world, mainList, pipes, isDirect, depthWrite = true, useF2B = false, eye, rteOrigin, order, dists, consts, drawFallback }) {
+    const nonCulled = [];
+    const culledItems = new Set(this.batches.map((b) => b.item));
+    for (const it of mainList) if (!culledItems.has(it)) nonCulled.push(it);
+    pass.setVertexBuffer(0, world.vertexBuffer);
+    pass.setVertexBuffer(1, world.extraBuffer);
+    pass.setIndexBuffer(world.indexBuffer, 'uint32');
+    const nb = this.batches.length, traitsKey = pipes.traits;
+    if (useF2B && nb > 1) {
+      const ex = eye[0] + rteOrigin[0], ey = eye[1] + rteOrigin[1], ez = eye[2] + rteOrigin[2];
+      order.length = nb; dists.length = nb;
+      for (let bi = 0; bi < nb; bi++) {
+        order[bi] = bi;
+        const it = this.batches[bi].item, recs = it.r?.group?.records;
+        let best = 1e9;
+        if (recs && recs.length > 0 && recs.length <= 64) {
+          for (let k = 0; k < recs.length; k++) {
+            const rc = recs[k], c = rc.center;
+            const d = Math.hypot(c[0] - ex, c[1] - ey, c[2] - ez) + rc.radius * 0.5;
+            if (d < best) best = d;
+          }
+        } else if (it.r) {
+          const c = it.r.center;
+          best = Math.hypot(c[0] - ex, c[1] - ey, c[2] - ez) + it.r.radius * 0.5;
+        }
+        dists[bi] = best;
+      }
+      order.sort((a, b) => dists[a] - dists[b]);
+    }
+    let curPipe = null, n = 0;
+    for (let k = 0; k < nb; k++) {
+      const bi = useF2B && nb > 1 ? order[k] : k;
+      const b = this.batches[bi];
+      const p = this.getDrawPipeline(b.item.pipe, isDirect, consts, traitsKey, depthWrite)
+        ?? (!depthWrite ? this.getDrawPipeline(b.item.pipe, isDirect, consts, traitsKey, true) : null);
+      if (!p) continue;
+      if (p !== curPipe) { curPipe = p; pass.setPipeline(p); }
+      pass.setBindGroup(1, this.drawBg, [bi * 256]);
+      pass.drawIndexedIndirect(this.indirectArgsBuf, bi * 20);
+      n++;
+    }
+    if (nonCulled.length) n += drawFallback(pass, nonCulled, isDirect);
+    return n;
+  }
+
+  /** Encode indirect vertex-only opaque depth Z-prepass for culled batches. */
+  drawDepthPrepass(zEnc, depthView, world, mainSceneGroup) {
+    const nb = this.batches.length;
+    let hasOpaque = false;
+    for (let bi = 0; bi < nb; bi++) if (this.getDepthPipeline(this.batches[bi].item.pipe)) { hasOpaque = true; break; }
+    if (!hasOpaque) return 0;
+    const zp = zEnc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+    zp.setBindGroup(0, mainSceneGroup);
+    zp.setVertexBuffer(0, world.vertexBuffer);
+    zp.setVertexBuffer(1, world.extraBuffer);
+    zp.setIndexBuffer(world.indexBuffer, 'uint32');
+    let curP = null, zc = 0;
+    for (let bi = 0; bi < nb; bi++) {
+      const dp = this.getDepthPipeline(this.batches[bi].item.pipe);
+      if (!dp) continue;
+      if (dp !== curP) { curP = dp; zp.setPipeline(dp); }
+      zp.setBindGroup(1, this.drawBg, [bi * 256]);
+      zp.drawIndexedIndirect(this.indirectArgsBuf, bi * 20);
+      zc++;
+    }
+    zp.end();
+    return zc;
   }
 
   destroy() {

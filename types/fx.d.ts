@@ -8,7 +8,18 @@ import type { ColorInput, NumericArray, Vec3 } from './core.js';
 import type { WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
 
-export type ParticlePresetName = 'sparks' | 'fireflies' | 'fountain' | 'smoke' | 'aurora' | 'mist' | 'marineSnow';
+export type ParticlePresetName =
+  | 'sparks'
+  | 'fireflies'
+  | 'fountain'
+  | 'smoke'
+  | 'aurora'
+  | 'mist'
+  | 'marineSnow'
+  | 'rain'
+  | 'snow'
+  | 'embers'
+  | 'dust';
 export type ParticleBlendMode = 'additive' | 'alpha' | 'premultiplied';
 
 export interface ParticleSystemOptions {

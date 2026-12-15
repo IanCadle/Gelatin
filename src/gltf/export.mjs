@@ -483,6 +483,9 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const out = { index, ...extra };
     if (ref.texCoord) out.texCoord = ref.texCoord;
     const xfSrc = ref.uvTransform
+      ?? ((ref.uvOffset || ref.uvScale || ref.uvRotation !== undefined)
+        ? { offset: ref.uvOffset ?? [0, 0], scale: ref.uvScale ?? [1, 1], rotation: ref.uvRotation ?? 0 }
+        : null)
       ?? ref.extensions?.KHR_texture_transform
       ?? (inheritMaterialTransform ? { offset: m.uvOffset, scale: m.uvScale, rotation: m.uvRotation } : null);
     if (xfSrc) {
@@ -570,6 +573,50 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
     if (m.clearcoat > 0) extend('KHR_materials_clearcoat', { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness });
     if (m.unlit) extend('KHR_materials_unlit', {});
+    const sheenCol = desc.sheenColor ?? m.sheenColor;
+    const sheenRgh = desc.sheenRoughness ?? m.sheenRoughness;
+    if ((Array.isArray(sheenCol) && sheenCol.some((c) => c > 0)) || (sheenRgh > 0) || desc.sheenColorTexture || desc.sheenRoughnessTexture) {
+      const sh = {
+        ...(Array.isArray(sheenCol) ? { sheenColorFactor: [...sheenCol] } : {}),
+        ...(sheenRgh !== undefined ? { sheenRoughnessFactor: sheenRgh } : {}),
+      };
+      const scT = textureSlot(desc.sheenColorTexture ?? m.sheenColorTexture, m, {}, false);
+      const srT = textureSlot(desc.sheenRoughnessTexture ?? m.sheenRoughnessTexture, m, {}, false);
+      if (scT) sh.sheenColorTexture = scT;
+      if (srT) sh.sheenRoughnessTexture = srT;
+      extend('KHR_materials_sheen', sh);
+    }
+    const iridVal = desc.iridescence ?? m.iridescence;
+    if ((iridVal > 0) || desc.iridescenceTexture || desc.iridescenceThicknessTexture) {
+      const ir = {
+        iridescenceFactor: iridVal ?? 0,
+        ...(desc.iridescenceIor !== undefined || m.iridescenceIor !== undefined ? { iridescenceIor: desc.iridescenceIor ?? m.iridescenceIor } : {}),
+      };
+      const tr = desc.iridescenceThicknessRange ?? m.iridescenceThicknessRange;
+      if (Array.isArray(tr) && tr.length === 2) {
+        ir.iridescenceThicknessMinimum = tr[0];
+        ir.iridescenceThicknessMaximum = tr[1];
+      }
+      const iT = textureSlot(desc.iridescenceTexture ?? m.iridescenceTexture, m, {}, false);
+      const itT = textureSlot(desc.iridescenceThicknessTexture ?? m.iridescenceThicknessTexture, m, {}, false);
+      if (iT) ir.iridescenceTexture = iT;
+      if (itT) ir.iridescenceThicknessTexture = itT;
+      extend('KHR_materials_iridescence', ir);
+    }
+    const specFac = desc.specularFactor ?? m.specularFactor;
+    const specCol = desc.specularColor ?? m.specularColor;
+    if ((specFac !== undefined && specFac !== 1) || (Array.isArray(specCol) && specCol.some((c) => c !== 1))) {
+      extend('KHR_materials_specular', {
+        ...(specFac !== undefined ? { specularFactor: specFac } : {}),
+        ...(Array.isArray(specCol) ? { specularColorFactor: [...specCol] } : {}),
+      });
+    }
+    const anisoTex = textureSlot(desc.anisotropyTexture ?? m.anisotropyTexture, m, {}, false);
+    if (anisoTex) (extensions.KHR_materials_anisotropy ??= { anisotropyStrength: Math.abs(m.anisotropy), anisotropyRotation: m.anisoAngle }).anisotropyTexture = anisoTex;
+    const thickTex = textureSlot(desc.thicknessTexture ?? m.thicknessTexture, m, {}, false);
+    if (thickTex) (extensions.KHR_materials_volume ??= { thicknessFactor: m.thickness }).thicknessTexture = thickTex;
+    const ccNormTex = textureSlot(desc.clearcoatNormalTexture ?? m.clearcoatNormalTexture, m, {}, false);
+    if (ccNormTex) (extensions.KHR_materials_clearcoat ??= { clearcoatFactor: m.clearcoat, clearcoatRoughnessFactor: m.clearcoatRoughness }).clearcoatNormalTexture = ccNormTex;
     for (const [key, value] of Object.entries(desc.extensions ?? {})) {
       const kept = keptExtension(value, m);
       if (extensions[key]) Object.assign(extensions[key], kept);

@@ -556,3 +556,63 @@ await oceanViewer.setOceanIfft({ size: 256, windSpeed: 10, choppiness: 1.35, swe
 await oceanViewer.bakeShoreBathymetry((x, z) => 2.4 * Math.exp(-(x * x + z * z) / 220) - 4, { extent: 160, resolution: 128, waterLevel: 0 });
 await oceanViewer.flyTo({ eye: [14, 5, 18], target: [0, 0.5, 0], fovDeg: 45 }, { duration: 0.08, easing: 'cubicInOut' });
 ```
+
+### 36. Procedural multi-character skinned and morphed animation
+Register each skeleton via `scene.addSkin(skeleton)` so its `skinIndex` is assigned automatically, and pass `targets` / `morphTarget` to `createAnimationMixer()` so `mixer.update(dt, viewer)` uploads both skinning matrices and morph weights.
+```js
+import { createScene, cylinder, mountViewer } from '@gelatin/engine';
+import { createAnimationClip, createAnimationMixer, createSkeleton } from '@gelatin/engine/anim';
+const base = cylinder(0.18, 0.14, 1.4, 12);
+const vc = base.positions.length / 3;
+const joints = new Uint16Array(vc * 4), weights = new Float32Array(vc * 4);
+const flare = new Float32Array(base.positions.length);
+for (let i = 0; i < vc; i++) {
+  const t = Math.max(0, Math.min(1, (base.positions[i * 3 + 1] + 0.7) / 1.4));
+  joints[i * 4] = 0; joints[i * 4 + 1] = 1; weights[i * 4] = 1 - t; weights[i * 4 + 1] = t;
+  flare[i * 3] = base.positions[i * 3] * t * 0.45; flare[i * 3 + 2] = base.positions[i * 3 + 2] * t * 0.45;
+}
+const mesh = { ...base, joints, weights, morphTargets: [{ positions: flare }] };
+const arena = createScene({ preset: 'studio' });
+const rigs = [0, 1].map((i) => {
+  const skel = createSkeleton([{ name: 'root', parent: -1, pos: [0, -0.7, 0] }, { name: 'upper', parent: 0, pos: [0, 0.7, 0] }]);
+  const skinIndex = arena.addSkin(skel);
+  const id = `char-${i}`;
+  const entry = arena.add(id, mesh, { id: `armor-${i}`, color: i ? '#3a86ff' : '#e76f51', roughness: 0.35 }, { pos: [i * 1.2 - 0.6, 0.7, 0], skinIndex, morphWeights: [0] });
+  const clip = createAnimationClip('sway', [
+    { target: 'upper', path: 'rotation', times: [0, 0.5, 1], values: [0, 0, 0, 1, 0, 0, Math.sin(0.25), Math.cos(0.25), 0, 0, 0, 1] },
+    { target: id, path: 'weights', times: [0, 0.5, 1], values: [0, 1, 0] },
+  ]);
+  const mixer = createAnimationMixer({ skeleton: skel, targets: [entry], morphTarget: entry });
+  mixer.addClip(clip); mixer.play('sway');
+  return mixer;
+});
+await mountViewer('#stage', arena, { autoFrame: true, onTick: (dt, _t, v) => rigs.forEach((m) => m.update(dt, v)) });
+```
+
+### 37. Textured alpha-cutout wind-swept instanced foliage
+`alphaMode: 'MASK'` with `alphaCutoff: 0.5` and `doubleSided: true` casts serrated leaf-shaped shadows on both regular meshes and `addScatter` layers (`castShadow: true` by default).
+```js
+import { createScene, mountViewer, packCompactScatterFlat, plane } from '@gelatin/engine';
+const rgba = new Uint8Array(32 * 32 * 4);
+for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+  const u = (x / 31) * 2 - 1, v = (y / 31) * 2 - 1, inside = u * u * 2.4 + v * v < 0.72;
+  const o = (y * 32 + x) * 4;
+  rgba[o] = 58; rgba[o + 1] = 132; rgba[o + 2] = 52; rgba[o + 3] = inside ? 255 : 0;
+}
+const leafTex = { rgba, width: 32, height: 32 };
+const leafCard = plane(0.45, 0.55);
+const forest = createScene({ preset: 'outdoor', windSpeed: 4.5, fogDensity: 0.0008 });
+forest.add('ground', plane(20, 20), { id: 'soil', color: '#4d4638', roughness: 0.95 }, { isGround: true });
+const count = 200, positions = new Float32Array(count * 3), scales = new Float32Array(count), rotY = new Float32Array(count), bends = new Float32Array(count), seeds = new Float32Array(count);
+for (let i = 0; i < count; i++) {
+  positions[i * 3] = ((i % 20) - 10) * 0.6; positions[i * 3 + 1] = 0.28; positions[i * 3 + 2] = (Math.floor(i / 20) - 5) * 0.6;
+  scales[i] = 0.8 + (i % 5) * 0.1; rotY[i] = i * 0.7; bends[i] = 0.35; seeds[i] = (i * 0.618) % 1;
+}
+const records = packCompactScatterFlat({ count, positions, scales, rotY, bends, seeds });
+forest.addScatter(
+  'foliage', leafCard,
+  { id: 'leaf', color: '#ffffff', baseColorTexture: leafTex, alphaMode: 'MASK', alphaCutoff: 0.5, doubleSided: true, roughness: 0.65, sss: 0.45, wind: 0.35 },
+  records, count, { castShadow: true, maxDistance: 80 },
+);
+await mountViewer('#stage', forest, { autoFrame: true });
+```

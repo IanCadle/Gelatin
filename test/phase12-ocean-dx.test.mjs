@@ -7,9 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { install, canvas, log, devices, makeDevice, memory } from './helpers/fake-gpu.mjs';
 import { createScene, geom } from '../src/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
-import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, buildLeanDirectPbrWgsl, traitBits } from '../src/gpu/pbr-include.mjs';
+import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, buildLeanDirectPbrWgsl, traitBits, materialTraits } from '../src/gpu/pbr-include.mjs';
 import { PBR_MESH_WGSL } from '../src/gpu/shaders-core.mjs';
-import { WATER_WGSL } from '../src/gpu/trans-shaders.mjs';
+import { WATER_WGSL, GLASS_WGSL } from '../src/gpu/trans-shaders.mjs';
+import { packMaterialGpu, packMaterialExt, MAT_EXT_BYTES, MAT_EXT_FLOATS } from '../src/gpu/material-pack.mjs';
+import { normalizeMaterial } from '../src/core/material.mjs';
 import { COMPOSITE_AGX_WGSL } from '../src/gpu/post-shaders.mjs';
 import {
   OceanIfftSimulation,
@@ -718,6 +720,172 @@ test('Pipelines.get() compiles _c compute descriptors via createComputePipeline 
   assert.equal(computeCalls, 2, 'bCsDn and bCsUp use createComputePipeline');
   assert.equal(renderCalls, 0, 'createRenderPipeline not called for compute bloom pipelines');
   assert.equal(r._pipes.use('bCsDn'), pDn, 'subsequent Pipes.use() returns cached compute pipeline');
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('Wave 12 P0: 4x MSAA -> setTAA(true) recreates 1x depth BEFORE _bind() and viewport/scissor clamps strictly to target bounds', async () => {
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 4, taa: false, ssao: false, ssgi: false, shadows: false });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const sc = createScene({ preset: 'studio', bloomStrength: 0, vignette: 0 });
+  sc.add('hero', geom.sphere(0.6), { color: '#d84' });
+  await r.setScene(sc);
+  r.render(CAMERA_ABOVE, 0.05, { force: true });
+  assert.equal(r.getMsaaCount(), 4);
+  assert.equal(r._rt.d.d.sampleCount, 4, 'initial depth target is 4x MSAA');
+
+  const dev = r.device;
+  const boundDepthSamples = [];
+  const origBG = dev.createBindGroup.bind(dev);
+  dev.createBindGroup = (desc) => {
+    for (const e of desc.entries ?? []) {
+      const tex = e.resource?.tex;
+      if (tex?.format === 'depth32float') boundDepthSamples.push(tex.d?.sampleCount ?? 1);
+    }
+    return origBG(desc);
+  };
+
+  r.setTAA(true);
+  r.render(CAMERA_ABOVE, 0.1, { force: true });
+  assert.equal(r.getMsaaCount(), 1, 'setTAA(true) automatically drops MSAA to 1x');
+  assert.equal(r._rt.d.d.sampleCount ?? 1, 1, 'depth target recreated as 1x BEFORE bind groups');
+  assert.ok(boundDepthSamples.length > 0, 'depth texture bound into post/TAA bind groups after setTAA(true)');
+  assert.ok(boundDepthSamples.every((s) => s === 1), `every depth view bound after setTAA(true) must be 1x (got [${boundDepthSamples}])`);
+
+  // Out-of-bounds viewport/scissor must clamp cleanly to target (160x90) without OOB WebGPU validation errors
+  const viewports = [];
+  const scissors = [];
+  const origEnc = dev.createCommandEncoder.bind(dev);
+  dev.createCommandEncoder = () => {
+    const enc = origEnc();
+    const origBRP = enc.beginRenderPass.bind(enc);
+    enc.beginRenderPass = (d) => {
+      const p = origBRP(d);
+      return new Proxy(p, {
+        get(t, k) {
+          if (k === 'setViewport') return (...a) => { viewports.push(a); return t.setViewport?.(...a); };
+          if (k === 'setScissorRect') return (...a) => { scissors.push(a); return t.setScissorRect?.(...a); };
+          return t[k];
+        },
+      });
+    };
+    return enc;
+  };
+  r.render(CAMERA_ABOVE, 0.15, { force: true, viewport: [150, 80, 100, 100] });
+  r.render(CAMERA_ABOVE, 0.2, { force: true, viewport: [0, 0, 1, 1] });
+  assert.ok(scissors.length > 0, 'setScissorRect called on viewport renders');
+  for (const [x, y, w, h] of scissors) {
+    assert.ok(x >= 0 && y >= 0 && w >= 1 && h >= 1 && x + w <= 160 && y + h <= 90, `scissor [${x},${y},${w},${h}] must fit inside 160x90`);
+  }
+  for (const [x, y, w, h] of viewports) {
+    assert.ok(x >= 0 && y >= 0 && w >= 1 && h >= 1 && x + w <= 160 && y + h <= 90, `viewport [${x},${y},${w},${h}] must fit inside 160x90`);
+  }
+  r.dispose();
+  assert.deepEqual(log.errors, []);
+});
+
+test('Wave 12 P0/P1/P2: WebGPU per-slot UV transforms, sheen, iridescence, anisotropyTexture, thicknessTexture, vertex TANGENT & glass bleed guard', async () => {
+  // 1. MAT_EXT_BYTES = 224 (56 floats), per-slot UV transforms, sheen, iridescence & thin-walled thickness=0
+  assert.equal(MAT_EXT_FLOATS, 56);
+  assert.equal(MAT_EXT_BYTES, 224);
+  const thinGlass = normalizeMaterial({ id: 'thin', layer: 'glass', transmission: 1, thickness: 0, ior: 1.5 });
+  const gpuGlass = packMaterialGpu(thinGlass, new Float32Array(40));
+  assert.equal(gpuGlass[29], 0, 'thin-walled glTF glass preserves thickness === 0 (never clamped up to 0.001)');
+
+  const chairMat = normalizeMaterial({
+    id: 'chair',
+    color: [0.8, 0.4, 0.2],
+    baseColorTexture: { rgba: new Uint8Array([255, 255, 255, 255]), width: 1, height: 1, uvScale: [7, 7], uvOffset: [0.1, 0.2] },
+    normalTexture: { rgba: new Uint8Array([128, 128, 255, 255]), width: 1, height: 1, uvScale: [2, 2], uvRotation: Math.PI / 2 },
+    occlusionTexture: { rgba: new Uint8Array([200, 200, 200, 255]), width: 1, height: 1, uvScale: [1, 1] },
+    sheenColor: [0.9, 0.5, 0.3],
+    sheenRoughness: 0.65,
+    iridescence: 0.85,
+    iridescenceIor: 1.45,
+    iridescenceThicknessRange: [140, 520],
+  });
+  const gpuChair = packMaterialGpu(chairMat, new Float32Array(40));
+  const extChair = packMaterialExt(chairMat, new Float32Array(MAT_EXT_FLOATS));
+  assert.ok(Math.abs(gpuChair[26] - 0.85) < 1e-6, 'packMaterialGpu packs iridescence in slot +26');
+  assert.ok(Math.abs(gpuChair[27] - 0.9) < 1e-6, 'packMaterialGpu packs max sheenColor in slot +27');
+  assert.ok((extChair[7] & 65536) !== 0, 'packMaterialExt sets bit 16 when per-slot UV transforms diverge');
+  assert.deepEqual([...extChair.slice(0, 4)].map((v) => Number(v.toFixed(4))), [0.1, 0.2, 7, 7], 'slot 0 baseColor UV transform');
+  assert.deepEqual([...extChair.slice(8, 12)].map((v) => Number(v.toFixed(4))), [0, 0, 2, 2], 'slot 1 normal UV transform');
+  assert.ok(Math.abs(extChair[12]) < 1e-5 && Math.abs(extChair[13] - 1) < 1e-5, 'slot 1 normal UV rotation cos/sin');
+  assert.deepEqual([...extChair.slice(24, 28)].map((v) => Number(v.toFixed(4))), [0, 0, 1, 1], 'slot 3 occlusion UV transform');
+  assert.deepEqual([...extChair.slice(48, 52)].map((v) => Number(v.toFixed(4))), [0.9, 0.5, 0.3, 0.65], 'sheenColor + sheenRoughness');
+  assert.deepEqual([...extChair.slice(52, 56)].map((v) => Number(v.toFixed(4))), [0.85, 1.45, 140, 520], 'iridescence + ior + thicknessRange');
+
+  // materialTraits keeps COAT clearcoat-only and isolates sheen/iridescence/per-slot-UV/aniso/thickness behind KHR_EXT
+  const clearcoatOnly = packMaterialGpu(normalizeMaterial({ id: 'cc', clearcoat: 0.8 }), new Float32Array(40));
+  const iridOnly = packMaterialGpu(normalizeMaterial({ id: 'ir', iridescence: 0.7 }), new Float32Array(40));
+  const sheenOnly = packMaterialGpu(normalizeMaterial({ id: 'sh', sheenColor: [0.5, 0.2, 0.1], sheenRoughness: 0.5 }), new Float32Array(40));
+  const COAT_BIT = traitBits({ COAT: true });
+  const KHR_BIT = traitBits({ KHR_EXT: true });
+  assert.ok((materialTraits(clearcoatOnly, 0) & COAT_BIT) !== 0 && (materialTraits(clearcoatOnly, 0) & KHR_BIT) === 0, 'clearcoat-only sets COAT without turning on KHR_EXT');
+  assert.ok((materialTraits(iridOnly, 0) & KHR_BIT) !== 0 && (materialTraits(iridOnly, 0) & COAT_BIT) === 0, 'iridescence sets KHR_EXT without bloating COAT');
+  assert.ok((materialTraits(sheenOnly, 0) & KHR_BIT) !== 0 && (materialTraits(sheenOnly, 0) & COAT_BIT) === 0, 'sheen sets KHR_EXT without bloating COAT');
+  assert.ok((materialTraits(clearcoatOnly, 0, false, extChair, 0) & KHR_BIT) !== 0, 'diverging per-slot UV transform sets KHR_EXT');
+
+  // 2. Shader parity: Charlie sheen, Belcour-Barla iridescence, per-slot UV, anisotropyTexture, vertex tangent, early alphaCutoff discard & glass bleed guard
+  for (const sym of ['fn evalIrid(', 'fn dCh(', 'fn vSh(', 'fn eSh(', 'fn matSlotUv(', 'fn xTan(', 'worldTan', '1048576u', 'G4_KHR_EXT', 'fn cutKill(']) {
+    assert.ok(PBR_MESH_WGSL.includes(sym), `PBR_MESH_WGSL includes ${sym}`);
+  }
+  assert.ok(
+    PBR_MESH_WGSL.indexOf('if(cutKill(holes,xF,m.optics.w,alpha,i.clip.xy)){discard;}') < PBR_MESH_WGSL.indexOf('no=sampNO(mf,lu,tB,tB,tB);'),
+    'evalPbrCore executes early alphaCutoff discard BEFORE sampNO normal/ORM fetches',
+  );
+  for (const sym of ['wScale', 'evalIrid(', '2097152u', 'fn gDepOk(', 'sd0+0.005', 'G4_KHR_EXT']) {
+    assert.ok(GLASS_WGSL.includes(sym), `GLASS_WGSL includes ${sym}`);
+  }
+
+  // 2b. Plain clearcoat + glass scene (zero KHR extensions/tangents) compiles with G4_KHR_EXT=0 on BOTH vertex & fragment + glass!
+  install();
+  const rLean = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false });
+  await rLean.init(canvas(160, 90), { width: 160, height: 90 });
+  const scCoat = createScene({ preset: 'coastal', bloomStrength: 0.2 });
+  scCoat.add('wetRoad', geom.bevelBox(2, 0.2, 2, 0), { id: 'wet', color: '#333', clearcoat: 0.9 });
+  scCoat.add('pane', geom.bevelBox(1, 1, 0.05, 0), { id: 'gl', layer: 'glass', transmission: 0.9, thickness: 0.1 }, { pos: [0, 1, 0] });
+  const seenConsts = [];
+  const origRPA = rLean.device.createRenderPipelineAsync.bind(rLean.device);
+  rLean.device.createRenderPipelineAsync = (d) => {
+    if (d.fragment?.constants) seenConsts.push({ vs: d.vertex?.entryPoint, vc: d.vertex?.constants, fs: d.fragment.entryPoint, fc: d.fragment.constants });
+    return origRPA(d);
+  };
+  await rLean.setScene(scCoat);
+  await rLean.whenTexturesReady();
+  assert.equal(rLean._world.traits & KHR_BIT, 0, 'clearcoat+glass scene without KHR extensions keeps KHR_EXT=0');
+  const pbrC = seenConsts.find((c) => c.fs === 'fs_pbr');
+  const glassC = seenConsts.find((c) => c.fs === 'fs_glass_front');
+  assert.ok(pbrC && pbrC.fc.G4_KHR_EXT === 0 && pbrC.vc?.G4_KHR_EXT === 0, 'fs_pbr & vs_pbr_mesh specialize with G4_KHR_EXT=0');
+  assert.ok(glassC && glassC.fc.G4_KHR_EXT === 0, 'fs_glass_front specializes with G4_KHR_EXT=0');
+  rLean.dispose();
+
+  // 3. GpuScene EXTRA_BYTES = 16 packs snorm8x4 vertex TANGENT with handedness, and MaterialTextures sets bits 20/21 on 2-layer aux slots
+  install();
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, shadows: false });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const box = geom.bevelBox(1, 1, 1, 0);
+  const nv = box.positions.length / 3;
+  box.tangents = new Float32Array(nv * 4);
+  for (let i = 0; i < nv; i++) { box.tangents[i * 4] = 1; box.tangents[i * 4 + 1] = 0; box.tangents[i * 4 + 2] = 0; box.tangents[i * 4 + 3] = -1; }
+  const px = (rr, gg, bb, aa = 255) => ({ rgba: new Uint8Array([rr, gg, bb, aa]), width: 1, height: 1 });
+  const sc = createScene({ preset: 'studio', bloomStrength: 0, vignette: 0 });
+  sc.add('anisoBox', box, { id: 'anisoMat', color: '#ccc', anisotropy: 0.8, anisotropyTexture: px(255, 128, 255) });
+  sc.add('thickGlass', geom.sphere(0.4), { id: 'glassMat', layer: 'glass', transmission: 1, thickness: 0.3, thicknessTexture: px(0, 200, 0), iridescence: 0.9 }, { pos: [2, 0, 0], scale: [3, 3, 3] });
+  await r.setScene(sc);
+  await r.whenTexturesReady();
+  r.render(CAMERA_ABOVE, 0.1, { force: true });
+
+  const extra = new Int8Array(r._world.extraBuffer.mem.buffer);
+  assert.equal(extra[12], 127, 'vertex 0 tangent.x = +1 packed as snorm8 127');
+  assert.equal(extra[15], -127, 'vertex 0 tangent.w = -1 handedness packed as snorm8 -127');
+  const matsF32 = r._world.materials.f32;
+  const anisoFlags = matsF32[0 * 40 + 39];
+  const glassFlags = matsF32[1 * 40 + 39];
+  assert.ok((anisoFlags & 1048576) !== 0, `anisotropyTexture sets flag bit 20 (got ${anisoFlags})`);
+  assert.ok((glassFlags & 2097152) !== 0, `thicknessTexture sets flag bit 21 (got ${glassFlags})`);
   r.dispose();
   assert.deepEqual(log.errors, []);
 });

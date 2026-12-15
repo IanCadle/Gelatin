@@ -164,7 +164,7 @@ var<workgroup>nrmTile:array<vec4f,256>;
 fn loadN(p:vec2i,mx:vec2i)->vec4f{let xy=textureLoad(srcNorm,min(p,mx),0).xy*2.0-1.0;return vec4f(xy,sqrt(max(1.0-dot(xy,xy),0.0025)),1.0);}
 fn vmfRough(baseRough:f32,avgN:vec3f)->f32{
   let r=clamp(length(avgN),0.001,1.0);
-  if(r>=0.9995){return clamp(baseRough,0.04,1.0);}
+  if(r>=0.9995){return baseRough;}
   let kappa=(3.0*r-r*r*r)/max(1.0-r*r,1e-4);
   let variance=0.25/max(kappa,1e-4);
   let a=baseRough*baseRough;
@@ -212,11 +212,13 @@ fn vmfRough(baseRough:f32,avgN:vec3f)->f32{
 // - Does NOT linearize sRGB inputs (albedoArray uses viewFormats:['rgba8unorm-srgb'] hardware sRGB decode -> eliminates dark banding!)
 // - flag & 1: input is LINEAR and target is sRGB-viewed albedoArray -> encode linearToSrgb
 // - flag & 2: pack ORM (R=occ if flag&4 else 1, G=rough, B=metal, A=trans if flag&16 else 1)
+// - flag & 32: pack aux layer (RGB=aniso if flag&64 else (1,0.5,1), A=thick.g if flag&128 else 1)
 export const EXT_PACK_WGSL = `struct EP{sz:u32,fl:u32,p0:u32,p1:u32};@group(0)@binding(0)var<uniform>u:EP;@group(0)@binding(1)var aT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sp:sampler;@group(0)@binding(4)var dT:texture_storage_2d<rgba8unorm,write>;@group(0)@binding(5)var cT:texture_2d<f32>;
 fn lin2srgb(c:vec3f)->vec3f{let x=clamp(c,vec3f(0.0),vec3f(1.0));return select(1.055*pow(max(x,vec3f(1e-6)),vec3f(1.0/2.4))-0.055,x*12.92,x<=vec3f(0.0031308));}
 @compute @workgroup_size(8,8,1)fn cs_ext_pack(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.sz||g.y>=u.sz){return;}let uv=(vec2f(g.xy)+0.5)/f32(u.sz);let a=textureSampleLevel(aT,sp,uv,0.0);var o=a;
 if((u.fl&1u)!=0u){o=vec4f(lin2srgb(a.rgb),a.a);}
-if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(1.0,b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}textureStore(dT,vec2i(g.xy),o);}`;
+if((u.fl&2u)!=0u){let b=textureSampleLevel(bT,sp,uv,0.0);let tr=select(1.0,textureSampleLevel(cT,sp,uv,0.0).r,(u.fl&16u)!=0u);o=vec4f(select(1.0,b.r,(u.fl&4u)!=0u),a.g,a.b,tr);}
+if((u.fl&32u)!=0u){let an=select(vec3f(1.0,0.5,1.0),a.rgb,(u.fl&64u)!=0u);let th=select(1.0,textureSampleLevel(bT,sp,uv,0.0).g,(u.fl&128u)!=0u);o=vec4f(an,th);}textureStore(dT,vec2i(g.xy),o);}`;
 
 // Texture creation helpers enforcing WebGPU 1.0 legality:
 // - Albedo: rgba8unorm + viewFormats:['rgba8unorm-srgb'], sampling view specifies usage: GPUTextureUsage.TEXTURE_BINDING
@@ -575,8 +577,8 @@ export async function bakeHoistedMaterial(device, fieldGraphOrMat, opts = {}) {
   return bakeProceduralMaterialArrays(device, [mat], { size: opts.size ?? 512, layers: [], tileSizeMetres: opts.tileSizeMetres ?? 1.0 });
 }
 
-// External pack flags: 0 = pass-through sRGB; 1 = linear->sRGB; 2 = ORM; 6 = ORM+occ; 18 = ORM+trans; 22 = ORM+occ+trans.
-const EXT_FLAGS = [0, 1, 2, 6, 18, 22];
+// External pack flags: 0 = pass-through sRGB; 1 = linear->sRGB; 2 = ORM; 6 = ORM+occ; 18 = ORM+trans; 22 = ORM+occ+trans; 96 = aniso; 160 = thick; 224 = aniso+thick.
+const EXT_FLAGS = [0, 1, 2, 6, 18, 22, 96, 160, 224];
 
 function getExtCtx(device, baker) {
   if (baker._extCtx) return baker._extCtx;
@@ -655,7 +657,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const size = Math.max(64, Math.min(maxDim, opts.size | 0));
   const mipCount = Math.floor(Math.log2(size)) + 1;
 
-  const neededExt = extSpecs.reduce((a, s) => a + (s.hasEmissive ? 2 : 1), 0);
+  const neededExt = extSpecs.reduce((a, s) => a + (s.size ?? (s.hasEmissive || s.hasAux ? 2 : 1)), 0);
   const spare = Math.max(0, Math.min(opts.spareLayers ?? 0, maxLayers - (baseCount + neededExt)));
   let totalLayers = Math.max(1, baseCount + neededExt + spare);
   if (totalLayers > maxLayers) {
@@ -726,6 +728,14 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
         const emEncodeLin = Boolean(eT && (s.emissive?.srgb === false || eT.hardwareSrgb));
         pk(emEncodeLin ? 1 : 0, eT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1, true);
         albM.push([albedoArray, s.baseLayer + 1]);
+      }
+      if ((s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) {
+        const anT = upTex2D(device, s.aniso, temps, cache);
+        const thT = upTex2D(device, s.thick, temps, cache);
+        pk(anT && thT ? 8 : thT ? 7 : 6, anT?.view ?? ctx.wV, thT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + 1, false);
+        normJobs.push([ctx.nV, s.baseLayer + 1]);
+        nrmM.push([normalArray, s.baseLayer + 1]);
+        ormM.push([ormArray, normalArray, s.baseLayer + 1]);
       }
     }
     p.end();
