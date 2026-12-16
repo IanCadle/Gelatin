@@ -63,7 +63,7 @@ const SETTINGS = /* @__PURE__ */ (() => {
   return {
     setScene: { autoFrame: ANYTHING, padding: numberFrom(0.01) }, pickAt: { space }, project: { space, view }, inspect: { samplePixels: ANYTHING },
     setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: ANYTHING, size: ANYTHING }, drawLines: { color: ANYTHING, closed: ANYTHING, pairs: ANYTHING },
-    renderToTexture: { width: pixels, height: pixels, texture: ANYTHING }, advance: { maxStep: numberFrom(0), waitGpu: ANYTHING, resumeRealtime: ANYTHING },
+    renderToTexture: { width: pixels, height: pixels, texture: ANYTHING, format: ANYTHING, mipmaps: ANYTHING, clipPlane: ANYTHING, excludeIds: ANYTHING, gpuTexture: ANYTHING }, advance: { maxStep: numberFrom(0), waitGpu: ANYTHING, resumeRealtime: ANYTHING },
     capturePNG: { width: pixels, height: pixels, aov: ANYTHING, useSoftware: ANYTHING }, setViews: { rect: ANYTHING, camera: ANYTHING },
     flyTo: { duration: numberFrom(0), easing: ANYTHING, saveHome: ANYTHING },
   };
@@ -520,10 +520,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       checkMaterial(patch, `updateMaterial("${ref}")`);
       return call('updateMaterial', false)(ref, patch);
     },
-    setUniform: call('setUniform', false),
-    setTexture: call('setTexture', false),
-    updateSkinMatrices: call('updateSkinMatrices', false),
-    updateMorphWeights: call('updateMorphWeights', false),
     updateLights(lights, changes) {
       if (typeof lights === 'number') readLight(changes, lights, note); else checkLights(lights);
       return call('updateLights')(lights, changes);
@@ -590,13 +586,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       handle.setEnvironment(patch);
       return renderer.environment ?? patch;
     },
-    setOceanIfft: later('setOceanIfft', null),
-    bakeShoreBathymetry: later('bakeShoreBathymetry', null),
-    getOceanDebugViews: ask('getOceanDebugViews', null),
-    setGI: later('setGI', null),
-    setVsm: later('setVsm', null),
-    setRvt: later('setRvt', null),
-    setPlanetAtmosphere: later('setPlanetAtmosphere', null),
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
       if (!found) return;
@@ -628,18 +617,20 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
     renderToTexture(pose, settings) {
       if (disposed) return null;
-      const { width = 512, height = 512, texture = null } = read('renderToTexture', settings);
+      const o = read('renderToTexture', settings), width = o.width ?? 512, height = o.height ?? 512;
       const state = new OrbitCameraController({ ...pose, onWarning: note }).getCameraState(width / height);
       dirty = true;
-      if (renderer.renderToTexture) return renderer.renderToTexture(state, elapsed, { width, height, texture });
+      if (renderer.renderToTexture) return renderer.renderToTexture(state, elapsed, { ...o, width, height });
       const r = softwarePicture(scene, state, { width, height, time: elapsed, environment: renderer.environment });
       return { rgba: r.rgba, width: r.width, height: r.height };
     },
 
     ...Object.fromEntries([
+      ...['setUniform', 'setTexture', 'setMaterialTextures', 'updateScatter', 'updateSkinMatrices', 'updateMorphWeights'].map((k) => [k, call(k, false)]),
+      ...['setOceanIfft', 'bakeShoreBathymetry', 'setGI', 'setVsm', 'setRvt', 'setPlanetAtmosphere'].map((k) => [k, later(k, null)]),
       ...['addComputePass', 'addRenderPass', 'addShadowPass', 'addPickPass'].map((k) => [k, call(k, null)]),
       ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'requestDepthResolve'].map((k) => [k, call(k)]),
-      ...[['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false], ['getFloatingOrigin', null], ['getWorldSubsystems', null]].map(([k, v]) => [k, ask(k, v)]),
+      ...[['getOceanDebugViews', null], ['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false], ['getFloatingOrigin', null], ['getWorldSubsystems', null]].map(([k, v]) => [k, ask(k, v)]),
     ]),
 
     async runGpuBenchmark(frameCount = 120) {

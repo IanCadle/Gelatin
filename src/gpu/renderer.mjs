@@ -12,9 +12,9 @@ import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 import { traitBits, traitConstants } from './pbr-include.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
-let hdrFrameMod = null, hdrFrameProm = null;
+let hdrFrameMod = null, hdrFrameProm = null, opsMod = null, opsProm = null;
 const loadHdrFrame = () => hdrFrameMod ? Promise.resolve(hdrFrameMod) : (hdrFrameProm ??= import('./hdr-frame.mjs').then((m) => (hdrFrameMod = m)));
-const ops = () => import('./renderer-ops.mjs');
+const ops = () => opsMod ? Promise.resolve(opsMod) : (opsProm ??= import('./renderer-ops.mjs').then((m) => (opsMod = m)));
 
 const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
 const HALTON_Y = [0.333333, 0.666667, 0.111111, 0.444444, 0.777778, 0.222222, 0.555556, 0.888889, 0.037037, 0.37037, 0.703704, 0.148148, 0.481481, 0.814815, 0.259259, 0.592593];
@@ -561,6 +561,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || s.aov !== 0 || (this.opts.environment != null && s.environment.bloomStrength > 0.001));
     const [baker] = await Promise.all([
       baking,
+      ops(),
       eagerHdr ? loadHdrFrame() : null,
       eagerHdr ? pipes._ensureDescribed('comp') : null,
       prewarm.length ? pipes.ensure([...new Set(prewarm)]) : Promise.resolve(),
@@ -721,6 +722,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _hasHdrRenderPass() {
     for (const p of this._passes.render.values()) if (!p.broken && !p.supportsDirect) return true;
+    for (const p of this._passes.compute.values()) if (!p.broken && (p.stage === 'postOpaque' || p.stage === 'postProcess' || p.needsOpaqueColor || p.needsVelocity)) return true;
     return false;
   }
 
@@ -842,6 +844,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   // Override SceneEdits helpers so calling addObject/etc. right after init() before setScene() lazily initializes empty world.
   addObject(object) { this._ensureWorld(); const ok = super.addObject(object); if (ok) this._syncSimpleFlags(); return ok; }
   updateMaterial(ref, patch) { const ok = super.updateMaterial(ref, patch); if (ok) this._syncSimpleFlags(); return ok; }
+  updateScatter(id, packedSubArray, recordOffset = 0) { return opsMod ? opsMod.runUpdateScatter(this._world, id, packedSubArray, recordOffset, warnOnce) : false; }
+  setMaterialTextures(ref, viewsMap) { return opsMod ? opsMod.runSetMaterialTextures(this._world, ref, viewsMap, warnOnce) : false; }
 
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); this.invalidateSunShadow(); }
   unregisterShadowBounds(id) { this._shadowBounds.delete(id); this.invalidateSunShadow(); }
@@ -968,69 +972,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   // --- custom passes ---
 
   _addPass(kind, idOrDesc, opts) {
-    const name = `add${kind[0].toUpperCase()}${kind.slice(1)}Pass`;
-    if (!this.initialized && !this._world && !this.deviceLost) throw new Error(`[Gelatin] ${name} before init`);
-    if (this.initialized) this._ensureWorld();
-    const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = this.device, l = this._pipes?.layouts;
-    if (!desc?.id || (kind !== 'pick' && !desc.wgsl)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
-    this._dropPass(kind, desc.id);
-    if (!l || this.deviceLost) {
-      const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
-      this._passes[kind].set(desc.id, waiting);
-      return waiting;
-    }
-    const stage = desc.stage === 'transparent' ? 'transparent' : 'postOpaque';
-    const supportsDirect = kind === 'render' && stage === 'postOpaque' && Boolean(desc.directFragmentEntry || desc.directWgsl);
-    if (kind === 'render' && !supportsDirect) this._ensureOptionalTargets(true);
-    const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
-    const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
-    let pipeline = desc.pipeline ?? null, directPipeline = null, directDescribed = null, own = null, module = null, problem = null, described = null;
-    if (desc.wgsl && !pipeline) {
-      d.pushErrorScope?.('validation');
-      module = d.createShaderModule({ code: desc.wgsl });
-      own = Array.isArray(desc.bindGroupLayoutEntries) ? d.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries }) : null;
-      const groups = [first, own].filter(Boolean), layout = groups.length ? d.createPipelineLayout({ bindGroupLayouts: groups }) : 'auto';
-      if (kind === 'compute') pipeline = d.createComputePipeline({ layout, compute: { module, entryPoint: desc.entryPoint ?? 'main' } });
-      else {
-        const blend = typeof desc.blend === 'string' ? BLEND[desc.blend] : desc.blend ?? undefined;
-        const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
-          : { depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite), depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal' };
-        const entry = { render: ['vs_main', 'fs_main'], shadow: ['vs_shadow', null], pick: ['vs_pick', 'fs_pick'] }[kind], fragment = desc.fragmentEntry ?? entry[1];
-        described = {
-          layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
-          ...(fragment ? { fragment: { module, entryPoint: fragment, targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', blend }] } } : {}),
-          primitive: { topology: desc.topology ?? 'triangle-list', cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
-          depthStencil: { format: kind === 'shadow' ? 'depth16unorm' : 'depth32float', ...depth },
-          // Transparent passes run at 1x over resolved depth/color for strict TBDR MSAA storeOp:'discard'!
-          ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' ? 1 : this._settings.msaa } } : {}),
-        };
-        pipeline = d.createRenderPipeline(described);
-        if (supportsDirect) {
-          const dMod = desc.directWgsl ? d.createShaderModule({ code: desc.directWgsl }) : module;
-          directDescribed = {
-            ...described,
-            vertex: { ...described.vertex, module: dMod },
-            fragment: { module: dMod, entryPoint: desc.directFragmentEntry ?? fragment, targets: [{ format: this.swapFormat, blend }] },
-          };
-          directPipeline = d.createRenderPipeline(directDescribed);
-        }
-      }
-      if (!own) try { own = pipeline.getBindGroupLayout(first ? 1 : 0); } catch { own = null; }
-      problem = shaderProblem(d, module);
-    }
-    const entry = {
-      id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++this._passCount, bindGroupLayout: own, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
-      includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
-      updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, shouldDispatch: desc.shouldDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
-      resources: desc.createResources?.({
-        device: d, queue: d.queue, pipeline, bindGroupLayout: own, frameUniformBuffer: this._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
-        mainSceneBindGroup: this._bg.mainScene, msaa: stage === 'transparent' ? 1 : this._settings.msaa, renderer: this,
-      }) ?? {},
-    };
-    problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
-    this._passes[kind].set(desc.id, entry);
-    if (kind === 'shadow') this.invalidateSunShadow();
-    return entry;
+    if (!opsMod) throw new Error(`[Gelatin] add${kind[0].toUpperCase()}${kind.slice(1)}Pass before init`);
+    return opsMod.runAddPass(this, kind, idOrDesc, opts, BLEND, shaderProblem);
   }
   addComputePass(idOrDesc, opts) { return this._addPass('compute', idOrDesc, opts); }
   addRenderPass(idOrDesc, opts) { return this._addPass('render', idOrDesc, opts); }
@@ -1040,7 +983,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _dropPass(kind, id) {
     const entry = this._passes[kind].get(id);
-    if (entry) { this._passes[kind].delete(id); freePass(entry); if (kind === 'shadow') this.invalidateSunShadow(); }
+    if (entry) {
+      this._passes[kind].delete(id);
+      if (entry.needsVelocity) this.requestMotionVectors(false);
+      if (entry.needsDepth) this.requestDepthResolve(false);
+      freePass(entry);
+      if (kind === 'shadow') this.invalidateSunShadow();
+    }
   }
   removePickPass(id) { this._dropPass('pick', id); }
   removeCustomPass(id) { for (const kind of KINDS) this._dropPass(kind, id); }
@@ -1320,26 +1269,6 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return calls;
   }
 
-  /** Synchronous 1x direct-tonemapped render straight into an offscreen renderToTexture target (Bug E2). */
-  _drawToRtt(enc, to, lists, opts, clearValue) {
-    if (!this._rttDepth || this._rttDepth.width !== to.width || this._rttDepth.height !== to.height) {
-      this._rttDepth?.destroy();
-      this._rttDepth = this._texture(to.width, to.height, 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT, 1);
-      this._rttDepthView = this._rttDepth.createView();
-    }
-    let calls = 0;
-    const solid = enc.beginRenderPass({
-      colorAttachments: [{ view: to.createView(), clearValue, loadOp: opts.clear === false ? 'load' : 'clear', storeOp: 'store' }],
-      depthStencilAttachment: { view: this._rttDepthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
-    });
-    solid.setBindGroup(0, this._bg.mainScene);
-    calls += this._draw(solid, lists.main, false, to.format);
-    const skyP = this._pipes.rtt('sky', to.format);
-    if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, this._bg.sky); solid.draw(3); calls++; }
-    solid.end();
-    return calls;
-  }
-
   /** Build or reuse a cached GPURenderBundle for static opaque or shadow draw lists (feature-detected). */
   _tryExecuteBundle(pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct) {
     if (typeof this.device.createRenderBundleEncoder !== 'function' || !items.length) return -1;
@@ -1510,23 +1439,15 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     };
     if (this._worldPasses && !this._aside) this._worldPasses.encodePreOpaque(enc, ctx);
     if (computes.length || custom.length) {
-      for (const c of computes) c.updateUniforms?.({ ...ctx, resources: c.resources });
-      for (const c of custom) c.updateUniforms?.({ ...ctx, resources: c.resources });
+      const mkCtx = opsMod?.makePassCtx ?? ((_r, base, ex) => ({ ...base, ...ex }));
+      for (const c of computes) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
+      for (const c of custom) c.updateUniforms?.(mkCtx(this, ctx, { resources: c.resources, pipeline: c.pipeline }));
     }
     for (const c of custom) w.traits |= c.desc.traits?.() ?? 0;
     if (pipes.traits !== w.traits) { pipes.traits = w.traits; this._invalidateBundles(); }
     let calls = 0, triangles = w.triangles;
 
-    for (const c of computes) {
-      const own = { ...ctx, resources: c.resources };
-      c.beforeDispatch?.(own);
-      if (c.shouldDispatch && !c.shouldDispatch(own)) continue;
-      const p = enc.beginComputePass(); p.setPipeline(c.pipeline);
-      (c.resources.bindGroups ?? [c.resources.bindGroup]).forEach((group, k) => { if (group) p.setBindGroup(k, group); });
-      if (c.dispatch) c.dispatch(p, own);
-      else p.dispatchWorkgroups(...(typeof c.workgroups === 'function' ? c.workgroups(own) : c.workgroups));
-      p.end();
-    }
+    if (computes.length && opsMod) calls += opsMod.runStageComputes(this, enc, 'preShadow', ctx);
     const sortLights = s.lights.length > MAX_UNIFORM_LIGHTS && pipes.use('cl');
     if (sortLights) {
       const lcKey = `${this._lightsVersion}:${s.lights.length}:${this._clusterZBias.toFixed(3)}:${this._clusterZFar.toFixed(2)}:${this._steadyViewProj[0].toFixed(4)},${this._steadyViewProj[5].toFixed(4)},${this._steadyViewProj[12].toFixed(3)},${this._steadyViewProj[13].toFixed(3)},${this._steadyViewProj[14].toFixed(3)}`;
@@ -1581,10 +1502,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
     for (let k = 0; k < this._localShadows; k++) calls += this._drawShadow(enc, 2 + k, this._localShadowSlices[k], ctx);
+    if (computes.length && opsMod) calls += opsMod.runStageComputes(this, enc, 'preOpaque', ctx);
 
     const ao = (s.ssao || s.ssgi) && smooth, ssr = this._has('ssr'), taa = this._has('taa') && !viewport;
     const worldDepth = Boolean(this._worldPasses?.needsDepth && !this._aside);
-    const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || this._depthRequests > 0 || this._motionRequests > 0 || this._visProviders.size > 0 || Boolean(this._preLightingHook) || Boolean(this._oceanIfft) || worldDepth;
+    const customNeedsOpq = computes.some((c) => c.needsOpaqueColor) || custom.some((c) => c.needsOpaqueColor);
+    const customNeedsDepth = computes.some((c) => c.needsDepth) || custom.some((c) => c.needsDepth);
+    const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || this._depthRequests > 0 || this._motionRequests > 0 || this._visProviders.size > 0 || Boolean(this._preLightingHook) || Boolean(this._oceanIfft) || worldDepth || customNeedsDepth;
     const drawCustom = (pass, stage, depthWrite, isDirect = false) => {
       let n = 0;
       for (const c of custom) {
@@ -1594,7 +1518,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         const tag = isDirect && c.directDescribed ? `passD ${c.serial}` : `pass ${c.serial}`;
         pass.setPipeline(c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP);
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
-        c.draw?.(pass, { ...ctx, pipeline: baseP, resources: c.resources }); n++;
+        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources }) : { ...ctx, pipeline: baseP, resources: c.resources }); n++;
       }
       return n;
     };
@@ -1608,7 +1532,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
     const clearValue = { r: 0, g: 0, b: 0, a: 0 };
     if (useDirectRtt) {
-      calls += this._drawToRtt(enc, rttTex, lists, opts, clearValue);
+      calls += opsMod.drawToRtt(this, enc, rttTex, lists, opts, clearValue);
     } else if (direct || !hdrFrameMod || !rt.h || !pipes.described.comp) {
       // Direct-to-swapchain fast path: skips rgba16float HDR target + composite pass (supports VisBuffer #102 & direct scatter P-12)!
       if (!direct && (!hdrFrameMod || !pipes.described.comp)) this._kickHdr(seeThrough);
@@ -1674,7 +1598,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     } else {
       const hdrRes = hdrFrameMod.renderHdrPath(this, {
         enc, lists, opts, viewport, eye, msaa, seeThrough, transWritesDepth, ao, ssr, taa, smooth, needsDepth,
-        useGpuCull, hasCustom: custom.length > 0, clearValue, ctx, worldDepth, drawCulledMain, wantZPrepass, drawCustom,
+        useGpuCull, hasCustom: custom.length > 0, customNeedsOpq, customNeedsDepth, clearValue, ctx, worldDepth, drawCulledMain, wantZPrepass, drawCustom,
       });
       calls += hdrRes.calls; triangles += hdrRes.triangles;
     }
@@ -1699,22 +1623,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return true;
   }
 
-  renderToTexture(camera, time = this._time, { width = 512, height = 512, texture = null } = {}) {
-    if (!this.initialized || this.disposed || this.deviceLost) return null;
-    const size = [width, height].map((v) => clamp(Math.round(v) || 1, 1, this.device.limits?.maxTextureDimension2D ?? 8192));
-    let to = homeOf.get(texture) === this.device && texture.width === size[0] && texture.height === size[1] ? texture : null;
-    if (!to) {
-      texture?.destroy();
-      to = this.device.createTexture({ size, format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
-      homeOf.set(to, this.device);
-    }
-    const main = this._camera, steady = this._steadyViewProj.slice(), previous = this._prevViewProj?.slice() ?? null, prev64 = this._prevViewProj64?.slice() ?? null;
-    this._aside = true;
-    try { this.render(camera, time, { force: true, viewport: [0, 0, ...size], targetTexture: to }); } finally { this._aside = false; }
-    if (main) { this._camera = main; this._writeFrame(main, this._time, null); }
-    this._steadyViewProj.set(steady); this._prevViewProj = previous; this._prevViewProj64 = prev64; this._hasDepth = false; this.invalidateSunShadow();
-    return to;
-  }
+  renderToTexture(camera, time = this._time, opts = {}) { return opsMod ? opsMod.runRtt(this, camera, time, opts, homeOf) : null; }
 
   _readScatter(world) { return ops().then((m) => m.runReadScatter(this, world)); }
 

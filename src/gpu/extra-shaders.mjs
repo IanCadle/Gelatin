@@ -26,7 +26,113 @@ export const SHADOW_SCATTER_RANGE_WGSL = SHADOW_SCATTER_WGSL
   .replace('let mid=', 'if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let mid=');
 
 const PBR_SK_VS = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(G4_KHR_EXT){wt=xTan(n,sg.tan);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,sg.norm),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt);}`;
-const PBR_SC_VS = `${V_COL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);var wt=vec4f(0.0);if(G4_KHR_EXT){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),max(f32(r.packed.w&65535u)/65535.0,0.01),v.vCol,v.uv1,wt);}`;
+const SC_TINT_WGSL = `fn scTint(w:u32)->vec3f{if((w&0x80000000u)==0u){return vec3f(1.0);}let c=vec3f(f32((w>>26u)&31u),f32((w>>21u)&31u),f32((w>>16u)&31u))*(1.0/31.0);return select(pow((c+vec3f(0.055))/1.055,vec3f(2.4)),c*(1.0/12.92),c<=vec3f(0.04045));}`;
+const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];let wp=scWp(r,q,v.position,v.attr.z,m,u_frame);var wt=vec4f(0.0);if(G4_KHR_EXT){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0)),v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt);}`;
+
+// Group 0 (`mainScene`) binds 12 sampled textures in fragment stage; WebGPU 1.0 baseline maxSampledTexturesPerShaderStage is 16.
+const GROUP0_SAMPLED_TEXTURES = 12;
+
+/** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying WebGPU 1.0 texture limits. */
+export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16) {
+  if (!textures || typeof textures !== 'object') return [];
+  const entries = Array.isArray(textures) ? textures.map((t) => [t.name, t]) : Object.entries(textures);
+  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - GROUP0_SAMPLED_TEXTURES);
+  if (entries.length > maxExt) {
+    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after 12 engine textures); clamping to ${maxExt}.`);
+  }
+  const usedList = Array.isArray(texturesUsed) ? texturesUsed : [];
+  const seenSamplers = new Set();
+  const out = [];
+  for (let i = 0; i < Math.min(entries.length, maxExt); i++) {
+    const [rawName, spec] = entries[i];
+    if (!rawName || !spec || typeof spec !== 'object') continue;
+    const wgslName = String(rawName).replace(/[^A-Za-z0-9_]/g, '_');
+    const dimension = spec.dimension === '3d' || spec.dimension === 'cube' ? spec.dimension : '2d';
+    const sampleType = spec.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float';
+    const matched = usedList.find((u) => u && u.texture === wgslName && u.sampler);
+    let samplerName = String(spec.samplerName || matched?.sampler || `${wgslName}_smp`).replace(/[^A-Za-z0-9_]/g, '_');
+    if (seenSamplers.has(samplerName)) samplerName = `${wgslName}_smp`;
+    seenSamplers.add(samplerName);
+    out.push({
+      name: String(rawName),
+      wgslName,
+      dimension,
+      sampleType,
+      samplerName,
+      bindingTex: 1 + out.length * 2,
+      bindingSmp: 2 + out.length * 2,
+      view: spec.view ?? null,
+      texture: spec.texture ?? null,
+      sampler: spec.sampler ?? null,
+    });
+  }
+  return out;
+}
+
+/** Emit `@group(2)` WGSL bindings for external material textures (`@binding(0)` uniform buffer, `@binding(1+)` textures & samplers). */
+export function buildExternalTextureBindingsWgsl(extSpecs, hasLiveUniforms = false) {
+  if (!extSpecs?.length) return '';
+  const lines = [];
+  if (!hasLiveUniforms) lines.push('@group(2)@binding(0)var<uniform>u_g4f:array<vec4f,1>;');
+  for (const t of extSpecs) {
+    const wgslDim = t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : 'texture_2d<f32>';
+    lines.push(`@group(2)@binding(${t.bindingTex})var ${t.wgslName}:${wgslDim};`);
+    lines.push(`@group(2)@binding(${t.bindingSmp})var ${t.samplerName}:sampler;`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Build `@group(2)` bind group for a defineMaterial() with uniforms and/or external 2D/3D/cube textures. */
+export function buildFieldGroup2(scene, m) {
+  const d = scene.device, specs = m.extTexSpecs ?? [];
+  if (!specs.length) {
+    return m.uniforms ? d.createBindGroup({ layout: scene.layouts.fUni, entries: [{ binding: 0, resource: { buffer: m.uniforms } }] }) : null;
+  }
+  if (!m.uniforms) m.uniforms = scene.makeBuffer(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  const fb = (scene._fieldExtFb ??= { tex: new Map(), smp: {} });
+  const getFbView = (dim) => {
+    let entry = fb.tex.get(dim);
+    if (!entry) {
+      const size = dim === 'cube' ? [1, 1, 6] : [1, 1, 1];
+      const t = d.createTexture({
+        size, dimension: dim === '3d' ? '3d' : '2d', format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const px = new Uint8Array(dim === 'cube' ? 24 : 4);
+      px.fill(255);
+      d.queue.writeTexture({ texture: t }, px, { bytesPerRow: 4, rowsPerImage: 1 }, size);
+      entry = { texture: t, view: t.createView({ dimension: dim }) };
+      fb.tex.set(dim, entry);
+    }
+    return entry.view;
+  };
+  const getSmp = (sampleType) => {
+    const key = sampleType === 'unfilterable-float' ? 'nf' : 'f';
+    if (!fb.smp[key]) {
+      fb.smp[key] = key === 'nf'
+        ? d.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' })
+        : d.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+    }
+    return fb.smp[key];
+  };
+  const entries = [{ binding: 0, resource: { buffer: m.uniforms } }];
+  const views = m.extTexViews ?? {};
+  for (const t of specs) {
+    const ov = views[t.name];
+    let view = null, sampler = null;
+    if (ov) {
+      if (typeof ov.createView === 'function') view = ov.createView({ dimension: t.dimension });
+      else if (ov.view) { view = ov.view; sampler = ov.sampler ?? null; }
+      else if (ov.texture && typeof ov.texture.createView === 'function') { view = ov.texture.createView({ dimension: t.dimension }); sampler = ov.sampler ?? null; }
+      else view = ov;
+    } else if (t.view) view = t.view;
+    else if (t.texture && typeof t.texture.createView === 'function') view = t.texture.createView({ dimension: t.dimension });
+    sampler ??= t.sampler ?? getSmp(t.sampleType);
+    entries.push({ binding: t.bindingTex, resource: view ?? getFbView(t.dimension) });
+    entries.push({ binding: t.bindingSmp, resource: sampler });
+  }
+  return d.createBindGroup({ layout: scene.layouts.fieldGroup2(specs), entries });
+}
 
 export const PBR_MESH_SKINNED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${SKIN_G1}${SKIN_H}${PBR_FS}${PBR_SK_VS}`;
 export const PBR_SCATTER_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_SC}${PBR_FS}${PBR_SC_VS}`;
@@ -81,7 +187,9 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const bumpCode = hasAnalyticGrad
     ? `let hg=${gradCall};let sg=hg-Ng*dot(hg,Ng);N=safeNormalize(N-sg*(mt.texMapping.w*0.35),Ng);`
     : (hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(mt.texMapping.w*0.35),Ng);' : '');
-  return `${PBR_SHADING_INCLUDE_WGSL}${MESH_VSOUT}${g1}\n${pre}${s}
+  const extSpecs = Array.isArray(opts?.extTextures) ? opts.extTextures : normalizeExtTextureSpecs(opts?.textures, opts?.texturesUsed, opts?.maxSampledTexturesPerStage ?? 16);
+  const extBindWgsl = buildExternalTextureBindingsWgsl(extSpecs, /\bvar<uniform>\s*u_g4f\b/.test(s));
+  return `${PBR_SHADING_INCLUDE_WGSL}${MESH_VSOUT}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let mt=materials[i.materialId];
 let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(n0,-n0,!ff&&mt.windFlags.z>0.5);let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);

@@ -4,11 +4,11 @@ import { clamp } from './math.mjs';
 import { didYouMean, tell, warnUnknownKeys } from './names.mjs';
 
 /** Draw layers, in the order of their codes in packed instance flags. */
-export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit']);
+export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit', 'shadow-catcher']);
 
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
-  'id', 'name', 'layer', 'alphaMode', 'alphaCutoff', 'opacity', 'doubleSided', 'unlit',
+  'id', 'name', 'layer', 'alphaMode', 'alphaCutoff', 'opacity', 'doubleSided', 'unlit', 'shadowCatcher',
   'color', 'roughness', 'metallic', 'clearcoat', 'clearcoatRoughness', 'emissive', 'emissiveIntensity',
   'ior', 'transmission', 'thickness', 'dispersion', 'absorption',
   'sheenColor', 'sheenRoughness', 'iridescence', 'iridescenceIor', 'iridescenceThicknessRange',
@@ -96,6 +96,7 @@ export function materialLayer(desc, report = null) {
     if (RENDER_LAYERS.includes(m.layer)) return m.layer;
     oneOf(m.layer, RENDER_LAYERS, places(m, report)('layer'), 'INVALID_LAYER');
   }
+  if (m.shadowCatcher) return 'shadow-catcher';
   if (m.transmission > 0.05) return 'glass';
   if (m.alphaMode != null) {
     if (m.alphaMode === 'MASK') return 'cutout';
@@ -193,6 +194,7 @@ export function normalizeMaterial(desc = {}, report = null) {
     opacity: layer === 'opaque' ? 1 : opacity,
     doubleSided: Boolean(m.doubleSided),
     unlit: Boolean(m.unlit),
+    shadowCatcher: Boolean(m.shadowCatcher || layer === 'shadow-catcher'),
 
     color: base,
     roughness: num('roughness', glass ? 0.06 : water ? 0.08 : 0.55),

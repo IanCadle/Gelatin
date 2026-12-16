@@ -1,6 +1,406 @@
-// @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup)
+// @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
+import { clamp, mat4 } from '../core/index.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
+
+export const RTT_MIP_WGSL = `@group(0)@binding(0)var srcTex:texture_2d<f32>;@group(0)@binding(1)var srcSmp:sampler;
+struct MOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
+@vertex fn vs_mip(@builtin(vertex_index)v:u32)->MOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
+@fragment fn fs_mip(i:MOut)->@location(0)vec4f{return textureSampleLevel(srcTex,srcSmp,i.uv,0.0);}`;
+
+/** Build rich G3 PassContext with lazily resolved HDR/opaque/depth/velocity views. */
+export function makePassCtx(r, baseCtx, extra = null) {
+  const rt = r._rt, msaa1 = r._settings.msaa === 1;
+  let velocityView = rt.mvv ?? null;
+  if (!velocityView && r._visProviders?.size) {
+    for (const vp of r._visProviders.values()) {
+      if (vp.getMotionView) { velocityView = vp.getMotionView() ?? null; if (velocityView) break; }
+    }
+  }
+  const out = {
+    ...baseCtx,
+    hdrColorView: rt.hv ?? r._currentSwapView ?? null,
+    opaqueColorView: rt.ocv ?? null,
+    resolvedDepthView: rt.odv ?? (msaa1 ? rt.dv ?? null : null),
+    velocityView,
+    frameBuffer: r._frameBuffer ?? null,
+    frame: r._frame,
+  };
+  if (extra) Object.assign(out, extra);
+  return out;
+}
+
+/** Execute all active compute passes registered for `stage` (`'preShadow' | 'preOpaque' | 'postOpaque' | 'postProcess'`). */
+export function runStageComputes(r, enc, stage, baseCtx) {
+  const computes = r._working('compute');
+  if (!computes.length) return 0;
+  let count = 0;
+  for (const c of computes) {
+    if ((c.stage ?? 'preShadow') !== stage) continue;
+    const own = makePassCtx(r, baseCtx, { resources: c.resources, pipeline: c.pipeline });
+    c.beforeDispatch?.(own);
+    if (c.shouldDispatch && !c.shouldDispatch(own)) continue;
+    if (typeof c.execute === 'function') {
+      c.execute(enc, own);
+      count++;
+      continue;
+    }
+    if (!c.pipeline) continue;
+    const p = enc.beginComputePass();
+    p.setPipeline(c.pipeline);
+    (c.resources.bindGroups ?? [c.resources.bindGroup]).forEach((group, k) => { if (group) p.setBindGroup(k, group); });
+    if (c.dispatch) c.dispatch(p, own);
+    else p.dispatchWorkgroups(...(typeof c.workgroups === 'function' ? c.workgroups(own) : c.workgroups));
+    p.end();
+    count++;
+  }
+  return count;
+}
+
+/** Execute all active `'postProcess'` custom render passes over the 1x HDR color target (`rt.hv`). */
+export function runPostRenderPasses(r, enc, baseCtx) {
+  const custom = r._working('render');
+  if (!custom.length) return 0;
+  const rt = r._rt, bg = r._bg, pipes = r._pipes;
+  let calls = 0;
+  for (const c of custom) {
+    if (c.stage !== 'postProcess') continue;
+    const own = makePassCtx(r, baseCtx, { pipeline: c.pipeline, resources: c.resources });
+    if (typeof c.execute === 'function') {
+      c.execute(enc, own);
+      calls++;
+      continue;
+    }
+    if (!c.pipeline || !rt.hv) continue;
+    const p = enc.beginRenderPass({ colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }] });
+    const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline;
+    p.setPipeline(pipe);
+    if (c.includeMainSceneBindGroup) p.setBindGroup(0, bg.mainScene);
+    else if (c.includeFrameBindGroup) p.setBindGroup(0, bg.frameOnly);
+    c.draw?.(p, { ...own, pipeline: pipe });
+    p.end();
+    calls++;
+  }
+  return calls;
+}
+
+/**
+ * Exact Lengyel (2005) oblique clip-plane matrix for WebGPU Reversed-Z (`[1, 0]` depth).
+ * Keeps the half-space `dot(planeWorld.xyz, P) + planeWorld.w >= 0` while strictly preserving Reversed-Z depth ordering:
+ * - Camera on clipped side (`cw <= 0`, e.g. planar reflection/portal): oblique near plane (`z_ndc = 1` on plane, `z_ndc > 1` clipped, `0 <= z_ndc < 1` kept).
+ * - Camera on kept side (`cw > 0`, e.g. clipping below water from above): oblique far plane (`z_ndc = 0` on plane, `z_ndc < 0` clipped, `0 < z_ndc <= 1` kept).
+ */
+export function applyObliqueClipPlaneReversedZ(proj, view, planeWorld, rteOrigin = null) {
+  if (!planeWorld || planeWorld.length < 4) return proj;
+  const nx = Number(planeWorld[0]) || 0, ny = Number(planeWorld[1]) || 0, nz = Number(planeWorld[2]) || 0;
+  const nLen = Math.hypot(nx, ny, nz);
+  if (!(nLen > 1e-6)) return proj;
+  const ux = nx / nLen, uy = ny / nLen, uz = nz / nLen;
+  let d = (Number(planeWorld[3]) || 0) / nLen;
+  if (rteOrigin) d += ux * (rteOrigin[0] || 0) + uy * (rteOrigin[1] || 0) + uz * (rteOrigin[2] || 0);
+  // Transform plane from world (RTE) into view space via (V^-1)^T: for rigid lookAt V, n_v = R*n_w and d_v = d_w - dot(n_v, t_v).
+  const cx = view[0] * ux + view[4] * uy + view[8] * uz;
+  const cy = view[1] * ux + view[5] * uy + view[9] * uz;
+  const cz = view[2] * ux + view[6] * uy + view[10] * uz;
+  const cw = d - (cx * view[12] + cy * view[13] + cz * view[14]);
+  const out = Float32Array.from(proj);
+  const invP = mat4.invert(out, new Float32Array(16));
+  const asNear = cw <= 0;
+  const qx = cx < 0 ? -1 : 1, qy = cy < 0 ? -1 : 1, qz = asNear ? (out[10] > 1e-9 ? 0 : 1e-4) : 1;
+  const vx = invP[0] * qx + invP[4] * qy + invP[8] * qz + invP[12];
+  const vy = invP[1] * qx + invP[5] * qy + invP[9] * qz + invP[13];
+  const vz = invP[2] * qx + invP[6] * qy + invP[10] * qz + invP[14];
+  const vw = invP[3] * qx + invP[7] * qy + invP[11] * qz + invP[15];
+  if (Math.abs(vw) < 1e-9) return out;
+  const qvx = vx / vw, qvy = vy / vw, qvz = vz / vw;
+  const denom = cx * qvx + cy * qvy + cz * qvz + cw;
+  if (!(denom > 1e-6)) return out;
+  const p3q = out[3] * qvx + out[7] * qvy + out[11] * qvz + out[15];
+  const s = p3q / denom;
+  if (asNear) {
+    out[2] = out[3] - s * cx;
+    out[6] = out[7] - s * cy;
+    out[10] = out[11] - s * cz;
+    out[14] = out[15] - s * cw;
+  } else {
+    out[2] = s * cx;
+    out[6] = s * cy;
+    out[10] = s * cz;
+    out[14] = s * cw;
+  }
+  return out;
+}
+
+function getRttMipState(r, format) {
+  const d = r.device;
+  if (!r._rttMip || r._rttMip.device !== d) {
+    const mod = d.createShaderModule({ code: RTT_MIP_WGSL });
+    const bgl = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+    const layout = d.createPipelineLayout({ bindGroupLayouts: [bgl] });
+    const sampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    r._rttMip = { device: d, mod, bgl, layout, sampler, pipes: new Map(), destroy() { this.pipes.clear(); } };
+    r._registerCache(r._rttMip);
+  }
+  let pipe = r._rttMip.pipes.get(format);
+  if (!pipe) {
+    pipe = d.createRenderPipeline({
+      layout: r._rttMip.layout,
+      vertex: { module: r._rttMip.mod, entryPoint: 'vs_mip' },
+      fragment: { module: r._rttMip.mod, entryPoint: 'fs_mip', targets: [{ format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    r._rttMip.pipes.set(format, pipe);
+  }
+  return { pipe, bgl: r._rttMip.bgl, sampler: r._rttMip.sampler };
+}
+
+/** Synchronous 1x direct/linear render straight into an offscreen renderToTexture target. */
+export function drawToRtt(r, enc, to, lists, opts, clearValue) {
+  if (!r._rttDepth || r._rttDepth.width !== to.width || r._rttDepth.height !== to.height) {
+    r._rttDepth?.destroy();
+    r._rttDepth = r._texture(to.width, to.height, 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT, 1);
+    r._rttDepthView = r._rttDepth.createView();
+  }
+  let calls = 0;
+  const solid = enc.beginRenderPass({
+    colorAttachments: [{ view: to.createView({ baseMipLevel: 0, mipLevelCount: 1 }), clearValue, loadOp: opts.clear === false ? 'load' : 'clear', storeOp: 'store' }],
+    depthStencilAttachment: { view: r._rttDepthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+  });
+  solid.setBindGroup(0, r._bg.mainScene);
+  calls += r._draw(solid, lists.main, false, to.format);
+  const skyP = r._pipes.rtt('sky', to.format);
+  if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, r._bg.sky); solid.draw(3); calls++; }
+  solid.end();
+  return calls;
+}
+
+/** G4 zero-copy GPU renderToTexture with rgba8unorm/rgba16float, mipmaps, oblique clipPlane & excludeIds. */
+export function runRtt(r, camera, time, opts = {}, homeOf) {
+  if (!r.initialized || r.disposed || r.deviceLost) return null;
+  const { width = 512, height = 512, texture = null, format = 'rgba8unorm', mipmaps = false, clipPlane = null, excludeIds = null, gpuTexture = false } = opts ?? {};
+  const d = r.device, maxDim = d.limits?.maxTextureDimension2D ?? 8192;
+  const size = [clamp(Math.round(width) || 1, 1, maxDim), clamp(Math.round(height) || 1, 1, maxDim)];
+  const fmt = format || 'rgba8unorm';
+  const mipLevelCount = mipmaps ? (Math.floor(Math.log2(Math.max(size[0], size[1]))) + 1) : 1;
+  const prevTex = texture && typeof texture === 'object' && texture.texture && typeof texture.texture.createView === 'function' ? texture.texture : texture;
+  let to = homeOf.get(prevTex) === d && prevTex.width === size[0] && prevTex.height === size[1] && prevTex.format === fmt && (prevTex.mipLevelCount ?? prevTex._mipLevelCount ?? prevTex.d?.mipLevelCount ?? 1) === mipLevelCount
+    ? prevTex : null;
+  if (!to) {
+    prevTex?.destroy?.();
+    to = d.createTexture({
+      size, mipLevelCount, format: fmt,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    to._mipLevelCount = mipLevelCount;
+    homeOf.set(to, d);
+  }
+
+  // Optional oblique clipPlane projection (Lengyel Reversed-Z) without mutating caller's camera object.
+  let renderCam = camera;
+  if (clipPlane && clipPlane.length >= 4) {
+    const eye = camera.pos ?? camera.position ?? camera.eye ?? [0, 3, 10];
+    const target = camera.target ?? camera.lookAt ?? [0, 0, 0];
+    const up = camera.up ?? [0, 1, 0];
+    const given = camera.fovY ?? camera.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given;
+    const aspect = size[0] / size[1], near = camera.near ?? 0.05, far = camera.far ?? 1500;
+    const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
+    const eyeRel = [eye[0] - ox, eye[1] - oy, eye[2] - oz];
+    const targetRel = [target[0] - ox, target[1] - oy, target[2] - oz];
+    const view = camera.view ? Float32Array.from(camera.view) : mat4.lookAt(eyeRel, targetRel, up, new Float32Array(16));
+    const baseProj = camera.projReversedZ ?? camera.proj ?? mat4.perspectiveReversedZ(fov, aspect, near, far, new Float32Array(16), camera.principalOffset ?? null);
+    const obliqueProj = applyObliqueClipPlaneReversedZ(baseProj, view, clipPlane, r._rteActive ? r._rteOrigin : null);
+    const obliqueVp = mat4.multiply(obliqueProj, view, new Float32Array(16));
+    renderCam = { ...camera, view, projReversedZ: obliqueProj, viewProjReversedZ: obliqueVp };
+  }
+
+  // Optional O(k) visibility exclusion without mutating scene records or rebuilding draw lists.
+  const excludedRecs = [], w = r._world;
+  let savedScatter = null;
+  if (excludeIds && w) {
+    const exSet = excludeIds instanceof Set ? excludeIds : new Set(excludeIds);
+    if (exSet.size > 0) {
+      for (const id of exSet) {
+        const rec = w.records?.find?.(id);
+        if (rec && rec.visible && rec.slot >= 0) {
+          w.visibilityChanged(rec, false);
+          excludedRecs.push(rec);
+        }
+      }
+      if (excludedRecs.length) w.instances.flush();
+      if (w.scatter?.some((sc) => exSet.has(sc.id))) {
+        savedScatter = w.scatter;
+        w.scatter = w.scatter.filter((sc) => !exSet.has(sc.id));
+      }
+    }
+  }
+
+  const main = r._camera, steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
+  r._aside = true;
+  try {
+    r.render(renderCam, time, { force: true, viewport: [0, 0, ...size], targetTexture: to, targetFormat: fmt });
+    if (mipLevelCount > 1) {
+      const { pipe, bgl, sampler } = getRttMipState(r, fmt);
+      const enc = d.createCommandEncoder();
+      for (let m = 1; m < mipLevelCount; m++) {
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{ view: to.createView({ baseMipLevel: m, mipLevelCount: 1 }), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        });
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, d.createBindGroup({
+          layout: bgl,
+          entries: [
+            { binding: 0, resource: to.createView({ baseMipLevel: m - 1, mipLevelCount: 1 }) },
+            { binding: 1, resource: sampler },
+          ],
+        }));
+        pass.draw(3);
+        pass.end();
+      }
+      d.queue.submit([enc.finish()]);
+    }
+  } finally {
+    r._aside = false;
+    if (excludedRecs.length) {
+      for (const rec of excludedRecs) w.visibilityChanged(rec, true);
+      w.instances.flush();
+    }
+    if (savedScatter) w.scatter = savedScatter;
+  }
+  if (main) { r._camera = main; r._writeFrame(main, r._time, null); }
+  r._steadyViewProj.set(steady); r._prevViewProj = previous; r._prevViewProj64 = prev64; r._hasDepth = false; r.invalidateSunShadow();
+  if (gpuTexture) {
+    const view = to.createView({ baseMipLevel: 0, mipLevelCount });
+    return { texture: to, view, width: size[0], height: size[1], format: fmt, mipLevelCount, dispose() { to.destroy(); } };
+  }
+  return to;
+}
+
+/** Cold custom pass registration moved out of renderer.mjs into lazy renderer-ops.mjs (supports G3 stages + execute()). */
+export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
+  const name = `add${kind[0].toUpperCase()}${kind.slice(1)}Pass`;
+  if (!r.initialized && !r._world && !r.deviceLost) throw new Error(`[Gelatin] ${name} before init`);
+  if (r.initialized) r._ensureWorld();
+  const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = r.device, l = r._pipes?.layouts;
+  const hasExec = typeof desc?.execute === 'function';
+  if (!desc?.id || (kind !== 'pick' && !desc.wgsl && !hasExec)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
+  r._dropPass(kind, desc.id);
+  if (!l || r.deviceLost) {
+    const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
+    r._passes[kind].set(desc.id, waiting);
+    return waiting;
+  }
+  const stage = kind === 'compute'
+    ? (['preShadow', 'preOpaque', 'postOpaque', 'postProcess'].includes(desc.stage) ? desc.stage : 'preShadow')
+    : (desc.stage === 'transparent' || desc.stage === 'postProcess' ? desc.stage : 'postOpaque');
+  const supportsDirect = kind === 'render' && stage === 'postOpaque' && !hasExec && Boolean(desc.directFragmentEntry || desc.directWgsl);
+  if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
+  const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
+  const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
+  let pipeline = desc.pipeline ?? null, directPipeline = null, directDescribed = null, own = null, module = null, problem = null, described = null;
+  if (desc.wgsl && !pipeline) {
+    d.pushErrorScope?.('validation');
+    module = d.createShaderModule({ code: desc.wgsl });
+    own = Array.isArray(desc.bindGroupLayoutEntries) ? d.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries }) : null;
+    const groups = [first, own].filter(Boolean), layout = groups.length ? d.createPipelineLayout({ bindGroupLayouts: groups }) : 'auto';
+    if (kind === 'compute') pipeline = d.createComputePipeline({ layout, compute: { module, entryPoint: desc.entryPoint ?? 'main' } });
+    else {
+      const blend = typeof desc.blend === 'string' ? BLEND[desc.blend] : desc.blend ?? undefined;
+      const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
+        : { depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite), depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal' };
+      const entry = { render: ['vs_main', 'fs_main'], shadow: ['vs_shadow', null], pick: ['vs_pick', 'fs_pick'] }[kind], fragment = desc.fragmentEntry ?? entry[1];
+      const useDepth = !(kind === 'render' && stage === 'postProcess' && !desc.depthCompare && !desc.depthWrite);
+      described = {
+        layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
+        ...(fragment ? { fragment: { module, entryPoint: fragment, targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', blend }] } } : {}),
+        primitive: { topology: desc.topology ?? 'triangle-list', cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
+        ...(useDepth ? { depthStencil: { format: kind === 'shadow' ? 'depth16unorm' : 'depth32float', ...depth } } : {}),
+        ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
+      };
+      pipeline = d.createRenderPipeline(described);
+      if (supportsDirect) {
+        const dMod = desc.directWgsl ? d.createShaderModule({ code: desc.directWgsl }) : module;
+        directDescribed = {
+          ...described,
+          vertex: { ...described.vertex, module: dMod },
+          fragment: { module: dMod, entryPoint: desc.directFragmentEntry ?? fragment, targets: [{ format: r.swapFormat, blend }] },
+        };
+        directPipeline = d.createRenderPipeline(directDescribed);
+      }
+    }
+    if (!own) try { own = pipeline.getBindGroupLayout(first ? 1 : 0); } catch { own = null; }
+    problem = shaderProblem(d, module);
+  }
+  const entry = {
+    id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
+    needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity), execute: hasExec ? desc.execute : null,
+    includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
+    updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, shouldDispatch: desc.shouldDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
+    resources: desc.createResources?.({
+      device: d, queue: d.queue, pipeline, bindGroupLayout: own, frameUniformBuffer: r._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
+      mainSceneBindGroup: r._bg.mainScene, msaa: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa, renderer: r,
+    }) ?? {},
+  };
+  if (entry.needsVelocity) r.requestMotionVectors(true);
+  if (entry.needsDepth) r.requestDepthResolve(true);
+  problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
+  r._passes[kind].set(desc.id, entry);
+  if (kind === 'shadow') r.invalidateSunShadow();
+  return entry;
+}
+
+/** G6: in-place `queue.writeBuffer` sub-range scatter update (`0` buffer reallocations, `GPURenderBundle` stays valid). */
+export function runUpdateScatter(w, id, packedSubArray, recordOffset = 0, warn = console.warn) {
+  if (!w) return false;
+  const s = typeof id === 'number' ? w.scatter[id] : w.scatter.find((x) => x.id === id || x.name === id);
+  if (!s?.records) { warn(`updateScatter("${id}"): unknown scatter layer.`); return false; }
+  if (!packedSubArray || !(packedSubArray instanceof ArrayBuffer || ArrayBuffer.isView(packedSubArray))) { warn(`updateScatter("${id}"): expected packed ArrayBuffer or TypedArray.`); return false; }
+  const off = Math.max(0, recordOffset | 0), count = Math.floor(packedSubArray.byteLength / 32);
+  if (count <= 0 || off + count > s.count) { warn(`updateScatter("${id}"): sub-range [${off}, ${off + count}) out of bounds for count ${s.count}.`); return false; }
+  const srcBuf = ArrayBuffer.isView(packedSubArray) ? packedSubArray.buffer : packedSubArray;
+  const srcOff = ArrayBuffer.isView(packedSubArray) ? packedSubArray.byteOffset : 0;
+  const words = new Uint32Array(count * 8);
+  new Uint8Array(words.buffer).set(new Uint8Array(srcBuf, srcOff, count * 32));
+  const f = new Float32Array(words.buffer), layerIdx = w.scatter.indexOf(s);
+  for (let k = 0; k < count; k++) {
+    const i = off + k, base = k * 8;
+    const matIdx = words[base + 6] >>> 16;
+    const mat = s.named.get(matIdx) ?? s.material;
+    const pickLo = (s.exactPick ? s.pickAt : layerIdx - i) & 0xffff;
+    words[base + 6] = ((mat.slot & 0xffff) << 16) | pickLo;
+    const sc = Math.abs(f[base + 3]);
+    if (sc > s.size) s.size = sc;
+    for (let c = 0; c < 3; c++) { const p = f[base + c]; if (p < s.low[c]) s.low[c] = p; if (p > s.high[c]) s.high[c] = p; }
+  }
+  w.device.queue.writeBuffer(s.records, off * 32, words);
+  w.scatterVersion++;
+  if (s.castShadow) { w.boundsDirty = true; w.shadowVersion++; }
+  return true;
+}
+
+/** G5-Mat: bind or hot-swap external 2D/3D/cube `GPUTextureView`s in `@group(2)` for a `defineMaterial({ textures })` material. */
+export function runSetMaterialTextures(w, ref, viewsMap, warn = console.warn) {
+  if (!w || !viewsMap || typeof viewsMap !== 'object') return false;
+  const x = typeof ref === 'string' ? w.records.byId.get(ref) ?? w.scatter.find((s) => s.id === ref) : undefined;
+  const m = x ? x.material : w.findMaterial(ref);
+  if (!m?.look?.fieldGraph?.textures) { warn(`setMaterialTextures("${ref}"): material has no defineMaterial({ textures }) bindings.`); return false; }
+  m.extTexViews = { ...(m.extTexViews ?? {}), ...viewsMap };
+  const apply = (mod) => {
+    if (w.disposed) return;
+    if (!m.extTexSpecs?.length) m.extTexSpecs = mod.normalizeExtTextureSpecs(m.look.fieldGraph.textures, m.look.fieldGraph.texturesUsed, w.device.limits?.maxSampledTexturesPerShaderStage ?? 16);
+    m.uniformGroup = mod.buildFieldGroup2(w, m);
+    for (const r of w.records) if (r.material === m && r.group) { r.group.uniforms = m.uniformGroup; if (r.group.items) for (const it of r.group.items) it.uniforms = m.uniformGroup; }
+    for (const s of w.scatter) if (s.material === m) s.uniformGroup = m.uniformGroup;
+    w.bundlesDirty = true;
+  };
+  if (w._fieldMod) apply(w._fieldMod);
+  else w.waits.add(import('./extra-shaders.mjs').then((mod) => { w._fieldMod = mod; apply(mod); }));
+  return true;
+}
 
 function sleepBackoff(r, ms) {
   if (!(ms > 0)) return Promise.resolve();

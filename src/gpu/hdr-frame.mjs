@@ -1,5 +1,6 @@
-// @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite)
+// @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite, G3 staged custom passes)
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
+import { runPostRenderPasses, runStageComputes } from './renderer-ops.mjs';
 
 /** Tiny inline 1x1 neutral ocean fallback (< 128 B VRAM) allocated lazily on first HDR bind. */
 export function makeInlineOceanFallback(device, anisoSmp) {
@@ -143,6 +144,8 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 export function renderHdrPath(r, c) {
   const { enc, lists, opts, viewport, eye, msaa, seeThrough, ao, ssr, taa, smooth, needsDepth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, hasCustom } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
+  const customNeedsOpq = Boolean(c.customNeedsOpq), customNeedsDepth = Boolean(c.customNeedsDepth);
+  const captureOpq = seeThrough || customNeedsOpq;
   const oceanWl = r._oceanIfft ? (r._oceanIfft.waterLevelOverride != null ? r._oceanIfft.waterLevelOverride - r._rteOrigin[1] : e.waterLevel - r._rteOrigin[1]) : 0;
   const oceanUnderwater = Boolean(r._oceanIfft && eye[1] < oceanWl + 0.15);
   let calls = 0, triangles = 0;
@@ -195,7 +198,7 @@ export function renderHdrPath(r, c) {
 
   // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color!
   const solid = enc.beginRenderPass({
-    colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: seeThrough ? rt.ocv : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
+    colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: captureOpq ? rt.ocv : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
     depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard' },
   });
   solid.setBindGroup(0, bg.mainScene);
@@ -225,7 +228,7 @@ export function renderHdrPath(r, c) {
 
   const size = [width, height, 1];
   // When msaa === 1 and only TAA/SSR need depth (no seeThrough/AO/contact/external depth requests), bg.taa/bg.ssr read rt.dv directly — skip the 3.7 MB depth copy!
-  const needOdCopy = needsDepth && (msaa || seeThrough || ao || s.contactShadows || r._depthRequests > 0 || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth);
+  const needOdCopy = needsDepth && (msaa || seeThrough || ao || s.contactShadows || r._depthRequests > 0 || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || customNeedsDepth);
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -238,10 +241,12 @@ export function renderHdrPath(r, c) {
     r._hasDepth = !viewport;
   }
   if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, rt.odv ?? (!msaa ? rt.dv : null));
-  if (seeThrough) {
+  if (captureOpq) {
     if (msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
     else enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
   }
+  // G3 postOpaque compute passes (after opaque + depth resolve + lazy opaqueColor capture, before SSAO/transparents).
+  calls += runStageComputes(r, enc, 'postOpaque', c.ctx);
   // Pre-lighting G-Buffer / depth-resolved hook for custom deferred decals or probe overlays.
   if (r._preLightingHook) r._preLightingHook({ encoder: enc, targets: r.getFrameGraphTargets(), frameUniformBuffer: c.ctx.frameUniformBuffer, time: c.ctx.time, camera: c.ctx.camera });
   if (r._ext?.motionPass && rt.mvv) calls += r._ext.motionPass.encode(enc, r._ext.motionCtx?.(r, c.ctx) ?? null);
@@ -305,6 +310,9 @@ export function renderHdrPath(r, c) {
     }
   }
   if (r._ext) calls += r._ext.encode(enc, c.ctx);
+  // G3 postProcess compute & render passes (after transparents/SSR, before TAA/bloom/AgX composite).
+  calls += runStageComputes(r, enc, 'postProcess', c.ctx);
+  calls += runPostRenderPasses(r, enc, c.ctx);
 
   let from = 0, composited = false;
   if (taa) {
@@ -345,7 +353,8 @@ export function renderHdrPath(r, c) {
     const target = opts.targetTexture ?? r.context.getCurrentTexture(), isTexture = typeof target.createView === 'function';
     const format = opts.targetTexture ? (isTexture ? target.format : opts.targetFormat) : undefined;
     const tw = isTexture && target.width > 0 ? target.width : width, th = isTexture && target.height > 0 ? target.height : height;
-    calls += r._fullscreen(enc, isTexture ? target.createView() : target, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th);
+    const targetView = isTexture ? target.createView((target.mipLevelCount ?? target._mipLevelCount ?? 1) > 1 ? { baseMipLevel: 0, mipLevelCount: 1 } : undefined) : target;
+    calls += r._fullscreen(enc, targetView, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th);
   }
   return { calls, triangles };
 }

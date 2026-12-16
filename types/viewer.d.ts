@@ -7,9 +7,10 @@
 import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
-  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult, HdriEnvironment,
-  HdriOptions, HdriSource, LightDesc, OceanDebugViews, OceanIfftOptions, OceanIfftSimulation, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions,
-  SceneEdits, ShoreBathymetryOptions, ShoreBathymetryResult, ShoreBathymetrySource, WebGpuCinemaRenderer,
+  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult,
+  GpuRenderToTextureHandle, HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, OceanDebugViews, OceanIfftOptions,
+  OceanIfftSimulation, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, ShoreBathymetryOptions,
+  ShoreBathymetryResult, ShoreBathymetrySource, WebGpuCinemaRenderer,
 } from './gpu.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
@@ -433,6 +434,10 @@ export interface ViewerHandle extends SceneEdits {
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   add(object: RenderObjectInput): boolean;
   remove(ref: string | number): boolean;
+  /** In-place GPU sub-buffer update for a scatter layer (`0` buffer reallocations; `GPURenderBundle` stays valid). */
+  updateScatter(id: string | number, packedSubArray: ArrayBuffer | ArrayBufferView, recordOffset?: number): boolean;
+  /** Bind or hot-swap external 2D/3D/cube `GPUTextureView`s in `@group(2)` for a `defineMaterial({ textures })` material. */
+  setMaterialTextures(ref: string | number, viewsMap: Record<string, MaterialExternalTextureBinding>): boolean;
   setLights(lights: readonly LightDesc[]): void;
   updateLights(lights: readonly LightDesc[]): void;
   updateLights(index: number, light: Partial<LightDesc>): boolean;
@@ -477,7 +482,8 @@ export interface ViewerHandle extends SceneEdits {
    * `{ rgba, width, height }` drawn in software, so keep it small there. Null when nothing was drawn.
    * After the graphics card was lost the picture is gone: draw it and set it again.
    */
-  renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | null;
+  renderToTexture(camera: CameraPose, opts: RenderToTextureOptions & { gpuTexture: true }): GpuRenderToTextureHandle | ExternalTextureSource | null;
+  renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | GpuRenderToTextureHandle | null;
   runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
 
   // For custom passes. On WebGL 2 and software they warn and return null, false or nothing.

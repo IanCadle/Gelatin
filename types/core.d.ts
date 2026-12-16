@@ -26,7 +26,7 @@ export type NumericArray = ArrayLike<number>;
 export type ColorInput = readonly [number, number, number] | readonly [number, number, number, number] | readonly number[] | Float32Array | Float64Array | { r: number; g: number; b: number; a?: number } | string | number;
 
 /** Render pass bucket controlling depth, transparency, and sorting behavior. */
-export type RenderLayer = 'opaque' | 'cutout' | 'water' | 'glass' | 'wboit';
+export type RenderLayer = 'opaque' | 'cutout' | 'water' | 'glass' | 'wboit' | 'shadow-catcher';
 
 /** Deterministic seeded pseudo-random number generator (Mulberry32/SplitMix32). */
 export interface PRNG {
@@ -126,6 +126,8 @@ export interface CompactScatterRecord {
   archetypeId?: number;
   bend?: number;
   seed?: number;
+  /** Optional per-instance sRGB tint (`[r, g, b]` in `[0, 1]`, `'#rrggbb'`, or `0xRRGGBB`) packed into upper 16 bits (`bit 31 = hasTint`, `bits 16..30 = R5G5B5`). */
+  tint?: Vec3Input | string | number | null;
 }
 
 /** Zero-GC typed-array input for `packCompactScatterFlat()`. */
@@ -139,6 +141,8 @@ export interface CompactScatterFlatOptions {
   archetypeId?: NumericArray | number;
   bends?: NumericArray | number | null;
   seeds?: NumericArray | null;
+  /** Optional flat `[r, g, b, ...]` sRGB tints (`Float32Array` in `[0, 1]` or `Uint8Array` in `[0, 255]`). */
+  tints?: NumericArray | null;
 }
 
 /** Create a deterministic PRNG seeded by an integer, float, or string. */
@@ -258,7 +262,7 @@ export declare function computeBounds(positions: NumericArray): Bounds;
 /** Pack an array of scatter objects into contiguous 32-byte GPU `CompactScatterRecord`s. */
 export declare function packCompactScatter(records: readonly CompactScatterRecord[]): ArrayBuffer;
 /** Read the records back from the buffer `packCompactScatter` returned, or from a typed array over one. */
-export declare function unpackCompactScatter(records: ArrayBuffer | ArrayBufferView): Required<Omit<CompactScatterRecord, 'rot'>>[];
+export declare function unpackCompactScatter(records: ArrayBuffer | ArrayBufferView): (Required<Omit<CompactScatterRecord, 'rot' | 'tint'>> & { tint?: Vec3 })[];
 /** Zero-allocation typed-array fast path packing 32-byte GPU `CompactScatterRecord`s. */
 export declare function packCompactScatterFlat(opts?: CompactScatterFlatOptions): ArrayBuffer;
 
@@ -286,6 +290,8 @@ export interface MaterialInput {
   opacity?: number;
   doubleSided?: boolean;
   unlit?: boolean;
+  /** Transparent ground shadow catcher (outputs premultiplied black shadow alpha modulated by `opacity`). */
+  shadowCatcher?: boolean;
   color?: ColorInput;
   roughness?: number;
   metallic?: number;
@@ -366,6 +372,7 @@ export interface ResolvedMaterial {
   opacity: number;
   doubleSided: boolean;
   unlit: boolean;
+  shadowCatcher: boolean;
   color: Vec3;
   roughness: number;
   metallic: number;

@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/trans-shaders — Lazy-loaded Indoor-Probed Water, Calm Planar Reflection, Glass & True WBOIT Shaders
-import { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, G1_I, V_COL, POST_VS, PBR_GROUP0_BINDINGS_WGSL, PBR_FS, PBR_M_VS } from './shaders-core.mjs';
+import { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, G1_I, V_COL, MESH_VSOUT, POST_VS, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL, PBR_FS, PBR_M_VS } from './shaders-core.mjs';
 import { SKIN_G1, SKIN_H } from './extra-shaders.mjs';
 
 const TRANS_BGL = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var opqTex:texture_2d<f32>;@group(0)@binding(3)var opqDep:texture_depth_2d;@group(0)@binding(4)var linS:sampler;@group(0)@binding(5)var shadowMap:texture_depth_2d_array;@group(0)@binding(6)var shadowSampler:sampler_comparison;@group(0)@binding(7)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(8)var hdriSampler:sampler;@group(0)@binding(9)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(10)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(11)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(12)var albedoTex:texture_2d_array<f32>;@group(0)@binding(13)var ormTex:texture_2d_array<f32>;@group(0)@binding(14)var texSampler:sampler;@group(0)@binding(15)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;@group(0)@binding(17)var<storage,read>matExt:array<vec4f>;@group(0)@binding(18)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(19)var localShadowMap:texture_depth_2d_array;
@@ -437,4 +437,54 @@ export const WBOIT_RESOLVE_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var 
   let ac=textureLoad(accumTex,fp,0);
   let avg=ac.rgb/max(ac.a,1e-4);
   return vec4f(avg,clamp(1.0-rev,0.0,1.0));
+}`;
+
+// Transparent shadow-catcher material (G7): evaluates directional sun + local shadows and outputs premultiplied alpha.
+export const SHADOW_CATCHER_WGSL = `${PBR_SHADING_INCLUDE_WGSL}${MESH_VSOUT}${G1_I}${PBR_M_VS}
+fn scLocVis(lt:PointLightGpu,wp:vec3f,N:vec3f)->f32{
+  if(lt.spotExtra.w<0.5||lt.spotExtra.w>1.5||abs(lt.spotExtra.z)<0.5){return 1.0;}
+  let tl=lt.posRange.xyz-wp;let d2=dot(tl,tl);let rn=max(lt.posRange.w,0.25);
+  if(d2>=rn*rn){return 1.0;}
+  let L=tl*inverseSqrt(max(d2,1e-4));
+  if(dot(N,L)<=0.0){return 1.0;}
+  let rr=d2/(rn*rn);let wn=max(1.0-rr*rr,0.0);
+  var w=wn*wn;
+  if(lt.dirCos.w>-1.5){w*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0.001),dot(-L,safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}
+  if(w<=1e-4){return 1.0;}
+  return mix(1.0,evLocSh(wp,N,lt.spotExtra.z,lt.posRange.xyz),clamp(w,0.0,1.0));
+}
+@fragment fn fs_shadow_catcher(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{
+  let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);
+  let m=materials[i.materialId];
+  let xF=u32(round(max(m.windFlags.z,0.0)));
+  let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));
+  let N=select(Ng0,-Ng0,!ff&&(xF&1u)!=0u);
+  let mf=u32(round(max(m.windFlags.w,0.0)));
+  let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)*i.vCol.a;
+  let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));
+  var shadowVis=1.0;
+  if(dot(N,sd)>0.0){shadowVis=evSh(i.worldPos,N,i.clip.xy,dx,dy);}
+  if(G4_LAMP_SHADOWS&&G4_LAMPS){
+    let tl=min(u_frame.modeParams.z,256u);
+    if(!G4_MANY_LAMPS||tl<=8u){
+      for(var li=0u;li<tl;li++){shadowVis=min(shadowVis,scLocVis(u_frame.lights[li],i.worldPos,N));}
+    }else{
+      let uv=clamp(i.clip.xy*u_frame.viewport.zw,vec2f(0.0),vec2f(0.999999));
+      let zn=max(u_frame.camRightNear.w,0.01);let zf=max(u_frame.camUpFar.w,zn+1.0);
+      let lz=rzLin(i.clip.z,zn,zf);let m0=clusterGrid[4608u];let m1=clusterGrid[4609u];
+      let zBiasRaw=bitcast<f32>(m0.x);let zFarRaw=bitcast<f32>(m0.y);let useM=zFarRaw>zBiasRaw&&zBiasRaw>=0.005;
+      let zBias=select(zn,zBiasRaw,useM);let zFar=select(zf,zFarRaw,useM);
+      let zScale=select(31.0/log(max(zFar/max(zBias,0.01),1.001)),bitcast<f32>(m1.x),useM);
+      if(!useM||m1.y!=0u||lz<=zFar){
+        let cz=select(min(1u+u32(max(log(max(lz/max(zBias,0.01),1.0))*zScale,0.0)),31u),0u,lz<zBias);
+        let cl=clusterGrid[min(u32(uv.x*16.0),15u)+min(u32(uv.y*9.0),8u)*16u+cz*144u];
+        let cn=min(cl.y,64u);
+        for(var ci=0u;ci<cn;ci++){shadowVis=min(shadowVis,scLocVis(clusterLights[clusterIndices[cl.x+ci]],i.worldPos,N));}
+      }
+    }
+  }
+  let a=clamp(op*(1.0-clamp(shadowVis,0.0,1.0)),0.0,1.0);
+  if(G4_VIEWS&&u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,vec3f(1.0-a),N,1.0,i.attr.x,shadowVis,i.clip.z,i.pickId,u_frame);}
+  if(a<=0.001){discard;}
+  return vec4f(0.0,0.0,0.0,a);
 }`;

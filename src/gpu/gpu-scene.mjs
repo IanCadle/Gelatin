@@ -44,10 +44,12 @@ class Mirror {
 
 /** How an object of render layer `layer` is drawn. `cut`: it has holes or shows both sides; `holes`: its picture cuts parts away. */
 function classify(layer, look) {
-  const twoSided = look.doubleSided, holes = look.alphaCutoff > 0, kind = layer === 'wboit' ? 'wboit' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
+  const twoSided = look.doubleSided, holes = look.alphaCutoff > 0;
+  if (layer === 'shadow-catcher' || look.shadowCatcher) return { kind: 'shadow-catcher', twoSided, holes: false, cut: twoSided };
+  const kind = layer === 'wboit' ? 'wboit' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
   return { kind, twoSided, holes, cut: kind === 'cutout' || twoSided || holes };
 }
-const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0}`;
+const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0} ${look.shadowCatcher ? 1 : 0}`;
 
 /** The eight strongest morph targets of an object, as the skinned vertex shader reads them. Returns how many are active. */
 function packMorph(weights, mesh, f32, u32, at) {
@@ -358,15 +360,19 @@ export class GpuScene extends LiveScene {
   readFields(m) {
     const { fieldGraph: graph } = m.look;
     m.uniforms?.destroy(); m.uniforms = m.uniformGroup = null;
-    m.fields = [];
+    m.fields = []; m.extTexSpecs = []; m.extTexViews = null;
     if (!graph?.wgsl) return;
     const apply = (mod) => {
+      this._fieldMod = mod;
       if (m.look.fieldGraph !== graph || this.disposed) return;
       m.fields = mod.extractFieldUniforms(graph);
-      if (!m.fields.length) return;
-      const data = mod.packUniforms(m.fields, m.look.uniforms);
-      m.uniforms = this.makeBuffer(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, data);
-      m.uniformGroup = this.device.createBindGroup({ layout: this.layouts.fUni, entries: [{ binding: 0, resource: { buffer: m.uniforms } }] });
+      m.extTexSpecs = mod.normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, this.device.limits?.maxSampledTexturesPerShaderStage ?? 16);
+      if (!m.fields.length && !m.extTexSpecs.length) return;
+      if (m.fields.length) {
+        const data = mod.packUniforms(m.fields, m.look.uniforms);
+        m.uniforms = this.makeBuffer(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, data);
+      }
+      m.uniformGroup = mod.buildFieldGroup2(this, m);
       this.regroup((y) => y.material === m);
     };
     if (fieldUniMod) apply(fieldUniMod);
@@ -438,7 +444,7 @@ export class GpuScene extends LiveScene {
       const hasEm = Boolean(em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5));
       const shC = l?.sheenColor;
       const hasSh = Boolean(shC && (shC[0] > 1e-4 || shC[1] > 1e-4 || shC[2] > 1e-4));
-      if (!l || l.fieldGraph || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4 || hasEm
+      if (!l || l.fieldGraph || l.shadowCatcher || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4 || hasEm
           || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || hasSh || (l.iridescence ?? 0) > 1e-4
           || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha || l.lightmapUv1
           || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
@@ -912,6 +918,7 @@ export class GpuScene extends LiveScene {
     }
     else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
+    else if (kind === 'shadow-catcher' && !sk) { g.list = 'blend'; g.pipe = key = twoSided ? 'shCatchDS' : `shCatch${cw}`; g.shadow = null; }
     else if (kind === 'wboit' && !sk && !m.look.fieldGraph?.wgsl && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
     else {
       if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
@@ -1044,6 +1051,7 @@ export class GpuScene extends LiveScene {
 
   dispose() {
     this.disposed = true;
+    if (this._fieldExtFb) { for (const e of this._fieldExtFb.tex.values()) try { e.texture?.destroy(); } catch { /* gone */ } this._fieldExtFb = null; }
     for (const m of this.bySource.values()) { this.textures.detach(m); m.uniforms?.destroy(); }
     for (const b of this.buffers()) b.destroy();
   }

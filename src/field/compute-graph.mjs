@@ -1936,6 +1936,42 @@ function packCgUniforms(count, slabOffsets, uniforms, uniformValues) {
 // ComputeGraphRunner (GPU Execution + Deterministic Pure-JS `runCpu` Fallback)
 // ============================================================================
 
+export { createReadbackRing, uploadTexture } from './gpu-textures.mjs';
+
+function isGpuBuffer(val) {
+  return Boolean(
+    val &&
+    typeof val === 'object' &&
+    typeof val.size === 'number' &&
+    !Array.isArray(val) &&
+    !ArrayBuffer.isView(val) &&
+    !(val instanceof ArrayBuffer),
+  );
+}
+
+function bytesEqual(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function getCachedPipeGroup(cache, device, key, code, entries, entryPoints) {
+  let cached = cache.get(key);
+  if (cached && cached.device === device) return cached;
+  const bgl = device.createBindGroupLayout({ entries });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+  const module = device.createShaderModule({ code });
+  const pipes = {};
+  for (const ep of entryPoints) {
+    pipes[ep] = device.createComputePipeline({ layout, compute: { module, entryPoint: ep } });
+  }
+  cached = { device, bgl, pipes };
+  cache.set(key, cached);
+  return cached;
+}
+
 export class ComputeGraphRunner {
   constructor(graphOrCompiled, device = null) {
     this.compiled = graphOrCompiled?.kind === 'CompiledComputeGraph'
@@ -1945,6 +1981,7 @@ export class ComputeGraphRunner {
     this.disposed = false;
     this.gpuPipelines = new Map();
     this.gpuResources = [];
+    this.encodeCache = null;
   }
 
   /**
@@ -2134,20 +2171,8 @@ export class ComputeGraphRunner {
     let dispatches = 0;
     let indirectDispatches = 0;
 
-    const getPipeGroup = (key, code, entries, entryPoints) => {
-      let cached = this.gpuPipelines.get(key);
-      if (cached) return cached;
-      const bgl = device.createBindGroupLayout({ entries });
-      const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
-      const module = device.createShaderModule({ code });
-      const pipes = {};
-      for (const ep of entryPoints) {
-        pipes[ep] = device.createComputePipeline({ layout, compute: { module, entryPoint: ep } });
-      }
-      cached = { bgl, pipes };
-      this.gpuPipelines.set(key, cached);
-      return cached;
-    };
+    const getPipeGroup = (key, code, entries, entryPoints) =>
+      getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints);
     const getPipe = (key, code, entryPoint, entries) => {
       const grp = getPipeGroup(`${key}:${entryPoint}`, code, entries, [entryPoint]);
       return { bgl: grp.bgl, pipe: grp.pipes[entryPoint] };
@@ -2487,11 +2512,527 @@ export class ComputeGraphRunner {
     return runHandle;
   }
 
+  /**
+   * Record all compute passes directly onto an external `GPUCommandEncoder` with persistent cached
+   * pipelines, scratch/uniform buffers, and bind groups — with ZERO `queue.submit()` calls.
+   *
+   * Ideal for running inside `viewer.addComputePass({ stage, execute(encoder, ctx) })`.
+   */
+  encode(commandEncoder, bindings = {}) {
+    if (this.disposed) {
+      throw new Error('ComputeGraphRunner.encode: runner has been destroyed');
+    }
+    if (!commandEncoder || typeof commandEncoder.beginComputePass !== 'function') {
+      throw new TypeError('ComputeGraphRunner.encode requires a valid GPUCommandEncoder');
+    }
+    const opts = bindings ?? {};
+    const device = opts.device ?? this.device;
+    if (!device) {
+      throw new Error('ComputeGraphRunner.encode requires a WebGPU GPUDevice (pass in constructor or bindings.device)');
+    }
+
+    const { ast, structs, passes, outputs } = this.compiled;
+    const B = globalThis.GPUBufferUsage ?? {
+      COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128, INDIRECT: 256,
+    };
+    const C = globalThis.GPUShaderStage?.COMPUTE ?? 4;
+    const S = B.STORAGE | B.COPY_DST | B.COPY_SRC;
+
+    if (this.encodeCache && this.encodeCache.device !== device) {
+      for (const b of this.encodeCache.ownedBuffers) {
+        try { b?.destroy(); } catch { /* previous device buffer already freed */ }
+      }
+      this.encodeCache = null;
+      this.gpuPipelines.clear();
+    }
+    if (!this.encodeCache) {
+      this.encodeCache = {
+        device,
+        inputs: new Map(),
+        outputs: new Map(),
+        buffers: new Map(),
+        uniforms: new Map(),
+        bindGroups: new Map(),
+        ownedBuffers: [],
+      };
+    }
+    const cache = this.encodeCache;
+
+    const allocOwned = (minSize, usage) => {
+      const aligned = Math.max(16, Math.ceil(minSize / 4) * 4);
+      const b = device.createBuffer({ size: aligned, usage });
+      cache.ownedBuffers.push(b);
+      return b;
+    };
+
+    const getScratch = (slotKey, minSize, usage) => {
+      const aligned = Math.max(16, Math.ceil(minSize / 4) * 4);
+      const prev = cache.buffers.get(slotKey);
+      if (prev && prev.usage === usage && prev.size >= aligned) return prev;
+      const b = allocOwned(aligned, usage);
+      cache.buffers.set(slotKey, b);
+      return b;
+    };
+
+    const writeUniform = (slotKey, raw) => {
+      const src = raw instanceof Uint8Array
+        ? raw
+        : ArrayBuffer.isView(raw)
+          ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+          : new Uint8Array(raw);
+      const aligned = Math.max(16, Math.ceil(src.byteLength / 4) * 4);
+      const prev = cache.uniforms.get(slotKey);
+      if (!prev || prev.buffer.size < aligned) {
+        const buffer = allocOwned(aligned, B.UNIFORM | B.COPY_DST);
+        device.queue.writeBuffer(buffer, 0, src);
+        cache.uniforms.set(slotKey, { buffer, shadow: new Uint8Array(src) });
+        return buffer;
+      }
+      if (!bytesEqual(prev.shadow, src)) {
+        device.queue.writeBuffer(prev.buffer, 0, src);
+        if (prev.shadow.byteLength === src.byteLength) prev.shadow.set(src);
+        else prev.shadow = new Uint8Array(src);
+      }
+      return prev.buffer;
+    };
+
+    let bindGroupCreations = 0;
+    let bindGroupHits = 0;
+    const getBindGroup = (bgKey, layout, entries) => {
+      const prev = cache.bindGroups.get(bgKey);
+      if (prev && prev.layout === layout && prev.entries.length === entries.length) {
+        let same = true;
+        for (let i = 0; i < entries.length; i++) {
+          if (prev.entries[i].binding !== entries[i].binding || prev.entries[i].buffer !== entries[i].buffer) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          bindGroupHits++;
+          return prev.bg;
+        }
+      }
+      const bg = device.createBindGroup({
+        layout,
+        entries: entries.map((e) => ({ binding: e.binding, resource: { buffer: e.buffer } })),
+      });
+      cache.bindGroups.set(bgKey, {
+        bg,
+        layout,
+        entries: entries.map((e) => ({ binding: e.binding, buffer: e.buffer })),
+      });
+      bindGroupCreations++;
+      return bg;
+    };
+
+    const getPipeGroup = (key, code, entries, entryPoints) =>
+      getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints);
+    const getPipe = (key, code, entryPoint, entries) => {
+      const grp = getPipeGroup(`${key}:${entryPoint}`, code, entries, [entryPoint]);
+      return { bgl: grp.bgl, pipe: grp.pipes[entryPoint] };
+    };
+
+    const strideWordsOf = (type) => {
+      const spec = normalizeTypeSpec(type, structs);
+      return spec.isStruct ? spec.wordStride : (spec.align === 16 && spec.components === 3 ? 4 : spec.components);
+    };
+
+    // Persist optional external output GPUBuffers by both graph output alias and internal node ID
+    if (opts.outputs && typeof opts.outputs === 'object') {
+      for (const [k, buf] of Object.entries(opts.outputs)) {
+        const nodeId = outputs[k] ?? k;
+        if (buf === null) {
+          cache.outputs.delete(nodeId);
+        } else if (isGpuBuffer(buf)) {
+          cache.outputs.set(nodeId, buf);
+        }
+      }
+    }
+    const resolveOutputBuf = (nodeId, slotKey, minSize, usage) => {
+      const ext = cache.outputs.get(nodeId);
+      if (ext) {
+        if (ext.size < minSize) {
+          throw new RangeError(`ComputeGraphRunner.encode: external output buffer for "${nodeId}" (${ext.size} B) is smaller than required ${minSize} B`);
+        }
+        return ext;
+      }
+      return getScratch(slotKey, minSize, usage);
+    };
+
+    const gpuBufs = new Map();
+    const elemCounts = new Map();
+    const uniformValues = opts.uniforms ?? {};
+    const inputMap = opts.inputs ?? {};
+    const countsMap = opts.counts ?? {};
+
+    for (const inp of ast.inputs) {
+      const wStride = strideWordsOf(inp.type);
+      const raw = inputMap[inp.name];
+      if (isGpuBuffer(raw)) {
+        const capCount = Math.floor(raw.size / (wStride * 4));
+        const count = countsMap[inp.name] ?? opts.count ?? (inp.length != null ? Math.min(inp.length, capCount) : capCount);
+        cache.inputs.set(inp.name, { buffer: raw, count, external: true });
+        gpuBufs.set(inp.name, raw);
+        elemCounts.set(inp.name, count);
+      } else if (raw !== undefined) {
+        const encoded = encodeBufferForGpu(raw, inp.type, structs);
+        const count = decodeInputArrayCpu(raw, inp.type, structs).length;
+        const prev = cache.inputs.get(inp.name);
+        let buf;
+        if (prev && !prev.external && prev.buffer.size >= encoded.byteLength) {
+          buf = prev.buffer;
+        } else {
+          buf = allocOwned(encoded.byteLength, S);
+        }
+        device.queue.writeBuffer(buf, 0, encoded);
+        cache.inputs.set(inp.name, { buffer: buf, count, external: false });
+        gpuBufs.set(inp.name, buf);
+        elemCounts.set(inp.name, count);
+      } else {
+        const prev = cache.inputs.get(inp.name);
+        if (!prev) throw new TypeError(`ComputeGraphRunner.encode: missing input "${inp.name}"`);
+        const count = countsMap[inp.name] ?? opts.count ?? prev.count;
+        gpuBufs.set(inp.name, prev.buffer);
+        elemCounts.set(inp.name, count);
+      }
+    }
+
+    let dispatches = 0;
+    let indirectDispatches = 0;
+
+    for (const pass of passes) {
+      if (pass.kind === 'indirectArgs') {
+        const indBuf = getScratch(`ind:${pass.indirectBufferId}`, 16, B.INDIRECT | B.STORAGE | B.COPY_DST | B.COPY_SRC);
+        gpuBufs.set(pass.indirectBufferId, indBuf);
+        const uBuf = writeUniform(`u:${pass.id}`, new Uint32Array([pass.workgroupSize >>> 0, 0, 0, 0]));
+        const { bgl, pipe } = getPipe(pass.id, pass.wgsl, pass.entryPoint, [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'storage' } },
+        ]);
+        const bg = getBindGroup(`bg:${pass.id}`, bgl, [
+          { binding: 0, buffer: uBuf },
+          { binding: 1, buffer: gpuBufs.get(pass.countId) },
+          { binding: 2, buffer: indBuf },
+        ]);
+        const cp = commandEncoder.beginComputePass();
+        cp.setPipeline(pipe);
+        cp.setBindGroup(0, bg);
+        cp.dispatchWorkgroups(1, 1, 1);
+        cp.end();
+        dispatches++;
+      } else if (pass.kind === 'map') {
+        const firstId = pass.directInputs[0]?.id ?? pass.packedInputs[0]?.id;
+        const count = firstId ? (elemCounts.get(firstId) ?? 1) : 1;
+        const outWStride = strideWordsOf(pass.outputType);
+        const outBytes = Math.max(1, count) * outWStride * 4;
+        const outBuf = resolveOutputBuf(pass.outputId, `out:${pass.outputId}`, outBytes, S);
+        gpuBufs.set(pass.outputId, outBuf);
+        elemCounts.set(pass.outputId, count);
+
+        const slabOffsets = [];
+        let slabBuf = null;
+        if (pass.packedInputs.length > 0) {
+          let totalWords = 0;
+          for (const pi of pass.packedInputs) {
+            slabOffsets.push(totalWords);
+            const sb = gpuBufs.get(pi.id);
+            totalWords += Math.ceil(sb.size / 4);
+          }
+          slabBuf = getScratch(`slab:${pass.id}`, Math.max(16, totalWords * 4), S);
+          for (let k = 0; k < pass.packedInputs.length; k++) {
+            const sb = gpuBufs.get(pass.packedInputs[k].id);
+            commandEncoder.copyBufferToBuffer(sb, 0, slabBuf, slabOffsets[k] * 4, sb.size);
+          }
+        }
+
+        const uAb = packCgUniforms(count, slabOffsets, ast.uniforms, uniformValues);
+        const uBuf = writeUniform(`u:${pass.id}`, uAb);
+
+        const layoutEntries = [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          ...pass.storageBindings.map((sb) => ({
+            binding: sb.binding,
+            visibility: C,
+            buffer: { type: sb.access === 'read' ? 'read-only-storage' : 'storage' },
+          })),
+        ];
+        const { bgl, pipe } = getPipe(pass.id, pass.wgsl, pass.entryPoint, layoutEntries);
+        const bgEntries = [
+          { binding: 0, buffer: uBuf },
+          ...pass.storageBindings.map((sb) => ({
+            binding: sb.binding,
+            buffer: sb.isSlab ? slabBuf : gpuBufs.get(sb.id),
+          })),
+        ];
+        const bg = getBindGroup(`bg:${pass.id}`, bgl, bgEntries);
+        const cp = commandEncoder.beginComputePass();
+        cp.setPipeline(pipe);
+        cp.setBindGroup(0, bg);
+        if (pass.indirectDispatch) {
+          cp.dispatchWorkgroupsIndirect(gpuBufs.get(pass.indirectDispatch.indirectBufferId), 0);
+          indirectDispatches++;
+        } else {
+          cp.dispatchWorkgroups(Math.max(1, Math.ceil(count / pass.workgroupSize)), 1, 1);
+        }
+        cp.end();
+        dispatches++;
+      } else if (pass.kind === 'reduce') {
+        const count = elemCounts.get(pass.sourceId) ?? 1;
+        const wStride = strideWordsOf(pass.outputType);
+        const numBlocks = Math.max(1, Math.ceil(count / SCAN_WG_SIZE));
+        const partialsBuf = getScratch(`red_p:${pass.id}`, numBlocks * wStride * 4, S);
+        const outBuf = resolveOutputBuf(pass.outputId, `out:${pass.outputId}`, wStride * 4, S);
+        gpuBufs.set(pass.outputId, outBuf);
+        elemCounts.set(pass.outputId, 1);
+
+        const u1 = writeUniform(`u:${pass.id}:1`, new Uint32Array([count >>> 0, 0, 0, 0]));
+        const u2 = writeUniform(`u:${pass.id}:2`, new Uint32Array([numBlocks >>> 0, 0, 0, 0]));
+        const entries = [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'storage' } },
+        ];
+        const p1 = getPipe(pass.id, pass.wgsl, 'cs_reduce_blocks', entries);
+        const p2 = getPipe(pass.id, pass.wgsl, 'cs_reduce_final', entries);
+        const bg1 = getBindGroup(`bg:${pass.id}:1`, p1.bgl, [
+          { binding: 0, buffer: u1 },
+          { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
+          { binding: 2, buffer: partialsBuf },
+        ]);
+        const bg2 = getBindGroup(`bg:${pass.id}:2`, p2.bgl, [
+          { binding: 0, buffer: u2 },
+          { binding: 1, buffer: partialsBuf },
+          { binding: 2, buffer: outBuf },
+        ]);
+        const cp = commandEncoder.beginComputePass();
+        cp.setPipeline(p1.pipe); cp.setBindGroup(0, bg1); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(p2.pipe); cp.setBindGroup(0, bg2); cp.dispatchWorkgroups(1, 1, 1);
+        cp.end();
+        dispatches += 2;
+      } else if (pass.kind === 'prefixSum') {
+        const count = elemCounts.get(pass.sourceId) ?? 1;
+        const wStride = strideWordsOf(pass.outputType);
+        const numBlocks = Math.max(1, Math.ceil(count / SCAN_WG_SIZE));
+        const outBuf = resolveOutputBuf(pass.outputId, `out:${pass.outputId}`, Math.max(1, count) * wStride * 4, S);
+        const blockSumsBuf = getScratch(`scan_b:${pass.id}`, numBlocks * wStride * 4, S);
+        gpuBufs.set(pass.outputId, outBuf);
+        elemCounts.set(pass.outputId, count);
+
+        const uBuf = writeUniform(`u:${pass.id}`, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
+        const entries = [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'storage' } },
+        ];
+        const scanGrp = getPipeGroup(pass.id, pass.wgsl, entries, ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine']);
+        const bg = getBindGroup(`bg:${pass.id}`, scanGrp.bgl, [
+          { binding: 0, buffer: uBuf },
+          { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
+          { binding: 2, buffer: outBuf },
+          { binding: 3, buffer: blockSumsBuf },
+        ]);
+        const cp = commandEncoder.beginComputePass();
+        cp.setBindGroup(0, bg);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
+        if (numBlocks > 1) {
+          cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          dispatches++;
+        }
+        cp.end();
+        dispatches += 2;
+      } else if (pass.kind === 'compact') {
+        const count = elemCounts.get(pass.sourceId) ?? 1;
+        const wStride = strideWordsOf(pass.outputType);
+        const numBlocks = Math.max(1, Math.ceil(count / SCAN_WG_SIZE));
+        const flagsBuf = getScratch(`cmp_f:${pass.id}`, Math.max(1, count) * 4, S);
+        const offsetsBuf = getScratch(`cmp_o:${pass.id}`, Math.max(1, count) * 4, S);
+        const blockSumsBuf = getScratch(`cmp_b:${pass.id}`, numBlocks * 4, S);
+        const outBuf = resolveOutputBuf(pass.outputId, `out:${pass.outputId}`, Math.max(1, count) * wStride * 4, S);
+        const countBuf = resolveOutputBuf(pass.countId, `out:${pass.countId}`, 16, S);
+        const dummyMask = pass.maskId ? gpuBufs.get(pass.maskId) : getScratch(`cmp_m:${pass.id}`, 16, S);
+        gpuBufs.set(pass.outputId, outBuf);
+        gpuBufs.set(pass.countId, countBuf);
+        elemCounts.set(pass.outputId, count);
+        elemCounts.set(pass.countId, 1);
+
+        const uFlag = writeUniform(`u:${pass.id}:f`, packCgUniforms(count, [], ast.uniforms, uniformValues));
+        const uScan = writeUniform(`u:${pass.id}:s`, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
+        const uCmp = writeUniform(`u:${pass.id}:c`, new Uint32Array([count >>> 0, 0, 0, 0]));
+
+        const pFlags = getPipe(`${pass.id}_f`, pass.predWgsl, 'cs_compact_flags', [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'storage' } },
+        ]);
+        const bgFlags = getBindGroup(`bg:${pass.id}:f`, pFlags.bgl, [
+          { binding: 0, buffer: uFlag },
+          { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
+          { binding: 2, buffer: dummyMask },
+          { binding: 3, buffer: flagsBuf },
+        ]);
+
+        const scanEntries = [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'storage' } },
+        ];
+        const scanGrp = getPipeGroup(`${pass.id}_s`, pass.scanWgsl, scanEntries, ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine']);
+        const bgScan = getBindGroup(`bg:${pass.id}:s`, scanGrp.bgl, [
+          { binding: 0, buffer: uScan },
+          { binding: 1, buffer: flagsBuf },
+          { binding: 2, buffer: offsetsBuf },
+          { binding: 3, buffer: blockSumsBuf },
+        ]);
+
+        const pScat = getPipe(`${pass.id}_c`, pass.wgsl, 'cs_compact_scatter', [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 4, visibility: C, buffer: { type: 'storage' } },
+          { binding: 5, visibility: C, buffer: { type: 'storage' } },
+        ]);
+        const bgScat = getBindGroup(`bg:${pass.id}:c`, pScat.bgl, [
+          { binding: 0, buffer: uCmp },
+          { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
+          { binding: 2, buffer: flagsBuf },
+          { binding: 3, buffer: offsetsBuf },
+          { binding: 4, buffer: outBuf },
+          { binding: 5, buffer: countBuf },
+        ]);
+
+        const cp = commandEncoder.beginComputePass();
+        cp.setPipeline(pFlags.pipe); cp.setBindGroup(0, bgFlags); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setBindGroup(0, bgScan);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
+        if (numBlocks > 1) { cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1); dispatches++; }
+        cp.setPipeline(pScat.pipe); cp.setBindGroup(0, bgScat); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.end();
+        dispatches += 4;
+      } else if (pass.kind === 'radixSort') {
+        const count = elemCounts.get(pass.keysId) ?? 1;
+        const bins = 1 << pass.radixBits;
+        const numBlocks = Math.max(1, Math.ceil(count / SCAN_WG_SIZE));
+        const totalHist = numBlocks * bins;
+        const histBlocks = Math.max(1, Math.ceil(totalHist / SCAN_WG_SIZE));
+        const valWStride = pass.valuesType ? strideWordsOf(pass.valuesType) : 1;
+        const keyBytes = Math.max(1, count) * 4;
+        const valBytes = Math.max(1, count) * valWStride * 4;
+        const finalEven = (pass.sortPasses & 1) === 0;
+
+        const keysA = finalEven
+          ? resolveOutputBuf(pass.outputId, `rad_ka:${pass.id}`, keyBytes, S)
+          : getScratch(`rad_ka:${pass.id}`, keyBytes, S);
+        const keysB = finalEven
+          ? getScratch(`rad_kb:${pass.id}`, keyBytes, S)
+          : resolveOutputBuf(pass.outputId, `rad_kb:${pass.id}`, keyBytes, S);
+        const valsA = (pass.valuesOutId && finalEven)
+          ? resolveOutputBuf(pass.valuesOutId, `rad_va:${pass.id}`, valBytes, S)
+          : getScratch(`rad_va:${pass.id}`, valBytes, S);
+        const valsB = (pass.valuesOutId && !finalEven)
+          ? resolveOutputBuf(pass.valuesOutId, `rad_vb:${pass.id}`, valBytes, S)
+          : getScratch(`rad_vb:${pass.id}`, valBytes, S);
+        const histBuf = getScratch(`rad_h:${pass.id}`, Math.max(64, totalHist * 4), S);
+        const spineBuf = getScratch(`rad_s:${pass.id}`, Math.max(16, histBlocks * 4), S);
+
+        const srcKeys = gpuBufs.get(pass.keysId);
+        if (srcKeys !== keysA) {
+          commandEncoder.copyBufferToBuffer(srcKeys, 0, keysA, 0, Math.min(srcKeys.size, keysA.size));
+        }
+        if (pass.valuesId) {
+          const vb = gpuBufs.get(pass.valuesId);
+          if (vb !== valsA) {
+            commandEncoder.copyBufferToBuffer(vb, 0, valsA, 0, Math.min(vb.size, valsA.size));
+          }
+        }
+
+        const entries = [
+          { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+          { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+          { binding: 3, visibility: C, buffer: { type: 'storage' } },
+          { binding: 4, visibility: C, buffer: { type: 'storage' } },
+          { binding: 5, visibility: C, buffer: { type: 'storage' } },
+          { binding: 6, visibility: C, buffer: { type: 'storage' } },
+        ];
+        const radixGrp = getPipeGroup(pass.id, pass.wgsl, entries, [
+          'cs_radix_histogram', 'cs_radix_scan_blocks', 'cs_radix_scan_spine', 'cs_radix_add_spine', 'cs_radix_scatter',
+        ]);
+
+        for (let p = 0; p < pass.sortPasses; p++) {
+          const even = (p & 1) === 0;
+          const uBuf = writeUniform(`u:${pass.id}:${p}`, new Uint32Array([count >>> 0, (p * pass.radixBits) >>> 0, numBlocks >>> 0, totalHist >>> 0]));
+          const bg = getBindGroup(`bg:${pass.id}:${p}`, radixGrp.bgl, [
+            { binding: 0, buffer: uBuf },
+            { binding: 1, buffer: even ? keysA : keysB },
+            { binding: 2, buffer: even ? valsA : valsB },
+            { binding: 3, buffer: even ? keysB : keysA },
+            { binding: 4, buffer: even ? valsB : valsA },
+            { binding: 5, buffer: histBuf },
+            { binding: 6, buffer: spineBuf },
+          ]);
+          const cp = commandEncoder.beginComputePass();
+          cp.setBindGroup(0, bg);
+          cp.setPipeline(radixGrp.pipes.cs_radix_histogram); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          cp.setPipeline(radixGrp.pipes.cs_radix_scan_blocks); cp.dispatchWorkgroups(histBlocks, 1, 1);
+          cp.setPipeline(radixGrp.pipes.cs_radix_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
+          if (histBlocks > 1) { cp.setPipeline(radixGrp.pipes.cs_radix_add_spine); cp.dispatchWorkgroups(histBlocks, 1, 1); dispatches++; }
+          cp.setPipeline(radixGrp.pipes.cs_radix_scatter); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          cp.end();
+          dispatches += 4;
+        }
+
+        const finalKeys = finalEven ? keysA : keysB;
+        const finalVals = finalEven ? valsA : valsB;
+        gpuBufs.set(pass.outputId, finalKeys);
+        elemCounts.set(pass.outputId, count);
+        if (pass.valuesOutId) {
+          gpuBufs.set(pass.valuesOutId, finalVals);
+          elemCounts.set(pass.valuesOutId, count);
+        }
+      }
+    }
+
+    const outMap = {};
+    for (const [k, id] of Object.entries(outputs)) outMap[k] = gpuBufs.get(id);
+    return {
+      outputs: outMap,
+      buffers: gpuBufs,
+      dispatches,
+      indirectDispatches,
+      bindGroupCreations,
+      bindGroupHits,
+    };
+  }
+
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
     for (const h of this.gpuResources) h.destroy();
     this.gpuResources.length = 0;
+    if (this.encodeCache) {
+      for (const b of this.encodeCache.ownedBuffers) {
+        try { b?.destroy(); } catch { /* cached encode buffer already freed */ }
+      }
+      this.encodeCache.ownedBuffers.length = 0;
+      this.encodeCache.inputs.clear();
+      this.encodeCache.outputs.clear();
+      this.encodeCache.buffers.clear();
+      this.encodeCache.uniforms.clear();
+      this.encodeCache.bindGroups.clear();
+      this.encodeCache = null;
+    }
     this.gpuPipelines.clear();
+  }
+
+  dispose() {
+    this.destroy();
   }
 }

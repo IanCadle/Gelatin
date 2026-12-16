@@ -389,7 +389,11 @@ const COMPRESSED_FORMAT_FEATURE = {
   'bc3-rgba-unorm': 'texture-compression-bc',
   'bc3-rgba-unorm-srgb': 'texture-compression-bc',
   'bc4-r-unorm': 'texture-compression-bc',
+  'bc4-r-snorm': 'texture-compression-bc',
   'bc5-rg-unorm': 'texture-compression-bc',
+  'bc5-rg-snorm': 'texture-compression-bc',
+  'bc6h-rgb-ufloat': 'texture-compression-bc',
+  'bc6h-rgb-float': 'texture-compression-bc',
   'bc7-rgba-unorm': 'texture-compression-bc',
   'bc7-rgba-unorm-srgb': 'texture-compression-bc',
   'etc2-rgb8unorm': 'texture-compression-etc2',
@@ -617,16 +621,44 @@ function upTex2D(device, src, temps, cache) {
     const feat = COMPRESSED_FORMAT_FEATURE[src.gpuFormat];
     if (feat && device.features?.has?.(feat)) {
       const m0 = src.mipLevels[0], { bw, bh, bpb } = blockInfo(src.gpuFormat);
-      const w = Math.max(bw, Math.ceil((m0.width ?? src.width) / bw) * bw);
-      const h = Math.max(bh, Math.ceil((m0.height ?? src.height) / bh) * bh);
-      const bytesPerRow = Math.ceil(w / bw) * bpb;
-      const rowsPerImage = Math.ceil(h / bh);
-      const data = m0.data ?? m0;
-      if (data?.byteLength >= bytesPerRow * rowsPerImage) {
-        const t = device.createTexture({ size: [w, h, 1], format: src.gpuFormat, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        device.queue.writeTexture({ texture: t }, data, { bytesPerRow, rowsPerImage }, [w, h, 1]);
+      const w0 = Math.max(bw, Math.ceil((m0.width ?? src.width) / bw) * bw);
+      const h0 = Math.max(bh, Math.ceil((m0.height ?? src.height) / bh) * bh);
+      const maxMips = Math.floor(Math.log2(Math.max(w0, h0))) + 1;
+      const validMips = [];
+      for (let level = 0; level < Math.min(src.mipLevels.length, maxMips); level++) {
+        const ml = src.mipLevels[level];
+        if (!ml) break;
+        const data = ml.data ?? ml;
+        const mipW = Math.max(1, ml.width ?? (w0 >> level));
+        const mipH = Math.max(1, ml.height ?? (h0 >> level));
+        const copyW = Math.max(bw, Math.ceil(mipW / bw) * bw);
+        const copyH = Math.max(bh, Math.ceil(mipH / bh) * bh);
+        const bytesPerRow = (copyW / bw) * bpb;
+        const rowsPerImage = copyH / bh;
+        if (!(data?.byteLength >= bytesPerRow * rowsPerImage)) break;
+        validMips.push({ level, copyW, copyH, bytesPerRow, rowsPerImage, data });
+      }
+      if (validMips.length > 0) {
+        const t = device.createTexture({
+          size: [w0, h0, 1],
+          mipLevelCount: validMips.length,
+          format: src.gpuFormat,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        for (const m of validMips) {
+          device.queue.writeTexture(
+            { texture: t, mipLevel: m.level },
+            m.data,
+            { bytesPerRow: m.bytesPerRow, rowsPerImage: m.rowsPerImage },
+            [m.copyW, m.copyH, 1],
+          );
+        }
         temps.push(t);
-        return { view: t.createView(), hardwareSrgb: src.gpuFormat.endsWith('-srgb') };
+        return {
+          view: t.createView({ baseMipLevel: 0, mipLevelCount: validMips.length }),
+          hardwareSrgb: src.gpuFormat.endsWith('-srgb'),
+          mipLevelCount: validMips.length,
+        };
       }
     }
   }

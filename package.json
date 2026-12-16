@@ -27,6 +27,11 @@
       "import": "./src/field/public.mjs",
       "default": "./src/field/public.mjs"
     },
+    "./compute": {
+      "types": "./types/compute.d.ts",
+      "import": "./src/field/compute-graph.mjs",
+      "default": "./src/field/compute-graph.mjs"
+    },
     "./geom": {
       "types": "./types/geom.d.ts",
       "import": "./src/geom/index.mjs",

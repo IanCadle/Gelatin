@@ -171,6 +171,16 @@ export interface TextureSampleOptions {
   sampler?: string;
 }
 
+/** External GPU texture binding descriptor for `defineMaterial({ textures })` bound in `@group(2)`. */
+export interface ExternalMaterialTextureDesc {
+  dimension?: '2d' | '3d' | 'cube';
+  sampleType?: 'float' | 'unfilterable-float';
+  view?: unknown;
+  texture?: unknown;
+  sampler?: unknown;
+  samplerName?: string;
+}
+
 /** Loop iteration handle passed to `Loop(count, ({ i, Break, Continue }) => ...)` callbacks. */
 export interface LoopCallbackArg {
   readonly i: LoopIndexExpr;
@@ -525,6 +535,8 @@ export interface MaterialFieldGraph {
   evalSurfaceCpu?: (inputs?: VertexEvalInputs) => Partial<MaterialSample> & Record<string, unknown>;
   vertexCompiled?: CompiledVertexField;
   texturesUsed?: Array<{ texture: string; sampler: string }>;
+  /** External `@group(2)` textures declared on `defineMaterial({ textures })`. */
+  textures?: Record<string, ExternalMaterialTextureDesc>;
   hoistedNonUniformTextureIds?: number[];
   diagnostics?: Array<{ level: string; code: string; message: string }>;
   isDynamic: boolean;
@@ -541,6 +553,8 @@ export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFie
   sourceTag?: string | SourceTag;
   file?: string | null;
   line?: number | null;
+  /** Optional external 2D/3D/cube GPU textures bound in `@group(2)` alongside `u_g4f` uniforms (obeys WebGPU 1.0 `<= 16` sampled textures/stage). */
+  textures?: Record<string, ExternalMaterialTextureDesc>;
 }
 
 /** Programmable PBR material descriptor compiled to WGSL + GLSL 300 es + CPU JS. */

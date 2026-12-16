@@ -46,7 +46,7 @@ export const BLEND = {
 
 // Lazy chunk loaders (paths do not match /gpu/, so esbuild splits them out of the minimal 1-ball bundle).
 const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'ssr', 'ssrBlr', 'taa', 'taaComp', 'bCsDn', 'bCsUp']);
-const TRANS_KEYS = new Set(['w', 'gB', 'gBCW', 'gF', 'gFCW', 'gSB', 'gSBCW', 'gSF', 'gSFCW', 'wboit', 'wboitCW', 'wboitRes']);
+const TRANS_KEYS = new Set(['w', 'gB', 'gBCW', 'gF', 'gFCW', 'gSB', 'gSBCW', 'gSF', 'gSFCW', 'wboit', 'wboitCW', 'wboitRes', 'shCatch', 'shCatchCW', 'shCatchDS']);
 const EXTRA_KEYS = new Set([
   'shSO', 'shSOCW', 'shSC', 'shSD', 'shScO', 'shScC', 'shScD',
   'pSO', 'pSOCW', 'pSC', 'pSD', 'pSCCW', 'pSDCW', 'pSTr', 'pSTrCW', 'pSTrDS', 'pSTrDSCW',
@@ -69,7 +69,8 @@ function createLayouts(device) {
   const sF = { sampler: { type: 'filtering' } }, sC = { sampler: { type: 'comparison' } };
   const s2d16 = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
   const mk = (l) => device.createBindGroupLayout({ entries: l.map(([visibility, sp, b], binding) => ({ binding: b ?? binding, visibility, ...sp })) });
-  return {
+  const extG2 = new Map();
+  const out = {
     frameOnly: mk([[VF, bU]]),
     sky: mk([[VF, bU], [F, t2], [F, sF]]),
     sh: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [V, bU], [V, bU], [F, tA], [F, bR]]),
@@ -99,6 +100,22 @@ function createLayouts(device) {
     cs: mk([[F, bU], [F, d2]]), wboitRes: mk([[F, bU], [F, t2], [F, t2]]), tileL: mk([[C, bU], [C, bR], [C, bS], [C, bU]]),
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
   };
+  out.fieldGroup2 = (extSpecs) => {
+    if (!extSpecs?.length) return out.fUni;
+    const key = extSpecs.map((t) => `${t.dimension}:${t.sampleType}`).join('|');
+    let bgl = extG2.get(key);
+    if (!bgl) {
+      bgl = device.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: VF, ...bU }, ...extSpecs.flatMap((t) => [
+          { binding: t.bindingTex, visibility: VF, texture: { sampleType: t.sampleType, viewDimension: t.dimension } },
+          { binding: t.bindingSmp, visibility: VF, sampler: { type: t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } },
+        ])],
+      });
+      extG2.set(key, bgl);
+    }
+    return bgl;
+  };
+  return out;
 }
 
 export { injectDdgiWgsl };
@@ -124,7 +141,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
   const dsR = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' };
   const dsEq = { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'equal' };
   const dsA = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' };
-  const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], swapT = [{ format: swapFormat }], pkT = [{ format: 'r32uint' }];
+  const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], hdrPre = [{ format: 'rgba16float', blend: BLEND.premultiplied }], swapT = [{ format: swapFormat }], pkT = [{ format: 'r32uint' }];
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
   const rp = (layout, code, vs, fs, o = {}) => {
@@ -195,6 +212,9 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
       wboit: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
       wboitCW: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, ff: 'cw', t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
       wboitRes: rp(pl(b.wboitRes), m.WBOIT_RESOLVE_WGSL, 'vs_post', 'fs_wboit_resolve', { t: hdrBl }),
+      shCatch: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', t: hdrPre, ds: dsR, m: 0 }),
+      shCatchCW: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', ff: 'cw', t: hdrPre, ds: dsR, m: 0 }),
+      shCatchDS: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, t: hdrPre, ds: dsR, m: 0 }),
     });
   };
   const registerExtra = (m) => {
@@ -533,15 +553,16 @@ export class Pipelines {
     return p;
   }
 
-  /** Synchronous 1x direct-tonemapped pipeline for offscreen renderToTexture targets (works even before HDR passes load!). */
+  /** Synchronous 1x pipeline for offscreen renderToTexture targets (linear HDR for `rgba16float`, tone-mapped SDR otherwise). */
   rtt(name, format = 'rgba8unorm') {
-    const dk = name === 'sky' ? 'skyDirect' : (/^(p(O|C|D)(CW)?|pLine|pLineStrip|pPoint)$/.test(name) ? `${name}Direct` : null);
+    const hdr = format === 'rgba16float';
+    const dk = name === 'sky' ? (hdr ? 'sky' : 'skyDirect') : (/^(p(O|C|D)(CW)?|pLine|pLineStrip|pPoint)$/.test(name) ? (hdr ? name : `${name}Direct`) : null);
     if (!dk || !this.described[dk]) return null;
     const key = `${dk}:${format}:${this.traits}`;
     let p = this.rtts.get(key);
     if (!p) {
       const desc = this.described[dk]();
-      const lean = this._leanDesc(dk, desc, this.traits);
+      const lean = hdr ? null : this._leanDesc(dk, desc, this.traits);
       const base = lean ?? desc;
       const consts = !lean && this.traits >= 0 && /^fs_(pbr|sky)/.test(base.fragment?.entryPoint) ? traitConstants(this.traits) : undefined;
       p = this.device.createRenderPipeline({
@@ -610,15 +631,20 @@ export class Pipelines {
     const buildFromMod = (m) => {
       this._regExtra(m);
       const fields = m.extractFieldUniforms(graph);
+      const extTextures = m.normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16);
+      const group2Layout = fields.length || extTextures.length ? l.fieldGroup2(extTextures) : null;
+      made.group2Layout = group2Layout;
+      made.extTextures = extTextures;
       d.pushErrorScope?.('validation');
       const code = injectDdgiWgsl(m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
         ast: graph.ast,
         hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
         heightGradFn: graph.heightGradFn,
         displacementSpace: graph.vertexCompiled?.displacementSpace,
+        extTextures,
       }), this.ddgiWgsl);
       const module = d.createShaderModule({ code });
-      const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(fields.length ? [l.fUni] : [])] });
+      const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])] });
       const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];
       for (const [variant, entryPoint, target, depthWriteEnabled, cullMode, sampleCount] of variants) {
         for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {

@@ -714,7 +714,21 @@ const PAINT_KEYS = ['texture', 'baseColorTexture', 'normalTexture', 'metallicRou
 const REMOVED_SETTINGS = /* @__PURE__ */ (() => ({ ...REMOVED_MATERIAL_KEYS, ...Object.fromEntries(PAINT_KEYS.map((k) => [k, PAINTED])) }))();
 // Everything else a material accepts is passed on as given.
 const SETTING_KEYS = /* @__PURE__ */ (() => [...MATERIAL_KEYS].filter((k) => !Object.hasOwn(MATERIAL_CHANNELS, k) && !PAINT_KEYS.includes(k) && k !== 'sourceTag'))();
-const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold']))();
+const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures']))();
+
+function normalizeDefineTextures(rawTex) {
+  if (!rawTex || typeof rawTex !== 'object') return null;
+  const out = {};
+  for (const [k, s] of Object.entries(rawTex)) {
+    if (!s || typeof s !== 'object') continue;
+    out[k] = {
+      ...s,
+      dimension: s.dimension === '3d' || s.dimension === 'cube' ? s.dimension : '2d',
+      sampleType: s.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float',
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
 
 const VERTEX_RESULT_KEYS = ['positionOffset', 'vertexNormal', 'maxDisplacement', 'displacementSpace'];
 
@@ -818,6 +832,8 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       : opts.sourceTag)
     : makeSourceTag(id, { file: opts.file ?? null, line: opts.line ?? null, kind: 'material' });
   const unit = (v) => clampNumber(v, 0, 1);
+  const extTex = normalizeDefineTextures(opts.textures);
+  const extTexSig = extTex ? Object.entries(extTex).map(([k, v]) => `${k}:${v.dimension}:${v.sampleType}:${v.samplerName ?? ''}`).join('|') : '';
 
   if (vtxPreBuilt) {
     const compiledVtx = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
@@ -845,7 +861,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       if (value != null) settings[key] = value;
     }
     const wgslMat = buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys);
-    const hash = hashWgslStr(wgslMat + compiledVtx.wgslVertex);
+    const hash = hashWgslStr(wgslMat + compiledVtx.wgslVertex + extTexSig);
     const isDynamic = compiledVtx.usesTime || compiledVtx.usedUniforms.length > 0;
     const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => surfaceKeys.has(ch));
 
@@ -889,6 +905,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
         evalSurfaceCpu: compiledVtx.evalSurfaceCpu,
         vertexCompiled: compiledVtx,
         texturesUsed: compiledVtx.texturesUsed,
+        ...(extTex ? { textures: extTex } : null),
         hoistedNonUniformTextureIds: compiledVtx.hoistedNonUniformTextureIds,
         diagnostics: compiledVtx.diagnostics,
         isDynamic,
@@ -938,6 +955,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   }
 
   const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => Object.hasOwn(channels, ch));
+  const finalHash = extTexSig ? hashWgslStr(compiled.hash + extTexSig) : compiled.hash;
 
   return {
     kind: 'MaterialDesc',
@@ -955,7 +973,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     isDynamic: compiled.isDynamic,
     estimatedCost: compiled.estimatedCost,
     sourceTag: matSourceTag,
-    hash: compiled.hash,
+    hash: finalHash,
     fieldGraph: {
       ast: channels,
       wgsl: compiled.wgsl,
@@ -966,6 +984,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad,
       heightGradFn: compiled.heightGradFn,
       extendedChannels,
+      ...(extTex ? { textures: extTex } : null),
       isDynamic: compiled.isDynamic,
       estimatedCost: compiled.estimatedCost,
       hoistCandidates: compiled.hoistCandidates,
@@ -973,7 +992,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       optimizationReport: compiled.optimizationReport,
       usedInputs: compiled.usedInputs,
       usedHelpers: compiled.usedHelpers,
-      hash: compiled.hash,
+      hash: finalHash,
     },
   };
 }

@@ -174,6 +174,7 @@ export interface CustomPassUpdateContext {
   time: number;
   dt: number;
   frameIndex: number;
+  frame: number;
   width: number;
   height: number;
   msaa: number;
@@ -185,6 +186,11 @@ export interface CustomPassUpdateContext {
   shadowViewProj0: Float32Array;
   shadowViewProj1: Float32Array;
   frameUniformBuffer: GPUBuffer;
+  frameBuffer: GPUBuffer | null;
+  hdrColorView: GPUTextureView | null;
+  opaqueColorView: GPUTextureView | null;
+  resolvedDepthView: GPUTextureView | null;
+  velocityView: GPUTextureView | null;
   frameBindGroup: GPUBindGroup;
   mainSceneBindGroup: GPUBindGroup;
   /** What `createResources()` returned. */
@@ -201,26 +207,35 @@ export interface CustomPassResources {
   [key: string]: any;
 }
 
+export type CustomComputePassStage = 'preShadow' | 'preOpaque' | 'postOpaque' | 'postProcess';
+
 export interface CustomComputePassDesc {
   id: string;
-  wgsl: string;
+  wgsl?: string;
   entryPoint?: string;
+  stage?: CustomComputePassStage;
+  needsOpaqueColor?: boolean;
+  needsDepth?: boolean;
+  needsVelocity?: boolean;
   bindGroupLayoutEntries?: GPUBindGroupLayoutEntry[];
   workgroups?: [number, number, number] | ((ctx: CustomPassUpdateContext) => [number, number, number]);
   createResources?: (ctx: CustomPassContext) => CustomPassResources;
   updateUniforms?: (ctx: CustomPassUpdateContext) => void;
   beforeDispatch?: (ctx: CustomPassUpdateContext) => void;
+  shouldDispatch?: (ctx: CustomPassUpdateContext) => boolean;
   /** Dispatch yourself, in place of `workgroups`. */
   dispatch?: (pass: GPUComputePassEncoder, ctx: CustomPassUpdateContext) => void;
+  /** Direct command-encoder hook (e.g. `ComputeGraphRunner.encode(encoder, bindings)`) without requiring `wgsl`. */
+  execute?: (encoder: GPUCommandEncoder, ctx: CustomPassUpdateContext) => void;
 }
 
-export type CustomComputePassHandle = CustomPassHandle<'compute', CustomComputePassDesc, GPUComputePipeline>;
+export type CustomComputePassHandle = CustomPassHandle<'compute', CustomComputePassDesc, GPUComputePipeline | null>;
 
 export type CustomRenderPassBlend = 'none' | 'additive' | 'alpha' | 'premultiplied' | GPUBlendState;
-export type CustomRenderPassStage = 'postOpaque' | 'transparent';
+export type CustomRenderPassStage = 'postOpaque' | 'transparent' | 'postProcess';
 
 export interface CustomRenderPassDrawContext extends CustomPassUpdateContext {
-  pipeline: GPURenderPipeline;
+  pipeline: GPURenderPipeline | null;
 }
 
 /** The parts of a pipeline that a pass may set. */
@@ -236,9 +251,12 @@ export interface CustomPipelineDesc {
 
 export interface CustomRenderPassDesc extends CustomPipelineDesc {
   id: string;
-  /** Entry points: `vs_main` and `fs_main`. */
-  wgsl: string;
+  /** Entry points: `vs_main` and `fs_main` (optional when `execute` is provided for `'postProcess'` passes). */
+  wgsl?: string;
   stage?: CustomRenderPassStage;
+  needsOpaqueColor?: boolean;
+  needsDepth?: boolean;
+  needsVelocity?: boolean;
   includeFrameBindGroup?: boolean;
   /** Bind the whole main scene (frame, lights, materials, shadows, sky light) at `@group(0)`. */
   includeMainSceneBindGroup?: boolean;
@@ -249,8 +267,9 @@ export interface CustomRenderPassDesc extends CustomPipelineDesc {
   createResources?: (ctx: CustomPassContext) => CustomPassResources;
   updateUniforms?: (ctx: CustomPassUpdateContext) => void;
   draw?: (pass: GPURenderPassEncoder, ctx: CustomRenderPassDrawContext) => void;
+  execute?: (encoder: GPUCommandEncoder, ctx: CustomRenderPassDrawContext) => void;
 }
-export type CustomRenderPassHandle = CustomPassHandle<'render', CustomRenderPassDesc, GPURenderPipeline>;
+export type CustomRenderPassHandle = CustomPassHandle<'render', CustomRenderPassDesc, GPURenderPipeline | null>;
 
 export type ToneMappingMode = 'agx' | 'pbr-neutral' | 'none' | 'extended';
 
@@ -625,12 +644,37 @@ export interface OceanDebugViews {
   sampleSpectrumPreview(outRgba: Uint8ClampedArray, size: number, time?: number, cascade?: number): void;
 }
 
+export interface GpuRenderToTextureHandle {
+  texture: GPUTexture;
+  view: GPUTextureView;
+  width: number;
+  height: number;
+  format: string;
+  mipLevelCount: number;
+  dispose(): void;
+}
+
+export type MaterialExternalTextureBinding =
+  | GPUTextureView
+  | GPUTexture
+  | { view?: GPUTextureView; texture?: GPUTexture; sampler?: GPUSampler };
+
 export interface RenderToTextureOptions {
   /** Pixels (default 512). */
   width?: number;
   height?: number;
-  /** The result of an earlier call, to draw over it. With another size it is destroyed and a new one is made. */
-  texture?: ExternalTextureSource | null;
+  /** The result of an earlier call, to draw over it. With another size/format/mipCount it is destroyed and a new one is made. */
+  texture?: ExternalTextureSource | GpuRenderToTextureHandle | null;
+  /** Color target format (`'rgba8unorm'` default, or `'rgba16float'` for linear HDR reflections). */
+  format?: 'rgba8unorm' | 'rgba16float' | string;
+  /** Generate full mipmap chain on GPU after rendering (default `false`). */
+  mipmaps?: boolean;
+  /** Optional world-space oblique near clip plane `[nx, ny, nz, d]` keeping `dot(N, P) + d >= 0`. */
+  clipPlane?: readonly [number, number, number, number] | Float32Array | null;
+  /** Optional object/scatter IDs excluded cleanly for this RTT render without mutating scene visibility. */
+  excludeIds?: readonly (string | number)[] | Set<string | number> | null;
+  /** When `true`, returns `{ texture, view, width, height, format, mipLevelCount, dispose }` directly with zero CPU readback. */
+  gpuTexture?: boolean;
 }
 
 export interface WebGpuCinemaRenderer extends SceneEdits {}
@@ -676,6 +720,10 @@ export declare class WebGpuCinemaRenderer {
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   addObject(object: RenderObjectInput): boolean;
   removeObject(ref: string | number): boolean;
+  /** In-place GPU sub-buffer update for a scatter layer (`0` buffer reallocations; `GPURenderBundle` stays valid). */
+  updateScatter(id: string | number, packedSubArray: ArrayBuffer | ArrayBufferView, recordOffset?: number): boolean;
+  /** Bind or hot-swap external 2D/3D/cube `GPUTextureView`s in `@group(2)` for a `defineMaterial({ textures })` material. */
+  setMaterialTextures(ref: string | number, viewsMap: Record<string, MaterialExternalTextureBinding>): boolean;
   /** Parts left out keep their value; naming a preset starts from that preset. */
   setEnvironment(env?: EnvironmentInput | PresetName): void;
   setLights(lights?: readonly LightDesc[]): void;
@@ -737,8 +785,9 @@ export declare class WebGpuCinemaRenderer {
 
   /** Draw a frame. False when none was drawn: before init, while the graphics card is lost, or when it is still busy with two frames. */
   render(camera: RenderCameraInput, timeSec?: number, opts?: RenderFrameOptions): boolean;
-  /** Draw what `camera` sees into an `rgba8unorm` texture. It is yours to destroy. Null when nothing was drawn. */
-  renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | null;
+  /** Draw what `camera` sees into a GPU texture (`rgba8unorm` or `rgba16float`, optional mipmaps, oblique `clipPlane`, `excludeIds`). */
+  renderToTexture(camera: RenderCameraInput, timeSec: number | undefined, opts: RenderToTextureOptions & { gpuTexture: true }): GpuRenderToTextureHandle | null;
+  renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | GpuRenderToTextureHandle | null;
   pickAt(x: number, y: number): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
   getTelemetry(opts: { exact: true }): Promise<GpuTelemetry>;
