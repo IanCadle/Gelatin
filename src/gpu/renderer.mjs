@@ -167,16 +167,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   capabilities() {
-    const s = this._settings;
-    return {
-      backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: s.shadowSize,
-      msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
-      computePasses: true, skinning: true, liveFieldMaterials: true, clusteredLighting: true,
-      maxLights: MAX_CLUSTER_LIGHTS, externalTextures: false, autoInstancing: true, aovModes: AOV_NAMES,
-      spotShadows: true, pointShadows: true, alphaBlend: true, renderTarget: true, viewports: true,
-      gpuCulling: true, directSwapchain: true, rteFloat64: true, optionalFeatures: [...this._enabledFeatures],
-      isMobileTbdr: this._isMobileTbdr, isTbdr: this._isTbdr, forceBaseline: Boolean(this.opts.forceBaseline), adapterInfo: this.adapter?.info ?? null, hdrCanvas: this._hdrCanvas, wboit: true, preSkinning: Boolean(this._preSkinActive && this._preSkin), timestampQueries: Boolean(this._tsProf), zBinning: false, visBufferHook: true,
-    };
+    return opsMod ? opsMod.buildCapabilitiesOp(this, AOV_NAMES, MAX_CLUSTER_LIGHTS) : { backend: 'webgpu', externalTextures: false, reflectionProbes: false, zBinning: false, preSkinning: false };
   }
 
   get frameIndex() { return this._frame; }
@@ -223,13 +214,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   requestMotionVectors(enable = true) {
     this._motionRequests = Math.max(0, this._motionRequests + (enable ? 1 : -1));
     if (this._motionRequests > 0) this._ensureOptionalTargets(true);
+    else if (this._rt.mv) { this._rt.mv.destroy(); this._rt.mv = this._rt.mvv = null; this._bind(); }
   }
   getResolvedDepthView() { return (this._depthInDv && this._settings.msaa === 1 && this._rt.dv) || this._rt.odv || (this._settings.msaa === 1 ? this._rt.dv ?? null : null); }
   getPrevViewProj() { return this._prevViewProj ?? this._steadyViewProj; }
   hasValidPrevDepth() { return Boolean(!this._aside && this._hasDepth && (this._rt.odv || (this._settings.msaa === 1 && this._rt.dv))); }
   isSunShadowDirty() { return Boolean(this._sunShadowDirty); }
   invalidateSunShadow() { this._sunShadowInvalid = true; this._staticSunCount = 0; for (const c of this._localShadowCache) if (c) c.valid = false; }
-  resetTAA() { this._taaReset = true; }
+  resetTAA() { this._taaReset = true; this._ext?.resetHistory?.(); }
   flushPendingPositions() { this._world?.flushPendingPositions?.(); }
 
   _computeSimpleFlags(world = this._world) {
@@ -322,14 +314,15 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._bind();
     this.opts.onNeedsFrame?.();
   }
-  setTAAU(o) { return this._deferredExt('taau', o); }
-  setXeGTAO(o) { return this._deferredExt('xegtao', o); }
-  setFroxelFog(o) { return this._deferredExt('froxelFog', o); }
-  setDecals(o) { return this._deferredExt('decals', o); }
-  setAreaLights(o) { return this._deferredExt('areaLights', o); }
-  setDoF(o) { return this._deferredExt('dof', o); }
+  setTAAU(o) { return this._extOp('taau', o); }
+  setXeGTAO(o) { return this._extOp('xegtao', o); }
+  setFroxelFog(o) { return this._extOp('froxelFog', o); }
+  setDecals(o) { return this._extOp('decals', o); }
+  setAreaLights(o) { return this._extOp('areaLights', o); }
+  setDoF(o) { return this._extOp('dof', o); }
+  setAutoExposure(o) { return this._extOp('autoExposure', o); }
   setReflectionProbes(o) { return this._deferredExt('reflectionProbes', o); }
-  setStyle(o) { return this._deferredExt('style', o); }
+  setStyle(o) { return this._extOp('style', o); }
   setGI(mode, opts) {
     if (mode === 'ddgi' || mode === true || mode?.mode === 'ddgi') {
       this._live.gi = { mode: typeof mode === 'object' ? { ...mode } : mode, opts: opts ? { ...opts } : undefined };
@@ -642,7 +635,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return Boolean(
       s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || (checkBloom && e.bloomStrength > 0.001)
       || s.aov !== 0 || this._hasHdrRenderPass() || visNeedsHdr || this._drsScale < 0.999
-      || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft
+      || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive
     );
   }
 
@@ -814,6 +807,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._halves = [1, 2, 3].map((k) => [Math.max(1, w >> k), Math.max(1, h >> k)]);
     this._taaReset = true; this._hasDepth = false; this.invalidateSunShadow();
     this._ensureOptionalTargets();
+    this._ext?.resize?.(w, h);
     this._writePost(); this._bind();
   }
 
@@ -967,18 +961,25 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const drsW = drsActive ? (this.width >= 2 ? Math.max(2, Math.round(this.width * this._drsScale) & ~1) : 1) : this.width;
     const drsH = drsActive ? (this.height >= 2 ? Math.max(2, Math.round(this.height * this._drsScale) & ~1) : 1) : this.height;
     let jx = 0, jy = 0;
-    if (taa) {
+    const tu = !viewport ? this._ext?.state?.taau : null;
+    if (tu) {
+      const j = tu.getJitter(this._frame); this._taauJitter = j;
+      jx = j.ndcX; jy = j.ndcY;
+      for (let c = 0; c < 16; c += 4) { vp[c] += jx * steady[c + 3]; vp[c + 1] += jy * steady[c + 3]; }
+    } else if (taa) {
+      this._taauJitter = null;
       const k = this._frame & 15;
       jx = (HALTON_X[k] - 0.5) * (2 / drsW); jy = (HALTON_Y[k] - 0.5) * (2 / drsH);
       // Additive clip-space jitter: shifts NDC by (+jx, +jy) on top of any off-axis principalOffset (-ox, -oy).
       for (let c = 0; c < 16; c += 4) { vp[c] += jx * steady[c + 3]; vp[c + 1] += jy * steady[c + 3]; }
-    }
+    } else this._taauJitter = null;
     mat4.invert(vp, this._invViewProj);
 
     const ahead = vec3.normalize(vec3.sub(targetRel, eyeRel)), right = vec3.normalize(vec3.cross(ahead, camUp)), up = vec3.cross(right, ahead), tan = Math.tan(fov / 2);
     const offX = principalOffset ? (Number(principalOffset[0]) || 0) : (activeProj[15] === 0 ? -(activeProj[8] || 0) : 0);
     const offY = principalOffset ? (Number(principalOffset[1]) || 0) : (activeProj[15] === 0 ? -(activeProj[9] || 0) : 0);
-    const sun = e.sunDir, shadow = s.shadows ? e.shadowStrength : 0, distance = Math.max(0.2, vec3.dist(eyeRel, targetRel)), last = this._lastPose;
+    const vsmOn = Boolean(this._worldPasses?.vsmActive);
+    const sun = e.sunDir, shadow = s.shadows && !vsmOn ? e.shadowStrength : 0, distance = Math.max(0.2, vec3.dist(eyeRel, targetRel)), last = this._lastPose;
     if (!this._aside) {
       if (last && (vec3.dist(eye, last.eye) > distance * 0.5 || vec3.dot(ahead, last.ahead) < 0.7)) this._hasDepth = false;
       this._lastPose = { eye: [eye[0], eye[1], eye[2]], ahead };
@@ -1011,14 +1012,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     f[72] = e.sunColor[0]; f[73] = e.sunColor[1]; f[74] = e.sunColor[2]; f[75] = e.ambientIntensity;
     const bgCol = e.backgroundColor, isStudio = e.preset === 'studio';
     f[76] = isStudio && bgCol ? bgCol[0] : e.skyZenith[0]; f[77] = isStudio && bgCol ? bgCol[1] : e.skyZenith[1]; f[78] = isStudio && bgCol ? bgCol[2] : e.skyZenith[2]; f[79] = e.cloudCoverage;
-    f[80] = e.skyHorizon[0]; f[81] = e.skyHorizon[1]; f[82] = e.skyHorizon[2]; f[83] = e.fogDensity;
+    f[80] = e.skyHorizon[0]; f[81] = e.skyHorizon[1]; f[82] = e.skyHorizon[2]; f[83] = this._ext?.froxelFogActive ? 0 : e.fogDensity;
     f[84] = e.groundColor[0]; f[85] = e.groundColor[1]; f[86] = e.groundColor[2]; f[87] = e.fogHeightFalloff;
     f[88] = e.waterLevel - oy; f[89] = e.windSpeed; f[90] = e.windDir[0]; f[91] = e.windDir[1];
     f[92] = e.exposure; f[93] = e.bloomStrength; f[94] = e.bloomThreshold; f[95] = e.vignette;
     const wetH = this._oceanIfft?.shoreWetness ?? 0;
     const wetBits = wetH > 0.001 ? ((1 << 27) | ((clamp(Math.round(wetH / 0.2), 1, 15) & 15) << 28)) : 0;
     const bgBit = bgCol ? (1 << 23) : 0;
-    u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((this._frame & 0x007fffff) | bgBit | ((this._toneMode & 3) << 24) | (s.contactShadows && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
+    u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((this._frame & 0x007fffff) | bgBit | ((this._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
     for (let k = 0; k < 3; k++) {
       const b = e.softboxes[k], o = 100 + k * 8;
       if (b) { f[o] = b.dir[0]; f[o + 1] = b.dir[1]; f[o + 2] = b.dir[2]; f[o + 3] = b.intensity; f[o + 4] = b.color[0]; f[o + 5] = b.color[1]; f[o + 6] = b.color[2]; f[o + 7] = b.width; }
@@ -1036,7 +1037,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (s.lights.length > MAX_UNIFORM_LIGHTS) opsMod?.updateClusterZBounds(this, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT);
     f.set(sun0, 256); f.set(sun1, 272);
     f[288] = singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85; f[289] = e.shadowNormalBias != null ? e.shadowNormalBias : clamp(wideRadius * 0.002, 0.00015, 0.068); f[290] = 0.00075; f[291] = singleCascade ? 1.0 : sharpRadius * 0.3;
-    f[292] = Number((s.ssao || s.ssgi) && smooth); f[293] = s.ssao ? e.ssaoStrength : 0; f[294] = s.ssgi ? e.ssgiStrength : 0; f[295] = e.ssaoRadius;
+    const xe = this._ext?.state?.xegtao;
+    f[292] = Number((s.ssao || s.ssgi || Boolean(xe)) && smooth);
+    f[293] = xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0);
+    f[294] = xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0);
+    f[295] = e.ssaoRadius;
     f.set(this._prevViewProj, 296);
     // hdriParams.w: 2 = user HDRI+bg, 1 = user HDRI IBL, 0.5 = dynamic baked sky cubemap + L2 SH, 0 = analytic fallback.
     f[312] = hdri ? e.hdriIntensity : skyBaked ? 1.0 : 0;
@@ -1342,7 +1347,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
 
-    if (this._shadowArea && this._sunShadowDirty && (lists.shadow.length + this._working('shadow').length > 0 || w.scatter.some((sc) => !sc.hidden && sc.castShadow))) {
+    if (this._shadowArea && this._sunShadowDirty && !this._worldPasses?.vsmActive && (lists.shadow.length + this._working('shadow').length > 0 || w.scatter.some((sc) => !sc.hidden && sc.castShadow))) {
       const sunCount = Math.min(this._sunSlices.length, Math.max(1, this._activeSunCascades));
       for (let k = 0; k < sunCount; k++) calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
       const allReady = lists.shadow.every((it) => Boolean(pipes.use(it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
@@ -1364,7 +1369,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const worldDepth = Boolean(this._worldPasses?.needsDepth && !this._aside);
     const customNeedsOpq = computes.some((c) => c.needsOpaqueColor) || custom.some((c) => c.needsOpaqueColor);
     const customNeedsDepth = computes.some((c) => c.needsDepth) || custom.some((c) => c.needsDepth);
-    const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || this._depthRequests > 0 || this._motionRequests > 0 || this._visProviders.size > 0 || Boolean(this._preLightingHook) || Boolean(this._oceanIfft) || worldDepth || customNeedsDepth;
+    const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || this._depthRequests > 0 || this._motionRequests > 0 || this._visProviders.size > 0 || Boolean(this._preLightingHook) || Boolean(this._oceanIfft) || worldDepth || customNeedsDepth || Boolean(this._ext?.needsDepth);
     const drawCustom = (pass, stage, depthWrite, isDirect = false) => {
       let n = 0;
       for (const c of custom) {

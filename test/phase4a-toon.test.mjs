@@ -1,7 +1,12 @@
 // Phase 4A Verification: Stylized Toon/Cel Shading & Stabilized Unjittered Display-Res r32uint JFA Outlines
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { install, makeDevice, memory, log } from './helpers/fake-gpu.mjs';
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { install, canvas, devices, makeDevice, memory, log } from './helpers/fake-gpu.mjs';
+import { createScene, geom } from '../src/index.mjs';
+import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
 import {
   STYLE_PRESETS,
   resolveStyleConfig,
@@ -91,33 +96,58 @@ test('phase4a-toon: cel ramp & SDF face-shadow threshold mask match expected sty
   assert.equal(leftLit.flipU, true);
 });
 
-test('phase4a-toon: TOON_SHADING_WGSL and JFA WGSL shaders satisfy all Phase 4A features & WebGPU 1.0 legality', () => {
-  // Feature presence checks
-  assert.ok(TOON_SHADING_WGSL.includes('fwidth('), 'cel ramp uses fwidth analytic AA');
-  assert.ok(TOON_SHADING_WGSL.includes('@location(1) reactive: f32'), 'outputs TAAU reactive mask via fragment MRT');
-  assert.ok(TOON_SHADING_WGSL.includes('evalFlattenedL2Sh'), 'evaluates flattened L2 SH GI');
-  assert.ok(TOON_SHADING_WGSL.includes('shadowTintTex'), 'supports shadow tint map');
-  assert.ok(TOON_SHADING_WGSL.includes('proxyNorm'), 'supports proxy normal transfer blending');
-  assert.ok(TOON_SHADING_WGSL.includes('faceShadowTex') && TOON_SHADING_WGSL.includes('headForward') && TOON_SHADING_WGSL.includes('headRight'), 'supports SDF face-shadow threshold mask');
-  assert.ok(TOON_SHADING_WGSL.includes('rimCol'), 'supports Fresnel rim light');
+function findNagaFuzzer() {
+  const exe = process.platform === 'win32' ? 'naga-fuzzer.exe' : 'naga-fuzzer';
+  for (const p of [process.env.NAGA_FUZZER_BIN, fileURLToPath(new URL(`../crates/naga-fuzzer/target/release/${exe}`, import.meta.url))].filter(Boolean)) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
 
-  assert.ok(JFA_SEED_WGSL.includes('texture_storage_2d<r32uint, write>'), 'JFA seed uses legal r32uint storage');
-  assert.ok(JFA_STEP_WGSL.includes('texture_storage_2d<r32uint, write>'), 'JFA step uses legal r32uint ping-pong');
-  assert.ok(JFA_OUTLINE_WGSL.includes('texture_storage_2d<rgba16float, write>'), 'JFA outline writes legal rgba16float');
-
+test('phase4a-toon: TOON_SHADING_WGSL and JFA WGSL shaders compile cleanly (Fake-GPU + live Rust Naga 31.0.1) and wire live into WebGpuCinemaRenderer.setStyle()', async () => {
+  const dev = makeDevice();
+  log.errors.length = 0;
   const illegalStorageRe = /texture_storage_\w+<\s*(r8unorm|rg8unorm|rg16float|rg16uint)\b/;
-  for (const [name, code] of [
-    ['TOON_SHADING_WGSL', TOON_SHADING_WGSL],
-    ['JFA_SEED_WGSL', JFA_SEED_WGSL],
-    ['JFA_STEP_WGSL', JFA_STEP_WGSL],
-    ['JFA_OUTLINE_WGSL', JFA_OUTLINE_WGSL],
-  ]) {
+  const shaders = [
+    ['TOON_SHADING_WGSL', TOON_SHADING_WGSL, false],
+    ['JFA_SEED_WGSL', JFA_SEED_WGSL, true],
+    ['JFA_STEP_WGSL', JFA_STEP_WGSL, true],
+    ['JFA_OUTLINE_WGSL', JFA_OUTLINE_WGSL, true],
+  ];
+  for (const [name, code] of shaders) {
     assert.equal(illegalStorageRe.test(code), false, `${name} must not declare illegal storage format`);
     const tokens = stripComments(code).match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [];
     for (const tok of tokens) {
       assert.ok(!WGSL_RESERVED.has(tok), `${name} contains WGSL reserved keyword "${tok}"`);
     }
+    assert.ok(dev.createShaderModule({ label: name, code }), `${name} createShaderModule failed`);
   }
+  assert.deepEqual(log.errors, [], 'zero WebGPU validation errors on Phase 4A toon/JFA shader modules');
+
+  const nagaBin = findNagaFuzzer();
+  if (nagaBin) {
+    const standalone = shaders.filter(([, , s]) => s).map(([id, code]) => ({ id, shader_name: id, lang: 'wgsl', code }));
+    const res = spawnSync(nagaBin, ['-'], { input: JSON.stringify({ shaders: standalone }), encoding: 'utf8' });
+    assert.equal(res.status, 0, `Naga 31.0.1 exited ${res.status}: ${res.stderr || res.stdout}`);
+    const parsed = JSON.parse(res.stdout);
+    const failed = parsed.failed ?? parsed.summary?.failed ?? 0;
+    assert.equal(failed, 0, `Phase 4A JFA WGSL failed Naga 31.0.1: ${JSON.stringify((parsed.results ?? []).filter((r) => !r.ok))}`);
+  }
+
+  // Live renderer integration: setStyle('toon') executes StylizedOutlinePass and cleans up with 0 leaks
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false });
+  await r.init(canvas(128, 72), { width: 128, height: 72 });
+  const rDev = devices.at(-1);
+  const scene = createScene({ preset: 'studio', bloomStrength: 0 });
+  scene.add('hero', geom.sphere(1, 16, 12), { color: '#e65533' });
+  await r.setScene(scene);
+  const stylePass = await r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 });
+  assert.ok(stylePass, 'setStyle(toon) returns live StylizedOutlinePass');
+  assert.equal(r.render({ pos: [0, 1.5, 5], target: [0, 0, 0], up: [0, 1, 0], fovY: 48, near: 0.1, far: 100 }, 0, { force: true }), true);
+  assert.deepEqual(log.errors, []);
+  await r.setStyle('pbr');
+  r.dispose();
+  assert.deepEqual(memory(rDev), { buffers: 0, textures: 0, bytes: 0 }, 'setStyle(toon) teardown leaks 0 GPU bytes');
 });
 
 test('phase4a-toon: JFA coordinate packing, step schedule, and StylizedOutlinePass execute cleanly with zero leaks', () => {

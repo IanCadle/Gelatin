@@ -13,11 +13,11 @@ fn resolveMinMax(p:vec4f)->vec2f{let c=vec2i(p.xy);let n=textureNumSamples(dM);v
 // indirect-only SSAO modulation, energy-conserving SSR replacement, and seamless volumetric underwater Beer-Lambert + 8-step Mie god-rays.
 export const COMPOSITE_AGX_WGSL = `${COMMON_WGSL}${G0_F}
 struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u};
-@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;@group(0)@binding(6)var csT:texture_2d<f32>;@group(0)@binding(7)var dT:texture_depth_2d;@group(0)@binding(8)var causticT:texture_2d<f32>;@group(0)@binding(9)var<uniform>u_water:WaterUniforms;${POST_VS}
+@group(0)@binding(1)var hT:texture_2d<f32>;@group(0)@binding(2)var bT:texture_2d<f32>;@group(0)@binding(3)var sL:sampler;@group(0)@binding(4)var aT:texture_2d<f32>;@group(0)@binding(5)var ssrT:texture_2d<f32>;@group(0)@binding(6)var csT:texture_2d<f32>;@group(0)@binding(7)var dT:texture_depth_2d;@group(0)@binding(8)var causticT:texture_2d<f32>;@group(0)@binding(9)var<uniform>u_water:WaterUniforms;@group(0)@binding(10)var<storage,read>u_autoExp:vec4f;${POST_VS}
 @fragment fn fs_composite(i:PostOut)->@location(0)vec4f{let dSc=max(u_frame.timeInfo.zw,vec2f(0.5));let dUv=i.uv*dSc;let raw=textureSampleLevel(hT,sL,dUv,0.0);var h=max(raw.rgb,vec3f(0.0));let a=u_frame.modeParams.y;
 if(a!=0u){let x=clamp(h,vec3f(0.0),vec3f(1.0));return vec4f(select(x,select(1.055*pow(max(x,vec3f(1e-6)),vec3f(1.0/2.4))-0.055,x*12.92,x<=vec3f(0.0031308)),a==1u),1.0);}
 let indShare=select(clamp(raw.a,0.0,1.0),clamp(floor(raw.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001);
-if((u_frame.modeParams.w&(1u<<26u))!=0u){let cs=clamp(textureSampleLevel(csT,sL,dUv,0.0).r,0.15,1.0);h*=mix(cs,1.0,indShare);}
+if((u_frame.modeParams.w&(1u<<26u))!=0u){let cs=clamp(textureSampleLevel(csT,sL,dUv,0.0).r,0.0,1.0);h*=mix(cs,1.0,indShare);}
 if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,hasGi),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){h+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
 if(u_frame.postParams.x>0.001&&u_frame.postParams.y<=0.001){let sr=textureSampleLevel(ssrT,sL,dUv,0.0);let sw=clamp(sr.a*u_frame.postParams.x,0.0,0.92);h=max(h*(1.0-sw*indShare*0.55)+sr.rgb*sw,vec3f(0.0));}
 if(u_water.flags.x!=0u&&u_frame.camPosTime.y<u_water.waterLevel.x+0.12){
@@ -84,7 +84,7 @@ if(u_water.flags.x!=0u&&u_frame.camPosTime.y<u_water.waterLevel.x+0.12){
   h=mix(h,hUw,uwMask);
 }
 if(u_frame.renderParams.y>0.001){h+=max(textureSampleLevel(bT,sL,dUv,0.0).rgb,vec3f(0.0))*u_frame.renderParams.y;}
-let v=i.uv*2.0-1.0;let tm=(u_frame.modeParams.w>>24u)&3u;return vec4f(tonemap(h*max(u_frame.renderParams.x,0.05)*clamp(1.0-dot(v,v)*u_frame.renderParams.w,0.72,1.0),tm,i.clip.xy),1.0);}`;
+let v=i.uv*2.0-1.0;let tm=(u_frame.modeParams.w>>24u)&3u;let expS=select(max(u_frame.renderParams.x,0.05),max(u_autoExp.x,0.05),u_autoExp.w>0.5);return vec4f(tonemap(h*expS*clamp(1.0-dot(v,v)*u_frame.renderParams.w,0.72,1.0),tm,i.clip.xy),1.0);}`;
 
 // Screen-space short-ray contact shadow pass along sun direction (fragment r8unorm, strictly WebGPU 1.0 legal).
 export const SS_CONTACT_SHADOW_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var dT:texture_depth_2d;${POST_VS}

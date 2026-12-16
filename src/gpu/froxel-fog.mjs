@@ -210,6 +210,40 @@ fn applyFroxelFog(
 }
 `;
 
+export const FROXEL_APPLY_WGSL = `
+struct FroxelApplyUniforms {
+  depthRange: vec4f, // x=nearZ, y=farZ, z=maxDist, w=0
+  screenDims: vec4f, // x=fullW, y=fullH, z=drsW, w=drsH
+};
+struct FroxelVsOut {
+  @builtin(position) clip: vec4f,
+  @location(0) uv: vec2f,
+};
+@group(0) @binding(0) var<uniform> u_fa: FroxelApplyUniforms;
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+@group(0) @binding(2) var froxelTex: texture_3d<f32>;
+@group(0) @binding(3) var linSamp: sampler;
+${FROXEL_SAMPLE_WGSL}
+fn rzLinFx(d: f32, n: f32, f: f32) -> f32 {
+  return (f * n) / max(n + d * (f - n), 1e-6);
+}
+@vertex fn vs_froxel_apply(@builtin(vertex_index) v: u32) -> FroxelVsOut {
+  let p = vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0;
+  return FroxelVsOut(vec4f(p, 0.0, 1.0), vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+}
+@fragment fn fs_froxel_apply(i: FroxelVsOut) -> @location(0) vec4f {
+  let mx = vec2i(max(u_fa.screenDims.xy, vec2f(1.0))) - vec2i(1);
+  let px = clamp(vec2i(i.clip.xy), vec2i(0), mx);
+  let d0 = textureLoad(depthTex, px, 0);
+  let n = max(u_fa.depthRange.x, 0.01);
+  let f = max(u_fa.depthRange.y, n + 1.0);
+  let maxD = max(u_fa.depthRange.z, n + 1.0);
+  let linZ = select(maxD, rzLinFx(d0, n, f), d0 > 1e-6);
+  let fog = sampleFroxelFog(i.uv, linZ, n, maxD, froxelTex, linSamp);
+  return vec4f(max(fog.rgb, vec3f(0.0)), clamp(fog.a, 0.0, 1.0));
+}
+`;
+
 const UNIFORM_BYTES = 256;
 
 export class FroxelFogPass {
@@ -300,6 +334,74 @@ export class FroxelFogPass {
         { binding: 2, resource: this.integratedView },
       ],
     }));
+    this.applyUniBuf = null;
+    this.applyUniF32 = new Float32Array(8);
+    this.bglApply = null;
+    this.pApply = null;
+  }
+
+  _ensureApplyPass() {
+    if (this.pApply || this.disposed) return;
+    const d = this.device, F = GPUShaderStage.FRAGMENT;
+    this.applyUniBuf = d.createBuffer({ label: 'froxel-apply-uni', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.bglApply = d.createBindGroupLayout({
+      label: 'froxel-apply-bgl',
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        { binding: 2, visibility: F, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 3, visibility: F, sampler: { type: 'filtering' } },
+      ],
+    });
+    const mod = d.createShaderModule({ label: 'froxel-apply-wgsl', code: FROXEL_APPLY_WGSL });
+    this.pApply = d.createRenderPipeline({
+      label: 'froxel-apply-pipe',
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this.bglApply] }),
+      vertex: { module: mod, entryPoint: 'vs_froxel_apply' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_froxel_apply',
+        targets: [{
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'one', dstFactor: 'src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+
+  executeApply(encoder, { targetView, depthView, width, height, drsW = width, drsH = height, near = 0.1, far = 1000.0, maxDistance = this.maxDistance }) {
+    if (this.disposed || !targetView || !depthView) return 0;
+    this._ensureApplyPass();
+    const u = this.applyUniF32;
+    u[0] = near; u[1] = far; u[2] = maxDistance; u[3] = 0;
+    u[4] = width; u[5] = height; u[6] = drsW; u[7] = drsH;
+    this.device.queue.writeBuffer(this.applyUniBuf, 0, u);
+    const bg = this.device.createBindGroup({
+      layout: this.bglApply,
+      entries: [
+        { binding: 0, resource: { buffer: this.applyUniBuf, offset: 0, size: 32 } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: this.integratedView },
+        { binding: 3, resource: this.sampler },
+      ],
+    });
+    const pass = encoder.beginRenderPass({
+      label: 'post-froxel-apply',
+      colorAttachments: [{ view: targetView, loadOp: 'load', storeOp: 'store' }],
+    });
+    if (drsW < width || drsH < height) {
+      pass.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      pass.setScissorRect?.(0, 0, drsW, drsH);
+    }
+    pass.setPipeline(this.pApply);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    return 1;
   }
 
   resetHistory() {
@@ -364,7 +466,7 @@ export class FroxelFogPass {
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const r of [this.mediaTex[0], this.mediaTex[1], this.integratedTex, this.uniBuf]) {
+    for (const r of [this.mediaTex[0], this.mediaTex[1], this.integratedTex, this.uniBuf, this.applyUniBuf]) {
       try { r?.destroy(); } catch { /* gone with device */ }
     }
   }

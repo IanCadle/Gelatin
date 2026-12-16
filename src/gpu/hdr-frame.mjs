@@ -19,16 +19,18 @@ export function makeInlineOceanFallback(device, anisoSmp) {
   device.queue.writeTexture({ texture: shoreTex }, new Uint16Array([0xd380, 0x63d0, 0, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
   const causticTex = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
   device.queue.writeTexture({ texture: causticTex }, new Uint16Array([0x3c00, 0x3c00, 0x3c00, 0]), { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
+  const autoExpBuf = device.createBuffer({ label: 'auto-exp-fallback', size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(autoExpBuf, 0, new Float32Array([1.0, 0.18, 1.0, 0.0]));
   const linSmp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
   return {
-    waterUniBuf: uni, linSmp, anisoSmp,
+    waterUniBuf: uni, autoExpBuf, linSmp, anisoSmp,
     dispView: dispTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 3 }),
     slopeView: slopeTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 3 }),
     foamView: foamTex.createView({ dimension: '2d' }),
     shoreView: shoreTex.createView({ dimension: '2d' }),
     causticView: causticTex.createView({ dimension: '2d' }),
     destroy() {
-      for (const r of [uni, dispTex, slopeTex, foamTex, shoreTex, causticTex]) {
+      for (const r of [uni, autoExpBuf, dispTex, slopeTex, foamTex, shoreTex, causticTex]) {
         try { r.destroy(); } catch { /* gone with device */ }
       }
     },
@@ -59,8 +61,8 @@ export async function runSetPost(r, name) {
 
 export function ensureHdrTargets(r, needTransDepth = false) {
   const rt = r._rt, settings = r._settings, width = r.width, height = r.height, halves = r._halves;
-  const lists = r._world?.lists;
-  const needWboit = Boolean(lists?.wboit?.length), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows);
+  const lists = r._world?.lists, ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive);
+  const needWboit = Boolean(lists?.wboit?.length), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows || vsmOn);
   const needTrBg = Boolean(lists && (lists.water.length > 0 || lists.glass.length > 0));
   const seeThrough = Boolean(lists && (lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0))
     || r._working('render').some((c) => c.stage === 'transparent');
@@ -69,10 +71,11 @@ export function ensureHdrTargets(r, needTransDepth = false) {
   const target = (nm, tw, th, fmt, u, sm) => r._target(nm, tw, th, fmt, u, sm);
   const e = settings.environment, msaa = settings.msaa;
   const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
-  const ao = settings.ssao || settings.ssgi, bloom = e.bloomStrength > 0.001;
+  const xeActive = Boolean(ext?.xegtaoView);
+  const ao = (settings.ssao || settings.ssgi) && !xeActive, bloom = e.bloomStrength > 0.001;
   // Lazy `oc` / `od` allocation (`P0-5`, `26.05`): save up to ~95 MiB at 4K when refraction / SSGI / depth-copy are unused!
-  const needOc = needTrBg || (settings.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook);
-  const needOd = msaa > 1 || needTrBg || ao || needContact || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || customNeedsDepth || r._depthRequests > 0;
+  const needOc = needTrBg || (settings.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor);
+  const needOd = msaa > 1 || needTrBg || ao || xeActive || needContact || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || Boolean(ext?.needsDepth) || customNeedsDepth || r._depthRequests > 0;
   let added = false;
   if (msaa > 1 && !rt.hm) { target('hm', width, height, 'rgba16float', DRAW, msaa); added = true; }
   if (!rt.h) { target('h', width, height, 'rgba16float', DRAW | READ | SRC | DST); added = true; }
@@ -85,7 +88,9 @@ export function ensureHdrTargets(r, needTransDepth = false) {
     added = true;
   }
   if (needContact && !rt.cs) { target('cs', width, height, 'r8unorm', DRAW | READ); added = true; }
+  else if (!needContact && rt.cs) { rt.cs.destroy(); rt.cs = rt.csv = null; added = true; }
   if (needMotion && !rt.mv) { target('mv', width, height, 'rg16float', DRAW | READ); added = true; }
+  else if (!needMotion && rt.mv) { rt.mv.destroy(); rt.mv = rt.mvv = null; added = true; }
   // `r8unorm` half-res SSAO when `ssgi === false` (8x smaller VRAM & bandwidth!), `rgba16float` only when `ssgi === true` (`26.05`).
   const wantAoFmt = settings.ssgi ? 'rgba16float' : 'r8unorm';
   if (ao) {
@@ -145,12 +150,14 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
     g('sb', frame, rt.ssrv, postDepth, part(blurBuffer, 0, SSAO_BLUR_UNIFORM_BYTES), clm),
     g('sb', frame, rt.ssrBv, postDepth, part(blurBuffer, 1, SSAO_BLUR_UNIFORM_BYTES), clm),
   ] : null;
-  bg.taa = rt.tAv && postDepth ? [rt.tAv, rt.tBv].map((history) => g('taa', frame, rt.hv, history, postDepth, ssr, clm, rt.sAv, bloomView)) : null;
+  const aoView = r._ext?.xegtaoView ?? rt.sAv;
+  const autoExpBuf = r._ext?.autoExposureBuffer ?? r._oceanFallback.autoExpBuf;
+  bg.taa = rt.tAv && postDepth ? [rt.tAv, rt.tBv].map((history) => g('taa', frame, rt.hv, history, postDepth, ssr, clm, aoView, bloomView)) : null;
   const hasBloomRt = Boolean(rt.b0v && rt.b1v && rt.b2v && rt.bOutv);
   bg.bloomDn = hasBloomRt ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('blDn', part(bloomBuffer, 0, BLOOM_UNIFORM_BYTES), v, clm, rt.b0v, rt.b1v, rt.b2v) : null)) : null;
   bg.bloomUp = hasBloomRt ? g('blUp', part(bloomBuffer, 1, BLOOM_UNIFORM_BYTES), rt.b0v, rt.b1v, rt.b2v, clm, rt.bOutv) : null;
   bg.comp = oceanSrc && postDepth
-    ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, bloomView, clm, rt.sAv, ssr, rt.csv ?? bloomView, postDepth, oceanSrc.causticView, { buffer: oceanSrc.waterUniBuf }) : null))
+    ? [rt.hv, rt.tAv, rt.tBv].map((v) => (v ? g('cp', frame, v, bloomView, clm, aoView, ssr, rt.csv ?? bloomView, postDepth, oceanSrc.causticView, { buffer: oceanSrc.waterUniBuf }, { buffer: autoExpBuf }) : null))
     : null;
   bg.wboitRes = rt.wbAv && rt.wbRv ? g('wboitRes', frame, rt.wbAv, rt.wbRv) : null;
   bg.ssContact = rt.csv && aoDepth ? g('cs', frame, aoDepth) : null;
@@ -159,10 +166,11 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 export function renderHdrPath(r, c) {
   const { enc, lists, opts, viewport, eye, msaa, seeThrough, ao, ssr, taa, smooth, needsDepth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, hasCustom } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
+  const ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive), rvtOn = Boolean(r._worldPasses?.rvtActive);
   const customNeedsOpq = Boolean(c.customNeedsOpq);
   const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
   // Split `needOcCopy` from `needOdCopy`: SSAO-only (`ssgi: false`) with wboit/blend skips `rgba16float` `h -> oc` copy completely (`P0-5`)!
-  const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook)));
+  const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor)));
   const drsActive = !viewport && !r._aside && (r._drsScale ?? 1) < 0.999;
   const drsW = drsActive ? (width >= 2 ? Math.max(2, Math.round(width * r._drsScale) & ~1) : 1) : width;
   const drsH = drsActive ? (height >= 2 ? Math.max(2, Math.round(height * r._drsScale) & ~1) : 1) : height;
@@ -278,7 +286,7 @@ export function renderHdrPath(r, c) {
   const size = [drsW, drsH, 1], fullSize = [width, height, 1];
   // When msaa === 1 and only TAA/SSR/postProcess need depth (no water/glass/AO/contact/preLighting/inline depth reads), read rt.dv directly — skip the 8.3 MB depth copy!
   const inlineDepthCustom = r._working('render').some((x) => x.needsDepth && (x.stage === 'postOpaque' || x.stage === 'transparent'));
-  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || ao || s.contactShadows || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom));
+  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || ao || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth)));
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ label: 'depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -293,19 +301,33 @@ export function renderHdrPath(r, c) {
     r._depthInDv = !msaa && Boolean(rt.dv);
     if (!r._aside) r._hasDepth = !viewport;
   }
-  if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, rt.odv ?? (!msaa ? rt.dv : null));
+  const postDepth = !msaa && rt.dv && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? rt.dv : rt.odv;
+  const aoDepth = rt.odv ?? postDepth;
+  if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, aoDepth);
   if (captureOpq) {
     if (msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
     else enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
   }
+  // Live RVT world shading, projected OBB decals & Heitz LTC area lights onto rt.hv (0 passes when disabled!).
+  if (rvtOn && !r._aside) calls += r._worldPasses.encodeRvtShade(enc, { depthView: aoDepth, targetView: rt.hv, width, height, drsW, drsH });
+  if (ext && !r._aside) calls += ext.encodePostOpaque(enc, r, { depthView: aoDepth, opaqueView: rt.ocv ?? rt.hv, targetView: rt.hv, width, height, drsW, drsH });
   // G3 postOpaque compute passes (after opaque + depth resolve + lazy opaqueColor capture, before SSAO/transparents).
   calls += runStageComputes(r, enc, 'postOpaque', c.ctx);
   // Pre-lighting G-Buffer / depth-resolved hook for custom deferred decals or probe overlays.
   if (r._preLightingHook) r._preLightingHook({ encoder: enc, targets: r.getFrameGraphTargets(), frameUniformBuffer: c.ctx.frameUniformBuffer, time: c.ctx.time, camera: c.ctx.camera });
-  if (r._ext?.motionPass && rt.mvv) calls += r._ext.motionPass.encode(enc, r._ext.motionCtx?.(r, c.ctx) ?? null);
+  if (ext?.motionPass && rt.mvv) {
+    const mc = ext.motionPass.encode(enc, ext.motionCtx(r, c.ctx));
+    calls += mc;
+    if (mc > 0) ext.stats.motion++;
+  }
   if (s.contactShadows && rt.csv && bg.ssContact) calls += r._fullscreen(enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height);
+  if (vsmOn && rt.csv && !r._aside) {
+    calls += r._worldPasses.encodeVsmShadow(enc, { depthView: aoDepth, targetView: rt.csv, blendMul: Boolean(s.contactShadows), width, height, drsW, drsH });
+  }
 
-  if (ao && bg.occlusion && bg.blur) {
+  if (ext?.xegtaoView && smooth && !r._aside) {
+    calls += ext.encodeAo(enc, r, { depthView: aoDepth, colorView: (seeThrough && !ext.state.xegtao.aoOnly && rt.ocv) ? rt.ocv : rt.hv, width, height });
+  } else if (ao && bg.occlusion && bg.blur) {
     const aoR8 = !s.ssgi && rt.sA?.format === 'r8unorm';
     const sGenPipe = aoR8 ? 'sGenR8' : 'sGen', sBlrPipe = aoR8 ? 'sBlrR8' : 'sBlr';
     const [hw, hh] = r._halves[0];
@@ -374,7 +396,9 @@ export function renderHdrPath(r, c) {
         + r._fullscreen(enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1], 'clear', drsHalfVp, hw, hh);
     }
   }
-  if (r._ext && !r._aside) calls += r._ext.encode(enc, c.ctx);
+  if (ext && !r._aside) {
+    calls += ext.encodePostProcess(enc, r, { ctx: c.ctx, eye, depthView: postDepth, motionView: rt.mvv ?? null, width, height, drsW, drsH });
+  }
   // G3 postProcess compute & render passes (after transparents/SSR, before TAA/bloom/AgX composite).
   calls += runStageComputes(r, enc, 'postProcess', c.ctx);
   calls += runPostRenderPasses(r, enc, c.ctx);
@@ -396,10 +420,10 @@ export function renderHdrPath(r, c) {
 
   let from = 0, composited = false;
   const wantBloom = smooth && e.bloomStrength > 0.001 && Boolean(bg.bloomUp && bg.bloomDn);
-  if (taa && bg.taa?.[r._taaIndex]) {
+  if (taa && !ext?.state?.taau && bg.taa?.[r._taaIndex]) {
     const to = 1 - r._taaIndex, histOut = to ? rt.tBv : rt.tAv;
     // Allow fused 2-target MRT TAA + AO/SSGI + mild bloom + AgX composite (`26.04`)!
-    const canFuseTaaComp = smooth && !s.contactShadows && !r._ext?.needsHdr && !oceanUnderwater && !drsActive
+    const canFuseTaaComp = smooth && !s.contactShadows && !vsmOn && !ext?.hasPostEffects && !oceanUnderwater && !drsActive
       && opts.targetTexture === undefined && !viewport && opts.clear !== false && (!wantBloom || e.bloomStrength <= 0.45);
     const taaCompPipe = canFuseTaaComp ? pipes.use('taaComp') : null;
     if (taaCompPipe) {
@@ -428,5 +452,6 @@ export function renderHdrPath(r, c) {
     const targetView = isTexture ? target.createView((target.mipLevelCount ?? target._mipLevelCount ?? 1) > 1 ? { baseMipLevel: 0, mipLevelCount: 1 } : undefined) : target;
     calls += r._fullscreen(enc, targetView, pipes.composite(format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th, 'post-composite', ts('composite'));
   }
+  if (ext?.motionPass && !r._aside && !r._preSkinActive) ext.snapshotInstanceHistory(enc, r._world);
   return { calls, triangles };
 }

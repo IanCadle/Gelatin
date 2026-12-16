@@ -100,7 +100,7 @@ function createLayouts(device) {
     taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF], [F, t2], [F, t2]]),
     blDn: mk([[C, bU], [C, t2], [C, sF], [C, s2d16], [C, s2d16], [C, s2d16]]),
     blUp: mk([[C, bU], [C, t2], [C, t2], [C, t2], [C, sF], [C, s2d16]]),
-    cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2], [F, d2], [F, t2], [F, bU]]),
+    cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2], [F, d2], [F, t2], [F, bU], [F, bR]]),
     cs: mk([[F, bU], [F, d2]]), wboitRes: mk([[F, bU], [F, t2], [F, t2]]), tileL: mk([[C, bU], [C, bR], [C, bS], [C, bU]]),
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
   };

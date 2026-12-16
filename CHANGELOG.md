@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+- **WebGPU Rendering, Memory & GPU Profiling (`src/gpu/`, `src/viewer/`):**
+  - **Native Block-Compressed KTX2 Material Textures:** Standalone `.ktx2` files (BasisU/UASTC/ETC1S) upload directly into native GPU compressed 2D texture arrays (`BC7`, `BC5`, `BC3`, `BC1`, `ETC2`, `ASTC`) with zero uncompressed RGBA expansion when supported, layer-by-layer streaming staging teardown, Castano cutout mip alpha-coverage preservation, and `alphaToCoverageEnabled` on cutout direct pipelines when `msaa > 1`.
+  - **Leaner Frame Graph & Zero-Realloc Viewport DRS:** Lazy `oc` / `od` render-target allocation (skipping unused opaque color copies), `r8unorm` half-res SSAO when `ssgi: false`, fused `taaComp` composite pass, and zero-reallocation viewport sub-rect DRS (`renderer.setDrsScale(scale)`, `getDrsScale()`, `drsScale`).
+  - **Shadow Culling, Static Local Shadow Caching & DDGI TLAS Refit:** Per-cascade sun CSM ortho frustum culling, fixed `shadowBounds` + `shadowAutoUpdate: false` + `invalidateSunShadow()`, per-face/spot local shadow frustum culling & caching, and incremental DDGI TLAS refit (`0` BLAS rebuilds on transform/RTE updates).
+  - **GPU Buffers, Crowd Skinning, PreSkin, Subgroups & Telemetry:** 64-slot dirty-page coalescing `Mirror` with `uploadBytesLastFrame`/`uploadBytesTotal`, companion `uint16` index buffers for `< 65,536`-vertex meshes, crowd-instanced skinned batches, live `PreSkinSystem` (`setPreSkin(true)`), feature-gated `enable subgroups;` GPU culling compaction, bank-conflict-free padded `wgScan` (`idx + (idx >> 5u)`), opt-in hardware `timestampQueries: true` (`gpuFrameMs` & `passTimingsMs`), and 6-category `vramBreakdownMB`.
+  - **Live Lazy World & Post Subsystems (Zero-Cost When Off):** Wired `setAutoExposure`, `setFroxelFog`, `setXeGTAO`, `setTAAU` (releasing `rt.mv` cleanly on disable), `setDoF`, `setStyle`, `setDecals`, `setAreaLights`, `setVsm` (with 2-slot async readback ring and duplicate-CSM skip), and `setRvt` live into the WebGPU render graph with `resetTAA()` temporal history resets, TDR recovery replay, and honest `capabilities()`.
+- **Viewer, Simulation, Animation, Streaming, Particles & Worker Pool (`src/viewer/`, `src/sim/`, `src/anim/`, `src/world/`, `src/fx/`, `src/wasm/`, `src/gltf/`):**
+  - **True Idle `rAF` Halt & Fixed DRS Signal:** `continuous: false` halts `requestAnimationFrame` at `0` callbacks/sec when idle and wakes cleanly on input, edits, resize, or `visibilitychange`; DRS measures real draw/GPU duration, protects 30 Hz Low Power vsync locks, and uses `setDrsScale()` without canvas reallocation.
+  - **Zero-Alloc Hot Paths & 10,000 km Physics:** Cached/scratch `OrbitCameraController.getCameraState()`, flat typed-array `syncToScene()` slabs, `PhysicsSector64` origin rebasing (`floatingOrigin: true` / `rebaseOrigin()`) across both `SpatialWorld` and Rapier worlds, and batched `raycastBatch(origins, dirs, maxDist, mask)`.
+  - **Animation LOD, Predictive Streaming & Particle Culling:** Frustum visibility, distance update-rate LOD, and idle sleeping skip in `createAnimationMixer`; frustum-prioritized & velocity look-ahead preloading in `WorldStreamer`; conservative bounding-sphere frustum culling (`frustumCull`, `boundsRadius`) in `createParticleSystem`.
+  - **Persistent Cancellable Transferable Worker Pool & Bench Tooling:** Persistent `createWorkerPool` (`AbortSignal`, priority, timeout, crash/CSP inline fallback) backing `buildMeshletDagWorker` and `transcodeKtx2Async`, light-ortho meshlet shadow LOD, plus `bench/visual-metrics.mjs` MS-SSIM/16×16 tile-min parity, `--prod` minified bundles, and git/CLI provenance in `scripts/bench-gpu-vs-three.mjs`.
+
 ## v1.4.0 — Huge Worlds, Bleeding-Edge WebGPU Rendering & Photographic Camera / SDF Upgrades
 
 - **6 Huge Worlds & Bleeding-Edge Rendering Pillars (`src/world/`, `src/core/floating-origin.mjs`, `src/gpu/`, `src/meshlet/`, `src/field/`):**

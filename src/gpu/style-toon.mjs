@@ -332,7 +332,7 @@ struct JfaSeedParams {
   depthThresh: f32,
   normalThresh: f32,
   useIdTex: u32,
-  pad0: u32,
+  useNormalTex: u32,
 };
 
 @group(0) @binding(0) var<uniform> u_js: JfaSeedParams;
@@ -388,14 +388,26 @@ fn cs_jfa_seed(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   if (!isEdge && dC > 1e-6) {
-    let nC = normalize(textureLoad(normalTex, p, 0).xyz * 2.0 - 1.0);
-    let nL = normalize(textureLoad(normalTex, pL, 0).xyz * 2.0 - 1.0);
-    let nR = normalize(textureLoad(normalTex, pR, 0).xyz * 2.0 - 1.0);
-    let nU = normalize(textureLoad(normalTex, pU, 0).xyz * 2.0 - 1.0);
-    let nD = normalize(textureLoad(normalTex, pD, 0).xyz * 2.0 - 1.0);
-    let minDot = min(min(dot(nC, nL), dot(nC, nR)), min(dot(nC, nU), dot(nC, nD)));
-    if (1.0 - minDot > u_js.normalThresh) {
-      isEdge = true;
+    if (u_js.useNormalTex != 0u) {
+      let nC = normalize(textureLoad(normalTex, p, 0).xyz * 2.0 - 1.0);
+      let nL = normalize(textureLoad(normalTex, pL, 0).xyz * 2.0 - 1.0);
+      let nR = normalize(textureLoad(normalTex, pR, 0).xyz * 2.0 - 1.0);
+      let nU = normalize(textureLoad(normalTex, pU, 0).xyz * 2.0 - 1.0);
+      let nD = normalize(textureLoad(normalTex, pD, 0).xyz * 2.0 - 1.0);
+      let minDot = min(min(dot(nC, nL), dot(nC, nR)), min(dot(nC, nU), dot(nC, nD)));
+      if (1.0 - minDot > u_js.normalThresh) {
+        isEdge = true;
+      }
+    } else {
+      let zC = rzLinJfa(dC, u_js.nearZ, u_js.farZ);
+      let zL = rzLinJfa(max(textureLoad(depthTex, pL, 0), 1e-6), u_js.nearZ, u_js.farZ);
+      let zR = rzLinJfa(max(textureLoad(depthTex, pR, 0), 1e-6), u_js.nearZ, u_js.farZ);
+      let zU = rzLinJfa(max(textureLoad(depthTex, pU, 0), 1e-6), u_js.nearZ, u_js.farZ);
+      let zD = rzLinJfa(max(textureLoad(depthTex, pD, 0), 1e-6), u_js.nearZ, u_js.farZ);
+      let lap = abs((zL + zR - 2.0 * zC)) + abs((zU + zD - 2.0 * zC));
+      if (lap / max(zC, 0.1) > u_js.normalThresh * 0.25) {
+        isEdge = true;
+      }
     }
   }
 
@@ -457,6 +469,7 @@ struct JfaOutlineParams {
   outlineWidth: f32,
   aaSoftness: f32,
   outlineColor: vec4f,
+  celParams: vec4f, // x=celBands (0=off), y=0, z=0, w=0
 };
 
 @group(0) @binding(0) var<uniform> u_ol: JfaOutlineParams;
@@ -472,9 +485,20 @@ fn cs_jfa_outline(@builtin(global_invocation_id) gid: vec3u) {
 
   let p = vec2i(gid.xy);
   let base = textureLoad(colorTex, p, 0);
+  var rgb = max(base.rgb, vec3f(0.0));
+  if (u_ol.celParams.x >= 2.0) {
+    let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+    if (lum > 1e-4) {
+      let b = u_ol.celParams.x;
+      let t = lum / (1.0 + lum);
+      let q = (floor(t * b) + smoothstep(0.42, 0.58, fract(t * b))) / b;
+      let qLum = q / max(1.0 - q, 0.02);
+      rgb *= clamp(qLum / lum, 0.25, 2.0);
+    }
+  }
   let s = textureLoad(seedTex, p, 0).r;
   if (s == EMPTY_SEED || u_ol.outlineWidth <= 0.001) {
-    textureStore(dstColorTex, p, base);
+    textureStore(dstColorTex, p, vec4f(rgb, base.a));
     return;
   }
 
@@ -482,8 +506,8 @@ fn cs_jfa_outline(@builtin(global_invocation_id) gid: vec3u) {
   let dist = length(vec2f(gid.xy) - sc);
   let soft = max(u_ol.aaSoftness, 0.5);
   let cov = (1.0 - smoothstep(u_ol.outlineWidth - soft, u_ol.outlineWidth + soft, dist)) * u_ol.outlineColor.a;
-  let rgb = mix(base.rgb, u_ol.outlineColor.rgb, clamp(cov, 0.0, 1.0));
-  textureStore(dstColorTex, p, vec4f(max(rgb, vec3f(0.0)), base.a));
+  let finalRgb = mix(rgb, u_ol.outlineColor.rgb, clamp(cov, 0.0, 1.0));
+  textureStore(dstColorTex, p, vec4f(max(finalRgb, vec3f(0.0)), base.a));
 }
 `;
 
@@ -502,6 +526,8 @@ export class StylizedOutlinePass {
     this.depthThreshold = opts.depthThreshold ?? 0.045;
     this.normalThreshold = opts.normalThreshold ?? 0.35;
     this.maxRadius = Math.max(1, Math.min(64, (opts.maxRadius ?? 16) | 0));
+    this.mode = opts.mode ?? 'toon';
+    this.celBands = Number.isFinite(opts.bands ?? opts.celBands) ? Math.max(0, Number(opts.bands ?? opts.celBands)) : (opts.mode === 'toon' ? 3 : 0);
     this.unjittered = true;
 
     // Uniform buffer: slot 0 = seed, slots 1..MAX_JFA_STEPS = step passes, slot MAX_JFA_STEPS+1 = outline composite.
@@ -520,6 +546,14 @@ export class StylizedOutlinePass {
     });
     this.fallbackIdView = this.fallbackIdTex.createView({ dimension: '2d' });
     device.queue.writeTexture({ texture: this.fallbackIdTex }, new Uint32Array([0]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+
+    this.fallbackNormalTex = device.createTexture({
+      size: [1, 1, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.fallbackNormalView = this.fallbackNormalTex.createView({ dimension: '2d' });
+    device.queue.writeTexture({ texture: this.fallbackNormalTex }, new Uint8Array([128, 255, 128, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
 
     const C = GPUShaderStage.COMPUTE;
     const mkBgl = (entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: C, ...e })) });
@@ -579,7 +613,7 @@ export class StylizedOutlinePass {
     this.outTex = this.device.createTexture({
       size: [this.width, this.height, 1],
       format: 'rgba16float',
-      usage: STO | GPUTextureUsage.RENDER_ATTACHMENT,
+      usage: STO | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
     this.outView = this.outTex.createView({ dimension: '2d' });
   }
@@ -605,7 +639,7 @@ export class StylizedOutlinePass {
     sf[4] = inputs.depthThreshold ?? this.depthThreshold;
     sf[5] = inputs.normalThreshold ?? this.normalThreshold;
     su[6] = inputs.idView ? 1 : 0;
-    su[7] = 0;
+    su[7] = inputs.normalView ? 1 : 0;
 
     for (let i = 0; i < steps.length; i++) {
       const u32 = new Uint32Array(this.uniData, (1 + i) * STRIDE, 4);
@@ -614,19 +648,20 @@ export class StylizedOutlinePass {
     }
 
     const olSlot = MAX_JFA_STEPS + 1;
-    const ou = new Uint32Array(this.uniData, olSlot * STRIDE, 8);
-    const of32 = new Float32Array(this.uniData, olSlot * STRIDE, 8);
+    const ou = new Uint32Array(this.uniData, olSlot * STRIDE, 12);
+    const of32 = new Float32Array(this.uniData, olSlot * STRIDE, 12);
     const col = inputs.outlineColor ?? this.outlineColor;
     ou[0] = this.width; ou[1] = this.height;
     of32[2] = widthPx;
     of32[3] = inputs.aaSoftness ?? this.aaSoftness;
     of32[4] = col[0]; of32[5] = col[1]; of32[6] = col[2]; of32[7] = col[3] ?? 1.0;
+    of32[8] = inputs.celBands ?? this.celBands; of32[9] = 0; of32[10] = 0; of32[11] = 0;
 
     this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
 
     const gx = Math.ceil(this.width / 8);
     const gy = Math.ceil(this.height / 8);
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass({ label: 'post-style-jfa' });
 
     // 1. Seed unjittered silhouette edges into jfaTex[0].
     pass.setPipeline(this.pSeed);
@@ -635,7 +670,7 @@ export class StylizedOutlinePass {
       entries: [
         { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 32 } },
         { binding: 1, resource: inputs.depthView },
-        { binding: 2, resource: inputs.normalView },
+        { binding: 2, resource: inputs.normalView ?? this.fallbackNormalView },
         { binding: 3, resource: inputs.idView ?? this.fallbackIdView },
         { binding: 4, resource: this.jfaView[0] },
       ],
@@ -664,7 +699,7 @@ export class StylizedOutlinePass {
     pass.setBindGroup(0, this.device.createBindGroup({
       layout: this.bglOutline,
       entries: [
-        { binding: 0, resource: { buffer: this.uniBuf, offset: olSlot * STRIDE, size: 32 } },
+        { binding: 0, resource: { buffer: this.uniBuf, offset: olSlot * STRIDE, size: 48 } },
         { binding: 1, resource: inputs.colorView },
         { binding: 2, resource: this.jfaView[srcIdx] },
         { binding: 3, resource: this.outView },
@@ -674,6 +709,7 @@ export class StylizedOutlinePass {
     pass.end();
 
     return {
+      outputTex: this.outTex,
       outputView: this.outView,
       seedView: this.jfaView[srcIdx],
       steps,
@@ -685,7 +721,7 @@ export class StylizedOutlinePass {
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const r of [this.jfaTex[0], this.jfaTex[1], this.outTex, this.fallbackIdTex, this.uniBuf]) {
+    for (const r of [this.jfaTex[0], this.jfaTex[1], this.outTex, this.fallbackIdTex, this.fallbackNormalTex, this.uniBuf]) {
       try { r?.destroy(); } catch { /* gone with device */ }
     }
   }

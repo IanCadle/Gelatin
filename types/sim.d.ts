@@ -210,6 +210,24 @@ export interface RaycastHit {
   normal: Vec3 | null;
 }
 
+export interface RaycastBatchResult {
+  count: number;
+  hitCount: number;
+  hit: Uint8Array;
+  distances: Float32Array;
+  points: Float64Array | Float32Array;
+  normals: Float32Array;
+  bodyIds: Array<string | null>;
+}
+
+export interface PhysicsOriginRebaseResult {
+  rebased: boolean;
+  shifted: boolean;
+  shiftDelta32: Float32Array;
+  origin64: Float64Array;
+  rebaseCount: number;
+}
+
 export interface ClosestPointResult {
   point: Vec3;
   normal: Vec3;
@@ -349,6 +367,10 @@ export interface SpatialWorldOptions {
   fixedDt?: number;
   maxSubSteps?: number;
   maxBodies?: number;
+  /** Enable 1,024 m quantized `PhysicsSector64` rebasing for large (`10,000+ km`) worlds. */
+  floatingOrigin?: boolean;
+  physicsSector?: unknown;
+  sectorSize?: number;
 }
 
 /** The part of a viewer that `syncToScene()` uses. */
@@ -363,6 +385,10 @@ export interface SpatialWorld {
   readonly bodyCount: number;
   readonly fixedDt: number;
   readonly soa: SpatialWorldSoA;
+  readonly physicsSector: unknown;
+  readonly origin64: Float64Array;
+  rebaseOrigin(focus64: NumericArray): PhysicsOriginRebaseResult;
+  updateOrigin(focus64: NumericArray): PhysicsOriginRebaseResult;
   /** Returns the body's id. Throws on unknown keys and on values that are not finite numbers. */
   addBody(desc?: SpatialBodyDesc): string;
   removeBody(id: BodyRef): boolean;
@@ -380,6 +406,7 @@ export interface SpatialWorld {
   onTrigger(cb: (event: TriggerEvent) => void): () => void;
   step(dt?: number): StepResult;
   raycast(origin: NumericArray, dir: NumericArray, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
+  raycastBatch(origins: NumericArray | readonly NumericArray[], dirs: NumericArray | readonly NumericArray[], maxDist?: number | NumericArray, maskOrOpts?: number | SpatialQueryOptions): RaycastBatchResult;
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
@@ -401,6 +428,10 @@ export interface PhysicsWorld {
   readonly fixedDt: number;
   readonly gravity: Float32Array;
   readonly rawWorld: unknown;
+  readonly physicsSector: unknown;
+  readonly origin64: Float64Array;
+  rebaseOrigin(focus64: NumericArray): PhysicsOriginRebaseResult;
+  updateOrigin(focus64: NumericArray): PhysicsOriginRebaseResult;
   setGravity(gravity: NumericArray): void;
   /** Returns the body's id. Throws on unknown keys and on values that are not finite numbers. */
   addBody(desc?: BodyDesc): string;
@@ -429,6 +460,7 @@ export interface PhysicsWorld {
   onTrigger(cb: (event: TriggerEvent) => void): () => void;
   step(dt?: number): StepResult;
   raycast(origin: NumericArray, dir: NumericArray, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
+  raycastBatch(origins: NumericArray | readonly NumericArray[], dirs: NumericArray | readonly NumericArray[], maxDist?: number | NumericArray, maskOrOpts?: number | SpatialQueryOptions): RaycastBatchResult;
   sphereCast(origin: NumericArray, dir: NumericArray, radius: number, maxDist?: number, opts?: SpatialQueryOptions): RaycastHit;
   overlapBox(center: NumericArray, halfExtents: NumericArray, opts?: SpatialQueryOptions): string[];
   overlapSphere(center: NumericArray, radius: number, opts?: SpatialQueryOptions): string[];
@@ -607,6 +639,9 @@ export interface PhysicsWorldOptions {
   gravity?: Vec3Input;
   fixedDt?: number;
   maxSubSteps?: number;
+  floatingOrigin?: boolean;
+  physicsSector?: unknown;
+  sectorSize?: number;
 }
 
 /** Build a 16-bin SAH BVH over static triangle geometry for fast trimesh raycasts, sweeps, and `closestPoint`. */

@@ -205,6 +205,33 @@ export interface MixerAction {
   mask: BoneMask;
 }
 
+export interface AnimationLodOptions {
+  cameraPos?: Vec3Input | null;
+  camera?: { eye?: Vec3Input; viewProjReversedZ?: Float32Array; viewProjGL?: Float32Array } | null;
+  frustum?: boolean | Float32Array | readonly number[] | readonly (readonly number[])[] | { planes?: NumericArray; viewProjReversedZ?: Float32Array; viewProjGL?: Float32Array } | ((center: Vec3, radius: number) => boolean) | null;
+  frustumPlanes?: NumericArray | null;
+  lodDistances?: readonly number[];
+  lodIntervals?: readonly number[];
+  bounds?: { center?: Vec3Input; radius?: number; min?: Vec3Input; max?: Vec3Input } | null;
+  position?: Vec3Input | null;
+  radius?: number;
+  visible?: boolean;
+  sleep?: boolean;
+  forceEvaluate?: boolean;
+  viewer?: AnimationViewer | null;
+}
+
+export interface AnimationLodState {
+  lodLevel: number;
+  evaluated: boolean;
+  culled: boolean;
+  throttled: boolean;
+  sleeping: boolean;
+  evalCount: number;
+  skippedCount: number;
+  accumDt: number;
+}
+
 export interface MixerUpdateResult {
   /** Matrices of the skeleton, or of the model's first skin. */
   jointMatrices: Float32Array | null;
@@ -216,6 +243,11 @@ export interface MixerUpdateResult {
   morphWeights: Float32Array | null;
   activeClips: string[];
   rootMotion: RootMotionDelta;
+  readonly evaluated: boolean;
+  readonly culled: boolean;
+  readonly throttled: boolean;
+  readonly sleeping: boolean;
+  readonly lodLevel: number;
 }
 
 export interface AnimationMixerConfig {
@@ -227,12 +259,20 @@ export interface AnimationMixerConfig {
   rootMotion?: RootMotionConfig | string | number | false | null;
   skinningMode?: SkinningMode;
   fadeMode?: FadeMode;
+  lodDistances?: readonly number[];
+  lodIntervals?: readonly number[];
+  bounds?: { center?: Vec3Input; radius?: number; min?: Vec3Input; max?: Vec3Input } | null;
+  radius?: number;
 }
 
 export interface AnimationMixerOptions {
   rootMotion?: RootMotionConfig | string | number | false | null;
   skinningMode?: SkinningMode;
   fadeMode?: FadeMode;
+  lodDistances?: readonly number[];
+  lodIntervals?: readonly number[];
+  bounds?: { center?: Vec3Input; radius?: number; min?: Vec3Input; max?: Vec3Input } | null;
+  radius?: number;
 }
 
 /** What the mixer needs of an imported model: the result of `loadGLB()`, or its `scene`. */
@@ -282,9 +322,13 @@ export interface AnimationMixer {
   setTimeScale(scale: number): void;
   /** Place the whole model or skeleton in the world; null puts it back where the file has it. `exportGLB` does not write this. */
   setRootMatrix(matrix: NumericArray | null): void;
+  setBounds(center: Vec3Input | { center?: Vec3Input; radius?: number; min?: Vec3Input; max?: Vec3Input } | null, radius?: number): void;
+  setLodConfig(cfg?: { distances?: readonly number[]; intervals?: readonly number[] }): void;
+  setSleeping(flag: boolean): void;
+  getLodState(): AnimationLodState;
   getAction(name: string): MixerAction | null;
-  /** Advance by `dt` seconds and write the pose to the scene. Pass the viewer to show it as well. */
-  update(dt?: number, viewer?: AnimationViewer | null): MixerUpdateResult;
+  /** Advance by `dt` seconds and write the pose to the scene. Accepts `(dt, viewer, lodOpts)` or `(dt, lodOpts)`. */
+  update(dt?: number, viewerOrOpts?: AnimationViewer | AnimationLodOptions | null, lodOpts?: AnimationLodOptions | null): MixerUpdateResult;
 }
 
 export interface TwoBoneIKResult {

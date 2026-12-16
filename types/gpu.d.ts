@@ -431,6 +431,19 @@ export interface WebGpuCapabilities {
   hdrCanvas: boolean;
   wboit: boolean;
   preSkinning: boolean;
+  timestampQueries: boolean;
+  externalTextures: boolean;
+  taau: boolean;
+  xegtao: boolean;
+  froxelFog: boolean;
+  autoExposure: boolean;
+  dof: boolean;
+  decals: boolean;
+  areaLights: boolean;
+  style: boolean;
+  vsm: boolean;
+  rvt: boolean;
+  reflectionProbes: boolean;
   zBinning: boolean;
   visBufferHook: boolean;
   [feature: string]: unknown;
@@ -808,6 +821,7 @@ export declare class WebGpuCinemaRenderer {
   setTAAU(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setXeGTAO(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setFroxelFog(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setAutoExposure(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setDecals(list: readonly DecalDesc[] | readonly DecalEntry[] | null): Promise<unknown>;
   setAreaLights(list: readonly AreaLightDesc[] | readonly AreaLightEntry[] | null): Promise<unknown>;
   setDoF(opts: boolean | Record<string, unknown> | null): Promise<unknown>;

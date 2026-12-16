@@ -679,3 +679,42 @@ atmo.updatePlanetFrame({ eye64: origin.eye64, sunDir: [0.4, 0.7, 0.5] });
 ddgi.updateOrigin64(origin.eye64, origin.rteOrigin64);
 streamer.dispose();
 ```
+
+### 39. Typed GPU compute graphs & zero-stall readbacks (`@gelatin/engine/compute`)
+Build serializable, bank-conflict-free WebGPU compute graphs (`defineComputeGraph` + `ComputeGraphRunner`) for map/reduce/prefixSum/compact/radixSort pipelines and pair them with `createReadbackRing` for stall-free GPU-to-CPU readbacks.
+```js
+import { compileComputeGraph, defineComputeGraph } from '@gelatin/engine/compute';
+const graph = defineComputeGraph((g) => {
+  const input = g.input('scores', 'f32', { length: 256 });
+  const scaled = input.map((v, { f32 }) => v.mul(f32(2)));
+  const total = scaled.reduce('sum');
+  const kept = scaled.compact((v, { f32 }) => v.gt(f32(10)));
+  g.output('total', total);
+  g.output('kept', kept);
+});
+const compiled = compileComputeGraph(graph);
+if (!compiled.passes.length) throw new Error('ComputeGraph compiled zero passes');
+```
+
+### 40. Batched physics rays at 10,000 km & animation distance/frustum LOD
+Use `floatingOrigin: true` (`PhysicsSector64`) + `raycastBatch()` to keep sub-millimetre physics accuracy far from the world origin, and pass `{ cameraPos, frustum, lodDistances }` to `mixer.update()` so off-screen and distant rigs skip matrix work while keeping playback clocks synced.
+```js
+import { createSpatialWorld } from '@gelatin/engine/sim';
+import { createAnimationClip, createAnimationMixer, createSkeleton } from '@gelatin/engine/anim';
+import { OrbitCameraController } from '@gelatin/engine/viewer';
+
+const world = createSpatialWorld({ floatingOrigin: true, sectorSize: 1024 });
+const farX = 10_000_000;
+world.rebaseOrigin([farX, 0, 0]);
+world.addBody({ id: 'pad', type: 'static', shape: 'box', halfExtents: [2, 0.5, 2], pos: [farX + 5, 0, 0] });
+const batch = world.raycastBatch(new Float64Array([farX + 5, 4, 0, farX + 50, 4, 0]), new Float32Array([0, -1, 0, 0, -1, 0]), 10);
+if (batch.hitCount !== 1 || batch.bodyIds[0] !== 'pad') throw new Error('Expected 1 hit on pad');
+world.dispose();
+
+const skel = createSkeleton([{ name: 'root', parent: -1, pos: [0, 0, 0] }]);
+const mixer = createAnimationMixer(skel);
+mixer.addClip(createAnimationClip('idle', [{ target: 'root', path: 'translation', times: [0, 1], values: [0, 0, 0, 2, 0, 0] }]));
+mixer.play('idle');
+const cam = new OrbitCameraController({ eye: [0, 1, 0], target: [0, 1, -10], reducedMotion: true });
+mixer.update(1 / 60, { cameraPos: [0, 1, 0], frustum: cam.getCameraState(16 / 9), position: [0, 1, -60], lodDistances: [20, 50, 100] });
+```

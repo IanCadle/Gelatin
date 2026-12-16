@@ -157,7 +157,7 @@ export declare class OrbitCameraController {
   zoom(factor: number): void;
   pan(dxNorm: number, dyNorm: number): void;
   update(dt?: number): boolean;
-  getCameraState(aspect?: number): CameraState;
+  getCameraState(aspect?: number, reuse?: boolean): CameraState;
   /** Alias for `getCameraState()`. */
   getState(aspect?: number): CameraState;
   /** Alias for `setPose()`. */

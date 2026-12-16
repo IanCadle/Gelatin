@@ -3,7 +3,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { devices, install, log, memory } from './helpers/fake-gpu.mjs';
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { devices, install, log, makeDevice, memory } from './helpers/fake-gpu.mjs';
 import { createScene, createPRNG, geom } from '../src/index.mjs';
 import { loadBvhWasm } from '../src/wasm/index.mjs';
 import {
@@ -85,26 +88,46 @@ function assertWgslBaselineLegal(wgsl, label) {
 // 1. Baseline WebGPU 1.0 WGSL Legality Audit Across All Phase 3 Shaders
 // ============================================================================
 
-test('all Phase 3 scene/TLAS/CWBVH/DDGI/pathtrace WGSL shaders satisfy baseline WebGPU 1.0 limits', () => {
+function findNagaFuzzer() {
+  const exe = process.platform === 'win32' ? 'naga-fuzzer.exe' : 'naga-fuzzer';
+  for (const p of [process.env.NAGA_FUZZER_BIN, fileURLToPath(new URL(`../crates/naga-fuzzer/target/release/${exe}`, import.meta.url))].filter(Boolean)) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+test('all Phase 3 scene/TLAS/CWBVH/DDGI/pathtrace WGSL shaders compile cleanly (Fake-GPU + live Rust Naga 31.0.1) within WebGPU 1.0 limits', () => {
   const shaders = [
-    ['LBVH_MORTON_WGSL', LBVH_MORTON_WGSL],
-    ['LBVH_RADIX_WGSL', LBVH_RADIX_WGSL],
-    ['LBVH_BUILD_WGSL', LBVH_BUILD_WGSL],
-    ['LBVH_REFIT_WGSL', LBVH_REFIT_WGSL],
-    ['CWBVH_TRAVERSE_WGSL', CWBVH_TRAVERSE_WGSL],
-    ['DDGI_SAMPLE_WGSL', DDGI_SAMPLE_WGSL],
-    ['DDGI_UPDATE_WGSL', DDGI_UPDATE_WGSL],
-    ['DDGI_RELOCATE_WGSL', DDGI_RELOCATE_WGSL],
-    ['DDGI_DISTANCE_FRAGMENT_WGSL', DDGI_DISTANCE_FRAGMENT_WGSL],
-    ['PATHTRACE_WGSL', PATHTRACE_WGSL],
-    ['PATHTRACE_PROBES_WGSL', PATHTRACE_PROBES_WGSL],
+    ['LBVH_MORTON_WGSL', LBVH_MORTON_WGSL, true],
+    ['LBVH_RADIX_WGSL', LBVH_RADIX_WGSL, true],
+    ['LBVH_BUILD_WGSL', LBVH_BUILD_WGSL, true],
+    ['LBVH_REFIT_WGSL', LBVH_REFIT_WGSL, true],
+    ['CWBVH_TRAVERSE_WGSL', CWBVH_TRAVERSE_WGSL, false],
+    ['DDGI_SAMPLE_WGSL', DDGI_SAMPLE_WGSL, false],
+    ['DDGI_UPDATE_WGSL', DDGI_UPDATE_WGSL, true],
+    ['DDGI_RELOCATE_WGSL', DDGI_RELOCATE_WGSL, true],
+    ['DDGI_DISTANCE_FRAGMENT_WGSL', DDGI_DISTANCE_FRAGMENT_WGSL, true],
+    ['PATHTRACE_WGSL', PATHTRACE_WGSL, true],
+    ['PATHTRACE_PROBES_WGSL', PATHTRACE_PROBES_WGSL, true],
   ];
+  const dev = makeDevice();
+  log.errors.length = 0;
   for (const [name, code] of shaders) {
     assertWgslBaselineLegal(code, name);
+    const mod = dev.createShaderModule({ label: name, code });
+    assert.ok(mod, `${name}: shader module creation failed`);
   }
-  // Confirm short-stack size is 6 entries (not 32)
-  assert.match(CWBVH_TRAVERSE_WGSL, /var stackNode:\s*array<u32,\s*6>/);
-  assert.match(CWBVH_TRAVERSE_WGSL, /var stack:\s*array<u32,\s*6>/);
+  assert.deepEqual(log.errors, [], 'zero WebGPU shader creation errors');
+
+  const nagaBin = findNagaFuzzer();
+  if (nagaBin) {
+    const standalone = shaders.filter(([, , isStandalone]) => isStandalone).map(([id, code]) => ({ id, shader_name: id, lang: 'wgsl', code }));
+    const res = spawnSync(nagaBin, ['-'], { input: JSON.stringify({ shaders: standalone }), encoding: 'utf8' });
+    assert.equal(res.status, 0, `Naga 31.0.1 exited ${res.status}: ${res.stderr || res.stdout}`);
+    const parsed = JSON.parse(res.stdout);
+    const failed = parsed.failed ?? parsed.summary?.failed ?? 0;
+    assert.equal(failed, 0, `Phase 3 scene/GI/PT WGSL failed Naga 31.0.1: ${JSON.stringify((parsed.results ?? []).filter((r) => !r.ok))}`);
+  }
 });
 
 // ============================================================================

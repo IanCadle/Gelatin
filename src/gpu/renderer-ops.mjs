@@ -1200,6 +1200,23 @@ function arraySetBytes(a) {
   return sz * sz * 10 * 1.334 * a.layerCount;
 }
 
+/** Honest WebGPU capabilities snapshot (`42.08`): every `true` flag is live-wired; deferred features report `false`. */
+export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
+  const s = r._settings;
+  return {
+    backend: 'webgpu', instancing: true, shadows: true, shadowCascades: 2, shadowSize: s.shadowSize,
+    msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: true, taa: true, hdri: true,
+    computePasses: true, skinning: true, liveFieldMaterials: true, clusteredLighting: true,
+    maxLights: MAX_CLUSTER_LIGHTS, externalTextures: false, autoInstancing: true, aovModes: AOV_NAMES,
+    spotShadows: true, pointShadows: true, alphaBlend: true, renderTarget: true, viewports: true,
+    gpuCulling: true, directSwapchain: true, rteFloat64: true, optionalFeatures: [...r._enabledFeatures],
+    isMobileTbdr: r._isMobileTbdr, isTbdr: r._isTbdr, forceBaseline: Boolean(r.opts.forceBaseline), adapterInfo: r.adapter?.info ?? null,
+    hdrCanvas: r._hdrCanvas, wboit: true, preSkinning: Boolean(r._preSkinActive && r._preSkin), timestampQueries: Boolean(r._tsProf),
+    taau: true, xegtao: true, froxelFog: true, autoExposure: true, dof: true, decals: true, areaLights: true, style: true, vsm: true, rvt: true,
+    reflectionProbes: false, zBinning: false, visBufferHook: true,
+  };
+}
+
 /** Exact per-category VRAM breakdown + upload byte counters + optional GPU timestamp timings (`30.01`, `31.01`, `02.02`). */
 export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   const s = r._settings, w = r._world, c = r._counts;
@@ -1394,7 +1411,7 @@ export function applyInitOptions(r) {
   const st = typeof o.style === 'string' ? o.style : o.style?.mode;
   if (st && st !== 'pbr') r.setStyle(o.style);
   if (o.cameraExposure) r._extOp('cameraExposure', o.cameraExposure);
-  if (o.autoExposure) r._deferredExt('autoExposure', o.autoExposure);
+  if (o.autoExposure) r.setAutoExposure(o.autoExposure);
 }
 
 export async function runDeferredExt(r, name, arg, warnOnceFn) {
@@ -1451,7 +1468,11 @@ export async function runExtOp(r, name, arg) {
   if (name !== 'pathTrace' && r._live?.ext) {
     const active = Array.isArray(arg)
       ? arg.length > 0
-      : (name === 'style' ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr')) : Boolean(arg));
+      : (name === 'style'
+        ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr'))
+        : ((name === 'decals' || name === 'areaLights') && arg && typeof arg === 'object' && Array.isArray(arg.items)
+          ? arg.items.length > 0
+          : Boolean(arg && !(typeof arg === 'object' && arg.enabled === false))));
     if (active) r._live.ext.set(name, arg);
     else r._live.ext.delete(name);
   }
@@ -1466,12 +1487,21 @@ export async function runExtOp(r, name, arg) {
       getEnvironment: () => r._settings.environment,
       setExposure: (ev) => r.setEnvironment({ exposure: ev }),
       requestMotionVectors: (en) => r.requestMotionVectors(en),
+      onExtTargetsChanged: (needHdr) => {
+        if (!r.disposed && !r.deviceLost) {
+          r._ensureOptionalTargets(Boolean(needHdr));
+          r._bind();
+          r.opts.onNeedsFrame?.();
+        }
+      },
       onNeedsFrame: () => r.opts.onNeedsFrame?.(),
     }));
     return r._ext;
   }, (e) => { r._extLoading = null; r._reportWarning('phase3-ext-load-failed', e?.message ?? String(e), e); throw e; });
   const ext = await r._extLoading;
-  return ext?.configure(name, arg) ?? null;
+  const res = ext ? await ext.configure(name, arg) : null;
+  if (!r.disposed && !r.deviceLost && ext?.needsHdr && r._hdrReady) await r._hdrReady;
+  return res;
 }
 
 export async function upgradeStubBaker(r, device, stub, refs) {

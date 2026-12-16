@@ -594,7 +594,7 @@ export class TaauUpscaler {
     this.rcasView = this.rcasTex.createView({ dimension: '2d' });
 
     this.convertTex = this.device.createTexture({
-      size: [this.renderWidth, this.renderHeight, 1],
+      size: [this.displayWidth, this.displayHeight, 1],
       format: 'rgba16float',
       usage: USAGE,
     });
@@ -642,12 +642,14 @@ export class TaauUpscaler {
     const reset = Boolean(inputs.reset) || !this.hasHistory;
     const sharp = inputs.sharpness ?? this.sharpness;
 
+    const rw = Math.max(1, Math.min(this.displayWidth, (inputs.renderWidth ?? this.renderWidth) | 0));
+    const rh = Math.max(1, Math.min(this.displayHeight, (inputs.renderHeight ?? this.renderHeight) | 0));
     const f0 = new Float32Array(this.uniScratch, 0, 20);
     const u0 = new Uint32Array(this.uniScratch, 0, 20);
-    f0[0] = this.renderWidth;
-    f0[1] = this.renderHeight;
-    f0[2] = 1.0 / this.renderWidth;
-    f0[3] = 1.0 / this.renderHeight;
+    f0[0] = rw;
+    f0[1] = rh;
+    f0[2] = 1.0 / rw;
+    f0[3] = 1.0 / rh;
     f0[4] = this.displayWidth;
     f0[5] = this.displayHeight;
     f0[6] = 1.0 / this.displayWidth;
@@ -680,8 +682,9 @@ export class TaauUpscaler {
     const reactiveView = inputs.reactiveView ?? this.fallbackReactiveView;
     const prevDepthView = inputs.prevDepthView ?? this.fallbackDepthView;
 
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass({ label: this.mode === 'sgsr2' ? 'post-sgsr2' : 'post-taau' });
     let outputView = this.histView[dstIdx];
+    let outputTex = this.histTex[dstIdx];
 
     if (this.mode === 'sgsr2') {
       const bgConv = this.device.createBindGroup({
@@ -699,7 +702,7 @@ export class TaauUpscaler {
       });
       pass.setPipeline(this.pSgsrConvert);
       pass.setBindGroup(0, bgConv);
-      pass.dispatchWorkgroups(Math.ceil(this.renderWidth / 8), Math.ceil(this.renderHeight / 8), 1);
+      pass.dispatchWorkgroups(Math.ceil(rw / 8), Math.ceil(rh / 8), 1);
 
       const bgUp = this.device.createBindGroup({
         layout: this.bglSgsrUpscale,
@@ -716,6 +719,7 @@ export class TaauUpscaler {
       pass.setBindGroup(0, bgUp);
       pass.dispatchWorkgroups(Math.ceil(this.displayWidth / 8), Math.ceil(this.displayHeight / 8), 1);
       outputView = this.histView[dstIdx];
+      outputTex = this.histTex[dstIdx];
     } else {
       const bgTaau = this.device.createBindGroup({
         layout: this.bglTaau,
@@ -747,6 +751,7 @@ export class TaauUpscaler {
       pass.setBindGroup(0, bgRcas);
       pass.dispatchWorkgroups(Math.ceil(this.displayWidth / 8), Math.ceil(this.displayHeight / 8), 1);
       outputView = this.rcasView;
+      outputTex = this.rcasTex;
     }
 
     pass.end();
@@ -755,6 +760,7 @@ export class TaauUpscaler {
     this.frameIndex = frame + 1;
 
     return {
+      outputTex,
       outputView,
       historyView: this.histView[dstIdx],
       mode: this.mode,

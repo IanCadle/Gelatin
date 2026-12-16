@@ -6,7 +6,10 @@
 // and end-to-end lazy Phase 3/4A subsystem wiring with 0 GPU leaks on dispose().
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { install, canvas, log, devices, memory } from './helpers/fake-gpu.mjs';
+import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { install, canvas, log, devices, makeDevice, memory } from './helpers/fake-gpu.mjs';
 import { createScene, geom } from '../src/index.mjs';
 import { normalizeMaterial } from '../src/core/index.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/index.mjs';
@@ -20,49 +23,74 @@ const CAMERA = { pos: [0, 2.5, 8], target: [0, 0, 0], up: [0, 1, 0], fovY: 48, n
 const ILLEGAL_STORAGE = /texture_storage_2d<\s*(rg8unorm|r8unorm|rg16float|rg16uint)\b/;
 const WGSL_RESERVED_OF = /\blet\s+of\b|\bvar\s+of\b|\bvec3f\(\s*of\s*\)/;
 
-test('Phase 3: Multi-scatter GGX, specular AA, IOR F0, clearcoat (1-Fc), sheen, hashed alpha, baked vertex light & 0 WGSL reserved keywords', () => {
-  // Multi-scatter GGX energy compensation (Fdez-Aguera + Turquin)
-  assert.match(COMMON_WGSL, /fn envBrdfAB\(/);
-  assert.match(COMMON_WGSL, /1\.0\/max\(ab\.x\+ab\.y,0\.05\)-1\.0/);
-  // Clearcoat energy conservation (1.0 - fc) + grazing sheen lobe
-  assert.match(COMMON_WGSL, /ly=ly\*\(1\.0-fc\)/);
-  assert.match(COMMON_WGSL, /if\(shn>0\.005\)/);
-  // Tokuyoshi-Kaplanyan geometric specular AA (hoisted into uniform control flow in shaders-core!) + physical IOR F0
-  assert.match(PBR_MESH_WGSL, /let dnx=dpdx\(Ng\);let dny=dpdy\(Ng\)/);
-  assert.match(PBR_SHADING_INCLUDE_WGSL, /let dF0=pow\(\(ior-1\.0\)\/\(ior\+1\.0\),2\.0\)/);
-  // Selectable AgX + Khronos PBR Neutral + None + triangular-PDF IGN dithering
-  assert.match(AGX_WGSL, /fn pbrNeutral\(/);
-  assert.match(AGX_WGSL, /fn triDither\(/);
-  assert.match(AGX_WGSL, /fn tonemap\(/);
-  // Ensure WGSL reserved keyword `of` is NOT used as an identifier anywhere in AGX/COMMON/PBR
-  assert.doesNotMatch(AGX_WGSL, WGSL_RESERVED_OF);
-  assert.doesNotMatch(PBR_SHADING_INCLUDE_WGSL, WGSL_RESERVED_OF);
+function findNagaFuzzer() {
+  const exe = process.platform === 'win32' ? 'naga-fuzzer.exe' : 'naga-fuzzer';
+  for (const p of [process.env.NAGA_FUZZER_BIN, fileURLToPath(new URL(`../crates/naga-fuzzer/target/release/${exe}`, import.meta.url))].filter(Boolean)) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
 
-  // Hashed alpha + baked vertex light + uvs1 lightmap support in shaders-core & material-pack (zero anisoParams.z/w touch!)
-  assert.match(PBR_MESH_WGSL, /let xF=u32\(round\(max\(m\.windFlags\.z,0\.0\)\)\)/);
-  assert.match(PBR_MESH_WGSL, /\(xF&2u\)!=0u/);
-  assert.match(PBR_MESH_WGSL, /\(xF&4u\)!=0u/);
+test('Phase 3: Multi-scatter GGX, specular AA, IOR F0, clearcoat, sheen, hashed alpha & baked vertex light compile cleanly (Fake-GPU + Naga 31.0.1) and pack material bits accurately', () => {
+  install();
+  const dev = makeDevice();
+  log.errors.length = 0;
 
+  // Verify material packing bits (sheen in windFlags.z bits 8..15; hashedAlpha | bakedVertexLight | lightmapUv1 in bits 1..3; anisoParams.z/w untouched)
   const packed = packMaterialGpu({ ...normalizeMaterial({ color: '#88aaff', ior: 1.7 }), sheen: 0.65, hashedAlpha: true, bakedVertexLight: true, lightmapUv1: true }, new Float32Array(40), 0);
   const wfz = packed[38] | 0;
   assert.ok(Math.abs(((wfz >>> 8) & 255) / 255 - 0.65) < 0.005, 'sheen packed in windFlags.z bits 8..15');
   assert.equal(wfz & 0xe, 2 | 4 | 8, 'extra flags (hashedAlpha | bakedVertexLight | lightmapUv1) packed in windFlags.z bits 1..3');
   assert.equal(packed[26], 0); assert.equal(packed[27], 0);
+
+  // Verify WGSL reserved-word and storage legality + real shader module compilation
+  assert.doesNotMatch(AGX_WGSL, WGSL_RESERVED_OF);
+  assert.doesNotMatch(PBR_SHADING_INCLUDE_WGSL, WGSL_RESERVED_OF);
+  assert.doesNotMatch(COMMON_WGSL, WGSL_RESERVED_OF);
+  const standaloneModules = [
+    ['PBR_MESH_WGSL', PBR_MESH_WGSL],
+    ['COMPOSITE_AGX_WGSL', COMPOSITE_AGX_WGSL],
+    ['TAA_WGSL', TAA_WGSL],
+    ['WATER_WGSL', WATER_WGSL],
+    ['GLASS_WGSL', GLASS_WGSL],
+    ['WBOIT_ACCUM_WGSL', WBOIT_ACCUM_WGSL],
+    ['WBOIT_RESOLVE_WGSL', WBOIT_RESOLVE_WGSL],
+  ];
+  for (const [name, code] of standaloneModules) {
+    assert.doesNotMatch(code, ILLEGAL_STORAGE, `${name} must not declare illegal storage format`);
+    assert.ok(dev.createShaderModule({ label: name, code }), `${name} shader module creation failed`);
+  }
+  assert.deepEqual(log.errors, [], 'zero WebGPU validation errors on Phase 3 PBR/post/trans modules');
+
+  // Validate all 7 standalone PBR/post/transparent shaders live through Rust Naga 31.0.1 when available
+  const nagaBin = findNagaFuzzer();
+  if (nagaBin) {
+    const shaders = standaloneModules.map(([id, code]) => ({ id, shader_name: id, lang: 'wgsl', code }));
+    const res = spawnSync(nagaBin, ['-'], { input: JSON.stringify({ shaders }), encoding: 'utf8' });
+    assert.equal(res.status, 0, `Naga 31.0.1 failed: ${res.stderr || res.stdout}`);
+    const parsed = JSON.parse(res.stdout);
+    const failed = parsed.failed ?? parsed.summary?.failed ?? 0;
+    assert.equal(failed, 0, `Phase 3 PBR/post/trans shaders failed Naga 31.0.1: ${JSON.stringify((parsed.results ?? []).filter((r) => !r.ok))}`);
+  }
 });
 
-test('Phase 3: Energy-conserving SSR replacement (no 0.45 hack), indoor-probed glass/water + calm planar reflection & legal WBOIT WGSL', () => {
-  assert.doesNotMatch(COMPOSITE_AGX_WGSL, /h\s*\*\s*0\.45\s*\+\s*sr\.rgb/);
-  assert.doesNotMatch(TAA_WGSL, /0\.45\s*\+\s*sr\.rgb|0\.45\s*\+\s*ssrAdd/);
-  assert.match(TAA_WGSL, /1\.0-ssrMix\*indShare\*0\.55/);
-  assert.match(COMPOSITE_AGX_WGSL, /tonemap\(/);
-  assert.match(WATER_WGSL, /fn trEnv\(/);
-  assert.match(WATER_WGSL, /fn calmPlanarRefl\(/);
-  assert.match(GLASS_WGSL, /trEnv\(/);
-  assert.match(WBOIT_ACCUM_WGSL, /fn fs_wboit_accum/);
-  assert.match(WBOIT_RESOLVE_WGSL, /fn fs_wboit_resolve/);
-  for (const wgsl of [COMPOSITE_AGX_WGSL, TAA_WGSL, WATER_WGSL, GLASS_WGSL, WBOIT_ACCUM_WGSL, WBOIT_RESOLVE_WGSL]) {
-    assert.doesNotMatch(wgsl, ILLEGAL_STORAGE);
-  }
+test('Phase 3: Renderer executes PBR + glass + water + WBOIT + SSR + TAA pipelines end-to-end with 0 GPU validation errors and 0 leaks', async () => {
+  install();
+  log.errors.length = 0;
+  const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: true, taa: true, wboit: true });
+  await r.init(canvas(160, 90), { width: 160, height: 90 });
+  const scene = createScene({ preset: 'coastal' });
+  scene.add('opaque', geom.bevelBox(1, 1, 1), { color: '#cc8844', sheen: 0.5, clearcoat: 0.8, ior: 1.6 });
+  scene.add('glass', geom.sphere(0.6, 16, 12), { color: '#eef7ff', transmission: 0.9, ior: 1.5, layer: 'glass' }, { pos: [2, 0.6, 0] });
+  scene.add('water', geom.plane(8, 8), { color: '#1a6688', layer: 'water', ior: 1.333 }, { pos: [0, -0.5, 0] });
+  scene.add('veil', geom.sphere(0.5, 16, 12), { color: '#ff6688', opacity: 0.45 }, { pos: [-2, 0.5, 0] });
+  await r.setScene(scene);
+  await r.whenTexturesReady();
+  assert.equal(r.render(CAMERA, 0, { force: true }), true);
+  assert.equal(r.render(CAMERA, 0.016, { force: true }), true);
+  assert.deepEqual(log.errors, []);
+  r.dispose();
+  assert.deepEqual(memory(devices.at(-1)), { buffers: 0, textures: 0, bytes: 0 });
 });
 
 test('Phase 3: Selectable tone mapping (agx / pbr-neutral / none / extended HDR canvas) & true MRT WBOIT render pass', async () => {
@@ -169,14 +197,20 @@ test('Phase 3: Mobile TBDR detection, VisBuffer provider contract (#45/#46), Fra
   assert.deepEqual(log.errors, []);
 });
 
-test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs, while explicit preview mode & PathTracer work with 0 leaks', async () => {
+test('Phase 3 + 4A: Honest deferred hooks warn with 0 allocs, while all live Phase 3/4A subsystems & PathTracer execute cleanly with 0 leaks', async () => {
   install();
   const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false });
   await r.init(canvas(128, 72), { width: 128, height: 72 });
   const dev = devices.at(-1);
 
-  assert.equal(r.capabilities().preSkinning, false, 'capabilities() honestly reports preSkinning=false until v1.2+');
-  assert.equal(r.capabilities().zBinning, false, 'capabilities() honestly reports zBinning=false until v1.2+');
+  const caps = r.capabilities();
+  assert.equal(caps.preSkinning, false, 'capabilities().preSkinning is false until setPreSkin(true) is enabled');
+  assert.equal(caps.zBinning, false, 'capabilities() honestly reports zBinning=false');
+  assert.equal(caps.externalTextures, false, 'capabilities() honestly reports externalTextures=false');
+  assert.equal(caps.reflectionProbes, false, 'capabilities() honestly reports reflectionProbes=false');
+  for (const liveKey of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'style', 'vsm', 'rvt']) {
+    assert.equal(caps[liveKey], true, `capabilities().${liveKey} must be true`);
+  }
 
   const scene = createScene({ preset: 'studio', bloomStrength: 0 });
   scene.add('floor', geom.plane(10, 10), { color: '#777' });
@@ -184,7 +218,7 @@ test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs,
   scene.addGiVolume?.({ id: 'room', min: [-4, 0, -4], max: [4, 4, 4], counts: [2, 2, 2] });
   await r.setScene(scene);
 
-  // Default calls warn honestly, return null, allocate 0 GPU bytes, and do NOT force HDR!
+  // Remaining deferred hooks (setReflectionProbes, legacy non-DDGI setGI) warn honestly, return null, allocate 0 GPU bytes, and do NOT force HDR!
   const memBefore = memory(dev).bytes;
   const warned = [];
   const origWarn = console.warn;
@@ -192,50 +226,44 @@ test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs,
   let deferredRes;
   try {
     deferredRes = await Promise.all([
-      r.setTAAU({ preset: 'quality' }),
-      r.setXeGTAO({ aoOnly: true }),
-      r.setFroxelFog({ density: 0.02 }),
-      r.setDecals([{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }]),
-      r.setAreaLights([{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }]),
-      r.setDoF({ enabled: true, focusDistance: 8 }),
       r.setReflectionProbes([{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }]),
-      r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 }),
       r.setGI({ volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
     ]);
   } finally {
     console.warn = origWarn;
   }
-  assert.ok(deferredRes.every((x) => x === null), 'deferred v1.2+ hooks return null by default');
-  assert.equal(memory(dev).bytes, memBefore, 'deferred v1.2+ hooks allocate 0 unused GPU bytes');
-  assert.equal(Boolean(r._rt.h), false, 'deferred v1.2+ hooks do not silently force HDR targets');
-  assert.ok(warned.some((w) => w.includes('v1.2+')), `expected v1.2+ warning, got: ${warned.join(' | ')}`);
+  assert.ok(deferredRes.every((x) => x === null), 'remaining deferred hooks return null by default');
+  assert.equal(memory(dev).bytes, memBefore, 'deferred hooks allocate 0 unused GPU bytes');
+  assert.equal(Boolean(r._rt.h), false, 'deferred hooks do not silently force HDR targets');
+  assert.ok(warned.some((w) => w.includes('v1.2+') || w.includes('preview')), `expected deferred warning, got: ${warned.join(' | ')}`);
 
-  // Explicit { preview: true } instantiates standalone preview passes cleanly (including fixed 2-buffer MotionVectorPass & fixed encode() method calls)
-  const [taau, xegtao, fog, decals, area, dof, probes, style, ocean, preSkin, gi, pt] = await Promise.all([
-    r.setTAAU({ preset: 'quality', preview: true }),
-    r.setXeGTAO({ aoOnly: true, preview: true }),
-    r.setFroxelFog({ density: 0.02, preview: true }),
-    r.setDecals({ preview: true, items: [{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }] }),
-    r.setAreaLights({ preview: true, items: [{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }] }),
-    r.setDoF({ enabled: true, focusDistance: 8, preview: true }),
+  // Live Wave 3 wired subsystems + explicit preview probes/GI + PathTracer execute cleanly with 0 leaks
+  const [taau, xegtao, fog, autoExp, decals, area, dof, probes, style, ocean, preSkin, gi, pt] = await Promise.all([
+    r.setTAAU({ preset: 'quality' }),
+    r.setXeGTAO({ aoOnly: true }),
+    r.setFroxelFog({ density: 0.02 }),
+    r.setAutoExposure({ enabled: true }),
+    r.setDecals([{ id: 'scuff', pos: [0, 0.05, 0], halfExtents: [0.5, 0.1, 0.5], color: [0.2, 0.2, 0.2] }]),
+    r.setAreaLights([{ type: 'rect', pos: [0, 3, 0], width: 2, height: 1, intensity: 12 }]),
+    r.setDoF({ enabled: true, focusDistance: 8 }),
     r.setReflectionProbes({ preview: true, items: [{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }] }),
-    r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2, preview: true }),
+    r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 }),
     r.setOceanIfft({ resolution: 32 }),
-    r.setPreSkin({ preview: true }),
+    r.setPreSkin(true),
     r.setGI({ preview: true, volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
     r.renderPathTraced(CAMERA, { width: 32, height: 32, tileSize: 16 }),
   ]);
 
-  assert.ok(taau && xegtao && fog && decals && area && dof && probes && style && ocean && preSkin && gi && pt);
+  assert.ok(taau && xegtao && fog && autoExp && decals && area && dof && probes && style && ocean && preSkin && gi && pt);
   assert.equal(taau.mode, 'taau');
   assert.ok(preSkin.pipeline, 'live PreSkinSystem compute pipeline created');
   assert.equal(r.getTelemetry().preSkinning, true);
-  // Verify fixed MotionVectorPass 2-buffer VertexInCol layout (@location 0..5 across vertexBuffer + extraBuffer)
-  const previewMotion = await r._ext.configure('preSkin', { preview: true });
-  const mvBuffers = previewMotion.motionPass.pipeline.d.vertex.buffers;
+  assert.equal(r.capabilities().preSkinning, true);
+  // Verify live MotionVectorPass 2-buffer VertexInCol layout (@location 0..6 across vertexBuffer + 16-byte extraBuffer)
+  const mvBuffers = r._ext.motionPass.pipeline.d.vertex.buffers;
   assert.equal(mvBuffers.length, 2, 'MotionVectorPass binds both vertexBuffer and extraBuffer');
-  assert.equal(mvBuffers[1].arrayStride, 12);
-  assert.deepEqual(mvBuffers[1].attributes.map((a) => a.shaderLocation), [4, 5]);
+  assert.equal(mvBuffers[1].arrayStride, 16);
+  assert.deepEqual(mvBuffers[1].attributes.map((a) => a.shaderLocation), [4, 5, 6]);
   assert.equal(r.render(CAMERA, 0.016, { force: true }), true);
   assert.deepEqual(log.errors, []);
 

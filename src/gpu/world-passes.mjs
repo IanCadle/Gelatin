@@ -2,6 +2,7 @@
 // Dynamically imports each pillar (`ddgi-cascade`, `vsm`, `rvt`, `planet-atmo`, `scene-buffers`)
 // ONLY on explicit opt-in, keeping the minimal 1-ball WebGPU bundle at 0 KB & 0 ms overhead when disabled.
 import { COMMON_WGSL } from './pbr-include.mjs';
+import { G0_F, POST_VS } from './shaders-core.mjs';
 import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
 
 const PLANET_SKY_PASS_ID = '__g4_planet_atmo_sky__';
@@ -23,6 +24,105 @@ struct VsmInst { m0: vec4f, m1: vec4f, m2: vec4f, ids: vec4u };
   return vec4f(sc.x * sb.x + sb.y, sc.y * sb.x + sb.z, sc.z, sc.w);
 }
 `;
+
+export function buildVsmResolveWgsl(vsmSampleIncludeWgsl) {
+  return `${COMMON_WGSL}${G0_F}
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+@group(0) @binding(2) var shadowMap: texture_depth_2d_array;
+@group(0) @binding(3) var shadowSampler: sampler_comparison;
+${vsmSampleIncludeWgsl}
+${POST_VS}
+fn unpVsm(uv: vec2f, dz: f32) -> vec3f {
+  let h = u_frame.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dz, 1.0);
+  return h.xyz / max(h.w, 1e-6);
+}
+@fragment fn fs_vsm_resolve(i: PostOut) -> @location(0) f32 {
+  let vp = u_frame.viewport.xy;
+  let mx = vec2i(vp) - vec2i(1);
+  let fp = clamp(vec2i(i.clip.xy), vec2i(0), mx);
+  let d0 = textureLoad(depthTex, fp, 0);
+  if (d0 <= 1e-6) { return 1.0; }
+  let iv = u_frame.viewport.zw;
+  let u0 = (vec2f(fp) + 0.5) * iv;
+  let wp = unpVsm(u0, d0);
+  let dL = textureLoad(depthTex, max(fp - vec2i(1, 0), vec2i(0)), 0);
+  let dR = textureLoad(depthTex, min(fp + vec2i(1, 0), mx), 0);
+  let dU = textureLoad(depthTex, max(fp - vec2i(0, 1), vec2i(0)), 0);
+  let dD = textureLoad(depthTex, min(fp + vec2i(0, 1), mx), 0);
+  let np = u_frame.camRightNear.w;
+  let fpl = u_frame.camUpFar.w;
+  let z0 = rzLin(d0, np, fpl);
+  let zL = select(fpl, rzLin(dL, np, fpl), dL > 1e-6);
+  let zR = select(fpl, rzLin(dR, np, fpl), dR > 1e-6);
+  let zU = select(fpl, rzLin(dU, np, fpl), dU > 1e-6);
+  let zD = select(fpl, rzLin(dD, np, fpl), dD > 1e-6);
+  let dx = select(wp - unpVsm(u0 - vec2f(iv.x, 0.0), dL), unpVsm(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
+  let dy = select(wp - unpVsm(u0 - vec2f(0.0, iv.y), dU), unpVsm(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
+  let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  var N = safeNormalize(cross(dy, dx), V);
+  if (dot(N, V) < 0.0) { N = -N; }
+  let sunDir = safeNormalize(u_frame.sunDirPower.xyz, vec3f(0.4, 0.6, 0.7));
+  if (dot(N, sunDir) <= 0.0) { return 1.0; }
+  return evalVsmShadow(wp, N, sunDir, i.clip.xy);
+}
+`;
+}
+
+export function buildRvtShadeWgsl(rvtSampleIncludeWgsl) {
+  return `${COMMON_WGSL}${G0_F}
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+@group(0) @binding(2) var rvtSampler: sampler;
+@group(0) @binding(3) var rvtPageTable: texture_2d_array<u32>;
+@group(0) @binding(4) var rvtAtlasArray: texture_2d_array<f32>;
+@group(0) @binding(5) var<uniform> u_rvtWorld: RvtWorldUniforms;
+@group(0) @binding(6) var<uniform> u_rvtApply: vec4f; // x=blendWeight, y=maxHeight, z=minNormalY, w=0
+${rvtSampleIncludeWgsl}
+${POST_VS}
+fn unpRvt(uv: vec2f, dz: f32) -> vec3f {
+  let h = u_frame.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dz, 1.0);
+  return h.xyz / max(h.w, 1e-6);
+}
+@fragment fn fs_rvt_shade(i: PostOut) -> @location(0) vec4f {
+  let vp = u_frame.viewport.xy;
+  let mx = vec2i(vp) - vec2i(1);
+  let fp = clamp(vec2i(i.clip.xy), vec2i(0), mx);
+  let d0 = textureLoad(depthTex, fp, 0);
+  if (d0 <= 1e-6 || u_rvtApply.x <= 0.001) { return vec4f(0.0); }
+  let iv = u_frame.viewport.zw;
+  let u0 = (vec2f(fp) + 0.5) * iv;
+  let wp = unpRvt(u0, d0);
+  let dL = textureLoad(depthTex, max(fp - vec2i(1, 0), vec2i(0)), 0);
+  let dR = textureLoad(depthTex, min(fp + vec2i(1, 0), mx), 0);
+  let dU = textureLoad(depthTex, max(fp - vec2i(0, 1), vec2i(0)), 0);
+  let dD = textureLoad(depthTex, min(fp + vec2i(0, 1), mx), 0);
+  let np = u_frame.camRightNear.w;
+  let fpl = u_frame.camUpFar.w;
+  let z0 = rzLin(d0, np, fpl);
+  let zL = select(fpl, rzLin(dL, np, fpl), dL > 1e-6);
+  let zR = select(fpl, rzLin(dR, np, fpl), dR > 1e-6);
+  let zU = select(fpl, rzLin(dU, np, fpl), dU > 1e-6);
+  let zD = select(fpl, rzLin(dD, np, fpl), dD > 1e-6);
+  let dx = select(wp - unpRvt(u0 - vec2f(iv.x, 0.0), dL), unpRvt(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
+  let dy = select(wp - unpRvt(u0 - vec2f(0.0, iv.y), dU), unpRvt(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
+  let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  var Ng = safeNormalize(cross(dy, dx), V);
+  if (dot(Ng, V) < 0.0) { Ng = -Ng; }
+  let s = sampleRvt(wp.xz, dx.xz, dy.xz);
+  if (Ng.y < u_rvtApply.z || wp.y > u_rvtApply.y) { return vec4f(0.0); }
+  let N = safeNormalize(mix(Ng, s.normal, 0.5), Ng);
+  let sunDir = safeNormalize(u_frame.sunDirPower.xyz, vec3f(0.4, 0.6, 0.7));
+  let ndl = max(dot(N, sunDir), 0.0);
+  let H = safeNormalize(V + sunDir, N);
+  let ndh = max(dot(N, H), 0.0);
+  let rough = clamp(s.roughness, 0.08, 0.98);
+  let specPow = mix(64.0, 4.0, rough * rough);
+  let dir = (s.albedo * (1.0 - s.metallic) * (1.0 / PI) + vec3f(0.04) * pow(ndh, specPow) * (1.0 - rough * 0.7)) * (u_frame.sunColorAmb.rgb * (u_frame.sunDirPower.w * ndl));
+  let amb = s.albedo * (1.0 - s.metallic) * mix(u_frame.groundFog.rgb, u_frame.skyHorizon.rgb, clamp(N.y * 0.5 + 0.5, 0.0, 1.0)) * (max(u_frame.sunColorAmb.w, 0.1) * s.ao);
+  let w = clamp(u_rvtApply.x * smoothstep(u_rvtApply.z, min(u_rvtApply.z + 0.25, 1.0), Ng.y), 0.0, 1.0);
+  return vec4f(max(dir + amb, vec3f(0.0)), w);
+}
+`;
+}
 
 export function buildPlanetSkyPassWgsl(planetIncludeWgsl) {
   return `${COMMON_WGSL}
@@ -92,22 +192,34 @@ export class HugeWorldPasses {
     this.ddgiBvhRebuilds = 0;
     this.ddgiTlasRefits = 0;
 
-    // Lazy VSM page rasterizer & non-blocking feedback readback
+    // Lazy VSM page rasterizer, screen-space VSM shadow resolver & 2-slot async readback ring (`10.04`, `P0-3`)
     this._vsmPagePipe = null;
     this._vsmPageBgl = null;
     this._vsmPageUniBuf = null;
     this._vsmPageUniData = new Float32Array(MAX_VSM_PAGE_DRAWS * 64);
     this._vsmPageBg = null;
     this._vsmPageBgInstBuf = null;
-    this._vsmReadback = null;
-    this._vsmReading = false;
+    this._vsmReadbacks = [null, null];
+    this._vsmReading = [false, false];
+    this._vsmReadSlot = 0;
     this._vsmPendingReqs = [];
     this._vsmSeeded = false;
+    this._vsmSampleWgsl = '';
+    this._vsmResolveBgl = null;
+    this._vsmResolvePipe = null;
+    this._vsmResolveMulPipe = null;
+    this.vsmResolveDraws = 0;
 
-    // Lazy RVT non-blocking feedback readback & initial tile seeding
+    // Lazy RVT non-blocking 2-slot feedback readback, initial tile seeding & live RVT shading pass
     this._rvtReading = [false, false];
     this._rvtCopied = [false, false];
     this._rvtSeededKey = '';
+    this._rvtSampleWgsl = '';
+    this._rvtShadeBgl = null;
+    this._rvtShadePipe = null;
+    this._rvtApplyUniBuf = null;
+    this._rvtApplyF32 = new Float32Array([0.85, 1e6, 0.35, 0]);
+    this.rvtShadeDraws = 0;
   }
 
   get needsDepth() {
@@ -134,16 +246,29 @@ export class HugeWorldPasses {
 
   _freeVsmExtras() {
     this._vsmPageUniBuf?.destroy?.();
-    this._vsmReadback?.destroy?.();
+    for (let i = 0; i < 2; i++) {
+      try { this._vsmReadbacks[i]?.destroy?.(); } catch { /* gone */ }
+      this._vsmReadbacks[i] = null;
+      this._vsmReading[i] = false;
+    }
     this._vsmPageUniBuf = null;
-    this._vsmReadback = null;
     this._vsmPagePipe = null;
     this._vsmPageBgl = null;
     this._vsmPageBg = null;
     this._vsmPageBgInstBuf = null;
-    this._vsmReading = false;
+    this._vsmResolveBgl = null;
+    this._vsmResolvePipe = null;
+    this._vsmResolveMulPipe = null;
+    this._vsmReadSlot = 0;
     this._vsmPendingReqs = [];
     this._vsmSeeded = false;
+  }
+
+  _freeRvtExtras() {
+    try { this._rvtApplyUniBuf?.destroy?.(); } catch { /* gone */ }
+    this._rvtApplyUniBuf = null;
+    this._rvtShadeBgl = null;
+    this._rvtShadePipe = null;
   }
 
   async setGI(mode, opts = {}) {
@@ -194,6 +319,9 @@ export class HugeWorldPasses {
         this.vsm = null;
         this.vsmActive = false;
         this._syncDepthReq();
+        r.invalidateSunShadow?.();
+        r._ensureOptionalTargets?.();
+        r._bind?.();
         r.opts.onNeedsFrame?.();
       }
       return null;
@@ -201,13 +329,18 @@ export class HugeWorldPasses {
     const dev = r.device;
     if (!dev || r.deviceLost) return null;
     const cfg = typeof opts === 'object' ? opts : {};
-    const { VirtualShadowMapSystem } = await import('./vsm.mjs');
+    const { VirtualShadowMapSystem, VSM_SAMPLE_INCLUDE_WGSL } = await import('./vsm.mjs');
     if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.vsm) return null;
     this._freeVsmExtras();
     this.vsm?.dispose?.();
     this.vsm = new VirtualShadowMapSystem(dev, { isMobile: r._isMobileTbdr, ...cfg });
+    this._vsmSampleWgsl = VSM_SAMPLE_INCLUDE_WGSL;
     this.vsmActive = true;
     this._syncDepthReq();
+    r._ensureOptionalTargets?.(true);
+    if (r._hdrReady) await r._hdrReady;
+    if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.vsm) return null;
+    r._bind?.();
     r.opts.onNeedsFrame?.();
     return this.vsm;
   }
@@ -218,6 +351,7 @@ export class HugeWorldPasses {
     const turn = ++this._req.rvt;
     if (!opts || opts === 'off') {
       if (this.rvt || this.rvtActive) {
+        this._freeRvtExtras();
         this.rvt?.dispose?.();
         this.rvt = null;
         this.rvtActive = false;
@@ -232,15 +366,24 @@ export class HugeWorldPasses {
     const dev = r.device;
     if (!dev || r.deviceLost) return null;
     const cfg = typeof opts === 'object' ? opts : {};
-    const { RuntimeVirtualTextureSystem } = await import('./rvt.mjs');
+    const { RuntimeVirtualTextureSystem, RVT_SAMPLE_INCLUDE_WGSL } = await import('./rvt.mjs');
     if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.rvt) return null;
+    this._freeRvtExtras();
     this.rvt?.dispose?.();
     this.rvt = new RuntimeVirtualTextureSystem(dev, cfg);
+    this._rvtSampleWgsl = RVT_SAMPLE_INCLUDE_WGSL;
+    this._rvtApplyF32[0] = cfg.blendWeight ?? 0.85;
+    this._rvtApplyF32[1] = cfg.maxHeight ?? 1e6;
+    this._rvtApplyF32[2] = cfg.minNormalY ?? 0.35;
     this._rvtReading = [false, false];
     this._rvtCopied = [false, false];
     this._rvtSeededKey = '';
     this.rvtActive = true;
     this._syncDepthReq();
+    r._ensureOptionalTargets?.(true);
+    if (r._hdrReady) await r._hdrReady;
+    if (this._disposed || r.disposed || r.deviceLost || r.device !== dev || turn !== this._req.rvt) return null;
+    r._bind?.();
     r.opts.onNeedsFrame?.();
     return this.rvt;
   }
@@ -428,7 +571,157 @@ export class HugeWorldPasses {
       depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 },
     });
     this._vsmPageUniBuf = dev.createBuffer({ label: 'vsm-page-mats', size: MAX_VSM_PAGE_DRAWS * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this._vsmReadback = dev.createBuffer({ label: 'vsm-req-readback', size: this.vsm.reqBitmaskBuf.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    for (let i = 0; i < 2; i++) {
+      this._vsmReadbacks[i] = dev.createBuffer({ label: `vsm-req-readback-${i}`, size: this.vsm.reqBitmaskBuf.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    }
+  }
+
+  _ensureVsmResolve() {
+    const dev = this.r.device;
+    if (this._vsmResolvePipe || !dev || !this._vsmSampleWgsl) return;
+    const F = GPUShaderStage.FRAGMENT;
+    this._vsmResolveBgl = dev.createBindGroupLayout({
+      label: 'vsm-resolve-bgl',
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        { binding: 2, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+        { binding: 3, visibility: F, sampler: { type: 'comparison' } },
+        { binding: 20, visibility: F, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
+        { binding: 25, visibility: F, buffer: { type: 'uniform' } },
+      ],
+    });
+    const mod = dev.createShaderModule({ label: 'vsm-resolve-wgsl', code: buildVsmResolveWgsl(this._vsmSampleWgsl) });
+    const layout = dev.createPipelineLayout({ bindGroupLayouts: [this._vsmResolveBgl] });
+    this._vsmResolvePipe = dev.createRenderPipeline({
+      label: 'vsm-resolve-pipe',
+      layout,
+      vertex: { module: mod, entryPoint: 'vs_post' },
+      fragment: { module: mod, entryPoint: 'fs_vsm_resolve', targets: [{ format: 'r8unorm' }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    this._vsmResolveMulPipe = dev.createRenderPipeline({
+      label: 'vsm-resolve-mul-pipe',
+      layout,
+      vertex: { module: mod, entryPoint: 'vs_post' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_vsm_resolve',
+        targets: [{
+          format: 'r8unorm',
+          blend: {
+            color: { srcFactor: 'zero', dstFactor: 'src', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+
+  encodeVsmShadow(enc, { depthView, targetView, blendMul = false, width, height, drsW = width, drsH = height }) {
+    if (this._disposed || !this.vsmActive || !this.vsm || this.vsm._disposed || !depthView || !targetView) return 0;
+    const r = this.r, dev = r.device;
+    if (!dev || !this.vsm.shadowAtlasView || !this.vsm.pageTableView || !this.vsm.uniformBuf) return 0;
+    this._ensureVsmResolve();
+    if (!this._vsmResolvePipe) return 0;
+    const bg = dev.createBindGroup({
+      layout: this._vsmResolveBgl,
+      entries: [
+        { binding: 0, resource: { buffer: r._frameBuffer } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: this.vsm.shadowAtlasView },
+        { binding: 3, resource: r._sCmp },
+        { binding: 20, resource: this.vsm.pageTableView },
+        { binding: 25, resource: { buffer: this.vsm.uniformBuf } },
+      ],
+    });
+    const pass = enc.beginRenderPass({
+      label: 'vsm-shadow-resolve',
+      colorAttachments: [{ view: targetView, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: blendMul ? 'load' : 'clear', storeOp: 'store' }],
+    });
+    if (drsW < width || drsH < height) {
+      pass.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      pass.setScissorRect?.(0, 0, drsW, drsH);
+    }
+    pass.setPipeline(blendMul ? this._vsmResolveMulPipe : this._vsmResolvePipe);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    this.vsmResolveDraws++;
+    return 1;
+  }
+
+  _ensureRvtShade() {
+    const dev = this.r.device;
+    if (this._rvtShadePipe || !dev || !this._rvtSampleWgsl) return;
+    const F = GPUShaderStage.FRAGMENT;
+    this._rvtApplyUniBuf = dev.createBuffer({ label: 'rvt-apply-uni', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this._rvtShadeBgl = dev.createBindGroupLayout({
+      label: 'rvt-shade-bgl',
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        { binding: 2, visibility: F, sampler: { type: 'filtering' } },
+        { binding: 3, visibility: F, texture: { sampleType: 'uint', viewDimension: '2d-array' } },
+        { binding: 4, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 5, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 6, visibility: F, buffer: { type: 'uniform' } },
+      ],
+    });
+    const mod = dev.createShaderModule({ label: 'rvt-shade-wgsl', code: buildRvtShadeWgsl(this._rvtSampleWgsl) });
+    this._rvtShadePipe = dev.createRenderPipeline({
+      label: 'rvt-shade-pipe',
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this._rvtShadeBgl] }),
+      vertex: { module: mod, entryPoint: 'vs_post' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_rvt_shade',
+        targets: [{
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+
+  encodeRvtShade(enc, { depthView, targetView, width, height, drsW = width, drsH = height }) {
+    if (this._disposed || !this.rvtActive || !this.rvt || this.rvt._disposed || !this.rvt.gpu || !depthView || !targetView) return 0;
+    const r = this.r, dev = r.device, gpu = this.rvt.gpu;
+    if (!dev || !gpu.pageTableView || !gpu.atlasView || !gpu.worldUniBuf || !r._sClm) return 0;
+    this._ensureRvtShade();
+    if (!this._rvtShadePipe) return 0;
+    dev.queue.writeBuffer(this._rvtApplyUniBuf, 0, this._rvtApplyF32);
+    const bg = dev.createBindGroup({
+      layout: this._rvtShadeBgl,
+      entries: [
+        { binding: 0, resource: { buffer: r._frameBuffer } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: r._sClm },
+        { binding: 3, resource: gpu.pageTableView },
+        { binding: 4, resource: gpu.atlasView },
+        { binding: 5, resource: { buffer: gpu.worldUniBuf } },
+        { binding: 6, resource: { buffer: this._rvtApplyUniBuf, offset: 0, size: 16 } },
+      ],
+    });
+    const pass = enc.beginRenderPass({
+      label: 'rvt-world-shade',
+      colorAttachments: [{ view: targetView, loadOp: 'load', storeOp: 'store' }],
+    });
+    if (drsW < width || drsH < height) {
+      pass.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      pass.setScissorRect?.(0, 0, drsW, drsH);
+    }
+    pass.setPipeline(this._rvtShadePipe);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    this.rvtShadeDraws++;
+    return 1;
   }
 
   encodePreOpaque(enc, ctx) {
@@ -565,13 +858,15 @@ export class HugeWorldPasses {
     if (this._disposed || !depthView) return;
     const r = this.r;
     if (this.vsmActive && this.vsm && !this.vsm._disposed) {
+      this._ensureVsmPageRaster();
       this.vsm.encodeMarkPass(enc, depthView, ctx.frameUniformBuffer, ctx.width, ctx.height);
-      if (this._vsmReadback && !this._vsmReading && (this._vsmReadback.mapState ?? 'unmapped') === 'unmapped' && typeof enc.copyBufferToBuffer === 'function') {
-        enc.copyBufferToBuffer(this.vsm.reqBitmaskBuf, 0, this._vsmReadback, 0, this.vsm.reqBitmaskBuf.size);
-        this._vsmReading = true;
-        const rb = this._vsmReadback;
+      const slot = (this._vsmReadSlot++) & 1;
+      const rb = this._vsmReadbacks[slot];
+      if (rb && !this._vsmReading[slot] && (rb.mapState ?? 'unmapped') === 'unmapped' && typeof enc.copyBufferToBuffer === 'function') {
+        enc.copyBufferToBuffer(this.vsm.reqBitmaskBuf, 0, rb, 0, this.vsm.reqBitmaskBuf.size);
+        this._vsmReading[slot] = true;
         r.device.queue.onSubmittedWorkDone?.().then(() => {
-          if (this._disposed || rb.destroyed || (rb.mapState ?? 'unmapped') !== 'unmapped') { this._vsmReading = false; return; }
+          if (this._disposed || rb.destroyed || (rb.mapState ?? 'unmapped') !== 'unmapped') { this._vsmReading[slot] = false; return; }
           return rb.mapAsync(GPUMapMode.READ).then(() => {
             if (!this._disposed && this.vsm && !this.vsm._disposed) {
               const bits = new Uint32Array(rb.getMappedRange().slice(0));
@@ -593,7 +888,7 @@ export class HugeWorldPasses {
             }
             rb.unmap();
           });
-        }).catch(() => { /* device lost or disposed during VSM readback */ }).finally(() => { this._vsmReading = false; });
+        }).catch(() => { /* device lost or disposed during VSM readback */ }).finally(() => { this._vsmReading[slot] = false; });
       }
     }
     if (this.rvtActive && this.rvt && !this.rvt._disposed) {
@@ -628,6 +923,8 @@ export class HugeWorldPasses {
       planetAtmoActive: this.planetAtmoActive,
       ddgiBvhRebuilds: this.ddgiBvhRebuilds,
       ddgiTlasRefits: this.ddgiTlasRefits,
+      vsmResolveDraws: this.vsmResolveDraws,
+      rvtShadeDraws: this.rvtShadeDraws,
     };
   }
 
@@ -637,6 +934,7 @@ export class HugeWorldPasses {
     this.r.removeCustomPass?.(PLANET_SKY_PASS_ID);
     this._freeDdgiBvh();
     this._freeVsmExtras();
+    this._freeRvtExtras();
     for (const sys of [this.ddgi, this.vsm, this.rvt, this.planetAtmo]) {
       try { sys?.dispose?.(); } catch { /* GPU resources may already be released with device */ }
     }
