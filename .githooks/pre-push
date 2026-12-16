@@ -1,5 +1,5 @@
 #!/bin/sh
-# Gelatin 4 pre-push safeguard.
+# Gelatin pre-push safeguard.
 # Hard-gates pushes to refs/heads/main and refs/tags/v* while keeping feature-branch pushes fast.
 # Enable locally via: npm run setup:hooks
 
@@ -39,5 +39,5 @@ if [ "${GELATIN_SKIP_PRE_PUSH:-0}" = "1" ]; then
   exit 0
 fi
 
-echo "[pre-push] Running Gelatin 4 release gate before pushing to ${PROTECTED_REFS}..." >&2
+echo "[pre-push] Running Gelatin release gate before pushing to ${PROTECTED_REFS}..." >&2
 exec node scripts/pre-push-check.mjs

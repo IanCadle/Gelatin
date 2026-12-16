@@ -203,7 +203,7 @@ test('gltf + anim: GLB 2.0 round-trip with skinned rig, blend trees, 2-bone IK &
 });
 
 test('geom.text3D + fx + packCompactScatterFlat: 3D typography, GPU particles, spatial audio & fast scatter', () => {
-  const titleMesh = geom.text3D('GELATIN 4', { size: 1.0, depth: 0.2, bevel: 0.02, align: 'center' });
+  const titleMesh = geom.text3D('GELATIN', { size: 1.0, depth: 0.2, bevel: 0.02, align: 'center' });
   assert.ok(titleMesh.vertexCount > 100 && titleMesh.indexCount > 150);
   assert.equal(titleMesh.attributes.length, titleMesh.vertexCount * 4);
 

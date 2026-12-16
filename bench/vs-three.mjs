@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Gelatin 4 vs Three.js — Fair, Reproducible Head-to-Head Benchmark
+// Gelatin vs Three.js — Fair, Reproducible Head-to-Head Benchmark
 // Measures:
 //   1. Scene Construction & GPU Packing (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)
 //   2. Material Hot-Update Latency (1,000 iterations p50/p95 + 1,000 cold material setup)
@@ -368,7 +368,7 @@ async function benchSceneConstruction() {
 
   return {
     grassInstances: GRASS_COUNT,
-    gelatin4: gMed,
+    gelatin: gMed,
     threejs: tMed,
     speedupTotal: Number((tMed.totalMs / Math.max(0.01, gMed.totalMs)).toFixed(2)),
     speedupTerrain: Number((tMed.terrainMs / Math.max(0.01, gMed.terrainMs)).toFixed(2)),
@@ -415,7 +415,7 @@ function benchMaterialHotUpdate() {
     threeMat.color.setRGB(0.85, 0.72, 0.45);
   }
 
-  // Measure Gelatin 4 zero-alloc 160 B packMaterialGpu (tight batch without timer overhead, plus per-op percentiles)
+  // Measure Gelatin zero-alloc 160 B packMaterialGpu (tight batch without timer overhead, plus per-op percentiles)
   const gBatchStart = performance.now();
   for (let i = 0; i < ITERS; i++) {
     const u = (i % 100) * 0.008;
@@ -495,7 +495,7 @@ function benchMaterialHotUpdate() {
 
   return {
     iterations: ITERS,
-    gelatin4: {
+    gelatin: {
       structBytes: MATERIAL_GPU_BYTES,
       batch1000Ms: Number(gBatchMs.toFixed(3)),
       p50Us: Number(percentile(gTimesUs, 0.5).toFixed(3)),
@@ -514,7 +514,7 @@ function benchMaterialHotUpdate() {
 }
 
 // ============================================================================
-// 3. Mechanical Constraint & Spatial Pin Linting (Unique to Gelatin 4!)
+// 3. Mechanical Constraint & Spatial Pin Linting (Unique to Gelatin!)
 // ============================================================================
 function benchConstraintsAndIR() {
   const ir0 = createIR({
@@ -591,7 +591,7 @@ function benchConstraintsAndIR() {
   const runs = Array.from({ length: 20 }, runOnce);
 
   return {
-    gelatin4: {
+    gelatin: {
       medianMs: Number(median(runs.map((r) => r.totalMs)).toFixed(3)),
       under2ms: median(runs.map((r) => r.totalMs)) < 2.0,
       gearConflicts: runs[0].gearConflicts,
@@ -637,25 +637,25 @@ writeFileSync(outPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
 // Crisp Terminal Table
 const line = '─'.repeat(94);
 console.log(`\n${line}`);
-console.log(`  GELATIN 4 vs THREE.JS ${report.runtime.threeVersion} — HEAD-TO-HEAD BENCHMARK  (Node ${process.version}, WASM=${JSON.stringify(wasmState)})`);
+console.log(`  GELATIN vs THREE.JS ${report.runtime.threeVersion} — HEAD-TO-HEAD BENCHMARK  (Node ${process.version}, WASM=${JSON.stringify(wasmState)})`);
 console.log(line);
 
   const fmtSpeed = (ratio) => (ratio >= 1 ? `${ratio}x faster` : `${(1 / Math.max(ratio, 0.01)).toFixed(2)}x (Three faster)`);
   console.log('\n1. SCENE CONSTRUCTION & PACKING (129x129 eroded terrain + 5 meshed gears + 25,000 grass instances)');
-  console.log(`   ${'Metric'.padEnd(42)} ${'Gelatin 4'.padStart(18)} ${('Three.js ' + report.runtime.threeVersion).padStart(14)} ${'Comparison'.padStart(20)}`);
-  console.log(`   ${'Total build + pack (median ms)'.padEnd(42)} ${(sceneBuild.gelatin4.totalMs + ' ms').padStart(18)} ${(sceneBuild.threejs.totalMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTotal).padStart(20)}`);
-  console.log(`   ${'  Terrain erosion + mesh (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.terrainMs + ' ms [' + sceneBuild.gelatin4.erosionBackend + ']').padStart(18)} ${(sceneBuild.threejs.terrainMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTerrain).padStart(20)}`);
-  console.log(`   ${'  5 involute gears + solve (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.gearsMs + ' ms').padStart(18)} ${(sceneBuild.threejs.gearsMs + ' ms').padStart(14)} ${fmtSpeed(Number((sceneBuild.threejs.gearsMs / Math.max(0.01, sceneBuild.gelatin4.gearsMs)).toFixed(2))).padStart(20)}`);
-  console.log(`   ${'  25,000 grass pack (ms)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterAndPackMs + ' ms').padStart(18)} ${(sceneBuild.threejs.scatterAndPackMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupScatter).padStart(20)}`);
-  console.log(`   ${'25,000-instance GPU buffer (KB)'.padEnd(42)} ${(sceneBuild.gelatin4.scatterKB + ' KB (32B)').padStart(18)} ${(sceneBuild.threejs.scatterKB + ' KB (64B)').padStart(14)} ${(sceneBuild.instanceMemorySavings + 'x less VRAM').padStart(20)}`);
+  console.log(`   ${'Metric'.padEnd(42)} ${'Gelatin'.padStart(18)} ${('Three.js ' + report.runtime.threeVersion).padStart(14)} ${'Comparison'.padStart(20)}`);
+  console.log(`   ${'Total build + pack (median ms)'.padEnd(42)} ${(sceneBuild.gelatin.totalMs + ' ms').padStart(18)} ${(sceneBuild.threejs.totalMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTotal).padStart(20)}`);
+  console.log(`   ${'  Terrain erosion + mesh (ms)'.padEnd(42)} ${(sceneBuild.gelatin.terrainMs + ' ms [' + sceneBuild.gelatin.erosionBackend + ']').padStart(18)} ${(sceneBuild.threejs.terrainMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupTerrain).padStart(20)}`);
+  console.log(`   ${'  5 involute gears + solve (ms)'.padEnd(42)} ${(sceneBuild.gelatin.gearsMs + ' ms').padStart(18)} ${(sceneBuild.threejs.gearsMs + ' ms').padStart(14)} ${fmtSpeed(Number((sceneBuild.threejs.gearsMs / Math.max(0.01, sceneBuild.gelatin.gearsMs)).toFixed(2))).padStart(20)}`);
+  console.log(`   ${'  25,000 grass pack (ms)'.padEnd(42)} ${(sceneBuild.gelatin.scatterAndPackMs + ' ms').padStart(18)} ${(sceneBuild.threejs.scatterAndPackMs + ' ms').padStart(14)} ${fmtSpeed(sceneBuild.speedupScatter).padStart(20)}`);
+  console.log(`   ${'25,000-instance GPU buffer (KB)'.padEnd(42)} ${(sceneBuild.gelatin.scatterKB + ' KB (32B)').padStart(18)} ${(sceneBuild.threejs.scatterKB + ' KB (64B)').padStart(14)} ${(sceneBuild.instanceMemorySavings + 'x less VRAM').padStart(20)}`);
 
 console.log('\n2. MATERIAL HOT-UPDATE & CREATION (1,000 iterations)');
-console.log(`   ${'Hot-update 1,000x batch (ms)'.padEnd(42)} ${(matHot.gelatin4.batch1000Ms + ' ms').padStart(16)} ${(matHot.threejs.batch1000Ms + ' ms').padStart(14)} ${'160B zero-alloc GPU'.padStart(20)}`);
-console.log(`   ${'Hot-update per-op p50 / p95 (us)'.padEnd(42)} ${(matHot.gelatin4.p50Us + '/' + matHot.gelatin4.p95Us).padStart(16)} ${(matHot.threejs.p50Us + '/' + matHot.threejs.p95Us).padStart(14)} ${'direct writeBuffer'.padStart(20)}`);
-console.log(`   ${'Cold create 1,000 PBR materials (ms)'.padEnd(42)} ${(matHot.gelatin4.cold1000CreateMs + ' ms').padStart(16)} ${(matHot.threejs.cold1000CreateMs + ' ms').padStart(14)} ${(matHot.coldCreateSpeedup + 'x faster').padStart(20)}`);
+console.log(`   ${'Hot-update 1,000x batch (ms)'.padEnd(42)} ${(matHot.gelatin.batch1000Ms + ' ms').padStart(16)} ${(matHot.threejs.batch1000Ms + ' ms').padStart(14)} ${'160B zero-alloc GPU'.padStart(20)}`);
+console.log(`   ${'Hot-update per-op p50 / p95 (us)'.padEnd(42)} ${(matHot.gelatin.p50Us + '/' + matHot.gelatin.p95Us).padStart(16)} ${(matHot.threejs.p50Us + '/' + matHot.threejs.p95Us).padStart(14)} ${'direct writeBuffer'.padStart(20)}`);
+console.log(`   ${'Cold create 1,000 PBR materials (ms)'.padEnd(42)} ${(matHot.gelatin.cold1000CreateMs + ' ms').padStart(16)} ${(matHot.threejs.cold1000CreateMs + ' ms').padStart(14)} ${(matHot.coldCreateSpeedup + 'x faster').padStart(20)}`);
 
 console.log('\n3. MECHANICAL CONSTRAINT SOLVING & 4-LAYER IR PIN LINTING');
-console.log(`   ${'5-gear mesh + pin conflict + undo (ms)'.padEnd(42)} ${(constraints.gelatin4.medianMs + ' ms').padStart(16)} ${'N/A'.padStart(14)} ${constraints.gelatin4.under2ms ? 'PASS (< 2 ms)' : 'OVER 2 ms'}`);
-console.log(`   Conflict caught: ${constraints.gelatin4.detectedConflict} (pen=${constraints.gelatin4.penetrationDepthM}m) -> ${constraints.gelatin4.remediation} -> undoExactHash=${constraints.gelatin4.undoExactHashMatch}`);
+console.log(`   ${'5-gear mesh + pin conflict + undo (ms)'.padEnd(42)} ${(constraints.gelatin.medianMs + ' ms').padStart(16)} ${'N/A'.padStart(14)} ${constraints.gelatin.under2ms ? 'PASS (< 2 ms)' : 'OVER 2 ms'}`);
+console.log(`   Conflict caught: ${constraints.gelatin.detectedConflict} (pen=${constraints.gelatin.penetrationDepthM}m) -> ${constraints.gelatin.remediation} -> undoExactHash=${constraints.gelatin.undoExactHashMatch}`);
 console.log(`   Report written to: ${outPath}`);
 console.log(`${line}\n`);

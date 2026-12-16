@@ -1,4 +1,4 @@
-//! Gelatin 4 `#![no_std]` SIMD128 Binned-SAH (16-32 bins) BLAS builder +
+//! Gelatin `#![no_std]` SIMD128 Binned-SAH (16-32 bins) BLAS builder +
 //! 8-Wide Compressed BVH (CWBVH, Ylitie-Karras-Laine HPG 2017) with 8-bit quantized child AABBs
 //! packed into flat 80-byte (5 x `vec4<u32>`) GPU-uploadable nodes for baseline WGSL 1.0.
 

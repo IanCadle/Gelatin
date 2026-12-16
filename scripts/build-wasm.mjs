@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Compiles Gelatin 4 `#![no_std]` zero-crate Rust WASM kernels with wasm32 SIMD128 and copies
+// Compiles Gelatin `#![no_std]` zero-crate Rust WASM kernels with wasm32 SIMD128 and copies
 // release binaries into dist/kernels/{terrain,solid,spatial,meshlet,bvh}.wasm with raw & Brotli sizes.
 
 import { execFileSync } from 'node:child_process';
@@ -90,7 +90,7 @@ const kernels = [
 let totalRaw = 0;
 let totalBrotli = 0;
 
-console.log('\nGelatin 4 WASM Kernels (wasm32-unknown-unknown +simd128):');
+console.log('\nGelatin WASM Kernels (wasm32-unknown-unknown +simd128):');
 for (const [srcName, dstName] of kernels) {
   const srcPath = join(rootDir, targetDir, target, 'release', srcName);
   const dstPath = join(outDir, dstName);

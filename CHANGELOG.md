@@ -62,7 +62,7 @@
 
 ## v1.1.0 — CI, Packaging, Security, API Honesty & RTX 3060 Performance Sweep
 
-- **Versioning:** Aligned `package.json` `"version"` to `"1.1.0"` (read dynamically by `gelatin.mjs` and `src/agent/mcp.mjs`, keeping "Gelatin 4" as the product generation name).
+- **Versioning:** Aligned `package.json` `"version"` to `"1.1.0"` (read dynamically by `gelatin.mjs` and `src/agent/mcp.mjs`).
 - **CI & External Bundler Proof:**
   - Added `scripts/test-consumer-pack.mjs` (`npm run test:pack`) verifying `npm pack`, `prepack` (`--require-wasm`), external Node ESM + 5-kernel WASM loading, real `vite build` `.wasm` asset emission, and real `vite dev` resolution.
   - Added pure-JS missing-WASM guards for zero-Rust fresh-clone CI and `build:wasm` in Chrome `shared-tests` CI.

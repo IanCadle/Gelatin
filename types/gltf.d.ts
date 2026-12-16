@@ -418,5 +418,5 @@ export declare function parseGLB(input: GlbBinaryInput, opts?: GltfLoadOptions):
 export declare function loadGLB(input: GlbBinaryInput, opts?: GltfLoadOptions): GltfAsset | Promise<GltfAsset>;
 export declare function loadGLB(input: string | URL | Blob | Response | Promise<GlbLoadInput>, opts?: GltfLoadOptions): Promise<GltfAsset>;
 
-/** Export a Gelatin 4 scene, `GltfAsset`, or bare `MeshData` to a spec-compliant GLB 2.0 `Uint8Array`. */
+/** Export a Gelatin scene, `GltfAsset`, or bare `MeshData` to a spec-compliant GLB 2.0 `Uint8Array`. */
 export declare function exportGLB(sceneOrAsset: RenderSceneInput | GltfAsset | MeshData, opts?: GltfExportOptions): Uint8Array;

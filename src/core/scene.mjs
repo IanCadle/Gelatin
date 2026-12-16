@@ -20,7 +20,7 @@ function sameTurnAndSize(a, b) {
   return true;
 }
 
-const fail = (message) => { throw new Error(`[Gelatin4] ${message}`); };
+const fail = (message) => { throw new Error(`[Gelatin] ${message}`); };
 const needObject = (desc, where) => { if (!desc || typeof desc !== 'object') fail(`${where}: expected an object, got ${JSON.stringify(desc)}.`); };
 
 function finiteNumber(value, fallback, where, key, lo = -Infinity, hi = Infinity, strictPositive = false) {

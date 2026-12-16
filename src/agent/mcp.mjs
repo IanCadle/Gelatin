@@ -338,7 +338,7 @@ const BUILD_CONTEXT_SCHEMA = {
 export const MCP_TOOLS = Object.freeze([
   {
     name: 'gelatin_capabilities',
-    description: 'Return compact 1-screen Gelatin 4 superpower index, active WASM/GPU limits, and sandbox caps.',
+    description: 'Return compact 1-screen Gelatin superpower index, active WASM/GPU limits, and sandbox caps.',
     annotations: {
       title: 'Gelatin Capabilities',
       readOnlyHint: true,
@@ -388,7 +388,7 @@ export const MCP_TOOLS = Object.freeze([
       type: 'object',
       additionalProperties: false,
       properties: {
-        scene: { type: 'object', description: 'Runtime Gelatin 4 scene object or IR document.' },
+        scene: { type: 'object', description: 'Runtime Gelatin scene object or IR document.' },
         ir: { type: 'object', description: '4-layer gelatin.ir.v1 document (alias for scene).' },
         opts: {
           type: 'object',
@@ -1466,7 +1466,7 @@ export async function handleMcpRequest(rawReq, opts = {}) {
       const protocolVersion = requested && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
         ? requested
         : MCP_PROTOCOL_VERSION;
-      return jsonRpcOk(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'gelatin4-mcp', version: getPackageVersion() } });
+      return jsonRpcOk(id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'gelatin-mcp', version: getPackageVersion() } });
     }
     case 'ping':
       return jsonRpcOk(id, {});

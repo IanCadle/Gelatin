@@ -960,7 +960,7 @@ function checkWebGPUSupport(v) {
  * Create a high-level ergonomic GPU particle system wired into `viewer.addComputePass` + `viewer.addRenderPass`.
  * WebGPU-only; on WebGL 2 or Software fallback backends, logs a one-time warning and returns a handle with `supported: false`.
  *
- * @param {object|null} viewer Mounted Gelatin 4 viewer (or WebGpuCinemaRenderer).
+ * @param {object|null} viewer Mounted Gelatin viewer (or WebGpuCinemaRenderer).
  * @param {object} [opts]
  */
 export function createParticleSystem(viewer, opts = {}) {

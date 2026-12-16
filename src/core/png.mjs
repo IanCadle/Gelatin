@@ -158,12 +158,12 @@ function chunk(type, data) {
 
 function validatePngInput(rgba, width, height) {
   if (!(Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0)) {
-    throw new Error(`[Gelatin4] encodePNG: invalid size ${width}x${height}.`);
+    throw new Error(`[Gelatin] encodePNG: invalid size ${width}x${height}.`);
   }
   const src = rgba instanceof ArrayBuffer ? new Uint8Array(rgba)
     : ArrayBuffer.isView(rgba) ? new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength) : Uint8Array.from(rgba);
   const row = width * 4;
-  if (src.length < row * height) throw new Error(`[Gelatin4] encodePNG: ${width}x${height} needs ${row * height} bytes, got ${src.length}.`);
+  if (src.length < row * height) throw new Error(`[Gelatin] encodePNG: ${width}x${height} needs ${row * height} bytes, got ${src.length}.`);
   return src;
 }
 

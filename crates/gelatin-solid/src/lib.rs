@@ -1,4 +1,4 @@
-//! Gelatin 4 `#![no_std]` SIMD128 SDF CSG evaluator + `8^3` coarse Lipschitz brick culling +
+//! Gelatin `#![no_std]` SIMD128 SDF CSG evaluator + `8^3` coarse Lipschitz brick culling +
 //! Manifold Dual Contouring (Schaefer et al. 2007) with regularized 3x3 QEF sharp-feature
 //! placement, in-WASM `settle_normals`, and in-WASM `thin_wall_at` diagnostics.
 //!

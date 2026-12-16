@@ -151,7 +151,7 @@ export function packCompactScatter(records) {
     const archId = r.archetypeId;
     if (!warnedMatWrap && ((matId !== undefined && (matId < 0 || matId > 65535)) || (archId !== undefined && (archId < 0 || archId > 65535)))) {
       warnedMatWrap = true;
-      console?.warn?.(`[Gelatin4] packCompactScatter: materialId/archetypeId exceeds uint16 range (0..65535) and will wrap.`);
+      console?.warn?.(`[Gelatin] packCompactScatter: materialId/archetypeId exceeds uint16 range (0..65535) and will wrap.`);
     }
     u32[fOff + 6] = (((matId !== undefined ? matId : 0) & 0xffff) << 16) | ((archId !== undefined ? archId : 0) & 0xffff);
     const bend = r.bend;

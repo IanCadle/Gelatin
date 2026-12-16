@@ -1,4 +1,4 @@
-//! Gelatin 4 `#![no_std]` SIMD128 Roberts (2019) Improved Bridson 2D Poisson-disk scatter
+//! Gelatin `#![no_std]` SIMD128 Roberts (2019) Improved Bridson 2D Poisson-disk scatter
 //! with prefix-sum mask CDF seeding, optional variable-density grid modulation, and
 //! explicit `core::arch::wasm32::f32x4` SIMD128 neighbor clearance checks.
 //!

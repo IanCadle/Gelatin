@@ -325,7 +325,7 @@ export declare function evaluateMeshletCutCPU(
   opts?: MeshletCutOptions,
 ): MeshletCutResult;
 
-/** Attach one or more `MeshletAsset` hierarchies to a Gelatin 4 viewer or WebGPU renderer via compute culling + `drawIndirect`. */
+/** Attach one or more `MeshletAsset` hierarchies to a Gelatin viewer or WebGPU renderer via compute culling + `drawIndirect`. */
 export declare function attachMeshletRuntime(
   renderer: ViewerHandle | WebGpuCinemaRenderer,
   opts: MeshletAttachOptions,

@@ -114,7 +114,7 @@ export interface GelatinReactBindings {
 export declare function isAbortError(error: unknown): boolean;
 
 /**
- * Mounts a Gelatin 4 viewer with `AbortSignal` cancellation for React 18/19 StrictMode safety.
+ * Mounts a Gelatin viewer with `AbortSignal` cancellation for React 18/19 StrictMode safety.
  * Resolves to `null` (and disposes any late-arriving handle) if `signal` aborts before mount completes.
  */
 export declare function mountViewerWithAbort(
@@ -124,7 +124,7 @@ export declare function mountViewerWithAbort(
 ): Promise<ViewerHandle | null>;
 
 /**
- * React 18/19 StrictMode-safe and SSR-safe hook that mounts a Gelatin 4 viewer into `containerRef`.
+ * React 18/19 StrictMode-safe and SSR-safe hook that mounts a Gelatin viewer into `containerRef`.
  * Dynamic `scene`, `environment`, and `aov` updates sync onto the live viewer without remounting WebGPU.
  */
 export declare function useGelatinViewer(
@@ -135,7 +135,7 @@ export declare function useGelatinViewer(
 ): UseGelatinViewerResult;
 
 /**
- * Binds Gelatin 4 React helpers to the caller's React 18/19 module without adding a runtime dependency.
+ * Binds Gelatin React helpers to the caller's React 18/19 module without adding a runtime dependency.
  * Returns `{ useGelatinViewer, GelatinCanvas }`.
  */
 export declare function createGelatinReact(react: ReactApi): GelatinReactBindings;

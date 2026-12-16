@@ -332,7 +332,7 @@ test('RFC 8878 Zstd decompressor matches Node zlib.zstdCompressSync across level
   const payloads = [
     new Uint8Array(0),
     new Uint8Array(4096).fill(0xab), // RLE block
-    new TextEncoder().encode('Gelatin 4 glTF 2.0 KTX2 Zstd supercompression test! '.repeat(250)),
+    new TextEncoder().encode('Gelatin glTF 2.0 KTX2 Zstd supercompression test! '.repeat(250)),
     Uint8Array.from({ length: 140_000 }, (_, i) => (i < 90_000 ? ((i * 17 + (i >> 5)) & 0xff) : ((i * 251 + 13) & 0xff))),
   ];
   for (const data of payloads) {

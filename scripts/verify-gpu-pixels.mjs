@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real Hardware GPU Pixel Verification & Uncapped Frame-Rate Suite for Gelatin 4
+// Real Hardware GPU Pixel Verification & Uncapped Frame-Rate Suite for Gelatin
 // Runs live headless Chrome with WebGPU + WebGL 2 to prove on actual pixels:
 //   1. Live `defineMaterial()` red/green procedural noise renders real RED and GREEN pixels on BOTH WebGPU & WebGL 2
 //   2. `exportGLB` -> `loadGLB` -> GPU vertex skinning (`updateSkinMatrices`) + `geom.text3D` + `@gelatin/engine/fx` GPU particles
@@ -120,7 +120,7 @@ window.__verify = {
     const glbBytes = exportGLB(srcScene);
     const loaded = await loadGLB(glbBytes);
 
-    const titleMesh = geom.text3D('GELATIN 4', { size: 0.34, depth: 0.08, bevel: 0.012, align: 'center' });
+    const titleMesh = geom.text3D('GELATIN', { size: 0.34, depth: 0.08, bevel: 0.012, align: 'center' });
     const cyanMat = loaded.scene.addMaterial({
       id: 'title_cyan', color: [0.22, 0.86, 1.0], metallic: 0.85, roughness: 0.2,
       emissive: [0.1, 0.5, 0.8], emissiveIntensity: 0.9,
@@ -860,7 +860,7 @@ const FALLBACK = 'The WebGL 2 backend does not draw';
 const HEAVY = ['3A', '3B', '3C', '8'];
 const only = option('--only')?.split(',') ?? TESTS.map(([id]) => id).filter((id) => !CPU || !HEAVY.includes(id));
 for (const id of only) must(TESTS.some((t) => t[0] === id), `--only: there is no test "${id}". Tests: ${TESTS.map((t) => t[0]).join(', ')}`);
-console.log(`\n=== Gelatin 4: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
+console.log(`\n=== Gelatin: pixel verification, ${CPU ? 'software rendering' : 'graphics card'} ===`);
 let failed = 0, drawnWith;
 for (const [id, what, run] of TESTS) {
   if (!only.includes(id)) continue;

@@ -1,4 +1,4 @@
-//! Gelatin 4 `#![no_std]` SIMD128 deterministic shallow-water virtual-pipe hydraulic erosion
+//! Gelatin `#![no_std]` SIMD128 deterministic shallow-water virtual-pipe hydraulic erosion
 //! (Mei et al. 2007) + isotropic 8-neighbor thermal talus relaxation + curvature analysis.
 //!
 //! No `MAX_GRID = 513` cap (supports grids up to 4097x4097).

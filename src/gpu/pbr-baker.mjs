@@ -479,7 +479,7 @@ export async function bakeProceduralMaterialArrays(device, extraFieldMaterials =
       const wgsl = ext?.fieldGraph?.wgsl ?? ext?.wgsl; if (!wgsl) throw 0;
       const bumpM = ext.bumpHeightMetres ?? (ext.bumpScale != null ? ext.bumpScale * 0.004 : 0.012);
       customPipes.push({ pipe: await mkP(bakeBgl, buildCustomFieldBakeWgsl(wgsl, ext), 'cs_bake_custom'), seed: ext.seed ?? (101 + i * 17), scale: ext.scale ?? 1, bumpM });
-    } catch (e) { console.warn('[Gelatin4] Custom baker failed:', key, e); customPipes.push({ pipe: null, seed: 101 + i * 17, scale: 1, bumpM: 0.008 }); }
+    } catch (e) { console.warn('[Gelatin] Custom baker failed:', key, e); customPipes.push({ pipe: null, seed: 101 + i * 17, scale: 1, bumpM: 0.008 }); }
   }
 
   const tD0 = now(), UNIF = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
@@ -661,7 +661,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const spare = Math.max(0, Math.min(opts.spareLayers ?? 0, maxLayers - (baseCount + neededExt)));
   let totalLayers = Math.max(1, baseCount + neededExt + spare);
   if (totalLayers > maxLayers) {
-    console.error(`[Gelatin4] External texture layer count (${totalLayers}) exceeds device maxTextureArrayLayers (${maxLayers}); clamping overflow layers.`);
+    console.error(`[Gelatin] External texture layer count (${totalLayers}) exceeds device maxTextureArrayLayers (${maxLayers}); clamping overflow layers.`);
     totalLayers = maxLayers;
   }
 

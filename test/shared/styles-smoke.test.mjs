@@ -92,7 +92,7 @@ test('Core 7 style scenes: metadata, tone mappers, locked exposure, viewpoints, 
   assert.ok(manifest.scenes['S-01'].viewpoints.includes('hero'));
 });
 
-test('Matched Gelatin 4 & tuned Three.js r187 builders construct all 7 scenes symmetrically in Node', () => {
+test('Matched Gelatin & tuned Three.js r187 builders construct all 7 scenes symmetrically in Node', () => {
   for (const id of CORE_STYLE_IDS) {
     const g = buildGelatinStyleScene(id, { quality: 'high', resolution: 'primary', viewpoint: 'hero' });
     const t = buildThreeStyleScene(id, { quality: 'high', resolution: 'primary', viewpoint: 'hero' });

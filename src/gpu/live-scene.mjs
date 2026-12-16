@@ -49,7 +49,7 @@ function checkTexPatch(ref, scene, fail) {
 }
 
 /** Warn, and answer false: what a refused edit returns. */
-export const refuse = (text) => { warnOnce(text.replace('[Gelatin4] ', '')); return false; };
+export const refuse = (text) => { warnOnce(text.replace('[Gelatin] ', '')); return false; };
 
 /** A scene from anything `setScene` takes: a scene, a list of objects, one mesh, or nothing. */
 export function asScene(input) {

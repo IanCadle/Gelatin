@@ -443,7 +443,7 @@ export declare function text3D(text: string, opts?: Text3DOptions): MeshData;
 /** Generate a single-draw camera-centered radial polar ocean clipmap grid with C^infinity smooth horizon growth. */
 export declare function oceanClipmapGrid(opts?: OceanClipmapGridOptions): MeshData;
 
-/** Namespace bundling all Gelatin 4 geometry generators and mesh utilities. */
+/** Namespace bundling all Gelatin geometry generators and mesh utilities. */
 export declare const geom: {
   readonly computeNormals: typeof computeNormals;
   readonly computeSurfaceDerivatives: typeof computeSurfaceDerivatives;

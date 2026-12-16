@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Gelatin 4 vs Three.js — Statistically Sound WebGPU Head-to-Head Benchmark & Policy R4 CI Gate
+// Gelatin vs Three.js — Statistically Sound WebGPU Head-to-Head Benchmark & Policy R4 CI Gate
 //
 // Features (Phase 0A):
 //   - Interleaved ABBA runs (--runs 10 default in gate mode; --quick for 2 runs / 400ms windows)
@@ -530,7 +530,7 @@ window.__bench = {
     return {
       sourceTriangles: SCULPTURE_MESH.indexCount / 3,
       sourceVertices: SCULPTURE_MESH.vertexCount,
-      gelatin4: {
+      gelatin: {
         coldMs: round2(gColdMs),
         medianMs: round2(gSt.median),
         iqrMs: round2(gSt.iqr),
@@ -557,7 +557,7 @@ window.__bench = {
   },
 
   // --------------------------------------------------------------------------
-  // Benchmark 1A & 3A — Gelatin 4 Meshlet Tier (shared device + VRAM + timestamps)
+  // Benchmark 1A & 3A — Gelatin Meshlet Tier (shared device + VRAM + timestamps)
   // --------------------------------------------------------------------------
   async runGelatinMeshletTier(tierKey, opts = {}) {
     clearActive();
@@ -892,7 +892,7 @@ window.__bench = {
     if (opts.keepForCapture) { await raf(); activeCleanup = () => renderer.dispose(); }
     else renderer.dispose();
 
-    return { ok: !gpuError, gpuError, config: 'gelatin4_auto_instanced', postEffectsOn, ...timed, drawCalls, vram, sceneStats: d.stats };
+    return { ok: !gpuError, gpuError, config: 'gelatin_auto_instanced', postEffectsOn, ...timed, drawCalls, vram, sceneStats: d.stats };
   },
 
   async runScene2Three(tuned, postEffectsOn, opts = {}) {
@@ -1704,12 +1704,12 @@ try {
   // --- P-14: Preprocess Build (NO pre-warmed Three.js WASM before tColdT0) ---
   if (PARTS.has('build')) {
     preprocess = await run('benchPreprocessBuild', Math.max(3, RUNS));
-    const agg = aggregatePairedMetric(preprocess.threejs.samples, preprocess.gelatin4.samples);
+    const agg = aggregatePairedMetric(preprocess.threejs.samples, preprocess.gelatin.samples);
     rows['P-14'] = {
       id: 'P-14', ok: true, runs: agg.n,
-      gelatinMs: preprocess.gelatin4.medianMs, threeMs: preprocess.threejs.medianMs,
-      gelatinColdMs: preprocess.gelatin4.coldMs, threeColdMs: preprocess.threejs.coldMs,
-      gelatinWasmLoaded: preprocess.gelatin4.wasmLoaded,
+      gelatinMs: preprocess.gelatin.medianMs, threeMs: preprocess.threejs.medianMs,
+      gelatinColdMs: preprocess.gelatin.coldMs, threeColdMs: preprocess.threejs.coldMs,
+      gelatinWasmLoaded: preprocess.gelatin.wasmLoaded,
       wallRatio: Number(agg.medianRatio.toFixed(2)),
       wallCi95: agg.ci95.map((x) => Number(x.toFixed(2))),
     };
@@ -1750,7 +1750,7 @@ try {
           return r;
         },
       );
-      ladder[tier] = { gelatin4Matched: gResults[0], threeOccOff: tResults[0], runs: { gelatin: gResults, three: tResults } };
+      ladder[tier] = { gelatinMatched: gResults[0], threeOccOff: tResults[0], runs: { gelatin: gResults, three: tResults } };
       if (tier === '2M') {
         rows['P-13'] = buildPairedRow('P-13', gResults, tResults, { viewKey: 'close' });
         rows['P-07'] = buildPairedRow('P-07', gResults, tResults, { viewKey: 'mid' });
@@ -1783,8 +1783,8 @@ try {
       () => run('runScene2Three', true, false, runOpts),
     );
     scene2 = {
-      withPostEffects: { gelatin4: post.gResults[0], threeTuned: post.tResults[0], runs: post },
-      noPostEffects: { gelatin4: noPost.gResults[0], threeTuned: noPost.tResults[0], runs: noPost },
+      withPostEffects: { gelatin: post.gResults[0], threeTuned: post.tResults[0], runs: post },
+      noPostEffects: { gelatin: noPost.gResults[0], threeTuned: noPost.tResults[0], runs: noPost },
     };
     rows['P-08'] = buildPairedRow('P-08', post.gResults, post.tResults);
     rows['P-12'] = buildPairedRow('P-12', noPost.gResults, noPost.tResults);
@@ -1805,7 +1805,7 @@ try {
         return r;
       },
     );
-    shadows = { gelatin4: sh.gResults[0], threejs: sh.tResults[0], runs: sh };
+    shadows = { gelatin: sh.gResults[0], threejs: sh.tResults[0], runs: sh };
     rows['P-15'] = buildPairedRow('P-15', sh.gResults, sh.tResults, { viewKey: 'overview' });
 
     // P-25: Neutral hookGpu() VRAM accounting (asset VRAM vs total peak VRAM reported separately!)

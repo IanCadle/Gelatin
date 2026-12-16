@@ -405,7 +405,7 @@ function toFloat32Attr(v) {
 }
 
 /**
- * Parse a glTF 2.0 JSON document + resolved binary buffers into Gelatin 4 meshes,
+ * Parse a glTF 2.0 JSON document + resolved binary buffers into Gelatin meshes,
  * materials, textures, nodes, skins, animations, scatter layers, and a ready-to-render `scene`.
  *
  * @param {object} json - Parsed glTF 2.0 JSON object
@@ -436,7 +436,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     if (warnedKeys.has(key)) return;
     warnedKeys.add(key);
     warnings.push(msg);
-    console.warn(`[Gelatin4/gltf] ${msg}`);
+    console.warn(`[Gelatin/gltf] ${msg}`);
   }
 
   const extensionsUsed = Array.isArray(json.extensionsUsed) ? [...json.extensionsUsed] : [];
@@ -1346,7 +1346,7 @@ function finishKtx2Images(asset) {
   if (dropped.length > 0) {
     const msg = `${dropped.length} KTX2 image(s) have no decoded pixels or GPU compressed blocks: ${dropped.slice(0, 3).join(', ')}${dropped.length > 3 ? ', ...' : ''}. Load with \`await loadGLB(file)\`.`;
     asset.warnings.push(msg);
-    console.warn(`[Gelatin4/gltf] ${msg}`);
+    console.warn(`[Gelatin/gltf] ${msg}`);
   }
   return asset;
 }
@@ -1388,7 +1388,7 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
     fetchJobs.push(fetchExternalResourceBytes(img.uri, baseUrl).then((fetched) => {
       if (fetched) preloaded.images.set(i, fetched);
     }, (err) => {
-      console.warn(`[Gelatin4/gltf] Failed to load external image[${i}] ("${img.uri}"): ${err.message}`);
+      console.warn(`[Gelatin/gltf] Failed to load external image[${i}] ("${img.uri}"): ${err.message}`);
     }));
   }
   await Promise.all(fetchJobs);

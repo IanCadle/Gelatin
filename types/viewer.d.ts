@@ -413,7 +413,7 @@ export interface ViewInput {
   camera?: CameraPose;
 }
 
-/** Mounted interactive Gelatin 4 viewer handle. */
+/** Mounted interactive Gelatin viewer handle. */
 export interface ViewerHandle extends SceneEdits {
   readonly backend: ViewerBackend;
   readonly canvas: HTMLCanvasElement;
@@ -663,7 +663,7 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   dispose(): void;
 }
 
-/** Mount a unified Gelatin 4 viewer into a container element or CSS selector (WebGPU -> WebGL 2 -> Software). */
+/** Mount a unified Gelatin viewer into a container element or CSS selector (WebGPU -> WebGL 2 -> Software). */
 export declare function mountViewer(
   container: HTMLElement | HTMLCanvasElement | string,
   sceneOrFactory?: SceneSource | Promise<SceneSource> | SceneFactory,

@@ -86,7 +86,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   }
   if (!skin && nodeIndexToJoint.size > 0 && opts?.invMeshMatrix === undefined) {
     console.warn(
-      '[Gelatin4/anim] createSkeleton got the joints of an imported skin without the skin, so the placement of its mesh is lost. Pass the skin itself: createSkeleton(asset.skins[0]).',
+      '[Gelatin/anim] createSkeleton got the joints of an imported skin without the skin, so the placement of its mesh is lost. Pass the skin itself: createSkeleton(asset.skins[0]).',
     );
   }
 
@@ -1768,12 +1768,12 @@ export function createAnimationMixer(target = null, opts = null) {
         ? ' Pass the loaded asset, createAnimationMixer(asset), to play every track of an imported clip.'
         : didYouMean(unmatched.target, rigs.flatMap((rig) => rig.names));
       console.warn(
-        `[Gelatin4/anim] Clip "${name}" bound ${bindings.length}/${clip.tracks.length} tracks: nothing to move for target ${JSON.stringify(unmatched.target)} (${unmatched.path}).${hint}`,
+        `[Gelatin/anim] Clip "${name}" bound ${bindings.length}/${clip.tracks.length} tracks: nothing to move for target ${JSON.stringify(unmatched.target)} (${unmatched.path}).${hint}`,
       );
     }
     const still = isModel ? rigs[0].unmovable() : [];
     if (still.length > 0) {
-      console.warn(`[Gelatin4/anim] Clip "${name}" moves nodes that carry ${still.join(', ')}, which stay where they are: the mixer moves mesh objects only.`);
+      console.warn(`[Gelatin/anim] Clip "${name}" moves nodes that carry ${still.join(', ')}, which stay where they are: the mixer moves mesh objects only.`);
     }
     return bindings;
   }
@@ -1803,7 +1803,7 @@ export function createAnimationMixer(target = null, opts = null) {
     const existing = actionsByName.get(name);
     if (existing) {
       console.warn(
-        `[Gelatin4/anim] Animation clip "${name}" already exists on this mixer and is being overwritten. Pass a unique alias to addClip(clip, alias) to keep both.`,
+        `[Gelatin/anim] Animation clip "${name}" already exists on this mixer and is being overwritten. Pass a unique alias to addClip(clip, alias) to keep both.`,
       );
       existing.clip = normClip;
       existing.bindings = bindings;

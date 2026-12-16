@@ -1,4 +1,4 @@
-# Gelatin 4 (@gelatin/engine)
+# Gelatin (@gelatin/engine)
 
 A 3D engine with no dependencies, for Node 22+ and the browser (ES modules, types in `types/`). It draws with WebGPU, and falls back to WebGL 2, then to a software renderer.
 Metres, right-handed, Y up, counter-clockwise triangles face out. Angles are radians, except sun angles and `maxSlopeDeg`.

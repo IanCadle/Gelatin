@@ -187,7 +187,7 @@ test('Pillar 1 + Pillar 3: all 8 WGSL shaders & includes validate cleanly via li
   `;
   assertNagaValid('SW_CLUSTER_SPLIT_INCLUDE_WGSL_harness', splitHarness);
 
-  // Validate VSM_SAMPLE_INCLUDE_WGSL inside Gelatin 4's exact Group 0 shadow bindings (@6, @7, @20, @25)
+  // Validate VSM_SAMPLE_INCLUDE_WGSL inside Gelatin's exact Group 0 shadow bindings (@6, @7, @20, @25)
   const vsmSampleHarness = `
     @group(0) @binding(6) var shadowMap: texture_depth_2d_array;
     @group(0) @binding(7) var shadowSampler: sampler_comparison;

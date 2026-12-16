@@ -9,7 +9,7 @@ export async function canvasPng(copy) {
 
 export async function captureViewerPng(ctx, o) {
   if (!ctx.isDisposed()) await ctx.whenTexturesReady();
-  if (ctx.isDisposed()) throw new Error('[Gelatin4] capturePNG: the viewer is disposed.');
+  if (ctx.isDisposed()) throw new Error('[Gelatin] capturePNG: the viewer is disposed.');
   ctx.commitResize();
   const size = ctx.size(), width = Math.max(1, Math.round(o.width || size.backingW)), height = Math.max(1, Math.round(o.height || size.backingH));
   const aov = ctx.aov(), mode = (o.aov !== undefined && ctx.readAov(o.aov)) || aov, state = ctx.cameraState(width / height);
@@ -130,7 +130,7 @@ export async function mountGelatinEl(el, st, mountViewer) {
     const h = await mountViewer(st.st, sc, {
       preferredBackend: el.getAttribute('backend') || 'auto', quality: el.getAttribute('quality') || 'auto',
       aov: el.getAttribute('aov') || 'beauty', environment: el.getAttribute('environment') || undefined,
-      reducedMotion: rm, ariaLabel: el.getAttribute('aria-label') || 'Gelatin 4 interactive 3D scene',
+      reducedMotion: rm, ariaLabel: el.getAttribute('aria-label') || 'Gelatin interactive 3D scene',
       onPick: (p) => { ann(p ? `Selected ${p.name || p.id}` : ''); emit('gelatin-pick', p); },
       onAovChange: (m) => { ann(`View mode: ${m}`); emit('gelatin-aov-change', { aov: m }); },
     });

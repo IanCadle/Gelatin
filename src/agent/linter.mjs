@@ -256,7 +256,7 @@ function readTransform(raw, name, id, sourceTag, lint) {
   } catch (err) {
     const t = raw.transform ?? raw;
     const broken = nonFinitePath([t.matrix, t.pos, t.rot, t.quat, t.scale], 'transform');
-    lint.add('error', broken ? 'NON_FINITE_VALUE' : 'INVALID_TRANSFORM', id, broken ? `${name} has NaN/Infinity in its transform` : err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians, scale: a number or [x, y, z]', sourceTag);
+    lint.add('error', broken ? 'NON_FINITE_VALUE' : 'INVALID_TRANSFORM', id, broken ? `${name} has NaN/Infinity in its transform` : err.message.replace('[Gelatin] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians, scale: a number or [x, y, z]', sourceTag);
     return null;
   }
 }

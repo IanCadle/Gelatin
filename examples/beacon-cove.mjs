@@ -994,7 +994,7 @@ function buildCoastalSkiffMesh() {
 }
 
 /**
- * Build sculpted coastal granite boulders using Gelatin 4's implicit SDF Surface Nets (`sdfMesh`).
+ * Build sculpted coastal granite boulders using Gelatin's implicit SDF Surface Nets (`sdfMesh`).
  */
 function buildGraniteBoulderArchetypes() {
   const specs = [
@@ -1256,7 +1256,7 @@ function makeSceneLights(timeOfDay, lanternPos, beaconAngle = 0.6) {
 // 5. Main Exported Showcase Factory (`createBeaconCoveShowcase`)
 // ============================================================================
 export async function createBeaconCoveShowcase(opts = {}) {
-  // Opportunistically load Gelatin 4's lazy WASM SIMD kernels (transparently falls back to JS if unavailable)
+  // Opportunistically load Gelatin's lazy WASM SIMD kernels (transparently falls back to JS if unavailable)
   await Promise.allSettled([loadTerrainWasm(), loadSpatialWasm()]);
 
   // 1. Generate & erode 129x129 coastal topography
@@ -1531,7 +1531,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
         clearanceRadius: 0.55,
       },
     },
-    meta: { title: 'Beacon Cove', author: 'Gelatin 4 Procedural Showcase' },
+    meta: { title: 'Beacon Cove', author: 'Gelatin Procedural Showcase' },
   });
 
   const initialHash = hashIR(ir);
@@ -1577,7 +1577,7 @@ export async function createBeaconCoveShowcase(opts = {}) {
     const scene = createScene(env);
     for (const lt of lights) scene.addLight(lt);
 
-    // Materials (calibrated against Gelatin 4's GPU-baked 512x512 PBR texture arrays!)
+    // Materials (calibrated against Gelatin's GPU-baked 512x512 PBR texture arrays!)
     const matTerrain = scene.addMaterial(shoreMaterial('terrain_basalt', rock([0.64, 0.65, 0.59], 0.6), {
       tide: currentTideLevel, wetness: 0.95, moss: 0.76, normalStrength: 1.28, cavityDarken: 0.68,
     }));

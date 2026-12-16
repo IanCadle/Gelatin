@@ -449,7 +449,7 @@ ${DDGI_UNIFORMS_WGSL}
 ${DDGI_OCT_HELPERS_WGSL}
 ${DDGI_TRACE_UNIFORM_STRUCT_WGSL}
 
-// Group 0: Exact Gelatin 4 CWBVH scene buffers (7 read-only storage buffers)
+// Group 0: Exact Gelatin CWBVH scene buffers (7 read-only storage buffers)
 @group(0) @binding(1) var<storage, read> vertices: array<SceneVertex>;
 @group(0) @binding(2) var<storage, read> indices: array<u32>;
 @group(0) @binding(3) var<storage, read> materials: array<SceneMaterial>;

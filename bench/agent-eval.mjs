@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// AI-Agent Authoring Benchmark Scaffolding (`bench:agent` — Gelatin 4 vs Three.js).
+// AI-Agent Authoring Benchmark Scaffolding (`bench:agent` — Gelatin vs Three.js).
 // Evaluates 30 deterministic 3D scene-authoring prompts with the same model on both engines:
 //   - First-try syntax + lint/check pass rate
 //   - Non-blank still / visual verification hook

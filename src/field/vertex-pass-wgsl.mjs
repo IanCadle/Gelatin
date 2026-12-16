@@ -46,7 +46,7 @@ fn g4_pass_xNrm(inst : G4PassInstance, n : vec3<f32>) -> vec3<f32> {
 
 /**
  * Emit a complete, standalone baseline WebGPU 1.0 + Naga 31.0.1 WGSL module wiring a compiled
- * vertex FieldGraph (from `compileVertexField()` or `defineMaterial()`) into Gelatin 4 geometry passes:
+ * vertex FieldGraph (from `compileVertexField()` or `defineMaterial()`) into Gelatin geometry passes:
  *   `'pbr' | 'depth' | 'vsm' | 'shadow' | 'pick' | 'visbuffer'`
  */
 export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeFragment = true } = {}) {

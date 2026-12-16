@@ -226,7 +226,7 @@ export function bakeShoreBathymetryData(source, opts = {}) {
       return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
     };
   } else {
-    throw new Error('[Gelatin4] bakeShoreBathymetry requires a height function (x, z) => y or { heights, width, height }.');
+    throw new Error('[Gelatin] bakeShoreBathymetry requires a height function (x, z) => y or { heights, width, height }.');
   }
 
   const hGrid = new Float32Array(res * res);

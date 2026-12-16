@@ -88,7 +88,7 @@ export interface MorphTarget {
 }
 
 /**
- * Canonical Gelatin 4 indexed triangle mesh (`CCW` outward winding).
+ * Canonical Gelatin indexed triangle mesh (`CCW` outward winding).
  * `attributes` packs 4 floats per vertex: `[curvature, cavityAO, windFactor, thickness]`.
  */
 export interface MeshData {

@@ -320,7 +320,7 @@ test('GLB 2.0 end-to-end: EXT_meshopt_compression + KHR_mesh_quantization with O
   const { bin, offsets } = packChunksAligned([encVerts, encNorms, encIndices]);
 
   const gltf = {
-    asset: { version: '2.0', generator: 'Gelatin4 Test' },
+    asset: { version: '2.0', generator: 'Gelatin Test' },
     extensionsUsed: ['EXT_meshopt_compression', 'KHR_mesh_quantization'],
     extensionsRequired: ['EXT_meshopt_compression', 'KHR_mesh_quantization'],
     scene: 0,

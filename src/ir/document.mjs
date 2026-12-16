@@ -158,7 +158,7 @@ export function readIR(raw) {
       if (given.rot != null || given.quat != null) e.rot = full.rot; // the solver turns objects by their angles
       if (given.scale != null) e.scale = full.scale;
     } catch (err) {
-      bad('IR_INVALID_TRANSFORM', id, err.message.replace('[Gelatin4] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians and scale: a number or [x, y, z]');
+      bad('IR_INVALID_TRANSFORM', id, err.message.replace('[Gelatin] ', ''), 'Use pos: [x, y, z], rot: [x, y, z] in radians and scale: a number or [x, y, z]');
     }
     if (e.size !== undefined) checkVec3(e.size, id, `"size" of ${where}`);
     if (Array.isArray(e.size) && !e.size.every((v) => v > 0)) {

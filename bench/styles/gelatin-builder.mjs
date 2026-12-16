@@ -1,4 +1,4 @@
-// Matched Gelatin 4 scene builder for the 7 Core Flagship Style Scenes (v4.0 §3.2).
+// Matched Gelatin scene builder for the 7 Core Flagship Style Scenes (v4.0 §3.2).
 // Consumes canonical specs from bench/styles/scenes.mjs with identical camera, locked exposure,
 // per-style tone mapping, and matched quality presets.
 import { createScene, geom, ENVIRONMENT_PRESETS, packCompactScatterFlat } from '../../src/index.mjs';
@@ -58,7 +58,7 @@ function toGelatinMaterial(m) {
 }
 
 /**
- * Builds a matched Gelatin 4 `Scene` + `rendererOptions` + camera pose for any Core Style `S-xx`.
+ * Builds a matched Gelatin `Scene` + `rendererOptions` + camera pose for any Core Style `S-xx`.
  * Purely deterministic and safe to call in Node (no WebGPU device required until mounted).
  */
 export function buildGelatinStyleScene(styleId, { quality = 'high', resolution = 'primary', viewpoint = 'hero' } = {}) {

@@ -381,7 +381,7 @@ export class Pipelines {
         })().catch(async (e) => {
           // Stays in `building` so it is not retried every frame.
           const own = this.ownerOf.get(k);
-          if (own) { await own.ready; own.fail(e.message); } else console.error(`[Gelatin4] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
+          if (own) { await own.ready; own.fail(e.message); } else console.error(`[Gelatin] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
           throw e;
         });
         this.building.set(k, p);
@@ -415,7 +415,7 @@ export class Pipelines {
           this.onReady();
         })().catch((e) => {
           this.building.delete(key);
-          console.warn(`[Gelatin4] The short version of the shader "${k}" does not compile, falling back: ${e.message}`);
+          console.warn(`[Gelatin] The short version of the shader "${k}" does not compile, falling back: ${e.message}`);
           return this.start([k]);
         });
         this.building.set(key, p);
@@ -480,12 +480,12 @@ export class Pipelines {
       const desc = describe();
       if (eff === -1 || !TRIM_FS_RE.test(desc.fragment?.entryPoint)) return full;
       this.building.set(id, this.device.createRenderPipelineAsync(trimDesc(desc, eff))
-        .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+        .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
         .finally(() => this.building.delete(id)));
       return full;
     }
     this.building.set(id, this.device.createRenderPipelineAsync(lean)
-      .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin4] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
+      .then((made) => { this.small.set(id, made); this._lastTrimmed.set(name, made); this.onReady(); }, (e) => console.warn(`[Gelatin] The short version of the shader "${name}" does not compile, so the full one stays in use: ${e.message}`))
       .finally(() => this.building.delete(id)));
     return full;
   }
@@ -592,7 +592,7 @@ export class Pipelines {
     const made = {
       broken: false, ready: null, prep: null, variantKeys,
       name: (variant) => `${id} ${variant}`,
-      fail(why) { if (made.broken) return; made.broken = true; console.error(`[Gelatin4] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); onBroken(); },
+      fail(why) { if (made.broken) return; made.broken = true; console.error(`[Gelatin] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); onBroken(); },
     };
     this.fields.set(id, made);
     const d = this.device, l = this.layouts;

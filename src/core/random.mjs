@@ -22,10 +22,10 @@ export function createPRNG(seed = 42) {
     signed: () => next() * 2 - 1,
     pick: (list, where = 'PRNG.pick') => {
       if (!list || typeof list.length !== 'number') {
-        throw new Error(`[Gelatin4] ${where}: expected a non-empty array-like list, got ${list === null ? 'null' : typeof list}.`);
+        throw new Error(`[Gelatin] ${where}: expected a non-empty array-like list, got ${list === null ? 'null' : typeof list}.`);
       }
       if (list.length === 0) {
-        throw new Error(`[Gelatin4] ${where}: cannot pick from an empty list.`);
+        throw new Error(`[Gelatin] ${where}: cannot pick from an empty list.`);
       }
       return list[Math.floor(next() * list.length)];
     },
@@ -54,14 +54,14 @@ export function resolveUniquePickId(semanticId, usedSet = null, explicitPickId =
   if (usedSet) {
     if (explicitPickId == null && usedSet.has(pid)) {
       if (usedSet.size >= MAX_PICK_IDS) {
-        throw new Error(`[Gelatin4] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
+        throw new Error(`[Gelatin] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
       }
       let probe = pid;
       do {
         probe = (probe & MAX_PICK_IDS) + 1;
         if (probe > MAX_PICK_IDS) probe = 1;
         if (probe === pid) {
-          throw new Error(`[Gelatin4] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
+          throw new Error(`[Gelatin] resolveUniquePickId: exhausted all ${MAX_PICK_IDS} unique 24-bit pick IDs.`);
         }
       } while (usedSet.has(probe));
       pid = probe;

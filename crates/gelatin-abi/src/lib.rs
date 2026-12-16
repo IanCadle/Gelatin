@@ -1,4 +1,4 @@
-//! Shared Gelatin 4 `#![no_std]` + `alloc` C-ABI constants, compact WASM segregated free-list
+//! Shared Gelatin `#![no_std]` + `alloc` C-ABI constants, compact WASM segregated free-list
 //! global allocator, single-threaded state cell, SIMD128 math helpers, and bounded staging buffers.
 //! Zero external crate dependencies.
 

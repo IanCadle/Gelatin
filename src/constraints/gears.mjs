@@ -31,7 +31,7 @@ export function computeGearRatioAngle(angleA, teethA, teethB, phase = 0) {
  * Compute exact world position, rotation angle, phase offset, and contact mesh point
  * for Gear B tangent-meshing with Gear A at polar angle `theta` in the meshing plane.
  *
- * Uses Gelatin 4's right-handed Y-up involuteGear convention (Tooth #0 at +X, angle theta
+ * Uses Gelatin's right-handed Y-up involuteGear convention (Tooth #0 at +X, angle theta
  * mapped as x = r*cos(theta), z = -r*sin(theta) so positive rotY advances theta).
  */
 export function computeTangentGearPose({

@@ -97,7 +97,7 @@ function resolveContainer(c) {
 function makeCanvas(host, ariaLabel) {
   const c = document.createElement('canvas');
   Object.assign(c.style, { width: '100%', height: '100%', display: 'block', outline: 'none' });
-  c.setAttribute('role', 'img'); c.setAttribute('aria-label', ariaLabel || 'Gelatin 4 interactive 3D scene'); c.setAttribute('tabindex', '0');
+  c.setAttribute('role', 'img'); c.setAttribute('aria-label', ariaLabel || 'Gelatin interactive 3D scene'); c.setAttribute('tabindex', '0');
   host.appendChild(c); return c;
 }
 
@@ -287,7 +287,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     try { renderer = await make[name](); backend = name; break; } catch (e) {
       if (signal?.aborted || e?.name === 'AbortError') { cleanupEarly(); throw makeAbortError(signal?.reason ?? e); }
       failed.push({ backend: name, error: e?.message ?? String(e) });
-      if (opts.debug || name === wanted || (name === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu)) console?.warn?.(`[Gelatin4] Backend "${name}" unavailable:`, e?.message ?? e);
+      if (opts.debug || name === wanted || (name === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu)) console?.warn?.(`[Gelatin] Backend "${name}" unavailable:`, e?.message ?? e);
     }
   }
   if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
@@ -830,7 +830,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       camera.attach(canvas, {
         onChange() { dirty = true; },
         onUserInput() { cancelFlight(); },
-        onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin4] pickAt failed:', e)); },
+        onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin] pickAt failed:', e)); },
         onAovHotkey(mode) { handle.setAOVMode(mode); },
       });
     } else if (canvas.style) canvas.style.touchAction = 'pan-y';
@@ -840,7 +840,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
   const runTick = (dt) => {
     if (typeof opts.onTick !== 'function') return;
-    try { opts.onTick(dt, elapsed, handle); } catch (e) { console.error('[Gelatin4] onTick error:', e); }
+    try { opts.onTick(dt, elapsed, handle); } catch (e) { console.error('[Gelatin] onTick error:', e); }
     dirty = true;
   };
   const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
@@ -855,7 +855,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (camera.update(dt)) dirty = true;
       if (!stepped) runTick(dt);
       if (!picking && (dirty || flight || (animated && !camera.reducedMotion && !stepped))) draw(false);
-    } catch (e) { console.error('[Gelatin4] render loop error:', e); } finally { schedule(); }
+    } catch (e) { console.error('[Gelatin] render loop error:', e); } finally { schedule(); }
   };
   const schedule = () => { if (!disposed && !mounting && autoRender && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
   const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
@@ -890,7 +890,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
       constructor() {
         super();
         const sh = this.attachShadow({ mode: 'open' });
-        sh.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin 4 interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
+        sh.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
         this._s = { v: null, ps: null, psOpts: undefined, psSeq: 0, psResolvers: [], pendingEnv: undefined, pendingCam: undefined, pendingAov: undefined, tk: 0, st: sh.querySelector('.stage'), lr: sh.querySelector('.sr-only') };
       }
       get viewer() { return this._s.v; }
@@ -912,7 +912,7 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
       setCamera(pose, opts) { if (this._s.v) return this._s.v.setCamera(pose, opts); this._s.pendingCam = { pose, opts }; return null; }
       setAOVMode(m) { if (this._s.v) this._s.v.setAOVMode(m); else this._s.pendingAov = m; this.setAttribute('aov', String(m)); }
       frame(b, p) { return this._s.v?.frame(b, p) ?? null; }
-      capturePNG(o) { return this._s.v ? this._s.v.capturePNG(o) : Promise.reject(new Error('[Gelatin4] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
+      capturePNG(o) { return this._s.v ? this._s.v.capturePNG(o) : Promise.reject(new Error('[Gelatin] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
       disconnectedCallback() {
         const st = this._s; st.tk++;
         for (const p of st.psResolvers) p.resolve(null);

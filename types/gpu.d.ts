@@ -1,6 +1,6 @@
 /**
  * @module @gelatin/engine/gpu
- * Gelatin 4 WebGPU Cinema Render Graph public API.
+ * Gelatin WebGPU Cinema Render Graph public API.
  * 100% baseline WebGPU 1.0 (0 optional features, 0 COOP/COEP headers):
  * Reversed-Z 4x MSAA HDR, 2-cascade PCF CSM, half-res GTAO + SSGI bounce,
  * Gerstner ocean, Beer-Lambert + RGB dispersion glass, 3-level Dual-Kawase bloom,

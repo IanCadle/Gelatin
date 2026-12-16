@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gelatin 4 — Zero-Asset WebGPU Cinema Showcases</title>
+  <title>Gelatin — Zero-Asset WebGPU Cinema Showcases</title>
   <style>
     :root {
       --glass-bg: rgba(10, 13, 20, 0.56);
@@ -361,7 +361,7 @@
     <!-- Top-Left: Brand + 3 Flagship Showcases -->
     <div class="top-left">
       <div class="pill">
-        <span class="brand"><span class="brand-dot"></span>Gelatin 4</span>
+        <span class="brand"><span class="brand-dot"></span>Gelatin</span>
         <div class="divider"></div>
         <button class="tab-btn active" data-scene="beacon-cove">Beacon Cove</button>
         <button class="tab-btn" data-scene="chronograph-watch">Chronograph Watch</button>
@@ -478,7 +478,7 @@
       pickFadeTimer = setTimeout(() => pickBadgeEl.classList.remove('visible'), 6000);
     }
 
-    // Mount unified Gelatin 4 viewer (WebGPU -> WebGL 2 -> Software automatic fallback)
+    // Mount unified Gelatin viewer (WebGPU -> WebGL 2 -> Software automatic fallback)
     const viewer = await mountViewer('#viewport', null, {
       quality: 'cinema',
       autoFrame: false,

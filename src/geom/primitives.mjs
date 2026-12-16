@@ -1,5 +1,5 @@
 // @gelatin/engine/geom/primitives — High-craft analytical primitives & raw escape hatch.
-// Every primitive conforms strictly to the Gelatin 4 MeshData contract (CCW outward winding,
+// Every primitive conforms strictly to the Gelatin MeshData contract (CCW outward winding,
 // unit normals, clean UVs, and curvature/cavityAO/wind/thickness attributes).
 
 import { computeBounds, warnOnce } from '../core/index.mjs';

@@ -40,7 +40,7 @@ export async function runRecover(r, kinds) {
       if (r.disposed) { r._free(); return; }
       lastError = e;
       r.deviceLost = true;
-      console.error(`[Gelatin4] WebGPU device recovery attempt ${attempt + 1}/${delays.length} failed:`, e);
+      console.error(`[Gelatin] WebGPU device recovery attempt ${attempt + 1}/${delays.length} failed:`, e);
     }
   }
   if (r.deviceLost && !r.disposed) {
@@ -197,7 +197,7 @@ export async function runLoadHdri(r, source, turn, device, hdriTraitBit) {
     }
     return made;
   } catch (e) {
-    console.error('[Gelatin4] HDRI load failed:', e);
+    console.error('[Gelatin] HDRI load failed:', e);
     r._textures?.errors.push({ materialId: '', slot: 'hdri', url: typeof source === 'string' ? source : null, error: `HDRI load failed: ${e.message}` });
     return null;
   }
@@ -302,7 +302,7 @@ export function loadSkyBakerOp(r) {
     r._skyBaker = r._registerCache(new DynamicSkyBaker(d, r._frameBuffer));
     r._bind();
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin4] Dynamic sky baker unavailable:', e?.message ?? e); });
+  }).catch((e) => { console.warn('[Gelatin] Dynamic sky baker unavailable:', e?.message ?? e); });
 }
 
 export function loadCullerOp(r) {
@@ -315,7 +315,7 @@ export function loadCullerOp(r) {
     }));
     if (r._world) r._world.cullDirty = true;
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin4] Instance culler unavailable:', e?.message ?? e); });
+  }).catch((e) => { console.warn('[Gelatin] Instance culler unavailable:', e?.message ?? e); });
 }
 
 export function loadRibbonsOp(r) {
@@ -325,7 +325,7 @@ export function loadRibbonsOp(r) {
     r._ribbons = r._registerCache(new RibbonLineDrawer(d, r._pipes.layouts.mainScene, r._settings.msaa, r.swapFormat));
     r._invalidateBundles();
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin4] Ribbon line drawer unavailable:', e?.message ?? e); });
+  }).catch((e) => { console.warn('[Gelatin] Ribbon line drawer unavailable:', e?.message ?? e); });
 }
 
 export async function runExtOp(r, name, arg) {

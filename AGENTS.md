@@ -1,4 +1,4 @@
-# Gelatin 4: guide for agents
+# Gelatin: guide for agents
 
 To **use** the engine, read [`llms.txt`](./llms.txt), then take what you need from [`llms-cookbook.txt`](./llms-cookbook.txt). Every option is described in `types/*.d.ts`.
 

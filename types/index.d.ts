@@ -1,6 +1,6 @@
 /**
  * @module @gelatin/engine
- * Gelatin 4 — AI-native programmable WebGPU/WASM 3D engine.
+ * Gelatin — AI-native programmable WebGPU/WASM 3D engine.
  * Zero runtime dependencies, zero COOP/COEP headers, tree-shakable subpath exports.
  */
 

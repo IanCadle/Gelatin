@@ -5,7 +5,7 @@ export { lintScene } from './linter.mjs';
 export { startMcpServer } from './mcp.mjs';
 
 /**
- * Format any Gelatin 4 lint / check / patch / still result into a strict
+ * Format any Gelatin lint / check / patch / still result into a strict
  * <= 20-line compact JSON string (with `status: 'ok' | 'warn' | 'error'`), safe for
  * low-token AI agent verification loops.
  */

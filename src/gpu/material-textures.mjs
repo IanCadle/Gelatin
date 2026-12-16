@@ -39,7 +39,7 @@ export class MaterialTextures {
   }
 
   fail(materialId, slot, url, error) {
-    console.error(`[Gelatin4] ${error}`);
+    console.error(`[Gelatin] ${error}`);
     this.errors.push({ materialId, slot, url, error });
   }
 

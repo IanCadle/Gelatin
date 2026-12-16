@@ -1,4 +1,4 @@
-# Gelatin 4 (`@gelatin/engine`)
+# Gelatin (`@gelatin/engine`)
 
 A 3D engine for the web that people and AI agents can both use well. You describe a scene in a few lines; it draws with WebGPU, and falls back to WebGL 2 and then to a software renderer. No dependencies, and types for everything.
 
@@ -53,8 +53,8 @@ One ball on screen, everything that is loaded until it shows, minified and compr
 
 | Engine | Size |
 | :--- | ---: |
-| Gelatin 4, drawing with WebGPU | ~93 KB |
-| Gelatin 4, drawing with WebGL 2 | ~79 KB |
+| Gelatin, drawing with WebGPU | ~93 KB |
+| Gelatin, drawing with WebGL 2 | ~79 KB |
 | three.js r187, WebGL 2 only | 108 KB |
 | three.js r187, WebGPU and WebGL 2 | 177 KB |
 

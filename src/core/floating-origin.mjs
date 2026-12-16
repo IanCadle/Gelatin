@@ -1,4 +1,4 @@
-// Sector-quantized 64-bit floating-origin math for infinite / planetary Gelatin 4 worlds.
+// Sector-quantized 64-bit floating-origin math for infinite / planetary Gelatin worlds.
 // Fixes all Float32 precision traps at 10,000 km+ (1 ULP = 1 m in f32) while eliminating
 // per-frame RTE buffer thrashing and TAA/froxel reprojection discontinuities.
 

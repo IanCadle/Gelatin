@@ -269,7 +269,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   registerVisBufferProvider(provider) {
-    if (!provider?.id) throw new Error('[Gelatin4] registerVisBufferProvider requires { id }');
+    if (!provider?.id) throw new Error('[Gelatin] registerVisBufferProvider requires { id }');
     this._visProviders.set(provider.id, provider);
     const needHdr = !provider.supportsDirectSwapchain || this._settings.msaa > 1 || this._wantHdr();
     this._ensureOptionalTargets(needHdr);
@@ -451,7 +451,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         await this._boot();
         this._stillWanted();
         if (!this.deviceLost) break;
-        throw new Error('[Gelatin4] The graphics card was lost while the renderer was starting.');
+        throw new Error('[Gelatin] The graphics card was lost while the renderer was starting.');
       } catch (e) {
         if (!this.deviceLost || this.disposed || left === 1) { this._free(); throw e; }
         this.opts.gpu = null;
@@ -481,7 +481,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return ops().then((m) => m.openGpuDevice(this, R1_FEATURES));
   }
 
-  _stillWanted() { if (this.disposed) throw new Error('[Gelatin4] The renderer was disposed while it was starting.'); }
+  _stillWanted() { if (this.disposed) throw new Error('[Gelatin] The renderer was disposed while it was starting.'); }
 
   /** Everything that lives on the graphics card and does not depend on the scene. Defers heavy pipelines & PBR baking until needed! */
   async _boot() {
@@ -501,7 +501,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     d.lost.then((info) => {
       if (this.disposed || this.device !== d) return;
       this.deviceLost = true; this.initialized = false; this._lostCount++;
-      console.warn('[Gelatin4] WebGPU device lost:', info.reason, info.message);
+      console.warn('[Gelatin] WebGPU device lost:', info.reason, info.message);
       this.opts.onDeviceLost?.(info);
       if (this._world || this.initialized === false && this._info) {
         this._recovery ??= this._recover().finally(() => { this._recovery = null; });
@@ -828,7 +828,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (!w.waits.size) return Promise.resolve();
     const all = Promise.all(w.waits).then(() => undefined);
     w.waits.clear();
-    all.catch((e) => { if (!this.disposed && !this.deviceLost) console.error('[Gelatin4] A part of the scene could not be prepared:', e); });
+    all.catch((e) => { if (!this.disposed && !this.deviceLost) console.error('[Gelatin] A part of the scene could not be prepared:', e); });
     return all;
   }
 
@@ -969,10 +969,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   _addPass(kind, idOrDesc, opts) {
     const name = `add${kind[0].toUpperCase()}${kind.slice(1)}Pass`;
-    if (!this.initialized && !this._world && !this.deviceLost) throw new Error(`[Gelatin4] ${name} before init`);
+    if (!this.initialized && !this._world && !this.deviceLost) throw new Error(`[Gelatin] ${name} before init`);
     if (this.initialized) this._ensureWorld();
     const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = this.device, l = this._pipes?.layouts;
-    if (!desc?.id || (kind !== 'pick' && !desc.wgsl)) throw new Error(`[Gelatin4] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
+    if (!desc?.id || (kind !== 'pick' && !desc.wgsl)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
     this._dropPass(kind, desc.id);
     if (!l || this.deviceLost) {
       const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
@@ -1027,7 +1027,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         mainSceneBindGroup: this._bg.mainScene, msaa: stage === 'transparent' ? 1 : this._settings.msaa, renderer: this,
       }) ?? {},
     };
-    problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin4] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
+    problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
     this._passes[kind].set(desc.id, entry);
     if (kind === 'shadow') this.invalidateSunShadow();
     return entry;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin 4.
+// gelatin.mjs — Stateless 1:1 CLI Parity for Gelatin.
 // Commands: help | schema | check | plan-patch | stills | bake | build-meshlets | mcp
 
 import { readFileSync, realpathSync } from 'node:fs';
@@ -24,7 +24,7 @@ try {
   CLI_VERSION = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8')).version ?? CLI_VERSION;
 } catch { /* fallback to default version if package.json is unavailable */ }
 
-const HELP_TEXT = `Gelatin 4 CLI (@gelatin/engine v${CLI_VERSION}) — Stateless AI & Developer Verification Tool
+const HELP_TEXT = `Gelatin CLI (@gelatin/engine v${CLI_VERSION}) — Stateless AI & Developer Verification Tool
 
 SUPERPOWERS
   - Unified Field Compiler : 1 expression -> WGSL + GLSL 300 es + JIT CPU JS + hoist baking

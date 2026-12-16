@@ -7,7 +7,7 @@ const warned = /* @__PURE__ */ new Set();
 export function warnOnce(message) {
   if (warned.has(message)) return;
   warned.add(message);
-  console?.warn?.(`[Gelatin4] ${message}`);
+  console?.warn?.(`[Gelatin] ${message}`);
 }
 
 /**

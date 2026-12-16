@@ -231,7 +231,7 @@ function writeTransformToGltfNode(glNode, { pos, rot, quat, scale, matrix }, for
       const { pos: p, quat: q, scale: k } = mat4.decompose(matrix);
       if (!forceTRS && !matricesClose(matrix, mat4.compose(p, q, k), 1e-4)) {
         glNode.matrix = Array.from(matrix);
-        console.warn(`[Gelatin4/gltf] exportGLB: node "${glNode.name}" is sheared, which glTF does not allow; other programs may draw it without the shear.`);
+        console.warn(`[Gelatin/gltf] exportGLB: node "${glNode.name}" is sheared, which glTF does not allow; other programs may draw it without the shear.`);
         return;
       }
       [t, r, s] = [p, q, k];
@@ -244,7 +244,7 @@ function writeTransformToGltfNode(glNode, { pos, rot, quat, scale, matrix }, for
 }
 
 /**
- * Export a Gelatin 4 scene (from `createScene` or `loadGLB`) OR `{ objects, materials, skins, animations }`
+ * Export a Gelatin scene (from `createScene` or `loadGLB`) OR `{ objects, materials, skins, animations }`
  * into a spec-compliant, 4-byte-aligned GLB 2.0 binary `Uint8Array`.
  *
  * @param {object} sceneOrAsset
@@ -354,7 +354,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       if (pngBytes) {
         return { bytes: pngBytes, mimeType: 'image/png', cacheKey: drawable };
       }
-      console.warn('[Gelatin4/gltf] exportGLB: unable to rasterize inline drawable texture (no 2D canvas available in this runtime).');
+      console.warn('[Gelatin/gltf] exportGLB: unable to rasterize inline drawable texture (no 2D canvas available in this runtime).');
     }
     return srcObj.image && !drawable ? resolveInlineTextureBytes(srcObj.image) : null;
   }
@@ -413,7 +413,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (ref && typeof ref === 'object') return registerMaterial(ref);
     const found = findMaterial({ materials: inputMaterials }, ref ?? 0);
     if (!found && ref != null && !(ref === 0 && inputMaterials.length === 0)) {
-      console.warn(`[Gelatin4/gltf] exportGLB: ${what} uses material ${JSON.stringify(ref)}, which is not in the scene; exporting it with the default material.`);
+      console.warn(`[Gelatin/gltf] exportGLB: ${what} uses material ${JSON.stringify(ref)}, which is not in the scene; exporting it with the default material.`);
     }
     return registerMaterial(found ?? plain);
   }
@@ -421,7 +421,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   // Hidden things are left out, unless asked for.
   function shown(entry, what) {
     if (!entry?.mesh) {
-      console.warn(`[Gelatin4/gltf] exportGLB: ${what} has no mesh and is left out.`);
+      console.warn(`[Gelatin/gltf] exportGLB: ${what} has no mesh and is left out.`);
       return false;
     }
     const { positions, indices } = entry.mesh;
@@ -430,7 +430,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     for (let k = 0; !broken && k < indices?.length; k++) if (!(indices[k] * 3 < positions.length)) broken = `has index ${indices[k]}, but only ${positions.length / 3} vertices`;
     if (broken) throw new Error(`exportGLB: the mesh of ${what} ${broken}`);
     if (entry.visible !== false || opts.includeHidden) return true;
-    console.warn(`[Gelatin4/gltf] exportGLB: omitting hidden ${what} (visible: false; pass opts.includeHidden: true to export).`);
+    console.warn(`[Gelatin/gltf] exportGLB: omitting hidden ${what} (visible: false; pass opts.includeHidden: true to export).`);
     return false;
   }
 
@@ -531,10 +531,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       return value ? { [key]: value } : {};
     };
     if (m.fieldGraph) {
-      console.warn(`[Gelatin4/gltf] exportGLB: material "${name}" uses a procedural fieldGraph; exporting sampled PBR constants only.`);
+      console.warn(`[Gelatin/gltf] exportGLB: material "${name}" uses a procedural fieldGraph; exporting sampled PBR constants only.`);
     }
     if (m.texture !== null && !m.baseColorTexture) {
-      console.warn(`[Gelatin4/gltf] exportGLB: material "${name}" uses procedural texture "${m.texture}", which has no native glTF representation.`);
+      console.warn(`[Gelatin/gltf] exportGLB: material "${name}" uses procedural texture "${m.texture}", which has no native glTF representation.`);
     }
 
     // glTF splits brightness above 1 off into an extension.
@@ -926,7 +926,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     const matrix = skin?.invMeshMatrix ? mat4.multiply(world, skin.invMeshMatrix) : world;
     if (!skinPlacement.has(index)) skinPlacement.set(index, matrix);
     else if (!matricesClose(skinPlacement.get(index), matrix)) {
-      console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" shares its skeleton with one that stands elsewhere; glTF draws both in the same place. Give each its own skin.`);
+      console.warn(`[Gelatin/gltf] exportGLB: skinned object "${obj.id}" shares its skeleton with one that stands elsewhere; glTF draws both in the same place. Give each its own skin.`);
     }
   }
 
@@ -955,7 +955,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       const world = entryTransform(obj).matrix;
       if (skin) {
         if (!matricesClose(skin.invMeshMatrix ? mat4.invert(skin.invMeshMatrix) : mat4.identity(), world)) {
-          console.warn(`[Gelatin4/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
+          console.warn(`[Gelatin/gltf] exportGLB: skinned object "${obj.id}" was moved, but glTF places skinned meshes by their joints; it is exported where its skeleton is.`);
         }
         return true;
       }
@@ -970,7 +970,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     }
     if (cameraIndex.has(n.camera)) glNode.camera = cameraIndex.get(n.camera);
     else if (typeof n.camera === 'number') {
-      console.warn(`[Gelatin4/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
+      console.warn(`[Gelatin/gltf] exportGLB: camera ${n.camera} of node "${n.name}" is not in the scene; pass the whole loaded asset to keep its cameras.`);
     }
     // Where a clip plays, the object holds the weights of the moment and the node those at rest.
     const posed = inputAnimations.some((a) => a?.tracks?.some((t) => t.path === 'weights' && t.targetNode === i));
@@ -1305,7 +1305,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   const gltf = {
     asset: {
       version: '2.0',
-      generator: opts.generator ?? 'Gelatin 4 glTF 2.0 Exporter',
+      generator: opts.generator ?? 'Gelatin glTF 2.0 Exporter',
       ...(opts.copyright ? { copyright: String(opts.copyright) } : {}),
     },
     scene: 0,

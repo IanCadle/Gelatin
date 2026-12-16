@@ -1,4 +1,4 @@
-//! Gelatin 4 `#![no_std]` SIMD128 `meshoptimizer` v1.3 `clusterlod`-style Cluster LOD DAG builder:
+//! Gelatin `#![no_std]` SIMD128 `meshoptimizer` v1.3 `clusterlod`-style Cluster LOD DAG builder:
 //!   1. Frontier-seeded `tri_shared` compact-disk clustering (<=64v / <=124t, exact S^2 normal cones)
 //!   2. METIS-free flat-CSR `partitionClusters` grouping (4..8 clusters/group by shared boundary affinity)
 //!   3. Border-locked unit-AABB normalized 4x`f32x4` SIMD128 attribute-aware O(N) radix-bucketed QEM

@@ -1810,7 +1810,7 @@ export function createDagPageStreamer(manifest, opts = {}) {
     if (!emittedWarnKinds.has(kind)) {
       emittedWarnKinds.add(kind);
       if (onWarn) onWarn(message);
-      else if (opts.silentWarnings !== true) console.warn(`[Gelatin4/stream] ${message}`);
+      else if (opts.silentWarnings !== true) console.warn(`[Gelatin/stream] ${message}`);
     }
   };
 

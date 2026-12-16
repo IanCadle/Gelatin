@@ -108,7 +108,7 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
 
   for (let i = 0; i < arr.length; i++) {
     const inst = arr[i] ?? {}, aIdx = inst.assetIndex ?? 0, where = `meshlet instance ${inst.id ?? i}`;
-    if (!assets[aIdx]) throw new RangeError(`[Gelatin4] Meshlet instance ${i} has invalid assetIndex=${aIdx} (valid range: 0..${assets.length - 1}).`);
+    if (!assets[aIdx]) throw new RangeError(`[Gelatin] Meshlet instance ${i} has invalid assetIndex=${aIdx} (valid range: 0..${assets.length - 1}).`);
     warnUnknownKeys(inst, INSTANCE_KEYS, where);
     const mc = assets[aIdx].stats.totalMeshlets;
     const m = normalizeTransform(inst, null, where).matrix, o = i * 24;
@@ -549,7 +549,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const bufferLimit = () => Math.min(device.limits?.maxStorageBufferBindingSize ?? DEFAULT_MAX_SLAB_BYTES, device.limits?.maxBufferSize ?? 268435456);
   const makeBuffer = (what, size, usage, data) => {
     if (size > bufferLimit()) {
-      throw new Error(`[Gelatin4] Meshlet ${what} buffer (${(size / 1048576).toFixed(1)} MiB) exceeds WebGPU device limit (${(bufferLimit() / 1048576).toFixed(1)} MiB).`);
+      throw new Error(`[Gelatin] Meshlet ${what} buffer (${(size / 1048576).toFixed(1)} MiB) exceeds WebGPU device limit (${(bufferLimit() / 1048576).toFixed(1)} MiB).`);
     }
     const b = device.createBuffer({ size: Math.max(16, size), usage });
     if (data?.byteLength) queue.writeBuffer(b, 0, data);

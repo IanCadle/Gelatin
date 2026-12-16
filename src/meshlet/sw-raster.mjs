@@ -90,7 +90,7 @@ export function u32BitsToFloatDepth(bits) {
 }
 
 /**
- * Encode Gelatin 4 `r32uint` VisBuffer ID: `((visListSlot + 1) << 7) | (triId & 0x7f)`.
+ * Encode Gelatin `r32uint` VisBuffer ID: `((visListSlot + 1) << 7) | (triId & 0x7f)`.
  * Both HW slots (`0..hwCount-1`) and SW slots (`maxVisClusters-1-swSlot`) live in one
  * unified `visList` namespace so `VISBUF_RESOLVE_WGSL` decodes both identically.
  */
@@ -99,7 +99,7 @@ export function encodeVisId(visListSlot, triId) {
 }
 
 /**
- * Decode a Gelatin 4 `r32uint` VisBuffer ID back to `{ visListSlot, triId }` (or `null` if 0).
+ * Decode a Gelatin `r32uint` VisBuffer ID back to `{ visListSlot, triId }` (or `null` if 0).
  */
 export function decodeVisId(visId) {
   const v = visId >>> 0;
@@ -253,7 +253,7 @@ export function rasterizeMicroTrianglesCpuRef(triangles, width, height, opts = {
 }
 
 // ============================================================================
-// Shared WGSL Headers (Aligned 1:1 with Gelatin 4 `visbuffer.mjs` & `meshlet/index.mjs`)
+// Shared WGSL Headers (Aligned 1:1 with Gelatin `visbuffer.mjs` & `meshlet/index.mjs`)
 // ============================================================================
 
 const SW_MIN_FRAME_WGSL = `
@@ -817,7 +817,7 @@ const BUF_INDIRECT = (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.IND
 /**
  * Self-contained WebGPU 1.0 Hybrid Software VisBuffer Rasterizer controller.
  * Manages lazy screen-sized atomic depth/vis buffers, hit queue, 16x16 active-tile compaction,
- * compute/render pipelines, and `encodePasses()` into Gelatin 4's existing VisBuffer targets.
+ * compute/render pipelines, and `encodePasses()` into Gelatin's existing VisBuffer targets.
  */
 export class SwVisRasterizer {
   /**

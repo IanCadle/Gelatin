@@ -1,5 +1,5 @@
 // Showcase 3: "100,000-Particle GPU Curl-Field Nebula"
-// Proves Gelatin 4's arbitrary author WGSL compute + custom HDR render pass escape hatch:
+// Proves Gelatin's arbitrary author WGSL compute + custom HDR render pass escape hatch:
 // - 100,000 GPU-resident particles (32 B/particle = 3.2 MB storage buffer, ZERO CPU per-frame loop!)
 // - Divergence-free 3D curl-noise + Lorenz-torus vortex attractor WGSL compute shader (@workgroup_size(64))
 // - Custom additive HDR velocity-colored billboard quad pass into Gelatin's rgba16float HDR target
@@ -357,7 +357,7 @@ function createInitialParticleData(count = PARTICLE_COUNT, seed = 4201) {
 }
 
 /**
- * Sculpted dark-obsidian SDF Attractor Core using Gelatin 4's Surface Nets (`sdfMesh`):
+ * Sculpted dark-obsidian SDF Attractor Core using Gelatin's Surface Nets (`sdfMesh`):
  * Smooth-union twisted orbital torus-knot core + recessed crystalline octahedral ribs!
  */
 function buildObsidianCoreMesh() {
@@ -530,7 +530,7 @@ export async function createComputeNebulaShowcase(opts = {}) {
   const renderUniformStage = new Float32Array(4); // 16 bytes
 
   /**
-   * Attach Gelatin 4 WebGPU custom compute + additive HDR render passes onto `viewer`
+   * Attach Gelatin WebGPU custom compute + additive HDR render passes onto `viewer`
    * (or automatically switch to the 5,000-instance fallback if `viewer.backend !== 'webgpu'`).
    */
   async function attachToViewer(viewer) {

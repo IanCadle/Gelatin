@@ -4,7 +4,7 @@
 // amortized sun-angle refresh, and drop-in WebGPU 1.0 WGSL shaders.
 //
 // 100% Baseline WebGPU 1.0 & Naga 31.0.1 Legal:
-// - Reuses Gelatin 4's existing `@binding(6) shadowMap: texture_depth_2d_array` + `@binding(7) shadowSampler`
+// - Reuses Gelatin's existing `@binding(6) shadowMap: texture_depth_2d_array` + `@binding(7) shadowSampler`
 // - Adds ONLY `@binding(20) vsmPageTable: texture_2d_array<u32>` (0 extra storage buffers in main PBR pass!)
 // - Uses a 64 KiB 128x128 staging tile for copyTextureToTexture so src != dst (strict WebGPU 1.0 compliance)
 
@@ -99,7 +99,7 @@ export function toroidalMod(value, mod = VSM_VIRTUAL_PAGES_PER_SIDE) {
 /**
  * Build a deterministic Float64 orthonormal sun basis `{ right, up, dir }` depending ONLY
  * on `sunDir` (never on camera orientation, FOV, or position — eliminates rotation shimmer).
- * `dir` points FROM surface TOWARD sun (matching Gelatin 4 `u_frame.sunDirPower.xyz`).
+ * `dir` points FROM surface TOWARD sun (matching Gelatin `u_frame.sunDirPower.xyz`).
  */
 export function buildSunBasis64(sunDir) {
   const sx = Number(sunDir?.[0] ?? 0.4);
@@ -1134,7 +1134,7 @@ fn fs_vsm_blit_static(i: BlitOut) -> @builtin(frag_depth) f32 {
 
 /**
  * Drop-In PBR / VisBuffer Resolve VSM Shadow Sampling Include!
- * Consumes Gelatin 4's EXISTING `@group(0) @binding(6) shadowMap` + `@binding(7) shadowSampler`,
+ * Consumes Gelatin's EXISTING `@group(0) @binding(6) shadowMap` + `@binding(7) shadowSampler`,
  * adding ONLY `@group(0) @binding(20) vsmPageTable` (texture_2d_array<u32>) + `@binding(25) u_vsm`.
  * Zero extra storage buffers! Includes toroidal page lookup, page-clamped 4-tap IGN-rotated
  * Vogel-disk PCF (zero cross-page atlas bleeding!), 15% outer cascade blending, and coarser fallback.
@@ -1333,7 +1333,7 @@ export class VirtualShadowMapSystem {
     const dim = this.pool.atlasDim;
     const pt = this.pool.pageTexels;
 
-    // 4096x4096x1 depth32float atlas (directly compatible with Gelatin 4 `@binding(6) texture_depth_2d_array`)
+    // 4096x4096x1 depth32float atlas (directly compatible with Gelatin `@binding(6) texture_depth_2d_array`)
     this.shadowAtlasTex = dev.createTexture({
       label: 'vsm-physical-atlas',
       size: [dim, dim, 1],
