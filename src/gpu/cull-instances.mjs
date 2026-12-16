@@ -1,51 +1,255 @@
-// @gelatin/engine/gpu/cull-instances — Automatic GPU Frustum + Hi-Z Culling & drawIndexedIndirect Batching for normal scene meshes
-// Strictly baseline WebGPU 1.0 (<= 4 storage buffers, <= 1 sampled depth texture).
+// @gelatin/engine/gpu/cull-instances — Automatic GPU Frustum + Conservative Two-Pass HZB Pyramid Occlusion Culling & drawIndexedIndirect Batching
+// Strictly baseline WebGPU 1.0 (<= 6 storage buffers, <= 1 sampled texture, <= 4 r32float storage textures, 1 KB workgroup mem).
 import { G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL, V_COL, MESH_VSOUT, PBR_FS, PBR_FS_DIRECT } from './shaders-core.mjs';
 
-export const CULL_INST_UNIFORM_BYTES = 192; // 6 planes (96) + prevViewProj (64) + params vec4u (16) + extra vec4f (16)
+export const CULL_INST_UNIFORM_BYTES = 192; // 6 planes (96) + viewProj (64) + params vec4u (16) + hiZInfo vec4f (16)
+
+const prevPow2 = (n) => { let p = 1; while ((p << 1) <= n) p <<= 1; return p; };
+const clampInt = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+/** Compute conservative power-of-two HZB pyramid base dimensions & mip count for source depth `(srcW, srcH)`. */
+export function computeHzbDims(srcW, srcH) {
+  const w = clampInt(prevPow2(Math.max(1, (srcW | 0) >> 1)), 1, 512);
+  const h = clampInt(prevPow2(Math.max(1, (srcH | 0) >> 1)), 1, 256);
+  const mips = Math.floor(Math.log2(Math.max(w, h))) + 1;
+  return { w, h, mips };
+}
+
+/**
+ * Pure CPU oracle matching `CULL_HIZ_WG_DEPTH_WGSL` / `CULL_HIZ_WG_CHAIN_WGSL`:
+ * builds a conservative Reversed-Z min-depth HZB pyramid from a `Float32Array` depth buffer (`srcW x srcH`).
+ */
+export function buildHzbPyramidCpu(depthF32, srcW, srcH) {
+  const sw = Math.max(1, srcW | 0), sh = Math.max(1, srcH | 0);
+  const { w, h, mips } = computeHzbDims(sw, sh);
+  const levels = [];
+  const lvl0 = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.floor((y * sh) / h);
+    const y1 = Math.min(Math.max(y0 + 1, Math.floor(((y + 1) * sh + h - 1) / h)), sh);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.floor((x * sw) / w);
+      const x1 = Math.min(Math.max(x0 + 1, Math.floor(((x + 1) * sw + w - 1) / w)), sw);
+      let d = 1.0;
+      for (let sy = y0; sy < y1; sy++) {
+        const row = sy * sw;
+        for (let sx = x0; sx < x1; sx++) {
+          const v = depthF32[row + sx];
+          if (v < d) d = v;
+        }
+      }
+      lvl0[y * w + x] = d;
+    }
+  }
+  levels.push({ w, h, data: lvl0 });
+  for (let m = 1; m < mips; m++) {
+    const prev = levels[m - 1];
+    const mw = Math.max(1, prev.w >> 1), mh = Math.max(1, prev.h >> 1);
+    const cur = new Float32Array(mw * mh);
+    for (let y = 0; y < mh; y++) {
+      const sy0 = Math.min(y * 2, prev.h - 1), sy1 = Math.min(y * 2 + 1, prev.h - 1);
+      for (let x = 0; x < mw; x++) {
+        const sx0 = Math.min(x * 2, prev.w - 1), sx1 = Math.min(x * 2 + 1, prev.w - 1);
+        cur[y * mw + x] = Math.min(
+          prev.data[sy0 * prev.w + sx0],
+          prev.data[sy0 * prev.w + sx1],
+          prev.data[sy1 * prev.w + sx0],
+          prev.data[sy1 * prev.w + sx1],
+        );
+      }
+    }
+    levels.push({ w: mw, h: mh, data: cur });
+  }
+  return { w, h, mips, levels };
+}
+
+/**
+ * Pure CPU oracle matching `isInstHiZOccluded()` in `CULL_INSTANCES_WGSL`:
+ * projects the tight camera-aligned 8-corner sphere AABB, selects the exact mip covering the projected rect,
+ * and returns `{ occluded, mip, nearZ, occMin }`.
+ */
+export function testSphereHzbCpu(hzb, vp, near, center, radius) {
+  const mul4 = (x, y, z, w) => [
+    vp[0] * x + vp[4] * y + vp[8] * z + vp[12] * w,
+    vp[1] * x + vp[5] * y + vp[9] * z + vp[13] * w,
+    vp[2] * x + vp[6] * y + vp[10] * z + vp[14] * w,
+    vp[3] * x + vp[7] * y + vp[11] * z + vp[15] * w,
+  ];
+  const norm3 = (x, y, z, fx, fy, fz) => {
+    const l = Math.hypot(x, y, z);
+    return l > 1e-5 ? [x / l, y / l, z / l] : [fx, fy, fz];
+  };
+  const cc = mul4(center[0], center[1], center[2], 1);
+  const wR = [vp[3], vp[7], vp[11]];
+  const isO = wR[0] * wR[0] + wR[1] * wR[1] + wR[2] * wR[2] < 1e-8;
+  if (!isO && cc[3] - radius <= Math.max(near || 0.05, 0.05) * 1.15) return { occluded: false, mip: 0, nearZ: 1, occMin: 0 };
+  const zR = [vp[2], vp[6], vp[10]];
+  const fw = isO ? norm3(-zR[0], -zR[1], -zR[2], 0, 0, -1) : norm3(wR[0], wR[1], wR[2], 0, 0, -1);
+  const nc = mul4(center[0] - fw[0] * radius, center[1] - fw[1] * radius, center[2] - fw[2] * radius, 1);
+  if (nc[3] <= 1e-4) return { occluded: false, mip: 0, nearZ: 1, occMin: 0 };
+  const nearZ = nc[2] / nc[3];
+  if (nearZ >= 1.0) return { occluded: false, mip: 0, nearZ, occMin: 0 };
+  const upRef = Math.abs(fw[1]) > 0.95 ? [1, 0, 0] : [0, 1, 0];
+  const rx = norm3(fw[1] * upRef[2] - fw[2] * upRef[1], fw[2] * upRef[0] - fw[0] * upRef[2], fw[0] * upRef[1] - fw[1] * upRef[0], 1, 0, 0);
+  const ux = [rx[1] * fw[2] - rx[2] * fw[1], rx[2] * fw[0] - rx[0] * fw[2], rx[0] * fw[1] - rx[1] * fw[0]];
+  const dR = mul4(rx[0] * radius, rx[1] * radius, rx[2] * radius, 0);
+  const dU = mul4(ux[0] * radius, ux[1] * radius, ux[2] * radius, 0);
+  const dF = mul4(fw[0] * radius, fw[1] * radius, fw[2] * radius, 0);
+  let mnX = 2, mnY = 2, mxX = -1, mxY = -1;
+  for (let i = 0; i < 8; i++) {
+    const sR = (i & 1) ? 1 : -1, sU = (i & 2) ? 1 : -1, sF = (i & 4) ? 1 : -1;
+    const px = cc[0] + dR[0] * sR + dU[0] * sU + dF[0] * sF;
+    const py = cc[1] + dR[1] * sR + dU[1] * sU + dF[1] * sF;
+    const pw = cc[3] + dR[3] * sR + dU[3] * sU + dF[3] * sF;
+    if (pw <= 1e-4) return { occluded: false, mip: 0, nearZ, occMin: 0 };
+    const u = (px / pw) * 0.5 + 0.5, v = 0.5 - (py / pw) * 0.5;
+    if (u < mnX) mnX = u; if (v < mnY) mnY = v;
+    if (u > mxX) mxX = u; if (v > mxY) mxY = v;
+  }
+  if (mxX <= 0 || mnX >= 1 || mxY <= 0 || mnY >= 1) return { occluded: false, mip: 0, nearZ, occMin: 0 };
+  mnX = Math.min(0.999999, Math.max(0, mnX)); mnY = Math.min(0.999999, Math.max(0, mnY));
+  mxX = Math.min(0.999999, Math.max(0, mxX)); mxY = Math.min(0.999999, Math.max(0, mxY));
+  const span = Math.max((mxX - mnX) * hzb.w, (mxY - mnY) * hzb.h);
+  const mip = clampInt(Math.ceil(Math.log2(Math.max(span * 1.001, 1.0))), 0, hzb.mips - 1);
+  const lv = hzb.levels[mip];
+  const ax = clampInt(Math.floor(mnX * lv.w), 0, lv.w - 1), ay = clampInt(Math.floor(mnY * lv.h), 0, lv.h - 1);
+  const bx = clampInt(Math.floor(mxX * lv.w), 0, lv.w - 1), by = clampInt(Math.floor(mxY * lv.h), 0, lv.h - 1);
+  const occMin = Math.min(
+    lv.data[ay * lv.w + ax], lv.data[ay * lv.w + bx],
+    lv.data[by * lv.w + ax], lv.data[by * lv.w + bx],
+  );
+  return { occluded: nearZ < occMin - 1e-4, mip, nearZ, occMin };
+}
+
+// 2-Pass `var<workgroup>` Conservative Reversed-Z Min-Depth HZB Pyramid Builder (4 mips/dispatch, <= 4 r32float storage tex, 1 KB workgroup mem)
+const CULL_HIZ_WG_HDR = `struct HzWgUniform{sw:u32,sh:u32,dw:u32,dh:u32,mipCount:u32,p0:u32,p1:u32,p2:u32};
+@group(0)@binding(0)var<uniform>u_hz:HzWgUniform;
+@group(0)@binding(2)var dst0:texture_storage_2d<r32float,write>;
+@group(0)@binding(3)var dst1:texture_storage_2d<r32float,write>;
+@group(0)@binding(4)var dst2:texture_storage_2d<r32float,write>;
+@group(0)@binding(5)var dst3:texture_storage_2d<r32float,write>;
+var<workgroup>hzTile:array<f32,256>;
+fn hzMin4(li:u32,s:u32)->f32{return min(min(hzTile[li],hzTile[li+s]),min(hzTile[li+s*16u],hzTile[li+s*17u]));}
+fn hzReduce(lx:u32,ly:u32,gx:u32,gy:u32,d0:f32){
+  let li=ly*16u+lx;hzTile[li]=d0;
+  if(gx<u_hz.dw&&gy<u_hz.dh){textureStore(dst0,vec2i(i32(gx),i32(gy)),vec4f(d0,0.0,0.0,1.0));}
+  workgroupBarrier();
+  if(u_hz.mipCount>1u&&(lx&1u)==0u&&(ly&1u)==0u){let d=hzMin4(li,1u);hzTile[li]=d;if((gx>>1u)<max(1u,u_hz.dw>>1u)&&(gy>>1u)<max(1u,u_hz.dh>>1u)){textureStore(dst1,vec2i(i32(gx>>1u),i32(gy>>1u)),vec4f(d,0.0,0.0,1.0));}}
+  workgroupBarrier();
+  if(u_hz.mipCount>2u&&(lx&3u)==0u&&(ly&3u)==0u){let d=hzMin4(li,2u);hzTile[li]=d;if((gx>>2u)<max(1u,u_hz.dw>>2u)&&(gy>>2u)<max(1u,u_hz.dh>>2u)){textureStore(dst2,vec2i(i32(gx>>2u),i32(gy>>2u)),vec4f(d,0.0,0.0,1.0));}}
+  workgroupBarrier();
+  if(u_hz.mipCount>3u&&(lx&7u)==0u&&(ly&7u)==0u){let d=hzMin4(li,4u);if((gx>>3u)<max(1u,u_hz.dw>>3u)&&(gy>>3u)<max(1u,u_hz.dh>>3u)){textureStore(dst3,vec2i(i32(gx>>3u),i32(gy>>3u)),vec4f(d,0.0,0.0,1.0));}}
+}`;
+
+export const CULL_HIZ_WG_DEPTH_WGSL = `${CULL_HIZ_WG_HDR}
+@group(0)@binding(1)var srcDepth:texture_depth_2d;
+@compute @workgroup_size(16,16,1)fn cs_cull_hiz_depth(@builtin(global_invocation_id)g:vec3u,@builtin(local_invocation_id)l:vec3u){
+  let dw=max(u_hz.dw,1u);let dh=max(u_hz.dh,1u);var d0=1.0;
+  if(g.x<dw&&g.y<dh){
+    let x0=(g.x*u_hz.sw)/dw;let x1=min(max(x0+1u,((g.x+1u)*u_hz.sw+dw-1u)/dw),u_hz.sw);
+    let y0=(g.y*u_hz.sh)/dh;let y1=min(max(y0+1u,((g.y+1u)*u_hz.sh+dh-1u)/dh),u_hz.sh);
+    for(var y=y0;y<y1;y++){for(var x=x0;x<x1;x++){d0=min(d0,textureLoad(srcDepth,vec2i(i32(x),i32(y)),0));}}
+  }
+  hzReduce(l.x,l.y,g.x,g.y,d0);
+}`;
+
+export const CULL_HIZ_WG_CHAIN_WGSL = `${CULL_HIZ_WG_HDR}
+@group(0)@binding(1)var srcTex:texture_2d<f32>;
+@compute @workgroup_size(16,16,1)fn cs_cull_hiz_chain(@builtin(global_invocation_id)g:vec3u,@builtin(local_invocation_id)l:vec3u){
+  let dw=max(u_hz.dw,1u);let dh=max(u_hz.dh,1u);var d0=1.0;
+  if(g.x<dw&&g.y<dh){
+    let b=vec2i(g.xy)*2;let m=vec2i(max(i32(u_hz.sw)-1,0),max(i32(u_hz.sh)-1,0));
+    d0=min(min(textureLoad(srcTex,min(b,m),0).x,textureLoad(srcTex,min(b+vec2i(1,0),m),0).x),min(textureLoad(srcTex,min(b+vec2i(0,1),m),0).x,textureLoad(srcTex,min(b+vec2i(1,1),m),0).x));
+  }
+  hzReduce(l.x,l.y,g.x,g.y,d0);
+}`;
 
 export const CULL_INSTANCES_WGSL = `struct RenderInstanceGpu{m0:vec4f,m1:vec4f,m2:vec4f,ids:vec4u};
 struct InstanceCullMeta{sphere:vec4f,info:vec4u};
-struct CullUniform{planes:array<vec4f,6>,prevViewProj:mat4x4f,params:vec4u,screen:vec4f};
+struct CullUniform{planes:array<vec4f,6>,prevViewProj:mat4x4f,params:vec4u,hiZInfo:vec4f};
 @group(0)@binding(0)var<uniform>u:CullUniform;
 @group(0)@binding(1)var<storage,read>instances:array<RenderInstanceGpu>;
 @group(0)@binding(2)var<storage,read>bounds:array<InstanceCullMeta>;
 @group(0)@binding(3)var<storage,read_write>visibleSlots:array<u32>;
 @group(0)@binding(4)var<storage,read_write>indirectArgs:array<atomic<u32>>;
-@group(0)@binding(5)var prevDepth:texture_depth_2d;
+@group(0)@binding(5)var<storage,read_write>occlSlots:array<u32>;
+@group(0)@binding(6)var<storage,read_write>occlMeta:array<atomic<u32>>;
+@group(0)@binding(7)var hiZTex:texture_2d<f32>;
+fn cNorm(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-10);}
+fn isInstHiZOccluded(c:vec3f,r:f32)->bool{
+  if(u.params.y==0u){return false;}
+  let vp=u.prevViewProj;
+  let cc=vp*vec4f(c,1.0);
+  let wR=vec3f(vp[0].w,vp[1].w,vp[2].w);
+  let isO=dot(wR,wR)<1e-8;
+  if(!isO&&cc.w-r<=max(u.hiZInfo.w,0.05)*1.15){return false;}
+  let zR=vec3f(vp[0].z,vp[1].z,vp[2].z);
+  let fw=select(cNorm(wR,vec3f(0.0,0.0,-1.0)),-cNorm(zR,vec3f(0.0,0.0,1.0)),isO);
+  let nc=vp*vec4f(c-fw*r,1.0);
+  if(nc.w<=1e-4){return false;}
+  let nearZ=nc.z/nc.w;
+  if(nearZ>=1.0){return false;}
+  let rx=cNorm(cross(fw,select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(fw.y)>0.95)),vec3f(1.0,0.0,0.0));
+  let ux=cross(rx,fw);
+  let dR=vp*vec4f(rx*r,0.0);let dU=vp*vec4f(ux*r,0.0);let dF=vp*vec4f(fw*r,0.0);
+  var mn=vec2f(2.0);var mx=vec2f(-1.0);
+  for(var i=0u;i<8u;i++){
+    let p=cc+dR*select(-1.0,1.0,(i&1u)!=0u)+dU*select(-1.0,1.0,(i&2u)!=0u)+dF*select(-1.0,1.0,(i&4u)!=0u);
+    if(p.w<=1e-4){return false;}
+    let nd=p.xy/p.w;
+    let uv=vec2f(nd.x*0.5+0.5,0.5-nd.y*0.5);
+    mn=min(mn,uv);mx=max(mx,uv);
+  }
+  if(mx.x<=0.0||mn.x>=1.0||mx.y<=0.0||mn.y>=1.0){return false;}
+  mn=clamp(mn,vec2f(0.0),vec2f(0.999999));mx=clamp(mx,vec2f(0.0),vec2f(0.999999));
+  let hw=u.hiZInfo.x;let hh=u.hiZInfo.y;
+  let mU=u32(clamp(ceil(log2(max(max((mx.x-mn.x)*hw,(mx.y-mn.y)*hh)*1.001,1.0))),0.0,u.hiZInfo.z));
+  let mI=i32(mU);
+  let mw=max(1,i32(hw)>>mU);let mh=max(1,i32(hh)>>mU);
+  let md=vec2i(mw,mh)-vec2i(1);let mf=vec2f(f32(mw),f32(mh));
+  let a=clamp(vec2i(floor(mn*mf)),vec2i(0),md);
+  let b=clamp(vec2i(floor(mx*mf)),vec2i(0),md);
+  let occMin=min(min(textureLoad(hiZTex,a,mI).x,textureLoad(hiZTex,vec2i(b.x,a.y),mI).x),min(textureLoad(hiZTex,vec2i(a.x,b.y),mI).x,textureLoad(hiZTex,b,mI).x));
+  return nearZ<occMin-1e-4;
+}
 @compute @workgroup_size(64,1,1)fn cs_cull_instances(@builtin(global_invocation_id)g:vec3u){
   let idx=g.x;if(idx>=u.params.x){return;}
   let bm=bounds[idx];let slot=bm.info.y;
   let inst=instances[slot];
   if((inst.ids.z&1u)==0u){return;}
-  // Transform local bounding sphere center & max-axis scale directly from live instance matrix (stays valid across live transforms).
   let lc=vec4f(bm.sphere.xyz,1.0);
   let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
   let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
   let wr=max(bm.sphere.w*max(sx,max(sy,sz)),0.05);
   for(var p=0u;p<6u;p++){if(dot(u.planes[p].xyz,wc)+u.planes[p].w<-wr){return;}}
-  // Conservative reversed-Z Hi-Z occlusion check against previous frame resolved depth when valid.
-  if(u.params.y!=0u){
-    let pc=u.prevViewProj*vec4f(wc,1.0);
-    if(pc.w>wr+0.1){
-      let iw=1.0/pc.w;
-      let su=vec2f(pc.x*iw*0.5+0.5,0.5-pc.y*iw*0.5);
-      if(su.x>0.02&&su.x<0.98&&su.y>0.02&&su.y<0.98){
-        let projR=clamp((wr*u.screen.z)/max(pc.w-wr,0.1),0.002,0.25);
-        let mn=clamp(vec2i((su-vec2f(projR))*u.screen.xy),vec2i(0),vec2i(u.screen.xy)-vec2i(1));
-        let mx=clamp(vec2i((su+vec2f(projR))*u.screen.xy),vec2i(0),vec2i(u.screen.xy)-vec2i(1));
-        let d0=textureLoad(prevDepth,mn,0);
-        let d1=textureLoad(prevDepth,vec2i(mx.x,mn.y),0);
-        let d2=textureLoad(prevDepth,vec2i(mn.x,mx.y),0);
-        let d3=textureLoad(prevDepth,mx,0);
-        let dc=textureLoad(prevDepth,(mn+mx)/2,0);
-        let occMin=min(min(min(d0,d1),min(d2,d3)),dc);
-        // Reversed-Z: larger depth = nearer. Only cull if nearest sphere point is strictly behind farthest occluder.
-        let nearZ=(pc.z+wr*0.5)*iw;
-        if(occMin>1e-5&&nearZ<occMin-0.002){return;}
-      }
-    }
+  if(isInstHiZOccluded(wc,wr)){
+    if(u.params.z!=0u){let oi=atomicAdd(&occlMeta[0],1u);if(oi<u.params.x){occlSlots[oi]=idx;}}
+    return;
   }
+  let batch=bm.info.x;let base=bm.info.z;
+  let local=atomicAdd(&indirectArgs[batch*5u+1u],1u);
+  visibleSlots[base+local]=slot;
+}
+@compute @workgroup_size(1,1,1)fn cs_prep_inst_pass2(){
+  let cnt=min(atomicLoad(&occlMeta[0]),u.params.x);
+  let wg=(cnt+63u)>>6u;
+  atomicStore(&occlMeta[1],min(wg,65535u));
+  atomicStore(&occlMeta[2],select(1u,(wg+65534u)/65535u,wg>65535u));
+  atomicStore(&occlMeta[3],1u);
+}
+@compute @workgroup_size(64,1,1)fn cs_cull_instances_pass2(@builtin(global_invocation_id)g:vec3u,@builtin(num_workgroups)nwg:vec3u){
+  let gi=g.y*(nwg.x*64u)+g.x;
+  let cnt=min(atomicLoad(&occlMeta[0]),u.params.x);
+  if(gi>=cnt){return;}
+  let idx=occlSlots[gi];
+  let bm=bounds[idx];let slot=bm.info.y;
+  let inst=instances[slot];
+  if((inst.ids.z&1u)==0u){return;}
+  let lc=vec4f(bm.sphere.xyz,1.0);
+  let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
+  let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
+  let wr=max(bm.sphere.w*max(sx,max(sy,sz)),0.05);
+  if(isInstHiZOccluded(wc,wr)){return;}
   let batch=bm.info.x;let base=bm.info.z;
   let local=atomicAdd(&indirectArgs[batch*5u+1u],1u);
   visibleSlots[base+local]=slot;
@@ -98,24 +302,40 @@ export class InstanceCuller {
         { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: C, buffer: { type: 'storage' } },
         { binding: 4, visibility: C, buffer: { type: 'storage' } },
-        { binding: 5, visibility: C, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        { binding: 5, visibility: C, buffer: { type: 'storage' } },
+        { binding: 6, visibility: C, buffer: { type: 'storage' } },
+        { binding: 7, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
       ],
     });
-    this.cullPipe = device.createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.bgl] }),
-      compute: { module: device.createShaderModule({ code: CULL_INSTANCES_WGSL }), entryPoint: 'cs_cull_instances' },
-    });
+    const cullMod = device.createShaderModule({ code: CULL_INSTANCES_WGSL });
+    const cullPl = device.createPipelineLayout({ bindGroupLayouts: [this.bgl] });
+    this.cullPipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances' } });
+    this.prepPass2Pipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_prep_inst_pass2' } });
+    this.cullPass2Pipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances_pass2' } });
     this.uniformBuf = device.createBuffer({ size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.uniformBufPass2 = device.createBuffer({ size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this._uniData = new ArrayBuffer(CULL_INST_UNIFORM_BYTES);
     this._uniF = new Float32Array(this._uniData);
     this._uniU = new Uint32Array(this._uniData);
-    this.fallbackDepth = device.createTexture({ size: [1, 1, 1], format: 'depth32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
-    this.fallbackDepthView = this.fallbackDepth.createView();
+    this._uniData2 = new ArrayBuffer(CULL_INST_UNIFORM_BYTES);
+    this._uniF2 = new Float32Array(this._uniData2);
+    this._uniU2 = new Uint32Array(this._uniData2);
+    this.occlMetaBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    this.occlResetBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(this.occlResetBuf, 0, new Uint32Array([0, 0, 1, 1]));
+    this.pass2IndBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
+    this.fallbackHiZ = device.createTexture({ size: [1, 1, 1], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    device.queue.writeTexture({ texture: this.fallbackHiZ }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
+    this.fallbackHiZView = this.fallbackHiZ.createView();
+    this._hiZPipes = null;
+    this._hiZ = null;
+    this.hasPass2Pending = false;
+    this._lastFrustum = new Float32Array(24);
 
-    this.boundsBuf = this.visibleBuf = this.indirectArgsBuf = this.indirectResetBuf = this.batchOffsetBuf = null;
-    this.cullBg = this.drawBg = null;
+    this.boundsBuf = this.visibleBuf = this.occlSlotsBuf = this.indirectArgsBuf = this.indirectResetBuf = this.batchOffsetBuf = null;
+    this.cullBg = this.cullBgPass2 = this.drawBg = null;
     this._boundInstBuf = null;
-    this._boundDepthView = null;
+    this._boundHiZView = null;
     this.totalInstances = 0;
     this.batches = [];
     this.capInstances = 0;
@@ -248,10 +468,11 @@ export class InstanceCuller {
     const d = this.device, { STORAGE, INDIRECT, COPY_DST, COPY_SRC } = GPUBufferUsage;
     let rebind = instanceBuffer !== this._boundInstBuf;
     if (total > this.capInstances) {
-      this.boundsBuf?.destroy(); this.visibleBuf?.destroy();
+      this.boundsBuf?.destroy(); this.visibleBuf?.destroy(); this.occlSlotsBuf?.destroy();
       this.capInstances = Math.max(256, Math.ceil(total * 1.5));
       this.boundsBuf = d.createBuffer({ size: this.capInstances * 32, usage: STORAGE | COPY_DST });
       this.visibleBuf = d.createBuffer({ size: this.capInstances * 4, usage: STORAGE });
+      this.occlSlotsBuf = d.createBuffer({ size: this.capInstances * 4, usage: STORAGE });
       rebind = true;
     }
     if (eligible.length > this.capBatches) {
@@ -288,7 +509,8 @@ export class InstanceCuller {
     d.queue.writeBuffer(this.batchOffsetBuf, 0, batchOff);
     this._boundInstBuf = instanceBuffer;
     if (rebind) {
-      this._boundDepthView = null;
+      this._boundHiZView = null;
+      this.cullBg = this.cullBgPass2 = null;
       this.drawBg = d.createBindGroup({
         layout: this.drawBgl,
         entries: [
@@ -301,47 +523,192 @@ export class InstanceCuller {
     return true;
   }
 
-  /** Encode compute frustum + Hi-Z cull pass into `encoder`. */
-  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY) {
-    if (!this.totalInstances || !this.batches.length) return;
-    const dv = depthView ?? this.fallbackDepthView;
-    if (dv !== this._boundDepthView || !this.cullBg) {
-      this._boundDepthView = dv;
-      this.cullBg = this.device.createBindGroup({
-        layout: this.bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.uniformBuf } },
-          { binding: 1, resource: { buffer: this._boundInstBuf } },
-          { binding: 2, resource: { buffer: this.boundsBuf } },
-          { binding: 3, resource: { buffer: this.visibleBuf } },
-          { binding: 4, resource: { buffer: this.indirectArgsBuf } },
-          { binding: 5, resource: dv },
-        ],
-      });
+  _ensureHiZ(srcW, srcH, depthView) {
+    const d = this.device, C = GPUShaderStage.COMPUTE;
+    const { w, h, mips } = computeHzbDims(srcW, srcH);
+    if (!this._hiZPipes) {
+      const mkPipe = (sampleType, code, entryPoint) => {
+        const layout = d.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+            { binding: 1, visibility: C, texture: { sampleType, viewDimension: '2d' } },
+            { binding: 2, visibility: C, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
+            { binding: 3, visibility: C, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
+            { binding: 4, visibility: C, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
+            { binding: 5, visibility: C, storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' } },
+          ],
+        });
+        const pipeline = d.createComputePipeline({
+          layout: d.createPipelineLayout({ bindGroupLayouts: [layout] }),
+          compute: { module: d.createShaderModule({ code }), entryPoint },
+        });
+        return { layout, pipeline };
+      };
+      this._hiZPipes = {
+        wgDepth: mkPipe('depth', CULL_HIZ_WG_DEPTH_WGSL, 'cs_cull_hiz_depth'),
+        wgChain: mkPipe('unfilterable-float', CULL_HIZ_WG_CHAIN_WGSL, 'cs_cull_hiz_chain'),
+      };
     }
+    if (!this._hiZ || this._hiZ.w !== w || this._hiZ.h !== h || this._hiZ.srcW !== srcW || this._hiZ.srcH !== srcH) {
+      this._hiZ?.destroy();
+      const texture = d.createTexture({
+        size: [w, h, 1], mipLevelCount: mips, dimension: '2d', format: 'r32float',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+      });
+      const levels = Array.from({ length: mips }, (_, m) => texture.createView({ dimension: '2d', baseMipLevel: m, mipLevelCount: 1 }));
+      const passStarts = [];
+      for (let m = 0; m < mips; m += 4) passStarts.push(m);
+      const data = new Uint32Array(passStarts.length * 64);
+      passStarts.forEach((m, pi) => {
+        const cnt = Math.min(4, mips - m);
+        const sw = m === 0 ? srcW : Math.max(1, w >> (m - 1));
+        const sh = m === 0 ? srcH : Math.max(1, h >> (m - 1));
+        const dw = Math.max(1, w >> m), dh = Math.max(1, h >> m);
+        data.set([sw, sh, dw, dh, cnt, 0, 0, 0], pi * 64);
+      });
+      const sizes = d.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      d.queue.writeBuffer(sizes, 0, data);
+      const dummyTex = [0, 1, 2].map(() => d.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.STORAGE_BINDING }));
+      const dummyViews = dummyTex.map((t) => t.createView());
+      const buildBg = (pi, from) => {
+        const m = passStarts[pi];
+        const pipe = pi === 0 ? this._hiZPipes.wgDepth : this._hiZPipes.wgChain;
+        return d.createBindGroup({
+          layout: pipe.layout,
+          entries: [
+            { binding: 0, resource: { buffer: sizes, offset: pi * 256, size: 32 } },
+            { binding: 1, resource: from },
+            { binding: 2, resource: levels[m] },
+            { binding: 3, resource: m + 1 < mips ? levels[m + 1] : dummyViews[0] },
+            { binding: 4, resource: m + 2 < mips ? levels[m + 2] : dummyViews[1] },
+            { binding: 5, resource: m + 3 < mips ? levels[m + 3] : dummyViews[2] },
+          ],
+        });
+      };
+      this._hiZ = {
+        w, h, srcW, srcH, mips, passStarts, buildBg,
+        steps: passStarts.map((m, pi) => (pi === 0 ? null : buildBg(pi, levels[m - 1]))),
+        depth: null,
+        view: texture.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: mips }),
+        destroy() { texture.destroy(); sizes.destroy(); for (const dt of dummyTex) dt.destroy(); },
+      };
+      this._boundHiZView = null;
+    }
+    if (this._hiZ.depth !== depthView) {
+      this._hiZ.depth = depthView;
+      this._hiZ.steps[0] = this._hiZ.buildBg(0, depthView);
+    }
+    return this._hiZ;
+  }
+
+  _buildHiZ(encoder, depthView, width, height) {
+    const hz = this._ensureHiZ(width, height, depthView);
+    const hp = encoder.beginComputePass();
+    hz.passStarts.forEach((m, pi) => {
+      hp.setPipeline(pi === 0 ? this._hiZPipes.wgDepth.pipeline : this._hiZPipes.wgChain.pipeline);
+      hp.setBindGroup(0, hz.steps[pi]);
+      const dw = Math.max(1, hz.w >> m), dh = Math.max(1, hz.h >> m);
+      hp.dispatchWorkgroups(Math.ceil(dw / 16), Math.ceil(dh / 16), 1);
+    });
+    hp.end();
+    return hz;
+  }
+
+  _ensureCullBindGroups(hiZView) {
+    if (hiZView === this._boundHiZView && this.cullBg && this.cullBgPass2) return;
+    this._boundHiZView = hiZView;
+    const mk = (uBuf) => this.device.createBindGroup({
+      layout: this.bgl,
+      entries: [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 1, resource: { buffer: this._boundInstBuf } },
+        { binding: 2, resource: { buffer: this.boundsBuf } },
+        { binding: 3, resource: { buffer: this.visibleBuf } },
+        { binding: 4, resource: { buffer: this.indirectArgsBuf } },
+        { binding: 5, resource: { buffer: this.occlSlotsBuf } },
+        { binding: 6, resource: { buffer: this.occlMetaBuf } },
+        { binding: 7, resource: hiZView },
+      ],
+    });
+    this.cullBg = mk(this.uniformBuf);
+    this.cullBgPass2 = mk(this.uniformBufPass2);
+  }
+
+  /** Encode Pass-1 compute frustum + conservative HZB pyramid cull pass into `encoder`. */
+  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY, near = 0.05) {
+    this.hasPass2Pending = false;
+    if (!this.totalInstances || !this.batches.length) return;
+    const useHiZ = Boolean(hasHiZ && depthView);
+    const hz = useHiZ ? this._buildHiZ(encoder, depthView, width, height) : null;
+    this._ensureCullBindGroups(hz ? hz.view : this.fallbackHiZView);
+
+    this._lastFrustum.set(frustumPlanes);
     this._uniF.set(frustumPlanes, 0);
     this._uniF.set(prevViewProj, 24);
     this._uniU[40] = this.totalInstances;
-    this._uniU[41] = hasHiZ && depthView ? 1 : 0;
-    this._uniU[42] = width;
-    this._uniU[43] = height;
-    const cotHalf = 1 / Math.max(Math.tan((fovY || 0.84) * 0.5), 0.1);
-    this._uniF[44] = width; this._uniF[45] = height; this._uniF[46] = cotHalf; this._uniF[47] = 0;
+    this._uniU[41] = useHiZ ? 1 : 0;
+    this._uniU[42] = useHiZ ? 1 : 0; // twoPass: queue occluded instances for Pass-2 rescue
+    this._uniU[43] = 0;
+    this._uniF[44] = hz ? hz.w : 1;
+    this._uniF[45] = hz ? hz.h : 1;
+    this._uniF[46] = hz ? (hz.mips - 1) : 0;
+    this._uniF[47] = near || 0.05;
     this.device.queue.writeBuffer(this.uniformBuf, 0, this._uniData);
 
     encoder.copyBufferToBuffer(this.indirectResetBuf, 0, this.indirectArgsBuf, 0, this.batches.length * 20);
+    encoder.copyBufferToBuffer(this.occlResetBuf, 0, this.occlMetaBuf, 0, 16);
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.cullPipe);
     pass.setBindGroup(0, this.cullBg);
     pass.dispatchWorkgroups(Math.ceil(this.totalInstances / 64), 1, 1);
+    if (useHiZ) {
+      pass.setPipeline(this.prepPass2Pipe);
+      pass.setBindGroup(0, this.cullBg);
+      pass.dispatchWorkgroups(1, 1, 1);
+    }
     pass.end();
+    if (useHiZ) {
+      encoder.copyBufferToBuffer(this.occlMetaBuf, 4, this.pass2IndBuf, 0, 12);
+      this.hasPass2Pending = true;
+    }
+  }
+
+  /** Encode Pass-2 HZB rebuild from Pass-1 depth + disoccluded instance rescue into `encoder`. */
+  dispatchPass2(encoder, curViewProj, curDepthView, width, height, near = 0.05) {
+    this.hasPass2Pending = false;
+    if (!this.totalInstances || !this.batches.length || !curDepthView) return false;
+    const hz = this._buildHiZ(encoder, curDepthView, width, height);
+    this._ensureCullBindGroups(hz.view);
+
+    this._uniF2.set(this._lastFrustum, 0);
+    this._uniF2.set(curViewProj, 24);
+    this._uniU2[40] = this.totalInstances;
+    this._uniU2[41] = 1;
+    this._uniU2[42] = 0; // Pass 2 does not re-queue
+    this._uniU2[43] = 1;
+    this._uniF2[44] = hz.w;
+    this._uniF2[45] = hz.h;
+    this._uniF2[46] = hz.mips - 1;
+    this._uniF2[47] = near || 0.05;
+    this.device.queue.writeBuffer(this.uniformBufPass2, 0, this._uniData2);
+
+    encoder.copyBufferToBuffer(this.indirectResetBuf, 0, this.indirectArgsBuf, 0, this.batches.length * 20);
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.cullPass2Pipe);
+    pass.setBindGroup(0, this.cullBgPass2);
+    if (typeof pass.dispatchWorkgroupsIndirect === 'function') pass.dispatchWorkgroupsIndirect(this.pass2IndBuf, 0);
+    else pass.dispatchWorkgroups(Math.ceil(this.totalInstances / 64), 1, 1);
+    pass.end();
+    return true;
   }
 
   /** Encode indirect main opaque/cutout draw calls (with front-to-back sort under > 8 lights) plus non-culled items. */
-  drawMain(pass, { world, mainList, pipes, isDirect, depthWrite = true, useF2B = false, eye, rteOrigin, order, dists, consts, drawFallback }) {
+  drawMain(pass, { world, mainList, pipes, isDirect, depthWrite = true, onlyCulled = false, useF2B = false, eye, rteOrigin, order, dists, consts, drawFallback }) {
     const nonCulled = [];
-    const culledItems = new Set(this.batches.map((b) => b.item));
-    for (const it of mainList) if (!culledItems.has(it)) nonCulled.push(it);
+    if (!onlyCulled) {
+      const culledItems = new Set(this.batches.map((b) => b.item));
+      for (const it of mainList) if (!culledItems.has(it)) nonCulled.push(it);
+    }
     pass.setVertexBuffer(0, world.vertexBuffer);
     pass.setVertexBuffer(1, world.extraBuffer);
     pass.setIndexBuffer(world.indexBuffer, 'uint32');
@@ -410,7 +777,9 @@ export class InstanceCuller {
   destroy() {
     if (this.disposed) return;
     this.disposed = true;
-    for (const r of [this.uniformBuf, this.boundsBuf, this.visibleBuf, this.indirectArgsBuf, this.indirectResetBuf, this.batchOffsetBuf, this.fallbackDepth]) {
+    this._hiZ?.destroy();
+    this._hiZ = null;
+    for (const r of [this.uniformBuf, this.uniformBufPass2, this.occlMetaBuf, this.occlResetBuf, this.pass2IndBuf, this.boundsBuf, this.visibleBuf, this.occlSlotsBuf, this.indirectArgsBuf, this.indirectResetBuf, this.batchOffsetBuf, this.fallbackHiZ]) {
       try { r?.destroy(); } catch { /* went with the device */ }
     }
     this._drawPipes.clear();

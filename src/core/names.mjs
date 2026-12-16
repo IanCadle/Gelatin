@@ -8,15 +8,40 @@ export const ENVIRONMENT_KEYS = /* @__PURE__ */ new Set([
   'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes',
 ]);
 
-// ponytail: grows by one short string per distinct warning; cap it if a page ever makes millions of them.
-const warned = /* @__PURE__ */ new Set();
+/** Optional WebGPU Policy-R1 features probed on the adapter unless `forceBaseline` is set. */
+export const R1_FEATURES = /* @__PURE__ */ Object.freeze([
+  'texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc', 'subgroups', 'shader-f16', 'primitive-index',
+]);
+const GPU_LIMITS = /* @__PURE__ */ Object.freeze([
+  ['maxTextureArrayLayers', 256, 2048],
+  ['maxStorageBufferBindingSize', 134217728, 1073741824], ['maxBufferSize', 268435456, 2147483648],
+]);
+
+/** Build a WebGPU `requestDevice()` descriptor clamped to `adapter.limits` (or `{}` under `forceBaseline`). */
+export function buildGpuDeviceDesc(adapter, forceBaseline = false) {
+  if (forceBaseline || !adapter) return {};
+  const has = adapter.limits ?? {}, lim = {};
+  for (const [k, lo, hi] of GPU_LIMITS) if (has[k] > lo) lim[k] = Math.min(hi, has[k]);
+  const feat = R1_FEATURES.filter((f) => adapter.features?.has?.(f));
+  const desc = {};
+  if (Object.keys(lim).length) desc.requiredLimits = lim;
+  if (feat.length) desc.requiredFeatures = feat;
+  return desc;
+}
+
+/** Per-instance one-time warning emitter (bounded Set so distinct viewers never silence each other). */
+export function createWarnOnce(sink = null) {
+  const seen = new Set();
+  return (message) => {
+    if (seen.has(message)) return;
+    if (seen.size < 2048) seen.add(message);
+    if (typeof sink === 'function') sink(message);
+    else console?.warn?.(`[Gelatin] ${message}`);
+  };
+}
 
 /** Console warning with the engine prefix, printed once per distinct text. */
-export function warnOnce(message) {
-  if (warned.has(message)) return;
-  warned.add(message);
-  console?.warn?.(`[Gelatin] ${message}`);
-}
+export const warnOnce = /* @__PURE__ */ createWarnOnce();
 
 /**
  * Report a problem. `where` is normally the words a console warning starts with. A function there is called with (code, text)

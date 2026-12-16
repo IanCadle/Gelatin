@@ -127,7 +127,8 @@
     "llms-cookbook.txt",
     "AGENTS.md",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "NOTICE"
   ],
   "scripts": {
     "build:wasm": "node scripts/build-wasm.mjs",

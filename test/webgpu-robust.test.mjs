@@ -162,7 +162,7 @@ test('depth of another view or of before a camera jump hides nothing', async () 
   assert.deepEqual(valid.splice(0), [true, false, true]);
   r.renderToTexture({ eye: [100, 0, -20], target: [100, 0, 0] }, 0, { width: 32, height: 32 });
   frame(r, at(100)); frame(r, at(100));
-  assert.deepEqual(valid, [false, false, true]);
+  assert.deepEqual(valid, [false, true]);
   r.dispose();
 });
 

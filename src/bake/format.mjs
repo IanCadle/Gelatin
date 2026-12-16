@@ -457,9 +457,10 @@ export async function compressSectionBytes(rawBytes, codec, opts = {}) {
  * so truncated or zip-bombed untrusted `.g4pack` files fail deterministically without OOM.
  */
 export async function decompressSectionBytes(storedBytes, codec, expectedRawBytes, maxBytes = G4PACK_LIMITS.maxSectionBytes, opts = {}) {
-  if (expectedRawBytes > maxBytes) {
+  if (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes < 0 || expectedRawBytes > maxBytes) {
     throw new RangeError(`g4pack: section rawBytes (${expectedRawBytes}) exceeds limit (${maxBytes}).`);
   }
+  const bound = Math.min(maxBytes, expectedRawBytes);
   if (codec === G4PACK_COMPRESSION.NONE) {
     if (storedBytes.byteLength !== expectedRawBytes) {
       throw new RangeError(`g4pack: uncompressed section length mismatch (${storedBytes.byteLength} vs ${expectedRawBytes}).`);
@@ -476,8 +477,8 @@ export async function decompressSectionBytes(storedBytes, codec, expectedRawByte
     const zlib = await loadNodeZlib();
     if (zlib) {
       const buf = codec === G4PACK_COMPRESSION.GZIP
-        ? zlib.gunzipSync(storedBytes, { maxOutputLength: maxBytes })
-        : zlib.inflateRawSync(storedBytes, { maxOutputLength: maxBytes });
+        ? zlib.gunzipSync(storedBytes, { maxOutputLength: bound })
+        : zlib.inflateRawSync(storedBytes, { maxOutputLength: bound });
       // Copy into fresh 16-byte aligned ArrayBuffer if Node pooled Buffer has non-zero misaligned byteOffset.
       if ((buf.byteOffset & 15) === 0) {
         out = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -488,14 +489,14 @@ export async function decompressSectionBytes(storedBytes, codec, expectedRawByte
     }
   }
   if (!out && typeof DecompressionStream === 'function') {
-    out = await runWebStream(storedBytes, DecompressionStream, format, Math.min(maxBytes, expectedRawBytes));
+    out = await runWebStream(storedBytes, DecompressionStream, format, bound);
   }
   if (!out) {
     const zlib = await loadNodeZlib();
     if (zlib) {
       const buf = codec === G4PACK_COMPRESSION.GZIP
-        ? zlib.gunzipSync(storedBytes, { maxOutputLength: maxBytes })
-        : zlib.inflateRawSync(storedBytes, { maxOutputLength: maxBytes });
+        ? zlib.gunzipSync(storedBytes, { maxOutputLength: bound })
+        : zlib.inflateRawSync(storedBytes, { maxOutputLength: bound });
       out = new Uint8Array(buf.byteLength);
       out.set(buf);
     }

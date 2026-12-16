@@ -57,6 +57,7 @@ struct VisUniforms {
   dynOff: vec4u,    // x=instWordOff, y=prevInstWordOff, z=infoWordOff, w=matWordOff
   screen: vec4f,    // x=width, y=height, z=1/width, w=1/height
   cfg: vec4u,       // x=vizMode, y=useOwnMat, z=hasOwnTex, w=targetMatId
+  pass2Base: vec4u, // x=clusterBaseOffset (0 for Pass 1, pass1Count for Pass 2)
 };
 `;
 
@@ -148,7 +149,8 @@ struct VisRasterOut {
 
 @vertex fn vs_visbuf_raster(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VisRasterOut {
   var o: VisRasterOut;
-  let pair = visList[ii];
+  let slot = u_vis.pass2Base.x + ii;
+  let pair = visList[slot];
   let instW = u_vis.dynOff.x + pair.x * 24u;
   let descW = u_vis.geomOff.w + pair.y * 20u;
   let packedCnt = geomSlab[descW + 16u];
@@ -171,7 +173,7 @@ struct VisRasterOut {
   let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
   let wp = readMat4x3Pos(instW, readQuantPos(u_vis.geomOff.x, gv, qb.xyz, qb.w));
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
-  o.visId = ((ii + 1u) << 7u) | (triId & 0x7fu);
+  o.visId = ((slot + 1u) << 7u) | (triId & 0x7fu);
   return o;
 }
 
@@ -201,7 +203,8 @@ struct VisPrimOut {
 
 @vertex fn vs_visbuf_prim(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VisPrimOut {
   var o: VisPrimOut;
-  let pair = visList[ii];
+  let slot = u_vis.pass2Base.x + ii;
+  let pair = visList[slot];
   let instW = u_vis.dynOff.x + pair.x * 24u;
   let descW = u_vis.geomOff.w + pair.y * 20u;
   let packedCnt = geomSlab[descW + 16u];
@@ -224,7 +227,7 @@ struct VisPrimOut {
   let qb = readAssetQuantBounds(u_vis.dynOff.z, aIdx);
   let wp = readMat4x3Pos(instW, readQuantPos(u_vis.geomOff.x, gv, qb.xyz, qb.w));
   o.clip = u_frame.viewProj * vec4f(wp, 1.0);
-  o.clusterSlot = ii + 1u;
+  o.clusterSlot = slot + 1u;
   return o;
 }
 
@@ -604,6 +607,7 @@ export function createVisBufferController({
   getResources,
   getMaterialBins,
   getDrawParams,
+  onAfterPass1Depth = null,
 }) {
   const usePrimIndex = hasPrimitiveIndexFeature(device, renderer);
   const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F;
@@ -646,6 +650,8 @@ export function createVisBufferController({
   const resolveDirectSkyCode = fieldWgsl ? resolveDirectCode : VISBUF_RESOLVE_DIRECT_SKY_WGSL;
 
   const MAX_VIS_BINS = 64;
+  const PASS2_SLOT = MAX_VIS_BINS;
+  const VIS_UNI_BYTES = 80;
   let width = 0, height = 0;
   let visTex = null, visView = null;
   let visDepthTex = null, visDepthView = null;
@@ -655,12 +661,12 @@ export function createVisBufferController({
   let active = true;
   let disposed = false;
 
-  // Dynamic 256-byte-strided uniform buffer prevents multi-material bin overwrites & enables 0-alloc cached bind groups!
+  // Dynamic 256-byte-strided uniform buffer prevents multi-material bin overwrites (+ slot 64 for Pass-2 clusterBaseOffset!).
   const uniformBuf = device.createBuffer({
-    size: MAX_VIS_BINS * 256,
+    size: (MAX_VIS_BINS + 1) * 256,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const uniformU32 = new Uint32Array(MAX_VIS_BINS * 64);
+  const uniformU32 = new Uint32Array((MAX_VIS_BINS + 1) * 64);
   const uniformF32 = new Float32Array(uniformU32.buffer);
 
   const frameLayout = renderer?.getFrameGraphTargets?.()?.mainSceneBindGroupLayout ?? renderer?.getMainSceneBindGroupLayout?.() ?? null;
@@ -691,7 +697,13 @@ export function createVisBufferController({
         hitQueueMultiplier: swCfg.maxHitsMultiplier ?? swCfg.hitQueueMultiplier,
       });
       return swRasterizer;
-    }).catch(() => null);
+    }).catch((e) => {
+      swLoading = null;
+      const msg = `VisBuffer("${id}"): failed to load software micro-triangle rasterizer: ${e?.message ?? e}`;
+      if (typeof renderer?.opts?.onWarning === 'function') renderer.opts.onWarning({ code: 'visbuffer-sw-raster-load-failed', message: msg, error: e });
+      else console.warn(`[Gelatin] ${msg}`);
+      return null;
+    });
     return swLoading;
   };
   if (swRaster) ensureSwRaster();
@@ -850,13 +862,13 @@ export function createVisBufferController({
   // Depth-equal multi-pass binning is reserved strictly for custom multi-material `defineMaterial()` WGSL shaders.
   const needsBinnedResolve = (mats) => Boolean(fieldWgsl) && mats.length > 1;
 
-  let cachedRBg = null, cachedRKey = null;
+  let cachedRBg = null, cachedRBgPass2 = null, cachedRKey = null;
   let cachedCBg = null, cachedCKey = null;
   let cachedResBg = null, cachedResKey = null;
   let lastActiveVisList = null;
   let lastUniKey = '';
   const resetBindGroupCache = () => {
-    cachedRBg = cachedRKey = cachedCBg = cachedCKey = cachedResBg = cachedResKey = null;
+    cachedRBg = cachedRBgPass2 = cachedRKey = cachedCBg = cachedCKey = cachedResBg = cachedResKey = null;
     lastUniKey = '';
   };
 
@@ -917,8 +929,12 @@ export function createVisBufferController({
       uniformU32[o + 13] = p.useOwnMat ? 1 : 0;
       uniformU32[o + 14] = p.hasOwnTex ? 1 : 0;
       uniformU32[o + 15] = (bins[i] ?? 0) >>> 0;
+      uniformU32[o + 16] = 0; uniformU32[o + 17] = 0; uniformU32[o + 18] = 0; uniformU32[o + 19] = 0;
     }
     queue.writeBuffer(uniformBuf, 0, uniformU32, 0, n * 64);
+    // Mirror slot 0 into Pass-2 raster slot (pass2Base.x overwritten via GPU copyBufferToBuffer(drawIndirect, 4)!)
+    uniformU32.copyWithin(PASS2_SLOT * 64, 0, 20);
+    queue.writeBuffer(uniformBuf, PASS2_SLOT * 256, uniformU32, PASS2_SLOT * 64, 20);
   }
 
   // Do not force motion-vector / resolved-depth allocations on renderer: renderer enables them on-demand
@@ -986,21 +1002,37 @@ export function createVisBufferController({
     if (rasterPipe) pass.setPipeline?.(rasterPipe);
     if (!cachedRBg || cachedRKey[0] !== res.geomSlab || cachedRKey[1] !== res.dynSlab || cachedRKey[2] !== activeVisList) {
       cachedRKey = [res.geomSlab, res.dynSlab, activeVisList];
-      cachedRBg = device.createBindGroup({
+      const mkRBg = (off) => device.createBindGroup({
         layout: rasterLayout,
         entries: [
-          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 0, resource: { buffer: uniformBuf, offset: off, size: VIS_UNI_BYTES } },
           { binding: 1, resource: { buffer: res.geomSlab } },
           { binding: 2, resource: { buffer: res.dynSlab } },
           { binding: 3, resource: { buffer: activeVisList } },
         ],
       });
+      cachedRBg = mkRBg(0);
+      cachedRBgPass2 = mkRBg(PASS2_SLOT * 256);
     }
     const frameBg = targets.mainSceneBindGroup ?? ctx.mainSceneBindGroup ?? ctx.frameBindGroup;
     if (frameBg) pass.setBindGroup?.(0, frameBg);
     pass.setBindGroup?.(1, cachedRBg);
     pass.drawIndirect?.(activeDrawIndirect, 0);
     pass.end?.();
+
+    // True Two-Pass Hi-Z: Pass-1 visible clusters just wrote rasterDepthView -> rebuild HZB -> run Pass-2 cull -> rasterize rescued clusters!
+    if (!didSplit && rasterDepthView && typeof onAfterPass1Depth === 'function' && onAfterPass1Depth(encoder, rasterDepthView, tw, th)) {
+      encoder.copyBufferToBuffer?.(res.drawIndirect, 4, uniformBuf, PASS2_SLOT * 256 + 64, 4);
+      const pass2 = encoder.beginRenderPass({
+        colorAttachments: [{ view: visView, loadOp: 'load', storeOp: 'store' }],
+        depthStencilAttachment: { view: rasterDepthView, depthLoadOp: 'load', depthStoreOp: 'store' },
+      });
+      if (rasterPipe) pass2.setPipeline?.(rasterPipe);
+      if (frameBg) pass2.setBindGroup?.(0, frameBg);
+      pass2.setBindGroup?.(1, cachedRBgPass2);
+      pass2.drawIndirect?.(res.drawIndirect, 16);
+      pass2.end?.();
+    }
 
     // Hybrid SW micro-triangle compute rasterizer + 16x16 tile merge into the unified visTex + depthTex!
     if (swRasterizer && rasterDepthView && frameBuf && (didSplit || ctx.swClusterCount > 0 || ctx.indirectSwDispatch)) {
@@ -1040,7 +1072,7 @@ export function createVisBufferController({
       cachedResBg = device.createBindGroup({
         layout: resolveLayout,
         entries: [
-          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: VIS_UNI_BYTES } },
           { binding: 1, resource: { buffer: res.geomSlab } },
           { binding: 2, resource: { buffer: res.dynSlab } },
           { binding: 3, resource: { buffer: resolveVisList } },
@@ -1117,7 +1149,7 @@ export function createVisBufferController({
       cachedCBg = device.createBindGroup({
         layout: classifyLayout,
         entries: [
-          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: 64 } },
+          { binding: 0, resource: { buffer: uniformBuf, offset: 0, size: VIS_UNI_BYTES } },
           { binding: 1, resource: { buffer: res.dynSlab } },
           { binding: 2, resource: { buffer: resolveVisList } },
           { binding: 3, resource: visView },

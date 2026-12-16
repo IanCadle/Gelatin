@@ -313,6 +313,8 @@ export interface ViewerTelemetry {
   taa?: boolean;
   hdri?: boolean;
   shadowCascades?: number;
+  /** Count of WebGPU `uncapturederror` events observed on the active device. */
+  uncapturedErrors?: number;
   /** The software renderer draws at this size and stretches the picture. */
   renderWidth?: number;
   renderHeight?: number;
@@ -364,6 +366,8 @@ export interface MountViewerOptions {
   atmosphere?: 'planet' | 'legacy' | Record<string, unknown>;
   /** Hybrid compute software rasterization for micro-triangle meshlet clusters (`true`, `false`, or `'auto'`). */
   swRaster?: boolean | 'auto' | Record<string, unknown>;
+  /** Sector-quantized 64-bit floating-origin configuration for large worlds. */
+  floatingOrigin?: boolean | Record<string, unknown>;
   pbrTexSize?: 128 | 256 | 512 | 1024 | 2048;
   pbrLayers?: readonly (string | number)[];
   preserveDrawingBuffer?: boolean;
@@ -432,6 +436,7 @@ export interface ViewerHandle extends SceneEdits {
   setTAA(enabled: boolean): Promise<void>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   setShadows(enabled: boolean, strength?: number): Promise<void>;
+  setShadows(enabled: 'vsm' | Record<string, unknown>): Promise<unknown>;
   resetTAA(): void;
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
@@ -451,18 +456,18 @@ export interface ViewerHandle extends SceneEdits {
   /** Configure live 3-cascade GPU JONSWAP/TMA iFFT ocean simulation (WebGPU; resolves `null` on fallback backends). */
   setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
   /** Toggle toroidal cascaded DDGI global illumination (`'ddgi'` | `'off'` | options, WebGPU). */
-  setGI?(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null): Promise<unknown>;
+  setGI(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null, opts?: Record<string, unknown>): Promise<unknown>;
   /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config, WebGPU). */
-  setVsm?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setVsm(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
   /** Toggle Runtime Virtual Texturing (`true`/`false` or RVT config, WebGPU). */
-  setRvt?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setRvt(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
   /** Toggle orbital Hillaire planetary atmosphere (`true`/`false` or atmosphere parameters, WebGPU). */
-  setPlanetAtmosphere?(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setPlanetAtmosphere(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
   /** Bake a shore bathymetry distance/depth texture for breaking surf & shallow refraction (WebGPU; resolves `null` on fallbacks). */
   bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
   /** Return live GPU ocean spectrum/displacement/slope/foam/caustic/shore debug views (WebGPU; `null` on fallbacks). */
   getOceanDebugViews(): OceanDebugViews | null;
-  setAOVMode(mode: AOVModeName | number): void;
+  setAOVMode(mode: AOVModeName | number): boolean;
 
   pickAt(x: number, y: number, opts?: PickOptions): Promise<PickHit>;
 
@@ -549,13 +554,13 @@ export interface ViewerHandle extends SceneEdits {
   dispose(): void;
 }
 
-/** `<gelatin-viewer>` element. `src` is a scene or a planner document as `.json`, or a module that exports a scene. */
+/** `<gelatin-viewer>` element. `src` is a scene or a planner document as JSON/IR. */
 export interface GelatinViewerElement extends HTMLElement {
   readonly viewer: ViewerHandle | null;
   setScene(sceneOrFactory: SceneSource | Promise<SceneSource> | SceneFactory, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setCamera(pose: CameraPose, opts?: { immediate?: boolean; saveHome?: boolean }): CameraState | null;
-  setAOVMode(mode: AOVModeName | number): void;
+  setAOVMode(mode: AOVModeName | number): boolean;
   frame(what?: string | Bounds | RenderSceneInput | number | null, padding?: number): CameraState | null;
   capturePNG(opts?: CapturePngOptions): Promise<CapturedPng>;
 }

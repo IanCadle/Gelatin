@@ -201,10 +201,12 @@ export function renderHdrPath(r, c) {
     if (zCalls > 0) { prepassRan = true; calls += zCalls; }
   }
 
+  const wantCullPass2 = Boolean(useGpuCull && !msaa && r._culler?.hasPass2Pending);
+  if (r._aside) r._rttClobberedDepth = true;
   // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color!
   const solid = enc.beginRenderPass({
     colorAttachments: [msaa ? { view: rt.hmv, resolveTarget: captureOpq ? rt.ocv : rt.hv, clearValue, loadOp: 'clear', storeOp: 'discard' } : { view: rt.hv, clearValue, loadOp: 'clear', storeOp: 'store' }],
-    depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard' },
+    depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: prepassRan ? 'load' : 'clear', depthStoreOp: needsDepth || activeVis.length || wantCullPass2 ? 'store' : 'discard' },
   });
   solid.setBindGroup(0, bg.mainScene);
   if (useGpuCull) {
@@ -223,6 +225,18 @@ export function renderHdrPath(r, c) {
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++; }
   calls += drawCustom(solid, 'postOpaque', false);
   solid.end();
+
+  // True two-pass Hi-Z rescue for normal GPU-culled instances: rebuild HZB from Pass-1 depth, rescue disoccluded instances, draw into rt.hv + rt.dv!
+  if (wantCullPass2 && rt.dv) {
+    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, width, height, r._fF[55]);
+    const p2 = enc.beginRenderPass({
+      colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: { view: rt.dv, depthLoadOp: 'load', depthStoreOp: needsDepth || activeVis.length ? 'store' : 'discard' },
+    });
+    p2.setBindGroup(0, bg.mainScene);
+    calls += drawCulledMain(p2, false, true, true);
+    p2.end();
+  }
 
   // VisBuffer provider hooks (rasterPass/renderVisBuffer -> resolvePass/resolveShading for meshlet CLOD/VisBuffer).
   for (const vp of activeVis) {
@@ -243,10 +257,10 @@ export function renderHdrPath(r, c) {
       p.end();
     } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, size);
     r._depthInDv = false;
-    r._hasDepth = !viewport;
+    if (!r._aside) r._hasDepth = !viewport;
   } else if (needsDepth) {
     r._depthInDv = !msaa && Boolean(rt.dv);
-    r._hasDepth = !viewport;
+    if (!r._aside) r._hasDepth = !viewport;
   }
   if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, rt.odv ?? (!msaa ? rt.dv : null));
   if (captureOpq) {
@@ -317,7 +331,7 @@ export function renderHdrPath(r, c) {
         + r._fullscreen(enc, rt.ssrv, 'ssrBlr', bg.ssrBlur[1]);
     }
   }
-  if (r._ext) calls += r._ext.encode(enc, c.ctx);
+  if (r._ext && !r._aside) calls += r._ext.encode(enc, c.ctx);
   // G3 postProcess compute & render passes (after transparents/SSR, before TAA/bloom/AgX composite).
   calls += runStageComputes(r, enc, 'postProcess', c.ctx);
   calls += runPostRenderPasses(r, enc, c.ctx);

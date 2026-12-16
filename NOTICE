@@ -1,0 +1,48 @@
+@gelatin/engine — Third-Party Notices & Algorithm Attributions
+==============================================================
+
+Gelatin is licensed under the MIT License (see LICENSE).
+The codebase includes clean-room JavaScript, WGSL, and `#![no_std]` Rust/WASM
+implementations derived from or compatible with the following open-source
+projects, specifications, and published graphics algorithms:
+
+1. meshoptimizer (MIT License)
+   Copyright (c) 2016-2025 Arseny Kapoulkine
+   Used in: `crates/gelatin-meshlet`, `src/wasm/meshlet-js.mjs`, `src/meshlet/clod.mjs`,
+            `src/gltf/meshopt.mjs`
+   Scope: Cluster LOD (`clusterlod`) meshlet building, METIS-free cluster
+          partitioning, boundary-locked attribute-aware QEM simplification,
+          normal cones, and `EXT_meshopt_compression` / `KHR_meshopt_compression`
+          vertex/index/filter decoding formats.
+
+2. Basis Universal & KTX2 (Apache License 2.0)
+   Copyright (c) 2019-2025 Binomial LLC / Khronos Group Inc.
+   Used in: `src/gltf/ktx2.mjs`
+   Scope: KTX2 container parsing and Basis Universal UASTC / ETC1S
+          supercompressed texture transcoding/decoding compatibility.
+
+3. Intel XeGTAO (MIT License)
+   Copyright (c) 2021 Intel Corporation
+   Used in: `src/gpu/xegtao.mjs`
+   Scope: Ground Truth Ambient Occlusion (GTAO) horizon-search visibility
+          bitmask integration and edge-aware spatial denoising algorithm.
+
+4. Linearly Transformed Cosines (LTC) Polygonal Area Lights
+   Eric Heitz, Jonathan Dupuy, Stephen Hill, David Neubelt (SIGGRAPH 2016)
+   Used in: `src/gpu/ltc-decals.mjs`
+   Scope: Analytic GGX polygonal area-light irradiance approximation and
+          precomputed LTC inverse-matrix lookup tables.
+
+5. Khronos PBR Neutral Tone Mapping & glTF 2.0 Extensions (Apache License 2.0 / Khronos)
+   Copyright (c) Khronos Group Inc.
+   Used in: `src/gpu/shaders-post.mjs`, `src/gpu/pbr-include.mjs`, `src/gltf/`
+   Scope: Khronos PBR Neutral tone-mapping operator and glTF 2.0 / `KHR_materials_*`
+          physically based rendering material equations.
+
+6. Additional Published Graphics & Geometry Algorithms
+   - CWBVH (8-wide Compressed Wide BVH): Henri Ylitie, Tero Karras, Samuli Laine (HPG 2017)
+     (`crates/gelatin-bvh`, `src/wasm/bvh-js.mjs`)
+   - Rotation-Minimizing Frames (Double Reflection): Wenping Wang et al. (ACM TOG 2008)
+     (`src/geom/parametric.mjs`)
+   - Discrete Differential-Geometry Operators (Cotangent Curvature): Mark Meyer et al. (2003)
+     (`src/geom/derivatives.mjs`)

@@ -179,6 +179,8 @@ const MIME = {
   '.wasm': 'application/wasm', '.png': 'image/png', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary',
 };
 
+const LOCAL_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+
 /**
  * Serves the repository on 127.0.0.1. `pages` maps an address to text kept in memory, `folders` maps an address
  * prefix to another folder. Local benchmark pages may pass `coopCoep: true` (Policy R2) for ~5 us `performance.now()`.
@@ -198,13 +200,19 @@ export async function serve({ port = 0, pages = {}, folders = {}, coopCoep = fal
       res.end(body);
     };
     try {
+      // Strictly validate Host header against loopback origins to block DNS rebinding attacks.
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+      if (!LOCAL_HOST_RE.test(hostHeader)) {
+        return send(403, 'Forbidden: invalid Host header');
+      }
       const url = decodeURIComponent((req.url || '/').split('?')[0]);
       if (url === '/favicon.ico') return send(204, '');
       if (url === EMPTY) return send(200, '', MIME['.html']);
       if (pages[url] !== undefined) return send(200, pages[url], MIME[path.extname(url)] ?? MIME['.html']);
       const prefix = Object.keys(folders).find((p) => url.startsWith(p)) ?? '/', base = folders[prefix] ?? ROOT;
       let file = path.join(base, url === '/' ? 'examples/index.html' : url.slice(prefix.length));
-      if (path.relative(base, file).startsWith('..')) return send(403, 'Forbidden');
+      const rel = path.relative(base, file);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) return send(403, 'Forbidden');
       if (fs.statSync(file, { throwIfNoEntry: false })?.isDirectory()) file = path.join(file, 'index.html');
       if (!fs.existsSync(file)) return send(404, `Not found: ${url}`);
       return send(200, fs.readFileSync(file), MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream');

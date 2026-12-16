@@ -20,10 +20,12 @@ export const DAG_SLAB_BYTES_MOBILE = 128 * 1024 * 1024;  // 128 MiB/slab => 256 
 export const DAG_SLAB_BYTES_DESKTOP = 256 * 1024 * 1024; // 256 MiB/slab => 512 MiB pool
 export const DAG_DEFAULT_UPLOAD_BUDGET_BYTES = 4 * 1024 * 1024; // 4 MiB/frame DMA upload cap
 
-export const G4PK_MAGIC = 0x4b503447; // "G4PK" little-endian
+export const G4DG_MAGIC = 0x47443447; // "G4DG" little-endian (distinct from bake/format.mjs "G4PK" `53.03`)
+export const G4PK_MAGIC = G4DG_MAGIC; // Backwards-compat alias pointing to non-colliding "G4DG" magic
 export const G4PK_VERSION = 1;
 export const G4PK_HEADER_BYTES = 64;
 export const G4PK_TOC_ENTRY_BYTES = 24;
+export const G4DG_MAX_PAGES = 1 << 20; // 1,048,576 max pages (matches 20-bit localPageId encoding)
 
 export const G4PK_CODEC_RAW = 0;
 export const G4PK_CODEC_DEFLATE_RAW = 1;
@@ -192,7 +194,7 @@ export function packG4PackToc(entries, contentHashLo = 0, contentHashHi = 0) {
   const count = entries.length >>> 0;
   const buf = new ArrayBuffer(G4PK_HEADER_BYTES + count * G4PK_TOC_ENTRY_BYTES);
   const dv = new DataView(buf);
-  dv.setUint32(0, G4PK_MAGIC, true);
+  dv.setUint32(0, G4DG_MAGIC, true);
   dv.setUint32(4, G4PK_VERSION, true);
   dv.setUint32(8, count, true);
   dv.setUint32(12, G4PK_HEADER_BYTES, true); // tocOffset
@@ -218,18 +220,32 @@ export function packG4PackToc(entries, contentHashLo = 0, contentHashHi = 0) {
 export function parseG4PackToc(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (u8.byteLength < G4PK_HEADER_BYTES) {
-    throw new RangeError(`[dag-streamer] G4PK header truncated (${u8.byteLength} B < ${G4PK_HEADER_BYTES} B)`);
+    throw new RangeError(`[dag-streamer] G4DG header truncated (${u8.byteLength} B < ${G4PK_HEADER_BYTES} B)`);
   }
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const magic = dv.getUint32(0, true);
-  if (magic !== G4PK_MAGIC) {
-    throw new Error(`[dag-streamer] Invalid G4PK magic 0x${magic.toString(16)}`);
+  if (magic !== G4DG_MAGIC) {
+    throw new Error(`[dag-streamer] Invalid G4DG magic 0x${magic.toString(16)} (expected 0x${G4DG_MAGIC.toString(16)} "G4DG")`);
   }
   const version = dv.getUint32(4, true);
+  if (version !== G4PK_VERSION) {
+    throw new Error(`[dag-streamer] Unsupported G4DG version ${version} (expected ${G4PK_VERSION})`);
+  }
   const pageCount = dv.getUint32(8, true);
   const tocOffset = dv.getUint32(12, true);
   const contentHashLo = dv.getUint32(16, true);
   const contentHashHi = dv.getUint32(20, true);
+
+  if (tocOffset < G4PK_HEADER_BYTES || tocOffset > u8.byteLength) {
+    throw new RangeError(`[dag-streamer] Invalid G4DG tocOffset ${tocOffset} for buffer of ${u8.byteLength} B`);
+  }
+  if (pageCount > G4DG_MAX_PAGES) {
+    throw new RangeError(`[dag-streamer] G4DG pageCount ${pageCount} exceeds limit ${G4DG_MAX_PAGES}`);
+  }
+  const requiredBytes = tocOffset + pageCount * G4PK_TOC_ENTRY_BYTES;
+  if (!Number.isSafeInteger(requiredBytes) || requiredBytes > u8.byteLength) {
+    throw new RangeError(`[dag-streamer] G4DG TOC truncated (need ${requiredBytes} B for ${pageCount} pages, got ${u8.byteLength} B)`);
+  }
 
   const entries = new Array(pageCount);
   for (let i = 0; i < pageCount; i++) {

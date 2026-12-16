@@ -648,7 +648,7 @@ test('Wave 9 Battle Test C root fixes: grazing IBL energy conservation, dynamic 
   // 4. CLOD Hi-Z screen-edge clamp, conservative non-uniform cone culling & inner BVH Hi-Z test
   assert.ok(MESHLET_BVH_CULL_WGSL.includes('mn=clamp(mn,vec2f(0.0),vec2f(0.999999))'), 'isHiZOccluded clamps screen-edge bounds instead of aborting');
   assert.ok(MESHLET_BVH_CULL_WGSL.includes('dot(toC,mXNorm(inst,m.cone.xyz))>cw*ds+cR'), 'cone culling uses inverse-transpose mXNorm + conservative aspect widening');
-  assert.ok(MESHLET_BVH_CULL_WGSL.includes('if(isHiZOccluded(nC,nR)){aS(8u,1u);}'), 'inner BVH nodes perform Hi-Z occlusion culling');
+  assert.ok(MESHLET_BVH_CULL_WGSL.includes('if(isHiZOccluded(mXPos(inst,nd.sphere.xyz),nd.sphere.w*bS)){if(twoP&&!isP2){pushOccl(vec2u(ii,0x80000000u|ni));}aS(8u,1u);}'), 'inner BVH nodes perform Hi-Z occlusion culling and queue occluded subtrees for Pass-2 rescue');
 
   // 5. Single-batch 1,000-box scene (P-01/P-23) stays on fast GPURenderBundle + VisBuffer honors setAOVMode()
   install();

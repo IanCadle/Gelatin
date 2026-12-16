@@ -10,7 +10,7 @@
 import type {
   AreaLightDesc, AreaLightEntry, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, GelatinScene, GiVolumeDesc, MaterialInput, MeshData,
   NumericArray, PresetName, RenderLayer, ResolvedEnvironment, ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry,
-  SceneStyleInput, TextureInput, TransformInput, Vec3, Vec3Input,
+  SceneStyleInput, SunShadowBounds, TextureInput, TransformInput, Vec3, Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 import type {
@@ -18,6 +18,7 @@ import type {
   GPUComputePassEncoder, GPUComputePipeline, GPUDevice, GPUMultisampleState, GPUQueue, GPURenderPassEncoder, GPURenderPipeline, GPUSampler,
   GPUTexture, GPUTextureView, GPUVertexBufferLayout,
 } from './webgpu.js';
+import type { FloatingOrigin64 } from './world.js';
 
 export type AOVModeName =
   | 'beauty'
@@ -345,8 +346,12 @@ export interface WebGpuCinemaRendererOptions {
   ssgi?: boolean;
   ssr?: boolean;
   taa?: boolean;
-  shadows?: boolean;
+  shadows?: boolean | 'vsm' | Record<string, unknown>;
   contactShadows?: boolean;
+  /** Optional fixed world-space sun shadow volume (`SunShadowBounds`); `null` uses camera-fitted CSM. */
+  shadowBounds?: SunShadowBounds | null;
+  /** Automatically re-render sun shadows when the camera moves (default `true`). */
+  shadowAutoUpdate?: boolean;
   pbrTexSize?: 128 | 256 | 512 | 1024 | 2048;
   pbrLayers?: readonly (string | number)[];
   prewarmPipelines?: readonly string[];
@@ -359,7 +364,15 @@ export interface WebGpuCinemaRendererOptions {
   taau?: boolean | Record<string, unknown>;
   xegtao?: boolean | Record<string, unknown>;
   froxelFog?: boolean | Record<string, unknown>;
-  gi?: boolean | Record<string, unknown>;
+  gi?: 'ddgi' | 'off' | boolean | Record<string, unknown>;
+  /** Runtime Virtual Texturing (RVT) for large procedural terrain/world blending. */
+  rvt?: boolean | Record<string, unknown>;
+  /** Atmosphere backend (`'planet'` for orbital Hillaire multi-scattering atmosphere). */
+  atmosphere?: 'planet' | 'legacy' | Record<string, unknown>;
+  /** Hybrid compute software rasterization for micro-triangle meshlet clusters. */
+  swRaster?: boolean | 'auto' | Record<string, unknown>;
+  /** Sector-quantized 64-bit floating-origin configuration for large worlds. */
+  floatingOrigin?: boolean | Record<string, unknown>;
   pathTrace?: boolean | Record<string, unknown>;
   decals?: readonly DecalDesc[] | readonly DecalEntry[];
   areaLights?: readonly AreaLightDesc[] | readonly AreaLightEntry[];
@@ -448,6 +461,8 @@ export interface GpuTelemetry {
   hdri: boolean;
   shadowCascades: number;
   deviceLost: boolean;
+  /** Count of WebGPU `uncapturederror` events observed on the active device. */
+  uncapturedErrors: number;
 }
 
 export interface GpuBenchmarkResult {
@@ -774,7 +789,26 @@ export declare class WebGpuCinemaRenderer {
   setDoF(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
   setReflectionProbes(list: readonly Record<string, unknown>[] | null): Promise<unknown>;
   setStyle(style: SceneStyleInput | null): Promise<unknown>;
-  setGI(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
+  setGI(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null, opts?: Record<string, unknown>): Promise<unknown>;
+  /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config). */
+  setVsm(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Toggle Runtime Virtual Texturing (`true`/`false` or RVT config). */
+  setRvt(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Toggle orbital Hillaire planetary atmosphere (`true`/`false` or atmosphere parameters). */
+  setPlanetAtmosphere(opts?: boolean | Record<string, unknown> | null): Promise<unknown>;
+  /** Return the active 64-bit sector-quantized floating-origin controller. */
+  getFloatingOrigin(): FloatingOrigin64 | null;
+  /** Return active Huge Worlds v1.4 subsystem handles and enable flags. */
+  getWorldSubsystems(): {
+    ddgi: unknown;
+    vsm: unknown;
+    rvt: unknown;
+    planetAtmo: unknown;
+    ddgiActive: boolean;
+    vsmActive: boolean;
+    rvtActive: boolean;
+    planetAtmoActive: boolean;
+  };
   setOceanIfft(opts?: OceanIfftOptions | boolean | null): Promise<OceanIfftSimulation | null>;
   bakeShoreBathymetry(source: ShoreBathymetrySource, opts?: ShoreBathymetryOptions): Promise<ShoreBathymetryResult | null>;
   getOceanDebugViews(): OceanDebugViews | null;
@@ -833,3 +867,17 @@ export interface StudioHdriSettings {
 
 export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
 export declare const COMMON_WGSL: string;
+/** Policy R1 optional WebGPU features probed by `buildGpuDeviceDesc()`. */
+export declare const R1_FEATURES: readonly [
+  'texture-compression-bc',
+  'texture-compression-etc2',
+  'texture-compression-astc',
+  'subgroups',
+  'shader-f16',
+  'primitive-index',
+];
+/** Build a `GPUDeviceDescriptor` clamped to `adapter.limits` and Policy R1 features (or `{}` when `forceBaseline` is true). */
+export declare function buildGpuDeviceDesc(
+  adapter: GPUAdapter | null | undefined,
+  forceBaseline?: boolean,
+): { requiredLimits?: Record<string, number>; requiredFeatures?: string[] };

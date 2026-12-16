@@ -2,8 +2,8 @@
 // adapter/TBDR quality:'auto' tiering, Dynamic Resolution Scaling (DRS), optional reference grid,
 // inside-solid camera diagnostic warning, WebGL 2 permanent-TDR fallback, and `<gelatin-viewer>` element.
 import {
-  ANYTHING, computeBounds, didYouMean, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
-  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, timeOfDayPatch, transformBounds, vec3, warnOnce, warnUnknownKeys,
+  ANYTHING, computeBounds, createWarnOnce, didYouMean, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
+  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, timeOfDayPatch, transformBounds, vec3, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
@@ -135,8 +135,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const signal = opts.signal ?? null;
   if (signal?.aborted) throw makeAbortError(signal.reason);
 
-  const host = resolveContainer(container), warnings = [];
-  const note = (text) => { warnOnce(text); if (warnings.length < 50 && !warnings.includes(text)) warnings.push(text); };
+  const host = resolveContainer(container), warnings = [], warn = createWarnOnce();
+  const note = (text) => { warn(text); if (warnings.length < 50 && !warnings.includes(text)) warnings.push(text); };
   const checkKeys = (obj, keys, where, removed) => { warnUnknownKeys(obj, keys, (_code, text, key) => note(`${where}: "${key}" ${text}`), removed); };
   const read = (call, obj) => readOptions(obj, SETTINGS[call], call, null, note);
   const checkLights = (lights) => { if (Array.isArray(lights)) lights.forEach((light, i) => readLight(light, i, note)); else if (lights != null) note(`Lights must be a list, got ${typeof lights}.`); };
@@ -188,10 +188,13 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
           if (ownsCanvas) { const f = makeCanvas(host, opts.ariaLabel); f.width = canvas.width; f.height = canvas.height; canvas.replaceWith(f); canvas = f; }
           return canvas;
         },
-        commitFallback(gl) {
-          renderer?.dispose(); renderer = gl; backend = 'webgl2';
-          reattachCamera?.();
-          renderer.resize(...scaled(), size.dpr); renderer.setAOVMode(aov); renderer.setScene(scene);
+        swapRenderer(gl) {
+          const prevEnv = renderer?.environment, prevPose = camera.getCameraState(aspect());
+          renderer?.dispose(); renderer = gl; backend = 'webgl2'; reattachCamera?.();
+          return { prevEnv, prevPose, size, scaled: scaled(), aov, scene, liveLights, liveHdri };
+        },
+        finishFallback(prevPose) {
+          camera.setPose(prevPose, { immediate: true });
           note('WebGPU remained unavailable after recovery retries; switched automatically to WebGL 2.');
           dirty = true; opts.onBackendSelected?.(backend, handle.capabilities()); draw(); schedule();
         },
@@ -213,65 +216,24 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   if (isPlainInitScene) {
     try { preScene = readScene(sceneOrFactory); } catch { preScene = null; }
   }
-  const EARLY_R1_FEATURES = ['texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc', 'subgroups', 'shader-f16'];
-
   const make = {
     async webgpu() {
       if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('navigator.gpu missing');
-      // Overlap BOTH requestAdapter() AND requestDevice() with dynamic renderer chunk import (cuts ~30-45 ms off cold P-16a!).
-      const windows = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
-      const earlyGpu = !rendererOptions.gpu
-        ? navigator.gpu.requestAdapter(windows ? undefined : { powerPreference: rendererOptions.powerPreference ?? 'high-performance' })
-          .then((a) => a ?? (windows ? null : navigator.gpu.requestAdapter()))
-          .then(async (adapter) => {
-            if (!adapter) return null;
-            const has = adapter.limits ?? {}, requiredLimits = {};
-            for (const [k, standard, most] of [['maxTextureArrayLayers', 256, 2048], ['maxTextureDimension2D', 8192, 8192], ['maxStorageBufferBindingSize', 134217728, 1073741824], ['maxBufferSize', 268435456, 2147483648]]) {
-              if (has[k] > standard && most > standard) requiredLimits[k] = Math.min(most, has[k]);
-            }
-            const requiredFeatures = rendererOptions.forceBaseline ? [] : EARLY_R1_FEATURES.filter((f) => adapter.features?.has?.(f));
-            const desc = {};
-            if (Object.keys(requiredLimits).length) desc.requiredLimits = requiredLimits;
-            if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
-            try {
-              const device = await adapter.requestDevice(desc);
-              if (signal?.aborted) { try { device.destroy(); } catch { /* gone */ } return null; }
-              return { adapter, device, ownsDevice: true };
-            } catch {
-              return { adapter };
-            }
-          }).catch(() => null)
+      const win = navigator.userAgentData?.platform === 'Windows' || /Win/i.test(navigator.userAgent || '');
+      const earlyAdapter = !rendererOptions.gpu
+        ? navigator.gpu.requestAdapter(win ? undefined : { powerPreference: rendererOptions.powerPreference ?? 'high-performance' })
+          .then((a) => a ?? (win ? null : navigator.gpu.requestAdapter()))
+          .catch((err) => ({ earlyErr: err }))
         : null;
-      const [{ WebGpuCinemaRenderer }, gpuPair] = await Promise.all([import('../gpu/renderer.mjs'), earlyGpu]);
-      if (signal?.aborted) {
-        if (gpuPair?.ownsDevice) try { gpuPair.device?.destroy?.(); } catch { /* gone */ }
-        throw makeAbortError(signal.reason);
-      }
-      const initOpts = gpuPair && !rendererOptions.gpu ? { ...rendererOptions, gpu: gpuPair } : rendererOptions;
-      let r = new WebGpuCinemaRenderer(initOpts);
-      const info = await r.init(canvas);
-      if (requestedQuality === 'auto' && info?.adapterInfo) {
-        const refined = detectAutoQuality(info.adapterInfo);
-        if (refined !== quality) {
-          quality = refined; profile = PROFILES[quality];
-          if (opts.drs === undefined) drsEnabled = Boolean(profile.drs);
-          if (quality === 'mobile' && opts.msaa === undefined && opts.antialias === undefined && r.getMsaaCount() > 1) {
-            r.dispose();
-            r = new WebGpuCinemaRenderer({ ...rendererOptions, msaa: 1, ssao: true, ssgi: false, shadows: true, shadowSize: opts.shadowSize ?? 1024, pbrTexSize: opts.pbrTexSize ?? 512 });
-            await r.init(canvas);
-          }
-        }
-      }
-      if (preScene && !signal?.aborted) {
-        r.resize(size.backingW, size.backingH, size.dpr);
-        r.setAOVMode(aov);
-        try {
-          earlySceneReady = r.setScene(preScene);
-          if (opts.environment != null) r.setEnvironment(opts.environment);
-          earlySceneDone = true;
-        } catch (e) { earlySceneErr = e; }
-      }
-      return r;
+      const [{ WebGpuCinemaRenderer }, { initWebGpuRenderer }] = await Promise.all([import('../gpu/renderer.mjs'), viewerIo()]);
+      const res = await initWebGpuRenderer({
+        WebGpuCinemaRenderer, canvas, rendererOptions, signal, earlyAdapter, note, requestedQuality, quality, detectAutoQuality,
+        profiles: PROFILES, opts, preScene, size, aov, makeAbortError,
+      });
+      quality = res.quality; profile = res.profile;
+      if (opts.drs === undefined) drsEnabled = Boolean(profile.drs);
+      earlySceneReady = res.earlySceneReady; earlySceneDone = res.earlySceneDone; earlySceneErr = res.earlySceneErr;
+      return res.renderer;
     },
     async webgl2() {
       const r = new (await import('./webgl2.mjs')).WebGl2FallbackRenderer(canvas, { ...rendererOptions, ownsCanvas });
@@ -307,7 +269,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let picks = Promise.resolve(), resizeTimer = 0;
   let lastFrameEnd = 0;
   let flight = null;
-  let savedShadowStrength = null;
+  let savedShadowStrength = null, liveLights = null, liveHdri = null;
 
   const cancelFlight = () => {
     if (!flight) return;
@@ -489,7 +451,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
       checkEnvironment(loaded.environment);
       checkLights(loaded.lights);
-      scene = loaded;
+      scene = loaded; liveLights = null; liveHdri = null;
       const hasContent = scene.objects.length > 0 || scene.scatterLayers?.length > 0;
       if (opts.grid && !scene.objects.some((o) => o.id === '__gelatin_grid__')) {
         scene.objects.push((await viewerIo()).buildReferenceGrid(opts.grid));
@@ -521,10 +483,13 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return call('updateMaterial', false)(ref, patch);
     },
     updateLights(lights, changes) {
-      if (typeof lights === 'number') readLight(changes, lights, note); else checkLights(lights);
+      if (typeof lights === 'number') {
+        readLight(changes, lights, note);
+        if (changes && typeof changes === 'object') { (liveLights ??= [...(scene.lights ?? [])])[lights] = { ...(liveLights[lights] ?? {}), ...changes }; }
+      } else { checkLights(lights); if (Array.isArray(lights)) liveLights = lights; }
       return call('updateLights')(lights, changes);
     },
-    setLights(lights) { checkLights(lights); call('setLights')(lights); },
+    setLights(lights) { checkLights(lights); if (Array.isArray(lights)) liveLights = lights; call('setLights')(lights); },
 
     pickAt(x, y, settings) {
       const { space } = read('pickAt', settings);
@@ -544,35 +509,15 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     whenReady: later('whenReady'),
     whenTexturesReady: later('whenTexturesReady'),
     whenHdriReady: later('whenHdriReady', null),
-    setHDRI(source, settings) { return later('setHDRI', null)(source, read('setHDRI', settings)); },
+    setHDRI(source, settings) { const s = read('setHDRI', settings); liveHdri = source == null ? null : { source, settings: s }; return later('setHDRI', null)(source, s); },
     setTAA: later('setTAA'),
     setSSR: later('setSSR'),
     async setShadows(enabled, strength) {
-      if (disposed) return;
-      if (enabled === 'vsm' || (enabled && typeof enabled === 'object')) return later('setVsm', null)(enabled === 'vsm' ? true : enabled);
-      const on = Boolean(enabled);
-      if (!on && renderer.getWorldSubsystems?.()?.vsmActive) await renderer.setVsm?.(false);
-      if (typeof renderer.setShadows === 'function') {
-        dirty = true;
-        await renderer.setShadows(on, strength);
-        dirty = true;
-        return;
-      }
-      if (!on) {
-        const cur = renderer.environment?.shadowStrength;
-        if (typeof cur === 'number' && cur > 0.001) savedShadowStrength = cur;
-        renderer.setEnvironment({ shadowStrength: 0 });
-      } else {
-        if (opts.shadows === false) note('setShadows(true): shadows were disabled at mount; pass shadows: true to mountViewer() to enable shadow maps.');
-        const cur = renderer.environment?.shadowStrength;
-        const target = typeof strength === 'number' && Number.isFinite(strength)
-          ? Math.max(0, Math.min(1, strength))
-          : (savedShadowStrength && savedShadowStrength > 0.001 ? savedShadowStrength : (typeof cur === 'number' && cur > 0.001 ? cur : 1));
-        savedShadowStrength = target;
-        renderer.setEnvironment({ shadowStrength: target });
-      }
-      renderer.resetTAA?.();
-      dirty = true;
+      return (await viewerIo()).setViewerShadows({
+        isDisposed: () => disposed, renderer: () => renderer, setVsm: later('setVsm', null), note,
+        shadowsDisabledAtMount: opts.shadows === false, markDirty: () => { dirty = true; },
+        getSaved: () => savedShadowStrength, setSaved: (v) => { savedShadowStrength = v; },
+      }, enabled, strength);
     },
     resetTAA: call('resetTAA'),
     setEnvironment(env) { checkEnvironment(env); call('setEnvironment')(env); },
@@ -589,9 +534,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
-      if (!found) return;
+      if (!found) return false;
       aov = found; renderer.setAOVMode(aov); dirty = true;
       opts.onAovChange?.(aov);
+      return true;
     },
 
     drawLines(id, points, settings) {
@@ -780,7 +726,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     async capturePNG(settings) {
       const o = read('capturePNG', settings), { captureViewerPng } = await viewerIo();
       return captureViewerPng({
-        isDisposed: () => disposed, whenTexturesReady: () => renderer.whenTexturesReady(), commitResize,
+        isDisposed: () => disposed, whenTexturesReady: () => renderer.whenTexturesReady(), commitResize, note,
         size: () => size, aov: () => aov, readAov, cameraState: (asp) => camera.getCameraState(asp), backend: () => backend,
         resize: (w, h) => renderer.resize(w, h, size.dpr), restoreSize: () => renderer.resize(...scaled(), size.dpr),
         setAov: (m) => renderer.setAOVMode(m), render: (w, h) => render(w, h, true), whyNotDrawn,
@@ -795,7 +741,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       signal?.removeEventListener?.('abort', onAbort);
       if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
       clearTimeout(resizeTimer);
-      resizes?.disconnect(); visibility?.disconnect();
+      resizes?.disconnect(); visibility?.disconnect(); stopDpr();
       if (typeof window !== 'undefined') window.removeEventListener?.('resize', onResize);
       if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onPageShown);
       camera.dispose(); renderer.dispose();
@@ -817,7 +763,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   signal?.addEventListener?.('abort', onAbort, { once: true });
 
   const bindCanvasCamera = () => {
-    camera.dispose();
+    camera.detach();
     if (opts.interactive !== false) {
       camera.attach(canvas, {
         onChange() { dirty = true; },
@@ -853,8 +799,16 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
 
   const onPageShown = () => { pageShown = !document.hidden; wake(); };
-  let resizes = null, visibility = null;
+  let resizes = null, visibility = null, dprMq = null;
+  const stopDpr = () => { dprMq?.removeEventListener?.('change', onDpr); dprMq = null; };
+  const onDpr = () => { stopDpr(); if (disposed) return; commitResize(); wake(); watchDpr(); };
+  const watchDpr = () => {
+    if (disposed || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    dprMq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    dprMq?.addEventListener?.('change', onDpr, { once: true });
+  };
   if (typeof ResizeObserver !== 'undefined') { resizes = new ResizeObserver(onResize); resizes.observe(host); } else if (typeof window !== 'undefined') window.addEventListener?.('resize', onResize);
+  watchDpr();
   if (opts.pauseWhenHidden !== false) {
     if (typeof IntersectionObserver !== 'undefined') { visibility = new IntersectionObserver((seen) => { onScreen = seen[seen.length - 1]?.isIntersecting ?? true; wake(); }, { threshold: 0.01 }); visibility.observe(host); }
     if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', onPageShown);
@@ -882,8 +836,8 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
       constructor() {
         super();
         const sh = this.attachShadow({ mode: 'open' });
-        sh.innerHTML = `<style>:host{display:block;position:relative;width:100%;height:100%;min-height:200px;overflow:hidden;contain:layout style size;background:#0d1016}.stage{width:100%;height:100%;position:relative;outline:none}:host(:focus-within) .stage{outline:2px solid #58a6ff;outline-offset:-2px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}</style><div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
-        this._s = { v: null, ps: null, psOpts: undefined, psSeq: 0, psResolvers: [], pendingEnv: undefined, pendingCam: undefined, pendingAov: undefined, tk: 0, st: sh.querySelector('.stage'), lr: sh.querySelector('.sr-only') };
+        sh.innerHTML = `<div class="stage" part="stage" role="application" aria-roledescription="3D viewport" aria-label="Gelatin interactive 3D viewer"></div><div class="sr-only" aria-live="polite"></div>`;
+        this._s = { v: null, ps: null, psOpts: undefined, psSeq: 0, psResolvers: [], pendingEnv: undefined, pendingCam: undefined, pendingAov: undefined, tk: 0, sh, styled: false, st: sh.querySelector('.stage'), lr: sh.querySelector('.sr-only') };
       }
       get viewer() { return this._s.v; }
       async connectedCallback() {
@@ -902,7 +856,10 @@ export function defineGelatinElement(tagName = 'gelatin-viewer') {
       }
       setEnvironment(e) { if (this._s.v) this._s.v.setEnvironment(e); else this._s.pendingEnv = e; }
       setCamera(pose, opts) { if (this._s.v) return this._s.v.setCamera(pose, opts); this._s.pendingCam = { pose, opts }; return null; }
-      setAOVMode(m) { if (this._s.v) this._s.v.setAOVMode(m); else this._s.pendingAov = m; this.setAttribute('aov', String(m)); }
+      setAOVMode(m) {
+        if (this._s.v) { const ok = this._s.v.setAOVMode(m); if (ok) this.setAttribute('aov', String(m)); return ok; }
+        this._s.pendingAov = m; this.setAttribute('aov', String(m)); return true;
+      }
       frame(b, p) { return this._s.v?.frame(b, p) ?? null; }
       capturePNG(o) { return this._s.v ? this._s.v.capturePNG(o) : Promise.reject(new Error('[Gelatin] capturePNG: the <gelatin-viewer> is not ready; wait for "gelatin-ready".')); }
       disconnectedCallback() {

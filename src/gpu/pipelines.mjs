@@ -1,6 +1,6 @@
 // Every bind group layout and pipeline of the WebGPU renderer. Core pipelines live in shaders-core.mjs;
 // optional post-FX, water/glass, skinned/scatter/custom-field shaders are lazily dynamic-imported on demand.
-import { VERTEX_STRIDE_BYTES } from '../core/index.mjs';
+import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
 import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
@@ -53,12 +53,16 @@ const EXTRA_KEYS = new Set([
   'pScO', 'pScC', 'pScD', 'pScODirect', 'pScCDirect', 'pScDDirect', 'cull', 'cl', 'tileLights', 'zPreO', 'zPreOCW', 'zPreD', 'pk', 'pkCW', 'pkC', 'pkS', 'pkSCW', 'pkSC', 'pkScO', 'pkScC',
 ]);
 
-let postMod = null, postProm = null;
-let transMod = null, transProm = null;
-let extraMod = null, extraProm = null;
-const loadPost = () => postMod ? Promise.resolve(postMod) : (postProm ??= import('./post-shaders.mjs').then((m) => (postMod = m)));
-const loadTrans = () => transMod ? Promise.resolve(transMod) : (transProm ??= import('./trans-shaders.mjs').then((m) => (transMod = m)));
-const loadExtra = () => extraMod ? Promise.resolve(extraMod) : (extraProm ??= import('./extra-shaders.mjs').then((m) => (extraMod = m)));
+/** Retryable lazy chunk loader: clears cached promise on rejection so transient import errors recover (`32.09`). */
+export function createRetryableLoader(loadFn) {
+  let mod = null, prom = null;
+  return () => (mod ? Promise.resolve(mod) : (prom ??= Promise.resolve().then(loadFn).then((m) => (mod = m), (e) => { prom = null; throw e; })));
+}
+
+let postModCache = null, transModCache = null, extraModCache = null;
+const loadPost = /* @__PURE__ */ createRetryableLoader(() => import('./post-shaders.mjs').then((m) => (postModCache = m)));
+const loadTrans = /* @__PURE__ */ createRetryableLoader(() => import('./trans-shaders.mjs').then((m) => (transModCache = m)));
+const loadExtra = /* @__PURE__ */ createRetryableLoader(() => import('./extra-shaders.mjs').then((m) => (extraModCache = m)));
 
 function createLayouts(device) {
   const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F, C = GPUShaderStage.COMPUTE;
@@ -259,16 +263,25 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
       pkScC: rp(plPkSc, m.PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM }),
     });
   };
-  if (postMod) registerPost(postMod);
-  if (transMod) registerTrans(transMod);
-  if (extraMod) registerExtra(extraMod);
+  if (postModCache) registerPost(postModCache);
+  if (transModCache) registerTrans(transModCache);
+  if (extraModCache) registerExtra(extraModCache);
 
   return { described, registerPost, registerTrans, registerExtra };
 }
 
 /** Compile errors of `module` and of everything since the matching pushErrorScope, as one text, or null. */
-export async function shaderProblem(device, module) {
-  const [error, info] = await Promise.all([device.popErrorScope?.() ?? null, module?.getCompilationInfo?.().catch(() => null) ?? null]);
+export async function shaderProblem(device, module, onWarning = null) {
+  let infoErr = null;
+  const [error, info] = await Promise.all([
+    device.popErrorScope?.() ?? null,
+    module?.getCompilationInfo?.().catch((e) => { infoErr = e; return null; }) ?? null,
+  ]);
+  if (infoErr) {
+    const msg = `getCompilationInfo() failed: ${infoErr?.message ?? infoErr}`;
+    if (typeof onWarning === 'function') onWarning({ code: 'shader-compilation-info-failed', message: msg, error: infoErr });
+    else warnOnce(msg);
+  }
   const lines = (info?.messages ?? []).filter((m) => m.type === 'error').map((m) => `L${m.lineNum}:${m.linePos} ${m.message}`);
   return lines.length ? lines.join('; ') : error ? error.message || 'WGSL validation error' : null;
 }
@@ -292,7 +305,7 @@ export class Pipelines {
     const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl);
     this.described = built.described;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
-    this.ready = new Map(); this.building = new Map(); this._bgWarm = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0;
+    this.ready = new Map(); this.building = new Map(); this._bgWarm = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0; this.currentFrame = 0;
     this._nameIds = new Map(); this._nextId = 1;
     this._lastTrimmed = new Map();
     this._leanMods = new Map();
@@ -381,9 +394,9 @@ export class Pipelines {
     const own = this.ownerOf.get(k);
     if (own?.prep) await own.prep;
     if (this.described[k]) return true;
-    if (POST_KEYS.has(k)) { this._regPost(await loadPost()); return Boolean(this.described[k]); }
-    if (TRANS_KEYS.has(k)) { this._regTrans(await loadTrans()); return Boolean(this.described[k]); }
-    if (EXTRA_KEYS.has(k)) { this._regExtra(await loadExtra()); return Boolean(this.described[k]); }
+    if (POST_KEYS.has(k)) { this._regPost(postModCache = await loadPost()); return Boolean(this.described[k]); }
+    if (TRANS_KEYS.has(k)) { this._regTrans(transModCache = await loadTrans()); return Boolean(this.described[k]); }
+    if (EXTRA_KEYS.has(k)) { this._regExtra(extraModCache = await loadExtra()); return Boolean(this.described[k]); }
     return false;
   }
 
@@ -399,9 +412,10 @@ export class Pipelines {
           const made = await (compute ? this.device.createComputePipelineAsync(desc) : this.device.createRenderPipelineAsync(desc));
           this.ready.set(k, made); this.building.delete(k); this.onReady();
         })().catch(async (e) => {
-          // Stays in `building` so it is not retried every frame.
+          // Clear building entry on transient chunk load failure so retries succeed; keep broken compiled shaders latched.
+          if (!this.described[k]) this.building.delete(k);
           const own = this.ownerOf.get(k);
-          if (own) { await own.ready; own.fail(e.message); } else console.error(`[Gelatin] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
+          if (own) { await own.ready?.catch((err) => warnOnce(`Field shader "${k}" prep failed: ${err?.message ?? err}`)); own.fail(e.message); } else console.error(`[Gelatin] The shader "${k}" does not compile, so what it draws is left out: ${e.message}`);
           throw e;
         });
         this.building.set(k, p);
@@ -460,8 +474,20 @@ export class Pipelines {
     this._bgWarm.set(k, p);
   }
 
+  /** Touch custom field owner recency & currentFrame so active-frame pipelines are never evicted (`17.11`). */
+  _touchField(k) {
+    const own = this.ownerOf.get(k);
+    if (!own) return;
+    own.lastUsedFrame = this.currentFrame;
+    if (own.id && this.fields.has(own.id)) {
+      this.fields.delete(own.id);
+      this.fields.set(own.id, own);
+    }
+  }
+
   /** The pipeline called `k`, or null while it is on its way or when it is broken: leave the draw out then. */
   use(k) {
+    this._touchField(k);
     const key = this._key(k, this.traits);
     const exact = this.small.get(key);
     if (exact) return exact;
@@ -515,6 +541,7 @@ export class Pipelines {
 
   /** The pipeline called `k` for a step that no frame can do without. Compiled on the spot when it is not there yet. */
   get(k) {
+    this._touchField(k);
     const key = this._key(k, this.traits);
     const t = this.small.get(key);
     if (t) return t;
@@ -575,34 +602,43 @@ export class Pipelines {
     return p;
   }
 
-  /** Evict least-recently-used custom field pipeline entry when over cache capacity. */
+  /** Evict least-recently-used custom field pipeline entry not used in the current frame (`17.11`). */
   _evictLruField() {
-    if (this.fields.size < this.maxFieldPipelines) return;
-    const oldestKey = this.fields.keys().next().value;
-    if (oldestKey === undefined) return;
-    const entry = this.fields.get(oldestKey);
-    this.fields.delete(oldestKey);
-    if (entry?.variantKeys) {
-      for (const vk of entry.variantKeys) {
-        delete this.described[vk];
-        this.ready.delete(vk);
-        this.ownerOf.delete(vk);
-        this._lastTrimmed.delete(vk);
-        const nid = this._nameIds.get(vk);
-        if (nid !== undefined) {
-          const lo = nid * 8388608, hi = lo + 8388608;
-          for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
+    while (this.fields.size >= this.maxFieldPipelines) {
+      let victimKey;
+      for (const [k, entry] of this.fields) {
+        if (this.currentFrame <= 0 || (entry.lastUsedFrame ?? -1) < this.currentFrame) {
+          victimKey = k;
+          break;
+        }
+      }
+      if (victimKey === undefined) return false;
+      const entry = this.fields.get(victimKey);
+      this.fields.delete(victimKey);
+      if (entry?.variantKeys) {
+        for (const vk of entry.variantKeys) {
+          delete this.described[vk];
+          this.ready.delete(vk);
+          this.ownerOf.delete(vk);
+          this._lastTrimmed.delete(vk);
+          const nid = this._nameIds.get(vk);
+          if (nid !== undefined) {
+            const lo = nid * 8388608, hi = lo + 8388608;
+            for (const sk of [...this.small.keys()]) if (sk >= lo && sk < hi) this.small.delete(sk);
+          }
         }
       }
     }
+    return true;
   }
 
   /**
-   * A defineMaterial() shader for 'mesh', 'skinned' or 'scatter' with LRU cache eviction.
+   * A defineMaterial() shader for 'mesh', 'skinned' or 'scatter' with frame-safe LRU cache eviction.
    */
   field(graph, mode, label, onBroken) {
     const id = `${mode}:${graph.hash ?? graph.wgsl}`, known = this.fields.get(id);
     if (known) {
+      known.lastUsedFrame = this.currentFrame;
       // LRU touch: move to MRU end of Map
       this.fields.delete(id);
       this.fields.set(id, known);
@@ -611,7 +647,7 @@ export class Pipelines {
     this._evictLruField();
     const variantKeys = [];
     const made = {
-      broken: false, ready: null, prep: null, variantKeys,
+      id, lastUsedFrame: this.currentFrame, broken: false, ready: null, prep: null, variantKeys,
       name: (variant) => `${id} ${variant}`,
       fail(why) { if (made.broken) return; made.broken = true; console.error(`[Gelatin] The shader of material "${label}" does not compile, so it is drawn without it: ${why}`); onBroken(); },
     };
@@ -662,10 +698,10 @@ export class Pipelines {
       }
       return shaderProblem(d, module).then((why) => { if (why) made.fail(why); });
     };
-    if (extraMod) {
-      made.ready = buildFromMod(extraMod);
+    if (extraModCache) {
+      made.ready = buildFromMod(extraModCache);
     } else {
-      made.prep = loadExtra().then((m) => buildFromMod(m));
+      made.prep = loadExtra().then((m) => buildFromMod(extraModCache = m));
       made.ready = made.prep;
     }
     return made;

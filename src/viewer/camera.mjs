@@ -146,6 +146,8 @@ export class OrbitCameraController {
     this._pointerMovedDist = 0;
     this._dragButton = -1;
     this._listeners = [];
+    this._rect = null;
+    this._rectObserver = null;
     this._dirty = true;
 
     this._explicitReducedMotion = typeof opts.reducedMotion === 'boolean' ? opts.reducedMotion : null;
@@ -529,10 +531,19 @@ export class OrbitCameraController {
       target.addEventListener(type, fn, options);
       this._listeners.push({ target, type, fn, options });
     };
+    const invalidateRect = () => { this._rect = null; };
+    if (typeof ResizeObserver !== 'undefined') {
+      this._rectObserver = new ResizeObserver(invalidateRect);
+      this._rectObserver.observe(element);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      add(window, 'resize', invalidateRect);
+    }
 
     add(element, 'contextmenu', (e) => e.preventDefault());
 
     add(element, 'pointerdown', (e) => {
+      this._rect = element.getBoundingClientRect?.() ?? null;
       if (typeof element.focus === 'function') {
         element.focus({ preventScroll: true });
       }
@@ -561,7 +572,7 @@ export class OrbitCameraController {
       prev.y = e.clientY;
       this._pointerMovedDist += Math.hypot(dx, dy);
 
-      const rect = element.getBoundingClientRect?.() ?? { width: 800, height: 600 };
+      const rect = this._getRect() ?? { width: 800, height: 600 };
       const w = Math.max(1, rect.width);
       const h = Math.max(1, rect.height);
 
@@ -607,7 +618,7 @@ export class OrbitCameraController {
       }
 
       if (wasSingleClick && e.type === 'pointerup' && typeof this._callbacks.onClick === 'function') {
-        const rect = element.getBoundingClientRect?.() ?? { left: 0, top: 0, width: 1, height: 1 };
+        const rect = this._getRect() ?? { left: 0, top: 0, width: 1, height: 1 };
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         this._callbacks.onClick({ x, y, width: rect.width, height: rect.height, event: e });
@@ -680,7 +691,17 @@ export class OrbitCameraController {
     });
   }
 
+  _getRect() {
+    if (!this._rect && this._element?.getBoundingClientRect) {
+      this._rect = this._element.getBoundingClientRect();
+    }
+    return this._rect;
+  }
+
   detach() {
+    this._rectObserver?.disconnect();
+    this._rectObserver = null;
+    this._rect = null;
     for (const { target, type, fn, options } of this._listeners) {
       target.removeEventListener(type, fn, options);
     }

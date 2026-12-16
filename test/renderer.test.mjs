@@ -301,7 +301,7 @@ test('meshlets are drawn, cast shadows, are picked by name, and leave nothing be
   assert.deepEqual([hit.hit, hit.id, hit.runtimeId, hit.instanceIndex], [true, 'rock', 'rocks', 0]);
   rt.updateInstances(Array.from({ length: 900 }, (_, i) => ({ pos: [i, 0, 0] })));
   rt.setCastShadow(false); log.calls.length = 0; frame(r);
-  assert.equal(indirect().length, 1);
+  assert.equal(indirect().length, 2, 'Pass-1 main draw (@0) + Pass-2 Hi-Z rescue draw (@16)');
   assert.equal(r.isInShadowRange([60, 0, 0]), false);
   assert.equal((await rt.readStats()).totalClusters, 900 * ASSET.stats.totalMeshlets);
   rt.dispose(); await settle(r);

@@ -218,10 +218,15 @@ export function isHDR(bytes) {
   return s.startsWith('#?RADIANCE') || s.startsWith('#?RGBE');
 }
 
-export function parseHDR(input) {
+const DEFAULT_MAX_HDR_DIM = 8192;
+const DEFAULT_MAX_HDR_PIXELS = 67_108_864; // 8192 * 8192
+
+export function parseHDR(input, opts = {}) {
   const u8 = toU8(input);
   if (!isHDR(u8)) fail('magic');
 
+  const maxDim = opts?.maxDim ?? DEFAULT_MAX_HDR_DIM;
+  const maxPixels = opts?.maxPixels ?? DEFAULT_MAX_HDR_PIXELS;
   const len = u8.length;
   let pos = 0, exposure = 1, gamma = 1, blank = false, line;
   const nextLine = () => {
@@ -253,11 +258,18 @@ export function parseHDR(input) {
   const swapped = m[2] === 'X';
   const width = +(swapped ? m[3] : m[6]), height = +(swapped ? m[6] : m[3]);
   const flipX = (swapped ? m[1] : m[4]) === '-', flipY = (swapped ? m[4] : m[1]) === '+';
-  if (!(width > 0 && height > 0) || width > 32768 || height > 32768) fail('size');
+  const pixels = width * height;
+  if (!(width > 0 && height > 0) || width > maxDim || height > maxDim || !Number.isSafeInteger(pixels) || pixels > maxPixels) {
+    fail(`size (${width}x${height} exceeds limit ${maxDim} / ${maxPixels} px)`);
+  }
 
   const scanCount = swapped ? width : height, scanLen = swapped ? height : width;
+  // Minimum mathematically possible payload before allocating output Float32Array(width * height * 4)
+  const minBytesPerScan = scanLen > 127 ? 8 : 4;
+  if (len - pos < scanCount * minBytesPerScan) fail('EOF');
+
   const ch = [0, 1, 2, 3].map(() => new Uint8Array(scanLen));
-  const data = new Float32Array(width * height * 4);
+  const data = new Float32Array(pixels * 4);
 
   for (let sc = 0; sc < scanCount; sc++) {
     if (pos + 4 > len) fail('EOF');

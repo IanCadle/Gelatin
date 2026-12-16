@@ -8,7 +8,11 @@
 import { CWBVH_TRAVERSE_WGSL, traceSceneRayCpu } from './scene-buffers.mjs';
 
 export const PT_UNIFORM_BYTES = 144; // 9 x vec4
+export const PT_UNIFORM_STRIDE = 256; // WebGPU 1.0 minUniformBufferOffsetAlignment
 export const PT_PROBE_UNIFORM_BYTES = 1408; // 8 x vec4 + 16 x vec4u (64 scheduled probes) + 64 x vec4f (relocated offsets)
+export const PT_PROBE_UNIFORM_STRIDE = 1536; // 6 x 256 B aligned dynamic offset stride
+export const PT_MAX_SLICE_SLOTS = 64;
+export const PT_MAX_PROBE_SLOTS = 16;
 
 const TWO_PI = Math.PI * 2;
 const INV_PI = 1 / Math.PI;
@@ -850,6 +854,8 @@ export class BoundedPathTracer {
 
     this.uniformBuf = null;
     this.probeUniformBuf = null;
+    this._sliceUniformSlot = 0;
+    this._probeUniformSlot = 0;
     this.sceneBgl = this.stillBgl = this.probeBgl = null;
     this.stillPipe = this.probePipe = null;
     this.accumTex = null;
@@ -867,7 +873,7 @@ export class BoundedPathTracer {
 
     this.sceneBgl = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+        { binding: 0, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true } },
         { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
@@ -891,7 +897,7 @@ export class BoundedPathTracer {
         { binding: 0, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
         { binding: 1, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
         { binding: 2, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
-        { binding: 3, visibility: C, buffer: { type: 'uniform' } },
+        { binding: 3, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true } },
         { binding: 4, visibility: C, buffer: { type: 'storage' } },
       ],
     });
@@ -905,8 +911,10 @@ export class BoundedPathTracer {
       compute: { module: device.createShaderModule({ code: PATHTRACE_PROBES_WGSL }), entryPoint: 'cs_pathtrace_probes' },
     });
 
-    this.uniformBuf = device.createBuffer({ size: PT_UNIFORM_BYTES, usage: B.UNIFORM | B.COPY_DST });
-    this.probeUniformBuf = device.createBuffer({ size: PT_PROBE_UNIFORM_BYTES, usage: B.UNIFORM | B.COPY_DST });
+    this.uniformBuf = device.createBuffer({ size: PT_MAX_SLICE_SLOTS * PT_UNIFORM_STRIDE, usage: B.UNIFORM | B.COPY_DST });
+    this.probeUniformBuf = device.createBuffer({ size: PT_MAX_PROBE_SLOTS * PT_PROBE_UNIFORM_STRIDE, usage: B.UNIFORM | B.COPY_DST });
+    this._sliceUniformSlot = 0;
+    this._probeUniformSlot = 0;
     this.allocateAccumTargets(this.width, this.height);
 
     // Default 2x2 neutral studio HDRI until user provides one
@@ -1064,7 +1072,7 @@ export class BoundedPathTracer {
     const sceneBg = this.device.createBindGroup({
       layout: this.sceneBgl,
       entries: [
-        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 0, resource: { buffer: this.uniformBuf, offset: 0, size: PT_UNIFORM_BYTES } },
         { binding: 1, resource: { buffer: gpu.vertexBuffer } },
         { binding: 2, resource: { buffer: gpu.indexBuffer } },
         { binding: 3, resource: { buffer: gpu.materialBuffer } },
@@ -1094,23 +1102,24 @@ export class BoundedPathTracer {
       ],
     });
 
-    // Dispatch bounded tiles (single uniform write per tile or bounding box of current slice)
+    // Per-slice 256 B dynamic uniform slot prevents queue.writeBuffer overwrite races inside a shared encoder (`28.09`)!
     const first = batch.tiles[0];
     const last = batch.tiles[batch.tiles.length - 1];
     const rect = first && last && first.y === last.y
       ? { x: first.x, y: first.y, w: (last.x + last.w) - first.x, h: first.h }
       : first ?? { x: 0, y: 0, w: this.width, h: this.height };
-    this.device.queue.writeBuffer(this.uniformBuf, 0, this.packUniforms(camera, rect, batch.sampleIndex));
+    const sliceOffset = (this._sliceUniformSlot++ % PT_MAX_SLICE_SLOTS) * PT_UNIFORM_STRIDE;
+    this.device.queue.writeBuffer(this.uniformBuf, sliceOffset, this.packUniforms(camera, rect, batch.sampleIndex));
 
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.stillPipe);
-    pass.setBindGroup(0, sceneBg);
+    pass.setBindGroup(0, sceneBg, [sliceOffset]);
     pass.setBindGroup(1, stillBg);
     pass.dispatchWorkgroups(Math.ceil(rect.w / 8), Math.ceil(rect.h / 8), 1);
     pass.end();
 
     this.ping = dstIdx;
-    return { dispatchedTiles: batch.tiles.length, sampleIndex: batch.sampleIndex, completedSample: batch.completedSample, rect };
+    return { dispatchedTiles: batch.tiles.length, sampleIndex: batch.sampleIndex, completedSample: batch.completedSample, rect, uniformOffset: sliceOffset };
   }
 
   /** Dispatch probe-ray tracing into `outRayRadianceDistBuffer` for DDGI probe / lightmap baking.
@@ -1134,7 +1143,9 @@ export class BoundedPathTracer {
     const rot = opts.rayRotation ?? { row0: [1, 0, 0], row1: [0, 1, 0], row2: [0, 0, 1] };
     const useReloc = opts.useRelocation !== false && Boolean(ddgiGrid.probeStates) && probeCount <= 64;
 
-    this.device.queue.writeBuffer(this.uniformBuf, 0, this.packUniforms(null, { x: 0, y: 0, w: 1, h: 1 }, opts.frameSeed ?? 0));
+    const uniformOffset = (this._sliceUniformSlot++ % PT_MAX_SLICE_SLOTS) * PT_UNIFORM_STRIDE;
+    const probeOffset = (this._probeUniformSlot++ % PT_MAX_PROBE_SLOTS) * PT_PROBE_UNIFORM_STRIDE;
+    this.device.queue.writeBuffer(this.uniformBuf, uniformOffset, this.packUniforms(null, { x: 0, y: 0, w: 1, h: 1 }, opts.frameSeed ?? 0));
     const pAb = new ArrayBuffer(PT_PROBE_UNIFORM_BYTES);
     const pF = new Float32Array(pAb);
     const pU = new Uint32Array(pAb);
@@ -1163,12 +1174,12 @@ export class BoundedPathTracer {
         pF[dst + 3] = ddgiGrid.probeStates[ro + 3] ?? 0;
       }
     }
-    this.device.queue.writeBuffer(this.probeUniformBuf, 0, pAb);
+    this.device.queue.writeBuffer(this.probeUniformBuf, probeOffset, pAb);
 
     const sceneBg = this.device.createBindGroup({
       layout: this.sceneBgl,
       entries: [
-        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 0, resource: { buffer: this.uniformBuf, offset: 0, size: PT_UNIFORM_BYTES } },
         { binding: 1, resource: { buffer: gpu.vertexBuffer } },
         { binding: 2, resource: { buffer: gpu.indexBuffer } },
         { binding: 3, resource: { buffer: gpu.materialBuffer } },
@@ -1184,18 +1195,18 @@ export class BoundedPathTracer {
         { binding: 0, resource: this.hdriTex.createView() },
         { binding: 1, resource: this.hdriMarginalTex.createView() },
         { binding: 2, resource: this.hdriCondTex.createView() },
-        { binding: 3, resource: { buffer: this.probeUniformBuf } },
+        { binding: 3, resource: { buffer: this.probeUniformBuf, offset: 0, size: PT_PROBE_UNIFORM_BYTES } },
         { binding: 4, resource: { buffer: outRayRadianceDistBuffer } },
       ],
     });
 
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.probePipe);
-    pass.setBindGroup(0, sceneBg);
-    pass.setBindGroup(1, probeBg);
+    pass.setBindGroup(0, sceneBg, [uniformOffset]);
+    pass.setBindGroup(1, probeBg, [probeOffset]);
     pass.dispatchWorkgroups(Math.ceil(totalRays / 64), 1, 1);
     pass.end();
-    return { tracedRays: totalRays, rayRotation: rot, usedScheduledList: useScheduledList, usedRelocation: useReloc };
+    return { tracedRays: totalRays, rayRotation: rot, usedScheduledList: useScheduledList, usedRelocation: useReloc, uniformOffset, probeUniformOffset: probeOffset };
   }
 
   getAccumTexture() {

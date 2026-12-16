@@ -45,6 +45,15 @@ fn loadPos(vi:u32)->vec3f{let o=(u_rib.baseVertex+vi)*12u;return vec3f(verts[o],
   return vec4f(agx(i.color*max(u_frame.renderParams.x,0.05)),1.0);
 }`;
 
+const _bufIds = new WeakMap();
+let _nextBufId = 1;
+const bufId = (b) => {
+  if (!b || (typeof b !== 'object' && typeof b !== 'function')) return 0;
+  let id = _bufIds.get(b);
+  if (id === undefined) { id = _nextBufId++; _bufIds.set(b, id); }
+  return id;
+};
+
 export class RibbonLineDrawer {
   constructor(device, mainSceneLayout, msaa, swapFormat) {
     this.device = device;
@@ -102,7 +111,7 @@ export class RibbonLineDrawer {
     this._paramData[o + 3] = Math.max(100, Math.round(widthPx * 100));
     this.device.queue.writeBuffer(this.paramBuf, slot * 256, this._paramData, o, 4);
 
-    const key = `${world.instances.buffer}|${world.vertexBuffer}|${world.indexBuffer}`;
+    const key = `${bufId(world.instances.buffer)}|${bufId(world.vertexBuffer)}|${bufId(world.indexBuffer)}`;
     if (key !== this._boundKey) {
       this._boundKey = key;
       this._bgs.length = 0;

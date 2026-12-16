@@ -1,5 +1,6 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
 import { clamp, mat4, warnOnce } from '../core/index.mjs';
+import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 
@@ -15,6 +16,10 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   const [sun0, sun1] = r._sunMatrices;
   const sunMoved = Math.abs(sun[0] - r._lastSunDir[0]) > 1e-6 || Math.abs(sun[1] - r._lastSunDir[1]) > 1e-6 || Math.abs(sun[2] - r._lastSunDir[2]) > 1e-6;
   const cfgChanged = r._lastShadowBounds !== e.shadowBounds || r._lastShadowRange !== e.shadowRange;
+  if (r._aside && r._staticSunCount > 0 && !r._sunShadowInvalid && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
+    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
+    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+  }
   if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid
     && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
@@ -154,6 +159,7 @@ export function runStageComputes(r, enc, stage, baseCtx) {
   if (!computes.length) return 0;
   let count = 0;
   for (const c of computes) {
+    if (r._aside && !c.runInRtt) continue;
     if ((c.stage ?? 'preShadow') !== stage) continue;
     const own = makePassCtx(r, baseCtx, { resources: c.resources, pipeline: c.pipeline });
     c.beforeDispatch?.(own);
@@ -357,8 +363,13 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     }
   }
 
-  const main = r._camera, steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
+  const main = r._camera, savedTime = r._time, savedPrevTime = r._prevTime, savedPose = r._lastPose;
+  const savedHasDepth = r._hasDepth, savedSunInvalid = r._sunShadowInvalid, savedStaticSun = r._staticSunCount, savedSunDirty = r._sunShadowDirty;
+  const savedTaaReset = r._taaReset, savedTaaIndex = r._taaIndex;
+  const savedSun0 = r._sunMatrices[0].slice(), savedSun1 = r._sunMatrices[1].slice();
+  const steady = r._steadyViewProj.slice(), previous = r._prevViewProj?.slice() ?? null, prev64 = r._prevViewProj64?.slice() ?? null;
   r._aside = true;
+  r._rttClobberedDepth = false;
   try {
     r.render(renderCam, time, { force: true, viewport: [0, 0, ...size], targetTexture: to, targetFormat: fmt });
     if (mipLevelCount > 1) {
@@ -381,6 +392,7 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
       }
       d.queue.submit([enc.finish()]);
     }
+    if (main) { r._camera = main; r._writeFrame(main, savedTime, null); }
   } finally {
     r._aside = false;
     if (excludedRecs.length) {
@@ -388,9 +400,12 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
       w.instances.flush();
     }
     if (savedScatter) w.scatter = savedScatter;
+    r._camera = main; r._time = savedTime; r._prevTime = savedPrevTime; r._lastPose = savedPose;
+    r._steadyViewProj.set(steady); r._prevViewProj = previous; r._prevViewProj64 = prev64;
+    r._hasDepth = r._rttClobberedDepth ? false : savedHasDepth; r._rttClobberedDepth = false; r._sunShadowInvalid = savedSunInvalid; r._staticSunCount = savedStaticSun; r._sunShadowDirty = savedSunDirty;
+    r._taaReset = savedTaaReset; r._taaIndex = savedTaaIndex;
+    r._sunMatrices[0].set(savedSun0); r._sunMatrices[1].set(savedSun1);
   }
-  if (main) { r._camera = main; r._writeFrame(main, r._time, null); }
-  r._steadyViewProj.set(steady); r._prevViewProj = previous; r._prevViewProj64 = prev64; r._hasDepth = false; r.invalidateSunShadow();
   if (gpuTexture) {
     const view = to.createView({ baseMipLevel: 0, mipLevelCount });
     return { texture: to, view, width: size[0], height: size[1], format: fmt, mipLevelCount, dispose() { to.destroy(); } };
@@ -415,8 +430,9 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   const stage = kind === 'compute'
     ? (['preShadow', 'preOpaque', 'postOpaque', 'postProcess'].includes(desc.stage) ? desc.stage : 'preShadow')
     : (desc.stage === 'transparent' || desc.stage === 'postProcess' ? desc.stage : 'postOpaque');
-  let supportsDirect = kind === 'render' && stage === 'postOpaque' && !hasExec && Boolean(desc.directFragmentEntry || desc.directWgsl || desc.directPipeline);
-  if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
+  let supportsDirect = (kind === 'render' && stage === 'postOpaque' && !hasExec && Boolean(desc.directFragmentEntry || desc.directWgsl || desc.directPipeline))
+    || (kind === 'compute' && Boolean(desc.supportsDirect));
+  if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && !supportsDirect && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
   const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
   const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
   let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
@@ -473,7 +489,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   }
   const entry = {
     id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
-    needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity), execute: hasExec ? desc.execute : null,
+    needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity), runInRtt: Boolean(desc.runInRtt), execute: hasExec ? desc.execute : null,
     includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
     updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, shouldDispatch: desc.shouldDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
     resources,
@@ -544,6 +560,24 @@ function sleepBackoff(r, ms) {
   });
 }
 
+async function replayLiveState(r) {
+  const live = r._live;
+  if (!live || r.disposed || r.deviceLost) return;
+  const jobs = [];
+  if (live.gi) jobs.push(r.setGI(live.gi.mode, live.gi.opts));
+  if (live.vsm) jobs.push(r.setVsm(live.vsm));
+  if (live.rvt) jobs.push(r.setRvt(live.rvt));
+  if (live.planetAtmo) jobs.push(r.setPlanetAtmosphere(live.planetAtmo));
+  if (live.shoreMap || live.oceanIfft) {
+    jobs.push((async () => {
+      if (live.shoreMap) await r.bakeShoreBathymetry(live.shoreMap.source, live.shoreMap.opts);
+      if (live.oceanIfft) await r.setOceanIfft(live.oceanIfft);
+    })());
+  }
+  for (const [name, arg] of [...live.ext.entries()]) jobs.push(runExtOp(r, name, arg));
+  if (jobs.length) await Promise.all(jobs);
+}
+
 export async function runRecover(r, kinds) {
   const backoff = r.opts.recoveryBackoffMs;
   const delays = Array.isArray(backoff) && backoff.length ? backoff : DEFAULT_BACKOFF_MS;
@@ -554,14 +588,27 @@ export async function runRecover(r, kinds) {
     try {
       r.opts.gpu = null; r.deviceLost = false;
       const savedScene = r._pendingScene ?? r._world?.scene ?? { objects: [] };
+      const savedShadowBounds = [...r._shadowBounds.entries()];
       r._pendingScene = null;
       await r._boot();
+      for (const [k, fn] of savedShadowBounds) r._shadowBounds.set(k, fn);
+      const savedPasses = kinds.map((kind) => [kind, [...r._passes[kind].values()].map((p) => p.desc)]);
       r._world = r._makeWorld(savedScene);
       r._world.traits |= r._computeSceneTraits(r._world);
       r._pipes.traits = r._world.traits;
       r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
       const loading = r._sync(), hdri = r._loadHdri();
-      for (const kind of kinds) for (const { desc } of [...r._passes[kind].values()]) r._addPass(kind, desc);
+      await replayLiveState(r);
+      if (r.deviceLost || r.disposed) continue;
+      r._world.traits |= r._computeSceneTraits(r._world);
+      r._pipes.traits = r._world.traits;
+      r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
+      for (const [kind, descs] of savedPasses) {
+        for (const desc of descs) if (desc.id !== '__g4_planet_atmo_sky__') r._addPass(kind, desc);
+      }
+      r._ensureOptionalTargets();
+      r._writePost();
+      r._bind();
       await Promise.all([loading, hdri, r._loaded()]);
       if (r.deviceLost || r.disposed) continue;
       r.initialized = true;
@@ -739,11 +786,11 @@ export async function runLoadHdri(r, source, turn, device, hdriTraitBit) {
   }
 }
 
-export async function openGpuDevice(r, r1Features) {
+export async function openGpuDevice(r) {
   const given = r.opts.gpu ? await r.opts.gpu : null;
   if (given?.adapter && given?.device) {
     r.adapter = given.adapter; r.device = given.device; r._ownsDevice = Boolean(given.ownsDevice);
-    r._enabledFeatures = r1Features.filter((f) => r.device.features?.has?.(f));
+    r._enabledFeatures = r.opts.forceBaseline ? [] : R1_FEATURES.filter((f) => r.device.features?.has?.(f));
     return;
   }
   if (given?.adapter) r.adapter = given.adapter;
@@ -753,17 +800,104 @@ export async function openGpuDevice(r, r1Features) {
       ?? (windows ? null : await navigator.gpu.requestAdapter());
   }
   if (!r.adapter) throw new Error('No WebGPU adapter');
-  const has = r.adapter.limits ?? {}, requiredLimits = {};
-  for (const [name, standard, most] of [['maxTextureArrayLayers', 256, 2048], ['maxTextureDimension2D', 8192, 8192], ['maxStorageBufferBindingSize', 134217728, 1073741824], ['maxBufferSize', 268435456, 2147483648]]) {
-    if (has[name] > standard && most > standard) requiredLimits[name] = Math.min(most, has[name]);
-  }
-  const requiredFeatures = r.opts.forceBaseline ? [] : r1Features.filter((f) => r.adapter.features?.has?.(f));
-  const desc = {};
-  if (Object.keys(requiredLimits).length) desc.requiredLimits = requiredLimits;
-  if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
+  const desc = buildGpuDeviceDesc(r.adapter, Boolean(r.opts.forceBaseline));
   r.device = await r.adapter.requestDevice(desc);
-  r._enabledFeatures = requiredFeatures.filter((f) => r.device.features?.has?.(f));
+  r._enabledFeatures = (desc.requiredFeatures ?? []).filter((f) => r.device.features?.has?.(f));
   r._ownsDevice = true;
+}
+
+export function setupDeviceLifecycle(r, d) {
+  const ai = r.adapter?.info, infoStr = ai ? `${ai.vendor ?? ''} ${ai.architecture ?? ''} ${ai.device ?? ''} ${ai.description ?? ''}`.trim() : '';
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  r._isMobileTbdr = /mali|adreno|powervr|immortalis/i.test(infoStr) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  r._isTbdr = r._isMobileTbdr || /\bapple\b/i.test(infoStr) || (!infoStr && /Macintosh|Mac OS X/i.test(ua));
+  r._detachDeviceError?.();
+  const onUncaptured = (ev) => {
+    if (r.disposed || r.device !== d) return;
+    const err = ev?.error;
+    const msg = err?.message || String(err ?? 'Unknown WebGPU uncaptured error');
+    r._uncapturedErrors++;
+    r._lastUncapturedError = msg;
+    r._reportWarning('webgpu-uncaptured-error', msg, err);
+  };
+  d.addEventListener?.('uncapturederror', onUncaptured);
+  r._detachDeviceError = () => d.removeEventListener?.('uncapturederror', onUncaptured);
+  d.lost.then((info) => {
+    if (r.disposed || r.device !== d) return;
+    r.deviceLost = true; r.initialized = false; r._lostCount++;
+    console.warn('[Gelatin] WebGPU device lost:', info.reason, info.message);
+    r.opts.onDeviceLost?.(info);
+    if (r._world || r._info) {
+      r._recovery ??= r._recover().finally(() => { r._recovery = null; });
+    }
+  });
+}
+
+export function makeStubBakerOp(r, device) {
+  const reqSize = Number(r.opts.pbrTexSize) || 512;
+  let up = null;
+  const stub = {
+    isStub: true, albedoArray: null, normalArray: null, ormArray: null,
+    albedoView: r._plain.albedo.view, normalView: r._plain.normal.view, ormView: r._plain.orm.view,
+    layerCount: 0, mipCount: 1, size: reqSize, customLayerMap: new Map(),
+    bakeTimeMs: 0, totalInitMs: 0, _extCtx: null, _mipCtx: null, _mipUniformBuf: null,
+    ensureLayers(refs) {
+      if (r.disposed || r.device !== device) return Promise.resolve();
+      up ??= upgradeStubBaker(r, device, stub, refs).catch((e) => { up = null; throw e; });
+      return up.then(() => (stub.isStub ? undefined : stub.ensureLayers(refs)));
+    },
+    destroy() {
+      for (const x of [stub._extCtx?.wTex, stub._extCtx?.nTex, ...(stub._extCtx?.mipCtx?.dummies ?? [])]) { try { x?.destroy(); } catch { /* gone */ } }
+    },
+  };
+  return stub;
+}
+
+export function makeStubTexturesOp(r, device, baker, textureSlots) {
+  const pending = [];
+  let up = null;
+  const needsReal = (m) => m && (m.look.texture != null || textureSlots.some((k) => m.look[k] != null));
+  const stub = {
+    isStub: true, arrays: null, errors: [], ready: Promise.resolve(),
+    restart() { stub.errors = []; pending.length = 0; stub.ready = Promise.resolve(); },
+    detach() {},
+    views() { return { main: baker, ext: null }; },
+    dispose() { pending.length = 0; },
+    attach(mat, scene, again) { if (!needsReal(mat)) return; pending.push([mat, scene, again]); stub._upgrade(); },
+    place(materials) { return { replaced: false, changed: [], baked: materials.some(needsReal) ? stub._upgrade() : null }; },
+    _upgrade() {
+      if (up) return up;
+      up = upgradeStubTextures(r, device, baker, stub, pending, needsReal).catch((e) => { up = null; throw e; });
+      stub.ready = up.then(() => (r._textures && r._textures !== stub ? r._textures.ready : undefined));
+      return up;
+    },
+  };
+  return stub;
+}
+
+export function updateClusterZBounds(r, eyeRel, ahead, near, far, maxClusterLights, clusterCount) {
+  const ex = eyeRel[0], ey = eyeRel[1], ez = eyeRel[2];
+  const fx = ahead[0], fy = ahead[1], fz = ahead[2];
+  const fl = r._lightData, nL = Math.min(r._settings.lights.length, maxClusterLights);
+  let minZ = far, maxZ = near, hasDir = 0;
+  for (let i = 0; i < nL; i++) {
+    const o = i * 16, kind = fl[o + 15];
+    if (kind < 0.5) continue;
+    if (kind > 1.5) { hasDir = 1; continue; }
+    const rn = Math.max(fl[o + 3], 0.25);
+    const vz = (fl[o] - ex) * fx + (fl[o + 1] - ey) * fy + (fl[o + 2] - ez) * fz;
+    if (vz + rn <= near || vz - rn >= far) continue;
+    if (vz - rn < minZ) minZ = vz - rn;
+    if (vz + rn > maxZ) maxZ = vz + rn;
+  }
+  const zFar = hasDir ? far : (maxZ <= near ? Math.min(far, near * 4) : clamp(maxZ, Math.min(far, near * 8), far));
+  const zBias = Math.max(clamp(minZ, near, zFar * 0.5), Math.min(zFar * 0.05, 1.5));
+  const zScale = 31 / Math.log(Math.max(zFar / Math.max(zBias, 0.01), 1.001));
+  if (Math.abs(zBias - r._clusterZBias) > 1e-3 || Math.abs(zFar - r._clusterZFar) > 0.05 || hasDir !== r._clusterHasDir || r._frame === 0) {
+    r._clusterZBias = zBias; r._clusterZFar = zFar; r._clusterHasDir = hasDir;
+    r._clusterMetaF[0] = zBias; r._clusterMetaF[1] = zFar; r._clusterMetaF[2] = zScale; r._clusterMetaU[3] = hasDir;
+    r.device.queue.writeBuffer(r._clusterBuffer, clusterCount * 8, r._clusterMetaBuf);
+  }
 }
 
 export async function runWhenLoaded(r) {
@@ -825,7 +959,10 @@ export async function runDeferredExt(r, name, arg, warnOnceFn) {
   const active = Array.isArray(arg)
     ? arg.length > 0
     : (name === 'style' ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr')) : Boolean(arg));
-  if (!active) return r._ext ? r._ext.configure(name, arg) : null;
+  if (!active) {
+    r._live?.ext?.delete(name);
+    return r._ext ? r._ext.configure(name, arg) : null;
+  }
   if (!(arg && typeof arg === 'object' && !Array.isArray(arg) && (arg.preview || arg.instantiatePreview))) {
     warnOnceFn(`${EXT_LABELS[name] ?? name} is a preview/standalone module scheduled for live forward/post shader wiring in v1.2+ (no live render pass or GPU allocation is activated in v1.1).`);
     return null;
@@ -840,7 +977,7 @@ export function loadSkyBakerOp(r) {
     r._skyBaker = r._registerCache(new DynamicSkyBaker(d, r._frameBuffer));
     r._bind();
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin] Dynamic sky baker unavailable:', e?.message ?? e); });
+  }).catch((e) => { r._skyLoading = null; r._reportWarning('sky-baker-load-failed', e?.message ?? String(e), e); });
 }
 
 export function loadCullerOp(r) {
@@ -853,7 +990,7 @@ export function loadCullerOp(r) {
     }));
     if (r._world) r._world.cullDirty = true;
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin] Instance culler unavailable:', e?.message ?? e); });
+  }).catch((e) => { r._cullerLoading = null; r._reportWarning('instance-culler-load-failed', e?.message ?? String(e), e); });
 }
 
 export function loadRibbonsOp(r) {
@@ -863,11 +1000,18 @@ export function loadRibbonsOp(r) {
     r._ribbons = r._registerCache(new RibbonLineDrawer(d, r._pipes.layouts.mainScene, r._settings.msaa, r.swapFormat));
     r._invalidateBundles();
     r.opts.onNeedsFrame?.();
-  }).catch((e) => { console.warn('[Gelatin] Ribbon line drawer unavailable:', e?.message ?? e); });
+  }).catch((e) => { r._ribbonsLoading = null; r._reportWarning('ribbon-lines-load-failed', e?.message ?? String(e), e); });
 }
 
 export async function runExtOp(r, name, arg) {
   if (r.disposed) return null;
+  if (name !== 'pathTrace' && r._live?.ext) {
+    const active = Array.isArray(arg)
+      ? arg.length > 0
+      : (name === 'style' ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr')) : Boolean(arg));
+    if (active) r._live.ext.set(name, arg);
+    else r._live.ext.delete(name);
+  }
   r._extLoading ??= import('./phase3-ext.mjs').then(({ Phase3Extension }) => {
     if (r.disposed) return null;
     r._ext = r._registerCache(new Phase3Extension({
@@ -882,7 +1026,7 @@ export async function runExtOp(r, name, arg) {
       onNeedsFrame: () => r.opts.onNeedsFrame?.(),
     }));
     return r._ext;
-  });
+  }, (e) => { r._extLoading = null; r._reportWarning('phase3-ext-load-failed', e?.message ?? String(e), e); throw e; });
   const ext = await r._extLoading;
   return ext?.configure(name, arg) ?? null;
 }

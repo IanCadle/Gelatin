@@ -473,34 +473,111 @@ export function deriveBaseUrl(input) {
   return href.slice(0, Math.max(href.lastIndexOf('/'), href.lastIndexOf('\\')) + 1) || './';
 }
 
-export async function fetchExternalResourceBytes(uri, baseUrl) {
+const DEFAULT_MAX_EXTERNAL_BYTES = 256 * 1024 * 1024; // 256 MiB external glTF resource cap
+
+async function readResponseBytesBounded(res, label, maxBytes) {
+  const clHeader = res.headers?.get?.('content-length');
+  if (clHeader !== null && clHeader !== undefined && clHeader !== '') {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try { await res.body?.cancel?.(); } catch { /* already closed */ }
+      throw new RangeError(`External glTF resource "${label}" Content-Length (${declared}) exceeds limit (${maxBytes} bytes)`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += u8.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore cancel error */ }
+          throw new RangeError(`External glTF resource "${label}" exceeded limit (${maxBytes} bytes)`);
+        }
+        chunks.push(u8);
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch { /* ignore */ }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], off);
+      off += chunks[i].byteLength;
+    }
+    return out;
+  }
+  const u8 = new Uint8Array(await res.arrayBuffer());
+  if (u8.byteLength > maxBytes) {
+    throw new RangeError(`External glTF resource "${label}" (${u8.byteLength} bytes) exceeds limit (${maxBytes} bytes)`);
+  }
+  return u8;
+}
+
+export async function fetchExternalResourceBytes(uri, baseUrl, opts = {}) {
   if (typeof uri !== 'string' || uri.length === 0) return null;
+  const maxExternalBytes = opts?.maxExternalBytes ?? DEFAULT_MAX_EXTERNAL_BYTES;
+  const allowFileUris = opts?.allowFileUris === true;
+
   if (uri.startsWith('data:')) {
+    const comma = uri.indexOf(',');
+    if (comma !== -1) {
+      const header = uri.slice(5, comma);
+      const payloadLen = uri.length - comma - 1;
+      const minDecoded = /;base64$/i.test(header)
+        ? Math.floor(Math.max(0, payloadLen - 2) * 0.75)
+        : Math.floor(payloadLen / 3);
+      if (minDecoded > maxExternalBytes) {
+        throw new RangeError(`glTF data URI exceeds maxExternalBytes (${maxExternalBytes})`);
+      }
+    }
     const d = decodeDataUri(uri);
+    if (d.bytes.byteLength > maxExternalBytes) {
+      throw new RangeError(`glTF data URI (${d.bytes.byteLength} bytes) exceeds maxExternalBytes (${maxExternalBytes})`);
+    }
     return { bytes: d.bytes, mimeType: d.mimeType };
   }
 
   const isAbsoluteHttp = /^(https?:|blob:)/i.test(uri);
   const isFileUrl = /^file:/i.test(uri);
 
-  if (isFileUrl && isNodeRuntime()) {
+  if (isFileUrl) {
+    if (!allowFileUris) {
+      throw new Error(`Blocked file: URI in glTF external resource ("${uri}"). Pass opts.allowFileUris = true only for trusted local assets.`);
+    }
+    if (!isNodeRuntime()) return null;
     const fsSpec = 'node:fs/promises';
     const urlSpec = 'node:url';
-    const [{ readFile }, { fileURLToPath }] = await Promise.all([
+    const [{ readFile, stat }, { fileURLToPath }] = await Promise.all([
       import(/* @vite-ignore */ fsSpec),
       import(/* @vite-ignore */ urlSpec),
     ]);
-    const buf = await readFile(fileURLToPath(new URL(uri)));
-    return { bytes: toUint8View(buf), mimeType: detectImageMimeType(toUint8View(buf), uri, null) };
+    const filePath = fileURLToPath(new URL(uri));
+    const st = await stat(filePath);
+    if (st.size > maxExternalBytes) {
+      throw new RangeError(`External glTF file "${uri}" (${st.size} bytes) exceeds maxExternalBytes (${maxExternalBytes})`);
+    }
+    const buf = await readFile(filePath);
+    const u8 = toUint8View(buf);
+    return { bytes: u8, mimeType: detectImageMimeType(u8, uri, null) };
   }
 
   if (isAbsoluteHttp) {
     if (typeof fetch !== 'function') return null;
     const res = await fetch(uri);
     if (!res.ok) throw new Error(`Failed to fetch external glTF resource "${uri}" (${res.status})`);
-    const u8 = new Uint8Array(await res.arrayBuffer());
+    const u8 = await readResponseBytesBounded(res, uri, maxExternalBytes);
     const ct = res.headers?.get?.('content-type')?.split(';')[0]?.trim() || null;
     return { bytes: u8, mimeType: ct || detectImageMimeType(u8, uri, null) };
+  }
+
+  // Block unexpected explicit URI schemes (e.g. javascript:, ftp:, data-like variants)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(uri)) {
+    throw new Error(`Blocked unsupported URI scheme in glTF external resource: "${uri}"`);
   }
 
   if (typeof baseUrl !== 'string') return null;
@@ -512,7 +589,7 @@ export async function fetchExternalResourceBytes(uri, baseUrl) {
     const fsSpec = 'node:fs/promises';
     const pathSpec = 'node:path';
     const urlSpec = 'node:url';
-    const [{ readFile }, pathMod] = await Promise.all([
+    const [{ readFile, realpath, stat }, pathMod] = await Promise.all([
       import(/* @vite-ignore */ fsSpec),
       import(/* @vite-ignore */ pathSpec),
     ]);
@@ -521,8 +598,32 @@ export async function fetchExternalResourceBytes(uri, baseUrl) {
       const { fileURLToPath } = await import(/* @vite-ignore */ urlSpec);
       baseDir = fileURLToPath(new URL(baseUrl));
     }
-    const targetPath = pathMod.resolve(baseDir, decodeURIComponent(uri));
-    const buf = await readFile(targetPath);
+    let decodedUri;
+    try {
+      decodedUri = decodeURIComponent(uri);
+    } catch {
+      throw new Error(`Invalid percent-encoding in glTF external resource URI: "${uri}"`);
+    }
+    if (decodedUri.includes('\0') || pathMod.isAbsolute(decodedUri) || /^[a-zA-Z]:/.test(decodedUri) || /^[\\/]/.test(decodedUri)) {
+      throw new Error(`Blocked absolute or invalid glTF external resource path: "${uri}"`);
+    }
+    const rootDir = pathMod.resolve(baseDir);
+    const targetPath = pathMod.resolve(rootDir, decodedUri);
+    const lexRel = pathMod.relative(rootDir, targetPath);
+    if (lexRel === '' || lexRel.startsWith('..') || pathMod.isAbsolute(lexRel)) {
+      throw new Error(`Blocked glTF external resource path escape outside baseDir: "${uri}"`);
+    }
+    // Canonical realpath root confinement defeats symlinks pointing outside baseDir
+    const [realRoot, realTarget] = await Promise.all([realpath(rootDir), realpath(targetPath)]);
+    const realRel = pathMod.relative(realRoot, realTarget);
+    if (realRel === '' || realRel.startsWith('..') || pathMod.isAbsolute(realRel)) {
+      throw new Error(`Blocked glTF external resource symlink escape outside baseDir: "${uri}"`);
+    }
+    const st = await stat(realTarget);
+    if (st.size > maxExternalBytes) {
+      throw new RangeError(`External glTF resource "${uri}" (${st.size} bytes) exceeds maxExternalBytes (${maxExternalBytes})`);
+    }
+    const buf = await readFile(realTarget);
     const u8 = toUint8View(buf);
     return { bytes: u8, mimeType: detectImageMimeType(u8, uri, null) };
   }
@@ -535,9 +636,12 @@ export async function fetchExternalResourceBytes(uri, baseUrl) {
       // Relative or non-standard baseUrl; concatenate directly.
       resolvedUrl = baseUrl.endsWith('/') ? `${baseUrl}${uri}` : `${baseUrl}/${uri}`;
     }
+    if (/^file:/i.test(resolvedUrl) && !allowFileUris) {
+      throw new Error(`Blocked file: URI in glTF external resource ("${resolvedUrl}")`);
+    }
     const res = await fetch(resolvedUrl);
     if (!res.ok) throw new Error(`Failed to fetch external glTF resource "${resolvedUrl}" (${res.status})`);
-    const u8 = new Uint8Array(await res.arrayBuffer());
+    const u8 = await readResponseBytesBounded(res, resolvedUrl, maxExternalBytes);
     const ct = res.headers?.get?.('content-type')?.split(';')[0]?.trim() || null;
     return { bytes: u8, mimeType: ct || detectImageMimeType(u8, uri, null) };
   }

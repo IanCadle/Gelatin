@@ -86,40 +86,83 @@ export function computeSmoothNormals(pos, indices, vCount) {
   return out;
 }
 
+export const CLOD_CACHE_SCHEMA_VERSION = 2;
+export const CLOD_CACHE_STORAGE_NAME = 'gelatin-clod-v2';
+
 /**
- * Deterministic 128-bit FNV-1a content hash for mesh geometry + CLOD build options (OPFS/IDB cache key).
+ * Deterministic 128-bit full-span FNV/xxh-mixed content hash for mesh geometry + CLOD build options
+ * (hashes every word + trailing bytes, `targetReduction`, schema version, and backend key).
  */
 export function computeMeshContentHash(mesh, opts = {}) {
   const pos = mesh?.positions;
   const idx = mesh?.indices;
   const nrm = mesh?.normals;
   const uvs = mesh?.uvs;
-  const mix = (h, v) => Math.imul(h ^ (v >>> 0), 16777619) >>> 0;
-  let h0 = 2166136261 >>> 0, h1 = 0x811c9dc5 >>> 0, h2 = 0x9e3779b9 >>> 0, h3 = 0x85ebca6b >>> 0;
+  const attrs = mesh?.attrs?.length ? mesh.attrs : (mesh?.attributes?.length ? mesh.attributes : null);
+  let h0 = 0x811c9dc5 >>> 0, h1 = 0x9e3779b1 >>> 0, h2 = 0x85ebca77 >>> 0, h3 = 0xc2b2ae3d >>> 0;
   const feedU32 = (v) => {
-    h0 = mix(h0, v);
-    h1 = mix(h1, (v >>> 11) ^ (v << 21));
-    h2 = mix(h2, v ^ 0x5bd1e995);
-    h3 = mix(h3, (v >>> 7) + h0);
+    v >>>= 0;
+    h0 = Math.imul(h0 ^ v, 0x01000193) >>> 0;
+    h1 = Math.imul(h1 ^ ((v << 7) | (v >>> 25)), 0x85ebca6b) >>> 0;
+    h2 = Math.imul(h2 ^ ((v << 13) | (v >>> 19)), 0xc2b2ae35) >>> 0;
+    h3 = Math.imul(h3 ^ ((v << 19) | (v >>> 13)), 0x27d4eb2f) >>> 0;
+  };
+  const feedStr = (s) => {
+    feedU32(s.length);
+    for (let i = 0; i < s.length; i++) feedU32(s.charCodeAt(i));
   };
   const feedArr = (arr) => {
     if (!arr || !arr.byteLength) { feedU32(0); return; }
-    const u32 = new Uint32Array(arr.buffer, arr.byteOffset, arr.byteLength >>> 2);
-    feedU32(u32.length);
-    const step = u32.length > 4096 ? Math.max(1, (u32.length / 2048) | 0) : 1;
-    for (let i = 0; i < u32.length; i += step) feedU32(u32[i]);
-    if (u32.length > 0) feedU32(u32[u32.length - 1]);
+    const byteLen = arr.byteLength;
+    feedU32(byteLen);
+    const words = byteLen >>> 2;
+    if ((arr.byteOffset & 3) === 0) {
+      const u32 = new Uint32Array(arr.buffer, arr.byteOffset, words);
+      for (let i = 0; i < words; i++) {
+        const w = u32[i];
+        h0 = Math.imul(h0 ^ w, 0x01000193) >>> 0;
+        h1 = Math.imul(h1 ^ ((w << 5) | (w >>> 27)), 0x85ebca6b) >>> 0;
+        h2 = Math.imul(h2 ^ ((w << 11) | (w >>> 21)), 0xc2b2ae35) >>> 0;
+        h3 = Math.imul(h3 ^ ((w << 17) | (w >>> 15)), 0x27d4eb2f) >>> 0;
+      }
+    } else {
+      const u8 = new Uint8Array(arr.buffer, arr.byteOffset, byteLen);
+      for (let i = 0; i < words * 4; i += 4) {
+        const w = (u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24)) >>> 0;
+        feedU32(w);
+      }
+    }
+    const rem = byteLen & 3;
+    if (rem > 0) {
+      const u8 = new Uint8Array(arr.buffer, arr.byteOffset + words * 4, rem);
+      let tail = 0;
+      for (let i = 0; i < rem; i++) tail |= u8[i] << (i * 8);
+      feedU32(tail);
+    }
   };
-  feedArr(pos instanceof Float32Array ? pos : (pos ? Float32Array.from(pos) : null));
-  feedArr(idx instanceof Uint32Array ? idx : (idx ? Uint32Array.from(idx) : null));
-  feedArr(nrm instanceof Float32Array ? nrm : null);
-  feedArr(uvs instanceof Float32Array ? uvs : null);
+  const asF32 = (a) => (!a ? null : (a instanceof Float32Array ? a : Float32Array.from(a)));
+  const asU32 = (a) => (!a ? null : (a instanceof Uint32Array ? a : Uint32Array.from(a)));
+
+  feedU32(CLOD_CACHE_SCHEMA_VERSION);
+  feedArr(asF32(pos));
+  feedArr(asU32(idx));
+  feedArr(asF32(nrm));
+  feedArr(asF32(uvs));
+  feedArr(asF32(attrs));
   feedU32((opts.maxTrisPerMeshlet ?? 64) | 0);
   feedU32((opts.maxVertsPerMeshlet ?? 64) | 0);
   feedU32((opts.maxLodLevels ?? (opts.autoLodLevels === false ? 6 : 16)) | 0);
   feedU32(opts.autoLodLevels === false ? 0 : 1);
-  feedU32(Math.round((opts.coneWeight ?? 0.5) * 1000));
-  feedU32(Math.round((opts.attrWeight ?? 0.5) * 1000));
+  feedU32(Math.round((opts.targetReduction ?? 0.5) * 10000));
+  feedU32(Math.round((opts.coneWeight ?? 0.5) * 10000));
+  feedU32(Math.round((opts.attrWeight ?? 0.5) * 10000));
+  feedStr(String(opts.backend ?? (opts.forceJs ? 'js' : 'wasm')));
+  // Final avalanche across lanes
+  h0 ^= h2 >>> 16; h1 ^= h3 >>> 16; h2 ^= h0 >>> 16; h3 ^= h1 >>> 16;
+  h0 = Math.imul(h0 ^ (h0 >>> 15), 0x85ebca6b) >>> 0;
+  h1 = Math.imul(h1 ^ (h1 >>> 15), 0xc2b2ae35) >>> 0;
+  h2 = Math.imul(h2 ^ (h2 >>> 15), 0x27d4eb2f) >>> 0;
+  h3 = Math.imul(h3 ^ (h3 >>> 15), 0x01000193) >>> 0;
   return [h0, h1, h2, h3].map((v) => v.toString(16).padStart(8, '0')).join('');
 }
 
@@ -647,12 +690,12 @@ export function buildClodHierarchy(mesh, settings = {}) {
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
   const sanitized = sanitizeMeshInputs(mesh);
-  const contentHash = computeMeshContentHash(mesh, opts);
 
   const dagOpts = { maxVerts, maxTris, coneWeight, attrWeight };
   const wasmBuild = opts.forceJs
     ? null
     : (getMeshletDagWasm() ?? (_wasmMod?.isWasmLoaded?.()?.meshlet ? _wasmMod.buildMeshletDagWasm : null));
+  const contentHash = computeMeshContentHash(mesh, { ...opts, backend: wasmBuild ? 'wasm' : 'js' });
   const dag = wasmBuild
     ? wasmBuild(
         { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
@@ -669,10 +712,33 @@ export function buildClodHierarchy(mesh, settings = {}) {
 
 const MEMORY_CACHE = new Map();
 const MAX_MEM_CACHE = 16;
+const CLOD_BLOB_MAGIC = 0x4734434c; // 'G4CL'
+const CLOD_BLOB_HEADER_BYTES = 16;  // magic(4) + version(4) + metaLen(4) + crc32(4)
+const CLOD_MAX_META_BYTES = 65536;
+const CLOD_MAX_ARRAY_WORDS = 64_000_000;
 
-function serializeClodCacheBlob(dag) {
+let _clodCrcTable = null;
+function clodCrc32WithZeroedSlot(bytes, zeroStart, zeroEnd) {
+  if (!_clodCrcTable) {
+    _clodCrcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      _clodCrcTable[i] = c >>> 0;
+    }
+  }
+  const t = _clodCrcTable;
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = (i >= zeroStart && i < zeroEnd) ? 0 : bytes[i];
+    c = t[(c ^ b) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function serializeClodCacheBlob(dag) {
   const meta = JSON.stringify({
-    v: 1,
+    v: CLOD_CACHE_SCHEMA_VERSION,
     buildBackend: dag.buildBackend ?? (dag.backend === 'wasm' ? 'wasm' : 'js'),
     boundsMin: dag.boundsMin,
     boundsExtent: dag.boundsExtent,
@@ -691,61 +757,91 @@ function serializeClodCacheBlob(dag) {
   });
   const metaBytes = new TextEncoder().encode(meta);
   const metaPad = (metaBytes.byteLength + 3) & ~3;
-  const totalBytes = 8 + metaPad
+  const totalBytes = CLOD_BLOB_HEADER_BYTES + metaPad
     + dag.quantVerts.byteLength + dag.meshletVerts.byteLength
     + dag.meshletTris.byteLength + dag.descriptors.byteLength + dag.bvhNodes.byteLength;
   const out = new Uint8Array(totalBytes);
   const dv = new DataView(out.buffer);
-  dv.setUint32(0, 0x4734434c, true); // 'G4CL'
-  dv.setUint32(4, metaBytes.byteLength, true);
-  out.set(metaBytes, 8);
-  let off = 8 + metaPad;
+  dv.setUint32(0, CLOD_BLOB_MAGIC, true);
+  dv.setUint32(4, CLOD_CACHE_SCHEMA_VERSION, true);
+  dv.setUint32(8, metaBytes.byteLength, true);
+  dv.setUint32(12, 0, true);
+  out.set(metaBytes, CLOD_BLOB_HEADER_BYTES);
+  let off = CLOD_BLOB_HEADER_BYTES + metaPad;
   for (const arr of [dag.quantVerts, dag.meshletVerts, dag.meshletTris, dag.descriptors, dag.bvhNodes]) {
     out.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), off);
     off += arr.byteLength;
   }
+  dv.setUint32(12, clodCrc32WithZeroedSlot(out, 12, 16), true);
   return out;
 }
 
-function deserializeClodCacheBlob(bytes) {
-  if (!bytes || bytes.byteLength < 12) return null;
-  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-  if (dv.getUint32(0, true) !== 0x4734434c) return null;
-  const metaLen = dv.getUint32(4, true);
-  if (8 + metaLen > u8.byteLength) return null;
-  const meta = JSON.parse(new TextDecoder().decode(u8.subarray(8, 8 + metaLen)));
-  const metaPad = (metaLen + 3) & ~3;
-  let off = 8 + metaPad;
-  const take = (len) => {
-    const slice = u8.slice(off, off + len * 4);
-    off += len * 4;
-    return new Uint32Array(slice.buffer);
-  };
-  const quantVerts = take(meta.qLen);
-  const meshletVerts = take(meta.mvLen);
-  const meshletTris = take(meta.mtLen);
-  const descriptors = take(meta.dLen);
-  const bvhNodes = take(meta.bLen);
-  return {
-    backend: 'cache',
-    buildBackend: meta.buildBackend ?? 'js',
-    boundsMin: meta.boundsMin,
-    boundsExtent: meta.boundsExtent,
-    clusterCount: meta.clusterCount,
-    groupCount: meta.groupCount,
-    bvhNodeCount: meta.bvhNodeCount,
-    vertexCount: meta.vertexCount,
-    lodLevels: meta.lodLevels,
-    leafCount: meta.leafCount,
-    coneCullRatio: meta.coneCullRatio,
-    quantVerts,
-    meshletVerts,
-    meshletTris,
-    descriptors,
-    descriptorsF32: new Float32Array(descriptors.buffer, descriptors.byteOffset, descriptors.length),
-    bvhNodes,
-  };
+export function deserializeClodCacheBlob(bytes) {
+  try {
+    if (!bytes || bytes.byteLength < CLOD_BLOB_HEADER_BYTES) return null;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    if (dv.getUint32(0, true) !== CLOD_BLOB_MAGIC) return null;
+    if (dv.getUint32(4, true) !== CLOD_CACHE_SCHEMA_VERSION) return null;
+    const metaLen = dv.getUint32(8, true);
+    const storedCrc = dv.getUint32(12, true);
+    if (metaLen === 0 || metaLen > CLOD_MAX_META_BYTES) return null;
+    const metaPad = (metaLen + 3) & ~3;
+    if (CLOD_BLOB_HEADER_BYTES + metaPad > u8.byteLength) return null;
+
+    if (clodCrc32WithZeroedSlot(u8, 12, 16) !== storedCrc) return null;
+
+    const meta = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(u8.subarray(CLOD_BLOB_HEADER_BYTES, CLOD_BLOB_HEADER_BYTES + metaLen)));
+    if (!meta || typeof meta !== 'object' || meta.v !== CLOD_CACHE_SCHEMA_VERSION) return null;
+
+    const isSafeLen = (n) => Number.isInteger(n) && n >= 0 && n <= CLOD_MAX_ARRAY_WORDS;
+    const { qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels } = meta;
+    if (![qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels].every(isSafeLen)) {
+      return null;
+    }
+    if (!Array.isArray(meta.boundsMin) || meta.boundsMin.length !== 3 || !meta.boundsMin.every(Number.isFinite)) return null;
+    if (!Number.isFinite(meta.boundsExtent) || meta.boundsExtent <= 0) return null;
+    if (dLen !== clusterCount * MESHLET_DESC_WORDS || bLen !== bvhNodeCount * MESHLET_BVH_WORDS || qLen !== vertexCount * 4) {
+      return null;
+    }
+
+    const payloadBytes = (qLen + mvLen + mtLen + dLen + bLen) * 4;
+    if (CLOD_BLOB_HEADER_BYTES + metaPad + payloadBytes !== u8.byteLength) return null;
+
+    let off = CLOD_BLOB_HEADER_BYTES + metaPad;
+    const take = (len) => {
+      const byteLen = len * 4;
+      const slice = u8.slice(off, off + byteLen);
+      off += byteLen;
+      return new Uint32Array(slice.buffer);
+    };
+    const quantVerts = take(qLen);
+    const meshletVerts = take(mvLen);
+    const meshletTris = take(mtLen);
+    const descriptors = take(dLen);
+    const bvhNodes = take(bLen);
+    return {
+      backend: 'cache',
+      buildBackend: meta.buildBackend ?? 'js',
+      boundsMin: meta.boundsMin,
+      boundsExtent: meta.boundsExtent,
+      clusterCount,
+      groupCount,
+      bvhNodeCount,
+      vertexCount,
+      lodLevels,
+      leafCount: meta.leafCount,
+      coneCullRatio: meta.coneCullRatio,
+      quantVerts,
+      meshletVerts,
+      meshletTris,
+      descriptors,
+      descriptorsF32: new Float32Array(descriptors.buffer, descriptors.byteOffset, descriptors.length),
+      bvhNodes,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -757,7 +853,7 @@ export async function openMeshletCache(opts = {}) {
   if (typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function') {
     try {
       const root = await navigator.storage.getDirectory();
-      const dir = await root.getDirectoryHandle(opts.dirName ?? 'gelatin-clod-v1', { create: true });
+      const dir = await root.getDirectoryHandle(opts.dirName ?? CLOD_CACHE_STORAGE_NAME, { create: true });
       return {
         kind: 'opfs',
         async get(key) {
@@ -787,7 +883,7 @@ export async function openMeshletCache(opts = {}) {
   // 2. Try IndexedDB when available
   if (typeof globalThis.indexedDB !== 'undefined') {
     try {
-      const dbName = opts.dbName ?? 'gelatin-clod-v1';
+      const dbName = opts.dbName ?? CLOD_CACHE_STORAGE_NAME;
       const db = await new Promise((resolve, reject) => {
         const req = globalThis.indexedDB.open(dbName, 1);
         req.onupgradeneeded = () => {
@@ -868,7 +964,18 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   const attrWeight = opts.attrWeight ?? 0.5;
 
   const sanitized = sanitizeMeshInputs(mesh);
-  const contentHash = computeMeshContentHash(mesh, opts);
+  let wasmMod = null;
+  let backendKey = 'js';
+  if (!opts.forceJs) {
+    wasmMod = await getWasmModule().catch(() => null);
+    if (wasmMod) {
+      if (!wasmMod.isWasmLoaded().meshlet) {
+        await wasmMod.loadMeshletWasm().catch(() => null);
+      }
+      if (wasmMod.isWasmLoaded().meshlet) backendKey = 'wasm';
+    }
+  }
+  const contentHash = computeMeshContentHash(mesh, { ...opts, backend: backendKey });
 
   let cache = null;
   if (useCache) {
@@ -885,21 +992,12 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
     }
   }
 
-  const dag = opts.forceJs
+  const dag = (opts.forceJs || !wasmMod)
     ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, { maxVerts, maxTris, coneWeight, attrWeight })
-    : await (async () => {
-        const wasm = await getWasmModule();
-        if (!wasm.isWasmLoaded().meshlet) {
-          await wasm.loadMeshletWasm().catch(() => {
-            // Allow clean pure-JS fallback when WASM cannot be loaded.
-            return null;
-          });
-        }
-        return wasm.buildMeshletDagWorker(
-          { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
-          { maxVerts, maxTris, coneWeight, attrWeight },
-        );
-      })();
+    : await wasmMod.buildMeshletDagWorker(
+        { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
+        { maxVerts, maxTris, coneWeight, attrWeight },
+      );
   if (cache) {
     try {
       await cache.set(contentHash, serializeClodCacheBlob(dag));

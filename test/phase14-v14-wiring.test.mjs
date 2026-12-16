@@ -21,7 +21,7 @@ import { buildCustomFieldPbrWgsl } from '../src/gpu/extra-shaders.mjs';
 import { DDGI_SAMPLE_INCLUDE_WGSL, DDGI_TRACE_CASCADE_WGSL, CascadedDdgiSystem, buildSphericalFibRotation3x3 } from '../src/gpu/ddgi-cascade.mjs';
 import { PLANET_ATMO_SAMPLE_INCLUDE_WGSL } from '../src/gpu/planet-atmo.mjs';
 import { VSM_PAGE_RASTER_WGSL, buildPlanetSkyPassWgsl } from '../src/gpu/world-passes.mjs';
-import { PATHTRACE_PROBES_WGSL, PT_PROBE_UNIFORM_BYTES, BoundedPathTracer } from '../src/gpu/pathtrace.mjs';
+import { PATHTRACE_PROBES_WGSL, PT_MAX_PROBE_SLOTS, PT_PROBE_UNIFORM_BYTES, PT_PROBE_UNIFORM_STRIDE, BoundedPathTracer } from '../src/gpu/pathtrace.mjs';
 import { DdgiProbeGrid, updateProbeGridCpu } from '../src/gpu/gi-probes.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime, MESHLET_RENDER_WGSL } from '../src/meshlet/index.mjs';
 import { SwVisRasterizer, CS_SW_RASTER_DEPTH_WGSL } from '../src/meshlet/sw-raster.mjs';
@@ -421,7 +421,7 @@ test('BoundedPathTracer.bakeProbes() packs scheduled probeIndices, relocated ori
   assert.equal(res.usedRelocation, true);
   assert.equal(res.rayRotation, rot);
 
-  assert.equal(pt.probeUniformBuf.size, PT_PROBE_UNIFORM_BYTES);
+  assert.equal(pt.probeUniformBuf.size, PT_MAX_PROBE_SLOTS * PT_PROBE_UNIFORM_STRIDE);
   const u32 = new Uint32Array(pt.probeUniformBuf.mem.buffer);
   const f32 = new Float32Array(pt.probeUniformBuf.mem.buffer);
   assert.equal(u32[16], 1, 'useScheduledList flag set');

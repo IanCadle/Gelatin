@@ -9,6 +9,7 @@ const DIRECT_VIEWER_PROPS = new Set([
   'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs', 'prewarmPipelines', 'gpu', 'powerPreference',
   'extraFieldMaterials', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'debug', 'alphaMode',
   'drs', 'targetFrameMs', 'grid', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
+  'toneMapping', 'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
   'onDeviceLostPermanent', 'ariaLabel',
   'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored',
   'enabled', 'mountKey', 'setSceneOptions', 'onReady', 'onError', 'mount', 'signal',
@@ -100,7 +101,8 @@ export async function mountViewerWithAbort(container, sceneOrFactory = null, opt
 
 /**
  * React 18/19 StrictMode-safe and SSR-safe hook that mounts a Gelatin viewer into `containerRef`.
- * Dynamic `scene`, `environment`, and `aov` updates sync onto the live viewer without remounting WebGPU.
+ * Keeps `onTick`/`onPick`/`onReady`/`onError` callbacks live via refs and syncs `scene`, `environment`,
+ * `aov`, `shadows`, `quality`, and `msaa` updates cleanly.
  */
 export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opts = {}) {
   assertReactHooks(react, false);
@@ -115,15 +117,25 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
   const viewerRef = react.useRef(null);
   const sceneRef = react.useRef(sceneOrFactory);
   const optsRef = react.useRef(opts);
-  const appliedRef = react.useRef({ scene: undefined, environment: undefined, aov: undefined });
+  const appliedRef = react.useRef({ scene: undefined, environment: undefined, aov: undefined, shadows: undefined });
+  const prevMountRef = react.useRef({ mountKey: opts?.mountKey ?? 0, enabled: opts?.enabled !== false });
+  const savedCamRef = react.useRef(null);
 
   sceneRef.current = sceneOrFactory;
   optsRef.current = opts;
 
   const enabled = opts?.enabled !== false;
   const mountKey = opts?.mountKey ?? 0;
+  const qualityProp = opts?.quality;
+  const msaaProp = opts?.msaa;
+  const hasOnTick = typeof opts?.onTick === 'function';
 
   react.useEffect(() => {
+    if (mountKey !== prevMountRef.current.mountKey || !prevMountRef.current.enabled || !enabled) {
+      savedCamRef.current = null;
+    }
+    prevMountRef.current = { mountKey, enabled };
+
     if (!enabled) {
       setState((prev) => (prev.viewer || prev.ready || prev.error ? { viewer: null, backend: null, ready: false, error: null } : prev));
       return undefined;
@@ -142,6 +154,14 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
     const externalSignal = mountOpts.signal ?? null;
     for (const key of HOOK_ONLY_KEYS) delete mountOpts[key];
 
+    // Live ref-backed callback wrappers so updated closures after mount run without remounting WebGPU.
+    mountOpts.onPick = (...args) => optsRef.current?.onPick?.(...args);
+    mountOpts.onAovChange = (...args) => optsRef.current?.onAovChange?.(...args);
+    mountOpts.onBackendSelected = (...args) => optsRef.current?.onBackendSelected?.(...args);
+    mountOpts.onDeviceLost = (...args) => optsRef.current?.onDeviceLost?.(...args);
+    mountOpts.onDeviceRestored = (...args) => optsRef.current?.onDeviceRestored?.(...args);
+    if (hasOnTick) mountOpts.onTick = (...args) => optsRef.current?.onTick?.(...args);
+
     const onExternalAbort = () => controller.abort(externalSignal?.reason);
     if (externalSignal) {
       if (externalSignal.aborted) controller.abort(externalSignal.reason);
@@ -151,6 +171,8 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
     const initialScene = sceneRef.current;
     const initialEnv = mountOpts.environment;
     const initialAov = mountOpts.aov;
+    const initialShadows = mountOpts.shadows;
+    const restoredCam = savedCamRef.current;
 
     mountViewerWithAbort(container, initialScene, { ...mountOpts, signal: controller.signal }).then(
       (handle) => {
@@ -159,7 +181,12 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
           return;
         }
         viewerRef.current = handle;
-        appliedRef.current = { scene: initialScene, environment: initialEnv, aov: initialAov };
+        appliedRef.current = { scene: initialScene, environment: initialEnv, aov: initialAov, shadows: initialShadows };
+
+        if (restoredCam && typeof handle.setCamera === 'function') {
+          savedCamRef.current = null;
+          handle.setCamera(restoredCam, { immediate: true });
+        }
 
         const latestOpts = optsRef.current ?? {};
         if (latestOpts.environment !== undefined && latestOpts.environment !== initialEnv) {
@@ -169,6 +196,15 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
         if (latestOpts.aov !== undefined && latestOpts.aov !== initialAov) {
           appliedRef.current.aov = latestOpts.aov;
           handle.setAOVMode(latestOpts.aov);
+        }
+        if (latestOpts.shadows !== undefined && latestOpts.shadows !== initialShadows) {
+          appliedRef.current.shadows = latestOpts.shadows;
+          Promise.resolve(handle.setShadows?.(latestOpts.shadows)).catch((rawErr) => {
+            if (!active || controller.signal.aborted || isAbortError(rawErr)) return;
+            const error = toError(rawErr);
+            setState((prev) => ({ ...prev, error }));
+            optsRef.current?.onError?.(error);
+          });
         }
         if (sceneRef.current !== initialScene) {
           const nextScene = sceneRef.current;
@@ -197,11 +233,14 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
       externalSignal?.removeEventListener('abort', onExternalAbort);
       controller.abort();
       const current = viewerRef.current;
+      if (current && typeof current.getCamera === 'function') {
+        try { savedCamRef.current = current.getCamera(); } catch { /* viewer already disposed */ }
+      }
       viewerRef.current = null;
-      appliedRef.current = { scene: undefined, environment: undefined, aov: undefined };
+      appliedRef.current = { scene: undefined, environment: undefined, aov: undefined, shadows: undefined };
       safeDispose(current);
     };
-  }, [containerRef, enabled, mountKey]);
+  }, [containerRef, enabled, mountKey, qualityProp, msaaProp, hasOnTick]);
 
   react.useEffect(() => {
     const viewer = viewerRef.current;
@@ -232,6 +271,19 @@ export function useGelatinViewer(react, containerRef, sceneOrFactory = null, opt
     appliedRef.current.aov = aovProp;
     viewer.setAOVMode(aovProp);
   }, [aovProp]);
+
+  const shadowsProp = opts?.shadows;
+  react.useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || shadowsProp === undefined || shadowsProp === appliedRef.current.shadows) return;
+    appliedRef.current.shadows = shadowsProp;
+    Promise.resolve(viewer.setShadows?.(shadowsProp)).catch((rawErr) => {
+      if (isAbortError(rawErr)) return;
+      const error = toError(rawErr);
+      setState((prev) => ({ ...prev, error }));
+      optsRef.current?.onError?.(error);
+    });
+  }, [shadowsProp]);
 
   return state;
 }

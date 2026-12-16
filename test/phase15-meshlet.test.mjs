@@ -171,7 +171,7 @@ function createMockGpuContext({ hasPrimitiveIndex = false, forceBaseline = false
     addRenderPass(desc) {
       const bgl = device.createBindGroupLayout({ entries: desc.bindGroupLayoutEntries });
       const resources = desc.createResources({ device, queue, bindGroupLayout: bgl, renderer });
-      const entry = { ...desc, resources };
+      const entry = { ...desc, pipeline: { id: desc.id }, resources };
       renderPasses.set(desc.id, entry);
       return entry;
     },
@@ -706,6 +706,7 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
     const bigEntries = [];
     const bigCopies = [];
     const bigIndirectCalls = [];
+    const bigRescueDraws = [];
     const bigEnc = {
       beginComputePass() {
         let cur = null;
@@ -713,6 +714,18 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
           setPipeline(p) { cur = p; },
           setBindGroup() {},
           dispatchWorkgroups() { if (cur) bigEntries.push(cur.entryPoint); },
+          dispatchWorkgroupsIndirect(buf, off) {
+            if (cur) bigEntries.push(cur.entryPoint);
+            bigIndirectCalls.push({ entry: cur?.entryPoint, buf, off });
+          },
+          end() {},
+        };
+      },
+      beginRenderPass() {
+        return {
+          setPipeline() {},
+          setBindGroup() {},
+          drawIndirect(buf, off) { bigRescueDraws.push({ buf, off }); },
           end() {},
         };
       },
@@ -739,17 +752,35 @@ test('Phase 1.5 Runtime dispatch policies: tiny-scene BVH skip, 2-pass Hi-Z auto
     assert.ok(bigEntries.includes('cs_hiz_wg_depth'), 'Must build HZB via workgroup multi-mip depth pass');
     assert.ok(bigEntries.includes('cs_hiz_wg_chain'), 'Must chain HZB via workgroup multi-mip pass');
     assert.ok(bigEntries.includes('cs_bvh_traverse_pass1'), 'Must run single-dispatch workgroup 8-way BVH traversal');
-    assert.ok(bigEntries.includes('cs_hiz_retest_pass2'), 'Must run Pass-2 Hi-Z re-test against fresh HZB');
-    assert.equal(bigCopies.length, 1, '2-pass Hi-Z must copy pass2 indirect args (12 B at offset 36) into dedicated pass2Ind buffer');
+    assert.ok(!bigEntries.includes('cs_hiz_retest_pass2'), 'Pass-2 Hi-Z retest must NOT run before Pass-1 depth rasterization');
+
+    // Pass-2 Hi-Z runs in big-pass2 AFTER Pass-1 visible clusters rasterize to depth
+    const bigPass2 = bigCtx.computePasses.get('big-pass2');
+    assert.ok(bigPass2, 'Must register postOpaque big-pass2 for true two-pass Hi-Z rescue');
+    bigPass2.execute(bigEnc, {
+      resolvedDepthView: bigCtx.renderer.getResolvedDepthView(),
+      hdrColorView: {},
+      width: 1280,
+      height: 720,
+      msaa: 1,
+      mainSceneBindGroup: {},
+    });
+    assert.ok(bigEntries.includes('cs_hiz_retest_pass2'), 'Must run Pass-2 Hi-Z re-test in big-pass2 against fresh Pass-1 HZB');
+    assert.equal(bigCopies.length, 2, '2-pass Hi-Z copies pass2 indirect args (12 B @36 -> pass2Ind) and pass2Base (4 B @4 -> pullCfg@268)');
     assert.equal(bigCopies[0].srcOff, 36);
     assert.equal(bigCopies[0].dstOff, 0);
     assert.equal(bigCopies[0].size, 12);
+    assert.equal(bigCopies[1].srcOff, 4);
+    assert.equal(bigCopies[1].dstOff, 268);
+    assert.equal(bigCopies[1].size, 4);
     assert.equal(bigIndirectCalls.length, 1, 'Pass-2 Hi-Z retest must use dispatchWorkgroupsIndirect on dedicated indirect buffer');
     assert.equal(bigIndirectCalls[0].entry, 'cs_hiz_retest_pass2');
     assert.equal(bigIndirectCalls[0].buf, bigCopies[0].dst);
     assert.equal(bigIndirectCalls[0].off, 0);
     assert.equal(bigIndirectCalls[0].buf.usage & globalThis.GPUBufferUsage.STORAGE, 0,
       'pass2Ind indirect buffer must NOT have STORAGE usage (prevents WebGPU Indirect|Storage read-write sync-scope hazard)');
+    assert.equal(bigRescueDraws.length, 1, 'big-pass2 must issue Pass-2 rescue drawIndirect');
+    assert.equal(bigRescueDraws[0].off, 16, 'Pass-2 rescue draw must read indirect args at byte offset 16');
 
     rtBig.dispose();
     assert.ok(bigCtx.createdTextures.every((t) => t.destroyed), 'Zero leaked textures on multi-slab dispose');
