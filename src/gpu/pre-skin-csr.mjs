@@ -141,8 +141,24 @@ fn cs_pre_skin_csr(@builtin(global_invocation_id)gid:vec3u){
   outVerts[u_csr.counts.w+lv]=SkinnedOut(vec4f(cp,1.0),vec4f(cn,0.0),ct);
 }`;
 
+/** Validate CSR `skinJointIds` strictly against `jointCount` (throws `RangeError`, never silently clamps!). */
+export function validateCsrJointIds(meshEntry, jointCount) {
+  const src = meshEntry?.source, jc = jointCount | 0;
+  if (!src?.skinOffsets || !src.skinJointIds || !src.skinJointWeights || jc <= 0) return;
+  const vc = meshEntry.vertices ?? Math.floor((src.positions?.length ?? 0) / 3);
+  const n = Math.min(src.skinOffsets[vc] ?? 0, src.skinJointIds.length, src.skinJointWeights.length);
+  for (let i = 0; i < n; i++) {
+    if (!(src.skinJointWeights[i] > 0)) continue;
+    const j = src.skinJointIds[i];
+    if (!Number.isInteger(j) || j < 0 || j >= jc) {
+      throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} is out of range [0, ${jc - 1}] for mesh ${meshEntry.id ?? '?'} (jointCount=${jc}).`);
+    }
+  }
+}
+
 /** Pack CSR variable-weight skin data into ONE GPU buffer: `[offsets[0..vc], (jointId, weightBits) * N]`. */
-export function ensureCsrSkinBuffer(device, meshEntry) {
+export function ensureCsrSkinBuffer(device, meshEntry, jointCount = 0) {
+  if (jointCount > 0) validateCsrJointIds(meshEntry, jointCount);
   if (meshEntry._csrSkinBuf && meshEntry._csrSkinDev === device) {
     return { buffer: meshEntry._csrSkinBuf, dataWordOff: meshEntry._csrSkinDataWordOff };
   }
@@ -306,7 +322,7 @@ export class PreSkinCsrRunner {
 
     let skinRes, hasCsrSkin = 0, relSkinBase = 0, skinDataWordOff = 0;
     if (e.hasCsrSkin) {
-      const cs = ensureCsrSkinBuffer(d, e);
+      const cs = ensureCsrSkinBuffer(d, e, r.skin.joints);
       skinRes = { buffer: cs.buffer, offset: 0, size: cs.buffer.size };
       hasCsrSkin = 1;
       skinDataWordOff = cs.dataWordOff;

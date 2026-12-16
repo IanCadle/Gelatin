@@ -240,6 +240,18 @@ export interface ClosestPointResult {
   barycentric: Vec3;
 }
 
+/** Reusable zero-allocation scratch target for `closestPoint(bvh, point, out)`. */
+export interface ClosestPointScratch {
+  point?: Float32Array | Vec3;
+  normal?: Float32Array | Vec3;
+  dist?: number;
+  distance?: number;
+  triIndex?: number;
+  u?: number;
+  v?: number;
+  barycentric?: Float32Array | Vec3;
+}
+
 export interface WalkabilityCapsuleOptions {
   radius?: number;
   height?: number;
@@ -651,10 +663,19 @@ export interface PhysicsWorldOptions {
 /** Build a 16-bin SAH BVH over static triangle geometry for fast trimesh raycasts, sweeps, and `closestPoint`. */
 export declare function buildTrimeshBVH(positions: NumericArray, indices?: NumericArray | null): TrimeshBVH;
 
-/** Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface. */
+/** In-place zero-allocation bottom-up AABB refit over deformed vertex positions, preserving BVH topology. */
+export declare function refitTrimeshBVH(bvh: TrimeshBVH, positions?: NumericArray | null): TrimeshBVH;
+
+/** Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface. Pass optional `out` scratch target for zero-allocation queries. */
+export declare function closestPoint<T extends ClosestPointScratch>(
+  meshOrBvh: TrimeshBVH | Pick<MeshData, 'positions' | 'indices'>,
+  point: Vec3Input,
+  out: T,
+): T | null;
 export declare function closestPoint(
   meshOrBvh: TrimeshBVH | Pick<MeshData, 'positions' | 'indices'>,
   point: Vec3Input,
+  out?: null,
 ): ClosestPointResult | null;
 
 /** Deterministic zero-GPU 3D walkability playtester stepping a swept-capsule character over full 3D geometry. */

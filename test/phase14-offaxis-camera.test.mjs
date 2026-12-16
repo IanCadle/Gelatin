@@ -252,11 +252,11 @@ test('WebGpuCinemaRenderer: off-axis principalOffset + additive TAA Halton jitte
   assert.ok(vec3.dist(optRay, [0, 0, -1]) < 1e-5, `invViewProj optical ray ${optRay} != [0,0,-1]`);
 });
 
-test('WebGl2FallbackRenderer: off-axis principalOffset + roll emit exact IVP sky unprojection matrix', (t) => {
+test('WebGl2FallbackRenderer: off-axis principalOffset + roll emit exact IVP sky unprojection matrix', async (t) => {
   t.mock.method(console, 'warn', () => {});
   const c = webgl2Canvas(320, 180);
   const r = new WebGl2FallbackRenderer({ shadowSize: 0 });
-  r.init(c);
+  await r.init(c);
   t.after(() => r.dispose());
 
   const scene = createScene({ preset: 'day' });

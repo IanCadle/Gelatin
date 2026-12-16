@@ -1312,12 +1312,12 @@ export function compileVertexField(builderFn, opts = {}) {
 
   const surfaceChannelNames = [
     'color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat',
-    'clearcoatRoughness', 'specular', 'sheenColor', 'sheenRoughness', 'sss', 'normalOffset',
+    'clearcoatRoughness', 'specular', 'sheenColor', 'sheenRoughness', 'sss', 'normalOffset', 'normal',
   ];
   const surfaceChannels = {};
   for (const ch of surfaceChannelNames) {
     if (rawOut[ch] !== undefined && rawOut[ch] !== null) {
-      const targetT = (ch === 'color' || ch === 'emissive' || ch === 'sheenColor' || ch === 'normalOffset') ? 'vec3' : 'f32';
+      const targetT = (ch === 'color' || ch === 'emissive' || ch === 'sheenColor' || ch === 'normalOffset' || ch === 'normal') ? 'vec3' : 'f32';
       surfaceChannels[ch] = coerceToType(rawOut[ch], targetT);
     }
   }

@@ -610,6 +610,9 @@ export interface WebGpuCapabilities {
   reflectionProbes: boolean;
   zBinning: boolean;
   visBufferHook: boolean;
+  ssss?: boolean;
+  strands?: boolean;
+  deepOpacityMaps?: boolean;
   [feature: string]: unknown;
 }
 
@@ -682,6 +685,10 @@ export interface GpuPickResult {
   isScatter?: boolean;
   /** Which instance of a scatter layer or meshlet runtime. Null when the layer is too large to tell. */
   instanceIndex?: number | null;
+  /** Parent object id when hitting a per-group `MeshData.groups` slice. */
+  parentId?: string;
+  /** Zero-based index inside `MeshData.groups` when hitting a per-group slice. */
+  groupIndex?: number;
   x: number;
   y: number;
   /** Only on a miss that means nothing: why no picture could be looked at. */
@@ -1064,6 +1071,62 @@ export interface RenderToTextureOptions {
   draw?: (ctx: { pass: GPURenderPassEncoder; encoder: GPUCommandEncoder; views: readonly GPUTextureView[]; depthView: GPUTextureView }) => void;
 }
 
+export interface StrandDesc {
+  curvePositions?: Float32Array | ArrayLike<number>;
+  prevCurvePositions?: Float32Array | ArrayLike<number>;
+  curveRadii?: Float32Array | ArrayLike<number> | number;
+  curveOffsets?: Uint32Array | ArrayLike<number>;
+  /** Alias for `curveOffsets`. */
+  strandOffsets?: Uint32Array | ArrayLike<number>;
+  pointsPerStrand?: number;
+  curveBuffer?: GPUBuffer | null;
+  prevCurveBuffer?: GPUBuffer | null;
+  bufferStrideFloats?: 3 | 4;
+  vertexCount?: number;
+  cvCount?: number;
+  radius?: number;
+  defaultRadius?: number;
+  rootRadius?: number;
+  tipRadius?: number;
+  color?: ColorInput;
+  baseColor?: ColorInput;
+  melanin?: number;
+  melaninRedness?: number;
+  absorption?: Vec3Input;
+  roughness?: number;
+  betaM?: number;
+  azimuthalRoughness?: number;
+  betaN?: number;
+  cuticleTilt?: number;
+  alpha?: number;
+  ior?: number;
+  dualScatter?: number;
+  colorVariation?: number;
+  minPixelWidth?: number;
+  opacity?: number;
+  softTips?: boolean;
+  tipFadeStart?: number;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
+  domDensity?: number;
+  domSize?: number;
+  visible?: boolean;
+  layerMask?: number;
+  seed?: number;
+  rootSkinId?: string | number | null;
+  rootJointIndex?: number;
+  transform?: TransformInput;
+  bounds?: { center: Vec3Input; radius: number };
+}
+
+export type StrandPatch = Partial<StrandDesc>;
+
+export interface AlignedStorageSlice {
+  offset: number;
+  size: number;
+  relByteOffset: number;
+}
+
 export interface WebGpuCinemaRenderer extends SceneEdits {}
 
 /** Baseline WebGPU 1.0 Cinema Render Graph Renderer. `mountViewer()` drives one; use it directly for your own frame loop. */
@@ -1109,6 +1172,16 @@ export declare class WebGpuCinemaRenderer {
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   /** Forget earlier frames, after a camera cut. */
   resetTAA(): void;
+  /** Reset temporal motion history for one object/strand `id` (preserving background TAA/TAAU) or everything when omitted. */
+  resetHistory(id?: string | number | null): boolean;
+  /** Lazily add a GPU curve-expanded strand set with 3-lobe BSDF + 4-layer Deep Opacity Maps. */
+  addStrands(id: string, desc: StrandDesc): Promise<string | null>;
+  /** Update strand geometry, material parameters, or external buffer bindings in place. */
+  updateStrands(id: string, patch: StrandPatch): Promise<boolean>;
+  /** Remove a strand set and retire its GPU buffers cleanly. */
+  removeStrands(id: string): Promise<boolean>;
+  /** Zero-copy hot-swap of external GPU compute strand CV buffers (`curBuf`, optional `prevBuf`). */
+  setStrandBuffers(id: string, curBuf: GPUBuffer, prevBuf?: GPUBuffer | null, opts?: { bufferStrideFloats?: 3 | 4; bounds?: { center: Vec3Input; radius: number } } | null): Promise<boolean>;
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   addObject(object: RenderObjectInput): boolean;
@@ -1257,6 +1330,21 @@ export interface StudioHdriSettings {
 
 export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
 export declare const COMMON_WGSL: string;
+/** Public 48-byte pre-skinned vertex layout contract (`{ pos, norm, tan }`). */
+export declare const PRE_SKIN_LAYOUT: Readonly<{
+  strideBytes: 48;
+  posOffset: 0;
+  normOffset: 16;
+  tanOffset: 32;
+  version: 1;
+}>;
+/** Compute a WebGPU 1.0 aligned storage buffer slice `{ offset, size, relByteOffset }`, throwing `RangeError` above `maxBindingSize`. */
+export declare function alignedStorageSlice(
+  byteOffset: number,
+  byteSize: number,
+  alignment?: number,
+  maxBindingSize?: number,
+): AlignedStorageSlice;
 /** Policy R1 optional WebGPU features probed by `buildGpuDeviceDesc()`. */
 export declare const R1_FEATURES: readonly [
   'texture-compression-bc',

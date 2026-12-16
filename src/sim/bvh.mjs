@@ -34,6 +34,62 @@ export function buildTrimeshBVH(positions, indices = null) {
   return buildBVH(readTriangles(positions, indices, 'buildTrimeshBVH()'));
 }
 
+/**
+ * In-place bottom-up AABB refit over deformed vertex positions with zero heap allocation.
+ * Preserves exact BVH node topology (`bvhLeft`, `bvhRight`, `triOrder`, `nodeCount`) for
+ * real-time XPBD / skinned / morph collision proxies.
+ */
+export function refitTrimeshBVH(bvh, positions = null) {
+  if (!bvh || !bvh.bvhMin || !bvh.bvhMax || !bvh.bvhLeft || !bvh.bvhRight || !bvh.triOrder) {
+    throw new TypeError('refitTrimeshBVH(): expected a TrimeshBVH built by buildTrimeshBVH().');
+  }
+  if (positions != null) {
+    const expected = bvh.positions.length;
+    if (!positions.length || positions.length < expected || positions.length % 3) {
+      reject('refitTrimeshBVH()', 'positions', `a coordinate array of at least ${expected} numbers`, positions);
+    }
+    bvh.positions = positions instanceof Float32Array ? positions : new Float32Array(positions);
+  }
+  const { positions: points, indices: corners, bvhMin, bvhMax, bvhLeft, bvhRight, triOrder, nodeCount, triCount } = bvh;
+  if (!triCount || !nodeCount) return bvh;
+  // buildBVH emits strict pre-order indices (parent < left, right), so a reverse sweep visits all children first.
+  for (let node = nodeCount - 1; node >= 0; node--) {
+    const at = node * 3;
+    const l = bvhLeft[node];
+    if (l < 0) {
+      const start = -l - 1;
+      const end = start + bvhRight[node];
+      let mnX = Infinity, mnY = Infinity, mnZ = Infinity;
+      let mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
+      for (let k = start; k < end; k++) {
+        const ti = triOrder[k] * 3;
+        const i0 = corners[ti] * 3, i1 = corners[ti + 1] * 3, i2 = corners[ti + 2] * 3;
+        const x0 = points[i0], y0 = points[i0 + 1], z0 = points[i0 + 2];
+        const x1 = points[i1], y1 = points[i1 + 1], z1 = points[i1 + 2];
+        const x2 = points[i2], y2 = points[i2 + 1], z2 = points[i2 + 2];
+        if (x0 < mnX) mnX = x0; if (y0 < mnY) mnY = y0; if (z0 < mnZ) mnZ = z0;
+        if (x0 > mxX) mxX = x0; if (y0 > mxY) mxY = y0; if (z0 > mxZ) mxZ = z0;
+        if (x1 < mnX) mnX = x1; if (y1 < mnY) mnY = y1; if (z1 < mnZ) mnZ = z1;
+        if (x1 > mxX) mxX = x1; if (y1 > mxY) mxY = y1; if (z1 > mxZ) mxZ = z1;
+        if (x2 < mnX) mnX = x2; if (y2 < mnY) mnY = y2; if (z2 < mnZ) mnZ = z2;
+        if (x2 > mxX) mxX = x2; if (y2 > mxY) mxY = y2; if (z2 > mxZ) mxZ = z2;
+      }
+      bvhMin[at] = mnX; bvhMin[at + 1] = mnY; bvhMin[at + 2] = mnZ;
+      bvhMax[at] = mxX; bvhMax[at + 1] = mxY; bvhMax[at + 2] = mxZ;
+    } else {
+      const lAt = l * 3;
+      const rAt = bvhRight[node] * 3;
+      bvhMin[at] = bvhMin[lAt] < bvhMin[rAt] ? bvhMin[lAt] : bvhMin[rAt];
+      bvhMin[at + 1] = bvhMin[lAt + 1] < bvhMin[rAt + 1] ? bvhMin[lAt + 1] : bvhMin[rAt + 1];
+      bvhMin[at + 2] = bvhMin[lAt + 2] < bvhMin[rAt + 2] ? bvhMin[lAt + 2] : bvhMin[rAt + 2];
+      bvhMax[at] = bvhMax[lAt] > bvhMax[rAt] ? bvhMax[lAt] : bvhMax[rAt];
+      bvhMax[at + 1] = bvhMax[lAt + 1] > bvhMax[rAt + 1] ? bvhMax[lAt + 1] : bvhMax[rAt + 1];
+      bvhMax[at + 2] = bvhMax[lAt + 2] > bvhMax[rAt + 2] ? bvhMax[lAt + 2] : bvhMax[rAt + 2];
+    }
+  }
+  return bvh;
+}
+
 export function readTriangles(positions, indices, who) {
   if (!positions?.length || positions.length % 3) reject(who, 'positions', 'a list of x, y, z numbers', positions);
   const points = positions instanceof Float32Array ? positions : new Float32Array(positions);
@@ -264,6 +320,7 @@ export function buildBVH({ positions: points, indices: corners }) {
   }
 
   build(0, triCount);
+  if (!STACK_POOL.length) STACK_POOL.push({ nodes: new Int32Array(64), dists: new Float64Array(64) });
   return {
     positions: points,
     indices: corners,
@@ -457,11 +514,20 @@ export function castBVH(bvh, atX, atY, atZ, axes, axesAt, ox, oy, oz, dx, dy, dz
   }
 }
 
+function boxDistSq(boxMin, boxMax, at, px, py, pz) {
+  const dx = px < boxMin[at] ? boxMin[at] - px : px > boxMax[at] ? px - boxMax[at] : 0;
+  const dy = py < boxMin[at + 1] ? boxMin[at + 1] - py : py > boxMax[at + 1] ? py - boxMax[at + 1] : 0;
+  const dz = pz < boxMin[at + 2] ? boxMin[at + 2] - pz : pz > boxMax[at + 2] ? pz - boxMax[at + 2] : 0;
+  return dx * dx + dy * dy + dz * dz;
+}
+
 /**
  * Best-first closest-point query on a `TrimeshBVH` or raw `MeshData` (`{ positions, indices }`).
- * Returns `{ point, normal, distance, triIndex, barycentric }` (or `null` for an empty mesh).
+ * Pass an optional reusable `out` object (e.g. `{ point: new Float32Array(3), normal: new Float32Array(3) }`)
+ * to run with zero heap allocations in hot simulation loops.
+ * Returns `{ point, normal, distance, triIndex, barycentric }` (or `out` / `null` for an empty mesh).
  */
-export function closestPoint(meshOrBvh, point) {
+export function closestPoint(meshOrBvh, point, out = null) {
   if (!meshOrBvh || typeof meshOrBvh !== 'object') {
     throw new TypeError('closestPoint(): expected a TrimeshBVH or MeshData object.');
   }
@@ -480,13 +546,6 @@ export function closestPoint(meshOrBvh, point) {
   const px = point[0], py = point[1], pz = point[2];
   const { positions: points, indices: corners, bvhMin: boxMin, bvhMax: boxMax, bvhLeft: left, bvhRight: right, triOrder: order } = bvh;
 
-  const boxDistSq = (at) => {
-    const dx = px < boxMin[at] ? boxMin[at] - px : px > boxMax[at] ? px - boxMax[at] : 0;
-    const dy = py < boxMin[at + 1] ? boxMin[at + 1] - py : py > boxMax[at + 1] ? py - boxMax[at + 1] : 0;
-    const dz = pz < boxMin[at + 2] ? boxMin[at + 2] - pz : pz > boxMax[at + 2] ? pz - boxMax[at + 2] : 0;
-    return dx * dx + dy * dy + dz * dz;
-  };
-
   let bestDistSq = Infinity;
   let bestTri = -1;
   let bestPx = 0, bestPy = 0, bestPz = 0;
@@ -495,7 +554,7 @@ export function closestPoint(meshOrBvh, point) {
   const st = rentStacks();
   try {
     st.nodes[0] = 0;
-    st.dists[0] = boxDistSq(0);
+    st.dists[0] = boxDistSq(boxMin, boxMax, 0, px, py, pz);
     let top = 1;
     while (top > 0) {
       top--;
@@ -526,8 +585,8 @@ export function closestPoint(meshOrBvh, point) {
         if (bestDistSq === 0) break;
       } else {
         const r = right[node];
-        const lD = boxDistSq(l * 3);
-        const rD = boxDistSq(r * 3);
+        const lD = boxDistSq(boxMin, boxMax, l * 3, px, py, pz);
+        const rD = boxDistSq(boxMin, boxMax, r * 3, px, py, pz);
         const lOk = lD < bestDistSq;
         const rOk = rD < bestDistSq;
         if (lOk || rOk) {
@@ -559,12 +618,33 @@ export function closestPoint(meshOrBvh, point) {
   const e2x = points[i2] - points[i0], e2y = points[i2 + 1] - points[i0 + 1], e2z = points[i2 + 2] - points[i0 + 2];
   const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
   const nLen = hypot(nx, ny, nz);
-  const normal = nLen > 1e-12 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 1, 0];
+  const ux = nLen > 1e-12 ? nx / nLen : 0;
+  const uy = nLen > 1e-12 ? ny / nLen : 1;
+  const uz = nLen > 1e-12 ? nz / nLen : 0;
+  const dist = sqrt(bestDistSq);
+
+  if (out) {
+    const op = out.point || (out.point = new Float32Array(3));
+    op[0] = bestPx; op[1] = bestPy; op[2] = bestPz;
+    const on = out.normal || (out.normal = new Float32Array(3));
+    on[0] = ux; on[1] = uy; on[2] = uz;
+    out.dist = dist;
+    out.distance = dist;
+    out.triIndex = bestTri;
+    out.u = bestU;
+    out.v = bestV;
+    if (out.barycentric) {
+      out.barycentric[0] = bestW;
+      out.barycentric[1] = bestU;
+      out.barycentric[2] = bestV;
+    }
+    return out;
+  }
 
   return {
     point: [bestPx, bestPy, bestPz],
-    normal,
-    distance: sqrt(bestDistSq),
+    normal: [ux, uy, uz],
+    distance: dist,
     triIndex: bestTri,
     barycentric: [bestW, bestU, bestV],
   };

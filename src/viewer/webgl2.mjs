@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
-import { AOV_MODES, applyCameraRoll, clamp, ENV_MODES, frustumFromViewProj, mat4, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { AOV_MODES, applyCameraRoll, frustumFromViewProj, mat4, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 let glPrimMod = null, glIoMod = null;
 const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
 const loadGlIo = () => glIoMod ? Promise.resolve(glIoMod) : import('./viewer-io.mjs').then((m) => (glIoMod = m));
@@ -211,106 +211,13 @@ if(far.x>0.&&distance(o,E[0].xyz)>far.x+max(far.y*s,.25)){gl_Position=vec4(2.,2.
     : mode === 'batch' ? `wp=(iW*vec4(p,1.)).xyz;mat3 m3=mat3(iW);vec3 c0=cross(m3[1],m3[2]),c1=cross(m3[2],m3[0]),c2=cross(m3[0],m3[1]);float ds=dot(m3[0],c0)<0.?-1.:1.;
 wn=normalize((c0*n.x+c1*n.y+c2*n.z)*ds);wr=m3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(m3[0])+length(m3[1])+length(m3[2]))/3.;
 vec3 t3=m3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*ds);if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,0.);`
-    : `if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;n=normalize(mat3(s)*n);tg=mat3(s)*tg;}}
+    : `float sds=1.;if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;mat3 s3=mat3(s);vec3 sc0=cross(s3[1],s3[2]),sc1=cross(s3[2],s3[0]),sc2=cross(s3[0],s3[1]);sds=dot(s3[0],sc0)<0.?-1.:1.;vec3 sn=(sc0*n.x+sc1*n.y+sc2*n.z)*sds,ln=s3*n;n=dot(sn,sn)>1e-24?normalize(sn):(dot(ln,ln)>1e-12?normalize(ln):n);tg=s3*tg;}}
 mat3 w3=mat3(W);wp=(W*vec4(p,1.)).xyz;wn=normalize(NM*n);wr=w3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(w3[0])+length(w3[1])+length(w3[2]))/3.;
-vec3 t3=w3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water && glIoMod ? glIoMod.GL_WATER_VS : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
+vec3 t3=w3*tg;t3-=wn*dot(t3,wn);wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*sds*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water && glIoMod ? glIoMod.GL_WATER_VS : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
 lpos=p;gl_Position=VP*vec4(wp,1.);
 if(PT.z>.5){float psz=max(PT.x*max(aa.w,0.),1.);gl_PointSize=clamp(PT.z>1.5?psz*PT.w/max(gl_Position.w,.01):psz,1.,256.);}}`;
 
 const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + (glIoMod?.GL_WATER_FS ?? SURFACE + FS_PLAIN), glass: () => TEX + SKY + LIGHT + (glIoMod?.GL_GLASS_FS ?? SURFACE + FS_PLAIN), shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
-
-const sstep = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
-function evalAtmoCpu(env, dx, dy, dz, out, off) {
-  const sd = env.sunDir, sc = env.sunColor, sz = env.skyZenith, sh = env.skyHorizon, gc = env.groundColor;
-  const c = clamp(dx * sd[0] + dy * sd[1] + dz * sd[2], -1, 1), y = clamp(dy, 0, 1), n = Math.max(1.6084 - 1.56 * c, 0.008);
-  const omY = 1 - y, hz = Math.pow(omY, 3.2);
-  const sunTerm = 0.55 * (1 - sstep(-0.05, 0.42, clamp(sd[1], -0.2, 1))) * Math.pow(omY, 6) * Math.pow(Math.max(c * 0.5 + 0.5, 0), 3)
-    + 0.14 * Math.pow(omY, 4) + (0.3916 / (4 * Math.PI * n * Math.sqrt(n))) * (env.preset === 'night' ? 0.015 : 0.055) * Math.max(env.sunIntensity * 0.32, 0.25);
-  let r = sz[0] + (sh[0] - sz[0]) * hz + sc[0] * sunTerm;
-  let g = sz[1] + (sh[1] - sz[1]) * hz + sc[1] * sunTerm;
-  let b = sz[2] + (sh[2] - sz[2]) * hz + sc[2] * sunTerm;
-  if (dy < 0) {
-    const gf = 1 - sstep(-0.35, 0, dy), ga = Math.max(env.ambientIntensity, 0.2);
-    r += (gc[0] * ga - r) * gf; g += (gc[1] * ga - g) * gf; b += (gc[2] * ga - b) * gf;
-  }
-  out[off] = Math.max(r, 0); out[off + 1] = Math.max(g, 0); out[off + 2] = Math.max(b, 0); out[off + 3] = 0;
-}
-
-function packFrame(env, cam, time, sh, rte, out) {
-  const v = cam.view, oy = rte ? rte[1] : 0, sd = env.sunDir, sc = env.sunColor, sz = env.skyZenith, shz = env.skyHorizon, gc = env.groundColor, wd = env.windDir;
-  const mode = ENV_MODES[env.preset] ?? 0;
-  out[0] = rte ? 0 : cam.eye[0]; out[1] = rte ? 0 : cam.eye[1]; out[2] = rte ? 0 : cam.eye[2]; out[3] = time;
-  out[4] = sd[0]; out[5] = sd[1]; out[6] = sd[2]; out[7] = env.sunIntensity;
-  out[8] = sc[0]; out[9] = sc[1]; out[10] = sc[2]; out[11] = env.ambientIntensity;
-  out[12] = sz[0]; out[13] = sz[1]; out[14] = sz[2]; out[15] = mode;
-  out[16] = shz[0]; out[17] = shz[1]; out[18] = shz[2]; out[19] = env.fogDensity;
-  out[20] = gc[0]; out[21] = gc[1]; out[22] = gc[2]; out[23] = env.fogHeightFalloff;
-  out[24] = env.waterLevel - oy; out[25] = env.windSpeed; out[26] = wd[0]; out[27] = wd[1];
-  out[28] = cam.near; out[29] = cam.far; out[30] = env.exposure; out[31] = sh;
-  if (mode === 5) {
-    const boxes = env.softboxes;
-    for (let i = 0; i < 3; i++) {
-      const o = 32 + i * 8, b = boxes[i];
-      if (b) {
-        out[o] = b.dir[0]; out[o + 1] = b.dir[1]; out[o + 2] = b.dir[2]; out[o + 3] = b.intensity;
-        out[o + 4] = b.color[0]; out[o + 5] = b.color[1]; out[o + 6] = b.color[2]; out[o + 7] = b.width;
-      } else {
-        out[o] = 0; out[o + 1] = 1; out[o + 2] = 0; out[o + 3] = 0;
-        out[o + 4] = 0; out[o + 5] = 0; out[o + 6] = 0; out[o + 7] = 0;
-      }
-    }
-  } else {
-    // Precompute atmospheric sky irradiance lobes into unused softbox UBO slots E[8..12] (zero per-pixel atmo() in FS_PLAIN!).
-    const hl = Math.hypot(sd[0], sd[2]);
-    const hx = hl > 1e-4 ? sd[0] / hl : 0, hz = hl > 1e-4 ? sd[2] / hl : 1;
-    evalAtmoCpu(env, 0, 1, 0, out, 32);
-    evalAtmoCpu(env, hx * 0.9998, 0.02, hz * 0.9998, out, 36);
-    evalAtmoCpu(env, -hx * 0.9998, 0.02, -hz * 0.9998, out, 40);
-    evalAtmoCpu(env, hx * 0.9367, 0.35, hz * 0.9367, out, 44);
-    const ga = Math.max(env.ambientIntensity, 0.2);
-    out[48] = gc[0] * ga; out[49] = gc[1] * ga; out[50] = gc[2] * ga; out[51] = 0;
-    out[52] = out[53] = out[54] = out[55] = 0;
-  }
-  out[56] = v[0]; out[57] = v[4]; out[58] = v[8]; out[59] = Number(cam.projGL?.[15] === 1 || Boolean(cam.ortho));
-  out[60] = v[1]; out[61] = v[5]; out[62] = v[9]; out[63] = 0;
-  out.fill(0, 64, 104);
-}
-
-function slotUvXf(m, key) {
-  const t = m[key];
-  if (t && (t.uvOffset != null || t.uvScale != null || t.uvRotation != null)) {
-    const off = t.uvOffset ?? [0, 0], sc = typeof t.uvScale === 'number' ? [t.uvScale, t.uvScale] : (t.uvScale ?? [1, 1]), r = t.uvRotation ?? 0;
-    return [off[0] || 0, off[1] || 0, sc[0] ?? 1, sc[1] ?? 1, Math.cos(r), Math.sin(r)];
-  }
-  if (t && t.index !== undefined && (key === 'anisotropyTexture' || key === 'thicknessTexture')) return [0, 0, 1, 1, 1, 0];
-  return [m.uvOffset[0], m.uvOffset[1], m.uvScale[0], m.uvScale[1], Math.cos(m.uvRotation), Math.sin(m.uvRotation)];
-}
-
-function packMat(m, maps) {
-  let tm = m.emissiveTexture ? 16 : 0, um = 0;
-  for (let i = 1; i < 7; i++) {
-    if (maps[i]) tm |= 1 << (i <= 4 ? i - 1 : i);
-    if (m[SLOTS[i]]?.texCoord === 1) um |= 1 << (i - 1);
-  }
-  const s0 = slotUvXf(m, 'baseColorTexture');
-  const s1 = slotUvXf(m, 'normalTexture'), s2 = slotUvXf(m, 'metallicRoughnessTexture'), s3 = slotUvXf(m, 'occlusionTexture'), s4 = slotUvXf(m, 'emissiveTexture');
-  const s5 = slotUvXf(m, m.layer === 'glass' ? 'thicknessTexture' : 'anisotropyTexture');
-  const shC = m.sheenColor ?? [0, 0, 0], irR = m.iridescenceThicknessRange ?? [100, 400];
-  return Float32Array.of(
-    ...m.color, m.roughness, m.metallic, m.clearcoat, m.clearcoatRoughness, m.ior,
-    ...m.emissive, m.layer === 'glass' ? m.dispersion : m.emissiveIntensity, m.edgeWear, m.cavityDarken, m.edgeWearRoughDelta, m.aoStrength,
-    ...m.edgeWearColor, m.anisotropy, m.anisoAngle, m.normalStrength, Number(m.unlit), Number(m.doubleSided),
-    m.transmission, m.thickness, m.opacity, m.alphaCutoff, ...m.absorption, m.sss, s0[0], s0[1], s0[2], s0[3],
-    s0[4], s0[5], tm, um, Number(Boolean(maps[0])), m.baseColorTexture?.texCoord ?? 0, m.wind, m.anisoMode,
-    shC[0], shC[1], shC[2], m.sheenRoughness ?? 0,
-    m.iridescence ?? 0, m.iridescenceIor ?? 1.3, irR[0], irR[1],
-    s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], 0, 0,
-    s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], 0, 0,
-    s3[0], s3[1], s3[2], s3[3], s3[4], s3[5], 0, 0,
-    s4[0], s4[1], s4[2], s4[3], s4[4], s4[5], 0, 0,
-    s5[0], s5[1], s5[2], s5[3], s5[4], s5[5], 0, 0,
-  );
-}
 
 function packVerts(mesh, out = null, start = 0, count = null) {
   const { positions: p, normals: n, uvs: t, attributes: a, sizes: sz } = mesh;
@@ -365,6 +272,23 @@ function rteMat(item, rte, out) {
   return out;
 }
 
+const growBox6 = (b, c, q) => {
+  if (c[0] - q < b[0]) b[0] = c[0] - q - 0.5;
+  if (c[1] - q < b[1]) b[1] = c[1] - q - 0.5;
+  if (c[2] - q < b[2]) b[2] = c[2] - q - 0.5;
+  if (c[0] + q > b[3]) b[3] = c[0] + q + 0.5;
+  if (c[1] + q > b[4]) b[4] = c[1] + q + 0.5;
+  if (c[2] + q > b[5]) b[5] = c[2] + q + 0.5;
+};
+const growLoHi = (lo, hi, c, q) => {
+  if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
+  if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
+  if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
+  if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
+  if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
+  if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
+};
+
 // --- GL state cache helpers (module-level so esbuild mangles them) ---
 
 const freshState = () => ({ p: null, v: undefined, c: null, cf: null, ff: null, bl: null, dt: null, dm: null, df: null, u: -1, t: Array(16), s: Array(16) });
@@ -414,7 +338,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   _forget() {
     this._s = {
-      own: [], planOwn: [], prog: new Map(), mesh: new Map(), tex: [new Map(), new Map()], skin: new Map(), samp: new Map(),
+      own: [], planOwn: [], prog: new Map(), mesh: new Map(), tex: [new Map(), new Map()], skin: new Map(), samp: new Map(), groupPick: new Map(),
       items: [], load: [], st: freshState(), uid: 0,
       sceneVer: 0, plan: null, planDirty: true, bBufCap: 0, sBufCap: 0, bValid: false, bDirty: true,
       lightsUploaded: false, lastNl: 0, lastRte: false, lastRteX: 0, lastRteY: 0, lastRteZ: 0, lastShOn: false,
@@ -437,9 +361,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this.canvas.addEventListener?.('webglcontextrestored', this._onRestored);
     this._boot();
     this._prog('plain', false);
-    this._upload();
-    this.initialized = true;
     await Promise.all([loadGlPrims(), loadGlIo()]);
+    if (this._live) this._upload();
+    this.initialized = true;
     return this;
   }
 
@@ -458,7 +382,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     s.st.u = 0; s.st.t[0] = s.blank;
     // 1x1 depth-compare dummy keeps sampler2DShadow units (sm, uLocSm) valid even when shadows are disabled.
-    s.dBlank = this._target(1, 1, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT, [['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE], ['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR]]);
+    s.dBlank = this._depthTarget(1, 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     if (s.ubo) {
       s.fUbo = this._buf(s.own, gl.UNIFORM_BUFFER, this._b.fb.byteLength, gl.DYNAMIC_DRAW);
@@ -586,14 +510,14 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (this._live && glPrimMod) glPrimMod.runWebGl2StreamMesh(this.gl, this._s, e, start, count, mask, { bindVao, packVerts, buf: (o, t, d) => this._buf(o, t, d), attr: (l, z, b) => this._attr(l, z, b), place: (it) => this._place(it), morph: (it) => this._morph(it) });
   }
 
-  _vao(owner, m, vbo, inst = null, batch = false) {
+  _vao(owner, m, vbo, inst = null, batch = false, tan = m.tangents) {
     const gl = this.gl, vao = this._mk('VertexArray', owner);
     bindVao(gl, this._s.st, vao);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ibo);
     for (const [l, sz, o] of [[0, 3, 0], [1, 3, 12], [2, 2, 24], [3, 4, 32]]) this._attr(l, sz, vbo, VERTEX_STRIDE_BYTES, o);
     if (m.colors) this._attr(8, m.colorSize, m.colors);
     if (m.uvs1) this._attr(9, 2, m.uvs1);
-    if (m.tangents) this._attr(10, 4, m.tangents);
+    if (tan) this._attr(10, 4, tan);
     if (batch && inst) for (let c = 0; c < 4; c++) this._attr(4 + c, 4, inst, 64, c * 16, gl.FLOAT, 1);
     else if (inst) for (let i = 0; i < 4; i++) this._attr(4 + i, i < 3 ? 4 : 2, inst, 56, i * 16, gl.FLOAT, 1);
     else if (m.joints) { this._attr(4, 4, m.joints, 0, 0, gl.UNSIGNED_SHORT); this._attr(5, 4, m.weights); }
@@ -605,7 +529,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (!this._live) return;
     const s = this._s;
     for (const o of [...s.items, ...s.mesh.values()]) this._free(o.own);
-    s.items = []; s.mesh.clear();
+    s.items = []; s.mesh.clear(); s.groupPick.clear();
     for (const r of this._world.records) this._addObj(r);
     for (const sc of this._world.scatter) this._addScat(sc);
     this._dropUnused();
@@ -620,15 +544,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         st.bDirty = true;
       }
       const bBox = st.plan?.batchBox;
-      if (bBox && it.bSlot >= 0) {
-        const c = r.center, q = r.radius;
-        if (c[0] - q < bBox[0]) bBox[0] = c[0] - q - 0.5;
-        if (c[1] - q < bBox[1]) bBox[1] = c[1] - q - 0.5;
-        if (c[2] - q < bBox[2]) bBox[2] = c[2] - q - 0.5;
-        if (c[0] + q > bBox[3]) bBox[3] = c[0] + q + 0.5;
-        if (c[1] + q > bBox[4]) bBox[4] = c[1] + q + 0.5;
-        if (c[2] + q > bBox[5]) bBox[5] = c[2] + q + 0.5;
-      }
+      if (bBox && it.bSlot >= 0) growBox6(bBox, r.center, r.radius);
     };
     s.sceneVer++; s.planDirty = true; s.bValid = false; s.bDirty = true; s.sunCache = null; s.lightsUploaded = false;
     if (this.environment.hdri) this.setHDRI(this.environment.hdri);
@@ -636,11 +552,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
 
   _addObj(r) {
-    const gm = this._mesh(r.mesh.source), item = { ...describe(this.scene, r.obj, 0, 0, true), id: r.id, pickId: r.pickId, rec: r, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPO[r.topology] ?? 4, skin: (gm.joints || gm.hasCsrSkin) ? r.skin : null, bSlot: -1, lc0: 0, lc1: 0, lc2: 0, tPos: null, inView: true, castVis: true };
-    r.item = item; this._place(item); this._dress(item);
-    if (item.skin && !this._s.skin.has(item.skin)) this._pose(item.skin);
-    if (gm.targets.length || gm.hasCsrMorph || gm.hasCsrSkin) this._morph(item);
-    this._s.items.push(item);
+    const gm = this._mesh(r.mesh.source), base = { ...describe(this.scene, r.obj, 0, 0, true), id: r.id, pickId: r.pickId, rec: r, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPO[r.topology] ?? 4, skin: (gm.joints || gm.hasCsrSkin) ? r.skin : null, bSlot: -1, lc0: 0, lc1: 0, lc2: 0, tPos: null, inView: true, castVis: true, sliceStart: 0, sliceCount: gm.count };
+    const items = glIoMod ? glIoMod.expandGlObjectGroups(this.scene, r, gm, base, this._s.groupPick) : [base];
+    r.item = items[0];
+    for (const it of items) { this._place(it); this._dress(it); this._s.items.push(it); }
+    if (r.item.skin && !this._s.skin.has(r.item.skin)) this._pose(r.item.skin);
+    if (gm.targets.length || gm.hasCsrMorph || gm.hasCsrSkin) this._morph(r.item);
     this._s.planDirty = true;
   }
 
@@ -671,6 +588,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const s = this._s;
     if (prevMirrored !== undefined && prevMirrored !== item.mirrored) s.planDirty = true;
     if (s.bValid && item.bSlot >= 0) { this._b.bd.set(m, item.bSlot); s.bDirty = true; }
+    if (item.siblings) for (let i = 1; i < item.siblings.length; i++) Object.assign(item.siblings[i], { normals: item.normals, mirrored: item.mirrored, lc0: item.lc0, lc1: item.lc1, lc2: item.lc2 });
   }
 
   _movePosFast(r, x, y, z) {
@@ -709,97 +627,14 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       if (!w.boundsDirty) {
         const box = w.box;
         if (!box || w.records.size < 64) w.boundsDirty = true;
-        else {
-          const c = r.center, q = r.radius, lo = box.lo, hi = box.hi;
-          if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
-          if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
-          if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
-          if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
-          if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
-          if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
-        }
+        else growLoHi(box.lo, box.hi, r.center, r.radius);
       }
     }
     return true;
   }
 
-  /** Flat-slab WebGL 2 batch position fast path: WeakMap id-list cache, 0 normalMatrix rebuilds, direct instance slab writes. */
-  updatePositions(ids, xyz) {
-    const w = this._world;
-    if (!w || !ids || !xyz) return 0;
-    const s = this._s, n = Math.min(ids.length, Math.floor(xyz.length / 3));
-    if (n <= 0) return 0;
-    let cached = this._posCache.get(ids);
-    if (!cached || cached.ver !== s.sceneVer || cached.n !== n) {
-      const recs = w.records, byId = recs.byId, outRecs = new Array(n);
-      let allLive = true;
-      for (let i = 0; i < n; i++) {
-        const id = ids[i];
-        const r = typeof id === 'string' ? byId.get(id) : this._object(id, 'updatePositions');
-        if (r === undefined || !r.item) { allLive = false; outRecs[i] = r ?? null; }
-        else outRecs[i] = r;
-      }
-      cached = { ver: s.sceneVer, n, recs: outRecs, allLive };
-      if (allLive) this._posCache.set(ids, cached);
-    }
-    const recs = cached.recs, bd = this._b.bd, writeSlab = s.bValid, recSize = w.records.size;
-    const bBox = s.plan?.batchBox ?? null;
-    let moved = 0, anyShadow = false, slabTouched = false;
-    let box = w.boundsDirty ? null : w.box;
-    let lo = box && recSize >= 64 ? box.lo : null, hi = lo ? box.hi : null;
-    for (let i = 0; i < n; i++) {
-      const r = recs[i];
-      if (!r) continue;
-      const i3 = i * 3, x = xyz[i3], y = xyz[i3 + 1], z = xyz[i3 + 2];
-      if (!r.item || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-        if (w.movePosOnly(r, x, y, z)) moved++;
-        continue;
-      }
-      const it = r.item, m = r.matrix, p64 = r.pos64;
-      p64[0] = x; p64[1] = y; p64[2] = z;
-      m[12] = x; m[13] = y; m[14] = z;
-      if (r.center !== p64) { const o = r.center; o[0] = it.lc0 + x; o[1] = it.lc1 + y; o[2] = it.lc2 + z; }
-      if (it.tPos) { const tp = it.tPos; tp[0] = x; tp[1] = y; tp[2] = z; }
-      else {
-        const t = r.obj.transform;
-        if (t && typeof t === 'object' && t.length === undefined && t.matrix == null) { t.pos = [x, y, z]; it.tPos = t.pos; }
-        else if (t && t.length >= 16) { t[12] = x; t[13] = y; t[14] = z; }
-        else r.obj.pos = [x, y, z];
-      }
-      if (writeSlab && it.bSlot >= 0) {
-        const off = it.bSlot;
-        bd[off + 12] = x; bd[off + 13] = y; bd[off + 14] = z;
-        slabTouched = true;
-      }
-      if (bBox && it.bSlot >= 0) {
-        const c = r.center, q = r.radius;
-        if (c[0] - q < bBox[0]) bBox[0] = c[0] - q - 0.5;
-        if (c[1] - q < bBox[1]) bBox[1] = c[1] - q - 0.5;
-        if (c[2] - q < bBox[2]) bBox[2] = c[2] - q - 0.5;
-        if (c[0] + q > bBox[3]) bBox[3] = c[0] + q + 0.5;
-        if (c[1] + q > bBox[4]) bBox[4] = c[1] + q + 0.5;
-        if (c[2] + q > bBox[5]) bBox[5] = c[2] + q + 0.5;
-      }
-      if (r.visible && r.castShadow) {
-        anyShadow = true;
-        if (lo) {
-          const c = r.center, q = r.radius;
-          if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
-          if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
-          if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
-          if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
-          if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
-          if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
-        } else if (!w.boundsDirty) {
-          w.boundsDirty = true;
-        }
-      }
-      moved++;
-    }
-    if (slabTouched) s.bDirty = true;
-    if (anyShadow) w.shadowVersion++;
-    return moved;
-  }
+  /** Flat-slab WebGL 2 batch position fast path delegated to lazy `viewer-io.mjs` (0 B in eager WebGL 2 boot). */
+  updatePositions(ids, xyz) { return glIoMod ? glIoMod.updateGlPositions(this, ids, xyz, growBox6, growLoHi) : 0; }
 
   setVisible(ref, visible) {
     const ok = super.setVisible(ref, visible);
@@ -814,8 +649,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   updateTexture(target, slot) { return this._live && glIoMod ? glIoMod.updateGlTexture(this.gl, this._s, target, slot, (m, p) => this._redress(m, p)) : false; }
 
   _dress(item) {
-    const { raw, material, layer } = describe(this.scene, item.entry, item.index, item.named, true);
+    const { raw, material, layer } = describe(this.scene, item.matEntry ?? item.entry, item.index, item.named, true);
     Object.assign(item, { raw, material, layer });
+    if (item.groupPickInfo) item.groupPickInfo.layer = layer;
     item.maps = SLOTS.map((slot) => this._tex(item, slot));
     item.image = item.maps[0];
     item.graph = item.material.fieldGraph?.glsl ? item.material.fieldGraph : null;
@@ -852,20 +688,20 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   whenTexturesReady() { return Promise.all(this._s.load.splice(0)).then(() => {}); }
 
   _pose(skin, range = null) { if (skin.source !== this._world.restSkin && glIoMod) glIoMod.uploadGlPose(this.gl, this._s, skin, UNITS.jt, (k, o) => this._mk(k, o), range); }
-  _morph(item) { if (glIoMod) glIoMod.applyGlMorph(this.gl, this._s, item, VERTEX_STRIDE_FLOATS, bindVao, (o, t, d) => this._buf(o, t, d), (o, g, b) => this._vao(o, g, b), this._world.restSkin, this.scene.skins); }
+  _morph(item) { if (glIoMod) glIoMod.applyGlMorph(this.gl, this._s, item, VERTEX_STRIDE_FLOATS, bindVao, (o, t, d) => this._buf(o, t, d), (o, g, b, tb) => this._vao(o, g, b, null, false, tb), this._world.restSkin, this.scene.skins); }
 
   _changed(what, x, patch) {
     if (!this._live) return;
     const s = this._s;
     if (what === 'scene') { if (this._h.env && !this.environment.hdri) { this._h.env.destroy?.(); this._h.env = this._h.src = null; } this._upload(); }
-    else if (what === 'moved') this._place(x.item);
-    else if (what === 'morphed') this._morph(x.item);
-    else if (what === 'posed') { this._pose(x); for (const it of s.items) if (it.gm.hasCsrSkin && (it.skin === x || it.skin?.source === x.source)) this._morph(it); }
+    else if (what === 'moved') { if (x.item) this._place(x.item); }
+    else if (what === 'morphed') { if (x.item) this._morph(x.item); }
+    else if (what === 'posed') { this._pose(x); for (const it of s.items) if (!it.groupSibling && it.gm.hasCsrSkin && (it.skin === x || it.skin?.source === x.source)) this._morph(it); }
     else if (what === 'dressed') { this._redress(x, patch); s.planDirty = true; }
     else if (what === 'rescattered') { s.items = s.items.filter((i) => !i.instances || this._free(i.own)); for (const sc of this._world.scatter) this._addScat(sc); this._dropUnused(); s.planDirty = true; }
     else if (what === 'closeGeometry') { this._free(s.mesh.get(x.source)?.own ?? []); s.mesh.delete(x.source); s.planDirty = true; }
     else if (what !== 'reworn') {
-      if (what !== 'added') s.items = s.items.filter((i) => i !== x.item || this._free(i.own));
+      if (what !== 'added') s.items = s.items.filter((i) => i.rec !== x || (i.groupPickInfo && s.groupPick.delete(i.pickId), this._free(i.own)));
       if (what !== 'removed') this._addObj(x);
       this._dropUnused();
       s.sceneVer++; s.planDirty = true;
@@ -879,7 +715,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       const again = openTexture(this.backend, this.scene, { id: m.id, material: patch }, null, slot), map = again && s.tex[again.srgb ? 1 : 0], old = map?.get(again.key);
       if (old) { this._free(old.own); map.delete(again.key); for (const it of s.items) if (it.maps?.includes(old)) this._dress(it); }
     }
-    for (const it of s.items) if ((it.named ? this.scene.materials[it.named] : wornMaterial(this.scene, it.entry)) === m.source) this._dress(it);
+    for (const it of s.items) if (it.raw === m.source || (it.named ? this.scene.materials[it.named] : wornMaterial(this.scene, it.matEntry ?? it.entry)) === m.source) this._dress(it);
     this._dropUnused();
   }
 
@@ -887,6 +723,11 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const s = this._s, imgs = new Set(s.items.flatMap((i) => i.maps ?? [])), skins = new Set(this._world.skins.values());
     for (const map of s.tex) for (const [k, img] of map) if (!imgs.has(img)) { this._free(img.own); map.delete(k); }
     for (const [sk, { own }] of s.skin) if (!skins.has(sk)) { this._free(own); s.skin.delete(sk); }
+  }
+
+  _depthTarget(w, h) {
+    const gl = this.gl;
+    return this._target(w, h, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT, [['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE], ['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR]]);
   }
 
   _target(w, h, int, fmt, type, att, params = []) {
@@ -940,7 +781,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   _mat(item, p, back) {
     const gl = this.gl, s = this._s, at = p.at, m = item.material, im = item.maps;
-    if (!item.look) item.look = packMat(m, im ? im.map((x) => (x?.ready ? x : null)) : []);
+    if (!item.look) item.look = glIoMod.packGlMat(m, im ? im.map((x) => (x?.ready ? x : null)) : []);
     gl.uniform4fv(at.M, item.look);
     if (at.far) gl.uniform4f(at.far, item.maxDistance ?? 0, item.radius, 0, m.windFreq);
     if (at.back) gl.uniform1i(at.back, Number(back));
@@ -979,8 +820,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     setCull(gl, s.st, name === 'glass' || !isTwoSided(item), back ? gl.FRONT : gl.BACK, item.mirrored ? gl.CW : gl.CCW);
     bindVao(gl, s.st, item.vao);
-    if (item.instances) gl.drawElementsInstanced(item.mode, item.gm.count, gl.UNSIGNED_INT, 0, item.count);
-    else gl.drawElements(item.mode, item.gm.count, gl.UNSIGNED_INT, 0);
+    const ic = item.sliceCount ?? item.gm.count, io = (item.sliceStart || 0) * 4;
+    if (item.instances) gl.drawElementsInstanced(item.mode, ic, gl.UNSIGNED_INT, io, item.count);
+    else gl.drawElements(item.mode, ic, gl.UNSIGNED_INT, io);
     this._calls++;
   }
 
@@ -1004,7 +846,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         continue;
       }
       if (it.entry.visible !== false && it.castShadow) anyCaster = true;
-      if (!s.inst || it.instances || it.skin || it.morphed || it.graph || it.mode !== 4 || it.entry.renderOrder) {
+      if (!s.inst || it.instances || it.skin || it.morphed || it.graph || it.mode !== 4 || it.entry.renderOrder || it.isGroupSlice) {
         singles.push(it);
         continue;
       }
@@ -1155,7 +997,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
 
   render(rawCamera, time = 0, opts = {}) {
-    if (!this._live) return false;
+    if (!this._live || !glIoMod) return false;
     const gl = this.gl, s = this._s, B = this._b, started = performance.now(), aov = AOV_MODES[this.aovMode], sh = this.shadowSize > 0 ? this.environment.shadowStrength : 0;
     const box = opts?.viewport?.length >= 4 ? opts.viewport : null;
     const vw0 = box ? Math.max(1, Math.round(box[2])) : this.width, vh0 = box ? Math.max(1, Math.round(box[3])) : this.height;
@@ -1168,7 +1010,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const shOn = sh > 0 && aov === 0 && plan.anyCaster;
     const sun = shOn ? this._sunView(camera, rte) : null;
     if (!shOn) this._shadowArea = null;
-    packFrame(this.environment, camera, time, shOn ? sh : 0, rte, B.fb);
+    glIoMod.packGlFrame(this.environment, camera, time, shOn ? sh : 0, rte, B.fb);
     const hv = B.fb.subarray(64, 104), hd = this._h.env;
     if (hd?.isActive) {
       const mm = Math.max(0, (hd.mipCount || 1) - 1);
@@ -1215,12 +1057,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       it.castVis = Boolean(it.castShadow);
       if (it.instances || it.layer === 'water' || !it.rec) {
         it.inView = true;
-        if (it.mode === 4) totalTris += (it.gm.count / 3) * (it.count ?? 1);
+        if (it.mode === 4) totalTris += ((it.sliceCount ?? it.gm.count) / 3) * (it.count ?? 1);
       } else {
         const c = it.rec.center, r = it.rec.radius * (it.skin || it.morphed || it.material.wind > 0 ? 2 : 1) + (it.skin || it.morphed ? 1 : 0);
         if (inFrustum(B.fr, c[0] - ox, c[1] - oy, c[2] - oz, r)) {
           it.inView = true;
-          if (it.mode === 4) totalTris += (it.gm.count / 3) * (it.count ?? 1);
+          if (it.mode === 4) totalTris += ((it.sliceCount ?? it.gm.count) / 3) * (it.count ?? 1);
         } else {
           it.inView = false;
           B.culled++;
@@ -1259,19 +1101,19 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     setBlend(gl, s.st, false); setDepth(gl, s.st, true, true, gl.LEQUAL);
     if (shOn) {
       const sz = this.shadowSize;
-      if (!s.sh) s.sh = this._target(sz, sz, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT, [['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE], ['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR]]);
+      if (!s.sh) s.sh = this._depthTarget(sz, sz);
       bindTex(gl, s.st, s.hasS, UNITS.sm, null, null);
       gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, s.sh.fbo); gl.viewport(0, 0, sz, sz); gl.clear(gl.DEPTH_BUFFER_BIT);
       this._drawSolidPlan(plan, 'shadow', { vp: sun.matrix, e, h: hv, lc, lt, nl, rte }, true, allBatchCastVis, true);
       bindTex(gl, s.st, s.hasS, UNITS.sm, s.sh.tex, null);
       if (B.lsh.mode === 1) {
-        if (!s.lsh1) s.lsh1 = this._target(512, 512, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT, [['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE], ['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR]]);
+        if (!s.lsh1) s.lsh1 = this._depthTarget(512, 512);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, null, null);
         gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, s.lsh1.fbo); gl.viewport(0, 0, 512, 512); gl.clear(gl.DEPTH_BUFFER_BIT);
         this._drawSolidPlan(plan, 'shadow', { vp: B.lsh.m.subarray(0, 16), e, h: hv, lc, lt, nl, rte }, true, allBatchCastVis, true);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, s.lsh1.tex, null);
       } else if (B.lsh.mode === 2) {
-        if (!s.lsh6) s.lsh6 = this._target(768, 512, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, gl.DEPTH_ATTACHMENT, [['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE], ['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR]]);
+        if (!s.lsh6) s.lsh6 = this._depthTarget(768, 512);
         bindTex(gl, s.st, s.hasS, UNITS.uLocSm, null, null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, s.lsh6.fbo); gl.enable(gl.SCISSOR_TEST);
         for (let fi = 0; fi < 6; fi++) {
@@ -1357,7 +1199,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   async pickAt(x, y, rawCamera = this._camera, opts = null) {
     const [px, py] = this._pixel(x, y), blocked = this._blocked();
-    if (blocked) return this._miss(px, py, blocked);
+    if (blocked || !glIoMod) return this._miss(px, py, blocked || 'not-ready');
     const gl = this.gl, s = this._s, B = this._b, cm = (opts?.layerMask ?? rawCamera?.layerMask ?? this._camMask ?? 1) >>> 0;
     const camera = resolveGlCamera(rawCamera, this.width / Math.max(1, this.height), B);
     resetState(s.st);
@@ -1370,13 +1212,13 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.clearBufferuiv(gl.COLOR, 0, [0, 0, 0, 0]); gl.clearBufferfv(gl.DEPTH, 0, [1]);
     const eye = camera.eye, rte = Math.hypot(eye[0], eye[1], eye[2]) > RTE_D ? [eye[0], eye[1], eye[2]] : null;
     const vp = rte && camera.projGL ? mat4.viewProjRTE(eye, camera.target, camera.up ?? [0, 1, 0], camera.projGL, B.rvp) : camera.viewProjGL;
-    packFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
+    glIoMod.packGlFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
     if (s.ubo) { gl.bindBuffer(gl.UNIFORM_BUFFER, s.fUbo); gl.bufferSubData(gl.UNIFORM_BUFFER, 0, B.fb); gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, s.fUbo); }
     const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
     for (const it of s.items) if (it.entry.visible !== false && ((it.entry.layerMask ?? 1) & cm)) this._draw(it, 'pick', f);
     gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindVao(gl, s.st, null);
-    return out[0] ? this._hit(px, py, out[0], this._world.picked(out[0])) : this._miss(px, py);
+    return out[0] ? this._hit(px, py, out[0], s.groupPick.get(out[0]) ?? this._world.picked(out[0])) : this._miss(px, py);
   }
 
   dispose() {

@@ -4,7 +4,7 @@
 // SceneEdits is the same for renderers: the calls of the viewer, checked, and the answers they share.
 import {
   clamp, COMPACT_SCATTER_BYTES, computeBounds, didYouMean, materialKeysFor, MAX_CLUSTER_LIGHTS, normalizeMaterial, REMOVED_MATERIAL_KEYS, RENDER_LAYERS,
-  TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
+  stablePickId, TEXTURE_SLOTS, uniformProblem, vec3, warnOnce, warnUnknownKeys, wornMaterial,
 } from '../core/index.mjs';
 import { Index, moveRecord, moveRecordFast, moveRecordPosOnly, placeRecord, SceneRecords } from './scene-records.mjs';
 
@@ -359,7 +359,7 @@ export class LiveScene {
     this.readLayer(r, obj, `Object "${id}"`);
     // The name of a material that came with another object means nothing once that object is gone.
     if (typeof obj.material === 'string' && !material.declared && material.source !== this.noMaterial) obj.material = material.source;
-    const rawG = obj.groups?.length ? obj.groups : (obj.mesh?.groups?.length && (Array.isArray(obj.material) || obj.mesh.groups.some((g) => g?.material != null || g?.materialIndex != null)) ? obj.mesh.groups : null);
+    const rawG = obj.groups?.length ? obj.groups : (obj.mesh?.groups?.length && (Array.isArray(obj.material) || obj.mesh.groups.some((g) => g?.material != null || g?.materialIndex != null || g?.id != null || g?.pickId != null)) ? obj.mesh.groups : null);
     if (rawG) {
       const subList = [];
       for (let k = 0; k < rawG.length; k++) {
@@ -369,7 +369,12 @@ export class LiveScene {
           : Array.isArray(obj.material) ? this.materialOrPlain({ material: obj.material[g.materialIndex ?? 0] }, `Object "${id}" group ${k}`)
           : g.materialIndex != null ? this.materialOrPlain({ materialIndex: g.materialIndex }, `Object "${id}" group ${k}`) : material;
         gm.users++;
-        subList.push(Object.assign({}, r, { material: gm, skin: null, slot: -1, groupIndex: -1, morphSlot: -1, skinGroup: null, group: null, sliceStart: start, sliceCount: cnt, sliceMesh: null, parent: r, subIndex: k }));
+        const hasSubPick = g.id != null || g.pickId != null;
+        const subId = g.id != null ? String(g.id) : r.id;
+        const subPick = hasSubPick ? this.records.allocPickId(g.pickId ?? stablePickId(`${id}/${subId}`), obj.sharedPickId) : r.pickId;
+        const sub = Object.assign({}, r, { id: subId, name: g.name ?? (g.id != null ? subId : r.name), pickId: subPick, material: gm, skin: null, slot: -1, groupIndex: -1, morphSlot: -1, skinGroup: null, group: null, sliceStart: start, sliceCount: cnt, sliceMesh: null, parent: r, subIndex: k });
+        if (hasSubPick) this.records.byPick.add(subPick, sub);
+        subList.push(sub);
       }
       if (subList.length) { r.subRecords = subList; r.isGroupParent = true; }
     }
@@ -386,7 +391,7 @@ export class LiveScene {
     if (this.records.byObject.has(obj)) obj = list[i] = { ...obj };
     const wanted = obj.id !== undefined ? String(obj.id) : `obj_${i}`, id = this.records.freeId(wanted);
     if (id !== wanted) { refuse(`Two objects have the id "${wanted}"; the second one is now "${id}".`); obj.id = id; }
-    try { this.insert(obj, id, this.materialOrPlain(obj, `Object "${id}"`)); this.listsDirty = true; } catch (e) { return refuse(`${e.message} The object is not drawn.`); }
+    try { this.insert(obj, id, this.materialOrPlain(obj, `Object "${id}"`)); this.listsDirty = true; } catch (e) { if (e instanceof RangeError) throw e; return refuse(`${e.message} The object is not drawn.`); }
     return true;
   }
 
@@ -400,7 +405,7 @@ export class LiveScene {
     if (typeof m === 'string') return refuse(`add("${id}"): ${m}`);
     const obj = { ...given, id };
     let r;
-    try { r = this.insert(obj, id, m); } catch (e) { return refuse(`${e.message} The object was not added.`); }
+    try { r = this.insert(obj, id, m); } catch (e) { if (e instanceof RangeError) throw e; return refuse(`${e.message} The object was not added.`); }
     // The entry looks like one that createScene() makes.
     const at = this.declared.indexOf(m);
     Object.assign(obj, { name: r.name, pickId: r.pickId, material: Array.isArray(obj.material) ? obj.material : m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
@@ -593,7 +598,10 @@ export class LiveScene {
   /** What a pick id stands for, or null. */
   picked(id) {
     const r = this.records.byPick.get(id);
-    if (r) return { id: r.id, name: String(r.name), layer: r.layer ?? r.material.look.layer, objectIndex: this.records.objects.indexOf(r.obj) };
+    if (r) {
+      const base = r.parent ?? r;
+      return { id: r.id, name: String(r.name), layer: r.layer ?? r.material.look.layer, objectIndex: this.records.objects.indexOf(base.obj), ...(r.parent ? { parentId: base.id, groupIndex: r.subIndex } : null) };
+    }
     const [s, instanceIndex] = this.pickedScatter(id) ?? [];
     return s ? { id: s.id, name: s.name, layer: s.layer ?? s.material.look.layer, objectIndex: -1, isScatter: true, instanceIndex } : null;
   }

@@ -7,7 +7,7 @@ implementations in two distinct categories:
   (a) Algorithm- and format-compatible implementations modeled on published
       open-source projects and wire formats (Sections 1–3 below).
   (b) Independent clean-room implementations of published specifications,
-      research papers, and public-domain hash/PRNG algorithms (Sections 4–7 below).
+      research papers, and public-domain hash/PRNG algorithms (Sections 4–8 below).
 
 --- (a) Algorithm- and Format-Compatible Implementations ---
 
@@ -45,7 +45,7 @@ implementations in two distinct categories:
 
 5. Khronos PBR Neutral Tone Mapping & glTF 2.0 Extensions (Apache License 2.0 / Khronos)
    Copyright (c) Khronos Group Inc.
-   Used in: `src/gpu/shaders-post.mjs`, `src/gpu/pbr-include.mjs`, `src/gltf/`
+   Used in: `src/gpu/post-shaders.mjs`, `src/gpu/pbr-include.mjs`, `src/gltf/`
    Scope: Clean-room implementation of the Khronos PBR Neutral tone-mapping
           operator and glTF 2.0 / `KHR_materials_*` physically based rendering
           material specifications.
@@ -72,3 +72,28 @@ implementations in two distinct categories:
    - lowbias32 (32-bit integer hash finalizer, constants `0x7feb352d`, `0x846ca68b`; Unlicense / public domain):
      Chris Wellons (`hash-prospector`)
      Used in: `src/core/random.mjs`
+   - IEEE 802.3 CRC-32 (reflected polynomial `0xedb88320`; public domain / IEEE Std 802.3):
+     Used in: `src/bake/format.mjs`
+   - MurmurHash3 `fmix` finalizer constants (`0x85ebca6b`, `0xc2b2ae35`, `0x27d4eb2f`; public domain):
+     Austin Appleby
+     Used in: `src/bake/format.mjs`
+
+8. Subsurface Scattering, Hair/Strand Shading & Stochastic Transparency Papers
+   - Separable Subsurface Scattering (SSSS):
+     Jorge Jimenez, Veronica Sundstedt, Diego Gutierrez (SIGGRAPH 2009);
+     Jorge Jimenez, Karoly Zsolnai, Adrian Jarabo, Christian Freude, Thomas Auzinger,
+     Xian-Chun Wu, Javier von der Pahlen, Michael Wimmer, Diego Gutierrez (CGF 2015)
+     Used in: `src/gpu/ssss.mjs`
+   - Physically Based Hair/Fiber Shading & Dual Scattering:
+     Stephen R. Marschner, Henrik Wann Jensen, Mike Cammarano, Steve Worley, Pat Hanrahan (SIGGRAPH 2003);
+     Eugene d'Eon, Guillaume Francois, Martin Hill, Joe Letteri, Jean-Marie Aubry (EGSR 2011);
+     Arno Zinke, Cem Yuksel, Andreas Weber, John Keyser (SIGGRAPH 2008)
+     Used in: `src/gpu/strands.mjs`
+   - Stochastic Transparency & Interleaved Gradient Noise (IGN):
+     Eric Enderton, Erik Sintorn, Peter Shirley, David Luebke (I3D 2010);
+     Jorge Jimenez (SIGGRAPH 2014, "Next Generation Post Processing in Call of Duty: Advanced Warfare")
+     Used in: `src/gpu/strands.mjs`
+   - Opacity Shadow Maps & Deep Opacity Maps:
+     Tae-Yong Kim, Ulrich Neumann (EGWR 2001);
+     Cem Yuksel, John Keyser (EGSR 2008)
+     Used in: `src/gpu/strands.mjs`

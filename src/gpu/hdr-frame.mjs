@@ -1,7 +1,7 @@
 // @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite, G3 staged custom passes)
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
 import { traitBits } from './pbr-include.mjs';
-import { runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
+import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
 const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
@@ -138,10 +138,10 @@ export async function runSetPost(r, name) {
 export function ensureHdrTargets(r, needTransDepth = false) {
   const rt = r._rt, settings = r._settings, width = r.width, height = r.height, halves = r._halves;
   const lists = r._world?.lists, ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive);
-  const needWboit = Boolean(lists?.wboit?.length), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows || vsmOn);
+  const needWboit = Boolean(lists?.wboit?.length || r._strands?.hasSoftTips), needMotion = r._motionRequests > 0, needContact = Boolean(settings.contactShadows || vsmOn);
   const needTrBg = Boolean(lists && (lists.water.length > 0 || lists.glass.length > 0));
   const seeThrough = Boolean(lists && (lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0))
-    || r._working('render').some((c) => c.stage === 'transparent');
+    || Boolean(r._strands?.hasSoftTips) || r._working('render').some((c) => c.stage === 'transparent');
   const customNeedsOpq = r._working('compute').some((c) => c.needsOpaqueColor) || r._working('render').some((c) => c.needsOpaqueColor);
   const customNeedsDepth = r._working('compute').some((c) => c.needsDepth) || r._working('render').some((c) => c.needsDepth);
   const target = (nm, tw, th, fmt, u, sm) => r._target(nm, tw, th, fmt, u, sm);
@@ -268,7 +268,7 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 export function renderHdrPath(r, c) {
   const { enc, lists, opts, viewport, eye, msaa, seeThrough, smooth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, custom, computes, layerMask = 1 } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
-  const hasOrder = Boolean(r._world?.hasRenderOrder), useLx = Boolean(bg.lightExt && (pipes.traits & LIGHT_EXT_BIT));
+  const hasOrder = Boolean(r._world?.hasRenderOrder), g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
   const ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive), rvtOn = Boolean(r._worldPasses?.rvtActive);
   const ao = (s.ssao || s.ssgi) && smooth, ssr = r._has('ssr'), taa = r._has('taa') && !viewport, hasCustom = custom.length > 0;
   const customNeedsOpq = computes.some((x) => x.needsOpaqueColor) || custom.some((x) => x.needsOpaqueColor);
@@ -292,6 +292,7 @@ export function renderHdrPath(r, c) {
   const activeVis = r._activeVisProviders();
   const visCtx = activeVis.length ? { ...c.ctx, targets: r.getFrameGraphTargets() } : null;
   for (const vp of activeVis) vp.prepare?.(visCtx);
+  if (r._strands?.hasActive && !r._aside) calls += r._strands.encodeDom(enc, r);
 
   // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
   let prepassRan = false;
@@ -369,11 +370,12 @@ export function renderHdrPath(r, c) {
   calls += r._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & layerMask) === 0)) ? null : sc.pipe), (sc) => {
     solid.setBindGroup(1, sc.drawGroup);
     if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
-    else if (useLx && bg.empty) solid.setBindGroup(2, bg.empty);
-    if (useLx) solid.setBindGroup(3, bg.lightExt);
+    else if (g3Bg && bg.empty) solid.setBindGroup(2, bg.empty);
+    if (g3Bg) solid.setBindGroup(3, g3Bg);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
   calls += drawCustom(solid, 'postOpaque', true);
+  if (r._strands?.hasActive) calls += r._strands.encodeOpaque(solid, r, layerMask);
   const skyP = pipes.use('sky') ?? pipes.get('sky');
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++; }
   calls += drawCustom(solid, 'postOpaque', false);
@@ -482,12 +484,14 @@ export function renderHdrPath(r, c) {
   if (r._motionPass && rt.mvv) {
     const mvDepth = rt.odv ?? (!msaa && rt.dv ? rt.dv : null);
     const mvDepthFmt = mvDepth === rt.dv ? r._depthFormat : 'depth32float';
+    const prevInst = r._preSkin?.prevInstanceBuf ?? ext?._prevInstanceBuf ?? r._prevInstanceBuf ?? null;
+    applyPendingHistoryResetsOp(r, enc, prevInst);
     const mc = mvDepth ? r._motionPass.encode(enc, {
       frameMatBg: bg.mainScene,
       depthView: mvDepth,
       depthFormat: mvDepthFmt,
       motionView: rt.mvv,
-      prevInstanceBuf: r._preSkin?.prevInstanceBuf ?? ext?._prevInstanceBuf ?? r._prevInstanceBuf ?? null,
+      prevInstanceBuf: prevInst,
       preSkin: r._preSkinActive ? r._preSkin : null,
       world: r._world,
       time: c.ctx.time,
@@ -495,6 +499,9 @@ export function renderHdrPath(r, c) {
       jitterY: r._taauJitter?.ndcY ?? 0,
     }) : 0;
     calls += mc;
+    if (r._strands?.hasActive && mvDepth) {
+      calls += r._strands.encodeMotion(enc, r, { motionView: rt.mvv, depthView: mvDepth, depthFormat: mvDepthFmt, layerMask });
+    }
     if (mc > 0 && ext) ext.stats.motion++;
   }
   if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height);
@@ -512,8 +519,9 @@ export function renderHdrPath(r, c) {
       + fullscreenPass(r, enc, rt.sBv, sBlrPipe, bg.blur[0], 'clear', drsHalfVp, hw, hh)
       + fullscreenPass(r, enc, rt.sAv, sBlrPipe, bg.blur[1], 'clear', drsHalfVp, hw, hh);
   }
-  const hasWboit = lists.wboit?.length > 0;
-  if (seeThrough) {
+  const hasStrandWboit = Boolean(r._strands?.hasSoftTips);
+  const hasWboit = (lists.wboit?.length > 0) || hasStrandWboit;
+  if (seeThrough || hasStrandWboit) {
     // 1x transparent pass over resolved opaque color (rt.hv). Never alias writable depthStencilAttachment with sampled rt.odv:
     const writesDepth = lists.water.length > 0 || Boolean(c.transWritesDepth);
     const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater || (needsDepth && !needOdCopy);
@@ -574,6 +582,7 @@ export function renderHdrPath(r, c) {
       applyDrsVp(wp);
       wp.setBindGroup(0, bg.mainScene);
       calls += r._draw(wp, lists.wboit, false, null, false, transOpts);
+      if (hasStrandWboit) calls += r._strands.encodeWboit(wp, r, layerMask, transOpts.depthFormat);
       wp.end();
       calls += fullscreenPass(r, enc, rt.hv, 'wboitRes', bg.wboitRes, 'load', drsVp, width, height);
     }
@@ -598,11 +607,11 @@ export function renderHdrPath(r, c) {
       for (const it of r._world.lists.pick) {
         if (!it.n) continue;
         if (it.n === 1) {
-          if (selSet.has(it.r?.id)) selItems.push(it);
+          if (selSet.has(it.r?.id) || (it.r?.parent && selSet.has(it.r.parent.id))) selItems.push(it);
         } else {
           const recs = it.r?.group?.records;
           if (recs) for (const rec of recs) {
-            if (rec.visible && selSet.has(rec.id) && rec.slot >= 0) selItems.push({ ...it, r: rec, first: rec.slot, n: 1 });
+            if (rec.visible && (selSet.has(rec.id) || (rec.parent && selSet.has(rec.parent.id))) && rec.slot >= 0) selItems.push({ ...it, r: rec, first: rec.slot, n: 1 });
           }
         }
       }

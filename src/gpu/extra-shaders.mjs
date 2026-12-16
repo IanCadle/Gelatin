@@ -34,12 +34,13 @@ const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCo
 const GROUP0_SAMPLED_TEXTURES = 12;
 
 /** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying WebGPU 1.0 texture limits. */
-export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false) {
+export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false, sunVisActive = false) {
   if (!textures || typeof textures !== 'object') return [];
   const entries = Array.isArray(textures) ? textures.map((t) => [t.name, t]) : Object.entries(textures);
-  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - GROUP0_SAMPLED_TEXTURES - (lightExtActive ? 1 : 0));
+  const reserved = GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0) + (sunVisActive ? 2 : 0);
+  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - reserved);
   if (entries.length > maxExt) {
-    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after ${GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0)} engine textures); clamping to ${maxExt}.`);
+    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after ${reserved} engine textures); clamping to ${maxExt}.`);
   }
   const usedList = Array.isArray(texturesUsed) ? texturesUsed : [];
   const seenSamplers = new Set();
@@ -197,10 +198,10 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const pre = (!hIn ? `struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f${synTan ? ',tangent:vec4f' : ''}${synUv1 ? ',uv1:vec2f' : ''}${synLocal ? ',localPos:vec3f' : ''},vCol:vec4f};\n` : '') +
     (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
   const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
-  const hAo = hasOut('ao'), hNo = hasOut('normalOffset');
+  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal'), hOp = hasOut('opacity');
   const hH = !hOut || hasOut('height'), hEm = !hOut || hasOut('emissive'), hCo = !hOut || hasOut('clearcoat');
   const hCcr = hasOut('clearcoatRoughness'), hSpec = hasOut('specular'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hSss = hasOut('sss');
-  const needTan = hasIn('tangent') || hasIn('worldTan');
+  const needTan = hasIn('tangent') || hasIn('worldTan') || hNrm;
   const needLocal = hasIn('localPos');
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
@@ -274,7 +275,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const bumpCode = hasAnalyticGrad
     ? `let hg=${gradCall};let sg=hg-Ng*dot(hg,Ng);N=safeNormalize(N-sg*(mt.texMapping.w*0.35),Ng);`
     : (hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(mt.texMapping.w*0.35),Ng);' : '');
-  const extSpecs = Array.isArray(opts?.extTextures) ? opts.extTextures : normalizeExtTextureSpecs(opts?.textures, opts?.texturesUsed, opts?.maxSampledTexturesPerStage ?? 16, Boolean(opts?.lightExtActive));
+  const extSpecs = Array.isArray(opts?.extTextures) ? opts.extTextures : normalizeExtTextureSpecs(opts?.textures, opts?.texturesUsed, opts?.maxSampledTexturesPerStage ?? 16, Boolean(opts?.lightExtActive), Boolean(opts?.sunVisActive));
   const extBindWgsl = buildExternalTextureBindingsWgsl(extSpecs, /\bvar<uniform>\s*u_g4f\b/.test(s));
   // Build positional G4FieldInput(...) in exact struct declaration order (supports classic 7/9/10-field & Phase-0 13-field structs!).
   const fiMap = {
@@ -313,16 +314,18 @@ var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
 ${fiDecl}
 ${uniSetup}
-var N=Ng;${bumpCode}
+var N=Ng;${hNrm ? 'var fTbn=cotF(Ng,dx,dy,ux,uy);if(hasVT){fTbn=mat3x3f(vT,vB,Ng);}let fN0=safeNormalize(fo.normal,vec3f(0.0,0.0,1.0));N=safeNormalize(fTbn*vec3f(fN0.xy*mt.texMapping.w,max(fN0.z,0.05)),Ng);' : ''}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
 let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
 ${matMods.join('')}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let rg0=clamp(fo.roughness,0.03,0.98);let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},${hCcr ? 'clamp(fo.clearcoatRoughness,0.03,0.95)' : 'clamp(mt.metalClearcoat.z,0.03,0.95)'},ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
-if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);return vec4f(res.rgb,select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
+if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};return vec4f(res.rgb,select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
+struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}
-@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,true);}${vs}`;
+@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,true);}
+@fragment fn fs_wboit_accum(i:MeshVsOut,@builtin(front_facing)ff:bool)->WboitOut{let r=evalCfCore(i,ff,true);let a=clamp(r.a,0.0,1.0);if(a<=0.002){discard;}let lz=rzLin(i.clip.z,u_frame.camRightNear.w,u_frame.camUpFar.w);let w=clamp(pow(a,1.2)*max(1e-2,min(512.0,0.03/(1e-5+pow(lz/200.0,4.0)))),1e-2,512.0);return WboitOut(vec4f(r.rgb*a,a)*w,vec4f(a));}${vs}`;
 }
 
 export const DEPTH_PREPASS_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_I}${V_COL}
@@ -555,11 +558,12 @@ export function registerPostDescribed(described, m, args) {
 
 export function registerTransDescribed(described, m, args) {
   if (described.w) return;
-  const { rp, pl, b, plP, vbC, dsM, BLEND } = args, { vb1, vbSC, dsR, hdrBl } = makeExtraEnv(args);
+  const { rp, pl, b, plP, vbC, dsM, BLEND } = args, { vb1, vbSC, plPS, dsR, hdrBl } = makeExtraEnv(args);
   const plTr = pl(b.tr, b.mi), plWater = pl(b.tr, b.mi, b.water), plTrS = pl(b.tr, b.ms);
   const hdrPre = [{ format: 'rgba16float', blend: BLEND.premultiplied }];
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+  const wbT = [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }];
   Object.assign(described, {
     w: rp(plWater, m.WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 0 }),
     gB: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
@@ -570,8 +574,10 @@ export function registerTransDescribed(described, m, args) {
     gSBCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
     gSF: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ds: dsR, m: 0 }),
     gSFCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ff: 'cw', ds: dsR, m: 0 }),
-    wboit: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
-    wboitCW: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, ff: 'cw', t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
+    wboit: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, t: wbT, ds: dsR, m: 0 }),
+    wboitCW: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, ff: 'cw', t: wbT, ds: dsR, m: 0 }),
+    wboitS: rp(plPS, m.WBOIT_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_wboit_accum', { vb: vbSC, t: wbT, ds: dsR, m: 0 }),
+    wboitSCW: rp(plPS, m.WBOIT_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_wboit_accum', { vb: vbSC, ff: 'cw', t: wbT, ds: dsR, m: 0 }),
     wboitRes: rp(pl(b.wboitRes), m.WBOIT_RESOLVE_WGSL, 'vs_post', 'fs_wboit_resolve', { t: hdrBl }),
     shCatch: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', t: hdrPre, ds: dsR, m: 0 }),
     shCatchCW: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', ff: 'cw', t: hdrPre, ds: dsR, m: 0 }),
@@ -658,15 +664,19 @@ export function getStencilResolveBitPipe(pipes, bit) {
 /** Build custom defineMaterial() field pipeline variants inside lazy extra-shaders.mjs (saves eager /gpu Brotli). */
 export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiWgsl, patchCrowdSkinWgsl, shaderProblem) {
   const d = pipes.device, l = pipes.layouts;
+  const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+  const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
   const variants = [
     ['opaque', 'fs_pbr', { format: 'rgba16float' }, true, 'back', pipes.msaa],
     ['cutout', 'fs_pbr', { format: 'rgba16float' }, true, 'none', pipes.msaa],
     ['blend', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'back', 1],
     ['blendDS', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'none', 1],
+    ['wboit', 'fs_wboit_accum', [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], false, 'none', 1],
   ];
   const fields = extractFieldUniforms(graph);
   const lightExtActive = Boolean(pipes.traits >= 0 && (pipes.traits & traitBits({ LIGHT_EXT: true })));
-  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16, lightExtActive);
+  const sunVisActive = Boolean(pipes._sunVisActive);
+  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16, lightExtActive, sunVisActive);
   const group2Layout = fields.length || extTextures.length ? getFieldGroup2Layout(d, l, extTextures) : null;
   made.group2Layout = group2Layout;
   made.extTextures = extTextures;
@@ -678,6 +688,7 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     displacementSpace: graph.vertexCompiled?.displacementSpace,
     extTextures,
     lightExtActive,
+    sunVisActive,
   })), pipes.ddgiWgsl);
   const module = d.createShaderModule({ code });
   const groups = [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])];
@@ -690,7 +701,7 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
       pipes.described[k] = Object.assign((overrideMod = null) => {
         const base = like(), m = overrideMod ?? module;
         return {
-          ...base, layout, vertex: { ...base.vertex, module: m }, fragment: { module: m, entryPoint, targets: [target] },
+          ...base, layout, vertex: { ...base.vertex, module: m }, fragment: { module: m, entryPoint, targets: Array.isArray(target) ? target : [target] },
           primitive: { topology: 'triangle-list', cullMode, frontFace },
           depthStencil: { ...base.depthStencil, depthWriteEnabled },
           multisample: { count: sampleCount },

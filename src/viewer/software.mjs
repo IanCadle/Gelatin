@@ -8,7 +8,7 @@ const loadSwIo = () => swIoMod ? Promise.resolve(swIoMod) : import('./viewer-io.
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
-import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObject, readScatter, warnScene } from './fallback.mjs';
+import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObjectGroups, readScatter, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
 
 // What a vertex carries: clip position (4), world position (3), normal (3), uv (2), uv of the image (2), curvature, cavity, thickness, colour (4).
@@ -21,6 +21,7 @@ const TRI_DEPTH = /* @__PURE__ */ new Float64Array(3);
 const TRI_CORNERS = /* @__PURE__ */ new Int32Array(3);
 const TRI_KEPT = /* @__PURE__ */ new Int32Array(4);
 const TRI_PARTS = /* @__PURE__ */ new Int32Array(6);
+const TRI_T = [0, 0, 0], TRI_B = [0, 0, 0];
 
 // --- images (bounded LRU cache) ---
 
@@ -234,7 +235,7 @@ function ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, pi
 function readItems(scene) {
   const seen = (entry) => entry?.mesh?.positions?.length && entry.visible !== false;
   return [
-    ...(scene.objects ?? []).flatMap((entry, i) => (seen(entry) ? [readObject(scene, entry, i)] : [])),
+    ...(scene.objects ?? []).flatMap((entry, i) => (seen(entry) ? readObjectGroups(scene, entry, i) : [])),
     ...(scene.scatterLayers ?? []).flatMap((entry, i) => (seen(entry) && entry.records?.byteLength ? readScatter(scene, entry, i) : [])),
   ];
 }
@@ -260,29 +261,15 @@ export function renderSoftware(input, camera = null, opts = {}) {
       for (let o = 0; o < picture.length; o += 3) { picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2]; }
     } else {
       // Unproject sky rays via camera-relative invViewProj so off-axis `principalOffset`, `roll`, and asymmetric sub-frustums match WebGPU & WebGL 2 pixel-identically!
-      const hasProj = Boolean(cam.projGL);
-      let ivp;
-      if (hasProj) {
-        const vr = new Float64Array(v);
-        vr[12] = 0; vr[13] = 0; vr[14] = 0; vr[15] = 1;
-        ivp = mat4.invert(mat4.multiply(cam.projGL, vr, new Float64Array(16)), new Float64Array(16));
-      } else {
-        ivp = mat4.invert(cam.viewProjGL, new Float64Array(16));
-      }
-      const m0 = ivp[0], m1 = ivp[1], m2 = ivp[2], m3 = ivp[3];
-      const m4 = ivp[4], m5 = ivp[5], m6 = ivp[6], m7 = ivp[7];
-      const m12 = ivp[12], m13 = ivp[13], m14 = ivp[14], m15 = ivp[15];
+      const vr = cam.projGL ? new Float64Array(v) : null;
+      if (vr) vr.set([0, 0, 0, 1], 12);
+      const m = mat4.invert(vr ? mat4.multiply(cam.projGL, vr, new Float64Array(16)) : cam.viewProjGL, new Float64Array(16));
       for (let y = 0, o = 0; y < height; y++) {
-        const ndcY = 1 - 2 * (y + 0.5) / height;
-        const y0 = m4 * ndcY + m12, y1 = m5 * ndcY + m13, y2 = m6 * ndcY + m14, y3 = m7 * ndcY + m15;
+        const ny = 1 - 2 * (y + 0.5) / height, y0 = m[4] * ny + m[12], y1 = m[5] * ny + m[13], y2 = m[6] * ny + m[14], y3 = m[7] * ny + m[15];
         for (let x = 0; x < width; x++, o += 3) {
-          const ndcX = 2 * (x + 0.5) / width - 1;
-          const iw = 1 / (m3 * ndcX + y3 || 1);
-          const dx = (m0 * ndcX + y0) * iw - (hasProj ? 0 : ex);
-          const dy = (m1 * ndcX + y1) * iw - (hasProj ? 0 : ey);
-          const dz = (m2 * ndcX + y2) * iw - (hasProj ? 0 : ez);
-          light.sky(dx, dy, dz, true, c);
-          picture[o] = c[0]; picture[o + 1] = c[1]; picture[o + 2] = c[2];
+          const nx = 2 * (x + 0.5) / width - 1, iw = 1 / (m[3] * nx + y3 || 1);
+          light.sky((m[0] * nx + y0) * iw - (vr ? 0 : ex), (m[1] * nx + y1) * iw - (vr ? 0 : ey), (m[2] * nx + y2) * iw - (vr ? 0 : ez), true, c);
+          picture.set(c, o);
         }
       }
     }
@@ -308,12 +295,13 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const fieldInput = { pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null };
 
   /** The colour of one pixel goes into `c`. Returns how much it covers what is behind, or 0 for nothing at all. */
-  const shade = (item, copy, kind, isBack, x, y, distance) => {
+  const shade = (item, copy, kind, isBack, x, y, distance, hasT = false) => {
     const m = item.material, t = item.image ? (sample(item.image, m, P[IMAGE_U], P[IMAGE_U + 1], texel), texel) : WHITE, alpha = clamp(t[3] * m.opacity * P[COLOR + 3], 0, 1);
     if (m.alphaCutoff > 0.001 && alpha < m.alphaCutoff) return 0;
-    const px = P[4], py = P[5], pz = P[6], l = Math.hypot(P[7], P[8], P[9]) || 1, flip = isBack && m.doubleSided ? -l : l, nx = P[7] / flip, ny = P[8] / flip, nz = P[9] / flip;
-    const pixel = y * width + x, curvature = P[CURVATURE], cavity = clamp(P[CAVITY], 0.05, 1);
-    if (distance < nearest[pixel]) {
+    const px = P[4], py = P[5], pz = P[6], l = Math.hypot(P[7], P[8], P[9]) || 1, flip = isBack && m.doubleSided ? -l : l;
+    let nx = P[7] / flip, ny = P[8] / flip, nz = P[9] / flip;
+    const pixel = y * width + x, curvature = P[CURVATURE], cavity = clamp(P[CAVITY], 0.05, 1), closer = distance < nearest[pixel];
+    if (closer) {
       nearest[pixel] = distance;
       pickIds[pixel] = item.pickId;
       normals[pixel * 3] = nx; normals[pixel * 3 + 1] = ny; normals[pixel * 3 + 2] = nz;
@@ -339,7 +327,18 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
       fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
       fieldInput.uniforms = m.uniforms;
-      const f = m.fieldGraph.cpu(fieldInput);
+      const f = m.fieldGraph.cpu(fieldInput), fn = f.normal;
+      if (fn && (fn[0] || fn[1])) {
+        const fl = vec3.len(fn);
+        if (fl > 1e-6) {
+          const n0 = fieldInput.normal, s = m.normalStrength / fl, fz = Math.max(fn[2] / fl, 0.05);
+          const tV = vec3.normalize(hasT ? vec3.sub(TRI_T, vec3.scale(n0, vec3.dot(TRI_T, n0))) : vec3.cross(Math.abs(ny) > 0.95 ? [1, 0, 0] : [0, 1, 0], n0));
+          const bV = hasT ? vec3.normalize(vec3.sub(TRI_B, vec3.scale(n0, vec3.dot(TRI_B, n0)))) : vec3.cross(n0, tV);
+          const w = vec3.normalize([0, 1, 2].map((k) => tV[k] * fn[0] * s + bV[k] * fn[1] * s + n0[k] * fz));
+          [nx, ny, nz] = w;
+          if (closer) normals.set(w, pixel * 3);
+        }
+      }
       for (let i = 0; i < 3; i++) { albedo[i] = Math.max(f.color[i], 0) * P[COLOR + i]; glowing[i] = Math.max(f.emissive[i], 0) * m.emissiveIntensity; }
       rough = clamp(f.roughness, 0.03, 0.98); metal = clamp(f.metallic, 0, 1); coat = clamp(f.clearcoat, 0, 1);
       ao = clamp(1 + (cavity - 1) * clamp(m.cavityDarken * 0.45, 0, 1), 0.08, 1);
@@ -362,9 +361,9 @@ export function renderSoftware(input, camera = null, opts = {}) {
     const indices = indicesOf(mesh);
     if (!isFilled(topo)) return;
     const placed = placeVertices(item, copy, env, cam, time, height, scene), { data, count } = placed, mirrored = !item.material.billboard && isMirrored(copy?.matrix ?? item.matrix);
-    const total = Math.floor((mesh.indexCount ?? indices.length) / 3);
+    const start = item.sliceStart || 0, total = Math.floor(Math.min(item.sliceCount ?? (mesh.indexCount ?? indices.length) - start, indices.length - start) / 3);
     stats.trianglesSubmitted += total;
-    for (let t = 0, b3 = 0; t < total; t++, b3 += 3) {
+    for (let t = 0, b3 = start; t < total; t++, b3 += 3) {
       const c0 = indices[b3], c1 = indices[b3 + 1], c2 = indices[b3 + 2];
       if (c0 >= count || c1 >= count || c2 >= count) { stats.trianglesCulled++; continue; }
       const i0 = c0 * STRIDE, i1 = c1 * STRIDE, i2 = c2 * STRIDE;
@@ -408,6 +407,17 @@ export function renderSoftware(input, camera = null, opts = {}) {
     let r1 = dx20 * (sy0 - yd) - dy20 * (sx0 - xd);
     let r2 = dx01 * (sy0 - ya) - dy01 * (sx0 - xa);
     const za = data[a + 2], zb = data[b + 2], zd = data[d + 2];
+    let hasT = false;
+    if (item.material.fieldGraph?.cpu) {
+      const du1 = data[b + 10] - data[a + 10], dv1 = data[b + 11] - data[a + 11], du2 = data[d + 10] - data[a + 10], dv2 = data[d + 11] - data[a + 11], det = du1 * dv2 - dv1 * du2;
+      if (Math.abs(det) > 1e-12) {
+        for (let k = 0; k < 3; k++) {
+          const e1 = data[b + 4 + k] - data[a + 4 + k], e2 = data[d + 4 + k] - data[a + 4 + k];
+          TRI_T[k] = (e1 * dv2 - e2 * dv1) / det; TRI_B[k] = (e1 * du2 - e2 * du1) / det;
+        }
+        hasT = true;
+      }
+    }
     for (let y = y0; y <= y1; y++, r0 += dx12, r1 += dx20, r2 += dx01) {
       let e0 = r0, e1 = r1, e2 = r2;
       const rowPix = y * width;
@@ -425,7 +435,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
         const pixel = rowPix + x;
         if (distance < nearZ || (!noDepth && distance >= depth[pixel])) continue;
         for (let k = 4; k < STRIDE; k++) P[k] = fa * data[a + k] + fb * data[b + k] + fd * data[d + k];
-        const cover = shade(item, copy, kind, isBack, x, y, noDepth ? nearZ : distance);
+        const cover = shade(item, copy, kind, isBack, x, y, noDepth ? nearZ : distance, hasT);
         if (cover === 0) continue;
         blendPixel(picture, pixel * 3, c, cover, item.material.blending);
       }
@@ -595,7 +605,7 @@ export class SoftwareRenderer extends FallbackRenderer {
       ? renderSoftware(this.scene, camera ?? this._lastCam, { width: this.renderWidth, height: this.renderHeight, aov: 'pickId', environment: this.environment, time: this._lastTime ?? 0, layerMask: mask })
       : this.frame;
     const id = f.pickIds[Math.min(f.height - 1, Math.floor((py + 0.5) / this.height * f.height)) * f.width + Math.min(f.width - 1, Math.floor((px + 0.5) / this.width * f.width))];
-    return id ? this._hit(px, py, id, this._world.picked(id)) : this._miss(px, py);
+    return id ? this._hit(px, py, id, this._world.picked(id) ?? f.idMap.get(id)) : this._miss(px, py);
   }
 
   getTelemetry() { return { ...super.getTelemetry(), renderWidth: this.renderWidth, renderHeight: this.renderHeight }; }

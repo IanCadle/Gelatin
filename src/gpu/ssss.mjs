@@ -48,10 +48,12 @@ const W4=array<vec3f,4>(
 fn evalJimenez(uv:vec2f)->vec4f{
   let c0=textureSampleLevel(srcTex,ssssSmp,uv,0.0);
   if(c0.a<0.5){return c0;}
+  let radScale=clamp(c0.a-1.0,0.0,4.0);
+  if(radScale<=0.001){return c0;}
   let dim=vec2f(textureDimensions(depthTex));
   let px0=vec2i(clamp(uv*dim,vec2f(0.0),dim-vec2f(1.0)));
   let d0=linDepth(textureLoad(depthTex,px0,0));
-  let radius=u_ssss.dirRadius.z;
+  let radius=u_ssss.dirRadius.z*radScale;
   let uvRad=clamp((radius*u_ssss.projParams.z)/max(d0,0.08),0.001,0.055);
   let stepUv=u_ssss.dirRadius.xy*vec2f(uvRad/max(u_ssss.projParams.w,0.1),uvRad)*u_ssss.vpParams.xy;
   let falloff=u_ssss.vpParams.z;
@@ -64,7 +66,7 @@ fn evalJimenez(uv:vec2f)->vec4f{
     for(var s=-1;s<=1;s=s+2){
       let suv=clamp(uv+o*f32(s),vec2f(0.0),uvMax);
       let sc=textureSampleLevel(srcTex,ssssSmp,suv,0.0);
-      if(sc.a>=0.5){
+      if(sc.a>=1.001){
         let spx=vec2i(clamp(suv*dim,vec2f(0.0),dim-vec2f(1.0)));
         let ds=linDepth(textureLoad(depthTex,spx,0));
         let dz=abs(d0-ds);
@@ -78,7 +80,7 @@ fn evalJimenez(uv:vec2f)->vec4f{
       }
     }
   }
-  return vec4f(sum/max(wSum,vec3f(1e-5)),1.0);
+  return vec4f(sum/max(wSum,vec3f(1e-5)),c0.a);
 }`;
 
 export const SSSS_BLUR_WGSL = `${SSSS_COMMON_WGSL}
@@ -89,8 +91,10 @@ export const SSSS_BLUR_WGSL = `${SSSS_COMMON_WGSL}
   let uv=i.uv*u_ssss.vpParams.xy;
   let orig=textureSampleLevel(origTex,ssssSmp,uv,0.0);
   if(orig.a<0.5){return vec4f(0.0);}
+  let radScale=clamp(orig.a-1.0,0.0,4.0);
+  if(radScale<=0.001){return vec4f(0.0);}
   let blurred=evalJimenez(uv).rgb;
-  let strength=clamp(u_ssss.dirRadius.w,0.0,1.0);
+  let strength=clamp(u_ssss.dirRadius.w*min(radScale,1.0),0.0,1.0);
   return vec4f((blurred-orig.rgb)*strength,0.0);
 }`;
 
@@ -170,9 +174,11 @@ export function injectSsssDiffWgsl(code) {
     'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc;indRd*=(1.0-ccF);let cb=envBrdfAB(cr,nv);indRd+=envSp(reflect(-V,N),cr,cr*cr,uE)*((vec3f(0.04)*cb.x+vec3f(cb.y))*(vec3f(1.0)+vec3f(0.04)*(1.0/max(cb.x+cb.y,0.05)-1.0)))*(cc*aSo);}',
     'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let cb=envBrdfAB(cr,nv);let iCc=envSp(reflect(-V,N),cr,cr*cr,uE)*((vec3f(0.04)*cb.x+vec3f(cb.y))*(vec3f(1.0)+vec3f(0.04)*(1.0/max(cb.x+cb.y,0.05)-1.0)))*(cc*aSo);indRd+=iCc;g4_spAcc+=iCc;}',
   );
+  const hasFieldSss = code.includes('fo.sss');
+  const alphaExpr = hasFieldSss ? '1.0+clamp(ss,0.0,4.0)' : '1.0+select(1.0,clamp(ss,0.0,4.0),ss>0.001)';
   out = out.replace(
     'return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
-    'let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),1.0);}',
+    `let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),${alphaExpr});}`,
   );
   return out;
 }
@@ -261,12 +267,12 @@ export class SsssPass {
     const fn = pipes.described[baseKey];
     if (!fn) { pipes.start([baseKey]); return null; }
     const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
-    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}`;
+    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}:${+Boolean(pipes._sunVisActive)}`;
     let p = this._diffPipes.get(key);
     if (p) return p;
 
     const base = pipes._desc ? pipes._desc(fn, eff) : fn();
-    const rawCode = base.fragment?.module?.code ?? fn.code;
+    const rawCode = base._code ?? base.fragment?.module?.code ?? fn.code;
     if (!rawCode) return null;
     const diffCode = injectSsssDiffWgsl(rawCode);
     const mod = pipes._mod(diffCode);
@@ -346,7 +352,7 @@ export class SsssPass {
 
     // Pass 1: Skin-only depth-equal diffuse prepass -> rt.ssssDiff AND hardware-exact stencil=1 write (occluders fail depthCompare & stay stencil=0!)
     const preSkin = r._preSkinActive ? r._preSkin : null;
-    const useLx = Boolean(bg.lightExt && (pipes.traits & LIGHT_EXT_BIT));
+    const g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
     const depthCmp = msaa > 1 ? 'greater-equal' : 'equal';
     const keepUserSt = (r._opaqueStencilMask & ~1) !== 0;
     const dp = enc.beginRenderPass({
@@ -370,8 +376,8 @@ export class SsssPass {
       dp.setIndexBuffer(fmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, fmt);
       dp.setPipeline(pipe);
       if (it.uniforms) dp.setBindGroup(2, it.uniforms);
-      else if (useLx && bg.empty) dp.setBindGroup(2, bg.empty);
-      if (useLx) dp.setBindGroup(3, bg.lightExt);
+      else if (g3Bg && bg.empty) dp.setBindGroup(2, bg.empty);
+      if (g3Bg) dp.setBindGroup(3, g3Bg);
       if (usePs) {
         dp.setBindGroup(1, bg.mi);
         dp.setVertexBuffer(1, w.vertexBuffer, it.mesh.baseVertex * 48);

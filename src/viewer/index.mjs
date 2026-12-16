@@ -413,12 +413,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return next;
     },
 
-    whenReady: later('whenReady'),
-    whenTexturesReady: later('whenTexturesReady'),
-    whenHdriReady: later('whenHdriReady', null),
     setHDRI(source, settings) { const s = io.readAsyncOption('setHDRI', settings, note); liveHdri = source == null ? null : { source, settings: s }; return later('setHDRI', null)(source, s); },
     setTAA(on) { taaOn = Boolean(on); return later('setTAA')(on); },
-    setSSR: later('setSSR'),
+    setTAAU(on, o) { taaOn = Boolean(on && on?.enabled !== false); return later('setTAAU', null)(on === true && o ? { enabled: true, ...o } : on, o); },
     async setShadows(enabled, strength) {
       return (await viewerIo()).setViewerShadows({
         isDisposed: () => disposed, renderer: () => renderer, setVsm: later('setVsm', null), note,
@@ -426,7 +423,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         getSaved: () => savedShadowStrength, setSaved: (v) => { savedShadowStrength = v; },
       }, enabled, strength);
     },
-    resetTAA: call('resetTAA'),
     setEnvironment(env) { checkEnvironment(env); call('setEnvironment')(env); },
     setTimeOfDay(hour, todOpts = null) {
       if (disposed) return null;
@@ -495,10 +491,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     ...Object.fromEntries([
-      ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights updateMeshVertices'.split(' ').map((k) => [k, call(k, false)]),
-      ...'setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setReflectionProbes bakeReflectionProbes'.split(' ').map((k) => [k, later(k, null)]),
+      ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights updateMeshVertices updateStrands removeStrands setStrandBuffers'.split(' ').map((k) => [k, call(k, false)]),
+      ...'whenReady whenTexturesReady setSSR'.split(' ').map((k) => [k, later(k)]),
+      ...'whenHdriReady setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setReflectionProbes bakeReflectionProbes setPreSkin addStrands'.split(' ').map((k) => [k, later(k, null)]),
       ...'addComputePass addRenderPass addShadowPass addPickPass renderToCubemap'.split(' ').map((k) => [k, call(k, null)]),
-      ...'removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes'.split(' ').map((k) => [k, call(k)]),
+      ...'resetTAA removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes resetHistory'.split(' ').map((k) => [k, call(k)]),
       ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
       ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
     ]),

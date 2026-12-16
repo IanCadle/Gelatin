@@ -118,6 +118,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._camLayerMask = 1; this._activeLayerMask = 1;
     this._localShadowMasks = new Uint32Array(MAX_LOCAL_SHADOWS);
     this._hasLightExt = false; this._lightCookies = this._lightCookiesLoading = this._lightCookiesMod = null;
+    this._strands = this._strandsLoading = this._strandsMod = this._resetHistoryIds = null; this._resetPrevInstAll = false;
     this._liveTex = this._liveTexLoading = this._planarMirrors = this._selectionPass = this._selectionIds = this._selectionOpts = null;
     this._fullWarmed = false;
     this._preferDirect = false;
@@ -438,53 +439,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _stillWanted() { if (this.disposed) throw new Error('[Gelatin] The renderer was disposed while it was starting.'); }
 
   /** Everything that lives on the graphics card and does not depend on the scene. Defers heavy pipelines & PBR baking until needed! */
-  async _boot() {
-    this._textures?.dispose(); this._textures = this._pipes = null;
-    this._oceanIfft?.destroy(); this._oceanIfft = null;
-    this._shoreMap?.destroy(); this._shoreMap = null;
-    this._oceanFallback?.destroy(); this._oceanFallback = null;
-    this._prevInstanceBuf?.destroy?.(); this._prevInstanceBuf = null; this._prevInstanceBytes = 0;
-    this._destroyCaches();
-    this._liveTex?.destroy?.(); this._liveTex = null;
-    this._planarMirrors?.destroy?.(); this._planarMirrors = null; this._freeTargets(); this._inFlight = 0; this._fullWarmed = false; this._scValid = this._lcValid = false; this._localShadowCache.length = 0;
-    this._sunShadowDirty = this._sunShadowInvalid = true; this._staticSunCount = 0; this._lastShadowVer = -1;
-    await this._openDevice();
-    this._stillWanted();
-    const d = this.device, s = this._settings;
-    opsMod.setupDeviceLifecycle(this, d);
-    opsMod.initTimestampProfilerOp(this);
-    const most = d.limits?.maxTextureDimension2D ?? 8192;
-    if (s.shadows && s.shadowSize > most) warnOnce(`shadowSize ${s.shadowSize} is more than this graphics card allows; ${most} is used.`);
-    this._shadowSize = s.shadows ? clamp(s.shadowSize, 256, most) : 64;
-
-    this.context = this.canvas.getContext('webgpu');
-    if (!this.context) throw new Error('No WebGPU context');
-    this._configureCanvas();
-    opsMod.bootResourcesOp(this, d, s);
-    // Flip pbrLayers default to [] (lazy bake on demand — skips ~25 ms bake & ~42 MB VRAM unless layers/extraFieldMaterials requested!).
-    const wantLayers = Array.isArray(this.opts.pbrLayers) ? this.opts.pbrLayers : [];
-    const wantExtras = Array.isArray(this.opts.extraFieldMaterials) ? this.opts.extraFieldMaterials : [];
-    const baking = (wantLayers.length > 0 || wantExtras.length > 0)
-      ? import('./pbr-baker.mjs').then(({ bakeProceduralMaterialArrays }) => bakeProceduralMaterialArrays(d, wantExtras, { size: this.opts.pbrTexSize, layers: wantLayers }))
-      : Promise.resolve(opsMod.makeStubBakerOp(this, d));
-    this._hdri = null;
-
-    const pipes = this._makePipes();
-    const prewarm = (this.opts.prewarmPipelines ?? []).filter((k) => pipes.hasKnownName(k));
-    const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || s.aov !== 0 || (this.opts.environment != null && s.environment.bloomStrength > 0.001));
-    const [baker] = await Promise.all([
-      baking,
-      eagerHdr ? loadHdrFrame() : null,
-      eagerHdr ? pipes._ensureDescribed('comp') : null,
-      prewarm.length ? pipes.ensure([...new Set(prewarm)]) : Promise.resolve(),
-    ]);
-    this.pbrBaker = baker;
-    this._stillWanted();
-    this._hdriFallback = opsMod.makeInlineHdriFallback(d);
-    this._pipes = pipes;
-    this._textures = opsMod.makeStubTexturesOp(this, d, baker, TEXTURE_SLOTS);
-    this.resize(this.width, this.height);
-  }
+  _boot() { return ops().then((m) => m.bootRendererOp(this, loadHdrFrame, TEXTURE_SLOTS)); }
 
   _makeWorld(scene) {
     return new GpuScene(scene, {
@@ -556,10 +511,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _makePipes(layouts = null) {
     const p = new Pipelines(this.device, {
       msaa: this._settings.msaa, swapFormat: this.swapFormat, depthFormat: this._depthFormat, layouts, maxFieldPipelines: this.opts.maxFieldPipelines ?? 64,
-      onReady: () => { this._invalidateBundles(); this.invalidateSunShadow(); this.opts.onNeedsFrame?.(); },
+      onReady: () => { this._invalidateBundles(); if (this._staticSunCount === 0) this.invalidateSunShadow(); this.opts.onNeedsFrame?.(); },
     });
     if (opsMod?.injectLightmapWgsl) p.setLightmapInjector(opsMod.injectLightmapWgsl);
     if (this._lightCookiesMod?.injectLightExtWgsl) p.setLightExtInjector(this._lightCookiesMod.injectLightExtWgsl);
+    if (this._strandsMod?.injectSunVisWgsl) { p.setSunVisInjector(this._strandsMod.injectSunVisWgsl); if (this._strands?.hasDomCasters) p.setSunVisActive(true); }
     return p;
   }
 
@@ -642,7 +598,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return Boolean(
       s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || (checkBloom && e.bloomStrength > 0.001)
       || s.aov !== 0 || this._hasHdrRenderPass() || visNeedsHdr || this._drsScale < 0.999
-      || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive || Boolean(this._selectionIds?.size) || this._worldHasSsss() || (this._preSkinActive && Boolean(this._world?.skinned?.length))
+      || this._preLightingHook || this._motionRequests > 0 || this._ext?.needsHdr || this._oceanIfft || this._worldPasses?.vsmActive || this._worldPasses?.rvtActive || Boolean(this._selectionIds?.size) || this._worldHasSsss() || Boolean(this._strands?.hasActive) || (this._preSkinActive && Boolean(this._world?.skinned?.length))
     );
   }
 
@@ -666,7 +622,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       this._applyEnvironment(env); this.setLights(scene.lights);
       return Promise.resolve(this._recovery);
     }
-    this._world?.dispose(); this._textures.restart(); this._invalidateBundles();
+    this._world?.dispose(); this._strands?.destroy?.(); this._strands = this._strandsLoading = null; this._pipes?.setSunVisActive?.(false); this._textures.restart(); this._invalidateBundles();
     this._resetOrigin(this.opts.floatingOrigin?.update ? this.opts.floatingOrigin : { sectorSize: this._floatingOrigin.sectorSize });
     this._prevViewProj64 = null;
     try { this._world = this._makeWorld(scene); } catch (e) { this._world = this._makeWorld({ objects: [] }); this._sync(); throw e; }
@@ -737,6 +693,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   updateMaterial(ref, patch) { const ok = super.updateMaterial(ref, patch); if (ok) this._syncSimpleFlags(); return ok; }
   updateScatter(id, packedSubArray, recordOffset = 0) { return opsMod ? opsMod.runUpdateScatter(this._world, id, packedSubArray, recordOffset, warnOnce) : false; }
   setMaterialTextures(ref, viewsMap) { return opsMod ? opsMod.runSetMaterialTextures(this._world, ref, viewsMap, warnOnce) : false; }
+  addStrands(id, desc) { return ops().then((m) => m.runAddStrands(this, id, desc)); }
+  updateStrands(id, patch) { return this._strands && opsMod ? opsMod.runUpdateStrands(this, id, patch) : ops().then((m) => m.runUpdateStrands(this, id, patch)); }
+  removeStrands(id) { return this._strands && opsMod ? opsMod.runRemoveStrands(this, id) : ops().then((m) => m.runRemoveStrands(this, id)); }
+  setStrandBuffers(id, cur, prev = null, opts = null) { return this._strands && opsMod ? Promise.resolve(opsMod.runSetStrandBuffers(this, id, cur, prev, opts)) : ops().then((m) => m.runSetStrandBuffers(this, id, cur, prev, opts)); }
+  resetHistory(id = null) { return opsMod ? opsMod.runResetHistory(this, id) : false; }
+  _getGroup3Bg() { return opsMod ? opsMod.getGroup3BgOp(this, LIGHT_EXT_BIT) : (this._bg.lightExt && (this._pipes?.traits & LIGHT_EXT_BIT) ? this._bg.lightExt : null); }
 
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); this.invalidateSunShadow(); }
   unregisterShadowBounds(id) { this._shadowBounds.delete(id); this.invalidateSunShadow(); }
@@ -825,40 +787,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   /** Make every bind group again. Needed after a buffer or texture they hold was replaced. */
-  _bind() {
-    const rt = this._rt, w = this._world;
-    if (!this._pipes || !w?.instances.buffer || w.device !== this.device) return;
-    const l = this._pipes.layouts, g = (layout, ...resources) => this._group(l[layout], resources), part = (buffer, slot, size) => ({ buffer, offset: slot * 256, size });
-    const frame = { buffer: this._frameBuffer }, materials = { buffer: w.materials.buffer }, ext = { buffer: w.materialExt.buffer };
-    const { main, ext: apart } = this._textures.views(), plain = this._plain;
-    const xA = apart?.albedoView ?? plain.albedo.view, xN = apart?.normalView ?? plain.normal.view, xO = apart?.ormView ?? plain.orm.view;
-    const lights = [this._lightBuffer, this._clusterBuffer, this._clusterList].map((buffer) => ({ buffer }));
-    const matrices = { buffer: this._lightMatrixBuffer }, rep = this._sRep, clm = this._sClm;
-    // Reuse hdriEnvTex/hdriIrrTex slots for dynamic baked sky/clouds cubemap + L2 SH when no user HDRI is active (0 extra bindings!).
-    const envSrc = this._hdri ?? this._skyBaker ?? this._hdriFallback;
-    const sun = this._sunShadow.createView({ dimension: '2d-array' }), local = this._localShadow.createView({ dimension: '2d-array' });
-    const dg = this._worldPasses?.getDdgiBindings?.();
-    const bg = {
-      frameOnly: g('frameOnly', frame),
-      sky: g('sky', frame, envSrc.bgView ?? envSrc.envView, envSrc.sampler),
-      shadow: Array.from({ length: 2 + MAX_LOCAL_SHADOWS }, (_, k) => g('sh', frame, materials, main.albedoView, rep, part(this._cascadeBuffer, k, 16), matrices, xA, ext)),
-      mainScene: g('mainScene', frame, materials, main.albedoView, main.normalView, main.ormView, rep, sun, this._sCmp, ...lights, envSrc.envView, envSrc.irrView, envSrc.sampler, xA, xN, xO, ext, matrices, local, [23, dg?.irrView ?? plain.albedo.view], [24, dg?.distView ?? plain.albedo.view], [25, { buffer: dg?.uniformBuf ?? this._ddgiFallbackBuf }]),
-      cl: g('cl', frame, ...lights),
-      mi: g('mi', { buffer: w.instances.buffer }),
-      pk: g('pk', frame, materials, main.albedoView, rep, xA, ext),
-      dRes: this._settings.msaa > 1 && (rt.dDepthV ?? rt.dv) ? g('dr', rt.dDepthV ?? rt.dv) : null,
-      dCopy1x: this._stencilActive && this._settings.msaa === 1 && rt.dDepthV ? g('dCopy', rt.dDepthV) : null,
-      dCopyToTd: this._stencilActive && this._settings.msaa > 1 && rt.odv ? g('dCopy', rt.odv) : null,
-      stRes: this._stencilActive && this._settings.msaa > 1 && rt.dStencilV ? g('stRes', rt.dStencilV) : null,
-      empty: g('empty'),
-      lightExt: this._lightCookies?.getBindGroup?.() ?? null,
-    };
-    if (rt.h && hdrFrameMod) {
-      hdrFrameMod.bindHdrGroups(this, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg });
-    }
-    this._bg = bg;
-    this._invalidateBundles();
-  }
+  _bind() { opsMod?.bindSceneOp(this, hdrFrameMod); }
 
   // --- custom passes ---
 
@@ -1005,7 +934,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], o);
     }
     if (!isStudio && bgCol) f.set(bgCol, 120);
-    f.set([this._shadowSize, e.shadowNormalBias ?? clamp(sharpRadius * 0.0018, 0.00012, 0.036), 0.00055, shadow], 124);
+    const hasSunCasters = Boolean(this._shadowArea && this._world && (this._world.lists.shadow.length + this._working('shadow').length > 0 || this._world.scatter.some((sc) => !sc.hidden && sc.castShadow)));
+    this._hasSunCasters = hasSunCasters;
+    f.set([this._shadowSize, e.shadowNormalBias ?? clamp(sharpRadius * 0.0018, 0.00012, 0.036), 0.00055, hasSunCasters ? shadow : 0], 124);
     const ld = this._lightsDirty;
     if (ld) { this._writeLights(); this._hadLights = s.lights.length > 0; }
     if (ld || this._hadLights) f.set(this._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
@@ -1045,14 +976,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const dOpt = isPick ? { depthFormat: dsFmt, pick: true, pickLayout: passOpts.pickLayout } : { depthFormat: dsFmt };
     const camMask = (passOpts?.layerMask ?? this._activeLayerMask ?? 1) >>> 0;
     const filterL = Boolean(w.hasCustomLayers || camMask !== 1);
-    const useLx = !isShadow && !isPick && Boolean(this._bg.lightExt && (this._pipes.traits & LIGHT_EXT_BIT));
+    const g3Bg = !isShadow && !isPick ? this._getGroup3Bg() : null;
     let pipe = null, skinned = null, calls = 0, vbBound = false, curIdxFmt = null, lxBound = false, ribSlot = 0, ptSlot = 0, spSlot = 0;
     const ex = this._asideExclude, inB = Boolean(passOpts?.isBundle);
     const rst = () => { pipe = skinned = curIdxFmt = null; vbBound = lxBound = false; };
     for (const it of items) {
       if (!it.n || (filterL && (((it.layerMask ?? 1) & camMask) === 0))) continue;
       if (!inB && it.n === 1 && it.r?.visible === false) continue;
-      if (ex && it.r && (ex.has(it.r.id) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id))))) continue;
+      if (ex && it.r && (ex.has(it.r.id) || (it.r.parent && ex.has(it.r.parent.id)) || (it.n > 1 && it.r.group?.records?.every((x) => x.visible === false || ex.has(x.id) || (x.parent && ex.has(x.parent.id)))))) continue;
       const look = it.r?.material?.look;
       if (!isShadow) {
         const sub = (it.pipe === 'pPoint' || it.isPoint) ? [this._pointCloud, ptSlot] : (it.pipe === 'pSprite' || it.isSprite || look?.billboard) ? [this._sprites, spSlot] : null;
@@ -1069,7 +1000,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         if (isPick && (sub || isLine)) continue;
       }
       if (preSkin && it.sk) {
-        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, useLx, isTransparent: passOpts?.isTransparent }) : -1;
+        const pc = opsMod ? opsMod.drawPreSkinOp(this, pass, it, w, rttFormat, { look, isShadow, isPick, clipSh, dsFmt, fmt, ms, g3Bg, useLx: Boolean(g3Bg), isTransparent: passOpts?.isTransparent }) : -1;
         if (pc >= 0) { calls += pc; rst(); continue; }
       }
       if (!vbBound) { pass.setVertexBuffer(0, w.vertexBuffer); vbBound = true; }
@@ -1082,8 +1013,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
       if (skinned) pass.setBindGroup(1, it.crowdSkin ? w.crowdSkinGroup : it.r.skinGroup);
       if (it.uniforms) pass.setBindGroup(2, it.uniforms);
-      else if (useLx && this._bg.empty) pass.setBindGroup(2, this._bg.empty);
-      if (useLx && !lxBound) { pass.setBindGroup(3, this._bg.lightExt); lxBound = true; }
+      else if (g3Bg && this._bg.empty) pass.setBindGroup(2, this._bg.empty);
+      if (g3Bg && !lxBound) { pass.setBindGroup(3, g3Bg); lxBound = true; }
       const rawPipe = clipSh && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe;
       const pipeNames = it.back ? [it.back, rawPipe] : [rttFormat ? rawPipe : (direct && DIRECT_PIPE_RE.test(rawPipe) ? `${rawPipe}Direct` : rawPipe)];
       const customState = !isShadow && !isPick && !rttFormat && !rawPipe?.startsWith('pk') && hasCustomRenderState(look);
@@ -1105,31 +1036,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   /** Build or reuse a cached GPURenderBundle for static opaque or shadow draw lists (feature-detected). */
   _tryExecuteBundle(pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask = 1) {
-    if (typeof this.device.createRenderBundleEncoder !== 'function' || !items.length || this._preSkinActive || this._asideExclude) return -1;
-    const isShadow = typeof slotKey === 'number';
-    if (isShadow && this.hasClipPlanes) return -1;
-    // Skip bundle caching only if an item uses dynamic stencil/ribbon/point/sprite/custom state or isn't compiled yet.
-    for (const it of items) {
-      const l = it.r?.material?.look;
-      if (it.noBundle || it.pipe === 'pLine' || it.pipe === 'pLineStrip' || it.pipe === 'pPoint' || it.pipe === 'pSprite' || (!isShadow && (l?.wireframe || l?.billboard || hasCustomRenderState(l)))) return -1;
-    }
-    const useMap = Boolean(this._world?.hasCustomLayers || layerMask !== 1);
-    const mapKey = useMap ? `${slotKey}:${layerMask >>> 0}` : null;
-    let cached = useMap ? this._bundles.byLayer?.get(mapKey) : (isShadow ? this._bundles.shadow[slotKey] : this._bundles[slotKey]);
-    if (!cached) {
-      if (items.some((it) => !this._pipes.use(direct && DIRECT_PIPE_RE.test(it.pipe) ? `${it.pipe}Direct` : it.pipe))) return -1;
-      const enc = this.device.createRenderBundleEncoder({ label: isShadow ? `bundle-sh-${slotKey}` : `bundle-${slotKey}`, colorFormats, depthStencilFormat: isShadow ? 'depth16unorm' : this._depthFormat, sampleCount });
-      enc.setBindGroup(0, mainGroup);
-      const calls = this._draw(enc, items, direct, null, false, { isShadow, depthFormat: isShadow ? 'depth16unorm' : this._depthFormat, sampleCount, layerMask, isBundle: true });
-      cached = { bundle: enc.finish(), calls };
-      if (useMap) (this._bundles.byLayer ??= new Map()).set(mapKey, cached);
-      else if (isShadow) this._bundles.shadow[slotKey] = cached;
-      else this._bundles[slotKey] = cached;
-    }
-    pass.executeBundles([cached.bundle]);
-    // WebGPU spec §23.2.1 invalidates all render pass bind groups after executeBundles() — restore group 0 for subsequent draws/scatter/custom passes!
-    pass.setBindGroup(0, mainGroup);
-    return cached.calls;
+    return opsMod ? opsMod.tryExecuteBundleOp(this, pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask, DIRECT_PIPE_RE) : -1;
   }
 
   _drawScatter(pass, pipeOf, draw) {
@@ -1173,7 +1080,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const custom = this._working('render'), computes = this._working('compute');
     const viewport = opts.viewport?.length >= 4 ? opts.viewport : null;
     const smooth = s.aov === 0, msaa = s.msaa > 1;
-    const seeThrough = lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) + (lists.overlay?.length ?? 0) > 0 || custom.some((c) => c.stage === 'transparent');
+    const seeThrough = lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) + (lists.overlay?.length ?? 0) > 0 || Boolean(this._strands?.hasSoftTips) || custom.some((c) => c.stage === 'transparent');
     const transWritesDepth = lists.water.length > 0 || custom.some((c) => c.stage === 'transparent' && c.depthWrite);
     const direct = this._canUseDirectPath(lists, custom, opts, viewport);
     const rttTex = opts.targetTexture && typeof opts.targetTexture.createView === 'function' ? opts.targetTexture : null;
@@ -1257,10 +1164,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
 
-    if (this._shadowArea && this._sunShadowDirty && !this._worldPasses?.vsmActive && (lists.shadow.length + this._working('shadow').length > 0 || w.scatter.some((sc) => !sc.hidden && sc.castShadow))) {
+    if (this._hasSunCasters && this._sunShadowDirty && !this._worldPasses?.vsmActive) {
       const sunCount = Math.min(this._sunSlices.length, Math.max(1, this._activeSunCascades));
       for (let k = 0; k < sunCount; k++) calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
-      const allReady = lists.shadow.every((it) => Boolean(pipes.use(this.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
+      const allReady = lists.shadow.every((it) => Boolean((this._preSkinActive && it.sk && this._preSkin?.outCur) || pipes.use(this.hasClipPlanes && CLIP_SH_RE.test(it.pipe) ? `${it.pipe}Clip` : it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
       if (allReady && !this._aside) {
         this._lastSunMat0.set(this._sunMatrices[0]);
         this._lastSunMat1.set(this._sunMatrices[1]);
@@ -1335,12 +1242,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
             if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.lines, true, null, false, { layerMask: activeMask }); }
             if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += this._draw(solid, lists.points, true, null, false, { layerMask: activeMask }); }
             if (w.scatter.length) {
-              const useLx = Boolean(bg.lightExt && (pipes.traits & LIGHT_EXT_BIT));
+              const g3Bg = this._getGroup3Bg();
               calls += this._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & activeMask) === 0)) ? null : (DIRECT_SCATTER_RE.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe)), (sc) => {
                 solid.setBindGroup(1, sc.drawGroup);
                 if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
-                else if (useLx && bg.empty) solid.setBindGroup(2, bg.empty);
-                if (useLx) solid.setBindGroup(3, bg.lightExt);
+                else if (g3Bg && bg.empty) solid.setBindGroup(2, bg.empty);
+                if (g3Bg) solid.setBindGroup(3, g3Bg);
                 solid.drawIndexedIndirect(sc.draw, 0);
               });
             }
@@ -1434,17 +1341,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._free();
   }
   _free() {
-    for (const id of [...this._visProviders.keys()]) this.unregisterVisBufferProvider(id);
-    this.clearCustomPasses(); this._shadowBounds.clear();
-    this._destroyCaches();
-    this._liveTex?.destroy?.(); this._liveTex = null;
-    this._planarMirrors?.destroy?.(); this._planarMirrors = null;
-    this._world?.dispose(); this._textures?.dispose(); this._freeTargets();
-    destroyAll([
-      this.pbrBaker, this._hdri, this._hdriFallback, this._oceanIfft, this._shoreMap, this._oceanFallback, this._sunShadow, this._localShadow, this._frameBuffer, this._cascadeBuffer, this._blurBuffer, this._bloomBuffer,
-      this._lightMatrixBuffer, this._lightBuffer, this._clusterBuffer, this._clusterList, this._pickBuffer, this._ddgiFallbackBuf, this._prevInstanceBuf, ...Object.values(this._plain ?? {}).map((p) => p.texture),
-    ]);
-    this._oceanIfft = this._shoreMap = this._oceanFallback = this._prevInstanceBuf = null; this._prevInstanceBytes = 0;
-    this._freeDevice();
+    if (opsMod) opsMod.freeRendererOp(this, destroyAll);
+    else this._freeDevice();
   }
 }

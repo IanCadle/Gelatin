@@ -764,12 +764,12 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const hasLocal = compiledVtx.usedInputs.includes('localPos');
   const surfExtra = compiledVtx.surfExtraInputs ?? [];
   const has = (k) => surfaceKeys.has(k);
-  const optKeys = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k));
+  const optKeys = [...Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k)), ...(has('opacity') ? ['opacity'] : [])];
 
   if (isWgsl) {
     const extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}`;
     const inputStruct = extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL;
-    const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k].type]},`).join('\n');
+    const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']},`).join('\n');
     const parts = [
       compiledVtx.wgsl.trim(),
       inputStruct,
@@ -806,7 +806,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const baseGlsl = compiledVtx.glsl.replace(/^#version\s+300\s+es\s*\n(?:precision\s+\w+\s+\w+;\s*\n)*/m, '').trim();
   const extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}`;
   const inputStruct = `struct G4FieldInput {\n  vec3 pos;\n  vec3 normal;\n  vec2 uv;\n  float time;\n  float curvature;\n  float cavity;\n  float thickness;\n  vec3 viewDir;\n  vec3 cameraPos;\n${extraIn}};`;
-  const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k].type]} ${k};`).join('\n');
+  const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']} ${k};`).join('\n');
   const parts = [
     baseGlsl,
     inputStruct,

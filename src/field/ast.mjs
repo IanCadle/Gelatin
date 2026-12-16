@@ -945,6 +945,7 @@ export const OPTIONAL_MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
   sheenColor: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 0.0]) },
   sheenRoughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.5) },
   sss: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
+  normal: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]) },
 });
 
 // Other words people use for a channel.
@@ -976,8 +977,9 @@ export function normalizeMaterialChannels(raw) {
   }
   for (const [ch, spec] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
     const val = raw[ch];
-    if (val != null) out[ch] = spec.type === 'vec3' ? color(val) : ensureFloat(val, `material.${ch}`);
+    if (val != null) out[ch] = spec.type === 'vec3' ? (ch === 'normal' ? ensureVecType(val, 'vec3', 'material.normal') : color(val)) : ensureFloat(val, `material.${ch}`);
   }
+  if (raw.opacity instanceof Expr) out.opacity = ensureFloat(raw.opacity, 'material.opacity');
   return out;
 }
 

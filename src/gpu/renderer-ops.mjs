@@ -5,6 +5,7 @@ import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 import { traitBits } from './pbr-include.mjs';
 import { hasLightExt, MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
+import { hasCustomRenderState } from './pipelines.mjs';
 import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIGHTS } from './shaders-core.mjs';
 import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
@@ -219,7 +220,7 @@ export function filterShadowItemsOp(r, items, planes, out, layerMask = 0xfffffff
     if (checkLayer && (((it.layerMask ?? 1) & layerMask) === 0)) continue;
     if (!planes || itemInShadowFrustum(it, planes, ox, oy, oz, hasDirtyPos, instF32, shVer)) {
       out.push(it);
-      if (it.hasWind || it.sk) hasDynamic = true;
+      if (it.hasWind) hasDynamic = true;
     }
   }
   return { allVisible: out.length === items.length, culled: items.length - out.length, hasDynamic };
@@ -269,7 +270,7 @@ export function renderLocalShadowsOp(r, enc, ctx) {
     calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp, sliceMask);
     r._shadowStats.localDraws++;
     r._shadowStats.localCulled += culled;
-    const allReady = r._shVisTmp.every((it) => Boolean(pipes.use(it.pipe)))
+    const allReady = r._shVisTmp.every((it) => Boolean((r._preSkinActive && it.sk && r._preSkin?.outCur) || pipes.use(it.pipe)))
       && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
     if (allReady && !r._aside) {
       entry.valid = true;
@@ -338,7 +339,7 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
       if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
     }
   }
-  const hasDynShadow = Boolean(hasDeformer || r._world?.skinned?.length > 0 || r._working('compute').some((c) => (c.stage ?? 'preShadow') === 'preShadow'));
+  const hasDynShadow = Boolean(hasDeformer);
   const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
   const sunDirty = (changed || hasDynShadow) ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
   return { singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty };
@@ -1331,7 +1332,7 @@ export function syncAutoPhase0Op(r, w, bootWaits = null) {
 
 export function drawPreSkinOp(r, pass, it, w, rttFormat, opts) {
   const pc = r._preSkin.drawItem(pass, it, w, r._pipes, r._bg.mi, rttFormat, {
-    ...opts, useLx: opts.useLx, lightExtBg: r._bg.lightExt, emptyBg: r._bg.empty,
+    ...opts, g3Bg: opts.g3Bg, useLx: opts.useLx, lightExtBg: r._bg.lightExt, emptyBg: r._bg.empty,
     onStencilWrite: (m) => { r._opaqueStencilMask |= m; },
   });
   if (pc < 0) warnOnce(`PreSkinSystem fell back to vertex skinning for "${it.r?.id ?? it.pipe}".`);
@@ -1425,7 +1426,7 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
     isMobileTbdr: r._isMobileTbdr, isTbdr: r._isTbdr, forceBaseline: Boolean(r.opts.forceBaseline), adapterInfo: r.adapter?.info ?? null,
     hdrCanvas: r._hdrCanvas, wboit: true, preSkinning: Boolean(r._preSkinActive && r._preSkin), timestampQueries: Boolean(r._tsProf),
     taau: true, xegtao: true, froxelFog: true, autoExposure: true, dof: true, decals: true, areaLights: true, style: true, vsm: true, rvt: true,
-    reflectionProbes: true, zBinning: false, visBufferHook: true, ssss: true,
+    reflectionProbes: true, zBinning: false, visBufferHook: true, ssss: true, strands: true, deepOpacityMaps: true,
   };
 }
 
@@ -1592,6 +1593,7 @@ export async function runWhenLoaded(r) {
     if (r._preSkin?._csrLoading) await r._preSkin._csrLoading;
     if (r._motionPassLoading) await r._motionPassLoading;
     if (r._ssssLoading) await r._ssssLoading;
+    if (r._strandsLoading) await r._strandsLoading;
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
     r._world.traits = r._computeSceneTraits(r._world);
     if (r._pipes.traits !== r._world.traits) {
@@ -2549,4 +2551,330 @@ export function drawShadowOp(r, enc, slot, view, ctx, planes = null, prefiltered
   }
   p.end();
   return calls;
+}
+
+// ============================================================================
+// PR 0.5 Ops: Lazy Curve-Expanded Strands, 4-Layer DOM @group(3) & resetHistory
+// ============================================================================
+
+function ensureDomLayoutsOp(r) {
+  const l = r._pipes?.layouts, d = r.device;
+  if (!l || !d) return null;
+  const F = GPUShaderStage.FRAGMENT;
+  const domE = [
+    { binding: 4, visibility: F, buffer: { type: 'uniform' } },
+    { binding: 5, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
+    { binding: 6, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+    { binding: 7, visibility: F, sampler: { type: 'filtering' } },
+  ];
+  l.domVis ??= d.createBindGroupLayout({ label: 'dom-vis-bgl', entries: domE });
+  l.lxDomVis ??= d.createBindGroupLayout({
+    label: 'lx-dom-vis-bgl',
+    entries: [
+      { binding: 0, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: F, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 3, visibility: F, sampler: { type: 'filtering' } },
+      ...domE,
+    ],
+  });
+  return l;
+}
+
+/** Unified `@group(3)` bind group combining `lightExt` (0..3) and/or 4-layer DOM `domVis` (4..7). */
+export function getGroup3BgOp(r, lightExtBit) {
+  const bg = r._bg, pipes = r._pipes;
+  if (!bg || !pipes || !r.device) return null;
+  const useLx = Boolean(bg.lightExt && r._lightCookies && (pipes.traits & lightExtBit));
+  const useSv = Boolean(pipes._sunVisActive && r._strands && !r._strands.disposed);
+  if (!useLx && !useSv) return null;
+  if (useLx && !useSv) return bg.lightExt;
+  const domEntries = r._strands.getDomEntries();
+  if (!domEntries) return useLx ? bg.lightExt : null;
+  const l = ensureDomLayoutsOp(r);
+  if (!useLx) {
+    if (!bg.domVis || bg._domRef !== r._strands) {
+      bg.domVis = r.device.createBindGroup({ label: 'dom-vis-group3', layout: l.domVis, entries: domEntries });
+      bg._domRef = r._strands;
+    }
+    return bg.domVis;
+  }
+  const lc = r._lightCookies;
+  if (!lc._lightExtBuf || !lc._pickMaskBuf || !lc._atlasView || !lc._sampler) return bg.lightExt;
+  if (!bg.lxDomVis || bg._lxDomRef !== bg.lightExt || bg._domRef !== r._strands) {
+    bg.lxDomVis = r.device.createBindGroup({
+      label: 'lx-dom-vis-group3',
+      layout: l.lxDomVis,
+      entries: [
+        { binding: 0, resource: { buffer: lc._lightExtBuf } },
+        { binding: 1, resource: { buffer: lc._pickMaskBuf } },
+        { binding: 2, resource: lc._atlasView },
+        { binding: 3, resource: lc._sampler },
+        ...domEntries,
+      ],
+    });
+    bg._lxDomRef = bg.lightExt;
+    bg._domRef = r._strands;
+  }
+  return bg.lxDomVis;
+}
+
+async function syncSunVisStateOp(r) {
+  const wantDom = Boolean(r._strands && !r._strands.disposed && r._strands.hasDomCasters);
+  if (!r._pipes || Boolean(r._pipes._sunVisActive) === wantDom) return;
+  if (wantDom) ensureDomLayoutsOp(r);
+  r._pipes.setSunVisActive(wantDom);
+  if (r._bg) r._bg.domVis = r._bg.lxDomVis = null;
+  r._invalidateBundles();
+  if (r._world?.lists) {
+    const active = r._activeTrimPipes(true);
+    for (const arr of [r._world.lists.blend, r._world.lists.wboit, r._world.lists.overlay]) {
+      if (arr) for (const it of arr) if (it.pipe && r._pipes.isTrimmable(it.pipe) && !active.includes(it.pipe)) active.push(it.pipe);
+    }
+    if (active.length) await r._pipes.ensureTrimmed(active, r._world.traits);
+  }
+}
+
+async function ensureStrandsSystemOp(r, opts = {}) {
+  if (r.disposed || r.deviceLost || !r.device || !r._pipes) return null;
+  if (r._strands && !r._strands.disposed && r._strands.device === r.device) return r._strands;
+  const d = r.device;
+  r._strandsLoading ??= import('./strands.mjs').then((mod) => {
+    if (r.disposed || r.deviceLost || r.device !== d || !r._pipes) return null;
+    r._strandsMod = mod;
+    r._pipes.setSunVisInjector(mod.injectSunVisWgsl);
+    r._strands = r._registerCache(new mod.StrandSystem(d, r._pipes.layouts, opts));
+    return r._strands;
+  }, (e) => { r._strandsLoading = null; r._reportWarning('strands-load-failed', e?.message ?? String(e), e); throw e; });
+  return r._strandsLoading;
+}
+
+export async function runAddStrands(r, id, desc = {}) {
+  if (!r || r.disposed || r.deviceLost) return null;
+  const sys = await ensureStrandsSystemOp(r, desc);
+  if (!sys || r.disposed || r.deviceLost) return null;
+  const key = sys.addStrands(id, desc);
+  await syncSunVisStateOp(r);
+  r._ensureOptionalTargets(true, sys.hasSoftTips);
+  if (sys.hasSoftTips) r._pipes?.start?.(['wboitRes']);
+  r._bind();
+  r.opts?.onNeedsFrame?.();
+  return key;
+}
+
+export async function runUpdateStrands(r, id, patch = {}) {
+  if (!r || r.disposed || !r._strands) return false;
+  const ok = r._strands.updateStrands(id, patch);
+  if (ok) {
+    await syncSunVisStateOp(r);
+    if (r._strands?.hasSoftTips) { r._ensureOptionalTargets(true, true); r._pipes?.start?.(['wboitRes']); }
+    r.opts?.onNeedsFrame?.();
+  }
+  return ok;
+}
+
+export async function runRemoveStrands(r, id) {
+  if (!r || r.disposed || !r._strands) return false;
+  const ok = r._strands.removeStrands(id);
+  if (ok) {
+    await syncSunVisStateOp(r);
+    r.opts?.onNeedsFrame?.();
+  }
+  return ok;
+}
+
+export function runSetStrandBuffers(r, id, curBuf, prevBuf = null, opts = null) {
+  if (!r || r.disposed || !r._strands) return false;
+  const ok = r._strands.setStrandBuffers(id, curBuf, prevBuf, opts);
+  if (ok) r.opts?.onNeedsFrame?.();
+  return ok;
+}
+
+/** Reset temporal history for one object/strand id (preserving background TAA/TAAU!) or everything (`id == null`). */
+export function runResetHistory(r, id = null) {
+  if (!r || r.disposed) return false;
+  if (id == null) {
+    r._preSkin?.resetHistory?.(null);
+    r._strands?.resetHistory?.(null);
+    r.resetTAA?.();
+    r._prevViewProj = r._prevViewProj64 = null;
+    r._resetPrevInstAll = true;
+    r._resetHistoryIds?.clear?.();
+    if (r._ext?.state?.taau) r._ext.state.taau.reset = true;
+    return true;
+  }
+  const key = String(id);
+  let hit = false;
+  if (r._preSkin?.resetHistory?.(key)) hit = true;
+  if (r._strands?.resetHistory?.(key)) hit = true;
+  const rec = r._world?.records?.byId?.get?.(key) ?? r._world?.records?.find?.(id);
+  if (rec) hit = true;
+  (r._resetHistoryIds ??= new Set()).add(key);
+  return hit;
+}
+
+/** Flush queued `resetHistory(id?)` buffer copies right before `MotionVectorPass.encode()`. */
+export function applyPendingHistoryResetsOp(r, enc, prevInstanceBuf) {
+  const w = r._world, src = w?.instances?.buffer;
+  if (!w || !src) return;
+  if (r._resetPrevInstAll) {
+    r._resetPrevInstAll = false;
+    if (prevInstanceBuf && prevInstanceBuf.size >= src.size) enc.copyBufferToBuffer(src, 0, prevInstanceBuf, 0, src.size);
+    for (const m of w.meshes?.values?.() ?? []) {
+      if (m.prevPosBuf && m.source?.positions) {
+        const s32 = m.source.positions instanceof Float32Array ? m.source.positions : Float32Array.from(m.source.positions);
+        r.device.queue.writeBuffer(m.prevPosBuf, 0, s32, 0, Math.min(s32.length, m.vertices * 3));
+        m._prevPosDirty = m._prevPosNeedsSync = false;
+      }
+    }
+    r._resetHistoryIds?.clear?.();
+    return;
+  }
+  if (!r._resetHistoryIds?.size) return;
+  const copySlot = (slot) => {
+    if (slot >= 0 && prevInstanceBuf && (slot + 1) * 64 <= Math.min(src.size, prevInstanceBuf.size)) {
+      enc.copyBufferToBuffer(src, slot * 64, prevInstanceBuf, slot * 64, 64);
+    }
+  };
+  for (const id of r._resetHistoryIds) {
+    const rec = w.records?.byId?.get?.(id) ?? w.records?.find?.(id);
+    if (!rec) continue;
+    copySlot(rec.slot);
+    if (rec.subRecords) for (const s of rec.subRecords) copySlot(s.slot);
+    const m = rec.mesh;
+    if (m?.prevPosBuf && m.source?.positions) {
+      const s32 = m.source.positions instanceof Float32Array ? m.source.positions : Float32Array.from(m.source.positions);
+      r.device.queue.writeBuffer(m.prevPosBuf, 0, s32, 0, Math.min(s32.length, m.vertices * 3));
+      m._prevPosDirty = m._prevPosNeedsSync = false;
+    }
+  }
+  if (r._resetHistoryIds.size) r._resetHistoryIds.clear();
+}
+
+/** Rebuild all scene bind groups (moved from eager renderer.mjs to lazy renderer-ops.mjs; runs sync via opsMod). */
+export function bindSceneOp(r, hdrFrameMod) {
+  const rt = r._rt, w = r._world;
+  if (!r._pipes || !w?.instances.buffer || w.device !== r.device) return;
+  const l = r._pipes.layouts, g = (layout, ...resources) => r._group(l[layout], resources), part = (buffer, slot, size) => ({ buffer, offset: slot * 256, size });
+  const frame = { buffer: r._frameBuffer }, materials = { buffer: w.materials.buffer }, ext = { buffer: w.materialExt.buffer };
+  const { main, ext: apart } = r._textures.views(), plain = r._plain;
+  const xA = apart?.albedoView ?? plain.albedo.view, xN = apart?.normalView ?? plain.normal.view, xO = apart?.ormView ?? plain.orm.view;
+  const lights = [r._lightBuffer, r._clusterBuffer, r._clusterList].map((buffer) => ({ buffer }));
+  const matrices = { buffer: r._lightMatrixBuffer }, rep = r._sRep;
+  const envSrc = r._hdri ?? r._skyBaker ?? r._hdriFallback;
+  const sun = r._sunShadow.createView({ dimension: '2d-array' }), local = r._localShadow.createView({ dimension: '2d-array' });
+  const dg = r._worldPasses?.getDdgiBindings?.();
+  const bg = {
+    frameOnly: g('frameOnly', frame),
+    sky: g('sky', frame, envSrc.bgView ?? envSrc.envView, envSrc.sampler),
+    shadow: Array.from({ length: 2 + MAX_LOCAL_SHADOWS }, (_, k) => g('sh', frame, materials, main.albedoView, rep, part(r._cascadeBuffer, k, 16), matrices, xA, ext)),
+    mainScene: g('mainScene', frame, materials, main.albedoView, main.normalView, main.ormView, rep, sun, r._sCmp, ...lights, envSrc.envView, envSrc.irrView, envSrc.sampler, xA, xN, xO, ext, matrices, local, [23, dg?.irrView ?? plain.albedo.view], [24, dg?.distView ?? plain.albedo.view], [25, { buffer: dg?.uniformBuf ?? r._ddgiFallbackBuf }]),
+    cl: g('cl', frame, ...lights),
+    mi: g('mi', { buffer: w.instances.buffer }),
+    pk: g('pk', frame, materials, main.albedoView, rep, xA, ext),
+    dRes: r._settings.msaa > 1 && (rt.dDepthV ?? rt.dv) ? g('dr', rt.dDepthV ?? rt.dv) : null,
+    dCopy1x: r._stencilActive && r._settings.msaa === 1 && rt.dDepthV ? g('dCopy', rt.dDepthV) : null,
+    dCopyToTd: r._stencilActive && r._settings.msaa > 1 && rt.odv ? g('dCopy', rt.odv) : null,
+    stRes: r._stencilActive && r._settings.msaa > 1 && rt.dStencilV ? g('stRes', rt.dStencilV) : null,
+    empty: g('empty'),
+    lightExt: r._lightCookies?.getBindGroup?.() ?? null,
+  };
+  if (rt.h && hdrFrameMod) {
+    hdrFrameMod.bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO, lights, matrices, envSrc, sun, local, bg });
+  }
+  r._bg = bg;
+  r._invalidateBundles();
+}
+
+/** Build or reuse a cached GPURenderBundle for static opaque or shadow draw lists (moved to lazy renderer-ops.mjs). */
+export function tryExecuteBundleOp(r, pass, slotKey, items, colorFormats, sampleCount, mainGroup, direct, layerMask, directPipeRe) {
+  if (typeof r.device.createRenderBundleEncoder !== 'function' || !items.length || r._preSkinActive || r._asideExclude) return -1;
+  const isShadow = typeof slotKey === 'number';
+  if (isShadow && r.hasClipPlanes) return -1;
+  for (const it of items) {
+    const l = it.r?.material?.look;
+    if (it.noBundle || it.pipe === 'pLine' || it.pipe === 'pLineStrip' || it.pipe === 'pPoint' || it.pipe === 'pSprite' || (!isShadow && (l?.wireframe || l?.billboard || hasCustomRenderState(l)))) return -1;
+  }
+  const useMap = Boolean(r._world?.hasCustomLayers || layerMask !== 1);
+  const mapKey = useMap ? `${slotKey}:${layerMask >>> 0}` : null;
+  let cached = useMap ? r._bundles.byLayer?.get(mapKey) : (isShadow ? r._bundles.shadow[slotKey] : r._bundles[slotKey]);
+  if (!cached) {
+    if (items.some((it) => !r._pipes.use(direct && directPipeRe.test(it.pipe) ? `${it.pipe}Direct` : it.pipe))) return -1;
+    const enc = r.device.createRenderBundleEncoder({ label: isShadow ? `bundle-sh-${slotKey}` : `bundle-${slotKey}`, colorFormats, depthStencilFormat: isShadow ? 'depth16unorm' : r._depthFormat, sampleCount });
+    enc.setBindGroup(0, mainGroup);
+    const calls = r._draw(enc, items, direct, null, false, { isShadow, depthFormat: isShadow ? 'depth16unorm' : r._depthFormat, sampleCount, layerMask, isBundle: true });
+    cached = { bundle: enc.finish(), calls };
+    if (useMap) (r._bundles.byLayer ??= new Map()).set(mapKey, cached);
+    else if (isShadow) r._bundles.shadow[slotKey] = cached;
+    else r._bundles[slotKey] = cached;
+  }
+  pass.executeBundles([cached.bundle]);
+  pass.setBindGroup(0, mainGroup);
+  return cached.calls;
+}
+
+/** Cold GPU device boot & initial resource setup (moved to lazy renderer-ops.mjs to keep eager `/gpu` lean). */
+export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
+  r._textures?.dispose(); r._textures = r._pipes = null;
+  r._oceanIfft?.destroy(); r._oceanIfft = null;
+  r._shoreMap?.destroy(); r._shoreMap = null;
+  r._oceanFallback?.destroy(); r._oceanFallback = null;
+  r._prevInstanceBuf?.destroy?.(); r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
+  r._destroyCaches();
+  r._liveTex?.destroy?.(); r._liveTex = null;
+  r._planarMirrors?.destroy?.(); r._planarMirrors = null;
+  r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
+  r._sunShadowDirty = r._sunShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
+  await r._openDevice();
+  r._stillWanted();
+  const d = r.device, s = r._settings;
+  setupDeviceLifecycle(r, d);
+  initTimestampProfilerOp(r);
+  const most = d.limits?.maxTextureDimension2D ?? 8192;
+  if (s.shadows && s.shadowSize > most) warnOnce(`shadowSize ${s.shadowSize} is more than this graphics card allows; ${most} is used.`);
+  r._shadowSize = s.shadows ? clamp(s.shadowSize, 256, most) : 64;
+
+  r.context = r.canvas.getContext('webgpu');
+  if (!r.context) throw new Error('No WebGPU context');
+  r._configureCanvas();
+  bootResourcesOp(r, d, s);
+  const wantLayers = Array.isArray(r.opts.pbrLayers) ? r.opts.pbrLayers : [];
+  const wantExtras = Array.isArray(r.opts.extraFieldMaterials) ? r.opts.extraFieldMaterials : [];
+  const baking = (wantLayers.length > 0 || wantExtras.length > 0)
+    ? import('./pbr-baker.mjs').then(({ bakeProceduralMaterialArrays }) => bakeProceduralMaterialArrays(d, wantExtras, { size: r.opts.pbrTexSize, layers: wantLayers }))
+    : Promise.resolve(makeStubBakerOp(r, d));
+  r._hdri = null;
+
+  const pipes = r._makePipes();
+  const prewarm = (r.opts.prewarmPipelines ?? []).filter((k) => pipes.hasKnownName(k));
+  const eagerHdr = Boolean(s.ssao || s.ssgi || s.ssr || s.taa || s.contactShadows || s.aov !== 0 || (r.opts.environment != null && s.environment.bloomStrength > 0.001));
+  const [baker] = await Promise.all([
+    baking,
+    eagerHdr ? loadHdrFrame() : null,
+    eagerHdr ? pipes._ensureDescribed('comp') : null,
+    prewarm.length ? pipes.ensure([...new Set(prewarm)]) : Promise.resolve(),
+  ]);
+  r.pbrBaker = baker;
+  r._stillWanted();
+  r._hdriFallback = makeInlineHdriFallback(d);
+  r._pipes = pipes;
+  r._textures = makeStubTexturesOp(r, d, baker, textureSlots);
+  r.resize(r.width, r.height);
+}
+
+/** Cold GPU teardown (moved to lazy renderer-ops.mjs). */
+export function freeRendererOp(r, destroyAll) {
+  for (const id of [...r._visProviders.keys()]) r.unregisterVisBufferProvider(id);
+  r.clearCustomPasses(); r._shadowBounds.clear();
+  r._destroyCaches();
+  r._liveTex?.destroy?.(); r._liveTex = null;
+  r._planarMirrors?.destroy?.(); r._planarMirrors = null;
+  r._strands = r._strandsLoading = null;
+  r._world?.dispose(); r._textures?.dispose(); r._freeTargets();
+  destroyAll([
+    r.pbrBaker, r._hdri, r._hdriFallback, r._oceanIfft, r._shoreMap, r._oceanFallback, r._sunShadow, r._localShadow, r._frameBuffer, r._cascadeBuffer, r._blurBuffer, r._bloomBuffer,
+    r._lightMatrixBuffer, r._lightBuffer, r._clusterBuffer, r._clusterList, r._pickBuffer, r._ddgiFallbackBuf, r._prevInstanceBuf, ...Object.values(r._plain ?? {}).map((p) => p.texture),
+  ]);
+  r._oceanIfft = r._shoreMap = r._oceanFallback = r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
+  r._freeDevice();
 }

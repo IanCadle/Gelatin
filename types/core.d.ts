@@ -94,6 +94,12 @@ export interface MeshGroup {
   count: number;
   materialIndex?: number;
   material?: MaterialInput | number | string;
+  /** Optional per-group pick identifier resolved by `pickAt()`. */
+  id?: string;
+  /** Optional per-group display name. */
+  name?: string;
+  /** Optional explicit numeric pick id for this sub-mesh group. */
+  pickId?: number;
 }
 
 /**

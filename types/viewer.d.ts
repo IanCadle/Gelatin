@@ -552,10 +552,24 @@ export interface ViewerHandle extends SceneEdits {
   whenHdriReady(): Promise<HdriEnvironment | null>;
   setHDRI(source: HdriSource | null, opts?: HdriOptions): Promise<HdriEnvironment | null>;
   setTAA(enabled: boolean): Promise<void>;
+  /** Configure or toggle Temporal Anti-Aliasing & Upsampling (WebGPU; resolves `null` on fallback backends). */
+  setTAAU(enabled: boolean | object | null, opts?: object | null): Promise<unknown>;
+  /** Toggle compute pre-skinning for morph/skinned meshes with velocity buffers (WebGPU; resolves `null` on fallbacks). */
+  setPreSkin(enabled?: boolean | object | null): Promise<unknown>;
   setSSR(enabled: boolean, strength?: number): Promise<void>;
   setShadows(enabled: boolean, strength?: number): Promise<void>;
   setShadows(enabled: 'vsm' | Record<string, unknown>): Promise<unknown>;
   resetTAA(): void;
+  /** Reset temporal history buffers (TAA/TAAU, pre-skin, and strand previous positions) globally or for one `id`. */
+  resetHistory(id?: string | number | null): void;
+  /** Add a GPU hair/fur/fiber strand system (WebGPU; resolves `null` on fallback backends). */
+  addStrands(id: string, desc: object): Promise<unknown>;
+  /** Patch material/shading/transform parameters on an existing strand system (WebGPU). */
+  updateStrands(id: string, patch: object): boolean;
+  /** Remove and destroy a GPU strand system by `id` (WebGPU). */
+  removeStrands(id: string): boolean;
+  /** Bind zero-copy GPU vertex/position buffers (`curBuf`, optional `prevBuf` for velocity) on a strand system (WebGPU). */
+  setStrandBuffers(id: string, curBuf: GPUBuffer | Float32Array | ArrayBufferView, prevBuf?: GPUBuffer | Float32Array | ArrayBufferView | null): boolean;
 
   /** Add an object. False, after a warning, when the id is taken, the mesh is missing or the material is unknown. */
   add(object: RenderObjectInput): boolean;

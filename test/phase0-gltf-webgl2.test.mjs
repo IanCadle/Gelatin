@@ -73,9 +73,13 @@ function deformScalarOracle(mesh, jointMatrices, morphWeights) {
         pos[v * 3 + 1] = M[1] * px + M[5] * py + M[9] * pz + M[13];
         pos[v * 3 + 2] = M[2] * px + M[6] * py + M[10] * pz + M[14];
         const nx = nrm[v * 3], ny = nrm[v * 3 + 1], nz = nrm[v * 3 + 2];
-        const rnx = M[0] * nx + M[4] * ny + M[8] * nz;
-        const rny = M[1] * nx + M[5] * ny + M[9] * nz;
-        const rnz = M[2] * nx + M[6] * ny + M[10] * nz;
+        const c0x = M[5] * M[10] - M[6] * M[9], c0y = M[6] * M[8] - M[4] * M[10], c0z = M[4] * M[9] - M[5] * M[8];
+        const c1x = M[9] * M[2] - M[10] * M[1], c1y = M[10] * M[0] - M[8] * M[2], c1z = M[8] * M[1] - M[9] * M[0];
+        const c2x = M[1] * M[6] - M[2] * M[5], c2y = M[2] * M[4] - M[0] * M[6], c2z = M[0] * M[5] - M[1] * M[4];
+        const detSign = (M[0] * c0x + M[1] * c0y + M[2] * c0z) < 0 ? -1 : 1;
+        const rnx = (c0x * nx + c1x * ny + c2x * nz) * detSign;
+        const rny = (c0y * nx + c1y * ny + c2y * nz) * detSign;
+        const rnz = (c0z * nx + c1z * ny + c2z * nz) * detSign;
         const l = Math.hypot(rnx, rny, rnz) || 1;
         nrm[v * 3] = rnx / l; nrm[v * 3 + 1] = rny / l; nrm[v * 3 + 2] = rnz / l;
       }

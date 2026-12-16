@@ -210,17 +210,21 @@ export class SceneRecords {
 
   freeId(wanted) { let id = wanted, n = 2; while (this.byId.has(id)) id = `${wanted}#${n++}`; return id; }
 
+  allocPickId(wanted, shared = false) {
+    let pickId = (wanted >>> 0) || 1;
+    for (;;) {
+      if (pickId >= SCATTER_PICK_BASE && pickId < SCATTER_PICK_BASE + SCATTER_PICK_COUNT) pickId = SCATTER_PICK_BASE + SCATTER_PICK_COUNT;
+      if (shared || !this.byPick.has(pickId)) return pickId;
+      pickId = pickId >= 0xffffff ? 1 : pickId + 1;
+    }
+  }
+
   /** Make the record of `obj` under a free `id`. Throws when its transform is wrong. */
   insert(obj, id, mesh) {
     const { matrix } = entryTransform(obj, `object "${id}"`);
     const pos64 = new Float64Array(3);
     readPos64(obj, matrix, pos64);
-    let pickId = ((obj.pickId ?? stablePickId(id)) >>> 0) || 1;
-    for (;;) {
-      if (pickId >= SCATTER_PICK_BASE && pickId < SCATTER_PICK_BASE + SCATTER_PICK_COUNT) pickId = SCATTER_PICK_BASE + SCATTER_PICK_COUNT;
-      if (obj.sharedPickId || !this.byPick.has(pickId)) break;
-      pickId = pickId >= 0xffffff ? 1 : pickId + 1;
-    }
+    const pickId = this.allocPickId(obj.pickId ?? stablePickId(id), obj.sharedPickId);
     const r = {
       id, name: obj.name ?? id, obj, mesh, material: null, skin: null, matrix, pos64, center: pos64, radius: 0, mirrored: false,
       visible: obj.visible !== false, castShadow: obj.castShadow !== false, receiveShadow: obj.receiveShadow !== false,
@@ -242,6 +246,7 @@ export class SceneRecords {
     r._listIdx = -1;
     if (this._cursor >= this.list.length) this._cursor = 0;
     this.byId.delete(r.id); this.byPick.delete(r.pickId, r); this.byObject.delete(r.obj);
+    if (r.subRecords) for (const s of r.subRecords) if (s.pickId !== r.pickId) this.byPick.delete(s.pickId, s);
     if (r.name !== r.id) this.byName.delete(String(r.name), r);
     const i = this.objects.indexOf(r.obj);
     if (i >= 0) this.objects.splice(i, 1);

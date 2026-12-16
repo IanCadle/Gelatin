@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/viewer-io — Lazy-loaded PNG encoding, software PNG capture, WebGPU init, WebGL 2 TDR fallback, and <gelatin-viewer> mount helpers
 import {
-  ANYTHING, buildGpuDeviceDesc, clamp, didYouMean, encodePNG, ENVIRONMENT_KEYS, linearToSrgb, MATERIAL_KEYS, numberFrom, oneOf as oneOfRule,
+  ANYTHING, buildGpuDeviceDesc, clamp, didYouMean, encodePNG, ENV_MODES, ENVIRONMENT_KEYS, linearToSrgb, MATERIAL_KEYS, numberFrom, oneOf as oneOfRule,
   parseColorLinear, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
@@ -593,15 +593,18 @@ export const glFieldFs = (source, fields) => {
   } else {
     fiArgs = ['wp', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', 'E[0].xyz'];
   }
-  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hH = !outBody || hasOut('height');
+  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hN = hasOut('normal'), hH = !outBody || hasOut('height');
   const hEm = !outBody || hasOut('emissive'), hCo = !outBody || hasOut('clearcoat');
+  const normPerturb = hN
+    ? 'vec3 fn0=o.normal;if(dot(fn0,fn0)>1e-6){mat3 ftbn=hasVT?mat3(vT,vB,N):frame(N,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ftbn[0],ftbn[0])<1e-6){vec3 ft=normalize(cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N));ftbn=mat3(ft,cross(N,ft),N);}vec3 nw=ftbn*vec3(fn0.xy*M[5].y,max(fn0.z,.05));float nl2=dot(nw,nw);if(nl2>1e-12)N=nw*inversesqrt(nl2);}'
+    : '';
   return `uniform vec4 U[${Math.max(1, fields.length)}];
 ${s}
 void main(){vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=n0*fs;
 bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 wtF=vec4(0.);
 if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
 G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
-vec3 N=G${hH ? ',dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35))' : ''};${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
+vec3 N=G${hH ? ',dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35))' : ''};${normPerturb}${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
 vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);
 fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),${hCo ? 'clamp(o.clearcoat,0.,1.)' : 'M[1].y'},ao,${hEm ? 'max(o.emissive,vec3(0.))*M[2].w' : 'M[2].rgb*M[2].w'},vT,vB,hasVT),M[6].z*vc.a);}`;
 };
@@ -730,6 +733,227 @@ export function uploadGlPose(gl, s, skin, jtUnit, mk, range = null) {
   }
 }
 
+const sstep = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+
+function evalAtmoCpu(env, dx, dy, dz, out, off) {
+  const sd = env.sunDir, sc = env.sunColor, sz = env.skyZenith, sh = env.skyHorizon, gc = env.groundColor;
+  const c = clamp(dx * sd[0] + dy * sd[1] + dz * sd[2], -1, 1), y = clamp(dy, 0, 1), n = Math.max(1.6084 - 1.56 * c, 0.008);
+  const omY = 1 - y, hz = Math.pow(omY, 3.2);
+  const sunTerm = 0.55 * (1 - sstep(-0.05, 0.42, clamp(sd[1], -0.2, 1))) * Math.pow(omY, 6) * Math.pow(Math.max(c * 0.5 + 0.5, 0), 3)
+    + 0.14 * Math.pow(omY, 4) + (0.3916 / (4 * Math.PI * n * Math.sqrt(n))) * (env.preset === 'night' ? 0.015 : 0.055) * Math.max(env.sunIntensity * 0.32, 0.25);
+  let r = sz[0] + (sh[0] - sz[0]) * hz + sc[0] * sunTerm;
+  let g = sz[1] + (sh[1] - sz[1]) * hz + sc[1] * sunTerm;
+  let b = sz[2] + (sh[2] - sz[2]) * hz + sc[2] * sunTerm;
+  if (dy < 0) {
+    const gf = 1 - sstep(-0.35, 0, dy), ga = Math.max(env.ambientIntensity, 0.2);
+    r += (gc[0] * ga - r) * gf; g += (gc[1] * ga - g) * gf; b += (gc[2] * ga - b) * gf;
+  }
+  out[off] = Math.max(r, 0); out[off + 1] = Math.max(g, 0); out[off + 2] = Math.max(b, 0); out[off + 3] = 0;
+}
+
+export function packGlFrame(env, cam, time, sh, rte, out) {
+  const v = cam.view, oy = rte ? rte[1] : 0, sd = env.sunDir, sc = env.sunColor, sz = env.skyZenith, shz = env.skyHorizon, gc = env.groundColor, wd = env.windDir;
+  const mode = ENV_MODES[env.preset] ?? 0;
+  out[0] = rte ? 0 : cam.eye[0]; out[1] = rte ? 0 : cam.eye[1]; out[2] = rte ? 0 : cam.eye[2]; out[3] = time;
+  out[4] = sd[0]; out[5] = sd[1]; out[6] = sd[2]; out[7] = env.sunIntensity;
+  out[8] = sc[0]; out[9] = sc[1]; out[10] = sc[2]; out[11] = env.ambientIntensity;
+  out[12] = sz[0]; out[13] = sz[1]; out[14] = sz[2]; out[15] = mode;
+  out[16] = shz[0]; out[17] = shz[1]; out[18] = shz[2]; out[19] = env.fogDensity;
+  out[20] = gc[0]; out[21] = gc[1]; out[22] = gc[2]; out[23] = env.fogHeightFalloff;
+  out[24] = env.waterLevel - oy; out[25] = env.windSpeed; out[26] = wd[0]; out[27] = wd[1];
+  out[28] = cam.near; out[29] = cam.far; out[30] = env.exposure; out[31] = sh;
+  if (mode === 5) {
+    const boxes = env.softboxes;
+    for (let i = 0; i < 3; i++) {
+      const o = 32 + i * 8, b = boxes[i];
+      if (b) {
+        out[o] = b.dir[0]; out[o + 1] = b.dir[1]; out[o + 2] = b.dir[2]; out[o + 3] = b.intensity;
+        out[o + 4] = b.color[0]; out[o + 5] = b.color[1]; out[o + 6] = b.color[2]; out[o + 7] = b.width;
+      } else {
+        out[o] = 0; out[o + 1] = 1; out[o + 2] = 0; out[o + 3] = 0;
+        out[o + 4] = 0; out[o + 5] = 0; out[o + 6] = 0; out[o + 7] = 0;
+      }
+    }
+  } else {
+    const hl = Math.hypot(sd[0], sd[2]);
+    const hx = hl > 1e-4 ? sd[0] / hl : 0, hz = hl > 1e-4 ? sd[2] / hl : 1;
+    evalAtmoCpu(env, 0, 1, 0, out, 32);
+    evalAtmoCpu(env, hx * 0.9998, 0.02, hz * 0.9998, out, 36);
+    evalAtmoCpu(env, -hx * 0.9998, 0.02, -hz * 0.9998, out, 40);
+    evalAtmoCpu(env, hx * 0.9367, 0.35, hz * 0.9367, out, 44);
+    const ga = Math.max(env.ambientIntensity, 0.2);
+    out[48] = gc[0] * ga; out[49] = gc[1] * ga; out[50] = gc[2] * ga; out[51] = 0;
+    out[52] = out[53] = out[54] = out[55] = 0;
+  }
+  out[56] = v[0]; out[57] = v[4]; out[58] = v[8]; out[59] = Number(cam.projGL?.[15] === 1 || Boolean(cam.ortho));
+  out[60] = v[1]; out[61] = v[5]; out[62] = v[9]; out[63] = 0;
+  out.fill(0, 64, 104);
+}
+
+const GL_MAT_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture'];
+
+function slotUvXf(m, key) {
+  const t = m[key];
+  if (t && (t.uvOffset != null || t.uvScale != null || t.uvRotation != null)) {
+    const off = t.uvOffset ?? [0, 0], sc = typeof t.uvScale === 'number' ? [t.uvScale, t.uvScale] : (t.uvScale ?? [1, 1]), r = t.uvRotation ?? 0;
+    return [off[0] || 0, off[1] || 0, sc[0] ?? 1, sc[1] ?? 1, Math.cos(r), Math.sin(r)];
+  }
+  if (t && t.index !== undefined && (key === 'anisotropyTexture' || key === 'thicknessTexture')) return [0, 0, 1, 1, 1, 0];
+  return [m.uvOffset[0], m.uvOffset[1], m.uvScale[0], m.uvScale[1], Math.cos(m.uvRotation), Math.sin(m.uvRotation)];
+}
+
+export function packGlMat(m, maps) {
+  let tm = m.emissiveTexture ? 16 : 0, um = 0;
+  for (let i = 1; i < 7; i++) {
+    if (maps[i]) tm |= 1 << (i <= 4 ? i - 1 : i);
+    if (m[GL_MAT_SLOTS[i]]?.texCoord === 1) um |= 1 << (i - 1);
+  }
+  const s0 = slotUvXf(m, 'baseColorTexture');
+  const s1 = slotUvXf(m, 'normalTexture'), s2 = slotUvXf(m, 'metallicRoughnessTexture'), s3 = slotUvXf(m, 'occlusionTexture'), s4 = slotUvXf(m, 'emissiveTexture');
+  const s5 = slotUvXf(m, m.layer === 'glass' ? 'thicknessTexture' : 'anisotropyTexture');
+  const shC = m.sheenColor ?? [0, 0, 0], irR = m.iridescenceThicknessRange ?? [100, 400];
+  return Float32Array.of(
+    ...m.color, m.roughness, m.metallic, m.clearcoat, m.clearcoatRoughness, m.ior,
+    ...m.emissive, m.layer === 'glass' ? m.dispersion : m.emissiveIntensity, m.edgeWear, m.cavityDarken, m.edgeWearRoughDelta, m.aoStrength,
+    ...m.edgeWearColor, m.anisotropy, m.anisoAngle, m.normalStrength, Number(m.unlit), Number(m.doubleSided),
+    m.transmission, m.thickness, m.opacity, m.alphaCutoff, ...m.absorption, m.sss, s0[0], s0[1], s0[2], s0[3],
+    s0[4], s0[5], tm, um, Number(Boolean(maps[0])), m.baseColorTexture?.texCoord ?? 0, m.wind, m.anisoMode,
+    shC[0], shC[1], shC[2], m.sheenRoughness ?? 0,
+    m.iridescence ?? 0, m.iridescenceIor ?? 1.3, irR[0], irR[1],
+    s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], 0, 0,
+    s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], 0, 0,
+    s3[0], s3[1], s3[2], s3[3], s3[4], s3[5], 0, 0,
+    s4[0], s4[1], s4[2], s4[3], s4[4], s4[5], 0, 0,
+    s5[0], s5[1], s5[2], s5[3], s5[4], s5[5], 0, 0,
+  );
+}
+
+export function updateGlPositions(rHost, ids, xyz, growBox6, growLoHi) {
+  const w = rHost._world;
+  if (!w || !ids || !xyz) return 0;
+  const s = rHost._s, n = Math.min(ids.length, Math.floor(xyz.length / 3));
+  if (n <= 0) return 0;
+  let cached = rHost._posCache.get(ids);
+  if (!cached || cached.ver !== s.sceneVer || cached.n !== n) {
+    const recs = w.records, byId = recs.byId, outRecs = new Array(n);
+    let allLive = true;
+    for (let i = 0; i < n; i++) {
+      const id = ids[i];
+      const r = typeof id === 'string' ? byId.get(id) : rHost._object(id, 'updatePositions');
+      if (r === undefined || !r.item) { allLive = false; outRecs[i] = r ?? null; }
+      else outRecs[i] = r;
+    }
+    cached = { ver: s.sceneVer, n, recs: outRecs, allLive };
+    if (allLive) rHost._posCache.set(ids, cached);
+  }
+  const recs = cached.recs, bd = rHost._b.bd, writeSlab = s.bValid, recSize = w.records.size;
+  const bBox = s.plan?.batchBox ?? null;
+  let moved = 0, anyShadow = false, slabTouched = false;
+  const box = w.boundsDirty ? null : w.box;
+  const lo = box && recSize >= 64 ? box.lo : null, hi = lo ? box.hi : null;
+  for (let i = 0; i < n; i++) {
+    const r = recs[i];
+    if (!r) continue;
+    const i3 = i * 3, x = xyz[i3], y = xyz[i3 + 1], z = xyz[i3 + 2];
+    if (!r.item || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      if (w.movePosOnly(r, x, y, z)) moved++;
+      continue;
+    }
+    const it = r.item, m = r.matrix, p64 = r.pos64;
+    p64[0] = x; p64[1] = y; p64[2] = z;
+    m[12] = x; m[13] = y; m[14] = z;
+    if (r.center !== p64) { const o = r.center; o[0] = it.lc0 + x; o[1] = it.lc1 + y; o[2] = it.lc2 + z; }
+    if (it.tPos) { const tp = it.tPos; tp[0] = x; tp[1] = y; tp[2] = z; }
+    else {
+      const t = r.obj.transform;
+      if (t && typeof t === 'object' && t.length === undefined && t.matrix == null) { t.pos = [x, y, z]; it.tPos = t.pos; }
+      else if (t && t.length >= 16) { t[12] = x; t[13] = y; t[14] = z; }
+      else r.obj.pos = [x, y, z];
+    }
+    if (writeSlab && it.bSlot >= 0) {
+      const off = it.bSlot;
+      bd[off + 12] = x; bd[off + 13] = y; bd[off + 14] = z;
+      slabTouched = true;
+    }
+    if (bBox && it.bSlot >= 0) growBox6(bBox, r.center, r.radius);
+    if (r.visible && r.castShadow) {
+      anyShadow = true;
+      if (lo) growLoHi(lo, hi, r.center, r.radius);
+      else if (!w.boundsDirty) w.boundsDirty = true;
+    }
+    moved++;
+  }
+  if (slabTouched) s.bDirty = true;
+  if (anyShadow) w.shadowVersion++;
+  return moved;
+}
+
+export function expandGlObjectGroups(scene, r, gm, base, groupPick) {
+  const obj = r.obj;
+  const rawG = obj.groups?.length ? obj.groups : (gm.source.groups?.length ? gm.source.groups : null);
+  const shouldSplit = Boolean(
+    rawG?.length && (
+      r.subRecords?.length || Array.isArray(obj.material)
+      || rawG.some((g) => g && ((g.count ?? 0) | 0) > 0 && (g.material != null || g.materialIndex != null || g.id != null || g.pickId != null))
+    ),
+  );
+  if (!shouldSplit) return [base];
+  const usedPids = new Set();
+  if (scene?.objects) for (const o of scene.objects) if (o?.pickId != null) usedPids.add(o.pickId >>> 0);
+  if (r.pickId != null) usedPids.add(r.pickId >>> 0);
+  if (groupPick) for (const pid of groupPick.keys()) usedPids.add(pid >>> 0);
+  const objIndex = scene?.objects ? scene.objects.indexOf(obj) : -1;
+  const items = [];
+  for (let k = 0; k < rawG.length; k++) {
+    const g = rawG[k];
+    if (!g) continue;
+    const rawStart = Math.max(0, (g.firstIndex ?? g.start ?? 0) | 0);
+    const rawCnt = (g.count ?? 0) | 0;
+    const count = Math.min(rawCnt, Math.max(0, gm.count - rawStart));
+    if (count <= 0) continue;
+    const sub = r.subRecords?.find((sr) => sr.subIndex === k) ?? null;
+    let matRef;
+    if (g.material != null) matRef = g.material;
+    else if (Array.isArray(obj.material)) matRef = obj.material[g.materialIndex ?? 0];
+    else if (g.materialIndex != null) matRef = g.materialIndex;
+    else matRef = sub?.material?.source ?? (Array.isArray(obj.material) ? obj.material[0] : obj.material);
+    const matEntry = matRef !== undefined
+      ? { ...obj, material: typeof matRef === 'number' ? undefined : matRef, materialIndex: typeof matRef === 'number' ? matRef : undefined, layer: g.layer ?? obj.layer }
+      : (g.layer ? { ...obj, layer: g.layer } : obj);
+    const hasOwnId = g.id != null || g.pickId != null || Boolean(sub && (sub.pickId !== r.pickId || sub.id !== r.id));
+    const subId = g.id != null ? String(g.id) : (sub?.id != null ? String(sub.id) : r.id);
+    const subName = g.name != null ? String(g.name) : (g.id != null ? subId : (sub?.name != null ? String(sub.name) : r.name));
+    let subPickId = r.pickId;
+    let groupPickInfo = null;
+    if (hasOwnId) {
+      const explicitPid = g.pickId != null
+        ? ((g.pickId >>> 0) || 1)
+        : (sub && sub.pickId != null && sub.pickId !== r.pickId ? (sub.pickId >>> 0) : null);
+      subPickId = explicitPid != null ? explicitPid : resolveUniquePickId(`${r.id}/${subId}`, usedPids);
+      usedPids.add(subPickId);
+      groupPickInfo = { id: subId, name: subName, layer: g.layer ?? base.layer, objectIndex: objIndex, groupIndex: k, parentId: r.id };
+      groupPick?.set(subPickId, groupPickInfo);
+    }
+    items.push({
+      ...base,
+      id: subId,
+      name: subName,
+      pickId: subPickId,
+      own: [],
+      matEntry,
+      groupPickInfo,
+      sliceStart: rawStart,
+      sliceCount: count,
+      groupIndex: k,
+      isGroupSlice: true,
+      groupSibling: items.length > 0,
+    });
+  }
+  if (!items.length) return [base];
+  items[0].siblings = items;
+  return items;
+}
+
 export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = null, sceneSkins = null) {
   const { vertices, targets, source: mesh, vc } = item.gm;
   const w = item.entry.morphWeights ?? mesh.morphWeights;
@@ -739,8 +963,15 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
 
   const out = item._deformBuf && item._deformBuf.length === vertices.length ? item._deformBuf : (item._deformBuf = new Float32Array(vertices.length));
   out.set(vertices);
+  const restTan = mesh.tangents && mesh.tangents.length >= vc * 4 ? mesh.tangents : null;
+  let outTan = null;
+  if (restTan) {
+    outTan = item._deformTanBuf && item._deformTanBuf.length === vc * 4 ? item._deformTanBuf : (item._deformTanBuf = new Float32Array(vc * 4));
+    outTan.set(restTan.subarray ? restTan.subarray(0, vc * 4) : restTan.slice(0, vc * 4));
+  }
 
   // 1. Evaluate ALL active morph targets (dense morphTargets + sparse CSR, zero 8-target truncation).
+  let morphedNormals = false;
   if (w) {
     for (let t = 0; t < targets.length; t++) {
       const wt = w[t];
@@ -754,6 +985,7 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
         }
       }
       if (tg.normals) {
+        morphedNormals = true;
         const d = tg.normals;
         for (let v = 0; v < vc; v++) {
           const vo = v * stride + 3, doff = v * 3;
@@ -763,6 +995,7 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
     }
     if (hasCsrMorph) {
       const offs = mesh.morphOffsets, tIds = mesh.morphTargetIds, pD = mesh.morphPosDeltas, nD = mesh.morphNormDeltas;
+      if (nD) morphedNormals = true;
       for (let v = 0; v < vc; v++) {
         const vo = v * stride;
         for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
@@ -772,6 +1005,14 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
           out[vo] += pD[ko] * wt; out[vo + 1] += pD[ko + 1] * wt; out[vo + 2] += pD[ko + 2] * wt;
           if (nD) { out[vo + 3] += nD[ko] * wt; out[vo + 4] += nD[ko + 1] * wt; out[vo + 5] += nD[ko + 2] * wt; }
         }
+      }
+    }
+    if (morphedNormals) {
+      for (let v = 0; v < vc; v++) {
+        const vo = v * stride + 3;
+        const nx = out[vo], ny = out[vo + 1], nz = out[vo + 2];
+        const nl = Math.hypot(nx, ny, nz);
+        if (nl > 1e-12) { out[vo] = nx / nl; out[vo + 1] = ny / nl; out[vo + 2] = nz / nl; }
       }
     }
   }
@@ -789,19 +1030,34 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
       }
     }
     if (skinRec) {
-      const needLen = skinRec.joints * 16;
+      const jointCount = Math.max(1, skinRec.joints | 0);
+      const needLen = jointCount * 16;
       const pose = item._poseBuf && item._poseBuf.length === needLen ? item._poseBuf : (item._poseBuf = new Float32Array(needLen));
       writePose(skinRec, pose);
-      const offs = mesh.skinOffsets, jIds = mesh.skinJointIds, jWgts = mesh.skinJointWeights, maxJ = skinRec.joints - 1;
+      const offs = mesh.skinOffsets, jIds = mesh.skinJointIds, jWgts = mesh.skinJointWeights;
+      if (offs.length < vc + 1) {
+        throw new RangeError(`[Gelatin] WebGL 2 CSR skinning on "${item.id}": skinOffsets length (${offs.length}) < vertexCount + 1 (${vc + 1}).`);
+      }
+      let singularVerts = null;
+      const detSigns = outTan ? (item._detSigns && item._detSigns.length === vc ? item._detSigns : (item._detSigns = new Float32Array(vc))) : null;
+      const linearTans = outTan ? (item._linTans && item._linTans.length === vc * 3 ? item._linTans : (item._linTans = new Float32Array(vc * 3))) : null;
       for (let v = 0; v < vc; v++) {
         const vo = v * stride;
+        const start = offs[v], end = offs[v + 1];
+        if (start < 0 || end < start || end > jIds.length || end > jWgts.length) {
+          throw new RangeError(`[Gelatin] WebGL 2 CSR skinning on "${item.id}": vertex ${v} CSR slice [${start}, ${end}) exceeds skinJointIds/skinJointWeights length (${jIds.length}/${jWgts.length}).`);
+        }
         const px = out[vo], py = out[vo + 1], pz = out[vo + 2];
         const nx = out[vo + 3], ny = out[vo + 4], nz = out[vo + 5];
         let m0 = 0, m1 = 0, m2 = 0, m4 = 0, m5 = 0, m6 = 0, m8 = 0, m9 = 0, m10 = 0, m12 = 0, m13 = 0, m14 = 0, wSum = 0;
-        for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
+        for (let k = start; k < end; k++) {
+          const rawJ = jIds[k];
+          if (!Number.isInteger(rawJ) || rawJ < 0 || rawJ >= jointCount) {
+            throw new RangeError(`[Gelatin] WebGL 2 CSR skinning on "${item.id}": skinJointIds[${k}] (vertex ${v}) = ${rawJ} is out of range [0, ${jointCount - 1}] (jointCount=${jointCount}).`);
+          }
           const wt = jWgts[k];
           if (!(wt > 0)) continue;
-          const j = Math.max(0, Math.min(maxJ, jIds[k] | 0)) * 16;
+          const j = rawJ * 16;
           m0 += pose[j] * wt; m1 += pose[j + 1] * wt; m2 += pose[j + 2] * wt;
           m4 += pose[j + 4] * wt; m5 += pose[j + 5] * wt; m6 += pose[j + 6] * wt;
           m8 += pose[j + 8] * wt; m9 += pose[j + 9] * wt; m10 += pose[j + 10] * wt;
@@ -815,20 +1071,133 @@ export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = 
           out[vo] = m0 * px + m4 * py + m8 * pz + m12;
           out[vo + 1] = m1 * px + m5 * py + m9 * pz + m13;
           out[vo + 2] = m2 * px + m6 * py + m10 * pz + m14;
-          const rnx = m0 * nx + m4 * ny + m8 * nz, rny = m1 * nx + m5 * ny + m9 * nz, rnz = m2 * nx + m6 * ny + m10 * nz;
-          const nl = Math.hypot(rnx, rny, rnz) || 1;
-          out[vo + 3] = rnx / nl; out[vo + 4] = rny / nl; out[vo + 5] = rnz / nl;
+
+          // Exact 3x3 inverse-transpose cofactor matrix C = [c1 x c2, c2 x c0, c0 x c1], preserving orientation via detSign.
+          const c0x = m5 * m10 - m6 * m9, c0y = m6 * m8 - m4 * m10, c0z = m4 * m9 - m5 * m8;
+          const c1x = m9 * m2 - m10 * m1, c1y = m10 * m0 - m8 * m2, c1z = m8 * m1 - m9 * m0;
+          const c2x = m1 * m6 - m2 * m5, c2y = m2 * m4 - m0 * m6, c2z = m0 * m5 - m1 * m4;
+          const det = m0 * c0x + m1 * c0y + m2 * c0z;
+          const detSign = det < 0 ? -1 : 1;
+          const rnx = (c0x * nx + c1x * ny + c2x * nz) * detSign;
+          const rny = (c0y * nx + c1y * ny + c2y * nz) * detSign;
+          const rnz = (c0z * nx + c1z * ny + c2z * nz) * detSign;
+          const nl = Math.hypot(rnx, rny, rnz);
+          let cnx = nx, cny = ny, cnz = nz;
+          if (nl > 1e-12 && Math.abs(det) > 1e-12) {
+            cnx = rnx / nl; cny = rny / nl; cnz = rnz / nl;
+          } else {
+            // Near-singular scale fallback: try linear image, mark for geometric triangle normal fallback.
+            const lnx = m0 * nx + m4 * ny + m8 * nz, lny = m1 * nx + m5 * ny + m9 * nz, lnz = m2 * nx + m6 * ny + m10 * nz;
+            const ll = Math.hypot(lnx, lny, lnz);
+            if (ll > 1e-12) { cnx = lnx / ll; cny = lny / ll; cnz = lnz / ll; }
+            (singularVerts ??= new Set()).add(v);
+          }
+          out[vo + 3] = cnx; out[vo + 4] = cny; out[vo + 5] = cnz;
+
+          if (outTan) {
+            const t4 = v * 4, rtx = restTan[t4], rty = restTan[t4 + 1], rtz = restTan[t4 + 2], rtw = restTan[t4 + 3];
+            const tv0x = m0 * rtx + m4 * rty + m8 * rtz;
+            const tv0y = m1 * rtx + m5 * rty + m9 * rtz;
+            const tv0z = m2 * rtx + m6 * rty + m10 * rtz;
+            detSigns[v] = detSign;
+            linearTans[v * 3] = tv0x; linearTans[v * 3 + 1] = tv0y; linearTans[v * 3 + 2] = tv0z;
+            const dotTN = tv0x * cnx + tv0y * cny + tv0z * cnz;
+            const tv1x = tv0x - cnx * dotTN, tv1y = tv0y - cny * dotTN, tv1z = tv0z - cnz * dotTN;
+            const tLen2 = tv1x * tv1x + tv1y * tv1y + tv1z * tv1z;
+            if ((rtx * rtx + rty * rty + rtz * rtz) > 1e-4 && tLen2 > 1e-8) {
+              const invT = 1 / Math.sqrt(tLen2);
+              outTan[t4] = tv1x * invT; outTan[t4 + 1] = tv1y * invT; outTan[t4 + 2] = tv1z * invT;
+              outTan[t4 + 3] = (rtw < 0 ? -1 : 1) * detSign;
+            } else {
+              outTan[t4] = 0; outTan[t4 + 1] = 0; outTan[t4 + 2] = 0; outTan[t4 + 3] = 0;
+            }
+          }
+        } else if (outTan) {
+          detSigns[v] = 1;
+          const t4 = v * 4;
+          linearTans[v * 3] = restTan[t4]; linearTans[v * 3 + 1] = restTan[t4 + 1]; linearTans[v * 3 + 2] = restTan[t4 + 2];
+        }
+      }
+      if (singularVerts?.size && mesh.indices?.length >= 3) {
+        const ix = mesh.indices, acc = new Map();
+        for (let i = 0; i + 2 < ix.length; i += 3) {
+          const a = ix[i], b = ix[i + 1], c = ix[i + 2];
+          if (!singularVerts.has(a) && !singularVerts.has(b) && !singularVerts.has(c)) continue;
+          const ao = a * stride, bo = b * stride, co = c * stride;
+          const e1x = out[bo] - out[ao], e1y = out[bo + 1] - out[ao + 1], e1z = out[bo + 2] - out[ao + 2];
+          const e2x = out[co] - out[ao], e2y = out[co + 1] - out[ao + 1], e2z = out[co + 2] - out[ao + 2];
+          const fx = e1y * e2z - e1z * e2y, fy = e1z * e2x - e1x * e2z, fz = e1x * e2y - e1y * e2x;
+          for (const vi of [a, b, c]) {
+            if (!singularVerts.has(vi)) continue;
+            let cur = acc.get(vi);
+            if (!cur) acc.set(vi, (cur = [0, 0, 0]));
+            cur[0] += fx; cur[1] += fy; cur[2] += fz;
+          }
+        }
+        for (const [v, [fx, fy, fz]] of acc) {
+          const fl = Math.hypot(fx, fy, fz);
+          if (fl > 1e-12) {
+            const vo = v * stride + 3, cnx = fx / fl, cny = fy / fl, cnz = fz / fl;
+            out[vo] = cnx; out[vo + 1] = cny; out[vo + 2] = cnz;
+            if (outTan) {
+              const t4 = v * 4, tv0x = linearTans[v * 3], tv0y = linearTans[v * 3 + 1], tv0z = linearTans[v * 3 + 2];
+              const dotTN = tv0x * cnx + tv0y * cny + tv0z * cnz;
+              const tv1x = tv0x - cnx * dotTN, tv1y = tv0y - cny * dotTN, tv1z = tv0z - cnz * dotTN;
+              const tLen2 = tv1x * tv1x + tv1y * tv1y + tv1z * tv1z;
+              if (tLen2 > 1e-8) {
+                const invT = 1 / Math.sqrt(tLen2);
+                outTan[t4] = tv1x * invT; outTan[t4 + 1] = tv1y * invT; outTan[t4 + 2] = tv1z * invT;
+                outTan[t4 + 3] = (restTan[t4 + 3] < 0 ? -1 : 1) * detSigns[v];
+              }
+            }
+          }
         }
       }
       item.cpuSkinned = true;
     }
   } else {
     item.cpuSkinned = false;
+    // Re-orthogonalize rest tangents against morphed normals when morph deltas change normals.
+    if (outTan && morphedNormals) {
+      for (let v = 0; v < vc; v++) {
+        const vo = v * stride + 3, t4 = v * 4;
+        const cnx = out[vo], cny = out[vo + 1], cnz = out[vo + 2];
+        const rtx = restTan[t4], rty = restTan[t4 + 1], rtz = restTan[t4 + 2], rtw = restTan[t4 + 3];
+        const dotTN = rtx * cnx + rty * cny + rtz * cnz;
+        const tv1x = rtx - cnx * dotTN, tv1y = rty - cny * dotTN, tv1z = rtz - cnz * dotTN;
+        const tLen2 = tv1x * tv1x + tv1y * tv1y + tv1z * tv1z;
+        if ((rtx * rtx + rty * rty + rtz * rtz) > 1e-4 && tLen2 > 1e-8) {
+          const invT = 1 / Math.sqrt(tLen2);
+          outTan[t4] = tv1x * invT; outTan[t4 + 1] = tv1y * invT; outTan[t4 + 2] = tv1z * invT;
+          outTan[t4 + 3] = rtw < 0 ? -1 : 1;
+        } else {
+          outTan[t4] = 0; outTan[t4 + 1] = 0; outTan[t4 + 2] = 0; outTan[t4 + 3] = 0;
+        }
+      }
+    }
   }
 
   bindVao(gl, s.st, null);
+  let needVao = false;
   if (item.morphed) { gl.bindBuffer(gl.ARRAY_BUFFER, item.morphed); gl.bufferSubData(gl.ARRAY_BUFFER, 0, out); }
-  else { item.morphed = buf(item.own, gl.ARRAY_BUFFER, out); item.vao = vao(item.own, item.gm, item.morphed); s.planDirty = true; }
+  else { item.morphed = buf(item.own, gl.ARRAY_BUFFER, out); needVao = true; }
+  if (outTan) {
+    if (item.morphedTan) { gl.bindBuffer(gl.ARRAY_BUFFER, item.morphedTan); gl.bufferSubData(gl.ARRAY_BUFFER, 0, outTan); }
+    else { item.morphedTan = buf(item.own, gl.ARRAY_BUFFER, outTan); needVao = true; }
+  }
+  if (needVao) {
+    item.vao = vao(item.own, item.gm, item.morphed, item.morphedTan ?? item.gm.tangents);
+    s.planDirty = true;
+  }
+  if (item.siblings) {
+    for (let i = 1; i < item.siblings.length; i++) {
+      const sib = item.siblings[i];
+      sib.vao = item.vao;
+      sib.morphed = item.morphed;
+      sib.morphedTan = item.morphedTan;
+      sib.cpuSkinned = item.cpuSkinned;
+    }
+  }
 }
 
 export function applySoftwareSelectionOutline(rgba, pickIds, idMap, width, height, selectionIds, selectionOpts) {

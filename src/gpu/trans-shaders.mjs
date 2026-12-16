@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/trans-shaders — Lazy-loaded Indoor-Probed Water, Calm Planar Reflection, Glass & True WBOIT Shaders
 import { G0_F, G0_FM, COMMON_WGSL, MAT_UV_WGSL, G1_I, V_COL, MESH_VSOUT, POST_VS, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL, PBR_FS, PBR_M_VS } from './shaders-core.mjs';
-import { SKIN_G1, SKIN_H } from './extra-shaders.mjs';
+import { PBR_MESH_SKINNED_WGSL, SKIN_G1, SKIN_H } from './extra-shaders.mjs';
 
 const TRANS_BGL = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var opqTex:texture_2d<f32>;@group(0)@binding(3)var opqDep:texture_depth_2d;@group(0)@binding(4)var linS:sampler;@group(0)@binding(5)var shadowMap:texture_depth_2d_array;@group(0)@binding(6)var shadowSampler:sampler_comparison;@group(0)@binding(7)var hdriEnvTex:texture_2d<f32>;@group(0)@binding(8)var hdriSampler:sampler;@group(0)@binding(9)var<storage,read>clusterLights:array<PointLightGpu>;@group(0)@binding(10)var<storage,read>clusterGrid:array<vec2u>;@group(0)@binding(11)var<storage,read>clusterIndices:array<u32>;@group(0)@binding(12)var albedoTex:texture_2d_array<f32>;@group(0)@binding(13)var ormTex:texture_2d_array<f32>;@group(0)@binding(14)var texSampler:sampler;@group(0)@binding(15)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(16)var extOrmTex:texture_2d_array<f32>;@group(0)@binding(17)var<storage,read>matExt:array<vec4f>;@group(0)@binding(18)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(19)var localShadowMap:texture_depth_2d_array;
 // Indoor-probed environment reflection: samples bound local parallax probe / HDRI / baked sky cubemap before analytic fallback.
@@ -422,7 +422,7 @@ export const GLASS_SKINNED_WGSL = `${TRANS_BGL}${SKIN_G1}${SKIN_H}${GLASS_CORE}
 
 // True Weighted Blended Order-Independent Transparency (McGuire & Bavoil 2013) — 100% WebGPU 1.0 legal!
 // MRT: @location(0) accum rgba16float (ONE, ONE) + @location(1) revealage r8unorm fragment RENDER_ATTACHMENT (ZERO, ONE_MINUS_SRC_COLOR).
-export const WBOIT_ACCUM_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_I}${PBR_FS}${PBR_M_VS}
+const WBOIT_FS_TAIL = `
 struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_wboit_accum(i:MeshVsOut,@builtin(front_facing)ff:bool)->WboitOut{
   let r=evalPbrCore(i,ff,true,false);let a=clamp(r.a,0.0,1.0);
@@ -431,6 +431,8 @@ struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
   let w=clamp(pow(a,1.2)*max(1e-2,min(512.0,0.03/(1e-5+pow(lz/200.0,4.0)))),1e-2,512.0);
   return WboitOut(vec4f(r.rgb*a,a)*w,vec4f(a));
 }`;
+export const WBOIT_ACCUM_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${G1_I}${PBR_FS}${PBR_M_VS}${WBOIT_FS_TAIL}`;
+export const WBOIT_SKINNED_WGSL = `${PBR_MESH_SKINNED_WGSL}${WBOIT_FS_TAIL}`;
 
 export const WBOIT_RESOLVE_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var accumTex:texture_2d<f32>;@group(0)@binding(2)var revealTex:texture_2d<f32>;${POST_VS}
 @fragment fn fs_wboit_resolve(i:PostOut)->@location(0)vec4f{

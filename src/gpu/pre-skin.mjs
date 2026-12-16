@@ -168,6 +168,7 @@ const VB_PRESKIN_MOTION = /* @__PURE__ */ Object.freeze([
 const SKIN_TO_BASE_PIPE = {
   pSO: 'pO', pSOCW: 'pOCW', pSC: 'pC', pSD: 'pD', pSCCW: 'pCCW', pSDCW: 'pDCW',
   pSTr: 'pTr', pSTrCW: 'pTrCW', pSTrDS: 'pTrDS', pSTrDSCW: 'pTrDSCW',
+  wboitS: 'wboit', wboitSCW: 'wboitCW',
   shSO: 'shO', shSOCW: 'shOCW', shSC: 'shC', shSD: 'shD',
   shSOClip: 'shOClip', shSOCWClip: 'shOCWClip', shSCClip: 'shCClip', shSDClip: 'shDClip',
   pkS: 'pk', pkSCW: 'pkCW', pkSC: 'pkC',
@@ -366,6 +367,19 @@ export class PreSkinSystem {
     }
   }
 
+  /** Reset temporal history for one skinned object (`id`) or all slots (`id == null`) so teleports emit zero ghost velocity. */
+  resetHistory(id = null) {
+    if (id == null) {
+      for (const s of this.slots.values()) s.historyValid = false;
+      return true;
+    }
+    const rec = this.slotsById.get(String(id));
+    const s = rec ? this.slots.get(rec) : null;
+    if (!s) return false;
+    s.historyValid = false;
+    return true;
+  }
+
   /** Build/cache a render pipeline consuming pre-skinned `outCur` (slot 0) + static UV/extra buffers (slots 1, 2) without re-skinning! */
   getDrawPipeline(pipes, pipeKey, rttFormat = null, opts = null) {
     if (!pipes) return null;
@@ -391,7 +405,7 @@ export class PreSkinSystem {
     const cw = customState && look.colorWrite === false ? 0 : (globalThis.GPUColorWrite?.ALL ?? 15);
     const dt = customState ? look.depthTest !== false : true;
     const dwOverride = customState && typeof look.depthWrite === 'boolean' ? look.depthWrite : null;
-    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
+    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+Boolean(pipes._sunVisActive)}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
     let p = this._drawPipes.get(cacheKey);
     if (p) return p;
 
@@ -450,9 +464,10 @@ export class PreSkinSystem {
     const fmt = it.mesh.indexFormat ?? 'uint32';
     pass.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt);
     pass.setBindGroup(1, miBg);
+    const g3Bg = opts?.g3Bg ?? (opts?.useLx ? opts.lightExtBg : null);
     if (it.uniforms) pass.setBindGroup(2, it.uniforms);
-    else if (opts?.useLx && opts.emptyBg) pass.setBindGroup(2, opts.emptyBg);
-    if (opts?.useLx && opts.lightExtBg) pass.setBindGroup(3, opts.lightExtBg);
+    else if (g3Bg && opts?.emptyBg) pass.setBindGroup(2, opts.emptyBg);
+    if (g3Bg) pass.setBindGroup(3, g3Bg);
     pass.setVertexBuffer(1, world.vertexBuffer, it.mesh.baseVertex * 48);
     pass.setVertexBuffer(2, world.extraBuffer, it.mesh.baseVertex * 16);
     const look = opts?.look;

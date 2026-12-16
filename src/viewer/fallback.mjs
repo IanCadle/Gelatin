@@ -123,7 +123,8 @@ function plainMaterial(raw, layer, keepEmissiveMap = false) {
  */
 export function describe(scene, entry, index, named = 0, keepEmissiveMap = false) {
   const id = String(entry.id ?? entry.name ?? (index < 0 ? `scatter_${-1 - index}` : `obj_${index}`));
-  const raw = (named ? scene.materials?.[named] : wornMaterial(scene, entry)) ?? {}, material = plainMaterial(raw, entry.layer, keepEmissiveMap);
+  const w = named ? scene.materials?.[named] : wornMaterial(scene, entry);
+  const raw = (Array.isArray(w) ? w[0] : w) ?? {}, material = plainMaterial(raw, entry.layer, keepEmissiveMap);
   return { entry, index, named, id, name: entry.name ?? id, pickId: (entry.pickId >>> 0) || stablePickId(id), raw, material, layer: material.layer, castShadow: entry.castShadow !== false };
 }
 
@@ -135,6 +136,26 @@ export const isTwoSided = (item) => item.material.doubleSided || item.layer === 
 /** Everything a backend needs to draw one object of a scene. */
 export function readObject(scene, entry, index) {
   return { ...describe(scene, entry, index), matrix: entryTransform(entry, `object "${entry.id ?? index}"`).matrix, receiveShadow: entry.receiveShadow !== false };
+}
+
+/** Expand an object into per-group draw items when `entry.groups` or `mesh.groups` assign materials or sub-IDs. */
+export function readObjectGroups(scene, entry, index) {
+  const base = readObject(scene, entry, index), mg = entry.mesh?.groups;
+  const rawG = entry.groups?.length ? entry.groups
+    : (mg?.length && (Array.isArray(entry.material) || mg.some((g) => g && (g.material ?? g.materialIndex ?? g.id ?? g.pickId) != null)) ? mg : null);
+  if (!rawG) return [base];
+  const out = [];
+  for (const g of rawG) {
+    const cnt = (g?.count ?? 0) | 0;
+    if (cnt <= 0) continue;
+    const mref = g.material ?? (Array.isArray(entry.material) ? entry.material[g.materialIndex ?? 0] : g.materialIndex);
+    const raw = (mref != null ? wornMaterial(scene, typeof mref === 'number' ? { materialIndex: mref } : { material: mref }) : null) ?? base.raw;
+    const material = raw === base.raw ? base.material : plainMaterial(raw, g.layer ?? entry.layer);
+    const id = g.id != null ? String(g.id) : base.id;
+    const pickId = (g.pickId >>> 0) || (g.id != null ? stablePickId(id) : base.pickId);
+    out.push({ ...base, id, name: g.name ?? (g.id != null ? id : base.name), pickId, raw, material, layer: material.layer, sliceStart: (g.firstIndex ?? g.start ?? 0) | 0, sliceCount: cnt });
+  }
+  return out.length ? out : [base];
 }
 
 /** The same for a scatter layer: one description for each material its records name, with their instances. */
@@ -266,14 +287,6 @@ export class FallbackRenderer extends SceneEdits {
     const done = super.setMesh(ref, mesh);
     if (done) warnScene(this.backend, { objects: [{ mesh }] });
     return done;
-  }
-  updateMorphWeights(ref, weights) {
-    warnDropped(this.backend, { morphWeights: weights });
-    return super.updateMorphWeights(ref, weights);
-  }
-  updateSkinMatrices(ref, matrices) {
-    warnDropped(this.backend, { skinning: true });
-    return super.updateSkinMatrices(ref, matrices);
   }
   setLights(lights) {
     warnDropped(this.backend, { lights });

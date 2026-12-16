@@ -245,7 +245,16 @@ export interface SamplePathFramesOptions {
   closed?: boolean;
   smooth?: boolean;
   subdivisions?: number;
-  upHint?: Vec3Input;
+  alpha?: number;
+  up?: Vec3Input | null;
+}
+
+export interface SamplePathFramesResult {
+  positions: Vec3[];
+  tangents: Vec3[];
+  normals: Vec3[];
+  binormals: Vec3[];
+  arcLengths: Float64Array;
 }
 
 export interface SweepOptions {
@@ -469,7 +478,7 @@ export declare const extrude: typeof extrude2D;
 /** Loft a smooth 3D mesh through a sequence of cross-section rings. */
 export declare function loftSpline(rings3D: readonly (readonly Vec3Input[])[], opts?: LoftSplineOptions): MeshData;
 /** Sample Wang (2008) double-reflection rotation-minimizing frames (RMF) along a 3D path. */
-export declare function samplePathFrames(pathPoints3D: readonly Vec3Input[], opts?: SamplePathFramesOptions): PathFrame[];
+export declare function samplePathFrames(pathPoints3D: readonly Vec3Input[], opts?: SamplePathFramesOptions): SamplePathFramesResult;
 /** Sweep a circular tube along a 3D path using twist-free parallel transport frames. */
 export declare function tubeSpline(pathPoints3D: readonly Vec3Input[], radius?: number, opts?: TubeSplineOptions): MeshData;
 /** Sweep an arbitrary 2D cross-section profile along a 3D path with miter/bevel joins, scale, and twist. */

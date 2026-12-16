@@ -465,6 +465,13 @@ export class GpuScene extends LiveScene {
     super.deform(r);
     r.skinGroup = null;
     if (r.mesh.deforms) {
+      if (r.mesh.hasCsrSkin && r.skin) {
+        const src = r.mesh.source, jc = r.skin.joints | 0, n = Math.min(src.skinOffsets[r.mesh.vertices] ?? 0, src.skinJointIds.length, src.skinJointWeights.length);
+        for (let i = 0; i < n; i++) if (src.skinJointWeights[i] > 0) {
+          const j = src.skinJointIds[i];
+          if (!Number.isInteger(j) || j < 0 || j >= jc) throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} out of range [0, ${jc - 1}] for "${r.id}".`);
+        }
+      }
       if (r.morphSlot < 0) r.morphSlot = this.reserve(this.morphSlots, 1, (size) => this.morphMeta.resize(size));
       this.morphed(r);
       if (r.slot >= 0) this.writeInstance(r);
@@ -944,7 +951,13 @@ export class GpuScene extends LiveScene {
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
     else if (kind === 'shadow-catcher' && !sk) { g.list = 'blend'; g.pipe = key = twoSided ? 'shCatchDS' : `shCatch${cw}`; g.shadow = null; }
     else if (customBlend) { g.list = 'blend'; g.single = true; g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`; }
-    else if (kind === 'wboit' && !sk && !l.fieldGraph?.wgsl && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
+    else if (kind === 'wboit' && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) {
+      g.list = 'wboit';
+      const own = l.fieldGraph?.wgsl ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
+      if (own) { g.pipe = own.name(`wboit${cw}`); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      else { g.pipe = key = `wboit${S}${cw}`; }
+      this.need('wboitRes');
+    }
     else {
       if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
@@ -991,10 +1004,16 @@ export class GpuScene extends LiveScene {
     if (!this.hasCustomLayers) return { data: DEFAULT_PICK_MASKS, version: v };
     if (this._pickMasks && this._pickMasksVer === v) return { data: this._pickMasks, version: v };
     let mx = 0;
-    for (const r of this.records) mx = Math.max(mx, r.pickId & 0xfffff);
+    for (const r of this.records) {
+      mx = Math.max(mx, r.pickId & 0xfffff);
+      if (r.subRecords) for (const s of r.subRecords) mx = Math.max(mx, s.pickId & 0xfffff);
+    }
     for (const s of this.scatter) if (s.layerMask !== 1) mx = Math.max(mx, Math.min(0xfffff, (s.pickAt + s.count) & 0xfffff));
     const arr = new Uint32Array(mx + 1).fill(1);
-    for (const r of this.records) arr[r.pickId & 0xfffff] = r.layerMask >>> 0;
+    for (const r of this.records) {
+      arr[r.pickId & 0xfffff] = r.layerMask >>> 0;
+      if (r.subRecords) for (const s of r.subRecords) arr[s.pickId & 0xfffff] = r.layerMask >>> 0;
+    }
     for (const s of this.scatter) if (s.layerMask !== 1) arr.fill(s.layerMask >>> 0, s.pickAt & 0xfffff, Math.min(arr.length, (s.pickAt + s.count) & 0xfffff));
     return { data: (this._pickMasks = arr), version: (this._pickMasksVer = v) };
   }

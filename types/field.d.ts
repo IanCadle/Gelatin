@@ -394,6 +394,8 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   sheenColor?: ExprInput;
   sheenRoughness?: ExprInput;
   sss?: ExprInput;
+  /** Optional tangent-space normal vector (`vec3`, default `(0, 0, 1)`). */
+  normal?: ExprInput;
   ao?: ExprInput;
   sheen?: ExprInput;
   transmission?: ExprInput;
@@ -422,6 +424,7 @@ export interface NormalizedMaterialChannels {
   sheenColor?: Expr;
   sheenRoughness?: Expr;
   sss?: Expr;
+  normal?: Expr;
 }
 
 export interface FieldEvalInputs {
@@ -457,6 +460,7 @@ export interface MaterialSample {
   sheenColor?: Vec3;
   sheenRoughness?: number;
   sss?: number;
+  normal?: Vec3;
 }
 
 export interface Std140FieldLayout {
