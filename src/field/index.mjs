@@ -34,6 +34,10 @@ import {
   thickness,
   viewDir,
   cameraPos,
+  tangent,
+  worldTan,
+  uv1,
+  localPos,
   tag,
   add,
   sub,
@@ -154,6 +158,10 @@ export {
   thickness,
   viewDir,
   cameraPos,
+  tangent,
+  worldTan,
+  uv1,
+  localPos,
   tag,
   add,
   sub,
@@ -621,6 +629,10 @@ export const field = /* @__PURE__ */ (() => {
     thickness,
     viewDir,
     cameraPos,
+    tangent,
+    worldTan,
+    uv1,
+    localPos,
     input,
     uniform,
     float,
@@ -741,39 +753,88 @@ function hashWgslStr(s) {
   return h.toString(16).padStart(8, '0');
 }
 
-function buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys) {
+const GLSL_CH_TYPE = { f32: 'float', vec2: 'vec2', vec3: 'vec3', vec4: 'vec4', bool: 'bool' };
+
+function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl') {
+  const isWgsl = target === 'wgsl';
   const hasU = compiledVtx.usedUniforms.length > 0;
   const hasVCol = compiledVtx.usedInputs.includes('vertexColor');
+  const hasTan = compiledVtx.usedInputs.includes('tangent') || compiledVtx.usedInputs.includes('worldTan');
+  const hasUv1 = compiledVtx.usedInputs.includes('uv1');
+  const hasLocal = compiledVtx.usedInputs.includes('localPos');
+  const surfExtra = compiledVtx.surfExtraInputs ?? [];
   const has = (k) => surfaceKeys.has(k);
-  const inputStruct = hasVCol ? FIELD_INPUT_STRUCT_WGSL.replace('};', '  vCol: vec4<f32>,\n};') : FIELD_INPUT_STRUCT_WGSL;
-  const parts = [
-    compiledVtx.wgsl.trim(),
-    inputStruct,
-    `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n};`,
-  ];
-  if (hasU) {
-    parts.push('fn g4_default_uniforms() -> G4FieldUniforms {\n  return g4_default_vertex_uniforms();\n}');
+  const optKeys = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k));
+
+  if (isWgsl) {
+    const extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}`;
+    const inputStruct = extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL;
+    const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k].type]},`).join('\n');
+    const parts = [
+      compiledVtx.wgsl.trim(),
+      inputStruct,
+      `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n${optFields ? `${optFields}\n` : ''}};`,
+    ];
+    if (hasU) parts.push('fn g4_default_uniforms() -> G4FieldUniforms {\n  return g4_default_vertex_uniforms();\n}');
+    const params = hasU ? 'inp: G4FieldInput, u: G4FieldUniforms' : 'inp: G4FieldInput';
+    if (compiledVtx.hasSurfaceStage) {
+      const extraArgs = surfExtra.map((k) => `, inp.${k}`).join('');
+      const call = hasU ? `g4_eval_surface(vin, u${extraArgs})` : `g4_eval_surface(vin${extraArgs})`;
+      const optArgs = optKeys.map((k) => `,\n    s.${k}`).join('');
+      parts.push(
+        `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
+        `  let vin = G4FieldVertexIn(inp.pos, inp.normal, ${hasTan ? 'inp.tangent' : 'vec4<f32>(1.0, 0.0, 0.0, 1.0)'}, inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4<f32>(1.0)'});\n` +
+        `  let s = ${call};\n` +
+        `  return G4MaterialOut(\n` +
+        `    ${has('color') ? 's.color' : 'vec3<f32>(0.8, 0.8, 0.8)'},\n` +
+        `    ${has('roughness') ? 's.roughness' : '0.5'},\n` +
+        `    ${has('metallic') ? 's.metallic' : '0.0'},\n` +
+        `    ${has('height') ? 's.height' : '0.0'},\n` +
+        `    ${has('clearcoat') ? 's.clearcoat' : '0.0'},\n` +
+        `    ${has('emissive') ? 's.emissive' : 'vec3<f32>(0.0, 0.0, 0.0)'}${optArgs}\n` +
+        `  );\n}`
+      );
+    } else {
+      parts.push(
+        `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
+        `  return G4MaterialOut(vec3<f32>(0.8, 0.8, 0.8), 0.5, 0.0, 0.0, 0.0, vec3<f32>(0.0, 0.0, 0.0));\n}`
+      );
+    }
+    return parts.join('\n\n') + '\n';
   }
-  const params = hasU ? 'inp: G4FieldInput, u: G4FieldUniforms' : 'inp: G4FieldInput';
+
+  const baseGlsl = compiledVtx.glsl.replace(/^#version\s+300\s+es\s*\n(?:precision\s+\w+\s+\w+;\s*\n)*/m, '').trim();
+  const extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}`;
+  const inputStruct = `struct G4FieldInput {\n  vec3 pos;\n  vec3 normal;\n  vec2 uv;\n  float time;\n  float curvature;\n  float cavity;\n  float thickness;\n  vec3 viewDir;\n  vec3 cameraPos;\n${extraIn}};`;
+  const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k].type]} ${k};`).join('\n');
+  const parts = [
+    baseGlsl,
+    inputStruct,
+    `struct G4MaterialOut {\n  vec3 color;\n  float roughness;\n  float metallic;\n  float height;\n  float clearcoat;\n  vec3 emissive;\n${optFields ? `${optFields}\n` : ''}};`,
+  ];
+  if (hasU) parts.push('G4FieldUniforms g4_default_uniforms() {\n  return g4_default_vertex_uniforms();\n}');
+  const params = hasU ? 'G4FieldInput inp, G4FieldUniforms u' : 'G4FieldInput inp';
   if (compiledVtx.hasSurfaceStage) {
-    const call = hasU ? 'g4_eval_surface(vin, u)' : 'g4_eval_surface(vin)';
+    const extraArgs = surfExtra.map((k) => `, inp.${k}`).join('');
+    const call = hasU ? `g4_eval_surface(vin, u${extraArgs})` : `g4_eval_surface(vin${extraArgs})`;
+    const optArgs = optKeys.map((k) => `,\n    s.${k}`).join('');
     parts.push(
-      `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
-      `  let vin = G4FieldVertexIn(inp.pos, inp.normal, vec4<f32>(1.0, 0.0, 0.0, 1.0), inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4<f32>(1.0)'});\n` +
-      `  let s = ${call};\n` +
+      `G4MaterialOut g4_eval_material(${params}) {\n` +
+      `  G4FieldVertexIn vin = G4FieldVertexIn(inp.pos, inp.normal, ${hasTan ? 'inp.tangent' : 'vec4(1.0, 0.0, 0.0, 1.0)'}, inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4(1.0)'});\n` +
+      `  G4SurfaceOut s = ${call};\n` +
       `  return G4MaterialOut(\n` +
-      `    ${has('color') ? 's.color' : 'vec3<f32>(0.8, 0.8, 0.8)'},\n` +
+      `    ${has('color') ? 's.color' : 'vec3(0.8, 0.8, 0.8)'},\n` +
       `    ${has('roughness') ? 's.roughness' : '0.5'},\n` +
       `    ${has('metallic') ? 's.metallic' : '0.0'},\n` +
       `    ${has('height') ? 's.height' : '0.0'},\n` +
       `    ${has('clearcoat') ? 's.clearcoat' : '0.0'},\n` +
-      `    ${has('emissive') ? 's.emissive' : 'vec3<f32>(0.0, 0.0, 0.0)'}\n` +
+      `    ${has('emissive') ? 's.emissive' : 'vec3(0.0, 0.0, 0.0)'}${optArgs}\n` +
       `  );\n}`
     );
   } else {
     parts.push(
-      `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
-      `  return G4MaterialOut(vec3<f32>(0.8, 0.8, 0.8), 0.5, 0.0, 0.0, 0.0, vec3<f32>(0.0, 0.0, 0.0));\n}`
+      `G4MaterialOut g4_eval_material(${params}) {\n` +
+      `  return G4MaterialOut(vec3(0.8, 0.8, 0.8), 0.5, 0.0, 0.0, 0.0, vec3(0.0, 0.0, 0.0));\n}`
     );
   }
   return parts.join('\n\n') + '\n';
@@ -840,7 +901,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const extTex = normalizeDefineTextures(opts.textures);
   const extTexSig = extTex ? Object.entries(extTex).map(([k, v]) => `${k}:${v.dimension}:${v.sampleType}:${v.samplerName ?? ''}`).join('|') : '';
 
-  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2] };
+  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0] };
   let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
     const cv = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
@@ -855,12 +916,13 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
       emissive: Array.isArray(ss.emissive) ? ss.emissive : [0, 0, 0],
     };
     usedUniforms = cv.usedUniforms;
-    const wgslMat = buildControlFlowMaterialWgsl(cv, sKeys);
+    const wgslMat = buildControlFlowMaterialCode(cv, sKeys, 'wgsl');
+    const glslMat = buildControlFlowMaterialCode(cv, sKeys, 'glsl');
     hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig);
     isDynamic = cv.usesTime || usedUniforms.length > 0;
     estimatedCost = 1;
     fg = {
-      ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: cv.glsl, cpu: cv.evalSurfaceCpu,
+      ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: glslMat, cpu: cv.evalSurfaceCpu,
       uniforms: usedUniforms, uniformLayout: layoutFieldUniformsStd140(usedUniforms), hasAnalyticalHeightGrad: false, heightGradFn: null,
       extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => sKeys.has(ch)),
       hasVertexStage: cv.hasVertexStage, hasSurfaceStage: cv.hasSurfaceStage, hasControlFlow: cv.hasControlFlow,
@@ -894,7 +956,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const settings = {};
   for (const key of SETTING_KEYS) {
     let value = opts[key] ?? raw[key];
-    if (value instanceof Expr && key in sample) value = unit(sample[key]);
+    if (value instanceof Expr && key in sample) value = Array.isArray(sample[key]) ? sample[key].map(unit) : unit(sample[key]);
     if (value != null) settings[key] = value;
   }
 

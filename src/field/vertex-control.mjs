@@ -341,16 +341,18 @@ export function createVertexFieldContext(opts = {}) {
   const base = createBuilderContext();
   const scope = new ScopeRecorder(opts);
 
-  const tangent = makeUniqueExpr('vinput', 'vec4', [], 'tangent', 'vinput<vec4>tangent');
   const prevTime = makeUniqueExpr('vinput', 'f32', [], 'prevTime', 'vinput<f32>prevTime');
   const instanceId = makeUniqueExpr('vinput', 'f32', [], 'instanceId', 'vinput<f32>instanceId');
   const vertexColor = makeUniqueExpr('vinput', 'vec4', [], 'vertexColor', 'vinput<vec4>vertexColor');
 
   const ctx = {
     ...base,
+    tangent: base.tangent,
+    worldTan: base.worldTan,
+    uv1: base.uv1,
+    localPos: base.localPos,
     noise2D,
     // Additional vertex-stage inputs
-    tangent,
     prevTime,
     instanceId,
     vertexColor,
@@ -516,7 +518,8 @@ function evalExprInterval(expr, varIntervals, loopIntervals) {
     case 'vinput': {
       const n = expr.value;
       if (n === 'normal' || n === 'viewDir') return fill(-1, 1, 3);
-      if (n === 'uv') return fill(0, 1, 2);
+      if (n === 'tangent' || n === 'worldTan') return fill(-1, 1, 4);
+      if (n === 'uv' || n === 'uv1') return fill(0, 1, 2);
       if (n === 'vertexColor') return fill(0, 1, 4);
       if (n === 'cavity' || n === 'thickness') return [[0, 1]];
       return ivUnbounded(w);
@@ -648,6 +651,12 @@ function emitExprSingleTarget(node, ref, target, ctx) {
       return isWgsl ? fmtWgslLiteral(node.type, node.value) : fmtGlslLiteral(node.type, node.value);
     case 'input':
       if (node.value === 'time' && ctx.timeVar) return ctx.timeVar;
+      if (node.value === 'worldTan') return 'inp.tangent';
+      if (ctx.extraInputs?.has(node.value)) return `_ex_${node.value}`;
+      if (ctx.stage === 'vertex') {
+        if (node.value === 'localPos') return 'inp.pos';
+        if (node.value === 'uv1') return 'inp.uv';
+      }
       return `inp.${node.value}`;
     case 'vinput':
       return `inp.${node.value}`;
@@ -1301,11 +1310,14 @@ export function compileVertexField(builderFn, opts = {}) {
   const hasExplicitNormal = rawOut.vertexNormal !== undefined && rawOut.vertexNormal !== null;
   const vertexNormalExpr = hasExplicitNormal ? coerceToType(rawOut.vertexNormal, 'vec3') : null;
 
-  const surfaceChannelNames = ['color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat'];
+  const surfaceChannelNames = [
+    'color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat',
+    'clearcoatRoughness', 'specular', 'sheenColor', 'sheenRoughness', 'sss', 'normalOffset',
+  ];
   const surfaceChannels = {};
   for (const ch of surfaceChannelNames) {
     if (rawOut[ch] !== undefined && rawOut[ch] !== null) {
-      const targetT = (ch === 'color' || ch === 'emissive') ? 'vec3' : 'f32';
+      const targetT = (ch === 'color' || ch === 'emissive' || ch === 'sheenColor' || ch === 'normalOffset') ? 'vec3' : 'f32';
       surfaceChannels[ch] = coerceToType(rawOut[ch], targetT);
     }
   }
@@ -1491,6 +1503,8 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
+    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3' };
+    const surfExtraInputs = Object.keys(SURF_EXTRA_TYPES).filter((k) => usedInputs.has(k));
     const hoistedTexIds = [];
     if (emitSurface) {
       let sTmp = 0;
@@ -1499,6 +1513,7 @@ export function compileVertexField(builderFn, opts = {}) {
       const sCtx = {
         stage: 'fragment',
         timeVar: 'inp.time',
+        extraInputs: new Set(surfExtraInputs),
         hoistedGrads,
         fallbackDdxVar: '_g4_base_ddx',
         fallbackDdyVar: '_g4_base_ddy',
@@ -1533,12 +1548,14 @@ export function compileVertexField(builderFn, opts = {}) {
         sLines.push(`  outSurf.${name} = ${emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false).valRef};`);
       }
       sLines.push('  return outSurf;');
-      sections.push(`${isWgsl ? 'fn ' : 'G4SurfaceOut '}g4_eval_surface(${pMain})${isWgsl ? ' -> G4SurfaceOut' : ''} {\n${sLines.join('\n')}\n}`);
+      const extraParamStr = surfExtraInputs.map((k) => (isWgsl ? `, _ex_${k} : ${WGSL_TYPE[SURF_EXTRA_TYPES[k]]}` : `, ${GLSL_TYPE[SURF_EXTRA_TYPES[k]]} _ex_${k}`)).join('');
+      sections.push(`${isWgsl ? 'fn ' : 'G4SurfaceOut '}g4_eval_surface(${pMain}${extraParamStr})${isWgsl ? ' -> G4SurfaceOut' : ''} {\n${sLines.join('\n')}\n}`);
     }
 
     return {
       code: sections.join('\n\n') + '\n',
       hoistedNonUniformTextureIds: hoistedTexIds,
+      surfExtraInputs,
     };
   };
 
@@ -1559,8 +1576,11 @@ export function compileVertexField(builderFn, opts = {}) {
       inputs: {
         pos: c.pos || c.position || [0, 0, 0],
         normal: c.normal || [0, 1, 0],
-        tangent: c.tangent || [1, 0, 0, 1],
+        tangent: c.tangent || c.worldTan || [1, 0, 0, 1],
+        worldTan: c.worldTan || c.tangent || [1, 0, 0, 1],
         uv: c.uv || [0, 0],
+        uv1: c.uv1 || c.uv || [0, 0],
+        localPos: c.localPos || c.pos || c.position || [0, 0, 0],
         time: t,
         prevTime: c.prevTime ?? t,
         instanceId: c.instanceId ?? 0,
@@ -1637,6 +1657,7 @@ export function compileVertexField(builderFn, opts = {}) {
     usesAnalyticalAd: autoDerivedNormal && canAnalyticalAd,
     usesTime,
     usedInputs: Array.from(usedInputs),
+    surfExtraInputs: wgslRes.surfExtraInputs ?? [],
     usedUniforms: uniformList,
     texturesUsed,
     hoistedNonUniformTextureIds: wgslRes.hoistedNonUniformTextureIds,

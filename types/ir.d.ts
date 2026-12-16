@@ -5,8 +5,8 @@
  * passes `lintScene`.
  */
 
-import type { RenderLayer, SourceTag, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
-import type { RenderSceneInput } from './gpu.js';
+import type { MaterialInput, MeshData, MeshGroup, NumericArray, RenderLayer, SourceTag, TransformInput, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
+import type { RenderSceneInput, RenderSkinInput } from './gpu.js';
 import type {
   Constraint,
   ConstraintConflict,
@@ -320,6 +320,55 @@ export declare function saveEntityAnchor(
   entityWorldPos: Vec3Input,
   anchors: Record<string, AnchorFrame> | Record<string, ResolvedConstraintNode> | readonly AnchorFrame[],
 ): SavedEntityAnchor;
+/** One object inside a multi-object / skinned bundle returned by a registered IR generator. */
+export interface IRGeneratorBundleObject {
+  idSuffix?: string;
+  name?: string;
+  mesh: MeshData;
+  material?: MaterialInput | Record<string, unknown>;
+  skeleton?: RenderSkinInput | object;
+  skin?: RenderSkinInput | object;
+  morphWeights?: NumericArray;
+  transform?: TransformInput;
+  layer?: RenderLayer;
+  renderOrder?: number;
+  layerMask?: number;
+  groups?: readonly MeshGroup[];
+  collidable?: boolean;
+  allowOverlap?: boolean;
+  isGround?: boolean;
+  floatingAllowed?: boolean;
+  ignorePinClearance?: boolean;
+}
+
+/** Multi-object or skinned scene bundle returned by a custom IR generator. */
+export interface IRGeneratorBundle {
+  objects: readonly IRGeneratorBundleObject[];
+  skeleton?: RenderSkinInput | object;
+  skin?: RenderSkinInput | object;
+}
+
+/** Specification registered with `registerGenerator(name, spec)`. */
+export interface IRGeneratorSpec {
+  /** Allowed parameter keys (omit or pass `null` to accept any parameter keys). */
+  keys?: readonly string[] | null;
+  aliases?: Record<string, string>;
+  size?: readonly string[] | null;
+  caps?: Record<string, readonly [number, number]>;
+  lengths?: Record<string, number>;
+  work?: (params: Record<string, unknown>) => number;
+  cacheable?: boolean;
+  nameAliases?: readonly string[];
+  build(params: Record<string, unknown>, ctx?: { entry: IRBaseEntry }): MeshData | IRGeneratorBundle;
+}
+
+/** Register a custom IR generator (explicit call only; zero import-time side effects). */
+export declare function registerGenerator(name: string, spec: IRGeneratorSpec): string;
+/** Remove a previously registered custom IR generator. Returns `true` if removed. */
+export declare function unregisterGenerator(name: string): boolean;
+/** True when `name` matches either a built-in or registered custom IR generator. */
+export declare function hasGenerator(name: string): boolean;
+
 /** Reproject a saved anchor-relative record smoothly onto updated anchors after parametric edits. */
 export declare function restoreEntityAnchor(
   saveRecord: SavedEntityAnchor,

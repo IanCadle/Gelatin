@@ -1,7 +1,7 @@
 // The one pipeline behind planning, checking, stills and scene building:
 // canonical document -> real meshes -> constraint solver -> problems and, when wanted, a drawable scene.
 
-import { closestName, createScene, didYouMean, sourceTag, stableStringify, warnUnknownKeys } from '../core/index.mjs';
+import { closestName, createScene, didYouMean, mat4, normalizeTransform, sourceTag, stableStringify, warnUnknownKeys } from '../core/index.mjs';
 import { overlapSlack } from '../constraints/boxes.mjs';
 import {
   CONSTRAINT_RULES, constraintTargets, resolveReference, solveConstraints, testObbOverlap, testObbPinClearance, validateConstraint,
@@ -800,6 +800,47 @@ export function sceneFromSolved(ir, { solved, meshes }) {
     const entry = ir.base[id];
     const node = solved.resolvedNodes[id];
     const tag = entry.sourceTag;
+    const bundle = mesh?.__bundle;
+    if (bundle && Array.isArray(bundle.objects)) {
+      const objs = bundle.objects;
+      for (let k = 0; k < objs.length; k++) {
+        const sub = objs[k];
+        const suf = sub.idSuffix;
+        const subId = suf === '' ? id
+          : typeof suf === 'string' && suf.length > 0 ? (/^[._-]/.test(suf) ? `${id}${suf}` : `${id}_${suf}`)
+          : (objs.length === 1 ? id : `${id}_${k}`);
+        const skel = sub.skeleton ?? sub.skin ?? bundle.skeleton ?? bundle.skin ?? null;
+        const skinIndex = skel ? scene.addSkin(skel) : undefined;
+        const tm = sub.transform
+          ? { matrix: mat4.multiply(node.matrix, normalizeTransform(sub.transform, null, `object "${subId}"`).matrix, new Float32Array(16)) }
+          : { pos: node.pos, rot: node.rot, scale: node.scale };
+        const addOpts = {
+          name: sub.name ?? (suf ? `${entry.name ?? id}${/^[._-]/.test(suf) ? suf : `_${suf}`}` : entry.name),
+          ...tm,
+          layer: sub.layer ?? entry.layer,
+          allowOverlap: sub.allowOverlap ?? entry.allowOverlap,
+          isGround: sub.isGround ?? isGround(entry),
+          floatingAllowed: sub.floatingAllowed ?? entry.floatingAllowed,
+          collidable: sub.collidable ?? entry.collidable,
+          ignorePinClearance: sub.ignorePinClearance ?? entry.ignorePinClearance,
+          sourceTag: isObject(tag) ? tag : sourceTag(tag ?? subId, { kind: entry.generator }),
+        };
+        if (skinIndex !== undefined) addOpts.skinIndex = skinIndex;
+        if (sub.morphWeights != null) addOpts.morphWeights = sub.morphWeights;
+        if (sub.renderOrder != null) addOpts.renderOrder = sub.renderOrder;
+        if (sub.layerMask != null) addOpts.layerMask = sub.layerMask;
+        if (sub.groups != null) addOpts.groups = sub.groups;
+        const object = scene.add(subId, sub.mesh, sub.material ?? entry.material ?? { color: '#9aa4b0' }, addOpts);
+        Object.assign(object, {
+          generator: entry.generator,
+          bounds: sub.mesh.bounds ?? node.localBounds,
+          worldBounds: node.worldBounds,
+          obb: node.obb,
+          bundleParentId: id,
+        });
+      }
+      continue;
+    }
     const object = scene.add(id, mesh, entry.material ?? { color: '#9aa4b0' }, {
       name: entry.name,
       pos: node.pos,

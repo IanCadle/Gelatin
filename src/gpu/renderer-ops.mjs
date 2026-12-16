@@ -251,8 +251,9 @@ export function renderLocalShadowsOp(r, enc, ctx) {
       entry.layerMask = sliceMask;
       extractReversedZFrustumPlanes(entry.mat, entry.planes);
     }
+    const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
     const { culled, hasDynamic: itemDyn } = filterShadowItemsOp(r, lists.shadow, entry.planes, r._shVisTmp, sliceMask);
-    let hasDynamic = itemDyn;
+    let hasDynamic = itemDyn || hasDeformer;
     if (!hasDynamic && w.scatter.length) {
       for (let i = 0; i < w.scatter.length; i++) {
         const sc = w.scatter[i];
@@ -290,7 +291,8 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
     return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
   }
-  if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid
+  const hasDeformer = r._working('compute').some((c) => c.deformsShadowCasters);
+  if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid && !hasDeformer
     && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
     return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
@@ -336,8 +338,9 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
       if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
     }
   }
+  const hasDynShadow = Boolean(hasDeformer || r._world?.skinned?.length > 0 || r._working('compute').some((c) => (c.stage ?? 'preShadow') === 'preShadow'));
   const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
-  const sunDirty = changed ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
+  const sunDirty = (changed || hasDynShadow) ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
   return { singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty };
 }
 
@@ -418,6 +421,15 @@ export function makePassCtx(r, baseCtx, extra = null) {
     velocityView,
     frameBuffer: r._frameBuffer ?? null,
     frame: r._frame,
+    preSkinOutBuf: r._preSkin?.outCur ?? null,
+    preSkinPrevBuf: r._preSkin?.outPrev ?? null,
+    getPreSkinSlot: (id) => r._preSkin?.getSlot?.(id) ?? null,
+    preSkinOut: r._preSkin?.outDesc ?? null,
+    invalidateShadows: () => {
+      if (r._world) r._world.shadowVersion++;
+      r._sunShadowDirty = true;
+      r.invalidateSunShadow?.();
+    },
   };
   if (extra) Object.assign(out, extra);
   return out;
@@ -775,7 +787,8 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   }
   const entry = {
     id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
-    needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity), runInRtt: Boolean(desc.runInRtt), execute: hasExec ? desc.execute : null,
+    needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity),
+    deformsShadowCasters: Boolean(desc.deformsShadowCasters), runInRtt: Boolean(desc.runInRtt), execute: hasExec ? desc.execute : null,
     includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
     updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, shouldDispatch: desc.shouldDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
     resources,
@@ -785,6 +798,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
   r._passes[kind].set(desc.id, entry);
   if (kind === 'shadow') r.invalidateSunShadow();
+  if (kind === 'compute' && r._world) syncAutoPhase0Op(r, r._world);
   return entry;
 }
 
@@ -854,7 +868,9 @@ async function replayLiveState(r) {
   if (live.vsm) jobs.push(r.setVsm(live.vsm));
   if (live.rvt) jobs.push(r.setRvt(live.rvt));
   if (live.planetAtmo) jobs.push(r.setPlanetAtmosphere(live.planetAtmo));
-  if (live.preSkin) jobs.push(r.setPreSkin(live.preSkin));
+  if (live.preSkin || r._preSkinActive) jobs.push(r.setPreSkin(live.preSkin ?? true));
+  if (r._motionRequests > 0) jobs.push(loadMotionPassOp(r));
+  if (r._worldHasSsss?.()) jobs.push(loadSsssOp(r));
   if (live.clipPlanes) runSetClipPlanes(r, live.clipPlanes);
   if (live.selection?.ids?.length) jobs.push(runSetSelection(r, live.selection.ids, live.selection.opts));
   if (r._liveTex?.recover) r._liveTex.recover(r.device);
@@ -1203,6 +1219,7 @@ export async function runSetPreSkin(r, opts) {
     r._preSkinActive = false;
     r._preSkin?.destroy?.();
     r._preSkin = null;
+    if (r._preSkinMotionReq) { r._preSkinMotionReq = false; r.requestMotionVectors(false); }
     r._invalidateBundles();
     r.opts.onNeedsFrame?.();
     return null;
@@ -1216,9 +1233,150 @@ export async function runSetPreSkin(r, opts) {
     r._preSkin = r._registerCache(new PreSkinSystem(dev));
   }
   r._preSkinActive = true;
+  if (!r._preSkinMotionReq) { r._preSkinMotionReq = true; r.requestMotionVectors(true); }
+  const waits = [];
+  if (r._world?.hasCsrDeform || r._world?.hasManyMorphs) waits.push(r._preSkin.ensureCsr());
+  if (r._motionPassLoading) waits.push(r._motionPassLoading);
+  if (waits.length) await Promise.all(waits);
+  r._ensureOptionalTargets(true);
   r._invalidateBundles();
   r.opts.onNeedsFrame?.();
   return r._preSkin;
+}
+
+const MOTION_VB = /* @__PURE__ */ Object.freeze([
+  { arrayStride: 48, stepMode: 'vertex', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }, { shaderLocation: 3, offset: 32, format: 'float32x4' }] },
+  { arrayStride: 16, stepMode: 'vertex', attributes: [{ shaderLocation: 4, offset: 0, format: 'unorm8x4' }, { shaderLocation: 5, offset: 4, format: 'float32x2' }, { shaderLocation: 6, offset: 12, format: 'snorm8x4' }] },
+]);
+
+export function loadPreSkinOp(r) {
+  return runSetPreSkin(r, true).catch((e) => { r._preSkinLoading = null; r._reportWarning('pre-skin-load-failed', e?.message ?? String(e), e); return null; });
+}
+
+export function loadMotionPassOp(r) {
+  const d = r.device;
+  return import('./pre-skin.mjs').then(({ MotionVectorPass }) => {
+    if (r.disposed || r.device !== d || !r._pipes || r._motionRequests <= 0) return null;
+    r._motionPass = r._registerCache(new MotionVectorPass(d, r._pipes.layouts.mainScene, MOTION_VB));
+    r._ensureOptionalTargets(true);
+    r.opts.onNeedsFrame?.();
+    return r._motionPass;
+  }).catch((e) => { r._motionPassLoading = null; r._reportWarning('motion-pass-load-failed', e?.message ?? String(e), e); return null; });
+}
+
+export function snapshotMotionInstancesOp(r, enc, world) {
+  const src = world?.instances?.buffer;
+  if (!src?.size || !r.device) return;
+  if (!r._prevInstanceBuf || r._prevInstanceBytes < src.size) {
+    const old = r._prevInstanceBuf;
+    if (old) {
+      const box = { destroy() { try { old.destroy(); } catch { /* gone */ } } };
+      r._registerCache?.(box);
+      queueMicrotask(() => {
+        const drop = () => { box.destroy(); r._caches?.delete?.(box); };
+        const done = r.device?.queue?.onSubmittedWorkDone?.();
+        if (done && typeof done.then === 'function') done.then(drop, drop);
+        else drop();
+      });
+    }
+    r._prevInstanceBytes = src.size;
+    r._prevInstanceBuf = r.device.createBuffer({ label: 'mv-prev-instances', size: src.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  }
+  enc.copyBufferToBuffer(src, 0, r._prevInstanceBuf, 0, src.size);
+}
+
+export function loadSsssOp(r) {
+  const d = r.device;
+  return import('./ssss.mjs').then((mod) => {
+    if (r.disposed || r.device !== d || !r._pipes) return null;
+    r._ssss = r._registerCache(new mod.SsssPass(d));
+    r._ensureOptionalTargets(true);
+    r._invalidateBundles();
+    r.opts.onNeedsFrame?.();
+    return r._ssss;
+  }).catch((e) => { r._ssssLoading = null; r._reportWarning('ssss-load-failed', e?.message ?? String(e), e); return null; });
+}
+
+export function runRequestMotionVectorsOp(r, enable = true) {
+  r._motionRequests = Math.max(0, r._motionRequests + (enable ? 1 : -1));
+  if (r._world) r._world.motionActive = r._motionRequests > 0 || Boolean(r._settings.taa);
+  if (r._motionRequests > 0) {
+    r._ensureOptionalTargets(true);
+    r._loadOp('_motionPass', '_motionPassLoading', 'loadMotionPassOp');
+  } else {
+    if (r._rt.mv) { r._rt.mv.destroy(); r._rt.mv = r._rt.mvv = null; r._bind(); }
+    r._motionPass?.destroy?.(); r._motionPass = r._motionPassLoading = null;
+    r._prevInstanceBuf?.destroy?.(); r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
+  }
+}
+
+export function syncAutoPhase0Op(r, w, bootWaits = null) {
+  if (!w) return;
+  const needPs = Boolean(w.hasCsrDeform || w.hasManyMorphs || (w.skinned?.length > 0 && r._working('compute').some((c) => (c.stage ?? 'preShadow') === 'preShadow')));
+  if (needPs || r._preSkinActive) {
+    if (!r._preSkinActive || !r._preSkin) {
+      r._preSkinActive = true;
+      const p = r._loadOp('_preSkin', '_preSkinLoading', 'loadPreSkinOp');
+      if (bootWaits) bootWaits.push(p);
+    } else if ((w.hasCsrDeform || w.hasManyMorphs) && !r._preSkin._csr) {
+      const p = r._preSkin.ensureCsr();
+      if (bootWaits) bootWaits.push(p);
+    }
+  }
+  if (r._worldHasSsss(w) && !r._ssss) {
+    const p = r._loadOp('_ssss', '_ssssLoading', 'loadSsssOp');
+    if (bootWaits) bootWaits.push(p);
+  }
+}
+
+export function drawPreSkinOp(r, pass, it, w, rttFormat, opts) {
+  const pc = r._preSkin.drawItem(pass, it, w, r._pipes, r._bg.mi, rttFormat, {
+    ...opts, useLx: opts.useLx, lightExtBg: r._bg.lightExt, emptyBg: r._bg.empty,
+    onStencilWrite: (m) => { r._opaqueStencilMask |= m; },
+  });
+  if (pc < 0) warnOnce(`PreSkinSystem fell back to vertex skinning for "${it.r?.id ?? it.pipe}".`);
+  return pc;
+}
+
+/** Slab-safe skinned bind-group sync (`<= 128 MiB` storage slice per draw, offloaded from eager `gpu-scene.mjs`). */
+export function syncSkinnedGroupsOp(w, SLOT, SKIN_META_BYTES) {
+  let skinRealloc = false;
+  const joints = w.joints.flush(), morphs = w.morphMeta.flush();
+  if (w.skinGroupsStale || joints || morphs) {
+    for (const r of w.records) { r.skinGroup = null; if (r.subRecords) for (const s of r.subRecords) s.skinGroup = null; }
+    w.crowdSkinGroup = null;
+    skinRealloc = true;
+  }
+  w.skinGroupsStale = false;
+  w.morphBuffer ??= w.makeBuffer(32, w.storageUsage, null, 'scene-morph-deltas');
+  const maxBind = Math.min(134217728, w.device.limits?.maxStorageBufferBindingSize ?? 134217728);
+  const mAlign = Math.max(256, w.device.limits?.minStorageBufferOffsetAlignment ?? 256);
+  if (w.hasCrowdSkinned && !w.crowdSkinGroup) {
+    skinRealloc = true;
+    w.crowdSkinGroup = w.device.createBindGroup({
+      label: 'crowd-skin-bg',
+      layout: w.layouts.ms,
+      entries: [
+        { buffer: w.instances.buffer }, { buffer: w.joints.buffer },
+        { buffer: w.morphBuffer, offset: 0, size: Math.min(w.morphBuffer.size, maxBind) }, { buffer: w.morphMeta.buffer, offset: 0, size: SKIN_META_BYTES },
+      ].map((resource, binding) => ({ binding, resource })),
+    });
+  }
+  for (const r of w.singleSkinned ?? w.skinned) if (!r.skinGroup) {
+    skinRealloc = true;
+    const mRawOff = (r.mesh.morphAt ?? 0) * 16;
+    const mOff = (w.morphBuffer.size > maxBind && r.mesh.morphRoom > 0) ? Math.floor(mRawOff / mAlign) * mAlign : 0;
+    const mWant = r.mesh.morphRoom > 0 ? Math.max(16, (mRawOff - mOff) + r.mesh.morphRoom * 16) : Math.min(w.morphBuffer.size, 256);
+    const mSz = w.morphBuffer.size > maxBind ? Math.min(maxBind, w.morphBuffer.size - mOff, mWant) : w.morphBuffer.size;
+    const bindBase = mOff >> 4;
+    if ((r.mesh._morphBindBase ?? 0) !== bindBase) { r.mesh._morphBindBase = bindBase; if (r.morphSlot >= 0) w.morphed(r.parent ?? r); }
+    r.skinGroup = w.device.createBindGroup({ layout: w.layouts.ms, entries: [
+      { buffer: w.instances.buffer }, { buffer: w.joints.buffer, offset: r.skin.at * SLOT, size: r.skin.joints * 64 },
+      { buffer: w.morphBuffer, offset: mOff, size: mSz }, { buffer: w.morphMeta.buffer, offset: r.morphSlot * SLOT, size: SKIN_META_BYTES },
+    ].map((resource, binding) => ({ binding, resource })) });
+  }
+  w.morphMeta.flush();
+  return skinRealloc;
 }
 
 const FORMAT_BPP = {
@@ -1267,7 +1425,7 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
     isMobileTbdr: r._isMobileTbdr, isTbdr: r._isTbdr, forceBaseline: Boolean(r.opts.forceBaseline), adapterInfo: r.adapter?.info ?? null,
     hdrCanvas: r._hdrCanvas, wboit: true, preSkinning: Boolean(r._preSkinActive && r._preSkin), timestampQueries: Boolean(r._tsProf),
     taau: true, xegtao: true, froxelFog: true, autoExposure: true, dof: true, decals: true, areaLights: true, style: true, vsm: true, rvt: true,
-    reflectionProbes: true, zBinning: false, visBufferHook: true,
+    reflectionProbes: true, zBinning: false, visBufferHook: true, ssss: true,
   };
 }
 
@@ -1294,8 +1452,8 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
   const otherB = (r._frameBuffer?.size ?? 0) + (r._cascadeBuffer?.size ?? 0) + (r._blurBuffer?.size ?? 0)
     + (r._bloomBuffer?.size ?? 0) + (r._lightMatrixBuffer?.size ?? 0) + (r._lightBuffer?.size ?? 0)
     + (r._clusterBuffer?.size ?? 0) + (r._clusterList?.size ?? 0) + (r._pickBuffer?.size ?? 0)
-    + (r._ddgiFallbackBuf?.size ?? 0) + (r._preSkin?.outBuf?.size ?? 0) + (r._preSkin?.prevJointBuf?.size ?? 0)
-    + (r._preSkin?.prevInstanceBuf?.size ?? 0) + (r._culler?.boundsBuf?.size ?? 0) + (r._culler?.visibleBuf?.size ?? 0);
+    + (r._ddgiFallbackBuf?.size ?? 0) + (r._preSkin?.outBuf?.size ?? 0) + (r._preSkin?.outPrev?.size ?? 0)
+    + (r._preSkin?.prevInstanceBuf?.size ?? 0) + (r._prevInstanceBuf?.size ?? 0) + (r._culler?.boundsBuf?.size ?? 0) + (r._culler?.visibleBuf?.size ?? 0);
   const mb = (b) => Number((b / 1048576).toFixed(3));
   const totalB = targetB + shadowB + textureB + geomB + instB + otherB;
   return {
@@ -1430,6 +1588,10 @@ export async function runWhenLoaded(r) {
     const lxW = prepLightExtOp(r);
     if (lxW) await lxW;
     if (r._lightCookiesLoading) await r._lightCookiesLoading;
+    if (r._preSkinLoading) await r._preSkinLoading;
+    if (r._preSkin?._csrLoading) await r._preSkin._csrLoading;
+    if (r._motionPassLoading) await r._motionPassLoading;
+    if (r._ssssLoading) await r._ssssLoading;
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
     r._world.traits = r._computeSceneTraits(r._world);
     if (r._pipes.traits !== r._world.traits) {

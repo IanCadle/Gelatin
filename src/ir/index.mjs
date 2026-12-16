@@ -16,6 +16,7 @@ import { clone, isObject } from './util.mjs';
 export { IR_SCHEMA };
 export { materializeIRToScene } from './scene.mjs';
 export { isIRDocument } from './document.mjs';
+export { registerGenerator, unregisterGenerator, hasGenerator } from './generators.mjs';
 
 /**
  * Create a canonical document from its layers. `base`, `pins` and `tombstones` may be maps by id or arrays of items

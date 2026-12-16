@@ -182,7 +182,7 @@ layout(location=0)in vec3 ap;layout(location=2)in vec2 au;layout(location=3)in v
 ${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;'
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform int joints;uniform sampler2D jt;
-mat4 joint(float j){int x=4*clamp(int(j+.5),0,joints-1);return mat4(texelFetch(jt,ivec2(x,0),0),texelFetch(jt,ivec2(x+1,0),0),texelFetch(jt,ivec2(x+2,0),0),texelFetch(jt,ivec2(x+3,0),0));}`}
+mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
 out vec2 uv0,uv1;
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
@@ -199,7 +199,7 @@ layout(location=0)in vec3 ap;layout(location=1)in vec3 an;layout(location=2)in v
 ${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;'
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;uniform float shaded;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform mat3 NM;uniform int joints;uniform sampler2D jt;uniform float shaded;
-mat4 joint(float j){int x=4*clamp(int(j+.5),0,joints-1);return mat4(texelFetch(jt,ivec2(x,0),0),texelFetch(jt,ivec2(x+1,0),0),texelFetch(jt,ivec2(x+2,0),0),texelFetch(jt,ivec2(x+3,0),0));}`}
+mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
 out vec3 wp,wn,wr;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,wSc;
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
@@ -568,6 +568,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const colInfo = mesh.colors ? (glPrimMod ? glPrimMod.normColorFloat(mesh.colors, vc) : { data: mesh.colors instanceof Float32Array ? mesh.colors : Float32Array.from(mesh.colors), stride: mesh.colors.length >= vc * 4 ? 4 : 3 }) : null;
     m = {
       id: ++s.uid, own, source: mesh, vc, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? [],
+      hasCsrSkin: Boolean(mesh.skinOffsets && mesh.skinJointIds && mesh.skinJointWeights),
+      hasCsrMorph: Boolean(mesh.morphOffsets && mesh.morphTargetIds && mesh.morphPosDeltas),
       vbo: buf(vertices), ibo: this._buf(own, gl.ELEMENT_ARRAY_BUFFER, indices), joints: buf(mesh.joints, Uint16Array), weights: buf(mesh.joints && weights),
       colors: colInfo ? this._buf(own, gl.ARRAY_BUFFER, colInfo.data) : null, colorSize: colInfo?.stride ?? 0, uvs1: buf(mesh.uvs1), tangents: buf(mesh.tangents), bVao: null, bBuf: null, bOff: -1,
     };
@@ -634,10 +636,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
 
   _addObj(r) {
-    const gm = this._mesh(r.mesh.source), item = { ...describe(this.scene, r.obj, 0, 0, true), id: r.id, pickId: r.pickId, rec: r, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPO[r.topology] ?? 4, skin: gm.joints ? r.skin : null, bSlot: -1, lc0: 0, lc1: 0, lc2: 0, tPos: null, inView: true, castVis: true };
+    const gm = this._mesh(r.mesh.source), item = { ...describe(this.scene, r.obj, 0, 0, true), id: r.id, pickId: r.pickId, rec: r, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPO[r.topology] ?? 4, skin: (gm.joints || gm.hasCsrSkin) ? r.skin : null, bSlot: -1, lc0: 0, lc1: 0, lc2: 0, tPos: null, inView: true, castVis: true };
     r.item = item; this._place(item); this._dress(item);
     if (item.skin && !this._s.skin.has(item.skin)) this._pose(item.skin);
-    if (gm.targets.length) this._morph(item);
+    if (gm.targets.length || gm.hasCsrMorph || gm.hasCsrSkin) this._morph(item);
     this._s.items.push(item);
     this._s.planDirty = true;
   }
@@ -849,8 +851,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
   whenTexturesReady() { return Promise.all(this._s.load.splice(0)).then(() => {}); }
 
-  _pose(skin) { if (skin.source !== this._world.restSkin && glIoMod) glIoMod.uploadGlPose(this.gl, this._s, skin, UNITS.jt, (k, o) => this._mk(k, o)); }
-  _morph(item) { if (glIoMod) glIoMod.applyGlMorph(this.gl, this._s, item, VERTEX_STRIDE_FLOATS, bindVao, (o, t, d) => this._buf(o, t, d), (o, g, b) => this._vao(o, g, b)); }
+  _pose(skin, range = null) { if (skin.source !== this._world.restSkin && glIoMod) glIoMod.uploadGlPose(this.gl, this._s, skin, UNITS.jt, (k, o) => this._mk(k, o), range); }
+  _morph(item) { if (glIoMod) glIoMod.applyGlMorph(this.gl, this._s, item, VERTEX_STRIDE_FLOATS, bindVao, (o, t, d) => this._buf(o, t, d), (o, g, b) => this._vao(o, g, b), this._world.restSkin, this.scene.skins); }
 
   _changed(what, x, patch) {
     if (!this._live) return;
@@ -858,7 +860,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (what === 'scene') { if (this._h.env && !this.environment.hdri) { this._h.env.destroy?.(); this._h.env = this._h.src = null; } this._upload(); }
     else if (what === 'moved') this._place(x.item);
     else if (what === 'morphed') this._morph(x.item);
-    else if (what === 'posed') this._pose(x);
+    else if (what === 'posed') { this._pose(x); for (const it of s.items) if (it.gm.hasCsrSkin && (it.skin === x || it.skin?.source === x.source)) this._morph(it); }
     else if (what === 'dressed') { this._redress(x, patch); s.planDirty = true; }
     else if (what === 'rescattered') { s.items = s.items.filter((i) => !i.instances || this._free(i.own)); for (const sc of this._world.scatter) this._addScat(sc); this._dropUnused(); s.planDirty = true; }
     else if (what === 'closeGeometry') { this._free(s.mesh.get(x.source)?.own ?? []); s.mesh.delete(x.source); s.planDirty = true; }
@@ -967,7 +969,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (at.pid) gl.uniform1ui(at.pid, item.pickId);
     if (at.PT && glPrimMod) glPrimMod.setGlPointUniform(gl, at.PT, item, f, this.height);
     if (!item.instances) {
-      const j = item.skin && s.skin.get(item.skin), isBb = Boolean(item.material.billboard && glPrimMod);
+      const j = !item.cpuSkinned && item.skin && s.skin.get(item.skin), isBb = Boolean(item.material.billboard && glPrimMod);
       const wm = isBb && f.cam ? glPrimMod.buildBillboardMatrix(item, f.cam, f.rte, f.vh || this.height, this._b.rm) : rteMat(item, f.rte, this._b.rm);
       gl.uniformMatrix4fv(at.W, false, wm);
       if (at.NM) gl.uniformMatrix3fv(at.NM, false, isBb ? normalMatrix(wm) : item.normals);

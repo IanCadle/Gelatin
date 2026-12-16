@@ -37,8 +37,8 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   shadowRange: [true, false, 'nothing casts a shadow'],
   // scenes and viewers
   lights: [true, false, 'only the sun and the sky light the scene'],
-  skinning: [true, false, 'the mesh keeps its rest pose'],
-  morphWeights: [true, false, 'the mesh keeps its base shape'],
+  skinning: [true, true, 'the mesh keeps its rest pose'],
+  morphWeights: [true, true, 'the mesh keeps its base shape'],
   topology: [true, false, 'lines and points are not shown'],
   shadows: [true, false, 'nothing casts a shadow'],
   views: [true, false, 'only the main view is drawn'],
@@ -73,11 +73,11 @@ const scanScene = (backend, scene, opts, hit) => {
   if (env && typeof env === 'object') hit(env, { ...normalizeEnvironment(), ...ENVIRONMENT_PRESETS[env.preset] });
   hit({
     lights: opts?.lights ?? scene?.lights,
-    skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints),
+    skinning: scene?.skins?.length ? true : scene?.objects?.some((o) => o?.mesh?.joints || o?.mesh?.skinOffsets),
     ...(opts ? { hdri: opts.hdri, taa: opts.taa, ssrStrength: opts.ssr, shadows: opts.shadows, views: opts.views?.length > 1, ortho: opts.ortho ?? opts.camera?.ortho } : {}),
   });
   for (const { mesh, morphWeights: w, topology = mesh?.topology } of (scene?.objects ?? []).filter(Boolean)) {
-    if (mesh?.morphTargets?.length) hit({ morphWeights: w?.some?.((v) => v !== 0) });
+    if (mesh?.morphTargets?.length || mesh?.morphOffsets?.length) hit({ morphWeights: w?.some?.((v) => v !== 0) });
     if (!isFilled(topology)) hit({ topology });
   }
   for (const m of new Set([...(scene?.materials ?? []), ...(scene?.objects ?? []).map((o) => o && wornMaterial(scene, o))])) {

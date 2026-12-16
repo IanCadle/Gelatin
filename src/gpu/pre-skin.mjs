@@ -1,44 +1,63 @@
-// @gelatin/engine/gpu/pre-skin — Lazy Phase 1.5 Once-Per-Frame Compute Pre-Skinning + rg16float Raster Motion Vectors
-// Eliminates 4x redundant vertex skinning across shadow cascades / main / pick / velocity passes, and writes exact
-// unjittered per-object, pre-skinned, and wind-swayed rg16float raster motion vectors via fragment RENDER_ATTACHMENT.
+// @gelatin/engine/gpu/pre-skin — Lazy Once-Per-Frame Ping-Pong Compute Pre-Skinning (2x48 B {pos,norm,tan}) + rg16float Motion Vectors
+// Zero bytes in eager @gelatin/engine/gpu boot bundle; strictly WebGPU 1.0 legal (<= 8 storage buffers, <= 128 MiB slices,
+// RangeAllocator stable slots across hides/adds/removes, deformed Gram-Schmidt tangent at loc 6, defineMaterial + custom render states).
 import { COMMON_WGSL, G0_F, G0_FM, G1_I, V_COL } from './shaders-core.mjs';
+import { traitBits, traitConstants } from './pbr-include.mjs';
+import { RangeAllocator } from './scene-records.mjs';
+import { hasCustomRenderState, resolveBlendState } from './pipelines.mjs';
 
-export const PRE_SKIN_UNIFORM_BYTES = 96;
+export const PRE_SKIN_UNIFORM_BYTES = 112; // 7 x vec4
+export const MAX_SLAB_BYTES = 134217728;   // 128 MiB WebGPU 1.0 baseline maxStorageBufferBindingSize
+export const PRE_SKIN_LAYOUT = /* @__PURE__ */ Object.freeze({ strideBytes: 48, posOffset: 0, normOffset: 16, tanOffset: 32, version: 1 });
+const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
+const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 
-// Baseline WebGPU 1.0 compute pre-skinning (6 storage buffers <= 8, 0 illegal storage texture formats).
-// Writes both current-frame and previous-frame skinned positions + current normal into dual output vertex buffers!
+function gcd(a, b) { let x = Math.abs(a | 0), y = Math.abs(b | 0); while (y) { const t = x % y; x = y; y = t; } return x || 1; }
+function sliceBuf(bufSize, rawElemStart, elemCount, strideBytes, maxBind, align, label) {
+  const step = (align / gcd(align, strideBytes)) * strideBytes;
+  const rawStart = rawElemStart * strideBytes;
+  const rawEnd = Math.max(rawStart + strideBytes, (rawElemStart + Math.max(1, elemCount)) * strideBytes);
+  const offset = Math.floor(rawStart / step) * step;
+  const need = Math.ceil((rawEnd - offset) / 4) * 4;
+  if (need > maxBind) {
+    throw new RangeError(`[Gelatin] GPU storage slice for "${label}" requires ${need} bytes, exceeding 128 MiB binding limit (${maxBind} bytes).`);
+  }
+  return { offset, size: Math.min(bufSize - offset, Math.max(16, need)), relIndex: rawElemStart - (offset / strideBytes) };
+}
+
+// Baseline WebGPU 1.0 compute pre-skinning (1 uniform + 6 storage buffers <= 8).
+// Outputs 48 B/vert { pos, norm, tan } (Gram-Schmidt re-orthogonalized tangent + handedness) into ping-pong outCur!
 export const PRE_SKIN_WGSL = `struct PreSkinParams{
   morphWeights0:vec4f, morphWeights1:vec4f,
   morphIndices0:vec4u, morphIndices1:vec4u,
-  counts:vec4u, // x=vertexCount, y=baseVertex, z=morphCount, w=morphBase
-  offsets:vec4u, // x=outBaseVertex, y=jointCount, z=hasPrevJoints, w=0
+  counts:vec4u,  // x=vertexCount, y=relVertBase, z=morphCount, w=relMorphBase
+  offsets:vec4u, // x=relOutBase, y=jointCount, z=relExtraBase, w=relSkinBase
+  pad:vec4u,
 };
 struct BaseVert{px:f32,py:f32,pz:f32,nx:f32,ny:f32,nz:f32,u:f32,v:f32,a0:f32,a1:f32,a2:f32,a3:f32};
 struct SkinWeight{j01:u32,j23:u32,w0:f32,w1:f32,w2:f32,w3:f32};
-struct SkinnedOut{curPos:vec4f,curNorm:vec4f,prevPos:vec4f};
+struct SkinnedOut{pos:vec4f,norm:vec4f,tan:vec4f};
 @group(0)@binding(0)var<uniform>u_ps:PreSkinParams;
 @group(0)@binding(1)var<storage,read>srcVerts:array<BaseVert>;
-@group(0)@binding(2)var<storage,read>skinWeights:array<SkinWeight>;
-@group(0)@binding(3)var<storage,read>curJoints:array<mat4x4f>;
-@group(0)@binding(4)var<storage,read>prevJoints:array<mat4x4f>;
+@group(0)@binding(2)var<storage,read>srcExtras:array<vec4u>;
+@group(0)@binding(3)var<storage,read>skinWeights:array<SkinWeight>;
+@group(0)@binding(4)var<storage,read>curJoints:array<mat4x4f>;
 @group(0)@binding(5)var<storage,read>morphDeltas:array<vec4f>;
 @group(0)@binding(6)var<storage,read_write>outVerts:array<SkinnedOut>;
 fn safeNorm(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-30);}
-fn evalSkinMat(sw:SkinWeight,usePrev:bool)->mat4x4f{
+fn evalSkinMat(sw:SkinWeight)->mat4x4f{
   let j0=sw.j01&65535u;let j1=sw.j01>>16u;let j2=sw.j23&65535u;let j3=sw.j23>>16u;
   let ws=sw.w0+sw.w1+sw.w2+sw.w3;
   if(ws<=1e-5){return mat4x4f(vec4f(1.0,0.0,0.0,0.0),vec4f(0.0,1.0,0.0,0.0),vec4f(0.0,0.0,1.0,0.0),vec4f(0.0,0.0,0.0,1.0));}
   let iw=1.0/ws;let mj=max(u_ps.offsets.y,1u)-1u;
-  if(usePrev&&u_ps.offsets.z!=0u){
-    return prevJoints[min(j0,mj)]*(sw.w0*iw)+prevJoints[min(j1,mj)]*(sw.w1*iw)+prevJoints[min(j2,mj)]*(sw.w2*iw)+prevJoints[min(j3,mj)]*(sw.w3*iw);
-  }
   return curJoints[min(j0,mj)]*(sw.w0*iw)+curJoints[min(j1,mj)]*(sw.w1*iw)+curJoints[min(j2,mj)]*(sw.w2*iw)+curJoints[min(j3,mj)]*(sw.w3*iw);
 }
 @compute @workgroup_size(64,1,1)
 fn cs_pre_skin(@builtin(global_invocation_id)gid:vec3u){
   let lv=gid.x;if(lv>=u_ps.counts.x){return;}
-  let sv=u_ps.counts.y+lv;let bv=srcVerts[sv];
+  let bv=srcVerts[u_ps.counts.y+lv];
   var lp=vec3f(bv.px,bv.py,bv.pz);var ln=vec3f(bv.nx,bv.ny,bv.nz);
+  let rt=unpack4x8snorm(srcExtras[u_ps.offsets.z+lv].w);
   let mc=min(u_ps.counts.z,8u);
   if(mc>0u){
     let vs=u_ps.counts.x;let mb=u_ps.counts.w;
@@ -48,17 +67,23 @@ fn cs_pre_skin(@builtin(global_invocation_id)gid:vec3u){
       let t=select(u_ps.morphIndices1[k-4u],u_ps.morphIndices0[k],k<4u);
       if(abs(w)>1e-5){let ix=mb+(t*vs+lv)*2u;lp+=morphDeltas[ix].xyz*w;ln+=morphDeltas[ix+1u].xyz*w;}
     }
+    ln=safeNorm(ln,vec3f(bv.nx,bv.ny,bv.nz));
   }
-  let sw=skinWeights[sv];
-  let sm=evalSkinMat(sw,false);let smP=evalSkinMat(sw,true);
-  let cp=(sm*vec4f(lp,1.0)).xyz;let pp=(smP*vec4f(lp,1.0)).xyz;
+  let sw=skinWeights[u_ps.offsets.w+lv];
+  let sm=evalSkinMat(sw);
+  let cp=(sm*vec4f(lp,1.0)).xyz;
   let c0=cross(sm[1].xyz,sm[2].xyz);let c1=cross(sm[2].xyz,sm[0].xyz);let c2=cross(sm[0].xyz,sm[1].xyz);
-  let cn=safeNorm((c0*ln.x+c1*ln.y+c2*ln.z)*select(1.0,-1.0,dot(sm[0].xyz,c0)<0.0),ln);
-  outVerts[u_ps.offsets.x+lv]=SkinnedOut(vec4f(cp,1.0),vec4f(cn,0.0),vec4f(pp,1.0));
+  let detSign=select(1.0,-1.0,dot(sm[0].xyz,c0)<0.0);
+  let cn=safeNorm((c0*ln.x+c1*ln.y+c2*ln.z)*detSign,ln);
+  let tv0=(sm*vec4f(rt.xyz,0.0)).xyz;
+  let tv1=tv0-cn*dot(tv0,cn);
+  let hasTan=dot(rt.xyz,rt.xyz)>1e-4&&dot(tv1,tv1)>1e-8;
+  let ct=select(vec4f(0.0),vec4f(tv1*inverseSqrt(max(dot(tv1,tv1),1e-12)),select(1.0,-1.0,rt.w<0.0)*detSign),hasTan);
+  outVerts[u_ps.offsets.x+lv]=SkinnedOut(vec4f(cp,1.0),vec4f(cn,0.0),ct);
 }`;
 
 // Raster motion vector pass writing unjittered screen-space UV velocity into rg16float via fragment RENDER_ATTACHMENT.
-// Handles rigid object motion (prevInstances), wind-swayed foliage (prevTime), AND pre-skinned characters!
+// Handles rigid object motion (prevInstances), dynamic updateMeshVertices (prevPosBuf), wind-swayed foliage, AND pre-skinned/morphed/post-skin meshes!
 export const MOTION_VECTORS_WGSL = `${COMMON_WGSL}${G0_FM}
 @group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;
 @group(1)@binding(1)var<storage,read>prevInstances:array<RenderInstanceGpu>;
@@ -106,12 +131,14 @@ fn wSwayAt(p:vec3f,wf:f32,am:f32,fq:f32,sd:f32,tm:f32)->vec3f{
   return pUv-cUv;
 }`;
 
-const VB_PRESKIN = /* @__PURE__ */ Object.freeze([
+// Pre-skinned vertex buffer layout: slot 0 = deformed 48 B/vert {pos, norm, tan}, slot 1 = base uv/attr, slot 2 = extra vCol/uv1.
+export const VB_PRESKIN = /* @__PURE__ */ Object.freeze([
   Object.freeze({
     arrayStride: 48, stepMode: 'vertex',
     attributes: [
-      { shaderLocation: 0, offset: 0, format: 'float32x3' },  // SkinnedOut.curPos.xyz
-      { shaderLocation: 1, offset: 16, format: 'float32x3' }, // SkinnedOut.curNorm.xyz
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },  // SkinnedOut.pos.xyz
+      { shaderLocation: 1, offset: 16, format: 'float32x3' }, // SkinnedOut.norm.xyz
+      { shaderLocation: 6, offset: 32, format: 'float32x4' }, // SkinnedOut.tan (deformed Gram-Schmidt tangent!)
     ],
   }),
   Object.freeze({
@@ -126,8 +153,15 @@ const VB_PRESKIN = /* @__PURE__ */ Object.freeze([
     attributes: [
       { shaderLocation: 4, offset: 0, format: 'unorm8x4' },   // vCol
       { shaderLocation: 5, offset: 4, format: 'float32x2' },  // uv1
-      { shaderLocation: 6, offset: 12, format: 'snorm8x4' },  // tangent
     ],
+  }),
+]);
+
+const VB_PRESKIN_MOTION = /* @__PURE__ */ Object.freeze([
+  ...VB_PRESKIN,
+  Object.freeze({
+    arrayStride: 48, stepMode: 'vertex',
+    attributes: [{ shaderLocation: 7, offset: 0, format: 'float32x3' }], // outPrev.pos.xyz
   }),
 ]);
 
@@ -135,13 +169,23 @@ const SKIN_TO_BASE_PIPE = {
   pSO: 'pO', pSOCW: 'pOCW', pSC: 'pC', pSD: 'pD', pSCCW: 'pCCW', pSDCW: 'pDCW',
   pSTr: 'pTr', pSTrCW: 'pTrCW', pSTrDS: 'pTrDS', pSTrDSCW: 'pTrDSCW',
   shSO: 'shO', shSOCW: 'shOCW', shSC: 'shC', shSD: 'shD',
+  shSOClip: 'shOClip', shSOCWClip: 'shOCWClip', shSCClip: 'shCClip', shSDClip: 'shDClip',
   pkS: 'pk', pkSCW: 'pkCW', pkSC: 'pkC',
   gSB: 'gB', gSBCW: 'gBCW', gSF: 'gF', gSFCW: 'gFCW',
 };
 
+function countActiveMorphs(r) {
+  const w = r.allMorphWeights ?? r.obj?.morphWeights ?? r.mesh?.source?.morphWeights;
+  if (!w?.length) return 0;
+  let n = 0;
+  for (let i = 0; i < w.length; i++) if (Math.abs(w[i]) > 1e-6) n++;
+  return n;
+}
+
 /**
- * Manages once-per-frame GPU compute pre-skinning buffers and previous-frame joint / instance history
- * for zero-redundancy skinning and exact rg16float raster motion vectors.
+ * Manages once-per-frame GPU compute pre-skinning with dual ping-pong 48 B/vert `{ pos, norm, tan }` buffers,
+ * stable `RangeAllocator` slots (immune to hide/add/remove shifts), lazy CSR/uncapped-morph runner,
+ * 128 MiB slab binding caps, and full `defineMaterial` + custom render-state (`stencil`/`blending`/`ssss`) draw support.
  */
 export class PreSkinSystem {
   constructor(device) {
@@ -164,10 +208,15 @@ export class PreSkinSystem {
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.bgl] }),
       compute: { module: device.createShaderModule({ label: 'pre-skin-wgsl', code: PRE_SKIN_WGSL }), entryPoint: 'cs_pre_skin' },
     });
-    this.outBuf = null;
+    this.allocator = new RangeAllocator(0);
+    this.slots = new Map();     // parentRecord -> { offset, count, meshId, pendingInit, initialized }
+    this.slotsById = new Map(); // id -> parentRecord
+    this.bufA = null;
+    this.bufB = null;
+    this.phase = 0;
+    this.hasFrame = false;
     this.outCapacity = 0;
-    this.prevJointBuf = null;
-    this.prevJointBytes = 0;
+    this.generation = 0;
     this.prevInstanceBuf = null;
     this.prevInstanceBytes = 0;
     this.paramsBuf = device.createBuffer({ label: 'pre-skin-params', size: 256 * 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -181,48 +230,219 @@ export class PreSkinSystem {
     this._slotU = new Uint32Array(this._slotAb);
     this._drawPipes = new Map();
     this._pipesRef = null;
-  }
-
-  ensureOutBuffer(totalVerts) {
-    const need = Math.max(64, totalVerts);
-    if (this.outBuf && this.outCapacity >= need) return this.outBuf;
-    this.outBuf?.destroy();
-    this.outCapacity = Math.max(need, this.outCapacity * 2);
-    this.outBuf = this.device.createBuffer({
-      label: 'pre-skin-out-verts',
-      size: this.outCapacity * 48, // 3 x vec4f = 48 B/vert (curPos, curNorm, prevPos)
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC,
+    this._csr = null;
+    this._csrLoading = null;
+    this._pendingInitSlots = [];
+    this._retired = [];
+    this._slotVer = 1;
+    const self = this;
+    this.outDesc = Object.freeze({
+      layout: PRE_SKIN_LAYOUT,
+      get generation() { return self.generation; },
+      slotOf: (id) => self.getSlot(id),
     });
-    return this.outBuf;
   }
 
-  /** Build/cache a render pipeline consuming pre-skinned `outBuf` (slot 0) + static UV/extra buffers (slots 1, 2) without re-skinning! */
-  getDrawPipeline(pipes, pipeKey, rttFormat = null) {
-    const baseKey = SKIN_TO_BASE_PIPE[pipeKey];
-    if (!baseKey || !pipes?.described?.[baseKey]) return null;
+  get outCur() { return this.phase ? this.bufB : this.bufA; }
+  get outPrev() { return this.phase ? this.bufA : this.bufB; }
+  get outBuf() { return this.outCur; }
+  get prevBuf() { return this.outPrev; }
+
+  /** Ensure lazily loaded CSR + >8-morph compute runner is ready. */
+  ensureCsr() {
+    if (this._csr) return Promise.resolve(this._csr);
+    const d = this.device;
+    this._csrLoading ??= import('./pre-skin-csr.mjs').then((mod) => {
+      if (this.device !== d || !this.paramsBuf) return null;
+      this._csr = new mod.PreSkinCsrRunner(d);
+      return this._csr;
+    }, (e) => { this._csrLoading = null; throw e; });
+    return this._csrLoading;
+  }
+
+  /** Lookup stable pre-skin slot metadata for a skinned object id or record (exposed on `PassContext.getPreSkinSlot` / `preSkinOut.slotOf`). */
+  getSlot(idOrRec) {
+    const rec = typeof idOrRec === 'string' || typeof idOrRec === 'number'
+      ? this.slotsById.get(String(idOrRec))
+      : (idOrRec?.parent ?? idOrRec);
+    const s = rec ? this.slots.get(rec) : null;
+    if (!s || !this.outCur) return null;
+    return {
+      offset: s.offset,
+      count: s.count,
+      vertexCount: s.count,
+      byteOffset: s.offset * 48,
+      byteSize: s.count * 48,
+      stride: 48,
+      version: s.version,
+      generation: this.generation,
+      historyValid: s.historyValid,
+      buffer: this.outCur,
+      prevBuffer: this.outPrev,
+    };
+  }
+
+  _retire(buf) {
+    if (!buf) return;
+    this._retired.push(buf);
+    queueMicrotask(() => {
+      const drop = () => {
+        const i = this._retired.indexOf(buf);
+        if (i >= 0) this._retired.splice(i, 1);
+        try { buf.destroy(); } catch { /* gone */ }
+      };
+      const done = this.device?.queue?.onSubmittedWorkDone?.();
+      if (done && typeof done.then === 'function') done.then(drop, drop);
+      else drop();
+    });
+  }
+
+  _growPingPong(enc, minVerts) {
+    const need = Math.max(64, minVerts);
+    if (this.bufA && this.bufB && this.outCapacity >= need) return;
+    const maxBuf = this.device.limits?.maxBufferSize ?? 268435456;
+    const maxV = Math.floor(maxBuf / 48);
+    if (need > maxV) {
+      throw new RangeError(`[Gelatin] GPU buffer pool "pre-skin-out" requested ${need * 48} bytes, exceeding device.limits.maxBufferSize (${maxBuf} bytes).`);
+    }
+    let nextCap = Math.max(need, this.outCapacity ? this.outCapacity * 2 : 64);
+    if (nextCap > maxV) nextCap = maxV;
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+    const bytes = nextCap * 48;
+    const newA = this.device.createBuffer({ label: 'pre-skin-out-a', size: bytes, usage });
+    const newB = this.device.createBuffer({ label: 'pre-skin-out-b', size: bytes, usage });
+    if (this.bufA && this.bufB) {
+      const oldA = this.bufA, oldB = this.bufB;
+      const copyEnc = enc ?? this.device.createCommandEncoder({ label: 'pre-skin-grow' });
+      copyEnc.copyBufferToBuffer(oldA, 0, newA, 0, oldA.size);
+      copyEnc.copyBufferToBuffer(oldB, 0, newB, 0, oldB.size);
+      if (!enc) {
+        this.device.queue.submit([copyEnc.finish()]);
+        oldA.destroy();
+        oldB.destroy();
+      } else {
+        // Defer destruction until after the caller submits `enc` (prevents Dawn "used in submit while destroyed").
+        this._retire(oldA);
+        this._retire(oldB);
+      }
+    }
+    this.bufA = newA;
+    this.bufB = newB;
+    this.generation++;
+    this.allocator.grow(nextCap);
+    this.outCapacity = nextCap;
+  }
+
+  ensureOutBuffer(totalVerts, enc = null) {
+    this._growPingPong(enc, totalVerts);
+    return this.outCur;
+  }
+
+  _allocSlotFor(rec, enc) {
+    const vc = rec.mesh.vertices;
+    let s = this.slots.get(rec);
+    if (s && s.count === vc && s.meshId === rec.mesh.id) return s;
+    if (s) this.allocator.release(s.offset, s.count);
+    let offset = this.allocator.alloc(vc);
+    if (offset < 0) {
+      this._growPingPong(enc, this.allocator.size + vc);
+      offset = this.allocator.alloc(vc);
+    }
+    s = { offset, count: vc, meshId: rec.mesh.id, version: this._slotVer++, historyValid: false, lastVisible: rec.visible !== false };
+    this.slots.set(rec, s);
+    if (rec.id != null) this.slotsById.set(String(rec.id), rec);
+    return s;
+  }
+
+  _pruneRemoved(world) {
+    const byId = world?.records?.byId;
+    if (!byId) return;
+    for (const [rec, s] of this.slots) {
+      if (byId.get(rec.id) !== rec) {
+        this.allocator.release(s.offset, s.count);
+        this.slots.delete(rec);
+        if (this.slotsById.get(String(rec.id)) === rec) this.slotsById.delete(String(rec.id));
+      }
+    }
+  }
+
+  /** Build/cache a render pipeline consuming pre-skinned `outCur` (slot 0) + static UV/extra buffers (slots 1, 2) without re-skinning! */
+  getDrawPipeline(pipes, pipeKey, rttFormat = null, opts = null) {
+    if (!pipes) return null;
     if (pipes !== this._pipesRef) { this._pipesRef = pipes; this._drawPipes.clear(); }
-    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${pipes.traits}`;
+    const look = opts?.look ?? null;
+    let baseKey = SKIN_TO_BASE_PIPE[pipeKey] ?? null;
+    if (!baseKey && pipeKey?.startsWith('skinned:') && look?.fieldGraph?.wgsl) {
+      const sp = pipeKey.lastIndexOf(' ');
+      const variant = sp > 0 ? pipeKey.slice(sp + 1) : 'opaque';
+      const meshOwn = pipes.field(look.fieldGraph, 'mesh', look.name ?? 'preskin-field', () => {});
+      if (meshOwn) baseKey = meshOwn.name(variant);
+    }
+    if (!baseKey || !pipes.described?.[baseKey]) return null;
+    const isShadow = Boolean(opts?.isShadow), isPick = Boolean(opts?.isPick);
+    const customState = !isShadow && !isPick && !rttFormat && !baseKey.startsWith('pk') && hasCustomRenderState(look);
+    const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
+    const dsFmt = isShadow ? 'depth16unorm' : (opts?.dsFmt ?? (isPick || rttFormat ? 'depth32float' : pipes.depthFormat));
+    const sc = (isShadow || isPick || rttFormat) ? 1 : (opts?.ms ?? pipes.msaa);
+    const blend = customState ? resolveBlendState(look) : null;
+    const st = customState && dsFmt === 'depth24plus-stencil8' ? look.stencil : null;
+    const bias = customState && look.polygonOffset ? -Math.round(look.polygonOffsetUnits || 0) : 0;
+    const slope = customState && look.polygonOffset ? -(look.polygonOffsetFactor || 0) : 0;
+    const cw = customState && look.colorWrite === false ? 0 : (globalThis.GPUColorWrite?.ALL ?? 15);
+    const dt = customState ? look.depthTest !== false : true;
+    const dwOverride = customState && typeof look.depthWrite === 'boolean' ? look.depthWrite : null;
+    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${eff}:${dsFmt}:${sc}:${opts?.fmt ?? ''}:${+customState}:${+dt}:${dwOverride ?? ''}:${cw}:${bias}:${slope}:${blend ? JSON.stringify(blend) : ''}:${st ? JSON.stringify(st) : ''}`;
     let p = this._drawPipes.get(cacheKey);
     if (p) return p;
-    const baseDesc = pipes.described[baseKey]();
+
+    const fn = pipes.described[baseKey];
+    const baseDesc = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const ep = blend && baseDesc.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : baseDesc.fragment?.entryPoint;
+    const canTrim = eff >= 0 && baseDesc.fragment && TRIM_FS_RE.test(ep);
+    const vertConst = /^vs_pbr/.test(baseDesc.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
+    const fragConst = canTrim ? traitConstants(eff) : baseDesc.fragment?.constants;
+
+    let targets = baseDesc.fragment?.targets;
+    if (targets) {
+      if (rttFormat) targets = [{ format: rttFormat }];
+      else if (customState) targets = targets.map((t, idx) => ({ ...t, ...(idx === 0 && opts?.fmt ? { format: opts.fmt } : null), ...(blend ? { blend } : null), writeMask: cw }));
+    }
+    let depthStencil = baseDesc.depthStencil;
+    if (depthStencil) {
+      const dw = dt && (dwOverride !== null ? dwOverride : depthStencil.depthWriteEnabled);
+      const dc = dt ? (depthStencil.depthCompare ?? 'greater-equal') : 'always';
+      depthStencil = {
+        ...depthStencil,
+        format: dsFmt,
+        depthWriteEnabled: dw,
+        depthCompare: dc,
+        ...(bias || slope ? { depthBias: bias, depthBiasSlopeScale: slope } : null),
+        ...(st ? { stencilFront: st.front, stencilBack: st.back, stencilReadMask: st.readMask, stencilWriteMask: st.writeMask } : null),
+      };
+    }
+
     const desc = {
       ...baseDesc,
       label: `preskin:${baseKey}`,
-      vertex: { ...baseDesc.vertex, buffers: VB_PRESKIN },
-      ...(rttFormat && baseDesc.fragment ? { fragment: { ...baseDesc.fragment, targets: [{ format: rttFormat }] }, multisample: { count: 1 } } : {}),
+      vertex: { ...baseDesc.vertex, buffers: VB_PRESKIN, ...(vertConst ? { constants: vertConst } : null) },
+      ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, entryPoint: ep, targets, ...(fragConst ? { constants: fragConst } : null) } } : null),
+      ...(depthStencil ? { depthStencil } : null),
+      multisample: { count: rttFormat ? 1 : sc },
     };
     p = this.device.createRenderPipeline(desc);
     this._drawPipes.set(cacheKey, p);
     return p;
   }
 
-  /** Draw a skinned item using pre-skinned `outBuf` vertices (zero vertex-stage skinning across shadow/main/pick!). */
-  drawItem(pass, it, world, pipes, miBg, rttFormat = null) {
-    if (!this.outBuf || !it.sk || it.uniforms) return -1;
-    const pipeNames = it.back ? [it.back, it.pipe] : [it.pipe];
+  /** Draw a skinned item using pre-skinned `outCur` vertices (supports built-in, defineMaterial, stencil, blend, shadow, pick & SSSS!). */
+  drawItem(pass, it, world, pipes, miBg, rttFormat = null, opts = null) {
+    const outCur = this.outCur;
+    if (!outCur || !it.sk) return -1;
+    const rawPipe = opts?.clipSh && /^shS[OCD](CW)?$/.test(it.pipe) ? `${it.pipe}Clip` : it.pipe;
+    const pipeNames = it.back ? [it.back, rawPipe] : [rawPipe];
     const madePipes = [];
     for (let i = 0; i < pipeNames.length; i++) {
-      const mp = this.getDrawPipeline(pipes, pipeNames[i], rttFormat);
+      const mp = this.getDrawPipeline(pipes, pipeNames[i], rttFormat, opts);
       if (!mp) return -1;
       madePipes.push(mp);
     }
@@ -230,15 +450,26 @@ export class PreSkinSystem {
     const fmt = it.mesh.indexFormat ?? 'uint32';
     pass.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt);
     pass.setBindGroup(1, miBg);
+    if (it.uniforms) pass.setBindGroup(2, it.uniforms);
+    else if (opts?.useLx && opts.emptyBg) pass.setBindGroup(2, opts.emptyBg);
+    if (opts?.useLx && opts.lightExtBg) pass.setBindGroup(3, opts.lightExtBg);
     pass.setVertexBuffer(1, world.vertexBuffer, it.mesh.baseVertex * 48);
     pass.setVertexBuffer(2, world.extraBuffer, it.mesh.baseVertex * 16);
+    const look = opts?.look;
+    const setSt = Boolean(!opts?.isShadow && !opts?.isPick && !rttFormat && look?.stencil && opts?.dsFmt === 'depth24plus-stencil8');
     let calls = 0;
     for (let pIdx = 0; pIdx < madePipes.length; pIdx++) {
       pass.setPipeline(madePipes[pIdx]);
+      if (setSt) {
+        pass.setStencilReference?.((look.stencil.reference ?? 0) & 0xff);
+        if (!opts?.isTransparent && look.stencil.writeMask) opts.onStencilWrite?.(look.stencil.writeMask & 0xff);
+      }
       for (let i = 0; i < recs.length; i++) {
         const rec = recs[i];
-        if (rec.preSkinOffset == null || rec.slot < 0) continue;
-        pass.setVertexBuffer(0, this.outBuf, rec.preSkinOffset * 48);
+        if (!rec || rec.visible === false || rec.slot < 0) continue;
+        const off = rec.preSkinOffset ?? rec.parent?.preSkinOffset;
+        if (off == null) continue;
+        pass.setVertexBuffer(0, outCur, off * 48);
         pass.drawIndexed(it.mesh.count, 1, it.mesh.firstIndex, 0, rec.slot);
         calls++;
       }
@@ -247,98 +478,167 @@ export class PreSkinSystem {
     return calls;
   }
 
-  /** Snapshot current joint & instance buffers at end of frame so next frame has exact previous transforms. */
-  snapshotHistory(enc, jointBuf, instanceBuf) {
-    if (jointBuf && jointBuf.size > 0) {
-      if (!this.prevJointBuf || this.prevJointBytes < jointBuf.size) {
-        this.prevJointBuf?.destroy();
-        this.prevJointBytes = jointBuf.size;
-        this.prevJointBuf = this.device.createBuffer({ label: 'pre-skin-prev-joints', size: jointBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      }
-      enc.copyBufferToBuffer(jointBuf, 0, this.prevJointBuf, 0, jointBuf.size);
+  /** Copy brand-new, unhidden, or topology-changed pre-skin slots from `outCur` -> `outPrev` AFTER `preShadow` computes so 0 ghost velocity occurs. */
+  syncNewSlots(enc) {
+    if (!this._pendingInitSlots.length || !this.outCur || !this.outPrev) return;
+    for (const s of this._pendingInitSlots) {
+      enc.copyBufferToBuffer(this.outCur, s.offset * 48, this.outPrev, s.offset * 48, s.count * 48);
+      s.historyValid = true;
     }
+    this._pendingInitSlots.length = 0;
+  }
+
+  /** Snapshot current instance buffer at end of main frame so next frame has exact previous transforms. */
+  snapshotHistory(enc, _jointBuf, instanceBuf) {
     if (instanceBuf && instanceBuf.size > 0) {
       if (!this.prevInstanceBuf || this.prevInstanceBytes < instanceBuf.size) {
-        this.prevInstanceBuf?.destroy();
+        // MotionVectorPass may have bound the previous buffer in the same unsubmitted `enc` — retire after submit!
+        if (this.prevInstanceBuf) this._retire(this.prevInstanceBuf);
         this.prevInstanceBytes = instanceBuf.size;
         this.prevInstanceBuf = this.device.createBuffer({ label: 'pre-skin-prev-inst', size: instanceBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       }
       enc.copyBufferToBuffer(instanceBuf, 0, this.prevInstanceBuf, 0, instanceBuf.size);
     }
+    this.hasFrame = true;
     this.hasHistory = true;
   }
 
-  /** Dispatch once-per-frame pre-skinning compute pass for all active skinned records in `world`. */
+  /** Dispatch once-per-frame pre-skinning compute pass for all unique active skinned parent records in `world`. */
   dispatch(enc, world, tsWrites = null) {
     const skinned = world?.skinned;
-    if (!skinned?.length || !world.skinBuffer || !world.joints?.buffer) { this.dispatchedVerts = 0; return 0; }
-    let totalVerts = 0;
-    for (const r of skinned) totalVerts += r.mesh.vertices;
-    this.ensureOutBuffer(totalVerts);
-    if (skinned.length > this.paramsCap) {
-      this.paramsBuf.destroy();
-      this.paramsCap = Math.max(skinned.length, this.paramsCap * 2);
-      this.paramsBuf = this.device.createBuffer({ label: 'pre-skin-params', size: this.paramsCap * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    if (!skinned?.length || !world.joints?.buffer) { this.dispatchedVerts = 0; return 0; }
+    // Flip ping-pong phase at start of a new presented frame so post-render pickAt/RTT always sees current outCur!
+    if (this.hasFrame) this.phase ^= 1;
+    this._pruneRemoved(world);
+
+    // Mark hidden slots invalid so unhiding resets outPrev = outCur (0 ghost velocity!) without shifting live slots.
+    for (const [rec, s] of this.slots) {
+      if (rec.visible === false) { s.lastVisible = false; s.historyValid = false; }
     }
-    const d = this.device, morphBuf = world.morphBuffer ?? world.joints.buffer;
-    const prevJ = this.prevJointBuf ?? world.joints.buffer;
-    const hasPrev = this.hasHistory && Boolean(this.prevJointBuf) ? 1 : 0;
-    const pass = enc.beginComputePass({ label: 'pre-skin-compute', ...(tsWrites ?? {}) });
-    pass.setPipeline(this.pipeline);
-    let outBase = 0;
-    const slotAb = this._slotAb, slotF = this._slotF, slotU = this._slotU;
+    // Pre-size ping-pong buffers once for all new skinned slots so multi-character frames grow at most once!
+    let extraVerts = 0;
     for (let i = 0; i < skinned.length; i++) {
-      const r = skinned[i], vc = r.mesh.vertices;
-      if (r.morphSlot >= 0) {
-        const metaOff = (r.morphSlot * 256) / 4;
-        slotF.set(world.morphMeta.f32.subarray(metaOff, metaOff + 8), 0);
-        slotU.set(world.morphMeta.u32.subarray(metaOff + 8, metaOff + 16), 8);
-        slotU[18] = world.morphMeta.u32[metaOff + 16] ?? 0;
-      } else {
-        slotU.fill(0, 0, 16);
-        slotU[18] = 0;
-      }
-      slotU[16] = vc; slotU[17] = r.mesh.baseVertex; slotU[19] = r.mesh.morphAt ?? 0;
-      slotU[20] = outBase; slotU[21] = r.skin.joints; slotU[22] = hasPrev; slotU[23] = 0;
-      d.queue.writeBuffer(this.paramsBuf, i * 256, slotAb);
-      const jOff = r.skin.at * 256, jSize = Math.max(64, r.skin.joints * 64);
-      const prevOff = (jOff + jSize <= prevJ.size) ? jOff : 0;
-      const prevSize = Math.max(64, Math.min(jSize, prevJ.size - prevOff));
-      const bg = d.createBindGroup({
-        layout: this.bgl,
-        entries: [
-          { binding: 0, resource: { buffer: this.paramsBuf, offset: i * 256, size: PRE_SKIN_UNIFORM_BYTES } },
-          { binding: 1, resource: { buffer: world.vertexBuffer } },
-          { binding: 2, resource: { buffer: world.skinBuffer } },
-          { binding: 3, resource: { buffer: world.joints.buffer, offset: jOff, size: jSize } },
-          { binding: 4, resource: { buffer: prevJ, offset: prevOff, size: prevSize } },
-          { binding: 5, resource: { buffer: morphBuf } },
-          { binding: 6, resource: { buffer: this.outBuf } },
-        ],
-      });
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
-      r.preSkinOffset = outBase;
-      outBase += vc;
+      const r = skinned[i];
+      if (!r.mesh?.vertices || !r.skin || r.visible === false) continue;
+      const cur = this.slots.get(r);
+      if (!cur || cur.count !== r.mesh.vertices || cur.meshId !== r.mesh.id) extraVerts += r.mesh.vertices;
     }
+    if (extraVerts > 0 && (!this.bufA || !this.bufB || this.allocator.used + extraVerts > this.outCapacity)) {
+      this._growPingPong(enc, this.allocator.used + extraVerts);
+    }
+    // Ensure stable RangeAllocator slots (hiding/adding one character NEVER shifts any other character's slot!)
+    let totalVerts = 0;
+    const csrList = [], fastList = [];
+    this._pendingInitSlots.length = 0;
+    for (let i = 0; i < skinned.length; i++) {
+      const r = skinned[i];
+      if (!r.mesh?.vertices || !r.skin || r.visible === false) continue;
+      const slot = this._allocSlotFor(r, enc);
+      if (!slot.lastVisible) { slot.lastVisible = true; slot.historyValid = false; }
+      r.preSkinOffset = slot.offset;
+      if (r.subRecords) for (const sub of r.subRecords) sub.preSkinOffset = slot.offset;
+      if (!slot.historyValid) this._pendingInitSlots.push(slot);
+      totalVerts += r.mesh.vertices;
+      const needCsr = Boolean(r.mesh.hasCsrSkin || r.mesh.hasCsrMorph || countActiveMorphs(r) > 8);
+      if (needCsr) csrList.push({ r, slot });
+      else fastList.push({ r, slot });
+    }
+    const outCur = this.outCur;
+    if (!outCur) { this.dispatchedVerts = 0; return 0; }
+    if (csrList.length && !this._csr) this.ensureCsr();
+
+    const d = this.device;
+    const maxBind = Math.min(MAX_SLAB_BYTES, d.limits?.maxStorageBufferBindingSize ?? MAX_SLAB_BYTES);
+    const align = Math.max(256, d.limits?.minStorageBufferOffsetAlignment ?? 256);
+
+    if (fastList.length > this.paramsCap) {
+      this._retire(this.paramsBuf);
+      this.paramsCap = Math.max(fastList.length, this.paramsCap * 2);
+      this.paramsBuf = d.createBuffer({ label: 'pre-skin-params', size: this.paramsCap * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    }
+
+    const csrWeightMap = csrList.length && this._csr ? (this._csr.ensureParams(csrList.length), this._csr.packWeights(csrList.map((x) => x.r))) : null;
+    const morphBuf = world.morphBuffer ?? world.joints.buffer;
+    const pass = enc.beginComputePass({ label: 'pre-skin-compute', ...(tsWrites ?? {}) });
+
+    // 1. Fast 4-weight / <=8-morph path (with 128 MiB 256-B aligned storage slices!)
+    if (fastList.length && world.skinBuffer) {
+      pass.setPipeline(this.pipeline);
+      const slotAb = this._slotAb, slotF = this._slotF, slotU = this._slotU;
+      for (let i = 0; i < fastList.length; i++) {
+        const { r, slot } = fastList[i], e = r.mesh, vc = e.vertices;
+        const vSl = sliceBuf(world.vertexBuffer.size, e.baseVertex, vc, 48, maxBind, align, 'scene-vertices');
+        const xSl = sliceBuf(world.extraBuffer.size, e.baseVertex, vc, 16, maxBind, align, 'scene-extras');
+        const sSl = sliceBuf(world.skinBuffer.size, e.baseVertex, vc, 24, maxBind, align, 'scene-skin-weights');
+        const oSl = sliceBuf(outCur.size, slot.offset, vc, 48, maxBind, align, 'pre-skin-out');
+        const mSl = e.morphRoom > 0 && world.morphBuffer
+          ? sliceBuf(world.morphBuffer.size, e.morphAt, e.morphRoom, 16, maxBind, align, 'scene-morph-deltas')
+          : { offset: 0, size: Math.min(maxBind, morphBuf.size), relIndex: 0 };
+
+        if (r.morphSlot >= 0) {
+          const metaOff = (r.morphSlot * 256) / 4;
+          slotF.set(world.morphMeta.f32.subarray(metaOff, metaOff + 8), 0);
+          slotU.set(world.morphMeta.u32.subarray(metaOff + 8, metaOff + 16), 8);
+          slotU[18] = world.morphMeta.u32[metaOff + 16] ?? 0;
+        } else {
+          slotU.fill(0, 0, 16);
+          slotU[18] = 0;
+        }
+        slotU[16] = vc; slotU[17] = vSl.relIndex; slotU[19] = mSl.relIndex;
+        slotU[20] = oSl.relIndex; slotU[21] = r.skin.joints; slotU[22] = xSl.relIndex; slotU[23] = sSl.relIndex;
+        slotU[24] = slotU[25] = slotU[26] = slotU[27] = 0;
+        d.queue.writeBuffer(this.paramsBuf, i * 256, slotAb);
+        const jOff = r.skin.at * 256, jSize = Math.min(maxBind, Math.max(64, r.skin.joints * 64));
+        const bg = d.createBindGroup({
+          layout: this.bgl,
+          entries: [
+            { binding: 0, resource: { buffer: this.paramsBuf, offset: i * 256, size: PRE_SKIN_UNIFORM_BYTES } },
+            { binding: 1, resource: { buffer: world.vertexBuffer, offset: vSl.offset, size: vSl.size } },
+            { binding: 2, resource: { buffer: world.extraBuffer, offset: xSl.offset, size: xSl.size } },
+            { binding: 3, resource: { buffer: world.skinBuffer, offset: sSl.offset, size: sSl.size } },
+            { binding: 4, resource: { buffer: world.joints.buffer, offset: jOff, size: jSize } },
+            { binding: 5, resource: { buffer: morphBuf, offset: mSl.offset, size: mSl.size } },
+            { binding: 6, resource: { buffer: outCur, offset: oSl.offset, size: oSl.size } },
+          ],
+        });
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
+      }
+    }
+
+    // 2. CSR variable-weight (4/8/12+) & uncapped >8 sparse/dense morph path
+    if (csrList.length && this._csr) {
+      for (let i = 0; i < csrList.length; i++) {
+        const { r, slot } = csrList[i];
+        this._csr.dispatchOne(pass, world, r, slot.offset, outCur, i, csrWeightMap.get(r));
+      }
+    }
+
     pass.end();
     this.dispatchedVerts = totalVerts;
     this.dispatchCount++;
-    return skinned.length;
+    return fastList.length + (this._csr ? csrList.length : 0);
   }
 
   destroy() {
-    for (const b of [this.outBuf, this.prevJointBuf, this.prevInstanceBuf, this.paramsBuf]) {
+    for (const b of [this.bufA, this.bufB, this.prevInstanceBuf, this.paramsBuf, ...this._retired]) {
       try { b?.destroy(); } catch { /* gone with device */ }
     }
+    this._retired.length = 0;
+    this._csr?.destroy?.();
     this._drawPipes.clear();
-    this.outBuf = this.prevJointBuf = this.prevInstanceBuf = this.paramsBuf = null;
+    this.slots.clear();
+    this.slotsById.clear();
+    this._pendingInitSlots.length = 0;
+    this.bufA = this.bufB = this.prevInstanceBuf = this.paramsBuf = this._csr = null;
+    this.hasFrame = this.hasHistory = false;
   }
 }
 
 /**
  * Fragment RENDER_ATTACHMENT pass emitting unjittered rg16float raster motion vectors for rigid,
- * wind-swayed, and skinned objects (strictly WebGPU 1.0 legal — zero STORAGE_BINDING on rg16float!).
+ * dynamically streamed (`prevPosBuf`), wind-swayed, and pre-skinned/morphed/post-skin-mutated objects
+ * (strictly WebGPU 1.0 legal — zero STORAGE_BINDING on rg16float!).
  */
 export class MotionVectorPass {
   constructor(device, frameMatBgl, vbLayouts, depthFormat = 'depth32float') {
@@ -356,24 +656,28 @@ export class MotionVectorPass {
     this._pl = device.createPipelineLayout({ bindGroupLayouts: [frameMatBgl, this.g1Bgl] });
     this._mod = device.createShaderModule({ code: MOTION_VECTORS_WGSL });
     this._pipes = new Map();
-    this.pipeline = this._getPipeline(false, depthFormat);
+    this.pipeline = this._getPipeline('rigid', depthFormat);
     this.uniBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uniF = new Float32Array(4);
     this.prevTime = 0;
   }
 
-  _getPipeline(dynamic, depthFormat) {
-    const key = `${dynamic ? 1 : 0}:${depthFormat}`;
+  _getPipeline(mode, depthFormat) {
+    const m = mode === true ? 'dynamic' : mode === false ? 'rigid' : mode;
+    const key = `${m}:${depthFormat}`;
     let p = this._pipes.get(key);
     if (!p) {
-      const buffers = dynamic
-        ? [...this._vbLayouts, { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 7, offset: 0, format: 'float32x3' }] }]
-        : this._vbLayouts;
+      const buffers = m === 'preskin'
+        ? VB_PRESKIN_MOTION
+        : m === 'dynamic'
+          ? [...this._vbLayouts, { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 7, offset: 0, format: 'float32x3' }] }]
+          : this._vbLayouts;
       p = this.device.createRenderPipeline({
+        label: `motion-vec-${m}`,
         layout: this._pl,
-        vertex: { module: this._mod, entryPoint: dynamic ? 'vs_motion_dynamic' : 'vs_motion_rigid', buffers },
+        vertex: { module: this._mod, entryPoint: m === 'rigid' ? 'vs_motion_rigid' : 'vs_motion_dynamic', buffers },
         fragment: { module: this._mod, entryPoint: 'fs_motion_vec', targets: [{ format: 'rg16float' }] },
-        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        primitive: { topology: 'triangle-list', cullMode: 'none', frontFace: 'ccw' },
         depthStencil: { format: depthFormat, depthWriteEnabled: false, depthCompare: 'greater-equal' },
       });
       this._pipes.set(key, p);
@@ -381,8 +685,17 @@ export class MotionVectorPass {
     return p;
   }
 
-  encode(enc, { motionView, depthView, depthFormat = this.depthFormat, frameMatBg, world, prevInstanceBuf, time, jitterX = 0, jitterY = 0 }) {
+  encode(enc, { motionView, depthView, depthFormat = this.depthFormat, frameMatBg, world, prevInstanceBuf, preSkin = null, time, jitterX = 0, jitterY = 0 }) {
     if (!motionView || !depthView || !world?.lists?.main?.length) return 0;
+    // Sync static prevPosBuf meshes that stopped streaming so they emit exact 0 velocity on subsequent frames (`#716`).
+    for (const it of world.lists.main) {
+      const m = it.mesh;
+      if (m?.prevPosBuf && !m._prevPosDirty && m._prevPosNeedsSync && m.source?.positions) {
+        const s32 = m.source.positions instanceof Float32Array ? m.source.positions : Float32Array.from(m.source.positions);
+        this.device.queue.writeBuffer(m.prevPosBuf, 0, s32, 0, Math.min(s32.length, m.vertices * 3));
+        m._prevPosNeedsSync = false;
+      }
+    }
     this.uniF[0] = this.prevTime; this.uniF[1] = jitterX; this.uniF[2] = jitterY; this.uniF[3] = 0;
     this.device.queue.writeBuffer(this.uniBuf, 0, this.uniF);
     this.prevTime = time;
@@ -397,11 +710,12 @@ export class MotionVectorPass {
     });
     const stFmt = depthFormat === 'depth24plus-stencil8';
     const p = enc.beginRenderPass({
+      label: 'motion-vectors',
       colorAttachments: [{ view: motionView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
       depthStencilAttachment: { view: depthView, depthLoadOp: 'load', depthStoreOp: 'store', ...(stFmt ? { stencilReadOnly: true } : null) },
     });
-    const rigidPipe = this._getPipeline(false, depthFormat);
-    let curPipe = rigidPipe, curFmt = null, dynBound = false;
+    const rigidPipe = this._getPipeline('rigid', depthFormat);
+    let curPipe = rigidPipe, curFmt = null, customVb = false;
     p.setPipeline(rigidPipe);
     p.setBindGroup(0, frameMatBg);
     p.setBindGroup(1, bg1);
@@ -409,27 +723,49 @@ export class MotionVectorPass {
     p.setVertexBuffer(1, world.extraBuffer);
     let calls = 0;
     for (const it of world.lists.main) {
-      if (!it.n || it.sk || it.pipe === 'pLine' || it.pipe === 'pLineStrip') continue;
+      if (!it.n || it.pipe === 'pLine' || it.pipe === 'pLineStrip' || it.pipe === 'pPoint' || it.pipe === 'pSprite') continue;
+      if (it.n === 1 && it.r?.visible === false) continue;
       const fmt = it.mesh.indexFormat ?? 'uint32';
       if (fmt !== curFmt) { curFmt = fmt; p.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
-      if (it.mesh.prevPosBuf) {
-        const dp = this._getPipeline(true, depthFormat);
+
+      if (it.sk) {
+        if (!preSkin?.outCur || !preSkin?.outPrev) continue;
+        const psPipe = this._getPipeline('preskin', depthFormat);
+        if (curPipe !== psPipe) { curPipe = psPipe; p.setPipeline(psPipe); }
+        p.setVertexBuffer(1, world.vertexBuffer, it.mesh.baseVertex * 48);
+        p.setVertexBuffer(2, world.extraBuffer, it.mesh.baseVertex * 16);
+        customVb = true;
+        const recs = it.r?.group && !it.r.group.single ? it.r.group.records : [it.r];
+        for (let i = 0; i < recs.length; i++) {
+          const rec = recs[i];
+          if (!rec || rec.visible === false || rec.slot < 0) continue;
+          const off = rec.preSkinOffset ?? rec.parent?.preSkinOffset;
+          if (off == null) continue;
+          p.setVertexBuffer(0, preSkin.outCur, off * 48);
+          p.setVertexBuffer(3, preSkin.outPrev, off * 48);
+          p.drawIndexed(it.mesh.count, 1, it.mesh.firstIndex, 0, rec.slot);
+          calls++;
+        }
+      } else if (it.mesh.prevPosBuf) {
+        const dp = this._getPipeline('dynamic', depthFormat);
         if (curPipe !== dp) { curPipe = dp; p.setPipeline(dp); }
         p.setVertexBuffer(0, world.vertexBuffer, it.mesh.baseVertex * 48);
         p.setVertexBuffer(1, world.extraBuffer, it.mesh.baseVertex * 16);
         p.setVertexBuffer(2, it.mesh.prevPosBuf);
-        dynBound = true;
+        customVb = true;
         p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, 0, it.first);
+        if (it.mesh._prevPosDirty) it.mesh._prevPosDirty = false;
+        calls++;
       } else {
         if (curPipe !== rigidPipe) { curPipe = rigidPipe; p.setPipeline(rigidPipe); }
-        if (dynBound) { p.setVertexBuffer(0, world.vertexBuffer); p.setVertexBuffer(1, world.extraBuffer); dynBound = false; }
+        if (customVb) { p.setVertexBuffer(0, world.vertexBuffer); p.setVertexBuffer(1, world.extraBuffer); customVb = false; }
         p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+        calls++;
       }
-      calls++;
     }
     p.end();
     return calls;
   }
 
-  destroy() { try { this.uniBuf?.destroy(); } catch { /* gone with device */ } }
+  destroy() { try { this.uniBuf?.destroy(); } catch { /* gone with device */ } this.uniBuf = null; }
 }

@@ -31,6 +31,7 @@ ${MAT_UV_WGSL}`;
 const TRANS_HDR = `${TRANS_BGL}${G1_I}`;
 
 export const WATER_WGSL = `${TRANS_HDR}
+fn fbm2(a:vec2f)->f32{var p=a;var s=0.0;var am=0.5;for(var i=0u;i<5u;i++){s+=vn2(p)*am;p=R2*p*2.04+vec2f(13.7,9.2);am*=0.5;}return s;}
 struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u};
 @group(2)@binding(0)var<uniform>u_water:WaterUniforms;
 @group(2)@binding(1)var waterLinSmp:sampler;
@@ -365,6 +366,7 @@ if(u_frame.modeParams.x!=5u){let hLo=min(fp*0.42,1800.0);let hHi=min(fp*0.94,760
 return vec4f(max(wc,vec3f(0.0)),1.0);}`;
 
 const GLASS_CORE = `struct GO{@builtin(position)clip:vec4f,@location(0)wp:vec3f,@location(1)wn:vec3f,@location(2)at:vec4f,@location(3)@interpolate(flat)mid:u32,@location(4)@interpolate(flat)pid:u32,@location(5)uv:vec2f,@location(6)vCol:vec4f,@location(7)uv1:vec2f,@location(8)@interpolate(flat)wScale:f32};
+fn fDiel(ci:f32,ir:f32)->f32{let c=clamp(ci,0.0,1.0);let g2=ir*ir-1.0+c*c;if(g2<=0.0){return 1.0;}let g=sqrt(g2);let a=(g-c)/(g+c);let b=(c*(g+c)-1.0)/max(c*(g-c)+1.0,1e-5);return clamp(0.5*a*a*(1.0+b*b),0.0,1.0);}
 struct GTex{c:vec3f,tr:f32,th:f32};
 fn gLt(lt:PointLightGpu,N:vec3f,V:vec3f,nv:f32,a:f32,ir:f32,Fv:vec3f,wp:vec3f)->vec3f{if(lt.spotExtra.w<0.5){return vec3f(0.0);}
 if(lt.spotExtra.w>1.5){let L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));let Hl=safeNormalize(V+L,N);let nll=max(dot(N,L),0.0);return lt.colorPower.rgb*(Fv*dGgx(max(dot(N,Hl),0.0),a)*vGgx(nv,nll,a)*nll*lt.colorPower.w);}

@@ -122,20 +122,24 @@ test('broken lists and numbers in a file are named', () => {
   assert.match(warningsOf(() => parseGLTF({ asset: { version: '2.0' } }, [], { baseURL: './' })).join(), /"baseURL" in loadGLB options.*baseUrl/);
 });
 
-test('joints a skin does not have, and a second set of joints, are reported', () => {
+test('joints a skin does not have are reported and clamped, while a second set of joints populates CSR skin buffers', () => {
   const b = glbBuilder();
-  const joints = b.accessor(Uint16Array.from([0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]), 'VEC4');
-  const weights = b.floats([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], 'VEC4');
+  const joints0 = b.accessor(Uint16Array.from([0, 1, 2, 3, 7, 1, 2, 3, 0, 1, 2, 3]), 'VEC4');
+  const joints1 = b.accessor(Uint16Array.from([4, 5, 0, 0, 4, 5, 0, 0, 4, 5, 0, 0]), 'VEC4');
+  const weights0 = b.floats([0.3, 0.2, 0.15, 0.15, 0.3, 0.2, 0.15, 0.15, 0.3, 0.2, 0.15, 0.15], 'VEC4');
+  const weights1 = b.floats([0.1, 0.1, 0, 0, 0.1, 0.1, 0, 0, 0.1, 0.1, 0, 0], 'VEC4');
   let asset;
   const said = warningsOf(() => {
     asset = parseGLB(b.finish({
-      nodes: [{ mesh: 0, skin: 0 }, {}], skins: [{ joints: [1] }],
-      meshes: [{ name: 'arm', primitives: [{ attributes: { POSITION: b.floats(TRIANGLE), NORMAL: b.floats(UP), JOINTS_0: joints, WEIGHTS_0: weights, JOINTS_1: joints, WEIGHTS_1: weights } }] }],
+      nodes: [{ mesh: 0, skin: 0 }, {}, {}, {}, {}, {}, {}], skins: [{ joints: [1, 2, 3, 4, 5, 6] }],
+      meshes: [{ name: 'arm', primitives: [{ attributes: { POSITION: b.floats(TRIANGLE), NORMAL: b.floats(UP), JOINTS_0: joints0, WEIGHTS_0: weights0, JOINTS_1: joints1, WEIGHTS_1: weights1 } }] }],
     }));
   }).join();
+  const m = asset.objects[0].mesh;
   assert.match(said, /"arm" follows joints that skin "skin_0" does not have/);
-  assert.match(said, /"arm" follows more than 4 joints/);
-  assert.deepEqual([...asset.objects[0].mesh.joints], Array(12).fill(0));
+  assert.ok(m.skinOffsets instanceof Uint32Array && m.skinOffsets[3] === 18, 'all 6 influences per vertex preserved in CSR');
+  assert.ok(m.skinJointIds.every((j) => j < 6), 'out-of-range joint 7 clamped in CSR skinJointIds');
+  assert.ok(m.joints.every((j) => j < 6), 'out-of-range joint 7 clamped in top-4 fallback joints');
 });
 
 test('indices left over after the last triangle are dropped', () => {

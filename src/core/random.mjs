@@ -43,6 +43,23 @@ export function hashString(str, seed = 2166136261) {
   return h >>> 0;
 }
 
+// Chris Wellons' lowbias32 integer finalizer (hash-prospector).
+const lowbias32 = (x) => {
+  x = Math.imul((x ^ (x >>> 16)) >>> 0, 0x7feb352d) >>> 0;
+  x = Math.imul((x ^ (x >>> 15)) >>> 0, 0x846ca68b) >>> 0;
+  return (x ^ (x >>> 16)) >>> 0;
+};
+
+/** Order-independent, counter-based deterministic sample in `[0, 1)` using FNV-1a mixing + Wellons `lowbias32`. */
+export function sampleKeyed(seed, feature, id, component = 0) {
+  if (typeof component !== 'number' || !Number.isFinite(component)) throw new TypeError('[Gelatin] sampleKeyed: component must be a finite number.');
+  let h = Math.imul((2166136261 ^ seedToU32(seed)) >>> 0, 16777619) >>> 0;
+  h = Math.imul((hashString(String(feature ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+  h = Math.imul((hashString(String(id ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+  for (let c = component | 0, s = 0; s < 32; s += 8) h = Math.imul((h ^ ((c >>> s) & 0xff)) >>> 0, 16777619) >>> 0;
+  return lowbias32(h) / 4294967296;
+}
+
 export function stablePickId(semanticId) {
   return (hashString(String(semanticId ?? '')) & 0x00ffffff) || 1;
 }
@@ -71,18 +88,28 @@ export function resolveUniquePickId(semanticId, usedSet = null, explicitPickId =
   return pid;
 }
 
-export function canonicalJsonHash(obj) {
-  const canonical = stableStringify(obj, true);
-  let h1 = 0xdeadbeef ^ canonical.length;
-  let h2 = 0x41c6ce57 ^ canonical.length;
-  for (let i = 0; i < canonical.length; i++) {
-    const ch = canonical.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
+function cyrb53Hex(prefix, len, at) {
+  let h1 = 0xdeadbeef ^ len, h2 = 0x41c6ce57 ^ len;
+  for (let i = 0; i < len; i++) {
+    const v = at(i);
+    h1 = Math.imul(h1 ^ v, 2654435761);
+    h2 = Math.imul(h2 ^ v, 1597334677);
   }
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return 'g4h:' + (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  return prefix + (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+
+export function canonicalJsonHash(obj) {
+  const s = stableStringify(obj, true);
+  return cyrb53Hex('g4h:', s.length, (i) => s.charCodeAt(i));
+}
+
+/** Deterministic 64-bit content hash (`g4b:<16-hex>`) of raw binary bytes using cyrb53 with MurmurHash3 fmix32 constants. */
+export function canonicalBinaryHash(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : null;
+  if (!u8) throw new TypeError('[Gelatin] canonicalBinaryHash: expected Uint8Array, ArrayBuffer, or ArrayBufferView.');
+  return cyrb53Hex('g4b:', u8.length, (i) => u8[i]);
 }
 
 let hexLut = null;

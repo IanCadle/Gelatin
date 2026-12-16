@@ -19,7 +19,10 @@ export type FieldInputName =
   | 'cavity'
   | 'thickness'
   | 'viewDir'
-  | 'cameraPos';
+  | 'cameraPos'
+  | 'tangent'
+  | 'uv1'
+  | 'localPos';
 
 export type ExprInput = Expr | number | boolean | string | readonly (number | Expr)[];
 
@@ -255,6 +258,9 @@ export interface FieldBuilderContext {
   readonly viewDir: Expr;
   readonly cameraPos: Expr;
   readonly tangent: Expr;
+  readonly worldTan: Expr;
+  readonly uv1: Expr;
+  readonly localPos: Expr;
   readonly prevTime: Expr;
   readonly instanceId: Expr;
   readonly vertexColor: Expr;
@@ -371,11 +377,11 @@ export interface FieldBuilderContext {
 export type MaterialSettings = Pick<MaterialInput,
   | 'id' | 'name' | 'layer' | 'alphaMode' | 'alphaCutoff' | 'opacity' | 'doubleSided' | 'unlit'
   | 'clearcoatRoughness' | 'emissiveIntensity' | 'ior' | 'transmission' | 'thickness' | 'dispersion' | 'absorption'
-  | 'normalStrength' | 'aoStrength' | 'cavityDarken' | 'anisotropy' | 'anisoMode' | 'anisoAngle' | 'sss' | 'wind' | 'windFreq'
+  | 'normalStrength' | 'aoStrength' | 'cavityDarken' | 'anisotropy' | 'anisoMode' | 'anisoAngle' | 'sss' | 'ssss' | 'ssssRadius' | 'ssssStrength' | 'stencil' | 'wind' | 'windFreq'
   | 'extensions' | 'extras'>;
 
 /** What a `defineMaterial()` builder returns: expressions for surface/vertex channels, plus any plain material setting. */
-export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission'> {
+export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission' | 'clearcoatRoughness' | 'sss'> {
   color?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
@@ -383,6 +389,11 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   height?: ExprInput;
   emissive?: ExprInput;
   clearcoat?: ExprInput;
+  clearcoatRoughness?: ExprInput;
+  specular?: ExprInput;
+  sheenColor?: ExprInput;
+  sheenRoughness?: ExprInput;
+  sss?: ExprInput;
   ao?: ExprInput;
   sheen?: ExprInput;
   transmission?: ExprInput;
@@ -406,6 +417,11 @@ export interface NormalizedMaterialChannels {
   ao?: Expr;
   sheen?: Expr;
   transmission?: Expr;
+  clearcoatRoughness?: Expr;
+  specular?: Expr;
+  sheenColor?: Expr;
+  sheenRoughness?: Expr;
+  sss?: Expr;
 }
 
 export interface FieldEvalInputs {
@@ -413,6 +429,10 @@ export interface FieldEvalInputs {
   position?: Vec3Input;
   normal?: Vec3Input;
   uv?: Vec2Input;
+  uv1?: Vec2Input;
+  tangent?: readonly [number, number, number, number] | Vec4;
+  worldTan?: readonly [number, number, number, number] | Vec4;
+  localPos?: Vec3Input;
   time?: number;
   curvature?: number;
   cavity?: number;
@@ -432,6 +452,11 @@ export interface MaterialSample {
   ao?: number;
   sheen?: number;
   transmission?: number;
+  clearcoatRoughness?: number;
+  specular?: number;
+  sheenColor?: Vec3;
+  sheenRoughness?: number;
+  sss?: number;
 }
 
 export interface Std140FieldLayout {

@@ -291,6 +291,35 @@ export interface CustomPassContext {
   renderer: WebGpuCinemaRenderer;
 }
 
+export interface PreSkinBufferLayout {
+  readonly strideBytes: 48;
+  readonly posOffset: 0;
+  readonly normOffset: 16;
+  readonly tanOffset: 32;
+  readonly version: 1;
+}
+
+export interface PreSkinSlotInfo {
+  offset: number;
+  count: number;
+  vertexCount: number;
+  byteOffset: number;
+  byteSize: number;
+  stride: 48;
+  version: number;
+  /** Monotonic ping-pong buffer reallocation counter; rebuild bind groups when this changes. */
+  generation: number;
+  historyValid: boolean;
+  buffer: GPUBuffer;
+  prevBuffer: GPUBuffer | null;
+}
+
+export interface PreSkinOutView {
+  readonly layout: PreSkinBufferLayout;
+  readonly generation: number;
+  slotOf(id: string | number): PreSkinSlotInfo | null;
+}
+
 /** What the callbacks of a pass get while a frame is drawn. */
 export interface CustomPassUpdateContext {
   device: GPUDevice;
@@ -318,6 +347,16 @@ export interface CustomPassUpdateContext {
   opaqueColorView: GPUTextureView | null;
   resolvedDepthView: GPUTextureView | null;
   velocityView: GPUTextureView | null;
+  /** Active ping-pong pre-skin output buffer (`48 B/vert { pos, norm, tan }`) mutable in `preShadow` compute passes. */
+  preSkinOutBuf?: GPUBuffer | null;
+  /** Previous-frame ping-pong pre-skin buffer used by `MotionVectorPass`. */
+  preSkinPrevBuf?: GPUBuffer | null;
+  /** Lookup stable pre-skin vertex slot for an object id. */
+  getPreSkinSlot?: (id: string | number) => PreSkinSlotInfo | null;
+  /** Typed pre-skin buffer layout + multi-slab-safe slot lookup descriptor. */
+  preSkinOut?: PreSkinOutView | null;
+  /** Mark sun & local shadow caches dirty (e.g. after a `preShadow` pass deforms vertices on a held pose). */
+  invalidateShadows?: () => void;
   frameBindGroup: GPUBindGroup;
   mainSceneBindGroup: GPUBindGroup;
   /** What `createResources()` returned. */
@@ -345,6 +384,8 @@ export interface CustomComputePassDesc {
   needsOpaqueColor?: boolean;
   needsDepth?: boolean;
   needsVelocity?: boolean;
+  /** Keep latched sun and local shadow maps updating each frame when this pass deforms shadow-casting geometry. */
+  deformsShadowCasters?: boolean;
   bindGroupLayoutEntries?: GPUBindGroupLayoutEntry[];
   workgroups?: [number, number, number] | ((ctx: CustomPassUpdateContext) => [number, number, number]);
   createResources?: (ctx: CustomPassContext) => CustomPassResources;
@@ -775,6 +816,8 @@ export interface UpdateMeshVerticesOptions {
   tightBounds?: boolean;
   isolate?: boolean;
   resetTaa?: boolean;
+  /** Preserve previous positions in a vertex-readable `prevPosBuf` so `MotionVectorPass` emits exact dynamic vertex velocity. */
+  motionActive?: boolean;
 }
 
 export interface DrawPointsOptions {

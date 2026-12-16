@@ -1,7 +1,7 @@
 // @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite, G3 staged custom passes)
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
 import { traitBits } from './pbr-include.mjs';
-import { runPostRenderPasses, runStageComputes } from './renderer-ops.mjs';
+import { runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
 const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
@@ -149,12 +149,22 @@ export function ensureHdrTargets(r, needTransDepth = false) {
   const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
   const xeActive = Boolean(ext?.xegtaoView);
   const ao = (settings.ssao || settings.ssgi) && !xeActive, bloom = e.bloomStrength > 0.001;
+  const wantSsss = Boolean(r._worldHasSsss?.());
   // Lazy `oc` / `od` allocation (`P0-5`, `26.05`): save up to ~95 MiB at 4K when refraction / SSGI / depth-copy are unused!
   const needOc = needTrBg || (settings.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor);
-  const needOd = msaa > 1 || needTrBg || ao || xeActive || needContact || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || Boolean(ext?.needsDepth) || customNeedsDepth || r._depthRequests > 0 || (r._stencilActive && (needMotion || settings.ssr || settings.taa));
+  const needOd = msaa > 1 || needTrBg || ao || xeActive || needContact || wantSsss || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._worldPasses?.needsDepth) || Boolean(ext?.needsDepth) || customNeedsDepth || r._depthRequests > 0 || (r._stencilActive && (needMotion || settings.ssr || settings.taa));
   let added = false;
   if (msaa > 1 && !rt.hm) { target('hm', width, height, 'rgba16float', DRAW, msaa); added = true; }
   if (!rt.h) { target('h', width, height, 'rgba16float', DRAW | READ | SRC | DST); added = true; }
+  if (wantSsss && !rt.ssssDiff) {
+    target('ssssDiff', width, height, 'rgba16float', DRAW | READ);
+    target('ssssTmp', width, height, 'rgba16float', DRAW | READ);
+    added = true;
+  } else if (!wantSsss && rt.ssssDiff) {
+    rt.ssssDiff.destroy(); rt.ssssTmp?.destroy();
+    rt.ssssDiff = rt.ssssDiffv = rt.ssssTmp = rt.ssssTmpv = null;
+    added = true;
+  }
   if (needOc && !rt.oc) { target('oc', width, height, 'rgba16float', DRAW | READ | SRC | DST); added = true; }
   if (needOd && !rt.od) { target('od', width, height, 'depth32float', DRAW | READ | SRC | DST); added = true; }
   const tdFmt = r._stencilActive ? 'depth24plus-stencil8' : 'depth32float';
@@ -263,7 +273,8 @@ export function renderHdrPath(r, c) {
   const ao = (s.ssao || s.ssgi) && smooth, ssr = r._has('ssr'), taa = r._has('taa') && !viewport, hasCustom = custom.length > 0;
   const customNeedsOpq = computes.some((x) => x.needsOpaqueColor) || custom.some((x) => x.needsOpaqueColor);
   const customNeedsDepth = computes.some((x) => x.needsDepth) || custom.some((x) => x.needsDepth);
-  const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
+  const ssssOn = Boolean(!r._aside && smooth && r._ssss && r._worldHasSsss?.() && rt.ssssDiffv && rt.ssssTmpv && r._stencilActive);
+  const needsDepth = seeThrough || ao || ssr || taa || s.contactShadows || ssssOn || r._depthRequests > 0 || r._motionRequests > 0 || r._visProviders.size > 0 || Boolean(r._preLightingHook) || Boolean(r._oceanIfft) || worldDepth || customNeedsDepth || Boolean(ext?.needsDepth);
   const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
   // Split `needOcCopy` from `needOdCopy`: SSAO-only (`ssgi: false`) with wboit/blend skips `rgba16float` `h -> oc` copy completely (`P0-5`)!
   const captureOpq = Boolean(rt.oc && (needTrBg || (s.ssgi && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook) || Boolean(ext?.needsOpaqueColor)));
@@ -333,7 +344,7 @@ export function renderHdrPath(r, c) {
   const wantCullPass2 = Boolean(useGpuCull && !msaa && r._culler?.hasPass2Pending);
   if (r._aside) r._rttClobberedDepth = true;
   const stOn = Boolean(r._stencilActive);
-  const keepStencil = stOn && (msaa || seeThrough || hasCustom);
+  const keepStencil = stOn && (msaa || seeThrough || hasCustom || ssssOn);
   // Full HDR cinema path — ALWAYS enforces TBDR storeOp: 'discard' on transient 4x MSAA color!
   const solid = enc.beginRenderPass({
     label: 'hdr-opaque',
@@ -392,7 +403,7 @@ export function renderHdrPath(r, c) {
   const size = [drsW, drsH, 1], fullSize = [width, height, 1];
   // When msaa === 1 and only TAA/SSR/postProcess need depth (no water/glass/AO/contact/preLighting/inline depth reads), read rt.dDepthV directly — skip the 8.3 MB depth copy!
   const inlineDepthCustom = r._working('render').some((x) => x.needsDepth && (x.stage === 'postOpaque' || x.stage === 'transparent'));
-  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || ao || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
+  const needOdCopy = Boolean(rt.od && needsDepth && (msaa || needTrBg || ao || ssssOn || Boolean(ext?.xegtaoView) || s.contactShadows || vsmOn || rvtOn || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom || Boolean(ext?.needsDepth) || (stOn && (r._motionRequests > 0 || ssr || taa))));
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ label: 'depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -418,10 +429,49 @@ export function renderHdrPath(r, c) {
   const postDepth = !msaa && d1xView && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? d1xView : rt.odv;
   const aoDepth = rt.odv ?? postDepth;
   if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, aoDepth);
-  if (captureOpq) {
-    if (msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
-    else enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
+  if (captureOpq && msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
+  let tdResolved = false;
+  const resolveMsaaStencilToTd = (extraMask = 0) => {
+    if (tdResolved || !msaa || !stOn || !rt.td || !rt.tdv || !rt.odv) return;
+    tdResolved = true;
+    const cp = enc.beginRenderPass({
+      label: 'stencil-td-depth-copy', colorAttachments: [],
+      depthStencilAttachment: { view: rt.tdv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store', stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'store' },
+    });
+    applyDrsVp(cp);
+    const tdPipe = pipes.use('dCopyToTd') ?? pipes.get('dCopyToTd');
+    if (tdPipe && bg.dCopyToTd) { cp.setPipeline(tdPipe); cp.setBindGroup(0, bg.dCopyToTd); cp.draw(3); calls++; }
+    cp.end();
+    const stMask = (r._opaqueStencilMask | extraMask) & 0xff;
+    if (stMask !== 0 && bg.stRes) {
+      const sp = enc.beginRenderPass({
+        label: 'stencil-bit-resolve', colorAttachments: [],
+        depthStencilAttachment: { view: rt.tdv, depthReadOnly: true, stencilLoadOp: 'load', stencilStoreOp: 'store' },
+      });
+      applyDrsVp(sp);
+      sp.setBindGroup(0, bg.stRes);
+      for (let b = 0; b < 8; b++) {
+        if ((stMask & (1 << b)) === 0) continue;
+        const bp = pipes.stencilResolveBit(b);
+        if (!bp) continue;
+        sp.setPipeline(bp); sp.setStencilReference(1 << b); sp.draw(3); calls++;
+      }
+      sp.end();
+    }
+  };
+  // Lazy Skin-Only Depth-Equal Jimenez SSSS (`#714`): 0 passes when off; strictly blurs diffuse on stencil == 1 leaving specular crisp & stencil == 0 untouched!
+  if (ssssOn && aoDepth) {
+    if (msaa) resolveMsaaStencilToTd(1);
+    const ssssStView = msaa ? rt.tdv : rt.dv;
+    if (ssssStView) {
+      calls += r._ssss.execute(enc, r, {
+        colorView: rt.hv, diffView: rt.ssssDiffv, tmpView: rt.ssssTmpv,
+        depthView: aoDepth, stencilDepthView: ssssStView,
+        width, height, drsW, drsH, msaa: s.msaa, layerMask,
+      });
+    }
   }
+  if (captureOpq && !msaa) enc.copyTextureToTexture({ texture: rt.h }, { texture: rt.oc }, size);
   // Live RVT world shading, projected OBB decals & Heitz LTC area lights onto rt.hv (0 passes when disabled!).
   if (rvtOn && !r._aside) calls += r._worldPasses.encodeRvtShade(enc, { depthView: aoDepth, targetView: rt.hv, width, height, drsW, drsH });
   if (ext && !r._aside) calls += ext.encodePostOpaque(enc, r, { depthView: aoDepth, opaqueView: rt.ocv ?? rt.hv, targetView: rt.hv, width, height, drsW, drsH });
@@ -429,10 +479,23 @@ export function renderHdrPath(r, c) {
   calls += runStageComputes(r, enc, 'postOpaque', c.ctx);
   // Pre-lighting G-Buffer / depth-resolved hook for custom deferred decals or probe overlays.
   if (r._preLightingHook) r._preLightingHook({ encoder: enc, targets: r.getFrameGraphTargets(), frameUniformBuffer: c.ctx.frameUniformBuffer, time: c.ctx.time, camera: c.ctx.camera });
-  if (ext?.motionPass && rt.mvv) {
-    const mc = ext.motionPass.encode(enc, ext.motionCtx(r, c.ctx));
+  if (r._motionPass && rt.mvv) {
+    const mvDepth = rt.odv ?? (!msaa && rt.dv ? rt.dv : null);
+    const mvDepthFmt = mvDepth === rt.dv ? r._depthFormat : 'depth32float';
+    const mc = mvDepth ? r._motionPass.encode(enc, {
+      frameMatBg: bg.mainScene,
+      depthView: mvDepth,
+      depthFormat: mvDepthFmt,
+      motionView: rt.mvv,
+      prevInstanceBuf: r._preSkin?.prevInstanceBuf ?? ext?._prevInstanceBuf ?? r._prevInstanceBuf ?? null,
+      preSkin: r._preSkinActive ? r._preSkin : null,
+      world: r._world,
+      time: c.ctx.time,
+      jitterX: r._taauJitter?.ndcX ?? 0,
+      jitterY: r._taauJitter?.ndcY ?? 0,
+    }) : 0;
     calls += mc;
-    if (mc > 0) ext.stats.motion++;
+    if (mc > 0 && ext) ext.stats.motion++;
   }
   if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height);
   if (vsmOn && rt.csv && !r._aside) {
@@ -465,30 +528,7 @@ export function renderHdrPath(r, c) {
       wboitDepthView = rt.dv;
     } else if (stOn && rt.td && rt.tdv && rt.odv) {
       // 4x MSAA + opt-in stencil: copy depth32float rt.od -> 1x depth24plus-stencil8 rt.td, then resolve active opaque stencil bit-planes!
-      const cp = enc.beginRenderPass({
-        label: 'stencil-td-depth-copy', colorAttachments: [],
-        depthStencilAttachment: { view: rt.tdv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store', stencilClearValue: 0, stencilLoadOp: 'clear', stencilStoreOp: 'store' },
-      });
-      applyDrsVp(cp);
-      const tdPipe = pipes.use('dCopyToTd') ?? pipes.get('dCopyToTd');
-      if (tdPipe && bg.dCopyToTd) { cp.setPipeline(tdPipe); cp.setBindGroup(0, bg.dCopyToTd); cp.draw(3); calls++; }
-      cp.end();
-      const stMask = r._opaqueStencilMask & 0xff;
-      if (stMask !== 0 && bg.stRes) {
-        const sp = enc.beginRenderPass({
-          label: 'stencil-bit-resolve', colorAttachments: [],
-          depthStencilAttachment: { view: rt.tdv, depthReadOnly: true, stencilLoadOp: 'load', stencilStoreOp: 'store' },
-        });
-        applyDrsVp(sp);
-        sp.setBindGroup(0, bg.stRes);
-        for (let b = 0; b < 8; b++) {
-          if ((stMask & (1 << b)) === 0) continue;
-          const bp = pipes.stencilResolveBit(b);
-          if (!bp) continue;
-          sp.setPipeline(bp); sp.setStencilReference(1 << b); sp.draw(3); calls++;
-        }
-        sp.end();
-      }
+      resolveMsaaStencilToTd(0);
       transDepth = { view: rt.tdv, depthLoadOp: 'load', depthStoreOp: hasWboit ? 'store' : 'discard', stencilLoadOp: 'load', stencilStoreOp: hasWboit ? 'store' : 'discard' };
       wboitDepthView = rt.tdv;
     } else if (writesDepth && rt.td && rt.tdv && rt.od) {
@@ -635,7 +675,7 @@ export function renderHdrPath(r, c) {
     const targetView = isTexture ? target.createView((target.mipLevelCount ?? target._mipLevelCount ?? 1) > 1 ? { baseMipLevel: 0, mipLevelCount: 1 } : undefined) : target;
     calls += fullscreenPass(r, enc, targetView, compositePipe(pipes, format), bg.comp[from], opts.clear === false ? 'load' : 'clear', viewport, tw, th, 'post-composite', ts('composite'));
   }
-  if (ext?.motionPass && !r._aside && !r._preSkinActive) ext.snapshotInstanceHistory(enc, r._world);
+  if (r._motionPass && !r._aside && !r._preSkinActive) snapshotMotionInstancesOp(r, enc, r._world);
   if (!r._fullWarmed && !r._aside && r._frame >= 1 && lists.main.some((it) => it.pipe === 'pO') && !pipes.ready.has('pO') && !pipes.building.has('pO')) {
     r._fullWarmed = true;
     (async () => {

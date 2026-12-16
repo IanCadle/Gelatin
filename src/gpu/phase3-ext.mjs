@@ -1,26 +1,6 @@
 // @gelatin/engine/gpu/phase3-ext — Lazy-loaded Phase 1.5 / 3 / 4A Subsystem Orchestrator
 // Zero bytes in the minimal 1-ball WebGPU bundle; dynamically imports each feature chunk ONLY when enabled!
 
-const MOTION_VB_LAYOUT = /* @__PURE__ */ Object.freeze([
-  {
-    arrayStride: 48, stepMode: 'vertex',
-    attributes: [
-      { shaderLocation: 0, offset: 0, format: 'float32x3' },
-      { shaderLocation: 1, offset: 12, format: 'float32x3' },
-      { shaderLocation: 2, offset: 24, format: 'float32x2' },
-      { shaderLocation: 3, offset: 32, format: 'float32x4' },
-    ],
-  },
-  {
-    arrayStride: 16, stepMode: 'vertex',
-    attributes: [
-      { shaderLocation: 4, offset: 0, format: 'unorm8x4' },
-      { shaderLocation: 5, offset: 4, format: 'float32x2' },
-      { shaderLocation: 6, offset: 12, format: 'snorm8x4' },
-    ],
-  },
-]);
-
 export class Phase3Extension {
   constructor(host) {
     this.host = host;
@@ -30,14 +10,20 @@ export class Phase3Extension {
       dof: null, reflectionProbes: null, style: null, gi: null,
       preSkin: null, autoExposure: null, pathTracer: null,
     };
-    this.motionPass = null;
-    this.preSkinSystem = null;
     this._areaLightList = [];
     this._taauMotionReq = false;
-    this._preSkinMotionReq = false;
     this._prevInstanceBuf = null;
     this._prevInstanceBytes = 0;
     this.stats = { decals: 0, areaLights: 0, reflectionProbes: 0, xegtao: 0, froxelFog: 0, taau: 0, dof: 0, style: 0, autoExposure: 0, motion: 0 };
+  }
+
+  /** Single shared `PreSkinSystem` owned by renderer (eliminates duplicate pre-skin instances). */
+  get preSkinSystem() { return this.host.getRenderer?.()?._preSkin ?? null; }
+
+  /** Single shared `MotionVectorPass` owned by renderer when requested by TAAU or preSkin. */
+  get motionPass() {
+    const r = this.host.getRenderer?.();
+    return (this._taauMotionReq || r?._preSkinMotionReq) ? (r?._motionPass ?? null) : null;
   }
 
   get hasPostEffects() {
@@ -101,27 +87,15 @@ export class Phase3Extension {
     );
   }
 
-  _setMotionReq(slot, want) {
-    const key = slot === 'taau' ? '_taauMotionReq' : '_preSkinMotionReq';
-    if (this[key] === want) return;
-    this[key] = want;
+  _setMotionReq(_slot, want) {
+    if (this._taauMotionReq === want) return;
+    this._taauMotionReq = want;
     this.host.requestMotionVectors(want);
   }
 
-  async _syncMotionPass(device, targets) {
-    const need = Boolean(this._taauMotionReq || this._preSkinMotionReq);
-    if (!need) {
-      if (this.motionPass) { try { this.motionPass.destroy?.(); } catch { /* gone */ } this.motionPass = null; }
-      if (this._prevInstanceBuf) { try { this._prevInstanceBuf.destroy?.(); } catch { /* gone */ } this._prevInstanceBuf = null; this._prevInstanceBytes = 0; }
-      return;
-    }
-    if (!this.motionPass && targets?.mainSceneBindGroupLayout) {
-      const { MotionVectorPass } = await import('./pre-skin.mjs');
-      if (this.host.getDevice() !== device) return;
-      if (!this.motionPass && (this._taauMotionReq || this._preSkinMotionReq)) {
-        this.motionPass = new MotionVectorPass(device, targets.mainSceneBindGroupLayout, MOTION_VB_LAYOUT);
-      }
-    }
+  async _syncMotionPass() {
+    const r = this.host.getRenderer?.();
+    if (this._taauMotionReq && r?._motionPassLoading) await r._motionPassLoading;
   }
 
   resetHistory() {
@@ -368,22 +342,11 @@ export class Phase3Extension {
     }
 
     if (name === 'preSkin') {
-      this.preSkinSystem?.destroy?.(); this.preSkinSystem = null;
-      if (!arg) {
-        this._setMotionReq('preSkin', false);
-        await this._syncMotionPass(device, targets);
-        this._updateNeedsHdr();
-        this.host.onExtTargetsChanged?.(false);
-        return null;
-      }
-      const { PreSkinSystem } = await import('./pre-skin.mjs');
-      if (this.host.getDevice() !== device) return null;
-      this.preSkinSystem = new PreSkinSystem(device);
-      this._setMotionReq('preSkin', true);
-      await this._syncMotionPass(device, targets);
+      const r = this.host.getRenderer?.();
+      const ps = r ? await r.setPreSkin(arg) : null;
+      if (arg && r?._motionPassLoading) await r._motionPassLoading;
       this._updateNeedsHdr();
-      this.host.onExtTargetsChanged?.(true);
-      return { preSkinSystem: this.preSkinSystem, motionPass: this.motionPass };
+      return arg ? { preSkinSystem: ps, motionPass: this.motionPass } : null;
     }
 
     if (name === 'pathTrace') {
@@ -411,11 +374,15 @@ export class Phase3Extension {
   motionCtx(renderer, ctx) {
     const targets = this.host.getTargets();
     const world = this.host.getWorld();
+    const dv = targets.resolvedDepthView ?? targets.depthView;
+    const depthFormat = dv === renderer?._rt?.dv && renderer?._stencilActive ? 'depth24plus-stencil8' : 'depth32float';
     return {
       frameMatBg: targets.mainSceneBindGroup,
-      depthView: targets.resolvedDepthView ?? targets.depthView,
+      depthView: dv,
+      depthFormat,
       motionView: targets.motionView,
       prevInstanceBuf: renderer?._preSkin?.prevInstanceBuf ?? this.preSkinSystem?.prevInstanceBuf ?? this._prevInstanceBuf ?? null,
+      preSkin: renderer?._preSkinActive ? renderer._preSkin : (this.preSkinSystem ?? null),
       world,
       time: ctx.time,
       jitterX: renderer?._taauJitter?.ndcX ?? 0,
@@ -621,16 +588,13 @@ export class Phase3Extension {
 
   destroy() {
     this._setMotionReq('taau', false);
-    this._setMotionReq('preSkin', false);
     try { this.state.pathTracer?.packedScene?.destroy?.(); } catch { /* gone */ }
     for (const k of Object.keys(this.state)) {
       try { this.state[k]?.destroy?.(); } catch { /* gone */ }
       this.state[k] = null;
     }
-    try { this.preSkinSystem?.destroy?.(); } catch { /* gone */ }
-    try { this.motionPass?.destroy?.(); } catch { /* gone */ }
     try { this._prevInstanceBuf?.destroy?.(); } catch { /* gone */ }
-    this.preSkinSystem = this.motionPass = this._prevInstanceBuf = null;
+    this._prevInstanceBuf = null;
     this._prevInstanceBytes = 0;
     this.needsHdr = false;
   }

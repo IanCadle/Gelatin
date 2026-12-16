@@ -708,22 +708,69 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         });
       }
 
-      if (mesh.joints && mesh.joints.length >= vertexCount * 4) {
-        const jnt = mesh.joints instanceof Uint16Array ? mesh.joints : Uint16Array.from(mesh.joints);
-        attributes.JOINTS_0 = builder.addAccessor(jnt, {
-          componentType: COMPONENT_TYPES.UNSIGNED_SHORT,
-          type: 'VEC4',
-          target: TARGET_ARRAY_BUFFER,
-        });
-      }
-
-      if (mesh.weights && mesh.weights.length >= vertexCount * 4) {
-        const wgt = mesh.weights instanceof Float32Array ? mesh.weights : new Float32Array(mesh.weights);
-        attributes.WEIGHTS_0 = builder.addAccessor(wgt, {
-          componentType: COMPONENT_TYPES.FLOAT,
-          type: 'VEC4',
-          target: TARGET_ARRAY_BUFFER,
-        });
+      if (mesh.skinOffsets && mesh.skinJointIds && mesh.skinJointWeights && mesh.skinOffsets.length >= vertexCount + 1) {
+        const offs = mesh.skinOffsets, jIds = mesh.skinJointIds, jWgts = mesh.skinJointWeights;
+        let maxInf = 0;
+        for (let v = 0; v < vertexCount; v++) {
+          const n = offs[v + 1] - offs[v];
+          if (n > maxInf) maxInf = n;
+        }
+        const numSets = Math.max(1, Math.ceil(maxInf / 4));
+        const jSets = Array.from({ length: numSets }, () => new Uint16Array(vertexCount * 4));
+        const wSets = Array.from({ length: numSets }, () => new Float32Array(vertexCount * 4));
+        const vPairs = [];
+        for (let v = 0; v < vertexCount; v++) {
+          vPairs.length = 0;
+          let sum = 0;
+          for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
+            const w = jWgts[k];
+            if (Number.isFinite(w) && w > 0) {
+              vPairs.push([Math.max(0, jIds[k] | 0), w]);
+              sum += w;
+            }
+          }
+          if (sum <= 0) {
+            jSets[0][v * 4] = 0;
+            wSets[0][v * 4] = 1;
+            continue;
+          }
+          vPairs.sort((a, b) => b[1] - a[1]);
+          const invSum = 1 / sum;
+          for (let i = 0; i < vPairs.length; i++) {
+            const s = i >> 2, c = i & 3;
+            jSets[s][v * 4 + c] = vPairs[i][0];
+            wSets[s][v * 4 + c] = vPairs[i][1] * invSum;
+          }
+        }
+        for (let s = 0; s < numSets; s++) {
+          attributes[`JOINTS_${s}`] = builder.addAccessor(jSets[s], {
+            componentType: COMPONENT_TYPES.UNSIGNED_SHORT,
+            type: 'VEC4',
+            target: TARGET_ARRAY_BUFFER,
+          });
+          attributes[`WEIGHTS_${s}`] = builder.addAccessor(wSets[s], {
+            componentType: COMPONENT_TYPES.FLOAT,
+            type: 'VEC4',
+            target: TARGET_ARRAY_BUFFER,
+          });
+        }
+      } else {
+        if (mesh.joints && mesh.joints.length >= vertexCount * 4) {
+          const jnt = mesh.joints instanceof Uint16Array ? mesh.joints : Uint16Array.from(mesh.joints);
+          attributes.JOINTS_0 = builder.addAccessor(jnt, {
+            componentType: COMPONENT_TYPES.UNSIGNED_SHORT,
+            type: 'VEC4',
+            target: TARGET_ARRAY_BUFFER,
+          });
+        }
+        if (mesh.weights && mesh.weights.length >= vertexCount * 4) {
+          const wgt = mesh.weights instanceof Float32Array ? mesh.weights : new Float32Array(mesh.weights);
+          attributes.WEIGHTS_0 = builder.addAccessor(wgt, {
+            componentType: COMPONENT_TYPES.FLOAT,
+            type: 'VEC4',
+            target: TARGET_ARRAY_BUFFER,
+          });
+        }
       }
 
       let indicesAccessor;
@@ -750,7 +797,30 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         }
       }
 
-      const rawTargets = mesh.morphTargets?.length > 0 ? mesh.morphTargets : null;
+      let rawTargets = mesh.morphTargets?.length > 0 ? mesh.morphTargets : null;
+      if (!rawTargets && mesh.morphOffsets && mesh.morphTargetIds && mesh.morphPosDeltas && mesh.morphOffsets.length >= vertexCount + 1) {
+        const offs = mesh.morphOffsets, tIds = mesh.morphTargetIds, pD = mesh.morphPosDeltas, nD = mesh.morphNormDeltas;
+        let maxT = (mesh.morphWeights?.length ?? 0) - 1;
+        for (let k = 0; k < tIds.length; k++) if (tIds[k] > maxT) maxT = tIds[k];
+        if (maxT >= 0) {
+          rawTargets = Array.from({ length: maxT + 1 }, () => ({
+            positions: new Float32Array(vertexCount * 3),
+            ...(nD ? { normals: new Float32Array(vertexCount * 3) } : {}),
+          }));
+          for (let v = 0; v < vertexCount; v++) {
+            const vo = v * 3;
+            for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
+              const t = rawTargets[tIds[k]];
+              if (!t) continue;
+              const ko = k * 3;
+              t.positions[vo] += pD[ko]; t.positions[vo + 1] += pD[ko + 1]; t.positions[vo + 2] += pD[ko + 2];
+              if (nD && t.normals) {
+                t.normals[vo] += nD[ko]; t.normals[vo + 1] += nD[ko + 1]; t.normals[vo + 2] += nD[ko + 2];
+              }
+            }
+          }
+        }
+      }
       let targets = null;
       if (rawTargets) {
         targets = rawTargets.map((t) => {
@@ -894,7 +964,7 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       if (!inputSkins.includes(ref)) inputSkins.push(ref);
       return inputSkins.indexOf(ref);
     }
-    return obj.mesh.joints && inputSkins.length === 1 ? 0 : undefined;
+    return (obj.mesh.joints || obj.mesh.skinOffsets) && inputSkins.length === 1 ? 0 : undefined;
   }
 
   // A node of its own for one object. `local` replaces the object's placement when it gets a parent.

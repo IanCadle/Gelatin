@@ -5,7 +5,7 @@
  * `attributes` (`[curvature, cavityAO, windFactor, thickness]`).
  */
 
-import type { Bounds, GearMeta, MeshData, MorphTarget, NumericArray, SourceTag, Vec2, Vec3, Vec3Input } from './core.js';
+import type { Bounds, GearMeta, MeshData, MeshGroup, MorphTarget, NumericArray, SourceTag, Vec2, Vec3, Vec3Input } from './core.js';
 
 export type Point2D = readonly [number, number] | readonly number[] | { x?: number; r?: number; y?: number };
 export type UvMode = 'unit' | 'metric';
@@ -184,9 +184,19 @@ export interface BuildMeshDataOptions {
   indices?: NumericArray | null;
   uvs1?: NumericArray | null;
   colors?: NumericArray | null;
+  tangents?: NumericArray | null;
   joints?: NumericArray | null;
   weights?: NumericArray | null;
+  skinOffsets?: NumericArray | null;
+  skinJointIds?: NumericArray | null;
+  skinJointWeights?: NumericArray | null;
   morphTargets?: MorphTarget[];
+  morphWeights?: NumericArray | null;
+  morphOffsets?: NumericArray | null;
+  morphTargetIds?: NumericArray | null;
+  morphPosDeltas?: NumericArray | null;
+  morphNormDeltas?: NumericArray | null;
+  groups?: readonly MeshGroup[];
   computeDerivatives?: boolean;
   sourceTag?: SourceTag;
 }

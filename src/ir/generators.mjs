@@ -14,7 +14,7 @@ import { SDF_MESH_OPTS } from '../geom/sdf-mesh.mjs';
 import { sdfFromOps } from '../geom/sdf-ops.mjs';
 import { TERRAIN_OPTS } from '../geom/terrain.mjs';
 import { TEXT3D_OPTS } from '../geom/text3d.mjs';
-import { didYouMean, stableStringify } from '../core/index.mjs';
+import { computeBounds, didYouMean, mat4, normalizeTransform, stableStringify } from '../core/index.mjs';
 import { meshProblems } from './mesh-check.mjs';
 
 /** Largest values one entry may ask for. They keep a single object from stalling or exhausting the process. */
@@ -221,29 +221,147 @@ const GENERATORS = {
     },
   },
   raw: {
-    keys: ['positions', 'normals', 'uvs', 'attributes', 'indices', 'computeDerivatives'],
+    keys: [
+      'positions', 'normals', 'uvs', 'uvs1', 'colors', 'attributes', 'indices', 'computeDerivatives',
+      'joints', 'skinIndices', 'weights', 'skinWeights', 'morphTargets', 'tangents', 'groups',
+      'skinOffsets', 'skinJointIds', 'skinJointWeights',
+      'morphOffsets', 'morphTargetIds', 'morphPosDeltas', 'morphNormDeltas',
+    ],
     lengths: { positions: L.maxRawFloats, indices: L.maxRawFloats },
     work: ({ positions, indices }) => count(indices) || count(positions),
-    build: (p) => raw(p),
+    build: (p) => {
+      const {
+        positions, normals, uvs, attributes, indices, computeDerivatives,
+        uvs1, colors, joints, skinIndices, weights, skinWeights, morphTargets, tangents, groups,
+        skinOffsets, skinJointIds, skinJointWeights,
+        morphOffsets, morphTargetIds, morphPosDeltas, morphNormDeltas,
+      } = p;
+      const mesh = raw({ positions, normals, uvs, attributes, indices, computeDerivatives });
+      const toF32 = (v) => (v instanceof Float32Array ? v : new Float32Array(v));
+      const toU32 = (v) => (v instanceof Uint32Array ? v : new Uint32Array(v));
+      const j = joints ?? skinIndices, w = weights ?? skinWeights;
+      if (j != null) mesh.joints = j instanceof Uint16Array || j instanceof Uint8Array ? j : new Uint16Array(j);
+      if (w != null) mesh.weights = toF32(w);
+      if (uvs1 != null) mesh.uvs1 = toF32(uvs1);
+      if (colors != null) mesh.colors = toF32(colors);
+      if (tangents != null) mesh.tangents = toF32(tangents);
+      if (morphTargets != null) {
+        mesh.morphTargets = morphTargets.map((t) => ({
+          ...t,
+          ...(t?.positions ? { positions: toF32(t.positions) } : null),
+          ...(t?.normals ? { normals: toF32(t.normals) } : null),
+          ...(t?.tangents ? { tangents: toF32(t.tangents) } : null),
+        }));
+      }
+      if (groups != null) mesh.groups = groups;
+      if (skinOffsets != null) mesh.skinOffsets = toU32(skinOffsets);
+      if (skinJointIds != null) mesh.skinJointIds = toU32(skinJointIds);
+      if (skinJointWeights != null) mesh.skinJointWeights = toF32(skinJointWeights);
+      if (morphOffsets != null) mesh.morphOffsets = toU32(morphOffsets);
+      if (morphTargetIds != null) mesh.morphTargetIds = toU32(morphTargetIds);
+      if (morphPosDeltas != null) mesh.morphPosDeltas = toF32(morphPosDeltas);
+      if (morphNormDeltas != null) mesh.morphNormDeltas = toF32(morphNormDeltas);
+      return mesh;
+    },
   },
 };
 
-export const CANONICAL_GENERATORS = Object.freeze(Object.keys(GENERATORS));
+export const CANONICAL_GENERATORS = /* @__PURE__ */ Object.freeze(Object.keys(GENERATORS));
 
-const NAMES = new Map([
+const NAMES = /* @__PURE__ */ new Map([
   ...CANONICAL_GENERATORS.map((name) => [name.toLowerCase(), name]),
   ['box', 'bevelBox'], ['primitive', 'bevelBox'], ['gear', 'involuteGear'],
   ['hull', 'convexHull3D'], ['sdf', 'sdfMesh'], ['terrain', 'terrainMesh'], ['text', 'text3D'],
 ]);
 
-/** The built-in generator that `name` means, or null. */
+const CUSTOM_GENERATORS = /* @__PURE__ */ new Map();
+const CUSTOM_NAMES = /* @__PURE__ */ new Map();
+
+function getSpec(name) {
+  const canon = resolveGeneratorName(name);
+  return canon ? (GENERATORS[canon] ?? CUSTOM_GENERATORS.get(canon) ?? null) : null;
+}
+
+function purgeCacheFor(name) {
+  const prefix = `${name}{`;
+  for (const [k, v] of cache) {
+    if (k.startsWith(prefix) || k.startsWith(`${name}[`)) {
+      cache.delete(k);
+      cacheCost -= v.cost;
+    }
+  }
+}
+
+/**
+ * Register a custom IR generator (explicit call only; zero import-time side effects).
+ * `spec.build(params, ctx)` may return either a single `MeshData` or a multi-object/skinned bundle
+ * `{ objects: [{ idSuffix?, mesh, material?, skeleton?, morphWeights?, transform? }] }`.
+ */
+export function registerGenerator(name, spec) {
+  if (typeof name !== 'string' || !name.trim()) {
+    throw new TypeError('[Gelatin] registerGenerator: name must be a non-empty string.');
+  }
+  const canon = name.trim(), lower = canon.toLowerCase();
+  if (NAMES.has(lower)) {
+    throw new Error(`[Gelatin] registerGenerator: cannot overwrite built-in generator "${NAMES.get(lower)}".`);
+  }
+  if (!spec || typeof spec !== 'object' || typeof spec.build !== 'function') {
+    throw new TypeError(`[Gelatin] registerGenerator("${canon}"): spec must be an object with a build(params) function.`);
+  }
+  if (hasGenerator(canon)) unregisterGenerator(canon);
+  const entry = {
+    keys: Array.isArray(spec.keys) ? [...spec.keys] : null,
+    aliases: spec.aliases && typeof spec.aliases === 'object' ? { ...spec.aliases } : {},
+    size: Array.isArray(spec.size) ? [...spec.size] : null,
+    caps: spec.caps && typeof spec.caps === 'object' ? { ...spec.caps } : {},
+    lengths: spec.lengths && typeof spec.lengths === 'object' ? { ...spec.lengths } : {},
+    work: typeof spec.work === 'function' ? spec.work : () => 1000,
+    build: spec.build,
+    cacheable: spec.cacheable !== false,
+    nameAliases: Array.isArray(spec.nameAliases) ? spec.nameAliases.map((a) => String(a).trim().toLowerCase()).filter(Boolean) : [],
+  };
+  CUSTOM_GENERATORS.set(canon, entry);
+  CUSTOM_NAMES.set(lower, canon);
+  for (const alias of entry.nameAliases) {
+    if (!NAMES.has(alias)) CUSTOM_NAMES.set(alias, canon);
+  }
+  purgeCacheFor(canon);
+  return canon;
+}
+
+/** Remove a previously registered custom IR generator. Returns `true` if removed, `false` if not registered. */
+export function unregisterGenerator(name) {
+  if (typeof name !== 'string' || !name.trim()) {
+    throw new TypeError('[Gelatin] unregisterGenerator: name must be a non-empty string.');
+  }
+  const lower = name.trim().toLowerCase();
+  const canon = CUSTOM_NAMES.get(lower);
+  if (!canon) return false;
+  const spec = CUSTOM_GENERATORS.get(canon);
+  CUSTOM_GENERATORS.delete(canon);
+  CUSTOM_NAMES.delete(canon.toLowerCase());
+  for (const alias of spec?.nameAliases ?? []) {
+    if (CUSTOM_NAMES.get(alias) === canon) CUSTOM_NAMES.delete(alias);
+  }
+  purgeCacheFor(canon);
+  return true;
+}
+
+/** True when `name` matches either a built-in or registered custom IR generator. */
+export function hasGenerator(name) {
+  return resolveGeneratorName(name) !== null;
+}
+
+/** The built-in or registered generator that `name` means, or null. */
 export function resolveGeneratorName(name) {
-  return (typeof name === 'string' && NAMES.get(name.trim().toLowerCase())) || null;
+  if (typeof name !== 'string') return null;
+  const lower = name.trim().toLowerCase();
+  return NAMES.get(lower) || CUSTOM_NAMES.get(lower) || null;
 }
 
 /** Which real parameters a document key sets, as [name, value] pairs: aliases and `size` are translated here. */
 export function paramTargets(generator, key, value) {
-  const spec = GENERATORS[resolveGeneratorName(generator)];
+  const spec = getSpec(generator);
   if (!spec) return [[key, value]];
   if (key === 'size' && spec.size) {
     const list = Array.isArray(value) ? value : spec.size.map(() => value);
@@ -264,11 +382,11 @@ export function spanParams({ generator, params }, [width, height, length]) {
 
 /** Is this a parameter of the generator, under its own name or another? */
 export const takesParam = (generator, key) => {
-  const spec = GENERATORS[resolveGeneratorName(generator)];
-  return Boolean(spec && (spec.keys.includes(key) || Object.hasOwn(spec.aliases ?? {}, key)));
+  const spec = getSpec(generator);
+  return Boolean(spec && ((spec.keys && spec.keys.includes(key)) || Object.hasOwn(spec.aliases ?? {}, key)));
 };
 
-export const takesSize = (generator) => Boolean(GENERATORS[resolveGeneratorName(generator)]?.size);
+export const takesSize = (generator) => Boolean(getSpec(generator)?.size);
 
 const limitError = (message) => Object.assign(new RangeError(message), { code: 'BUDGET_PARAM_EXCEEDED' });
 
@@ -291,7 +409,7 @@ function checkLimits(spec, params) {
 function recipe(entry) {
   const name = resolveGeneratorName(entry.generator);
   const { lateralShift, ...params } = entry.params;
-  return { name, spec: GENERATORS[name], params };
+  return { name, spec: name ? (GENERATORS[name] ?? CUSTOM_GENERATORS.get(name) ?? null) : null, params };
 }
 
 /** Rough cost of an entry, in microseconds. Zero when the build would be refused straight away. */
@@ -317,19 +435,69 @@ export function geometryKey(entry) {
   return stableStringify([resolveGeneratorName(entry.generator) ?? entry.generator, entry.version, entry.params, entry.size]);
 }
 
+function buildBundleProxy(bundle) {
+  const objs = bundle.objects;
+  if (!Array.isArray(objs) || objs.length === 0) {
+    throw Object.assign(new TypeError('generator bundle must have a non-empty "objects" array'), { code: 'GENERATOR_ERROR' });
+  }
+  const problems = [];
+  let totalVerts = 0, totalIdx = 0;
+  for (let k = 0; k < objs.length; k++) {
+    const sub = objs[k];
+    if (!sub?.mesh?.positions) {
+      throw Object.assign(new TypeError(`bundle objects[${k}] must include a valid "mesh"`), { code: 'GENERATOR_ERROR' });
+    }
+    if (!sub.mesh.bounds) sub.mesh.bounds = computeBounds(sub.mesh.positions);
+    const subProbs = meshProblems(sub.mesh);
+    const tag = sub.idSuffix ? ` (${sub.idSuffix})` : objs.length > 1 ? ` (part ${k})` : '';
+    for (const p of subProbs) problems.push(tag ? { ...p, message: `${p.message}${tag}` } : p);
+    totalVerts += Math.floor(sub.mesh.positions.length / 3);
+    totalIdx += sub.mesh.indices ? sub.mesh.indices.length : Math.floor(sub.mesh.positions.length / 3);
+  }
+  const positions = new Float32Array(totalVerts * 3);
+  const indices = new Uint32Array(totalIdx);
+  let vOff = 0, iOff = 0;
+  for (let k = 0; k < objs.length; k++) {
+    const sub = objs[k], srcP = sub.mesh.positions, vc = Math.floor(srcP.length / 3);
+    const m = sub.transform ? normalizeTransform(sub.transform).matrix : null;
+    if (m) {
+      for (let v = 0; v < vc; v++) {
+        const px = srcP[v * 3], py = srcP[v * 3 + 1], pz = srcP[v * 3 + 2], o = (vOff + v) * 3;
+        positions[o] = m[0] * px + m[4] * py + m[8] * pz + m[12];
+        positions[o + 1] = m[1] * px + m[5] * py + m[9] * pz + m[13];
+        positions[o + 2] = m[2] * px + m[6] * py + m[10] * pz + m[14];
+      }
+    } else {
+      positions.set(srcP.subarray(0, vc * 3), vOff * 3);
+    }
+    const srcI = sub.mesh.indices;
+    if (srcI) {
+      for (let t = 0; t < srcI.length; t++) indices[iOff + t] = srcI[t] + vOff;
+      iOff += srcI.length;
+    } else {
+      for (let v = 0; v < vc; v++) indices[iOff + v] = v + vOff;
+      iOff += vc;
+    }
+    vOff += vc;
+  }
+  const mesh = { positions, indices, bounds: computeBounds(positions), vertexCount: totalVerts, indexCount: totalIdx, __bundle: bundle };
+  return { mesh, bundle, problems };
+}
+
 /**
- * Build the mesh of one entry. Returns { mesh, problems }, shared between callers: treat the mesh as read-only.
- * Throws an Error with `code` and `fixHint` when the entry cannot be built.
+ * Build the mesh (or multi-object bundle proxy) of one entry. Returns { mesh, bundle?, problems }, shared between callers:
+ * treat the mesh as read-only. Throws an Error with `code` and `fixHint` when the entry cannot be built.
  */
 export function buildEntryMesh(entry) {
   const { name, spec, params } = recipe(entry);
   if (!spec) {
-    throw Object.assign(new Error(`unknown generator "${entry.generator}".${didYouMean(entry.generator, CANONICAL_GENERATORS)}`), {
+    const all = [...CANONICAL_GENERATORS, ...CUSTOM_GENERATORS.keys()];
+    throw Object.assign(new Error(`unknown generator "${entry.generator}".${didYouMean(entry.generator, all)}`), {
       code: 'IR_UNKNOWN_GENERATOR',
-      fixHint: `Use one of: ${CANONICAL_GENERATORS.join(', ')}`,
+      fixHint: `Use one of: ${all.join(', ')} — or register a custom generator with registerGenerator(name, spec).`,
     });
   }
-  const cacheable = !Object.values(params).some((v) => typeof v === 'function');
+  const cacheable = spec.cacheable !== false && !Object.values(params).some((v) => typeof v === 'function');
   const key = cacheable ? name + stableStringify(params) : null;
   const hit = cache.get(key);
   if (hit) {
@@ -337,23 +505,27 @@ export function buildEntryMesh(entry) {
     cache.set(key, hit);
     return hit.built;
   }
-  let mesh;
+  let result;
   try {
     checkLimits(spec, params);
-    for (const k of Object.keys(params)) {
-      if (!spec.keys.includes(k)) {
-        throw Object.assign(new TypeError(`unknown parameter "${k}".${didYouMean(k, spec.keys)}`), { code: 'IR_UNKNOWN_PARAM' });
+    if (spec.keys) {
+      for (const k of Object.keys(params)) {
+        if (!spec.keys.includes(k)) {
+          throw Object.assign(new TypeError(`unknown parameter "${k}".${didYouMean(k, spec.keys)}`), { code: 'IR_UNKNOWN_PARAM' });
+        }
       }
     }
-    mesh = spec.build(params);
+    result = spec.build(params, { entry });
   } catch (err) {
     err.code ??= 'GENERATOR_ERROR';
-    err.fixHint = `${name} takes: ${spec.keys.join(', ')}`;
+    err.fixHint ??= spec.keys ? `${name} takes: ${spec.keys.join(', ')}` : `Check parameters for generator "${name}"`;
     throw err;
   }
-  const built = { mesh, problems: meshProblems(mesh) };
-  if (cacheable) {
-    const cost = mesh.positions.length / 3 + key.length;
+  const built = result && typeof result === 'object' && Array.isArray(result.objects)
+    ? buildBundleProxy(result)
+    : { mesh: result, problems: meshProblems(result) };
+  if (cacheable && built.mesh?.positions) {
+    const cost = built.mesh.positions.length / 3 + key.length;
     if (cost <= CACHE_LIMIT) {
       cache.set(key, { built, cost });
       cacheCost += cost;

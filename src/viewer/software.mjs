@@ -85,9 +85,17 @@ function blendPixel(p, o, c, k, bl) {
   }
 }
 
+const SKIN_B = /* @__PURE__ */ new Float64Array(16);
+const skinMat = (sc, e) => {
+  const r = e.skin, l = sc?.skins, k = e.skinIndex ?? r;
+  const s = r && typeof r === 'object' ? r : l?.length ? (typeof k === 'string' ? l.find((x) => x && (x.id === k || x.name === k)) : l[k ?? 0]) : null;
+  const jm = s && (ArrayBuffer.isView(s) ? s : s.jointMatrices);
+  return jm?.length >= 16 ? jm : null;
+};
+
 /** Everything that moves one copy of a mesh to the screen. `copy` is an instance of a scatter layer, or null. */
-function placeVertices(item, copy, env, cam, time, height = 240) {
-  const { mesh } = item.entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, look = item.material;
+function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
+  const { entry } = item, { mesh } = entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, look = item.material;
   const m = copy?.matrix ?? (look.billboard && swPrimMod ? swPrimMod.buildBillboardMatrix(item, cam, null, height, BB_SCRATCH) : item.matrix);
   const count = Math.floor(pos.length / 3), need = (count + 4) * STRIDE; // four more for a triangle cut by the near plane
   if (SCRATCH_VERTS.length < need) SCRATCH_VERTS = new Float64Array(need);
@@ -97,10 +105,43 @@ function placeVertices(item, copy, env, cam, time, height = 240) {
   const c = Math.cos(look.uvRotation), s = Math.sin(look.uvRotation), [wx, wz] = env.windDir, sea = item.layer === 'water';
   const beat = time * Math.max(look.windFreq, 0.4) * (0.65 + 0.055 * env.windSpeed), gust = clamp(env.windSpeed * 0.11, 0.15, 2.5);
   const seed = copy ? copy.seed : (item.pickId & 1023) / 1024, windy = copy ? Math.max(look.wind, 0.14 * copy.bend) : look.wind;
+  const mw = copy ? null : (entry.morphWeights ?? mesh.morphWeights), mo = mw?.length && mesh.morphOffsets?.length > count && mesh.morphPosDeltas ? mesh.morphOffsets : null;
+  const mt = !mo && mw?.length && mesh.morphTargets?.length ? mesh.morphTargets : null, mtN = mt ? Math.min(mw.length, mt.length) : 0;
+  const jm = !copy && (mesh.skinOffsets || mesh.joints) ? skinMat(scene, entry) : null;
+  const so = jm && mesh.skinOffsets?.length > count && mesh.skinJointIds ? mesh.skinOffsets : null;
+  const jArr = so ? mesh.skinJointIds : jm && mesh.joints, wArr = so ? mesh.skinJointWeights : jm && mesh.weights;
+  const mp = mo && mesh.morphPosDeltas, mn = mo && mesh.morphNormDeltas, mti = mo && mesh.morphTargetIds;
   for (let i = 0, o = 0; i < count; i++, o += STRIDE) {
-    const px = pos[i * 3], py = pos[i * 3 + 1], pz = pos[i * 3 + 2];
+    const i3 = i * 3;
+    let px = pos[i3], py = pos[i3 + 1], pz = pos[i3 + 2], ax = nrm ? nrm[i3] : 0, ay = nrm ? nrm[i3 + 1] : 1, az = nrm ? nrm[i3 + 2] : 0;
+    if (mo) {
+      for (let k = mo[i], e = mo[i + 1]; k < e; k++) {
+        const w = mw[mti[k]] || 0, d = k * 3;
+        if (!w) continue;
+        px += mp[d] * w; py += mp[d + 1] * w; pz += mp[d + 2] * w;
+        if (mn) { ax += mn[d] * w; ay += mn[d + 1] * w; az += mn[d + 2] * w; }
+      }
+    } else for (let t = 0; t < mtN; t++) {
+      const w = mw[t], tp = w && mt[t]?.positions, tn = w && mt[t]?.normals;
+      if (tp) { px += tp[i3] * w; py += tp[i3 + 1] * w; pz += tp[i3 + 2] * w; }
+      if (tn) { ax += tn[i3] * w; ay += tn[i3 + 1] * w; az += tn[i3 + 2] * w; }
+    }
+    if (jArr) {
+      SKIN_B.fill(0);
+      let sw = 0;
+      for (let k = so ? so[i] : i * 4, e = so ? so[i + 1] : k + 4, k0 = k; k < e; k++) {
+        const w = wArr ? wArr[k] : +(k === k0), j = jArr[k] * 16;
+        if (!w || j + 15 >= jm.length) continue;
+        sw += w;
+        for (let q = 0; q < 16; q++) SKIN_B[q] += jm[j + q] * w;
+      }
+      if (sw > 1e-6) {
+        const b = SKIN_B, sn = normalMatrix(b);
+        [px, py, pz] = [b[0] * px + b[4] * py + b[8] * pz + b[12], b[1] * px + b[5] * py + b[9] * pz + b[13], b[2] * px + b[6] * py + b[10] * pz + b[14]];
+        [ax, ay, az] = [sn[0] * ax + sn[3] * ay + sn[6] * az, sn[1] * ax + sn[4] * ay + sn[7] * az, sn[2] * ax + sn[5] * ay + sn[8] * az];
+      }
+    }
     let x = m[0] * px + m[4] * py + m[8] * pz + m[12], y = m[1] * px + m[5] * py + m[9] * pz + m[13], z = m[2] * px + m[6] * py + m[10] * pz + m[14];
-    const ax = nrm ? nrm[i * 3] : 0, ay = nrm ? nrm[i * 3 + 1] : 1, az = nrm ? nrm[i * 3 + 2] : 0;
     let nx = n[0] * ax + n[3] * ay + n[6] * az, ny = n[1] * ax + n[4] * ay + n[7] * az, nz = n[2] * ax + n[5] * ay + n[8] * az;
     const nl = Math.hypot(nx, ny, nz) || 1;
     nx /= nl; ny /= nl; nz /= nl;
@@ -320,7 +361,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
     if (topo === 'point-list') { swPrimMod?.drawSoftwarePoints(item, noDepth, { cam, isOrtho, nearZ, zSpan, width, height, mode, depth, nearest, pickIds, picture, stats, c, ingredient, blendPixel }); return; }
     const indices = indicesOf(mesh);
     if (!isFilled(topo)) return;
-    const placed = placeVertices(item, copy, env, cam, time, height), { data, count } = placed, mirrored = !item.material.billboard && isMirrored(copy?.matrix ?? item.matrix);
+    const placed = placeVertices(item, copy, env, cam, time, height, scene), { data, count } = placed, mirrored = !item.material.billboard && isMirrored(copy?.matrix ?? item.matrix);
     const total = Math.floor((mesh.indexCount ?? indices.length) / 3);
     stats.trianglesSubmitted += total;
     for (let t = 0, b3 = 0; t < total; t++, b3 += 3) {

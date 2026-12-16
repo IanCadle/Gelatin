@@ -139,7 +139,7 @@ export class LiveScene {
     const m = e.source, b = computeBounds(m.positions);
     e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
     e.targets = m.morphTargets ?? [];
-    e.deforms = Boolean(m.joints || e.targets.length);
+    e.deforms = Boolean(m.joints || m.skinOffsets || e.targets.length || m.morphOffsets);
     // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
     const n = e.vertices = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
     let top = 0;
@@ -298,7 +298,7 @@ export class LiveScene {
   skinFor(o, mesh) {
     const list = this.scene.skins ?? [], ref = o.skin;
     if (ref && typeof ref === 'object') return ref;
-    if (!mesh.source.joints) return this.restSkin;
+    if (!mesh.source.joints && !mesh.source.skinOffsets) return this.restSkin;
     const want = o.skinIndex ?? ref, skin = typeof want === 'string' ? list.find((s) => s?.id === want || s?.name === want) : list[want ?? 0];
     if (!skin && want != null) refuse(`Object "${o.id}" uses skin "${want}", which the scene does not have; it keeps its rest pose.`);
     return skin ?? this.restSkin;
@@ -533,7 +533,7 @@ export class LiveScene {
   }
 
   setMorph(r, weights) {
-    if (!r.mesh.targets.length) return refuse(`Object "${r.id}" has no morph targets.`);
+    if (!r.mesh.targets.length && !r.mesh.source?.morphOffsets) return refuse(`Object "${r.id}" has no morph targets.`);
     if (!weights?.length || !Array.prototype.every.call(weights, Number.isFinite)) return refuse(`updateMorphWeights("${r.id}") needs a list of finite numbers, one for each morph target.`);
     r.obj.morphWeights = Array.from(weights);
     this.morphed(r);

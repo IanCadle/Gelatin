@@ -594,7 +594,13 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   }
 
   if (includeStructs) {
-    if (inputMode === 'struct') sections.push(FIELD_INPUT_STRUCT);
+    if (inputMode === 'struct') {
+      let extraIn = '';
+      for (const [k, gt] of [['tangent', 'vec4'], ['uv1', 'vec2'], ['localPos', 'vec3']]) {
+        if (graph.usedInputs.has(k)) extraIn += `  ${gt} ${k};\n`;
+      }
+      sections.push(extraIn ? FIELD_INPUT_STRUCT.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT);
+    }
     if (graph.isMaterial) {
       const matFields = graph.rootEntries
         .map((r) => `  ${GLSL_TYPE[r.expr.type]} ${r.name};`)

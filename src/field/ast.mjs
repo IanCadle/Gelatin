@@ -36,6 +36,9 @@ export const INPUT_TYPES = /* @__PURE__ */ Object.freeze({
   thickness: 'f32',
   viewDir: 'vec3',
   cameraPos: 'vec3',
+  tangent: 'vec4',
+  uv1: 'vec2',
+  localPos: 'vec3',
 });
 
 const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
@@ -589,6 +592,10 @@ export const cavity = /* @__PURE__ */ input('cavity', 'f32');
 export const thickness = /* @__PURE__ */ input('thickness', 'f32');
 export const viewDir = /* @__PURE__ */ input('viewDir', 'vec3');
 export const cameraPos = /* @__PURE__ */ input('cameraPos', 'vec3');
+export const tangent = /* @__PURE__ */ input('tangent', 'vec4');
+export const worldTan = tangent;
+export const uv1 = /* @__PURE__ */ input('uv1', 'vec2');
+export const localPos = /* @__PURE__ */ input('localPos', 'vec3');
 
 export function tag(expr, label, file = null, line = null) {
   return asExpr(expr).tag(label, file, line);
@@ -933,11 +940,16 @@ export const OPTIONAL_MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
   ao: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
   sheen: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
   transmission: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
+  clearcoatRoughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.15) },
+  specular: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
+  sheenColor: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 0.0]) },
+  sheenRoughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.5) },
+  sss: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
 });
 
 // Other words people use for a channel.
 const CHANNEL_SUGGESTIONS = {
-  emission: 'emissive', emissiveColor: 'emissive', metal: 'metallic', specular: 'roughness',
+  emission: 'emissive', emissiveColor: 'emissive', metal: 'metallic',
   bump: 'height', displacement: 'height', coat: 'clearcoat',
 };
 
@@ -962,9 +974,9 @@ export function normalizeMaterialChannels(raw) {
       if (ch === 'color' && out[ch].op === 'const') warnAboveWhite(out[ch].value, val, 'defineMaterial color');
     } else out[ch] = ensureFloat(val, `material.${ch}`);
   }
-  for (const [ch] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
+  for (const [ch, spec] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
     const val = raw[ch];
-    if (val != null) out[ch] = ensureFloat(val, `material.${ch}`);
+    if (val != null) out[ch] = spec.type === 'vec3' ? color(val) : ensureFloat(val, `material.${ch}`);
   }
   return out;
 }
@@ -1535,6 +1547,12 @@ export function createBuilderContext() {
     get yz() { return pos.yz; },
     get xyz() { return pos.xyz; },
   };
+  Object.defineProperties(ctx, {
+    tangent: { value: tangent },
+    worldTan: { value: worldTan },
+    uv1: { value: uv1 },
+    localPos: { value: localPos },
+  });
   return ctx;
 }
 

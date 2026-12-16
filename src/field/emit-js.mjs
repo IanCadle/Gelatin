@@ -776,6 +776,9 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('thickness')) lines.push('const _thickness = 1;');
     if (graph.usedInputs.has('viewDir')) lines.push('const _viewDir = [0, 0, 1];');
     if (graph.usedInputs.has('cameraPos')) lines.push('const _cameraPos = [0, 0, 0];');
+    if (graph.usedInputs.has('tangent')) lines.push('const _tangent = [1, 0, 0, 1];');
+    if (graph.usedInputs.has('uv1')) lines.push('const _uv1 = [0, 0];');
+    if (graph.usedInputs.has('localPos')) lines.push('const _localPos = [x, y, z];');
     if (graph.usedUniforms.size > 0) {
       lines.push('const _um = null;');
       lines.push('const _u = null;');
@@ -791,6 +794,9 @@ export function emitJS(exprOrMaterial, opts = {}) {
     if (graph.usedInputs.has('thickness')) lines.push('const _thickness = c.thickness !== undefined ? c.thickness : 1;');
     if (graph.usedInputs.has('viewDir')) lines.push('const _viewDir = c.viewDir || [0, 0, 1];');
     if (graph.usedInputs.has('cameraPos')) lines.push('const _cameraPos = c.cameraPos || [0, 0, 0];');
+    if (graph.usedInputs.has('tangent')) lines.push('const _tangent = c.tangent || c.worldTan || [1, 0, 0, 1];');
+    if (graph.usedInputs.has('uv1')) lines.push('const _uv1 = c.uv1 || c.uv || [0, 0];');
+    if (graph.usedInputs.has('localPos')) lines.push('const _localPos = c.localPos || c.pos || c.position || [0, 0, 0];');
     if (graph.usedUniforms.size > 0) {
       lines.push('const _um = c.uniforms || null;');
       lines.push('const _u = c;');
@@ -877,6 +883,9 @@ export function evalGraphCpu(graph, ctx) {
     thickness: c.thickness !== undefined ? c.thickness : 1,
     viewDir: c.viewDir || [0, 0, 1],
     cameraPos: c.cameraPos || [0, 0, 0],
+    tangent: c.tangent || c.worldTan || [1, 0, 0, 1],
+    uv1: c.uv1 || c.uv || [0, 0],
+    localPos: c.localPos || c.pos || c.position || [0, 0, 0],
   };
 
   const vals = new Map();

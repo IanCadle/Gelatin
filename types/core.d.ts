@@ -118,8 +118,22 @@ export interface MeshData {
   joints?: Uint16Array | Uint8Array;
   /** Optional 4-joint weights per vertex summing to 1.0. */
   weights?: Float32Array;
+  /** Optional CSR per-vertex start offsets (`length = vertexCount + 1`) for variable-weight (>4) skinning. */
+  skinOffsets?: Uint32Array;
+  /** Optional CSR joint indices indexed by `[skinOffsets[v] .. skinOffsets[v + 1])`. */
+  skinJointIds?: Uint32Array;
+  /** Optional CSR joint weights aligned 1:1 with `skinJointIds`. */
+  skinJointWeights?: Float32Array;
   /** Optional morph target position/normal deltas. */
   morphTargets?: MorphTarget[];
+  /** Optional CSR per-vertex start offsets (`length = vertexCount + 1`) for sparse uncapped (>8) morph targets. */
+  morphOffsets?: Uint32Array;
+  /** Optional CSR morph target indices indexed by `[morphOffsets[v] .. morphOffsets[v + 1])`. */
+  morphTargetIds?: Uint32Array;
+  /** Optional CSR sparse morph position deltas (`3 * nnz` floats). */
+  morphPosDeltas?: Float32Array;
+  /** Optional CSR sparse morph normal deltas (`3 * nnz` floats). */
+  morphNormDeltas?: Float32Array;
   /** Optional per-point scalar size multipliers packed into `attr.w` for `point-list` primitives. */
   sizes?: Float32Array;
   /** Optional per-vertex xyzw tangents. */
@@ -164,6 +178,16 @@ export interface CompactScatterFlatOptions {
 
 /** Create a deterministic PRNG seeded by an integer, float, or string. */
 export declare function createPRNG(seed?: number | string): PRNG;
+/** 32-bit FNV-1a hash of a string (unsigned 32-bit integer). */
+export declare function hashString(str: string, seed?: number): number;
+/** Order-independent, counter-based deterministic sample in `[0, 1)` (FNV-1a mixing + Wellons `lowbias32`). */
+export declare function sampleKeyed(seed: number | string, feature: string | number, id: string | number, component?: number): number;
+/** Canonical deterministic JSON stringifier with sorted keys and O(N) TypedArray/ArrayBuffer/Map/Set support. */
+export declare function stableStringify(val: unknown, tagSpecial?: boolean): string;
+/** Deterministic 64-bit content hash (`g4h:<16-hex>`) of any JSON-compatible value (cyrb53 + MurmurHash3 fmix32). */
+export declare function canonicalJsonHash(obj: unknown): string;
+/** Deterministic 64-bit content hash (`g4b:<16-hex>`) of raw binary bytes (cyrb53 + MurmurHash3 fmix32). */
+export declare function canonicalBinaryHash(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): string;
 
 /** One sRGB channel (0..1) to linear light. */
 export declare function srgbToLinear(c: number): number;
@@ -380,6 +404,12 @@ export interface MaterialInput {
   /** Radians. */
   anisoAngle?: number;
   sss?: number;
+  /** Opt-in screen-space subsurface scattering (lazy stencil-masked MRT Jimenez diffuse blur). */
+  ssss?: boolean;
+  /** World-space SSSS blur kernel radius multiplier (metres). */
+  ssssRadius?: number;
+  /** SSSS blend strength in `[0, 1]`. */
+  ssssStrength?: number;
   wind?: number;
   windFreq?: number;
   /** Enable depth testing (default `true`; `false` renders in the overlay stage). */
@@ -527,6 +557,9 @@ export interface ResolvedMaterial {
   anisoMode: number;
   anisoAngle: number;
   sss: number;
+  ssss?: boolean;
+  ssssRadius?: number;
+  ssssStrength?: number;
   wind: number;
   windFreq: number;
   uniforms: Record<string, unknown> | null;

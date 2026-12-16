@@ -56,9 +56,11 @@ export function streamVertices(w, ref, patch, opts = null, packV = null, packE =
   if (!Number.isInteger(count) || count <= 0 || start + count > vc) return refuse(`updateMeshVertices: slice [${start}, ${start + count}) exceeds ${vc}.`);
   if (pos && w.device && w.makeBuffer && (opts?.motionActive || w.motionActive)) {
     const p0 = src.positions, n3 = vc * 3;
-    e.prevPosBuf ??= w.makeBuffer(n3 * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, null, 'mesh-prev-pos');
+    e.prevPosBuf ??= w.makeBuffer(n3 * 4, GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, null, 'mesh-prev-pos');
     const s32 = p0 instanceof Float32Array ? p0 : Float32Array.from(p0);
     w.device.queue.writeBuffer(e.prevPosBuf, 0, s32, 0, Math.min(s32.length, n3));
+    e._prevPosDirty = true;
+    e._prevPosNeedsSync = true;
   } else w.beforeVerticesMutated?.(e, start, count, Boolean(pos), opts);
   const putF = (k, a, st, fill) => {
     if (!a || src[k] === a) return;

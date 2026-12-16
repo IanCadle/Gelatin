@@ -578,6 +578,10 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       let tangentsIn = null;
       let jointsIn = null;
       let weightsIn = null;
+      let extraSkinSets = null;
+      let skinOffsets = null;
+      let skinJointIds = null;
+      let skinJointWeights = null;
       let colorsIn = null;
 
       if (dracoExt) {
@@ -608,6 +612,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         tangentsIn = toFloat32Attr(da.TANGENT ?? decoded.tangents);
         jointsIn = toUint16Attr(da.JOINTS_0 ?? decoded.joints);
         weightsIn = toFloat32Attr(da.WEIGHTS_0 ?? decoded.weights);
+        for (let k = 1; da[`JOINTS_${k}`] != null && da[`WEIGHTS_${k}`] != null; k++) {
+          (extraSkinSets ??= []).push([k, toUint16Attr(da[`JOINTS_${k}`]), toFloat32Attr(da[`WEIGHTS_${k}`])]);
+        }
         colorsIn = toFloat32Attr(da.COLOR_0 ?? decoded.colors);
       } else {
         if (attrs.POSITION === undefined) continue;
@@ -620,10 +627,12 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         tangentsIn = floats('TANGENT', ['VEC4']);
         if (attrs.JOINTS_0 !== undefined) jointsIn = reader.readUint16(attrs.JOINTS_0, ['VEC4'], `${where} JOINTS_0`);
         weightsIn = floats('WEIGHTS_0', ['VEC4']);
-        colorsIn = floats('COLOR_0', ['VEC3', 'VEC4']);
-        if (attrs.JOINTS_1 !== undefined) {
-          warnOnce(`joints_1_${mi}_${pi}`, `Mesh "${meshName}" follows more than 4 joints per vertex; only the first 4 are used.`);
+        for (let k = 1; attrs[`JOINTS_${k}`] !== undefined && attrs[`WEIGHTS_${k}`] !== undefined; k++) {
+          const jk = reader.readUint16(attrs[`JOINTS_${k}`], ['VEC4'], `${where} JOINTS_${k}`);
+          const wk = floats(`WEIGHTS_${k}`, ['VEC4']);
+          (extraSkinSets ??= []).push([k, jk, wk]);
         }
+        colorsIn = floats('COLOR_0', ['VEC3', 'VEC4']);
       }
 
       let vertexCount = (positions.length / 3) | 0;
@@ -644,11 +653,82 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         if (bad > 0) warnOnce(`non_finite_${mi}_${pi}_${name}`, `${where} ${name} has ${bad} non-finite numbers; using 0 for them.`);
       }
       checkLength('JOINTS_0', jointsIn, 4);
-      // Skinning needs weights that add up to 1. A vertex without any follows its first joint.
-      for (let k = 0; weightsIn && k < weightsIn.length; k += 4) {
-        const sum = weightsIn[k] + weightsIn[k + 1] + weightsIn[k + 2] + weightsIn[k + 3];
-        if (sum > 0) for (let c = k; c < k + 4; c++) weightsIn[c] /= sum;
-        else weightsIn[k] = 1;
+      if (extraSkinSets && jointsIn && weightsIn) {
+        const allSets = [[jointsIn, weightsIn]];
+        for (const [setIdx, jk, wk] of extraSkinSets) {
+          checkLength(`JOINTS_${setIdx}`, jk, 4);
+          checkLength(`WEIGHTS_${setIdx}`, wk, 4);
+          let bad = 0;
+          for (let i = 0; i < wk.length; i++) if (!Number.isFinite(wk[i])) { wk[i] = 0; bad++; }
+          if (bad > 0) warnOnce(`non_finite_${mi}_${pi}_WEIGHTS_${setIdx}`, `${where} WEIGHTS_${setIdx} has ${bad} non-finite numbers; using 0 for them.`);
+          allSets.push([jk, wk]);
+        }
+        // Build exact CSR skin buffers across all JOINTS_k/WEIGHTS_k sets + top-4 normalized fallback in joints/weights.
+        const offsets = new Uint32Array(vertexCount + 1);
+        const idsTmp = [];
+        const wgtsTmp = [];
+        const top4J = new Uint16Array(vertexCount * 4);
+        const top4W = new Float32Array(vertexCount * 4);
+        let maxInf = 0;
+        const vPairs = [];
+        for (let v = 0; v < vertexCount; v++) {
+          vPairs.length = 0;
+          let sum = 0;
+          const b = v * 4;
+          for (let s = 0; s < allSets.length; s++) {
+            const jArr = allSets[s][0], wArr = allSets[s][1];
+            for (let c = 0; c < 4; c++) {
+              const w = wArr[b + c];
+              if (w > 0) {
+                const jid = jArr[b + c];
+                let merged = false;
+                for (let p = 0; p < vPairs.length; p += 2) {
+                  if (vPairs[p] === jid) { vPairs[p + 1] += w; merged = true; break; }
+                }
+                if (!merged) vPairs.push(jid, w);
+                sum += w;
+              }
+            }
+          }
+          if (sum <= 0) {
+            vPairs.push(jointsIn[b], 1);
+            sum = 1;
+          }
+          const nInf = vPairs.length >> 1;
+          if (nInf > maxInf) maxInf = nInf;
+          const invSum = 1 / sum;
+          for (let p = 0; p < vPairs.length; p += 2) {
+            idsTmp.push(vPairs[p]);
+            wgtsTmp.push(vPairs[p + 1] * invSum);
+          }
+          offsets[v + 1] = idsTmp.length;
+          // Sort copy by weight desc to pick top-4 fallback
+          const idxOrd = Array.from({ length: nInf }, (_, i) => i).sort((a, z) => vPairs[z * 2 + 1] - vPairs[a * 2 + 1]);
+          const keep = Math.min(4, nInf);
+          let topSum = 0;
+          for (let c = 0; c < keep; c++) topSum += vPairs[idxOrd[c] * 2 + 1];
+          const invTop = topSum > 0 ? 1 / topSum : 1;
+          for (let c = 0; c < keep; c++) {
+            const p = idxOrd[c] * 2;
+            top4J[b + c] = vPairs[p];
+            top4W[b + c] = vPairs[p + 1] * invTop;
+          }
+          if (keep === 0) { top4J[b] = jointsIn[b]; top4W[b] = 1; }
+        }
+        jointsIn = top4J;
+        weightsIn = top4W;
+        if (maxInf > 4) {
+          skinOffsets = offsets;
+          skinJointIds = Uint32Array.from(idsTmp);
+          skinJointWeights = Float32Array.from(wgtsTmp);
+        }
+      } else {
+        // Skinning needs weights that add up to 1. A vertex without any follows its first joint.
+        for (let k = 0; weightsIn && k < weightsIn.length; k += 4) {
+          const sum = weightsIn[k] + weightsIn[k + 1] + weightsIn[k + 2] + weightsIn[k + 3];
+          if (sum > 0) for (let c = k; c < k + 4; c++) weightsIn[c] /= sum;
+          else weightsIn[k] = 1;
+        }
       }
 
       if (rawIndices) {
@@ -676,15 +756,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       }
       let indices = topo.indices;
 
-      // Read morph targets before potential flat-normal un-indexing so deltas stay aligned
+      // Read all morph targets (no 8-target cap) before potential flat-normal un-indexing so deltas stay aligned.
       let morphTargets = null;
       if (Array.isArray(prim.targets) && prim.targets.length > 0) {
-        if (prim.targets.length > 8) {
-          warnOnce(
-            'morph_many',
-            `Mesh "${meshName}" has ${prim.targets.length} morph targets. WebGPU draws the 8 with the highest weights at any moment.`,
-          );
-        }
         morphTargets = prim.targets.map((t, ti) => {
           const target = {};
           for (const [key, name] of [['positions', 'POSITION'], ['normals', 'NORMAL'], ['tangents', 'TANGENT']]) {
@@ -750,6 +824,11 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       if (tangentsIn) meshData.tangents = tangentsIn;
       if (jointsIn) meshData.joints = jointsIn;
       if (weightsIn) meshData.weights = weightsIn;
+      if (skinOffsets) {
+        meshData.skinOffsets = skinOffsets;
+        meshData.skinJointIds = skinJointIds;
+        meshData.skinJointWeights = skinJointWeights;
+      }
       if (colorsIn) meshData.colors = colorsIn;
 
       if (morphTargets) {
@@ -1013,11 +1092,19 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
 
   // The mesh itself, unless it names joints the skin does not have: those follow the first one.
   function withJointsOf(skin, mesh) {
-    if (mesh.joints.every((j) => j < skin.jointCount)) return mesh;
-    if (mesh.joints.some((j, k) => j >= skin.jointCount && mesh.weights[k] > 0)) {
+    const jOk = !mesh.joints || mesh.joints.every((j) => j < skin.jointCount);
+    const csrOk = !mesh.skinJointIds || mesh.skinJointIds.every((j) => j < skin.jointCount);
+    if (jOk && csrOk) return mesh;
+    const bad4 = mesh.joints?.some((j, k) => j >= skin.jointCount && (mesh.weights?.[k] ?? 0) > 0);
+    const badCsr = mesh.skinJointIds?.some((j, k) => j >= skin.jointCount && (mesh.skinJointWeights?.[k] ?? 0) > 0);
+    if (bad4 || badCsr) {
       warnOnce(`joint_range_${skin.index}_${mesh.name}`, `Mesh "${mesh.name}" follows joints that skin "${skin.name}" does not have (it has ${skin.jointCount}); using its first joint for them.`);
     }
-    return { ...mesh, joints: mesh.joints.map((j) => (j < skin.jointCount ? j : 0)) };
+    return {
+      ...mesh,
+      ...(jOk ? {} : { joints: mesh.joints.map((j) => (j < skin.jointCount ? j : 0)) }),
+      ...(csrOk ? {} : { skinJointIds: mesh.skinJointIds.map((j) => (j < skin.jointCount ? j : 0)) }),
+    };
   }
 
   const processedNodes = new Set();

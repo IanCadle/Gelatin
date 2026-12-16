@@ -647,22 +647,157 @@ export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
   gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
 }
 
-export function uploadGlPose(gl, s, skin, jtUnit, mk) {
-  const data = writePose(skin, new Float32Array(skin.joints * 16)), known = s.skin.get(skin), own = [], tex = known?.tex ?? mk('Texture', own);
+export const JOINT_TEX_WIDTH = 1024;
+export const JOINTS_PER_ROW = 256;
+
+export function uploadGlPose(gl, s, skin, jtUnit, mk, range = null) {
+  const joints = Math.max(1, skin.joints | 0);
+  const texH = Math.max(1, Math.ceil(joints / JOINTS_PER_ROW));
+  const texW = texH === 1 ? joints * 4 : JOINT_TEX_WIDTH;
+  const data = writePose(skin, new Float32Array(joints * 16));
+  const known = s.skin.get(skin), own = known?.own ?? [], tex = known?.tex ?? mk('Texture', own);
   gl.activeTexture(gl.TEXTURE0 + jtUnit); gl.bindTexture(gl.TEXTURE_2D, tex); s.st.u = jtUnit; s.st.t[jtUnit] = tex;
-  if (known) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, skin.joints * 4, 1, gl.RGBA, gl.FLOAT, data); return; }
-  s.skin.set(skin, { own, tex });
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, skin.joints * 4, 1, 0, gl.RGBA, gl.FLOAT, data);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
+  const uploadRows = (startJ, countJ) => {
+    const endJ = Math.min(joints, startJ + countJ);
+    let cur = Math.max(0, startJ);
+    while (cur < endJ) {
+      const row = cur >> 8;
+      const colJ = cur & 255;
+      const take = Math.min(endJ - cur, JOINTS_PER_ROW - colJ);
+      if (colJ === 0 && take === JOINTS_PER_ROW) {
+        const fullSpan = Math.floor((endJ - cur) / JOINTS_PER_ROW);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, JOINT_TEX_WIDTH, fullSpan, gl.RGBA, gl.FLOAT, data.subarray(cur * 16, (cur + fullSpan * JOINTS_PER_ROW) * 16));
+        cur += fullSpan * JOINTS_PER_ROW;
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, colJ * 4, row, take * 4, 1, gl.RGBA, gl.FLOAT, data.subarray(cur * 16, (cur + take) * 16));
+        cur += take;
+      }
+    }
+  };
+
+  if (!known || known.w !== texW || known.h !== texH) {
+    s.skin.set(skin, { own, tex, w: texW, h: texH, joints });
+    if (texH === 1) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, texW, 1, 0, gl.RGBA, gl.FLOAT, data);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, JOINT_TEX_WIDTH, texH, 0, gl.RGBA, gl.FLOAT, null);
+      uploadRows(0, joints);
+    }
+    if (!known) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+    return;
+  }
+
+  if (range && Number.isInteger(range.startJoint) && range.jointCount > 0) {
+    uploadRows(range.startJoint, range.jointCount);
+  } else if (texH === 1) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, texW, 1, gl.RGBA, gl.FLOAT, data);
+  } else {
+    uploadRows(0, joints);
+  }
 }
 
-export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao) {
-  const { vertices, targets } = item.gm, w = item.entry.morphWeights ?? item.entry.mesh.morphWeights, out = vertices.slice();
-  if (!w) return;
-  targets.forEach((tg, t) => {
-    if (!w[t]) return;
-    for (const [d, at] of [[tg.positions, 0], [tg.normals, 3]]) if (d) for (let i = 0; i < d.length; i++) out[Math.floor(i / 3) * stride + at + (i % 3)] += d[i] * w[t];
-  });
+export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao, restSkin = null, sceneSkins = null) {
+  const { vertices, targets, source: mesh, vc } = item.gm;
+  const w = item.entry.morphWeights ?? mesh.morphWeights;
+  const hasCsrMorph = Boolean(mesh.morphOffsets && mesh.morphTargetIds && mesh.morphPosDeltas);
+  const hasCsrSkin = Boolean(mesh.skinOffsets && mesh.skinJointIds && mesh.skinJointWeights);
+  if (!w && !hasCsrSkin) return;
+
+  const out = item._deformBuf && item._deformBuf.length === vertices.length ? item._deformBuf : (item._deformBuf = new Float32Array(vertices.length));
+  out.set(vertices);
+
+  // 1. Evaluate ALL active morph targets (dense morphTargets + sparse CSR, zero 8-target truncation).
+  if (w) {
+    for (let t = 0; t < targets.length; t++) {
+      const wt = w[t];
+      if (!wt) continue;
+      const tg = targets[t];
+      if (tg.positions) {
+        const d = tg.positions;
+        for (let v = 0; v < vc; v++) {
+          const vo = v * stride, doff = v * 3;
+          out[vo] += d[doff] * wt; out[vo + 1] += d[doff + 1] * wt; out[vo + 2] += d[doff + 2] * wt;
+        }
+      }
+      if (tg.normals) {
+        const d = tg.normals;
+        for (let v = 0; v < vc; v++) {
+          const vo = v * stride + 3, doff = v * 3;
+          out[vo] += d[doff] * wt; out[vo + 1] += d[doff + 1] * wt; out[vo + 2] += d[doff + 2] * wt;
+        }
+      }
+    }
+    if (hasCsrMorph) {
+      const offs = mesh.morphOffsets, tIds = mesh.morphTargetIds, pD = mesh.morphPosDeltas, nD = mesh.morphNormDeltas;
+      for (let v = 0; v < vc; v++) {
+        const vo = v * stride;
+        for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
+          const wt = w[tIds[k]];
+          if (!wt) continue;
+          const ko = k * 3;
+          out[vo] += pD[ko] * wt; out[vo + 1] += pD[ko + 1] * wt; out[vo + 2] += pD[ko + 2] * wt;
+          if (nD) { out[vo + 3] += nD[ko] * wt; out[vo + 4] += nD[ko + 1] * wt; out[vo + 5] += nD[ko + 2] * wt; }
+        }
+      }
+    }
+  }
+
+  // 2. Variable-weight CSR skinning (>4 influences/vert) on CPU fallback; 4-weight meshes stay on GPU vertex shader.
+  if (hasCsrSkin) {
+    let skinRec = item.skin && item.skin.source !== restSkin ? item.skin : null;
+    if (!skinRec && sceneSkins?.length) {
+      const ref = item.entry.skinIndex ?? item.entry.skin ?? 0;
+      const src = typeof ref === 'object' && ref ? ref : (typeof ref === 'string' ? sceneSkins.find((sk) => sk?.id === ref || sk?.name === ref) : sceneSkins[ref]);
+      if (src) {
+        const jm = ArrayBuffer.isView(src) ? src : src.jointMatrices;
+        const jc = Math.max(1, src.jointCount ?? (jm ? Math.floor(jm.length / 16) : 1));
+        skinRec = { source: src, joints: jc };
+      }
+    }
+    if (skinRec) {
+      const needLen = skinRec.joints * 16;
+      const pose = item._poseBuf && item._poseBuf.length === needLen ? item._poseBuf : (item._poseBuf = new Float32Array(needLen));
+      writePose(skinRec, pose);
+      const offs = mesh.skinOffsets, jIds = mesh.skinJointIds, jWgts = mesh.skinJointWeights, maxJ = skinRec.joints - 1;
+      for (let v = 0; v < vc; v++) {
+        const vo = v * stride;
+        const px = out[vo], py = out[vo + 1], pz = out[vo + 2];
+        const nx = out[vo + 3], ny = out[vo + 4], nz = out[vo + 5];
+        let m0 = 0, m1 = 0, m2 = 0, m4 = 0, m5 = 0, m6 = 0, m8 = 0, m9 = 0, m10 = 0, m12 = 0, m13 = 0, m14 = 0, wSum = 0;
+        for (let k = offs[v], end = offs[v + 1]; k < end; k++) {
+          const wt = jWgts[k];
+          if (!(wt > 0)) continue;
+          const j = Math.max(0, Math.min(maxJ, jIds[k] | 0)) * 16;
+          m0 += pose[j] * wt; m1 += pose[j + 1] * wt; m2 += pose[j + 2] * wt;
+          m4 += pose[j + 4] * wt; m5 += pose[j + 5] * wt; m6 += pose[j + 6] * wt;
+          m8 += pose[j + 8] * wt; m9 += pose[j + 9] * wt; m10 += pose[j + 10] * wt;
+          m12 += pose[j + 12] * wt; m13 += pose[j + 13] * wt; m14 += pose[j + 14] * wt;
+          wSum += wt;
+        }
+        if (wSum > 1e-6) {
+          const inv = 1 / wSum;
+          m0 *= inv; m1 *= inv; m2 *= inv; m4 *= inv; m5 *= inv; m6 *= inv;
+          m8 *= inv; m9 *= inv; m10 *= inv; m12 *= inv; m13 *= inv; m14 *= inv;
+          out[vo] = m0 * px + m4 * py + m8 * pz + m12;
+          out[vo + 1] = m1 * px + m5 * py + m9 * pz + m13;
+          out[vo + 2] = m2 * px + m6 * py + m10 * pz + m14;
+          const rnx = m0 * nx + m4 * ny + m8 * nz, rny = m1 * nx + m5 * ny + m9 * nz, rnz = m2 * nx + m6 * ny + m10 * nz;
+          const nl = Math.hypot(rnx, rny, rnz) || 1;
+          out[vo + 3] = rnx / nl; out[vo + 4] = rny / nl; out[vo + 5] = rnz / nl;
+        }
+      }
+      item.cpuSkinned = true;
+    }
+  } else {
+    item.cpuSkinned = false;
+  }
+
   bindVao(gl, s.st, null);
   if (item.morphed) { gl.bindBuffer(gl.ARRAY_BUFFER, item.morphed); gl.bufferSubData(gl.ARRAY_BUFFER, 0, out); }
   else { item.morphed = buf(item.own, gl.ARRAY_BUFFER, out); item.vao = vao(item.own, item.gm, item.morphed); s.planDirty = true; }

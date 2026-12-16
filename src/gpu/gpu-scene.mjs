@@ -105,7 +105,7 @@ function packMorph(weights, mesh, f32, u32, at) {
   u32.fill(0, at, at + SKIN_META_BYTES / 4);
   const n = Math.min(on.length, 8);
   for (let k = 0; k < n; k++) { f32[at + k] = weights[on[k]]; u32[at + 8 + k] = on[k]; }
-  u32[at + 16] = n; u32[at + 17] = mesh.baseVertex; u32[at + 18] = mesh.vertices; u32[at + 19] = mesh.morphAt;
+  u32[at + 16] = n; u32[at + 17] = mesh.baseVertex; u32[at + 18] = mesh.vertices; u32[at + 19] = Math.max(0, (mesh.morphAt ?? 0) - (mesh._morphBindBase ?? 0));
   return on.length;
 }
 
@@ -210,7 +210,7 @@ export class GpuScene extends LiveScene {
     this.groups = new Map(); this.skinned = []; this.crowdSkinGroup = null; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
     this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
-    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.motionActive = false;
+    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.motionActive = false; this.hasCsrDeform = false; this.hasManyMorphs = false;
     this._pickMasks = null; this._pickMasksVer = 0; this._iScratch = null; this._i16Scratch = null;
     this.traits = 0;
     this.waits = new Set();
@@ -224,7 +224,10 @@ export class GpuScene extends LiveScene {
   }
 
   makeBuffer(size, usage, data, label = '') {
-    const b = this.device.createBuffer({ ...(label ? { label } : {}), size: Math.max(4, Math.ceil(size / 4) * 4), usage });
+    const bytes = Math.max(4, Math.ceil(size / 4) * 4);
+    const maxBuf = this.device.limits?.maxBufferSize ?? 268435456;
+    if (bytes > maxBuf) throw new RangeError(`[Gelatin] GPU buffer pool "${label || 'unnamed'}" requested ${bytes} bytes, exceeding device.limits.maxBufferSize (${maxBuf} bytes).`);
+    const b = this.device.createBuffer({ ...(label ? { label } : {}), size: bytes, usage });
     if (data) this.device.queue.writeBuffer(b, 0, data);
     return b;
   }
@@ -236,8 +239,8 @@ export class GpuScene extends LiveScene {
   }
 
   /** A larger buffer with the same content. */
-  grown(old, size, usage) {
-    const b = this.makeBuffer(size, usage);
+  grown(old, size, usage, label = old?.label ?? '') {
+    const b = this.makeBuffer(size, usage, null, label);
     if (old) {
       const enc = this.device.createCommandEncoder();
       enc.copyBufferToBuffer(old, 0, b, 0, old.size);
@@ -248,9 +251,16 @@ export class GpuScene extends LiveScene {
   }
 
   /** Room for `n` units; `grow(size)` makes the buffers behind `ranges` larger when there is none. */
-  reserve(ranges, n, grow) {
+  reserve(ranges, n, grow, unitBytes = 0) {
     let at = ranges.alloc(n);
-    if (at < 0) { const size = Math.max(ranges.size * 2, ranges.size + n); grow(size); ranges.grow(size); at = ranges.alloc(n); }
+    if (at < 0) {
+      let size = Math.max(ranges.size * 2, ranges.size + n);
+      if (unitBytes > 0) {
+        const maxU = Math.floor((this.device.limits?.maxBufferSize ?? 268435456) / unitBytes);
+        if (ranges.size + n <= maxU && size > maxU) size = maxU;
+      }
+      grow(size); ranges.grow(size); at = ranges.alloc(n);
+    }
     return at;
   }
 
@@ -263,11 +273,11 @@ export class GpuScene extends LiveScene {
     const vc = e.vertices = m.vertexCount ?? Math.floor(pos.length / 3), ic = e.count = m.indexCount ?? ix?.length ?? vc;
     if (m.tangents?.length >= vc * 4) this.traits |= traitBits({ KHR_EXT: true });
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
-      this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage);
-      if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage);
+      this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage, 'scene-vertices');
+      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage, 'scene-extras');
+      if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage, 'scene-skin-weights');
       this.bundlesDirty = true;
-    });
+    }, VERTEX_STRIDE_BYTES);
     const isLine = Boolean(this._initLineMeshes?.has(m) || m.topology === 'line-list' || m.topology === 'line-strip');
     let useU16 = !isLine && vc < 65536;
     if (useU16 && ix && !(ix instanceof Uint16Array) && !(ix instanceof Uint8Array)) {
@@ -344,10 +354,14 @@ export class GpuScene extends LiveScene {
   }
 
   uploadSkin(e) {
+    const src = e.source;
+    e.hasCsrSkin = Boolean(src.skinOffsets?.length && src.skinJointIds && src.skinJointWeights);
+    e.hasCsrMorph = Boolean(src.morphOffsets?.length && src.morphTargetIds && src.morphPosDeltas);
+    if (e.hasCsrSkin || e.hasCsrMorph) this.hasCsrDeform = true;
     this.skinBuffer ??= this.makeBuffer(this.verts.size * SKIN_VERTEX_BYTES, this.vertexUsage, null, 'scene-skin-weights');
     if (e.targets.length) {
       e.morphRoom = e.targets.length * e.vertices * 2;
-      e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
+      e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage, 'scene-morph-deltas'); this.skinGroupsStale = true; }, 16);
     }
     this._writeSkinInPlace(e);
   }
@@ -357,7 +371,7 @@ export class GpuScene extends LiveScene {
     if (e.indexFormat === 'uint16') this.indices16.release(e.firstIndex, e.indexAlloc ?? ((e.count + 1) & ~1));
     else this.indices.release(e.firstIndex, e.count);
     if (e.wireCount > 0) { this.indices.release(e.wireFirstIndex, e.wireCount); e.wireCount = 0; }
-    if (e.prevPosBuf) { e.prevPosBuf.destroy(); e.prevPosBuf = null; }
+    for (const k of ['prevPosBuf', '_csrSkinBuf', '_csrMorphBuf']) if (e[k]) { e[k].destroy(); e[k] = null; }
     this.morphs.release(e.morphAt, e.morphRoom);
   }
 
@@ -461,8 +475,13 @@ export class GpuScene extends LiveScene {
 
   morphed(r) {
     const weights = r.obj.morphWeights ?? r.mesh.source.morphWeights;
-    if (packMorph(weights, r.mesh, this.morphMeta.f32, this.morphMeta.u32, (r.morphSlot * SLOT) / 4) > 8 && !this.saidMorph) {
-      this.saidMorph = true; refuse(`"${r.id}" has more than 8 morph targets active at once; the 8 strongest are used.`);
+    r.allMorphWeights = weights ?? null;
+    const active = packMorph(weights, r.mesh, this.morphMeta.f32, this.morphMeta.u32, (r.morphSlot * SLOT) / 4);
+    if (active > 8) {
+      this.hasManyMorphs = true;
+      if (!this.saidMorph && !this.hasCsrDeform) {
+        this.saidMorph = true; refuse(`"${r.id}" has more than 8 morph targets active at once; the 8 strongest are used.`);
+      }
     }
     this.morphMeta.touch(r.morphSlot);
   }
@@ -903,7 +922,7 @@ export class GpuScene extends LiveScene {
     const ro = r.renderOrder || 0, lm = r.layerMask ?? 1;
     // Crowd-instance opaque/cutout skinned meshes without morph targets via per-instance joint offset in `ids.x` (`35.05`)!
     const g = {
-      dead: false, single: Boolean(sk && mesh.targets.length > 0), mesh, sk, hasWind: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`,
+      dead: false, single: Boolean(sk && (mesh.targets.length > 0 || mesh.hasCsrMorph || mesh.hasCsrSkin)), mesh, sk, hasWind: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`,
       back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0,
       renderOrder: ro, layerMask: lm, isSprite: false, wireframe: false, noBundle: Boolean(l.stencil), stencilRef: l.stencil ? ((l.stencil.reference ?? 0) & 0xff) : 0,
     };
@@ -1065,9 +1084,11 @@ export class GpuScene extends LiveScene {
     lists.pick.sort((a, b) => Number(a.r?.material?.look?.depthTest === false) - Number(b.r?.material?.look?.depthTest === false) || a.renderOrder - b.renderOrder);
     for (const s of this.scatter) this.dressScatter(s);
     this.lists = lists; this.triangles = Math.round(tris); this.opaqueInstanceCount = opqInst;
-    const allSkinned = [];
-    for (const g of active) if (g.sk) for (const r of g.records) allSkinned.push(r);
-    for (const r of singles) if (r.group.sk) allSkinned.push(r);
+    // Deduplicate world.skinned by parent record so multi-material MeshData.groups pre-skin ONCE per frame!
+    const allSkinned = [], seenSk = new Set();
+    const pushSk = (r) => { const p = r.parent ?? r; if (!seenSk.has(p)) { seenSk.add(p); allSkinned.push(p); } };
+    for (const g of active) if (g.sk) for (const r of g.records) pushSk(r);
+    for (const r of singles) if (r.group.sk) pushSk(r);
     this.skinned = allSkinned;
     this.singleSkinned = singles.filter((r) => r.group.sk);
     this.hasCrowdSkinned = active.some((g) => g.sk);
@@ -1088,32 +1109,8 @@ export class GpuScene extends LiveScene {
     this.skinGroupsStale ||= instances;
     let skinRealloc = false;
     if (this.skinned.length) {
-      const joints = this.joints.flush(), morphs = this.morphMeta.flush();
-      if (this.skinGroupsStale || joints || morphs) {
-        for (const r of this.records) r.skinGroup = null;
-        this.crowdSkinGroup = null;
-        skinRealloc = true;
-      }
-      this.skinGroupsStale = false;
-      this.morphBuffer ??= this.makeBuffer(32, this.storageUsage, null, 'scene-morph-deltas');
-      if (this.hasCrowdSkinned && !this.crowdSkinGroup) {
-        skinRealloc = true;
-        this.crowdSkinGroup = this.device.createBindGroup({
-          label: 'crowd-skin-bg',
-          layout: this.layouts.ms,
-          entries: [
-            { buffer: this.instances.buffer }, { buffer: this.joints.buffer },
-            { buffer: this.morphBuffer }, { buffer: this.morphMeta.buffer, offset: 0, size: SKIN_META_BYTES },
-          ].map((resource, binding) => ({ binding, resource })),
-        });
-      }
-      for (const r of this.singleSkinned ?? this.skinned) if (!r.skinGroup) {
-        skinRealloc = true;
-        r.skinGroup = this.device.createBindGroup({ layout: this.layouts.ms, entries: [
-          { buffer: this.instances.buffer }, { buffer: this.joints.buffer, offset: r.skin.at * SLOT, size: r.skin.joints * 64 },
-          { buffer: this.morphBuffer }, { buffer: this.morphMeta.buffer, offset: r.morphSlot * SLOT, size: SKIN_META_BYTES },
-        ].map((resource, binding) => ({ binding, resource })) });
-      }
+      if (opsMod) skinRealloc = opsMod.syncSkinnedGroupsOp(this, SLOT, SKIN_META_BYTES);
+      else this.waits.add(loadOps().then((m) => { if (!this.disposed && this.skinned.length) { m.syncSkinnedGroupsOp(this, SLOT, SKIN_META_BYTES); this.bundlesDirty = true; } }));
     }
     // Only invalidate GPURenderBundles / culler when a GPU buffer was reallocated or textures rebound (NOT on in-place flush writes!).
     const changedGpu = rebind || instances || materials || ext || skinRealloc;
@@ -1122,9 +1119,9 @@ export class GpuScene extends LiveScene {
   }
 
   buffers() {
-    const prevPos = [];
-    for (const e of this.meshes.values()) if (e.prevPosBuf) prevPos.push(e.prevPosBuf);
-    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...prevPos, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
+    const ex = [];
+    for (const e of this.meshes.values()) for (const k of ['prevPosBuf', '_csrSkinBuf', '_csrMorphBuf']) if (e[k]) ex.push(e[k]);
+    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...ex, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
       ...this.scatter.flatMap(scatterBuffers)].filter(Boolean);
   }
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }

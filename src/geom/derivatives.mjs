@@ -632,9 +632,14 @@ export function computeTriplanarUVs(positions, normals, bounds, metric = false) 
 }
 
 /** Parts of a mesh that only some meshes have, with the type each is kept in. */
-const EXTRAS = { uvs1: Float32Array, colors: Float32Array, joints: Uint16Array, weights: Float32Array };
+const EXTRAS = { uvs1: Float32Array, colors: Float32Array, tangents: Float32Array, joints: Uint16Array, weights: Float32Array };
+const CSR_TYPED = {
+  skinOffsets: Uint32Array, skinJointIds: Uint32Array, skinJointWeights: Float32Array,
+  morphOffsets: Uint32Array, morphTargetIds: Uint32Array, morphPosDeltas: Float32Array, morphNormDeltas: Float32Array,
+};
 const MESH_PARTS = new Set([
-  'positions', 'normals', 'uvs', 'attributes', 'indices', ...Object.keys(EXTRAS), 'morphTargets', 'gearMeta', 'sourceTag',
+  'positions', 'normals', 'uvs', 'attributes', 'indices', ...Object.keys(EXTRAS), ...Object.keys(CSR_TYPED),
+  'morphTargets', 'morphWeights', 'groups', 'gearMeta', 'sourceTag',
   'computeDerivatives', 'uvMode', 'allowEmpty', 'bounds', 'vertexCount', 'indexCount',
 ]);
 
@@ -740,7 +745,10 @@ export function buildMeshData(parts) {
     checkList(name, parts[name], ...({ uvs1: [2], colors: [3, 4] }[name] ?? [4]));
     mesh[name] = parts[name] instanceof List ? parts[name] : new List(parts[name]);
   }
-  for (const name of ['morphTargets', 'gearMeta', 'sourceTag']) if (parts[name]) mesh[name] = parts[name];
+  for (const [name, List] of Object.entries(CSR_TYPED)) {
+    if (parts[name]) mesh[name] = parts[name] instanceof List ? parts[name] : new List(parts[name]);
+  }
+  for (const name of ['morphTargets', 'morphWeights', 'groups', 'gearMeta', 'sourceTag']) if (parts[name]) mesh[name] = parts[name];
   return mesh;
 }
 

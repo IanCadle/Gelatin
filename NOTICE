@@ -2,47 +2,73 @@
 ==============================================================
 
 Gelatin is licensed under the MIT License (see LICENSE).
-The codebase includes clean-room JavaScript, WGSL, and `#![no_std]` Rust/WASM
-implementations derived from or compatible with the following open-source
-projects, specifications, and published graphics algorithms:
+The codebase contains JavaScript, WGSL, and `#![no_std]` Rust/WASM
+implementations in two distinct categories:
+  (a) Algorithm- and format-compatible implementations modeled on published
+      open-source projects and wire formats (Sections 1–3 below).
+  (b) Independent clean-room implementations of published specifications,
+      research papers, and public-domain hash/PRNG algorithms (Sections 4–7 below).
+
+--- (a) Algorithm- and Format-Compatible Implementations ---
 
 1. meshoptimizer (MIT License)
    Copyright (c) 2016-2025 Arseny Kapoulkine
    Used in: `crates/gelatin-meshlet`, `src/wasm/meshlet-js.mjs`, `src/meshlet/clod.mjs`,
             `src/gltf/meshopt.mjs`
-   Scope: Cluster LOD (`clusterlod`) meshlet building, METIS-free cluster
-          partitioning, boundary-locked attribute-aware QEM simplification,
-          normal cones, and `EXT_meshopt_compression` / `KHR_meshopt_compression`
-          vertex/index/filter decoding formats.
+   Scope: Algorithm- and format-compatible implementation of Cluster LOD
+          (`clusterlod`) meshlet building, METIS-free cluster partitioning,
+          boundary-locked attribute-aware QEM simplification, normal cones, and
+          `EXT_meshopt_compression` / `KHR_meshopt_compression` vertex, index,
+          and filter decoding formats.
 
 2. Basis Universal & KTX2 (Apache License 2.0)
    Copyright (c) 2019-2025 Binomial LLC / Khronos Group Inc.
-   Used in: `src/gltf/ktx2.mjs`
-   Scope: KTX2 container parsing and Basis Universal UASTC / ETC1S
-          supercompressed texture transcoding/decoding compatibility.
+   Used in: `src/gltf/ktx2.mjs`, `src/gltf/basisu.mjs`
+   Scope: Format-compatible KTX2 container parsing and Basis Universal UASTC /
+          ETC1S supercompressed texture transcoding/decoding.
 
 3. Intel XeGTAO (MIT License)
    Copyright (c) 2021 Intel Corporation
    Used in: `src/gpu/xegtao.mjs`
-   Scope: Ground Truth Ambient Occlusion (GTAO) horizon-search visibility
-          bitmask integration and edge-aware spatial denoising algorithm.
+   Scope: Algorithm-compatible Ground Truth Ambient Occlusion (GTAO)
+          horizon-search visibility bitmask integration and edge-aware spatial
+          denoising.
+
+--- (b) Clean-Room Implementations of Published Specifications & Papers ---
 
 4. Linearly Transformed Cosines (LTC) Polygonal Area Lights
    Eric Heitz, Jonathan Dupuy, Stephen Hill, David Neubelt (SIGGRAPH 2016)
    Used in: `src/gpu/ltc-decals.mjs`
-   Scope: Analytic GGX polygonal area-light irradiance approximation and
-          precomputed LTC inverse-matrix lookup tables.
+   Scope: Clean-room implementation of analytic GGX polygonal area-light
+          irradiance approximation and precomputed LTC inverse-matrix lookup
+          tables.
 
 5. Khronos PBR Neutral Tone Mapping & glTF 2.0 Extensions (Apache License 2.0 / Khronos)
    Copyright (c) Khronos Group Inc.
    Used in: `src/gpu/shaders-post.mjs`, `src/gpu/pbr-include.mjs`, `src/gltf/`
-   Scope: Khronos PBR Neutral tone-mapping operator and glTF 2.0 / `KHR_materials_*`
-          physically based rendering material equations.
+   Scope: Clean-room implementation of the Khronos PBR Neutral tone-mapping
+          operator and glTF 2.0 / `KHR_materials_*` physically based rendering
+          material specifications.
 
 6. Additional Published Graphics & Geometry Algorithms
    - CWBVH (8-wide Compressed Wide BVH): Henri Ylitie, Tero Karras, Samuli Laine (HPG 2017)
      (`crates/gelatin-bvh`, `src/wasm/bvh-js.mjs`)
    - Rotation-Minimizing Frames (Double Reflection): Wenping Wang et al. (ACM TOG 2008)
-     (`src/geom/parametric.mjs`)
+     (`src/geom/parametric.mjs`, `src/geom/curves.mjs`)
    - Discrete Differential-Geometry Operators (Cotangent Curvature): Mark Meyer et al. (2003)
      (`src/geom/derivatives.mjs`)
+
+7. Published Hash & Pseudo-Random Number Generator (PRNG) Algorithms
+   - FNV-1a (32-bit Fowler–Noll–Vo, offset basis `2166136261`, prime `16777619`; public domain):
+     Glenn Fowler, Landon Curt Noll, Kiem-Phong Vo
+     Used in: `src/core/random.mjs`, `src/field/ast.mjs`, `src/field/index.mjs`,
+              `src/bake/format.mjs`, `src/meshlet/clod.mjs`, `src/meshlet/stream.mjs`
+   - Mulberry32 (32-bit seeded PRNG, increment `0x6d2b79f5`; public domain):
+     Tommy Ettinger
+     Used in: `src/core/random.mjs`
+   - cyrb53 with MurmurHash3 `fmix32` finalizer constants (`2246822507`, `3266489909`; public domain):
+     bryc (cyrb53) / Austin Appleby (MurmurHash3)
+     Used in: `src/core/random.mjs`
+   - lowbias32 (32-bit integer hash finalizer, constants `0x7feb352d`, `0x846ca68b`; Unlicense / public domain):
+     Chris Wellons (`hash-prospector`)
+     Used in: `src/core/random.mjs`

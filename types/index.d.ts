@@ -136,6 +136,9 @@ export {
   saveEntityAnchor,
   restoreEntityAnchor,
   materializeIRToScene,
+  registerGenerator,
+  unregisterGenerator,
+  hasGenerator,
 } from './ir.js';
 export type {
   IRDocument,

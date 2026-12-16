@@ -12,7 +12,7 @@ export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture met
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   ...TEXTURE_SLOTS,
-  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
@@ -215,7 +215,7 @@ export function normalizeMaterial(desc = {}, report = null) {
   for (const [k, d, nn] of [['iridescenceThicknessRange', [100, 400], true], ['uvScale', 1], ['uvOffset', 0], ['spriteCenter', 0.5]]) out[k] = pair(k, d, nn);
   for (const [k, d] of [['lightmapUvOffset', 0], ['lightmapUvScale', 1]]) out[k] = m[k] == null ? null : pair(k, d);
   for (const k of ['wrapS', 'wrapT']) out[k] = code(m[k] ?? m.baseColorTexture?.[k], WRAP_MODES, at(k));
-  for (const k of 'doubleSided unlit lightmapReplacesAmbient polygonOffset wireframe clipIntersection lineWorldUnits'.split(' ')) out[k] = !!m[k];
+  for (const k of 'doubleSided unlit lightmapReplacesAmbient polygonOffset wireframe clipIntersection lineWorldUnits ssss'.split(' ')) out[k] = !!m[k];
   for (const [k, d, lo, hi] of [
     ['roughness', glass ? 0.06 : water ? 0.08 : 0.55], ['metallic', 0], ['clearcoat', 0], ['clearcoatRoughness', 0.08],
     ['emissiveIntensity', 1, 0, I], ['lightmapIntensity', 1, 0, I], ['lightmapUvRotation', 0, -I, I], ['ior', water ? 1.333 : 1.5, 1, I],
@@ -223,7 +223,7 @@ export function normalizeMaterial(desc = {}, report = null) {
     ['iridescenceIor', 1.3, 1, I], ['specularFactor', 1], ['uvRotation', 0, -I, I], ['normalStrength', m.normalTexture?.scale ?? 1, -I, I],
     ['aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)], ['edgeWear', procedural ? 0.3 : 0, 0, I],
     ['edgeWearRoughDelta', -0.16, -1, 1], ['cavityDarken', procedural ? 0.6 : 0], ['anisotropy', 0, -1, 1], ['anisoAngle', 0, -I, I],
-    ['sss', 0], ['wind', 0, 0, I], ['windFreq', 1.25, 0, I], ['polygonOffsetFactor', 0, -1e4, 1e4], ['polygonOffsetUnits', 0, -1e4, 1e4],
+    ['sss', 0], ['ssssRadius', 0.015, 0, I], ['ssssStrength', 1, 0, I], ['wind', 0, 0, I], ['windFreq', 1.25, 0, I], ['polygonOffsetFactor', 0, -1e4, 1e4], ['polygonOffsetUnits', 0, -1e4, 1e4],
     ['pointSize', 4, 0.25, 1024], ['lineWidth', 1.75, 0.25, 1024], ['spriteRotation', 0, -I, I],
   ]) out[k] = num(k, d, lo, hi);
   for (const k of TEXTURE_SLOTS) out[k] = m[k] ?? null;
