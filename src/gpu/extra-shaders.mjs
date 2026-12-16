@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
-import { EVAL_CLIP_WGSL, SCATTER_WGSL } from './pbr-include.mjs';
+import { EVAL_CLIP_WGSL, SCATTER_WGSL, traitBits } from './pbr-include.mjs';
 import {
   G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
   G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS, PBR_MESH_WGSL,
@@ -34,12 +34,12 @@ const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCo
 const GROUP0_SAMPLED_TEXTURES = 12;
 
 /** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying WebGPU 1.0 texture limits. */
-export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16) {
+export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false) {
   if (!textures || typeof textures !== 'object') return [];
   const entries = Array.isArray(textures) ? textures.map((t) => [t.name, t]) : Object.entries(textures);
-  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - GROUP0_SAMPLED_TEXTURES);
+  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - GROUP0_SAMPLED_TEXTURES - (lightExtActive ? 1 : 0));
   if (entries.length > maxExt) {
-    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after 12 engine textures); clamping to ${maxExt}.`);
+    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after ${GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0)} engine textures); clamping to ${maxExt}.`);
   }
   const usedList = Array.isArray(texturesUsed) ? texturesUsed : [];
   const seenSamplers = new Set();
@@ -48,7 +48,7 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
     const [rawName, spec] = entries[i];
     if (!rawName || !spec || typeof spec !== 'object') continue;
     const wgslName = String(rawName).replace(/[^A-Za-z0-9_]/g, '_');
-    const dimension = spec.dimension === '3d' || spec.dimension === 'cube' || spec.dimension === '2d-array' ? spec.dimension : '2d';
+    const dimension = spec.dimension === 'external' || spec.dimension === '3d' || spec.dimension === 'cube' || spec.dimension === '2d-array' ? spec.dimension : '2d';
     const sampleType = spec.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float';
     const matched = usedList.find((u) => u && u.texture === wgslName && u.sampler);
     let samplerName = String(spec.samplerName || matched?.sampler || `${wgslName}_smp`).replace(/[^A-Za-z0-9_]/g, '_');
@@ -62,6 +62,7 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
       samplerName,
       bindingTex: 1 + out.length * 2,
       bindingSmp: 2 + out.length * 2,
+      source: spec.source ?? null,
       view: spec.view ?? null,
       texture: spec.texture ?? null,
       sampler: spec.sampler ?? null,
@@ -76,7 +77,7 @@ export function buildExternalTextureBindingsWgsl(extSpecs, hasLiveUniforms = fal
   const lines = [];
   if (!hasLiveUniforms) lines.push('@group(2)@binding(0)var<uniform>u_g4f:array<vec4f,1>;');
   for (const t of extSpecs) {
-    const wgslDim = t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : t.dimension === '2d-array' ? 'texture_2d_array<f32>' : 'texture_2d<f32>';
+    const wgslDim = t.dimension === 'external' ? 'texture_external' : t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : t.dimension === '2d-array' ? 'texture_2d_array<f32>' : 'texture_2d<f32>';
     lines.push(`@group(2)@binding(${t.bindingTex})var ${t.wgslName}:${wgslDim};`);
     lines.push(`@group(2)@binding(${t.bindingSmp})var ${t.samplerName}:sampler;`);
   }
@@ -95,8 +96,10 @@ function getFieldGroup2Layout(device, layouts, extSpecs) {
     const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
     bgl = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }, ...extSpecs.flatMap((t) => [
-        { binding: t.bindingTex, visibility: VF, texture: { sampleType: t.sampleType, viewDimension: t.dimension } },
-        { binding: t.bindingSmp, visibility: VF, sampler: { type: t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } },
+        t.dimension === 'external'
+          ? { binding: t.bindingTex, visibility: VF, externalTexture: {} }
+          : { binding: t.bindingTex, visibility: VF, texture: { sampleType: t.sampleType, viewDimension: t.dimension } },
+        { binding: t.bindingSmp, visibility: VF, sampler: { type: t.dimension !== 'external' && t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } },
       ])],
     });
     map.set(key, bgl);
@@ -141,16 +144,37 @@ export function buildFieldGroup2(scene, m) {
   const views = m.extTexViews ?? {};
   for (const t of specs) {
     const ov = views[t.name];
-    let view = null, sampler = null;
+    let resource = null, sampler = null;
+    if (t.dimension === 'external') {
+      const isExtObj = (v) => Boolean(v && ((typeof GPUExternalTexture !== 'undefined' && v instanceof GPUExternalTexture) || v.__isExternalTexture));
+      if (isExtObj(ov)) resource = ov;
+      else if (ov?.externalTexture) { resource = ov.externalTexture; sampler = ov.sampler ?? null; }
+      else {
+        const src = ov?.source ?? t.source;
+        const ready = src && (typeof src.readyState !== 'number' || src.readyState >= 2);
+        if (ready && typeof d.importExternalTexture === 'function') {
+          try { resource = d.importExternalTexture({ source: src }); } catch { /* fallback to 2D view when video/frame unavailable */ }
+        }
+        if (!resource && ov) {
+          if (typeof ov.createView === 'function') resource = ov.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 });
+          else if (ov.view) { resource = ov.view; sampler = ov.sampler ?? null; }
+          else if (ov.texture?.createView) { resource = ov.texture.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 }); sampler = ov.sampler ?? null; }
+        }
+      }
+      sampler ??= t.sampler ?? getSmp('float');
+      entries.push({ binding: t.bindingTex, resource: resource ?? getFbView('2d') });
+      entries.push({ binding: t.bindingSmp, resource: sampler });
+      continue;
+    }
     if (ov) {
-      if (typeof ov.createView === 'function') view = ov.createView({ dimension: t.dimension });
-      else if (ov.view) { view = ov.view; sampler = ov.sampler ?? null; }
-      else if (ov.texture && typeof ov.texture.createView === 'function') { view = ov.texture.createView({ dimension: t.dimension }); sampler = ov.sampler ?? null; }
-      else view = ov;
-    } else if (t.view) view = t.view;
-    else if (t.texture && typeof t.texture.createView === 'function') view = t.texture.createView({ dimension: t.dimension });
+      if (typeof ov.createView === 'function') resource = ov.createView({ dimension: t.dimension });
+      else if (ov.view) { resource = ov.view; sampler = ov.sampler ?? null; }
+      else if (ov.texture && typeof ov.texture.createView === 'function') { resource = ov.texture.createView({ dimension: t.dimension }); sampler = ov.sampler ?? null; }
+      else resource = ov;
+    } else if (t.view) resource = t.view;
+    else if (t.texture && typeof t.texture.createView === 'function') resource = t.texture.createView({ dimension: t.dimension });
     sampler ??= t.sampler ?? getSmp(t.sampleType);
-    entries.push({ binding: t.bindingTex, resource: view ?? getFbView(t.dimension) });
+    entries.push({ binding: t.bindingTex, resource: resource ?? getFbView(t.dimension) });
     entries.push({ binding: t.bindingSmp, resource: sampler });
   }
   return d.createBindGroup({ layout: getFieldGroup2Layout(d, scene.layouts, specs), entries });
@@ -222,7 +246,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const bumpCode = hasAnalyticGrad
     ? `let hg=${gradCall};let sg=hg-Ng*dot(hg,Ng);N=safeNormalize(N-sg*(mt.texMapping.w*0.35),Ng);`
     : (hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(mt.texMapping.w*0.35),Ng);' : '');
-  const extSpecs = Array.isArray(opts?.extTextures) ? opts.extTextures : normalizeExtTextureSpecs(opts?.textures, opts?.texturesUsed, opts?.maxSampledTexturesPerStage ?? 16);
+  const extSpecs = Array.isArray(opts?.extTextures) ? opts.extTextures : normalizeExtTextureSpecs(opts?.textures, opts?.texturesUsed, opts?.maxSampledTexturesPerStage ?? 16, Boolean(opts?.lightExtActive));
   const extBindWgsl = buildExternalTextureBindingsWgsl(extSpecs, /\bvar<uniform>\s*u_g4f\b/.test(s));
   return `${pbrInclude}${MESH_VSOUT}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
@@ -582,7 +606,8 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     ['blendDS', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'none', 1],
   ];
   const fields = extractFieldUniforms(graph);
-  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16);
+  const lightExtActive = Boolean(pipes.traits >= 0 && (pipes.traits & traitBits({ LIGHT_EXT: true })));
+  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16, lightExtActive);
   const group2Layout = fields.length || extTextures.length ? getFieldGroup2Layout(d, l, extTextures) : null;
   made.group2Layout = group2Layout;
   made.extTextures = extTextures;
@@ -593,9 +618,12 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     heightGradFn: graph.heightGradFn,
     displacementSpace: graph.vertexCompiled?.displacementSpace,
     extTextures,
+    lightExtActive,
   })), pipes.ddgiWgsl);
   const module = d.createShaderModule({ code });
-  const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])] });
+  const groups = [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])];
+  const layout = d.createPipelineLayout({ bindGroupLayouts: groups });
+  pipes._plGroups?.set(layout, groups);
   const like = pipes.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];
   for (const [variant, entryPoint, target, depthWriteEnabled, cullMode, sampleCount] of variants) {
     for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {

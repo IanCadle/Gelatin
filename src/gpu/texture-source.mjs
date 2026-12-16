@@ -2,15 +2,16 @@
 // Kept apart from the baker so a page without WebGPU or textures never downloads baker shaders.
 import { warnOnce } from '../core/index.mjs';
 
-const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
+const isVid = (v) => (typeof HTMLVideoElement !== 'undefined' && v instanceof HTMLVideoElement) || (typeof VideoFrame !== 'undefined' && v instanceof VideoFrame);
+const isDrawable = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas) || isVid(v);
 const isGpuTex = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
 const toU8 = (v) => {
   if (v instanceof Uint8Array) return v;
   if (v instanceof ArrayBuffer || Array.isArray(v)) return new Uint8Array(v);
   return ArrayBuffer.isView(v) && !(v.BYTES_PER_ELEMENT > 1) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null;
 };
-/** Width and height of the picture itself: the `width` of an <img> is its size on the page. */
-export const pictureSize = (p) => [(p.naturalWidth ?? p.width) | 0, (p.naturalHeight ?? p.height) | 0];
+/** Width and height of the picture itself: video/VideoFrame/<img> intrinsic dimensions over CSS box size. */
+export const pictureSize = (p) => [(p.videoWidth ?? p.displayWidth ?? p.codedWidth ?? p.naturalWidth ?? p.width) | 0, (p.videoHeight ?? p.displayHeight ?? p.codedHeight ?? p.naturalHeight ?? p.height) | 0];
 
 export function sniffImageDimensions(bytes) {
   const u = toU8(bytes);
@@ -69,9 +70,9 @@ export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(
     return source(`url:${url}`, { url, isKtx2, ...(isKtx2 ? { mimeType: 'image/ktx2' } : null) });
   };
   const drawn = (bitmap) => {
-    const [width, height] = pictureSize(bitmap);
-    // An <img> has no size until it has loaded.
-    return width > 0 && height > 0 || typeof bitmap.decode === 'function' ? source(bitmap, { bitmap, width, height }) : no('the picture is 0 pixels wide or high, or was closed');
+    const [width, height] = pictureSize(bitmap), vid = isVid(bitmap);
+    // An <img> or <video> may have 0x0 size until metadata/decode completes.
+    return width > 0 && height > 0 || typeof bitmap.decode === 'function' || vid ? source(bitmap, { bitmap, width, height, ...(vid ? { isVideo: true, dynamic: true } : null) }) : no('the picture is 0 pixels wide or high, or was closed');
   };
   const file = (data, type) => {
     if (data instanceof Blob) {
@@ -115,14 +116,18 @@ export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(
     }
     if (bytes) return file(bytes, ref.mimeType);
     if (ref.bitmap) return drawn(ref.bitmap);
-    if (ref.image) return resolveExternalTexSource(ref.image, scene, refuse);
-    if (ref.ktx2) return resolveExternalTexSource(ref.ktx2, scene, refuse);
+    if (ref.source && ref.source !== ref) return resolveExternalTexSource(ref.source, scene, refuse);
+    if (ref.image || ref.ktx2) return resolveExternalTexSource(ref.image ?? ref.ktx2, scene, refuse);
     if (url) return web(String(url).trim());
     if (typeof ref.index === 'number') return textureAt(ref.index);
     if (typeof ref.imageIndex === 'number') return listed(scene?.images?.[ref.imageIndex], `image ${ref.imageIndex}`);
     return no('it is not a picture: give a URL, a File or Blob, the bytes of a file, { rgba, width, height }, an image, a canvas or a texture');
   };
   const picture = found();
-  if (picture && ref.srgb !== undefined) picture.srgb = ref.srgb;
+  if (picture) {
+    if (ref.srgb !== undefined) picture.srgb = ref.srgb;
+    if (ref.dynamic) picture.dynamic = true;
+    if (ref.flipY) picture.flipY = true;
+  }
   return picture;
 }

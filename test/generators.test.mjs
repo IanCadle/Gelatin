@@ -73,6 +73,7 @@ test('every shape function is in the table', () => {
     'mergeMeshes', 'sdfFromOps', 'transformMesh',
     'validate', 'MeshBuilder', 'grid', 'oceanClipmapGrid',
     'extrude', 'samplePathFrames',
+    'createSpline', 'catmullRomSpline', 'cubicBezierSpline', 'nurbsSpline', 'tubeFromCurve',
     'polygonArea', 'pointInPolygon', 'offsetPolygon', 'clipPolygonByLine',
     'voronoiFracture',
   ];

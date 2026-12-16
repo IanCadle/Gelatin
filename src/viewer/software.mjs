@@ -2,8 +2,9 @@
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
 import { AOV_MODES, aovName, clamp, linearToSrgb, mat4, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { asScene } from '../gpu/live-scene.mjs';
-let swPrimMod = null;
+let swPrimMod = null, swIoMod = null;
 const loadSwPrims = () => swPrimMod ? Promise.resolve(swPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (swPrimMod = m));
+const loadSwIo = () => swIoMod ? Promise.resolve(swIoMod) : import('./viewer-io.mjs').then((m) => (swIoMod = m));
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
@@ -249,7 +250,9 @@ export function renderSoftware(input, camera = null, opts = {}) {
     for (let i = 0; i < picture.length; i++) picture[i] = back[i % 3];
   }
 
-  const items = readItems(scene);
+  const camMask = (opts.layerMask ?? camera?.layerMask ?? 1) >>> 0;
+  const ro = (it) => it.entry.renderOrder || 0;
+  const items = readItems(scene).filter((it) => ((it.entry.layerMask ?? 1) & camMask) !== 0).sort((a, b) => ro(a) - ro(b));
   for (const item of items) {
     if (!idMap.has(item.pickId)) idMap.set(item.pickId, { id: item.id, name: item.name, layer: item.layer, objectIndex: item.index });
     item.image = imageOf(scene, item, opts.loading, opts.errors);
@@ -400,7 +403,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const isOverlay = (it) => it.material.depthTest === false;
   const isPointOrBb = (it) => (it.entry.topology ?? it.entry.mesh.topology) === 'point-list' || Boolean(it.material.billboard);
   const customBl = (it) => it.material.blending !== 'normal';
-  const sorted = (pred) => items.filter(pred).sort((a, b) => away(b) - away(a));
+  const sorted = (pred) => items.filter(pred).sort((a, b) => ro(a) - ro(b) || away(b) - away(a));
   for (const item of items) if (!isOverlay(item) && !isPointOrBb(item) && !customBl(item) && isSolid(item)) drawItem(item, 'solid', bothSides(item));
   for (const item of items) if (!isOverlay(item) && item.layer === 'water') drawItem(item, 'water', 'both');
   // From here on things hide nothing behind them, so what is nearest is noted apart from what hides.
@@ -420,6 +423,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
     if (mode === 0) toneMap(c, Math.max(env.exposure, 0.05));
     for (let k = 0; k < 3; k++) rgba[i * 4 + k] = c[k] * 255;
   }
+  if (opts.selectionIds?.size > 0 && mode === 0) swIoMod?.applySoftwareSelectionOutline(rgba, pickIds, idMap, width, height, opts.selectionIds, opts.selectionOpts);
   stats.renderTimeMs = performance.now() - started;
   return { width, height, rgba, depth: nearest, pickIds, normals, idMap, camera: cam, stats };
 }
@@ -478,6 +482,9 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.canvas = canvas?.getContext ? canvas : null;
     /** The last picture, as renderSoftware() returned it. */
     this.frame = null;
+    this._camMask = 1;
+    this._sel = null;
+    this._selOpts = null;
   }
 
   async init(canvas = null, opts = {}) {
@@ -486,7 +493,7 @@ export class SoftwareRenderer extends FallbackRenderer {
     this._context = this.canvas?.getContext('2d') ?? null;
     if (this.canvas && !this._context) throw new Error('This canvas cannot be drawn on with 2D commands.');
     this.resize(this.canvas?.width || 320, this.canvas?.height || 240);
-    await loadSwPrims();
+    await Promise.all([loadSwPrims(), loadSwIo()]);
     this.initialized = true;
     return this;
   }
@@ -501,6 +508,10 @@ export class SoftwareRenderer extends FallbackRenderer {
   updateMeshVertices(ref, patch, opts = null) { return swPrimMod ? swPrimMod.streamVertices(this._world, ref, patch, opts) : false; }
   drawPoints(a, b = null, c = null) { return swPrimMod ? swPrimMod.runFallbackDrawPoints(this, this._world, a, b, c) : null; }
   addSprite(a, b = null) { return swPrimMod ? swPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
+  setCameraLayerMask(m) { return (this._camMask = m == null ? 1 : (m >>> 0)); }
+  getCameraLayerMask() { return this._camMask; }
+  setSelection(ids, opts = null) { this._sel = ids?.length ? new Set(ids) : null; this._selOpts = opts; return true; }
+  updateTexture() { IMAGES.clear(); return true; }
 
   _changed(what, m, patch) {
     if (what !== 'dressed' || patch.baseColorTexture == null) return;
@@ -508,10 +519,14 @@ export class SoftwareRenderer extends FallbackRenderer {
     IMAGES.delete(openTexture('software', this.scene, { id: m.id, material: patch })?.key);
   }
 
-  render(camera, time = 0) {
+  render(camera, time = 0, opts = null) {
     if (this.disposed) return false;
     const started = performance.now();
-    this.frame = renderSoftware(this.scene, camera, { width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors });
+    this._lastCam = camera; this._lastTime = time;
+    this.frame = renderSoftware(this.scene, camera, {
+      width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors,
+      layerMask: opts?.layerMask ?? camera?.layerMask ?? this._camMask, selectionIds: this._sel, selectionOpts: this._selOpts,
+    });
     this._drawn(started, 1, this.frame.stats.trianglesRasterized);
     if (!this._context) return true;
     const picture = new ImageData(this.frame.rgba, this.renderWidth, this.renderHeight);
@@ -531,9 +546,13 @@ export class SoftwareRenderer extends FallbackRenderer {
   }
 
   /** What the last frame shows at a pixel. */
-  async pickAt(x, y) {
-    const [px, py] = this._pixel(x, y), blocked = this._blocked(), f = this.frame;
+  async pickAt(x, y, camera = null, opts = null) {
+    const [px, py] = this._pixel(x, y), blocked = this._blocked();
     if (blocked) return this._miss(px, py, blocked);
+    const mask = opts?.layerMask != null ? (opts.layerMask >>> 0) : this._camMask;
+    const f = mask !== this._camMask
+      ? renderSoftware(this.scene, camera ?? this._lastCam, { width: this.renderWidth, height: this.renderHeight, aov: 'pickId', environment: this.environment, time: this._lastTime ?? 0, layerMask: mask })
+      : this.frame;
     const id = f.pickIds[Math.min(f.height - 1, Math.floor((py + 0.5) / this.height * f.height)) * f.width + Math.min(f.width - 1, Math.floor((px + 0.5) / this.width * f.width))];
     return id ? this._hit(px, py, id, this._world.picked(id)) : this._miss(px, py);
   }

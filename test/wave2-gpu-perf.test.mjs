@@ -730,7 +730,7 @@ fn subgroupBroadcastFirst(v: u32) -> u32 { return v; }
 // ============================================================================
 // TEST 6: Honest capabilities().externalTextures, WebGPU Labels, Opt-In timestamp-query & Exact VRAM/Upload Telemetry
 // ============================================================================
-test('6. capabilities().externalTextures===false, WebGPU labels, opt-in timestamp-query & exact VRAM/upload telemetry', async () => {
+test('6. capabilities().externalTextures===true, WebGPU labels, opt-in timestamp-query & exact VRAM/upload telemetry', async () => {
   install();
   log.errors.length = 0;
 
@@ -739,7 +739,7 @@ test('6. capabilities().externalTextures===false, WebGPU labels, opt-in timestam
     const { device, adapter, rec } = makeInstrumentedGpu({ features: ['timestamp-query'] });
     const r = new WebGpuCinemaRenderer({ gpu: { adapter, device }, ssao: false, ssgi: false, shadows: false });
     await r.init(canvas(320, 180));
-    assert.equal(r.capabilities().externalTextures, false, 'externalTextures must honestly report false');
+    assert.equal(r.capabilities().externalTextures, true, 'Wave 6 externalTextures must report true');
     assert.equal(r.capabilities().timestampQueries, false, 'timestamp-query must remain opt-in');
     assert.equal(rec.querySets.length, 0, 'no GPUQuerySet allocated when timestampQueries is off');
     r.dispose();

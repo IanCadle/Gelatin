@@ -23,3 +23,18 @@ export {
 
 export { bakeSceneSnapshot } from './bake.mjs';
 export { inspectSceneSnapshot, loadSceneSnapshot } from './load.mjs';
+export {
+  IMPOSTOR_MAGIC,
+  IMPOSTOR_PACK_CELL_WGSL,
+  IMPOSTOR_BILLBOARD_WGSL,
+  octahedralDirToUv,
+  octahedralUvToDir,
+  octEncodeNormal,
+  octDecodeNormal,
+  computeOctahedralBlendWeights,
+  createImpostorQuadMesh,
+  createImpostorMaterial,
+  sampleOctahedralImpostorCpu,
+  deserializeOctahedralImpostor,
+  bakeOctahedralImpostor,
+} from './impostor.mjs';

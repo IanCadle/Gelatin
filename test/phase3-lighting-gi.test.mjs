@@ -206,7 +206,7 @@ test('Phase 3 + 4A: Honest deferred hooks warn with 0 allocs, while all live Pha
   const caps = r.capabilities();
   assert.equal(caps.preSkinning, false, 'capabilities().preSkinning is false until setPreSkin(true) is enabled');
   assert.equal(caps.zBinning, false, 'capabilities() honestly reports zBinning=false');
-  assert.equal(caps.externalTextures, false, 'capabilities() honestly reports externalTextures=false');
+  assert.equal(caps.externalTextures, true, 'Wave 6 externalTextures live video/canvas textures enabled');
   for (const liveKey of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'reflectionProbes', 'style', 'vsm', 'rvt']) {
     assert.equal(caps[liveKey], true, `capabilities().${liveKey} must be true`);
   }

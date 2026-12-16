@@ -2,13 +2,17 @@
 import { parseColorLinear } from './color.mjs';
 import { readLight } from './scene.mjs';
 
+const EXT_K = 'layerMask cookie cookieIntensity cookieSize cookieMatrix cookieRepeat ies iesIntensityScale useRawCandela'.split(' ');
+
 /**
  * Light number `i` with every setting filled in: the colour linear, `dir` of length 1, the cones as half angles in radians,
  * and `range` null when none is given. Null when the light is switched off.
  */
 export function normalizeLight(given, i) {
   if (!given || given.enabled === false) return null;
-  const light = readLight(given, i), dir = light.dir ?? [0, -1, 0], length = Math.hypot(...dir), outerCone = light.outerCone ?? 0.45;
+  let clean = given;
+  for (const k of EXT_K) if (k in given) { clean = { ...given }; for (const j of EXT_K) delete clean[j]; break; }
+  const light = readLight(clean, i), dir = light.dir ?? [0, -1, 0], length = Math.hypot(...dir), outerCone = light.outerCone ?? 0.45;
   const type = light.type ?? (light.shape ? light.shape : (light.dir ? 'spot' : 'point'));
   const out = {
     type,
@@ -20,7 +24,12 @@ export function normalizeLight(given, i) {
     radius: light.radius ?? 0.25,
     outerCone, innerCone: light.innerCone ?? outerCone * 0.65,
     castShadow: Boolean(light.castShadow),
+    layerMask: given.layerMask == null ? 1 : (given.layerMask >>> 0),
   };
+  for (let j = 1; j < EXT_K.length; j++) {
+    const k = EXT_K[j];
+    if (given[k] != null) out[k] = j === 5 || j === 8 ? Boolean(given[k]) : (j === 2 || j === 7 ? Number(given[k]) : given[k]);
+  }
   if (type === 'rect' || type === 'disk' || type === 'tube' || type === 'area') {
     const shape = light.shape ?? (type === 'area' ? 'rect' : type);
     const rawUp = light.up ?? (Math.abs(out.dir[1]) > 0.98 ? [0, 0, 1] : [0, 1, 0]);

@@ -146,6 +146,126 @@ export interface LightDesc {
   castShadow?: boolean;
   /** The glTF node an imported light came from. */
   nodeIndex?: number;
+  /** 32-bit lighting/shadow visibility layer bitmask (default `1`; intersects object `layerMask`). */
+  layerMask?: number;
+  /** Projected gobo / cookie texture (2D for spot/directional, 6-face cubemap or equirectangular for point). */
+  cookie?: ExternalTextureSource | null;
+  /** Cookie projection blend intensity in `[0, 1]` (default `1`). */
+  cookieIntensity?: number;
+  /** Directional cookie world footprint in metres (`number` or `[width, height]`). */
+  cookieSize?: number | readonly [number, number];
+  /** Optional 4x4 projection matrix override for directional/spot cookies. */
+  cookieMatrix?: NumericArray | null;
+  /** Tile directional cookie texture when `true` instead of clamping (default `false`). */
+  cookieRepeat?: boolean;
+  /** IESNA LM-63 photometric light profile (ASCII text, bytes, or parsed profile object). */
+  ies?: string | ArrayBuffer | Uint8Array | Record<string, unknown> | null;
+  /** Scale multiplier applied to IES candela intensity (default `1`). */
+  iesIntensityScale?: number;
+  /** Use raw IES candela values instead of peak-normalized profile × `intensity` (default `false`). */
+  useRawCandela?: boolean;
+}
+
+export interface ExternalTextureOptions {
+  /** Automatically re-import/upload new video frames each tick (default `true`). */
+  autoUpdate?: boolean;
+  /** Vertically flip copied canvas/video frames (default `false`). */
+  flipY?: boolean;
+  /** Generate GPU mipmap chain on the fallback 2D texture (default `false`; disables zero-copy `GPUExternalTexture`). */
+  mipmaps?: boolean;
+  /** Interpret color data as sRGB (default `true`). */
+  srgb?: boolean;
+}
+
+export interface ExternalTextureHandle {
+  readonly source: unknown;
+  readonly dynamic: true;
+  readonly autoUpdate: boolean;
+  readonly flipY: boolean;
+  readonly mipmaps: boolean;
+  readonly srgb: boolean;
+  readonly isExternal: boolean;
+  readonly texture: GPUTexture | null;
+  readonly view: GPUTextureView | null;
+  readonly width: number;
+  readonly height: number;
+  readonly dirty: boolean;
+  markDirty(): void;
+  update(device?: GPUDevice | null): boolean;
+  getExternalTexture(device?: GPUDevice | null): { resource: unknown; isExternal: boolean } | null;
+  dispose(): void;
+}
+
+export interface PlanarMirrorOptions {
+  id?: string;
+  /** World-space point on the reflection plane (default `[0, 0, 0]`). */
+  pos?: Vec3Input;
+  /** Outward reflection plane normal (default `[0, 1, 0]`). */
+  normal?: Vec3Input;
+  /** Mirror plane `[width, height]` in metres when using the built-in quad mesh (default `[10, 10]`). */
+  size?: number | readonly [number, number];
+  /** Optional custom mirror mesh (overrides `size`). */
+  mesh?: MeshData | null;
+  transform?: TransformInput | null;
+  /** Offscreen reflection target resolution scale in `[0.125, 1.0]` (default `0.5`). */
+  resolutionScale?: number;
+  format?: 'rgba16float' | 'rgba8unorm';
+  /** Generate GPU mipmaps for roughness-based glossy reflection blur (default `roughness > 0.02`). */
+  mipmaps?: boolean;
+  /** Surface roughness in `[0, 1]` driving mipmap blur level (default `0`). */
+  roughness?: number;
+  /** Subtle UV wave distortion amplitude for wet/rippled surfaces (default `0`). */
+  normalDistortion?: number;
+  /** Reflection color tint (default `'#ffffff'`). */
+  tint?: ColorInput;
+  /** Fresnel blend weight in `[0, 1]` (default `1`). */
+  fresnel?: number;
+  /** Base reflectivity in `[0, 1]` (default `1`). */
+  reflectivity?: number;
+  /** Oblique/clip-plane bias in metres to prevent self-intersection artifacts (default `0.005`). */
+  clipBias?: number;
+  /** Optional 32-bit visibility layer bitmask rendered into the reflection pass. */
+  layerMask?: number | null;
+  /** 32-bit visibility layer bitmask of the mirror surface object itself (default `1`). */
+  objectLayerMask?: number;
+  renderOrder?: number;
+  excludeIds?: readonly (string | number)[];
+  /** Frame update cadence (`1` = every frame, `0` = manual `update()` only; default `1`). */
+  updateInterval?: number;
+  doubleSided?: boolean;
+}
+
+export interface PlanarMirrorHandle {
+  readonly id: string;
+  readonly texture: GPUTexture | null;
+  readonly view: GPUTextureView | null;
+  readonly lastPose: Record<string, unknown> | null;
+  readonly culled: boolean;
+  update(camera?: RenderCameraInput | null, time?: number): boolean;
+  setPlane(pos?: Vec3Input | null, normal?: Vec3Input | null): void;
+  setOptions(patch?: Partial<PlanarMirrorOptions>): void;
+  dispose(): void;
+}
+
+export interface SelectionHighlightOptions {
+  /** Primary visible outline color (default `'#ffaa22'`). */
+  color?: ColorInput;
+  /** X-ray outline color behind occluding geometry (defaults to `color`). */
+  occludedColor?: ColorInput;
+  /** Outline thickness in pixels, clamped to `[0, 32]` (default `2.5`). */
+  width?: number;
+  /** Alias for `width`. */
+  outlineWidth?: number;
+  /** Visible outline opacity in `[0, 1]` (default `1.0`). */
+  opacity?: number;
+  /** Occluded X-ray outline opacity in `[0, 1]` (default `0.28`). */
+  occludedOpacity?: number;
+  /** Alias for `occludedOpacity`. */
+  occludedAlpha?: number;
+  /** Interior selection tint opacity in `[0, 1]` (default `0.08`). */
+  fillOpacity?: number;
+  /** Anti-aliased edge feather in pixels (default `0.65`). */
+  aaSoftness?: number;
 }
 
 /** Picture for a material texture slot: a URL, encoded bytes, raw pixels `{ rgba, width, height }`, an image, or a glTF texture reference. */
@@ -551,8 +671,8 @@ export type RenderMaterialInput = MaterialInput | MaterialDesc;
 export interface RenderObjectInput extends Omit<SceneAddOptions, 'skinIndex'> {
   id?: string;
   mesh: MeshData;
-  /** A description, or the id, name or index of one in `scene.materials`. */
-  material?: RenderMaterialInput | string | number;
+  /** A description, an array of descriptions (paired with `mesh.groups`), or the id, name or index of one in `scene.materials`. */
+  material?: RenderMaterialInput | readonly (RenderMaterialInput | string | number)[] | string | number;
   materialIndex?: number;
   transform?: TransformInput;
   /** A place in `scene.skins`, or a skin's id or name. */
@@ -574,7 +694,7 @@ export interface RenderScatterInput extends Partial<Omit<SceneScatterEntry, 'mes
   mesh: MeshData;
   /** From `packCompactScatter`. */
   records: ArrayBuffer | ArrayBufferView;
-  material?: RenderMaterialInput | string | number;
+  material?: RenderMaterialInput | readonly (RenderMaterialInput | string | number)[] | string | number;
 }
 
 /** Everything a scene may hold. `createScene()` and `loadGLB()` return one; plain data works as well. */
@@ -619,6 +739,10 @@ export interface SceneEdits {
   /** Move many objects in one call. Returns how many were moved. */
   updateTransforms(edits: readonly TransformEdit[]): number;
   setVisible(ref: string | number, visible: boolean): boolean;
+  /** Set explicit per-object render sort order (lower draws first; default `0`). */
+  setRenderOrder(ref: string | number, renderOrder: number): boolean;
+  /** Set 32-bit visibility/pick/shadow layer bitmask for an object (default `1`). */
+  setLayerMask(ref: string | number, layerMask: number): boolean;
   setMesh(ref: string | number, mesh: MeshData): boolean;
   /** In-place partial or full vertex slab streaming (`0` index/pipeline/bind-group rebuilds). */
   updateMeshVertices(ref: string | number | MeshData, patch: MeshVertexPatch, opts?: UpdateMeshVerticesOptions): boolean;
@@ -705,6 +829,8 @@ export interface DrawLinesOptions {
   blending?: MaterialBlendPreset;
   depthTest?: boolean;
   depthWrite?: boolean;
+  layerMask?: number;
+  renderOrder?: number;
 }
 
 export interface HdriOptions {
@@ -879,6 +1005,8 @@ export interface RenderToTextureOptions {
   clipPlane?: readonly [number, number, number, number] | Float32Array | null;
   /** Optional object/scatter IDs excluded cleanly for this RTT render without mutating scene visibility. */
   excludeIds?: readonly (string | number)[] | Set<string | number> | null;
+  /** Optional 32-bit visibility layer bitmask override for this offscreen render (default: active camera layerMask). */
+  layerMask?: number;
   /** When `true`, returns `{ texture, view, textures, views, depthTexture, depthView, width, height, format, formats, mipLevelCount, destroy, dispose }` directly with zero CPU readback. */
   gpuTexture?: boolean;
   /** Multi-attachment MRT specification (`1..8` targets, `<= 32` B/sample). Single-target path untouched when omitted. */
@@ -987,6 +1115,20 @@ export declare class WebGpuCinemaRenderer {
   bakeReflectionProbes(ids?: readonly string[] | string | null): Promise<number>;
   /** Set up to 6 scene-wide world-space clip planes (Float64 RTE shifted automatically). */
   setClipPlanes(planes: readonly ClipPlaneInput[] | null): void;
+  /** Set 32-bit camera visibility/pick layer bitmask (default `1`). */
+  setCameraLayerMask(layerMask?: number): number;
+  /** Return active 32-bit camera visibility layer bitmask. */
+  getCameraLayerMask(): number;
+  /** Create a live zero-copy video (`GPUExternalTexture`) or dynamic canvas texture handle. */
+  createExternalTexture(source: unknown, opts?: ExternalTextureOptions): Promise<ExternalTextureHandle | null>;
+  /** Stream a modified canvas, video frame, or material texture slice in-place with zero atlas rebuilds. */
+  updateTexture(targetOrSource?: unknown, slot?: string | null): Promise<boolean>;
+  /** Create a standalone gimbal-lock-free planar reflection target (zero recursive mirror bounces). */
+  createPlanarReflection(opts?: PlanarMirrorOptions): Promise<PlanarMirrorHandle | null>;
+  /** Create and attach a live Fresnel/roughness planar mirror surface to the scene. */
+  addPlanarMirror(id: string, opts?: PlanarMirrorOptions): Promise<PlanarMirrorHandle | null>;
+  /** Highlight selected scene object IDs with a screen-space Jump Flooding (JFA) outline + X-ray pass. */
+  setSelection(ids: string | readonly string[] | Set<string> | null, opts?: SelectionHighlightOptions | null): Promise<Set<string> | null>;
   /** Add or update a first-class attributed point cloud (`PointCloudDrawer`). */
   drawPoints(pointsOrOpts: Float32Array | readonly Vec3Input[] | DrawPointsOptions, opts?: DrawPointsOptions): string;
   /** Add or update a first-class camera-facing billboard sprite (`SpriteDrawer`). */
@@ -1044,7 +1186,7 @@ export declare class WebGpuCinemaRenderer {
   renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | GpuRenderToTextureHandle | null;
   /** Capture a 6-face right-handed cubemap at `position` with optional GPU FIS GGX PMREM and L2 SH projection. */
   renderToCubemap(position: Vec3Input, timeSec?: number, opts?: RenderToCubemapOptions): GpuCubemapHandle | null;
-  pickAt(x: number, y: number): Promise<GpuPickResult>;
+  pickAt(x: number, y: number, opts?: { layerMask?: number } | null): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
   getTelemetry(opts: { exact: true }): Promise<GpuTelemetry>;
   getTelemetry(opts?: { exact?: boolean }): GpuTelemetry | Promise<GpuTelemetry>;

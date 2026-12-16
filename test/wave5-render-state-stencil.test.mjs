@@ -208,8 +208,8 @@ test('2. GPU material packing (windFlags.z clipMask bits 16..22, spriteCenter/sp
   assert.equal(ext[22], 0.25);
   assert.equal(ext[23], 0.75);
   assert.equal(ext[30], 1.25);
-  assert.equal(ext[14], 0, 'Wave 6 lightmap slot o+14 remains free');
-  assert.equal(ext[15], 0, 'Wave 6 lightmap slot o+15 remains free');
+  assert.equal(ext[14], 0, 'Wave 6 lightmapIntensity o+14 is 0 when un-lightmapped');
+  assert.equal(ext[15], 0, 'Wave 6 lmFlags o+15 is 0 when un-lightmapped');
 
   const clipBit = traitBits({ CLIP: true });
   assert.equal(clipBit, 1 << 18);

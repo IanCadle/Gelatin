@@ -224,8 +224,8 @@ const sameMaterial = (a, b) => {
 };
 
 // Copied to the entry as given. The last five are read by the scene checker.
-const ADD_EXTRAS = ['userData', 'sharedPickId', 'skinIndex', 'nodeIndex', 'meshIndex', 'primitiveIndex', 'allowOverlap', 'isGround', 'floatingAllowed', 'collidable', 'ignorePinClearance'];
-const SCATTER_EXTRAS = ['userData', 'nodeIndex', 'instanceTransforms', 'floatingAllowed'];
+const ADD_EXTRAS = /* @__PURE__ */ 'userData sharedPickId skinIndex nodeIndex meshIndex primitiveIndex allowOverlap isGround floatingAllowed collidable ignorePinClearance renderOrder layerMask groups'.split(' ');
+const SCATTER_EXTRAS = /* @__PURE__ */ 'userData nodeIndex instanceTransforms floatingAllowed renderOrder layerMask'.split(' ');
 // A spread keeps a pure call alive in bundlers unless it is inside a function.
 const ADD_KEYS = /* @__PURE__ */ (() => new Set([
   ...PLACE_KEYS, 'layer', 'castShadow', 'receiveShadow', 'visible',
@@ -278,13 +278,13 @@ export function normalizeStyle(input = 'pbr') {
 
 /** Every setting of a light, with what it must be. `nodeIndex` is the glTF node that an imported light came from. */
 export const LIGHT_SETTINGS = /* @__PURE__ */ (() => {
-  const nonNeg = numberFrom(0), posNum = numberFrom(0.001);
-  return {
-    id: ANYTHING, name: ANYTHING, type: oneOf(['point', 'spot', 'directional', ...AREA_SHAPES, 'area']),
-    shape: oneOf(AREA_SHAPES), pos: TRIPLE, dir: DIRECTION, up: DIRECTION, color: ANYTHING, intensity: nonNeg, range: posNum,
-    radius: nonNeg, width: posNum, height: posNum, length: posNum,
-    innerCone: HALF_ANGLE, outerCone: HALF_ANGLE, twoSided: ANYTHING, castShadow: ANYTHING, enabled: ANYTHING, nodeIndex: ANYTHING,
+  const nonNeg = numberFrom(0), posNum = numberFrom(0.001), o = {
+    type: oneOf(['point', 'spot', 'directional', ...AREA_SHAPES, 'area']), shape: oneOf(AREA_SHAPES),
+    pos: TRIPLE, dir: DIRECTION, up: DIRECTION, intensity: nonNeg, radius: nonNeg, cookieIntensity: nonNeg, iesIntensityScale: nonNeg,
+    range: posNum, width: posNum, height: posNum, length: posNum, innerCone: HALF_ANGLE, outerCone: HALF_ANGLE,
   };
+  for (const k of 'id name color twoSided castShadow enabled nodeIndex layerMask cookie cookieSize cookieMatrix cookieRepeat ies useRawCandela'.split(' ')) o[k] = ANYTHING;
+  return o;
 })();
 const CONES = 'Use outerCone and innerCone, half angles in radians.';
 const OLD_LIGHT_KEYS = {

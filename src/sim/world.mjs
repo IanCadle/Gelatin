@@ -242,8 +242,9 @@ export function createWorld(backend, opts, backendWorld) {
   }
 
   const queryOf = (options, who) => {
-    if (options) checkKeys(options, ['mask', 'ignore'], who);
-    return [checkBits(options?.mask ?? ALL_LAYERS, who, 'mask'), idSet(options?.ignore)];
+    if (options) checkKeys(options, ['mask', 'layerMask', 'ignore'], who);
+    const bits = options?.layerMask !== undefined ? checkBits(options.layerMask, who, 'layerMask') : checkBits(options?.mask ?? ALL_LAYERS, who, 'mask');
+    return [bits, idSet(options?.ignore)];
   };
 
   const cast = (origin, direction, radius, maxDist, options, who) => {
@@ -380,17 +381,18 @@ export function createWorld(backend, opts, backendWorld) {
   function addTrigger(desc = {}) {
     const id = newId(hasTrigger, desc?.id, 'trigger');
     const who = `addTrigger("${id}")`;
-    checkKeys(desc, TRIGGER_KEYS, who);
-    const shape = desc.shape ?? 'box';
+    const clean = desc && 'layerMask' in desc ? (() => { const { layerMask, ...rest } = desc; return rest.mask === undefined ? { ...rest, mask: layerMask } : rest; })() : desc;
+    checkKeys(clean, TRIGGER_KEYS, who);
+    const shape = clean.shape ?? 'box';
     if (shape !== 'box' && shape !== 'sphere') throw new Error(`${who}: unknown shape "${shape}" (valid: box, sphere).`);
     const trigger = {
       id,
       shape,
-      ...readPose(desc, who),
+      ...readPose(clean, who),
       halfExtents: null,
       radius: 0,
-      mask: checkBits(desc.mask ?? ALL_LAYERS, who, 'mask'),
-      includeStatic: !!desc.includeStatic,
+      mask: checkBits(clean.mask ?? ALL_LAYERS, who, 'mask'),
+      includeStatic: !!clean.includeStatic,
       inside: new Set(),
       axes: new Float32Array(9),
     };
@@ -399,8 +401,8 @@ export function createWorld(backend, opts, backendWorld) {
       trigger.pos[1] -= sector.origin64[1];
       trigger.pos[2] -= sector.origin64[2];
     }
-    if (shape === 'sphere') trigger.radius = checkPositive(desc.radius ?? 0.5, who, 'radius');
-    else trigger.halfExtents = readHalfExtents(desc, who);
+    if (shape === 'sphere') trigger.radius = checkPositive(clean.radius ?? 0.5, who, 'radius');
+    else trigger.halfExtents = readHalfExtents(clean, who);
     quatToAxes(trigger.quat, 0, trigger.axes, 0);
     triggers.set(id, trigger);
     return id;
@@ -414,7 +416,8 @@ export function createWorld(backend, opts, backendWorld) {
         return loop.tick;
       },
       addBody(desc = {}) {
-        const body = readBody(desc, newId(backendWorld.has, desc?.id, 'body'), backend === 'rapier');
+        const clean = desc && 'layerMask' in desc ? (() => { const { layerMask, ...rest } = desc; return rest.layer === undefined ? { ...rest, layer: layerMask } : rest; })() : desc;
+        const body = readBody(clean, newId(backendWorld.has, clean?.id, 'body'), backend === 'rapier');
         if (sector) {
           body.pos[0] -= sector.origin64[0];
           body.pos[1] -= sector.origin64[1];

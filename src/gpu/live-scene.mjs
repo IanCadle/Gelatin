@@ -8,7 +8,9 @@ import {
 } from '../core/index.mjs';
 import { Index, moveRecord, moveRecordFast, moveRecordPosOnly, placeRecord, SceneRecords } from './scene-records.mjs';
 
-const isDrawableTex = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas);
+const isVidTex = (v) => (typeof HTMLVideoElement !== 'undefined' && v instanceof HTMLVideoElement) || (typeof VideoFrame !== 'undefined' && v instanceof VideoFrame);
+const subs = (r, fn) => { if (r.subRecords) for (const s of r.subRecords) fn(s); };
+const isDrawableTex = (v) => (typeof ImageBitmap !== 'undefined' && v instanceof ImageBitmap) || (typeof HTMLImageElement !== 'undefined' && v instanceof HTMLImageElement) || (typeof HTMLCanvasElement !== 'undefined' && v instanceof HTMLCanvasElement) || (typeof OffscreenCanvas !== 'undefined' && v instanceof OffscreenCanvas) || isVidTex(v);
 const isGpuTexRef = (v) => Boolean(v && typeof v === 'object' && typeof v.createView === 'function' && typeof v.width === 'number' && typeof v.height === 'number');
 const toU8Tex = (v) => (v instanceof Uint8Array ? v : v instanceof ArrayBuffer || Array.isArray(v) ? new Uint8Array(v) : ArrayBuffer.isView(v) && !(v.BYTES_PER_ELEMENT > 1) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null);
 const isKtx2Bytes = (u) => u && u.length >= 6 && u[0] === 0xab && u[1] === 0x4b && u[2] === 0x54 && u[3] === 0x58 && u[4] === 0x20 && u[5] === 0x32;
@@ -22,7 +24,7 @@ function checkTexPatch(ref, scene, fail) {
     if (!u?.length) return no('its bytes are not those of a file: give a Blob, an ArrayBuffer or a Uint8Array');
     return isKtx2Bytes(u) || t === 'image/ktx2' ? no(KTX2_MSG) : true;
   };
-  const drawn = (b) => ((b.naturalWidth ?? b.width) | 0) > 0 && ((b.naturalHeight ?? b.height) | 0) > 0 || typeof b.decode === 'function' ? true : no('the picture is 0 pixels wide or high, or was closed');
+  const drawn = (b) => (((b.videoWidth ?? b.displayWidth ?? b.codedWidth ?? b.naturalWidth ?? b.width) | 0) > 0 && ((b.videoHeight ?? b.displayHeight ?? b.codedHeight ?? b.naturalHeight ?? b.height) | 0) > 0) || typeof b.decode === 'function' || isVidTex(b) ? true : no('the picture is 0 pixels wide or high, or was closed');
   const listed = (e, nm) => (e && e !== ref ? checkTexPatch(e, scene, fail) : no(`the scene has no ${nm}`));
   if (typeof ref === 'number') return listed(scene?.textures?.[ref] ?? scene?.images?.[ref], `texture ${ref}`);
   if (typeof ref === 'string' || ref instanceof URL) return String(ref).trim() ? true : no('its URL is empty');
@@ -40,6 +42,7 @@ function checkTexPatch(ref, scene, fail) {
   }
   if (bytes) return file(bytes, ref.mimeType);
   if (ref.bitmap) return drawn(ref.bitmap);
+  if (ref.source && ref.source !== ref) return checkTexPatch(ref.source, scene, fail);
   if (ref.image) return checkTexPatch(ref.image, scene, fail);
   if (ref.ktx2) return no(KTX2_MSG);
   if (url) return String(url).trim() ? true : no('its URL is empty');
@@ -87,6 +90,8 @@ export class LiveScene {
     this.records = new SceneRecords((scene.objects ??= []));
     this.scatter = []; this.box = null;
     this.listsDirty = this.boundsDirty = true;
+    this.hasRenderOrder = this.hasCustomLayers = false;
+    this.pickLayerMasksVersion = 1;
     this.shadowVersion = 1;
   }
 
@@ -175,6 +180,7 @@ export class LiveScene {
   /** The material an object or scatter layer asks for, or text saying why there is none. */
   materialFor(o) {
     this.declareMaterials();
+    if (Array.isArray(o.material)) return this.materialFor({ ...o, material: o.material[0] });
     const { material: ref, materialIndex: at } = o, listed = this.declared[at];
     // An index belongs to the scene the object came from. Trust it only when it leads to the same material.
     if (ref && typeof ref === 'object' && listed && (listed.source === ref || Object.keys(ref).every((k) => ref[k] === listed.source[k]))) return listed;
@@ -200,7 +206,10 @@ export class LiveScene {
   }
 
   *wearers(m) {
-    for (const r of this.records) if (r.material === m) yield r;
+    for (const r of this.records) {
+      if (r.subRecords) { for (const sub of r.subRecords) if (sub.material === m) yield sub; }
+      else if (r.material === m) yield r;
+    }
     for (const s of this.scatter) if (s.material === m) yield s;
   }
 
@@ -324,7 +333,7 @@ export class LiveScene {
       const names = [...list.flatMap((s) => [s?.id, s?.name]), ...[...this.records].map((x) => x.skin && x.id)];
       return refuse(`Unknown skin or skinned object "${ref}" in updateSkinMatrices.${didYouMean(ref, names)}`);
     }
-    if (source === this.restSkin) { source = r.obj.skin = { jointCount: Math.max(64, pose.length / 16) }; this.useSkin(r, source); }
+    if (source === this.restSkin) { source = r.obj.skin = { jointCount: Math.max(64, pose.length / 16) }; this.deform(r); }
     const s = this.skins.get(source), kept = jointsOf(source);
     const room = s?.joints ?? source.jointCount ?? source.joints?.length ?? (kept ? kept.length / 16 : Infinity);
     if (pose.length > room * 16) return refuse(`Skin "${ref}" has ${room} joints, got matrices for ${pose.length / 16}.`);
@@ -342,10 +351,28 @@ export class LiveScene {
     let r;
     try { r = this.records.insert(obj, id, mesh); } catch (e) { this.freeMesh(mesh); this.freeMaterial(material); throw e; }
     mesh.users++; material.users++; r.material = material;
+    r.renderOrder = Number.isFinite(obj.renderOrder) ? obj.renderOrder : 0;
+    r.layerMask = obj.layerMask != null ? (obj.layerMask >>> 0) : 1;
+    if (r.renderOrder !== 0) this.hasRenderOrder = true;
+    if (r.layerMask !== 1) { this.hasCustomLayers = true; this.pickLayerMasksVersion++; }
     if (obj.pickId !== r.pickId) obj.pickId = r.pickId;
     this.readLayer(r, obj, `Object "${id}"`);
     // The name of a material that came with another object means nothing once that object is gone.
     if (typeof obj.material === 'string' && !material.declared && material.source !== this.noMaterial) obj.material = material.source;
+    const rawG = obj.groups?.length ? obj.groups : (obj.mesh?.groups?.length && (Array.isArray(obj.material) || obj.mesh.groups.some((g) => g?.material != null || g?.materialIndex != null)) ? obj.mesh.groups : null);
+    if (rawG) {
+      const subList = [];
+      for (let k = 0; k < rawG.length; k++) {
+        const g = rawG[k], start = (g?.firstIndex ?? g?.start ?? 0) | 0, cnt = (g?.count ?? 0) | 0;
+        if (cnt <= 0) continue;
+        const gm = g.material != null ? this.materialOrPlain({ material: g.material }, `Object "${id}" group ${k}`)
+          : Array.isArray(obj.material) ? this.materialOrPlain({ material: obj.material[g.materialIndex ?? 0] }, `Object "${id}" group ${k}`)
+          : g.materialIndex != null ? this.materialOrPlain({ materialIndex: g.materialIndex }, `Object "${id}" group ${k}`) : material;
+        gm.users++;
+        subList.push(Object.assign({}, r, { material: gm, skin: null, slot: -1, groupIndex: -1, morphSlot: -1, skinGroup: null, group: null, sliceStart: start, sliceCount: cnt, sliceMesh: null, parent: r, subIndex: k }));
+      }
+      if (subList.length) { r.subRecords = subList; r.isGroupParent = true; }
+    }
     if (mesh.deforms) this.deform(r);
     if (r.visible && r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
     return r;
@@ -376,7 +403,7 @@ export class LiveScene {
     try { r = this.insert(obj, id, m); } catch (e) { return refuse(`${e.message} The object was not added.`); }
     // The entry looks like one that createScene() makes.
     const at = this.declared.indexOf(m);
-    Object.assign(obj, { name: r.name, pickId: r.pickId, material: m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
+    Object.assign(obj, { name: r.name, pickId: r.pickId, material: Array.isArray(obj.material) ? obj.material : m.source, materialIndex: at, layer: r.layer ?? m.look.layer });
     if (at < 0) delete obj.materialIndex;
     const t = obj.transform;
     if (t && typeof t === 'object' && t.length === undefined && t.matrix == null && t.quat == null
@@ -404,9 +431,11 @@ export class LiveScene {
     this.records.remove(r);
     r.mesh.users--; r.material.users--;
     const fast = this.removed(r);
+    subs(r, (s) => { s.material.users--; this.freeMaterial(s.material); });
     if (r.skin) this.useSkin(r, null);
     this.freeMesh(r.mesh); this.freeMaterial(r.material);
-    if (!fast) this.listsDirty = true;
+    if (!fast || r.subRecords) this.listsDirty = true;
+    if (r.layerMask !== 1) this.pickLayerMasksVersion++;
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
@@ -423,12 +452,14 @@ export class LiveScene {
   move(r, tm) {
     if (!tm || typeof tm !== 'object') return refuse(`The transform of "${r.id}" needs { pos, rot, quat, scale } or 16 numbers.`);
     if (moveRecordFast(r, tm)) {
+      subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
       this.movedFast(r);
       if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
       return true;
     }
     const was = r.mirrored;
     try { moveRecord(r, tm); } catch (e) { return refuse(`${e.message} The object was not moved.`); }
+    subs(r, (s) => { s.mirrored = r.mirrored; s.center = r.center; s.radius = r.radius; this.moved(s, r.mirrored !== was); });
     this.moved(r, r.mirrored !== was);
     if (r.visible && r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
     return true;
@@ -437,6 +468,7 @@ export class LiveScene {
   /** Fast numeric position-only update (`updateTransformXYZ` / `updatePositions`). */
   movePosOnly(r, x, y, z) {
     if (!moveRecordPosOnly(r, x, y, z)) return refuse(`The transform of "${r.id}" needs finite [x, y, z] numbers.`);
+    subs(r, (s) => { s.center = r.center; s.radius = r.radius; this.movedFast(s); });
     this.movedFast(r);
     if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
     return true;
@@ -445,8 +477,28 @@ export class LiveScene {
   show(r, visible) {
     if (r.visible === visible) return;
     r.visible = r.obj.visible = visible;
-    if (!this.visibilityChanged(r, visible)) this.listsDirty = true;
+    const fast = r.subRecords ? r.subRecords.every((s) => { s.visible = visible; return this.visibilityChanged(s, visible); }) : this.visibilityChanged(r, visible);
+    if (!fast) this.listsDirty = true;
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
+  }
+
+  setRenderOrder(r, o) {
+    const v = Number.isFinite(o) ? o : 0;
+    if (r.renderOrder === v) return true;
+    r.renderOrder = r.obj.renderOrder = v;
+    if (v) this.hasRenderOrder = true;
+    subs(r, (s) => { s.renderOrder = v; s.group = null; });
+    r.group = null; this.listsDirty = true; return true;
+  }
+
+  setLayerMask(r, m) {
+    const v = (m ?? 1) >>> 0;
+    if (r.layerMask === v) return true;
+    r.layerMask = r.obj.layerMask = v;
+    if (v !== 1) this.hasCustomLayers = true;
+    this.pickLayerMasksVersion++;
+    subs(r, (s) => { s.layerMask = v; s.group = null; });
+    r.group = null; this.listsDirty = true; return true;
   }
 
   showScatter(s, visible) {
@@ -471,7 +523,10 @@ export class LiveScene {
       r.mesh = this.meshOf(source); r.mesh.users++; old.users--; this.freeMesh(old);
       r.obj.mesh = source; r.topology = r.obj.topology ?? source.topology ?? 'triangle-list';
     }
-    for (const x of again ? this.records : [r]) if (x.mesh === r.mesh) { this.deform(x); placeRecord(x); this.remeshed(x); }
+    for (const x of again ? this.records : [r]) if (x.mesh === r.mesh) {
+      this.deform(x); placeRecord(x); this.remeshed(x);
+      subs(x, (s) => { s.mesh = x.mesh; s.sliceMesh = null; s.center = x.center; s.radius = x.radius; });
+    }
     if (again) for (const s of this.scatter) if (s.mesh === old) this.rescattered(s);
     this.listsDirty = true;
     if (r.castShadow || (again && this.scatter.some((s) => s.mesh === old && s.castShadow))) { this.boundsDirty = true; this.shadowVersion++; }
@@ -500,6 +555,7 @@ export class LiveScene {
       const hidden = ly.visible === false;
       const s = {
         id: label, name: String(ly.name ?? label), obj: ly, isScatter: true, count: n, words, mesh, material, layer: null, hidden, visible: hidden ? 0 : n, castShadow: ly.castShadow !== false,
+        renderOrder: Number.isFinite(ly.renderOrder) ? ly.renderOrder : 0, layerMask: ly.layerMask != null ? (ly.layerMask >>> 0) : 1,
         maxDistance: Number.isFinite(ly.maxDistance) && ly.maxDistance > 0 ? ly.maxDistance : 0,
         /** Where its copies stand, and the scale of the largest. */
         low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity], size: 0,
@@ -655,6 +711,14 @@ export class SceneEdits {
     const r = this._object(ref, 'setVisible');
     if (r) w.show(r, Boolean(visible));
     return Boolean(r);
+  }
+  setRenderOrder(ref, order) {
+    const r = this._object(ref, 'setRenderOrder');
+    return r ? this._world.setRenderOrder(r, order) : false;
+  }
+  setLayerMask(ref, mask) {
+    const r = this._object(ref, 'setLayerMask');
+    return r ? this._world.setLayerMask(r, mask) : false;
   }
   setMesh(ref, mesh) {
     const r = this._object(ref, 'setMesh');

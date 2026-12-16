@@ -41,8 +41,8 @@ function slotXf(m, key) {
   return [m.uvOffset[0], m.uvOffset[1], m.uvScale[0], m.uvScale[1], Math.cos(m.uvRotation), Math.sin(m.uvRotation)];
 }
 
-/** Write per-slot texture transforms, wrap modes, UV set bits, sheen & iridescence: 224 bytes (56 floats) at `out[o]`. */
-export function packMaterialExt(m, out, o = 0) {
+/** Write per-slot texture transforms, wrap modes, UV set bits, lightmap, sprite, sheen & iridescence: 224 bytes (56 floats) at `out[o]`. */
+export function packMaterialExt(m, out, o = 0, { images = null } = {}) {
   const slots = [
     'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture',
     m.layer === 'glass' ? (m.thicknessTexture ? 'thicknessTexture' : 'transmissionTexture') : (m.anisotropyTexture ? 'anisotropyTexture' : 'transmissionTexture'),
@@ -54,8 +54,15 @@ export function packMaterialExt(m, out, o = 0) {
   out.set([...s0, m.wrapS | (m.wrapT << 2), uvBits], o);
   if (out.length < o + MAT_EXT_FLOATS) return out;
   for (let i = 1; i < 6; i++) { const k = o + i * 8; out.set(slots[i], k); out[k + 6] = out[k + 7] = 0; }
+  const lmT = m.lightmapTexture, lmOff = images?.lightmapOffset ?? (lmT ? (m.emissiveTexture ? 2 : 1) : 0);
+  const lmO = m.lightmapUvOffset ?? lmT?.uvOffset, lmS = m.lightmapUvScale ?? lmT?.uvScale;
   const sc = m.spriteCenter, ex = m.extensions, shX = ex?.KHR_materials_sheen, irX = ex?.KHR_materials_iridescence;
-  out[o + 22] = sc ? (sc[0] ?? 0.5) : 0.5; out[o + 23] = sc ? (sc[1] ?? 0.5) : 0.5; out[o + 30] = Number(m.spriteRotation) || 0;
+  out[o + 14] = lmOff > 0 ? (Number(m.lightmapIntensity ?? 1) || 0) : 0;
+  out[o + 15] = lmOff > 0 ? ((lmOff & 3) | ((m.lightmapTexCoord ?? lmT?.texCoord) === 0 ? 4 : 0) | (m.lightmapReplacesAmbient ? 8 : 0)) : 0;
+  out[o + 22] = sc?.[0] ?? 0.5; out[o + 23] = sc?.[1] ?? 0.5; out[o + 30] = Number(m.spriteRotation) || 0;
+  out[o + 31] = Number(m.lightmapUvRotation ?? lmT?.uvRotation) || 0;
+  out[o + 38] = lmO?.[0] || 0; out[o + 39] = lmO?.[1] || 0;
+  out[o + 46] = (typeof lmS === 'number' ? lmS : lmS?.[0]) ?? 1; out[o + 47] = (typeof lmS === 'number' ? lmS : lmS?.[1]) ?? 1;
   const shC = m.sheenColor ?? shX?.sheenColorFactor ?? [0, 0, 0], shR = Number(m.sheenRoughness ?? shX?.sheenRoughnessFactor ?? 0) || 0;
   const irRng = m.iridescenceThicknessRange ?? [irX?.iridescenceThicknessMinimum ?? 100, irX?.iridescenceThicknessMaximum ?? 400];
   out.set([

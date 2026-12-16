@@ -36,6 +36,63 @@ export interface OceanClipmapGridOptions {
   innerRings?: number;
 }
 
+export type SplineType = 'catmull-rom' | 'bezier' | 'nurbs';
+export type CatmullRomType = 'centripetal' | 'chordal' | 'catmullrom';
+export type SplinePointInput = Vec3Input | { x: number; y: number; z: number };
+
+export interface SplineOptions {
+  type?: SplineType;
+  points?: NumericArray | readonly SplinePointInput[];
+  controlPoints?: NumericArray | readonly SplinePointInput[];
+  closed?: boolean;
+  catmullRomType?: CatmullRomType;
+  tension?: number;
+  arcLengthDivisions?: number;
+  degree?: number;
+  knots?: NumericArray | readonly number[];
+  weights?: NumericArray | readonly number[];
+}
+
+export interface SplineFrameOptions {
+  closed?: boolean;
+  uniform?: boolean;
+  up?: Vec3Input;
+}
+
+export interface SplineFrames {
+  points: Float32Array;
+  tangents: Float32Array;
+  normals: Float32Array;
+  binormals: Float32Array;
+}
+
+export interface TubeFromCurveOptions {
+  tubularSegments?: number;
+  radialSegments?: number;
+  radius?: number;
+  radiusFn?: ((u: number) => number) | null;
+  closed?: boolean;
+  uniform?: boolean;
+  uvScale?: number | readonly [number, number];
+  computeDerivatives?: boolean;
+}
+
+export interface SplineHandle {
+  readonly type: string;
+  readonly closed: boolean;
+  readonly pointCount: number;
+  evaluate<T extends number[] | Float32Array = Vec3>(t: number, out?: T): T;
+  getPoint<T extends number[] | Float32Array = Vec3>(t: number, out?: T): T;
+  getPointAt<T extends number[] | Float32Array = Vec3>(u: number, out?: T): T;
+  getTangent<T extends number[] | Float32Array = Vec3>(t: number, out?: T): T;
+  getTangentAt<T extends number[] | Float32Array = Vec3>(u: number, out?: T): T;
+  getLength(): number;
+  getUtoT(u: number): number;
+  getFrames(segments?: number, opts?: SplineFrameOptions): SplineFrames;
+  samplePoints(sampleCount?: number, uniform?: boolean): Float32Array;
+  toTube(opts?: TubeFromCurveOptions): MeshData;
+}
+
 export interface PrincipalCurvatureResult {
   k1: Float32Array;
   k2: Float32Array;
@@ -442,6 +499,16 @@ export declare function terrainMesh(
 export declare function text3D(text: string, opts?: Text3DOptions): MeshData;
 /** Generate a single-draw camera-centered radial polar ocean clipmap grid with C^infinity smooth horizon growth. */
 export declare function oceanClipmapGrid(opts?: OceanClipmapGridOptions): MeshData;
+/** Create a 3D spline evaluator (`'catmull-rom' | 'bezier' | 'nurbs'`) with uniform arc-length LUT and Wang (2008) RMF frames. */
+export declare function createSpline(opts: SplineOptions): SplineHandle;
+/** Create a centripetal (or chordal/uniform) Catmull-Rom 3D spline through `points`. */
+export declare function catmullRomSpline(points: NumericArray | readonly SplinePointInput[], opts?: Omit<SplineOptions, 'type' | 'points' | 'controlPoints'>): SplineHandle;
+/** Create a piecewise cubic Bezier 3D spline (`3*k + 1` points, or `3*k` when `closed: true`). */
+export declare function cubicBezierSpline(points: NumericArray | readonly SplinePointInput[], opts?: Omit<SplineOptions, 'type' | 'points' | 'controlPoints'>): SplineHandle;
+/** Create a rational/non-rational B-spline (NURBS) curve with optional custom `degree`, `knots`, and `weights`. */
+export declare function nurbsSpline(controlPoints: NumericArray | readonly SplinePointInput[], opts?: Omit<SplineOptions, 'type' | 'points' | 'controlPoints'>): SplineHandle;
+/** Build a smooth, twist-free tubular `MeshData` along any `createSpline` curve using Wang (2008) RMF frames. */
+export declare function tubeFromCurve(spline: SplineHandle, opts?: TubeFromCurveOptions): MeshData;
 
 /** Namespace bundling all Gelatin geometry generators and mesh utilities. */
 export declare const geom: {
@@ -479,4 +546,9 @@ export declare const geom: {
   readonly terrainMesh: typeof terrainMesh;
   readonly text3D: typeof text3D;
   readonly oceanClipmapGrid: typeof oceanClipmapGrid;
+  readonly createSpline: typeof createSpline;
+  readonly catmullRomSpline: typeof catmullRomSpline;
+  readonly cubicBezierSpline: typeof cubicBezierSpline;
+  readonly nurbsSpline: typeof nurbsSpline;
+  readonly tubeFromCurve: typeof tubeFromCurve;
 };

@@ -8,4 +8,12 @@ export {
   G4PACK_FLAGS,
   G4PACK_SECTION,
   G4PACK_COMPRESSION,
+  bakeOctahedralImpostor,
+  createImpostorMaterial,
+  createImpostorQuadMesh,
+  deserializeOctahedralImpostor,
+  octahedralDirToUv,
+  octahedralUvToDir,
+  computeOctahedralBlendWeights,
+  sampleOctahedralImpostorCpu,
 } from './index.mjs';

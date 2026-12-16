@@ -170,7 +170,7 @@ ${V_COL}
 }
 struct MrtOut { ${fields.join(', ')} };
 @fragment fn fs_mrt(i: MeshVsOut, @builtin(front_facing) ff: bool) -> MrtOut {
-  let beauty = evalPbrCore(i, ff, false, false);
+  let beauty = evalPbrCore(i, ff, true, true);
   let m = materials[i.materialId];
   let N = safeNormalize(i.worldNorm, vec3f(0.0, 1.0, 0.0)) * select(1.0, -1.0, !ff);
   let albedo = m.baseColorRough.rgb * i.vCol.rgb;

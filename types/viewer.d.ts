@@ -7,11 +7,12 @@
 import type { Bounds, ClipPlaneInput, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
   AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
-  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureSource,
-  GpuBenchmarkResult, GpuCubemapHandle, GpuLoadError, GpuPickResult, GpuRenderToTextureHandle, HdriEnvironment, HdriOptions, HdriSource,
-  LightDesc, MaterialExternalTextureBinding, MeshVertexPatch, MrtColorAttachmentSpec, OceanDebugViews, OceanIfftOptions, OceanIfftSimulation,
-  ReflectionProbeDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToCubemapOptions, RenderToTextureOptions, SceneEdits,
-  ShoreBathymetryOptions, ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, UpdateMeshVerticesOptions, WebGpuCinemaRenderer,
+  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureHandle,
+  ExternalTextureOptions, ExternalTextureSource, GpuBenchmarkResult, GpuCubemapHandle, GpuLoadError, GpuPickResult, GpuRenderToTextureHandle,
+  HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, MeshVertexPatch, MrtColorAttachmentSpec, OceanDebugViews,
+  OceanIfftOptions, OceanIfftSimulation, PlanarMirrorHandle, PlanarMirrorOptions, ReflectionProbeDesc, RenderCameraInput, RenderObjectInput,
+  RenderSceneInput, RenderToCubemapOptions, RenderToTextureOptions, SceneEdits, SelectionHighlightOptions, ShoreBathymetryOptions,
+  ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, UpdateMeshVerticesOptions, WebGpuCinemaRenderer,
 } from './gpu.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
@@ -189,6 +190,8 @@ export interface AdvanceResult {
 export interface PickOptions {
   /** `'css'`: x and y are CSS pixels, as pointer events give them. */
   space?: 'backing' | 'css';
+  /** Optional 32-bit visibility layer bitmask override for this pick query (default: camera layerMask). */
+  layerMask?: number;
 }
 
 export interface ProjectOptions extends PickOptions {
@@ -431,6 +434,109 @@ export interface ViewInput {
   camera?: CameraPose;
 }
 
+export interface MsdfFontSource {
+  /** Parsed or raw MSDF font metrics JSON (`msdf-bmfont-xml` / `msdf-atlas-gen` format). */
+  metrics: Record<string, unknown>;
+  /** Atlas image (`GPUTexture`, `ImageBitmap`, `HTMLCanvasElement`, or RGBA `Uint8Array`). */
+  atlas?: unknown;
+}
+
+export interface AddTextOptions {
+  pos?: Vec3Input;
+  rot?: Vec3Input | null;
+  quat?: readonly [number, number, number, number] | Float32Array | null;
+  scale?: number | Vec3Input;
+  fontSize?: number;
+  color?: ColorInput;
+  opacity?: number;
+  outlineWidth?: number;
+  outlineColor?: ColorInput;
+  shadowOffset?: readonly [number, number] | null;
+  shadowColor?: ColorInput;
+  shadowOpacity?: number;
+  maxWidth?: number | null;
+  align?: 'left' | 'center' | 'right';
+  anchorX?: 'left' | 'center' | 'right';
+  anchorY?: 'top' | 'middle' | 'bottom' | 'baseline';
+  lineHeight?: number;
+  letterSpacing?: number;
+  billboard?: boolean;
+  sizeAttenuation?: boolean;
+  depthTest?: boolean;
+  visible?: boolean;
+  /** CSS font family string for runtime Unicode SDF atlas, or `{ metrics, atlas }` for a custom MSDF atlas. */
+  font?: string | MsdfFontSource | null;
+}
+
+export interface TextHandle {
+  readonly id: string;
+  setText(text: string): void;
+  setStyle(patch?: Partial<AddTextOptions>): void;
+  setTransform(transform?: { pos?: Vec3Input; rot?: Vec3Input; quat?: readonly [number, number, number, number] | Float32Array; scale?: number | Vec3Input }): void;
+  setVisible(visible: boolean): void;
+  getBounds(): Bounds;
+  getGlyphCount(): number;
+  dispose(): void;
+}
+
+export type TransformGizmoMode = 'translate' | 'rotate' | 'scale';
+export type TransformGizmoSpace = 'world' | 'local';
+export type TransformGizmoAxis = 'X' | 'Y' | 'Z' | 'XY' | 'YZ' | 'XZ' | 'XYZ';
+
+export interface TransformGizmoChangeEvent {
+  id: string;
+  pos: Vec3;
+  quat: [number, number, number, number];
+  scale: Vec3;
+  axis: TransformGizmoAxis;
+  mode: TransformGizmoMode;
+}
+
+export interface TransformGizmoDragEvent {
+  ids: string[];
+  axis: TransformGizmoAxis;
+  mode: TransformGizmoMode;
+}
+
+export interface TransformGizmoOptions {
+  mode?: TransformGizmoMode;
+  space?: TransformGizmoSpace;
+  size?: number;
+  showX?: boolean;
+  showY?: boolean;
+  showZ?: boolean;
+  translationSnap?: number | null;
+  rotationSnap?: number | null;
+  scaleSnap?: number | null;
+  onChange?: (event: TransformGizmoChangeEvent) => void;
+  onDragStart?: (event: TransformGizmoDragEvent) => void;
+  onDragEnd?: (event: TransformGizmoDragEvent) => void;
+}
+
+export interface TransformGizmoHandle {
+  readonly mode: TransformGizmoMode;
+  readonly space: TransformGizmoSpace;
+  readonly size: number;
+  readonly attached: string[];
+  readonly attachedId: string | null;
+  readonly hoveredAxis: TransformGizmoAxis | null;
+  readonly dragging: boolean;
+  readonly visible: boolean;
+  attach(idOrIds: string | readonly string[] | null): void;
+  detach(): void;
+  setMode(mode: TransformGizmoMode): void;
+  setSpace(space: TransformGizmoSpace): void;
+  setSize(size: number): void;
+  setSnap(snaps?: { translate?: number | null; translationSnap?: number | null; rotate?: number | null; rotationSnap?: number | null; scale?: number | null; scaleSnap?: number | null }): void;
+  update(): void;
+  hitTestRay(rayOrigin: Vec3Input, rayDir: Vec3Input): TransformGizmoAxis | null;
+  screenRay(clientX: number, clientY: number): { origin: Vec3; dir: Vec3 };
+  startDrag(rayOrigin: Vec3Input, rayDir: Vec3Input, axisOverride?: TransformGizmoAxis | null): boolean;
+  updateDrag(rayOrigin: Vec3Input, rayDir: Vec3Input): boolean;
+  endDrag(): boolean;
+  dispose(): void;
+}
+
 /** Mounted interactive Gelatin viewer handle. */
 export interface ViewerHandle extends SceneEdits {
   readonly backend: ViewerBackend;
@@ -567,6 +673,32 @@ export interface ViewerHandle extends SceneEdits {
   setDrsEnabled(enabled: boolean): void;
   /** Pause or resume the viewer's internal `requestAnimationFrame` loop (useful for deterministic headless/benchmark loops). */
   setAutoRender?(enabled: boolean): void;
+  /** Enable or pause OrbitCameraController pointer/wheel/key listeners without disposing the camera. */
+  setOrbitEnabled(enabled: boolean): boolean;
+  /** Return whether OrbitCameraController input listeners are currently active. */
+  getOrbitEnabled(): boolean;
+  /** Set explicit per-object render sort order (lower draws first; default `0`). */
+  setRenderOrder(ref: string | number, renderOrder: number): boolean;
+  /** Set 32-bit visibility/pick/shadow layer bitmask for an object (default `1`). */
+  setLayerMask(ref: string | number, layerMask: number): boolean;
+  /** Set 32-bit camera visibility/pick layer bitmask (default `1`). */
+  setCameraLayerMask(layerMask: number): number;
+  /** Return active 32-bit camera visibility layer bitmask. */
+  getCameraLayerMask(): number;
+  /** Highlight selected scene object IDs with a JFA outline + X-ray occluded silhouette pass. */
+  setSelection(ids: string | readonly string[] | Set<string> | null, opts?: SelectionHighlightOptions | null): boolean | Promise<Set<string> | null>;
+  /** Create a live zero-copy video (`GPUExternalTexture`) or dynamic canvas texture handle (WebGPU). */
+  createExternalTexture(source: unknown, opts?: ExternalTextureOptions): Promise<ExternalTextureHandle | null> | null;
+  /** Stream a modified canvas, video frame, or material texture slice in-place with zero atlas rebuilds. */
+  updateTexture(targetOrSource?: unknown, slot?: string | null): boolean | Promise<boolean>;
+  /** Create a standalone gimbal-lock-free planar reflection target (WebGPU). */
+  createPlanarReflection(opts?: PlanarMirrorOptions): Promise<PlanarMirrorHandle | null>;
+  /** Create and attach a live Fresnel/roughness planar mirror surface to the scene (WebGPU). */
+  addPlanarMirror(id: string, opts?: PlanarMirrorOptions): Promise<PlanarMirrorHandle | null>;
+  /** Add a lazy-loaded crisp world-space MSDF / runtime Unicode SDF text label (`0 B` in eager `/viewer`). */
+  addText(id: string, text: string, opts?: AddTextOptions): Promise<TextHandle | null>;
+  /** Create a lazy-loaded interactive 3D Translate/Rotate/Scale gizmo (`0 B` in eager `/viewer`). */
+  createTransformGizmo(opts?: TransformGizmoOptions): Promise<TransformGizmoHandle | null>;
   dispose(): void;
 }
 
@@ -587,6 +719,7 @@ export interface RenderSoftwareOptions {
   aov?: AOVModeName;
   environment?: EnvironmentInput | PresetName | null;
   time?: number;
+  layerMask?: number;
 }
 
 export interface SoftwareRenderStats {
@@ -689,9 +822,15 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   isInShadowRange(point: Vec3Input): boolean | null;
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setAOVMode(mode: AOVModeName | number): boolean;
+  setRenderOrder(ref: string | number, renderOrder: number): boolean;
+  setLayerMask(ref: string | number, layerMask: number): boolean;
+  setCameraLayerMask(layerMask: number): number;
+  getCameraLayerMask(): number;
+  setSelection(ids: readonly (string | number)[] | null, opts?: Record<string, unknown> | null): boolean;
+  updateTexture(target?: unknown, slot?: string): boolean;
   resize(width: number, height: number, dpr?: number): void;
   render(camera: RenderCameraInput, timeSec?: number, opts?: { viewport?: readonly [number, number, number, number]; clear?: boolean }): boolean;
-  pickAt(x: number, y: number, camera?: RenderCameraInput | null): Promise<PickHit>;
+  pickAt(x: number, y: number, camera?: RenderCameraInput | null, opts?: { layerMask?: number }): Promise<PickHit>;
   getTelemetry(): FallbackTelemetry;
   dispose(): void;
 }

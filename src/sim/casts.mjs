@@ -742,7 +742,8 @@ export function rayCapsuleLocal(ox, oy, oz, dx, dy, dz, r, hh, maxT, atX, atY, a
 }
 
 /** One ray or ball against one shape that stands at the origin, outside any world. */
-export function castOne(cast, origin, direction, radius, maxDist) {
+export function castOne(cast, origin, direction, radius, maxDist, opts = null) {
+  if (opts?.layerMask != null && opts?.bodyLayerMask != null && ((opts.layerMask & opts.bodyLayerMask) === 0)) return noHit();
   const length = checkRay(origin, direction, maxDist, radius ? 'sphereCast()' : 'raycast()');
   let hit = false;
   FIRST[0] = maxDist + 1;

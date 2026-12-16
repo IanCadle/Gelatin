@@ -3,6 +3,7 @@
 // - r32uint ping-pong storage textures for JFA (ZERO illegal rg16uint/r8unorm storage!)
 // - TAAU reactive mask output uses fragment r8unorm RENDER_ATTACHMENT
 // - ZERO Halton jitter crawl: JFA runs at display resolution on unjittered edge seeds.
+import { parseColorLinear } from '../core/index.mjs';
 
 export const STYLE_PRESETS = /* @__PURE__ */ Object.freeze({
   pbr: Object.freeze({
@@ -725,4 +726,368 @@ export class StylizedOutlinePass {
       try { r?.destroy(); } catch { /* gone with device */ }
     }
   }
+}
+
+// ============================================================================
+// Wave 6 B7 — Selection Highlight Pass (Reuses Display-Res r32uint JFA Steps!)
+// Zero cost when selection is empty; supports crisp AA outline + X-ray occluded silhouette tint.
+// ============================================================================
+export const SELECTION_SEED_WGSL = `
+struct SelSeedParams {
+  displaySize: vec2u,
+  pad0: vec2u,
+};
+@group(0) @binding(0) var<uniform> u_ss: SelSeedParams;
+@group(0) @binding(1) var selMaskTex: texture_2d<u32>;
+@group(0) @binding(2) var dstSeedTex: texture_storage_2d<r32uint, write>;
+
+const EMPTY_SEED: u32 = 0xFFFFFFFFu;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_sel_seed(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u_ss.displaySize.x || gid.y >= u_ss.displaySize.y) { return; }
+  let p = vec2i(gid.xy);
+  let mx = vec2i(u_ss.displaySize) - vec2i(1);
+  let mC = textureLoad(selMaskTex, p, 0).r;
+  var isEdge = false;
+  if (mC != 0u) {
+    let mL = textureLoad(selMaskTex, max(p - vec2i(1, 0), vec2i(0)), 0).r;
+    let mR = textureLoad(selMaskTex, min(p + vec2i(1, 0), mx), 0).r;
+    let mU = textureLoad(selMaskTex, max(p - vec2i(0, 1), vec2i(0)), 0).r;
+    let mD = textureLoad(selMaskTex, min(p + vec2i(0, 1), mx), 0).r;
+    isEdge = (mL == 0u || mR == 0u || mU == 0u || mD == 0u || p.x == 0 || p.y == 0 || p.x == mx.x || p.y == mx.y);
+  }
+  let packed = select(EMPTY_SEED, (gid.x & 0xFFFFu) | ((gid.y & 0xFFFFu) << 16u), isEdge);
+  textureStore(dstSeedTex, p, vec4u(packed, 0u, 0u, 0u));
+}
+`;
+
+export const SELECTION_COMPOSITE_WGSL = `
+struct SelCompParams {
+  displaySize: vec2u,
+  outlineWidth: f32,
+  opacity: f32,
+  color: vec4f,
+  occludedColor: vec4f,
+  params: vec4f, // x=occludedOpacity, y=fillOpacity, z=hasSceneDepth, w=aaSoftness
+};
+@group(0) @binding(0) var<uniform> u_sc: SelCompParams;
+@group(0) @binding(1) var colorTex: texture_2d<f32>;
+@group(0) @binding(2) var seedTex: texture_2d<u32>;
+@group(0) @binding(3) var selMaskTex: texture_2d<u32>;
+@group(0) @binding(4) var selDepthTex: texture_depth_2d;
+@group(0) @binding(5) var sceneDepthTex: texture_depth_2d;
+@group(0) @binding(6) var dstColorTex: texture_storage_2d<rgba16float, write>;
+
+const EMPTY_SEED: u32 = 0xFFFFFFFFu;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_sel_composite(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= u_sc.displaySize.x || gid.y >= u_sc.displaySize.y) { return; }
+  let p = vec2i(gid.xy);
+  let base = textureLoad(colorTex, p, 0);
+  var rgb = max(base.rgb, vec3f(0.0));
+  let mC = textureLoad(selMaskTex, p, 0).r;
+  let hasDepth = u_sc.params.z > 0.5;
+
+  if (mC != 0u) {
+    let selD = textureLoad(selDepthTex, p, 0);
+    let sceneD = textureLoad(sceneDepthTex, p, 0);
+    // Reversed-Z: smaller depth value is farther (occluded behind foreground geometry)
+    let occluded = hasDepth && (selD + 0.00015 < sceneD);
+    if (occluded) {
+      rgb = mix(rgb, u_sc.occludedColor.rgb, clamp(u_sc.params.x, 0.0, 1.0));
+    } else if (u_sc.params.y > 0.001) {
+      rgb = mix(rgb, u_sc.color.rgb, clamp(u_sc.params.y, 0.0, 1.0));
+    }
+    textureStore(dstColorTex, p, vec4f(max(rgb, vec3f(0.0)), base.a));
+    return;
+  }
+
+  let s = textureLoad(seedTex, p, 0).r;
+  if (s != EMPTY_SEED && u_sc.outlineWidth > 0.001) {
+    let sx = i32(s & 0xFFFFu);
+    let sy = i32((s >> 16u) & 0xFFFFu);
+    let sp = clamp(vec2i(sx, sy), vec2i(0), vec2i(u_sc.displaySize) - vec2i(1));
+    let dist = length(vec2f(gid.xy) - vec2f(f32(sx), f32(sy)));
+    let soft = max(u_sc.params.w, 0.5);
+    let selD = textureLoad(selDepthTex, sp, 0);
+    let sceneD = textureLoad(sceneDepthTex, sp, 0);
+    let occluded = hasDepth && (selD + 0.00015 < sceneD);
+    let olCol = select(u_sc.color.rgb, u_sc.occludedColor.rgb, occluded);
+    let olAlpha = select(u_sc.opacity, max(u_sc.params.x, 0.0), occluded);
+    let cov = (1.0 - smoothstep(u_sc.outlineWidth - soft, u_sc.outlineWidth + soft, dist)) * olAlpha;
+    rgb = mix(rgb, olCol, clamp(cov, 0.0, 1.0));
+  }
+  textureStore(dstColorTex, p, vec4f(max(rgb, vec3f(0.0)), base.a));
+}
+`;
+
+function toLinRgb3(c, fallback) {
+  if (Array.isArray(c) || ArrayBuffer.isView(c)) return [Number(c[0]) || 0, Number(c[1]) || 0, Number(c[2]) || 0];
+  if (typeof c === 'string' || typeof c === 'number' || (c && typeof c === 'object')) {
+    const lin = parseColorLinear(c);
+    return [lin[0], lin[1], lin[2]];
+  }
+  return [...fallback];
+}
+
+export class SelectionOutlinePass {
+  constructor(device, widthOrOpts = 1280, height = 720, maybeOpts = null) {
+    const isOptsObj = widthOrOpts && typeof widthOrOpts === 'object';
+    const opts = isOptsObj ? widthOrOpts : (maybeOpts ?? {});
+    this.device = device;
+    this.disposed = false;
+    this.width = Math.max(16, (isOptsObj ? (opts.width ?? 1280) : widthOrOpts) | 0);
+    this.height = Math.max(16, (isOptsObj ? (opts.height ?? 720) : height) | 0);
+    this.ids = new Set();
+    this.color = [1.0, 0.42, 0.02]; // '#ffaa22' linear
+    this.occludedColor = [...this.color];
+    this.outlineWidth = 2.5;
+    this.opacity = 1.0;
+    this.occludedOpacity = 0.28;
+    this.fillOpacity = 0.08;
+    this.aaSoftness = 0.65;
+    this.configure(opts);
+
+    this.uniSlots = MAX_JFA_STEPS + 2;
+    this.uniBuf = device.createBuffer({
+      size: STRIDE * this.uniSlots,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.uniData = new ArrayBuffer(STRIDE * this.uniSlots);
+
+    this.fallbackDepthTex = device.createTexture({
+      size: [1, 1, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.fallbackDepthView = this.fallbackDepthTex.createView({ dimension: '2d' });
+
+    const C = GPUShaderStage.COMPUTE;
+    const mkBgl = (entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: C, ...e })) });
+    const stoU32 = { storageTexture: { access: 'write-only', format: 'r32uint', viewDimension: '2d' } };
+    const stoF16 = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } };
+
+    this.bglSeed = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'uint', viewDimension: '2d' } },
+      stoU32,
+    ]);
+    this.bglStep = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'uint', viewDimension: '2d' } },
+      stoU32,
+    ]);
+    this.bglComp = mkBgl([
+      { buffer: { type: 'uniform' } },
+      { texture: { sampleType: 'float', viewDimension: '2d' } },
+      { texture: { sampleType: 'uint', viewDimension: '2d' } },
+      { texture: { sampleType: 'uint', viewDimension: '2d' } },
+      { texture: { sampleType: 'depth', viewDimension: '2d' } },
+      { texture: { sampleType: 'depth', viewDimension: '2d' } },
+      stoF16,
+    ]);
+
+    const mkPipe = (bgl, code, entryPoint) => device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      compute: { module: device.createShaderModule({ code }), entryPoint },
+    });
+    this.pSeed = mkPipe(this.bglSeed, SELECTION_SEED_WGSL, 'cs_sel_seed');
+    this.pStep = mkPipe(this.bglStep, JFA_STEP_WGSL, 'cs_jfa_step');
+    this.pComp = mkPipe(this.bglComp, SELECTION_COMPOSITE_WGSL, 'cs_sel_composite');
+
+    this.maskTex = null; this.maskView = null;
+    this.selDepthTex = null; this.selDepthView = null;
+    this.jfaTex = [null, null]; this.jfaView = [null, null];
+    this.outTex = null; this.outView = null;
+    this.allocateTargets();
+  }
+
+  get hasSelection() { return this.ids.size > 0; }
+
+  configure(opts = {}) {
+    if (!opts || typeof opts !== 'object') return;
+    if (opts.color != null) this.color = toLinRgb3(opts.color, this.color);
+    if (opts.occludedColor != null) this.occludedColor = toLinRgb3(opts.occludedColor, this.color);
+    else if (opts.color != null) this.occludedColor = [...this.color];
+    if (opts.width != null || opts.outlineWidth != null) this.outlineWidth = Math.max(0, Math.min(32, Number(opts.width ?? opts.outlineWidth) || 0));
+    if (opts.opacity != null) this.opacity = Math.max(0, Math.min(1, Number(opts.opacity)));
+    if (opts.occludedOpacity != null || opts.occludedAlpha != null) this.occludedOpacity = Math.max(0, Math.min(1, Number(opts.occludedOpacity ?? opts.occludedAlpha)));
+    if (opts.fillOpacity != null) this.fillOpacity = Math.max(0, Math.min(1, Number(opts.fillOpacity)));
+    if (opts.aaSoftness != null) this.aaSoftness = Math.max(0.25, Number(opts.aaSoftness) || 0.65);
+  }
+
+  setSelection(ids, opts = null) {
+    this.ids.clear();
+    if (ids != null) {
+      const list = typeof ids === 'string' ? [ids] : [...ids];
+      for (const id of list) if (id != null && id !== '') this.ids.add(String(id));
+    }
+    if (opts) this.configure(opts);
+    return this.ids.size;
+  }
+
+  allocateTargets() {
+    const kill = (t) => { try { t?.destroy(); } catch { /* gone with device */ } };
+    kill(this.maskTex); kill(this.selDepthTex);
+    kill(this.jfaTex[0]); kill(this.jfaTex[1]); kill(this.outTex);
+    const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+    this.maskTex = this.device.createTexture({
+      label: 'selection-mask-r32uint',
+      size: [this.width, this.height, 1],
+      format: 'r32uint',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.maskView = this.maskTex.createView({ dimension: '2d' });
+    this.selDepthTex = this.device.createTexture({
+      label: 'selection-depth',
+      size: [this.width, this.height, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.selDepthView = this.selDepthTex.createView({ dimension: '2d' });
+    for (let i = 0; i < 2; i++) {
+      this.jfaTex[i] = this.device.createTexture({
+        label: `selection-jfa-${i}`,
+        size: [this.width, this.height, 1],
+        format: 'r32uint',
+        usage: STO,
+      });
+      this.jfaView[i] = this.jfaTex[i].createView({ dimension: '2d' });
+    }
+    this.outTex = this.device.createTexture({
+      label: 'selection-out-rgba16f',
+      size: [this.width, this.height, 1],
+      format: 'rgba16float',
+      usage: STO | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    this.outView = this.outTex.createView({ dimension: '2d' });
+  }
+
+  resize(width, height) {
+    const w = Math.max(16, width | 0);
+    const h = Math.max(16, height | 0);
+    if (w === this.width && h === this.height) return;
+    this.width = w;
+    this.height = h;
+    this.allocateTargets();
+  }
+
+  execute(encoder, params = {}) {
+    if (this.disposed) return null;
+    if (params.opts) this.configure(params.opts);
+    const activeIds = params.ids ?? this.ids;
+    const count = activeIds instanceof Set ? activeIds.size : (Array.isArray(activeIds) ? activeIds.length : 0);
+    if (count === 0) return null;
+
+    const w = Math.max(16, (params.width ?? this.width) | 0);
+    const h = Math.max(16, (params.height ?? this.height) | 0);
+    if (w !== this.width || h !== this.height) this.resize(w, h);
+    const activeW = Math.min(this.width, Math.max(1, (params.drsW ?? this.width) | 0));
+    const activeH = Math.min(this.height, Math.max(1, (params.drsH ?? this.height) | 0));
+
+    if (typeof params.drawSelected === 'function') {
+      params.drawSelected(encoder, this.maskView, this.selDepthView);
+    }
+
+    const widthPx = Math.max(0.5, this.outlineWidth);
+    const steps = computeJfaSteps(Math.max(2, Math.ceil(widthPx * 2))).slice(0, MAX_JFA_STEPS);
+
+    const su = new Uint32Array(this.uniData, 0, 4);
+    su[0] = activeW; su[1] = activeH; su[2] = 0; su[3] = 0;
+    for (let i = 0; i < steps.length; i++) {
+      const u32 = new Uint32Array(this.uniData, (1 + i) * STRIDE, 4);
+      const i32 = new Int32Array(this.uniData, (1 + i) * STRIDE, 4);
+      u32[0] = activeW; u32[1] = activeH; i32[2] = steps[i]; u32[3] = 0;
+    }
+    const compSlot = MAX_JFA_STEPS + 1;
+    const cu = new Uint32Array(this.uniData, compSlot * STRIDE, 16);
+    const cf = new Float32Array(this.uniData, compSlot * STRIDE, 16);
+    cu[0] = activeW; cu[1] = activeH;
+    cf[2] = this.outlineWidth; cf[3] = this.opacity;
+    cf[4] = this.color[0]; cf[5] = this.color[1]; cf[6] = this.color[2]; cf[7] = 1.0;
+    cf[8] = this.occludedColor[0]; cf[9] = this.occludedColor[1]; cf[10] = this.occludedColor[2]; cf[11] = 1.0;
+    cf[12] = this.occludedOpacity; cf[13] = this.fillOpacity; cf[14] = params.depthView ? 1.0 : 0.0; cf[15] = this.aaSoftness;
+    this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
+
+    const gx = Math.ceil(activeW / 8);
+    const gy = Math.ceil(activeH / 8);
+    const pass = encoder.beginComputePass({ label: 'post-selection-jfa' });
+
+    // 1. Seed silhouette edge from selection r32uint mask
+    pass.setPipeline(this.pSeed);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.bglSeed,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniBuf, offset: 0, size: 16 } },
+        { binding: 1, resource: this.maskView },
+        { binding: 2, resource: this.jfaView[0] },
+      ],
+    }));
+    pass.dispatchWorkgroups(gx, gy, 1);
+
+    // 2. Reuse existing r32uint JFA ping-pong steps
+    let srcIdx = 0;
+    pass.setPipeline(this.pStep);
+    for (let i = 0; i < steps.length; i++) {
+      const dstIdx = 1 - srcIdx;
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.bglStep,
+        entries: [
+          { binding: 0, resource: { buffer: this.uniBuf, offset: (1 + i) * STRIDE, size: 16 } },
+          { binding: 1, resource: this.jfaView[srcIdx] },
+          { binding: 2, resource: this.jfaView[dstIdx] },
+        ],
+      }));
+      pass.dispatchWorkgroups(gx, gy, 1);
+      srcIdx = dstIdx;
+    }
+
+    // 3. Composite AA selection outline + occluded X-ray tint
+    pass.setPipeline(this.pComp);
+    pass.setBindGroup(0, this.device.createBindGroup({
+      layout: this.bglComp,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniBuf, offset: compSlot * STRIDE, size: 64 } },
+        { binding: 1, resource: params.colorView },
+        { binding: 2, resource: this.jfaView[srcIdx] },
+        { binding: 3, resource: this.maskView },
+        { binding: 4, resource: this.selDepthView },
+        { binding: 5, resource: params.depthView ?? this.fallbackDepthView },
+        { binding: 6, resource: this.outView },
+      ],
+    }));
+    pass.dispatchWorkgroups(gx, gy, 1);
+    pass.end();
+
+    if (params.colorTex && params.colorTex !== this.outTex && typeof encoder.copyTextureToTexture === 'function') {
+      encoder.copyTextureToTexture({ texture: this.outTex }, { texture: params.colorTex }, [activeW, activeH, 1]);
+    }
+
+    return {
+      outputTex: this.outTex,
+      outputView: this.outView,
+      maskView: this.maskView,
+      selDepthView: this.selDepthView,
+      seedView: this.jfaView[srcIdx],
+      steps,
+      seedFormat: 'r32uint',
+    };
+  }
+
+  destroy() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.ids.clear();
+    for (const r of [this.maskTex, this.selDepthTex, this.jfaTex[0], this.jfaTex[1], this.outTex, this.fallbackDepthTex, this.uniBuf]) {
+      try { r?.destroy(); } catch { /* gone with device */ }
+    }
+    this.maskTex = this.maskView = this.selDepthTex = this.selDepthView = this.outTex = this.outView = this.fallbackDepthTex = this.fallbackDepthView = this.uniBuf = null;
+    this.jfaTex[0] = this.jfaTex[1] = this.jfaView[0] = this.jfaView[1] = null;
+  }
+}
+
+export function createSelectionOutlinePass(device, width, height, opts) {
+  return new SelectionOutlinePass(device, width, height, opts);
 }

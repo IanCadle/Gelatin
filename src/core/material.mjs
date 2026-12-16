@@ -7,12 +7,12 @@ import { didYouMean, tell, warnUnknownKeys } from './names.mjs';
 export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit', 'shadow-catcher']);
 
 /** The settings of a material that hold a picture. */
-export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture metallicRoughnessTexture occlusionTexture emissiveTexture transmissionTexture anisotropyTexture thicknessTexture clearcoatNormalTexture sheenColorTexture sheenRoughnessTexture iridescenceTexture iridescenceThicknessTexture'.split(' ');
+export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture metallicRoughnessTexture occlusionTexture emissiveTexture transmissionTexture anisotropyTexture thicknessTexture clearcoatNormalTexture sheenColorTexture sheenRoughnessTexture iridescenceTexture iridescenceThicknessTexture lightmapTexture'.split(' ');
 
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   ...TEXTURE_SLOTS,
-  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
@@ -112,8 +112,8 @@ function normClipPlanes(raw, w) {
 
 function normStencil(s, w) {
   if (!s || typeof s !== 'object') return null;
-  const op = (q, k) => oneOf(q?.[k] ?? s[k] ?? 'keep', ST_OP, w) ?? 'keep';
-  const f = (q) => ({ compare: oneOf(q?.compare ?? s.compare ?? 'always', ST_CMP, w) ?? 'always', failOp: op(q, 'failOp'), depthFailOp: op(q, 'depthFailOp'), passOp: op(q, 'passOp') });
+  const op = (q, k, t = ST_OP, d = 'keep') => oneOf(q?.[k] ?? s[k] ?? d, t, w) ?? d;
+  const f = (q) => ({ compare: op(q, 'compare', ST_CMP, 'always'), failOp: op(q, 'failOp'), depthFailOp: op(q, 'depthFailOp'), passOp: op(q, 'passOp') });
   return { front: f(s.front), back: f(s.back), readMask: (s.readMask ?? 255) & 255, writeMask: (s.writeMask ?? 255) & 255, reference: (s.reference ?? s.ref ?? 0) & 255 };
 }
 
@@ -186,73 +186,46 @@ export function normalizeMaterial(desc = {}, report = null) {
   const procedural = texture !== null && !images;
 
   const pick = (k, list, dflt) => (m[k] == null ? dflt : (oneOf(String(m[k]).toLowerCase(), list, at(k)) ?? dflt)), ld = m.lineDash;
-  return {
+  const out = {
     id: m.id ?? null, name: m.name ?? m.id ?? null, layer,
     alphaCutoff: layer === 'cutout' ? num('alphaCutoff', 0.5) : 0,
     opacity: layer === 'opaque' ? 1 : opacity,
-    doubleSided: !!m.doubleSided, unlit: !!m.unlit,
     shadowCatcher: !!(m.shadowCatcher || layer === 'shadow-catcher'),
-    color: base,
-    roughness: num('roughness', glass ? 0.06 : water ? 0.08 : 0.55),
-    metallic: num('metallic', 0),
-    clearcoat: num('clearcoat', 0),
-    clearcoatRoughness: num('clearcoatRoughness', 0.08),
-    emissive: color('emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]),
-    emissiveIntensity: num('emissiveIntensity', 1, 0, I),
-    ior: num('ior', water ? 1.333 : 1.5, 1, I),
-    transmission,
-    thickness: num('thickness', 0.05, 0, I),
-    dispersion: num('dispersion', transmission > 0.1 ? 0.025 : 0, 0, I),
-    absorption: color('absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]),
-    sheenColor: reflectance('sheenColor', [0, 0, 0]),
-    sheenRoughness: num('sheenRoughness', 0),
-    iridescence: num('iridescence', 0),
-    iridescenceIor: num('iridescenceIor', 1.3, 1, I),
-    iridescenceThicknessRange: pair('iridescenceThicknessRange', [100, 400], true),
-    specularFactor: num('specularFactor', 1),
-    specularColor: color('specularColor', [1, 1, 1]),
-    texture,
-    ...Object.fromEntries(TEXTURE_SLOTS.map((k) => [k, m[k] ?? null])),
-    uvScale: pair('uvScale', 1), uvOffset: pair('uvOffset', 0),
-    uvRotation: num('uvRotation', 0, -I, I),
-    wrapS: code(m.wrapS ?? m.baseColorTexture?.wrapS, WRAP_MODES, at('wrapS')),
-    wrapT: code(m.wrapT ?? m.baseColorTexture?.wrapT, WRAP_MODES, at('wrapT')),
+    color: base, transmission, texture,
+    lightmapTexCoord: (m.lightmapTexCoord ?? m.lightmapTexture?.texCoord) === 0 ? 0 : 1,
     triplanar: typeof m.triplanar === 'boolean' ? +m.triplanar : num('triplanar', 0),
-    normalStrength: num('normalStrength', m.normalTexture?.scale ?? 1, -I, I),
-    aoStrength: num('aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)),
-    edgeWear: num('edgeWear', procedural ? 0.3 : 0, 0, I),
-    edgeWearColor: reflectance('edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))),
-    edgeWearRoughDelta: num('edgeWearRoughDelta', -0.16, -1, 1),
-    cavityDarken: num('cavityDarken', procedural ? 0.6 : 0),
-    anisotropy: num('anisotropy', 0, -1, 1),
     anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, at('anisoMode')),
-    anisoAngle: num('anisoAngle', 0, -I, I),
-    sss: num('sss', 0),
-    wind: num('wind', 0, 0, I),
-    windFreq: num('windFreq', 1.25, 0, I),
     depthTest: m.depthTest !== false,
     depthWrite: typeof m.depthWrite === 'boolean' ? m.depthWrite : null,
     colorWrite: m.colorWrite !== false,
     blending: m.blending == null ? (m.blend ? 'custom' : 'normal') : pick('blending', BLEND_MODES, 'normal'),
     blend: m.blend && typeof m.blend === 'object' ? { color: m.blend.color ?? null, alpha: m.blend.alpha ?? null } : null,
-    polygonOffset: !!m.polygonOffset,
-    polygonOffsetFactor: num('polygonOffsetFactor', 0, -1e4, 1e4),
-    polygonOffsetUnits: num('polygonOffsetUnits', 0, -1e4, 1e4),
-    wireframe: !!m.wireframe,
     wireframeWidth: num(m.wireframeWidth != null ? 'wireframeWidth' : 'wireframeLineWidth', 1.25, 0.25, 32),
     wireframeColor: m.wireframeColor != null ? color('wireframeColor', [1, 1, 1]) : null,
     clipPlanes: normClipPlanes(m.clipPlanes, at('clipPlanes')),
-    clipIntersection: !!m.clipIntersection,
     stencil: normStencil(m.stencil, at('stencil')),
-    pointSize: num('pointSize', 4, 0.25, 1024),
     sizeAttenuation: typeof m.sizeAttenuation === 'boolean' ? m.sizeAttenuation : !!m.billboard,
     pointShape: pick('pointShape', POINT_SHAPES, 'disc'),
-    lineWidth: num('lineWidth', 1.75, 0.25, 1024),
-    lineWorldUnits: !!m.lineWorldUnits,
     lineDash: Array.isArray(ld) && fin(ld[0]) && fin(ld[1]) ? [Math.max(1e-4, ld[0]), Math.max(0, ld[1])] : (ld === true || m.lineDashSize != null ? [num('lineDashSize', 0.2, 1e-4, I), num('lineGapSize', 0.1, 0, I)] : null),
     billboard: m.billboard === 'cylindrical' ? 'cylindrical' : !!m.billboard,
-    spriteCenter: pair('spriteCenter', 0.5),
-    spriteRotation: num('spriteRotation', 0, -I, I),
     uniforms, fieldGraph: m.fieldGraph ?? null,
   };
+  for (const [k, d] of [['emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]], ['absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]], ['specularColor', [1, 1, 1]]]) out[k] = color(k, d);
+  for (const [k, d] of [['sheenColor', [0, 0, 0]], ['edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))]]) out[k] = reflectance(k, d);
+  for (const [k, d, nn] of [['iridescenceThicknessRange', [100, 400], true], ['uvScale', 1], ['uvOffset', 0], ['spriteCenter', 0.5]]) out[k] = pair(k, d, nn);
+  for (const [k, d] of [['lightmapUvOffset', 0], ['lightmapUvScale', 1]]) out[k] = m[k] == null ? null : pair(k, d);
+  for (const k of ['wrapS', 'wrapT']) out[k] = code(m[k] ?? m.baseColorTexture?.[k], WRAP_MODES, at(k));
+  for (const k of 'doubleSided unlit lightmapReplacesAmbient polygonOffset wireframe clipIntersection lineWorldUnits'.split(' ')) out[k] = !!m[k];
+  for (const [k, d, lo, hi] of [
+    ['roughness', glass ? 0.06 : water ? 0.08 : 0.55], ['metallic', 0], ['clearcoat', 0], ['clearcoatRoughness', 0.08],
+    ['emissiveIntensity', 1, 0, I], ['lightmapIntensity', 1, 0, I], ['lightmapUvRotation', 0, -I, I], ['ior', water ? 1.333 : 1.5, 1, I],
+    ['thickness', 0.05, 0, I], ['dispersion', transmission > 0.1 ? 0.025 : 0, 0, I], ['sheenRoughness', 0], ['iridescence', 0],
+    ['iridescenceIor', 1.3, 1, I], ['specularFactor', 1], ['uvRotation', 0, -I, I], ['normalStrength', m.normalTexture?.scale ?? 1, -I, I],
+    ['aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)], ['edgeWear', procedural ? 0.3 : 0, 0, I],
+    ['edgeWearRoughDelta', -0.16, -1, 1], ['cavityDarken', procedural ? 0.6 : 0], ['anisotropy', 0, -1, 1], ['anisoAngle', 0, -I, I],
+    ['sss', 0], ['wind', 0, 0, I], ['windFreq', 1.25, 0, I], ['polygonOffsetFactor', 0, -1e4, 1e4], ['polygonOffsetUnits', 0, -1e4, 1e4],
+    ['pointSize', 4, 0.25, 1024], ['lineWidth', 1.75, 0.25, 1024], ['spriteRotation', 0, -I, I],
+  ]) out[k] = num(k, d, lo, hi);
+  for (const k of TEXTURE_SLOTS) out[k] = m[k] ?? null;
+  return out;
 }

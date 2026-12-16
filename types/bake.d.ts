@@ -3,11 +3,13 @@
  * Cold-boot compiled binary scene snapshot (`.g4pack`) baker, inspector, and zero-copy hydrator.
  */
 
-import type { GelatinScene } from './core.js';
+import type { GelatinScene, MaterialInput, MeshData, Vec2, Vec2Input, Vec3, Vec3Input } from './core.js';
 import type { GltfAsset } from './gltf.js';
-import type { RenderSceneInput } from './gpu.js';
+import type { RenderSceneInput, WebGpuCinemaRenderer } from './gpu.js';
 import type { IRDocument } from './ir.js';
+import type { ViewerHandle } from './viewer.js';
 import type { BuildCwbvhOptions, BuildMeshletDagOptions, CwbvhResult, MeshletDagResult } from './wasm.js';
+import type { GPUDevice, GPUTexture } from './webgpu.js';
 
 export declare const G4PACK_MAGIC: 'G4PK';
 export declare const G4PACK_VERSION: 1;
@@ -147,3 +149,115 @@ export declare function loadSceneSnapshot(
   arrayBufferOrUint8: ArrayBuffer | ArrayBufferView,
   opts?: LoadSnapshotOptions,
 ): Promise<LoadedSceneSnapshot>;
+
+// ---------------------------------------------------------------------------
+// Octahedral Impostor Baker & 3-Cell Barycentric Billboard Renderer (`B8.2`)
+// ---------------------------------------------------------------------------
+
+export interface BakeOctahedralImpostorOptions {
+  /** Cells per side in the octahedral grid (default `12`, 144 angles). */
+  grid?: number;
+  /** Resolution in pixels per octahedral cell (default `128`). */
+  tileSize?: number;
+  /** `true` = upper-hemisphere octahedral (2x angular resolution for ground-locked assets); `false` = full sphere. */
+  hemi?: boolean;
+  /** Alpha border dilation pixels to prevent mip bleed (default `1`). */
+  padding?: number;
+  format?: 'rgba8unorm' | 'rgba8unorm-srgb';
+  includeDepth?: boolean;
+  radius?: number;
+  center?: Vec3Input;
+  material?: MaterialInput | null;
+  excludeIds?: readonly string[] | Set<string> | null;
+  forceCpu?: boolean;
+  useMrt?: boolean;
+  keepCpuBytes?: boolean;
+}
+
+export interface OctahedralBlendWeights {
+  uv: Vec2;
+  cells: [Vec2, Vec2, Vec2];
+  weights: [number, number, number];
+  dirs: [Vec3, Vec3, Vec3];
+}
+
+export interface OctahedralImpostorSample {
+  albedo: Vec3;
+  alpha: number;
+  normal: Vec3;
+  roughness: number;
+  depth: number;
+}
+
+export interface SerializedOctahedralImpostor {
+  magic: 'G4IMP1';
+  version: 1;
+  grid: number;
+  tileSize: number;
+  hemi: boolean;
+  radius: number;
+  center: Vec3;
+  albedoAlphaBytes: Uint8Array | null;
+  normalDepthBytes: Uint8Array | null;
+}
+
+export interface ImpostorMaterialOptions {
+  parallaxStrength?: number;
+  alphaCutoff?: number;
+  hashedAlpha?: boolean;
+  lodFade?: number;
+}
+
+export interface ImpostorMaterialDescriptor {
+  type: 'octahedral-impostor';
+  doubleSided: true;
+  billboard: true;
+  hashedAlpha: boolean;
+  alphaCutoff: number;
+  lodFade: number;
+  parallaxStrength: number;
+  grid: number;
+  tileSize: number;
+  hemi: boolean;
+  radius: number;
+  center: Vec3;
+  wgsl: string;
+  textures: { impAlbedoTex: GPUTexture | null; impNormalDepthTex: GPUTexture | null };
+  uniforms: { gridParams: number[]; lodParams: number[]; centerOffset: number[] };
+  impostorAsset: OctahedralImpostorAsset;
+}
+
+export interface OctahedralImpostorAsset {
+  albedoAlphaTex: GPUTexture | null;
+  normalDepthTex: GPUTexture | null;
+  readonly albedoAlphaData: Uint8Array | null;
+  readonly normalDepthData: Uint8Array | null;
+  readonly grid: number;
+  readonly tileSize: number;
+  readonly atlasSize: number;
+  readonly hemi: boolean;
+  readonly radius: number;
+  readonly center: Vec3;
+  readonly captureMode: 'mrt-gpu' | 'cpu-uploaded' | 'cpu' | 'deserialized';
+  readonly mrtCalls: number;
+  createMaterial(opts?: ImpostorMaterialOptions): ImpostorMaterialDescriptor;
+  createQuadMesh(): MeshData;
+  sampleCpu(viewDir: Vec3Input, uvLocal: Vec2Input, opts?: { parallaxStrength?: number }): OctahedralImpostorSample;
+  serialize(): SerializedOctahedralImpostor;
+  destroy(): void;
+}
+
+export declare function octahedralDirToUv(dir: Vec3Input, hemi?: boolean, out?: Vec2): Vec2;
+export declare function octahedralUvToDir(u: number, v: number, hemi?: boolean, out?: Vec3): Vec3;
+export declare function computeOctahedralBlendWeights(dir: Vec3Input, grid?: number, hemi?: boolean): OctahedralBlendWeights;
+export declare function createImpostorQuadMesh(asset: Pick<OctahedralImpostorAsset, 'radius'>): MeshData;
+export declare function createImpostorMaterial(asset: OctahedralImpostorAsset, opts?: ImpostorMaterialOptions): ImpostorMaterialDescriptor;
+export declare function sampleOctahedralImpostorCpu(asset: OctahedralImpostorAsset, viewDir: Vec3Input, uvLocal: Vec2Input, opts?: { parallaxStrength?: number }): OctahedralImpostorSample;
+export declare function deserializeOctahedralImpostor(blob: SerializedOctahedralImpostor, device?: GPUDevice | null): OctahedralImpostorAsset;
+
+/** Bake a hemispherical or full-sphere octahedral impostor atlas via Wave 5 MRT `renderToTexture` or deterministic CPU rasterization. */
+export declare function bakeOctahedralImpostor(
+  rendererOrViewer: WebGpuCinemaRenderer | ViewerHandle | null,
+  meshOrScene?: MeshData | { mesh: MeshData; material?: MaterialInput } | GelatinScene | RenderSceneInput | null,
+  opts?: BakeOctahedralImpostorOptions,
+): Promise<OctahedralImpostorAsset>;

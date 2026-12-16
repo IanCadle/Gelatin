@@ -87,6 +87,15 @@ export interface MorphTarget {
   tangents?: Float32Array;
 }
 
+/** Multi-material sub-mesh draw slice sharing a single vertex/index slab (`B3`). */
+export interface MeshGroup {
+  start?: number;
+  firstIndex?: number;
+  count: number;
+  materialIndex?: number;
+  material?: MaterialInput | number | string;
+}
+
 /**
  * Canonical Gelatin indexed triangle mesh (`CCW` outward winding).
  * `attributes` packs 4 floats per vertex: `[curvature, cavityAO, windFactor, thickness]`.
@@ -117,6 +126,8 @@ export interface MeshData {
   tangents?: Float32Array;
   /** Optional geometry topology (`'triangle-list' | 'line-list' | 'line-strip' | 'point-list' | 'sprite'`). */
   topology?: 'triangle-list' | 'line-list' | 'line-strip' | 'point-list' | 'sprite' | (string & {});
+  /** Optional multi-material sub-mesh groups sharing ONE vertex/index buffer (`B3`). */
+  groups?: readonly MeshGroup[];
   /** Optional kinematic gear pitch/tooth metadata (populated by `involuteGear`). */
   gearMeta?: GearMeta;
   sourceTag?: SourceTag;
@@ -340,6 +351,17 @@ export interface MaterialInput {
   sheenRoughnessTexture?: TextureInput | null;
   iridescenceTexture?: TextureInput | null;
   iridescenceThicknessTexture?: TextureInput | null;
+  /** Dedicated baked RGB lightmap texture (independent of `emissiveTexture`, defaults to `uv1` / `UV2`). */
+  lightmapTexture?: TextureInput | null;
+  /** Baked lightmap intensity multiplier (default `1.0`). */
+  lightmapIntensity?: number;
+  /** UV channel for `lightmapTexture` (`1` = `uv1` default, `0` = `uv0`). */
+  lightmapTexCoord?: 0 | 1;
+  /** When `true`, baked lightmap replaces sky/SH diffuse ambient instead of adding on top (default `false`). */
+  lightmapReplacesAmbient?: boolean;
+  lightmapUvOffset?: Vec2Input;
+  lightmapUvScale?: number | Vec2Input;
+  lightmapUvRotation?: number;
   uvScale?: number | Vec2Input;
   uvOffset?: Vec2Input;
   /** Radians. */
@@ -480,6 +502,13 @@ export interface ResolvedMaterial {
   sheenRoughnessTexture: TextureInput | null;
   iridescenceTexture: TextureInput | null;
   iridescenceThicknessTexture: TextureInput | null;
+  lightmapTexture?: TextureInput | null;
+  lightmapIntensity?: number;
+  lightmapTexCoord?: 0 | 1;
+  lightmapReplacesAmbient?: boolean;
+  lightmapUvOffset?: Vec2;
+  lightmapUvScale?: Vec2;
+  lightmapUvRotation?: number;
   uvScale: Vec2;
   uvOffset: Vec2;
   uvRotation: number;
@@ -653,6 +682,12 @@ export interface SceneAddOptions extends TransformInput {
   nodeIndex?: number;
   meshIndex?: number;
   primitiveIndex?: number;
+  /** Explicit draw sort order (default `0`; lower draws first across opaque, transparent, and overlay lists). */
+  renderOrder?: number;
+  /** 32-bit visibility, camera, light, shadow, and raycast bitmask (default `1` = layer 0). */
+  layerMask?: number;
+  /** Optional per-object sub-mesh material groups sharing ONE vertex/index slab. */
+  groups?: readonly MeshGroup[];
   /** Tell the scene checker this object may touch others, is the ground, or may float. */
   allowOverlap?: boolean;
   isGround?: boolean;
@@ -668,8 +703,11 @@ export interface SceneObjectEntry {
   name: string;
   pickId: number;
   mesh: MeshData;
-  material: MaterialInput;
+  material: MaterialInput | readonly MaterialInput[];
   materialIndex: number;
+  renderOrder?: number;
+  layerMask?: number;
+  groups?: readonly MeshGroup[];
   /**
    * Where it is: `{ pos, rot, scale }`, or `{ matrix }` for a skewed matrix. Nothing else holds the place. Set it, or a part of it, before
    * the scene is shown or give the scene to `viewer.setScene` again; `viewer.updateTransform` moves it on screen and here.
@@ -715,8 +753,11 @@ export interface SceneScatterEntry {
   name: string;
   pickId: number;
   mesh: MeshData;
-  material: MaterialInput;
+  material: MaterialInput | readonly MaterialInput[];
   materialIndex: number;
+  renderOrder?: number;
+  layerMask?: number;
+  groups?: readonly MeshGroup[];
   layer: RenderLayer;
   /** 32-byte records from `packCompactScatter`. */
   records: ArrayBuffer;
@@ -896,8 +937,8 @@ export interface GelatinScene {
   areaLights: AreaLightEntry[];
   /** Returns the material's index. Colliding ids with differing settings throw unless `{ allowRename: true }`. */
   addMaterial(desc: MaterialInput, opts?: { allowRename?: boolean }): number;
-  /** `material` is its settings, or the index or id of one that was added. */
-  add(id: string, mesh: MeshData, material: MaterialInput | number | string, opts?: SceneAddOptions): SceneObjectEntry;
+  /** `material` is its settings (or an array for `mesh.groups` multi-material sub-meshes), or the index or id of one that was added. */
+  add(id: string, mesh: MeshData, material: MaterialInput | readonly MaterialInput[] | number | string, opts?: SceneAddOptions): SceneObjectEntry;
   addScatter(id: string, mesh: MeshData, material: MaterialInput | number | string, records: ArrayBuffer, count: number, opts?: SceneScatterOptions): SceneScatterEntry;
   addLight(light: LightDesc): number;
   /** Register a skin / `Skeleton` in `scene.skins`, assigning its index when unset, and return the assigned `skinIndex`. */

@@ -1,15 +1,13 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
 import { AOV_MODES, applyCameraRoll, clamp, ENV_MODES, frustumFromViewProj, mat4, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
-import { writePose } from '../gpu/live-scene.mjs';
-let glPrimMod = null;
+let glPrimMod = null, glIoMod = null;
 const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
+const loadGlIo = () => glIoMod ? Promise.resolve(glIoMod) : import('./viewer-io.mjs').then((m) => (glIoMod = m));
 import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
-import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
 import { describe, FallbackRenderer, indicesOf, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readScatter } from './fallback.mjs';
 
-const glf = (n) => (Number.isInteger(n) ? `${n}.` : String(n));
 const MAX_LT = 64, RTE_D = 256;
 const SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture'];
 const SNAMES = ['bt', 'uNormMap', 'uOrmMap', 'uAoMap', 'uEmisMap', 'uAnisoMap', 'uThickMap'];
@@ -169,46 +167,6 @@ al*=mix(1.,.45+.55*cv,clamp(M[3].y*.55,0.,.85));
 vec3 em=M[2].rgb;if((tm&8u)!=0u)em*=texture(uEmisMap,muvS(4,(um&8u)!=0u)).rgb;else if((tm&16u)!=0u)em=vec3(0.);
 fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,mt,M[1].y,ao,em,vT,vB,hasVT),op);}`;
 
-const FS_FIELD = (source, fields) => `uniform vec4 U[${Math.max(1, fields.length)}];
-${source}
-void main(){vec3 G=normalize(wn);if(!gl_FrontFacing&&M[5].w>.5)G=-G;
-G4MaterialOut o=g4_eval_material(G4FieldInput(wp,G,uv0,TIME,at.x,at.y,at.w,vDir(wp),E[0].xyz)${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
-vec3 N=G,dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));
-vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.)),.08,1.);
-fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),clamp(o.clearcoat,0.,1.),ao,max(o.emissive,vec3(0.))*M[2].w,vec3(1.,0.,0.),vec3(0.,0.,1.),false),M[6].z*vc.a);}`;
-
-const FS_WATER = `const float DEEP=40.;
-float h12(vec2 p){vec3 q=fract(p.xyx*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
-float vn(vec2 p){vec2 i=floor(p),f=p-i,u=f*f*(3.-2.*f);return mix(mix(h12(i),h12(i+vec2(1.,0.)),u.x),mix(h12(i+vec2(0.,1.)),h12(i+vec2(1.)),u.x),u.y);}
-float rip(vec2 p,vec2 e){vec2 w=E[6].zw;float t=TIME;return vn(p*.65+w*(t*.42)+e)*.5+vn(p*1.45-vec2(-w.y,w.x)*(t*.68)+vec2(7.3,11.1)+e*2.2)*.32+vn(p*3.2+w*(t*1.05)+vec2(-4.2,19.7)+e*4.5)*.18;}
-void main(){vec3 t=wp-E[0].xyz,V=vDir(wp),d=-V;float s=length(t),h=rip(wp.xz,vec2(0.)),k=.48*(1.-smoothstep(35.,240.,s)*.78)/.06;
-vec3 c=normalize(vec3(-(rip(wp.xz,vec2(.06,0.))-h)*k,1.,-(rip(wp.xz,vec2(0.,.06))-h)*k)),N=normalize(vec3(wn.x+c.x*.55,wn.y*c.y,wn.z+c.z*.55));
-if(A!=0){fc=vec4(aov(vec3(.03,.24,.34),N,.06,0.,1.),1.);return;}
-float sv=shadow(N),nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.);vec3 H=normalize(V+SUN),R=reflect(-V,N);float nh=max(dot(N,H),0.);
-vec3 b=mix(vec3(.022,.175,.205)*(.35+.65*max(SUN.y,.1)),vec3(.008,.042,.078)*max(E[2].w*.7+.3,.25),1.-exp(-DEEP*.22))*(1.-exp(-(dot(M[7].rgb,M[7].rgb)>.001?M[7].rgb:vec3(.42,.135,.058))*DEEP));
-b+=vec3(.04,.36,.34)*E[2].rgb*(pow(max(dot(V,-SUN+N*.45),0.),4.)*clamp(at.x*.9,0.,1.)*.85*sv);
-vec3 o=mix(b,envSky(vec3(R.x,max(R.y,.015),R.z),.25),fS(nv,vec3(.02)).r)+E[2].rgb*((D(nh,.028)*Vs(nv,nl,.028)*.06+D(nh,.14)*Vs(nv,nl,.14)*.025)*nl*E[1].w*sv);
-o=air(o);if(!STUDIO){float q=smoothstep(min(E[7].y*.11,54.),min(E[7].y*.3,118.),s);o=mix(o,sky(d,false),clamp(max(q*q,(1.-smoothstep(0.,.09,abs(d.y)))*smoothstep(38.,96.,s)),0.,1.));}fc=show(max(o,vec3(0.)),1.);}`;
-
-// O(1) rational AgX inverse (zero loops, <0.0012 error across [0,1]).
-const FS_GLASS = `uniform sampler2D bg;uniform vec2 px;uniform int back;
-vec3 undo(vec3 c){vec3 y=clamp(AGX_A*c,0.,1.),s=sqrt(y),v=clamp((-.04537+s*(1.79432+s*(-2.64641+s*1.25252)))/(1.+s*(-.51816-.1177*s)),0.,1.),v2=v*v,v4=v2*v2;
-v=clamp(v-(agxP(v)-y)/max(93.*v4*v-200.7*v4+127.84*v2*v-20.604*v2+.8596*v+.1191,vec3(.08)),0.,1.);return max(AGX_B*exp2(v*16.5-12.47393),vec3(0.))/max(E[7].z,.05);}
-vec3 envG(vec3 N,vec3 V,float rg,float ir,vec3 Fv){float nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.),a=max(rg*rg,.002);vec3 R=reflect(-V,N),Hv=normalize(V+SUN),o=envSky(R,rg*abs(H[0].z))*Fv+E[2].rgb*(Fv*D(max(dot(N,Hv),0.),a)*Vs(nv,nl,a)*nl*E[1].w);
-if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);
-if(l>0.){vec3 h=normalize(V+L);float c=max(rg*rg+w*.14,.003);o+=q.rgb*(Fv*D(max(dot(N,h),0.),c)*Vs(nv,l,c)*l*b.w*.9);}}return o;}
-void main(){vec3 bc=M[0].rgb*tex().rgb*vc.rgb,N=normalize(wn),V=vDir(wp);if(A!=0){fc=vec4(aov(bc,N,M[0].w,at.x,at.y),1.);return;}
-uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
-float thM=(tm&64u)!=0u?texture(uThickMap,muvS(5,(um&32u)!=0u)).g:max(at.w,.25);
-float ir=max(M[1].w,1.05),tr=M[6].x,q=M[6].y*max(wSc,1e-4)*thM,nv=max(dot(back>0?-N:N,V),1e-4),f0s=(ir-1.)/(ir+1.),Fs=fD(nv,ir);
-float irK=M[12].x;vec3 Fv=irK>.001?mix(vec3(Fs),evalIrid(1.,M[12].y,nv,M[12].w,vec3(f0s*f0s)),irK):vec3(Fs);vec2 uv=gl_FragCoord.xy*px;
-if(back>0){fc=show(undo(texture(bg,uv).rgb)+envG(-N,V,clamp(M[0].w,.02,.65),ir,Fv)*.28*tr*exp(-M[7].rgb*max(q,.005))*bc,1.);return;}
-float rg=clamp(M[0].w,.02,.85),th=max(q,.004),dp=clamp(M[2].w,0.,.18);
-vec2 o=vec2(dot(N,E[14].xyz),dot(N,E[15].xyz))*((ir-1.)*clamp(th*.35+.035,.015,.16)*(1.-nv*.55));
-vec3 b=undo(vec3(texture(bg,uv-o*(1.-dp*1.4)).r,texture(bg,uv-o).g,texture(bg,uv-o*(1.+dp*1.4)).b));float ct=sqrt(max(1.-(1.-nv*nv)/(ir*ir),.02));
-vec3 c=b*exp(-M[7].rgb*(th/max(ct,.15)))*mix(vec3(1.),bc,.55)*((1.-Fv)*tr)+bc/PI*(max(dot(N,SUN),0.)*E[2].rgb*E[1].w+max(E[2].w,.15)*.8)*((1.-Fv)*(1.-tr));
-c+=envG(N,V,rg,ir,Fv)+envSky(reflect(-V,N),rg*abs(H[0].z))*(Fv*pow(1.-nv,4.)*(.18+.35*clamp(at.x,0.,1.))*tr)+M[2].rgb;fc=show(max(air(c),vec3(0.)),1.);}`;
-
 const FS_SHADOW = `void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;}`;
 const FS_PICK = `layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid);}`;
 const VS_SKY = `#version 300 es
@@ -255,15 +213,11 @@ wn=normalize((c0*n.x+c1*n.y+c2*n.z)*ds);wr=m3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shad
 vec3 t3=m3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*ds);if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,0.);`
     : `if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;n=normalize(mat3(s)*n);tg=mat3(s)*tg;}}
 mat3 w3=mat3(W);wp=(W*vec4(p,1.)).xyz;wn=normalize(NM*n);wr=w3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(w3[0])+length(w3[1])+length(w3[2]))/3.;
-vec3 t3=w3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water ? `
-float ws=clamp(E[6].y/8.,.15,2.2),a=pow(ws,.85)*(1.-smoothstep(140.,420.,length(wp.xz-E[0].xz))*.72),c=0.;vec3 q=wp,o=vec3(0.);vec2 h=vec2(0.);
-const vec3 wa[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(0, 3).map(glf)})`)});const vec3 wb[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(3).map(glf)})`)});
-for(int i=0;i<6;i++){vec2 d=wa[i].xy;float k=TAU/wb[i].x,e=wa[i].z*a,f=k*dot(d,q.xz)-sqrt(9.81*k)*wb[i].z*(.7+.3*ws)*TIME,s=sin(f),g=cos(f);o+=vec3(wb[i].y*e*d.x*g,e*s,wb[i].y*e*d.y*g);h+=k*e*d*g;c+=max(s,0.)*wb[i].y;}
-wp+=o;wn=normalize(vec3(-h.x,1.,-h.y));at.x=c;` : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
+vec3 t3=w3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water && glIoMod ? glIoMod.GL_WATER_VS : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
 gl_Position=VP*vec4(wp,1.);
 if(PT.z>.5){float psz=max(PT.x*max(aa.w,0.),1.);gl_PointSize=clamp(PT.z>1.5?psz*PT.w/max(gl_Position.w,.01):psz,1.,256.);}}`;
 
-const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + FS_WATER, glass: () => TEX + SKY + LIGHT + FS_GLASS, shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
+const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + (glIoMod?.GL_WATER_FS ?? SURFACE + FS_PLAIN), glass: () => TEX + SKY + LIGHT + (glIoMod?.GL_GLASS_FS ?? SURFACE + FS_PLAIN), shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
 
 const sstep = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
 function evalAtmoCpu(env, dx, dy, dz, out, off) {
@@ -485,7 +439,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this._prog('plain', false);
     this._upload();
     this.initialized = true;
-    await loadGlPrims();
+    await Promise.all([loadGlPrims(), loadGlIo()]);
     return this;
   }
 
@@ -541,7 +495,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     let p = s.prog.get(key);
     if (p !== undefined) return p;
     const gl = this.gl, fields = graph ? extractFieldUniforms(graph) : [], lt = Boolean(graph || name === 'plain');
-    const frag = graph ? TEX + SKY + LIGHT + SURFACE + FS_FIELD(graph.glsl, fields) : FRAGS[name]?.() ?? SKY + FS_SKY;
+    if (graph && !glIoMod) return null;
+    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields) : FRAGS[name]?.() ?? SKY + FS_SKY;
     const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
     });
@@ -849,6 +804,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (ok) this._s.planDirty = true;
     return ok;
   }
+  setRenderOrder(ref, o) { const ok = super.setRenderOrder(ref, o); if (ok) this._s.planDirty = true; return ok; }
+  setLayerMask(ref, m) { const ok = super.setLayerMask(ref, m); if (ok) this._s.planDirty = true; return ok; }
+  setCameraLayerMask(m) { return (this._camMask = m == null ? 1 : (m >>> 0)); }
+  getCameraLayerMask() { return this._camMask ?? 1; }
+  setSelection(ids, opts = null) { this._sel = ids?.length ? new Set(ids) : null; this._selOpts = opts; return true; }
+  updateTexture(target, slot) { return this._live && glIoMod ? glIoMod.updateGlTexture(this.gl, this._s, target, slot, (m, p) => this._redress(m, p)) : false; }
 
   _dress(item) {
     const { raw, material, layer } = describe(this.scene, item.entry, item.index, item.named, true);
@@ -878,6 +839,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       img.ready = true;
+      if (px !== src.rgba) img.px = px;
       for (const o of s.items) if (o.maps?.includes(img)) o.look = null;
     };
     const ready = src.rgba ?? src.bitmap;
@@ -887,27 +849,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
   whenTexturesReady() { return Promise.all(this._s.load.splice(0)).then(() => {}); }
 
-  _pose(skin) {
-    if (skin.source === this._world.restSkin) return;
-    const gl = this.gl, s = this._s, data = writePose(skin, new Float32Array(skin.joints * 16)), known = s.skin.get(skin), own = [], tex = known?.tex ?? this._mk('Texture', own);
-    gl.activeTexture(gl.TEXTURE0 + UNITS.jt); gl.bindTexture(gl.TEXTURE_2D, tex); s.st.u = UNITS.jt; s.st.t[UNITS.jt] = tex;
-    if (known) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, skin.joints * 4, 1, gl.RGBA, gl.FLOAT, data); return; }
-    s.skin.set(skin, { own, tex });
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, skin.joints * 4, 1, 0, gl.RGBA, gl.FLOAT, data);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  }
-
-  _morph(item) {
-    const { vertices, targets } = item.gm, w = item.entry.morphWeights ?? item.entry.mesh.morphWeights, out = vertices.slice(), gl = this.gl;
-    if (!w) return;
-    targets.forEach((tg, t) => {
-      if (!w[t]) return;
-      for (const [d, at] of [[tg.positions, 0], [tg.normals, 3]]) if (d) for (let i = 0; i < d.length; i++) out[Math.floor(i / 3) * VERTEX_STRIDE_FLOATS + at + (i % 3)] += d[i] * w[t];
-    });
-    bindVao(gl, this._s.st, null);
-    if (item.morphed) { gl.bindBuffer(gl.ARRAY_BUFFER, item.morphed); gl.bufferSubData(gl.ARRAY_BUFFER, 0, out); }
-    else { item.morphed = this._buf(item.own, gl.ARRAY_BUFFER, out); item.vao = this._vao(item.own, item.gm, item.morphed); this._s.planDirty = true; }
-  }
+  _pose(skin) { if (skin.source !== this._world.restSkin && glIoMod) glIoMod.uploadGlPose(this.gl, this._s, skin, UNITS.jt, (k, o) => this._mk(k, o)); }
+  _morph(item) { if (glIoMod) glIoMod.applyGlMorph(this.gl, this._s, item, VERTEX_STRIDE_FLOATS, bindVao, (o, t, d) => this._buf(o, t, d), (o, g, b) => this._vao(o, g, b)); }
 
   _changed(what, x, patch) {
     if (!this._live) return;
@@ -1059,7 +1002,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         continue;
       }
       if (it.entry.visible !== false && it.castShadow) anyCaster = true;
-      if (!s.inst || it.instances || it.skin || it.morphed || it.graph || it.mode !== 4) {
+      if (!s.inst || it.instances || it.skin || it.morphed || it.graph || it.mode !== 4 || it.entry.renderOrder) {
         singles.push(it);
         continue;
       }
@@ -1091,7 +1034,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
             const it = b[k];
             it.bSlot = (total + k) * 16;
             if (!it.castShadow) allBatchCast = false;
-            if (it.entry.visible === false) allBatchVisible = false;
+            if (it.entry.visible === false || (it.entry.layerMask ?? 1) !== 1) allBatchVisible = false;
             if (it.material.wind > 0) hasBatchWind = true;
             if (it.rec) {
               const c = it.rec.center, q = it.rec.radius;
@@ -1111,6 +1054,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     if (total > 0 && this._b.bd.length < total * 16) this._b.bd = new Float32Array(total * 16);
     if (total > 0 && this._b.sbd.length < total * 16) this._b.sbd = new Float32Array(total * 16);
+    const ro = (a, b) => (a.entry.renderOrder || 0) - (b.entry.renderOrder || 0);
+    singles.sort(ro); overlays.sort(ro);
     const batchBox = total > 0 && bx0 <= bx1 ? Float64Array.of(bx0, by0, bz0, bx1, by1, bz1) : null;
     s.plan = { singles, batches, offs, vaos, total, batchTris, allBatchCast, allBatchVisible, hasBatchWind, anyCaster, batchBox, waters, glasses, wboits, overlays };
     s.planDirty = false;
@@ -1250,9 +1195,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       s.lightsUploaded = true;
     }
 
+    const cm = (opts?.layerMask ?? camera.layerMask ?? this._camMask ?? 1) >>> 0;
     const ox = rte ? rte[0] : 0, oy = rte ? rte[1] : 0, oz = rte ? rte[2] : 0;
     let allBatchesInView = false, totalTris = 0;
-    if (plan.batchBox && plan.allBatchVisible && !plan.hasBatchWind) {
+    if (plan.batchBox && plan.allBatchVisible && !plan.hasBatchWind && (cm & 1)) {
       const bb = plan.batchBox;
       const cx = (bb[0] + bb[3]) * 0.5, cy = (bb[1] + bb[4]) * 0.5, cz = (bb[2] + bb[5]) * 0.5;
       const rad = 0.5 * Math.hypot(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]);
@@ -1263,7 +1209,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
 
     const testItem = (it) => {
-      if (it.entry.visible === false) { it.inView = false; it.castVis = false; return; }
+      if (it.entry.visible === false || (((it.entry.layerMask ?? 1) & cm) === 0)) { it.inView = false; it.castVis = false; return; }
       it.castVis = Boolean(it.castShadow);
       if (it.instances || it.layer === 'water' || !it.rec) {
         it.inView = true;
@@ -1354,14 +1300,15 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const applyBlend = (it) => (glPrimMod ? glPrimMod.applyGlBlend(gl, it.material.blending) : gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA));
     if (plan.glasses.length || plan.wboits.length) {
       const away = (it) => (it.matrix ? (it.matrix[12] - eye[0]) ** 2 + (it.matrix[13] - eye[1]) ** 2 + (it.matrix[14] - eye[2]) ** 2 : 0);
+      const ro = (a, b) => (a.entry.renderOrder || 0) - (b.entry.renderOrder || 0) || away(b) - away(a);
       setDepth(gl, s.st, true, false, gl.LEQUAL);
       if (plan.glasses.length) {
-        const glass = plan.glasses.filter((i) => i.inView).sort((a, b) => away(b) - away(a));
+        const glass = plan.glasses.filter((i) => i.inView).sort(ro);
         if (glass.length && aov === 0) this._copyBg();
         for (const it of glass) { if (aov === 0) this._draw(it, 'glass', f, true); this._draw(it, 'glass', f); }
       }
       if (plan.wboits.length) {
-        const wboit = plan.wboits.filter((i) => i.inView).sort((a, b) => away(b) - away(a));
+        const wboit = plan.wboits.filter((i) => i.inView).sort(ro);
         if (wboit.length) {
           setBlend(gl, s.st, true);
           for (const it of wboit) {
@@ -1402,33 +1349,14 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     setCull(gl, s.st, false, gl.BACK, gl.CCW); bindVao(gl, s.st, null); gl.drawArrays(gl.TRIANGLES, 0, 3); this._calls++;
   }
 
-  _copyBg() {
-    const gl = this.gl, s = this._s, b = (s.bg ??= { own: [] });
-    const w = Math.max(1, gl.drawingBufferWidth || this.width), h = Math.max(1, gl.drawingBufferHeight || this.height);
-    if (b.w !== w || b.h !== h) {
-      this._free(b.own);
-      Object.assign(b, { tex: this._mk('Texture', b.own), w, h });
-      gl.activeTexture(gl.TEXTURE0 + UNITS.bg); s.st.u = UNITS.bg;
-      gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[UNITS.bg] = b.tex;
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, w, h);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    } else {
-      gl.activeTexture(gl.TEXTURE0 + UNITS.bg); s.st.u = UNITS.bg;
-      gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[UNITS.bg] = b.tex;
-    }
-    if (s.hasS && s.st.s[UNITS.bg] !== null) { gl.bindSampler(UNITS.bg, null); s.st.s[UNITS.bg] = null; }
-    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
-  }
+  _copyBg() { glIoMod?.copyGlBg(this.gl, this._s, this.width, this.height, UNITS.bg, (o) => this._free(o), (k, o) => this._mk(k, o)); }
 
   getTelemetry() { return Object.defineProperty(super.getTelemetry(), 'culledInstances', { value: this._b.culled, enumerable: false }); }
 
-  async pickAt(x, y, rawCamera = this._camera) {
+  async pickAt(x, y, rawCamera = this._camera, opts = null) {
     const [px, py] = this._pixel(x, y), blocked = this._blocked();
     if (blocked) return this._miss(px, py, blocked);
-    const gl = this.gl, s = this._s, B = this._b;
+    const gl = this.gl, s = this._s, B = this._b, cm = (opts?.layerMask ?? rawCamera?.layerMask ?? this._camMask ?? 1) >>> 0;
     const camera = resolveGlCamera(rawCamera, this.width / Math.max(1, this.height), B);
     resetState(s.st);
     if (!s.pk) {
@@ -1443,7 +1371,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     packFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
     if (s.ubo) { gl.bindBuffer(gl.UNIFORM_BUFFER, s.fUbo); gl.bufferSubData(gl.UNIFORM_BUFFER, 0, B.fb); gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, s.fUbo); }
     const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
-    for (const it of s.items) if (it.entry.visible !== false) this._draw(it, 'pick', f);
+    for (const it of s.items) if (it.entry.visible !== false && ((it.entry.layerMask ?? 1) & cm)) this._draw(it, 'pick', f);
     gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindVao(gl, s.st, null);
     return out[0] ? this._hit(px, py, out[0], this._world.picked(out[0])) : this._miss(px, py);

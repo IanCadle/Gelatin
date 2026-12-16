@@ -1,8 +1,10 @@
 // @gelatin/engine/viewer/viewer-io — Lazy-loaded PNG encoding, software PNG capture, WebGPU init, WebGL 2 TDR fallback, and <gelatin-viewer> mount helpers
 import {
-  ANYTHING, buildGpuDeviceDesc, didYouMean, encodePNG, ENVIRONMENT_KEYS, MATERIAL_KEYS, numberFrom, oneOf as oneOfRule,
-  readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, vec3, warnOnce, warnUnknownKeys,
+  ANYTHING, buildGpuDeviceDesc, clamp, didYouMean, encodePNG, ENVIRONMENT_KEYS, linearToSrgb, MATERIAL_KEYS, numberFrom, oneOf as oneOfRule,
+  parseColorLinear, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, vec3, warnOnce, warnUnknownKeys,
 } from '../core/index.mjs';
+import { OCEAN_WAVES } from '../gpu/ocean.mjs';
+import { writePose } from '../gpu/live-scene.mjs';
 import { OrbitCameraController } from './camera.mjs';
 
 export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
@@ -57,7 +59,7 @@ const ASYNC_SETTINGS = /* @__PURE__ */ (() => {
   const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), A = ANYTHING;
   return {
     setScene: { autoFrame: A, padding: numberFrom(0.01) },
-    pickAt: { space },
+    pickAt: { space, layerMask: numberFrom(0) },
     setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: A, size: A },
     advance: { maxStep: numberFrom(0), waitGpu: A, resumeRealtime: A },
     capturePNG: { width: pixels, height: pixels, aov: A, useSoftware: A },
@@ -512,4 +514,177 @@ export async function handleGelatinAttr(el, st, name, n, mountViewer) {
       catch (e) { el.dispatchEvent(new CustomEvent('gelatin-error', { detail: { error: e, phase: 'load', src: n }, bubbles: true, composed: true })); }
     }
   } else if (name === 'quality' || name === 'reduced-motion' || name === 'backend') await mountGelatinEl(el, st, mountViewer);
+}
+
+/** Lazy-loaded world-space MSDF / runtime Unicode SDF text helper (`0 B` in `@gelatin/engine/viewer`). */
+export async function addViewerText(viewer, id, text, opts = {}) {
+  const { createMsdfText } = await import('./msdf-text.mjs');
+  return createMsdfText(viewer, id, text, opts);
+}
+
+/** Lazy-loaded interactive 3D transform gizmo (`0 B` in `@gelatin/engine/viewer`). */
+export async function createViewerTransformGizmo(viewer, opts = {}) {
+  const { createTransformGizmo } = await import('./transform-gizmo.mjs');
+  return createTransformGizmo(viewer, opts);
+}
+
+/** Attach non-enumerable DRS, batch-transform, and Wave 6 extension helpers onto `handle` (`0 B` in eager `/viewer`). */
+export function attachViewerExtensions(handle, ctx) {
+  const { isDisposed, getRenderer, getScene, touch, mut, call, later, getDrs, setDrs, setAuto, getOrbit, setOrbit, getCamMask, setCamMask } = ctx;
+  Object.defineProperties(handle, Object.fromEntries(Object.entries({
+    getDrsScale: getDrs,
+    setDrsEnabled: setDrs,
+    updateTransformXYZ: (ref, x, y, z) => (isDisposed() ? false : (touch(), getRenderer().updateTransformXYZ ? getRenderer().updateTransformXYZ(ref, x, y, z) : getRenderer().updateTransform(ref, { pos: [x, y, z] }))),
+    updatePositions: (ids, xyz) => (isDisposed() ? 0 : (touch(), getRenderer().updatePositions ? getRenderer().updatePositions(ids, xyz) : 0)),
+    setAutoRender: setAuto,
+    setOrbitEnabled: setOrbit,
+    getOrbitEnabled: getOrbit,
+    setRenderOrder: mut('setRenderOrder'),
+    setLayerMask: mut('setLayerMask'),
+    setCameraLayerMask: setCamMask,
+    getCameraLayerMask: () => getRenderer().getCameraLayerMask?.() ?? getCamMask(),
+    setSelection: (ids, selOpts) => {
+      const r = getRenderer();
+      if (isDisposed() || !r.setSelection) return false;
+      touch();
+      const res = r.setSelection(ids, selOpts);
+      if (res && typeof res.then === 'function') res.then(() => { if (!isDisposed()) touch(); }, () => { /* caller handles rejection */ });
+      return res;
+    },
+    createExternalTexture: call('createExternalTexture', null),
+    updateTexture: (targetOrSrc, slot) => (isDisposed() || !getRenderer().updateTexture ? false : (touch(), getRenderer().updateTexture(targetOrSrc, slot))),
+    createPlanarReflection: later('createPlanarReflection', null),
+    addPlanarMirror: later('addPlanarMirror', null),
+    addText: (id, text, textOpts) => (isDisposed() ? Promise.resolve(null) : addViewerText(handle, id, text, textOpts)),
+    createTransformGizmo: (gizmoOpts) => (isDisposed() ? Promise.resolve(null) : createViewerTransformGizmo(handle, { ...gizmoOpts, getScene })),
+  }).map(([k, value]) => [k, { value, enumerable: false }])));
+}
+
+// --- Lazy-loaded WebGL 2 cold shaders (water/glass/field), texture refresh, & Software 2D selection outline ---
+
+const glf = (n) => (Number.isInteger(n) ? `${n}.` : String(n));
+
+export const GL_WATER_VS = `
+float ws=clamp(E[6].y/8.,.15,2.2),a=pow(ws,.85)*(1.-smoothstep(140.,420.,length(wp.xz-E[0].xz))*.72),c=0.;vec3 q=wp,o=vec3(0.);vec2 h=vec2(0.);
+const vec3 wa[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(0, 3).map(glf)})`)});const vec3 wb[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(3).map(glf)})`)});
+for(int i=0;i<6;i++){vec2 d=wa[i].xy;float k=TAU/wb[i].x,e=wa[i].z*a,f=k*dot(d,q.xz)-sqrt(9.81*k)*wb[i].z*(.7+.3*ws)*TIME,s=sin(f),g=cos(f);o+=vec3(wb[i].y*e*d.x*g,e*s,wb[i].y*e*d.y*g);h+=k*e*d*g;c+=max(s,0.)*wb[i].y;}
+wp+=o;wn=normalize(vec3(-h.x,1.,-h.y));at.x=c;`;
+
+export const glFieldFs = (source, fields) => `uniform vec4 U[${Math.max(1, fields.length)}];
+${source}
+void main(){vec3 G=normalize(wn);if(!gl_FrontFacing&&M[5].w>.5)G=-G;
+G4MaterialOut o=g4_eval_material(G4FieldInput(wp,G,uv0,TIME,at.x,at.y,at.w,vDir(wp),E[0].xyz)${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
+vec3 N=G,dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));
+vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.)),.08,1.);
+fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),clamp(o.clearcoat,0.,1.),ao,max(o.emissive,vec3(0.))*M[2].w,vec3(1.,0.,0.),vec3(0.,0.,1.),false),M[6].z*vc.a);}`;
+
+export const GL_WATER_FS = `const float DEEP=40.;
+float h12(vec2 p){vec3 q=fract(p.xyx*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+float vn(vec2 p){vec2 i=floor(p),f=p-i,u=f*f*(3.-2.*f);return mix(mix(h12(i),h12(i+vec2(1.,0.)),u.x),mix(h12(i+vec2(0.,1.)),h12(i+vec2(1.)),u.x),u.y);}
+float rip(vec2 p,vec2 e){vec2 w=E[6].zw;float t=TIME;return vn(p*.65+w*(t*.42)+e)*.5+vn(p*1.45-vec2(-w.y,w.x)*(t*.68)+vec2(7.3,11.1)+e*2.2)*.32+vn(p*3.2+w*(t*1.05)+vec2(-4.2,19.7)+e*4.5)*.18;}
+void main(){vec3 t=wp-E[0].xyz,V=vDir(wp),d=-V;float s=length(t),h=rip(wp.xz,vec2(0.)),k=.48*(1.-smoothstep(35.,240.,s)*.78)/.06;
+vec3 c=normalize(vec3(-(rip(wp.xz,vec2(.06,0.))-h)*k,1.,-(rip(wp.xz,vec2(0.,.06))-h)*k)),N=normalize(vec3(wn.x+c.x*.55,wn.y*c.y,wn.z+c.z*.55));
+if(A!=0){fc=vec4(aov(vec3(.03,.24,.34),N,.06,0.,1.),1.);return;}
+float sv=shadow(N),nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.);vec3 H=normalize(V+SUN),R=reflect(-V,N);float nh=max(dot(N,H),0.);
+vec3 b=mix(vec3(.022,.175,.205)*(.35+.65*max(SUN.y,.1)),vec3(.008,.042,.078)*max(E[2].w*.7+.3,.25),1.-exp(-DEEP*.22))*(1.-exp(-(dot(M[7].rgb,M[7].rgb)>.001?M[7].rgb:vec3(.42,.135,.058))*DEEP));
+b+=vec3(.04,.36,.34)*E[2].rgb*(pow(max(dot(V,-SUN+N*.45),0.),4.)*clamp(at.x*.9,0.,1.)*.85*sv);
+vec3 o=mix(b,envSky(vec3(R.x,max(R.y,.015),R.z),.25),fS(nv,vec3(.02)).r)+E[2].rgb*((D(nh,.028)*Vs(nv,nl,.028)*.06+D(nh,.14)*Vs(nv,nl,.14)*.025)*nl*E[1].w*sv);
+o=air(o);if(!STUDIO){float q=smoothstep(min(E[7].y*.11,54.),min(E[7].y*.3,118.),s);o=mix(o,sky(d,false),clamp(max(q*q,(1.-smoothstep(0.,.09,abs(d.y)))*smoothstep(38.,96.,s)),0.,1.));}fc=show(max(o,vec3(0.)),1.);}`;
+
+// O(1) rational AgX inverse (zero loops, <0.0012 error across [0,1]).
+export const GL_GLASS_FS = `uniform sampler2D bg;uniform vec2 px;uniform int back;
+vec3 undo(vec3 c){vec3 y=clamp(AGX_A*c,0.,1.),s=sqrt(y),v=clamp((-.04537+s*(1.79432+s*(-2.64641+s*1.25252)))/(1.+s*(-.51816-.1177*s)),0.,1.),v2=v*v,v4=v2*v2;
+v=clamp(v-(agxP(v)-y)/max(93.*v4*v-200.7*v4+127.84*v2*v-20.604*v2+.8596*v+.1191,vec3(.08)),0.,1.);return max(AGX_B*exp2(v*16.5-12.47393),vec3(0.))/max(E[7].z,.05);}
+vec3 envG(vec3 N,vec3 V,float rg,float ir,vec3 Fv){float nv=max(dot(N,V),1e-4),nl=max(dot(N,SUN),0.),a=max(rg*rg,.002);vec3 R=reflect(-V,N),Hv=normalize(V+SUN),o=envSky(R,rg*abs(H[0].z))*Fv+E[2].rgb*(Fv*D(max(dot(N,Hv),0.),a)*Vs(nv,nl,a)*nl*E[1].w);
+if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);
+if(l>0.){vec3 h=normalize(V+L);float c=max(rg*rg+w*.14,.003);o+=q.rgb*(Fv*D(max(dot(N,h),0.),c)*Vs(nv,l,c)*l*b.w*.9);}}return o;}
+void main(){vec3 bc=M[0].rgb*tex().rgb*vc.rgb,N=normalize(wn),V=vDir(wp);if(A!=0){fc=vec4(aov(bc,N,M[0].w,at.x,at.y),1.);return;}
+uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
+float thM=(tm&64u)!=0u?texture(uThickMap,muvS(5,(um&32u)!=0u)).g:max(at.w,.25);
+float ir=max(M[1].w,1.05),tr=M[6].x,q=M[6].y*max(wSc,1e-4)*thM,nv=max(dot(back>0?-N:N,V),1e-4),f0s=(ir-1.)/(ir+1.),Fs=fD(nv,ir);
+float irK=M[12].x;vec3 Fv=irK>.001?mix(vec3(Fs),evalIrid(1.,M[12].y,nv,M[12].w,vec3(f0s*f0s)),irK):vec3(Fs);vec2 uv=gl_FragCoord.xy*px;
+if(back>0){fc=show(undo(texture(bg,uv).rgb)+envG(-N,V,clamp(M[0].w,.02,.65),ir,Fv)*.28*tr*exp(-M[7].rgb*max(q,.005))*bc,1.);return;}
+float rg=clamp(M[0].w,.02,.85),th=max(q,.004),dp=clamp(M[2].w,0.,.18);
+vec2 o=vec2(dot(N,E[14].xyz),dot(N,E[15].xyz))*((ir-1.)*clamp(th*.35+.035,.015,.16)*(1.-nv*.55));
+vec3 b=undo(vec3(texture(bg,uv-o*(1.-dp*1.4)).r,texture(bg,uv-o).g,texture(bg,uv-o*(1.+dp*1.4)).b));float ct=sqrt(max(1.-(1.-nv*nv)/(ir*ir),.02));
+vec3 c=b*exp(-M[7].rgb*(th/max(ct,.15)))*mix(vec3(1.),bc,.55)*((1.-Fv)*tr)+bc/PI*(max(dot(N,SUN),0.)*E[2].rgb*E[1].w+max(E[2].w,.15)*.8)*((1.-Fv)*(1.-tr));
+c+=envG(N,V,rg,ir,Fv)+envSky(reflect(-V,N),rg*abs(H[0].z))*(Fv*pow(1.-nv,4.)*(.18+.35*clamp(at.x,0.,1.))*tr)+M[2].rgb;fc=show(max(air(c),vec3(0.)),1.);}`;
+
+export function updateGlTexture(gl, s, target, slot, redress) {
+  let hit = false;
+  for (const m of s.tex) for (const [k, img] of m) {
+    if (img.tex && img.px && (target == null || k === target || img.px === target)) {
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, img.tex); s.st.u = 0; s.st.t[0] = img.tex;
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, img.px);
+      hit = true;
+    }
+  }
+  if (!hit && typeof target === 'string') {
+    const it = s.items.find((x) => x.id === target);
+    if (it) { redress({ id: it.id, source: it.raw }, { [slot ?? 'baseColorTexture']: it.raw?.[slot ?? 'baseColorTexture'] }); return true; }
+  }
+  return hit;
+}
+
+export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
+  const b = (s.bg ??= { own: [] });
+  const w = Math.max(1, gl.drawingBufferWidth || width), h = Math.max(1, gl.drawingBufferHeight || height);
+  if (b.w !== w || b.h !== h) {
+    free(b.own);
+    Object.assign(b, { tex: mk('Texture', b.own), w, h });
+    gl.activeTexture(gl.TEXTURE0 + bgUnit); s.st.u = bgUnit;
+    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex;
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  } else {
+    gl.activeTexture(gl.TEXTURE0 + bgUnit); s.st.u = bgUnit;
+    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex;
+  }
+  if (s.hasS && s.st.s[bgUnit] !== null) { gl.bindSampler(bgUnit, null); s.st.s[bgUnit] = null; }
+  gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+}
+
+export function uploadGlPose(gl, s, skin, jtUnit, mk) {
+  const data = writePose(skin, new Float32Array(skin.joints * 16)), known = s.skin.get(skin), own = [], tex = known?.tex ?? mk('Texture', own);
+  gl.activeTexture(gl.TEXTURE0 + jtUnit); gl.bindTexture(gl.TEXTURE_2D, tex); s.st.u = jtUnit; s.st.t[jtUnit] = tex;
+  if (known) { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, skin.joints * 4, 1, gl.RGBA, gl.FLOAT, data); return; }
+  s.skin.set(skin, { own, tex });
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, skin.joints * 4, 1, 0, gl.RGBA, gl.FLOAT, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+}
+
+export function applyGlMorph(gl, s, item, stride, bindVao, buf, vao) {
+  const { vertices, targets } = item.gm, w = item.entry.morphWeights ?? item.entry.mesh.morphWeights, out = vertices.slice();
+  if (!w) return;
+  targets.forEach((tg, t) => {
+    if (!w[t]) return;
+    for (const [d, at] of [[tg.positions, 0], [tg.normals, 3]]) if (d) for (let i = 0; i < d.length; i++) out[Math.floor(i / 3) * stride + at + (i % 3)] += d[i] * w[t];
+  });
+  bindVao(gl, s.st, null);
+  if (item.morphed) { gl.bindBuffer(gl.ARRAY_BUFFER, item.morphed); gl.bufferSubData(gl.ARRAY_BUFFER, 0, out); }
+  else { item.morphed = buf(item.own, gl.ARRAY_BUFFER, out); item.vao = vao(item.own, item.gm, item.morphed); s.planDirty = true; }
+}
+
+export function applySoftwareSelectionOutline(rgba, pickIds, idMap, width, height, selectionIds, selectionOpts) {
+  const sel = new Set();
+  for (const [pid, info] of idMap) if (selectionIds.has(info.id) || selectionIds.has(info.name) || selectionIds.has(pid)) sel.add(pid);
+  if (!sel.size) return;
+  const [r, g, b] = parseColorLinear(selectionOpts?.color, [1, 0.35, 0]).map((v) => Math.round(linearToSrgb(clamp(v, 0, 1)) * 255));
+  const w = clamp(Math.round(selectionOpts?.width ?? 2), 1, 4);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const idx = y * width + x;
+    if (sel.has(pickIds[idx])) continue;
+    let hit = false;
+    for (let dy = -w; dy <= w && !hit; dy++) {
+      const ny = y + dy;
+      if (ny >= 0 && ny < height) for (let dx = -w; dx <= w; dx++) {
+        const nx = x + dx;
+        if (nx >= 0 && nx < width && sel.has(pickIds[ny * width + nx])) { hit = true; break; }
+      }
+    }
+    if (hit) { const o = idx * 4; rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255; }
+  }
 }

@@ -112,6 +112,8 @@ export interface SpatialBodyDesc {
   angVel?: Vec3Input;
   /** Bits naming the layers this body is in (default 1). 32 in `createSpatialWorld()`; Rapier has 16, and a higher bit throws. */
   layer?: number;
+  /** 32-bit `layerMask` alias matching render scene `layerMask` (default `1`). */
+  layerMask?: number;
   /** Bits of the layers this body collides with (default all). Only Rapier bodies collide with each other. */
   mask?: number;
 }
@@ -199,6 +201,8 @@ export interface StepResult {
 
 export interface SpatialQueryOptions {
   mask?: number;
+  /** 32-bit `layerMask` filter matching `(body.layerMask & layerMask) !== 0`. */
+  layerMask?: number;
   ignore?: BodyRef | Iterable<BodyRef> | null;
 }
 

@@ -72,10 +72,20 @@
       "import": "./src/anim/index.mjs",
       "default": "./src/anim/index.mjs"
     },
+    "./anim/graph": {
+      "types": "./types/anim-graph.d.ts",
+      "import": "./src/anim/graph.mjs",
+      "default": "./src/anim/graph.mjs"
+    },
     "./fx": {
       "types": "./types/fx.d.ts",
       "import": "./src/fx/index.mjs",
       "default": "./src/fx/index.mjs"
+    },
+    "./fx/trail": {
+      "types": "./types/fx-trail.d.ts",
+      "import": "./src/fx/trail.mjs",
+      "default": "./src/fx/trail.mjs"
     },
     "./meshlet": {
       "types": "./types/meshlet.d.ts",
@@ -86,6 +96,11 @@
       "types": "./types/world.d.ts",
       "import": "./src/world/index.mjs",
       "default": "./src/world/index.mjs"
+    },
+    "./world/terrain": {
+      "types": "./types/world-terrain.d.ts",
+      "import": "./src/world/terrain-cdlod.mjs",
+      "default": "./src/world/terrain-cdlod.mjs"
     },
     "./sim": {
       "types": "./types/sim.d.ts",

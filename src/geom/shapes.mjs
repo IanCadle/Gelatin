@@ -24,3 +24,4 @@ export { sdfFromOps } from './sdf-ops.mjs';
 export { terrainMesh } from './terrain.mjs';
 export { oceanClipmapGrid } from './ocean-grid.mjs';
 export { text3D } from './text3d.mjs';
+export { createSpline, catmullRomSpline, cubicBezierSpline, nurbsSpline, tubeFromCurve } from './curves.mjs';

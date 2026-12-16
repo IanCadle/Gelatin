@@ -216,7 +216,7 @@ fn isInstHiZOccluded(c:vec3f,r:f32)->bool{
   let idx=g.x;if(idx>=u.params.x){return;}
   let bm=bounds[idx];let slot=bm.info.y;
   let inst=instances[slot];
-  if((inst.ids.z&1u)==0u){return;}
+  if((inst.ids.z&1u)==0u||(bm.info.w&u.params.w)==0u){return;}
   let lc=vec4f(bm.sphere.xyz,1.0);
   let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
   let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
@@ -244,7 +244,7 @@ fn isInstHiZOccluded(c:vec3f,r:f32)->bool{
   let idx=occlSlots[gi];
   let bm=bounds[idx];let slot=bm.info.y;
   let inst=instances[slot];
-  if((inst.ids.z&1u)==0u){return;}
+  if((inst.ids.z&1u)==0u||(bm.info.w&u.params.w)==0u){return;}
   let lc=vec4f(bm.sphere.xyz,1.0);
   let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
   let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
@@ -265,7 +265,7 @@ ${CULL_SG_COMMON}
   if(idx<u.params.x){
     let bm=bounds[idx];slot=bm.info.y;
     let inst=instances[slot];
-    if((inst.ids.z&1u)!=0u){
+    if((inst.ids.z&1u)!=0u&&(bm.info.w&u.params.w)!=0u){
       let lc=vec4f(bm.sphere.xyz,1.0);
       let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
       let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
@@ -311,7 +311,7 @@ ${CULL_SG_COMMON}
     let idx=occlSlots[gi];
     let bm=bounds[idx];slot=bm.info.y;
     let inst=instances[slot];
-    if((inst.ids.z&1u)!=0u){
+    if((inst.ids.z&1u)!=0u&&(bm.info.w&u.params.w)!=0u){
       let lc=vec4f(bm.sphere.xyz,1.0);
       let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
       let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
@@ -604,7 +604,7 @@ export class InstanceCuller {
       for (let k = 0; k < count; k++) {
         const o = cursor * 8;
         bF[o] = center[0]; bF[o + 1] = center[1]; bF[o + 2] = center[2]; bF[o + 3] = radius;
-        bU[o + 4] = bi; bU[o + 5] = it.first + k; bU[o + 6] = base; bU[o + 7] = 0;
+        bU[o + 4] = bi; bU[o + 5] = it.first + k; bU[o + 6] = base; bU[o + 7] = (it.layerMask ?? 1) >>> 0;
         cursor++;
       }
     }
@@ -739,7 +739,7 @@ export class InstanceCuller {
   }
 
   /** Encode Pass-1 compute frustum + conservative HZB pyramid cull pass into `encoder`. */
-  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY, near = 0.05, tsWrites = null) {
+  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY, near = 0.05, tsWrites = null, camLayerMask = 0xffffffff) {
     this.hasPass2Pending = false;
     if (!this.totalInstances || !this.batches.length) return;
     const useHiZ = Boolean(hasHiZ && depthView);
@@ -747,12 +747,13 @@ export class InstanceCuller {
     this._ensureCullBindGroups(hz ? hz.view : this.fallbackHiZView);
 
     this._lastFrustum.set(frustumPlanes);
+    this._lastLayerMask = (camLayerMask ?? 0xffffffff) >>> 0;
     this._uniF.set(frustumPlanes, 0);
     this._uniF.set(prevViewProj, 24);
     this._uniU[40] = this.totalInstances;
     this._uniU[41] = useHiZ ? 1 : 0;
     this._uniU[42] = useHiZ ? 1 : 0; // twoPass: queue occluded instances for Pass-2 rescue
-    this._uniU[43] = 0;
+    this._uniU[43] = this._lastLayerMask;
     this._uniF[44] = hz ? hz.w : 1;
     this._uniF[45] = hz ? hz.h : 1;
     this._uniF[46] = hz ? (hz.mips - 1) : 0;
@@ -778,7 +779,7 @@ export class InstanceCuller {
   }
 
   /** Encode Pass-2 HZB rebuild from Pass-1 depth + disoccluded instance rescue into `encoder`. */
-  dispatchPass2(encoder, curViewProj, curDepthView, width, height, near = 0.05) {
+  dispatchPass2(encoder, curViewProj, curDepthView, width, height, near = 0.05, camLayerMask = this._lastLayerMask ?? 0xffffffff) {
     this.hasPass2Pending = false;
     if (!this.totalInstances || !this.batches.length || !curDepthView) return false;
     const hz = this._buildHiZ(encoder, curDepthView, width, height);
@@ -789,7 +790,7 @@ export class InstanceCuller {
     this._uniU2[40] = this.totalInstances;
     this._uniU2[41] = 1;
     this._uniU2[42] = 0; // Pass 2 does not re-queue
-    this._uniU2[43] = 1;
+    this._uniU2[43] = (camLayerMask ?? 0xffffffff) >>> 0;
     this._uniF2[44] = hz.w;
     this._uniF2[45] = hz.h;
     this._uniF2[46] = hz.mips - 1;
@@ -839,7 +840,7 @@ export class InstanceCuller {
         }
         dists[bi] = best;
       }
-      order.sort((a, b) => dists[a] - dists[b]);
+      order.sort((a, b) => ((this.batches[a].item.renderOrder || 0) - (this.batches[b].item.renderOrder || 0)) || (dists[a] - dists[b]));
     }
     let curPipe = null, curFmt = null, n = 0;
     for (let k = 0; k < nb; k++) {

@@ -1,24 +1,21 @@
 // The pictures materials use: which 2D-array atlas layer holds which maps, how many materials use them, and the one loader every
 // path goes through (scene load, live add, updateMaterial, setTexture). Lazily dynamic-imports pbr-baker.mjs only when needed!
 import { BUILTIN_TEXTURES, resolveTextureLayer } from '../core/index.mjs';
-import { resolveExternalTexSource } from './texture-source.mjs';
+import { pictureSize, resolveExternalTexSource } from './texture-source.mjs';
 import { homeOf, RangeAllocator } from './scene-records.mjs';
 export { homeOf };
 
 const PBR_BASE_LAYER_COUNT = BUILTIN_TEXTURES.length;
 const MB512 = 512 * 1024 * 1024;
 
-let bakerModCache = null;
-let bakerModPromise = null;
-function loadBakerMod() {
-  if (bakerModCache) return Promise.resolve(bakerModCache);
-  return (bakerModPromise ??= import('./pbr-baker.mjs').then((m) => { bakerModCache = m; return m; }));
-}
+let bakerModCache = null, bakerModPromise = null, videoModCache = null, videoModPromise = null;
+const loadBakerMod = () => bakerModCache ? Promise.resolve(bakerModCache) : (bakerModPromise ??= import('./pbr-baker.mjs').then((m) => (bakerModCache = m)));
+const loadVideoMod = () => videoModCache ? Promise.resolve(videoModCache) : (videoModPromise ??= import('./video-textures.mjs').then((m) => (videoModCache = m)));
 
 /** Material key -> map name inside a layer set. */
 const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
-  occlusionTexture: 'occ', emissiveTexture: 'emissive', transmissionTexture: 'trans',
+  occlusionTexture: 'occ', emissiveTexture: 'emissive', lightmapTexture: 'lightmap', transmissionTexture: 'trans',
   anisotropyTexture: 'aniso', thicknessTexture: 'thick',
 };
 
@@ -34,7 +31,7 @@ export class MaterialTextures {
   constructor(device, baker, { lazyBase = false, oneSet = false, onReady }) {
     this.oneSet = oneSet; this.device = device; this.baker = baker; this.lazyBase = lazyBase; this.onReady = onReady; this.outdated = false;
     this.sets = new Set(); this.images = new Map(); this.loading = new Map(); this.namesBaked = new Set();
-    this.arrays = null; this.separate = false; this.layers = null; this.disposed = false;
+    this.arrays = null; this.separate = false; this.layers = null; this.disposed = false; this.rebuildCount = 0;
     this.errors = []; this.ready = Promise.resolve(); this.awaited = new Set();
   }
 
@@ -45,9 +42,13 @@ export class MaterialTextures {
 
   /** A new scene: forget old errors and size the arrays for it alone. Decoded pictures it shares with the old one stay. */
   restart() { this.errors = []; this.ready = Promise.resolve(); this.awaited.clear(); this.outdated = true; }
+  _await(p) {
+    if (!this.awaited.has(p)) { this.awaited.add(p); this.ready = Promise.all([this.ready, p]).then(() => undefined); }
+    return p;
+  }
 
   hasImage(src) {
-    if (src.gpuTexture || src.rgba || src.compressed || this.images.has(src.key)) return true;
+    if (src.gpuTexture || src.rgba || src.compressed || src.isVideo || this.images.has(src.key)) return true;
     return Boolean(src.bitmap) && !(isImg(src.bitmap) && (!src.bitmap.complete || !src.bitmap.naturalWidth));
   }
 
@@ -72,8 +73,9 @@ export class MaterialTextures {
     if (sourcesOf(maps).length) {
       for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
-        const hasAux = Boolean(maps.emissive || maps.aniso || maps.thick);
-        set = { ...maps, hasEmissive: Boolean(maps.emissive), hasAux, isCutout: false, alphaCutoff: 0, size: hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap), hasAux = Boolean(hasEm || hasLm || maps.aniso || maps.thick);
+        const lmOff = hasLm ? (hasEm ? 2 : 1) : 0;
+        set = { ...maps, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, hasAux, isCutout: false, alphaCutoff: 0, size: (hasEm && hasLm) ? 3 : hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
       }
       if ((mat.look.alphaCutoff ?? 0) > 0.001) {
@@ -124,16 +126,7 @@ export class MaterialTextures {
     if (!this.sets.size) {
       if (this.arrays) { this.arrays.destroy(); this.arrays = this.layers = null; this.separate = false; replaced = true; }
     } else if (!bakerModCache) {
-      // Lazy dynamic-import of pbr-baker.mjs on first external texture use; triggers onReady once loaded.
-      const wait = loadBakerMod().then(() => {
-        if (this.disposed) return;
-        this.outdated = true;
-        this.onReady();
-      });
-      if (!this.awaited.has(wait)) {
-        this.awaited.add(wait);
-        this.ready = Promise.all([this.ready, wait]).then(() => undefined);
-      }
+      this._await(loadBakerMod().then(() => { if (!this.disposed) { this.outdated = true; this.onReady(); } }));
       this.load();
     } else {
       const size = this.wantedSize(usesBase);
@@ -148,7 +141,7 @@ export class MaterialTextures {
         if (s.baseLayer < 0) { rebuild = true; break; }
       }
       if (rebuild) { this.build(size, wantBase); replaced = true; }
-      else for (const s of this.sets) if (s.stale && s.baseLayer >= 0) this.arrays.updateSpec(s);
+      else for (const s of this.sets) if (s.stale && s.baseLayer >= 0) { this.arrays.updateSpec(s); this._uploadLightmap(s); }
       for (const s of this.sets) { s.stale = false; s.settled = this.settled(s); }
       this.load();
     }
@@ -158,33 +151,39 @@ export class MaterialTextures {
       const s = m.oldTextures ?? m.textures, has = s && s.baseLayer >= 0;
       const images = has ? {
         layer: s.baseLayer,
+        lightmapOffset: s.lightmapOffset || 0,
         flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0),
       } : null;
-      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags) continue;
+      if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset) continue;
       m.images = images; changed.push(m);
     }
     return { replaced, changed, baked };
+  }
+
+  _uploadLightmap(s) {
+    if (!s?.lightmap || s.baseLayer < 0 || !this.arrays) return;
+    if (!videoModCache) { this._await(loadVideoMod().then(() => { if (!this.disposed) { s.stale = true; this.onReady(); } })); return; }
+    videoModCache.uploadSliceInPlace(this.device, this.arrays.albedoArray, this.arrays.size, this.arrays.mipCount, s.baseLayer + s.lightmapOffset, s.lightmap, { decoded: this.images.get(s.lightmap.key), isSrgbTarget: true });
+  }
+
+  /** Stream an updated dynamic canvas/video/RGBA source directly into its existing atlas slice (`0` atlas rebuilds!). */
+  updateTextureLayer(k, o) {
+    if (videoModCache) return videoModCache.updateAtlasLayer(this, k, o);
+    if (o?.updateFn) return o.updateFn(this, k, o);
+    if (!this.disposed && this.arrays) loadVideoMod().then((m) => !this.disposed && m.updateAtlasLayer(this, k, o));
+    return false;
   }
 
   bakeNames(names) {
     const fresh = names.filter((n) => !this.namesBaked.has(n));
     if (!this.lazyBase || !fresh.length) return null;
     for (const n of fresh) this.namesBaked.add(n);
-    const p = this.baker.ensureLayers(fresh).then(() => {
-      if (this.disposed) return;
-      this.outdated = true;
-      this.onReady();
-    });
-    if (!this.awaited.has(p)) {
-      this.awaited.add(p);
-      this.ready = Promise.all([this.ready, p]).then(() => undefined);
-    }
-    return p;
+    return this._await(this.baker.ensureLayers(fresh).then(() => { if (!this.disposed) { this.outdated = true; this.onReady(); } }));
   }
 
   sizeOf(src) {
-    const b = this.images.get(src.key) ?? src.bitmap;
-    return Math.max(b?.width || b?.naturalWidth || 0, b?.height || b?.naturalHeight || 0, src.width || 0, src.height || 0);
+    const b = this.images.get(src.key) ?? src.bitmap, [w, h] = b ? pictureSize(b) : [0, 0];
+    return Math.max(w, h, src.width || 0, src.height || 0);
   }
 
   wantedSize(usesBase) {
@@ -216,6 +215,8 @@ export class MaterialTextures {
     const old = this.arrays;
     this.arrays = bakerModCache.createExternalMaterialArrays(this.device, this.baker, fit, { size, includeBase, spareLayers: Math.min(8, maxLayers - next), maxLayers, decodedCache: this.images });
     this.layers = new RangeAllocator(this.arrays.layerCount); this.layers.alloc(next);
+    this.rebuildCount++;
+    for (const s of fit) this._uploadLightmap(s);
     old?.destroy();
   }
 

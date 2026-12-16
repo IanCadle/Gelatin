@@ -197,10 +197,12 @@ test('v1.1 P1-1: P-23 lazy movePosBatch preserves bundles, P-12 caches static sc
 test('v1.1.1 BrowserStack fixes: WebGL2 FS_GLASS never shadows uniform H[10], and zero Naga-illegal ptr<storage, array<>> WGSL params exist', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
 
-  // 1. Bug #1: FS_GLASS env() must not declare a local `H` variable shadowing uniform `vec4 H[10]`
+  // 1. Bug #1: WebGL2 glass shader env() must not declare a local `H` variable shadowing uniform `vec4 H[10]`
   const webgl2Src = fs.readFileSync(path.join(root, 'src', 'viewer', 'webgl2.mjs'), 'utf8');
-  const glassMatch = webgl2Src.match(/const FS_GLASS\s*=\s*`([\s\S]*?)`;/);
-  assert.ok(glassMatch, 'FS_GLASS shader constant must exist in src/viewer/webgl2.mjs');
+  const viewerIoSrc = fs.readFileSync(path.join(root, 'src', 'viewer', 'viewer-io.mjs'), 'utf8');
+  const glassMatch = webgl2Src.match(/const FS_GLASS\s*=\s*`([\s\S]*?)`;/)
+    ?? viewerIoSrc.match(/export const GL_GLASS_FS\s*=\s*`([\s\S]*?)`;/);
+  assert.ok(glassMatch, 'FS_GLASS / GL_GLASS_FS shader constant must exist in src/viewer/{webgl2,viewer-io}.mjs');
   const glassBody = glassMatch[1];
   assert.match(glassBody, /H\[0\]\.z/, 'FS_GLASS reads uniform H[0].z');
   assert.doesNotMatch(

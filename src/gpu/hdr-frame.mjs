@@ -4,8 +4,14 @@ import { traitBits } from './pbr-include.mjs';
 import { runPostRenderPasses, runStageComputes } from './renderer-ops.mjs';
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
+const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const distance2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
-const sortedItems = (items, eye) => { for (const it of items) it.d2 = distance2(it.r.center, eye); return items.sort((a, b) => b.d2 - a.d2 || a.first - b.first); };
+const sortedItems = (items, eye, hasOrder = false) => {
+  for (const it of items) it.d2 = distance2(it.r.center, eye);
+  return items.sort(hasOrder
+    ? (a, b) => ((a.renderOrder ?? 0) - (b.renderOrder ?? 0)) || (b.d2 - a.d2) || (a.first - b.first)
+    : (a, b) => (b.d2 - a.d2) || (a.first - b.first));
+};
 
 export function updateOceanIfft(r, enc, time, dt) {
   const e = r._settings.environment;
@@ -250,8 +256,9 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 }
 
 export function renderHdrPath(r, c) {
-  const { enc, lists, opts, viewport, eye, msaa, seeThrough, smooth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, custom, computes } = c;
+  const { enc, lists, opts, viewport, eye, msaa, seeThrough, smooth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, custom, computes, layerMask = 1 } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
+  const hasOrder = Boolean(r._world?.hasRenderOrder), useLx = Boolean(bg.lightExt && (pipes.traits & LIGHT_EXT_BIT));
   const ext = r._ext, vsmOn = Boolean(r._worldPasses?.vsmActive), rvtOn = Boolean(r._worldPasses?.rvtActive);
   const ao = (s.ssao || s.ssgi) && smooth, ssr = r._has('ssr'), taa = r._has('taa') && !viewport, hasCustom = custom.length > 0;
   const customNeedsOpq = computes.some((x) => x.needsOpaqueColor) || custom.some((x) => x.needsOpaqueColor);
@@ -342,14 +349,17 @@ export function renderHdrPath(r, c) {
   if (useGpuCull) {
     calls += drawCulledMain(solid, false, !prepassRan);
   } else {
-    const bc = !drsActive ? r._tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false) : -1;
-    calls += bc >= 0 ? bc : r._draw(solid, lists.main, false, null, Boolean(hasCustom || viewport || drsActive));
+    const bc = !drsActive ? r._tryExecuteBundle(solid, 'main', lists.main, ['rgba16float'], s.msaa, bg.mainScene, false, layerMask) : -1;
+    calls += bc >= 0 ? bc : r._draw(solid, lists.main, false, null, Boolean(hasCustom || viewport || drsActive), { layerMask });
   }
-  if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.lines, false); }
-  if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.points, false); }
+  if (lists.lines?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.lines, false, null, false, { layerMask }); }
+  if (lists.points?.length) { solid.setBindGroup(0, bg.mainScene); calls += r._draw(solid, lists.points, false, null, false, { layerMask }); }
   solid.setBindGroup(0, bg.mainScene);
-  calls += r._drawScatter(solid, (sc) => sc.pipe, (sc) => {
-    solid.setBindGroup(1, sc.drawGroup); if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
+  calls += r._drawScatter(solid, (sc) => ((sc.layerMask != null && ((sc.layerMask & layerMask) === 0)) ? null : sc.pipe), (sc) => {
+    solid.setBindGroup(1, sc.drawGroup);
+    if (sc.uniformGroup) solid.setBindGroup(2, sc.uniformGroup);
+    else if (useLx && bg.empty) solid.setBindGroup(2, bg.empty);
+    if (useLx) solid.setBindGroup(3, bg.lightExt);
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
   calls += drawCustom(solid, 'postOpaque', true);
@@ -360,7 +370,7 @@ export function renderHdrPath(r, c) {
 
   // True two-pass Hi-Z rescue for normal GPU-culled instances: rebuild HZB from Pass-1 depth, rescue disoccluded instances, draw into rt.hv + rt.dv!
   if (wantCullPass2 && rt.dv) {
-    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, drsW, drsH, r._fF[55]);
+    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, drsW, drsH, r._fF[55], layerMask);
     const p2 = enc.beginRenderPass({
       label: 'hdr-opaque-pass2',
       colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
@@ -446,7 +456,7 @@ export function renderHdrPath(r, c) {
     const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater || (needsDepth && !needOdCopy);
     let transDepth;
     let wboitDepthView;
-    const transOpts = { sampleCount: 1, depthFormat: stOn ? 'depth24plus-stencil8' : 'depth32float', isTransparent: true };
+    const transOpts = { sampleCount: 1, depthFormat: stOn ? 'depth24plus-stencil8' : 'depth32float', isTransparent: true, layerMask };
     if (!msaa) {
       transDepth = {
         view: rt.dv, depthLoadOp: 'load', depthStoreOp: keepPostDepth ? 'store' : 'discard',
@@ -502,13 +512,13 @@ export function renderHdrPath(r, c) {
         p.setBindGroup(2, bg.water);
         calls += r._draw(p, lists.water, false, null, false, transOpts);
       }
-      calls += r._draw(p, sortedItems(lists.glass, eye), false, null, false, transOpts);
+      calls += r._draw(p, sortedItems(lists.glass, eye, hasOrder), false, null, false, transOpts);
     }
     p.setBindGroup(0, bg.mainScene);
-    calls += r._draw(p, sortedItems(lists.blend, eye), false, null, false, transOpts) + drawCustom(p, 'transparent');
+    calls += r._draw(p, sortedItems(lists.blend, eye, hasOrder), false, null, false, transOpts) + drawCustom(p, 'transparent');
     if (lists.overlay?.length) {
       p.setBindGroup(0, bg.mainScene);
-      calls += r._draw(p, lists.overlay, false, null, false, transOpts);
+      calls += r._draw(p, hasOrder ? sortedItems(lists.overlay, eye, true) : lists.overlay, false, null, false, transOpts);
     }
     p.end();
     // True Weighted Blended OIT MRT (rgba16float accum + r8unorm fragment revealage -> fullscreen resolve).
@@ -538,6 +548,39 @@ export function renderHdrPath(r, c) {
   }
   if (ext && !r._aside) {
     calls += ext.encodePostProcess(enc, r, { ctx: c.ctx, eye, depthView: postDepth, motionView: rt.mvv ?? null, width, height, drsW, drsH });
+  }
+  // Wave 6 B7: Selection Outline Pass (0 cost when selection is empty!).
+  if (r._selectionIds?.size > 0 && r._selectionPass && !r._aside) {
+    r._selectionPass.resize?.(width, height);
+    const selSet = r._selectionIds;
+    const drawSelected = (cmdEnc, maskView, depthView) => {
+      const selItems = [];
+      for (const it of r._world.lists.pick) {
+        if (!it.n) continue;
+        if (it.n === 1) {
+          if (selSet.has(it.r?.id)) selItems.push(it);
+        } else {
+          const recs = it.r?.group?.records;
+          if (recs) for (const rec of recs) {
+            if (rec.visible && selSet.has(rec.id) && rec.slot >= 0) selItems.push({ ...it, r: rec, first: rec.slot, n: 1 });
+          }
+        }
+      }
+      const sp = cmdEnc.beginRenderPass({
+        label: 'selection-mask',
+        colorAttachments: [{ view: maskView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+        ...(depthView ? { depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } } : null),
+      });
+      sp.setBindGroup(0, bg.pk);
+      const n = r._draw(sp, selItems, false, null, false, { pick: true, pickLayout: pipes.layouts.pk, depthFormat: 'depth32float', sampleCount: 1, layerMask });
+      sp.end();
+      return n;
+    };
+    r._selectionPass.execute?.(enc, {
+      colorTex: rt.h, colorView: rt.hv, depthView: postDepth, width, height, drsW, drsH,
+      ids: selSet, opts: r._selectionOpts, drawSelected,
+    });
+    calls++;
   }
   // G3 postProcess compute & render passes (after transparents/SSR, before TAA/bloom/AgX composite).
   calls += runStageComputes(r, enc, 'postProcess', c.ctx);

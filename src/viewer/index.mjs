@@ -23,8 +23,8 @@ const SETTINGS = /* @__PURE__ */ (() => {
   const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), view = numberFrom(0), A = ANYTHING;
   return {
     project: { space, view }, inspect: { samplePixels: A }, setViews: { rect: A, camera: A },
-    drawLines: { id: A, color: A, colors: A, opacity: A, width: A, lineWidth: A, worldUnits: A, closed: A, pairs: A, dashSize: A, gapSize: A, blending: A, depthTest: A, depthWrite: A },
-    renderToTexture: { width: pixels, height: pixels, texture: A, format: A, mipmaps: A, clipPlane: A, excludeIds: A, gpuTexture: A, colorAttachments: A, depthTexture: A, stencil: A, draw: A, toneMapping: A, customOnly: A },
+    drawLines: { id: A, color: A, colors: A, opacity: A, width: A, lineWidth: A, worldUnits: A, closed: A, pairs: A, dashSize: A, gapSize: A, blending: A, depthTest: A, depthWrite: A, layerMask: A, renderOrder: A },
+    renderToTexture: { width: pixels, height: pixels, texture: A, format: A, mipmaps: A, clipPlane: A, excludeIds: A, gpuTexture: A, colorAttachments: A, depthTexture: A, stencil: A, draw: A, toneMapping: A, customOnly: A, layerMask: A },
   };
 })();
 
@@ -134,7 +134,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         },
         swapRenderer(gl) {
           const prevEnv = renderer?.environment, prevPose = camera.getCameraState(aspect());
-          renderer?.dispose(); renderer = gl; backend = 'webgl2'; reattachCamera?.();
+          renderer?.dispose(); renderer = gl; backend = 'webgl2'; gl.setCameraLayerMask?.(camLayerMask); reattachCamera?.();
           return { prevEnv, prevPose, size, scaled: scaled(), aov, scene, liveLights, liveHdri };
         },
         finishFallback(prevPose) {
@@ -214,6 +214,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let lastFrameEnd = 0;
   let flight = null;
   let savedShadowStrength = null, liveLights = null, liveHdri = null;
+  let orbitEnabled = opts.interactive !== false, camLayerMask = 1;
 
   const cancelFlight = () => {
     if (!flight) return;
@@ -397,15 +398,16 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setLights(lights) { checkLights(lights); if (Array.isArray(lights)) liveLights = lights; call('setLights')(lights); },
 
     pickAt(x, y, settings) {
-      const { space } = io.readAsyncOption('pickAt', settings, note);
+      const { space, layerMask } = io.readAsyncOption('pickAt', settings, note);
       if (!Number.isFinite(x + y)) note(`pickAt needs two numbers, got ${x}, ${y}.`);
+      const pickOpt = layerMask !== undefined ? { layerMask: layerMask >>> 0 } : undefined;
       const next = picks.then(() => io.pickViewer({
         dpr: () => size.dpr, whyNotDrawn, isDisposed: () => disposed, commitResize, isDirty: () => dirty, draw, note,
         hasViews: () => views.length > 0, panes: () => panes(size.backingW, size.backingH),
-        pickMain: (px, py) => { const k = vpDrs() ? 1 : drsScale; return renderer.pickAt(px * k, py * k, view()); },
+        pickMain: (px, py) => { const k = vpDrs() ? 1 : drsScale; return backend === 'webgpu' ? renderer.pickAt(px * k, py * k, pickOpt) : renderer.pickAt(px * k, py * k, view(), pickOpt); },
         beginPick: () => { picking++; dirty = true; }, endPick: () => { picking--; },
         renderView: (state, box) => renderer.render(state, elapsed, { force: true, viewport: box, targetTexture: null }) !== false,
-        pickView: (px, py, box, state) => renderer.pickAt(((px - box[0]) / box[2]) * size.backingW, ((py - box[1]) / box[3]) * size.backingH, state),
+        pickView: (px, py, box, state) => { const rx = ((px - box[0]) / box[2]) * size.backingW, ry = ((py - box[1]) / box[3]) * size.backingH; return backend === 'webgpu' ? renderer.pickAt(rx, ry, pickOpt) : renderer.pickAt(rx, ry, state, pickOpt); },
       }, x, y, space));
       picks = next.catch(() => { /* caller receives rejection; queue continues */ });
       return next;
@@ -455,7 +457,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const mesh = { positions, indices: Uint32Array.from({ length: count }, (_, i) => (o.pairs ? i : ((i >> 1) + (i & 1)) % n)), topology: 'line-list', ...(o.colors ? { colors: o.colors } : null) };
       const mat = { color: o.color ?? '#ffffff', unlit: true, ...(o.opacity !== undefined ? { opacity: o.opacity } : null), ...(o.width != null || o.lineWidth != null ? { lineWidth: o.lineWidth ?? o.width } : null), ...(o.worldUnits !== undefined ? { lineWorldUnits: o.worldUnits } : null), ...(o.dashSize != null || o.gapSize != null ? { lineDash: [o.dashSize ?? 4, o.gapSize ?? 2] } : null), ...(o.blending ? { blending: o.blending } : null), ...(o.depthTest !== undefined ? { depthTest: o.depthTest } : null), ...(o.depthWrite !== undefined ? { depthWrite: o.depthWrite } : null) };
       if (scene.objects.some((x) => x.id === String(id))) return handle.setMesh(String(id), mesh) && handle.updateMaterial(String(id), mat);
-      const ok = handle.add({ id, mesh, material: mat, castShadow: false });
+      const ok = handle.add({ id, mesh, material: mat, castShadow: false, ...(o.layerMask !== undefined ? { layerMask: o.layerMask } : null), ...(o.renderOrder !== undefined ? { renderOrder: o.renderOrder } : null) });
       return named ? ok : (ok ? String(id) : false);
     },
 
@@ -488,7 +490,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const state = new OrbitCameraController({ ...pose, onWarning: note }).getCameraState(width / height);
       dirty = true;
       if (renderer.renderToTexture) return renderer.renderToTexture(state, elapsed, { ...o, width, height });
-      const r = softwarePicture(scene, state, { width, height, time: elapsed, environment: renderer.environment });
+      const r = softwarePicture(scene, state, { width, height, time: elapsed, environment: renderer.environment, layerMask: o.layerMask ?? camLayerMask });
       return { rgba: r.rgba, width: r.width, height: r.height };
     },
 
@@ -626,21 +628,24 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
   };
 
-  // Expose DRS + fast batch transform helpers as non-enumerable so Object.keys(handle) matches types/viewer.d.ts.
-  Object.defineProperties(handle, Object.fromEntries(Object.entries({
-    getDrsScale: () => drsScale,
-    setDrsEnabled: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; applyDrs(); touch(); } },
-    updateTransformXYZ: (ref, x, y, z) => (disposed ? false : (touch(), renderer.updateTransformXYZ ? renderer.updateTransformXYZ(ref, x, y, z) : renderer.updateTransform(ref, { pos: [x, y, z] }))),
-    updatePositions: (ids, xyz) => (disposed ? 0 : (touch(), renderer.updatePositions ? renderer.updatePositions(ids, xyz) : 0)),
-    setAutoRender: (flag) => { autoRender = Boolean(flag); if (!autoRender) stopRaf(); else if (!disposed) wake(); },
-  }).map(([k, value]) => [k, { value, enumerable: false }])));
+  // Expose DRS, fast batch transform, and Wave 6 helpers via lazy viewer-io.mjs (`0 B` in eager `/viewer`).
+  io.attachViewerExtensions(handle, {
+    isDisposed: () => disposed, getRenderer: () => renderer, getScene: () => scene, touch, mut, call, later,
+    getDrs: () => drsScale,
+    setDrs: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; applyDrs(); touch(); } },
+    setAuto: (flag) => { autoRender = Boolean(flag); if (!autoRender) stopRaf(); else if (!disposed) wake(); },
+    getOrbit: () => orbitEnabled,
+    setOrbit: (flag) => { const n = Boolean(flag); if (n !== orbitEnabled) { orbitEnabled = n; if (!disposed) bindCanvasCamera(); } return orbitEnabled; },
+    getCamMask: () => camLayerMask,
+    setCamMask: (mask) => { camLayerMask = mask == null ? 1 : (mask >>> 0); if (!disposed) { renderer.setCameraLayerMask?.(camLayerMask); touch(); } return camLayerMask; },
+  });
 
   const onAbort = () => { handle.dispose(); };
   signal?.addEventListener?.('abort', onAbort, { once: true });
 
   const bindCanvasCamera = () => {
     camera.detach();
-    if (opts.interactive !== false) {
+    if (orbitEnabled) {
       camera.attach(canvas, {
         onChange() { touch(); },
         onUserInput() { cancelFlight(); },

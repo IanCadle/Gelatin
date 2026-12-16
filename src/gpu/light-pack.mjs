@@ -13,10 +13,8 @@ const CUBE_FACES = [
   [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]],
 ];
 
-const FAST_LIGHT_KEYS = /* @__PURE__ */ new Set([
-  'id', 'name', 'type', 'pos', 'dir', 'color', 'intensity', 'range', 'radius',
-  'innerCone', 'outerCone', 'castShadow', 'enabled', 'nodeIndex',
-]);
+const FAST_LIGHT_KEYS = /* @__PURE__ */ new Set('id name type pos dir color intensity range radius innerCone outerCone castShadow enabled nodeIndex layerMask cookie cookieIntensity cookieSize cookieMatrix cookieRepeat ies iesIntensityScale useRawCandela'.split(' '));
+export const hasLightExt = (lights, env) => Boolean((env && ((env.sunLayerMask ?? 1) >>> 0 !== 1 || env.sunCookie != null)) || lights?.some?.((l) => l && l.enabled !== false && ((l.layerMask ?? 1) >>> 0 !== 1 || l.cookie != null || l.ies != null)));
 
 const _lastPackedCounts = /* @__PURE__ */ new WeakMap();
 
@@ -35,7 +33,7 @@ function isFastKeysOnly(light) {
  * Fill `out` (16 floats per light) and `matrices` (16 floats per shadow slice). Returns how many slices are used.
  * Zero-GC fast path for plain numeric lights; falls back to `normalizeLight()` for strings/hex/typos/area lights.
  */
-export function packLights(lights, withShadows, out, matrices, rteOrigin = null) {
+export function packLights(lights, withShadows, out, matrices, rteOrigin = null, sliceMasks = null) {
   const n = lights?.length ?? 0;
   const ox = rteOrigin ? rteOrigin[0] : 0, oy = rteOrigin ? rteOrigin[1] : 0, oz = rteOrigin ? rteOrigin[2] : 0;
   let slices = 0;
@@ -118,7 +116,10 @@ export function packLights(lights, withShadows, out, matrices, rteOrigin = null)
     const range = l.range ?? clamp(Math.sqrt(Math.max(power, 0.1) / 0.002), 45, 5000);
     out[o] = px; out[o + 1] = py; out[o + 2] = pz; out[o + 3] = range;
     const near = clamp(range * 0.01, 0.1, 0.5), wantsShadow = l.castShadow && withShadows;
-    const look = (projection, towards, up) => matrices.set(mat4.multiply(projection, mat4.lookAt([px, py, pz], [px + towards[0], py + towards[1], pz + towards[2]], up)), slices++ * 16);
+    const look = (projection, towards, up) => {
+      if (sliceMasks) sliceMasks[slices] = l.layerMask;
+      matrices.set(mat4.multiply(projection, mat4.lookAt([px, py, pz], [px + towards[0], py + towards[1], pz + towards[2]], up)), slices++ * 16);
+    };
     const need = type === 'spot' ? 1 : 6, room = slices + need <= MAX_LOCAL_SHADOWS;
     if (wantsShadow && !room) warnOnce(`Light ${i} casts no shadow: the ${MAX_LOCAL_SHADOWS} shadow maps for lights are used up (a spot light takes 1, a point light 6).`);
     if (type === 'spot') {

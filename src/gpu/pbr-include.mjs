@@ -6,7 +6,7 @@ export const G0_FM = `${G0_F}@group(0)@binding(1)var<storage,read>materials:arra
  * What a scene may use of the surface shader. The shader with all of it is built first and can draw everything; then one with only
  * what the scene does use is built, which has far less to run through (see `Pipelines.trimmed`).
  */
-const TRAITS = 'STUDIO SKY BOXES HDRI CLOUDS FOG SHADOW LAMPS MANY_LAMPS LAMP_SHADOWS VIEWS ANISO COAT SSS PICTURES TRIPLANAR KHR_EXT DDGI CLIP'.split(' ');
+const TRAITS = 'STUDIO SKY BOXES HDRI CLOUDS FOG SHADOW LAMPS MANY_LAMPS LAMP_SHADOWS VIEWS ANISO COAT SSS PICTURES TRIPLANAR KHR_EXT DDGI CLIP LIGHTMAP LIGHT_EXT'.split(' ');
 /** The bits of these traits: `traitBits({ FOG: true })`. */
 export function traitBits(used) {
   let bits = 0;
@@ -18,6 +18,7 @@ export const materialTraits = (f, o, graph = false, ext = null, eo = 0) => trait
   ANISO: f[o + 23] !== 0, COAT: graph || f[o + 5] > 0, SSS: f[o + 35] > 0, PICTURES: f[o + 12] >= 0, TRIPLANAR: f[o + 14] > 0,
   KHR_EXT: f[o + 26] > 0 || f[o + 27] > 0 || ((f[o + 39] | 0) & 3145728) !== 0 || Boolean(ext && ext[eo + 7] !== 0),
   CLIP: (((f[o + 38] | 0) >> 16) & 63) !== 0,
+  LIGHTMAP: Boolean(ext && ((ext[eo + 15] | 0) & 3) !== 0),
 });
 export const traitConstants = (bits) => Object.fromEntries(TRAITS.map((name, k) => [`G4_${name}`, (bits >> k) & 1]));
 const IN_STUDIO = '(!G4_SKY||(G4_STUDIO&&f.modeParams.x==5u))';
@@ -45,7 +46,7 @@ struct MaterialGpu{baseColorRough:vec4f,metalClearcoat:vec4f,emissiveStrength:ve
 const BASE_STRUCTS = `${MESH_STRUCTS}
 struct VertexIn{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f};`;
 
-const TRAIT_OVERRIDES = TRAITS.map((name) => `override G4_${name}:bool=${name === 'DDGI' || name === 'CLIP' ? 'false' : 'true'};`).join('');
+const TRAIT_OVERRIDES = TRAITS.map((name, i) => `override G4_${name}:bool=${i < 17};`).join('');
 const XFORM_BASE = `fn xPos(i:RenderInstanceGpu,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}
 fn xNrm(i:RenderInstanceGpu,n:vec3f)->vec3f{let r0=i.m0.xyz;let r1=i.m1.xyz;let r2=i.m2.xyz;let c0=cross(r1,r2);let c1=cross(r2,r0);let c2=cross(r0,r1);return safeNormalize(vec3f(dot(c0,n),dot(c1,n),dot(c2,n))*select(1.0,-1.0,dot(r0,c0)<0.0),vec3f(0.0,1.0,0.0));}`;
 const MESH_SWAY_WGSL = `${XFORM_BASE}
@@ -88,7 +89,7 @@ export const SHD_COMMON_WGSL = `${BASE_STRUCTS}\n${MESH_SWAY_WGSL}`;
 export const SKY_COMMON_WGSL = `${TRAIT_OVERRIDES}\n${BASE_STRUCTS}\n${SKY_NOISE_WGSL}\n${AGX_WGSL}`;
 
 // Pre-strip dead WGSL before createShaderModule for minimal direct-to-swapchain scenes (P-16a cold compile + P-10/P-01/P-12 direct GPU!).
-export const LEAN_DIRECT_FORBIDDEN = /* @__PURE__ */ traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1, DDGI: 1, CLIP: 1 });
+export const LEAN_DIRECT_FORBIDDEN = /* @__PURE__ */ traitBits({ HDRI: 1, CLOUDS: 1, FOG: 1, LAMPS: 1, MANY_LAMPS: 1, LAMP_SHADOWS: 1, VIEWS: 1, ANISO: 1, COAT: 1, PICTURES: 1, TRIPLANAR: 1, KHR_EXT: 1, DDGI: 1, CLIP: 1, LIGHTMAP: 1, LIGHT_EXT: 1 });
 export const LEAN_SKY_FORBIDDEN = /* @__PURE__ */ traitBits({ HDRI: 1, CLOUDS: 1, VIEWS: 1 });
 
 export function buildLeanShadowOpaqueWgsl() {
@@ -282,6 +283,7 @@ fn evalDirectBRDFEx(N:vec3f,T:vec3f,B:vec3f,V:vec3f,L:vec3f,al:vec3f,rg:f32,mt:f
 fn evalDirectBRDF(N:vec3f,T:vec3f,B:vec3f,V:vec3f,L:vec3f,al:vec3f,rg:f32,mt:f32,an:f32,cc:f32,cr:f32,ss:f32)->vec3f{return evalDirectBRDFEx(N,T,B,V,L,al,rg,mt,an,cc,cr,ss,mix(vec3f(0.04),al,mt),0.0);}
 fn evPt(lt:PointLightGpu,wp:vec3f,Ng:vec3f,N:vec3f,T:vec3f,B:vec3f,V:vec3f,al:vec3f,rg:f32,mt:f32,an:f32,cc:f32,cr:f32,ss:f32,recSh:bool,F0:vec3f,shn:f32)->vec3f{
 return evPtFast(lt,wp,Ng,N,T,B,V,prepBrdf(al,rg,mt,an,cc,ss,shn,F0,max(dot(N,V),1e-4),cr,vec3f(0.0),0.5,0.0,0.0,F0),recSh);}
+/*G4_LEXT*/
 fn evPtFast(lt:PointLightGpu,wp:vec3f,Ng:vec3f,N:vec3f,T:vec3f,B:vec3f,V:vec3f,bp:BrdfPrep,recSh:bool)->vec3f{
 if(lt.spotExtra.w<0.5){return vec3f(0.0);}
 var L:vec3f;var at=lt.colorPower.w;
@@ -335,6 +337,7 @@ else{let su=evalAtmosphereBase(vec3f(N.x*0.5,max(N.y*0.7+0.3,0.08),N.z*0.5),u_fr
 if(G4_DDGI&&u_ddgi.globalParams.x>0.5){di=ddgiSample2(wp,N,V,di);}
 let aS=select(ap,1.0,hA);let FssEss=(F0*bp.ab.x+vec3f(bp.ab.y))*bp.ms;let fE=select(FssEss,mix(FssEss,irF*clamp(1.0-0.55*rg,0.25,1.0),irK),G4_KHR_EXT&&irK>0.001);
 var indRd=max(vec3f(1.0)-fE,vec3f(0.0))*(1.0-mt)*al*di*(aS*ao);
+/*G4_LIGHTMAP*/
 var R=reflect(-V,N);if(G4_ANISO&&abs(an)>0.02){let bd=select(T,B,an>0.0);R=reflect(-V,safeNormalize(mix(N,safeNormalize(cross(cross(V,bd),bd),N),abs(an)*0.45),N));}
 let aSo=aS*clamp(pow(nv+ao,exp2(-16.0*rg-1.0))-1.0+ao,0.05,1.0);
 indRd+=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*fE*aSo;

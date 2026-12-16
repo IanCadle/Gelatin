@@ -4,7 +4,7 @@ import { VERTEX_STRIDE_BYTES, warnOnce } from '../core/index.mjs';
 import { traitBits, traitConstants, LEAN_DIRECT_FORBIDDEN, LEAN_SKY_FORBIDDEN, buildLeanDirectPbrWgsl, buildLeanSkyDirectWgsl, buildLeanShadowOpaqueWgsl, injectDdgiWgsl, injectClipWgsl } from './pbr-include.mjs';
 import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_MESH_WGSL } from './shaders-core.mjs';
 
-const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true });
+const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 const trimDesc = (desc, eff) => ({
   ...desc,
@@ -97,6 +97,8 @@ function createLayouts(device) {
     pk: mk([[VF, bU], [VF, bR], [F, tA], [F, sF], [F, tA], [F, bR]]),
     dCopy: mk([[F, d2]]),
     stRes: mk([[F, { texture: { sampleType: 'uint', viewDimension: '2d', multisampled: true } }]]),
+    empty: mk([]),
+    lightExt: mk([[F, bR], [F, bR], [F, tA], [F, sF]]),
   };
 }
 
@@ -121,7 +123,8 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
     if (!m) { m = d.createShaderModule({ code: src }); mods.set(src, m); }
     return m;
   };
-  const pl = (...l) => d.createPipelineLayout({ bindGroupLayouts: l }), b = layouts, plSh = pl(b.sh, b.mi), plP = pl(b.mainScene, b.mi);
+  const plGroups = new WeakMap(), pl = (...l) => { const p = d.createPipelineLayout({ bindGroupLayouts: l }); plGroups.set(p, l); return p; };
+  const b = layouts, plSh = pl(b.sh, b.mi), plP = pl(b.mainScene, b.mi);
   const dsSh = { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 };
   const dsM = { format: depthFormat, depthWriteEnabled: true, depthCompare: 'greater-equal' };
   const dsEq = { format: depthFormat, depthWriteEnabled: false, depthCompare: 'equal' };
@@ -167,7 +170,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl, depthForma
     if (transModCache) registerTrans(transModCache, extraModCache);
   }
 
-  return { described, registerPost, registerTrans, registerExtra, mod };
+  return { described, registerPost, registerTrans, registerExtra, mod, plGroups };
 }
 
 /** Compile errors of `module` and of everything since the matching pushErrorScope, as one text, or null. */
@@ -192,9 +195,9 @@ export class Pipelines {
     this.device = device; this.onReady = onReady; this.msaa = msaa; this.swapFormat = swapFormat; this.depthFormat = depthFormat;
     this.maxFieldPipelines = Math.max(8, maxFieldPipelines | 0);
     this.layouts = layouts ?? createLayouts(device);
-    this.ddgiWgsl = '';
+    this.ddgiWgsl = ''; this._lmInject = null; this._lxInject = null; this._extLayouts = new Map();
     const built = makeBuilders(device, this.layouts, msaa, swapFormat, () => this.ddgiWgsl, depthFormat);
-    this.described = built.described; this._mod = built.mod;
+    this.described = built.described; this._mod = built.mod; this._plGroups = built.plGroups;
     this._regPost = built.registerPost; this._regTrans = built.registerTrans; this._regExtra = built.registerExtra;
     this.ready = new Map(); this.building = new Map(); this.small = new Map(); this.traits = -1; this.simpleFlags = 0; this.currentFrame = 0;
     this._nameIds = new Map(); this._nextId = 1;
@@ -204,12 +207,19 @@ export class Pipelines {
     this.composites = new Map(); this.rtts = new Map(); this.fields = new Map(); this.ownerOf = new Map();
   }
 
-  setDdgiWgsl(wgsl = '') {
-    if (this.ddgiWgsl === wgsl) return;
-    this.ddgiWgsl = wgsl;
-    this.small.clear();
-    this._lastTrimmed.clear();
-    this._stateVariants.clear();
+  _clearCaches() { this.small.clear(); this._lastTrimmed.clear(); this._stateVariants.clear(); }
+  setDdgiWgsl(wgsl = '') { if (this.ddgiWgsl !== wgsl) { this.ddgiWgsl = wgsl; this._clearCaches(); } }
+  setLightmapInjector(fn) { if (this._lmInject !== fn) { this._lmInject = fn; this._clearCaches(); } }
+  setLightExtInjector(fn) { if (this._lxInject !== fn) { this._lxInject = fn; this._clearCaches(); } }
+  _extLayoutFor(base) {
+    let ext = this._extLayouts.get(base);
+    if (!ext) {
+      const g = this._plGroups.get(base);
+      if (!g || g[0] !== this.layouts.mainScene) return base;
+      ext = this.device.createPipelineLayout({ bindGroupLayouts: [g[0], g[1], g[2] ?? this.layouts.empty, this.layouts.lightExt] });
+      this._extLayouts.set(base, ext);
+    }
+    return ext;
   }
 
   _leanKind(k, traits) {
@@ -259,13 +269,13 @@ export class Pipelines {
     return traits & ~HDRI_TRAIT_BIT;
   }
 
-  /** Integer key `(nameId * 0x1000000) + (leanBit << 22) + (simpleFlags << 19) + effTraits` (19 traits, zero collision). */
+  /** Integer key `(nameId * 0x2000000) + (leanBit << 24) + (simpleFlags << 21) + effTraits` (21 traits, zero collision). */
   _key(name, traits) {
     let id = this._nameIds.get(name);
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    return id * 16777216 + (eff < 0 ? 16777215 : ((eff & 0x7ffff) | ((this.simpleFlags & 7) << 19) | (isLean ? 4194304 : 0)));
+    return id * 33554432 + (eff < 0 ? 33554431 : ((eff & 0x1fffff) | ((this.simpleFlags & 7) << 21) | (isLean ? 16777216 : 0)));
   }
 
   hasKnownName(k) { return k in this.described || POST_RE.test(k) || TRANS_RE.test(k) || EXTRA_RE.test(k) || this.ownerOf.has(k); }
@@ -282,7 +292,13 @@ export class Pipelines {
   }
 
   _desc(fn, traits = this.traits) {
-    return traits >= 0 && (traits & CLIP_TRAIT_BIT) && fn.code ? fn(this._mod(injectClipWgsl(fn.code))) : fn();
+    if (traits < 0 || !fn.code) return fn();
+    let code = fn.code, ch = false, lx = false;
+    if ((traits & CLIP_TRAIT_BIT) && code.includes('/*G4_CLIP*/')) { code = injectClipWgsl(code); ch = true; }
+    if ((traits & LIGHTMAP_BIT) && this._lmInject && code.includes('/*G4_LIGHTMAP*/')) { code = this._lmInject(code); ch = true; }
+    if ((traits & LIGHT_EXT_BIT) && this._lxInject && code.includes('/*G4_LEXT*/')) { code = this._lxInject(code); ch = true; lx = true; }
+    const desc = ch ? fn(this._mod(code)) : fn();
+    return lx ? { ...desc, layout: this._extLayoutFor(desc.layout) } : desc;
   }
 
   /** Compile a list of pipelines in the background. Rejects when one fails, after saying so. */
@@ -490,7 +506,7 @@ export class Pipelines {
       for (const vk of entry?.variantKeys ?? []) {
         delete this.described[vk]; this.ready.delete(vk); this.ownerOf.delete(vk); this._lastTrimmed.delete(vk);
         const nid = this._nameIds.get(vk);
-        if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * 16777216 && sk < (nid + 1) * 16777216) this.small.delete(sk);
+        if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * 33554432 && sk < (nid + 1) * 33554432) this.small.delete(sk);
       }
     }
     return true;
