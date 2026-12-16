@@ -1,6 +1,9 @@
 // @gelatin/engine/gltf/ktx2 — Zero-dependency, browser- and Node-22-safe native KTX2
 // container parser, uncompressed RGBA8/RGB8/RG8/R8/BGRA8/RGBA16F(HDR) & BC1/BC3/BC4/BC5 decoder,
-// native GPU compressed passthrough, Zlib/Zstd inflation, and lazy BasisLZ/UASTC decoding.
+// native GPU compressed passthrough, Zlib/Zstd inflation, lazy BasisLZ/UASTC decoding,
+// and persistent cancellable Transferable worker-pool off-thread transcoding (`transcodeKtx2Async`).
+
+import { createWorkerPool, isWorkerSupported, registerSharedWorkerPool } from '../wasm/worker.mjs';
 
 const KTX2_MAGIC = new Uint8Array([
   0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -719,4 +722,125 @@ export async function parseKTX2(input, opts = {}) {
   }
 
   return parsed;
+}
+
+const KTX2_WORKER_CODE = `
+let cachedParse = null;
+let cachedUrl = null;
+self.onmessage = async (ev) => {
+  const { id, bytes, moduleUrl } = ev.data;
+  try {
+    if (!cachedParse || (moduleUrl && moduleUrl !== cachedUrl)) {
+      cachedUrl = moduleUrl;
+      try {
+        const mod = await import(moduleUrl);
+        cachedParse = mod.parseKTX2;
+      } catch (importErr) {
+        self.postMessage({ id, ok: true, result: { __needsInlineFallback: true, reason: String(importErr) } });
+        return;
+      }
+    }
+    const res = await cachedParse(bytes);
+    const seen = new Set();
+    const xfer = [];
+    const addBuf = (v) => {
+      if (ArrayBuffer.isView(v) && v.buffer instanceof ArrayBuffer && !seen.has(v.buffer)) {
+        seen.add(v.buffer);
+        xfer.push(v.buffer);
+      }
+    };
+    addBuf(res.bytes);
+    addBuf(res.rgba);
+    addBuf(res.floatData);
+    addBuf(res.float32);
+    addBuf(res.float16);
+    addBuf(res.rawFloat16);
+    if (Array.isArray(res.mipLevels)) {
+      for (let i = 0; i < res.mipLevels.length; i++) addBuf(res.mipLevels[i]?.data);
+    }
+    self.postMessage({ id, ok: true, result: res }, xfer);
+  } catch (err) {
+    self.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
+  }
+};`;
+
+let sharedKtx2Pool = null;
+
+function getSharedKtx2WorkerPool() {
+  if (!sharedKtx2Pool || sharedKtx2Pool.stats().disposed) {
+    sharedKtx2Pool = registerSharedWorkerPool(
+      createWorkerPool(KTX2_WORKER_CODE, {
+        type: 'module',
+        name: 'gelatin-ktx2-pool',
+        defaultTimeoutMs: 30_000,
+        unwrapResult: true,
+      }),
+    );
+  }
+  return sharedKtx2Pool;
+}
+
+function makeAbortErr(signal) {
+  const msg = signal?.reason ? String(signal.reason) : 'KTX2 transcode was aborted.';
+  if (typeof DOMException === 'function') return new DOMException(msg, 'AbortError');
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Parse / transcode a KTX2 container off-thread using Gelatin's persistent cancellable
+ * Transferable worker pool (zero SharedArrayBuffer / COOP-COEP required), with automatic
+ * inline fallback on SSR, Node, strict CSP, or when a custom `opts.ktx2Transcoder` callback is supplied.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ * @param {{
+ *   signal?: AbortSignal | null,
+ *   timeoutMs?: number | null,
+ *   priority?: number,
+ *   pool?: ReturnType<typeof createWorkerPool> | null,
+ *   transferInput?: boolean,
+ *   ktx2Transcoder?: Function,
+ * }} [opts={}]
+ */
+export async function transcodeKtx2Async(input, opts = {}) {
+  const {
+    signal = null,
+    timeoutMs = 30_000,
+    priority = 0,
+    pool = null,
+    transferInput = false,
+  } = opts ?? {};
+  if (signal?.aborted) throw makeAbortErr(signal);
+
+  const rawBytes = toUint8View(input);
+
+  // Custom JS transcoder functions cannot be structured-cloned across Worker boundaries; run inline.
+  if (typeof opts.ktx2Transcoder === 'function' || (!pool && !isWorkerSupported())) {
+    const res = await parseKTX2(rawBytes, opts);
+    if (signal?.aborted) throw makeAbortErr(signal);
+    return res;
+  }
+
+  const workerPool = pool ?? getSharedKtx2WorkerPool();
+  const canTransferDirect = transferInput && rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength;
+  const payloadBytes = canTransferDirect ? rawBytes : rawBytes.slice();
+  // Keep a safe copy for inline fallback if the input buffer was transferred and the worker errors.
+  const fallbackBytes = canTransferDirect ? null : rawBytes;
+  const moduleUrl = new URL('./ktx2.mjs', import.meta.url).href;
+
+  const res = await workerPool.submit(
+    { bytes: payloadBytes, moduleUrl },
+    {
+      priority,
+      signal,
+      timeoutMs,
+      transferables: [payloadBytes.buffer],
+      fallback: () => parseKTX2(fallbackBytes ?? rawBytes, opts),
+    },
+  );
+  if (res?.__needsInlineFallback) {
+    return parseKTX2(fallbackBytes ?? rawBytes, opts);
+  }
+  return res;
 }

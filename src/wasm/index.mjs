@@ -9,9 +9,12 @@ import { computeSurfaceDerivatives, registerSurfaceDerivativesWasm } from '../ge
 import { validateOpts } from '../geom/util.mjs';
 import {
   isWorkerSupported,
+  defaultWorkerPoolSize,
   createBlobWorker,
+  createWorkerPool,
+  getSharedMeshletWorkerPool,
+  disposeSharedWorkerPools,
   runInBlobWorker,
-  MESHLET_WASM_WORKER_CODE,
 } from './worker.mjs';
 import {
   buildMeshletDagJs,
@@ -31,7 +34,11 @@ import {
 
 export {
   isWorkerSupported,
+  defaultWorkerPoolSize,
   createBlobWorker,
+  createWorkerPool,
+  getSharedMeshletWorkerPool,
+  disposeSharedWorkerPools,
   runInBlobWorker,
   unpackQuantizedMeshletVertex,
   unpackMeshletTriangle,
@@ -545,7 +552,7 @@ function erodeHeightfieldJs(input, side, cellSizeIn, steps, rainIn, talusIn) {
   return { height, moisture, curvature };
 }
 
-const ERODE_OPTS = new Set(['cellSize', 'steps', 'rain', 'talus', 'worldSize', 'forceJs']);
+const ERODE_OPTS = /* @__PURE__ */ new Set(['cellSize', 'steps', 'rain', 'talus', 'worldSize', 'forceJs']);
 
 export function erodeHeightfieldWasm(heightfield, side, opts = {}) {
   if (typeof heightfield?.length !== 'number') {
@@ -1412,7 +1419,7 @@ export function poissonScatterWasm(opts = {}) {
 // 4. Cluster LOD DAG Builder (`crates/gelatin-meshlet`, Phase 1.5 P-14 Crusher!)
 // ============================================================================
 
-const MESHLET_DAG_OPTS = new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'forceJs']);
+const MESHLET_DAG_OPTS = /* @__PURE__ */ new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'forceJs', 'signal', 'timeoutMs', 'priority', 'pool']);
 
 function extractMeshInputs(meshOrInputs, caller) {
   const src = meshOrInputs ?? {};
@@ -1509,7 +1516,7 @@ function runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, o
   return new Float32Array(api.memory.buffer, api.get_surface_derivatives_ptr(), vCount * 4).slice();
 }
 
-const SURFACE_DERIVATIVES_WASM_OPTS = new Set(['overwriteExisting', 'forceJs']);
+const SURFACE_DERIVATIVES_WASM_OPTS = /* @__PURE__ */ new Set(['overwriteExisting', 'forceJs']);
 
 /**
  * Compute automatic curvature & cavity AO attributes using `#![no_std]` `gelatin-meshlet` WASM
@@ -1532,17 +1539,27 @@ export function computeSurfaceDerivativesWasm(meshOrInputs, opts = {}) {
 }
 
 /**
- * Build a Cluster LOD DAG off-thread inside an inline `Blob` Web Worker using Transferable
- * ArrayBuffers + the compiled `gelatin-meshlet` `WebAssembly.Module`, falling back cleanly
- * on SSR / Node / when Workers are unavailable.
+ * Build a Cluster LOD DAG off-thread using the persistent cancellable Transferable worker pool
+ * (`getSharedMeshletWorkerPool`) + compiled `gelatin-meshlet` `WebAssembly.Module`, with
+ * `AbortSignal` cancellation, per-task timeout, priority queuing, and clean inline fallback on
+ * SSR / Node / strict CSP.
  */
 export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
   validateOpts('buildMeshletDagWorker', opts, MESHLET_DAG_OPTS);
+  const { signal = null, timeoutMs = 60_000, priority = 0, pool = null } = opts ?? {};
+  if (signal?.aborted) {
+    const err = typeof DOMException === 'function'
+      ? new DOMException(signal.reason ? String(signal.reason) : 'Meshlet build aborted.', 'AbortError')
+      : Object.assign(new Error('Meshlet build aborted.'), { name: 'AbortError' });
+    throw err;
+  }
+
   const { positions, normals, uvs, indices } = extractMeshInputs(meshOrInputs, 'buildMeshletDagWorker');
   const maxVerts = Math.max(16, Math.min(64, opts.maxVerts ?? 64));
   const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
+  const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, forceJs: Boolean(opts.forceJs) };
 
   if (!opts.forceJs && !loadedKernels.meshlet) {
     await loadMeshletWasm().catch(() => {
@@ -1550,50 +1567,48 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
       return null;
     });
   }
-
-  const mod = opts.forceJs ? null : compiledModules.meshlet;
-  if (mod && isWorkerSupported()) {
-    const handle = createBlobWorker(MESHLET_WASM_WORKER_CODE, { type: 'classic', name: 'gelatin-meshlet-worker' });
-    if (handle) {
-      return new Promise((resolve, reject) => {
-        const { worker, terminate } = handle;
-        worker.onmessage = (ev) => {
-          terminate();
-          if (ev.data?.ok) {
-            const { header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes } = ev.data;
-            resolve(formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm-worker'));
-          } else {
-            reject(new Error(ev.data?.error ?? 'Meshlet worker failed'));
-          }
-        };
-        worker.onerror = () => {
-          terminate();
-          resolve(buildMeshletDagWasm({ positions, normals, uvs, indices }, opts));
-        };
-        // Copy inputs when transferring so caller buffers are never neutered unexpectedly.
-        const posCopy = positions.slice();
-        const idxCopy = indices.slice();
-        const nrmCopy = normals ? normals.slice() : null;
-        const uvCopy = uvs ? uvs.slice() : null;
-        const xfer = [posCopy.buffer, idxCopy.buffer];
-        if (nrmCopy) xfer.push(nrmCopy.buffer);
-        if (uvCopy) xfer.push(uvCopy.buffer);
-        worker.postMessage(
-          { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, maxVerts, maxTris, coneWeight, attrWeight },
-          xfer,
-        );
-      });
-    }
+  if (signal?.aborted) {
+    const err = typeof DOMException === 'function'
+      ? new DOMException(signal.reason ? String(signal.reason) : 'Meshlet build aborted.', 'AbortError')
+      : Object.assign(new Error('Meshlet build aborted.'), { name: 'AbortError' });
+    throw err;
   }
 
-  return buildMeshletDagWasm({ positions, normals, uvs, indices }, opts);
+  const mod = opts.forceJs ? null : compiledModules.meshlet;
+  if (mod && (pool || isWorkerSupported())) {
+    const workerPool = pool ?? getSharedMeshletWorkerPool();
+    // Copy inputs when transferring so caller buffers are never neutered unexpectedly.
+    const posCopy = positions.slice();
+    const idxCopy = indices.slice();
+    const nrmCopy = normals ? normals.slice() : null;
+    const uvCopy = uvs ? uvs.slice() : null;
+    const xfer = [posCopy.buffer, idxCopy.buffer];
+    if (nrmCopy) xfer.push(nrmCopy.buffer);
+    if (uvCopy) xfer.push(uvCopy.buffer);
+
+    const res = await workerPool.submit(
+      { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, maxVerts, maxTris, coneWeight, attrWeight },
+      {
+        priority,
+        signal,
+        timeoutMs,
+        transferables: xfer,
+        fallback: () => ({ __inline: true, dag: buildMeshletDagWasm({ positions, normals, uvs, indices }, buildOpts) }),
+      },
+    );
+    if (res?.__inline) return res.dag;
+    const { header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes } = res;
+    return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm-worker');
+  }
+
+  return buildMeshletDagWasm({ positions, normals, uvs, indices }, buildOpts);
 }
 
 // ============================================================================
 // 5. Binned-SAH + 8-Wide Compressed BVH (`crates/gelatin-bvh`, Phase 3 Foundation!)
 // ============================================================================
 
-const CWBVH_OPTS = new Set(['bins', 'forceJs']);
+const CWBVH_OPTS = /* @__PURE__ */ new Set(['bins', 'forceJs']);
 
 /**
  * Build a 16-32 bin SAH BLAS collapsed into 8-wide 80-byte quantized CWBVH GPU nodes
@@ -1635,7 +1650,7 @@ export function traceRayCwbvhWasm(cwbvh, meshOrInputs, origin, dir, tMax = 1e30)
 }
 
 // Keep internal capability registry referencing public helpers cleanly for static tree/rule analysis.
-export const WASM_KERNEL_API = Object.freeze({
+export const WASM_KERNEL_API = /* @__PURE__ */ Object.freeze({
   loadAllWasm,
   loadTerrainWasm,
   loadSolidWasm,
@@ -1654,7 +1669,11 @@ export const WASM_KERNEL_API = Object.freeze({
   buildCwbvhWasm,
   traceRayCwbvhWasm,
   isWorkerSupported,
+  defaultWorkerPoolSize,
   createBlobWorker,
+  createWorkerPool,
+  getSharedMeshletWorkerPool,
+  disposeSharedWorkerPools,
   runInBlobWorker,
   unpackQuantizedMeshletVertex,
   unpackMeshletTriangle,

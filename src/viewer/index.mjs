@@ -23,16 +23,10 @@ const PROFILES = {
 };
 const VALID_QUALITIES = ['auto', ...Object.keys(PROFILES)];
 
-const RENDERER_OPTIONS = [
-  'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
-  'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
-  'toneMapping', 'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
-];
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
-  ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
-  'softwareMaxDim', 'camera', 'autoFrame', 'continuous', 'pauseWhenHidden', 'reducedMotion', 'ariaLabel', 'debug',
-  'onPick', 'onAovChange', 'onBackendSelected', 'onTick', 'onDeviceLost', 'onDeviceRestored', 'onDeviceLostPermanent',
-  'signal', 'drs', 'targetFrameMs', 'grid',
+  ...RENDERER_OPTIONS,
+  ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
 ]);
 
 function detectAutoQuality(info = null) {
@@ -169,15 +163,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let dirty = true, disposed = false;
   let renderer = null, backend = null;
   let drsEnabled = opts.drs ?? profile.drs ?? false;
-  let drsScale = 1.0, drsEmaMs = 0, drsCooldown = 0;
+  let drsScale = 1.0, drsEmaMs = 0, drsCooldown = 0, lowPowerLock = 0;
   const targetFrameMs = Math.max(4, Number(opts.targetFrameMs) || 16.7);
 
   const rendererOptions = Object.fromEntries(RENDERER_OPTIONS.map((k) => [k, opts[k] ?? profile[k]]).filter(([, v]) => v !== undefined));
+  let taaOn = Boolean(rendererOptions.taa), taaSettle = 0;
+  let touch = () => { dirty = true; };
   rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
-  rendererOptions.onDeviceRestored = (info) => { dirty = true; opts.onDeviceRestored?.(info); schedule(); };
-  rendererOptions.onNeedsFrame = () => { dirty = true; };
+  rendererOptions.onDeviceRestored = (info) => { touch(); opts.onDeviceRestored?.(info); };
+  rendererOptions.onNeedsFrame = () => touch();
 
-  const scaled = () => [Math.max(1, Math.round(size.backingW * drsScale)), Math.max(1, Math.round(size.backingH * drsScale))];
+  const vpDrs = () => typeof renderer?.setDrsScale === 'function';
+  const scaled = () => (vpDrs() ? [size.backingW, size.backingH] : [Math.max(1, Math.round(size.backingW * drsScale)), Math.max(1, Math.round(size.backingH * drsScale))]);
+  const applyDrs = () => (vpDrs() ? renderer.setDrsScale(drsScale) : renderer.resize(...scaled(), size.dpr));
   let reattachCamera = null;
   if (!opts.strictBackend) {
     rendererOptions.onDeviceLostPermanent = (err) => {
@@ -278,41 +276,22 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     f.resolve({ completed: false, cancelled: true, camera: disposed ? null : view() });
   };
 
-  const applyFlightEnd = (f) => {
-    const endPose = {
-      target: f.endTarget, up: f.endUp, yaw: f.endYaw, pitch: f.endPitch, distance: f.endDist,
-      fovY: f.endFovY, near: f.endNear, far: f.endFar, ortho: f.endOrtho,
-      ...(f.endOrtho ? { orthoHeight: f.endOrthoHeight } : { orthoHeight: null }),
-    };
-    camera.setPose(endPose, { immediate: true, saveHome: f.saveHome });
-    dirty = true;
-  };
+  const applyFlightEnd = (f) => { camera.setPose(f.b, { immediate: true, saveHome: f.saveHome }); dirty = true; };
 
   const stepFlight = (dt) => {
     if (!flight) return false;
-    const f = flight;
+    const f = flight, a = f.a, b = f.b;
     f.elapsed += Math.max(0, dt);
     const rawT = camera.reducedMotion || f.duration <= 0 ? 1 : Math.min(1, f.elapsed / f.duration);
-    if (rawT >= 1) {
-      flight = null;
-      applyFlightEnd(f);
-      f.resolve({ completed: true, cancelled: false, camera: view() });
-      return true;
-    }
-    const k = f.ease(rawT);
-    const lerp = (a, b) => a + (b - a) * k;
-    const target = [lerp(f.startTarget[0], f.endTarget[0]), lerp(f.startTarget[1], f.endTarget[1]), lerp(f.startTarget[2], f.endTarget[2])];
-    const upRaw = [lerp(f.startUp[0], f.endUp[0]), lerp(f.startUp[1], f.endUp[1]), lerp(f.startUp[2], f.endUp[2])];
-    const up = Math.hypot(upRaw[0], upRaw[1], upRaw[2]) > 1e-6 ? vec3.normalize(upRaw) : f.endUp;
-    const stepPose = {
-      target, up, yaw: f.startYaw + f.dYaw * k, pitch: lerp(f.startPitch, f.endPitch), distance: lerp(f.startDist, f.endDist),
-      fovY: lerp(f.startFovY, f.endFovY), near: lerp(f.startNear, f.endNear), far: lerp(f.startFar, f.endFar),
-      ortho: f.startOrtho && f.endOrtho,
-    };
-    if (f.startOrtho && f.endOrtho && f.startOrthoHeight != null && f.endOrthoHeight != null) {
-      stepPose.orthoHeight = lerp(f.startOrthoHeight, f.endOrthoHeight);
-    }
-    camera.setPose(stepPose, { immediate: true });
+    if (rawT >= 1) { flight = null; applyFlightEnd(f); f.resolve({ completed: true, cancelled: false, camera: view() }); return true; }
+    const k = f.ease(rawT), mix = (x, y) => x + (y - x) * k, ortho = Boolean(a.ortho && b.ortho);
+    const upRaw = vec3.lerp(a.up, b.up, k);
+    camera.setPose({
+      target: vec3.lerp(a.target, b.target, k), up: vec3.len(upRaw) > 1e-6 ? vec3.normalize(upRaw) : b.up,
+      yaw: a.yaw + f.dYaw * k, pitch: mix(a.pitch, b.pitch), distance: mix(a.distance, b.distance),
+      fovY: mix(a.fovY, b.fovY), near: mix(a.near, b.near), far: mix(a.far, b.far), ortho,
+      ...(ortho && a.orthoHeight != null && b.orthoHeight != null ? { orthoHeight: mix(a.orthoHeight, b.orthoHeight) } : {}),
+    }, { immediate: true });
     dirty = true;
     return true;
   };
@@ -339,30 +318,30 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const render = (width, height, force) => {
     if (width < 1 || height < 1) return false;
     return !views.length
-      ? renderer.render(camera.getCameraState(width / Math.max(1, height)), elapsed, { force }) !== false
+      ? renderer.render(camera.getCameraState(width / Math.max(1, height), true), elapsed, { force }) !== false
       : panes(width, height).every(({ box, state }, i) => renderer.render(state, elapsed, { force: force || i > 0, viewport: box, clear: i === 0 }) !== false);
   };
 
-  /** Dynamic Resolution Scaling (DRS) frame-time governor (scales internal render resolution 50%..100%). */
-  const updateDrs = (frameMs) => {
-    if (!drsEnabled || backend === 'software' || !Number.isFinite(frameMs) || frameMs <= 0) return;
-    drsEmaMs = drsEmaMs > 0 ? drsEmaMs * 0.85 + frameMs * 0.15 : frameMs;
+  const updateDrs = (drawMs, gapMs) => {
+    if (!drsEnabled || backend === 'software') return;
+    const g = renderer.getTelemetry?.().gpuFrameMs, ms = Number.isFinite(g) && g > 0 ? Math.max(g, drawMs) : drawMs;
+    if (!(ms >= 0)) return;
+    lowPowerLock = gapMs >= 29 && gapMs <= 38 && ms < targetFrameMs * 0.75 ? Math.min(8, lowPowerLock + 1) : Math.max(0, lowPowerLock - 1);
+    drsEmaMs = drsEmaMs > 0 ? drsEmaMs * 0.85 + ms * 0.15 : ms;
     if (drsCooldown > 0) { drsCooldown--; return; }
-    let next = drsScale;
-    if (drsEmaMs > targetFrameMs * 1.15 && drsScale > 0.5) next = Math.max(0.5, Number((drsScale - 0.05).toFixed(2)));
-    else if (drsEmaMs < targetFrameMs * 0.78 && drsScale < 1.0) next = Math.min(1.0, Number((drsScale + 0.05).toFixed(2)));
-    if (next !== drsScale) {
-      drsScale = next;
-      drsCooldown = 10;
-      renderer.resize(...scaled(), size.dpr);
-    }
+    const next = drsEmaMs > targetFrameMs * 1.15 && drsScale > 0.5 && !(lowPowerLock >= 4 && ms < targetFrameMs)
+      ? Math.max(0.5, Number((drsScale - 0.05).toFixed(2)))
+      : drsEmaMs < targetFrameMs * 0.78 && drsScale < 1 ? Math.min(1, Number((drsScale + 0.05).toFixed(2))) : drsScale;
+    if (next !== drsScale) { drsScale = next; drsCooldown = 10; applyDrs(); }
   };
 
+  const stopRaf = () => { if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); raf = 0; };
   const draw = (force = true) => {
     const start = performance.now();
     if (disposed || !render(...scaled(), force)) return false;
-    dirty = false; frames++; times.add(start);
-    if (lastFrameEnd > 0) updateDrs(start - lastFrameEnd);
+    const end = performance.now();
+    dirty = false; frames++; if (taaSettle > 0) taaSettle--; times.add(start);
+    updateDrs(end - start, lastFrameEnd > 0 ? start - lastFrameEnd : 0);
     lastFrameEnd = start;
     return true;
   };
@@ -377,7 +356,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     if (now.backingW === size.backingW && now.backingH === size.backingH && now.dpr === size.dpr) return;
     size = now;
     renderer.resize(...scaled(), size.dpr);
-    dirty = true;
+    if (vpDrs() && drsScale !== 1) renderer.setDrsScale(drsScale);
+    touch();
   };
   const onResize = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(commitResize, opts.resizeDebounceMs ?? 120); };
 
@@ -389,17 +369,17 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const call = (name, miss) => (...args) => {
     if (disposed) return miss;
     if (typeof renderer[name] !== 'function') { note(`${name}() needs WebGPU; this viewer draws with ${backend}.`); return miss; }
-    dirty = true;
+    touch();
     return renderer[name](...args);
   };
   const later = (name, miss) => async (...args) => {
     if (disposed || typeof renderer[name] !== 'function') return miss;
-    dirty = true;
+    touch();
     const result = await renderer[name](...args);
-    dirty = true;
+    touch();
     return result;
   };
-  const ask = (name, miss) => () => renderer[name]?.() ?? miss;
+  const mut = (fn, miss = false) => (...a) => { if (disposed) return miss; touch(); return renderer[fn](...a); };
 
   const projector = (space, index = 0) => {
     const all = panes(size.backingW, size.backingH), { box, state } = all[index] ?? all[0], css = space === 'css', toCss = css ? 1 : size.dpr;
@@ -464,19 +444,19 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         camera.frameBounds(frameTarget, padding, { aspect: aspect() });
         framed = true;
       }
-      dirty = true;
+      touch();
       await ready;
       if (disposed || turn !== loads) return null;
-      dirty = true;
+      touch();
       return scene;
     },
 
-    add(obj) { if (disposed) return false; dirty = true; return renderer.addObject(obj); },
-    remove(ref) { if (disposed) return false; dirty = true; return renderer.removeObject(ref); },
-    setVisible(ref, vis) { if (disposed) return false; dirty = true; return renderer.setVisible(ref, vis); },
-    setMesh(ref, mesh) { if (disposed) return false; dirty = true; return renderer.setMesh(ref, mesh); },
-    updateTransform(ref, tm) { if (disposed) return false; dirty = true; return renderer.updateTransform(ref, tm); },
-    updateTransforms(list) { if (disposed) return 0; dirty = true; return renderer.updateTransforms(list); },
+    add: mut('addObject'),
+    remove: mut('removeObject'),
+    setVisible: mut('setVisible'),
+    setMesh: mut('setMesh'),
+    updateTransform: mut('updateTransform'),
+    updateTransforms: mut('updateTransforms', 0),
     updateMaterial(ref, patch) {
       if (!patch || typeof patch !== 'object') { note(`updateMaterial("${ref}") needs an object with the settings to change.`); return false; }
       checkMaterial(patch, `updateMaterial("${ref}")`);
@@ -497,7 +477,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const next = picks.then(() => viewerIo().then(({ pickViewer }) => pickViewer({
         dpr: () => size.dpr, whyNotDrawn, isDisposed: () => disposed, commitResize, isDirty: () => dirty, draw,
         hasViews: () => views.length > 0, panes: () => panes(size.backingW, size.backingH),
-        pickMain: (px, py) => renderer.pickAt(px * drsScale, py * drsScale, view()),
+        pickMain: (px, py) => { const k = vpDrs() ? 1 : drsScale; return renderer.pickAt(px * k, py * k, view()); },
         beginPick: () => { picking++; dirty = true; }, endPick: () => { picking--; },
         renderView: (state, box) => renderer.render(state, elapsed, { force: true, viewport: box, targetTexture: null }) !== false,
         pickView: (px, py, box, state) => renderer.pickAt(((px - box[0]) / box[2]) * size.backingW, ((py - box[1]) / box[3]) * size.backingH, state),
@@ -510,12 +490,12 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     whenTexturesReady: later('whenTexturesReady'),
     whenHdriReady: later('whenHdriReady', null),
     setHDRI(source, settings) { const s = read('setHDRI', settings); liveHdri = source == null ? null : { source, settings: s }; return later('setHDRI', null)(source, s); },
-    setTAA: later('setTAA'),
+    setTAA(on) { taaOn = Boolean(on); return later('setTAA')(on); },
     setSSR: later('setSSR'),
     async setShadows(enabled, strength) {
       return (await viewerIo()).setViewerShadows({
         isDisposed: () => disposed, renderer: () => renderer, setVsm: later('setVsm', null), note,
-        shadowsDisabledAtMount: opts.shadows === false, markDirty: () => { dirty = true; },
+        shadowsDisabledAtMount: opts.shadows === false, markDirty: () => touch(),
         getSaved: () => savedShadowStrength, setSaved: (v) => { savedShadowStrength = v; },
       }, enabled, strength);
     },
@@ -535,7 +515,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setAOVMode(mode) {
       const found = disposed ? null : readAov(mode);
       if (!found) return false;
-      aov = found; renderer.setAOVMode(aov); dirty = true;
+      aov = found; renderer.setAOVMode(aov); touch();
       opts.onAovChange?.(aov);
       return true;
     },
@@ -558,7 +538,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (bad !== undefined) { note(`setViews: rect is [x, y, width, height] with numbers from 0 to 1, got ${JSON.stringify(bad?.rect)}.`); return false; }
       for (const v of list ?? []) read('setViews', v);
       views = (list ?? []).map((v) => ({ rect: [...v.rect], camera: v.camera ? new OrbitCameraController({ ...v.camera, onWarning: note }) : camera }));
-      dirty = true;
+      touch();
       return true;
     },
 
@@ -573,17 +553,17 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     ...Object.fromEntries([
-      ...['setUniform', 'setTexture', 'setMaterialTextures', 'updateScatter', 'updateSkinMatrices', 'updateMorphWeights'].map((k) => [k, call(k, false)]),
-      ...['setOceanIfft', 'bakeShoreBathymetry', 'setGI', 'setVsm', 'setRvt', 'setPlanetAtmosphere'].map((k) => [k, later(k, null)]),
-      ...['addComputePass', 'addRenderPass', 'addShadowPass', 'addPickPass'].map((k) => [k, call(k, null)]),
-      ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'invalidateSunShadow', 'requestDepthResolve'].map((k) => [k, call(k)]),
-      ...[['getOceanDebugViews', null], ['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false], ['getFloatingOrigin', null], ['getWorldSubsystems', null]].map(([k, v]) => [k, ask(k, v)]),
+      ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights'.split(' ').map((k) => [k, call(k, false)]),
+      ...'setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere'.split(' ').map((k) => [k, later(k, null)]),
+      ...'addComputePass addRenderPass addShadowPass addPickPass'.split(' ').map((k) => [k, call(k, null)]),
+      ...'removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve'.split(' ').map((k) => [k, call(k)]),
+      ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
+      ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
     ]),
 
     async runGpuBenchmark(frameCount = 120) {
       const prevAuto = autoRender;
-      autoRender = false;
-      if (raf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); raf = 0; }
+      autoRender = false; stopRaf();
       try {
         return await (await viewerIo()).runViewerBenchmark({ isDisposed: () => disposed, renderer: () => renderer, view, elapsed: () => elapsed }, frameCount);
       } finally {
@@ -599,11 +579,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const number = typeof what === 'number', target = number ? scene : typeof what === 'string' ? findObject(scene, what) : what ?? scene;
       if (!target) { note(`frame: unknown object "${what}".${didYouMean(what, scene.objects.map((o) => o.id))}`); return null; }
       const state = camera.frameBounds(target, number ? what : padding, { aspect: aspect() });
-      framed = dirty = true;
+      framed = true; touch();
       return state;
     },
     getCamera: view,
-    setCamera(pose, poseOpts = {}) { if (disposed) return null; cancelFlight(); camera.setPose(pose, poseOpts); dirty = true; return view(); },
+    setCamera(pose, poseOpts = {}) { if (disposed) return null; cancelFlight(); camera.setPose(pose, poseOpts); touch(); return view(); },
     flyTo(pose, flyOpts = {}) {
       if (disposed) return Promise.resolve({ completed: false, cancelled: true, camera: null });
       cancelFlight();
@@ -618,8 +598,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       }
       const asp = aspect(), start = camera.getCameraState(asp);
       const probe = new OrbitCameraController({
-        target: start.target, up: start.up, yaw: start.yaw, pitch: start.pitch, distance: start.distance,
-        fovY: start.fovY, near: start.near, far: start.far, ortho: start.ortho, orthoHeight: start.orthoHeight ?? undefined,
+        ...start, ortho: start.ortho, orthoHeight: start.orthoHeight ?? undefined,
         minDistance: camera.minDistance, maxDistance: camera.maxDistance, aspect: asp, reducedMotion: true, onWarning: note,
       });
       probe.setPose(pose ?? {}, { immediate: true });
@@ -627,19 +606,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       probe.dispose();
 
       const dYaw = ((((end.yaw - start.yaw) + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-      const spec = {
-        elapsed: 0, duration, ease, saveHome: Boolean(saveHome),
-        startTarget: [...start.target], endTarget: [...end.target],
-        startUp: [...start.up], endUp: [...end.up],
-        startYaw: start.yaw, endYaw: end.yaw, dYaw,
-        startPitch: start.pitch, endPitch: end.pitch,
-        startDist: start.distance, endDist: end.distance,
-        startFovY: start.fovY, endFovY: end.fovY,
-        startNear: start.near, endNear: end.near,
-        startFar: start.far, endFar: end.far,
-        startOrtho: Boolean(start.ortho), endOrtho: Boolean(end.ortho),
-        startOrthoHeight: start.orthoHeight ?? null, endOrthoHeight: end.orthoHeight ?? null,
-      };
+      const spec = { elapsed: 0, duration, ease, saveHome: Boolean(saveHome), a: start, b: end, dYaw };
       if (duration <= 0 || camera.reducedMotion) {
         applyFlightEnd(spec);
         return Promise.resolve({ completed: true, cancelled: false, camera: view() });
@@ -660,14 +627,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     async advance(seconds = 1 / 60, settings) {
-      let maxStep = 0, waitGpu = true, resumeRealtime = false;
-      if (settings !== undefined) {
-        if (settings && typeof settings === 'object' && settings.maxStep === undefined && settings.resumeRealtime === undefined && Object.keys(settings).length === 1 && 'waitGpu' in settings) {
-          waitGpu = settings.waitGpu;
-        } else {
-          ({ maxStep = 0, waitGpu = true, resumeRealtime = false } = read('advance', settings));
-        }
-      }
+      const { maxStep = 0, waitGpu = true, resumeRealtime = false } = settings === undefined ? {} : read('advance', settings);
       if (!(seconds >= 0)) note(`advance needs a number of seconds from 0 up, got ${seconds}. The clock stays.`);
       if (disposed) return { time: elapsed, frameIndex: frames, rendered: false };
       if (resizeTimer) commitResize();
@@ -739,7 +699,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       disposed = true;
       cancelFlight();
       signal?.removeEventListener?.('abort', onAbort);
-      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+      stopRaf();
       clearTimeout(resizeTimer);
       resizes?.disconnect(); visibility?.disconnect(); stopDpr();
       if (typeof window !== 'undefined') window.removeEventListener?.('resize', onResize);
@@ -751,13 +711,13 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
 
   // Expose DRS + fast batch transform helpers as non-enumerable so Object.keys(handle) matches types/viewer.d.ts.
-  Object.defineProperties(handle, {
-    getDrsScale: { value: () => drsScale, enumerable: false },
-    setDrsEnabled: { value: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; renderer.resize(size.backingW, size.backingH, size.dpr); dirty = true; } }, enumerable: false },
-    updateTransformXYZ: { value: (ref, x, y, z) => { if (disposed) return false; dirty = true; return renderer.updateTransformXYZ ? renderer.updateTransformXYZ(ref, x, y, z) : renderer.updateTransform(ref, { pos: [x, y, z] }); }, enumerable: false },
-    updatePositions: { value: (ids, xyz) => { if (disposed) return 0; dirty = true; return renderer.updatePositions ? renderer.updatePositions(ids, xyz) : 0; }, enumerable: false },
-    setAutoRender: { value: (flag) => { autoRender = Boolean(flag); if (!autoRender) { if (raf) { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf); raf = 0; } } else if (!disposed) wake(); }, enumerable: false },
-  });
+  Object.defineProperties(handle, Object.fromEntries(Object.entries({
+    getDrsScale: () => drsScale,
+    setDrsEnabled: (flag) => { drsEnabled = Boolean(flag); if (!drsEnabled && drsScale !== 1) { drsScale = 1; applyDrs(); touch(); } },
+    updateTransformXYZ: (ref, x, y, z) => (disposed ? false : (touch(), renderer.updateTransformXYZ ? renderer.updateTransformXYZ(ref, x, y, z) : renderer.updateTransform(ref, { pos: [x, y, z] }))),
+    updatePositions: (ids, xyz) => (disposed ? 0 : (touch(), renderer.updatePositions ? renderer.updatePositions(ids, xyz) : 0)),
+    setAutoRender: (flag) => { autoRender = Boolean(flag); if (!autoRender) stopRaf(); else if (!disposed) wake(); },
+  }).map(([k, value]) => [k, { value, enumerable: false }])));
 
   const onAbort = () => { handle.dispose(); };
   signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -766,7 +726,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     camera.detach();
     if (opts.interactive !== false) {
       camera.attach(canvas, {
-        onChange() { dirty = true; },
+        onChange() { touch(); },
         onUserInput() { cancelFlight(); },
         onClick(info) { if (!disposed) handle.pickAt(info.x, info.y, { space: 'css' }).then((hit) => { if (!disposed) opts.onPick?.(hit.hit ? hit : null); }, (e) => console.error('[Gelatin] pickAt failed:', e)); },
         onAovHotkey(mode) { handle.setAOVMode(mode); },
@@ -782,6 +742,8 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     dirty = true;
   };
   const animated = typeof opts.onTick === 'function' || (opts.continuous !== false && backend !== 'software');
+  const liveLoop = () => !stepped && (typeof opts.onTick === 'function' || (animated && !camera.reducedMotion));
+  const keepTicking = (camMoved = false) => dirty || Boolean(flight) || camMoved || taaSettle > 0 || liveLoop();
   const tick = (now) => {
     raf = 0;
     if (disposed || mounting || !autoRender || !onScreen || !pageShown) return;
@@ -792,13 +754,14 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (stepFlight(dt)) dirty = true;
       if (camera.update(dt)) dirty = true;
       if (!stepped) runTick(dt);
-      if (!picking && (dirty || flight || (animated && !camera.reducedMotion && !stepped))) draw(false);
-    } catch (e) { console.error('[Gelatin] render loop error:', e); } finally { schedule(); }
+      if (!picking && (dirty || flight || taaSettle > 0 || liveLoop())) draw(false);
+    } catch (e) { console.error('[Gelatin] render loop error:', e); } finally { if (keepTicking(camera._damping)) schedule(); }
   };
   const schedule = () => { if (!disposed && !mounting && autoRender && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
   const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
+  touch = () => { dirty = true; if (taaOn) taaSettle = 8; if (!mounting) wake(); };
 
-  const onPageShown = () => { pageShown = !document.hidden; wake(); };
+  const onPageShown = () => { pageShown = !document.hidden; if (pageShown) wake(); };
   let resizes = null, visibility = null, dprMq = null;
   const stopDpr = () => { dprMq?.removeEventListener?.('change', onDpr); dprMq = null; };
   const onDpr = () => { stopDpr(); if (disposed) return; commitResize(); wake(); watchDpr(); };
@@ -821,7 +784,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   mounting = false;
   opts.onBackendSelected?.(backend, handle.capabilities());
   draw();
-  schedule();
+  if (keepTicking(false)) schedule();
   return handle;
 }
 

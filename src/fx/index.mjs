@@ -330,13 +330,18 @@ const DEPTH_FADE_RULE = /* @__PURE__ */ Object.freeze([
   (v) => typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v) && v >= 0),
   'a boolean or a number of at least 0',
 ]);
+const BOOL_RULE = /* @__PURE__ */ Object.freeze([(v) => typeof v === 'boolean', 'a boolean']);
+const BOUNDS_RADIUS_RULE = /* @__PURE__ */ Object.freeze([
+  (v) => v === null || (typeof v === 'number' && Number.isFinite(v) && v > 0),
+  'null or a number above 0',
+]);
 // A bad preset, blend or floorY throws, and a bad colour is reported by parseColorLinear().
 const SETTINGS = /* @__PURE__ */ (() => ({
   preset: ANYTHING, blend: ANYTHING, floorY: ANYTHING, colorStart: ANYTHING, colorEnd: ANYTHING, origin: VECTOR, spread: VECTOR, gravity: VECTOR,
   curlStrength: numberFrom(), speedMin: numberFrom(), speedMax: numberFrom(), drag: numberFrom(0), size: numberFrom(0.001), lifeMin: numberFrom(0.05),
   lifeMax: numberFrom(0.06), hdrGain: numberFrom(0.01), stretch: numberFrom(0), softness: numberFrom(0.01), opacity: numberFrom(0, 1),
   growOverLife: numberFrom(), twinkle: numberFrom(0, 1), depthFade: DEPTH_FADE_RULE, depthFadeDistance: numberFrom(0.001),
-  nearFadeStart: numberFrom(0), nearFadeEnd: numberFrom(0),
+  nearFadeStart: numberFrom(0), nearFadeEnd: numberFrom(0), frustumCull: BOOL_RULE, boundsRadius: BOUNDS_RADIUS_RULE,
 }))();
 const CREATE_SETTINGS = /* @__PURE__ */ (() => ({ ...SETTINGS, id: ANYTHING, count: ANYTHING, seed: ANYTHING, autoAttach: ANYTHING }))();
 const VALID_PRESETS = /* @__PURE__ */ (() => Object.keys(PARTICLE_PRESETS))();
@@ -945,6 +950,35 @@ function seedInitialParticles(count, state, seed) {
   return data;
 }
 
+function extractFxFrustumPlanes(vp, out, reversedZ = false) {
+  const wp = (i, a, b, c, d) => {
+    const iv = 1 / (Math.hypot(a, b, c) || 1), o = i * 4;
+    out[o] = a * iv; out[o + 1] = b * iv; out[o + 2] = c * iv; out[o + 3] = d * iv;
+  };
+  wp(0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12]);
+  wp(1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12]);
+  wp(2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13]);
+  wp(3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13]);
+  if (reversedZ) wp(4, vp[2], vp[6], vp[10], vp[14]);
+  else wp(4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14]);
+  wp(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);
+  return out;
+}
+
+function computeParticleBoundsRadius(state) {
+  if (Number.isFinite(state.boundsRadius) && state.boundsRadius > 0) return state.boundsRadius;
+  const spreadR = Math.hypot(state.spread[0], state.spread[1], state.spread[2]);
+  const drag = Math.max(0, state.drag);
+  const life = Math.max(0.06, state.lifeMax);
+  const tEff = drag > 1e-3 ? (1 - Math.exp(-drag * life)) / drag : life;
+  const velTravel = Math.max(Math.abs(state.speedMin), Math.abs(state.speedMax)) * tEff;
+  const gravMag = Math.hypot(state.gravity[0], state.gravity[1], state.gravity[2]);
+  const gravTravel = Math.min(0.5 * gravMag * life * life, drag > 1e-3 ? (gravMag / drag) * life : Infinity);
+  const curlTravel = Math.abs(state.curlStrength) * 0.5 * tEff;
+  const quadPad = state.size * (1 + Math.max(0, state.growOverLife)) * Math.max(1, state.stretch) * 2;
+  return Math.max(0.25, spreadR + velTravel + gravTravel + curlTravel + quadPad);
+}
+
 function checkWebGPUSupport(v) {
   return Boolean(
     v &&
@@ -983,7 +1017,7 @@ export function createParticleSystem(viewer, opts = {}) {
   }
   const seed = seedToU32(safeOpts.seed ?? nextParticleSysId * 1337);
 
-  const state = { paused: false, floorY: null };
+  const state = { paused: false, floorY: null, frustumCull: true, boundsRadius: null };
   const change = (patch, rules, where) => {
     const o = readOptions(patch, rules, where);
     // Validate all throwing fields before mutating any state so throwing calls leave state untouched.
@@ -1036,6 +1070,10 @@ export function createParticleSystem(viewer, opts = {}) {
   let sharedParticleBuf = null;
   let sharedAliveIndicesBuf = null;
   let sharedIndirectBuf = null;
+  let lastCulled = false;
+  let culledFrames = 0;
+  let drawnFrames = 0;
+  const frustumScratch = new Float32Array(24);
 
   /** Take passes off the renderer that got them, which need not be the one that a viewer draws with now. */
   const detach = (...ids) => {
@@ -1149,8 +1187,30 @@ export function createParticleSystem(viewer, opts = {}) {
 
         queue.writeBuffer(resources.renderUniformBuf, 0, renderStage);
       },
-      draw(pass, { resources }) {
+      draw(pass, ctx) {
+        const resources = ctx?.resources;
         if (disposed || !resources?.bindGroup) return;
+        // Conservative bounding-sphere frustum culling (22.05, 22.06): skip GPU draw when emitter bounds are off-screen.
+        if (state.frustumCull !== false) {
+          let planes = ctx?.frustumPlanes;
+          if (!(planes?.length >= 24) && ctx?.camera) {
+            const vp = ctx.camera.viewProjReversedZ ?? ctx.camera.viewProjGL;
+            if (vp?.length === 16) planes = extractFxFrustumPlanes(vp, frustumScratch, Boolean(ctx.camera.viewProjReversedZ));
+          }
+          if (planes?.length >= 24) {
+            const r = computeParticleBoundsRadius(state);
+            const cx = state.origin[0], cy = state.origin[1], cz = state.origin[2];
+            for (let i = 0; i < 24; i += 4) {
+              if (planes[i] * cx + planes[i + 1] * cy + planes[i + 2] * cz + planes[i + 3] < -r) {
+                culledFrames++;
+                lastCulled = true;
+                return;
+              }
+            }
+          }
+        }
+        drawnFrames++;
+        lastCulled = false;
         pass.setBindGroup(1, resources.bindGroup);
         if (typeof pass.drawIndirect === 'function' && sharedIndirectBuf) {
           pass.drawIndirect(sharedIndirectBuf, 0);
@@ -1388,7 +1448,10 @@ export function createParticleSystem(viewer, opts = {}) {
     updateOptions,
     pause,
     resume,
-    getState: () => ({ id: sysId, ...structuredClone(state), count, supported, attached, disposed, pendingBurst }),
+    getState: () => ({
+      id: sysId, ...structuredClone(state), count, supported, attached, disposed, pendingBurst,
+      culled: lastCulled, culledFrames, drawnFrames, effectiveBoundsRadius: computeParticleBoundsRadius(state),
+    }),
     dispose,
   };
 }

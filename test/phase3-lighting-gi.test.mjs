@@ -200,7 +200,6 @@ test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs,
       r.setDoF({ enabled: true, focusDistance: 8 }),
       r.setReflectionProbes([{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }]),
       r.setStyle({ mode: 'toon', bands: 3, outlineWidth: 2 }),
-      r.setPreSkin(true),
       r.setGI({ volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
     ]);
   } finally {
@@ -229,8 +228,11 @@ test('Phase 3 + 4A: Deferred v1.2+ hooks warn honestly with 0 wasted GPU allocs,
 
   assert.ok(taau && xegtao && fog && decals && area && dof && probes && style && ocean && preSkin && gi && pt);
   assert.equal(taau.mode, 'taau');
+  assert.ok(preSkin.pipeline, 'live PreSkinSystem compute pipeline created');
+  assert.equal(r.getTelemetry().preSkinning, true);
   // Verify fixed MotionVectorPass 2-buffer VertexInCol layout (@location 0..5 across vertexBuffer + extraBuffer)
-  const mvBuffers = preSkin.motionPass.pipeline.d.vertex.buffers;
+  const previewMotion = await r._ext.configure('preSkin', { preview: true });
+  const mvBuffers = previewMotion.motionPass.pipeline.d.vertex.buffers;
   assert.equal(mvBuffers.length, 2, 'MotionVectorPass binds both vertexBuffer and extraBuffer');
   assert.equal(mvBuffers[1].arrayStride, 12);
   assert.deepEqual(mvBuffers[1].attributes.map((a) => a.shaderLocation), [4, 5]);

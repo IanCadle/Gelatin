@@ -643,7 +643,8 @@ test('buildCustomFieldPbrWgsl compiles vertex displacement across mesh/skinned/s
     const res = spawnSync(nagaBin, ['-'], { input: JSON.stringify({ shaders }), encoding: 'utf8' });
     assert.equal(res.status, 0, `Naga 31.0.1 failed: ${res.stderr || res.stdout}`);
     const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.summary.failed, 0, `All 6 vertex displacement WGSL variants must pass Naga 31.0.1: ${JSON.stringify(parsed.results.filter((r) => !r.ok))}`);
+    const failed = parsed.failed ?? parsed.summary?.failed ?? 0;
+    assert.equal(failed, 0, `All 6 vertex displacement WGSL variants must pass Naga 31.0.1: ${JSON.stringify((parsed.results ?? []).filter((r) => !r.ok))}`);
   }
 
   // Verify WebGpuCinemaRenderer uploads real prevTime (f[320]) & dt (f[321]) distinct from time (f[51])

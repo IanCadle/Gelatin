@@ -11,7 +11,11 @@ export async function initWebGpuRenderer(ctx) {
       if (!adapter) return null;
       if (adapter.earlyErr) { earlyErr = adapter.earlyErr; return null; }
       try {
-        const device = await adapter.requestDevice(buildGpuDeviceDesc(adapter, Boolean(rendererOptions.forceBaseline)));
+        const desc = buildGpuDeviceDesc(adapter, Boolean(rendererOptions.forceBaseline));
+        if (rendererOptions.timestampQueries && !rendererOptions.forceBaseline && adapter.features?.has?.('timestamp-query')) {
+          desc.requiredFeatures = [...(desc.requiredFeatures ?? []), 'timestamp-query'];
+        }
+        const device = await adapter.requestDevice(desc);
         if (signal?.aborted) { try { device.destroy(); } catch { /* gone */ } return null; }
         return { adapter, device, ownsDevice: true };
       } catch (err) {

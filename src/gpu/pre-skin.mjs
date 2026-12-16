@@ -94,6 +94,39 @@ fn wSwayAt(p:vec3f,wf:f32,am:f32,fq:f32,sd:f32,tm:f32)->vec3f{
   return pUv-cUv;
 }`;
 
+const VB_PRESKIN = /* @__PURE__ */ Object.freeze([
+  Object.freeze({
+    arrayStride: 48, stepMode: 'vertex',
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },  // SkinnedOut.curPos.xyz
+      { shaderLocation: 1, offset: 16, format: 'float32x3' }, // SkinnedOut.curNorm.xyz
+    ],
+  }),
+  Object.freeze({
+    arrayStride: 48, stepMode: 'vertex',
+    attributes: [
+      { shaderLocation: 2, offset: 24, format: 'float32x2' }, // BaseVert.uv
+      { shaderLocation: 3, offset: 32, format: 'float32x4' }, // BaseVert.attr
+    ],
+  }),
+  Object.freeze({
+    arrayStride: 16, stepMode: 'vertex',
+    attributes: [
+      { shaderLocation: 4, offset: 0, format: 'unorm8x4' },   // vCol
+      { shaderLocation: 5, offset: 4, format: 'float32x2' },  // uv1
+      { shaderLocation: 6, offset: 12, format: 'snorm8x4' },  // tangent
+    ],
+  }),
+]);
+
+const SKIN_TO_BASE_PIPE = {
+  pSO: 'pO', pSOCW: 'pOCW', pSC: 'pC', pSD: 'pD', pSCCW: 'pCCW', pSDCW: 'pDCW',
+  pSTr: 'pTr', pSTrCW: 'pTrCW', pSTrDS: 'pTrDS', pSTrDSCW: 'pTrDSCW',
+  shSO: 'shO', shSOCW: 'shOCW', shSC: 'shC', shSD: 'shD',
+  pkS: 'pk', pkSCW: 'pkCW', pkSC: 'pkC',
+  gSB: 'gB', gSBCW: 'gBCW', gSF: 'gF', gSFCW: 'gFCW',
+};
+
 /**
  * Manages once-per-frame GPU compute pre-skinning buffers and previous-frame joint / instance history
  * for zero-redundancy skinning and exact rg16float raster motion vectors.
@@ -103,6 +136,7 @@ export class PreSkinSystem {
     this.device = device;
     const C = GPUShaderStage.COMPUTE;
     this.bgl = device.createBindGroupLayout({
+      label: 'pre-skin-bgl',
       entries: [
         { binding: 0, visibility: C, buffer: { type: 'uniform' } },
         { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
@@ -114,8 +148,9 @@ export class PreSkinSystem {
       ],
     });
     this.pipeline = device.createComputePipeline({
+      label: 'pre-skin-pipe',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.bgl] }),
-      compute: { module: device.createShaderModule({ code: PRE_SKIN_WGSL }), entryPoint: 'cs_pre_skin' },
+      compute: { module: device.createShaderModule({ label: 'pre-skin-wgsl', code: PRE_SKIN_WGSL }), entryPoint: 'cs_pre_skin' },
     });
     this.outBuf = null;
     this.outCapacity = 0;
@@ -123,10 +158,17 @@ export class PreSkinSystem {
     this.prevJointBytes = 0;
     this.prevInstanceBuf = null;
     this.prevInstanceBytes = 0;
-    this.paramsBuf = device.createBuffer({ size: 256 * 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.paramsBuf = device.createBuffer({ label: 'pre-skin-params', size: 256 * 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.paramsCap = 32;
     this.hasHistory = false;
     this.dispatchedVerts = 0;
+    this.dispatchCount = 0;
+    this.preSkinnedDraws = 0;
+    this._slotAb = new ArrayBuffer(PRE_SKIN_UNIFORM_BYTES);
+    this._slotF = new Float32Array(this._slotAb);
+    this._slotU = new Uint32Array(this._slotAb);
+    this._drawPipes = new Map();
+    this._pipesRef = null;
   }
 
   ensureOutBuffer(totalVerts) {
@@ -135,10 +177,62 @@ export class PreSkinSystem {
     this.outBuf?.destroy();
     this.outCapacity = Math.max(need, this.outCapacity * 2);
     this.outBuf = this.device.createBuffer({
+      label: 'pre-skin-out-verts',
       size: this.outCapacity * 48, // 3 x vec4f = 48 B/vert (curPos, curNorm, prevPos)
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC,
     });
     return this.outBuf;
+  }
+
+  /** Build/cache a render pipeline consuming pre-skinned `outBuf` (slot 0) + static UV/extra buffers (slots 1, 2) without re-skinning! */
+  getDrawPipeline(pipes, pipeKey, rttFormat = null) {
+    const baseKey = SKIN_TO_BASE_PIPE[pipeKey];
+    if (!baseKey || !pipes?.described?.[baseKey]) return null;
+    if (pipes !== this._pipesRef) { this._pipesRef = pipes; this._drawPipes.clear(); }
+    const cacheKey = `${baseKey}:${rttFormat ?? ''}:${pipes.traits}`;
+    let p = this._drawPipes.get(cacheKey);
+    if (p) return p;
+    const baseDesc = pipes.described[baseKey]();
+    const desc = {
+      ...baseDesc,
+      label: `preskin:${baseKey}`,
+      vertex: { ...baseDesc.vertex, buffers: VB_PRESKIN },
+      ...(rttFormat && baseDesc.fragment ? { fragment: { ...baseDesc.fragment, targets: [{ format: rttFormat }] }, multisample: { count: 1 } } : {}),
+    };
+    p = this.device.createRenderPipeline(desc);
+    this._drawPipes.set(cacheKey, p);
+    return p;
+  }
+
+  /** Draw a skinned item using pre-skinned `outBuf` vertices (zero vertex-stage skinning across shadow/main/pick!). */
+  drawItem(pass, it, world, pipes, miBg, rttFormat = null) {
+    if (!this.outBuf || !it.sk || it.uniforms) return -1;
+    const pipeNames = it.back ? [it.back, it.pipe] : [it.pipe];
+    const madePipes = [];
+    for (let i = 0; i < pipeNames.length; i++) {
+      const mp = this.getDrawPipeline(pipes, pipeNames[i], rttFormat);
+      if (!mp) return -1;
+      madePipes.push(mp);
+    }
+    const recs = it.r?.group && !it.r.group.single ? it.r.group.records : [it.r];
+    const fmt = it.mesh.indexFormat ?? 'uint32';
+    pass.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt);
+    pass.setBindGroup(1, miBg);
+    pass.setVertexBuffer(1, world.vertexBuffer, it.mesh.baseVertex * 48);
+    pass.setVertexBuffer(2, world.extraBuffer, it.mesh.baseVertex * 16);
+    let calls = 0;
+    for (let pIdx = 0; pIdx < madePipes.length; pIdx++) {
+      pass.setPipeline(madePipes[pIdx]);
+      for (let i = 0; i < recs.length; i++) {
+        const rec = recs[i];
+        if (rec.preSkinOffset == null || rec.slot < 0) continue;
+        pass.setVertexBuffer(0, this.outBuf, rec.preSkinOffset * 48);
+        pass.drawIndexed(it.mesh.count, 1, it.mesh.firstIndex, 0, rec.slot);
+        calls++;
+      }
+    }
+    this.preSkinnedDraws += calls;
+    return calls;
   }
 
   /** Snapshot current joint & instance buffers at end of frame so next frame has exact previous transforms. */
@@ -147,7 +241,7 @@ export class PreSkinSystem {
       if (!this.prevJointBuf || this.prevJointBytes < jointBuf.size) {
         this.prevJointBuf?.destroy();
         this.prevJointBytes = jointBuf.size;
-        this.prevJointBuf = this.device.createBuffer({ size: jointBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.prevJointBuf = this.device.createBuffer({ label: 'pre-skin-prev-joints', size: jointBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       }
       enc.copyBufferToBuffer(jointBuf, 0, this.prevJointBuf, 0, jointBuf.size);
     }
@@ -155,7 +249,7 @@ export class PreSkinSystem {
       if (!this.prevInstanceBuf || this.prevInstanceBytes < instanceBuf.size) {
         this.prevInstanceBuf?.destroy();
         this.prevInstanceBytes = instanceBuf.size;
-        this.prevInstanceBuf = this.device.createBuffer({ size: instanceBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        this.prevInstanceBuf = this.device.createBuffer({ label: 'pre-skin-prev-inst', size: instanceBuf.size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       }
       enc.copyBufferToBuffer(instanceBuf, 0, this.prevInstanceBuf, 0, instanceBuf.size);
     }
@@ -163,7 +257,7 @@ export class PreSkinSystem {
   }
 
   /** Dispatch once-per-frame pre-skinning compute pass for all active skinned records in `world`. */
-  dispatch(enc, world) {
+  dispatch(enc, world, tsWrites = null) {
     const skinned = world?.skinned;
     if (!skinned?.length || !world.skinBuffer || !world.joints?.buffer) { this.dispatchedVerts = 0; return 0; }
     let totalVerts = 0;
@@ -172,25 +266,32 @@ export class PreSkinSystem {
     if (skinned.length > this.paramsCap) {
       this.paramsBuf.destroy();
       this.paramsCap = Math.max(skinned.length, this.paramsCap * 2);
-      this.paramsBuf = this.device.createBuffer({ size: this.paramsCap * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.paramsBuf = this.device.createBuffer({ label: 'pre-skin-params', size: this.paramsCap * 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     }
     const d = this.device, morphBuf = world.morphBuffer ?? world.joints.buffer;
     const prevJ = this.prevJointBuf ?? world.joints.buffer;
     const hasPrev = this.hasHistory && Boolean(this.prevJointBuf) ? 1 : 0;
-    const pass = enc.beginComputePass();
+    const pass = enc.beginComputePass({ label: 'pre-skin-compute', ...(tsWrites ?? {}) });
     pass.setPipeline(this.pipeline);
     let outBase = 0;
-    const slotAb = new ArrayBuffer(PRE_SKIN_UNIFORM_BYTES);
-    const slotF = new Float32Array(slotAb), slotU = new Uint32Array(slotAb);
+    const slotAb = this._slotAb, slotF = this._slotF, slotU = this._slotU;
     for (let i = 0; i < skinned.length; i++) {
       const r = skinned[i], vc = r.mesh.vertices;
-      const metaOff = (r.morphSlot * 256) / 4;
-      slotF.set(world.morphMeta.f32.subarray(metaOff, metaOff + 8), 0);
-      slotU.set(world.morphMeta.u32.subarray(metaOff + 8, metaOff + 16), 8);
-      slotU[16] = vc; slotU[17] = r.mesh.baseVertex; slotU[18] = world.morphMeta.u32[metaOff + 16] ?? 0; slotU[19] = r.mesh.morphAt ?? 0;
+      if (r.morphSlot >= 0) {
+        const metaOff = (r.morphSlot * 256) / 4;
+        slotF.set(world.morphMeta.f32.subarray(metaOff, metaOff + 8), 0);
+        slotU.set(world.morphMeta.u32.subarray(metaOff + 8, metaOff + 16), 8);
+        slotU[18] = world.morphMeta.u32[metaOff + 16] ?? 0;
+      } else {
+        slotU.fill(0, 0, 16);
+        slotU[18] = 0;
+      }
+      slotU[16] = vc; slotU[17] = r.mesh.baseVertex; slotU[19] = r.mesh.morphAt ?? 0;
       slotU[20] = outBase; slotU[21] = r.skin.joints; slotU[22] = hasPrev; slotU[23] = 0;
       d.queue.writeBuffer(this.paramsBuf, i * 256, slotAb);
-      const jOff = r.skin.at * 256, jSize = r.skin.joints * 64;
+      const jOff = r.skin.at * 256, jSize = Math.max(64, r.skin.joints * 64);
+      const prevOff = (jOff + jSize <= prevJ.size) ? jOff : 0;
+      const prevSize = Math.max(64, Math.min(jSize, prevJ.size - prevOff));
       const bg = d.createBindGroup({
         layout: this.bgl,
         entries: [
@@ -198,7 +299,7 @@ export class PreSkinSystem {
           { binding: 1, resource: { buffer: world.vertexBuffer } },
           { binding: 2, resource: { buffer: world.skinBuffer } },
           { binding: 3, resource: { buffer: world.joints.buffer, offset: jOff, size: jSize } },
-          { binding: 4, resource: { buffer: prevJ, offset: Math.min(jOff, Math.max(0, prevJ.size - jSize)), size: Math.min(jSize, prevJ.size) } },
+          { binding: 4, resource: { buffer: prevJ, offset: prevOff, size: prevSize } },
           { binding: 5, resource: { buffer: morphBuf } },
           { binding: 6, resource: { buffer: this.outBuf } },
         ],
@@ -210,6 +311,7 @@ export class PreSkinSystem {
     }
     pass.end();
     this.dispatchedVerts = totalVerts;
+    this.dispatchCount++;
     return skinned.length;
   }
 
@@ -217,6 +319,7 @@ export class PreSkinSystem {
     for (const b of [this.outBuf, this.prevJointBuf, this.prevInstanceBuf, this.paramsBuf]) {
       try { b?.destroy(); } catch { /* gone with device */ }
     }
+    this._drawPipes.clear();
     this.outBuf = this.prevJointBuf = this.prevInstanceBuf = this.paramsBuf = null;
   }
 }
@@ -272,10 +375,11 @@ export class MotionVectorPass {
     p.setBindGroup(1, bg1);
     p.setVertexBuffer(0, world.vertexBuffer);
     p.setVertexBuffer(1, world.extraBuffer);
-    p.setIndexBuffer(world.indexBuffer, 'uint32');
-    let calls = 0;
+    let calls = 0, curFmt = null;
     for (const it of world.lists.main) {
       if (!it.n || it.sk || it.pipe === 'pLine' || it.pipe === 'pLineStrip') continue;
+      const fmt = it.mesh.indexFormat ?? 'uint32';
+      if (fmt !== curFmt) { curFmt = fmt; p.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
       p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
       calls++;
     }

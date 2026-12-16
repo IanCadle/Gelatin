@@ -69,7 +69,8 @@ export function makeDevice(o = {}) {
       const shape = st.pipeline?.d?.primitive;
       if (k.startsWith('drawIndexed') && ib && shape?.topology?.endsWith('strip') && shape.stripIndexFormat !== ib.format) err(`${k}: a ${shape.topology} pipeline has strip index format ${shape.stripIndexFormat}, the indices are ${ib.format}`);
       st.pipeline?.d?.vertex?.buffers?.forEach((_, i) => { if (!st.vertexBuffers[i]) err(`${k}: no vertex buffer in slot ${i}`); });
-      if (k === 'drawIndexed' && ib && ((a[2] ?? 0) + a[0]) * 4 > ib.buffer.size) err(`drawIndexed reads past the index buffer`);
+      const ibStride = ib?.format === 'uint16' ? 2 : 4;
+      if (k === 'drawIndexed' && ib && ((a[2] ?? 0) + a[0]) * ibStride > ib.buffer.size) err(`drawIndexed reads past the index buffer`);
       log.calls.push({ kind: k, args: a, pass: desc, pipeline: st.pipeline, groups: [...st.groups], vertexBuffers: [...st.vertexBuffers], indexBuffer: ib });
       if (a[0]?.kind === 'buffer') cmd.used.add(a[0]);
     };

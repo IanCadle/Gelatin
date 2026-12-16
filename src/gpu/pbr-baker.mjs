@@ -107,7 +107,8 @@ struct FqOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @vertex fn vs_ext_norm(@builtin(vertex_index)v:u32)->FqOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return FqOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
 @fragment fn fs_ext_norm(i:FqOut)->@location(0)vec4f{let n=textureSampleLevel(sT,sp,i.uv,0.0);return vec4f(n.xy,0.0,1.0);}`;
 
-// 16x16 workgroup 4-mip Albedo downsampler (<= 4 storage textures, 4 KB var<workgroup> <= 16 KB, linear-space filtering -> sRGB encode).
+// 16x16 workgroup 4-mip Albedo downsampler (<= 4 storage textures, 4 KB var<workgroup> <= 16 KB, linear-space filtering -> sRGB encode,
+// plus Castano alpha-coverage preservation & premultiplied-alpha RGB weighting for cutout foliage when u.p0 > 0u (`18.07`)).
 export const MIP_ALBEDO_WG_WGSL = `struct MP{srcW:u32,mips:u32,p0:u32,p1:u32};
 @group(0)@binding(0)var<uniform>u:MP;
 @group(0)@binding(1)var srcTex:texture_2d<f32>;
@@ -119,31 +120,40 @@ var<workgroup>tile:array<vec4f,256>;
 fn lin2srgb(c:vec3f)->vec3f{let x=clamp(c,vec3f(0.0),vec3f(1.0));return select(1.055*pow(max(x,vec3f(1e-6)),vec3f(1.0/2.4))-0.055,x*12.92,x<=vec3f(0.0031308));}
 fn srgb2lin(c:vec3f)->vec3f{let x=clamp(c,vec3f(0.0),vec3f(1.0));return select(pow((x+0.055)/1.055,vec3f(2.4)),x/12.92,x<=vec3f(0.04045));}
 fn loadLin(p:vec2i,mx:vec2i)->vec4f{let s=textureLoad(srcTex,min(p,mx),0);return vec4f(srgb2lin(s.rgb),s.a);}
+fn combAlb(a:vec4f,b:vec4f,c:vec4f,d:vec4f)->vec4f{
+  if(u.p0==0u){return(a+b+c+d)*0.25;}
+  let wa=a.a+b.a+c.a+d.a;
+  let rgb=select((a.rgb+b.rgb+c.rgb+d.rgb)*0.25,(a.rgb*a.a+b.rgb*b.a+c.rgb*c.a+d.rgb*d.a)/max(wa,1e-4),wa>1e-4);
+  let avgA=wa*0.25;let cut=f32(u.p0)*0.001;
+  let cov=(select(0.0,1.0,a.a>=cut)+select(0.0,1.0,b.a>=cut)+select(0.0,1.0,c.a>=cut)+select(0.0,1.0,d.a>=cut))*0.25;
+  let outA=select(avgA,clamp(max(avgA*1.18,mix(avgA,cov,0.55)),0.0,1.0),avgA>0.001&&avgA<0.999);
+  return vec4f(rgb,outA);
+}
 @compute @workgroup_size(16,16,1)fn cs_mip_albedo_wg(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lid:vec3u,@builtin(workgroup_id)wid:vec3u){
   let mx=vec2i(i32(max(u.srcW,1u))-1);
   let b=vec2i(gid.xy)*2;
-  let avg=(loadLin(b,mx)+loadLin(b+vec2i(1,0),mx)+loadLin(b+vec2i(0,1),mx)+loadLin(b+vec2i(1,1),mx))*0.25;
+  let avg=combAlb(loadLin(b,mx),loadLin(b+vec2i(1,0),mx),loadLin(b+vec2i(0,1),mx),loadLin(b+vec2i(1,1),mx));
   let idx=lid.y*16u+lid.x;tile[idx]=avg;
   let w0=max(1u,u.srcW>>1u);
   if(gid.x<w0&&gid.y<w0){textureStore(dst0,vec2i(gid.xy),vec4f(lin2srgb(avg.rgb),avg.a));}
   if(u.mips<2u){return;}
   workgroupBarrier();
   if((lid.x&1u)==0u&&(lid.y&1u)==0u){
-    let v=(tile[idx]+tile[idx+1u]+tile[idx+16u]+tile[idx+17u])*0.25;tile[idx]=v;
+    let v=combAlb(tile[idx],tile[idx+1u],tile[idx+16u],tile[idx+17u]);tile[idx]=v;
     let p1=vec2u(wid.xy*8u+(lid.xy>>vec2u(1u)));let w1=max(1u,u.srcW>>2u);
     if(p1.x<w1&&p1.y<w1){textureStore(dst1,vec2i(p1),vec4f(lin2srgb(v.rgb),v.a));}
   }
   if(u.mips<3u){return;}
   workgroupBarrier();
   if((lid.x&3u)==0u&&(lid.y&3u)==0u){
-    let v=(tile[idx]+tile[idx+2u]+tile[idx+32u]+tile[idx+34u])*0.25;tile[idx]=v;
+    let v=combAlb(tile[idx],tile[idx+2u],tile[idx+32u],tile[idx+34u]);tile[idx]=v;
     let p2=vec2u(wid.xy*4u+(lid.xy>>vec2u(2u)));let w2=max(1u,u.srcW>>3u);
     if(p2.x<w2&&p2.y<w2){textureStore(dst2,vec2i(p2),vec4f(lin2srgb(v.rgb),v.a));}
   }
   if(u.mips<4u){return;}
   workgroupBarrier();
   if((lid.x&7u)==0u&&(lid.y&7u)==0u){
-    let v=(tile[idx]+tile[idx+4u]+tile[idx+64u]+tile[idx+68u])*0.25;
+    let v=combAlb(tile[idx],tile[idx+4u],tile[idx+64u],tile[idx+68u]);
     let p3=vec2u(wid.xy*2u+(lid.xy>>vec2u(3u)));let w3=max(1u,u.srcW>>4u);
     if(p3.x<w3&&p3.y<w3){textureStore(dst3,vec2i(p3),vec4f(lin2srgb(v.rgb),v.a));}
   }
@@ -240,26 +250,27 @@ const v2d = (t, l, m, extra) => t.createView({ dimension: '2d', baseArrayLayer: 
 const arrV = (t, l, m) => t.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: l, baseMipLevel: 0, mipLevelCount: m });
 const srgbArrV = (t, l, m) => t.createView({ dimension: '2d-array', format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING, baseArrayLayer: 0, arrayLayerCount: l, baseMipLevel: 0, mipLevelCount: m });
 
-function buildMipUniBuf(device, size, mips) {
+function buildMipUniBuf(device, size, mips, alphaCutoffQ = 0) {
   const passes = Math.max(1, Math.ceil((mips - 1) / 4));
   const ab = new ArrayBuffer(passes * 256);
+  const cq = Math.max(0, Math.min(999, alphaCutoffQ | 0));
   for (let p = 0; p < passes; p++) {
     const startMip = p * 4;
     const count = Math.min(4, mips - 1 - startMip);
-    new Uint32Array(ab, p * 256, 4).set([Math.max(1, size >> startMip), count, 0, 0]);
+    new Uint32Array(ab, p * 256, 4).set([Math.max(1, size >> startMip), count, cq, 0]);
   }
-  const b = device.createBuffer({ size: ab.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const b = device.createBuffer({ label: 'pbr-mip-uniforms', size: ab.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(b, 0, ab);
   return b;
 }
 
-/** Run 4-mip workgroup chain for albedo (sRGB-aware), 4-mip workgroup vMF chain for ORM, and fragment render passes for rg8unorm normals. */
-function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [] }) {
+/** Run 4-mip workgroup chain for albedo (sRGB-aware + cutout alpha coverage), 4-mip workgroup vMF chain for ORM, and fragment render passes for rg8unorm normals. */
+function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayers = [], normalLayers = [], ormLayers = [], cutUniBuf = null }) {
   if (mips <= 1) return;
   // 1. Normal mip chain via fragment RENDER_ATTACHMENT passes (100% WebGPU 1.0 legal for rg8unorm!)
   for (const [tex, layer] of normalLayers) {
     for (let m = 1; m < mips; m++) {
-      const rp = encoder.beginRenderPass({ colorAttachments: [{ view: v2d(tex, layer, m), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
+      const rp = encoder.beginRenderPass({ label: 'pbr-mip-normal', colorAttachments: [{ view: v2d(tex, layer, m), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
       rp.setPipeline(ctx.mipNormPipe);
       rp.setBindGroup(0, device.createBindGroup({ layout: ctx.mipNormBgl, entries: [{ binding: 0, resource: v2d(tex, layer, m - 1) }] }));
       rp.draw(3);
@@ -267,23 +278,22 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
     }
   }
   const passes = Math.ceil((mips - 1) / 4);
-  // 2. Albedo 4-mip workgroup downsampler (linear filtering -> sRGB encode)
+  // 2. Albedo 4-mip workgroup downsampler (linear filtering -> sRGB encode; cutout alpha coverage via cutUniBuf when flagged)
   if (albedoLayers.length) {
     for (let p = 0; p < passes; p++) {
       const startMip = p * 4;
       const srcW = Math.max(1, size >> startMip);
-      const count = Math.min(4, mips - 1 - startMip);
       const wg = Math.ceil(Math.max(1, srcW >> 1) / 16);
-      const cp = encoder.beginComputePass();
+      const cp = encoder.beginComputePass({ label: 'pbr-mip-albedo' });
       cp.setPipeline(ctx.mipAlbPipe);
-      for (const [tex, layer] of albedoLayers) {
+      for (const [tex, layer, isCutout] of albedoLayers) {
         const dst = (k) => (startMip + 1 + k < mips
           ? v2d(tex, layer, startMip + 1 + k, { format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING })
           : ctx.dummyViews[k - 1]);
         cp.setBindGroup(0, device.createBindGroup({
           layout: ctx.mipAlbBgl,
           entries: [
-            { binding: 0, resource: { buffer: uniBuf, offset: p * 256, size: 16 } },
+            { binding: 0, resource: { buffer: (isCutout && cutUniBuf) ? cutUniBuf : uniBuf, offset: p * 256, size: 16 } },
             { binding: 1, resource: v2d(tex, layer, startMip, { format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }) },
             { binding: 2, resource: dst(0) },
             { binding: 3, resource: dst(1) },
@@ -301,9 +311,8 @@ function runPbrMipChains(device, encoder, ctx, uniBuf, size, mips, { albedoLayer
     for (let p = 0; p < passes; p++) {
       const startMip = p * 4;
       const srcW = Math.max(1, size >> startMip);
-      const count = Math.min(4, mips - 1 - startMip);
       const wg = Math.ceil(Math.max(1, srcW >> 1) / 16);
-      const cp = encoder.beginComputePass();
+      const cp = encoder.beginComputePass({ label: 'pbr-mip-orm-vmf' });
       cp.setPipeline(ctx.mipOrmPipe);
       for (const [ormTex, normTex, layer] of ormLayers) {
         const dst = (k) => (startMip + 1 + k < mips ? v2d(ormTex, layer, startMip + 1 + k) : ctx.dummyViews[k - 1]);
@@ -682,6 +691,67 @@ function upTex2D(device, src, temps, cache) {
   return null;
 }
 
+/** Collect valid compressed block mip descriptors for a native GPU block-compressed texture source. */
+function collectCompressedMips(src, maxMips) {
+  const { bw, bh, bpb } = blockInfo(src.gpuFormat);
+  const w0 = Math.max(bw, Math.ceil(src.width / bw) * bw);
+  const h0 = Math.max(bh, Math.ceil(src.height / bh) * bh);
+  const validMips = [];
+  for (let level = 0; level < Math.min(src.mipLevels.length, maxMips); level++) {
+    const ml = src.mipLevels[level];
+    if (!ml) break;
+    const data = ml.data ?? ml;
+    const mipW = Math.max(1, ml.width ?? (w0 >> level));
+    const mipH = Math.max(1, ml.height ?? (h0 >> level));
+    const copyW = Math.max(bw, Math.ceil(mipW / bw) * bw);
+    const copyH = Math.max(bh, Math.ceil(mipH / bh) * bh);
+    const bytesPerRow = (copyW / bw) * bpb;
+    const rowsPerImage = copyH / bh;
+    if (!(data?.byteLength >= bytesPerRow * rowsPerImage)) break;
+    validMips.push({ level, copyW, copyH, bytesPerRow, rowsPerImage, data });
+  }
+  return validMips;
+}
+
+/** Check if every spec supplying a channel can stay natively GPU block-compressed in a shared 2D texture array (`18.01–18.08`). */
+function detectNativeCompressedArray(device, specs, sourcesFn, size, maxMips) {
+  let fmt = null, minMips = maxMips, count = 0;
+  for (const s of specs) {
+    for (const src of sourcesFn(s)) {
+      if (!src) continue;
+      if (!src.compressed || !src.gpuFormat || !Array.isArray(src.mipLevels) || !src.mipLevels.length) return null;
+      const feat = COMPRESSED_FORMAT_FEATURE[src.gpuFormat];
+      if (!feat || !device.features?.has?.(feat)) return null;
+      const { bw, bh } = blockInfo(src.gpuFormat);
+      const w0 = Math.max(bw, Math.ceil(src.width / bw) * bw);
+      const h0 = Math.max(bh, Math.ceil(src.height / bh) * bh);
+      if (w0 !== size || h0 !== size) return null;
+      const valid = collectCompressedMips(src, maxMips);
+      if (!valid.length) return null;
+      if (fmt === null) fmt = src.gpuFormat;
+      else if (fmt !== src.gpuFormat) return null;
+      if (valid.length < minMips) minMips = valid.length;
+      count++;
+    }
+  }
+  return count > 0 && fmt ? { format: fmt, mipCount: Math.max(1, minMips) } : null;
+}
+
+/** Write compressed block mips directly into layer `layer` of a native compressed 2D array texture (zero staging texture!). */
+function writeCompressedArrayLayer(device, arrTex, layer, src, maxMips) {
+  if (!src?.compressed || !src.mipLevels?.length) return false;
+  const mips = collectCompressedMips(src, maxMips);
+  for (const m of mips) {
+    device.queue.writeTexture(
+      { texture: arrTex, mipLevel: m.level, origin: [0, 0, layer] },
+      m.data,
+      { bytesPerRow: m.bytesPerRow, rowsPerImage: m.rowsPerImage },
+      [m.copyW, m.copyH, 1],
+    );
+  }
+  return mips.length > 0;
+}
+
 export function createExternalMaterialArrays(device, baker, extSpecs, opts = {}) {
   const maxDim = Math.min(PBR_MAX_TEX_SIZE, device.limits?.maxTextureDimension2D ?? PBR_MAX_TEX_SIZE);
   const maxLayers = opts.maxLayers ?? device.limits?.maxTextureArrayLayers ?? 256;
@@ -689,7 +759,8 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const baseCount = includeBase ? baker.layerCount : 0;
   const cache = opts.decodedCache ?? null;
 
-  const size = Math.max(64, Math.min(maxDim, opts.size | 0));
+  const anyComp = extSpecs.some((s) => s && [s.baseColor, s.emissive, s.normal, s.mr].some((src) => src?.compressed && src?.gpuFormat));
+  const size = Math.max(anyComp ? 4 : 16, Math.min(maxDim, opts.size | 0));
   const mipCount = Math.floor(Math.log2(size)) + 1;
 
   const neededExt = extSpecs.reduce((a, s) => a + (s.size ?? (s.hasEmissive || s.hasAux ? 2 : 1)), 0);
@@ -700,93 +771,144 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     totalLayers = maxLayers;
   }
 
-  const albedoArray = mkAlbedoArr(device, size, totalLayers, mipCount);
-  const normalArray = mkNormalArr(device, size, totalLayers, mipCount);
-  const ormArray = mkOrmArr(device, size, totalLayers, mipCount);
-  const ctx = getExtCtx(device, baker), wg0 = Math.ceil(size / 8);
+  // Native GPU block-compressed 2D texture array fast paths (BC7/BC5/BC3/BC1/ETC2/ASTC) when !includeBase (`P0-1`, `18.01–18.08`).
+  const compAlb = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], size, mipCount) : null;
+  const compNrm = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.normal], size, mipCount) : null;
+  const compOrm = !includeBase && extSpecs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick)
+    ? detectNativeCompressedArray(device, extSpecs, (s) => [s.mr], size, mipCount)
+    : null;
+
+  const COMP_USAGE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const albedoArray = compAlb
+    ? device.createTexture({ label: `ext-albedo-array-${compAlb.format}`, size: [size, size, totalLayers], mipLevelCount: compAlb.mipCount, format: compAlb.format, usage: COMP_USAGE })
+    : mkAlbedoArr(device, size, totalLayers, mipCount);
+  const normalArray = compNrm
+    ? device.createTexture({ label: `ext-normal-array-${compNrm.format}`, size: [size, size, totalLayers], mipLevelCount: compNrm.mipCount, format: compNrm.format, usage: COMP_USAGE })
+    : mkNormalArr(device, size, totalLayers, mipCount);
+  const ormArray = compOrm
+    ? device.createTexture({ label: `ext-orm-array-${compOrm.format}`, size: [size, size, totalLayers], mipLevelCount: compOrm.mipCount, format: compOrm.format, usage: COMP_USAGE })
+    : mkOrmArr(device, size, totalLayers, mipCount);
+
+  const needUncompCtx = Boolean(!compAlb || !compNrm || !compOrm || includeBase);
+  const ctx = needUncompCtx ? getExtCtx(device, baker) : null;
+  const wg0 = Math.ceil(size / 8);
 
   const UNIF = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
-  const ud = new ArrayBuffer(EXT_FLAGS.length * 256);
-  for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([size, EXT_FLAGS[i]]);
-  const uniBuf = device.createBuffer({ size: ud.byteLength, usage: UNIF });
-  device.queue.writeBuffer(uniBuf, 0, ud);
+  let uniBuf = null;
+  if (needUncompCtx) {
+    const ud = new ArrayBuffer(EXT_FLAGS.length * 256);
+    for (let i = 0; i < EXT_FLAGS.length; i++) new Uint32Array(ud, i * 256, 2).set([size, EXT_FLAGS[i]]);
+    uniBuf = device.createBuffer({ label: 'ext-pack-uniforms', size: ud.byteLength, usage: UNIF });
+    device.queue.writeBuffer(uniBuf, 0, ud);
+  }
 
-  let ownMipBuf = null;
+  let ownMipBuf = null, cutMipBuf = null;
   let mipBuf = baker._mipUniformBuf;
-  if (!mipBuf || size !== baker.size) {
+  if (needUncompCtx && (!mipBuf || size !== baker.size)) {
     ownMipBuf = buildMipUniBuf(device, size, mipCount);
     mipBuf = ownMipBuf;
   }
+  const ensureCutMipBuf = (cutoff) => {
+    if (cutMipBuf) return cutMipBuf;
+    cutMipBuf = buildMipUniBuf(device, size, mipCount, Math.round(Math.max(0.05, Math.min(0.95, cutoff || 0.5)) * 1000));
+    return cutMipBuf;
+  };
 
-  const runSpecs = (enc, specs, temps) => {
+  /** Upload one material spec directly (native compressed writeTexture or streamed staging pass that destroys its temps immediately!). */
+  const uploadOneSpec = (s) => {
+    if (!s || s.baseLayer >= totalLayers) return;
+    if (compAlb) {
+      if (s.baseColor) writeCompressedArrayLayer(device, albedoArray, s.baseLayer, s.baseColor, compAlb.mipCount);
+      if (s.hasEmissive && s.emissive && s.baseLayer + 1 < totalLayers) {
+        writeCompressedArrayLayer(device, albedoArray, s.baseLayer + 1, s.emissive, compAlb.mipCount);
+      }
+    }
+    if (compNrm && s.normal) writeCompressedArrayLayer(device, normalArray, s.baseLayer, s.normal, compNrm.mipCount);
+    if (compOrm && s.mr) writeCompressedArrayLayer(device, ormArray, s.baseLayer, s.mr, compOrm.mipCount);
+    if (compAlb && compNrm && compOrm) return;
+
+    const enc = device.createCommandEncoder({ label: 'ext-mat-upload' });
+    const temps = [];
     const albM = [], nrmM = [], ormM = [];
-    const p = enc.beginComputePass();
-    p.setPipeline(ctx.pipeline);
-    const pk = (slot, a, b, c, dst, l, isAlbedo) => {
-      p.setBindGroup(0, device.createBindGroup({
-        layout: ctx.bgl,
-        entries: [
-          { binding: 0, resource: { buffer: uniBuf, offset: slot * 256, size: 16 } },
-          { binding: 1, resource: a },
-          { binding: 2, resource: b },
-          { binding: 3, resource: ctx.sampler },
-          { binding: 4, resource: v2d(dst, l, 0, isAlbedo ? { format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING } : undefined) },
-          { binding: 5, resource: c },
-        ],
-      }));
-      p.dispatchWorkgroups(wg0, wg0, 1);
-    };
     const normJobs = [];
-    for (const s of specs) {
-      if (s.baseLayer >= totalLayers) continue;
-      const aT = upTex2D(device, s.baseColor, temps, cache);
-      const nT = upTex2D(device, s.normal, temps, cache);
-      const mT = upTex2D(device, s.mr, temps, cache);
-      const oT = upTex2D(device, s.occ, temps, cache);
-      const tT = upTex2D(device, s.trans, temps, cache);
-      // sRGB input stored raw into sRGB-viewed albedoArray (slot 0); linear input OR hardware-decoded sRGB input encoded via linearToSrgb (slot 1).
-      const albEncodeLin = Boolean(aT && (s.baseColor?.srgb === false || aT.hardwareSrgb));
-      pk(albEncodeLin ? 1 : 0, aT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer, true);
-      albM.push([albedoArray, s.baseLayer]);
-      // Skip unused ORM/normal pack & mip passes when absent (shader already skips via flags 64/128 -> ~5x faster live setTexture P-21!).
-      if (mT || oT || tT) {
-        pk(2 + (oT ? 1 : 0) + (tT ? 2 : 0), mT?.view ?? ctx.wV, oT?.view ?? ctx.wV, tT?.view ?? ctx.wV, ormArray, s.baseLayer, false);
-        normJobs.push([nT?.view ?? ctx.nV, s.baseLayer]);
-        nrmM.push([normalArray, s.baseLayer]);
-        ormM.push([ormArray, normalArray, s.baseLayer]);
-      } else if (nT) {
+    const aT = !compAlb ? upTex2D(device, s.baseColor, temps, cache) : null;
+    const nT = !compNrm ? upTex2D(device, s.normal, temps, cache) : null;
+    const mT = !compOrm ? upTex2D(device, s.mr, temps, cache) : null;
+    const oT = !compOrm ? upTex2D(device, s.occ, temps, cache) : null;
+    const tT = !compOrm ? upTex2D(device, s.trans, temps, cache) : null;
+    const eT = (!compAlb && s.hasEmissive && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.emissive, temps, cache) : null;
+    const anT = (!compOrm && (s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.aniso, temps, cache) : null;
+    const thT = (!compOrm && (s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.thick, temps, cache) : null;
+
+    const needCompute = Boolean(!compAlb || (!compOrm && (mT || oT || tT || anT || thT)));
+    if (needCompute) {
+      const p = enc.beginComputePass({ label: 'ext-mat-pack' });
+      p.setPipeline(ctx.pipeline);
+      const pk = (slot, a, b, c, dst, l, isAlbedo) => {
+        p.setBindGroup(0, device.createBindGroup({
+          layout: ctx.bgl,
+          entries: [
+            { binding: 0, resource: { buffer: uniBuf, offset: slot * 256, size: 16 } },
+            { binding: 1, resource: a },
+            { binding: 2, resource: b },
+            { binding: 3, resource: ctx.sampler },
+            { binding: 4, resource: v2d(dst, l, 0, isAlbedo ? { format: 'rgba8unorm', usage: GPUTextureUsage.STORAGE_BINDING } : undefined) },
+            { binding: 5, resource: c },
+          ],
+        }));
+        p.dispatchWorkgroups(wg0, wg0, 1);
+      };
+      if (!compAlb) {
+        const albEncodeLin = Boolean(aT && (s.baseColor?.srgb === false || aT.hardwareSrgb));
+        pk(albEncodeLin ? 1 : 0, aT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer, true);
+        albM.push([albedoArray, s.baseLayer, Boolean(s.isCutout)]);
+        if (s.hasEmissive && s.baseLayer + 1 < totalLayers) {
+          const emEncodeLin = Boolean(eT && (s.emissive?.srgb === false || eT.hardwareSrgb));
+          pk(emEncodeLin ? 1 : 0, eT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1, true);
+          albM.push([albedoArray, s.baseLayer + 1, false]);
+        }
+      }
+      if (!compOrm) {
+        if (mT || oT || tT) {
+          pk(2 + (oT ? 1 : 0) + (tT ? 2 : 0), mT?.view ?? ctx.wV, oT?.view ?? ctx.wV, tT?.view ?? ctx.wV, ormArray, s.baseLayer, false);
+          if (!compNrm) { normJobs.push([nT?.view ?? ctx.nV, s.baseLayer]); nrmM.push([normalArray, s.baseLayer]); }
+          ormM.push([ormArray, normalArray, s.baseLayer]);
+        } else if (!compNrm && nT) {
+          normJobs.push([nT.view, s.baseLayer]);
+          nrmM.push([normalArray, s.baseLayer]);
+        }
+        if ((s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) {
+          pk(anT && thT ? 8 : thT ? 7 : 6, anT?.view ?? ctx.wV, thT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + 1, false);
+          if (!compNrm) { normJobs.push([ctx.nV, s.baseLayer + 1]); nrmM.push([normalArray, s.baseLayer + 1]); }
+          ormM.push([ormArray, normalArray, s.baseLayer + 1]);
+        }
+      } else if (!compNrm && nT) {
         normJobs.push([nT.view, s.baseLayer]);
         nrmM.push([normalArray, s.baseLayer]);
       }
-      if (s.hasEmissive && s.baseLayer + 1 < totalLayers) {
-        const eT = upTex2D(device, s.emissive, temps, cache);
-        const emEncodeLin = Boolean(eT && (s.emissive?.srgb === false || eT.hardwareSrgb));
-        pk(emEncodeLin ? 1 : 0, eT?.view ?? ctx.wV, ctx.wV, ctx.wV, albedoArray, s.baseLayer + 1, true);
-        albM.push([albedoArray, s.baseLayer + 1]);
-      }
-      if ((s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) {
-        const anT = upTex2D(device, s.aniso, temps, cache);
-        const thT = upTex2D(device, s.thick, temps, cache);
-        pk(anT && thT ? 8 : thT ? 7 : 6, anT?.view ?? ctx.wV, thT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + 1, false);
-        normJobs.push([ctx.nV, s.baseLayer + 1]);
-        nrmM.push([normalArray, s.baseLayer + 1]);
-        ormM.push([ormArray, normalArray, s.baseLayer + 1]);
-      }
+      p.end();
+    } else if (!compNrm && nT) {
+      normJobs.push([nT.view, s.baseLayer]);
+      nrmM.push([normalArray, s.baseLayer]);
     }
-    p.end();
-    // Pack external normals into rg8unorm via fragment RENDER_ATTACHMENT pass (100% WebGPU 1.0 legal).
     for (const [srcView, layer] of normJobs) {
-      const rp = enc.beginRenderPass({ colorAttachments: [{ view: v2d(normalArray, layer, 0), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
+      const rp = enc.beginRenderPass({ label: 'ext-mat-normal', colorAttachments: [{ view: v2d(normalArray, layer, 0), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
       rp.setPipeline(ctx.normPipeline);
       rp.setBindGroup(0, device.createBindGroup({ layout: ctx.normBgl, entries: [{ binding: 0, resource: srcView }, { binding: 1, resource: ctx.sampler }] }));
       rp.draw(3);
       rp.end();
     }
-    if (mipCount > 1) runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: ormM });
+    if (mipCount > 1 && (albM.length || nrmM.length || ormM.length)) {
+      const cutUni = s.isCutout ? ensureCutMipBuf(s.alphaCutoff) : null;
+      runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: ormM, cutUniBuf: cutUni });
+    }
+    device.queue.submit([enc.finish()]);
+    // Stream layer-by-layer teardown (`18.02`, `33.03`): release staging temps immediately after queue.submit (WebGPU defers free until GPU completes).
+    for (const t of temps) try { t.destroy(); } catch { /* went with the device */ }
   };
 
-  const enc = device.createCommandEncoder();
   if (includeBase && baseCount > 0) {
+    const enc = device.createCommandEncoder({ label: 'ext-mat-base-copy' });
     const pairs = [[baker.albedoArray, albedoArray], [baker.normalArray, normalArray], [baker.ormArray, ormArray]];
     if (size === baker.size) {
       for (let m = 0; m < mipCount; m++) {
@@ -795,7 +917,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       }
     } else {
       const albM = [], nrmM = [], ormM = [];
-      const p = enc.beginComputePass();
+      const p = enc.beginComputePass({ label: 'ext-mat-base-rescale' });
       p.setPipeline(ctx.pipeline);
       for (let l = 0; l < baseCount; l++) {
         for (const [s, d, isAlbedo] of [[baker.albedoArray, albedoArray, true], [baker.ormArray, ormArray, false]]) {
@@ -812,11 +934,11 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
           }));
           p.dispatchWorkgroups(wg0, wg0, 1);
         }
-        albM.push([albedoArray, l]); nrmM.push([normalArray, l]); ormM.push([ormArray, normalArray, l]);
+        albM.push([albedoArray, l, false]); nrmM.push([normalArray, l]); ormM.push([ormArray, normalArray, l]);
       }
       p.end();
       for (let l = 0; l < baseCount; l++) {
-        const rp = enc.beginRenderPass({ colorAttachments: [{ view: v2d(normalArray, l, 0), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
+        const rp = enc.beginRenderPass({ label: 'ext-mat-base-normal', colorAttachments: [{ view: v2d(normalArray, l, 0), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
         rp.setPipeline(ctx.normPipeline);
         rp.setBindGroup(0, device.createBindGroup({ layout: ctx.normBgl, entries: [{ binding: 0, resource: v2d(baker.normalArray, l, 0) }, { binding: 1, resource: ctx.sampler }] }));
         rp.draw(3);
@@ -824,21 +946,46 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       }
       if (mipCount > 1) runPbrMipChains(device, enc, ctx.mipCtx, mipBuf, size, mipCount, { albedoLayers: albM, normalLayers: nrmM, ormLayers: ormM });
     }
+    device.queue.submit([enc.finish()]);
   }
-  const t0 = []; runSpecs(enc, extSpecs, t0); device.queue.submit([enc.finish()]);
-  if (t0.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of t0) try { t.destroy(); } catch { /* went with the device */ } });
+
+  for (const s of extSpecs) uploadOneSpec(s);
+
+  const albView = compAlb
+    ? arrV(albedoArray, totalLayers, compAlb.mipCount)
+    : srgbArrV(albedoArray, totalLayers, mipCount);
+  const nrmView = arrV(normalArray, totalLayers, compNrm ? compNrm.mipCount : mipCount);
+  const ormView = arrV(ormArray, totalLayers, compOrm ? compOrm.mipCount : mipCount);
+  const isCompressed = Boolean(compAlb || compNrm || compOrm);
 
   let dead = false;
   return {
     albedoArray, normalArray, ormArray,
-    albedoView: srgbArrV(albedoArray, totalLayers, mipCount), normalView: arrV(normalArray, totalLayers, mipCount), ormView: arrV(ormArray, totalLayers, mipCount),
-    layerCount: totalLayers, baseCount, size, mipCount,
-    updateSpec(spec) {
-      if (dead || !spec || spec.baseLayer >= totalLayers) return false;
-      const e = device.createCommandEncoder(), tp = []; runSpecs(e, [spec], tp); device.queue.submit([e.finish()]);
-      if (tp.length) device.queue.onSubmittedWorkDone().then(() => { for (const t of tp) try { t.destroy(); } catch { /* went with the device */ } });
+    albedoView: albView, normalView: nrmView, ormView: ormView,
+    albedoFormat: compAlb?.format ?? 'rgba8unorm-srgb',
+    normalFormat: compNrm?.format ?? 'rg8unorm',
+    ormFormat: compOrm?.format ?? 'rgba8unorm',
+    isCompressed,
+    layerCount: totalLayers, baseCount, size, mipCount: compAlb ? compAlb.mipCount : mipCount,
+    canUpdateSpec(spec) {
+      if (!spec) return true;
+      const canCompress = (src) => Boolean(!includeBase && src?.compressed && src?.gpuFormat && COMPRESSED_FORMAT_FEATURE[src.gpuFormat] && device.features?.has?.(COMPRESSED_FORMAT_FEATURE[src.gpuFormat]));
+      if (compAlb) {
+        if (spec.baseColor && (!spec.baseColor.compressed || spec.baseColor.gpuFormat !== compAlb.format || spec.baseColor.width !== size || spec.baseColor.height !== size)) return false;
+      } else if (canCompress(spec.baseColor)) return false;
+      if (compNrm) {
+        if (spec.normal && (!spec.normal.compressed || spec.normal.gpuFormat !== compNrm.format || spec.normal.width !== size || spec.normal.height !== size)) return false;
+      } else if (canCompress(spec.normal)) return false;
+      if (compOrm) {
+        if (spec.occ || spec.trans || spec.aniso || spec.thick || (spec.mr && (!spec.mr.compressed || spec.mr.gpuFormat !== compOrm.format || spec.mr.width !== size || spec.mr.height !== size))) return false;
+      } else if (canCompress(spec.mr) && !spec.occ && !spec.trans && !spec.aniso && !spec.thick) return false;
       return true;
     },
-    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
+    updateSpec(spec) {
+      if (dead || !spec || spec.baseLayer >= totalLayers) return false;
+      uploadOneSpec(spec);
+      return true;
+    },
+    destroy() { dead = true; for (const t of [albedoArray, normalArray, ormArray, uniBuf, ownMipBuf, cutMipBuf]) try { t?.destroy(); } catch { /* went with the device */ } },
   };
 }

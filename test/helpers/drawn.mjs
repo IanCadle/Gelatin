@@ -37,7 +37,9 @@ export function drawnObjects(calls) {
     const pass = `${d.vertex.entryPoint}>${d.fragment?.entryPoint ?? ''} ${hash(code)} ${t.map((x) => `${x?.format}${x?.blend ? '+blend' : ''}`)} ${p.cullMode ?? 'none'} ${p.frontFace ?? 'ccw'} ${z?.depthWriteEnabled ? 'z' : ''}`;
     const indirect = c.kind === 'drawIndexedIndirect';
     const [count, instances = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0] = indirect ? words(c.args[0].mem.subarray(c.args[1], c.args[1] + 20)) : c.args;
-    const idx = words(c.indexBuffer.buffer.mem.subarray(c.indexBuffer.offset + firstIndex * 4, c.indexBuffer.offset + (firstIndex + count) * 4));
+    const isU16 = c.indexBuffer.format === 'uint16', ibStep = isU16 ? 2 : 4;
+    const rawIdx = c.indexBuffer.buffer.mem.subarray(c.indexBuffer.offset + firstIndex * ibStep, c.indexBuffer.offset + (firstIndex + count) * ibStep);
+    const idx = isU16 ? new Uint16Array(rawIdx.slice().buffer) : words(rawIdx);
     const shape = hash(...d.vertex.buffers.filter((v) => v.stepMode !== 'instance').map((layout, slot) => {
       const { buffer, offset } = c.vertexBuffers[slot], n = layout.arrayStride, all = new Uint8Array(idx.length * n);
       idx.forEach((v, i) => all.set(buffer.mem.subarray(offset + (v + baseVertex) * n, offset + (v + baseVertex + 1) * n), i * n));
@@ -60,7 +62,11 @@ export function drawnObjects(calls) {
     for (let i = firstInstance; i < firstInstance + instances; i++) {
       const row = inst.subarray(i * 64, i * 64 + 64), u = words(row);
       // The bits above 16 are hints for the processor side; no shader reads them.
-      if (u[14] & 1) add(out, u[15], pass, { shape, matrix: round(floats(row).subarray(0, 12)), flags: u[14] & 0xffff, material: material(u[13]), ...extra });
+      if (u[14] & 1) {
+        const jPack = u[12], jCnt = jPack >>> 20, jOff = (jPack & 0xfffff) * 64;
+        const rowExtra = joints && jCnt > 0 ? { ...extra, joints: hash(joints.subarray(jOff, jOff + jCnt * 64)) } : extra;
+        add(out, u[15], pass, { shape, matrix: round(floats(row).subarray(0, 12)), flags: u[14] & 0xffff, material: material(u[13]), ...rowExtra });
+      }
     }
   }
   return done(out);

@@ -45,7 +45,7 @@ export const BLEND = {
 };
 
 // Lazy chunk loaders (paths do not match /gpu/, so esbuild splits them out of the minimal 1-ball bundle).
-const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'ssr', 'ssrBlr', 'taa', 'taaComp', 'bCsDn', 'bCsUp']);
+const POST_KEYS = new Set(['dRes', 'comp', 'ssContact', 'sGen', 'sBlr', 'sGenR8', 'sBlrR8', 'ssr', 'ssrBlr', 'taa', 'taaComp', 'bCsDn', 'bCsUp']);
 const TRANS_KEYS = new Set(['w', 'gB', 'gBCW', 'gF', 'gFCW', 'gSB', 'gSBCW', 'gSF', 'gSFCW', 'wboit', 'wboitCW', 'wboitRes', 'shCatch', 'shCatchCW', 'shCatchDS']);
 const EXTRA_KEYS = new Set([
   'shSO', 'shSOCW', 'shSC', 'shSD', 'shScO', 'shScC', 'shScD',
@@ -97,7 +97,7 @@ function createLayouts(device) {
     cl: mk([[C, bU], [C, bR], [C, bS], [C, bS]]), dr: mk([[F, dM]]),
     sg: mk([[F, bU], [F, d2], [F, t2], [F, sF]]), sb: mk([[F, bU], [F, t2], [F, d2], [F, bU], [F, sF]]),
     ssr: mk([[F, bU], [F, t2], [F, d2], [F, sF]]),
-    taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF]]),
+    taa: mk([[F, bU], [F, t2], [F, t2], [F, d2], [F, t2], [F, sF], [F, t2], [F, t2]]),
     blDn: mk([[C, bU], [C, t2], [C, sF], [C, s2d16], [C, s2d16], [C, s2d16]]),
     blUp: mk([[C, bU], [C, t2], [C, t2], [C, t2], [C, sF], [C, s2d16]]),
     cp: mk([[F, bU], [F, t2], [F, t2], [F, sF], [F, t2], [F, t2], [F, t2], [F, d2], [F, t2], [F, bU]]),
@@ -124,12 +124,32 @@ function createLayouts(device) {
 
 export { injectDdgiWgsl };
 
+/** Patch skinned vertex shaders to add per-instance joint palette base + clamped bone count from `n.ids.x` (`35.05`). */
+export function patchCrowdSkinWgsl(code) {
+  if (!code || !code.includes('fn evSkCore(')) return code;
+  return code
+    .replace(
+      'fn evSkCore(pos:vec3f,nrm:vec3f,tan:vec4f,jts:vec4u,wts:vec4f,vi:u32)->SkG{',
+      'fn evSkCore(pos:vec3f,nrm:vec3f,tan:vec4f,jts:vec4u,wts:vec4f,vi:u32,jPack:u32)->SkG{',
+    )
+    .replace(
+      /let mj=max\(arrayLength\(&jointMatrices\),1u\)-1u;\s*let sm=jointMatrices\[min\(jts\.x,mj\)\]\*\(wts\.x\*iw\)\+jointMatrices\[min\(jts\.y,mj\)\]\*\(wts\.y\*iw\)\+jointMatrices\[min\(jts\.z,mj\)\]\*\(wts\.z\*iw\)\+jointMatrices\[min\(jts\.w,mj\)\]\*\(wts\.w\*iw\);/,
+      'let mj=max(arrayLength(&jointMatrices),1u)-1u;let jB=jPack&0xfffffu;let jC=jPack>>20u;let jL=select(mj,min(jC-1u,mj),jC>0u);\nlet sm=jointMatrices[min(jB+min(jts.x,jL),mj)]*(wts.x*iw)+jointMatrices[min(jB+min(jts.y,jL),mj)]*(wts.y*iw)+jointMatrices[min(jB+min(jts.z,jL),mj)]*(wts.z*iw)+jointMatrices[min(jB+min(jts.w,jL),mj)]*(wts.w*iw);',
+    )
+    .replace(
+      'fn evSk(v:VertexInSkinned,vi:u32)->SkG{return evSkCore(v.position,v.normal,v.tangent,v.joints,v.weights,vi);}',
+      'fn evSk(v:VertexInSkinned,vi:u32,jPack:u32)->SkG{return evSkCore(v.position,v.normal,v.tangent,v.joints,v.weights,vi,jPack);}',
+    )
+    .replaceAll('evSk(v,vi)', 'evSk(v,vi,n.ids.x)');
+}
+
 function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
   const d = device, samples = { count: msaa }, oneSample = { count: 1 };
   const vb1 = [VB_STD], vbC = [VB_STD, colorUv(4)], vbSC = [VB_STD, VB_SKIN, colorUv(6)];
   const mods = new Map(), mod = (code) => {
     const dg = getDdgiWgsl?.() || '';
-    const src = dg ? injectDdgiWgsl(code, dg) : code;
+    const patched = patchCrowdSkinWgsl(code);
+    const src = dg ? injectDdgiWgsl(patched, dg) : patched;
     let m = mods.get(src);
     if (!m) { m = d.createShaderModule({ code: src }); mods.set(src, m); }
     return m;
@@ -148,6 +168,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
   const hdr = [{ format: 'rgba16float' }], hdrBl = [{ format: 'rgba16float', blend: BLEND.alpha }], hdrPre = [{ format: 'rgba16float', blend: BLEND.premultiplied }], swapT = [{ format: swapFormat }], pkT = [{ format: 'r32uint' }];
   const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
   const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+  const samplesA2c = msaa > 1 ? { count: msaa, alphaToCoverageEnabled: true } : samples;
   const rp = (layout, code, vs, fs, o = {}) => {
     const fn = (overrideMod = null) => {
       const m = overrideMod ?? mod(code);
@@ -155,7 +176,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
         layout, vertex: { module: m, entryPoint: vs, buffers: o.vb ?? [] },
         ...(fs ? { fragment: { module: m, entryPoint: fs, targets: o.t ?? hdr } } : {}),
         primitive: { topology: o.top ?? 'triangle-list', cullMode: o.c ?? 'none', frontFace: o.ff ?? 'ccw', ...(o.top === 'line-strip' ? { stripIndexFormat: 'uint32' } : {}) },
-        ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m === 1 ? { multisample: samples } : o.m === 0 ? { multisample: oneSample } : {}),
+        ...(o.ds ? { depthStencil: o.ds } : {}), ...(o.m === 2 ? { multisample: samplesA2c } : o.m === 1 ? { multisample: samples } : o.m === 0 ? { multisample: oneSample } : {}),
       };
     };
     fn.fs = fs;
@@ -179,7 +200,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
   };
   for (const [k, fs, c, ff] of [['O', 'fs_pbr', 'back'], ['OCW', 'fs_pbr', 'back', 'cw'], ['C', 'fs_pbr_cutout'], ['D', 'fs_pbr'], ['CCW', 'fs_pbr_cutout', null, 'cw'], ['DCW', 'fs_pbr', null, 'cw']]) {
     described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', fs, { vb: vbC, c: c ?? undefined, ff, ds: dsM, m: 1 });
-    described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', `${fs}_direct`, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: 1 });
+    described[`p${k}Direct`] = rp(plP, PBR_DIRECT_MESH_WGSL, 'vs_pbr_mesh', `${fs}_direct`, { vb: vbC, c: c ?? undefined, ff, t: swapT, ds: dsM, m: fs === 'fs_pbr_cutout' ? 2 : 1 });
   }
   for (const [k, c, ff] of [['Tr', 'back'], ['TrCW', 'back', 'cw'], ['TrDS'], ['TrDSCW', null, 'cw']]) {
     described[`p${k}`] = rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: c ?? undefined, ff, t: hdrBl, ds: dsR, m: 0 });
@@ -193,6 +214,8 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
       ssContact: rp(pl(b.cs), m.SS_CONTACT_SHADOW_WGSL, 'vs_post', 'fs_contact_shadow', { t: [{ format: 'r8unorm' }] }),
       sGen: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
       sBlr: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
+      sGenR8: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen_r8', { t: [{ format: 'r8unorm' }] }),
+      sBlrR8: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur_r8', { t: [{ format: 'r8unorm' }] }),
       ssr: rp(pl(b.ssr), m.SSR_WGSL, 'vs_post', 'fs_ssr'),
       ssrBlr: rp(pl(b.sb), m.SSR_BLUR_WGSL, 'vs_post', 'fs_ssr_blur'),
       taa: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa'),
@@ -245,7 +268,7 @@ function makeBuilders(device, layouts, msaa, swapFormat, getDdgiWgsl) {
       pScC: rp(plPSc, m.PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
       pScD: rp(plPSc, m.PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
       pScODirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, c: 'back', t: swapT, ds: dsM, m: 1 }),
-      pScCDirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
+      pScCDirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout_direct', { vb: vbC, t: swapT, ds: dsM, m: 2 }),
       pScDDirect: rp(plPSc, m.PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
       cull: cp(plCl, m.CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
       cl: cp(plCl, m.CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
@@ -672,13 +695,13 @@ export class Pipelines {
       made.group2Layout = group2Layout;
       made.extTextures = extTextures;
       d.pushErrorScope?.('validation');
-      const code = injectDdgiWgsl(m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
+      const code = injectDdgiWgsl(patchCrowdSkinWgsl(m.buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
         ast: graph.ast,
         hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
         heightGradFn: graph.heightGradFn,
         displacementSpace: graph.vertexCompiled?.displacementSpace,
         extTextures,
-      }), this.ddgiWgsl);
+      })), this.ddgiWgsl);
       const module = d.createShaderModule({ code });
       const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])] });
       const like = this.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];

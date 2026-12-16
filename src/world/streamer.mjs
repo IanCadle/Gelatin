@@ -7,6 +7,33 @@ import { FloatingOrigin64 } from '../core/floating-origin.mjs';
 export const DEFAULT_MAX_COMMIT_BYTES_PER_FRAME = 3 * 1024 * 1024; // 3 MiB/frame
 export const DEFAULT_MAX_COMMIT_MS_PER_FRAME = 0.4;                // 0.4 ms/frame
 export const DEFAULT_HYSTERESIS_CHUNKS = 1.25;
+export const DEFAULT_LOOKAHEAD_SECONDS = 1.5;
+
+function extractStreamerFrustum(vp, out, reversedZ = false) {
+  const wp = (i, a, b, c, d) => {
+    const iv = 1 / (Math.hypot(a, b, c) || 1), o = i * 4;
+    out[o] = a * iv; out[o + 1] = b * iv; out[o + 2] = c * iv; out[o + 3] = d * iv;
+  };
+  wp(0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12]);
+  wp(1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12]);
+  wp(2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13]);
+  wp(3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13]);
+  if (reversedZ) wp(4, vp[2], vp[6], vp[10], vp[14]);
+  else wp(4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14]);
+  wp(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);
+  return out;
+}
+
+function aabbIntersectsFrustum(planes, minX, minY, minZ, maxX, maxY, maxZ) {
+  for (let i = 0; i < 24; i += 4) {
+    const nx = planes[i], ny = planes[i + 1], nz = planes[i + 2], d = planes[i + 3];
+    const px = nx >= 0 ? maxX : minX;
+    const py = ny >= 0 ? maxY : minY;
+    const pz = nz >= 0 ? maxZ : minZ;
+    if (nx * px + ny * py + nz * pz + d < 0) return false;
+  }
+  return true;
+}
 
 export const DEFAULT_WORLD_RINGS = Object.freeze([
   Object.freeze({ lod: 0, radiusChunks: 3, collider: true,  scatter: true,  clodErrorPx: 1.0 }),
@@ -107,6 +134,10 @@ export class WorldStreamer {
     this.floatingOrigin = opts.floatingOrigin ?? new FloatingOrigin64({ sectorSize: opts.sectorSize ?? 256 });
     this.rvt = opts.rvt ?? null;
     this.vsm = opts.vsm ?? null;
+    this.lookAheadSeconds = Math.max(0, Number(opts.lookAheadSeconds ?? DEFAULT_LOOKAHEAD_SECONDS));
+    this.maxLookAheadChunks = Math.max(0, Number(opts.maxLookAheadChunks ?? 3));
+    this.frustumBoost = Math.max(0.05, Number(opts.frustumBoost ?? 0.25));
+    this.offFrustumPenalty = Math.max(1.0, Number(opts.offFrustumPenalty ?? 2.0));
     this._nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => performance.now();
 
     // State tables
@@ -117,7 +148,15 @@ export class WorldStreamer {
     this._readyKeys = new Set();
 
     this._camPos64 = new Float64Array(3);
+    this._prevCamPos64 = new Float64Array(3);
+    this._camVelocity = new Float64Array(3);
+    this._predPos64 = new Float64Array(3);
+    this._hasPrevCam = false;
+    this._lastUpdateMs = 0;
     this._camForward = new Float32Array([0, 0, -1]);
+    this._frustumPlanes = new Float32Array(24);
+    this._frustumOrigin64 = new Float64Array(3);
+    this._hasFrustum = false;
     this._disposed = false;
 
     this.stats = {
@@ -133,45 +172,139 @@ export class WorldStreamer {
     };
   }
 
-  /** Normalized Chebyshev/Euclidean distance in chunk units from camera to chunk `(cx, cy, cz)` at `lod`. */
-  _chunkDistUnits(cx, cy, cz, sizeMeters) {
-    const camCx = Math.floor(this._camPos64[0] / sizeMeters);
-    const camCy = this.mode === '3d' ? Math.floor(this._camPos64[1] / sizeMeters) : 0;
-    const camCz = Math.floor(this._camPos64[2] / sizeMeters);
+  /** Normalized Euclidean distance in chunk units from anchor to chunk `(cx, cy, cz)` at `lod`. */
+  _chunkDistUnits(cx, cy, cz, sizeMeters, anchor64 = this._camPos64) {
+    const camCx = Math.floor(anchor64[0] / sizeMeters);
+    const camCy = this.mode === '3d' ? Math.floor(anchor64[1] / sizeMeters) : 0;
+    const camCz = Math.floor(anchor64[2] / sizeMeters);
     const dx = cx - camCx;
     const dy = this.mode === '3d' ? (cy - camCy) : 0;
     const dz = cz - camCz;
     return Math.hypot(dx, dy, dz);
   }
 
-  /** Priority score (lower = higher priority): fine LOD first, then front-of-camera + distance. */
+  _chunkInFrustum(bounds) {
+    if (!this._hasFrustum) return true;
+    const ox = this._frustumOrigin64[0], oy = this._frustumOrigin64[1], oz = this._frustumOrigin64[2];
+    const minX = bounds.min64[0] - ox, maxX = bounds.max64[0] - ox;
+    const minZ = bounds.min64[2] - oz, maxZ = bounds.max64[2] - oz;
+    const minY = this.mode === '3d' ? (bounds.min64[1] - oy) : (this._camPos64[1] - oy - bounds.sizeMeters);
+    const maxY = this.mode === '3d' ? (bounds.max64[1] - oy) : (this._camPos64[1] - oy + bounds.sizeMeters);
+    return aabbIntersectsFrustum(this._frustumPlanes, minX, minY, minZ, maxX, maxY, maxZ);
+  }
+
+  /** Priority score (lower = higher priority): fine LOD first, then in-frustum + velocity look-ahead + front-of-camera + distance. */
   _computePriority(bounds, lod) {
     const dx = bounds.center64[0] - this._camPos64[0];
     const dy = this.mode === '3d' ? (bounds.center64[1] - this._camPos64[1]) : 0;
     const dz = bounds.center64[2] - this._camPos64[2];
     const dist = Math.hypot(dx, dy, dz);
+
+    const pdx = bounds.center64[0] - this._predPos64[0];
+    const pdy = this.mode === '3d' ? (bounds.center64[1] - this._predPos64[1]) : 0;
+    const pdz = bounds.center64[2] - this._predPos64[2];
+    const predDist = Math.hypot(pdx, pdy, pdz);
+    const effDist = Math.min(dist, predDist * 0.9);
+
     let forwardPenalty = 1.0;
     if (dist > 1e-4) {
       const dot = (dx * this._camForward[0] + dy * this._camForward[1] + dz * this._camForward[2]) / dist;
       // Chunks directly ahead get ~0.55x distance score; chunks behind get ~1.45x
       forwardPenalty = 1.0 - Math.max(-1, Math.min(1, dot)) * 0.45;
     }
-    return lod * 1e6 + dist * forwardPenalty;
+    const frustumWeight = this._hasFrustum
+      ? (this._chunkInFrustum(bounds) ? this.frustumBoost : this.offFrustumPenalty)
+      : 1.0;
+    return lod * 1e6 + effDist * forwardPenalty * frustumWeight;
+  }
+
+  _updateFrustumFromOpts(opts) {
+    this._hasFrustum = false;
+    this._frustumOrigin64[0] = 0; this._frustumOrigin64[1] = 0; this._frustumOrigin64[2] = 0;
+    if (!opts) return;
+    if (opts.frustumOrigin64) {
+      this._frustumOrigin64[0] = Number(opts.frustumOrigin64[0] ?? 0);
+      this._frustumOrigin64[1] = Number(opts.frustumOrigin64[1] ?? 0);
+      this._frustumOrigin64[2] = Number(opts.frustumOrigin64[2] ?? 0);
+    }
+    const src = opts.frustumPlanes ?? opts.frustum ?? opts.camera;
+    if (src) {
+      if (src.length === 24) {
+        this._frustumPlanes.set(src);
+        this._hasFrustum = true;
+      } else if (src.planes?.length === 24) {
+        this._frustumPlanes.set(src.planes);
+        this._hasFrustum = true;
+      } else if (src.viewProjReversedZ?.length === 16) {
+        extractStreamerFrustum(src.viewProjReversedZ, this._frustumPlanes, true);
+        this._hasFrustum = true;
+      } else if (src.viewProjGL?.length === 16) {
+        extractStreamerFrustum(src.viewProjGL, this._frustumPlanes, false);
+        this._hasFrustum = true;
+      } else if (src.length === 16) {
+        extractStreamerFrustum(src, this._frustumPlanes, Boolean(opts.reversedZ));
+        this._hasFrustum = true;
+      }
+      return;
+    }
+    if (opts.viewProjReversedZ?.length === 16) {
+      extractStreamerFrustum(opts.viewProjReversedZ, this._frustumPlanes, true);
+      this._hasFrustum = true;
+    } else if ((opts.viewProjGL ?? opts.viewProj)?.length === 16) {
+      extractStreamerFrustum(opts.viewProjGL ?? opts.viewProj, this._frustumPlanes, Boolean(opts.reversedZ));
+      this._hasFrustum = true;
+    }
   }
 
   /**
    * Main per-frame update:
-   *  1. Updates `FloatingOrigin64` sector anchor
-   *  2. Evaluates all rings, cancels stale in-flight jobs & evicts chunks past `radius + hysteresis`
+   *  1. Updates `FloatingOrigin64` sector anchor, camera velocity look-ahead, and frustum planes
+   *  2. Evaluates all rings (plus predicted velocity look-ahead), cancels stale jobs & evicts past `radius + hysteresis`
    *  3. Schedules priority-sorted new chunk jobs up to `maxConcurrentJobs`
    *  4. Commits ready chunks strictly within `maxCommitBytesPerFrame` & `maxCommitMsPerFrame`
    */
-  update(camPos64, camForward = null) {
+  update(camPos64, camForward = null, opts = null) {
     if (this._disposed) return this.getStats();
+    if (camForward && typeof camForward === 'object' && !Array.isArray(camForward) && !ArrayBuffer.isView(camForward) && opts == null) {
+      opts = camForward;
+      camForward = opts.forward ?? opts.camForward ?? opts.camera?.forward ?? null;
+    }
 
-    this._camPos64[0] = Number(camPos64[0] ?? 0);
-    this._camPos64[1] = Number(camPos64[1] ?? 0);
-    this._camPos64[2] = Number(camPos64[2] ?? 0);
+    const nx = Number(camPos64[0] ?? 0);
+    const ny = Number(camPos64[1] ?? 0);
+    const nz = Number(camPos64[2] ?? 0);
+    const nowMs = this._nowFn();
+
+    // Update camera velocity & look-ahead prediction (34.02).
+    if (opts?.velocity) {
+      this._camVelocity[0] = Number(opts.velocity[0] ?? 0);
+      this._camVelocity[1] = Number(opts.velocity[1] ?? 0);
+      this._camVelocity[2] = Number(opts.velocity[2] ?? 0);
+    } else if (this._hasPrevCam) {
+      const dx = nx - this._prevCamPos64[0];
+      const dy = this.mode === '3d' ? (ny - this._prevCamPos64[1]) : 0;
+      const dz = nz - this._prevCamPos64[2];
+      const jump = Math.hypot(dx, dy, dz);
+      const teleportThreshold = this.chunkSize * 16;
+      if (jump > teleportThreshold) {
+        // Large teleport jump: reset velocity instead of preloading bogus far-away chunks.
+        this._camVelocity[0] = 0; this._camVelocity[1] = 0; this._camVelocity[2] = 0;
+      } else {
+        const rawDt = Number.isFinite(opts?.dt) && opts.dt > 0 ? opts.dt : (nowMs - this._lastUpdateMs) / 1000;
+        const dt = Number.isFinite(opts?.dt) && opts.dt > 0 ? opts.dt : Math.max(1 / 120, Math.min(1.0, rawDt > 0 ? rawDt : 1 / 60));
+        const ivx = dx / dt, ivy = dy / dt, ivz = dz / dt;
+        this._camVelocity[0] = this._camVelocity[0] * 0.4 + ivx * 0.6;
+        this._camVelocity[1] = this._camVelocity[1] * 0.4 + ivy * 0.6;
+        this._camVelocity[2] = this._camVelocity[2] * 0.4 + ivz * 0.6;
+      }
+    }
+    this._prevCamPos64[0] = nx; this._prevCamPos64[1] = ny; this._prevCamPos64[2] = nz;
+    this._hasPrevCam = true;
+    this._lastUpdateMs = nowMs;
+
+    this._camPos64[0] = nx;
+    this._camPos64[1] = ny;
+    this._camPos64[2] = nz;
     if (camForward) {
       const fx = Number(camForward[0] ?? 0);
       const fy = Number(camForward[1] ?? 0);
@@ -184,17 +317,34 @@ export class WorldStreamer {
       }
     }
 
+    // Compute clamped look-ahead anchor in Float64 world space.
+    const laSec = Number.isFinite(opts?.lookAheadSeconds) ? Math.max(0, Number(opts.lookAheadSeconds)) : this.lookAheadSeconds;
+    let ldx = this._camVelocity[0] * laSec;
+    let ldy = this.mode === '3d' ? (this._camVelocity[1] * laSec) : 0;
+    let ldz = this._camVelocity[2] * laSec;
+    const maxLaMeters = this.chunkSize * this.maxLookAheadChunks;
+    const laLen = Math.hypot(ldx, ldy, ldz);
+    if (laLen > maxLaMeters && laLen > 1e-6) {
+      const k = maxLaMeters / laLen;
+      ldx *= k; ldy *= k; ldz *= k;
+    }
+    this._predPos64[0] = nx + ldx;
+    this._predPos64[1] = ny + ldy;
+    this._predPos64[2] = nz + ldz;
+
+    this._updateFrustumFromOpts(opts);
+
     const originUpdate = this.floatingOrigin.update(this._camPos64);
     const ringByLod = new Map(this.rings.map((r) => [r.lod, r]));
 
-    // 1. Enumerate desired chunks across all rings (enter radius = ring.radiusChunks)
+    // 1. Enumerate desired chunks across all rings around camera + velocity look-ahead anchor.
     const desiredKeys = new Set();
-    for (const ring of this.rings) {
+    const seedRingAround = (ring, anchor64, radiusChunks) => {
       const sizeMeters = this.chunkSize * Math.pow(2, ring.lod);
-      const camCx = Math.floor(this._camPos64[0] / sizeMeters);
-      const camCy = this.mode === '3d' ? Math.floor(this._camPos64[1] / sizeMeters) : 0;
-      const camCz = Math.floor(this._camPos64[2] / sizeMeters);
-      const rInt = Math.ceil(ring.radiusChunks);
+      const camCx = Math.floor(anchor64[0] / sizeMeters);
+      const camCy = this.mode === '3d' ? Math.floor(anchor64[1] / sizeMeters) : 0;
+      const camCz = Math.floor(anchor64[2] / sizeMeters);
+      const rInt = Math.ceil(radiusChunks);
       const yMin = this.mode === '3d' ? camCy - rInt : 0;
       const yMax = this.mode === '3d' ? camCy + rInt : 0;
 
@@ -202,8 +352,9 @@ export class WorldStreamer {
         for (let cz = camCz - rInt; cz <= camCz + rInt; cz++) {
           for (let cx = camCx - rInt; cx <= camCx + rInt; cx++) {
             const distChunks = Math.hypot(cx - camCx, cy - camCy, cz - camCz);
-            if (distChunks > ring.radiusChunks) continue;
+            if (distChunks > radiusChunks) continue;
             const key = chunkKey(cx, cy, cz, ring.lod);
+            if (desiredKeys.has(key)) continue;
             desiredKeys.add(key);
             if (this._active.has(key) || this._inFlight.has(key) || this._readyKeys.has(key)) continue;
             const bounds = computeChunkBounds64(cx, cy, cz, ring.lod, this.chunkSize, this.mode);
@@ -212,14 +363,31 @@ export class WorldStreamer {
           }
         }
       }
+    };
+    const hasLookAhead = Math.hypot(ldx, ldy, ldz) > 1e-3;
+    for (const ring of this.rings) {
+      seedRingAround(ring, this._camPos64, ring.radiusChunks);
+      if (hasLookAhead) {
+        const sizeMeters = this.chunkSize * Math.pow(2, ring.lod);
+        const c0x = Math.floor(this._camPos64[0] / sizeMeters), p0x = Math.floor(this._predPos64[0] / sizeMeters);
+        const c0y = this.mode === '3d' ? Math.floor(this._camPos64[1] / sizeMeters) : 0;
+        const p0y = this.mode === '3d' ? Math.floor(this._predPos64[1] / sizeMeters) : 0;
+        const c0z = Math.floor(this._camPos64[2] / sizeMeters), p0z = Math.floor(this._predPos64[2] / sizeMeters);
+        if (c0x !== p0x || c0y !== p0y || c0z !== p0z) {
+          seedRingAround(ring, this._predPos64, ring.radiusChunks);
+        }
+      }
     }
 
-    // Helper: returns true when chunk has exited `radiusChunks + hysteresisChunks`
+    // Helper: returns true when chunk has exited `radiusChunks + hysteresisChunks` of both camera and look-ahead anchor.
     const isOutsideHysteresis = (cx, cy, cz, lod) => {
       const ring = ringByLod.get(lod);
       if (!ring) return true;
       const sizeMeters = this.chunkSize * Math.pow(2, lod);
-      return this._chunkDistUnits(cx, cy, cz, sizeMeters) > ring.radiusChunks + this.hysteresisChunks;
+      const limit = ring.radiusChunks + this.hysteresisChunks;
+      if (this._chunkDistUnits(cx, cy, cz, sizeMeters, this._camPos64) <= limit) return false;
+      if (hasLookAhead && this._chunkDistUnits(cx, cy, cz, sizeMeters, this._predPos64) <= limit) return false;
+      return true;
     };
 
     // 2a. Prune pending queue entries that left hysteresis band

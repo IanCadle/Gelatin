@@ -10,6 +10,8 @@
 const MAX_STORAGE_BUFFERS_PER_STAGE = 8;
 const DEFAULT_WG_SIZE = 64;
 const SCAN_WG_SIZE = 128;
+const SCAN_PAD_SIZE = SCAN_WG_SIZE + (SCAN_WG_SIZE >> 5);
+const SCAN_LAST_PAD = (SCAN_WG_SIZE - 1) + ((SCAN_WG_SIZE - 1) >> 5);
 
 // ============================================================================
 // Std430 Storage Struct Alignment & Packing (Automatic vec3 16-Byte Alignment)
@@ -924,10 +926,10 @@ function buildPrefixSumWgsl(node, structs) {
   const idLit = reduceIdentityWgsl(node.op, node.type);
   const comb = (a, b) => reduceCombineWgsl(node.op, a, b);
   const inclusiveWrite = node.exclusive
-    ? 'outBuf[gid] = wgScan[l];'
-    : `outBuf[gid] = ${comb('wgScan[l]', 'orig')};`;
+    ? 'outBuf[gid] = wgScan[pl];'
+    : `outBuf[gid] = ${comb('wgScan[pl]', 'orig')};`;
 
-  // Classic 2-pass reduce-then-scan (NO Decoupled Fallback!).
+  // Classic 2-pass reduce-then-scan (NO Decoupled Fallback!), with bank-conflict-free shared-memory padding.
   return `struct ScanUniform {
   count: u32,
   numBlocks: u32,
@@ -940,7 +942,11 @@ function buildPrefixSumWgsl(node, structs) {
 @group(0) @binding(2) var<storage, read_write> outBuf: array<${tWgsl}>;
 @group(0) @binding(3) var<storage, read_write> blockSums: array<${tWgsl}>;
 
-var<workgroup> wgScan: array<${tWgsl}, ${SCAN_WG_SIZE}>;
+var<workgroup> wgScan: array<${tWgsl}, ${SCAN_PAD_SIZE}>;
+
+fn scanPad(idx: u32) -> u32 {
+  return idx + (idx >> 5u);
+}
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_scan_blocks(
@@ -948,17 +954,18 @@ fn cs_scan_blocks(
   @builtin(workgroup_id) wid: vec3<u32>
 ) {
   let l = lid.x;
+  let pl = scanPad(l);
   let gid = wid.x * ${SCAN_WG_SIZE}u + l;
   let inBounds = gid < uScan.count;
   let orig = select(${idLit}, srcBuf[gid], inBounds);
-  wgScan[l] = orig;
+  wgScan[pl] = orig;
   workgroupBarrier();
 
   var offset: u32 = 1u;
   for (var d: u32 = ${SCAN_WG_SIZE >> 1}u; d > 0u; d = d >> 1u) {
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = scanPad(offset * (2u * l + 1u) - 1u);
+      let bi = scanPad(offset * (2u * l + 2u) - 1u);
       wgScan[bi] = ${comb('wgScan[bi]', 'wgScan[ai]')};
     }
     offset = offset << 1u;
@@ -966,16 +973,16 @@ fn cs_scan_blocks(
   }
 
   if (l == 0u) {
-    blockSums[wid.x] = wgScan[${SCAN_WG_SIZE - 1}u];
-    wgScan[${SCAN_WG_SIZE - 1}u] = ${idLit};
+    blockSums[wid.x] = wgScan[${SCAN_LAST_PAD}u];
+    wgScan[${SCAN_LAST_PAD}u] = ${idLit};
   }
   workgroupBarrier();
 
   for (var d: u32 = 1u; d < ${SCAN_WG_SIZE}u; d = d << 1u) {
     offset = offset >> 1u;
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = scanPad(offset * (2u * l + 1u) - 1u);
+      let bi = scanPad(offset * (2u * l + 2u) - 1u);
       let tmp = wgScan[ai];
       wgScan[ai] = wgScan[bi];
       wgScan[bi] = ${comb('wgScan[bi]', 'tmp')};
@@ -991,36 +998,37 @@ fn cs_scan_blocks(
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
   let l = lid.x;
+  let pl = scanPad(l);
   let n = uScan.numBlocks;
   var carry = ${idLit};
   for (var base: u32 = 0u; base < n; base = base + ${SCAN_WG_SIZE}u) {
     let idx = base + l;
-    wgScan[l] = select(${idLit}, blockSums[idx], idx < n);
+    wgScan[pl] = select(${idLit}, blockSums[idx], idx < n);
     workgroupBarrier();
 
     var offset: u32 = 1u;
     for (var d: u32 = ${SCAN_WG_SIZE >> 1}u; d > 0u; d = d >> 1u) {
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = scanPad(offset * (2u * l + 1u) - 1u);
+        let bi = scanPad(offset * (2u * l + 2u) - 1u);
         wgScan[bi] = ${comb('wgScan[bi]', 'wgScan[ai]')};
       }
       offset = offset << 1u;
       workgroupBarrier();
     }
 
-    let chunkTotal = wgScan[${SCAN_WG_SIZE - 1}u];
+    let chunkTotal = wgScan[${SCAN_LAST_PAD}u];
     workgroupBarrier();
     if (l == 0u) {
-      wgScan[${SCAN_WG_SIZE - 1}u] = ${idLit};
+      wgScan[${SCAN_LAST_PAD}u] = ${idLit};
     }
     workgroupBarrier();
 
     for (var d: u32 = 1u; d < ${SCAN_WG_SIZE}u; d = d << 1u) {
       offset = offset >> 1u;
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = scanPad(offset * (2u * l + 1u) - 1u);
+        let bi = scanPad(offset * (2u * l + 2u) - 1u);
         let tmp = wgScan[ai];
         wgScan[ai] = wgScan[bi];
         wgScan[bi] = ${comb('wgScan[bi]', 'tmp')};
@@ -1029,7 +1037,7 @@ fn cs_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 
     if (idx < n) {
-      blockSums[idx] = ${comb('wgScan[l]', 'carry')};
+      blockSums[idx] = ${comb('wgScan[pl]', 'carry')};
     }
     carry = ${comb('carry', 'chunkTotal')};
     workgroupBarrier();
@@ -1113,8 +1121,8 @@ function buildRadixSortWgsl(node, structs) {
   const hasVals = Boolean(node.values);
   const valWgsl = hasVals ? wgslTypeName(node.valuesType, structs) : 'u32';
 
-  // Race-free 2-pass reduce-then-scan LSD radix sort (NO Decoupled Fallback!).
-  // Workgroup memory: wgHist (64 B or 1024 B) + wgScan (512 B) = <= 1536 B << 16 KB!
+  // Race-free 2-pass reduce-then-scan LSD radix sort (NO Decoupled Fallback!), with padded bank-conflict-free scans.
+  // Workgroup memory: wgHist (64 B or 1024 B) + wgScan (528 B) = <= 1552 B << 16 KB!
   // Storage buffers: 6 <= 8!
   return `struct RadixSortUniform {
   count: u32,
@@ -1132,7 +1140,11 @@ function buildRadixSortWgsl(node, structs) {
 @group(0) @binding(6) var<storage, read_write> spineSums: array<u32>;
 
 var<workgroup> wgHist: array<atomic<u32>, ${bins}>;
-var<workgroup> wgScan: array<u32, ${SCAN_WG_SIZE}>;
+var<workgroup> wgScan: array<u32, ${SCAN_PAD_SIZE}>;
+
+fn scanPad(idx: u32) -> u32 {
+  return idx + (idx >> 5u);
+}
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_histogram(
@@ -1163,31 +1175,32 @@ fn cs_radix_scan_blocks(
   @builtin(workgroup_id) wid: vec3<u32>
 ) {
   let l = lid.x;
+  let pl = scanPad(l);
   let gid = wid.x * ${SCAN_WG_SIZE}u + l;
-  wgScan[l] = select(0u, blockHist[gid], gid < rUni.totalHist);
+  wgScan[pl] = select(0u, blockHist[gid], gid < rUni.totalHist);
   workgroupBarrier();
 
   var offset: u32 = 1u;
   for (var d: u32 = ${SCAN_WG_SIZE >> 1}u; d > 0u; d = d >> 1u) {
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = scanPad(offset * (2u * l + 1u) - 1u);
+      let bi = scanPad(offset * (2u * l + 2u) - 1u);
       wgScan[bi] = wgScan[bi] + wgScan[ai];
     }
     offset = offset << 1u;
     workgroupBarrier();
   }
   if (l == 0u) {
-    spineSums[wid.x] = wgScan[${SCAN_WG_SIZE - 1}u];
-    wgScan[${SCAN_WG_SIZE - 1}u] = 0u;
+    spineSums[wid.x] = wgScan[${SCAN_LAST_PAD}u];
+    wgScan[${SCAN_LAST_PAD}u] = 0u;
   }
   workgroupBarrier();
 
   for (var d: u32 = 1u; d < ${SCAN_WG_SIZE}u; d = d << 1u) {
     offset = offset >> 1u;
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = scanPad(offset * (2u * l + 1u) - 1u);
+      let bi = scanPad(offset * (2u * l + 2u) - 1u);
       let tmp = wgScan[ai];
       wgScan[ai] = wgScan[bi];
       wgScan[bi] = wgScan[bi] + tmp;
@@ -1196,41 +1209,42 @@ fn cs_radix_scan_blocks(
   }
 
   if (gid < rUni.totalHist) {
-    blockHist[gid] = wgScan[l];
+    blockHist[gid] = wgScan[pl];
   }
 }
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
   let l = lid.x;
+  let pl = scanPad(l);
   let spineLen = (rUni.totalHist + ${SCAN_WG_SIZE - 1}u) / ${SCAN_WG_SIZE}u;
   var carry: u32 = 0u;
   for (var base: u32 = 0u; base < spineLen; base = base + ${SCAN_WG_SIZE}u) {
     let idx = base + l;
-    wgScan[l] = select(0u, spineSums[idx], idx < spineLen);
+    wgScan[pl] = select(0u, spineSums[idx], idx < spineLen);
     workgroupBarrier();
 
     var offset: u32 = 1u;
     for (var d: u32 = ${SCAN_WG_SIZE >> 1}u; d > 0u; d = d >> 1u) {
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = scanPad(offset * (2u * l + 1u) - 1u);
+        let bi = scanPad(offset * (2u * l + 2u) - 1u);
         wgScan[bi] = wgScan[bi] + wgScan[ai];
       }
       offset = offset << 1u;
       workgroupBarrier();
     }
-    let chunkTotal = wgScan[${SCAN_WG_SIZE - 1}u];
+    let chunkTotal = wgScan[${SCAN_LAST_PAD}u];
     workgroupBarrier();
     if (l == 0u) {
-      wgScan[${SCAN_WG_SIZE - 1}u] = 0u;
+      wgScan[${SCAN_LAST_PAD}u] = 0u;
     }
     workgroupBarrier();
     for (var d: u32 = 1u; d < ${SCAN_WG_SIZE}u; d = d << 1u) {
       offset = offset >> 1u;
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = scanPad(offset * (2u * l + 1u) - 1u);
+        let bi = scanPad(offset * (2u * l + 2u) - 1u);
         let tmp = wgScan[ai];
         wgScan[ai] = wgScan[bi];
         wgScan[bi] = wgScan[bi] + tmp;
@@ -1238,7 +1252,7 @@ fn cs_radix_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
       workgroupBarrier();
     }
     if (idx < spineLen) {
-      spineSums[idx] = wgScan[l] + carry;
+      spineSums[idx] = wgScan[pl] + carry;
     }
     carry = carry + chunkTotal;
     workgroupBarrier();
@@ -1589,7 +1603,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         wgsl,
         entryPoints: ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine'],
         storageBufferCount: 3,
-        workgroupMemoryBytes: SCAN_WG_SIZE * elemBytes,
+        workgroupMemoryBytes: SCAN_PAD_SIZE * elemBytes,
         workgroupSize: SCAN_WG_SIZE,
       });
     } else if (n.kind === 'compact') {
@@ -1609,7 +1623,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         scanWgsl,
         entryPoints: ['cs_compact_flags', 'cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine', 'cs_compact_scatter'],
         storageBufferCount: 5, // scatter stage uses 5 storage buffers <= 8
-        workgroupMemoryBytes: SCAN_WG_SIZE * 4,
+        workgroupMemoryBytes: SCAN_PAD_SIZE * 4,
         workgroupSize: SCAN_WG_SIZE,
       });
     } else if (n.kind === 'radixSort') {
@@ -1629,7 +1643,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         wgsl,
         entryPoints: ['cs_radix_histogram', 'cs_radix_scan_blocks', 'cs_radix_scan_spine', 'cs_radix_add_spine', 'cs_radix_scatter'],
         storageBufferCount: 6, // <= 8
-        workgroupMemoryBytes: (bins + SCAN_WG_SIZE) * 4, // <= 1536 B << 16 KB
+        workgroupMemoryBytes: (bins + SCAN_PAD_SIZE) * 4, // <= 1552 B << 16 KB
         workgroupSize: SCAN_WG_SIZE,
       });
     }

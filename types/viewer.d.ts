@@ -315,6 +315,15 @@ export interface ViewerTelemetry {
   shadowCascades?: number;
   /** Count of WebGPU `uncapturederror` events observed on the active device. */
   uncapturedErrors?: number;
+  drsScale?: number;
+  gpuFrameMs?: number | null;
+  passTimingsMs?: Record<string, number> | null;
+  vramBreakdownMB?: Record<string, number>;
+  uploadBytesLastFrame?: number;
+  uploadBytesTotal?: number;
+  shadowStats?: { sunCulled: number; localCulled: number; localCacheHits: number; localDraws: number };
+  subgroupsCulling?: boolean;
+  preSkinning?: boolean;
   /** The software renderer draws at this size and stretches the picture. */
   renderWidth?: number;
   renderHeight?: number;
@@ -403,6 +412,8 @@ export interface MountViewerOptions {
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field pipelines before LRU eviction. */
   maxFieldPipelines?: number;
+  /** Opt-in WebGPU timestamp-query pass profiling (`gpuFrameMs` & `passTimingsMs` when supported). */
+  timestampQueries?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;

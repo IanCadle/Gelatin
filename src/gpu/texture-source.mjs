@@ -51,18 +51,23 @@ export function sniffImageDimensions(bytes) {
   return { width: 0, height: 0, isKtx2: false };
 }
 
-const KTX2 = 'a KTX2 picture can only be shown from a GLB, loaded with loadGLB(file, { ktx2Transcoder })';
+const KTX2_MIN_HEADER = 80;
+const KTX2 = 'a KTX2 picture needs a complete .ktx2 file (>= 80 bytes) or loadGLB(file, { ktx2Transcoder })';
 
 /**
  * The picture behind a material's texture slot, in one form for every renderer: pixels (`rgba`), native compressed blocks
- * (`compressed` + `gpuFormat` + `mipLevels`), a `bitmap` to copy, a `gpuTexture`, or a file to decode (`bytes` or `url`).
+ * (`compressed` + `gpuFormat` + `mipLevels`), standalone `.ktx2` (`isKtx2`), a `bitmap` to copy, a `gpuTexture`, or a file (`bytes` or `url`).
  */
 export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(`A material's texture is left out: ${why}.`)) {
   const no = (why) => { refuse(why); return null; };
-  const source = (key, parts) => ({ bitmap: null, rgba: null, bytes: null, gpuTexture: null, url: null, compressed: false, gpuFormat: null, mipLevels: null, width: 0, height: 0, key, ...parts });
+  const source = (key, parts) => ({ bitmap: null, rgba: null, bytes: null, gpuTexture: null, url: null, compressed: false, isKtx2: false, gpuFormat: null, mipLevels: null, width: 0, height: 0, key, ...parts });
   const listed = (entry, name) => (entry && entry !== ref ? resolveExternalTexSource(entry, scene, refuse) : no(`the scene has no ${name}`));
   const textureAt = (i) => listed(scene?.textures?.[i] ?? scene?.images?.[i], `texture ${i}`);
-  const web = (url) => (url ? source(`url:${url}`, { url }) : no('its URL is empty'));
+  const web = (url) => {
+    if (!url) return no('its URL is empty');
+    const isKtx2 = /\.ktx2(?:[?#]|$)/i.test(url);
+    return source(`url:${url}`, { url, isKtx2, ...(isKtx2 ? { mimeType: 'image/ktx2' } : null) });
+  };
   const drawn = (bitmap) => {
     const [width, height] = pictureSize(bitmap);
     // An <img> has no size until it has loaded.
@@ -70,11 +75,18 @@ export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(
   };
   const file = (data, type) => {
     if (data instanceof Blob) {
-      return type === 'image/ktx2' || data.type === 'image/ktx2' || /\.ktx2$/i.test(data.name) ? no(KTX2) : source(data, { bytes: data, mimeType: type ?? (data.type || 'image/png') });
+      const ktx = type === 'image/ktx2' || data.type === 'image/ktx2' || /\.ktx2$/i.test(data.name);
+      if (ktx) return data.size >= KTX2_MIN_HEADER ? source(data, { bytes: data, mimeType: 'image/ktx2', isKtx2: true }) : no(KTX2);
+      return source(data, { bytes: data, mimeType: type ?? (data.type || 'image/png') });
     }
     const bytes = toU8(data), { width, height, isKtx2 } = sniffImageDimensions(bytes);
     if (!bytes?.length) return no('its bytes are not those of a file: give a Blob, an ArrayBuffer or a Uint8Array');
-    return isKtx2 || type === 'image/ktx2' ? no(KTX2) : source(data, { bytes, mimeType: type ?? 'image/png', width, height });
+    if (isKtx2 || type === 'image/ktx2') {
+      return bytes.length >= KTX2_MIN_HEADER && width > 0 && height > 0
+        ? source(data, { bytes, mimeType: 'image/ktx2', isKtx2: true, width, height })
+        : no(KTX2);
+    }
+    return source(data, { bytes, mimeType: type ?? 'image/png', width, height });
   };
 
   if (typeof ref === 'number') return textureAt(ref);
@@ -104,7 +116,7 @@ export function resolveExternalTexSource(ref, scene, refuse = (why) => warnOnce(
     if (bytes) return file(bytes, ref.mimeType);
     if (ref.bitmap) return drawn(ref.bitmap);
     if (ref.image) return resolveExternalTexSource(ref.image, scene, refuse);
-    if (ref.ktx2) return no(KTX2);
+    if (ref.ktx2) return resolveExternalTexSource(ref.ktx2, scene, refuse);
     if (url) return web(String(url).trim());
     if (typeof ref.index === 'number') return textureAt(ref.index);
     if (typeof ref.imageIndex === 'number') return listed(scene?.images?.[ref.imageIndex], `image ${ref.imageIndex}`);

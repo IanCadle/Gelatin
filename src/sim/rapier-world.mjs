@@ -16,7 +16,7 @@ export function createPhysicsWorld(options = {}) {
     throw new Error(
       'A physics world requires @dimforge/rapier3d-compat: npm i @dimforge/rapier3d-compat, await RAPIER.init(), createPhysicsWorld({ rapier: RAPIER }). For zero-dep queries use createSpatialWorld().',
     );
-  checkKeys(options, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier'], 'createPhysicsWorld()');
+  checkKeys(options, ['gravity', 'fixedDt', 'maxSubSteps', 'rapier', 'floatingOrigin', 'physicsSector', 'sectorSize'], 'createPhysicsWorld()');
   if (!RAPIER.World.prototype.propagateModifiedBodyPositionsToColliders || !RAPIER.Collider?.prototype.contactShape)
     throw new Error('createPhysicsWorld() needs a newer @dimforge/rapier3d-compat (tested with 0.21).');
   const EXCLUDE_SENSORS = RAPIER.QueryFilterFlags?.EXCLUDE_SENSORS ?? 8;
@@ -345,15 +345,94 @@ export function createPhysicsWorld(options = {}) {
     return record?.type === 'dynamic' ? record : null;
   };
 
+  /** Shift every rigid body & cached prevPos by `delta` during a PhysicsSector64 sector rebase. */
+  function shiftOrigin(delta) {
+    const dx = delta[0], dy = delta[1], dz = delta[2];
+    if (!dx && !dy && !dz) return;
+    for (const record of bodies.values()) {
+      const t = record.rigidBody.translation();
+      scratchCenter.x = t.x + dx; scratchCenter.y = t.y + dy; scratchCenter.z = t.z + dz;
+      record.rigidBody.setTranslation(scratchCenter, false);
+      record.prevPos[0] += dx; record.prevPos[1] += dy; record.prevPos[2] += dz;
+      if (record.type === 'kinematic') {
+        const nt = record.rigidBody.nextTranslation();
+        scratchDir.x = nt.x + dx; scratchDir.y = nt.y + dy; scratchDir.z = nt.z + dz;
+        record.rigidBody.setNextKinematicTranslation(scratchDir);
+      }
+    }
+    rapierWorld.propagateModifiedBodyPositionsToColliders();
+  }
+
+  /** Fast batch raycast reusing a single native Rapier filter & persistent scratchRay across all N rays. */
+  function sweepBatch(count, origins, dirs, distArr, scalarDist, mask, ignored, secX, secY, secZ, outHit, outDist, outPts, outNorms, outIds) {
+    const { flags, groups, excludeCollider, needPred } = buildNativeFilter(mask, ignored);
+    const accepts = needPred || stale.size > 0 ? solid(mask, ignored) : null;
+    const pred = needPred ? filter(accepts) : undefined;
+    let hitCount = 0;
+    for (let r = 0; r < count; r++) {
+      const k = r * 3;
+      const rdx = dirs[k], rdy = dirs[k + 1], rdz = dirs[k + 2];
+      const len = hypot(rdx, rdy, rdz);
+      const rawMax = scalarDist >= 0 ? scalarDist : (distArr[r] ?? 0);
+      if (len <= 1e-12 || !(rawMax > 0)) continue;
+      const inv = 1 / len;
+      const dx = rdx * inv, dy = rdy * inv, dz = rdz * inv;
+      const ox = origins[k] - secX, oy = origins[k + 1] - secY, oz = origins[k + 2] - secZ;
+      const maxD = min(rawMax, 1e30);
+      scratchRay.origin.x = ox; scratchRay.origin.y = oy; scratchRay.origin.z = oz;
+      scratchRay.dir.x = dx; scratchRay.dir.y = dy; scratchRay.dir.z = dz;
+      let bestDist = maxD + 1, bestId = null, nx = -dx, ny = -dy, nz = -dz;
+      const hit = rapierWorld.castRayAndGetNormal(scratchRay, maxD, true, flags, groups, excludeCollider, undefined, pred);
+      if (hit) {
+        bestDist = hit.timeOfImpact;
+        bestId = byCollider.get(hit.collider.handle)?.id ?? null;
+        const n = hit.normal;
+        if (hypot(n.x, n.y, n.z) > 0.5) { nx = n.x; ny = n.y; nz = n.z; }
+      }
+      if (stale.size > 0) {
+        scratchCenter.x = ox; scratchCenter.y = oy; scratchCenter.z = oz;
+        for (const record of fresh(accepts, scratchCenter, 0, [dx, dy, dz], maxD)) {
+          const found = record.collider.castRayAndGetNormal(scratchRay, maxD, true);
+          if (found && found.timeOfImpact < bestDist) {
+            bestDist = found.timeOfImpact;
+            bestId = record.id;
+            const n = found.normal;
+            if (hypot(n.x, n.y, n.z) > 0.5) { nx = n.x; ny = n.y; nz = n.z; }
+            else { nx = -dx; ny = -dy; nz = -dz; }
+          }
+        }
+      }
+      if (bestDist <= maxD) {
+        outHit[r] = 1;
+        hitCount++;
+        outDist[r] = bestDist;
+        outIds[r] = bestId;
+        outPts[k] = ox + dx * bestDist + secX;
+        outPts[k + 1] = oy + dy * bestDist + secY;
+        outPts[k + 2] = oz + dz * bestDist + secZ;
+        outNorms[k] = nx; outNorms[k + 1] = ny; outNorms[k + 2] = nz;
+      }
+    }
+    return hitCount;
+  }
+
   const world = createWorld(
     'rapier',
-    { fixedDt: options.fixedDt, maxSubSteps: options.maxSubSteps },
+    {
+      fixedDt: options.fixedDt,
+      maxSubSteps: options.maxSubSteps,
+      floatingOrigin: options.floatingOrigin,
+      physicsSector: options.physicsSector,
+      sectorSize: options.sectorSize,
+    },
     {
       has: (id) => bodies.has(id),
       ids: () => bodies.keys(),
       add,
       tick,
       sweep,
+      sweepBatch,
+      shiftOrigin,
       pushOut,
       clear() {
         rapierWorld?.free();

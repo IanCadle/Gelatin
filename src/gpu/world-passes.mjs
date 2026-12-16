@@ -82,10 +82,15 @@ export class HugeWorldPasses {
     this._req = { gi: 0, vsm: 0, rvt: 0, atmo: 0 };
     this._disposed = false;
 
-    // Lazy DDGI CWBVH cache
+    // Lazy DDGI CWBVH cache + incremental GPU TLAS refitter (zero BLAS rebuild on transform/RTE changes!)
     this._sceneBufMod = null;
     this._ddgiBvh = null;
-    this._ddgiBvhKey = '';
+    this._ddgiXformKey = '';
+    this._ddgiTopoRecs = [];
+    this._ddgiObjScratch = [];
+    this._ddgiTlasBuilder = null;
+    this.ddgiBvhRebuilds = 0;
+    this.ddgiTlasRefits = 0;
 
     // Lazy VSM page rasterizer & non-blocking feedback readback
     this._vsmPagePipe = null;
@@ -120,7 +125,11 @@ export class HugeWorldPasses {
   _freeDdgiBvh() {
     this._ddgiBvh?.destroy?.();
     this._ddgiBvh = null;
-    this._ddgiBvhKey = '';
+    this._ddgiXformKey = '';
+    this._ddgiTopoRecs = [];
+    this._ddgiObjScratch = [];
+    this._ddgiTlasBuilder?.destroy?.();
+    this._ddgiTlasBuilder = null;
   }
 
   _freeVsmExtras() {
@@ -310,21 +319,65 @@ export class HugeWorldPasses {
     };
   }
 
-  _ensureDdgiBvh(rte64) {
+  _ensureDdgiBvh(rte64, enc = null) {
     const r = this.r, w = r._world;
     if (!w || !this._sceneBufMod?.sceneToBuffers || !r.device) return null;
-    const key = `${w.shadowVersion}:${w.records?.size ?? 0}:${r._floatingOrigin.epoch}`;
-    if (this._ddgiBvh && this._ddgiBvhKey === key) return this._ddgiBvh;
-    this._freeDdgiBvh();
+    if (w._dirtyPosPlans?.size) w.flushPendingPositions();
     const ox = rte64[0] || 0, oy = rte64[1] || 0, oz = rte64[2] || 0;
+    const xformKey = `${w.shadowVersion}:${r._floatingOrigin.epoch}`;
+    const list = w.records.list;
+
+    // Fast topology check: same visible records, mesh sources, and material slots -> incremental TLAS refit (0 BLAS rebuilds!)
+    let visCount = 0;
+    let topoSame = Boolean(this._ddgiBvh && this._ddgiTopoRecs.length > 0);
+    for (let i = 0; i < list.length; i++) {
+      const rec = list[i];
+      if (!rec.visible || !rec.mesh?.source?.positions) continue;
+      if (topoSame) {
+        const prev = this._ddgiTopoRecs[visCount];
+        if (!prev || prev.rec !== rec || prev.mesh !== rec.mesh.source || prev.matSlot !== (rec.material?.slot ?? -1)) topoSame = false;
+      }
+      visCount++;
+    }
+    if (visCount === 0) { if (this._ddgiBvh) this._freeDdgiBvh(); return null; }
+    if (topoSame && visCount !== this._ddgiTopoRecs.length) topoSame = false;
+
+    if (topoSame) {
+      if (this._ddgiXformKey === xformKey) return this._ddgiBvh;
+      for (let i = 0; i < visCount; i++) {
+        const rec = this._ddgiTopoRecs[i].rec;
+        const m = this._ddgiObjScratch[i].matrix;
+        m.set(rec.matrix);
+        m[12] = rec.pos64[0] - ox;
+        m[13] = rec.pos64[1] - oy;
+        m[14] = rec.pos64[2] - oz;
+      }
+      if (enc && this._sceneBufMod.GpuTlasBuilder && !this._ddgiTlasBuilder) {
+        this._ddgiTlasBuilder = new this._sceneBufMod.GpuTlasBuilder(r.device, { initialCapacity: visCount });
+      }
+      this._sceneBufMod.refitPackedSceneTransforms(this._ddgiBvh, this._ddgiObjScratch, {
+        device: r.device,
+        encoder: enc,
+        tlasBuilder: this._ddgiTlasBuilder,
+      });
+      this._ddgiXformKey = xformKey;
+      this.ddgiTlasRefits++;
+      return this._ddgiBvh;
+    }
+
+    // Topology changed (added/removed/mesh swapped/material changed): full CWBVH BLAS + TLAS build.
+    this._freeDdgiBvh();
+    const topoRecs = [];
     const objects = [];
-    for (const rec of w.records.list) {
+    for (let i = 0; i < list.length; i++) {
+      const rec = list[i];
       if (!rec.visible || !rec.mesh?.source?.positions) continue;
       const m = new Float32Array(rec.matrix);
       m[12] = rec.pos64[0] - ox;
       m[13] = rec.pos64[1] - oy;
       m[14] = rec.pos64[2] - oz;
       const lk = rec.material?.look;
+      topoRecs.push({ rec, mesh: rec.mesh.source, matSlot: rec.material?.slot ?? -1 });
       objects.push({
         id: rec.id,
         mesh: rec.mesh.source,
@@ -338,10 +391,12 @@ export class HugeWorldPasses {
         } : undefined,
       });
     }
-    if (!objects.length) return null;
     const packed = this._sceneBufMod.sceneToBuffers({ objects }, { device: r.device });
     this._ddgiBvh = packed;
-    this._ddgiBvhKey = key;
+    this._ddgiTopoRecs = topoRecs;
+    this._ddgiObjScratch = objects;
+    this._ddgiXformKey = xformKey;
+    this.ddgiBvhRebuilds++;
     return packed;
   }
 
@@ -453,10 +508,12 @@ export class HugeWorldPasses {
           rp.setPipeline(this._vsmPagePipe);
           rp.setBindGroup(0, this._vsmPageBg, [slot * 256]);
           rp.setVertexBuffer(0, w.vertexBuffer);
-          rp.setIndexBuffer(w.indexBuffer, 'uint32');
+          let curIdxFmt = null;
           for (let i = 0; i < shadowItems.length; i++) {
             const it = shadowItems[i];
             if (!it.n || it.sk) continue;
+            const fmt = it.mesh.indexFormat ?? 'uint32';
+            if (fmt !== curIdxFmt) { curIdxFmt = fmt; rp.setIndexBuffer(fmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, fmt); }
             rp.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
           }
         });
@@ -487,7 +544,7 @@ export class HugeWorldPasses {
     }
 
     if (this.ddgiActive && this.ddgi && !this.ddgi._disposed) {
-      const bvh = this._ensureDdgiBvh(rte64);
+      const bvh = this._ensureDdgiBvh(rte64, enc);
       this.ddgi.updateOrigin64(eye64, rte64, {
         sunDir: e.sunDir,
         sunColor: e.sunColor,
@@ -569,6 +626,8 @@ export class HugeWorldPasses {
       vsmActive: this.vsmActive,
       rvtActive: this.rvtActive,
       planetAtmoActive: this.planetAtmoActive,
+      ddgiBvhRebuilds: this.ddgiBvhRebuilds,
+      ddgiTlasRefits: this.ddgiTlasRefits,
     };
   }
 

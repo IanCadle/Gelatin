@@ -73,8 +73,13 @@ export class MaterialTextures {
       for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
         const hasAux = Boolean(maps.emissive || maps.aniso || maps.thick);
-        set = { ...maps, hasEmissive: Boolean(maps.emissive), hasAux, size: hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
+        set = { ...maps, hasEmissive: Boolean(maps.emissive), hasAux, isCutout: false, alphaCutoff: 0, size: hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
+      }
+      if ((mat.look.alphaCutoff ?? 0) > 0.001) {
+        if (!set.isCutout) set.stale = true;
+        set.isCutout = true;
+        set.alphaCutoff = Math.max(set.alphaCutoff, mat.look.alphaCutoff);
       }
       for (const src of sourcesOf(set)) { src._failed = false; if (src.gpuTexture && (again || !set.users)) this.keep(src); }
       set.stale ||= again;
@@ -134,6 +139,9 @@ export class MaterialTextures {
       const size = this.wantedSize(usesBase);
       const wantBase = usesBase && this.baker.layerCount > 0;
       let rebuild = this.outdated || !this.arrays || size > this.arrays.size || (wantBase && !this.separate && !this.arrays.baseCount);
+      if (!rebuild) {
+        for (const s of this.sets) if (s.stale && !this.arrays.canUpdateSpec?.(s)) { rebuild = true; break; }
+      }
       if (!rebuild) for (const s of this.sets) {
         if (s.baseLayer >= 0 || s.noRoom) continue;
         s.baseLayer = this.layers.alloc(s.size);
@@ -184,7 +192,8 @@ export class MaterialTextures {
     let big = 0, layers = usesBase ? Math.max(this.baker.layerCount, PBR_BASE_LAYER_COUNT) : 0;
     for (const s of this.sets) { layers += s.size; for (const src of sourcesOf(s)) big = Math.max(big, this.sizeOf(src)); }
     if (!big) return Math.max(64, this.baker.size || 512);
-    let size = 64;
+    const hasComp = [...this.sets].some((s) => sourcesOf(s).some((src) => src.compressed && src.gpuFormat));
+    let size = hasComp ? 4 : 64;
     while (size < big && size < maxDim) size <<= 1;
     while (layers > 32 && size > 256 && layers * size * size * 16 > MB512) size >>= 1;
     return Math.min(size, maxDim);
@@ -192,7 +201,8 @@ export class MaterialTextures {
 
   build(size, usesBase) {
     const maxLayers = this.device.limits?.maxTextureArrayLayers ?? 256;
-    this.separate = usesBase && !this.oneSet && size > 1024;
+    const hasCompressed = [...this.sets].some((s) => sourcesOf(s).some((src) => src.compressed && src.gpuFormat));
+    this.separate = usesBase && !this.oneSet && (size > 1024 || hasCompressed);
     const includeBase = usesBase && !this.separate && this.baker.layerCount > 0;
     const base = includeBase ? this.baker.layerCount : 0;
     let next = base;
@@ -232,6 +242,19 @@ export class MaterialTextures {
   }
 
   async decode(src) {
+    if (src.isKtx2 || src.mimeType === 'image/ktx2' || (src.url && /\.ktx2(?:[?#]|$)/i.test(src.url))) {
+      let raw;
+      if (src.bytes instanceof Blob) raw = new Uint8Array(await src.bytes.arrayBuffer());
+      else if (src.bytes) raw = src.bytes instanceof Uint8Array ? src.bytes : new Uint8Array(src.bytes.buffer ?? src.bytes);
+      else {
+        const resp = await fetch(src.url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        raw = new Uint8Array(await resp.arrayBuffer());
+      }
+      const { parseKTX2 } = await import('../gltf/ktx2.mjs');
+      const parsed = await parseKTX2(raw);
+      return { __ktx2: true, parsed };
+    }
     if (src.bitmap?.decode) { await src.bitmap.decode(); return src.bitmap; }
     let bytes = src.bytes && new Blob([src.bytes], { type: src.mimeType || 'image/png' });
     if (!bytes) {
@@ -246,6 +269,20 @@ export class MaterialTextures {
   arrived(src, bm) {
     let wanted = false;
     for (const s of this.sets) if (sourcesOf(s).some((x) => x.key === src.key)) { s.stale = true; wanted = true; }
+    if (bm?.__ktx2) {
+      if (wanted && !this.disposed) {
+        const p = bm.parsed;
+        src.width = p.width | 0; src.height = p.height | 0;
+        src.compressed = Boolean(p.compressed && p.gpuFormat && p.mipLevels?.length);
+        src.gpuFormat = p.gpuFormat ?? null;
+        src.mipLevels = p.mipLevels ?? null;
+        src.rgba = p.rgba ?? null;
+        if (src.srgb === undefined && p.srgb !== undefined) src.srgb = p.srgb;
+        src.isKtx2 = false;
+        this.outdated = true;
+      }
+      return;
+    }
     if (wanted && !this.disposed) this.images.set(src.key, bm);
     else if (bm !== src.bitmap) bm.close?.();
   }

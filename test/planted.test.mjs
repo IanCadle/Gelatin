@@ -393,11 +393,11 @@ test('answers with letters of more than one byte carry the right length', async 
   const input = new PassThrough(), output = new PassThrough(), said = [];
   output.on('data', (d) => said.push(d));
   startMcpServer({ input, output });
-  const json = JSON.stringify({ jsonrpc: '2.0', id: 'Grüße', method: 'ping' });
+  const json = JSON.stringify({ jsonrpc: '2.0', id: 'Grï¿½ï¿½e', method: 'ping' });
   input.write(`Content-Length: ${new TextEncoder().encode(json).length}\r\n\r\n${json}`);
   for (let i = 0; i < 100 && !said.length; i++) await new Promise((r) => setTimeout(r, 10));
   const all = Buffer.concat(said), head = all.indexOf('\r\n\r\n'), length = Number(/Content-Length: (\d+)/.exec(all.subarray(0, head))[1]);
-  assert.equal(length, all.length - head - 4); assert.equal(JSON.parse(all.subarray(head + 4)).id, 'Grüße');
+  assert.equal(length, all.length - head - 4); assert.equal(JSON.parse(all.subarray(head + 4)).id, 'Grï¿½ï¿½e');
 });
 
 test('two objects that ask for the same pick id get two, and each is found by its own', async () => {
@@ -413,7 +413,7 @@ test('vertex colours brighter than 1 stay white', async () => {
     log.calls.length = 0; await v.advance(0);
     const c = log.calls.find((x) => x.kind === 'drawIndexed' && x.pipeline.d.vertex.buffers.some((b) => b.attributes.some((a) => a.format === 'unorm8x4')));
     const slot = c.pipeline.d.vertex.buffers.findIndex((b) => b.attributes.some((a) => a.format === 'unorm8x4')), { buffer, offset } = c.vertexBuffers[slot];
-    const first = new Uint32Array(c.indexBuffer.buffer.mem.slice(c.indexBuffer.offset + c.args[2] * 4, c.indexBuffer.offset + c.args[2] * 4 + 4).buffer)[0] + c.args[3];
+    const is16 = c.indexBuffer.format === 'uint16', ibStride = is16 ? 2 : 4, Idx = is16 ? Uint16Array : Uint32Array; const first = new Idx(c.indexBuffer.buffer.mem.slice(c.indexBuffer.offset + c.args[2] * ibStride, c.indexBuffer.offset + c.args[2] * ibStride + ibStride).buffer)[0] + c.args[3];
     assert.deepEqual([...buffer.mem.subarray(offset + first * 12, offset + first * 12 + 4)], [255, 255, 255, 255]);
   });
 });

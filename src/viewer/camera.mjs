@@ -37,6 +37,8 @@ const NOT_OURS = { position: 'eye', pos: 'eye', from: 'eye', lookAt: 'target', a
 // Optional app bookmark metadata fields ignored quietly on poses passed to setCamera()/flyTo().
 const POSE_META_KEYS = /* @__PURE__ */ new Set(['id', 'name', 'label', 'caption', 'description']);
 
+function setNorm(dst, x, y, z) { const l = Math.hypot(x, y, z), k = l > 1e-12 ? 1 / l : 0; dst[0] = x * k; dst[1] = y * k; dst[2] = z * k; }
+
 /** The usable part of a pose. What getCameraState() returns is a pose with more in it. */
 function readPose(pose, rules, where, say) {
   const state = Boolean(pose?.viewProjGL);
@@ -148,7 +150,11 @@ export class OrbitCameraController {
     this._listeners = [];
     this._rect = null;
     this._rectObserver = null;
+    this._cached = this._reuse = null;
+    this._ck = new Float64Array(17);
+    this._cv = new Float64Array(17);
     this._dirty = true;
+    this._damping = false;
 
     this._explicitReducedMotion = typeof opts.reducedMotion === 'boolean' ? opts.reducedMotion : null;
     this._mediaReducedMotion = false;
@@ -207,6 +213,12 @@ export class OrbitCameraController {
     this._dirty = true;
   }
 
+  _changed(snap = false) {
+    if (snap || this.reducedMotion) this._snapToDesired();
+    this._dirty = true;
+    this._callbacks.onChange?.(this);
+  }
+
   saveHome() {
     this._home = {
       target: [...this.desiredTarget],
@@ -237,11 +249,7 @@ export class OrbitCameraController {
     this.far = this._home.far;
     this.desiredRoll = this._home.roll;
     this.desiredPrincipalOffset = [...this._home.principalOffset];
-    if (opts.immediate || this.reducedMotion) {
-      this._snapToDesired();
-    }
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed(opts.immediate);
   }
 
   /** `yaw`, or the same direction some whole turns on, so that a smooth move takes the short way round. */
@@ -271,13 +279,8 @@ export class OrbitCameraController {
     this.desiredDistance = dist;
     this.desiredYaw = this._turnTo(yaw, opts.immediate !== false);
     this.desiredPitch = pitch;
-
-    if (opts.immediate !== false || this.reducedMotion) {
-      this._snapToDesired();
-    }
     if (opts.saveHome) this.saveHome();
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed(opts.immediate !== false);
   }
 
   setPose(pose = {}, opts = {}) {
@@ -307,12 +310,8 @@ export class OrbitCameraController {
     if (p.yaw !== undefined) this.desiredYaw = p.yaw;
     if (p.pitch !== undefined) this.desiredPitch = clamp(p.pitch, -MAX_PITCH, MAX_PITCH);
     if (p.distance !== undefined) this.desiredDistance = this._allow(p.distance);
-    if (opts.immediate !== false || this.reducedMotion) {
-      this._snapToDesired();
-    }
     if (opts.saveHome) this.saveHome();
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed(opts.immediate !== false);
   }
 
   /**
@@ -345,30 +344,20 @@ export class OrbitCameraController {
     this.near = Math.max(0.005, Math.min(0.25, dist * 0.002));
     this.far = Math.max(100, dist * 25 + radius * 16);
 
-    if (!opts.animate || this.reducedMotion) {
-      this._snapToDesired();
-    }
-    if (opts.saveHome !== false) {
-      this.saveHome();
-    }
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    if (opts.saveHome !== false) this.saveHome();
+    this._changed(!opts.animate);
   }
 
   orbit(deltaYaw, deltaPitch) {
     this.desiredYaw += deltaYaw;
     this.desiredPitch = clamp(this.desiredPitch + deltaPitch, -MAX_PITCH, MAX_PITCH);
-    if (this.reducedMotion) this._snapToDesired();
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed();
   }
 
   zoom(factor) {
     this.desiredDistance = clamp(this.desiredDistance * factor, this.minDistance, this.maxDistance);
     if (this.ortho && this.orthoHeight != null) this.orthoHeight = Math.max(1e-4, this.orthoHeight * factor);
-    if (this.reducedMotion) this._snapToDesired();
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed();
   }
 
   pan(dxNorm, dyNorm) {
@@ -384,9 +373,7 @@ export class OrbitCameraController {
     this.desiredTarget[0] += right[0] * tx + camUp[0] * ty;
     this.desiredTarget[1] += right[1] * tx + camUp[1] * ty;
     this.desiredTarget[2] += right[2] * tx + camUp[2] * ty;
-    if (this.reducedMotion) this._snapToDesired();
-    this._dirty = true;
-    this._callbacks.onChange?.(this);
+    this._changed();
   }
 
   /**
@@ -397,6 +384,7 @@ export class OrbitCameraController {
       const moved = this._dirty;
       this._snapToDesired();
       this._dirty = false;
+      this._damping = false;
       return moved;
     }
     const clampedDt = clamp(dt, 0, 0.1);
@@ -429,76 +417,70 @@ export class OrbitCameraController {
       this.principalOffset[0] += dox * alpha;
       this.principalOffset[1] += doy * alpha;
       moved = true;
+      this._damping = true;
     } else {
       this._snapToDesired();
+      this._damping = false;
     }
     this._dirty = false;
     return moved;
   }
 
-  _computeEye(target, yaw, pitch, distance) {
+  _computeEye(target, yaw, pitch, distance, out = [0, 0, 0]) {
     const cp = Math.cos(pitch);
-    const sp = Math.sin(pitch);
-    const sy = Math.sin(yaw);
-    const cy = Math.cos(yaw);
-    return [
-      target[0] + distance * cp * sy,
-      target[1] + distance * sp,
-      target[2] + distance * cp * cy,
-    ];
+    out[0] = target[0] + distance * cp * Math.sin(yaw);
+    out[1] = target[1] + distance * Math.sin(pitch);
+    out[2] = target[2] + distance * cp * Math.cos(yaw);
+    return out;
   }
 
-  getCameraState(aspect = this.aspect) {
+  _syncKey(a, o, oh) {
+    const ck = this._ck, cv = this._cv, t = this.target, u = this.up, p = this.principalOffset;
+    cv[0] = a; cv[1] = this.yaw; cv[2] = this.pitch; cv[3] = this.distance; cv[4] = this.fovY; cv[5] = this.near; cv[6] = this.far; cv[7] = this.roll; cv[8] = o ? oh : -1;
+    for (let i = 0; i < 3; i++) { cv[9 + i] = t[i]; cv[12 + i] = u[i]; }
+    cv[15] = p[0]; cv[16] = p[1];
+    let ok = true;
+    for (let i = 0; i < 17; i++) if (ck[i] !== cv[i]) { ck[i] = cv[i]; ok = false; }
+    return ok;
+  }
+
+  getCameraState(aspect = this.aspect, reuse = false) {
     const a = Number.isFinite(aspect) && aspect > 0 ? aspect : this.aspect;
     this.aspect = a;
-    const eye = this._computeEye(this.target, this.yaw, this.pitch, this.distance);
-    const target = [this.target[0], this.target[1], this.target[2]];
-    const baseUp = [this.up[0], this.up[1], this.up[2]];
-    const roll = this.roll;
-    const up = roll ? applyCameraRoll(eye, target, baseUp, roll) : baseUp;
-    const principalOffset = [this.principalOffset[0], this.principalOffset[1]];
-    const forward = vec3.normalize(vec3.sub(target, eye));
-    const right = vec3.normalize(vec3.cross(forward, up));
-
-    const view = mat4.lookAt(eye, target, up);
-    const orthoH = this.orthoHeight > 0 ? this.orthoHeight : 2 * this.distance * Math.tan(this.fovY * 0.5);
-    let projReversedZ, projGL;
-    if (this.ortho) {
-      const halfH = orthoH * 0.5, halfW = halfH * a;
-      projReversedZ = mat4.ortho01(-halfW, halfW, -halfH, halfH, this.far, this.near);
-      projGL = mat4.orthoGL(-halfW, halfW, -halfH, halfH, this.near, this.far);
-    } else {
-      projReversedZ = mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far, undefined, principalOffset);
-      projGL = mat4.perspectiveGL(this.fovY, a, this.near, this.far, undefined, principalOffset);
+    const o = Boolean(this.ortho), oh = this.orthoHeight > 0 ? this.orthoHeight : 2 * this.distance * Math.tan(this.fovY * 0.5);
+    if (this._syncKey(a, o, oh) && (this._cached || (reuse && this._reuse))) return this._cached ?? this._reuse;
+    let s = reuse ? this._reuse : null;
+    if (!s) {
+      const m = () => new Float32Array(16), v = () => [0, 0, 0];
+      s = Object.defineProperties({
+        eye: v(), target: v(), up: v(), forward: v(), right: v(), principalOffset: [0, 0],
+        view: m(), projReversedZ: m(), projGL: m(), viewProjReversedZ: m(), viewProjGL: m(),
+      }, { ortho: { value: false, writable: true, enumerable: false }, orthoHeight: { value: null, writable: true, enumerable: false } });
+      if (reuse) this._reuse = s;
     }
-    const viewProjReversedZ = mat4.multiply(projReversedZ, view);
-    const viewProjGL = mat4.multiply(projGL, view);
-
-    const state = {
-      eye,
-      target,
-      up,
-      forward,
-      right,
-      yaw: this.yaw,
-      pitch: this.pitch,
-      distance: this.distance,
-      fovY: this.fovY,
-      aspect: a,
-      near: this.near,
-      far: this.far,
-      principalOffset,
-      roll,
-      view,
-      projReversedZ,
-      projGL,
-      viewProjReversedZ,
-      viewProjGL,
-    };
-    return Object.defineProperties(state, {
-      ortho: { value: Boolean(this.ortho), enumerable: false },
-      orthoHeight: { value: this.ortho ? orthoH : null, enumerable: false },
-    });
+    const t = this.target, u = this.up, po = this.principalOffset;
+    const e = this._computeEye(t, this.yaw, this.pitch, this.distance, s.eye);
+    const up = this.roll ? applyCameraRoll(e, t, u, this.roll) : u;
+    for (let i = 0; i < 3; i++) { s.target[i] = t[i]; s.up[i] = up[i]; }
+    s.principalOffset[0] = po[0]; s.principalOffset[1] = po[1];
+    setNorm(s.forward, t[0] - e[0], t[1] - e[1], t[2] - e[2]);
+    const f = s.forward;
+    setNorm(s.right, f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]);
+    s.yaw = this.yaw; s.pitch = this.pitch; s.distance = this.distance; s.fovY = this.fovY;
+    s.aspect = a; s.near = this.near; s.far = this.far; s.roll = this.roll; s.ortho = o; s.orthoHeight = o ? oh : null;
+    mat4.lookAt(e, s.target, s.up, s.view);
+    if (o) {
+      const hh = oh * 0.5, hw = hh * a;
+      mat4.ortho01(-hw, hw, -hh, hh, this.far, this.near, s.projReversedZ);
+      mat4.orthoGL(-hw, hw, -hh, hh, this.near, this.far, s.projGL);
+    } else {
+      mat4.perspectiveReversedZ(this.fovY, a, this.near, this.far, s.projReversedZ, po);
+      mat4.perspectiveGL(this.fovY, a, this.near, this.far, s.projGL, po);
+    }
+    mat4.multiply(s.projReversedZ, s.view, s.viewProjReversedZ);
+    mat4.multiply(s.projGL, s.view, s.viewProjGL);
+    this._cached = reuse ? null : s;
+    return s;
   }
 
   /** Alias for `getCameraState()` preserving full camera state including `principalOffset` and `roll`. */
@@ -641,53 +623,25 @@ export class OrbitCameraController {
 
     add(element, 'keydown', (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      let handled = true;
-      switch (e.key) {
-        case 'ArrowLeft':
-          this._callbacks.onUserInput?.(this);
-          if (e.shiftKey) this.pan(-0.06, 0);
-          else this.orbit(-this.keyOrbitStep, 0);
-          break;
-        case 'ArrowRight':
-          this._callbacks.onUserInput?.(this);
-          if (e.shiftKey) this.pan(0.06, 0);
-          else this.orbit(this.keyOrbitStep, 0);
-          break;
-        case 'ArrowUp':
-          this._callbacks.onUserInput?.(this);
-          if (e.shiftKey) this.pan(0, 0.06);
-          else this.orbit(0, this.keyOrbitStep);
-          break;
-        case 'ArrowDown':
-          this._callbacks.onUserInput?.(this);
-          if (e.shiftKey) this.pan(0, -0.06);
-          else this.orbit(0, -this.keyOrbitStep);
-          break;
-        case '+':
-        case '=':
-          this._callbacks.onUserInput?.(this);
-          this.zoom(this.keyZoomFactor);
-          break;
-        case '-':
-        case '_':
-          this._callbacks.onUserInput?.(this);
-          this.zoom(1 / this.keyZoomFactor);
-          break;
-        case 'r':
-        case 'R':
-          this._callbacks.onUserInput?.(this);
-          this.reset();
-          break;
-        default:
-          if (this.enableAovHotkeys && e.key >= '0' && e.key <= '7') {
-            const idx = Number(e.key);
-            const mode = AOV_HOTKEY_MODES[idx];
-            if (mode) this._callbacks.onAovHotkey?.(mode, idx);
-          } else {
-            handled = false;
-          }
+      const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+      const d = dirs[e.key];
+      if (d) {
+        this._callbacks.onUserInput?.(this);
+        if (e.shiftKey) this.pan(d[0] * 0.06, d[1] * 0.06);
+        else this.orbit(d[0] * this.keyOrbitStep, d[1] * this.keyOrbitStep);
+      } else if (e.key === '+' || e.key === '=' || e.key === '-' || e.key === '_') {
+        this._callbacks.onUserInput?.(this);
+        this.zoom(e.key === '+' || e.key === '=' ? this.keyZoomFactor : 1 / this.keyZoomFactor);
+      } else if (e.key === 'r' || e.key === 'R') {
+        this._callbacks.onUserInput?.(this);
+        this.reset();
+      } else if (this.enableAovHotkeys && e.key >= '0' && e.key <= '7') {
+        const idx = Number(e.key), mode = AOV_HOTKEY_MODES[idx];
+        if (mode) this._callbacks.onAovHotkey?.(mode, idx);
+      } else {
+        return;
       }
-      if (handled) e.preventDefault();
+      e.preventDefault();
     });
   }
 

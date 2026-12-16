@@ -214,18 +214,7 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
   let visibleTriangles = 0, culledFrustum = 0, culledCone = 0, culledLod = 0, bvhNodesVisited = 0;
   const stack = new Int32Array(512);
 
-  const projError = (err, wx, wy, wz, wr, errScale) => {
-    if (err >= ROOT_PARENT_ERROR * 0.5) return 1e30;
-    const dist = len3(wx - camPos[0], wy - camPos[1], wz - camPos[2]);
-    const denom = isOrtho ? 1.0 : Math.max(dist - wr, 0.05);
-    return ((err * errScale) / denom) * projScale;
-  };
-  const projErrorMin = (err, wx, wy, wz, wr, errScale) => {
-    if (err >= ROOT_PARENT_ERROR * 0.5) return 1e30;
-    const dist = len3(wx - camPos[0], wy - camPos[1], wz - camPos[2]);
-    const denom = isOrtho ? 1.0 : Math.max(dist + wr, 0.05);
-    return ((err * errScale) / denom) * projScale;
-  };
+  const projError = (err, wx, wy, wz, wr, errScale, sgn = -1) => (err >= ROOT_PARENT_ERROR * 0.5 ? 1e30 : ((err * errScale) / (isOrtho ? 1 : Math.max(len3(wx - camPos[0], wy - camPos[1], wz - camPos[2]) + sgn * wr, 0.05))) * projScale);
 
   const outFrust = (x, y, z, r) => {
     if (!useFrustum) return false;
@@ -247,11 +236,11 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
     const errScale = bScale * iF32[io + 13] * Math.pow(2, -lodBias);
     const noConeInst = (iU32[io + 22] & 1) !== 0;
 
+    const xform = (x, y, z) => [m00 * x + m01 * y + m02 * z + tx, m10 * x + m11 * y + m12 * z + ty, m20 * x + m21 * y + m22 * z + tz];
+
     // Instance-level frustum + subpixel rejection
     const bc = asset.bounds.center;
-    const owx = m00 * bc[0] + m01 * bc[1] + m02 * bc[2] + tx;
-    const owy = m10 * bc[0] + m11 * bc[1] + m12 * bc[2] + ty;
-    const owz = m20 * bc[0] + m21 * bc[1] + m22 * bc[2] + tz;
+    const [owx, owy, owz] = xform(bc[0], bc[1], bc[2]);
     const owr = asset.bounds.radius * bScale;
     if (outFrust(owx, owy, owz, owr)) { culledFrustum += mc; continue; }
     const ods = len3(owx - camPos[0], owy - camPos[1], owz - camPos[2]);
@@ -262,15 +251,11 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
 
     const testCluster = (mi, checkDagCut) => {
       const mo = mi * 20;
-      const wx = m00 * mF[mo] + m01 * mF[mo + 1] + m02 * mF[mo + 2] + tx;
-      const wy = m10 * mF[mo] + m11 * mF[mo + 1] + m12 * mF[mo + 2] + ty;
-      const wz = m20 * mF[mo] + m21 * mF[mo + 1] + m22 * mF[mo + 2] + tz;
+      const [wx, wy, wz] = xform(mF[mo], mF[mo + 1], mF[mo + 2]);
       const wr = mF[mo + 3] * bScale;
 
       if (checkDagCut) {
-        const pwx = m00 * mF[mo + 4] + m01 * mF[mo + 5] + m02 * mF[mo + 6] + tx;
-        const pwy = m10 * mF[mo + 4] + m11 * mF[mo + 5] + m12 * mF[mo + 6] + ty;
-        const pwz = m20 * mF[mo + 4] + m21 * mF[mo + 5] + m22 * mF[mo + 6] + tz;
+        const [pwx, pwy, pwz] = xform(mF[mo + 4], mF[mo + 5], mF[mo + 6]);
         const pwr = mF[mo + 7] * bScale;
         const selfPx = projError(mF[mo + 12], wx, wy, wz, wr, errScale);
         const parentPx = projError(mF[mo + 13], pwx, pwy, pwz, pwr, errScale);
@@ -321,11 +306,9 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
         const ni = stack[--sp];
         bvhNodesVisited++;
         const nb = ni * 8;
-        const nwx = m00 * bF[nb] + m01 * bF[nb + 1] + m02 * bF[nb + 2] + tx;
-        const nwy = m10 * bF[nb] + m11 * bF[nb + 1] + m12 * bF[nb + 2] + ty;
-        const nwz = m20 * bF[nb] + m21 * bF[nb + 1] + m22 * bF[nb + 2] + tz;
+        const [nwx, nwy, nwz] = xform(bF[nb], bF[nb + 1], bF[nb + 2]);
         const nwr = bF[nb + 3] * bScale;
-        if (projErrorMin(bF[nb + 4], nwx, nwy, nwz, nwr, errScale) > thresh || projError(bF[nb + 5], nwx, nwy, nwz, nwr, errScale) <= thresh || outFrust(nwx, nwy, nwz, nwr)) continue;
+        if (projError(bF[nb + 4], nwx, nwy, nwz, nwr, errScale, 1) > thresh || projError(bF[nb + 5], nwx, nwy, nwz, nwr, errScale) <= thresh || outFrust(nwx, nwy, nwz, nwr)) continue;
         const tag = bU[nb + 7];
         const start = bU[nb + 6];
         const cnt = tag & 0x7fffffff;
@@ -861,10 +844,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       }).catch((e) => { dagStreamerProm = null; return warnRt('meshlet-dag-streamer-load-failed', e); });
     }
     const msaaNow = host?.getFrameGraphTargets?.()?.msaa ?? 1;
-    const ai = caps.adapterInfo ?? host?.adapter?.info, infoStr = ai ? `${ai.vendor ?? ''} ${ai.architecture ?? ''} ${ai.device ?? ''} ${ai.description ?? ''}`.trim() : null;
-    const hasPrim = !caps.forceBaseline && Boolean(device?.features?.has('primitive-index') || device?.features?.has('chromium-experimental-primitive-id'));
-    const tbdrOrSlowVis = Boolean(caps.isMobileTbdr || caps.isTbdr || (infoStr && /apple|mali|adreno|powervr|immortalis/i.test(infoStr)) || (!hasPrim && (/Firefox\//i.test(typeof navigator !== 'undefined' ? navigator.userAgent : '') || (ai && !infoStr))));
-    const wantVis = opts.visBuffer === true || (opts.visBuffer !== false && !tbdrOrSlowVis && msaaNow <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function');
+    const wantVis = opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && msaaNow <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function');
     const dropFwd = () => { if (drawPassRegistered) { renderer.removeCustomPass?.(drawId); renderer.removeCustomPass?.(pass2Id); drawPassRegistered = false; } };
     const fallFwd = () => { if (!disposed && attached && !state.visBufferActive && !drawPassRegistered) registerForwardDraw(); };
     const mountVis = (visMod) => {
@@ -936,7 +916,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const sunDirty = host?.isSunShadowDirty?.();
     runShadowCull = state.castShadow && (shadowDirty || sunDirty !== false);
     const opaqueVer = host?.opaqueVersion ?? -1;
-    const cullKey = `${batchVer}:${opaqueVer}:${width}x${height}:${state.errorThresholdPx}:${state.enableConeCull ? 1 : 0}:${state.enableFrustumCull ? 1 : 0}:${state.enableLodCut ? 1 : 0}:${state.forcedLod}:${state.maxDrawDist}:${state.occlusionCulling ? 1 : 0}:${isOrtho ? 1 : 0}:${projScale.toFixed(2)}:${eye[0].toFixed(4)},${eye[1].toFixed(4)},${eye[2].toFixed(4)}:${vp[0].toFixed(5)},${vp[1].toFixed(5)},${vp[2].toFixed(5)},${vp[5].toFixed(5)},${vp[6].toFixed(5)},${vp[9].toFixed(5)},${vp[10].toFixed(5)},${vp[12].toFixed(4)},${vp[13].toFixed(4)},${vp[14].toFixed(4)}`;
+    const cullKey = [batchVer, opaqueVer, width, height, state.errorThresholdPx, +state.enableConeCull, +state.enableFrustumCull, +state.enableLodCut, state.forcedLod, state.maxDrawDist, +state.occlusionCulling, +isOrtho, projScale.toFixed(2), ...eye.map((v) => v.toFixed(4)), ...[0, 1, 2, 5, 6, 9, 10, 12, 13, 14].map((i) => vp[i].toFixed(5))].join(':');
     const lodFlags = (state.enableLodCut ? 4 : 0) | (state.forcedLod >= 0 ? 8 | ((state.forcedLod & 15) << 4) : 0) | (isOrtho ? 256 : 0) | (streamer ? 1024 : 0);
     // Cache static camera + static instances + static opaque occluders after 2 settled Hi-Z frames (matches renderer scatterCullKey!).
     if (!streamer && !state.enableStats && cullKey === lastCullKey && steadyCullHits >= 2) {
@@ -977,12 +957,24 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
 
     if (runShadowCull) {
-      [ctx.shadowFrustumPlanes0, ctx.shadowFrustumPlanes1].forEach((planes, k) => {
-        if (planes) shadowF32.set(planes);
-        shadowF32.set([...eye, projScale, state.errorThresholdPx, 0, 0, near], 24);
-        shadowU32.set(mkCounts((lodFlags & ~2048) | 512 | (planes ? 1 : 0)), 32);
+      const sh = (ctx.shadowSize ?? renderer.capabilities?.().shadowSize ?? 1536) * 0.5;
+      for (let k = 0; k < 2; k++) {
+        const pl = ctx[`shadowFrustumPlanes${k}`], m = ctx[`shadowViewProj${k}`];
+        if (pl) shadowF32.set(pl);
+        let se = eye, sc = projScale, fl = (lodFlags & ~2048) | 512 | (pl ? 1 : 0);
+        if (m) {
+          const sx = len3(m[0], m[4], m[8]), sy = len3(m[1], m[5], m[9]), sz = len3(m[2], m[6], m[10]);
+          if (sx > 1e-7 && sy > 1e-7 && sz > 1e-7) {
+            const a0 = -m[12] / (sx * sx), a1 = -m[13] / (sy * sy), a2 = (0.5 - m[14]) / (sz * sz);
+            se = [0, 4, 8].map((o) => a0 * m[o] + a1 * m[o + 1] + a2 * m[o + 2]);
+            sc = sh * Math.max(sx, sy);
+            fl |= 256;
+          }
+        }
+        shadowF32.set([...se, sc, state.errorThresholdPx, 0, 0, near], 24);
+        shadowU32.set(mkCounts(fl), 32);
         queue.writeBuffer(g.shadowCull, k * 256, shadowF32);
-      });
+      }
     }
 
     const slab0 = multiSlab.slabs[0], ownFlag = useSceneMaterials ? 0 : 1;
@@ -1376,12 +1368,9 @@ export function splitMeshIntoTiles(mesh, settings = {}) {
   return out;
 }
 
-const TILED_BUILD_KEYS = { maxTrisPerMeshlet: numberFrom(16, 124), maxVertsPerMeshlet: numberFrom(16, 64), maxLodLevels: numberFrom(1, 16), autoLodLevels: [(v) => typeof v === 'boolean', 'true or false'], targetReduction: numberFrom(0.25, 0.75), coneWeight: numberFrom(0, 2), attrWeight: numberFrom(0, 4) };
-
 export function buildTiledMeshletAssets(mesh, opts = {}) {
-  readOptions(opts, { ...TILE_SETTINGS, ...TILED_BUILD_KEYS }, 'buildTiledMeshletAssets');
-  const pick = (settings) => Object.fromEntries(Object.keys(settings).map((key) => [key, opts[key]]));
-  const assets = splitMeshIntoTiles(mesh, pick(TILE_SETTINGS)).map((tile) => buildMeshletHierarchy(tile, pick(TILED_BUILD_KEYS)));
+  const { tiles, tilesX, tilesZ, ...buildOpts } = opts ?? {};
+  const assets = splitMeshIntoTiles(mesh, { tiles, tilesX, tilesZ }).map((tile) => buildMeshletHierarchy(tile, buildOpts));
   const instances = assets.map((_, assetIndex) => ({ assetIndex }));
   return { assets, instances, tileCount: assets.length };
 }

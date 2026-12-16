@@ -114,6 +114,18 @@ class DynamicAABBTree {
     this._initFree(0, this.cap);
   }
 
+  /** Shift all live tree node bounds by `(dx, dy, dz)` in O(N) without rebuilding or losing AVL balance. */
+  shiftAll(dx, dy, dz) {
+    if (this.root === NULL_NODE || (!dx && !dy && !dz)) return;
+    const mn = this.min, mx = this.max, h = this.height;
+    for (let i = 0; i < this.cap; i++) {
+      if (h[i] < 0) continue;
+      const at = i * 3;
+      mn[at] += dx; mn[at + 1] += dy; mn[at + 2] += dz;
+      mx[at] += dx; mx[at + 1] += dy; mx[at + 2] += dz;
+    }
+  }
+
   _allocNode() {
     if (this.freeHead === NULL_NODE) {
       const oldCap = this.cap;
@@ -464,7 +476,7 @@ class DynamicAABBTree {
 }
 
 export function createSpatialWorld(opts = {}) {
-  checkKeys(opts, ['fixedDt', 'maxSubSteps', 'maxBodies'], 'createSpatialWorld()');
+  checkKeys(opts, ['fixedDt', 'maxSubSteps', 'maxBodies', 'floatingOrigin', 'physicsSector', 'sectorSize'], 'createSpatialWorld()');
   const WIDTHS = [1, 2, 3, 3, 4, 4, 3, 3, 3, 9, 6]; // numbers per slot, in the order of the arrays in grow()
   // `flags` of a slot: these two bits, the body type from bit 3 on, the shape from bit 5 on.
   const ACTIVE = 1;
@@ -845,14 +857,31 @@ export function createSpatialWorld(opts = {}) {
     }
   }
 
-  /** The first body a ray or capsule meets: distance, id, direction away from it, point. */
-  function sweep(ox, oy, oz, length, radius, dx, dy, dz, maxT, mask, ignored) {
+  const sweepCandidates = [];
+
+  function shiftOrigin(delta) {
+    const dx = delta[0], dy = delta[1], dz = delta[2];
+    if (!dx && !dy && !dz) return;
+    for (let i = 0; i < slotCount; i++) {
+      if (!isActive(i)) continue;
+      const at3 = i * 3, at6 = i * 6;
+      pos[at3] += dx; pos[at3 + 1] += dy; pos[at3 + 2] += dz;
+      prevPos[at3] += dx; prevPos[at3 + 1] += dy; prevPos[at3 + 2] += dz;
+      aabb[at6] += dx; aabb[at6 + 1] += dy; aabb[at6 + 2] += dz;
+      aabb[at6 + 3] += dx; aabb[at6 + 4] += dy; aabb[at6 + 5] += dz;
+    }
+    tree.shiftAll(dx, dy, dz);
+  }
+
+  /** Run a single ray or capsule sweep; writes best hit into `FIRST` and returns hit slot (`-1` on miss). */
+  function sweepSlot(ox, oy, oz, length, radius, dx, dy, dz, maxT, mask, ignored) {
     let slot = -1;
     FIRST[0] = maxT + 1;
     const isRay = radius === 0 && length === 0;
     const pad = isRay ? 0 : radius + 0.01;
     setRay(ox, oy, oz, dx, dy, dz);
-    const candidates = tree.queryRay(pad, length, maxT, aabb, []);
+    sweepCandidates.length = 0;
+    const candidates = tree.queryRay(pad, length, maxT, aabb, sweepCandidates);
     for (let c = 0; c < candidates.length; c++) {
       const i = candidates[c];
       if ((layers[i * 2] & mask) === 0 || ignored?.has(ids[i])) continue;
@@ -918,7 +947,36 @@ export function createSpatialWorld(opts = {}) {
         slot = i;
       }
     }
+    return slot;
+  }
+
+  /** The first body a ray or capsule meets: distance, id, direction away from it, point. */
+  function sweep(ox, oy, oz, length, radius, dx, dy, dz, maxT, mask, ignored) {
+    const slot = sweepSlot(ox, oy, oz, length, radius, dx, dy, dz, maxT, mask, ignored);
     return slot < 0 ? null : [FIRST[0], ids[slot], FIRST[4], FIRST[5], FIRST[6], FIRST[1], FIRST[2], FIRST[3]];
+  }
+
+  /** Zero-allocation batch raycast writing directly into flat typed-array output buffers. */
+  function sweepBatch(count, origins, dirs, distArr, scalarDist, mask, ignored, secX, secY, secZ, outHit, outDist, outPts, outNorms, outIds) {
+    let hitCount = 0;
+    for (let r = 0; r < count; r++) {
+      const k = r * 3;
+      const dx = dirs[k], dy = dirs[k + 1], dz = dirs[k + 2];
+      const len = hypot(dx, dy, dz);
+      const maxT = scalarDist >= 0 ? scalarDist : (distArr[r] ?? 0);
+      if (len <= 1e-12 || !(maxT > 0)) continue;
+      const inv = 1 / len;
+      const slot = sweepSlot(origins[k] - secX, origins[k + 1] - secY, origins[k + 2] - secZ, 0, 0, dx * inv, dy * inv, dz * inv, maxT, mask, ignored);
+      if (slot >= 0) {
+        outHit[r] = 1;
+        hitCount++;
+        outDist[r] = FIRST[0];
+        outIds[r] = ids[slot];
+        outPts[k] = FIRST[1] + secX; outPts[k + 1] = FIRST[2] + secY; outPts[k + 2] = FIRST[3] + secZ;
+        outNorms[k] = FIRST[4]; outNorms[k + 1] = FIRST[5]; outNorms[k + 2] = FIRST[6];
+      }
+    }
+    return hitCount;
   }
 
   /** Move `feet` until the capsule stands `skin` clear of everything, out of the deepest body first. */
@@ -974,6 +1032,8 @@ export function createSpatialWorld(opts = {}) {
     add,
     tick,
     sweep,
+    sweepBatch,
+    shiftOrigin,
     pushOut,
     clear,
     remove(id) {

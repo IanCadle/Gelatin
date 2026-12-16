@@ -16,25 +16,407 @@
 //   - Cross-process GPU mutex lock via scripts/chrome.mjs (@gelatin/engine/testing)
 //
 // Usage:
-//   node scripts/bench-gpu-vs-three.mjs [--quick] [--runs 10] [--window-ms 2000] [--res 1920x1080]
+//   node scripts/bench-gpu-vs-three.mjs [--quick] [--prod] [--runs 10] [--window-ms 2000] [--res 1920x1080]
 //     [--only build,ladder,scene2,shadows,city,moving,edits,firstframe,taa] [--no-raf] [--no-timestamps] [--cpu]
 //   node scripts/bench-gpu-vs-three.mjs --gate [dist/gpu-bench-report.json] [--strict-ci] [--report-only] [--markdown out.md]
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { brotliCompressSync, inflateSync, constants as zlibConstants } from 'node:zlib';
 import { build } from 'esbuild';
 import { ROOT, flag, openChrome, option, serve } from './chrome.mjs';
-import { abbaPairs, aggregatePairedMetric, summarize } from '../bench/stats.mjs';
+import { abbaPairs, aggregatePairedMetric, quantile, summarize } from '../bench/stats.mjs';
 import { evaluateGateReport, formatGateMarkdown } from '../bench/gate.mjs';
+import { computeV1Metrics, evaluateVisualParity } from '../bench/visual-metrics.mjs';
 
 const DIST_DIR = path.join(ROOT, 'dist');
 const SHOTS_DIR = path.join(DIST_DIR, 'shots');
 
 // ============================================================================
-// 0. Offline CI Gate Mode (`--gate [reportPath]`)
+// 0A. Pure-Node Visual Parity (PNG Decode + 5-Scale MS-SSIM + 16x16 Tile-Min)
+//     + Production Bundle Builder (`--prod`) + Git/CLI Provenance
 // ============================================================================
-if (flag('--gate')) {
+
+const PNG_SIG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MS_SSIM_WEIGHTS = [0.0448, 0.2856, 0.3001, 0.2363, 0.1333];
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+  return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+}
+
+/** Pure-Node zero-dependency 8-bit PNG decoder (RGB/RGBA/Gray/GrayA, filter types 0..4). */
+export function decodePngRgba(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength < 33) throw new Error('Invalid PNG: truncated header');
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== PNG_SIG[i]) throw new Error('Invalid PNG: bad signature');
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idatChunks = [];
+  let idatBytes = 0;
+
+  while (pos + 12 <= bytes.byteLength) {
+    const len = dv.getUint32(pos, false);
+    const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > bytes.byteLength) throw new Error(`Invalid PNG: truncated ${type} chunk`);
+    if (type === 'IHDR') {
+      width = dv.getUint32(dataStart, false);
+      height = dv.getUint32(dataStart + 4, false);
+      bitDepth = bytes[dataStart + 8];
+      colorType = bytes[dataStart + 9];
+      interlace = bytes[dataStart + 12];
+    } else if (type === 'IDAT') {
+      idatChunks.push(bytes.subarray(dataStart, dataEnd));
+      idatBytes += len;
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+
+  if (!(width > 0 && height > 0)) throw new Error('Invalid PNG: missing IHDR dimensions');
+  if (bitDepth !== 8 || interlace !== 0) {
+    throw new Error(`Unsupported PNG format: bitDepth=${bitDepth}, interlace=${interlace}`);
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
+  if (!channels) throw new Error(`Unsupported PNG colorType=${colorType}`);
+
+  const compressed = new Uint8Array(idatBytes);
+  let off = 0;
+  for (const ch of idatChunks) { compressed.set(ch, off); off += ch.byteLength; }
+  const stride = width * channels;
+  const expectedRaw = height * (stride + 1);
+  const inflated = inflateSync(compressed, { maxOutputLength: expectedRaw + 64 });
+  if (inflated.byteLength < expectedRaw) {
+    throw new Error(`Invalid PNG: inflated ${inflated.byteLength} < expected ${expectedRaw} bytes`);
+  }
+
+  const recon = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const srcOff = y * (stride + 1);
+    const filter = inflated[srcOff];
+    const rowOff = y * stride;
+    const prevOff = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const raw = inflated[srcOff + 1 + x];
+      const a = x >= channels ? recon[rowOff + x - channels] : 0;
+      const b = y > 0 ? recon[prevOff + x] : 0;
+      const c = (x >= channels && y > 0) ? recon[prevOff + x - channels] : 0;
+      let val;
+      if (filter === 0) val = raw;
+      else if (filter === 1) val = (raw + a) & 0xff;
+      else if (filter === 2) val = (raw + b) & 0xff;
+      else if (filter === 3) val = (raw + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
+      else throw new Error(`Invalid PNG scanline filter ${filter}`);
+      recon[rowOff + x] = val;
+    }
+  }
+
+  const rgba = new Uint8Array(width * height * 4);
+  if (channels === 4) {
+    rgba.set(recon);
+  } else {
+    for (let i = 0; i < width * height; i++) {
+      const s = i * channels, d = i * 4;
+      if (channels === 3) {
+        rgba[d] = recon[s]; rgba[d + 1] = recon[s + 1]; rgba[d + 2] = recon[s + 2]; rgba[d + 3] = 255;
+      } else if (channels === 2) {
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = recon[s]; rgba[d + 3] = recon[s + 1];
+      } else {
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = recon[s]; rgba[d + 3] = 255;
+      }
+    }
+  }
+  return { width, height, data: rgba };
+}
+
+function rgbaToLuma(img) {
+  const { width, height, data } = img;
+  const n = width * height;
+  const lum = new Float32Array(n);
+  const isFloat = data instanceof Float32Array || data instanceof Float64Array;
+  const inv = isFloat ? 1 : (1 / 255);
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    lum[i] = (0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2]) * inv;
+  }
+  return lum;
+}
+
+function downsampleLuma2x(src, w, h) {
+  const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
+  const dst = new Float32Array(nw * nh);
+  for (let y = 0; y < nh; y++) {
+    const y0 = y * 2, y1 = Math.min(h - 1, y0 + 1);
+    for (let x = 0; x < nw; x++) {
+      const x0 = x * 2, x1 = Math.min(w - 1, x0 + 1);
+      dst[y * nw + x] = 0.25 * (src[y0 * w + x0] + src[y0 * w + x1] + src[y1 * w + x0] + src[y1 * w + x1]);
+    }
+  }
+  return { lum: dst, w: nw, h: nh };
+}
+
+function ssimRegionStats(a, b, width, x0, y0, rw, rh) {
+  const area = Math.max(1, rw * rh);
+  let ma = 0, mb = 0;
+  for (let y = y0; y < y0 + rh; y++) {
+    const row = y * width;
+    for (let x = x0; x < x0 + rw; x++) { ma += a[row + x]; mb += b[row + x]; }
+  }
+  ma /= area; mb /= area;
+  let va = 0, vb = 0, cov = 0;
+  for (let y = y0; y < y0 + rh; y++) {
+    const row = y * width;
+    for (let x = x0; x < x0 + rw; x++) {
+      const da = a[row + x] - ma, db = b[row + x] - mb;
+      va += da * da; vb += db * db; cov += da * db;
+    }
+  }
+  va /= area; vb /= area; cov /= area;
+  const C1 = 0.01 * 0.01, C2 = 0.03 * 0.03;
+  const l = (2 * ma * mb + C1) / (ma * ma + mb * mb + C1);
+  const cs = (2 * cov + C2) / (va + vb + C2);
+  return { l: Math.max(0, l), cs: Math.max(0, cs), ssim: l * cs };
+}
+
+function scaleMeanSsim(a, b, w, h, win = 8) {
+  const step = Math.max(1, Math.min(win, Math.min(w, h)));
+  let lSum = 0, csSum = 0, count = 0;
+  for (let y = 0; y <= h - step; y += step) {
+    for (let x = 0; x <= w - step; x += step) {
+      const st = ssimRegionStats(a, b, w, x, y, step, step);
+      lSum += st.l; csSum += st.cs; count++;
+    }
+  }
+  if (!count) return ssimRegionStats(a, b, w, 0, 0, w, h);
+  return { l: lSum / count, cs: csSum / count };
+}
+
+/**
+ * Compute Wang et al. (2003) 5-scale MS-SSIM and 16x16 tile-grid worst-tile (tile-min & tile-p5) SSIM
+ * so localized culling/shading bugs cannot hide behind global averages or 64x36 `filled()` checks.
+ */
+export function computeMsSsimAndTileMin(imgA, imgB, { gridSize = 16 } = {}) {
+  if (imgA.width !== imgB.width || imgA.height !== imgB.height) {
+    throw new Error(`Image size mismatch: ${imgA.width}x${imgA.height} vs ${imgB.width}x${imgB.height}`);
+  }
+  const { width, height } = imgA;
+  let lumA = rgbaToLuma(imgA);
+  let lumB = rgbaToLuma(imgB);
+
+  // 16x16 tile-grid SSIM on full-resolution luminance
+  const cols = Math.max(1, Math.min(gridSize, width));
+  const rows = Math.max(1, Math.min(gridSize, height));
+  const tileScores = [];
+  let tileMinSsim = Infinity;
+  let worstTile = { col: 0, row: 0, ssim: 1 };
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = Math.floor((r * height) / rows);
+    const y1 = Math.max(y0 + 1, Math.floor(((r + 1) * height) / rows));
+    for (let c = 0; c < cols; c++) {
+      const x0 = Math.floor((c * width) / cols);
+      const x1 = Math.max(x0 + 1, Math.floor(((c + 1) * width) / cols));
+      const { ssim } = ssimRegionStats(lumA, lumB, width, x0, y0, x1 - x0, y1 - y0);
+      tileScores.push(ssim);
+      if (ssim < tileMinSsim) {
+        tileMinSsim = ssim;
+        worstTile = { col: c, row: r, ssim: Number(ssim.toFixed(5)) };
+      }
+    }
+  }
+  const sortedTiles = [...tileScores].sort((a, b) => a - b);
+  const tileP5Ssim = quantile(sortedTiles, 0.05);
+
+  // 5-scale MS-SSIM
+  let curW = width, curH = height;
+  let prod = 1;
+  let weightSum = 0;
+  for (let s = 0; s < MS_SSIM_WEIGHTS.length; s++) {
+    const { l, cs } = scaleMeanSsim(lumA, lumB, curW, curH, 8);
+    const w = MS_SSIM_WEIGHTS[s];
+    const term = s === MS_SSIM_WEIGHTS.length - 1 ? Math.max(1e-6, l * cs) : Math.max(1e-6, cs);
+    prod *= Math.pow(term, w);
+    weightSum += w;
+    if (s + 1 < MS_SSIM_WEIGHTS.length && curW >= 4 && curH >= 4) {
+      const dA = downsampleLuma2x(lumA, curW, curH);
+      const dB = downsampleLuma2x(lumB, curW, curH);
+      lumA = dA.lum; lumB = dB.lum; curW = dA.w; curH = dA.h;
+    } else if (s + 1 < MS_SSIM_WEIGHTS.length) {
+      // Small image: evaluate remaining weight on coarsest scale cleanly
+      const remW = MS_SSIM_WEIGHTS.slice(s + 1).reduce((a, b) => a + b, 0);
+      prod *= Math.pow(Math.max(1e-6, l * cs), remW);
+      weightSum += remW;
+      break;
+    }
+  }
+  const msSsim = Math.max(0, Math.min(1, weightSum > 0 ? Math.pow(prod, 1 / weightSum) : prod));
+  return {
+    msSsim: Number(msSsim.toFixed(5)),
+    tileMinSsim: Number(tileMinSsim.toFixed(5)),
+    tileP5Ssim: Number((tileP5Ssim ?? tileMinSsim).toFixed(5)),
+    tileCount: tileScores.length,
+    worstTile,
+  };
+}
+
+function loadBenchImage(input) {
+  if (typeof input === 'string') return decodePngRgba(fs.readFileSync(input));
+  if (input instanceof Uint8Array || Buffer.isBuffer(input)) return decodePngRgba(input);
+  if (input && typeof input === 'object' && input.width && input.height && input.data) return input;
+  throw new TypeError('Expected PNG path, PNG Uint8Array/Buffer, or { width, height, data } image');
+}
+
+/**
+ * Evaluate objective visual parity between a paired Gelatin vs Three.js screenshot using
+ * `bench/visual-metrics.mjs` (`computeV1Metrics` + `evaluateVisualParity`) and 5-scale MS-SSIM + 16x16 tile-min SSIM.
+ */
+export function evaluateBenchPairVisualParity(gelatinInput, threeInput, opts = {}) {
+  const gImg = loadBenchImage(gelatinInput);
+  const tImg = loadBenchImage(threeInput);
+  const v1 = computeV1Metrics(gImg, tImg, opts);
+  const struct = computeMsSsimAndTileMin(gImg, tImg, opts);
+  const minMsSsim = opts.minMsSsim ?? 0.75;
+  const minTileMinSsim = opts.minTileMinSsim ?? 0.35;
+  const parityCheck = evaluateVisualParity(
+    v1,
+    opts.referenceV1 ?? { flipLike: { mean: 0 } },
+    {
+      maxAbsoluteFlipDelta: opts.maxAbsoluteFlipDelta ?? 0.25,
+      maxRelativeRegression: opts.maxRelativeRegression ?? 0.05,
+      omittedFeatures: opts.omittedFeatures ?? [],
+    },
+  );
+  const passed = Boolean(parityCheck.passed && struct.msSsim >= minMsSsim && struct.tileMinSsim >= minTileMinSsim);
+  return {
+    passed,
+    width: gImg.width,
+    height: gImg.height,
+    msSsim: struct.msSsim,
+    tileMinSsim: struct.tileMinSsim,
+    tileP5Ssim: struct.tileP5Ssim,
+    worstTile: struct.worstTile,
+    ssim: v1.ssim,
+    psnr: v1.psnr,
+    flipLike: v1.flipLike,
+    oklabDeltaE: v1.oklabDeltaE,
+    parityGate: parityCheck,
+  };
+}
+
+/** Resolve dev ESM vs `--prod` minified `dist/bundles/*.min.mjs` entry URLs. */
+export function resolveBenchImports(prod = false) {
+  return prod
+    ? {
+        indexUrl: '/dist/bundles/gelatin.min.mjs',
+        gpuUrl: '/dist/bundles/gelatin-gpu.min.mjs',
+        meshletUrl: '/dist/bundles/gelatin-meshlet.min.mjs',
+      }
+    : {
+        indexUrl: '/src/index.mjs',
+        gpuUrl: '/src/gpu/index.mjs',
+        meshletUrl: '/src/meshlet/index.mjs',
+      };
+}
+
+/**
+ * Build minified ESM production bundles (`dist/bundles/*.min.mjs`) for `--prod` benchmarking
+ * separately from unminified dev ESM `/src/*.mjs`.
+ */
+export async function buildGelatinProdBundles({
+  rootDir = ROOT,
+  outDir = path.join(rootDir, 'dist', 'bundles'),
+} = {}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const res = await build({
+    absWorkingDir: rootDir,
+    entryPoints: {
+      gelatin: path.join(rootDir, 'src/index.mjs'),
+      'gelatin-gpu': path.join(rootDir, 'src/gpu/index.mjs'),
+      'gelatin-meshlet': path.join(rootDir, 'src/meshlet/index.mjs'),
+    },
+    outdir: outDir,
+    entryNames: '[name].min',
+    chunkNames: 'chunk-[hash].min',
+    outExtension: { '.js': '.mjs' },
+    bundle: true,
+    splitting: true,
+    minify: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    external: ['node:*'],
+    metafile: true,
+  });
+
+  const files = {};
+  let totalRawBytes = 0;
+  let totalBrotliBytes = 0;
+  for (const outRel of Object.keys(res.metafile.outputs)) {
+    if (!outRel.endsWith('.mjs')) continue;
+    const abs = path.resolve(rootDir, outRel);
+    const buf = fs.readFileSync(abs);
+    const br = brotliCompressSync(buf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } });
+    const name = path.basename(abs);
+    files[name] = {
+      rawKB: Number((buf.length / 1024).toFixed(2)),
+      brotliKB: Number((br.length / 1024).toFixed(2)),
+    };
+    totalRawBytes += buf.length;
+    totalBrotliBytes += br.length;
+  }
+
+  return {
+    outDir,
+    entries: resolveBenchImports(true),
+    files,
+    totalRawKB: Number((totalRawBytes / 1024).toFixed(2)),
+    totalBrotliKB: Number((totalBrotliBytes / 1024).toFixed(2)),
+  };
+}
+
+/** Capture exact git commit SHA (`git rev-parse HEAD`), dirty state, and full CLI invocation for benchmark reports. */
+export function collectBenchProvenance({
+  rootDir = ROOT,
+  argv = process.argv,
+  prod = false,
+} = {}) {
+  let gitCommit = null;
+  let gitDirty = null;
+  try {
+    gitCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    const porcelain = execFileSync('git', ['status', '--porcelain'], { cwd: rootDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    gitDirty = porcelain.trim().length > 0;
+  } catch {
+    // Allow running cleanly from a release tarball without .git metadata.
+  }
+  const safeArgv = Array.isArray(argv) ? argv.map(String) : [];
+  return {
+    gitCommit,
+    gitDirty,
+    cliInvocation: safeArgv.join(' '),
+    cliArgs: safeArgv.slice(2),
+    bundleMode: prod ? 'prod' : 'dev',
+    minified: Boolean(prod),
+    nodeVersion: process.version,
+    platform: `${process.platform}-${process.arch}`,
+  };
+}
+
+// ============================================================================
+// 0B. Offline CI Gate Mode (`--gate [reportPath]`)
+// ============================================================================
+function runGateMode() {
   const gateIdx = process.argv.indexOf('--gate');
   const nextArg = process.argv[gateIdx + 1];
   const reportArg = nextArg && !nextArg.startsWith('--') ? nextArg : option('--report', path.join('dist', 'gpu-bench-report.json'));
@@ -69,29 +451,9 @@ if (flag('--gate')) {
 }
 
 // ============================================================================
-// 1. Configuration & CLI Flags
+// 1. Split Three.js Bundles (Core vs Lazy Meshlets -> NO pre-warmed WASM!)
 // ============================================================================
-const CPU = flag('--cpu');
-const QUICK = flag('--quick');
-const ALL_PARTS = ['build', 'ladder', 'scene2', 'shadows', 'city', 'moving', 'edits', 'firstframe', 'taa'];
-const PARTS = new Set(option('--only', CPU ? 'scene2' : ALL_PARTS.join(',')).split(',').filter(Boolean));
-const RUNS = Math.max(1, Number(option('--runs', CPU ? 1 : QUICK ? 2 : 10)));
-const WINDOW_MS = Math.max(0, Number(option('--window-ms', CPU ? 0 : QUICK ? 400 : 2000)));
-const MIN_FRAMES = Math.max(1, Number(option('--frames', CPU ? 3 : QUICK ? 6 : 10)));
-const DO_RAF = !CPU && !QUICK && !flag('--no-raf');
-const TIMESTAMPS = !CPU && !flag('--no-timestamps');
-const FORCE_BASELINE = flag('--force-baseline');
-const SKIP_10B = QUICK && !flag('--all-tiers');
-const RES_STR = option('--res', CPU ? '640x360' : QUICK ? '1280x720' : '1920x1080');
-const [WIDTH, HEIGHT] = RES_STR.split('x').map((n) => Math.max(64, Number(n) || 1280));
-
-const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-const PINNED_THREE = pkgJson.devDependencies?.three ?? pkgJson.dependencies?.three ?? 'unknown';
-
-// ============================================================================
-// 2. Split Three.js Bundles (Core vs Lazy Meshlets -> NO pre-warmed WASM!)
-// ============================================================================
-async function buildThreeVirtualFiles() {
+async function buildThreeVirtualFiles({ minify = false } = {}) {
   const res = await build({
     absWorkingDir: ROOT,
     entryPoints: {
@@ -106,7 +468,7 @@ async function buildThreeVirtualFiles() {
     outdir: 'virtual_three',
     bundle: true,
     splitting: true,
-    minify: false,
+    minify: Boolean(minify),
     write: false,
     format: 'esm',
     platform: 'browser',
@@ -121,25 +483,27 @@ async function buildThreeVirtualFiles() {
 }
 
 // ============================================================================
-// 3. Dedicated First-Frame Page (`/__firstframe.html`) for P-16a (Cold) & P-16b (Warm)
+// 2. Dedicated First-Frame Page (`/__firstframe.html`) for P-16a (Cold) & P-16b (Warm)
 //    Zero `await raf()` phase jitter — times mount through first `onSubmittedWorkDone()`.
 // ============================================================================
-const FIRST_FRAME_HTML = `<!doctype html>
+export function buildFirstFrameHtml({ width = 1280, height = 720, prod = false } = {}) {
+  const { indexUrl } = resolveBenchImports(prod);
+  return `<!doctype html>
 <html><head><meta charset="utf-8">
-<style>html,body,#stage{margin:0;padding:0;width:${WIDTH}px;height:${HEIGHT}px;overflow:hidden;background:#070a10;}canvas{width:100%;height:100%;display:block;}</style>
+<style>html,body,#stage{margin:0;padding:0;width:${width}px;height:${height}px;overflow:hidden;background:#070a10;}canvas{width:100%;height:100%;display:block;}</style>
 </head>
 <body><div id="stage"></div>
 <script type="module">
 const q = new URLSearchParams(location.search);
 const engine = q.get('engine');
 const stage = document.getElementById('stage');
-const W = Number(q.get('w') || ${WIDTH}), H = Number(q.get('h') || ${HEIGHT});
+const W = Number(q.get('w') || ${width}), H = Number(q.get('h') || ${height});
 stage.style.width = W + 'px'; stage.style.height = H + 'px';
 
 try {
   if (engine === 'gelatin') {
     const t0 = performance.now();
-    const { mountViewer, createScene, geom } = await import('/src/index.mjs');
+    const { mountViewer, createScene, geom } = await import('${indexUrl}');
     const tImport = performance.now();
     const sc = createScene({ preset: 'coastal', cloudCoverage: 0, fogDensity: 0, bloomStrength: 0, vignette: 0, waterLevel: -10000, sunDir: [0.3, 0.8, 0.5], sunIntensity: 3, ambientIntensity: 0.6, shadowStrength: 1 });
     const floorM = sc.addMaterial({ color: [0.8, 0.8, 0.8], roughness: 0.8 });
@@ -207,16 +571,19 @@ try {
 }
 window.__firstFrameDone = true;
 </script></body></html>`;
+}
 
 // ============================================================================
-// 4. Main Headless Chrome Benchmark Page (`/__bench.html`)
+// 3. Main Headless Chrome Benchmark Page (`/__bench.html`)
 // ============================================================================
-const BENCH_HTML = `<!doctype html>
+export function buildBenchHtml({ width = 1280, height = 720, prod = false, windowMs = 2000, minFrames = 10 } = {}) {
+  const { indexUrl, gpuUrl, meshletUrl } = resolveBenchImports(prod);
+  return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-  html, body { margin: 0; padding: 0; width: ${WIDTH}px; height: ${HEIGHT}px; overflow: hidden; background: #070a10; }
-  #stage { width: ${WIDTH}px; height: ${HEIGHT}px; position: relative; }
-  canvas { width: ${WIDTH}px; height: ${HEIGHT}px; display: block; }
+  html, body { margin: 0; padding: 0; width: ${width}px; height: ${height}px; overflow: hidden; background: #070a10; }
+  #stage { width: ${width}px; height: ${height}px; position: relative; }
+  canvas { width: ${width}px; height: ${height}px; display: block; }
 </style>
 </head>
 <body>
@@ -237,15 +604,15 @@ import {
   createScene, geom, mountViewer, ENVIRONMENT_PRESETS,
   createPRNG, packCompactScatterFlat, erodeHeightfieldWasm,
   loadTerrainWasm, computeNormals, computeSurfaceDerivatives,
-} from '/src/index.mjs';
-import { WebGpuCinemaRenderer } from '/src/gpu/index.mjs';
+} from '${indexUrl}';
+import { WebGpuCinemaRenderer } from '${gpuUrl}';
 import { createHighPolyMeshletDemoMesh } from '/test/helpers/dense-mesh.mjs';
 
 const stage = document.getElementById('stage');
 const counter = frameCounter();
 const query = new URLSearchParams(location.search);
-const W = Number(query.get('w') || ${WIDTH});
-const H = Number(query.get('h') || ${HEIGHT});
+const W = Number(query.get('w') || ${width});
+const H = Number(query.get('h') || ${height});
 const ENABLE_TS = query.get('ts') === '1';
 const FORCE_BASELINE = query.get('baseline') === '1';
 const IS_CPU = query.get('cpu') === '1';
@@ -452,8 +819,8 @@ async function settleGelatin(renderer, queue, draw, warmMs) {
 
 async function measureLoop(queue, draw, opts = {}) {
   const shared = await getSharedGpu();
-  const minMs = opts.windowMs ?? ${WINDOW_MS};
-  const minFrames = opts.frames ?? ${MIN_FRAMES};
+  const minMs = opts.windowMs ?? ${windowMs};
+  const minFrames = opts.frames ?? ${minFrames};
   const timed = minMs > 0
     ? await counter.timeWindow(queue, draw, { minMs, minFrames, profiler: shared.profiler })
     : await counter.time(queue, minFrames, draw);
@@ -494,7 +861,7 @@ window.__bench = {
     // Cold Gelatin: includes first module load + SIMD128 meshlet.wasm instantiation + first hierarchy build
     // (exact parity with Three.js's lazy meshoptimizer WASM ready + createMeshlets below!)
     const gColdT0 = performance.now();
-    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    gelatinMeshletMod ??= await import('${meshletUrl}');
     const gelatinWasmLoaded = Boolean(await gelatinMeshletMod.primeMeshletWasm?.());
     const gAsset0 = gelatinMeshletMod.buildMeshletHierarchy(SCULPTURE_MESH);
     const gColdMs = performance.now() - gColdT0;
@@ -561,7 +928,7 @@ window.__bench = {
   // --------------------------------------------------------------------------
   async runGelatinMeshletTier(tierKey, opts = {}) {
     clearActive();
-    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    gelatinMeshletMod ??= await import('${meshletUrl}');
     const { buildMeshletHierarchy, attachMeshletRuntime } = gelatinMeshletMod;
     const shared = await getSharedGpu();
     const tier = TIERS[tierKey];
@@ -1012,7 +1379,7 @@ window.__bench = {
   // --------------------------------------------------------------------------
   async runOccludedCityGelatin(occlusionCulling, opts = {}) {
     clearActive();
-    gelatinMeshletMod ??= await import('/src/meshlet/index.mjs');
+    gelatinMeshletMod ??= await import('${meshletUrl}');
     const { buildMeshletHierarchy, attachMeshletRuntime } = gelatinMeshletMod;
     const shared = await getSharedGpu();
     const msaa = opts.msaa ?? 1;
@@ -1543,9 +1910,10 @@ window.__bench = {
 window.__benchReady = true;
 </script>
 </body></html>`;
+}
 
 // ============================================================================
-// 5. ABBA Interleaved Runner & Aggregation Helpers
+// 4. ABBA Interleaved Runner & Aggregation Helpers
 // ============================================================================
 function extractMetric(runResult, viewKey = null) {
   if (!runResult?.ok) return null;
@@ -1636,344 +2004,410 @@ async function runABBA(runs, runG, runT) {
 }
 
 // ============================================================================
-// 6. Ephemeral HTTP Server (COOP/COEP for ~5us harness timers, Policy R2) + Chrome
+// 5. CLI Main Runner (Dev ESM vs `--prod` Minified Bundles + Visual Parity)
 // ============================================================================
-const threePages = await buildThreeVirtualFiles();
-const server = await serve({
-  coopCoep: true,
-  pages: {
-    '/__bench.html': BENCH_HTML,
-    '/__firstframe.html': FIRST_FRAME_HTML,
-    ...threePages,
-  },
-});
+async function main() {
+  if (flag('--gate')) {
+    runGateMode();
+    return;
+  }
 
-const benchUrl = `${server.url}__bench.html?w=${WIDTH}&h=${HEIGHT}&ts=${TIMESTAMPS ? 1 : 0}&baseline=${FORCE_BASELINE ? 1 : 0}&cpu=${CPU ? 1 : 0}${CPU ? '&rocks=20&grass=500' : ''}`;
-const runOpts = { windowMs: WINDOW_MS, frames: MIN_FRAMES, doRaf: DO_RAF };
+  const CPU = flag('--cpu');
+  const QUICK = flag('--quick');
+  const PROD = flag('--prod');
+  const ALL_PARTS = ['build', 'ladder', 'scene2', 'shadows', 'city', 'moving', 'edits', 'firstframe', 'taa'];
+  const PARTS = new Set(option('--only', CPU ? 'scene2' : ALL_PARTS.join(',')).split(',').filter(Boolean));
+  const RUNS = Math.max(1, Number(option('--runs', CPU ? 1 : QUICK ? 2 : 10)));
+  const WINDOW_MS = Math.max(0, Number(option('--window-ms', CPU ? 0 : QUICK ? 400 : 2000)));
+  const MIN_FRAMES = Math.max(1, Number(option('--frames', CPU ? 3 : QUICK ? 6 : 10)));
+  const DO_RAF = !CPU && !QUICK && !flag('--no-raf');
+  const TIMESTAMPS = !CPU && !flag('--no-timestamps');
+  const FORCE_BASELINE = flag('--force-baseline');
+  const SKIP_10B = QUICK && !flag('--all-tiers');
+  const RES_STR = option('--res', CPU ? '640x360' : QUICK ? '1280x720' : '1920x1080');
+  const [WIDTH, HEIGHT] = RES_STR.split('x').map((n) => Math.max(64, Number(n) || 1280));
 
-const rows = {};
-let gpuInfo = null;
-let preprocess = null;
-const ladder = {};
-let scene2 = null;
-let shadows = null;
-let city = null;
-let moving = null;
-let edits = null;
-let firstFrame = null;
-let taa = null;
-let consoleErrors = [];
-let consoleWarnings = [];
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const PINNED_THREE = pkgJson.devDependencies?.three ?? pkgJson.dependencies?.three ?? 'unknown';
+  const provenance = collectBenchProvenance({ rootDir: ROOT, argv: process.argv, prod: PROD });
+  const prodBundles = PROD ? await buildGelatinProdBundles({ rootDir: ROOT }) : null;
 
-const chrome = await openChrome({
-  cpu: CPU, width: WIDTH, height: HEIGHT, uncapped: true,
-  developerFeatures: TIMESTAMPS, lockLabel: 'bench:gpu',
-});
+  const threePages = await buildThreeVirtualFiles({ minify: PROD });
+  const server = await serve({
+    coopCoep: true,
+    pages: {
+      '/__bench.html': buildBenchHtml({ width: WIDTH, height: HEIGHT, prod: PROD, windowMs: WINDOW_MS, minFrames: MIN_FRAMES }),
+      '/__firstframe.html': buildFirstFrameHtml({ width: WIDTH, height: HEIGHT, prod: PROD }),
+      ...threePages,
+    },
+  });
 
-try {
-  const snap = (filename) => chrome.screenshot(path.join(SHOTS_DIR, filename));
-  const run = (name, ...args) => chrome.evaluate(`window.__bench.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
+  const benchUrl = `${server.url}__bench.html?w=${WIDTH}&h=${HEIGHT}&ts=${TIMESTAMPS ? 1 : 0}&baseline=${FORCE_BASELINE ? 1 : 0}&cpu=${CPU ? 1 : 0}${CPU ? '&rocks=20&grass=500' : ''}`;
+  const runOpts = { windowMs: WINDOW_MS, frames: MIN_FRAMES, doRaf: DO_RAF };
 
-  // Single getImageData(0, 0, 64, 36) call (replaces the old 2,304x getImageData(x, y, 1, 1) loop!)
-  const filled = (filename) => chrome.evaluate(`(async () => {
-    const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,${fs.readFileSync(path.join(SHOTS_DIR, filename)).toString('base64')}')).blob());
-    const c = new OffscreenCanvas(64, 36).getContext('2d', { willReadFrequently: true });
-    c.drawImage(bitmap, 0, 0, 64, 36);
-    const d = c.getImageData(0, 0, 64, 36).data;
-    let lo = 255, hi = 0;
-    for (let i = 0; i < d.length; i += 4) {
-      const v = Math.max(d[i], d[i + 1], d[i + 2]);
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
+  const rows = {};
+  const visualParity = {};
+  let gpuInfo = null;
+  let preprocess = null;
+  const ladder = {};
+  let scene2 = null;
+  let shadows = null;
+  let city = null;
+  let moving = null;
+  let edits = null;
+  let firstFrame = null;
+  let taa = null;
+  let consoleErrors = [];
+  let consoleWarnings = [];
+
+  const compareShots = (key, gelatinFile, threeFile) => {
+    const gPath = path.join(SHOTS_DIR, gelatinFile);
+    const tPath = path.join(SHOTS_DIR, threeFile);
+    if (!fs.existsSync(gPath) || !fs.existsSync(tPath)) return null;
+    try {
+      const vp = evaluateBenchPairVisualParity(gPath, tPath);
+      visualParity[key] = vp;
+      return vp;
+    } catch (err) {
+      visualParity[key] = { passed: false, error: err?.message ?? String(err) };
+      return visualParity[key];
     }
-    return hi - lo > 40;
-  })()`);
-
-  const shoot = async (filename, result) => {
-    if (result?.ok) {
-      await snap(filename);
-      if (!await filled(filename)) Object.assign(result, { ok: false, error: `${filename} is empty, so the times mean nothing` });
-    }
-    await run('clearActive');
-    return result;
   };
 
-  await chrome.goto(benchUrl, 'window.__benchReady', 120000);
-  gpuInfo = await run('getGpuInfo');
+  const chrome = await openChrome({
+    cpu: CPU, width: WIDTH, height: HEIGHT, uncapped: true,
+    developerFeatures: TIMESTAMPS, lockLabel: 'bench:gpu',
+  });
 
-  // --- P-14: Preprocess Build (NO pre-warmed Three.js WASM before tColdT0) ---
-  if (PARTS.has('build')) {
-    preprocess = await run('benchPreprocessBuild', Math.max(3, RUNS));
-    const agg = aggregatePairedMetric(preprocess.threejs.samples, preprocess.gelatin.samples);
-    rows['P-14'] = {
-      id: 'P-14', ok: true, runs: agg.n,
-      gelatinMs: preprocess.gelatin.medianMs, threeMs: preprocess.threejs.medianMs,
-      gelatinColdMs: preprocess.gelatin.coldMs, threeColdMs: preprocess.threejs.coldMs,
-      gelatinWasmLoaded: preprocess.gelatin.wasmLoaded,
-      wallRatio: Number(agg.medianRatio.toFixed(2)),
-      wallCi95: agg.ci95.map((x) => Number(x.toFixed(2))),
-    };
-  }
+  try {
+    const snap = (filename) => chrome.screenshot(path.join(SHOTS_DIR, filename));
+    const run = (name, ...args) => chrome.evaluate(`window.__bench.${name}(${args.map((x) => JSON.stringify(x)).join(', ')})`);
 
-  // --- Benchmark 1: Multi-Scale Nanite Stress Ladder (ABBA interleaved) ---
-  if (PARTS.has('ladder')) {
-    const tierIds = SKIP_10B ? ['2M', '25M', '100M', '500M', '1B'] : ['2M', '25M', '100M', '500M', '1B', '10B'];
-    for (const tier of tierIds) {
-      const slug = tier.toLowerCase();
-      const capView = tier === '2M' ? 'mid' : 'overview';
-      const { gResults, tResults } = await runABBA(
-        RUNS,
-        async (i) => {
-          const r = await run('runGelatinMeshletTier', tier, { ...runOpts, cinema: false, captureView: i === 0 ? capView : null });
-          if (i === 0) {
-            if (tier === '2M' && r.ok) {
-              await snap('bench-2m-gelatin-beauty.png');
-              await chrome.evaluate(`window.__setGelatinViz('clusters')`);
-              await shoot('bench-2m-gelatin-clusters.png', r);
-            } else {
-              await shoot(`bench-${slug}-gelatin.png`, r);
-            }
-          }
-          return r;
-        },
-        async (i) => {
-          const r = await run('runThreeMeshletTier', tier, { ...runOpts, occlusionCulling: false, captureView: i === 0 ? capView : null });
-          if (i === 0) {
-            if (tier === '2M' && r.ok) {
-              await snap('bench-2m-three-beauty.png');
-              await chrome.evaluate('window.__setThreeDebug(true)');
-              await shoot('bench-2m-three-clusters.png', r);
-            } else {
-              await shoot(`bench-${slug}-three.png`, r);
-            }
-          }
-          return r;
-        },
-      );
-      ladder[tier] = { gelatinMatched: gResults[0], threeOccOff: tResults[0], runs: { gelatin: gResults, three: tResults } };
-      if (tier === '2M') {
-        rows['P-13'] = buildPairedRow('P-13', gResults, tResults, { viewKey: 'close' });
-        rows['P-07'] = buildPairedRow('P-07', gResults, tResults, { viewKey: 'mid' });
-        rows['P-06'] = buildPairedRow('P-06', gResults, tResults, { viewKey: 'far' });
-      } else {
-        const map = { '25M': 'P-11', '100M': 'P-09', '500M': 'P-04', '1B': 'P-02', '10B': 'P-03' };
-        rows[map[tier]] = buildPairedRow(map[tier], gResults, tResults, { viewKey: 'overview' });
+    // Single getImageData(0, 0, 64, 36) call for fast blank-frame rejection (paired shots also undergo full MS-SSIM/tile-min parity!)
+    const filled = (filename) => chrome.evaluate(`(async () => {
+      const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,${fs.readFileSync(path.join(SHOTS_DIR, filename)).toString('base64')}')).blob());
+      const c = new OffscreenCanvas(64, 36).getContext('2d', { willReadFrequently: true });
+      c.drawImage(bitmap, 0, 0, 64, 36);
+      const d = c.getImageData(0, 0, 64, 36).data;
+      let lo = 255, hi = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const v = Math.max(d[i], d[i + 1], d[i + 2]);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
       }
-    }
-  }
+      return hi - lo > 40;
+    })()`);
 
-  // --- Benchmark 2: Matched Scene (P-08 effects ON, P-12 effects OFF [R4]) ---
-  if (PARTS.has('scene2')) {
-    const post = await runABBA(
-      RUNS,
-      async (i) => {
-        const r = await run('runScene2Gelatin', true, { ...runOpts, keepForCapture: i === 0 });
-        if (i === 0) await shoot('bench-scene2-gelatin-post.png', r);
-        return r;
-      },
-      async (i) => {
-        const r = await run('runScene2Three', true, true, { ...runOpts, keepForCapture: i === 0 });
-        if (i === 0) await shoot('bench-scene2-three-post.png', r);
-        return r;
-      },
-    );
-    const noPost = await runABBA(
-      RUNS,
-      () => run('runScene2Gelatin', false, runOpts),
-      () => run('runScene2Three', true, false, runOpts),
-    );
-    scene2 = {
-      withPostEffects: { gelatin: post.gResults[0], threeTuned: post.tResults[0], runs: post },
-      noPostEffects: { gelatin: noPost.gResults[0], threeTuned: noPost.tResults[0], runs: noPost },
+    const shoot = async (filename, result) => {
+      if (result?.ok) {
+        await snap(filename);
+        if (!await filled(filename)) Object.assign(result, { ok: false, error: `${filename} is empty, so the times mean nothing` });
+      }
+      await run('clearActive');
+      return result;
     };
-    rows['P-08'] = buildPairedRow('P-08', post.gResults, post.tResults);
-    rows['P-12'] = buildPairedRow('P-12', noPost.gResults, noPost.tResults);
-  }
 
-  // --- Benchmark 3 (P-15 & P-25 VRAM): 25M Shadowed + Textured Meshlets ---
-  if (PARTS.has('shadows')) {
-    const sh = await runABBA(
-      RUNS,
-      async (i) => {
-        const r = await run('runGelatinMeshletTier', '25M', { ...runOpts, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
-        if (i === 0) await shoot('bench-25m-shadow-tex-gelatin.png', r);
-        return r;
-      },
-      async (i) => {
-        const r = await run('runThreeMeshletTier', '25M', { ...runOpts, occlusionCulling: false, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
-        if (i === 0) await shoot('bench-25m-shadow-tex-three.png', r);
-        return r;
-      },
-    );
-    shadows = { gelatin: sh.gResults[0], threejs: sh.tResults[0], runs: sh };
-    rows['P-15'] = buildPairedRow('P-15', sh.gResults, sh.tResults, { viewKey: 'overview' });
+    await chrome.goto(benchUrl, 'window.__benchReady', 120000);
+    gpuInfo = await run('getGpuInfo');
 
-    // P-25: Neutral hookGpu() VRAM accounting (asset VRAM vs total peak VRAM reported separately!)
-    const gVram = sh.gResults.find((r) => r?.ok && r.vram)?.vram;
-    const tVram = sh.tResults.find((r) => r?.ok && r.vram)?.vram;
-    if (gVram && tVram && gVram.peakTotalMB > 0 && tVram.peakTotalMB > 0) {
-      rows['P-25'] = {
-        id: 'P-25', ok: true,
-        gelatinAssetMB: gVram.peakAssetMB, gelatinTotalMB: gVram.peakTotalMB, gelatinRenderTargetMB: gVram.peakRenderTargetMB,
-        threeAssetMB: tVram.peakAssetMB, threeTotalMB: tVram.peakTotalMB, threeRenderTargetMB: tVram.peakRenderTargetMB,
-        assetRatio: Number((tVram.peakAssetMB / Math.max(0.01, gVram.peakAssetMB)).toFixed(2)),
-        totalRatio: Number((tVram.peakTotalMB / Math.max(0.01, gVram.peakTotalMB)).toFixed(2)),
+    // --- P-14: Preprocess Build (NO pre-warmed Three.js WASM before tColdT0) ---
+    if (PARTS.has('build')) {
+      preprocess = await run('benchPreprocessBuild', Math.max(3, RUNS));
+      const agg = aggregatePairedMetric(preprocess.threejs.samples, preprocess.gelatin.samples);
+      rows['P-14'] = {
+        id: 'P-14', ok: true, runs: agg.n,
+        gelatinMs: preprocess.gelatin.medianMs, threeMs: preprocess.threejs.medianMs,
+        gelatinColdMs: preprocess.gelatin.coldMs, threeColdMs: preprocess.threejs.coldMs,
+        gelatinWasmLoaded: preprocess.gelatin.wasmLoaded,
+        wallRatio: Number(agg.medianRatio.toFixed(2)),
+        wallCi95: agg.ci95.map((x) => Number(x.toFixed(2))),
       };
     }
-  }
 
-  // --- Benchmark 4 (P-17): Occluded City 25M (Gelatin vs Three.js, Hi-Z ON) ---
-  if (PARTS.has('city')) {
-    const hizOn = await runABBA(
-      RUNS,
-      () => run('runOccludedCityGelatin', true, runOpts),
-      () => run('runOccludedCityThree', true, runOpts),
-    );
-    const hizOffG = await run('runOccludedCityGelatin', false, { ...runOpts, doRaf: false });
-    const hizOffT = await run('runOccludedCityThree', false, { ...runOpts, doRaf: false });
-    city = { hizOn: hizOn.gResults[0], threeHizOn: hizOn.tResults[0], hizOff: hizOffG, threeHizOff: hizOffT, runs: hizOn };
-    rows['P-17'] = buildPairedRow('P-17', hizOn.gResults, hizOn.tResults);
-  }
+    // --- Benchmark 1: Multi-Scale Nanite Stress Ladder (ABBA interleaved) ---
+    if (PARTS.has('ladder')) {
+      const tierIds = SKIP_10B ? ['2M', '25M', '100M', '500M', '1B'] : ['2M', '25M', '100M', '500M', '1B', '10B'];
+      for (const tier of tierIds) {
+        const slug = tier.toLowerCase();
+        const capView = tier === '2M' ? 'mid' : 'overview';
+        const { gResults, tResults } = await runABBA(
+          RUNS,
+          async (i) => {
+            const r = await run('runGelatinMeshletTier', tier, { ...runOpts, cinema: false, captureView: i === 0 ? capView : null });
+            if (i === 0) {
+              if (tier === '2M' && r.ok) {
+                await snap('bench-2m-gelatin-beauty.png');
+                await chrome.evaluate(`window.__setGelatinViz('clusters')`);
+                await shoot('bench-2m-gelatin-clusters.png', r);
+              } else {
+                await shoot(`bench-${slug}-gelatin.png`, r);
+              }
+            }
+            return r;
+          },
+          async (i) => {
+            const r = await run('runThreeMeshletTier', tier, { ...runOpts, occlusionCulling: false, captureView: i === 0 ? capView : null });
+            if (i === 0) {
+              if (tier === '2M' && r.ok) {
+                await snap('bench-2m-three-beauty.png');
+                await chrome.evaluate('window.__setThreeDebug(true)');
+                await shoot('bench-2m-three-clusters.png', r);
+              } else {
+                await shoot(`bench-${slug}-three.png`, r);
+              }
+            }
+            return r;
+          },
+        );
+        const vp = tier === '2M'
+          ? compareShots('2M', 'bench-2m-gelatin-beauty.png', 'bench-2m-three-beauty.png')
+          : compareShots(tier, `bench-${slug}-gelatin.png`, `bench-${slug}-three.png`);
+        ladder[tier] = { gelatinMatched: gResults[0], threeOccOff: tResults[0], runs: { gelatin: gResults, three: tResults }, ...(vp ? { visualParity: vp } : {}) };
+        if (tier === '2M') {
+          rows['P-13'] = buildPairedRow('P-13', gResults, tResults, { viewKey: 'close', extra: vp ? { visualParity: vp } : {} });
+          rows['P-07'] = buildPairedRow('P-07', gResults, tResults, { viewKey: 'mid', extra: vp ? { visualParity: vp } : {} });
+          rows['P-06'] = buildPairedRow('P-06', gResults, tResults, { viewKey: 'far', extra: vp ? { visualParity: vp } : {} });
+        } else {
+          const map = { '25M': 'P-11', '100M': 'P-09', '500M': 'P-04', '1B': 'P-02', '10B': 'P-03' };
+          rows[map[tier]] = buildPairedRow(map[tier], gResults, tResults, { viewKey: 'overview', extra: vp ? { visualParity: vp } : {} });
+        }
+      }
+    }
 
-  // --- Benchmark 5: P-10 (One Ball [R4]), P-01 (1k Moving), P-05 (256 Lights), P-23 (10k Moving) ---
-  if (PARTS.has('moving')) {
-    moving = {};
-    for (const id of ['P-10', 'P-01', 'P-05', 'P-23']) {
+    // --- Benchmark 2: Matched Scene (P-08 effects ON, P-12 effects OFF [R4]) ---
+    if (PARTS.has('scene2')) {
+      const post = await runABBA(
+        RUNS,
+        async (i) => {
+          const r = await run('runScene2Gelatin', true, { ...runOpts, keepForCapture: i === 0 });
+          if (i === 0) await shoot('bench-scene2-gelatin-post.png', r);
+          return r;
+        },
+        async (i) => {
+          const r = await run('runScene2Three', true, true, { ...runOpts, keepForCapture: i === 0 });
+          if (i === 0) await shoot('bench-scene2-three-post.png', r);
+          return r;
+        },
+      );
+      const noPost = await runABBA(
+        RUNS,
+        () => run('runScene2Gelatin', false, runOpts),
+        () => run('runScene2Three', true, false, runOpts),
+      );
+      const vp = compareShots('P-08', 'bench-scene2-gelatin-post.png', 'bench-scene2-three-post.png');
+      scene2 = {
+        withPostEffects: { gelatin: post.gResults[0], threeTuned: post.tResults[0], runs: post, ...(vp ? { visualParity: vp } : {}) },
+        noPostEffects: { gelatin: noPost.gResults[0], threeTuned: noPost.tResults[0], runs: noPost },
+      };
+      rows['P-08'] = buildPairedRow('P-08', post.gResults, post.tResults, { extra: vp ? { visualParity: vp } : {} });
+      rows['P-12'] = buildPairedRow('P-12', noPost.gResults, noPost.tResults);
+    }
+
+    // --- Benchmark 3 (P-15 & P-25 VRAM): 25M Shadowed + Textured Meshlets ---
+    if (PARTS.has('shadows')) {
+      const sh = await runABBA(
+        RUNS,
+        async (i) => {
+          const r = await run('runGelatinMeshletTier', '25M', { ...runOpts, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
+          if (i === 0) await shoot('bench-25m-shadow-tex-gelatin.png', r);
+          return r;
+        },
+        async (i) => {
+          const r = await run('runThreeMeshletTier', '25M', { ...runOpts, occlusionCulling: false, shadows: true, textured: true, captureView: i === 0 ? 'overview' : null });
+          if (i === 0) await shoot('bench-25m-shadow-tex-three.png', r);
+          return r;
+        },
+      );
+      const vp = compareShots('P-15', 'bench-25m-shadow-tex-gelatin.png', 'bench-25m-shadow-tex-three.png');
+      shadows = { gelatin: sh.gResults[0], threejs: sh.tResults[0], runs: sh, ...(vp ? { visualParity: vp } : {}) };
+      rows['P-15'] = buildPairedRow('P-15', sh.gResults, sh.tResults, { viewKey: 'overview', extra: vp ? { visualParity: vp } : {} });
+
+      // P-25: Neutral hookGpu() VRAM accounting (asset VRAM vs total peak VRAM reported separately!)
+      const gVram = sh.gResults.find((r) => r?.ok && r.vram)?.vram;
+      const tVram = sh.tResults.find((r) => r?.ok && r.vram)?.vram;
+      if (gVram && tVram && gVram.peakTotalMB > 0 && tVram.peakTotalMB > 0) {
+        rows['P-25'] = {
+          id: 'P-25', ok: true,
+          gelatinAssetMB: gVram.peakAssetMB, gelatinTotalMB: gVram.peakTotalMB, gelatinRenderTargetMB: gVram.peakRenderTargetMB,
+          threeAssetMB: tVram.peakAssetMB, threeTotalMB: tVram.peakTotalMB, threeRenderTargetMB: tVram.peakRenderTargetMB,
+          assetRatio: Number((tVram.peakAssetMB / Math.max(0.01, gVram.peakAssetMB)).toFixed(2)),
+          totalRatio: Number((tVram.peakTotalMB / Math.max(0.01, gVram.peakTotalMB)).toFixed(2)),
+        };
+      }
+    }
+
+    // --- Benchmark 4 (P-17): Occluded City 25M (Gelatin vs Three.js, Hi-Z ON) ---
+    if (PARTS.has('city')) {
+      const hizOn = await runABBA(
+        RUNS,
+        () => run('runOccludedCityGelatin', true, runOpts),
+        () => run('runOccludedCityThree', true, runOpts),
+      );
+      const hizOffG = await run('runOccludedCityGelatin', false, { ...runOpts, doRaf: false });
+      const hizOffT = await run('runOccludedCityThree', false, { ...runOpts, doRaf: false });
+      city = { hizOn: hizOn.gResults[0], threeHizOn: hizOn.tResults[0], hizOff: hizOffG, threeHizOff: hizOffT, runs: hizOn };
+      rows['P-17'] = buildPairedRow('P-17', hizOn.gResults, hizOn.tResults);
+    }
+
+    // --- Benchmark 5: P-10 (One Ball [R4]), P-01 (1k Moving), P-05 (256 Lights), P-23 (10k Moving) ---
+    if (PARTS.has('moving')) {
+      moving = {};
+      for (const id of ['P-10', 'P-01', 'P-05', 'P-23']) {
+        const res = await runABBA(
+          RUNS,
+          () => run('runMovingOrLightScene', id, 'gelatin', runOpts),
+          () => run('runMovingOrLightScene', id, 'three', runOpts),
+        );
+        moving[id] = res;
+        rows[id] = buildPairedRow(id, res.gResults, res.tResults);
+      }
+    }
+
+    // --- Benchmark 6 (P-18..P-22): 5 Live-Edit Costs vs Three.js Counterparts ---
+    if (PARTS.has('edits')) {
+      edits = {};
+      const iters = QUICK ? 6 : 12;
+      for (const id of ['P-18', 'P-19', 'P-20', 'P-21', 'P-22']) {
+        const res = await runABBA(
+          RUNS,
+          () => run('runLiveEdit', id, 'gelatin', iters),
+          () => run('runLiveEdit', id, 'three', iters),
+        );
+        edits[id] = res;
+        rows[id] = buildPairedRow(id, res.gResults, res.tResults);
+      }
+    }
+
+    // --- Benchmark 8 (P-27): Moving Object under TAA on Textured Background ---
+    if (PARTS.has('taa')) {
       const res = await runABBA(
         RUNS,
-        () => run('runMovingOrLightScene', id, 'gelatin', runOpts),
-        () => run('runMovingOrLightScene', id, 'three', runOpts),
+        () => run('runTaaTextured', 'gelatin', runOpts),
+        () => run('runTaaTextured', 'three', runOpts),
       );
-      moving[id] = res;
-      rows[id] = buildPairedRow(id, res.gResults, res.tResults);
+      taa = res;
+      rows['P-27'] = buildPairedRow('P-27', res.gResults, res.tResults, {
+        extra: {
+          gelatinGhostPixels: res.gResults[0]?.ghostPixels ?? null,
+          threeGhostPixels: res.tResults[0]?.ghostPixels ?? null,
+        },
+      });
     }
+
+    consoleErrors = chrome.logs.filter((l) => l.type !== 'warning').map((l) => l.text);
+    consoleWarnings = chrome.logs.filter((l) => l.type === 'warning').map((l) => l.text);
+  } finally {
+    await chrome.close();
   }
 
-  // --- Benchmark 6 (P-18..P-22): 5 Live-Edit Costs vs Three.js Counterparts ---
-  if (PARTS.has('edits')) {
-    edits = {};
-    const iters = QUICK ? 6 : 12;
-    for (const id of ['P-18', 'P-19', 'P-20', 'P-21', 'P-22']) {
-      const res = await runABBA(
-        RUNS,
-        () => run('runLiveEdit', id, 'gelatin', iters),
-        () => run('runLiveEdit', id, 'three', iters),
-      );
-      edits[id] = res;
-      rows[id] = buildPairedRow(id, res.gResults, res.tResults);
-    }
-  }
+  // --- Benchmark 7 (P-16a Cold vs P-16b Warm First Frame) — runs sequentially under our GPU mutex! ---
+  if (PARTS.has('firstframe') && !CPU) {
+    const ffRuns = QUICK ? 2 : RUNS;
+    const runFirstFrameOnce = async (engine, { cold, userDataDir }) => {
+      const c = await openChrome({
+        cpu: false, width: WIDTH, height: HEIGHT, uncapped: true,
+        disableShaderCache: cold, userDataDir: cold ? null : userDataDir,
+        lockLabel: `bench:firstframe:${cold ? 'cold' : 'warm'}:${engine}`,
+      });
+      try {
+        await c.goto(`${server.url}__firstframe.html?engine=${engine}&w=${WIDTH}&h=${HEIGHT}`, 'window.__firstFrameDone', 60000);
+        return await c.evaluate('window.__firstFrameResult');
+      } finally {
+        await c.close();
+      }
+    };
 
-  // --- Benchmark 8 (P-27): Moving Object under TAA on Textured Background ---
-  if (PARTS.has('taa')) {
-    const res = await runABBA(
-      RUNS,
-      () => run('runTaaTextured', 'gelatin', runOpts),
-      () => run('runTaaTextured', 'three', runOpts),
+    // P-16a: Cold shader cache (fresh profile + disabled GPU shader disk cache every run)
+    const cold = await runABBA(
+      ffRuns,
+      () => runFirstFrameOnce('gelatin', { cold: true }),
+      () => runFirstFrameOnce('three', { cold: true }),
     );
-    taa = res;
-    rows['P-27'] = buildPairedRow('P-27', res.gResults, res.tResults, {
-      extra: {
-        gelatinGhostPixels: res.gResults[0]?.ghostPixels ?? null,
-        threeGhostPixels: res.tResults[0]?.ghostPixels ?? null,
-      },
-    });
-  }
 
-  consoleErrors = chrome.logs.filter((l) => l.type !== 'warning').map((l) => l.text);
-  consoleWarnings = chrome.logs.filter((l) => l.type === 'warning').map((l) => l.text);
-} finally {
-  await chrome.close();
-}
-
-// --- Benchmark 7 (P-16a Cold vs P-16b Warm First Frame) — runs sequentially under our GPU mutex! ---
-if (PARTS.has('firstframe') && !CPU) {
-  const ffRuns = QUICK ? 2 : RUNS;
-  const runFirstFrameOnce = async (engine, { cold, userDataDir }) => {
-    const c = await openChrome({
-      cpu: false, width: WIDTH, height: HEIGHT, uncapped: true,
-      disableShaderCache: cold, userDataDir: cold ? null : userDataDir,
-      lockLabel: `bench:firstframe:${cold ? 'cold' : 'warm'}:${engine}`,
-    });
+    // P-16b: Warm shader cache (persistent profile warmed once per engine, then interleaved ABBA)
+    const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-warm-cache-'));
+    let warm = { gResults: [], tResults: [] };
     try {
-      await c.goto(`${server.url}__firstframe.html?engine=${engine}&w=${WIDTH}&h=${HEIGHT}`, 'window.__firstFrameDone', 60000);
-      return await c.evaluate('window.__firstFrameResult');
+      await runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir });
+      await runFirstFrameOnce('three', { cold: false, userDataDir: warmDir });
+      warm = await runABBA(
+        ffRuns,
+        () => runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir }),
+        () => runFirstFrameOnce('three', { cold: false, userDataDir: warmDir }),
+      );
     } finally {
-      await c.close();
+      try { fs.rmSync(warmDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* temp warm profile cleanup */ }
     }
+
+    firstFrame = { cold, warm };
+    const toWall = (list) => list.map((r) => (r?.ok ? { ok: true, wallMsPerFrame: r.mountToPixelMs, cpuMsPerFrame: r.mountToPixelMs } : r));
+    rows['P-16a'] = buildPairedRow('P-16a', toWall(cold.gResults), toWall(cold.tResults));
+    rows['P-16b'] = buildPairedRow('P-16b', toWall(warm.gResults), toWall(warm.tResults));
+  }
+
+  server.close();
+
+  // ============================================================================
+  // 6. Persist Report & Print Policy R4 Summary Table
+  // ============================================================================
+  const report = {
+    schemaVersion: 5,
+    timestamp: new Date().toISOString(),
+    gitCommit: provenance.gitCommit,
+    gitDirty: provenance.gitDirty,
+    cliInvocation: provenance.cliInvocation,
+    cliArgs: provenance.cliArgs,
+    bundleMode: provenance.bundleMode,
+    minified: provenance.minified,
+    provenance,
+    ...(prodBundles ? { prodBundles } : {}),
+    resolution: `${WIDTH}x${HEIGHT}`,
+    runs: RUNS,
+    windowMs: WINDOW_MS,
+    doRaf: DO_RAF,
+    timestampsEnabled: TIMESTAMPS,
+    forceBaseline: FORCE_BASELINE,
+    softwareRendering: CPU,
+    threeVersion: gpuInfo?.threeRevision ? `r${gpuInfo.threeRevision}` : PINNED_THREE,
+    pinnedThree: PINNED_THREE,
+    gpu: gpuInfo,
+    rows,
+    visualParity,
+    preprocessBuild: preprocess,
+    benchmark1_naniteLadder: ladder,
+    benchmark2_matchedScene: scene2,
+    benchmark3_shadowedTexturedMeshlets25M: shadows,
+    benchmark4_occludedCity25M: city,
+    benchmark5_movingAndLights: moving,
+    benchmark6_liveEdits: edits,
+    benchmark7_firstFrame: firstFrame,
+    benchmark8_taaTextured: taa,
+    consoleErrors,
+    consoleWarnings,
   };
 
-  // P-16a: Cold shader cache (fresh profile + disabled GPU shader disk cache every run)
-  const cold = await runABBA(
-    ffRuns,
-    () => runFirstFrameOnce('gelatin', { cold: true }),
-    () => runFirstFrameOnce('three', { cold: true }),
-  );
+  const defaultOutName = CPU
+    ? 'gpu-bench-report-cpu.json'
+    : PROD
+      ? 'gpu-bench-report-prod.json'
+      : 'gpu-bench-report.json';
+  const reportPath = path.resolve(ROOT, option('--out', path.join('dist', defaultOutName)));
+  fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+  fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
 
-  // P-16b: Warm shader cache (persistent profile warmed once per engine, then interleaved ABBA)
-  const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-warm-cache-'));
-  let warm = { gResults: [], tResults: [] };
-  try {
-    await runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir });
-    await runFirstFrameOnce('three', { cold: false, userDataDir: warmDir });
-    warm = await runABBA(
-      ffRuns,
-      () => runFirstFrameOnce('gelatin', { cold: false, userDataDir: warmDir }),
-      () => runFirstFrameOnce('three', { cold: false, userDataDir: warmDir }),
-    );
-  } finally {
-    try { fs.rmSync(warmDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* temp warm profile cleanup */ }
-  }
+  const evaluation = evaluateGateReport(report, { rootDir: ROOT });
+  console.log('\n' + formatGateMarkdown(evaluation, report));
+  console.log(`Bundle mode:    ${provenance.bundleMode} (git ${provenance.gitCommit ? provenance.gitCommit.slice(0, 10) : 'unknown'})`);
+  console.log(`Report written: ${reportPath}`);
+  console.log(`Screenshots:    ${SHOTS_DIR}`);
+  console.log(`Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
+  for (const text of new Set([...consoleErrors, ...consoleWarnings])) console.log(`  ${text}`);
 
-  firstFrame = { cold, warm };
-  const toWall = (list) => list.map((r) => (r?.ok ? { ok: true, wallMsPerFrame: r.mountToPixelMs, cpuMsPerFrame: r.mountToPixelMs } : r));
-  rows['P-16a'] = buildPairedRow('P-16a', toWall(cold.gResults), toWall(cold.tResults));
-  rows['P-16b'] = buildPairedRow('P-16b', toWall(warm.gResults), toWall(warm.tResults));
+  const failedRows = Object.values(rows).filter((r) => r && r.ok === false);
+  for (const f of failedRows) console.error(`FAILED ${f.id}: ${f.error}`);
+  if (failedRows.length || consoleErrors.length) process.exitCode = 1;
 }
 
-server.close();
-
-// ============================================================================
-// 7. Persist Report & Print Policy R4 Summary Table
-// ============================================================================
-const report = {
-  schemaVersion: 4,
-  timestamp: new Date().toISOString(),
-  resolution: `${WIDTH}x${HEIGHT}`,
-  runs: RUNS,
-  windowMs: WINDOW_MS,
-  doRaf: DO_RAF,
-  timestampsEnabled: TIMESTAMPS,
-  forceBaseline: FORCE_BASELINE,
-  softwareRendering: CPU,
-  threeVersion: gpuInfo?.threeRevision ? `r${gpuInfo.threeRevision}` : PINNED_THREE,
-  pinnedThree: PINNED_THREE,
-  gpu: gpuInfo,
-  rows,
-  preprocessBuild: preprocess,
-  benchmark1_naniteLadder: ladder,
-  benchmark2_matchedScene: scene2,
-  benchmark3_shadowedTexturedMeshlets25M: shadows,
-  benchmark4_occludedCity25M: city,
-  benchmark5_movingAndLights: moving,
-  benchmark6_liveEdits: edits,
-  benchmark7_firstFrame: firstFrame,
-  benchmark8_taaTextured: taa,
-  consoleErrors,
-  consoleWarnings,
-};
-
-const reportPath = path.resolve(ROOT, option('--out', path.join('dist', CPU ? 'gpu-bench-report-cpu.json' : 'gpu-bench-report.json')));
-fs.mkdirSync(path.dirname(reportPath), { recursive: true });
-fs.writeFileSync(reportPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
-
-const evaluation = evaluateGateReport(report, { rootDir: ROOT });
-console.log('\n' + formatGateMarkdown(evaluation, report));
-console.log(`Report written: ${reportPath}`);
-console.log(`Screenshots:    ${SHOTS_DIR}`);
-console.log(`Console errors: ${consoleErrors.length}   Warnings: ${consoleWarnings.length}`);
-for (const text of new Set([...consoleErrors, ...consoleWarnings])) console.log(`  ${text}`);
-
-const failedRows = Object.values(rows).filter((r) => r && r.ok === false);
-for (const f of failedRows) console.error(`FAILED ${f.id}: ${f.error}`);
-if (failedRows.length || consoleErrors.length) process.exitCode = 1;
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  await main();
+}

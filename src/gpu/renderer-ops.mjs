@@ -11,6 +11,268 @@ struct MOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @vertex fn vs_mip(@builtin(vertex_index)v:u32)->MOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
 @fragment fn fs_mip(i:MOut)->@location(0)vec4f{return textureSampleLevel(srcTex,srcSmp,i.uv,0.0);}`;
 
+/** Plan frame-0 pipelines for `setScene()` (moved to lazy renderer-ops.mjs to keep `/gpu` boot bundle lean). */
+export function planBootPipesOp(r, direct, lists, directPipeRe, directScatterRe, zpreMap, maxUniformLights) {
+  const s = r._settings, e = s.environment, trimNeed = [direct ? 'skyDirect' : 'sky'], plainNeed = [];
+  const customNeedsDepth = r._depthRequests > 0 || r._working('compute').some((c) => c.needsDepth) || r._working('render').some((c) => c.needsDepth);
+  if (direct) {
+    for (const it of lists.main) {
+      if (/^p(O|C|D)(CW)?$/.test(it.pipe)) trimNeed.push(`${it.pipe}Direct`);
+      else if (directPipeRe.test(it.pipe)) plainNeed.push(`${it.pipe}Direct`);
+    }
+    for (const sc of r._world.scatter) {
+      if (directScatterRe.test(sc.pipe)) { trimNeed.push(`${sc.pipe}Direct`); plainNeed.push('cull'); }
+    }
+    if (s.msaa > 1 && customNeedsDepth) plainNeed.push('dRes');
+  } else {
+    plainNeed.push('comp');
+    if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || customNeedsDepth || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
+    if (lists.wboit?.length > 0) plainNeed.push('wboitRes');
+    if (s.contactShadows) plainNeed.push('ssContact');
+    if (s.ssao || s.ssgi) plainNeed.push(...(s.ssgi ? ['sGen', 'sBlr'] : ['sGenR8', 'sBlrR8']));
+    if (s.ssr) plainNeed.push('ssr', 'ssrBlr');
+    if (s.taa) plainNeed.push('taa', 'taaComp');
+    if (e.bloomStrength > 0.001) plainNeed.push('bCsDn', 'bCsUp');
+    if (s.lights.length > maxUniformLights || (s.msaa <= 1 && lists.main.length >= 24 && r._world.triangles >= 40000)) {
+      for (const it of lists.main) if (!it.sk && !it.uniforms && !it.back && zpreMap[it.pipe]) plainNeed.push(zpreMap[it.pipe]);
+    }
+  }
+  return { trimNeed, plainNeed };
+}
+
+/** Zero-GC numeric snapshot check + GPU cluster light sort & scatter frustum cull dispatch. */
+export function runScatterAndClusterOp(r, enc, eye, w, s, pipes, bg, maxUniformLights, clusterCount) {
+  const d = r.device, svp = r._steadyViewProj;
+  const sortLights = s.lights.length > maxUniformLights && pipes.use('cl');
+  if (sortLights) {
+    const ln = r._lcSnap;
+    const lcChanged = !r._lcValid || r._frame === 0 || ln[0] !== r._lightsVersion || ln[1] !== s.lights.length
+      || Math.abs(ln[2] - r._clusterZBias) > 1e-3 || Math.abs(ln[3] - r._clusterZFar) > 1e-2
+      || Math.abs(ln[4] - svp[0]) > 1e-4 || Math.abs(ln[5] - svp[5]) > 1e-4
+      || Math.abs(ln[6] - svp[12]) > 1e-3 || Math.abs(ln[7] - svp[13]) > 1e-3 || Math.abs(ln[8] - svp[14]) > 1e-3;
+    if (lcChanged) {
+      ln[0] = r._lightsVersion; ln[1] = s.lights.length; ln[2] = r._clusterZBias; ln[3] = r._clusterZFar;
+      ln[4] = svp[0]; ln[5] = svp[5]; ln[6] = svp[12]; ln[7] = svp[13]; ln[8] = svp[14];
+      r._lcValid = true;
+      const p = enc.beginComputePass({ label: 'cluster-lights' }); p.setPipeline(sortLights); p.setBindGroup(0, bg.cl); p.dispatchWorkgroups(Math.ceil(clusterCount / 64), 1, 1); p.end();
+    }
+  }
+  const hasScatter = w.scatter.some((sc) => !sc.hidden);
+  if (!hasScatter) return;
+  const cull = pipes.use('cull'), sn = r._scSnap;
+  const scChanged = !r._scValid || sn[0] !== w.scatterVersion || sn[1] !== w.scatter.length
+    || Math.abs(sn[2] - svp[0]) > 1e-4 || Math.abs(sn[3] - svp[1]) > 1e-4 || Math.abs(sn[4] - svp[2]) > 1e-4
+    || Math.abs(sn[5] - svp[5]) > 1e-4 || Math.abs(sn[6] - svp[6]) > 1e-4 || Math.abs(sn[7] - svp[9]) > 1e-4
+    || Math.abs(sn[8] - svp[10]) > 1e-4 || Math.abs(sn[9] - svp[12]) > 1e-3 || Math.abs(sn[10] - svp[13]) > 1e-3
+    || Math.abs(sn[11] - svp[14]) > 1e-3 || Math.abs(sn[12] - eye[0]) > 1e-3 || Math.abs(sn[13] - eye[1]) > 1e-3 || Math.abs(sn[14] - eye[2]) > 1e-3;
+  if (!cull || scChanged) {
+    for (const c of w.scatter) {
+      if (c.hidden) continue;
+      r._cullF.set(r._frustum, 0);
+      r._cullI[24] = c.count; r._cullI[25] = c.mesh.count; r._cullI[26] = c.mesh.firstIndex; r._cullI[27] = c.mesh.baseVertex;
+      r._cullF[28] = eye[0]; r._cullF[29] = eye[1]; r._cullF[30] = eye[2]; r._cullF[31] = c.maxDistance;
+      r._cullF[32] = c.mesh.bounds.center[0]; r._cullF[33] = c.mesh.bounds.center[1]; r._cullF[34] = c.mesh.bounds.center[2]; r._cullF[35] = c.mesh.bounds.radius;
+      d.queue.writeBuffer(c.cull, 0, r._cullData);
+      enc.copyBufferToBuffer(c.drawReset, 0, c.draw, 0, 20);
+    }
+    if (cull) {
+      const p = enc.beginComputePass({ label: 'scatter-cull' }); p.setPipeline(cull);
+      for (const c of w.scatter) if (!c.hidden) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
+      p.end();
+      sn[0] = w.scatterVersion; sn[1] = w.scatter.length;
+      sn[2] = svp[0]; sn[3] = svp[1]; sn[4] = svp[2]; sn[5] = svp[5]; sn[6] = svp[6]; sn[7] = svp[9]; sn[8] = svp[10];
+      sn[9] = svp[12]; sn[10] = svp[13]; sn[11] = svp[14]; sn[12] = eye[0]; sn[13] = eye[1]; sn[14] = eye[2];
+      r._scValid = true;
+    }
+  }
+}
+
+/** Optional direct-path post-opaque tail: Pass-2 Hi-Z rescue, VisBuffer providers, MSAA depth resolve, postOpaque computes, world depth. */
+export function finishDirectPathOp(r, { enc, ctx, swapView, activeVis, visCtx, wantCullPass2, keepDepth, hasDirectPostOpq, worldDepth, msaa, viewport, drawCulledMain }) {
+  const rt = r._rt, bg = r._bg, pipes = r._pipes;
+  let calls = 0;
+  if (wantCullPass2 && rt.dv) {
+    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, r.width, r.height, r._fF[55]);
+    const p2 = enc.beginRenderPass({
+      label: 'direct-opaque-pass2',
+      colorAttachments: [{ view: swapView, loadOp: 'load', storeOp: 'store' }],
+      depthStencilAttachment: { view: rt.dv, depthLoadOp: 'load', depthStoreOp: keepDepth ? 'store' : 'discard' },
+    });
+    p2.setBindGroup(0, bg.mainScene);
+    calls += drawCulledMain(p2, true, true, true);
+    p2.end();
+  }
+  for (const vp of activeVis) {
+    (vp.rasterPass ?? vp.renderVisBuffer)?.(enc, visCtx);
+    (vp.resolvePass ?? vp.resolveShading)?.(enc, visCtx);
+    calls++;
+  }
+  let depthResolved = !msaa;
+  if ((r._depthRequests > 0 || worldDepth || hasDirectPostOpq) && msaa && rt.odv && bg.dRes) {
+    const drPipe = pipes.use('dRes') ?? (pipes.described.dRes ? pipes.get('dRes') : null);
+    if (drPipe) {
+      const dp = enc.beginRenderPass({ label: 'direct-depth-resolve', colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+      dp.setPipeline(drPipe); dp.setBindGroup(0, bg.dRes); dp.draw(3); calls++;
+      dp.end();
+      depthResolved = true;
+    } else {
+      pipes.start(['dRes']);
+    }
+  }
+  if (hasDirectPostOpq) calls += runStageComputes(r, enc, 'postOpaque', ctx);
+  if (worldDepth && depthResolved) r._worldPasses.encodePostDepth(enc, ctx, msaa ? rt.odv : rt.dv);
+  if (!r._aside && keepDepth && (activeVis.length > 0 || depthResolved)) r._hasDepth = !viewport;
+  return calls;
+}
+
+/** True when bounding sphere `(cx, cy, cz, r)` lies strictly outside any of the 6 inward frustum planes. */
+export function sphereOutsideFrustum(planes, cx, cy, cz, r) {
+  for (let p = 0; p < 24; p += 4) {
+    if (planes[p] * cx + planes[p + 1] * cy + planes[p + 2] * cz + planes[p + 3] < -r) return true;
+  }
+  return false;
+}
+
+/** True when a scatter layer's world AABB sphere intersects the 6 RTE-space frustum planes. */
+export function scatterInFrustumOp(s, planes, ox, oy, oz) {
+  if (!planes || !s?.low || !s?.high) return true;
+  const cx = (s.low[0] + s.high[0]) * 0.5 - ox;
+  const cy = (s.low[1] + s.high[1]) * 0.5 - oy;
+  const cz = (s.low[2] + s.high[2]) * 0.5 - oz;
+  const rad = Math.hypot(s.high[0] - s.low[0], s.high[1] - s.low[1], s.high[2] - s.low[2]) * 0.5 + (s.mesh?.bounds?.radius ?? 0) * Math.max(s.size || 1, 1);
+  return !sphereOutsideFrustum(planes, cx, cy, cz, rad);
+}
+
+function itemInShadowFrustum(it, planes, ox, oy, oz, hasDirtyPos, instF32, shadowVer) {
+  const r0 = it.r;
+  if (!r0) return true;
+  if (it.n <= 1) {
+    let cx, cy, cz;
+    if (hasDirtyPos && r0.slot >= 0) {
+      const off = r0.slot * 16;
+      cx = instF32[off + 3] + (r0._lc0 || 0);
+      cy = instF32[off + 7] + (r0._lc1 || 0);
+      cz = instF32[off + 11] + (r0._lc2 || 0);
+    } else {
+      const c = r0.center;
+      cx = c[0] - ox; cy = c[1] - oy; cz = c[2] - oz;
+    }
+    return !sphereOutsideFrustum(planes, cx, cy, cz, r0.radius || 0.05);
+  }
+  const g = r0.group, recs = g?.records;
+  if (!recs?.length) return true;
+  if (recs.length <= 32) {
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      if (!rec.visible) continue;
+      let cx, cy, cz;
+      if (hasDirtyPos && rec.slot >= 0) {
+        const off = rec.slot * 16;
+        cx = instF32[off + 3] + (rec._lc0 || 0);
+        cy = instF32[off + 7] + (rec._lc1 || 0);
+        cz = instF32[off + 11] + (rec._lc2 || 0);
+      } else {
+        const c = rec.center;
+        cx = c[0] - ox; cy = c[1] - oy; cz = c[2] - oz;
+      }
+      if (!sphereOutsideFrustum(planes, cx, cy, cz, rec.radius || 0.05)) return true;
+    }
+    return false;
+  }
+  if (hasDirtyPos) return true;
+  let sp = g._shSphere;
+  if (!sp || sp.ver !== shadowVer) {
+    let lo0 = Infinity, lo1 = Infinity, lo2 = Infinity, hi0 = -Infinity, hi1 = -Infinity, hi2 = -Infinity;
+    for (let i = 0; i < recs.length; i++) {
+      const rec = recs[i];
+      if (!rec.visible) continue;
+      const c = rec.center, q = rec.radius || 0.05;
+      if (c[0] - q < lo0) lo0 = c[0] - q; if (c[0] + q > hi0) hi0 = c[0] + q;
+      if (c[1] - q < lo1) lo1 = c[1] - q; if (c[1] + q > hi1) hi1 = c[1] + q;
+      if (c[2] - q < lo2) lo2 = c[2] - q; if (c[2] + q > hi2) hi2 = c[2] + q;
+    }
+    if (!(lo0 <= hi0)) return false;
+    sp = g._shSphere = {
+      ver: shadowVer,
+      cx: (lo0 + hi0) * 0.5, cy: (lo1 + hi1) * 0.5, cz: (lo2 + hi2) * 0.5,
+      r: Math.max(0.05, Math.hypot(hi0 - lo0, hi1 - lo1, hi2 - lo2) * 0.5),
+    };
+  }
+  return !sphereOutsideFrustum(planes, sp.cx - ox, sp.cy - oy, sp.cz - oz, sp.r);
+}
+
+/** Frustum-cull shadow caster items against `planes` into pre-allocated `out` array (`P1-2`, `20.02`). */
+export function filterShadowItemsOp(r, items, planes, out) {
+  out.length = 0;
+  if (!items?.length) return { allVisible: true, culled: 0, hasDynamic: false };
+  const w = r._world, ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
+  const hasDirtyPos = Boolean(w?._dirtyPosPlans?.size), instF32 = w?.instances?.f32, shVer = w?.shadowVersion ?? 0;
+  let hasDynamic = false;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it.n) continue;
+    if (!planes || itemInShadowFrustum(it, planes, ox, oy, oz, hasDirtyPos, instF32, shVer)) {
+      out.push(it);
+      if (it.hasWind || it.sk) hasDynamic = true;
+    }
+  }
+  return { allVisible: out.length === items.length, culled: items.length - out.length, hasDynamic };
+}
+
+/** Per-face/spot frustum culling + static local shadow map caching (`P1-2`, `20.02`, `20.04`). */
+export function renderLocalShadowsOp(r, enc, ctx) {
+  const count = r._localShadows | 0;
+  const cache = r._localShadowCache;
+  if (count <= 0 || !r._localShadowSlices) {
+    for (let i = 0; i < cache.length; i++) if (cache[i]) cache[i].valid = false;
+    return 0;
+  }
+  const w = r._world, lists = w.lists, pipes = r._pipes, mats = r._lightMatrices;
+  const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
+  const shVer = w.shadowVersion;
+  let calls = 0;
+  for (let k = 0; k < count; k++) {
+    let entry = cache[k];
+    if (!entry) entry = cache[k] = { mat: new Float32Array(16), planes: new Float32Array(24), shadowVer: -1, valid: false };
+    const off = k * 16;
+    let matChanged = !entry.valid;
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(mats[off + i] - entry.mat[i]) > 1e-6) { matChanged = true; break; }
+    }
+    if (matChanged) {
+      for (let i = 0; i < 16; i++) entry.mat[i] = mats[off + i];
+      extractReversedZFrustumPlanes(entry.mat, entry.planes);
+    }
+    const { culled, hasDynamic: itemDyn } = filterShadowItemsOp(r, lists.shadow, entry.planes, r._shVisTmp);
+    let hasDynamic = itemDyn;
+    if (!hasDynamic && w.scatter.length) {
+      for (let i = 0; i < w.scatter.length; i++) {
+        const sc = w.scatter[i];
+        if (!sc.hidden && sc.castShadow && sc.material?.look?.wind > 0.001 && scatterInFrustumOp(sc, entry.planes, ox, oy, oz)) {
+          hasDynamic = true; break;
+        }
+      }
+    }
+    if (entry.valid && !matChanged && !r._sunShadowInvalid && entry.shadowVer === shVer && !hasDynamic) {
+      r._shadowStats.localCacheHits++;
+      continue;
+    }
+    calls += r._drawShadow(enc, 2 + k, r._localShadowSlices[k], ctx, entry.planes, r._shVisTmp);
+    r._shadowStats.localDraws++;
+    r._shadowStats.localCulled += culled;
+    const allReady = r._shVisTmp.every((it) => Boolean(pipes.use(it.pipe)))
+      && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
+    if (allReady && !r._aside) {
+      entry.valid = true;
+      entry.shadowVer = shVer;
+    } else {
+      entry.valid = false;
+    }
+  }
+  for (let k = count; k < cache.length; k++) if (cache[k]) cache[k].valid = false;
+  return calls;
+}
+
 /** Update sun shadow cascade matrices, dirty latch, and static/fixed-bounds freeze state. */
 export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz) {
   const [sun0, sun1] = r._sunMatrices;
@@ -568,6 +830,7 @@ async function replayLiveState(r) {
   if (live.vsm) jobs.push(r.setVsm(live.vsm));
   if (live.rvt) jobs.push(r.setRvt(live.rvt));
   if (live.planetAtmo) jobs.push(r.setPlanetAtmosphere(live.planetAtmo));
+  if (live.preSkin) jobs.push(r.setPreSkin(live.preSkin));
   if (live.shoreMap || live.oceanIfft) {
     jobs.push((async () => {
       if (live.shoreMap) await r.bakeShoreBathymetry(live.shoreMap.source, live.shoreMap.opts);
@@ -788,9 +1051,11 @@ export async function runLoadHdri(r, source, turn, device, hdriTraitBit) {
 
 export async function openGpuDevice(r) {
   const given = r.opts.gpu ? await r.opts.gpu : null;
+  const wantTs = Boolean(r.opts.timestampQueries && !r.opts.forceBaseline);
   if (given?.adapter && given?.device) {
     r.adapter = given.adapter; r.device = given.device; r._ownsDevice = Boolean(given.ownsDevice);
     r._enabledFeatures = r.opts.forceBaseline ? [] : R1_FEATURES.filter((f) => r.device.features?.has?.(f));
+    if (wantTs && r.device.features?.has?.('timestamp-query') && !r._enabledFeatures.includes('timestamp-query')) r._enabledFeatures.push('timestamp-query');
     return;
   }
   if (given?.adapter) r.adapter = given.adapter;
@@ -801,9 +1066,187 @@ export async function openGpuDevice(r) {
   }
   if (!r.adapter) throw new Error('No WebGPU adapter');
   const desc = buildGpuDeviceDesc(r.adapter, Boolean(r.opts.forceBaseline));
+  if (wantTs && r.adapter.features?.has?.('timestamp-query')) {
+    desc.requiredFeatures = [...(desc.requiredFeatures ?? []), 'timestamp-query'];
+  }
   r.device = await r.adapter.requestDevice(desc);
   r._enabledFeatures = (desc.requiredFeatures ?? []).filter((f) => r.device.features?.has?.(f));
   r._ownsDevice = true;
+}
+
+const TS_SLOTS = { preSkin: 0, cull: 1, shadow0: 2, shadow1: 3, opaque: 4, transparent: 5, bloom: 6, composite: 7 };
+const TS_COUNT = 16;
+
+/** Opt-in WebGPU `timestamp-query` per-pass GPU profiler (zero overhead & zero feature request when disabled, `02.02`). */
+export function initTimestampProfilerOp(r) {
+  r._tsProf?.destroy?.();
+  r._tsProf = null;
+  const d = r.device;
+  if (!r.opts.timestampQueries || r.opts.forceBaseline || !d?.features?.has?.('timestamp-query') || typeof d.createQuerySet !== 'function') return null;
+  try {
+    const querySet = d.createQuerySet({ label: 'frame-timestamps', type: 'timestamp', count: TS_COUNT });
+    const resolveBuf = d.createBuffer({ label: 'ts-resolve', size: TS_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    const readbackBuf = d.createBuffer({ label: 'ts-readback', size: TS_COUNT * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const prof = {
+      querySet, resolveBuf, readbackBuf,
+      usedMask: 0, lastMask: 0, mapping: false, disposed: false,
+      gpuFrameMs: null,
+      passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, transparent: 0, bloom: 0, composite: 0 },
+      beginFrame() { this.usedMask = 0; },
+      passWrites(name) {
+        const slot = TS_SLOTS[name];
+        if (slot === undefined || (this.usedMask & (1 << slot))) return null;
+        this.usedMask |= 1 << slot;
+        return { timestampWrites: { querySet, beginningOfPassWriteIndex: slot * 2, endOfPassWriteIndex: slot * 2 + 1 } };
+      },
+      resolve(enc) {
+        if (!this.usedMask || this.mapping || this.disposed) return;
+        this.lastMask = this.usedMask;
+        enc.resolveQuerySet(querySet, 0, TS_COUNT, resolveBuf, 0);
+        enc.copyBufferToBuffer(resolveBuf, 0, readbackBuf, 0, TS_COUNT * 8);
+      },
+      readback() {
+        if (!this.lastMask || this.mapping || this.disposed || (readbackBuf.mapState && readbackBuf.mapState !== 'unmapped')) return;
+        const mask = this.lastMask;
+        this.lastMask = 0;
+        this.mapping = true;
+        readbackBuf.mapAsync(GPUMapMode.READ).then(() => {
+          if (this.disposed) { try { readbackBuf.unmap(); } catch { /* gone */ } return; }
+          const raw = new BigUint64Array(readbackBuf.getMappedRange(0, TS_COUNT * 8));
+          const dur = (slot) => {
+            if (!(mask & (1 << slot))) return 0;
+            const a = raw[slot * 2], b = raw[slot * 2 + 1];
+            return b > a ? Number(b - a) * 1e-6 : 0;
+          };
+          const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
+          const round = (v) => Number(v.toFixed(3));
+          this.passTimingsMs = {
+            preSkin: round(tPre), cull: round(tCull), shadow: round(tSh),
+            opaque: round(tOpq), transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
+          };
+          this.gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp);
+          readbackBuf.unmap();
+        }).catch(() => { /* device lost or disposed */ }).finally(() => { this.mapping = false; });
+      },
+      destroy() {
+        if (this.disposed) return;
+        this.disposed = true;
+        for (const x of [querySet, resolveBuf, readbackBuf]) { try { x?.destroy?.(); } catch { /* gone */ } }
+      },
+    };
+    r._tsProf = r._registerCache(prof);
+    return prof;
+  } catch {
+    return null;
+  }
+}
+
+/** Live GPU `PreSkinSystem` activation (`35.03`): deforms skinned meshes ONCE per frame before shadows! */
+export async function runSetPreSkin(r, opts) {
+  if (r.disposed) return null;
+  const enable = Boolean(opts);
+  if (!enable) {
+    r._preSkinActive = false;
+    r._preSkin?.destroy?.();
+    r._preSkin = null;
+    r._invalidateBundles();
+    r.opts.onNeedsFrame?.();
+    return null;
+  }
+  const dev = r.device;
+  if (!dev || r.deviceLost) return null;
+  if (!r._preSkin || r._preSkin.device !== dev) {
+    const { PreSkinSystem } = await import('./pre-skin.mjs');
+    if (r.disposed || r.deviceLost || r.device !== dev) return null;
+    r._preSkin?.destroy?.();
+    r._preSkin = r._registerCache(new PreSkinSystem(dev));
+  }
+  r._preSkinActive = true;
+  r._invalidateBundles();
+  r.opts.onNeedsFrame?.();
+  return r._preSkin;
+}
+
+const FORMAT_BPP = {
+  r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1,
+  rg8unorm: 2, rg8snorm: 2, r16float: 2, depth16unorm: 2,
+  rgba8unorm: 4, 'rgba8unorm-srgb': 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4,
+  rg16float: 4, r32float: 4, r32uint: 4, depth32float: 4, 'depth24plus-stencil8': 4,
+  rgba16float: 8, rg32float: 8, rgba32float: 16,
+};
+function texBytes(t) {
+  if (!t || !t.width || !t.height) return 0;
+  const fmt = t.format || 'rgba8unorm';
+  const layers = t.depthOrArrayLayers ?? t.layers ?? 1;
+  const samples = t.sampleCount ?? 1;
+  const mips = t.mipLevelCount ?? 1;
+  const mipFactor = mips > 1 ? 1.334 : 1;
+  if (fmt.startsWith('bc1') || fmt.startsWith('bc4') || fmt.startsWith('etc2-rgb8')) {
+    return Math.ceil(t.width / 4) * Math.ceil(t.height / 4) * 8 * layers * mipFactor;
+  }
+  if (fmt.startsWith('bc') || fmt.startsWith('etc2') || fmt.startsWith('astc-4x4')) {
+    return Math.ceil(t.width / 4) * Math.ceil(t.height / 4) * 16 * layers * mipFactor;
+  }
+  if (fmt.startsWith('astc-6x6')) return Math.ceil(t.width / 6) * Math.ceil(t.height / 6) * 16 * layers * mipFactor;
+  if (fmt.startsWith('astc-8x8')) return Math.ceil(t.width / 8) * Math.ceil(t.height / 8) * 16 * layers * mipFactor;
+  return t.width * t.height * (FORMAT_BPP[fmt] ?? 4) * samples * layers * mipFactor;
+}
+function arraySetBytes(a) {
+  if (!a || !(a.layerCount > 0)) return 0;
+  if (a.albedoArray || a.normalArray || a.ormArray) {
+    return texBytes(a.albedoArray) + texBytes(a.normalArray) + texBytes(a.ormArray);
+  }
+  const sz = a.size || 512;
+  return sz * sz * 10 * 1.334 * a.layerCount;
+}
+
+/** Exact per-category VRAM breakdown + upload byte counters + optional GPU timestamp timings (`30.01`, `31.01`, `02.02`). */
+export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
+  const s = r._settings, w = r._world, c = r._counts;
+  let targetB = texBytes(r._rttDepth);
+  for (const [k, v] of Object.entries(r._rt ?? {})) if (!k.endsWith('v') && v && v.width) targetB += texBytes(v);
+  const shadowB = texBytes(r._sunShadow) + texBytes(r._localShadow);
+  const textureB = arraySetBytes(r.pbrBaker) + arraySetBytes(r._textures?.arrays)
+    + texBytes(r._hdri?.envTex) + texBytes(r._hdri?.irrTex)
+    + texBytes(r._skyBaker?.envTex) + texBytes(r._skyBaker?.irrTex)
+    + texBytes(r._shoreMap?.texture);
+  const geomB = (w?.vertexBuffer?.size ?? 0) + (w?.extraBuffer?.size ?? 0) + (w?.indexBuffer16?.size ?? 0)
+    + (w?.indexBuffer?.size ?? 0) + (w?.skinBuffer?.size ?? 0) + (w?.morphBuffer?.size ?? 0);
+  let instB = (w?.instances?.buffer?.size ?? 0) + (w?.materials?.buffer?.size ?? 0) + (w?.materialExt?.buffer?.size ?? 0)
+    + (w?.joints?.buffer?.size ?? 0) + (w?.morphMeta?.buffer?.size ?? 0);
+  if (w?.scatter?.length) {
+    for (const sc of w.scatter) {
+      instB += (sc.records?.size ?? 0) + (sc.visibleIndices?.size ?? 0) + (sc.drawReset?.size ?? 0)
+        + (sc.draw?.size ?? 0) + (sc.readback?.size ?? 0) + (sc.cull?.size ?? 0);
+    }
+  }
+  const otherB = (r._frameBuffer?.size ?? 0) + (r._cascadeBuffer?.size ?? 0) + (r._blurBuffer?.size ?? 0)
+    + (r._bloomBuffer?.size ?? 0) + (r._lightMatrixBuffer?.size ?? 0) + (r._lightBuffer?.size ?? 0)
+    + (r._clusterBuffer?.size ?? 0) + (r._clusterList?.size ?? 0) + (r._pickBuffer?.size ?? 0)
+    + (r._ddgiFallbackBuf?.size ?? 0) + (r._preSkin?.outBuf?.size ?? 0) + (r._preSkin?.prevJointBuf?.size ?? 0)
+    + (r._preSkin?.prevInstanceBuf?.size ?? 0) + (r._culler?.boundsBuf?.size ?? 0) + (r._culler?.visibleBuf?.size ?? 0);
+  const mb = (b) => Number((b / 1048576).toFixed(3));
+  const totalB = targetB + shadowB + textureB + geomB + instB + otherB;
+  return {
+    backend: 'webgpu', width: r.width, height: r.height, drsScale: r._drsScale,
+    ...r._times.stats(), cpuSubmitMs: Number(c.cpuSubmitMs.toFixed(2)),
+    gpuFrameMs: r._tsProf?.gpuFrameMs ?? null,
+    passTimingsMs: r._tsProf ? { ...r._tsProf.passTimingsMs } : null,
+    drawCalls: c.drawCalls, triangles: c.triangles, totalInstances: w?.instanceCount ?? 0, culledInstances: c.culledInstances,
+    batches: w?.lists ? ['main', 'water', 'glass', 'blend', 'wboit'].reduce((n, k) => n + (w.lists[k]?.length ?? 0), w.scatter.length) : 0,
+    customPasses: KINDS.reduce((n, k) => n + r._passes[k].size, 0),
+    vramEstimateMB: Number((totalB / 1048576).toFixed(2)),
+    vramBreakdownMB: { targets: mb(targetB), shadows: mb(shadowB), textures: mb(textureB), geometry: mb(geomB), instances: mb(instB), other: mb(otherB) },
+    uploadBytesLastFrame: r._uploadBytesFrame | 0,
+    uploadBytesTotal: r._uploadBytesTotal | 0,
+    shadowStats: { ...r._shadowStats },
+    subgroupsCulling: Boolean(r._culler?.usesSubgroups),
+    preSkinning: Boolean(r._preSkinActive && r._preSkin),
+    aovMode: AOV_NAMES[s.aov],
+    msaa: s.msaa, ssao: s.ssao, ssgi: s.ssgi, ssr: s.ssr, taa: s.taa, hdri: Boolean(r._hdri),
+    shadowCascades: s.shadows ? r._activeSunCascades : 0,
+    deviceLost: r.deviceLost || Boolean(r._recovery), uncapturedErrors: r._uncapturedErrors,
+  };
 }
 
 export function setupDeviceLifecycle(r, d) {
@@ -934,7 +1377,7 @@ export async function runWhenLoaded(r) {
 const EXT_LABELS = {
   taau: 'setTAAU()', xegtao: 'setXeGTAO()', froxelFog: 'setFroxelFog()', decals: 'setDecals() / scene.addDecal()',
   areaLights: 'setAreaLights() / scene.addAreaLight()', dof: 'setDoF()', reflectionProbes: 'setReflectionProbes()',
-  style: 'setStyle() / scene.setStyle()', gi: 'setGI() / scene.addGiVolume()', preSkin: 'setPreSkin()', autoExposure: 'autoExposure',
+  style: 'setStyle() / scene.setStyle()', gi: 'setGI() / scene.addGiVolume()', autoExposure: 'autoExposure',
 };
 
 export function applyInitOptions(r) {
@@ -987,7 +1430,7 @@ export function loadCullerOp(r) {
     r._culler = r._registerCache(new InstanceCuller(d, r._pipes.layouts.mainScene, r._pipes.layouts.sc, r._settings.msaa, r.swapFormat, () => {
       r._invalidateBundles();
       r.opts.onNeedsFrame?.();
-    }));
+    }, Boolean(r.opts.forceBaseline)));
     if (r._world) r._world.cullDirty = true;
     r.opts.onNeedsFrame?.();
   }).catch((e) => { r._cullerLoading = null; r._reportWarning('instance-culler-load-failed', e?.message ?? String(e), e); });

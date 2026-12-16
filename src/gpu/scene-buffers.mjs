@@ -492,7 +492,7 @@ fn cs_lbvh_morton(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 // Race-free 2-pass reduce-then-scan 4-bit LSD radix sort (NO Decoupled Fallback!).
-// Workgroup memory: wgHist (64 B) + wgScan (512 B) = 576 B << 16 KB. Storage buffers: 6 <= 8.
+// Workgroup memory: wgHist (64 B) + padded wgScan (528 B, bank-conflict-free) = 592 B << 16 KB. Storage buffers: 6 <= 8.
 export const LBVH_RADIX_WGSL = `struct RadixUniform {
   count: u32,
   shift: u32,
@@ -509,7 +509,8 @@ export const LBVH_RADIX_WGSL = `struct RadixUniform {
 @group(0) @binding(6) var<storage, read_write> spineSums: array<u32>;
 
 var<workgroup> wgHist: array<atomic<u32>, 16>;
-var<workgroup> wgScan: array<u32, 128>;
+var<workgroup> wgScan: array<u32, 132>;
+fn padIdx(i: u32) -> u32 { return i + (i >> 5u); }
 
 @compute @workgroup_size(128, 1, 1)
 fn cs_radix_histogram(
@@ -540,15 +541,16 @@ fn cs_radix_scan_blocks(
   @builtin(workgroup_id) wid: vec3<u32>
 ) {
   let l = lid.x;
+  let pl = padIdx(l);
   let gid = wid.x * 128u + l;
-  wgScan[l] = select(0u, blockHist[gid], gid < rUni.totalHist);
+  wgScan[pl] = select(0u, blockHist[gid], gid < rUni.totalHist);
   workgroupBarrier();
 
   var offset: u32 = 1u;
   for (var d: u32 = 64u; d > 0u; d = d >> 1u) {
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = padIdx(offset * (2u * l + 1u) - 1u);
+      let bi = padIdx(offset * (2u * l + 2u) - 1u);
       wgScan[bi] = wgScan[bi] + wgScan[ai];
     }
     offset = offset << 1u;
@@ -556,16 +558,17 @@ fn cs_radix_scan_blocks(
   }
 
   if (l == 0u) {
-    spineSums[wid.x] = wgScan[127u];
-    wgScan[127u] = 0u;
+    let last = padIdx(127u);
+    spineSums[wid.x] = wgScan[last];
+    wgScan[last] = 0u;
   }
   workgroupBarrier();
 
   for (var d: u32 = 1u; d < 128u; d = d << 1u) {
     offset = offset >> 1u;
     if (l < d) {
-      let ai = offset * (2u * l + 1u) - 1u;
-      let bi = offset * (2u * l + 2u) - 1u;
+      let ai = padIdx(offset * (2u * l + 1u) - 1u);
+      let bi = padIdx(offset * (2u * l + 2u) - 1u);
       let t = wgScan[ai];
       wgScan[ai] = wgScan[bi];
       wgScan[bi] = wgScan[bi] + t;
@@ -574,43 +577,45 @@ fn cs_radix_scan_blocks(
   }
 
   if (gid < rUni.totalHist) {
-    blockHist[gid] = wgScan[l];
+    blockHist[gid] = wgScan[pl];
   }
 }
 
 @compute @workgroup_size(128, 1, 1)
 fn cs_radix_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
   let l = lid.x;
+  let pl = padIdx(l);
+  let last = padIdx(127u);
   let spineLen = (rUni.totalHist + 127u) / 128u;
   var carry: u32 = 0u;
   for (var base: u32 = 0u; base < spineLen; base = base + 128u) {
     let idx = base + l;
-    wgScan[l] = select(0u, spineSums[idx], idx < spineLen);
+    wgScan[pl] = select(0u, spineSums[idx], idx < spineLen);
     workgroupBarrier();
 
     var offset: u32 = 1u;
     for (var d: u32 = 64u; d > 0u; d = d >> 1u) {
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = padIdx(offset * (2u * l + 1u) - 1u);
+        let bi = padIdx(offset * (2u * l + 2u) - 1u);
         wgScan[bi] = wgScan[bi] + wgScan[ai];
       }
       offset = offset << 1u;
       workgroupBarrier();
     }
 
-    let chunkTotal = wgScan[127u];
+    let chunkTotal = wgScan[last];
     workgroupBarrier();
     if (l == 0u) {
-      wgScan[127u] = 0u;
+      wgScan[last] = 0u;
     }
     workgroupBarrier();
 
     for (var d: u32 = 1u; d < 128u; d = d << 1u) {
       offset = offset >> 1u;
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = padIdx(offset * (2u * l + 1u) - 1u);
+        let bi = padIdx(offset * (2u * l + 2u) - 1u);
         let t = wgScan[ai];
         wgScan[ai] = wgScan[bi];
         wgScan[bi] = wgScan[bi] + t;
@@ -619,7 +624,7 @@ fn cs_radix_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 
     if (idx < spineLen) {
-      spineSums[idx] = wgScan[l] + carry;
+      spineSums[idx] = wgScan[pl] + carry;
     }
     carry = carry + chunkTotal;
     workgroupBarrier();
@@ -643,6 +648,8 @@ fn cs_radix_scatter(
   @builtin(workgroup_id) wid: vec3<u32>
 ) {
   let l = lid.x;
+  let pl = padIdx(l);
+  let last = padIdx(127u);
   let gid = wid.x * 128u + l;
   let inBounds = gid < rUni.count;
   let key = select(0u, keysIn[gid], inBounds);
@@ -651,28 +658,28 @@ fn cs_radix_scatter(
   var localRank: u32 = 0u;
 
   for (var bin: u32 = 0u; bin < 16u; bin = bin + 1u) {
-    wgScan[l] = select(0u, 1u, inBounds && (digit == bin));
+    wgScan[pl] = select(0u, 1u, inBounds && (digit == bin));
     workgroupBarrier();
 
     var offset: u32 = 1u;
     for (var d: u32 = 64u; d > 0u; d = d >> 1u) {
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = padIdx(offset * (2u * l + 1u) - 1u);
+        let bi = padIdx(offset * (2u * l + 2u) - 1u);
         wgScan[bi] = wgScan[bi] + wgScan[ai];
       }
       offset = offset << 1u;
       workgroupBarrier();
     }
     if (l == 0u) {
-      wgScan[127u] = 0u;
+      wgScan[last] = 0u;
     }
     workgroupBarrier();
     for (var d: u32 = 1u; d < 128u; d = d << 1u) {
       offset = offset >> 1u;
       if (l < d) {
-        let ai = offset * (2u * l + 1u) - 1u;
-        let bi = offset * (2u * l + 2u) - 1u;
+        let ai = padIdx(offset * (2u * l + 1u) - 1u);
+        let bi = padIdx(offset * (2u * l + 2u) - 1u);
         let t = wgScan[ai];
         wgScan[ai] = wgScan[bi];
         wgScan[bi] = wgScan[bi] + t;
@@ -680,7 +687,7 @@ fn cs_radix_scatter(
       workgroupBarrier();
     }
     if (inBounds && digit == bin) {
-      localRank = wgScan[l];
+      localRank = wgScan[pl];
     }
     workgroupBarrier();
   }
@@ -1158,7 +1165,8 @@ export function refitTlasCpu(tlas, instances) {
     nodesF32[o + 4] = mx[0]; nodesF32[o + 5] = mx[1]; nodesF32[o + 6] = mx[2];
   }
   if (n > 1) {
-    const visited = new Uint8Array(n - 1);
+    const visited = ensureTlasScratch(n).visited;
+    visited.fill(0, 0, n - 1);
     for (let i = 0; i < n; i++) {
       let cur = nodesU32[(leafBase + i) * TLAS_NODE_STRIDE_WORDS + 8];
       while (cur !== LEAF_SENTINEL) {
@@ -1695,6 +1703,49 @@ export function sceneToBuffers(scene, opts = {}) {
   return packed;
 }
 
+/**
+ * Incremental transform-only TLAS refit for an already-packed scene (`P1-2` / `21.02`):
+ * updates instance matrices + world AABBs in-place (ZERO BLAS CWBVH rebuilds, ZERO GPU buffer reallocations!),
+ * uploads `instancesBuffer`, and refits `tlasNodesBuffer` either on GPU (`tlasBuilder` + `encoder`) or in-place on CPU.
+ */
+export function refitPackedSceneTransforms(packed, objects, opts = {}) {
+  if (!packed || !objects || objects.length !== packed.instanceCount) return null;
+  const n = packed.instanceCount;
+  const { instances, blasList, instancesF32, instancesU32 } = packed;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const obj = objects[i], inst = instances[i];
+    const blas = blasList[inst.blasIndex];
+    if (!obj || !blas) return null;
+    const wm = obj.matrix && obj.matrix.length === 16 ? obj.matrix : entryTransform(obj, `refitPackedSceneTransforms("${obj.id ?? i}")`).matrix;
+    inst.worldMatrix.set(wm);
+    mat4.invert(inst.worldMatrix, inst.invMatrix);
+    const wb = transformBounds(blas.localBounds, inst.worldMatrix);
+    inst.worldMin = wb.min;
+    inst.worldMax = wb.max;
+    writeTlasInstanceWords(inst, instancesF32, instancesU32, i * TLAS_INSTANCE_STRIDE_WORDS);
+    if (wb.min[0] < minX) minX = wb.min[0]; if (wb.min[1] < minY) minY = wb.min[1]; if (wb.min[2] < minZ) minZ = wb.min[2];
+    if (wb.max[0] > maxX) maxX = wb.max[0]; if (wb.max[1] > maxY) maxY = wb.max[1]; if (wb.max[2] > maxZ) maxZ = wb.max[2];
+  }
+  if (Number.isFinite(minX)) {
+    packed.boundsMin = [minX, minY, minZ];
+    packed.boundsMax = [maxX, maxY, maxZ];
+  }
+  if (packed.tlas) refitTlasCpu(packed.tlas, instances);
+  const dev = opts.device ?? packed.gpu?.device ?? null;
+  if (packed.gpu && !packed.gpu.disposed && dev) {
+    dev.queue.writeBuffer(packed.gpu.instancesBuffer, 0, instancesU32);
+    if (opts.tlasBuilder && opts.encoder && packed.gpu.tlasNodesBuffer) {
+      opts.tlasBuilder.refitInto(opts.encoder, packed.gpu.instancesBuffer, packed.gpu.tlasNodesBuffer, n);
+    } else if (packed.tlas?.nodesU32?.length && packed.gpu.tlasNodesBuffer) {
+      dev.queue.writeBuffer(packed.gpu.tlasNodesBuffer, 0, packed.tlas.nodesU32);
+    }
+  }
+  packed.tlasRefitCount = (packed.tlasRefitCount || 0) + 1;
+  return packed;
+}
+
 // ============================================================================
 // GPU Per-Frame LBVH TLAS Builder & Refitter
 // ============================================================================
@@ -1912,8 +1963,15 @@ export class GpuTlasBuilder {
 
   /** Encode fast Apetrei bottom-up AABB refit pass into `encoder`. */
   refit(encoder, instancesBuffer, instanceCount = this.instanceCount) {
+    return this.refitInto(encoder, instancesBuffer, this.tlasNodesBuf, instanceCount);
+  }
+
+  /** Encode fast Apetrei bottom-up AABB refit directly into any caller-owned `tlasNodesBuf` (e.g. `packed.gpu.tlasNodesBuffer`). */
+  refitInto(encoder, instancesBuffer, tlasNodesBuf, instanceCount = this.instanceCount) {
     const n = instanceCount | 0;
-    if (n <= 0 || !this.tlasNodesBuf) return null;
+    if (n <= 0 || !tlasNodesBuf) return null;
+    this.ensureCapacity(n);
+    this.instanceCount = n;
     this.device.queue.writeBuffer(this.buildUniBuf, 0, new Uint32Array([n >>> 0, 0, 0, 0]));
     if (n > 1) {
       encoder.clearBuffer(this.visitCountersBuf, 0, (n - 1) * 4);
@@ -1923,16 +1981,16 @@ export class GpuTlasBuilder {
       entries: [
         { binding: 0, resource: { buffer: this.buildUniBuf } },
         { binding: 1, resource: { buffer: instancesBuffer } },
-        { binding: 2, resource: { buffer: this.tlasNodesBuf } },
+        { binding: 2, resource: { buffer: tlasNodesBuf } },
         { binding: 3, resource: { buffer: this.visitCountersBuf } },
       ],
     });
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass({ label: 'lbvh-tlas-refit' });
     pass.setPipeline(this.refitPipe);
     pass.setBindGroup(0, refitBg);
     pass.dispatchWorkgroups(Math.ceil(n / 64), 1, 1);
     pass.end();
-    return this.tlasNodesBuf;
+    return tlasNodesBuf;
   }
 
   getTlasNodesBuffer() {

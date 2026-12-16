@@ -1547,6 +1547,58 @@ function buildBindingMaskWeights(bindings, mask) {
  *
  * Also accepts a skeleton, a scene or a list of its objects to move by id, or { skeleton, targets, morphWeights }.
  */
+const DEFAULT_ANIM_LOD_DISTANCES = /* @__PURE__ */ Object.freeze([20, 50, 100]);
+const DEFAULT_ANIM_LOD_INTERVALS = /* @__PURE__ */ Object.freeze([0, 1 / 30, 1 / 15, 1 / 5]);
+
+function extractAnimFrustumPlanes(vp, out, reversedZ = false) {
+  const wp = (i, a, b, c, d) => {
+    const iv = 1 / (Math.hypot(a, b, c) || 1), o = i * 4;
+    out[o] = a * iv; out[o + 1] = b * iv; out[o + 2] = c * iv; out[o + 3] = d * iv;
+  };
+  wp(0, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8], vp[15] + vp[12]);
+  wp(1, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8], vp[15] - vp[12]);
+  wp(2, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9], vp[15] + vp[13]);
+  wp(3, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9], vp[15] - vp[13]);
+  if (reversedZ) wp(4, vp[2], vp[6], vp[10], vp[14]);
+  else wp(4, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10], vp[15] + vp[14]);
+  wp(5, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10], vp[15] - vp[14]);
+  return out;
+}
+
+function sphereInsidePlanes(planes, cx, cy, cz, r) {
+  for (let i = 0; i < 24; i += 4) {
+    if (planes[i] * cx + planes[i + 1] * cy + planes[i + 2] * cz + planes[i + 3] < -r) return false;
+  }
+  return true;
+}
+
+function testAnimFrustumVisible(frustum, cx, cy, cz, r, scratch) {
+  if (frustum == null) return true;
+  if (typeof frustum === 'boolean') return frustum;
+  if (typeof frustum === 'function') return Boolean(frustum([cx, cy, cz], r));
+  if (frustum.planes != null) return testAnimFrustumVisible(frustum.planes, cx, cy, cz, r, scratch);
+  if (frustum.viewProjReversedZ?.length === 16) return sphereInsidePlanes(extractAnimFrustumPlanes(frustum.viewProjReversedZ, scratch, true), cx, cy, cz, r);
+  if (frustum.viewProjGL?.length === 16) return sphereInsidePlanes(extractAnimFrustumPlanes(frustum.viewProjGL, scratch, false), cx, cy, cz, r);
+  if (frustum.length === 24) return sphereInsidePlanes(frustum, cx, cy, cz, r);
+  if (frustum.length === 16) return sphereInsidePlanes(extractAnimFrustumPlanes(frustum, scratch, false), cx, cy, cz, r);
+  if (Array.isArray(frustum) && frustum.length === 6 && frustum[0]?.length >= 4) {
+    for (let i = 0; i < 6; i++) {
+      const p = frustum[i];
+      if (p[0] * cx + p[1] * cy + p[2] * cz + p[3] < -r) return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+function isAnimLodOptions(v) {
+  return Boolean(v && typeof v === 'object' && (
+    'cameraPos' in v || 'frustum' in v || 'frustumPlanes' in v || 'lodDistances' in v || 'lodIntervals' in v
+    || 'bounds' in v || 'position' in v || 'radius' in v || 'sleep' in v || 'visible' in v || 'camera' in v
+    || 'viewer' in v || 'forceEvaluate' in v
+  ));
+}
+
 export function createAnimationMixer(target = null, opts = null) {
   const model = target?.scene ?? target;
   const isModel = [model?.nodes, model?.objects, model?.skins].every(Array.isArray) && model.nodes.length > 0;
@@ -1568,7 +1620,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if (opts?.skinningMode !== undefined) skeleton.setSkinningMode(skinningMode);
     else skinningMode = skeleton.skinningMode ?? 'lbs';
   } else if (target) {
-    const CONFIG_KEYS = ['skeleton', 'morphWeights', 'morphTarget', 'targets', 'rootMotion', 'skinningMode', 'fadeMode'];
+    const CONFIG_KEYS = ['skeleton', 'morphWeights', 'morphTarget', 'targets', 'rootMotion', 'skinningMode', 'fadeMode', 'lodDistances', 'lodIntervals', 'bounds', 'radius'];
     const isConfig = CONFIG_KEYS.some((k) => k in target);
     const isOne = ['pos', 'rot', 'quat', 'transform', ...Object.keys(OTHER_NAMES)].some((k) => k in target);
     if (isConfig) {
@@ -1707,6 +1759,74 @@ export function createAnimationMixer(target = null, opts = null) {
   }
 
   const activeClips = [];
+  // Frustum/distance update-rate LOD & sleeping skip state (35.02, 35.05).
+  let lodDistances = Array.isArray(opts?.lodDistances ?? target?.lodDistances) ? [...(opts?.lodDistances ?? target?.lodDistances)] : DEFAULT_ANIM_LOD_DISTANCES;
+  let lodIntervals = Array.isArray(opts?.lodIntervals ?? target?.lodIntervals) ? [...(opts?.lodIntervals ?? target?.lodIntervals)] : DEFAULT_ANIM_LOD_INTERVALS;
+  const rootOrigin = new Float64Array(3);
+  let boundsCenter = null;
+  let boundsRadius = Number.isFinite(opts?.radius ?? target?.radius) ? Math.max(0, Number(opts?.radius ?? target?.radius)) : 1.5;
+  const initBounds = opts?.bounds ?? target?.bounds;
+  if (initBounds) {
+    if (initBounds.center) boundsCenter = new Float64Array([initBounds.center[0] || 0, initBounds.center[1] || 0, initBounds.center[2] || 0]);
+    else if (initBounds.min && initBounds.max) {
+      boundsCenter = new Float64Array([(initBounds.min[0] + initBounds.max[0]) * 0.5, (initBounds.min[1] + initBounds.max[1]) * 0.5, (initBounds.min[2] + initBounds.max[2]) * 0.5]);
+      boundsRadius = Math.hypot(initBounds.max[0] - initBounds.min[0], initBounds.max[1] - initBounds.min[1], initBounds.max[2] - initBounds.min[2]) * 0.5;
+    }
+    if (Number.isFinite(initBounds.radius)) boundsRadius = Math.max(0, Number(initBounds.radius));
+  }
+  const frustumScratch = new Float32Array(24);
+  let lodAccumDt = 0;
+  let lodLevel = 0;
+  let lodEvaluated = false;
+  let lodCulled = false;
+  let lodThrottled = false;
+  let lodSleeping = false;
+  let hasEvaluatedOnce = false;
+  let poseDirty = true;
+  let manualSleep = false;
+  let evalCount = 0;
+  let skippedCount = 0;
+  let prevSynced = true;
+  const wakePose = () => { poseDirty = true; manualSleep = false; prevSynced = false; };
+
+  function setBounds(center, radius = boundsRadius) {
+    if (center == null) {
+      boundsCenter = null;
+    } else if (center.center || (center.min && center.max)) {
+      const c = center.center ?? [(center.min[0] + center.max[0]) * 0.5, (center.min[1] + center.max[1]) * 0.5, (center.min[2] + center.max[2]) * 0.5];
+      boundsCenter = new Float64Array([Number(c[0]) || 0, Number(c[1]) || 0, Number(c[2]) || 0]);
+      if (Number.isFinite(center.radius)) boundsRadius = Math.max(0, Number(center.radius));
+      else if (center.min && center.max) boundsRadius = Math.hypot(center.max[0] - center.min[0], center.max[1] - center.min[1], center.max[2] - center.min[2]) * 0.5;
+    } else {
+      boundsCenter = new Float64Array([Number(center[0]) || 0, Number(center[1]) || 0, Number(center[2]) || 0]);
+      if (Number.isFinite(radius)) boundsRadius = Math.max(0, Number(radius));
+    }
+  }
+
+  function setLodConfig(cfg = {}) {
+    if (Array.isArray(cfg?.distances)) lodDistances = [...cfg.distances];
+    if (Array.isArray(cfg?.intervals)) lodIntervals = [...cfg.intervals];
+    poseDirty = true;
+  }
+
+  function setSleeping(flag) {
+    manualSleep = Boolean(flag);
+    if (!manualSleep) poseDirty = true;
+  }
+
+  function getLodState() {
+    return {
+      lodLevel,
+      evaluated: lodEvaluated,
+      culled: lodCulled,
+      throttled: lodThrottled,
+      sleeping: lodSleeping,
+      evalCount,
+      skippedCount,
+      accumDt: lodAccumDt,
+    };
+  }
+
   const updateResult = {
     jointMatrices: skeleton?.jointMatrices ?? (isModel ? model.skins[0]?.jointMatrices : null) ?? null,
     get prevJointMatrices() { return getPrevJointMatrices(0); },
@@ -1714,6 +1834,11 @@ export function createAnimationMixer(target = null, opts = null) {
     get morphWeights() { return sharedChannel?.out ?? null; },
     activeClips,
     rootMotion: rootMotionOut,
+    get evaluated() { return lodEvaluated; },
+    get culled() { return lodCulled; },
+    get throttled() { return lodThrottled; },
+    get sleeping() { return lodSleeping; },
+    get lodLevel() { return lodLevel; },
   };
 
   // Weights tracks go to the objects they name. A skeleton has no objects, so there one target's
@@ -1839,6 +1964,10 @@ export function createAnimationMixer(target = null, opts = null) {
       fadeElapsed: 0,
       fadeDuration: 0,
       stopOnFadeEnd: false,
+      _prevTime: 0,
+      _wraps: 0,
+      _lastEvalTime: NaN,
+      _lastEvalWeight: NaN,
     };
     actionsByName.set(name, action);
     actionList.push(action);
@@ -1901,6 +2030,7 @@ export function createAnimationMixer(target = null, opts = null) {
     action.direction = 1;
     action.fading = false;
     action.stopOnFadeEnd = false;
+    wakePose();
     return action;
   }
 
@@ -1928,6 +2058,7 @@ export function createAnimationMixer(target = null, opts = null) {
     if (opts?.inertialMode !== undefined) checkInertialMode(opts.inertialMode, 'inertialize');
     if (opts?.halflife !== undefined) finite(opts.halflife, 'inertialize: halflife');
     for (const rig of rigs) rig.inertial.trigger(rig.pose, duration, opts);
+    wakePose();
   }
 
   function transitionTo(name, duration = 0.25, opts = {}) {
@@ -1966,6 +2097,7 @@ export function createAnimationMixer(target = null, opts = null) {
     target.weight = weight;
     target.fading = false;
     target.stopOnFadeEnd = false;
+    wakePose();
     return target;
   }
 
@@ -2007,6 +2139,7 @@ export function createAnimationMixer(target = null, opts = null) {
       target.fading = false;
       target.stopOnFadeEnd = false;
     }
+    wakePose();
     return target;
   }
 
@@ -2017,6 +2150,7 @@ export function createAnimationMixer(target = null, opts = null) {
     } else {
       stopAction(getAction(name));
     }
+    wakePose();
   }
 
   function setWeight(name, w) {
@@ -2024,10 +2158,12 @@ export function createAnimationMixer(target = null, opts = null) {
     action.weight = Math.max(0, finite(w, 'setWeight: weight'));
     action.fading = false;
     action.stopOnFadeEnd = false;
+    wakePose();
   }
 
   function setMask(name, mask) {
     applyMaskToAction(getAction(name), mask);
+    wakePose();
   }
 
   function setBlendMode(name, mode, additiveRef = undefined) {
@@ -2039,6 +2175,7 @@ export function createAnimationMixer(target = null, opts = null) {
       }
       action.additiveRef = additiveRef;
     }
+    wakePose();
   }
 
   function setTimeScale(s) {
@@ -2052,6 +2189,10 @@ export function createAnimationMixer(target = null, opts = null) {
       throw new Error('setRootMatrix needs a mixer made from an imported asset or a skeleton; move plain targets directly');
     }
     for (const rig of movable) rig.setRootMatrix(m);
+    rootOrigin[0] = m ? (m[12] || 0) : 0;
+    rootOrigin[1] = m ? (m[13] || 0) : 0;
+    rootOrigin[2] = m ? (m[14] || 0) : 0;
+    wakePose();
   }
 
   function advanceActionTime(action, scaledDt) {
@@ -2148,32 +2289,30 @@ export function createAnimationMixer(target = null, opts = null) {
     return 0;
   }
 
-  // Advance playback and show the blended pose. With a viewer, what moved is also moved on screen.
-  function update(dt = 0, viewer = null) {
-    if (viewer && typeof viewer.updateTransform !== 'function' && typeof viewer.updateTransforms !== 'function') {
-      throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
+  // Advance playback and show the blended pose. Accepts `(dt, viewer, lodOpts)` or `(dt, lodOpts)`.
+  function update(dt = 0, viewerOrOpts = null, maybeOpts = null) {
+    const isViewer = (v) => Boolean(v && (typeof v.updateTransform === 'function' || typeof v.updateTransforms === 'function'));
+    let viewer = null;
+    let lodOpts = null;
+    if (viewerOrOpts != null) {
+      if (isViewer(viewerOrOpts)) {
+        viewer = viewerOrOpts;
+        lodOpts = maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : null;
+      } else if (isAnimLodOptions(viewerOrOpts)) {
+        lodOpts = viewerOrOpts;
+        viewer = lodOpts.viewer ?? null;
+        if (viewer != null && !isViewer(viewer)) {
+          throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
+        }
+      } else {
+        throw new TypeError('mixer.update(dt, viewer): viewer must be the one `await mountViewer(...)` returns and `onTick` receives');
+      }
     }
     const scaledDt = finite(dt, 'mixer.update(dt, viewer): dt') * timeScale;
     const stepDt = Math.abs(scaledDt);
 
-    // Snapshot previous-frame joint matrices once per mixer step (before applying this frame's pose).
-    for (const rig of rigs) {
-      rig.capturePrev?.();
-      rig.readRest?.();
-      rig.blender.reset();
-    }
-    for (const channel of channels) channel.reset();
-    pointerSystem?.reset();
     activeClips.length = 0;
-
-    let rmPosW = 0, rmRotW = 0;
-    if (rootMotionCfg) {
-      rmPosSum.fill(0);
-      rmRotSum.fill(0);
-      rmDeltaPos.fill(0);
-      rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
-    }
-
+    let poseChanged = poseDirty;
     for (let ai = 0; ai < actionList.length; ai++) {
       const action = actionList[ai];
       if (!action.active) continue;
@@ -2182,6 +2321,7 @@ export function createAnimationMixer(target = null, opts = null) {
         action.fadeElapsed += stepDt;
         const f = action.fadeDuration > 0 ? Math.min(1, action.fadeElapsed / action.fadeDuration) : 1;
         action.weight = action.fadeStartWeight + (action.fadeTargetWeight - action.fadeStartWeight) * f;
+        poseChanged = true;
         if (f >= 1) {
           action.fading = false;
           action.weight = action.fadeTargetWeight;
@@ -2193,10 +2333,143 @@ export function createAnimationMixer(target = null, opts = null) {
         }
       }
 
-      const prevTime = action.time;
-      const wraps = action.paused ? 0 : advanceActionTime(action, scaledDt);
+      action._prevTime = action.time;
+      action._wraps = action.paused ? 0 : advanceActionTime(action, scaledDt);
       if (action.weight <= 0) continue;
       activeClips.push(action.name);
+      if (action.time !== action._lastEvalTime || action.weight !== action._lastEvalWeight) poseChanged = true;
+    }
+
+    const hasActiveInertial = rigs.some((r) => r.inertial.active);
+    const forceEval = Boolean(lodOpts?.forceEvaluate);
+
+    // 1. Sleeping skip (35.05): skip sampling & matrix evaluation when explicitly sleeping or truly idle (no active clips).
+    const wantSleep = !forceEval && (
+      lodOpts?.sleep === true || manualSleep
+      || (hasEvaluatedOnce && activeClips.length === 0 && !poseChanged && !hasActiveInertial && !rootMotionCfg)
+    );
+    if (wantSleep) {
+      if (!prevSynced) {
+        for (const rig of rigs) rig.capturePrev?.();
+        prevSynced = true;
+      }
+      lodSleeping = true;
+      lodCulled = false;
+      lodThrottled = false;
+      lodEvaluated = false;
+      skippedCount++;
+      if (rootMotionCfg) {
+        rmDeltaPos.fill(0);
+        rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+      }
+      return updateResult;
+    }
+
+    // Resolve world-space bounding sphere for frustum culling & distance LOD (35.02).
+    let cx = boundsCenter ? boundsCenter[0] : rootOrigin[0];
+    let cy = boundsCenter ? boundsCenter[1] : rootOrigin[1];
+    let cz = boundsCenter ? boundsCenter[2] : rootOrigin[2];
+    let radius = boundsRadius;
+    if (lodOpts) {
+      const ob = lodOpts.bounds;
+      if (ob) {
+        if (ob.center) { cx = ob.center[0] || 0; cy = ob.center[1] || 0; cz = ob.center[2] || 0; }
+        else if (ob.min && ob.max) {
+          cx = (ob.min[0] + ob.max[0]) * 0.5; cy = (ob.min[1] + ob.max[1]) * 0.5; cz = (ob.min[2] + ob.max[2]) * 0.5;
+          radius = Math.hypot(ob.max[0] - ob.min[0], ob.max[1] - ob.min[1], ob.max[2] - ob.min[2]) * 0.5;
+        }
+        if (Number.isFinite(ob.radius)) radius = Math.max(0, Number(ob.radius));
+      } else if (lodOpts.position) {
+        cx = lodOpts.position[0] || 0; cy = lodOpts.position[1] || 0; cz = lodOpts.position[2] || 0;
+      }
+      if (Number.isFinite(lodOpts.radius)) radius = Math.max(0, Number(lodOpts.radius));
+
+      // 2. Frustum culling (35.02): clocks above already advanced; skip sampling & matrix eval when off-screen.
+      if (!forceEval) {
+        let visible = lodOpts.visible !== false;
+        const fsrc = lodOpts.frustum ?? lodOpts.frustumPlanes ?? lodOpts.camera;
+        if (visible && fsrc != null) visible = testAnimFrustumVisible(fsrc, cx, cy, cz, radius, frustumScratch);
+        if (!visible) {
+          lodCulled = true;
+          lodSleeping = false;
+          lodThrottled = false;
+          lodEvaluated = false;
+          lodAccumDt += stepDt;
+          skippedCount++;
+          if (rootMotionCfg) {
+            rmDeltaPos.fill(0);
+            rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+          }
+          return updateResult;
+        }
+
+        // 3. Distance update-rate LOD (35.02): step clocks every frame, evaluate skin/tracks at reduced cadence.
+        const camPos = lodOpts.cameraPos ?? lodOpts.camera?.eye;
+        if (camPos) {
+          const dist = Math.hypot(cx - (camPos[0] || 0), cy - (camPos[1] || 0), cz - (camPos[2] || 0));
+          const dists = Array.isArray(lodOpts.lodDistances) ? lodOpts.lodDistances : lodDistances;
+          const intervals = Array.isArray(lodOpts.lodIntervals) ? lodOpts.lodIntervals : lodIntervals;
+          let level = 0;
+          while (level < dists.length && dist >= dists[level]) level++;
+          lodLevel = level;
+          const interval = intervals[Math.min(level, intervals.length - 1)] ?? 0;
+          lodAccumDt += stepDt;
+          if (interval > 0 && hasEvaluatedOnce && !poseDirty && lodAccumDt + 1e-9 < interval) {
+            lodThrottled = true;
+            lodCulled = false;
+            lodSleeping = false;
+            lodEvaluated = false;
+            skippedCount++;
+            if (rootMotionCfg) {
+              rmDeltaPos.fill(0);
+              rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+            }
+            return updateResult;
+          }
+        } else {
+          lodLevel = 0;
+        }
+      }
+    } else {
+      lodLevel = 0;
+    }
+
+    const evalDt = lodAccumDt > 0 ? lodAccumDt : stepDt;
+    lodAccumDt = 0;
+    lodEvaluated = true;
+    lodCulled = false;
+    lodThrottled = false;
+    lodSleeping = false;
+    hasEvaluatedOnce = true;
+    poseDirty = false;
+    prevSynced = false;
+    evalCount++;
+
+    // Snapshot previous-frame joint matrices once per mixer step (before applying this frame's pose).
+    for (const rig of rigs) {
+      rig.capturePrev?.();
+      rig.readRest?.();
+      rig.blender.reset();
+    }
+    for (const channel of channels) channel.reset();
+    pointerSystem?.reset();
+
+    let rmPosW = 0, rmRotW = 0;
+    if (rootMotionCfg) {
+      rmPosSum.fill(0);
+      rmRotSum.fill(0);
+      rmDeltaPos.fill(0);
+      rmDeltaQuat[0] = 0; rmDeltaQuat[1] = 0; rmDeltaQuat[2] = 0; rmDeltaQuat[3] = 1;
+    }
+
+    for (let ai = 0; ai < actionList.length; ai++) {
+      const action = actionList[ai];
+      if (!action.active || action.weight <= 0) continue;
+
+      const prevTime = action._prevTime;
+      const wraps = action._wraps;
+      action._lastEvalTime = action.time;
+      action._lastEvalWeight = action.weight;
 
       const bindings = action.bindings;
       const cursors = action._cursors;
@@ -2301,7 +2574,7 @@ export function createAnimationMixer(target = null, opts = null) {
         }
         if (rig.dirtyFlags) rig.dirtyFlags[idx] = 1;
       }
-      rig.inertial.apply(rig.pose, stepDt, rig.dirtyFlags);
+      rig.inertial.apply(rig.pose, evalDt, rig.dirtyFlags);
       rig.apply(viewer);
     }
     for (const channel of channels) channel.resolve(viewer);
@@ -2333,6 +2606,10 @@ export function createAnimationMixer(target = null, opts = null) {
     setSkinningMode,
     setTimeScale,
     setRootMatrix,
+    setBounds,
+    setLodConfig,
+    setSleeping,
+    getLodState,
     getRootMotion() { return rootMotionOut; },
     getPrevJointMatrices,
     getDualQuatPalette,

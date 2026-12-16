@@ -255,6 +255,86 @@ fn isInstHiZOccluded(c:vec3f,r:f32)->bool{
   visibleSlots[base+local]=slot;
 }`;
 
+// Feature-gated `enable subgroups;` compaction fast path (`27.01`): coalesces homogeneous-batch subgroups into ONE global atomicAdd!
+const CULL_SG_COMMON = CULL_INSTANCES_WGSL.slice(0, CULL_INSTANCES_WGSL.indexOf('@compute @workgroup_size(64,1,1)fn cs_cull_instances'));
+export const CULL_INSTANCES_SUBGROUPS_WGSL = `enable subgroups;
+${CULL_SG_COMMON}
+@compute @workgroup_size(64,1,1)fn cs_cull_instances(@builtin(global_invocation_id)g:vec3u){
+  let idx=g.x;
+  var vis=false;var batch=0xfffffffeu;var slot=0u;var base=0u;
+  if(idx<u.params.x){
+    let bm=bounds[idx];slot=bm.info.y;
+    let inst=instances[slot];
+    if((inst.ids.z&1u)!=0u){
+      let lc=vec4f(bm.sphere.xyz,1.0);
+      let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
+      let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
+      let wr=max(bm.sphere.w*max(sx,max(sy,sz)),0.05);
+      var inside=true;
+      for(var p=0u;p<6u;p++){if(dot(u.planes[p].xyz,wc)+u.planes[p].w<-wr){inside=false;}}
+      if(inside){
+        if(isInstHiZOccluded(wc,wr)){
+          if(u.params.z!=0u){let oi=atomicAdd(&occlMeta[0],1u);if(oi<u.params.x){occlSlots[oi]=idx;}}
+        }else{
+          vis=true;batch=bm.info.x;base=bm.info.z;
+        }
+      }
+    }
+  }
+  let vU=select(0u,1u,vis);
+  let sgSum=subgroupAdd(vU);
+  let sgOff=subgroupExclusiveAdd(vU);
+  let refBatch=subgroupMin(select(0xfffffffeu,batch,vis));
+  let sameBatch=subgroupAll(!vis||batch==refBatch)&&refBatch<0xfffffffeu;
+  let isElect=subgroupElect();
+  var sgBase=0u;
+  if(sameBatch&&sgSum>0u&&isElect){sgBase=atomicAdd(&indirectArgs[refBatch*5u+1u],sgSum);}
+  sgBase=subgroupBroadcastFirst(sgBase);
+  if(vis){
+    var local=sgBase+sgOff;
+    if(!sameBatch){local=atomicAdd(&indirectArgs[batch*5u+1u],1u);}
+    visibleSlots[base+local]=slot;
+  }
+}
+@compute @workgroup_size(1,1,1)fn cs_prep_inst_pass2(){
+  let cnt=min(atomicLoad(&occlMeta[0]),u.params.x);
+  let wg=(cnt+63u)>>6u;
+  atomicStore(&occlMeta[1],min(wg,65535u));
+  atomicStore(&occlMeta[2],select(1u,(wg+65534u)/65535u,wg>65535u));
+  atomicStore(&occlMeta[3],1u);
+}
+@compute @workgroup_size(64,1,1)fn cs_cull_instances_pass2(@builtin(global_invocation_id)g:vec3u,@builtin(num_workgroups)nwg:vec3u){
+  let gi=g.y*(nwg.x*64u)+g.x;
+  let cnt=min(atomicLoad(&occlMeta[0]),u.params.x);
+  var vis=false;var batch=0xfffffffeu;var slot=0u;var base=0u;
+  if(gi<cnt){
+    let idx=occlSlots[gi];
+    let bm=bounds[idx];slot=bm.info.y;
+    let inst=instances[slot];
+    if((inst.ids.z&1u)!=0u){
+      let lc=vec4f(bm.sphere.xyz,1.0);
+      let wc=vec3f(dot(inst.m0,lc),dot(inst.m1,lc),dot(inst.m2,lc));
+      let sx=length(inst.m0.xyz);let sy=length(inst.m1.xyz);let sz=length(inst.m2.xyz);
+      let wr=max(bm.sphere.w*max(sx,max(sy,sz)),0.05);
+      if(!isInstHiZOccluded(wc,wr)){vis=true;batch=bm.info.x;base=bm.info.z;}
+    }
+  }
+  let vU=select(0u,1u,vis);
+  let sgSum=subgroupAdd(vU);
+  let sgOff=subgroupExclusiveAdd(vU);
+  let refBatch=subgroupMin(select(0xfffffffeu,batch,vis));
+  let sameBatch=subgroupAll(!vis||batch==refBatch)&&refBatch<0xfffffffeu;
+  let isElect=subgroupElect();
+  var sgBase=0u;
+  if(sameBatch&&sgSum>0u&&isElect){sgBase=atomicAdd(&indirectArgs[refBatch*5u+1u],sgSum);}
+  sgBase=subgroupBroadcastFirst(sgBase);
+  if(vis){
+    var local=sgBase+sgOff;
+    if(!sameBatch){local=atomicAdd(&indirectArgs[batch*5u+1u],1u);}
+    visibleSlots[base+local]=slot;
+  }
+}`;
+
 const G1_CULLED = `@group(1)@binding(0)var<storage,read>instances:array<RenderInstanceGpu>;@group(1)@binding(1)var<storage,read>visibleSlots:array<u32>;@group(1)@binding(2)var<uniform>u_batch:vec4u;`;
 const PBR_CULLED_VS = `${V_COL}@vertex fn vs_pbr_mesh_culled(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{
   let n=instances[visibleSlots[u_batch.x+ii]];
@@ -279,7 +359,7 @@ export const DEPTH_PREPASS_CULLED_WGSL = `${SHD_OPAQUE_COMMON_WGSL}${G0_FM}${G1_
  * Manages GPU frustum + Hi-Z culling and `drawIndexedIndirect` command generation for normal static opaque mesh batches.
  */
 export class InstanceCuller {
-  constructor(device, mainSceneLayout, scLayout, msaa, swapFormat, onReady = null) {
+  constructor(device, mainSceneLayout, scLayout, msaa, swapFormat, onReady = null, forceBaseline = false) {
     this.device = device;
     this.disposed = false;
     this.msaa = msaa;
@@ -289,6 +369,7 @@ export class InstanceCuller {
     const C = GPUShaderStage.COMPUTE, V = GPUShaderStage.VERTEX;
     // Dynamic-offset batch base uniform keeps indirect firstInstance === 0 (100% baseline WebGPU 1.0 legal without indirect-first-instance!).
     this.drawBgl = device.createBindGroupLayout({
+      label: 'cull-draw-bgl',
       entries: [
         { binding: 0, visibility: V, buffer: { type: 'read-only-storage' } },
         { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
@@ -296,6 +377,7 @@ export class InstanceCuller {
       ],
     });
     this.bgl = device.createBindGroupLayout({
+      label: 'cull-compute-bgl',
       entries: [
         { binding: 0, visibility: C, buffer: { type: 'uniform' } },
         { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
@@ -307,13 +389,29 @@ export class InstanceCuller {
         { binding: 7, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
       ],
     });
-    const cullMod = device.createShaderModule({ code: CULL_INSTANCES_WGSL });
     const cullPl = device.createPipelineLayout({ bindGroupLayouts: [this.bgl] });
-    this.cullPipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances' } });
-    this.prepPass2Pipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_prep_inst_pass2' } });
-    this.cullPass2Pipe = device.createComputePipeline({ layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances_pass2' } });
-    this.uniformBuf = device.createBuffer({ size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.uniformBufPass2 = device.createBuffer({ size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    let cullMod = null;
+    this.usesSubgroups = false;
+    if (!forceBaseline && device.features?.has?.('subgroups')) {
+      try {
+        cullMod = device.createShaderModule({ label: 'cull-instances-subgroups', code: CULL_INSTANCES_SUBGROUPS_WGSL });
+        this.cullPipe = device.createComputePipeline({ label: 'cull-p1-sg', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances' } });
+        this.prepPass2Pipe = device.createComputePipeline({ label: 'cull-prep-p2-sg', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_prep_inst_pass2' } });
+        this.cullPass2Pipe = device.createComputePipeline({ label: 'cull-p2-sg', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances_pass2' } });
+        this.usesSubgroups = true;
+      } catch {
+        cullMod = null;
+        this.usesSubgroups = false;
+      }
+    }
+    if (!this.usesSubgroups) {
+      cullMod = device.createShaderModule({ label: 'cull-instances', code: CULL_INSTANCES_WGSL });
+      this.cullPipe = device.createComputePipeline({ label: 'cull-p1', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances' } });
+      this.prepPass2Pipe = device.createComputePipeline({ label: 'cull-prep-p2', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_prep_inst_pass2' } });
+      this.cullPass2Pipe = device.createComputePipeline({ label: 'cull-p2', layout: cullPl, compute: { module: cullMod, entryPoint: 'cs_cull_instances_pass2' } });
+    }
+    this.uniformBuf = device.createBuffer({ label: 'cull-uni-p1', size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.uniformBufPass2 = device.createBuffer({ label: 'cull-uni-p2', size: CULL_INST_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this._uniData = new ArrayBuffer(CULL_INST_UNIFORM_BYTES);
     this._uniF = new Float32Array(this._uniData);
     this._uniU = new Uint32Array(this._uniData);
@@ -348,6 +446,9 @@ export class InstanceCuller {
     this._drawModDirect = null;
     this._depthMod = null;
     this._drawLayout = null;
+    this._seenPipes = new Set();
+    this._culledSet = new Set();
+    this._nonCulledTmp = [];
   }
 
   /** Lazily compile a vertex-only depth-prepass pipeline asynchronously (zero sync main-thread stall!). */
@@ -439,7 +540,8 @@ export class InstanceCuller {
   warmAndReady(direct = false, constants = null, traitsKey = -1, depthWrite = true) {
     if (!this.batches.length) return false;
     let allReady = true;
-    const seen = new Set();
+    const seen = this._seenPipes;
+    seen.clear();
     for (let i = 0; i < this.batches.length; i++) {
       const pk = this.batches[i].item.pipe;
       if (seen.has(pk)) continue;
@@ -454,11 +556,13 @@ export class InstanceCuller {
   /** Rebuild compact batch & per-instance bounds metadata when scene draw lists change. */
   syncBatches(items, instanceBuffer) {
     const eligible = [];
+    this._culledSet.clear();
     let total = 0;
     for (const it of items) {
       if (it.sk || it.uniforms || it.back || !it.n) continue;
       if (!/^p(O|C|D)(CW)?$/.test(it.pipe)) continue;
       eligible.push({ item: it, base: total, count: it.n });
+      this._culledSet.add(it);
       total += it.n;
     }
     this.batches = eligible;
@@ -603,7 +707,7 @@ export class InstanceCuller {
 
   _buildHiZ(encoder, depthView, width, height) {
     const hz = this._ensureHiZ(width, height, depthView);
-    const hp = encoder.beginComputePass();
+    const hp = encoder.beginComputePass({ label: 'cull-hzb-pyramid' });
     hz.passStarts.forEach((m, pi) => {
       hp.setPipeline(pi === 0 ? this._hiZPipes.wgDepth.pipeline : this._hiZPipes.wgChain.pipeline);
       hp.setBindGroup(0, hz.steps[pi]);
@@ -635,7 +739,7 @@ export class InstanceCuller {
   }
 
   /** Encode Pass-1 compute frustum + conservative HZB pyramid cull pass into `encoder`. */
-  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY, near = 0.05) {
+  dispatch(encoder, frustumPlanes, prevViewProj, depthView, hasHiZ, width, height, fovY, near = 0.05, tsWrites = null) {
     this.hasPass2Pending = false;
     if (!this.totalInstances || !this.batches.length) return;
     const useHiZ = Boolean(hasHiZ && depthView);
@@ -657,7 +761,7 @@ export class InstanceCuller {
 
     encoder.copyBufferToBuffer(this.indirectResetBuf, 0, this.indirectArgsBuf, 0, this.batches.length * 20);
     encoder.copyBufferToBuffer(this.occlResetBuf, 0, this.occlMetaBuf, 0, 16);
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass({ label: 'cull-instances-p1', ...(tsWrites ?? {}) });
     pass.setPipeline(this.cullPipe);
     pass.setBindGroup(0, this.cullBg);
     pass.dispatchWorkgroups(Math.ceil(this.totalInstances / 64), 1, 1);
@@ -693,7 +797,7 @@ export class InstanceCuller {
     this.device.queue.writeBuffer(this.uniformBufPass2, 0, this._uniData2);
 
     encoder.copyBufferToBuffer(this.indirectResetBuf, 0, this.indirectArgsBuf, 0, this.batches.length * 20);
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass({ label: 'cull-instances-p2' });
     pass.setPipeline(this.cullPass2Pipe);
     pass.setBindGroup(0, this.cullBgPass2);
     if (typeof pass.dispatchWorkgroupsIndirect === 'function') pass.dispatchWorkgroupsIndirect(this.pass2IndBuf, 0);
@@ -704,14 +808,17 @@ export class InstanceCuller {
 
   /** Encode indirect main opaque/cutout draw calls (with front-to-back sort under > 8 lights) plus non-culled items. */
   drawMain(pass, { world, mainList, pipes, isDirect, depthWrite = true, onlyCulled = false, useF2B = false, eye, rteOrigin, order, dists, consts, drawFallback }) {
-    const nonCulled = [];
+    const nonCulled = this._nonCulledTmp;
+    nonCulled.length = 0;
     if (!onlyCulled) {
-      const culledItems = new Set(this.batches.map((b) => b.item));
-      for (const it of mainList) if (!culledItems.has(it)) nonCulled.push(it);
+      const culledSet = this._culledSet;
+      for (let i = 0; i < mainList.length; i++) {
+        const it = mainList[i];
+        if (!culledSet.has(it)) nonCulled.push(it);
+      }
     }
     pass.setVertexBuffer(0, world.vertexBuffer);
     pass.setVertexBuffer(1, world.extraBuffer);
-    pass.setIndexBuffer(world.indexBuffer, 'uint32');
     const nb = this.batches.length, traitsKey = pipes.traits;
     if (useF2B && nb > 1) {
       const ex = eye[0] + rteOrigin[0], ey = eye[1] + rteOrigin[1], ez = eye[2] + rteOrigin[2];
@@ -734,13 +841,15 @@ export class InstanceCuller {
       }
       order.sort((a, b) => dists[a] - dists[b]);
     }
-    let curPipe = null, n = 0;
+    let curPipe = null, curFmt = null, n = 0;
     for (let k = 0; k < nb; k++) {
       const bi = useF2B && nb > 1 ? order[k] : k;
       const b = this.batches[bi];
       const p = this.getDrawPipeline(b.item.pipe, isDirect, consts, traitsKey, depthWrite)
         ?? (!depthWrite ? this.getDrawPipeline(b.item.pipe, isDirect, consts, traitsKey, true) : null);
       if (!p) continue;
+      const fmt = b.item.mesh.indexFormat ?? 'uint32';
+      if (fmt !== curFmt) { curFmt = fmt; pass.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
       if (p !== curPipe) { curPipe = p; pass.setPipeline(p); }
       pass.setBindGroup(1, this.drawBg, [bi * 256]);
       pass.drawIndexedIndirect(this.indirectArgsBuf, bi * 20);
@@ -756,15 +865,16 @@ export class InstanceCuller {
     let hasOpaque = false;
     for (let bi = 0; bi < nb; bi++) if (this.getDepthPipeline(this.batches[bi].item.pipe)) { hasOpaque = true; break; }
     if (!hasOpaque) return 0;
-    const zp = zEnc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+    const zp = zEnc.beginRenderPass({ label: 'cull-z-prepass', colorAttachments: [], depthStencilAttachment: { view: depthView, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
     zp.setBindGroup(0, mainSceneGroup);
     zp.setVertexBuffer(0, world.vertexBuffer);
     zp.setVertexBuffer(1, world.extraBuffer);
-    zp.setIndexBuffer(world.indexBuffer, 'uint32');
-    let curP = null, zc = 0;
+    let curP = null, curFmt = null, zc = 0;
     for (let bi = 0; bi < nb; bi++) {
       const dp = this.getDepthPipeline(this.batches[bi].item.pipe);
       if (!dp) continue;
+      const fmt = this.batches[bi].item.mesh.indexFormat ?? 'uint32';
+      if (fmt !== curFmt) { curFmt = fmt; zp.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
       if (dp !== curP) { curP = dp; zp.setPipeline(dp); }
       zp.setBindGroup(1, this.drawBg, [bi * 256]);
       zp.drawIndexedIndirect(this.indirectArgsBuf, bi * 20);

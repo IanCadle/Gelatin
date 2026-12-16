@@ -394,6 +394,8 @@ export interface WebGpuCinemaRendererOptions {
   recoveryBackoffMs?: readonly number[];
   /** Maximum cached custom field material pipelines before LRU eviction. */
   maxFieldPipelines?: number;
+  /** Opt-in WebGPU timestamp-query pass profiling (`gpuFrameMs` & `passTimingsMs` when supported). */
+  timestampQueries?: boolean;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
   onDeviceRestored?: (info?: { device: GPUDevice; lostCount: number; invalidateTextures: boolean }) => void;
   onDeviceLostPermanent?: (error: Error) => void;
@@ -463,6 +465,24 @@ export interface GpuTelemetry {
   deviceLost: boolean;
   /** Count of WebGPU `uncapturederror` events observed on the active device. */
   uncapturedErrors: number;
+  /** Current viewport sub-rect DRS scale (`0.5..1.0`). */
+  drsScale: number;
+  /** Measured GPU frame time in milliseconds (when `timestampQueries: true` & supported; else `null`). */
+  gpuFrameMs: number | null;
+  /** Per-pass GPU timestamp durations in milliseconds (when `timestampQueries: true` & supported; else `null`). */
+  passTimingsMs: Record<string, number> | null;
+  /** Per-category estimated GPU VRAM usage in megabytes. */
+  vramBreakdownMB: Record<string, number>;
+  /** Bytes uploaded via `queue.writeBuffer` in the last rendered frame. */
+  uploadBytesLastFrame: number;
+  /** Cumulative bytes uploaded via `queue.writeBuffer`. */
+  uploadBytesTotal: number;
+  /** Sun CSM & local shadow culling/caching counters for the last frame. */
+  shadowStats: { sunCulled: number; localCulled: number; localCacheHits: number; localDraws: number };
+  /** Whether WebGPU subgroup compaction is active in the GPU culling pass. */
+  subgroupsCulling: boolean;
+  /** Whether compute pre-skinning is active. */
+  preSkinning: boolean;
 }
 
 export interface GpuBenchmarkResult {
@@ -724,12 +744,16 @@ export declare class WebGpuCinemaRenderer {
   /** The environment in use, with every setting filled in. */
   readonly environment: ResolvedEnvironment;
   readonly lightCount: number;
+  /** Active viewport sub-rect DRS scale (`0.5..1.0`). */
+  readonly drsScale: number;
 
   constructor(opts?: WebGpuCinemaRendererOptions);
 
   capabilities(): WebGpuCapabilities;
   init(canvas: HTMLCanvasElement, opts?: WebGpuCinemaRendererOptions & { width?: number; height?: number }): Promise<Record<string, unknown>>;
   resize(width: number, height: number): void;
+  getDrsScale(): number;
+  setDrsScale(scale: number): number;
   /** Resolves when the shaders are compiled. Pictures can arrive later, see `whenTexturesReady`. Nothing carries over from the last scene. */
   setScene(scene: RenderSceneInput | readonly RenderObjectInput[] | MeshData | null): Promise<unknown>;
   whenTexturesReady(): Promise<void>;
