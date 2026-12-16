@@ -64,6 +64,7 @@ export const MOTION_VECTORS_WGSL = `${COMMON_WGSL}${G0_FM}
 @group(1)@binding(1)var<storage,read>prevInstances:array<RenderInstanceGpu>;
 @group(1)@binding(2)var<uniform>u_mv:vec4f; // x=prevTime, y=jitterX, z=jitterY, w=0
 ${V_COL}
+struct VertexInDyn{@location(0)position:vec3f,@location(1)normal:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)vCol:vec4f,@location(5)uv1:vec2f,@location(6)tangent:vec4f,@location(7)prevPos:vec3f};
 struct MvOut{@builtin(position)clip:vec4f,@location(0)curClip:vec4f,@location(1)prevClip:vec4f};
 fn wSwayAt(p:vec3f,wf:f32,am:f32,fq:f32,sd:f32,tm:f32)->vec3f{
   let w=wf*am;if(w<=1e-5){return p;}
@@ -82,6 +83,17 @@ fn wSwayAt(p:vec3f,wf:f32,am:f32,fq:f32,sd:f32,tm:f32)->vec3f{
   let m=materials[n.ids.y];let sd=f32(n.ids.w&1023u)*0.0009765625;
   let wp=wSwayAt(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,sd,u_frame.camPosTime.w);
   let pwp=wSwayAt(xPos(np,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,sd,u_mv.x);
+  let cc=u_frame.viewProj*vec4f(wp,1.0);
+  let pc=u_frame.prevViewProj*vec4f(pwp,1.0);
+  return MvOut(cc,cc,pc);
+}
+@vertex fn vs_motion_dynamic(v:VertexInDyn,@builtin(instance_index)ii:u32)->MvOut{
+  let n=instances[ii];
+  if((n.ids.z&1u)==0u){return MvOut(vec4f(2.0,2.0,2.0,1.0),vec4f(0.0),vec4f(0.0));}
+  let np=prevInstances[min(ii,max(arrayLength(&prevInstances),1u)-1u)];
+  let m=materials[n.ids.y];let sd=f32(n.ids.w&1023u)*0.0009765625;
+  let wp=wSwayAt(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,sd,u_frame.camPosTime.w);
+  let pwp=wSwayAt(xPos(np,v.prevPos),v.attr.z,m.windFlags.x,m.windFlags.y,sd,u_mv.x);
   let cc=u_frame.viewProj*vec4f(wp,1.0);
   let pc=u_frame.prevViewProj*vec4f(pwp,1.0);
   return MvOut(cc,cc,pc);
@@ -329,8 +341,10 @@ export class PreSkinSystem {
  * wind-swayed, and skinned objects (strictly WebGPU 1.0 legal — zero STORAGE_BINDING on rg16float!).
  */
 export class MotionVectorPass {
-  constructor(device, frameMatBgl, vbLayouts) {
+  constructor(device, frameMatBgl, vbLayouts, depthFormat = 'depth32float') {
     this.device = device;
+    this.depthFormat = depthFormat;
+    this._vbLayouts = vbLayouts;
     const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
     this.g1Bgl = device.createBindGroupLayout({
       entries: [
@@ -339,20 +353,35 @@ export class MotionVectorPass {
         { binding: 2, visibility: VF, buffer: { type: 'uniform' } },
       ],
     });
-    const mod = device.createShaderModule({ code: MOTION_VECTORS_WGSL });
-    this.pipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [frameMatBgl, this.g1Bgl] }),
-      vertex: { module: mod, entryPoint: 'vs_motion_rigid', buffers: vbLayouts },
-      fragment: { module: mod, entryPoint: 'fs_motion_vec', targets: [{ format: 'rg16float' }] },
-      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' },
-    });
+    this._pl = device.createPipelineLayout({ bindGroupLayouts: [frameMatBgl, this.g1Bgl] });
+    this._mod = device.createShaderModule({ code: MOTION_VECTORS_WGSL });
+    this._pipes = new Map();
+    this.pipeline = this._getPipeline(false, depthFormat);
     this.uniBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.uniF = new Float32Array(4);
     this.prevTime = 0;
   }
 
-  encode(enc, { motionView, depthView, frameMatBg, world, prevInstanceBuf, time, jitterX = 0, jitterY = 0 }) {
+  _getPipeline(dynamic, depthFormat) {
+    const key = `${dynamic ? 1 : 0}:${depthFormat}`;
+    let p = this._pipes.get(key);
+    if (!p) {
+      const buffers = dynamic
+        ? [...this._vbLayouts, { arrayStride: 12, stepMode: 'vertex', attributes: [{ shaderLocation: 7, offset: 0, format: 'float32x3' }] }]
+        : this._vbLayouts;
+      p = this.device.createRenderPipeline({
+        layout: this._pl,
+        vertex: { module: this._mod, entryPoint: dynamic ? 'vs_motion_dynamic' : 'vs_motion_rigid', buffers },
+        fragment: { module: this._mod, entryPoint: 'fs_motion_vec', targets: [{ format: 'rg16float' }] },
+        primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+        depthStencil: { format: depthFormat, depthWriteEnabled: false, depthCompare: 'greater-equal' },
+      });
+      this._pipes.set(key, p);
+    }
+    return p;
+  }
+
+  encode(enc, { motionView, depthView, depthFormat = this.depthFormat, frameMatBg, world, prevInstanceBuf, time, jitterX = 0, jitterY = 0 }) {
     if (!motionView || !depthView || !world?.lists?.main?.length) return 0;
     this.uniF[0] = this.prevTime; this.uniF[1] = jitterX; this.uniF[2] = jitterY; this.uniF[3] = 0;
     this.device.queue.writeBuffer(this.uniBuf, 0, this.uniF);
@@ -366,21 +395,36 @@ export class MotionVectorPass {
         { binding: 2, resource: { buffer: this.uniBuf } },
       ],
     });
+    const stFmt = depthFormat === 'depth24plus-stencil8';
     const p = enc.beginRenderPass({
       colorAttachments: [{ view: motionView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
-      depthStencilAttachment: { view: depthView, depthLoadOp: 'load', depthStoreOp: 'store' },
+      depthStencilAttachment: { view: depthView, depthLoadOp: 'load', depthStoreOp: 'store', ...(stFmt ? { stencilReadOnly: true } : null) },
     });
-    p.setPipeline(this.pipeline);
+    const rigidPipe = this._getPipeline(false, depthFormat);
+    let curPipe = rigidPipe, curFmt = null, dynBound = false;
+    p.setPipeline(rigidPipe);
     p.setBindGroup(0, frameMatBg);
     p.setBindGroup(1, bg1);
     p.setVertexBuffer(0, world.vertexBuffer);
     p.setVertexBuffer(1, world.extraBuffer);
-    let calls = 0, curFmt = null;
+    let calls = 0;
     for (const it of world.lists.main) {
       if (!it.n || it.sk || it.pipe === 'pLine' || it.pipe === 'pLineStrip') continue;
       const fmt = it.mesh.indexFormat ?? 'uint32';
       if (fmt !== curFmt) { curFmt = fmt; p.setIndexBuffer(fmt === 'uint16' ? world.indexBuffer16 : world.indexBuffer, fmt); }
-      p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+      if (it.mesh.prevPosBuf) {
+        const dp = this._getPipeline(true, depthFormat);
+        if (curPipe !== dp) { curPipe = dp; p.setPipeline(dp); }
+        p.setVertexBuffer(0, world.vertexBuffer, it.mesh.baseVertex * 48);
+        p.setVertexBuffer(1, world.extraBuffer, it.mesh.baseVertex * 16);
+        p.setVertexBuffer(2, it.mesh.prevPosBuf);
+        dynBound = true;
+        p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, 0, it.first);
+      } else {
+        if (curPipe !== rigidPipe) { curPipe = rigidPipe; p.setPipeline(rigidPipe); }
+        if (dynBound) { p.setVertexBuffer(0, world.vertexBuffer); p.setVertexBuffer(1, world.extraBuffer); dynBound = false; }
+        p.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+      }
       calls++;
     }
     p.end();

@@ -207,8 +207,7 @@ test('Phase 3 + 4A: Honest deferred hooks warn with 0 allocs, while all live Pha
   assert.equal(caps.preSkinning, false, 'capabilities().preSkinning is false until setPreSkin(true) is enabled');
   assert.equal(caps.zBinning, false, 'capabilities() honestly reports zBinning=false');
   assert.equal(caps.externalTextures, false, 'capabilities() honestly reports externalTextures=false');
-  assert.equal(caps.reflectionProbes, false, 'capabilities() honestly reports reflectionProbes=false');
-  for (const liveKey of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'style', 'vsm', 'rvt']) {
+  for (const liveKey of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'reflectionProbes', 'style', 'vsm', 'rvt']) {
     assert.equal(caps[liveKey], true, `capabilities().${liveKey} must be true`);
   }
 
@@ -216,17 +215,15 @@ test('Phase 3 + 4A: Honest deferred hooks warn with 0 allocs, while all live Pha
   scene.add('floor', geom.plane(10, 10), { color: '#777' });
   scene.add('hero', geom.sphere(1, 16, 12), { color: '#e65533', roughness: 0.35 }, { pos: [0, 1, 0] });
   scene.addGiVolume?.({ id: 'room', min: [-4, 0, -4], max: [4, 4, 4], counts: [2, 2, 2] });
-  await r.setScene(scene);
-
-  // Remaining deferred hooks (setReflectionProbes, legacy non-DDGI setGI) warn honestly, return null, allocate 0 GPU bytes, and do NOT force HDR!
-  const memBefore = memory(dev).bytes;
   const warned = [];
   const origWarn = console.warn;
   console.warn = (...args) => { warned.push(args.join(' ')); };
-  let deferredRes;
+  let deferredRes, memBefore;
   try {
+    await r.setScene(scene);
+    // Remaining deferred hook (legacy non-DDGI setGI) warns honestly, returns null, allocates 0 GPU bytes, and does NOT force HDR!
+    memBefore = memory(dev).bytes;
     deferredRes = await Promise.all([
-      r.setReflectionProbes([{ id: 'p0', center: [0, 1.5, 0], boxMin: [-4, 0, -4], boxMax: [4, 4, 4] }]),
       r.setGI({ volumes: [{ id: 'v0', bounds: { min: [-4, 0, -4], max: [4, 4, 4] }, counts: [2, 2, 2] }] }),
     ]);
   } finally {

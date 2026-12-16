@@ -1,6 +1,7 @@
 // @gelatin/engine/gpu/ssr-probes — Hybrid Reflections:
 // Dupuy-Benyoub (2023) Spherical-Cap GGX VNDF SSR + Mip-Blurred HDR Pyramid + Box-Projected Parallax Local Reflection Probes
 // Energy-conserving specular IBL replacement (zero additive/0.45 energy hacks).
+import { COMMON_WGSL, G0_F, POST_VS } from './shaders-core.mjs';
 
 /**
  * Lagarde & Zanuttini (2012) Box-Projected Cubemap Environment Mapping (BPCEM) CPU reference.
@@ -478,7 +479,8 @@ export class LocalProbePool {
     return out;
   }
 
-  packProbes() {
+  packProbes(rteOrigin = null) {
+    const ox = rteOrigin?.[0] ?? 0, oy = rteOrigin?.[1] ?? 0, oz = rteOrigin?.[2] ?? 0;
     const sorted = this.listProbes().slice(0, this.maxProbes);
     const count = sorted.length;
     const byteLength = Math.max(1, count) * LOCAL_PROBE_STRIDE_FLOATS * 4;
@@ -488,16 +490,16 @@ export class LocalProbePool {
     for (let i = 0; i < count; i++) {
       const p = sorted[i];
       const o = i * LOCAL_PROBE_STRIDE_FLOATS;
-      f32[o + 0] = p.center[0]; f32[o + 1] = p.center[1]; f32[o + 2] = p.center[2]; f32[o + 3] = p.priority;
-      f32[o + 4] = p.boxMin[0]; f32[o + 5] = p.boxMin[1]; f32[o + 6] = p.boxMin[2]; f32[o + 7] = p.blendDistance;
-      f32[o + 8] = p.boxMax[0]; f32[o + 9] = p.boxMax[1]; f32[o + 10] = p.boxMax[2]; f32[o + 11] = p.intensity;
+      f32[o + 0] = p.center[0] - ox; f32[o + 1] = p.center[1] - oy; f32[o + 2] = p.center[2] - oz; f32[o + 3] = p.priority;
+      f32[o + 4] = p.boxMin[0] - ox; f32[o + 5] = p.boxMin[1] - oy; f32[o + 6] = p.boxMin[2] - oz; f32[o + 7] = p.blendDistance;
+      f32[o + 8] = p.boxMax[0] - ox; f32[o + 9] = p.boxMax[1] - oy; f32[o + 10] = p.boxMax[2] - oz; f32[o + 11] = p.intensity;
       u32[o + 12] = p.layerIndex; u32[o + 13] = 1; u32[o + 14] = 0; u32[o + 15] = 0;
     }
     return { buffer: buf, f32, count };
   }
 
-  upload(device) {
-    const { buffer, count } = this.packProbes();
+  upload(device, rteOrigin = null) {
+    const { buffer, count } = this.packProbes(rteOrigin);
     const minBytes = Math.max(64, buffer.byteLength);
     if (!this.gpuBuffer || this.gpuBuffer.size < minBytes) {
       try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
@@ -510,6 +512,8 @@ export class LocalProbePool {
     this.dirty = false;
     return { buffer: this.gpuBuffer, count };
   }
+
+  get count() { return this.probes.size; }
 
   destroy() {
     try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
@@ -770,5 +774,242 @@ export class SsrHybridPass {
     for (const r of [this.pyrTex, this.rawTex, this.histTex[0], this.histTex[1], this.fallbackMotionTex, this.uniBuf]) {
       try { r?.destroy(); } catch { /* gone with device */ }
     }
+  }
+}
+
+// Live post-opaque BPCEM local reflection probe composite pass (0 extra Group 0 textures, energy-conserving alpha replacement).
+export const LOCAL_PROBE_COMPOSITE_WGSL = `${COMMON_WGSL}
+${G0_F}
+struct LocalProbeGpu {
+  centerPriority: vec4f,
+  boxMinBlend: vec4f,
+  boxMaxIntensity: vec4f,
+  layerFlags: vec4u,
+};
+@group(0) @binding(1) var depthTex: texture_depth_2d;
+@group(0) @binding(2) var opaqueTex: texture_2d<f32>;
+@group(0) @binding(3) var probeEnvArray: texture_2d_array<f32>;
+@group(0) @binding(4) var probeSamp: sampler;
+@group(0) @binding(5) var<storage, read> localProbes: array<LocalProbeGpu>;
+@group(0) @binding(6) var<uniform> u_prInfo: vec4f;
+
+${POST_VS}
+
+fn lpOctUv(dirIn: vec3f) -> vec2f {
+  let d = safeNormalize(dirIn, vec3f(0.0, 1.0, 0.0));
+  let invL1 = 1.0 / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);
+  var p = d.xz * invL1;
+  if (d.y < 0.0) {
+    let sgn = vec2f(select(-1.0, 1.0, p.x >= 0.0), select(-1.0, 1.0, p.y >= 0.0));
+    p = (vec2f(1.0) - abs(p.yx)) * sgn;
+  }
+  return p * 0.5 + 0.5;
+}
+
+fn lpParallaxDir(worldPos: vec3f, reflDir: vec3f, pr: LocalProbeGpu) -> vec3f {
+  let invD = 1.0 / select(reflDir, vec3f(1e-6), abs(reflDir) < vec3f(1e-6));
+  let t1 = (pr.boxMaxIntensity.xyz - worldPos) * invD;
+  let t2 = (pr.boxMinBlend.xyz - worldPos) * invD;
+  let tmax = max(t1, t2);
+  let dist = max(min(min(tmax.x, tmax.y), tmax.z), 0.0);
+  return safeNormalize(worldPos + reflDir * dist - pr.centerPriority.xyz, reflDir);
+}
+
+fn lpObbWeight(worldPos: vec3f, pr: LocalProbeGpu) -> f32 {
+  let mMin = worldPos - pr.boxMinBlend.xyz;
+  let mMax = pr.boxMaxIntensity.xyz - worldPos;
+  let margin = min(min(min(mMin.x, mMax.x), min(mMin.y, mMax.y)), min(mMin.z, mMax.z));
+  if (margin <= 0.0) { return 0.0; }
+  let bd = max(pr.boxMinBlend.w, 1e-4);
+  let t = clamp(margin / bd, 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+fn lpUnproject(uv: vec2f, dz: f32) -> vec3f {
+  let h = u_frame.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dz, 1.0);
+  return h.xyz / max(h.w, 1e-6);
+}
+
+@fragment fn fs_local_probes(i: PostOut) -> @location(0) vec4f {
+  let cnt = min(u32(round(max(u_prInfo.x, 0.0))), arrayLength(&localProbes));
+  if (cnt == 0u) { return vec4f(0.0); }
+  let dSc = max(u_frame.timeInfo.zw, vec2f(0.5));
+  let mx = vec2i(textureDimensions(depthTex, 0)) - vec2i(1);
+  let fp = clamp(vec2i(i.uv * dSc * vec2f(textureDimensions(depthTex, 0))), vec2i(0), mx);
+  let d0 = textureLoad(depthTex, fp, 0);
+  if (d0 <= 1e-6) { return vec4f(0.0); }
+  let iv = u_frame.viewport.zw;
+  let u0 = (vec2f(fp) + 0.5) * iv;
+  let wp = lpUnproject(u0, d0);
+  let dL = textureLoad(depthTex, max(fp - vec2i(1, 0), vec2i(0)), 0);
+  let dR = textureLoad(depthTex, min(fp + vec2i(1, 0), mx), 0);
+  let dU = textureLoad(depthTex, max(fp - vec2i(0, 1), vec2i(0)), 0);
+  let dD = textureLoad(depthTex, min(fp + vec2i(0, 1), mx), 0);
+  let np = u_frame.camRightNear.w;
+  let fpl = u_frame.camUpFar.w;
+  let z0 = rzLin(d0, np, fpl);
+  let zL = select(fpl, rzLin(dL, np, fpl), dL > 1e-6);
+  let zR = select(fpl, rzLin(dR, np, fpl), dR > 1e-6);
+  let zU = select(fpl, rzLin(dU, np, fpl), dU > 1e-6);
+  let zD = select(fpl, rzLin(dD, np, fpl), dD > 1e-6);
+  let dx = select(wp - lpUnproject(u0 - vec2f(iv.x, 0.0), dL), lpUnproject(u0 + vec2f(iv.x, 0.0), dR) - wp, abs(zR - z0) < abs(zL - z0));
+  let dy = select(wp - lpUnproject(u0 - vec2f(0.0, iv.y), dU), lpUnproject(u0 + vec2f(0.0, iv.y), dD) - wp, abs(zD - z0) < abs(zU - z0));
+  let V = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
+  var N = safeNormalize(cross(dy, dx), V);
+  if (dot(N, V) < 0.0) { N = -N; }
+  let R = reflect(-V, N);
+
+  var accum = vec3f(0.0);
+  var remW: f32 = 1.0;
+  let mip = clamp(u_prInfo.z * u_prInfo.y, 0.0, u_prInfo.y);
+  for (var k: u32 = 0u; k < cnt; k++) {
+    if (remW <= 0.001) { break; }
+    let pr = localProbes[k];
+    let w = lpObbWeight(wp, pr);
+    if (w > 0.001) {
+      let cDir = lpParallaxDir(wp, R, pr);
+      let col = textureSampleLevel(probeEnvArray, probeSamp, lpOctUv(cDir), i32(pr.layerFlags.x), mip).rgb * pr.boxMaxIntensity.w;
+      let contrib = w * remW;
+      accum += col * contrib;
+      remW -= contrib;
+    }
+  }
+  let totalW = clamp(1.0 - remW, 0.0, 1.0);
+  if (totalW <= 0.001) { return vec4f(0.0); }
+  let probeRgb = accum / max(totalW, 1e-4);
+  let baseCol = max(textureSampleLevel(opaqueTex, probeSamp, i.uv * dSc, 0.0).rgb, vec3f(0.0));
+  let nDotV = clamp(dot(N, V), 0.0, 1.0);
+  let fres = clamp(0.08 + 0.88 * pow(1.0 - nDotV, 4.0), 0.08, 0.92);
+  let alpha = clamp(totalW * fres * u_prInfo.w, 0.0, 0.88);
+  let tint = mix(vec3f(1.0), clamp(baseCol / max(dot(baseCol, vec3f(0.2126, 0.7152, 0.0722)), 0.15), vec3f(0.5), vec3f(1.4)), 0.15);
+  return vec4f(max(probeRgb * tint, vec3f(0.0)), alpha);
+}
+`;
+
+export class LocalProbeCompositePass {
+  constructor(device, opts = {}) {
+    this.device = device;
+    this.disposed = false;
+    this.octSize = Math.max(32, (opts.octSize ?? 256) | 0);
+    this.octMips = Math.max(1, Math.min((opts.octMips ?? 6) | 0, Math.floor(Math.log2(this.octSize)) + 1));
+    this.defaultRoughness = opts.defaultRoughness ?? 0.22;
+    this.strength = opts.strength ?? 0.75;
+    this.layers = 0;
+    this.probeEnvArray = null;
+    this.probeEnvView = null;
+    this.sampler = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    this.uniBuf = device.createBuffer({ label: 'local-probe-uni', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.uniF32 = new Float32Array(4);
+    this._bgl = null;
+    this._pipe = null;
+  }
+
+  ensureAtlas(minLayers = 1) {
+    const need = Math.max(1, minLayers | 0);
+    if (this.probeEnvArray && this.layers >= need) return this.probeEnvArray;
+    try { this.probeEnvArray?.destroy(); } catch { /* gone with device */ }
+    this.layers = Math.max(need, 2);
+    this.probeEnvArray = this.device.createTexture({
+      label: `local-probe-oct-atlas-${this.octSize}x${this.layers}`,
+      size: [this.octSize, this.octSize, this.layers],
+      mipLevelCount: this.octMips,
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this.probeEnvView = this.probeEnvArray.createView({
+      dimension: '2d-array',
+      baseArrayLayer: 0,
+      arrayLayerCount: this.layers,
+      baseMipLevel: 0,
+      mipLevelCount: this.octMips,
+    });
+    return this.probeEnvArray;
+  }
+
+  _ensurePass() {
+    if (this._pipe || this.disposed) return;
+    const d = this.device, F = GPUShaderStage.FRAGMENT;
+    this._bgl = d.createBindGroupLayout({
+      label: 'local-probe-comp-bgl',
+      entries: [
+        { binding: 0, visibility: F, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: F, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        { binding: 2, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 3, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 4, visibility: F, sampler: { type: 'filtering' } },
+        { binding: 5, visibility: F, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: F, buffer: { type: 'uniform' } },
+      ],
+    });
+    const mod = d.createShaderModule({ label: 'local-probe-comp-wgsl', code: LOCAL_PROBE_COMPOSITE_WGSL });
+    this._pipe = d.createRenderPipeline({
+      label: 'local-probe-comp-pipe',
+      layout: d.createPipelineLayout({ bindGroupLayouts: [this._bgl] }),
+      vertex: { module: mod, entryPoint: 'vs_post' },
+      fragment: {
+        module: mod,
+        entryPoint: 'fs_local_probes',
+        targets: [{
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+
+  encode(encoder, { frameBuf, depthView, opaqueView, targetView, probePool, width, height, drsW = width, drsH = height, rteOrigin = null }) {
+    if (this.disposed || !probePool?.count || !this.probeEnvView || !frameBuf || !depthView || !opaqueView || !targetView) return 0;
+    if (probePool.dirty || !probePool.gpuBuffer || (rteOrigin && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]))) {
+      probePool.upload(this.device, rteOrigin);
+    }
+    this._ensurePass();
+    this.uniF32[0] = probePool.count;
+    this.uniF32[1] = Math.max(0, this.octMips - 1);
+    this.uniF32[2] = this.defaultRoughness;
+    this.uniF32[3] = this.strength;
+    this.device.queue.writeBuffer(this.uniBuf, 0, this.uniF32);
+    const bg = this.device.createBindGroup({
+      layout: this._bgl,
+      entries: [
+        { binding: 0, resource: { buffer: frameBuf } },
+        { binding: 1, resource: depthView },
+        { binding: 2, resource: opaqueView },
+        { binding: 3, resource: this.probeEnvView },
+        { binding: 4, resource: this.sampler },
+        { binding: 5, resource: { buffer: probePool.gpuBuffer } },
+        { binding: 6, resource: { buffer: this.uniBuf, offset: 0, size: 16 } },
+      ],
+    });
+    const pass = encoder.beginRenderPass({
+      label: 'post-local-reflection-probes',
+      colorAttachments: [{ view: targetView, loadOp: 'load', storeOp: 'store' }],
+    });
+    if (drsW < width || drsH < height) {
+      pass.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      pass.setScissorRect?.(0, 0, drsW, drsH);
+    }
+    pass.setPipeline(this._pipe);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    return 1;
+  }
+
+  destroy() {
+    if (this.disposed) return;
+    this.disposed = true;
+    try { this.probeEnvArray?.destroy(); } catch { /* gone with device */ }
+    try { this.uniBuf?.destroy(); } catch { /* gone with device */ }
+    this.probeEnvArray = this.probeEnvView = null;
   }
 }

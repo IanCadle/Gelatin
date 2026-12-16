@@ -4,13 +4,14 @@
  * accessible `OrbitCameraController`. The renderers are loaded when one is mounted.
  */
 
-import type { Bounds, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
+import type { Bounds, ClipPlaneInput, ColorInput, EnvironmentInput, MeshData, NumericArray, PresetName, RenderLayer, ResolvedEnvironment, TimeOfDayOptions, Vec2, Vec2Input, Vec3, Vec3Input, Vec4 } from './core.js';
 import type {
-  AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
-  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult,
-  GpuRenderToTextureHandle, HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, OceanDebugViews, OceanIfftOptions,
-  OceanIfftSimulation, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, ShoreBathymetryOptions,
-  ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, WebGpuCinemaRenderer,
+  AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
+  CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureSource,
+  GpuBenchmarkResult, GpuCubemapHandle, GpuLoadError, GpuPickResult, GpuRenderToTextureHandle, HdriEnvironment, HdriOptions, HdriSource,
+  LightDesc, MaterialExternalTextureBinding, MeshVertexPatch, MrtColorAttachmentSpec, OceanDebugViews, OceanIfftOptions, OceanIfftSimulation,
+  ReflectionProbeDesc, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToCubemapOptions, RenderToTextureOptions, SceneEdits,
+  ShoreBathymetryOptions, ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, UpdateMeshVerticesOptions, WebGpuCinemaRenderer,
 } from './gpu.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
@@ -484,24 +485,28 @@ export interface ViewerHandle extends SceneEdits {
 
   /**
    * Draw lines through `points`, as an object of the scene. The same id again replaces them, and `remove(id)` takes them away.
-   * The software renderer keeps them in the scene but does not show them, and says so once.
+   * Supports wide screen-space/world-space `RibbonLineDrawer` lines, per-vertex `colors`, dashes, and `depthTest: false` overlays.
    */
-  drawLines(id: string, points: ReadonlyArray<Vec3Input> | NumericArray, opts?: {
-    color?: ColorInput;
-    /** Join the last point to the first. */
-    closed?: boolean;
-    /** Every two points are a line of their own. */
-    pairs?: boolean;
-  }): boolean;
+  drawLines(id: string, points: ReadonlyArray<Vec3Input> | NumericArray, opts?: DrawLinesOptions): boolean;
+  drawLines(points: ReadonlyArray<Vec3Input> | NumericArray, opts?: DrawLinesOptions): string | false;
+  /** Add or update a first-class attributed point cloud (`PointCloudDrawer`). */
+  drawPoints(pointsOrOpts: Float32Array | readonly Vec3Input[] | DrawPointsOptions, opts?: DrawPointsOptions): string;
+  /** Add or update a first-class camera-facing billboard sprite (`SpriteDrawer`). */
+  addSprite(id: string, opts?: AddSpriteOptions): string;
+  /** Set up to 6 scene-wide world-space clip planes (Float64 RTE shifted automatically). */
+  setClipPlanes(planes: readonly ClipPlaneInput[] | null): void;
+  /** Capture a 6-face right-handed cubemap at `position` with optional GPU FIS GGX PMREM and L2 SH projection (WebGPU). */
+  renderToCubemap(position: Vec3Input, timeSec?: number, opts?: RenderToCubemapOptions): GpuCubemapHandle | null;
+  /** Configure and auto-bake live BPCEM local reflection probes (WebGPU). */
+  setReflectionProbes(probes: readonly ReflectionProbeDesc[] | { items: readonly ReflectionProbeDesc[] } | null): Promise<unknown>;
+  /** Re-bake all (or selected `ids`) active BPCEM local reflection probes on demand (WebGPU). */
+  bakeReflectionProbes(ids?: readonly string[] | string | null): Promise<number>;
   /** Show several cameras in one canvas, drawn in order. An empty list shows the main camera alone. WebGPU and WebGL 2; software warns and returns false. */
   setViews(views: readonly ViewInput[] | null): boolean;
   /**
-   * Draw what `camera` sees into a texture. Give the result to `setTexture`; to keep it up to date, pass it back as `texture` and set
-   * it again. On WebGPU this returns a `GPUTexture` (the caller owns `.destroy()` when discarded); on WebGL 2 and software it returns
-   * `{ rgba, width, height }` drawn in software, so keep it small there. Null when nothing was drawn.
-   * After the graphics card was lost the picture is gone: draw it and set it again.
+   * Draw what `camera` sees into a texture (single-target or multi-attachment MRT `colorAttachments[]`).
    */
-  renderToTexture(camera: CameraPose, opts: RenderToTextureOptions & { gpuTexture: true }): GpuRenderToTextureHandle | ExternalTextureSource | null;
+  renderToTexture(camera: CameraPose, opts: RenderToTextureOptions & ({ gpuTexture: true } | { colorAttachments: readonly MrtColorAttachmentSpec[] })): GpuRenderToTextureHandle | ExternalTextureSource | null;
   renderToTexture(camera: CameraPose, opts?: RenderToTextureOptions): ExternalTextureSource | GpuRenderToTextureHandle | null;
   runGpuBenchmark(frames?: number): Promise<GpuBenchmarkResult>;
 

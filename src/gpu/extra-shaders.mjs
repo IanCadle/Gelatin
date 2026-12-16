@@ -1,12 +1,13 @@
 // @gelatin/engine/gpu/extra-shaders — Lazy-loaded Skinned, Scatter, Cluster Lights, Scatter Cull & Custom Field PBR Shaders
+import { EVAL_CLIP_WGSL, SCATTER_WGSL } from './pbr-include.mjs';
 import {
   G0_F, G0_FM, COMMON_WGSL, SHD_OPAQUE_COMMON_WGSL, MAT_UV_WGSL, PBR_GROUP0_BINDINGS_WGSL, PBR_SHADING_INCLUDE_WGSL,
-  G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS,
+  G1_I, V_COL, MESH_VSOUT, SHD_H, PBR_FS, PBR_FS_DIRECT, PBR_M_VS, PBR_MESH_WGSL,
 } from './shaders-core.mjs';
 import { extractFieldUniforms, packUniforms } from './field-uniforms.mjs';
 export { extractFieldUniforms, packUniforms };
 
-export const G1_SC = `@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;@group(1)@binding(1)var<storage,read>visibleIndices:array<u32>;`;
+export const G1_SC = `${SCATTER_WGSL}\n@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;@group(1)@binding(1)var<storage,read>visibleIndices:array<u32>;`;
 export const SKIN_G1 = `${G1_I}@group(1)@binding(1)var<storage,read>jointMatrices:array<mat4x4f>;@group(1)@binding(2)var<storage,read>morphDeltas:array<vec4f>;@group(1)@binding(3)var<uniform>u_skinMeta:SkinMetaGpu;`;
 const SKIN_BASE = `struct SkinMetaGpu{morphWeights0:vec4f,morphWeights1:vec4f,morphIndices0:vec4u,morphIndices1:vec4u,params:vec4u};struct SkG{pos:vec3f,norm:vec3f,tan:vec4f};
 fn evSkCore(pos:vec3f,nrm:vec3f,tan:vec4f,jts:vec4u,wts:vec4f,vi:u32)->SkG{var lp=pos;var ln=nrm;var lt=tan;let mc=min(u_skinMeta.params.x,8u);
@@ -20,7 +21,7 @@ export const SKIN_H = `struct VertexInSkinned{@location(0)position:vec3f,@locati
 fn evSk(v:VertexInSkinned,vi:u32)->SkG{return evSkCore(v.position,v.normal,v.tangent,v.joints,v.weights,vi);}`;
 
 export const SHADOW_SKINNED_WGSL = `${SHD_H}${SKIN_G1}${SKIN_H}@vertex fn vs_shadow_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShO(shC(wp),v.uv,n.ids.y,v.uv1);}`;
-export const SHADOW_SCATTER_WGSL = `${SHD_H}@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;${V_COL}@vertex fn vs_shadow_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->ShO{let r=scatterRecords[ii];let mid=r.packed.z>>16u;let m=materials[mid];return ShO(shC(scWp(r,uScQ(r),v.position,v.attr.z,m,u_frame)),v.uv,mid,v.uv1);}`;
+export const SHADOW_SCATTER_WGSL = `${SHD_H}${SCATTER_WGSL}@group(1)@binding(0)var<storage,read>scatterRecords:array<CompactScatterRecord>;${V_COL}@vertex fn vs_shadow_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->ShO{let r=scatterRecords[ii];let mid=r.packed.z>>16u;let m=materials[mid];return ShO(shC(scWp(r,uScQ(r),v.position,v.attr.z,m,u_frame)),v.uv,mid,v.uv1);}`;
 export const SHADOW_SCATTER_RANGE_WGSL = SHADOW_SCATTER_WGSL
   .replace('@vertex', 'struct CU{planes:array<vec4f,6>,params:vec4u,cam:vec4f,bnd:vec4f};@group(1)@binding(1)var<uniform>u_cull:CU;@vertex')
   .replace('let mid=', 'if(u_cull.cam.w>0.0&&distance(r.posScale.xyz+qRot(uScQ(r),u_cull.bnd.xyz*abs(r.posScale.w)),u_cull.cam.xyz)>u_cull.cam.w+max(u_cull.bnd.w*abs(r.posScale.w),0.25)){return ShO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1);}let mid=');
@@ -47,7 +48,7 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
     const [rawName, spec] = entries[i];
     if (!rawName || !spec || typeof spec !== 'object') continue;
     const wgslName = String(rawName).replace(/[^A-Za-z0-9_]/g, '_');
-    const dimension = spec.dimension === '3d' || spec.dimension === 'cube' ? spec.dimension : '2d';
+    const dimension = spec.dimension === '3d' || spec.dimension === 'cube' || spec.dimension === '2d-array' ? spec.dimension : '2d';
     const sampleType = spec.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float';
     const matched = usedList.find((u) => u && u.texture === wgslName && u.sampler);
     let samplerName = String(spec.samplerName || matched?.sampler || `${wgslName}_smp`).replace(/[^A-Za-z0-9_]/g, '_');
@@ -75,11 +76,32 @@ export function buildExternalTextureBindingsWgsl(extSpecs, hasLiveUniforms = fal
   const lines = [];
   if (!hasLiveUniforms) lines.push('@group(2)@binding(0)var<uniform>u_g4f:array<vec4f,1>;');
   for (const t of extSpecs) {
-    const wgslDim = t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : 'texture_2d<f32>';
+    const wgslDim = t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : t.dimension === '2d-array' ? 'texture_2d_array<f32>' : 'texture_2d<f32>';
     lines.push(`@group(2)@binding(${t.bindingTex})var ${t.wgslName}:${wgslDim};`);
     lines.push(`@group(2)@binding(${t.bindingSmp})var ${t.samplerName}:sampler;`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+const extG2Cache = new WeakMap();
+function getFieldGroup2Layout(device, layouts, extSpecs) {
+  if (typeof layouts?.fieldGroup2 === 'function') return layouts.fieldGroup2(extSpecs);
+  if (!extSpecs?.length) return layouts.fUni;
+  let map = extG2Cache.get(layouts);
+  if (!map) extG2Cache.set(layouts, (map = new Map()));
+  const key = extSpecs.map((t) => `${t.dimension}:${t.sampleType}`).join('|');
+  let bgl = map.get(key);
+  if (!bgl) {
+    const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    bgl = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: VF, buffer: { type: 'uniform' } }, ...extSpecs.flatMap((t) => [
+        { binding: t.bindingTex, visibility: VF, texture: { sampleType: t.sampleType, viewDimension: t.dimension } },
+        { binding: t.bindingSmp, visibility: VF, sampler: { type: t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } },
+      ])],
+    });
+    map.set(key, bgl);
+  }
+  return bgl;
 }
 
 /** Build `@group(2)` bind group for a defineMaterial() with uniforms and/or external 2D/3D/cube textures. */
@@ -131,7 +153,7 @@ export function buildFieldGroup2(scene, m) {
     entries.push({ binding: t.bindingTex, resource: view ?? getFbView(t.dimension) });
     entries.push({ binding: t.bindingSmp, resource: sampler });
   }
-  return d.createBindGroup({ layout: scene.layouts.fieldGroup2(specs), entries });
+  return d.createBindGroup({ layout: getFieldGroup2Layout(d, scene.layouts, specs), entries });
 }
 
 export const PBR_MESH_SKINNED_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}${SKIN_G1}${SKIN_H}${PBR_FS}${PBR_SK_VS}`;
@@ -324,12 +346,270 @@ let bv=u.bnd.xyz*sc;let qt=2.0*cross(q.xyz,bv);let wc=r.posScale.xyz+bv+q.w*qt+c
 if(u.cam.w>0.0){let df=wc-u.cam.xyz;if(dot(df,df)>(u.cam.w+wr)*(u.cam.w+wr)){return;}}
 for(var p=0u;p<6u;p++){if(dot(u.planes[p].xyz,wc)+u.planes[p].w<-wr){return;}}vi[atomicAdd(&da[1],1u)]=ix;}`;
 
-export const PICK_HDR = `${COMMON_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(5)var<storage,read>matExt:array<vec4f>;`;
-export const PICK_TAIL = `struct PO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32,@location(1)uv:vec2f,@location(2)@interpolate(flat)mid:u32,@location(3)vColA:f32,@location(4)uv1:vec2f};
+export const PICK_HDR = `${COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(5)var<storage,read>matExt:array<vec4f>;`;
+export const PICK_TAIL = `struct PO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32,@location(1)uv:vec2f,@location(2)@interpolate(flat)mid:u32,@location(3)vColA:f32,@location(4)uv1:vec2f,@location(5)wp:vec3f};
 ${MAT_UV_WGSL}
-@fragment fn fs_pick(i:PO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}
-@fragment fn fs_pick_cutout(i:PO)->@location(0)vec4u{let m=materials[i.mid];let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=matUv(slotPick(i.uv,i.uv1,i.mid,0u),max(m.texMapping.y,0.001),i.mid,0.0);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op*i.vColA<c){discard;}}return vec4u(i.pid,0u,0u,1u);}`;
+@fragment fn fs_pick(i:PO)->@location(0)vec4u{let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}return vec4u(i.pid,0u,0u,1u);}
+@fragment fn fs_pick_cutout(i:PO)->@location(0)vec4u{let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=matUv(slotPick(i.uv,i.uv1,i.mid,0u),max(m.texMapping.y,0.001),i.mid,0.0);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op*i.vColA<c){discard;}}return vec4u(i.pid,0u,0u,1u);}`;
 
-export const PICK_MESH_WGSL = `${PICK_HDR}${G1_I}${V_COL}${PICK_TAIL}@vertex fn vs_pick_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1);}let m=materials[n.ids.y];return PO(u_frame.viewProj*vec4f(wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame),1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1);}`;
-export const PICK_SKINNED_WGSL = `${PICK_HDR}${SKIN_G1}${SKIN_H}${PICK_TAIL}@vertex fn vs_pick_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1);}let m=materials[n.ids.y];let sg=evSk(v,vi);return PO(u_frame.viewProj*vec4f(wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame),1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1);}`;
-export const PICK_SCATTER_WGSL = `${PICK_HDR}${G1_SC}${V_COL}${PICK_TAIL}@vertex fn vs_pick_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let mid=r.packed.z>>16u;return PO(u_frame.viewProj*vec4f(scWp(r,uScQ(r),v.position,v.attr.z,materials[mid],u_frame),1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,v.vCol.a,v.uv1);}`;
+export const PICK_MESH_WGSL = `${PICK_HDR}${G1_I}${V_COL}${PICK_TAIL}@vertex fn vs_pick_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
+export const PICK_SKINNED_WGSL = `${PICK_HDR}${SKIN_G1}${SKIN_H}${PICK_TAIL}@vertex fn vs_pick_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->PO{let n=instances[ii];if((n.ids.z&1u)==0u){return PO(vec4f(2.0,2.0,2.0,1.0),0u,v.uv,0u,0.0,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),n.ids.w,v.uv,n.ids.y,v.vCol.a,v.uv1,wp);}`;
+export const PICK_SCATTER_WGSL = `${PICK_HDR}${G1_SC}${V_COL}${PICK_TAIL}@vertex fn vs_pick_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->PO{let ri=visibleIndices[ii];let r=scatterRecords[ri];let mid=r.packed.z>>16u;let wp=scWp(r,uScQ(r),v.position,v.attr.z,materials[mid],u_frame);return PO(u_frame.viewProj*vec4f(wp,1.0),(r.packed.z&65535u)+1048576u+(ri&65535u),v.uv,mid,v.vCol.a,v.uv1,wp);}`;
+
+// Clip-aware shadow shaders: used lazily ONLY when scene or material clip planes are active so sunlight enters cross-sections!
+const SHD_CLIP_H = `${COMMON_WGSL}${EVAL_CLIP_WGSL}${G0_FM}@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var<uniform>u_cascade:vec4u;@group(0)@binding(5)var<uniform>localShadowMats:array<mat4x4f,12>;@group(0)@binding(6)var extAlbedoTex:texture_2d_array<f32>;@group(0)@binding(7)var<storage,read>matExt:array<vec4f>;
+struct ShCO{@builtin(position)clip:vec4f,@location(0)uv:vec2f,@location(1)@interpolate(flat)mid:u32,@location(2)uv1:vec2f,@location(3)wp:vec3f};
+fn shC(wp:vec3f)->vec4f{if(u_cascade.x==0u){return u_frame.shadowViewProj0*vec4f(wp,1.0);}if(u_cascade.x==1u){return u_frame.shadowViewProj1*vec4f(wp,1.0);}return localShadowMats[min(u_cascade.x-2u,11u)]*vec4f(wp,1.0);}
+${MAT_UV_WGSL}
+@fragment fn fs_shadow_clip(i:ShCO){let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}}
+@fragment fn fs_shadow_clip_cutout(i:ShCO){let m=materials[i.mid];if(evalClip(i.wp,u32(round(max(m.windFlags.z,0.0))),u_frame)){discard;}let c=m.optics.w;if(c>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let l=i32(round(m.texMapping.x));var ta=1.0;if(l>=0){let uv=matUv(slotPick(i.uv,i.uv1,i.mid,0u),max(m.texMapping.y,0.001),i.mid,0.0);if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,l,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,l,0.0).a;}}if(ta*op<c){discard;}}}`;
+
+export const SHADOW_CLIP_WGSL = `${SHD_CLIP_H}${G1_I}${V_COL}@vertex fn vs_shadow_clip(v:VertexInCol,@builtin(instance_index)ii:u32)->ShCO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShCO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShCO(shC(wp),v.uv,n.ids.y,v.uv1,wp);}`;
+export const SHADOW_SKINNED_CLIP_WGSL = `${SHD_CLIP_H}${SKIN_G1}${SKIN_H}@vertex fn vs_shadow_clip_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->ShCO{let n=instances[ii];if((n.ids.z&1u)==0u){return ShCO(vec4f(2.0,2.0,2.0,1.0),v.uv,0u,v.uv1,vec3f(0.0));}let m=materials[n.ids.y];let sg=evSk(v,vi);let wp=wSway(xPos(n,sg.pos),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.001,u_frame);return ShCO(shC(wp),v.uv,n.ids.y,v.uv1,wp);}`;
+
+// WebGPU 1.0 depth-only 1x copy (avoids illegal copyTextureToTexture on depth24plus-stencil8) & sparse MSAA stencil bit-plane resolve.
+export const DEPTH_COPY_1X_WGSL = `@group(0)@binding(0)var srcDepth:texture_depth_2d;
+@vertex fn vs_depth_copy_1x(@builtin(vertex_index)v:u32)->@builtin(position)vec4f{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return vec4f(p,0.0,1.0);}
+@fragment fn fs_depth_copy_1x(@builtin(position)p:vec4f)->@builtin(frag_depth)f32{let sz=vec2i(textureDimensions(srcDepth));return textureLoad(srcDepth,clamp(vec2i(p.xy),vec2i(0),sz-vec2i(1)),0);}`;
+
+export const STENCIL_BIT_RESOLVE_WGSL = `override STENCIL_BIT:u32=1u;
+@group(0)@binding(0)var srcStencil:texture_multisampled_2d<u32>;
+@vertex fn vs_stencil_bit(@builtin(vertex_index)v:u32)->@builtin(position)vec4f{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return vec4f(p,0.0,1.0);}
+@fragment fn fs_stencil_bit(@builtin(position)p:vec4f){let sz=vec2i(textureDimensions(srcStencil));let s=textureLoad(srcStencil,clamp(vec2i(p.xy),vec2i(0),sz-vec2i(1)),0).x;if((s&STENCIL_BIT)==0u){discard;}}`;
+
+// Multi-Attachment MRT PBR shader generator for offscreen renderToTexture({ colorAttachments: [...] }).
+const MRT_OUT_EXPR = /* @__PURE__ */ Object.freeze({
+  beauty: ['vec4f', 'vec4f(res.rgb,1.0)'],
+  normal: ['vec4f', 'vec4f(N*0.5+0.5,rg)'],
+  albedo: ['vec4f', 'vec4f(al,ao)'],
+  roughness: ['vec4f', 'vec4f(rg,mt,ao,1.0)'],
+  depth: ['vec4f', 'vec4f(rzLin(i.clip.z,u_frame.camRightNear.w,u_frame.camUpFar.w),i.clip.z,f32(i.pickId),1.0)'],
+  pickId: ['vec4u', 'vec4u(i.pickId,0u,0u,1u)'],
+});
+
+export function buildPbrMrtWgsl(semantics = ['beauty', 'normal', 'albedo', 'depth']) {
+  const list = Array.isArray(semantics) && semantics.length ? semantics : ['beauty'];
+  const fields = list.map((s, k) => `@location(${k})o${k}:${(MRT_OUT_EXPR[s] ?? MRT_OUT_EXPR.beauty)[0]}`).join(',');
+  const vals = list.map((s) => (MRT_OUT_EXPR[s] ?? MRT_OUT_EXPR.beauty)[1]).join(',');
+  return `${PBR_SHADING_INCLUDE_WGSL}${EVAL_CLIP_WGSL}${MESH_VSOUT}${G1_I}${PBR_M_VS}
+struct MrtOut{${fields}};
+fn evalMrtCore(i:MeshVsOut,ff:bool,holes:bool)->MrtOut{
+let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);
+let m=materials[i.materialId];let xF=u32(round(max(m.windFlags.z,0.0)));let mf=u32(round(max(m.windFlags.w,0.0)));
+let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=Ng0*fs;
+let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);
+let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&li>=0;let lu=u32(max(li,0));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
+let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let us=max(m.texMapping.y,0.001);let ns=m.texMapping.w;
+var ta=vec4f(1.0);var to=vec4f(1.0);var N=Ng;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var hasVT=false;
+if(G4_KHR_EXT&&dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-Ng0*dot(i.worldTan.xyz,Ng0),vec3f(1.0,0.0,0.0))*fs;vB=cross(Ng0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);}
+if(ht){
+  let gx=matSlotUvD(ux,us,i.materialId,0u);let gy=matSlotUvD(uy,us,i.materialId,0u);
+  let uv0=matSlotUv(slotPick(i.uv,i.uv1,i.materialId,0u),us,i.materialId,0u,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));
+  ta=select(textureSampleGrad(albedoTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extAlbedoTex,texSampler,uv0,lu,gx,gy),uExt);
+  if((mf&128u)==0u){to=select(textureSampleGrad(ormTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extOrmTex,texSampler,uv0,lu,gx,gy),uExt);}
+  if((mf&64u)==0u){let nxy=select(textureSampleGrad(normalTex,texSampler,uv0,lu,gx,gy),textureSampleGrad(extNormalTex,texSampler,uv0,lu,gx,gy),uExt).xy;let rn=recN(nxy);var tbn=cotF(Ng,dx,dy,gx,gy);if(G4_KHR_EXT&&hasVT){tbn=mat3x3f(vT,vB,Ng);}N=safeNormalize(tbn*vec3f(rn.xy*ns,max(rn.z,0.05)),Ng);}
+}
+if(evalClip(i.worldPos,xF,u_frame)){discard;}
+if(holes&&m.optics.w>0.001&&clamp(ta.a*op*i.vCol.a,0.0,1.0)<m.optics.w){discard;}
+let useBvl=(xF&4u)!=0u;
+var al=m.baseColorRough.rgb*ta.rgb*select(i.vCol.rgb,vec3f(1.0),useBvl);
+var rg=clamp(m.baseColorRough.w*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);
+let mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.metalClearcoat.x>0.5),to.b,ex&&ht),0.0,1.0);
+let cv=clamp(i.attr.y,0.05,1.0);let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
+var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
+let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
+let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,m.metalClearcoat.y,clamp(m.metalClearcoat.z,0.03,0.95),ao,em,vT,vB,hasVT,vec3f(1.0,0.5,1.0));
+return MrtOut(${vals});}
+@fragment fn fs_pbr_mrt(i:MeshVsOut,@builtin(front_facing)ff:bool)->MrtOut{return evalMrtCore(i,ff,false);}
+@fragment fn fs_pbr_mrt_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->MrtOut{return evalMrtCore(i,ff,true);}`;
+}
+
+export const PBR_MRT_WGSL = /* @__PURE__ */ buildPbrMrtWgsl(['beauty', 'normal', 'albedo', 'depth']);
+
+/** Let the material shader read its uniforms from a buffer, 16 bytes each, instead of the defaults written into it. */
+export function withLiveUniforms(wgsl, fields) {
+  if (!fields.length) return wgsl;
+  const read = { f32: '.x', vec2: '.xy', vec3: '.xyz', vec4: '', bool: '.x>0.5' };
+  return `${wgsl.replace(/\bfn\s+g4_default_uniforms\b/, 'fn g4_declared_uniforms')}
+@group(2)@binding(0)var<uniform>u_g4f:array<vec4f,${fields.length}>;
+fn g4_default_uniforms()->G4FieldUniforms{return G4FieldUniforms(${fields.map((f, k) => `u_g4f[${k}]${read[f.type]}`).join(',')});}`;
+}
+
+const VB_SKIN = /* @__PURE__ */ Object.freeze({
+  arrayStride: 24, stepMode: 'vertex',
+  attributes: [{ shaderLocation: 4, offset: 0, format: 'uint16x4' }, { shaderLocation: 5, offset: 8, format: 'float32x4' }],
+});
+const makeExtraEnv = ({ mod, pl, b, vbStd, colorUv, depthFormat, BLEND }) => ({
+  cp: (layout, code, entryPoint) => () => ({ _c: 1, layout, compute: { module: mod(code), entryPoint } }),
+  vb1: [vbStd], vbSC: [vbStd, VB_SKIN, colorUv(6)],
+  plShS: pl(b.sh, b.ms), plShSc: pl(b.sh, b.ss), plPS: pl(b.mainScene, b.ms), plPSc: pl(b.mainScene, b.sc),
+  plCl: pl(b.cl), plPk: pl(b.pk, b.mi), plPkS: pl(b.pk, b.ms), plPkSc: pl(b.pk, b.sc),
+  dsM32: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater-equal' },
+  dsR: { format: depthFormat, depthWriteEnabled: false, depthCompare: 'greater-equal' },
+  dsA: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+  hdrBl: [{ format: 'rgba16float', blend: BLEND.alpha }], pkT: [{ format: 'r32uint' }],
+});
+
+export function registerPostDescribed(described, m, args) {
+  if (described.comp) return;
+  const { rp, pl, b, swapT } = args, { cp, dsA } = makeExtraEnv(args);
+  Object.assign(described, {
+    dRes: rp(pl(b.dr), m.DEPTH_RESOLVE_WGSL, 'vs_resolve_depth', 'fs_resolve_depth', { t: [], ds: dsA }),
+    comp: rp(pl(b.cp), m.COMPOSITE_AGX_WGSL, 'vs_post', 'fs_composite', { t: swapT }),
+    ssContact: rp(pl(b.cs), m.SS_CONTACT_SHADOW_WGSL, 'vs_post', 'fs_contact_shadow', { t: [{ format: 'r8unorm' }] }),
+    sGen: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen'),
+    sBlr: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur'),
+    sGenR8: rp(pl(b.sg), m.SSAO_GEN_WGSL, 'vs_post', 'fs_ssao_gen_r8', { t: [{ format: 'r8unorm' }] }),
+    sBlrR8: rp(pl(b.sb), m.SSAO_BLUR_WGSL, 'vs_post', 'fs_ssao_blur_r8', { t: [{ format: 'r8unorm' }] }),
+    ssr: rp(pl(b.ssr), m.SSR_WGSL, 'vs_post', 'fs_ssr'),
+    ssrBlr: rp(pl(b.sb), m.SSR_BLUR_WGSL, 'vs_post', 'fs_ssr_blur'),
+    taa: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa'),
+    taaComp: rp(pl(b.taa), m.TAA_WGSL, 'vs_post', 'fs_taa_composite', { t: [{ format: 'rgba16float' }, { format: swapT[0].format }] }),
+    bCsDn: cp(pl(b.blDn), m.BLOOM_WGSL, 'cs_bloom_down'),
+    bCsUp: cp(pl(b.blUp), m.BLOOM_UP_WGSL, 'cs_bloom_up'),
+  });
+}
+
+export function registerTransDescribed(described, m, args) {
+  if (described.w) return;
+  const { rp, pl, b, plP, vbC, dsM, BLEND } = args, { vb1, vbSC, dsR, hdrBl } = makeExtraEnv(args);
+  const plTr = pl(b.tr, b.mi), plWater = pl(b.tr, b.mi, b.water), plTrS = pl(b.tr, b.ms);
+  const hdrPre = [{ format: 'rgba16float', blend: BLEND.premultiplied }];
+  const addB = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+  const revB = { color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+  Object.assign(described, {
+    w: rp(plWater, m.WATER_WGSL, 'vs_water', 'fs_water', { vb: vb1, ds: dsM, m: 0 }),
+    gB: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+    gBCW: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_back', { vb: vbC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+    gF: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ds: dsR, m: 0 }),
+    gFCW: rp(plTr, m.GLASS_WGSL, 'vs_glass', 'fs_glass_front', { vb: vbC, c: 'back', ff: 'cw', ds: dsR, m: 0 }),
+    gSB: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+    gSBCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_back', { vb: vbSC, c: 'front', ff: 'cw', t: [{ format: 'rgba16float', blend: addB }], ds: dsR, m: 0 }),
+    gSF: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ds: dsR, m: 0 }),
+    gSFCW: rp(plTrS, m.GLASS_SKINNED_WGSL, 'vs_glass_skinned', 'fs_glass_front', { vb: vbSC, c: 'back', ff: 'cw', ds: dsR, m: 0 }),
+    wboit: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
+    wboitCW: rp(plP, m.WBOIT_ACCUM_WGSL, 'vs_pbr_mesh', 'fs_wboit_accum', { vb: vbC, ff: 'cw', t: [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], ds: dsR, m: 0 }),
+    wboitRes: rp(pl(b.wboitRes), m.WBOIT_RESOLVE_WGSL, 'vs_post', 'fs_wboit_resolve', { t: hdrBl }),
+    shCatch: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', t: hdrPre, ds: dsR, m: 0 }),
+    shCatchCW: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, c: 'back', ff: 'cw', t: hdrPre, ds: dsR, m: 0 }),
+    shCatchDS: rp(plP, m.SHADOW_CATCHER_WGSL, 'vs_pbr_mesh', 'fs_shadow_catcher', { vb: vbC, t: hdrPre, ds: dsR, m: 0 }),
+  });
+}
+
+/** Register lazy skinned, scatter, transparent-blend, clip-shadow, depth-copy, pick & compute pipeline descriptors (moved from eager pipelines.mjs). */
+export function registerExtraDescribed(described, args) {
+  if (described.pSO) return;
+  const { rp, pl, b, plSh, plP, vbC, dsSh, dsM, swapT } = args;
+  const { cp, vbSC, plShS, plShSc, plPS, plPSc, plCl, plPk, plPkS, plPkSc, dsM32, dsR, dsA, hdrBl, pkT } = makeExtraEnv(args);
+  Object.assign(described, {
+    pTr: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', t: hdrBl, ds: dsR, m: 0 }),
+    pTrCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+    pTrDS: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, t: hdrBl, ds: dsR, m: 0 }),
+    pTrDSCW: rp(plP, PBR_MESH_WGSL, 'vs_pbr_mesh', 'fs_pbr_blend', { vb: vbC, ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+    shSO: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ds: dsSh }),
+    shSOCW: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, c: 'back', ff: 'cw', ds: dsSh }),
+    shSC: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', 'fs_shadow_cutout', { vb: vbSC, t: [], ds: dsSh }),
+    shSD: rp(plShS, SHADOW_SKINNED_WGSL, 'vs_shadow_mesh_skinned', null, { vb: vbSC, ds: dsSh }),
+    shOClip: rp(plSh, SHADOW_CLIP_WGSL, 'vs_shadow_clip', 'fs_shadow_clip', { vb: vbC, c: 'back', t: [], ds: dsSh }),
+    shOCWClip: rp(plSh, SHADOW_CLIP_WGSL, 'vs_shadow_clip', 'fs_shadow_clip', { vb: vbC, c: 'back', ff: 'cw', t: [], ds: dsSh }),
+    shCClip: rp(plSh, SHADOW_CLIP_WGSL, 'vs_shadow_clip', 'fs_shadow_clip_cutout', { vb: vbC, t: [], ds: dsSh }),
+    shDClip: rp(plSh, SHADOW_CLIP_WGSL, 'vs_shadow_clip', 'fs_shadow_clip', { vb: vbC, t: [], ds: dsSh }),
+    shSOClip: rp(plShS, SHADOW_SKINNED_CLIP_WGSL, 'vs_shadow_clip_skinned', 'fs_shadow_clip', { vb: vbSC, c: 'back', t: [], ds: dsSh }),
+    shSOCWClip: rp(plShS, SHADOW_SKINNED_CLIP_WGSL, 'vs_shadow_clip_skinned', 'fs_shadow_clip', { vb: vbSC, c: 'back', ff: 'cw', t: [], ds: dsSh }),
+    shSCClip: rp(plShS, SHADOW_SKINNED_CLIP_WGSL, 'vs_shadow_clip_skinned', 'fs_shadow_clip_cutout', { vb: vbSC, t: [], ds: dsSh }),
+    shSDClip: rp(plShS, SHADOW_SKINNED_CLIP_WGSL, 'vs_shadow_clip_skinned', 'fs_shadow_clip', { vb: vbSC, t: [], ds: dsSh }),
+    dCopy1x: rp(pl(b.dCopy), DEPTH_COPY_1X_WGSL, 'vs_depth_copy_1x', 'fs_depth_copy_1x', { t: [], ds: dsA }),
+    dCopyToTd: rp(pl(b.dCopy), DEPTH_COPY_1X_WGSL, 'vs_depth_copy_1x', 'fs_depth_copy_1x', { t: [], ds: { format: 'depth24plus-stencil8', depthWriteEnabled: true, depthCompare: 'always' } }),
+    shScO: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, c: 'back', ds: dsSh }),
+    shScC: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', 'fs_shadow_cutout', { vb: vbC, t: [], ds: dsSh }),
+    shScD: rp(plShSc, SHADOW_SCATTER_RANGE_WGSL, 'vs_shadow_scatter', null, { vb: vbC, ds: dsSh }),
+    pSO: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ds: dsM, m: 1 }),
+    pSOCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
+    pSC: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ds: dsM, m: 1 }),
+    pSD: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ds: dsM, m: 1 }),
+    pSCCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_cutout', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+    pSDCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr', { vb: vbSC, ff: 'cw', ds: dsM, m: 1 }),
+    pSTr: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', t: hdrBl, ds: dsR, m: 0 }),
+    pSTrCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, c: 'back', ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+    pSTrDS: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, t: hdrBl, ds: dsR, m: 0 }),
+    pSTrDSCW: rp(plPS, PBR_MESH_SKINNED_WGSL, 'vs_pbr_mesh_skinned', 'fs_pbr_blend', { vb: vbSC, ff: 'cw', t: hdrBl, ds: dsR, m: 0 }),
+    pScO: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, c: 'back', ds: dsM, m: 1 }),
+    pScC: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout', { vb: vbC, ds: dsM, m: 1 }),
+    pScD: rp(plPSc, PBR_SCATTER_WGSL, 'vs_pbr_scatter', 'fs_pbr', { vb: vbC, ds: dsM, m: 1 }),
+    pScODirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, c: 'back', t: swapT, ds: dsM, m: 1 }),
+    pScCDirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_cutout_direct', { vb: vbC, t: swapT, ds: dsM, m: 2 }),
+    pScDDirect: rp(plPSc, PBR_SCATTER_DIRECT_WGSL, 'vs_pbr_scatter', 'fs_pbr_direct', { vb: vbC, t: swapT, ds: dsM, m: 1 }),
+    cull: cp(plCl, CULL_COMPUTE_WGSL, 'cs_cull_scatter'),
+    cl: cp(plCl, CLUSTER_LIGHTS_WGSL, 'cs_cluster_lights'),
+    tileLights: cp(pl(b.tileL), ZBIN_TILE_LIGHTS_WGSL, 'cs_tile_light_masks'),
+    zPreO: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ds: dsM, m: 1 }),
+    zPreOCW: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, c: 'back', ff: 'cw', ds: dsM, m: 1 }),
+    zPreD: rp(plP, DEPTH_PREPASS_WGSL, 'vs_depth_prepass', null, { vb: vbC, ds: dsM, m: 1 }),
+    pk: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM32 }),
+    pkCW: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick', { vb: vbC, c: 'back', ff: 'cw', t: pkT, ds: dsM32 }),
+    pkC: rp(plPk, PICK_MESH_WGSL, 'vs_pick_mesh', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM32 }),
+    pkS: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', t: pkT, ds: dsM32 }),
+    pkSCW: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick', { vb: vbSC, c: 'back', ff: 'cw', t: pkT, ds: dsM32 }),
+    pkSC: rp(plPkS, PICK_SKINNED_WGSL, 'vs_pick_mesh_skinned', 'fs_pick_cutout', { vb: vbSC, t: pkT, ds: dsM32 }),
+    pkScO: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick', { vb: vbC, c: 'back', t: pkT, ds: dsM32 }),
+    pkScC: rp(plPkSc, PICK_SCATTER_WGSL, 'vs_pick_scatter', 'fs_pick_cutout', { vb: vbC, t: pkT, ds: dsM32 }),
+  });
+}
+
+/** Lazy 1-bit stencil resolve pipeline builder for 4x MSAA rt.dStencilV -> 1x rt.td. */
+export function getStencilResolveBitPipe(pipes, bit) {
+  const b = bit & 7;
+  if (pipes._stBitPipes[b]) return pipes._stBitPipes[b];
+  const m = pipes._mod(STENCIL_BIT_RESOLVE_WGSL);
+  const mask = 1 << b;
+  const face = { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
+  return (pipes._stBitPipes[b] = pipes.device.createRenderPipeline({
+    layout: pipes.device.createPipelineLayout({ bindGroupLayouts: [pipes.layouts.stRes] }),
+    vertex: { module: m, entryPoint: 'vs_stencil_bit' },
+    fragment: { module: m, entryPoint: 'fs_stencil_bit', targets: [], constants: { STENCIL_BIT: mask } },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus-stencil8', depthWriteEnabled: false, depthCompare: 'always', stencilFront: face, stencilBack: face, stencilWriteMask: mask },
+  }));
+}
+
+/** Build custom defineMaterial() field pipeline variants inside lazy extra-shaders.mjs (saves eager /gpu Brotli). */
+export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiWgsl, patchCrowdSkinWgsl, shaderProblem) {
+  const d = pipes.device, l = pipes.layouts;
+  const variants = [
+    ['opaque', 'fs_pbr', { format: 'rgba16float' }, true, 'back', pipes.msaa],
+    ['cutout', 'fs_pbr', { format: 'rgba16float' }, true, 'none', pipes.msaa],
+    ['blend', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'back', 1],
+    ['blendDS', 'fs_pbr_blend', { format: 'rgba16float', blend: BLEND.alpha }, false, 'none', 1],
+  ];
+  const fields = extractFieldUniforms(graph);
+  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16);
+  const group2Layout = fields.length || extTextures.length ? getFieldGroup2Layout(d, l, extTextures) : null;
+  made.group2Layout = group2Layout;
+  made.extTextures = extTextures;
+  d.pushErrorScope?.('validation');
+  const code = injectDdgiWgsl(patchCrowdSkinWgsl(buildCustomFieldPbrWgsl(withLiveUniforms(graph.wgsl, fields), mode, {
+    ast: graph.ast,
+    hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
+    heightGradFn: graph.heightGradFn,
+    displacementSpace: graph.vertexCompiled?.displacementSpace,
+    extTextures,
+  })), pipes.ddgiWgsl);
+  const module = d.createShaderModule({ code });
+  const layout = d.createPipelineLayout({ bindGroupLayouts: [l.mainScene, { mesh: l.mi, skinned: l.ms, scatter: l.sc }[mode], ...(group2Layout ? [group2Layout] : [])] });
+  const like = pipes.described[{ mesh: 'pO', skinned: 'pSO', scatter: 'pScO' }[mode]];
+  for (const [variant, entryPoint, target, depthWriteEnabled, cullMode, sampleCount] of variants) {
+    for (const [suffix, frontFace] of [['', 'ccw'], ['CW', 'cw']]) {
+      const k = made.name(variant + suffix);
+      pipes.described[k] = Object.assign((overrideMod = null) => {
+        const base = like(), m = overrideMod ?? module;
+        return {
+          ...base, layout, vertex: { ...base.vertex, module: m }, fragment: { module: m, entryPoint, targets: [target] },
+          primitive: { topology: 'triangle-list', cullMode, frontFace },
+          depthStencil: { ...base.depthStencil, depthWriteEnabled },
+          multisample: { count: sampleCount },
+        };
+      }, { fs: entryPoint, code });
+    }
+  }
+  return shaderProblem(d, module).then((why) => { if (why) made.fail(why); });
+}

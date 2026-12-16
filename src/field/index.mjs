@@ -723,7 +723,7 @@ function normalizeDefineTextures(rawTex) {
     if (!s || typeof s !== 'object') continue;
     out[k] = {
       ...s,
-      dimension: s.dimension === '3d' || s.dimension === 'cube' ? s.dimension : '2d',
+      dimension: s.dimension === '3d' || s.dimension === 'cube' || s.dimension === '2d-array' ? s.dimension : '2d',
       sampleType: s.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float',
     };
   }

@@ -37,7 +37,7 @@ export class Phase3Extension {
     this._preSkinMotionReq = false;
     this._prevInstanceBuf = null;
     this._prevInstanceBytes = 0;
-    this.stats = { decals: 0, areaLights: 0, xegtao: 0, froxelFog: 0, taau: 0, dof: 0, style: 0, autoExposure: 0, motion: 0 };
+    this.stats = { decals: 0, areaLights: 0, reflectionProbes: 0, xegtao: 0, froxelFog: 0, taau: 0, dof: 0, style: 0, autoExposure: 0, motion: 0 };
   }
 
   get hasPostEffects() {
@@ -58,6 +58,7 @@ export class Phase3Extension {
       || this.state.froxelFog
       || this.state.decals?.count
       || this.state.areaLights?.count
+      || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style,
     );
@@ -66,6 +67,7 @@ export class Phase3Extension {
   get needsOpaqueColor() {
     return Boolean(
       this.state.areaLights?.count
+      || this.state.reflectionProbes?.pool?.count
       || (this.state.xegtao && !this.state.xegtao.aoOnly),
     );
   }
@@ -92,6 +94,7 @@ export class Phase3Extension {
       || this.state.froxelFog
       || this.state.decals?.count
       || this.state.areaLights?.count
+      || this.state.reflectionProbes?.pool?.count
       || this.state.dof?.enabled
       || this.state.style
       || this.state.autoExposure?.isEnabled?.(),
@@ -280,16 +283,57 @@ export class Phase3Extension {
 
     if (name === 'reflectionProbes') {
       const list = Array.isArray(arg) ? arg : (Array.isArray(arg?.items) ? arg.items : []);
-      if (!list.length) { this.state.reflectionProbes?.destroy?.(); this.state.reflectionProbes = null; return null; }
-      const { LocalProbePool } = await import('./ssr-probes.mjs');
+      if (!list.length) {
+        this.state.reflectionProbes?.destroy?.();
+        this.state.reflectionProbes = null;
+        this._updateNeedsHdr();
+        this.host.onExtTargetsChanged?.(false);
+        return null;
+      }
+      const [{ LocalProbePool, LocalProbeCompositePass }, { bakeReflectionProbesOp }] = await Promise.all([
+        import('./ssr-probes.mjs'),
+        import('./cubemap-probes.mjs'),
+      ]);
       if (this.host.getDevice() !== device) return null;
       this.state.reflectionProbes?.destroy?.();
-      const pool = new LocalProbePool();
-      for (const p of list) pool.addProbe(p);
+      const pool = new LocalProbePool({ maxProbes: Math.max(64, list.length) });
+      const descs = new Map();
+      list.forEach((p, idx) => {
+        const id = String(p.id ?? `probe_${idx}`);
+        pool.addProbe({
+          id,
+          center: p.center ?? [0, 0, 0],
+          boxMin: p.boxMin ?? [-5, -5, -5],
+          boxMax: p.boxMax ?? [5, 5, 5],
+          priority: p.priority ?? 0,
+          blendDistance: p.blendDistance ?? 1.0,
+          layerIndex: idx,
+          intensity: p.intensity ?? 1.0,
+        });
+        descs.set(id, { ...p, id });
+      });
+      const pass = new LocalProbeCompositePass(device, typeof arg === 'object' && !Array.isArray(arg) ? arg : {});
+      pass.ensureAtlas(list.length);
       pool.upload(device);
-      this.state.reflectionProbes = pool;
+      const state = {
+        pool,
+        pass,
+        descs,
+        get count() { return pool.count; },
+        get probes() { return pool.probes; },
+        listProbes: () => pool.listProbes(),
+        selectProbes: (pos, maxCount) => pool.selectProbes(pos, maxCount),
+        destroy() { pool.destroy(); pass.destroy(); descs.clear(); },
+      };
+      this.state.reflectionProbes = state;
+      const renderer = this.host.getRenderer?.();
+      if (renderer?.initialized && !renderer.disposed && !renderer.deviceLost) {
+        await bakeReflectionProbesOp(renderer, state, null);
+      }
+      this._updateNeedsHdr();
+      this.host.onExtTargetsChanged?.(true);
       this.host.onNeedsFrame();
-      return pool;
+      return state;
     }
 
     if (name === 'style') {
@@ -408,6 +452,21 @@ export class Phase3Extension {
     if (this.state.areaLights?.count && opaqueView) {
       const n = this.state.areaLights.encode(enc, { frameBuf: r._frameBuffer, depthView, opaqueView, targetView, width, height, drsW, drsH, rteOrigin: r._rteOrigin });
       if (n > 0) { calls += n; this.stats.areaLights++; }
+    }
+    if (this.state.reflectionProbes?.pool?.count && opaqueView) {
+      const n = this.state.reflectionProbes.pass.encode(enc, {
+        frameBuf: r._frameBuffer,
+        depthView,
+        opaqueView,
+        targetView,
+        probePool: this.state.reflectionProbes.pool,
+        width,
+        height,
+        drsW,
+        drsH,
+        rteOrigin: r._rteOrigin,
+      });
+      if (n > 0) { calls += n; this.stats.reflectionProbes++; }
     }
     return calls;
   }

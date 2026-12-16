@@ -113,6 +113,8 @@ export class LiveScene {
   removed(_r) { return false; }
   visibilityChanged(_r, _visible) { return false; }
   updateGeometryInPlace(_r, _source) { return false; }
+  beforeVerticesMutated(_e, _start, _count, _hasPos, _opts) {}
+  verticesUpdated(_e, _start, _count, _mask) {}
   closeGeometry(_mesh) {}
   closeScatter(_s) {}
   /** `s` is one layer, or undefined when all were read again. */
@@ -134,7 +136,7 @@ export class LiveScene {
     e.targets = m.morphTargets ?? [];
     e.deforms = Boolean(m.joints || e.targets.length);
     // All meshes share one buffer on the graphics card, so a wrong index would draw a corner of another mesh.
-    const n = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
+    const n = e.vertices = m.vertexCount ?? Math.floor(m.positions.length / 3), ix = m.indices, count = m.indexCount ?? ix?.length ?? 0;
     let top = 0;
     for (let k = 0; k < count; k++) if (ix[k] > top) top = ix[k];
     if (top >= n && count) refuse(`A mesh with ${n} vertices uses vertex ${top}, so parts of it are drawn wrong. Indices go from 0 to ${n - 1}.`);

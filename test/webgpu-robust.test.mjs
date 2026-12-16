@@ -295,7 +295,9 @@ test('a material that cannot be drawn as asked says so', async () => {
   r.addObject({ id: 'wire', mesh: { ...BALL, topology: 'line-list' }, material: { ...field, id: 'f' } }); frame(r);
   warned(/"wire": lines and points cannot be drawn with a defineMaterial/);
   r.addObject({ id: 'faint', mesh: { ...BALL, topology: 'line-list' }, material: { id: 'g', opacity: 0.3 } }); frame(r);
-  warned(/"faint": lines and points are always drawn solid/);
+  assert.equal(said.some((w) => /"faint": lines and points are always drawn solid/.test(w)), false, 'translucent lines are now natively supported');
+  r.addObject({ id: 'glassLine', mesh: { ...BALL, topology: 'line-list' }, material: { id: 'gl', transmission: 0.9 } }); frame(r);
+  warned(/"glassLine": lines and points are always drawn solid/);
   r.dispose();
 });
 

@@ -1,7 +1,9 @@
 // @gelatin/engine/viewer/webgl2: WebGL 2 parity renderer (normal/ORM/AO/emissive maps, 64 forward lights, lazy L2 SH + HDRI IBL,
 // auto-instancing, UBOs & WebGLSampler pool, CPU frustum culling, GL state cache, Float64 RTE, multi-view, ortho, O(1) glass AgX).
-import { AOV_MODES, applyCameraRoll, clamp, ENV_MODES, frustumFromViewProj, mat4, normalizeLight, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
+import { AOV_MODES, applyCameraRoll, clamp, ENV_MODES, frustumFromViewProj, mat4, VERTEX_STRIDE_BYTES, VERTEX_STRIDE_FLOATS, warnOnce, wornMaterial } from '../core/index.mjs';
 import { writePose } from '../gpu/live-scene.mjs';
+let glPrimMod = null;
+const loadGlPrims = () => glPrimMod ? Promise.resolve(glPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (glPrimMod = m));
 import { extractFieldUniforms, packUniforms } from '../gpu/field-uniforms.mjs';
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from '../gpu/sun-shadow.mjs';
@@ -12,11 +14,6 @@ const MAX_LT = 64, RTE_D = 256;
 const SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture'];
 const SNAMES = ['bt', 'uNormMap', 'uOrmMap', 'uAoMap', 'uEmisMap', 'uAnisoMap', 'uThickMap'];
 const UNITS = { bt: 0, sm: 1, jt: 2, bg: 3, uNormMap: 4, uOrmMap: 5, uAoMap: 6, uEmisMap: 7, uHdriMap: 8, uLocSm: 9, uAnisoMap: 10, uThickMap: 11 };
-const POINT_FACES = [
-  [[1, 0, 0], [0, -1, 0]], [[-1, 0, 0], [0, -1, 0]],
-  [[0, 1, 0], [0, 0, 1]], [[0, -1, 0], [0, 0, -1]],
-  [[0, 0, 1], [0, -1, 0]], [[0, 0, -1], [0, -1, 0]],
-];
 const SUNITS = [0, 4, 5, 6, 7, 10, 11];
 const TOPO = { 'point-list': 0, 'line-list': 1, 'line-strip': 3 };
 
@@ -156,7 +153,10 @@ if(cc>.005)o+=(hAct?hSmp(R,cr*abs(H[0].z)):mirror(R,cr,cr*cr))*envB(vec3(.04),cr
 return max(horizon(air(o+em)),vec3(0.));}
 `;
 
-const FS_PLAIN = `void main(){vec3 G0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=G0*fs;vec4 t=tex();float op=clamp(t.a*M[6].z*vc.a,0.,1.);if(M[6].w>.001&&op<M[6].w)discard;
+const FS_PLAIN = `uniform vec4 PT;
+void main(){vec3 G0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=G0*fs;vec4 t=PT.z>.5&&M[10].x>=.5?texture(bt,gl_PointCoord):tex();float op=clamp(t.a*M[6].z*vc.a,0.,1.);
+if(PT.z>.5){float d=length(gl_PointCoord*2.-1.);int sh=int(PT.y+.5);float cov=sh==2?1.:sh==1?pow(clamp(1.-smoothstep(.15,1.,d),0.,1.),2.):sh==3?(1.-smoothstep(.92,1.,d))*smoothstep(.55,.65,d):(1.-smoothstep(.9,1.,d));if(cov<.02)discard;op*=cov;}
+if(M[6].w>.001&&op<M[6].w)discard;
 uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);vec3 N=G,vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);bool hasVT=dot(wt.xyz,wt.xyz)>.25;
 if(hasVT){vT=normalize(wt.xyz-G0*dot(wt.xyz,G0))*fs;vB=cross(G0,vT)*(wt.w<0.?-1.:1.);}
 if((tm&1u)!=0u){vec2 u=muvS(1,(um&1u)!=0u);vec3 tn=texture(uNormMap,u).xyz*2.-1.;mat3 tbn=hasVT?mat3(vT,vB,G):frame(G,dFdx(wp),dFdy(wp),dFdx(u),dFdy(u));N=normalize(tbn*vec3(tn.xy*M[5].y,max(tn.z,.05)));}
@@ -236,7 +236,7 @@ if(far.x>0.&&distance(o,E[0].xyz)>far.x+max(far.y*s,.25)){gl_Position=vec4(2.,2.
 wp=(W*vec4(p,1.)).xyz;if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);`}
 gl_Position=VP*vec4(wp,1.);}`;
 
-const vs = (mode, water, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;
+const vs = (mode, water, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;uniform vec4 PT;
 layout(location=0)in vec3 ap;layout(location=1)in vec3 an;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=8)in vec4 ac;layout(location=9)in vec2 ab;layout(location=10)in vec4 atg;
 ${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i1;layout(location=6)in vec4 i2;layout(location=7)in vec2 ix;'
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;uniform float shaded;'
@@ -260,7 +260,8 @@ float ws=clamp(E[6].y/8.,.15,2.2),a=pow(ws,.85)*(1.-smoothstep(140.,420.,length(
 const vec3 wa[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(0, 3).map(glf)})`)});const vec3 wb[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(3).map(glf)})`)});
 for(int i=0;i<6;i++){vec2 d=wa[i].xy;float k=TAU/wb[i].x,e=wa[i].z*a,f=k*dot(d,q.xz)-sqrt(9.81*k)*wb[i].z*(.7+.3*ws)*TIME,s=sin(f),g=cos(f);o+=vec3(wb[i].y*e*d.x*g,e*s,wb[i].y*e*d.y*g);h+=k*e*d*g;c+=max(s,0.)*wb[i].y;}
 wp+=o;wn=normalize(vec3(-h.x,1.,-h.y));at.x=c;` : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
-gl_Position=VP*vec4(wp,1.);}`;
+gl_Position=VP*vec4(wp,1.);
+if(PT.z>.5){float psz=max(PT.x*max(aa.w,0.),1.);gl_PointSize=clamp(PT.z>1.5?psz*PT.w/max(gl_Position.w,.01):psz,1.,256.);}}`;
 
 const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + FS_WATER, glass: () => TEX + SKY + LIGHT + FS_GLASS, shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
 
@@ -321,45 +322,6 @@ function packFrame(env, cam, time, sh, rte, out) {
   out.fill(0, 64, 104);
 }
 
-function packLights(lights, rte, out, lsh, shOn) {
-  out.fill(0);
-  lsh.mode = 0; lsh.idx = -1;
-  const ox = rte ? rte[0] : 0, oy = rte ? rte[1] : 0, oz = rte ? rte[2] : 0;
-  let n = 0;
-  for (let i = 0, len = Math.min(lights.length, MAX_LT); i < len; i++) {
-    const l = normalizeLight(lights[i], i);
-    if (!l) continue;
-    const idx = n++, o = 4 + idx * 16, { type, pos, intensity: pw } = l, d = type === 'point' ? [0, -1, 0] : l.dir;
-    out.set(l.color, o + 4); out[o + 7] = pw; out.set(d, o + 8); out[o + 11] = out[o + 12] = -2; out[o + 13] = l.radius; out[o + 15] = 1;
-    if (type === 'directional') { out[o + 3] = 1e6; out[o + 13] = 0.25; out[o + 15] = 2; }
-    else {
-      const px = pos[0] - ox, py = pos[1] - oy, pz = pos[2] - oz;
-      const rng = l.range ?? clamp(Math.sqrt(Math.max(pw, 0.1) / 0.002), 45, 5000);
-      out[o] = px; out[o + 1] = py; out[o + 2] = pz; out[o + 3] = rng;
-      if (type === 'spot') { out[o + 11] = Math.cos(l.outerCone); out[o + 12] = Math.cos(l.innerCone); }
-      if (shOn && l.castShadow && !lsh.mode) {
-        lsh.idx = idx;
-        if (type === 'spot') {
-          lsh.mode = 1; out[1] = idx + 1; out[2] = 1; out[3] = 1 / 512;
-          const up = Math.abs(d[1]) > 0.94 ? [0, 0, 1] : [0, 1, 0];
-          mat4.perspectiveGL(clamp(l.outerCone * 2.08, 0.25, Math.PI * 0.92), 1, 0.1, Math.max(rng, 2), lsh.p);
-          mat4.lookAt([px, py, pz], [px + d[0], py + d[1], pz + d[2]], up, lsh.v);
-          mat4.multiply(lsh.p, lsh.v, lsh.m.subarray(0, 16));
-        } else {
-          lsh.mode = 2; out[1] = idx + 1; out[2] = 2; out[3] = 1 / 256;
-          mat4.perspectiveGL(Math.PI / 2, 1, 0.1, Math.max(rng, 2), lsh.p);
-          for (let f = 0; f < 6; f++) {
-            const [fd, fu] = POINT_FACES[f];
-            mat4.lookAt([px, py, pz], [px + fd[0], py + fd[1], pz + fd[2]], fu, lsh.v);
-            mat4.multiply(lsh.p, lsh.v, lsh.m.subarray(f * 16, f * 16 + 16));
-          }
-        }
-      }
-    }
-  }
-  return (out[0] = n);
-}
-
 function slotUvXf(m, key) {
   const t = m[key];
   if (t && (t.uvOffset != null || t.uvScale != null || t.uvRotation != null)) {
@@ -396,14 +358,19 @@ function packMat(m, maps) {
   );
 }
 
-function packVerts(mesh) {
-  const { positions: p, normals: n, uvs: t, attributes: a } = mesh, count = p.length / 3, out = new Float32Array(count * VERTEX_STRIDE_FLOATS);
-  for (let v = 0, o = 0; v < count; v++, o += VERTEX_STRIDE_FLOATS) {
-    for (let k = 0; k < 3; k++) { out[o + k] = p[v * 3 + k]; out[o + 3 + k] = n ? n[v * 3 + k] : Number(k === 1); }
-    for (let k = 0; k < 2; k++) out[o + 6 + k] = t ? t[v * 2 + k] : 0;
-    for (let k = 0; k < 4; k++) out[o + 8 + k] = a ? a[v * 4 + k] : k % 2;
+function packVerts(mesh, out = null, start = 0, count = null) {
+  const { positions: p, normals: n, uvs: t, attributes: a, sizes: sz } = mesh;
+  const total = mesh.vertexCount ?? Math.floor(p.length / 3);
+  const cnt = count ?? (total - start);
+  const dst = out ?? new Float32Array(total * VERTEX_STRIDE_FLOATS);
+  for (let i = 0; i < cnt; i++) {
+    const v = start + i, o = v * VERTEX_STRIDE_FLOATS;
+    for (let k = 0; k < 3; k++) { dst[o + k] = p[v * 3 + k]; dst[o + 3 + k] = n ? n[v * 3 + k] : Number(k === 1); }
+    for (let k = 0; k < 2; k++) dst[o + 6 + k] = t ? t[v * 2 + k] : 0;
+    for (let k = 0; k < 4; k++) dst[o + 8 + k] = a ? a[v * 4 + k] : k % 2;
+    if (sz) dst[o + 11] = sz[v] ?? 1;
   }
-  return out;
+  return dst;
 }
 
 function frustumGl(vp, out) {
@@ -518,6 +485,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     this._prog('plain', false);
     this._upload();
     this.initialized = true;
+    await loadGlPrims();
     return this;
   }
 
@@ -640,15 +608,25 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const gl = this.gl, own = [], ix = indicesOf(mesh), indices = ix instanceof Uint32Array ? ix : Uint32Array.from(ix);
     bindVao(gl, s.st, null);
     const buf = (d, T = Float32Array) => (d ? this._buf(own, gl.ARRAY_BUFFER, d instanceof T ? d : T.from(d)) : null);
+    const vc = mesh.vertexCount ?? Math.floor(mesh.positions.length / 3);
     const vertices = packVerts(mesh), weights = mesh.weights ?? mesh.joints?.map((_, i) => Number(i % 4 === 0));
+    const colInfo = mesh.colors ? (glPrimMod ? glPrimMod.normColorFloat(mesh.colors, vc) : { data: mesh.colors instanceof Float32Array ? mesh.colors : Float32Array.from(mesh.colors), stride: mesh.colors.length >= vc * 4 ? 4 : 3 }) : null;
     m = {
-      id: ++s.uid, own, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? [],
+      id: ++s.uid, own, source: mesh, vc, vertices, count: mesh.indexCount ?? indices.length, targets: mesh.morphTargets ?? [],
       vbo: buf(vertices), ibo: this._buf(own, gl.ELEMENT_ARRAY_BUFFER, indices), joints: buf(mesh.joints, Uint16Array), weights: buf(mesh.joints && weights),
-      colors: buf(mesh.colors), colorSize: mesh.colors ? Math.round(mesh.colors.length / (mesh.positions.length / 3)) : 0, uvs1: buf(mesh.uvs1), tangents: buf(mesh.tangents), bVao: null, bBuf: null, bOff: -1,
+      colors: colInfo ? this._buf(own, gl.ARRAY_BUFFER, colInfo.data) : null, colorSize: colInfo?.stride ?? 0, uvs1: buf(mesh.uvs1), tangents: buf(mesh.tangents), bVao: null, bBuf: null, bOff: -1,
     };
     m.vao = this._vao(own, m, m.vbo);
     s.mesh.set(mesh, m);
     return m;
+  }
+
+  updateMeshVertices(ref, patch, opts = null) { return glPrimMod ? glPrimMod.streamVertices(this._world, ref, patch, opts) : false; }
+  drawPoints(a, b = null, c = null) { return glPrimMod ? glPrimMod.runFallbackDrawPoints(this, this._world, a, b, c) : null; }
+  addSprite(a, b = null) { return glPrimMod ? glPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
+
+  _streamMesh(e, start, count, mask) {
+    if (this._live && glPrimMod) glPrimMod.runWebGl2StreamMesh(this.gl, this._s, e, start, count, mask, { bindVao, packVerts, buf: (o, t, d) => this._buf(o, t, d), attr: (l, z, b) => this._attr(l, z, b), place: (it) => this._place(it), morph: (it) => this._morph(it) });
   }
 
   _vao(owner, m, vbo, inst = null, batch = false) {
@@ -675,6 +653,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     for (const sc of this._world.scatter) this._addScat(sc);
     this._dropUnused();
     this._lightsDirty = true;
+    this._world.verticesUpdated = (e, start, count, mask) => this._streamMesh(e, start, count, mask);
     this._world.movedFast = (r) => {
       const it = r.item, st = this._s;
       if (!it) return;
@@ -1043,10 +1022,12 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const p = (name === 'plain' && item.graph && this._prog('field', mode, item.graph)) || this._prog(name, mode), at = p.at;
     useProg(gl, s.st, p.id); this._setFrame(p, f); this._mat(item, p, back);
     if (at.pid) gl.uniform1ui(at.pid, item.pickId);
+    if (at.PT && glPrimMod) glPrimMod.setGlPointUniform(gl, at.PT, item, f, this.height);
     if (!item.instances) {
-      const j = item.skin && s.skin.get(item.skin);
-      gl.uniformMatrix4fv(at.W, false, rteMat(item, f.rte, this._b.rm));
-      if (at.NM) gl.uniformMatrix3fv(at.NM, false, item.normals);
+      const j = item.skin && s.skin.get(item.skin), isBb = Boolean(item.material.billboard && glPrimMod);
+      const wm = isBb && f.cam ? glPrimMod.buildBillboardMatrix(item, f.cam, f.rte, f.vh || this.height, this._b.rm) : rteMat(item, f.rte, this._b.rm);
+      gl.uniformMatrix4fv(at.W, false, wm);
+      if (at.NM) gl.uniformMatrix3fv(at.NM, false, isBb ? normalMatrix(wm) : item.normals);
       if (at.joints) gl.uniform1i(at.joints, j ? item.skin.joints : 0);
       if (at.shaded) gl.uniform1f(at.shaded, Number(item.receiveShadow));
       if (j) bindTex(gl, s.st, s.hasS, UNITS.jt, j.tex, null);
@@ -1062,12 +1043,15 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const gl = this.gl, s = this._s, items = s.items;
     this._free(s.planOwn);
     const groups = new Map(), singles = [], batches = [], offs = [], vaos = [];
-    const waters = [], glasses = [], wboits = [];
+    const waters = [], glasses = [], wboits = [], overlays = [];
     let total = 0, batchTris = 0, allBatchCast = true, allBatchVisible = true, hasBatchWind = false, anyCaster = false;
     let bx0 = Infinity, by0 = Infinity, bz0 = Infinity, bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       it.bSlot = -1;
+      const m = it.material;
+      if (m.depthTest === false) { overlays.push(it); continue; }
+      if (m.blending !== 'normal' || m.blend || m.billboard || it.mode === 0) { wboits.push(it); continue; }
       if (!isSolid(it)) {
         if (it.layer === 'water') waters.push(it);
         else if (it.layer === 'glass') glasses.push(it);
@@ -1079,7 +1063,6 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         singles.push(it);
         continue;
       }
-      const m = it.material;
       const k = `${it.gm.id}|${it.layer}|${Number(m.doubleSided)}|${Number(m.alphaCutoff > 0)}|${Number(it.mirrored)}|${Number(it.receiveShadow)}`;
       let g = groups.get(k);
       if (!g) groups.set(k, (g = []));
@@ -1129,7 +1112,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (total > 0 && this._b.bd.length < total * 16) this._b.bd = new Float32Array(total * 16);
     if (total > 0 && this._b.sbd.length < total * 16) this._b.sbd = new Float32Array(total * 16);
     const batchBox = total > 0 && bx0 <= bx1 ? Float64Array.of(bx0, by0, bz0, bx1, by1, bz1) : null;
-    s.plan = { singles, batches, offs, vaos, total, batchTris, allBatchCast, allBatchVisible, hasBatchWind, anyCaster, batchBox, waters, glasses, wboits };
+    s.plan = { singles, batches, offs, vaos, total, batchTris, allBatchCast, allBatchVisible, hasBatchWind, anyCaster, batchBox, waters, glasses, wboits, overlays };
     s.planDirty = false;
     s.bValid = false;
     s.bDirty = true;
@@ -1251,7 +1234,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       || (rteOn && (s.lastRteX !== rte[0] || s.lastRteY !== rte[1] || s.lastRteZ !== rte[2]));
     let nl = s.lastNl;
     if (lightsNeedPack) {
-      nl = packLights(this._settings.lights, rte, B.lb, B.lsh, shOn);
+      nl = glPrimMod ? glPrimMod.packGlLights(this._settings.lights, rte, B.lb, B.lsh, shOn, MAX_LT) : 0;
       this._lightsDirty = false;
       s.lastNl = nl; s.lastShOn = shOn; s.lastRte = rteOn;
       if (rteOn) { s.lastRteX = rte[0]; s.lastRteY = rte[1]; s.lastRteZ = rte[2]; }
@@ -1303,6 +1286,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       for (let i = 0; i < plan.waters.length; i++) testItem(plan.waters[i]);
       for (let i = 0; i < plan.glasses.length; i++) testItem(plan.glasses[i]);
       for (let i = 0; i < plan.wboits.length; i++) testItem(plan.wboits[i]);
+      for (let i = 0; i < plan.overlays.length; i++) testItem(plan.overlays[i]);
       if (shOn && !allBatchCastVis) {
         for (let i = 0; i < plan.batches.length; i++) {
           const b = plan.batches[i];
@@ -1360,13 +1344,14 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(vx, vy, vw, vh);
     if (box) { gl.enable(gl.SCISSOR_TEST); gl.scissor(vx, vy, vw, vh); } else gl.disable(gl.SCISSOR_TEST);
     gl.clear(opts?.clear !== false ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
-    const f = { vp, e, h: hv, lc, lt, nl, aov, sun, rte, lsh: B.lsh };
+    const f = { vp, e, h: hv, lc, lt, nl, aov, sun, rte, lsh: B.lsh, cam: camera, vh };
     this._drawSolidPlan(plan, 'plain', f, aov !== AOV_MODES.pickId, allBatchesInView, false);
     this._sky(f, camera, vw / vh);
     if (plan.waters.length) {
       setDepth(gl, s.st, true, true, gl.LEQUAL);
       for (let i = 0; i < plan.waters.length; i++) if (plan.waters[i].inView) this._draw(plan.waters[i], 'water', f);
     }
+    const applyBlend = (it) => (glPrimMod ? glPrimMod.applyGlBlend(gl, it.material.blending) : gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA));
     if (plan.glasses.length || plan.wboits.length) {
       const away = (it) => (it.matrix ? (it.matrix[12] - eye[0]) ** 2 + (it.matrix[13] - eye[1]) ** 2 + (it.matrix[14] - eye[2]) ** 2 : 0);
       setDepth(gl, s.st, true, false, gl.LEQUAL);
@@ -1378,10 +1363,19 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
       if (plan.wboits.length) {
         const wboit = plan.wboits.filter((i) => i.inView).sort((a, b) => away(b) - away(a));
         if (wboit.length) {
-          setBlend(gl, s.st, true); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-          for (const it of wboit) this._draw(it, 'plain', f);
+          setBlend(gl, s.st, true);
+          for (const it of wboit) {
+            setDepth(gl, s.st, true, it.material.depthWrite != null ? Boolean(it.material.depthWrite) : false, gl.LEQUAL);
+            applyBlend(it);
+            this._draw(it, 'plain', f);
+          }
         }
       }
+    }
+    if (plan.overlays.length) {
+      setDepth(gl, s.st, false, false, gl.ALWAYS);
+      setBlend(gl, s.st, true);
+      for (const it of plan.overlays) if (it.inView) { applyBlend(it); this._draw(it, 'plain', f); }
     }
     if (box) gl.disable(gl.SCISSOR_TEST);
     bindVao(gl, s.st, null);
@@ -1448,7 +1442,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const vp = rte && camera.projGL ? mat4.viewProjRTE(eye, camera.target, camera.up ?? [0, 1, 0], camera.projGL, B.rvp) : camera.viewProjGL;
     packFrame(this.environment, camera, this._time ?? 0, 0, rte, B.fb);
     if (s.ubo) { gl.bindBuffer(gl.UNIFORM_BUFFER, s.fUbo); gl.bufferSubData(gl.UNIFORM_BUFFER, 0, B.fb); gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, s.fUbo); }
-    const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte }, out = new Uint32Array(4);
+    const f = { vp, e: B.fb.subarray(0, 64), h: B.fb.subarray(64, 104), lc: B.lb.subarray(0, 4), lt: B.lb.subarray(4, 20), nl: 0, rte, cam: camera, vh: this.height }, out = new Uint32Array(4);
     for (const it of s.items) if (it.entry.visible !== false) this._draw(it, 'pick', f);
     gl.readPixels(0, 0, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, out);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); bindVao(gl, s.st, null);

@@ -11,6 +11,7 @@ const EXP_LUT = /* @__PURE__ */ (() => {
 })();
 const PIPES = /* @__PURE__ */ new WeakMap();
 const CUBE_PIPES = /* @__PURE__ */ new WeakMap();
+const CUBE_PIPES_SYNC = /* @__PURE__ */ new WeakMap();
 
 const HEAD_WGSL = `struct HdriParams{dstW:u32,dstH:u32,p2:f32,p3:u32};
 @group(0)@binding(0)var<uniform>u_hp:HdriParams;@group(0)@binding(1)var srcTex:texture_2d<f32>;@group(0)@binding(2)var linSamp:sampler;@group(0)@binding(3)var dstTex:texture_storage_2d<rgba16float,write>;
@@ -819,5 +820,220 @@ export async function createHdriEnvironment(device, source, settings = {}) {
     width: envW, height: envH, bgWidth: keepBg ? srcW : envW, bgHeight: keepBg ? srcH : envH,
     mipCount, isActive: true, bakeTimeMs,
     destroy() { kill(envTex, irrTex, keepBg ? srcTex : null); },
+  };
+}
+
+const CUBE_COPY0_WGSL = `struct CubeCopy0{dstSize:u32,p1:u32,p2:u32,p3:u32};
+@group(0)@binding(0)var<uniform>u_c0:CubeCopy0;
+@group(0)@binding(1)var srcArr:texture_2d_array<f32>;
+@group(0)@binding(2)var dstArr:texture_storage_2d_array<rgba16float,write>;
+@compute @workgroup_size(8,8,1)fn cs_hdri_cube_copy0(@builtin(global_invocation_id)gid:vec3u){
+if(gid.x>=u_c0.dstSize||gid.y>=u_c0.dstSize||gid.z>=6u){return;}
+let c=clamp(textureLoad(srcArr,vec2i(gid.xy),i32(gid.z),0).rgb,vec3f(0.0),vec3f(65000.0));
+textureStore(dstArr,vec2i(gid.xy),i32(gid.z),vec4f(c,1.0));}`;
+
+function getCubemapPmremPipelinesSync(device) {
+  let cached = CUBE_PIPES_SYNC.get(device);
+  if (cached) return cached;
+  const C = 4;
+  const mkBgl = (entries) => device.createBindGroupLayout({ entries: entries.map((e, binding) => ({ binding, visibility: C, ...e })) });
+  const stoArr = { storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d-array' } };
+  const bglCubeMip = mkBgl([
+    { buffer: { type: 'uniform' } },
+    { texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    stoArr,
+  ]);
+  const bglCubePmrem = mkBgl([
+    { buffer: { type: 'uniform' } },
+    { texture: { sampleType: 'float', viewDimension: 'cube' } },
+    { sampler: { type: 'filtering' } },
+    stoArr,
+  ]);
+  const bglCubeSh = mkBgl([
+    { texture: { sampleType: 'float', viewDimension: 'cube' } },
+    { sampler: { type: 'filtering' } },
+    { buffer: { type: 'storage' } },
+  ]);
+  const mkP = (bgl, code, entryPoint) => device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+    compute: { module: device.createShaderModule({ code }), entryPoint },
+  });
+  cached = {
+    bglCubeMip, bglCubePmrem, bglCubeSh,
+    cubeCopy0Pipe: mkP(bglCubeMip, CUBE_COPY0_WGSL, 'cs_hdri_cube_copy0'),
+    cubeMipPipe: mkP(bglCubeMip, HDRI_CUBE_MIP_WGSL, 'cs_hdri_cube_mip'),
+    cubePmremPipe: mkP(bglCubePmrem, HDRI_CUBE_FIS_PMREM_WGSL, 'cs_hdri_cube_pmrem'),
+    cubeShPipe: mkP(bglCubeSh, HDRI_CUBE_L2_SH_WGSL, 'cs_hdri_cube_sh'),
+    cubeSampler: device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear' }),
+  };
+  CUBE_PIPES_SYNC.set(device, cached);
+  return cached;
+}
+
+/**
+ * Prefilters an existing 6-layer cubemap `GPUTexture` on the GPU using Gelatin's canonical
+ * `HDRI_CUBE_MIP_WGSL` + `HDRI_CUBE_FIS_PMREM_WGSL` + `HDRI_CUBE_L2_SH_WGSL` compute shaders.
+ * Runs synchronously on the GPU command queue; optional `computeSH` also schedules non-blocking CPU readback into `shCoefficients`.
+ */
+export function prefilterCubemapTexture(device, rawCubeTex, opts = {}) {
+  const cubeSize = Math.max(1, (rawCubeTex.width ?? opts.size ?? 128) | 0);
+  const fullMips = Math.max(1, Math.floor(Math.log2(cubeSize)) + 1);
+  const wantPmrem = opts.pmrem !== false;
+  const wantMipmaps = Boolean(opts.mipmaps || wantPmrem || opts.computeSH);
+  const wantSh = Boolean(opts.computeSH);
+  const mipCount = Math.max(1, Math.min((opts.mipCount ?? 6) | 0, fullMips));
+  const ggxSamples = Math.max(8, (opts.samples ?? 64) | 0);
+  const pipes = getCubemapPmremPipelinesSync(device);
+  const STO = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING;
+
+  const canReuseRaw = rawCubeTex.format === 'rgba16float'
+    && (rawCubeTex.mipLevelCount ?? rawCubeTex._mipLevelCount ?? 1) >= fullMips
+    && ((rawCubeTex.usage ?? 0) & GPUTextureUsage.STORAGE_BINDING) !== 0;
+
+  const srcTex = canReuseRaw
+    ? rawCubeTex
+    : device.createTexture({ size: [cubeSize, cubeSize, 6], mipLevelCount: fullMips, format: 'rgba16float', usage: STO | GPUTextureUsage.COPY_DST });
+  const ownsSrc = srcTex !== rawCubeTex;
+  const srcMipArrViews = Array.from({ length: fullMips }, (_, m) => srcTex.createView({
+    dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 6, baseMipLevel: m, mipLevelCount: 1,
+  }));
+  const srcCubeView = srcTex.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: fullMips });
+
+  const pmremTex = wantPmrem
+    ? (opts.pmremTexture && opts.pmremTexture.width === cubeSize && opts.pmremTexture.height === cubeSize
+      && (opts.pmremTexture.mipLevelCount ?? opts.pmremTexture._mipLevelCount ?? 1) === mipCount
+      ? opts.pmremTexture
+      : device.createTexture({ size: [cubeSize, cubeSize, 6], mipLevelCount: mipCount, format: 'rgba16float', usage: STO | GPUTextureUsage.COPY_SRC }))
+    : null;
+  if (pmremTex) pmremTex._mipLevelCount = mipCount;
+  const pmremCubeView = pmremTex ? pmremTex.createView({ dimension: 'cube', baseMipLevel: 0, mipLevelCount: mipCount }) : null;
+  const pmremMipArrViews = pmremTex
+    ? Array.from({ length: mipCount }, (_, m) => pmremTex.createView({
+      dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 6, baseMipLevel: m, mipLevelCount: 1,
+    }))
+    : null;
+
+  const mipSlots = wantMipmaps ? Math.max(0, fullMips - 1) : 0;
+  const pmremSlots = wantPmrem ? mipCount : 0;
+  const totalSlots = 1 + mipSlots + pmremSlots;
+  const uniData = new ArrayBuffer(totalSlots * 256);
+  const setSlot = (s, u0, u1, f2, u3) => {
+    const u32 = new Uint32Array(uniData, s * 256, 4);
+    const f32 = new Float32Array(uniData, s * 256, 4);
+    u32[0] = u0; u32[1] = u1; f32[2] = f2; u32[3] = u3;
+  };
+  setSlot(0, cubeSize, 0, 0, 0);
+  for (let m = 1; m < fullMips && wantMipmaps; m++) setSlot(m, Math.max(1, cubeSize >> m), 0, 0, 0);
+  const pmremBase = 1 + mipSlots;
+  for (let m = 0; m < pmremSlots; m++) {
+    setSlot(pmremBase + m, Math.max(1, cubeSize >> m), cubeSize, mipCount > 1 ? m / (mipCount - 1) : 0, m === 0 ? 1 : ggxSamples);
+  }
+  const uniBuf = device.createBuffer({ size: uniData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(uniBuf, 0, uniData);
+
+  const enc = device.createCommandEncoder();
+  if (ownsSrc) {
+    const rawArr0 = rawCubeTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 6, baseMipLevel: 0, mipLevelCount: 1 });
+    const cp = enc.beginComputePass();
+    cp.setPipeline(pipes.cubeCopy0Pipe);
+    cp.setBindGroup(0, device.createBindGroup({
+      layout: pipes.bglCubeMip,
+      entries: [
+        { binding: 0, resource: { buffer: uniBuf, offset: 0, size: 16 } },
+        { binding: 1, resource: rawArr0 },
+        { binding: 2, resource: srcMipArrViews[0] },
+      ],
+    }));
+    cp.dispatchWorkgroups(Math.ceil(cubeSize / 8), Math.ceil(cubeSize / 8), 6);
+    cp.end();
+  }
+
+  if (wantMipmaps) {
+    for (let m = 1; m < fullMips; m++) {
+      const sz = Math.max(1, cubeSize >> m);
+      const mp = enc.beginComputePass();
+      mp.setPipeline(pipes.cubeMipPipe);
+      mp.setBindGroup(0, device.createBindGroup({
+        layout: pipes.bglCubeMip,
+        entries: [
+          { binding: 0, resource: { buffer: uniBuf, offset: m * 256, size: 16 } },
+          { binding: 1, resource: srcMipArrViews[m - 1] },
+          { binding: 2, resource: srcMipArrViews[m] },
+        ],
+      }));
+      mp.dispatchWorkgroups(Math.ceil(sz / 8), Math.ceil(sz / 8), 6);
+      mp.end();
+    }
+  }
+
+  let shBuf = null;
+  let shReadBuf = null;
+  let shCoefficients = null;
+  let shReady = null;
+  if (wantPmrem || wantSh) {
+    const pass = enc.beginComputePass();
+    if (wantPmrem) {
+      pass.setPipeline(pipes.cubePmremPipe);
+      for (let m = 0; m < mipCount; m++) {
+        const sz = Math.max(1, cubeSize >> m);
+        pass.setBindGroup(0, device.createBindGroup({
+          layout: pipes.bglCubePmrem,
+          entries: [
+            { binding: 0, resource: { buffer: uniBuf, offset: (pmremBase + m) * 256, size: 16 } },
+            { binding: 1, resource: srcCubeView },
+            { binding: 2, resource: pipes.cubeSampler },
+            { binding: 3, resource: pmremMipArrViews[m] },
+          ],
+        }));
+        pass.dispatchWorkgroups(Math.ceil(sz / 8), Math.ceil(sz / 8), 6);
+      }
+    }
+    if (wantSh) {
+      shBuf = device.createBuffer({ size: 9 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      shCoefficients = new Float32Array(27);
+      pass.setPipeline(pipes.cubeShPipe);
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: pipes.bglCubeSh,
+        entries: [
+          { binding: 0, resource: srcCubeView },
+          { binding: 1, resource: pipes.cubeSampler },
+          { binding: 2, resource: { buffer: shBuf } },
+        ],
+      }));
+      pass.dispatchWorkgroups(9, 1, 1);
+    }
+    pass.end();
+    if (wantSh && opts.readbackSH !== false) {
+      shReadBuf = device.createBuffer({ size: 9 * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      enc.copyBufferToBuffer(shBuf, 0, shReadBuf, 0, 9 * 16);
+    }
+  }
+
+  device.queue.submit([enc.finish()]);
+  if (shReadBuf) {
+    shReady = shReadBuf.mapAsync(GPUMapMode.READ).then(() => {
+      const f = new Float32Array(shReadBuf.getMappedRange(0, 9 * 16));
+      for (let k = 0; k < 9; k++) {
+        shCoefficients[k * 3 + 0] = f[k * 4 + 0];
+        shCoefficients[k * 3 + 1] = f[k * 4 + 1];
+        shCoefficients[k * 3 + 2] = f[k * 4 + 2];
+      }
+      shReadBuf.unmap();
+      kill(shReadBuf);
+      return shCoefficients;
+    }).catch(() => { kill(shReadBuf); return shCoefficients; });
+  }
+  device.queue.onSubmittedWorkDone?.().then(() => (ownsSrc ? kill(srcTex, uniBuf) : kill(uniBuf)))
+    .catch(() => { /* device lost */ });
+
+  return {
+    pmremTexture: pmremTex,
+    pmremCubeView,
+    mipLevelCount: wantPmrem ? mipCount : fullMips,
+    shBuffer: shBuf,
+    shCoefficients,
+    shReady,
+    cubeSampler: pipes.cubeSampler,
+    destroy() { kill(pmremTex, shBuf, shReadBuf, ownsSrc ? srcTex : null, uniBuf); },
   };
 }

@@ -2,6 +2,8 @@
 // It uses the surface, sky, water and glass formulas of the other backends. What it leaves out is listed in BACKEND_SUPPORT.
 import { AOV_MODES, aovName, clamp, linearToSrgb, mat4, normalizeEnvironment, srgbToLinear, stablePickId, vec3 } from '../core/index.mjs';
 import { asScene } from '../gpu/live-scene.mjs';
+let swPrimMod = null;
+const loadSwPrims = () => swPrimMod ? Promise.resolve(swPrimMod) : import('../gpu/point-cloud.mjs').then((m) => (swPrimMod = m));
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
@@ -74,13 +76,23 @@ function sample(image, m, u, v, out) {
 
 // --- vertices ---
 
+const BB_SCRATCH = /* @__PURE__ */ new Float64Array(16);
+function blendPixel(p, o, c, k, bl) {
+  for (let i = 0; i < 3; i++) {
+    const d = p[o + i], s = c[i];
+    p[o + i] = bl === 'additive' ? d + s * k : bl === 'multiply' ? d * (1 - k + s * k) : bl === 'subtractive' ? Math.max(0, d - s * k) : bl === 'premultiplied' ? s + d * (1 - k) : d + (s - d) * k;
+  }
+}
+
 /** Everything that moves one copy of a mesh to the screen. `copy` is an instance of a scatter layer, or null. */
-function placeVertices(item, copy, env, cam, time) {
-  const { mesh } = item.entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, m = copy?.matrix ?? item.matrix, look = item.material;
+function placeVertices(item, copy, env, cam, time, height = 240) {
+  const { mesh } = item.entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, look = item.material;
+  const m = copy?.matrix ?? (look.billboard && swPrimMod ? swPrimMod.buildBillboardMatrix(item, cam, null, height, BB_SCRATCH) : item.matrix);
   const count = Math.floor(pos.length / 3), need = (count + 4) * STRIDE; // four more for a triangle cut by the near plane
   if (SCRATCH_VERTS.length < need) SCRATCH_VERTS = new Float64Array(need);
   const out = SCRATCH_VERTS;
   const n = normalMatrix(m), vp = cam.viewProjGL, channels = colors ? Math.round(colors.length / count) : 0, imageUvs = look.baseColorTexture?.texCoord === 1 ? uvs1 : uvs;
+  const colScale = (colors instanceof Uint8Array || colors instanceof Uint8ClampedArray) ? 1 / 255 : 1;
   const c = Math.cos(look.uvRotation), s = Math.sin(look.uvRotation), [wx, wz] = env.windDir, sea = item.layer === 'water';
   const beat = time * Math.max(look.windFreq, 0.4) * (0.65 + 0.055 * env.windSpeed), gust = clamp(env.windSpeed * 0.11, 0.15, 2.5);
   const seed = copy ? copy.seed : (item.pickId & 1023) / 1024, windy = copy ? Math.max(look.wind, 0.14 * copy.bend) : look.wind;
@@ -118,7 +130,7 @@ function placeVertices(item, copy, env, cam, time) {
       out[o + IMAGE_U + 1] = v * c - u * s + look.uvOffset[1];
     } else { out[o + IMAGE_U] = 0; out[o + IMAGE_U + 1] = 0; }
     out[o + CURVATURE] = curvature; out[o + CAVITY] = attr ? attr[i * 4 + 1] : 1; out[o + THICKNESS] = attr ? attr[i * 4 + 3] : 1;
-    for (let k = 0; k < 4; k++) out[o + COLOR + k] = k < channels && !copy ? colors[i * channels + k] : 1;
+    for (let k = 0; k < 4; k++) out[o + COLOR + k] = k < channels && !copy ? colors[i * channels + k] * colScale : 1;
   }
   return { data: out, count };
 }
@@ -300,11 +312,12 @@ export function renderSoftware(input, camera = null, opts = {}) {
     return kind === 'blend' ? alpha : 1;
   };
 
-  /** Draw the front, the back or both sides of one copy of an item. */
-  const draw = (item, copy, kind, sides) => {
-    const { mesh } = item.entry, indices = indicesOf(mesh);
-    if (!isFilled(item.entry.topology ?? mesh.topology)) return;
-    const placed = placeVertices(item, copy, env, cam, time), { data, count } = placed, mirrored = isMirrored(copy?.matrix ?? item.matrix);
+  const draw = (item, copy, kind, sides, noDepth = false) => {
+    const { mesh } = item.entry, topo = item.entry.topology ?? mesh.topology;
+    if (topo === 'point-list') { swPrimMod?.drawSoftwarePoints(item, noDepth, { cam, isOrtho, nearZ, zSpan, width, height, mode, depth, nearest, pickIds, picture, stats, c, ingredient, blendPixel }); return; }
+    const indices = indicesOf(mesh);
+    if (!isFilled(topo)) return;
+    const placed = placeVertices(item, copy, env, cam, time, height), { data, count } = placed, mirrored = !item.material.billboard && isMirrored(copy?.matrix ?? item.matrix);
     const total = Math.floor((mesh.indexCount ?? indices.length) / 3);
     stats.trianglesSubmitted += total;
     for (let t = 0, b3 = 0; t < total; t++, b3 += 3) {
@@ -319,12 +332,12 @@ export function renderSoftware(input, camera = null, opts = {}) {
         || (y0c > w0 && y1c > w1 && y2c > w2) || (-y0c > w0 && -y1c > w1 && -y2c > w2)
         || (z0c > w0 && z1c > w1 && z2c > w2) || (-z0c > w0 && -z1c > w1 && -z2c > w2)) { stats.trianglesCulled++; continue; }
       const nParts = cutNear(data, count, c0, c1, c2);
-      for (let p = 0; p < nParts; p += 3) fill(item, copy, kind, sides, data, TRI_PARTS[p] * STRIDE, TRI_PARTS[p + 1] * STRIDE, TRI_PARTS[p + 2] * STRIDE, mirrored);
+      for (let p = 0; p < nParts; p += 3) fill(item, copy, kind, sides, data, TRI_PARTS[p] * STRIDE, TRI_PARTS[p + 1] * STRIDE, TRI_PARTS[p + 2] * STRIDE, mirrored, noDepth);
     }
   };
 
   const nearZ = cam.near, zSpan = cam.far - cam.near;
-  const fill = (item, copy, kind, sides, data, a, b, d, mirrored) => {
+  const fill = (item, copy, kind, sides, data, a, b, d, mirrored, noDepth = false) => {
     const wa = 1 / Math.max(data[a + 3], 1e-6), xa = (data[a] * wa * 0.5 + 0.5) * width, ya = (0.5 - data[a + 1] * wa * 0.5) * height;
     let wb = 1 / Math.max(data[b + 3], 1e-6), xb = (data[b] * wb * 0.5 + 0.5) * width, yb = (0.5 - data[b + 1] * wb * 0.5) * height;
     let wd = 1 / Math.max(data[d + 3], 1e-6), xd = (data[d] * wd * 0.5 + 0.5) * width, yd = (0.5 - data[d + 1] * wd * 0.5) * height;
@@ -366,38 +379,40 @@ export function renderSoftware(input, camera = null, opts = {}) {
           fa = qa * distance; fb = qb * distance; fd = qd * distance;
         }
         const pixel = rowPix + x;
-        if (distance < nearZ || distance >= depth[pixel]) continue;
+        if (distance < nearZ || (!noDepth && distance >= depth[pixel])) continue;
         for (let k = 4; k < STRIDE; k++) P[k] = fa * data[a + k] + fb * data[b + k] + fd * data[d + k];
-        const cover = shade(item, copy, kind, isBack, x, y, distance);
+        const cover = shade(item, copy, kind, isBack, x, y, noDepth ? nearZ : distance);
         if (cover === 0) continue;
-        const o = pixel * 3;
-        picture[o] += (c[0] - picture[o]) * cover;
-        picture[o + 1] += (c[1] - picture[o + 1]) * cover;
-        picture[o + 2] += (c[2] - picture[o + 2]) * cover;
+        blendPixel(picture, pixel * 3, c, cover, item.material.blending);
       }
     }
   };
 
-  const drawItem = (item, kind, sides) => {
+  const drawItem = (item, kind, sides, noDepth = false) => {
     const reach = item.maxDistance > 0 ? item.entry.mesh.bounds?.radius ?? 1 : 0;
     for (const copy of item.instances ?? [null]) {
       if (reach && vec3.dist([copy.matrix[12], copy.matrix[13], copy.matrix[14]], cam.eye) > item.maxDistance + Math.max(reach * Math.hypot(copy.matrix[0], copy.matrix[1], copy.matrix[2]), 0.25)) continue;
-      draw(item, copy, kind, sides);
+      draw(item, copy, kind, sides, noDepth);
     }
   };
-  const bothSides = (item) => (opts.backfaceCull === false || isTwoSided(item) ? 'both' : 'front');
-  const away = ({ matrix: m }) => (m ? vec3.dist([m[12], m[13], m[14]], cam.eye) : 0), sorted = (layer) => items.filter((item) => item.layer === layer).sort((a, b) => away(b) - away(a));
-  for (const item of items) if (isSolid(item)) drawItem(item, 'solid', bothSides(item));
-  for (const item of items) if (item.layer === 'water') drawItem(item, 'water', 'both');
+  const bothSides = (item) => (opts.backfaceCull === false || isTwoSided(item) || Boolean(item.material.billboard) ? 'both' : 'front');
+  const away = ({ matrix: m }) => (m ? vec3.dist([m[12], m[13], m[14]], cam.eye) : 0);
+  const isOverlay = (it) => it.material.depthTest === false;
+  const isPointOrBb = (it) => (it.entry.topology ?? it.entry.mesh.topology) === 'point-list' || Boolean(it.material.billboard);
+  const customBl = (it) => it.material.blending !== 'normal';
+  const sorted = (pred) => items.filter(pred).sort((a, b) => away(b) - away(a));
+  for (const item of items) if (!isOverlay(item) && !isPointOrBb(item) && !customBl(item) && isSolid(item)) drawItem(item, 'solid', bothSides(item));
+  for (const item of items) if (!isOverlay(item) && item.layer === 'water') drawItem(item, 'water', 'both');
   // From here on things hide nothing behind them, so what is nearest is noted apart from what hides.
   nearest = depth.slice();
-  const glass = sorted('glass');
+  const glass = sorted((it) => !isOverlay(it) && it.layer === 'glass');
   if (glass.length) backdrop = picture.slice();
   for (const item of glass) {
     if (mode === 0) drawItem(item, 'glass', 'back');
     drawItem(item, 'glass', 'front');
   }
-  for (const item of sorted('wboit')) drawItem(item, 'blend', bothSides(item));
+  for (const item of sorted((it) => !isOverlay(it) && (it.layer === 'wboit' || isPointOrBb(it) || customBl(it)))) drawItem(item, 'blend', bothSides(item));
+  for (const item of sorted(isOverlay)) drawItem(item, 'blend', bothSides(item), true);
 
   const rgba = new Uint8ClampedArray(pixels * 4).fill(255);
   for (let i = 0; i < pixels; i++) {
@@ -471,6 +486,7 @@ export class SoftwareRenderer extends FallbackRenderer {
     this._context = this.canvas?.getContext('2d') ?? null;
     if (this.canvas && !this._context) throw new Error('This canvas cannot be drawn on with 2D commands.');
     this.resize(this.canvas?.width || 320, this.canvas?.height || 240);
+    await loadSwPrims();
     this.initialized = true;
     return this;
   }
@@ -481,6 +497,10 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.renderWidth = Math.max(1, Math.round(this.width * scale));
     this.renderHeight = Math.max(1, Math.round(this.height * scale));
   }
+
+  updateMeshVertices(ref, patch, opts = null) { return swPrimMod ? swPrimMod.streamVertices(this._world, ref, patch, opts) : false; }
+  drawPoints(a, b = null, c = null) { return swPrimMod ? swPrimMod.runFallbackDrawPoints(this, this._world, a, b, c) : null; }
+  addSprite(a, b = null) { return swPrimMod ? swPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
 
   _changed(what, m, patch) {
     if (what !== 'dressed' || patch.baseColorTexture == null) return;

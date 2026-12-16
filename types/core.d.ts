@@ -111,6 +111,12 @@ export interface MeshData {
   weights?: Float32Array;
   /** Optional morph target position/normal deltas. */
   morphTargets?: MorphTarget[];
+  /** Optional per-point scalar size multipliers packed into `attr.w` for `point-list` primitives. */
+  sizes?: Float32Array;
+  /** Optional per-vertex xyzw tangents. */
+  tangents?: Float32Array;
+  /** Optional geometry topology (`'triangle-list' | 'line-list' | 'line-strip' | 'point-list' | 'sprite'`). */
+  topology?: 'triangle-list' | 'line-list' | 'line-strip' | 'point-list' | 'sprite' | (string & {});
   /** Optional kinematic gear pitch/tooth metadata (populated by `involuteGear`). */
   gearMeta?: GearMeta;
   sourceTag?: SourceTag;
@@ -354,12 +360,80 @@ export interface MaterialInput {
   sss?: number;
   wind?: number;
   windFreq?: number;
+  /** Enable depth testing (default `true`; `false` renders in the overlay stage). */
+  depthTest?: boolean;
+  /** Explicit depth-write override (default follows layer policy). */
+  depthWrite?: boolean;
+  /** Enable RGB+A color writes (default `true`; `false` sets `writeMask: 0` for depth/stencil masks). */
+  colorWrite?: boolean;
+  /** Blend preset (`'normal' | 'additive' | 'multiply' | 'subtractive' | 'premultiplied' | 'custom'`). */
+  blending?: MaterialBlendPreset;
+  /** Raw WebGPU blend state override (implies `blending: 'custom'`). */
+  blend?: { color: object; alpha: object };
+  /** Enable hardware depth bias (auto-negated for Reversed-Z). */
+  polygonOffset?: boolean;
+  polygonOffsetFactor?: number;
+  polygonOffsetUnits?: number;
+  /** Render indexed unique-edge wireframe via `RibbonLineDrawer` (WebGPU 1.0 baseline). */
+  wireframe?: boolean;
+  wireframeColor?: ColorInput;
+  wireframeWidth?: number;
+  wireframeLineWidth?: number;
+  /** Per-material world-space user clip planes (up to 6 active planes per frame). */
+  clipPlanes?: readonly ClipPlaneInput[] | null;
+  /** `false` clips if ANY plane `< 0`; `true` clips only if ALL planes `< 0`. */
+  clipIntersection?: boolean;
+  /** Opt-in stencil test/write configuration (lazily upgrades depth target to `depth24plus-stencil8`). */
+  stencil?: StencilStateInput | null;
+  /** Base point diameter in pixels (`sizeAttenuation: false`) or world metres (`sizeAttenuation: true`). */
+  pointSize?: number;
+  /** Perspective/orthographic world-space size attenuation for points and sprites. */
+  sizeAttenuation?: boolean;
+  /** Procedural SDF mask shape for point clouds (`'disc' | 'soft' | 'square' | 'ring'`). */
+  pointShape?: PointShapeMode;
+  /** Screen-space (px) or world-space ribbon line width. */
+  lineWidth?: number;
+  /** Interpret `lineWidth` in world metres instead of pixels. */
+  lineWorldUnits?: boolean;
+  /** Optional dashed line pattern `[dashSize, gapSize]`. */
+  lineDash?: readonly [number, number] | null;
+  lineDashSize?: number;
+  lineGapSize?: number;
+  /** Camera-facing billboard mode for sprites (`true` = spherical, `'cylindrical'` = Y-axis locked). */
+  billboard?: boolean | 'cylindrical';
+  /** Counter-clockwise Z-roll angle in radians for billboard sprites. */
+  spriteRotation?: number;
+  /** 2D anchor pivot in `[0..1, 0..1]` for billboard sprites (default `[0.5, 0.5]`). */
+  spriteCenter?: Vec2Input;
   uniforms?: Record<string, unknown>;
   fieldGraph?: object;
   sourceTag?: SourceTag;
   extensions?: Record<string, unknown>;
   extras?: unknown;
 }
+
+export type PointShapeMode = 'disc' | 'soft' | 'square' | 'ring';
+export type MaterialBlendPreset = 'normal' | 'additive' | 'multiply' | 'subtractive' | 'premultiplied' | 'custom';
+export type CompareFunctionName = 'never' | 'less' | 'equal' | 'less-equal' | 'greater' | 'not-equal' | 'greater-equal' | 'always';
+export type StencilOperationName = 'keep' | 'zero' | 'replace' | 'invert' | 'increment-clamp' | 'decrement-clamp' | 'increment-wrap' | 'decrement-wrap';
+
+export interface StencilFaceConfig {
+  compare?: CompareFunctionName;
+  failOp?: StencilOperationName;
+  depthFailOp?: StencilOperationName;
+  passOp?: StencilOperationName;
+}
+
+export interface StencilStateInput extends StencilFaceConfig {
+  front?: StencilFaceConfig;
+  back?: StencilFaceConfig;
+  readMask?: number;
+  writeMask?: number;
+  reference?: number;
+}
+
+/** World-space plane `[nx, ny, nz, constant]` keeping half-space `dot(n, worldPos) + constant >= 0`. */
+export type ClipPlaneInput = readonly [number, number, number, number] | Float32Array | { normal: Vec3Input | { x: number; y: number; z: number }; constant: number };
 
 /** What `normalizeMaterial` returns: every setting resolved to the form backends pack. */
 export interface ResolvedMaterial {

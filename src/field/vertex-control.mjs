@@ -314,17 +314,21 @@ class ScopeRecorder {
     const raw = asExpr(uvInput);
     const texture = String(opts.texture ?? 'u_fieldTex');
     const texSpec = this.textures?.[texture];
-    const dim = opts.dimension ?? texSpec?.dimension ?? (raw.type === 'vec3' ? '3d' : '2d');
+    const dim = opts.dimension ?? texSpec?.dimension ?? (opts.layer !== undefined ? '2d-array' : (raw.type === 'vec3' ? '3d' : '2d'));
+    const is2dArr = dim === '2d-array';
     const is3 = dim === '3d' || dim === 'cube';
     const coordType = is3 ? 'vec3' : 'vec2';
     const uvExpr = coerceToType(raw, coordType);
+    const args = is2dArr
+      ? [uvExpr, opts.layer instanceof LoopIndexExpr ? opts.layer.toFloat() : coerceToType(opts.layer ?? 0, 'f32')]
+      : [uvExpr];
     const sampleId = this.texSampleCounter++;
     const sampler = String(opts.sampler ?? texSpec?.samplerName ?? (texSpec ? `${texture}_smp` : 'u_fieldSamp'));
     return makeUniqueExpr(
       'texSample',
       'vec4',
-      [uvExpr],
-      { sampleId, texture, sampler, dimension: is3 ? dim : '2d', coordType, inNonUniform: this.inNonUniform() },
+      args,
+      { sampleId, texture, sampler, dimension: is2dArr ? '2d-array' : is3 ? dim : '2d', coordType, inNonUniform: this.inNonUniform() },
       `texSample<vec4>#${sampleId}`
     );
   }
@@ -657,11 +661,15 @@ function emitExprSingleTarget(node, ref, target, ctx) {
     }
     case 'texSample': {
       const a0 = ref(node.args[0]);
-      const { sampleId, texture, sampler, inNonUniform } = node.value;
+      const { sampleId, texture, sampler, dimension, inNonUniform } = node.value;
+      const isArr = dimension === '2d-array';
+      const lyr = isArr ? (node.args[1] ? ref(node.args[1]) : '0.0') : null;
+      const wgslLyr = isArr ? `, i32(round(${lyr}))` : '';
+      const glslUv = isArr ? `vec3(${a0}, round(${lyr}))` : a0;
       if (ctx.stage === 'vertex') {
         return isWgsl
-          ? `textureSampleLevel(${texture}, ${sampler}, ${a0}, 0.0)`
-          : `textureLod(${texture}, ${a0}, 0.0)`;
+          ? `textureSampleLevel(${texture}, ${sampler}, ${a0}${wgslLyr}, 0.0)`
+          : `textureLod(${texture}, ${glslUv}, 0.0)`;
       }
       if (inNonUniform) {
         const hoist = ctx.hoistedGrads.get(sampleId);
@@ -669,12 +677,12 @@ function emitExprSingleTarget(node, ref, target, ctx) {
         const ddxVar = hoist ? hoist.ddxVar : (is3 ? ctx.fallbackDdx3Var : ctx.fallbackDdxVar);
         const ddyVar = hoist ? hoist.ddyVar : (is3 ? ctx.fallbackDdy3Var : ctx.fallbackDdyVar);
         return isWgsl
-          ? `textureSampleGrad(${texture}, ${sampler}, ${a0}, ${ddxVar}, ${ddyVar})`
-          : `textureGrad(${texture}, ${a0}, ${ddxVar}, ${ddyVar})`;
+          ? `textureSampleGrad(${texture}, ${sampler}, ${a0}${wgslLyr}, ${ddxVar}, ${ddyVar})`
+          : `textureGrad(${texture}, ${glslUv}, ${ddxVar}, ${ddyVar})`;
       }
       return isWgsl
-        ? `textureSample(${texture}, ${sampler}, ${a0})`
-        : `texture(${texture}, ${a0})`;
+        ? `textureSample(${texture}, ${sampler}, ${a0}${wgslLyr})`
+        : `texture(${texture}, ${glslUv})`;
     }
     default:
       return isWgsl ? emitNodeExprWgsl(node, ref, 'struct', false) : emitNodeExprGlsl(node, ref, 'struct');
@@ -979,10 +987,13 @@ function evalExprCpuDual(expr, env, wantAd) {
     }
     case 'texSample': {
       const uvR = evalExprCpuDual(expr.args[0], env, false);
+      const lyrR = expr.value.dimension === '2d-array' && expr.args[1] ? Math.round(evalExprCpuDual(expr.args[1], env, false).v) : null;
       const v = typeof env.sampleTexture === 'function'
         ? (expr.value.coordType === 'vec3'
           ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], uvR.v[2])
-          : env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1]))
+          : expr.value.dimension === '2d-array'
+            ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], lyrR ?? 0)
+            : env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1]))
         : [0.5, 0.5, 0.5, 1.0];
       return { v: [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 1], g: makeZeroGrad(4) };
     }

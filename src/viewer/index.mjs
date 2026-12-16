@@ -3,7 +3,7 @@
 // inside-solid camera diagnostic warning, WebGL 2 permanent-TDR fallback, and `<gelatin-viewer>` element.
 import {
   ANYTHING, computeBounds, createWarnOnce, didYouMean, entryTransform, ENVIRONMENT_KEYS, findObject, MATERIAL_KEYS, numberFrom,
-  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, resolveUniquePickId, timeOfDayPatch, transformBounds, vec3, warnUnknownKeys,
+  oneOf as oneOfRule, readLight, readOptions, REMOVED_ENVIRONMENT_KEYS, REMOVED_MATERIAL_KEYS, timeOfDayPatch, transformBounds, vec3, warnUnknownKeys,
 } from '../core/index.mjs';
 import { FrameTimes } from '../gpu/frame-times.mjs';
 import { OrbitCameraController, AOV_HOTKEY_MODES } from './camera.mjs';
@@ -13,71 +13,20 @@ const viewerIo = () => import('./viewer-io.mjs');
 
 export { OrbitCameraController } from './camera.mjs';
 
-// Note: mobile TBDR keeps shadows + SSAO enabled (Bar 3 Iso-Quality) while avoiding 4x MSAA + SSGI thermal blowup!
-const PROFILES = {
-  mobile: { maxDpr: 1.5, shadowSize: 1024, msaa: 1, ssao: true, ssgi: false, shadows: true, pbrTexSize: 512, softwareMaxDim: 320, drs: true },
-  low: { maxDpr: 1, shadowSize: 512, msaa: 1, ssao: false, ssgi: false, shadows: false, pbrTexSize: 256, softwareMaxDim: 320, drs: false },
-  medium: { maxDpr: 1.5, shadowSize: 1024, msaa: 1, ssao: true, ssgi: false, shadows: true, softwareMaxDim: 480, drs: false },
-  high: { maxDpr: 2, shadowSize: 1536, softwareMaxDim: 640, drs: false },
-  cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
-};
-const VALID_QUALITIES = ['auto', ...Object.keys(PROFILES)];
-
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries'.split(' ');
-const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
-  ...RENDERER_OPTIONS,
-  ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
-]);
-
-function detectAutoQuality(info = null) {
-  const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
-  const desc = info ? `${info.vendor || ''} ${info.architecture || ''} ${info.device || ''} ${info.description || ''}` : '';
-  if (/mali|adreno|powervr|imgtec|apple-gpu-mobile/i.test(desc) || /Mobi|Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return 'mobile';
-  if (/swiftshader|llvmpipe|software|warp/i.test(desc) || (typeof navigator !== 'undefined' && navigator.deviceMemory > 0 && navigator.deviceMemory <= 4)) return 'medium';
-  return 'high';
-}
-
 function makeAbortError(reason) {
   if (reason instanceof Error && reason.name === 'AbortError') return reason;
   return Object.assign(new Error(typeof reason === 'string' && reason ? reason : 'mountViewer was aborted'), { name: 'AbortError' });
 }
 
-/** Easing curves for `viewer.flyTo()`. */
-const FLY_EASINGS = /* @__PURE__ */ Object.freeze({
-  linear: (t) => t,
-  quadInOut: (t) => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2),
-  cubicOut: (t) => 1 - (1 - t) ** 3,
-  cubicInOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2),
-  expoOut: (t) => (t >= 1 ? 1 : 1 - (2 ** (-10 * t))),
-});
-
-/** The settings of each call of the viewer, see readOptions(). */
+/** Sync call option rules for the viewer (async calls validate inside lazy viewer-io.mjs). */
 const SETTINGS = /* @__PURE__ */ (() => {
-  const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), view = numberFrom(0);
+  const space = oneOfRule(['backing', 'css']), pixels = numberFrom(1), view = numberFrom(0), A = ANYTHING;
   return {
-    setScene: { autoFrame: ANYTHING, padding: numberFrom(0.01) }, pickAt: { space }, project: { space, view }, inspect: { samplePixels: ANYTHING },
-    setHDRI: { intensity: numberFrom(0), rotation: numberFrom(), background: ANYTHING, size: ANYTHING }, drawLines: { color: ANYTHING, closed: ANYTHING, pairs: ANYTHING },
-    renderToTexture: { width: pixels, height: pixels, texture: ANYTHING, format: ANYTHING, mipmaps: ANYTHING, clipPlane: ANYTHING, excludeIds: ANYTHING, gpuTexture: ANYTHING }, advance: { maxStep: numberFrom(0), waitGpu: ANYTHING, resumeRealtime: ANYTHING },
-    capturePNG: { width: pixels, height: pixels, aov: ANYTHING, useSoftware: ANYTHING }, setViews: { rect: ANYTHING, camera: ANYTHING },
-    flyTo: { duration: numberFrom(0), easing: ANYTHING, saveHome: ANYTHING },
+    project: { space, view }, inspect: { samplePixels: A }, setViews: { rect: A, camera: A },
+    drawLines: { id: A, color: A, colors: A, opacity: A, width: A, lineWidth: A, worldUnits: A, closed: A, pairs: A, dashSize: A, gapSize: A, blending: A, depthTest: A, depthWrite: A },
+    renderToTexture: { width: pixels, height: pixels, texture: A, format: A, mipmaps: A, clipPlane: A, excludeIds: A, gpuTexture: A, colorAttachments: A, depthTexture: A, stencil: A, draw: A, toneMapping: A, customOnly: A },
   };
 })();
-
-function readScene(input) {
-  const raw = input ?? {};
-  let scene = raw;
-  if (Array.isArray(raw)) scene = { objects: raw };
-  else if (raw.positions) scene = { objects: [{ id: raw.id ?? 'mesh_0', mesh: raw }] };
-  if (scene.objects && !scene.objects.every(Boolean)) scene.objects = scene.objects.filter(Boolean);
-  const objects = (scene.objects ??= []), used = new Set(objects.map((o) => o.pickId));
-  scene.materials ??= [];
-  objects.forEach((o, i) => {
-    if (o.id != null && o.pickId != null) return;
-    const id = String(o.id ?? `obj_${i}`), pickId = o.pickId ?? resolveUniquePickId(id, used);
-    if (Object.isExtensible(o)) Object.assign(o, { id, pickId }); else objects[i] = { ...o, id, pickId };
-  });
-  return scene;
-}
 
 function resolveContainer(c) {
   if (!c) throw new Error('mountViewer requires a container');
@@ -142,11 +91,9 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
   const readAov = (mode) => (Number.isInteger(mode) && AOV_HOTKEY_MODES[mode]) || oneOf(mode, AOV_HOTKEY_MODES, 'AOV mode');
 
-  checkKeys(opts, MOUNT_OPTIONS, 'mountViewer options');
-  const requestedQuality = oneOf(opts.quality ?? 'auto', VALID_QUALITIES, 'quality') ?? 'auto';
-  let quality = requestedQuality === 'auto' ? detectAutoQuality(null) : requestedQuality;
-  let profile = PROFILES[quality];
-  const wanted = oneOf(opts.preferredBackend ?? 'auto', ['auto', 'webgpu', 'webgl2', 'software'], 'preferredBackend') ?? 'auto';
+  const io = await viewerIo();
+  if (signal?.aborted) throw makeAbortError(signal.reason);
+  let { requestedQuality, quality, profile, wanted, rendererOptions } = io.prepareMountConfig(opts, note, oneOf);
   let aov = (opts.aov !== undefined && readAov(opts.aov)) || 'beauty';
 
   const ownsCanvas = !(typeof HTMLCanvasElement !== 'undefined' ? host instanceof HTMLCanvasElement : String(host.tagName || '').toUpperCase() === 'CANVAS');
@@ -166,7 +113,6 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   let drsScale = 1.0, drsEmaMs = 0, drsCooldown = 0, lowPowerLock = 0;
   const targetFrameMs = Math.max(4, Number(opts.targetFrameMs) || 16.7);
 
-  const rendererOptions = Object.fromEntries(RENDERER_OPTIONS.map((k) => [k, opts[k] ?? profile[k]]).filter(([, v]) => v !== undefined));
   let taaOn = Boolean(rendererOptions.taa), taaSettle = 0;
   let touch = () => { dirty = true; };
   rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
@@ -212,7 +158,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const isPlainInitScene = sceneOrFactory != null && typeof sceneOrFactory !== 'function' && typeof sceneOrFactory.then !== 'function' && !opts.grid;
   let preScene = null, earlySceneReady = null, earlySceneDone = false, earlySceneErr = null;
   if (isPlainInitScene) {
-    try { preScene = readScene(sceneOrFactory); } catch { preScene = null; }
+    try { preScene = io.readViewerScene(sceneOrFactory); } catch { preScene = null; }
   }
   const make = {
     async webgpu() {
@@ -223,10 +169,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
           .then((a) => a ?? (win ? null : navigator.gpu.requestAdapter()))
           .catch((err) => ({ earlyErr: err }))
         : null;
-      const [{ WebGpuCinemaRenderer }, { initWebGpuRenderer }] = await Promise.all([import('../gpu/renderer.mjs'), viewerIo()]);
-      const res = await initWebGpuRenderer({
-        WebGpuCinemaRenderer, canvas, rendererOptions, signal, earlyAdapter, note, requestedQuality, quality, detectAutoQuality,
-        profiles: PROFILES, opts, preScene, size, aov, makeAbortError,
+      const { WebGpuCinemaRenderer } = await import('../gpu/renderer.mjs');
+      const res = await io.initWebGpuRenderer({
+        WebGpuCinemaRenderer, canvas, rendererOptions, signal, earlyAdapter, note, requestedQuality, quality, detectAutoQuality: io.detectAutoQuality,
+        profiles: io.VIEWER_PROFILES, opts, preScene, size, aov, makeAbortError,
       });
       quality = res.quality; profile = res.profile;
       if (opts.drs === undefined) drsEnabled = Boolean(profile.drs);
@@ -262,7 +208,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   const camera = new OrbitCameraController({ ...opts.camera, reducedMotion: opts.reducedMotion ?? opts.camera?.reducedMotion, aspect: size.backingW / size.backingH, onWarning: note });
   const cameraGiven = ['eye', 'target', 'distance'].some((k) => opts.camera?.[k] != null);
   const times = new FrameTimes();
-  let scene = readScene(null), mounting = true, loads = 0, framed = false;
+  let scene = io.readViewerScene(null), mounting = true, loads = 0, framed = false;
   let elapsed = 0, frames = 0, stepped = false, lastTick = 0, raf = 0, onScreen = true, pageShown = typeof document === 'undefined' || !document.hidden, autoRender = true;
   let picks = Promise.resolve(), resizeTimer = 0;
   let lastFrameEnd = 0;
@@ -275,26 +221,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     flight = null;
     f.resolve({ completed: false, cancelled: true, camera: disposed ? null : view() });
   };
-
-  const applyFlightEnd = (f) => { camera.setPose(f.b, { immediate: true, saveHome: f.saveHome }); dirty = true; };
-
-  const stepFlight = (dt) => {
-    if (!flight) return false;
-    const f = flight, a = f.a, b = f.b;
-    f.elapsed += Math.max(0, dt);
-    const rawT = camera.reducedMotion || f.duration <= 0 ? 1 : Math.min(1, f.elapsed / f.duration);
-    if (rawT >= 1) { flight = null; applyFlightEnd(f); f.resolve({ completed: true, cancelled: false, camera: view() }); return true; }
-    const k = f.ease(rawT), mix = (x, y) => x + (y - x) * k, ortho = Boolean(a.ortho && b.ortho);
-    const upRaw = vec3.lerp(a.up, b.up, k);
-    camera.setPose({
-      target: vec3.lerp(a.target, b.target, k), up: vec3.len(upRaw) > 1e-6 ? vec3.normalize(upRaw) : b.up,
-      yaw: a.yaw + f.dYaw * k, pitch: mix(a.pitch, b.pitch), distance: mix(a.distance, b.distance),
-      fovY: mix(a.fovY, b.fovY), near: mix(a.near, b.near), far: mix(a.far, b.far), ortho,
-      ...(ortho && a.orthoHeight != null && b.orthoHeight != null ? { orthoHeight: mix(a.orthoHeight, b.orthoHeight) } : {}),
-    }, { immediate: true });
-    dirty = true;
-    return true;
-  };
+  const stepFlight = (dt) => Boolean(flight?.step(dt));
 
   let views = [], picking = 0;
   const edges = ([x, y, w, h], width, height) => {
@@ -421,20 +348,18 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
 
     async setScene(next, settings) {
       if (disposed) return null;
-      const { autoFrame, padding } = read('setScene', settings);
+      const { autoFrame, padding } = io.readAsyncOption('setScene', settings, note);
       const turn = ++loads, first = mounting;
       if (first && earlySceneErr) { const err = earlySceneErr; earlySceneErr = null; throw err; }
       const usedEarly = first && earlySceneDone && next === sceneOrFactory;
       const given = usedEarly ? preScene : (typeof next === 'function' ? await next(handle) : (next && typeof next.then === 'function' ? await next : next));
       if (disposed || turn !== loads) return null;
-      const loaded = usedEarly ? preScene : readScene(given);
-      for (const m of [...loaded.materials, ...loaded.objects.map((o) => o.material)]) if (m && typeof m === 'object') checkMaterial(m);
-      checkEnvironment(loaded.environment);
-      checkLights(loaded.lights);
+      const loaded = usedEarly ? preScene : io.readViewerScene(given);
+      io.checkSceneKeys(loaded, note);
       scene = loaded; liveLights = null; liveHdri = null;
       const hasContent = scene.objects.length > 0 || scene.scatterLayers?.length > 0;
       if (opts.grid && !scene.objects.some((o) => o.id === '__gelatin_grid__')) {
-        scene.objects.push((await viewerIo()).buildReferenceGrid(opts.grid));
+        scene.objects.push(io.buildReferenceGrid(opts.grid));
       }
       const ready = usedEarly ? earlySceneReady : renderer.setScene(scene);
       if (usedEarly) { earlySceneDone = false; earlySceneReady = null; }
@@ -472,16 +397,16 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     setLights(lights) { checkLights(lights); if (Array.isArray(lights)) liveLights = lights; call('setLights')(lights); },
 
     pickAt(x, y, settings) {
-      const { space } = read('pickAt', settings);
+      const { space } = io.readAsyncOption('pickAt', settings, note);
       if (!Number.isFinite(x + y)) note(`pickAt needs two numbers, got ${x}, ${y}.`);
-      const next = picks.then(() => viewerIo().then(({ pickViewer }) => pickViewer({
-        dpr: () => size.dpr, whyNotDrawn, isDisposed: () => disposed, commitResize, isDirty: () => dirty, draw,
+      const next = picks.then(() => io.pickViewer({
+        dpr: () => size.dpr, whyNotDrawn, isDisposed: () => disposed, commitResize, isDirty: () => dirty, draw, note,
         hasViews: () => views.length > 0, panes: () => panes(size.backingW, size.backingH),
         pickMain: (px, py) => { const k = vpDrs() ? 1 : drsScale; return renderer.pickAt(px * k, py * k, view()); },
         beginPick: () => { picking++; dirty = true; }, endPick: () => { picking--; },
         renderView: (state, box) => renderer.render(state, elapsed, { force: true, viewport: box, targetTexture: null }) !== false,
         pickView: (px, py, box, state) => renderer.pickAt(((px - box[0]) / box[2]) * size.backingW, ((py - box[1]) / box[3]) * size.backingH, state),
-      }, x, y, space)));
+      }, x, y, space));
       picks = next.catch(() => { /* caller receives rejection; queue continues */ });
       return next;
     },
@@ -489,7 +414,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     whenReady: later('whenReady'),
     whenTexturesReady: later('whenTexturesReady'),
     whenHdriReady: later('whenHdriReady', null),
-    setHDRI(source, settings) { const s = read('setHDRI', settings); liveHdri = source == null ? null : { source, settings: s }; return later('setHDRI', null)(source, s); },
+    setHDRI(source, settings) { const s = io.readAsyncOption('setHDRI', settings, note); liveHdri = source == null ? null : { source, settings: s }; return later('setHDRI', null)(source, s); },
     setTAA(on) { taaOn = Boolean(on); return later('setTAA')(on); },
     setSSR: later('setSSR'),
     async setShadows(enabled, strength) {
@@ -520,15 +445,30 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return true;
     },
 
-    drawLines(id, points, settings) {
+    drawLines(idOrPts, pointsOrOpts, settings) {
       if (disposed) return false;
-      const { color = '#ffffff', closed = false, pairs = false } = read('drawLines', settings);
-      const positions = Float32Array.from(Array.isArray(points) ? points.flat() : points ?? []), n = positions.length / 3;
-      if (!Number.isInteger(n) || n < 2 || (pairs && n % 2) || !positions.every(Number.isFinite)) { note(`drawLines("${id}") needs at least two points of three numbers${pairs ? ', two for every line' : ''}.`); return false; }
-      const count = pairs ? n : (closed ? n : n - 1) * 2;
-      const mesh = { positions, indices: Uint32Array.from({ length: count }, (_, i) => (pairs ? i : ((i >> 1) + (i & 1)) % n)), topology: 'line-list' };
-      if (scene.objects.some((o) => o.id === String(id))) return handle.setMesh(String(id), mesh) && handle.updateMaterial(String(id), { color });
-      return handle.add({ id, mesh, material: { color, unlit: true }, castShadow: false });
+      const named = typeof idOrPts === 'string', id = named ? idOrPts : (pointsOrOpts?.id ?? `lines_${scene.objects.length}`);
+      const pts = named ? pointsOrOpts : idOrPts, o = read('drawLines', named ? settings : pointsOrOpts);
+      const positions = Float32Array.from(Array.isArray(pts) ? pts.flat() : pts ?? []), n = positions.length / 3;
+      if (!Number.isInteger(n) || n < 2 || (o.pairs && n % 2) || !positions.every(Number.isFinite)) { note(`drawLines("${id}") needs at least two points of three numbers${o.pairs ? ', two for every line' : ''}.`); return false; }
+      const count = o.pairs ? n : (o.closed ? n : n - 1) * 2;
+      const mesh = { positions, indices: Uint32Array.from({ length: count }, (_, i) => (o.pairs ? i : ((i >> 1) + (i & 1)) % n)), topology: 'line-list', ...(o.colors ? { colors: o.colors } : null) };
+      const mat = { color: o.color ?? '#ffffff', unlit: true, ...(o.opacity !== undefined ? { opacity: o.opacity } : null), ...(o.width != null || o.lineWidth != null ? { lineWidth: o.lineWidth ?? o.width } : null), ...(o.worldUnits !== undefined ? { lineWorldUnits: o.worldUnits } : null), ...(o.dashSize != null || o.gapSize != null ? { lineDash: [o.dashSize ?? 4, o.gapSize ?? 2] } : null), ...(o.blending ? { blending: o.blending } : null), ...(o.depthTest !== undefined ? { depthTest: o.depthTest } : null), ...(o.depthWrite !== undefined ? { depthWrite: o.depthWrite } : null) };
+      if (scene.objects.some((x) => x.id === String(id))) return handle.setMesh(String(id), mesh) && handle.updateMaterial(String(id), mat);
+      const ok = handle.add({ id, mesh, material: mat, castShadow: false });
+      return named ? ok : (ok ? String(id) : false);
+    },
+
+    drawPoints(pointsOrOpts, opts) {
+      if (disposed) return '';
+      if (renderer.drawPoints) { touch(); return renderer.drawPoints(pointsOrOpts, opts); }
+      return io.drawFallbackPoints(handle, scene, pointsOrOpts, opts);
+    },
+
+    addSprite(id, opts) {
+      if (disposed) return '';
+      if (renderer.addSprite) { touch(); return renderer.addSprite(id, opts); }
+      return io.addFallbackSprite(handle, scene, id, opts);
     },
 
     setViews(list) {
@@ -553,10 +493,10 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     },
 
     ...Object.fromEntries([
-      ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights'.split(' ').map((k) => [k, call(k, false)]),
-      ...'setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere'.split(' ').map((k) => [k, later(k, null)]),
-      ...'addComputePass addRenderPass addShadowPass addPickPass'.split(' ').map((k) => [k, call(k, null)]),
-      ...'removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve'.split(' ').map((k) => [k, call(k)]),
+      ...'setUniform setTexture setMaterialTextures updateScatter updateSkinMatrices updateMorphWeights updateMeshVertices'.split(' ').map((k) => [k, call(k, false)]),
+      ...'setOceanIfft bakeShoreBathymetry setGI setVsm setRvt setPlanetAtmosphere setReflectionProbes bakeReflectionProbes'.split(' ').map((k) => [k, later(k, null)]),
+      ...'addComputePass addRenderPass addShadowPass addPickPass renderToCubemap'.split(' ').map((k) => [k, call(k, null)]),
+      ...'removePickPass removeCustomPass clearCustomPasses registerShadowBounds unregisterShadowBounds invalidateSunShadow requestDepthResolve setClipPlanes'.split(' ').map((k) => [k, call(k)]),
       ...'getOceanDebugViews getMainSceneBindGroupLayout getMainSceneBindGroup getFrameBuffer getResolvedDepthView getPrevViewProj getFloatingOrigin getWorldSubsystems'.split(' ').map((k) => [k, () => renderer[k]?.() ?? null]),
       ['getMsaaCount', () => renderer.getMsaaCount?.() ?? 1], ['hasValidPrevDepth', () => renderer.hasValidPrevDepth?.() ?? false],
     ]),
@@ -587,35 +527,11 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
     flyTo(pose, flyOpts = {}) {
       if (disposed) return Promise.resolve({ completed: false, cancelled: true, camera: null });
       cancelFlight();
-      const { duration = 1.2, easing = 'cubicInOut', saveHome = false } = read('flyTo', flyOpts);
-      let ease = FLY_EASINGS.cubicInOut;
-      if (typeof easing === 'function') ease = easing;
-      else if (typeof easing === 'string') {
-        const names = Object.keys(FLY_EASINGS);
-        const found = names.find((n) => n.toLowerCase() === easing.toLowerCase());
-        if (found) ease = FLY_EASINGS[found];
-        else note(`flyTo: unknown easing "${easing}" (valid: ${names.join(', ')}).${didYouMean(easing, names)}`);
-      }
-      const asp = aspect(), start = camera.getCameraState(asp);
-      const probe = new OrbitCameraController({
-        ...start, ortho: start.ortho, orthoHeight: start.orthoHeight ?? undefined,
-        minDistance: camera.minDistance, maxDistance: camera.maxDistance, aspect: asp, reducedMotion: true, onWarning: note,
-      });
-      probe.setPose(pose ?? {}, { immediate: true });
-      const end = probe.getCameraState(asp);
-      probe.dispose();
-
-      const dYaw = ((((end.yaw - start.yaw) + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-      const spec = { elapsed: 0, duration, ease, saveHome: Boolean(saveHome), a: start, b: end, dYaw };
-      if (duration <= 0 || camera.reducedMotion) {
-        applyFlightEnd(spec);
-        return Promise.resolve({ completed: true, cancelled: false, camera: view() });
-      }
-      return new Promise((resolve) => {
-        flight = { ...spec, resolve };
-        dirty = true;
-        wake();
-      });
+      return io.startViewerFlight({
+        isDisposed: () => disposed, camera, aspect, view, note, markDirty: () => { dirty = true; },
+        setFlight: (f) => { flight = f; dirty = true; wake(); },
+        clearFlight: (f) => { if (flight === f) flight = null; },
+      }, pose, flyOpts);
     },
 
     getTelemetry() {
@@ -626,17 +542,18 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       };
     },
 
-    async advance(seconds = 1 / 60, settings) {
-      const { maxStep = 0, waitGpu = true, resumeRealtime = false } = settings === undefined ? {} : read('advance', settings);
+    advance(seconds = 1 / 60, settings) {
       if (!(seconds >= 0)) note(`advance needs a number of seconds from 0 up, got ${seconds}. The clock stays.`);
-      if (disposed) return { time: elapsed, frameIndex: frames, rendered: false };
-      if (resizeTimer) commitResize();
-      stepped = !resumeRealtime;
-      const total = Math.max(0, Number(seconds) || 0), steps = maxStep > 0 && total > maxStep ? Math.ceil(total / maxStep) : 1;
-      for (let s = 0; s < steps; s++) { const dt = total / steps; elapsed += dt; stepFlight(dt); camera.update(dt); runTick(dt); }
-      const rendered = draw();
-      if (waitGpu) await renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost */ });
-      return { time: elapsed, frameIndex: frames, rendered };
+      return io.advanceViewer({
+        isDisposed: () => disposed,
+        commitResize: () => { if (resizeTimer) commitResize(); },
+        setStepped: (v) => { stepped = v; },
+        step: (dt) => { elapsed += dt; stepFlight(dt); camera.update(dt); runTick(dt); },
+        draw,
+        note,
+        waitGpu: () => renderer.device?.queue.onSubmittedWorkDone().catch(() => { /* the card was lost */ }),
+        result: (rendered) => ({ time: elapsed, frameIndex: frames, rendered }),
+      }, seconds, settings);
     },
 
     project(what, settings) {
@@ -683,15 +600,14 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       };
     },
 
-    async capturePNG(settings) {
-      const o = read('capturePNG', settings), { captureViewerPng } = await viewerIo();
-      return captureViewerPng({
+    capturePNG(settings) {
+      return io.captureViewerPng({
         isDisposed: () => disposed, whenTexturesReady: () => renderer.whenTexturesReady(), commitResize, note,
         size: () => size, aov: () => aov, readAov, cameraState: (asp) => camera.getCameraState(asp), backend: () => backend,
         resize: (w, h) => renderer.resize(w, h, size.dpr), restoreSize: () => renderer.resize(...scaled(), size.dpr),
         setAov: (m) => renderer.setAOVMode(m), render: (w, h) => render(w, h, true), whyNotDrawn,
         copyCanvas: (w, h) => copyCanvas(canvas, w, h).copy, draw, scene: () => scene, elapsed: () => elapsed, environment: () => renderer.environment,
-      }, o);
+      }, settings);
     },
 
     dispose() {
@@ -706,7 +622,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', onPageShown);
       camera.dispose(); renderer.dispose();
       if (ownsCanvas) canvas.remove();
-      scene = readScene(null);
+      scene = io.readViewerScene(null);
     },
   };
 

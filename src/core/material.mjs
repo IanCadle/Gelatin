@@ -6,32 +6,21 @@ import { didYouMean, tell, warnUnknownKeys } from './names.mjs';
 /** Draw layers, in the order of their codes in packed instance flags. */
 export const RENDER_LAYERS = /* @__PURE__ */ Object.freeze(['opaque', 'cutout', 'water', 'glass', 'wboit', 'shadow-catcher']);
 
+/** The settings of a material that hold a picture. */
+export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture metallicRoughnessTexture occlusionTexture emissiveTexture transmissionTexture anisotropyTexture thicknessTexture clearcoatNormalTexture sheenColorTexture sheenRoughnessTexture iridescenceTexture iridescenceThicknessTexture'.split(' ');
+
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
-  'id', 'name', 'layer', 'alphaMode', 'alphaCutoff', 'opacity', 'doubleSided', 'unlit', 'shadowCatcher',
-  'color', 'roughness', 'metallic', 'clearcoat', 'clearcoatRoughness', 'emissive', 'emissiveIntensity',
-  'ior', 'transmission', 'thickness', 'dispersion', 'absorption',
-  'sheenColor', 'sheenRoughness', 'iridescence', 'iridescenceIor', 'iridescenceThicknessRange',
-  'specularFactor', 'specularColor',
-  'texture', 'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
-  'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture', 'sheenColorTexture', 'sheenRoughnessTexture', 'iridescenceTexture', 'iridescenceThicknessTexture',
-  'uvScale', 'uvOffset', 'uvRotation', 'wrapS', 'wrapT', 'triplanar', 'normalStrength', 'aoStrength',
-  'edgeWear', 'edgeWearColor', 'edgeWearRoughDelta', 'cavityDarken',
-  'anisotropy', 'anisoMode', 'anisoAngle', 'sss', 'wind', 'windFreq',
-  'uniforms', 'fieldGraph', 'sourceTag', 'extensions', 'extras',
+  ...TEXTURE_SLOTS,
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
-
-/** The settings of a material that hold a picture. */
-export const TEXTURE_SLOTS = [
-  'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'transmissionTexture',
-  'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture', 'sheenColorTexture', 'sheenRoughnessTexture', 'iridescenceTexture', 'iridescenceThicknessTexture',
-];
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
 const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
 /** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
 export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 
+const ABSORB_MSG = 'Use "absorption": -ln(attenuationColor) / attenuationDistance per channel.';
 const REBUILD = 'It is no longer built in. Build the effect with defineMaterial().';
 const UNDRAWN = 'Nothing draws it. Remove it.';
 
@@ -48,13 +37,13 @@ export const REMOVED_MATERIAL_KEYS = /* @__PURE__ */ Object.freeze({
   cavityDarkening: 'cavityDarken', cavityStrength: 'cavityDarken', cavityAO: 'cavityDarken', ao: 'aoStrength',
   anisotropyMode: 'anisoMode', brushedMode: 'anisoMode', anisoAngleRad: 'anisoAngle', anisotropyRotation: 'anisoAngle',
   beerLambert: 'absorption', tint: 'absorption', absorptionColor: 'absorption',
-  attenuationColor: 'Use "absorption": -ln(attenuationColor) / attenuationDistance per channel.',
-  attenuationDistance: 'Use "absorption": -ln(attenuationColor) / attenuationDistance per channel.',
+  attenuationColor: ABSORB_MSG,
+  attenuationDistance: ABSORB_MSG,
   alphaCutout: 'alphaCutoff', alpha: 'opacity', transparent: 'Use alphaMode: "BLEND".',
   sssWrap: 'sss', subsurface: 'sss', windAmp: 'wind',
   kind: 'Use "layer" to choose how a material is drawn.',
   moss: REBUILD, mossTop: REBUILD, mossAmount: REBUILD, shorelineWetness: REBUILD, wetness: REBUILD,
-  depthWrite: 'The layer decides it. Remove it.', flags: UNDRAWN, bakePreset: UNDRAWN, label: UNDRAWN, baked: UNDRAWN, textureBaked: UNDRAWN,
+  flags: UNDRAWN, bakePreset: UNDRAWN, label: UNDRAWN, baked: UNDRAWN, textureBaked: UNDRAWN,
   bark: UNDRAWN, canopy: UNDRAWN, height: UNDRAWN,
   sheen: 'Use "sheenColor" and "sheenRoughness".',
   specular: 'Use "specularFactor" and "specularColor".',
@@ -84,12 +73,9 @@ const oneOf = (value, names, where, code = 'INVALID_NAME') => {
   return null;
 };
 
-const ALPHA_MODES = /* @__PURE__ */ Object.freeze(['OPAQUE', 'MASK', 'BLEND']);
+const ALPHA_MAP = { OPAQUE: 'opaque', MASK: 'cutout', BLEND: 'wboit' };
+const ALPHA_MODES = /* @__PURE__ */ Object.keys(ALPHA_MAP);
 
-/**
- * The layer a material is drawn in. First match wins: an explicit `layer`; transmission above 0.05 is glass;
- * `alphaMode`; an `alphaCutoff` above 0 is cutout; opacity (or colour alpha) below 1 is see-through; otherwise opaque.
- */
 export function materialLayer(desc, report = null) {
   const m = desc ?? {};
   if (m.layer != null) {
@@ -99,18 +85,37 @@ export function materialLayer(desc, report = null) {
   if (m.shadowCatcher) return 'shadow-catcher';
   if (m.transmission > 0.05) return 'glass';
   if (m.alphaMode != null) {
-    if (m.alphaMode === 'MASK') return 'cutout';
-    if (m.alphaMode === 'BLEND') return 'wboit';
-    if (m.alphaMode === 'OPAQUE') return 'opaque';
+    if (Object.hasOwn(ALPHA_MAP, m.alphaMode)) return ALPHA_MAP[m.alphaMode];
     oneOf(m.alphaMode, ALPHA_MODES, places(m, report)('alphaMode'));
   }
-  if (m.alphaCutoff > 0) return 'cutout';
-  const alpha = m.opacity ?? parseColorAlpha(m.color) ?? 1;
-  return alpha < 1 ? 'wboit' : 'opaque';
+  return m.alphaCutoff > 0 ? 'cutout' : (m.opacity ?? parseColorAlpha(m.color) ?? 1) < 1 ? 'wboit' : 'opaque';
 }
 
 const ANISO_MODES = { straight: 0, linear: 0, radial: 1, sunburst: 1, tangential: 2, lathe: 2, cylindrical: 2, ring: 2 };
 const WRAP_MODES = { repeat: 0, 10497: 0, clamp: 1, 'clamp-to-edge': 1, 33071: 1, mirror: 2, 'mirrored-repeat': 2, 33648: 2 };
+const BLEND_MODES = /* @__PURE__ */ 'normal additive multiply subtractive premultiplied custom'.split(' ');
+const POINT_SHAPES = /* @__PURE__ */ 'disc soft square ring'.split(' ');
+const ST_CMP = /* @__PURE__ */ 'never less equal less-equal greater not-equal greater-equal always'.split(' ');
+const ST_OP = /* @__PURE__ */ 'keep zero replace invert increment-clamp decrement-clamp increment-wrap decrement-wrap'.split(' ');
+
+const I = Infinity, fin = Number.isFinite;
+function normClipPlanes(raw, w) {
+  if (!Array.isArray(raw) || !raw.length) return null;
+  const out = [];
+  for (let i = 0; i < raw.length && out.length < 6; i++) {
+    const p = raw[i], a = p?.normal ?? p, x = +(a?.[0] ?? a?.x ?? p?.nx), y = +(a?.[1] ?? a?.y ?? p?.ny), z = +(a?.[2] ?? a?.z ?? p?.nz), d = +(p?.constant ?? p?.d ?? p?.[3] ?? 0), l = Math.hypot(x, y, z);
+    if (l > 1e-8 && fin(d)) out.push([x / l, y / l, z / l, d / l]);
+    else tell(w, 'NON_FINITE_VALUE', `invalid clipPlanes[${i}]`);
+  }
+  return out.length ? out : null;
+}
+
+function normStencil(s, w) {
+  if (!s || typeof s !== 'object') return null;
+  const op = (q, k) => oneOf(q?.[k] ?? s[k] ?? 'keep', ST_OP, w) ?? 'keep';
+  const f = (q) => ({ compare: oneOf(q?.compare ?? s.compare ?? 'always', ST_CMP, w) ?? 'always', failOp: op(q, 'failOp'), depthFailOp: op(q, 'depthFailOp'), passOp: op(q, 'passOp') });
+  return { front: f(s.front), back: f(s.back), readMask: (s.readMask ?? 255) & 255, writeMask: (s.writeMask ?? 255) & 255, reference: (s.reference ?? s.ref ?? 0) & 255 };
+}
 
 const code = (value, table, where) => {
   if (value == null) return 0;
@@ -146,11 +151,16 @@ export function normalizeMaterial(desc = {}, report = null) {
     if (v < lo || v > hi) tell(at(key), 'RANGE', `${v} is outside ${lo}..${hi}; clamped.`);
     return clamp(v, lo, hi);
   };
-  const pair = (key, dflt) => {
-    const v = m[key], p = typeof v === 'number' ? [v, v] : v ?? [dflt, dflt];
-    if (Number.isFinite(p[0]) && Number.isFinite(p[1])) return [p[0], p[1]];
-    tell(at(key), 'NON_FINITE_VALUE', `must be a number or [u, v]; using ${dflt}.`);
-    return [dflt, dflt];
+  const pair = (key, dflt, nonNeg = false) => {
+    const v = m[key], d = Array.isArray(dflt) ? dflt : [dflt, dflt];
+    if (v == null) return [d[0], d[1]];
+    const p = typeof v === 'number' ? [v, v] : v;
+    if (fin(p?.[0]) && fin(p?.[1])) {
+      if (nonNeg && (p[0] < 0 || p[1] < 0)) tell(at(key), 'RANGE', `${JSON.stringify([p[0], p[1]])} must be >= 0; clamped.`);
+      return nonNeg ? [Math.max(0, p[0]), Math.max(0, p[1])] : [p[0], p[1]];
+    }
+    tell(at(key), 'NON_FINITE_VALUE', `must be a number or [${nonNeg ? 'min, max' : 'u, v'}]; using ${nonNeg ? `[${d[0]}, ${d[1]}]` : d[0]}.`);
+    return [d[0], d[1]];
   };
   const color = (key, dflt) => parseColorLinear(m[key], dflt, at(key));
   const reflectance = (key, dflt) => {
@@ -171,89 +181,78 @@ export function normalizeMaterial(desc = {}, report = null) {
   const transmission = num('transmission', glass ? 0.85 : 0);
   const opacity = num('opacity', parseColorAlpha(m.color) ?? 1);
   const base = reflectance('color', [0.78, 0.78, 0.78]);
-  const rangePair = (key, dflt) => {
-    const v = m[key];
-    if (v == null) return [dflt[0], dflt[1]];
-    const p = typeof v === 'number' ? [v, v] : v;
-    if (Number.isFinite(p?.[0]) && Number.isFinite(p?.[1])) {
-      if (p[0] < 0 || p[1] < 0) tell(at(key), 'RANGE', `${JSON.stringify([p[0], p[1]])} must be >= 0; clamped.`);
-      return [Math.max(0, p[0]), Math.max(0, p[1])];
-    }
-    tell(at(key), 'NON_FINITE_VALUE', `must be a number or [min, max]; using [${dflt[0]}, ${dflt[1]}].`);
-    return [dflt[0], dflt[1]];
-  };
   const images = TEXTURE_SLOTS.some((k) => m[k] != null);
   const texture = m.texture == null || m.texture === 'none' || m.texture === 'solid' ? null : m.texture;
   const procedural = texture !== null && !images;
 
+  const pick = (k, list, dflt) => (m[k] == null ? dflt : (oneOf(String(m[k]).toLowerCase(), list, at(k)) ?? dflt)), ld = m.lineDash;
   return {
-    id: m.id ?? null,
-    name: m.name ?? m.id ?? null,
-    layer,
+    id: m.id ?? null, name: m.name ?? m.id ?? null, layer,
     alphaCutoff: layer === 'cutout' ? num('alphaCutoff', 0.5) : 0,
     opacity: layer === 'opaque' ? 1 : opacity,
-    doubleSided: Boolean(m.doubleSided),
-    unlit: Boolean(m.unlit),
-    shadowCatcher: Boolean(m.shadowCatcher || layer === 'shadow-catcher'),
-
+    doubleSided: !!m.doubleSided, unlit: !!m.unlit,
+    shadowCatcher: !!(m.shadowCatcher || layer === 'shadow-catcher'),
     color: base,
     roughness: num('roughness', glass ? 0.06 : water ? 0.08 : 0.55),
     metallic: num('metallic', 0),
     clearcoat: num('clearcoat', 0),
     clearcoatRoughness: num('clearcoatRoughness', 0.08),
     emissive: color('emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]),
-    emissiveIntensity: num('emissiveIntensity', 1, 0, Infinity),
-
-    ior: num('ior', water ? 1.333 : 1.5, 1, Infinity),
+    emissiveIntensity: num('emissiveIntensity', 1, 0, I),
+    ior: num('ior', water ? 1.333 : 1.5, 1, I),
     transmission,
-    thickness: num('thickness', 0.05, 0, Infinity),
-    dispersion: num('dispersion', transmission > 0.1 ? 0.025 : 0, 0, Infinity),
+    thickness: num('thickness', 0.05, 0, I),
+    dispersion: num('dispersion', transmission > 0.1 ? 0.025 : 0, 0, I),
     absorption: color('absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]),
-
     sheenColor: reflectance('sheenColor', [0, 0, 0]),
     sheenRoughness: num('sheenRoughness', 0),
     iridescence: num('iridescence', 0),
-    iridescenceIor: num('iridescenceIor', 1.3, 1, Infinity),
-    iridescenceThicknessRange: rangePair('iridescenceThicknessRange', [100, 400]),
+    iridescenceIor: num('iridescenceIor', 1.3, 1, I),
+    iridescenceThicknessRange: pair('iridescenceThicknessRange', [100, 400], true),
     specularFactor: num('specularFactor', 1),
     specularColor: color('specularColor', [1, 1, 1]),
-
     texture,
-    baseColorTexture: m.baseColorTexture ?? null,
-    normalTexture: m.normalTexture ?? null,
-    metallicRoughnessTexture: m.metallicRoughnessTexture ?? null,
-    occlusionTexture: m.occlusionTexture ?? null,
-    emissiveTexture: m.emissiveTexture ?? null,
-    transmissionTexture: m.transmissionTexture ?? null,
-    anisotropyTexture: m.anisotropyTexture ?? null,
-    thicknessTexture: m.thicknessTexture ?? null,
-    clearcoatNormalTexture: m.clearcoatNormalTexture ?? null,
-    sheenColorTexture: m.sheenColorTexture ?? null,
-    sheenRoughnessTexture: m.sheenRoughnessTexture ?? null,
-    iridescenceTexture: m.iridescenceTexture ?? null,
-    iridescenceThicknessTexture: m.iridescenceThicknessTexture ?? null,
-    uvScale: pair('uvScale', 1),
-    uvOffset: pair('uvOffset', 0),
-    uvRotation: num('uvRotation', 0, -Infinity, Infinity),
+    ...Object.fromEntries(TEXTURE_SLOTS.map((k) => [k, m[k] ?? null])),
+    uvScale: pair('uvScale', 1), uvOffset: pair('uvOffset', 0),
+    uvRotation: num('uvRotation', 0, -I, I),
     wrapS: code(m.wrapS ?? m.baseColorTexture?.wrapS, WRAP_MODES, at('wrapS')),
     wrapT: code(m.wrapT ?? m.baseColorTexture?.wrapT, WRAP_MODES, at('wrapT')),
-    triplanar: typeof m.triplanar === 'boolean' ? Number(m.triplanar) : num('triplanar', 0),
-    normalStrength: num('normalStrength', m.normalTexture?.scale ?? 1, -Infinity, Infinity),
+    triplanar: typeof m.triplanar === 'boolean' ? +m.triplanar : num('triplanar', 0),
+    normalStrength: num('normalStrength', m.normalTexture?.scale ?? 1, -I, I),
     aoStrength: num('aoStrength', m.occlusionTexture?.strength ?? (images ? 1 : 0.85)),
-
-    edgeWear: num('edgeWear', procedural ? 0.3 : 0, 0, Infinity),
+    edgeWear: num('edgeWear', procedural ? 0.3 : 0, 0, I),
     edgeWearColor: reflectance('edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))),
     edgeWearRoughDelta: num('edgeWearRoughDelta', -0.16, -1, 1),
     cavityDarken: num('cavityDarken', procedural ? 0.6 : 0),
-
     anisotropy: num('anisotropy', 0, -1, 1),
     anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, at('anisoMode')),
-    anisoAngle: num('anisoAngle', 0, -Infinity, Infinity),
+    anisoAngle: num('anisoAngle', 0, -I, I),
     sss: num('sss', 0),
-    wind: num('wind', 0, 0, Infinity),
-    windFreq: num('windFreq', 1.25, 0, Infinity),
-
-    uniforms,
-    fieldGraph: m.fieldGraph ?? null,
+    wind: num('wind', 0, 0, I),
+    windFreq: num('windFreq', 1.25, 0, I),
+    depthTest: m.depthTest !== false,
+    depthWrite: typeof m.depthWrite === 'boolean' ? m.depthWrite : null,
+    colorWrite: m.colorWrite !== false,
+    blending: m.blending == null ? (m.blend ? 'custom' : 'normal') : pick('blending', BLEND_MODES, 'normal'),
+    blend: m.blend && typeof m.blend === 'object' ? { color: m.blend.color ?? null, alpha: m.blend.alpha ?? null } : null,
+    polygonOffset: !!m.polygonOffset,
+    polygonOffsetFactor: num('polygonOffsetFactor', 0, -1e4, 1e4),
+    polygonOffsetUnits: num('polygonOffsetUnits', 0, -1e4, 1e4),
+    wireframe: !!m.wireframe,
+    wireframeWidth: num(m.wireframeWidth != null ? 'wireframeWidth' : 'wireframeLineWidth', 1.25, 0.25, 32),
+    wireframeColor: m.wireframeColor != null ? color('wireframeColor', [1, 1, 1]) : null,
+    clipPlanes: normClipPlanes(m.clipPlanes, at('clipPlanes')),
+    clipIntersection: !!m.clipIntersection,
+    stencil: normStencil(m.stencil, at('stencil')),
+    pointSize: num('pointSize', 4, 0.25, 1024),
+    sizeAttenuation: typeof m.sizeAttenuation === 'boolean' ? m.sizeAttenuation : !!m.billboard,
+    pointShape: pick('pointShape', POINT_SHAPES, 'disc'),
+    lineWidth: num('lineWidth', 1.75, 0.25, 1024),
+    lineWorldUnits: !!m.lineWorldUnits,
+    lineDash: Array.isArray(ld) && fin(ld[0]) && fin(ld[1]) ? [Math.max(1e-4, ld[0]), Math.max(0, ld[1])] : (ld === true || m.lineDashSize != null ? [num('lineDashSize', 0.2, 1e-4, I), num('lineGapSize', 0.1, 0, I)] : null),
+    billboard: m.billboard === 'cylindrical' ? 'cylindrical' : !!m.billboard,
+    spriteCenter: pair('spriteCenter', 0.5),
+    spriteRotation: num('spriteRotation', 0, -I, I),
+    uniforms, fieldGraph: m.fieldGraph ?? null,
   };
 }

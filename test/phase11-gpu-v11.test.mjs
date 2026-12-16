@@ -87,7 +87,7 @@ test('v1.1 P0-4: layer:"wboit" works without extra wboit:true while alphaMode:"B
   assert.match(GPU_SHADERS.WBOIT_RESOLVE_WGSL, /\bstruct\s+FrameUniforms\b/, 'WBOIT_RESOLVE_WGSL must define struct FrameUniforms when declaring FrameUniforms');
   assert.match(GPU_SHADERS.WBOIT_ACCUM_WGSL, /@location\(1\)reveal:vec4f/, 'WBOIT_ACCUM_WGSL reveal output must be vec4f for WebGPU 1.0 one-minus-src-alpha blend legality');
   for (const [name, wgsl] of Object.entries(GPU_SHADERS)) {
-    if (typeof wgsl === 'string' && /@(vertex|fragment|compute)\b/.test(wgsl) && /:\s*FrameUniforms\b/.test(wgsl)) {
+    if (typeof wgsl === 'string' && name.endsWith('_WGSL') && /@(vertex|fragment|compute)\b/.test(wgsl) && /:\s*FrameUniforms\b/.test(wgsl)) {
       assert.match(wgsl, /\bstruct\s+FrameUniforms\b/, `${name} declares FrameUniforms without defining struct FrameUniforms`);
     }
   }

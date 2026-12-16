@@ -424,15 +424,19 @@ export declare function createReadbackRing(
 // Full-Mip 2D / 3D / Cube / BC Texture Uploader (G5-upload)
 // ============================================================================
 
-export type UploadTextureDimension = '2d' | '3d' | 'cube';
+export type UploadTextureDimension = '2d' | '2d-array' | '3d' | 'cube';
 export type UploadTextureViewDimension = '2d' | '2d-array' | '3d' | 'cube' | 'cube-array';
 
 export type UploadTextureFormat =
+  | 'r8unorm'
+  | 'rg8unorm'
   | 'rgba8unorm'
   | 'rgba8unorm-srgb'
   | 'rgba16float'
   | 'rg16float'
   | 'r32float'
+  | 'rg32float'
+  | 'rgba32float'
   | 'r16float'
   | 'bc1-rgba-unorm'
   | 'bc1-rgba-unorm-srgb'

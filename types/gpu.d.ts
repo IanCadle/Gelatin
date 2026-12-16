@@ -8,9 +8,10 @@
  */
 
 import type {
-  AreaLightDesc, AreaLightEntry, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, GelatinScene, GiVolumeDesc, MaterialInput, MeshData,
-  NumericArray, PresetName, RenderLayer, ResolvedEnvironment, ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry,
-  SceneStyleInput, SunShadowBounds, TextureInput, TransformInput, Vec3, Vec3Input,
+  AreaLightDesc, AreaLightEntry, ClipPlaneInput, ColorInput, DecalDesc, DecalEntry, EnvironmentInput, GelatinScene, GiVolumeDesc,
+  MaterialBlendPreset, MaterialInput, MeshData, NumericArray, PointShapeMode, PresetName, RenderLayer, ResolvedEnvironment,
+  ResolvedMaterial, SceneAddOptions, SceneObjectEntry, SceneScatterEntry, SceneStyleInput, StencilStateInput, SunShadowBounds,
+  TextureInput, TransformInput, Vec2Input, Vec3, Vec3Input,
 } from './core.js';
 import type { MaterialDesc } from './field.js';
 import type {
@@ -275,6 +276,8 @@ export interface CustomRenderPassDesc extends CustomPipelineDesc {
   blend?: CustomRenderPassBlend;
   depthWrite?: boolean;
   depthCompare?: 'never' | 'less' | 'equal' | 'less-equal' | 'greater' | 'not-equal' | 'greater-equal' | 'always';
+  /** Opt-in stencil test/write configuration for custom render passes. */
+  stencil?: StencilStateInput | null;
   multisample?: GPUMultisampleState;
   createResources?: (ctx: CustomPassContext) => CustomPassResources;
   updateUniforms?: (ctx: CustomPassUpdateContext) => void;
@@ -617,9 +620,91 @@ export interface SceneEdits {
   updateTransforms(edits: readonly TransformEdit[]): number;
   setVisible(ref: string | number, visible: boolean): boolean;
   setMesh(ref: string | number, mesh: MeshData): boolean;
+  /** In-place partial or full vertex slab streaming (`0` index/pipeline/bind-group rebuilds). */
+  updateMeshVertices(ref: string | number | MeshData, patch: MeshVertexPatch, opts?: UpdateMeshVerticesOptions): boolean;
   /** `ref`: the id of the object that wears the skin, the skin's id or name, or its place in `scene.skins`. */
   updateSkinMatrices(ref: string | number, jointMatrices: NumericArray): boolean;
   updateMorphWeights(ref: string | number, weights: NumericArray): boolean;
+}
+
+export interface MeshVertexPatch {
+  positions?: Float32Array | ArrayLike<number>;
+  pos?: Float32Array | ArrayLike<number>;
+  normals?: Float32Array | ArrayLike<number>;
+  norm?: Float32Array | ArrayLike<number>;
+  uvs?: Float32Array | ArrayLike<number>;
+  uv?: Float32Array | ArrayLike<number>;
+  uvs1?: Float32Array | ArrayLike<number>;
+  attributes?: Float32Array | ArrayLike<number>;
+  attr?: Float32Array | ArrayLike<number>;
+  colors?: Float32Array | Uint8Array | ArrayLike<number>;
+  col?: Float32Array | Uint8Array | ArrayLike<number>;
+  tangents?: Float32Array | ArrayLike<number>;
+  sizes?: Float32Array | ArrayLike<number>;
+}
+
+export interface UpdateMeshVerticesOptions {
+  startVertex?: number;
+  vertexCount?: number;
+  recomputeNormals?: boolean;
+  bounds?: { min: Vec3Input; max: Vec3Input } | { center: Vec3Input; half?: Vec3Input; radius: number };
+  tightBounds?: boolean;
+  isolate?: boolean;
+  resetTaa?: boolean;
+}
+
+export interface DrawPointsOptions {
+  id?: string;
+  positions?: Float32Array | readonly Vec3Input[];
+  colors?: Float32Array | Uint8Array | readonly number[];
+  sizes?: Float32Array | readonly number[];
+  color?: ColorInput;
+  opacity?: number;
+  size?: number;
+  sizeAttenuation?: boolean;
+  shape?: PointShapeMode;
+  texture?: ExternalTextureSource;
+  blending?: MaterialBlendPreset;
+  blend?: GPUBlendState;
+  depthTest?: boolean;
+  depthWrite?: boolean;
+  transform?: TransformInput;
+}
+
+export interface AddSpriteOptions {
+  pos?: Vec3Input;
+  scale?: Vec2Input | Vec3Input | number;
+  rotation?: number;
+  center?: Vec2Input;
+  sizeAttenuation?: boolean;
+  cylindrical?: boolean;
+  color?: ColorInput;
+  opacity?: number;
+  texture?: ExternalTextureSource;
+  uvOffset?: Vec2Input;
+  uvScale?: Vec2Input;
+  alphaCutoff?: number;
+  blending?: MaterialBlendPreset;
+  blend?: GPUBlendState;
+  depthTest?: boolean;
+  depthWrite?: boolean;
+}
+
+export interface DrawLinesOptions {
+  id?: string;
+  color?: ColorInput;
+  colors?: Float32Array | Uint8Array | readonly number[];
+  opacity?: number;
+  width?: number;
+  lineWidth?: number;
+  worldUnits?: boolean;
+  pairs?: boolean;
+  closed?: boolean;
+  dashSize?: number;
+  gapSize?: number;
+  blending?: MaterialBlendPreset;
+  depthTest?: boolean;
+  depthWrite?: boolean;
 }
 
 export interface HdriOptions {
@@ -703,14 +788,76 @@ export interface OceanDebugViews {
   sampleSpectrumPreview(outRgba: Uint8ClampedArray, size: number, time?: number, cascade?: number): void;
 }
 
+export type RttAovSemantic = 'beauty' | 'normal' | 'albedo' | 'roughness' | 'depth' | 'pickId';
+
+export interface MrtColorAttachmentSpec {
+  format?: string;
+  aov?: RttAovSemantic;
+  texture?: GPUTexture | null;
+  view?: GPUTextureView | null;
+  loadOp?: 'clear' | 'load';
+  clearValue?: { r: number; g: number; b: number; a: number } | readonly [number, number, number, number];
+}
+
 export interface GpuRenderToTextureHandle {
   texture: GPUTexture;
   view: GPUTextureView;
+  textures: readonly GPUTexture[];
+  views: readonly GPUTextureView[];
+  depthTexture: GPUTexture | null;
+  depthView: GPUTextureView | null;
   width: number;
   height: number;
   format: string;
+  formats: readonly string[];
   mipLevelCount: number;
+  destroy(): void;
   dispose(): void;
+}
+
+export interface RenderToCubemapOptions {
+  size?: number;
+  near?: number;
+  far?: number;
+  format?: 'rgba16float' | 'rgba8unorm';
+  mipmaps?: boolean;
+  pmrem?: boolean;
+  computeSH?: boolean;
+  excludeIds?: readonly (string | number)[] | Set<string | number> | null;
+  target?: GpuCubemapHandle | null;
+  clipPlanes?: readonly ClipPlaneInput[] | null;
+}
+
+export interface GpuCubemapHandle {
+  texture: GPUTexture;
+  cubeView: GPUTextureView;
+  rawTexture: GPUTexture;
+  faceViews: readonly GPUTextureView[];
+  pmremTexture: GPUTexture | null;
+  shCoefficients: Float32Array | null;
+  shReady?: Promise<Float32Array | null> | null;
+  size: number;
+  format: string;
+  mipLevelCount: number;
+  dimension: 'cube';
+  destroy(): void;
+  dispose(): void;
+}
+
+export interface ReflectionProbeDesc {
+  id: string;
+  center: Vec3Input;
+  boxMin: Vec3Input;
+  boxMax: Vec3Input;
+  size?: number;
+  near?: number;
+  far?: number;
+  blendDistance?: number;
+  intensity?: number;
+  priority?: number;
+  excludeIds?: readonly (string | number)[];
+  cubemap?: GpuCubemapHandle | null;
+  updateMode?: 'once' | 'manual' | 'realtime';
 }
 
 export type MaterialExternalTextureBinding =
@@ -732,8 +879,18 @@ export interface RenderToTextureOptions {
   clipPlane?: readonly [number, number, number, number] | Float32Array | null;
   /** Optional object/scatter IDs excluded cleanly for this RTT render without mutating scene visibility. */
   excludeIds?: readonly (string | number)[] | Set<string | number> | null;
-  /** When `true`, returns `{ texture, view, width, height, format, mipLevelCount, dispose }` directly with zero CPU readback. */
+  /** When `true`, returns `{ texture, view, textures, views, depthTexture, depthView, width, height, format, formats, mipLevelCount, destroy, dispose }` directly with zero CPU readback. */
   gpuTexture?: boolean;
+  /** Multi-attachment MRT specification (`1..8` targets, `<= 32` B/sample). Single-target path untouched when omitted. */
+  colorAttachments?: readonly MrtColorAttachmentSpec[];
+  /** Expose and retain the offscreen depth(-stencil) attachment on the returned handle (default `false`). */
+  depthTexture?: boolean | GPUTexture;
+  /** Allocate `depth24plus-stencil8` for the offscreen RTT pass (default `false` -> `depth32float`). */
+  stencil?: boolean;
+  /** Skip built-in MRT AOV scene draw when supplying a custom `draw` callback (default `false`). */
+  customOnly?: boolean;
+  /** Optional custom MRT draw callback invoked inside the MRT render pass. */
+  draw?: (ctx: { pass: GPURenderPassEncoder; encoder: GPUCommandEncoder; views: readonly GPUTextureView[]; depthView: GPUTextureView }) => void;
 }
 
 export interface WebGpuCinemaRenderer extends SceneEdits {}
@@ -825,7 +982,15 @@ export declare class WebGpuCinemaRenderer {
   setDecals(list: readonly DecalDesc[] | readonly DecalEntry[] | null): Promise<unknown>;
   setAreaLights(list: readonly AreaLightDesc[] | readonly AreaLightEntry[] | null): Promise<unknown>;
   setDoF(opts: boolean | Record<string, unknown> | null): Promise<unknown>;
-  setReflectionProbes(list: readonly Record<string, unknown>[] | null): Promise<unknown>;
+  setReflectionProbes(list: readonly ReflectionProbeDesc[] | { items: readonly ReflectionProbeDesc[] } | null): Promise<unknown>;
+  /** Re-bake all (or selected `ids`) active BPCEM reflection probes into the octahedral atlas. */
+  bakeReflectionProbes(ids?: readonly string[] | string | null): Promise<number>;
+  /** Set up to 6 scene-wide world-space clip planes (Float64 RTE shifted automatically). */
+  setClipPlanes(planes: readonly ClipPlaneInput[] | null): void;
+  /** Add or update a first-class attributed point cloud (`PointCloudDrawer`). */
+  drawPoints(pointsOrOpts: Float32Array | readonly Vec3Input[] | DrawPointsOptions, opts?: DrawPointsOptions): string;
+  /** Add or update a first-class camera-facing billboard sprite (`SpriteDrawer`). */
+  addSprite(id: string, opts?: AddSpriteOptions): string;
   setStyle(style: SceneStyleInput | null): Promise<unknown>;
   setGI(mode?: 'ddgi' | 'off' | boolean | Record<string, unknown> | null, opts?: Record<string, unknown>): Promise<unknown>;
   /** Toggle Virtual Shadow Maps (`true`/`false` or VSM config). */
@@ -874,9 +1039,11 @@ export declare class WebGpuCinemaRenderer {
 
   /** Draw a frame. False when none was drawn: before init, while the graphics card is lost, or when it is still busy with two frames. */
   render(camera: RenderCameraInput, timeSec?: number, opts?: RenderFrameOptions): boolean;
-  /** Draw what `camera` sees into a GPU texture (`rgba8unorm` or `rgba16float`, optional mipmaps, oblique `clipPlane`, `excludeIds`). */
-  renderToTexture(camera: RenderCameraInput, timeSec: number | undefined, opts: RenderToTextureOptions & { gpuTexture: true }): GpuRenderToTextureHandle | null;
+  /** Draw what `camera` sees into a GPU texture (`rgba8unorm`/`rgba16float`, optional mipmaps, oblique `clipPlane`, `excludeIds`, or multi-attachment MRT `colorAttachments[]`). */
+  renderToTexture(camera: RenderCameraInput, timeSec: number | undefined, opts: RenderToTextureOptions & ({ gpuTexture: true } | { colorAttachments: readonly MrtColorAttachmentSpec[] })): GpuRenderToTextureHandle | null;
   renderToTexture(camera: RenderCameraInput, timeSec?: number, opts?: RenderToTextureOptions): GPUTexture | GpuRenderToTextureHandle | null;
+  /** Capture a 6-face right-handed cubemap at `position` with optional GPU FIS GGX PMREM and L2 SH projection. */
+  renderToCubemap(position: Vec3Input, timeSec?: number, opts?: RenderToCubemapOptions): GpuCubemapHandle | null;
   pickAt(x: number, y: number): Promise<GpuPickResult>;
   getTelemetry(): GpuTelemetry;
   getTelemetry(opts: { exact: true }): Promise<GpuTelemetry>;

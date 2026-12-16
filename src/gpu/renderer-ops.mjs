@@ -1,8 +1,10 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
-import { clamp, mat4, warnOnce } from '../core/index.mjs';
+import { clamp, computeBounds, mat4, warnOnce } from '../core/index.mjs';
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
+import { traitBits } from './pbr-include.mjs';
+import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
 
@@ -565,26 +567,12 @@ export function drawToRtt(r, enc, to, lists, opts, clearValue) {
   return calls;
 }
 
-/** G4 zero-copy GPU renderToTexture with rgba8unorm/rgba16float, mipmaps, oblique clipPlane & excludeIds. */
+/** G4/W5 zero-copy GPU renderToTexture with single-target rgba8unorm/rgba16float, mipmaps, oblique clipPlane, excludeIds, AND multi-attachment MRT `colorAttachments[]`. */
 export function runRtt(r, camera, time, opts = {}, homeOf) {
   if (!r.initialized || r.disposed || r.deviceLost) return null;
-  const { width = 512, height = 512, texture = null, format = 'rgba8unorm', mipmaps = false, clipPlane = null, excludeIds = null, gpuTexture = false } = opts ?? {};
+  const { width = 512, height = 512, texture = null, format = 'rgba8unorm', mipmaps = false, clipPlane = null, excludeIds = null, gpuTexture = false, colorAttachments = null } = opts ?? {};
   const d = r.device, maxDim = d.limits?.maxTextureDimension2D ?? 8192;
   const size = [clamp(Math.round(width) || 1, 1, maxDim), clamp(Math.round(height) || 1, 1, maxDim)];
-  const fmt = format || 'rgba8unorm';
-  const mipLevelCount = mipmaps ? (Math.floor(Math.log2(Math.max(size[0], size[1]))) + 1) : 1;
-  const prevTex = texture && typeof texture === 'object' && texture.texture && typeof texture.texture.createView === 'function' ? texture.texture : texture;
-  let to = homeOf.get(prevTex) === d && prevTex.width === size[0] && prevTex.height === size[1] && prevTex.format === fmt && (prevTex.mipLevelCount ?? prevTex._mipLevelCount ?? prevTex.d?.mipLevelCount ?? 1) === mipLevelCount
-    ? prevTex : null;
-  if (!to) {
-    prevTex?.destroy?.();
-    to = d.createTexture({
-      size, mipLevelCount, format: fmt,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    to._mipLevelCount = mipLevelCount;
-    homeOf.set(to, d);
-  }
 
   // Optional oblique clipPlane projection (Lengyel Reversed-Z) without mutating caller's camera object.
   let renderCam = camera;
@@ -602,6 +590,26 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     const obliqueProj = applyObliqueClipPlaneReversedZ(baseProj, view, clipPlane, r._rteActive ? r._rteOrigin : null);
     const obliqueVp = mat4.multiply(obliqueProj, view, new Float32Array(16));
     renderCam = { ...camera, view, projReversedZ: obliqueProj, viewProjReversedZ: obliqueVp };
+  }
+
+  // Multi-attachment MRT path (`1..8` attachments, `<= 32` B/sample); single-target path untouched when omitted.
+  if (Array.isArray(colorAttachments) && colorAttachments.length > 0) {
+    return runMrtRtt(r, renderCam, time, { ...opts, width: size[0], height: size[1] });
+  }
+
+  const fmt = format || 'rgba8unorm';
+  const mipLevelCount = mipmaps ? (Math.floor(Math.log2(Math.max(size[0], size[1]))) + 1) : 1;
+  const prevTex = texture && typeof texture === 'object' && texture.texture && typeof texture.texture.createView === 'function' ? texture.texture : texture;
+  let to = homeOf.get(prevTex) === d && prevTex.width === size[0] && prevTex.height === size[1] && prevTex.format === fmt && (prevTex.mipLevelCount ?? prevTex._mipLevelCount ?? prevTex.d?.mipLevelCount ?? 1) === mipLevelCount
+    ? prevTex : null;
+  if (!to) {
+    prevTex?.destroy?.();
+    to = d.createTexture({
+      size, mipLevelCount, format: fmt,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    to._mipLevelCount = mipLevelCount;
+    homeOf.set(to, d);
   }
 
   // Optional O(k) visibility exclusion without mutating scene records or rebuilding draw lists.
@@ -670,7 +678,11 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
   }
   if (gpuTexture) {
     const view = to.createView({ baseMipLevel: 0, mipLevelCount });
-    return { texture: to, view, width: size[0], height: size[1], format: fmt, mipLevelCount, dispose() { to.destroy(); } };
+    const destroy = () => { to.destroy(); };
+    return {
+      texture: to, view, textures: [to], views: [view], depthTexture: null, depthView: null,
+      width: size[0], height: size[1], format: fmt, formats: [fmt], mipLevelCount, destroy, dispose: destroy,
+    };
   }
   return to;
 }
@@ -831,6 +843,7 @@ async function replayLiveState(r) {
   if (live.rvt) jobs.push(r.setRvt(live.rvt));
   if (live.planetAtmo) jobs.push(r.setPlanetAtmosphere(live.planetAtmo));
   if (live.preSkin) jobs.push(r.setPreSkin(live.preSkin));
+  if (live.clipPlanes) runSetClipPlanes(r, live.clipPlanes);
   if (live.shoreMap || live.oceanIfft) {
     jobs.push((async () => {
       if (live.shoreMap) await r.bakeShoreBathymetry(live.shoreMap.source, live.shoreMap.opts);
@@ -913,7 +926,18 @@ export async function runReadScatter(r, world) {
 export async function runPick(r, x, y) {
   if (r._blocked()) return r._miss(x, y, r._blocked());
   r._sync();
-  await r._pipes.start([...new Set([...r._world.lists.pick.map((it) => it.pipe), ...r._world.scatter.map((s) => s.pick)])]);
+  const pickItems = r._world.lists.pick;
+  const needPt = r._world.hasPoints || pickItems.some((it) => it.pipe === 'pPoint' || it.pipe === 'pSprite' || it.isPoint || it.isSprite);
+  const needRib = r._world.hasLines || pickItems.some((it) => it.pipe === 'pLine' || it.pipe === 'pLineStrip' || it.pipe === 'pWire' || it.r?.material?.look?.wireframe);
+  const pipeNames = [...new Set([
+    ...pickItems.map((it) => it.pipe).filter((k) => k && !/^p(?:Point|Sprite|Line|LineStrip|Wire)$/.test(k)),
+    ...r._world.scatter.map((s) => s.pick),
+  ])];
+  await Promise.all([
+    pipeNames.length ? r._pipes.start(pipeNames) : null,
+    needPt && !r._pointCloud ? (r._pointCloudLoading ??= loadPointCloudOp(r)) : null,
+    needRib && !r._ribbons ? (r._ribbonsLoading ??= loadRibbonsOp(r)) : null,
+  ]);
   if (r._blocked()) return r._miss(x, y, r._blocked());
   r._sync();
   if (!r._rt.pk) {
@@ -927,7 +951,12 @@ export async function runPick(r, x, y) {
     depthStencilAttachment: { view: rt.pdv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
   });
   p.setBindGroup(0, bg.pk);
-  r._draw(p, w.lists.pick);
+  r._draw(p, w.lists.pick, false, null, false, {
+    pick: true,
+    pickLayout: r._pipes.layouts.pk,
+    depthFormat: 'depth32float',
+    sampleCount: 1,
+  });
   r._drawScatter(p, (s) => s.pick, (s) => { p.setBindGroup(1, s.drawGroup); p.drawIndexedIndirect(s.draw, 0); });
   for (const c of passes) {
     if (c.pipeline) {
@@ -1213,7 +1242,7 @@ export function buildCapabilitiesOp(r, AOV_NAMES, MAX_CLUSTER_LIGHTS) {
     isMobileTbdr: r._isMobileTbdr, isTbdr: r._isTbdr, forceBaseline: Boolean(r.opts.forceBaseline), adapterInfo: r.adapter?.info ?? null,
     hdrCanvas: r._hdrCanvas, wboit: true, preSkinning: Boolean(r._preSkinActive && r._preSkin), timestampQueries: Boolean(r._tsProf),
     taau: true, xegtao: true, froxelFog: true, autoExposure: true, dof: true, decals: true, areaLights: true, style: true, vsm: true, rvt: true,
-    reflectionProbes: false, zBinning: false, visBufferHook: true,
+    reflectionProbes: true, zBinning: false, visBufferHook: true,
   };
 }
 
@@ -1416,6 +1445,7 @@ export function applyInitOptions(r) {
 
 export async function runDeferredExt(r, name, arg, warnOnceFn) {
   if (r.disposed) return null;
+  if (name === 'reflectionProbes') return runExtOp(r, name, arg);
   const active = Array.isArray(arg)
     ? arg.length > 0
     : (name === 'style' ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr')) : Boolean(arg));
@@ -1458,6 +1488,7 @@ export function loadRibbonsOp(r) {
   return import('./ribbon-lines.mjs').then(({ RibbonLineDrawer }) => {
     if (r.disposed || r.device !== d || !r._pipes) return;
     r._ribbons = r._registerCache(new RibbonLineDrawer(d, r._pipes.layouts.mainScene, r._settings.msaa, r.swapFormat));
+    r._ribbons.setPickLayout?.(r._pipes.layouts.pk);
     r._invalidateBundles();
     r.opts.onNeedsFrame?.();
   }).catch((e) => { r._ribbonsLoading = null; r._reportWarning('ribbon-lines-load-failed', e?.message ?? String(e), e); });
@@ -1470,7 +1501,7 @@ export async function runExtOp(r, name, arg) {
       ? arg.length > 0
       : (name === 'style'
         ? Boolean(arg && (typeof arg === 'string' ? arg !== 'pbr' : arg.mode && arg.mode !== 'pbr'))
-        : ((name === 'decals' || name === 'areaLights') && arg && typeof arg === 'object' && Array.isArray(arg.items)
+        : ((name === 'decals' || name === 'areaLights' || name === 'reflectionProbes') && arg && typeof arg === 'object' && Array.isArray(arg.items)
           ? arg.items.length > 0
           : Boolean(arg && !(typeof arg === 'object' && arg.enabled === false))));
     if (active) r._live.ext.set(name, arg);
@@ -1480,6 +1511,7 @@ export async function runExtOp(r, name, arg) {
     if (r.disposed) return null;
     r._ext = r._registerCache(new Phase3Extension({
       getDevice: () => r.device,
+      getRenderer: () => r,
       getCaps: () => r.capabilities(),
       getTargets: () => r.getFrameGraphTargets(),
       getScene: () => r._world?.scene ?? null,
@@ -1534,4 +1566,528 @@ export async function upgradeStubTextures(r, device, baker, stub, pending, needs
     r._sync();
   }
   r.opts.onNeedsFrame?.();
+}
+
+// ============================================================================
+// Wave 5 Primitives Ops (Cubemap/Probes, Clip Planes, Dynamic Vertex Streaming,
+// Attributed Point Clouds, Camera-Facing Sprites, & Unique-Edge Wireframe)
+// ============================================================================
+
+let _vStreamScratch = null;
+let _eStreamScratch = null;
+let _nrmAccumScratch = null;
+
+function resolveMeshEntry(w, ref) {
+  if (!w || ref == null) return null;
+  if (typeof ref === 'object') return w.meshes?.get?.(ref) ?? null;
+  const rec = w.records?.find?.(ref) ?? (typeof ref === 'string' ? w.records?.byId?.get?.(ref) : null);
+  if (rec?.mesh) return rec.mesh;
+  const sc = w.scatter?.find?.((s) => s.id === ref || s.name === ref);
+  return sc?.mesh ?? null;
+}
+
+function recomputeSmoothNormals(positions, indices, outNormals, vc) {
+  if (!_nrmAccumScratch || _nrmAccumScratch.length < vc * 3) {
+    _nrmAccumScratch = new Float32Array(Math.max(vc * 3, 1024));
+  }
+  const acc = _nrmAccumScratch.subarray(0, vc * 3);
+  acc.fill(0);
+  const ic = indices ? indices.length : vc;
+  for (let i = 0; i + 2 < ic; i += 3) {
+    const i0 = indices ? indices[i] : i;
+    const i1 = indices ? indices[i + 1] : i + 1;
+    const i2 = indices ? indices[i + 2] : i + 2;
+    if (i0 >= vc || i1 >= vc || i2 >= vc) continue;
+    const a = i0 * 3, b = i1 * 3, c = i2 * 3;
+    const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
+    const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
+    const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+    acc[a] += nx; acc[a + 1] += ny; acc[a + 2] += nz;
+    acc[b] += nx; acc[b + 1] += ny; acc[b + 2] += nz;
+    acc[c] += nx; acc[c + 1] += ny; acc[c + 2] += nz;
+  }
+  for (let v = 0; v < vc; v++) {
+    const o = v * 3;
+    const len = Math.hypot(acc[o], acc[o + 1], acc[o + 2]);
+    if (len > 1e-8) {
+      outNormals[o] = acc[o] / len; outNormals[o + 1] = acc[o + 1] / len; outNormals[o + 2] = acc[o + 2] / len;
+    } else {
+      outNormals[o] = 0; outNormals[o + 1] = 1; outNormals[o + 2] = 0;
+    }
+  }
+}
+
+/** Wave 5 Primitive 1: In-place partial/full vertex slab streaming (`0` index/pipeline/bundle rebuilds). */
+export function runUpdateMeshVertices(r, ref, patch, opts = {}) {
+  if (!r || r.disposed || r.deviceLost || !r._world || !patch || typeof patch !== 'object') return false;
+  const w = r._world;
+  if (typeof w.updateVerticesInPlace === 'function') {
+    const ok = w.updateVerticesInPlace(ref, patch, opts);
+    if (ok) {
+      if (opts?.resetTaa) r.resetTAA?.();
+      r.opts?.onNeedsFrame?.();
+    }
+    return ok;
+  }
+  let e = resolveMeshEntry(w, ref);
+  if (!e || !e.vertices) return false;
+  if (opts?.isolate && e.users > 1 && typeof ref !== 'object' && typeof r.setMesh === 'function') {
+    const src = e.source;
+    const cloned = {
+      ...src,
+      positions: src.positions ? Float32Array.from(src.positions) : src.positions,
+      normals: src.normals ? Float32Array.from(src.normals) : src.normals,
+      uvs: src.uvs ? Float32Array.from(src.uvs) : src.uvs,
+      uvs1: src.uvs1 ? Float32Array.from(src.uvs1) : src.uvs1,
+      attributes: src.attributes ? Float32Array.from(src.attributes) : src.attributes,
+      colors: src.colors ? (src.colors instanceof Uint8Array ? Uint8Array.from(src.colors) : Float32Array.from(src.colors)) : src.colors,
+      tangents: src.tangents ? Float32Array.from(src.tangents) : src.tangents,
+      sizes: src.sizes ? Float32Array.from(src.sizes) : src.sizes,
+    };
+    r.setMesh(ref, cloned);
+    e = resolveMeshEntry(w, ref);
+    if (!e) return false;
+  }
+  const pPos = patch.positions ?? patch.pos ?? null;
+  const pNrm = patch.normals ?? patch.norm ?? null;
+  const pUv = patch.uvs ?? patch.uv ?? null;
+  const pUv1 = patch.uvs1 ?? null;
+  const pAttr = patch.attributes ?? patch.attr ?? null;
+  const pCol = patch.colors ?? patch.col ?? null;
+  const pTan = patch.tangents ?? null;
+  const pSz = patch.sizes ?? null;
+
+  const start = Math.max(0, (opts?.startVertex ?? 0) | 0);
+  if (start >= e.vertices) {
+    warnOnce(`updateMeshVertices: startVertex (${start}) >= vertexCount (${e.vertices}).`);
+    return false;
+  }
+  let inferred = 0;
+  if (pPos) inferred = Math.floor(pPos.length / 3);
+  else if (pNrm) inferred = Math.floor(pNrm.length / 3);
+  else if (pUv) inferred = Math.floor(pUv.length / 2);
+  else if (pUv1) inferred = Math.floor(pUv1.length / 2);
+  else if (pAttr) inferred = Math.floor(pAttr.length / 4);
+  else if (pTan) inferred = Math.floor(pTan.length / 4);
+  else if (pSz) inferred = pSz.length;
+  else if (pCol) inferred = Math.floor(pCol.length / (pCol instanceof Uint8Array || pCol.length === e.vertices * 4 ? 4 : 3));
+
+  const reqCount = opts?.vertexCount != null ? (opts.vertexCount | 0) : (inferred > 0 ? inferred : (e.vertices - start));
+  const count = Math.min(Math.max(0, reqCount), e.vertices - start);
+  if (count <= 0) return false;
+
+  const src = e.source;
+  const vc = e.vertices;
+  const copySlice = (dstKey, patchArr, stride, Ctor = Float32Array) => {
+    if (!patchArr) return;
+    if (!src[dstKey] || src[dstKey].length < vc * stride) {
+      src[dstKey] = new Ctor(vc * stride);
+    }
+    const dst = src[dstKey];
+    if (dst === patchArr) return;
+    const n = count * stride;
+    const srcOff = patchArr.length >= (start + count) * stride && start > 0 && patchArr.length === vc * stride ? start * stride : 0;
+    for (let i = 0; i < n; i++) dst[start * stride + i] = patchArr[srcOff + i];
+  };
+
+  copySlice('positions', pPos, 3);
+  copySlice('normals', pNrm, 3);
+  copySlice('uvs', pUv, 2);
+  copySlice('uvs1', pUv1, 2);
+  copySlice('attributes', pAttr, 4);
+  copySlice('tangents', pTan, 4);
+  copySlice('sizes', pSz, 1);
+  if (pCol) {
+    const isU8 = pCol instanceof Uint8Array;
+    const comp = isU8 ? 4 : (pCol.length >= count * 4 && pCol.length !== count * 3 ? 4 : 3);
+    if (!src.colors || src.colors.length < vc * comp) src.colors = isU8 ? new Uint8Array(vc * 4) : new Float32Array(vc * comp);
+    if (src.colors !== pCol) {
+      const dstComp = src.colors.length >= vc * 4 ? 4 : 3;
+      const srcOff = pCol.length === vc * comp && start > 0 ? start * comp : 0;
+      for (let i = 0; i < count; i++) {
+        const s0 = srcOff + i * comp, d0 = (start + i) * dstComp;
+        src.colors[d0] = pCol[s0];
+        src.colors[d0 + 1] = pCol[s0 + 1];
+        src.colors[d0 + 2] = pCol[s0 + 2];
+        if (dstComp === 4) src.colors[d0 + 3] = comp === 4 ? pCol[s0 + 3] : (isU8 ? 255 : 1);
+      }
+    }
+  }
+
+  let upStart = start;
+  let upCount = count;
+  if (opts?.recomputeNormals && src.positions) {
+    if (!src.normals || src.normals.length < vc * 3) src.normals = new Float32Array(vc * 3);
+    recomputeSmoothNormals(src.positions, src.indices, src.normals, vc);
+    upStart = 0;
+    upCount = vc;
+  }
+
+  const mainDirty = Boolean(pPos || pNrm || pUv || pAttr || pSz || opts?.recomputeNormals);
+  const extraDirty = Boolean(pCol || pUv1 || pTan || (pUv && !src.uvs1));
+  if (mainDirty && w.vertexBuffer) {
+    const needF = upCount * 12;
+    if (!_vStreamScratch || _vStreamScratch.length < needF) _vStreamScratch = new Float32Array(Math.max(needF, 1024));
+    const out = _vStreamScratch.subarray(0, needF);
+    const pos = src.positions, nrm = src.normals, uv = src.uvs, attr = src.attributes, sz = src.sizes;
+    for (let i = 0; i < upCount; i++) {
+      const v = upStart + i, o = i * 12;
+      out[o] = pos[v * 3] ?? 0; out[o + 1] = pos[v * 3 + 1] ?? 0; out[o + 2] = pos[v * 3 + 2] ?? 0;
+      out[o + 3] = nrm?.[v * 3] ?? 0; out[o + 4] = nrm?.[v * 3 + 1] ?? 1; out[o + 5] = nrm?.[v * 3 + 2] ?? 0;
+      out[o + 6] = uv?.[v * 2] ?? 0; out[o + 7] = uv?.[v * 2 + 1] ?? 0;
+      out[o + 8] = attr?.[v * 4] ?? 0; out[o + 9] = attr?.[v * 4 + 1] ?? 1; out[o + 10] = attr?.[v * 4 + 2] ?? 0;
+      out[o + 11] = sz ? (sz[v] ?? 1) : (attr?.[v * 4 + 3] ?? 1);
+    }
+    w.device.queue.writeBuffer(w.vertexBuffer, (e.baseVertex + upStart) * 48, out);
+  }
+  if (extraDirty && w.extraBuffer) {
+    const needU = upCount * 4;
+    if (!_eStreamScratch || _eStreamScratch.length < needU) _eStreamScratch = new ArrayBuffer(Math.max(needU, 256) * 4);
+    const f32 = new Float32Array(_eStreamScratch, 0, needU);
+    const u8 = new Uint8Array(_eStreamScratch, 0, needU * 4);
+    const i8 = new Int8Array(_eStreamScratch, 0, needU * 4);
+    const col = src.colors, uv1 = src.uvs1 ?? src.uvs, tan = src.tangents;
+    const isU8 = col instanceof Uint8Array, cStride = col ? (col.length >= vc * 4 ? 4 : 3) : 0;
+    for (let i = 0; i < upCount; i++) {
+      const v = upStart + i, b = i * 16;
+      if (col) {
+        const co = v * cStride;
+        const mul = isU8 ? 1 : 255;
+        u8[b] = clamp(Math.round((col[co] ?? 1) * mul), 0, 255);
+        u8[b + 1] = clamp(Math.round((col[co + 1] ?? 1) * mul), 0, 255);
+        u8[b + 2] = clamp(Math.round((col[co + 2] ?? 1) * mul), 0, 255);
+        u8[b + 3] = cStride === 4 ? clamp(Math.round((col[co + 3] ?? 1) * mul), 0, 255) : 255;
+      } else {
+        u8[b] = u8[b + 1] = u8[b + 2] = u8[b + 3] = 255;
+      }
+      f32[i * 4 + 1] = uv1?.[v * 2] ?? 0;
+      f32[i * 4 + 2] = uv1?.[v * 2 + 1] ?? 0;
+      if (tan) {
+        const to = v * 4;
+        i8[b + 12] = clamp(Math.round((tan[to] ?? 0) * 127), -127, 127);
+        i8[b + 13] = clamp(Math.round((tan[to + 1] ?? 0) * 127), -127, 127);
+        i8[b + 14] = clamp(Math.round((tan[to + 2] ?? 0) * 127), -127, 127);
+        i8[b + 15] = (tan[to + 3] ?? 1) < 0 ? -127 : 127;
+      } else {
+        i8[b + 12] = i8[b + 13] = i8[b + 14] = i8[b + 15] = 0;
+      }
+    }
+    w.device.queue.writeBuffer(w.extraBuffer, (e.baseVertex + upStart) * 16, new Uint8Array(_eStreamScratch, 0, needU * 4));
+  }
+
+  if (pPos || opts?.bounds) {
+    if (opts?.bounds) {
+      const ob = opts.bounds;
+      if (ob.min && ob.max) {
+        const cx = (ob.min[0] + ob.max[0]) * 0.5, cy = (ob.min[1] + ob.max[1]) * 0.5, cz = (ob.min[2] + ob.max[2]) * 0.5;
+        const hx = (ob.max[0] - ob.min[0]) * 0.5, hy = (ob.max[1] - ob.min[1]) * 0.5, hz = (ob.max[2] - ob.min[2]) * 0.5;
+        e.bounds = { center: [cx, cy, cz], half: [hx, hy, hz], radius: Math.hypot(hx, hy, hz) };
+      } else if (ob.center) {
+        const rad = Number(ob.radius) || 1;
+        e.bounds = { center: [...ob.center], half: ob.half ? [...ob.half] : [rad, rad, rad], radius: rad };
+      }
+    } else if ((upStart === 0 && upCount === vc) || opts?.tightBounds) {
+      const b = computeBounds(src.positions);
+      e.bounds = { center: b.center, half: b.size.map((s) => s * 0.5), radius: b.radius };
+    } else if (e.bounds) {
+      let lo0 = e.bounds.min ? e.bounds.min[0] : e.bounds.center[0] - e.bounds.half[0];
+      let lo1 = e.bounds.min ? e.bounds.min[1] : e.bounds.center[1] - e.bounds.half[1];
+      let lo2 = e.bounds.min ? e.bounds.min[2] : e.bounds.center[2] - e.bounds.half[2];
+      let hi0 = e.bounds.max ? e.bounds.max[0] : e.bounds.center[0] + e.bounds.half[0];
+      let hi1 = e.bounds.max ? e.bounds.max[1] : e.bounds.center[1] + e.bounds.half[1];
+      let hi2 = e.bounds.max ? e.bounds.max[2] : e.bounds.center[2] + e.bounds.half[2];
+      const pos = src.positions;
+      for (let i = 0; i < upCount; i++) {
+        const o = (upStart + i) * 3;
+        if (pos[o] < lo0) lo0 = pos[o]; if (pos[o] > hi0) hi0 = pos[o];
+        if (pos[o + 1] < lo1) lo1 = pos[o + 1]; if (pos[o + 1] > hi1) hi1 = pos[o + 1];
+        if (pos[o + 2] < lo2) lo2 = pos[o + 2]; if (pos[o + 2] > hi2) hi2 = pos[o + 2];
+      }
+      const hx = (hi0 - lo0) * 0.5, hy = (hi1 - lo1) * 0.5, hz = (hi2 - lo2) * 0.5;
+      e.bounds = { center: [(lo0 + hi0) * 0.5, (lo1 + hi1) * 0.5, (lo2 + hi2) * 0.5], half: [hx, hy, hz], radius: Math.hypot(hx, hy, hz) };
+    }
+    w.boundsDirty = true;
+    w.cullDirty = true;
+    let castsShadow = false;
+    for (const rec of w.records ?? []) {
+      if (rec.mesh === e) {
+        w.placeRecord?.(rec);
+        if (rec.visible && rec.castShadow) castsShadow = true;
+      }
+    }
+    for (const sc of w.scatter ?? []) {
+      if (sc.mesh === e) {
+        w.rescattered?.(sc);
+        if (sc.castShadow) castsShadow = true;
+      }
+    }
+    if (castsShadow) w.shadowVersion++;
+  }
+  if (opts?.resetTaa) r.resetTAA?.();
+  r.opts?.onNeedsFrame?.();
+  return true;
+}
+
+/** Cold `GpuScene.updateGeometryInPlace` helper extracted to lazy `renderer-ops.mjs` for `/gpu` Brotli budget headroom. */
+export function runUpdateGeometryInPlace(w, rec, source, packVertices, packExtras, placeRecord) {
+  const e = rec.mesh;
+  if (!e || !source?.positions?.length) return false;
+  const again = e.source === source;
+  if (!again && (e.users !== 1 || w.meshes.has(source))) return false;
+  const vc = source.vertexCount ?? Math.floor(source.positions.length / 3);
+  const ix = source.indices, ic = source.indexCount ?? ix?.length ?? vc;
+  if (vc !== e.vertices || ic !== e.count) return false;
+  const newTargets = source.morphTargets ?? [];
+  if (newTargets.length * vc * 2 !== e.morphRoom || Boolean(source.joints) !== Boolean(e.source.joints)) return false;
+  const newTop = rec.obj.topology ?? source.topology ?? 'triangle-list';
+  if (newTop !== rec.topology) return false;
+
+  const b = computeBounds(source.positions);
+  e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
+  const sameIdx = again && ix === e.source.indices;
+  if (!again) {
+    w.meshes.delete(e.source);
+    e.source = source;
+    w.meshes.set(source, e);
+    rec.obj.mesh = source;
+  }
+  const vn = vc * 12, en = vc * 4;
+  if (!w._vScratch || w._vScratch.length < vn) w._vScratch = new Float32Array(Math.max(vn, 1024));
+  if (!w._eScratch || w._eScratch.length < en) w._eScratch = new Float32Array(Math.max(en, 256));
+  w.put(w.vertexBuffer, e.baseVertex * 48, packVertices(source, vc, w._vScratch.subarray(0, vn)));
+  if (source.colors || source.uvs1 || source.uvs || source.tangents) {
+    w.put(w.extraBuffer, e.baseVertex * 16, packExtras(source, vc, w._eScratch.subarray(0, en)));
+  }
+  if (!sameIdx) {
+    if (e.indexFormat === 'uint16') w.put(w.indexBuffer16, e.firstIndex * 2, w._packIndices16(ix, ic, e.indexAlloc ?? ((ic + 1) & ~1)));
+    else w.put(w.indexBuffer, e.firstIndex * 4, w._packIndices(ix, ic));
+  }
+  if (e.deforms) runWriteSkinInPlace(w, e);
+  for (const x of again ? w.records : [rec]) if (x.mesh === e) placeRecord(x);
+  if (again) for (const s of w.scatter) if (s.mesh === e) w.rescattered(s);
+  w.cullDirty = true;
+  return true;
+}
+
+/** Cold `GpuScene._writeSkinInPlace` helper extracted to lazy `renderer-ops.mjs`. */
+export function runWriteSkinInPlace(w, e) {
+  const { joints: j, weights: wt } = e.source, vc = e.vertices;
+  if (w.skinBuffer) {
+    const f32 = new Float32Array(vc * 6), u16 = new Uint16Array(f32.buffer);
+    if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = wt ? (wt[v * 4 + k] ?? 0) : Number(k === 0); }
+    w.put(w.skinBuffer, e.baseVertex * 24, f32);
+  }
+  if (e.targets.length && w.morphBuffer) {
+    const d = new Float32Array(e.targets.length * vc * 8);
+    e.targets.forEach((t, k) => {
+      const dp = t?.positions, dn = t?.normals;
+      for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = dp?.[v * 3 + c] ?? 0; d[o + 4] = dn?.[v * 3 + c] ?? 0; }
+    });
+    w.put(w.morphBuffer, e.morphAt * 16, d);
+  }
+}
+
+/** Lazily extract unique undirected triangle edges into `w.indexBuffer` for WebGPU 1.0 wireframe rendering. */
+export function ensureWireframeIndices(w, e) {
+  if (!w || !e || e.wireCount > 0) return e?.wireCount ?? 0;
+  const ix = e.source?.indices, ic = e.count | 0;
+  const triCount = Math.floor(ic / 3);
+  if (triCount <= 0) return 0;
+  let cap = 64;
+  while (cap < triCount * 6) cap <<= 1;
+  const mask = cap - 1;
+  const kA = new Uint32Array(cap);
+  const kB = new Uint32Array(cap);
+  const used = new Uint8Array(cap);
+  const edges = new Uint32Array(triCount * 6);
+  let outLen = 0;
+  const addEdge = (u, v) => {
+    const a = u < v ? u : v, b = u < v ? v : u;
+    let h = ((a * 73856093) ^ (b * 19349663)) & mask;
+    while (used[h]) {
+      if (kA[h] === a && kB[h] === b) return;
+      h = (h + 1) & mask;
+    }
+    used[h] = 1; kA[h] = a; kB[h] = b;
+    edges[outLen++] = a; edges[outLen++] = b;
+  };
+  for (let i = 0; i + 2 < ic; i += 3) {
+    const a = ix ? ix[i] : i, b = ix ? ix[i + 1] : i + 1, c = ix ? ix[i + 2] : i + 2;
+    addEdge(a, b); addEdge(b, c); addEdge(c, a);
+  }
+  if (!outLen) return 0;
+  e.wireCount = outLen;
+  e.wireFirstIndex = w.reserve(w.indices, outLen, (size) => {
+    w.indexBuffer = w.grown(w.indexBuffer, size * 4, w.indexUsage);
+    w.bundlesDirty = true;
+  });
+  w.put(w.indexBuffer, e.wireFirstIndex * 4, edges.subarray(0, outLen));
+  return outLen;
+}
+
+let _pointAutoId = 0;
+
+/** Wave 5 Primitive 2: First-class attributed point cloud helper (`PointCloudDrawer` / `point-list`). */
+export function runDrawPoints(r, pointsOrOpts, opts = {}) {
+  if (!r || r.disposed) return null;
+  const isCfg = pointsOrOpts && !Array.isArray(pointsOrOpts) && !ArrayBuffer.isView(pointsOrOpts) && typeof pointsOrOpts === 'object';
+  const cfg = isCfg ? { ...pointsOrOpts, ...(opts ?? {}) } : { ...(opts ?? {}), positions: pointsOrOpts };
+  const id = String(cfg.id ?? `points_${++_pointAutoId}`);
+  const rawPos = cfg.positions;
+  const positions = rawPos instanceof Float32Array
+    ? rawPos
+    : Float32Array.from(Array.isArray(rawPos) ? rawPos.flat() : rawPos ?? []);
+  const vertexCount = Math.floor(positions.length / 3);
+  if (vertexCount <= 0) return id;
+  const mesh = {
+    positions,
+    vertexCount,
+    topology: 'point-list',
+    ...(cfg.colors ? { colors: cfg.colors instanceof Uint8Array || cfg.colors instanceof Float32Array ? cfg.colors : Float32Array.from(cfg.colors) } : null),
+    ...(cfg.sizes ? { sizes: cfg.sizes instanceof Float32Array ? cfg.sizes : Float32Array.from(cfg.sizes) } : null),
+  };
+  const material = {
+    color: cfg.color ?? '#ffffff',
+    unlit: true,
+    pointSize: cfg.size ?? 4,
+    sizeAttenuation: Boolean(cfg.sizeAttenuation),
+    pointShape: cfg.shape ?? 'disc',
+    ...(cfg.opacity !== undefined ? { opacity: cfg.opacity } : null),
+    ...(cfg.texture !== undefined ? { baseColorTexture: cfg.texture } : null),
+    ...(cfg.blending !== undefined ? { blending: cfg.blending } : null),
+    ...(cfg.blend !== undefined ? { blend: cfg.blend } : null),
+    ...(cfg.depthTest !== undefined ? { depthTest: cfg.depthTest } : null),
+    ...(cfg.depthWrite !== undefined ? { depthWrite: cfg.depthWrite } : null),
+  };
+  const existing = r._world?.records?.find?.(id);
+  if (existing) {
+    if (existing.mesh?.vertices === vertexCount) runUpdateMeshVertices(r, id, mesh);
+    else r.setMesh?.(id, mesh);
+    r.updateMaterial?.(id, material);
+    if (cfg.transform) r.updateTransform?.(id, cfg.transform);
+  } else {
+    r.addObject?.({ id, mesh, material, transform: cfg.transform, castShadow: false, receiveShadow: false });
+  }
+  return id;
+}
+
+const SPRITE_QUAD_POS = /* @__PURE__ */ new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0]);
+const SPRITE_QUAD_NRM = /* @__PURE__ */ new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+const SPRITE_QUAD_UV = /* @__PURE__ */ new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]);
+const SPRITE_QUAD_IDX = /* @__PURE__ */ new Uint16Array([0, 1, 2, 0, 2, 3]);
+
+/** Wave 5 Primitive 2: First-class camera-facing `Sprite` helper (`SpriteDrawer` / `billboard`). */
+export function runAddSprite(r, id, opts = {}) {
+  if (!r || r.disposed) return null;
+  const key = String(id ?? `sprite_${++_pointAutoId}`);
+  const o = opts ?? {};
+  const sc = o.scale == null ? [1, 1, 1]
+    : typeof o.scale === 'number' ? [o.scale, o.scale, 1]
+    : [o.scale[0] ?? 1, o.scale[1] ?? o.scale[0] ?? 1, o.scale[2] ?? 1];
+  const transform = { pos: o.pos ?? [0, 0, 0], scale: sc };
+  const mesh = {
+    positions: SPRITE_QUAD_POS,
+    normals: SPRITE_QUAD_NRM,
+    uvs: SPRITE_QUAD_UV,
+    indices: SPRITE_QUAD_IDX,
+    topology: 'sprite',
+  };
+  const material = {
+    color: o.color ?? '#ffffff',
+    unlit: true,
+    doubleSided: true,
+    billboard: o.cylindrical ? 'cylindrical' : true,
+    spriteRotation: Number(o.rotation) || 0,
+    spriteCenter: o.center ? [o.center[0] ?? 0.5, o.center[1] ?? 0.5] : [0.5, 0.5],
+    sizeAttenuation: o.sizeAttenuation !== false,
+    ...(o.opacity !== undefined ? { opacity: o.opacity } : null),
+    ...(o.texture !== undefined ? { baseColorTexture: o.texture } : null),
+    ...(o.uvOffset !== undefined ? { uvOffset: o.uvOffset } : null),
+    ...(o.uvScale !== undefined ? { uvScale: o.uvScale } : null),
+    ...(o.alphaCutoff !== undefined ? { alphaCutoff: o.alphaCutoff } : null),
+    ...(o.blending !== undefined ? { blending: o.blending } : null),
+    ...(o.blend !== undefined ? { blend: o.blend } : null),
+    ...(o.depthTest !== undefined ? { depthTest: o.depthTest } : null),
+    ...(o.depthWrite !== undefined ? { depthWrite: o.depthWrite } : null),
+  };
+  const existing = r._world?.records?.find?.(key);
+  if (existing) {
+    r.updateTransform?.(key, transform);
+    r.updateMaterial?.(key, material);
+  } else {
+    r.addObject?.({ id: key, mesh, material, transform, castShadow: false, receiveShadow: false });
+  }
+  return key;
+}
+
+/** Wave 5 Primitive 3: Scene-wide user clip planes (`<= 6` normalized `[nx, ny, nz, d]` planes, Float64 RTE shifted in `_writeFrame`). */
+export function runSetClipPlanes(r, planes) {
+  if (!r || r.disposed) return null;
+  const list = Array.isArray(planes) ? planes : [];
+  if (list.length > 6) warnOnce(`setClipPlanes: received ${list.length} planes; baseline WebGPU 1.0 supports up to 6 active clip planes per frame.`);
+  const normalized = [];
+  for (let i = 0; i < Math.min(6, list.length); i++) {
+    const p = list[i];
+    if (!p) continue;
+    let nx, ny, nz, d;
+    if (Array.isArray(p) || ArrayBuffer.isView(p)) {
+      nx = Number(p[0]) || 0; ny = Number(p[1]) || 0; nz = Number(p[2]) || 0; d = Number(p[3]) || 0;
+    } else if (p.normal) {
+      nx = Number(p.normal[0] ?? p.normal.x) || 0;
+      ny = Number(p.normal[1] ?? p.normal.y) || 0;
+      nz = Number(p.normal[2] ?? p.normal.z) || 0;
+      d = Number(p.constant) || 0;
+    } else continue;
+    const len = Math.hypot(nx, ny, nz);
+    if (!(len > 1e-8)) continue;
+    normalized.push([nx / len, ny / len, nz / len, d / len]);
+  }
+  r._clipPlanes = normalized.length ? normalized : null;
+  if (r._live) r._live.clipPlanes = r._clipPlanes ? r._clipPlanes.map((p) => [...p]) : null;
+  const clipBit = traitBits({ CLIP: 1 });
+  if (clipBit > 0 && clipBit < 0x40000000 && r._world && r._pipes) {
+    if (r._clipPlanes) r._world.traits |= clipBit;
+    if (r._pipes.traits !== r._world.traits) {
+      r._pipes.traits = r._world.traits;
+      r._invalidateBundles?.();
+    }
+  }
+  r.opts?.onNeedsFrame?.();
+  return r._clipPlanes;
+}
+
+/** Wave 5 Primitive 4: Synchronous 6-face right-handed cubemap capture + optional GPU FIS PMREM & L2 SH. */
+export function runRenderToCubemap(r, position, timeSec = 0, opts = {}) {
+  return runRenderToCubemapOp(r, position, timeSec, opts);
+}
+
+/** Wave 5 Primitive 4: Live BPCEM local reflection probes setup & auto-bake. */
+export function runSetReflectionProbes(r, probes) {
+  return runExtOp(r, 'reflectionProbes', probes);
+}
+
+/** Wave 5 Primitive 4: Re-bake all (or selected `ids`) local reflection probes on demand. */
+export async function runBakeReflectionProbes(r, ids = null) {
+  if (!r || r.disposed || r.deviceLost) return 0;
+  if (!r._ext && r._extLoading) await r._extLoading;
+  return bakeReflectionProbesOp(r, r._ext?.state?.reflectionProbes, ids);
+}
+
+/** Wave 5 Primitive 2: Lazy loader for `PointCloudDrawer` & `SpriteDrawer` (`./point-cloud.mjs`). */
+export function loadPointCloudOp(r) {
+  const d = r.device;
+  return import('./point-cloud.mjs').then((mod) => {
+    if (r.disposed || r.device !== d || !r._pipes) return null;
+    if (mod.PointCloudDrawer) {
+      r._pointCloud = r._registerCache(new mod.PointCloudDrawer(d, r._pipes.layouts.mainScene, r._settings.msaa, r.swapFormat));
+      r._pointCloud.setPickLayout?.(r._pipes.layouts.pk);
+    }
+    if (mod.SpriteDrawer) {
+      r._sprites = r._registerCache(new mod.SpriteDrawer(d, r._pipes.layouts.mainScene, r._settings.msaa, r.swapFormat));
+      r._sprites.setPickLayout?.(r._pipes.layouts.pk);
+    }
+    r._invalidateBundles?.();
+    r.opts?.onNeedsFrame?.();
+    return { pointCloud: r._pointCloud, sprites: r._sprites };
+  }).catch((e) => { r._pointCloudLoading = null; r._reportWarning('point-cloud-load-failed', e?.message ?? String(e), e); return null; });
 }

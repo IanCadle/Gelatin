@@ -1,14 +1,16 @@
 // A loaded scene as the graphics card sees it: mega vertex/index/instance slabs, O(1) live edits (GPU visibility bitflags,
 // swap-with-last removal, slack append, in-place queue.writeBuffer setMesh), and RTE Float64 camera-relative translation.
-import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, computeBounds, TEXTURE_SLOTS } from '../core/index.mjs';
+import { VERTEX_STRIDE_FLOATS, VERTEX_STRIDE_BYTES, RENDER_INSTANCE_BYTES, clamp, TEXTURE_SLOTS } from '../core/index.mjs';
 import { LiveScene, refuse, writePose } from './live-scene.mjs';
 import { packMaterialGpu, packMaterialExt, MAT_EXT_BYTES } from './material-pack.mjs';
 import { materialTraits, traitBits } from './pbr-include.mjs';
 import { MATERIAL_GPU_BYTES, SKIN_META_BYTES, CULL_UNIFORM_BYTES } from './shaders-core.mjs';
 import { placeRecord, RangeAllocator, SCATTER_PICK_BASE, SCATTER_PICK_COUNT } from './scene-records.mjs';
 
-let fieldUniMod = null;
+let fieldUniMod = null, opsMod = null, primMod = null;
 const loadFieldUni = () => fieldUniMod ? Promise.resolve(fieldUniMod) : import('./extra-shaders.mjs').then((m) => (fieldUniMod = m));
+const loadOps = () => opsMod ? Promise.resolve(opsMod) : import('./renderer-ops.mjs').then((m) => (opsMod = m));
+const loadPrims = () => primMod ? Promise.resolve(primMod) : import('./point-cloud.mjs').then((m) => (primMod = m));
 
 const EXT_BYTES = MAT_EXT_BYTES, SKIN_VERTEX_BYTES = 24, SLOT = 256, INST = RENDER_INSTANCE_BYTES / 4;
 const LINES = { 'line-list': 'pLine', 'line-strip': 'pLineStrip', 'point-list': 'pPoint' };
@@ -88,7 +90,12 @@ function classify(layer, look) {
   const kind = layer === 'wboit' ? 'wboit' : layer === 'opaque' && (twoSided || holes) ? 'cutout' : layer;
   return { kind, twoSided, holes, cut: kind === 'cutout' || twoSided || holes };
 }
-const classKey = (look) => `${look.layer} ${look.doubleSided} ${look.alphaCutoff > 0} ${look.shadowCatcher ? 1 : 0}`;
+const classKey = (l) => `${l.layer} ${l.doubleSided} ${l.alphaCutoff > 0} ${l.shadowCatcher ? 1 : 0} ${l.depthTest !== false ? 1 : 0} ${l.depthWrite ?? ''} ${l.colorWrite !== false ? 1 : 0} ${l.blending ?? ''} ${l.blend ? 1 : 0} ${l.wireframe ? 1 : 0} ${l.billboard || ''} ${l.stencil ? 1 : 0} ${l.polygonOffset ? 1 : 0}`;
+const stateKeyOf = (m) => {
+  const l = m.look;
+  if (l.depthTest !== false && l.depthWrite == null && l.colorWrite !== false && l.blending === 'normal' && !l.blend && !l.polygonOffset && !l.stencil) return '';
+  return `|${m.slot}`;
+};
 
 /** The eight strongest morph targets of an object, as the skinned vertex shader reads them. Returns how many are active. */
 function packMorph(weights, mesh, f32, u32, at) {
@@ -104,53 +111,39 @@ function packMorph(weights, mesh, f32, u32, at) {
 
 /** Colour (unorm8x4), second UV set (float32x2) and explicit vertex tangent (snorm8x4, w = bitangent sign) of every vertex. */
 const EXTRA_BYTES = 16;
-function packExtras(mesh, vc, out = new Float32Array(vc * 4)) {
-  const bytes = new Uint8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES);
-  const sbytes = new Int8Array(out.buffer, out.byteOffset, vc * EXTRA_BYTES);
-  const c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, tg = mesh.tangents, n = c?.length >= vc * 4 ? 4 : 3;
-  for (let v = 0; v < vc; v++) {
-    const o = v * EXTRA_BYTES, f = v * 4;
+function packExtras(mesh, count, out = new Float32Array(count * 4), start = 0) {
+  const bytes = new Uint8Array(out.buffer, out.byteOffset, count * EXTRA_BYTES);
+  const sbytes = new Int8Array(out.buffer, out.byteOffset, count * EXTRA_BYTES);
+  const totalVc = mesh.vertexCount ?? Math.floor(mesh.positions.length / 3);
+  const c = mesh.colors, uv = mesh.uvs1 ?? mesh.uvs, tg = mesh.tangents;
+  const n = c?.length >= totalVc * 4 ? 4 : 3, isU8 = c instanceof Uint8Array || c instanceof Uint8ClampedArray;
+  for (let i = 0; i < count; i++) {
+    const v = start + i, o = i * EXTRA_BYTES, f = i * 4;
     bytes[o] = bytes[o + 1] = bytes[o + 2] = bytes[o + 3] = 255;
-    if (c?.length) for (let k = 0; k < n; k++) bytes[o + k] = clamp(Math.round((c[v * n + k] ?? 1) * 255), 0, 255);
+    if (c?.length) for (let k = 0; k < n; k++) {
+      const val = c[v * n + k];
+      bytes[o + k] = isU8 ? (val ?? 255) : clamp(Math.round((val ?? 1) * 255), 0, 255);
+    }
     if (uv) { out[f + 1] = uv[v * 2]; out[f + 2] = uv[v * 2 + 1]; } else { out[f + 1] = 0; out[f + 2] = 0; }
     if (tg?.length >= (v + 1) * 4) {
       const t = v * 4;
-      sbytes[o + 12] = clamp(Math.round(tg[t] * 127), -127, 127);
-      sbytes[o + 13] = clamp(Math.round(tg[t + 1] * 127), -127, 127);
-      sbytes[o + 14] = clamp(Math.round(tg[t + 2] * 127), -127, 127);
+      for (let k = 0; k < 3; k++) sbytes[o + 12 + k] = clamp(Math.round(tg[t + k] * 127), -127, 127);
       sbytes[o + 15] = tg[t + 3] < 0 ? -127 : 127;
-    } else {
-      out[f + 3] = 0;
-    }
+    } else out[f + 3] = 0;
   }
   return out;
 }
 
-function packVertices(m, vc, data = new Float32Array(vc * VERTEX_STRIDE_FLOATS)) {
-  const pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes;
-  if (nrm && uv && attr) {
-    for (let v = 0, d = 0, p = 0, t = 0, a = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2, a += 4) {
-      data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
-      data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2];
-      data[d + 6] = uv[t]; data[d + 7] = uv[t + 1];
-      data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3];
-    }
-    return data;
-  }
-  if (nrm && uv) {
-    for (let v = 0, d = 0, p = 0, t = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2) {
-      data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
-      data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2];
-      data[d + 6] = uv[t]; data[d + 7] = uv[t + 1];
-      data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1;
-    }
-    return data;
-  }
-  for (let v = 0, d = 0, p = 0, t = 0, a = 0; v < vc; v++, d += VERTEX_STRIDE_FLOATS, p += 3, t += 2, a += 4) {
+function packVertices(m, count, data = new Float32Array(count * VERTEX_STRIDE_FLOATS), start = 0) {
+  const pos = m.positions, nrm = m.normals, uv = m.uvs, attr = m.attributes, sz = m.sizes;
+  for (let i = 0, d = 0; i < count; i++, d += VERTEX_STRIDE_FLOATS) {
+    const v = start + i, p = v * 3, t = v * 2, a = v * 4;
     data[d] = pos[p]; data[d + 1] = pos[p + 1]; data[d + 2] = pos[p + 2];
     if (nrm) { data[d + 3] = nrm[p]; data[d + 4] = nrm[p + 1]; data[d + 5] = nrm[p + 2]; } else { data[d + 3] = 0; data[d + 4] = 1; data[d + 5] = 0; }
     if (uv) { data[d + 6] = uv[t]; data[d + 7] = uv[t + 1]; } else { data[d + 6] = 0; data[d + 7] = 0; }
-    if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; } else { data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1; }
+    if (attr) { data[d + 8] = attr[a]; data[d + 9] = attr[a + 1]; data[d + 10] = attr[a + 2]; data[d + 11] = attr[a + 3]; }
+    else { data[d + 8] = 0; data[d + 9] = 1; data[d + 10] = 0; data[d + 11] = 1; }
+    if (sz) data[d + 11] = sz[v] ?? 1;
   }
   return data;
 }
@@ -162,11 +155,11 @@ export class GpuScene extends LiveScene {
    * `fieldPipes(fieldGraph, mode, label)` describes the pipelines of a defineMaterial() shader, or returns null when it is broken;
    * `startPipes(names)` starts building the pipelines a new draw needs.
    */
-  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes, onLinesNeeded = null, useWboit = false }) {
+  constructor(scene, { device, layouts, baker, textures, fieldPipes, startPipes, onLinesNeeded = null, onPointsNeeded = null, useWboit = false }) {
     super(scene);
     this.device = device; this.layouts = layouts; this.baker = baker;
     this.textures = textures; this.fieldPipes = fieldPipes; this.startPipes = startPipes;
-    this.onLinesNeeded = onLinesNeeded; this.useWboit = Boolean(useWboit);
+    this.onLinesNeeded = onLinesNeeded; this.onPointsNeeded = onPointsNeeded; this.useWboit = Boolean(useWboit);
     const { VERTEX, INDEX, STORAGE, UNIFORM, COPY_DST, COPY_SRC } = GPUBufferUsage;
     // Include STORAGE on vertex/index buffers so RibbonLineDrawer can vertex-pull segments cleanly without duplicating geometry.
     this.vertexUsage = VERTEX | STORAGE | COPY_DST | COPY_SRC;
@@ -191,7 +184,7 @@ export class GpuScene extends LiveScene {
     this.indices = new RangeAllocator(n32 > 0 ? Math.max(1024, Math.ceil(n32 * 1.5) + 512) : 64);
     this.morphs = new RangeAllocator(0);
     this.vertexBuffer = this.makeBuffer(this.verts.size * VERTEX_STRIDE_BYTES, this.vertexUsage, null, 'scene-vertices');
-    this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, VERTEX | COPY_DST | COPY_SRC, null, 'scene-extras');
+    this.extraBuffer = this.makeBuffer(this.verts.size * EXTRA_BYTES, this.vertexUsage, null, 'scene-extras');
     this.indexBuffer16 = this.makeBuffer(this.indices16.size * 2, this.index16Usage, null, 'scene-indices-u16');
     this.indexBuffer = this.makeBuffer(this.indices.size * 4, this.indexUsage, null, 'scene-indices-u32');
     this.skinBuffer = this.morphBuffer = null;
@@ -215,8 +208,8 @@ export class GpuScene extends LiveScene {
     this.groups = new Map(); this.skinned = []; this.crowdSkinGroup = null; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
     this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
-    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasWind = false;
-    this._vScratch = null; this._eScratch = null; this._iScratch = null; this._i16Scratch = null;
+    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.motionActive = false;
+    this._iScratch = null; this._i16Scratch = null;
     this.traits = 0;
     this.waits = new Set();
 
@@ -224,6 +217,8 @@ export class GpuScene extends LiveScene {
     this._initLineMeshes = null;
     for (const [buffer, bytes] of this.staging) if (bytes.length) device.queue.writeBuffer(buffer, 0, bytes);
     this.staging = null;
+    this.waits.add(loadOps());
+    this.waits.add(loadPrims());
   }
 
   makeBuffer(size, usage, data, label = '') {
@@ -267,7 +262,7 @@ export class GpuScene extends LiveScene {
     if (m.tangents?.length >= vc * 4) this.traits |= traitBits({ KHR_EXT: true });
     e.baseVertex = this.reserve(this.verts, vc, (size) => {
       this.vertexBuffer = this.grown(this.vertexBuffer, size * VERTEX_STRIDE_BYTES, this.vertexUsage);
-      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+      this.extraBuffer = this.grown(this.extraBuffer, size * EXTRA_BYTES, this.vertexUsage);
       if (this.skinBuffer) this.skinBuffer = this.grown(this.skinBuffer, size * SKIN_VERTEX_BYTES, this.vertexUsage);
       this.bundlesDirty = true;
     });
@@ -286,31 +281,22 @@ export class GpuScene extends LiveScene {
         this.bundlesDirty = true;
       });
       this.put(this.indexBuffer16, e.firstIndex * 2, this._packIndices16(ix, ic, icPad));
-    } else {
-      e.indexFormat = 'uint32';
-      e.indexAlloc = ic;
-      e.firstIndex = this.reserve(this.indices, ic, (size) => {
-        this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage);
-        this.bundlesDirty = true;
-      });
-      this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
-    }
+    } else this._allocU32(e, ix, ic);
     this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(m, vc));
     this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(m, vc));
     if (e.deforms) this.uploadSkin(e);
   }
 
+  _allocU32(e, ix, ic) {
+    e.indexFormat = 'uint32'; e.indexAlloc = ic;
+    e.firstIndex = this.reserve(this.indices, ic, (size) => { this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage); this.bundlesDirty = true; });
+    this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
+  }
+
   _promoteToU32Indices(e) {
     if (e.indexFormat !== 'uint16') return;
     this.indices16.release(e.firstIndex, e.indexAlloc ?? ((e.count + 1) & ~1));
-    const ix = e.source.indices, ic = e.count;
-    e.indexFormat = 'uint32';
-    e.indexAlloc = ic;
-    e.firstIndex = this.reserve(this.indices, ic, (size) => {
-      this.indexBuffer = this.grown(this.indexBuffer, size * 4, this.indexUsage);
-      this.bundlesDirty = true;
-    });
-    this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
+    this._allocU32(e, e.source.indices, e.count);
     this.bundlesDirty = true;
   }
 
@@ -333,47 +319,13 @@ export class GpuScene extends LiveScene {
     return out.subarray(0, ic);
   }
 
-  /** O(1) in-place queue.writeBuffer mesh update when vertex/index/morph counts match (P-22, zero per-edit GC!). */
+  /** O(1) in-place queue.writeBuffer mesh update delegated to lazy `renderer-ops.mjs` (P-22, zero `/gpu` bloat). */
   updateGeometryInPlace(r, source) {
-    const e = r.mesh;
-    if (!e || !source?.positions?.length) return false;
-    const again = e.source === source;
-    // Only overwrite shared mesh geometry in-place when it is the same source object (mutated) or uniquely owned.
-    if (!again && (e.users !== 1 || this.meshes.has(source))) return false;
-    const vc = source.vertexCount ?? Math.floor(source.positions.length / 3);
-    const ix = source.indices, ic = source.indexCount ?? ix?.length ?? vc;
-    if (vc !== e.vertices || ic !== e.count) return false;
-    const newTargets = source.morphTargets ?? [];
-    if (newTargets.length * vc * 2 !== e.morphRoom || Boolean(source.joints) !== Boolean(e.source.joints)) return false;
-    const newTop = r.obj.topology ?? source.topology ?? 'triangle-list';
-    if (newTop !== r.topology) return false;
-
-    const b = computeBounds(source.positions);
-    e.bounds = { center: b.center, half: b.size.map((s) => s / 2), radius: b.radius };
-    const sameIdx = again && ix === e.source.indices;
-    if (!again) {
-      this.meshes.delete(e.source);
-      e.source = source;
-      this.meshes.set(source, e);
-      r.obj.mesh = source;
-    }
-    const vn = vc * VERTEX_STRIDE_FLOATS, en = vc * 4;
-    if (!this._vScratch || this._vScratch.length < vn) this._vScratch = new Float32Array(Math.max(vn, 1024));
-    if (!this._eScratch || this._eScratch.length < en) this._eScratch = new Float32Array(Math.max(en, 256));
-    this.put(this.vertexBuffer, e.baseVertex * VERTEX_STRIDE_BYTES, packVertices(source, vc, this._vScratch.subarray(0, vn)));
-    if (source.colors || source.uvs1 || source.uvs || source.tangents) {
-      this.put(this.extraBuffer, e.baseVertex * EXTRA_BYTES, packExtras(source, vc, this._eScratch.subarray(0, en)));
-    }
-    if (!sameIdx) {
-      if (e.indexFormat === 'uint16') this.put(this.indexBuffer16, e.firstIndex * 2, this._packIndices16(ix, ic, e.indexAlloc ?? ((ic + 1) & ~1)));
-      else this.put(this.indexBuffer, e.firstIndex * 4, this._packIndices(ix, ic));
-    }
-    if (e.deforms) this._writeSkinInPlace(e);
-    for (const x of again ? this.records : [r]) if (x.mesh === e) placeRecord(x);
-    if (again) for (const s of this.scatter) if (s.mesh === e) this.rescattered(s);
-    this.cullDirty = true;
-    return true;
+    return opsMod ? opsMod.runUpdateGeometryInPlace(this, r, source, packVertices, packExtras, placeRecord) : false;
   }
+
+  /** In-place partial/full vertex slab streaming (`0` index writes, `0` bind-group rebuilds, `0` `bundlesDirty`). */
+  updateVerticesInPlace(ref, patch, opts = null) { return primMod ? primMod.streamVertices(this, ref, patch, opts, packVertices, packExtras) : false; }
 
   _writeSkinInPlace(e) {
     const { joints: j, weights: w } = e.source, vc = e.vertices;
@@ -384,35 +336,26 @@ export class GpuScene extends LiveScene {
     }
     if (e.targets.length && this.morphBuffer) {
       const d = new Float32Array(e.targets.length * vc * 8);
-      e.targets.forEach((t, k) => {
-        const dp = t?.positions, dn = t?.normals;
-        for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = dp?.[v * 3 + c] ?? 0; d[o + 4] = dn?.[v * 3 + c] ?? 0; }
-      });
+      e.targets.forEach((t, k) => { for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = t?.positions?.[v * 3 + c] ?? 0; d[o + 4] = t?.normals?.[v * 3 + c] ?? 0; } });
       this.put(this.morphBuffer, e.morphAt * 16, d);
     }
   }
 
   uploadSkin(e) {
-    const { joints: j, weights: w } = e.source, vc = e.vertices;
     this.skinBuffer ??= this.makeBuffer(this.verts.size * SKIN_VERTEX_BYTES, this.vertexUsage, null, 'scene-skin-weights');
-    const f32 = new Float32Array(vc * 6), u16 = new Uint16Array(f32.buffer);
-    if (j) for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) { u16[v * 12 + k] = j[v * 4 + k] ?? 0; f32[v * 6 + 2 + k] = w ? (w[v * 4 + k] ?? 0) : Number(k === 0); }
-    this.put(this.skinBuffer, e.baseVertex * SKIN_VERTEX_BYTES, f32);
-    if (!e.targets.length) return;
-    e.morphRoom = e.targets.length * vc * 2;
-    e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
-    const d = new Float32Array(e.targets.length * vc * 8);
-    e.targets.forEach((t, k) => {
-      const dp = t?.positions, dn = t?.normals;
-      for (let v = 0; v < vc; v++) for (let c = 0; c < 3; c++) { const o = (k * vc + v) * 8 + c; d[o] = dp?.[v * 3 + c] ?? 0; d[o + 4] = dn?.[v * 3 + c] ?? 0; }
-    });
-    this.put(this.morphBuffer, e.morphAt * 16, d);
+    if (e.targets.length) {
+      e.morphRoom = e.targets.length * e.vertices * 2;
+      e.morphAt = this.reserve(this.morphs, e.morphRoom, (size) => { this.morphBuffer = this.grown(this.morphBuffer, size * 16, this.storageUsage); this.skinGroupsStale = true; });
+    }
+    this._writeSkinInPlace(e);
   }
 
   closeGeometry(e) {
     this.verts.release(e.baseVertex, e.vertices);
     if (e.indexFormat === 'uint16') this.indices16.release(e.firstIndex, e.indexAlloc ?? ((e.count + 1) & ~1));
     else this.indices.release(e.firstIndex, e.count);
+    if (e.wireCount > 0) { this.indices.release(e.wireFirstIndex, e.wireCount); e.wireCount = 0; }
+    if (e.prevPosBuf) { e.prevPosBuf.destroy(); e.prevPosBuf = null; }
     this.morphs.release(e.morphAt, e.morphRoom);
   }
 
@@ -550,17 +493,15 @@ export class GpuScene extends LiveScene {
 
   /** True when all scene materials use plain scalar PBR (no wind/wear/cavity/emissive/sheen/unlit/doubleSided/custom IOR). */
   hasSimpleMaterials() {
-    if (!this.bySource.size) return true;
     for (const m of this.bySource.values()) {
       if (m.users <= 0 && !m.declared) continue;
-      const l = m.look;
-      const em = l?.emissive;
-      const hasEm = Boolean(em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5));
-      const shC = l?.sheenColor;
-      const hasSh = Boolean(shC && (shC[0] > 1e-4 || shC[1] > 1e-4 || shC[2] > 1e-4));
-      if (!l || l.fieldGraph || l.shadowCatcher || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4 || hasEm
-          || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || hasSh || (l.iridescence ?? 0) > 1e-4
-          || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha || l.lightmapUv1
+      const l = m.look, em = l?.emissive, sh = l?.sheenColor;
+      if (!l || l.fieldGraph || l.shadowCatcher || l.wind > 1e-5 || l.edgeWear > 1e-4 || l.cavityDarken > 1e-4
+          || (em && l.emissiveIntensity > 1e-4 && (em[0] > 1e-5 || em[1] > 1e-5 || em[2] > 1e-5))
+          || l.unlit || l.doubleSided || (l.sheen ?? 0) > 1e-4 || (sh && (sh[0] > 1e-4 || sh[1] > 1e-4 || sh[2] > 1e-4))
+          || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha
+          || l.lightmapUv1 || l.depthTest === false || l.depthWrite != null || l.colorWrite === false || l.blending !== 'normal'
+          || l.blend || l.wireframe || l.billboard || l.stencil || l.polygonOffset || l.clipPlanes?.length > 0
           || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
     }
     return true;
@@ -590,7 +531,7 @@ export class GpuScene extends LiveScene {
       if (r.material?.look?.wind > 0.001) g.hasWind = true;
       this.writeInstance(r);
       for (const it of g.items) { it.n = g.records.length; it.hasWind = Boolean(g.hasWind); }
-      if (g.pick) this.triangles += Math.round(g.mesh.count / 3);
+      if (g.pick?.startsWith('pk')) this.triangles += Math.round(g.mesh.count / 3);
       if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
       this.bundlesDirty = true;
       this.cullDirty = true;
@@ -615,7 +556,7 @@ export class GpuScene extends LiveScene {
     g.hasWind = Boolean(r.material?.look?.wind > 0.001);
     this.writeInstance(r);
     for (let k = 1; k < g.cap; k++) { this.instances.u32[(g.first + k) * INST + 14] = 0; this.instances.touch(g.first + k); }
-    const item = { mesh: g.mesh, sk: g.sk, crowdSkin: Boolean(g.sk && !g.single), hasWind: g.hasWind, r, first: r.slot, n: 1 }, drawn = { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms };
+    const item = this._mkItem(g, r, 1, g.hasWind), drawn = this._mkDrawn(g, item);
     const items = [];
     const insertGrouped = (arr, entry) => {
       let at = arr.length;
@@ -625,10 +566,12 @@ export class GpuScene extends LiveScene {
     };
     if (g.list === 'main') { if (g.pipe) items.push(insertGrouped(this.lists.main, drawn)); }
     else { this.lists[g.list].push(drawn); items.push(drawn); }
+    if (g.list === 'overlay') this.hasOverlay = true;
+    if (g.noBundle) this.hasStencil = true;
     if (g.shadow) items.push(insertGrouped(this.lists.shadow, { ...item, pipe: g.shadow }));
-    if (g.pick) items.push(insertGrouped(this.lists.pick, { ...item, pipe: g.pick }));
+    if (g.pick) items.push(g.list === 'overlay' ? (this.lists.pick.push({ ...item, pipe: g.pick }), this.lists.pick.at(-1)) : insertGrouped(this.lists.pick, { ...item, pipe: g.pick }));
     g.items = items;
-    if (g.pick) this.triangles += Math.round(g.mesh.count / 3);
+    if (g.pick?.startsWith('pk')) this.triangles += Math.round(g.mesh.count / 3);
     if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount++;
     this.bundlesDirty = true;
     this.cullDirty = true;
@@ -657,7 +600,7 @@ export class GpuScene extends LiveScene {
     this.instances.touch(vacated);
     r.slot = -1; r.groupIndex = -1; r._fastBit = 0;
     for (const it of g.items) it.n = g.records.length;
-    if (wasVisible && g.pick) this.triangles = Math.max(0, this.triangles - Math.round(g.mesh.count / 3));
+    if (wasVisible && g.pick?.startsWith('pk')) this.triangles = Math.max(0, this.triangles - Math.round(g.mesh.count / 3));
     if (g.list === 'main' && !g.sk && !g.uniforms) this.opaqueInstanceCount = Math.max(0, this.opaqueInstanceCount - 1);
     if (g.records.length === 0) {
       // Remove empty group cleanly and recycle its slot block so repeated chunk/add/remove cycles stay O(1) with 0 buffer growth!
@@ -665,7 +608,7 @@ export class GpuScene extends LiveScene {
       if (g.first + g.cap === this._nextSlot) this._nextSlot = g.first;
       else if (g.cap > 0) this._freeGroups.push({ first: g.first, cap: g.cap });
       for (const [k, v] of this.groups) if (v === g) { this.groups.delete(k); break; }
-      for (const listName of ['main', 'shadow', 'pick', 'water', 'glass', 'blend', 'wboit']) {
+      for (const listName of ['main', 'shadow', 'pick', 'water', 'glass', 'blend', 'wboit', 'lines', 'points', 'overlay']) {
         const arr = this.lists[listName];
         if (!arr) continue;
         for (let i = arr.length - 1; i >= 0; i--) if (g.items.includes(arr[i])) arr.splice(i, 1);
@@ -684,7 +627,7 @@ export class GpuScene extends LiveScene {
     if (visible) this.instances.u32[o + 14] |= 1;
     else this.instances.u32[o + 14] &= ~1;
     this.instances.touch(r.slot);
-    if (r.group?.pick) this.triangles = Math.max(0, this.triangles + (visible ? 1 : -1) * Math.round(r.mesh.count / 3));
+    if (r.group?.pick?.startsWith('pk')) this.triangles = Math.max(0, this.triangles + (visible ? 1 : -1) * Math.round(r.mesh.count / 3));
     return true;
   }
 
@@ -719,19 +662,7 @@ export class GpuScene extends LiveScene {
           && (rot == null || (rot.length === 3 && rot[0] === 0 && rot[1] === 0 && rot[2] === 0))
           && (sc == null || sc === 1 || (sc.length === 3 && sc[0] === 1 && sc[1] === 1 && sc[2] === 1))) {
         const x = p[0], y = p[1], z = p[2];
-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-          const t = r.obj.transform;
-          if (r._posOwned) { const tp = r._tPos ?? t.pos; tp[0] = x; tp[1] = y; tp[2] = z; r._tPos = tp; }
-          else { t.pos = [x, y, z]; r._tPos = t.pos; r._posOwned = true; }
-          if (r._zeroLc && !r.castShadow) r._fastBit = 1;
-          const p64 = r.pos64; p64[0] = x; p64[1] = y; p64[2] = z;
-          if (!r._zeroLc) { const o = r.center; o[0] = r._lc0 + x; o[1] = r._lc1 + y; o[2] = r._lc2 + z; }
-          const inst = this.instances, f = inst.f32, slot = r.slot, off = slot * INST, rte = this.rteOrigin;
-          f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
-          inst.dirtyWords[slot >> 11] |= 1 << ((slot >> 6) & 31); inst.dirtyAny = true;
-          if (r.visible && r.castShadow) { const o = r.center, q = r.radius; this.growShadowBox(o[0] - q, o[1] - q, o[2] - q, o[0] + q, o[1] + q, o[2] + q); }
-          return true;
-        }
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return this._movePosSlow(r, x, y, z);
       }
     }
     return super.move(r, tm);
@@ -807,53 +738,32 @@ export class GpuScene extends LiveScene {
       const slots = plan.slots, p64s = plan.p64s, tPos = plan.tPos, inst = this.instances, f = inst.f32, rte = this.rteOrigin;
       const r0 = rte[0], r1 = rte[1], r2 = rte[2], hasShadow = plan.hasShadow;
       let moved = 0, mnX = Infinity, mnY = Infinity, mnZ = Infinity, mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
-      if (r0 === 0 && r1 === 0 && r2 === 0) {
-        if (n > 256) {
-          // Flat-slab GPU-only write for large moving batches (P-01 / P-23 / Bench A shadowed): skips scattered heap
-          // dereferences, syncing back lazily on flushPendingPositions() before RTE/layout/CPU reads (~10x faster CPU!).
-          if (hasShadow) {
-            for (let i = 0, j = 0; i < n; i++, j += 3) {
-              const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
-              if ((x + y + z) * 0 === 0) {
-                const off = slots[i];
-                f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-                if (x < mnX) mnX = x; if (x > mxX) mxX = x;
-                if (y < mnY) mnY = y; if (y > mxY) mxY = y;
-                if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
-                moved++;
-              }
-            }
-          } else {
-            for (let i = 0, j = 0; i < n; i++, j += 3) {
-              const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
-              if ((x + y + z) * 0 === 0) {
-                const off = slots[i];
-                f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-                moved++;
-              }
-            }
-          }
-          if (moved > 0) { plan.dirty = true; this._dirtyPosPlans.add(plan); }
-        } else {
-          const mats = plan.mats;
+      if (r0 === 0 && r1 === 0 && r2 === 0 && n > 256) {
+        // Flat-slab GPU-only write for large moving batches (P-01 / P-23 / Bench A shadowed): skips scattered heap
+        // dereferences, syncing back lazily on flushPendingPositions() before RTE/layout/CPU reads (~10x faster CPU!).
+        if (hasShadow) {
           for (let i = 0, j = 0; i < n; i++, j += 3) {
             const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
             if ((x + y + z) * 0 === 0) {
               const off = slots[i];
               f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
-              const p64 = p64s[i], tp = tPos[i], m = mats[i];
-              p64[0] = x; p64[1] = y; p64[2] = z;
-              tp[0] = x; tp[1] = y; tp[2] = z;
-              m[12] = x; m[13] = y; m[14] = z;
-              if (hasShadow) {
-                if (x < mnX) mnX = x; if (x > mxX) mxX = x;
-                if (y < mnY) mnY = y; if (y > mxY) mxY = y;
-                if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
-              }
+              if (x < mnX) mnX = x; if (x > mxX) mxX = x;
+              if (y < mnY) mnY = y; if (y > mxY) mxY = y;
+              if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
+              moved++;
+            }
+          }
+        } else {
+          for (let i = 0, j = 0; i < n; i++, j += 3) {
+            const x = xyz[j], y = xyz[j + 1], z = xyz[j + 2];
+            if ((x + y + z) * 0 === 0) {
+              const off = slots[i];
+              f[off + 3] = x; f[off + 7] = y; f[off + 11] = z;
               moved++;
             }
           }
         }
+        if (moved > 0) { plan.dirty = true; this._dirtyPosPlans.add(plan); }
       } else {
         const mats = plan.mats;
         for (let i = 0, j = 0; i < n; i++, j += 3) {
@@ -976,40 +886,53 @@ export class GpuScene extends LiveScene {
 
   groupOf(r) {
     if (r.group && !r.group.dead) return r.group;
-    const { material: m, mesh } = r, { kind, twoSided, holes, cut } = classify(r.layer ?? m.look.layer, m.look);
-    const line = LINES[r.topology], sk = mesh.deforms && !line, cw = r.mirrored ? 'CW' : '', S = sk ? 'S' : '';
+    const { material: m, mesh } = r, l = m.look, { kind, twoSided, holes, cut } = classify(r.layer ?? l.layer, l);
+    const depthTest = l.depthTest !== false, customBlend = l.blending !== 'normal' || Boolean(l.blend);
+    const isSprite = Boolean(l.billboard) || r.topology === 'sprite', line = isSprite ? null : LINES[r.topology];
+    const isPoint = line === 'pPoint', isLine = line === 'pLine' || line === 'pLineStrip';
+    const sk = mesh.deforms && !line && !isSprite, cw = r.mirrored ? 'CW' : '', S = sk ? 'S' : '';
     const variant = (kind === 'blend' || kind === 'wboit') ? (twoSided ? 'blendDS' : 'blend') : kind === 'cutout' ? (holes ? 'cutout' : 'both') : 'opaque';
     // Crowd-instance opaque/cutout skinned meshes without morph targets via per-instance joint offset in `ids.x` (`35.05`)!
-    const singleSk = Boolean(sk && mesh.targets.length > 0);
-    const g = { dead: false, single: singleSk, mesh, sk, hasWind: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`, back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0 };
+    const g = {
+      dead: false, single: Boolean(sk && mesh.targets.length > 0), mesh, sk, hasWind: false, list: 'main', pipe: `p${S}${SHORT[variant]}${cw}`,
+      back: null, shadow: null, pick: `pk${S}${cut ? 'C' : cw}`, uniforms: null, records: [], items: null, first: 0, cap: 0,
+      isSprite: false, wireframe: false, noBundle: Boolean(l.stencil), stencilRef: l.stencil ? ((l.stencil.reference ?? 0) & 0xff) : 0,
+    };
     let key = g.pipe;
-    if (m.look.fieldGraph?.wgsl && (line || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
-    if (line && (kind === 'blend' || kind === 'wboit' || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
-    if (line) {
-      g.pipe = key = line; g.pick = null;
-      if (line === 'pLine' || line === 'pLineStrip') {
-        if (mesh.indexFormat === 'uint16') this._promoteToU32Indices(mesh);
-        this.hasLines = true; const lp = this.onLinesNeeded?.(); if (lp) this.waits.add(lp);
-      }
-    }
-    else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
+    if (l.fieldGraph?.wgsl && (line || isSprite || kind === 'glass' || kind === 'water')) refuse(`"${r.id}": ${line || isSprite ? 'lines and points' : kind} cannot be drawn with a defineMaterial() shader; the plain settings of material "${m.label}" are used.`);
+    if ((isLine || isPoint) && (kind === 'glass' || kind === 'water')) refuse(`"${r.id}": lines and points are always drawn solid.`);
+    if (isLine || (!isPoint && !isSprite && l.wireframe)) {
+      g.pipe = isLine ? line : (sk ? 'pSLine' : 'pWire'); g.wireframe = !isLine; g.pick = g.pipe; g.list = depthTest ? 'lines' : 'overlay'; key = `${g.pipe}:${m.slot}`;
+      if (mesh.indexFormat === 'uint16') this._promoteToU32Indices(mesh);
+      this.hasLines = true; const lp = this.onLinesNeeded?.(); if (lp) this.waits.add(lp);
+    } else if (isPoint || isSprite) {
+      g.pipe = isSprite ? 'pSprite' : 'pPoint'; g.isSprite = isSprite; g.pick = g.pipe; g.list = depthTest ? 'points' : 'overlay';
+      key = `${g.pipe}:${m.slot}`;
+      this.hasPoints = true; const pp = this.onPointsNeeded?.(); if (pp) this.waits.add(pp);
+    } else if (!depthTest) {
+      g.list = 'overlay'; g.single = true;
+      if (kind === 'blend' || kind === 'wboit' || customBlend) g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`;
+    } else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
     else if (kind === 'shadow-catcher' && !sk) { g.list = 'blend'; g.pipe = key = twoSided ? 'shCatchDS' : `shCatch${cw}`; g.shadow = null; }
-    else if (kind === 'wboit' && !sk && !m.look.fieldGraph?.wgsl && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
+    else if (customBlend) { g.list = 'blend'; g.single = true; g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`; }
+    else if (kind === 'wboit' && !sk && !l.fieldGraph?.wgsl && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) { g.list = 'wboit'; g.pipe = key = `wboit${cw}`; this.need('wboitRes'); }
     else {
       if (kind === 'blend' || kind === 'wboit') { g.list = 'blend'; g.single = true; }
       else if (r.castShadow) g.shadow = `sh${S}${kind === 'cutout' ? SHORT[variant] : `O${cw}`}`;
-      const own = m.look.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
+      const own = l.fieldGraph?.wgsl && kind !== 'water' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
       if (own) { g.pipe = own.name((variant === 'both' ? 'cutout' : variant) + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
     }
+    if (g.list === 'overlay') this.hasOverlay = true;
+    if (g.noBundle) this.hasStencil = true;
     if (!g.single) {
-      key = `${mesh.id} ${key} ${g.shadow} ${g.pick}`;
+      key = `${mesh.id} ${key}${stateKeyOf(m)} ${g.shadow} ${g.pick}`;
       const known = this.groups.get(key);
       if (known?.uniforms === g.uniforms && known) return (r.group = known);
       if (known) known.dead = true;
       this.groups.set(key, g);
     }
-    this.need(g.back, g.pipe, g.shadow);
+    if (g.pipe !== 'pSprite' && g.pipe !== 'pWire') this.need(g.back, g.pipe, g.shadow);
     return (r.group = g);
   }
 
@@ -1030,16 +953,22 @@ export class GpuScene extends LiveScene {
     this.need('cull', s.pipe, s.shadow);
   }
 
+  _mkItem(g, r, n, hasWind) { return { mesh: g.mesh, sk: g.sk, crowdSkin: Boolean(g.sk && !g.single), hasWind, r, first: r.slot, n }; }
+  _mkDrawn(g, item) { return { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms, ...(g.isSprite ? { isSprite: true } : null), ...(g.wireframe ? { wireframe: true } : null), ...(g.noBundle ? { noBundle: true, stencilRef: g.stencilRef } : null) }; }
+
   buildLists() {
     if (this._dirtyPosPlans.size) this.flushPendingPositions();
-    const active = [], singles = [], by = { main: new Map(), shadow: new Map(), pick: new Map() }, lists = { water: [], glass: [], blend: [], wboit: [] };
+    const active = [], singles = [], by = { main: new Map(), shadow: new Map(), pick: new Map() }, lists = { water: [], glass: [], blend: [], wboit: [], lines: [], points: [], overlay: [] };
     let needed = 0, next = 0, tris = 0, opqInst = 0;
-    this.hasLines = false;
+    this.hasLines = this.hasPoints = this.hasOverlay = this.hasStencil = false;
     for (const g of this.groups.values()) { g.records.length = 0; g.items = null; }
     for (const r of this.records) {
       if (!r.visible) { r.slot = -1; r.groupIndex = -1; r._fastBit = 0; continue; }
       const g = this.groupOf(r);
-      if (g.pipe === 'pLine' || g.pipe === 'pLineStrip') this.hasLines = true;
+      if (g.pipe === 'pLine' || g.pipe === 'pLineStrip' || g.pipe === 'pSLine' || g.pipe === 'pWire') this.hasLines = true;
+      if (g.pipe === 'pPoint' || g.pipe === 'pSprite') this.hasPoints = true;
+      if (g.list === 'overlay') this.hasOverlay = true;
+      if (g.noBundle) this.hasStencil = true;
       if (g.single) { singles.push(r); needed++; }
       else { if (!g.records.length) active.push(g); g.records.push(r); needed++; }
     }
@@ -1064,14 +993,14 @@ export class GpuScene extends LiveScene {
     const emit = (g, r, n) => {
       const hasWind = g.single ? Boolean(r.material?.look?.wind > 0.001) : g.records.some((rec) => rec.material?.look?.wind > 0.001);
       g.hasWind = hasWind;
-      const item = { mesh: g.mesh, sk: g.sk, crowdSkin: Boolean(g.sk && !g.single), hasWind, r, first: r.slot, n }, drawn = { ...item, pipe: g.pipe, back: g.back, uniforms: g.uniforms };
+      const item = this._mkItem(g, r, n, hasWind), drawn = this._mkDrawn(g, item);
       const items = [];
       if (g.list === 'main') { const e = list('main', g.pipe, drawn); if (e) items.push(e); }
       else { lists[g.list].push(drawn); items.push(drawn); }
       const sh = list('shadow', g.shadow, item); if (sh) items.push(sh);
       const pk = list('pick', g.pick, item); if (pk) items.push(pk);
       g.items = items;
-      if (g.pick) tris += (g.mesh.count / 3) * n;
+      if (g.pick?.startsWith('pk')) tris += (g.mesh.count / 3) * n;
       if (g.list === 'main' && !g.sk && !g.uniforms) opqInst += n;
     };
     for (const g of active) {
@@ -1086,6 +1015,7 @@ export class GpuScene extends LiveScene {
     this._nextSlot = next;
     this._freeGroups.length = 0;
     for (const to of Object.keys(by)) lists[to] = [...by[to].values()].flat();
+    lists.pick.sort((a, b) => Number(a.r?.material?.look?.depthTest === false) - Number(b.r?.material?.look?.depthTest === false));
     for (const s of this.scatter) this.dressScatter(s);
     this.lists = lists; this.triangles = Math.round(tris); this.opaqueInstanceCount = opqInst;
     const allSkinned = [];
@@ -1140,7 +1070,9 @@ export class GpuScene extends LiveScene {
   }
 
   buffers() {
-    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
+    const prevPos = [];
+    for (const e of this.meshes.values()) if (e.prevPosBuf) prevPos.push(e.prevPosBuf);
+    return [this.vertexBuffer, this.extraBuffer, this.indexBuffer16, this.indexBuffer, this.skinBuffer, this.morphBuffer, ...prevPos, ...[this.instances, this.materials, this.materialExt, this.joints, this.morphMeta].map((x) => x.buffer),
       ...this.scatter.flatMap(scatterBuffers)].filter(Boolean);
   }
   get bytes() { return this.buffers().reduce((a, b) => a + b.size, 0); }

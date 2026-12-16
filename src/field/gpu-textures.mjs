@@ -2,11 +2,15 @@
 // Baseline WebGPU 1.0 compliant; zero top-level side effects (tree-shakeable, SSR-safe).
 
 const FORMAT_INFO = /* @__PURE__ */ Object.freeze({
+  r8unorm: { bw: 1, bh: 1, bpb: 1, compressed: false, feature: null },
+  rg8unorm: { bw: 1, bh: 1, bpb: 2, compressed: false, feature: null },
   rgba8unorm: { bw: 1, bh: 1, bpb: 4, compressed: false, feature: null },
   'rgba8unorm-srgb': { bw: 1, bh: 1, bpb: 4, compressed: false, feature: null },
   rgba16float: { bw: 1, bh: 1, bpb: 8, compressed: false, feature: null },
   rg16float: { bw: 1, bh: 1, bpb: 4, compressed: false, feature: null },
   r32float: { bw: 1, bh: 1, bpb: 4, compressed: false, feature: null },
+  rg32float: { bw: 1, bh: 1, bpb: 8, compressed: false, feature: null },
+  rgba32float: { bw: 1, bh: 1, bpb: 16, compressed: false, feature: null },
   r16float: { bw: 1, bh: 1, bpb: 2, compressed: false, feature: null },
   'bc1-rgba-unorm': { bw: 4, bh: 4, bpb: 8, compressed: true, feature: 'texture-compression-bc' },
   'bc1-rgba-unorm-srgb': { bw: 4, bh: 4, bpb: 8, compressed: true, feature: 'texture-compression-bc' },
@@ -231,8 +235,8 @@ export function uploadTexture(device, desc) {
   }
 
   const dimension = desc.dimension ?? '2d';
-  if (dimension !== '2d' && dimension !== '3d' && dimension !== 'cube') {
-    throw new TypeError(`uploadTexture: unsupported dimension "${dimension}" (expected '2d', '3d', or 'cube')`);
+  if (dimension !== '2d' && dimension !== '2d-array' && dimension !== '3d' && dimension !== 'cube') {
+    throw new TypeError(`uploadTexture: unsupported dimension "${dimension}" (expected '2d', '2d-array', '3d', or 'cube')`);
   }
 
   const rawWidth = Math.floor(Number(desc.width));
@@ -357,7 +361,9 @@ export function uploadTexture(device, desc) {
       ? (depthOrArrayLayers > 6 ? 'cube-array' : 'cube')
       : dimension === '3d'
         ? '3d'
-        : (depthOrArrayLayers > 1 ? '2d-array' : '2d')
+        : dimension === '2d-array'
+          ? '2d-array'
+          : (depthOrArrayLayers > 1 ? '2d-array' : '2d')
   );
 
   const viewDesc = {

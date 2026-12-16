@@ -302,10 +302,9 @@ test('4. resetTAA() resets TAAU/FroxelFog/AutoExposure history, TDR recovery rep
   // Honest capabilities audit (42.08)
   const caps = r.capabilities();
   assert.equal(caps.externalTextures, false, 'externalTextures must honestly report false');
-  assert.equal(caps.reflectionProbes, false, 'deferred reflectionProbes must honestly report false');
   assert.equal(caps.zBinning, false, 'deferred zBinning must honestly report false');
   assert.equal(caps.preSkinning, false, 'preSkinning reports false until enabled');
-  for (const k of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'style', 'vsm', 'rvt']) {
+  for (const k of ['taau', 'xegtao', 'froxelFog', 'autoExposure', 'dof', 'decals', 'areaLights', 'reflectionProbes', 'style', 'vsm', 'rvt']) {
     assert.equal(caps[k], true, `live-wired capability "${k}" must report true`);
   }
 

@@ -169,11 +169,13 @@ export interface IfChain {
 export interface TextureSampleOptions {
   texture?: string;
   sampler?: string;
+  /** Optional integer/float array layer index when sampling a `'2d-array'` texture. */
+  layer?: ExprInput;
 }
 
 /** External GPU texture binding descriptor for `defineMaterial({ textures })` bound in `@group(2)`. */
 export interface ExternalMaterialTextureDesc {
-  dimension?: '2d' | '3d' | 'cube';
+  dimension?: '2d' | '2d-array' | '3d' | 'cube';
   sampleType?: 'float' | 'unfilterable-float';
   view?: unknown;
   texture?: unknown;
