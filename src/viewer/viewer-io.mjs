@@ -570,13 +570,41 @@ const vec3 wa[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(0, 3).map(glf)
 for(int i=0;i<6;i++){vec2 d=wa[i].xy;float k=TAU/wb[i].x,e=wa[i].z*a,f=k*dot(d,q.xz)-sqrt(9.81*k)*wb[i].z*(.7+.3*ws)*TIME,s=sin(f),g=cos(f);o+=vec3(wb[i].y*e*d.x*g,e*s,wb[i].y*e*d.y*g);h+=k*e*d*g;c+=max(s,0.)*wb[i].y;}
 wp+=o;wn=normalize(vec3(-h.x,1.,-h.y));at.x=c;`;
 
-export const glFieldFs = (source, fields) => `uniform vec4 U[${Math.max(1, fields.length)}];
-${source}
-void main(){vec3 G=normalize(wn);if(!gl_FrontFacing&&M[5].w>.5)G=-G;
-G4MaterialOut o=g4_eval_material(G4FieldInput(wp,G,uv0,TIME,at.x,at.y,at.w,vDir(wp),E[0].xyz)${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
-vec3 N=G,dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));
-vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.)),.08,1.);
-fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),clamp(o.clearcoat,0.,1.),ao,max(o.emissive,vec3(0.))*M[2].w,vec3(1.,0.,0.),vec3(0.,0.,1.),false),M[6].z*vc.a);}`;
+export const glFieldFs = (source, fields) => {
+  const s = String(source || '');
+  const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const hasOut = (k) => new RegExp(`\\b${k}\\b`).test(outBody);
+  const fiMap = {
+    pos: 'wp', normal: 'G', uv: 'uv0', time: 'TIME',
+    curvature: 'at.x', cavity: 'at.y', thickness: 'at.w',
+    viewDir: 'vDir(wp)', cameraPos: 'E[0].xyz',
+    tangent: 'wtF', worldTan: 'wtF', uv1: 'uv1', localPos: 'lpos',
+  };
+  let fiArgs;
+  if (inBody) {
+    fiArgs = [];
+    for (const fm of inBody.matchAll(/\b(float|int|uint|bool|vec[234])\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g)) {
+      const ftp = fm[1], fnm = fm[2];
+      if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp === 'vec3' ? 'vc.rgb' : 'vc');
+      else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
+      else fiArgs.push(ftp === 'vec4' ? 'vec4(0.)' : ftp === 'vec3' ? 'vec3(0.)' : ftp === 'vec2' ? 'vec2(0.)' : '0.');
+    }
+  } else {
+    fiArgs = ['wp', 'G', 'uv0', 'TIME', 'at.x', 'at.y', 'at.w', 'vDir(wp)', 'E[0].xyz'];
+  }
+  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hH = !outBody || hasOut('height');
+  const hEm = !outBody || hasOut('emissive'), hCo = !outBody || hasOut('clearcoat');
+  return `uniform vec4 U[${Math.max(1, fields.length)}];
+${s}
+void main(){vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec3 G=n0*fs;
+bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 wtF=vec4(0.);
+if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
+G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
+vec3 N=G${hH ? ',dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35))' : ''};${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
+vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);
+fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),${hCo ? 'clamp(o.clearcoat,0.,1.)' : 'M[1].y'},ao,${hEm ? 'max(o.emissive,vec3(0.))*M[2].w' : 'M[2].rgb*M[2].w'},vT,vB,hasVT),M[6].z*vc.a);}`;
+};
 
 export const GL_WATER_FS = `const float DEEP=40.;
 float h12(vec2 p){vec3 q=fract(p.xyx*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}

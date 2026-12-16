@@ -27,6 +27,7 @@ import { PBR_MESH_WGSL } from '../src/gpu/shaders-core.mjs';
 import { buildCustomFieldPbrWgsl, PBR_MESH_SKINNED_WGSL } from '../src/gpu/extra-shaders.mjs';
 import { buildCustomFieldBakeWgsl } from '../src/gpu/pbr-baker.mjs';
 import { GLASS_WGSL, WATER_WGSL } from '../src/gpu/trans-shaders.mjs';
+import { glFieldFs } from '../src/viewer/viewer-io.mjs';
 
 install();
 
@@ -137,6 +138,29 @@ void main() {
 }`;
       const glslRes = await compileGlslToWgsl({ vertexGlsl: glslVert, fragmentGlsl: glslFrag });
       assert.equal(glslRes.ok, true, `Naga 31.0.1 GLSL ES 3.00 failed on portrait defineMaterial: ${glslRes.error ?? JSON.stringify(glslRes)}`);
+
+      // Also validate WebGL 2 glFieldFs wrapper (both pure-expression & vertex-control portrait materials!) live through Naga 31.0.1!
+      const purePortrait = defineMaterial((f) => ({
+        color: f.mix(f.color('#d8a68a'), f.vec3(0.8, 0.5, 0.4), f.saturate(f.uv1.x.add(f.localPos.y.mul(0.2)))),
+        roughness: f.clamp(f.float(0.38).add(f.tangent.x.mul(0.05)), 0.05, 0.95),
+        metallic: 0.0, clearcoat: f.saturate(f.worldTan.w.mul(0.25)), clearcoatRoughness: 0.12,
+        specular: 0.45, sheenColor: f.vec3(0.18, 0.14, 0.12), sheenRoughness: 0.42, sss: 0.65, ao: 0.92,
+      }), { id: 'pure-portrait' });
+      const glStubPrefix = `#version 300 es
+precision highp float;
+uniform vec4 E[16]; uniform vec4 M[23]; uniform int A;
+in vec3 wp, wn, lpos; in vec2 uv0, uv1; in vec4 at, vc, wt; out vec4 fc;
+#define TIME E[0].w
+vec3 vDir(vec3 p){return normalize(E[0].xyz-p);}
+vec3 aov(vec3 a,vec3 n,float r,float c,float o){return a+n*0.+vec3(r+c+o);}
+vec3 surface(vec3 G,vec3 N,vec3 al,float rg,float mt,float cc,float ao,vec3 em,vec3 vT,vec3 vB,bool h){return al+em+N*0.+G*0.+vT*0.+vB*0.+vec3(rg+mt+cc+ao+(h?0.:0.));}
+vec4 show(vec3 c,float a){return vec4(c,a);}
+`;
+      for (const [tag, m] of [['control-flow portrait glFieldFs', portraitMat], ['pure portrait glFieldFs', purePortrait]]) {
+        const fs = glStubPrefix + glFieldFs(m.fieldGraph.glsl, m.fieldGraph.uniforms ?? []);
+        const rGl = await compileGlslToWgsl({ vertexGlsl: glslVert, fragmentGlsl: fs });
+        assert.equal(rGl.ok, true, `Naga 31.0.1 GLSL ES 3.00 failed on ${tag}: ${rGl.error ?? JSON.stringify(rGl)}`);
+      }
     }
   }
 });

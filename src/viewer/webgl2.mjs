@@ -54,7 +54,7 @@ if(sun){float k=max(dot(d,SUN),0.),k2=k*k,k4=k2*k2,k16=k4*k4*k4*k4;
 c+=E[3].w==3.?vec3(.78,.86,1.)*(smoothstep(.9991,.99965,k)*4.5+k16*k16*k16*.28):E[2].rgb*(smoothstep(.99935,.99982,k)*28.+k16*k16*k16*k16*2.2)*max(E[1].w*.35,.4);}return c;}
 `;
 
-const LIGHT = `in vec3 wp,wn,wr;in vec4 at,vc,wt;flat in float sd,rs,wSc;out vec4 fc;uniform int A;uniform sampler2DShadow sm;uniform mat4 LM;uniform vec3 ST;
+const LIGHT = `in vec3 wp,wn,wr,lpos;in vec4 at,vc,wt;flat in float sd,rs,wSc;out vec4 fc;uniform int A;uniform sampler2DShadow sm;uniform mat4 LM;uniform vec3 ST;
 vec3 vDir(vec3 p){return E[14].w>.5?normalize(cross(E[14].xyz,E[15].xyz)):normalize(E[0].xyz-p);}
 vec3 air(vec3 c){if(STUDIO||E[4].w<=1e-5)return c;vec3 t=wp-E[0].xyz;float s=length(t);vec3 d=t/max(s,1e-4);float h=exp(-max(wp.y-E[6].x,0.)*max(E[5].w,.002));
 return mix(c,fastEnv(normalize(vec3(d.x,max(d.y,.005),d.z)),false),clamp(1.-exp(-s*E[4].w*(.35+.65*h)),0.,.96));}
@@ -200,7 +200,7 @@ ${mode === 'scatter' ? 'layout(location=4)in vec4 i0;layout(location=5)in vec4 i
     : mode === 'batch' ? 'layout(location=4)in mat4 iW;uniform float shaded;'
     : `layout(location=4)in vec4 aj;layout(location=5)in vec4 aw;uniform mat4 W;uniform mat3 NM;uniform int joints;uniform sampler2D jt;uniform float shaded;
 mat4 joint(float j){int i=clamp(int(j+.5),0,joints-1),x=(i<<2)&1023,y=i>>8;return mat4(texelFetch(jt,ivec2(x,y),0),texelFetch(jt,ivec2(x+1,y),0),texelFetch(jt,ivec2(x+2,y),0),texelFetch(jt,ivec2(x+3,y),0));}`}
-out vec3 wp,wn,wr;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,wSc;
+out vec3 wp,wn,wr,lpos;out vec2 uv0,uv1;out vec4 at,vc,wt;flat out float sd,rs,wSc;
 vec3 sway(vec3 p,float w,float fq,float seed){if(w<=1e-5)return p;float t=TIME*max(fq,.4)*(.65+.055*E[6].y);vec3 d=vec3(E[6].z,0.,E[6].w),q=vec3(-d.z,0.,d.x);float s=dot(p.xz,d.xz)*.22+seed*TAU,g=sin(t*1.15+s)*.65+sin(t*2.45+s*1.9+p.y*.5)*.35,m=clamp(E[6].y*.11,.15,2.5);
 vec3 o=(d*(g+.22)+q*(sin(t*5.7+p.x*2.3+p.z*1.7+seed*13.)*.18))*(w*m);return p+vec3(o.x,-abs(g)*w*.12*m,o.z);}
 void main(){vec3 p=ap,n=an,tg=atg.xyz;at=aa;uv0=au;uv1=ab;gl_PointSize=1.;
@@ -214,7 +214,7 @@ vec3 t3=m3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*ds);if(M[10].
     : `if(joints>0){float w=aw.x+aw.y+aw.z+aw.w;if(w>1e-5){mat4 s=(joint(aj.x)*aw.x+joint(aj.y)*aw.y+joint(aj.z)*aw.z+joint(aj.w)*aw.w)/w;p=(s*vec4(p,1.)).xyz;n=normalize(mat3(s)*n);tg=mat3(s)*tg;}}
 mat3 w3=mat3(W);wp=(W*vec4(p,1.)).xyz;wn=normalize(NM*n);wr=w3*(p-n*dot(p,n));vc=ac;sd=0.;rs=shaded;wSc=(length(w3[0])+length(w3[1])+length(w3[2]))/3.;
 vec3 t3=w3*tg;wt=vec4(dot(t3,t3)>1e-8?normalize(t3):vec3(0.),atg.w*(dot(w3[0],cross(w3[1],w3[2]))<0.?-1.:1.));${water && glIoMod ? glIoMod.GL_WATER_VS : 'if(M[10].z>1e-5)wp=sway(wp,aa.z*M[10].z,far.w,float(pid&1023u)/1024.);'}`}
-gl_Position=VP*vec4(wp,1.);
+lpos=p;gl_Position=VP*vec4(wp,1.);
 if(PT.z>.5){float psz=max(PT.x*max(aa.w,0.),1.);gl_PointSize=clamp(PT.z>1.5?psz*PT.w/max(gl_Position.w,.01):psz,1.,256.);}}`;
 
 const FRAGS = { plain: () => TEX + SKY + LIGHT + SURFACE + FS_PLAIN, water: () => TEX + SKY + LIGHT + (glIoMod?.GL_WATER_FS ?? SURFACE + FS_PLAIN), glass: () => TEX + SKY + LIGHT + (glIoMod?.GL_GLASS_FS ?? SURFACE + FS_PLAIN), shadow: () => TEX + FS_SHADOW, pick: () => TEX + FS_PICK };
