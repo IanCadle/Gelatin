@@ -32,8 +32,8 @@ export function extractFieldUniforms(fg) {
       if (Array.isArray(n.args)) for (const a of n.args) if (a && typeof a === 'object') stack.push(a);
     }
   }
-  // Parse struct G4FieldUniforms from WGSL to match exact field names & types in declaration order
-  const wgsl = String(fg?.wgsl || '');
+  // Strip WGSL line & block comments before parsing struct fields and default arguments
+  const wgsl = String(fg?.wgsl || '').replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, '');
   const m = /\bstruct\s+G4FieldUniforms\s*\{([^}]*)\}/.exec(wgsl);
   if (!m) return [];
   // Parse optional g4_default_uniforms() arguments as fallback when AST/uniforms metadata is omitted

@@ -141,9 +141,12 @@ export const PBR_SCATTER_DIRECT_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL
 export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const m = mode === true ? 'skinned' : mode === false ? 'mesh' : (mode || 'mesh');
   const s = String(fieldWgsl || ''), hIn = /\bstruct\s+G4FieldInput\b/.test(s), hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
-  const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f};\n' : '') +
+  const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f,vCol:vec4f};\n' : '') +
     (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
-  const hCam = !hIn || /\bcameraPos\s*:/.test(s), hU = /\bstruct\s+G4FieldUniforms\b/.test(s), hAo = /\bao\s*:/.test(s), hNo = /\bnormalOffset\s*:/.test(s);
+  const hCam = !hIn || /\bcameraPos\s*:/.test(inBody), hU = /\bstruct\s+G4FieldUniforms\b/.test(s), hAo = /\bao\s*:/.test(s), hNo = /\bnormalOffset\s*:/.test(s);
+  const vColM = /\b(?:vCol|vertexColor)\s*:\s*(vec[34](?:<f32>|f)?)/.exec(inBody);
+  const vColArg = !hIn ? ',i.vCol' : vColM ? (vColM[1].startsWith('vec3') ? ',i.vCol.rgb' : ',i.vCol') : '';
   const hH = !hOut || /\bheight\s*:/.test(s), hEm = !hOut || /\bemissive\s*:/.test(s), hCo = !hOut || /\bclearcoat\s*:/.test(s);
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
@@ -194,7 +197,7 @@ fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let mt=materials[i.materialId];
 let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let Ng=select(n0,-n0,!ff&&mt.windFlags.z>0.5);let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
-let fi=G4FieldInput(i.worldPos,Ng,i.uv,u_frame.camPosTime.w,i.attr.x,i.attr.y,i.attr.w${hCam ? ',Vf,u_frame.camPosTime.xyz' : ''});
+let fi=G4FieldInput(i.worldPos,Ng,i.uv,u_frame.camPosTime.w,i.attr.x,i.attr.y,i.attr.w${hCam ? ',Vf,u_frame.camPosTime.xyz' : ''}${vColArg});
 ${uniSetup}
 var N=Ng;${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}

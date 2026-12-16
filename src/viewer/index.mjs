@@ -26,7 +26,7 @@ const VALID_QUALITIES = ['auto', ...Object.keys(PROFILES)];
 const RENDERER_OPTIONS = [
   'environment', 'antialias', 'powerPreference', 'extraFieldMaterials', 'msaa', 'ssao', 'ssgi', 'ssr', 'taa', 'shadows', 'shadowSize', 'pbrTexSize',
   'pbrLayers', 'preserveDrawingBuffer', 'prewarmPipelines', 'gpu', 'alphaMode', 'forceBaseline', 'gpuCull', 'recoveryBackoffMs', 'maxFieldPipelines',
-  'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
+  'toneMapping', 'gi', 'rvt', 'atmosphere', 'swRaster', 'floatingOrigin',
 ];
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS, 'preferredBackend', 'strictBackend', 'quality', 'maxDpr', 'aov', 'interactive', 'ignoreAddressBarResize', 'resizeDebounceMs',
@@ -541,6 +541,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       return next;
     },
 
+    whenReady: later('whenReady'),
     whenTexturesReady: later('whenTexturesReady'),
     whenHdriReady: later('whenHdriReady', null),
     setHDRI(source, settings) { return later('setHDRI', null)(source, read('setHDRI', settings)); },

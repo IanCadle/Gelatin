@@ -1,5 +1,13 @@
 // Name checking shared by every module that takes options: closest match, one-time warnings, unknown keys.
 
+/** Every setting an environment accepts. One name per setting. */
+export const ENVIRONMENT_KEYS = /* @__PURE__ */ new Set([
+  'preset', 'sunElevation', 'sunAzimuth', 'sunDir', 'sunColor', 'sunIntensity', 'ambientIntensity',
+  'skyZenith', 'skyHorizon', 'groundColor', 'backgroundColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'windDir',
+  'exposure', 'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange', 'shadowNormalBias',
+  'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes',
+]);
+
 // ponytail: grows by one short string per distinct warning; cap it if a page ever makes millions of them.
 const warned = /* @__PURE__ */ new Set();
 

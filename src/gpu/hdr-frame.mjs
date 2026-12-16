@@ -162,15 +162,14 @@ export function renderHdrPath(r, c) {
       zCalls = r._culler.drawDepthPrepass(enc, rt.dv, r._world, bg.mainScene);
     } else {
       const pO = pipes.use('zPreO'), pOCW = pipes.use('zPreOCW'), pD = pipes.use('zPreD');
-      if (pO) {
-        const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+      const zPipe = (it) => (!it.n || it.sk || it.uniforms || it.back ? null : it.pipe === 'pO' ? pO : it.pipe === 'pOCW' ? pOCW : (it.pipe === 'pD' || it.pipe === 'pDCW') ? pD : null);
+      if ((pO || pOCW || pD) && lists.main.some(zPipe)) {
         const emitZ = (t) => {
           t.setBindGroup(0, bg.mainScene); t.setBindGroup(1, bg.mi);
           t.setVertexBuffer(0, r._world.vertexBuffer); t.setVertexBuffer(1, r._world.extraBuffer); t.setIndexBuffer(r._world.indexBuffer, 'uint32');
           let curP = null, zc = 0;
           for (const it of lists.main) {
-            if (!it.n || it.sk || it.uniforms || it.back) continue;
-            const dp = it.pipe === 'pO' ? pO : it.pipe === 'pOCW' ? pOCW : (it.pipe === 'pD' || it.pipe === 'pDCW') ? pD : null;
+            const dp = zPipe(it);
             if (!dp) continue;
             if (dp !== curP) { curP = dp; t.setPipeline(dp); }
             t.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
@@ -185,12 +184,17 @@ export function renderHdrPath(r, c) {
             const zc = emitZ(bEnc);
             cached = (r._bundles.zPre = { bundle: bEnc.finish(), calls: zc });
           }
-          if (cached.calls > 0) zp.executeBundles([cached.bundle]);
           zCalls = cached.calls;
+          if (zCalls > 0) {
+            const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+            zp.executeBundles([cached.bundle]);
+            zp.end();
+          }
         } else {
+          const zp = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.dv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
           zCalls = emitZ(zp);
+          zp.end();
         }
-        zp.end();
       }
     }
     if (zCalls > 0) { prepassRan = true; calls += zCalls; }

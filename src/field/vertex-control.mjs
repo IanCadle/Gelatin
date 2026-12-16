@@ -134,35 +134,12 @@ export class VarExpr extends Expr {
     return this;
   }
 
-  assign(rhs) {
-    const expr = coerceToType(rhs, this.type);
-    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op: '=', type: this.type, expr });
-    return this;
-  }
-
-  addAssign(rhs) {
-    const expr = coerceForCompound(rhs, this.type, '+=');
-    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op: '+=', type: this.type, expr });
-    return this;
-  }
-
-  subAssign(rhs) {
-    const expr = coerceForCompound(rhs, this.type, '-=');
-    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op: '-=', type: this.type, expr });
-    return this;
-  }
-
-  mulAssign(rhs) {
-    const expr = coerceForCompound(rhs, this.type, '*=');
-    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op: '*=', type: this.type, expr });
-    return this;
-  }
-
-  divAssign(rhs) {
-    const expr = coerceForCompound(rhs, this.type, '/=');
-    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op: '/=', type: this.type, expr });
-    return this;
-  }
+  assign(rhs) { return this._set('=', coerceToType(rhs, this.type)); }
+  addAssign(rhs) { return this._set('+=', coerceForCompound(rhs, this.type, '+=')); }
+  subAssign(rhs) { return this._set('-=', coerceForCompound(rhs, this.type, '-=')); }
+  mulAssign(rhs) { return this._set('*=', coerceForCompound(rhs, this.type, '*=')); }
+  divAssign(rhs) { return this._set('/=', coerceForCompound(rhs, this.type, '/=')); }
+  _set(op, expr) { this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op, type: this.type, expr }); return this; }
 }
 
 export class LoopIndexExpr extends Expr {
@@ -186,7 +163,7 @@ export class LoopIndexExpr extends Expr {
 }
 
 class ScopeRecorder {
-  constructor({ clampIterations = false, maxLoopIterations = MAX_LOOP_ITERATIONS } = {}) {
+  constructor({ clampIterations = false, maxLoopIterations = MAX_LOOP_ITERATIONS, textures = null } = {}) {
     this.rootBlock = { kind: 'block', statements: [] };
     this.stack = [this.rootBlock];
     this.controlDepth = 0; // > 0 when inside If / ElseIf / Else / Loop (non-uniform!)
@@ -195,6 +172,7 @@ class ScopeRecorder {
     this.loopCounter = 0;
     this.texSampleCounter = 0;
     this.vars = new Map(); // varId -> { varId, type, name }
+    this.textures = textures && typeof textures === 'object' ? textures : null;
     this.clampIterations = Boolean(clampIterations);
     this.maxLoopIterations = Math.min(MAX_LOOP_ITERATIONS, Math.max(1, Math.floor(maxLoopIterations)));
     this.diagnostics = [];
@@ -284,78 +262,27 @@ class ScopeRecorder {
     const allowClamp = Boolean(loopOpts.clampIterations ?? this.clampIterations);
     const capLimit = this.maxLoopIterations;
 
-    let isConstCount = false;
-    let constCount = 0;
-    let countExpr = null;
-    let maxIterations = loopOpts.maxIterations ?? capLimit;
-
+    const capBound = (n, kind) => {
+      if (!Number.isFinite(n) || n < 0) throw new RangeError(`FieldGraph Loop ${kind} must be a non-negative finite number, got ${n}`);
+      const r = Math.floor(n);
+      if (r <= MAX_LOOP_ITERATIONS) return r;
+      if (allowClamp) {
+        this.diagnostics.push({ level: 'warning', code: 'TDR_LOOP_CLAMPED', message: `Loop ${kind} ${r} clamped to TDR safety ceiling ${MAX_LOOP_ITERATIONS}` });
+        return MAX_LOOP_ITERATIONS;
+      }
+      throw new RangeError(`TDR loop bound exceeded: ${kind} ${r} exceeds safety ceiling ${MAX_LOOP_ITERATIONS}`);
+    };
+    let isConstCount = false, constCount = 0, countExpr = null, maxIterations = loopOpts.maxIterations ?? capLimit;
     if (typeof countInput === 'number') {
-      if (!Number.isFinite(countInput) || countInput < 0) {
-        throw new RangeError(`FieldGraph Loop count must be a non-negative finite number, got ${countInput}`);
-      }
-      const rounded = Math.floor(countInput);
-      if (rounded > MAX_LOOP_ITERATIONS) {
-        if (allowClamp) {
-          this.diagnostics.push({
-            level: 'warning',
-            code: 'TDR_LOOP_CLAMPED',
-            message: `Loop count ${rounded} clamped to TDR safety ceiling ${MAX_LOOP_ITERATIONS}`,
-          });
-          constCount = MAX_LOOP_ITERATIONS;
-        } else {
-          throw new RangeError(
-            `TDR loop bound exceeded: static loop count ${rounded} exceeds safety ceiling ${MAX_LOOP_ITERATIONS}`
-          );
-        }
-      } else {
-        constCount = rounded;
-      }
       isConstCount = true;
-      maxIterations = constCount;
+      constCount = maxIterations = capBound(countInput, 'count');
     } else if (countInput instanceof Expr && countInput.op === 'const' && countInput.type === 'f32') {
-      const raw = Math.floor(countInput.value);
-      if (raw < 0) throw new RangeError(`FieldGraph Loop count must be >= 0, got ${raw}`);
-      if (raw > MAX_LOOP_ITERATIONS) {
-        if (allowClamp) {
-          this.diagnostics.push({
-            level: 'warning',
-            code: 'TDR_LOOP_CLAMPED',
-            message: `Loop count ${raw} clamped to TDR safety ceiling ${MAX_LOOP_ITERATIONS}`,
-          });
-          constCount = MAX_LOOP_ITERATIONS;
-        } else {
-          throw new RangeError(
-            `TDR loop bound exceeded: constant loop count ${raw} exceeds safety ceiling ${MAX_LOOP_ITERATIONS}`
-          );
-        }
-      } else {
-        constCount = raw;
-      }
       isConstCount = true;
-      maxIterations = constCount;
+      constCount = maxIterations = capBound(countInput.value, 'count');
     } else {
       countExpr = countInput instanceof LoopIndexExpr ? countInput.toFloat() : asExpr(countInput);
-      if (countExpr.type !== 'f32') {
-        throw new TypeError(`FieldGraph Loop dynamic count must be f32, got '${countExpr.type}'`);
-      }
-      if (!Number.isFinite(maxIterations) || maxIterations < 0) {
-        throw new RangeError(`FieldGraph Loop maxIterations must be a non-negative finite integer, got ${maxIterations}`);
-      }
-      maxIterations = Math.floor(maxIterations);
-      if (maxIterations > MAX_LOOP_ITERATIONS) {
-        if (allowClamp) {
-          this.diagnostics.push({
-            level: 'warning',
-            code: 'TDR_LOOP_CLAMPED',
-            message: `Loop maxIterations ${maxIterations} clamped to TDR safety ceiling ${MAX_LOOP_ITERATIONS}`,
-          });
-          maxIterations = MAX_LOOP_ITERATIONS;
-        } else {
-          throw new RangeError(
-            `TDR loop bound exceeded: maxIterations ${maxIterations} exceeds safety ceiling ${MAX_LOOP_ITERATIONS}`
-          );
-        }
-      }
+      if (countExpr.type !== 'f32') throw new TypeError(`FieldGraph Loop dynamic count must be f32, got '${countExpr.type}'`);
+      maxIterations = capBound(maxIterations, 'maxIterations');
     }
 
     const indexName = `i${this.loopCounter++}`;
@@ -363,8 +290,8 @@ class ScopeRecorder {
     const loopCtrl = {
       i: idxExpr,
       index: idxExpr,
-      Break: () => this.recordBreak(),
-      Continue: () => this.recordContinue(),
+      Break: () => this.recordJump('break'),
+      Continue: () => this.recordJump('continue'),
     };
     const body = this.recordBlock(bodyFn, loopCtrl, { nonUniform: true, isLoop: true });
     this.pushStmt({
@@ -378,26 +305,26 @@ class ScopeRecorder {
     });
   }
 
-  recordBreak() {
-    if (this.loopDepth <= 0) throw new Error('FieldGraph Break() is only valid inside f.Loop(...)');
-    this.pushStmt({ kind: 'break' });
-  }
-
-  recordContinue() {
-    if (this.loopDepth <= 0) throw new Error('FieldGraph Continue() is only valid inside f.Loop(...)');
-    this.pushStmt({ kind: 'continue' });
+  recordJump(kind) {
+    if (this.loopDepth <= 0) throw new Error(`FieldGraph ${kind === 'break' ? 'Break' : 'Continue'}() is only valid inside f.Loop(...)`);
+    this.pushStmt({ kind });
   }
 
   recordTextureSample(uvInput, opts = {}) {
-    const uvExpr = coerceToType(uvInput, 'vec2');
-    const sampleId = this.texSampleCounter++;
+    const raw = asExpr(uvInput);
     const texture = String(opts.texture ?? 'u_fieldTex');
-    const sampler = String(opts.sampler ?? 'u_fieldSamp');
+    const texSpec = this.textures?.[texture];
+    const dim = opts.dimension ?? texSpec?.dimension ?? (raw.type === 'vec3' ? '3d' : '2d');
+    const is3 = dim === '3d' || dim === 'cube';
+    const coordType = is3 ? 'vec3' : 'vec2';
+    const uvExpr = coerceToType(raw, coordType);
+    const sampleId = this.texSampleCounter++;
+    const sampler = String(opts.sampler ?? texSpec?.samplerName ?? (texSpec ? `${texture}_smp` : 'u_fieldSamp'));
     return makeUniqueExpr(
       'texSample',
       'vec4',
       [uvExpr],
-      { sampleId, texture, sampler, inNonUniform: this.inNonUniform() },
+      { sampleId, texture, sampler, dimension: is3 ? dim : '2d', coordType, inNonUniform: this.inNonUniform() },
       `texSample<vec4>#${sampleId}`
     );
   }
@@ -427,8 +354,8 @@ export function createVertexFieldContext(opts = {}) {
     Var: (initVal, name) => scope.declareVar(initVal, name),
     If: (cond, thenFn) => scope.recordIf(cond, thenFn),
     Loop: (a, b, c) => scope.recordLoop(a, b, c),
-    Break: () => scope.recordBreak(),
-    Continue: () => scope.recordContinue(),
+    Break: () => scope.recordJump('break'),
+    Continue: () => scope.recordJump('continue'),
     toFloat: (x) => makeToFloatExpr(x),
     // Uniformity-safe texture sampling (auto-lowers inside If/Loop -> hoisted dpdx/dpdy + textureSampleGrad!)
     sampleTexture: (uvExpr, texOpts) => scope.recordTextureSample(uvExpr, texOpts),
@@ -488,83 +415,42 @@ function exprDependsOnLocalState(expr) {
   return dep;
 }
 
+const SIMPLE_HELPERS = /* @__PURE__ */ Object.freeze({
+  voronoi: ['pcg3d', 'hash33', 'voronoi'], voronoi2D: ['pcg2d', 'hash22', 'voronoi2d'],
+  voronoi3Ext: ['pcg3d', 'hash33', 'hash3', 'voronoi3_ext'], voronoi2Ext: ['pcg2d', 'hash22', 'hash2', 'voronoi2_ext'],
+  checker: ['checker'], sdfSphere: ['sdf_sphere'], sdfBox: ['sdf_box'], sdfCylinder: ['sdf_cylinder'],
+  sdfTorus: ['sdf_torus'], sdfCapsule: ['sdf_capsule'], smoothUnion: ['smooth_union'],
+  smoothSubtract: ['smooth_subtract'], smoothIntersect: ['smooth_intersect'], repeat: ['repeat'],
+});
+
 function collectHelpersForOp(node, helperSet, isAd) {
-  const t = node.type;
-  switch (node.op) {
-    case 'mod': helperSet.add(`mod_${t}`); break;
-    case 'pow': {
-      const expArg = node.args[1];
-      if (expArg && expArg.op === 'const') {
-        const isAllVal = (v) => Array.isArray(expArg.value) ? expArg.value.every((x) => x === v) : expArg.value === v;
-        if (isAllVal(2)) { helperSet.add(`pow2_${t}`); break; }
-        if (isAllVal(3)) { helperSet.add(`pow3_${t}`); break; }
-      }
-      helperSet.add('pow_f32');
-      if (t !== 'f32') helperSet.add(`pow_${t}`);
-      break;
+  const t = node.type, op = node.op;
+  const addAll = (...hs) => { for (const h of hs) helperSet.add(h); };
+  if (SIMPLE_HELPERS[op]) { addAll(...SIMPLE_HELPERS[op]); return; }
+  if (op === 'mod' || op === 'normalize') { helperSet.add(`${op}_${t}`); return; }
+  if (op === 'smoothstep' || op === 'atan2') {
+    helperSet.add(`${op}_f32`);
+    if (t !== 'f32') helperSet.add(`${op}_${t}`);
+    if (op === 'smoothstep' && isAd) helperSet.add('dsmoothstep');
+    return;
+  }
+  if (op === 'pow') {
+    const e = node.args[1];
+    if (e?.op === 'const') {
+      const all = (v) => (Array.isArray(e.value) ? e.value.every((x) => x === v) : e.value === v);
+      if (all(2)) { helperSet.add(`pow2_${t}`); return; }
+      if (all(3)) { helperSet.add(`pow3_${t}`); return; }
     }
-    case 'normalize': helperSet.add(`normalize_${t}`); break;
-    case 'smoothstep':
-      helperSet.add('smoothstep_f32');
-      if (t !== 'f32') helperSet.add(`smoothstep_${t}`);
-      if (isAd) helperSet.add('dsmoothstep');
-      break;
-    case 'atan2':
-      helperSet.add('atan2_f32');
-      if (t !== 'f32') helperSet.add(`atan2_${t}`);
-      break;
-    case 'noise2D':
-      helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec');
-      helperSet.add(isAd ? 'noise2d_d' : 'noise2d');
-      break;
-    case 'noise3D':
-      helperSet.add('pcg3d'); helperSet.add('hash_lat');
-      if (isAd) { helperSet.add('grad3_vec'); helperSet.add('noise3d_d'); }
-      else { helperSet.add('grad3'); helperSet.add('noise3d'); }
-      break;
-    case 'fbm':
-      helperSet.add('pcg3d'); helperSet.add('hash_lat');
-      if (isAd) { helperSet.add('grad3_vec'); helperSet.add('noise3d_d'); helperSet.add(`fbm_d_${node.value.octaves}`); }
-      else { helperSet.add('grad3'); helperSet.add('noise3d'); helperSet.add(`fbm_${node.value.octaves}`); }
-      break;
-    case 'fbm2D':
-      helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec');
-      if (isAd) { helperSet.add('noise2d_d'); helperSet.add(`fbm2d_d_${node.value.octaves}`); }
-      else { helperSet.add('noise2d'); helperSet.add(`fbm2d_${node.value.octaves}`); }
-      break;
-    case 'ridged':
-      helperSet.add('pcg3d'); helperSet.add('hash_lat');
-      if (isAd) { helperSet.add('grad3_vec'); helperSet.add('noise3d_d'); helperSet.add(`ridged_d_${node.value.octaves}`); }
-      else { helperSet.add('grad3'); helperSet.add('noise3d'); helperSet.add(`ridged_${node.value.octaves}`); }
-      break;
-    case 'ridged2D':
-      helperSet.add('pcg2d'); helperSet.add('hash_lat2'); helperSet.add('grad2_vec');
-      if (isAd) { helperSet.add('noise2d_d'); helperSet.add(`ridged2d_d_${node.value.octaves}`); }
-      else { helperSet.add('noise2d'); helperSet.add(`ridged2d_${node.value.octaves}`); }
-      break;
-    case 'voronoi':
-      helperSet.add('pcg3d'); helperSet.add('hash33'); helperSet.add('voronoi');
-      break;
-    case 'voronoi2D':
-      helperSet.add('pcg2d'); helperSet.add('hash22'); helperSet.add('voronoi2d');
-      break;
-    case 'voronoi3Ext':
-      helperSet.add('pcg3d'); helperSet.add('hash33'); helperSet.add('hash3'); helperSet.add('voronoi3_ext');
-      break;
-    case 'voronoi2Ext':
-      helperSet.add('pcg2d'); helperSet.add('hash22'); helperSet.add('hash2'); helperSet.add('voronoi2_ext');
-      break;
-    case 'checker': helperSet.add('checker'); break;
-    case 'sdfSphere': helperSet.add('sdf_sphere'); break;
-    case 'sdfBox': helperSet.add('sdf_box'); break;
-    case 'sdfCylinder': helperSet.add('sdf_cylinder'); break;
-    case 'sdfTorus': helperSet.add('sdf_torus'); break;
-    case 'sdfCapsule': helperSet.add('sdf_capsule'); break;
-    case 'smoothUnion': helperSet.add('smooth_union'); break;
-    case 'smoothSubtract': helperSet.add('smooth_subtract'); break;
-    case 'smoothIntersect': helperSet.add('smooth_intersect'); break;
-    case 'repeat': helperSet.add('repeat'); break;
-    default: break;
+    helperSet.add('pow_f32');
+    if (t !== 'f32') helperSet.add(`pow_${t}`);
+    return;
+  }
+  if (op === 'noise2D' || op === 'fbm2D' || op === 'ridged2D') {
+    addAll('pcg2d', 'hash_lat2', 'grad2_vec', isAd ? 'noise2d_d' : 'noise2d');
+    if (op !== 'noise2D') helperSet.add(`${op === 'fbm2D' ? 'fbm2d' : 'ridged2d'}${isAd ? '_d' : ''}_${node.value.octaves}`);
+  } else if (op === 'noise3D' || op === 'fbm' || op === 'ridged') {
+    addAll('pcg3d', 'hash_lat', isAd ? 'grad3_vec' : 'grad3', isAd ? 'noise3d_d' : 'noise3d');
+    if (op !== 'noise3D') helperSet.add(`${op}${isAd ? '_d' : ''}_${node.value.octaves}`);
   }
 }
 
@@ -615,106 +501,52 @@ function ivJoin(a, b) {
 
 function evalExprInterval(expr, varIntervals, loopIntervals) {
   const w = TYPE_WIDTH[expr.type] ?? 1;
+  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals);
+  const fill = (lo, hi, n = w) => Array.from({ length: n }, () => [lo, hi]);
   switch (expr.op) {
-    case 'const':
-      return expr.type === 'bool' ? [[0, 1]] : ivConst(expr.value, w);
-    case 'varRef':
-      return varIntervals.get(expr.value.varId) ?? ivUnbounded(w);
-    case 'loopIndex':
-      return loopIntervals.get(expr.value.indexName) ?? [[0, MAX_LOOP_ITERATIONS]];
-    case 'toFloat':
-      return evalExprInterval(expr.args[0], varIntervals, loopIntervals);
+    case 'const': return expr.type === 'bool' ? [[0, 1]] : ivConst(expr.value, w);
+    case 'varRef': return varIntervals.get(expr.value.varId) ?? ivUnbounded(w);
+    case 'loopIndex': return loopIntervals.get(expr.value.indexName) ?? [[0, MAX_LOOP_ITERATIONS]];
+    case 'toFloat': return ev(expr.args[0]);
     case 'input':
     case 'vinput': {
-      const name = expr.value;
-      if (name === 'normal' || name === 'viewDir') return Array.from({ length: 3 }, () => [-1, 1]);
-      if (name === 'uv') return [[0, 1], [0, 1]];
-      if (name === 'vertexColor') return [[0, 1], [0, 1], [0, 1], [0, 1]];
-      if (name === 'cavity' || name === 'thickness') return [[0, 1]];
+      const n = expr.value;
+      if (n === 'normal' || n === 'viewDir') return fill(-1, 1, 3);
+      if (n === 'uv') return fill(0, 1, 2);
+      if (n === 'vertexColor') return fill(0, 1, 4);
+      if (n === 'cavity' || n === 'thickness') return [[0, 1]];
       return ivUnbounded(w);
     }
-    case 'uniform': {
-      const dv = expr.value.defaultValue;
-      return ivConst(dv, w);
-    }
-    case 'splat': {
-      const s = evalExprInterval(expr.args[0], varIntervals, loopIntervals)[0];
-      return Array.from({ length: w }, () => [s[0], s[1]]);
-    }
-    case 'construct': {
-      const out = [];
-      for (const a of expr.args) out.push(...evalExprInterval(a, varIntervals, loopIntervals));
-      return out;
-    }
-    case 'swizzle': {
-      const src = evalExprInterval(expr.args[0], varIntervals, loopIntervals);
-      return Array.from(expr.value).map((ch) => [...src[SWIZ_IDX[ch]]]);
-    }
-    case 'add': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), ivAddPair);
-    case 'sub': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), ivSubPair);
-    case 'mul': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), ivMulPair);
-    case 'div': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), ivDivPair);
-    case 'neg': return evalExprInterval(expr.args[0], varIntervals, loopIntervals).map(([lo, hi]) => [-hi, -lo]);
-    case 'abs': return evalExprInterval(expr.args[0], varIntervals, loopIntervals).map(([lo, hi]) => {
-      if (lo >= 0) return [lo, hi];
-      if (hi <= 0) return [-hi, -lo];
-      return [0, Math.max(-lo, hi)];
-    });
-    case 'sin':
-    case 'cos':
-      return Array.from({ length: w }, () => [-1, 1]);
-    case 'fract':
-    case 'saturate':
-    case 'smoothstep':
-    case 'step':
-    case 'noise2D':
-    case 'noise3D':
-    case 'fbm':
-    case 'fbm2D':
-    case 'ridged':
-    case 'ridged2D':
-    case 'voronoi':
-    case 'voronoi2D':
-    case 'checker':
-      return Array.from({ length: w }, () => [0, 1]);
-    case 'sign':
-      return Array.from({ length: w }, () => [-1, 1]);
-    case 'normalize':
-      return Array.from({ length: w }, () => [-1, 1]);
+    case 'uniform': return ivConst(expr.value.defaultValue, w);
+    case 'splat': { const s = ev(expr.args[0])[0]; return fill(s[0], s[1]); }
+    case 'construct': return expr.args.flatMap(ev);
+    case 'swizzle': { const src = ev(expr.args[0]); return Array.from(expr.value, (ch) => [...src[SWIZ_IDX[ch]]]); }
+    case 'add': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivAddPair);
+    case 'sub': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivSubPair);
+    case 'mul': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivMulPair);
+    case 'div': return ivBin(ev(expr.args[0]), ev(expr.args[1]), ivDivPair);
+    case 'neg': return ev(expr.args[0]).map(([lo, hi]) => [-hi, -lo]);
+    case 'abs': return ev(expr.args[0]).map(([lo, hi]) => (lo >= 0 ? [lo, hi] : hi <= 0 ? [-hi, -lo] : [0, Math.max(-lo, hi)]));
+    case 'sin': case 'cos': case 'sign': case 'normalize': return fill(-1, 1);
+    case 'fract': case 'saturate': case 'smoothstep': case 'step':
+    case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D':
+    case 'voronoi': case 'voronoi2D': case 'checker': return fill(0, 1);
     case 'clamp': {
-      const ix = evalExprInterval(expr.args[0], varIntervals, loopIntervals);
-      const ilo = evalExprInterval(expr.args[1], varIntervals, loopIntervals);
-      const ihi = evalExprInterval(expr.args[2], varIntervals, loopIntervals);
-      return ix.map((x, i) => [
-        Math.max(x[0], ilo[Math.min(i, ilo.length - 1)][0]),
-        Math.min(x[1], ihi[Math.min(i, ihi.length - 1)][1]),
-      ]);
+      const ix = ev(expr.args[0]), ilo = ev(expr.args[1]), ihi = ev(expr.args[2]);
+      return ix.map((x, i) => [Math.max(x[0], ilo[Math.min(i, ilo.length - 1)][0]), Math.min(x[1], ihi[Math.min(i, ihi.length - 1)][1])]);
     }
-    case 'min': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
-    case 'max': return ivBin(evalExprInterval(expr.args[0], varIntervals, loopIntervals), evalExprInterval(expr.args[1], varIntervals, loopIntervals), (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
-    case 'mix': {
-      const ia = evalExprInterval(expr.args[0], varIntervals, loopIntervals);
-      const ib = evalExprInterval(expr.args[1], varIntervals, loopIntervals);
-      return ivJoin(ia, ib);
-    }
-    case 'select': {
-      const ia = evalExprInterval(expr.args[1], varIntervals, loopIntervals);
-      const ib = evalExprInterval(expr.args[2], varIntervals, loopIntervals);
-      return ivJoin(ia, ib);
-    }
-    case 'pow': {
-      const ia = evalExprInterval(expr.args[0], varIntervals, loopIntervals);
-      const ib = evalExprInterval(expr.args[1], varIntervals, loopIntervals);
-      return ivBin(ia, ib, (a, b) => {
-        if (a[0] > 0 && Number.isFinite(a[1]) && Number.isFinite(b[0]) && Number.isFinite(b[1])) {
-          const vals = [Math.pow(a[0], b[0]), Math.pow(a[0], b[1]), Math.pow(a[1], b[0]), Math.pow(a[1], b[1])];
-          return [Math.min(...vals), Math.max(...vals)];
-        }
-        return [-Infinity, Infinity];
-      });
-    }
-    default:
-      return ivUnbounded(w);
+    case 'min': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1])]);
+    case 'max': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
+    case 'mix': return ivJoin(ev(expr.args[0]), ev(expr.args[1]));
+    case 'select': return ivJoin(ev(expr.args[1]), ev(expr.args[2]));
+    case 'pow': return ivBin(ev(expr.args[0]), ev(expr.args[1]), (a, b) => {
+      if (a[0] > 0 && Number.isFinite(a[1]) && Number.isFinite(b[0]) && Number.isFinite(b[1])) {
+        const vs = [a[0] ** b[0], a[0] ** b[1], a[1] ** b[0], a[1] ** b[1]];
+        return [Math.min(...vs), Math.max(...vs)];
+      }
+      return [-Infinity, Infinity];
+    });
+    default: return ivUnbounded(w);
   }
 }
 
@@ -727,26 +559,14 @@ function evalBlockIntervals(block, varIntervals, loopIntervals) {
       const rhs = evalExprInterval(st.expr, varIntervals, loopIntervals);
       let next;
       if (st.op === '=') next = rhs;
-      else if (st.op === '+=') next = ivBin(prev, rhs, ivAddPair);
-      else if (st.op === '-=') next = ivBin(prev, rhs, ivSubPair);
-      else if (st.op === '*=') next = ivBin(prev, rhs, ivMulPair);
-      else next = ivBin(prev, rhs, ivDivPair);
+      else next = ivBin(prev, rhs, st.op === '+=' ? ivAddPair : st.op === '-=' ? ivSubPair : st.op === '*=' ? ivMulPair : ivDivPair);
       varIntervals.set(st.varId, next);
     } else if (st.kind === 'if') {
-      const before = new Map(Array.from(varIntervals.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
-      const branchMaps = [];
-      for (const br of st.branches) {
-        const bm = new Map(Array.from(before.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
-        evalBlockIntervals(br.body, bm, loopIntervals);
-        branchMaps.push(bm);
-      }
-      if (st.elseBody) {
-        const em = new Map(Array.from(before.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
-        evalBlockIntervals(st.elseBody, em, loopIntervals);
-        branchMaps.push(em);
-      } else {
-        branchMaps.push(before);
-      }
+      const cloneM = (m) => new Map(Array.from(m.entries(), ([k, v]) => [k, v.map((r) => [...r])]));
+      const before = cloneM(varIntervals), branchMaps = [];
+      for (const br of st.branches) { const bm = cloneM(before); evalBlockIntervals(br.body, bm, loopIntervals); branchMaps.push(bm); }
+      if (st.elseBody) { const em = cloneM(before); evalBlockIntervals(st.elseBody, em, loopIntervals); branchMaps.push(em); }
+      else branchMaps.push(before);
       for (const k of varIntervals.keys()) {
         let acc = branchMaps[0].get(k);
         for (let bi = 1; bi < branchMaps.length; bi++) {
@@ -758,18 +578,12 @@ function evalBlockIntervals(block, varIntervals, loopIntervals) {
     } else if (st.kind === 'loop') {
       const count = st.isConstCount ? st.constCount : st.maxIterations;
       if (st.isConstCount && count <= 32) {
-        for (let iter = 0; iter < count; iter++) {
-          loopIntervals.set(st.indexName, [[iter, iter]]);
-          evalBlockIntervals(st.body, varIntervals, loopIntervals);
-        }
-        loopIntervals.delete(st.indexName);
+        for (let iter = 0; iter < count; iter++) { loopIntervals.set(st.indexName, [[iter, iter]]); evalBlockIntervals(st.body, varIntervals, loopIntervals); }
       } else {
         loopIntervals.set(st.indexName, [[0, Math.max(0, count - 1)]]);
-        for (let pass = 0; pass < Math.min(count, 8); pass++) {
-          evalBlockIntervals(st.body, varIntervals, loopIntervals);
-        }
-        loopIntervals.delete(st.indexName);
+        for (let pass = 0; pass < Math.min(count, 8); pass++) evalBlockIntervals(st.body, varIntervals, loopIntervals);
       }
+      loopIntervals.delete(st.indexName);
     }
   }
 }
@@ -851,8 +665,9 @@ function emitExprSingleTarget(node, ref, target, ctx) {
       }
       if (inNonUniform) {
         const hoist = ctx.hoistedGrads.get(sampleId);
-        const ddxVar = hoist ? hoist.ddxVar : ctx.fallbackDdxVar;
-        const ddyVar = hoist ? hoist.ddyVar : ctx.fallbackDdyVar;
+        const is3 = node.value.coordType === 'vec3';
+        const ddxVar = hoist ? hoist.ddxVar : (is3 ? ctx.fallbackDdx3Var : ctx.fallbackDdxVar);
+        const ddyVar = hoist ? hoist.ddyVar : (is3 ? ctx.fallbackDdy3Var : ctx.fallbackDdyVar);
         return isWgsl
           ? `textureSampleGrad(${texture}, ${sampler}, ${a0}, ${ddxVar}, ${ddyVar})`
           : `textureGrad(${texture}, ${a0}, ${ddxVar}, ${ddyVar})`;
@@ -929,23 +744,15 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd) {
     }
 
     // Fused AD noise / fractal primitives (WGSL only; GLSL uses finite-diff fallback for noise inside AD)
-    if (hasD && isWgsl && (node.op === 'noise2D' || node.op === 'noise3D' || node.op === 'fbm' || node.op === 'fbm2D' || node.op === 'ridged' || node.op === 'ridged2D')) {
-      const a0 = node.args[0];
-      const va0 = vName.get(a0.key);
-      let call;
-      let is2 = false;
-      if (node.op === 'noise2D') { is2 = true; call = `g4_noise2d_d(${va0})`; }
-      else if (node.op === 'noise3D') { call = `g4_noise3d_d(${va0})`; }
-      else if (node.op === 'fbm') { call = `g4_fbm_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`; }
-      else if (node.op === 'fbm2D') { is2 = true; call = `g4_fbm2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`; }
-      else if (node.op === 'ridged') { call = `g4_ridged_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`; }
-      else { is2 = true; call = `g4_ridged2d_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`; }
-      const dType = is2 ? 'vec3<f32>' : 'vec4<f32>';
-      const gSwiz = is2 ? ['y', 'z'] : ['y', 'z', 'w'];
-      const da0Comps = is2 ? [derComp(a0, 0), derComp(a0, 1)] : [derComp(a0, 0), derComp(a0, 1), derComp(a0, 2)];
-      lines.push(decl(`_an${id}`, dType, call));
+    if (hasD && isWgsl && /^(noise|fbm|ridged)/.test(node.op)) {
+      const a0 = node.args[0], va0 = vName.get(a0.key), is2 = node.op.endsWith('2D');
+      const baseOp = node.op.replace(/2D|3D/, '') + (is2 ? '2d' : node.op === 'noise3D' ? '3d' : '');
+      const call = node.op.startsWith('noise')
+        ? `g4_${baseOp}_d(${va0})`
+        : `g4_${baseOp}_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
+      lines.push(decl(`_an${id}`, is2 ? 'vec3<f32>' : 'vec4<f32>', call));
       lines.push(decl(vn, 'f32', `_an${id}.x`));
-      lines.push(decl(dn, v3T, derDotVec(da0Comps, `_an${id}`, gSwiz)));
+      lines.push(decl(dn, v3T, derDotVec(is2 ? [derComp(a0, 0), derComp(a0, 1)] : [derComp(a0, 0), derComp(a0, 1), derComp(a0, 2)], `_an${id}`, is2 ? ['y', 'z'] : ['y', 'z', 'w'])));
       vName.set(node.key, vn);
       dComps.set(node.key, [dn]);
       continue;
@@ -958,238 +765,96 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd) {
     if (!hasD) continue;
 
     let derExprs;
+    const [a, b, c] = node.args, mapW = (fn) => Array.from({ length: w }, (_, k) => fn(k)), aw = a ? (TYPE_WIDTH[a.type] ?? 1) : 1;
+    const va = (k) => valComp(a, k), vb = (k) => valComp(b, k), vc = (k) => valComp(c, k);
+    const da = (k) => derComp(a, k), db = (k) => derComp(b, k), dc = (k) => derComp(c, k);
     switch (node.op) {
-      case 'splat': {
-        const da = derComp(node.args[0], 0);
-        derExprs = new Array(w).fill(da);
+      case 'splat': derExprs = new Array(w).fill(da(0)); break;
+      case 'construct':
+        derExprs = node.args.flatMap((arg) => Array.from({ length: TYPE_WIDTH[arg.type] ?? 1 }, (_, k) => derComp(arg, k)));
         break;
-      }
-      case 'construct': {
-        derExprs = [];
-        for (const arg of node.args) {
-          const aw = TYPE_WIDTH[arg.type] ?? 1;
-          for (let k = 0; k < aw; k++) derExprs.push(derComp(arg, k));
-        }
-        break;
-      }
-      case 'swizzle': {
-        const src = node.args[0];
-        derExprs = Array.from(node.value).map((ch) => derComp(src, SWIZ_IDX[ch]));
-        break;
-      }
-      case 'add': {
-        const [a, b] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} + ${derComp(b, k)})`);
-        break;
-      }
-      case 'sub': {
-        const [a, b] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} - ${derComp(b, k)})`);
-        break;
-      }
-      case 'neg': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(-${derComp(a, k)})`);
-        break;
-      }
-      case 'mul': {
-        const [a, b] = node.args;
-        const ha = depPos.has(a.key), hb = depPos.has(b.key);
-        derExprs = Array.from({ length: w }, (_, k) => {
-          const va = valComp(a, Math.min(k, (TYPE_WIDTH[a.type] ?? 1) - 1));
-          const vb = valComp(b, Math.min(k, (TYPE_WIDTH[b.type] ?? 1) - 1));
-          const da = derComp(a, Math.min(k, (TYPE_WIDTH[a.type] ?? 1) - 1));
-          const db = derComp(b, Math.min(k, (TYPE_WIDTH[b.type] ?? 1) - 1));
-          if (ha && hb) return `(${da} * ${vb} + ${db} * ${va})`;
-          if (ha) return `(${da} * ${vb})`;
-          return `(${db} * ${va})`;
-        });
-        break;
-      }
+      case 'swizzle': derExprs = Array.from(node.value, (ch) => da(SWIZ_IDX[ch])); break;
+      case 'add': derExprs = mapW((k) => `(${da(k)} + ${db(k)})`); break;
+      case 'sub': derExprs = mapW((k) => `(${da(k)} - ${db(k)})`); break;
+      case 'neg': derExprs = mapW((k) => `(-${da(k)})`); break;
+      case 'mul':
       case 'div': {
-        const [a, b] = node.args;
-        const ha = depPos.has(a.key), hb = depPos.has(b.key);
-        derExprs = Array.from({ length: w }, (_, k) => {
-          const va = valComp(a, Math.min(k, (TYPE_WIDTH[a.type] ?? 1) - 1));
-          const vb = valComp(b, Math.min(k, (TYPE_WIDTH[b.type] ?? 1) - 1));
-          const da = derComp(a, Math.min(k, (TYPE_WIDTH[a.type] ?? 1) - 1));
-          const db = derComp(b, Math.min(k, (TYPE_WIDTH[b.type] ?? 1) - 1));
-          const safeB = sel('1.0', vb, `abs(${vb}) > 1e-12`);
-          if (ha && !hb) return sel(v3Zero, `${da} / ${safeB}`, `abs(${vb}) > 1e-12`);
-          if (!ha && hb) return sel(v3Zero, `(${db} * (-${va})) / (${safeB} * ${safeB})`, `abs(${vb}) > 1e-12`);
-          return sel(v3Zero, `(${da} * ${vb} - ${db} * ${va}) / (${safeB} * ${safeB})`, `abs(${vb}) > 1e-12`);
+        const ha = depPos.has(a.key), hb = depPos.has(b.key), bw = TYPE_WIDTH[b.type] ?? 1, isDiv = node.op === 'div';
+        derExprs = mapW((k) => {
+          const ka = Math.min(k, aw - 1), kb = Math.min(k, bw - 1);
+          const x = va(ka), y = vb(kb), dx = da(ka), dy = db(kb);
+          if (!isDiv) return ha && hb ? `(${dx} * ${y} + ${dy} * ${x})` : ha ? `(${dx} * ${y})` : `(${dy} * ${x})`;
+          const ok = `abs(${y}) > 1e-12`, sy = sel('1.0', y, ok);
+          return sel(v3Zero, ha && !hb ? `${dx} / ${sy}` : !ha && hb ? `(${dy} * (-${x})) / (${sy} * ${sy})` : `(${dx} * ${y} - ${dy} * ${x}) / (${sy} * ${sy})`, ok);
         });
         break;
       }
       case 'pow': {
-        const [a, b] = node.args;
         const ha = depPos.has(a.key), hb = depPos.has(b.key);
-        derExprs = Array.from({ length: w }, (_, k) => {
-          const va = valComp(a, k), vb = valComp(b, k), vr = valComp(node, k);
-          const tA = ha
-            ? sel(v3Zero, `(${vb} * g4_pow_f32(${va}, ${vb} - 1.0)) * ${derComp(a, k)}`, `(${vb} != 0.0) && (abs(${va}) > 1e-12 || ${vb} >= 1.0)`)
-            : '';
-          const tB = hb
-            ? sel(v3Zero, `(${vr} * log(max(abs(${va}), 1e-12))) * ${derComp(b, k)}`, `${va} > 1e-12`)
-            : '';
-          if (tA && tB) return `(${tA} + ${tB})`;
-          return tA || tB || v3Zero;
+        derExprs = mapW((k) => {
+          const x = va(k), y = vb(k), vr = valComp(node, k);
+          const tA = ha ? sel(v3Zero, `(${y} * g4_pow_f32(${x}, ${y} - 1.0)) * ${da(k)}`, `(${y} != 0.0) && (abs(${x}) > 1e-12 || ${y} >= 1.0)`) : '';
+          const tB = hb ? sel(v3Zero, `(${vr} * log(max(abs(${x}), 1e-12))) * ${db(k)}`, `${x} > 1e-12`) : '';
+          return tA && tB ? `(${tA} + ${tB})` : tA || tB || v3Zero;
         });
         break;
       }
-      case 'sqrt': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) =>
-          sel(v3Zero, `${derComp(a, k)} * (0.5 / max(${valComp(node, k)}, 1e-8))`, `${valComp(a, k)} > 1e-12`)
-        );
-        break;
-      }
-      case 'abs': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * sign(${valComp(a, k)}))`);
-        break;
-      }
-      case 'sin': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * cos(${valComp(a, k)}))`);
-        break;
-      }
-      case 'cos': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * (-sin(${valComp(a, k)})))`);
-        break;
-      }
-      case 'tan': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} / max(cos(${valComp(a, k)}) * cos(${valComp(a, k)}), 1e-8))`);
-        break;
-      }
-      case 'exp': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) => `(${derComp(a, k)} * ${valComp(node, k)})`);
-        break;
-      }
-      case 'log': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) =>
-          sel(v3Zero, `${derComp(a, k)} / max(${valComp(a, k)}, 1e-12)`, `${valComp(a, k)} > 1e-12`)
-        );
-        break;
-      }
-      case 'min': {
-        const [a, b] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => sel(derComp(b, k), derComp(a, k), `${valComp(a, k)} <= ${valComp(b, k)}`));
-        break;
-      }
-      case 'max': {
-        const [a, b] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => sel(derComp(b, k), derComp(a, k), `${valComp(a, k)} >= ${valComp(b, k)}`));
-        break;
-      }
-      case 'clamp': {
-        const [x, lo, hi] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) =>
-          sel(sel(derComp(x, k), derComp(hi, k), `${valComp(x, k)} > ${valComp(hi, k)}`), derComp(lo, k), `${valComp(x, k)} < ${valComp(lo, k)}`)
-        );
-        break;
-      }
-      case 'saturate': {
-        const a = node.args[0];
-        derExprs = Array.from({ length: w }, (_, k) =>
-          sel(v3Zero, derComp(a, k), `${valComp(a, k)} > 0.0 && ${valComp(a, k)} < 1.0`)
-        );
-        break;
-      }
+      case 'sqrt': derExprs = mapW((k) => sel(v3Zero, `${da(k)} * (0.5 / max(${valComp(node, k)}, 1e-8))`, `${va(k)} > 1e-12`)); break;
+      case 'abs': derExprs = mapW((k) => `(${da(k)} * sign(${va(k)}))`); break;
+      case 'sin': derExprs = mapW((k) => `(${da(k)} * cos(${va(k)}))`); break;
+      case 'cos': derExprs = mapW((k) => `(${da(k)} * (-sin(${va(k)})))`); break;
+      case 'tan': derExprs = mapW((k) => `(${da(k)} / max(cos(${va(k)}) * cos(${va(k)}), 1e-8))`); break;
+      case 'exp': derExprs = mapW((k) => `(${da(k)} * ${valComp(node, k)})`); break;
+      case 'log': derExprs = mapW((k) => sel(v3Zero, `${da(k)} / max(${va(k)}, 1e-12)`, `${va(k)} > 1e-12`)); break;
+      case 'min': derExprs = mapW((k) => sel(db(k), da(k), `${va(k)} <= ${vb(k)}`)); break;
+      case 'max': derExprs = mapW((k) => sel(db(k), da(k), `${va(k)} >= ${vb(k)}`)); break;
+      case 'clamp': derExprs = mapW((k) => sel(sel(da(k), dc(k), `${va(k)} > ${vc(k)}`), db(k), `${va(k)} < ${vb(k)}`)); break;
+      case 'saturate': derExprs = mapW((k) => sel(v3Zero, da(k), `${va(k)} > 0.0 && ${va(k)} < 1.0`)); break;
       case 'mix': {
-        const [a, b, tNode] = node.args;
-        const tw = TYPE_WIDTH[tNode.type] ?? 1;
-        derExprs = Array.from({ length: w }, (_, k) => {
-          const tk = Math.min(k, tw - 1);
-          const va = valComp(a, k), vb = valComp(b, k), vt = valComp(tNode, tk);
-          return `(${derComp(a, k)} * (1.0 - ${vt}) + ${derComp(b, k)} * ${vt} + ${derComp(tNode, tk)} * (${vb} - ${va}))`;
-        });
+        const tw = TYPE_WIDTH[c.type] ?? 1;
+        derExprs = mapW((k) => { const tk = Math.min(k, tw - 1), vt = vc(tk); return `(${da(k)} * (1.0 - ${vt}) + ${db(k)} * ${vt} + ${dc(tk)} * (${vb(k)} - ${va(k)}))`; });
         break;
       }
-      case 'smoothstep': {
-        const [e0, e1, x] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => {
-          if (isWgsl) {
-            return `g4_dsmoothstep(${valComp(e0, k)}, ${derComp(e0, k)}, ${valComp(e1, k)}, ${derComp(e1, k)}, ${valComp(x, k)}, ${derComp(x, k)})`;
-          }
-          // Inline GLSL derivative of smoothstep
-          const dExpr = `(${valComp(e1, k)} - ${valComp(e0, k)})`;
-          const uExpr = `clamp((${valComp(x, k)} - ${valComp(e0, k)}) / max(abs(${dExpr}), 1e-12), 0.0, 1.0)`;
-          return `((abs(${dExpr}) > 1e-12 && ${valComp(x, k)} > ${valComp(e0, k)} && ${valComp(x, k)} < ${valComp(e1, k)}) ? (((${derComp(x, k)} - ${derComp(e0, k)}) - ${uExpr} * (${derComp(e1, k)} - ${derComp(e0, k)})) / ${dExpr} * (6.0 * ${uExpr} * (1.0 - ${uExpr}))) : ${v3Zero})`;
-        });
-        break;
-      }
+      case 'smoothstep': derExprs = mapW((k) => {
+        if (isWgsl) return `g4_dsmoothstep(${va(k)}, ${da(k)}, ${vb(k)}, ${db(k)}, ${vc(k)}, ${dc(k)})`;
+        const dE = `(${vb(k)} - ${va(k)})`, uE = `clamp((${vc(k)} - ${va(k)}) / max(abs(${dE}), 1e-12), 0.0, 1.0)`;
+        return `((abs(${dE}) > 1e-12 && ${vc(k)} > ${va(k)} && ${vc(k)} < ${vb(k)}) ? (((${dc(k)} - ${da(k)}) - ${uE} * (${db(k)} - ${da(k)})) / ${dE} * (6.0 * ${uE} * (1.0 - ${uE}))) : ${v3Zero})`;
+      }); break;
       case 'select': {
-        const [c, tVal, fVal] = node.args;
-        const condExpr = c.type === 'bool' ? refV(c) : `(${refV(c)} > 0.0)`;
-        derExprs = Array.from({ length: w }, (_, k) => sel(derComp(fVal, k), derComp(tVal, k), condExpr));
+        const condExpr = a.type === 'bool' ? refV(a) : `(${refV(a)} > 0.0)`;
+        derExprs = mapW((k) => sel(dc(k), db(k), condExpr));
         break;
       }
       case 'dot': {
-        const [a, b] = node.args;
-        const aw = TYPE_WIDTH[a.type] ?? 1;
-        const tA = aw === 1 ? `(${derComp(a, 0)} * ${refV(b)})` : derDotVec(Array.from({ length: aw }, (_, k) => derComp(a, k)), refV(b));
-        const tB = aw === 1 ? `(${derComp(b, 0)} * ${refV(a)})` : derDotVec(Array.from({ length: aw }, (_, k) => derComp(b, k)), refV(a));
+        const tA = aw === 1 ? `(${da(0)} * ${refV(b)})` : derDotVec(Array.from({ length: aw }, (_, k) => da(k)), refV(b));
+        const tB = aw === 1 ? `(${db(0)} * ${refV(a)})` : derDotVec(Array.from({ length: aw }, (_, k) => db(k)), refV(a));
         derExprs = [`(${tA} + ${tB})`];
         break;
       }
       case 'cross': {
-        const [a, b] = node.args;
-        const va = [valComp(a, 0), valComp(a, 1), valComp(a, 2)];
-        const vb = [valComp(b, 0), valComp(b, 1), valComp(b, 2)];
-        const da = [derComp(a, 0), derComp(a, 1), derComp(a, 2)];
-        const db = [derComp(b, 0), derComp(b, 1), derComp(b, 2)];
-        derExprs = [
-          `(${da[1]} * ${vb[2]} + ${db[2]} * ${va[1]} - ${da[2]} * ${vb[1]} - ${db[1]} * ${va[2]})`,
-          `(${da[2]} * ${vb[0]} + ${db[0]} * ${va[2]} - ${da[0]} * ${vb[2]} - ${db[2]} * ${va[0]})`,
-          `(${da[0]} * ${vb[1]} + ${db[1]} * ${va[0]} - ${da[1]} * ${vb[0]} - ${db[0]} * ${va[1]})`,
-        ];
+        const x = [0, 1, 2].map(va), y = [0, 1, 2].map(vb), dx = [0, 1, 2].map(da), dy = [0, 1, 2].map(db);
+        derExprs = [[1, 2], [2, 0], [0, 1]].map(([i0, i1]) => `(${dx[i0]} * ${y[i1]} + ${dy[i1]} * ${x[i0]} - ${dx[i1]} * ${y[i0]} - ${dy[i0]} * ${x[i1]})`);
         break;
       }
-      case 'length': {
-        const a = node.args[0];
-        const aw = TYPE_WIDTH[a.type] ?? 1;
-        derExprs = aw === 1
-          ? [`(${derComp(a, 0)} * sign(${refV(a)}))`]
-          : [sel(v3Zero, `${derDotVec(Array.from({ length: aw }, (_, k) => derComp(a, k)), refV(a))} / max(${vn}, 1e-8)`, `${vn} > 1e-8`)];
+      case 'length':
+        derExprs = aw === 1 ? [`(${da(0)} * sign(${refV(a)}))`] : [sel(v3Zero, `${derDotVec(Array.from({ length: aw }, (_, k) => da(k)), refV(a))} / max(${vn}, 1e-8)`, `${vn} > 1e-8`)];
         break;
-      }
       case 'distance': {
-        const [a, b] = node.args;
-        const aw = TYPE_WIDTH[a.type] ?? 1;
         const diffVar = `_df${id}`;
-        const aTypeStr = isWgsl ? WGSL_TYPE[a.type] : GLSL_TYPE[a.type];
-        lines.push(decl(diffVar, aTypeStr, `(${refV(a)} - ${refV(b)})`));
-        const ddf = Array.from({ length: aw }, (_, k) => `(${derComp(a, k)} - ${derComp(b, k)})`);
-        derExprs = aw === 1
-          ? [`(${ddf[0]} * sign(${diffVar}))`]
-          : [sel(v3Zero, `${derDotVec(ddf, diffVar)} / max(${vn}, 1e-8)`, `${vn} > 1e-8`)];
+        lines.push(decl(diffVar, isWgsl ? WGSL_TYPE[a.type] : GLSL_TYPE[a.type], `(${refV(a)} - ${refV(b)})`));
+        const ddf = Array.from({ length: aw }, (_, k) => `(${da(k)} - ${db(k)})`);
+        derExprs = aw === 1 ? [`(${ddf[0]} * sign(${diffVar}))`] : [sel(v3Zero, `${derDotVec(ddf, diffVar)} / max(${vn}, 1e-8)`, `${vn} > 1e-8`)];
         break;
       }
       case 'normalize': {
-        const a = node.args[0];
-        const aw = TYPE_WIDTH[a.type] ?? 1;
         const lenVar = `_nl${id}`;
         lines.push(decl(lenVar, isWgsl ? 'f32' : 'float', `length(${refV(a)})`));
-        const invL = `max(${lenVar}, 1e-8)`;
-        const proj = derDotVec(Array.from({ length: aw }, (_, k) => derComp(a, k)), vn);
-        derExprs = Array.from({ length: aw }, (_, k) =>
-          sel(v3Zero, `(${derComp(a, k)} - ${proj} * ${valComp(node, k)}) / ${invL}`, `${lenVar} > 1e-8`)
-        );
+        const proj = derDotVec(Array.from({ length: aw }, (_, k) => da(k)), vn);
+        derExprs = Array.from({ length: aw }, (_, k) => sel(v3Zero, `(${da(k)} - ${proj} * ${valComp(node, k)}) / max(${lenVar}, 1e-8)`, `${lenVar} > 1e-8`));
         break;
       }
-      case 'repeat': {
-        const [a] = node.args;
-        derExprs = Array.from({ length: w }, (_, k) => derComp(a, k));
-        break;
-      }
-      default:
-        derExprs = new Array(w).fill(v3Zero);
-        break;
+      case 'repeat': derExprs = mapW(da); break;
+      default: derExprs = new Array(w).fill(v3Zero); break;
     }
 
     const compNames = [];
@@ -1209,101 +874,56 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd) {
 }
 
 function emitBlockTarget(block, target, indent, lines, ctx, wantAd) {
-  const isWgsl = target === 'wgsl';
-  const v3T = isWgsl ? 'vec3<f32>' : 'vec3';
+  const isWgsl = target === 'wgsl', v3T = isWgsl ? 'vec3<f32>' : 'vec3';
+  const vDecl = (n, t, rhs) => lines.push(isWgsl ? `${indent}var ${n} : ${t} = ${rhs};` : `${indent}${t} ${n} = ${rhs};`);
 
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
       const res = emitExprWithAd(st.init, target, indent, lines, ctx, wantAd);
-      const tStr = isWgsl ? WGSL_TYPE[st.type] : GLSL_TYPE[st.type];
-      lines.push(isWgsl
-        ? `${indent}var ${st.varId} : ${tStr} = ${res.valRef};`
-        : `${indent}${tStr} ${st.varId} = ${res.valRef};`);
-      if (wantAd) {
-        const w = TYPE_WIDTH[st.type] ?? 1;
-        for (let k = 0; k < w; k++) {
-          lines.push(isWgsl
-            ? `${indent}var d_${st.varId}_${k} : ${v3T} = ${res.derComps[k]};`
-            : `${indent}${v3T} d_${st.varId}_${k} = ${res.derComps[k]};`);
-        }
-      }
+      vDecl(st.varId, isWgsl ? WGSL_TYPE[st.type] : GLSL_TYPE[st.type], res.valRef);
+      if (wantAd) for (let k = 0; k < (TYPE_WIDTH[st.type] ?? 1); k++) vDecl(`d_${st.varId}_${k}`, v3T, res.derComps[k]);
     } else if (st.kind === 'varAssign') {
       const res = emitExprWithAd(st.expr, target, indent, lines, ctx, wantAd);
-      const w = TYPE_WIDTH[st.type] ?? 1;
-      const rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
-      const compOf = (v, k, width) => (width === 1 ? v : `${v}.${COMP[k]}`);
-      const sel = (fVal, tVal, cond) => (isWgsl ? `select(${fVal}, ${tVal}, ${cond})` : `((${cond}) ? (${tVal}) : (${fVal}))`);
-
+      const w = TYPE_WIDTH[st.type] ?? 1, rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
+      const sel = (fV, tV, cond) => (isWgsl ? `select(${fV}, ${tV}, ${cond})` : `((${cond}) ? (${tV}) : (${fV}))`);
       if (wantAd) {
         for (let k = 0; k < w; k++) {
-          const rk = Math.min(k, rhsW - 1);
-          const vc = compOf(st.varId, k, w);
-          const rc = compOf(res.valRef, rk, rhsW);
-          const dc = `d_${st.varId}_${k}`;
-          const rd = res.derComps[rk];
-          if (st.op === '=') {
-            lines.push(`${indent}${dc} = ${rd};`);
-          } else if (st.op === '+=') {
-            lines.push(`${indent}${dc} = ${dc} + ${rd};`);
-          } else if (st.op === '-=') {
-            lines.push(`${indent}${dc} = ${dc} - ${rd};`);
-          } else if (st.op === '*=') {
-            lines.push(`${indent}${dc} = ${dc} * ${rc} + ${rd} * ${vc};`);
-          } else if (st.op === '/=') {
-            const safeR = sel('1.0', rc, `abs(${rc}) > 1e-12`);
-            lines.push(`${indent}${dc} = ${sel(`${v3T}(0.0)`, `(${dc} * ${rc} - ${rd} * ${vc}) / (${safeR} * ${safeR})`, `abs(${rc}) > 1e-12`)};`);
-          }
+          const rk = Math.min(k, rhsW - 1), vc = w === 1 ? st.varId : `${st.varId}.${COMP[k]}`, rc = rhsW === 1 ? res.valRef : `${res.valRef}.${COMP[rk]}`;
+          const dc = `d_${st.varId}_${k}`, rd = res.derComps[rk];
+          const rhs = st.op === '=' ? rd : (st.op === '+=' || st.op === '-=') ? `${dc} ${st.op[0]} ${rd}`
+            : st.op === '*=' ? `${dc} * ${rc} + ${rd} * ${vc}`
+            : sel(`${v3T}(0.0)`, `(${dc} * ${rc} - ${rd} * ${vc}) / (${sel('1.0', rc, `abs(${rc}) > 1e-12`)} * ${sel('1.0', rc, `abs(${rc}) > 1e-12`)})`, `abs(${rc}) > 1e-12`);
+          lines.push(`${indent}${dc} = ${rhs};`);
         }
       }
-
-      if (st.op === '=') lines.push(`${indent}${st.varId} = ${res.valRef};`);
-      else if (st.op === '+=') lines.push(`${indent}${st.varId} = ${st.varId} + ${res.valRef};`);
-      else if (st.op === '-=') lines.push(`${indent}${st.varId} = ${st.varId} - ${res.valRef};`);
-      else if (st.op === '*=') lines.push(`${indent}${st.varId} = ${st.varId} * ${res.valRef};`);
-      else if (st.op === '/=') lines.push(`${indent}${st.varId} = ${st.varId} / ${res.valRef};`);
+      lines.push(st.op === '=' ? `${indent}${st.varId} = ${res.valRef};` : `${indent}${st.varId} = ${st.varId} ${st.op[0]} ${res.valRef};`);
     } else if (st.kind === 'if') {
-      for (let bi = 0; bi < st.branches.length; bi++) {
-        const br = st.branches[bi];
-        const cRes = emitExprWithAd(br.cond, target, indent, lines, ctx, false);
-        const kw = bi === 0 ? 'if' : 'else if';
-        lines.push(`${indent}${kw} (${cRes.valRef}) {`);
+      st.branches.forEach((br, bi) => {
+        lines.push(`${indent}${bi ? 'else if' : 'if'} (${emitExprWithAd(br.cond, target, indent, lines, ctx, false).valRef}) {`);
         emitBlockTarget(br.body, target, indent + '  ', lines, ctx, wantAd);
         lines.push(`${indent}}`);
-      }
-      if (st.elseBody) {
-        lines.push(`${indent}else {`);
-        emitBlockTarget(st.elseBody, target, indent + '  ', lines, ctx, wantAd);
-        lines.push(`${indent}}`);
-      }
+      });
+      if (st.elseBody) { lines.push(`${indent}else {`); emitBlockTarget(st.elseBody, target, indent + '  ', lines, ctx, wantAd); lines.push(`${indent}}`); }
     } else if (st.kind === 'loop') {
+      const idx = st.indexName;
       if (st.isConstCount) {
-        if (isWgsl) {
-          lines.push(`${indent}for (var ${st.indexName} : i32 = 0; ${st.indexName} < ${st.constCount}; ${st.indexName} = ${st.indexName} + 1) {`);
-        } else {
-          lines.push(`${indent}for (int ${st.indexName} = 0; ${st.indexName} < ${st.constCount}; ${st.indexName}++) {`);
-        }
+        lines.push(isWgsl ? `${indent}for (var ${idx} : i32 = 0; ${idx} < ${st.constCount}; ${idx} = ${idx} + 1) {` : `${indent}for (int ${idx} = 0; ${idx} < ${st.constCount}; ${idx}++) {`);
         emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
         lines.push(`${indent}}`);
       } else {
-        const cntRes = emitExprWithAd(st.countExpr, target, indent, lines, ctx, false);
-        const limVar = `_lim_${st.indexName}`;
+        const cntV = emitExprWithAd(st.countExpr, target, indent, lines, ctx, false).valRef, limVar = `_lim_${idx}`;
         if (isWgsl) {
-          lines.push(`${indent}let ${limVar} : i32 = clamp(i32(round(${cntRes.valRef})), 0, ${st.maxIterations});`);
-          lines.push(`${indent}for (var ${st.indexName} : i32 = 0; ${st.indexName} < ${limVar}; ${st.indexName} = ${st.indexName} + 1) {`);
-          emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
-          lines.push(`${indent}}`);
+          lines.push(`${indent}let ${limVar} : i32 = clamp(i32(round(${cntV})), 0, ${st.maxIterations});`);
+          lines.push(`${indent}for (var ${idx} : i32 = 0; ${idx} < ${limVar}; ${idx} = ${idx} + 1) {`);
         } else {
-          lines.push(`${indent}int ${limVar} = clamp(int(roundEven(${cntRes.valRef})), 0, ${st.maxIterations});`);
-          lines.push(`${indent}for (int ${st.indexName} = 0; ${st.indexName} < ${st.maxIterations}; ${st.indexName}++) {`);
-          lines.push(`${indent}  if (${st.indexName} >= ${limVar}) { break; }`);
-          emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
-          lines.push(`${indent}}`);
+          lines.push(`${indent}int ${limVar} = clamp(int(roundEven(${cntV})), 0, ${st.maxIterations});`);
+          lines.push(`${indent}for (int ${idx} = 0; ${idx} < ${st.maxIterations}; ${idx}++) {`, `${indent}  if (${idx} >= ${limVar}) { break; }`);
         }
+        emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
+        lines.push(`${indent}}`);
       }
-    } else if (st.kind === 'break') {
-      lines.push(`${indent}break;`);
-    } else if (st.kind === 'continue') {
-      lines.push(`${indent}continue;`);
+    } else if (st.kind === 'break' || st.kind === 'continue') {
+      lines.push(`${indent}${st.kind};`);
     }
   }
 }
@@ -1360,7 +980,9 @@ function evalExprCpuDual(expr, env, wantAd) {
     case 'texSample': {
       const uvR = evalExprCpuDual(expr.args[0], env, false);
       const v = typeof env.sampleTexture === 'function'
-        ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1])
+        ? (expr.value.coordType === 'vec3'
+          ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], uvR.v[2])
+          : env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1]))
         : [0.5, 0.5, 0.5, 1.0];
       return { v: [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 1], g: makeZeroGrad(4) };
     }
@@ -1397,256 +1019,124 @@ function evalExprCpuDual(expr, env, wantAd) {
   }
 
   const args = expr.args.map((a) => evalExprCpuDual(a, env, wantAd));
+  const [a0, a1, a2] = args;
   const vAt = (arg, k) => (Array.isArray(arg.v) ? arg.v[Math.min(k, arg.v.length - 1)] : arg.v);
   const gAt = (arg, k) => arg.g[Math.min(k, arg.g.length - 1)];
+  const v0 = (k) => vAt(a0, k), v1 = (k) => vAt(a1, k), v2 = (k) => vAt(a2, k);
+  const g0 = (k) => gAt(a0, k), g1 = (k) => gAt(a1, k), g2 = (k) => gAt(a2, k);
+  const zFn = () => [0, 0, 0];
   const mapComp = (fnVal, fnGrad) => {
-    if (isScalar) {
-      const v = fnVal(0);
-      return { v, g: [wantAd ? fnGrad(0, v) : [0, 0, 0]] };
-    }
-    const v = new Array(w);
-    const g = new Array(w);
-    for (let k = 0; k < w; k++) {
-      v[k] = fnVal(k);
-      g[k] = wantAd ? fnGrad(k, v[k]) : [0, 0, 0];
-    }
+    if (isScalar) { const v = fnVal(0); return { v, g: [wantAd ? fnGrad(0, v) : [0, 0, 0]] }; }
+    const v = new Array(w), g = new Array(w);
+    for (let k = 0; k < w; k++) { v[k] = fnVal(k); g[k] = wantAd ? fnGrad(k, v[k]) : [0, 0, 0]; }
     return { v, g };
   };
 
+  const mapU = (fV, fD) => mapComp((k) => fV(v0(k)), (k, vr) => scaleG(g0(k), fD(v0(k), vr)));
   switch (expr.op) {
-    case 'add': return mapComp((k) => vAt(args[0], k) + vAt(args[1], k), (k) => addG(gAt(args[0], k), gAt(args[1], k)));
-    case 'sub': return mapComp((k) => vAt(args[0], k) - vAt(args[1], k), (k) => subG(gAt(args[0], k), gAt(args[1], k)));
-    case 'neg': return mapComp((k) => -vAt(args[0], k), (k) => scaleG(gAt(args[0], k), -1));
-    case 'mul': return mapComp(
-      (k) => vAt(args[0], k) * vAt(args[1], k),
-      (k) => addG(scaleG(gAt(args[0], k), vAt(args[1], k)), scaleG(gAt(args[1], k), vAt(args[0], k)))
-    );
-    case 'div': return mapComp(
-      (k) => vAt(args[0], k) / vAt(args[1], k),
-      (k) => {
-        const a = vAt(args[0], k), b = vAt(args[1], k);
-        if (Math.abs(b) <= 1e-12) return [0, 0, 0];
-        return scaleG(subG(scaleG(gAt(args[0], k), b), scaleG(gAt(args[1], k), a)), 1 / (b * b));
-      }
-    );
-    case 'mod': return mapComp((k) => rt.mod(vAt(args[0], k), vAt(args[1], k)), (k) => gAt(args[0], k));
-    case 'pow': return mapComp(
-      (k) => rt.pow(vAt(args[0], k), vAt(args[1], k)),
-      (k, vr) => {
-        const a = vAt(args[0], k), b = vAt(args[1], k);
-        let res = [0, 0, 0];
-        if (b !== 0 && (Math.abs(a) > 1e-12 || b >= 1)) {
-          res = addG(res, scaleG(gAt(args[0], k), b * rt.pow(a, b - 1)));
-        }
-        if (a > 1e-12) {
-          res = addG(res, scaleG(gAt(args[1], k), vr * Math.log(Math.max(Math.abs(a), 1e-12))));
-        }
-        return res;
-      }
-    );
-    case 'sqrt': return mapComp(
-      (k) => Math.sqrt(vAt(args[0], k)),
-      (k, vr) => (vAt(args[0], k) > 1e-12 ? scaleG(gAt(args[0], k), 0.5 / Math.max(vr, 1e-8)) : [0, 0, 0])
-    );
-    case 'abs': return mapComp(
-      (k) => Math.abs(vAt(args[0], k)),
-      (k) => scaleG(gAt(args[0], k), Math.sign(vAt(args[0], k)))
-    );
-    case 'sin': return mapComp((k) => Math.sin(vAt(args[0], k)), (k) => scaleG(gAt(args[0], k), Math.cos(vAt(args[0], k))));
-    case 'cos': return mapComp((k) => Math.cos(vAt(args[0], k)), (k) => scaleG(gAt(args[0], k), -Math.sin(vAt(args[0], k))));
-    case 'tan': return mapComp(
-      (k) => Math.tan(vAt(args[0], k)),
-      (k) => { const c = Math.cos(vAt(args[0], k)); return scaleG(gAt(args[0], k), 1 / Math.max(c * c, 1e-8)); }
-    );
-    case 'asin': return mapComp((k) => Math.asin(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'acos': return mapComp((k) => Math.acos(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'atan': return mapComp((k) => Math.atan(vAt(args[0], k)), (k) => { const x = vAt(args[0], k); return scaleG(gAt(args[0], k), 1 / (1 + x * x)); });
-    case 'atan2': return mapComp((k) => Math.atan2(vAt(args[0], k), vAt(args[1], k)), () => [0, 0, 0]);
-    case 'exp': return mapComp((k) => Math.exp(vAt(args[0], k)), (k, vr) => scaleG(gAt(args[0], k), vr));
-    case 'log': return mapComp((k) => Math.log(vAt(args[0], k)), (k) => (vAt(args[0], k) > 1e-12 ? scaleG(gAt(args[0], k), 1 / Math.max(vAt(args[0], k), 1e-12)) : [0, 0, 0]));
-    case 'min': return mapComp((k) => Math.min(vAt(args[0], k), vAt(args[1], k)), (k) => (vAt(args[0], k) <= vAt(args[1], k) ? gAt(args[0], k) : gAt(args[1], k)));
-    case 'max': return mapComp((k) => Math.max(vAt(args[0], k), vAt(args[1], k)), (k) => (vAt(args[0], k) >= vAt(args[1], k) ? gAt(args[0], k) : gAt(args[1], k)));
-    case 'clamp': return mapComp(
-      (k) => rt.clamp(vAt(args[0], k), vAt(args[1], k), vAt(args[2], k)),
-      (k) => {
-        const x = vAt(args[0], k), lo = vAt(args[1], k), hi = vAt(args[2], k);
-        if (x < lo) return gAt(args[1], k);
-        if (x > hi) return gAt(args[2], k);
-        return gAt(args[0], k);
-      }
-    );
-    case 'saturate': return mapComp(
-      (k) => rt.sat(vAt(args[0], k)),
-      (k) => { const x = vAt(args[0], k); return (x > 0 && x < 1) ? gAt(args[0], k) : [0, 0, 0]; }
-    );
-    case 'mix': return mapComp(
-      (k) => rt.mix(vAt(args[0], k), vAt(args[1], k), vAt(args[2], k)),
-      (k) => {
-        const a = vAt(args[0], k), b = vAt(args[1], k), t = vAt(args[2], k);
-        return addG(addG(scaleG(gAt(args[0], k), 1 - t), scaleG(gAt(args[1], k), t)), scaleG(gAt(args[2], k), b - a));
-      }
-    );
-    case 'smoothstep': return mapComp(
-      (k) => rt.smoothstep(vAt(args[0], k), vAt(args[1], k), vAt(args[2], k)),
-      (k) => {
-        const e0 = vAt(args[0], k), e1 = vAt(args[1], k), x = vAt(args[2], k);
-        const d = e1 - e0;
-        if (Math.abs(d) <= 1e-12) return [0, 0, 0];
-        const u = (x - e0) / d;
-        if (u <= 0 || u >= 1) return [0, 0, 0];
-        const du = scaleG(subG(subG(gAt(args[2], k), gAt(args[0], k)), scaleG(subG(gAt(args[1], k), gAt(args[0], k)), u)), 1 / d);
-        return scaleG(du, 6 * u * (1 - u));
-      }
-    );
-    case 'step': return mapComp((k) => rt.step(vAt(args[0], k), vAt(args[1], k)), () => [0, 0, 0]);
-    case 'fract': return mapComp((k) => rt.fract(vAt(args[0], k)), (k) => gAt(args[0], k));
-    case 'floor': return mapComp((k) => Math.floor(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'ceil': return mapComp((k) => Math.ceil(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'round': return mapComp((k) => rt.round(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'sign': return mapComp((k) => Math.sign(vAt(args[0], k)), () => [0, 0, 0]);
-    case 'lt': return { v: args[0].v < args[1].v, g: [[0, 0, 0]] };
-    case 'le': return { v: args[0].v <= args[1].v, g: [[0, 0, 0]] };
-    case 'gt': return { v: args[0].v > args[1].v, g: [[0, 0, 0]] };
-    case 'ge': return { v: args[0].v >= args[1].v, g: [[0, 0, 0]] };
-    case 'eq': return { v: args[0].v === args[1].v, g: [[0, 0, 0]] };
-    case 'ne': return { v: args[0].v !== args[1].v, g: [[0, 0, 0]] };
+    case 'add': return mapComp((k) => v0(k) + v1(k), (k) => addG(g0(k), g1(k)));
+    case 'sub': return mapComp((k) => v0(k) - v1(k), (k) => subG(g0(k), g1(k)));
+    case 'neg': return mapU((x) => -x, () => -1);
+    case 'mul': return mapComp((k) => v0(k) * v1(k), (k) => addG(scaleG(g0(k), v1(k)), scaleG(g1(k), v0(k))));
+    case 'div': return mapComp((k) => v0(k) / v1(k), (k) => { const a = v0(k), b = v1(k); return Math.abs(b) > 1e-12 ? scaleG(subG(scaleG(g0(k), b), scaleG(g1(k), a)), 1 / (b * b)) : [0, 0, 0]; });
+    case 'mod': return mapComp((k) => rt.mod(v0(k), v1(k)), g0);
+    case 'pow': return mapComp((k) => rt.pow(v0(k), v1(k)), (k, vr) => {
+      const a = v0(k), b = v1(k);
+      let res = [0, 0, 0];
+      if (b !== 0 && (Math.abs(a) > 1e-12 || b >= 1)) res = addG(res, scaleG(g0(k), b * rt.pow(a, b - 1)));
+      if (a > 1e-12) res = addG(res, scaleG(g1(k), vr * Math.log(Math.max(Math.abs(a), 1e-12))));
+      return res;
+    });
+    case 'sqrt': return mapU(Math.sqrt, (x, vr) => (x > 1e-12 ? 0.5 / Math.max(vr, 1e-8) : 0));
+    case 'abs': return mapU(Math.abs, Math.sign);
+    case 'sin': return mapU(Math.sin, Math.cos);
+    case 'cos': return mapU(Math.cos, (x) => -Math.sin(x));
+    case 'tan': return mapU(Math.tan, (x) => { const c = Math.cos(x); return 1 / Math.max(c * c, 1e-8); });
+    case 'atan': return mapU(Math.atan, (x) => 1 / (1 + x * x));
+    case 'atan2': return mapComp((k) => Math.atan2(v0(k), v1(k)), zFn);
+    case 'exp': return mapU(Math.exp, (_, vr) => vr);
+    case 'log': return mapU(Math.log, (x) => (x > 1e-12 ? 1 / Math.max(x, 1e-12) : 0));
+    case 'min': return mapComp((k) => Math.min(v0(k), v1(k)), (k) => (v0(k) <= v1(k) ? g0(k) : g1(k)));
+    case 'max': return mapComp((k) => Math.max(v0(k), v1(k)), (k) => (v0(k) >= v1(k) ? g0(k) : g1(k)));
+    case 'clamp': return mapComp((k) => rt.clamp(v0(k), v1(k), v2(k)), (k) => { const x = v0(k); return x < v1(k) ? g1(k) : x > v2(k) ? g2(k) : g0(k); });
+    case 'saturate': return mapComp((k) => rt.sat(v0(k)), (k) => { const x = v0(k); return x > 0 && x < 1 ? g0(k) : [0, 0, 0]; });
+    case 'mix': return mapComp((k) => rt.mix(v0(k), v1(k), v2(k)), (k) => { const t = v2(k); return addG(addG(scaleG(g0(k), 1 - t), scaleG(g1(k), t)), scaleG(g2(k), v1(k) - v0(k))); });
+    case 'smoothstep': return mapComp((k) => rt.smoothstep(v0(k), v1(k), v2(k)), (k) => {
+      const e0 = v0(k), e1 = v1(k), d = e1 - e0;
+      if (Math.abs(d) <= 1e-12) return [0, 0, 0];
+      const u = (v2(k) - e0) / d;
+      if (u <= 0 || u >= 1) return [0, 0, 0];
+      return scaleG(subG(subG(g2(k), g0(k)), scaleG(subG(g1(k), g0(k)), u)), 6 * u * (1 - u) / d);
+    });
+    case 'step': return mapComp((k) => rt.step(v0(k), v1(k)), zFn);
+    case 'fract': return mapComp((k) => rt.fract(v0(k)), g0);
+    case 'round': return mapComp((k) => rt.round(v0(k)), zFn);
+    case 'asin': case 'acos': case 'floor': case 'ceil': case 'sign': return mapComp((k) => Math[expr.op](v0(k)), zFn);
+    case 'lt': case 'le': case 'gt': case 'ge': case 'eq': case 'ne': {
+      const a = a0.v, b = a1.v;
+      return { v: expr.op === 'lt' ? a < b : expr.op === 'le' ? a <= b : expr.op === 'gt' ? a > b : expr.op === 'ge' ? a >= b : expr.op === 'eq' ? a === b : a !== b, g: [[0, 0, 0]] };
+    }
     case 'select': {
-      const cond = expr.args[0].type === 'bool' ? args[0].v : (args[0].v > 0);
-      const picked = cond ? args[1] : args[2];
+      const picked = (expr.args[0].type === 'bool' ? a0.v : a0.v > 0) ? a1 : a2;
       return { v: Array.isArray(picked.v) ? [...picked.v] : picked.v, g: picked.g.map((r) => [...r]) };
     }
     case 'dot': {
       const aw = TYPE_WIDTH[expr.args[0].type] ?? 1;
-      let v = 0;
-      let g = [0, 0, 0];
+      let v = 0, g = [0, 0, 0];
       for (let k = 0; k < aw; k++) {
-        const a = vAt(args[0], k), b = vAt(args[1], k);
+        const a = v0(k), b = v1(k);
         v += a * b;
-        if (wantAd) g = addG(g, addG(scaleG(gAt(args[0], k), b), scaleG(gAt(args[1], k), a)));
+        if (wantAd) g = addG(g, addG(scaleG(g0(k), b), scaleG(g1(k), a)));
       }
       return { v, g: [g] };
     }
     case 'cross': {
-      const a = args[0].v, b = args[1].v;
-      const v = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const a = a0.v, b = a1.v, v = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
       if (!wantAd) return { v, g: makeZeroGrad(3) };
-      const ga = args[0].g, gb = args[1].g;
-      return {
-        v,
-        g: [
-          subG(addG(scaleG(ga[1], b[2]), scaleG(gb[2], a[1])), addG(scaleG(ga[2], b[1]), scaleG(gb[1], a[2]))),
-          subG(addG(scaleG(ga[2], b[0]), scaleG(gb[0], a[2])), addG(scaleG(ga[0], b[2]), scaleG(gb[2], a[0]))),
-          subG(addG(scaleG(ga[0], b[1]), scaleG(gb[1], a[0])), addG(scaleG(ga[1], b[0]), scaleG(gb[0], a[1]))),
-        ],
-      };
+      const ga = a0.g, gb = a1.g;
+      return { v, g: [[1, 2], [2, 0], [0, 1]].map(([i0, i1]) => subG(addG(scaleG(ga[i0], b[i1]), scaleG(gb[i1], a[i0])), addG(scaleG(ga[i1], b[i0]), scaleG(gb[i0], a[i1])))) };
     }
     case 'length': {
-      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1;
-      const v = rt.length(args[0].v);
+      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, v = rt.length(a0.v);
       if (!wantAd) return { v, g: [[0, 0, 0]] };
-      if (aw === 1) return { v, g: [scaleG(gAt(args[0], 0), Math.sign(args[0].v))] };
+      if (aw === 1) return { v, g: [scaleG(g0(0), Math.sign(a0.v))] };
       if (v <= 1e-8) return { v, g: [[0, 0, 0]] };
       let g = [0, 0, 0];
-      for (let k = 0; k < aw; k++) g = addG(g, scaleG(gAt(args[0], k), vAt(args[0], k)));
+      for (let k = 0; k < aw; k++) g = addG(g, scaleG(g0(k), v0(k)));
       return { v, g: [scaleG(g, 1 / v)] };
     }
     case 'distance': {
-      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1;
-      const v = rt.distance(args[0].v, args[1].v);
+      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, v = rt.distance(a0.v, a1.v);
       if (!wantAd || v <= 1e-8) return { v, g: [[0, 0, 0]] };
       let g = [0, 0, 0];
-      for (let k = 0; k < aw; k++) {
-        const diff = vAt(args[0], k) - vAt(args[1], k);
-        g = addG(g, scaleG(subG(gAt(args[0], k), gAt(args[1], k)), diff));
-      }
+      for (let k = 0; k < aw; k++) g = addG(g, scaleG(subG(g0(k), g1(k)), v0(k) - v1(k)));
       return { v, g: [scaleG(g, 1 / v)] };
     }
     case 'normalize': {
-      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1;
-      const len = rt.length(args[0].v);
-      const v = rt.normalize(args[0].v);
+      const aw = TYPE_WIDTH[expr.args[0].type] ?? 1, len = rt.length(a0.v), v = rt.normalize(a0.v);
       if (!wantAd || len <= 1e-8) return { v, g: makeZeroGrad(aw) };
       let proj = [0, 0, 0];
-      for (let k = 0; k < aw; k++) proj = addG(proj, scaleG(gAt(args[0], k), v[k]));
-      const g = [];
-      for (let k = 0; k < aw; k++) g.push(scaleG(subG(gAt(args[0], k), scaleG(proj, v[k])), 1 / len));
-      return { v, g };
+      for (let k = 0; k < aw; k++) proj = addG(proj, scaleG(g0(k), v[k]));
+      return { v, g: Array.from({ length: aw }, (_, k) => scaleG(subG(g0(k), scaleG(proj, v[k])), 1 / len)) };
     }
-    case 'noise2D': {
-      const p = args[0].v;
-      const v = rt.noise2d(p);
+    case 'noise2D': case 'noise3D': case 'fbm': case 'fbm2D': case 'ridged': case 'ridged2D': {
+      const p = a0.v, is2 = expr.op.endsWith('2D'), { octaves, lacunarity, gain } = expr.value ?? {};
+      const fn = expr.op === 'noise2D' ? rt.noise2d : expr.op === 'noise3D' ? rt.noise3d
+        : expr.op === 'fbm' ? (q) => rt.fbm(q, octaves, lacunarity, gain)
+        : expr.op === 'fbm2D' ? (q) => rt.fbm2d(q, octaves, lacunarity, gain)
+        : expr.op === 'ridged' ? (q) => rt.ridged(q, octaves, lacunarity, gain)
+        : (q) => rt.ridged2d(q, octaves, lacunarity, gain);
+      const v = fn(p);
       if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.noise2d([p[0] + eps, p[1]]) - rt.noise2d([p[0] - eps, p[1]])) / (2 * eps);
-      const gy = (rt.noise2d([p[0], p[1] + eps]) - rt.noise2d([p[0], p[1] - eps])) / (2 * eps);
-      return { v, g: [addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy))] };
+      const e = 1e-5, inv = 1 / (2 * e), df = (d) => (fn(p.map((x, j) => x + (j === d ? e : 0))) - fn(p.map((x, j) => x - (j === d ? e : 0)))) * inv;
+      let g = addG(scaleG(a0.g[0], df(0)), scaleG(a0.g[1], df(1)));
+      if (!is2) g = addG(g, scaleG(a0.g[2], df(2)));
+      return { v, g: [g] };
     }
-    case 'noise3D': {
-      const p = args[0].v;
-      const v = rt.noise3d(p);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.noise3d([p[0] + eps, p[1], p[2]]) - rt.noise3d([p[0] - eps, p[1], p[2]])) / (2 * eps);
-      const gy = (rt.noise3d([p[0], p[1] + eps, p[2]]) - rt.noise3d([p[0], p[1] - eps, p[2]])) / (2 * eps);
-      const gz = (rt.noise3d([p[0], p[1], p[2] + eps]) - rt.noise3d([p[0], p[1], p[2] - eps])) / (2 * eps);
-      return { v, g: [addG(addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy)), scaleG(args[0].g[2], gz))] };
-    }
-    case 'fbm': {
-      const p = args[0].v;
-      const { octaves, lacunarity, gain } = expr.value;
-      const v = rt.fbm(p, octaves, lacunarity, gain);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.fbm([p[0] + eps, p[1], p[2]], octaves, lacunarity, gain) - rt.fbm([p[0] - eps, p[1], p[2]], octaves, lacunarity, gain)) / (2 * eps);
-      const gy = (rt.fbm([p[0], p[1] + eps, p[2]], octaves, lacunarity, gain) - rt.fbm([p[0], p[1] - eps, p[2]], octaves, lacunarity, gain)) / (2 * eps);
-      const gz = (rt.fbm([p[0], p[1], p[2] + eps], octaves, lacunarity, gain) - rt.fbm([p[0], p[1], p[2] - eps], octaves, lacunarity, gain)) / (2 * eps);
-      return { v, g: [addG(addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy)), scaleG(args[0].g[2], gz))] };
-    }
-    case 'fbm2D': {
-      const p = args[0].v;
-      const { octaves, lacunarity, gain } = expr.value;
-      const v = rt.fbm2d(p, octaves, lacunarity, gain);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.fbm2d([p[0] + eps, p[1]], octaves, lacunarity, gain) - rt.fbm2d([p[0] - eps, p[1]], octaves, lacunarity, gain)) / (2 * eps);
-      const gy = (rt.fbm2d([p[0], p[1] + eps], octaves, lacunarity, gain) - rt.fbm2d([p[0], p[1] - eps], octaves, lacunarity, gain)) / (2 * eps);
-      return { v, g: [addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy))] };
-    }
-    case 'ridged': {
-      const p = args[0].v;
-      const { octaves, lacunarity, gain } = expr.value;
-      const v = rt.ridged(p, octaves, lacunarity, gain);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.ridged([p[0] + eps, p[1], p[2]], octaves, lacunarity, gain) - rt.ridged([p[0] - eps, p[1], p[2]], octaves, lacunarity, gain)) / (2 * eps);
-      const gy = (rt.ridged([p[0], p[1] + eps, p[2]], octaves, lacunarity, gain) - rt.ridged([p[0], p[1] - eps, p[2]], octaves, lacunarity, gain)) / (2 * eps);
-      const gz = (rt.ridged([p[0], p[1], p[2] + eps], octaves, lacunarity, gain) - rt.ridged([p[0], p[1], p[2] - eps], octaves, lacunarity, gain)) / (2 * eps);
-      return { v, g: [addG(addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy)), scaleG(args[0].g[2], gz))] };
-    }
-    case 'ridged2D': {
-      const p = args[0].v;
-      const { octaves, lacunarity, gain } = expr.value;
-      const v = rt.ridged2d(p, octaves, lacunarity, gain);
-      if (!wantAd) return { v, g: [[0, 0, 0]] };
-      const eps = 1e-5;
-      const gx = (rt.ridged2d([p[0] + eps, p[1]], octaves, lacunarity, gain) - rt.ridged2d([p[0] - eps, p[1]], octaves, lacunarity, gain)) / (2 * eps);
-      const gy = (rt.ridged2d([p[0], p[1] + eps], octaves, lacunarity, gain) - rt.ridged2d([p[0], p[1] - eps], octaves, lacunarity, gain)) / (2 * eps);
-      return { v, g: [addG(scaleG(args[0].g[0], gx), scaleG(args[0].g[1], gy))] };
-    }
-    case 'voronoi': return { v: rt.voronoi(args[0].v), g: [[0, 0, 0]] };
-    case 'voronoi2D': return { v: rt.voronoi2d(args[0].v), g: [[0, 0, 0]] };
-    case 'voronoi3Ext': return { v: rt.voronoi3Ext(args[0].v), g: makeZeroGrad(4) };
-    case 'voronoi2Ext': return { v: rt.voronoi2Ext(args[0].v), g: makeZeroGrad(3) };
-    case 'checker': return { v: rt.checker(args[0].v), g: [[0, 0, 0]] };
-    case 'sdfSphere': return { v: rt.sdfSphere(args[0].v, args[1].v), g: [[0, 0, 0]] };
-    case 'sdfBox': return { v: rt.sdfBox(args[0].v, args[1].v), g: [[0, 0, 0]] };
-    case 'sdfCylinder': return { v: rt.sdfCylinder(args[0].v, args[1].v, args[2].v), g: [[0, 0, 0]] };
-    case 'sdfTorus': return { v: rt.sdfTorus(args[0].v, args[1].v), g: [[0, 0, 0]] };
-    case 'sdfCapsule': return { v: rt.sdfCapsule(args[0].v, args[1].v, args[2].v, args[3].v), g: [[0, 0, 0]] };
-    case 'smoothUnion': return { v: rt.smoothUnion(args[0].v, args[1].v, args[2].v), g: [[0, 0, 0]] };
-    case 'smoothSubtract': return { v: rt.smoothSubtract(args[0].v, args[1].v, args[2].v), g: [[0, 0, 0]] };
-    case 'smoothIntersect': return { v: rt.smoothIntersect(args[0].v, args[1].v, args[2].v), g: [[0, 0, 0]] };
-    case 'repeat': return { v: rt.repeat(args[0].v, args[1].v), g: args[0].g.map((r) => [...r]) };
+    case 'voronoi': case 'voronoi2D': case 'checker': case 'sdfSphere': case 'sdfBox': case 'sdfCylinder': case 'sdfTorus': case 'sdfCapsule': case 'smoothUnion': case 'smoothSubtract': case 'smoothIntersect':
+      return { v: rt[expr.op === 'voronoi2D' ? 'voronoi2d' : expr.op](...args.map((a) => a.v)), g: [[0, 0, 0]] };
+    case 'voronoi3Ext': case 'voronoi2Ext': return { v: rt[expr.op](a0.v), g: makeZeroGrad(expr.op === 'voronoi3Ext' ? 4 : 3) };
+    case 'repeat': return { v: rt.repeat(a0.v, a1.v), g: a0.g.map((r) => [...r]) };
     default:
       throw new Error(`Unsupported CPU op '${expr.op}'`);
   }
@@ -1655,86 +1145,44 @@ function evalExprCpuDual(expr, env, wantAd) {
 function execBlockCpuDual(block, env, wantAd) {
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
-      const r = evalExprCpuDual(st.init, env, wantAd);
-      env.vars.set(st.varId, r);
+      env.vars.set(st.varId, evalExprCpuDual(st.init, env, wantAd));
     } else if (st.kind === 'varAssign') {
-      const cur = env.vars.get(st.varId);
-      const rhs = evalExprCpuDual(st.expr, env, wantAd);
-      const w = TYPE_WIDTH[st.type] ?? 1;
-      const rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
-      const isScalar = w === 1;
-      const vAt = (val, k, width) => (width === 1 ? val : val[Math.min(k, width - 1)]);
-
-      if (st.op === '=') {
-        env.vars.set(st.varId, rhs);
-      } else {
-        const nextV = isScalar ? 0 : new Array(w);
-        const nextG = new Array(w);
-        for (let k = 0; k < w; k++) {
-          const rk = Math.min(k, rhsW - 1);
-          const a = vAt(cur.v, k, w);
-          const b = vAt(rhs.v, rk, rhsW);
-          const ga = cur.g[k];
-          const gb = rhs.g[rk];
-          let nv;
-          let ng = [0, 0, 0];
-          if (st.op === '+=') {
-            nv = a + b;
-            if (wantAd) ng = addG(ga, gb);
-          } else if (st.op === '-=') {
-            nv = a - b;
-            if (wantAd) ng = subG(ga, gb);
-          } else if (st.op === '*=') {
-            nv = a * b;
-            if (wantAd) ng = addG(scaleG(ga, b), scaleG(gb, a));
-          } else {
-            nv = a / b;
-            if (wantAd) {
-              ng = Math.abs(b) > 1e-12
-                ? scaleG(subG(scaleG(ga, b), scaleG(gb, a)), 1 / (b * b))
-                : [0, 0, 0];
-            }
-          }
-          if (isScalar) {
-            cur.v = nv;
-          } else {
-            nextV[k] = nv;
-          }
-          nextG[k] = ng;
-        }
-        if (!isScalar) cur.v = nextV;
-        cur.g = nextG;
+      const cur = env.vars.get(st.varId), rhs = evalExprCpuDual(st.expr, env, wantAd);
+      if (st.op === '=') { env.vars.set(st.varId, rhs); continue; }
+      const w = TYPE_WIDTH[st.type] ?? 1, rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
+      const nextV = w === 1 ? 0 : new Array(w), nextG = new Array(w);
+      for (let k = 0; k < w; k++) {
+        const rk = Math.min(k, rhsW - 1);
+        const a = w === 1 ? cur.v : cur.v[k], b = rhsW === 1 ? rhs.v : rhs.v[rk], ga = cur.g[k], gb = rhs.g[rk];
+        const nv = st.op === '+=' ? a + b : st.op === '-=' ? a - b : st.op === '*=' ? a * b : a / b;
+        const ng = !wantAd ? [0, 0, 0]
+          : st.op === '+=' ? addG(ga, gb) : st.op === '-=' ? subG(ga, gb) : st.op === '*=' ? addG(scaleG(ga, b), scaleG(gb, a))
+          : Math.abs(b) > 1e-12 ? scaleG(subG(scaleG(ga, b), scaleG(gb, a)), 1 / (b * b)) : [0, 0, 0];
+        if (w === 1) cur.v = nv; else nextV[k] = nv;
+        nextG[k] = ng;
       }
+      if (w > 1) cur.v = nextV;
+      cur.g = nextG;
     } else if (st.kind === 'if') {
       let taken = false;
       for (const br of st.branches) {
-        const c = evalExprCpuDual(br.cond, env, false).v;
-        if (c) {
+        if (evalExprCpuDual(br.cond, env, false).v) {
           taken = true;
           const flow = execBlockCpuDual(br.body, env, wantAd);
           if (flow) return flow;
           break;
         }
       }
-      if (!taken && st.elseBody) {
-        const flow = execBlockCpuDual(st.elseBody, env, wantAd);
-        if (flow) return flow;
-      }
+      if (!taken && st.elseBody) { const flow = execBlockCpuDual(st.elseBody, env, wantAd); if (flow) return flow; }
     } else if (st.kind === 'loop') {
-      const lim = st.isConstCount
-        ? st.constCount
-        : Math.max(0, Math.min(st.maxIterations, Math.round(evalExprCpuDual(st.countExpr, env, false).v)));
+      const lim = st.isConstCount ? st.constCount : Math.max(0, Math.min(st.maxIterations, Math.round(evalExprCpuDual(st.countExpr, env, false).v)));
       for (let i = 0; i < lim; i++) {
         env.loops.set(st.indexName, i);
-        const flow = execBlockCpuDual(st.body, env, wantAd);
-        if (flow === 'break') break;
-        // 'continue' advances loop normally
+        if (execBlockCpuDual(st.body, env, wantAd) === 'break') break;
       }
       env.loops.delete(st.indexName);
-    } else if (st.kind === 'break') {
-      return 'break';
-    } else if (st.kind === 'continue') {
-      return 'continue';
+    } else if (st.kind === 'break' || st.kind === 'continue') {
+      return st.kind;
     }
   }
   return null;
@@ -1870,12 +1318,9 @@ export function compileVertexField(builderFn, opts = {}) {
     scope.rootBlock,
     (st) => {
       if (st.kind === 'if' || st.kind === 'loop') hasControlFlow = true;
-      if (st.kind === 'varDecl') {
+      if (st.kind === 'varDecl' || st.kind === 'varAssign') {
         if (!varWriters.has(st.varId)) varWriters.set(st.varId, []);
-        varWriters.get(st.varId).push(st.init);
-      } else if (st.kind === 'varAssign') {
-        if (!varWriters.has(st.varId)) varWriters.set(st.varId, []);
-        varWriters.get(st.varId).push(st.expr);
+        varWriters.get(st.varId).push(st.kind === 'varDecl' ? st.init : st.expr);
       }
     },
     () => {}
@@ -1923,6 +1368,7 @@ export function compileVertexField(builderFn, opts = {}) {
       collectHelpersForOp(n, wgslVertexHelperSet, false);
       if (canAnalyticalAd) collectHelpersForOp(n, wgslVertexHelperSet, true);
     }
+    if (canAnalyticalAd && inVertexStage && n.op === 'pow') { wgslHelperSet.add('pow_f32'); wgslVertexHelperSet.add('pow_f32'); glslHelperSet.add('pow_f32'); }
     collectHelpersForOp(n, glslHelperSet, false);
   };
 
@@ -1930,19 +1376,6 @@ export function compileVertexField(builderFn, opts = {}) {
   walkExpr(positionOffsetExpr, (n) => visitExpr(n, true));
   if (vertexNormalExpr) walkExpr(vertexNormalExpr, (n) => visitExpr(n, true));
   for (const chExpr of Object.values(surfaceChannels)) walkExpr(chExpr, (n) => visitExpr(n, false));
-
-  // If AD needs pow_f32 for derivative of pow, make sure helper is included
-  if (canAnalyticalAd) {
-    const checkPow = (n) => {
-      if (n.op === 'pow') {
-        wgslHelperSet.add('pow_f32');
-        wgslVertexHelperSet.add('pow_f32');
-        glslHelperSet.add('pow_f32');
-      }
-    };
-    walkBlockExprs(scope.rootBlock, null, checkPow);
-    walkExpr(positionOffsetExpr, checkPow);
-  }
 
   // Max displacement (explicit or interval arithmetic)
   let maxDisplacement;
@@ -1978,15 +1411,9 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(isWgsl ? FIELD_VERTEX_STRUCTS_WGSL.trim() : FIELD_VERTEX_STRUCTS_GLSL.trim());
 
     if (hasUniforms) {
-      if (isWgsl) {
-        const fields = uniformList.map((u) => `  u_${u.name} : ${WGSL_TYPE[u.type]},`).join('\n');
-        const defs = uniformList.map((u) => fmtWgslLiteral(u.type, u.defaultValue)).join(', ');
-        sections.push(`struct G4FieldUniforms {\n${fields}\n};\nfn g4_default_vertex_uniforms() -> G4FieldUniforms {\n  return G4FieldUniforms(${defs});\n}`);
-      } else {
-        const fields = uniformList.map((u) => `  ${GLSL_TYPE[u.type]} u_${u.name};`).join('\n');
-        const defs = uniformList.map((u) => fmtGlslLiteral(u.type, u.defaultValue)).join(', ');
-        sections.push(`struct G4FieldUniforms {\n${fields}\n};\nG4FieldUniforms g4_default_vertex_uniforms() {\n  return G4FieldUniforms(${defs});\n}`);
-      }
+      const fields = uniformList.map((u) => (isWgsl ? `  u_${u.name} : ${WGSL_TYPE[u.type]},` : `  ${GLSL_TYPE[u.type]} u_${u.name};`)).join('\n');
+      const defs = uniformList.map((u) => (isWgsl ? fmtWgslLiteral : fmtGlslLiteral)(u.type, u.defaultValue)).join(', ');
+      sections.push(`struct G4FieldUniforms {\n${fields}\n};\n${isWgsl ? 'fn g4_default_vertex_uniforms() -> G4FieldUniforms' : 'G4FieldUniforms g4_default_vertex_uniforms()'} {\n  return G4FieldUniforms(${defs});\n}`);
     }
 
     if (emitSurface) {
@@ -2043,45 +1470,14 @@ export function compileVertexField(builderFn, opts = {}) {
       normRef = 'inp.normal';
     }
 
-    if (isWgsl) {
-      vLines.push(`  return G4VertexSample(${offRes.valRef}, ${normRef});`);
-      const paramsAt = hasUniforms
-        ? 'inp : G4FieldVertexIn, evalTime : f32, u : G4FieldUniforms'
-        : 'inp : G4FieldVertexIn, evalTime : f32';
-      const paramsMain = hasUniforms ? 'inp : G4FieldVertexIn, u : G4FieldUniforms' : 'inp : G4FieldVertexIn';
-      const callArgsCurr = hasUniforms ? 'inp, inp.time, u' : 'inp, inp.time';
-      const callArgsPrev = hasUniforms ? 'inp, inp.prevTime, u' : 'inp, inp.prevTime';
-      sections.push(`fn g4_eval_vertex_at(${paramsAt}) -> G4VertexSample {\n${vLines.join('\n')}\n}`);
-      const prevLine = usesTime
-        ? `  let prevS = g4_eval_vertex_at(${callArgsPrev});\n  let prevOff = prevS.offset;`
-        : `  let prevOff = currS.offset;`;
-      sections.push(
-        `fn g4_eval_vertex(${paramsMain}) -> G4FieldVertexOut {\n` +
-        `  let currS = g4_eval_vertex_at(${callArgsCurr});\n` +
-        `${prevLine}\n` +
-        `  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n` +
-        `}`
-      );
-    } else {
-      vLines.push(`  return G4VertexSample(${offRes.valRef}, ${normRef});`);
-      const paramsAt = hasUniforms
-        ? 'G4FieldVertexIn inp, float evalTime, G4FieldUniforms u'
-        : 'G4FieldVertexIn inp, float evalTime';
-      const paramsMain = hasUniforms ? 'G4FieldVertexIn inp, G4FieldUniforms u' : 'G4FieldVertexIn inp';
-      const callArgsCurr = hasUniforms ? 'inp, inp.time, u' : 'inp, inp.time';
-      const callArgsPrev = hasUniforms ? 'inp, inp.prevTime, u' : 'inp, inp.prevTime';
-      sections.push(`G4VertexSample g4_eval_vertex_at(${paramsAt}) {\n${vLines.join('\n')}\n}`);
-      const prevLine = usesTime
-        ? `  G4VertexSample prevS = g4_eval_vertex_at(${callArgsPrev});\n  vec3 prevOff = prevS.offset;`
-        : `  vec3 prevOff = currS.offset;`;
-      sections.push(
-        `G4FieldVertexOut g4_eval_vertex(${paramsMain}) {\n` +
-        `  G4VertexSample currS = g4_eval_vertex_at(${callArgsCurr});\n` +
-        `${prevLine}\n` +
-        `  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n` +
-        `}`
-      );
-    }
+    vLines.push(`  return G4VertexSample(${offRes.valRef}, ${normRef});`);
+    const pAt = isWgsl ? `inp : G4FieldVertexIn, evalTime : f32${hasUniforms ? ', u : G4FieldUniforms' : ''}` : `G4FieldVertexIn inp, float evalTime${hasUniforms ? ', G4FieldUniforms u' : ''}`;
+    const pMain = isWgsl ? `inp : G4FieldVertexIn${hasUniforms ? ', u : G4FieldUniforms' : ''}` : `G4FieldVertexIn inp${hasUniforms ? ', G4FieldUniforms u' : ''}`;
+    const cCurr = hasUniforms ? 'inp, inp.time, u' : 'inp, inp.time', cPrev = hasUniforms ? 'inp, inp.prevTime, u' : 'inp, inp.prevTime';
+    sections.push(`${isWgsl ? 'fn ' : 'G4VertexSample '}g4_eval_vertex_at(${pAt})${isWgsl ? ' -> G4VertexSample' : ''} {\n${vLines.join('\n')}\n}`);
+    const sDecl = isWgsl ? 'let ' : 'G4VertexSample ', vDecl = isWgsl ? 'let ' : 'vec3 ';
+    const prevLine = usesTime ? `  ${sDecl}prevS = g4_eval_vertex_at(${cPrev});\n  ${vDecl}prevOff = prevS.offset;` : `  ${vDecl}prevOff = currS.offset;`;
+    sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
     const hoistedTexIds = [];
@@ -2095,63 +1491,38 @@ export function compileVertexField(builderFn, opts = {}) {
         hoistedGrads,
         fallbackDdxVar: '_g4_base_ddx',
         fallbackDdyVar: '_g4_base_ddy',
+        fallbackDdx3Var: '_g4_base_ddx3',
+        fallbackDdy3Var: '_g4_base_ddy3',
         nextTmp: () => sTmp++,
       };
 
       // Hoist uniform-control-flow partial derivatives BEFORE any If/Loop!
       if (nonUniformTexSamples.length > 0) {
-        const ddxFn = isWgsl ? 'dpdx' : 'dFdx';
-        const ddyFn = isWgsl ? 'dpdy' : 'dFdy';
-        const v2T = isWgsl ? 'vec2<f32>' : 'vec2';
-        let needFallback = false;
+        const ddxFn = isWgsl ? 'dpdx' : 'dFdx', ddyFn = isWgsl ? 'dpdy' : 'dFdy';
+        const v2T = isWgsl ? 'vec2<f32>' : 'vec2', v3T = isWgsl ? 'vec3<f32>' : 'vec3';
+        const emitDeriv = (nm, t, rhs) => sLines.push(isWgsl ? `  let ${nm} : ${t} = ${rhs};` : `  ${t} ${nm} = ${rhs};`);
+        let needFb2 = false, needFb3 = false;
         for (const ts of nonUniformTexSamples) {
-          const uvExpr = ts.args[0];
+          const uvExpr = ts.args[0], is3 = ts.value.coordType === 'vec3', gT = is3 ? v3T : v2T;
           if (!exprDependsOnLocalState(uvExpr)) {
-            const uvRes = emitExprWithAd(uvExpr, target, '  ', sLines, sCtx, false);
-            const ddxVar = `_g4_ddx_${ts.value.sampleId}`;
-            const ddyVar = `_g4_ddy_${ts.value.sampleId}`;
-            sLines.push(isWgsl
-              ? `  let ${ddxVar} : ${v2T} = ${ddxFn}(${uvRes.valRef});`
-              : `  ${v2T} ${ddxVar} = ${ddxFn}(${uvRes.valRef});`);
-            sLines.push(isWgsl
-              ? `  let ${ddyVar} : ${v2T} = ${ddyFn}(${uvRes.valRef});`
-              : `  ${v2T} ${ddyVar} = ${ddyFn}(${uvRes.valRef});`);
+            const uvVal = emitExprWithAd(uvExpr, target, '  ', sLines, sCtx, false).valRef;
+            const ddxVar = `_g4_ddx_${ts.value.sampleId}`, ddyVar = `_g4_ddy_${ts.value.sampleId}`;
+            emitDeriv(ddxVar, gT, `${ddxFn}(${uvVal})`); emitDeriv(ddyVar, gT, `${ddyFn}(${uvVal})`);
             hoistedGrads.set(ts.value.sampleId, { ddxVar, ddyVar });
-            hoistedTexIds.push(ts.value.sampleId);
-          } else {
-            needFallback = true;
-            hoistedTexIds.push(ts.value.sampleId);
-          }
+          } else if (is3) needFb3 = true; else needFb2 = true;
+          hoistedTexIds.push(ts.value.sampleId);
         }
-        if (needFallback) {
-          sLines.push(isWgsl
-            ? `  let _g4_base_ddx : ${v2T} = ${ddxFn}(inp.uv);`
-            : `  ${v2T} _g4_base_ddx = ${ddxFn}(inp.uv);`);
-          sLines.push(isWgsl
-            ? `  let _g4_base_ddy : ${v2T} = ${ddyFn}(inp.uv);`
-            : `  ${v2T} _g4_base_ddy = ${ddyFn}(inp.uv);`);
-        }
+        if (needFb2) { emitDeriv('_g4_base_ddx', v2T, `${ddxFn}(inp.uv)`); emitDeriv('_g4_base_ddy', v2T, `${ddyFn}(inp.uv)`); }
+        if (needFb3) { emitDeriv('_g4_base_ddx3', v3T, `${ddxFn}(inp.pos)`); emitDeriv('_g4_base_ddy3', v3T, `${ddyFn}(inp.pos)`); }
       }
 
       emitBlockTarget(scope.rootBlock, target, '  ', sLines, sCtx, false);
-      if (isWgsl) {
-        sLines.push('  var outSurf : G4SurfaceOut;');
-      } else {
-        sLines.push('  G4SurfaceOut outSurf;');
-      }
+      sLines.push(isWgsl ? '  var outSurf : G4SurfaceOut;' : '  G4SurfaceOut outSurf;');
       for (const [name, chExpr] of Object.entries(surfaceChannels)) {
-        const res = emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false);
-        sLines.push(`  outSurf.${name} = ${res.valRef};`);
+        sLines.push(`  outSurf.${name} = ${emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false).valRef};`);
       }
       sLines.push('  return outSurf;');
-
-      if (isWgsl) {
-        const paramsSurf = hasUniforms ? 'inp : G4FieldVertexIn, u : G4FieldUniforms' : 'inp : G4FieldVertexIn';
-        sections.push(`fn g4_eval_surface(${paramsSurf}) -> G4SurfaceOut {\n${sLines.join('\n')}\n}`);
-      } else {
-        const paramsSurf = hasUniforms ? 'G4FieldVertexIn inp, G4FieldUniforms u' : 'G4FieldVertexIn inp';
-        sections.push(`G4SurfaceOut g4_eval_surface(${paramsSurf}) {\n${sLines.join('\n')}\n}`);
-      }
+      sections.push(`${isWgsl ? 'fn ' : 'G4SurfaceOut '}g4_eval_surface(${pMain})${isWgsl ? ' -> G4SurfaceOut' : ''} {\n${sLines.join('\n')}\n}`);
     }
 
     return {
@@ -2237,11 +1608,12 @@ export function compileVertexField(builderFn, opts = {}) {
     return out;
   };
 
-  const texturesUsed = Array.from(new Set(allTexSamples.map((n) => `${n.value.texture}:${n.value.sampler}`)))
-    .map((s) => {
-      const [texture, sampler] = s.split(':');
-      return { texture, sampler };
-    });
+  const texMap = new Map();
+  for (const n of allTexSamples) {
+    const k = `${n.value.texture}:${n.value.sampler}`;
+    if (!texMap.has(k)) texMap.set(k, { texture: n.value.texture, sampler: n.value.sampler, ...(n.value.dimension !== '2d' ? { dimension: n.value.dimension } : {}) });
+  }
+  const texturesUsed = Array.from(texMap.values());
 
   return {
     hasVertexStage: hasPositionOffset || hasExplicitNormal,

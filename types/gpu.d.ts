@@ -56,8 +56,9 @@ export interface HdriEnvironment {
 /** Casts shadows into the two sun shadow maps. Group 0 holds the frame, group 1 your own resources. */
 export interface CustomShadowPassDesc extends CustomPipelineDesc {
   id: string;
-  /** Entry points: `vs_shadow`, and no fragment shader unless `fragmentEntry` is given. */
-  wgsl: string;
+  /** Entry points: `vs_shadow`, and no fragment shader unless `fragmentEntry` is given (optional when `pipeline` is supplied). */
+  wgsl?: string;
+  pipeline?: GPURenderPipeline | null;
   createResources?: (ctx: CustomPassContext) => CustomPassResources;
   draw?: (pass: GPURenderPassEncoder, ctx: CustomRenderPassDrawContext & {
     cascadeIndex: 0 | 1;
@@ -73,7 +74,9 @@ export interface CustomPassHandle<Kind extends string, Desc, Pipeline> {
   kind: Kind;
   desc: Desc;
   pipeline: Pipeline;
+  directPipeline?: Pipeline | null;
   bindGroupLayout: GPUBindGroupLayout | null;
+  directBindGroupLayout?: GPUBindGroupLayout | null;
   broken: boolean;
   /** What `createResources()` returned. */
   resources: Record<string, any>;
@@ -156,7 +159,9 @@ export interface CustomPassContext {
   device: GPUDevice;
   queue: GPUQueue;
   pipeline: GPUComputePipeline | GPURenderPipeline;
+  directPipeline?: GPURenderPipeline | null;
   bindGroupLayout: GPUBindGroupLayout | null;
+  directBindGroupLayout?: GPUBindGroupLayout | null;
   frameUniformBuffer: GPUBuffer;
   mainSceneBindGroupLayout: GPUBindGroupLayout;
   mainSceneBindGroup: GPUBindGroup | null;
@@ -212,6 +217,7 @@ export type CustomComputePassStage = 'preShadow' | 'preOpaque' | 'postOpaque' | 
 export interface CustomComputePassDesc {
   id: string;
   wgsl?: string;
+  pipeline?: GPUComputePipeline | null;
   entryPoint?: string;
   stage?: CustomComputePassStage;
   needsOpaqueColor?: boolean;
@@ -236,6 +242,7 @@ export type CustomRenderPassStage = 'postOpaque' | 'transparent' | 'postProcess'
 
 export interface CustomRenderPassDrawContext extends CustomPassUpdateContext {
   pipeline: GPURenderPipeline | null;
+  isDirect?: boolean;
 }
 
 /** The parts of a pipeline that a pass may set. */
@@ -251,8 +258,12 @@ export interface CustomPipelineDesc {
 
 export interface CustomRenderPassDesc extends CustomPipelineDesc {
   id: string;
-  /** Entry points: `vs_main` and `fs_main` (optional when `execute` is provided for `'postProcess'` passes). */
+  /** Entry points: `vs_main` and `fs_main` (optional when `pipeline` or `execute` is provided). */
   wgsl?: string;
+  pipeline?: GPURenderPipeline | null;
+  directPipeline?: GPURenderPipeline | null;
+  directWgsl?: string;
+  directFragmentEntry?: string;
   stage?: CustomRenderPassStage;
   needsOpaqueColor?: boolean;
   needsDepth?: boolean;
@@ -707,6 +718,8 @@ export declare class WebGpuCinemaRenderer {
   /** Resolves when the shaders are compiled. Pictures can arrive later, see `whenTexturesReady`. Nothing carries over from the last scene. */
   setScene(scene: RenderSceneInput | readonly RenderObjectInput[] | MeshData | null): Promise<unknown>;
   whenTexturesReady(): Promise<void>;
+  /** Wait until material textures, HDRI/HDR targets, and all async GPU pipelines finish compiling. */
+  whenReady(): Promise<void>;
   whenHdriReady(): Promise<HdriEnvironment | null>;
   /** What could not be loaded since the last `setScene()`. */
   getLoadErrors(): GpuLoadError[];

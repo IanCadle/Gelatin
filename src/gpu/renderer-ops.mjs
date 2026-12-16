@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
-import { clamp, mat4 } from '../core/index.mjs';
+import { clamp, mat4, warnOnce } from '../core/index.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
 
@@ -7,6 +7,66 @@ export const RTT_MIP_WGSL = `@group(0)@binding(0)var srcTex:texture_2d<f32>;@gro
 struct MOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @vertex fn vs_mip(@builtin(vertex_index)v:u32)->MOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
 @fragment fn fs_mip(i:MOut)->@location(0)vec4f{return textureSampleLevel(srcTex,srcSmp,i.uv,0.0);}`;
+
+/** Tiny inline 1x1 black HDRI fallback so minimal 1-ball scenes never fetch hdri.mjs. */
+export function makeInlineHdriFallback(device) {
+  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+  const zero = new Uint16Array(4);
+  const mk = () => {
+    const t = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
+    device.queue.writeTexture({ texture: t }, zero, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
+    return t;
+  };
+  const envTex = mk(), irrTex = mk();
+  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge' });
+  return {
+    envTex, envView: envTex.createView(), irrTex, irrView: irrTex.createView(), sampler,
+    width: 1, height: 1, mipCount: 1, isActive: false,
+    destroy() { try { envTex.destroy(); } catch { /* gone */ } try { irrTex.destroy(); } catch { /* gone */ } },
+  };
+}
+
+export function getFrameGraphTargetsOp(r) {
+  const rt = r._rt, msaa1 = r._settings.msaa === 1;
+  let normalView = rt.nv ?? null, motionView = rt.mvv ?? null;
+  for (const p of r._visProviders.values()) {
+    if (!normalView && p.getNormalView) normalView = p.getNormalView() ?? null;
+    if (!motionView && p.getMotionView) motionView = p.getMotionView() ?? null;
+  }
+  const directSwap = Boolean(r._currentSwapView);
+  return {
+    width: r.width, height: r.height, msaa: r._settings.msaa, swapFormat: r.swapFormat,
+    isDirectSwapchain: directSwap, swapView: r._currentSwapView, clearDepthFirst: Boolean(r._visClearDepthFirst),
+    colorTexture: rt.h ?? null, colorView: r._currentSwapView ?? rt.hv ?? null,
+    opaqueColorTexture: rt.oc ?? null, opaqueColorView: rt.ocv ?? null,
+    depthTexture: rt.d ?? null, depthView: rt.dv ?? null,
+    resolvedDepthTexture: rt.od ?? (msaa1 ? rt.d ?? null : null),
+    resolvedDepthView: rt.odv ?? (msaa1 ? rt.dv ?? null : null),
+    motionTexture: rt.mv ?? null, motionView,
+    normalTexture: rt.n ?? null, normalView,
+    reactiveTexture: rt.rx ?? null, reactiveView: rt.rxv ?? null,
+    frameUniformBuffer: r._frameBuffer ?? null,
+    mainSceneBindGroupLayout: r._pipes?.layouts.mainScene ?? null,
+    mainSceneBindGroup: r._bg.mainScene ?? null,
+    prevViewProj: r._prevViewProj ?? r._steadyViewProj, viewProj: r._steadyViewProj,
+    hasValidPrevDepth: r.hasValidPrevDepth(),
+  };
+}
+
+export function rebuildForMsaaOp(r, nextMsaa, kinds) {
+  if (r._settings.msaa === nextMsaa) return;
+  r._settings.msaa = nextMsaa;
+  if (!r.device || r.deviceLost || r.disposed) return;
+  const w = r.width, h = r.height;
+  r._destroyCaches();
+  r._pipes = r._makePipes(r._pipes?.layouts ?? null);
+  r._freeTargets(); r.width = r.height = 0; r.resize(w, h);
+  if (r._world) {
+    r._world.layouts = r._pipes.layouts; r._pipes.traits = r._world.traits;
+    r._pipes.simpleFlags = r._computeSimpleFlags(r._world); r._world.regroup();
+  }
+  for (const kind of kinds) for (const { desc } of [...r._passes[kind].values()]) r._addPass(kind, desc);
+}
 
 /** Build rich G3 PassContext with lazily resolved HDR/opaque/depth/velocity views. */
 export function makePassCtx(r, baseCtx, extra = null) {
@@ -286,8 +346,8 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   if (!r.initialized && !r._world && !r.deviceLost) throw new Error(`[Gelatin] ${name} before init`);
   if (r.initialized) r._ensureWorld();
   const desc = typeof idOrDesc === 'string' ? { ...opts, id: idOrDesc } : idOrDesc, d = r.device, l = r._pipes?.layouts;
-  const hasExec = typeof desc?.execute === 'function';
-  if (!desc?.id || (kind !== 'pick' && !desc.wgsl && !hasExec)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
+  const hasExec = typeof desc?.execute === 'function', hasPipe = Boolean(desc?.pipeline);
+  if (!desc?.id || (kind !== 'pick' && !desc.wgsl && !hasExec && !hasPipe)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
   r._dropPass(kind, desc.id);
   if (!l || r.deviceLost) {
     const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
@@ -297,11 +357,11 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   const stage = kind === 'compute'
     ? (['preShadow', 'preOpaque', 'postOpaque', 'postProcess'].includes(desc.stage) ? desc.stage : 'preShadow')
     : (desc.stage === 'transparent' || desc.stage === 'postProcess' ? desc.stage : 'postOpaque');
-  const supportsDirect = kind === 'render' && stage === 'postOpaque' && !hasExec && Boolean(desc.directFragmentEntry || desc.directWgsl);
+  let supportsDirect = kind === 'render' && stage === 'postOpaque' && !hasExec && Boolean(desc.directFragmentEntry || desc.directWgsl || desc.directPipeline);
   if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
   const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
   const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
-  let pipeline = desc.pipeline ?? null, directPipeline = null, directDescribed = null, own = null, module = null, problem = null, described = null;
+  let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
   if (desc.wgsl && !pipeline) {
     d.pushErrorScope?.('validation');
     module = d.createShaderModule({ code: desc.wgsl });
@@ -322,7 +382,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
         ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
       };
       pipeline = d.createRenderPipeline(described);
-      if (supportsDirect) {
+      if (supportsDirect && !directPipeline) {
         const dMod = desc.directWgsl ? d.createShaderModule({ code: desc.directWgsl }) : module;
         directDescribed = {
           ...described,
@@ -330,20 +390,35 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
           fragment: { module: dMod, entryPoint: desc.directFragmentEntry ?? fragment, targets: [{ format: r.swapFormat, blend }] },
         };
         directPipeline = d.createRenderPipeline(directDescribed);
+        autoDirectConflict = layout === 'auto' && (/@group\s*\(\s*\d+\s*\)/.test(desc.wgsl) || Boolean(desc.directWgsl && /@group\s*\(\s*\d+\s*\)/.test(desc.directWgsl)));
       }
     }
     if (!own) try { own = pipeline.getBindGroupLayout(first ? 1 : 0); } catch { own = null; }
+    directOwn = own;
+    if (directPipeline && layout === 'auto') try { directOwn = directPipeline.getBindGroupLayout(first ? 1 : 0); } catch { directOwn = null; }
     problem = shaderProblem(d, module);
+  } else {
+    if (pipeline) try { own = pipeline.getBindGroupLayout?.(first ? 1 : 0) ?? null; } catch { own = null; }
+    if (directPipeline) try { directOwn = directPipeline.getBindGroupLayout?.(first ? 1 : 0) ?? null; } catch { directOwn = null; }
+  }
+  let readDirectLayout = false;
+  const resCtx = {
+    device: d, queue: d.queue, pipeline, directPipeline, bindGroupLayout: own, frameUniformBuffer: r._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
+    mainSceneBindGroup: r._bg.mainScene, msaa: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa, renderer: r,
+    get directBindGroupLayout() { readDirectLayout = true; return directOwn; },
+  };
+  const resources = desc.createResources?.(resCtx) ?? {};
+  if (autoDirectConflict && !readDirectLayout && !resources.directBindGroup) {
+    warnOnce(`addRenderPass("${desc.id}"): directFragmentEntry with layout:'auto' builds separate bind-group layouts; pass bindGroupLayoutEntries or read ctx.directBindGroupLayout. Falling back to HDR pass.`);
+    supportsDirect = false;
+    r._ensureOptionalTargets(true);
   }
   const entry = {
-    id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
+    id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
     needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity), execute: hasExec ? desc.execute : null,
     includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
     updateUniforms: desc.updateUniforms ?? null, beforeDispatch: desc.beforeDispatch ?? null, shouldDispatch: desc.shouldDispatch ?? null, dispatch: desc.dispatch ?? null, draw: desc.draw ?? null, resolvePick: desc.resolvePick ?? null,
-    resources: desc.createResources?.({
-      device: d, queue: d.queue, pipeline, bindGroupLayout: own, frameUniformBuffer: r._frameBuffer, mainSceneBindGroupLayout: l.mainScene,
-      mainSceneBindGroup: r._bg.mainScene, msaa: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa, renderer: r,
-    }) ?? {},
+    resources,
   };
   if (entry.needsVelocity) r.requestMotionVectors(true);
   if (entry.needsDepth) r.requestDepthResolve(true);
@@ -452,14 +527,17 @@ export async function runReadScatter(r, world) {
   if (!world?.scatter?.length || r._readingBack || !r.device || r.deviceLost) return;
   r._readingBack = true;
   try {
-    const enc = r.device.createCommandEncoder();
-    for (const c of world.scatter) enc.copyBufferToBuffer(c.draw, 0, c.readback, 0, 20);
-    r.device.queue.submit([enc.finish()]);
-    let culled = 0;
-    await Promise.all(world.scatter.map(async (s) => {
-      try { await s.readback.mapAsync(GPUMapMode.READ); } catch { return; /* scene replaced or device lost */ }
-      s.visible = new Uint32Array(s.readback.getMappedRange(0, 20))[1]; s.readback.unmap(); culled += Math.max(0, s.count - s.visible);
-    }));
+    const active = world.scatter.filter((c) => !c.hidden);
+    let culled = world.scatter.reduce((sum, s) => (s.hidden ? ((s.visible = 0), sum + s.count) : sum), 0);
+    if (active.length) {
+      const enc = r.device.createCommandEncoder();
+      for (const c of active) enc.copyBufferToBuffer(c.draw, 0, c.readback, 0, 20);
+      r.device.queue.submit([enc.finish()]);
+      await Promise.all(active.map(async (s) => {
+        try { await s.readback.mapAsync(GPUMapMode.READ); } catch { return; /* scene replaced or device lost */ }
+        s.visible = new Uint32Array(s.readback.getMappedRange(0, 20))[1]; s.readback.unmap(); culled += Math.max(0, s.count - s.visible);
+      }));
+    }
     if (world === r._world) r._counts.culledInstances = culled;
   } finally { r._readingBack = false; }
 }
@@ -631,32 +709,34 @@ export async function openGpuDevice(r, r1Features) {
 }
 
 export async function runWhenLoaded(r) {
-  if (!r._world || !r._pipes || r.deviceLost) return;
-  for (let pass = 0; pass < 4; pass++) {
+  if (!r._pipes || r.deviceLost) return;
+  if (!r._world) { await r._pipes.idle(); return; }
+  for (let pass = 0; pass < 6; pass++) {
     const t0 = r._textures;
     await r._sync();
     if (r.disposed || r.deviceLost) return;
     await t0.ready;
     if (r.disposed || r.deviceLost) return;
-    if (r._textures !== t0 || r._world.texturesDirty || r._world.waits.size) continue;
+    await r._hdrReady;
+    if (r.disposed || r.deviceLost) return;
+    await r._hdriReady;
+    if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
+    r._world.traits |= r._computeSceneTraits(r._world);
+    if (r._pipes.traits !== r._world.traits) {
+      r._pipes.traits = r._world.traits;
+      r._invalidateBundles();
+      const active = r._activeTrimPipes();
+      if (active.length) await r._pipes.ensureTrimmed(active, r._world.traits);
+    }
+    if (r._wantHdr()) {
+      const hdrTrim = r._activeTrimPipes(true);
+      if (hdrTrim.length) await r._pipes.ensureTrimmed(hdrTrim, r._world.traits);
+    }
+    await r._pipes.idle();
+    if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
+    if (r._textures !== t0 || r._world.texturesDirty || r._world.listsDirty || r._world.waits.size || r._pipes.building.size) continue;
     break;
   }
-  if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
-  await r._hdrReady;
-  if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
-  r._world.traits |= r._computeSceneTraits(r._world);
-  if (r._pipes.traits !== r._world.traits) {
-    r._pipes.traits = r._world.traits;
-    r._invalidateBundles();
-    const active = r._activeTrimPipes();
-    if (active.length) await r._pipes.ensureTrimmed(active, r._world.traits);
-  }
-  if (r._wantHdr()) {
-    const hdrTrim = r._activeTrimPipes(true);
-    if (hdrTrim.length) await r._pipes.ensureTrimmed(hdrTrim, r._world.traits);
-  }
-  await r._pipes.idle();
-  if (!r.disposed && !r.deviceLost) r._sync();
 }
 
 const EXT_LABELS = {

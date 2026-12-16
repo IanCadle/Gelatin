@@ -743,10 +743,12 @@ function hashWgslStr(s) {
 
 function buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys) {
   const hasU = compiledVtx.usedUniforms.length > 0;
+  const hasVCol = compiledVtx.usedInputs.includes('vertexColor');
   const has = (k) => surfaceKeys.has(k);
+  const inputStruct = hasVCol ? FIELD_INPUT_STRUCT_WGSL.replace('};', '  vCol: vec4<f32>,\n};') : FIELD_INPUT_STRUCT_WGSL;
   const parts = [
     compiledVtx.wgsl.trim(),
-    FIELD_INPUT_STRUCT_WGSL,
+    inputStruct,
     `struct G4MaterialOut {\n  color: vec3<f32>,\n  roughness: f32,\n  metallic: f32,\n  height: f32,\n  clearcoat: f32,\n  emissive: vec3<f32>,\n};`,
   ];
   if (hasU) {
@@ -757,7 +759,7 @@ function buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys) {
     const call = hasU ? 'g4_eval_surface(vin, u)' : 'g4_eval_surface(vin)';
     parts.push(
       `fn g4_eval_material(${params}) -> G4MaterialOut {\n` +
-      `  let vin = G4FieldVertexIn(inp.pos, inp.normal, vec4<f32>(1.0, 0.0, 0.0, 1.0), inp.uv, inp.time, inp.time, 0.0, vec4<f32>(1.0));\n` +
+      `  let vin = G4FieldVertexIn(inp.pos, inp.normal, vec4<f32>(1.0, 0.0, 0.0, 1.0), inp.uv, inp.time, inp.time, 0.0, ${hasVCol ? 'inp.vCol' : 'vec4<f32>(1.0)'});\n` +
       `  let s = ${call};\n` +
       `  return G4MaterialOut(\n` +
       `    ${has('color') ? 's.color' : 'vec3<f32>(0.8, 0.8, 0.8)'},\n` +
@@ -792,13 +794,16 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   if (typeof builderFn === 'function') {
     const built = createVertexFieldContext(opts);
     raw = builderFn(built.ctx);
+    const hasVInput = (e) => e instanceof Expr && (e.op === 'vinput' || e.args.some(hasVInput));
     const hasVertexOrControl = Boolean(
       built.scope.rootBlock.statements.length > 0 ||
+      built.scope.texSampleCounter > 0 ||
       (raw && typeof raw === 'object' && (
         raw.positionOffset != null ||
         raw.vertexNormal != null ||
         raw.maxDisplacement != null ||
-        raw.displacementSpace != null
+        raw.displacementSpace != null ||
+        Object.values(raw).some(hasVInput)
       ))
     );
     if (hasVertexOrControl) vtxPreBuilt = { ...built, rawOut: raw };
@@ -835,164 +840,70 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const extTex = normalizeDefineTextures(opts.textures);
   const extTexSig = extTex ? Object.entries(extTex).map(([k, v]) => `${k}:${v.dimension}:${v.sampleType}:${v.samplerName ?? ''}`).join('|') : '';
 
+  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2] };
+  let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
-    const compiledVtx = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
-    const surfSample = compiledVtx.evalSurfaceCpu({
-      pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0,
-      curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2],
-    });
-    const surfaceKeys = new Set(Object.keys(surfSample));
-    const sampleColor = Array.isArray(surfSample.color) ? surfSample.color : [0.8, 0.8, 0.8];
-    const sampleRoughness = typeof surfSample.roughness === 'number' ? surfSample.roughness : 0.5;
-    const sampleMetallic = typeof surfSample.metallic === 'number' ? surfSample.metallic : 0;
-    const sampleHeight = typeof surfSample.height === 'number' ? surfSample.height : 0;
-    const sampleClearcoat = typeof surfSample.clearcoat === 'number' ? surfSample.clearcoat : 0;
-    const sampleEmissive = Array.isArray(surfSample.emissive) ? surfSample.emissive : [0, 0, 0];
-
-    const uniformDefaults = {};
-    for (const u of compiledVtx.usedUniforms) {
-      uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
-    }
-    const uniformLayout = layoutFieldUniformsStd140(compiledVtx.usedUniforms);
-    const settings = {};
-    for (const key of SETTING_KEYS) {
-      let value = opts[key] ?? raw[key];
-      if (value instanceof Expr && key in surfSample) value = unit(surfSample[key]);
-      if (value != null) settings[key] = value;
-    }
-    const wgslMat = buildControlFlowMaterialWgsl(compiledVtx, surfaceKeys);
-    const hash = hashWgslStr(wgslMat + compiledVtx.wgslVertex + extTexSig);
-    const isDynamic = compiledVtx.usesTime || compiledVtx.usedUniforms.length > 0;
-    const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => surfaceKeys.has(ch));
-
-    return {
-      kind: 'MaterialDesc',
-      ...settings,
-      id,
-      name,
-      color: sampleColor.map(unit),
-      roughness: unit(sampleRoughness),
-      metallic: unit(sampleMetallic),
-      height: sampleHeight,
-      clearcoat: unit(sampleClearcoat),
-      emissive: sampleEmissive.map((v) => Math.max(0, v)),
-      uniforms: uniformDefaults,
-      isDynamic,
-      estimatedCost: 1,
-      sourceTag: matSourceTag,
-      hash,
-      fieldGraph: {
-        ast: null,
-        wgsl: wgslMat,
-        wgslVertex: compiledVtx.wgslVertex,
-        wgslVertexModule: compiledVtx.wgsl,
-        glsl: compiledVtx.glsl,
-        cpu: compiledVtx.evalSurfaceCpu,
-        uniforms: compiledVtx.usedUniforms,
-        uniformLayout,
-        hasAnalyticalHeightGrad: false,
-        heightGradFn: null,
-        extendedChannels,
-        hasVertexStage: compiledVtx.hasVertexStage,
-        hasSurfaceStage: compiledVtx.hasSurfaceStage,
-        hasControlFlow: compiledVtx.hasControlFlow,
-        displacementSpace: compiledVtx.displacementSpace,
-        maxDisplacement: compiledVtx.maxDisplacement,
-        maxDisplacementSource: compiledVtx.maxDisplacementSource,
-        autoDerivedNormal: compiledVtx.autoDerivedNormal,
-        usesAnalyticalAd: compiledVtx.usesAnalyticalAd,
-        evalVertexCpu: compiledVtx.evalVertexCpu,
-        evalSurfaceCpu: compiledVtx.evalSurfaceCpu,
-        vertexCompiled: compiledVtx,
-        texturesUsed: compiledVtx.texturesUsed,
-        ...(extTex ? { textures: extTex } : null),
-        hoistedNonUniformTextureIds: compiledVtx.hoistedNonUniformTextureIds,
-        diagnostics: compiledVtx.diagnostics,
-        isDynamic,
-        estimatedCost: 1,
-        hoistCandidates: [],
-        sourceTags: [],
-        optimizationReport: null,
-        usedInputs: compiledVtx.usedInputs,
-        usedHelpers: [],
-        hash,
-      },
+    const cv = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
+    const ss = cv.evalSurfaceCpu(sampleIn), sKeys = new Set(Object.keys(ss));
+    sample = {
+      ...ss,
+      color: Array.isArray(ss.color) ? ss.color : [0.8, 0.8, 0.8],
+      roughness: typeof ss.roughness === 'number' ? ss.roughness : 0.5,
+      metallic: typeof ss.metallic === 'number' ? ss.metallic : 0,
+      height: typeof ss.height === 'number' ? ss.height : 0,
+      clearcoat: typeof ss.clearcoat === 'number' ? ss.clearcoat : 0,
+      emissive: Array.isArray(ss.emissive) ? ss.emissive : [0, 0, 0],
+    };
+    usedUniforms = cv.usedUniforms;
+    const wgslMat = buildControlFlowMaterialWgsl(cv, sKeys);
+    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig);
+    isDynamic = cv.usesTime || usedUniforms.length > 0;
+    estimatedCost = 1;
+    fg = {
+      ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: cv.glsl, cpu: cv.evalSurfaceCpu,
+      uniforms: usedUniforms, uniformLayout: layoutFieldUniformsStd140(usedUniforms), hasAnalyticalHeightGrad: false, heightGradFn: null,
+      extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => sKeys.has(ch)),
+      hasVertexStage: cv.hasVertexStage, hasSurfaceStage: cv.hasSurfaceStage, hasControlFlow: cv.hasControlFlow,
+      displacementSpace: cv.displacementSpace, maxDisplacement: cv.maxDisplacement, maxDisplacementSource: cv.maxDisplacementSource,
+      autoDerivedNormal: cv.autoDerivedNormal, usesAnalyticalAd: cv.usesAnalyticalAd, evalVertexCpu: cv.evalVertexCpu, evalSurfaceCpu: cv.evalSurfaceCpu,
+      vertexCompiled: cv, texturesUsed: cv.texturesUsed, hoistedNonUniformTextureIds: cv.hoistedNonUniformTextureIds, diagnostics: cv.diagnostics,
+      hoistCandidates: [], sourceTags: [], optimizationReport: null, usedInputs: cv.usedInputs, usedHelpers: [],
+    };
+  } else {
+    const channels = normalizeMaterialChannels(raw);
+    const graph = analyzeFieldGraph(channels, opts);
+    const compiled = compileField(channels, { ...opts, fnName: opts.fnName ?? 'g4_eval_material' });
+    // Sample representative PBR defaults via CSP-safe AST interpreter (avoids eager `new Function` under strict CSP)
+    sample = evalGraphCpu(graph, sampleIn);
+    usedUniforms = compiled.uniforms;
+    isDynamic = compiled.isDynamic;
+    estimatedCost = compiled.estimatedCost;
+    hash = extTexSig ? hashWgslStr(compiled.hash + extTexSig) : compiled.hash;
+    fg = {
+      ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu,
+      uniforms: usedUniforms, uniformLayout: compiled.uniformLayout,
+      hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad, heightGradFn: compiled.heightGradFn,
+      extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => Object.hasOwn(channels, ch)),
+      hoistCandidates: compiled.hoistCandidates, sourceTags: compiled.sourceTags, optimizationReport: compiled.optimizationReport,
+      usedInputs: compiled.usedInputs, usedHelpers: compiled.usedHelpers,
     };
   }
 
-  const channels = normalizeMaterialChannels(raw);
-  const graph = analyzeFieldGraph(channels, opts);
-  const compiled = compileField(channels, {
-    ...opts,
-    fnName: opts.fnName ?? 'g4_eval_material',
-  });
-
-  // Sample representative PBR defaults via CSP-safe AST interpreter (avoids eager `new Function` under strict CSP)
-  const sample = evalGraphCpu(graph, {
-    pos: [0, 0, 0],
-    normal: [0, 1, 0],
-    uv: [0.5, 0.5],
-    time: 0,
-    curvature: 0,
-    cavity: 1,
-    thickness: 1,
-    viewDir: [0, 0, 1],
-    cameraPos: [0, 0, 2],
-  });
-
   const uniformDefaults = {};
-  for (const u of compiled.uniforms) {
-    uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
-  }
-
+  for (const u of usedUniforms) uniformDefaults[u.name] = Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue;
   const settings = {};
   for (const key of SETTING_KEYS) {
     let value = opts[key] ?? raw[key];
-    if (value instanceof Expr && key in sample) {
-      value = unit(sample[key]);
-    }
+    if (value instanceof Expr && key in sample) value = unit(sample[key]);
     if (value != null) settings[key] = value;
   }
 
-  const extendedChannels = Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => Object.hasOwn(channels, ch));
-  const finalHash = extTexSig ? hashWgslStr(compiled.hash + extTexSig) : compiled.hash;
-
   return {
-    kind: 'MaterialDesc',
-    ...settings,
-    id,
-    name,
+    kind: 'MaterialDesc', ...settings, id, name,
     // One sample of the graph, for whatever needs a plain colour (linting, picking a draw order, baking).
-    color: sample.color.map(unit),
-    roughness: unit(sample.roughness),
-    metallic: unit(sample.metallic),
-    height: sample.height,
-    clearcoat: unit(sample.clearcoat),
-    emissive: sample.emissive.map((v) => Math.max(0, v)),
-    uniforms: uniformDefaults,
-    isDynamic: compiled.isDynamic,
-    estimatedCost: compiled.estimatedCost,
-    sourceTag: matSourceTag,
-    hash: finalHash,
-    fieldGraph: {
-      ast: channels,
-      wgsl: compiled.wgsl,
-      glsl: compiled.glsl,
-      cpu: compiled.cpu,
-      uniforms: compiled.uniforms,
-      uniformLayout: compiled.uniformLayout,
-      hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad,
-      heightGradFn: compiled.heightGradFn,
-      extendedChannels,
-      ...(extTex ? { textures: extTex } : null),
-      isDynamic: compiled.isDynamic,
-      estimatedCost: compiled.estimatedCost,
-      hoistCandidates: compiled.hoistCandidates,
-      sourceTags: compiled.sourceTags,
-      optimizationReport: compiled.optimizationReport,
-      usedInputs: compiled.usedInputs,
-      usedHelpers: compiled.usedHelpers,
-      hash: finalHash,
-    },
+    color: sample.color.map(unit), roughness: unit(sample.roughness), metallic: unit(sample.metallic),
+    height: sample.height, clearcoat: unit(sample.clearcoat), emissive: sample.emissive.map((v) => Math.max(0, v)),
+    uniforms: uniformDefaults, isDynamic, estimatedCost, sourceTag: matSourceTag, hash,
+    fieldGraph: { ...fg, ...(extTex ? { textures: extTex } : null), isDynamic, estimatedCost, hash },
   };
 }

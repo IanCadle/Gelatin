@@ -52,24 +52,6 @@ function freePass(entry) {
   else destroyAll([...(made?.buffers ?? []), ...(made?.textures ?? [])]);
 }
 
-/** Tiny inline 1x1 black HDRI fallback so minimal 1-ball scenes never fetch hdri.mjs. */
-function makeInlineHdriFallback(device) {
-  const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const zero = new Uint16Array(4);
-  const mk = () => {
-    const t = device.createTexture({ size: [1, 1, 1], format: 'rgba16float', usage });
-    device.queue.writeTexture({ texture: t }, zero, { bytesPerRow: 8, rowsPerImage: 1 }, [1, 1, 1]);
-    return t;
-  };
-  const envTex = mk(), irrTex = mk();
-  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge' });
-  return {
-    envTex, envView: envTex.createView(), irrTex, irrView: irrTex.createView(), sampler,
-    width: 1, height: 1, mipCount: 1, isActive: false,
-    destroy() { try { envTex.destroy(); } catch { /* gone */ } try { irrTex.destroy(); } catch { /* gone */ } },
-  };
-}
-
 /** Exact Float64 `prevViewProj64 * T(currOrigin64 - prevOrigin64)` narrowed to `out` (0.000 px jump across 256 m sectors). */
 function rebasePrevVp(prev64, prevO, currO, out) {
   const dx = currO[0] - prevO[0], dy = currO[1] - prevO[1], dz = currO[2] - prevO[2];
@@ -283,32 +265,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     try { (p.dispose ?? p.destroy)?.(); } catch { /* provider gone */ }
   }
 
-  getFrameGraphTargets() {
-    const rt = this._rt, msaa1 = this._settings.msaa === 1;
-    let normalView = rt.nv ?? null, motionView = rt.mvv ?? null;
-    for (const p of this._visProviders.values()) {
-      if (!normalView && p.getNormalView) normalView = p.getNormalView() ?? null;
-      if (!motionView && p.getMotionView) motionView = p.getMotionView() ?? null;
-    }
-    const directSwap = Boolean(this._currentSwapView);
-    return {
-      width: this.width, height: this.height, msaa: this._settings.msaa, swapFormat: this.swapFormat,
-      isDirectSwapchain: directSwap, swapView: this._currentSwapView, clearDepthFirst: Boolean(this._visClearDepthFirst),
-      colorTexture: rt.h ?? null, colorView: this._currentSwapView ?? rt.hv ?? null,
-      opaqueColorTexture: rt.oc ?? null, opaqueColorView: rt.ocv ?? null,
-      depthTexture: rt.d ?? null, depthView: rt.dv ?? null,
-      resolvedDepthTexture: rt.od ?? (msaa1 ? rt.d ?? null : null),
-      resolvedDepthView: rt.odv ?? (msaa1 ? rt.dv ?? null : null),
-      motionTexture: rt.mv ?? null, motionView,
-      normalTexture: rt.n ?? null, normalView,
-      reactiveTexture: rt.rx ?? null, reactiveView: rt.rxv ?? null,
-      frameUniformBuffer: this._frameBuffer ?? null,
-      mainSceneBindGroupLayout: this._pipes?.layouts.mainScene ?? null,
-      mainSceneBindGroup: this._bg.mainScene ?? null,
-      prevViewProj: this._prevViewProj ?? this._steadyViewProj, viewProj: this._steadyViewProj,
-      hasValidPrevDepth: this.hasValidPrevDepth(),
-    };
-  }
+  getFrameGraphTargets() { return opsMod ? opsMod.getFrameGraphTargetsOp(this) : null; }
 
   _configureCanvas() {
     const d = this.device, alphaMode = this.opts.alphaMode ?? 'opaque';
@@ -529,7 +486,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       ? import('./pbr-baker.mjs').then(({ bakeProceduralMaterialArrays }) => bakeProceduralMaterialArrays(d, wantExtras, { size: this.opts.pbrTexSize, layers: wantLayers }))
       : Promise.resolve(this._makeStubBaker(d));
 
-    this._hdriFallback = makeInlineHdriFallback(d); this._hdri = null;
+    this._hdri = null;
 
     const UNIFORM = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
     const DEPTH = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, smooth = { magFilter: 'linear', minFilter: 'linear' };
@@ -568,6 +525,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     ]);
     this.pbrBaker = baker;
     this._stillWanted();
+    this._hdriFallback = opsMod.makeInlineHdriFallback(d);
     this._pipes = pipes;
     this._textures = this._makeStubTextures(d, baker);
     this.resize(this.width, this.height);
@@ -656,20 +614,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     });
   }
 
-  _rebuildForMsaa(nextMsaa) {
-    if (this._settings.msaa === nextMsaa) return;
-    this._settings.msaa = nextMsaa;
-    if (!this.device || this.deviceLost || this.disposed) return;
-    const w = this.width, h = this.height;
-    this._destroyCaches();
-    this._pipes = this._makePipes(this._pipes?.layouts ?? null);
-    this._freeTargets(); this.width = this.height = 0; this.resize(w, h);
-    if (this._world) {
-      this._world.layouts = this._pipes.layouts; this._pipes.traits = this._world.traits;
-      this._pipes.simpleFlags = this._computeSimpleFlags(this._world); this._world.regroup();
-    }
-    for (const kind of KINDS) for (const { desc } of [...this._passes[kind].values()]) this._addPass(kind, desc);
-  }
+  _rebuildForMsaa(nextMsaa) { opsMod?.rebuildForMsaaOp(this, nextMsaa, KINDS); }
 
   _setPost(name, on) {
     const enabled = Boolean(on);
@@ -789,6 +734,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const direct = this._canUseDirectPath(lists, this._working('render'), {}, null);
     const trimNeed = [direct ? 'skyDirect' : 'sky'];
     const plainNeed = [];
+    const customNeedsDepth = this._depthRequests > 0 || this._working('compute').some((c) => c.needsDepth) || this._working('render').some((c) => c.needsDepth);
     if (direct) {
       for (const it of lists.main) {
         if (/^p(O|C|D)(CW)?$/.test(it.pipe)) trimNeed.push(`${it.pipe}Direct`);
@@ -797,9 +743,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       for (const sc of this._world.scatter) {
         if (DIRECT_SCATTER_RE.test(sc.pipe)) { trimNeed.push(`${sc.pipe}Direct`); plainNeed.push('cull'); }
       }
+      if (s.msaa > 1 && customNeedsDepth) plainNeed.push('dRes');
     } else {
       plainNeed.push('comp');
-      if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
+      if (s.msaa > 1 && (s.ssao || s.ssgi || s.ssr || s.taa || customNeedsDepth || lists.water.length + lists.glass.length + lists.blend.length + (lists.wboit?.length ?? 0) > 0)) plainNeed.push('dRes');
       if (lists.wboit?.length > 0) plainNeed.push('wboitRes');
       if (s.contactShadows) plainNeed.push('ssContact');
       if (s.ssao || s.ssgi) plainNeed.push('sGen', 'sBlr');
@@ -807,7 +754,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (s.taa) plainNeed.push('taa', 'taaComp');
       if (e.bloomStrength > 0.001) plainNeed.push('bCsDn', 'bCsUp');
       if (s.lights.length > MAX_UNIFORM_LIGHTS || (s.msaa <= 1 && lists.main.length >= 24 && this._world.triangles >= 40000)) {
-        for (const it of lists.main) if (ZPRE_MAP[it.pipe]) plainNeed.push(ZPRE_MAP[it.pipe]);
+        for (const it of lists.main) if (!it.sk && !it.uniforms && !it.back && ZPRE_MAP[it.pipe]) plainNeed.push(ZPRE_MAP[it.pipe]);
       }
     }
     const bootWaits = [syncWait, this._pipes.ensureTrimmed([...new Set(trimNeed)], this._world.traits)];
@@ -835,6 +782,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   whenTexturesReady() { return this._recovery ? this._recovery.then(() => this.whenTexturesReady()) : this._loaded(); }
+  whenReady() { return this.whenTexturesReady(); }
   _loaded() { return ops().then((m) => m.runWhenLoaded(this)); }
   getLoadErrors() {
     if (this.initialized) this._sync();
@@ -1161,7 +1109,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       else { f[o] = 0; f[o + 1] = 1; f[o + 2] = 0; f[o + 3] = 0; f[o + 4] = 0; f[o + 5] = 0; f[o + 6] = 0; f[o + 7] = 0.28; }
     }
     if (!isStudio && bgCol) { f[120] = bgCol[0]; f[121] = bgCol[1]; f[122] = bgCol[2]; }
-    f[124] = this._shadowSize; f[125] = clamp(sharpRadius * 0.0018, 0.00012, 0.036); f[126] = 0.00055; f[127] = shadow;
+    f[124] = this._shadowSize; f[125] = e.shadowNormalBias != null ? e.shadowNormalBias : clamp(sharpRadius * 0.0018, 0.00012, 0.036); f[126] = 0.00055; f[127] = shadow;
     if (this._lightsDirty) {
       this._writeLights();
       f.set(this._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
@@ -1194,7 +1142,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
     f.set(sun0, 256); f.set(sun1, 272);
-    f[288] = singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85; f[289] = clamp(wideRadius * 0.002, 0.00015, 0.068); f[290] = 0.00075; f[291] = singleCascade ? 1.0 : sharpRadius * 0.3;
+    f[288] = singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85; f[289] = e.shadowNormalBias != null ? e.shadowNormalBias : clamp(wideRadius * 0.002, 0.00015, 0.068); f[290] = 0.00075; f[291] = singleCascade ? 1.0 : sharpRadius * 0.3;
     f[292] = Number((s.ssao || s.ssgi) && smooth); f[293] = s.ssao ? e.ssaoStrength : 0; f[294] = s.ssgi ? e.ssgiStrength : 0; f[295] = e.ssaoRadius;
     f.set(this._prevViewProj, 296);
     // hdriParams.w: 2 = user HDRI+bg, 1 = user HDRI IBL, 0.5 = dynamic baked sky cubemap + L2 SH, 0 = analytic fallback.
@@ -1300,6 +1248,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const w = this._world;
     let calls = 0;
     for (const s of w.scatter) {
+      if (s.hidden) continue;
       const name = pipeOf(s), p = name && this._pipes.use(name);
       if (!p) continue;
       if (!calls) { pass.setVertexBuffer(0, w.vertexBuffer); pass.setVertexBuffer(1, w.extraBuffer); pass.setIndexBuffer(w.indexBuffer, 'uint32'); }
@@ -1394,15 +1343,17 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (viewport) this._hasDepth = false;
     const rt = this._rt, bg = this._bg, d = this.device, pipes = this._pipes;
 
-    const cull = w.scatter.length > 0 ? pipes.use('cull') : null;
+    const hasScatter = w.scatter.some((sc) => !sc.hidden);
+    const cull = hasScatter ? pipes.use('cull') : null;
     let runScatterCull = false;
     let scatterKey = '';
-    if (w.scatter.length > 0) {
+    if (hasScatter) {
       const svp = this._steadyViewProj;
       scatterKey = `${w.scatterVersion}:${w.scatter.length}:${svp[0].toFixed(4)},${svp[1].toFixed(4)},${svp[2].toFixed(4)},${svp[5].toFixed(4)},${svp[6].toFixed(4)},${svp[9].toFixed(4)},${svp[10].toFixed(4)},${svp[12].toFixed(3)},${svp[13].toFixed(3)},${svp[14].toFixed(3)}:${eye[0].toFixed(3)},${eye[1].toFixed(3)},${eye[2].toFixed(3)}`;
       runScatterCull = !cull || scatterKey !== this._scatterCullKey;
       if (runScatterCull) {
         for (const c of w.scatter) {
+          if (c.hidden) continue;
           this._cullF.set(this._frustum, 0);
           this._cullI[24] = c.count; this._cullI[25] = c.mesh.count; this._cullI[26] = c.mesh.firstIndex; this._cullI[27] = c.mesh.baseVertex;
           this._cullF[28] = eye[0]; this._cullF[29] = eye[1]; this._cullF[30] = eye[2]; this._cullF[31] = c.maxDistance;
@@ -1457,10 +1408,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
     if (runScatterCull) {
-      for (const c of w.scatter) enc.copyBufferToBuffer(c.drawReset, 0, c.draw, 0, 20);
+      for (const c of w.scatter) if (!c.hidden) enc.copyBufferToBuffer(c.drawReset, 0, c.draw, 0, 20);
       if (cull) {
         const p = enc.beginComputePass(); p.setPipeline(cull);
-        for (const c of w.scatter) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
+        for (const c of w.scatter) if (!c.hidden) { p.setBindGroup(0, c.cullGroup); p.dispatchWorkgroups(Math.ceil(c.count / 64), 1, 1); }
         p.end();
         this._scatterCullKey = scatterKey;
       }
@@ -1469,10 +1420,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const wantZPrepass = !direct && lists.main.length > 0 && (
       s.lights.length > MAX_UNIFORM_LIGHTS
       || (s.msaa <= 1 && lists.main.length >= 24 && w.triangles >= 40000 && (Boolean(this._shadowArea) || s.lights.length > 0 || (w.traits & ANISO_COAT_BITS) !== 0))
-    );
-    if (wantZPrepass && !pipes.use('zPreO') && !pipes.building.has('zPreO')) {
+    ) && lists.main.some((it) => it.n && !it.sk && !it.uniforms && !it.back && ZPRE_MAP[it.pipe]);
+    if (wantZPrepass) {
       const zNeed = [];
-      for (const it of lists.main) if (ZPRE_MAP[it.pipe]) zNeed.push(ZPRE_MAP[it.pipe]);
+      for (const it of lists.main) {
+        const zk = it.n && !it.sk && !it.uniforms && !it.back && ZPRE_MAP[it.pipe];
+        if (zk && !pipes.ready.has(zk) && !pipes.building.has(zk)) zNeed.push(zk);
+      }
       if (zNeed.length) pipes.start([...new Set(zNeed)]);
     }
 
@@ -1488,10 +1442,10 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       }
     }
 
-    if (this._shadowArea && this._sunShadowDirty && lists.shadow.length + w.scatter.length + this._working('shadow').length > 0) {
+    if (this._shadowArea && this._sunShadowDirty && (lists.shadow.length + this._working('shadow').length > 0 || w.scatter.some((sc) => !sc.hidden && sc.castShadow))) {
       const sunCount = Math.min(this._sunSlices.length, Math.max(1, this._activeSunCascades));
       for (let k = 0; k < sunCount; k++) calls += this._drawShadow(enc, k, this._sunSlices[k], ctx);
-      const allReady = lists.shadow.every((it) => Boolean(pipes.use(it.pipe))) && w.scatter.every((sc) => !sc.shadow || Boolean(pipes.use(sc.shadow)));
+      const allReady = lists.shadow.every((it) => Boolean(pipes.use(it.pipe))) && w.scatter.every((sc) => sc.hidden || !sc.shadow || Boolean(pipes.use(sc.shadow)));
       if (allReady && !this._aside) {
         this._lastSunMat0.set(this._sunMatrices[0]);
         this._lastSunMat1.set(this._sunMatrices[1]);
@@ -1518,7 +1472,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         const tag = isDirect && c.directDescribed ? `passD ${c.serial}` : `pass ${c.serial}`;
         pass.setPipeline(c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP);
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
-        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources }) : { ...ctx, pipeline: baseP, resources: c.resources }); n++;
+        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources, isDirect }) : { ...ctx, pipeline: baseP, resources: c.resources, isDirect }); n++;
       }
       return n;
     };

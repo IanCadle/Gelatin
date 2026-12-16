@@ -472,6 +472,8 @@ export interface EnvironmentInput {
   shadowStrength?: number;
   /** Metres; 0 fits the shadows to what the camera sees. */
   shadowRange?: number;
+  /** Optional world-space sun shadow normal bias override in metres; `null` uses the adaptive cascade formula. */
+  shadowNormalBias?: number | null;
   ssaoStrength?: number;
   ssaoRadius?: number;
   ssgiStrength?: number;
@@ -486,13 +488,14 @@ export interface EnvironmentInput {
 }
 
 /** What `normalizeEnvironment` returns: a value for every setting. Itself valid input. */
-export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'backgroundColor' | 'windDir' | 'softboxes'>> {
+export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'backgroundColor' | 'windDir' | 'softboxes' | 'shadowNormalBias'>> {
   sunDir: Vec3;
   sunColor: Vec3;
   skyZenith: Vec3;
   skyHorizon: Vec3;
   groundColor: Vec3;
   backgroundColor: Vec3 | null;
+  shadowNormalBias: number | null;
   windDir: Vec2;
   softboxes: Array<{ dir: Vec3; color: Vec3; intensity: number; width: number }>;
 }
@@ -808,6 +811,19 @@ export interface GelatinScene {
 
 /**
  * Create a scene. `environment` is a preset name or settings; null leaves the choice to the viewer.
- * `materials` is an optional ready list whose positions are kept, for loaders whose meshes already refer to them by index.
+ * Optional `opts` merges environment overrides (`bloomStrength`, `sunIntensity`, etc.), `materials`, `style`, `lights`, and top-level fields.
  */
-export declare function createScene(environment?: EnvironmentInput | PresetName | null, opts?: { materials?: readonly MaterialInput[] }): GelatinScene;
+export declare function createScene(
+  environment?: EnvironmentInput | PresetName | null,
+  opts?: EnvironmentInput & {
+    environment?: EnvironmentInput | PresetName | null;
+    materials?: readonly MaterialInput[];
+    style?: SceneStyleInput;
+    lights?: readonly LightDesc[];
+    skins?: readonly RenderSkinInput[];
+    giVolumes?: readonly GiVolumeDesc[];
+    decals?: readonly DecalDesc[];
+    areaLights?: readonly AreaLightDesc[];
+    [key: string]: unknown;
+  },
+): GelatinScene;

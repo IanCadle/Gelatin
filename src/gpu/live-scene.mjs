@@ -408,26 +408,21 @@ export class LiveScene {
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
+  growShadowBox(x0, y0, z0, x1, y1, z1) {
+    this.shadowVersion++;
+    if (this.boundsDirty) return;
+    const box = this.box;
+    if (!box || this.records.size < 64) { this.boundsDirty = true; return; }
+    const lo = box.lo, hi = box.hi;
+    if (x0 < lo[0]) lo[0] = x0 - 0.5; if (y0 < lo[1]) lo[1] = y0 - 0.5; if (z0 < lo[2]) lo[2] = z0 - 0.5;
+    if (x1 > hi[0]) hi[0] = x1 + 0.5; if (y1 > hi[1]) hi[1] = y1 + 0.5; if (z1 > hi[2]) hi[2] = z1 + 0.5;
+  }
+
   move(r, tm) {
     if (!tm || typeof tm !== 'object') return refuse(`The transform of "${r.id}" needs { pos, rot, quat, scale } or 16 numbers.`);
     if (moveRecordFast(r, tm)) {
       this.movedFast(r);
-      if (r.visible && r.castShadow) {
-        this.shadowVersion++;
-        if (!this.boundsDirty) {
-          const box = this.box;
-          if (!box || this.records.size < 64) this.boundsDirty = true;
-          else {
-            const c = r.center, q = r.radius, lo = box.lo, hi = box.hi;
-            if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
-            if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
-            if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
-            if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
-            if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
-            if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
-          }
-        }
-      }
+      if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
       return true;
     }
     const was = r.mirrored;
@@ -441,22 +436,7 @@ export class LiveScene {
   movePosOnly(r, x, y, z) {
     if (!moveRecordPosOnly(r, x, y, z)) return refuse(`The transform of "${r.id}" needs finite [x, y, z] numbers.`);
     this.movedFast(r);
-    if (r.visible && r.castShadow) {
-      this.shadowVersion++;
-      if (!this.boundsDirty) {
-        const box = this.box;
-        if (!box || this.records.size < 64) this.boundsDirty = true;
-        else {
-          const c = r.center, q = r.radius, lo = box.lo, hi = box.hi;
-          if (c[0] - q < lo[0]) lo[0] = c[0] - q - 0.5;
-          if (c[1] - q < lo[1]) lo[1] = c[1] - q - 0.5;
-          if (c[2] - q < lo[2]) lo[2] = c[2] - q - 0.5;
-          if (c[0] + q > hi[0]) hi[0] = c[0] + q + 0.5;
-          if (c[1] + q > hi[1]) hi[1] = c[1] + q + 0.5;
-          if (c[2] + q > hi[2]) hi[2] = c[2] + q + 0.5;
-        }
-      }
-    }
+    if (r.visible && r.castShadow) { const c = r.center, q = r.radius; this.growShadowBox(c[0] - q, c[1] - q, c[2] - q, c[0] + q, c[1] + q, c[2] + q); }
     return true;
   }
 
@@ -465,6 +445,16 @@ export class LiveScene {
     r.visible = r.obj.visible = visible;
     if (!this.visibilityChanged(r, visible)) this.listsDirty = true;
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
+  }
+
+  showScatter(s, visible) {
+    const hidden = !visible;
+    if (Boolean(s.hidden) === hidden) return;
+    s.hidden = hidden;
+    s.obj.visible = visible;
+    s.visible = hidden ? 0 : s.count;
+    this.scatterVersion++;
+    if (s.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
   /** A mesh that is set again is read again: its arrays may have changed. Uses in-place GPU upload when vertex/index counts match. */
@@ -481,8 +471,8 @@ export class LiveScene {
     }
     for (const x of again ? this.records : [r]) if (x.mesh === r.mesh) { this.deform(x); placeRecord(x); this.remeshed(x); }
     if (again) for (const s of this.scatter) if (s.mesh === old) this.rescattered(s);
-    this.listsDirty = this.boundsDirty = true;
-    this.shadowVersion++;
+    this.listsDirty = true;
+    if (r.castShadow || (again && this.scatter.some((s) => s.mesh === old && s.castShadow))) { this.boundsDirty = true; this.shadowVersion++; }
   }
 
   setMorph(r, weights) {
@@ -499,14 +489,15 @@ export class LiveScene {
   loadScatter(layers) {
     const made = [];
     for (const [i, ly] of layers.entries()) {
-      if (!ly || ly.visible === false) continue;
+      if (!ly) continue;
       const raw = ly.records, label = String(ly.id ?? ly.name ?? `scatter_${i}`), n = Math.floor((raw?.byteLength ?? 0) / COMPACT_SCATTER_BYTES);
       if (!ly.mesh?.positions?.length || !raw?.byteLength) { if (ly.count !== 0) refuse(`Scatter layer "${label}" needs a mesh and the records from packCompactScatter(); it is not drawn.`); continue; }
       const words = new Uint32Array(recordBytes(raw, n * COMPACT_SCATTER_BYTES)), f = new Float32Array(words.buffer), what = `Scatter layer "${label}"`;
       const mesh = this.meshOf(ly.mesh), material = this.materialOrPlain(ly, what);
       mesh.users++;
+      const hidden = ly.visible === false;
       const s = {
-        id: label, name: String(ly.name ?? label), obj: ly, isScatter: true, count: n, words, mesh, material, layer: null, visible: n, castShadow: ly.castShadow !== false,
+        id: label, name: String(ly.name ?? label), obj: ly, isScatter: true, count: n, words, mesh, material, layer: null, hidden, visible: hidden ? 0 : n, castShadow: ly.castShadow !== false,
         maxDistance: Number.isFinite(ly.maxDistance) && ly.maxDistance > 0 ? ly.maxDistance : 0,
         /** Where its copies stand, and the scale of the largest. */
         low: [Infinity, Infinity, Infinity], high: [-Infinity, -Infinity, -Infinity], size: 0,
@@ -561,7 +552,7 @@ export class LiveScene {
         if (x0 < lo0) lo0 = x0; if (y0 < lo1) lo1 = y0; if (z0 < lo2) lo2 = z0;
         if (x1 > hi0) hi0 = x1; if (y1 > hi1) hi1 = y1; if (z1 > hi2) hi2 = z1;
       }
-      for (const s of this.scatter) if (s.castShadow) {
+      for (const s of this.scatter) if (s.castShadow && !s.hidden) {
         // Copies turn around their own origin, which can be far from the middle of the mesh.
         const { center, radius } = s.mesh.bounds, reach = (Math.hypot(...center) + radius) * s.size;
         if (s.low[0] - reach < lo0) lo0 = s.low[0] - reach; if (s.low[1] - reach < lo1) lo1 = s.low[1] - reach; if (s.low[2] - reach < lo2) lo2 = s.low[2] - reach;
@@ -651,9 +642,13 @@ export class SceneEdits {
   }
   setVisible(ref, visible) {
     const w = this._world;
-    if (w && typeof ref === 'string') {
-      const r = w.records.byId.get(ref);
-      if (r !== undefined) { w.show(r, Boolean(visible)); return true; }
+    if (w) {
+      if (typeof ref === 'string') {
+        const r = w.records.byId.get(ref);
+        if (r !== undefined) { w.show(r, Boolean(visible)); return true; }
+      }
+      const s = w.scatter.find((x) => (typeof ref === 'number' ? x.obj?.pickId === ref : x.id === ref || x.name === ref));
+      if (s) { w.showScatter(s, Boolean(visible)); return true; }
     }
     const r = this._object(ref, 'setVisible');
     if (r) w.show(r, Boolean(visible));

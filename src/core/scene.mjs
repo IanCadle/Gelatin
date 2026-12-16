@@ -2,7 +2,7 @@
 import { parseColorLinear } from './color.mjs';
 import { materialLayer, RENDER_LAYERS } from './material.mjs';
 import { clamp, mat4, matrixToEuler, quatNormalize, quatToEuler } from './math.mjs';
-import { ANYTHING, didYouMean, DIRECTION, numberFrom, oneOf, readOptions, TRIPLE, warnOnce, warnUnknownKeys } from './names.mjs';
+import { ANYTHING, didYouMean, DIRECTION, ENVIRONMENT_KEYS, numberFrom, oneOf, readOptions, TRIPLE, warnOnce, warnUnknownKeys } from './names.mjs';
 import { resolveUniquePickId } from './random.mjs';
 
 /** Where in the source a node, mesh or material came from, for diagnostics. */
@@ -300,14 +300,22 @@ export const readLight = (light, i, say = warnOnce) => readOptions(light, LIGHT_
  * `environment` is a preset name or settings. Every scene starts from the defaults; null leaves the choice to the viewer.
  * `materials` (optional) is a ready list whose positions are kept, for loaders whose meshes already refer to them by index.
  */
-export function createScene(environment = {}, { materials: given = [] } = {}) {
+export function createScene(environment = {}, opts = null) {
+  const o = opts && typeof opts === 'object' ? opts : null;
+  const given = o?.materials ?? [];
+  let env = environment;
+  if (o) {
+    let ep = o.environment && typeof o.environment === 'object' ? { ...o.environment } : typeof o.environment === 'string' ? { preset: o.environment } : null;
+    for (const k in o) if (ENVIRONMENT_KEYS.has(k) && Object.hasOwn(o, k)) (ep ??= {})[k] = o[k];
+    if (ep) env = typeof env === 'string' ? { preset: env, ...ep } : (env && typeof env === 'object' ? { ...env, ...ep } : ep);
+  }
   const objects = [], materials = [], scatterLayers = [], lights = [], skins = [], areaLights = [], giVolumes = [], decals = [];
   const usedPickIds = new Set(), usedIds = new Set(), matIndexById = new Map();
   let matSyncLen = 0, matSyncFirst, matSyncLast, nextAutoMat = 0, hasManualMatPrefix = false;
-  let styleState = { mode: 'pbr' };
+  let styleState = o?.style != null ? normalizeStyle(o.style) : { mode: 'pbr' };
 
   const scene = {
-    environment, objects, materials, scatterLayers, lights, skins, areaLights, giVolumes, decals,
+    environment: env, objects, materials, scatterLayers, lights, skins, areaLights, giVolumes, decals,
     get style() { return styleState; },
     set style(value) { styleState = normalizeStyle(value); },
     setStyle(value) { styleState = normalizeStyle(value); return styleState; },
@@ -547,5 +555,13 @@ export function createScene(environment = {}, { materials: given = [] } = {}) {
     return entry;
   }
 
+  if (o) {
+    for (const l of o.lights ?? []) addLight(l);
+    for (const sk of o.skins ?? []) addSkin(sk);
+    for (const g of o.giVolumes ?? []) addGiVolume(g);
+    for (const d of o.decals ?? []) addDecal(d);
+    for (const a of o.areaLights ?? []) addAreaLight(a);
+    for (const k in o) if (Object.hasOwn(o, k) && !ENVIRONMENT_KEYS.has(k) && !(k in scene)) scene[k] = o[k];
+  }
   return scene;
 }

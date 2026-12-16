@@ -1,7 +1,8 @@
 // Sky, sun, fog and post settings: presets, names, defaults.
 import { parseColorLinear } from './color.mjs';
 import { vec3 } from './math.mjs';
-import { didYouMean, tell, warnOnce, warnUnknownKeys } from './names.mjs';
+import { didYouMean, ENVIRONMENT_KEYS, tell, warnOnce, warnUnknownKeys } from './names.mjs';
+export { ENVIRONMENT_KEYS };
 
 /** Most lights a scene can have; the WebGPU clustered-light buffer is sized for it. */
 export const MAX_CLUSTER_LIGHTS = 256;
@@ -53,15 +54,7 @@ export const ENVIRONMENT_PRESETS = /* @__PURE__ */ (() => Object.freeze({
 const DEFAULT_PRESET = 'outdoor';
 
 // Settings no preset changes. shadowRange 0 fits the shadows to what the camera sees.
-const COMMON = { shadowRange: 0, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true, backgroundColor: null };
-
-/** Every setting an environment accepts. One name per setting. */
-export const ENVIRONMENT_KEYS = /* @__PURE__ */ new Set([
-  'preset', 'sunElevation', 'sunAzimuth', 'sunDir', 'sunColor', 'sunIntensity', 'ambientIntensity',
-  'skyZenith', 'skyHorizon', 'groundColor', 'backgroundColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'windDir',
-  'exposure', 'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange',
-  'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes',
-]);
+const COMMON = { shadowRange: 0, shadowNormalBias: null, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true, backgroundColor: null };
 
 /** Names that used to be accepted: the name to use now, or a sentence when there is none. */
 export const REMOVED_ENVIRONMENT_KEYS = /* @__PURE__ */ Object.freeze({
@@ -142,6 +135,7 @@ export function normalizeEnvironment(input = null, current = null, report = null
 
   out.hdri = e.hdri !== undefined ? e.hdri : base.hdri;
   out.hdriBackground = Boolean(e.hdriBackground ?? base.hdriBackground);
+  out.shadowNormalBias = e.shadowNormalBias === null ? null : check('shadowNormalBias', base.shadowNormalBias, (v) => Number.isFinite(v) && v >= 0, 'a non-negative finite number', 'NON_FINITE_VALUE');
   if (e.backgroundColor === null) out.backgroundColor = null;
   else if (e.backgroundColor !== undefined) {
     const bg = parseColorLinear(e.backgroundColor, base.backgroundColor, at('backgroundColor'));
@@ -192,6 +186,9 @@ export function lerpEnvironment(a, b, t = 0.5) {
 
   out.hdri = u < 0.5 ? ea.hdri : eb.hdri;
   out.hdriBackground = u < 0.5 ? ea.hdriBackground : eb.hdriBackground;
+  out.shadowNormalBias = ea.shadowNormalBias != null && eb.shadowNormalBias != null
+    ? mix(ea.shadowNormalBias, eb.shadowNormalBias, u)
+    : (u < 0.5 ? ea.shadowNormalBias : eb.shadowNormalBias);
   out.backgroundColor = ea.backgroundColor && eb.backgroundColor
     ? mix3(ea.backgroundColor, eb.backgroundColor, u)
     : (u < 0.5 ? (ea.backgroundColor ? [...ea.backgroundColor] : null) : (eb.backgroundColor ? [...eb.backgroundColor] : null));
@@ -285,7 +282,7 @@ export function timeOfDayPatch(hour = 12, opts = null) {
  * smooth Hermite blending and optional `azimuthOffset`, `latitude`, and `EnvironmentInput` overrides.
  */
 export function environmentAtTimeOfDay(hour = 12, opts = null) {
-  const base = { ...timeOfDayPatch(hour, opts), hdri: COMMON.hdri, hdriIntensity: COMMON.hdriIntensity, hdriRotation: COMMON.hdriRotation, hdriBackground: COMMON.hdriBackground, backgroundColor: COMMON.backgroundColor };
+  const base = { ...COMMON, ...timeOfDayPatch(hour, opts) };
   if (opts && typeof opts === 'object') {
     const { azimuthOffset: _a, latitude: _l, ...rest } = opts;
     if (Object.keys(rest).length > 0) return normalizeEnvironment(rest, base);

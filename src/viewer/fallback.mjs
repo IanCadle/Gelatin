@@ -332,5 +332,6 @@ export class FallbackRenderer extends SceneEdits {
 
   /** What could not be loaded since setScene(): `[{ materialId, slot, url, error }]`. */
   getLoadErrors() { return [...this._errors]; }
+  whenReady() { return this.whenTexturesReady ? this.whenTexturesReady() : Promise.resolve(); }
   whenHdriReady() { return Promise.resolve(null); }
 }

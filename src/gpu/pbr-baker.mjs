@@ -341,7 +341,10 @@ function fmtUniformWgslLiteral(type, val) {
 export function buildCustomFieldBakeWgsl(customWgsl, ext = null) {
   const s = String(customWgsl || '');
   if (/\bfn\s+g4_eval_material\b/.test(s)) {
-    const a = /\bcameraPos\s*:/.test(s) ? 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0,vec3f(0.0,1.0,0.0),vec3f(0.0,2.0,0.0)' : 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0';
+    const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+    const vColM = /\b(?:vCol|vertexColor)\s*:\s*(vec[34](?:<f32>|f)?)/.exec(inBody);
+    const a = (/\bcameraPos\s*:/.test(inBody) ? 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0,vec3f(0.0,1.0,0.0),vec3f(0.0,2.0,0.0)' : 'wp,vec3f(0.0,1.0,0.0),uv,0.0,0.0,1.0,1.0')
+      + (vColM ? (vColM[1].startsWith('vec3') ? ',vec3f(1.0)' : ',vec4f(1.0)') : '');
     let uniInit = '';
     if (/\bstruct\s+G4FieldUniforms\b/.test(s)) {
       const hasDefFn = /\bfn\s+g4_default_uniforms\b/.test(s);

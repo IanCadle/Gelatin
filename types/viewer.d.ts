@@ -10,7 +10,7 @@ import type {
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, ExternalTextureSource, GpuBenchmarkResult, GpuLoadError, GpuPickResult,
   GpuRenderToTextureHandle, HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, OceanDebugViews, OceanIfftOptions,
   OceanIfftSimulation, RenderCameraInput, RenderObjectInput, RenderSceneInput, RenderToTextureOptions, SceneEdits, ShoreBathymetryOptions,
-  ShoreBathymetryResult, ShoreBathymetrySource, WebGpuCinemaRenderer,
+  ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, WebGpuCinemaRenderer,
 } from './gpu.js';
 import type {
   GPUAdapter, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUDevice, GPUTextureView,
@@ -382,6 +382,7 @@ export interface MountViewerOptions {
   ariaLabel?: string;
   debug?: boolean;
   alphaMode?: 'opaque' | 'premultiplied';
+  toneMapping?: ToneMappingMode;
   /** AbortSignal for React 18/19 StrictMode and SPA navigation cancellation. */
   signal?: AbortSignal | null;
   /** Enable Dynamic Resolution Scaling (DRS) frame-time governor (default true on mobile profile). */
@@ -422,6 +423,8 @@ export interface ViewerHandle extends SceneEdits {
   capabilities(): ViewerCapabilities;
   /** Show another scene. Resolves to it, or to null when a later call took over. */
   setScene(sceneOrFactory: SceneSource | Promise<SceneSource> | SceneFactory, opts?: SetSceneOptions): Promise<RenderSceneInput | null>;
+  /** Wait until material textures and all async GPU pipelines finish compiling. */
+  whenReady(): Promise<void>;
   /** Wait until every picture of the materials is loaded. */
   whenTexturesReady(): Promise<void>;
   whenHdriReady(): Promise<HdriEnvironment | null>;
@@ -646,6 +649,7 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   readonly lightCount: number;
   capabilities(): Record<string, unknown>;
   setScene(scene: SceneSource): void;
+  whenReady(): Promise<void>;
   whenTexturesReady(): Promise<void>;
   whenHdriReady(): Promise<unknown>;
   setHDRI(source: HdriSource | null, opts?: HdriOptions & { mipCount?: number }): Promise<unknown>;

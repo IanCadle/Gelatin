@@ -615,22 +615,7 @@ export class GpuScene extends LiveScene {
           f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
           if (slot < inst.lo) inst.lo = slot;
           if (slot + 1 > inst.hi) inst.hi = slot + 1;
-          if (r.visible && r.castShadow) {
-            this.shadowVersion++;
-            if (!this.boundsDirty) {
-              const box = this.box;
-              if (!box || this.records.size < 64) this.boundsDirty = true;
-              else {
-                const o = r.center, q = r.radius, lo = box.lo, hi = box.hi;
-                if (o[0] - q < lo[0]) lo[0] = o[0] - q - 0.5;
-                if (o[1] - q < lo[1]) lo[1] = o[1] - q - 0.5;
-                if (o[2] - q < lo[2]) lo[2] = o[2] - q - 0.5;
-                if (o[0] + q > hi[0]) hi[0] = o[0] + q + 0.5;
-                if (o[1] + q > hi[1]) hi[1] = o[1] + q + 0.5;
-                if (o[2] + q > hi[2]) hi[2] = o[2] + q + 0.5;
-              }
-            }
-          }
+          if (r.visible && r.castShadow) { const o = r.center, q = r.radius; this.growShadowBox(o[0] - q, o[1] - q, o[2] - q, o[0] + q, o[1] + q, o[2] + q); }
           return true;
         }
       }
@@ -665,22 +650,7 @@ export class GpuScene extends LiveScene {
       f[off + 3] = x - rte[0]; f[off + 7] = y - rte[1]; f[off + 11] = z - rte[2];
       if (slot < inst.lo) inst.lo = slot;
       if (slot + 1 > inst.hi) inst.hi = slot + 1;
-      if (r.visible && r.castShadow) {
-        this.shadowVersion++;
-        if (!this.boundsDirty) {
-          const box = this.box;
-          if (!box || this.records.size < 64) this.boundsDirty = true;
-          else {
-            const o = r.center, q = r.radius, lo = box.lo, hi = box.hi;
-            if (o[0] - q < lo[0]) lo[0] = o[0] - q - 0.5;
-            if (o[1] - q < lo[1]) lo[1] = o[1] - q - 0.5;
-            if (o[2] - q < lo[2]) lo[2] = o[2] - q - 0.5;
-            if (o[0] + q > hi[0]) hi[0] = o[0] + q + 0.5;
-            if (o[1] + q > hi[1]) hi[1] = o[1] + q + 0.5;
-            if (o[2] + q > hi[2]) hi[2] = o[2] + q + 0.5;
-          }
-        }
-      }
+      if (r.visible && r.castShadow) { const o = r.center, q = r.radius; this.growShadowBox(o[0] - q, o[1] - q, o[2] - q, o[0] + q, o[1] + q, o[2] + q); }
       return true;
     }
     return super.movePosOnly(r, x, y, z);
@@ -794,22 +764,7 @@ export class GpuScene extends LiveScene {
       if (moved > 0) {
         if (plan.minSlot < inst.lo) inst.lo = plan.minSlot;
         if (plan.maxSlot > inst.hi) inst.hi = plan.maxSlot;
-        if (hasShadow) {
-          this.shadowVersion++;
-          if (!this.boundsDirty) {
-            const box = this.box;
-            if (!box || this.records.size < 64) this.boundsDirty = true;
-            else {
-              const q = plan.maxRadius, lo = box.lo, hi = box.hi;
-              if (mnX - q < lo[0]) lo[0] = mnX - q - 0.5;
-              if (mnY - q < lo[1]) lo[1] = mnY - q - 0.5;
-              if (mnZ - q < lo[2]) lo[2] = mnZ - q - 0.5;
-              if (mxX + q > hi[0]) hi[0] = mxX + q + 0.5;
-              if (mxY + q > hi[1]) hi[1] = mxY + q + 0.5;
-              if (mxZ + q > hi[2]) hi[2] = mxZ + q + 0.5;
-            }
-          }
-        }
+        if (hasShadow) { const q = plan.maxRadius; this.growShadowBox(mnX - q, mnY - q, mnZ - q, mxX + q, mxY + q, mxZ + q); }
       }
       return moved;
     }
