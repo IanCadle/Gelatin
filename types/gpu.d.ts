@@ -749,6 +749,10 @@ export declare class WebGpuCinemaRenderer {
   /** Let the sun's shadows cover things the scene does not know. `getBounds` runs every frame and may return null. */
   registerShadowBounds(id: string, getBounds: () => { center: Vec3Input; radius: number } | null): void;
   unregisterShadowBounds(id: string): void;
+  /** Mark cached sun shadow maps dirty so the next frame re-renders them (useful with `shadowAutoUpdate: false`). */
+  invalidateSunShadow(): void;
+  /** Whether the sun shadow maps are scheduled to re-render on the current/last frame. */
+  isSunShadowDirty(): boolean;
   /** Whether the sun's shadow maps reach a point. Null when the last frame had no sun shadow. */
   isInShadowRange(point: Vec3Input): boolean | null;
   /** Where a material of the scene is in the `materials` buffer of the main scene bind group, for shaders of your own. */

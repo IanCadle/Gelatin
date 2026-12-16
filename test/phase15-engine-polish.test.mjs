@@ -635,3 +635,152 @@ test('10. FieldGraph sampleTexture supports vec3 coords for 3D and cube textures
   assert.match(mat3d.fieldGraph.wgsl, /textureSample\(u_noise3d,\s*u_noise3d_smp,/);
   assert.equal(mat3d.fieldGraph.textures.u_noise3d.dimension, '3d');
 });
+
+test('11. Fixed shadowBounds, shadowAutoUpdate: false, 1-frame allReady latch, and invalidateSunShadow()', async () => {
+  // Environment normalization & interpolation preserve shadowBounds & shadowAutoUpdate with zero warnings
+  const { result: envFixed, warnings } = captureWarnings(() => normalizeEnvironment({
+    preset: 'studio',
+    sunDir: [0.55, 0.245, -0.8],
+    shadowAutoUpdate: false,
+    shadowBounds: { left: -46, right: 46, bottom: -22, top: 24, near: 2, far: 223, back: 128 },
+  }));
+  assert.deepEqual(warnings, []);
+  assert.equal(envFixed.shadowAutoUpdate, false);
+  assert.deepEqual(envFixed.shadowBounds, { left: -46, right: 46, bottom: -22, top: 24, near: 2, far: 223, back: 128 });
+  assert.equal(ENVIRONMENT_KEYS.has('shadowBounds'), true);
+  assert.equal(ENVIRONMENT_KEYS.has('shadowAutoUpdate'), true);
+  const envDefault = normalizeEnvironment('outdoor');
+  assert.equal(envDefault.shadowAutoUpdate, true);
+  assert.equal(envDefault.shadowBounds, null);
+  assert.equal(lerpEnvironment(envFixed, envDefault, 0.2).shadowAutoUpdate, false);
+  assert.equal(lerpEnvironment(envFixed, envDefault, 0.8).shadowAutoUpdate, true);
+
+  resetFakeGpu();
+  installFakeGpu();
+  try {
+    const scene = createScene(envFixed);
+    scene.add('box', bevelBox(2, 2, 2, 0.1, 1), { color: '#ccaa88', roughness: 0.5 }, { castShadow: true });
+    scene.add('mover', sphere(0.5, 8, 8), { color: '#4488cc', roughness: 0.4 }, { castShadow: false });
+
+    const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: false, taa: false, shadows: true, shadowSize: 1024 });
+    await r.init(gpuCanvas(320, 180));
+    await r.setScene(scene);
+    await r.whenReady();
+
+    let shadowPasses = 0;
+    const origCreateEnc = r.device.createCommandEncoder.bind(r.device);
+    r.device.createCommandEncoder = () => {
+      const enc = origCreateEnc();
+      const origBegin = enc.beginRenderPass.bind(enc);
+      enc.beginRenderPass = (desc) => {
+        if ((desc.colorAttachments?.length ?? 0) === 0 && r._sunSlices?.includes(desc.depthStencilAttachment?.view)) {
+          shadowPasses++;
+        }
+        return origBegin(desc);
+      };
+      return enc;
+    };
+
+    // Frame 0: bakes SINGLE fixed-bounds cascade once and latches in 1 ready frame (not 8!)
+    r.render({ pos: [0, 2, 10], target: [0, 1, 0] }, 0.0, { force: true });
+    assert.equal(shadowPasses, 1, 'fixed shadowBounds defaults to singleCascade: true (1 shadow pass)');
+    assert.equal(r._activeSunCascades, 1);
+
+    // Frames 1..10: camera moves + castShadow:false object moves -> 0 shadow passes!
+    shadowPasses = 0;
+    for (let i = 1; i <= 10; i++) {
+      r.updateTransformXYZ('mover', i * 0.5, 0, 0);
+      r.render({ pos: [i * 0.4, 2, 10 - i * 0.5], target: [i * 0.1, 1, -i] }, i / 60, { force: true });
+    }
+    assert.equal(shadowPasses, 0, 'moving camera with fixed shadowBounds + shadowAutoUpdate:false must render 0 shadow passes');
+    assert.equal(r.isSunShadowDirty(), false);
+
+    // Explicit invalidateSunShadow() triggers exactly 1 shadow pass then latches again!
+    r.invalidateSunShadow();
+    r.render({ pos: [4, 2, 5], target: [0, 1, -10] }, 0.2, { force: true });
+    assert.equal(shadowPasses, 1, 'invalidateSunShadow() re-renders shadow map once');
+    r.render({ pos: [4.5, 2, 4.5], target: [0, 1, -11] }, 0.25, { force: true });
+    assert.equal(shadowPasses, 1, 'subsequent moving frame stays cached after 1 ready frame');
+
+    // Changing sunDir automatically re-renders once
+    r.setEnvironment({ sunDir: [0.7, 0.9, 0.5] });
+    r.render({ pos: [5, 2, 4], target: [0, 1, -12] }, 0.3, { force: true });
+    assert.equal(shadowPasses, 2, 'sunDir change triggers 1 shadow update');
+    r.render({ pos: [5.5, 2, 3.5], target: [0, 1, -13] }, 0.35, { force: true });
+    assert.equal(shadowPasses, 2, 'caches again immediately after sunDir update');
+
+    // shadowAutoUpdate: false WITHOUT shadowBounds freezes matrices cleanly while camera walks
+    r.setEnvironment({ shadowBounds: null, shadowAutoUpdate: false, shadowRange: 30 });
+    shadowPasses = 0;
+    r.render({ pos: [0, 3, 12], target: [0, 0, 0] }, 0.4, { force: true });
+    assert.equal(shadowPasses, 2, 'dual-cascade CSM bakes once when shadowBounds is null');
+    const frozenMat0 = Float32Array.from(r._sunMatrices[0]);
+    r.render({ pos: [6, 3, 6], target: [2, 0, -4] }, 0.45, { force: true });
+    assert.equal(shadowPasses, 2, 'shadowAutoUpdate:false without shadowBounds renders 0 shadow passes on camera move');
+    assert.deepEqual(Array.from(r._sunMatrices[0]), Array.from(frozenMat0), 'frozen shadowViewProj0 stays locked to baked shadow map');
+    assert.deepEqual(gpuLog.errors, []);
+    r.dispose();
+
+    // mountViewer exposes viewer.invalidateSunShadow() cleanly
+    openPage();
+    const viewer = await mountViewer(stage(), scene, { preferredBackend: 'webgpu', msaa: 1, shadows: true, continuous: false });
+    try {
+      assert.equal(typeof viewer.invalidateSunShadow, 'function');
+      viewer.invalidateSunShadow();
+    } finally {
+      viewer.dispose();
+    }
+  } finally {
+    resetFakeGpu();
+  }
+});
+
+test('12. msaa:1 HDR path skips unused rt.h->rt.oc and rt.d->rt.od copies when only lists.blend + postProcess depth pass are active', async () => {
+  resetFakeGpu();
+  installFakeGpu();
+  try {
+    // Scene with opaque + BLEND (no water/glass) + postProcess render pass requesting depth only
+    const scene = createScene('studio', { bloomStrength: 0 });
+    scene.add('opaque', bevelBox(2, 2, 2, 0.1, 1), { color: '#8899aa', roughness: 0.5 });
+    scene.add('tinted', bevelBox(1, 1, 0.1, 0.02, 1), { color: '#224466', opacity: 0.5, alphaMode: 'BLEND', layer: 'wboit' }, { pos: [0, 0, 2] });
+
+    const r = new WebGpuCinemaRenderer({ msaa: 1, ssao: false, ssgi: false, ssr: false, taa: false, shadows: false });
+    await r.init(gpuCanvas(320, 180));
+    await r.setScene(scene);
+
+    let seenDepthView = null;
+    r.addRenderPass('custom-post-depth', {
+      stage: 'postProcess',
+      needsOpaqueColor: false,
+      needsDepth: true,
+      execute(_enc, ctx) { seenDepthView = ctx.resolvedDepthView; },
+    });
+    await r.whenReady();
+
+    let texCopies = 0;
+    const origCreateEnc = r.device.createCommandEncoder.bind(r.device);
+    r.device.createCommandEncoder = () => {
+      const enc = origCreateEnc();
+      const origCopy = enc.copyTextureToTexture.bind(enc);
+      enc.copyTextureToTexture = (...a) => { texCopies++; return origCopy(...a); };
+      return enc;
+    };
+
+    r.render({ pos: [0, 1, 6], target: [0, 0, 0] }, 0.1, { force: true });
+    assert.equal(texCopies, 0, 'msaa:1 blend + postProcess(needsDepth:true, needsOpaqueColor:false) must perform 0 copyTextureToTexture blits');
+    assert.equal(seenDepthView, r._rt.dv, 'postProcess receives live rt.dv directly as resolvedDepthView');
+    assert.equal(r.getResolvedDepthView(), r._rt.dv, 'getResolvedDepthView() returns live rt.dv when depth copy is skipped');
+
+    // Adding a refractive glass object requires both opaque-color and depth copies so bg.tr never aliases rt.dv
+    r.addObject({ id: 'pane', mesh: bevelBox(1, 1, 0.05, 0.01, 1), material: { color: '#eef8ff', layer: 'glass', transmission: 0.9, roughness: 0.05 }, pos: [1.5, 0, 1] });
+    await r.whenReady();
+    texCopies = 0;
+    r.render({ pos: [0, 1, 6], target: [0, 0, 0] }, 0.2, { force: true });
+    assert.equal(texCopies, 2, 'refractive glass scene still copies both rt.d->rt.od and rt.h->rt.oc');
+    assert.equal(seenDepthView, r._rt.odv);
+    assert.deepEqual(gpuLog.errors, []);
+    r.dispose();
+  } finally {
+    resetFakeGpu();
+  }
+});

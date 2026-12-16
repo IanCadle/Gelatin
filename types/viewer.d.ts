@@ -492,6 +492,8 @@ export interface ViewerHandle extends SceneEdits {
   // For custom passes. On WebGL 2 and software they warn and return null, false or nothing.
   registerShadowBounds: WebGpuCinemaRenderer['registerShadowBounds'];
   unregisterShadowBounds: WebGpuCinemaRenderer['unregisterShadowBounds'];
+  /** Mark cached sun shadow maps dirty so the next frame re-renders them (useful with `shadowAutoUpdate: false`). */
+  invalidateSunShadow(): void;
   requestDepthResolve(enable?: boolean): void;
   getResolvedDepthView(): GPUTextureView | null;
   getPrevViewProj(): Float32Array | null;

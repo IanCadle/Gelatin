@@ -8,7 +8,6 @@ import { asScene, SceneEdits } from './live-scene.mjs';
 import { homeOf } from './scene-records.mjs';
 import { MAX_LOCAL_SHADOWS, MAX_UNIFORM_LIGHTS, packLights } from './light-pack.mjs';
 import { BLEND, Pipelines, shaderProblem } from './pipelines.mjs';
-import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 import { traitBits, traitConstants } from './pbr-include.mjs';
 import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME_UNIFORM_BYTES } from './shaders-core.mjs';
 
@@ -106,8 +105,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._fullWarmed = false;
     this._preferDirect = false;
     this._sunShadowDirty = true; this._sunShadowInvalid = true; this._staticSunCount = 0;
-    this._lastSunMat0 = new Float32Array(16); this._lastSunMat1 = new Float32Array(16);
-    this._lastShadowVer = -1; this._lastShadowSize = 0;
+    this._lastSunMat0 = new Float32Array(16); this._lastSunMat1 = new Float32Array(16); this._lastSunDir = new Float32Array(3);
+    this._lastShadowVer = -1; this._lastShadowSize = 0; this._depthInDv = false;
     this._rttDepth = null; this._rttDepthView = null;
     this._enabledFeatures = [];
     this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
@@ -205,7 +204,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._motionRequests = Math.max(0, this._motionRequests + (enable ? 1 : -1));
     if (this._motionRequests > 0) this._ensureOptionalTargets(true);
   }
-  getResolvedDepthView() { return this._rt.odv ?? (this._settings.msaa === 1 ? this._rt.dv ?? null : null); }
+  getResolvedDepthView() { return (this._depthInDv && this._settings.msaa === 1 && this._rt.dv) || this._rt.odv || (this._settings.msaa === 1 ? this._rt.dv ?? null : null); }
   getPrevViewProj() { return this._prevViewProj ?? this._steadyViewProj; }
   hasValidPrevDepth() { return Boolean(this._hasDepth && (this._rt.odv || (this._settings.msaa === 1 && this._rt.dv))); }
   isSunShadowDirty() { return Boolean(this._sunShadowDirty); }
@@ -1040,38 +1039,9 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._lastPose = { eye: [eye[0], eye[1], eye[2]], ahead };
 
     const [sun0, sun1] = this._sunMatrices;
-    let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, singleCascade = false;
-    let sunDirty = false;
-    if (shadow > 0.001) {
-      const rawBox = this._world.shadowBox();
-      const shiftedBox = useRte
-        ? { lo: [rawBox.lo[0] - ox, rawBox.lo[1] - oy, rawBox.lo[2] - oz], hi: [rawBox.hi[0] - ox, rawBox.hi[1] - oy, rawBox.hi[2] - oz] }
-        : rawBox;
-      const [sharp, wide] = sunAreas(shadowSphere(shiftedBox, this._shadowBounds.values()), eyeRel, targetRel, e.shadowRange, { isTbdr: this._isTbdr });
-      singleCascade = Boolean(sharp.singleCascade);
-      this._activeSunCascades = singleCascade ? 1 : 2;
-      sharpRadius = sharp.radius; sharpAhead = sharp.ahead; wideRadius = wide.radius;
-      this._shadowArea = { center: [wide.center[0] + ox, wide.center[1] + oy, wide.center[2] + oz], radius: wide.radius };
-      sunMatrix(sharp, sun, this._shadowSize, mat4.ortho01, sun0);
-      extractReversedZFrustumPlanes(sun0, this._sunPlanes[0]);
-      this._clipGrids?.[0]?.update(sharp, sun, this._shadowSize);
-      if (singleCascade) {
-        sun1.set(sun0);
-        this._sunPlanes[1].set(this._sunPlanes[0]);
-      } else {
-        sunMatrix(wide, sun, this._shadowSize, mat4.ortho01, sun1);
-        extractReversedZFrustumPlanes(sun1, this._sunPlanes[1]);
-        this._clipGrids?.[1]?.update(wide, sun, this._shadowSize);
-      }
-      // Compute static sun-shadow dirty state BEFORE custom compute passes run so meshlet shadow-cull can skip too (#90 contract!).
-      let changed = this._sunShadowInvalid || this._lastShadowVer !== this._world.shadowVersion || this._lastShadowSize !== this._shadowSize;
-      if (!changed) {
-        for (let i = 0; i < 16; i++) {
-          if (Math.abs(sun0[i] - this._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - this._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
-        }
-      }
-      if (changed) { this._staticSunCount = 0; sunDirty = true; }
-      else sunDirty = this._staticSunCount < 8;
+    let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, singleCascade = false, sunDirty = false;
+    if (shadow > 0.001 && opsMod) {
+      ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty } = opsMod.updateSunShadows(this, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
     } else {
       this._shadowArea = null;
       this._activeSunCascades = 0;
@@ -1449,6 +1419,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (allReady && !this._aside) {
         this._lastSunMat0.set(this._sunMatrices[0]);
         this._lastSunMat1.set(this._sunMatrices[1]);
+        this._lastSunDir.set(e.sunDir);
         this._lastShadowVer = w.shadowVersion;
         this._lastShadowSize = this._shadowSize;
         this._sunShadowInvalid = false;

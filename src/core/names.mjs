@@ -4,7 +4,7 @@
 export const ENVIRONMENT_KEYS = /* @__PURE__ */ new Set([
   'preset', 'sunElevation', 'sunAzimuth', 'sunDir', 'sunColor', 'sunIntensity', 'ambientIntensity',
   'skyZenith', 'skyHorizon', 'groundColor', 'backgroundColor', 'cloudCoverage', 'fogDensity', 'fogHeightFalloff', 'waterLevel', 'windSpeed', 'windDir',
-  'exposure', 'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange', 'shadowNormalBias',
+  'exposure', 'bloomStrength', 'bloomThreshold', 'vignette', 'shadowStrength', 'shadowRange', 'shadowNormalBias', 'shadowBounds', 'shadowAutoUpdate',
   'ssaoStrength', 'ssaoRadius', 'ssgiStrength', 'ssrStrength', 'hdri', 'hdriIntensity', 'hdriRotation', 'hdriBackground', 'softboxes',
 ]);
 

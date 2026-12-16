@@ -1,5 +1,7 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
 import { clamp, mat4, warnOnce } from '../core/index.mjs';
+import { extractReversedZFrustumPlanes } from './frustum.mjs';
+import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
 
@@ -7,6 +9,62 @@ export const RTT_MIP_WGSL = `@group(0)@binding(0)var srcTex:texture_2d<f32>;@gro
 struct MOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
 @vertex fn vs_mip(@builtin(vertex_index)v:u32)->MOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
 @fragment fn fs_mip(i:MOut)->@location(0)vec4f{return textureSampleLevel(srcTex,srcSmp,i.uv,0.0);}`;
+
+/** Update sun shadow cascade matrices, dirty latch, and static/fixed-bounds freeze state. */
+export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz) {
+  const [sun0, sun1] = r._sunMatrices;
+  const sunMoved = Math.abs(sun[0] - r._lastSunDir[0]) > 1e-6 || Math.abs(sun[1] - r._lastSunDir[1]) > 1e-6 || Math.abs(sun[2] - r._lastSunDir[2]) > 1e-6;
+  const cfgChanged = r._lastShadowBounds !== e.shadowBounds || r._lastShadowRange !== e.shadowRange;
+  if (e.shadowAutoUpdate === false && !e.shadowBounds && !cfgChanged && r._staticSunCount > 0 && !r._sunShadowInvalid
+    && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
+    sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
+    return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
+  }
+  r._lastShadowBounds = e.shadowBounds; r._lastShadowRange = e.shadowRange;
+  let sharp, wide;
+  const fb = e.shadowBounds;
+  if (fb) {
+    const c = fb.center ? [fb.center[0] - ox, fb.center[1] - oy, fb.center[2] - oz] : [-ox, -oy, -oz];
+    const hasBox = fb.left != null && fb.right != null && fb.bottom != null && fb.top != null;
+    const rad = hasBox ? Math.max(Math.abs(fb.left), Math.abs(fb.right), Math.abs(fb.bottom), Math.abs(fb.top)) : Math.max(0.5, Number(fb.radius) || 40);
+    const back = fb.back ?? fb.distance ?? Math.max(rad * 2.5, 128);
+    sharp = wide = {
+      center: c, radius: rad, ahead: rad, back, near: fb.near ?? Math.max(0.05, back * 0.02), far: fb.far ?? back * 2.5,
+      ...(hasBox ? { left: fb.left, right: fb.right, bottom: fb.bottom, top: fb.top } : null),
+      singleCascade: fb.singleCascade !== false,
+    };
+  } else {
+    const rawBox = r._world.shadowBox();
+    const shiftedBox = useRte
+      ? { lo: [rawBox.lo[0] - ox, rawBox.lo[1] - oy, rawBox.lo[2] - oz], hi: [rawBox.hi[0] - ox, rawBox.hi[1] - oy, rawBox.hi[2] - oz] }
+      : rawBox;
+    [sharp, wide] = sunAreas(shadowSphere(shiftedBox, r._shadowBounds.values()), eyeRel, targetRel, e.shadowRange, { isTbdr: r._isTbdr });
+  }
+  const singleCascade = Boolean(sharp.singleCascade);
+  r._activeSunCascades = singleCascade ? 1 : 2;
+  const sharpRadius = (r._lastSharpR = sharp.radius), sharpAhead = (r._lastSharpA = sharp.ahead), wideRadius = (r._lastWideR = wide.radius);
+  r._shadowArea = { center: [wide.center[0] + ox, wide.center[1] + oy, wide.center[2] + oz], radius: wide.radius };
+  sunMatrix(sharp, sun, r._shadowSize, mat4.ortho01, sun0);
+  extractReversedZFrustumPlanes(sun0, r._sunPlanes[0]);
+  r._clipGrids?.[0]?.update(sharp, sun, r._shadowSize);
+  if (singleCascade) {
+    sun1.set(sun0);
+    r._sunPlanes[1].set(r._sunPlanes[0]);
+  } else {
+    sunMatrix(wide, sun, r._shadowSize, mat4.ortho01, sun1);
+    extractReversedZFrustumPlanes(sun1, r._sunPlanes[1]);
+    r._clipGrids?.[1]?.update(wide, sun, r._shadowSize);
+  }
+  let changed = r._sunShadowInvalid || r._lastShadowVer !== r._world.shadowVersion || r._lastShadowSize !== r._shadowSize || sunMoved;
+  if (!changed) {
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
+    }
+  }
+  const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
+  const sunDirty = changed ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
+  return { singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty };
+}
 
 /** Tiny inline 1x1 black HDRI fallback so minimal 1-ball scenes never fetch hdri.mjs. */
 export function makeInlineHdriFallback(device) {
@@ -40,8 +98,8 @@ export function getFrameGraphTargetsOp(r) {
     colorTexture: rt.h ?? null, colorView: r._currentSwapView ?? rt.hv ?? null,
     opaqueColorTexture: rt.oc ?? null, opaqueColorView: rt.ocv ?? null,
     depthTexture: rt.d ?? null, depthView: rt.dv ?? null,
-    resolvedDepthTexture: rt.od ?? (msaa1 ? rt.d ?? null : null),
-    resolvedDepthView: rt.odv ?? (msaa1 ? rt.dv ?? null : null),
+    resolvedDepthTexture: (r._depthInDv && msaa1 ? rt.d : rt.od) ?? (msaa1 ? rt.d ?? null : null),
+    resolvedDepthView: (r._depthInDv && msaa1 ? rt.dv : rt.odv) ?? (msaa1 ? rt.dv ?? null : null),
     motionTexture: rt.mv ?? null, motionView,
     normalTexture: rt.n ?? null, normalView,
     reactiveTexture: rt.rx ?? null, reactiveView: rt.rxv ?? null,
@@ -81,7 +139,7 @@ export function makePassCtx(r, baseCtx, extra = null) {
     ...baseCtx,
     hdrColorView: rt.hv ?? r._currentSwapView ?? null,
     opaqueColorView: rt.ocv ?? null,
-    resolvedDepthView: rt.odv ?? (msaa1 ? rt.dv ?? null : null),
+    resolvedDepthView: (r._depthInDv && msaa1 ? rt.dv : rt.odv) ?? (msaa1 ? rt.dv ?? null : null),
     velocityView,
     frameBuffer: r._frameBuffer ?? null,
     frame: r._frame,

@@ -116,13 +116,13 @@ function worldBounds(o) {
 }
 const worldMatrix = (o) => entryTransform(o).matrix;
 
-function findSolidContainingCamera(scene, [ex, ey, ez]) {
+function findSolidContainingCamera(scene, eye) {
   for (const o of scene.objects ?? []) {
     if (o.visible === false || o.id === '__gelatin_grid__') continue;
     const mat = typeof o.material === 'object' ? o.material : scene.materials?.find((m) => m?.id === o.material);
     if ((o.layer ?? mat?.layer ?? 'opaque') !== 'opaque' || mat?.doubleSided || (mat?.transmission ?? 0) > 0.05 || (mat?.opacity ?? 1) < 0.99 || (o.topology ?? o.mesh?.topology ?? 'triangle-list') !== 'triangle-list') continue;
     const b = worldBounds(o);
-    if (b && b.max[0] - b.min[0] >= 0.05 && b.max[1] - b.min[1] >= 0.05 && b.max[2] - b.min[2] >= 0.05 && ex > b.min[0] + 1e-3 && ex < b.max[0] - 1e-3 && ey > b.min[1] + 1e-3 && ey < b.max[1] - 1e-3 && ez > b.min[2] + 1e-3 && ez < b.max[2] - 1e-3) return o;
+    if (b && [0, 1, 2].every((i) => b.max[i] - b.min[i] >= 0.05 && eye[i] > b.min[i] + 1e-3 && eye[i] < b.max[i] - 1e-3)) return o;
   }
   return null;
 }
@@ -630,7 +630,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       ...['setUniform', 'setTexture', 'setMaterialTextures', 'updateScatter', 'updateSkinMatrices', 'updateMorphWeights'].map((k) => [k, call(k, false)]),
       ...['setOceanIfft', 'bakeShoreBathymetry', 'setGI', 'setVsm', 'setRvt', 'setPlanetAtmosphere'].map((k) => [k, later(k, null)]),
       ...['addComputePass', 'addRenderPass', 'addShadowPass', 'addPickPass'].map((k) => [k, call(k, null)]),
-      ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'requestDepthResolve'].map((k) => [k, call(k)]),
+      ...['removePickPass', 'removeCustomPass', 'clearCustomPasses', 'registerShadowBounds', 'unregisterShadowBounds', 'invalidateSunShadow', 'requestDepthResolve'].map((k) => [k, call(k)]),
       ...[['getOceanDebugViews', null], ['getMainSceneBindGroupLayout', null], ['getMainSceneBindGroup', null], ['getFrameBuffer', null], ['getMsaaCount', 1], ['getResolvedDepthView', null], ['getPrevViewProj', null], ['hasValidPrevDepth', false], ['getFloatingOrigin', null], ['getWorldSubsystems', null]].map(([k, v]) => [k, ask(k, v)]),
     ]),
 

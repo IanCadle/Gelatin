@@ -54,7 +54,7 @@ export const ENVIRONMENT_PRESETS = /* @__PURE__ */ (() => Object.freeze({
 const DEFAULT_PRESET = 'outdoor';
 
 // Settings no preset changes. shadowRange 0 fits the shadows to what the camera sees.
-const COMMON = { shadowRange: 0, shadowNormalBias: null, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true, backgroundColor: null };
+const COMMON = { shadowRange: 0, shadowNormalBias: null, shadowBounds: null, shadowAutoUpdate: true, ssaoStrength: 0.72, ssaoRadius: 0.045, ssgiStrength: 0.28, ssrStrength: 0.85, hdri: null, hdriIntensity: 1, hdriRotation: 0, hdriBackground: true, backgroundColor: null };
 
 /** Names that used to be accepted: the name to use now, or a sentence when there is none. */
 export const REMOVED_ENVIRONMENT_KEYS = /* @__PURE__ */ Object.freeze({
@@ -136,6 +136,8 @@ export function normalizeEnvironment(input = null, current = null, report = null
   out.hdri = e.hdri !== undefined ? e.hdri : base.hdri;
   out.hdriBackground = Boolean(e.hdriBackground ?? base.hdriBackground);
   out.shadowNormalBias = e.shadowNormalBias === null ? null : check('shadowNormalBias', base.shadowNormalBias, (v) => Number.isFinite(v) && v >= 0, 'a non-negative finite number', 'NON_FINITE_VALUE');
+  out.shadowAutoUpdate = Boolean(e.shadowAutoUpdate ?? base.shadowAutoUpdate);
+  out.shadowBounds = e.shadowBounds === null ? null : (e.shadowBounds && typeof e.shadowBounds === 'object' ? e.shadowBounds : base.shadowBounds);
   if (e.backgroundColor === null) out.backgroundColor = null;
   else if (e.backgroundColor !== undefined) {
     const bg = parseColorLinear(e.backgroundColor, base.backgroundColor, at('backgroundColor'));
@@ -184,14 +186,17 @@ export function lerpEnvironment(a, b, t = 0.5) {
   const wl = Math.hypot(wx, wz);
   out.windDir = wl > 1e-6 ? [wx / wl, wz / wl] : [...(u < 0.5 ? ea.windDir : eb.windDir)];
 
-  out.hdri = u < 0.5 ? ea.hdri : eb.hdri;
-  out.hdriBackground = u < 0.5 ? ea.hdriBackground : eb.hdriBackground;
+  const pick = u < 0.5 ? ea : eb;
+  out.hdri = pick.hdri;
+  out.hdriBackground = pick.hdriBackground;
   out.shadowNormalBias = ea.shadowNormalBias != null && eb.shadowNormalBias != null
     ? mix(ea.shadowNormalBias, eb.shadowNormalBias, u)
-    : (u < 0.5 ? ea.shadowNormalBias : eb.shadowNormalBias);
+    : pick.shadowNormalBias;
+  out.shadowAutoUpdate = pick.shadowAutoUpdate;
+  out.shadowBounds = pick.shadowBounds;
   out.backgroundColor = ea.backgroundColor && eb.backgroundColor
     ? mix3(ea.backgroundColor, eb.backgroundColor, u)
-    : (u < 0.5 ? (ea.backgroundColor ? [...ea.backgroundColor] : null) : (eb.backgroundColor ? [...eb.backgroundColor] : null));
+    : (pick.backgroundColor ? [...pick.backgroundColor] : null);
 
   const boxCount = Math.max(ea.softboxes.length, eb.softboxes.length);
   out.softboxes = [];
@@ -209,19 +214,19 @@ export function lerpEnvironment(a, b, t = 0.5) {
 }
 
 // Compact 24-hour solar arc keyframes: [hour, preset, sunEl, sunAz, sunRGB(3), sunInt, ambInt, zenRGB(3), horRGB(3), gndRGB(3), clouds, fog, fogH, exp, bloom, bloomT, vig, sh]
-const TOD_MIDNIGHT = /* @__PURE__ */ Object.freeze([0, 'night', 28, 205, 0.44, 0.60, 0.94, 0.62, 0.34, 0.008, 0.015, 0.046, 0.030, 0.052, 0.105, 0.010, 0.018, 0.038, 0.28, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82]);
+const TOD_MIDNIGHT = [0, 'night', 28, 205, 0.44, 0.60, 0.94, 0.62, 0.34, 0.008, 0.015, 0.046, 0.030, 0.052, 0.105, 0.010, 0.018, 0.038, 0.28, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82];
 const TOD_FRAMES = /* @__PURE__ */ Object.freeze([
   TOD_MIDNIGHT,
-  Object.freeze([4.5, 'night', 5.5, 72, 0.64, 0.56, 0.72, 0.82, 0.44, 0.018, 0.032, 0.090, 0.24, 0.19, 0.32, 0.024, 0.028, 0.052, 0.34, 0.0010, 0.040, 1.18, 0.30, 0.94, 0.14, 0.85]),
-  Object.freeze([6.0, 'dawn', 8.5, 82, 1.0, 0.62, 0.36, 3.15, 0.80, 0.082, 0.165, 0.40, 0.89, 0.59, 0.48, 0.085, 0.115, 0.155, 0.38, 0.0010, 0.044, 1.09, 0.26, 1.04, 0.11, 0.94]),
-  Object.freeze([8.5, 'coastal', 30, 108, 1.0, 0.91, 0.77, 4.15, 0.94, 0.068, 0.22, 0.56, 0.58, 0.74, 0.88, 0.105, 0.155, 0.21, 0.40, 0.0006, 0.035, 1.07, 0.22, 1.15, 0.10, 1.0]),
-  Object.freeze([12.5, 'outdoor', 68, 180, 1.0, 0.97, 0.92, 4.55, 0.98, 0.064, 0.235, 0.63, 0.60, 0.77, 0.92, 0.14, 0.16, 0.17, 0.32, 0.0005, 0.030, 1.02, 0.18, 1.20, 0.08, 1.0]),
-  Object.freeze([16.5, 'coastal', 28, 242, 1.0, 0.87, 0.68, 4.1, 0.90, 0.068, 0.20, 0.52, 0.67, 0.72, 0.82, 0.11, 0.14, 0.18, 0.42, 0.00065, 0.036, 1.06, 0.23, 1.12, 0.10, 0.98]),
-  Object.freeze([18.2, 'sunset', 9.5, 262, 1.0, 0.54, 0.22, 3.6, 0.70, 0.075, 0.12, 0.32, 0.95, 0.48, 0.23, 0.10, 0.085, 0.085, 0.45, 0.0009, 0.038, 1.09, 0.29, 1.04, 0.12, 0.95]),
-  Object.freeze([19.6, 'dusk', 4.5, 274, 0.95, 0.42, 0.20, 1.85, 0.56, 0.032, 0.055, 0.175, 0.64, 0.30, 0.24, 0.042, 0.055, 0.095, 0.48, 0.0010, 0.040, 1.15, 0.31, 0.98, 0.14, 0.88]),
-  Object.freeze([21.2, 'night', 22, 225, 0.46, 0.62, 0.92, 0.68, 0.36, 0.010, 0.018, 0.052, 0.038, 0.062, 0.12, 0.012, 0.020, 0.042, 0.30, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82]),
-  Object.freeze([24.0, ...TOD_MIDNIGHT.slice(1)]),
-]);
+  [4.5, 'night', 5.5, 72, 0.64, 0.56, 0.72, 0.82, 0.44, 0.018, 0.032, 0.090, 0.24, 0.19, 0.32, 0.024, 0.028, 0.052, 0.34, 0.0010, 0.040, 1.18, 0.30, 0.94, 0.14, 0.85],
+  [6.0, 'dawn', 8.5, 82, 1.0, 0.62, 0.36, 3.15, 0.80, 0.082, 0.165, 0.40, 0.89, 0.59, 0.48, 0.085, 0.115, 0.155, 0.38, 0.0010, 0.044, 1.09, 0.26, 1.04, 0.11, 0.94],
+  [8.5, 'coastal', 30, 108, 1.0, 0.91, 0.77, 4.15, 0.94, 0.068, 0.22, 0.56, 0.58, 0.74, 0.88, 0.105, 0.155, 0.21, 0.40, 0.0006, 0.035, 1.07, 0.22, 1.15, 0.10, 1.0],
+  [12.5, 'outdoor', 68, 180, 1.0, 0.97, 0.92, 4.55, 0.98, 0.064, 0.235, 0.63, 0.60, 0.77, 0.92, 0.14, 0.16, 0.17, 0.32, 0.0005, 0.030, 1.02, 0.18, 1.20, 0.08, 1.0],
+  [16.5, 'coastal', 28, 242, 1.0, 0.87, 0.68, 4.1, 0.90, 0.068, 0.20, 0.52, 0.67, 0.72, 0.82, 0.11, 0.14, 0.18, 0.42, 0.00065, 0.036, 1.06, 0.23, 1.12, 0.10, 0.98],
+  [18.2, 'sunset', 9.5, 262, 1.0, 0.54, 0.22, 3.6, 0.70, 0.075, 0.12, 0.32, 0.95, 0.48, 0.23, 0.10, 0.085, 0.085, 0.45, 0.0009, 0.038, 1.09, 0.29, 1.04, 0.12, 0.95],
+  [19.6, 'dusk', 4.5, 274, 0.95, 0.42, 0.20, 1.85, 0.56, 0.032, 0.055, 0.175, 0.64, 0.30, 0.24, 0.042, 0.055, 0.095, 0.48, 0.0010, 0.040, 1.15, 0.31, 0.98, 0.14, 0.88],
+  [21.2, 'night', 22, 225, 0.46, 0.62, 0.92, 0.68, 0.36, 0.010, 0.018, 0.052, 0.038, 0.062, 0.12, 0.012, 0.020, 0.042, 0.30, 0.0008, 0.035, 1.24, 0.33, 0.86, 0.16, 0.82],
+  [24.0, ...TOD_MIDNIGHT.slice(1)],
+].map((r) => Object.freeze(r)));
 
 /** Lean numeric 24-hour solar arc generator (no color-table dependency; used by `viewer.setTimeOfDay` and `environmentAtTimeOfDay`). */
 export function timeOfDayPatch(hour = 12, opts = null) {

@@ -438,6 +438,26 @@ export interface Softbox {
   width?: number;
 }
 
+/** Fixed world-space orthographic sun shadow volume (sphere or rectangular frustum). */
+export interface SunShadowBounds {
+  /** World-space focus point in metres (defaults to `[0, 0, 0]`). */
+  center?: Vec3Input;
+  /** Half-width in metres for a square frustum (ignored when `left`/`right`/`bottom`/`top` are set). */
+  radius?: number;
+  left?: number;
+  right?: number;
+  bottom?: number;
+  top?: number;
+  /** Distance from `center` along `sunDir` for the shadow camera eye (metres). */
+  back?: number;
+  /** Alias for `back` (metres). */
+  distance?: number;
+  near?: number;
+  far?: number;
+  /** Use a single high-density shadow cascade instead of 2 CSM cascades (default `true` for fixed bounds). */
+  singleCascade?: boolean;
+}
+
 /** Environment settings. Everything is optional and starts from the preset. */
 export interface EnvironmentInput {
   /** Default 'outdoor'. */
@@ -474,6 +494,10 @@ export interface EnvironmentInput {
   shadowRange?: number;
   /** Optional world-space sun shadow normal bias override in metres; `null` uses the adaptive cascade formula. */
   shadowNormalBias?: number | null;
+  /** Optional fixed world-space sun shadow volume (eliminates camera-tracking shadow re-renders while moving); `null` uses camera-fitted CSM. */
+  shadowBounds?: SunShadowBounds | null;
+  /** Automatically re-render sun shadows when the camera moves (default `true`); set `false` for static baked sun shadows refreshed via `invalidateSunShadow()` or scene/sun changes. */
+  shadowAutoUpdate?: boolean;
   ssaoStrength?: number;
   ssaoRadius?: number;
   ssgiStrength?: number;
@@ -488,7 +512,7 @@ export interface EnvironmentInput {
 }
 
 /** What `normalizeEnvironment` returns: a value for every setting. Itself valid input. */
-export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'backgroundColor' | 'windDir' | 'softboxes' | 'shadowNormalBias'>> {
+export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'sunDir' | 'sunColor' | 'skyZenith' | 'skyHorizon' | 'groundColor' | 'backgroundColor' | 'windDir' | 'softboxes' | 'shadowNormalBias' | 'shadowBounds'>> {
   sunDir: Vec3;
   sunColor: Vec3;
   skyZenith: Vec3;
@@ -496,6 +520,7 @@ export interface ResolvedEnvironment extends Required<Omit<EnvironmentInput, 'su
   groundColor: Vec3;
   backgroundColor: Vec3 | null;
   shadowNormalBias: number | null;
+  shadowBounds: SunShadowBounds | null;
   windDir: Vec2;
   softboxes: Array<{ dir: Vec3; color: Vec3; intensity: number; width: number }>;
 }

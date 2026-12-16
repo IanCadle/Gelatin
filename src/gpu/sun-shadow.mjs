@@ -77,12 +77,12 @@ const UP_Y = /* @__PURE__ */ new Float32Array([0, 1, 0]);
 const UP_Z = /* @__PURE__ */ new Float32Array([0, 0, 1]);
 
 /** The matrix of one sun shadow map of `size` pixels, moved in whole texels so edges never shimmer. */
-export function sunMatrix({ center, radius, back, near, far }, sun, size, ortho, out = new Float32Array(16)) {
+export function sunMatrix({ center, radius, back, near, far, left, right, bottom, top }, sun, size, ortho, out = new Float32Array(16)) {
   EYE_TMP[0] = center[0] + sun[0] * back;
   EYE_TMP[1] = center[1] + sun[1] * back;
   EYE_TMP[2] = center[2] + sun[2] * back;
   mat4.lookAt(EYE_TMP, center, Math.abs(sun[1]) > 0.96 ? UP_Z : UP_Y, VIEW);
-  mat4.multiply(ortho(-radius, radius, -radius, radius, near, far, PROJECTION), VIEW, out);
+  mat4.multiply(ortho(left ?? -radius, right ?? radius, bottom ?? -radius, top ?? radius, near, far, PROJECTION), VIEW, out);
   const half = size * 0.5;
   out[12] = Math.round(out[12] * half) / half;
   out[13] = Math.round(out[13] * half) / half;

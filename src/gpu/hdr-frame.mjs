@@ -144,8 +144,9 @@ export function bindHdrGroups(r, { g, part, frame, materials, ext, main, xA, xO,
 export function renderHdrPath(r, c) {
   const { enc, lists, opts, viewport, eye, msaa, seeThrough, ao, ssr, taa, smooth, needsDepth, useGpuCull, clearValue, wantZPrepass, drawCulledMain, drawCustom, worldDepth, hasCustom } = c;
   const rt = r._rt, bg = r._bg, pipes = r._pipes, s = r._settings, e = s.environment, width = r.width, height = r.height;
-  const customNeedsOpq = Boolean(c.customNeedsOpq), customNeedsDepth = Boolean(c.customNeedsDepth);
-  const captureOpq = seeThrough || customNeedsOpq;
+  const customNeedsOpq = Boolean(c.customNeedsOpq);
+  const needTrBg = lists.water.length > 0 || lists.glass.length > 0;
+  const captureOpq = needTrBg || (ao && seeThrough) || customNeedsOpq || Boolean(r._preLightingHook);
   const oceanWl = r._oceanIfft ? (r._oceanIfft.waterLevelOverride != null ? r._oceanIfft.waterLevelOverride - r._rteOrigin[1] : e.waterLevel - r._rteOrigin[1]) : 0;
   const oceanUnderwater = Boolean(r._oceanIfft && eye[1] < oceanWl + 0.15);
   let calls = 0, triangles = 0;
@@ -231,8 +232,9 @@ export function renderHdrPath(r, c) {
   }
 
   const size = [width, height, 1];
-  // When msaa === 1 and only TAA/SSR need depth (no seeThrough/AO/contact/external depth requests), bg.taa/bg.ssr read rt.dv directly — skip the 3.7 MB depth copy!
-  const needOdCopy = needsDepth && (msaa || seeThrough || ao || s.contactShadows || r._depthRequests > 0 || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || customNeedsDepth);
+  // When msaa === 1 and only TAA/SSR/postProcess need depth (no water/glass/AO/contact/preLighting/inline depth reads), read rt.dv directly — skip the 8.3 MB depth copy!
+  const inlineDepthCustom = r._working('render').some((x) => x.needsDepth && (x.stage === 'postOpaque' || x.stage === 'transparent'));
+  const needOdCopy = needsDepth && (msaa || needTrBg || ao || s.contactShadows || activeVis.length > 0 || Boolean(r._preLightingHook) || worldDepth || inlineDepthCustom);
   if (needOdCopy) {
     if (msaa) {
       const p = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: rt.odv, depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' } });
@@ -240,8 +242,10 @@ export function renderHdrPath(r, c) {
       if (drPipe) { p.setPipeline(drPipe); p.setBindGroup(0, bg.dRes); p.draw(3); calls++; }
       p.end();
     } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, size);
+    r._depthInDv = false;
     r._hasDepth = !viewport;
   } else if (needsDepth) {
+    r._depthInDv = !msaa && Boolean(rt.dv);
     r._hasDepth = !viewport;
   }
   if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, rt.odv ?? (!msaa ? rt.dv : null));
@@ -264,7 +268,7 @@ export function renderHdrPath(r, c) {
   if (seeThrough) {
     // 1x transparent pass over resolved opaque color (rt.hv). Never alias writable depthStencilAttachment with sampled rt.odv:
     const writesDepth = lists.water.length > 0 || Boolean(c.transWritesDepth);
-    const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater;
+    const keepPostDepth = hasWboit || ssr || taa || oceanUnderwater || (needsDepth && !needOdCopy);
     let transDepth;
     let wboitDepthView;
     if (!msaa) {
