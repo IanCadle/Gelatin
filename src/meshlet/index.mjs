@@ -1071,7 +1071,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       wgsl: dgWgsl ? injectDdgiWgsl(rawWgsl, dgWgsl) : rawWgsl,
       vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct', traits: () => traits,
       bindGroupLayoutEntries: [...bindings([V | F, V, V, V, V, V, F], 'urrrrrr'), texture(7), texture(8), texture(9)],
-      createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; g.pass2FwdPipe = null; return { get triangles() { return lastStats.visibleTriangles || batch.lod0Tris; } }; },
+      createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; g.p2P = []; return { get triangles() { return lastStats.visibleTriangles || batch.lod0Tris; } }; },
       draw(pass) {
         if (!drawable() || state.visBufferActive) return;
         pass.setBindGroup(1, groups().draw);
@@ -1082,19 +1082,15 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       id: pass2Id, stage: 'postOpaque', supportsDirect: true, bindGroupLayoutEntries: [], createResources: () => ({}),
       execute(enc, ctx) {
         if (!drawable() || state.visBufferActive || !pass2Pending) return;
-        const targets = host?.getFrameGraphTargets?.();
-        const depthView = ctx.resolvedDepthView ?? targets?.resolvedDepthView ?? targets?.depthView;
+        const targets = host?.getFrameGraphTargets?.(), depthView = ctx.resolvedDepthView ?? targets?.resolvedDepthView ?? targets?.depthView;
         if (!depthView || !encodePass2HiZ(enc, depthView, ctx.width, ctx.height)) return;
-        const colorView = ctx.hdrColorView ?? targets?.colorView;
+        const isDir = Boolean(targets?.isDirectSwapchain), colorView = isDir ? targets?.colorView : (ctx.hdrColorView ?? targets?.colorView);
         const drawDepth = (ctx.msaa ?? 1) > 1 ? depthView : (targets?.depthView ?? depthView);
         if (!colorView || !drawDepth) return;
         enc.copyBufferToBuffer?.(g.draw, 4, g.pullCfg, 268, 4);
-        const isDir = Boolean(targets?.isDirectSwapchain);
         const baseDesc = isDir ? fwdEntry?.directDescribed : fwdEntry?.described;
         let pipe = isDir ? fwdEntry?.directPipeline : fwdEntry?.pipeline;
-        if ((ctx.msaa ?? 1) > 1 && baseDesc && device) {
-          pipe = (g.pass2FwdPipe ??= device.createRenderPipeline({ ...baseDesc, multisample: { count: 1 } }));
-        }
+        if ((ctx.msaa ?? 1) > 1 && baseDesc && device) pipe = ((g.p2P ??= [])[+isDir] ??= device.createRenderPipeline({ ...baseDesc, multisample: { count: 1 } }));
         if (!pipe) return;
         const rp = enc.beginRenderPass({
           colorAttachments: [{ view: colorView, loadOp: 'load', storeOp: 'store' }],

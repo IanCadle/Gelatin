@@ -745,3 +745,78 @@ test('Pipelines._evictLruField protects current-frame pipelines while evicting s
   truncDv.setUint32(12, G4PK_HEADER_BYTES, true);
   assert.throws(() => parseG4PackToc(truncToc), RangeError);
 });
+
+// ----------------------------------------------------------------------------
+// 10. Forward-1x Pass-2 Hi-Z attachment format compatibility across Direct <-> HDR transitions (MSAA 4x)
+// ----------------------------------------------------------------------------
+test('Forward Pass-2 Hi-Z matches exact RenderPass attachment format & sampleCount across Direct <-> HDR switches', async () => {
+  install();
+  log.errors.length = 0;
+
+  const r = new WebGpuCinemaRenderer({ msaa: 4, ssao: false, ssgi: false, ssr: false, taa: false, shadows: false });
+  let rt = null;
+  try {
+    await r.init(canvas(320, 180));
+    const hdrScene = createScene({ preset: 'studio', bloomStrength: 0.4 });
+    hdrScene.add('wall', BOX_MESH, { color: '#cc3333' }, { pos: [0, 0, 2] });
+    await r.setScene(hdrScene);
+    await r.whenTexturesReady();
+    // Render 1 HDR frame first so rt.h (rgba16float) is allocated!
+    r.render(CAMERA, 0);
+    await r.device.queue.onSubmittedWorkDone();
+
+    // Switch to a flat direct-eligible scene while rt.h (rgba16float) STILL exists from the earlier HDR scene!
+    const flatScene = createScene({ preset: 'coastal', bloomStrength: 0, cloudCoverage: 0, fogDensity: 0, vignette: 0 });
+    flatScene.add('wall', BOX_MESH, { color: '#cc3333' }, { pos: [0, 0, 2] });
+    await r.setScene(flatScene);
+    await r.whenTexturesReady();
+
+    const asset = buildMeshletHierarchy(geom.sphere(1.2, 32, 24), { maxTrisPerMeshlet: 64, maxLodLevels: 3 });
+    rt = attachMeshletRuntime(r, asset, {
+      id: 'fwd_dir_hdr_switch',
+      instances: Array.from({ length: 12 }, (_, i) => ({ pos: [i * 2.5 - 12, 0, 0] })),
+      occlusionCulling: true,
+      visBuffer: false,
+      castShadow: false,
+    });
+    await rt.whenTexturesReady();
+
+    log.calls.length = 0;
+    // Direct-to-swapchain frames (swapView bgra8unorm, while stale rt.h rgba16float still exists!)
+    for (let i = 0; i < 3; i++) {
+      assert.equal(r.render({ ...CAMERA, eye: [i * 0.05, 2, 10] }, 0.05 + i * 0.016), true);
+      await r.device.queue.onSubmittedWorkDone();
+    }
+    // Switch live to HDR mode (rgba16float) — Pass-2 must NOT reuse the cached Direct bgra8unorm pipeline!
+    r.setEnvironment({ bloomStrength: 0.4 });
+    for (let i = 0; i < 3; i++) {
+      assert.equal(r.render({ ...CAMERA, eye: [0.2 + i * 0.05, 2, 10] }, 0.1 + i * 0.016), true);
+      await r.device.queue.onSubmittedWorkDone();
+    }
+
+    const pass2Draws = log.calls.filter(
+      (c) => c.pipeline?.d?.vertex?.entryPoint === 'vs_meshlet' && c.pass?.colorAttachments?.[0]?.loadOp === 'load',
+    );
+    const seen = pass2Draws.map((c) => {
+      const ca = c.pass.colorAttachments[0];
+      return {
+        viewFmt: ca.view?.tex?.format ?? r.swapFormat,
+        viewSamples: ca.view?.tex?.d?.sampleCount ?? 1,
+        pipeFmt: c.pipeline.d.fragment.targets[0].format,
+        pipeSamples: c.pipeline.d.multisample?.count ?? 1,
+      };
+    });
+
+    assert.ok(seen.length >= 2, `Expected Pass-2 rescue draws across Direct and HDR modes, saw ${seen.length}`);
+    assert.ok(seen.some((x) => x.viewFmt === r.swapFormat), 'Expected Direct-mode Pass-2 draw into swapFormat');
+    assert.ok(seen.some((x) => x.viewFmt === 'rgba16float'), 'Expected HDR-mode Pass-2 draw into rgba16float');
+    for (const s of seen) {
+      assert.equal(s.pipeFmt, s.viewFmt, `Pass-2 pipeline format (${s.pipeFmt}) must match RenderPass color target (${s.viewFmt})`);
+      assert.equal(s.pipeSamples, s.viewSamples, `Pass-2 pipeline sampleCount (${s.pipeSamples}) must match RenderPass target (${s.viewSamples})`);
+    }
+    assert.deepEqual(log.errors, []);
+  } finally {
+    rt?.dispose();
+    r.dispose();
+  }
+});

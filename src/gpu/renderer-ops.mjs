@@ -142,7 +142,7 @@ export function makePassCtx(r, baseCtx, extra = null) {
   }
   const out = {
     ...baseCtx,
-    hdrColorView: rt.hv ?? r._currentSwapView ?? null,
+    hdrColorView: r._currentSwapView ?? rt.hv ?? null,
     opaqueColorView: rt.ocv ?? null,
     resolvedDepthView: (r._depthInDv && msaa1 ? rt.dv : rt.odv) ?? (msaa1 ? rt.dv ?? null : null),
     velocityView,
