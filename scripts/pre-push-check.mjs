@@ -161,6 +161,32 @@ export function runPrePushChecks() {
   }
 
   console.log('\n[pre-push] PASS — all 7 release gates green.');
+  printNpmSyncReminder();
+}
+
+export function printNpmSyncReminder(rootDir = ROOT) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+    const pkgName = pkg.name;
+    const localVer = pkg.version;
+    const published = execFileSync(NPM, ['view', pkgName, 'version'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      timeout: 4000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(NPM),
+    }).trim();
+    if (published === localVer) {
+      console.log(`[pre-push] npm sync OK: ${pkgName}@${localVer} is live on npm.`);
+    } else {
+      console.log(
+        `\n[pre-push] REMINDER: ${pkgName}@${localVer} is NOT live on npm yet (npm latest: ${published || 'none'}).` +
+        `\n[pre-push] After CI is green for a release, publish with: npm publish --access public`,
+      );
+    }
+  } catch {
+    // Offline or npm registry unreachable during local push; reminder is best-effort and never blocks git push.
+  }
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';
