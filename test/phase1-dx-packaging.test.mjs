@@ -94,7 +94,8 @@ function createMiniReact({ ssr = false } = {}) {
     render(fn, { strictDoubleInvoke = false, assignRef = null } = {}) {
       cursor = 0;
       const out = fn();
-      if (assignRef && out?.props?.ref) out.props.ref.current = assignRef;
+      const hostRef = out?.children?.[0]?.props?.ref ?? out?.props?.ref;
+      if (assignRef && hostRef) hostRef.current = assignRef;
       if (!ssr) runPendingEffects({ strictDoubleInvoke });
       return out;
     },
@@ -250,7 +251,8 @@ test('@gelatin/engine/react is strictly SSR-safe in a clean Node process with no
     assert.equal('quality' in el.props, false, 'viewer props must not leak onto DOM div');
     assert.equal('shadows' in el.props, false, 'viewer props must not leak onto DOM div');
     assert.equal('scene' in el.props, false, 'scene prop must not leak onto DOM div');
-    assert.deepEqual(el.children, ['Loading 3D...']);
+    assert.equal(el.children[0]?.props?.['data-gelatin-canvas-host'], '');
+    assert.deepEqual(el.children[1]?.children, ['Loading 3D...']);
 
     await assert.rejects(() => mod.mountViewerWithAbort('#app'), /SSR|document is undefined/i);
     assert.equal(await mod.mountViewerWithAbort('#app', null, { signal: AbortSignal.abort() }), null);
@@ -355,7 +357,7 @@ test('useGelatinViewer & createGelatinReact survive React 18/19 StrictMode doubl
 
     // StrictMode mount: runs mount1 -> cleanup1 (aborts mount1) -> mount2
     const el1 = mini.render(() => GelatinCanvas(props), { strictDoubleInvoke: true, assignRef: hostEl });
-    assert.deepEqual(el1.children, ['loading']);
+    assert.deepEqual(el1.children[1]?.children, ['loading']);
     await flushMicrotasks();
     assert.equal(mounts.length, 2, 'StrictMode double-invoke should issue 2 mounts');
     assert.equal(mounts[0].opts.signal.aborted, true, 'first StrictMode mount signal must be aborted');
@@ -384,7 +386,7 @@ test('useGelatinViewer & createGelatinReact survive React 18/19 StrictMode doubl
     props = { ...props, scene: sceneB, aov: 'normal' };
     const el2 = mini.render(() => GelatinCanvas(props));
     await flushMicrotasks();
-    assert.deepEqual(el2.children, [null], 'fallback must clear once viewer is ready');
+    assert.equal(el2.children[1], null, 'fallback must clear once viewer is ready');
     assert.equal(mounts.length, 2, 'updating scene/aov must NOT remount viewer');
     assert.equal(liveViewer.calls.scenes.length, 1);
     assert.equal(liveViewer.calls.scenes[0].scene, sceneB);

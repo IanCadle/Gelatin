@@ -38,6 +38,8 @@ struct RibbonParams{hdr:vec4u,style:vec4f};
 
 struct RibbonVsOut{
   @builtin(position)clip:vec4f,
+  // Perspective-premultiplied (segInfo * clip.w) recovered via (i.segInfo * i.clip.w) for exact screen-space linear
+  // interpolation without requiring Capabilities::LINEAR_INTERPOLATION (100% WebGPU 1.0 + Naga 31.0.1 legal!).
   @location(0)segInfo:vec4f,
   @location(1)vCol:vec4f,
   @location(2)worldPos:vec3f,
@@ -116,13 +118,14 @@ fn fetchExtraCol(gv:u32)->vec4f{
   let alongPx=select(-pad,segLenPx+pad,isEnd);
   let perpPx=side*pad;
   let wLen=length(wp1-wp0);
-  return RibbonVsOut(clip,vec4f(alongPx,perpPx,segLenPx,hwPx),select(vc0,vc1,isEnd),select(wp0,wp1,isEnd),wLen,inst.ids.y,inst.ids.w);
+  return RibbonVsOut(clip,vec4f(alongPx,perpPx,segLenPx,hwPx)*clip.w,select(vc0,vc1,isEnd),select(wp0,wp1,isEnd),wLen,inst.ids.y,inst.ids.w);
 }
 
 fn evalRibbonCov(i:RibbonVsOut)->f32{
-  let clampedX=clamp(i.segInfo.x,0.0,i.segInfo.z);
-  let dist=length(vec2f(i.segInfo.x-clampedX,i.segInfo.y));
-  let hw=i.segInfo.w;
+  let seg=i.segInfo*i.clip.w;
+  let clampedX=clamp(seg.x,0.0,seg.z);
+  let dist=length(vec2f(seg.x-clampedX,seg.y));
+  let hw=seg.w;
   let aa=0.65;
   var cov=1.0-smoothstep(max(hw-aa,0.0),hw+aa,dist);
   if(hw<0.75){cov*=clamp(hw/0.75,0.25,1.0);}
@@ -131,7 +134,7 @@ fn evalRibbonCov(i:RibbonVsOut)->f32{
     let gap=max(u_rib.style.z,0.0);
     let period=dash+gap;
     if(period>1e-4&&gap>0.0){
-      let coord=select(clampedX,(clampedX/max(i.segInfo.z,1e-4))*i.worldLen,(u_rib.hdr.w&4u)!=0u);
+      let coord=select(clampedX,(clampedX/max(seg.z,1e-4))*i.worldLen,(u_rib.hdr.w&4u)!=0u);
       let phase=coord-floor(coord/period)*period;
       if(phase>dash){return 0.0;}
     }

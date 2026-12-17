@@ -5,9 +5,9 @@ Gelatin is licensed under the MIT License (see LICENSE).
 The codebase contains JavaScript, WGSL, and `#![no_std]` Rust/WASM
 implementations in two distinct categories:
   (a) Algorithm- and format-compatible implementations modeled on published
-      open-source projects and wire formats (Sections 1–3 below).
+      open-source projects and wire formats (Sections 1–5 below).
   (b) Independent clean-room implementations of published specifications,
-      research papers, and public-domain hash/PRNG algorithms (Sections 4–8 below).
+      research papers, and public-domain hash/PRNG algorithms (Sections 6–10 below).
 
 --- (a) Algorithm- and Format-Compatible Implementations ---
 
@@ -34,23 +34,41 @@ implementations in two distinct categories:
           horizon-search visibility bitmask integration and edge-aware spatial
           denoising.
 
+4. AMD FidelityFX FSR / RCAS (MIT License)
+   Copyright (c) 2021-2024 Advanced Micro Devices, Inc.
+   Used in: `src/gpu/taau.mjs`
+   Scope: Algorithm-compatible Robust Contrast Adaptive Sharpening (RCAS)
+          filter weights and analytic temporal anti-aliasing / upsampling
+          reconstruction flow.
+
+5. AgX Minimal Polynomial Tone-Mapping Approximation (MIT License)
+   Copyright (c) 2022-2023 Troy Sobotka, Benjamin Wrensch (iolite-engine)
+   Used in: `src/gpu/pbr-include.mjs`, `src/gpu/post-shaders.mjs`
+   Scope: AgX inset/outset colour matrices and 6th-order polynomial sigmoid
+          approximation for physically plausible high-dynamic-range highlight
+          desaturation.
+
 --- (b) Clean-Room Implementations of Published Specifications & Papers ---
 
-4. Linearly Transformed Cosines (LTC) Polygonal Area Lights
+6. Linearly Transformed Cosines (LTC) Polygonal Area Lights
    Eric Heitz, Jonathan Dupuy, Stephen Hill, David Neubelt (SIGGRAPH 2016)
    Used in: `src/gpu/ltc-decals.mjs`
    Scope: Clean-room implementation of analytic GGX polygonal area-light
           irradiance approximation and precomputed LTC inverse-matrix lookup
           tables.
 
-5. Khronos PBR Neutral Tone Mapping & glTF 2.0 Extensions (Apache License 2.0 / Khronos)
+7. Khronos PBR Neutral Tone Mapping & glTF 2.0 Extensions (Apache License 2.0 / Khronos)
    Copyright (c) Khronos Group Inc.
    Used in: `src/gpu/post-shaders.mjs`, `src/gpu/pbr-include.mjs`, `src/gltf/`
    Scope: Clean-room implementation of the Khronos PBR Neutral tone-mapping
           operator and glTF 2.0 / `KHR_materials_*` physically based rendering
           material specifications.
 
-6. Additional Published Graphics & Geometry Algorithms
+8. Additional Published Graphics & Geometry Algorithms
+   - A Scalable and Production Ready Sky and Atmosphere Rendering Technique:
+     Sebastien Hillaire (EGSR 2020) (`src/gpu/planet-atmo.mjs`)
+   - Snapdragon Game Super Resolution 2 (SGSR2-class 2-pass mobile upscaler):
+     Qualcomm Technologies, Inc. (2024) (`src/gpu/taau.mjs`)
    - CWBVH (8-wide Compressed Wide BVH): Henri Ylitie, Tero Karras, Samuli Laine (HPG 2017)
      (`crates/gelatin-bvh`, `src/wasm/bvh-js.mjs`)
    - Rotation-Minimizing Frames (Double Reflection): Wenping Wang et al. (ACM TOG 2008)
@@ -60,7 +78,7 @@ implementations in two distinct categories:
    - Angle-Weighted Pseudonormals for Signed Distance Computation: J. Andreas Baerentzen,
      Henrik Aanaes (IEEE TVCG 2005) (`src/sim/bvh.mjs`)
 
-7. Published Hash & Pseudo-Random Number Generator (PRNG) Algorithms
+9. Published Hash & Pseudo-Random Number Generator (PRNG) Algorithms
    - FNV-1a (32-bit Fowler–Noll–Vo, offset basis `2166136261`, prime `16777619`; public domain):
      Glenn Fowler, Landon Curt Noll, Kiem-Phong Vo
      Used in: `src/core/random.mjs`, `src/field/ast.mjs`, `src/field/index.mjs`,
@@ -94,7 +112,7 @@ implementations in two distinct categories:
               `src/meshlet/index.mjs`, `src/meshlet/visbuffer.mjs`, `src/viewer/software.mjs`,
               `src/viewer/webgl2.mjs`
 
-8. Subsurface Scattering, Hair/Strand Shading & Stochastic Transparency Papers
+10. Subsurface Scattering, Hair/Strand Shading & Stochastic Transparency Papers
    - Separable Subsurface Scattering (SSSS):
      Jorge Jimenez, Veronica Sundstedt, Diego Gutierrez (SIGGRAPH 2009);
      Jorge Jimenez, Karoly Zsolnai, Adrian Jarabo, Christian Freude, Thomas Auzinger,
@@ -116,7 +134,7 @@ implementations in two distinct categories:
 
 --- License Notices for Referenced Open-Source Projects ---
 
-MIT License (applicable to meshoptimizer and Intel XeGTAO above):
+MIT License (applicable to meshoptimizer, Intel XeGTAO, AMD FidelityFX RCAS, and AgX Minimal Approximation above):
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

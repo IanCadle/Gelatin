@@ -515,6 +515,17 @@ fn cs_jfa_outline(@builtin(global_invocation_id) gid: vec3u) {
 const STRIDE = 256;
 const MAX_JFA_STEPS = 8;
 
+function normalizeOutlineRgba(c, fb = [0.08, 0.07, 0.11, 1.0]) {
+  if (c == null) return [...fb];
+  if (Array.isArray(c) || ArrayBuffer.isView(c)) {
+    const rgb = parseColorLinear([c[0], c[1], c[2]], fb.slice(0, 3));
+    const a = c.length >= 4 && Number.isFinite(Number(c[3])) ? Number(c[3]) : 1.0;
+    return [rgb[0], rgb[1], rgb[2], a];
+  }
+  const rgb = parseColorLinear(c, fb.slice(0, 3));
+  return [rgb[0], rgb[1], rgb[2], 1.0];
+}
+
 export class StylizedOutlinePass {
   constructor(device, opts = {}) {
     this.device = device;
@@ -522,7 +533,7 @@ export class StylizedOutlinePass {
     this.width = Math.max(16, (opts.width ?? 1280) | 0);
     this.height = Math.max(16, (opts.height ?? 720) | 0);
     this.outlineWidth = opts.outlineWidth ?? 2.0;
-    this.outlineColor = opts.outlineColor ? [...opts.outlineColor] : [0.08, 0.07, 0.11, 1.0];
+    this.outlineColor = normalizeOutlineRgba(opts.outlineColor);
     this.aaSoftness = opts.aaSoftness ?? 0.65;
     this.depthThreshold = opts.depthThreshold ?? 0.045;
     this.normalThreshold = opts.normalThreshold ?? 0.35;
@@ -651,7 +662,7 @@ export class StylizedOutlinePass {
     const olSlot = MAX_JFA_STEPS + 1;
     const ou = new Uint32Array(this.uniData, olSlot * STRIDE, 12);
     const of32 = new Float32Array(this.uniData, olSlot * STRIDE, 12);
-    const col = inputs.outlineColor ?? this.outlineColor;
+    const col = inputs.outlineColor != null ? normalizeOutlineRgba(inputs.outlineColor, this.outlineColor) : this.outlineColor;
     ou[0] = this.width; ou[1] = this.height;
     of32[2] = widthPx;
     of32[3] = inputs.aaSoftness ?? this.aaSoftness;

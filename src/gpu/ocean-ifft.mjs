@@ -14,8 +14,37 @@ const TWO_PI = Math.PI * 2;
 const DEG2RAD = Math.PI / 180;
 const LOOP_SEC = 300.0;
 
-export const WATER_UNIFORM_BYTES = 160;
+export const WATER_UNIFORM_BYTES = 224;
 export const DEFAULT_CASCADE_LENGTHS = Object.freeze([187.0, 29.0, 4.7]);
+
+const posMod = (x, m) => ((x % m) + m) % m;
+
+/**
+ * Compute Float64 RTE-invariant cascade UV offsets (`[0, 1)`) and legacy Gerstner phase offsets (`[0, 2pi)`).
+ * Added in shader space to camera-relative `(wp - rteOrigin).xz` so ocean waves and caustics stay
+ * seamless across 256 m RTE origin rebases and match `sampleOceanState(worldX, worldZ)` identically.
+ */
+export function computeOceanRteOffsets(rteOrigin, cascadeLengths = DEFAULT_CASCADE_LENGTHS, causticScale = 1.0) {
+  const ox = Number(rteOrigin?.[0]) || 0;
+  const oz = Number(rteOrigin?.[2]) || 0;
+  const L0 = Math.max(Number(cascadeLengths?.[0]) || 187.0, 0.5);
+  const L1 = Math.max(Number(cascadeLengths?.[1]) || 29.0, 0.5);
+  const L2 = Math.max(Number(cascadeLengths?.[2]) || 4.7, 0.5);
+  const cSc = Math.max(Number(causticScale) || 1.0, 0.1);
+  const L2c = L2 * cSc;
+  const L1c = L1 * cSc;
+  const gPh = new Float32Array(6);
+  for (let i = 0; i < 6; i++) {
+    const [wx, wz, , wl] = OCEAN_WAVES[i];
+    gPh[i] = (posMod(wx * ox + wz * oz, wl) * TWO_PI) / wl;
+  }
+  return {
+    rteUv01: [posMod(ox, L0) / L0, posMod(oz, L0) / L0, posMod(ox, L1) / L1, posMod(oz, L1) / L1],
+    rteUv2C: [posMod(ox, L2) / L2, posMod(oz, L2) / L2, posMod(ox, L2c) / L2c, posMod(oz, L2c) / L2c],
+    gerstPhase0: [gPh[0], gPh[1], gPh[2], gPh[3]],
+    gerstPhase1: [gPh[4], gPh[5], posMod(ox, L1c) / L1c, posMod(oz, L1c) / L1c],
+  };
+}
 
 /**
  * Hasselmann (1973) JONSWAP wave spectrum multiplied by Bouws (1985) TMA finite-depth attenuation factor.
@@ -1430,7 +1459,7 @@ export class OceanIfftSimulation {
     const f = this._wF, u = this._wU;
     const rte = envCtx?.rteOrigin ?? [0, 0, 0];
     const wl = this.waterLevelOverride != null ? (this.waterLevelOverride - rte[1]) : (envCtx?.waterLevel ?? this.waterLevel);
-    const key = `${wl.toFixed(4)}:${rte[0].toFixed(2)},${rte[2].toFixed(2)}`;
+    const key = `${wl.toFixed(4)}:${rte[0].toFixed(2)},${rte[2].toFixed(2)}:${this.causticScale.toFixed(3)}`;
     if (!this._waterUniDirty && key === this._lastWaterKey) return;
     this._waterUniDirty = false;
     this._lastWaterKey = key;
@@ -1447,6 +1476,11 @@ export class OceanIfftSimulation {
     f[30] = sh.hasShore ? 1.0 / sh.extent : 0.0; f[31] = sh.hasShore ? 1.0 : 0.0;
     f[32] = this.swellDir[0]; f[33] = this.swellDir[1]; f[34] = windSpd; f[35] = this.timeScale;
     u[36] = 1; u[37] = this.cascades; u[38] = this.log2Size; u[39] = 0;
+    const off = computeOceanRteOffsets(rte, this.cascadeLengths, this.causticScale);
+    f[40] = off.rteUv01[0]; f[41] = off.rteUv01[1]; f[42] = off.rteUv01[2]; f[43] = off.rteUv01[3];
+    f[44] = off.rteUv2C[0]; f[45] = off.rteUv2C[1]; f[46] = off.rteUv2C[2]; f[47] = off.rteUv2C[3];
+    f[48] = off.gerstPhase0[0]; f[49] = off.gerstPhase0[1]; f[50] = off.gerstPhase0[2]; f[51] = off.gerstPhase0[3];
+    f[52] = off.gerstPhase1[0]; f[53] = off.gerstPhase1[1]; f[54] = off.gerstPhase1[2]; f[55] = off.gerstPhase1[3];
     this.device.queue.writeBuffer(this.waterUniBuf, 0, this.waterUniData);
   }
 

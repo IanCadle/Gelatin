@@ -1741,8 +1741,7 @@ export class StrandSystem {
       e.externalCurBuf = curBuf;
       e.externalPrevBuf = prevBuf ?? curBuf;
       this._syncPigmentBuffer(e);
-    if (e.surfaceBinding) this._ensureSurfaceBindingGpu(e, world);
-    this._rebuildEntryBindGroups(e);
+      this._rebuildEntryBindGroups(e);
     }
     this._domDirty = true;
     return true;
@@ -2029,7 +2028,7 @@ export class StrandSystem {
   }
 
   /** Emit exact unjittered per-strand velocity into `rt.mv` (`loadOp: 'load'`, `depthCompare: 'greater-equal'`). */
-  encodeMotion(enc, r, { motionView, depthView, depthFormat = 'depth32float', layerMask = 1 }) {
+  encodeMotion(enc, r, { motionView, depthView, depthFormat = 'depth32float', layerMask = 1, width = 0, height = 0, drsW = 0, drsH = 0 }) {
     if (this.disposed || !this.entries.size || !motionView || !depthView || !r._bg?.frameOnly) return 0;
     const list = [];
     for (const e of this.entries.values()) {
@@ -2043,6 +2042,10 @@ export class StrandSystem {
       colorAttachments: [{ view: motionView, loadOp: 'load', storeOp: 'store' }],
       depthStencilAttachment: { view: depthView, depthReadOnly: true, ...(stFmt ? { stencilReadOnly: true } : null) },
     });
+    if (drsW > 0 && drsH > 0 && ((width > 0 && drsW < width) || (height > 0 && drsH < height))) {
+      p.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      p.setScissorRect?.(0, 0, drsW, drsH);
+    }
     p.setPipeline(pipe);
     p.setBindGroup(0, r._bg.frameOnly);
     let calls = 0;

@@ -381,6 +381,7 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     get lastUpdatedJointCount() { return lastUpdatedJointCount; },
     get rootMatrix() { return rootMatrix; },
     get invMeshMatrix() { return invMeshMatrix; },
+    importedParents,
     setSkinningMode,
     getDualQuatPalette: ensureDualQuats,
     getPrevJointMatrices() { return prevJointMatrices; },

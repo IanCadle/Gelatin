@@ -331,19 +331,23 @@ function decompressZstdSync(src, maxBytes) {
       fcs = dv.getUint32(pos, true) + dv.getUint32(pos + 4, true) * 0x100000000;
       pos += 8;
     }
-    if (fcs > 0 && totalOut + fcs > limit) {
+    const remLimit = limit - totalOut;
+    if (fcs > 0 && fcs > remLimit) {
       throw new Error(`zstd: frame size ${fcs} exceeds limit ${limit}`);
     }
 
-    let outCap = fcs > 0 ? fcs : Math.min(limit - totalOut, Math.max(4096, len * 4));
+    let outCap = Math.min(remLimit, Math.max(256, Math.min(len * 8, 65536)));
+    if (fcs >= 0 && fcs < outCap) outCap = fcs;
     let frameOut = new Uint8Array(outCap);
     let outPos = 0;
 
     const ensureCap = (add) => {
       const need = outPos + add;
-      if (totalOut + need > limit) throw new Error(`zstd: output exceeds limit ${limit}`);
+      if (need > remLimit) throw new Error(`zstd: output exceeds limit ${limit}`);
       if (need <= outCap) return;
-      while (outCap < need) outCap = Math.min(limit - totalOut, outCap * 2);
+      let nextCap = Math.max(outCap, 256);
+      while (nextCap < need) nextCap = Math.min(remLimit, nextCap * 2);
+      outCap = nextCap;
       const nextBuf = new Uint8Array(outCap);
       nextBuf.set(frameOut.subarray(0, outPos));
       frameOut = nextBuf;
@@ -559,7 +563,10 @@ function decompressZstdSync(src, maxBytes) {
     }
 
     if (checksumFlag) pos += 4;
-    chunks.push(frameOut.subarray(0, outPos));
+    if (fcs >= 0 && outPos !== fcs) {
+      throw new Error(`zstd: frame size mismatch (header claimed ${fcs}, decoded ${outPos})`);
+    }
+    chunks.push(outPos === frameOut.byteLength ? frameOut : frameOut.slice(0, outPos));
     totalOut += outPos;
   }
 
@@ -573,8 +580,13 @@ function decompressZstdSync(src, maxBytes) {
 /** Decompress a Zstandard frame (uses native `DecompressionStream('zstd')` if present, else pure-JS RFC 8878). */
 export async function decompressZstd(bytes, maxBytes = 0) {
   if (typeof DecompressionStream === 'function') {
+    let ds = null;
     try {
-      const ds = new DecompressionStream('zstd');
+      ds = new DecompressionStream('zstd');
+    } catch {
+      ds = null;
+    }
+    if (ds) {
       const reader = new Blob([bytes]).stream().pipeThrough(ds).getReader();
       const chunks = [];
       let total = 0;
@@ -592,8 +604,6 @@ export async function decompressZstd(bytes, maxBytes = 0) {
       let off = 0;
       for (const c of chunks) { out.set(c, off); off += c.byteLength; }
       return out;
-    } catch {
-      // Runtime DecompressionStream does not support 'zstd'; fall back to pure-JS RFC 8878 decoder.
     }
   }
   return decompressZstdSync(bytes, maxBytes);
@@ -909,13 +919,14 @@ function decodeUASTCBlock(blk, blkOff, out, width, height, bx, by, tables) {
 }
 
 /** Decode raw 16-byte/block UASTC 4x4 mip data into RGBA8. */
-export function decodeUASTC(data, width, height) {
+export function decodeUASTC(data, width, height, spend = null) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
   const needed = bxCount * byCount * 16;
   if (data.byteLength < needed) {
     throw new Error(`Invalid KTX2 UASTC: ${width}x${height} needs ${needed} bytes, got ${data.byteLength}`);
   }
+  spend?.(width * height * 4, `KTX2 UASTC ${width}x${height} RGBA`);
   const tables = getUastcTables();
   const out = new Uint8Array(width * height * 4);
   for (let by = 0; by < byCount; by++) {
@@ -971,7 +982,7 @@ function expandETC1SBlock(r5, g5, b5, inten, selBits, out, width, height, bx, by
 }
 
 /** Decode raw 8-byte (RGB) or 16-byte (RGB+Alpha) ETC1S 4x4 blocks to RGBA8. */
-export function decodeETC1SBlocks(data, width, height, hasAlpha = false) {
+export function decodeETC1SBlocks(data, width, height, hasAlpha = false, spend = null) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
   const blkSize = hasAlpha ? 16 : 8;
@@ -979,6 +990,7 @@ export function decodeETC1SBlocks(data, width, height, hasAlpha = false) {
   if (data.byteLength < needed) {
     throw new Error(`Invalid KTX2 ETC1S: ${width}x${height} needs ${needed} bytes, got ${data.byteLength}`);
   }
+  spend?.(width * height * 4, `KTX2 ETC1S ${width}x${height} RGBA`);
   const out = new Uint8Array(width * height * 4);
   const decodeOne = (off, bx, by, alphaOnly) => {
     const r5 = (data[off] >>> 3) & 31;
@@ -1010,10 +1022,12 @@ export function decodeETC1SBlocks(data, width, height, hasAlpha = false) {
   return out;
 }
 
-function createLsbBitReader(bytes, start = 0, end = bytes.byteLength) {
+function createLsbBitReader(bytes, start = 0, end = bytes.byteLength, strictEof = false) {
   let bytePos = start;
   let bitBuf = 0;
   let bitCount = 0;
+  const totalBits = Math.max(0, end - start) * 8;
+  let bitsRead = 0;
   const fill = () => {
     while (bitCount <= 24 && bytePos < end) {
       bitBuf = (bitBuf | (bytes[bytePos++] << bitCount)) >>> 0;
@@ -1027,6 +1041,8 @@ function createLsbBitReader(bytes, start = 0, end = bytes.byteLength) {
       const hi = read(n - 16);
       return (lo | (hi << 16)) >>> 0;
     }
+    bitsRead += n;
+    if (strictEof && bitsRead > totalBits) throw new Error('Invalid KTX2 BasisLZ: truncated slice bitstream');
     if (bitCount < n) fill();
     const v = bitBuf & ((1 << n) - 1);
     bitBuf >>>= n;
@@ -1038,6 +1054,8 @@ function createLsbBitReader(bytes, start = 0, end = bytes.byteLength) {
     return (bitBuf & ((1 << n) - 1)) >>> 0;
   };
   const skip = (n) => {
+    bitsRead += n;
+    if (strictEof && bitsRead > totalBits) throw new Error('Invalid KTX2 BasisLZ: truncated slice bitstream');
     bitBuf >>>= n;
     bitCount = Math.max(0, bitCount - n);
   };
@@ -1048,13 +1066,16 @@ function buildBasisHuffTable(codeLens, numSyms) {
   const maxBits = 16;
   const blCount = new Uint16Array(maxBits + 1);
   let maxLen = 0;
+  let minLen = 99;
   for (let i = 0; i < numSyms; i++) {
     const l = codeLens[i];
     if (l > 0) {
       blCount[l]++;
       if (l > maxLen) maxLen = l;
+      if (l < minLen) minLen = l;
     }
   }
+  if (minLen === 99) minLen = 0;
   const nextCode = new Uint32Array(maxBits + 1);
   let code = 0;
   for (let bits = 1; bits <= maxBits; bits++) {
@@ -1102,7 +1123,7 @@ function buildBasisHuffTable(codeLens, numSyms) {
     }
     throw new Error('BasisLZ: invalid Huffman code');
   };
-  return { decode, numSyms };
+  return { decode, numSyms, minLen, hasSym: (s) => s >= 0 && s < numSyms && codeLens[s] > 0 };
 }
 
 function readBasisHuffTable(br) {
@@ -1217,7 +1238,7 @@ function decodeBasisLZSelectors(selBytes, count) {
 function decodeBasisLZSlice(sliceBytes, width, height, endpoints, selectors, tables, out, alphaOnly) {
   const bxCount = Math.max(1, (width + 3) >>> 2);
   const byCount = Math.max(1, (height + 3) >>> 2);
-  const br = createLsbBitReader(sliceBytes);
+  const br = createLsbBitReader(sliceBytes, 0, sliceBytes.byteLength, true);
   const { epPredModel, deltaEpModel, selModel, selHistRleModel, histSize } = tables;
   const numEndpoints = endpoints.length;
   const numSelectors = selectors.length;
@@ -1306,7 +1327,30 @@ function decodeBasisLZSlice(sliceBytes, width, height, endpoints, selectors, tab
   }
 }
 
-function decodeBasisLZ(parsed, rawBytes) {
+function minBasisLZSliceBytes(numBlocks, superBlocks, tables, selectorCount) {
+  let minBits = 0;
+  const { epPredModel, selModel, selHistRleModel, histSize } = tables;
+  const rleSymIdx = selectorCount + histSize;
+  if (epPredModel && epPredModel.minLen > 0) {
+    if (!epPredModel.hasSym(256)) {
+      minBits += superBlocks * epPredModel.minLen;
+    } else {
+      minBits += epPredModel.minLen + (superBlocks > 1 ? Math.ceil(Math.log2(superBlocks) / 4) * 5 : 0);
+    }
+  }
+  if (selModel && selModel.minLen > 0) {
+    if (!selModel.hasSym(rleSymIdx)) {
+      minBits += numBlocks * selModel.minLen;
+    } else {
+      const rleMin = selHistRleModel?.minLen || 0;
+      const vlcBits = numBlocks > 65 ? Math.ceil(Math.log2(numBlocks) / 7) * 8 : 0;
+      minBits += selModel.minLen + (numBlocks > 1 ? rleMin + vlcBits : 0);
+    }
+  }
+  return Math.max(1, Math.ceil(minBits / 8));
+}
+
+function decodeBasisLZ(parsed, rawBytes, spend = null) {
   const { sgdByteOffset, sgdByteLength, width, height, mipLevels } = parsed;
   if (!sgdByteOffset || sgdByteLength < 40 || sgdByteOffset + sgdByteLength > rawBytes.byteLength) {
     throw new Error('Invalid KTX2 BasisLZ: missing or truncated supercompressionGlobalData');
@@ -1316,6 +1360,9 @@ function decodeBasisLZ(parsed, rawBytes) {
 
   const endpointCount = dv.getUint16(0, true);
   const selectorCount = dv.getUint16(2, true);
+  if (endpointCount === 0 || selectorCount === 0) {
+    throw new Error(`Invalid KTX2 BasisLZ: empty codebook (endpoints=${endpointCount}, selectors=${selectorCount})`);
+  }
   const endpointsByteLength = dv.getUint32(4, true);
   const selectorsByteLength = dv.getUint32(8, true);
   const tablesByteLength = dv.getUint32(12, true);
@@ -1338,6 +1385,14 @@ function decodeBasisLZ(parsed, rawBytes) {
   const alphaOff = dv.getUint32(32, true);
   const alphaLen = dv.getUint32(36, true);
 
+  const levelData = mipLevels[0].data;
+  if (rgbLen === 0 || rgbOff + rgbLen > levelData.byteLength) {
+    throw new Error(`Invalid KTX2 BasisLZ: RGB slice empty or out of bounds (${rgbLen} B)`);
+  }
+  if (alphaLen > 0 && alphaOff + alphaLen > levelData.byteLength) {
+    throw new Error('Invalid KTX2 BasisLZ: alpha slice out of bounds');
+  }
+
   const epStart = descEnd;
   const selStart = epStart + endpointsByteLength;
   const tabStart = selStart + selectorsByteLength;
@@ -1353,13 +1408,22 @@ function decodeBasisLZ(parsed, rawBytes) {
     histSize: tbr.read(13),
   };
 
-  const levelData = mipLevels[0].data;
-  if (rgbOff + rgbLen > levelData.byteLength) {
-    throw new Error('Invalid KTX2 BasisLZ: RGB slice out of bounds');
+  const bxCount = Math.max(1, (width + 3) >>> 2);
+  const byCount = Math.max(1, (height + 3) >>> 2);
+  const numBlocks = bxCount * byCount;
+  const superBlocks = ((bxCount + 1) >>> 1) * ((byCount + 1) >>> 1);
+  const minSliceBytes = minBasisLZSliceBytes(numBlocks, superBlocks, tables, selectorCount);
+  if (rgbLen < minSliceBytes) {
+    throw new Error(`Invalid KTX2 BasisLZ: RGB slice (${rgbLen} B) is too small for ${width}x${height} (${numBlocks} blocks, need >= ${minSliceBytes} B)`);
   }
+  if (alphaLen > 0 && alphaLen < minSliceBytes) {
+    throw new Error(`Invalid KTX2 BasisLZ: alpha slice (${alphaLen} B) is too small for ${width}x${height} (${numBlocks} blocks, need >= ${minSliceBytes} B)`);
+  }
+
+  spend?.(width * height * 4 + numBlocks * 4, `KTX2 BasisLZ ${width}x${height} RGBA`);
   const out = new Uint8Array(width * height * 4);
   decodeBasisLZSlice(levelData.subarray(rgbOff, rgbOff + rgbLen), width, height, endpoints, selectors, tables, out, false);
-  if (alphaLen > 0 && alphaOff + alphaLen <= levelData.byteLength) {
+  if (alphaLen > 0) {
     decodeBasisLZSlice(levelData.subarray(alphaOff, alphaOff + alphaLen), width, height, endpoints, selectors, tables, out, true);
   }
   return out;
@@ -1370,18 +1434,20 @@ function decodeBasisLZ(parsed, rawBytes) {
  *
  * @param {object} parsed - Result from `parseKTX2Sync` (with Zlib/Zstd already inflated on `mipLevels`)
  * @param {Uint8Array} rawBytes - Complete KTX2 file bytes
+ * @param {object} [opts={}] - Optional `{ spend }` budget callback
  */
-export function decodeBasisKTX2(parsed, rawBytes) {
+export function decodeBasisKTX2(parsed, rawBytes, opts = {}) {
+  const spend = typeof opts?.spend === 'function' ? opts.spend : null;
   const gpuFormat = parsed.srgb ? 'rgba8unorm-srgb' : 'rgba8unorm';
   if (parsed.basisFormat === 'uastc') {
-    const rgba = decodeUASTC(parsed.mipLevels[0].data, parsed.width, parsed.height);
+    const rgba = decodeUASTC(parsed.mipLevels[0].data, parsed.width, parsed.height, spend);
     return { rgba, gpuFormat, compressed: false };
   }
   if (parsed.basisFormat === 'etc1s') {
     const hasAlpha = (parsed.dfd?.samples?.length ?? 0) >= 2;
     const rgba = parsed.supercompressionScheme === 1
-      ? decodeBasisLZ(parsed, rawBytes)
-      : decodeETC1SBlocks(parsed.mipLevels[0].data, parsed.width, parsed.height, hasAlpha);
+      ? decodeBasisLZ(parsed, rawBytes, spend)
+      : decodeETC1SBlocks(parsed.mipLevels[0].data, parsed.width, parsed.height, hasAlpha, spend);
     return { rgba, gpuFormat, compressed: false };
   }
   return null;

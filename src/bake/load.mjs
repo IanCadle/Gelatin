@@ -153,7 +153,7 @@ function hydrateMesh(rec, geomSlab, index) {
   return mesh;
 }
 
-function hydrateClodAssets(clodManifest, meshletSlab) {
+function hydrateClodAssets(clodManifest, meshletSlab, meshes = []) {
   if (!Array.isArray(clodManifest) || clodManifest.length === 0) return [];
   if (!meshletSlab) throw new RangeError('g4pack: manifest declares clodAssets but MESHLET_SLAB section is missing.');
   const out = new Array(clodManifest.length);
@@ -166,9 +166,113 @@ function hydrateClodAssets(clodManifest, meshletSlab) {
     const descriptors = readSlabTypedView(meshletSlab, rec.descriptors, `clodAssets[${i}].descriptors`);
     const bvhNodes = readSlabTypedView(meshletSlab, rec.bvhNodes, `clodAssets[${i}].bvhNodes`);
     const formatted = formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'g4pack');
-    formatted.meshIndex = rec.meshIndex;
-    formatted.objectIds = Array.isArray(rec.objectIds) ? rec.objectIds : [];
-    formatted.sourceBackend = rec.backend ?? 'js';
+    const cCnt = formatted.clusterCount;
+    const dF = formatted.descriptorsF32;
+    const lodMap = [];
+    let totalTris = 0, maxT = 64, maxV = 64;
+    for (let c = 0; c < cCnt; c++) {
+      const ob = c * 20;
+      const pk = descriptors[ob + 16];
+      const vCnt = pk & 0xff, tCnt = (pk >>> 8) & 0xff, lod = (pk >>> 16) & 0xff;
+      const se = dF[ob + 12], pe = dF[ob + 13];
+      if (tCnt > maxT) maxT = tCnt;
+      if (vCnt > maxV) maxV = vCnt;
+      totalTris += tCnt;
+      let lr = lodMap[lod];
+      if (!lr) lodMap[lod] = lr = { start: c, count: 0, tris: 0, minErr: Infinity, maxParentErr: 0 };
+      lr.count++;
+      lr.tris += tCnt;
+      if (se < lr.minErr) lr.minErr = se;
+      if (pe > lr.maxParentErr) lr.maxParentErr = pe;
+    }
+    const active = lodMap.filter(Boolean);
+    const lodRanges = active.map((l) => ({
+      start: l.start, count: l.count,
+      minErr: Number.isFinite(l.minErr) ? l.minErr : 0,
+      maxParentErr: l.maxParentErr || 1e9,
+    }));
+    const perLodMeshlets = active.map((l) => l.count);
+    const perLodTriangles = active.map((l) => l.tris);
+    const mb = meshes[rec.meshIndex]?.bounds;
+    const mn = formatted.boundsMin, ext = formatted.boundsExtent;
+    const bf = formatted.bvhNodesF32;
+    const bounds = mb && mb.center && Number.isFinite(mb.radius)
+      ? mb
+      : {
+          min: [...mn],
+          max: [mn[0] + ext, mn[1] + ext, mn[2] + ext],
+          center: bf.length >= 4 && bf[3] > 0 ? [bf[0], bf[1], bf[2]] : [mn[0] + ext * 0.5, mn[1] + ext * 0.5, mn[2] + ext * 0.5],
+          radius: bf.length >= 4 && bf[3] > 0 ? bf[3] : Math.max(ext * 0.8660254, 1e-4),
+        };
+    let compatF32 = null, compatU32 = null;
+    const buildCompat = () => {
+      if (compatF32) return;
+      const buf = new ArrayBuffer(cCnt * 80);
+      compatF32 = new Float32Array(buf);
+      compatU32 = new Uint32Array(buf);
+      let triIdx = 0;
+      for (let c = 0; c < cCnt; c++) {
+        const ob = c * 20;
+        for (let k = 0; k < 14; k++) compatF32[ob + k] = dF[ob + k];
+        const pk = descriptors[ob + 16];
+        const tCnt = (pk >>> 8) & 0xff, lod = (pk >>> 16) & 0xff;
+        compatF32[ob + 14] = lod;
+        compatF32[ob + 15] = descriptors[ob + 17];
+        compatU32[ob + 16] = triIdx;
+        compatU32[ob + 17] = tCnt;
+        compatU32[ob + 18] = descriptors[ob + 18];
+        compatU32[ob + 19] = c;
+        triIdx += tCnt * 3;
+      }
+    };
+    Object.assign(formatted, {
+      isClodDag: true,
+      meshIndex: rec.meshIndex,
+      objectIds: Array.isArray(rec.objectIds) ? rec.objectIds : [],
+      sourceBackend: rec.backend ?? 'js',
+      clodDescriptorBuffer: descriptors.buffer,
+      clodDescriptors: descriptors,
+      clodDescriptorsF32: dF,
+      quantized: {
+        quantVerts,
+        meshletVerts,
+        meshletTris,
+        boundsMin: [...mn],
+        boundsExtent: ext,
+        vertStrideBytes: 16,
+        triStrideBytes: 4,
+        vertexCount: formatted.vertexCount,
+      },
+      maxTrisPerMeshlet: maxT,
+      maxVertsPerMeshlet: maxV,
+      lodRanges,
+      bounds,
+      stats: {
+        totalTriangles: totalTris,
+        lod0Triangles: perLodTriangles[0] ?? 0,
+        lod0Tris: perLodTriangles[0] ?? 0,
+        lod0Meshlets: perLodMeshlets[0] ?? 0,
+        rootClusters: perLodMeshlets[perLodMeshlets.length - 1] ?? 0,
+        totalMeshlets: cCnt,
+        lodLevels: lodRanges.length || formatted.lodLevels,
+        groupCount: formatted.groupCount,
+        bvhNodeCount: formatted.bvhNodeCount,
+        coneCullRatio: Number((formatted.coneCullRatio ?? 0).toFixed(4)),
+        perLodMeshlets,
+        perLodTriangles,
+        vertexCount: formatted.vertexCount,
+        quantizedBytes: quantVerts.byteLength + meshletVerts.byteLength + meshletTris.byteLength,
+        uncompressedBytes: formatted.vertexCount * 48 + totalTris * 12,
+        buildMs: 0,
+        buildBackend: rec.backend ?? 'g4pack',
+        backend: 'g4pack',
+      },
+    });
+    Object.defineProperties(formatted, {
+      meshletDescriptors: { enumerable: true, get() { buildCompat(); return compatF32; } },
+      meshletDescriptorsU32: { enumerable: true, get() { buildCompat(); return compatU32; } },
+      meshletDescriptorBuffer: { enumerable: true, get() { buildCompat(); return compatF32.buffer; } },
+    });
     out[i] = formatted;
   }
   return out;
@@ -435,7 +539,7 @@ export async function loadSceneSnapshot(arrayBufferOrUint8, opts = {}) {
   }
 
   // 7. Pre-built CLOD Meshlet DAGs, 8-wide CWBVH BLAS, Baked Probes, Skins & Animations
-  const clodAssets = hydrateClodAssets(manifest.clodAssets, meshletSlab);
+  const clodAssets = hydrateClodAssets(manifest.clodAssets, meshletSlab, meshes);
   const cwbvhBlas = hydrateCwbvhBlas(manifest.cwbvhBlas, cwbvhSlab);
   const bakedProbes = hydrateProbes(manifest.bakedProbes, probesSlab);
   const { skins, animations } = hydrateSkinsAndAnims(manifest.skins, manifest.animations, animSlab);

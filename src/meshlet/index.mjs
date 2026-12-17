@@ -497,7 +497,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   let disposed = false, attached = false, reading = false, depthAsked = false, shadowDirty = true, runShadowCull = true, drawPassRegistered = false, visPending = false;
   let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
-  let g = {}, textures = null, texturesProm = null, texturesDirty = false, lastStats = NO_STATS;
+  let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = NO_STATS;
   let visController = null;
   const streamer = opts.streamer ?? null;
   const dagOpt = opts.dagStreamer ?? (typeof streamer?.encodeResetFeedback === 'function' ? streamer : null);
@@ -610,20 +610,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
     // Packed dynamic ByteAddressBuffer slab for VisBuffer: [instances | prevInstances | assetInfo | ownMaterials]
     const instBytes = Math.max(batch.buf.byteLength, MESHLET_INSTANCE_BYTES);
-    const infoBytes = multiSlab.assetInfo.byteLength;
-    const matBytes = (own?.length ?? 1) * 160;
+    const infoOff = instBytes * 2, matOff = infoOff + multiSlab.assetInfo.byteLength;
     g.dynOff = {
-      instByteOff: 0,
-      prevInstByteOff: instBytes,
-      infoByteOff: instBytes * 2,
-      matByteOff: instBytes * 2 + infoBytes,
-      instWordOff: 0,
-      prevInstWordOff: instBytes >>> 2,
-      infoWordOff: (instBytes * 2) >>> 2,
-      matWordOff: (instBytes * 2 + infoBytes) >>> 2,
+      instByteOff: 0, prevInstByteOff: instBytes, infoByteOff: infoOff, matByteOff: matOff,
+      instWordOff: 0, prevInstWordOff: instBytes >>> 2, infoWordOff: infoOff >>> 2, matWordOff: matOff >>> 2,
     };
-    fit('dynSlab', 'dynamic slab', instBytes * 2 + infoBytes + matBytes, S | CD);
-    queue.writeBuffer(g.dynSlab, g.dynOff.infoByteOff, multiSlab.assetInfo);
+    fit('dynSlab', 'dynamic slab', matOff + (own?.length ?? 1) * 160, S | CD);
+    queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
+    if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
 
     if (state.castShadow) {
       for (const k of [0, 1]) {
@@ -669,6 +663,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       packMaterialGpu(m.look, data, i * 40, { images: m.images, customLayerMap: core.pbrBaker.customLayerMap });
       traits |= materialTraits(data, i * 40, Boolean(m.look.fieldGraph));
     });
+    ownMatData = data;
     queue.writeBuffer(g.materials, 0, data);
     if (g.dynSlab && g.dynOff) queue.writeBuffer(g.dynSlab, g.dynOff.matByteOff, data);
   };
@@ -709,6 +704,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     textures?.dispose();
     textures = null;
     texturesProm = null;
+    ownMatData = null;
     g = {};
   };
 

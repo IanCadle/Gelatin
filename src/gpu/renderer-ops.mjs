@@ -514,12 +514,27 @@ export function runPostRenderPasses(r, enc, baseCtx) {
     }
     if (!c.pipeline || !rt.hv) continue;
     const tsW = r._tsWrites('customPostProcess');
-    const p = enc.beginRenderPass({ ...(tsW ?? {}), colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }] });
+    let dsAtt;
+    if (c.described?.depthStencil) {
+      const stOn = Boolean(r._stencilActive);
+      const msaa = r._settings.msaa > 1;
+      const dView = !msaa ? rt.dv : (stOn ? (rt.tdv ?? rt.odv) : (rt.odv ?? rt.dv));
+      if (dView) {
+        dsAtt = {
+          view: dView,
+          depthLoadOp: 'load',
+          depthStoreOp: 'store',
+          ...(stOn && dView !== rt.odv ? { stencilLoadOp: 'load', stencilStoreOp: 'store' } : null),
+        };
+      }
+    }
+    const p = enc.beginRenderPass({ ...(tsW ?? {}), colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }], ...(dsAtt ? { depthStencilAttachment: dsAtt } : null) });
     const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline;
     p.setPipeline(pipe);
+    if (c.stencilRef != null && r._stencilActive) p.setStencilReference?.(c.stencilRef);
     if (c.includeMainSceneBindGroup) p.setBindGroup(0, bg.mainScene);
     else if (c.includeFrameBindGroup) p.setBindGroup(0, bg.frameOnly);
-    c.draw?.(p, { ...own, pipeline: pipe });
+    c.draw?.(p, { ...own, pipeline: pipe, stencilReference: c.stencilRef ?? 0 });
     p.end();
     calls++;
   }
@@ -747,6 +762,23 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
   return to;
 }
 
+function resolveCustomStencil(s) {
+  if (!s || typeof s !== 'object') return null;
+  const face = (q) => ({
+    compare: q?.compare ?? s.compare ?? 'always',
+    failOp: q?.failOp ?? s.failOp ?? 'keep',
+    depthFailOp: q?.depthFailOp ?? s.depthFailOp ?? 'keep',
+    passOp: q?.passOp ?? s.passOp ?? 'keep',
+  });
+  return {
+    stencilFront: face(s.front),
+    stencilBack: face(s.back),
+    stencilReadMask: (s.readMask ?? 255) & 255,
+    stencilWriteMask: (s.writeMask ?? 255) & 255,
+    reference: (s.reference ?? s.ref ?? 0) & 255,
+  };
+}
+
 /** Cold custom pass registration moved out of renderer.mjs into lazy renderer-ops.mjs (supports G3 stages + execute()). */
 export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   const name = `add${kind[0].toUpperCase()}${kind.slice(1)}Pass`;
@@ -756,6 +788,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   const hasExec = typeof desc?.execute === 'function', hasPipe = Boolean(desc?.pipeline);
   if (!desc?.id || (kind !== 'pick' && !desc.wgsl && !hasExec && !hasPipe)) throw new Error(`[Gelatin] ${name} requires {id${kind === 'pick' ? '' : ', wgsl'}}`);
   r._dropPass(kind, desc.id);
+  if (kind === 'render' && desc.stencil && !r._stencilActive) r._ensureStencilFormat(true);
   if (!l || r.deviceLost) {
     const waiting = { id: desc.id, kind, desc, broken: true, resources: {} };
     r._passes[kind].set(desc.id, waiting);
@@ -769,6 +802,8 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   if ((kind === 'render' && !supportsDirect) || (kind === 'compute' && !supportsDirect && (stage === 'postOpaque' || stage === 'postProcess' || desc.needsOpaqueColor || desc.needsVelocity))) r._ensureOptionalTargets(true);
   const all = Boolean(desc.includeMainSceneBindGroup), frame = !all && (kind === 'pick' ? desc.includeFrameBindGroup !== false : Boolean(desc.includeFrameBindGroup));
   const first = kind === 'shadow' ? l.sh : kind === 'compute' ? null : all ? l.mainScene : frame ? l.frameOnly : null;
+  const depthFmt = kind === 'shadow' ? 'depth16unorm' : kind === 'render' ? (r._depthFormat ?? (r._stencilActive ? 'depth24plus-stencil8' : 'depth32float')) : 'depth32float';
+  const stCfg = kind === 'render' && depthFmt === 'depth24plus-stencil8' ? resolveCustomStencil(desc.stencil) : null;
   let pipeline = desc.pipeline ?? null, directPipeline = desc.directPipeline ?? null, directDescribed = null, own = null, directOwn = null, module = null, problem = null, described = null, autoDirectConflict = false;
   if (desc.wgsl && !pipeline) {
     d.pushErrorScope?.('validation');
@@ -781,12 +816,12 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
       const depth = kind === 'shadow' ? { depthWriteEnabled: true, depthCompare: 'less-equal', depthBias: 2, depthBiasSlopeScale: 1.5 }
         : { depthWriteEnabled: kind === 'pick' || Boolean(desc.depthWrite), depthCompare: (kind === 'render' && desc.depthCompare) || 'greater-equal' };
       const entry = { render: ['vs_main', 'fs_main'], shadow: ['vs_shadow', null], pick: ['vs_pick', 'fs_pick'] }[kind], fragment = desc.fragmentEntry ?? entry[1];
-      const useDepth = !(kind === 'render' && stage === 'postProcess' && !desc.depthCompare && !desc.depthWrite);
+      const useDepth = !(kind === 'render' && stage === 'postProcess' && !desc.depthCompare && !desc.depthWrite && !desc.stencil);
       described = {
         layout, vertex: { module, entryPoint: desc.vertexEntry ?? entry[0], buffers: desc.vertexBuffers ?? [] },
         ...(fragment ? { fragment: { module, entryPoint: fragment, targets: kind === 'shadow' ? [] : [{ format: kind === 'pick' ? 'r32uint' : 'rgba16float', blend }] } } : {}),
         primitive: { topology: desc.topology ?? 'triangle-list', cullMode: desc.cullMode ?? (kind === 'render' ? 'none' : 'back'), frontFace: desc.frontFace ?? 'ccw' },
-        ...(useDepth ? { depthStencil: { format: kind === 'shadow' ? 'depth16unorm' : 'depth32float', ...depth } } : {}),
+        ...(useDepth ? { depthStencil: { format: depthFmt, ...depth, ...(stCfg ? { stencilFront: stCfg.stencilFront, stencilBack: stCfg.stencilBack, stencilReadMask: stCfg.stencilReadMask, stencilWriteMask: stCfg.stencilWriteMask } : null) } } : {}),
         ...(kind === 'render' ? { multisample: desc.multisample ?? { count: stage === 'transparent' || stage === 'postProcess' ? 1 : r._settings.msaa } } : {}),
       };
       pipeline = d.createRenderPipeline(described);
@@ -823,6 +858,8 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   }
   const entry = {
     id: desc.id, kind, desc, pipeline, described, directPipeline, directDescribed, supportsDirect, serial: ++r._passCount, bindGroupLayout: own, directBindGroupLayout: directOwn, broken: false, stage, depthWrite: Boolean(desc.depthWrite),
+    stencilRef: stCfg ? stCfg.reference : (desc.stencil?.reference != null ? (desc.stencil.reference & 255) : null),
+    stencilWriteMask: stCfg ? stCfg.stencilWriteMask : 0,
     needsOpaqueColor: Boolean(desc.needsOpaqueColor), needsDepth: Boolean(desc.needsDepth), needsVelocity: Boolean(desc.needsVelocity),
     deformsShadowCasters: Boolean(desc.deformsShadowCasters), runInRtt: Boolean(desc.runInRtt), execute: hasExec ? desc.execute : null,
     includeFrameBindGroup: frame, includeMainSceneBindGroup: all, workgroups: desc.workgroups ?? [1, 1, 1],
@@ -3531,9 +3568,10 @@ export function writeFrameOp(r, cam, time, viewport) {
     Number((s.ssao || s.ssgi || Boolean(xe)) && smooth), xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
   ], 288);
   f.set(r._prevViewProj, 296);
+  const taauUp = Boolean(tu && !tu.disposed && !r._aside);
   f.set([
     hdri ? e.hdriIntensity : skyBaked ? 1.0 : 0, hdri ? e.hdriRotation : 0, hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : skyBaked ? Math.max(0, r._skyBaker.mipCount - 1) : 0, hdri ? (e.hdriBackground ? 2 : 1) : skyBaked ? 0.5 : 0,
-    r._has('ssr') ? e.ssrStrength : 0, taa ? (r._taaReset ? 1 : 0.1) : 0, jx, jy,
+    r._has('ssr') ? e.ssrStrength : 0, taauUp ? -1 : (taa ? (r._taaReset ? 1 : 0.1) : 0), jx, jy,
     prevT, Math.max(0, time - prevT), drsActive ? drsW / r.width : 1.0, drsActive ? drsH / r.height : 1.0,
   ], 312);
   r._packClipPlanes(ox, oy, oz, useRte);

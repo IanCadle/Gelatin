@@ -7,9 +7,8 @@ import { CANONICAL_GENERATORS, GENERATOR_LIMITS, buildEntryMesh, estimateEntryWo
 import { createIR, materializeIRToScene } from '../src/ir/index.mjs';
 import { buildSdfMeshWasm, loadSolidWasm, WASM_ABI_VERSION } from '../src/wasm/index.mjs';
 
-const solidLoadErr = await loadSolidWasm().then(() => null, (err) => err);
-const hasSolidWasm = !solidLoadErr;
-if (solidLoadErr && solidLoadErr.code !== 'ENOENT' && !/ENOENT/.test(String(solidLoadErr.message))) throw solidLoadErr;
+const solidMod = await loadSolidWasm();
+const hasSolidWasm = Boolean(solidMod);
 
 function assertFiniteMesh(mesh, label) {
   assert.ok(mesh.vertexCount > 0, `${label}: empty vertices`);

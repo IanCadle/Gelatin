@@ -316,9 +316,15 @@ export interface VoronoiFractureOptions {
   seed?: number | string;
   uvMode?: UvMode;
   computeDerivatives?: boolean;
+  /** Minimum shard volume threshold; shards smaller than this are discarded (default `0`). */
   minVolume?: number;
+  /** Separation gap between adjacent fractured shards (default `0`). */
+  gap?: number;
+  /** Crease split angle in degrees for cut-face normals (default `42`). */
+  creaseAngleDeg?: number;
 }
 
+/** @deprecated `voronoiFracture()` returns `MeshData[]` directly. */
 export interface VoronoiShard {
   mesh: MeshData;
   site: Vec3;
@@ -518,8 +524,8 @@ export declare function clipPolygonByLine(pts: readonly Point2D[], lineOrigin: P
 export declare function triangulateContours(contours: readonly (readonly Point2D[])[]): number[];
 /** Watertight 3D convex hull solid via Quickhull with coplanar face merging. */
 export declare function convexHull3D(points: NumericArray | readonly Vec3Input[], opts?: ConvexHull3DOptions): MeshData;
-/** Watertight 3D Voronoi half-space fracture splitting `mesh` into CDT-capped shards around `sites`. */
-export declare function voronoiFracture(mesh: MeshData, sites: number | readonly Vec3Input[], opts?: VoronoiFractureOptions): VoronoiShard[];
+/** Watertight 3D Voronoi half-space fracture splitting `mesh` into CDT-capped `MeshData` shards around `sites`. */
+export declare function voronoiFracture(mesh: MeshData, sites: number | readonly Vec3Input[], opts?: VoronoiFractureOptions): MeshData[];
 /** Generate a precision ISO/AGMA involute spur gear in the XZ plane with spokes, bore, bevels, and `gearMeta`. */
 export declare function involuteGear(opts?: InvoluteGearOptions): InvoluteGearMeshData;
 

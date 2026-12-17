@@ -150,12 +150,15 @@ fn insertFeedbackKey(key : u32) {
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_rvt_feedback(@builtin(global_invocation_id) gid : vec3<u32>) {
-  let fbW = u32(u_fb.screenParams.x);
-  let fbH = u32(u_fb.screenParams.y);
-  if (gid.x >= fbW || gid.y >= fbH) {
+  let depthW = u32(max(u_fb.screenParams.x, 1.0));
+  let depthH = u32(max(u_fb.screenParams.y, 1.0));
+  let step = max(u32(round(u_fb.screenParams.z)), 1u);
+  let px = gid.x * step;
+  let py = gid.y * step;
+  if (px >= depthW || py >= depthH) {
     return;
   }
-  let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+  let coord = vec2<i32>(i32(px), i32(py));
   let dC = textureLoad(sceneDepth, coord, 0);
   // Reversed-Z: sky / far plane sits at 0.0
   if (dC <= 1e-6) {
@@ -163,18 +166,18 @@ fn cs_rvt_feedback(@builtin(global_invocation_id) gid : vec3<u32>) {
   }
 
   let invSize = vec2<f32>(1.0 / max(u_fb.screenParams.x, 1.0), 1.0 / max(u_fb.screenParams.y, 1.0));
-  let pC = reconstructWorldRelXZ(vec2<f32>(f32(gid.x), f32(gid.y)), dC, invSize);
+  let pC = reconstructWorldRelXZ(vec2<f32>(f32(px), f32(py)), dC, invSize);
 
-  let coordR = vec2<i32>(min(i32(gid.x) + 1, i32(fbW) - 1), i32(gid.y));
-  let coordD = vec2<i32>(i32(gid.x), min(i32(gid.y) + 1, i32(fbH) - 1));
+  let coordR = vec2<i32>(min(i32(px) + 1, i32(depthW) - 1), i32(py));
+  let coordD = vec2<i32>(i32(px), min(i32(py) + 1, i32(depthH) - 1));
   let dR = textureLoad(sceneDepth, coordR, 0);
   let dD = textureLoad(sceneDepth, coordD, 0);
 
   let pR = select(pC, reconstructWorldRelXZ(vec2<f32>(f32(coordR.x), f32(coordR.y)), dR, invSize), dR > 1e-6);
   let pD = select(pC, reconstructWorldRelXZ(vec2<f32>(f32(coordD.x), f32(coordD.y)), dD, invSize), dD > 1e-6);
 
-  let downScale = max(u_fb.screenParams.z, 1.0);
-  let foot = max(length(pR - pC), length(pD - pC)) / downScale;
+  // Exact 1-pixel screen footprint matching sampleRvt's dpdx/dpdy mip selection (no / downScale error).
+  let foot = max(length(pR - pC), length(pD - pC));
   let baseTexel = max(u_fb.rvtParams.y, 1e-5);
   let mipCount = u32(u_fb.rvtParams.z);
   let maxMip = f32(max(mipCount, 1u) - 1u);
@@ -1074,7 +1077,8 @@ export class RuntimeVirtualTextureSystem {
   /** Encode the 1/8-res screen-space RVT feedback compute pass and copy results to readback slot. */
   encodeFeedbackPass(encoder, depthView, invViewProj, fbWidth, fbHeight, { downsampleScale = 8, readbackSlot = 0 } = {}) {
     if (!this.gpu || !this.device || !depthView) return;
-    const uni = this.packFeedbackUniforms(invViewProj, fbWidth, fbHeight, downsampleScale);
+    const step = Math.max(1, Math.round(downsampleScale));
+    const uni = this.packFeedbackUniforms(invViewProj, fbWidth, fbHeight, step);
     this.device.queue.writeBuffer(this.gpu.feedbackUniBuf, 0, uni);
     this.device.queue.writeBuffer(this.gpu.feedbackBuf, 0, this.gpu.zeroFeedback);
 
@@ -1086,10 +1090,12 @@ export class RuntimeVirtualTextureSystem {
         { binding: 2, resource: { buffer: this.gpu.feedbackBuf } },
       ],
     });
+    const gridW = Math.max(1, Math.ceil(fbWidth / step));
+    const gridH = Math.max(1, Math.ceil(fbHeight / step));
     const pass = encoder.beginComputePass({ label: 'rvtFeedbackPass' });
     pass.setPipeline(this.gpu.feedbackPipe);
     pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(fbWidth / 8), Math.ceil(fbHeight / 8), 1);
+    pass.dispatchWorkgroups(Math.ceil(gridW / 8), Math.ceil(gridH / 8), 1);
     pass.end();
 
     const rb = this.gpu.feedbackReadback[readbackSlot & 1];

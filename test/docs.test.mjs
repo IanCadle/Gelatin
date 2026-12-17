@@ -108,7 +108,7 @@ for (const block of blocks.filter((b) => b.language === 'js')) {
 test('every command in the docs exists', () => {
   const help = execFileSync(process.execPath, ['gelatin.mjs', 'help'], { cwd: ROOT, encoding: 'utf8' });
   for (const { where, code } of blocks.filter((b) => b.language === 'bash')) {
-    for (const [, command] of code.matchAll(/^node gelatin\.mjs ([\w-]+)/gm)) assert.match(help, new RegExp(`gelatin\\.mjs ${command}\\b`), `${where}: ${command}`);
+    for (const [, command] of code.matchAll(/^(?:node gelatin\.mjs|npx gelatin) ([\w-]+)/gm)) assert.match(help, new RegExp(`(?:npx gelatin|gelatin\\.mjs) ${command}\\b`), `${where}: ${command}`);
     for (const [, script] of code.matchAll(/^npm run ([\w:]+)/gm)) assert.ok(PACKAGE.scripts[script], `${where}: npm run ${script}`);
   }
 });

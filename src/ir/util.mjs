@@ -8,7 +8,11 @@ export function clone(v) {
   if (ArrayBuffer.isView(v)) return Array.from(v);
   if (Array.isArray(v)) return v.map(clone);
   const out = {};
-  for (const k of Object.keys(v)) if (v[k] !== undefined) out[k] = clone(v[k]);
+  for (const k of Object.keys(v)) {
+    if (v[k] !== undefined) {
+      Object.defineProperty(out, k, { value: clone(v[k]), enumerable: true, writable: true, configurable: true });
+    }
+  }
   return out;
 }
 

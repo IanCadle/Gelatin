@@ -889,8 +889,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         const descP = isDirect && c.directDescribed ? c.directDescribed : c.described;
         const tag = isDirect && c.directDescribed ? `passD ${c.serial}` : `pass ${c.serial}`;
         pass.setPipeline(c.desc.traits ? pipes.trimmed(tag, baseP, () => descP) : baseP);
+        if (c.stencilRef != null && this._stencilActive) {
+          pass.setStencilReference?.(c.stencilRef);
+          if (stage === 'postOpaque' && c.stencilWriteMask) this._opaqueStencilMask |= c.stencilWriteMask;
+        }
         if (c.includeMainSceneBindGroup) pass.setBindGroup(0, bg.mainScene); else if (c.includeFrameBindGroup) pass.setBindGroup(0, bg.frameOnly);
-        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources, isDirect }) : { ...ctx, pipeline: baseP, resources: c.resources, isDirect }); n++;
+        c.draw?.(pass, opsMod ? opsMod.makePassCtx(this, ctx, { pipeline: baseP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }) : { ...ctx, pipeline: baseP, resources: c.resources, isDirect, stencilReference: c.stencilRef ?? 0 }); n++;
       }
       return n;
     };

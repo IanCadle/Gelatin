@@ -58,15 +58,17 @@ test('bundler-safe static URLs: zero dynamic template literals in src/wasm/index
   for (const name of KERNEL_NAMES) {
     assert.match(code, new RegExp(`new URL\\('../../dist/kernels/${name}\\.wasm',\\s*import\\.meta\\.url\\)`));
   }
-  const loadError = await wasm.loadAllWasm().then(() => null, (err) => err);
+  const loadedRes = await wasm.loadAllWasm();
   if (missingWasm) {
+    assert.deepEqual(loadedRes, { terrain: null, solid: null, spatial: null, meshlet: null, bvh: null });
+    assert.deepEqual(wasm.isWasmLoaded(), { terrain: false, solid: false, spatial: false, meshlet: false, bvh: false });
+    const strictErr = await wasm.loadAllWasm({ strict: true }).then(() => null, (err) => err);
     assert.ok(
-      loadError && (loadError.code === 'ENOENT' || /ENOENT/.test(String(loadError.message))),
-      `expected ENOENT when kernels are absent, got ${loadError}`,
+      strictErr && (strictErr.code === 'ENOENT' || /ENOENT/.test(String(strictErr.message))),
+      `expected strict:true ENOENT when kernels are absent, got ${strictErr}`,
     );
     return;
   }
-  if (loadError) throw loadError;
   const loaded = wasm.isWasmLoaded();
   assert.deepEqual(loaded, { terrain: true, solid: true, spatial: true, meshlet: true, bvh: true });
 });

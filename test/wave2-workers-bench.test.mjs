@@ -276,8 +276,7 @@ test('createWorkerPool enforces bounded concurrency, persistent reuse, priority 
 });
 
 test('buildMeshletDagWorker reuses persistent Transferable pool, preserves caller buffers, and honors AbortSignal + Node fallback', async () => {
-  let hasWasm = false;
-  try { await loadMeshletWasm(); hasWasm = true; } catch { hasWasm = false; }
+  const hasWasm = Boolean(await loadMeshletWasm());
   const sphere = geom.sphere(1.0, 16, 12);
 
   // Verify pre-aborted AbortSignal rejects immediately

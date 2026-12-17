@@ -183,9 +183,10 @@ export function createPhysicsWorld(options = {}) {
       unsynced = false;
     }
     for (const record of stale) {
-      const x = record.prevPos[0] - from.x;
-      const y = record.prevPos[1] - from.y;
-      const z = record.prevPos[2] - from.z;
+      const t = record.rigidBody.translation();
+      const x = t.x - from.x;
+      const y = t.y - from.y;
+      const z = t.z - from.z;
       const along = clamp(x * direction[0] + y * direction[1] + z * direction[2], 0, maxDist);
       if (
         hypot(x - direction[0] * along, y - direction[1] * along, z - direction[2] * along) <= record.reach + radius + 1e-3 &&
@@ -228,7 +229,7 @@ export function createPhysicsWorld(options = {}) {
     };
     const at = (distance) => [scratchCenter.x + dx * distance, scratchCenter.y + dy * distance, scratchCenter.z + dz * distance];
     const hit = shape
-      ? rapierWorld.castShape(scratchCenter, NO_ROTATION, scratchDir, shape, 0, maxDist, false, flags, groups, excludeCollider, undefined, pred)
+      ? rapierWorld.castShape(scratchCenter, NO_ROTATION, scratchDir, shape, 1e-5, maxDist, false, flags, groups, excludeCollider, undefined, pred)
       : rapierWorld.castRayAndGetNormal(ray, maxDist, true, flags, groups, excludeCollider, undefined, pred);
     if (hit) {
       const id = byCollider.get(hit.collider.handle)?.id ?? null;
@@ -242,7 +243,7 @@ export function createPhysicsWorld(options = {}) {
           if (found) take(found.timeOfImpact, record.id, fromVector(found.normal), at(found.timeOfImpact));
           continue;
         }
-        const found = record.collider.castShape(NOWHERE, shape, scratchCenter, NO_ROTATION, scratchDir, 0, maxDist, false);
+        const found = record.collider.castShape(NOWHERE, shape, scratchCenter, NO_ROTATION, scratchDir, 1e-5, maxDist, false);
         if (!found) continue;
         const origin = record.collider.translation();
         const normal = [0, 0, 0];
@@ -294,6 +295,15 @@ export function createPhysicsWorld(options = {}) {
       for (const record of touching(scratchCenter, NO_ROTATION, scratchCapsule, radius + margin + length * 0.5, accepts, flags, groups, excludeCollider, pred)) {
         const contact = record.collider.contactShape(scratchCapsule, scratchCenter, NO_ROTATION, 0);
         if (contact && contact.distance < (deepest?.distance ?? -1e-5)) {
+          // Guard Parry3D grazing-band EPA inversion (returns -(capsuleHeight + boxHeight) for a non-overlapping capsule ~0.1 mm from a large cuboid):
+          // a real >5 cm penetration must still penetrate deeply when the capsule radius is shrunk by 1 mm.
+          if (contact.distance < -0.05) {
+            const fullR = scratchCapsule.radius;
+            scratchCapsule.radius = max(1e-3, fullR - 1e-3);
+            const verify = record.collider.contactShape(scratchCapsule, scratchCenter, NO_ROTATION, 0);
+            scratchCapsule.radius = fullR;
+            if (!verify || verify.distance > contact.distance + 0.02) continue;
+          }
           deepest = contact;
           id = record.id;
         }
@@ -359,8 +369,10 @@ export function createPhysicsWorld(options = {}) {
         scratchDir.x = nt.x + dx; scratchDir.y = nt.y + dy; scratchDir.z = nt.z + dz;
         record.rigidBody.setNextKinematicTranslation(scratchDir);
       }
+      stale.add(record);
     }
     rapierWorld.propagateModifiedBodyPositionsToColliders();
+    unsynced = false;
   }
 
   /** Fast batch raycast reusing a single native Rapier filter & persistent scratchRay across all N rays. */

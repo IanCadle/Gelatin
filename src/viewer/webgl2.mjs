@@ -487,7 +487,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     return p;
   }
 
-  setEnvironment(patch) { super.setEnvironment(patch); if (patch && 'hdri' in patch) this.setHDRI(patch.hdri); }
+  setEnvironment(patch) { super.setEnvironment(patch); if (patch && typeof patch === 'object' && 'hdri' in patch) this.setHDRI(patch.hdri); }
   setHDRI(source, opts = {}) {
     const h = this._h, seq = ++h.seq;
     h.src = source ?? null; h.opts = opts ?? {};

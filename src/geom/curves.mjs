@@ -424,8 +424,8 @@ export function tubeFromCurve(spline, opts = {}) {
   for (let i = 0; i < segs; i++) {
     for (let j = 0; j < radSegs; j++) {
       const a = i * ringCols + j, b = (i + 1) * ringCols + j, c = b + 1, d = a + 1;
-      indices[idx++] = a; indices[idx++] = b; indices[idx++] = d;
-      indices[idx++] = b; indices[idx++] = c; indices[idx++] = d;
+      indices[idx++] = a; indices[idx++] = d; indices[idx++] = b;
+      indices[idx++] = b; indices[idx++] = d; indices[idx++] = c;
     }
   }
   return buildMeshData({ positions, normals: vNormals, uvs, indices, computeDerivatives: opts.computeDerivatives !== false });

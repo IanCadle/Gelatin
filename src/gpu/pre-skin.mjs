@@ -747,7 +747,7 @@ export class MotionVectorPass {
     return p;
   }
 
-  encode(enc, { motionView, depthView, depthFormat = this.depthFormat, frameMatBg, world, prevInstanceBuf, preSkin = null, time, jitterX = 0, jitterY = 0 }) {
+  encode(enc, { motionView, depthView, depthFormat = this.depthFormat, frameMatBg, world, prevInstanceBuf, preSkin = null, time, jitterX = 0, jitterY = 0, width = 0, height = 0, drsW = 0, drsH = 0 }) {
     if (!motionView || !depthView || !world?.lists?.main?.length) return 0;
     // Sync static prevPosBuf meshes that stopped streaming so they emit exact 0 velocity on subsequent frames (`#716`).
     for (const it of world.lists.main) {
@@ -776,6 +776,10 @@ export class MotionVectorPass {
       colorAttachments: [{ view: motionView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
       depthStencilAttachment: { view: depthView, depthLoadOp: 'load', depthStoreOp: 'store', ...(stFmt ? { stencilReadOnly: true } : null) },
     });
+    if (drsW > 0 && drsH > 0 && ((width > 0 && drsW < width) || (height > 0 && drsH < height))) {
+      p.setViewport?.(0, 0, drsW, drsH, 0, 1);
+      p.setScissorRect?.(0, 0, drsW, drsH);
+    }
     const rigidPipe = this._getPipeline('rigid', depthFormat);
     let curPipe = rigidPipe, curFmt = null, customVb = false;
     p.setPipeline(rigidPipe);

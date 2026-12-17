@@ -854,7 +854,7 @@ export class HugeWorldPasses {
     }
   }
 
-  encodePostDepth(enc, ctx, depthView) {
+  encodePostDepth(enc, ctx, depthView, drsW = ctx.width, drsH = ctx.height) {
     if (this._disposed || !depthView) return;
     const r = this.r;
     if (this.vsmActive && this.vsm && !this.vsm._disposed) {
@@ -893,7 +893,9 @@ export class HugeWorldPasses {
     }
     if (this.rvtActive && this.rvt && !this.rvt._disposed) {
       const slot = (this._readbackSlot++) & 1;
-      this.rvt.encodeFeedbackPass(enc, depthView, r._invViewProj, ctx.width, ctx.height, { readbackSlot: slot });
+      const fbW = Math.max(1, (drsW ?? ctx.width) | 0);
+      const fbH = Math.max(1, (drsH ?? ctx.height) | 0);
+      this.rvt.encodeFeedbackPass(enc, depthView, r._invViewProj, fbW, fbH, { readbackSlot: slot });
       const rb = this.rvt.gpu?.feedbackReadback?.[slot];
       if (rb && !this._rvtReading[slot] && (rb.mapState ?? 'unmapped') === 'unmapped') {
         this._rvtReading[slot] = true;

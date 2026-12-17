@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/release-Gelatin%201.7.0-2563eb?style=flat-square" alt="Gelatin 1.7.0" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.7.1"><img src="https://img.shields.io/badge/release-Gelatin%201.7.1-2563eb?style=flat-square" alt="Gelatin 1.7.1" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/runtime%20deps-0-0f172a?style=flat-square" alt="Zero Runtime Dependencies" />
@@ -22,6 +22,14 @@
 - **Migration & release notes:** [`CHANGELOG.md`](./CHANGELOG.md)
 
 Every code block in this README, `llms.txt`, and `llms-cookbook.txt` is automatically executed and type-checked by the test suite.
+
+## Install
+
+```bash
+npm install @gelatin/engine
+```
+
+Prebuilt release tarballs (including all 5 `#![no_std]` WASM SIMD128 kernels) are also attached to every [GitHub Release](https://github.com/IanCadle/Gelatin/releases).
 
 ```js
 import { createScene, geom, mountViewer } from '@gelatin/engine';

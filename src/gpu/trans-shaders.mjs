@@ -32,7 +32,7 @@ const TRANS_HDR = `${TRANS_BGL}${G1_I}`;
 
 export const WATER_WGSL = `${TRANS_HDR}
 fn fbm2(a:vec2f)->f32{var p=a;var s=0.0;var am=0.5;for(var i=0u;i<5u;i++){s+=vn2(p)*am;p=R2*p*2.04+vec2f(13.7,9.2);am*=0.5;}return s;}
-struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u};
+struct WaterUniforms{cascadeLengths:vec4f,waterLevel:vec4f,absorption:vec4f,scatter:vec4f,foamParams:vec4f,foamTint:vec4f,optics:vec4f,shoreBox:vec4f,swellDir:vec4f,flags:vec4u,rteUv01:vec4f,rteUv2C:vec4f,gerstPhase0:vec4f,gerstPhase1:vec4f};
 @group(2)@binding(0)var<uniform>u_water:WaterUniforms;
 @group(2)@binding(1)var waterLinSmp:sampler;
 @group(2)@binding(2)var waterAnisoSmp:sampler;
@@ -63,9 +63,9 @@ if(u_water.flags.x!=0u){
   let cell=max(distXZ*0.025,0.08);
   let L=max(u_water.cascadeLengths.xyz,vec3f(0.5));
   let lods=max(log2(vec3f(cell*u_water.cascadeLengths.w)/L)+vec3f(0.5),vec3f(0.0));
-  var d=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.x,0,lods.x).xyz*damp.x;
-  if(u_water.flags.y>1u){d+=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.y,1,lods.y).xyz*damp.y;}
-  if(u_water.flags.y>2u){d+=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.z,2,lods.z).xyz*damp.z;}
+  var d=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.x+u_water.rteUv01.xy,0,lods.x).xyz*damp.x;
+  if(u_water.flags.y>1u){d+=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.y+u_water.rteUv01.zw,1,lods.y).xyz*damp.y;}
+  if(u_water.flags.y>2u){d+=textureSampleLevel(oceanDispArray,waterLinSmp,xz/L.z+u_water.rteUv2C.xy,2,lods.z).xyz*damp.z;}
   // Smooth far-horizon displacement & choppiness attenuation prevents polar clipmap triangle folding at storm wind speeds.
   let farDamp=1.0-0.80*sstep(90.0,950.0,distXZ);
   let chopAtten=1.0/(1.0+distXZ*0.012);
@@ -89,7 +89,8 @@ if(u_water.flags.x!=0u){
 }
 let wp=base;let ws=clamp(u_frame.waterWind.y/8.0,0.15,2.2);let aS=pow(ws,0.85)*(1.0-smoothstep(140.0,420.0,length(wp.xz-u_frame.camPosTime.xz))*0.72);let ss=0.7+0.3*ws;
 var dp=vec3f(0.0);var hx=0.0;var hz=0.0;var cr=0.0;
-for(var i=0u;i<6u;i++){let dx=WX[i];let dz=WZ[i];let k=TWO_PI/WL[i];let a=WA[i]*aS;let ph=k*(dx*wp.x+dz*wp.z)-sqrt(9.81*k)*WS[i]*ss*u_frame.camPosTime.w;let s=sin(ph);let c=cos(ph);dp+=vec3f(WT[i]*a*dx*c,a*s,WT[i]*a*dz*c);hx+=k*a*dx*c;hz+=k*a*dz*c;cr+=max(s,0.0)*WT[i];}
+let gPh=array<f32,6>(u_water.gerstPhase0.x,u_water.gerstPhase0.y,u_water.gerstPhase0.z,u_water.gerstPhase0.w,u_water.gerstPhase1.x,u_water.gerstPhase1.y);
+for(var i=0u;i<6u;i++){let dx=WX[i];let dz=WZ[i];let k=TWO_PI/WL[i];let a=WA[i]*aS;let ph=k*(dx*wp.x+dz*wp.z)+gPh[i]-sqrt(9.81*k)*WS[i]*ss*u_frame.camPosTime.w;let s=sin(ph);let c=cos(ph);dp+=vec3f(WT[i]*a*dx*c,a*s,WT[i]*a*dz*c);hx+=k*a*dx*c;hz+=k*a*dz*c;cr+=max(s,0.0)*WT[i];}
 let fp=wp+dp;return WO(u_frame.viewProj*vec4f(fp,1.0),fp,safeNormalize(vec3f(-hx,1.0,-hz),vec3f(0.0,1.0,0.0)),cr,n.ids.y,n.ids.w,wp.xz,vec4f(60.0,1e4,1.0,0.0));}
 fn capN(p:vec2f,t:f32,wd:vec2f,fd:f32)->vec3f{let e=0.06;let p1=p*0.65+wd*(t*0.42);let p2=p*1.45-vec2f(-wd.y,wd.x)*(t*0.68)+vec2f(7.3,11.1);let p3=p*3.2+wd*(t*1.05)+vec2f(-4.2,19.7);
 let h0=vn2(p1)*0.5+vn2(p2)*0.32+vn2(p3)*0.18;let hx=vn2(p1+vec2f(e,0.0))*0.5+vn2(p2+vec2f(e*2.2,0.0))*0.32+vn2(p3+vec2f(e*4.5,0.0))*0.18;let hz=vn2(p1+vec2f(0.0,e))*0.5+vn2(p2+vec2f(0.0,e*2.2))*0.32+vn2(p3+vec2f(0.0,e*4.5))*0.18;
@@ -106,7 +107,7 @@ if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0
 return lt.colorPower.rgb*(dGgx(max(dot(N,safeNormalize(V+L,N)),0.0),a)*0.045*max(dot(N,L),0.0)*at);}
 fn wCausticRGB(entryXZ:vec2f,subY:f32,sn:vec3f,cd:f32)->vec3f{
 let sc=max(u_water.foamTint.w,0.1);let invL2=1.0/(max(u_water.cascadeLengths.z,0.5)*sc);let invL1=1.0/(max(u_water.cascadeLengths.y,1.0)*sc);
-let uvF=entryXZ*invL2;let uvM=entryXZ*invL1;
+let uvF=entryXZ*invL2+u_water.rteUv2C.zw;let uvM=entryXZ*invL1+u_water.gerstPhase1.zw;
 let lodF=clamp(log2(max(cd*0.08,1.0))+subY*0.18,0.0,4.0);let lodM=clamp(log2(max(cd*0.025,1.0)),0.0,4.0);
 let dOff=normalize(vec2f(sn.x+0.001,sn.z+0.001))*clamp(subY*0.0014,0.0008,0.0055);
 let cR=textureSampleLevel(oceanCausticTex,waterLinSmp,uvF+dOff,lodF);
@@ -131,13 +132,13 @@ if(u_water.flags.x!=0u){
   let slick=i.wInfo.z;let unresolved=i.wInfo.w;
   let invL=vec3f(1.0)/max(u_water.cascadeLengths.xyz,vec3f(0.5));
   var s0=vec4f(0.0);var t0=1.0;
-  if(damp.x>0.001){s0=textureSampleGrad(oceanSlopeArray,waterLinSmp,i.xz*invL.x,0,dXZdx*invL.x,dXZdy*invL.x)*damp.x;s0.z*=damp.x;s0.w*=damp.x;t0=textureSampleGrad(oceanDispArray,waterLinSmp,i.xz*invL.x,0,dXZdx*invL.x,dXZdy*invL.x).w;}
+  if(damp.x>0.001){let u0=i.xz*invL.x+u_water.rteUv01.xy;s0=textureSampleGrad(oceanSlopeArray,waterLinSmp,u0,0,dXZdx*invL.x,dXZdy*invL.x)*damp.x;s0.z*=damp.x;s0.w*=damp.x;t0=textureSampleGrad(oceanDispArray,waterLinSmp,u0,0,dXZdx*invL.x,dXZdy*invL.x).w;}
   var s1=vec4f(0.0);var t1=1.0;
-  if(u_water.flags.y>1u&&damp.y>0.001){s1=textureSampleGrad(oceanSlopeArray,waterLinSmp,i.xz*invL.y,1,dXZdx*invL.y,dXZdy*invL.y)*damp.y;s1.z*=damp.y;s1.w*=damp.y;t1=textureSampleGrad(oceanDispArray,waterLinSmp,i.xz*invL.y,1,dXZdx*invL.y,dXZdy*invL.y).w;}
+  if(u_water.flags.y>1u&&damp.y>0.001){let u1=i.xz*invL.y+u_water.rteUv01.zw;s1=textureSampleGrad(oceanSlopeArray,waterLinSmp,u1,1,dXZdx*invL.y,dXZdy*invL.y)*damp.y;s1.z*=damp.y;s1.w*=damp.y;t1=textureSampleGrad(oceanDispArray,waterLinSmp,u1,1,dXZdx*invL.y,dXZdy*invL.y).w;}
   var s2=vec4f(0.0);var t2=1.0;
   let sl2=mix(0.68,1.0,slick);
   let w2=damp.z*sl2*(1.0-smoothstep(95.0,165.0,cd));
-  if(u_water.flags.y>2u&&w2>0.004){s2=textureSampleGrad(oceanSlopeArray,waterAnisoSmp,i.xz*invL.z,2,dXZdx*invL.z,dXZdy*invL.z)*w2;s2.z*=w2;s2.w*=w2;t2=textureSampleGrad(oceanDispArray,waterLinSmp,i.xz*invL.z,2,dXZdx*invL.z,dXZdy*invL.z).w;}
+  if(u_water.flags.y>2u&&w2>0.004){let u2=i.xz*invL.z+u_water.rteUv2C.xy;s2=textureSampleGrad(oceanSlopeArray,waterAnisoSmp,u2,2,dXZdx*invL.z,dXZdy*invL.z)*w2;s2.z*=w2;s2.w*=w2;t2=textureSampleGrad(oceanDispArray,waterLinSmp,u2,2,dXZdx*invL.z,dXZdy*invL.z).w;}
   var shoreSlope=vec2f(0.0);var shoreSurf=0.0;
   if(u_water.shoreBox.w>0.5&&sdfShore>-2.0&&sdfShore<55.0&&u_water.waterLevel.z>0.001){
     let gl=length(shGrad);let shEnv=sstep(55.0,10.0,sdfShore)*sstep(-1.0,0.4,depthBelow)*sstep(0.25,0.7,gl);

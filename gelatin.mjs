@@ -35,15 +35,15 @@ SUPERPOWERS
   - Baseline Cinema Graph  : WebGPU (baseline 1.0 + feature-detected accelerators, 0 COOP/COEP) -> WebGL 2 -> Software
   - Cold-Boot Snapshots    : .g4pack binary scenes, CLOD meshlets, and 8-wide CWBVH BLAS
 
-COMMANDS
-  node gelatin.mjs help
-  node gelatin.mjs schema [ir|material|constraints|scene]
-  node gelatin.mjs check <ir.json> [--no-framing] [--max-lines 20]
-  node gelatin.mjs plan-patch <ir.json> <patch.json>
-  node gelatin.mjs stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]
-  node gelatin.mjs bake <input.json|.glb> --out <scene.g4pack> [--meshlets] [--cwbvh] [--compress]
-  node gelatin.mjs build-meshlets <input.json|.glb> --out <meshlets.g4pack> [--cwbvh] [--compress]
-  node gelatin.mjs mcp [--root dir]`;
+COMMANDS (installed: npx gelatin <cmd> | repo checkout: node gelatin.mjs <cmd>)
+  npx gelatin help
+  npx gelatin schema [ir|material|constraints|scene]
+  npx gelatin check <ir.json> [--no-framing] [--max-lines 20]
+  npx gelatin plan-patch <ir.json> <patch.json>
+  npx gelatin stills <ir.json> [--out dir] [--aov beauty|normal|curvature|pickId] [--width 320] [--height 240]
+  npx gelatin bake <input.json|.glb> --out <scene.g4pack> [--meshlets] [--cwbvh] [--compress]
+  npx gelatin build-meshlets <input.json|.glb> --out <meshlets.g4pack> [--cwbvh] [--compress]
+  npx gelatin mcp [--root dir]`;
 
 const SCHEMAS = {
   ir: {

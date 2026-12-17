@@ -1,6 +1,7 @@
 // Builds every example, shows it on the stand-in for WebGPU and presses its buttons. Nothing may warn: an old setting
 // name, an id that is not there or a broken shape all say so.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
 import { install, log } from './helpers/fake-gpu.mjs';
 import { openPage, stage } from './helpers/page.mjs';
@@ -33,6 +34,10 @@ for (const [file, [create, press]] of Object.entries(EXAMPLES)) {
       viewer?.dispose();
       Object.assign(console, { warn, error });
     }
-    assert.deepEqual([...said, ...log.errors], []);
+    const hasWasmKernels = fs.existsSync(new URL('../dist/kernels/terrain.wasm', import.meta.url));
+    const unexpected = hasWasmKernels
+      ? said
+      : said.filter((m) => !/Gelatin WASM kernel "[^"]+" not found .* \(ENOENT\); falling back to pure-JS kernel\./.test(m));
+    assert.deepEqual([...unexpected, ...log.errors], []);
   });
 }

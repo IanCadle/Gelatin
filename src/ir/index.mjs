@@ -11,7 +11,43 @@ import { canonicalJsonHash, didYouMean, stableStringify, vec3 } from '../core/in
 import { resolveReference, validateConstraint } from '../constraints/index.mjs';
 import { IR_SCHEMA, parseIR, SPAN_PARAMS, spanParamKey, writeParam } from './document.mjs';
 import { asConflicts, checkContext, solveIR, solveIRIncremental, solveWork } from './scene.mjs';
-import { clone, isObject } from './util.mjs';
+import { isObject } from './util.mjs';
+
+const DISALLOWED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function checkSafeId(id, where) {
+  if (typeof id === 'string' && DISALLOWED_KEYS.has(id)) {
+    throw new TypeError(`${where}: disallowed prototype key ${JSON.stringify(id)}`);
+  }
+}
+
+function checkSafeObjectKeys(v, where) {
+  if (v === null || typeof v !== 'object' || ArrayBuffer.isView(v)) return;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) checkSafeObjectKeys(v[i], `${where}[${i}]`);
+    return;
+  }
+  for (const k of Object.keys(v)) {
+    if (DISALLOWED_KEYS.has(k)) {
+      throw new TypeError(`${where}: disallowed prototype key ${JSON.stringify(k)}`);
+    }
+    checkSafeObjectKeys(v[k], `${where}.${k}`);
+  }
+}
+
+/** Deep copy preserving own keys safely via Object.defineProperty (never mutates prototypes on `__proto__`). */
+function clone(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (ArrayBuffer.isView(v)) return Array.from(v);
+  if (Array.isArray(v)) return v.map(clone);
+  const out = {};
+  for (const k of Object.keys(v)) {
+    if (v[k] !== undefined) {
+      Object.defineProperty(out, k, { value: clone(v[k]), enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return out;
+}
 
 export { IR_SCHEMA };
 export { materializeIRToScene } from './scene.mjs';
@@ -100,7 +136,12 @@ function readOps(patch) {
     for (const k of Object.keys(op)) {
       if (k !== 'op' && !keys.includes(k)) throw new TypeError(`Unknown key "${k}" on IR op "${op.op}".${suggest(k, keys)} Allowed keys: ${keys.join(', ')}`);
     }
-    return clone(op);
+    const cloned = clone(op);
+    checkSafeId(cloned.target, `IR op "${cloned.op}" target`);
+    checkSafeId(cloned.node?.id, `IR op "${cloned.op}" node.id`);
+    checkSafeId(cloned.pinId, `IR op "${cloned.op}" pinId`);
+    checkSafeObjectKeys(cloned, `IR op "${cloned.op}"`);
+    return cloned;
   });
 }
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.7.1 — Pre-Launch Hardening, G-09 Meshlet Field Parity & npm Release
+
+- **Meshlet Forward & VisBuffer Field PBR Parity (`G-09`):**
+  - Wired `normal` (`normalSpace: 'tangent' | 'world'`), `clearcoatNormal`, `clearcoatIor`, `clearcoatRoughness` (`0.02` floor + geometric AA), `thickness`, `sss`, `specular`, `sheen`, and analytical `height` gradients into shared `compileMeshletFieldEval` across both forward 1× and VisBuffer resolve shaders, plus `clearcoatNormalTexture` on standard meshlets.
+- **WebGPU Renderer, Post-FX & World Passes (`#3`–`#12`):**
+  - Fixed multi-group `setVisible()` short-circuiting so all sub-records update consistently (`#3`).
+  - Wired `addRenderPass` custom depth format (`_depthFormat`) and opt-in `stencil` pipeline/reference/mask support across opaque and post-process passes (`#4`).
+  - Normalized CSS hex/numeric colors in `setStyle()` and `StylizedOutlinePass` (`#5`).
+  - Added TAAU-owned previous-frame depth copy (`flags & 2u` frame-0 disocclusion gate) and full DRS sub-rect scaling parity across TAAU/SGSR2, composite, DoF, auto-exposure, selection outline, and motion-vector passes (`#6`, `#7`).
+  - Eliminated perspective warp in `RIBBON_LINE_WGSL` / `RIBBON_PICK_WGSL` via exact `clip.w` screen-linear premultiplication (100% WebGPU 1.0 + Naga legal, `#8`).
+  - Subtracted `FloatingOrigin64` RTE origin in Float64 for `DecalManager` (`#9`), fixed `setStrandBuffers` `surfaceBinding` reference error (`#10`), fixed RVT feedback DRS stepping & 1-px footprint (`#11`), and added Float64-derived RTE phase/UV offsets to GPU iFFT & Gerstner ocean shaders (`#12`).
+- **WASM, Field Compiler, Bake, Meshlets, Geometry & glTF Security (`#2`, `#13`–`#18`, `#23`, `#26`, `#90`):**
+  - Matched Node `ENOENT` WASM fallback behavior to browser (`warnOnce` + `null` unless `strict: true`) and decoupled JS meshlet fallback from `loadAllWasm()` (`-7 KB` Brotli on `@gelatin/engine`, `#2`).
+  - Eliminated detached `WebAssembly.Memory` views across `reserve_*` growth inside the meshlet WASM worker (`#26`).
+  - Fixed Region-SSA `.ElseIf()` lowering with intermediate temporaries and added strict vertex-stage backward dependency slicing + clear surface-only input diagnostics (`#13`, `#14`).
+  - Hydrated `loadSceneSnapshot().clodAssets` into full zero-copy `MeshletAsset` objects (`#15`) and preserved VisBuffer `ownMatData` across `updateInstances()` slab growth/shrink (`#16`).
+  - Fixed `tubeFromCurve` / `spline.toTube()` outward CCW winding (`#17`) and aligned `voronoiFracture` `minVolume` filtering + `types/geom.d.ts` return type (`MeshData[]`, `#18`).
+  - Hardened KTX2 Zstd & BasisLZ/ETC1S decoders against untrusted `fcs` / slice-length allocation bombs and unified all KTX2 allocations under `maxDecodedBytes` (`#23`, `#90`).
+- **Simulation, WebGL 2, React, Animation, MCP Security & IR Validation (`#19`–`#22`, `#24`–`#25`, `#33`, `#105`, `#111`):**
+  - Fixed `createCharacterController` + `snapshot()`/`restore()` floating-origin precision & rebasing on both `SpatialWorld` and Rapier (`#19`, `#20`).
+  - Fixed WebGL 2 `setEnvironment('studio' | 'outdoor')` string-preset crash (`#21`) and isolated `<GelatinCanvas>` fallback overlay into a sibling `div` so React `ContentReset` never clears the mounted `<canvas>` (`#22`).
+  - Fixed `retargetPose` / `retargetClip` root-parent matrix (`importedParents` / `rootMatrix`) handling (`#24`) and removed the 31-trigger bitmask aliasing bug in `createAnimationStateMachine` (`#25`).
+  - Enforced `maxItems` + pre-build `refuseWork` limits in MCP `gelatin_step_sim` (`#33`), hardened `isInsideSandbox` for case-sensitive Windows NTFS directories (`#105`), and rejected `__proto__`/`constructor`/`prototype` keys across IR cloning and patching (`#111`).
+- **Release & License Hygiene (`#1`, `#99`, `#100`, `#102`, `#103`):**
+  - Added MIT / paper attributions in `NOTICE` for AMD FidelityFX RCAS, minimal AgX polynomial approximation, Hillaire atmosphere, and SGSR2; scoped GitHub Actions `cancel-in-progress` to pull requests only; documented `npm install @gelatin/engine` and `npx gelatin <cmd>`; regenerated `package-lock.json` for `1.7.1`.
+
 ## v1.7.0 — Real-GPU Verified PBR, Field DSL, Strands & Telemetry/Meshlet Upgrades (Wave B + G-04..G-08)
 
 - **Physical PBR, Coat Layering & Per-Pixel SSSS Thickness (`GE-111`, `GE-112`, `GE-136`, `GE-113`, `GE-028` — WebGPU, WebGL 2, Software):**

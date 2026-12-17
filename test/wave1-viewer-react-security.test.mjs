@@ -526,7 +526,8 @@ test('useGelatinViewer keeps onTick/onPick/onReady/onError live via refs and syn
   const render = (fn, assignHost = null) => {
     cursor = 0;
     const el = fn();
-    if (assignHost && el?.props?.ref) el.props.ref.current = assignHost;
+    const hostRef = el?.children?.[0]?.props?.ref ?? el?.props?.ref;
+    if (assignHost && hostRef) hostRef.current = assignHost;
     while (pending.length) {
       const { i, fn: effFn, deps } = pending.shift();
       effects[i]?.cleanup?.();

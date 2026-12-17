@@ -1,5 +1,6 @@
 // @gelatin/engine/gpu/hdr-frame — Lazy-loaded HDR cinema frame graph (MSAA resolve, SSAO/SSGI, 1x transparents, SSR, TAA, bloom, AgX composite, G3 staged custom passes)
 import { BLOOM_UNIFORM_BYTES, SSAO_BLUR_UNIFORM_BYTES } from './shaders-core.mjs';
+import { OCEAN_WAVES } from './ocean.mjs';
 import { traitBits } from './pbr-include.mjs';
 import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, snapshotMotionInstancesOp } from './renderer-ops.mjs';
 
@@ -76,10 +77,12 @@ export function prepZPrepass(r, lists, maxUniformLights, zpreMap) {
   return want;
 }
 
-/** Tiny inline 1x1 neutral ocean fallback (< 128 B VRAM) allocated lazily on first HDR bind. */
+/** Tiny inline 1x1 neutral ocean fallback (< 256 B VRAM) allocated lazily on first HDR bind. */
 export function makeInlineOceanFallback(device, anisoSmp) {
   const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
-  const uni = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const uni = device.createBuffer({ size: 224, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const gerstScratch = new Float32Array(8);
+  let lastOx = 0, lastOz = 0;
   const arrZero = new Uint16Array(12);
   const mkArr = () => {
     const t = device.createTexture({ size: [1, 1, 3], format: 'rgba16float', usage });
@@ -103,6 +106,19 @@ export function makeInlineOceanFallback(device, anisoSmp) {
     foamView: foamTex.createView({ dimension: '2d' }),
     shoreView: shoreTex.createView({ dimension: '2d' }),
     causticView: causticTex.createView({ dimension: '2d' }),
+    syncRte(dev, rteOrigin) {
+      const ox = Number(rteOrigin?.[0]) || 0, oz = Number(rteOrigin?.[2]) || 0;
+      if (ox === lastOx && oz === lastOz) return false;
+      lastOx = ox; lastOz = oz;
+      for (let i = 0; i < 6; i++) {
+        const [wx, wz, , wl] = OCEAN_WAVES[i];
+        const rem = (((wx * ox + wz * oz) % wl) + wl) % wl;
+        gerstScratch[i] = (rem * Math.PI * 2) / wl;
+      }
+      gerstScratch[6] = 0; gerstScratch[7] = 0;
+      dev.queue.writeBuffer(uni, 192, gerstScratch);
+      return true;
+    },
     destroy() {
       for (const r of [uni, autoExpBuf, dispTex, slopeTex, foamTex, shoreTex, causticTex]) {
         try { r.destroy(); } catch { /* gone with device */ }
@@ -476,8 +492,9 @@ export function renderHdrPath(r, c) {
   }
   const d1xView = rt.dDepthV ?? rt.dv;
   const postDepth = !msaa && d1xView && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? d1xView : rt.odv;
+  const postDepthTex = (needOdCopy && rt.od) ? rt.od : (!msaa && !stOn && rt.d ? rt.d : (rt.od ?? null));
   const aoDepth = rt.odv ?? postDepth;
-  if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, aoDepth);
+  if (worldDepth) r._worldPasses.encodePostDepth(enc, c.ctx, aoDepth, drsW, drsH);
   if (captureOpq && msaa) enc.copyTextureToTexture({ texture: rt.oc }, { texture: rt.h }, size);
   let tdResolved = false;
   const resolveMsaaStencilToTd = (extraMask = 0) => {
@@ -547,10 +564,14 @@ export function renderHdrPath(r, c) {
       time: c.ctx.time,
       jitterX: r._taauJitter?.ndcX ?? 0,
       jitterY: r._taauJitter?.ndcY ?? 0,
+      width,
+      height,
+      drsW,
+      drsH,
     }) : 0;
     calls += mc;
     if (r._strands?.hasActive && mvDepth) {
-      calls += r._strands.encodeMotion(enc, r, { motionView: rt.mvv, depthView: mvDepth, depthFormat: mvDepthFmt, layerMask });
+      calls += r._strands.encodeMotion(enc, r, { motionView: rt.mvv, depthView: mvDepth, depthFormat: mvDepthFmt, layerMask, width, height, drsW, drsH });
     }
     if (mc > 0 && ext) ext.stats.motion++;
   }
@@ -608,6 +629,7 @@ export function renderHdrPath(r, c) {
     if (bg.tr) {
       p.setBindGroup(0, bg.tr);
       if (lists.water.length && bg.water) {
+        if (!r._oceanIfft && r._oceanFallback) r._oceanFallback.syncRte?.(r.device, r._rteActive ? r._rteOrigin : null);
         p.setBindGroup(2, bg.water);
         calls += r._draw(p, lists.water, false, null, false, transOpts);
       }
@@ -647,8 +669,9 @@ export function renderHdrPath(r, c) {
     }
   }
   if (ext && !r._aside) {
-    calls += ext.encodePostProcess(enc, r, { ctx: c.ctx, eye, depthView: postDepth, motionView: rt.mvv ?? null, width, height, drsW, drsH });
+    calls += ext.encodePostProcess(enc, r, { ctx: c.ctx, eye, depthView: postDepth, depthTex: postDepthTex, motionView: rt.mvv ?? null, width, height, drsW, drsH });
   }
+  const taauActive = Boolean(ext?.state?.taau && !ext.state.taau.disposed && postDepth && !r._aside);
   // Wave 6 B7: Selection Outline Pass (0 cost when selection is empty!).
   if (r._selectionIds?.size > 0 && r._selectionPass && !r._aside) {
     r._selectionPass.resize?.(width, height);
@@ -677,7 +700,7 @@ export function renderHdrPath(r, c) {
       return n;
     };
     r._selectionPass.execute?.(enc, {
-      colorTex: rt.h, colorView: rt.hv, depthView: postDepth, width, height, drsW, drsH,
+      colorTex: rt.h, colorView: rt.hv, depthView: postDepth, width, height, drsW: taauActive ? width : drsW, drsH: taauActive ? height : drsH,
       ids: selSet, opts: r._selectionOpts, drawSelected,
     });
     calls++;

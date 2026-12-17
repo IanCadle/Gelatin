@@ -81,8 +81,9 @@ test('react v1.1.0: GelatinCanvas forwards all 9 v4.0 MountViewerOptions and nev
       assert.equal(Object.hasOwn(el.props, key), false, `Expected "${key}" NOT to leak onto <div> props`);
     }
 
-    // Attach ref and flush effect to confirm mountViewer receives every single forwarded option
-    el.props.ref.current = { tagName: 'DIV' };
+    // Attach ref on dedicated empty canvas host and flush effect to confirm mountViewer receives every forwarded option
+    const hostRef = el.children?.[0]?.props?.ref ?? el.props.ref;
+    hostRef.current = { tagName: 'DIV' };
     const cleanups = react.runEffects();
     await new Promise((r) => setTimeout(r, 15));
 

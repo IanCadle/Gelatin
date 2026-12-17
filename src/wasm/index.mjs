@@ -153,7 +153,16 @@ async function instantiateKernel(name, source, opts = {}) {
       } else {
         filePath = loc;
       }
-      const bytes = await readFile(filePath);
+      let bytes;
+      try {
+        bytes = await readFile(filePath);
+      } catch (err) {
+        if (!opts.strict && source === undefined && err?.code === 'ENOENT') {
+          warnOnce(`Gelatin WASM kernel "${name}" not found at "${filePath}" (ENOENT); falling back to pure-JS kernel.`);
+          return null;
+        }
+        throw err;
+      }
       const res = await WebAssembly.instantiate(bytes, {});
       mod = res.module ?? null;
       instance = res.instance;
@@ -238,7 +247,7 @@ function loadKernelCached(name, source, opts) {
         loadedKernels[name] = api;
         if (name === 'meshlet') {
           registerSurfaceDerivativesWasm(runSurfaceDerivativesWasm);
-          registerMeshletDagWasm(buildMeshletDagWasm);
+          registerMeshletDagWasm(runMeshletDagWasmOnly);
         }
       }
       return api;
@@ -271,12 +280,13 @@ export function loadBvhWasm(source, opts) {
 }
 
 export async function loadAllWasm(sources = {}) {
+  const opts = sources?.strict ? { strict: true } : undefined;
   const [terrain, solid, spatial, meshlet, bvh] = await Promise.all([
-    loadTerrainWasm(sources.terrain),
-    loadSolidWasm(sources.solid),
-    loadSpatialWasm(sources.spatial),
-    loadMeshletWasm(sources.meshlet),
-    loadBvhWasm(sources.bvh),
+    loadTerrainWasm(sources.terrain, opts),
+    loadSolidWasm(sources.solid, opts),
+    loadSpatialWasm(sources.spatial, opts),
+    loadMeshletWasm(sources.meshlet, opts),
+    loadBvhWasm(sources.bvh, opts),
   ]);
   return { terrain, solid, spatial, meshlet, bvh };
 }
@@ -1436,23 +1446,16 @@ function extractMeshInputs(meshOrInputs, caller) {
   return { positions, normals, uvs, indices };
 }
 
-/**
- * Build a `clusterlod`-style Cluster LOD DAG + 8-way Group BVH + quantized 16 B/vert & u8x3 tris
- * using `#![no_std]` SIMD128 `gelatin-meshlet` WASM (or pure-JS fallback).
- */
-export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
+function runMeshletDagWasmOnly(meshOrInputs, opts = {}) {
   validateOpts('buildMeshletDagWasm', opts, MESHLET_DAG_OPTS);
+  const api = opts.forceJs ? null : loadedKernels.meshlet;
+  if (!api) return null;
   const { positions, normals, uvs, indices } = extractMeshInputs(meshOrInputs, 'buildMeshletDagWasm');
   const maxVerts = Math.max(16, Math.min(64, opts.maxVerts ?? 64));
   const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
   const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
-  const api = opts.forceJs ? null : loadedKernels.meshlet;
-
-  if (!api) {
-    return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction });
-  }
 
   const vCount = (positions.length / 3) | 0;
   const iCount = indices.length;
@@ -1487,6 +1490,22 @@ export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
   const bvhNodes = new Uint32Array(mem, api.get_bvh_nodes_ptr(), bvhNodeCount * MESHLET_BVH_WORDS).slice();
 
   return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm');
+}
+
+/**
+ * Build a `clusterlod`-style Cluster LOD DAG + 8-way Group BVH + quantized 16 B/vert & u8x3 tris
+ * using `#![no_std]` SIMD128 `gelatin-meshlet` WASM (or pure-JS fallback).
+ */
+export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
+  const wasmRes = runMeshletDagWasmOnly(meshOrInputs, opts);
+  if (wasmRes) return wasmRes;
+  const { positions, normals, uvs, indices } = extractMeshInputs(meshOrInputs, 'buildMeshletDagWasm');
+  const maxVerts = Math.max(16, Math.min(64, opts.maxVerts ?? 64));
+  const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
+  const coneWeight = opts.coneWeight ?? 0.5;
+  const attrWeight = opts.attrWeight ?? 0.5;
+  const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
+  return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction });
 }
 
 function runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, overwriteExisting) {

@@ -461,8 +461,8 @@ test('bake/security: untrusted input bounds validation & misaligned buffer handl
 
 test('bake/cli: gelatin.mjs bake & build-meshlets work on .json IR and .glb inputs', async () => {
   const helpOut = execFileSync(process.execPath, ['gelatin.mjs', 'help'], { cwd: ROOT, encoding: 'utf8' });
-  assert.match(helpOut, /gelatin\.mjs bake\b/);
-  assert.match(helpOut, /gelatin\.mjs build-meshlets\b/);
+  assert.match(helpOut, /(?:npx gelatin|gelatin\.mjs) bake\b/);
+  assert.match(helpOut, /(?:npx gelatin|gelatin\.mjs) build-meshlets\b/);
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gelatin-bake-cli-'));
   try {

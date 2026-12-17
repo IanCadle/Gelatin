@@ -477,6 +477,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     } else if (typeof img.uri === 'string' && img.uri.startsWith('data:')) {
       const decoded = decodeDataUri(img.uri);
       bytes = decoded.bytes;
+      reader.spend(bytes.byteLength, `Image[${i}]`);
       if (!mimeType) mimeType = decoded.mimeType;
     } else if (preloaded.images?.has(i)) {
       const extImg = preloaded.images.get(i);
@@ -502,7 +503,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       );
     } else if (mimeType === 'image/ktx2' || isKTX2(bytes)) {
       entry.mimeType = 'image/ktx2';
-      applyKtx2ToImage(entry, parseKTX2Sync(bytes));
+      applyKtx2ToImage(entry, parseKTX2Sync(bytes, { _spend: reader.spend }));
     }
 
     return entry;
@@ -1332,7 +1333,7 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     return targetIdx;
   };
 
-  return {
+  const outAsset = {
     asset: json.asset ?? { version: '2.0' },
     scene,
     objects: scene.objects,
@@ -1353,7 +1354,11 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
     extensionsRequired,
     json,
   };
+  ASSET_BUDGET.set(outAsset, reader.spend);
+  return outAsset;
 }
+
+const ASSET_BUDGET = /* @__PURE__ */ new WeakMap();
 
 function applyKtx2ToImage(img, ktx2) {
   img.width = ktx2.width;
@@ -1413,9 +1418,11 @@ function gltfNeedsAsyncDecode(json, assetOrNull, opts) {
 }
 
 async function decodeAsyncKtx2Images(asset, opts) {
+  const spend = ASSET_BUDGET.get(asset);
+  const ktxOpts = spend ? { ...opts, _spend: spend } : opts;
   const jobs = asset.images.filter((img) => ktx2NeedsAsync(img.ktx2, opts));
   await Promise.all(jobs.map(async (img) => {
-    const decoded = await parseKTX2(img.ktx2.bytes, opts);
+    const decoded = await parseKTX2(img.ktx2.bytes, ktxOpts);
     applyKtx2ToImage(img, decoded);
   }));
   return finishKtx2Images(asset);

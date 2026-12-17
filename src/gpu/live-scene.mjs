@@ -510,7 +510,15 @@ export class LiveScene {
   show(r, visible) {
     if (r.visible === visible) return;
     r.visible = r.obj.visible = visible;
-    const fast = r.subRecords ? r.subRecords.every((s) => { s.visible = visible; return this.visibilityChanged(s, visible); }) : this.visibilityChanged(r, visible);
+    let fast = true;
+    if (r.subRecords) {
+      for (const s of r.subRecords) {
+        s.visible = visible;
+        fast = this.visibilityChanged(s, visible) && fast;
+      }
+    } else {
+      fast = this.visibilityChanged(r, visible);
+    }
     if (!fast) this.listsDirty = true;
     if (r.castShadow) { this.boundsDirty = true; this.shadowVersion++; }
   }

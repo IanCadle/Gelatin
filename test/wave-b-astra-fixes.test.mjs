@@ -16,8 +16,7 @@ import { canvas, install, log } from './helpers/fake-gpu.mjs';
 const sha = (arr) => createHash('sha256').update(Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength)).digest('hex').slice(0, 16);
 
 test('G-07: Meshlet targetReduction produces distinct monotonic hierarchies in BOTH WASM and JS', async () => {
-  let hasWasm = false;
-  try { await loadMeshletWasm(); hasWasm = true; } catch { hasWasm = false; }
+  const hasWasm = Boolean(await loadMeshletWasm());
   const sphere = geom.sphere(1.0, 48, 32); // ~3,000 tris closed manifold mesh
   for (const forceJs of (hasWasm ? [false, true] : [true])) {
     const tag = forceJs ? 'JS' : 'WASM';

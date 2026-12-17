@@ -227,13 +227,16 @@ fn cs_taau_resolve(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  // Depth-disocclusion check in linear depth space.
-  let prevLowCoord = clamp(vec2i(prevUv * u_taau.renderSize), vec2i(0), maxLow);
-  let prevD = textureLoad(prevDepthTex, prevLowCoord, 0);
-  let curLin = rzLinearize(max(bestD, 1e-6), u_taau.nearFar.x, u_taau.nearFar.y);
-  let prevLin = rzLinearize(max(prevD, 1e-6), u_taau.nearFar.x, u_taau.nearFar.y);
-  let relDepthErr = abs(curLin - prevLin) / max(min(curLin, prevLin), 0.05);
-  let disocc = smoothstep(u_taau.disocclusionThresh, u_taau.disocclusionThresh * 2.5, relDepthErr);
+  // Depth-disocclusion check in linear depth space (skipped on frame 0 / reset / absent prevDepth via flags bit 1).
+  var disocc = 0.0;
+  if ((u_taau.flags & 2u) != 0u) {
+    let prevLowCoord = clamp(vec2i(prevUv * u_taau.renderSize), vec2i(0), maxLow);
+    let prevD = textureLoad(prevDepthTex, prevLowCoord, 0);
+    let curLin = rzLinearize(max(bestD, 1e-6), u_taau.nearFar.x, u_taau.nearFar.y);
+    let prevLin = rzLinearize(max(prevD, 1e-6), u_taau.nearFar.x, u_taau.nearFar.y);
+    let relDepthErr = abs(curLin - prevLin) / max(min(curLin, prevLin), 0.05);
+    disocc = smoothstep(u_taau.disocclusionThresh, u_taau.disocclusionThresh * 2.5, relDepthErr);
+  }
 
   // Reactive mask (r8unorm read-only) boosts current-frame weight on water, glass, particles, toon bands.
   let reactive = clamp(textureSampleLevel(reactiveTex, linSamp, dispUv, 0.0).r * u_taau.reactiveScale, 0.0, 1.0);
@@ -385,11 +388,14 @@ fn cs_sgsr2_convert(@builtin(global_invocation_id) gid: vec3u) {
 
   let mv = textureLoad(motionTex, bestP, 0).xy;
   let uv = (vec2f(gid.xy) + 0.5) * u_sg.invRenderSize;
-  let prevCoord = clamp(vec2i((uv + mv) * u_sg.renderSize), vec2i(0), mx);
-  let prevD = textureLoad(prevDepthTex, prevCoord, 0);
-  let zCur = sgLinZ(max(bestD, 1e-6), u_sg.nearFar.x, u_sg.nearFar.y);
-  let zPrev = sgLinZ(max(prevD, 1e-6), u_sg.nearFar.x, u_sg.nearFar.y);
-  let disocc = smoothstep(u_sg.disocclusionThresh, u_sg.disocclusionThresh * 2.5, abs(zCur - zPrev) / max(min(zCur, zPrev), 0.05));
+  var disocc = 0.0;
+  if ((u_sg.flags & 2u) != 0u) {
+    let prevCoord = clamp(vec2i((uv + mv) * u_sg.renderSize), vec2i(0), mx);
+    let prevD = textureLoad(prevDepthTex, prevCoord, 0);
+    let zCur = sgLinZ(max(bestD, 1e-6), u_sg.nearFar.x, u_sg.nearFar.y);
+    let zPrev = sgLinZ(max(prevD, 1e-6), u_sg.nearFar.x, u_sg.nearFar.y);
+    disocc = smoothstep(u_sg.disocclusionThresh, u_sg.disocclusionThresh * 2.5, abs(zCur - zPrev) / max(min(zCur, zPrev), 0.05));
+  }
   let react = clamp(textureSampleLevel(reactiveTex, linSamp, uv, 0.0).r * u_sg.reactiveScale, 0.0, 1.0);
   let colLum = dot(max(textureLoad(colorTex, p, 0).rgb, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722));
   textureStore(convertDst, p, vec4f(mv.x, mv.y, max(disocc, react), colLum));
@@ -431,14 +437,21 @@ fn cs_sgsr2_upscale(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= dw || gid.y >= dh) { return; }
 
   let dispUv = (vec2f(gid.xy) + 0.5) * u_sg.invDisplaySize;
-  let invLow = u_sg.invRenderSize;
+  let colDim = max(vec2f(textureDimensions(colorTex)), vec2f(1.0));
+  let convDim = max(vec2f(textureDimensions(convertTex)), vec2f(1.0));
+  let colScale = min(u_sg.renderSize / colDim, vec2f(1.0));
+  let convScale = min(u_sg.renderSize / convDim, vec2f(1.0));
+  let colStep = 1.0 / colDim;
+  let colMax = max(colScale - colStep * 0.5, vec2f(0.0));
+  let colUv = min(dispUv * colScale, colMax);
+  let convUv = min(dispUv * convScale, max(convScale - 0.5 / convDim, vec2f(0.0)));
   let lowPx = clamp(vec2i(dispUv * u_sg.renderSize), vec2i(0), max(vec2i(u_sg.renderSize) - vec2i(1), vec2i(0)));
   let c0Full = textureLoad(colorTex, lowPx, 0);
-  let c0 = max(textureSampleLevel(colorTex, linSamp, dispUv, 0.0).rgb, vec3f(0.0));
-  let cL = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(-invLow.x, 0.0), 0.0).rgb, vec3f(0.0));
-  let cR = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(invLow.x, 0.0), 0.0).rgb, vec3f(0.0));
-  let cU = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(0.0, -invLow.y), 0.0).rgb, vec3f(0.0));
-  let cD = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(0.0, invLow.y), 0.0).rgb, vec3f(0.0));
+  let c0 = max(textureSampleLevel(colorTex, linSamp, colUv, 0.0).rgb, vec3f(0.0));
+  let cL = max(textureSampleLevel(colorTex, linSamp, clamp(colUv + vec2f(-colStep.x, 0.0), vec2f(0.0), colMax), 0.0).rgb, vec3f(0.0));
+  let cR = max(textureSampleLevel(colorTex, linSamp, clamp(colUv + vec2f(colStep.x, 0.0), vec2f(0.0), colMax), 0.0).rgb, vec3f(0.0));
+  let cU = max(textureSampleLevel(colorTex, linSamp, clamp(colUv + vec2f(0.0, -colStep.y), vec2f(0.0), colMax), 0.0).rgb, vec3f(0.0));
+  let cD = max(textureSampleLevel(colorTex, linSamp, clamp(colUv + vec2f(0.0, colStep.y), vec2f(0.0), colMax), 0.0).rgb, vec3f(0.0));
 
   let mn = min(c0, min(min(cL, cR), min(cU, cD)));
   let mx = max(c0, max(max(cL, cR), max(cU, cD)));
@@ -450,7 +463,7 @@ fn cs_sgsr2_upscale(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
 
-  let packed = textureSampleLevel(convertTex, linSamp, dispUv, 0.0);
+  let packed = textureSampleLevel(convertTex, linSamp, convUv, 0.0);
   let prevUv = dispUv + packed.xy;
   if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
     textureStore(dstTex, vec2i(gid.xy), vec4f(sharpenedCur, c0Full.a));
@@ -584,6 +597,11 @@ export class TaauUpscaler {
     this.rcasView = null;
     this.convertTex = null;
     this.convertView = null;
+    this.prevDepthTex = null;
+    this.prevDepthView = null;
+    this.hasPrevDepth = false;
+    this._prevDepthRw = 0;
+    this._prevDepthRh = 0;
     this.allocateTargets();
   }
 
@@ -593,6 +611,7 @@ export class TaauUpscaler {
     kill(this.histTex[1]);
     kill(this.rcasTex);
     kill(this.convertTex);
+    kill(this.prevDepthTex);
 
     const USAGE = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC;
     for (let i = 0; i < 2; i++) {
@@ -616,7 +635,18 @@ export class TaauUpscaler {
       usage: USAGE,
     });
     this.convertView = this.convertTex.createView({ dimension: '2d' });
+
+    this.prevDepthTex = this.device.createTexture({
+      label: 'taau-prev-depth',
+      size: [this.displayWidth, this.displayHeight, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.prevDepthView = this.prevDepthTex.createView({ dimension: '2d' });
     this.hasHistory = false;
+    this.hasPrevDepth = false;
+    this._prevDepthRw = 0;
+    this._prevDepthRh = 0;
   }
 
   getRenderSize() {
@@ -633,6 +663,13 @@ export class TaauUpscaler {
 
   resetHistory() {
     this.hasHistory = false;
+    this.hasPrevDepth = false;
+    this._prevDepthRw = 0;
+    this._prevDepthRh = 0;
+  }
+
+  getPrevDepthView(rw = this.renderWidth, rh = this.renderHeight) {
+    return this.hasPrevDepth && this.prevDepthView && this._prevDepthRw === rw && this._prevDepthRh === rh ? this.prevDepthView : null;
   }
 
   resize(displayWidth, displayHeight, preset = this.preset) {
@@ -661,6 +698,11 @@ export class TaauUpscaler {
 
     const rw = Math.max(1, Math.min(this.displayWidth, (inputs.renderWidth ?? this.renderWidth) | 0));
     const rh = Math.max(1, Math.min(this.displayHeight, (inputs.renderHeight ?? this.renderHeight) | 0));
+    const ownedPrev = this.getPrevDepthView(rw, rh);
+    const explicitPrev = inputs.prevDepthView && inputs.prevDepthView !== this.fallbackDepthView ? inputs.prevDepthView : null;
+    const prevDepthView = explicitPrev ?? ownedPrev ?? this.fallbackDepthView;
+    const hasPrevDepth = !reset && prevDepthView !== this.fallbackDepthView;
+
     const f0 = new Float32Array(this.uniScratch, 0, 20);
     const u0 = new Uint32Array(this.uniScratch, 0, 20);
     f0[0] = rw;
@@ -682,7 +724,7 @@ export class TaauUpscaler {
     f0[16] = this.blendMin;
     f0[17] = this.blendMax;
     f0[18] = sharp;
-    u0[19] = reset ? 1 : 0;
+    u0[19] = (reset ? 1 : 0) | (hasPrevDepth ? 2 : 0);
 
     const f1 = new Float32Array(this.uniScratch, UNIFORM_STRIDE, 8);
     f1[0] = this.displayWidth;
@@ -697,7 +739,8 @@ export class TaauUpscaler {
     const dstIdx = 1 - prevIdx;
     const motionView = inputs.motionView ?? this.fallbackMotionView;
     const reactiveView = inputs.reactiveView ?? this.fallbackReactiveView;
-    const prevDepthView = inputs.prevDepthView ?? this.fallbackDepthView;
+    this._lastPrevDepthView = prevDepthView;
+    this._lastFlags = u0[19];
 
     const pass = encoder.beginComputePass({ label: this.mode === 'sgsr2' ? 'post-sgsr2' : 'post-taau' });
     let outputView = this.histView[dstIdx];
@@ -772,6 +815,16 @@ export class TaauUpscaler {
     }
 
     pass.end();
+    const srcDepth = inputs.depthTex;
+    if (srcDepth && this.prevDepthTex && srcDepth !== this.prevDepthTex && srcDepth.format === 'depth32float'
+      && (srcDepth.usage & GPUTextureUsage.COPY_SRC) && typeof encoder.copyTextureToTexture === 'function') {
+      const cw = Math.min(rw, srcDepth.width || rw, this.prevDepthTex.width || rw);
+      const ch = Math.min(rh, srcDepth.height || rh, this.prevDepthTex.height || rh);
+      encoder.copyTextureToTexture({ texture: srcDepth }, { texture: this.prevDepthTex }, [cw, ch, 1]);
+      this.hasPrevDepth = true;
+      this._prevDepthRw = rw;
+      this._prevDepthRh = rh;
+    }
     this.historyIndex = dstIdx;
     this.hasHistory = true;
     this.frameIndex = frame + 1;
@@ -780,6 +833,8 @@ export class TaauUpscaler {
       outputTex,
       outputView,
       historyView: this.histView[dstIdx],
+      prevDepthView,
+      hasPrevDepth,
       mode: this.mode,
       scale: this.scale,
       renderWidth: this.renderWidth,
@@ -797,6 +852,7 @@ export class TaauUpscaler {
       this.histTex[1],
       this.rcasTex,
       this.convertTex,
+      this.prevDepthTex,
       this.fallbackMotionTex,
       this.fallbackReactiveTex,
       this.fallbackDepthTex,

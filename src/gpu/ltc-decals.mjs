@@ -608,31 +608,37 @@ function eulerOrQuatToBasis(rot) {
  * Packs projected OBB decals into a GPU-ready Float32Array (128 bytes/decal):
  * invRow0..2 (world -> unit OBB [-0.5, 0.5]^3), albedoOpacity, pbrParams, boundsSphere, projAxisFade, meta.
  */
-export function packDecals(decals = []) {
+export function packDecals(decals = [], rteOrigin = null) {
   const list = [...decals].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
   const count = list.length;
   const buf = new ArrayBuffer(Math.max(1, count) * DECAL_STRIDE_FLOATS * 4);
   const f32 = new Float32Array(buf);
   const u32 = new Uint32Array(buf);
+  const ox = Number(rteOrigin?.[0] || 0);
+  const oy = Number(rteOrigin?.[1] || 0);
+  const oz = Number(rteOrigin?.[2] || 0);
 
   for (let i = 0; i < count; i++) {
     const d = list[i];
     const o = i * DECAL_STRIDE_FLOATS;
     const pos = d.position ?? d.pos ?? [0, 0, 0];
+    const px = pos[0] - ox;
+    const py = pos[1] - oy;
+    const pz = pos[2] - oz;
     const he = d.halfExtents ?? (d.size ? [d.size[0] * 0.5, d.size[1] * 0.5, d.size[2] * 0.5] : [0.5, 0.5, 0.5]);
     const sx = Math.max(he[0] * 2, 1e-4);
     const sy = Math.max(he[1] * 2, 1e-4);
     const sz = Math.max(he[2] * 2, 1e-4);
     const b = eulerOrQuatToBasis(d.rotation ?? d.quat ?? d.rot);
     // Orthonormal basis columns: rx=(b0,b1,b2), ry=(b3,b4,b5), rz=(b6,b7,b8)
-    // World -> local OBB: dot(p - pos, axis) / size
+    // World (RTE) -> local OBB: dot(p - posRel, axis) / size
     const r0x = b[0] / sx, r0y = b[1] / sx, r0z = b[2] / sx;
     const r1x = b[3] / sy, r1y = b[4] / sy, r1z = b[5] / sy;
     const r2x = b[6] / sz, r2y = b[7] / sz, r2z = b[8] / sz;
 
-    f32[o + 0] = r0x; f32[o + 1] = r0y; f32[o + 2] = r0z; f32[o + 3] = -(r0x * pos[0] + r0y * pos[1] + r0z * pos[2]);
-    f32[o + 4] = r1x; f32[o + 5] = r1y; f32[o + 6] = r1z; f32[o + 7] = -(r1x * pos[0] + r1y * pos[1] + r1z * pos[2]);
-    f32[o + 8] = r2x; f32[o + 9] = r2y; f32[o + 10] = r2z; f32[o + 11] = -(r2x * pos[0] + r2y * pos[1] + r2z * pos[2]);
+    f32[o + 0] = r0x; f32[o + 1] = r0y; f32[o + 2] = r0z; f32[o + 3] = -(r0x * px + r0y * py + r0z * pz);
+    f32[o + 4] = r1x; f32[o + 5] = r1y; f32[o + 6] = r1z; f32[o + 7] = -(r1x * px + r1y * py + r1z * pz);
+    f32[o + 8] = r2x; f32[o + 9] = r2y; f32[o + 10] = r2z; f32[o + 11] = -(r2x * px + r2y * py + r2z * pz);
 
     const col = d.color ?? [1, 1, 1];
     f32[o + 12] = col[0]; f32[o + 13] = col[1]; f32[o + 14] = col[2]; f32[o + 15] = d.opacity ?? 1.0;
@@ -642,7 +648,7 @@ export function packDecals(decals = []) {
     f32[o + 19] = Math.cos(((d.fadeAngleDeg ?? 75) * Math.PI) / 180);
 
     const boundR = Math.hypot(he[0], he[1], he[2]);
-    f32[o + 20] = pos[0]; f32[o + 21] = pos[1]; f32[o + 22] = pos[2]; f32[o + 23] = boundR;
+    f32[o + 20] = px; f32[o + 21] = py; f32[o + 22] = pz; f32[o + 23] = boundR;
     // Projection normal axis (local +Y in world space)
     f32[o + 24] = b[3]; f32[o + 25] = b[4]; f32[o + 26] = b[5]; f32[o + 27] = d.priority ?? 0;
 
@@ -667,6 +673,7 @@ export class DecalManager {
     this._ovUni = null;
     this._ovU32 = new Uint32Array(4);
     this._ovDev = null;
+    this._lastRte = [0, 0, 0];
   }
 
   addDecal(desc) {
@@ -705,12 +712,12 @@ export class DecalManager {
     return [...this.decals.values()];
   }
 
-  pack() {
-    return packDecals(this.listDecals().slice(0, this.maxDecals));
+  pack(rteOrigin = null) {
+    return packDecals(this.listDecals().slice(0, this.maxDecals), rteOrigin);
   }
 
-  upload(device) {
-    const { buffer, count } = this.pack();
+  upload(device, rteOrigin = null) {
+    const { buffer, count } = this.pack(rteOrigin);
     const minBytes = Math.max(128, buffer.byteLength);
     if (!this.gpuBuffer || this.gpuBuffer.size < minBytes) {
       try { this.gpuBuffer?.destroy(); } catch { /* gone with device */ }
@@ -720,14 +727,19 @@ export class DecalManager {
       });
     }
     device.queue.writeBuffer(this.gpuBuffer, 0, buffer);
+    this._lastRte[0] = Number(rteOrigin?.[0] || 0);
+    this._lastRte[1] = Number(rteOrigin?.[1] || 0);
+    this._lastRte[2] = Number(rteOrigin?.[2] || 0);
     this.dirty = false;
     this.count = count;
     return { buffer: this.gpuBuffer, count };
   }
 
-  encodeOverlay(encoder, device, { frameBuf, depthView, targetView, width, height, drsW = width, drsH = height }) {
+  encodeOverlay(encoder, device, { frameBuf, depthView, targetView, width, height, drsW = width, drsH = height, rteOrigin = null }) {
     if (!this.decals.size || !device || !frameBuf || !depthView || !targetView) return 0;
-    if (this.dirty || !this.gpuBuffer || this._ovDev !== device) this.upload(device);
+    const ox = Number(rteOrigin?.[0] || 0), oy = Number(rteOrigin?.[1] || 0), oz = Number(rteOrigin?.[2] || 0);
+    const rteChanged = ox !== this._lastRte[0] || oy !== this._lastRte[1] || oz !== this._lastRte[2];
+    if (this.dirty || rteChanged || !this.gpuBuffer || this._ovDev !== device) this.upload(device, rteOrigin);
     if (!this.count) return 0;
     if (!this._ovPipe || this._ovDev !== device) {
       this._ovDev = device;

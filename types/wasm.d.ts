@@ -209,6 +209,7 @@ export declare function loadAllWasm(sources?: {
   spatial?: WasmKernelSource;
   meshlet?: WasmKernelSource;
   bvh?: WasmKernelSource;
+  strict?: boolean;
 }): Promise<{
   terrain: WasmKernelExports | null;
   solid: WasmKernelExports | null;

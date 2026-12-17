@@ -176,12 +176,16 @@ function resolveSandboxRoot(rootDir) {
   }
 }
 
-function isInsideSandbox(rootReal, targetPath) {
+function isInsideSandbox(rootReal, targetPath, caseInsensitive = false) {
   const normRoot = path.resolve(rootReal);
   const normTarget = path.resolve(targetPath);
-  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
-  const cmpTarget = process.platform === 'win32' ? normTarget.toLowerCase() : normTarget;
-  const rel = path.relative(cmpRoot, cmpTarget);
+  if (!caseInsensitive) {
+    // Compare exact path prefix case-sensitively (`path.win32.relative` lowercases internally and would allow escaping into sibling `../root` on case-sensitive NTFS).
+    if (normTarget === normRoot) return true;
+    const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+    return normTarget.startsWith(prefix);
+  }
+  const rel = path.relative(normRoot.toLowerCase(), normTarget.toLowerCase());
   if (rel === '') return true;
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || path.isAbsolute(rel)) {
     return false;
@@ -213,8 +217,20 @@ async function resolveSandboxedWritePngPath(userPath, sandboxRoot) {
   const rootReal = resolveSandboxRoot(sandboxRoot);
   // The root may be given by another name than its real one, and a full path in it then starts with that name.
   const given = path.resolve(sandboxRoot ?? process.cwd());
-  const candidate = path.resolve(rootReal, path.isAbsolute(userPath) && isInsideSandbox(given, userPath) ? path.relative(given, userPath) : userPath);
-  if (!isInsideSandbox(rootReal, candidate) || candidate.toLowerCase() === rootReal.toLowerCase()) {
+  let mappedPath = userPath;
+  if (path.isAbsolute(userPath)) {
+    if (isInsideSandbox(given, userPath, false)) {
+      mappedPath = path.relative(given, userPath);
+    } else if (process.platform === 'win32' && isInsideSandbox(given, userPath, true)) {
+      // Allow case-only alias differences on Windows only when the real existing ancestor still resolves inside rootReal case-sensitively.
+      const userAncestorReal = await resolveExistingAncestorRealpath(path.dirname(path.resolve(userPath)));
+      if (isInsideSandbox(rootReal, userAncestorReal, false)) {
+        mappedPath = path.relative(given, userPath);
+      }
+    }
+  }
+  const candidate = path.resolve(rootReal, mappedPath);
+  if (!isInsideSandbox(rootReal, candidate, false) || candidate === rootReal) {
     throw new SandboxError(
       'PATH_OUTSIDE_SANDBOX',
       `outPath "${userPath}" resolves outside sandbox root "${rootReal}"`
@@ -631,6 +647,7 @@ export const MCP_TOOLS = Object.freeze([
         jump: { type: 'boolean', description: 'Trigger a character jump on the first tick.' },
         actions: {
           type: 'array',
+          maxItems: MCP_LIMITS.maxParts * 2,
           items: {
             type: 'object',
             additionalProperties: false,
@@ -648,6 +665,7 @@ export const MCP_TOOLS = Object.freeze([
         },
         bodies: {
           type: 'array',
+          maxItems: MCP_LIMITS.maxParts,
           items: {
             type: 'object',
             additionalProperties: false,
@@ -667,6 +685,7 @@ export const MCP_TOOLS = Object.freeze([
         },
         triggers: {
           type: 'array',
+          maxItems: MCP_LIMITS.maxParts,
           items: {
             type: 'object',
             additionalProperties: false,
@@ -1184,6 +1203,27 @@ async function toolStepSim(args) {
     throw new SandboxError('WORK_LIMIT_EXCEEDED', `Requested simulation requires ${requestedSteps} ticks (limit 1800). Lower seconds or raise fixedDt.`);
   }
 
+  // Refuse quadratic bodies x triggers x ticks work before constructing the world.
+  const objects = (scene.objects ?? scene.nodes ?? []).filter(Boolean);
+  let sceneBodies = 0;
+  let sceneTris = 0;
+  for (let i = 0; i < objects.length; i++) {
+    const o = objects[i];
+    if (o.visible === false || o.collidable === false) continue;
+    if (!o.mesh?.positions || o.mesh.positions.length < 9) continue;
+    sceneBodies++;
+    sceneTris += countTriangles(o) || Math.floor(o.mesh.positions.length / 9);
+  }
+  const extraBodies = (args.bodies ?? []).length;
+  const triggerCount = (args.triggers ?? []).length;
+  const hasCharacterAction = (args.actions ?? []).some((a) => a.wishVel !== undefined || a.jump !== undefined);
+  const hasCharacter = Boolean(args.character || args.wishVel || args.jump !== undefined || hasCharacterAction);
+  const totalBodies = sceneBodies + extraBodies + (hasCharacter && triggerCount > 0 ? 1 : 0);
+  const simWork =
+    sceneTris * TRIANGLE_COST +
+    requestedSteps * (totalBodies * 10 + triggerCount * 15 + totalBodies * triggerCount + (hasCharacter ? 250 : 0));
+  refuseWork(simWork, 'Lower steps/seconds, bodies, triggers, or scene triangle count.');
+
   const { createSpatialWorld, createCharacterController, createFixedLoop } = await import('../sim/index.mjs');
   const world = createSpatialWorld({ fixedDt, maxSubSteps: 1 });
   const trackedBodies = [];
@@ -1194,7 +1234,6 @@ async function toolStepSim(args) {
 
   try {
     // Load collidable scene meshes into the spatial world, baking non-unit scale into vertex positions
-    const objects = (scene.objects ?? scene.nodes ?? []).filter(Boolean);
     for (let i = 0; i < objects.length; i++) {
       const o = objects[i];
       if (o.visible === false || o.collidable === false) continue;
@@ -1241,9 +1280,8 @@ async function toolStepSim(args) {
     }
 
     // Optional character controller (created when `character`, `wishVel`, `jump`, or character actions are given)
-    const hasCharacterAction = (args.actions ?? []).some((a) => a.wishVel !== undefined || a.jump !== undefined);
     let character = null;
-    if (args.character || args.wishVel || args.jump !== undefined || hasCharacterAction) {
+    if (hasCharacter) {
       const charOpts = { ...(args.character ?? {}) };
       if ((args.triggers ?? []).length > 0 && !charOpts.syncBody) {
         const radius = Math.max(0.05, charOpts.radius ?? 0.35);

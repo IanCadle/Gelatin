@@ -270,6 +270,57 @@ function decodeBC45ToRGBA8(data, width, height, channels, signed) {
 const PIXEL_BYTES = { rgba8: 4, bgra8: 4, rgb8: 3, rg8: 2, r8: 1, rgba16f: 8, rgba32f: 16 };
 const BLOCK_BYTES = { 'bc1-rgb': 8, 'bc1-rgba': 8, bc3: 16, bc4: 8, 'bc4-snorm': 8, bc5: 16, 'bc5-snorm': 16 };
 
+function makeKtx2Spender(opts) {
+  if (typeof opts?._spend === 'function') return opts._spend;
+  const max = opts?.maxDecodedBytes;
+  if (!(max > 0)) return null;
+  let spent = 0;
+  return (bytes, what) => {
+    if (!(bytes >= 0)) throw new Error(`${what} has an invalid size`);
+    spent += bytes;
+    if (spent > max) {
+      throw new Error(`${what} needs ${bytes} bytes, which exceeds maxDecodedBytes (${max}).`);
+    }
+  };
+}
+
+function decodeOutputBytes(width, height, decodeKind) {
+  const px = width * height;
+  if (decodeKind === 'rgba16f') return px * (typeof Float16Array === 'function' ? 36 : 28);
+  if (decodeKind === 'rgba32f') return px * 20;
+  return px * 4;
+}
+
+function expectedKtx2LevelBytes(parsed, w, h, levelIndex) {
+  let bw = 0, bh = 0, bpb = 0;
+  if (parsed.basisFormat === 'uastc') {
+    bw = 4; bh = 4; bpb = 16;
+  } else if (parsed.basisFormat === 'etc1s') {
+    bw = 4; bh = 4; bpb = (parsed.dfd?.samples?.length ?? 0) >= 2 ? 16 : 8;
+  } else {
+    const gf = parsed.gpuFormat;
+    const vf = parsed.vkFormat;
+    if (vf === 9) { bw = 1; bh = 1; bpb = 1; }
+    else if (vf === 16) { bw = 1; bh = 1; bpb = 2; }
+    else if (vf === 23 || vf === 29) { bw = 1; bh = 1; bpb = 3; }
+    else if (vf === 37 || vf === 43 || vf === 44 || vf === 50) { bw = 1; bh = 1; bpb = 4; }
+    else if (vf === 97) { bw = 1; bh = 1; bpb = 8; }
+    else if (vf === 109) { bw = 1; bh = 1; bpb = 16; }
+    else if (gf && (gf.startsWith('bc1-') || gf.startsWith('bc4-') || gf.startsWith('etc2-rgb8'))) { bw = 4; bh = 4; bpb = 8; }
+    else if (gf && (gf.startsWith('bc3-') || gf.startsWith('bc5-') || gf.startsWith('bc6h-') || gf.startsWith('bc7-') || gf.startsWith('etc2-rgba8') || gf.startsWith('astc-4x4'))) { bw = 4; bh = 4; bpb = 16; }
+    else if (gf && gf.startsWith('astc-6x6')) { bw = 6; bh = 6; bpb = 16; }
+    else if (gf && gf.startsWith('astc-8x8')) { bw = 8; bh = 8; bpb = 16; }
+    else if (parsed.dfd?.texelBlockDimension && parsed.dfd.bytesPlane?.[0] > 0) {
+      bw = parsed.dfd.texelBlockDimension[0];
+      bh = parsed.dfd.texelBlockDimension[1];
+      bpb = parsed.dfd.bytesPlane[0];
+    }
+  }
+  if (!(bw > 0 && bh > 0 && bpb > 0)) return 0;
+  const slices = Math.max(1, parsed.layerCount || 1) * Math.max(1, parsed.faceCount || 1) * Math.max(1, (parsed.pixelDepth || 1) >>> levelIndex);
+  return Math.ceil(w / bw) * Math.ceil(h / bh) * bpb * slices;
+}
+
 function decodeMipLevel(data, width, height, decodeKind) {
   const pixelCount = width * height;
   const needed = BLOCK_BYTES[decodeKind]
@@ -527,7 +578,8 @@ export function isKTX2(input) {
  *
  * @param {ArrayBuffer | ArrayBufferView} input
  */
-export function parseKTX2Sync(input) {
+export function parseKTX2Sync(input, opts = {}) {
+  const spend = makeKtx2Spender(opts);
   const bytes = toUint8View(input);
   if (bytes.byteLength < 80 || !isKTX2(bytes)) {
     throw new Error('Invalid KTX2: missing magic identifier or truncated 80-byte header');
@@ -608,6 +660,7 @@ export function parseKTX2Sync(input) {
   if (basisFormat !== null || supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
     needsTranscoder = true;
   } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind) {
+    spend?.(decodeOutputBytes(width, height, decodeKind), `KTX2 ${width}x${height} ${decodeKind}`);
     decodedExtras = decodeMipLevel(mipLevels[0].data, width, height, decodeKind);
     rgba = decodedExtras.rgba ?? null;
     if (decodedExtras.hdr) hdr = true;
@@ -658,8 +711,9 @@ export function parseKTX2Sync(input) {
  * @param {Function} [opts.ktx2Transcoder] - Optional async `(parsed, rawBytes) => { width?, height?, rgba?, gpuFormat?, compressed?, mipLevels? }`
  */
 export async function parseKTX2(input, opts = {}) {
+  const spend = makeKtx2Spender(opts);
   const rawBytes = toUint8View(input);
-  const parsed = parseKTX2Sync(rawBytes);
+  const parsed = parseKTX2Sync(rawBytes, spend ? { _spend: spend } : opts);
   const decodeKind = VK_FORMAT_TABLE.get(parsed.vkFormat)?.[3] ?? null;
 
   // Custom transcoder hook takes precedence when supplied
@@ -688,10 +742,18 @@ export async function parseKTX2(input, opts = {}) {
   // Inflate Zlib supercompression natively
   if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB) {
     for (let i = 0; i < parsed.mipLevels.length; i++) {
-      const inflated = await inflateZlib(parsed.mipLevels[i].data, parsed.mipLevels[i].uncompressedByteLength);
-      parsed.mipLevels[i] = { ...parsed.mipLevels[i], data: inflated };
+      const lvl = parsed.mipLevels[i];
+      const exp = expectedKtx2LevelBytes(parsed, lvl.width, lvl.height, i);
+      if (exp > 0 && lvl.uncompressedByteLength > exp) {
+        throw new Error(`Invalid KTX2: Zlib mip level ${i} uncompressedByteLength (${lvl.uncompressedByteLength}) exceeds expected ${exp} bytes`);
+      }
+      const maxLen = exp > 0 && lvl.uncompressedByteLength > 0 ? Math.min(lvl.uncompressedByteLength, exp) : (exp || lvl.uncompressedByteLength);
+      if (maxLen > 0) spend?.(maxLen, `KTX2 Zlib mip[${i}]`);
+      const inflated = await inflateZlib(lvl.data, maxLen);
+      parsed.mipLevels[i] = { ...lvl, data: inflated };
     }
     if (decodeKind) {
+      spend?.(decodeOutputBytes(parsed.width, parsed.height, decodeKind), `KTX2 ${parsed.width}x${parsed.height} ${decodeKind}`);
       Object.assign(parsed, decodeMipLevel(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind));
     }
   }
@@ -702,16 +764,29 @@ export async function parseKTX2(input, opts = {}) {
     if (parsed.supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
       for (let i = 0; i < parsed.mipLevels.length; i++) {
         const lvl = parsed.mipLevels[i];
-        const inflated = await basisu.decompressZstd(lvl.data, lvl.uncompressedByteLength);
+        const exp = expectedKtx2LevelBytes(parsed, lvl.width, lvl.height, i);
+        if (exp > 0 && lvl.uncompressedByteLength !== exp) {
+          throw new Error(`Invalid KTX2: Zstd mip level ${i} uncompressedByteLength (${lvl.uncompressedByteLength}) does not match expected ${exp} bytes`);
+        }
+        const maxLen = exp > 0 ? exp : lvl.uncompressedByteLength;
+        if (!(maxLen > 0)) {
+          throw new Error(`Invalid KTX2: Zstd mip level ${i} has invalid uncompressedByteLength ${lvl.uncompressedByteLength}`);
+        }
+        spend?.(maxLen, `KTX2 Zstd mip[${i}]`);
+        const inflated = await basisu.decompressZstd(lvl.data, maxLen);
+        if (exp > 0 && inflated.byteLength !== exp) {
+          throw new Error(`Invalid KTX2: Zstd mip level ${i} inflated to ${inflated.byteLength} bytes, expected ${exp}`);
+        }
         parsed.mipLevels[i] = { ...lvl, data: inflated };
       }
       if (decodeKind) {
+        spend?.(decodeOutputBytes(parsed.width, parsed.height, decodeKind), `KTX2 ${parsed.width}x${parsed.height} ${decodeKind}`);
         Object.assign(parsed, decodeMipLevel(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind));
       }
       if (parsed.basisFormat === null) parsed.needsTranscoder = false;
     }
     if (parsed.basisFormat !== null) {
-      const decoded = basisu.decodeBasisKTX2(parsed, rawBytes);
+      const decoded = basisu.decodeBasisKTX2(parsed, rawBytes, { spend });
       if (decoded) {
         if (decoded.rgba) parsed.rgba = decoded.rgba;
         if (decoded.gpuFormat !== undefined) parsed.gpuFormat = decoded.gpuFormat;

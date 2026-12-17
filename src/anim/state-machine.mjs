@@ -172,27 +172,31 @@ export function createAnimationStateMachine(mixer, config = {}) {
     }
   }
 
-  // Track which trigger keys are read inside `when(p)` using a zero-alloc proxy flag during evaluation
-  let accessedTriggersMask = 0;
+  // Track exactly which trigger indices are read inside `when(p)` with zero allocations and no bitmask aliasing/32-cap
   const triggerKeyList = [...triggerKeys];
-  const triggerIndex = new Map(triggerKeyList.map((k, idx) => [k, idx]));
+  const accessedFlags = new Uint8Array(triggerKeyList.length);
+  const accessedList = new Int32Array(triggerKeyList.length);
+  let accessedCount = 0;
   const paramReader = Object.create(null);
+  for (let idx = 0; idx < triggerKeyList.length; idx++) {
+    const k = triggerKeyList[idx];
+    Object.defineProperty(paramReader, k, {
+      enumerable: true,
+      get() {
+        if (params[k] && !accessedFlags[idx]) {
+          accessedFlags[idx] = 1;
+          accessedList[accessedCount++] = idx;
+        }
+        return Boolean(params[k]);
+      },
+    });
+  }
   for (const k of Object.keys(params)) {
-    if (triggerKeys.has(k)) {
-      const bit = 1 << (triggerIndex.get(k) & 30);
-      Object.defineProperty(paramReader, k, {
-        enumerable: true,
-        get() {
-          if (params[k]) accessedTriggersMask |= bit;
-          return Boolean(params[k]);
-        },
-      });
-    } else {
-      Object.defineProperty(paramReader, k, {
-        enumerable: true,
-        get() { return params[k]; },
-      });
-    }
+    if (triggerKeys.has(k)) continue;
+    Object.defineProperty(paramReader, k, {
+      enumerable: true,
+      get() { return params[k]; },
+    });
   }
 
   // Normalize single-layer shorthand into `layers[]`
@@ -498,18 +502,18 @@ export function createAnimationStateMachine(mixer, config = {}) {
       if (tr.to === cur.name && !tr.canTransitionToSelf) continue;
       if (tr.exitTime !== null && cur.normalizedTime < tr.exitTime) continue;
 
-      accessedTriggersMask = 0;
+      for (let ai = 0; ai < accessedCount; ai++) accessedFlags[accessedList[ai]] = 0;
+      accessedCount = 0;
       const ok = tr.when ? Boolean(tr.when(paramReader)) : true;
       if (!ok) continue;
 
       // Consume any trigger parameters that fired this transition
-      if (accessedTriggersMask !== 0) {
-        for (let ti = 0; ti < triggerKeyList.length; ti++) {
-          if ((accessedTriggersMask & (1 << (ti & 30))) !== 0) {
-            params[triggerKeyList[ti]] = false;
-          }
-        }
+      for (let ai = 0; ai < accessedCount; ai++) {
+        const idx = accessedList[ai];
+        accessedFlags[idx] = 0;
+        params[triggerKeyList[idx]] = false;
       }
+      accessedCount = 0;
       enterState(layer, layer.states.get(tr.to), tr, false);
       return;
     }

@@ -1,4 +1,4 @@
-# Gelatin (`@gelatin/engine`) — v1.7.0
+# Gelatin (`@gelatin/engine`) — v1.7.1
 
 Website: https://gelatin.dev | Native runtime: https://github.com/IanCadle/gelatin-native | Three.js bridge: https://github.com/IanCadle/gelatin-three-bridge
 A 3D engine with no dependencies, for Node 22+ and the browser (ES modules, types in `types/`). It draws with WebGPU, and falls back to WebGL 2, then to a software renderer.
@@ -6,6 +6,7 @@ Metres, right-handed, Y up, counter-clockwise triangles face out. Angles are rad
 Full recipes: `llms-cookbook.txt`. Every code block in both files is run by the tests. Old code that no longer works: `CHANGELOG.md`.
 
 ## 1. Start here
+Install with `npm install @gelatin/engine` (Node 22+ or any ES module bundler; zero runtime dependencies).
 ```js
 import { createScene, geom, mountViewer } from '@gelatin/engine';
 const scene = createScene({ preset: 'studio' }); // no preset means 'outdoor'
@@ -138,13 +139,14 @@ const hit = world.raycast([0, 1.5, 0], [0, -1, 0], 20);
 ```
 
 ## 6. Command line
+Run via `npx gelatin <command>` when installed from npm (or `node gelatin.mjs <command>` inside a repository checkout):
 ```bash
-node gelatin.mjs check scene.ir.json                 # what is wrong with a scene, in 20 lines
-node gelatin.mjs plan-patch scene.ir.json edit.json  # what an edit would break
-node gelatin.mjs stills scene.ir.json --out ./out    # pictures without a graphics card
-node gelatin.mjs bake scene.ir.json --out scene.g4pack --compress  # cold-boot binary snapshot
-node gelatin.mjs build-meshlets model.glb --out meshlets.g4pack    # prebuilt CLOD DAG snapshot
-node gelatin.mjs mcp                                 # the same as an MCP server on stdio
+npx gelatin check scene.ir.json                 # what is wrong with a scene, in 20 lines
+npx gelatin plan-patch scene.ir.json edit.json  # what an edit would break
+npx gelatin stills scene.ir.json --out ./out    # pictures without a graphics card
+npx gelatin bake scene.ir.json --out scene.g4pack --compress  # cold-boot binary snapshot
+npx gelatin build-meshlets model.glb --out meshlets.g4pack    # prebuilt CLOD DAG snapshot
+npx gelatin mcp                                 # the same as an MCP server on stdio
 ```
 
 ## 7. Careful

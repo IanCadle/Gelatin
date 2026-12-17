@@ -1,6 +1,8 @@
 // @gelatin/engine/gpu/phase3-ext — Lazy-loaded Phase 1.5 / 3 / 4A Subsystem Orchestrator
 // Zero bytes in the minimal 1-ball WebGPU bundle; dynamically imports each feature chunk ONLY when enabled!
 
+import { normalizeStyle, parseColorLinear } from '../core/index.mjs';
+
 export class Phase3Extension {
   constructor(host) {
     this.host = host;
@@ -323,7 +325,14 @@ export class Phase3Extension {
       const mod = await import('./style-toon.mjs');
       if (this.host.getDevice() !== device) return null;
       this.state.style?.destroy?.();
-      const opts = typeof arg === 'object' ? arg : { mode };
+      const raw = typeof arg === 'object' && arg !== null ? arg : { mode };
+      const norm = (mode === 'toon' || mode === 'lowpoly') ? normalizeStyle(raw) : raw;
+      const opts = { ...raw, ...norm };
+      if (raw.outlineColor != null && (Array.isArray(raw.outlineColor) || ArrayBuffer.isView(raw.outlineColor)) && raw.outlineColor.length >= 4 && Number.isFinite(Number(raw.outlineColor[3]))) {
+        opts.outlineColor = [...(norm.outlineColor ?? parseColorLinear(raw.outlineColor, [0.08, 0.07, 0.11])), Number(raw.outlineColor[3])];
+      } else if (opts.outlineColor != null && !Array.isArray(opts.outlineColor)) {
+        opts.outlineColor = parseColorLinear(opts.outlineColor, [0.08, 0.07, 0.11]);
+      }
       this.state.style = mod.StylizedOutlinePass
         ? new mod.StylizedOutlinePass(device, { width: targets.width, height: targets.height, ...opts })
         : { mode, opts };
@@ -415,7 +424,10 @@ export class Phase3Extension {
     const d = this.host.getDevice();
     if (!d || !depthView || !targetView) return 0;
     if (this.state.decals?.count) {
-      const n = this.state.decals.encodeOverlay(enc, d, { frameBuf: r._frameBuffer, depthView, targetView, width, height, drsW, drsH });
+      const n = this.state.decals.encodeOverlay(enc, d, {
+        frameBuf: r._frameBuffer, depthView, targetView, width, height, drsW, drsH,
+        rteOrigin: r._rteActive ? r._rteOrigin : null,
+      });
       if (n > 0) { calls += n; this.stats.decals++; }
     }
     if (this.state.areaLights?.count && opaqueView) {
@@ -463,7 +475,7 @@ export class Phase3Extension {
   }
 
   /** Live post-processing chain (FroxelFog apply, TAAU upscale/sharpen, Bokeh DoF, Stylized JFA Outlines, Auto-Exposure). */
-  encodePostProcess(enc, r, { ctx, eye, depthView, motionView, width, height, drsW, drsH }) {
+  encodePostProcess(enc, r, { ctx, eye, depthView, depthTex = null, motionView, width, height, drsW, drsH }) {
     let calls = 0;
     const rt = r._rt;
     if (!rt.h || !rt.hv) return 0;
@@ -500,12 +512,16 @@ export class Phase3Extension {
       this.stats.froxelFog++;
     }
 
+    let taauRan = false;
     if (this.state.taau && !this.state.taau.disposed && depthView) {
       const tu = this.state.taau;
       if (tu.displayWidth !== width || tu.displayHeight !== height) tu.resize(width, height);
+      const srcDepthTex = depthTex ?? (rt.od && depthView === rt.odv ? rt.od : (rt.d && !r._stencilActive && (rt.d.sampleCount ?? 1) === 1 ? rt.d : rt.od ?? null));
       const res = tu.execute(enc, {
         colorView: rt.hv,
         depthView,
+        depthTex: srcDepthTex,
+        prevDepthView: tu.getPrevDepthView?.(drsW, drsH) ?? null,
         motionView: motionView ?? null,
         renderWidth: drsW,
         renderHeight: drsH,
@@ -514,17 +530,22 @@ export class Phase3Extension {
         far,
         reset: r._taaReset,
       });
-      if (res?.outputTex) enc.copyTextureToTexture({ texture: res.outputTex }, { texture: rt.h }, [width, height, 1]);
+      if (res?.outputTex) {
+        enc.copyTextureToTexture({ texture: res.outputTex }, { texture: rt.h }, [width, height, 1]);
+        taauRan = true;
+      }
       r._taaReset = false;
       calls += 2;
       this.stats.taau++;
     }
+    const postW = taauRan ? width : drsW;
+    const postH = taauRan ? height : drsH;
 
     if (this.state.dof && !this.state.dof.disposed && this.state.dof.enabled && depthView) {
       const dof = this.state.dof;
       if (dof.width !== width || dof.height !== height) dof.resize(width, height);
       dof.execute(enc, { colorView: rt.hv, depthView, near, far });
-      calls += 1 + dof.executeComposite(enc, { targetView: rt.hv, width, height, drsW, drsH });
+      calls += 1 + dof.executeComposite(enc, { targetView: rt.hv, width, height, drsW: postW, drsH: postH });
       this.stats.dof++;
     }
 
@@ -546,7 +567,7 @@ export class Phase3Extension {
     }
 
     if (this.state.autoExposure && !this.state.autoExposure.disposed && this.state.autoExposure.isEnabled?.()) {
-      this.state.autoExposure.execute(enc, rt.hv, drsW, drsH, ctx.dt);
+      this.state.autoExposure.execute(enc, rt.hv, postW, postH, ctx.dt);
       calls++;
       this.stats.autoExposure++;
     }

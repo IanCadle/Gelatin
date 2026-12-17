@@ -40,7 +40,7 @@ test('help lists every command, and none of the removed ones', () => {
   for (const args of [[], ['help'], ['--help']]) {
     const { status, stdout } = run(...args);
     assert.equal(status, 0);
-    for (const command of ['help', 'schema', 'check', 'plan-patch', 'stills', 'mcp']) assert.match(stdout, new RegExp(`gelatin\\.mjs ${command}`));
+    for (const command of ['help', 'schema', 'check', 'plan-patch', 'stills', 'mcp']) assert.match(stdout, new RegExp(`(?:npx gelatin|gelatin\\.mjs) ${command}`));
     assert.doesNotMatch(stdout, /port/);
   }
   assert.match(errorOf(run('port')), /Unknown command "port"/);

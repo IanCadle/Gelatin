@@ -573,7 +573,7 @@ function clipTrianglesByPlane(tris, planePt, N, eps) {
   return kept;
 }
 
-const VORONOI_OPTS = new Set(['uvMode', 'computeDerivatives', 'gap', 'seed', 'creaseAngleDeg']);
+const VORONOI_OPTS = new Set(['uvMode', 'computeDerivatives', 'gap', 'seed', 'creaseAngleDeg', 'minVolume']);
 
 /**
  * Fracture a closed watertight mesh into closed watertight 3D Voronoi shards by clipping
@@ -585,7 +585,11 @@ export function voronoiFracture(mesh, sites, opts = {}) {
   if (!mesh || !mesh.positions || !mesh.indices) {
     throw new TypeError('voronoiFracture: mesh must be a valid MeshData with positions and indices');
   }
-  const { uvMode = 'unit', computeDerivatives = false, gap = 0, seed = 'voronoi', creaseAngleDeg = 42 } = opts ?? {};
+  const { uvMode = 'unit', computeDerivatives = false, gap = 0, seed = 'voronoi', creaseAngleDeg = 42, minVolume = 0 } = opts ?? {};
+  const minVol = Number(minVolume ?? 0);
+  if (!Number.isFinite(minVol) || minVol < 0) {
+    throw new RangeError(`voronoiFracture: minVolume must be a non-negative finite number, got ${minVolume}`);
+  }
   const bounds = mesh.bounds ?? computeBounds(mesh.positions);
 
   let sitePts;
@@ -664,6 +668,16 @@ export function voronoiFracture(mesh, sites, opts = {}) {
     }
 
     if (tris.length === 0) continue;
+    if (minVol > 0) {
+      let vol6 = 0;
+      for (let t = 0; t < tris.length; t++) {
+        const [p0, p1, p2] = tris[t];
+        vol6 += p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+          + p0[1] * (p1[2] * p2[0] - p1[0] * p2[2])
+          + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]);
+      }
+      if (Math.abs(vol6) / 6 < minVol) continue;
+    }
 
     // Weld vertices and compute crease-split normals so cut faces are crisp and curved faces smooth
     const invQ = 1 / (eps * 2);

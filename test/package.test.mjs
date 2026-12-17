@@ -65,6 +65,6 @@ test('the command works through a link, as npm installs it', () => {
     fs.symlinkSync(resolveDir, path.join(dir, 'engine'), 'junction');
     const { status, stdout } = spawnSync(process.execPath, [path.join(dir, 'engine', 'gelatin.mjs'), 'help'], { encoding: 'utf8' });
     assert.equal(status, 0);
-    assert.match(stdout, /gelatin\.mjs check/);
+    assert.match(stdout, /(?:npx gelatin|gelatin\.mjs) check/);
   } finally { fs.unlinkSync(path.join(dir, 'engine')); fs.rmdirSync(dir); }
 });

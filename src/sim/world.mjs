@@ -171,6 +171,7 @@ export function createWorld(backend, opts, backendWorld) {
         )
       : null);
   const localVec3 = new Float64Array(3);
+  const pushLocal = new Float32Array(3);
   let queue = [];
   let events = null; // trigger results of the running tick that still have to be reported
 
@@ -514,6 +515,7 @@ export function createWorld(backend, opts, backendWorld) {
           tick: loop.tick,
           accumulator: loop.accumulator,
           made: { ...made },
+          origin64: sector ? [sector.origin64[0], sector.origin64[1], sector.origin64[2]] : [0, 0, 0],
           ...backendWorld.save(),
           triggers: [...triggers.values()].map(({ axes, ...trigger }) => ({
             ...trigger,
@@ -529,12 +531,33 @@ export function createWorld(backend, opts, backendWorld) {
         backendWorld.load(snapshot);
         loop._set(snapshot.tick, snapshot.accumulator);
         Object.assign(made, snapshot.made);
+        const snapOrigin = Array.isArray(snapshot.origin64) && snapshot.origin64.length >= 3
+          ? snapshot.origin64
+          : ZERO_ORIGIN64;
+        const sox = Number(snapOrigin[0]) || 0;
+        const soy = Number(snapOrigin[1]) || 0;
+        const soz = Number(snapOrigin[2]) || 0;
+        let shiftX = 0, shiftY = 0, shiftZ = 0;
+        if (sector) {
+          sector.updateFocus([sox, soy, soz]);
+          sector.origin64[0] = sox;
+          sector.origin64[1] = soy;
+          sector.origin64[2] = soz;
+          sector.prevOrigin64.set(sector.origin64);
+          sector.delta64.fill(0);
+        } else if (sox || soy || soz) {
+          shiftX = sox;
+          shiftY = soy;
+          shiftZ = soz;
+          backendWorld.shiftOrigin?.(new Float32Array([shiftX, shiftY, shiftZ]), ZERO_ORIGIN64);
+        }
         triggers.clear();
         queue.length = 0;
         for (const trigger of snapshot.triggers) {
           const axes = new Float32Array(9);
           quatToAxes(trigger.quat, 0, axes, 0);
-          triggers.set(trigger.id, { ...trigger, pos: [...trigger.pos], quat: [...trigger.quat], inside: new Set(trigger.inside), axes });
+          const pos = [trigger.pos[0] + shiftX, trigger.pos[1] + shiftY, trigger.pos[2] + shiftZ];
+          triggers.set(trigger.id, { ...trigger, pos, quat: [...trigger.quat], inside: new Set(trigger.inside), axes });
         }
         for (const saved of snapshot.controllers) {
           const controller = controllers.find((other) => other.id === saved.id);
@@ -549,8 +572,35 @@ export function createWorld(backend, opts, backendWorld) {
       },
       // For the character controller and the backend.
       _knownBody: bodyId,
-      _sweep: backendWorld.sweep,
-      _pushOut: backendWorld.pushOut,
+      _sweep(ox, oy, oz, length, radius, dx, dy, dz, maxDist, mask, ignored) {
+        if (!sector) return backendWorld.sweep(ox, oy, oz, length, radius, dx, dy, dz, maxDist, mask, ignored);
+        const sx = sector.origin64[0], sy = sector.origin64[1], sz = sector.origin64[2];
+        const hit = backendWorld.sweep(ox - sx, oy - sy, oz - sz, length, radius, dx, dy, dz, maxDist, mask, ignored);
+        if (hit) {
+          hit[5] += sx;
+          hit[6] += sy;
+          hit[7] += sz;
+        }
+        return hit;
+      },
+      _pushOut(feet, radius, length, mask, ignored, hits, skin) {
+        if (!sector) {
+          backendWorld.pushOut(feet, radius, length, mask, ignored, hits, skin);
+          return;
+        }
+        const sx = sector.origin64[0], sy = sector.origin64[1], sz = sector.origin64[2];
+        pushLocal[0] = feet[0] - sx;
+        pushLocal[1] = feet[1] - sy;
+        pushLocal[2] = feet[2] - sz;
+        const orig0 = pushLocal[0], orig1 = pushLocal[1], orig2 = pushLocal[2];
+        backendWorld.pushOut(pushLocal, radius, length, mask, ignored, hits, skin);
+        const dx = pushLocal[0] - orig0, dy = pushLocal[1] - orig1, dz = pushLocal[2] - orig2;
+        if (dx || dy || dz) {
+          feet[0] += dx;
+          feet[1] += dy;
+          feet[2] += dz;
+        }
+      },
       _addController: (controller) => controllers.push(controller) - 1,
     },
     Object.getOwnPropertyDescriptors(backendWorld.api),

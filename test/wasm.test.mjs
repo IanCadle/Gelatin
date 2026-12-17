@@ -7,10 +7,9 @@ import { createPRNG } from '../src/core/index.mjs';
 
 const { erodeHeightfieldWasm, buildSdfMeshWasm, poissonScatterWasm } = wasm;
 
-const loadError = await wasm.loadAllWasm().then(() => null, (err) => err);
+const loadedKernels = await wasm.loadAllWasm();
 // dist/ is not in git, so a fresh checkout has no kernels until they are built
-const missing = loadError?.code === 'ENOENT' || /ENOENT/.test(String(loadError?.message));
-if (loadError && !missing) throw loadError;
+const missing = !Object.values(loadedKernels).every(Boolean);
 const kernel = { skip: missing ? 'kernels are not built: run `npm run build:wasm`' : false };
 
 /** Run fn and return its warnings. */

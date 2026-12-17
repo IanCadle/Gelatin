@@ -48,8 +48,11 @@ test('1. NOTICE distinguishes algorithm/format-compatible vs clean-room sections
     { name: 'xxHash32', re: /\b(?:0x9e3779b1|2654435761|0x85ebca77|0xc2b2ae3d)u?\b/i },
     { name: 'PCG32', re: /\b(?:747796405|2891336453|277803737)u?\b/i },
   ];
-  // Extract Section 7 text so we verify every file using a constant is listed in Section 7 AND every listed file uses it.
-  const sec7 = notice.slice(notice.indexOf('7. Published Hash'), notice.indexOf('8. Subsurface'));
+  // Extract the Published Hash section so we verify every file using a constant is listed AND every listed file uses it.
+  const hashStart = notice.search(/^\d+\.\s+Published Hash/m);
+  const hashEnd = notice.search(/^\d+\.\s+Subsurface/m);
+  assert.ok(hashStart >= 0 && hashEnd > hashStart, 'NOTICE must contain Published Hash section before Subsurface section');
+  const sec7 = notice.slice(hashStart, hashEnd);
   const unattributed = [];
   for (const rel of allCodeFiles) {
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');

@@ -320,7 +320,13 @@ export function createGelatinReact(react) {
 
     const state = useGelatinViewer(react, containerRef, scene, hookOpts);
     const child = !state.ready && !state.error && fallback != null ? fallback : null;
-    return react.createElement('div', { ...divProps, ref: containerRef }, child);
+    const outerStyle = divProps.style?.position ? divProps.style : { position: 'relative', ...(divProps.style ?? null) };
+    return react.createElement(
+      'div',
+      { ...divProps, style: outerStyle },
+      react.createElement('div', { ref: containerRef, 'data-gelatin-canvas-host': '', style: { position: 'absolute', inset: 0 } }),
+      child != null ? react.createElement('div', { 'data-gelatin-fallback': '' }, child) : null,
+    );
   }
 
   return { useGelatinViewer: boundUseGelatinViewer, GelatinCanvas };

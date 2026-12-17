@@ -81,8 +81,14 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
     ...texBindings,
   ].join('\n');
 
+  const SURF_EXTRA_DEFAULTS = {
+    uv1: 'in.uv', localPos: 'in.worldPos', vertexScalar: '0.0',
+    curvature: '0.0', cavity: '1.0', thickness: '1.0',
+    viewDir: 'vec3<f32>(0.0, 0.0, 1.0)', cameraPos: 'vec3<f32>(0.0, 0.0, 3.0)',
+  };
+  const extraSurfArgs = (compiled.surfExtraInputs ?? []).map((k) => `, ${SURF_EXTRA_DEFAULTS[k] ?? '0.0'}`).join('');
   const evalCall = hasUniforms ? 'g4_eval_vertex(fvIn, u_field)' : 'g4_eval_vertex(fvIn)';
-  const surfCall = hasUniforms ? 'g4_eval_surface(fvIn, u_field)' : 'g4_eval_surface(fvIn)';
+  const surfCall = `g4_eval_surface(fvIn${hasUniforms ? ', u_field' : ''}${extraSurfArgs})`;
 
   const evalSnippet = isWorld
     ? `

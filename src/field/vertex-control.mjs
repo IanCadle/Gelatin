@@ -493,6 +493,72 @@ function walkBlockExprs(block, visitStmt, visitExpr, seen = null, nonUniformDept
   }
 }
 
+const SURFACE_ONLY_VERTEX_INPUTS = /* @__PURE__ */ new Set(['curvature', 'cavity', 'thickness', 'viewDir', 'cameraPos']);
+const vtxInputErr = (n) => new TypeError(`compileVertexField: surface-only input '${n}' is not available in vertex stage (positionOffset/vertexNormal).`);
+
+function collectVertexBlock(rootBlock, vertexExprs) {
+  const varDeps = new Map();
+  const addDep = (id, ex) => { if (ex) (varDeps.get(id) ?? varDeps.set(id, []).get(id)).push(ex); };
+  const scan = (block, enc, loops) => {
+    for (const st of block.statements) {
+      if (st.kind === 'varDecl' || st.kind === 'varAssign') {
+        addDep(st.varId, st.kind === 'varDecl' ? st.init : st.expr);
+        for (const c of enc) addDep(st.varId, c);
+        for (const lp of loops) lp.w.add(st.varId);
+      } else if (st.kind === 'break' || st.kind === 'continue') {
+        const lp = loops[loops.length - 1];
+        if (lp) lp.c.push(...enc);
+      } else if (st.kind === 'if') {
+        const nc = [...enc];
+        for (const br of st.branches) { nc.push(br.cond); scan(br.body, nc, loops); }
+        if (st.elseBody) scan(st.elseBody, nc, loops);
+      } else if (st.kind === 'loop') {
+        const lp = { w: new Set(), c: st.countExpr ? [st.countExpr] : [] };
+        loops.push(lp);
+        scan(st.body, st.countExpr ? [...enc, st.countExpr] : enc, loops);
+        loops.pop();
+        for (const id of lp.w) for (const c of lp.c) addDep(id, c);
+      }
+    }
+  };
+  scan(rootBlock, [], []);
+
+  const needed = new Set(), q = [...vertexExprs], seen = new Set();
+  while (q.length) {
+    walkExpr(q.pop(), (n) => {
+      if (n.op === 'varRef' && !needed.has(n.value.varId)) {
+        needed.add(n.value.varId);
+        const ds = varDeps.get(n.value.varId);
+        if (ds) q.push(...ds);
+      }
+    }, seen);
+  }
+
+  const filter = (block, inLoop) => {
+    const out = [];
+    let writes = false;
+    for (const st of block.statements) {
+      if (st.kind === 'varDecl' || st.kind === 'varAssign') {
+        if (needed.has(st.varId)) { out.push(st); writes = true; }
+      } else if (st.kind === 'break' || st.kind === 'continue') {
+        if (inLoop) out.push(st);
+      } else if (st.kind === 'loop') {
+        const r = filter(st.body, true);
+        if (r.writes) { out.push({ ...st, body: r.block }); writes = true; }
+      } else if (st.kind === 'if') {
+        const brs = st.branches.map((b) => { const r = filter(b.body, inLoop); if (r.writes) writes = true; return { cond: b.cond, body: r.block }; });
+        const el = st.elseBody ? filter(st.elseBody, inLoop) : null;
+        if (el?.writes) writes = true;
+        if (brs.some((b) => b.body.statements.length) || el?.block.statements.length) {
+          out.push({ kind: 'if', branches: brs, elseBody: el?.block ?? null });
+        }
+      }
+    }
+    return { block: { statements: out }, writes };
+  };
+  return filter(rootBlock, false).block;
+}
+
 function exprDependsOnLocalState(expr) {
   let dep = false;
   walkExpr(expr, (n) => {
@@ -752,6 +818,7 @@ function emitExprSingleTarget(node, ref, target, ctx) {
         if (node.value === 'localPos') return 'inp.pos';
         if (node.value === 'uv1') return 'inp.uv';
         if (node.value === 'vertexScalar') return '0.0';
+        if (SURFACE_ONLY_VERTEX_INPUTS.has(node.value)) throw vtxInputErr(node.value);
       }
       return `inp.${node.value}`;
     case 'vinput':
@@ -1056,23 +1123,27 @@ function emitBlockTarget(block, target, indent, lines, ctx, wantAd) {
       }
       lines.push(st.op === '=' ? `${indent}${st.varId} = ${res.valRef};` : `${indent}${st.varId} = ${st.varId} ${st.op[0]} ${res.valRef};`);
     } else if (st.kind === 'if') {
-      st.branches.forEach((br, bi) => {
-        if (bi > 0) ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
-        const condRef = emitExprWithAd(br.cond, target, indent, lines, ctx, false).valRef;
-        if (bi > 0) ctx.nonUniformDepth--;
-        lines.push(`${indent}${bi ? 'else if' : 'if'} (${condRef}) {`);
+      const emitBranch = (bi, curIndent) => {
+        const br = st.branches[bi];
+        const condRef = emitExprWithAd(br.cond, target, curIndent, lines, ctx, false).valRef;
+        lines.push(`${curIndent}if (${condRef}) {`);
         ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
-        emitBlockTarget(br.body, target, indent + '  ', lines, ctx, wantAd);
+        emitBlockTarget(br.body, target, curIndent + '  ', lines, ctx, wantAd);
         ctx.nonUniformDepth--;
-        lines.push(`${indent}}`);
-      });
-      if (st.elseBody) {
-        lines.push(`${indent}else {`);
-        ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
-        emitBlockTarget(st.elseBody, target, indent + '  ', lines, ctx, wantAd);
-        ctx.nonUniformDepth--;
-        lines.push(`${indent}}`);
-      }
+        lines.push(`${curIndent}}`);
+        if (bi + 1 < st.branches.length || st.elseBody) {
+          lines.push(`${curIndent}else {`);
+          ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
+          if (bi + 1 < st.branches.length) {
+            emitBranch(bi + 1, curIndent + '  ');
+          } else {
+            emitBlockTarget(st.elseBody, target, curIndent + '  ', lines, ctx, wantAd);
+          }
+          ctx.nonUniformDepth--;
+          lines.push(`${curIndent}}`);
+        }
+      };
+      emitBranch(0, indent);
     } else if (st.kind === 'loop') {
       const idx = st.indexName;
       if (st.isConstCount) {
@@ -1553,40 +1624,18 @@ export function compileVertexField(builderFn, opts = {}) {
   let usesTime = false;
   let hasControlFlow = false;
 
-  // Determine exact dependency cone of `positionOffsetExpr` so unrelated surface-only ops
-  // (such as `sampleTexture` or `voronoi` assigned to a color Var) never disable AD on `positionOffset`.
-  const varWriters = new Map(); // varId -> Expr[]
-  walkBlockExprs(
-    scope.rootBlock,
-    (st) => {
-      if (st.kind === 'if' || st.kind === 'loop') hasControlFlow = true;
-      if (st.kind === 'varDecl' || st.kind === 'varAssign') {
-        if (!varWriters.has(st.varId)) varWriters.set(st.varId, []);
-        varWriters.get(st.varId).push(st.kind === 'varDecl' ? st.init : st.expr);
-      }
-    },
-    () => {}
-  );
+  const needVtxBody = hasPositionOffset || hasExplicitNormal;
+  const vertexExprs = needVtxBody ? [positionOffsetExpr, ...(vertexNormalExpr ? [vertexNormalExpr] : [])] : [];
+  const vertexBlock = needVtxBody ? collectVertexBlock(scope.rootBlock, vertexExprs) : { statements: [] };
 
   let canAnalyticalAd = !hasExplicitNormal && hasPositionOffset;
   if (canAnalyticalAd) {
-    const visitedVars = new Set();
     const adSeen = new Set();
-    const exprQueue = [positionOffsetExpr];
-    while (exprQueue.length > 0 && canAnalyticalAd) {
-      const ex = exprQueue.pop();
-      walkExpr(ex, (n) => {
-        if (!AD_SUPPORTED_OPS.has(n.op)) {
-          canAnalyticalAd = false;
-          return;
-        }
-        if (n.op === 'varRef' && !visitedVars.has(n.value.varId)) {
-          visitedVars.add(n.value.varId);
-          const writes = varWriters.get(n.value.varId) ?? [];
-          for (const wExpr of writes) exprQueue.push(wExpr);
-        }
-      }, adSeen);
-    }
+    const checkAd = (ex) => walkExpr(ex, (n) => { if (!AD_SUPPORTED_OPS.has(n.op)) canAnalyticalAd = false; }, adSeen);
+    checkAd(positionOffsetExpr);
+    walkBlockExprs(vertexBlock, (st) => {
+      if (canAnalyticalAd && (st.kind === 'varDecl' || st.kind === 'varAssign')) checkAd(st.kind === 'varDecl' ? st.init : st.expr);
+    }, () => {});
   }
 
   const visitExpr = (n, inVertexStage, nonUniformDepth = 0, isSurf = false) => {
@@ -1630,8 +1679,19 @@ export function compileVertexField(builderFn, opts = {}) {
     collectHelpersForOp(n, glslHelperSet, false);
   };
 
-  const needVtxBody = hasPositionOffset || hasExplicitNormal;
-  walkBlockExprs(scope.rootBlock, null, (n, nuDepth) => visitExpr(n, needVtxBody, nuDepth, hasSurfaceChannels));
+  if (needVtxBody) {
+    const checkVtxNode = (n) => {
+      if ((n.op === 'input' || n.op === 'vinput') && SURFACE_ONLY_VERTEX_INPUTS.has(n.value)) throw vtxInputErr(n.value);
+      collectHelpersForOp(n, wgslVertexHelperSet, false);
+      if (canAnalyticalAd) {
+        collectHelpersForOp(n, wgslVertexHelperSet, true);
+        if (n.op === 'pow') { wgslHelperSet.add('pow_f32'); wgslVertexHelperSet.add('pow_f32'); glslHelperSet.add('pow_f32'); }
+      }
+    };
+    walkBlockExprs(vertexBlock, null, (n) => checkVtxNode(n));
+    for (const ex of vertexExprs) walkExpr(ex, checkVtxNode);
+  }
+  walkBlockExprs(scope.rootBlock, (st) => { if (st.kind === 'if' || st.kind === 'loop') hasControlFlow = true; }, (n, nuDepth) => visitExpr(n, false, nuDepth, hasSurfaceChannels));
   walkExpr(positionOffsetExpr, (n) => visitExpr(n, true, 0, false));
   if (vertexNormalExpr) walkExpr(vertexNormalExpr, (n) => visitExpr(n, true, 0, false));
   for (const chExpr of Object.values(surfaceChannels)) walkExpr(chExpr, (n) => visitExpr(n, false, 0, true));
@@ -1647,7 +1707,7 @@ export function compileVertexField(builderFn, opts = {}) {
     maxDisplacement = v;
     maxDisplacementSource = 'explicit';
   } else if (hasPositionOffset) {
-    const derived = deriveMaxDisplacement(scope.rootBlock, positionOffsetExpr);
+    const derived = deriveMaxDisplacement(vertexBlock, positionOffsetExpr);
     maxDisplacement = derived.value;
     maxDisplacementSource = derived.source;
   } else {
@@ -1701,7 +1761,7 @@ export function compileVertexField(builderFn, opts = {}) {
     let offRef = isWgsl ? 'vec3<f32>(0.0, 0.0, 0.0)' : 'vec3(0.0, 0.0, 0.0)';
     let normRef = 'inp.normal';
     if (needVtxBody) {
-      emitBlockTarget(scope.rootBlock, target, '  ', vLines, vtxCtx, wantAd);
+      emitBlockTarget(vertexBlock, target, '  ', vLines, vtxCtx, wantAd);
       const offRes = emitExprWithAd(positionOffsetExpr, target, '  ', vLines, vtxCtx, wantAd);
       offRef = offRes.valRef;
       if (hasExplicitNormal) {
@@ -1863,7 +1923,7 @@ export function compileVertexField(builderFn, opts = {}) {
   const evalVertexAtCpu = (inputCtx, evalTimeOverride, wantAd = true) => {
     const env = buildCpuEnv(inputCtx, evalTimeOverride);
     if (!needVtxBody) return { offset: [0, 0, 0], normal: [...env.inputs.normal], jacobianOffsetRows: makeZeroGrad(3) };
-    execBlockCpuDual(scope.rootBlock, env, wantAd && autoDerivedNormal && canAnalyticalAd);
+    execBlockCpuDual(vertexBlock, env, wantAd && autoDerivedNormal && canAnalyticalAd);
     const vtxMemo = new Map();
     const offRes = evalExprCpuDual(positionOffsetExpr, env, wantAd && autoDerivedNormal && canAnalyticalAd, vtxMemo);
     let norm;

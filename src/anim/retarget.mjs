@@ -225,7 +225,9 @@ function computeBindWorldState(skel, poseOverride = null) {
     if (p >= 0) {
       mat4.multiply(worldMats, localMats, worldMats, p * 16, mOff, mOff);
     } else {
-      worldMats.set(localMats.subarray(mOff, mOff + 16), mOff);
+      const above = skel.rootMatrix ?? skel.importedParents?.[i] ?? null;
+      if (above) mat4.multiply(above, localMats, worldMats, 0, mOff, mOff);
+      else worldMats.set(localMats.subarray(mOff, mOff + 16), mOff);
     }
     worldPos[i * 3] = worldMats[mOff + 12];
     worldPos[i * 3 + 1] = worldMats[mOff + 13];
@@ -407,6 +409,7 @@ export function createRetargetMap(srcSkel, dstSkel, opts = {}) {
     invParentMat: new Float32Array(16),
     qTmpA: new Float32Array(4),
     qTmpB: new Float32Array(4),
+    qAbove: new Float32Array(4),
     qInvParent: new Float32Array(4),
     dstMappedMask: new Uint8Array(dstSkel.jointCount),
     dstToPair: new Int32Array(dstSkel.jointCount).fill(-1),
@@ -477,6 +480,7 @@ export function retargetPose(srcSkel, dstSkel, retargetMap, opts = null) {
   for (let k = 0; k < dstCount; k++) {
     const di = dstOrder[k];
     const p = dstParents[di];
+    const above = p < 0 ? (dstSkel.rootMatrix ?? dstSkel.importedParents?.[di] ?? null) : null;
     const pairIdx = dstToPair[di];
     const r4 = di * 4;
     const p3 = di * 3;
@@ -490,6 +494,11 @@ export function retargetPose(srcSkel, dstSkel, retargetMap, opts = null) {
 
       if (p >= 0) {
         quatConjugate(sc.dstWorldQuat, qInvP, p * 4, 0);
+        quatMultiply(qInvP, sc.dstWorldQuat, qTmpB, 0, r4, 0);
+        quatNormalize(qTmpB, qTmpB, 0, 0);
+      } else if (above) {
+        mat4ToQuat(above, sc.qAbove, 0, 0);
+        quatConjugate(sc.qAbove, qInvP, 0, 0);
         quatMultiply(qInvP, sc.dstWorldQuat, qTmpB, 0, r4, 0);
         quatNormalize(qTmpB, qTmpB, 0, 0);
       } else {
@@ -517,8 +526,9 @@ export function retargetPose(srcSkel, dstSkel, retargetMap, opts = null) {
         const wx = retargetMap.dstBindWorldPos[di * 3] + dx;
         const wy = retargetMap.dstBindWorldPos[di * 3 + 1] + dy;
         const wz = retargetMap.dstBindWorldPos[di * 3 + 2] + dz;
-        if (p >= 0) {
-          mat4.invert(sc.dstWorldMats.subarray(p * 16, p * 16 + 16), sc.invParentMat);
+        const parentMat = p >= 0 ? sc.dstWorldMats.subarray(p * 16, p * 16 + 16) : above;
+        if (parentMat) {
+          mat4.invert(parentMat, sc.invParentMat);
           const im = sc.invParentMat;
           dstSkel.localPos[p3] = im[0] * wx + im[4] * wy + im[8] * wz + im[12];
           dstSkel.localPos[p3 + 1] = im[1] * wx + im[5] * wy + im[9] * wz + im[13];
@@ -535,6 +545,10 @@ export function retargetPose(srcSkel, dstSkel, retargetMap, opts = null) {
       if (p >= 0) {
         quatMultiply(sc.dstWorldQuat, dstSkel.localRot, qTmpA, p * 4, r4, 0);
         quatNormalize(qTmpA, sc.dstWorldQuat, 0, r4);
+      } else if (above) {
+        mat4ToQuat(above, sc.qAbove, 0, 0);
+        quatMultiply(sc.qAbove, dstSkel.localRot, qTmpA, 0, r4, 0);
+        quatNormalize(qTmpA, sc.dstWorldQuat, 0, r4);
       } else {
         sc.dstWorldQuat[r4] = dstSkel.localRot[r4];
         sc.dstWorldQuat[r4 + 1] = dstSkel.localRot[r4 + 1];
@@ -547,6 +561,8 @@ export function retargetPose(srcSkel, dstSkel, retargetMap, opts = null) {
     mat4.compose(dstSkel.localPos, dstSkel.localRot, dstSkel.localScale, sc.dstLocalMat, p3, r4, p3, 0);
     if (p >= 0) {
       mat4.multiply(sc.dstWorldMats, sc.dstLocalMat, sc.dstWorldMats, p * 16, 0, mOff);
+    } else if (above) {
+      mat4.multiply(above, sc.dstLocalMat, sc.dstWorldMats, 0, 0, mOff);
     } else {
       sc.dstWorldMats.set(sc.dstLocalMat, mOff);
     }
