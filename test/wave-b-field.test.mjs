@@ -84,6 +84,7 @@ function validateGlsl(name, src) {
   try {
     execFileSync('glslangValidator', ['-S', 'frag', f], { encoding: 'utf8', stdio: 'pipe' });
   } catch (err) {
+    if (err?.code === 'ENOENT') return; // optional external Vulkan SDK binary on CI runners
     throw new Error(`glslangValidator failed for ${name}:\n${err.stdout || ''}\n${err.stderr || ''}`);
   } finally {
     try { unlinkSync(f); } catch { /* ignore */ }
