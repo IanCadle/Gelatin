@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.3 — Manual-Only Meshlet Selection Mode (`E-05`) & MSAA Layout Stability
+
+- **Manual-Only Meshlet Runtime (`selectionOnly: true`, `E-05`):**
+  - Added opt-in `selectionOnly?: boolean` (default `false`) to `attachMeshletRuntime()` (`types/meshlet.d.ts`, `src/meshlet/index.mjs`, `llms.txt`).
+  - Retains GPU cluster/BVH/instance buffers, `updateInstances()`, `updateMaterial()`, `setRteOrigin()`, and independent `createViewSelection()` handles (`encodeSelect`, `getBindings`, `encodeDraw`, `dispose`) while skipping automatic main culling, forward/VisBuffer scene draw, shadow pass/bounds, depth-resolve, pick pass, and duplicate `geomSlab`/`dynSlab`/main visible-buffer allocations (`renderPath: 'selection-only'`).
+- **Per-Device Stable `geometryBindGroupLayout` Across `setMsaaCount(1 | 4)`:**
+  - Cached `createViewSelection()`'s `geometryBindGroupLayout` handle per `GPUDevice` and tracked `g.bvhLayout` in compute bind-group invalidation, so existing `1×` reflection and shadow custom `GPURenderPipeline`s continue working seamlessly across `viewer.setMsaaCount(1 | 4)` without pipeline recreation or VRAM leaks (`WB-9` live RTX 3060 verified: `0` automatic canvas pixels, bit-identical `1× → 4× → 1×` manual main/mirror/light renders, `0 B` VRAM delta on dispose).
+
 ## v1.7.2 — Zero-Defect Launch Polish (All 168 Audit Items Cleared) & Custom-Pass GPU APIs (`E-03`, `E-04`)
 
 - **Custom-Pass GPU Meshlet Per-View Selection & Standalone WGSL Lighting Helpers (`E-03`, `E-04`):**

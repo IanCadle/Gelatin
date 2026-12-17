@@ -648,14 +648,15 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
               lv = remap.size;
               remap.set(gv, lv);
               const u = unpackQuantizedMeshletVertex(quantVerts, gv, dag.boundsMin, dag.boundsExtent);
-              posArr.push(u.position[0], u.position[1], u.position[2]);
-              nrmArr.push(u.normal[0], u.normal[1], u.normal[2]);
-              uvArr.push(u.uv[0], u.uv[1]);
+              posArr.push(...u.position);
+              nrmArr.push(...u.normal);
+              uvArr.push(...u.uv);
             }
             idxArr.push(lv);
           }
         }
       }
+      const ratio = +((idxArr.length / 3) / lod0Tris).toFixed(4);
       const proxy = {
         positions: Float32Array.from(posArr),
         normals: Float32Array.from(nrmArr),
@@ -664,7 +665,8 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
         vertexCount: remap.size,
         triangleCount: (idxArr.length / 3) | 0,
         lodLevel: bestLod,
-        ratio: Number(((idxArr.length / 3) / lod0Tris).toFixed(4)),
+        ratio,
+        reductionRatio: ratio,
         targetTris,
       };
       cachedBlasProxy = { targetRatio, proxy };
@@ -674,6 +676,14 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
   return asset;
 }
 
+const dagOptsFrom = (o) => ({
+  maxVerts: (o.maxVertsPerMeshlet ?? 64) | 0,
+  maxTris: (o.maxTrisPerMeshlet ?? 64) | 0,
+  coneWeight: o.coneWeight ?? 0.5,
+  attrWeight: o.attrWeight ?? 0.5,
+  targetReduction: o.targetReduction ?? 0.5,
+});
+
 /**
  * Synchronous Cluster LOD DAG builder (uses loaded `crates/gelatin-meshlet` SIMD128 WASM
  * when available, or deterministic pure-JS CLOD fallback).
@@ -681,23 +691,14 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
 export function buildClodHierarchy(mesh, settings = {}) {
   const t0 = performance.now();
   const opts = readOptions(settings, BUILD_SETTINGS, 'buildMeshletHierarchy');
-  const maxTris = (opts.maxTrisPerMeshlet ?? 64) | 0;
-  const maxVerts = (opts.maxVertsPerMeshlet ?? 64) | 0;
-  const coneWeight = opts.coneWeight ?? 0.5;
-  const attrWeight = opts.attrWeight ?? 0.5;
-  const targetReduction = opts.targetReduction ?? 0.5;
+  const dagOpts = dagOptsFrom(opts);
   const sanitized = sanitizeMeshInputs(mesh);
-
-  const dagOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction };
   const wasmBuild = opts.forceJs
     ? null
     : (getMeshletDagWasm() ?? (_wasmMod?.isWasmLoaded?.()?.meshlet ? _wasmMod.buildMeshletDagWasm : null));
   const contentHash = computeMeshContentHash(mesh, { ...opts, backend: wasmBuild ? 'wasm' : 'js' });
   const dag = wasmBuild
-    ? wasmBuild(
-        { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
-        dagOpts,
-      )
+    ? wasmBuild(sanitized, dagOpts)
     : buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, dagOpts);
 
   return finalizeClodAsset(dag, sanitized, opts, contentHash, performance.now() - t0);
@@ -732,12 +733,7 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   delete cleanSettings.cache;
   delete cleanSettings.cacheAdapter;
   const opts = readOptions(cleanSettings, BUILD_SETTINGS, 'buildMeshletHierarchyAsync');
-  const maxTris = (opts.maxTrisPerMeshlet ?? 64) | 0;
-  const maxVerts = (opts.maxVertsPerMeshlet ?? 64) | 0;
-  const coneWeight = opts.coneWeight ?? 0.5;
-  const attrWeight = opts.attrWeight ?? 0.5;
-  const targetReduction = opts.targetReduction ?? 0.5;
-
+  const dagOpts = dagOptsFrom(opts);
   const sanitized = sanitizeMeshInputs(mesh);
   let wasmMod = null;
   let backendKey = 'js';
@@ -769,11 +765,8 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   }
 
   const dag = (opts.forceJs || !wasmMod)
-    ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction })
-    : await wasmMod.buildMeshletDagWorker(
-        { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
-        { maxVerts, maxTris, coneWeight, attrWeight, targetReduction },
-      );
+    ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, dagOpts)
+    : await wasmMod.buildMeshletDagWorker(sanitized, dagOpts);
   if (cache && cacheMod) {
     try {
       await cache.set(contentHash, cacheMod.serializeClodCacheBlob(dag));
@@ -802,104 +795,43 @@ export function packMultiSlabAssets(assets, opts = {}) {
 
   const createSlab = () => ({
     index: slabs.length,
-    qVertChunks: [], qVertCount: 0, qVertBytes: 0,
-    mVertChunks: [], mVertCount: 0, mVertBytes: 0,
-    mTriChunks: [], mTriCount: 0, mTriBytes: 0,
-    descChunks: [], clusterCount: 0, descBytes: 0,
+    qVertChunks: [], qVertCount: 0,
+    mVertChunks: [], mVertCount: 0,
+    mTriChunks: [], mTriCount: 0,
+    descChunks: [], clusterCount: 0, slabBytes: 0,
     bvhChunks: [], bvhNodeCount: 0, bvhBytes: 0,
   });
 
-  let cur = createSlab();
+  let cur = createSlab(), globalClusterCursor = 0, globalBvhCursor = 0;
   slabs.push(cur);
+  const assetStarts = new Uint32Array(assets.length), assetBvhStarts = new Uint32Array(assets.length), assetSlabIds = new Uint32Array(assets.length);
 
-  let globalClusterCursor = 0;
-  let globalBvhCursor = 0;
-  const assetStarts = new Uint32Array(assets.length);
-  const assetBvhStarts = new Uint32Array(assets.length);
-  const assetSlabIds = new Uint32Array(assets.length);
+  assets.forEach((a, aIdx) => {
+    const q = a.quantized, qB = q.quantVerts.byteLength, mvB = q.meshletVerts.byteLength, mtB = q.meshletTris.byteLength, dB = a.clodDescriptors.byteLength, bB = a.bvhNodes.byteLength;
+    const assetSlabBytes = qB + mvB + mtB + dB, maxPart = Math.max(qB, mvB, mtB, dB, bB);
+    if (cur.clusterCount > 0 && (cur.slabBytes + assetSlabBytes > maxSlabBytes || cur.bvhBytes + bB > maxSlabBytes)) slabs.push(cur = createSlab());
 
-  for (let aIdx = 0; aIdx < assets.length; aIdx++) {
-    const a = assets[aIdx];
-    const q = a.quantized;
-    const qBytes = q.quantVerts.byteLength;
-    const mvBytes = q.meshletVerts.byteLength;
-    const mtBytes = q.meshletTris.byteLength;
-    const dBytes = a.clodDescriptors.byteLength;
-    const bBytes = a.bvhNodes.byteLength;
-    const maxPart = Math.max(qBytes, mvBytes, mtBytes, dBytes, bBytes);
-
-    const slabTotalNow = cur.qVertBytes + cur.mVertBytes + cur.mTriBytes + cur.descBytes;
-    const assetSlabBytes = qBytes + mvBytes + mtBytes + dBytes;
-    if (
-      cur.clusterCount > 0 && (
-        slabTotalNow + assetSlabBytes > maxSlabBytes ||
-        cur.bvhBytes + bBytes > maxSlabBytes
-      )
-    ) {
-      cur = createSlab();
-      slabs.push(cur);
-    }
-
-    const vertBase = cur.qVertCount;
-    const mVertBase = cur.mVertCount;
-    const mTriBase = cur.mTriCount;
-    const localClusterBase = cur.clusterCount;
-    const localBvhBase = cur.bvhNodeCount;
-
+    const vertBase = cur.qVertCount, mVertBase = cur.mVertCount, mTriBase = cur.mTriCount, localClusterBase = cur.clusterCount, localBvhBase = cur.bvhNodeCount;
     assetStarts[aIdx] = globalClusterCursor;
     assetBvhStarts[aIdx] = globalBvhCursor;
     assetSlabIds[aIdx] = cur.index;
 
-    cur.qVertChunks.push(q.quantVerts);
-    cur.qVertCount += q.vertexCount;
-    cur.qVertBytes += qBytes;
-
-    cur.mVertChunks.push({ data: q.meshletVerts, vertBase });
-    cur.mVertCount += q.meshletVerts.length;
-    cur.mVertBytes += mvBytes;
-
-    cur.mTriChunks.push(q.meshletTris);
-    cur.mTriCount += q.meshletTris.length;
-    cur.mTriBytes += mtBytes;
-
-    cur.descChunks.push({
-      data: a.clodDescriptors,
-      mVertBase,
-      mTriBase,
-      clusterBase: globalClusterCursor,
-      slabIndex: cur.index,
-      count: a.stats.totalMeshlets,
-    });
-    cur.clusterCount += a.stats.totalMeshlets;
-    cur.descBytes += dBytes;
-
-    cur.bvhChunks.push({
-      data: a.bvhNodes,
-      nodeBase: globalBvhCursor,
-      clusterBase: globalClusterCursor,
-      nodeCount: a.bvhNodeCount,
-    });
-    cur.bvhNodeCount += a.bvhNodeCount;
-    cur.bvhBytes += bBytes;
+    cur.qVertChunks.push(q.quantVerts); cur.qVertCount += q.vertexCount;
+    cur.mVertChunks.push({ data: q.meshletVerts, vertBase }); cur.mVertCount += q.meshletVerts.length;
+    cur.mTriChunks.push(q.meshletTris); cur.mTriCount += q.meshletTris.length;
+    cur.descChunks.push({ data: a.clodDescriptors, mVertBase, mTriBase, clusterBase: globalClusterCursor, slabIndex: cur.index, count: a.stats.totalMeshlets });
+    cur.clusterCount += a.stats.totalMeshlets; cur.slabBytes += assetSlabBytes;
+    cur.bvhChunks.push({ data: a.bvhNodes, nodeBase: globalBvhCursor, clusterBase: globalClusterCursor, nodeCount: a.bvhNodeCount });
+    cur.bvhNodeCount += a.bvhNodeCount; cur.bvhBytes += bB;
 
     placements.push({
-      assetIndex: aIdx,
-      slabIndex: cur.index,
-      vertBase,
-      mVertBase,
-      mTriBase,
-      clusterBase: globalClusterCursor,
-      localClusterBase,
-      bvhBase: globalBvhCursor,
-      localBvhBase,
-      boundsMin: q.boundsMin,
-      boundsExtent: q.boundsExtent,
-      oversizedSingleBuffer: maxPart > maxSlabBytes,
+      assetIndex: aIdx, slabIndex: cur.index, vertBase, mVertBase, mTriBase,
+      clusterBase: globalClusterCursor, localClusterBase, bvhBase: globalBvhCursor, localBvhBase,
+      boundsMin: q.boundsMin, boundsExtent: q.boundsExtent, oversizedSingleBuffer: maxPart > maxSlabBytes,
     });
-
     globalClusterCursor += a.stats.totalMeshlets;
     globalBvhCursor += a.bvhNodeCount;
-  }
+  });
 
   const patchDesc = (dst, base, ch) => {
     dst.set(ch.data, base);

@@ -592,6 +592,180 @@ window.__wb = {
       }
     } finally { console.warn = ow; console.error = oe; }
   },
+
+  // WB-9 (Astra E-05): selectionOnly: true -> 0 automatic scene draws, independent main/mirror/light views, survives setMsaaCount(4 -> 1) with stable layout & zero VRAM leaks!
+  async wb9() {
+    const sc = createScene({ preset: 'night', sunIntensity: 0, ambientIntensity: 0, backgroundColor: '#000000', bloomStrength: 0, vignette: 0 });
+    const stage = clearStage();
+    const errs = [], warns = [];
+    const ow = console.warn, oe = console.error;
+    console.warn = (...a) => { warns.push(a.join(' ')); ow(...a); };
+    console.error = (...a) => { errs.push(a.join(' ')); oe(...a); };
+    const createdTex = [], createdBuf = [];
+    try {
+      const v = await mountViewer(stage, sc, { autoFrame: false, continuous: false, toneMapping: 'none', taa: false, msaa: 1, shadows: false, ssr: false, ssao: false, trackVram: true });
+      curViewer = v;
+      v.setCamera({ eye: [0, 0, 4.5], target: [0, 0, 0], fovDeg: 45 }, { immediate: true });
+      await v.whenReady();
+      await v.advance(1 / 60);
+      await v.getLastSubmissionPromise();
+      const device = v.renderer.device, queue = device.queue;
+      const asset = buildMeshletHierarchy(geom.sphere(1.2, 24, 16), { maxTrisPerMeshlet: 64 });
+      const baseSnap = v.getTelemetry().vramLedger ?? { liveBytes: 0, byLabel: [] };
+      const baseVram = baseSnap.liveBytes;
+      const baseByLabel = new Map((baseSnap.byLabel ?? []).map((e) => [e.label, e.bytes]));
+
+      // Attach right in front of the main camera with selectionOnly: true -> normal frame MUST stay pure black!
+      curRt = attachMeshletRuntime(v, {
+        id: 'e05_rtx',
+        assets: asset,
+        instances: [{ id: 'craft', pos: [0, 0, 0] }],
+        selectionOnly: true,
+        visBuffer: true,
+        castShadow: true,
+      });
+      await curRt.whenTexturesReady();
+      await v.advance(1 / 60);
+      await v.getLastSubmissionPromise();
+      const st = curRt.getState();
+
+      const customWgsl = [
+        'struct U { vp: mat4x4f, tint: vec4f };',
+        '@group(0) @binding(0) var<uniform> u: U;',
+        LIGHTING_HELPERS_WGSL,
+        MESHLET_VIEW_UNPACK_WGSL,
+        'struct V { @builtin(position) clip: vec4f, @location(0) wn: vec3f };',
+        '@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {',
+        '  let vert = g4UnpackMeshletVertex(vi, ii);',
+        '  if (!vert.valid) { return V(vec4f(0.0, 0.0, 2.0, 1.0), vec3f(0.0, 1.0, 0.0)); }',
+        '  return V(u.vp * vec4f(vert.worldPos, 1.0), vert.worldNorm);',
+        '}',
+        '@fragment fn fs(i: V) -> @location(0) vec4f {',
+        '  let N = safeNormalize(i.wn, vec3f(0.0, 1.0, 0.0));',
+        '  let L = safeNormalize(vec3f(0.3, 0.7, 0.6), vec3f(0.0, 1.0, 0.0));',
+        '  return vec4f(u.tint.rgb * (0.25 + 0.75 * max(dot(N, L), 0.0)), 1.0);',
+        '}',
+      ].join('\\n');
+
+      const mainView = curRt.createViewSelection({ id: 'wb9_main', maxVisible: 1024 });
+      const mirrorView = curRt.createViewSelection({ id: 'wb9_mirror', maxVisible: 1024 });
+      const lightView = curRt.createViewSelection({ id: 'wb9_light', maxVisible: 1024 });
+      try {
+        const mod = device.createShaderModule({ code: customWgsl });
+        const bgl0 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+        const geomBgl = mainView.getBindings().geometryBindGroupLayout;
+        const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl0, geomBgl] });
+        const mkPipe = (depthCompare) => device.createRenderPipeline({
+          layout: pipeLayout,
+          vertex: { module: mod, entryPoint: 'vs' },
+          fragment: { module: mod, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare },
+        });
+        const pipeRevZ = mkPipe('greater-equal');
+        const pipeOrtho = mkPipe('less');
+
+        const S = 64;
+        const mainCam = { eye: [0, 0, 5], target: [0, 0, 0], fovDeg: 45, near: 0.1, far: 100 };
+        const mirrorCam = { eye: [0, -3, 4], target: [0, 0, 0], fovDeg: 50, near: 0.1, far: 100 };
+        const mainVp = mat4.multiply(mat4.perspectiveReversedZ((45 * Math.PI) / 180, 1, 0.1, 100), mat4.lookAt(mainCam.eye, mainCam.target, [0, 1, 0]));
+        const mirrorVp = mat4.multiply(mat4.perspectiveReversedZ((50 * Math.PI) / 180, 1, 0.1, 100), mat4.lookAt(mirrorCam.eye, mirrorCam.target, [0, 1, 0]));
+        const lightVp = mat4.multiply(mat4.ortho01(-3, 3, -3, 3, 0.1, 30), mat4.lookAt([0, 10, 0.1], [0, 0, 0], [0, 0, -1]));
+        const lightCam = { eye: [0, 10, 0.1], target: [0, 0, 0], viewProj: lightVp, orthographic: true };
+
+        const mkTgt = (vp, tint) => {
+          const uBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          const f = new Float32Array(20); f.set(vp, 0); f.set([...tint, 1], 16); queue.writeBuffer(uBuf, 0, f);
+          const bg0 = device.createBindGroup({ layout: bgl0, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          const color = device.createTexture({ size: [S, S, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+          const depth = device.createTexture({ size: [S, S, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+          const read = device.createBuffer({ size: S * S * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          createdBuf.push(uBuf, read); createdTex.push(color, depth);
+          return { bg0, color, depth, read };
+        };
+        const tMain = mkTgt(mainVp, [0.95, 0.25, 0.25]);
+        const tMirror = mkTgt(mirrorVp, [0.25, 0.85, 0.95]);
+        const tLight = mkTgt(lightVp, [0.95, 0.9, 0.25]);
+
+        const run3 = async () => {
+          const enc = device.createCommandEncoder();
+          mainView.encodeSelect(enc, mainCam, { width: S, height: S });
+          mirrorView.encodeSelect(enc, mirrorCam, { width: S, height: S });
+          lightView.encodeSelect(enc, lightCam, { width: S, height: S, orthographic: true, cullPass: 'shadow' });
+          for (const [vw, tgt, pipe, dc] of [[mainView, tMain, pipeRevZ, 0.0], [mirrorView, tMirror, pipeRevZ, 0.0], [lightView, tLight, pipeOrtho, 1.0]]) {
+            const rp = enc.beginRenderPass({
+              colorAttachments: [{ view: tgt.color.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+              depthStencilAttachment: { view: tgt.depth.createView(), depthClearValue: dc, depthLoadOp: 'clear', depthStoreOp: 'store' },
+            });
+            vw.encodeDraw(rp, { pipeline: pipe, bindGroups: { 0: tgt.bg0 }, geometryGroupIndex: 1 });
+            rp.end();
+            enc.copyTextureToBuffer({ texture: tgt.color }, { buffer: tgt.read, bytesPerRow: S * 4 }, [S, S, 1]);
+          }
+          queue.submit([enc.finish()]);
+          await queue.onSubmittedWorkDone();
+          const count = async (buf) => {
+            await buf.mapAsync(GPUMapMode.READ);
+            const px = new Uint8Array(buf.getMappedRange());
+            let lit = 0; for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] > 24) lit++;
+            buf.unmap();
+            return lit;
+          };
+          return { main: await count(tMain.read), mirror: await count(tMirror.read), light: await count(tLight.read) };
+        };
+
+        const beforeMsaa = await run3();
+        // Switch MSAA 1x -> 4x, verify normal frame stays empty AND all 3 manual views keep working with existing pipelines!
+        v.setMsaaCount(4);
+        await v.advance(1 / 60);
+        await v.getLastSubmissionPromise();
+        const layoutStable4x = mainView.getBindings().geometryBindGroupLayout === geomBgl;
+        const afterMsaa4x = await run3();
+
+        // Switch MSAA 4x -> 1x, verify normal frame stays empty AND all 3 manual views keep working!
+        v.setMsaaCount(1);
+        await v.advance(1 / 60);
+        await v.getLastSubmissionPromise();
+        const afterMsaa1x = await run3();
+        window.__wb9Clean = async () => {
+          mainView.dispose(); mirrorView.dispose(); lightView.dispose();
+          for (const t of createdTex) t.destroy();
+          for (const b of createdBuf) b.destroy();
+          createdTex.length = 0; createdBuf.length = 0;
+          curRt.dispose(); curRt = null;
+          await v.advance(1 / 60);
+          await v.getLastSubmissionPromise();
+          const tel = v.getTelemetry();
+          const afterSnap = tel.vramLedger ?? { liveBytes: 0, byLabel: [] };
+          const deltaByLabel = {};
+          for (const e of (afterSnap.byLabel ?? [])) {
+            const d = e.bytes - (baseByLabel.get(e.label) ?? 0);
+            if (d !== 0) deltaByLabel[e.label] = d;
+          }
+          return { vramDeltaBytes: afterSnap.liveBytes - baseVram, deltaByLabel, uncapturedErrors: tel.uncapturedErrors };
+        };
+        const tel = v.getTelemetry();
+        if (tel.uncapturedErrors > 0) errs.push('uncapturedErrors=' + tel.uncapturedErrors);
+        return {
+          backend: v.backend,
+          selectionOnly: st.selectionOnly,
+          renderPath: st.renderPath,
+          visBufferActive: st.visBufferActive,
+          beforeMsaa,
+          afterMsaa4x,
+          afterMsaa1x,
+          layoutStable4x,
+          errs, warns,
+        };
+      } catch (e) {
+        try { mainView.dispose(); } catch {}
+        try { mirrorView.dispose(); } catch {}
+        try { lightView.dispose(); } catch {}
+        for (const t of createdTex) try { t.destroy(); } catch {}
+        for (const b of createdBuf) try { b.destroy(); } catch {}
+        throw e;
+      }
+    } finally { console.warn = ow; console.error = oe; }
+  },
 };
 window.__ready = true;
 </script></body></html>`;
@@ -787,6 +961,26 @@ try {
       && r.shadow.lit > 300 && r.shadow.maxL > 80
       && r.errs.length === 0 && r.warns.length === 0;
     record('WB-8 (Astra E-03 per-view meshlet & E-04 LIGHTING_HELPERS_WGSL)', ok, r);
+  }
+
+  // WB-9 (Astra E-05 live RTX 3060: selectionOnly: true -> 0 automatic canvas pixels while attached, manual main/mirror/light views survive setMsaaCount(1->4->1) & dispose with 0 VRAM leak!)
+  {
+    const r = await chrome.evaluate('window.__wb.wb9()');
+    const canvasShot = Buffer.from(await chrome.screenshot(), 'base64');
+    const center = regionStats(canvasShot, 220, 100, 420, 260);
+    const clean = await chrome.evaluate('window.__wb9Clean()');
+    const ok = r.backend === 'webgpu'
+      && r.selectionOnly === true
+      && r.renderPath === 'selection-only'
+      && r.visBufferActive === false
+      && center.maxL === 0
+      && r.layoutStable4x === true
+      && r.beforeMsaa.main > 300 && r.beforeMsaa.mirror > 300 && r.beforeMsaa.light > 300
+      && r.afterMsaa4x.main === r.beforeMsaa.main && r.afterMsaa4x.mirror === r.beforeMsaa.mirror && r.afterMsaa4x.light === r.beforeMsaa.light
+      && r.afterMsaa1x.main === r.beforeMsaa.main && r.afterMsaa1x.mirror === r.beforeMsaa.mirror && r.afterMsaa1x.light === r.beforeMsaa.light
+      && clean.vramDeltaBytes <= 0 && clean.uncapturedErrors === 0
+      && r.errs.length === 0 && r.warns.length === 0;
+    record('WB-9 (Astra E-05 selectionOnly: 0 auto draw, MSAA 1x->4x->1x, 0 leak)', ok, { ...r, canvasMaxL: center.maxL, ...clean });
   }
 
   const cdpLogs = chrome.logs.slice();

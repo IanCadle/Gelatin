@@ -15,7 +15,7 @@ import type { SwVisRasterizer, OutOfCoreDagStreamer } from './world.js';
 export type { SwVisRasterizer, OutOfCoreDagStreamer };
 
 export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
-export type MeshletRenderPath = 'forward-1x' | 'visbuffer-baseline' | 'visbuffer-prim-index';
+export type MeshletRenderPath = 'forward-1x' | 'visbuffer-baseline' | 'visbuffer-prim-index' | 'selection-only';
 
 export interface MeshletBuildOptions {
   /** Maximum triangles per meshlet cluster (`16..124`, default `64`). */
@@ -257,6 +257,8 @@ export interface MeshletAttachOptions {
   maxSlabBytes?: number;
   /** Enable GPU culling counters (`override G4_STATS`). */
   enableStats?: boolean;
+  /** Manual-only mode: keep GPU buffers, `updateInstances()`, and `createViewSelection()` while skipping automatic main culling, scene/VisBuffer draw, shadow, depth, and pick passes (default `false`). */
+  selectionOnly?: boolean;
   hiZMinClusters?: number;
   bvhMinClusters?: number;
   /** Optional streamer controller handle; note GPU cull/draw shaders currently render from static resident slabs (emits a warning and uses lazy slab allocation to avoid unused VRAM). */
@@ -273,6 +275,7 @@ export interface MeshletRuntimeState {
   enableFrustumCull: boolean;
   enableLodCut: boolean;
   enableStats: boolean;
+  selectionOnly?: boolean;
   forcedLod: number;
   maxDrawDist: number;
   castShadow: boolean;

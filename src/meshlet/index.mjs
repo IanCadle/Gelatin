@@ -63,23 +63,7 @@ export const loadVisBufferModule = makeLazy(() => import('./visbuffer.mjs'));
 export const loadMeshletStreamingModule = makeLazy(() => import('./stream.mjs'));
 export const loadDagStreamerModule = makeLazy(() => import('./dag-streamer.mjs'));
 
-const wrapBlas = (h) => {
-  const fn = h?.getBlasProxy;
-  if (typeof fn === 'function') h.getBlasProxy = (...a) => { const p = fn.apply(h, a); if (p && p.reductionRatio == null) p.reductionRatio = p.ratio; return p; };
-  return h;
-};
-
-/**
- * Build a real Cluster LOD DAG with 8-way group BVH, exact S^2 normal cones, un-inflated QEM errors,
- * 16 B/vert + u8x3 quantized buffers, and a 1-5% coarse CWBVH BLAS proxy (`asset.getBlasProxy()`).
- */
-export function buildMeshletHierarchy(mesh, settings = {}) {
-  return wrapBlas(buildClodHierarchy(mesh, settings));
-}
-
-export function buildMeshletHierarchyAsync(mesh, settings = {}) {
-  return buildClodHierarchyAsync(mesh, settings).then(wrapBlas);
-}
+export { buildClodHierarchy as buildMeshletHierarchy, buildClodHierarchyAsync as buildMeshletHierarchyAsync };
 
 // ============================================================================
 // Camera, Instances & Batch Bounds
@@ -319,7 +303,7 @@ export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:M
 const VIZ_MODES = ['beauty', 'clusters', 'lod'];
 const ATTACH_SETTINGS = /* @__PURE__ */ (() => ({
   ...CUT_SETTINGS,
-  ...Object.fromEntries('id assets instances materials useSceneMaterials castShadow occlusionCulling doubleSided visBuffer preferVisBuffer enableStats streamer dagStreamer swRaster'.split(' ').map((k) => [k, ANYTHING])),
+  ...Object.fromEntries('id assets instances materials useSceneMaterials castShadow occlusionCulling doubleSided visBuffer preferVisBuffer enableStats streamer dagStreamer swRaster selectionOnly'.split(' ').map((k) => [k, ANYTHING])),
   maxVisibleClusters: numberFrom(1), visBufferMinClusters: numberFrom(0), maxSlabBytes: numberFrom(4096),
   hiZMinClusters: numberFrom(0), bvhMinClusters: numberFrom(0),
   vizMode: [(v) => VIZ_MODES.includes(v) || VIZ_MODES[v] !== undefined, `one of ${VIZ_MODES.join(', ')}`, VIZ_MODES],
@@ -364,7 +348,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
   const hiZThreshold = opts.hiZMinClusters ?? DEFAULT_HIZ_MIN_CLUSTERS;
   const bvhThreshold = opts.bvhMinClusters ?? DEFAULT_BVH_MIN_CLUSTERS;
-  const defaultOccl = opts.occlusionCulling !== undefined ? Boolean(opts.occlusionCulling) : (batch.totalWork > hiZThreshold);
+  const selectionOnly = Boolean(opts.selectionOnly);
+  const defaultOccl = selectionOnly ? false : (opts.occlusionCulling !== undefined ? Boolean(opts.occlusionCulling) : (batch.totalWork > hiZThreshold));
   const state = {
     vizMode: 0,
     errorThresholdPx: opts.errorThresholdPx ?? 1.5,
@@ -373,13 +358,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     enableLodCut: opts.enableLodCut !== false,
     forcedLod: opts.forcedLod != null ? (opts.forcedLod | 0) : -1,
     maxDrawDist: opts.maxDrawDist ?? 0,
-    castShadow: opts.castShadow !== false,
+    castShadow: selectionOnly ? false : opts.castShadow !== false,
     occlusionCulling: defaultOccl,
     useSceneMaterials,
     enableStats: Boolean(opts.enableStats),
+    selectionOnly,
     slabCount: multiSlab.slabCount,
     visBufferActive: false,
-    renderPath: 'forward-1x',
+    renderPath: selectionOnly ? 'selection-only' : 'forward-1x',
   };
   const set = (key, value, where) => {
     const good = readOptions({ [key]: value }, ATTACH_SETTINGS, where)[key];
@@ -394,7 +380,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
   let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = null;
-  let visController = null, vShared = null;
+  let visController = null, vShared = null, vLayout = null, vLayoutDev = null;
   const views = new Set();
   const streamer = opts.streamer ?? null;
   const dagOpt = opts.dagStreamer ?? (typeof streamer?.encodeResetFeedback === 'function' ? streamer : null);
@@ -487,15 +473,17 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
   const fitBuffers = () => {
     const limit = bufferLimit();
-    const visible = 8 * clamp(batch.maxVisibleClusters, 256, Math.max(256, Math.min(opts.maxVisibleClusters ?? MAX_VISIBLE_CLUSTERS, Math.floor(limit / 8))));
-    const prevVisBytes = Math.max(256, Math.ceil(Math.max(256, batch.count * 1024) / 32) * 4);
+    const visible = selectionOnly ? 16 : 8 * clamp(batch.maxVisibleClusters, 256, Math.max(256, Math.min(opts.maxVisibleClusters ?? MAX_VISIBLE_CLUSTERS, Math.floor(limit / 8))));
+    const prevVisBytes = selectionOnly ? 16 : Math.max(256, Math.ceil(Math.max(256, batch.count * 1024) / 32) * 4);
     const fit = (name, size, usage) => { if (g[name]?.size >= size) return; g[name]?.destroy(); g[name] = makeBuffer(size, usage); g.groups = null; };
     const instBytes = Math.max(batch.buf.byteLength, MESHLET_INSTANCE_BYTES), infoOff = instBytes * 2, matOff = infoOff + multiSlab.assetInfo.byteLength;
     fit('instances', instBytes, S | CD); fit('visible', visible, S); fit('occluded', visible, S); fit('prevVis', prevVisBytes, S | CD);
-    g.dynB = [instBytes, infoOff, matOff];
-    fit('dynSlab', matOff + (own?.length ?? 1) * 160, S | CD);
-    queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
-    if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
+    if (!selectionOnly) {
+      g.dynB = [instBytes, infoOff, matOff];
+      fit('dynSlab', matOff + (own?.length ?? 1) * 160, S | CD);
+      queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
+      if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
+    }
     if (state.castShadow) for (const k of [0, 1]) { fit(`shadowVisible${k}`, visible, S); fit(`shadowDraw${k}`, 96, S | BU.INDIRECT | CD); }
     uploadInstances();
   };
@@ -576,14 +564,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     device = ctx.device; queue = ctx.queue;
     const U = BU.UNIFORM | CD;
     g.bvhLayout = ctx.bindGroupLayout;
-    g.geomSlabs = multiSlab.slabs.map((slab) => mb(slab.geomSlab));
     g.clusters = mb(multiSlab.descriptors);
     g.bvh = mb(multiSlab.bvhNodes);
     g.info = mb(multiSlab.assetInfo);
-    g.draw = makeBuffer(96, BU.INDIRECT | S | CS);
-    g.pass2Ind = makeBuffer(16, BU.INDIRECT | CD);
-    g.readback = makeBuffer(96, BU.MAP_READ | CD);
-    g.cull = makeBuffer(512, U); g.shadowCull = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
+    if (!selectionOnly) {
+      g.geomSlabs = multiSlab.slabs.map((slab) => mb(slab.geomSlab));
+      g.draw = makeBuffer(96, BU.INDIRECT | S | CS);
+      g.pass2Ind = makeBuffer(16, BU.INDIRECT | CD);
+      g.readback = makeBuffer(96, BU.MAP_READ | CD);
+      g.cull = makeBuffer(512, U); g.shadowCull = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
+    }
     g.noHiZTexture = device.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     queue.writeTexture({ texture: g.noHiZTexture }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
     g.noHiZ = g.noHiZTexture.createView();
@@ -600,6 +590,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     g.bvhMod = bvhMod;
     g.pipes = Object.fromEntries([['bvhReset', 'cs_reset_clod'], ['bvhPass1', 'cs_bvh_traverse_pass1'], ['direct', 'cs_cull_direct'], ['bvhPass2', 'cs_hiz_retest_pass2'], ['bvhClamp', 'cs_clamp_clod']].map(([k, ep]) => [k, computePipeline(g.bvhLayout, bvhMod, ep, statsConst)]));
     attached = true;
+    if (selectionOnly) return { destroy() { freeAll(); attached = false; } };
     markShadowDirty();
 
     const caps = host?.capabilities?.() ?? {};
@@ -638,6 +629,10 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   };
 
   const updateUniforms = (ctx) => {
+    if (selectionOnly) {
+      if (ctx.rteOrigin64) setRteOrigin(ctx.rteOrigin64[0], ctx.rteOrigin64[1], ctx.rteOrigin64[2]);
+      return;
+    }
     if (texturesDirty) placeMaterials();
     if (useSceneMaterials) syncSceneMaterials();
     if (readLooks()) queueMicrotask(() => { if (attached && !disposed) { attach(); changed(); } });
@@ -744,6 +739,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
   // Run previous-frame HZB pyramid in beforeDispatch (writes storage hiZTex before Pass-1 compute reads it).
   const beforeDispatch = ({ encoder }) => {
+    if (selectionOnly) return;
     if (dagStreamer) dagStreamer.encodeResetFeedback?.(encoder);
     if (!runHiZ) return;
     buildHiZPyramid(encoder);
@@ -812,7 +808,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     lastCullKey = '';
     steadyCullHits = 0;
     lastPullKey = '';
-    readLooks();
+    if (!selectionOnly) readLooks();
     const V = SS.VERTEX, C = SS.COMPUTE;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
 
@@ -820,8 +816,9 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       id: cullId, wgsl: MESHLET_BVH_CULL_WGSL, entryPoint: 'cs_bvh_traverse_pass1',
       bindGroupLayoutEntries: [...bindings(C, 'urrrrssss'), { binding: 9, visibility: C, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } }],
       createResources: createAll, updateUniforms, beforeDispatch,
-      shouldDispatch: () => runShadowCull || !skipMainCull,
+      shouldDispatch: () => !selectionOnly && (runShadowCull || !skipMainCull),
       dispatch(pass) {
+        if (selectionOnly) return;
         if (runShadowCull) {
           const shList = groups().shadows, shCount = Math.min(shList.length, Math.max(1, host?.activeSunCascades ?? shList.length));
           for (let k = 0; k < shCount; k++) runCull(pass, shList[k].bvh);
@@ -832,6 +829,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         pass2Pending = Boolean(drawable() && runHiZ && useTwoPassHiZ());
       },
     });
+    if (selectionOnly) return;
 
     for (const m of looks()) {
       const say = (text) => warnOnce(`Meshlet runtime "${id}": material "${m.id ?? m.name ?? 'unnamed'}" ${text}`);
@@ -869,9 +867,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   if (supported) attach();
 
   const ensureViewShared = () => {
-    if (vShared || !device) return;
+    if (!device) return;
+    if (!vLayout || vLayoutDev !== device) {
+      vLayoutDev = device;
+      vLayout = device.createBindGroupLayout({ entries: bindings(SS.VERTEX | SS.FRAGMENT, 'rrrrrrr') });
+    }
+    if (vShared) return;
     const s0 = multiSlab.slabs[0];
-    vShared = [mb(s0.quantVerts), mb(s0.meshletVerts), mb(s0.meshletTris), device.createBindGroupLayout({ entries: bindings(SS.VERTEX | SS.FRAGMENT, 'rrrrrrr') })];
+    vShared = [mb(s0.quantVerts), mb(s0.meshletVerts), mb(s0.meshletTris), vLayout];
   };
 
   const createViewSelection = (vOpts = {}) => {
@@ -887,8 +890,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       if (vDis || disposed) throw new Error(`${pfx}disposed`);
       ensureViewShared();
       const [quantVertsBuf, meshletVertsBuf, meshletTrisBuf, geometryBindGroupLayout] = vShared;
-      const d = [g.clusters, g.instances, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, g.info];
-      if (!gBg || !same(gD, d)) { gD = d; gBg = group(geometryBindGroupLayout, [visibleBuf, ...d]); }
+      const d = [g.clusters, g.instances, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, g.info, geometryBindGroupLayout];
+      if (!gBg || !same(gD, d)) { gD = d; gBg = group(geometryBindGroupLayout, [visibleBuf, g.clusters, g.instances, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, g.info]); }
       return { indirectBuf, visibleBuf, cullUniformBuf, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, descriptorsBuf: g.clusters, instanceBuf: g.instances, materialBuf: g.materials, geometryBindGroup: gBg, geometryBindGroupLayout, maxVisible };
     };
     const h = {
@@ -899,7 +902,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
         const isO = o.orthographic ?? cam?.orthographic ?? aO, ro = o.rteOrigin;
         const hz = (o.useHiZ ?? !!vOpts.useHiZ) && !!g.hiZ?.view, hzV = hz ? g.hiZ.view : g.noHiZ;
         writeCull(cullUniformBuf, 0, vf, vu, vp, ro ? re.map((v, k) => v - ro[k]) : re, near, projScale, o.errorThresholdPx ?? state.errorThresholdPx, state.maxDrawDist, cullFlags(isO, o.forcedLod ?? state.forcedLod, o.cullPass === 'shadow' ? 512 : 0), maxVisible, o.frustum ?? cam?.frustum ?? cam?.frustumPlanes, hz ? vp : null);
-        const d = [g.instances, g.info, g.bvh, g.clusters, g.occluded, g.prevVis, hzV];
+        const d = [g.bvhLayout, g.instances, g.info, g.bvh, g.clusters, g.occluded, g.prevVis, hzV];
         if (!cBg || !same(cD, d)) { cD = d; cBg = mkBvhBg({ buffer: cullUniformBuf, offset: 0, size: 240 }, visibleBuf, indirectBuf, [hzV]); }
         const ownP = typeof enc?.beginComputePass === 'function', cp = ownP ? enc.beginComputePass() : enc;
         runCull(cp, cBg);
@@ -950,8 +953,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     setFrustumCull: mkFlag('enableFrustumCull'),
     setLodCut: mkFlag('enableLodCut'),
     setForcedLod(v) { markShadowDirty(); return changed(set('forcedLod', v ?? -1, 'setForcedLod')); },
-    setCastShadow(v) { state.castShadow = Boolean(v); markShadowDirty(); if (attached) fitBuffers(); return changed(state.castShadow); },
-    setOcclusionCulling(v) { state.occlusionCulling = Boolean(v); g.groups = null; if (attached) askDepth(state.occlusionCulling); return changed(state.occlusionCulling); },
+    setCastShadow(v) { if (selectionOnly) return false; state.castShadow = Boolean(v); markShadowDirty(); if (attached) fitBuffers(); return changed(state.castShadow); },
+    setOcclusionCulling(v) { if (selectionOnly) return false; state.occlusionCulling = Boolean(v); g.groups = null; if (attached) askDepth(state.occlusionCulling); return changed(state.occlusionCulling); },
     updateInstances(next) {
       if (disposed) return;
       batch = pack(next);
@@ -959,8 +962,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       batchVer++;
       lastCullKey = '';
       steadyCullHits = 0;
-      markShadowDirty();
-      if ((attached || core?.deviceLost) && readLooks()) attach();
+      if (!selectionOnly) markShadowDirty();
+      if (!selectionOnly && (attached || core?.deviceLost) && readLooks()) attach();
       else if (attached) fitBuffers();
       changed();
     },
@@ -970,9 +973,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       m.source = { ...m.source, ...patch };
       m.look = normalizeMaterial(m.source);
       if (attached) {
-        if (readLooks()) attach();
-        textures?.attach(m, null);
-        texturesDirty = true;
+        if (selectionOnly) placeMaterials();
+        else {
+          if (readLooks()) attach();
+          textures?.attach(m, null);
+          texturesDirty = true;
+        }
       }
       return changed(true);
     },
@@ -989,7 +995,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     async readStats() {
       const mod = await loadStatsMod();
       const now = () => ({ totalClusters: batch.totalWork, virtualTriangles: batch.lod0Tris, ...(lastStats ?? mod.NO_STATS) });
-      if (!attached || reading) return now();
+      if (!attached || reading || selectionOnly) return now();
       reading = true;
       try {
         lastStats = await mod.readMeshletStatsImpl(id, device, queue, g, batch, state, cullU32, computePipeline, useBvhTraversal, cullGrids, groups, () => { lastCullKey = ''; steadyCullHits = 0; });
@@ -1008,8 +1014,8 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       askDepth(false);
       if (!attached && core?.deviceLost === false) return;
       attached = false;
-      renderer.unregisterShadowBounds(id);
-      for (const pass of [pickId, shadowId, pass2Id, drawId, cullId]) renderer.removeCustomPass(pass);
+      if (!selectionOnly) renderer.unregisterShadowBounds(id);
+      for (const pass of (selectionOnly ? [cullId] : [pickId, shadowId, pass2Id, drawId, cullId])) renderer.removeCustomPass(pass);
     },
   };
 }

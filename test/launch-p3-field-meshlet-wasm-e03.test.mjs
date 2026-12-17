@@ -660,3 +660,104 @@ struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) nrm: vec3<f32>, 
   assert.equal(host.liveBuffers.size, 0, `expected 0 live GPU buffers after rt.dispose(), got ${host.liveBuffers.size}`);
   assert.equal(host.liveTextures.size, 0, `expected 0 live GPU textures after rt.dispose(), got ${host.liveTextures.size}`);
 });
+
+// ============================================================================
+// Astra E-05: selectionOnly: true (manual-only meshlet views, zero auto draws,
+//             MSAA rebuild layout stability, clean zero-leak disposal)
+// ============================================================================
+test('Astra E-05: selectionOnly skips all automatic scene/shadow/pick/depth work, survives MSAA rebuild with stable geometryBindGroupLayout, and disposes cleanly', () => {
+  const host = makeMockGpuHost();
+  const depthRequests = [];
+  host.renderer.requestDepthResolve = (on) => depthRequests.push(on);
+
+  const asset = buildMeshletHierarchy(sphere(1, 20, 14));
+  const rt = attachMeshletRuntime(host.renderer, {
+    id: 'e05-manual',
+    assets: [asset],
+    instances: [{ id: 'rider', pos: [0, 0, 0] }],
+    selectionOnly: true,
+    castShadow: true,        // must be suppressed by selectionOnly
+    occlusionCulling: true,  // must be suppressed by selectionOnly
+    visBuffer: true,         // must be suppressed by selectionOnly
+  });
+
+  // 1. State & zero automatic passes/bounds/depth requests
+  const st = rt.getState();
+  assert.equal(st.selectionOnly, true);
+  assert.equal(st.renderPath, 'selection-only');
+  assert.equal(st.castShadow, false);
+  assert.equal(st.occlusionCulling, false);
+  assert.equal(st.visBufferActive, false);
+  assert.equal(rt.visBufferProvider, null);
+  assert.equal(host.renderPasses.size, 0, 'selectionOnly must register 0 automatic render passes');
+  assert.equal(host.shadowPasses.size, 0, 'selectionOnly must register 0 shadow passes');
+  assert.equal(host.pickPasses.size, 0, 'selectionOnly must register 0 pick passes');
+  assert.equal(host.shadowBoundsRegistered.size, 0, 'selectionOnly must register 0 shadow bounds');
+  assert.deepEqual(depthRequests, [], 'selectionOnly must never request depth resolve');
+
+  // The single compute pass holder must never auto-dispatch during normal frames
+  assert.equal(host.computePasses.size, 1);
+  const cullDesc = host.computePasses.get('e05-manual-cull');
+  assert.equal(cullDesc.shouldDispatch(), false, 'selectionOnly compute pass must never auto-dispatch');
+  const writeCountBeforeFrame = host.writes.length;
+  cullDesc.updateUniforms({ width: 1280, height: 720, camera: { eye: [0, 2, 6], target: [0, 0, 0] } });
+  assert.equal(host.writes.length, writeCountBeforeFrame, 'normal frame updateUniforms must issue 0 GPU buffer writes in selectionOnly mode');
+
+  // Toggling castShadow / occlusionCulling stays safely suppressed
+  assert.equal(rt.setCastShadow(true), false);
+  assert.equal(rt.setOcclusionCulling(true), false);
+  assert.deepEqual(depthRequests, []);
+
+  // 2. Manual main, mirror & light selections + updateInstances()
+  const mainView = rt.createViewSelection({ id: 'main', maxVisible: 512 });
+  const mirrorView = rt.createViewSelection({ id: 'mirror', maxVisible: 512 });
+  const lightView = rt.createViewSelection({ id: 'light', maxVisible: 512 });
+  const b0 = mirrorView.getBindings();
+  const layoutBeforeMsaa = b0.geometryBindGroupLayout;
+
+  rt.updateInstances([{ id: 'rider', pos: [1, 0, 0] }, { id: 'helmet', pos: [1, 1.5, 0] }]);
+  assert.equal(host.renderPasses.size, 0, 'updateInstances must not register automatic render passes');
+
+  const dispatches = [];
+  const mockEnc = {
+    beginComputePass() {
+      let curPipe = null, curBg = null;
+      return {
+        setPipeline(p) { curPipe = p; },
+        setBindGroup(_i, bg) { curBg = bg; },
+        dispatchWorkgroups(x, y, z) { dispatches.push({ entry: curPipe.entryPoint, bg: curBg, grid: [x, y, z] }); },
+        end() {},
+      };
+    },
+  };
+  assert.equal(mainView.encodeSelect(mockEnc, { eye: [0, 2, 8], target: [1, 0, 0], fovDeg: 50 }, { width: 1280, height: 720 }), true);
+  assert.equal(mirrorView.encodeSelect(mockEnc, { eye: [0, -2, 8], target: [1, 0, 0], fovDeg: 50 }, { width: 512, height: 512 }), true);
+  assert.equal(lightView.encodeSelect(mockEnc, { eye: [10, 20, 10], target: [1, 0, 0] }, { orthographic: true, cullPass: 'shadow' }), true);
+  assert.equal(dispatches.length, 9);
+
+  // 3. Simulate setMsaaCount(4) rebuild (destroys pass resources & re-runs createResources on same device with new bvhLayout)
+  const prevEntry = host.passResources.get('e05-manual-cull');
+  prevEntry.res.destroy();
+  const nextBgl = host.device.createBindGroupLayout({ entries: cullDesc.bindGroupLayoutEntries });
+  const nextRes = cullDesc.createResources({ device: host.device, queue: host.queue, bindGroupLayout: nextBgl });
+  host.passResources.set('e05-manual-cull', { res: nextRes, bgl: nextBgl });
+
+  const bAfterMsaa = mirrorView.getBindings();
+  assert.equal(bAfterMsaa.geometryBindGroupLayout, layoutBeforeMsaa, 'geometryBindGroupLayout handle must remain stable across MSAA rebuild on the same device');
+  assert.notEqual(bAfterMsaa.geometryBindGroup, b0.geometryBindGroup, 'geometryBindGroup must auto-rebuild with fresh buffers after MSAA rebuild');
+
+  dispatches.length = 0;
+  assert.equal(mainView.encodeSelect(mockEnc, { eye: [0, 2, 8], target: [1, 0, 0], fovDeg: 50 }, { width: 1280, height: 720 }), true);
+  assert.equal(mirrorView.encodeSelect(mockEnc, { eye: [0, -2, 8], target: [1, 0, 0], fovDeg: 50 }, { width: 512, height: 512 }), true);
+  assert.equal(lightView.encodeSelect(mockEnc, { eye: [10, 20, 10], target: [1, 0, 0] }, { orthographic: true, cullPass: 'shadow' }), true);
+  assert.equal(dispatches.length, 9);
+  assert.equal(dispatches[1].bg.layout, nextBgl, 'compute bind group must rebuild against new bvhLayout after MSAA rebuild');
+
+  // 4. Clean zero-leak disposal
+  rt.dispose();
+  assert.equal(mainView.indirectBuf.destroyed, true);
+  assert.equal(mirrorView.indirectBuf.destroyed, true);
+  assert.equal(lightView.indirectBuf.destroyed, true);
+  assert.equal(host.liveBuffers.size, 0, `expected 0 live GPU buffers after E-05 dispose(), got ${host.liveBuffers.size}`);
+  assert.equal(host.liveTextures.size, 0, `expected 0 live GPU textures after E-05 dispose(), got ${host.liveTextures.size}`);
+});
