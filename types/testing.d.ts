@@ -11,6 +11,9 @@ export declare const ROOT: string;
 /** Default filesystem path for the cross-process GPU mutex lockfile. */
 export declare const DEFAULT_GPU_LOCK_PATH: string;
 
+/** Case-insensitive pattern matching CPU/software WebGPU & WebGL 2 adapters (`swiftshader`, `basic render`, `warp`, `llvmpipe`). */
+export declare const SOFTWARE_ADAPTER_RE: RegExp;
+
 /** Resolves after `ms` milliseconds. */
 export declare function sleep(ms: number): Promise<void>;
 
@@ -132,6 +135,8 @@ export declare function getGpuVramLedger(device: GPUDevice): GpuVramLedgerHandle
 export interface OpenChromeOptions {
   /** Use CPU software rendering (SwiftShader / WARP) instead of the hardware GPU. Default `false`. */
   cpu?: boolean;
+  /** Throw a descriptive error in `goto()` if WebGPU or WebGL 2 resolves to a software or missing adapter. Default `false`. */
+  requireHardware?: boolean;
   /** Viewport width in CSS pixels. Default `1280`. */
   width?: number;
   /** Viewport height in CSS pixels. Default `720`. */

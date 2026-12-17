@@ -131,10 +131,21 @@ export interface Skeleton {
   getJointWorldPosition(idxOrName: number | string, out?: Float32Array | number[] | null): Vec3 | Float32Array | null;
   getJointWorldMatrix(idxOrName: number | string, out?: Float32Array): Float32Array | null;
   skinVertices(
-    mesh: { positions: NumericArray; normals?: NumericArray | null; joints: NumericArray; weights: NumericArray },
+    mesh: {
+      positions: NumericArray;
+      normals?: NumericArray | null;
+      tangents?: NumericArray | null;
+      indices?: NumericArray | null;
+      joints?: NumericArray | null;
+      weights?: NumericArray | null;
+      skinOffsets?: NumericArray | null;
+      skinJointIds?: NumericArray | null;
+      skinJointWeights?: NumericArray | null;
+    },
     outPositions?: Float32Array | null,
     outNormals?: Float32Array | null,
-  ): { positions: Float32Array; normals: Float32Array | null };
+    outTangents?: Float32Array | null,
+  ): { positions: Float32Array; normals: Float32Array | null; tangents?: Float32Array | null };
   applyTwoBoneIK(
     rootJoint: number | string,
     midJoint: number | string,
@@ -373,6 +384,47 @@ export declare function createAnimationMixer(
   target?: AnimationModel | { scene: AnimationModel } | Skeleton | AnimationMixerConfig | readonly unknown[] | Record<string, unknown> | Map<string, unknown> | null,
   opts?: AnimationMixerOptions | null,
 ): AnimationMixer;
+export interface SkinVerticesOptions {
+  skinOffsets?: NumericArray | null;
+  skinJointIds?: NumericArray | null;
+  skinJointWeights?: NumericArray | null;
+  tangents?: NumericArray | null;
+  outTangents?: Float32Array | null;
+  indices?: NumericArray | null;
+}
+
+/** Hemisphere-consistent Swing-Twist decomposition (`q = swing * twist`) around any general unit `axis`. */
+export declare function quatSwingTwist<S extends number[] | Float32Array = Quat, T extends number[] | Float32Array = Quat>(
+  q: QuatInput,
+  axis: Vec3Input,
+  outSwing?: S,
+  outTwist?: T,
+): { swing: S; twist: T };
+
+/** Linear Blend Skinning over 4-bone or variable-weight (>4) CSR vertex buffers with 3x3 inverse-transpose cofactor normals and Gram-Schmidt deformed tangents. */
+export declare function skinVerticesLBS(
+  positions: NumericArray,
+  normals: NumericArray | null | undefined,
+  joints: NumericArray | null | undefined,
+  weights: NumericArray | null | undefined,
+  jointMatrices: NumericArray,
+  outPositions: Float32Array,
+  outNormals?: Float32Array | null,
+  opts?: SkinVerticesOptions | null,
+): Float32Array;
+
+/** Hemisphere-aligned Dual-Quaternion Skinning over 4-bone or variable-weight (>4) CSR vertex buffers. */
+export declare function skinVerticesDualQuat(
+  positions: NumericArray,
+  normals: NumericArray | null | undefined,
+  joints: NumericArray | null | undefined,
+  weights: NumericArray | null | undefined,
+  dualQuatPalette: NumericArray,
+  outPositions: Float32Array,
+  outNormals?: Float32Array | null,
+  opts?: SkinVerticesOptions | null,
+): Float32Array;
+
 /** Solve 2-bone IK directly on a hierarchical `skeleton` and apply converted local rotations to `rootJoint` and `midJoint`. */
 export declare function applyTwoBoneIK(
   skeleton: Skeleton,

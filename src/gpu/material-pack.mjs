@@ -25,7 +25,7 @@ export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap =
     m.edgeWearColor[0], m.edgeWearColor[1], m.edgeWearColor[2], clamp(m.anisotropy, -0.95, 0.95),
     m.anisoMode, m.anisoAngle, irid, shMax, m.transmission, Math.max(0, m.thickness), Math.min(0.18, m.dispersion), m.alphaCutoff,
     m.absorption[0], m.absorption[1], m.absorption[2], m.sss, m.wind, m.windFreq,
-    Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (Math.round(sheen * 255) << 8) | cm,
+    Number(m.doubleSided) | (m.hashedAlpha ? 2 : 0) | (m.bakedVertexLight ? 4 : 0) | (m.lightmapUv1 ? 8 : 0) | (m.geometricAA === false ? 16 : 0) | (m.clearcoatMode === 'additive' ? 32 : 0) | (Math.round(sheen * 255) << 8) | cm,
     (images?.flags ?? 0) | (m.unlit ? 4 : 0) | opacity,
   ], o);
   return out;
@@ -59,7 +59,9 @@ export function packMaterialExt(m, out, o = 0, { images = null } = {}) {
   const sc = m.spriteCenter, ex = m.extensions, shX = ex?.KHR_materials_sheen, irX = ex?.KHR_materials_iridescence;
   out[o + 14] = lmOff > 0 ? (Number(m.lightmapIntensity ?? 1) || 0) : 0;
   out[o + 15] = lmOff > 0 ? ((lmOff & 3) | ((m.lightmapTexCoord ?? lmT?.texCoord) === 0 ? 4 : 0) | (m.lightmapReplacesAmbient ? 8 : 0)) : 0;
-  out[o + 22] = sc?.[0] ?? 0.5; out[o + 23] = sc?.[1] ?? 0.5; out[o + 30] = Number(m.spriteRotation) || 0;
+  out[o + 22] = m.ssss ? Math.max(0, Number(m.ssssRadius ?? 0.015)) : (sc?.[0] ?? 0.5);
+  out[o + 23] = m.ssss ? clamp(Number(m.ssssStrength ?? 1), 0, 1) : (sc?.[1] ?? 0.5);
+  out[o + 30] = Number(m.spriteRotation) || 0;
   out[o + 31] = Number(m.lightmapUvRotation ?? lmT?.uvRotation) || 0;
   out[o + 38] = lmO?.[0] || 0; out[o + 39] = lmO?.[1] || 0;
   out[o + 46] = (typeof lmS === 'number' ? lmS : lmS?.[0]) ?? 1; out[o + 47] = (typeof lmS === 'number' ? lmS : lmS?.[1]) ?? 1;

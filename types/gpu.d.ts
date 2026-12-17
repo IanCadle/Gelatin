@@ -29,7 +29,10 @@ export type AOVModeName =
   | 'curvature'
   | 'cavity'
   | 'depth'
-  | 'pickId';
+  | 'pickId'
+  | 'diffuse'
+  | 'specular'
+  | 'motion';
 
 export interface HdriImageData {
   width: number;
@@ -307,16 +310,26 @@ export interface PreSkinSlotInfo {
   byteSize: number;
   stride: 48;
   version: number;
-  /** Monotonic ping-pong buffer reallocation counter; rebuild bind groups when this changes. */
+  /**
+   * Monotonic ping-pong buffer reallocation counter.
+   * Note: `buffer` (`outCur`) alternates between `bufA` and `bufB` on every frame (`phase ^= 1`), so cached
+   * compute/render bind groups that reference `slot.buffer` / `ctx.preSkinOutBuf` MUST be keyed by
+   * `(slot.buffer, slot.generation)` (or `(outCur, generation)`) rather than `generation` alone!
+   */
   generation: number;
   historyValid: boolean;
+  /** Reset to `false` at the start of every frame; `true` iff Pass 1 (`PreSkinSystem.dispatch`) actually dispatched this slot on the current frame. */
+  dispatched: boolean;
+  /** Current-frame ping-pong output buffer (`bufA` on even phase, `bufB` on odd phase). Key bind groups on this buffer identity + `generation`. */
   buffer: GPUBuffer;
+  /** Previous-frame ping-pong output buffer (`bufB` on even phase, `bufA` on odd phase). */
   prevBuffer: GPUBuffer | null;
 }
 
 export interface PreSkinOutView {
   readonly layout: PreSkinBufferLayout;
   readonly generation: number;
+  /** Lookup stable pre-skin vertex slot for an object id (includes per-frame `dispatched` and current ping-pong `buffer`/`prevBuffer`). */
   slotOf(id: string | number): PreSkinSlotInfo | null;
 }
 
@@ -347,7 +360,7 @@ export interface CustomPassUpdateContext {
   opaqueColorView: GPUTextureView | null;
   resolvedDepthView: GPUTextureView | null;
   velocityView: GPUTextureView | null;
-  /** Active ping-pong pre-skin output buffer (`48 B/vert { pos, norm, tan }`) mutable in `preShadow` compute passes. */
+  /** Active ping-pong pre-skin output buffer (`48 B/vert { pos, norm, tan }`, alternates `bufA`/`bufB` each frame — key cached bind groups on `(buffer, generation)`). */
   preSkinOutBuf?: GPUBuffer | null;
   /** Previous-frame ping-pong pre-skin buffer used by `MotionVectorPass`. */
   preSkinPrevBuf?: GPUBuffer | null;
@@ -469,6 +482,8 @@ export interface FrameGraphTargets {
   depthView: GPUTextureView | null;
   resolvedDepthTexture: GPUTexture | null;
   resolvedDepthView: GPUTextureView | null;
+  stencilView?: GPUTextureView | null;
+  ssssDiffuseView?: GPUTextureView | null;
   motionTexture: GPUTexture | null;
   motionView: GPUTextureView | null;
   normalTexture: GPUTexture | null;

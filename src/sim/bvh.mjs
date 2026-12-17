@@ -29,6 +29,128 @@ function releaseStacks(st) {
 
 // WeakMap cache so calling closestPoint(mesh, p) repeatedly on raw MeshData builds the SAH BVH once.
 const MESH_BVH_CACHE = /* @__PURE__ */ new WeakMap();
+const BVH_SIG_CACHE = /* @__PURE__ */ new WeakMap();
+const BVH_PSEUDO_CACHE = /* @__PURE__ */ new WeakMap();
+
+const SIG_SAMPLES = 24;
+function writePosSig(points, dst) {
+  const n = points.length;
+  const stride = n <= SIG_SAMPLES ? 1 : (n - 1) / (SIG_SAMPLES - 1);
+  const count = n <= SIG_SAMPLES ? n : SIG_SAMPLES;
+  for (let i = 0; i < count; i++) dst[i] = points[Math.floor(i * stride)];
+  return count;
+}
+function recordBvhSig(bvh, srcPositions, srcIndices) {
+  let rec = BVH_SIG_CACHE.get(bvh);
+  if (!rec) BVH_SIG_CACHE.set(bvh, (rec = { srcPositions, srcIndices, sig: new Float32Array(SIG_SAMPLES), count: 0, len: 0 }));
+  rec.srcPositions = srcPositions;
+  rec.srcIndices = srcIndices;
+  rec.len = srcPositions.length;
+  rec.count = writePosSig(srcPositions, rec.sig);
+}
+function isBvhStale(bvh, mesh) {
+  const rec = BVH_SIG_CACHE.get(bvh);
+  const pos = mesh.positions;
+  if (!rec || rec.srcPositions !== pos || rec.srcIndices !== (mesh.indices ?? null) || rec.len !== pos.length) return true;
+  const n = pos.length, count = rec.count, stride = n <= SIG_SAMPLES ? 1 : (n - 1) / (SIG_SAMPLES - 1);
+  for (let i = 0; i < count; i++) {
+    if (pos[Math.floor(i * stride)] !== rec.sig[i]) return true;
+  }
+  // Also verify root bounds still contain sampled positions (extra guard for small edits near extremes).
+  const mn = bvh.bvhMin, mx = bvh.bvhMax;
+  for (let i = 0; i < count; i++) {
+    const idx = Math.floor(i * stride), ax = idx % 3, v = pos[idx];
+    if (v < mn[ax] - 1e-6 || v > mx[ax] + 1e-6) return true;
+  }
+  return false;
+}
+
+function buildOrRefreshPseudo(bvh) {
+  let pn = BVH_PSEUDO_CACHE.get(bvh);
+  if (pn && !pn.dirty) return pn;
+  const { positions: pts, indices: corners, triCount } = bvh;
+  const vertCount = (pts.length / 3) | 0;
+  // Weld coincident geometric vertices so hard-edge / UV-seam meshes (e.g. 24-vert cube) get exact shared edge/vertex pseudo-normals.
+  if (!pn) {
+    const gv = new Uint32Array(vertCount);
+    const posMap = new Map();
+    let gvCount = 0;
+    for (let v = 0; v < vertCount; v++) {
+      const o = v * 3;
+      const key = `${Math.round(pts[o] * 1e5)},${Math.round(pts[o + 1] * 1e5)},${Math.round(pts[o + 2] * 1e5)}`;
+      let id = posMap.get(key);
+      if (id === undefined) { id = gvCount++; posMap.set(key, id); }
+      gv[v] = id;
+    }
+    pn = { gv, gvCount, vertPseudo: new Float32Array(gvCount * 3), edgePseudo: new Float32Array(triCount * 9), dirty: true };
+    BVH_PSEUDO_CACHE.set(bvh, pn);
+  }
+  const { gv, gvCount, vertPseudo, edgePseudo } = pn;
+  vertPseudo.fill(0);
+  const edgeAcc = new Map();
+  const faceN = new Float32Array(triCount * 3);
+  const edgeKeys = new Float64Array(triCount * 3);
+  const strideK = gvCount + 1;
+
+  for (let t = 0; t < triCount; t++) {
+    const ti = t * 3;
+    const v0 = corners[ti], v1 = corners[ti + 1], v2 = corners[ti + 2];
+    const i0 = v0 * 3, i1 = v1 * 3, i2 = v2 * 3;
+    const x0 = pts[i0], y0 = pts[i0 + 1], z0 = pts[i0 + 2];
+    const x1 = pts[i1], y1 = pts[i1 + 1], z1 = pts[i1 + 2];
+    const x2 = pts[i2], y2 = pts[i2 + 1], z2 = pts[i2 + 2];
+    const e01x = x1 - x0, e01y = y1 - y0, e01z = z1 - z0;
+    const e02x = x2 - x0, e02y = y2 - y0, e02z = z2 - z0;
+    const e12x = x2 - x1, e12y = y2 - y1, e12z = z2 - z1;
+    const cnx = e01y * e02z - e01z * e02y, cny = e01z * e02x - e01x * e02z, cnz = e01x * e02y - e01y * e02x;
+    const nLen = hypot(cnx, cny, cnz);
+    if (!(nLen > 1e-12)) continue;
+    const fnx = cnx / nLen, fny = cny / nLen, fnz = cnz / nLen;
+    faceN[ti] = fnx; faceN[ti + 1] = fny; faceN[ti + 2] = fnz;
+
+    const l01 = hypot(e01x, e01y, e01z) || 1, l02 = hypot(e02x, e02y, e02z) || 1, l12 = hypot(e12x, e12y, e12z) || 1;
+    const c0 = (e01x * e02x + e01y * e02y + e01z * e02z) / (l01 * l02);
+    const c1 = (-e01x * e12x - e01y * e12y - e01z * e12z) / (l01 * l12);
+    const c2 = (e02x * e12x + e02y * e12y + e02z * e12z) / (l02 * l12);
+    const a0 = Math.acos(c0 < -1 ? -1 : c0 > 1 ? 1 : c0);
+    const a1 = Math.acos(c1 < -1 ? -1 : c1 > 1 ? 1 : c1);
+    const a2 = Math.acos(c2 < -1 ? -1 : c2 > 1 ? 1 : c2);
+
+    const g0 = gv[v0], g1 = gv[v1], g2 = gv[v2];
+    const o0 = g0 * 3, o1 = g1 * 3, o2 = g2 * 3;
+    vertPseudo[o0] += fnx * a0; vertPseudo[o0 + 1] += fny * a0; vertPseudo[o0 + 2] += fnz * a0;
+    vertPseudo[o1] += fnx * a1; vertPseudo[o1 + 1] += fny * a1; vertPseudo[o1 + 2] += fnz * a1;
+    vertPseudo[o2] += fnx * a2; vertPseudo[o2 + 1] += fny * a2; vertPseudo[o2 + 2] += fnz * a2;
+
+    const k0 = (g0 < g1 ? g0 : g1) * strideK + (g0 < g1 ? g1 : g0);
+    const k1 = (g1 < g2 ? g1 : g2) * strideK + (g1 < g2 ? g2 : g1);
+    const k2 = (g2 < g0 ? g2 : g0) * strideK + (g2 < g0 ? g0 : g2);
+    edgeKeys[ti] = k0; edgeKeys[ti + 1] = k1; edgeKeys[ti + 2] = k2;
+    for (let e = 0; e < 3; e++) {
+      const ek = edgeKeys[ti + e];
+      let sum = edgeAcc.get(ek);
+      if (!sum) edgeAcc.set(ek, (sum = [0, 0, 0]));
+      sum[0] += fnx; sum[1] += fny; sum[2] += fnz;
+    }
+  }
+  for (let g = 0; g < gvCount; g++) {
+    const o = g * 3, len = hypot(vertPseudo[o], vertPseudo[o + 1], vertPseudo[o + 2]);
+    if (len > 1e-12) { vertPseudo[o] /= len; vertPseudo[o + 1] /= len; vertPseudo[o + 2] /= len; }
+    else { vertPseudo[o] = 0; vertPseudo[o + 1] = 1; vertPseudo[o + 2] = 0; }
+  }
+  for (let t = 0; t < triCount; t++) {
+    const ti = t * 3, eo = t * 9;
+    for (let e = 0; e < 3; e++) {
+      const sum = edgeAcc.get(edgeKeys[ti + e]);
+      const sx = sum ? sum[0] : faceN[ti], sy = sum ? sum[1] : faceN[ti + 1], sz = sum ? sum[2] : faceN[ti + 2];
+      const len = hypot(sx, sy, sz);
+      if (len > 1e-12) { edgePseudo[eo + e * 3] = sx / len; edgePseudo[eo + e * 3 + 1] = sy / len; edgePseudo[eo + e * 3 + 2] = sz / len; }
+      else { edgePseudo[eo + e * 3] = faceN[ti]; edgePseudo[eo + e * 3 + 1] = faceN[ti + 1]; edgePseudo[eo + e * 3 + 2] = faceN[ti + 2]; }
+    }
+  }
+  pn.dirty = false;
+  return pn;
+}
 
 export function buildTrimeshBVH(positions, indices = null) {
   return buildBVH(readTriangles(positions, indices, 'buildTrimeshBVH()'));
@@ -36,11 +158,35 @@ export function buildTrimeshBVH(positions, indices = null) {
 
 /**
  * In-place bottom-up AABB refit over deformed vertex positions with zero heap allocation.
- * Preserves exact BVH node topology (`bvhLeft`, `bvhRight`, `triOrder`, `nodeCount`) for
- * real-time XPBD / skinned / morph collision proxies.
+ * Accepts either a `TrimeshBVH` built by `buildTrimeshBVH()` or a raw `MeshData` (refitting its
+ * cached `TrimeshBVH` entry in place). Preserves exact BVH node topology (`bvhLeft`, `bvhRight`,
+ * `triOrder`, `nodeCount`) for real-time XPBD / skinned / morph collision proxies.
  */
-export function refitTrimeshBVH(bvh, positions = null) {
-  if (!bvh || !bvh.bvhMin || !bvh.bvhMax || !bvh.bvhLeft || !bvh.bvhRight || !bvh.triOrder) {
+export function refitTrimeshBVH(meshOrBvh, positions = null) {
+  if (!meshOrBvh || typeof meshOrBvh !== 'object') {
+    throw new TypeError('refitTrimeshBVH(): expected a TrimeshBVH or MeshData object.');
+  }
+  let bvh = meshOrBvh;
+  let meshRef = null;
+  if (!bvh.bvhMin) {
+    if (!meshOrBvh.positions) {
+      throw new TypeError('refitTrimeshBVH(): expected a TrimeshBVH built by buildTrimeshBVH() or a MeshData object with positions.');
+    }
+    meshRef = meshOrBvh;
+    const srcPos = positions ?? meshOrBvh.positions;
+    const srcIdx = meshOrBvh.indices ?? null;
+    let cached = MESH_BVH_CACHE.get(meshOrBvh);
+    const triExpected = srcIdx ? ((srcIdx.length / 3) | 0) : ((srcPos.length / 9) | 0);
+    if (!cached || cached.positions.length !== srcPos.length || cached.triCount !== triExpected || (srcIdx && BVH_SIG_CACHE.get(cached)?.srcIndices !== srcIdx)) {
+      cached = buildTrimeshBVH(srcPos, srcIdx);
+      MESH_BVH_CACHE.set(meshOrBvh, cached);
+      recordBvhSig(cached, srcPos, srcIdx);
+      return cached;
+    }
+    bvh = cached;
+    positions = srcPos;
+  }
+  if (!bvh.bvhMin || !bvh.bvhMax || !bvh.bvhLeft || !bvh.bvhRight || !bvh.triOrder) {
     throw new TypeError('refitTrimeshBVH(): expected a TrimeshBVH built by buildTrimeshBVH().');
   }
   if (positions != null) {
@@ -51,7 +197,12 @@ export function refitTrimeshBVH(bvh, positions = null) {
     bvh.positions = positions instanceof Float32Array ? positions : new Float32Array(positions);
   }
   const { positions: points, indices: corners, bvhMin, bvhMax, bvhLeft, bvhRight, triOrder, nodeCount, triCount } = bvh;
-  if (!triCount || !nodeCount) return bvh;
+  const pn = BVH_PSEUDO_CACHE.get(bvh);
+  if (pn) pn.dirty = true;
+  if (!triCount || !nodeCount) {
+    if (meshRef) recordBvhSig(bvh, positions ?? meshRef.positions, meshRef.indices ?? null);
+    return bvh;
+  }
   // buildBVH emits strict pre-order indices (parent < left, right), so a reverse sweep visits all children first.
   for (let node = nodeCount - 1; node >= 0; node--) {
     const at = node * 3;
@@ -87,6 +238,7 @@ export function refitTrimeshBVH(bvh, positions = null) {
       bvhMax[at + 2] = bvhMax[lAt + 2] > bvhMax[rAt + 2] ? bvhMax[lAt + 2] : bvhMax[rAt + 2];
     }
   }
+  if (meshRef) recordBvhSig(bvh, positions ?? meshRef.positions, meshRef.indices ?? null);
   return bvh;
 }
 
@@ -538,6 +690,9 @@ export function closestPoint(meshOrBvh, point, out = null) {
     if (!cached) {
       cached = buildTrimeshBVH(meshOrBvh.positions, meshOrBvh.indices ?? null);
       MESH_BVH_CACHE.set(meshOrBvh, cached);
+      recordBvhSig(cached, meshOrBvh.positions, meshOrBvh.indices ?? null);
+    } else if (isBvhStale(cached, meshOrBvh)) {
+      cached = refitTrimeshBVH(meshOrBvh);
     }
     bvh = cached;
   }
@@ -623,11 +778,29 @@ export function closestPoint(meshOrBvh, point, out = null) {
   const uz = nLen > 1e-12 ? nz / nLen : 0;
   const dist = sqrt(bestDistSq);
 
+  // Exact Baerentzen-Aanaes (2005) angle-weighted vertex/edge pseudo-normal for unambiguous signed distance sign.
+  let pnx = ux, pny = uy, pnz = uz;
+  const BARY_EPS = 1e-5;
+  const onVert = bestW >= 1 - BARY_EPS ? 0 : bestU >= 1 - BARY_EPS ? 1 : bestV >= 1 - BARY_EPS ? 2 : -1;
+  const onEdge = onVert < 0 ? (bestV <= BARY_EPS ? 0 : bestW <= BARY_EPS ? 1 : bestU <= BARY_EPS ? 2 : -1) : -1;
+  if (onVert >= 0 || onEdge >= 0) {
+    const pn = buildOrRefreshPseudo(bvh);
+    if (onVert >= 0) {
+      const vo = pn.gv[corners[ti + onVert]] * 3;
+      pnx = pn.vertPseudo[vo]; pny = pn.vertPseudo[vo + 1]; pnz = pn.vertPseudo[vo + 2];
+    } else {
+      const eo = bestTri * 9 + onEdge * 3;
+      pnx = pn.edgePseudo[eo]; pny = pn.edgePseudo[eo + 1]; pnz = pn.edgePseudo[eo + 2];
+    }
+  }
+
   if (out) {
     const op = out.point || (out.point = new Float32Array(3));
     op[0] = bestPx; op[1] = bestPy; op[2] = bestPz;
     const on = out.normal || (out.normal = new Float32Array(3));
     on[0] = ux; on[1] = uy; on[2] = uz;
+    const opn = out.pseudoNormal || (out.pseudoNormal = new Float32Array(3));
+    opn[0] = pnx; opn[1] = pny; opn[2] = pnz;
     out.dist = dist;
     out.distance = dist;
     out.triIndex = bestTri;
@@ -644,6 +817,7 @@ export function closestPoint(meshOrBvh, point, out = null) {
   return {
     point: [bestPx, bestPy, bestPz],
     normal: [ux, uy, uz],
+    pseudoNormal: [pnx, pny, pnz],
     distance: dist,
     triIndex: bestTri,
     barycentric: [bestW, bestU, bestV],

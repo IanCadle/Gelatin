@@ -14,6 +14,8 @@ import {
   splatTo,
   float,
   vec3,
+  color,
+  guardNormalExpr,
   fmtFloat,
   createBuilderContext,
   add,
@@ -351,6 +353,7 @@ export function createVertexFieldContext(opts = {}) {
     worldTan: base.worldTan,
     uv1: base.uv1,
     localPos: base.localPos,
+    vertexScalar: base.vertexScalar,
     noise2D,
     // Additional vertex-stage inputs
     prevTime,
@@ -656,6 +659,7 @@ function emitExprSingleTarget(node, ref, target, ctx) {
       if (ctx.stage === 'vertex') {
         if (node.value === 'localPos') return 'inp.pos';
         if (node.value === 'uv1') return 'inp.uv';
+        if (node.value === 'vertexScalar') return '0.0';
       }
       return `inp.${node.value}`;
     case 'vinput':
@@ -1317,8 +1321,11 @@ export function compileVertexField(builderFn, opts = {}) {
   const surfaceChannels = {};
   for (const ch of surfaceChannelNames) {
     if (rawOut[ch] !== undefined && rawOut[ch] !== null) {
-      const targetT = (ch === 'color' || ch === 'emissive' || ch === 'sheenColor' || ch === 'normalOffset' || ch === 'normal') ? 'vec3' : 'f32';
-      surfaceChannels[ch] = coerceToType(rawOut[ch], targetT);
+      surfaceChannels[ch] = ch === 'normal'
+        ? guardNormalExpr(rawOut[ch])
+        : (ch === 'color' || ch === 'emissive' || ch === 'sheenColor')
+          ? color(rawOut[ch])
+          : coerceToType(rawOut[ch], ch === 'normalOffset' ? 'vec3' : 'f32');
     }
   }
   const hasSurfaceChannels = Object.keys(surfaceChannels).length > 0;
@@ -1395,7 +1402,8 @@ export function compileVertexField(builderFn, opts = {}) {
     collectHelpersForOp(n, glslHelperSet, false);
   };
 
-  walkBlockExprs(scope.rootBlock, null, (n) => visitExpr(n, true));
+  const needVtxBody = hasPositionOffset || hasExplicitNormal;
+  walkBlockExprs(scope.rootBlock, null, (n) => visitExpr(n, needVtxBody));
   walkExpr(positionOffsetExpr, (n) => visitExpr(n, true));
   if (vertexNormalExpr) walkExpr(vertexNormalExpr, (n) => visitExpr(n, true));
   for (const chExpr of Object.values(surfaceChannels)) walkExpr(chExpr, (n) => visitExpr(n, false));
@@ -1462,38 +1470,38 @@ export function compileVertexField(builderFn, opts = {}) {
     };
     const vLines = [];
     const wantAd = autoDerivedNormal && canAnalyticalAd;
-    emitBlockTarget(scope.rootBlock, target, '  ', vLines, vtxCtx, wantAd);
-    const offRes = emitExprWithAd(positionOffsetExpr, target, '  ', vLines, vtxCtx, wantAd);
-
-    let normRef;
-    if (hasExplicitNormal) {
-      const nRes = emitExprWithAd(vertexNormalExpr, target, '  ', vLines, vtxCtx, false);
-      normRef = nRes.valRef;
-    } else if (wantAd) {
-      const v3T = isWgsl ? 'vec3<f32>' : 'vec3';
-      const fT = isWgsl ? 'f32' : 'float';
-      const decl = (nm, ty, rh) => (isWgsl ? `  let ${nm} : ${ty} = ${rh};` : `  ${ty} ${nm} = ${rh};`);
-      vLines.push(decl('_jr0', v3T, `${v3T}(1.0, 0.0, 0.0) + ${offRes.derComps[0]}`));
-      vLines.push(decl('_jr1', v3T, `${v3T}(0.0, 1.0, 0.0) + ${offRes.derComps[1]}`));
-      vLines.push(decl('_jr2', v3T, `${v3T}(0.0, 0.0, 1.0) + ${offRes.derComps[2]}`));
-      vLines.push(decl('_c0', v3T, 'cross(_jr1, _jr2)'));
-      vLines.push(decl('_c1', v3T, 'cross(_jr2, _jr0)'));
-      vLines.push(decl('_c2', v3T, 'cross(_jr0, _jr1)'));
-      vLines.push(decl('_dnRaw', v3T, `${v3T}(dot(_c0, inp.normal), dot(_c1, inp.normal), dot(_c2, inp.normal))`));
-      vLines.push(decl('_dnLen', fT, 'length(_dnRaw)'));
-      vLines.push(decl(
-        '_dnOut',
-        v3T,
-        isWgsl
-          ? 'select(inp.normal, _dnRaw / max(_dnLen, 1e-8), _dnLen > 1e-8)'
-          : '(_dnLen > 1e-8 ? (_dnRaw / max(_dnLen, 1e-8)) : inp.normal)'
-      ));
-      normRef = '_dnOut';
-    } else {
-      normRef = 'inp.normal';
+    let offRef = isWgsl ? 'vec3<f32>(0.0, 0.0, 0.0)' : 'vec3(0.0, 0.0, 0.0)';
+    let normRef = 'inp.normal';
+    if (needVtxBody) {
+      emitBlockTarget(scope.rootBlock, target, '  ', vLines, vtxCtx, wantAd);
+      const offRes = emitExprWithAd(positionOffsetExpr, target, '  ', vLines, vtxCtx, wantAd);
+      offRef = offRes.valRef;
+      if (hasExplicitNormal) {
+        normRef = emitExprWithAd(vertexNormalExpr, target, '  ', vLines, vtxCtx, false).valRef;
+      } else if (wantAd) {
+        const v3T = isWgsl ? 'vec3<f32>' : 'vec3';
+        const fT = isWgsl ? 'f32' : 'float';
+        const decl = (nm, ty, rh) => (isWgsl ? `  let ${nm} : ${ty} = ${rh};` : `  ${ty} ${nm} = ${rh};`);
+        vLines.push(decl('_jr0', v3T, `${v3T}(1.0, 0.0, 0.0) + ${offRes.derComps[0]}`));
+        vLines.push(decl('_jr1', v3T, `${v3T}(0.0, 1.0, 0.0) + ${offRes.derComps[1]}`));
+        vLines.push(decl('_jr2', v3T, `${v3T}(0.0, 0.0, 1.0) + ${offRes.derComps[2]}`));
+        vLines.push(decl('_c0', v3T, 'cross(_jr1, _jr2)'));
+        vLines.push(decl('_c1', v3T, 'cross(_jr2, _jr0)'));
+        vLines.push(decl('_c2', v3T, 'cross(_jr0, _jr1)'));
+        vLines.push(decl('_dnRaw', v3T, `${v3T}(dot(_c0, inp.normal), dot(_c1, inp.normal), dot(_c2, inp.normal))`));
+        vLines.push(decl('_dnLen', fT, 'length(_dnRaw)'));
+        vLines.push(decl(
+          '_dnOut',
+          v3T,
+          isWgsl
+            ? 'select(inp.normal, _dnRaw / max(_dnLen, 1e-8), _dnLen > 1e-8)'
+            : '(_dnLen > 1e-8 ? (_dnRaw / max(_dnLen, 1e-8)) : inp.normal)'
+        ));
+        normRef = '_dnOut';
+      }
     }
 
-    vLines.push(`  return G4VertexSample(${offRes.valRef}, ${normRef});`);
+    vLines.push(`  return G4VertexSample(${offRef}, ${normRef});`);
     const pAt = isWgsl ? `inp : G4FieldVertexIn, evalTime : f32${hasUniforms ? ', u : G4FieldUniforms' : ''}` : `G4FieldVertexIn inp, float evalTime${hasUniforms ? ', G4FieldUniforms u' : ''}`;
     const pMain = isWgsl ? `inp : G4FieldVertexIn${hasUniforms ? ', u : G4FieldUniforms' : ''}` : `G4FieldVertexIn inp${hasUniforms ? ', G4FieldUniforms u' : ''}`;
     const cCurr = hasUniforms ? 'inp, inp.time, u' : 'inp, inp.time', cPrev = hasUniforms ? 'inp, inp.prevTime, u' : 'inp, inp.prevTime';
@@ -1503,7 +1511,7 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
-    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3' };
+    const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3' };
     const surfExtraInputs = Object.keys(SURF_EXTRA_TYPES).filter((k) => usedInputs.has(k));
     const hoistedTexIds = [];
     if (emitSurface) {
@@ -1581,6 +1589,7 @@ export function compileVertexField(builderFn, opts = {}) {
         uv: c.uv || [0, 0],
         uv1: c.uv1 || c.uv || [0, 0],
         localPos: c.localPos || c.pos || c.position || [0, 0, 0],
+        vertexScalar: c.vertexScalar ?? 0,
         time: t,
         prevTime: c.prevTime ?? t,
         instanceId: c.instanceId ?? 0,
@@ -1596,6 +1605,7 @@ export function compileVertexField(builderFn, opts = {}) {
 
   const evalVertexAtCpu = (inputCtx, evalTimeOverride, wantAd = true) => {
     const env = buildCpuEnv(inputCtx, evalTimeOverride);
+    if (!needVtxBody) return { offset: [0, 0, 0], normal: [...env.inputs.normal], jacobianOffsetRows: makeZeroGrad(3) };
     execBlockCpuDual(scope.rootBlock, env, wantAd && autoDerivedNormal && canAnalyticalAd);
     const offRes = evalExprCpuDual(positionOffsetExpr, env, wantAd && autoDerivedNormal && canAnalyticalAd);
     let norm;

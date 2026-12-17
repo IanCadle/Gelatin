@@ -38,6 +38,7 @@ import {
   worldTan,
   uv1,
   localPos,
+  vertexScalar,
   tag,
   add,
   sub,
@@ -162,6 +163,7 @@ export {
   worldTan,
   uv1,
   localPos,
+  vertexScalar,
   tag,
   add,
   sub,
@@ -633,6 +635,7 @@ export const field = /* @__PURE__ */ (() => {
     worldTan,
     uv1,
     localPos,
+    vertexScalar,
     input,
     uniform,
     float,
@@ -762,12 +765,13 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   const hasTan = compiledVtx.usedInputs.includes('tangent') || compiledVtx.usedInputs.includes('worldTan');
   const hasUv1 = compiledVtx.usedInputs.includes('uv1');
   const hasLocal = compiledVtx.usedInputs.includes('localPos');
+  const hasVScalar = compiledVtx.usedInputs.includes('vertexScalar');
   const surfExtra = compiledVtx.surfExtraInputs ?? [];
   const has = (k) => surfaceKeys.has(k);
   const optKeys = [...Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((k) => has(k)), ...(has('opacity') ? ['opacity'] : [])];
 
   if (isWgsl) {
-    const extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}`;
+    const extraIn = `${hasVCol ? '  vCol: vec4<f32>,\n' : ''}${hasTan ? '  tangent: vec4<f32>,\n' : ''}${hasUv1 ? '  uv1: vec2<f32>,\n' : ''}${hasLocal ? '  localPos: vec3<f32>,\n' : ''}${hasVScalar ? '  vertexScalar: f32,\n' : ''}`;
     const inputStruct = extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL;
     const optFields = optKeys.map((k) => `  ${k}: ${WGSL_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']},`).join('\n');
     const parts = [
@@ -804,7 +808,7 @@ function buildControlFlowMaterialCode(compiledVtx, surfaceKeys, target = 'wgsl')
   }
 
   const baseGlsl = compiledVtx.glsl.replace(/^#version\s+300\s+es\s*\n(?:precision\s+\w+\s+\w+;\s*\n)*/m, '').trim();
-  const extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}`;
+  const extraIn = `${hasVCol ? '  vec4 vCol;\n' : ''}${hasTan ? '  vec4 tangent;\n' : ''}${hasUv1 ? '  vec2 uv1;\n' : ''}${hasLocal ? '  vec3 localPos;\n' : ''}${hasVScalar ? '  float vertexScalar;\n' : ''}`;
   const inputStruct = `struct G4FieldInput {\n  vec3 pos;\n  vec3 normal;\n  vec2 uv;\n  float time;\n  float curvature;\n  float cavity;\n  float thickness;\n  vec3 viewDir;\n  vec3 cameraPos;\n${extraIn}};`;
   const optFields = optKeys.map((k) => `  ${GLSL_CH_TYPE[OPTIONAL_MATERIAL_CHANNELS[k]?.type ?? 'f32']} ${k};`).join('\n');
   const parts = [
@@ -901,7 +905,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const extTex = normalizeDefineTextures(opts.textures);
   const extTexSig = extTex ? Object.entries(extTex).map(([k, v]) => `${k}:${v.dimension}:${v.sampleType}:${v.samplerName ?? ''}`).join('|') : '';
 
-  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0] };
+  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0], vertexScalar: 0 };
   let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
     const cv = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });

@@ -12,21 +12,35 @@ function gcd(a, b) {
 }
 const lcm = (a, b) => (a / gcd(a, b)) * b;
 
+const isPow2 = (n) => Number.isSafeInteger(n) && n > 0 && (n & (n - 1)) === 0;
+
 /**
  * Compute a WebGPU 1.0 legal storage binding slice `{ offset, size, relIndex }` strictly `<= maxBindBytes`
  * aligned to `lcm(alignBytes, strideBytes)` so element indexing stays exact integers!
- * Throws a concrete RangeError if the single record slice exceeds `maxBindBytes`.
+ * Throws a concrete RangeError on invalid inputs, buffer overflow, or exceeding `maxBindBytes`.
  */
 export function computeAlignedSlice(bufSize, rawElemStart, elemCount, strideBytes, maxBindBytes = MAX_SLAB_BYTES, alignBytes = 256, label = 'storage-pool') {
-  const maxBind = Math.min(MAX_SLAB_BYTES, maxBindBytes || MAX_SLAB_BYTES);
-  const align = Math.max(256, alignBytes || 256);
+  if (!Number.isSafeInteger(bufSize) || bufSize < 0) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" bufSize (${bufSize}) must be a non-negative integer.`);
+  if (!Number.isSafeInteger(rawElemStart) || rawElemStart < 0) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" start (${rawElemStart}) must be a non-negative integer.`);
+  if (!Number.isSafeInteger(elemCount) || elemCount < 0) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" count (${elemCount}) must be a non-negative integer.`);
+  if (!Number.isSafeInteger(strideBytes) || strideBytes <= 0) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" stride (${strideBytes}) must be a positive integer.`);
+  if (!Number.isSafeInteger(maxBindBytes) || maxBindBytes < 4) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" maxBindBytes (${maxBindBytes}) must be an integer >= 4.`);
+  if (!isPow2(alignBytes) || alignBytes < 4) throw new RangeError(`[Gelatin] computeAlignedSlice "${label}" alignBytes (${alignBytes}) must be a power of two >= 4.`);
+  const maxBind = Math.min(MAX_SLAB_BYTES, maxBindBytes);
+  const align = Math.max(256, alignBytes);
   const step = lcm(align, strideBytes);
   const rawByteStart = rawElemStart * strideBytes;
-  const rawByteEnd = Math.max(rawByteStart + strideBytes, (rawElemStart + Math.max(1, elemCount)) * strideBytes);
+  const rawByteEnd = (rawElemStart + Math.max(1, elemCount)) * strideBytes;
+  if (rawByteEnd > bufSize) {
+    throw new RangeError(`[Gelatin] GPU storage slice for "${label}" [${rawByteStart}..${rawByteEnd}] exceeds buffer size (${bufSize} bytes).`);
+  }
   const offset = Math.floor(rawByteStart / step) * step;
   const needBytes = Math.ceil((rawByteEnd - offset) / 4) * 4;
   if (needBytes > maxBind) {
     throw new RangeError(`[Gelatin] GPU storage slice for "${label}" requires ${needBytes} bytes, exceeding 128 MiB binding limit (${maxBind} bytes).`);
+  }
+  if (offset + needBytes > bufSize) {
+    throw new RangeError(`[Gelatin] GPU storage slice for "${label}" [${offset}..${offset + needBytes}] exceeds buffer size (${bufSize} bytes).`);
   }
   const size = Math.min(bufSize - offset, Math.max(16, needBytes));
   return { offset, size, relIndex: rawElemStart - (offset / strideBytes) };
@@ -141,24 +155,46 @@ fn cs_pre_skin_csr(@builtin(global_invocation_id)gid:vec3u){
   outVerts[u_csr.counts.w+lv]=SkinnedOut(vec4f(cp,1.0),vec4f(cn,0.0),ct);
 }`;
 
-/** Validate CSR `skinJointIds` strictly against `jointCount` (throws `RangeError`, never silently clamps!). */
-export function validateCsrJointIds(meshEntry, jointCount) {
+/** Validate CSR `skinOffsets` monotonicity/bounds, array length match, and `skinJointIds` strictly against `jointCount` (throws `RangeError`, never silently clamps!). */
+export function validateCsrJointIds(meshEntry, jointCount = 0) {
   const src = meshEntry?.source, jc = jointCount | 0;
-  if (!src?.skinOffsets || !src.skinJointIds || !src.skinJointWeights || jc <= 0) return;
+  if (!src?.skinOffsets || !src.skinJointIds || !src.skinJointWeights) return;
+  const offs = src.skinOffsets, jids = src.skinJointIds, wts = src.skinJointWeights;
   const vc = meshEntry.vertices ?? Math.floor((src.positions?.length ?? 0) / 3);
-  const n = Math.min(src.skinOffsets[vc] ?? 0, src.skinJointIds.length, src.skinJointWeights.length);
-  for (let i = 0; i < n; i++) {
-    if (!(src.skinJointWeights[i] > 0)) continue;
-    const j = src.skinJointIds[i];
+  const id = meshEntry.id ?? '?';
+  if (offs.length < vc + 1) {
+    throw new RangeError(`[Gelatin] CSR skinOffsets length (${offs.length}) < vertexCount + 1 (${vc + 1}) for mesh ${id}.`);
+  }
+  if (wts.length !== jids.length) {
+    throw new RangeError(`[Gelatin] CSR skinJointWeights length (${wts.length}) !== skinJointIds length (${jids.length}) for mesh ${id}.`);
+  }
+  let prev = 0;
+  for (let v = 0; v <= vc; v++) {
+    const o = offs[v];
+    if (!Number.isInteger(o) || o < 0) {
+      throw new RangeError(`[Gelatin] CSR skinOffsets[${v}] = ${o} must be a non-negative integer for mesh ${id}.`);
+    }
+    if (v > 0 && o < prev) {
+      throw new RangeError(`[Gelatin] CSR skinOffsets[${v}] (${o}) < skinOffsets[${v - 1}] (${prev}); offsets must be monotonically non-decreasing for mesh ${id}.`);
+    }
+    if (o > jids.length) {
+      throw new RangeError(`[Gelatin] CSR skinOffsets[${v}] (${o}) exceeds skinJointIds length (${jids.length}) for mesh ${id}.`);
+    }
+    prev = o;
+  }
+  if (jc <= 0) return;
+  for (let i = offs[0]; i < prev; i++) {
+    if (!(wts[i] > 0)) continue;
+    const j = jids[i];
     if (!Number.isInteger(j) || j < 0 || j >= jc) {
-      throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} is out of range [0, ${jc - 1}] for mesh ${meshEntry.id ?? '?'} (jointCount=${jc}).`);
+      throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} is out of range [0, ${jc - 1}] for mesh ${id} (jointCount=${jc}).`);
     }
   }
 }
 
 /** Pack CSR variable-weight skin data into ONE GPU buffer: `[offsets[0..vc], (jointId, weightBits) * N]`. */
 export function ensureCsrSkinBuffer(device, meshEntry, jointCount = 0) {
-  if (jointCount > 0) validateCsrJointIds(meshEntry, jointCount);
+  validateCsrJointIds(meshEntry, jointCount);
   if (meshEntry._csrSkinBuf && meshEntry._csrSkinDev === device) {
     return { buffer: meshEntry._csrSkinBuf, dataWordOff: meshEntry._csrSkinDataWordOff };
   }

@@ -12,7 +12,7 @@ export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture met
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   ...TEXTURE_SLOTS,
-  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness clearcoatMode geometricAA emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
@@ -192,12 +192,11 @@ export function normalizeMaterial(desc = {}, report = null) {
     opacity: layer === 'opaque' ? 1 : opacity,
     shadowCatcher: !!(m.shadowCatcher || layer === 'shadow-catcher'),
     color: base, transmission, texture,
+    clearcoatMode: pick('clearcoatMode', ['layered', 'additive'], 'layered'),
     lightmapTexCoord: (m.lightmapTexCoord ?? m.lightmapTexture?.texCoord) === 0 ? 0 : 1,
     triplanar: typeof m.triplanar === 'boolean' ? +m.triplanar : num('triplanar', 0),
     anisoMode: typeof m.anisoMode === 'number' ? num('anisoMode', 0, 0, 2) : code(m.anisoMode, ANISO_MODES, at('anisoMode')),
-    depthTest: m.depthTest !== false,
     depthWrite: typeof m.depthWrite === 'boolean' ? m.depthWrite : null,
-    colorWrite: m.colorWrite !== false,
     blending: m.blending == null ? (m.blend ? 'custom' : 'normal') : pick('blending', BLEND_MODES, 'normal'),
     blend: m.blend && typeof m.blend === 'object' ? { color: m.blend.color ?? null, alpha: m.blend.alpha ?? null } : null,
     wireframeWidth: num(m.wireframeWidth != null ? 'wireframeWidth' : 'wireframeLineWidth', 1.25, 0.25, 32),
@@ -215,6 +214,7 @@ export function normalizeMaterial(desc = {}, report = null) {
   for (const [k, d, nn] of [['iridescenceThicknessRange', [100, 400], true], ['uvScale', 1], ['uvOffset', 0], ['spriteCenter', 0.5]]) out[k] = pair(k, d, nn);
   for (const [k, d] of [['lightmapUvOffset', 0], ['lightmapUvScale', 1]]) out[k] = m[k] == null ? null : pair(k, d);
   for (const k of ['wrapS', 'wrapT']) out[k] = code(m[k] ?? m.baseColorTexture?.[k], WRAP_MODES, at(k));
+  for (const k of 'geometricAA depthTest colorWrite'.split(' ')) out[k] = m[k] !== false;
   for (const k of 'doubleSided unlit lightmapReplacesAmbient polygonOffset wireframe clipIntersection lineWorldUnits ssss'.split(' ')) out[k] = !!m[k];
   for (const [k, d, lo, hi] of [
     ['roughness', glass ? 0.06 : water ? 0.08 : 0.55], ['metallic', 0], ['clearcoat', 0], ['clearcoatRoughness', 0.08],

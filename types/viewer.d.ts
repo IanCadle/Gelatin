@@ -572,7 +572,7 @@ export interface ViewerHandle extends SceneEdits {
   setShadows(enabled: 'vsm' | Record<string, unknown>): Promise<unknown>;
   resetTAA(): void;
   /** Reset temporal history buffers (TAA/TAAU, pre-skin, and strand previous positions) globally or for one `id`. */
-  resetHistory(id?: string | number | null): void;
+  resetHistory(id?: string | number | null): boolean;
   /** Compact oversized GPU geometry slabs & external texture atlases after removals to reclaim peak VRAM. */
   compactMemory(opts?: { force?: boolean } | null): { compacted: boolean; freedBytes: number; freedMB: number };
   /** Add a GPU hair/fur/fiber strand system (WebGPU; resolves `null` on fallback backends). */
@@ -589,6 +589,8 @@ export interface ViewerHandle extends SceneEdits {
   remove(ref: string | number): boolean;
   /** In-place GPU sub-buffer update for a scatter layer (`0` buffer reallocations; `GPURenderBundle` stays valid). */
   updateScatter(id: string | number, packedSubArray: ArrayBuffer | ArrayBufferView, recordOffset?: number): boolean;
+  /** Stream vertex attribute patches in place (`cpuSkinned: true` skips GPU skinning on pre-deformed vertices). */
+  updateMeshVertices(ref: string | number | MeshData, patch: MeshVertexPatch, opts?: UpdateMeshVerticesOptions & { cpuSkinned?: boolean }): boolean;
   /** Bind or hot-swap external 2D/3D/cube `GPUTextureView`s in `@group(2)` for a `defineMaterial({ textures })` material. */
   setMaterialTextures(ref: string | number, viewsMap: Record<string, MaterialExternalTextureBinding>): boolean;
   setLights(lights: readonly LightDesc[]): void;
@@ -858,6 +860,8 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   setCameraLayerMask(layerMask: number): number;
   getCameraLayerMask(): number;
   setSelection(ids: readonly (string | number)[] | null, opts?: Record<string, unknown> | null): boolean;
+  updateMeshVertices(ref: string | number | MeshData, patch: MeshVertexPatch, opts?: UpdateMeshVerticesOptions & { cpuSkinned?: boolean }): boolean;
+  setMaterialTextures(ref: string | number, viewsMap: Record<string, MaterialExternalTextureBinding | ExternalTextureSource | null>): boolean;
   updateTexture(target?: unknown, slot?: string): boolean;
   resize(width: number, height: number, dpr?: number): void;
   render(camera: RenderCameraInput, timeSec?: number, opts?: { viewport?: readonly [number, number, number, number]; clear?: boolean }): boolean;

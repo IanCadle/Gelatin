@@ -1,25 +1,35 @@
 // @gelatin/engine/gpu/ssss — Lazy Stencil-Masked Skin-Only Depth-Equal Jimenez (2015) Separable SSS
 // Zero bytes in eager @gelatin/engine/gpu boot bundle; zero passes, zero VRAM, & zero opaque-pipeline changes when `ssss` is off!
-// Architecture (`#714`):
-//   1. `hdr-opaque` runs unchanged (1 color target, intact GPURenderBundles), writing `stencil = 1` on `ssss: true` skin meshes.
-//   2. Pass 1 (`ssss-diffuse-prepass`): skin-only `depthCompare: 'equal'` (1x) / `'greater-equal'` (MSAA) pass outputs
-//      diffuse irradiance `D = max(total - specular, 0)` into `rt.ssssDiff` (`rgba16float`, `.a = 1` on skin, `0` elsewhere).
-//   3. Pass 2 (`ssss-blur-h`): 9-tap Jimenez bilateral depth + skin-mask horizontal blur (`stencil == 1`, `rt.ssssDiff -> rt.ssssTmp`).
-//   4. Pass 3 (`ssss-blur-v-composite`): 9-tap vertical blur + additive delta `(blur(D) - D) * strength` onto `rt.h` (`stencil == 1`),
-//      yielding `rt.h = mix(D, blur(D), strength) + S` with crisp unblurred specular `S` and 0 writes to `stencil == 0` pixels!
+// Architecture (`#714` + Wave 1 GE-047/048/049):
+//   1. `hdr-opaque` runs unchanged (1 color target, intact GPURenderBundles).
+//   2. Under MSAA (>1x): Pass 0 (`ssss-msaa-stencil-mark`) writes hardware-exact `depthCompare: 'equal'` `stencil = 1`
+//      on visible skin samples directly in the MSAA depth-stencil buffer, then resolves bit 0 into 1x `rt.tdv`,
+//      guaranteeing occluded skin behind foreground geometry can never bleed through under MSAA.
+//   3. Pass 1 (`ssss-diffuse-prepass`): skin-only pass (`depthCompare: 'equal'` at 1x writing `stencil = 1`, or
+//      `stencilCompare: 'equal'` + `depthCompare: 'greater-equal'` at MSAA against the resolved MSAA skin stencil)
+//      outputs diffuse irradiance `D = max(total - specular, 0)` into `rt.ssssDiff` (`rgba16float`) and additive
+//      thin-tissue backlit transmission (using vertex `thickness` / material `sss` & `absorption`) into `rt.h`.
+//      `rt.ssssDiff.a` bit-exact `f16` encoding (`[0..2017] <= 2048`):
+//        - `0.0`: non-skin background (`stencil == 0`)
+//        - `1.0`: skin pixel with zero scatter (`fo.sss == 0`, `ssssRadius == 0`, or `ssssStrength == 0`; razor-sharp)
+//        - `2.0 + rQ * 32.0 + sQ`: `rQ in [0..62]` (6-bit log2 per-material × per-pixel radius in `[0.0005m..0.50m]`),
+//          `sQ in [1..31]` (5-bit per-material × per-pixel strength in `[1/31..1.0]`).
+//   4. Pass 2 (`ssss-blur-h`): 9-tap Jimenez depth + view-normal bilateral horizontal blur (`stencil == 1`, `rt.ssssDiff -> rt.ssssTmp`).
+//   5. Pass 3 (`ssss-blur-v-composite`): 9-tap vertical blur + signed additive delta `(blur(D) - D) * matStrength` onto `rt.h` (`stencil == 1`).
 import { traitBits, traitConstants } from './pbr-include.mjs';
-import { VB_PRESKIN } from './pre-skin.mjs';
+import { patchPreSkinVertexScalarWgsl, VB_PRESKIN, VB_PRESKIN_SCALAR } from './pre-skin.mjs';
 
 const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
 const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 const SKIN_TO_BASE = { pSO: 'pO', pSOCW: 'pOCW', pSC: 'pC', pSD: 'pD', pSCCW: 'pCCW', pSDCW: 'pDCW' };
 
-const SSSS_DECL = 'var<private> g4_spAcc:vec3f;var<private> g4_lastSp:vec3f;';
+const SSSS_DECL = 'struct G4SsssOut{@location(0)diff:vec4f,@location(1)back:vec4f};var<private> g4_spAcc:vec3f;var<private> g4_lastSp:vec3f;var<private> g4_thinBack:vec3f;';
 
-// Shared 9-tap Jimenez (2015) normalized RGB separable skin diffusion kernel (bilateral depth + `.a >= 0.5` skin mask)
+// Shared 9-tap Jimenez (2015) normalized RGB separable skin diffusion kernel with per-material radius/strength decoding
+// and depth + reconstructed view-normal bilateral edge stopping (0 extra MRT targets, 100% baseline WebGPU 1.0!).
 const SSSS_COMMON_WGSL = `struct SsssParams{
-  dirRadius:vec4f,  // xy = blur axis (1,0) or (0,1), z = worldRadius (m), w = strength
+  dirRadius:vec4f,  // xy = blur axis (1,0) or (0,1), z = maxWorldRadius (m), w = maxStrength
   projParams:vec4f, // x = near, y = far, z = invTanHalfFov, w = aspect
   vpParams:vec4f,   // x = drsScaleX, y = drsScaleY, z = depthFalloff, w = 0
 };
@@ -37,6 +47,32 @@ fn linDepth(z:f32)->f32{
   let n=u_ssss.projParams.x;let fa=u_ssss.projParams.y;
   return (fa*n)/max(n+z*(fa-n),1e-6);
 }
+fn viewPosAt(uv:vec2f,d:f32)->vec3f{
+  let vUv=uv/max(u_ssss.vpParams.xy,vec2f(1e-4));
+  let ndc=vec2f(vUv.x*2.0-1.0,1.0-vUv.y*2.0);
+  let th=1.0/max(u_ssss.projParams.z,1e-4);
+  return vec3f(ndc.x*u_ssss.projParams.w*th*d,ndc.y*th*d,-d);
+}
+fn depthNormalAt(px:vec2i,dim:vec2f)->vec3f{
+  let mx=vec2i(dim)-vec2i(1);
+  let pC=clamp(px,vec2i(0),mx);
+  let pR=clamp(px+vec2i(1,0),vec2i(0),mx);
+  let pD=clamp(px+vec2i(0,1),vec2i(0),mx);
+  let invD=vec2f(1.0)/max(dim,vec2f(1.0));
+  let vC=viewPosAt((vec2f(pC)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pC,0)));
+  let vR=viewPosAt((vec2f(pR)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pR,0)));
+  let vD=viewPosAt((vec2f(pD)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pD,0)));
+  let c=cross(vD-vC,vR-vC);
+  let l2=dot(c,c);
+  return select(vec3f(0.0,0.0,1.0),c*inverseSqrt(max(l2,1e-12)),l2>1e-12);
+}
+fn decodeSsss(a:f32)->vec2f{
+  if(a<1.5){return vec2f(0.0,0.0);}
+  let code=u32(round(a))-2u;
+  let rQ=min(code>>5u,62u);
+  let sQ=code&31u;
+  return vec2f(0.0005*exp2(f32(rQ)*0.160738456),f32(sQ)*(1.0/31.0));
+}
 const OFF4=array<f32,4>(0.12,0.30,0.62,1.00);
 const W0=vec3f(0.233,0.455,0.649);
 const W4=array<vec3f,4>(
@@ -46,17 +82,22 @@ const W4=array<vec3f,4>(
   vec3f(0.1495,0.0025,0.0),
 );
 fn evalJimenez(uv:vec2f)->vec4f{
-  let c0=textureSampleLevel(srcTex,ssssSmp,uv,0.0);
-  if(c0.a<0.5){return c0;}
-  let radScale=clamp(c0.a-1.0,0.0,4.0);
-  if(radScale<=0.001){return c0;}
   let dim=vec2f(textureDimensions(depthTex));
   let px0=vec2i(clamp(uv*dim,vec2f(0.0),dim-vec2f(1.0)));
   let d0=linDepth(textureLoad(depthTex,px0,0));
-  let radius=u_ssss.dirRadius.z*radScale;
+  let vp0=viewPosAt(uv,d0);
+  let nRaw=cross(dpdy(vp0),dpdx(vp0));
+  let nLen2=dot(nRaw,nRaw);
+  let hasN0=nLen2>1e-12;
+  let n0=select(vec3f(0.0,0.0,1.0),nRaw*inverseSqrt(max(nLen2,1e-12)),hasN0);
+  let c0=textureLoad(srcTex,px0,0);
+  if(c0.a<1.5){return c0;}
+  let dec=decodeSsss(c0.a);
+  let radius=dec.x;
+  if(radius<=1e-5||dec.y<=1e-4){return c0;}
   let uvRad=clamp((radius*u_ssss.projParams.z)/max(d0,0.08),0.001,0.055);
   let stepUv=u_ssss.dirRadius.xy*vec2f(uvRad/max(u_ssss.projParams.w,0.1),uvRad)*u_ssss.vpParams.xy;
-  let falloff=u_ssss.vpParams.z;
+  let falloff=1.0/max(radius*radius*9.0,1e-4);
   var sum=c0.rgb*W0;
   var wSum=W0;
   let uvMax=u_ssss.vpParams.xy-vec2f(0.5)/max(dim,vec2f(1.0));
@@ -65,14 +106,18 @@ fn evalJimenez(uv:vec2f)->vec4f{
     let wk=W4[k];
     for(var s=-1;s<=1;s=s+2){
       let suv=clamp(uv+o*f32(s),vec2f(0.0),uvMax);
-      let sc=textureSampleLevel(srcTex,ssssSmp,suv,0.0);
-      if(sc.a>=1.001){
-        let spx=vec2i(clamp(suv*dim,vec2f(0.0),dim-vec2f(1.0)));
+      let spx=vec2i(clamp(suv*dim,vec2f(0.0),dim-vec2f(1.0)));
+      let sLoad=textureLoad(srcTex,spx,0);
+      if(sLoad.a>=1.5){
+        let sLin=textureSampleLevel(srcTex,ssssSmp,suv,0.0);
+        let sRgb=select(sLoad.rgb,sLin.rgb,abs(sLin.a-sLoad.a)<1.0);
         let ds=linDepth(textureLoad(depthTex,spx,0));
         let dz=abs(d0-ds);
-        let bw=exp(-dz*dz*falloff);
-        let tw=wk*bw;
-        sum+=sc.rgb*tw;
+        let bwD=exp(-dz*dz*falloff);
+        let ns=depthNormalAt(spx,dim);
+        let bwN=select(1.0,smoothstep(0.15,0.85,max(dot(n0,ns),0.0)),hasN0);
+        let tw=wk*(bwD*bwN);
+        sum+=sRgb*tw;
         wSum+=tw;
       }else{
         sum+=c0.rgb*wk;
@@ -89,13 +134,14 @@ export const SSSS_BLUR_WGSL = `${SSSS_COMMON_WGSL}
 }
 @fragment fn fs_ssss_blur_v_comp(i:VsOut)->@location(0)vec4f{
   let uv=i.uv*u_ssss.vpParams.xy;
-  let orig=textureSampleLevel(origTex,ssssSmp,uv,0.0);
-  if(orig.a<0.5){return vec4f(0.0);}
-  let radScale=clamp(orig.a-1.0,0.0,4.0);
-  if(radScale<=0.001){return vec4f(0.0);}
   let blurred=evalJimenez(uv).rgb;
-  let strength=clamp(u_ssss.dirRadius.w*min(radScale,1.0),0.0,1.0);
-  return vec4f((blurred-orig.rgb)*strength,0.0);
+  let dim=vec2f(textureDimensions(depthTex));
+  let px0=vec2i(clamp(uv*dim,vec2f(0.0),dim-vec2f(1.0)));
+  let orig=textureLoad(origTex,px0,0);
+  if(orig.a<1.5){return vec4f(0.0);}
+  let dec=decodeSsss(orig.a);
+  if(dec.x<=1e-5||dec.y<=1e-4){return vec4f(0.0);}
+  return vec4f((blurred-orig.rgb)*dec.y,0.0);
 }`;
 
 /**
@@ -107,40 +153,44 @@ export function injectSsssDiffWgsl(code) {
   let out = code;
   out = out.replace('fn evalBoxes(', `${SSSS_DECL}\nfn evalBoxes(`);
   out = out.replace(
-    'sm+=(bs*(1.0-fc)+vec3f(cSp))*bc[i].rgb*pw;}return sm;}',
-    'sm+=(bs*(1.0-fc)+vec3f(cSp))*bc[i].rgb*pw;g4_spAcc+=(sp*(1.0-fc)+vec3f(cSp))*bc[i].rgb*pw;}return sm;}',
+    'sm+=(bs*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
+    'sm+=(bs*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;g4_spAcc+=(sp*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
   );
   out = out.replace(
     'var o=vec3f(0.0);let nl=max(nlRaw,0.0);',
     'var o=vec3f(0.0);var oSp=vec3f(0.0);let nl=max(nlRaw,0.0);',
   );
   out = out.replace(
-    'var ly=((vec3f(1.0)-F)*bp.dA+sp)*nl;',
-    'var ly=((vec3f(1.0)-F)*bp.dA+sp)*nl;var spL=sp*nl;',
+    'var ly=((vec3f(1.0)-F)*bp.dA*g4_m.y+sp*g4_m.z)*nl;',
+    'var ly=((vec3f(1.0)-F)*bp.dA*g4_m.y+sp*g4_m.z)*nl;var spL=sp*g4_m.z*nl;',
   );
   out = out.replace(
-    'if(G4_KHR_EXT&&bp.shM>0.001){ly=ly*(1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR)))+bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl);}',
-    'if(G4_KHR_EXT&&bp.shM>0.001){let sAtt=1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR));let sTerm=bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl);ly=ly*sAtt+sTerm;spL=spL*sAtt+sTerm;}',
+    'if(G4_KHR_EXT&&bp.shM>0.001){ly=ly*(1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR)))+bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);}',
+    'if(G4_KHR_EXT&&bp.shM>0.001){let sAtt=1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR));let sTerm=bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);ly=ly*sAtt+sTerm;spL=spL*sAtt+sTerm;}',
   );
   out = out.replace(
-    'if((G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001){ly=ly*(1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR)))+bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl);}',
-    'if((G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001){let sAtt=1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR));let sTerm=bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl);ly=ly*sAtt+sTerm;spL=spL*sAtt+sTerm;}',
+    'if((G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001){ly=ly*(1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR)))+bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);}',
+    'if((G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001){let sAtt=1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR));let sTerm=bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);ly=ly*sAtt+sTerm;spL=spL*sAtt+sTerm;}',
   );
   out = out.replace(
-    'if(G4_COAT&&bp.cc>0.005){let fc=(0.04+0.96*x5)*bp.cc;ly=ly*(1.0-fc)+vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl);}o+=ly;}',
-    'if(G4_COAT&&bp.cc>0.005){let fc=(0.04+0.96*x5)*bp.cc;let cTerm=vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl);ly=ly*(1.0-fc)+cTerm;spL=spL*(1.0-fc)+cTerm;}o+=ly;oSp+=spL;}',
+    'if(G4_COAT&&bp.cc>0.005){let fc=fSch(vh,vec3f(0.04)).r*bp.cc;ly=ly*(1.0-fc*g4_m.x)+vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl*g4_m.z);}o+=ly;}',
+    'if(G4_COAT&&bp.cc>0.005){let fc=fSch(vh,vec3f(0.04)).r*bp.cc;let cTerm=vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl*g4_m.z);ly=ly*(1.0-fc*g4_m.x)+cTerm;spL=spL*(1.0-fc*g4_m.x)+cTerm;}o+=ly;oSp+=spL;}',
   );
   out = out.replace(
-    'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt));}return o;}',
-    'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt));}g4_lastSp=oSp;return o;}',
+    'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}return o;}',
+    'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}g4_lastSp=oSp;return o;}',
   );
   out = out.replace(
-    'if(true&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt));}return o;}',
-    'if(true&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt));}g4_lastSp=oSp;return o;}',
+    'if(true&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}return o;}',
+    'if(true&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}g4_lastSp=oSp;return o;}',
   );
   out = out.replace(
     'return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*at);}',
     'let liIrr=lt.colorPower.rgb*at;let brOut=evalBrdfFast(N,T,B,V,L,dot(N,L),bp);g4_spAcc+=g4_lastSp*liIrr;return brOut*liIrr;}',
+  );
+  out = out.replace(
+    'return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*em.rgb*at);}',
+    'let liIrr=lt.colorPower.rgb*em.rgb*at;let brOut=evalBrdfFast(N,T,B,V,L,dot(N,L),bp);g4_spAcc+=g4_lastSp*liIrr;return brOut*liIrr;}',
   );
   out = out.replace(
     'return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*at*cM);}',
@@ -148,7 +198,7 @@ export function injectSsssDiffWgsl(code) {
   );
   out = out.replace(
     'let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
-    'g4_spAcc=vec3f(0.0);g4_lastSp=vec3f(0.0);let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
+    'g4_spAcc=vec3f(0.0);g4_lastSp=vec3f(0.0);g4_thinBack=vec3f(0.0);let wp=i.worldPos;var al=alIn;var rg=clamp(rgIn,0.03,0.98);var cc=ccIn;var cr=crIn;',
   );
   out = out.replace(
     'var dR=evalBrdfFast(N,T,B,V,sd,dot(N,sd),bp)*(u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh));',
@@ -159,27 +209,34 @@ export function injectSsssDiffWgsl(code) {
     'let sIrr=u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sh*sunEx);var dR=evalBrdfFast(N,T,B,V,sd,dot(N,sd),bp)*sIrr;g4_spAcc+=g4_lastSp*sIrr;',
   );
   out = out.replace(
-    'indRd+=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*fE*aSo;',
-    'let iSp0=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*fE*aSo;indRd+=iSp0;g4_spAcc+=iSp0;',
+    'indRd+=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*(fE*aSo*g4_m.z);',
+    'let iSp0=envSp(R,rg,clamp(rg*rg*1.15,0.0,1.0),uE)*(fE*aSo*g4_m.z);indRd+=iSp0;g4_spAcc+=iSp0;',
   );
   out = out.replace(
-    'if(G4_KHR_EXT&&shM>0.001){let ev=eSh(nv,shR);indRd=indRd*(1.0-shM*ev)+shC*ev*envSp(R,max(shR,0.5),0.85,uE)*aSo;}',
-    'if(G4_KHR_EXT&&shM>0.001){let ev=eSh(nv,shR);let iSh=shC*ev*envSp(R,max(shR,0.5),0.85,uE)*aSo;indRd=indRd*(1.0-shM*ev)+iSh;g4_spAcc=g4_spAcc*(1.0-shM*ev)+iSh;}',
+    'if(G4_KHR_EXT&&shM>0.001){let ev=eSh(nv,shR);indRd=indRd*(1.0-shM*ev)+shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);}',
+    'if(G4_KHR_EXT&&shM>0.001){let ev=eSh(nv,shR);let iSh=shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);indRd=indRd*(1.0-shM*ev)+iSh;g4_spAcc=g4_spAcc*(1.0-shM*ev)+iSh;}',
   );
   out = out.replace(
-    'if((G4_KHR_EXT||g4_fShOn)&&shM>0.001){let ev=eSh(nv,shR);indRd=indRd*(1.0-shM*ev)+shC*ev*envSp(R,max(shR,0.5),0.85,uE)*aSo;}',
-    'if((G4_KHR_EXT||g4_fShOn)&&shM>0.001){let ev=eSh(nv,shR);let iSh=shC*ev*envSp(R,max(shR,0.5),0.85,uE)*aSo;indRd=indRd*(1.0-shM*ev)+iSh;g4_spAcc=g4_spAcc*(1.0-shM*ev)+iSh;}',
+    'if((G4_KHR_EXT||g4_fShOn)&&shM>0.001){let ev=eSh(nv,shR);indRd=indRd*(1.0-shM*ev)+shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);}',
+    'if((G4_KHR_EXT||g4_fShOn)&&shM>0.001){let ev=eSh(nv,shR);let iSh=shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);indRd=indRd*(1.0-shM*ev)+iSh;g4_spAcc=g4_spAcc*(1.0-shM*ev)+iSh;}',
   );
   out = out.replace(
-    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc;indRd*=(1.0-ccF);let cb=envBrdfAB(cr,nv);indRd+=envSp(reflect(-V,N),cr,cr*cr,uE)*((vec3f(0.04)*cb.x+vec3f(cb.y))*(vec3f(1.0)+vec3f(0.04)*(1.0/max(cb.x+cb.y,0.05)-1.0)))*(cc*aSo);}',
-    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let cb=envBrdfAB(cr,nv);let iCc=envSp(reflect(-V,N),cr,cr*cr,uE)*((vec3f(0.04)*cb.x+vec3f(cb.y))*(vec3f(1.0)+vec3f(0.04)*(1.0/max(cb.x+cb.y,0.05)-1.0)))*(cc*aSo);indRd+=iCc;g4_spAcc+=iCc;}',
+    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF);let cb=envBrdfAB(cr,nv);indRd+=envSp(reflect(-V,N),cr,cr*cr,uE)*((0.04*cb.x+cb.y)*(1.0+0.04*(1.0/max(cb.x+cb.y,0.05)-1.0))*cc*aSo*g4_m.z);}',
+    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let cb=envBrdfAB(cr,nv);let iCc=envSp(reflect(-V,N),cr,cr*cr,uE)*((0.04*cb.x+cb.y)*(1.0+0.04*(1.0/max(cb.x+cb.y,0.05)-1.0))*cc*aSo*g4_m.z);indRd+=iCc;g4_spAcc+=iCc;}',
   );
   const hasFieldSss = code.includes('fo.sss');
-  const alphaExpr = hasFieldSss ? '1.0+clamp(ss,0.0,4.0)' : '1.0+select(1.0,clamp(ss,0.0,4.0),ss>0.001)';
+  const sssScaleExpr = hasFieldSss ? 'clamp(ss,0.0,4.0)' : 'select(1.0,clamp(ss,0.0,4.0),ss>0.001)';
+  const packAndBack = `let ssssEb=i.materialId*14u;var matSsss=vec2f(0.015,1.0);if(ssssEb+5u<arrayLength(&matExt)){matSsss=matExt[ssssEb+5u].zw;}let sssScale=${sssScaleExpr};let effRad=max(matSsss.x,0.0)*sssScale;let effStr=clamp(matSsss.y,0.0,1.0)*min(sssScale,1.0);var packA=1.0;if(effRad>1e-5&&effStr>1e-4){let rT=clamp(log2(clamp(effRad,0.0005,0.5)*2000.0)*0.10034333,0.0,1.0);packA=2.0+f32(u32(round(rT*62.0))*32u+clamp(u32(round(effStr*31.0)),1u,31u));}let vTh=clamp(i.attr.w,0.02,1.0);let matTh=select(1.0,max(m.optics.y,0.02),m.optics.y>0.001);let effTh=vTh*matTh;let thinMask=clamp((1.0-effTh)*1.35,0.0,1.0);if(thinMask>0.001&&effStr>1e-4){let backL=safeNormalize(sd+N*0.35,sd);let backPhase=pow(clamp(dot(V,-backL),0.0,1.0),3.0)*0.85+max(dot(-N,sd),0.0)*0.25;let sigT=select(vec3f(0.55,2.6,4.2),max(m.absorptionSss.rgb,vec3f(0.05)),dot(m.absorptionSss.rgb,m.absorptionSss.rgb)>0.001);let transRgb=exp(-sigT*max(effTh*2.5,0.05));g4_thinBack=al*(1.0-mt)*transRgb*(backPhase*thinMask*effStr*INV_PI)*(u_frame.sunColorAmb.rgb*u_frame.sunDirPower.w);}let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),packA);}`;
   out = out.replace(
     'return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
-    `let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),${alphaExpr});}`,
+    packAndBack,
   );
+  out = out
+    .replace('@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,false);}', '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4SsssOut{return G4SsssOut(evalPbrCore(i,ff,false,false),vec4f(g4_thinBack,0.0));}')
+    .replace('@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,true);}', '@fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4SsssOut{return G4SsssOut(evalPbrCore(i,ff,false,true),vec4f(g4_thinBack,0.0));}')
+    .replace('@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true,false);}', '@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4SsssOut{return G4SsssOut(evalPbrCore(i,ff,true,false),vec4f(g4_thinBack,0.0));}')
+    .replace('@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}', '@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4SsssOut{return G4SsssOut(evalCfCore(i,ff,false),vec4f(g4_thinBack,0.0));}')
+    .replace('@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,true);}', '@fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->G4SsssOut{return G4SsssOut(evalCfCore(i,ff,true),vec4f(g4_thinBack,0.0));}');
   return out;
 }
 
@@ -245,14 +302,12 @@ export class SsssPass {
     this._fH = new Float32Array(12);
     this._fV = new Float32Array(12);
     this._diffPipes = new Map();
+    this._msaaMaskPipes = new Map();
     this._pipesRef = null;
     this.executions = 0;
   }
 
-  /** Build/cache a 1x skin-only diffuse-irradiance pipeline (`depthCompare: equal` at 1x, `greater-equal` for resolved MSAA). */
-  getDiffPipe(pipes, pipeKey, look, usePreSkin, depthCmp) {
-    if (!pipes) return null;
-    if (pipes !== this._pipesRef) { this._pipesRef = pipes; this._diffPipes.clear(); }
+  _resolveBaseKey(pipes, pipeKey, look, usePreSkin) {
     let baseKey = pipeKey;
     if (usePreSkin) {
       baseKey = SKIN_TO_BASE[pipeKey] ?? null;
@@ -263,47 +318,119 @@ export class SsssPass {
         if (meshOwn) baseKey = meshOwn.name(variant);
       }
     }
+    return baseKey;
+  }
+
+  /** Build/cache an MSAA depth-equal (`depthCompare: 'equal'`) stencil-mark pipeline (`targets: []`, zero color writes!). */
+  getMsaaMaskPipe(pipes, pipeKey, look, usePreSkin, msaa) {
+    if (!pipes) return null;
+    if (pipes !== this._pipesRef) { this._pipesRef = pipes; this._diffPipes.clear(); this._msaaMaskPipes.clear(); }
+    const baseKey = this._resolveBaseKey(pipes, pipeKey, look, usePreSkin);
     if (!baseKey) return null;
     const fn = pipes.described[baseKey];
     if (!fn) { pipes.start([baseKey]); return null; }
     const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
-    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}:${+Boolean(pipes._sunVisActive)}`;
+    const key = `${baseKey}:${eff}:${+usePreSkin}:${msaa}:${+Boolean(pipes._sunVisActive)}`;
+    let p = this._msaaMaskPipes.get(key);
+    if (p) return p;
+
+    const base = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const ep = base.fragment?.entryPoint;
+    const isCutout = ep === 'fs_pbr_cutout';
+    const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
+    const canTrim = isCutout && eff >= 0 && TRIM_FS_RE.test(ep);
+    const fragConst = canTrim ? traitConstants(eff) : base.fragment?.constants;
+    const stWrite = { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
+    const desc = {
+      ...base,
+      label: `ssss-msaa-mask:${baseKey}`,
+      vertex: {
+        ...base.vertex,
+        ...(usePreSkin ? { buffers: VB_PRESKIN } : null),
+        ...(vertConst ? { constants: vertConst } : null),
+      },
+      depthStencil: {
+        format: 'depth24plus-stencil8',
+        depthWriteEnabled: false,
+        depthCompare: 'equal',
+        stencilFront: stWrite,
+        stencilBack: stWrite,
+        stencilReadMask: 0xff,
+        stencilWriteMask: 1,
+      },
+      multisample: { count: msaa },
+    };
+    if (isCutout && base.fragment) {
+      desc.fragment = { ...base.fragment, targets: [], ...(fragConst ? { constants: fragConst } : null) };
+    } else {
+      delete desc.fragment;
+    }
+    p = this.device.createRenderPipeline(desc);
+    this._msaaMaskPipes.set(key, p);
+    return p;
+  }
+
+  /** Build/cache a 1x skin-only diffuse-irradiance + thin-tissue backlit pipeline (`depthCompare: equal` at 1x, `stencilCompare: equal` + `greater-equal` at MSAA). */
+  getDiffPipe(pipes, pipeKey, look, usePreSkin, depthCmp, stencilTestOnly = false) {
+    if (!pipes) return null;
+    if (pipes !== this._pipesRef) { this._pipesRef = pipes; this._diffPipes.clear(); this._msaaMaskPipes.clear(); }
+    const baseKey = this._resolveBaseKey(pipes, pipeKey, look, usePreSkin);
+    if (!baseKey) return null;
+    const fn = pipes.described[baseKey];
+    if (!fn) { pipes.start([baseKey]); return null; }
+    const eff = pipes._effTraits ? pipes._effTraits(baseKey, pipes.traits) : pipes.traits;
+    const key = `${baseKey}:${eff}:${+usePreSkin}:${depthCmp}:${+stencilTestOnly}:${+Boolean(pipes._sunVisActive)}`;
     let p = this._diffPipes.get(key);
     if (p) return p;
 
     const base = pipes._desc ? pipes._desc(fn, eff) : fn();
     const rawCode = base._code ?? base.fragment?.module?.code ?? fn.code;
     if (!rawCode) return null;
-    const diffCode = injectSsssDiffWgsl(rawCode);
+    const vsPatched = usePreSkin ? patchPreSkinVertexScalarWgsl(rawCode) : null;
+    const diffCode = injectSsssDiffWgsl(vsPatched ?? rawCode);
     const mod = pipes._mod(diffCode);
     const ep = base.fragment?.entryPoint;
     const canTrim = eff >= 0 && ep && TRIM_FS_RE.test(ep);
     const vertConst = /^vs_pbr/.test(base.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
     const fragConst = canTrim ? traitConstants(eff) : base.fragment?.constants;
-    const stWrite = { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
+    const stFace = stencilTestOnly
+      ? { compare: 'equal', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' }
+      : { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'replace' };
+    const targets = diffCode.includes('->G4SsssOut{')
+      ? [
+          { format: 'rgba16float' },
+          {
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+            },
+          },
+        ]
+      : [{ format: 'rgba16float' }];
     p = this.device.createRenderPipeline({
       ...base,
       label: `ssss-diff:${baseKey}`,
       vertex: {
         ...base.vertex,
         module: mod,
-        ...(usePreSkin ? { buffers: VB_PRESKIN } : null),
+        ...(usePreSkin ? { buffers: vsPatched ? VB_PRESKIN_SCALAR : VB_PRESKIN } : null),
         ...(vertConst ? { constants: vertConst } : null),
       },
       fragment: {
         ...base.fragment,
         module: mod,
-        targets: [{ format: 'rgba16float' }],
+        targets,
         ...(fragConst ? { constants: fragConst } : null),
       },
       depthStencil: {
         format: 'depth24plus-stencil8',
         depthWriteEnabled: false,
         depthCompare: depthCmp,
-        stencilFront: stWrite,
-        stencilBack: stWrite,
-        stencilReadMask: 0xff,
-        stencilWriteMask: 1,
+        stencilFront: stFace,
+        stencilBack: stFace,
+        stencilReadMask: stencilTestOnly ? 1 : 0xff,
+        stencilWriteMask: stencilTestOnly ? 0 : 1,
       },
       multisample: { count: 1 },
     });
@@ -311,26 +438,99 @@ export class SsssPass {
     return p;
   }
 
-  /** Run skin-only diffuse prepass (`depthCompare: equal`) -> H blur -> V blur + additive delta composite onto `rt.h` (`stencil == 1`). */
-  execute(enc, r, { colorView, diffView, tmpView, depthView, stencilDepthView, width, height, drsW, drsH, msaa = 1, layerMask = 1 }) {
-    const w = r._world, lists = w?.lists, pipes = r._pipes, bg = r._bg;
-    if (!colorView || !diffView || !tmpView || !depthView || !stencilDepthView || !lists?.main?.length || !pipes) return 0;
-
-    // Collect only visible opaque skin items matching layerMask
-    const skinItems = [];
-    let radius = 0.015, strength = 0;
+  _collectSkinItems(w, layerMask) {
+    const lists = w?.lists, skinItems = [];
+    if (!lists?.main?.length) return skinItems;
     const filterL = Boolean(w.hasCustomLayers || layerMask !== 1);
     for (let i = 0; i < lists.main.length; i++) {
       const it = lists.main[i];
       if (!it.n || (filterL && (((it.layerMask ?? 1) & layerMask) === 0))) continue;
       if (it.n === 1 && it.r?.visible === false) continue;
-      const look = it.r?.material?.look;
-      if (!look?.ssss) continue;
+      if (!it.r?.material?.look?.ssss) continue;
       skinItems.push(it);
+    }
+    return skinItems;
+  }
+
+  _drawSkinList(pass, r, skinItems, getPipe) {
+    const w = r._world, bg = r._bg, pipes = r._pipes;
+    const preSkin = r._preSkinActive ? r._preSkin : null;
+    const g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
+    pass.setBindGroup(0, bg.mainScene);
+    pass.setStencilReference(1);
+    let calls = 0;
+    for (let i = 0; i < skinItems.length; i++) {
+      const it = skinItems[i], look = it.r?.material?.look;
+      const usePs = Boolean(preSkin?.outCur && it.sk);
+      const pipe = getPipe(it, look, usePs);
+      if (!pipe) continue;
+      const fmt = it.mesh.indexFormat ?? 'uint32';
+      pass.setIndexBuffer(fmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, fmt);
+      pass.setPipeline(pipe);
+      if (it.uniforms) pass.setBindGroup(2, it.uniforms);
+      else if (g3Bg && bg.empty) pass.setBindGroup(2, bg.empty);
+      if (g3Bg) pass.setBindGroup(3, g3Bg);
+      if (usePs) {
+        pass.setBindGroup(1, bg.mi);
+        pass.setVertexBuffer(1, w.vertexBuffer, it.mesh.baseVertex * 48);
+        pass.setVertexBuffer(2, w.extraBuffer, it.mesh.baseVertex * 16);
+        const recs = it.r?.group && !it.r.group.single ? it.r.group.records : [it.r];
+        for (let k = 0; k < recs.length; k++) {
+          const rec = recs[k];
+          if (!rec || rec.visible === false || rec.slot < 0) continue;
+          const off = rec.preSkinOffset ?? rec.parent?.preSkinOffset;
+          if (off == null) continue;
+          pass.setVertexBuffer(0, preSkin.outCur, off * 48);
+          pass.drawIndexed(it.mesh.count, 1, it.mesh.firstIndex, 0, rec.slot);
+          calls++;
+        }
+      } else {
+        pass.setVertexBuffer(0, w.vertexBuffer);
+        if (it.sk) {
+          pass.setVertexBuffer(1, w.skinBuffer);
+          pass.setVertexBuffer(2, w.extraBuffer);
+          pass.setBindGroup(1, it.crowdSkin ? w.crowdSkinGroup : it.r.skinGroup);
+        } else {
+          pass.setVertexBuffer(1, w.extraBuffer);
+          pass.setBindGroup(1, bg.mi);
+        }
+        pass.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
+        calls++;
+      }
+    }
+    return calls;
+  }
+
+  /** MSAA-only Pass 0: write exact hardware `depthCompare: 'equal'` `stencil = 1` on visible MSAA skin samples before stencil resolve (GE-049). */
+  markMsaaStencil(enc, r, { msaaDepthStencilView, width, height, drsW, drsH, msaa = 4, layerMask = 1 }) {
+    const w = r._world, pipes = r._pipes;
+    if (!msaaDepthStencilView || msaa <= 1 || !w || !pipes) return 0;
+    const skinItems = this._collectSkinItems(w, layerMask);
+    if (!skinItems.length) return 0;
+    const mp = enc.beginRenderPass({
+      label: 'ssss-msaa-stencil-mark',
+      colorAttachments: [],
+      depthStencilAttachment: { view: msaaDepthStencilView, depthReadOnly: true, stencilLoadOp: 'load', stencilStoreOp: 'store' },
+    });
+    if (drsW < width || drsH < height) { mp.setViewport?.(0, 0, drsW, drsH, 0, 1); mp.setScissorRect?.(0, 0, drsW, drsH); }
+    const calls = this._drawSkinList(mp, r, skinItems, (it, look, usePs) => this.getMsaaMaskPipe(pipes, it.pipe, look, usePs, msaa));
+    mp.end();
+    return calls;
+  }
+
+  /** Run skin-only diffuse prepass + additive thin-tissue backlit -> H blur -> V blur + additive delta composite onto `rt.h` (`stencil == 1`). */
+  execute(enc, r, { colorView, diffView, tmpView, depthView, stencilDepthView, width, height, drsW, drsH, msaa = 1, layerMask = 1 }) {
+    const w = r._world, pipes = r._pipes;
+    if (!colorView || !diffView || !tmpView || !depthView || !stencilDepthView || !w || !pipes) return 0;
+
+    const skinItems = this._collectSkinItems(w, layerMask);
+    if (!skinItems.length) return 0;
+    let radius = 0.015, strength = 0;
+    for (let i = 0; i < skinItems.length; i++) {
+      const look = skinItems[i].r?.material?.look;
       if (look.ssssRadius > radius) radius = look.ssssRadius;
       if (look.ssssStrength > strength) strength = look.ssssStrength;
     }
-    if (!skinItems.length) return 0;
     if (strength <= 0) strength = 1.0;
 
     const near = r._fF[55] || 0.05;
@@ -350,62 +550,23 @@ export class SsssPass {
       if (drsW < width || drsH < height) { p.setViewport?.(0, 0, drsW, drsH, 0, 1); p.setScissorRect?.(0, 0, drsW, drsH); }
     };
 
-    // Pass 1: Skin-only depth-equal diffuse prepass -> rt.ssssDiff AND hardware-exact stencil=1 write (occluders fail depthCompare & stay stencil=0!)
-    const preSkin = r._preSkinActive ? r._preSkin : null;
-    const g3Bg = r._getGroup3Bg ? r._getGroup3Bg() : (bg.lightExt && (pipes.traits & LIGHT_EXT_BIT) ? bg.lightExt : null);
-    const depthCmp = msaa > 1 ? 'greater-equal' : 'equal';
+    // Pass 1: Skin-only diffuse prepass -> rt.ssssDiff + additive thin-tissue backlit -> rt.h
+    // At 1x: depthCompare='equal' writes stencil=1 on visible skin. At MSAA: stencilCompare='equal' against resolved MSAA depth-equal skin stencil!
+    const isMsaa = msaa > 1;
+    const depthCmp = isMsaa ? 'greater-equal' : 'equal';
     const keepUserSt = (r._opaqueStencilMask & ~1) !== 0;
     const dp = enc.beginRenderPass({
       label: 'ssss-diffuse-prepass',
-      colorAttachments: [{ view: diffView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
-      depthStencilAttachment: {
-        view: stencilDepthView, depthReadOnly: true,
-        stencilClearValue: 0, stencilLoadOp: keepUserSt ? 'load' : 'clear', stencilStoreOp: 'store',
-      },
+      colorAttachments: [
+        { view: diffView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: colorView, loadOp: 'load', storeOp: 'store' },
+      ],
+      depthStencilAttachment: isMsaa
+        ? { view: stencilDepthView, depthReadOnly: true, stencilReadOnly: true }
+        : { view: stencilDepthView, depthReadOnly: true, stencilClearValue: 0, stencilLoadOp: keepUserSt ? 'load' : 'clear', stencilStoreOp: 'store' },
     });
     applyVp(dp);
-    dp.setBindGroup(0, bg.mainScene);
-    dp.setStencilReference(1);
-    let calls = 0;
-    for (let i = 0; i < skinItems.length; i++) {
-      const it = skinItems[i], look = it.r?.material?.look;
-      const usePs = Boolean(preSkin?.outCur && it.sk);
-      const pipe = this.getDiffPipe(pipes, it.pipe, look, usePs, depthCmp);
-      if (!pipe) continue;
-      const fmt = it.mesh.indexFormat ?? 'uint32';
-      dp.setIndexBuffer(fmt === 'uint16' ? w.indexBuffer16 : w.indexBuffer, fmt);
-      dp.setPipeline(pipe);
-      if (it.uniforms) dp.setBindGroup(2, it.uniforms);
-      else if (g3Bg && bg.empty) dp.setBindGroup(2, bg.empty);
-      if (g3Bg) dp.setBindGroup(3, g3Bg);
-      if (usePs) {
-        dp.setBindGroup(1, bg.mi);
-        dp.setVertexBuffer(1, w.vertexBuffer, it.mesh.baseVertex * 48);
-        dp.setVertexBuffer(2, w.extraBuffer, it.mesh.baseVertex * 16);
-        const recs = it.r?.group && !it.r.group.single ? it.r.group.records : [it.r];
-        for (let k = 0; k < recs.length; k++) {
-          const rec = recs[k];
-          if (!rec || rec.visible === false || rec.slot < 0) continue;
-          const off = rec.preSkinOffset ?? rec.parent?.preSkinOffset;
-          if (off == null) continue;
-          dp.setVertexBuffer(0, preSkin.outCur, off * 48);
-          dp.drawIndexed(it.mesh.count, 1, it.mesh.firstIndex, 0, rec.slot);
-          calls++;
-        }
-      } else {
-        dp.setVertexBuffer(0, w.vertexBuffer);
-        if (it.sk) {
-          dp.setVertexBuffer(1, w.skinBuffer);
-          dp.setVertexBuffer(2, w.extraBuffer);
-          dp.setBindGroup(1, it.crowdSkin ? w.crowdSkinGroup : it.r.skinGroup);
-        } else {
-          dp.setVertexBuffer(1, w.extraBuffer);
-          dp.setBindGroup(1, bg.mi);
-        }
-        dp.drawIndexed(it.mesh.count, it.n, it.mesh.firstIndex, it.mesh.baseVertex, it.first);
-        calls++;
-      }
-    }
+    const calls = this._drawSkinList(dp, r, skinItems, (it, look, usePs) => this.getDiffPipe(pipes, it.pipe, look, usePs, depthCmp, isMsaa));
     dp.end();
     if (!calls) return 0;
 
@@ -464,6 +625,7 @@ export class SsssPass {
       try { b?.destroy(); } catch { /* gone */ }
     }
     this._diffPipes.clear();
+    this._msaaMaskPipes.clear();
     this.uniBufH = this.uniBufV = null;
   }
 }

@@ -379,6 +379,8 @@ export function getFrameGraphTargetsOp(r) {
     depthTexture: rt.d ?? null, depthView: rt.dv ?? null,
     resolvedDepthTexture: (r._depthInDv && msaa1 ? rt.d : rt.od) ?? (msaa1 ? rt.d ?? null : null),
     resolvedDepthView: (r._depthInDv && msaa1 ? rt.dv : rt.odv) ?? (msaa1 ? rt.dv ?? null : null),
+    stencilView: r._stencilActive ? (rt.dStencilV ?? null) : null,
+    ssssDiffuseView: rt.ssssDiffv ?? null,
     motionTexture: rt.mv ?? null, motionView,
     normalTexture: rt.n ?? null, normalView,
     reactiveTexture: rt.rx ?? null, reactiveView: rt.rxv ?? null,
@@ -1702,6 +1704,9 @@ export function applyInitOptions(r) {
   if (st && st !== 'pbr') r.setStyle(o.style);
   if (o.cameraExposure) r._extOp('cameraExposure', o.cameraExposure);
   if (o.autoExposure) r.setAutoExposure(o.autoExposure);
+  if (r._motionRequests > 0) r._loadOp('_motionPass', '_motionPassLoading', 'loadMotionPassOp');
+  if (r._resetPrevInstAll) runResetHistory(r, null);
+  else if (r._resetHistoryIds?.size) for (const id of [...r._resetHistoryIds]) runResetHistory(r, id);
 }
 
 export async function runDeferredExt(r, name, arg, warnOnceFn) {
@@ -2631,8 +2636,8 @@ function ensureDomLayoutsOp(r) {
   const F = GPUShaderStage.FRAGMENT;
   const domE = [
     { binding: 4, visibility: F, buffer: { type: 'uniform' } },
-    { binding: 5, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
-    { binding: 6, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+    { binding: 5, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+    { binding: 6, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
     { binding: 7, visibility: F, sampler: { type: 'filtering' } },
   ];
   l.domVis ??= d.createBindGroupLayout({ label: 'dom-vis-bgl', entries: domE });
@@ -2772,7 +2777,7 @@ export function runResetHistory(r, id = null) {
     return true;
   }
   const key = String(id);
-  let hit = false;
+  let hit = !r.initialized || !r._world;
   if (r._preSkin?.resetHistory?.(key)) hit = true;
   if (r._strands?.resetHistory?.(key)) hit = true;
   const rec = r._world?.records?.byId?.get?.(key) ?? r._world?.records?.find?.(id);

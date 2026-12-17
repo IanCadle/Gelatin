@@ -11,7 +11,7 @@ import {
   detectImageMimeType, textEncoder,
 } from './read.mjs';
 
-const EXPORT_OPTIONS = new Set(['generator', 'copyright', 'sceneName', 'includeHidden']);
+const EXPORT_OPTIONS = new Set(['generator', 'copyright', 'sceneName', 'includeHidden', 'sparseMorphs']);
 
 const TARGET_ARRAY_BUFFER = 34962;
 const TARGET_ELEMENT_ARRAY_BUFFER = 34963;
@@ -177,6 +177,98 @@ class BinaryBufferBuilder {
       acc.max = max;
     }
 
+    const idx = this.accessors.length;
+    this.accessors.push(acc);
+    return idx;
+  }
+
+  /**
+   * Add a VEC3 float morph-target delta accessor, emitting glTF 2.0 `accessor.sparse` (with omitted
+   * zero base `bufferView`) when `sparseMorphs` is enabled and non-zero vertices cover < 40%.
+   */
+  addMorphDeltaAccessor(typedArray, { includeMinMax = false, sparseMorphs = true } = {}) {
+    const f32 = typedArray instanceof Float32Array ? typedArray : new Float32Array(typedArray);
+    const count = Math.floor(f32.length / 3);
+    if (!sparseMorphs || count === 0) {
+      return this.addAccessor(f32, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: 'VEC3',
+        target: TARGET_ARRAY_BUFFER,
+        includeMinMax,
+      });
+    }
+
+    let nnz = 0;
+    let maxIdx = 0;
+    for (let i = 0; i < count; i++) {
+      const o = i * 3;
+      if (f32[o] !== 0 || f32[o + 1] !== 0 || f32[o + 2] !== 0) {
+        nnz++;
+        maxIdx = i;
+      }
+    }
+    if (nnz >= count * 0.4) {
+      return this.addAccessor(f32, {
+        componentType: COMPONENT_TYPES.FLOAT,
+        type: 'VEC3',
+        target: TARGET_ARRAY_BUFFER,
+        includeMinMax,
+      });
+    }
+
+    const acc = {
+      componentType: COMPONENT_TYPES.FLOAT,
+      count,
+      type: 'VEC3',
+    };
+    if (nnz === 0) {
+      if (includeMinMax) { acc.min = [0, 0, 0]; acc.max = [0, 0, 0]; }
+      const idx = this.accessors.length;
+      this.accessors.push(acc);
+      return idx;
+    }
+
+    let idxArr, idxCompType;
+    if (maxIdx <= 255) {
+      idxArr = new Uint8Array(nnz);
+      idxCompType = COMPONENT_TYPES.UNSIGNED_BYTE;
+    } else if (maxIdx <= 65535) {
+      idxArr = new Uint16Array(nnz);
+      idxCompType = COMPONENT_TYPES.UNSIGNED_SHORT;
+    } else {
+      idxArr = new Uint32Array(nnz);
+      idxCompType = COMPONENT_TYPES.UNSIGNED_INT;
+    }
+    const valArr = new Float32Array(nnz * 3);
+    // Implicit zero entries exist because nnz < count; include 0 in min/max bounds per glTF 2.0 spec.
+    const min = [0, 0, 0], max = [0, 0, 0];
+    let w = 0;
+    for (let i = 0; i < count; i++) {
+      const o = i * 3;
+      const x = f32[o], y = f32[o + 1], z = f32[o + 2];
+      if (x === 0 && y === 0 && z === 0) continue;
+      idxArr[w] = i;
+      const vo = w * 3;
+      valArr[vo] = x; valArr[vo + 1] = y; valArr[vo + 2] = z;
+      if (x < min[0]) min[0] = x; if (x > max[0]) max[0] = x;
+      if (y < min[1]) min[1] = y; if (y > max[1]) max[1] = y;
+      if (z < min[2]) min[2] = z; if (z > max[2]) max[2] = z;
+      w++;
+    }
+    // Per glTF 2.0 section 5.3/5.4, sparse bufferViews must NOT specify `target`.
+    const idxSlice = this.appendTypedArray(idxArr, 4);
+    const idxBvIdx = this.bufferViews.length;
+    this.bufferViews.push({ buffer: 0, byteOffset: idxSlice.byteOffset, byteLength: idxSlice.byteLength });
+    const valSlice = this.appendTypedArray(valArr, 4);
+    const valBvIdx = this.bufferViews.length;
+    this.bufferViews.push({ buffer: 0, byteOffset: valSlice.byteOffset, byteLength: valSlice.byteLength });
+
+    acc.sparse = {
+      count: nnz,
+      indices: { bufferView: idxBvIdx, componentType: idxCompType },
+      values: { bufferView: valBvIdx },
+    };
+    if (includeMinMax) { acc.min = min; acc.max = max; }
     const idx = this.accessors.length;
     this.accessors.push(acc);
     return idx;
@@ -797,10 +889,11 @@ export function exportGLB(sceneOrAsset, opts = {}) {
         }
       }
 
-      let rawTargets = mesh.morphTargets?.length > 0 ? mesh.morphTargets : null;
+      const hasDenseTargets = Boolean(mesh.morphTargets?.some((t) => t && (t.positions || t.normals || t.tangents)));
+      let rawTargets = hasDenseTargets ? mesh.morphTargets : null;
       if (!rawTargets && mesh.morphOffsets && mesh.morphTargetIds && mesh.morphPosDeltas && mesh.morphOffsets.length >= vertexCount + 1) {
         const offs = mesh.morphOffsets, tIds = mesh.morphTargetIds, pD = mesh.morphPosDeltas, nD = mesh.morphNormDeltas;
-        let maxT = (mesh.morphWeights?.length ?? 0) - 1;
+        let maxT = Math.max(mesh.morphWeights?.length ?? 0, mesh.morphTargetNames?.length ?? 0, mesh.morphTargets?.length ?? 0) - 1;
         for (let k = 0; k < tIds.length; k++) if (tIds[k] > maxT) maxT = tIds[k];
         if (maxT >= 0) {
           rawTargets = Array.from({ length: maxT + 1 }, () => ({
@@ -823,36 +916,12 @@ export function exportGLB(sceneOrAsset, opts = {}) {
       }
       let targets = null;
       if (rawTargets) {
+        const useSparseMorphs = opts.sparseMorphs !== false;
         targets = rawTargets.map((t) => {
           const gt = {};
-          const pdSrc = t.positions;
-          if (pdSrc) {
-            const pd = pdSrc instanceof Float32Array ? pdSrc : new Float32Array(pdSrc);
-            gt.POSITION = builder.addAccessor(pd, {
-              componentType: COMPONENT_TYPES.FLOAT,
-              type: 'VEC3',
-              target: TARGET_ARRAY_BUFFER,
-              includeMinMax: true,
-            });
-          }
-          const ndSrc = t.normals;
-          if (ndSrc) {
-            const nd = ndSrc instanceof Float32Array ? ndSrc : new Float32Array(ndSrc);
-            gt.NORMAL = builder.addAccessor(nd, {
-              componentType: COMPONENT_TYPES.FLOAT,
-              type: 'VEC3',
-              target: TARGET_ARRAY_BUFFER,
-            });
-          }
-          const tdSrc = t.tangents;
-          if (tdSrc) {
-            const td = tdSrc instanceof Float32Array ? tdSrc : new Float32Array(tdSrc);
-            gt.TANGENT = builder.addAccessor(td, {
-              componentType: COMPONENT_TYPES.FLOAT,
-              type: 'VEC3',
-              target: TARGET_ARRAY_BUFFER,
-            });
-          }
+          if (t.positions) gt.POSITION = builder.addMorphDeltaAccessor(t.positions, { includeMinMax: true, sparseMorphs: useSparseMorphs });
+          if (t.normals) gt.NORMAL = builder.addMorphDeltaAccessor(t.normals, { includeMinMax: false, sparseMorphs: useSparseMorphs });
+          if (t.tangents) gt.TANGENT = builder.addMorphDeltaAccessor(t.tangents, { includeMinMax: false, sparseMorphs: useSparseMorphs });
           return gt;
         });
       }
@@ -950,10 +1019,36 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     return idx;
   }
 
+  function resolveTargetNames(mesh, count) {
+    if (!mesh || !(count > 0)) return null;
+    const fromArr = Array.isArray(mesh.morphTargetNames) ? mesh.morphTargetNames : null;
+    const fromTargets = Array.isArray(mesh.morphTargets) ? mesh.morphTargets : null;
+    const fromExtras = Array.isArray(mesh.extras?.targetNames) ? mesh.extras.targetNames : null;
+    let hasAny = false;
+    const out = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const candidate = (typeof fromArr?.[i] === 'string' && fromArr[i].length > 0) ? fromArr[i]
+        : (typeof fromTargets?.[i]?.name === 'string' && fromTargets[i].name.length > 0) ? fromTargets[i].name
+          : (typeof fromExtras?.[i] === 'string' && fromExtras[i].length > 0) ? fromExtras[i]
+            : null;
+      if (candidate !== null) hasAny = true;
+      out[i] = candidate ?? `target_${i}`;
+    }
+    return hasAny ? out : null;
+  }
+
   function addMesh(name, entries) {
     const glMesh = { name, primitives: entries.map(({ obj, matIdx }) => buildPrimitiveFromMesh(obj.mesh, matIdx, obj.variantMappings)) };
     const weights = entries[0].obj.mesh.morphWeights;
     if (weights?.length) glMesh.weights = Array.from(weights);
+    const tCount = glMesh.primitives[0]?.targets?.length ?? 0;
+    if (tCount > 0) {
+      let targetNames = null;
+      for (let i = 0; i < entries.length && !targetNames; i++) {
+        targetNames = resolveTargetNames(entries[i].obj.mesh, tCount);
+      }
+      if (targetNames) glMesh.extras = { ...(glMesh.extras ?? {}), targetNames };
+    }
     return glMeshes.push(glMesh) - 1;
   }
 
@@ -1063,7 +1158,12 @@ export function exportGLB(sceneOrAsset, opts = {}) {
   scatter.forEach(({ sl, matIdx, transforms }, s) => {
     const prim = buildPrimitiveFromMesh(sl.mesh, matIdx, sl.variantMappings);
     const meshIdx = glMeshes.length;
-    glMeshes.push({ name: sl.id ?? `scatter_mesh_${s}`, primitives: [prim] });
+    const scatterMesh = { name: sl.id ?? `scatter_mesh_${s}`, primitives: [prim] };
+    if (prim.targets?.length > 0) {
+      const targetNames = resolveTargetNames(sl.mesh, prim.targets.length);
+      if (targetNames) scatterMesh.extras = { targetNames };
+    }
+    glMeshes.push(scatterMesh);
 
     const instAttrs = {};
     for (const [name, values, type] of [['TRANSLATION', transforms.translations, 'VEC3'], ['ROTATION', transforms.rotations, 'VEC4'], ['SCALE', transforms.scales, 'VEC3']]) {

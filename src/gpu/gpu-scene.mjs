@@ -465,11 +465,29 @@ export class GpuScene extends LiveScene {
     super.deform(r);
     r.skinGroup = null;
     if (r.mesh.deforms) {
-      if (r.mesh.hasCsrSkin && r.skin) {
-        const src = r.mesh.source, jc = r.skin.joints | 0, n = Math.min(src.skinOffsets[r.mesh.vertices] ?? 0, src.skinJointIds.length, src.skinJointWeights.length);
-        for (let i = 0; i < n; i++) if (src.skinJointWeights[i] > 0) {
-          const j = src.skinJointIds[i];
-          if (!Number.isInteger(j) || j < 0 || j >= jc) throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} out of range [0, ${jc - 1}] for "${r.id}".`);
+      if (r.skin) {
+        const src = r.mesh.source, jc = r.skin.joints | 0, vc = r.mesh.vertices;
+        if (r.mesh.hasCsrSkin) {
+          const offs = src.skinOffsets, jids = src.skinJointIds, wts = src.skinJointWeights;
+          if (offs.length < vc + 1) throw new RangeError(`[Gelatin] CSR skinOffsets length (${offs.length}) < vertexCount + 1 (${vc + 1}) for "${r.id}".`);
+          if (wts.length !== jids.length) throw new RangeError(`[Gelatin] CSR skinJointWeights length (${wts.length}) !== skinJointIds length (${jids.length}) for "${r.id}".`);
+          let prev = 0;
+          for (let v = 0; v <= vc; v++) {
+            const o = offs[v];
+            if (!Number.isInteger(o) || o < 0 || (v > 0 && o < prev) || o > jids.length) throw new RangeError(`[Gelatin] Invalid CSR skinOffsets[${v}] = ${o} for "${r.id}".`);
+            prev = o;
+          }
+          for (let i = offs[0]; i < prev; i++) if (wts[i] > 0) {
+            const j = jids[i];
+            if (!Number.isInteger(j) || j < 0 || j >= jc) throw new RangeError(`[Gelatin] CSR skinJointIds[${i}] = ${j} out of range [0, ${jc - 1}] for "${r.id}".`);
+          }
+        } else if (src.joints) {
+          const jids = src.joints, wts = src.weights;
+          for (let v = 0; v < vc; v++) for (let k = 0; k < 4; k++) {
+            if ((wts ? (wts[v * 4 + k] ?? 0) : (k === 0 ? 1 : 0)) <= 0) continue;
+            const j = jids[v * 4 + k] ?? 0;
+            if (!Number.isInteger(j) || j < 0 || j >= jc) throw new RangeError(`[Gelatin] Skin joints[${v * 4 + k}] = ${j} out of range [0, ${jc - 1}] for "${r.id}".`);
+          }
         }
       }
       if (r.morphSlot < 0) r.morphSlot = this.reserve(this.morphSlots, 1, (size) => this.morphMeta.resize(size));
@@ -532,6 +550,7 @@ export class GpuScene extends LiveScene {
           || (l.iridescence ?? 0) > 1e-4 || l.anisotropyTexture || l.thicknessTexture || l.bakedVertexLight || l.hashedAlpha
           || l.lightmapUv1 || l.depthTest === false || l.depthWrite != null || l.colorWrite === false || l.blending !== 'normal'
           || l.blend || l.wireframe || l.billboard || l.stencil || l.polygonOffset || l.clipPlanes?.length > 0
+          || l.geometricAA === false || l.clearcoatMode === 'additive'
           || Math.abs((l.ior ?? 1.5) - 1.5) > 1e-4) return false;
     }
     return true;

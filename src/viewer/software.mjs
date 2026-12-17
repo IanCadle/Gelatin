@@ -11,8 +11,8 @@ import { OrbitCameraController } from './camera.mjs';
 import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObjectGroups, readScatter, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
 
-// What a vertex carries: clip position (4), world position (3), normal (3), uv (2), uv of the image (2), curvature, cavity, thickness, colour (4).
-const STRIDE = 21, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17;
+// What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3).
+const STRIDE = 30, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27;
 const LINEAR = /* @__PURE__ */ Float32Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
 const WHITE = [1, 1, 1, 1], WATER_AOV = [0.03, 0.24, 0.34];
 // Reusable module-level scratch buffers for zero-GC vertex placement, near-plane clipping, and rasterization.
@@ -76,6 +76,17 @@ function sample(image, m, u, v, out) {
   out[3] = d[at + 3] / 255;
 }
 
+function sampleCpuFieldTex(texMap, name, u, v) {
+  const t = texMap?.[name], s = t?.rgba ? t : t?.source?.rgba ? t.source : (t?.data && t.width && t.height ? t : null);
+  if (!s) return [0.5, 0.5, 0.5, 1];
+  const d = s.rgba ?? s.data, w = s.width | 0, h = s.height | 0;
+  if (!(w > 0 && h > 0) || !d?.length) return [0.5, 0.5, 0.5, 1];
+  const at = (wrapped(v, h, t.wrapT ?? 0) * w + wrapped(u, w, t.wrapS ?? 0)) * 4;
+  const isF = d instanceof Float32Array || d instanceof Float64Array, srgb = Boolean(t.srgb ?? s.srgb);
+  const rd = (i) => (isF ? d[at + i] : (srgb ? LINEAR[d[at + i]] : d[at + i] / 255));
+  return [rd(0), rd(1), rd(2), isF ? (d[at + 3] ?? 1) : ((d[at + 3] ?? 255) / 255)];
+}
+
 // --- vertices ---
 
 const BB_SCRATCH = /* @__PURE__ */ new Float64Array(16);
@@ -96,25 +107,27 @@ const skinMat = (sc, e) => {
 
 /** Everything that moves one copy of a mesh to the screen. `copy` is an instance of a scatter layer, or null. */
 function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
-  const { entry } = item, { mesh } = entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors } = mesh, look = item.material;
+  const { entry } = item, { mesh } = entry, { positions: pos, normals: nrm, uvs, uvs1, attributes: attr, colors, tangents } = mesh, look = item.material;
   const m = copy?.matrix ?? (look.billboard && swPrimMod ? swPrimMod.buildBillboardMatrix(item, cam, null, height, BB_SCRATCH) : item.matrix);
   const count = Math.floor(pos.length / 3), need = (count + 4) * STRIDE; // four more for a triangle cut by the near plane
   if (SCRATCH_VERTS.length < need) SCRATCH_VERTS = new Float64Array(need);
   const out = SCRATCH_VERTS;
-  const n = normalMatrix(m), vp = cam.viewProjGL, channels = colors ? Math.round(colors.length / count) : 0, imageUvs = look.baseColorTexture?.texCoord === 1 ? uvs1 : uvs;
+  const n = normalMatrix(m), mirM = isMirrored(m) ? -1 : 1, vp = cam.viewProjGL, channels = colors ? Math.round(colors.length / count) : 0, imageUvs = look.baseColorTexture?.texCoord === 1 ? uvs1 : uvs;
+  const hasTan = Boolean(tangents && tangents.length >= count * 4);
   const colScale = (colors instanceof Uint8Array || colors instanceof Uint8ClampedArray) ? 1 / 255 : 1;
   const c = Math.cos(look.uvRotation), s = Math.sin(look.uvRotation), [wx, wz] = env.windDir, sea = item.layer === 'water';
   const beat = time * Math.max(look.windFreq, 0.4) * (0.65 + 0.055 * env.windSpeed), gust = clamp(env.windSpeed * 0.11, 0.15, 2.5);
   const seed = copy ? copy.seed : (item.pickId & 1023) / 1024, windy = copy ? Math.max(look.wind, 0.14 * copy.bend) : look.wind;
   const mw = copy ? null : (entry.morphWeights ?? mesh.morphWeights), mo = mw?.length && mesh.morphOffsets?.length > count && mesh.morphPosDeltas ? mesh.morphOffsets : null;
   const mt = !mo && mw?.length && mesh.morphTargets?.length ? mesh.morphTargets : null, mtN = mt ? Math.min(mw.length, mt.length) : 0;
-  const jm = !copy && (mesh.skinOffsets || mesh.joints) ? skinMat(scene, entry) : null;
+  const jm = !copy && !entry.cpuSkinned && !mesh.cpuSkinned && (mesh.skinOffsets || mesh.joints) ? skinMat(scene, entry) : null;
   const so = jm && mesh.skinOffsets?.length > count && mesh.skinJointIds ? mesh.skinOffsets : null;
   const jArr = so ? mesh.skinJointIds : jm && mesh.joints, wArr = so ? mesh.skinJointWeights : jm && mesh.weights;
   const mp = mo && mesh.morphPosDeltas, mn = mo && mesh.morphNormDeltas, mti = mo && mesh.morphTargetIds;
   for (let i = 0, o = 0; i < count; i++, o += STRIDE) {
     const i3 = i * 3;
     let px = pos[i3], py = pos[i3 + 1], pz = pos[i3 + 2], ax = nrm ? nrm[i3] : 0, ay = nrm ? nrm[i3 + 1] : 1, az = nrm ? nrm[i3 + 2] : 0;
+    let ttx = hasTan ? tangents[i * 4] : 0, tty = hasTan ? tangents[i * 4 + 1] : 0, ttz = hasTan ? tangents[i * 4 + 2] : 0, ttw = hasTan ? tangents[i * 4 + 3] : 0;
     if (mo) {
       for (let k = mo[i], e = mo[i + 1]; k < e; k++) {
         const w = mw[mti[k]] || 0, d = k * 3;
@@ -140,12 +153,26 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
         const b = SKIN_B, sn = normalMatrix(b);
         [px, py, pz] = [b[0] * px + b[4] * py + b[8] * pz + b[12], b[1] * px + b[5] * py + b[9] * pz + b[13], b[2] * px + b[6] * py + b[10] * pz + b[14]];
         [ax, ay, az] = [sn[0] * ax + sn[3] * ay + sn[6] * az, sn[1] * ax + sn[4] * ay + sn[7] * az, sn[2] * ax + sn[5] * ay + sn[8] * az];
+        if (hasTan) {
+          [ttx, tty, ttz] = [b[0] * ttx + b[4] * tty + b[8] * ttz, b[1] * ttx + b[5] * tty + b[9] * ttz, b[2] * ttx + b[6] * tty + b[10] * ttz];
+          if (isMirrored(b)) ttw = -ttw;
+        }
       }
     }
+    out[o + LPOS] = px; out[o + LPOS + 1] = py; out[o + LPOS + 2] = pz;
     let x = m[0] * px + m[4] * py + m[8] * pz + m[12], y = m[1] * px + m[5] * py + m[9] * pz + m[13], z = m[2] * px + m[6] * py + m[10] * pz + m[14];
     let nx = n[0] * ax + n[3] * ay + n[6] * az, ny = n[1] * ax + n[4] * ay + n[7] * az, nz = n[2] * ax + n[5] * ay + n[8] * az;
     const nl = Math.hypot(nx, ny, nz) || 1;
     nx /= nl; ny /= nl; nz /= nl;
+    if (hasTan && (ttx * ttx + tty * tty + ttz * ttz) > 1e-8) {
+      let wx0 = m[0] * ttx + m[4] * tty + m[8] * ttz, wy0 = m[1] * ttx + m[5] * tty + m[9] * ttz, wz0 = m[2] * ttx + m[6] * tty + m[10] * ttz;
+      const dn = wx0 * nx + wy0 * ny + wz0 * nz;
+      wx0 -= nx * dn; wy0 -= ny * dn; wz0 -= nz * dn;
+      const tl = Math.hypot(wx0, wy0, wz0);
+      if (tl > 1e-6) { out[o + TAN] = wx0 / tl; out[o + TAN + 1] = wy0 / tl; out[o + TAN + 2] = wz0 / tl; out[o + TAN + 3] = (ttw < 0 ? -1 : 1) * mirM; }
+      else { out[o + TAN] = out[o + TAN + 1] = out[o + TAN + 2] = out[o + TAN + 3] = 0; }
+    } else { out[o + TAN] = out[o + TAN + 1] = out[o + TAN + 2] = out[o + TAN + 3] = 0; }
+    out[o + UV1] = uvs1 ? uvs1[i * 2] : 0; out[o + UV1 + 1] = uvs1 ? uvs1[i * 2 + 1] : 0;
     let curvature = attr ? attr[i * 4] : 0;
     const bends = (attr ? attr[i * 4 + 2] : 0), weight = (copy ? Math.max(bends, copy.bend * clamp(py * 0.25, 0, 1)) : bends) * windy;
     if (sea) {
@@ -228,6 +255,7 @@ function ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, pi
   else if (mode === AOV_MODES.normal) { c[0] = nx * 0.5 + 0.5; c[1] = ny * 0.5 + 0.5; c[2] = nz * 0.5 + 0.5; }
   else if (mode === AOV_MODES.curvature) { const k = clamp(curvature * 2.2, 0, 1); c[0] = 0.18 + 0.82 * k; c[1] = 0.2 + 0.42 * k; c[2] = 0.24 - 0.1 * k; }
   else if (mode === AOV_MODES.pickId) idColor(pickId, c);
+  else if (mode === AOV_MODES.motion) { c[0] = 0.5; c[1] = 0.5; c[2] = 0; }
   else c.fill(mode === AOV_MODES.roughness ? rough : mode === AOV_MODES.cavity ? ao : clamp(1 - Math.log2(1 + 0.18 * distance) * 0.14, 0, 1));
 }
 
@@ -274,7 +302,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       }
     }
   } else {
-    const back = mode === AOV_MODES.depth ? [0, 0, 0] : mode === AOV_MODES.pickId ? [0.03, 0.04, 0.06] : mode === AOV_MODES.albedo ? [0.151, 0.172, 0.205] : [0.02, 0.025, 0.035];
+    const back = mode === AOV_MODES.depth || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular ? [0, 0, 0] : mode === AOV_MODES.motion ? [0.5, 0.5, 0] : mode === AOV_MODES.pickId ? [0.03, 0.04, 0.06] : mode === AOV_MODES.albedo ? [0.151, 0.172, 0.205] : [0.02, 0.025, 0.035];
     for (let i = 0; i < picture.length; i++) picture[i] = back[i % 3];
   }
 
@@ -292,11 +320,16 @@ export function renderSoftware(input, camera = null, opts = {}) {
     const o = (clamp(Math.floor(curY + 0.5 - dy * height), 0, height - 1) * width + clamp(Math.floor(curX + 0.5 + dx * width), 0, width - 1)) * 3;
     out[0] = backdrop[o]; out[1] = backdrop[o + 1]; out[2] = backdrop[o + 2];
   };
-  const fieldInput = { pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null };
+  const fieldInput = {
+    pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], uv1: [0, 0], tangent: [0, 0, 0, 0], localPos: [0, 0, 0], vertexScalar: 0,
+    time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null,
+  };
+  const fieldExt = { coatRough: 0.05, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5 };
 
   /** The colour of one pixel goes into `c`. Returns how much it covers what is behind, or 0 for nothing at all. */
   const shade = (item, copy, kind, isBack, x, y, distance, hasT = false) => {
-    const m = item.material, t = item.image ? (sample(item.image, m, P[IMAGE_U], P[IMAGE_U + 1], texel), texel) : WHITE, alpha = clamp(t[3] * m.opacity * P[COLOR + 3], 0, 1);
+    const m = item.material, t = item.image ? (sample(item.image, m, P[IMAGE_U], P[IMAGE_U + 1], texel), texel) : WHITE;
+    let alpha = clamp(t[3] * m.opacity * P[COLOR + 3], 0, 1);
     if (m.alphaCutoff > 0.001 && alpha < m.alphaCutoff) return 0;
     const px = P[4], py = P[5], pz = P[6], l = Math.hypot(P[7], P[8], P[9]) || 1, flip = isBack && m.doubleSided ? -l : l;
     let nx = P[7] / flip, ny = P[8] / flip, nz = P[9] / flip;
@@ -309,39 +342,85 @@ export function renderSoftware(input, camera = null, opts = {}) {
     stats.pixelsShaded++;
     albedo[0] = m.color[0] * t[0] * P[COLOR]; albedo[1] = m.color[1] * t[1] * P[COLOR + 1]; albedo[2] = m.color[2] * t[2] * P[COLOR + 2];
     if (kind === 'water') {
-      if (mode === 0) light.water(px, py, pz, nx, ny, nz, m, curvature, c);
+      if (mode === 0 || mode === AOV_MODES.specular) light.water(px, py, pz, nx, ny, nz, m, curvature, c);
+      else if (mode === AOV_MODES.diffuse) c.fill(0);
       else ingredient(mode, WATER_AOV, nx, ny, nz, 0.06, 0, 1, distance, item.pickId, c);
       return 1;
     }
     if (kind === 'glass') {
-      if (mode === 0) { curX = x; curY = y; light.glass(px, py, pz, nx, ny, nz, m, albedo, P[THICKNESS], curvature, isBack, right, up, behind, c); }
+      if (mode === 0 || mode === AOV_MODES.specular) { curX = x; curY = y; light.glass(px, py, pz, nx, ny, nz, m, albedo, P[THICKNESS], curvature, isBack, right, up, behind, c); }
+      else if (mode === AOV_MODES.diffuse) c.fill(0);
       else ingredient(mode, albedo, nx, ny, nz, m.roughness, curvature, P[CAVITY], distance, item.pickId, c);
       return 1;
     }
-    let rough = clamp(m.roughness, 0.03, 0.98), metal = m.metallic, coat = m.clearcoat, ao;
+    let rough = clamp(m.roughness, 0.03, 0.98), metal = m.metallic, coat = m.clearcoat, ao, ext = null;
     if (m.fieldGraph?.cpu) {
-      const dx = ex - px, dy = ey - py, dz = ez - pz, far = Math.hypot(dx, dy, dz) || 1;
+      const fg = m.fieldGraph, dx = ex - px, dy = ey - py, dz = ez - pz, far = Math.hypot(dx, dy, dz) || 1;
       fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz;
       fieldInput.normal[0] = nx; fieldInput.normal[1] = ny; fieldInput.normal[2] = nz;
       fieldInput.uv[0] = P[10]; fieldInput.uv[1] = P[11];
+      fieldInput.uv1[0] = P[UV1]; fieldInput.uv1[1] = P[UV1 + 1];
+      fieldInput.localPos[0] = P[LPOS]; fieldInput.localPos[1] = P[LPOS + 1]; fieldInput.localPos[2] = P[LPOS + 2];
       fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
       fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
       fieldInput.uniforms = m.uniforms;
-      const f = m.fieldGraph.cpu(fieldInput), fn = f.normal;
-      if (fn && (fn[0] || fn[1])) {
-        const fl = vec3.len(fn);
-        if (fl > 1e-6) {
-          const n0 = fieldInput.normal, s = m.normalStrength / fl, fz = Math.max(fn[2] / fl, 0.05);
-          const tV = vec3.normalize(hasT ? vec3.sub(TRI_T, vec3.scale(n0, vec3.dot(TRI_T, n0))) : vec3.cross(Math.abs(ny) > 0.95 ? [1, 0, 0] : [0, 1, 0], n0));
-          const bV = hasT ? vec3.normalize(vec3.sub(TRI_B, vec3.scale(n0, vec3.dot(TRI_B, n0)))) : vec3.cross(n0, tV);
-          const w = vec3.normalize([0, 1, 2].map((k) => tV[k] * fn[0] * s + bV[k] * fn[1] * s + n0[k] * fz));
-          [nx, ny, nz] = w;
-          if (closer) normals.set(w, pixel * 3);
+      fieldInput.sampleTexture = fg.textures ? (nm, u, v) => sampleCpuFieldTex(fg.textures, nm, u, v) : null;
+      let hasVT = false, vt = null, vb = null;
+      const wtx = P[TAN], wty = P[TAN + 1], wtz = P[TAN + 2], wtw = P[TAN + 3];
+      if (wtx * wtx + wty * wty + wtz * wtz > 0.25) {
+        const dn = wtx * nx + wty * ny + wtz * nz, tx = wtx - nx * dn, ty = wty - ny * dn, tz = wtz - nz * dn, tl = Math.hypot(tx, ty, tz);
+        if (tl > 1e-6) {
+          const fs = isBack && m.doubleSided ? -1 : 1, hs = wtw < 0 ? -1 : 1;
+          vt = [(tx / tl) * fs, (ty / tl) * fs, (tz / tl) * fs];
+          vb = vec3.scale(vec3.cross(fieldInput.normal, vt), hs);
+          fieldInput.tangent[0] = vt[0]; fieldInput.tangent[1] = vt[1]; fieldInput.tangent[2] = vt[2]; fieldInput.tangent[3] = hs;
+          hasVT = true;
         }
       }
-      for (let i = 0; i < 3; i++) { albedo[i] = Math.max(f.color[i], 0) * P[COLOR + i]; glowing[i] = Math.max(f.emissive[i], 0) * m.emissiveIntensity; }
-      rough = clamp(f.roughness, 0.03, 0.98); metal = clamp(f.metallic, 0, 1); coat = clamp(f.clearcoat, 0, 1);
-      ao = clamp(1 + (cavity - 1) * clamp(m.cavityDarken * 0.45, 0, 1), 0.08, 1);
+      if (!hasVT) { fieldInput.tangent[0] = fieldInput.tangent[1] = fieldInput.tangent[2] = fieldInput.tangent[3] = 0; }
+      const f = fg.cpu(fieldInput), fn = f.normal, n0 = fieldInput.normal;
+      const fl2 = fn ? fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2] : 0;
+      const hasNorm = fl2 > 1e-6 && (fn[0] || fn[1]);
+      const hasHeight = m.normalStrength > 0 && ((fg.ast?.height && fg.ast.height.op !== 'const') || (!fg.ast && typeof f.height === 'number' && /\bheight\b/.test(fg.glsl ?? '')));
+      let nChanged = false;
+      if (hasNorm || hasHeight) {
+        const tV = hasVT ? vt : vec3.normalize(hasT ? vec3.sub(TRI_T, vec3.scale(n0, vec3.dot(TRI_T, n0))) : vec3.cross(Math.abs(ny) > 0.95 ? [1, 0, 0] : [0, 1, 0], n0));
+        const bV = hasVT ? vb : (hasT ? vec3.normalize(vec3.sub(TRI_B, vec3.scale(n0, vec3.dot(TRI_B, n0)))) : vec3.cross(n0, tV));
+        if (hasNorm) {
+          const fl = Math.sqrt(fl2), s = m.normalStrength / fl, fz = Math.max(fn[2] / fl, 0.05);
+          [nx, ny, nz] = vec3.normalize([0, 1, 2].map((k) => tV[k] * fn[0] * s + bV[k] * fn[1] * s + n0[k] * fz));
+          nChanged = true;
+        }
+        if (hasHeight) {
+          const eps = 1e-3, tLen = hasT ? vec3.len(TRI_T) : 0, bLen = hasT ? vec3.len(TRI_B) : 0;
+          fieldInput.pos[0] = px + tV[0] * eps; fieldInput.pos[1] = py + tV[1] * eps; fieldInput.pos[2] = pz + tV[2] * eps;
+          if (tLen > 1e-6) fieldInput.uv[0] = P[10] + eps / tLen;
+          const hT = fg.cpu(fieldInput).height ?? f.height;
+          fieldInput.pos[0] = px + bV[0] * eps; fieldInput.pos[1] = py + bV[1] * eps; fieldInput.pos[2] = pz + bV[2] * eps;
+          fieldInput.uv[0] = P[10]; if (bLen > 1e-6) fieldInput.uv[1] = P[11] - eps / bLen;
+          const hB = fg.cpu(fieldInput).height ?? f.height;
+          fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz; fieldInput.uv[1] = P[11];
+          const kH = m.normalStrength * 0.35, gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
+          [nx, ny, nz] = vec3.normalize([nx - (gT * tV[0] + gB * bV[0]) * kH, ny - (gT * tV[1] + gB * bV[1]) * kH, nz - (gT * tV[2] + gB * bV[2]) * kH]);
+          nChanged = true;
+        }
+      }
+      if (f.normalOffset && (f.normalOffset[0] || f.normalOffset[1] || f.normalOffset[2])) {
+        [nx, ny, nz] = vec3.normalize([nx + f.normalOffset[0], ny + f.normalOffset[1], nz + f.normalOffset[2]]);
+        nChanged = true;
+      }
+      if (nChanged && closer) { normals[pixel * 3] = nx; normals[pixel * 3 + 1] = ny; normals[pixel * 3 + 2] = nz; }
+      const fc = f.color ?? m.color, fe = f.emissive;
+      for (let i = 0; i < 3; i++) { albedo[i] = Math.max(fc[i], 0) * P[COLOR + i]; glowing[i] = fe ? Math.max(fe[i], 0) * m.emissiveIntensity : m.emissive[i]; }
+      rough = clamp(f.roughness ?? m.roughness, 0.03, 0.98); metal = clamp(f.metallic ?? m.metallic, 0, 1); coat = clamp(f.clearcoat ?? m.clearcoat, 0, 1);
+      ao = clamp((1 + (cavity - 1) * clamp(m.cavityDarken * 0.45, 0, 1)) * (f.ao != null ? clamp(f.ao, 0.05, 1) : 1), 0.08, 1);
+      if (f.opacity != null) alpha = clamp(alpha * f.opacity, 0, 1);
+      fieldExt.coatRough = f.clearcoatRoughness ?? m.clearcoatRoughness;
+      fieldExt.specular = f.specular ?? 1;
+      fieldExt.sss = f.sss != null ? clamp(f.sss, 0, 1) : m.sss;
+      fieldExt.sheenColor = f.sheenColor ?? m.sheenColor;
+      fieldExt.sheenRough = f.sheenRoughness ?? m.sheenRoughness;
+      ext = fieldExt;
     } else {
       const worn = clamp(curvature * 1.65, 0, 1) * m.edgeWear, dirt = 1 + (0.45 + 0.55 * cavity - 1) * clamp(m.cavityDarken * 0.55, 0, 0.85), seed = copy ? Math.max(copy.seed, 0.01) : 0;
       if (copy) { albedo[0] *= 0.86 + 0.26 * seed; albedo[1] *= 0.92 + 0.14 * seed; albedo[2] *= 0.84 + 0.1 * seed; }
@@ -350,7 +429,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       if (worn > 0.002) rough = clamp(rough + m.edgeWearRoughDelta * worn, 0.04, 0.98);
       ao = clamp(1 + (cavity - 1) * m.cavityDarken, 0.1, 1);
     }
-    if (mode === 0) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c);
+    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c, ext, mode);
     else ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, item.pickId, c);
     return kind === 'blend' ? alpha : 1;
   };
@@ -471,7 +550,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const rgba = new Uint8ClampedArray(pixels * 4).fill(255);
   for (let i = 0; i < pixels; i++) {
     for (let k = 0; k < 3; k++) c[k] = picture[i * 3 + k];
-    if (mode === 0) toneMap(c, Math.max(env.exposure, 0.05));
+    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) toneMap(c, Math.max(env.exposure, 0.05));
     for (let k = 0; k < 3; k++) rgba[i * 4 + k] = c[k] * 255;
   }
   if (opts.selectionIds?.size > 0 && mode === 0) swIoMod?.applySoftwareSelectionOutline(rgba, pickIds, idMap, width, height, opts.selectionIds, opts.selectionOpts);
@@ -556,7 +635,15 @@ export class SoftwareRenderer extends FallbackRenderer {
     this.renderHeight = Math.max(1, Math.round(this.height * scale));
   }
 
-  updateMeshVertices(ref, patch, opts = null) { return swPrimMod ? swPrimMod.streamVertices(this._world, ref, patch, opts) : false; }
+  updateMeshVertices(ref, patch, opts = null) {
+    const ok = swPrimMod ? swPrimMod.streamVertices(this._world, ref, patch, opts) : false;
+    if (ok && opts?.cpuSkinned !== undefined) {
+      const r = typeof ref === 'string' || typeof ref === 'number' ? this._world.records.find(ref) : null;
+      if (r?.obj) r.obj.cpuSkinned = Boolean(opts.cpuSkinned);
+      else if (ref && typeof ref === 'object') ref.cpuSkinned = Boolean(opts.cpuSkinned);
+    }
+    return ok;
+  }
   drawPoints(a, b = null, c = null) { return swPrimMod ? swPrimMod.runFallbackDrawPoints(this, this._world, a, b, c) : null; }
   addSprite(a, b = null) { return swPrimMod ? swPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
   setCameraLayerMask(m) { return (this._camMask = m == null ? 1 : (m >>> 0)); }

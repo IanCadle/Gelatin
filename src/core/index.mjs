@@ -11,3 +11,4 @@ export * from './scene.mjs';
 export * from './track.mjs';
 export * from './png.mjs';
 export * from './pack.mjs';
+export * from './version.mjs';

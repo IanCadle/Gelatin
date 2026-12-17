@@ -11,12 +11,18 @@ export const MAX_CLUSTER_LIGHTS = 256;
 export const ENV_MODES = /* @__PURE__ */ Object.freeze({ coastal: 0, outdoor: 0, overcast: 0, dusk: 1, sunset: 1, dawn: 2, night: 3, alpine: 4, studio: 5 });
 
 /** What a renderer can show: the finished picture, or one of its ingredients. The numbers are the shaders' codes. */
-export const AOV_MODES = /* @__PURE__ */ Object.freeze({ beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7 });
+export const AOV_MODES = /* @__PURE__ */ Object.freeze({
+  beauty: 0, albedo: 1, normal: 2, roughness: 3, curvature: 4, cavity: 5, depth: 6, pickId: 7,
+  diffuse: 8, specular: 9, motion: 10,
+});
+
+/** Ordered list of AOV mode names indexed by `AOV_MODES` code. */
+export const AOV_NAMES = /* @__PURE__ */ Object.freeze(Object.keys(AOV_MODES));
 
 /** The AOV_MODES name that `mode` (a name in any case, or a number) stands for, or null after a warning. */
 export function aovName(mode) {
-  const names = Object.keys(AOV_MODES), name = names[mode] ?? names.find((n) => n.toLowerCase() === String(mode).toLowerCase());
-  if (!name) warnOnce(`Unknown AOV mode "${mode}" (valid: ${names.join(', ')}).${didYouMean(mode, names)}`);
+  const name = AOV_NAMES[mode] ?? AOV_NAMES.find((n) => n.toLowerCase() === String(mode).toLowerCase());
+  if (!name) warnOnce(`Unknown AOV mode "${mode}" (valid: ${AOV_NAMES.join(', ')}).${didYouMean(mode, AOV_NAMES)}`);
   return name ?? null;
 }
 

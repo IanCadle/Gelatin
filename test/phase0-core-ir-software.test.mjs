@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import * as corePublic from '../src/core/public.mjs';
+import * as corePublic from '@gelatin/engine/core';
 import * as irPublic from '../src/ir/public.mjs';
 import { createScene, mat4 } from '../src/core/index.mjs';
 import { bevelBox } from '../src/geom/index.mjs';
@@ -26,40 +26,69 @@ test('1. NOTICE distinguishes algorithm/format-compatible vs clean-room sections
   assert.match(notice, /\(a\)\s+Algorithm- and Format-Compatible Implementations/i);
   assert.match(notice, /\(b\)\s+Clean-Room Implementations/i);
 
-  // Verify Section 7 attributes all 4 published hash/PRNG algorithms & every cited file contains the real constant
-  for (const label of ['FNV-1a', 'Mulberry32', 'cyrb53', 'MurmurHash3', 'lowbias32', 'Chris Wellons', 'hash-prospector']) {
+  // Verify Section 7 attributes all published hash/PRNG/CRC algorithms bidirectionally across ALL src/ & bench/ files!
+  for (const label of ['FNV-1a', 'Mulberry32', 'cyrb53', 'MurmurHash3', 'lowbias32', 'CRC-32', 'xxHash32', 'PCG32', 'Chris Wellons', 'hash-prospector']) {
     assert.ok(notice.includes(label), `NOTICE must attribute ${label}`);
   }
-  const fnvFiles = [
-    'src/core/random.mjs',
-    'src/field/ast.mjs',
-    'src/field/index.mjs',
-    'src/bake/format.mjs',
-    'src/meshlet/clod.mjs',
-    'src/meshlet/stream.mjs',
+  const walkMjs = (dir, out = []) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkMjs(full, out);
+      else if (ent.name.endsWith('.mjs')) out.push(path.relative(ROOT, full).replace(/\\/g, '/'));
+    }
+    return out;
+  };
+  const allCodeFiles = [...walkMjs(path.join(ROOT, 'src')), ...walkMjs(path.join(ROOT, 'bench'))];
+  const constantGroups = [
+    { name: 'FNV-1a', re: /\b(?:2166136261|0x811c9dc5|16777619|0x01000193)u?\b/i },
+    { name: 'Mulberry32', re: /\b0x6d2b79f5u?\b/i },
+    { name: 'MurmurHash3 fmix32', re: /\b(?:2246822507|0x85ebca6b|3266489909|0xc2b2ae35|0x27d4eb2f)u?\b/i },
+    { name: 'lowbias32', re: /\b(?:0x7feb352d|0x846ca68b)u?\b/i },
+    { name: 'CRC-32', re: /\b0xedb88320u?\b/i },
+    { name: 'xxHash32', re: /\b(?:0x9e3779b1|2654435761|0x85ebca77|0xc2b2ae3d)u?\b/i },
+    { name: 'PCG32', re: /\b(?:747796405|2891336453|277803737)u?\b/i },
   ];
-  for (const rel of fnvFiles) {
-    assert.ok(notice.includes(rel), `NOTICE lists FNV-1a file ${rel}`);
+  // Extract Section 7 text so we verify every file using a constant is listed in Section 7 AND every listed file uses it.
+  const sec7 = notice.slice(notice.indexOf('7. Published Hash'), notice.indexOf('8. Subsurface'));
+  const unattributed = [];
+  for (const rel of allCodeFiles) {
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.match(src, /2166136261|0x811c9dc5|16777619|0x01000193/, `${rel} actually uses FNV-1a constants`);
+    for (const grp of constantGroups) {
+      if (grp.re.test(src) && !sec7.includes(`\`${rel}\``)) {
+        unattributed.push(`${rel} uses ${grp.name} constant but is missing from NOTICE Section 7`);
+      }
+    }
   }
-  const randSrc = fs.readFileSync(path.join(ROOT, 'src/core/random.mjs'), 'utf8');
-  assert.match(randSrc, /0x6d2b79f5/, 'random.mjs uses Mulberry32 constant');
-  assert.match(randSrc, /2246822507/, 'random.mjs uses MurmurHash3 fmix32 constant 1');
-  assert.match(randSrc, /3266489909/, 'random.mjs uses MurmurHash3 fmix32 constant 2');
-  assert.match(randSrc, /0x7feb352d/, 'random.mjs uses Wellons lowbias32 constant 1');
-  assert.match(randSrc, /0x846ca68b/, 'random.mjs uses Wellons lowbias32 constant 2');
+  assert.deepEqual(unattributed, [], `Every file containing hash/PRNG/CRC constants must be attributed in NOTICE:\n${unattributed.join('\n')}`);
+  // Reverse direction: every file path cited in Section 7 must exist and actually contain at least one audited constant.
+  const citedPaths = [...new Set([...sec7.matchAll(/`((?:src|bench)\/[^`]+\.mjs)`/g)].map((m) => m[1]))];
+  assert.ok(citedPaths.length >= 15, `expected >= 15 attributed files in NOTICE Section 7, got ${citedPaths.length}`);
+  for (const rel of citedPaths) {
+    const full = path.join(ROOT, rel);
+    assert.ok(fs.existsSync(full), `NOTICE Section 7 cites missing file ${rel}`);
+    const src = fs.readFileSync(full, 'utf8');
+    assert.ok(constantGroups.some((g) => g.re.test(src)), `NOTICE Section 7 cites ${rel} but no hash/PRNG/CRC constant found`);
+  }
 });
 
 // ============================================================================
 // 2. Core Hashing & Public @gelatin/engine/core Exports
 // ============================================================================
 test('2. @gelatin/engine/core exports hashing helpers; sampleKeyed is order-independent; canonicalBinaryHash handles views/offsets', () => {
-  for (const fn of ['canonicalJsonHash', 'canonicalBinaryHash', 'hashString', 'stableStringify', 'sampleKeyed']) {
+  for (const fn of ['canonicalJsonHash', 'canonicalBinaryHash', 'hashString', 'hashKeyId', 'stableStringify', 'sampleKeyed']) {
     assert.equal(typeof corePublic[fn], 'function', `@gelatin/engine/core exports ${fn}`);
   }
 
-  const { sampleKeyed, canonicalBinaryHash, canonicalJsonHash, hashString, stableStringify } = corePublic;
+  const { sampleKeyed, hashKeyId, canonicalBinaryHash, canonicalJsonHash, hashString, stableStringify } = corePublic;
+
+  // Known-answer test vectors (GE-009): bit-exact regression lock across Node/browsers/versions.
+  assert.equal(sampleKeyed(42, 'scatter', 'tree_07', 0), 0.7140580944251269);
+  assert.equal(sampleKeyed(42, 'scatter', 'tree_07', 1), 0.15384344989433885);
+  assert.equal(sampleKeyed('gelatin-v1', 'pores', 'cheek_L', 3), 0.19773830217309296);
+  assert.equal(sampleKeyed(42, 'texel', 123456, 0), 0.3840661100111902);
+  assert.equal(hashKeyId('pores'), 3845324782);
+  assert.equal(hashKeyId(123456), 3173061056);
+  assert.equal(sampleKeyed(42, hashKeyId('pores'), 123456, 2), 0.013412964530289173);
 
   // sampleKeyed: deterministic, [0, 1), order-independent, prefix-separator safe
   const a1 = sampleKeyed(42, 'scatter', 'tree_07', 0);

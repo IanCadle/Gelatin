@@ -149,6 +149,7 @@ void main() {
       const glStubPrefix = `#version 300 es
 precision highp float;
 uniform vec4 E[16]; uniform vec4 M[23]; uniform int A;
+float g4_fCr=-1.,g4_fSp=-1.,g4_fSs=-1.,g4_fShR=.5; vec3 g4_fShC=vec3(0.); bool g4_fShOn=false;
 in vec3 wp, wn, lpos; in vec2 uv0, uv1; in vec4 at, vc, wt; out vec4 fc;
 #define TIME E[0].w
 vec3 vDir(vec3 p){return normalize(E[0].xyz-p);}
@@ -615,8 +616,18 @@ test('7. Jimenez SSSS: 0 passes/VRAM when off; 3-pass skin-only depth-equal + st
     const p1Ds = p1Draws[0].pipeline.d.depthStencil;
     assert.equal(p1Ds.depthWriteEnabled, false, `msaa=${msaa}: Pass 1 is depthReadOnly`);
     assert.equal(p1Ds.depthCompare, msaa > 1 ? 'greater-equal' : 'equal', `msaa=${msaa}: Pass 1 uses depth-equal / greater-equal`);
-    assert.equal(p1Ds.stencilFront.passOp, 'replace', `msaa=${msaa}: Pass 1 writes stencil = 1 on passing skin pixels`);
-    assert.equal(p1Ds.stencilWriteMask, 1, `msaa=${msaa}: Pass 1 writes bit 0 only`);
+    if (msaa > 1) {
+      const p0Draws = log.calls.filter((c) => c.pass?.label === 'ssss-msaa-stencil-mark');
+      assert.equal(p0Draws.length, 1, 'msaa=4: Pass 0 ssss-msaa-stencil-mark writes exact 4x MSAA depth-equal stencil=1');
+      assert.equal(p0Draws[0].pipeline.d.depthStencil.depthCompare, 'equal', 'msaa=4: Pass 0 uses hardware depthCompare=equal');
+      assert.equal(p0Draws[0].pipeline.d.depthStencil.stencilFront.passOp, 'replace', 'msaa=4: Pass 0 writes stencil=1');
+      assert.equal(p0Draws[0].pipeline.d.depthStencil.stencilWriteMask, 1, 'msaa=4: Pass 0 writes bit 0 only');
+      assert.equal(p1Ds.stencilFront.compare, 'equal', 'msaa=4: Pass 1 tests resolved MSAA stencil == 1');
+      assert.equal(p1Ds.stencilWriteMask, 0, 'msaa=4: Pass 1 preserves resolved MSAA stencil');
+    } else {
+      assert.equal(p1Ds.stencilFront.passOp, 'replace', 'msaa=1: Pass 1 writes stencil = 1 on passing skin pixels');
+      assert.equal(p1Ds.stencilWriteMask, 1, 'msaa=1: Pass 1 writes bit 0 only');
+    }
     assert.equal(p2Draws[0].pipeline.d.depthStencil.stencilFront.compare, 'equal', `msaa=${msaa}: Pass 2 tests stencil == 1`);
     assert.equal(p3Draws[0].pipeline.d.depthStencil.stencilFront.compare, 'equal', `msaa=${msaa}: Pass 3 tests stencil == 1`);
     assert.equal(p3Draws[0].pipeline.d.fragment.targets[0].blend.color.operation, 'add', `msaa=${msaa}: Pass 3 additive signed delta onto rt.h`);

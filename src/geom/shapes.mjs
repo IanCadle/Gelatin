@@ -16,7 +16,7 @@ export { lathe, loftSpline, tubeSpline, sweep, samplePathFrames } from './parame
 export { extrude2D };
 /** Alias for `extrude2D`. */
 export const extrude = extrude2D;
-export { polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine } from './polygon.mjs';
+export { polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine, triangulateContours } from './polygon.mjs';
 export { convexHull3D, voronoiFracture } from './hull.mjs';
 export { involuteGear } from './gear.mjs';
 export { sdfMesh } from './sdf-mesh.mjs';

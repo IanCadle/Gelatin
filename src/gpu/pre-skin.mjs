@@ -1,6 +1,7 @@
 // @gelatin/engine/gpu/pre-skin — Lazy Once-Per-Frame Ping-Pong Compute Pre-Skinning (2x48 B {pos,norm,tan}) + rg16float Motion Vectors
 // Zero bytes in eager @gelatin/engine/gpu boot bundle; strictly WebGPU 1.0 legal (<= 8 storage buffers, <= 128 MiB slices,
 // RangeAllocator stable slots across hides/adds/removes, deformed Gram-Schmidt tangent at loc 6, defineMaterial + custom render states).
+import { warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F, G0_FM, G1_I, V_COL } from './shaders-core.mjs';
 import { traitBits, traitConstants } from './pbr-include.mjs';
 import { RangeAllocator } from './scene-records.mjs';
@@ -12,15 +13,25 @@ export const PRE_SKIN_LAYOUT = /* @__PURE__ */ Object.freeze({ strideBytes: 48, 
 const KHR_EXT_BIT = traitBits({ KHR_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
 
+const isPow2 = (n) => Number.isSafeInteger(n) && n > 0 && (n & (n - 1)) === 0;
 function gcd(a, b) { let x = Math.abs(a | 0), y = Math.abs(b | 0); while (y) { const t = x % y; x = y; y = t; } return x || 1; }
 function sliceBuf(bufSize, rawElemStart, elemCount, strideBytes, maxBind, align, label) {
+  if (!Number.isSafeInteger(bufSize) || bufSize < 0 || !Number.isSafeInteger(rawElemStart) || rawElemStart < 0 || !Number.isSafeInteger(elemCount) || elemCount < 0 || !Number.isSafeInteger(strideBytes) || strideBytes <= 0 || !isPow2(align) || align < 4 || !Number.isSafeInteger(maxBind) || maxBind < 4) {
+    throw new RangeError(`[Gelatin] Invalid GPU storage slice parameters for "${label}".`);
+  }
   const step = (align / gcd(align, strideBytes)) * strideBytes;
   const rawStart = rawElemStart * strideBytes;
-  const rawEnd = Math.max(rawStart + strideBytes, (rawElemStart + Math.max(1, elemCount)) * strideBytes);
+  const rawEnd = (rawElemStart + Math.max(1, elemCount)) * strideBytes;
+  if (rawEnd > bufSize) {
+    throw new RangeError(`[Gelatin] GPU storage slice for "${label}" [${rawStart}..${rawEnd}] exceeds buffer size (${bufSize} bytes).`);
+  }
   const offset = Math.floor(rawStart / step) * step;
   const need = Math.ceil((rawEnd - offset) / 4) * 4;
   if (need > maxBind) {
     throw new RangeError(`[Gelatin] GPU storage slice for "${label}" requires ${need} bytes, exceeding 128 MiB binding limit (${maxBind} bytes).`);
+  }
+  if (offset + need > bufSize) {
+    throw new RangeError(`[Gelatin] GPU storage slice for "${label}" [${offset}..${offset + need}] exceeds buffer size (${bufSize} bytes).`);
   }
   return { offset, size: Math.min(bufSize - offset, Math.max(16, need)), relIndex: rawElemStart - (offset / strideBytes) };
 }
@@ -157,6 +168,28 @@ export const VB_PRESKIN = /* @__PURE__ */ Object.freeze([
   }),
 ]);
 
+export const VB_PRESKIN_SCALAR = /* @__PURE__ */ Object.freeze([
+  Object.freeze({
+    arrayStride: 48, stepMode: 'vertex',
+    attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x3' },  // SkinnedOut.pos.xyz
+      { shaderLocation: 1, offset: 16, format: 'float32x3' }, // SkinnedOut.norm.xyz
+      { shaderLocation: 6, offset: 32, format: 'float32x4' }, // SkinnedOut.tan (deformed Gram-Schmidt tangent!)
+      { shaderLocation: 7, offset: 28, format: 'float32' },   // SkinnedOut.norm.w -> G4FieldInput.vertexScalar!
+    ],
+  }),
+  VB_PRESKIN[1],
+  VB_PRESKIN[2],
+]);
+
+/** Patch a `defineMaterial` mesh vertex shader reading `vertexScalar` so pre-skinned draws stream `outCur.norm.w` (offset 28) at `@location(7)`. */
+export function patchPreSkinVertexScalarWgsl(code) {
+  if (!code || !code.includes('let g4_vs=0.0;')) return null;
+  return code
+    .replace('@location(6)tangent:vec4f};', '@location(6)tangent:vec4f,@location(7)vScalar:f32};')
+    .replace('let g4_vs=0.0;', 'let g4_vs=v.vScalar;');
+}
+
 const VB_PRESKIN_MOTION = /* @__PURE__ */ Object.freeze([
   ...VB_PRESKIN,
   Object.freeze({
@@ -278,6 +311,7 @@ export class PreSkinSystem {
       version: s.version,
       generation: this.generation,
       historyValid: s.historyValid,
+      dispatched: Boolean(s.dispatched),
       buffer: this.outCur,
       prevBuffer: this.outPrev,
     };
@@ -349,7 +383,14 @@ export class PreSkinSystem {
       this._growPingPong(enc, this.allocator.size + vc);
       offset = this.allocator.alloc(vc);
     }
-    s = { offset, count: vc, meshId: rec.mesh.id, version: this._slotVer++, historyValid: false, lastVisible: rec.visible !== false };
+    s = { offset, count: vc, meshId: rec.mesh.id, version: this._slotVer++, historyValid: false, dispatched: false, lastVisible: rec.visible !== false };
+    if (!rec.mesh._warnedMorphTan) {
+      const mts = rec.mesh.targets?.length ? rec.mesh.targets : rec.mesh.source?.morphTargets;
+      if (mts?.some((t) => t?.tangents?.length > 0)) {
+        rec.mesh._warnedMorphTan = true;
+        warnOnce('Pre-skin compute does not yet consume MorphTarget.tangents deltas; base vertex tangents are still deformed by the skinning matrix.');
+      }
+    }
     this.slots.set(rec, s);
     if (rec.id != null) this.slotsById.set(String(rec.id), rec);
     return s;
@@ -411,6 +452,9 @@ export class PreSkinSystem {
 
     const fn = pipes.described[baseKey];
     const baseDesc = pipes._desc ? pipes._desc(fn, eff) : fn();
+    const rawCode = baseDesc._code ?? baseDesc.vertex?.module?.code ?? fn.code;
+    const vsScalarCode = patchPreSkinVertexScalarWgsl(rawCode);
+    const scalarMod = vsScalarCode ? pipes._mod(vsScalarCode) : null;
     const ep = blend && baseDesc.fragment?.entryPoint === 'fs_pbr' ? 'fs_pbr_blend' : baseDesc.fragment?.entryPoint;
     const canTrim = eff >= 0 && baseDesc.fragment && TRIM_FS_RE.test(ep);
     const vertConst = /^vs_pbr/.test(baseDesc.vertex?.entryPoint) && eff >= 0 ? { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } : undefined;
@@ -438,8 +482,8 @@ export class PreSkinSystem {
     const desc = {
       ...baseDesc,
       label: `preskin:${baseKey}`,
-      vertex: { ...baseDesc.vertex, buffers: VB_PRESKIN, ...(vertConst ? { constants: vertConst } : null) },
-      ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, entryPoint: ep, targets, ...(fragConst ? { constants: fragConst } : null) } } : null),
+      vertex: { ...baseDesc.vertex, ...(scalarMod ? { module: scalarMod } : null), buffers: scalarMod ? VB_PRESKIN_SCALAR : VB_PRESKIN, ...(vertConst ? { constants: vertConst } : null) },
+      ...(baseDesc.fragment ? { fragment: { ...baseDesc.fragment, ...(scalarMod ? { module: scalarMod } : null), entryPoint: ep, targets, ...(fragConst ? { constants: fragConst } : null) } } : null),
       ...(depthStencil ? { depthStencil } : null),
       multisample: { count: rttFormat ? 1 : sc },
     };
@@ -520,6 +564,7 @@ export class PreSkinSystem {
 
   /** Dispatch once-per-frame pre-skinning compute pass for all unique active skinned parent records in `world`. */
   dispatch(enc, world, tsWrites = null) {
+    for (const s of this.slots.values()) s.dispatched = false;
     const skinned = world?.skinned;
     if (!skinned?.length || !world.joints?.buffer) { this.dispatchedVerts = 0; return 0; }
     // Flip ping-pong phase at start of a new presented frame so post-render pickAt/RTT always sees current outCur!
@@ -618,6 +663,7 @@ export class PreSkinSystem {
         });
         pass.setBindGroup(0, bg);
         pass.dispatchWorkgroups(Math.ceil(vc / 64), 1, 1);
+        slot.dispatched = true;
       }
     }
 
@@ -626,6 +672,7 @@ export class PreSkinSystem {
       for (let i = 0; i < csrList.length; i++) {
         const { r, slot } = csrList[i];
         this._csr.dispatchOne(pass, world, r, slot.offset, outCur, i, csrWeightMap.get(r));
+        slot.dispatched = true;
       }
     }
 

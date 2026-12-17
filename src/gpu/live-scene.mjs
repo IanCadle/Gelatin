@@ -308,7 +308,7 @@ export class LiveScene {
     let s = this.skins.get(source);
     if (!s) {
       const pose = jointsOf(source);
-      s = { source, users: 0, joints: Math.max(1, source.jointCount ?? source.joints?.length ?? (pose ? Math.floor(pose.length / 16) : 64)) };
+      s = { source, users: 0, joints: Math.max(1, source.jointCount ?? source.joints?.length ?? (pose ? Math.floor(pose.length / 16) : 64)), _lastPose: pose?.length ? Float32Array.from(pose) : null };
       this.skins.set(source, s); this.openSkin(s);
     }
     return s;
@@ -338,6 +338,14 @@ export class LiveScene {
     const room = s?.joints ?? source.jointCount ?? source.joints?.length ?? (kept ? kept.length / 16 : Infinity);
     if (pose.length > room * 16) return refuse(`Skin "${ref}" has ${room} joints, got matrices for ${pose.length / 16}.`);
     // The scene keeps the pose, so an object added later, or a lost graphics device, starts from it.
+    if (s) {
+      const lp = s._lastPose;
+      let changed = !lp || lp.length !== pose.length;
+      if (!changed) for (let k = 0; k < pose.length; k++) if (lp[k] !== pose[k]) { changed = true; break; }
+      if (!changed) return true;
+      if (!lp || lp.length !== pose.length) s._lastPose = Float32Array.from(pose);
+      else lp.set(pose);
+    }
     if (kept !== pose) { if (kept?.length >= pose.length) for (let k = 0; k < pose.length; k++) kept[k] = pose[k]; else source.jointMatrices = Float32Array.from(pose); }
     if (s) { this.posed(s); this.shadowVersion++; }
     return true;
@@ -540,7 +548,12 @@ export class LiveScene {
   setMorph(r, weights) {
     if (!r.mesh.targets.length && !r.mesh.source?.morphOffsets) return refuse(`Object "${r.id}" has no morph targets.`);
     if (!weights?.length || !Array.prototype.every.call(weights, Number.isFinite)) return refuse(`updateMorphWeights("${r.id}") needs a list of finite numbers, one for each morph target.`);
+    const prev = r._lastMorph ?? r.obj.morphWeights ?? r.mesh.source.morphWeights;
+    let changed = !prev || prev === weights || prev.length !== weights.length;
+    if (!changed) for (let k = 0; k < weights.length; k++) if (prev[k] !== weights[k]) { changed = true; break; }
+    if (!changed) return true;
     r.obj.morphWeights = Array.from(weights);
+    r._lastMorph = Float32Array.from(weights);
     this.morphed(r);
     if (r.visible && r.castShadow) this.shadowVersion++;
     return true;

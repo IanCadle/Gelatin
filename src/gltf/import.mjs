@@ -757,10 +757,14 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       let indices = topo.indices;
 
       // Read all morph targets (no 8-target cap) before potential flat-normal un-indexing so deltas stay aligned.
+      const meshTargetNames = Array.isArray(glMesh.extras?.targetNames) ? glMesh.extras.targetNames : null;
       let morphTargets = null;
       if (Array.isArray(prim.targets) && prim.targets.length > 0) {
         morphTargets = prim.targets.map((t, ti) => {
           const target = {};
+          if (typeof meshTargetNames?.[ti] === 'string' && meshTargetNames[ti].length > 0) {
+            target.name = meshTargetNames[ti];
+          }
           for (const [key, name] of [['positions', 'POSITION'], ['normals', 'NORMAL'], ['tangents', 'TANGENT']]) {
             if (t?.[name] === undefined) continue;
             const what = `${where} morph target[${ti}] ${name}`;
@@ -834,6 +838,9 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       if (morphTargets) {
         meshData.morphTargets = morphTargets;
         if (defaultWeights) meshData.morphWeights = new Float32Array(defaultWeights);
+        if (meshTargetNames?.some((n) => typeof n === 'string' && n.length > 0)) {
+          meshData.morphTargetNames = morphTargets.map((t, ti) => t.name ?? `target_${ti}`);
+        }
       }
 
       const rawMappings = prim.extensions?.KHR_materials_variants?.mappings;
@@ -851,10 +858,14 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
       });
     }
 
+    const targetNamesOut = Array.isArray(glMesh.extras?.targetNames)
+      ? glMesh.extras.targetNames.map((n, ti) => (typeof n === 'string' && n.length > 0 ? n : `target_${ti}`))
+      : null;
     return {
       index: mi,
       name: meshName,
       weights: defaultWeights,
+      ...(targetNamesOut ? { targetNames: targetNamesOut } : {}),
       primitives,
     };
   });

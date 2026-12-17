@@ -220,6 +220,8 @@ export interface GltfMeshData extends MeshData {
   tangents?: Float32Array;
   /** Rest weight of each morph target. */
   morphWeights?: Float32Array;
+  /** Optional morph target names decoded from `mesh.extras.targetNames`. */
+  morphTargetNames?: string[];
   /** Set for points and lines; absent for triangles. */
   topology?: string;
   /** False when the glTF primitive omitted `NORMAL` (preserves shared indices for `dpdx/dpdy` flat shading). */
@@ -264,6 +266,8 @@ export interface GltfMeshEntry {
   index: number;
   name: string;
   weights: Float32Array | null;
+  /** Optional morph target names from `mesh.extras.targetNames`. */
+  targetNames?: string[];
   primitives: GltfPrimitiveEntry[];
 }
 
@@ -392,6 +396,8 @@ export interface GltfExportOptions {
   sceneName?: string;
   /** Also export objects with `visible: false`. */
   includeHidden?: boolean;
+  /** Emit glTF 2.0 `accessor.sparse` for morph targets whose non-zero deltas cover < 40% of vertices (default `true`). */
+  sparseMorphs?: boolean;
 }
 
 export type GlbBinaryInput = ArrayBuffer | ArrayBufferView;

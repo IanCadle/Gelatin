@@ -1,60 +1,123 @@
 // @gelatin/engine/gpu/strands — Lazy Curve-Expanded Strands, d'Eon/Chiang 3-Lobe BSDF, Zinke Dual Scattering & 4-Layer Deep Opacity Maps
 // Zero bytes in eager @gelatin/engine/gpu boot bundle; 100% baseline WebGPU 1.0 legal (<= 8 storage buffers, <= 16 sampled textures,
 // r32float read strictly via unfilterable-float textureLoad, zero-copy external GPUBuffer support, deferred retirement & 0 leaks on destroy).
-import { clamp, entryTransform, mat4, parseColorLinear } from '../core/index.mjs';
+import { clamp, entryTransform, mat4, normalizeLight, parseColorLinear, warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL } from './shaders-core.mjs';
 
 export const STRAND_UNIFORM_BYTES = 256; // 16 x vec4 (rootMat, prevRootMat, baseColor+melanin, absorption+ior, rough+tilt+dual, radii+flags, jitter+tip, domParams)
-export const DOM_UNIFORM_BYTES = 96;     // mat4x4f viewProj (64) + vec4f layerDepths (16) + vec4f params (16)
+export const MAX_DOM_LIGHTS = 4;         // Slot 0 = sun (-1), Slots 1..3 = up to 3 shadow-casting local lights
+export const DOM_SLOT_BYTES = 96;        // mat4x4f viewProj (64) + vec4f layerDepths (16) + vec4f params (16)
+export const DOM_PASS_STRIDE = 256;      // minUniformBufferOffsetAlignment = 256 B per dynamic DOM pass slot
+export const DOM_UNIFORM_BYTES = 400;    // slots: array<DomSlot, 4> (384 B) + lightIds: vec4i (16 B)
 
-// Shared 4-layer Deep Opacity Map WGSL snippet injected into @group(3) bindings 4..7 on PBR/defineMaterial/shadow-catcher shaders.
-// Uses unfilterable-float r32float front depth via textureLoad + filtered rgba16float 4-slab cumulative optical depth.
-export const DOM_SUN_VIS_WGSL_DECL = `struct DomUniforms{viewProj:mat4x4f,layerDepths:vec4f,params:vec4f};
-@group(3)@binding(4)var<uniform>u_dom:DomUniforms;
-@group(3)@binding(5)var domOpacityTex:texture_2d<f32>;
-@group(3)@binding(6)var domDepthTex:texture_2d<f32>;
+// Shared 4-layer x 4-light Deep Opacity Map atlas WGSL snippet injected into @group(3) bindings 4..7 on PBR/defineMaterial/shadow-catcher shaders.
+// Uses unfilterable-float r32float 2d-array front depth via textureLoad + filtered rgba16float 2d-array 4-slab cumulative optical depth (0 extra texture bindings!).
+export const DOM_SUN_VIS_WGSL_DECL = `struct DomSlot{viewProj:mat4x4f,layerDepths:vec4f,params:vec4f};
+struct DomAtlasUniforms{slots:array<DomSlot,4>,lightIds:vec4i};
+@group(3)@binding(4)var<uniform>u_dom:DomAtlasUniforms;
+@group(3)@binding(5)var domOpacityTex:texture_2d_array<f32>;
+@group(3)@binding(6)var domDepthTex:texture_2d_array<f32>;
 @group(3)@binding(7)var domSampler:sampler;
-fn evalDomTau(wp:vec3f,N:vec3f)->f32{
-  if(u_dom.params.w<0.5){return 0.0;}
-  let p=u_dom.viewProj*vec4f(wp+N*u_dom.params.y,1.0);
-  if(abs(p.w)<1e-6){return 0.0;}
+var<private> g4_curLi:i32=-1;
+fn evalDomSlotTau(slot:i32,wp:vec3f,N:vec3f)->f32{
+  let s=u_dom.slots[slot];
+  if(s.params.w<0.5){return 0.0;}
+  let p=s.viewProj*vec4f(wp+N*s.params.y,1.0);
+  if(p.w<=1e-6){return 0.0;}
   let ndc=p.xyz/p.w;
   let uv=vec2f(ndc.x*0.5+0.5,0.5-ndc.y*0.5);
   if(uv.x<=0.002||uv.x>=0.998||uv.y<=0.002||uv.y>=0.998||ndc.z<=0.0||ndc.z>=1.0){return 0.0;}
   let dims=vec2i(textureDimensions(domDepthTex));
   let px=clamp(vec2i(uv*vec2f(dims)),vec2i(0),max(dims-vec2i(1),vec2i(0)));
-  let z0=textureLoad(domDepthTex,px,0).r;
+  let z0=textureLoad(domDepthTex,px,slot,0).r;
   if(z0>=0.9999||ndc.z<=z0){return 0.0;}
-  let slabs=textureSampleLevel(domOpacityTex,domSampler,clamp(uv,vec2f(0.001),vec2f(0.999)),0.0);
+  let slabs=textureSampleLevel(domOpacityTex,domSampler,clamp(uv,vec2f(0.001),vec2f(0.999)),slot,0.0);
   let dz=ndc.z-z0;
-  let ld=u_dom.layerDepths;
+  let ld=s.layerDepths;
   let f0=clamp(dz/max(ld.x,1e-5),0.0,1.0);
   let f1=clamp((dz-ld.x)/max(ld.y-ld.x,1e-5),0.0,1.0);
   let f2=clamp((dz-ld.y)/max(ld.z-ld.y,1e-5),0.0,1.0);
   let f3=clamp((dz-ld.z)/max(ld.w-ld.z,1e-5),0.0,1.0);
-  return max(slabs.x*f0+slabs.y*f1+slabs.z*f2+slabs.w*f3,0.0)*u_dom.params.x;
+  return max(slabs.x*f0+slabs.y*f1+slabs.z*f2+slabs.w*f3,0.0)*s.params.x;
 }
-fn evalSunVis(wp:vec3f,N:vec3f)->f32{return exp(-evalDomTau(wp,N));}
+fn findDomSlot(lightIdx:i32)->i32{
+  if(lightIdx<0){return select(-1,0,u_dom.lightIds.x==-1&&u_dom.slots[0].params.w>=0.5);}
+  if(u_dom.lightIds.y==lightIdx){return 1;}
+  if(u_dom.lightIds.z==lightIdx){return 2;}
+  if(u_dom.lightIds.w==lightIdx){return 3;}
+  return -1;
+}
+fn evalDomTau(wp:vec3f,N:vec3f)->f32{return evalDomSlotTau(0,wp,N);}
+fn evalLightVis(lightIdx:i32,wp:vec3f,N:vec3f)->f32{
+  let sl=findDomSlot(lightIdx);
+  if(sl<0){return 1.0;}
+  return exp(-evalDomSlotTau(sl,wp,N));
+}
+fn evalSunVis(wp:vec3f,N:vec3f)->f32{return evalLightVis(-1,wp,N);}
 `;
 
 const SHADE_ANCHOR = 'fn shadePbrSurfaceEx(';
+const PT_FAST_ANCHOR = 'fn evPtFast(';
+const PT_EXT_ANCHOR = 'fn evPtFastExt(';
 const SH_CALL_ORIG = 'sh=evSh(wp,Ng,i.clip.xy,dx,dy);}';
 const SH_CALL_HOOK = 'sh=evSh(wp,Ng,i.clip.xy,dx,dy)*evalSunVis(wp,Ng);}';
+const PT_RET_ORIG = 'return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*at);}';
+const PT_RET_HOOK = 'if(recSh&&g4_curLi>=0){at*=evalLightVis(g4_curLi,wp,Ng);}return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*at);}';
+const PT_EXT_RET_ORIG = 'return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*em.rgb*at);}';
+const PT_EXT_RET_HOOK = 'if(recSh){at*=evalLightVis(i32(li),wp,Ng);}return evalBrdfFast(N,T,B,V,L,dot(N,L),bp)*(lt.colorPower.rgb*em.rgb*at);}';
+const PT_UNI_CALL = 'dR+=evPtFast(u_frame.lights[li],wp,Ng,N,T,B,V,bp,rS);';
+const PT_UNI_HOOK = 'g4_curLi=i32(li);dR+=evPtFast(u_frame.lights[li],wp,Ng,N,T,B,V,bp,rS);';
+const PT_CL_CALL = 'dR+=evPtFast(clusterLights[clusterIndices[cl.x+ci]],wp,Ng,N,T,B,V,bp,rS);';
+const PT_CL_HOOK = 'let g4_ci=clusterIndices[cl.x+ci];g4_curLi=i32(g4_ci);dR+=evPtFast(clusterLights[g4_ci],wp,Ng,N,T,B,V,bp,rS);';
+const PT_CL_EXT_CALL = 'else{dR+=evPtFast(clusterLights[cI],wp,Ng,N,T,B,V,bp,rS);}';
+const PT_CL_EXT_HOOK = 'else{g4_curLi=i32(cI);dR+=evPtFast(clusterLights[cI],wp,Ng,N,T,B,V,bp,rS);}';
 const SC_SH_ORIG = 'shadowVis=evSh(i.worldPos,N,i.clip.xy,dx,dy);}';
 const SC_SH_HOOK = 'shadowVis=evSh(i.worldPos,N,i.clip.xy,dx,dy)*evalSunVis(i.worldPos,N);}';
+const SC_LOC_RET_ORIG = 'return mix(1.0,evLocSh(wp,N,lt.spotExtra.z,lt.posRange.xyz),clamp(w,0.0,1.0));';
+const SC_LOC_RET_HOOK = 'return mix(1.0,evLocSh(wp,N,lt.spotExtra.z,lt.posRange.xyz)*evalLightVis(g4_curLi,wp,N),clamp(w,0.0,1.0));';
+const SC_UNI_CALL = 'shadowVis=min(shadowVis,scLocVis(u_frame.lights[li],i.worldPos,N));';
+const SC_UNI_HOOK = 'g4_curLi=i32(li);shadowVis=min(shadowVis,scLocVis(u_frame.lights[li],i.worldPos,N));';
+const SC_CL_CALL = 'shadowVis=min(shadowVis,scLocVis(clusterLights[clusterIndices[cl.x+ci]],i.worldPos,N));';
+const SC_CL_HOOK = 'let g4_sci=clusterIndices[cl.x+ci];g4_curLi=i32(g4_sci);shadowVis=min(shadowVis,scLocVis(clusterLights[g4_sci],i.worldPos,N));';
 
 /**
- * Inject generic `@group(3)` per-light sun visibility receiver (`evalSunVis(wp, Ng)`) into any PBR,
- * `defineMaterial`, WBOIT, SSSS, or shadow-catcher WGSL shader without adding bytes to `pbr-include.mjs`.
- * Strictly modulates direct sun irradiance `sh` (never darkens IBL/ambient or local fill lights).
+ * Inject generic `@group(3)` per-light strand DOM visibility receiver (`evalLightVis(lightIdx, wp, Ng)` & `evalSunVis(wp, Ng)`)
+ * into any PBR, `defineMaterial`, WBOIT, SSSS, or shadow-catcher WGSL shader without adding bytes to `pbr-include.mjs`.
+ * Strictly modulates direct light irradiance for sun (`lightIdx == -1`) and up to 3 shadow-casting local lights (never darkens IBL/ambient).
  */
 export function injectSunVisWgsl(code) {
-  if (!code || code.includes('fn evalSunVis(')) return code;
-  let out = code;
-  if (out.includes(SHADE_ANCHOR) && out.includes(SH_CALL_ORIG)) {
-    out = out.replace(SHADE_ANCHOR, `${DOM_SUN_VIS_WGSL_DECL}${SHADE_ANCHOR}`).replace(SH_CALL_ORIG, SH_CALL_HOOK);
-  } else if (out.includes(SC_SH_ORIG)) {
-    out = out.replace('@fragment fn fs_shadow_catcher(', `${DOM_SUN_VIS_WGSL_DECL}@fragment fn fs_shadow_catcher(`).replace(SC_SH_ORIG, SC_SH_HOOK);
+  if (!code || code.includes('fn evalLightVis(')) return code;
+  let out = code, declInserted = false, injected = false;
+  const insertDecl = () => {
+    if (declInserted) return;
+    if (out.includes(PT_EXT_ANCHOR)) out = out.replace(PT_EXT_ANCHOR, `${DOM_SUN_VIS_WGSL_DECL}${PT_EXT_ANCHOR}`);
+    else if (out.includes(PT_FAST_ANCHOR)) out = out.replace(PT_FAST_ANCHOR, `${DOM_SUN_VIS_WGSL_DECL}${PT_FAST_ANCHOR}`);
+    else if (out.includes(SHADE_ANCHOR)) out = out.replace(SHADE_ANCHOR, `${DOM_SUN_VIS_WGSL_DECL}${SHADE_ANCHOR}`);
+    else if (out.includes('@fragment fn fs_shadow_catcher(')) out = out.replace('@fragment fn fs_shadow_catcher(', `${DOM_SUN_VIS_WGSL_DECL}@fragment fn fs_shadow_catcher(`);
+    declInserted = true;
+  };
+  const hasShade = out.includes(SHADE_ANCHOR);
+  const hasSc = out.includes('@fragment fn fs_shadow_catcher(');
+  if (hasShade && out.includes(SH_CALL_ORIG)) {
+    insertDecl();
+    out = out.replace(SH_CALL_ORIG, SH_CALL_HOOK);
+    if (out.includes(PT_RET_ORIG)) out = out.replace(PT_RET_ORIG, PT_RET_HOOK);
+    if (out.includes(PT_EXT_RET_ORIG)) out = out.replace(PT_EXT_RET_ORIG, PT_EXT_RET_HOOK);
+    if (out.includes(PT_UNI_CALL)) out = out.replace(PT_UNI_CALL, PT_UNI_HOOK);
+    if (out.includes(PT_CL_CALL)) out = out.replace(PT_CL_CALL, PT_CL_HOOK);
+    if (out.includes(PT_CL_EXT_CALL)) out = out.replace(PT_CL_EXT_CALL, PT_CL_EXT_HOOK);
+    injected = true;
+  }
+  if (out.includes(SC_SH_ORIG)) {
+    insertDecl();
+    out = out.replace(SC_SH_ORIG, SC_SH_HOOK);
+    if (out.includes(SC_LOC_RET_ORIG)) out = out.replace(SC_LOC_RET_ORIG, SC_LOC_RET_HOOK);
+    if (out.includes(SC_UNI_CALL)) out = out.replace(SC_UNI_CALL, SC_UNI_HOOK);
+    if (out.includes(SC_CL_CALL)) out = out.replace(SC_CL_CALL, SC_CL_HOOK);
+    injected = true;
+  }
+  if (!injected && (hasShade || hasSc || out.includes('fn evSh('))) {
+    warnOnce('injectSunVisWgsl: expected PBR/shadow-catcher sun-visibility anchor not found; strand DOM shadows were not injected into this shader.');
   }
   return out;
 }
@@ -324,36 +387,51 @@ fn evalStrandBsdf(L:vec3f,V:vec3f,T:vec3f,sigmaA:vec3f,bm:f32,bn:f32,alphaRad:f3
   return acc;
 }`;
 
-const STRAND_DOM_EVAL_LOCAL = `fn evalLocalDomTau(wp:vec3f,N:vec3f)->f32{
-  if(u_dom.params.w<0.5){return 0.0;}
-  let p=u_dom.viewProj*vec4f(wp+N*u_dom.params.y,1.0);
-  if(abs(p.w)<1e-6){return 0.0;}
+const STRAND_DOM_EVAL_LOCAL = `fn evalLocalDomSlotTau(slot:i32,wp:vec3f,N:vec3f)->f32{
+  let s=u_dom.slots[slot];
+  if(s.params.w<0.5){return 0.0;}
+  let p=s.viewProj*vec4f(wp+N*s.params.y,1.0);
+  if(p.w<=1e-6){return 0.0;}
   let ndc=p.xyz/p.w;
   let uv=vec2f(ndc.x*0.5+0.5,0.5-ndc.y*0.5);
   if(uv.x<=0.002||uv.x>=0.998||uv.y<=0.002||uv.y>=0.998||ndc.z<=0.0||ndc.z>=1.0){return 0.0;}
   let dims=vec2i(textureDimensions(domDepthTex));
   let px=clamp(vec2i(uv*vec2f(dims)),vec2i(0),max(dims-vec2i(1),vec2i(0)));
-  let z0=textureLoad(domDepthTex,px,0).r;
+  let z0=textureLoad(domDepthTex,px,slot,0).r;
   if(z0>=0.9999||ndc.z<=z0){return 0.0;}
-  let slabs=textureSampleLevel(domOpacityTex,domSampler,clamp(uv,vec2f(0.001),vec2f(0.999)),0.0);
+  let slabs=textureSampleLevel(domOpacityTex,domSampler,clamp(uv,vec2f(0.001),vec2f(0.999)),slot,0.0);
   let dz=ndc.z-z0;
-  let ld=u_dom.layerDepths;
+  let ld=s.layerDepths;
   let f0=clamp(dz/max(ld.x,1e-5),0.0,1.0);
   let f1=clamp((dz-ld.x)/max(ld.y-ld.x,1e-5),0.0,1.0);
   let f2=clamp((dz-ld.y)/max(ld.z-ld.y,1e-5),0.0,1.0);
   let f3=clamp((dz-ld.z)/max(ld.w-ld.z,1e-5),0.0,1.0);
-  return max(slabs.x*f0+slabs.y*f1+slabs.z*f2+slabs.w*f3,0.0)*u_dom.params.x;
+  return max(slabs.x*f0+slabs.y*f1+slabs.z*f2+slabs.w*f3,0.0)*s.params.x;
+}
+fn findLocalDomSlot(lightIdx:i32)->i32{
+  if(lightIdx<0){return select(-1,0,u_dom.lightIds.x==-1&&u_dom.slots[0].params.w>=0.5);}
+  if(u_dom.lightIds.y==lightIdx){return 1;}
+  if(u_dom.lightIds.z==lightIdx){return 2;}
+  if(u_dom.lightIds.w==lightIdx){return 3;}
+  return -1;
+}
+fn evalLocalDomTau(wp:vec3f,N:vec3f)->f32{return evalLocalDomSlotTau(0,wp,N);}
+fn evalLocalLightVis(lightIdx:i32,wp:vec3f,N:vec3f)->f32{
+  let sl=findLocalDomSlot(lightIdx);
+  if(sl<0){return 1.0;}
+  return exp(-evalLocalDomSlotTau(sl,wp,N));
 }`;
 
 export const STRAND_MAIN_WGSL = `${COMMON_WGSL}${PBR_GROUP0_BINDINGS_WGSL}
 ${STRAND_UNIFORM_STRUCT}
-struct DomUniforms{viewProj:mat4x4f,layerDepths:vec4f,params:vec4f};
+struct DomSlot{viewProj:mat4x4f,layerDepths:vec4f,params:vec4f};
+struct DomAtlasUniforms{slots:array<DomSlot,4>,lightIds:vec4i};
 @group(1)@binding(0)var<uniform>u_strand:StrandUniforms;
 @group(1)@binding(1)var<storage,read>curPts:array<f32>;
 @group(1)@binding(2)var<storage,read>segments:array<vec4u>;
-@group(1)@binding(3)var<uniform>u_dom:DomUniforms;
-@group(1)@binding(4)var domOpacityTex:texture_2d<f32>;
-@group(1)@binding(5)var domDepthTex:texture_2d<f32>;
+@group(1)@binding(3)var<uniform>u_dom:DomAtlasUniforms;
+@group(1)@binding(4)var domOpacityTex:texture_2d_array<f32>;
+@group(1)@binding(5)var domDepthTex:texture_2d_array<f32>;
 @group(1)@binding(6)var domSampler:sampler;
 ${READ_CUR_CV}
 ${STRAND_BSDF_WGSL}
@@ -407,7 +485,7 @@ fn strandSunSh(wp:vec3f,N:vec3f)->f32{
   let minW=max(u_strand.radii.z,1.0);
   let clampW=max(trueW,minW);
   let effR=r*(clampW/max(trueW,1e-4));
-  let cov=clamp(trueW/clampW,0.02,1.0);
+  let cov=clamp(trueW/clampW,0.002,1.0);
   let wpExp=wp+side*(sideS*effR);
   let front=safeNormalize(cross(T,side),V);
   let cylN=safeNormalize(side*sideS+front*0.65,V);
@@ -457,6 +535,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
         at=(at*wn*wn)/(d2+max(lt.spotExtra.y*lt.spotExtra.y,0.08));
         if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0.001),dot(-L,safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}
       }
+      if(recSh){at*=evalLocalLightVis(i32(li),wp,N);}
       if(at>1e-4){col+=evalStrandBsdf(L,V,T,sigA,bm,bn,tilt,ior)*(lt.colorPower.rgb*at);}
     }
   }else{
@@ -471,7 +550,8 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
       let cl=clusterGrid[min(u32(uv.x*16.0),15u)+min(u32(uv.y*9.0),8u)*16u+cz*144u];
       let cn=min(cl.y,64u);
       for(var ci=0u;ci<cn;ci=ci+1u){
-        let lt=clusterLights[clusterIndices[cl.x+ci]];if(lt.spotExtra.w<0.5){continue;}
+        let lIdx=clusterIndices[cl.x+ci];
+        let lt=clusterLights[lIdx];if(lt.spotExtra.w<0.5){continue;}
         var L:vec3f;var at=lt.colorPower.w;
         if(lt.spotExtra.w>1.5){L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));}
         else{
@@ -482,6 +562,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
           at=(at*wn*wn)/(d2+max(lt.spotExtra.y*lt.spotExtra.y,0.08));
           if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0.001),dot(-L,safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}
         }
+        if(recSh){at*=evalLocalLightVis(i32(lIdx),wp,N);}
         if(at>1e-4){col+=evalStrandBsdf(L,V,T,sigA,bm,bn,tilt,ior)*(lt.colorPower.rgb*at);}
       }
     }
@@ -543,21 +624,24 @@ fn safeN(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(
   let cMid=u_dom.viewProj*vec4f(wp,1.0);
   let cEdg=u_dom.viewProj*vec4f(wp+side*r,1.0);
   let domSz=max(1.0/max(u_dom.params.z,1e-5),64.0);
-  let trueTx=length((cEdg.xy-cMid.xy)*domSz);
+  let nMid=cMid.xy/max(abs(cMid.w),1e-5);
+  let nEdg=cEdg.xy/max(abs(cEdg.w),1e-5);
+  let trueTx=length((nEdg-nMid)*domSz);
   let clampTx=max(trueTx,1.25);
   let effR=r*(clampTx/max(trueTx,1e-4));
-  let cov=clamp(trueTx/clampTx,0.02,1.0);
+  let cov=clamp(trueTx/clampTx,0.002,1.0);
   let wpExp=wp+side*(sideS*effR);
   return DomVsOut(u_dom.viewProj*vec4f(wpExp,1.0),cov);
 }
 @fragment fn fs_dom_depth(i:DomVsOut)->@location(0)f32{return i.clip.z;}`;
 
 export const STRAND_DOM_OPACITY_WGSL = `${STRAND_DOM_DEPTH_WGSL}
-@group(0)@binding(4)var domDepthTex:texture_2d<f32>;
+@group(0)@binding(4)var domDepthTex:texture_2d_array<f32>;
 @fragment fn fs_dom_opacity(i:DomVsOut)->@location(0)vec4f{
   let dims=vec2i(textureDimensions(domDepthTex));
   let px=clamp(vec2i(i.clip.xy),vec2i(0),max(dims-vec2i(1),vec2i(0)));
-  let z0=textureLoad(domDepthTex,px,0).r;
+  let ly=clamp(i32(round(u_dom.params.w)),0,3);
+  let z0=textureLoad(domDepthTex,px,ly,0).r;
   let dz=max(i.clip.z-z0,0.0);
   let ld=u_dom.layerDepths;
   let tau=i.cov*u_strand.radii.y*u_strand.radii.w;
@@ -713,7 +797,37 @@ function buildDomViewProj(center, radius, sunDir, out) {
   mat4.lookAt(eye, center, up, v);
   mat4.ortho01(-padR, padR, -padR, padR, 0.05, back * 2.5, p);
   mulMat4(p, v, out);
-  return { span: back * 2.5 - 0.05, diameter: padR * 2.0 };
+  return { dRatio: clamp((padR * 2.0) / Math.max(back * 2.5 - 0.05, 0.1), 0.05, 0.9) };
+}
+
+function buildDomPerspViewProj(center, radius, lightPos, spotDir, outerCone, out) {
+  const dx = center[0] - lightPos[0], dy = center[1] - lightPos[1], dz = center[2] - lightPos[2];
+  const dist = Math.hypot(dx, dy, dz);
+  const padR = Math.max(radius * 1.15, 0.15);
+  if (dist <= padR * 0.35) {
+    const fallbackDir = spotDir ? [-spotDir[0], -spotDir[1], -spotDir[2]] : [0, 1, 0];
+    return buildDomViewProj(center, radius, fallbackDir, out);
+  }
+  const lx = dx / dist, ly = dy / dist, lz = dz / dist;
+  const halfAngle = Math.asin(clamp(padR / Math.max(dist, padR * 1.04), 0.03, 0.96));
+  if (spotDir && outerCone != null) {
+    const sl = Math.hypot(spotDir[0], spotDir[1], spotDir[2]) || 1;
+    const cosAng = (lx * spotDir[0] + ly * spotDir[1] + lz * spotDir[2]) / sl;
+    if (cosAng < Math.cos(Math.min(Math.PI, outerCone + halfAngle + 0.05))) return null;
+  }
+  const fovY = clamp(halfAngle * 2.0, 0.12, 2.85);
+  const near = Math.max(0.05, dist - padR * 1.15);
+  const far = Math.max(near + Math.max(padR * 2.5, 0.5), dist + padR * 1.35);
+  const up = Math.abs(ly) > 0.96 ? [1, 0, 0] : [0, 1, 0];
+  const v = new Float32Array(16), p = new Float32Array(16);
+  mat4.lookAt(lightPos, center, up, v);
+  const f = 1 / Math.tan(fovY * 0.5), nf = 1 / (near - far);
+  p[0] = p[5] = f; p[10] = far * nf; p[11] = -1; p[14] = near * far * nf;
+  mulMat4(p, v, out);
+  const zNdc = (d) => (far / (far - near)) * (1 - near / Math.max(d, near));
+  const d0 = zNdc(Math.max(near + 1e-3, dist - radius));
+  const d1 = zNdc(Math.min(far - 1e-3, dist + radius));
+  return { dRatio: clamp(d1 - d0, 0.04, 0.95) };
 }
 
 // ============================================================================
@@ -732,10 +846,19 @@ export class StrandSystem {
     this._wboitPipes = new Map();
     this._motionPipes = new Map();
     this._domMat = new Float32Array(16);
-    this._domUniF = new Float32Array(DOM_UNIFORM_BYTES / 4);
+    this._asideMat = new Float32Array(16);
+    this._syncedEnc = null;
+    this._domAtlasAb = new ArrayBuffer(DOM_UNIFORM_BYTES);
+    this._domAtlasF = new Float32Array(this._domAtlasAb);
+    this._domUniF = this._domAtlasF;
+    this._domAtlasI = new Int32Array(this._domAtlasAb);
+    this._domPassAb = new ArrayBuffer(MAX_DOM_LIGHTS * DOM_PASS_STRIDE);
+    this._domPassF = new Float32Array(this._domPassAb);
     this._domDirty = true;
     this._domActive = false;
     this._domVersion = 1;
+    this.activeDomLights = [];
+    this.domLayerCount = 0;
     this.domDraws = 0;
     this.opaqueDraws = 0;
     this.wboitDraws = 0;
@@ -744,14 +867,17 @@ export class StrandSystem {
     const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F;
     this.domSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.domUniBuf = device.createBuffer({ label: 'strand-dom-uni', size: DOM_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.domPassUniBuf = device.createBuffer({ label: 'strand-dom-pass-uni', size: MAX_DOM_LIGHTS * DOM_PASS_STRIDE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     const RT_TEX = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
-    this.domDepthTex = device.createTexture({ label: 'strand-dom-depth', size: [this.domSize, this.domSize, 1], format: 'r32float', usage: RT_TEX });
-    this.domDepthView = this.domDepthTex.createView();
+    this.domDepthTex = device.createTexture({ label: 'strand-dom-depth', size: [this.domSize, this.domSize, MAX_DOM_LIGHTS], format: 'r32float', usage: RT_TEX });
+    this.domDepthView = this.domDepthTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: MAX_DOM_LIGHTS });
+    this.domDepthLayerViews = Array.from({ length: MAX_DOM_LIGHTS }, (_, k) => this.domDepthTex.createView({ dimension: '2d', baseArrayLayer: k, arrayLayerCount: 1 }));
     this.domZTex = device.createTexture({ label: 'strand-dom-z', size: [this.domSize, this.domSize, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
     this.domZView = this.domZTex.createView();
-    this.domOpacityTex = device.createTexture({ label: 'strand-dom-opacity', size: [this.domSize, this.domSize, 1], format: 'rgba16float', usage: RT_TEX });
-    this.domOpacityView = this.domOpacityTex.createView();
+    this.domOpacityTex = device.createTexture({ label: 'strand-dom-opacity', size: [this.domSize, this.domSize, MAX_DOM_LIGHTS], format: 'rgba16float', usage: RT_TEX });
+    this.domOpacityView = this.domOpacityTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: MAX_DOM_LIGHTS });
+    this.domOpacityLayerViews = Array.from({ length: MAX_DOM_LIGHTS }, (_, k) => this.domOpacityTex.createView({ dimension: '2d', baseArrayLayer: k, arrayLayerCount: 1 }));
 
     this.g1MainBgl = device.createBindGroupLayout({
       label: 'strand-main-g1-bgl',
@@ -760,8 +886,8 @@ export class StrandSystem {
         { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: V, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: F, buffer: { type: 'uniform' } },
-        { binding: 4, visibility: F, texture: { sampleType: 'float', viewDimension: '2d' } },
-        { binding: 5, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 4, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 5, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
         { binding: 6, visibility: F, sampler: { type: 'filtering' } },
       ],
     });
@@ -771,7 +897,7 @@ export class StrandSystem {
         { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
         { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: V, buffer: { type: 'read-only-storage' } },
-        { binding: 3, visibility: V, buffer: { type: 'uniform' } },
+        { binding: 3, visibility: V, buffer: { type: 'uniform', hasDynamicOffset: true } },
       ],
     });
     this.domOpBgl = device.createBindGroupLayout({
@@ -780,8 +906,8 @@ export class StrandSystem {
         { binding: 0, visibility: VF, buffer: { type: 'uniform' } },
         { binding: 1, visibility: V, buffer: { type: 'read-only-storage' } },
         { binding: 2, visibility: V, buffer: { type: 'read-only-storage' } },
-        { binding: 3, visibility: VF, buffer: { type: 'uniform' } },
-        { binding: 4, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 3, visibility: VF, buffer: { type: 'uniform', hasDynamicOffset: true } },
+        { binding: 4, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
       ],
     });
     this.motionG1Bgl = device.createBindGroupLayout({
@@ -935,7 +1061,7 @@ export class StrandSystem {
         { binding: 0, resource: { buffer: e.uniBuf } },
         { binding: 1, resource: { buffer: cur } },
         { binding: 2, resource: { buffer: e.segBuf } },
-        { binding: 3, resource: { buffer: this.domUniBuf } },
+        { binding: 3, resource: { buffer: this.domPassUniBuf, offset: 0, size: DOM_SLOT_BYTES } },
       ],
     });
     e.domOpBg = this.device.createBindGroup({
@@ -945,7 +1071,7 @@ export class StrandSystem {
         { binding: 0, resource: { buffer: e.uniBuf } },
         { binding: 1, resource: { buffer: cur } },
         { binding: 2, resource: { buffer: e.segBuf } },
-        { binding: 3, resource: { buffer: this.domUniBuf } },
+        { binding: 3, resource: { buffer: this.domPassUniBuf, offset: 0, size: DOM_SLOT_BYTES } },
         { binding: 4, resource: this.domDepthView },
       ],
     });
@@ -1039,6 +1165,8 @@ export class StrandSystem {
       prevRootMat: new Float32Array(16),
       historyValid: false,
       needsPrevSync: false,
+      updatedThisFrame: Boolean(desc.prevCurvePositions),
+      prevDirty: Boolean(desc.prevCurvePositions),
       strideFloats: desc.curveBuffer ? ((desc.bufferStrideFloats | 0) === 3 ? 3 : 4) : 4,
       totalCvs: 0,
       segCount: 0,
@@ -1118,10 +1246,12 @@ export class StrandSystem {
           const pp = packCvArray(patch.prevCurvePositions, patch.curveRadii, offs, e.defaultRadius, patch.rootRadius, patch.tipRadius);
           this.device.queue.writeBuffer(e.prevBuf, 0, pp.data);
           this.device.queue.writeBuffer(e.curBuf, 0, packed.data);
+          e.updatedThisFrame = true; e.prevDirty = true; e.needsPrevSync = false;
         } else {
           // Ping-pong swap so previous curBuf becomes prevBuf with ZERO copy!
           const tmp = e.prevBuf; e.prevBuf = e.curBuf; e.curBuf = tmp;
           this.device.queue.writeBuffer(e.curBuf, 0, packed.data);
+          e.updatedThisFrame = true; e.prevDirty = true; e.needsPrevSync = false;
           e.bgDirty = true;
         }
       } else {
@@ -1130,6 +1260,7 @@ export class StrandSystem {
         e.prevBuf = this.device.createBuffer({ label: `strand-prev:${e.id}`, size: packed.data.byteLength, usage: STORAGE });
         this.device.queue.writeBuffer(e.curBuf, 0, packed.data);
         this.device.queue.writeBuffer(e.prevBuf, 0, packed.data);
+        e.updatedThisFrame = false; e.prevDirty = false; e.needsPrevSync = false;
         e.bgDirty = true;
       }
       if (patchOffs || totalCvs !== e.totalCvs) {
@@ -1179,13 +1310,15 @@ export class StrandSystem {
   /** Reset temporal history for one strand set (`id`) or all strands (`id == null`) so teleports emit zero ghost velocity. */
   resetHistory(id = null) {
     if (id == null) {
-      for (const e of this.entries.values()) { e.historyValid = false; e.needsPrevSync = true; }
+      for (const e of this.entries.values()) { e.historyValid = false; e.needsPrevSync = true; e.updatedThisFrame = false; e.prevDirty = false; }
       return true;
     }
     const e = this.entries.get(String(id));
     if (!e) return false;
     e.historyValid = false;
     e.needsPrevSync = true;
+    e.updatedThisFrame = false;
+    e.prevDirty = false;
     return true;
   }
 
@@ -1216,21 +1349,35 @@ export class StrandSystem {
     return out;
   }
 
-  _syncEntryUniforms(enc, r) {
+  /** Sync strand uniforms, root-joint transforms, and held-strand prevBuf copy once per encoder (runs even on `r._aside` mirror/probe renders). */
+  syncUniforms(enc, r) {
+    if (this.disposed || !this.entries.size || this._syncedEnc === enc) return;
+    this._syncedEnc = enc;
+    this._syncEntryUniforms(enc, r, Boolean(r?._aside));
+  }
+
+  _syncEntryUniforms(enc, r, isAside = false) {
     const jx = r._taauJitter?.ndcX ?? r._fF?.[318] ?? 0;
     const jy = r._taauJitter?.ndcY ?? r._fF?.[319] ?? 0;
     for (const e of this.entries.values()) {
       if (!e.visible || e.segCount <= 0) continue;
-      if (e.needsPrevSync && e.curBuf && e.prevBuf && !e.externalCurBuf) {
-        enc.copyBufferToBuffer(e.curBuf, 0, e.prevBuf, 0, Math.min(e.curBuf.size, e.prevBuf.size));
-        e.needsPrevSync = false;
+      let curMat = e.rootMat;
+      if (isAside) {
+        curMat = this._resolveRootMatrix(e, r, this._asideMat);
+      } else {
+        if ((e.needsPrevSync || (!e.updatedThisFrame && e.prevDirty)) && e.curBuf && e.prevBuf && !e.externalCurBuf) {
+          enc.copyBufferToBuffer(e.curBuf, 0, e.prevBuf, 0, Math.min(e.curBuf.size, e.prevBuf.size));
+          e.needsPrevSync = false;
+          e.prevDirty = false;
+        }
+        e.updatedThisFrame = false;
+        if (e.historyValid) e.prevRootMat.set(e.rootMat);
+        this._resolveRootMatrix(e, r, e.rootMat);
+        if (!e.historyValid) { e.prevRootMat.set(e.rootMat); e.historyValid = true; }
       }
-      if (e.historyValid) e.prevRootMat.set(e.rootMat);
-      this._resolveRootMatrix(e, r, e.rootMat);
-      if (!e.historyValid) { e.prevRootMat.set(e.rootMat); e.historyValid = true; }
       const f = e.uniF, u = e.uniU;
-      f.set(e.rootMat, 0);
-      f.set(e.prevRootMat, 16);
+      f.set(curMat, 0);
+      f.set(isAside ? curMat : e.prevRootMat, 16);
       f[32] = e.baseColor[0]; f[33] = e.baseColor[1]; f[34] = e.baseColor[2]; f[35] = e.colorVariation;
       f[36] = e.absorption[0]; f[37] = e.absorption[1]; f[38] = e.absorption[2]; f[39] = e.ior;
       f[40] = e.betaM; f[41] = e.betaN; f[42] = e.cuticleTiltRad; f[43] = e.dualScatter;
@@ -1243,10 +1390,10 @@ export class StrandSystem {
     }
   }
 
-  /** Encode 4-layer Deep Opacity Map subpasses (front r32float depth -> 4-slab rgba16float additive opacity). */
+  /** Encode 4-layer x up-to-4-light Deep Opacity Map atlas (slot 0 = sun, slots 1..3 = up to 3 shadow-casting local lights). */
   encodeDom(enc, r) {
     if (this.disposed || !this.entries.size) return 0;
-    this._syncEntryUniforms(enc, r);
+    this.syncUniforms(enc, r);
     const casters = [];
     let lo0 = Infinity, lo1 = Infinity, lo2 = Infinity, hi0 = -Infinity, hi1 = -Infinity, hi2 = -Infinity;
     for (const e of this.entries.values()) {
@@ -1264,58 +1411,117 @@ export class StrandSystem {
     }
     const env = r._settings?.environment;
     const shStrength = r._settings?.shadows ? (env?.shadowStrength ?? 1) : 0;
+    this._domAtlasF.fill(0);
+    this._domAtlasI[96] = this._domAtlasI[97] = this._domAtlasI[98] = this._domAtlasI[99] = -2;
+    this.activeDomLights = [];
+    this.domLayerCount = 0;
+
     if (!casters.length || shStrength <= 0.001) {
-      this._domUniF.fill(0);
-      this.device.queue.writeBuffer(this.domUniBuf, 0, this._domUniF);
+      this.device.queue.writeBuffer(this.domUniBuf, 0, this._domAtlasAb);
       this._domActive = false;
       return 0;
     }
+
     const center = [(lo0 + hi0) * 0.5, (lo1 + hi1) * 0.5, (lo2 + hi2) * 0.5];
     const radius = Math.max(0.1, Math.hypot(hi0 - lo0, hi1 - lo1, hi2 - lo2) * 0.5);
-    const { span, diameter } = buildDomViewProj(center, radius, env?.sunDir ?? [0.4, 0.8, 0.4], this._domMat);
-    const dRatio = clamp(diameter / Math.max(span, 0.1), 0.05, 0.9);
-    this._domUniF.set(this._domMat, 0);
-    // Progressive 4-layer normalized depth slabs covering the strand volume thickness
-    this._domUniF[16] = dRatio * 0.08;
-    this._domUniF[17] = dRatio * 0.24;
-    this._domUniF[18] = dRatio * 0.55;
-    this._domUniF[19] = dRatio * 1.05;
-    this._domUniF[20] = shStrength;
-    this._domUniF[21] = clamp(radius * 0.003, 0.0005, 0.015);
-    this._domUniF[22] = 1 / this.domSize;
-    this._domUniF[23] = 1.0;
-    this.device.queue.writeBuffer(this.domUniBuf, 0, this._domUniF);
+    const nBias = clamp(radius * 0.003, 0.0005, 0.015);
+    const invDom = 1 / this.domSize;
+    const activeSlots = [];
+    const writeSlot = (slotIdx, lightId, mat, dRatio) => {
+      const aOff = slotIdx * 24;
+      const pOff = slotIdx * 64;
+      this._domAtlasF.set(mat, aOff);
+      this._domAtlasF[aOff + 16] = dRatio * 0.08;
+      this._domAtlasF[aOff + 17] = dRatio * 0.24;
+      this._domAtlasF[aOff + 18] = dRatio * 0.55;
+      this._domAtlasF[aOff + 19] = dRatio * 1.05;
+      this._domAtlasF[aOff + 20] = shStrength;
+      this._domAtlasF[aOff + 21] = nBias;
+      this._domAtlasF[aOff + 22] = invDom;
+      this._domAtlasF[aOff + 23] = 1.0;
+      this._domAtlasI[96 + slotIdx] = lightId;
+      this._domPassF.set(this._domAtlasF.subarray(aOff, aOff + 24), pOff);
+      this._domPassF[pOff + 23] = slotIdx;
+      activeSlots.push(slotIdx);
+      this.activeDomLights.push(lightId);
+    };
+
+    // Slot 0: directional sun
+    const sunDom = buildDomViewProj(center, radius, env?.sunDir ?? [0.4, 0.8, 0.4], this._domMat);
+    writeSlot(0, -1, this._domMat, sunDom.dRatio);
+
+    // Slots 1..3: up to 3 highest-priority shadow-casting local lights (directional, spot, point)
+    const rawLights = r._settings?.lights;
+    if (Array.isArray(rawLights) && rawLights.length > 0) {
+      const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
+      const cands = [];
+      for (let li = 0; li < rawLights.length; li++) {
+        const raw = rawLights[li];
+        if (!raw || raw.enabled === false || !raw.castShadow) continue;
+        const l = normalizeLight(raw, li);
+        if (!l || l.intensity <= 1e-4) continue;
+        const posRel = [l.pos[0] - ox, l.pos[1] - oy, l.pos[2] - oz];
+        let score = l.intensity;
+        if (l.type !== 'directional') {
+          const dist = Math.hypot(center[0] - posRel[0], center[1] - posRel[1], center[2] - posRel[2]);
+          const range = l.range ?? clamp(Math.sqrt(Math.max(l.intensity, 0.1) / 0.002), 45, 5000);
+          if (dist > range + radius) continue;
+          score = l.intensity / (dist * dist + 0.25);
+        }
+        cands.push({ li, l, posRel, score });
+      }
+      cands.sort((a, b) => (b.score - a.score) || (a.li - b.li));
+      let nextSlot = 1;
+      for (let ci = 0; ci < cands.length && nextSlot < MAX_DOM_LIGHTS; ci++) {
+        const { li, l, posRel } = cands[ci];
+        let res = null;
+        if (l.type === 'directional') {
+          res = buildDomViewProj(center, radius, [-l.dir[0], -l.dir[1], -l.dir[2]], this._domMat);
+        } else {
+          res = buildDomPerspViewProj(center, radius, posRel, l.type === 'spot' ? l.dir : null, l.type === 'spot' ? l.outerCone : null, this._domMat);
+        }
+        if (res) writeSlot(nextSlot++, li, this._domMat, res.dRatio);
+      }
+    }
+
+    this.device.queue.writeBuffer(this.domUniBuf, 0, this._domAtlasAb);
+    this.device.queue.writeBuffer(this.domPassUniBuf, 0, this._domPassAb);
     this._domActive = true;
+    this.domLayerCount = activeSlots.length;
 
     let calls = 0;
-    // Subpass 1: Front-most depth z0 into r32float + hardware depth32float Z-buffer
-    const dp = enc.beginRenderPass({
-      label: 'strand-dom-depth',
-      colorAttachments: [{ view: this.domDepthView, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      depthStencilAttachment: { view: this.domZView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
-    });
-    dp.setPipeline(this._domDepthPipe);
-    for (let i = 0; i < casters.length; i++) {
-      const e = casters[i];
-      dp.setBindGroup(0, e.domDepthBg);
-      dp.draw(6, e.segCount, 0, 0);
-      calls++;
-    }
-    dp.end();
+    for (let s = 0; s < activeSlots.length; s++) {
+      const slot = activeSlots[s];
+      const dynOff = slot * DOM_PASS_STRIDE;
+      // Subpass 1: Front-most depth z0 into r32float layer `slot` + hardware depth32float Z-buffer
+      const dp = enc.beginRenderPass({
+        label: slot === 0 ? 'strand-dom-depth' : `strand-dom-depth-l${slot}`,
+        colorAttachments: [{ view: this.domDepthLayerViews[slot], clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+        depthStencilAttachment: { view: this.domZView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+      });
+      dp.setPipeline(this._domDepthPipe);
+      for (let i = 0; i < casters.length; i++) {
+        const e = casters[i];
+        dp.setBindGroup(0, e.domDepthBg, [dynOff]);
+        dp.draw(6, e.segCount, 0, 0);
+        calls++;
+      }
+      dp.end();
 
-    // Subpass 2: Additive 4-slab opacity into rgba16float reading z0 via unfilterable-float textureLoad
-    const op = enc.beginRenderPass({
-      label: 'strand-dom-opacity',
-      colorAttachments: [{ view: this.domOpacityView, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
-    });
-    op.setPipeline(this._domOpPipe);
-    for (let i = 0; i < casters.length; i++) {
-      const e = casters[i];
-      op.setBindGroup(0, e.domOpBg);
-      op.draw(6, e.segCount, 0, 0);
-      calls++;
+      // Subpass 2: Additive 4-slab opacity into rgba16float layer `slot` reading z0 via unfilterable-float textureLoad
+      const op = enc.beginRenderPass({
+        label: slot === 0 ? 'strand-dom-opacity' : `strand-dom-opacity-l${slot}`,
+        colorAttachments: [{ view: this.domOpacityLayerViews[slot], clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }],
+      });
+      op.setPipeline(this._domOpPipe);
+      for (let i = 0; i < casters.length; i++) {
+        const e = casters[i];
+        op.setBindGroup(0, e.domOpBg, [dynOff]);
+        op.draw(6, e.segCount, 0, 0);
+        calls++;
+      }
+      op.end();
     }
-    op.end();
     this.domDraws += calls;
     return calls;
   }
@@ -1387,11 +1593,11 @@ export class StrandSystem {
       for (const b of [e.uniBuf, e.curBuf, e.prevBuf, e.segBuf]) { try { b?.destroy?.(); } catch { /* gone */ } }
     }
     this.entries.clear();
-    for (const b of [this.domUniBuf, this.domDepthTex, this.domZTex, this.domOpacityTex, ...this._retired]) {
+    for (const b of [this.domUniBuf, this.domPassUniBuf, this.domDepthTex, this.domZTex, this.domOpacityTex, ...this._retired]) {
       try { b?.destroy?.(); } catch { /* gone */ }
     }
     this._retired.length = 0;
     this._mainPipes.clear(); this._wboitPipes.clear(); this._motionPipes.clear();
-    this.domUniBuf = this.domDepthTex = this.domZTex = this.domOpacityTex = null;
+    this.domUniBuf = this.domPassUniBuf = this.domDepthTex = this.domZTex = this.domOpacityTex = null;
   }
 }

@@ -186,6 +186,8 @@ export interface CompactScatterFlatOptions {
 export declare function createPRNG(seed?: number | string): PRNG;
 /** 32-bit FNV-1a hash of a string (unsigned 32-bit integer). */
 export declare function hashString(str: string, seed?: number): number;
+/** Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyed()` loops. */
+export declare function hashKeyId(id: string | number): number;
 /** Order-independent, counter-based deterministic sample in `[0, 1)` (FNV-1a mixing + Wellons `lowbias32`). */
 export declare function sampleKeyed(seed: number | string, feature: string | number, id: string | number, component?: number): number;
 /** Canonical deterministic JSON stringifier with sorted keys and O(N) TypedArray/ArrayBuffer/Map/Set support. */
@@ -344,6 +346,10 @@ export interface MaterialInput {
   metallic?: number;
   clearcoat?: number;
   clearcoatRoughness?: number;
+  /** Clearcoat energy-coupling mode: `'layered'` (default, attenuates base by clearcoat Fresnel) or `'additive'` (skips base Fresnel attenuation). */
+  clearcoatMode?: ClearcoatMode;
+  /** Enable screen-space geometric specular AA roughness widening (default `true`; set `false` for crisp micro-specular). */
+  geometricAA?: boolean;
   emissive?: ColorInput;
   emissiveIntensity?: number;
   ior?: number;
@@ -470,6 +476,7 @@ export interface MaterialInput {
   extras?: unknown;
 }
 
+export type ClearcoatMode = 'layered' | 'additive';
 export type PointShapeMode = 'disc' | 'soft' | 'square' | 'ring';
 export type MaterialBlendPreset = 'normal' | 'additive' | 'multiply' | 'subtractive' | 'premultiplied' | 'custom';
 export type CompareFunctionName = 'never' | 'less' | 'equal' | 'less-equal' | 'greater' | 'not-equal' | 'greater-equal' | 'always';
@@ -510,6 +517,8 @@ export interface ResolvedMaterial {
   metallic: number;
   clearcoat: number;
   clearcoatRoughness: number;
+  clearcoatMode?: ClearcoatMode;
+  geometricAA?: boolean;
   emissive: Vec3;
   emissiveIntensity: number;
   ior: number;
@@ -1006,3 +1015,15 @@ export declare function createScene(
     [key: string]: unknown;
   },
 ): GelatinScene;
+
+/** Current `@gelatin/engine` package SemVer string. */
+export declare const ENGINE_VERSION: string;
+
+export interface BuildInfo {
+  readonly name: '@gelatin/engine';
+  readonly version: string;
+  readonly wasmAbiVersion: number;
+}
+
+/** Returns a fresh build metadata snapshot (`{ name, version, wasmAbiVersion }`) for diagnostics and telemetry. */
+export declare function getBuildInfo(): BuildInfo;

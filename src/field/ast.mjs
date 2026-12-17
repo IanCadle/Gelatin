@@ -39,6 +39,7 @@ export const INPUT_TYPES = /* @__PURE__ */ Object.freeze({
   tangent: 'vec4',
   uv1: 'vec2',
   localPos: 'vec3',
+  vertexScalar: 'f32',
 });
 
 const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
@@ -596,6 +597,7 @@ export const tangent = /* @__PURE__ */ input('tangent', 'vec4');
 export const worldTan = tangent;
 export const uv1 = /* @__PURE__ */ input('uv1', 'vec2');
 export const localPos = /* @__PURE__ */ input('localPos', 'vec3');
+export const vertexScalar = /* @__PURE__ */ input('vertexScalar', 'f32');
 
 export function tag(expr, label, file = null, line = null) {
   return asExpr(expr).tag(label, file, line);
@@ -959,6 +961,14 @@ export function isMaterialOutput(obj) {
   return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && !(obj instanceof Expr) && !obj.__isFieldContext;
 }
 
+export function guardNormalExpr(v) {
+  const n = ensureVecType(v, 'vec3', 'material.normal');
+  if (n.op === 'const' && Array.isArray(n.value)) {
+    return n.value[0] ** 2 + n.value[1] ** 2 + n.value[2] ** 2 > 1e-12 ? n : new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]);
+  }
+  return select(gt(dot(n, n), float(1e-12)), n, new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]));
+}
+
 export function normalizeMaterialChannels(raw) {
   for (const key of Object.keys(raw)) {
     if (Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
@@ -977,7 +987,7 @@ export function normalizeMaterialChannels(raw) {
   }
   for (const [ch, spec] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
     const val = raw[ch];
-    if (val != null) out[ch] = spec.type === 'vec3' ? (ch === 'normal' ? ensureVecType(val, 'vec3', 'material.normal') : color(val)) : ensureFloat(val, `material.${ch}`);
+    if (val != null) out[ch] = spec.type === 'vec3' ? (ch === 'normal' ? guardNormalExpr(val) : color(val)) : ensureFloat(val, `material.${ch}`);
   }
   if (raw.opacity instanceof Expr) out.opacity = ensureFloat(raw.opacity, 'material.opacity');
   return out;
@@ -1554,6 +1564,7 @@ export function createBuilderContext() {
     worldTan: { value: worldTan },
     uv1: { value: uv1 },
     localPos: { value: localPos },
+    vertexScalar: { value: vertexScalar },
   });
   return ctx;
 }

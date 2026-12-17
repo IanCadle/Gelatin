@@ -129,6 +129,54 @@ export function quatExtractTwistY(q, out = [0, 0, 0, 1], qOff = 0, outOff = 0) {
   return out;
 }
 
+// Hemisphere-consistent Swing-Twist decomposition (`q = swing * twist`) around any general unit axis.
+// `twist` rotates purely around `axis` (`twist[3] >= 0`); `swing` has zero component along `axis` (`swing[3] >= 0`).
+export function quatSwingTwist(q, axis, outSwing = [0, 0, 0, 1], outTwist = [0, 0, 0, 1]) {
+  let qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+  const qLen = Math.hypot(qx, qy, qz, qw);
+  if (qLen > 1e-12) {
+    const invQ = (qw < 0 ? -1 : 1) / qLen;
+    qx *= invQ; qy *= invQ; qz *= invQ; qw *= invQ;
+  } else {
+    qx = 0; qy = 0; qz = 0; qw = 1;
+  }
+
+  const aLen = Math.hypot(axis[0], axis[1], axis[2]);
+  if (aLen <= 1e-12) {
+    outTwist[0] = 0; outTwist[1] = 0; outTwist[2] = 0; outTwist[3] = 1;
+    outSwing[0] = qx; outSwing[1] = qy; outSwing[2] = qz; outSwing[3] = qw;
+    return { swing: outSwing, twist: outTwist };
+  }
+  const ax = axis[0] / aLen, ay = axis[1] / aLen, az = axis[2] / aLen;
+  const proj = qx * ax + qy * ay + qz * az;
+  let tx = ax * proj, ty = ay * proj, tz = az * proj, tw = qw;
+  const tLen = Math.hypot(tx, ty, tz, tw);
+  if (tLen <= 1e-12) {
+    // Pure 180-degree swing orthogonal to axis: twist is identity and swing carries q.
+    outTwist[0] = 0; outTwist[1] = 0; outTwist[2] = 0; outTwist[3] = 1;
+    outSwing[0] = qx; outSwing[1] = qy; outSwing[2] = qz; outSwing[3] = qw;
+    return { swing: outSwing, twist: outTwist };
+  }
+  const invT = (tw < 0 ? -1 : 1) / tLen;
+  tx *= invT; ty *= invT; tz *= invT; tw *= invT;
+  outTwist[0] = tx; outTwist[1] = ty; outTwist[2] = tz; outTwist[3] = tw;
+
+  // swing = q * conj(twist)
+  let sx = -qw * tx + qx * tw - qy * tz + qz * ty;
+  let sy = -qw * ty + qx * tz + qy * tw - qz * tx;
+  let sz = -qw * tz - qx * ty + qy * tx + qz * tw;
+  let sw = qw * tw + qx * tx + qy * ty + qz * tz;
+  const sLen = Math.hypot(sx, sy, sz, sw);
+  if (sLen > 1e-12) {
+    const invS = (sw < 0 ? -1 : 1) / sLen;
+    sx *= invS; sy *= invS; sz *= invS; sw *= invS;
+  } else {
+    sx = 0; sy = 0; sz = 0; sw = 1;
+  }
+  outSwing[0] = sx; outSwing[1] = sy; outSwing[2] = sz; outSwing[3] = sw;
+  return { swing: outSwing, twist: outTwist };
+}
+
 // Zero-allocation rotation quaternion extraction from column-major 4x4 matrix (matches mat4.decompose().quat).
 export function mat4ToQuat(m, out = [0, 0, 0, 1], mOff = 0, outOff = 0) {
   const c0x = m[mOff],     c0y = m[mOff + 1], c0z = m[mOff + 2];
@@ -310,29 +358,64 @@ export function dualQuatTransformPoint(dq, p, out = [0, 0, 0], dqOff = 0, pOff =
   return out;
 }
 
-// Hemisphere-aligned 4-bone Dual-Quaternion Skinning over packed vertex buffers (prevents candy-wrapper collapse).
-export function skinVerticesDualQuat(positions, normals, joints, weights, dualQuatPalette, outPositions, outNormals = null) {
+// Hemisphere-aligned Dual-Quaternion Skinning over packed 4-bone or variable-weight (>4) CSR vertex buffers.
+export function skinVerticesDualQuat(positions, normals, joints, weights, dualQuatPalette, outPositions, outNormals = null, opts = null) {
   const vertCount = (positions.length / 3) | 0;
+  const useCsr = Boolean(opts?.skinOffsets && opts?.skinJointIds && opts?.skinJointWeights);
+  const sOff = useCsr ? opts.skinOffsets : null;
+  const sIds = useCsr ? opts.skinJointIds : null;
+  const sWgt = useCsr ? opts.skinJointWeights : null;
+  const jointCount = (dualQuatPalette.length / 8) | 0;
+  if (useCsr && sOff.length < vertCount + 1) {
+    throw new RangeError(`skinVerticesDualQuat: skinOffsets length (${sOff.length}) < vertexCount + 1 (${vertCount + 1})`);
+  }
+  const tangents = opts?.tangents ?? null;
+  const outTangents = opts?.outTangents ?? null;
+  const hasTan = Boolean(tangents && outTangents && tangents.length >= vertCount * 4 && outTangents.length >= vertCount * 4);
+
   for (let v = 0; v < vertCount; v++) {
     const v3 = v * 3, v4 = v * 4;
+    const kStart = useCsr ? sOff[v] : v4;
+    const kEnd = useCsr ? sOff[v + 1] : v4 + 4;
+    if (useCsr && (kStart < 0 || kEnd < kStart || kEnd > sIds.length || kEnd > sWgt.length)) {
+      throw new RangeError(`skinVerticesDualQuat: vertex ${v} CSR slice [${kStart}, ${kEnd}) exceeds skin buffers`);
+    }
+    const jArr = useCsr ? sIds : joints;
+    const wArr = useCsr ? sWgt : weights;
+
     let pivotOff = -1;
-    for (let k = 0; k < 4; k++) {
-      if (weights[v4 + k] > 0) { pivotOff = joints[v4 + k] * 8; break; }
+    for (let k = kStart; k < kEnd; k++) {
+      if (wArr[k] > 0) {
+        const j = jArr[k];
+        if (useCsr && (!Number.isInteger(j) || j < 0 || j >= jointCount)) {
+          throw new RangeError(`skinVerticesDualQuat: vertex ${v} joint index ${j} out of range [0, ${jointCount - 1}]`);
+        }
+        pivotOff = j * 8;
+        break;
+      }
     }
     if (pivotOff < 0) {
       outPositions[v3] = positions[v3]; outPositions[v3 + 1] = positions[v3 + 1]; outPositions[v3 + 2] = positions[v3 + 2];
       if (normals && outNormals) {
         outNormals[v3] = normals[v3]; outNormals[v3 + 1] = normals[v3 + 1]; outNormals[v3 + 2] = normals[v3 + 2];
       }
+      if (hasTan) {
+        outTangents[v4] = tangents[v4]; outTangents[v4 + 1] = tangents[v4 + 1];
+        outTangents[v4 + 2] = tangents[v4 + 2]; outTangents[v4 + 3] = tangents[v4 + 3];
+      }
       continue;
     }
     const prx = dualQuatPalette[pivotOff], pry = dualQuatPalette[pivotOff + 1];
     const prz = dualQuatPalette[pivotOff + 2], prw = dualQuatPalette[pivotOff + 3];
     let rx = 0, ry = 0, rz = 0, rw = 0, dx = 0, dy = 0, dz = 0, dw = 0;
-    for (let k = 0; k < 4; k++) {
-      const w = weights[v4 + k];
-      if (w === 0) continue;
-      const o = joints[v4 + k] * 8;
+    for (let k = kStart; k < kEnd; k++) {
+      const w = wArr[k];
+      if (!(w > 0)) continue;
+      const j = jArr[k];
+      if (useCsr && (!Number.isInteger(j) || j < 0 || j >= jointCount)) {
+        throw new RangeError(`skinVerticesDualQuat: vertex ${v} joint index ${j} out of range [0, ${jointCount - 1}]`);
+      }
+      const o = j * 8;
       const qrx = dualQuatPalette[o], qry = dualQuatPalette[o + 1];
       const qrz = dualQuatPalette[o + 2], qrw = dualQuatPalette[o + 3];
       const s = (prx * qrx + pry * qry + prz * qrz + prw * qrw < 0) ? -w : w;
@@ -369,46 +452,188 @@ export function skinVerticesDualQuat(positions, normals, joints, weights, dualQu
       outNormals[v3 + 1] = ny + rw * ncy + (rz * ncx - rx * ncz);
       outNormals[v3 + 2] = nz + rw * ncz + (rx * ncy - ry * ncx);
     }
+    if (hasTan) {
+      const rtx = tangents[v4], rty = tangents[v4 + 1], rtz = tangents[v4 + 2], rtw = tangents[v4 + 3];
+      const tcx = 2 * (ry * rtz - rz * rty);
+      const tcy = 2 * (rz * rtx - rx * rtz);
+      const tcz = 2 * (rx * rty - ry * rtx);
+      outTangents[v4]     = rtx + rw * tcx + (ry * tcz - rz * tcy);
+      outTangents[v4 + 1] = rty + rw * tcy + (rz * tcx - rx * tcz);
+      outTangents[v4 + 2] = rtz + rw * tcz + (rx * tcy - ry * tcx);
+      outTangents[v4 + 3] = rtw;
+    }
   }
   return outPositions;
 }
 
-// 4-bone Linear Blend Skinning over packed vertex buffers (zero-GC companion to DQS).
-export function skinVerticesLBS(positions, normals, joints, weights, jointMatrices, outPositions, outNormals = null) {
+// Linear Blend Skinning over packed 4-bone or variable-weight (>4) CSR vertex buffers
+// with exact 3x3 inverse-transpose cofactor normals and Gram-Schmidt deformed tangents.
+export function skinVerticesLBS(positions, normals, joints, weights, jointMatrices, outPositions, outNormals = null, opts = null) {
   const vertCount = (positions.length / 3) | 0;
+  const useCsr = Boolean(opts?.skinOffsets && opts?.skinJointIds && opts?.skinJointWeights);
+  const sOff = useCsr ? opts.skinOffsets : null;
+  const sIds = useCsr ? opts.skinJointIds : null;
+  const sWgt = useCsr ? opts.skinJointWeights : null;
+  const jointCount = (jointMatrices.length / 16) | 0;
+  if (useCsr && sOff.length < vertCount + 1) {
+    throw new RangeError(`skinVerticesLBS: skinOffsets length (${sOff.length}) < vertexCount + 1 (${vertCount + 1})`);
+  }
+  const hasNorm = Boolean(normals && outNormals);
+  const tangents = opts?.tangents ?? null;
+  const outTangents = opts?.outTangents ?? null;
+  const hasTan = Boolean(tangents && outTangents && tangents.length >= vertCount * 4 && outTangents.length >= vertCount * 4);
+  const indices = opts?.indices ?? null;
+  let singularVerts = null;
+  let linearTans = null;
+  let detSigns = null;
+
   for (let v = 0; v < vertCount; v++) {
     const v3 = v * 3, v4 = v * 4;
     const px = positions[v3], py = positions[v3 + 1], pz = positions[v3 + 2];
-    let ox = 0, oy = 0, oz = 0;
-    let onx = 0, ony = 0, onz = 0;
-    const hasNorm = Boolean(normals && outNormals);
     const nx = hasNorm ? normals[v3] : 0, ny = hasNorm ? normals[v3 + 1] : 0, nz = hasNorm ? normals[v3 + 2] : 0;
-    let wSum = 0;
-    for (let k = 0; k < 4; k++) {
-      const w = weights[v4 + k];
-      if (w === 0) continue;
-      wSum += w;
-      const o = joints[v4 + k] * 16;
-      ox += (jointMatrices[o] * px + jointMatrices[o + 4] * py + jointMatrices[o + 8] * pz + jointMatrices[o + 12]) * w;
-      oy += (jointMatrices[o + 1] * px + jointMatrices[o + 5] * py + jointMatrices[o + 9] * pz + jointMatrices[o + 13]) * w;
-      oz += (jointMatrices[o + 2] * px + jointMatrices[o + 6] * py + jointMatrices[o + 10] * pz + jointMatrices[o + 14]) * w;
-      if (hasNorm) {
-        onx += (jointMatrices[o] * nx + jointMatrices[o + 4] * ny + jointMatrices[o + 8] * nz) * w;
-        ony += (jointMatrices[o + 1] * nx + jointMatrices[o + 5] * ny + jointMatrices[o + 9] * nz) * w;
-        onz += (jointMatrices[o + 2] * nx + jointMatrices[o + 6] * ny + jointMatrices[o + 10] * nz) * w;
-      }
+    const kStart = useCsr ? sOff[v] : v4;
+    const kEnd = useCsr ? sOff[v + 1] : v4 + 4;
+    if (useCsr && (kStart < 0 || kEnd < kStart || kEnd > sIds.length || kEnd > sWgt.length)) {
+      throw new RangeError(`skinVerticesLBS: vertex ${v} CSR slice [${kStart}, ${kEnd}) exceeds skin buffers`);
     }
+    const jArr = useCsr ? sIds : joints;
+    const wArr = useCsr ? sWgt : weights;
+
+    let m00 = 0, m10 = 0, m20 = 0;
+    let m01 = 0, m11 = 0, m21 = 0;
+    let m02 = 0, m12 = 0, m22 = 0;
+    let m03 = 0, m13 = 0, m23 = 0;
+    let wSum = 0;
+    for (let k = kStart; k < kEnd; k++) {
+      const w = wArr[k];
+      if (!(w > 0)) continue;
+      const j = jArr[k];
+      if (useCsr && (!Number.isInteger(j) || j < 0 || j >= jointCount)) {
+        throw new RangeError(`skinVerticesLBS: vertex ${v} joint index ${j} out of range [0, ${jointCount - 1}]`);
+      }
+      wSum += w;
+      const o = j * 16;
+      m00 += jointMatrices[o] * w;      m10 += jointMatrices[o + 1] * w;  m20 += jointMatrices[o + 2] * w;
+      m01 += jointMatrices[o + 4] * w;  m11 += jointMatrices[o + 5] * w;  m21 += jointMatrices[o + 6] * w;
+      m02 += jointMatrices[o + 8] * w;  m12 += jointMatrices[o + 9] * w;  m22 += jointMatrices[o + 10] * w;
+      m03 += jointMatrices[o + 12] * w; m13 += jointMatrices[o + 13] * w; m23 += jointMatrices[o + 14] * w;
+    }
+
     if (wSum === 0) {
       outPositions[v3] = px; outPositions[v3 + 1] = py; outPositions[v3 + 2] = pz;
       if (hasNorm) { outNormals[v3] = nx; outNormals[v3 + 1] = ny; outNormals[v3 + 2] = nz; }
-    } else {
-      outPositions[v3] = ox; outPositions[v3 + 1] = oy; outPositions[v3 + 2] = oz;
+      if (hasTan) {
+        outTangents[v4] = tangents[v4]; outTangents[v4 + 1] = tangents[v4 + 1];
+        outTangents[v4 + 2] = tangents[v4 + 2]; outTangents[v4 + 3] = tangents[v4 + 3];
+      }
+      continue;
+    }
+
+    if (Math.abs(wSum - 1) > 1e-6) {
+      const invW = 1 / wSum;
+      m00 *= invW; m10 *= invW; m20 *= invW;
+      m01 *= invW; m11 *= invW; m21 *= invW;
+      m02 *= invW; m12 *= invW; m22 *= invW;
+      m03 *= invW; m13 *= invW; m23 *= invW;
+    }
+
+    outPositions[v3]     = m00 * px + m01 * py + m02 * pz + m03;
+    outPositions[v3 + 1] = m10 * px + m11 * py + m12 * pz + m13;
+    outPositions[v3 + 2] = m20 * px + m21 * py + m22 * pz + m23;
+
+    if (hasNorm || hasTan) {
+      const c00 = m11 * m22 - m21 * m12;
+      const c10 = m21 * m02 - m01 * m22;
+      const c20 = m01 * m12 - m11 * m02;
+      const c01 = m12 * m20 - m22 * m10;
+      const c11 = m22 * m00 - m02 * m20;
+      const c21 = m02 * m10 - m12 * m00;
+      const c02 = m10 * m21 - m20 * m11;
+      const c12 = m20 * m01 - m00 * m21;
+      const c22 = m00 * m11 - m10 * m01;
+      const det = m00 * c00 + m10 * c10 + m20 * c20;
+      const detSign = det < 0 ? -1 : 1;
+
+      let onx = nx, ony = ny, onz = nz;
       if (hasNorm) {
-        const nLen = Math.hypot(onx, ony, onz);
-        if (nLen > 1e-12) {
-          outNormals[v3] = onx / nLen; outNormals[v3 + 1] = ony / nLen; outNormals[v3 + 2] = onz / nLen;
+        const cnx = (c00 * nx + c01 * ny + c02 * nz) * detSign;
+        const cny = (c10 * nx + c11 * ny + c12 * nz) * detSign;
+        const cnz = (c20 * nx + c21 * ny + c22 * nz) * detSign;
+        const cLen = Math.hypot(cnx, cny, cnz);
+        if (cLen > 1e-12) {
+          onx = cnx / cLen; ony = cny / cLen; onz = cnz / cLen;
         } else {
-          outNormals[v3] = nx; outNormals[v3 + 1] = ny; outNormals[v3 + 2] = nz;
+          const lnx = m00 * nx + m01 * ny + m02 * nz;
+          const lny = m10 * nx + m11 * ny + m12 * nz;
+          const lnz = m20 * nx + m21 * ny + m22 * nz;
+          const lLen = Math.hypot(lnx, lny, lnz);
+          if (lLen > 1e-12) {
+            onx = lnx / lLen; ony = lny / lLen; onz = lnz / lLen;
+          } else if (indices) {
+            if (!singularVerts) singularVerts = new Set();
+            singularVerts.add(v);
+          }
+        }
+        outNormals[v3] = onx; outNormals[v3 + 1] = ony; outNormals[v3 + 2] = onz;
+      }
+
+      if (hasTan) {
+        const rtx = tangents[v4], rty = tangents[v4 + 1], rtz = tangents[v4 + 2], rtw = tangents[v4 + 3];
+        let tvx = m00 * rtx + m01 * rty + m02 * rtz;
+        let tvy = m10 * rtx + m11 * rty + m12 * rtz;
+        let tvz = m20 * rtx + m21 * rty + m22 * rtz;
+        if (singularVerts?.has(v)) {
+          if (!linearTans) { linearTans = new Float32Array(vertCount * 3); detSigns = new Int8Array(vertCount); }
+          linearTans[v3] = tvx; linearTans[v3 + 1] = tvy; linearTans[v3 + 2] = tvz;
+          detSigns[v] = detSign;
+        }
+        if (hasNorm) {
+          const dotTN = tvx * onx + tvy * ony + tvz * onz;
+          tvx -= onx * dotTN; tvy -= ony * dotTN; tvz -= onz * dotTN;
+        }
+        const tLen2 = tvx * tvx + tvy * tvy + tvz * tvz;
+        if ((rtx * rtx + rty * rty + rtz * rtz) > 1e-4 && tLen2 > 1e-8) {
+          const invT = 1 / Math.sqrt(tLen2);
+          outTangents[v4] = tvx * invT; outTangents[v4 + 1] = tvy * invT; outTangents[v4 + 2] = tvz * invT;
+          outTangents[v4 + 3] = (rtw < 0 ? -1 : 1) * detSign;
+        } else {
+          outTangents[v4] = 0; outTangents[v4 + 1] = 0; outTangents[v4 + 2] = 0; outTangents[v4 + 3] = 0;
+        }
+      }
+    }
+  }
+
+  // Geometric triangle-normal fallback for singular-scale vertices when topology indices are provided.
+  if (singularVerts && indices && hasNorm) {
+    const acc = new Map();
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+      if (!singularVerts.has(a) && !singularVerts.has(b) && !singularVerts.has(c)) continue;
+      const ax = outPositions[a * 3], ay = outPositions[a * 3 + 1], az = outPositions[a * 3 + 2];
+      const e1x = outPositions[b * 3] - ax, e1y = outPositions[b * 3 + 1] - ay, e1z = outPositions[b * 3 + 2] - az;
+      const e2x = outPositions[c * 3] - ax, e2y = outPositions[c * 3 + 1] - ay, e2z = outPositions[c * 3 + 2] - az;
+      const fx = e1y * e2z - e1z * e2y, fy = e1z * e2x - e1x * e2z, fz = e1x * e2y - e1y * e2x;
+      for (const vi of [a, b, c]) {
+        if (!singularVerts.has(vi)) continue;
+        let cur = acc.get(vi);
+        if (!cur) acc.set(vi, (cur = [0, 0, 0]));
+        cur[0] += fx; cur[1] += fy; cur[2] += fz;
+      }
+    }
+    for (const [v, [fx, fy, fz]] of acc) {
+      const fl = Math.hypot(fx, fy, fz);
+      if (fl <= 1e-12) continue;
+      const v3 = v * 3, cnx = fx / fl, cny = fy / fl, cnz = fz / fl;
+      outNormals[v3] = cnx; outNormals[v3 + 1] = cny; outNormals[v3 + 2] = cnz;
+      if (hasTan && linearTans) {
+        const v4 = v * 4, tv0x = linearTans[v3], tv0y = linearTans[v3 + 1], tv0z = linearTans[v3 + 2];
+        const dotTN = tv0x * cnx + tv0y * cny + tv0z * cnz;
+        const tv1x = tv0x - cnx * dotTN, tv1y = tv0y - cny * dotTN, tv1z = tv0z - cnz * dotTN;
+        const tLen2 = tv1x * tv1x + tv1y * tv1y + tv1z * tv1z;
+        if (tLen2 > 1e-8) {
+          const invT = 1 / Math.sqrt(tLen2);
+          outTangents[v4] = tv1x * invT; outTangents[v4 + 1] = tv1y * invT; outTangents[v4 + 2] = tv1z * invT;
+          outTangents[v4 + 3] = (tangents[v4 + 3] < 0 ? -1 : 1) * detSigns[v];
         }
       }
     }

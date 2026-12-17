@@ -1,6 +1,6 @@
 {
   "name": "@gelatin/engine",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "AI-native programmable WebGPU/WASM 3D engine: unified GPU/CPU fields, mathematical geometry with automatic curvature/cavity, kinematic & spatial constraint solving, cinema render graph, and source-mapped AI diagnostics.",
   "type": "module",
   "sideEffects": false,
@@ -145,6 +145,16 @@
       "types": "./types/testing.d.ts",
       "import": "./scripts/chrome.mjs",
       "default": "./scripts/chrome.mjs"
+    },
+    "./frames": {
+      "types": "./types/frames.d.ts",
+      "import": "./scripts/frames.mjs",
+      "default": "./scripts/frames.mjs"
+    },
+    "./stats": {
+      "types": "./types/stats.d.ts",
+      "import": "./bench/stats.mjs",
+      "default": "./bench/stats.mjs"
     },
     "./package.json": "./package.json"
   },

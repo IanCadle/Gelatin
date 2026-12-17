@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/release-Gelatin%201.5-2563eb?style=flat-square" alt="Gelatin 1.5" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-Gelatin%201.6-2563eb?style=flat-square" alt="Gelatin 1.6" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/runtime%20deps-0-0f172a?style=flat-square" alt="Zero Runtime Dependencies" />
@@ -36,7 +36,7 @@ await mountViewer('#stage', scene, { autoFrame: true });
 - **Cinema WebGPU Render Graph (`/gpu`):** Reversed-Z PBR, Khronos glTF 2.0 material extensions (sheen, iridescence, clearcoat, anisotropy, transmission, volume), HDRI + SH IBL, up to 256 clustered lights with 2D/cube cookies and IES photometric profiles, soft shadows and 6-level Virtual Shadow Maps, bilateral SSR, 1-pass compute bloom, XeGTAO, TAA/TAAU, 3-cascade GPU iFFT ocean with caustics, lazy stencil-masked Jimenez SSSS, Marschner curve strands with 4-layer Deep Opacity Maps, planar mirrors, BPCEM reflection probes, and custom WGSL compute/render passes.
 - **Procedural Geometry, Constraints & JSON IR (`/geom`, `/constraints`, `/ir`, `/agent`):** Watertight parametric and SDF/CSG meshes with automatic per-vertex curvature, cavity, wind, and thickness channels; declarative spatial and kinematic constraint solving (`on`, `against`, `span`, `ground`, `facing`, `clearance`, `gearRatio`); diffable, undoable JSON scene IR; and a built-in **MCP `2025-11-25`** server with headless stills for visual verification without a GPU.
 - **Massive Geometry & Huge Worlds (`/meshlet`, `/world`, `/bake`):** 3-pass Direct Visibility Buffer with hybrid compute SW+HW subpixel rasterization, GPU-driven Cluster-LOD (CLOD) + Hi-Z occlusion culling, out-of-core DAG streaming, 64-bit `FloatingOrigin64` (precision at 10,000+ km), predictive `WorldStreamer`, GPU CDLOD terrain, procedural Runtime Virtual Texturing (RVT), 2-cascade toroidal DDGI, Hillaire orbital planetary atmosphere (`0 m → 500 km`), and cold-boot `.g4pack` binary snapshots.
-- **Zero Runtime Dependencies & Hardware-Verified Portability:** Strict `"sideEffects": false` ESM packaging across 23 subpath exports, full TypeScript definitions (verified on `tsc@5` and `tsc@7`), optional `#![no_std]` WASM SIMD128 acceleration with pure-JS parity, and real-hardware verification across 15 desktop and mobile platforms (NVIDIA Ampere, Apple Silicon Metal & Firefox Gecko `wgpu`/Naga, ARM Mali Valhall, Qualcomm Adreno 7xx/8xx, macOS & iOS Safari, Edge, and CPU software fallback).
+- **Zero Runtime Dependencies & Hardware-Verified Portability:** Strict `"sideEffects": false` ESM packaging across 25 subpath exports, full TypeScript definitions (verified on `tsc@5` and `tsc@7`), optional `#![no_std]` WASM SIMD128 acceleration with pure-JS parity, and real-hardware verification across 15 desktop and mobile platforms (NVIDIA Ampere, Apple Silicon Metal & Firefox Gecko `wgpu`/Naga, ARM Mali Valhall, Qualcomm Adreno 7xx/8xx, macOS & iOS Safari, Edge, and CPU software fallback).
 
 ## Ecosystem
 

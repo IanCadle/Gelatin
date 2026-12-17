@@ -195,7 +195,8 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const synTan = !hIn && (hasIn('tangent') || hasIn('worldTan'));
   const synUv1 = !hIn && hasIn('uv1');
   const synLocal = !hIn && hasIn('localPos');
-  const pre = (!hIn ? `struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f${synTan ? ',tangent:vec4f' : ''}${synUv1 ? ',uv1:vec2f' : ''}${synLocal ? ',localPos:vec3f' : ''},vCol:vec4f};\n` : '') +
+  const synVScalar = !hIn && hasIn('vertexScalar');
+  const pre = (!hIn ? `struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f${synTan ? ',tangent:vec4f' : ''}${synUv1 ? ',uv1:vec2f' : ''}${synLocal ? ',localPos:vec3f' : ''}${synVScalar ? ',vertexScalar:f32' : ''},vCol:vec4f};\n` : '') +
     (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
   const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal'), hOp = hasOut('opacity');
@@ -203,6 +204,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const hCcr = hasOut('clearcoatRoughness'), hSpec = hasOut('specular'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hSss = hasOut('sss');
   const needTan = hasIn('tangent') || hasIn('worldTan') || hNrm;
   const needLocal = hasIn('localPos');
+  const needVScalar = hasIn('vertexScalar');
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
   const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
   const hasVtx = /\bfn\s+g4_eval_vertex\b/.test(s);
@@ -237,29 +239,32 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     }
   }
   const vtxCall = hU ? `${uniDecl}let fvo=g4_eval_vertex(fvi,g4u);` : 'let fvo=g4_eval_vertex(fvi);';
-  const vsOutStruct = needLocal ? MESH_VSOUT.replace('@location(10)worldTan:vec4f};', '@location(10)worldTan:vec4f,@location(11)localPos:vec3f};') : MESH_VSOUT;
+  const vsExtra = `${needLocal ? ',@location(11)localPos:vec3f' : ''}${needVScalar ? `,@location(${needLocal ? 12 : 11})vScalar:f32` : ''}`;
+  const vsOutStruct = vsExtra ? MESH_VSOUT.replace('@location(10)worldTan:vec4f};', `@location(10)worldTan:vec4f${vsExtra}};`) : MESH_VSOUT;
+  const cullExtra = `${needLocal ? ',vec3f(0.0)' : ''}${needVScalar ? ',0.0' : ''}`;
   const tanGuard = needTan ? 'true' : 'G4_KHR_EXT';
-  const displacedMeshVs = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0)${needLocal ? ',vec3f(0.0)' : ''});}let m=materials[n.ids.y];${vtxWorld
+  const displacedMeshVs = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0)${cullExtra});}let m=materials[n.ids.y];${vtxWorld
     ? `let bp=xPos(n,v.position);let bn=xNrm(n,v.normal);let bt=xTan(n,v.tangent);let fvi=G4FieldVertexIn(bp,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);let lpOut=v.position;`
-    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,v.tangent);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''});}`;
-  const displacedSkinnedVs = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0)${needLocal ? ',vec3f(0.0)' : ''});}let m=materials[n.ids.y];let sg=evSk(v,vi);${vtxWorld
+    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,v.tangent);}${needVScalar ? 'let g4_vs=0.0;' : ''}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',g4_vs' : ''});}`;
+  const displacedSkinnedVs = `@vertex fn vs_pbr_mesh_skinned(v:VertexInSkinned,@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0)${cullExtra});}let m=materials[n.ids.y];let sg=evSk(v,vi);${vtxWorld
     ? `let bp=xPos(n,sg.pos);let bn=xNrm(n,sg.norm);let bt=xTan(n,sg.tan);let fvi=G4FieldVertexIn(bp,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);let lpOut=sg.pos;`
-    : `let fvi=G4FieldVertexIn(sg.pos,sg.norm,sg.tan,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=sg.pos+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,sg.tan);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''});}`;
+    : `let fvi=G4FieldVertexIn(sg.pos,sg.norm,sg.tan,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=sg.pos+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-sg.pos.z,0.0,sg.pos.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,sg.tan);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
   const displacedScatterVs = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let ri=visibleIndices[ii];let r=scatterRecords[ri];let q=uScQ(r);let mid=r.packed.z>>16u;let m=materials[mid];${vtxWorld
     ? `let bp=r.posScale.xyz+qRot(q,v.position*r.posScale.w);let bn=safeNormalize(qRot(q,v.normal),vec3f(0.0,1.0,0.0));let rt0=qRot(q,v.tangent.xyz);let bt=vec4f(select(vec3f(0.0),safeNormalize(rt0,vec3f(0.0)),dot(rt0,rt0)>1e-8),v.tangent.w);let fvi=G4FieldVertexIn(bp,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let sd=f32(r.packed.w&65535u)/65535.0;let bd=select(f32(r.packed.w>>16u)*(1.0/32767.0),0.0,(r.packed.w&0x80000000u)!=0u);let wp=wSway(bp+fvo.positionOffset,max(v.attr.z,bd*clamp(v.position.y*0.25,0.0,1.0)),max(m.windFlags.x,0.14*bd),m.windFlags.y,sd,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);let lpOut=v.position;`
-    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr.z,m,u_frame);let wn=safeNormalize(qRot(q,fvo.vertexNormal),vec3f(0.0,1.0,0.0));let lpOut=dp;`}var wt=vec4f(0.0);if(${tanGuard}){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt${needLocal ? ',lpOut' : ''});}`;
-  const patchBaseVs = (code, lpExpr) => {
+    : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr.z,m,u_frame);let wn=safeNormalize(qRot(q,fvo.vertexNormal),vec3f(0.0,1.0,0.0));let lpOut=dp;`}var wt=vec4f(0.0);if(${tanGuard}){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
+  const patchBaseVs = (code, lpExpr, isMesh) => {
     let out = code;
     if (needTan) out = out.replace('if(G4_KHR_EXT){', 'if(true){');
-    if (needLocal) {
-      out = out.replace('v.vCol,v.uv1,vec4f(0.0));}', 'v.vCol,v.uv1,vec4f(0.0),vec3f(0.0));}');
-      out = out.replace(',v.uv1,wt);}', `,v.uv1,wt,${lpExpr});}`);
+    if (needLocal || needVScalar) {
+      out = out.replace('v.vCol,v.uv1,vec4f(0.0));}', `v.vCol,v.uv1,vec4f(0.0)${cullExtra});}`);
+      if (needVScalar && isMesh) out = out.replace('return MeshVsOut(u_frame.viewProj', 'let g4_vs=0.0;return MeshVsOut(u_frame.viewProj');
+      out = out.replace(',v.uv1,wt);}', `,v.uv1,wt${needLocal ? `,${lpExpr}` : ''}${needVScalar ? (isMesh ? ',g4_vs' : ',0.0') : ''});}`);
     }
     return out;
   };
   const vs = hasVtx
     ? (m === 'skinned' ? displacedSkinnedVs : m === 'scatter' ? displacedScatterVs : displacedMeshVs)
-    : (m === 'skinned' ? patchBaseVs(PBR_SK_VS, 'sg.pos') : m === 'scatter' ? patchBaseVs(PBR_SC_VS, 'v.position') : patchBaseVs(PBR_M_VS, 'v.position'));
+    : (m === 'skinned' ? patchBaseVs(PBR_SK_VS, 'sg.pos', false) : m === 'scatter' ? patchBaseVs(PBR_SC_VS, 'v.position', false) : patchBaseVs(PBR_M_VS, 'v.position', true));
   // Extend FrameUniforms with trailing timeInfo (x=prevTime, y=dt) matched by renderer's 1296 B frame buffer (`13.09`).
   let pbrInclude = hasVtx ? PBR_SHADING_INCLUDE_WGSL.replace('postParams:vec4f};', 'postParams:vec4f,timeInfo:vec4f};') : PBR_SHADING_INCLUDE_WGSL;
   if (hSss) pbrInclude = pbrInclude.replace(/G4_SSS&&/g, 'true&&');
@@ -283,6 +288,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     curvature: 'i.attr.x', cavity: 'i.attr.y', thickness: 'i.attr.w',
     viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz',
     tangent: 'wtF', worldTan: 'wtF', uv1: 'i.uv1', localPos: 'i.localPos',
+    vertexScalar: 'i.vScalar',
   };
   let fiArgs;
   if (!hIn) {
@@ -290,6 +296,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     if (synTan) fiArgs.push('wtF');
     if (synUv1) fiArgs.push('i.uv1');
     if (synLocal) fiArgs.push('i.localPos');
+    if (synVScalar) fiArgs.push('i.vScalar');
     fiArgs.push('i.vCol');
   } else {
     fiArgs = [];
@@ -308,7 +315,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   return `${pbrInclude}${vsOutStruct}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);var mt=materials[i.materialId];
-let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let fs=select(1.0,-1.0,!ff&&mt.windFlags.z>0.5);let Ng=n0*fs;let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);
+let n0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let xF=u32(round(max(mt.windFlags.z,0.0)));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=n0*fs;let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
 let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));
 var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4f(0.0);
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
@@ -483,7 +490,7 @@ fn evalMrtCore(i:MeshVsOut,ff:bool,holes:bool)->MrtOut{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);
 let m=materials[i.materialId];let xF=u32(round(max(m.windFlags.z,0.0)));let mf=u32(round(max(m.windFlags.w,0.0)));
 let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let fs=select(1.0,-1.0,!ff&&(xF&1u)!=0u);let Ng=Ng0*fs;
-let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18);
+let dnx=dpdx(Ng);let dny=dpdy(Ng);let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);
 let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&li>=0;let lu=u32(max(li,0));let ex=(mf&1u)!=0u;let uExt=(mf&16u)!=0u;
 let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let us=max(m.texMapping.y,0.001);let ns=m.texMapping.w;
 var ta=vec4f(1.0);var to=vec4f(1.0);var N=Ng;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var hasVT=false;

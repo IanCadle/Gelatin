@@ -34,11 +34,13 @@ export function checkAmount(fnName, settings, amount, limit = MAX_VERTICES, what
  * Spatial vertex welding using open-addressing integer hashing (zero string keys / Map allocs).
  * Centers coordinates before quantization so far-from-origin coordinates never overflow Int32.
  */
-export function weldVertices(positions, tolScale = 2e-5) {
+export function weldVertices(positions, tolScale = 2e-5, absEps = null) {
   const vCount = (positions.length / 3) | 0;
   const bounds = computeBounds(positions);
   const scale = Math.max(bounds.radius, 1e-4);
-  const invQuant = 1 / Math.max(scale * tolScale, 1e-7);
+  const eps = absEps != null ? absEps : Math.max(scale * tolScale, 1e-7);
+  const eps2 = eps * eps;
+  const invCell = eps > 0 ? 1 / eps : 1e7;
   const cx = bounds.center[0], cy = bounds.center[1], cz = bounds.center[2];
 
   let cap = 16;
@@ -53,6 +55,17 @@ export function weldVertices(positions, tolScale = 2e-5) {
   const vToWeld = new Int32Array(vCount);
   let wCount = 0;
 
+  const findInCell = (qx, qy, qz, x, y, z) => {
+    const h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
+    for (let wid = head[h]; wid >= 0; wid = next[wid]) {
+      if (wQx[wid] !== qx || wQy[wid] !== qy || wQz[wid] !== qz) continue;
+      const o = wid * 3;
+      const dx = wPos[o] - x, dy = wPos[o + 1] - y, dz = wPos[o + 2] - z;
+      if (dx * dx + dy * dy + dz * dz <= eps2) return wid;
+    }
+    return -1;
+  };
+
   for (let v = 0; v < vCount; v++) {
     const o = v * 3;
     const x = positions[o], y = positions[o + 1], z = positions[o + 2];
@@ -60,17 +73,24 @@ export function weldVertices(positions, tolScale = 2e-5) {
       vToWeld[v] = -1;
       continue;
     }
-    const qx = Math.round((x - cx) * invQuant) | 0;
-    const qy = Math.round((y - cy) * invQuant) | 0;
-    const qz = Math.round((z - cz) * invQuant) | 0;
-    const h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
-    let wid = head[h];
-    while (wid >= 0 && (wQx[wid] !== qx || wQy[wid] !== qy || wQz[wid] !== qz)) {
-      wid = next[wid];
+    const gx = Math.floor((x - cx) * invCell) | 0;
+    const gy = Math.floor((y - cy) * invCell) | 0;
+    const gz = Math.floor((z - cz) * invCell) | 0;
+    let wid = findInCell(gx, gy, gz, x, y, z);
+    if (wid < 0 && eps > 0) {
+      for (let dz = -1; dz <= 1 && wid < 0; dz++) {
+        for (let dy = -1; dy <= 1 && wid < 0; dy++) {
+          for (let dx = -1; dx <= 1 && wid < 0; dx++) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            wid = findInCell((gx + dx) | 0, (gy + dy) | 0, (gz + dz) | 0, x, y, z);
+          }
+        }
+      }
     }
     if (wid < 0) {
+      const h = (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663) ^ Math.imul(gz, 83492791)) & mask;
       wid = wCount++;
-      wQx[wid] = qx; wQy[wid] = qy; wQz[wid] = qz;
+      wQx[wid] = gx; wQy[wid] = gy; wQz[wid] = gz;
       wPos[wid * 3] = x; wPos[wid * 3 + 1] = y; wPos[wid * 3 + 2] = z;
       next[wid] = head[h];
       head[h] = wid;
@@ -80,7 +100,7 @@ export function weldVertices(positions, tolScale = 2e-5) {
   return { vToWeld, wPos, wCount, bounds };
 }
 
-const VALIDATE_OPTS = new Set(['requireWatertight', 'allowDegenerate', 'tolerance']);
+const VALIDATE_OPTS = new Set(['requireWatertight', 'allowDegenerate', 'tolerance', 'weldPositions', 'weldEps']);
 
 /**
  * Inspect a MeshData for NaNs/non-finite numbers, out-of-range indices, degenerate zero-area triangles,
@@ -88,7 +108,8 @@ const VALIDATE_OPTS = new Set(['requireWatertight', 'allowDegenerate', 'toleranc
  */
 export function validate(mesh, opts) {
   validateOpts('validate', opts, VALIDATE_OPTS);
-  const { requireWatertight = false, allowDegenerate = false, tolerance = 2e-5 } = opts ?? {};
+  const { requireWatertight = false, allowDegenerate = false, tolerance = 2e-5, weldPositions = true, weldEps } = opts ?? {};
+  if (weldEps !== undefined && weldEps < 0) throw new RangeError(`validate: weldEps must be >= 0, got ${weldEps}`);
   const errors = [];
   const warnings = [];
   const stats = {
@@ -139,7 +160,7 @@ export function validate(mesh, opts) {
     return { valid: false, errors, warnings, stats };
   }
 
-  const { vToWeld, bounds } = weldVertices(P, tolerance);
+  const { vToWeld, bounds } = weldVertices(P, tolerance, weldEps);
   const scale = Math.max(bounds.radius, 1e-4);
   const areaEps = (scale * 1e-7) ** 2;
   const referenced = new Uint8Array(vCount);
@@ -194,7 +215,10 @@ export function validate(mesh, opts) {
     const fnz = e1x * e2y - e1y * e2x;
     const fLen = Math.hypot(fnx, fny, fnz);
 
-    if (w0 === w1 || w1 === w2 || w2 === w0 || !(fLen > areaEps)) {
+    const e0 = weldPositions ? w0 : i0;
+    const e1 = weldPositions ? w1 : i1;
+    const e2 = weldPositions ? w2 : i2;
+    if (e0 === e1 || e1 === e2 || e2 === e0 || !(fLen > areaEps)) {
       stats.degenerateTriangles++;
       continue;
     }
@@ -208,9 +232,9 @@ export function validate(mesh, opts) {
       if (d0 < -0.05 || d1 < -0.05 || d2 < -0.05) stats.invertedNormals++;
     }
 
-    addEdge(w0, w1);
-    addEdge(w1, w2);
-    addEdge(w2, w0);
+    addEdge(e0, e1);
+    addEdge(e1, e2);
+    addEdge(e2, e0);
   }
 
   for (let eid = 0; eid < numEdges; eid++) {

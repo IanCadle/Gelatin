@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { getBuildInfo } from '../src/core/version.mjs';
 export { installGpuVramLedger, getGpuVramLedger, estimateTextureBytes } from '../src/gpu/vram-ledger.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -109,6 +110,7 @@ export async function acquireGpuLock({
         host: os.hostname(),
         createdAt,
         label,
+        engineVersion: getBuildInfo().version,
         argv: process.argv.slice(1, 5),
       });
       try {
@@ -242,7 +244,7 @@ function findChrome() {
 // On Linux the page itself must be drawn with Vulkan too, or the first WebGPU picture on a page ends Chrome's graphics process.
 const CPU_ARGS = ['--use-webgpu-adapter=swiftshader', '--use-gl=angle', '--enable-unsafe-swiftshader', `--use-angle=${process.platform === 'win32' ? 'd3d11-warp' : 'swiftshader'}`,
   ...(process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-vulkan=swiftshader'] : [])];
-const SOFTWARE = /swiftshader|basic render|warp|llvmpipe/i;
+export const SOFTWARE_ADAPTER_RE = /swiftshader|basic render|warp|llvmpipe/i;
 const ADAPTERS = `(async () => {
   const name = async (o) => { const i = (await navigator.gpu?.requestAdapter(o))?.info; return i ? [i.vendor, i.architecture, i.device, i.description].join(' ').trim() || 'unnamed' : ''; };
   const gl = new OffscreenCanvas(1, 1).getContext('webgl2'), ext = gl?.getExtension('WEBGL_debug_renderer_info');
@@ -254,6 +256,7 @@ const ADAPTERS = `(async () => {
  * Starts a headless Chrome with one page, automatically serializing real-GPU launches behind the cross-process GPU mutex.
  * Options:
  *   cpu: software rendering (SwiftShader / WARP)
+ *   requireHardware: fail in goto() if WebGPU or WebGL 2 resolves to a software/missing adapter (default false)
  *   width, height: viewport size
  *   dpr: deviceScaleFactor for HiDPI testing (default 1)
  *   uncapped: disable vsync & frame-rate limit
@@ -266,6 +269,7 @@ const ADAPTERS = `(async () => {
  */
 export async function openChrome({
   cpu = false,
+  requireHardware = false,
   width = 1280,
   height = 720,
   dpr = 1,
@@ -279,6 +283,7 @@ export async function openChrome({
   lockLabel,
   extraArgs = [],
 } = {}) {
+  if (cpu && requireHardware) throw new Error('openChrome: cpu and requireHardware cannot both be true.');
   const lock = gpuLock ? await acquireGpuLock({ lockPath, timeoutMs: lockTimeoutMs, label: lockLabel || `openChrome(${width}x${height})` }) : null;
   const ownsUserDir = !userDataDir;
   let userDir = userDataDir;
@@ -392,8 +397,12 @@ export async function openChrome({
     async goto(url, ready = loaded, timeout = 60000) {
       if (!this.adapters) {
         await open(new URL(EMPTY, url).href, loaded, timeout);
-        const adapters = await evaluate(ADAPTERS), real = Object.entries(adapters).filter(([, name]) => name && !SOFTWARE.test(name));
+        const adapters = await evaluate(ADAPTERS), real = Object.entries(adapters).filter(([, name]) => name && !SOFTWARE_ADAPTER_RE.test(name));
         if (cpu && real.length) throw new Error(`--cpu was asked for, but Chrome offers ${real.map(([api, name]) => `"${name}" for ${api}`).join(' and ')}`);
+        if (requireHardware) {
+          const sw = Object.entries(adapters).filter(([, name]) => !name || SOFTWARE_ADAPTER_RE.test(name));
+          if (sw.length) throw new Error(`requireHardware was asked for, but Chrome resolved software/missing adapter(s): ${sw.map(([api, name]) => `${api}="${name || 'none'}"`).join(', ')}`);
+        }
         this.adapters = adapters; logs.length = 0; // Chrome warns about the question itself
       }
       await open(url, ready, timeout);

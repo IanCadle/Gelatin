@@ -235,6 +235,8 @@ export interface PhysicsOriginRebaseResult {
 export interface ClosestPointResult {
   point: Vec3;
   normal: Vec3;
+  /** Exact Baerentzen-Aanaes angle-weighted vertex/edge/face pseudo-normal for unambiguous signed distance sign. */
+  pseudoNormal: Vec3;
   distance: number;
   triIndex: number;
   barycentric: Vec3;
@@ -244,6 +246,7 @@ export interface ClosestPointResult {
 export interface ClosestPointScratch {
   point?: Float32Array | Vec3;
   normal?: Float32Array | Vec3;
+  pseudoNormal?: Float32Array | Vec3;
   dist?: number;
   distance?: number;
   triIndex?: number;
@@ -663,8 +666,19 @@ export interface PhysicsWorldOptions {
 /** Build a 16-bin SAH BVH over static triangle geometry for fast trimesh raycasts, sweeps, and `closestPoint`. */
 export declare function buildTrimeshBVH(positions: NumericArray, indices?: NumericArray | null): TrimeshBVH;
 
-/** In-place zero-allocation bottom-up AABB refit over deformed vertex positions, preserving BVH topology. */
-export declare function refitTrimeshBVH(bvh: TrimeshBVH, positions?: NumericArray | null): TrimeshBVH;
+/** In-place zero-allocation bottom-up AABB refit over deformed vertex positions (accepts a `TrimeshBVH` or cached `MeshData`). */
+export declare function refitTrimeshBVH(meshOrBvh: TrimeshBVH | Pick<MeshData, 'positions' | 'indices'>, positions?: NumericArray | null): TrimeshBVH;
+
+/**
+ * Reentrant near-first BVH traversal visiting leaf ranges `[start, end)` into `bvh.triOrder` whose AABB passes
+ * `test(node) >= 0` until `onLeaf(start, end)` returns `false`. Optional `getLimit()` enables immediate pop-pruning.
+ */
+export declare function walkBVH(
+  bvh: TrimeshBVH,
+  test: (node: number) => number,
+  onLeaf: (start: number, end: number) => boolean | void,
+  getLimit?: (() => number) | null,
+): void;
 
 /** Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface. Pass optional `out` scratch target for zero-allocation queries. */
 export declare function closestPoint<T extends ClosestPointScratch>(

@@ -24,7 +24,7 @@ export const BACKEND_SUPPORT = /* @__PURE__ */ Object.freeze({
   triplanar: [false, false, 'the texture follows the UVs'],
   dispersion: [true, false, 'colours do not split'],
   anisotropy: [true, false, 'highlights stay round'],
-  height: [true, false, SMOOTH],
+  height: [true, true, SMOOTH],
   // environments
   hdri: [true, false, SKY],
   cloudCoverage: [false, false, 'the sky is clear'],
@@ -138,24 +138,30 @@ export function readObject(scene, entry, index) {
   return { ...describe(scene, entry, index), matrix: entryTransform(entry, `object "${entry.id ?? index}"`).matrix, receiveShadow: entry.receiveShadow !== false };
 }
 
-/** Expand an object into per-group draw items when `entry.groups` or `mesh.groups` assign materials or sub-IDs. */
+/** Expand an object into per-group draw items when `entry.groups` or `mesh.groups` assign ranges, materials, or sub-IDs. */
 export function readObjectGroups(scene, entry, index) {
-  const base = readObject(scene, entry, index), mg = entry.mesh?.groups;
-  const rawG = entry.groups?.length ? entry.groups
-    : (mg?.length && (Array.isArray(entry.material) || mg.some((g) => g && (g.material ?? g.materialIndex ?? g.id ?? g.pickId) != null)) ? mg : null);
+  const base = readObject(scene, entry, index), mesh = entry.mesh, mg = mesh?.groups;
+  const rawG = entry.groups?.length ? entry.groups : (mg?.length ? mg : null);
   if (!rawG) return [base];
+  const indexCount = mesh?.indexCount ?? mesh?.indices?.length ?? Math.floor((mesh?.positions?.length ?? 0) / 3);
   const out = [];
   for (const g of rawG) {
-    const cnt = (g?.count ?? 0) | 0;
+    if (!g) continue;
+    const rawStart = (g.firstIndex ?? g.start ?? 0) | 0, rawCnt = (g.count ?? 0) | 0;
+    if (rawStart < 0 || rawCnt < 0 || rawStart + rawCnt > indexCount) {
+      warnOnce(`Object "${base.id}" group [${rawStart}, ${rawStart + rawCnt}) exceeds index count ${indexCount}; clamping to valid range.`);
+    }
+    const start = Math.max(0, Math.min(rawStart, indexCount));
+    const cnt = Math.max(0, Math.min(rawCnt, indexCount - start));
     if (cnt <= 0) continue;
     const mref = g.material ?? (Array.isArray(entry.material) ? entry.material[g.materialIndex ?? 0] : g.materialIndex);
     const raw = (mref != null ? wornMaterial(scene, typeof mref === 'number' ? { materialIndex: mref } : { material: mref }) : null) ?? base.raw;
     const material = raw === base.raw ? base.material : plainMaterial(raw, g.layer ?? entry.layer);
     const id = g.id != null ? String(g.id) : base.id;
     const pickId = (g.pickId >>> 0) || (g.id != null ? stablePickId(id) : base.pickId);
-    out.push({ ...base, id, name: g.name ?? (g.id != null ? id : base.name), pickId, raw, material, layer: material.layer, sliceStart: (g.firstIndex ?? g.start ?? 0) | 0, sliceCount: cnt });
+    out.push({ ...base, id, name: g.name ?? (g.id != null ? id : base.name), pickId, raw, material, layer: material.layer, sliceStart: start, sliceCount: cnt });
   }
-  return out.length ? out : [base];
+  return out;
 }
 
 /** The same for a scatter layer: one description for each material its records name, with their instances. */

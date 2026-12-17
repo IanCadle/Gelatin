@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "major": 1,
   "sinceVersion": "1.5.0",
-  "lockedAtVersion": "1.5.0",
+  "lockedAtVersion": "1.6.0",
   "abi": {
     "WASM_ABI_VERSION": 7,
     "G4PACK_MAGIC": "G4PK",
@@ -19,6 +19,7 @@
     "./constraints",
     "./core",
     "./field",
+    "./frames",
     "./fx",
     "./fx/trail",
     "./geom",
@@ -29,6 +30,7 @@
     "./package.json",
     "./react",
     "./sim",
+    "./stats",
     "./testing",
     "./viewer",
     "./wasm",
@@ -37,6 +39,7 @@
   ],
   "runtimeExports": {
     ".": {
+      "ENGINE_VERSION": "string",
       "ENVIRONMENT_PRESETS": "object",
       "MAX_LOOP_ITERATIONS": "number",
       "MeshBuilder": "function",
@@ -76,9 +79,11 @@
       "extrude": "function",
       "extrude2D": "function",
       "geom": "object",
+      "getBuildInfo": "function",
       "grid": "function",
       "hasGenerator": "function",
       "hashIR": "function",
+      "hashKeyId": "function",
       "hashString": "function",
       "involuteGear": "function",
       "isWasmLoaded": "function",
@@ -135,6 +140,7 @@
       "text3D": "function",
       "torus": "function",
       "transformMesh": "function",
+      "triangulateContours": "function",
       "tubeFromCurve": "function",
       "tubeSpline": "function",
       "undoPatch": "function",
@@ -154,7 +160,10 @@
       "applyTwoBoneIK": "function",
       "createAnimationClip": "function",
       "createAnimationMixer": "function",
-      "createSkeleton": "function"
+      "createSkeleton": "function",
+      "quatSwingTwist": "function",
+      "skinVerticesDualQuat": "function",
+      "skinVerticesLBS": "function"
     },
     "./anim/graph": {
       "HUMANOID_ALIASES": "object",
@@ -206,6 +215,7 @@
       "testObbOverlap": "function"
     },
     "./core": {
+      "ENGINE_VERSION": "string",
       "ENVIRONMENT_PRESETS": "object",
       "canonicalBinaryHash": "function",
       "canonicalJsonHash": "function",
@@ -216,6 +226,8 @@
       "encodePNGAsync": "function",
       "environmentAtTimeOfDay": "function",
       "eulerToQuat": "function",
+      "getBuildInfo": "function",
+      "hashKeyId": "function",
       "hashString": "function",
       "lerpEnvironment": "function",
       "linearToSrgb": "function",
@@ -243,6 +255,11 @@
       "compileSdfCpu": "function",
       "compileVertexField": "function",
       "defineMaterial": "function"
+    },
+    "./frames": {
+      "createSharedGpuHarness": "function",
+      "frameCounter": "function",
+      "installTimestampProfiler": "function"
     },
     "./fx": {
       "createParticleSystem": "function",
@@ -288,6 +305,7 @@
       "text3D": "function",
       "torus": "function",
       "transformMesh": "function",
+      "triangulateContours": "function",
       "tubeFromCurve": "function",
       "tubeSpline": "function",
       "validate": "function",
@@ -353,11 +371,21 @@
       "raycast": "function",
       "refitTrimeshBVH": "function",
       "sphereCast": "function",
-      "verifyWalkability": "function"
+      "verifyWalkability": "function",
+      "walkBVH": "function"
+    },
+    "./stats": {
+      "abbaPairs": "function",
+      "aggregatePairedMetric": "function",
+      "evaluatePolicyR4": "function",
+      "pairedSpeedupBootstrapCI": "function",
+      "quantile": "function",
+      "summarize": "function"
     },
     "./testing": {
       "DEFAULT_GPU_LOCK_PATH": "string",
       "ROOT": "string",
+      "SOFTWARE_ADAPTER_RE": "object",
       "acquireGpuLock": "function",
       "estimateTextureBytes": "function",
       "flag": "function",
@@ -708,13 +736,17 @@
         "RootMotionDelta",
         "Skeleton",
         "SkinInput",
+        "SkinVerticesOptions",
         "SkinningMode",
         "TwoBoneIKApplyResult",
         "TwoBoneIKResult",
         "applyTwoBoneIK",
         "createAnimationClip",
         "createAnimationMixer",
-        "createSkeleton"
+        "createSkeleton",
+        "quatSwingTwist",
+        "skinVerticesDualQuat",
+        "skinVerticesLBS"
       ],
       "types": {
         "AnimationClip": [
@@ -974,6 +1006,14 @@
           "invMeshMatrix?",
           "inverseBindMatrices?",
           "joints"
+        ],
+        "SkinVerticesOptions": [
+          "indices?",
+          "outTangents?",
+          "skinJointIds?",
+          "skinJointWeights?",
+          "skinOffsets?",
+          "tangents?"
         ],
         "TwoBoneIKApplyResult": [
           "lowerLocalQuat",
@@ -1936,6 +1976,8 @@
         "AreaLightEntry",
         "AreaLightShape",
         "Bounds",
+        "BuildInfo",
+        "ClearcoatMode",
         "ClipPlaneInput",
         "ColorInput",
         "CompactScatterFlatOptions",
@@ -1943,6 +1985,7 @@
         "CompareFunctionName",
         "DecalDesc",
         "DecalEntry",
+        "ENGINE_VERSION",
         "ENVIRONMENT_PRESETS",
         "EncodePngOptions",
         "EnvironmentInput",
@@ -1999,6 +2042,8 @@
         "encodePNGAsync",
         "environmentAtTimeOfDay",
         "eulerToQuat",
+        "getBuildInfo",
+        "hashKeyId",
         "hashString",
         "lerpEnvironment",
         "linearToSrgb",
@@ -2067,6 +2112,11 @@
           "min",
           "radius",
           "size"
+        ],
+        "BuildInfo": [
+          "name",
+          "version",
+          "wasmAbiVersion"
         ],
         "CompactScatterFlatOptions": [
           "archetypeId?",
@@ -2259,6 +2309,7 @@
           "blending?",
           "cavityDarken?",
           "clearcoat?",
+          "clearcoatMode?",
           "clearcoatNormalTexture?",
           "clearcoatRoughness?",
           "clipIntersection?",
@@ -2278,6 +2329,7 @@
           "extensions?",
           "extras?",
           "fieldGraph?",
+          "geometricAA?",
           "id?",
           "ior?",
           "iridescence?",
@@ -2423,6 +2475,7 @@
           "baseColorTexture",
           "cavityDarken",
           "clearcoat",
+          "clearcoatMode?",
           "clearcoatNormalTexture",
           "clearcoatRoughness",
           "color",
@@ -2435,6 +2488,7 @@
           "emissiveIntensity",
           "emissiveTexture",
           "fieldGraph",
+          "geometricAA?",
           "id",
           "ior",
           "iridescence",
@@ -2954,6 +3008,7 @@
           "vec3",
           "vec4",
           "vertexColor",
+          "vertexScalar",
           "viewDir",
           "voronoi",
           "worldTan",
@@ -2979,6 +3034,7 @@
           "uniforms?",
           "uv?",
           "uv1?",
+          "vertexScalar?",
           "viewDir?",
           "worldTan?"
         ],
@@ -3215,6 +3271,114 @@
           "positionOffset",
           "prevPositionOffset",
           "vertexNormal"
+        ]
+      }
+    },
+    "types/frames.d.ts": {
+      "symbols": [
+        "FrameCounterHandle",
+        "FrameTimeResult",
+        "SharedGpuHarness",
+        "SharedGpuHarnessOptions",
+        "TimeRafOptions",
+        "TimeRafResult",
+        "TimeWindowOptions",
+        "TimeWindowResult",
+        "TimestampProfiler",
+        "TimestampProfilerOptions",
+        "TimestampProfilerSummary",
+        "createSharedGpuHarness",
+        "frameCounter",
+        "installTimestampProfiler"
+      ],
+      "types": {
+        "FrameCounterHandle": [
+          "draw",
+          "sent",
+          "time",
+          "timeRaf",
+          "timeWindow",
+          "warmUp"
+        ],
+        "FrameTimeResult": [
+          "frames",
+          "uncappedFps",
+          "wallMsPerFrame"
+        ],
+        "SharedGpuHarness": [
+          "adapter",
+          "device",
+          "dispose",
+          "features",
+          "hasTimestamps",
+          "profiler"
+        ],
+        "SharedGpuHarnessOptions": [
+          "enableTimestamps?",
+          "forceBaseline?",
+          "maxQueries?"
+        ],
+        "TimeRafOptions": [
+          "maxFrames?",
+          "minFrames?",
+          "minMs?",
+          "warmupFrames?"
+        ],
+        "TimeRafResult": [
+          "frames",
+          "iqr",
+          "max",
+          "mean",
+          "min",
+          "p50",
+          "p95",
+          "p99"
+        ],
+        "TimeWindowOptions": [
+          "chunkMs?",
+          "maxChunkFrames?",
+          "maxFrames?",
+          "minFrames?",
+          "minMs?",
+          "profiler?"
+        ],
+        "TimeWindowResult": [
+          "chunks",
+          "cpuIqrMs",
+          "cpuMedianMs",
+          "cpuMsPerFrame",
+          "cpuP95Ms",
+          "cpuP99Ms",
+          "elapsedMs",
+          "frames",
+          "gpuMsPerFrame",
+          "gpuPassesPerFrame",
+          "gpuSpanMsPerFrame",
+          "timestampedFrames",
+          "uncappedFps",
+          "wallMsPerFrame"
+        ],
+        "TimestampProfiler": [
+          "beginFrame",
+          "capacity?",
+          "dispose",
+          "endFrame",
+          "hasTimestamps",
+          "reset",
+          "resolveChunk",
+          "summary",
+          "usedSlots?"
+        ],
+        "TimestampProfilerOptions": [
+          "EncoderCtor?",
+          "maxQueries?"
+        ],
+        "TimestampProfilerSummary": [
+          "gpuMsPerFrame",
+          "gpuPassesPerFrame",
+          "gpuSpanMsPerFrame",
+          "hasTimestamps",
+          "timestampedFrames"
         ]
       }
     },
@@ -3590,6 +3754,7 @@
         "text3D",
         "torus",
         "transformMesh",
+        "triangulateContours",
         "tubeFromCurve",
         "tubeSpline",
         "validate",
@@ -3610,6 +3775,7 @@
           "morphOffsets?",
           "morphPosDeltas?",
           "morphTargetIds?",
+          "morphTargetNames?",
           "morphTargets?",
           "morphWeights?",
           "normals?",
@@ -3875,7 +4041,10 @@
         ],
         "ValidateMeshOptions": [
           "allowDegenerate?",
-          "requireWatertight?"
+          "requireWatertight?",
+          "tolerance?",
+          "weldEps?",
+          "weldPositions?"
         ],
         "ValidateMeshResult": [
           "errors",
@@ -3995,7 +4164,8 @@
           "copyright?",
           "generator?",
           "includeHidden?",
-          "sceneName?"
+          "sceneName?",
+          "sparseMorphs?"
         ],
         "GltfImage": [
           "bytes",
@@ -4069,6 +4239,7 @@
         "GltfMeshData": [
           "flatShaded?",
           "hasNormals?",
+          "morphTargetNames?",
           "morphWeights?",
           "name",
           "tangents?",
@@ -4078,6 +4249,7 @@
           "index",
           "name",
           "primitives",
+          "targetNames?",
           "weights"
         ],
         "GltfNode": [
@@ -4609,6 +4781,8 @@
           "reactiveView",
           "resolvedDepthTexture",
           "resolvedDepthView",
+          "ssssDiffuseView?",
+          "stencilView?",
           "swapFormat",
           "swapView",
           "viewProj",
@@ -4898,6 +5072,7 @@
           "byteOffset",
           "byteSize",
           "count",
+          "dispatched",
           "generation",
           "historyValid",
           "offset",
@@ -5535,6 +5710,7 @@
         "text3D",
         "torus",
         "transformMesh",
+        "triangulateContours",
         "tubeFromCurve",
         "tubeSpline",
         "undoPatch",
@@ -6271,7 +6447,8 @@
         "raycast",
         "refitTrimeshBVH",
         "sphereCast",
-        "verifyWalkability"
+        "verifyWalkability",
+        "walkBVH"
       ],
       "types": {
         "BodyDesc": [
@@ -6386,6 +6563,7 @@
           "distance",
           "normal",
           "point",
+          "pseudoNormal",
           "triIndex"
         ],
         "ClosestPointScratch": [
@@ -6394,6 +6572,7 @@
           "distance?",
           "normal?",
           "point?",
+          "pseudoNormal?",
           "triIndex?",
           "u?",
           "v?"
@@ -6866,6 +7045,85 @@
         ]
       }
     },
+    "types/stats.d.ts": {
+      "symbols": [
+        "BootstrapCIOptions",
+        "PairedMetricAggregate",
+        "PairedSpeedupResult",
+        "PolicyR4Kind",
+        "PolicyR4Options",
+        "PolicyR4Row",
+        "PolicyR4Verdict",
+        "SampleSummary",
+        "abbaPairs",
+        "aggregatePairedMetric",
+        "evaluatePolicyR4",
+        "pairedSpeedupBootstrapCI",
+        "quantile",
+        "summarize"
+      ],
+      "types": {
+        "BootstrapCIOptions": [
+          "alpha?",
+          "resamples?",
+          "seed?"
+        ],
+        "PairedMetricAggregate": [
+          "ci95",
+          "gelatin",
+          "medianRatio",
+          "n",
+          "ratioOfMedians",
+          "three"
+        ],
+        "PairedSpeedupResult": [
+          "ci95",
+          "medianRatio",
+          "n",
+          "pairedRatios",
+          "ratioOfMedians"
+        ],
+        "PolicyR4Options": [
+          "strictCi?"
+        ],
+        "PolicyR4Row": [
+          "assetRatio?",
+          "cpuCi95?",
+          "cpuRatio?",
+          "error?",
+          "gelatinMs?",
+          "gpuRatio?",
+          "id?",
+          "kind?",
+          "ok?",
+          "ratio?",
+          "targetMs?",
+          "totalRatio?",
+          "unmeasured?",
+          "wallCi95?",
+          "wallRatio?"
+        ],
+        "PolicyR4Verdict": [
+          "icon",
+          "passed",
+          "reason",
+          "status",
+          "strictGpu25x?"
+        ],
+        "SampleSummary": [
+          "iqr",
+          "max",
+          "mean",
+          "median",
+          "min",
+          "n",
+          "p95",
+          "p99",
+          "q25",
+          "q75"
+        ]
+      }
+    },
     "types/testing.d.ts": {
       "symbols": [
         "ChromeLogEntry",
@@ -6879,6 +7137,7 @@
         "GpuVramLedgerSnapshot",
         "OpenChromeOptions",
         "ROOT",
+        "SOFTWARE_ADAPTER_RE",
         "ServeHandle",
         "ServeOptions",
         "acquireGpuLock",
@@ -6971,6 +7230,7 @@
           "lockLabel?",
           "lockPath?",
           "lockTimeoutMs?",
+          "requireHardware?",
           "uncapped?",
           "userDataDir?",
           "width?"
@@ -7577,6 +7837,7 @@
           "setVsm",
           "unregisterShadowBounds",
           "updateLights",
+          "updateMeshVertices",
           "updateScatter",
           "updateStrands",
           "updateTexture",
@@ -7653,11 +7914,13 @@
           "setHDRI",
           "setLayerMask",
           "setLights",
+          "setMaterialTextures",
           "setRenderOrder",
           "setScene",
           "setSelection",
           "updateLight",
           "updateLights",
+          "updateMeshVertices",
           "updateTexture",
           "whenHdriReady",
           "whenReady",

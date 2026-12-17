@@ -56,6 +56,7 @@ export {
   pointInPolygon,
   offsetPolygon,
   clipPolygonByLine,
+  triangulateContours,
   convexHull3D,
   voronoiFracture,
   involuteGear,

@@ -50,14 +50,36 @@ const lowbias32 = (x) => {
   return (x ^ (x >>> 16)) >>> 0;
 };
 
-/** Order-independent, counter-based deterministic sample in `[0, 1)` using FNV-1a mixing + Wellons `lowbias32`. */
+const mixU32 = (h, v) => {
+  h = Math.imul((h ^ (v & 0xff)) >>> 0, 16777619) >>> 0;
+  h = Math.imul((h ^ ((v >>> 8) & 0xff)) >>> 0, 16777619) >>> 0;
+  h = Math.imul((h ^ ((v >>> 16) & 0xff)) >>> 0, 16777619) >>> 0;
+  return Math.imul((h ^ ((v >>> 24) & 0xff)) >>> 0, 16777619) >>> 0;
+};
+
+/** Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyed()` loops. */
+export function hashKeyId(id) {
+  if (typeof id === 'number') {
+    if (!Number.isFinite(id)) throw new TypeError('[Gelatin] hashKeyId: numeric key must be finite.');
+    return lowbias32((id >>> 0));
+  }
+  return hashString(String(id ?? ''));
+}
+
+/**
+ * Order-independent, counter-based deterministic sample in `[0, 1)` using FNV-1a mixing + Wellons `lowbias32`.
+ * 32-bit integer `feature` / `id` keys (including pre-hashed `hashKeyId()` values) take a zero-allocation integer fast path.
+ */
 export function sampleKeyed(seed, feature, id, component = 0) {
   if (typeof component !== 'number' || !Number.isFinite(component)) throw new TypeError('[Gelatin] sampleKeyed: component must be a finite number.');
   let h = Math.imul((2166136261 ^ seedToU32(seed)) >>> 0, 16777619) >>> 0;
-  h = Math.imul((hashString(String(feature ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
-  h = Math.imul((hashString(String(id ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
-  for (let c = component | 0, s = 0; s < 32; s += 8) h = Math.imul((h ^ ((c >>> s) & 0xff)) >>> 0, 16777619) >>> 0;
-  return lowbias32(h) / 4294967296;
+  h = typeof feature === 'number' && ((feature | 0) === feature || (feature >>> 0) === feature)
+    ? Math.imul((mixU32(h, feature >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0
+    : Math.imul((hashString(String(feature ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+  h = typeof id === 'number' && ((id | 0) === id || (id >>> 0) === id)
+    ? Math.imul((mixU32(h, id >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0
+    : Math.imul((hashString(String(id ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+  return lowbias32(mixU32(h, component | 0)) / 4294967296;
 }
 
 export function stablePickId(semanticId) {

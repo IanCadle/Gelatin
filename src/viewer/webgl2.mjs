@@ -86,10 +86,11 @@ vec3 idColor(uint p){if(p==0u)return vec3(.04,.05,.07);uint s=(p*2654435761u+17u
 vec3 aov(vec3 al,vec3 N,float rg,float cv,float ao){
 if(A==1){vec3 c=clamp(al,0.,1.);return mix(1.055*pow(max(c,vec3(1e-6)),vec3(1./2.4))-.055,c*12.92,lessThanEqual(c,vec3(.0031308)));}
 if(A==2)return N*.5+.5;if(A==3)return vec3(rg);if(A==4)return mix(vec3(.18,.2,.24),vec3(1.,.62,.14),clamp(cv*2.2,0.,1.));
-if(A==5)return vec3(ao);if(A==6)return vec3(clamp(1.-log2(1.+.18/max(gl_FragCoord.w,1e-4))*.14,0.,1.));return idColor(pid);}
+if(A==5)return vec3(ao);if(A==6)return vec3(clamp(1.-log2(1.+.18/max(gl_FragCoord.w,1e-4))*.14,0.,1.));if(A==10)return vec3(.5,.5,0.);return idColor(pid);}
 `;
 
 const SURFACE = `uniform sampler2DShadow uLocSm;uniform mat4 LLM[6];
+float g4_fCr=-1.,g4_fSp=-1.,g4_fSs=-1.,g4_fShR=.5;vec3 g4_fShC=vec3(0.);bool g4_fShOn=false;
 float locShadow(vec3 G,vec3 lp){if(LC.z<.5||rs<.5)return 1.;int fi=0;
 if(LC.z>1.5){vec3 d=wp-lp,a=abs(d);if(a.x>=a.y&&a.x>=a.z)fi=d.x>=0.?0:1;else if(a.y>=a.x&&a.y>=a.z)fi=d.y>=0.?2:3;else fi=d.z>=0.?4:5;}
 mat4 lm=fi==0?LLM[0]:fi==1?LLM[1]:fi==2?LLM[2]:fi==3?LLM[3]:fi==4?LLM[4]:LLM[5];
@@ -108,27 +109,27 @@ vec3 brdf(mat3 F,vec3 N,vec3 V,vec3 L,vec3 al,float mt,float a,float an,float cc
 float nl=dot(N,L);vec3 r=vec3(0.);
 if(nl>0.){vec3 H=normalize(V+L);float nh=max(dot(N,H),0.),vh=max(dot(V,H),0.);
 vec3 f=fS(vh,F0);if(irK>.001)f=mix(f,irF,irK);
-vec3 y=((1.-f)*(1.-mt)*al/PI+f*mc*lobe(F,V,L,H,a,an,nv,nl,nh))*nl;
-if(shM>.001)y=y*(1.-shM*max(eSh(nv,shR),eSh(nl,shR)))+shC*dCh(shR,nh)*vSh(nv,nl)*nl;
-if(cc>.005){float ca=max(cr*cr,.0025),k=fS(vh,vec3(.04)).r*cc;y=y*(1.-k*.5)+k*D(nh,ca)*Vs(nv,nl,ca)*nl;}r+=y;}
-if(ss>.005)r+=al*(ss*(max((nl+.55)/1.55,0.)*.25+pow(max(dot(V,-L),0.),3.)*.65)/PI*(1.-mt));return r;}
+vec3 y=((A==9?vec3(0.):(1.-f)*(1.-mt)*al/PI)+(A==8?vec3(0.):f*mc*lobe(F,V,L,H,a,an,nv,nl,nh)))*nl;
+if(shM>.001)y=y*(1.-shM*max(eSh(nv,shR),eSh(nl,shR)))+(A==8?vec3(0.):shC*dCh(shR,nh)*vSh(nv,nl)*nl);
+if(cc>.005){float ca=max(cr*cr,.0025),k=fS(vh,vec3(.04)).r*cc;y=y*(M[14].z>.5?1.:1.-k*.5)+(A==8?0.:k*D(nh,ca)*Vs(nv,nl,ca)*nl);}r+=y;}
+if(ss>.005&&A!=9)r+=al*(ss*(max((nl+.55)/1.55,0.)*.25+pow(max(dot(V,-L),0.),3.)*.65)/PI*(1.-mt));return r;}
 vec3 surface(vec3 G,vec3 N,vec3 al,float rg,float mt,float cc,float ao,vec3 em,vec3 vT,vec3 vB,bool hasVT){
-if(M[5].z>.5)return al+em;
+if(M[5].z>.5)return A==9?vec3(0.):A==8?al:al+em;
 uint tm=uint(M[9].z+.5),um=uint(M[9].w+.5);
-float an=clamp(M[4].w,-.95,.95),cr=clamp(M[1].z,.03,.95),ss=M[7].w;vec3 T=vec3(1.,0.,0.),B=vec3(0.,0.,1.);
+float an=clamp(M[4].w,-.95,.95),cr=clamp(g4_fCr>=0.?g4_fCr:M[1].z,.03,.95),ss=g4_fSs>=0.?g4_fSs:M[7].w;vec3 T=vec3(1.,0.,0.),B=vec3(0.,0.,1.);
 vec2 aDir=vec2(cos(M[5].x),sin(M[5].x));
 if((tm&32u)!=0u){vec3 am=texture(uAnisoMap,muvS(5,(um&16u)!=0u)).rgb;vec2 ad=am.xy*2.-1.;aDir=vec2(aDir.x*ad.x-aDir.y*ad.y,aDir.y*ad.x+aDir.x*ad.y);an=clamp(an*am.b,-.95,.95);}
 if(abs(an)>.02){vec3 t=M[10].w>1.5?cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N):M[10].w>.5?wr-N*dot(wr,N):hasVT?vT:frame(G,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0))[0];
 t-=N*dot(t,N);T=dot(t,t)>1e-30?normalize(t):abs(N.x)>.9?vec3(0.,0.,1.):vec3(1.,0.,0.);B=hasVT&&M[10].w<.5?normalize(vB-N*dot(vB,N)):cross(N,T);
 vec3 q=T*aDir.x+B*aDir.y;B=cross(N,normalize(q));T=normalize(q);}
-mat3 F=mat3(T,B,N);vec3 V=vDir(wp),R=reflect(-V,N),F0=mix(vec3(.04),al,mt);
+mat3 F=mat3(T,B,N);vec3 V=vDir(wp),R=reflect(-V,N),F0=mix(vec3(g4_fSp>=0.?clamp(.04*g4_fSp,0.,.99):.04),al,mt);
 float nv=max(dot(N,V),1e-4),a=max(rg*rg,.0025),kv=1.-nv,ess=clamp(1.-a*(.285+.3*kv*kv)/(1.+.1*a),.2,1.);vec3 mc=1.+F0*(1./ess-1.);
-vec3 shC=M[11].rgb;float shR=clamp(M[11].w,.07,1.),shM=max(shC.r,max(shC.g,shC.b));
+vec3 shC=g4_fShOn?g4_fShC:M[11].rgb;float shR=clamp(g4_fShOn?g4_fShR:M[11].w,.07,1.),shM=max(shC.r,max(shC.g,shC.b));
 float irK=M[12].x,irI=M[12].y,irTh=M[12].w;vec3 irF=irK>.001?evalIrid(1.,irI,nv,irTh,F0):F0;
 vec3 o=brdf(F,N,V,SUN,al,mt,a,an,cc,cr,ss,F0,nv,mc,shC,shR,shM,irK,irF)*(E[2].rgb*(E[1].w*shadow(G)*mix(1.,smoothstep(.12,.68,ao),.35*(1.-max(dot(N,SUN),0.)))));
 if(STUDIO)for(int i=0;i<3;i++){vec4 b=E[8+2*i],q=E[9+2*i];if(b.w<=.001)continue;float w=clamp(q.w,.06,.85),a1=max(clamp(rg*rg+w*.24,.001225,1.),.0025);vec3 r=dot(b.xyz,R)*R-b.xyz,L=normalize(b.xyz+r*clamp(w/max(length(r),1e-4),0.,1.));float l=dot(N,L);vec3 s=vec3(0.);
-if(l>0.){vec3 H=normalize(V+L);float vh=max(dot(V,H),0.),nh=max(dot(N,H),0.);vec3 sf=irK>.001?mix(fS(vh,F0),irF,irK):fS(vh,F0);s=sf*mc*(lobe(F,V,L,H,a1,an,nv,l,nh)*l*clamp(a/a1*1.15,.22,1.));if(cc>.005){float c=max(cr*cr+w*.16,.004);s+=fS(vh,vec3(.04)).r*cc*D(nh,c)*Vs(nv,l,c)*l*.85;}}
-vec3 sc=((1.-mt)*al/PI*(.18+.82*max(dot(N,b.xyz),0.))+s);if(shM>.001){float nl0=max(dot(N,b.xyz),0.);vec3 H0=normalize(V+b.xyz);sc=sc*(1.-shM*max(eSh(nv,shR),eSh(nl0,shR)))+shC*dCh(shR,max(dot(N,H0),0.))*vSh(nv,max(nl0,.01))*nl0;}
+if(l>0.&&A!=8){vec3 H=normalize(V+L);float vh=max(dot(V,H),0.),nh=max(dot(N,H),0.);vec3 sf=irK>.001?mix(fS(vh,F0),irF,irK):fS(vh,F0);s=sf*mc*(lobe(F,V,L,H,a1,an,nv,l,nh)*l*clamp(a/a1*1.15,.22,1.));if(cc>.005){float c=max(cr*cr+w*.16,.004);s+=fS(vh,vec3(.04)).r*cc*D(nh,c)*Vs(nv,l,c)*l*.85;}}
+vec3 sc=((A==9?vec3(0.):(1.-mt)*al/PI*(.18+.82*max(dot(N,b.xyz),0.)))+s);if(shM>.001){float nl0=max(dot(N,b.xyz),0.);vec3 H0=normalize(V+b.xyz);sc=sc*(1.-shM*max(eSh(nv,shR),eSh(nl0,shR)))+(A==8?vec3(0.):shC*dCh(shR,max(dot(N,H0),0.))*vSh(nv,max(nl0,.01))*nl0);}
 o+=sc*q.rgb*b.w;}
 int nl=int(LC.x+.5),lsI=int(LC.y+.5)-1;
 for(int i=0;i<${MAX_LT};i++){if(i>=nl)break;vec4 pR=LT[i*4],cP=LT[i*4+1],dC=LT[i*4+2],sE=LT[i*4+3];if(sE.w<.5)continue;
@@ -144,11 +145,11 @@ vec3 iblD=(1.-fNv)*(1.-mt)*al*di*(ap*ao);
 vec3 K=R;if(abs(an)>.02){vec3 b=an>0.?B:T;K=reflect(-V,normalize(mix(N,normalize(cross(cross(V,b),b)),abs(an)*.45)));}
 vec3 spEnv=hAct?hSmp(K,rg*abs(H[0].z)):mirror(K,rg,rg*rg*1.15);
 vec3 spBrdf=envB(F0,rg,nv)*mc;if(irK>.001)spBrdf=mix(spBrdf,irF*clamp(1.-.55*rg,.25,1.),irK);
-vec3 ibl=iblD+spEnv*spBrdf*(ap*so);
-if(shM>.001){float ev=eSh(nv,shR);vec3 shEnv=hAct?hSmp(R,max(shR,.5)*abs(H[0].z)):mirror(R,max(shR,.5),.85);ibl=ibl*(1.-shM*ev)+shC*ev*shEnv*(ap*so);}
+vec3 ibl=(A==9?vec3(0.):iblD)+(A==8?vec3(0.):spEnv*spBrdf*(ap*so));
+if(shM>.001){float ev=eSh(nv,shR);vec3 shEnv=hAct?hSmp(R,max(shR,.5)*abs(H[0].z)):mirror(R,max(shR,.5),.85);ibl=ibl*(1.-shM*ev)+(A==8?vec3(0.):shC*ev*shEnv*(ap*so));}
 o+=ibl;
-if(cc>.005)o+=(hAct?hSmp(R,cr*abs(H[0].z)):mirror(R,cr,cr*cr))*envB(vec3(.04),cr,nv)*(cc*ap*so);
-return max(horizon(air(o+em)),vec3(0.));}
+if(cc>.005&&A!=8)o+=(hAct?hSmp(R,cr*abs(H[0].z)):mirror(R,cr,cr*cr))*envB(vec3(.04),cr,nv)*(cc*ap*so);
+return max(A==0?horizon(air(o+em)):o,vec3(0.));}
 `;
 
 const FS_PLAIN = `uniform vec4 PT;
@@ -165,14 +166,14 @@ if(ew>.002){al=mix(al,M[4].rgb,ew*.72);rg=clamp(rg+M[3].z*ew,.04,.98);}
 float ao=clamp(mix(1.,cv,M[3].y),.1,1.);if((tm&4u)!=0u)ao=clamp(ao*mix(1.,texture(uAoMap,muvS(3,(um&4u)!=0u)).r,clamp(M[3].w,0.,1.)),.1,1.);
 al*=mix(1.,.45+.55*cv,clamp(M[3].y*.55,0.,.85));
 vec3 em=M[2].rgb;if((tm&8u)!=0u)em*=texture(uEmisMap,muvS(4,(um&8u)!=0u)).rgb;else if((tm&16u)!=0u)em=vec3(0.);
-fc=A!=0?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,mt,M[1].y,ao,em,vT,vB,hasVT),op);}`;
+fc=A!=0&&A!=8&&A!=9?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,mt,M[1].y,ao,em,vT,vB,hasVT),A==0?op:1.);}`;
 
 const FS_SHADOW = `void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;}`;
 const FS_PICK = `layout(location=0)out uvec4 fc;void main(){if(M[6].w>.001&&tex().a*M[6].z<M[6].w)discard;fc=uvec4(pid);}`;
 const VS_SKY = `#version 300 es
 out vec2 n;void main(){n=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(n,1.,1.);}`;
 const FS_SKY = `in vec2 n;out vec4 fc;uniform int A;uniform vec2 px;uniform mat4 LM,IVP;uniform vec3 ST;
-void main(){if(A!=0){fc=vec4(A==6?vec3(0.):A==7?vec3(.03,.04,.06):A==1?vec3(.151,.172,.205):vec3(.02,.025,.035),1.);return;}
+void main(){if(A!=0){fc=vec4(A==6||A==8||A==9?vec3(0.):A==10?vec3(.5,.5,0.):A==7?vec3(.03,.04,.06):A==1?vec3(.151,.172,.205):vec3(.02,.025,.035),1.);return;}
 vec4 q=IVP*vec4(n,0.,1.);
 vec3 d=E[14].w>.5?cross(E[15].xyz,E[14].xyz):(q.xyz/max(q.w,1e-12));
 fc=show(H[0].w>1.5?max(hSmp(d,0.),vec3(0.)):sky(d,true),1.);}`;
@@ -420,7 +421,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (p !== undefined) return p;
     const gl = this.gl, fields = graph ? extractFieldUniforms(graph) : [], lt = Boolean(graph || name === 'plain');
     if (graph && !glIoMod) return null;
-    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields) : FRAGS[name]?.() ?? SKY + FS_SKY;
+    const extList = graph ? [...new Set([...(graph.textures ? Object.keys(graph.textures) : []), ...(graph.texturesUsed?.map((t) => t.texture) ?? [])])] : [];
+    const extSpecs = extList.map((nm) => ({ name: nm, dimension: graph.textures?.[nm]?.dimension ?? graph.texturesUsed?.find((t) => t.texture === nm)?.dimension ?? '2d' }));
+    const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs) : FRAGS[name]?.() ?? SKY + FS_SKY;
     const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
     });
@@ -444,6 +447,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     useProg(gl, s.st, id);
     for (const [u, n] of Object.entries(UNITS)) if (p.at[u]) gl.uniform1i(p.at[u], n);
+    if (extList.length) { p.extTex = extList.slice(0, 4); for (let i = 0; i < p.extTex.length; i++) if (p.at[p.extTex[i]]) gl.uniform1i(p.at[p.extTex[i]], 12 + i); }
     s.prog.set(key, p);
     return p;
   }
@@ -502,7 +506,17 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     return m;
   }
 
-  updateMeshVertices(ref, patch, opts = null) { return glPrimMod ? glPrimMod.streamVertices(this._world, ref, patch, opts) : false; }
+  updateMeshVertices(ref, patch, opts = null) {
+    const ok = glPrimMod ? glPrimMod.streamVertices(this._world, ref, patch, opts) : false;
+    if (ok && opts?.cpuSkinned !== undefined && this._s) {
+      const flag = Boolean(opts.cpuSkinned), rec = (ref != null && typeof ref !== 'object') ? this._world.records.find(ref) : null;
+      const meshSrc = ref && typeof ref === 'object' ? (ref.source ?? ref) : rec?.mesh?.source;
+      for (const it of this._s.items) {
+        if ((rec && it.rec === rec) || (!rec && meshSrc && it.gm?.source === meshSrc)) it.streamCpuSkinned = flag;
+      }
+    }
+    return ok;
+  }
   drawPoints(a, b = null, c = null) { return glPrimMod ? glPrimMod.runFallbackDrawPoints(this, this._world, a, b, c) : null; }
   addSprite(a, b = null) { return glPrimMod ? glPrimMod.runFallbackAddSprite(this, this._world, a, b) : null; }
 
@@ -554,10 +568,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _addObj(r) {
     const gm = this._mesh(r.mesh.source), base = { ...describe(this.scene, r.obj, 0, 0, true), id: r.id, pickId: r.pickId, rec: r, matrix: r.matrix, receiveShadow: r.receiveShadow, own: [], gm, vao: gm.vao, radius: r.mesh.bounds.radius, mode: TOPO[r.topology] ?? 4, skin: (gm.joints || gm.hasCsrSkin) ? r.skin : null, bSlot: -1, lc0: 0, lc1: 0, lc2: 0, tPos: null, inView: true, castVis: true, sliceStart: 0, sliceCount: gm.count };
     const items = glIoMod ? glIoMod.expandGlObjectGroups(this.scene, r, gm, base, this._s.groupPick) : [base];
-    r.item = items[0];
+    r.item = items[0] ?? null;
     for (const it of items) { this._place(it); this._dress(it); this._s.items.push(it); }
-    if (r.item.skin && !this._s.skin.has(r.item.skin)) this._pose(r.item.skin);
-    if (gm.targets.length || gm.hasCsrMorph || gm.hasCsrSkin) this._morph(r.item);
+    if (r.item?.skin && !this._s.skin.has(r.item.skin)) this._pose(r.item.skin);
+    if (r.item && (gm.targets.length || gm.hasCsrMorph || gm.hasCsrSkin)) this._morph(r.item);
     this._s.planDirty = true;
   }
 
@@ -647,6 +661,17 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   getCameraLayerMask() { return this._camMask ?? 1; }
   setSelection(ids, opts = null) { this._sel = ids?.length ? new Set(ids) : null; this._selOpts = opts; return true; }
   updateTexture(target, slot) { return this._live && glIoMod ? glIoMod.updateGlTexture(this.gl, this._s, target, slot, (m, p) => this._redress(m, p)) : false; }
+  setMaterialTextures(ref, viewsMap) {
+    if (!this._live || !viewsMap || typeof viewsMap !== 'object') return false;
+    let hit = false;
+    for (const it of this._s.items) {
+      if (it.id !== String(ref) && it.rec?.id !== String(ref) && it.raw?.id !== String(ref) && it.raw?.name !== String(ref)) continue;
+      it.extMaps ??= {};
+      for (const [nm, b] of Object.entries(viewsMap)) it.extMaps[nm] = b ? this._tex(it, nm, b.source ?? b) : null;
+      hit = true;
+    }
+    return hit;
+  }
 
   _dress(item) {
     const { raw, material, layer } = describe(this.scene, item.matEntry ?? item.entry, item.index, item.named, true);
@@ -655,12 +680,15 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     item.maps = SLOTS.map((slot) => this._tex(item, slot));
     item.image = item.maps[0];
     item.graph = item.material.fieldGraph?.glsl ? item.material.fieldGraph : null;
+    item.extMaps = item.graph?.textures
+      ? Object.fromEntries(Object.entries(item.graph.textures).map(([nm, sp]) => [nm, this._tex(item, nm, sp.source ?? sp)]))
+      : null;
     item.look = null;
     this._s.planDirty = true;
   }
 
-  _tex(item, slot) {
-    const src = openTexture(this.backend, this.scene, item, this._errors, slot);
+  _tex(item, slot, customSrc = null) {
+    const src = openTexture(this.backend, this.scene, customSrc ? { id: item.id, material: { [slot]: customSrc } } : item, this._errors, slot);
     if (!src) return null;
     const s = this._s, map = s.tex[src.srgb ? 1 : 0];
     if (map.has(src.key)) return map.get(src.key);
@@ -720,7 +748,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   }
 
   _dropUnused() {
-    const s = this._s, imgs = new Set(s.items.flatMap((i) => i.maps ?? [])), skins = new Set(this._world.skins.values());
+    const s = this._s, imgs = new Set(s.items.flatMap((i) => [...(i.maps ?? []), ...(i.extMaps ? Object.values(i.extMaps) : [])])), skins = new Set(this._world.skins.values());
     for (const map of s.tex) for (const [k, img] of map) if (!imgs.has(img)) { this._free(img.own); map.delete(k); }
     for (const [sk, { own }] of s.skin) if (!skins.has(sk)) { this._free(own); s.skin.delete(sk); }
   }
@@ -800,6 +828,13 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
         }
       }
     }
+    if (p.extTex?.length) {
+      for (let i = 0; i < p.extTex.length; i++) {
+        const img = item.extMaps?.[p.extTex[i]]?.ready ? item.extMaps[p.extTex[i]] : null;
+        if (img && !samp) samp = this._samp(m.wrapS, m.wrapT, true);
+        bindTex(gl, s.st, s.hasS, 12 + i, img ? img.tex : s.blank, img ? samp : null);
+      }
+    }
     if (at.uHdriMap) bindTex(gl, s.st, s.hasS, UNITS.uHdriMap, this._h.env?.tex ?? s.blank, this._h.env && !this._h.env.isRgbe ? this._samp(0, 1, true) : null);
   }
 
@@ -810,7 +845,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (at.pid) gl.uniform1ui(at.pid, item.pickId);
     if (at.PT && glPrimMod) glPrimMod.setGlPointUniform(gl, at.PT, item, f, this.height);
     if (!item.instances) {
-      const j = !item.cpuSkinned && item.skin && s.skin.get(item.skin), isBb = Boolean(item.material.billboard && glPrimMod);
+      const j = !(item.cpuSkinned || item.streamCpuSkinned) && item.skin && s.skin.get(item.skin), isBb = Boolean(item.material.billboard && glPrimMod);
       const wm = isBb && f.cam ? glPrimMod.buildBillboardMatrix(item, f.cam, f.rte, f.vh || this.height, this._b.rm) : rteMat(item, f.rte, this._b.rm);
       gl.uniformMatrix4fv(at.W, false, wm);
       if (at.NM) gl.uniformMatrix3fv(at.NM, false, isBb ? normalMatrix(wm) : item.normals);

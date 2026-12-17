@@ -105,6 +105,12 @@ export interface PrincipalCurvatureResult {
 export interface ValidateMeshOptions {
   requireWatertight?: boolean;
   allowDegenerate?: boolean;
+  /** Relative spatial welding tolerance as a fraction of bounding radius (default `2e-5`; overridden by `weldEps`). */
+  tolerance?: number;
+  /** Weld vertices sharing the same 3D position when checking manifold/border topology (default `true`; set `false` to validate raw index-buffer seams). */
+  weldPositions?: boolean;
+  /** Optional absolute world-space position welding epsilon in metres (e.g. `1e-5`); overrides relative `tolerance`. */
+  weldEps?: number;
 }
 
 export interface ValidateMeshStats {
@@ -192,6 +198,7 @@ export interface BuildMeshDataOptions {
   skinJointWeights?: NumericArray | null;
   morphTargets?: MorphTarget[];
   morphWeights?: NumericArray | null;
+  morphTargetNames?: readonly string[] | null;
   morphOffsets?: NumericArray | null;
   morphTargetIds?: NumericArray | null;
   morphPosDeltas?: NumericArray | null;
@@ -232,6 +239,9 @@ export interface LoftSplineOptions {
   computeDerivatives?: boolean;
 }
 
+/**
+ * @deprecated Legacy AoS path-frame shape retained for 1.x compatibility; `samplePathFrames()` returns the SoA `SamplePathFramesResult` struct (`{ positions, tangents, normals, binormals, arcLengths }`).
+ */
 export interface PathFrame {
   pos: Vec3;
   tangent: Vec3;
@@ -493,6 +503,12 @@ export declare function offsetPolygon(pts: readonly Point2D[], delta: number, op
 export declare function offsetPolygon(pts: readonly Point2D[], delta: number, opts?: OffsetPolygonOptions): Vec2[] | Vec2[][];
 /** Clip a (possibly concave) 2D polygon against the positive half-plane of `(lineOrigin, lineDir)`. */
 export declare function clipPolygonByLine(pts: readonly Point2D[], lineOrigin: Point2D, lineDir: Point2D): Vec2[][];
+/**
+ * Triangulate an outer 2D CCW contour (`contours[0]`) minus zero or more CW hole contours (`contours[1..]`)
+ * using Eberly hole bridging, Earcut, and Lawson Constrained Delaunay edge flipping.
+ * Returns flat CCW triangle vertex indices indexing the concatenated contour points (`contours.flat()`).
+ */
+export declare function triangulateContours(contours: readonly (readonly Point2D[])[]): number[];
 /** Watertight 3D convex hull solid via Quickhull with coplanar face merging. */
 export declare function convexHull3D(points: NumericArray | readonly Vec3Input[], opts?: ConvexHull3DOptions): MeshData;
 /** Watertight 3D Voronoi half-space fracture splitting `mesh` into CDT-capped shards around `sites`. */
@@ -557,6 +573,7 @@ export declare const geom: {
   readonly pointInPolygon: typeof pointInPolygon;
   readonly offsetPolygon: typeof offsetPolygon;
   readonly clipPolygonByLine: typeof clipPolygonByLine;
+  readonly triangulateContours: typeof triangulateContours;
   readonly convexHull3D: typeof convexHull3D;
   readonly voronoiFracture: typeof voronoiFracture;
   readonly involuteGear: typeof involuteGear;

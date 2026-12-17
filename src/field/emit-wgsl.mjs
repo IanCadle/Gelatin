@@ -1196,7 +1196,7 @@ export function emitWGSL(exprOrMaterial, opts = {}) {
   if (includeStructs) {
     if (inputMode === 'struct') {
       let extraIn = '';
-      for (const [k, wt] of [['tangent', 'vec4<f32>'], ['uv1', 'vec2<f32>'], ['localPos', 'vec3<f32>']]) {
+      for (const [k, wt] of [['tangent', 'vec4<f32>'], ['uv1', 'vec2<f32>'], ['localPos', 'vec3<f32>'], ['vertexScalar', 'f32']]) {
         if (graph.usedInputs.has(k)) extraIn += `  ${k}: ${wt},\n`;
       }
       sections.push(extraIn ? FIELD_INPUT_STRUCT_WGSL.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT_WGSL);

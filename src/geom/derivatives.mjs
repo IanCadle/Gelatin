@@ -639,7 +639,7 @@ const CSR_TYPED = {
 };
 const MESH_PARTS = new Set([
   'positions', 'normals', 'uvs', 'attributes', 'indices', ...Object.keys(EXTRAS), ...Object.keys(CSR_TYPED),
-  'morphTargets', 'morphWeights', 'groups', 'gearMeta', 'sourceTag',
+  'morphTargets', 'morphWeights', 'morphTargetNames', 'groups', 'gearMeta', 'sourceTag',
   'computeDerivatives', 'uvMode', 'allowEmpty', 'bounds', 'vertexCount', 'indexCount',
 ]);
 
@@ -748,7 +748,7 @@ export function buildMeshData(parts) {
   for (const [name, List] of Object.entries(CSR_TYPED)) {
     if (parts[name]) mesh[name] = parts[name] instanceof List ? parts[name] : new List(parts[name]);
   }
-  for (const name of ['morphTargets', 'morphWeights', 'groups', 'gearMeta', 'sourceTag']) if (parts[name]) mesh[name] = parts[name];
+  for (const name of ['morphTargets', 'morphWeights', 'morphTargetNames', 'groups', 'gearMeta', 'sourceTag']) if (parts[name]) mesh[name] = parts[name];
   return mesh;
 }
 

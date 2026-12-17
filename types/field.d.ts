@@ -22,7 +22,8 @@ export type FieldInputName =
   | 'cameraPos'
   | 'tangent'
   | 'uv1'
-  | 'localPos';
+  | 'localPos'
+  | 'vertexScalar';
 
 export type ExprInput = Expr | number | boolean | string | readonly (number | Expr)[];
 
@@ -260,7 +261,10 @@ export interface FieldBuilderContext {
   readonly tangent: Expr;
   readonly worldTan: Expr;
   readonly uv1: Expr;
+  /** Vertex position in mesh / skinned model-space (post-morph and post-skinning, prior to object-to-world transform — NOT joint-local). */
   readonly localPos: Expr;
+  /** Per-vertex scalar channel (from `preSkin` `norm.w` on WebGPU; `0.0` fallback on non-pre-skinned, WebGL 2, and Software). */
+  readonly vertexScalar: Expr;
   readonly prevTime: Expr;
   readonly instanceId: Expr;
   readonly vertexColor: Expr;
@@ -435,7 +439,10 @@ export interface FieldEvalInputs {
   uv1?: Vec2Input;
   tangent?: readonly [number, number, number, number] | Vec4;
   worldTan?: readonly [number, number, number, number] | Vec4;
+  /** Vertex position in mesh / skinned model-space (post-morph and post-skinning, prior to object-to-world transform — NOT joint-local). */
   localPos?: Vec3Input;
+  /** Per-vertex scalar channel (default `0`). */
+  vertexScalar?: number;
   time?: number;
   curvature?: number;
   cavity?: number;

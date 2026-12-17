@@ -5,6 +5,47 @@ import { applyPendingHistoryResetsOp, runPostRenderPasses, runStageComputes, sna
 
 const ANISO_COAT_BITS = traitBits({ ANISO: true, COAT: true, KHR_EXT: true });
 const LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
+
+export const MOTION_AOV_WGSL = `@group(0)@binding(0)var mvTex:texture_2d<f32>;
+struct MvAovOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
+@vertex fn vs_mv_aov(@builtin(vertex_index)v:u32)->MvAovOut{let p=vec2f(f32((v<<1u)&2u),f32(v&2u))*2.0-1.0;return MvAovOut(vec4f(p,0.0,1.0),vec2f(p.x*0.5+0.5,0.5-p.y*0.5));}
+@fragment fn fs_mv_aov(i:MvAovOut)->@location(0)vec4f{
+  let sz=vec2i(textureDimensions(mvTex));
+  let px=clamp(vec2i(i.uv*vec2f(sz)),vec2i(0),max(sz-vec2i(1),vec2i(0)));
+  let mv=textureLoad(mvTex,px,0).xy;
+  return vec4f(clamp(mv.x*16.0+0.5,0.0,1.0),clamp(mv.y*16.0+0.5,0.0,1.0),clamp(length(mv)*16.0,0.0,1.0),1.0);
+}`;
+
+function runMotionAovPass(r, enc, mvView, targetView, vp, w, h) {
+  const d = r.device;
+  if (!r._mvAov?.pipe || r._mvAov.device !== d) {
+    const bgl = d.createBindGroupLayout({
+      label: 'mv-aov-bgl',
+      entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } }],
+    });
+    const mod = d.createShaderModule({ label: 'mv-aov-wgsl', code: MOTION_AOV_WGSL });
+    const pipe = d.createRenderPipeline({
+      label: 'mv-aov-pipe',
+      layout: d.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+      vertex: { module: mod, entryPoint: 'vs_mv_aov' },
+      fragment: { module: mod, entryPoint: 'fs_mv_aov', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    r._mvAov = r._registerCache({ device: d, bgl, pipe, bg: null, mvView: null, destroy() { this.bg = this.mvView = this.pipe = null; } });
+  }
+  if (!r._mvAov.bg || r._mvAov.mvView !== mvView) {
+    r._mvAov.mvView = mvView;
+    r._mvAov.bg = d.createBindGroup({ layout: r._mvAov.bgl, entries: [{ binding: 0, resource: mvView }] });
+  }
+  const p = enc.beginRenderPass({ label: 'aov-motion', colorAttachments: [{ view: targetView, clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }] });
+  if (vp) { p.setViewport?.(...vp, 0, 1); p.setScissorRect?.(...vp); }
+  else if (w && h) { p.setViewport?.(0, 0, w, h, 0, 1); p.setScissorRect?.(0, 0, w, h); }
+  p.setPipeline(r._mvAov.pipe);
+  p.setBindGroup(0, r._mvAov.bg);
+  p.draw(3);
+  p.end();
+  return 1;
+}
 const distance2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
 const sortedItems = (items, eye, hasOrder = false) => {
   for (const it of items) it.d2 = distance2(it.r.center, eye);
@@ -292,7 +333,10 @@ export function renderHdrPath(r, c) {
   const activeVis = r._activeVisProviders();
   const visCtx = activeVis.length ? { ...c.ctx, targets: r.getFrameGraphTargets() } : null;
   for (const vp of activeVis) vp.prepare?.(visCtx);
-  if (r._strands?.hasActive && !r._aside) calls += r._strands.encodeDom(enc, r);
+  if (r._strands?.hasActive) {
+    r._strands.syncUniforms(enc, r);
+    if (!r._aside) calls += r._strands.encodeDom(enc, r);
+  }
 
   // Optional vertex-only opaque Z-prepass under heavy clustered lighting (> 8 lights) eliminates 2x-4x overdraw via HW Early-Z!
   let prepassRan = false;
@@ -461,9 +505,12 @@ export function renderHdrPath(r, c) {
       sp.end();
     }
   };
-  // Lazy Skin-Only Depth-Equal Jimenez SSSS (`#714`): 0 passes when off; strictly blurs diffuse on stencil == 1 leaving specular crisp & stencil == 0 untouched!
+  // Lazy Skin-Only Depth-Equal Jimenez SSSS (`#714` + Wave 1 GE-047/048/049): 0 passes when off; strictly blurs diffuse on stencil == 1 leaving specular crisp & stencil == 0 untouched!
   if (ssssOn && aoDepth) {
-    if (msaa) resolveMsaaStencilToTd(1);
+    if (msaa && rt.dv) {
+      calls += r._ssss.markMsaaStencil(enc, r, { msaaDepthStencilView: rt.dv, width, height, drsW, drsH, msaa: s.msaa, layerMask });
+      resolveMsaaStencilToTd(1);
+    }
     const ssssStView = msaa ? rt.tdv : rt.dv;
     if (ssssStView) {
       calls += r._ssss.execute(enc, r, {
@@ -504,6 +551,7 @@ export function renderHdrPath(r, c) {
     }
     if (mc > 0 && ext) ext.stats.motion++;
   }
+  if (s.aov === 10 && rt.mvv && rt.hv) calls += runMotionAovPass(r, enc, rt.mvv, rt.hv, drsVp, width, height);
   if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height);
   if (vsmOn && rt.csv && !r._aside) {
     calls += r._worldPasses.encodeVsmShadow(enc, { depthView: aoDepth, targetView: rt.csv, blendMul: Boolean(s.contactShadows), width, height, drsW, drsH });

@@ -9,11 +9,14 @@ import {
 import {
   EPS, clampQuinticVelocity, mat4ToDualQuat, mat4ToQuat, parentFirstOrder,
   quatConjugate, quatExp, quatExtractTwistY, quatFromAxisAngle, quatFromToUnit,
-  quatLog, quatMultiply, quatRotateVec3, quatScaleAngle, quinticInertialValue,
+  quatLog, quatMultiply, quatRotateVec3, quatScaleAngle, quatSwingTwist, quinticInertialValue,
   skinVerticesDualQuat, skinVerticesLBS, solveFABRIK, stepSpringDamper,
 } from './math.mjs';
 
+export { quatSwingTwist, skinVerticesLBS, skinVerticesDualQuat };
+
 const ZERO3 = Object.freeze([0, 0, 0]);
+const UP_Y = Object.freeze([0, 1, 0]);
 const ID_QUAT = Object.freeze([0, 0, 0, 1]);
 
 function finite(value, what) {
@@ -324,16 +327,25 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
     return out;
   }
 
-  function skinVertices(mesh, outPositions = null, outNormals = null) {
+  function skinVertices(mesh, outPositions = null, outNormals = null, outTangents = null) {
     if (dirty) update(undefined, undefined, { preservePrev: true });
     const dstPos = outPositions ?? new Float32Array(mesh.positions.length);
     const dstNorm = outNormals ?? (mesh.normals ? new Float32Array(mesh.normals.length) : null);
+    const dstTan = outTangents ?? (mesh.tangents ? new Float32Array(mesh.tangents.length) : null);
+    const skinOpts = (mesh.skinOffsets || dstTan || mesh.indices) ? {
+      skinOffsets: mesh.skinOffsets ?? null,
+      skinJointIds: mesh.skinJointIds ?? null,
+      skinJointWeights: mesh.skinJointWeights ?? null,
+      tangents: mesh.tangents ?? null,
+      outTangents: dstTan,
+      indices: mesh.indices ?? null,
+    } : null;
     if (skinningMode === 'dqs') {
-      skinVerticesDualQuat(mesh.positions, mesh.normals, mesh.joints, mesh.weights, ensureDualQuats(), dstPos, dstNorm);
+      skinVerticesDualQuat(mesh.positions, mesh.normals, mesh.joints, mesh.weights, ensureDualQuats(), dstPos, dstNorm, skinOpts);
     } else {
-      skinVerticesLBS(mesh.positions, mesh.normals, mesh.joints, mesh.weights, jointMatrices, dstPos, dstNorm);
+      skinVerticesLBS(mesh.positions, mesh.normals, mesh.joints, mesh.weights, jointMatrices, dstPos, dstNorm, skinOpts);
     }
-    return { positions: dstPos, normals: dstNorm };
+    return dstTan ? { positions: dstPos, normals: dstNorm, tangents: dstTan } : { positions: dstPos, normals: dstNorm };
   }
 
   const api = {
@@ -2545,7 +2557,7 @@ export function createAnimationMixer(target = null, opts = null) {
             rmQ0[0] *= rmRotW; rmQ0[1] *= rmRotW; rmQ0[2] *= rmRotW; rmQ0[3] = rmQ0[3] * rmRotW + s;
             quatNormalize(rmQ0, rmQ0, 0, 0);
           }
-          if (rootMotionCfg.mode === 'horizontal') quatExtractTwistY(rmQ0, rmDeltaQuat, 0, 0);
+          if (rootMotionCfg.mode === 'horizontal') quatSwingTwist(rmQ0, UP_Y, rmQ2, rmDeltaQuat);
           else { rmDeltaQuat[0] = rmQ0[0]; rmDeltaQuat[1] = rmQ0[1]; rmDeltaQuat[2] = rmQ0[2]; rmDeltaQuat[3] = rmQ0[3]; }
         }
       }

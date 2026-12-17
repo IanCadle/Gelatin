@@ -231,7 +231,7 @@ test('mountViewer forwards setPreSkin, setTAAU, resetHistory, and strand methods
 
     assert.equal(calls.length, 8);
     assert.deepEqual(calls[0], ['setPreSkin', true]);
-    assert.deepEqual(calls[1], ['setTAAU', { enabled: true, preset: 'quality' }, { preset: 'quality' }]);
+    assert.deepEqual(calls[1], ['setTAAU', { enabled: true, preset: 'quality' }, undefined]);
     assert.deepEqual(calls[2], ['setTAAU', false, undefined]);
     assert.deepEqual(calls[3], ['resetHistory', 'ball']);
     assert.deepEqual(calls[4], ['addStrands', 'hair', { strands: 64 }]);

@@ -596,7 +596,7 @@ export function emitGLSL(exprOrMaterial, opts = {}) {
   if (includeStructs) {
     if (inputMode === 'struct') {
       let extraIn = '';
-      for (const [k, gt] of [['tangent', 'vec4'], ['uv1', 'vec2'], ['localPos', 'vec3']]) {
+      for (const [k, gt] of [['tangent', 'vec4'], ['uv1', 'vec2'], ['localPos', 'vec3'], ['vertexScalar', 'float']]) {
         if (graph.usedInputs.has(k)) extraIn += `  ${gt} ${k};\n`;
       }
       sections.push(extraIn ? FIELD_INPUT_STRUCT.replace('};', `${extraIn}};`) : FIELD_INPUT_STRUCT);

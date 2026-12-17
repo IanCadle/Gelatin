@@ -533,8 +533,16 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   setAOVMode(mode) {
     const name = aovName(mode);
     if (name) {
-      this._settings.aov = AOV_MODES[name];
-      if (this._settings.aov !== 0) this._ensureOptionalTargets();
+      const next = AOV_MODES[name];
+      this._settings.aov = next;
+      const wantMv = next === AOV_MODES.motion;
+      if (wantMv !== Boolean(this._aovNeedsMotion)) {
+        this._aovNeedsMotion = wantMv;
+        this.requestMotionVectors(wantMv);
+      }
+      if (this._pipes && this._world) this._pipes.traits = (this._world.traits = this._computeSceneTraits(this._world));
+      this._invalidateBundles();
+      if (next !== 0) this._ensureOptionalTargets(true);
     }
     return Boolean(name);
   }
@@ -669,7 +677,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   updateStrands(id, patch) { return this._strands && opsMod ? opsMod.runUpdateStrands(this, id, patch) : ops().then((m) => m.runUpdateStrands(this, id, patch)); }
   removeStrands(id) { return this._strands && opsMod ? opsMod.runRemoveStrands(this, id) : ops().then((m) => m.runRemoveStrands(this, id)); }
   setStrandBuffers(id, cur, prev = null, opts = null) { return this._strands && opsMod ? Promise.resolve(opsMod.runSetStrandBuffers(this, id, cur, prev, opts)) : ops().then((m) => m.runSetStrandBuffers(this, id, cur, prev, opts)); }
-  resetHistory(id = null) { return opsMod ? opsMod.runResetHistory(this, id) : false; }
+  resetHistory(id = null) {
+    if (this.disposed) return false;
+    if (opsMod) return opsMod.runResetHistory(this, id);
+    if (id == null) { this._resetPrevInstAll = true; this._resetHistoryIds?.clear?.(); }
+    else (this._resetHistoryIds ??= new Set()).add(String(id));
+    return true;
+  }
   _getGroup3Bg() { return opsMod ? opsMod.getGroup3BgOp(this, LIGHT_EXT_BIT) : (this._bg.lightExt && (this._pipes?.traits & LIGHT_EXT_BIT) ? this._bg.lightExt : null); }
 
   registerShadowBounds(id, getBounds) { this._shadowBounds.set(id, getBounds); this.invalidateSunShadow(); }
@@ -708,7 +722,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (!rt.d) {
       this._target('d', w, h, this._depthFormat, DRAW | READ | (msaa === 1 && !this._stencilActive ? SRC : 0), msaa);
       rt.dDepthV = this._stencilActive ? rt.d.createView({ aspect: 'depth-only' }) : rt.dv;
-      rt.dStencilV = this._stencilActive && msaa > 1 ? rt.d.createView({ aspect: 'stencil-only' }) : null;
+      rt.dStencilV = this._stencilActive ? rt.d.createView({ aspect: 'stencil-only' }) : null;
       added = true;
     }
     if (wantHdr) {

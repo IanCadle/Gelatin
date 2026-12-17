@@ -150,7 +150,7 @@ test('1. Live Rust Naga 31.0.1 validates ALL PR 0.5 WGSL & GLSL ES 3.00 shaders 
   assert.ok(fieldWithDom.includes('fn evalSunVis(') && fieldWithDom.includes('*evalSunVis(wp,Ng)'), 'DOM hook injects into defineMaterial');
   assert.ok(STRAND_DOM_OPACITY_WGSL.includes('textureLoad(domDepthTex,'), 'r32float DOM depth read strictly via textureLoad');
   assert.equal(STRAND_DOM_OPACITY_WGSL.includes('textureSample(domDepthTex') || STRAND_DOM_OPACITY_WGSL.includes('textureSampleLevel(domDepthTex'), false, 'never sample unfilterable r32float');
-  assert.ok(fieldAllThree.includes('1.0+clamp(ss,0.0,4.0)'), 'field sss writes per-pixel scatter radius scale');
+  assert.ok(fieldAllThree.includes('let sssScale=clamp(ss,0.0,4.0);'), 'field sss writes per-pixel scatter radius scale');
 
   // Verify WebGPU 1.0 per-stage texture budget with BOTH LightExt (1) + DOM (2) active = 15 <= 16!
   const specs = normalizeExtTextureSpecs({ t0: { dimension: '2d' }, t1: { dimension: '2d' } }, null, 16, true, true);
@@ -174,6 +174,7 @@ void main() { gl_Position = vec4(aPos, 1.0); }`;
   const glStubPrefix = `#version 300 es
 precision highp float;
 uniform vec4 E[16]; uniform vec4 M[23]; uniform int A;
+float g4_fCr=-1.,g4_fSp=-1.,g4_fSs=-1.,g4_fShR=.5; vec3 g4_fShC=vec3(0.); bool g4_fShOn=false;
 in vec3 wp, wn, lpos; in vec2 uv0, uv1; in vec4 at, vc, wt; out vec4 fc;
 #define TIME E[0].w
 vec3 vDir(vec3 p){return normalize(E[0].xyz-p);}
@@ -452,9 +453,9 @@ test('5. Root Fixes 1-3: defineMaterial({ normal }) preserves negatives across 3
   // Fix 2: Per-pixel SSSS radius modulation vs plain { ssss: true } compatibility
   const plainSsssWgsl = injectSsssDiffWgsl(PBR_MESH_WGSL);
   const fieldSsssWgsl = injectSsssDiffWgsl(buildCustomFieldPbrWgsl(nMat.fieldGraph.wgsl, 'mesh', nMat.fieldGraph));
-  assert.ok(plainSsssWgsl.includes('1.0+select(1.0,clamp(ss,0.0,4.0),ss>0.001)'), 'plain { ssss: true } defaults to radScale=1.0');
-  assert.ok(fieldSsssWgsl.includes('1.0+clamp(ss,0.0,4.0)'), 'defineMaterial({ sss }) uses exact per-pixel radScale in [0..4]');
-  assert.ok(SSSS_BLUR_WGSL.includes('if(radScale<=0.001){return c0;}'), 'fo.sss=0 pixels stay razor sharp with zero blur');
+  assert.ok(plainSsssWgsl.includes('let sssScale=select(1.0,clamp(ss,0.0,4.0),ss>0.001);'), 'plain { ssss: true } defaults to radScale=1.0');
+  assert.ok(fieldSsssWgsl.includes('let sssScale=clamp(ss,0.0,4.0);'), 'defineMaterial({ sss }) uses exact per-pixel radScale in [0..4]');
+  assert.ok(SSSS_BLUR_WGSL.includes('if(c0.a<1.5){return c0;}'), 'fo.sss=0 pixels stay razor sharp with zero blur');
 
   // Fix 3: Per-group id / pickId on WebGPU
   const beforeDev = devices.length;

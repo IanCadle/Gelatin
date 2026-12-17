@@ -57,6 +57,8 @@ implementations in two distinct categories:
      (`src/geom/parametric.mjs`, `src/geom/curves.mjs`)
    - Discrete Differential-Geometry Operators (Cotangent Curvature): Mark Meyer et al. (2003)
      (`src/geom/derivatives.mjs`)
+   - Angle-Weighted Pseudonormals for Signed Distance Computation: J. Andreas Baerentzen,
+     Henrik Aanaes (IEEE TVCG 2005) (`src/sim/bvh.mjs`)
 
 7. Published Hash & Pseudo-Random Number Generator (PRNG) Algorithms
    - FNV-1a (32-bit Fowler–Noll–Vo, offset basis `2166136261`, prime `16777619`; public domain):
@@ -65,7 +67,8 @@ implementations in two distinct categories:
               `src/bake/format.mjs`, `src/meshlet/clod.mjs`, `src/meshlet/stream.mjs`
    - Mulberry32 (32-bit seeded PRNG, increment `0x6d2b79f5`; public domain):
      Tommy Ettinger
-     Used in: `src/core/random.mjs`
+     Used in: `src/core/random.mjs`, `src/fx/index.mjs`, `bench/stats.mjs`,
+              `bench/styles/scenes.mjs`, `bench/visual-metrics.mjs`
    - cyrb53 with MurmurHash3 `fmix32` finalizer constants (`2246822507`, `3266489909`; public domain):
      bryc (cyrb53) / Austin Appleby (MurmurHash3)
      Used in: `src/core/random.mjs`
@@ -73,10 +76,23 @@ implementations in two distinct categories:
      Chris Wellons (`hash-prospector`)
      Used in: `src/core/random.mjs`
    - IEEE 802.3 CRC-32 (reflected polynomial `0xedb88320`; public domain / IEEE Std 802.3):
-     Used in: `src/bake/format.mjs`
+     Used in: `src/bake/format.mjs`, `src/core/png.mjs`, `src/meshlet/clod.mjs`
    - MurmurHash3 `fmix` finalizer constants (`0x85ebca6b`, `0xc2b2ae35`, `0x27d4eb2f`; public domain):
      Austin Appleby
-     Used in: `src/bake/format.mjs`
+     Used in: `src/bake/format.mjs`, `src/core/random.mjs`, `src/field/ast.mjs`,
+              `src/fx/index.mjs`, `src/meshlet/clod.mjs`, `src/meshlet/stream.mjs`
+   - xxHash32 prime constants (`0x9e3779b1` / `2654435761`, `0x85ebca77`, `0xc2b2ae3d`; BSD-2-Clause / Knuth golden-ratio prime):
+     Yann Collet (`xxHash`)
+     Used in: `src/bake/format.mjs` (full prime set); multiplicative constant `2654435761` in
+              `src/core/random.mjs`, `src/gpu/pbr-include.mjs`, `src/gpu/rvt.mjs`,
+              `src/gpu/strands.mjs`, `src/gpu/vsm.mjs`, `src/meshlet/dag-streamer.mjs`,
+              `src/meshlet/stream.mjs`, `src/meshlet/visbuffer.mjs`, `src/viewer/software.mjs`,
+              `src/viewer/webgl2.mjs`
+   - PCG32 RXS-M-XS hash (`747796405`, `2891336453`, `277803737`; Apache-2.0 / MIT):
+     Melissa O'Neill / Mark Jarzynski & Marc Olano (JCGT 2020)
+     Used in: `src/fx/index.mjs`, `src/gpu/pathtrace.mjs`, `src/gpu/pbr-include.mjs`,
+              `src/meshlet/index.mjs`, `src/meshlet/visbuffer.mjs`, `src/viewer/software.mjs`,
+              `src/viewer/webgl2.mjs`
 
 8. Subsurface Scattering, Hair/Strand Shading & Stochastic Transparency Papers
    - Separable Subsurface Scattering (SSSS):

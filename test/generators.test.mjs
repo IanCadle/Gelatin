@@ -74,7 +74,7 @@ test('every shape function is in the table', () => {
     'validate', 'MeshBuilder', 'grid', 'oceanClipmapGrid',
     'extrude', 'samplePathFrames',
     'createSpline', 'catmullRomSpline', 'cubicBezierSpline', 'nurbsSpline', 'tubeFromCurve',
-    'polygonArea', 'pointInPolygon', 'offsetPolygon', 'clipPolygonByLine',
+    'polygonArea', 'pointInPolygon', 'offsetPolygon', 'clipPolygonByLine', 'triangulateContours',
     'voronoiFracture',
   ];
   assert.deepEqual(Object.keys(geom).filter((k) => typeof geom[k] === 'function' && !SHAPES[k] && !tools.includes(k)), []);
