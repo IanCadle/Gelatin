@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+export { installGpuVramLedger, getGpuVramLedger, estimateTextureBytes } from '../src/gpu/vram-ledger.mjs';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_GPU_LOCK_PATH = path.join(os.tmpdir(), 'gelatin-gpu-mutex.lock');

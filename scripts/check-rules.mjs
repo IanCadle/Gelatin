@@ -44,11 +44,34 @@ for (const f of files.filter((n) => n.startsWith('src/'))) for (const [line] of 
 /** Shader code is kept in text that also starts at the beginning of a line. */
 function insideText(f, line) { const before = text[f].slice(0, text[f].indexOf(line)); return (before.match(/(?<!\\)`/g)?.length ?? 0) % 2 === 1; }
 
+// --- worker-safe ---
+// Pure worker-compatible modules must never import renderer/DOM modules (`src/gpu`, `src/viewer`).
+const WORKER_SAFE_DIRS = new Set(['core', 'geom', 'constraints', 'ir', 'sim', 'wasm', 'anim', 'gltf', 'bake']);
+for (const f of files.filter((n) => /^src\/[^/]+\/.*\.mjs$/.test(n))) {
+  const dir = f.split('/')[1];
+  if (!WORKER_SAFE_DIRS.has(dir)) continue;
+  const s = withoutComments(text[f]);
+  for (const [, spec] of s.matchAll(/\b(?:import|export)\b[^'"]*from\s*['"]([^'"]+)['"]/g)) {
+    if (/(?:^|\/)(?:gpu|viewer)(?:\/|$)/.test(spec)) found.push(['workerSafe', `${f} -> ${spec}`]);
+  }
+}
+
+// --- doc-paths ---
+// Every repo-relative source/script/type/crate path cited in root docs must exist on disk.
+for (const f of ['README.md', 'AGENTS.md', 'NOTICE', 'llms.txt', 'llms-cookbook.txt']) {
+  if (!text[f]) continue;
+  for (const [, rel] of text[f].matchAll(/`((?:src|crates|scripts|types|bench|examples)\/[A-Za-z0-9_./-]+)`/g)) {
+    if (/[*{}]|\.\.\./.test(rel)) continue;
+    if (!fs.existsSync(path.join(ROOT, rel))) found.push(['docPaths', `${f}: ${rel}`]);
+  }
+}
+
 const tally = {};
 for (const [rule, what] of found) (tally[rule] ??= {})[what] = (tally[rule]?.[what] ?? 0) + 1;
 const allowed = JSON.parse(fs.readFileSync(LIST, 'utf8')), wrong = [], stale = [], WHY = {
   private: 'uses a field that belongs to another module', exports: 'is public, but nothing uses it and no document names it',
   catch: 'has an empty catch; say in it why nothing has to be done', imports: 'does something when it is imported',
+  workerSafe: 'imports a GPU/DOM module from a worker-safe package', docPaths: 'names a file path that does not exist',
 };
 for (const rule of Object.keys(WHY)) for (const what of new Set([...Object.keys(tally[rule] ?? {}), ...Object.keys(allowed[rule] ?? {})])) {
   const is = tally[rule]?.[what] ?? 0, may = allowed[rule]?.[what] ?? 0;

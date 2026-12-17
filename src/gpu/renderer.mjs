@@ -33,7 +33,7 @@ const EMPTY_ARR = Object.freeze([]);
 const ZPRE_MAP = { pO: 'zPreO', pOCW: 'zPreOCW', pD: 'zPreD', pDCW: 'zPreD' };
 
 const TONE_MODES = { agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 };
-const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries stencil'.split(' '));
+const KNOWN_OPTIONS = /* @__PURE__ */ new Set('shadowSize environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode width height onDeviceLost onDeviceRestored onDeviceLostPermanent onNeedsFrame onWarning forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping autoExposure taau xegtao froxelFog gi pathTrace decals areaLights dof reflectionProbes ssrVndf preSkin style oceanIfft wboit preLightingHook localShadowAtlas cameraExposure contactShadows rvt atmosphere floatingOrigin swRaster timestampQueries trackVram stencil'.split(' '));
 
 const destroyAll = (list) => { for (const x of list) x?.destroy?.(); };
 const hasBlend = (l) => Boolean(l && ((l.blending && l.blending !== 'normal') || l.blend));
@@ -154,6 +154,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._activeSunCascades = 2;
     this._frustum = new Float32Array(24);
     this._times = new FrameTimes(); this._readingBack = this._aside = false; this._asideExclude = null;
+    this._vramLedger = null;
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0, culledInstances: 0 };
     this._cacheRegistry = new Set();
   }
@@ -259,49 +260,16 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this._preLightingHook) this._ensureOptionalTargets(true);
   }
 
-  setToneMapping(mode = 'agx') {
-    if (!(mode in TONE_MODES)) return false;
-    const prevExt = this._toneName === 'extended';
-    this._toneName = mode;
-    this._toneMode = TONE_MODES[mode];
-    this._syncSimpleFlags();
-    if (this.context && this.device && (mode === 'extended' || prevExt)) this._configureCanvas();
-    return true;
-  }
+  setToneMapping(mode = 'agx') { return opsMod ? opsMod.setToneMappingOp(this, mode, TONE_MODES) : (mode in TONE_MODES ? (this._toneName = mode, this._toneMode = TONE_MODES[mode], true) : false); }
 
   _activeVisProviders() {
     return this._visProviders.size ? [...this._visProviders.values()].filter((p) => (p.isActive ? p.isActive() : p.enabled ? p.enabled() : true)) : EMPTY_ARR;
   }
 
-  registerVisBufferProvider(provider) {
-    if (!provider?.id) throw new Error('[Gelatin] registerVisBufferProvider requires { id }');
-    this._visProviders.set(provider.id, provider);
-    const needHdr = !provider.supportsDirectSwapchain || this._settings.msaa > 1 || this._wantHdr();
-    this._ensureOptionalTargets(needHdr);
-    return () => this.unregisterVisBufferProvider(provider.id);
-  }
-
-  unregisterVisBufferProvider(id) {
-    const p = this._visProviders.get(id);
-    if (!p) return;
-    this._visProviders.delete(id);
-    try { (p.dispose ?? p.destroy)?.(); } catch { /* provider gone */ }
-  }
-
+  registerVisBufferProvider(provider) { return opsMod.registerVisBufferProviderOp(this, provider); }
+  unregisterVisBufferProvider(id) { opsMod?.unregisterVisBufferProviderOp(this, id); }
   getFrameGraphTargets() { const t = opsMod ? opsMod.getFrameGraphTargetsOp(this) : null; if (t) { t.depthFormat = this._depthFormat; if (this._stencilActive) t.resolvedDepthView = this.getResolvedDepthView(); } return t; }
-
-  _configureCanvas() {
-    const d = this.device, alphaMode = this.opts.alphaMode ?? 'opaque';
-    if (this._toneName === 'extended') {
-      try {
-        this.context.configure({ device: d, format: 'rgba16float', toneMapping: { mode: 'extended' }, alphaMode });
-        this.swapFormat = 'rgba16float'; this._hdrCanvas = true; return;
-      } catch { /* fallback to SDR canvas format when extended HDR is unsupported */ }
-    }
-    this.swapFormat = navigator.gpu.getPreferredCanvasFormat();
-    this._hdrCanvas = false;
-    this.context.configure({ device: d, format: this.swapFormat, alphaMode });
-  }
+  _configureCanvas() { opsMod.configureCanvasOp(this); }
 
   _reportWarning(code, message, error = null) {
     if (typeof this.opts.onWarning === 'function') this.opts.onWarning({ code, message, error });
@@ -690,6 +658,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   // Override SceneEdits helpers so calling addObject/etc. right after init() before setScene() lazily initializes empty world.
   addObject(object) { this._ensureWorld(); const ok = super.addObject(object); if (ok) this._syncSimpleFlags(); return ok; }
+  removeObject(ref) { const ok = super.removeObject(ref); if (ok) { this._syncSimpleFlags(); opsMod?.maybeAutoCompactOp?.(this); } return ok; }
+  compactMemory(opts = null) { return opsMod ? opsMod.runCompactMemoryOp(this, opts) : { compacted: false, freedBytes: 0, freedMB: 0 }; }
   updateMaterial(ref, patch) { const ok = super.updateMaterial(ref, patch); if (ok) this._syncSimpleFlags(); return ok; }
   updateScatter(id, packedSubArray, recordOffset = 0) { return opsMod ? opsMod.runUpdateScatter(this._world, id, packedSubArray, recordOffset, warnOnce) : false; }
   setMaterialTextures(ref, viewsMap) { return opsMod ? opsMod.runSetMaterialTextures(this._world, ref, viewsMap, warnOnce) : false; }

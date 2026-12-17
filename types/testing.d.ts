@@ -3,6 +3,8 @@
  * Headless Chrome launcher, cross-process GPU mutex lock, and local static test server (`scripts/chrome.mjs`).
  */
 
+import type { GPUDevice } from './webgpu.js';
+
 /** Absolute path to the `@gelatin/engine` package root directory. */
 export declare const ROOT: string;
 
@@ -78,6 +80,54 @@ export interface ServeHandle {
 
 /** Serves files and in-memory pages on `127.0.0.1`. */
 export declare function serve(opts?: ServeOptions): Promise<ServeHandle>;
+
+export interface GpuVramLedgerEntry {
+  label: string;
+  kind: 'texture' | 'buffer';
+  count: number;
+  bytes: number;
+  mb: number;
+}
+
+export interface GpuVramLedgerSnapshot {
+  liveBytes: number;
+  peakBytes: number;
+  texturesBytes: number;
+  buffersBytes: number;
+  liveMB: number;
+  peakMB: number;
+  texturesMB: number;
+  buffersMB: number;
+  liveTextures: number;
+  liveBuffers: number;
+  totalCreated: number;
+  totalDestroyed: number;
+  byLabel: GpuVramLedgerEntry[];
+}
+
+export interface GpuVramLedgerHandle {
+  snapshot(topN?: number): GpuVramLedgerSnapshot;
+  resetPeak(): void;
+  uninstall(): void;
+}
+
+export interface GpuTextureDescriptorLike {
+  size: readonly number[] | { width: number; height?: number; depthOrArrayLayers?: number };
+  format?: string;
+  dimension?: '1d' | '2d' | '3d';
+  mipLevelCount?: number;
+  sampleCount?: number;
+  label?: string;
+}
+
+/** Exact minimum byte footprint of a `GPUTextureDescriptor` (format, mips, array/3D layers, and MSAA samples). */
+export declare function estimateTextureBytes(desc: GpuTextureDescriptorLike | null | undefined): number;
+
+/** Idempotently installs a device-level WebGPU allocation ledger wrapping `createBuffer` / `createTexture` / `.destroy()`. */
+export declare function installGpuVramLedger(device: GPUDevice): GpuVramLedgerHandle | null;
+
+/** Returns the installed WebGPU allocation ledger on `device`, or `null` when not installed. */
+export declare function getGpuVramLedger(device: GPUDevice): GpuVramLedgerHandle | null;
 
 export interface OpenChromeOptions {
   /** Use CPU software rendering (SwiftShader / WARP) instead of the hardware GPU. Default `false`. */

@@ -560,6 +560,8 @@ export interface WebGpuCinemaRendererOptions {
   maxFieldPipelines?: number;
   /** Opt-in WebGPU timestamp-query pass profiling (`gpuFrameMs` & `passTimingsMs` when supported). */
   timestampQueries?: boolean;
+  /** Opt-in WebGPU device-level allocation ledger (`vramLedger` on `getTelemetry()`, tracking every buffer & texture on the device). */
+  trackVram?: boolean;
   onDeviceLost?: (info: { reason?: string; message?: string }) => void;
   onDeviceRestored?: (info?: { device: GPUDevice; lostCount: number; invalidateTextures: boolean }) => void;
   onDeviceLostPermanent?: (error: Error) => void;
@@ -616,6 +618,30 @@ export interface WebGpuCapabilities {
   [feature: string]: unknown;
 }
 
+export interface GpuVramLedgerEntry {
+  label: string;
+  kind: 'texture' | 'buffer';
+  count: number;
+  bytes: number;
+  mb: number;
+}
+
+export interface GpuVramLedgerSnapshot {
+  liveBytes: number;
+  peakBytes: number;
+  texturesBytes: number;
+  buffersBytes: number;
+  liveMB: number;
+  peakMB: number;
+  texturesMB: number;
+  buffersMB: number;
+  liveTextures: number;
+  liveBuffers: number;
+  totalCreated: number;
+  totalDestroyed: number;
+  byLabel: GpuVramLedgerEntry[];
+}
+
 /** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
 export interface GpuTelemetry {
   backend: 'webgpu';
@@ -653,6 +679,8 @@ export interface GpuTelemetry {
   passTimingsMs: Record<string, number> | null;
   /** Per-category estimated GPU VRAM usage in megabytes. */
   vramBreakdownMB: Record<string, number>;
+  /** Exact WebGPU device-level allocation ledger (populated when `trackVram: true`; `null` otherwise). */
+  vramLedger?: GpuVramLedgerSnapshot | null;
   /** Bytes uploaded via `queue.writeBuffer` in the last rendered frame. */
   uploadBytesLastFrame: number;
   /** Cumulative bytes uploaded via `queue.writeBuffer`. */
@@ -1174,6 +1202,8 @@ export declare class WebGpuCinemaRenderer {
   resetTAA(): void;
   /** Reset temporal motion history for one object/strand `id` (preserving background TAA/TAAU) or everything when omitted. */
   resetHistory(id?: string | number | null): boolean;
+  /** Compact oversized GPU geometry slabs & external texture atlases after removals to reclaim peak VRAM. */
+  compactMemory(opts?: { force?: boolean } | null): { compacted: boolean; freedBytes: number; freedMB: number };
   /** Lazily add a GPU curve-expanded strand set with 3-lobe BSDF + 4-layer Deep Opacity Maps. */
   addStrands(id: string, desc: StrandDesc): Promise<string | null>;
   /** Update strand geometry, material parameters, or external buffer bindings in place. */

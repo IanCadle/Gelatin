@@ -323,6 +323,12 @@ export interface ViewerTelemetry {
   gpuFrameMs?: number | null;
   passTimingsMs?: Record<string, number> | null;
   vramBreakdownMB?: Record<string, number>;
+  vramLedger?: {
+    liveBytes: number; peakBytes: number; texturesBytes: number; buffersBytes: number;
+    liveMB: number; peakMB: number; texturesMB: number; buffersMB: number;
+    liveTextures: number; liveBuffers: number; totalCreated: number; totalDestroyed: number;
+    byLabel: Array<{ label: string; kind: 'texture' | 'buffer'; count: number; bytes: number; mb: number }>;
+  } | null;
   uploadBytesLastFrame?: number;
   uploadBytesTotal?: number;
   shadowStats?: { sunCulled: number; localCulled: number; localCacheHits: number; localDraws: number };
@@ -418,6 +424,8 @@ export interface MountViewerOptions {
   maxFieldPipelines?: number;
   /** Opt-in WebGPU timestamp-query pass profiling (`gpuFrameMs` & `passTimingsMs` when supported). */
   timestampQueries?: boolean;
+  /** Opt-in WebGPU device-level allocation ledger (`vramLedger` on `getTelemetry()`). */
+  trackVram?: boolean;
   onPick?: (hit: PickHit | null) => void;
   onAovChange?: (mode: AOVModeName) => void;
   onBackendSelected?: (backend: ViewerBackend, capabilities: ViewerCapabilities) => void;
@@ -562,6 +570,8 @@ export interface ViewerHandle extends SceneEdits {
   resetTAA(): void;
   /** Reset temporal history buffers (TAA/TAAU, pre-skin, and strand previous positions) globally or for one `id`. */
   resetHistory(id?: string | number | null): void;
+  /** Compact oversized GPU geometry slabs & external texture atlases after removals to reclaim peak VRAM. */
+  compactMemory(opts?: { force?: boolean } | null): { compacted: boolean; freedBytes: number; freedMB: number };
   /** Add a GPU hair/fur/fiber strand system (WebGPU; resolves `null` on fallback backends). */
   addStrands(id: string, desc: object): Promise<unknown>;
   /** Patch material/shading/transform parameters on an existing strand system (WebGPU). */

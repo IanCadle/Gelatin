@@ -15,7 +15,7 @@ export const VIEWER_PROFILES = /* @__PURE__ */ Object.freeze({
   cinema: { maxDpr: 2, shadowSize: 2048, softwareMaxDim: 640, drs: false },
 });
 
-const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries'.split(' ');
+const RENDERER_OPTIONS = 'environment antialias powerPreference extraFieldMaterials msaa ssao ssgi ssr taa shadows shadowSize pbrTexSize pbrLayers preserveDrawingBuffer prewarmPipelines gpu alphaMode forceBaseline gpuCull recoveryBackoffMs maxFieldPipelines toneMapping gi rvt atmosphere swRaster floatingOrigin timestampQueries trackVram'.split(' ');
 const MOUNT_OPTIONS = /* @__PURE__ */ new Set([
   ...RENDERER_OPTIONS,
   ...'preferredBackend strictBackend quality maxDpr aov interactive ignoreAddressBarResize resizeDebounceMs softwareMaxDim camera autoFrame continuous pauseWhenHidden reducedMotion ariaLabel debug onPick onAovChange onBackendSelected onTick onDeviceLost onDeviceRestored onDeviceLostPermanent signal drs targetFrameMs grid'.split(' '),
@@ -528,6 +528,24 @@ export async function createViewerTransformGizmo(viewer, opts = {}) {
   return createTransformGizmo(viewer, opts);
 }
 
+export function copyCanvas(source, width, height) {
+  const copy = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
+  const ctx = copy.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, width, height);
+  return { copy, ctx };
+}
+
+export function findSolidContainingCamera(scene, eye, worldBoundsFn) {
+  for (const o of scene.objects ?? []) {
+    if (o.visible === false || o.id === '__gelatin_grid__') continue;
+    const mat = typeof o.material === 'object' ? o.material : scene.materials?.find((m) => m?.id === o.material);
+    if ((o.layer ?? mat?.layer ?? 'opaque') !== 'opaque' || mat?.doubleSided || (mat?.transmission ?? 0) > 0.05 || (mat?.opacity ?? 1) < 0.99 || (o.topology ?? o.mesh?.topology ?? 'triangle-list') !== 'triangle-list') continue;
+    const b = worldBoundsFn(o);
+    if (b && [0, 1, 2].every((i) => b.max[i] - b.min[i] >= 0.05 && eye[i] > b.min[i] + 1e-3 && eye[i] < b.max[i] - 1e-3)) return o;
+  }
+  return null;
+}
+
 /** Attach non-enumerable DRS, batch-transform, and Wave 6 extension helpers onto `handle` (`0 B` in eager `/viewer`). */
 export function attachViewerExtensions(handle, ctx) {
   const { isDisposed, getRenderer, getScene, touch, mut, call, later, getDrs, setDrs, setAuto, getOrbit, setOrbit, getCamMask, setCamMask } = ctx;
@@ -551,6 +569,7 @@ export function attachViewerExtensions(handle, ctx) {
       if (res && typeof res.then === 'function') res.then(() => { if (!isDisposed()) touch(); }, () => { /* caller handles rejection */ });
       return res;
     },
+    compactMemory: (o) => (isDisposed() ? { compacted: false, freedBytes: 0, freedMB: 0 } : (getRenderer().compactMemory?.(o) ?? { compacted: false, freedBytes: 0, freedMB: 0 })),
     createExternalTexture: call('createExternalTexture', null),
     updateTexture: (targetOrSrc, slot) => (isDisposed() || !getRenderer().updateTexture ? false : (touch(), getRenderer().updateTexture(targetOrSrc, slot))),
     createPlanarReflection: later('createPlanarReflection', null),

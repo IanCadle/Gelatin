@@ -1467,6 +1467,7 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
     customPasses: KINDS.reduce((n, k) => n + r._passes[k].size, 0),
     vramEstimateMB: Number((totalB / 1048576).toFixed(2)),
     vramBreakdownMB: { targets: mb(targetB), shadows: mb(shadowB), textures: mb(textureB), geometry: mb(geomB), instances: mb(instB), other: mb(otherB) },
+    vramLedger: r._vramLedger ? r._vramLedger.snapshot() : null,
     uploadBytesLastFrame: r._uploadBytesFrame | 0,
     uploadBytesTotal: r._uploadBytesTotal | 0,
     shadowStats: { ...r._shadowStats },
@@ -2828,6 +2829,13 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   await r._openDevice();
   r._stillWanted();
   const d = r.device, s = r._settings;
+  if (r.opts.trackVram) {
+    const { installGpuVramLedger } = await import('./vram-ledger.mjs');
+    r._stillWanted();
+    r._vramLedger = installGpuVramLedger(d);
+  } else {
+    r._vramLedger = null;
+  }
   setupDeviceLifecycle(r, d);
   initTimestampProfilerOp(r);
   const most = d.limits?.maxTextureDimension2D ?? 8192;
@@ -2877,4 +2885,223 @@ export function freeRendererOp(r, destroyAll) {
   ]);
   r._oceanIfft = r._shoreMap = r._oceanFallback = r._prevInstanceBuf = null; r._prevInstanceBytes = 0;
   r._freeDevice();
+}
+
+const AUTO_COMPACT_MIN_BYTES = 2 * 1024 * 1024;
+const AUTO_COMPACT_MAX_OCCUPANCY = 0.25;
+const COMPACT_VERTEX_STRIDE = 48;
+const COMPACT_EXTRA_STRIDE = 16;
+const COMPACT_SKIN_STRIDE = 24;
+
+function shouldShrinkSlab(allocUnits, usedUnits, unitBytes, minUnits, force) {
+  const curBytes = allocUnits * unitBytes;
+  const targetUnits = Math.max(minUnits, Math.ceil(usedUnits * 1.25) + Math.min(minUnits, 256));
+  const alignedTarget = unitBytes === 2 ? ((targetUnits + 1) & ~1) : targetUnits;
+  if (alignedTarget >= allocUnits) return 0;
+  const savedBytes = (allocUnits - alignedTarget) * unitBytes;
+  if (force) return savedBytes >= 65536 || alignedTarget <= allocUnits * 0.5 ? alignedTarget : 0;
+  if (curBytes >= AUTO_COMPACT_MIN_BYTES && (usedUnits / Math.max(1, allocUnits)) < AUTO_COMPACT_MAX_OCCUPANCY && savedBytes >= 512 * 1024) {
+    return alignedTarget;
+  }
+  return 0;
+}
+
+/**
+ * Compact oversized GPU geometry slabs (`vertexBuffer`, `extraBuffer`, `skinBuffer`, `indexBuffer16`, `indexBuffer`, `morphBuffer`)
+ * and external texture atlases after removals so peak VRAM genuinely drops back down.
+ */
+export function runCompactMemoryOp(r, opts = null) {
+  const force = opts?.force !== false;
+  const w = r._world, d = r.device;
+  if (!w || !d || r.disposed || r.deviceLost) return { compacted: false, freedBytes: 0, freedMB: 0 };
+
+  const entries = [...w.meshes.values()];
+  let usedV = 0, usedI16 = 0, usedI32 = 0, usedMorph = 0;
+  for (const e of entries) {
+    usedV += e.vertices | 0;
+    if (e.indexFormat === 'uint16') usedI16 += (e.indexAlloc ?? ((e.count + 1) & ~1)) | 0;
+    else usedI32 += (e.indexAlloc ?? e.count) | 0;
+    if (e.wireCount > 0) usedI32 += e.wireCount | 0;
+    usedMorph += e.morphRoom | 0;
+  }
+
+  const vertGroupStride = COMPACT_VERTEX_STRIDE + COMPACT_EXTRA_STRIDE + (w.skinBuffer ? COMPACT_SKIN_STRIDE : 0);
+  const newVerts = shouldShrinkSlab(w.verts.size, usedV, vertGroupStride, 4096, force);
+  const newI16 = shouldShrinkSlab(w.indices16.size, usedI16, 2, 256, force);
+  const newI32 = shouldShrinkSlab(w.indices.size, usedI32, 4, usedI32 > 0 ? 1024 : 64, force);
+  const newMorph = w.morphBuffer ? (usedMorph === 0 ? -1 : shouldShrinkSlab(w.morphs.size, usedMorph, 16, 64, force)) : 0;
+
+  let freedBytes = 0;
+  let compacted = false;
+  const retire = [];
+
+  if (newVerts || newI16 || newI32 || newMorph) {
+    const enc = d.createCommandEncoder();
+    const { RangeAllocator } = w.verts.constructor ? { RangeAllocator: w.verts.constructor } : {};
+
+    if (newVerts) {
+      const oldV = w.vertexBuffer, oldX = w.extraBuffer, oldS = w.skinBuffer;
+      const nextV = w.makeBuffer(newVerts * COMPACT_VERTEX_STRIDE, w.vertexUsage, null, 'scene-vertices');
+      const nextX = w.makeBuffer(newVerts * COMPACT_EXTRA_STRIDE, w.vertexUsage, null, 'scene-extras');
+      const nextS = oldS ? w.makeBuffer(newVerts * COMPACT_SKIN_STRIDE, w.vertexUsage, null, 'scene-skin-weights') : null;
+      const ra = new RangeAllocator(newVerts);
+      for (const e of entries) {
+        const vc = e.vertices | 0;
+        const dst = vc > 0 ? ra.alloc(vc) : 0;
+        if (vc > 0) {
+          enc.copyBufferToBuffer(oldV, e.baseVertex * COMPACT_VERTEX_STRIDE, nextV, dst * COMPACT_VERTEX_STRIDE, vc * COMPACT_VERTEX_STRIDE);
+          enc.copyBufferToBuffer(oldX, e.baseVertex * COMPACT_EXTRA_STRIDE, nextX, dst * COMPACT_EXTRA_STRIDE, vc * COMPACT_EXTRA_STRIDE);
+          if (oldS && nextS) enc.copyBufferToBuffer(oldS, e.baseVertex * COMPACT_SKIN_STRIDE, nextS, dst * COMPACT_SKIN_STRIDE, vc * COMPACT_SKIN_STRIDE);
+        }
+        e.baseVertex = dst;
+      }
+      freedBytes += (oldV.size - nextV.size) + (oldX.size - nextX.size) + (oldS && nextS ? (oldS.size - nextS.size) : 0);
+      w.vertexBuffer = nextV; w.extraBuffer = nextX; w.skinBuffer = nextS; w.verts = ra;
+      retire.push(oldV, oldX); if (oldS) retire.push(oldS);
+      compacted = true;
+    }
+
+    if (newI16) {
+      const oldI16 = w.indexBuffer16;
+      const nextI16 = w.makeBuffer(newI16 * 2, w.index16Usage, null, 'scene-indices-u16');
+      const ra = new RangeAllocator(newI16);
+      for (const e of entries) {
+        if (e.indexFormat !== 'uint16') continue;
+        const n = (e.indexAlloc ?? ((e.count + 1) & ~1)) | 0;
+        const dst = n > 0 ? ra.alloc(n) : 0;
+        if (n > 0) enc.copyBufferToBuffer(oldI16, e.firstIndex * 2, nextI16, dst * 2, n * 2);
+        e.firstIndex = dst;
+      }
+      freedBytes += oldI16.size - nextI16.size;
+      w.indexBuffer16 = nextI16; w.indices16 = ra;
+      retire.push(oldI16);
+      compacted = true;
+    }
+
+    if (newI32) {
+      const oldI32 = w.indexBuffer;
+      const nextI32 = w.makeBuffer(newI32 * 4, w.indexUsage, null, 'scene-indices-u32');
+      const ra = new RangeAllocator(newI32);
+      for (const e of entries) {
+        if (e.indexFormat !== 'uint16') {
+          const n = (e.indexAlloc ?? e.count) | 0;
+          const dst = n > 0 ? ra.alloc(n) : 0;
+          if (n > 0) enc.copyBufferToBuffer(oldI32, e.firstIndex * 4, nextI32, dst * 4, n * 4);
+          e.firstIndex = dst;
+        }
+        if (e.wireCount > 0) {
+          const dstW = ra.alloc(e.wireCount);
+          enc.copyBufferToBuffer(oldI32, e.wireFirstIndex * 4, nextI32, dstW * 4, e.wireCount * 4);
+          e.wireFirstIndex = dstW;
+        }
+      }
+      freedBytes += oldI32.size - nextI32.size;
+      w.indexBuffer = nextI32; w.indices = ra;
+      retire.push(oldI32);
+      compacted = true;
+    }
+
+    if (newMorph === -1 && w.morphBuffer) {
+      freedBytes += w.morphBuffer.size;
+      retire.push(w.morphBuffer);
+      w.morphBuffer = null;
+      w.morphs = new RangeAllocator(0);
+      w.skinGroupsStale = true;
+      compacted = true;
+    } else if (newMorph > 0 && w.morphBuffer) {
+      const oldM = w.morphBuffer;
+      const nextM = w.makeBuffer(newMorph * 16, w.storageUsage, null, 'scene-morph-deltas');
+      const ra = new RangeAllocator(newMorph);
+      for (const e of entries) {
+        if (e.morphRoom > 0) {
+          const dst = ra.alloc(e.morphRoom);
+          enc.copyBufferToBuffer(oldM, e.morphAt * 16, nextM, dst * 16, e.morphRoom * 16);
+          e.morphAt = dst;
+        }
+      }
+      freedBytes += oldM.size - nextM.size;
+      w.morphBuffer = nextM; w.morphs = ra; w.skinGroupsStale = true;
+      retire.push(oldM);
+      compacted = true;
+    }
+
+    d.queue.submit([enc.finish()]);
+    for (const oldBuf of retire) { try { oldBuf.destroy(); } catch { /* already gone */ } }
+
+    // Refresh indirect scatter draws and morph metadata that reference baseVertex / firstIndex / morphAt
+    for (const s of w.scatter) {
+      if (!s?.mesh) continue;
+      const draw = new Int32Array([s.mesh.count, 0, s.mesh.firstIndex, s.mesh.baseVertex, 0]);
+      d.queue.writeBuffer(s.drawReset, 0, draw);
+      d.queue.writeBuffer(s.draw, 0, draw);
+    }
+    for (const rec of w.records.objects) {
+      if (rec?.morphSlot >= 0 && rec.mesh) w.morphed(rec);
+    }
+    w.skinGroupsStale = true;
+    w.bundlesDirty = true;
+    w.regroup();
+    r._invalidateBundles();
+    r._bind();
+  }
+
+  // Also shrink oversized external texture atlas if remaining materials require a smaller resolution
+  if (r._textures?.arrays && w.bySource) {
+    const mats = [...w.bySource.values()];
+    const usesBase = mats.some((m) => !m.textures && m.look?.texture);
+    const wanted = r._textures.wantedSize(usesBase);
+    if (wanted < r._textures.arrays.size) {
+      const before = arraySetBytes(r._textures.arrays);
+      r._textures.outdated = true;
+      r._textures.place(mats);
+      const after = arraySetBytes(r._textures.arrays);
+      if (before > after) { freedBytes += (before - after); compacted = true; }
+      r._bind();
+    }
+  }
+
+  return { compacted, freedBytes: Math.max(0, Math.round(freedBytes)), freedMB: Number((Math.max(0, freedBytes) / 1048576).toFixed(3)) };
+}
+
+/** Automatic hysteresis compaction after `removeObject` — zero thrashing, reclaims >=2 MB slabs under 25% occupancy. */
+export function maybeAutoCompactOp(r) {
+  return runCompactMemoryOp(r, { force: false });
+}
+
+export function setToneMappingOp(r, mode, toneModes) {
+  if (!(mode in toneModes)) return false;
+  const prevExt = r._toneName === 'extended';
+  r._toneName = mode;
+  r._toneMode = toneModes[mode];
+  r._syncSimpleFlags();
+  if (r.context && r.device && (mode === 'extended' || prevExt)) r._configureCanvas();
+  return true;
+}
+
+export function configureCanvasOp(r) {
+  const d = r.device, alphaMode = r.opts.alphaMode ?? 'opaque';
+  if (r._toneName === 'extended') {
+    try {
+      r.context.configure({ device: d, format: 'rgba16float', toneMapping: { mode: 'extended' }, alphaMode });
+      r.swapFormat = 'rgba16float'; r._hdrCanvas = true; return;
+    } catch { /* fallback to SDR canvas format when extended HDR is unsupported */ }
+  }
+  r.swapFormat = navigator.gpu.getPreferredCanvasFormat();
+  r._hdrCanvas = false;
+  r.context.configure({ device: d, format: r.swapFormat, alphaMode });
+}
+
+export function registerVisBufferProviderOp(r, provider) {
+  if (!provider?.id) throw new Error('[Gelatin] registerVisBufferProvider requires { id }');
+  r._visProviders.set(provider.id, provider);
+  const needHdr = !provider.supportsDirectSwapchain || r._settings.msaa > 1 || r._wantHdr();
+  r._ensureOptionalTargets(needHdr);
+  return () => r.unregisterVisBufferProvider(provider.id);
+}
+
+export function unregisterVisBufferProviderOp(r, id) {
+  const p = r._visProviders.get(id);
+  if (!p) return;
+  r._visProviders.delete(id);
+  try { (p.dispose ?? p.destroy)?.(); } catch { /* provider gone */ }
 }

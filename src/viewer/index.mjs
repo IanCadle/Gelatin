@@ -44,13 +44,6 @@ function makeCanvas(host, ariaLabel) {
   host.appendChild(c); return c;
 }
 
-function copyCanvas(source, width, height) {
-  const copy = typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
-  const ctx = copy.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(source, 0, 0, width, height);
-  return { copy, ctx };
-}
-
 const round = (v, digits) => Number(v.toFixed(digits));
 
 function worldBounds(o) {
@@ -58,17 +51,6 @@ function worldBounds(o) {
   return local && transformBounds(local, worldMatrix(o));
 }
 const worldMatrix = (o) => entryTransform(o).matrix;
-
-function findSolidContainingCamera(scene, eye) {
-  for (const o of scene.objects ?? []) {
-    if (o.visible === false || o.id === '__gelatin_grid__') continue;
-    const mat = typeof o.material === 'object' ? o.material : scene.materials?.find((m) => m?.id === o.material);
-    if ((o.layer ?? mat?.layer ?? 'opaque') !== 'opaque' || mat?.doubleSided || (mat?.transmission ?? 0) > 0.05 || (mat?.opacity ?? 1) < 0.99 || (o.topology ?? o.mesh?.topology ?? 'triangle-list') !== 'triangle-list') continue;
-    const b = worldBounds(o);
-    if (b && [0, 1, 2].every((i) => b.max[i] - b.min[i] >= 0.05 && eye[i] > b.min[i] + 1e-3 && eye[i] < b.max[i] - 1e-3)) return o;
-  }
-  return null;
-}
 
 /**
  * Show a scene in `container` (an element, a canvas or a CSS selector). Supports `signal` (AbortSignal for React StrictMode),
@@ -331,7 +313,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
   };
 
   const samplePixels = () => {
-    const w = 64, h = 48, data = copyCanvas(canvas, w, h).ctx.getImageData(0, 0, w, h).data, n = w * h;
+    const w = 64, h = 48, data = io.copyCanvas(canvas, w, h).ctx.getImageData(0, 0, w, h).data, n = w * h;
     let luma = 0, brightest = 0, other = 0;
     for (let i = 0; i < data.length; i += 4) {
       luma += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
@@ -577,7 +559,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
       const shadowKnown = renderer.isInShadowRange(state.target);
       if (shadowKnown === null) unknown.inShadowRange = 'the last frame had no sun shadow';
       // Inside-solid-geometry camera diagnostic warning (surfaces actionable guidance in warnings without adding extra keys).
-      const enclosing = findSolidContainingCamera(scene, state.eye);
+      const enclosing = io.findSolidContainingCamera(scene, state.eye, worldBounds);
       if (enclosing) {
         note(`Camera eye [${state.eye.map((v) => round(v, 2)).join(', ')}] is inside solid object "${enclosing.id}" — move camera outside or set doubleSided: true.`);
       }
@@ -605,7 +587,7 @@ export async function mountViewer(container, sceneOrFactory = null, opts = {}) {
         size: () => size, aov: () => aov, readAov, cameraState: (asp) => camera.getCameraState(asp), backend: () => backend,
         resize: (w, h) => renderer.resize(w, h, size.dpr), restoreSize: () => renderer.resize(...scaled(), size.dpr),
         setAov: (m) => renderer.setAOVMode(m), render: (w, h) => render(w, h, true), whyNotDrawn,
-        copyCanvas: (w, h) => copyCanvas(canvas, w, h).copy, draw, scene: () => scene, elapsed: () => elapsed, environment: () => renderer.environment,
+        copyCanvas: (w, h) => io.copyCanvas(canvas, w, h).copy, draw, scene: () => scene, elapsed: () => elapsed, environment: () => renderer.environment,
       }, settings);
     },
 

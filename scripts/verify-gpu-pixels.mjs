@@ -734,6 +734,34 @@ window.__verify = {
 
     return { ready: true };
   },
+
+  // Test 13: Device-Level WebGPU VRAM Ledger, Cold-Boot Ceiling & Slab Compaction Canary
+  async testVramLedgerAndCompaction() {
+    disposeActive();
+    const sc = createScene({ preset: 'studio', sunIntensity: 2.2, ambientIntensity: 0.7, bloomStrength: 0.0 });
+    const mBase = sc.addMaterial({ color: '#3b82f6', roughness: 0.4 });
+    sc.add('base_ball', geom.sphere(0.6, 24, 16), mBase, { pos: [0, 0.6, 0] });
+    activeViewer = await mountViewer(vp, sc, {
+      preferredBackend: 'webgpu', strictBackend: true, quality: 'high',
+      msaa: 1, ssao: false, ssgi: false, shadows: false, trackVram: true,
+      continuous: true, autoFrame: false,
+    });
+    activeViewer.setCamera({ eye: [0, 1.2, 3.2], target: [0, 0.6, 0], fovDeg: 45 }, { immediate: true });
+    for (let i = 0; i < 4; i++) await raf();
+    const bootLedger = activeViewer.getTelemetry().vramLedger;
+
+    // Add a large ~12+ MB mesh ("heavy room"), render, then remove it to trigger auto-compaction
+    const heavyMesh = geom.sphere(1.0, 260, 260);
+    activeViewer.add({ id: 'heavy_room', mesh: heavyMesh, material: { id: 'room_mat', color: '#e11d48', roughness: 0.5 }, pos: [3.5, 1, 0] });
+    for (let i = 0; i < 3; i++) await raf();
+    const peakLedger = activeViewer.getTelemetry().vramLedger;
+
+    activeViewer.remove('heavy_room');
+    const explicit = activeViewer.compactMemory();
+    for (let i = 0; i < 4; i++) await raf();
+    const afterLedger = activeViewer.getTelemetry().vramLedger;
+    return { bootLedger, peakLedger, afterLedger, explicit };
+  },
 };
 window.__verifyReady = true;
 </script></body></html>`;
@@ -852,6 +880,13 @@ const TESTS = [
     const { off, on } = await evaluate('window.__testHiZ()');
     must(off.visibleClusters > 0 && on.culledOcclusion > 20 && on.visibleClusters < off.visibleClusters * 0.4, `off=${JSON.stringify(off)}, on=${JSON.stringify(on)}`);
     return `HiZ_OFF: vis=${off.visibleClusters}  HiZ_ON: vis=${on.visibleClusters}  occluded=${on.culledOcclusion}`;
+  }],
+  ['13', 'VRAM ledger & slab compaction', async () => {
+    const { bootLedger, peakLedger, afterLedger } = await verify('testVramLedgerAndCompaction');
+    must(bootLedger && bootLedger.liveMB > 0 && bootLedger.liveMB < 64, `cold boot VRAM=${bootLedger?.liveMB} MB (budget < 64 MB)`);
+    must(peakLedger.buffersMB >= bootLedger.buffersMB + 4.0, `heavy room did not raise buffersMB: boot=${bootLedger.buffersMB} peak=${peakLedger.buffersMB}`);
+    must(afterLedger.buffersMB <= bootLedger.buffersMB + 1.5, `VRAM slab did not shrink after remove+compact: boot=${bootLedger.buffersMB} peak=${peakLedger.buffersMB} after=${afterLedger.buffersMB}`);
+    return `boot=${bootLedger.liveMB}MB(buf ${bootLedger.buffersMB}MB)  peakBuf=${peakLedger.buffersMB}MB  afterBuf=${afterLedger.buffersMB}MB`;
   }],
 ];
 const FALLBACK = 'The WebGL 2 backend does not draw';
