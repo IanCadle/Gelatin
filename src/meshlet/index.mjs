@@ -392,7 +392,7 @@ export const MESHLET_SHADOW_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${
 
 export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}struct MPO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32};@vertex fn vs_meshlet_pick(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MPO{var o:MPO;${QPULL_STEP} MPO(vec4f(0.0,0.0,2.0,1.0),0u);}${QPULL_POS}o.clip=u_frame.viewProj*vec4f(mXPos(n,qp),1.0);o.pid=n.mdata.w;return o;}@fragment fn fs_meshlet_pick(i:MPO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}`;
 
-const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(u_pull.ren.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mClC(i.mdata.z);if(vz==2u){var pal=array<vec3f,8>(vec3f(0.03,0.74,0.22),vec3f(0.02,0.56,0.92),vec3f(0.95,0.44,0.02),vec3f(0.82,0.05,0.58),vec3f(0.96,0.84,0.05),vec3f(0.55,0.18,0.95),vec3f(0.95,0.22,0.22),vec3f(0.92,0.92,0.92));c=pal[min(i.mdata.w,7u)]*(0.9+0.2*f32(mPcg(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(u_pull.ren.y>0.5){m=meshletMaterials[min(i.mdata.x,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&m.windFlags.z>0.5);`;
+const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(u_pull.ren.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mClC(i.mdata.z);if(vz==2u){var pal=array<vec3f,8>(vec3f(0.03,0.74,0.22),vec3f(0.02,0.56,0.92),vec3f(0.95,0.44,0.02),vec3f(0.82,0.05,0.58),vec3f(0.96,0.84,0.05),vec3f(0.55,0.18,0.95),vec3f(0.95,0.22,0.22),vec3f(0.92,0.92,0.92));c=pal[min(i.mdata.w,7u)]*(0.9+0.2*f32(mPcg(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(u_pull.ren.y>0.5){m=meshletMaterials[min(i.mdata.x,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
 
 // Forward 1x PBR shader (auto-selected on mobile TBDR & small scenes; <= 8 storage buffers/stage: 5 in G0 + 1 in G1 F = 6 <= 8!)
 const MESHLET_RENDER_PRE = `${PBR_SHADING_CORE_WGSL}${SHARED_WGSL}${QPULL_TYPES}@group(1)@binding(0)var<uniform>u_pull:QPullCfg;@group(1)@binding(1)var<storage,read>geomSlab:array<u32>;@group(1)@binding(2)var<storage,read>md:array<MeshletDesc>;@group(1)@binding(3)var<storage,read>vc:array<vec2u>;@group(1)@binding(4)var<storage,read>mi:array<MeshletInstanceGpu>;@group(1)@binding(5)var<storage,read>ais:array<AssetInfoGpu>;@group(1)@binding(6)var<storage,read>meshletMaterials:array<MaterialGpu>;@group(1)@binding(7)var ownAlbedoTex:texture_2d_array<f32>;@group(1)@binding(8)var ownNormalTex:texture_2d_array<f32>;@group(1)@binding(9)var ownOrmTex:texture_2d_array<f32>;${QPULL_FN}struct MO{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)worldRad:vec3f,@location(5)@interpolate(flat)mdata:vec4u,@location(6)@interpolate(flat)ip:vec4u};@vertex fn vs_meshlet(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MO{var o:MO;${QPULL_STEP} MO(vec4f(0.0,0.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),vec2f(0.0),vec4f(0.0),vec3f(0.0),vec4u(0u),vec4u(0u));}${QPULL_VERT}let lr=qv.pos-qv.norm*dot(qv.pos,qv.norm);let wp=mXPos(n,qv.pos);o.clip=u_frame.viewProj*vec4f(wp,1.0);o.worldPos=wp;o.worldNorm=mXNorm(n,qv.norm);o.uv=qv.uv;o.attr=qv.attr;o.worldRad=vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr));o.mdata=vec4u(n.mdata.z,n.mdata.w,m.cid,(m.packed>>16u)&0xffu);o.ip=vec4u(n.work.x,n.work.y,n.work.z,v.x);return o;}fn mPcg(v:u32)->u32{let s=v*747796405u+2891336453u;let w=((s>>((s>>28u)+4u))^s)*277803737u;return(w>>22u)^w;}fn mClC(id:u32)->vec3f{let h=mPcg(id*2654435761u+1013904223u);let p=abs(fract(vec3f(f32(h&1023u)/1024.0)+vec3f(5.0,3.0,1.0)/6.0)*6.0-3.0);let c=(0.62+0.34*f32((h>>18u)&255u)/255.0)*mix(vec3f(1.0),clamp(p-1.0,vec3f(0.0),vec3f(1.0)),0.58+0.34*f32((h>>10u)&255u)/255.0);return c*c;}fn mUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(u_pull.ren.y>0.5){return d*us;}return matUvD(d,us,mid);}fn mUv(uv:vec2f,us:f32,mid:u32,gx:vec2f,gy:vec2f)->vec2f{if(u_pull.ren.y>0.5){return uv*us;}return matUv(uv,us,mid,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));}fn mAlb(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if(u_pull.ren.z>0.5){return textureSampleGrad(ownAlbedoTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extAlbedoTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(albedoTex,texSampler,uv,l,gx,gy);}fn mNrm(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if((mf&64u)!=0u){return vec4f(0.5,0.5,1.0,1.0);}if(u_pull.ren.z>0.5){return textureSampleGrad(ownNormalTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extNormalTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(normalTex,texSampler,uv,l,gx,gy);}fn mOrm(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if((mf&128u)!=0u){return vec4f(1.0);}if(u_pull.ren.z>0.5){return textureSampleGrad(ownOrmTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extOrmTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(ormTex,texSampler,uv,l,gx,gy);}`;
@@ -404,7 +404,7 @@ const MESHLET_TRI_AXES = [
   ['y', 'xz', 'tY.x,tY.z,tY.y'],
   ['z', 'xy', 'tZ.xy,tZ.z'],
 ].map(([ax, sw, re]) => `if(bw.${ax}>0.015){tra+=mAlb(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};tro+=mOrm(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};let n${ax}=recN(mNrm(tp.${sw},lu,px.${sw},py.${sw},mf).xy);let t${ax.toUpperCase()}=vec3f(n${ax}.xy*ns+Ng.${sw},abs(n${ax}.z)*Ng.${ax});tnS+=vec3f(${re})*bw.${ax};}`).join('');
-export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:MO,ff:bool)->vec4f{${MESHLET_VIZ}let ifl=i.ip.z;let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&((ifl&16u)==0u)&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,0.5);var N=Ng;if(ht){let gx=mUvD(ux,us,i.mdata.x);let gy=mUvD(uy,us,i.mdata.x);let uv=mUv(i.uv,us,i.mdata.x,gx,gy);if(!G4_TRIPLANAR||tw<0.01){ta=mAlb(uv,lu,gx,gy,mf);let tn=recN(mNrm(uv,lu,gx,gy,mf).xy);to=mOrm(uv,lu,gx,gy,mf);N=safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(tn.xy*ns,max(tn.z,0.05)),Ng);}else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let tp=i.worldPos*us;let px=dx*us;let py=dy*us;var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);${MESHLET_TRI_AXES}let trN=safeNormalize(tnS,Ng);if(tw>0.99){ta=tra;to=tro;N=trN;}else{let ua=mAlb(uv,lu,gx,gy,mf);let uo=mOrm(uv,lu,gx,gy,mf);let un=recN(mNrm(uv,lu,gx,gy,mf).xy);ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(un.xy*ns,max(un.z,0.05)),Ng),trN,tw),Ng);}}}${HOLES}let icr=unpack4x8unorm(i.ip.x);let imt=unpack4x8unorm(i.ip.y);var al=select(m.baseColorRough.rgb,icr.rgb,(ifl&2u)!=0u)*ta.rgb;let rB=select(m.baseColorRough.w,icr.a,(ifl&4u)!=0u);let mB=select(m.metalClearcoat.x,imt.x,(ifl&8u)!=0u);var rg=clamp(rB*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);var mt=clamp(mB*select(select(1.0,mix(0.88,1.06,to.b),ht&&mB>0.5),to.b,ex&&ht),0.0,1.0);let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));var cc=m.metalClearcoat.y;var cr=clamp(m.metalClearcoat.z,0.03,0.95);var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eGx=mUvD(ux,us,i.mdata.x);let eGy=mUvD(uy,us,i.mdata.x);em*=mAlb(mUv(i.uv,us,i.mdata.x,eGx,eGy),lu+1u,eGx,eGy,mf).rgb;}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);}${MESHLET_FS_ENTRIES}`;
+export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:MO,ff:bool)->vec4f{${MESHLET_VIZ}let ifl=i.ip.z;let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&((ifl&16u)==0u)&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,0.5);var N=Ng;if(ht){let gx=mUvD(ux,us,i.mdata.x);let gy=mUvD(uy,us,i.mdata.x);let uv=mUv(i.uv,us,i.mdata.x,gx,gy);if(!G4_TRIPLANAR||tw<0.01){ta=mAlb(uv,lu,gx,gy,mf);let tn=recN(mNrm(uv,lu,gx,gy,mf).xy);to=mOrm(uv,lu,gx,gy,mf);N=safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(tn.xy*ns,max(tn.z,0.05)),Ng);}else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let tp=i.worldPos*us;let px=dx*us;let py=dy*us;var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);${MESHLET_TRI_AXES}let trN=safeNormalize(tnS,Ng);if(tw>0.99){ta=tra;to=tro;N=trN;}else{let ua=mAlb(uv,lu,gx,gy,mf);let uo=mOrm(uv,lu,gx,gy,mf);let un=recN(mNrm(uv,lu,gx,gy,mf).xy);ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(un.xy*ns,max(un.z,0.05)),Ng),trN,tw),Ng);}}if(G4_COAT&&(mf&4194304u)!=0u){let cn=recN(mNrm(uv,lu+1u,gx,gy,mf).xy);g4_cc=vec4f(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(cn.xy,max(cn.z,0.05)),Ng),0.0);}}${HOLES}let icr=unpack4x8unorm(i.ip.x);let imt=unpack4x8unorm(i.ip.y);var al=select(m.baseColorRough.rgb,icr.rgb,(ifl&2u)!=0u)*ta.rgb;let rB=select(m.baseColorRough.w,icr.a,(ifl&4u)!=0u);let mB=select(m.metalClearcoat.x,imt.x,(ifl&8u)!=0u);var rg=clamp(rB*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);var mt=clamp(mB*select(select(1.0,mix(0.88,1.06,to.b),ht&&mB>0.5),to.b,ex&&ht),0.0,1.0);let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));var cc=m.metalClearcoat.y;var cr=clamp(m.metalClearcoat.z,0.02,0.95);var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eGx=mUvD(ux,us,i.mdata.x);let eGy=mUvD(uy,us,i.mdata.x);em*=mAlb(mUv(i.uv,us,i.mdata.x,eGx,eGy),lu+1u,eGx,eGy,mf).rgb;}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);}${MESHLET_FS_ENTRIES}`;
 
 // ============================================================================
 // GPU Runtime (`attachMeshletRuntime`): Multi-Slab Pools + Single-Dispatch WG BVH
@@ -430,10 +430,16 @@ const NO_STATS = {
 };
 
 function sharedField(looks, id) {
-  const fields = new Set(looks.map((m) => m.fieldGraph?.wgsl ?? null));
-  if (fields.size === 1) return [...fields][0];
-  if (fields.size > 1) warnOnce(`Meshlet runtime "${id}" mixes defineMaterial() materials with others; all are drawn as plain ones. Attach each defineMaterial() material on its own.`);
-  return null;
+  let first = null, k0 = '';
+  for (const m of looks) {
+    const g = m.fieldGraph;
+    const k = g?.wgsl ? `${g.wgsl}\0${m.normalSpace ?? g.normalSpace ?? ''}\0${m.clearcoatIor ?? 1.5}` : '';
+    if (!first) { first = m; k0 = k; } else if (k !== k0) {
+      warnOnce(`Meshlet runtime "${id}" mixes defineMaterial() materials with others; all are drawn as plain ones. Attach each defineMaterial() material on its own.`);
+      return null;
+    }
+  }
+  return k0 ? first : null;
 }
 
 export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = null) {
@@ -451,7 +457,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const cullId = `${id}-cull`, drawId = `${id}-draw`, pass2Id = `${id}-pass2`, shadowId = `${id}_shadow`, pickId = `${id}_pick`;
   const multiSlab = packMultiSlabAssets(assets, { maxSlabBytes: opts.maxSlabBytes });
   if (multiSlab.slabs.length > 1) {
-    warnOnce(`attachMeshletRuntime("${id}"): packed assets span ${multiSlab.slabs.length} geometry slabs (> single-slab limit); v1.1 draws only slab 0. Split assets across separate attachMeshletRuntime() calls until multi-slab dispatch ships in v1.2+.`);
+    warnOnce(`attachMeshletRuntime("${id}"): ${multiSlab.slabs.length} geometry slabs (>1); drawing slab 0 until multi-slab dispatch in v1.2+. Split across attachMeshletRuntime() calls.`);
   }
   const own = opts.materials?.length
     ? opts.materials.map((source, i) => ({ source, look: normalizeMaterial(source), label: String(source.id ?? source.name ?? `${id}[${i}]`), textures: null, oldTextures: null, images: null }))
@@ -778,7 +784,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       if (disposed || !attached || visController || !visMod.shouldUseVisBuffer(host, opts, batch.totalWork, device)) return;
       const slab0 = multiSlab.slabs[0];
       visController = visMod.createVisBufferController({
-        id, device, queue, renderer: host, fieldWgsl: field, cullMode,
+        id, device, queue, renderer: host, fieldWgsl: field?.fieldGraph?.wgsl ?? null, fieldOpts: field, cullMode,
         swRaster: opts.swRaster ?? host?.opts?.swRaster ?? false,
         getResources: () => {
           const own3 = textures?.views().main ?? core.pbrBaker;
@@ -960,13 +966,14 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     if (now.length > 0) {
       matTraits = {
         hasPictures: now.some((m) => Boolean((m.texture && m.texture !== 'none') || TEXTURE_SLOTS.some((k) => Boolean(m[k])))),
-        hasCoat: now.some((m) => (m.clearcoat ?? 0) > 0.001),
+        hasCoat: now.some((m) => (m.clearcoat ?? 0) > 0.001 || Boolean(m.fieldGraph)),
         hasAniso: now.some((m) => Math.abs(m.anisotropy ?? 0) > 0.001),
-        hasSss: now.some((m) => (m.sss ?? 0) > 0.001),
+        hasSss: now.some((m) => (m.sss ?? 0) > 0.001 || Boolean(m.fieldGraph?.wgsl?.includes('sss:'))),
         hasTriplanar: now.some((m) => (m.triplanar ?? 0) > 0.001),
       };
+      if (field) traits |= materialTraits([], 0, true);
     }
-    return cullMode !== was[0] || holes !== was[1] || field !== was[2];
+    return cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2]?.fieldGraph?.wgsl || field?.normalSpace !== was[2]?.normalSpace || field?.clearcoatIor !== was[2]?.clearcoatIor;
   };
 
   let fieldWgslProm = null;
@@ -982,7 +989,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
     const texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
-    const rawWgsl = field ? _statsMod.buildMeshletFieldRenderWgsl(field, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
+    const rawWgsl = field ? _statsMod.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
     const dgWgsl = host?.getDdgiWgsl?.() || '';
     const fwdEntry = renderer.addRenderPass({
       id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
@@ -1157,7 +1164,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       if (!m || disposed) return false;
       m.source = { ...m.source, ...patch };
       m.look = normalizeMaterial(m.source);
-      if (attached) { textures?.attach(m, null); texturesDirty = true; }
+      if (attached) {
+        if (readLooks()) attach();
+        textures?.attach(m, null);
+        texturesDirty = true;
+      }
       return changed(true);
     },
     getState() {

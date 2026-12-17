@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { geom } from '../src/index.mjs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { geom, defineMaterial } from '../src/index.mjs';
 import { loadMeshletWasm } from '../src/wasm/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '../src/meshlet/index.mjs';
+import { buildVisBufferFieldResolveWgsl } from '../src/meshlet/visbuffer.mjs';
 import { installGpuVramLedger } from '../src/gpu/vram-ledger.mjs';
 import { initTimestampProfilerOp } from '../src/gpu/renderer-ops.mjs';
 import { WebGpuCinemaRenderer } from '../src/gpu/renderer.mjs';
@@ -143,4 +146,86 @@ test('G-06: meshlet readStats reports statsScope and resets static-camera cull c
   assert.equal(typeof st.visibleClusters, 'number');
   rt.dispose();
   r.dispose();
+});
+
+test('G-09: Forward & VisBuffer meshlet field shaders honor normal, clearcoatNormal, clearcoatIor, clearcoatRoughness (tangent & world) + Naga 31.0.1', async () => {
+  const HERE = dirname(fileURLToPath(import.meta.url));
+  const bridgePath = resolve(HERE, '../../gelatin-three-bridge/src/glsl-bridge-loader.mjs');
+  const bridge = fs.existsSync(bridgePath) ? await import(`file:///${bridgePath.replace(/\\/g, '/')}`) : null;
+
+  for (const normalSpace of ['tangent', 'world']) {
+    // Dynamic clearcoat = 0 at probe origin [0,0,0] (positive for pos.x > 0.1) to prove G4_COAT still enables for field meshlets!
+    const mat = defineMaterial((c) => {
+      const wet = c.pos.x.smoothstep(-0.2, 0.2);
+      return {
+        color: c.vec3(0.25, 0.30, 0.34),
+        roughness: c.float(0.65),
+        metallic: c.float(0.0),
+        normal: normalSpace === 'world' ? c.vec3(0.15, 0.96, 0.22) : c.vec3(0.25, -0.15, 0.95),
+        clearcoat: wet,
+        clearcoatRoughness: c.float(0.02).add(c.uv.x.mul(0.2)),
+        clearcoatIor: c.float(1.333).add(c.uv.y.mul(0.5)),
+        clearcoatNormal: normalSpace === 'world' ? c.vec3(-0.2, 0.95, 0.24) : c.vec3(-0.22, 0.18, 0.95),
+        thickness: c.float(0.4),
+        sss: c.float(0.3),
+      };
+    }, { id: `g09_${normalSpace}`, normalSpace });
+
+    // 1. Capture actual WGSL compiled by attachMeshletRuntime (forward 1x path)
+    install(); log.errors.length = 0;
+    const r = new WebGpuCinemaRenderer({ shadows: false, msaa: 1, ssao: false, ssgi: false });
+    await r.init(canvas(128, 128));
+    const captured = [];
+    const origCreate = r.device.createShaderModule.bind(r.device);
+    r.device.createShaderModule = (desc) => {
+      captured.push(desc.code);
+      return origCreate(desc);
+    };
+    const asset = buildMeshletHierarchy(geom.sphere(1.0, 20, 14), { forceJs: true });
+    const rt = attachMeshletRuntime(r, {
+      assets: asset,
+      instances: [{ id: 'outcrop', pos: [0, 0, 0], materialIndex: 0 }],
+      materials: [mat],
+      visBuffer: false,
+      castShadow: false,
+    });
+    // Wait a tick for lazy stats.mjs module load to finish registering forward field draw pass
+    await new Promise((res) => setTimeout(res, 20));
+    r.render({ eye: [0, 1, 4], target: [0, 0, 0], fovDeg: 45 }, 0, { force: true });
+
+    const fwdWgsl = captured.find((c) => c.includes('fn evalMeshletShade') && c.includes('g4_eval_material'));
+    assert.ok(fwdWgsl, `forward meshlet field WGSL must be compiled (${normalSpace})`);
+    assert.match(fwdWgsl, /fo\.normal\b/, `forward meshlet must apply fo.normal (${normalSpace})`);
+    assert.match(fwdWgsl, /fo\.clearcoatNormal\b/, `forward meshlet must apply fo.clearcoatNormal (${normalSpace})`);
+    assert.match(fwdWgsl, /g4_cc\.w=clamp\(fo\.clearcoatIor,1\.0,3\.0\)/, `forward meshlet must apply fo.clearcoatIor (${normalSpace})`);
+    assert.match(fwdWgsl, /clamp\(fo\.clearcoatRoughness,0\.02,0\.95\)/, `forward meshlet must apply fo.clearcoatRoughness with 0.02 floor (${normalSpace})`);
+    assert.match(fwdWgsl, /clamp\(fo\.thickness,0\.0,1\.0\)/, `forward meshlet must apply fo.thickness (${normalSpace})`);
+    assert.match(fwdWgsl, /absorptionSss\.w=clamp\(fo\.sss,0\.0,1\.0\)/, `forward meshlet must apply fo.sss (${normalSpace})`);
+    if (normalSpace === 'world') {
+      assert.match(fwdWgsl, /N=safeNormalize\(fo\.normal,Ng\);/, 'world normalSpace must assign fo.normal directly');
+      assert.match(fwdWgsl, /g4_cc=vec4f\(safeNormalize\(fo\.clearcoatNormal,Ng\),g4_cc\.w\);/, 'world normalSpace must assign fo.clearcoatNormal directly');
+    } else {
+      assert.match(fwdWgsl, /let fTbn=cotF\(Ng,dx,dy,ux,uy\);/, 'tangent normalSpace must construct cotF TBN');
+      assert.match(fwdWgsl, /fTbn\*vec3f\(fN0\.xy\*m\.texMapping\.w/, 'tangent normalSpace must transform fo.normal via fTbn');
+      assert.match(fwdWgsl, /fTbn\*vec3f\(fCN0\.xy\*m\.texMapping\.w/, 'tangent normalSpace must transform fo.clearcoatNormal via fTbn');
+    }
+
+    // 2. Verify VisBuffer field resolve WGSL matches identically (MRT + direct)
+    const visWgsl = buildVisBufferFieldResolveWgsl(mat.fieldGraph.wgsl, true, false, { graph: mat.fieldGraph, normalSpace });
+    assert.match(visWgsl, /fo\.normal\b/);
+    assert.match(visWgsl, /fo\.clearcoatNormal\b/);
+    assert.match(visWgsl, /g4_cc\.w=clamp\(fo\.clearcoatIor,1\.0,3\.0\)/);
+    assert.match(visWgsl, /clamp\(fo\.clearcoatRoughness,0\.02,0\.95\)/);
+
+    // 3. Live Rust Naga 31.0.1 WGSL validation of BOTH forward & VisBuffer shaders!
+    if (bridge) {
+      const rFwd = await bridge.validateWgsl(fwdWgsl);
+      assert.equal(rFwd.ok, true, `Naga 31.0.1 rejected forward meshlet field WGSL (${normalSpace}): ${rFwd.error}`);
+      const rVis = await bridge.validateWgsl(visWgsl);
+      assert.equal(rVis.ok, true, `Naga 31.0.1 rejected VisBuffer meshlet field WGSL (${normalSpace}): ${rVis.error}`);
+    }
+
+    rt.dispose();
+    r.dispose();
+  }
 });

@@ -58,7 +58,7 @@ test('v1.2 Root Fix #1: recN() hoisted to COMMON_WGSL with zero redefinition & 1
   assert.doesNotMatch(VISBUF_RESOLVE_WGSL, /vNrm\([^)]*\)\.xyz\s*\*\s*2\.0\s*-\s*1\.0/);
 
   const meshletRecNTaps = MESHLET_RENDER_WGSL.match(/recN\(mNrm\([^)]*\)\.xy\)/g) ?? [];
-  assert.equal(meshletRecNTaps.length, 5, `expected all 5 meshlet normal taps (tn, nX, nY, nZ, un) to use recN, got ${meshletRecNTaps.length}`);
+  assert.equal(meshletRecNTaps.length, 6, `expected all 6 meshlet normal taps (tn, nX, nY, nZ, un, cn) to use recN, got ${meshletRecNTaps.length}`);
   assert.doesNotMatch(MESHLET_RENDER_WGSL, /mNrm\([^)]*\)\.xyz\s*\*\s*2\.0\s*-\s*1\.0/);
 
   // Native coastal shoreline wetness wired in PBR_SHADING_INCLUDE_WGSL gated by modeParams.w bit 27

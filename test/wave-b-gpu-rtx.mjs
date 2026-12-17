@@ -62,8 +62,9 @@ import { uploadTexture } from '/src/field/compute-graph.mjs';
 import { createSkeleton } from '/src/anim/index.mjs';
 import { buildMeshletHierarchy, attachMeshletRuntime } from '/src/meshlet/public.mjs';
 
-let curViewer = null;
+let curViewer = null, curRt = null;
 const clearStage = () => {
+  if (curRt) { try { curRt.dispose(); } catch {} curRt = null; }
   if (curViewer) { try { curViewer.dispose(); } catch {} curViewer = null; }
   const s = document.getElementById('stage'); s.innerHTML = ''; return s;
 };
@@ -343,6 +344,95 @@ window.__wb = {
       };
     } finally { console.warn = ow; console.error = oe; }
   },
+
+  // WB-7 (G-09): Forward meshlet field parity with regular mesh across normal (tangent & world), clearcoatNormal, clearcoatIor, clearcoatRoughness
+  async wb7(mode, useMeshlet) {
+    document.getElementById('stage').style.width = '${WIDTH}px';
+    document.getElementById('stage').style.height = '${HEIGHT}px';
+    const isIor = mode === 'ior15' || mode === 'ior1333';
+    const isRough = mode === 'cr002' || mode === 'cr015';
+    const isNrm = mode === 'normalWorld' || mode === 'normalTan';
+    const sc = createScene({
+      preset: 'night',
+      sunAzimuth: isNrm ? 40 : 0,
+      sunElevation: isNrm ? 18 : 0,
+      sunIntensity: isNrm ? 4.5 : 0,
+      ambientIntensity: isNrm ? 0.005 : 0,
+      backgroundColor: '#050505', bloomStrength: 0, vignette: 0,
+    });
+    if (mode === 'ccNormal') sc.addLight({ pos: [2.2, 0, 2.0], color: '#ffffff', intensity: 22.0, range: 20 });
+    if (isIor) sc.addLight({ pos: [0, 0, 2.6], color: '#ffffff', intensity: 0.35, range: 20 });
+    if (isRough) sc.addLight({ pos: [0, 0, 1.0], color: '#ffffff', intensity: 0.0005, range: 20 });
+    let mat;
+    if (mode === 'normalWorld') {
+      mat = defineMaterial((c) => ({
+        color: c.vec3(0.7, 0.7, 0.7), roughness: c.float(0.85), metallic: c.float(0),
+        normal: c.select(c.uv.x.lt(0.5), c.vec3(0.6, 0.3, 0.74), c.vec3(-0.7, -0.4, 0.59)),
+      }), { id: 'g09_nw', normalSpace: 'world', geometricAA: false });
+    } else if (mode === 'normalTan') {
+      mat = defineMaterial((c) => ({
+        color: c.vec3(0.7, 0.7, 0.7), roughness: c.float(0.85), metallic: c.float(0),
+        normal: c.select(c.uv.x.lt(0.5), c.vec3(0.6, 0.3, 0.74), c.vec3(-0.7, -0.4, 0.59)),
+      }), { id: 'g09_nt', normalSpace: 'tangent', geometricAA: false });
+    } else if (mode === 'ccNormal') {
+      mat = defineMaterial((c) => ({
+        color: c.vec3(0.0, 0.0, 0.0), roughness: c.float(0.95), metallic: c.float(0),
+        clearcoat: c.float(1.0), clearcoatRoughness: c.float(0.15), clearcoatIor: c.float(1.5),
+        clearcoatNormal: c.select(c.uv.x.lt(0.5), c.vec3(0.55, 0, 0.835), c.vec3(-0.55, 0, 0.835)),
+      }), { id: 'g09_ccn', normalSpace: 'tangent', geometricAA: false });
+    } else if (isIor) {
+      const ior = mode === 'ior15' ? 1.5 : 1.333;
+      mat = defineMaterial((c) => ({
+        color: c.vec3(0.0, 0.0, 0.0), roughness: c.float(0.95), metallic: c.float(0),
+        clearcoat: c.float(1.0), clearcoatRoughness: c.float(0.14), clearcoatIor: c.float(ior),
+      }), { id: 'g09_' + mode, geometricAA: false });
+    } else {
+      const cr = mode === 'cr002' ? 0.02 : 0.05;
+      mat = defineMaterial((c) => ({
+        color: c.vec3(0.0, 0.0, 0.0), roughness: c.float(0.95), metallic: c.float(0),
+        clearcoat: c.float(1.0), clearcoatRoughness: c.float(cr), clearcoatIor: c.float(1.5),
+      }), { id: 'g09_' + mode, geometricAA: false });
+    }
+    // Build a dense flat grid facing +Z (+u = +X, +v = +Y) so meshlets & regular meshes share identical geometry
+    const N = 8, pos = [], norm = [], uv = [], idx = [];
+    for (let y = 0; y <= N; y++) {
+      for (let x = 0; x <= N; x++) {
+        const u = x / N, v = y / N;
+        pos.push((u - 0.5) * 2.4, (v - 0.5) * 1.4, 0);
+        norm.push(0, 0, 1);
+        uv.push(u, v);
+      }
+    }
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        const a = y * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1;
+        idx.push(a, b, d, a, d, c);
+      }
+    }
+    const gridMesh = { positions: new Float32Array(pos), normals: new Float32Array(norm), uvs: new Float32Array(uv), indices: new Uint32Array(idx) };
+    if (!useMeshlet) sc.add('plane', gridMesh, mat);
+    const stage = clearStage();
+    const errs = [], warns = [];
+    const ow = console.warn, oe = console.error;
+    console.warn = (...a) => { warns.push(a.join(' ')); ow(...a); };
+    console.error = (...a) => { errs.push(a.join(' ')); oe(...a); };
+    try {
+      const v = await mountViewer(stage, sc, { autoFrame: false, continuous: false, toneMapping: 'none', taa: false, msaa: 1, shadows: false, ssr: false, ssao: false });
+      curViewer = v;
+      v.setCamera({ eye: [0, 0, isRough ? 3.0 : (mode === 'ccNormal' ? 2.3 : 2.6)], target: [0, 0, 0], fovDeg: isRough ? 4 : (mode === 'ccNormal' ? 40 : 45) }, { immediate: true });
+      if (useMeshlet) {
+        const asset = buildMeshletHierarchy(gridMesh, { forceJs: true });
+        curRt = attachMeshletRuntime(v, { assets: asset, instances: [{ id: 'ml', pos: [0, 0, 0], materialIndex: 0 }], materials: [mat], visBuffer: false, castShadow: false, enableLodCut: false });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await v.whenReady();
+      for (let i = 0; i < 3; i++) await v.advance(1 / 60);
+      await v.getLastSubmissionPromise();
+      const tel = v.getTelemetry();
+      if (tel.uncapturedErrors > 0) errs.push('uncapturedErrors=' + tel.uncapturedErrors);
+      return { backend: v.backend, errs, warns };
+    } finally { console.warn = ow; console.error = oe; }
+  },
 };
 window.__ready = true;
 </script></body></html>`;
@@ -488,6 +578,45 @@ try {
     const okTs = !r.tsSupported || (r.gpuDroppedSamples === 0 && r.gpuFrameSpanMs > 0 && r.drainedSamples > 0);
     const ok = r.backend === 'webgpu' && okTs && r.vramLiveMB > 0 && r.statsScope === 'full' && r.visibleClusters > 0 && r.errs.length === 0 && r.warns.length === 0;
     record('WB-6 (G-04/G-05/G-06 live timestamps, ledger, Hi-Z stats)', ok, r);
+  }
+
+  // WB-7 (G-09 live RTX 3060 parity: forward meshlet vs regular mesh on normal, clearcoatNormal, clearcoatIor, clearcoatRoughness)
+  {
+    const runPair = async (mode, boxL, boxR) => {
+      const rReg = await chrome.evaluate(`window.__wb.wb7('${mode}', false)`);
+      const pReg = Buffer.from(await chrome.screenshot(), 'base64');
+      const rMl = await chrome.evaluate(`window.__wb.wb7('${mode}', true)`);
+      const pMl = Buffer.from(await chrome.screenshot(), 'base64');
+      return {
+        regL: regionStats(pReg, ...boxL), regR: boxR ? regionStats(pReg, ...boxR) : null,
+        mlL: regionStats(pMl, ...boxL), mlR: boxR ? regionStats(pMl, ...boxR) : null,
+        errs: [...rReg.errs, ...rMl.errs], warns: [...rReg.warns, ...rMl.warns],
+      };
+    };
+    const nw = await runPair('normalWorld', [170, 120, 290, 240], [350, 120, 470, 240]);
+    const nt = await runPair('normalTan', [170, 120, 290, 240], [350, 120, 470, 240]);
+    const ccn = await runPair('ccNormal', [170, 120, 290, 240], [350, 120, 470, 240]);
+    const ior15 = await runPair('ior15', [290, 150, 350, 210]);
+    const ior13 = await runPair('ior1333', [290, 150, 350, 210]);
+    const cr02 = await runPair('cr002', [305, 165, 335, 195]);
+    const cr15 = await runPair('cr015', [305, 165, 335, 195]);
+    const errs = [...nw.errs, ...nt.errs, ...ccn.errs, ...ior15.errs, ...ior13.errs, ...cr02.errs, ...cr15.errs];
+    const warns = [...nw.warns, ...nt.warns, ...ccn.warns, ...ior15.warns, ...ior13.warns, ...cr02.warns, ...cr15.warns];
+    const near = (a, b, tol = 2.0) => Math.abs(a - b) <= tol;
+    const ok = nw.mlL.luma > nw.mlR.luma + 40 && near(nw.mlL.luma, nw.regL.luma) && near(nw.mlR.luma, nw.regR.luma)
+      && nt.mlL.luma > nt.mlR.luma + 40 && near(nt.mlL.luma, nt.regL.luma) && near(nt.mlR.luma, nt.regR.luma)
+      && ccn.mlL.luma > ccn.mlR.luma + 30 && near(ccn.mlL.luma, ccn.regL.luma) && near(ccn.mlR.luma, ccn.regR.luma)
+      && ior15.mlL.luma > ior13.mlL.luma * 1.25 && near(ior15.mlL.luma, ior15.regL.luma) && near(ior13.mlL.luma, ior13.regL.luma)
+      && cr02.mlL.maxL > cr15.mlL.maxL + 20 && near(cr02.mlL.maxL, cr02.regL.maxL, 4.0) && near(cr15.mlL.maxL, cr15.regL.maxL, 4.0)
+      && errs.length === 0 && warns.length === 0;
+    record('WB-7 (G-09 forward meshlet == regular mesh: normal/ccNormal/ccIor/ccRough)', ok, {
+      normalWorld: { reg: [nw.regL.luma, nw.regR.luma], ml: [nw.mlL.luma, nw.mlR.luma] },
+      normalTan: { reg: [nt.regL.luma, nt.regR.luma], ml: [nt.mlL.luma, nt.mlR.luma] },
+      ccNormal: { reg: [ccn.regL.luma, ccn.regR.luma], ml: [ccn.mlL.luma, ccn.mlR.luma] },
+      ccIor: { reg: [ior15.regL.luma, ior13.regL.luma], ml: [ior15.mlL.luma, ior13.mlL.luma] },
+      ccRoughMaxL: { reg: [cr02.regL.maxL, cr15.regL.maxL], ml: [cr02.mlL.maxL, cr15.mlL.maxL] },
+      errs, warns,
+    });
   }
 
   const cdpLogs = chrome.logs.slice();

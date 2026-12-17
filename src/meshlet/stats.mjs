@@ -54,12 +54,124 @@ export async function readMeshletStatsImpl(ctx) {
   };
 }
 
-/** Lazy custom `defineMaterial()` WGSL wrapper for forward meshlet rendering (`0 KB` in base `@gelatin/engine/meshlet`). */
-export function buildMeshletFieldRenderWgsl(fieldWgsl, renderPre, viz, fsEntries) {
-  const s = String(fieldWgsl || ''), hIn = /\bstruct\s+G4FieldInput\b/.test(s), hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
+/**
+ * Shared WGSL field-material codegen for forward 1x & VisBuffer meshlets (`0 KB` in eager `@gelatin/engine/meshlet`).
+ * Matches regular mesh `buildCustomFieldPbrWgsl` across `normal` (`normalSpace: 'tangent' | 'world'`),
+ * `height` (analytic AD or `dpdx`/`dpdy`), `normalOffset`, `clearcoat`, `clearcoatRoughness` (`0.02` floor + gAa),
+ * `clearcoatIor`, `clearcoatNormal`, `thickness`, `sss`, `specular`, `sheenColor`/`sheenRoughness`, `ao`, and `emissive`.
+ */
+export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
+  const isObj = fieldOrGraph && typeof fieldOrGraph === 'object';
+  const graph = isObj ? (fieldOrGraph.fieldGraph ?? fieldOrGraph.graph ?? fieldOrGraph) : (opts?.fieldGraph ?? opts?.graph ?? opts ?? {});
+  const s = String(isObj ? (fieldOrGraph.wgsl ?? graph.wgsl ?? '') : (fieldOrGraph || ''));
+  const hIn = /\bstruct\s+G4FieldInput\b/.test(s), hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
+  const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
+  const hasOut = (name) => (hOut ? new RegExp(`\\b${name}\\s*:`).test(outBody) : false);
   const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f};\n' : '')
     + (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
-  const hCam = !hIn || /\bcameraPos\s*:/.test(s), hU = /\bstruct\s+G4FieldUniforms\b/.test(s), hAo = /\bao\s*:/.test(s), hNo = /\bnormalOffset\s*:/.test(s);
-  const hH = !hOut || /\bheight\s*:/.test(s), hEm = !hOut || /\bemissive\s*:/.test(s), hCo = !hOut || /\bclearcoat\s*:/.test(s);
-  return `${renderPre}\n${pre}${s}\nfn evalMeshletShade(i:MO,ff:bool)->vec4f{${viz}let Vf=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let fi=G4FieldInput(i.worldPos,Ng,i.uv,u_frame.camPosTime.w,i.attr.x,i.attr.y,i.attr.w${hCam ? ',Vf,u_frame.camPosTime.xyz' : ''});${hU ? (/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u=g4_default_uniforms();let fo=g4_eval_material(fi,g4u);' : 'var g4u:G4FieldUniforms;let fo=g4_eval_material(fi,g4u);') : 'let fo=g4_eval_material(fi);'}var N=Ng;${hH ? 'let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,Ng);let r2=cross(Ng,dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-10)*(m.texMapping.w*0.35),Ng);' : ''}${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(m.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0)),clamp(fo.roughness,0.03,0.98),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'm.metalClearcoat.y'},clamp(m.metalClearcoat.z,0.03,0.95),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*m.emissiveStrength.w' : '(m.emissiveStrength.rgb*m.emissiveStrength.w)'});}\n${fsEntries}`;
+  const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
+  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal');
+  const hH = !hOut || hasOut('height'), hEm = !hOut || hasOut('emissive'), hCo = !hOut || hasOut('clearcoat');
+  const hCcr = hasOut('clearcoatRoughness'), hSpec = hasOut('specular'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hSss = hasOut('sss');
+  const hTh = Boolean(graph?.hasThickness || opts?.hasThickness || hasOut('thickness'));
+  const hCcIor = Boolean(graph?.hasClearcoatIor || opts?.hasClearcoatIor || hasOut('clearcoatIor'));
+  const hCcNrm = Boolean(graph?.hasClearcoatNormal || opts?.hasClearcoatNormal || hasOut('clearcoatNormal'));
+  const worldNrm = (opts?.normalSpace ?? graph?.normalSpace) === 'world';
+  const gradFn = opts?.heightGradFn || graph?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
+  const hasAnalyticGrad = Boolean(gradFn && new RegExp(`\\bfn\\s+${gradFn}\\b`).test(s));
+
+  const { pos = 'i.worldPos', ng = 'Ng', uv = 'i.uv', attr = 'i.attr', mat = 'm' } = vars;
+  const fiMap = {
+    pos, normal: ng, uv, time: 'u_frame.camPosTime.w',
+    curvature: `${attr}.x`, cavity: `${attr}.y`, thickness: `${attr}.w`,
+    viewDir: 'Vf', cameraPos: 'u_frame.camPosTime.xyz',
+    tangent: 'vec4f(0.0)', worldTan: 'vec4f(0.0)', uv1: uv, localPos: pos, vertexScalar: '0.0',
+  };
+  let fiArgs;
+  if (!hIn) {
+    fiArgs = [pos, ng, uv, 'u_frame.camPosTime.w', `${attr}.x`, `${attr}.y`, `${attr}.w`, 'Vf', 'u_frame.camPosTime.xyz'];
+  } else {
+    fiArgs = [];
+    for (const fm of inBody.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,;]+)/g)) {
+      const fnm = fm[1], ftp = fm[2].trim();
+      if (fnm === 'vCol' || fnm === 'vertexColor') fiArgs.push(ftp.startsWith('vec3') ? 'vec3f(1.0)' : 'vec4f(1.0)');
+      else if (fnm in fiMap) fiArgs.push(fiMap[fnm]);
+      else fiArgs.push(ftp.startsWith('vec4') ? 'vec4f(0.0)' : ftp.startsWith('vec3') ? 'vec3f(0.0)' : ftp.startsWith('vec2') ? 'vec2f(0.0)' : '0.0');
+    }
+  }
+  const uniSetup = hU
+    ? (/\bfn\s+g4_default_uniforms\b/.test(s)
+      ? 'var g4u:G4FieldUniforms=g4_default_uniforms();let fo=g4_eval_material(fi,g4u);'
+      : 'var g4u:G4FieldUniforms;let fo=g4_eval_material(fi,g4u);')
+    : 'let fo=g4_eval_material(fi);';
+  let gradCall = hasAnalyticGrad ? `${gradFn}(fi)` : '';
+  if (hasAnalyticGrad && hU && new RegExp(`\\bfn\\s+${gradFn}\\s*\\([^)]*,`).test(s)) gradCall = `${gradFn}(fi,g4u)`;
+
+  const tbnDecl = !worldNrm && (hNrm || hCcNrm) ? `let fTbn=cotF(${ng},dx,dy,ux,uy);` : '';
+  const nrmCode = hNrm
+    ? (worldNrm ? `N=safeNormalize(fo.normal,${ng});` : `let fN0=safeNormalize(fo.normal,vec3f(0.0,0.0,1.0));N=safeNormalize(fTbn*vec3f(fN0.xy*${mat}.texMapping.w,max(fN0.z,0.05)),${ng});`)
+    : '';
+  const bumpCode = hasAnalyticGrad
+    ? `let hg=${gradCall};let sg=hg-${ng}*dot(hg,${ng});N=safeNormalize(N-sg*(${mat}.texMapping.w*0.35),${ng});`
+    : (hH ? `let dhx=dpdx(fo.height);let dhy=dpdy(fo.height);let r1=cross(dy,${ng});let r2=cross(${ng},dx);let dt=dot(dx,r1);N=safeNormalize(N-select(vec3f(0.0),(dhx*r1+dhy*r2)/dt,abs(dt)>1e-30)*(${mat}.texMapping.w*0.35),${ng});` : '');
+  const noCode = hNo ? `N=safeNormalize(N+fo.normalOffset,${ng});` : '';
+
+  const matMods = [];
+  if (hSss) matMods.push(`${mat}.absorptionSss.w=clamp(fo.sss,0.0,1.0);`);
+  if (hSpec) matMods.push(`let spF0=clamp(0.04*max(fo.specular,0.0),0.0,0.99);let spS=sqrt(spF0);${mat}.metalClearcoat.w=(1.0+spS)/max(1.0-spS,1e-4);`);
+  if (hShC || hShR) matMods.push(`g4_fShOn=true;g4_fShC=${hShC ? 'max(fo.sheenColor,vec3f(0.0))' : 'vec3f(0.0)'};g4_fShR=${hShR ? 'clamp(fo.sheenRoughness,0.07,1.0)' : '0.5'};`);
+  if (hCcIor) {
+    matMods.push('g4_cc.w=clamp(fo.clearcoatIor,1.0,3.0);');
+  } else {
+    const staticCcIor = Number(opts?.clearcoatIor);
+    if (Number.isFinite(staticCcIor) && Math.abs(staticCcIor - 1.5) > 1e-6) {
+      const clamped = Math.max(1, Math.min(3, staticCcIor));
+      const lit = Number.isInteger(clamped) ? `${clamped}.0` : String(clamped);
+      matMods.push(`g4_cc.w=${lit};`);
+    }
+  }
+  const ccNrmCode = hCcNrm
+    ? (worldNrm
+      ? `g4_cc=vec4f(safeNormalize(fo.clearcoatNormal,${ng}),g4_cc.w);`
+      : `let fCN0=safeNormalize(fo.clearcoatNormal,vec3f(0.0,0.0,1.0));g4_cc=vec4f(safeNormalize(fTbn*vec3f(fCN0.xy*${mat}.texMapping.w,max(fCN0.z,0.05)),${ng}),g4_cc.w);`)
+    : '';
+
+  const body = `let xF=u32(round(max(${mat}.windFlags.z,0.0)));let dnx=dpdx(${ng});let dny=dpdy(${ng});let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);`
+    + `let Vf=safeNormalize(u_frame.camPosTime.xyz-${pos},vec3f(0.0,0.0,1.0));`
+    + `let fi=G4FieldInput(${fiArgs.join(',')});${uniSetup}`
+    + `var N=${ng};${tbnDecl}${nrmCode}${bumpCode}${noCode}`
+    + `let ao=clamp(mix(1.0,clamp(${attr}.y,0.05,1.0),clamp(${mat}.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);`
+    + `${matMods.join('')}${ccNrmCode}`
+    + `let rg0=clamp(fo.roughness,0.03,0.98);let rgOut=sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604));`
+    + `let cr0=${hCcr ? 'clamp(fo.clearcoatRoughness,0.02,0.95)' : `clamp(${mat}.metalClearcoat.z,0.02,0.95)`};let crOut=sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025));`;
+
+  const patchPre = (basePre) => {
+    let out = basePre;
+    if (hSss) out = out.replace(/G4_SSS&&/g, 'true&&');
+    if (hShC || hShR) {
+      out = `${out}\nvar<private> g4_fShC:vec3f;var<private> g4_fShR:f32;var<private> g4_fShOn:bool;`
+        .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}',
+          'let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
+        .replaceAll('G4_KHR_EXT&&bp.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001')
+        .replaceAll('G4_KHR_EXT&&q.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&q.shM>0.001')
+        .replaceAll('G4_KHR_EXT&&shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&shM>0.001');
+    }
+    return out;
+  };
+
+  return {
+    src: `${pre}${s}`,
+    body,
+    patchPre,
+    attrExpr: hTh ? `vec4f(${attr}.xyz,clamp(fo.thickness,0.0,1.0))` : attr,
+    ccExpr: hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : `${mat}.metalClearcoat.y`,
+    emExpr: hEm ? `max(fo.emissive,vec3f(0.0))*${mat}.emissiveStrength.w` : `(${mat}.emissiveStrength.rgb*${mat}.emissiveStrength.w)`,
+  };
+}
+
+/** Lazy custom `defineMaterial()` WGSL wrapper for forward meshlet rendering (`0 KB` in base `@gelatin/engine/meshlet`). */
+export function buildMeshletFieldRenderWgsl(fieldWgsl, renderPre, viz, fsEntries, opts = {}) {
+  const ev = compileMeshletFieldEval(fieldWgsl, opts, { pos: 'i.worldPos', ng: 'Ng', uv: 'i.uv', attr: 'i.attr', mat: 'm' });
+  return `${ev.patchPre(renderPre)}\n${ev.src}\nfn evalMeshletShade(i:MO,ff:bool)->vec4f{${viz}${ev.body}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${ev.attrExpr},i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0)),rgOut,clamp(fo.metallic,0.0,1.0),${ev.ccExpr},crOut,ao,${ev.emExpr});}\n${fsEntries}`;
 }

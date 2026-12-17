@@ -4,6 +4,7 @@
 // <= 16 sampled textures/stage, zero illegal STORAGE_BINDING formats (rg16float MVs via RENDER_ATTACHMENT).
 
 import { COMMON_WGSL, PBR_SHADING_INCLUDE_WGSL, SKY_STRUCTS, traitBits, traitConstants, injectDdgiWgsl } from '../gpu/pbr-include.mjs';
+import { compileMeshletFieldEval } from './stats.mjs';
 
 export const VISBUF_FORMAT = 'r32uint';
 export const VISBUF_MOTION_FORMAT = 'rg16float';
@@ -420,7 +421,7 @@ const VISBUF_SHADE_BODY = `
     var m: MaterialGpu;
     if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
     else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
-    let Ng = select(Ng0, -Ng0, !bary.ff && m.windFlags.z > 0.5);
+    let Ng = select(Ng0, -Ng0, !bary.ff && (u32(round(max(m.windFlags.z, 0.0))) & 1u) != 0u);
     N = Ng;
     let mf = u32(round(max(m.windFlags.w, 0.0)));
     let ex = (mf & 1u) != 0u;
@@ -439,6 +440,10 @@ const VISBUF_SHADE_BODY = `
       let tn = recN(vNrm(muv, lu, gx, gy, mf).xy);
       to = vOrm(muv, lu, gx, gy, mf);
       N = safeNormalize(cotF(Ng, dx, dy, gx, gy) * vec3f(tn.xy * ns, max(tn.z, 0.05)), Ng);
+      if (G4_COAT && (mf & 4194304u) != 0u) {
+        let cn = recN(vNrm(muv, lu + 1u, gx, gy, mf).xy);
+        g4_cc = vec4f(safeNormalize(cotF(Ng, dx, dy, gx, gy) * vec3f(cn.xy, max(cn.z, 0.05)), Ng), 0.0);
+      }
     }
     let icr = unpack4x8unorm(ipX);
     let imt = unpack4x8unorm(ipY);
@@ -451,7 +456,7 @@ const VISBUF_SHADE_BODY = `
     let ao = clamp(mix(1.0, to.r, clamp(m.wearCavity.w, 0.0, 1.0)) * mix(1.0, cv, clamp(m.wearCavity.y, 0.0, 1.0)), 0.1, 1.0);
     let em = m.emissiveStrength.rgb * m.emissiveStrength.w;
     let clipOut = vec4f(pos.xy, bary.depth, 1.0);
-    outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, al, rg, mt, m.metalClearcoat.y, clamp(m.metalClearcoat.z, 0.03, 0.95), ao, em);
+    outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, al, rg, mt, m.metalClearcoat.y, clamp(m.metalClearcoat.z, 0.02, 0.95), ao, em);
   }
 `;
 
@@ -492,40 +497,24 @@ export const VISBUF_RESOLVE_DIRECT_SKY_WGSL = `${VISBUF_RESOLVE_PRE}
  * Fragment Depth-Equal VisBuffer resolve shader for custom `defineMaterial()` field graphs.
  * Preserves native hardware `dpdx`/`dpdy` on `fo.height` & field outputs!
  */
-export function buildVisBufferFieldResolveWgsl(fieldWgsl, mrt = true, directTonemap = false) {
-  const s = String(fieldWgsl || '');
-  const hIn = /\bstruct\s+G4FieldInput\b/.test(s);
-  const hOut = /\bstruct\s+G4MaterialOut\b/.test(s);
-  const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f};\n' : '')
-    + (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
-  const hCam = !hIn || /\bcameraPos\s*:/.test(s);
-  const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
-  const hAo = /\bao\s*:/.test(s);
-  const hNo = /\bnormalOffset\s*:/.test(s);
-  const hH = !hOut || /\bheight\s*:/.test(s);
-  const hEm = !hOut || /\bemissive\s*:/.test(s);
-  const hCo = !hOut || /\bclearcoat\s*:/.test(s);
+export function buildVisBufferFieldResolveWgsl(fieldWgsl, mrt = true, directTonemap = false, opts = {}) {
+  const ev = compileMeshletFieldEval(fieldWgsl, opts, { pos: 'wp', ng: 'Ng', uv: 'uv', attr: 'attr', mat: 'm' });
   const retType = mrt ? 'VisResolveMrt' : '@location(0) vec4f';
   const retExpr = mrt
     ? 'return VisResolveMrt(outCol, vec4f(N * 0.5 + 0.5, 1.0), mv);'
     : directTonemap
       ? 'return vec4f(directTm(outCol.rgb, pos.xy, u_frame.viewport.zw, u_frame.renderParams.x, u_frame.renderParams.w, (u_frame.modeParams.w >> 24u) & 3u), 1.0);'
       : 'return outCol;';
-  return `${VISBUF_RESOLVE_PRE}\n${pre}${s}\n@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> ${retType} {
+  return `${ev.patchPre(VISBUF_RESOLVE_PRE)}\n${ev.src}\n@fragment fn fs_visbuf_resolve(@builtin(position) pos: vec4f) -> ${retType} {
   ${VISBUF_DECODE_BODY}
   ${mrt ? VISBUF_MV_TAIL : ''}
   var m: MaterialGpu;
   if (u_vis.cfg.y != 0u) { m = readMaterialPacked(u_vis.dynOff.w, matId); }
   else { m = materials[min(matId, max(arrayLength(&materials), 1u) - 1u)]; }
-  let Vf = safeNormalize(u_frame.camPosTime.xyz - wp, vec3f(0.0, 0.0, 1.0));
-  let fi = G4FieldInput(wp, Ng0, uv, u_frame.camPosTime.w, attr.x, attr.y, attr.w${hCam ? ', Vf, u_frame.camPosTime.xyz' : ''});
-  ${hU ? (/\bfn\s+g4_default_uniforms\b/.test(s) ? 'var g4u = g4_default_uniforms(); let fo = g4_eval_material(fi, g4u);' : 'var g4u: G4FieldUniforms; let fo = g4_eval_material(fi, g4u);') : 'let fo = g4_eval_material(fi);'}
-  var N = Ng0;
-  ${hH ? 'let dhx = dpdx(fo.height); let dhy = dpdy(fo.height); let r1 = cross(dy, Ng0); let r2 = cross(Ng0, dx); let dt = dot(dx, r1); N = safeNormalize(N - select(vec3f(0.0), (dhx * r1 + dhy * r2) / dt, abs(dt) > 1e-10) * (m.texMapping.w * 0.35), Ng0);' : ''}
-  ${hNo ? 'N = safeNormalize(N + fo.normalOffset, Ng0);' : ''}
-  let ao = clamp(mix(1.0, clamp(attr.y, 0.05, 1.0), clamp(m.wearCavity.y * 0.45, 0.0, 1.0))${hAo ? ' * clamp(fo.ao, 0.05, 1.0)' : ''}, 0.08, 1.0);
+  let Ng = select(Ng0, -Ng0, !bary.ff && (u32(round(max(m.windFlags.z, 0.0))) & 1u) != 0u);
+  ${ev.body}
   let clipOut = vec4f(pos.xy, bary.depth, 1.0);
-  let outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng0, uv, attr, vec3f(0.0), matId, pickId, 0.0), m, Ng0, N, dx, dy, ux, uy, max(fo.color, vec3f(0.0)), clamp(fo.roughness, 0.03, 0.98), clamp(fo.metallic, 0.0, 1.0), ${hCo ? 'clamp(fo.clearcoat, 0.0, 1.0)' : 'm.metalClearcoat.y'}, clamp(m.metalClearcoat.z, 0.03, 0.95), ao, ${hEm ? 'max(fo.emissive, vec3f(0.0)) * m.emissiveStrength.w' : '(m.emissiveStrength.rgb * m.emissiveStrength.w)'});
+  let outCol = shadePbrSurface(PbrVsOut(clipOut, wp, Ng, uv, ${ev.attrExpr}, vec3f(0.0), matId, pickId, 0.0), m, Ng, N, dx, dy, ux, uy, max(fo.color, vec3f(0.0)), rgOut, clamp(fo.metallic, 0.0, 1.0), ${ev.ccExpr}, crOut, ao, ${ev.emExpr});
   ${retExpr}
 }`;
 }
@@ -544,6 +533,7 @@ export function createVisBufferController({
   queue,
   renderer,
   fieldWgsl = null,
+  fieldOpts = null,
   cullMode = 'back',
   swRaster = false,
   getResources,
@@ -586,9 +576,9 @@ export function createVisBufferController({
   });
 
   const rasterCode = usePrimIndex ? VISBUF_RASTER_PRIM_INDEX_WGSL : VISBUF_RASTER_WGSL;
-  const resolveMrtCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, true, false) : VISBUF_RESOLVE_WGSL;
-  const resolveColorCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, false) : VISBUF_RESOLVE_COLOR_ONLY_WGSL;
-  const resolveDirectCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, true) : VISBUF_RESOLVE_DIRECT_WGSL;
+  const resolveMrtCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, true, false, fieldOpts) : VISBUF_RESOLVE_WGSL;
+  const resolveColorCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, false, fieldOpts) : VISBUF_RESOLVE_COLOR_ONLY_WGSL;
+  const resolveDirectCode = fieldWgsl ? buildVisBufferFieldResolveWgsl(fieldWgsl, false, true, fieldOpts) : VISBUF_RESOLVE_DIRECT_WGSL;
   const resolveDirectSkyCode = fieldWgsl ? resolveDirectCode : VISBUF_RESOLVE_DIRECT_SKY_WGSL;
 
   const MAX_VIS_BINS = 64;
