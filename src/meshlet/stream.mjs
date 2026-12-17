@@ -141,7 +141,8 @@ function concatUint8Arrays(chunks, totalLength) {
 let nodeZlibPromise = null;
 function loadNodeZlib() {
   if (!nodeZlibPromise) {
-    nodeZlibPromise = import('node:zlib').catch(() => {
+    const spec = 'node:zlib';
+    nodeZlibPromise = import(/* @vite-ignore */ spec).catch(() => {
       // Browser or edge runtime without node:zlib; caller reports unavailable codec
       return null;
     });

@@ -321,6 +321,9 @@ export interface ViewerTelemetry {
   uncapturedErrors?: number;
   drsScale?: number;
   gpuFrameMs?: number | null;
+  gpuFrameSpanMs?: number | null;
+  gpuSampleFrameId?: number | null;
+  gpuDroppedSamples?: number;
   passTimingsMs?: Record<string, number> | null;
   vramBreakdownMB?: Record<string, number>;
   vramLedger?: {
@@ -723,6 +726,10 @@ export interface ViewerHandle extends SceneEdits {
   addText(id: string, text: string, opts?: AddTextOptions): Promise<TextHandle | null>;
   /** Create a lazy-loaded interactive 3D Translate/Rotate/Scale gizmo (`0 B` in eager `/viewer`). */
   createTransformGizmo(opts?: TransformGizmoOptions): Promise<TransformGizmoHandle | null>;
+  /** Switch runtime MSAA sample count (`1 | 4`) on WebGPU, rebuilding targets and custom passes cleanly. */
+  setMsaaCount(count: 1 | 4): number;
+  /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted GPU frame. */
+  getLastSubmissionPromise(): Promise<void>;
   dispose(): void;
 }
 

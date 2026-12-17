@@ -570,6 +570,8 @@ export function attachViewerExtensions(handle, ctx) {
       return res;
     },
     compactMemory: (o) => (isDisposed() ? { compacted: false, freedBytes: 0, freedMB: 0 } : (getRenderer().compactMemory?.(o) ?? { compacted: false, freedBytes: 0, freedMB: 0 })),
+    setMsaaCount: (count) => { if (isDisposed()) return 1; const r = getRenderer(); const n = r.setMsaaCount ? r.setMsaaCount(count) : (r.getMsaaCount?.() ?? 1); touch(); return n; },
+    getLastSubmissionPromise: () => (isDisposed() ? Promise.resolve() : (getRenderer().getLastSubmissionPromise?.() ?? Promise.resolve())),
     createExternalTexture: call('createExternalTexture', null),
     updateTexture: (targetOrSrc, slot) => (isDisposed() || !getRenderer().updateTexture ? false : (touch(), getRenderer().updateTexture(targetOrSrc, slot))),
     createPlanarReflection: later('createPlanarReflection', null),

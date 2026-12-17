@@ -403,6 +403,19 @@ export function rebuildForMsaaOp(r, nextMsaa, kinds) {
     r._pipes.simpleFlags = r._computeSimpleFlags(r._world); r._world.regroup();
   }
   for (const kind of kinds) for (const { desc } of [...r._passes[kind].values()]) r._addPass(kind, desc);
+  initTimestampProfilerOp(r);
+}
+
+/** Public runtime MSAA switcher (`1 | 4`); disables incompatible TAA when switching to 4x and rebuilds pipelines & custom passes. */
+export function setMsaaCountOp(r, count, kinds) {
+  const next = Number(count) >= 2 ? 4 : 1;
+  if (count !== 1 && count !== 4) warnOnce(`setMsaaCount: expected 1 or 4, got ${count}; using ${next}.`);
+  if (next > 1 && r._settings.taa) {
+    r._settings.taa = false;
+    if (r._world) r._world.motionActive = r._motionRequests > 0;
+  }
+  rebuildForMsaaOp(r, next, kinds);
+  return r._settings.msaa;
 }
 
 /** Build rich G3 PassContext with lazily resolved HDR/opaque/depth/velocity views. */
@@ -436,15 +449,27 @@ export function makePassCtx(r, baseCtx, extra = null) {
   return out;
 }
 
+const STAGE_TS_SLOT = {
+  preShadow: 'customPreShadow',
+  preOpaque: 'customPreOpaque',
+  postOpaque: 'customPostOpaque',
+  postProcess: 'customPostProcess',
+};
+
 /** Execute all active compute passes registered for `stage` (`'preShadow' | 'preOpaque' | 'postOpaque' | 'postProcess'`). */
 export function runStageComputes(r, enc, stage, baseCtx) {
   const computes = r._working('compute');
   if (!computes.length) return 0;
+  const slotName = STAGE_TS_SLOT[stage] ?? null;
   let count = 0;
   for (const c of computes) {
     if (r._aside && !c.runInRtt) continue;
     if ((c.stage ?? 'preShadow') !== stage) continue;
-    const own = makePassCtx(r, baseCtx, { resources: c.resources, pipeline: c.pipeline });
+    const own = makePassCtx(r, baseCtx, {
+      resources: c.resources, pipeline: c.pipeline,
+      acquireTimestampWrites: () => (slotName && r._tsProf ? (r._tsProf.passWrites(slotName)?.timestampWrites ?? null) : null),
+      acquireTimestampSlot: () => (slotName && r._tsProf ? r._tsProf.acquireSlot(slotName) : null),
+    });
     c.beforeDispatch?.(own);
     if (c.shouldDispatch && !c.shouldDispatch(own)) continue;
     if (typeof c.execute === 'function') {
@@ -453,7 +478,8 @@ export function runStageComputes(r, enc, stage, baseCtx) {
       continue;
     }
     if (!c.pipeline) continue;
-    const p = enc.beginComputePass();
+    const tsW = slotName ? r._tsWrites(slotName) : null;
+    const p = enc.beginComputePass(tsW ? { label: `custom-compute-${c.id}`, ...tsW } : undefined);
     p.setPipeline(c.pipeline);
     (c.resources.bindGroups ?? [c.resources.bindGroup]).forEach((group, k) => { if (group) p.setBindGroup(k, group); });
     if (c.dispatch) c.dispatch(p, own);
@@ -472,14 +498,19 @@ export function runPostRenderPasses(r, enc, baseCtx) {
   let calls = 0;
   for (const c of custom) {
     if (c.stage !== 'postProcess') continue;
-    const own = makePassCtx(r, baseCtx, { pipeline: c.pipeline, resources: c.resources });
+    const own = makePassCtx(r, baseCtx, {
+      pipeline: c.pipeline, resources: c.resources,
+      acquireTimestampWrites: () => (r._tsProf ? (r._tsProf.passWrites('customPostProcess')?.timestampWrites ?? null) : null),
+      acquireTimestampSlot: () => (r._tsProf ? r._tsProf.acquireSlot('customPostProcess') : null),
+    });
     if (typeof c.execute === 'function') {
       c.execute(enc, own);
       calls++;
       continue;
     }
     if (!c.pipeline || !rt.hv) continue;
-    const p = enc.beginRenderPass({ colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }] });
+    const tsW = r._tsWrites('customPostProcess');
+    const p = enc.beginRenderPass({ ...(tsW ?? {}), colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }] });
     const pipe = c.desc?.traits ? pipes.trimmed(`pass ${c.serial}`, c.pipeline, () => c.described) : c.pipeline;
     p.setPipeline(pipe);
     if (c.includeMainSceneBindGroup) p.setBindGroup(0, bg.mainScene);
@@ -1145,10 +1176,15 @@ export async function openGpuDevice(r) {
   r._ownsDevice = true;
 }
 
-const TS_SLOTS = { preSkin: 0, cull: 1, shadow0: 2, shadow1: 3, opaque: 4, transparent: 5, bloom: 6, composite: 7 };
-const TS_COUNT = 16;
+const TS_SLOTS = {
+  preSkin: 0, cull: 1, shadow0: 2, shadow1: 3, opaque: 4, transparent: 5, bloom: 6, composite: 7,
+  customPreShadow: 8, customPreOpaque: 9, customPostOpaque: 10, customPostProcess: 11,
+};
+const TS_SLOT_COUNT = 12;
+const TS_COUNT = TS_SLOT_COUNT * 2;
+const TS_RING = 3;
 
-/** Opt-in WebGPU `timestamp-query` per-pass GPU profiler (zero overhead & zero feature request when disabled, `02.02`). */
+/** Opt-in WebGPU `timestamp-query` 3-slot ring GPU profiler covering built-in & custom passes (`02.02`, `G-01`). */
 export function initTimestampProfilerOp(r) {
   r._tsProf?.destroy?.();
   r._tsProf = null;
@@ -1157,52 +1193,78 @@ export function initTimestampProfilerOp(r) {
   try {
     const querySet = d.createQuerySet({ label: 'frame-timestamps', type: 'timestamp', count: TS_COUNT });
     const resolveBuf = d.createBuffer({ label: 'ts-resolve', size: TS_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-    const readbackBuf = d.createBuffer({ label: 'ts-readback', size: TS_COUNT * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const ring = Array.from({ length: TS_RING }, (_, i) => ({
+      buf: d.createBuffer({ label: `ts-readback-${i}`, size: TS_COUNT * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+      mapping: false, pending: false, mask: 0, frameId: -1,
+    }));
     const prof = {
-      querySet, resolveBuf, readbackBuf,
-      usedMask: 0, lastMask: 0, mapping: false, disposed: false,
-      gpuFrameMs: null,
-      passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, transparent: 0, bloom: 0, composite: 0 },
-      beginFrame() { this.usedMask = 0; },
+      querySet, resolveBuf, ring,
+      usedMask: 0, curFrameId: -1, disposed: false,
+      gpuFrameMs: null, gpuFrameSpanMs: null, sampleFrameId: null, droppedSamples: 0,
+      passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, transparent: 0, bloom: 0, composite: 0, custom: 0 },
+      beginFrame(frameId = -1) { this.usedMask = 0; this.curFrameId = frameId; },
       passWrites(name) {
         const slot = TS_SLOTS[name];
         if (slot === undefined || (this.usedMask & (1 << slot))) return null;
         this.usedMask |= 1 << slot;
         return { timestampWrites: { querySet, beginningOfPassWriteIndex: slot * 2, endOfPassWriteIndex: slot * 2 + 1 } };
       },
+      acquireSlot(name) {
+        const slot = TS_SLOTS[name];
+        if (slot === undefined || (this.usedMask & (1 << slot))) return null;
+        this.usedMask |= 1 << slot;
+        return { querySet, beginIndex: slot * 2, endIndex: slot * 2 + 1 };
+      },
       resolve(enc) {
-        if (!this.usedMask || this.mapping || this.disposed) return;
-        this.lastMask = this.usedMask;
+        if (!this.usedMask || this.disposed) return;
+        const entry = ring.find((e) => !e.mapping && !e.pending && (!e.buf.mapState || e.buf.mapState === 'unmapped'));
+        if (!entry) { this.droppedSamples++; return; }
+        entry.mask = this.usedMask;
+        entry.frameId = this.curFrameId;
+        entry.pending = true;
         enc.resolveQuerySet(querySet, 0, TS_COUNT, resolveBuf, 0);
-        enc.copyBufferToBuffer(resolveBuf, 0, readbackBuf, 0, TS_COUNT * 8);
+        enc.copyBufferToBuffer(resolveBuf, 0, entry.buf, 0, TS_COUNT * 8);
       },
       readback() {
-        if (!this.lastMask || this.mapping || this.disposed || (readbackBuf.mapState && readbackBuf.mapState !== 'unmapped')) return;
-        const mask = this.lastMask;
-        this.lastMask = 0;
-        this.mapping = true;
-        readbackBuf.mapAsync(GPUMapMode.READ).then(() => {
-          if (this.disposed) { try { readbackBuf.unmap(); } catch { /* gone */ } return; }
-          const raw = new BigUint64Array(readbackBuf.getMappedRange(0, TS_COUNT * 8));
-          const dur = (slot) => {
-            if (!(mask & (1 << slot))) return 0;
-            const a = raw[slot * 2], b = raw[slot * 2 + 1];
-            return b > a ? Number(b - a) * 1e-6 : 0;
-          };
-          const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
-          const round = (v) => Number(v.toFixed(3));
-          this.passTimingsMs = {
-            preSkin: round(tPre), cull: round(tCull), shadow: round(tSh),
-            opaque: round(tOpq), transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
-          };
-          this.gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp);
-          readbackBuf.unmap();
-        }).catch(() => { /* device lost or disposed */ }).finally(() => { this.mapping = false; });
+        if (this.disposed) return;
+        for (const entry of ring) {
+          if (!entry.pending || entry.mapping || (entry.buf.mapState && entry.buf.mapState !== 'unmapped')) continue;
+          const mask = entry.mask, frameId = entry.frameId;
+          entry.pending = false;
+          entry.mapping = true;
+          entry.buf.mapAsync(GPUMapMode.READ).then(() => {
+            if (this.disposed) { try { entry.buf.unmap(); } catch { /* gone */ } return; }
+            const raw = new BigUint64Array(entry.buf.getMappedRange(0, TS_COUNT * 8));
+            let minB = null, maxE = null;
+            const dur = (slot) => {
+              if (!(mask & (1 << slot))) return 0;
+              const a = raw[slot * 2], b = raw[slot * 2 + 1];
+              if (b <= a) return 0;
+              if (minB === null || a < minB) minB = a;
+              if (maxE === null || b > maxE) maxE = b;
+              return Number(b - a) * 1e-6;
+            };
+            const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
+            const tCustom = dur(8) + dur(9) + dur(10) + dur(11);
+            entry.buf.unmap();
+            if (this.sampleFrameId === null || frameId < 0 || frameId >= this.sampleFrameId) {
+              const round = (v) => Number(v.toFixed(3));
+              this.passTimingsMs = {
+                preSkin: round(tPre), cull: round(tCull), shadow: round(tSh),
+                opaque: round(tOpq), transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
+                custom: round(tCustom),
+              };
+              this.gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp + tCustom);
+              this.gpuFrameSpanMs = minB !== null && maxE !== null && maxE > minB ? round(Number(maxE - minB) * 1e-6) : this.gpuFrameMs;
+              this.sampleFrameId = frameId >= 0 ? frameId : (this.sampleFrameId ?? 0) + 1;
+            }
+          }).catch(() => { /* device lost or disposed */ }).finally(() => { entry.mapping = false; });
+        }
       },
       destroy() {
         if (this.disposed) return;
         this.disposed = true;
-        for (const x of [querySet, resolveBuf, readbackBuf]) { try { x?.destroy?.(); } catch { /* gone */ } }
+        for (const x of [querySet, resolveBuf, ...ring.map((e) => e.buf)]) { try { x?.destroy?.(); } catch { /* gone */ } }
       },
     };
     r._tsProf = r._registerCache(prof);
@@ -1461,6 +1523,9 @@ export function buildTelemetryOp(r, AOV_NAMES, KINDS) {
     backend: 'webgpu', width: r.width, height: r.height, drsScale: r._drsScale,
     ...r._times.stats(), cpuSubmitMs: Number(c.cpuSubmitMs.toFixed(2)),
     gpuFrameMs: r._tsProf?.gpuFrameMs ?? null,
+    gpuFrameSpanMs: r._tsProf?.gpuFrameSpanMs ?? null,
+    gpuSampleFrameId: r._tsProf?.sampleFrameId ?? null,
+    gpuDroppedSamples: r._tsProf?.droppedSamples ?? 0,
     passTimingsMs: r._tsProf ? { ...r._tsProf.passTimingsMs } : null,
     drawCalls: c.drawCalls, triangles: c.triangles, totalInstances: w?.instanceCount ?? 0, culledInstances: c.culledInstances,
     batches: w?.lists ? ['main', 'water', 'glass', 'blend', 'wboit'].reduce((n, k) => n + (w.lists[k]?.length ?? 0), w.scatter.length) : 0,

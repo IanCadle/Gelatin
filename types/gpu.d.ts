@@ -357,6 +357,10 @@ export interface CustomPassUpdateContext {
   preSkinOut?: PreSkinOutView | null;
   /** Mark sun & local shadow caches dirty (e.g. after a `preShadow` pass deforms vertices on a held pose). */
   invalidateShadows?: () => void;
+  /** Acquire WebGPU `timestampWrites` for a single custom pass in this stage when `timestampQueries: true` (else `null`). */
+  acquireTimestampWrites?: () => { querySet: unknown; beginningOfPassWriteIndex: number; endOfPassWriteIndex: number } | null;
+  /** Acquire raw begin/end query indices to bracket a multi-pass custom `execute(enc, ctx)` stage when `timestampQueries: true`. */
+  acquireTimestampSlot?: () => { querySet: unknown; beginIndex: number; endIndex: number } | null;
   frameBindGroup: GPUBindGroup;
   mainSceneBindGroup: GPUBindGroup;
   /** What `createResources()` returned. */
@@ -673,9 +677,15 @@ export interface GpuTelemetry {
   uncapturedErrors: number;
   /** Current viewport sub-rect DRS scale (`0.5..1.0`). */
   drsScale: number;
-  /** Measured GPU frame time in milliseconds (when `timestampQueries: true` & supported; else `null`). */
+  /** Sum of timed GPU pass durations in milliseconds (when `timestampQueries: true` & supported; else `null`). */
   gpuFrameMs: number | null;
-  /** Per-pass GPU timestamp durations in milliseconds (when `timestampQueries: true` & supported; else `null`). */
+  /** First-to-last GPU timestamp span across built-in and custom passes in milliseconds (`null` until sampled). */
+  gpuFrameSpanMs?: number | null;
+  /** Frame index corresponding to the latest completed GPU timestamp sample (`null` until sampled). */
+  gpuSampleFrameId?: number | null;
+  /** Count of frames whose timestamp resolve was skipped because all 3 readback ring slots were still mapping. */
+  gpuDroppedSamples?: number;
+  /** Per-pass GPU timestamp durations in milliseconds (including `custom` when `timestampQueries: true`; else `null`). */
   passTimingsMs: Record<string, number> | null;
   /** Per-category estimated GPU VRAM usage in megabytes. */
   vramBreakdownMB: Record<string, number>;
@@ -1312,6 +1322,10 @@ export declare class WebGpuCinemaRenderer {
   getMainSceneBindGroup(): GPUBindGroup | null;
   getFrameBuffer(): GPUBuffer | null;
   getMsaaCount(): number;
+  /** Switch runtime MSAA sample count (`1 | 4`), rebuilding pipelines, render targets, and registered custom passes cleanly. */
+  setMsaaCount(count: 1 | 4): number;
+  /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted frame. */
+  getLastSubmissionPromise(): Promise<void>;
 
   addComputePass(desc: CustomComputePassDesc): CustomComputePassHandle;
   addComputePass(id: string, opts: Omit<CustomComputePassDesc, 'id'>): CustomComputePassHandle;

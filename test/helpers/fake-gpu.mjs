@@ -118,6 +118,7 @@ export function makeDevice(o = {}) {
       },
       copyBufferToTexture(a, b) { used(cmd, a.buffer, b.texture); },
       clearBuffer(b, a = 0, n) { used(cmd, b); cmd.ops.push(() => b.mem.fill(0, a, n ? a + n : undefined)); },
+      resolveQuerySet(qs, first, count, dst, dstOff = 0) { used(cmd, dst); void qs; void first; void count; void dstOff; },
       finish: () => cmd,
     };
   };
@@ -156,8 +157,9 @@ export function makeDevice(o = {}) {
   const broken = (d) => [d.vertex, d.fragment, d.compute].map((s) => s && o.shaderError?.(s.module.code)).find(Boolean);
   const pipe = (kind) => (d) => ({ kind, d, getBindGroupLayout: (i) => (d.layout?.bindGroupLayouts?.[i] ?? {}) });
   const pipeAsync = (kind) => async (d) => { const m = broken(d); if (m) throw new Error(m); return pipe(kind)(d); };
-  return { lost, lose, live, queue, limits, features: new Set(),
+  return { lost, lose, live, queue, limits, features: new Set(o.features ?? []),
     createBuffer: buf, createTexture: tex, createSampler: () => ({ kind: 'sampler' }),
+    createQuerySet: (d) => ({ kind: 'querySet', ...d, destroy() {} }),
     createBindGroupLayout: (d) => ({ kind: 'bgl', ...d }), createPipelineLayout: (d) => ({ kind: 'pl', ...d }), createBindGroup: group,
     createShaderModule: (d) => { log.shaderLayers.push(d.code); const m = o.shaderError?.(d.code); return { code: d.code, getCompilationInfo: async () => ({ messages: m ? [{ type: 'error', message: m, lineNum: 1, linePos: 1 }] : [] }) }; },
     createRenderPipeline: pipe('rp'), createComputePipeline: pipe('cp'), createRenderPipelineAsync: pipeAsync('rp'), createComputePipelineAsync: pipeAsync('cp'),
@@ -175,7 +177,8 @@ export function memory(device) {
 
 export const devices = [];
 export function install(o = {}) {
-  const gpu = { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => ({ limits: {}, info: {}, requestDevice: async () => { const d = makeDevice(o); devices.push(d); return d; } }) };
+  const feats = new Set(o.features ?? []);
+  const gpu = { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => ({ limits: {}, info: {}, features: feats, requestDevice: async () => { const d = makeDevice(o); devices.push(d); return d; } }) };
   Object.defineProperty(globalThis, 'navigator', { value: { gpu, userAgent: 'node' }, configurable: true });
 }
 export function canvas(w = 320, h = 180) {

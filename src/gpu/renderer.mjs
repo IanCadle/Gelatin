@@ -128,7 +128,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._rttDepth = null; this._rttDepthView = null;
     this._enabledFeatures = [];
     this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
-    this._time = this._prevTime = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = null;
+    this._time = this._prevTime = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._lastSubmitDone = null;
     this._uncapturedErrors = 0; this._lastUncapturedError = null; this._detachDeviceError = null;
     this._live = { gi: null, vsm: null, rvt: null, planetAtmo: null, oceanIfft: null, shoreMap: null, preSkin: null, selection: null, ext: new Map() };
     this._pickQueue = Promise.resolve(); this._recovery = null; this._backoffTimer = null; this._lostCount = 0; this._pendingScene = null;
@@ -488,6 +488,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   }
 
   _rebuildForMsaa(nextMsaa) { opsMod?.rebuildForMsaaOp(this, nextMsaa, KINDS); }
+  setMsaaCount(count) { return opsMod ? opsMod.setMsaaCountOp(this, count, KINDS) : (this._settings.msaa = count >= 2 ? 4 : 1); }
+  getLastSubmissionPromise() { return this._lastSubmitDone ?? Promise.resolve(); }
 
   _hdr(fn, ...a) { return hdrFrameMod ? hdrFrameMod[fn](this, ...a) : loadHdrFrame().then((m) => m[fn](this, ...a)); }
 
@@ -717,6 +719,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       } else {
         this._kickHdr(needSeeThrough, needTransDepth, true);
       }
+      if (rt.h && rt.sm && this._pipes?.described?.comp) { rt.sm.destroy(); rt.sm = rt.smv = null; }
     } else if (msaa > 1 && !rt.sm) {
       this._target('sm', w, h, this.swapFormat, DRAW, msaa);
       added = true;
@@ -1035,7 +1038,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const start = performance.now(), dt = this._frame === 0 ? 1 / 60 : clamp(time - this._time, 0.0001, 0.1);
     this._ensureWorld();
     this._uploadBytesFrame = 0;
-    this._tsProf?.beginFrame();
+    this._tsProf?.beginFrame(this._frame);
     if (this._pipes) this._pipes.currentFrame = this._frame + 1;
     if (!this._aside) { this._prevTime = this._frame === 0 ? time : this._time; this._camera = camera; this._time = time; }
     this._sync();
@@ -1256,9 +1259,13 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._tsProf?.readback();
     for (const m of [w.instances, w.materials, w.materialExt, w.joints, w.morphMeta]) this._uploadBytesFrame += m.uploadBytesLast | 0;
     this._uploadBytesTotal += this._uploadBytesFrame;
+    const doneP = d.queue.onSubmittedWorkDone?.() ?? Promise.resolve();
+    this._lastSubmitDone = doneP;
     if (!this._benchmarking) {
       const done = () => { this._inFlight = Math.max(0, this._inFlight - 1); };
-      this._inFlight++; d.queue.onSubmittedWorkDone().then(done, done);
+      this._inFlight++; doneP.then(done, done);
+    } else {
+      doneP.catch(() => { /* benchmark or caller handles device loss */ });
     }
 
     if (this._aside) return true;
