@@ -915,22 +915,8 @@ export function createVisBufferController({
     pass.drawIndirect?.(activeDrawIndirect, 0);
     pass.end?.();
 
-    // True Two-Pass Hi-Z: Pass-1 visible clusters just wrote rasterDepthView -> rebuild HZB -> run Pass-2 cull -> rasterize rescued clusters!
-    if (!didSplit && rasterDepthView && typeof onAfterPass1Depth === 'function' && onAfterPass1Depth(encoder, rasterDepthView, tw, th)) {
-      encoder.copyBufferToBuffer?.(res.drawIndirect, 4, uniformBuf, PASS2_SLOT * 256 + 64, 4);
-      const pass2 = encoder.beginRenderPass({
-        colorAttachments: [{ view: visView, loadOp: 'load', storeOp: 'store' }],
-        depthStencilAttachment: { view: rasterDepthView, depthLoadOp: 'load', depthStoreOp: 'store' },
-      });
-      if (rasterPipe) pass2.setPipeline?.(rasterPipe);
-      if (frameBg) pass2.setBindGroup?.(0, frameBg);
-      pass2.setBindGroup?.(1, cachedRBgPass2);
-      pass2.drawIndirect?.(res.drawIndirect, 16);
-      pass2.end?.();
-    }
-
-    // Hybrid SW micro-triangle compute rasterizer + 16x16 tile merge into the unified visTex + depthTex!
-    if (swRasterizer && rasterDepthView && frameBuf && (didSplit || ctx.swClusterCount > 0 || ctx.indirectSwDispatch)) {
+    // Hybrid SW micro-triangle compute rasterizer + 16x16 tile merge for Pass 1 (before Pass-2 HZB!)
+    const runSwMerge = (indirectSw) => {
       swRasterizer.encodePasses(encoder, {
         frameBuffer: frameBuf,
         geomSlabBuffer: res.geomSlab,
@@ -944,8 +930,53 @@ export function createVisBufferController({
         dynOff: [res.instWordOff, res.prevInstWordOff, res.infoWordOff, maxVisClusters],
         maxVisClusters,
         swClusterCount: ctx.swClusterCount | 0,
-        indirectDepthDispatch: Boolean(didSplit || ctx.indirectSwDispatch),
+        indirectDepthDispatch: indirectSw,
       });
+    };
+    const didSwPass1 = Boolean(swRasterizer && rasterDepthView && frameBuf && (didSplit || ctx.swClusterCount > 0 || ctx.indirectSwDispatch));
+    if (didSwPass1) runSwMerge(Boolean(didSplit || ctx.indirectSwDispatch));
+
+    // True Two-Pass Hi-Z: Pass-1 visible clusters (HW + SW when split) just wrote rasterDepthView ->
+    // rebuild HZB -> run Pass-2 cull -> rasterize rescued clusters (both HW and SW when split)!
+    if (rasterDepthView && typeof onAfterPass1Depth === 'function' && onAfterPass1Depth(encoder, rasterDepthView, tw, th)) {
+      let pass2DrawBuf = res.drawIndirect;
+      let pass2DrawOff = 16;
+      let didSplitP2 = false;
+      if (didSplit && swRasterizer && frameBuf) {
+        const split2 = swRasterizer.encodeSplitPass(encoder, {
+          pass2: true,
+          frameBuffer: frameBuf,
+          geomSlabBuffer: res.geomSlab,
+          dynSlabBuffer: res.dynSlab,
+          srcVisListBuffer: res.visList,
+          srcDrawIndirectBuffer: res.drawIndirect,
+          pass2BaseUniformBuffer: uniformBuf,
+          pass2BaseUniformOffset: PASS2_SLOT * 256 + 64,
+          width: tw,
+          height: th,
+          geomOff: [res.qVertWordOff, res.mVertWordOff, res.mTriWordOff, res.descWordOff],
+          dynOff: [res.instWordOff, res.prevInstWordOff, res.infoWordOff, maxVisClusters],
+          maxVisClusters,
+          maxInputClusters: res.maxInputClusters ?? maxVisClusters,
+        });
+        if (split2) {
+          pass2DrawBuf = split2.hwDrawIndirectBuffer;
+          pass2DrawOff = 0;
+          didSplitP2 = true;
+        }
+      } else {
+        encoder.copyBufferToBuffer?.(res.drawIndirect, 4, uniformBuf, PASS2_SLOT * 256 + 64, 4);
+      }
+      const pass2 = encoder.beginRenderPass({
+        colorAttachments: [{ view: visView, loadOp: 'load', storeOp: 'store' }],
+        depthStencilAttachment: { view: rasterDepthView, depthLoadOp: 'load', depthStoreOp: 'store' },
+      });
+      if (rasterPipe) pass2.setPipeline?.(rasterPipe);
+      if (frameBg) pass2.setBindGroup?.(0, frameBg);
+      pass2.setBindGroup?.(1, cachedRBgPass2);
+      pass2.drawIndirect?.(pass2DrawBuf, pass2DrawOff);
+      pass2.end?.();
+      if (didSplitP2) runSwMerge(true);
     }
     return true;
   };

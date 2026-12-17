@@ -133,6 +133,7 @@ export function buildSunBasis64(sunDir) {
     right: [ux, uy, uz],
     up: [vx, vy, vz],
     dir: [lx, ly, lz],
+    forward: [lx, ly, lz],
   };
 }
 
@@ -225,7 +226,7 @@ export function computeVsmClipmapLevels(camPos64, sunDir, rteOrigin64 = [0, 0, 0
     const extentM = baseExtentM * Math.pow(extentRatio, l);
     const pageWorldSize = extentM / pagesPerSide;
     const texelWorldSize = pageWorldSize / pageTexels;
-    const depthRangeM = Math.max(512.0, extentM * 2.5);
+    const depthRangeM = Number.isFinite(opts.depthRangeM) && opts.depthRangeM > 0 ? opts.depthRangeM : Math.max(512.0, extentM * 2.5);
     const zSnapStep = depthRangeM * 0.25;
 
     // Integer page snapping in Float64 => 0.000 px sub-texel drift across camera pan/rotate!
@@ -256,7 +257,9 @@ export function computeVsmClipmapLevels(camPos64, sunDir, rteOrigin64 = [0, 0, 0
       level: l,
       extentM,
       pageWorldSize,
+      pageSizeM: pageWorldSize,
       texelWorldSize,
+      texelSizeM: texelWorldSize,
       depthRangeM,
       pageOriginX,
       pageOriginY,
@@ -272,10 +275,11 @@ export function computeVsmClipmapLevels(camPos64, sunDir, rteOrigin64 = [0, 0, 0
       snapY64,
       snapZ64,
       lightViewProj,
+      viewProj: lightViewProj,
     };
   }
 
-  return { basis, levels };
+  return { basis, sunDir: basis.dir, levels };
 }
 
 /**
@@ -348,7 +352,7 @@ export class VsmPagePool {
    */
   constructor(opts = {}) {
     this.levels = Math.max(1, Math.min(VSM_MAX_LEVELS, opts.levels ?? VSM_DEFAULT_LEVELS));
-    this.isMobile = Boolean(opts.isMobile);
+    this.isMobile = Boolean(opts.isMobile ?? opts.mobile);
     this.pagesPerSide = opts.pagesPerSide ?? VSM_VIRTUAL_PAGES_PER_SIDE;
     this.pageTexels = opts.pageTexels ?? VSM_PAGE_TEXELS;
     this.atlasDim = opts.atlasDim ?? (this.isMobile ? VSM_ATLAS_DIM_MOBILE : VSM_ATLAS_DIM_DESKTOP);
@@ -774,9 +778,25 @@ export class VsmPagePool {
    * @returns {number} Number of backup slots restored & freed
    */
   reconcileDynamicPages(activeDynamicKeysThisFrame = new Set()) {
+    let activeNums = activeDynamicKeysThisFrame;
+    if (activeDynamicKeysThisFrame && typeof activeDynamicKeysThisFrame[Symbol.iterator] === 'function') {
+      let hasString = false;
+      for (const k of activeDynamicKeysThisFrame) { if (typeof k === 'string') { hasString = true; break; } }
+      if (hasString || !(activeDynamicKeysThisFrame instanceof Set)) {
+        activeNums = new Set();
+        for (const k of activeDynamicKeysThisFrame) {
+          if (typeof k === 'number') activeNums.add(k);
+          else if (typeof k === 'string') {
+            const parts = k.split(':');
+            if (parts.length === 3) activeNums.add(this._pageKey(Number(parts[0]) | 0, Number(parts[1]) | 0, Number(parts[2]) | 0));
+            else if (Number.isFinite(Number(k))) activeNums.add(Number(k) | 0);
+          }
+        }
+      }
+    }
     let restored = 0;
     for (const key of Array.from(this._dynamicBackedKeys)) {
-      if (activeDynamicKeysThisFrame.has(key)) continue;
+      if (activeNums.has(key)) continue;
       const slot = this._keyToActive.get(key);
       if (slot === undefined) {
         this._dynamicBackedKeys.delete(key);
@@ -1280,7 +1300,8 @@ export class VirtualShadowMapSystem {
     this.levels = Math.max(1, Math.min(VSM_MAX_LEVELS, opts.levels ?? VSM_DEFAULT_LEVELS));
     this.baseExtentM = Math.max(1, opts.baseExtentM ?? VSM_DEFAULT_BASE_EXTENT_M);
     this.extentRatio = Math.max(2, opts.extentRatio ?? VSM_DEFAULT_EXTENT_RATIO);
-    this.isMobile = Boolean(opts.isMobile);
+    this.depthRangeM = Number.isFinite(opts.depthRangeM) && opts.depthRangeM > 0 ? opts.depthRangeM : null;
+    this.isMobile = Boolean(opts.isMobile ?? opts.mobile);
     this.sunDirtyAngleRad = opts.sunDirtyAngleRad ?? 0.002;
     this.strength = opts.strength ?? 1.0;
     this.normalBias = opts.normalBias ?? 1.75;
@@ -1307,13 +1328,18 @@ export class VirtualShadowMapSystem {
     this.shadowAtlasTex = null;
     this.shadowAtlasView = null;
     this.shadowAtlasLayer0View = null;
-    this.copyScratchTex = null; // 128x128 depth32float staging tile (64 KiB) for WebGPU 1.0 legal atlas copies
+    this.copyScratchTex = null; // 128x128 depth32float staging tile (64 KiB) for WebGPU 1.0 legal depth render-pass blits
+    this.copyScratchLayer0View = null;
+    this.copyScratchArrayView = null;
     this.pageTableTex = null;
     this.pageTableView = null;
     this.uniformBuf = null;
     this.reqBitmaskBuf = null;
     this.clearCfgBuf = null;
     this.dirtyIndicesBuf = null;
+    this.blitUniBuf = null;
+    this._blitUniSlots = 0;
+    this._blitScratch = new Uint32Array(8);
 
     this._pipelinesReady = false;
     this._frameBgl = null;
@@ -1321,6 +1347,8 @@ export class VirtualShadowMapSystem {
     this._markPipe = null;
     this._clearBgl = null;
     this._clearPipe = null;
+    this._blitBgl = null;
+    this._blitPipe = null;
     this._disposed = false;
 
     if (this.device) {
@@ -1351,13 +1379,15 @@ export class VirtualShadowMapSystem {
       arrayLayerCount: 1,
     });
 
-    // Distinct 128x128 depth32float staging tile so copyTextureToTexture NEVER self-copies same subresource
+    // Distinct 128x128 depth32float staging tile for WebGPU 1.0 legal depth render-pass blits (partial copyTextureToTexture on depth is forbidden).
     this.copyScratchTex = dev.createTexture({
       label: 'vsm-copy-scratch-128',
       size: [pt, pt, 1],
       format: 'depth32float',
-      usage: TEX_COPY_SRC | TEX_COPY_DST,
+      usage: TEX_RENDER | TEX_SAMPLED,
     });
+    this.copyScratchLayer0View = this.copyScratchTex.createView({ dimension: '2d', baseArrayLayer: 0, arrayLayerCount: 1 });
+    this.copyScratchArrayView = this.copyScratchTex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: 1 });
 
     // 64x64xlevels r32uint virtual page table (`@binding(20) texture_2d_array<u32>`)
     this.pageTableTex = dev.createTexture({
@@ -1440,6 +1470,23 @@ export class VirtualShadowMapSystem {
         depthCompare: 'always',
       },
     });
+    const STAGE_FRAGMENT = typeof GPUShaderStage !== 'undefined' ? GPUShaderStage.FRAGMENT : 2;
+    this._blitBgl = dev.createBindGroupLayout({
+      label: 'vsm-blit-bgl',
+      entries: [
+        { binding: 0, visibility: STAGE_VERTEX | STAGE_FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+      ],
+    });
+    const blitMod = dev.createShaderModule({ label: 'vsm-blit-static', code: VSM_BLIT_STATIC_WGSL });
+    this._blitPipe = dev.createRenderPipeline({
+      label: 'vsm-blit-static-pipe',
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this._blitBgl] }),
+      vertex: { module: blitMod, entryPoint: 'vs_vsm_blit_static' },
+      fragment: { module: blitMod, entryPoint: 'fs_vsm_blit_static', targets: [] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+    });
     this._pipelinesReady = true;
   }
 
@@ -1464,6 +1511,7 @@ export class VirtualShadowMapSystem {
       levels: this.levels,
       baseExtentM: this.baseExtentM,
       extentRatio: this.extentRatio,
+      depthRangeM: this.depthRangeM,
       pagesPerSide: this.pool.pagesPerSide,
       pageTexels: this.pool.pageTexels,
       prevLevels,
@@ -1696,18 +1744,59 @@ export class VirtualShadowMapSystem {
       clearPass.end();
     }
 
-    // 2. Execute static-backup copy ops via distinct 128x128 staging tile (strict WebGPU 1.0 legal!)
+    // 2. Execute static-backup copy ops via WebGPU 1.0 legal depth render-pass blits (NO partial copyTextureToTexture on depth32float!).
+    const ppsAtlas = this.pool.atlasPagesPerSide;
+    const ensureBlitSlots = (needSlots) => {
+      if (needSlots <= this._blitUniSlots && this.blitUniBuf) return;
+      const slots = Math.max(64, needSlots);
+      this.blitUniBuf?.destroy?.();
+      this.blitUniBuf = this.device.createBuffer({
+        label: 'vsm-blit-uni',
+        size: slots * 256,
+        usage: BUF_UNIFORM | BUF_COPY_DST,
+      });
+      this._blitUniSlots = slots;
+    };
+    let blitSlot = 0;
+    const encodeDepthBlit = (srcView, dstView, srcX, srcY, dstX, dstY, dstPagesPerSide, loadOp, vpRect) => {
+      const off = (blitSlot++) * 256;
+      const b = this._blitScratch;
+      b[0] = srcX >>> 0; b[1] = srcY >>> 0;
+      b[2] = dstX >>> 0; b[3] = dstY >>> 0;
+      b[4] = dstPagesPerSide >>> 0; b[5] = pt >>> 0; b[6] = 0; b[7] = 0;
+      this.queue?.writeBuffer(this.blitUniBuf, off, b);
+      const bg = this.device.createBindGroup({
+        label: 'vsm-blit-bg',
+        layout: this._blitBgl,
+        entries: [
+          { binding: 0, resource: { buffer: this.blitUniBuf, offset: off, size: 32 } },
+          { binding: 1, resource: srcView },
+        ],
+      });
+      const bp = encoder.beginRenderPass({
+        label: 'vsm-blit-depth-page',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: dstView,
+          ...(loadOp === 'clear' ? { depthClearValue: 1.0 } : null),
+          depthLoadOp: loadOp,
+          depthStoreOp: 'store',
+        },
+      });
+      if (vpRect) {
+        bp.setViewport(vpRect[0], vpRect[1], vpRect[2], vpRect[3], 0, 1);
+        bp.setScissorRect(vpRect[0], vpRect[1], vpRect[2], vpRect[3]);
+      }
+      bp.setPipeline(this._blitPipe);
+      bp.setBindGroup(0, bg);
+      bp.draw(6);
+      bp.end();
+    };
     const copyTile = (srcX, srcY, dstX, dstY) => {
-      encoder.copyTextureToTexture(
-        { texture: this.shadowAtlasTex, origin: [srcX * pt, srcY * pt, 0] },
-        { texture: this.copyScratchTex, origin: [0, 0, 0] },
-        [pt, pt, 1],
-      );
-      encoder.copyTextureToTexture(
-        { texture: this.copyScratchTex, origin: [0, 0, 0] },
-        { texture: this.shadowAtlasTex, origin: [dstX * pt, dstY * pt, 0] },
-        [pt, pt, 1],
-      );
+      // Pass A: atlas[srcX, srcY] -> distinct 128x128 copyScratchTex[0, 0]
+      encodeDepthBlit(this.shadowAtlasView, this.copyScratchLayer0View, srcX, srcY, 0, 0, 1, 'clear', null);
+      // Pass B: copyScratchTex[0, 0] -> atlas[dstX, dstY] (viewport/scissor scoped to destination page)
+      encodeDepthBlit(this.copyScratchArrayView, this.shadowAtlasLayer0View, 0, 0, dstX, dstY, ppsAtlas, 'load', [dstX * pt, dstY * pt, pt, pt]);
     };
 
     // Pass static renders first, then backup copies, then dynamic renders
@@ -1744,13 +1833,87 @@ export class VirtualShadowMapSystem {
     };
 
     runRenderBatch('vsm-render-static-pages', staticOps);
-    for (let i = 0; i < copyOps.length; i++) {
-      const op = copyOps[i];
-      copyTile(op.srcPhysX, op.srcPhysY, op.dstPhysX, op.dstPhysY);
+    if (copyOps.length > 0) {
+      ensureBlitSlots(copyOps.length * 2);
+      for (let i = 0; i < copyOps.length; i++) {
+        const op = copyOps[i];
+        copyTile(op.srcPhysX, op.srcPhysY, op.dstPhysX, op.dstPhysY);
+      }
     }
     runRenderBatch('vsm-render-dynamic-pages', dynamicOps);
 
     return ops.length;
+  }
+
+  /**
+   * Invalidate all resident VSM pages overlapping the Float64 world XZ rectangle `[minX..maxX] x [minZ..maxZ]`
+   * (called by `WorldStreamer` when a newly streamed chunk commits geometry).
+   * Returns the number of resident pages invalidated and queued for `renderStatic`.
+   */
+  invalidateWorldRect64(minX, minZ, maxX, maxZ, minY = -256, maxY = 512) {
+    const clip = this.currentClipmap;
+    if (!clip?.levels?.length || !clip.basis) return 0;
+    const { right: r, up: u } = clip.basis;
+    const xs = [minX, maxX], ys = [minY, maxY], zs = [minZ, maxZ];
+    let sunMinX = Infinity, sunMaxX = -Infinity, sunMinY = Infinity, sunMaxY = -Infinity;
+    for (let ix = 0; ix < 2; ix++) {
+      for (let iy = 0; iy < 2; iy++) {
+        for (let iz = 0; iz < 2; iz++) {
+          const px = xs[ix], py = ys[iy], pz = zs[iz];
+          const sx = px * r[0] + py * r[1] + pz * r[2];
+          const sy = px * u[0] + py * u[1] + pz * u[2];
+          if (sx < sunMinX) sunMinX = sx;
+          if (sx > sunMaxX) sunMaxX = sx;
+          if (sy < sunMinY) sunMinY = sy;
+          if (sy > sunMaxY) sunMaxY = sy;
+        }
+      }
+    }
+    const pps = this.pool.pagesPerSide;
+    const mask = pps - 1;
+    let invalidated = 0;
+    for (let l = 0; l < clip.levels.length; l++) {
+      const ld = clip.levels[l];
+      const invExt = 1.0 / ld.extentM;
+      const uMin = (sunMinX - ld.snapX64) * invExt + 0.5;
+      const uMax = (sunMaxX - ld.snapX64) * invExt + 0.5;
+      const vMin = 0.5 - (sunMaxY - ld.snapY64) * invExt;
+      const vMax = 0.5 - (sunMinY - ld.snapY64) * invExt;
+      if (uMax < 0 || uMin > 1 || vMax < 0 || vMin > 1) continue;
+      const vx0 = Math.max(0, Math.min(pps - 1, Math.floor(uMin * pps)));
+      const vx1 = Math.max(0, Math.min(pps - 1, Math.floor(uMax * pps)));
+      const vy0 = Math.max(0, Math.min(pps - 1, Math.floor(vMin * pps)));
+      const vy1 = Math.max(0, Math.min(pps - 1, Math.floor(vMax * pps)));
+      for (let vy = vy0; vy <= vy1; vy++) {
+        const ty = (vy + ld.originModY) & mask;
+        for (let vx = vx0; vx <= vx1; vx++) {
+          const tx = (vx + ld.originModX) & mask;
+          const key = this.pool._pageKey(l, tx, ty);
+          const slot = this.pool._keyToActive.get(key);
+          if (slot === undefined) continue;
+          const meta = this.pool._activeMeta[slot];
+          if (!meta) continue;
+          if (meta.backupIdx >= 0) this.pool._releaseBackupSlot(meta);
+          if (meta.staticRendered || !meta.dirty) {
+            meta.staticRendered = false;
+            meta.dirty = true;
+            const coords = this.pool.physIndexToCoords(meta.physIdx);
+            this.pool.pendingOps.push({
+              op: 'renderStatic',
+              level: l,
+              tx,
+              ty,
+              physIdx: meta.physIdx,
+              ...coords,
+            });
+            this.pool.stats.staticRenders++;
+            this.pool._writeTableEntry(meta);
+            invalidated++;
+          }
+        }
+      }
+    }
+    return invalidated;
   }
 
   getPageTableBytes() {
@@ -1767,6 +1930,7 @@ export class VirtualShadowMapSystem {
     this.reqBitmaskBuf?.destroy?.();
     this.clearCfgBuf?.destroy?.();
     this.dirtyIndicesBuf?.destroy?.();
+    this.blitUniBuf?.destroy?.();
     this.shadowAtlasTex = null;
     this.copyScratchTex = null;
     this.pageTableTex = null;

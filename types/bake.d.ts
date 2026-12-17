@@ -43,13 +43,27 @@ export declare const G4PACK_COMPRESSION: Readonly<{
 export type G4PackCodec = 'none' | 'deflate-raw' | 'gzip';
 
 export interface SnapshotSectionInfo {
-  id: number;
+  /** Runtime section kind id (`G4PACK_SECTION.*`). */
+  kind: number;
   name: string;
   compression: number;
-  byteOffset: number;
-  byteLength: number;
-  rawByteLength: number;
+  /** Byte offset of the section payload within the snapshot buffer. */
+  offset: number;
+  /** Stored (possibly compressed) byte length. */
+  storedBytes: number;
+  /** Uncompressed raw byte length. */
+  rawBytes: number;
   crc32: number;
+  /** Section header flags. */
+  flags: number;
+  /** @deprecated Use `kind`. */
+  id: number;
+  /** @deprecated Use `offset`. */
+  byteOffset: number;
+  /** @deprecated Use `storedBytes`. */
+  byteLength: number;
+  /** @deprecated Use `rawBytes`. */
+  rawByteLength: number;
 }
 
 export interface SnapshotHeaderInfo {
@@ -197,6 +211,7 @@ export interface SerializedOctahedralImpostor {
   hemi: boolean;
   radius: number;
   center: Vec3;
+  format?: 'rgba8unorm' | 'rgba8unorm-srgb';
   albedoAlphaBytes: Uint8Array | null;
   normalDepthBytes: Uint8Array | null;
 }
@@ -238,6 +253,7 @@ export interface OctahedralImpostorAsset {
   readonly hemi: boolean;
   readonly radius: number;
   readonly center: Vec3;
+  readonly format?: 'rgba8unorm' | 'rgba8unorm-srgb';
   readonly captureMode: 'mrt-gpu' | 'cpu-uploaded' | 'cpu' | 'deserialized';
   readonly mrtCalls: number;
   createMaterial(opts?: ImpostorMaterialOptions): ImpostorMaterialDescriptor;

@@ -98,8 +98,9 @@ export function runScatterAndClusterOp(r, enc, eye, w, s, pipes, bg, maxUniformL
 export function finishDirectPathOp(r, { enc, ctx, swapView, activeVis, visCtx, wantCullPass2, keepDepth, hasDirectPostOpq, worldDepth, msaa, viewport, drawCulledMain }) {
   const rt = r._rt, bg = r._bg, pipes = r._pipes;
   let calls = 0;
-  if (wantCullPass2 && rt.dv) {
-    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, r.width, r.height, r._fF[55]);
+  const p2Depth = rt.dDepthV ?? rt.dv;
+  if (wantCullPass2 && p2Depth) {
+    r._culler.dispatchPass2(enc, r._steadyViewProj, p2Depth, r.width, r.height, r._fF[55]);
     const p2 = enc.beginRenderPass({
       label: 'direct-opaque-pass2',
       colorAttachments: [{ view: swapView, loadOp: 'load', storeOp: 'store' }],
@@ -128,7 +129,10 @@ export function finishDirectPathOp(r, { enc, ctx, swapView, activeVis, visCtx, w
   }
   if (hasDirectPostOpq) calls += runStageComputes(r, enc, 'postOpaque', ctx);
   if (worldDepth && depthResolved) r._worldPasses.encodePostDepth(enc, ctx, msaa ? rt.odv : rt.dv);
-  if (!r._aside && keepDepth && (activeVis.length > 0 || depthResolved)) r._hasDepth = !viewport;
+  if (!r._aside && keepDepth && (activeVis.length > 0 || depthResolved)) {
+    r._hasDepth = !viewport;
+    if (!viewport) { r._lastDepthW = r.width; r._lastDepthH = r.height; }
+  }
   return calls;
 }
 
@@ -651,14 +655,14 @@ export function runRtt(r, camera, time, opts = {}, homeOf) {
     const up = camera.up ?? [0, 1, 0];
     const given = camera.fovY ?? camera.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given;
     const aspect = size[0] / size[1], near = camera.near ?? 0.05, far = camera.far ?? 1500;
-    const ox = r._rteActive ? r._rteOrigin[0] : 0, oy = r._rteActive ? r._rteOrigin[1] : 0, oz = r._rteActive ? r._rteOrigin[2] : 0;
-    const eyeRel = [eye[0] - ox, eye[1] - oy, eye[2] - oz];
-    const targetRel = [target[0] - ox, target[1] - oy, target[2] - oz];
-    const view = camera.view ? Float32Array.from(camera.view) : mat4.lookAt(eyeRel, targetRel, up, new Float32Array(16));
+    const hasCallerView = Boolean(camera.view);
+    const view = hasCallerView ? Float32Array.from(camera.view) : mat4.lookAt(eye, target, up, new Float32Array(16));
     const baseProj = camera.projReversedZ ?? camera.proj ?? mat4.perspectiveReversedZ(fov, aspect, near, far, new Float32Array(16), camera.principalOffset ?? null);
-    const obliqueProj = applyObliqueClipPlaneReversedZ(baseProj, view, clipPlane, r._rteActive ? r._rteOrigin : null);
-    const obliqueVp = mat4.multiply(obliqueProj, view, new Float32Array(16));
-    renderCam = { ...renderCam, view, projReversedZ: obliqueProj, viewProjReversedZ: obliqueVp };
+    // Camera-space oblique clip plane is invariant to RTE origin when view & plane share the same frame; let writeFrameOp build view for its chosen origin unless caller passed view.
+    const obliqueProj = applyObliqueClipPlaneReversedZ(baseProj, view, clipPlane, hasCallerView && r._rteActive ? r._rteOrigin : null);
+    renderCam = hasCallerView
+      ? { ...renderCam, view, projReversedZ: obliqueProj, viewProjReversedZ: mat4.multiply(obliqueProj, view, new Float32Array(16)) }
+      : { ...renderCam, projReversedZ: obliqueProj };
   }
 
   // Multi-attachment MRT path (`1..8` attachments, `<= 32` B/sample); single-target path untouched when omitted.
@@ -1398,7 +1402,7 @@ export function snapshotMotionInstancesOp(r, enc, world) {
       const box = { destroy() { try { old.destroy(); } catch { /* gone */ } } };
       r._registerCache?.(box);
       queueMicrotask(() => {
-        const drop = () => { box.destroy(); r._caches?.delete?.(box); };
+        const drop = () => { box.destroy(); r._cacheRegistry?.delete?.(box); };
         const done = r.device?.queue?.onSubmittedWorkDone?.();
         if (done && typeof done.then === 'function') done.then(drop, drop);
         else drop();
@@ -3500,7 +3504,7 @@ export function writeFrameOp(r, cam, time, viewport) {
   const drsH = drsActive ? (r.height >= 2 ? Math.max(2, Math.round(r.height * r._drsScale) & ~1) : 1) : r.height;
   let jx = 0, jy = 0;
   const tu = !viewport ? r._ext?.state?.taau : null;
-  if (tu) { const j = tu.getJitter(r._frame); r._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
+  if (tu) { const j = tu.getJitter(r._frame, drsW, drsH); r._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
   else {
     r._taauJitter = null;
     if (taa) { const k = r._frame & 15; jx = (HALTON_X[k] - 0.5) * (2 / drsW); jy = (HALTON_Y[k] - 0.5) * (2 / drsH); }
@@ -3563,9 +3567,11 @@ export function writeFrameOp(r, cam, time, viewport) {
   if (s.lights.length > MAX_UNIFORM_LIGHTS) updateClusterZBounds(r, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT);
   f.set(sun0, 256); f.set(sun1, 272);
   const xe = r._ext?.state?.xegtao, prevT = r._aside ? time : r._prevTime;
+  // ssaoParams.x: 0 = off, 1 = AO in .r (r8unorm AO-only targets), 2 = AO in .a (rgba16float AO+GI targets) — independent of the GI add gain in .z.
+  const aoOn = (s.ssao || s.ssgi || Boolean(xe)) && smooth, aoInA = xe ? !xe.aoOnly : (s.ssgi || r._rt.sA?.format !== 'r8unorm');
   f.set([
     singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? clamp(wideRadius * 0.002, 0.00015, 0.068), 0.00075, singleCascade ? 1.0 : sharpRadius * 0.3,
-    Number((s.ssao || s.ssgi || Boolean(xe)) && smooth), xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
+    aoOn ? (aoInA ? 2 : 1) : 0, xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
   ], 288);
   f.set(r._prevViewProj, 296);
   const taauUp = Boolean(tu && !tu.disposed && !r._aside);

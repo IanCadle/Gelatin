@@ -14,7 +14,7 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 export const DEFAULT_GPU_LOCK_PATH = path.join(os.tmpdir(), 'gelatin-gpu-mutex.lock');
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const flag = (name) => process.argv.includes(name);
-export const option = (name, fallback) => { const i = process.argv.indexOf(name); return i < 0 ? fallback : process.argv[i + 1]; };
+export const option = (name, fallback) => { const i = process.argv.indexOf(name); return i < 0 || process.argv[i + 1] === undefined ? fallback : process.argv[i + 1]; };
 
 // ---------------------------------------------------------------------------
 // Cross-process GPU mutex lock (prevents Windows GPU driver starvation / TDR 0x133)
@@ -57,6 +57,11 @@ function installSignalHooks() {
   }
 }
 
+// Windows reports a file another process is opening, closing or deleting as EPERM/EBUSY/EACCES; those pass.
+const TRANSIENT_FS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const isTransient = (e) => TRANSIENT_FS.has(e?.code);
+
+/** `null` when there is no lockfile, `undefined` while another process holds it open on Windows. */
 function readLockInfo(lockPath) {
   try {
     const stat = fs.statSync(lockPath);
@@ -68,26 +73,54 @@ function readLockInfo(lockPath) {
     return { stat, raw, parsed };
   } catch (e) {
     if (e?.code === 'ENOENT') return null;
+    if (isTransient(e)) return undefined;
     throw e;
   }
 }
 
-function reclaimStaleLock(lockPath) {
-  const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}`;
+const RECLAIM_STALE_MS = 10_000;
+
+/**
+ * Removes the lockfile only if it is still exactly the stale one that was inspected (same bytes and mtime).
+ * Reclaimers take a second `wx` lock first, so two waiters can never both remove a lock and both "hold" the GPU.
+ */
+function reclaimStaleLock(lockPath, inspected) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  let fd;
   try {
-    fs.renameSync(lockPath, stalePath);
-    try { fs.unlinkSync(stalePath); } catch { /* another cleaner or OS already removed the moved file */ }
+    fd = fs.openSync(reclaimPath, 'wx');
+  } catch (e) {
+    if (e?.code === 'EEXIST') {
+      // A reclaimer that died mid-reclaim must not block everyone for ever.
+      try {
+        if (Date.now() - fs.statSync(reclaimPath).mtimeMs > RECLAIM_STALE_MS) fs.unlinkSync(reclaimPath);
+      } catch { /* the other reclaimer finished meanwhile */ }
+      return false;
+    }
+    if (isTransient(e)) return false;
+    throw e;
+  }
+  try {
+    try { fs.writeSync(fd, String(process.pid), 0, 'utf8'); } finally { fs.closeSync(fd); }
+    const current = readLockInfo(lockPath);
+    if (current === null) return true;
+    if (current === undefined || current.raw !== inspected.raw || current.stat.mtimeMs !== inspected.stat.mtimeMs) return false;
+    fs.unlinkSync(lockPath);
     return true;
   } catch (e) {
     if (e?.code === 'ENOENT') return true;
-    // On Windows rename can occasionally hit EPERM/EBUSY right as a dead process handle closes; fall back to unlink.
-    try { fs.unlinkSync(lockPath); return true; } catch { /* raced with another waiter or holder */ return false; }
+    if (isTransient(e)) return false;
+    throw e;
+  } finally {
+    try { fs.unlinkSync(reclaimPath); } catch { /* already gone */ }
   }
 }
 
 /**
  * Acquires a cross-process filesystem mutex using atomic `wx` lockfile creation,
  * with stale-PID detection and automatic cleanup on exit/SIGINT/SIGTERM.
+ * The holder touches the lockfile every `staleMs / 4` (at most every minute), so a live holder is never stolen;
+ * only a dead PID, or a lockfile left untouched for `staleMs` (a hung or remote holder), is reclaimed.
  */
 export async function acquireGpuLock({
   lockPath = process.env.GELATIN_GPU_LOCK_PATH || DEFAULT_GPU_LOCK_PATH,
@@ -99,10 +132,26 @@ export async function acquireGpuLock({
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const deadline = Date.now() + timeoutMs;
+  const wait = async () => {
+    const jitter = pollMs > 10 ? Math.floor(Math.random() * Math.min(25, pollMs)) : 0;
+    await sleep(pollMs + jitter);
+  };
+  const timedOut = (holder) => new Error(`Timed out after ${timeoutMs} ms waiting for GPU lock (${lockPath}; held by ${holder}).`);
 
   while (true) {
+    let fd;
     try {
-      const fd = fs.openSync(lockPath, 'wx');
+      fd = fs.openSync(lockPath, 'wx');
+    } catch (e) {
+      if (e?.code !== 'EEXIST' && !isTransient(e)) throw e;
+      if (isTransient(e)) {
+        if (Date.now() >= deadline) throw timedOut('a lockfile that stays busy');
+        await wait();
+        continue;
+      }
+    }
+
+    if (fd !== undefined) {
       const createdAt = Date.now();
       const payload = JSON.stringify({
         pid: process.pid,
@@ -120,6 +169,14 @@ export async function acquireGpuLock({
       }
 
       let released = false;
+      const heartbeat = setInterval(() => {
+        try {
+          if (readLockInfo(lockPath)?.parsed?.token !== token) return;
+          const t = new Date();
+          fs.utimesSync(lockPath, t, t);
+        } catch { /* a missed beat is retried on the next tick */ }
+      }, Math.max(50, Math.min(60_000, Math.floor(staleMs / 4))));
+      heartbeat.unref?.();
       const handle = {
         lockPath,
         pid: process.pid,
@@ -130,39 +187,46 @@ export async function acquireGpuLock({
         release() {
           if (released) return;
           released = true;
+          clearInterval(heartbeat);
           activeLocks.delete(handle);
-          const current = readLockInfo(lockPath);
-          if (current?.parsed?.token === token) {
-            try { fs.unlinkSync(lockPath); } catch { /* lock already removed */ }
+          // A busy read on Windows is retried briefly, so the lock is not left behind for staleMs.
+          for (let attempt = 0; attempt < 50; attempt++) {
+            const current = readLockInfo(lockPath);
+            if (current === undefined) continue;
+            if (current?.parsed?.token === token) {
+              try { fs.unlinkSync(lockPath); } catch (e) { if (isTransient(e)) continue; }
+            }
+            break;
           }
         },
       };
       activeLocks.add(handle);
       installSignalHooks();
       return handle;
-    } catch (e) {
-      if (e?.code !== 'EEXIST') throw e;
     }
 
     const existing = readLockInfo(lockPath);
-    if (!existing) continue;
+    if (existing === null) continue;
 
     const now = Date.now();
-    const { stat, parsed } = existing;
-    const pidDead = parsed && Number.isInteger(parsed.pid) && !isPidAlive(parsed.pid);
-    const expired = parsed && Number.isFinite(parsed.createdAt) && (now - parsed.createdAt > staleMs);
-    const corruptAndOld = !parsed && (now - stat.mtimeMs > 2000);
+    if (existing !== undefined) {
+      const { stat, parsed } = existing;
+      // A PID only means something on the host that wrote it.
+      const pidDead = parsed && Number.isInteger(parsed.pid) && (parsed.host ?? os.hostname()) === os.hostname() && !isPidAlive(parsed.pid);
+      const untouched = now - stat.mtimeMs > staleMs;
+      const corruptAndOld = !parsed && (now - stat.mtimeMs > 2000);
 
-    if (pidDead || expired || corruptAndOld) {
-      if (reclaimStaleLock(lockPath)) continue;
-    }
+      if (pidDead || untouched || corruptAndOld) {
+        if (reclaimStaleLock(lockPath, existing)) continue;
+      }
 
-    if (now >= deadline) {
-      const holder = parsed ? `pid=${parsed.pid} label=${parsed.label ?? '?'} since=${new Date(parsed.createdAt).toISOString()}` : 'unreadable lockfile';
-      throw new Error(`Timed out after ${timeoutMs} ms waiting for GPU lock (${lockPath}; held by ${holder}).`);
+      if (now >= deadline) {
+        throw timedOut(parsed ? `pid=${parsed.pid} label=${parsed.label ?? '?'} since=${new Date(parsed.createdAt).toISOString()}` : 'unreadable lockfile');
+      }
+    } else if (now >= deadline) {
+      throw timedOut('a lockfile that stays busy');
     }
-    const jitter = pollMs > 10 ? Math.floor(Math.random() * Math.min(25, pollMs)) : 0;
-    await sleep(pollMs + jitter);
+    await wait();
   }
 }
 
@@ -234,7 +298,7 @@ function findChrome() {
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
   ];
-  const found = names.find((p) => p && fs.existsSync(p));
+  const found = names.find((p) => p && fs.statSync(p, { throwIfNoEntry: false })?.isFile());
   if (!found) throw new Error('Chrome was not found. Set GELATIN_CHROME to its path.');
   return found;
 }
@@ -288,6 +352,7 @@ export async function openChrome({
   const ownsUserDir = !userDataDir;
   let userDir = userDataDir;
   let proc = null;
+  let spawnError = null;
   let ws = null;
   let closed = false;
 
@@ -310,15 +375,19 @@ export async function openChrome({
       ...extraArgs,
       'about:blank',
     ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    proc.once('error', (e) => { spawnError = e; activeProcs.delete(proc); });
     activeProcs.add(proc);
     installSignalHooks();
   } catch (e) {
+    if (ownsUserDir && userDir) {
+      try { fs.rmSync(userDir, { recursive: true, force: true }); } catch { /* temp cleanup best-effort */ }
+    }
     lock?.release();
     throw e;
   }
 
   let stderr = '';
-  proc.stderr.on('data', (c) => { stderr = (stderr + c).slice(-1200); });
+  proc.stderr?.on('data', (c) => { stderr = (stderr + c).slice(-1200); });
   proc.on('exit', () => { activeProcs.delete(proc); });
 
   let id = 0, sessionId;
@@ -349,6 +418,7 @@ export async function openChrome({
   try {
     let address;
     for (const end = Date.now() + 30000; !address;) {
+      if (spawnError) throw new Error(`Chrome failed to start: ${spawnError.message}`, { cause: spawnError });
       let written = '';
       try { written = fs.readFileSync(path.join(userDir, 'DevToolsActivePort'), 'utf8'); } catch { /* not there yet, or Chrome is still writing it */ }
       const m = /^(\d+)\r?\n(\/devtools\/browser\/[\w-]+)\s*$/.exec(written);

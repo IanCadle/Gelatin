@@ -134,20 +134,18 @@ export function moveEntry(entry, change, out = new Float32Array(16)) {
   return out;
 }
 
-// O(1) WeakMap lookup cache for createScene() and plain scenes; auto-resyncs on direct array mutation.
+// O(1) WeakMap lookup cache for createScene() and plain scenes; auto-resyncs on in-place array edits or renames.
 const SCENE_INDICES = /* @__PURE__ */ new WeakMap();
-function syncList(scene, slot, arr) {
-  let slots = SCENE_INDICES.get(scene);
-  if (!slots) SCENE_INDICES.set(scene, slots = []);
-  const ok = Array.isArray(arr), len = ok ? arr.length : 0, first = ok ? arr[0] : 0, last = ok ? arr[len - 1] : 0;
-  const cached = slots[slot];
-  if (cached && cached.arr === arr && cached.len === len && cached.first === first && cached.last === last) return cached;
+function buildListCache(arr) {
+  const ok = Array.isArray(arr), len = ok ? arr.length : 0;
   const by = new Map();
+  const idx = new Map();
   if (ok) {
     for (let i = 0; i < len; i++) {
       const item = arr[i];
       if (!item) continue;
       by.set(item, item);
+      idx.set(item, i);
       if (typeof item.id === 'string' && !by.has(item.id)) by.set(item.id, item);
       if (typeof item.pickId === 'number' && !by.has(item.pickId)) by.set(item.pickId, item);
     }
@@ -156,24 +154,56 @@ function syncList(scene, slot, arr) {
       if (typeof item?.name === 'string' && !by.has(item.name)) by.set(item.name, item);
     }
   }
-  return (slots[slot] = { arr, len, first, last, by });
+  return { arr, len, first: ok ? arr[0] : 0, last: ok ? arr[len - 1] : 0, by, idx };
+}
+function lookupList(scene, slot, arr, ref) {
+  let slots = SCENE_INDICES.get(scene);
+  if (!slots) SCENE_INDICES.set(scene, slots = []);
+  const ok = Array.isArray(arr), len = ok ? arr.length : 0, first = ok ? arr[0] : 0, last = ok ? arr[len - 1] : 0;
+  let cached = slots[slot];
+  let fresh = false;
+  if (!cached || cached.arr !== arr || cached.len !== len || cached.first !== first || cached.last !== last) {
+    cached = slots[slot] = buildListCache(arr);
+    fresh = true;
+  }
+  const hit = cached.by.get(ref);
+  if (hit !== undefined) {
+    if (fresh) return hit;
+    const at = cached.idx.get(hit);
+    const refOk = ref === hit || (typeof ref === 'string' ? (hit.id === ref || hit.name === ref) : (typeof ref === 'number' && hit.pickId === ref));
+    if (at !== undefined && arr[at] === hit && refOk) return hit;
+    cached = slots[slot] = buildListCache(arr);
+    return cached.by.get(ref) ?? null;
+  }
+  if (!fresh && ok && len > 0) {
+    // Check for in-place replacement or rename without allocating a Map on genuine misses.
+    for (let i = 0; i < len; i++) {
+      const item = arr[i];
+      if (!item) continue;
+      if (item === ref || item.id === ref || item.pickId === ref || item.name === ref) {
+        cached = slots[slot] = buildListCache(arr);
+        return cached.by.get(ref) ?? null;
+      }
+    }
+  }
+  return null;
 }
 
 export function findObject(scene, ref) {
   if (!scene || typeof scene !== 'object') return null;
-  return syncList(scene, 0, scene.objects).by.get(ref) ?? null;
+  return lookupList(scene, 0, scene.objects, ref);
 }
 
 export function findMaterial(scene, ref) {
   if (typeof ref === 'number') return scene?.materials?.[ref] ?? null;
   if (!scene || typeof scene !== 'object') return null;
   if (typeof ref === 'string') {
-    const obj = syncList(scene, 0, scene.objects).by.get(ref);
+    const obj = lookupList(scene, 0, scene.objects, ref);
     if (obj?.id === ref) return wornMaterial(scene, obj);
-    const scatter = syncList(scene, 1, scene.scatterLayers).by.get(ref);
+    const scatter = lookupList(scene, 1, scene.scatterLayers, ref);
     if (scatter?.id === ref) return wornMaterial(scene, scatter);
   }
-  return syncList(scene, 2, scene.materials).by.get(ref) ?? null;
+  return lookupList(scene, 2, scene.materials, ref);
 }
 
 /**

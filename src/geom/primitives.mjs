@@ -69,7 +69,13 @@ function parseOmitFaces(fn, omitFaces) {
 
 const PRIM_OPTS = new Set(['uvMode', 'computeDerivatives']);
 const BEVEL_BOX_OPTS = new Set(['omitFaces', 'uvMode', 'computeDerivatives']);
-const PANEL_OPTS = new Set(['segX', 'segY', 'thickness', 'omitFaces', 'uvMode', 'computeDerivatives']);
+const PANEL_OPTS = new Set(['segX', 'segY', 'thickness', 'omitFaces', 'uvMode', 'computeDerivatives', 'facing', 'doubleSided']);
+// Proper rotations taking the panel's +z front to each facing (row-major 3x3).
+const PANEL_FACING = {
+  '+z': null, '-z': [-1, 0, 0, 0, 1, 0, 0, 0, -1],
+  '+x': [0, 0, 1, 0, 1, 0, -1, 0, 0], '-x': [0, 0, -1, 0, 1, 0, 1, 0, 0],
+  '+y': [1, 0, 0, 0, 0, 1, 0, -1, 0], '-y': [1, 0, 0, 0, 0, -1, 0, 1, 0],
+};
 const GRID_OPTS = new Set(['wrapU', 'wrapV', 'uvMode', 'computeDerivatives']);
 const UV_CHOICES = { uvMode: ['unit', 'metric'] };
 
@@ -388,6 +394,17 @@ export function cylinder(rTop = 0.5, rBot = 0.5, h = 1, segs = 32, bevel = 0, op
   const maxBevel = Math.min(halfH * 0.45, Math.max(rTop, rBot) * 0.45);
   const b = Math.min(Math.max(0, bevel), maxBevel);
   const beveled = b > 1e-6 && rBot > b && rTop > b;
+  if (bevel > 1e-6) {
+    if (!beveled) {
+      warnOnce(
+        `cylinder: bevel (${bevel}) dropped because both rTop (${rTop}) and rBot (${rBot}) must exceed the bevel radius.`,
+      );
+    } else if (b + 1e-9 < bevel) {
+      warnOnce(
+        `cylinder: bevel (${bevel}) clamped to ${b.toFixed(4)} to fit within cylinder dimensions.`,
+      );
+    }
+  }
 
   const positions = [];
   const normals = [];
@@ -588,8 +605,8 @@ export function plane(w = 1, d = 1, segX = 1, segZ = 1, opts) {
 export function panel(width = 1, height = 1, opts = {}) {
   assertPosNum(width, 'width', 'panel(width, height, opts)');
   assertPosNum(height, 'height', 'panel(width, height, opts)');
-  validateOpts('panel', opts, PANEL_OPTS, UV_CHOICES);
-  const { segX = 1, segY = 1, thickness = 0, omitFaces = null, uvMode = 'unit', computeDerivatives = false } = opts ?? {};
+  validateOpts('panel', opts, PANEL_OPTS, { ...UV_CHOICES, facing: Object.keys(PANEL_FACING) });
+  const { segX = 1, segY = 1, thickness = 0, omitFaces = null, uvMode = 'unit', computeDerivatives = false, facing = '+z', doubleSided = false } = opts ?? {};
   assertPosNum(segX, 'segX', 'panel');
   assertPosNum(segY, 'segY', 'panel');
   assertNonNegNum(thickness, 'thickness', 'panel');
@@ -649,6 +666,21 @@ export function panel(width = 1, height = 1, opts = {}) {
     addGridFace('-y', [1, 0, 0], [0, 0, 1], [0, -1, 0], hw, ht, hh, sx, 1);
     addGridFace('+x', [0, 0, -1], [0, 1, 0], [1, 0, 0], ht, hh, hw, 1, sy);
     addGridFace('-x', [0, 0, 1], [0, 1, 0], [-1, 0, 0], ht, hh, hw, 1, sy);
+  } else if (doubleSided) {
+    // Back face at the same plane, wound the other way, so the sheet is visible from both sides.
+    addGridFace('-z', [-1, 0, 0], [0, 1, 0], [0, 0, -1], hw, hh, 0, sx, sy);
+  }
+
+  const rot = PANEL_FACING[facing];
+  if (rot) {
+    for (const list of [positions, normals]) {
+      for (let o = 0; o < list.length; o += 3) {
+        const x = list[o], y = list[o + 1], z = list[o + 2];
+        list[o] = rot[0] * x + rot[1] * y + rot[2] * z;
+        list[o + 1] = rot[3] * x + rot[4] * y + rot[5] * z;
+        list[o + 2] = rot[6] * x + rot[7] * y + rot[8] * z;
+      }
+    }
   }
 
   return packPrim(positions, normals, uvs, attrs, indices, computeDerivatives);
@@ -658,7 +690,7 @@ export function panel(width = 1, height = 1, opts = {}) {
  * Parametric surface grid evaluating `fn(u, v) => [x, y, z]` over `u, v in [0, 1]`,
  * with optional seam wrapping (`wrapU`, `wrapV`) and `uvMode: 'metric'` arc-length UVs.
  */
-export function grid(uSegs = 16, vSegs = 16, fn, opts = {}) {
+export function grid(uSegs = 16, vSegs = 16, fn = (u, v) => [u - 0.5, 0, 0.5 - v], opts = {}) {
   assertPosNum(uSegs, 'uSegs', 'grid(uSegs, vSegs, fn, opts)');
   assertPosNum(vSegs, 'vSegs', 'grid(uSegs, vSegs, fn, opts)');
   if (typeof fn !== 'function') {

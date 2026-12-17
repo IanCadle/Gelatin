@@ -6,6 +6,8 @@ import { SHADOW_WGSL, SHADOW_OPAQUE_WGSL, SKY_WGSL, PBR_MESH_WGSL, PBR_DIRECT_ME
 
 const HDRI_TRAIT_BIT = traitBits({ HDRI: true }), KHR_EXT_BIT = traitBits({ KHR_EXT: true }), CLIP_TRAIT_BIT = traitBits({ CLIP: true }), LIGHTMAP_BIT = traitBits({ LIGHTMAP: true }), LIGHT_EXT_BIT = traitBits({ LIGHT_EXT: true });
 const TRIM_FS_RE = /^fs_(pbr|sky|meshlet|glass|wboit_accum|shadow_catcher)/;
+/** Integer pipeline-key span per shader name (`2^26`): `_key()` packs and `_evictFieldKey()` unpacks with this one constant. */
+export const KEY_SPAN = 67108864;
 const trimDesc = (desc, eff) => ({
   ...desc,
   ...(/^vs_pbr/.test(desc.vertex?.entryPoint) ? { vertex: { ...desc.vertex, constants: { G4_KHR_EXT: (eff & KHR_EXT_BIT) ? 1 : 0 } } } : null),
@@ -288,7 +290,7 @@ export class Pipelines {
     if (id === undefined) { id = this._nextId++; this._nameIds.set(name, id); }
     const isLean = this._isLeanCandidate(name, traits);
     const eff = this._effTraits(name, traits);
-    return id * 67108864 + (this._sunVisActive ? 33554432 : 0) + (eff < 0 ? 33554431 : ((eff & 0x1fffff) | ((this.simpleFlags & 7) << 21) | (isLean ? 16777216 : 0)));
+    return id * KEY_SPAN + (this._sunVisActive ? 33554432 : 0) + (eff < 0 ? 33554431 : ((eff & 0x1fffff) | ((this.simpleFlags & 7) << 21) | (isLean ? 16777216 : 0)));
   }
 
   hasKnownName(k) { return k in this.described || POST_RE.test(k) || TRANS_RE.test(k) || EXTRA_RE.test(k) || this.ownerOf.has(k); }
@@ -529,7 +531,7 @@ export class Pipelines {
     for (const vk of entry?.variantKeys ?? []) {
       delete this.described[vk]; this.ready.delete(vk); this.ownerOf.delete(vk); this._lastTrimmed.delete(vk);
       const nid = this._nameIds.get(vk);
-      if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * 33554432 && sk < (nid + 1) * 33554432) this.small.delete(sk);
+      if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * KEY_SPAN && sk < (nid + 1) * KEY_SPAN) this.small.delete(sk);
     }
   }
   evictFieldExtPipelines() {

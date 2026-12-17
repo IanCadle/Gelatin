@@ -1,7 +1,7 @@
 // Substepped XPBD cloth drape (Macklin et al., SCA 2019 — stiffness independent of iteration count)
 // and build-time rigid prop settling (`dropToRest`) over TrimeshBVH, SpatialWorld, Heightfield, Scene, or analytic colliders.
 
-import { clamp, computeBounds, entryTransform, eulerToQuat, mat4, quatNormalize, quatToEuler } from '../core/index.mjs';
+import { clamp, computeBounds, entryTransform, eulerToQuat, mat4, quatNormalize, quatToEuler, warnUnknownKeys } from '../core/index.mjs';
 import { buildTrimeshBVH, closestPoint } from './bvh.mjs';
 import { checkNumber, checkVector, idSet } from './checks.mjs';
 import { abs, hypot, max, min, quatToAxes, sqrt, toLocal, toWorld } from './math.mjs';
@@ -327,6 +327,23 @@ function computeSmoothNormals(positions, indices) {
   return normals;
 }
 
+const DRAPE_CLOTH_KEYS = [
+  'steps', 'duration', 'dt', 'substeps', 'iterations', 'gravity', 'wind', 'damping',
+  'stretchCompliance', 'bendCompliance', 'friction', 'thickness', 'density', 'pins',
+  'settleSpeed', 'settleThreshold', 'minSteps', 'inPlace', 'groundY',
+];
+const DROP_TO_REST_KEYS = [
+  'pos', 'rot', 'quat', 'scale', 'gravity', 'dt', 'maxSteps', 'maxSeconds', 'iterations',
+  'friction', 'restitution', 'linearDamping', 'angularDamping', 'settleVel', 'settleAngVel',
+  'skin', 'allowRotation', 'ignore', 'groundY',
+];
+
+function readGravity(raw, who) {
+  if (raw === undefined) return [0, -9.81, 0];
+  if (typeof raw === 'number') return [0, checkNumber(raw, who, 'gravity'), 0];
+  return checkVector(raw, who, 'gravity');
+}
+
 /**
  * Substepped XPBD cloth simulation (Macklin et al., SCA 2019).
  * Compliance `alpha` is scaled by `1 / h^2`, making material stiffness independent of iteration count.
@@ -349,7 +366,8 @@ export function drapeCloth(mesh, colliders = [], opts = {}) {
     throw new RangeError(`${who}: mesh needs at least 3 vertices and 1 triangle.`);
   }
 
-  const gravity = checkVector(opts.gravity ?? [0, -9.81, 0], who, 'gravity');
+  warnUnknownKeys(opts, DRAPE_CLOTH_KEYS, who);
+  const gravity = readGravity(opts.gravity, who);
   const wind = opts.wind ? checkVector(opts.wind, who, 'wind') : null;
   const dt = opts.dt != null ? checkNumber(opts.dt, who, 'dt', 1e-4) : 1 / 60;
   const steps = opts.steps != null
@@ -365,7 +383,11 @@ export function drapeCloth(mesh, colliders = [], opts = {}) {
   const thickness = opts.thickness != null ? checkNumber(opts.thickness, who, 'thickness', 0) : 0.008;
   const friction = clamp(opts.friction != null ? checkNumber(opts.friction, who, 'friction', 0) : 0.45, 0, 1);
   const density = opts.density != null ? checkNumber(opts.density, who, 'density', 1e-4) : 0.35;
-  const settleSpeed = opts.settleSpeed != null ? checkNumber(opts.settleSpeed, who, 'settleSpeed', 0) : 5e-3;
+  const settleSpeed = opts.settleSpeed != null
+    ? checkNumber(opts.settleSpeed, who, 'settleSpeed', 0)
+    : opts.settleThreshold != null
+      ? checkNumber(opts.settleThreshold, who, 'settleThreshold', 0)
+      : 5e-3;
   const minSteps = Math.min(steps, Math.max(1, Math.round(opts.minSteps ?? Math.min(12, steps))));
 
   const pos = opts.inPlace && mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(srcPos);
@@ -662,14 +684,20 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
     q = [0, 0, 0, 1];
   }
 
-  const gravity = checkVector(opts.gravity ?? [0, -9.81, 0], who, 'gravity');
+  warnUnknownKeys(opts, DROP_TO_REST_KEYS, who);
+  const gravity = readGravity(opts.gravity, who);
   const dt = opts.dt != null ? checkNumber(opts.dt, who, 'dt', 1e-4) : 1 / 120;
   const maxSeconds = opts.maxSeconds != null ? checkNumber(opts.maxSeconds, who, 'maxSeconds', dt) : 4.0;
-  const maxSteps = Math.max(1, Math.round(maxSeconds / dt));
+  const maxSteps = opts.maxSteps != null
+    ? Math.max(1, Math.round(checkNumber(opts.maxSteps, who, 'maxSteps', 1)))
+    : Math.max(1, Math.round(maxSeconds / dt));
+  const iterations = opts.iterations != null ? Math.max(1, Math.round(checkNumber(opts.iterations, who, 'iterations', 1))) : 8;
   const linearDamping = opts.linearDamping != null ? checkNumber(opts.linearDamping, who, 'linearDamping', 0) : 2.5;
   const angularDamping = opts.angularDamping != null ? checkNumber(opts.angularDamping, who, 'angularDamping', 0) : 6.0;
   const friction = clamp(opts.friction != null ? checkNumber(opts.friction, who, 'friction', 0) : 0.75, 0, 1);
   const restitution = clamp(opts.restitution != null ? checkNumber(opts.restitution, who, 'restitution', 0) : 0.05, 0, 1);
+  const settleVel = opts.settleVel != null ? checkNumber(opts.settleVel, who, 'settleVel', 0) : 0.015;
+  const settleAngVel = opts.settleAngVel != null ? checkNumber(opts.settleAngVel, who, 'settleAngVel', 0) : 0.04;
   const skin = opts.skin != null ? checkNumber(opts.skin, who, 'skin', 0) : 0.002;
   const allowRotation = opts.allowRotation !== false;
   const ignoreSet = idSet(opts.ignore);
@@ -789,7 +817,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
       // Catto sequential impulse with accumulated normal impulse clamping & alternating sweep order
       // (eliminates corner-to-corner asymmetry and micro-bounce on flat multi-point supports).
       const accN = new Float64Array(contactCount);
-      for (let pass = 0; pass < 8; pass++) {
+      for (let pass = 0; pass < iterations; pass++) {
         const rev = (pass & 1) === 1;
         for (let k = 0; k < contactCount; k++) {
           const ci = rev ? contactCount - 1 - k : k;
@@ -892,7 +920,7 @@ export function dropToRest(meshOrBox, worldOrBvh, opts = {}) {
 
     const linSp = hypot(vx, vy, vz);
     const angSp = hypot(wx, wy, wz);
-    if (contactCount > 0 && linSp < 0.015 && angSp < 0.04) {
+    if (contactCount > 0 && linSp < settleVel && angSp < settleAngVel) {
       calmStreak++;
       if (calmStreak >= 12) {
         settled = true;

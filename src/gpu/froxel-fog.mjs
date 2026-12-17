@@ -71,16 +71,25 @@ fn noise3(p: vec3f) -> f32 {
   return mix(mix(n00, n10, u.y), mix(n01, n11, u.y), u.z);
 }
 
-fn froxelWorldPos(uv: vec2f, linZ: f32, n: f32, f: f32) -> vec3f {
+fn froxelRayDir(uv: vec2f) -> vec3f {
   let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
   let nearH = u_fx.invViewProj * vec4f(ndc, 1.0, 1.0);
   let farH = u_fx.invViewProj * vec4f(ndc, 0.001, 1.0);
-  let pNear = nearH.xyz / max(nearH.w, 1e-6);
-  let pFar = farH.xyz / max(farH.w, 1e-6);
-  let rayDir = normalize(pFar - pNear);
-  let camFwd = normalize(pFar - u_fx.camPosTime.xyz);
-  let rayT = linZ / max(dot(rayDir, camFwd), 0.15);
-  return u_fx.camPosTime.xyz + rayDir * clamp(rayT, n, f * 1.5);
+  return normalize(farH.xyz / max(farH.w, 1e-6) - nearH.xyz / max(nearH.w, 1e-6));
+}
+
+fn froxelCamFwd() -> vec3f {
+  let nearH = u_fx.invViewProj * vec4f(0.0, 0.0, 1.0, 1.0);
+  let farH = u_fx.invViewProj * vec4f(0.0, 0.0, 0.001, 1.0);
+  return normalize(farH.xyz / max(farH.w, 1e-6) - nearH.xyz / max(nearH.w, 1e-6));
+}
+
+fn froxelWorldPos(uv: vec2f, linZ: f32, n: f32, f: f32) -> vec3f {
+  let rayDir = froxelRayDir(uv);
+  let camFwd = froxelCamFwd();
+  let cosTheta = max(dot(rayDir, camFwd), 0.15);
+  let rayT = linZ / cosTheta;
+  return u_fx.camPosTime.xyz + rayDir * clamp(rayT, n, f / cosTheta);
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -150,6 +159,17 @@ fn sliceEdgeZ(s: u32, depthF: f32, n: f32, f: f32) -> f32 {
   return n * pow(f / max(n, 1e-4), f32(s) / max(depthF, 1.0));
 }
 
+fn froxelInvCos(uv: vec2f) -> f32 {
+  let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let nH = u_fx.invViewProj * vec4f(ndc, 1.0, 1.0);
+  let fH = u_fx.invViewProj * vec4f(ndc, 0.001, 1.0);
+  let rayDir = normalize(fH.xyz / max(fH.w, 1e-6) - nH.xyz / max(nH.w, 1e-6));
+  let cnH = u_fx.invViewProj * vec4f(0.0, 0.0, 1.0, 1.0);
+  let cfH = u_fx.invViewProj * vec4f(0.0, 0.0, 0.001, 1.0);
+  let camFwd = normalize(cfH.xyz / max(cfH.w, 1e-6) - cnH.xyz / max(cnH.w, 1e-6));
+  return 1.0 / max(dot(rayDir, camFwd), 0.15);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_froxel_integrate(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= u_fx.gridDims.x || gid.y >= u_fx.gridDims.y) { return; }
@@ -158,6 +178,9 @@ fn cs_froxel_integrate(@builtin(global_invocation_id) gid: vec3u) {
   let depthF = f32(depthN);
   let n = max(u_fx.nearMaxFalloffG.x, 0.01);
   let maxDist = max(u_fx.nearMaxFalloffG.y, n + 1.0);
+  let uv = (vec2f(gid.xy) + 0.5) / vec2f(u_fx.gridDims.xy);
+  // Physical ray distance per view-Z slice scales by 1/cos(theta) off-axis.
+  let invCos = froxelInvCos(uv);
 
   var accumScat = vec3f(0.0);
   var accumTrans: f32 = 1.0;
@@ -169,7 +192,7 @@ fn cs_froxel_integrate(@builtin(global_invocation_id) gid: vec3u) {
 
     let z0 = sliceEdgeZ(z, depthF, n, maxDist);
     let z1 = sliceEdgeZ(z + 1u, depthF, n, maxDist);
-    let stepLen = max(z1 - z0, 1e-4);
+    let stepLen = max((z1 - z0) * invCos, 1e-4);
 
     let sliceTrans = exp(-sigmaT * stepLen);
     let sliceScat = select(inScat * stepLen, (inScat - inScat * sliceTrans) / sigmaT, sigmaT > 1e-5);

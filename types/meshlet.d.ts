@@ -5,9 +5,12 @@
  * procedural high-poly meshlet benchmark generator, and baseline WebGPU 1.0 indirect-draw runtime.
  */
 
-import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3 } from './core.js';
+import type { ColorInput, MaterialInput, MeshData, TransformInput, Vec3, Vec3Input } from './core.js';
 import type { GpuLoadError, RenderCameraInput, RenderMaterialInput, VisBufferProvider, WebGpuCinemaRenderer } from './gpu.js';
 import type { ViewerHandle } from './viewer.js';
+import type {
+  GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUCommandEncoder, GPUComputePassEncoder, GPURenderPassEncoder, GPURenderPipeline,
+} from './webgpu.js';
 import type { SwVisRasterizer, OutOfCoreDagStreamer } from './world.js';
 export type { SwVisRasterizer, OutOfCoreDagStreamer };
 
@@ -51,11 +54,15 @@ export interface QuantizedMeshletBuffers {
 
 export interface MeshletBlasProxy {
   readonly positions: Float32Array;
+  readonly normals: Float32Array;
+  readonly uvs: Float32Array;
   readonly indices: Uint32Array;
   readonly triangleCount: number;
   readonly vertexCount: number;
   readonly lodLevel: number;
+  readonly ratio: number;
   readonly reductionRatio: number;
+  readonly targetTris: number;
 }
 
 export interface DagPageStreamer {
@@ -252,8 +259,10 @@ export interface MeshletAttachOptions {
   enableStats?: boolean;
   hiZMinClusters?: number;
   bvhMinClusters?: number;
+  /** Optional streamer controller handle; note GPU cull/draw shaders currently render from static resident slabs (emits a warning and uses lazy slab allocation to avoid unused VRAM). */
   streamer?: DagPageStreamer | OutOfCoreDagStreamer | null;
-  dagStreamer?: OutOfCoreDagStreamer | null;
+  /** Optional `OutOfCoreDagStreamer` handle or config; note GPU cull/draw shaders currently render from static resident slabs (slabs are allocated lazily on page commit). */
+  dagStreamer?: boolean | OutOfCoreDagStreamer | { isMobile?: boolean; slabBytes?: number; maxPages?: number; maxUploadBytesPerFrame?: number; lazySlabs?: boolean } | null;
 }
 
 export interface MeshletRuntimeState {
@@ -301,6 +310,7 @@ export interface MeshletRuntimeController {
   setConeCull(enabled: boolean): boolean;
   setFrustumCull(enabled: boolean): boolean;
   setLodCut(enabled: boolean): boolean;
+  /** Pin a specific LOD level (`0..15`, clamped to each asset's max LOD), or `-1`/`null` for continuous LOD cut. */
   setForcedLod(lod: number | null): number;
   setCastShadow(enabled: boolean): boolean;
   setOcclusionCulling(enabled: boolean): boolean;
@@ -314,8 +324,78 @@ export interface MeshletRuntimeController {
   getState(): MeshletRuntimeState;
   /** Read back live GPU culling & cluster-LOD counters asynchronously via mapped staging buffer. */
   readStats(): Promise<MeshletStats>;
+  /** Create an isolated per-view GPU cluster selection & custom-pass draw handle (e.g. reflection mirror, shadow, portal). */
+  createViewSelection(opts?: MeshletViewSelectionOptions): MeshletViewSelection;
   dispose(): void;
 }
+
+export interface MeshletViewSelectionOptions {
+  id?: string;
+  maxVisible?: number;
+  useHiZ?: boolean;
+}
+
+export interface MeshletViewSelectCamera extends RenderCameraInput {
+  fovDeg?: number;
+  width?: number;
+  height?: number;
+  frustum?: ArrayLike<number>;
+  frustumPlanes?: ArrayLike<number>;
+  orthographic?: boolean;
+}
+
+export interface MeshletViewSelectOptions {
+  width?: number;
+  height?: number;
+  errorThresholdPx?: number;
+  frustum?: ArrayLike<number>;
+  orthographic?: boolean;
+  forcedLod?: number;
+  useHiZ?: boolean;
+  rteOrigin?: Vec3Input;
+  cullPass?: 'main' | 'shadow' | 'reflection' | string;
+}
+
+export interface MeshletViewBindings {
+  readonly indirectBuf: GPUBuffer;
+  readonly visibleBuf: GPUBuffer;
+  readonly cullUniformBuf: GPUBuffer;
+  readonly quantVertsBuf: GPUBuffer;
+  readonly meshletVertsBuf: GPUBuffer;
+  readonly meshletTrisBuf: GPUBuffer;
+  readonly descriptorsBuf: GPUBuffer;
+  readonly instanceBuf: GPUBuffer;
+  readonly materialBuf: GPUBuffer;
+  readonly geometryBindGroup: GPUBindGroup;
+  readonly geometryBindGroupLayout: GPUBindGroupLayout;
+  readonly maxVisible: number;
+}
+
+export interface MeshletViewDrawOptions {
+  pipeline?: GPURenderPipeline;
+  bindGroups?: Record<number, GPUBindGroup>;
+  geometryGroupIndex?: number;
+}
+
+export interface MeshletViewSelection {
+  readonly id: string;
+  readonly maxVisible: number;
+  readonly indirectBuf: GPUBuffer;
+  readonly visibleBuf: GPUBuffer;
+  readonly cullUniformBuf: GPUBuffer;
+  readonly unpackWgsl: string;
+  encodeSelect(
+    encoder: GPUCommandEncoder | GPUComputePassEncoder,
+    camera?: MeshletViewSelectCamera,
+    opts?: MeshletViewSelectOptions,
+  ): boolean;
+  getBindings(): MeshletViewBindings;
+  encodeDraw(pass: GPURenderPassEncoder, opts?: MeshletViewDrawOptions): boolean;
+  dispose(): void;
+}
+
+/** Standalone WGSL meshlet vertex unpacker (`@group(1)` bindings, zero `u_frame` dependency) for custom render passes. */
+export declare const MESHLET_VIEW_UNPACK_WGSL: string;
 
 /** Build a Nanite-style spatial 64-triangle meshlet hierarchy + multi-LOD Cluster DAG using Garland-Heckbert QEM simplification. */
 export declare function buildMeshletHierarchy(mesh: MeshData, opts?: MeshletBuildOptions): MeshletAsset;

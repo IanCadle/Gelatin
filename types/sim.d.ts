@@ -680,7 +680,12 @@ export declare function walkBVH(
   getLimit?: (() => number) | null,
 ): void;
 
-/** Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface. Pass optional `out` scratch target for zero-allocation queries. */
+/**
+ * Best-first closest point on a `TrimeshBVH` or raw `MeshData` triangle surface.
+ * Raw `MeshData` hashes all vertex positions to catch in-place edits automatically; for zero-overhead
+ * hot loops, pre-build a `TrimeshBVH` with `buildTrimeshBVH()` and call `refitTrimeshBVH()` after edits.
+ * Pass optional `out` scratch target for zero-allocation queries.
+ */
 export declare function closestPoint<T extends ClosestPointScratch>(
   meshOrBvh: TrimeshBVH | Pick<MeshData, 'positions' | 'indices'>,
   point: Vec3Input,
@@ -758,6 +763,7 @@ export type XpbdColliderInput =
 
 export interface DrapeClothOptions {
   steps?: number;
+  duration?: number;
   dt?: number;
   substeps?: number;
   iterations?: number;
@@ -768,8 +774,13 @@ export interface DrapeClothOptions {
   bendCompliance?: number;
   friction?: number;
   thickness?: number;
+  density?: number;
   pins?: readonly number[] | Set<number> | ((index: number, x: number, y: number, z: number) => boolean) | null;
+  settleSpeed?: number;
   settleThreshold?: number;
+  minSteps?: number;
+  inPlace?: boolean;
+  groundY?: number;
 }
 
 export interface DrapeClothResult {
@@ -793,7 +804,7 @@ export interface DropToRestOptions {
   rot?: Vec3Input;
   quat?: QuatInput;
   scale?: Vec3Input | number;
-  gravity?: number;
+  gravity?: Vec3Input | number;
   dt?: number;
   maxSteps?: number;
   maxSeconds?: number;
@@ -804,7 +815,10 @@ export interface DropToRestOptions {
   angularDamping?: number;
   settleVel?: number;
   settleAngVel?: number;
+  skin?: number;
+  allowRotation?: boolean;
   ignore?: BodyRef | Iterable<BodyRef> | null;
+  groundY?: number;
 }
 
 export interface DropToRestResult {
@@ -819,7 +833,7 @@ export interface DropToRestResult {
   elapsedSeconds: number;
   restNormal: Vec3;
   minClearance: number | null;
-  supportPoints: number;
+  supportPoints: Vec3[];
 }
 
 /** Substepped XPBD cloth drape (Macklin et al., SCA 2019 — stiffness independent of iteration count). */

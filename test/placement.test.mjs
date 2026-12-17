@@ -215,10 +215,12 @@ test('names that Windows changes or reserves are refused', { skip: process.platf
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   for (const outPath of ['sub./y.png', 'sub /y.png', 'CONIN$.png', 'COM\u00b9.png', 'a?.png', 'a|b.png', 'sub*/y.png', 'a\n.png']) {
     const answer = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath }, { root: dir, sandboxRoot: dir, cwd: dir });
-    assert.match(answer.error?.message ?? 'written', /not a regular file name/, outPath);
+    assert.equal(answer.result?.isError, true, outPath);
+    assert.match(answer.result?.structuredContent?.error ?? 'written', /not a regular file name/, outPath);
   }
   const long = await still({ ir: { base: { a: box(1, 1, 1) } }, outPath: `${'x'.repeat(300)}.png` }, { root: dir, sandboxRoot: dir, cwd: dir });
-  assert.match(long.error?.message ?? 'written', /longer than 255 bytes/);
+  assert.equal(long.result?.isError, true);
+  assert.match(long.result?.structuredContent?.error ?? 'written', /longer than 255 bytes/);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 

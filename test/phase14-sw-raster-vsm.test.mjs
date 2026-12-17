@@ -560,15 +560,15 @@ test('Pillar 3: VirtualShadowMapSystem mock-GPU mark pass, COW shadow pass & 64 
   vsm.encodeShadowPasses(enc1, () => { renderedCount++; });
   assert.ok(renderedCount >= 5); // 4 pinned L5 pages + 1 requested L0 page
 
-  // Frame 2: Dynamic caster enters (0, 5, 6) => exercises 2-step scratch copyTextureToTexture (src != dst!)
+  // Frame 2: Dynamic caster enters (0, 5, 6) => exercises WebGPU 1.0 legal 2-pass depth blit (no partial depth copyTextureToTexture!)
+  const drawsBefore = log.draws.length;
   vsm.update([100, 10, 200], [0.4, 0.8, 0.45], [100, 10, 200], {
     dynamicPages: [{ level: 0, tx: 5, ty: 6 }],
   });
   const enc2 = device.createCommandEncoder();
   vsm.encodeShadowPasses(enc2, () => {});
-  assert.equal(log.copies.length, 2); // atlas -> scratch-128, scratch-128 -> atlas (strictly src != dst!)
-  assert.equal(log.copies[0].dst, 'vsm-copy-scratch-128');
-  assert.equal(log.copies[1].src, 'vsm-copy-scratch-128');
+  assert.equal(log.copies.length, 0, 'WebGPU 1.0 forbids partial copyTextureToTexture on depth32float');
+  assert.equal(log.draws.length - drawsBefore, 2, '2-pass depth render-pass blit: atlas -> scratch-128 -> atlas');
 
   // Verify mobile tier atlas sizing
   const vsmMobile = new VirtualShadowMapSystem(device, { isMobile: true });

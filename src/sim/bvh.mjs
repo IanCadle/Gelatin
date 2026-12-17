@@ -32,38 +32,36 @@ const MESH_BVH_CACHE = /* @__PURE__ */ new WeakMap();
 const BVH_SIG_CACHE = /* @__PURE__ */ new WeakMap();
 const BVH_PSEUDO_CACHE = /* @__PURE__ */ new WeakMap();
 
-const SIG_SAMPLES = 24;
-function writePosSig(points, dst) {
+const HASH_F32 = new Float32Array(1);
+const HASH_U32 = new Uint32Array(HASH_F32.buffer);
+function hashPositions(points, out) {
   const n = points.length;
-  const stride = n <= SIG_SAMPLES ? 1 : (n - 1) / (SIG_SAMPLES - 1);
-  const count = n <= SIG_SAMPLES ? n : SIG_SAMPLES;
-  for (let i = 0; i < count; i++) dst[i] = points[Math.floor(i * stride)];
-  return count;
+  let h1 = 2166136261 >>> 0;
+  let h2 = 0x9e3779b9 >>> 0;
+  for (let i = 0; i < n; i++) {
+    HASH_F32[0] = points[i];
+    const v = HASH_U32[0];
+    h1 = Math.imul(h1 ^ v, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ ((v + i) | 0), 2246822519) >>> 0;
+  }
+  out.h1 = h1;
+  out.h2 = h2;
 }
 function recordBvhSig(bvh, srcPositions, srcIndices) {
   let rec = BVH_SIG_CACHE.get(bvh);
-  if (!rec) BVH_SIG_CACHE.set(bvh, (rec = { srcPositions, srcIndices, sig: new Float64Array(SIG_SAMPLES), count: 0, len: 0 }));
+  if (!rec) BVH_SIG_CACHE.set(bvh, (rec = { srcPositions, srcIndices, len: 0, h1: 0, h2: 0 }));
   rec.srcPositions = srcPositions;
   rec.srcIndices = srcIndices;
   rec.len = srcPositions.length;
-  rec.count = writePosSig(srcPositions, rec.sig);
+  hashPositions(srcPositions, rec);
 }
+const TMP_HASH = { h1: 0, h2: 0 };
 function isBvhStale(bvh, mesh) {
   const rec = BVH_SIG_CACHE.get(bvh);
   const pos = mesh.positions;
   if (!rec || rec.srcPositions !== pos || rec.srcIndices !== (mesh.indices ?? null) || rec.len !== pos.length) return true;
-  const n = pos.length, count = rec.count, stride = n <= SIG_SAMPLES ? 1 : (n - 1) / (SIG_SAMPLES - 1);
-  for (let i = 0; i < count; i++) {
-    if (pos[Math.floor(i * stride)] !== rec.sig[i]) return true;
-  }
-  // Verify root bounds still contain sampled positions with relative float32-safe tolerance.
-  const mn = bvh.bvhMin, mx = bvh.bvhMax;
-  for (let i = 0; i < count; i++) {
-    const idx = Math.floor(i * stride), ax = idx % 3, v = pos[idx];
-    const tol = 1e-5 * (1 + (v < 0 ? -v : v));
-    if (v < mn[ax] - tol || v > mx[ax] + tol) return true;
-  }
-  return false;
+  hashPositions(pos, TMP_HASH);
+  return TMP_HASH.h1 !== rec.h1 || TMP_HASH.h2 !== rec.h2;
 }
 
 function buildOrRefreshPseudo(bvh) {

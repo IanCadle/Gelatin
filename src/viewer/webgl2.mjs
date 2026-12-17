@@ -732,33 +732,78 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
   _extTex(item, nm, spec, dim = '2d') {
     if (!spec) return null;
     const src = (spec.rgba || spec.data || spec.faces) ? spec : (spec.source ?? spec);
-    const isF = (src?.rgba ?? src?.data) instanceof Float32Array;
-    if (dim === '2d' && !isF) return this._tex(item, nm, spec);
+    const raw = src?.rgba ?? src?.data;
+    const isF = raw instanceof Float32Array;
+    if (dim === '2d' && !isF) {
+      if (raw && ArrayBuffer.isView(raw)) {
+        const w = (src.width ?? 0) | 0, h = (src.height ?? 0) | 0, need = w * h * 4;
+        if (!(w > 0 && h > 0) || raw.length < need) {
+          warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h} 2d): expected at least ${need} bytes, got ${raw.length}; skipped.`);
+          return null;
+        }
+      }
+      return this._tex(item, nm, spec);
+    }
     const gl = this.gl, s = this._s, target = glTargetFor(gl, dim);
-    const w = (src.width ?? 0) | 0, h = (src.height ?? 0) | 0;
-    if (!(w > 0 && h > 0)) return null;
+    const w = (src?.width ?? 0) | 0, h = (src?.height ?? 0) | 0;
+    if (!(w > 0 && h > 0)) {
+      warnOnce(`WebGL 2 external texture "${nm}" (${dim}): invalid dimensions ${w}x${h}; skipped.`);
+      return null;
+    }
+    const bpe = isF ? 4 : 1;
+    let depth = 1, faces = null;
+    if (dim === '2d') {
+      const need = w * h * 4;
+      if (!raw || raw.length < need) {
+        warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h} 2d): expected at least ${need * bpe} bytes (${need} values), got ${(raw?.length ?? 0) * bpe}; skipped.`);
+        return null;
+      }
+    } else if (dim === 'cube') {
+      faces = Array.isArray(src.faces) ? src.faces : null;
+      const faceStride = w * h * 4;
+      if (faces) {
+        if (faces.length < 6) {
+          warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h} cube): expected 6 faces, got ${faces.length}; skipped.`);
+          return null;
+        }
+        for (let f = 0; f < 6; f++) {
+          const fd = faces[f]?.rgba ?? faces[f]?.data ?? faces[f];
+          if (!fd || (ArrayBuffer.isView(fd) && fd.length < faceStride)) {
+            warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h} cube face ${f}): expected at least ${faceStride * bpe} bytes, got ${(fd?.length ?? 0) * bpe}; skipped.`);
+            return null;
+          }
+        }
+      } else {
+        const need = faceStride * 6;
+        if (!raw || raw.length < need) {
+          warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h} cube): expected at least ${need * bpe} bytes, got ${(raw?.length ?? 0) * bpe}; skipped.`);
+          return null;
+        }
+      }
+    } else {
+      depth = Math.max(1, (src.depth ?? src.layers ?? src.depthOrArrayLayers ?? (raw ? Math.floor(raw.length / (w * h * 4)) : 1)) | 0);
+      const need = w * h * depth * 4;
+      if (!raw || raw.length < need) {
+        warnOnce(`WebGL 2 external texture "${nm}" (${w}x${h}x${depth} ${dim}): expected at least ${need * bpe} bytes, got ${(raw?.length ?? 0) * bpe}; skipped.`);
+        return null;
+      }
+    }
     const fmt = isF ? gl.RGBA32F : (src.srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8);
     const type = isF ? gl.FLOAT : gl.UNSIGNED_BYTE;
     const img = { own: [], ready: false, dim, target, isF };
     img.tex = this._mk('Texture', img.own);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(target, img.tex); s.st.u = 0; s.st.t[0] = img.tex; s.st.tg[0] = target;
     if (dim === '2d') {
-      const d = src.rgba ?? src.data;
-      if (!d || d.length < w * h * 4) return null;
-      gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, type, d);
+      gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, type, raw);
     } else if (dim === 'cube') {
-      const faces = Array.isArray(src.faces) ? src.faces : null, packed = src.rgba ?? src.data;
       const faceStride = w * h * 4;
       for (let f = 0; f < 6; f++) {
-        const fd = faces ? (faces[f]?.rgba ?? faces[f]?.data ?? faces[f]) : (packed?.subarray ? packed.subarray(f * faceStride, (f + 1) * faceStride) : null);
+        const fd = faces ? (faces[f]?.rgba ?? faces[f]?.data ?? faces[f]) : (raw?.subarray ? raw.subarray(f * faceStride, (f + 1) * faceStride) : null);
         if (fd && ArrayBuffer.isView(fd)) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, fmt, w, h, 0, gl.RGBA, type, fd);
         else if (fd) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, fmt, gl.RGBA, type, fd);
       }
     } else {
-      const d = src.rgba ?? src.data;
-      const depth = Math.max(1, (src.depth ?? src.layers ?? src.depthOrArrayLayers ?? (d ? Math.floor(d.length / (w * h * 4)) : 1)) | 0);
-      if (!d || d.length < w * h * depth * 4) return null;
-      gl.texImage3D?.(target, 0, fmt, w, h, depth, 0, gl.RGBA, type, d);
+      gl.texImage3D?.(target, 0, fmt, w, h, depth, 0, gl.RGBA, type, raw);
     }
     const mipOk = !isF && (w > 1 || h > 1) && typeof gl.generateMipmap === 'function';
     if (mipOk) gl.generateMipmap(target);
@@ -808,7 +853,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     };
     const ready = src.rgba ?? src.bitmap;
     if (ready) upload(ready);
-    else s.load.push(src.load().then(upload).catch((e) => src.fail(e?.message ?? String(e))));
+    else s.load.push(src.load().then(upload).then(() => { if (this._live) this.opts.onNeedsFrame?.(); }).catch((e) => src.fail(e?.message ?? String(e))));
     return img;
   }
   whenTexturesReady() { return Promise.all(this._s.load.splice(0)).then(() => {}); }

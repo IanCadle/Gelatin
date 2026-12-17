@@ -1937,6 +1937,11 @@ export function createSpatialAudio(opts = {}) {
     convolver.connect(reverbWetGainNode);
     reverbConvolverNode = convolver;
     if (oldConvolver) {
+      try {
+        if (typeof reverbInputNode.disconnect === 'function') {
+          reverbInputNode.disconnect(oldConvolver);
+        }
+      } catch { /* mock or AudioNode may not support targeted disconnect */ }
       quietly(oldConvolver, 'disconnect');
     }
 
@@ -2204,6 +2209,7 @@ export function createSpatialAudio(opts = {}) {
       gainNode: null,
       occlusionFilter: null,
       reverbSendNode: null,
+      sources: new Set(),
     };
     em.pos = normalizeVec3(em.pos, [0, 0, 0]);
     em.orientation = safeNormalizeVec3(read.orientation ?? [1, 0, 0], [1, 0, 0]);
@@ -2438,6 +2444,10 @@ export function createSpatialAudio(opts = {}) {
     const key = String(id);
     const em = emitters.get(key);
     if (!em) return false;
+    if (em.sources) {
+      for (const stop of [...em.sources]) stop();
+      em.sources.clear();
+    }
     quietly(em.gainNode, 'disconnect');
     quietly(em.occlusionFilter, 'disconnect');
     quietly(em.reverbSendNode, 'disconnect');
@@ -2480,11 +2490,24 @@ export function createSpatialAudio(opts = {}) {
   }
 
   /** Let a source play until it ends or is stopped. */
-  function track(source, after) {
+  function track(source, after, em) {
     activeSources.add(source);
-    const end = () => { activeSources.delete(source); quietly(source, 'disconnect'); quietly(after, 'disconnect'); };
+    let stopped = false;
+    const end = () => {
+      activeSources.delete(source);
+      if (em?.sources) em.sources.delete(stop);
+      quietly(source, 'disconnect');
+      quietly(after, 'disconnect');
+    };
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      quietly(source, 'stop');
+      end();
+    };
+    if (em?.sources) em.sources.add(stop);
     source.onended = end;
-    return () => { quietly(source, 'stop'); end(); };
+    return stop;
   }
 
   function playTone(idOrOpts, toneOpts = {}) {
@@ -2517,7 +2540,7 @@ export function createSpatialAudio(opts = {}) {
     osc.connect(env);
     env.connect(em.gainNode);
 
-    const stop = track(osc, env);
+    const stop = track(osc, env, em);
     osc.start(startTime);
     osc.stop(startTime + duration + 0.02);
 
@@ -2541,7 +2564,7 @@ export function createSpatialAudio(opts = {}) {
     src.connect(gainNode);
     gainNode.connect(em.gainNode);
 
-    const stop = track(src, gainNode);
+    const stop = track(src, gainNode, em);
     const startTime = resolveStartTime(ac, o.when, o.syncOutputLatency);
     const offset = o.offset ?? 0;
     if (o.duration === undefined) {

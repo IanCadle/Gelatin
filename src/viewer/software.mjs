@@ -61,7 +61,7 @@ function imageOf(scene, item, loading, errors, slot = 'baseColorTexture') {
     else image.loading = source.load().then(read).catch(failed);
   }
   if (image.error) source.fail(image.error);
-  if (image.loading) loading?.push(image.loading);
+  if (image.loading && !image.rgba && !image.error) loading?.push(image.loading);
   return image.rgba ? image : null;
 }
 
@@ -135,6 +135,8 @@ function placeVertices(item, copy, env, cam, time, height = 240, scene = null) {
         for (let q = 0; q < 16; q++) SKIN_B[q] += jm[j + q] * w;
       }
       if (sw > 1e-6) {
+        const inv = 1 / sw;
+        for (let q = 0; q < 16; q++) SKIN_B[q] *= inv;
         const b = SKIN_B, sn = normalMatrix(b);
         [px, py, pz] = [b[0] * px + b[4] * py + b[8] * pz + b[12], b[1] * px + b[5] * py + b[9] * pz + b[13], b[2] * px + b[6] * py + b[10] * pz + b[14]];
         [ax, ay, az] = [sn[0] * ax + sn[3] * ay + sn[6] * az, sn[1] * ax + sn[4] * ay + sn[7] * az, sn[2] * ax + sn[5] * ay + sn[8] * az];
@@ -709,12 +711,15 @@ export class SoftwareRenderer extends FallbackRenderer {
     if (this.disposed) return false;
     const started = performance.now();
     this._lastCam = camera; this._lastTime = time;
+    const loading = [];
     this.frame = renderSoftware(this.scene, camera, {
-      width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors,
+      width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors, loading,
       toneMapping: this._toneName,
       layerMask: opts?.layerMask ?? camera?.layerMask ?? this._camMask, selectionIds: this._sel, selectionOpts: this._selOpts,
     });
     this._drawn(started, 1, this.frame.stats.trianglesRasterized);
+    // A texture still decoding is drawn plain this frame, so ask for another once it has arrived.
+    if (loading.length && !this._waiting) this._waiting = Promise.all(loading).then(() => { this._waiting = null; if (!this.disposed) this.opts.onNeedsFrame?.(); });
     if (!this._context) return true;
     const picture = new ImageData(this.frame.rgba, this.renderWidth, this.renderHeight);
     if (this.renderWidth === this.width && this.renderHeight === this.height) { this._context.putImageData(picture, 0, 0); return true; }

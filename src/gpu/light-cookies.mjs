@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/light-cookies — Lazy Light Cookies (Spot/Dir 2D + Point 6-Face Cube), IESNA LM-63 Profiles & B2 Per-Light Layer Masks (@group(3))
 // Strictly WebGPU 1.0 baseline legal: 1 unified rgba16float texture_2d_array (<= 13 FS textures total) + 2 read-only storage buffers (<= 7 FS storage buffers total).
-import { clamp, mat4, normalizeLight } from '../core/index.mjs';
+import { clamp, mat4, normalizeLight, warnOnce } from '../core/index.mjs';
 
 export const LIGHT_EXT_STRIDE_FLOATS = 24;
 export const LIGHT_EXT_STRIDE_BYTES = 96;
@@ -22,15 +22,21 @@ export function float32ToFloat16(val) {
   _f32Tmp[0] = val;
   const x = _u32Tmp[0];
   const sign = (x >>> 16) & 0x8000;
-  let exp = ((x >>> 23) & 0xff) - 112;
+  const exp = ((x >>> 23) & 0xff) - 112;
   let mant = x & 0x7fffff;
   if (exp <= 0) {
     if (exp < -10) return sign;
-    mant = (mant | 0x800000) >>> (1 - exp);
-    return sign | ((mant + 0x1000) >>> 13);
+    const shift = 14 - exp;
+    mant |= 0x800000;
+    const roundBit = 1 << (shift - 1);
+    const sticky = mant & (roundBit - 1);
+    let bits = mant >>> shift;
+    if ((mant & roundBit) && (sticky || (bits & 1))) bits++;
+    return sign | bits;
   }
   if (exp >= 31) return sign | 0x7bff;
-  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
+  const rounded = (exp << 10) + ((mant + 0x0fff + ((mant >>> 13) & 1)) >>> 13);
+  return sign | Math.min(rounded, 0x7bff);
 }
 
 const srgbToLinear = (u8) => {
@@ -181,10 +187,45 @@ export function parseIesProfile(input) {
   let peakCandela = 0;
   for (let i = 0; i < candela.length; i++) if (candela[i] > peakCandela) peakCandela = candela[i];
   const maxV = verticalAngles[nV - 1], minV = verticalAngles[0];
-  const maxH = horizontalAngles[nH - 1];
-  const symmetry = nH <= 1 ? 'axial' : maxH <= 90.001 ? 'quadrant' : maxH <= 180.001 ? 'bilateral' : 'full';
+  const maxH = horizontalAngles[nH - 1], minH = horizontalAngles[0];
+  const isBilateral90_270 = nH > 1 && minH >= 89.999 && maxH <= 270.001;
+  const symmetry = nH <= 1 ? 'axial'
+    : isBilateral90_270 ? 'bilateral_90_270'
+    : maxH <= 90.001 ? 'quadrant'
+    : maxH <= 180.001 ? 'bilateral'
+    : 'full';
+  const DEG2RAD = Math.PI / 180;
+  const RAD2DEG = 180 / Math.PI;
 
   const sample = (thetaDeg, phiDeg = 0) => {
+    // Convert Type B (2: floodlight) and Type A (3: automotive) photometry from Type C query (theta, phi)
+    // where +Z is beam axis (theta = 0), +X is horizontal, +Y is vertical.
+    if (photometricType === 2 || photometricType === 3) {
+      const thR = clamp(thetaDeg, 0, 180) * DEG2RAD;
+      const phR = phiDeg * DEG2RAD;
+      const sTh = Math.sin(thR);
+      const dx = sTh * Math.cos(phR);
+      const dy = sTh * Math.sin(phR);
+      const dz = Math.cos(thR);
+      let vAng = photometricType === 2
+        ? Math.asin(clamp(dy, -1, 1)) * RAD2DEG
+        : Math.atan2(dy, dz) * RAD2DEG;
+      let hAng = photometricType === 2
+        ? Math.atan2(dx, dz) * RAD2DEG
+        : Math.asin(clamp(dx, -1, 1)) * RAD2DEG;
+      if (minH >= -1e-4 && hAng < 0) hAng = -hAng;
+      if (minV >= -1e-4 && vAng < 0) vAng = -vAng;
+      if (vAng < minV - 1e-4 || vAng > maxV + 1e-4) return 0;
+      if (nH > 1 && (hAng < minH - 1e-4 || hAng > maxH + 1e-4)) return 0;
+      const [v0, v1, vt] = findBracket(verticalAngles, vAng);
+      const [h0, h1, ht] = nH > 1 ? findBracket(horizontalAngles, hAng) : [0, 0, 0];
+      const c00 = candela[h0 * nV + v0], c01 = candela[h0 * nV + v1];
+      const c10 = candela[h1 * nV + v0], c11 = candela[h1 * nV + v1];
+      const a = c00 + (c01 - c00) * vt;
+      const b = c10 + (c11 - c10) * vt;
+      return a + (b - a) * ht;
+    }
+
     const theta = clamp(thetaDeg, 0, 180);
     // Above max vertical angle (e.g. > 90 deg on downlights) or below min vertical angle (e.g. uplight-only > 90 deg): 0 candela.
     if (theta > maxV + 1e-4 && maxV < 179.9) return 0;
@@ -193,7 +234,11 @@ export function parseIesProfile(input) {
     let h0 = 0, h1 = 0, ht = 0;
     if (nH > 1) {
       let phi = ((phiDeg % 360) + 360) % 360;
-      if (symmetry === 'quadrant') {
+      if (symmetry === 'bilateral_90_270') {
+        if (phi < 90) phi = 180 - phi;
+        else if (phi > 270) phi = 540 - phi;
+        [h0, h1, ht] = findBracket(horizontalAngles, phi);
+      } else if (symmetry === 'quadrant') {
         if (phi > 270) phi = 360 - phi;
         else if (phi > 180) phi = phi - 180;
         else if (phi > 90) phi = 180 - phi;
@@ -377,7 +422,7 @@ let om=g4ObjMask(pid);let nE=arrayLength(&lightExt);if(li<nE&&(om&lightExt[li].l
 var L:vec3f;var at=lt.colorPower.w;
 if(lt.spotExtra.w>1.5){L=safeNormalize(-lt.dirCos.xyz,vec3f(0.0,1.0,0.0));}
 else{let tl=lt.posRange.xyz-wp;let d2=dot(tl,tl);let rn=max(lt.posRange.w,0.25);let rn2=rn*rn;if(d2>=rn2){return vec3f(0.0);}
-L=tl*inverseSqrt(max(d2,1e-4));if(dot(N,L)<=0.0&&!(G4_SSS&&bp.ss>0.005)){return vec3f(0.0);}
+L=tl*inverseSqrt(max(d2,1e-4));if(dot(N,L)<=0.0&&!(G4_SSS&&bp.ss>0.005)&&!(G4_COAT&&bp.cc>0.005&&dot(bp.Nc,L)>0.0)){return vec3f(0.0);}
 let rr=d2/rn2;let wn=max(1.0-rr*rr,0.0);at=(at*wn*wn)/(d2+max(lt.spotExtra.y*lt.spotExtra.y,0.08));
 if(lt.dirCos.w>-1.5){at*=smoothstep(lt.dirCos.w,max(lt.spotExtra.x,lt.dirCos.w+0.001),dot(-L,safeNormalize(lt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}
 if(at<=1e-4){return vec3f(0.0);}
@@ -565,7 +610,10 @@ export class LightCookieSystem {
     // Async URL cookie fetch (decoded once and uploaded on completion).
     if (typeof rawCookie === 'string' && typeof fetch === 'function' && typeof createImageBitmap === 'function') {
       if (!this._urlLoading.has(rawCookie)) {
-        const prom = fetch(rawCookie).then((res) => res.blob()).then((b) => createImageBitmap(b)).then((bmp) => {
+        const prom = fetch(rawCookie).then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText || ''}`.trim());
+          return res.blob();
+        }).then((b) => createImageBitmap(b)).then((bmp) => {
           if (this.disposed) { bmp.close?.(); return; }
           const rgba = drawableToRgba(bmp, this.atlasSize);
           bmp.close?.();
@@ -573,9 +621,13 @@ export class LightCookieSystem {
           const slice = this._reserveSlices(1);
           this._uploadSlice(slice, f16);
           this._cookieCache.set(rawCookie, { slicesF16: [f16], count: 1, slice });
+          this._urlLoading.delete(rawCookie);
           this._bgDirty = true;
           this.onReady?.();
-        }).catch(() => { /* URL cookie fetch failed; leave unmasked */ });
+        }).catch((err) => {
+          this._urlLoading.delete(rawCookie);
+          warnOnce(`cookie-url-fail:${rawCookie}`, `LightCookieSystem: failed to load cookie URL "${rawCookie}" (${err?.message ?? err}); light left unmasked.`);
+        });
         this._urlLoading.set(rawCookie, prom);
       }
       return { layer: -1, isCube: false };

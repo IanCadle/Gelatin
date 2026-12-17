@@ -373,6 +373,10 @@ export function exportGLB(sceneOrAsset, opts = {}) {
 
   const builder = new BinaryBufferBuilder();
   const extensionsUsed = new Set();
+  const extensionsRequired = new Set();
+  const inputExtRequired = Array.isArray(sceneOrAsset.extensionsRequired)
+    ? sceneOrAsset.extensionsRequired
+    : (Array.isArray(src.extensionsRequired) ? src.extensionsRequired : []);
 
   // 1. Export embedded & inline textures/images
   const glImages = [];
@@ -407,12 +411,15 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     if (isKtx2Img) {
       texEntry = { extensions: { KHR_texture_basisu: { source: imgIdx } } };
       extensionsUsed.add('KHR_texture_basisu');
+      extensionsRequired.add('KHR_texture_basisu');
     } else if (isWebpImg) {
       texEntry = { extensions: { EXT_texture_webp: { source: imgIdx } } };
       extensionsUsed.add('EXT_texture_webp');
+      extensionsRequired.add('EXT_texture_webp');
     } else if (isAvifImg) {
       texEntry = { extensions: { EXT_texture_avif: { source: imgIdx } } };
       extensionsUsed.add('EXT_texture_avif');
+      extensionsRequired.add('EXT_texture_avif');
     } else {
       texEntry = { source: imgIdx };
     }
@@ -1503,8 +1510,14 @@ export function exportGLB(sceneOrAsset, opts = {}) {
     };
     extensionsUsed.add('KHR_materials_variants');
   }
+  for (const ext of inputExtRequired) {
+    if (extensionsUsed.has(ext)) extensionsRequired.add(ext);
+  }
   if (extensionsUsed.size > 0) {
     gltf.extensionsUsed = Array.from(extensionsUsed);
+  }
+  if (extensionsRequired.size > 0) {
+    gltf.extensionsRequired = Array.from(extensionsRequired);
   }
 
   const jsonRaw = textEncoder.encode(JSON.stringify(gltf));

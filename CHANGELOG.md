@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.7.2 — Zero-Defect Launch Polish (All 168 Audit Items Cleared) & Custom-Pass GPU APIs (`E-03`, `E-04`)
+
+- **Custom-Pass GPU Meshlet Per-View Selection & Standalone WGSL Lighting Helpers (`E-03`, `E-04`):**
+  - **`@gelatin/engine/meshlet` (`E-03`):** Added `runtime.createViewSelection(opts?)` returning an isolated per-view GPU cluster selection handle (`indirectBuf`, `visibleBuf`, `cullUniformBuf`, `encodeSelect`, `getBindings`, `encodeDraw`, `unpackWgsl`, `dispose`) with transparent `geometryBindGroup` auto-rebuilding on slab/instance changes and independent camera/mirror/shadow frustum culling, plus standalone zero-`u_frame` `MESHLET_VIEW_UNPACK_WGSL` (`@group(1)` bindings, `g4UnpackMeshletVertex()`).
+  - **`@gelatin/engine/gpu` (`E-04`):** Exported standalone `LIGHTING_HELPERS_WGSL` (`PI`, `INV_PI`, `TWO_PI`, `safeNormalize`, `fSch`, `gSqrt`, `dGgx`, `vGgx`, `envBrdfAB`, `specE`, `boxL`, `boxSp`) with zero `u_frame` dependency for custom WebGPU shaders.
+- **WebGPU Renderer, Post-FX, Strands & Huge-World Hardening (`#29`, `#39`–`#58`, `#115`–`#134`):**
+  - Replaced illegal partial `depth32float` `copyTextureToTexture` in VSM/SW rasterization with WebGPU 1.0 legal depth render-pass blits (`#47`); clamped DRS/viewport scales, shadow biases, cubemap mip/SH edge cases, TAAU/SGSR2/composite/SSR/bloom/DoF/froxel/XeGTAO/DDGI/RVT/atmosphere/CDLOD/ocean/decal/strand invariants, and added missing `warnOnce` diagnostics across GPU subsystems.
+- **Field DSL, ComputeGraph, Meshlets, Bake & WASM Hardening (`#59`–`#73`, `#97`–`#98`, `#135`–`#144`, `#165`–`#168`):**
+  - Added GLSL vertex-AD derivatives for `noise`/`fbm`/`ridged` and reversed-edge `smoothstep`, GPU-matching half-to-even `Loop` rounding on CPU, `Infinity` + `UNBOUNDED_DISPLACEMENT` diagnostics for unbounded interval fields, and ComputeGraph CPU/WGSL parity for integer div-by-0, `normalize(0)`, and 128-wide tree reductions.
+  - Hardened meshlet DAG/VisBuffer/streaming lifecycle, octahedral impostor/snapshot `.g4pack` validation, and WASM/JS out-of-bounds index `RangeError` guards (including non-trapping `meshlet.wasm` bounds checks, ABI v7) plus worker pool error propagation and `types/wasm.d.ts` alignment.
+- **Geometry, Constraints, glTF/KTX2, Core, Sim, Viewer, WebGL 2, Anim, FX, Agent & Docs (`#27`–`#28`, `#30`–`#31`, `#34`–`#38`, `#74`–`#89`, `#91`–`#96`, `#101`, `#106`–`#114`, `#145`–`#164`):**
+  - Re-exported `triangulateContours` on root `geom`, audited and aligned all `types/*.d.ts` declarations, hardened geometry/constraint/glTF/KTX2 edge cases, BVH vertex-change hashing, spatial/Rapier physics & cloth determinism, viewer/WebGL 2/Software/React lifecycle and security (`<gelatin-viewer src>` JSON-only policy), animation/FX/audio edge cases, MCP/CLI sandboxing, and root documentation (`README.md`, `llms.txt`, `CI` least-privilege `permissions`).
+
 ## v1.7.1 — Pre-Launch Hardening, G-09 Meshlet Field Parity & npm Release
 
 - **Meshlet Forward & VisBuffer Field PBR Parity (`G-09`):**

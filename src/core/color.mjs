@@ -109,7 +109,7 @@ function read(input) {
     }
     const s = input.trim().toLowerCase();
     if (Object.hasOwn(CSS_COLORS, s)) return [...bytes(CSS_COLORS[s]), null];
-    let h = /^(?:#|0x)?([0-9a-f]+)$/.exec(s)?.[1];
+    let h = /^(?:#|0x)([0-9a-f]+)$/.exec(s)?.[1];
     if (h && (h.length === 3 || h.length === 4)) h = h.replace(/./g, '$&$&');
     if (h && (h.length === 6 || h.length === 8)) {
       return [...bytes(parseInt(h.slice(0, 6), 16)), h.length === 8 ? parseInt(h.slice(6), 16) / 255 : null];

@@ -1,7 +1,7 @@
 // @gelatin/engine/viewer/msdf-text — Wave 6 B7 World-Space MSDF + Runtime Unicode EDT Text Renderer
 // Supports BOTH pre-baked 3-channel MSDF atlases (`msdf-atlas-gen`/`bmfont`) AND zero-asset runtime Unicode/CJK/emoji SDF
 // via 1D-separable Felzenszwalb-Huttenlocher (2012) Euclidean Distance Transform (`0 B` in eager `/viewer` bundle).
-import { clamp, mat4, parseColorLinear } from '../core/index.mjs';
+import { clamp, mat4, parseColorLinear, warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, G0_F } from '../gpu/shaders-core.mjs';
 
 const INF = 1e20;
@@ -201,7 +201,26 @@ function rasterizeFallbackGlyph(ch, size, pad) {
   return { alpha, w: cw, h: chH, advance: cp > 0x2e80 ? 0.95 : 0.62, inkW: x1 - x0, inkH: y1 - y0, left: 0, baseline: y1 };
 }
 
-/** Dynamic shelf-packed runtime Unicode/CJK/emoji SDF atlas (`1024x1024 rgba8unorm`, `r=g=b=sdf`). */
+const MAX_ATLAS_SIZE = 4096;
+
+function sdfToCoverageAlpha(r, g, b, isMsdf) {
+  const d = (isMsdf ? Math.max(Math.min(r, g), Math.min(Math.max(r, g), b)) : r) / 255;
+  const t = clamp((d - 0.46) / 0.08, 0, 1);
+  return Math.round(t * t * (3 - 2 * t) * 255);
+}
+
+function buildCoverageRgba(sdfRgba, isMsdf) {
+  const out = new Uint8Array(sdfRgba.length);
+  for (let i = 0; i < sdfRgba.length; i += 4) {
+    out[i] = 255;
+    out[i + 1] = 255;
+    out[i + 2] = 255;
+    out[i + 3] = sdfToCoverageAlpha(sdfRgba[i], sdfRgba[i + 1], sdfRgba[i + 2], isMsdf);
+  }
+  return out;
+}
+
+/** Dynamic shelf-packed runtime Unicode/CJK/emoji SDF atlas (`1024x1024 rgba8unorm`, grows up to `4096x4096`). */
 export class RuntimeSdfAtlas {
   constructor(fontFamilyOrOpts = 'Inter, system-ui, sans-serif', size = DEFAULT_ATLAS_SIZE) {
     const isObj = fontFamilyOrOpts && typeof fontFamilyOrOpts === 'object';
@@ -211,6 +230,7 @@ export class RuntimeSdfAtlas {
     this.spread = Math.max(2, ((isObj ? fontFamilyOrOpts.spread : CELL_PAD) ?? CELL_PAD) | 0);
     this.atlasW = sz;
     this.atlasH = sz;
+    this.maxAtlasSize = Math.max(sz, ((isObj ? fontFamilyOrOpts.maxSize : null) ?? MAX_ATLAS_SIZE) | 0);
     this.distanceRange = this.spread * 2;
     this.lineHeight = 1.2;
     this.ascender = 0.85;
@@ -218,7 +238,11 @@ export class RuntimeSdfAtlas {
     this.isMsdf = false;
     this.glyphs = new Map();
     this.rgba = new Uint8Array(sz * sz * 4);
+    this._covRgba = null;
+    this._covTex = null;
+    this._covTexVersion = -1;
     this.version = 0;
+    this.resizeVersion = 0;
     this._shelfX = 1;
     this._shelfY = 1;
     this._shelfH = 0;
@@ -249,6 +273,52 @@ export class RuntimeSdfAtlas {
       this._scratch.height = Math.max(this._scratch.height, h);
     }
     return this._ctx;
+  }
+
+  _grow() {
+    if (this.atlasW >= this.maxAtlasSize && this.atlasH >= this.maxAtlasSize) return false;
+    const oldW = this.atlasW, oldH = this.atlasH;
+    const newW = Math.min(this.maxAtlasSize, oldW * 2);
+    const newH = Math.min(this.maxAtlasSize, oldH * 2);
+    const copyBlock = (src) => {
+      const dst = new Uint8Array(newW * newH * 4);
+      const rowBytes = oldW * 4;
+      for (let y = 0; y < oldH; y++) {
+        dst.set(src.subarray(y * rowBytes, (y + 1) * rowBytes), y * newW * 4);
+      }
+      return dst;
+    };
+    this.rgba = copyBlock(this.rgba);
+    if (this._covRgba) this._covRgba = copyBlock(this._covRgba);
+    this._covTex = null;
+    this._covTexVersion = -1;
+    const sx = oldW / newW, sy = oldH / newH;
+    for (const g of this.glyphs.values()) {
+      g.u0 *= sx; g.u1 *= sx;
+      g.v0 *= sy; g.v1 *= sy;
+    }
+    this.atlasW = newW;
+    this.atlasH = newH;
+    this._shelfX = 1;
+    this._shelfY = oldH + 1;
+    this._shelfH = 0;
+    this._dirtyRects.length = 0;
+    try { this._gpuTex?.destroy(); } catch { /* gone with device */ }
+    this._gpuTex = null;
+    this._gpuView = null;
+    this.resizeVersion++;
+    this.version++;
+    return true;
+  }
+
+  /** Coverage RGBA texture (`white RGB, alpha = smoothstep(0.46, 0.54, sdf)`) for WebGL 2 / Software fallback quads. */
+  getCoverageTexture() {
+    if (!this._covRgba) this._covRgba = buildCoverageRgba(this.rgba, false);
+    if (!this._covTex || this._covTexVersion !== this.version) {
+      this._covTex = { rgba: new Uint8Array(this._covRgba), width: this.atlasW, height: this.atlasH };
+      this._covTexVersion = this.version;
+    }
+    return this._covTex;
   }
 
   ensureGlyph(ch) {
@@ -308,16 +378,19 @@ export class RuntimeSdfAtlas {
       this._shelfH = 0;
     }
     if (this._shelfY + chH + 1 > this.atlasH) {
-      // Atlas full: gracefully reuse space glyph rather than overflowing
-      const fallback = { x0: 0, y0: 0, w: 0, h: 0, u0: 0, v0: 0, u1: 0, v1: 0, advance };
-      this.glyphs.set(ch, fallback);
-      return fallback;
+      if (!this._grow() || this._shelfY + chH + 1 > this.atlasH) {
+        warnOnce(`RuntimeSdfAtlas ("${this.fontFamily}"): ${this.atlasW}x${this.atlasH} glyph atlas is full (${this.glyphs.size} glyphs). Pass a prebuilt MSDF font or a larger atlas size.`);
+        const fallback = { x0: 0, y0: 0, w: 0, h: 0, u0: 0, v0: 0, u1: 0, v1: 0, advance };
+        this.glyphs.set(ch, fallback);
+        return fallback;
+      }
     }
     const ax = this._shelfX, ay = this._shelfY;
     this._shelfX += cw + 1;
     if (chH > this._shelfH) this._shelfH = chH;
 
     const patch = new Uint8Array(cw * chH * 4);
+    const cov = this._covRgba;
     for (let y = 0; y < chH; y++) {
       for (let x = 0; x < cw; x++) {
         const s = sdf[y * cw + x];
@@ -325,6 +398,9 @@ export class RuntimeSdfAtlas {
         patch[po] = s; patch[po + 1] = s; patch[po + 2] = s; patch[po + 3] = 255;
         const ao = ((ay + y) * this.atlasW + (ax + x)) * 4;
         this.rgba[ao] = s; this.rgba[ao + 1] = s; this.rgba[ao + 2] = s; this.rgba[ao + 3] = 255;
+        if (cov) {
+          cov[ao] = 255; cov[ao + 1] = 255; cov[ao + 2] = 255; cov[ao + 3] = sdfToCoverageAlpha(s, s, s, false);
+        }
       }
     }
     this._dirtyRects.push({ x: ax, y: ay, w: cw, h: chH, data: patch });
@@ -791,10 +867,12 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     bg: null,
     bgLayout: null,
     bgTexView: null,
+    atlasResizeVersion: font.resizeVersion ?? 0,
     fallbackAdded: false,
     uniF32: new Float32Array(44), // 176 bytes (16-byte aligned)
     ensureBindGroup(device, layout, sampler) {
       if (!device || !this.glyphBuf || !this.uniBuf) return null;
+      if (!customFont && this.atlasResizeVersion !== (font.resizeVersion ?? 0)) rebuild();
       let texView = null;
       if (customFont) {
         if (!this.customView) {
@@ -863,8 +941,28 @@ export function createMsdfText(viewer, id, text, opts = {}) {
     }
   };
 
+  let customCovTex = null;
+  const fallbackTexture = () => {
+    if (!customAtlasSource) return font.getCoverageTexture();
+    if (customCovTex) return customCovTex;
+    if (ArrayBuffer.isView(customAtlasSource)) {
+      customCovTex = { rgba: buildCoverageRgba(customAtlasSource, font.isMsdf), width: font.atlasW, height: font.atlasH };
+      return customCovTex;
+    }
+    if (customAtlasSource.rgba && ArrayBuffer.isView(customAtlasSource.rgba)) {
+      customCovTex = {
+        rgba: buildCoverageRgba(customAtlasSource.rgba, font.isMsdf),
+        width: customAtlasSource.width ?? font.atlasW,
+        height: customAtlasSource.height ?? font.atlasH,
+      };
+      return customCovTex;
+    }
+    return customAtlasSource;
+  };
+
   const rebuild = () => {
     block.layout = layoutTextGlyphs(currentText, font, style);
+    block.atlasResizeVersion = font.resizeVersion ?? 0;
     const glyphs = block.layout.glyphs;
     block.glyphCount = glyphs.length;
 
@@ -893,9 +991,9 @@ export function createMsdfText(viewer, id, text, opts = {}) {
       mgr._ensurePasses(style.depthTest !== false, style.depthTest === false);
       viewer.renderer?.opts?.onNeedsFrame?.();
     } else if (viewer && typeof viewer.add === 'function') {
-      // WebGL 2 / Software fallback: standard quad mesh wearing SDF atlas texture
+      // WebGL 2 / Software fallback: standard quad mesh wearing alpha-coverage texture (white RGB + smoothstepped SDF alpha)
       const mesh = buildFallbackQuadMesh(glyphs);
-      const texDesc = customAtlasSource ?? { rgba: font.rgba, width: font.atlasW, height: font.atlasH };
+      const texDesc = fallbackTexture();
       const mat = {
         color: style.color,
         unlit: true,

@@ -1081,7 +1081,8 @@ function buildGlyphDefs() {
   return g;
 }
 
-const GLYPHS = buildGlyphDefs();
+let GLYPHS = null;
+const getGlyphs = () => (GLYPHS ??= buildGlyphDefs());
 
 // Classic optical kerning adjustments (normalized to cap height 1.0)
 const KERNING = Object.freeze({
@@ -1108,7 +1109,7 @@ function resolveGlyph(ch, smallCapsScale, unsupported) {
   }
   const isLower = ch >= 'a' && ch <= 'z';
   const key = isLower ? ch.toUpperCase() : ch;
-  const def = GLYPHS[key];
+  const def = getGlyphs()[key];
   if (!def) {
     unsupported.add(ch);
     return { space: true, advance: 0.34, key: ' ', scale: 1.0 };

@@ -75,7 +75,7 @@ export interface PoissonScatterWasmOptions {
   worldSize?: number;
   /** Any number or text. */
   seed?: number | string;
-  /** maskSide x maskSide heights over the same square, at most 513 x 513. */
+  /** maskSide x maskSide heights over the same square, at most 4097 x 4097. */
   mask?: NumericArray | null;
   /** Default: the square root of `mask.length`. */
   maskSide?: number;
@@ -122,6 +122,17 @@ export interface BuildMeshletDagOptions {
   targetReduction?: number;
   /** Use the pure-JS fallback even when `meshlet.wasm` is loaded. */
   forceJs?: boolean;
+}
+
+export interface BuildMeshletDagWorkerOptions extends BuildMeshletDagOptions {
+  /** Optional abort signal cancelling a queued or in-flight worker job. */
+  signal?: AbortSignal | null;
+  /** Per-task timeout in milliseconds (default `60000`). */
+  timeoutMs?: number;
+  /** Queue priority (higher runs sooner, default `0`). */
+  priority?: number;
+  /** Optional custom worker pool created via `createWorkerPool()`. */
+  pool?: unknown;
 }
 
 export interface MeshletDagResult {
@@ -228,7 +239,7 @@ export declare function poissonScatterWasm(opts?: PoissonScatterWasmOptions): Po
 /** Build a Cluster LOD DAG + 8-way group BVH + quantized 16 B/vert & `u8x3` triangles via `gelatin-meshlet` WASM (or JS fallback). */
 export declare function buildMeshletDagWasm(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): MeshletDagResult;
 /** Build a Cluster LOD DAG off-thread inside an inline `Blob` Web Worker (Transferables only, SSR/Node safe fallback). */
-export declare function buildMeshletDagWorker(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagOptions): Promise<MeshletDagResult>;
+export declare function buildMeshletDagWorker(meshOrInputs: MeshData | MeshletDagMeshInput, opts?: BuildMeshletDagWorkerOptions): Promise<MeshletDagResult>;
 /** Compute Meyer (2003) cotangent curvature & cavity AO attributes via `#![no_std]` SIMD128 `meshlet.wasm` (with pure-JS fallback). */
 export declare function computeSurfaceDerivativesWasm(
   meshOrInputs: MeshData | (MeshletDagMeshInput & { attributes?: NumericArray | null }),
@@ -247,8 +258,20 @@ export declare function traceRayCwbvhWasm(
 
 /** Returns true when browser Web Workers + `Blob` object URLs are available (safe in SSR/Node). */
 export declare function isWorkerSupported(): boolean;
+/** Default worker pool concurrency based on `navigator.hardwareConcurrency`. */
+export declare function defaultWorkerPoolSize(): number;
 /** Spawn an inline `Blob` Web Worker from JS source text (zero COOP/COEP, auto-revokes object URL). */
 export declare function createBlobWorker(sourceCode: string, opts?: { type?: 'classic' | 'module'; name?: string }): BlobWorkerHandle | null;
+/** Create a persistent cancellable Transferable worker pool. */
+export declare function createWorkerPool(workerCode: string, opts?: { size?: number; name?: string }): {
+  submit<T = unknown>(payload: unknown, opts?: { priority?: number; signal?: AbortSignal | null; timeoutMs?: number; transferables?: Transferable[]; fallback?: () => T | Promise<T> }): Promise<T>;
+  dispose(): void;
+  readonly size: number;
+};
+/** Shared meshlet build worker pool. */
+export declare function getSharedMeshletWorkerPool(): ReturnType<typeof createWorkerPool>;
+/** Terminate shared worker pools. */
+export declare function disposeSharedWorkerPools(): void;
 /** Run a self-contained function inside a one-shot inline `Blob` Worker using Transferables, falling back on main thread when unavailable. */
 export declare function runInBlobWorker<T, R>(fn: (payload: T) => R | Promise<R>, payload: T, transferables?: Transferable[]): Promise<R>;
 

@@ -66,20 +66,33 @@ fn cs_cube_to_oct_mip(@builtin(global_invocation_id)gid:vec3u){
 
 /** Bytes per sample per WebGPU 1.0 Table "Color target formats" (`maxColorAttachmentBytesPerSample <= 32`). */
 export const MRT_FORMAT_BPP = /* @__PURE__ */ Object.freeze({
-  r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1,
-  rg8unorm: 2, rg8snorm: 2, rg8uint: 2, rg8sint: 2, r16float: 2, r16uint: 2, r16sint: 2,
-  rgba8unorm: 4, 'rgba8unorm-srgb': 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4,
-  rgb10a2unorm: 4, rg11b10ufloat: 4, rg16float: 4, rg16uint: 4, rg16sint: 4,
+  r8unorm: 1, r8uint: 1, r8sint: 1,
+  rg8unorm: 2, rg8uint: 2, rg8sint: 2, r16float: 2, r16uint: 2, r16sint: 2,
+  rgba8unorm: 8, 'rgba8unorm-srgb': 8, bgra8unorm: 8, 'bgra8unorm-srgb': 8,
+  rgba8uint: 4, rgba8sint: 4,
+  rgb10a2unorm: 8, rgb10a2uint: 8, rg11b10ufloat: 8,
+  rg16float: 4, rg16uint: 4, rg16sint: 4,
   r32float: 4, r32uint: 4, r32sint: 4,
   rgba16float: 8, rgba16uint: 8, rgba16sint: 8, rg32float: 8, rg32uint: 8, rg32sint: 8,
   rgba32float: 16, rgba32uint: 16, rgba32sint: 16,
 });
 
+/** Per-format alignment per WebGPU 1.0 Table "Color target formats" (1 for 8-bit, 2 for 16-bit, 4 for 32-bit/packed). */
+export const MRT_FORMAT_ALIGN = /* @__PURE__ */ Object.freeze({
+  r8unorm: 1, r8uint: 1, r8sint: 1,
+  rg8unorm: 1, rg8uint: 1, rg8sint: 1,
+  rgba8unorm: 1, 'rgba8unorm-srgb': 1, bgra8unorm: 1, 'bgra8unorm-srgb': 1, rgba8uint: 1, rgba8sint: 1,
+  r16float: 2, r16uint: 2, r16sint: 2, rg16float: 2, rg16uint: 2, rg16sint: 2, rgba16float: 2, rgba16uint: 2, rgba16sint: 2,
+  rgb10a2unorm: 4, rgb10a2uint: 4, rg11b10ufloat: 4,
+  r32float: 4, r32uint: 4, r32sint: 4, rg32float: 4, rg32uint: 4, rg32sint: 4, rgba32float: 4, rgba32uint: 4, rgba32sint: 4,
+});
+
+// Default formats for the 6 built-in AOVs fit in exactly 32 B/sample (8 + 4 + 8 + 2 -> align4=24 + 4 + 4 = 32 B).
 const AOV_DEFAULTS = /* @__PURE__ */ Object.freeze({
   beauty: 'rgba16float',
-  normal: 'rgba16float',
+  normal: 'rg16float',
   albedo: 'rgba8unorm',
-  roughness: 'rgba8unorm',
+  roughness: 'rg8unorm',
   depth: 'r32float',
   pickId: 'r32uint',
 });
@@ -104,8 +117,8 @@ export function validateMrtAttachments(device, specs) {
     const format = s.format ?? AOV_DEFAULTS[aov] ?? 'rgba16float';
     const bpp = MRT_FORMAT_BPP[format];
     if (!bpp) throw new RangeError(`[Gelatin] renderToTexture unsupported MRT format "${format}" at attachment ${i}.`);
-    // Align attachment stride to its natural alignment (max 4 B alignment per WebGPU 1.0 spec).
-    const align = Math.min(4, bpp);
+    // Align attachment stride to its WebGPU 1.0 component alignment (1 for 8-bit, 2 for 16-bit, 4 for 32-bit/packed).
+    const align = MRT_FORMAT_ALIGN[format] ?? Math.min(4, bpp);
     totalBps = Math.ceil(totalBps / align) * align + bpp;
     return {
       index: i,
@@ -144,7 +157,11 @@ export function buildMrtAovWgsl(attachments) {
           ? `out.c${i} = vec4i(i32(i.pickId), 0, 0, 1);`
           : `out.c${i} = vec4f(f32(i.pickId), 0.0, 0.0, 1.0);`);
     } else if (aov === 'normal') {
-      assigns.push(`out.c${i} = vec4f(N * 0.5 + 0.5, rough);`);
+      if (format === 'rg16float' || format === 'rg8unorm') {
+        assigns.push(`let _nO = N / max(abs(N.x) + abs(N.y) + abs(N.z), 1e-6); let _nF = select(_nO.xz, (vec2f(1.0) - abs(_nO.zx)) * vec2f(select(-1.0, 1.0, _nO.x >= 0.0), select(-1.0, 1.0, _nO.z >= 0.0)), _nO.y < 0.0); out.c${i} = vec4f(_nF * 0.5 + 0.5, 0.0, 1.0);`);
+      } else {
+        assigns.push(`out.c${i} = vec4f(N * 0.5 + 0.5, rough);`);
+      }
     } else if (aov === 'albedo') {
       assigns.push(`out.c${i} = vec4f(albedo, alpha);`);
     } else if (aov === 'roughness') {
@@ -543,20 +560,14 @@ export function runRenderToCubemapOp(r, position, timeSec = 0, opts = {}) {
   const snap = saveAsideState(r, opts.excludeIds);
   try {
     const t = Number.isFinite(timeSec) ? timeSec : snap.savedTime;
-    const ox = r._rteActive ? r._rteOrigin[0] : 0;
-    const oy = r._rteActive ? r._rteOrigin[1] : 0;
-    const oz = r._rteActive ? r._rteOrigin[2] : 0;
-    const eyeRel = [pos[0] - ox, pos[1] - oy, pos[2] - oz];
     for (let f = 0; f < 6; f++) {
       const face = CUBEMAP_FACES[f];
       const target = [pos[0] + face.dir[0], pos[1] + face.dir[1], pos[2] + face.dir[2]];
-      const targetRel = [eyeRel[0] + face.dir[0], eyeRel[1] + face.dir[1], eyeRel[2] + face.dir[2]];
-      const view = mat4.lookAt(eyeRel, targetRel, face.up, new Float32Array(16));
-      const vp = mat4.multiply(proj, view, new Float32Array(16));
+      // Pass world pos/target/up + projReversedZ only (no pre-baked RTE view/viewProj) so writeFrameOp builds view for the exact origin it selects.
       const faceCam = {
         eye: pos, pos, target, up: face.up,
         fovY: Math.PI * 0.5, aspect: 1, near, far,
-        view, projReversedZ: proj, viewProjReversedZ: vp,
+        projReversedZ: proj,
       };
       r.render(faceCam, t, { force: true, viewport: [0, 0, size, size], targetTexture: scratch, targetFormat: format });
       const enc = d.createCommandEncoder({ label: `cubemap-yflip-${f}` });

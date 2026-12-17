@@ -470,12 +470,20 @@ export class HugeWorldPasses {
     const xformKey = `${w.shadowVersion}:${r._floatingOrigin.epoch}`;
     const list = w.records.list;
 
+    const isValidDdgiMesh = (src) => {
+      if (!src) return false;
+      const g = typeof src.getBlasProxy === 'function' ? (src.getBlasProxy() ?? src) : src;
+      if (!g?.positions || g.positions.length < 9) return false;
+      if (g.indices && g.indices.length < 3) return false;
+      return true;
+    };
+
     // Fast topology check: same visible records, mesh sources, and material slots -> incremental TLAS refit (0 BLAS rebuilds!)
     let visCount = 0;
     let topoSame = Boolean(this._ddgiBvh && this._ddgiTopoRecs.length > 0);
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
-      if (!rec.visible || !rec.mesh?.source?.positions) continue;
+      if (!rec.visible || !isValidDdgiMesh(rec.mesh?.source)) continue;
       if (topoSame) {
         const prev = this._ddgiTopoRecs[visCount];
         if (!prev || prev.rec !== rec || prev.mesh !== rec.mesh.source || prev.matSlot !== (rec.material?.slot ?? -1)) topoSame = false;
@@ -498,14 +506,17 @@ export class HugeWorldPasses {
       if (enc && this._sceneBufMod.GpuTlasBuilder && !this._ddgiTlasBuilder) {
         this._ddgiTlasBuilder = new this._sceneBufMod.GpuTlasBuilder(r.device, { initialCapacity: visCount });
       }
-      this._sceneBufMod.refitPackedSceneTransforms(this._ddgiBvh, this._ddgiObjScratch, {
+      const refitted = this._sceneBufMod.refitPackedSceneTransforms(this._ddgiBvh, this._ddgiObjScratch, {
         device: r.device,
         encoder: enc,
         tlasBuilder: this._ddgiTlasBuilder,
       });
-      this._ddgiXformKey = xformKey;
-      this.ddgiTlasRefits++;
-      return this._ddgiBvh;
+      if (refitted) {
+        this._ddgiXformKey = xformKey;
+        this.ddgiTlasRefits++;
+        return this._ddgiBvh;
+      }
+      // Refit returned null (e.g., instance count mismatch) -> fall through to full CWBVH rebuild!
     }
 
     // Topology changed (added/removed/mesh swapped/material changed): full CWBVH BLAS + TLAS build.
@@ -514,7 +525,7 @@ export class HugeWorldPasses {
     const objects = [];
     for (let i = 0; i < list.length; i++) {
       const rec = list[i];
-      if (!rec.visible || !rec.mesh?.source?.positions) continue;
+      if (!rec.visible || !isValidDdgiMesh(rec.mesh?.source)) continue;
       const m = new Float32Array(rec.matrix);
       m[12] = rec.pos64[0] - ox;
       m[13] = rec.pos64[1] - oy;
@@ -896,6 +907,7 @@ export class HugeWorldPasses {
       const fbW = Math.max(1, (drsW ?? ctx.width) | 0);
       const fbH = Math.max(1, (drsH ?? ctx.height) | 0);
       this.rvt.encodeFeedbackPass(enc, depthView, r._invViewProj, fbW, fbH, { readbackSlot: slot });
+      const snap = this.rvt.getFeedbackSnapshot?.(slot) ?? null;
       const rb = this.rvt.gpu?.feedbackReadback?.[slot];
       if (rb && !this._rvtReading[slot] && (rb.mapState ?? 'unmapped') === 'unmapped') {
         this._rvtReading[slot] = true;
@@ -904,7 +916,7 @@ export class HugeWorldPasses {
           return rb.mapAsync(GPUMapMode.READ).then(() => {
             if (!this._disposed && this.rvt && !this.rvt._disposed) {
               const keys = new Uint32Array(rb.getMappedRange().slice(0));
-              this.rvt.processFeedbackKeys(keys);
+              this.rvt.processFeedbackKeys(keys, snap);
             }
             rb.unmap();
           });

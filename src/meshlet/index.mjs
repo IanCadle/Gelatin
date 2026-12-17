@@ -22,7 +22,7 @@ import {
   ROOT_PARENT_ERROR,
   DEFAULT_MAX_SLAB_BYTES,
   buildClodHierarchy,
-  buildMeshletHierarchyAsync,
+  buildMeshletHierarchyAsync as buildClodHierarchyAsync,
   primeMeshletWasm,
   computeSmoothNormals,
   computeMeshContentHash,
@@ -36,7 +36,6 @@ export {
   MESHLET_BVH_BYTES,
   MESHLET_INSTANCE_BYTES,
   DEFAULT_MAX_SLAB_BYTES,
-  buildMeshletHierarchyAsync,
   primeMeshletWasm,
   computeMeshContentHash,
   openMeshletCache,
@@ -44,38 +43,42 @@ export {
 };
 
 const MAX_VISIBLE_CLUSTERS = 1 << 20;
-const MAX_WORK_QUEUE_TILES = 1 << 20;
 const DEFAULT_HIZ_MIN_CLUSTERS = 500;
 const DEFAULT_BVH_MIN_CLUSTERS = 128;
 const GIANT_SINGLE_INSTANCE_BVH_THRESHOLD = 8192;
-const len3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
-const prevPow2 = (n) => { let p = 1; while ((p << 1) <= n) p <<= 1; return p; };
+const len3 = Math.hypot;
 
 // Lazy dynamic chunk loaders (0 KB in base @gelatin/engine/meshlet bundle; clear promise on rejection so retries succeed `32.09`!)
 import { HIZ_WORKGROUP_WGSL, HIZ_WORKGROUP_CHAIN_WGSL, ensureHiZImpl, buildHiZPyramidImpl } from './hiz.mjs';
 export { HIZ_WORKGROUP_WGSL, HIZ_WORKGROUP_CHAIN_WGSL };
 
-let _visBufMod = null, _visBufProm = null;
-let _streamMod = null, _streamProm = null;
-let _dagMod = null, _dagProm = null;
-let _statsMod = null, _statsModProm = null;
-const loadStatsMod = () => (_statsMod ? Promise.resolve(_statsMod) : (_statsModProm ??= import('./stats.mjs').then((m) => (_statsMod = m), (e) => { _statsModProm = null; throw e; })));
-export function loadVisBufferModule() {
-  return _visBufMod ? Promise.resolve(_visBufMod) : (_visBufProm ??= import('./visbuffer.mjs').then((m) => (_visBufMod = m), (e) => { _visBufProm = null; throw e; }));
-}
-export function loadMeshletStreamingModule() {
-  return _streamMod ? Promise.resolve(_streamMod) : (_streamProm ??= import('./stream.mjs').then((m) => (_streamMod = m), (e) => { _streamProm = null; throw e; }));
-}
-export function loadDagStreamerModule() {
-  return _dagMod ? Promise.resolve(_dagMod) : (_dagProm ??= import('./dag-streamer.mjs').then((m) => (_dagMod = m), (e) => { _dagProm = null; throw e; }));
-}
+const makeLazy = (load) => {
+  const s = { m: null, p: null };
+  const fn = () => (s.m ? Promise.resolve(s.m) : (s.p ??= load().then((x) => (s.m = x), (e) => { s.p = null; throw e; })));
+  fn.s = s;
+  return fn;
+};
+const loadStatsMod = makeLazy(() => import('./stats.mjs'));
+export const loadVisBufferModule = makeLazy(() => import('./visbuffer.mjs'));
+export const loadMeshletStreamingModule = makeLazy(() => import('./stream.mjs'));
+export const loadDagStreamerModule = makeLazy(() => import('./dag-streamer.mjs'));
+
+const wrapBlas = (h) => {
+  const fn = h?.getBlasProxy;
+  if (typeof fn === 'function') h.getBlasProxy = (...a) => { const p = fn.apply(h, a); if (p && p.reductionRatio == null) p.reductionRatio = p.ratio; return p; };
+  return h;
+};
 
 /**
  * Build a real Cluster LOD DAG with 8-way group BVH, exact S^2 normal cones, un-inflated QEM errors,
  * 16 B/vert + u8x3 quantized buffers, and a 1-5% coarse CWBVH BLAS proxy (`asset.getBlasProxy()`).
  */
 export function buildMeshletHierarchy(mesh, settings = {}) {
-  return buildClodHierarchy(mesh, settings);
+  return wrapBlas(buildClodHierarchy(mesh, settings));
+}
+
+export function buildMeshletHierarchyAsync(mesh, settings = {}) {
+  return buildClodHierarchyAsync(mesh, settings).then(wrapBlas);
 }
 
 // ============================================================================
@@ -85,7 +88,7 @@ export function buildMeshletHierarchy(mesh, settings = {}) {
 function readCamera(camera, width, height) {
   const cam = camera ?? {}, v = cam.view;
   const eye = cam.pos ?? cam.position ?? cam.eye ?? (v ? [0, 4, 8].map((o) => -(v[o] * v[12] + v[o + 1] * v[13] + v[o + 2] * v[14])) : [0, 3, 10]);
-  const given = cam.fovY ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given, near = cam.near ?? 0.05;
+  const given = cam.fovY ?? cam.fovDeg ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given, near = cam.near ?? 0.05;
   const vp = cam.viewProjReversedZ ?? cam.viewProj ?? mat4.multiply(
     cam.projReversedZ ?? cam.proj ?? mat4.perspectiveReversedZ(fov, Math.max(1, width) / Math.max(1, height), near, cam.far ?? 1500),
     v ?? mat4.lookAt(eye, cam.target ?? cam.lookAt ?? [0, 0, 0], cam.up ?? [0, 1, 0]),
@@ -96,11 +99,7 @@ function readCamera(camera, width, height) {
 
 const pack4x8Unorm = (a, b, c, d) => [a, b, c, d].reduce((n, v, i) => n | (Math.round(clamp(v, 0, 1) * 255) << (i * 8)), 0) >>> 0;
 
-const INSTANCE_KEYS = [
-  'id', 'assetIndex', 'pos', 'rot', 'quat', 'scale', 'matrix',
-  'materialIndex', 'materialId', 'color', 'roughness', 'metallic',
-  'pickId', 'errorScale', 'lodBias', 'disableConeCull',
-];
+const INSTANCE_KEYS = 'id assetIndex pos rot quat scale matrix materialIndex materialId color roughness metallic pickId errorScale lodBias disableConeCull'.split(' ');
 
 function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runtimeId = 'meshlet') {
   const arr = list ?? [{}];
@@ -113,44 +112,30 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
 
   for (let i = 0; i < arr.length; i++) {
     const inst = arr[i] ?? {}, aIdx = inst.assetIndex ?? 0, where = `meshlet instance ${inst.id ?? i}`;
-    if (!assets[aIdx]) throw new RangeError(`[Gelatin] Meshlet instance ${i} has invalid assetIndex=${aIdx} (valid range: 0..${assets.length - 1}).`);
+    if (!assets[aIdx]) throw new RangeError(`Meshlet instance ${i}: bad assetIndex ${aIdx}`);
     warnUnknownKeys(inst, INSTANCE_KEYS, where);
-    const mc = assets[aIdx].stats.totalMeshlets;
+    const a = assets[aIdx], mc = a.stats.totalMeshlets;
     const m = normalizeTransform(inst, null, where).matrix, o = i * 24;
-    const s0 = len3(m[0], m[1], m[2]), s1 = len3(m[4], m[5], m[6]), s2 = len3(m[8], m[9], m[10]);
-    const maxS = Math.max(s0, s1, s2, 1e-6), minS = Math.min(s0, s1, s2);
-    const aspect = minS > 1e-6 ? maxS / minS : 1e6;
-    const orth = Math.abs(m[0] * m[4] + m[1] * m[5] + m[2] * m[6]) + Math.abs(m[0] * m[8] + m[1] * m[9] + m[2] * m[10]) + Math.abs(m[4] * m[8] + m[5] * m[9] + m[6] * m[10]);
-    const isSheared = orth > maxS * maxS * 0.02;
-    const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
-    const material = inst.materialIndex ?? inst.materialId;
-    const col = parseColorLinear(inst.color, null, where);
-    const hasRough = inst.roughness != null, hasMetal = inst.metallic != null;
-    const flags =
-      ((det < 0 || aspect > 2.5 || isSheared || inst.disableConeCull) ? 1 : 0) |
-      (col ? 2 : 0) | (hasRough ? 4 : 0) | (hasMetal ? 8 : 0) |
-      (!hasOwnMats && material == null && (col || hasRough || hasMetal) ? 16 : 0) |
-      (det < 0 ? 32 : 0);
+    const [m0, m1, m2, , m4, m5, m6, , m8, m9, m10, , m12, m13, m14] = m;
+    const s0 = len3(m0, m1, m2), s1 = len3(m4, m5, m6), s2 = len3(m8, m9, m10);
+    const maxS = Math.max(s0, s1, s2, 1e-6), minS = Math.min(s0, s1, s2), aspect = minS > 1e-6 ? maxS / minS : 1e6;
+    const isSheared = Math.abs(m0 * m4 + m1 * m5 + m2 * m6) + Math.abs(m0 * m8 + m1 * m9 + m2 * m10) + Math.abs(m4 * m8 + m5 * m9 + m6 * m10) > maxS * maxS * 0.02;
+    const det = m0 * (m5 * m10 - m6 * m9) - m4 * (m1 * m10 - m2 * m9) + m8 * (m1 * m6 - m2 * m5);
+    const material = inst.materialIndex ?? inst.materialId, col = parseColorLinear(inst.color, null, where);
+    const hasR = inst.roughness != null, hasM = inst.metallic != null;
+    const flags = ((det < 0 || aspect > 2.5 || isSheared || inst.disableConeCull) ? 1 : 0) | (col ? 2 : 0) | (hasR ? 4 : 0) | (hasM ? 8 : 0)
+      | (!hasOwnMats && material == null && (col || hasR || hasM) ? 16 : 0) | (det < 0 ? 32 : 0);
     const id = inst.id != null ? String(inst.id) : `${runtimeId}_${i}`;
     const pickId = resolveUniquePickId(`${runtimeId}:${i}:${id}`, used, inst.pickId ?? null);
     picks.set(pickId, { id, instanceIndex: i });
-    if (material != null && !(Number.isInteger(material) && material >= 0)) {
-      warnOnce(`${where}: a material is given by its place in the list, not by ${JSON.stringify(material)}. The first one is used.`);
-    }
+    if (material != null && !(Number.isInteger(material) && material >= 0)) warnOnce(`${where}: material must be chosen by its place in the list, not by ${JSON.stringify(material)}`);
     materials[i] = material ?? 0;
-    const rawPos = inst.matrix?.length >= 16 ? [inst.matrix[12], inst.matrix[13], inst.matrix[14]] : inst.pos;
-    pos64[i * 3] = Number(rawPos?.[0] ?? m[12] ?? 0);
-    pos64[i * 3 + 1] = Number(rawPos?.[1] ?? m[13] ?? 0);
-    pos64[i * 3 + 2] = Number(rawPos?.[2] ?? m[14] ?? 0);
-    f32.set([m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14], maxS, inst.errorScale ?? 1, inst.lodBias ?? 0, aspect], o);
-    u32.set([
-      assetStarts[aIdx], mc, materials[i], pickId,
-      pack4x8Unorm(...(col ?? [1, 1, 1]), hasRough ? clamp(Number(inst.roughness), 0.03, 0.98) : 0.42),
-      pack4x8Unorm(hasMetal ? Number(inst.metallic) : 0, 0, 0, 0),
-      flags, aIdx,
-    ], o + 16);
+    const rp = inst.matrix?.length >= 16 ? [m12, m13, m14] : inst.pos;
+    pos64.set([Number(rp?.[0] ?? m12 ?? 0), Number(rp?.[1] ?? m13 ?? 0), Number(rp?.[2] ?? m14 ?? 0)], i * 3);
+    f32.set([m0, m4, m8, m12, m1, m5, m9, m13, m2, m6, m10, m14, maxS, inst.errorScale ?? 1, inst.lodBias ?? 0, aspect], o);
+    u32.set([assetStarts[aIdx], mc, materials[i], pickId, pack4x8Unorm(...(col ?? [1, 1, 1]), hasR ? clamp(Number(inst.roughness), 0.03, 0.98) : 0.42), pack4x8Unorm(hasM ? Number(inst.metallic) : 0, 0, 0, 0), flags, aIdx], o + 16);
     work += mc;
-    lod0Tris += assets[aIdx].stats.lod0Tris ?? assets[aIdx].stats.lod0Triangles ?? 0;
+    lod0Tris += a.stats.lod0Tris ?? a.stats.lod0Triangles ?? 0;
     maxWorkTiles += Math.ceil(largestLod[aIdx] / 64);
     maxVisibleClusters += largestLod[aIdx];
   }
@@ -158,23 +143,19 @@ function packInstancesBatch(assets, assetStarts, list, hasOwnMats = false, runti
 }
 
 function computeBatchWorldBounds(assets, batchData) {
-  let mnX = Infinity, mnY = Infinity, mnZ = Infinity, mxX = -Infinity, mxY = -Infinity, mxZ = -Infinity;
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
   const f = batchData.f32, u = batchData.u32;
   for (let i = 0; i < batchData.count; i++) {
-    const o = i * 24, a = assets[u[o + 23]];
-    const bc = a.bounds.center, br = a.bounds.radius * f[o + 12];
-    const wx = f[o] * bc[0] + f[o + 1] * bc[1] + f[o + 2] * bc[2] + f[o + 3];
-    const wy = f[o + 4] * bc[0] + f[o + 5] * bc[1] + f[o + 6] * bc[2] + f[o + 7];
-    const wz = f[o + 8] * bc[0] + f[o + 9] * bc[1] + f[o + 10] * bc[2] + f[o + 11];
-    if (wx - br < mnX) mnX = wx - br; if (wx + br > mxX) mxX = wx + br;
-    if (wy - br < mnY) mnY = wy - br; if (wy + br > mxY) mxY = wy + br;
-    if (wz - br < mnZ) mnZ = wz - br; if (wz + br > mxZ) mxZ = wz + br;
+    const o = i * 24, a = assets[u[o + 23]], bc = a.bounds.center, br = a.bounds.radius * f[o + 12];
+    for (let k = 0; k < 3; k++) {
+      const r = o + k * 4, w = f[r] * bc[0] + f[r + 1] * bc[1] + f[r + 2] * bc[2] + f[r + 3];
+      if (w - br < mn[k]) mn[k] = w - br;
+      if (w + br > mx[k]) mx[k] = w + br;
+    }
   }
-  if (!Number.isFinite(mnX)) return null;
-  return {
-    center: [(mnX + mxX) * 0.5, (mnY + mxY) * 0.5, (mnZ + mxZ) * 0.5],
-    radius: Math.max(0.05, len3((mxX - mnX) * 0.5, (mxY - mnY) * 0.5, (mxZ - mnZ) * 0.5)),
-  };
+  if (!Number.isFinite(mn[0])) return null;
+  const c = [0, 1, 2].map((k) => (mn[k] + mx[k]) * 0.5);
+  return { center: c, radius: Math.max(0.05, len3(mx[0] - c[0], mx[1] - c[1], mx[2] - c[2])) };
 }
 
 // ============================================================================
@@ -182,9 +163,8 @@ function computeBatchWorldBounds(assets, batchData) {
 // ============================================================================
 
 const CUT_SETTINGS = /* @__PURE__ */ (() => ({
-  errorThresholdPx: numberFrom(0), enableConeCull: ANYTHING, enableFrustumCull: ANYTHING,
-  enableLodCut: ANYTHING, forcedLod: numberFrom(-1, 11), maxDrawDist: numberFrom(0),
-  cullMode: oneOf(['none', 'front', 'back']),
+  ...Object.fromEntries('enableConeCull enableFrustumCull enableLodCut'.split(' ').map((k) => [k, ANYTHING])),
+  errorThresholdPx: numberFrom(0), forcedLod: numberFrom(-1, 15), maxDrawDist: numberFrom(0), cullMode: oneOf(['none', 'front', 'back']),
 }))();
 
 export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = {}, settings = {}) {
@@ -195,156 +175,77 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
   const planes = new Float32Array(24);
   extractReversedZFrustumPlanes(vp, planes);
 
-  const thresh = opts.errorThresholdPx ?? 1.5;
-  const cullMode = opts.cullMode ?? 'back';
-  const useFrustum = opts.enableFrustumCull !== false;
+  const [thresh, cullMode, useFrustum, useLod, forcedLod, maxDrawDist] = [opts.errorThresholdPx ?? 1.5, opts.cullMode ?? 'back', opts.enableFrustumCull !== false, opts.enableLodCut !== false, opts.forcedLod != null ? (opts.forcedLod | 0) : -1, opts.maxDrawDist ?? 0];
   const useCone = opts.enableConeCull !== false && cullMode === 'back' && !isOrtho;
-  const useLod = opts.enableLodCut !== false;
-  const forcedLod = opts.forcedLod != null ? (opts.forcedLod | 0) : -1;
-  const maxDrawDist = opts.maxDrawDist ?? 0;
-
   const assetStarts = new Uint32Array(assets.length);
   let cursorM = 0, maxLods = 1;
-  for (let a = 0; a < assets.length; a++) {
-    assetStarts[a] = cursorM;
-    cursorM += assets[a].stats.totalMeshlets;
-    if (assets[a].stats.lodLevels > maxLods) maxLods = assets[a].stats.lodLevels;
-  }
-  const batch = packInstancesBatch(assets, assetStarts, instances);
-  const iF32 = batch.f32, iU32 = batch.u32;
-
-  const visible = [];
-  const perLodVisible = new Array(maxLods).fill(0);
-  const perLodTriangles = new Array(maxLods).fill(0);
+  assets.forEach((a, i) => { assetStarts[i] = cursorM; cursorM += a.stats.totalMeshlets; maxLods = Math.max(maxLods, a.stats.lodLevels); });
+  const batch = packInstancesBatch(assets, assetStarts, instances), { f32: iF32, u32: iU32 } = batch;
+  const visible = [], perLodVisible = new Array(maxLods).fill(0), perLodTriangles = new Array(maxLods).fill(0), stack = new Int32Array(512);
   let visibleTriangles = 0, culledFrustum = 0, culledCone = 0, culledLod = 0, bvhNodesVisited = 0;
-  const stack = new Int32Array(512);
-
-  const projError = (err, wx, wy, wz, wr, errScale, sgn = -1) => (err >= ROOT_PARENT_ERROR * 0.5 ? 1e30 : ((err * errScale) / (isOrtho ? 1 : Math.max(len3(wx - camPos[0], wy - camPos[1], wz - camPos[2]) + sgn * wr, 0.05))) * projScale);
-
-  const outFrust = (x, y, z, r) => {
+  const pErr = (err, x, y, z, r, es) => (err >= ROOT_PARENT_ERROR * 0.5 ? 1e30 : ((err * es) / (isOrtho ? 1 : Math.max(len3(x - camPos[0], y - camPos[1], z - camPos[2]) + r, 0.05))) * projScale);
+  const outF = (x, y, z, r) => {
     if (!useFrustum) return false;
-    for (let p = 0; p < 6; p++) if (planes[p * 4] * x + planes[p * 4 + 1] * y + planes[p * 4 + 2] * z + planes[p * 4 + 3] < -r) return true;
+    for (let p = 0; p < 24; p += 4) if (planes[p] * x + planes[p + 1] * y + planes[p + 2] * z + planes[p + 3] < -r) return true;
     return false;
   };
   for (let ii = 0; ii < batch.count; ii++) {
-    const io = ii * 24;
-    const aIdx = iU32[io + 23];
-    const asset = assets[aIdx];
-    const mF = asset.meshletDescriptors, mU = asset.meshletDescriptorsU32;
-    const mc = asset.stats.totalMeshlets;
+    const io = ii * 24, aIdx = iU32[io + 23], asset = assets[aIdx], mF = asset.meshletDescriptors, mU = asset.meshletDescriptorsU32, mc = asset.stats.totalMeshlets;
     const lrs = asset.lodRanges ?? [{ start: 0, count: mc, minErr: 0, maxParentErr: ROOT_PARENT_ERROR }];
-    const maxAssetLod = Math.max(0, lrs.length - 1);
-    const m00 = iF32[io], m01 = iF32[io + 1], m02 = iF32[io + 2], tx = iF32[io + 3];
-    const m10 = iF32[io + 4], m11 = iF32[io + 5], m12 = iF32[io + 6], ty = iF32[io + 7];
-    const m20 = iF32[io + 8], m21 = iF32[io + 9], m22 = iF32[io + 10], tz = iF32[io + 11];
-    const bScale = iF32[io + 12], lodBias = iF32[io + 14];
-    const errScale = bScale * iF32[io + 13] * Math.pow(2, -lodBias);
-    const noConeInst = (iU32[io + 22] & 1) !== 0;
-
-    const xform = (x, y, z) => [m00 * x + m01 * y + m02 * z + tx, m10 * x + m11 * y + m12 * z + ty, m20 * x + m21 * y + m22 * z + tz];
-
-    // Instance-level frustum + subpixel rejection
-    const bc = asset.bounds.center;
-    const [owx, owy, owz] = xform(bc[0], bc[1], bc[2]);
-    const owr = asset.bounds.radius * bScale;
-    if (outFrust(owx, owy, owz, owr)) { culledFrustum += mc; continue; }
+    const [m00, m01, m02, tx, m10, m11, m12, ty, m20, m21, m22, tz, bScale, eSc, lodBias] = iF32.subarray(io, io + 15);
+    const es = bScale * eSc * (2 ** -lodBias), noCone = (iU32[io + 22] & 1) !== 0;
+    const xf = (x, y, z) => [m00 * x + m01 * y + m02 * z + tx, m10 * x + m11 * y + m12 * z + ty, m20 * x + m21 * y + m22 * z + tz];
+    const cr = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const r0 = [m00, m01, m02], cf = [cr([m10, m11, m12], [m20, m21, m22]), cr([m20, m21, m22], r0), cr(r0, [m10, m11, m12])];
+    const cfS = (r0[0] * cf[0][0] + r0[1] * cf[0][1] + r0[2] * cf[0][2]) < 0 ? -1 : 1;
+    const [owx, owy, owz] = xf(...asset.bounds.center), owr = asset.bounds.radius * bScale;
     const ods = len3(owx - camPos[0], owy - camPos[1], owz - camPos[2]);
-    const pxR = isOrtho ? (owr * projScale) : ((owr / Math.max(ods, 0.05)) * projScale);
-    if ((maxDrawDist > 0 && ods - owr > maxDrawDist) || (useFrustum && pxR < 0.45)) {
-      culledFrustum += mc; continue;
-    }
-
-    const testCluster = (mi, checkDagCut) => {
-      const mo = mi * 20;
-      const [wx, wy, wz] = xform(mF[mo], mF[mo + 1], mF[mo + 2]);
-      const wr = mF[mo + 3] * bScale;
-
-      if (checkDagCut) {
-        const [pwx, pwy, pwz] = xform(mF[mo + 4], mF[mo + 5], mF[mo + 6]);
-        const pwr = mF[mo + 7] * bScale;
-        const selfPx = projError(mF[mo + 12], wx, wy, wz, wr, errScale);
-        const parentPx = projError(mF[mo + 13], pwx, pwy, pwz, pwr, errScale);
-        if (!(selfPx <= thresh && parentPx > thresh)) { culledLod++; return; }
+    if (outF(owx, owy, owz, owr) || (maxDrawDist > 0 && ods - owr > maxDrawDist) || (useFrustum && (isOrtho ? owr : owr / Math.max(ods, 0.05)) * projScale < 0.45)) { culledFrustum += mc; continue; }
+    const testCl = (mi, dag) => {
+      const mo = mi * 20, [wx, wy, wz] = xf(mF[mo], mF[mo + 1], mF[mo + 2]), wr = mF[mo + 3] * bScale;
+      if (dag) {
+        const [px, py, pz] = xf(mF[mo + 4], mF[mo + 5], mF[mo + 6]);
+        if (!(pErr(mF[mo + 12], wx, wy, wz, -wr, es) <= thresh && pErr(mF[mo + 13], px, py, pz, -mF[mo + 7] * bScale, es) > thresh)) { culledLod++; return; }
       }
-
-      if (outFrust(wx, wy, wz, wr)) { culledFrustum++; return; }
       const dx = wx - camPos[0], dy = wy - camPos[1], dz = wz - camPos[2], dist = len3(dx, dy, dz);
-      if (maxDrawDist > 0 && dist - wr > maxDrawDist) { culledFrustum++; return; }
-
-      const cutoff = mF[mo + 11];
-      if (useCone && !noConeInst && cutoff < 1.5) {
+      if (outF(wx, wy, wz, wr) || (maxDrawDist > 0 && dist - wr > maxDrawDist)) { culledFrustum++; return; }
+      const cut = mF[mo + 11];
+      if (useCone && !noCone && cut < 1.5) {
         const kp = Math.max(iF32[io + 15] || 1, 1);
-        const effCut = kp > 1.005 ? (kp * cutoff) / Math.sqrt(Math.max(1 + (kp * kp - 1) * cutoff * cutoff, 1e-6)) : cutoff;
-        if (effCut < 0.99) {
-          const ax0 = mF[mo + 8], ay0 = mF[mo + 9], az0 = mF[mo + 10];
-          const cx0 = m11 * m22 - m12 * m21, cx1 = m12 * m20 - m10 * m22, cx2 = m10 * m21 - m11 * m20;
-          const cy0 = m21 * m02 - m22 * m01, cy1 = m22 * m00 - m20 * m02, cy2 = m20 * m01 - m21 * m00;
-          const cz0 = m01 * m12 - m02 * m11, cz1 = m02 * m10 - m00 * m12, cz2 = m00 * m11 - m01 * m10;
-          const sgn = (m00 * cx0 + m01 * cx1 + m02 * cx2) < 0 ? -1 : 1;
-          const wax = (cx0 * ax0 + cx1 * ay0 + cx2 * az0) * sgn;
-          const way = (cy0 * ax0 + cy1 * ay0 + cy2 * az0) * sgn;
-          const waz = (cz0 * ax0 + cz1 * ay0 + cz2 * az0) * sgn;
-          if ((dx * wax + dy * way + dz * waz) / (len3(wax, way, waz) || 1) > effCut * dist + wr) { culledCone++; return; }
+        const ec = kp > 1.005 ? (kp * cut) / Math.sqrt(Math.max(1 + (kp * kp - 1) * cut * cut, 1e-6)) : cut;
+        if (ec < 0.99) {
+          const [wax, way, waz] = cf.map((c) => (c[0] * mF[mo + 8] + c[1] * mF[mo + 9] + c[2] * mF[mo + 10]) * cfS);
+          if ((dx * wax + dy * way + dz * waz) / (len3(wax, way, waz) || 1) > ec * dist + wr) { culledCone++; return; }
         }
       }
-
-      const lod = Math.min(Math.max(0, Math.round(mF[mo + 14])), maxLods - 1);
-      const tc = mU[mo + 17];
+      const lod = clamp(Math.round(mF[mo + 14]), 0, maxLods - 1), tc = mU[mo + 17];
       visible.push({ instanceIndex: ii, meshletIndex: assetStarts[aIdx] + mi, localMeshletIndex: mi, lodLevel: lod, triCount: tc });
-      visibleTriangles += tc;
-      perLodVisible[lod]++;
-      perLodTriangles[lod] += tc;
+      visibleTriangles += tc; perLodVisible[lod]++; perLodTriangles[lod] += tc;
     };
-
     if (!useLod || forcedLod >= 0) {
-      const sel = forcedLod >= 0 ? Math.min(forcedLod, maxAssetLod) : 0;
-      const lr = lrs[sel];
-      if (mc > lr.count) culledLod += (mc - lr.count);
-      for (let mi = lr.start; mi < lr.start + lr.count; mi++) testCluster(mi, false);
+      const lr = lrs[forcedLod >= 0 ? Math.min(forcedLod, Math.max(0, lrs.length - 1)) : 0];
+      if (mc > lr.count) culledLod += mc - lr.count;
+      for (let mi = lr.start; mi < lr.start + lr.count; mi++) testCl(mi, false);
     } else if (asset.bvhNodes?.length >= 8) {
-      // True 8-way Group-BVH traversal matching GPU `cs_bvh_traverse_pass1`!
-      const bU = asset.bvhNodes;
-      const bF = new Float32Array(bU.buffer, bU.byteOffset, bU.length);
-      let sp = 0;
-      stack[sp++] = 0;
+      const bU = asset.bvhNodes, bF = new Float32Array(bU.buffer, bU.byteOffset, bU.length);
+      let sp = 0; stack[sp++] = 0;
       while (sp > 0) {
-        const ni = stack[--sp];
-        bvhNodesVisited++;
-        const nb = ni * 8;
-        const [nwx, nwy, nwz] = xform(bF[nb], bF[nb + 1], bF[nb + 2]);
-        const nwr = bF[nb + 3] * bScale;
-        if (projError(bF[nb + 4], nwx, nwy, nwz, nwr, errScale, 1) > thresh || projError(bF[nb + 5], nwx, nwy, nwz, nwr, errScale) <= thresh || outFrust(nwx, nwy, nwz, nwr)) continue;
-        const tag = bU[nb + 7];
-        const start = bU[nb + 6];
-        const cnt = tag & 0x7fffffff;
-        if ((tag & 0x80000000) !== 0) {
-          for (let c = start; c < start + cnt; c++) testCluster(c, true);
-        } else {
-          for (let c = cnt - 1; c >= 0; c--) {
-            if (sp < stack.length) stack[sp++] = start + c;
-          }
-        }
+        const nb = stack[--sp] * 8; bvhNodesVisited++;
+        const [nx, ny, nz] = xf(bF[nb], bF[nb + 1], bF[nb + 2]), nr = bF[nb + 3] * bScale;
+        if (pErr(bF[nb + 4], nx, ny, nz, nr, es) > thresh || pErr(bF[nb + 5], nx, ny, nz, -nr, es) <= thresh || outF(nx, ny, nz, nr)) continue;
+        const tag = bU[nb + 7], start = bU[nb + 6], cnt = tag & 0x7fffffff;
+        if (tag & 0x80000000) for (let c = start; c < start + cnt; c++) testCl(c, true);
+        else for (let c = cnt - 1; c >= 0; c--) if (sp < 512) stack[sp++] = start + c;
       }
-    } else {
-      for (let mi = 0; mi < mc; mi++) testCluster(mi, true);
-    }
+    } else for (let mi = 0; mi < mc; mi++) testCl(mi, true);
   }
-
-  const testedForCone = Math.max(1, visible.length + culledCone);
+  const pct = (n, d) => (d > 0 ? +((n / d) * 100).toFixed(2) : 0);
   return {
-    visible,
-    totalClusters: batch.totalWork,
-    visibleClusters: visible.length,
-    visibleTriangles,
-    lod0Triangles: batch.lod0Tris,
-    culledFrustum,
-    culledCone,
-    culledLod,
-    bvhNodesVisited,
-    cullPercent: batch.totalWork > 0 ? Number((((batch.totalWork - visible.length) / batch.totalWork) * 100).toFixed(2)) : 0,
-    coneCullPercent: Number(((culledCone / testedForCone) * 100).toFixed(2)),
-    perLodVisible,
-    perLodTriangles,
+    visible, totalClusters: batch.totalWork, visibleClusters: visible.length, visibleTriangles, lod0Triangles: batch.lod0Tris,
+    culledFrustum, culledCone, culledLod, bvhNodesVisited,
+    cullPercent: pct(batch.totalWork - visible.length, batch.totalWork),
+    coneCullPercent: pct(culledCone, Math.max(1, visible.length + culledCone)),
+    perLodVisible, perLodTriangles,
   };
 }
 
@@ -356,46 +257,50 @@ export function evaluateMeshletCutCPU(assetOrAssets, instances = [{}], camera = 
 //   3. Quantised 16 B/vert + u8x3 Forward, Shadow & Pick Shaders (<= 8 storage buffers/stage!)
 // ============================================================================
 
-const SHARED_WGSL = `struct MeshletDesc{bounds:vec4f,parentBounds:vec4f,cone:vec4f,errors:vec2f,vOff:u32,tOff:u32,packed:u32,gid:u32,pid:u32,cid:u32};struct MeshletInstanceGpu{m0:vec4f,m1:vec4f,m2:vec4f,params:vec4f,mdata:vec4u,work:vec4u};struct BvhNodeGpu{sphere:vec4f,minErr:f32,maxPErr:f32,childStart:u32,tag:u32};struct AssetInfoGpu{bounds:vec4f,info:vec4u,qBounds:vec4f,bvhInfo:vec4u,lods:array<vec4f,8>};fn mNorm(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-10);}fn mXPos(i:MeshletInstanceGpu,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}fn mXNorm(i:MeshletInstanceGpu,n:vec3f)->vec3f{let a=i.m0.xyz;let b=i.m1.xyz;let c=i.m2.xyz;let x=cross(b,c);let y=cross(c,a);let z=cross(a,b);return mNorm(vec3f(dot(x,n),dot(y,n),dot(z,n))*select(1.0,-1.0,dot(a,x)<0.0),vec3f(0.0,1.0,0.0));}fn mOctDec(p:u32)->vec3f{let e=unpack2x16snorm(p);var v=vec3f(e.x,e.y,1.0-abs(e.x)-abs(e.y));if(v.z<0.0){v=vec3f((1.0-abs(v.y))*select(-1.0,1.0,v.x>=0.0),(1.0-abs(v.x))*select(-1.0,1.0,v.y>=0.0),v.z);}return mNorm(v,vec3f(0.0,1.0,0.0));}`;
+const gB = (g, arr, base = 0) => arr.map((d, i) => `@group(${g})@binding(${i + base})${d};`).join('');
+const SHARED_WGSL = `struct MD{b:vec4f,pb:vec4f,cn:vec4f,er:vec2f,vo:u32,to:u32,packed:u32,gi:u32,pi:u32,ci:u32};struct MI{m0:vec4f,m1:vec4f,m2:vec4f,p:vec4f,d:vec4u,w:vec4u};struct BN{s:vec4f,mn:f32,mx:f32,c:u32,t:u32};struct AI{b:vec4f,i:vec4u,qb:vec4f,bvhInfo:vec4u,l:array<vec4f,8>};fn mN(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-10);}fn xP(i:MI,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}fn xN(i:MI,n:vec3f)->vec3f{let a=i.m0.xyz;let b=i.m1.xyz;let c=i.m2.xyz;let x=cross(b,c);let y=cross(c,a);let z=cross(a,b);return mN(vec3f(dot(x,n),dot(y,n),dot(z,n))*select(1.0,-1.0,dot(a,x)<0.0),vec3f(0.0,1.0,0.0));}fn oD(p:u32)->vec3f{let e=unpack2x16snorm(p);var v=vec3f(e.x,e.y,1.0-abs(e.x)-abs(e.y));if(v.z<0.0){v=vec3f((1.0-abs(v.y))*select(-1.0,1.0,v.x>=0.0),(1.0-abs(v.x))*select(-1.0,1.0,v.y>=0.0),v.z);}return mN(v,vec3f(0.0,1.0,0.0));}`;
 
-const CULL_HDR = `override G4_STATS:bool=false;${SHARED_WGSL}struct MCU{planes:array<vec4f,6>,cam:vec4f,cp:vec4f,cnt:vec4u,ex:vec4u,pvp:mat4x4f,hz:vec4f};struct MIS{vc:atomic<u32>,ic:atomic<u32>,fv:u32,fi:u32,vc2:atomic<u32>,ic2:atomic<u32>,fv2:u32,fi2:u32,occlCnt:atomic<u32>,pad0:u32,pad1:u32,pad2:u32,st:array<atomic<u32>,12>};@group(0)@binding(0)var<uniform>u_cull:MCU;fn mFrust(c:vec3f,r:f32)->bool{if((u_cull.cnt.w&1u)!=0u){for(var p=0u;p<6u;p++){let pl=u_cull.planes[p];if(dot(pl.xyz,c)+pl.w<-r){return true;}}}return false;}fn mProjErr(e:f32,c:vec3f,r:f32,es:f32,isO:bool)->f32{if(e>=5e8){return 1e30;}let ds=length(c-u_cull.cam.xyz);let dn=select(max(ds-r,0.05),1.0,isO);return(e*es/dn)*u_cull.cam.w;}fn mProjErrMin(e:f32,c:vec3f,r:f32,es:f32,isO:bool)->f32{if(e>=5e8){return 1e30;}let ds=length(c-u_cull.cam.xyz);let dn=select(max(ds+r,0.05),1.0,isO);return(e*es/dn)*u_cull.cam.w;}`;
+const CULL_HDR = `override G4_STATS:bool=false;${SHARED_WGSL}struct MCU{pl:array<vec4f,6>,cam:vec4f,cp:vec4f,cnt:vec4u,ex:vec4u,pvp:mat4x4f,hz:vec4f};struct MIS{vc:atomic<u32>,ic:atomic<u32>,fv:u32,fi:u32,vc2:atomic<u32>,ic2:atomic<u32>,fv2:u32,fi2:u32,oc:atomic<u32>,pad0:u32,p1:u32,p2:u32,st:array<atomic<u32>,12>};@group(0)@binding(0)var<uniform>uc:MCU;fn mF(c:vec3f,r:f32)->bool{if((uc.cnt.w&1u)!=0u){for(var p=0u;p<6u;p++){let q=uc.pl[p];if(dot(q.xyz,c)+q.w<-r){return true;}}}return false;}fn mPE(e:f32,c:vec3f,r:f32,es:f32,isO:bool)->f32{if(e>=5e8){return 1e30;}return(e*es/select(max(length(c-uc.cam.xyz)+r,0.05),1.0,isO))*uc.cam.w;}`;
 
-const HIZ_TEST_WGSL = `fn isHiZOccluded(c:vec3f,r:f32)->bool{if(u_cull.hz.w<0.5){return false;}let vp=u_cull.pvp;let cc=vp*vec4f(c,1.0);let wR=vec3f(vp[0].w,vp[1].w,vp[2].w);let isO=dot(wR,wR)<1e-8;if(!isO&&cc.w-r<=max(u_cull.cp.w,0.05)*1.15){return false;}let zR=vec3f(vp[0].z,vp[1].z,vp[2].z);let fw=select(mNorm(wR,vec3f(0.0,0.0,-1.0)),-mNorm(zR,vec3f(0.0,0.0,1.0)),isO);let nc=vp*vec4f(c-fw*r,1.0);if(nc.w<=1e-4){return false;}let nz=nc.z/nc.w;if(nz>=1.0){return false;}let rx=mNorm(cross(fw,select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(fw.y)>0.95)),vec3f(1.0,0.0,0.0));let ux=cross(rx,fw);let dR=vp*vec4f(rx*r,0.0);let dU=vp*vec4f(ux*r,0.0);let dF=vp*vec4f(fw*r,0.0);var mn=vec2f(2.0);var mx=vec2f(-1.0);for(var i=0u;i<8u;i++){let p=cc+dR*select(-1.0,1.0,(i&1u)!=0u)+dU*select(-1.0,1.0,(i&2u)!=0u)+dF*select(-1.0,1.0,(i&4u)!=0u);if(p.w<=1e-4){return false;}let nd=p.xy/p.w;let u=vec2f(nd.x*0.5+0.5,0.5-nd.y*0.5);mn=min(mn,u);mx=max(mx,u);}if(mx.x<=0.0||mn.x>=1.0||mx.y<=0.0||mn.y>=1.0){return false;}mn=clamp(mn,vec2f(0.0),vec2f(0.999999));mx=clamp(mx,vec2f(0.0),vec2f(0.999999));let hw=u_cull.hz.x;let hh=u_cull.hz.y;let mU=u32(clamp(ceil(log2(max(max((mx.x-mn.x)*hw,(mx.y-mn.y)*hh)*1.001,1.0))),0.0,u_cull.hz.z));let mI=i32(mU);let mw=max(1,i32(hw)>>mU);let mh=max(1,i32(hh)>>mU);let md=vec2i(mw,mh)-vec2i(1);let mf=vec2f(f32(mw),f32(mh));let a=clamp(vec2i(floor(mn*mf)),vec2i(0),md);let b=clamp(vec2i(floor(mx*mf)),vec2i(0),md);return nz<min(min(textureLoad(hiZTex,a,mI).x,textureLoad(hiZTex,vec2i(b.x,a.y),mI).x),min(textureLoad(hiZTex,vec2i(a.x,b.y),mI).x,textureLoad(hiZTex,b,mI).x))-1e-4;}`;
+const HIZ_TEST_WGSL = `fn isHiZOccluded(c:vec3f,r:f32)->bool{if(uc.hz.w<0.5){return false;}let vp=uc.pvp;let cc=vp*vec4f(c,1.0);let wR=vec3f(vp[0].w,vp[1].w,vp[2].w);let isO=dot(wR,wR)<1e-8;if(!isO&&cc.w-r<=max(uc.cp.w,0.05)*1.15){return false;}let fw=select(mN(wR,vec3f(0.0,0.0,-1.0)),-mN(vec3f(vp[0].z,vp[1].z,vp[2].z),vec3f(0.0,0.0,1.0)),isO);let nc=vp*vec4f(c-fw*r,1.0);if(nc.w<=1e-4||nc.z/nc.w>=1.0){return false;}let nz=nc.z/nc.w;let rx=mN(cross(fw,select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(fw.y)>0.95)),vec3f(1.0,0.0,0.0));let dR=vp*vec4f(rx*r,0.0);let dU=vp*vec4f(cross(rx,fw)*r,0.0);let dF=vp*vec4f(fw*r,0.0);var mn=vec2f(2.0);var mx=vec2f(-1.0);for(var i=0u;i<8u;i++){let p=cc+dR*select(-1.0,1.0,(i&1u)!=0u)+dU*select(-1.0,1.0,(i&2u)!=0u)+dF*select(-1.0,1.0,(i&4u)!=0u);if(p.w<=1e-4){return false;}let nd=p.xy/p.w;let u=vec2f(nd.x*0.5+0.5,0.5-nd.y*0.5);mn=min(mn,u);mx=max(mx,u);}if(mx.x<=0.0||mn.x>=1.0||mx.y<=0.0||mn.y>=1.0){return false;}mn=clamp(mn,vec2f(0.0),vec2f(0.999999));mx=clamp(mx,vec2f(0.0),vec2f(0.999999));let hw=uc.hz.x;let hh=uc.hz.y;let mU=u32(clamp(ceil(log2(max(max((mx.x-mn.x)*hw,(mx.y-mn.y)*hh)*1.001,1.0))),0.0,uc.hz.z));let mI=i32(mU);let mw=max(1,i32(hw)>>mU);let mh=max(1,i32(hh)>>mU);let md=vec2i(mw,mh)-vec2i(1);let mf=vec2f(f32(mw),f32(mh));let a=clamp(vec2i(floor(mn*mf)),vec2i(),md);let b=clamp(vec2i(floor(mx*mf)),vec2i(),md);return nz<min(min(textureLoad(hz,a,mI).x,textureLoad(hz,vec2i(b.x,a.y),mI).x),min(textureLoad(hz,vec2i(a.x,b.y),mI).x,textureLoad(hz,b,mI).x))-1e-4;}`;
 
 // Legacy single-mip Hi-Z & two-stage cull shaders (exported for compat/tests; @__PURE__ so tree-shaken from @gelatin/engine/meshlet)
 const HIZ_HDR = `struct HZ{sw:u32,sh:u32,dw:u32,dh:u32};@group(0)@binding(0)var<uniform>u:HZ;@group(0)@binding(2)var dst:texture_storage_2d<r32float,write>;`;
 export const HIZ_COPY_WGSL = /* @__PURE__ */ (() => `${HIZ_HDR}@group(0)@binding(1)var src:texture_depth_2d;@compute @workgroup_size(8,8,1)fn cs_hiz_copy(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.dw||g.y>=u.dh){return;}let dw=max(u.dw,1u);let dh=max(u.dh,1u);let x0=(g.x*u.sw)/dw;let x1=min(max(x0+1u,((g.x+1u)*u.sw+dw-1u)/dw),u.sw);let y0=(g.y*u.sh)/dh;let y1=min(max(y0+1u,((g.y+1u)*u.sh+dh-1u)/dh),u.sh);var d=1.0;for(var y=y0;y<y1;y++){for(var x=x0;x<x1;x++){d=min(d,textureLoad(src,vec2i(i32(x),i32(y)),0));}}textureStore(dst,vec2i(g.xy),vec4f(d,0.0,0.0,1.0));}`)();
 export const HIZ_DOWN_WGSL = /* @__PURE__ */ (() => `${HIZ_HDR}@group(0)@binding(1)var src:texture_2d<f32>;@compute @workgroup_size(8,8,1)fn cs_hiz_down(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.dw||g.y>=u.dh){return;}let b=vec2i(g.xy)*2;let m=vec2i(max(i32(u.sw)-1,0),max(i32(u.sh)-1,0));textureStore(dst,vec2i(g.xy),vec4f(min(min(textureLoad(src,min(b,m),0).x,textureLoad(src,min(b+vec2i(1,0),m),0).x),min(textureLoad(src,min(b+vec2i(0,1),m),0).x,textureLoad(src,min(b+vec2i(1,1),m),0).x)),0.0,0.0,1.0));}`)();
 
-// Single-Dispatch `var<workgroup>` 8-Way Group-BVH DFS LIFO Traversal + Race-Free Workgroup-Compacted Atomics
-// + `override G4_STATS: bool = false` + True Two-Pass Hi-Z Instance/Internal-Node/Leaf Rescue + Overflow Fallback (`11.09`)
-// Uses `workgroupUniformLoad` for 100% Tint & Naga 31.0.1 uniformity (WGSL §15.5, <= 8 storage buffers, ~7.8 KB wg mem).
-export const MESHLET_BVH_CULL_WGSL = `${CULL_HDR}@group(0)@binding(1)var<storage,read>insts:array<MeshletInstanceGpu>;@group(0)@binding(2)var<storage,read>ais:array<AssetInfoGpu>;@group(0)@binding(3)var<storage,read>bvhNodes:array<BvhNodeGpu>;@group(0)@binding(4)var<storage,read>ms:array<MeshletDesc>;@group(0)@binding(5)var<storage,read_write>vl:array<vec2u>;@group(0)@binding(6)var<storage,read_write>occlQ:array<vec2u>;@group(0)@binding(7)var<storage,read_write>da:MIS;@group(0)@binding(8)var<storage,read_write>prevVis:array<atomic<u32>>;@group(0)@binding(9)var hiZTex:texture_2d<f32>;${HIZ_TEST_WGSL}var<workgroup>wgS:array<u32,1024>;var<workgroup>wgN:array<u32,512>;var<workgroup>wgH:u32;var<workgroup>wgNxt:u32;var<workgroup>wgNH:atomic<u32>;var<workgroup>wgVC:atomic<u32>;var<workgroup>wgVB:u32;var<workgroup>wgVOut:u32;var<workgroup>wgV:array<vec2u,128>;var<workgroup>wgOC:atomic<u32>;var<workgroup>wgOB:u32;var<workgroup>wgOOut:u32;var<workgroup>wgO:array<vec2u,64>;var<workgroup>wgMaxT:atomic<u32>;var<workgroup>wgSt:array<atomic<u32>,12>;var<workgroup>wgTkX:u32;var<workgroup>wgTkY:u32;fn aS(k:u32,v:u32){if(G4_STATS){atomicAdd(&wgSt[k],v);}}fn fS(lid:u32){if(G4_STATS&&lid<11u){let s=atomicLoad(&wgSt[lid]);if(s>0u){atomicAdd(&da.st[lid],s);}}}fn initWg(lid:u32){if(lid==0u){wgH=0u;wgNxt=0u;wgVOut=0u;wgOOut=0u;atomicStore(&wgNH,0u);atomicStore(&wgVC,0u);atomicStore(&wgOC,0u);atomicStore(&wgMaxT,0u);}if(G4_STATS&&lid<11u){atomicStore(&wgSt[lid],0u);}workgroupBarrier();}fn vB(ii:u32,mi:u32,n:u32)->vec2u{let b=ii*1024u+(mi&1023u);return vec2u((b>>5u)%max(n,1u),1u<<(b&31u));}fn pushOccl(item:vec2u){let os=atomicAdd(&wgOC,1u);if(os<64u){wgO[os]=item;}else{let gO=atomicAdd(&da.occlCnt,1u);if(gO<u_cull.ex.y){occlQ[gO]=item;}}}fn flushWg(lid:u32,isP2:bool){let mV=u_cull.cnt.z;let mO=u_cull.ex.y;workgroupBarrier();if(lid==0u){let vc=min(atomicLoad(&wgVC),128u);let oc=select(min(atomicLoad(&wgOC),64u),0u,isP2);let mt=atomicLoad(&wgMaxT);wgVOut=vc;wgOOut=oc;if(vc>0u){if(isP2){wgVB=min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,vc);}else{wgVB=atomicAdd(&da.ic,vc);}}if(mt>0u){if(isP2){atomicMax(&da.vc2,mt*3u);}else{atomicMax(&da.vc,mt*3u);}atomicStore(&wgMaxT,0u);}if(oc>0u){wgOB=atomicAdd(&da.occlCnt,oc);}atomicStore(&wgVC,0u);if(!isP2){atomicStore(&wgOC,0u);}}workgroupBarrier();let vc=wgVOut;let oc=wgOOut;for(var k=lid;k<vc;k+=64u){let sl=wgVB+k;if(sl<mV){vl[sl]=wgV[k];}else{aS(10u,1u);}}if(!isP2&&lid<oc){let sl=wgOB+lid;if(sl<mO){occlQ[sl]=wgO[lid];}}workgroupBarrier();}fn testCl(ii:u32,mi:u32,twoP:bool,isP2:bool){let inst=insts[ii];let fl=u_cull.cnt.w;let isO=(fl&256u)!=0u;let bS=inst.params.x;let es=bS*inst.params.y*exp2(-inst.params.z);let th=u_cull.cp.x;let mV=u_cull.cnt.z;let m=ms[mi];let cP=mXPos(inst,m.bounds.xyz);let cR=m.bounds.w*bS;if((fl&4u)!=0u){if((fl&8u)!=0u){if(((m.packed>>16u)&0xffu)!=((fl>>4u)&15u)){return;}}else if(!(mProjErr(m.errors.x,cP,cR,es,isO)<=th&&mProjErr(m.errors.y,mXPos(inst,m.parentBounds.xyz),m.parentBounds.w*bS,es,isO)>th)){aS(3u,1u);return;}}if(mFrust(cP,cR)){aS(1u,1u);return;}let toC=cP-u_cull.cam.xyz;let ds=length(toC);if((fl&512u)==0u&&u_cull.cp.y>0.0&&ds-cR>u_cull.cp.y){aS(1u,1u);return;}if((fl&2u)!=0u&&(inst.work.z&1u)==0u&&m.cone.w<1.5){let kp=max(inst.params.w,1.0);let cw=select(m.cone.w,(kp*m.cone.w)*inverseSqrt(max(1.0+(kp*kp-1.0)*m.cone.w*m.cone.w,1e-6)),kp>1.005);if(cw<0.99&&dot(toC,mXNorm(inst,m.cone.xyz))>cw*ds+cR){aS(2u,1u);return;}}if(isHiZOccluded(cP,cR)){if(twoP&&!isP2){pushOccl(vec2u(ii,mi));}else if(isP2){let vb=vB(ii,mi,arrayLength(&prevVis));atomicAnd(&prevVis[vb.x],~vb.y);}aS(8u,1u);return;}if(isP2){let vb=vB(ii,mi,arrayLength(&prevVis));atomicOr(&prevVis[vb.x],vb.y);}let tc=(m.packed>>8u)&0xffu;atomicMax(&wgMaxT,tc);let vs=atomicAdd(&wgVC,1u);if(vs<128u){wgV[vs]=vec2u(ii,mi);}else{var gV:u32;if(isP2){gV=min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,1u);}else{gV=atomicAdd(&da.ic,1u);}if(gV<mV){vl[gV]=vec2u(ii,mi);}else{aS(10u,1u);}}aS(0u,tc);aS(4u+min((m.packed>>16u)&0xffu,3u),1u);}fn ndOk(inst:MeshletInstanceGpu,nd:BvhNodeGpu)->bool{let fl=u_cull.cnt.w;let bS=inst.params.x;let nC=mXPos(inst,nd.sphere.xyz);let nR=nd.sphere.w*bS;if(mFrust(nC,nR)){return false;}if((fl&4u)==0u||(fl&8u)!=0u){return true;}let isO=(fl&256u)!=0u;let es=bS*inst.params.y*exp2(-inst.params.z);let th=u_cull.cp.x;return mProjErrMin(nd.minErr,nC,nR,es,isO)<=th&&mProjErr(nd.maxPErr,nC,nR,es,isO)>th;}fn fbSub(ii:u32,startNd:u32,twoP:bool,isP2:bool){atomicAdd(&da.st[11],1u);let inst=insts[ii];let bS=inst.params.x;var lS:array<u32,64>;var lH=1u;lS[0]=startNd;for(var st=0u;st<4096u;st++){if(lH==0u){break;}lH-=1u;let ni=lS[lH];let nd=bvhNodes[ni];if(ndOk(inst,nd)){if(isHiZOccluded(mXPos(inst,nd.sphere.xyz),nd.sphere.w*bS)){if(twoP&&!isP2){pushOccl(vec2u(ii,0x80000000u|ni));}aS(8u,1u);}else{let cnt=nd.tag&0x7fffffffu;if((nd.tag&0x80000000u)!=0u){for(var c=0u;c<cnt;c++){testCl(ii,nd.childStart+c,twoP,isP2);}}else{for(var c=0u;c<cnt;c++){if(lH<64u){lS[lH]=nd.childStart+c;lH+=1u;}else{atomicAdd(&da.st[11],1u);}}}}}}}fn travBvh(ii:u32,twoP:bool,isP2:bool,lid:u32){let inst=insts[ii];let bS=inst.params.x;for(var it=0u;it<2048u;it++){let cC=workgroupUniformLoad(&wgH);if(cC==0u){break;}let wC=select(1u,min(cC,64u),cC<=512u);let rem=cC-wC;if(lid<wC){let ni=wgS[rem+lid];let nd=bvhNodes[ni];if(ndOk(inst,nd)){if(isHiZOccluded(mXPos(inst,nd.sphere.xyz),nd.sphere.w*bS)){if(twoP&&!isP2){pushOccl(vec2u(ii,0x80000000u|ni));}aS(8u,1u);}else{let cnt=nd.tag&0x7fffffffu;if((nd.tag&0x80000000u)==0u){let db=atomicAdd(&wgNH,cnt);for(var c=0u;c<cnt;c++){if(db+c<512u){wgN[db+c]=nd.childStart+c;}else{fbSub(ii,nd.childStart+c,twoP,isP2);}}}else{for(var c=0u;c<cnt;c++){testCl(ii,nd.childStart+c,twoP,isP2);}}}}}workgroupBarrier();if(lid==0u){wgNxt=min(atomicLoad(&wgNH),512u);atomicStore(&wgNH,0u);wgVOut=select(0u,1u,atomicLoad(&wgVC)>=64u||(!isP2&&atomicLoad(&wgOC)>=32u));}let nxt=workgroupUniformLoad(&wgNxt);if(workgroupUniformLoad(&wgVOut)!=0u){flushWg(lid,isP2);}for(var k=lid;k<nxt;k+=64u){if(rem+k<1024u){wgS[rem+k]=wgN[k];}else{fbSub(ii,wgN[k],twoP,isP2);}}if(lid==0u){wgH=min(rem+nxt,1024u);}}let leftH=workgroupUniformLoad(&wgH);for(var k=lid;k<leftH;k+=64u){fbSub(ii,wgS[k],twoP,isP2);}flushWg(lid,isP2);}@compute @workgroup_size(1)fn cs_reset_clod(){atomicStore(&da.vc,3u);atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;atomicStore(&da.vc2,3u);atomicStore(&da.ic2,0u);da.fv2=0u;da.fi2=0u;atomicStore(&da.occlCnt,0u);da.pad0=0u;da.pad1=1u;da.pad2=1u;atomicStore(&da.st[11],0u);if(G4_STATS){for(var k=0u;k<11u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_bvh_traverse_pass1(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=wid.y*nwg.x+wid.x;let lid=lv.x;if(ii>=u_cull.cnt.y){return;}initWg(lid);let inst=insts[ii];let am=ais[inst.work.w];let fl=u_cull.cnt.w;let twoP=(fl&2048u)!=0u;if(lid==0u){let wC=mXPos(inst,am.bounds.xyz);let wR=am.bounds.w*inst.params.x;let ds=length(wC-u_cull.cam.xyz);let pxR=select((wR/max(ds,0.05))*u_cull.cam.w,wR*u_cull.cam.w,(fl&256u)!=0u);if(mFrust(wC,wR)||((fl&512u)==0u&&((u_cull.cp.y>0.0&&ds-wR>u_cull.cp.y)||((fl&1u)!=0u&&pxR<0.45)))){aS(1u,am.info.y);}else if(isHiZOccluded(wC,wR)){if(twoP){pushOccl(vec2u(ii,select(0x40000000u,0x80000000u|am.info.w,am.bvhInfo.x>0u)));}aS(8u,am.info.y);}else if(am.bvhInfo.x>0u){wgS[0]=am.info.w;wgH=1u;}}travBvh(ii,twoP,false,lid);fS(lid);}@compute @workgroup_size(64)fn cs_cull_direct(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lv:vec3u){let lid=lv.x;initWg(lid);let wi=gid.x;if(wi<u_cull.cnt.x){var acc=0u;for(var ii=0u;ii<u_cull.cnt.y;ii++){let inst=insts[ii];let cn=inst.mdata.y;if(wi<acc+cn){testCl(ii,inst.mdata.x+(wi-acc),(u_cull.cnt.w&2048u)!=0u,false);break;}acc+=cn;}}flushWg(lid,false);fS(lid);}@compute @workgroup_size(64)fn cs_hiz_retest_pass2(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let lid=lv.x;let idx=(wid.y*nwg.x+wid.x)*64u+lid;initWg(lid);let ocTot=min(atomicLoad(&da.occlCnt),u_cull.ex.y);if(idx<ocTot){let p=occlQ[idx];if((p.y&0xc0000000u)==0u){testCl(p.x,p.y,false,true);}else{let ts=atomicAdd(&wgOC,1u);if(ts<64u){wgO[ts]=p;}}}flushWg(lid,true);if(lid==0u){wgOOut=min(atomicLoad(&wgOC),64u);atomicStore(&wgOC,0u);}let nT=workgroupUniformLoad(&wgOOut);for(var ti=0u;ti<nT;ti++){workgroupBarrier();if(lid==0u){let tk=wgO[ti];wgTkX=tk.x;wgTkY=tk.y;wgH=0u;wgNxt=0u;atomicStore(&wgNH,0u);}let ii=workgroupUniformLoad(&wgTkX);let ty=workgroupUniformLoad(&wgTkY);if((ty&0x40000000u)!=0u){let inst=insts[ii];for(var k=lid;k<inst.mdata.y;k+=64u){testCl(ii,inst.mdata.x+k,false,true);}flushWg(lid,true);}else{if(lid==0u){wgS[0]=ty&0x3fffffffu;wgH=1u;}travBvh(ii,false,true,lid);}}fS(lid);}@compute @workgroup_size(1)fn cs_clamp_clod(){let oc=min(atomicLoad(&da.occlCnt),u_cull.ex.y);da.pad0=(oc+63u)>>6u;da.pad1=1u;if(da.pad0>65535u){da.pad1=(da.pad0+65534u)/65535u;da.pad0=65535u;}da.pad2=1u;let c1=min(atomicLoad(&da.ic),u_cull.cnt.z);atomicStore(&da.ic,c1);let r2=u_cull.cnt.z-c1;if(atomicLoad(&da.ic2)>r2){atomicStore(&da.ic2,r2);}}`;
+export const MESHLET_BVH_CULL_WGSL = `${CULL_HDR}${gB(0, ['var<storage,read>ins:array<MI>', 'var<storage,read>ais:array<AI>', 'var<storage,read>bN:array<BN>', 'var<storage,read>ms:array<MD>', 'var<storage,read_write>vl:array<vec2u>', 'var<storage,read_write>oQ:array<vec2u>', 'var<storage,read_write>da:MIS', 'var<storage,read_write>pV:array<atomic<u32>>', 'var hz:texture_2d<f32>'], 1)}${HIZ_TEST_WGSL}var<workgroup>ws:array<u32,1024>;var<workgroup>wn:array<u32,512>;var<workgroup>wh:u32;var<workgroup>wx:u32;var<workgroup>wnh:atomic<u32>;var<workgroup>wvc:atomic<u32>;var<workgroup>wvb:u32;var<workgroup>wvo:u32;var<workgroup>wv:array<vec2u,128>;var<workgroup>woc:atomic<u32>;var<workgroup>wob:u32;var<workgroup>woo:u32;var<workgroup>wo:array<vec2u,64>;var<workgroup>wgMaxT:atomic<u32>;var<workgroup>wst:array<atomic<u32>,12>;var<workgroup>wtx:u32;var<workgroup>wty:u32;fn aS(k:u32,v:u32){if(G4_STATS){atomicAdd(&wst[k],v);}}fn fS(l:u32){if(G4_STATS&&l<11u){let s=atomicLoad(&wst[l]);if(s>0u){atomicAdd(&da.st[l],s);}}}fn iW(l:u32){if(l==0u){wh=0u;wx=0u;wvo=0u;woo=0u;atomicStore(&wnh,0u);atomicStore(&wvc,0u);atomicStore(&woc,0u);atomicStore(&wgMaxT,0u);}if(G4_STATS&&l<11u){atomicStore(&wst[l],0u);}workgroupBarrier();}fn vB(i:u32,m:u32,n:u32)->vec2u{let b=i*1024u+(m&1023u);return vec2u((b>>5u)%max(n,1u),1u<<(b&31u));}fn pOc(it:vec2u){let s=atomicAdd(&woc,1u);if(s<64u){wo[s]=it;}else{let g=atomicAdd(&da.oc,1u);if(g<uc.ex.y){oQ[g]=it;}}}fn flW(l:u32,p2:bool){let mV=uc.cnt.z;let mO=uc.ex.y;workgroupBarrier();if(l==0u){let vc=min(atomicLoad(&wvc),128u);let oc=select(min(atomicLoad(&woc),64u),0u,p2);let mt=atomicLoad(&wgMaxT);wvo=vc;woo=oc;if(vc>0u){wvb=select(atomicAdd(&da.ic,vc),min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,vc),p2);}if(mt>0u){if(p2){atomicMax(&da.vc2,mt*3u);}else{atomicMax(&da.vc,mt*3u);}atomicStore(&wgMaxT,0u);}if(oc>0u){wob=atomicAdd(&da.oc,oc);}atomicStore(&wvc,0u);if(!p2){atomicStore(&woc,0u);}}workgroupBarrier();let vc=wvo;let oc=woo;for(var k=l;k<vc;k+=64u){let s=wvb+k;if(s<mV){vl[s]=wv[k];}else{aS(10u,1u);}}if(!p2&&l<oc){let s=wob+l;if(s<mO){oQ[s]=wo[l];}}workgroupBarrier();}fn tC(ii:u32,mi:u32,tP:bool,p2:bool){let n=ins[ii];let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let bS=n.p.x;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;let mV=uc.cnt.z;let m=ms[mi];if((m.packed>>24u)!=0u){return;}let cP=xP(n,m.b.xyz);let cR=m.b.w*bS;let ld=(m.packed>>16u)&0xffu;if((fl&8u)!=0u){let ml=max(ais[n.w.w].i.x,1u)-1u;if(ld!=min((fl>>4u)&15u,ml)){aS(3u,1u);return;}}else if((fl&4u)!=0u){if(!(mPE(m.er.x,cP,-cR,es,isO)<=th&&mPE(m.er.y,xP(n,m.pb.xyz),-m.pb.w*bS,es,isO)>th)){aS(3u,1u);return;}}else if(ld!=0u){aS(3u,1u);return;}if(mF(cP,cR)){aS(1u,1u);return;}let toC=cP-uc.cam.xyz;let ds=length(toC);if((fl&512u)==0u&&uc.cp.y>0.0&&ds-cR>uc.cp.y){aS(1u,1u);return;}if((fl&2u)!=0u&&(n.w.z&1u)==0u&&m.cn.w<1.5){let kp=max(n.p.w,1.0);let cw=select(m.cn.w,(kp*m.cn.w)*inverseSqrt(max(1.0+(kp*kp-1.0)*m.cn.w*m.cn.w,1e-6)),kp>1.005);if(cw<0.99&&dot(toC,xN(n,m.cn.xyz))>cw*ds+cR){aS(2u,1u);return;}}if(isHiZOccluded(cP,cR)){if(tP&&!p2){pOc(vec2u(ii,mi));}else if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicAnd(&pV[vb.x],~vb.y);}aS(8u,1u);return;}if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicOr(&pV[vb.x],vb.y);}let tc=(m.packed>>8u)&0xffu;atomicMax(&wgMaxT,tc);let vs=atomicAdd(&wvc,1u);if(vs<128u){wv[vs]=vec2u(ii,mi);}else{let gV=select(atomicAdd(&da.ic,1u),min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,1u),p2);if(gV<mV){vl[gV]=vec2u(ii,mi);}else{aS(10u,1u);}}aS(0u,tc);aS(4u+min(ld,3u),1u);}fn nO(n:MI,nd:BN)->bool{let fl=uc.cnt.w;let bS=n.p.x;let nC=xP(n,nd.s.xyz);let nR=nd.s.w*bS;if(mF(nC,nR)){return false;}if((fl&4u)==0u||(fl&8u)!=0u){return true;}let isO=(fl&256u)!=0u;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;return mPE(nd.mn,nC,nR,es,isO)<=th&&mPE(nd.mx,nC,-nR,es,isO)>th;}fn nV(ii:u32,ni:u32,n:MI,nd:BN,tP:bool,p2:bool)->bool{if(!nO(n,nd)){return false;}if(isHiZOccluded(xP(n,nd.s.xyz),nd.s.w*n.p.x)){if(tP&&!p2){pOc(vec2u(ii,0x80000000u|ni));}aS(8u,1u);return false;}return true;}fn fB(ii:u32,sN:u32,tP:bool,p2:bool){atomicAdd(&da.st[11],1u);let n=ins[ii];var lS:array<u32,64>;var lH=1u;lS[0]=sN;for(var st=0u;st<4096u;st++){if(lH==0u){break;}lH-=1u;let ni=lS[lH];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)!=0u){for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}else{for(var c=0u;c<cnt;c++){if(lH<64u){lS[lH]=nd.c+c;lH+=1u;}else{atomicAdd(&da.st[11],1u);}}}}}}fn tB(ii:u32,tP:bool,p2:bool,l:u32){let n=ins[ii];for(var it=0u;it<2048u;it++){let cC=workgroupUniformLoad(&wh);if(cC==0u){break;}let wC=select(1u,min(cC,64u),cC<=512u);let rem=cC-wC;if(l<wC){let ni=ws[rem+l];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)==0u){let db=atomicAdd(&wnh,cnt);for(var c=0u;c<cnt;c++){if(db+c<512u){wn[db+c]=nd.c+c;}else{fB(ii,nd.c+c,tP,p2);}}}else{for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}}}workgroupBarrier();if(l==0u){wx=min(atomicLoad(&wnh),512u);atomicStore(&wnh,0u);wvo=select(0u,1u,atomicLoad(&wvc)>=64u||(!p2&&atomicLoad(&woc)>=32u));}let nxt=workgroupUniformLoad(&wx);if(workgroupUniformLoad(&wvo)!=0u){flW(l,p2);}for(var k=l;k<nxt;k+=64u){if(rem+k<1024u){ws[rem+k]=wn[k];}else{fB(ii,wn[k],tP,p2);}}if(l==0u){wh=min(rem+nxt,1024u);}}let lH=workgroupUniformLoad(&wh);for(var k=l;k<lH;k+=64u){fB(ii,ws[k],tP,p2);}flW(l,p2);}@compute @workgroup_size(1)fn cs_reset_clod(){atomicStore(&da.vc,3u);atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;atomicStore(&da.vc2,3u);atomicStore(&da.ic2,0u);da.fv2=0u;da.fi2=0u;atomicStore(&da.oc,0u);da.pad0=0u;da.p1=1u;da.p2=1u;atomicStore(&da.st[11],0u);if(G4_STATS){for(var k=0u;k<11u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_bvh_traverse_pass1(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=wid.y*nwg.x+wid.x;let l=lv.x;if(ii>=uc.cnt.y){return;}iW(l);let n=ins[ii];let am=ais[n.w.w];let fl=uc.cnt.w;let tP=(fl&2048u)!=0u;if(am.bvhInfo.y!=0u){return;}if(l==0u){let wC=xP(n,am.b.xyz);let wR=am.b.w*n.p.x;let ds=length(wC-uc.cam.xyz);let pxR=select((wR/max(ds,0.05))*uc.cam.w,wR*uc.cam.w,(fl&256u)!=0u);if(mF(wC,wR)||((fl&512u)==0u&&((uc.cp.y>0.0&&ds-wR>uc.cp.y)||((fl&1u)!=0u&&pxR<0.45)))){aS(1u,am.i.y);}else if(isHiZOccluded(wC,wR)){if(tP){pOc(vec2u(ii,select(0x40000000u,0x80000000u|am.i.w,am.bvhInfo.x>0u)));}aS(8u,am.i.y);}else if(am.bvhInfo.x>0u){ws[0]=am.i.w;wh=1u;}}tB(ii,tP,false,l);fS(l);}@compute @workgroup_size(64)fn cs_cull_direct(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lv:vec3u){let l=lv.x;iW(l);let wi=gid.x;if(wi<uc.cnt.x){var acc=0u;for(var ii=0u;ii<uc.cnt.y;ii++){let n=ins[ii];let cn=n.d.y;if(wi<acc+cn){tC(ii,n.d.x+(wi-acc),(uc.cnt.w&2048u)!=0u,false);break;}acc+=cn;}}flW(l,false);fS(l);}@compute @workgroup_size(64)fn cs_hiz_retest_pass2(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let l=lv.x;let idx=(wid.y*nwg.x+wid.x)*64u+l;iW(l);let ocTot=min(atomicLoad(&da.oc),uc.ex.y);if(idx<ocTot){let p=oQ[idx];if((p.y&0xc0000000u)==0u){tC(p.x,p.y,false,true);}else{let ts=atomicAdd(&woc,1u);if(ts<64u){wo[ts]=p;}}}flW(l,true);if(l==0u){woo=min(atomicLoad(&woc),64u);atomicStore(&woc,0u);}let nT=workgroupUniformLoad(&woo);for(var ti=0u;ti<nT;ti++){workgroupBarrier();if(l==0u){let tk=wo[ti];wtx=tk.x;wty=tk.y;wh=0u;wx=0u;atomicStore(&wnh,0u);}let ii=workgroupUniformLoad(&wtx);let ty=workgroupUniformLoad(&wty);if((ty&0x40000000u)!=0u){let n=ins[ii];for(var k=l;k<n.d.y;k+=64u){tC(ii,n.d.x+k,false,true);}flW(l,true);}else{if(l==0u){ws[0]=ty&0x3fffffffu;wh=1u;}tB(ii,false,true,l);}}fS(l);}@compute @workgroup_size(1)fn cs_clamp_clod(){let oc=min(atomicLoad(&da.oc),uc.ex.y);da.pad0=(oc+63u)>>6u;da.p1=1u;if(da.pad0>65535u){da.p1=(da.pad0+65534u)/65535u;da.pad0=65535u;}da.p2=1u;let c1=min(atomicLoad(&da.ic),uc.cnt.z);atomicStore(&da.ic,c1);let r2=uc.cnt.z-c1;if(atomicLoad(&da.ic2)>r2){atomicStore(&da.ic2,r2);}}`;
 
-// Legacy multi-pass object+cluster shaders (exported for compat/tests; @__PURE__ so tree-shaken from @gelatin/engine/meshlet)
-export const MESHLET_OBJECT_CULL_WGSL = /* @__PURE__ */ (() => `${CULL_HDR}struct DC{x:u32,y:u32,z:u32,tt:atomic<u32>};@group(0)@binding(1)var<storage,read>insts:array<MeshletInstanceGpu>;@group(0)@binding(2)var<storage,read>ais:array<AssetInfoGpu>;@group(0)@binding(3)var<storage,read_write>wq:array<vec4u>;@group(0)@binding(4)var<storage,read_write>cd:DC;@group(0)@binding(5)var<storage,read_write>da:MIS;@group(0)@binding(6)var hiZTex:texture_2d<f32>;${HIZ_TEST_WGSL}@compute @workgroup_size(1)fn cs_reset_meshlets(){atomicStore(&da.vc,max(u_cull.ex.x,3u));atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;cd.x=0u;cd.y=1u;cd.z=1u;atomicStore(&cd.tt,0u);if(G4_STATS){for(var k=0u;k<12u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_cull_objects(@builtin(global_invocation_id)id:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=id.y*(nwg.x*64u)+id.x;if(ii>=u_cull.cnt.y){return;}let i=insts[ii];let am=ais[i.work.w];let bS=i.params.x;let fl=u_cull.cnt.w;let isO=(fl&256u)!=0u;let isSh=(fl&512u)!=0u;let wC=mXPos(i,am.bounds.xyz);let wR=am.bounds.w*bS;if(mFrust(wC,wR)){if(G4_STATS){atomicAdd(&da.st[1],am.info.y);}return;}let ds=length(wC-u_cull.cam.xyz);let ps=u_cull.cam.w;let pxR=select((wR/max(ds,0.05))*ps,wR*ps,isO);if(!isSh&&((u_cull.cp.y>0.0&&ds-wR>u_cull.cp.y)||((fl&1u)!=0u&&pxR<0.45))){if(G4_STATS){atomicAdd(&da.st[1],am.info.y);}return;}if(isHiZOccluded(wC,wR)){if(G4_STATS){atomicAdd(&da.st[8],am.info.y);}return;}let cn=am.info.y;let qc=u_cull.ex.y;let nT=(cn+63u)>>6u;let bs=atomicAdd(&cd.tt,nT);let gs=am.info.z;for(var t=0u;t<nT;t++){let sl=bs+t;if(sl<qc){wq[sl]=vec4u(ii,gs+t*64u,min(64u,cn-t*64u),0u);}else if(G4_STATS){atomicAdd(&da.st[9],1u);}}}@compute @workgroup_size(1)fn cs_prep_dispatch(){let tot=min(atomicLoad(&cd.tt),u_cull.ex.y);cd.z=1u;if(tot<=65535u){cd.x=tot;cd.y=1u;}else{cd.x=65535u;cd.y=(tot+65534u)/65535u;}}`)();
+export const MESHLET_OBJECT_CULL_WGSL = /* @__PURE__ */ (() => `${CULL_HDR}struct DC{x:u32,y:u32,z:u32,tt:atomic<u32>};@group(0)@binding(1)var<storage,read>ins:array<MI>;@group(0)@binding(2)var<storage,read>ais:array<AI>;@group(0)@binding(3)var<storage,read_write>wq:array<vec4u>;@group(0)@binding(4)var<storage,read_write>cd:DC;@group(0)@binding(5)var<storage,read_write>da:MIS;@group(0)@binding(6)var hz:texture_2d<f32>;${HIZ_TEST_WGSL}@compute @workgroup_size(1)fn cs_reset_meshlets(){atomicStore(&da.vc,max(uc.ex.x,3u));atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;cd.x=0u;cd.y=1u;cd.z=1u;atomicStore(&cd.tt,0u);if(G4_STATS){for(var k=0u;k<12u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_cull_objects(@builtin(global_invocation_id)id:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=id.y*(nwg.x*64u)+id.x;if(ii>=uc.cnt.y){return;}let i=ins[ii];let am=ais[i.w.w];let bS=i.p.x;let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let isSh=(fl&512u)!=0u;let wC=xP(i,am.b.xyz);let wR=am.b.w*bS;if(mF(wC,wR)){if(G4_STATS){atomicAdd(&da.st[1],am.i.y);}return;}let ds=length(wC-uc.cam.xyz);let ps=uc.cam.w;let pxR=select((wR/max(ds,0.05))*ps,wR*ps,isO);if(!isSh&&((uc.cp.y>0.0&&ds-wR>uc.cp.y)||((fl&1u)!=0u&&pxR<0.45))){if(G4_STATS){atomicAdd(&da.st[1],am.i.y);}return;}if(isHiZOccluded(wC,wR)){if(G4_STATS){atomicAdd(&da.st[8],am.i.y);}return;}let cn=am.i.y;let qc=uc.ex.y;let nT=(cn+63u)>>6u;let bs=atomicAdd(&cd.tt,nT);let gs=am.i.z;for(var t=0u;t<nT;t++){let sl=bs+t;if(sl<qc){wq[sl]=vec4u(ii,gs+t*64u,min(64u,cn-t*64u),0u);}else if(G4_STATS){atomicAdd(&da.st[9],1u);}}}@compute @workgroup_size(1)fn cs_prep_dispatch(){let tot=min(atomicLoad(&cd.tt),uc.ex.y);cd.z=1u;if(tot<=65535u){cd.x=tot;cd.y=1u;}else{cd.x=65535u;cd.y=(tot+65534u)/65535u;}}`)();
 
-export const MESHLET_CULL_WGSL = /* @__PURE__ */ (() => `${CULL_HDR}fn mXDir(i:MeshletInstanceGpu,v:vec3f)->vec3f{return mNorm(vec3f(dot(i.m0.xyz,v),dot(i.m1.xyz,v),dot(i.m2.xyz,v)),vec3f(0.0,1.0,0.0));}struct DRO{x:u32,y:u32,z:u32,tt:u32};@group(0)@binding(1)var<storage,read>ms:array<MeshletDesc>;@group(0)@binding(2)var<storage,read>insts:array<MeshletInstanceGpu>;@group(0)@binding(3)var<storage,read>wq:array<vec4u>;@group(0)@binding(4)var<storage,read>cd:DRO;@group(0)@binding(5)var<storage,read_write>vl:array<vec2u>;@group(0)@binding(6)var<storage,read_write>da:MIS;@group(0)@binding(7)var hiZTex:texture_2d<f32>;${HIZ_TEST_WGSL}var<workgroup>wgC:atomic<u32>;var<workgroup>wgB:u32;var<workgroup>wgV:array<vec2u,64>;@compute @workgroup_size(64)fn cs_cull_meshlets(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lid:vec3u,@builtin(num_workgroups)nwg:vec3u){if(lid.x==0u){atomicStore(&wgC,0u);}workgroupBarrier();let ti=wid.y*nwg.x+wid.x;if(ti<min(cd.tt,u_cull.ex.y)){let tl=wq[ti];if(lid.x<tl.z){let ii=tl.x;let mi=tl.y+lid.x;let i=insts[ii];let m=ms[mi];let bS=i.params.x;let fl=u_cull.cnt.w;let isO=(fl&256u)!=0u;let isSh=(fl&512u)!=0u;let es=bS*i.params.y*exp2(-i.params.z);let wC=mXPos(i,m.bounds.xyz);let wR=m.bounds.w*bS;var keep=true;if((fl&4u)!=0u){if((fl&8u)!=0u){keep=(((m.packed>>16u)&0xffu)==((fl>>4u)&15u));}else{let pC=mXPos(i,m.parentBounds.xyz);let pR=m.parentBounds.w*bS;let sPx=mProjErr(m.errors.x,wC,wR,es,isO);let pPx=mProjErr(m.errors.y,pC,pR,es,isO);keep=(sPx<=u_cull.cp.x&&pPx>u_cull.cp.x);}}if(keep&&mFrust(wC,wR)){keep=false;}let toC=wC-u_cull.cam.xyz;let ds=length(toC);if(keep&&!isSh&&u_cull.cp.y>0.0&&ds-wR>u_cull.cp.y){keep=false;}if(keep&&(fl&2u)!=0u&&(i.work.z&1u)==0u&&m.cone.w<1.5&&dot(toC,mXDir(i,m.cone.xyz))>m.cone.w*ds+wR){keep=false;}if(keep&&isHiZOccluded(wC,wR)){keep=false;}if(keep){let ls=atomicAdd(&wgC,1u);wgV[ls]=vec2u(ii,mi);}}}workgroupBarrier();let cnt=atomicLoad(&wgC);if(lid.x==0u&&cnt>0u){wgB=atomicAdd(&da.ic,cnt);}workgroupBarrier();if(lid.x<cnt){let sl=wgB+lid.x;if(sl<u_cull.cnt.z){vl[sl]=wgV[lid.x];}}}@compute @workgroup_size(1)fn cs_clamp_draw(){let c=atomicLoad(&da.ic);if(c>u_cull.cnt.z){atomicStore(&da.ic,u_cull.cnt.z);}}`)();
+export const MESHLET_CULL_WGSL = /* @__PURE__ */ (() => `${CULL_HDR}fn mXDir(i:MI,v:vec3f)->vec3f{return mN(vec3f(dot(i.m0.xyz,v),dot(i.m1.xyz,v),dot(i.m2.xyz,v)),vec3f(0.0,1.0,0.0));}struct DRO{x:u32,y:u32,z:u32,tt:u32};@group(0)@binding(1)var<storage,read>ms:array<MD>;@group(0)@binding(2)var<storage,read>ins:array<MI>;@group(0)@binding(3)var<storage,read>wq:array<vec4u>;@group(0)@binding(4)var<storage,read>cd:DRO;@group(0)@binding(5)var<storage,read_write>vl:array<vec2u>;@group(0)@binding(6)var<storage,read_write>da:MIS;@group(0)@binding(7)var hz:texture_2d<f32>;${HIZ_TEST_WGSL}var<workgroup>wgC:atomic<u32>;var<workgroup>wgB:u32;var<workgroup>wgV:array<vec2u,64>;@compute @workgroup_size(64)fn cs_cull_meshlets(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lid:vec3u,@builtin(num_workgroups)nwg:vec3u){if(lid.x==0u){atomicStore(&wgC,0u);}workgroupBarrier();let ti=wid.y*nwg.x+wid.x;if(ti<min(cd.tt,uc.ex.y)){let tl=wq[ti];if(lid.x<tl.z){let ii=tl.x;let mi=tl.y+lid.x;let i=ins[ii];let m=ms[mi];let bS=i.p.x;let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let isSh=(fl&512u)!=0u;let es=bS*i.p.y*exp2(-i.p.z);let wC=xP(i,m.b.xyz);let wR=m.b.w*bS;var keep=(m.packed>>24u)==0u;let ld=(m.packed>>16u)&0xffu;if(keep){if((fl&8u)!=0u){keep=(ld==((fl>>4u)&15u));}else if((fl&4u)!=0u){keep=(mPE(m.er.x,wC,-wR,es,isO)<=uc.cp.x&&mPE(m.er.y,xP(i,m.pb.xyz),-m.pb.w*bS,es,isO)>uc.cp.x);}else{keep=(ld==0u);}}if(keep&&mF(wC,wR)){keep=false;}let toC=wC-uc.cam.xyz;let ds=length(toC);if(keep&&!isSh&&uc.cp.y>0.0&&ds-wR>uc.cp.y){keep=false;}if(keep&&(fl&2u)!=0u&&(i.w.z&1u)==0u&&m.cn.w<1.5&&dot(toC,mXDir(i,m.cn.xyz))>m.cn.w*ds+wR){keep=false;}if(keep&&isHiZOccluded(wC,wR)){keep=false;}if(keep){let ls=atomicAdd(&wgC,1u);wgV[ls]=vec2u(ii,mi);}}}workgroupBarrier();let cnt=atomicLoad(&wgC);if(lid.x==0u&&cnt>0u){wgB=atomicAdd(&da.ic,cnt);}workgroupBarrier();if(lid.x<cnt){let sl=wgB+lid.x;if(sl<uc.cnt.z){vl[sl]=wgV[lid.x];}}}@compute @workgroup_size(1)fn cs_clamp_draw(){let c=atomicLoad(&da.ic);if(c>uc.cnt.z){atomicStore(&da.ic,uc.cnt.z);}}`)();
 
-// Quantized 16 B/vert + u8x3 vertex pulling helper (shared by Forward 1x, Shadow, and Pick passes;
-// reads module-scope `geomSlab` directly for strict WGSL 1.0 / Firefox Naga validation).
-const QPULL_TYPES = `struct QPullCfg{geomOff:vec4u,ren:vec4f};struct QVert{pos:vec3f,norm:vec3f,uv:vec2f,attr:vec4f};`;
-const QPULL_POS_FN = `fn qPullPos(qOff:u32,gv:u32,qb:vec4f)->vec3f{let o=qOff+gv*4u;let w0=geomSlab[o];let w1=geomSlab[o+1u];return qb.xyz+vec3f(f32(w0&0xffffu),f32(w0>>16u),f32(w1&0xffffu))*(qb.w*(1.0/65535.0));}`;
-const QPULL_FN = `fn qPullVert(qOff:u32,gv:u32,qb:vec4f)->QVert{let o=qOff+gv*4u;let w0=geomSlab[o];let w1=geomSlab[o+1u];let w2=geomSlab[o+2u];let w3=geomSlab[o+3u];let sc=qb.w*(1.0/65535.0);let pos=qb.xyz+vec3f(f32(w0&0xffffu),f32(w0>>16u),f32(w1&0xffffu))*sc;let ex=unpack4x8unorm(w1);return QVert(pos,mOctDec(w2),unpack2x16float(w3),vec4f(ex.z,ex.w,0.0,1.0));}`;
-const QPULL_PRE = `@group(0)@binding(0)var<uniform>u_frame:FrameUniforms;@group(1)@binding(0)var<uniform>u_pull:QPullCfg;@group(1)@binding(1)var<storage,read>vc:array<vec2u>;@group(1)@binding(2)var<storage,read>md:array<MeshletDesc>;@group(1)@binding(3)var<storage,read>geomSlab:array<u32>;@group(1)@binding(4)var<storage,read>mi:array<MeshletInstanceGpu>;@group(1)@binding(5)var<storage,read>ais:array<AssetInfoGpu>;`;
-const QPULL_STEP = `let v=vc[u_pull.geomOff.w+ii];let n=mi[v.x];let m=md[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return`;
-const QPULL_IDX = `let lane=vi-tri*3u;let wL=select(lane,select(lane,3u-lane,lane!=0u),(n.work.z&32u)!=0u);let pTri=geomSlab[u_pull.geomOff.z+m.tOff+tri];let gv=geomSlab[u_pull.geomOff.y+m.vOff+extractBits(pTri,wL*8u,8u)];`;
-const QPULL_POS = `${QPULL_IDX}let qp=qPullPos(u_pull.geomOff.x,gv,ais[n.work.w].qBounds);`;
-const QPULL_VERT = `${QPULL_IDX}let qv=qPullVert(u_pull.geomOff.x,gv,ais[n.work.w].qBounds);`;
+const QPOS = `qb.xyz+vec3f(f32(w0&0xffffu),f32(w0>>16u),f32(w1&0xffffu))*(qb.w*(1.0/65535.0))`;
+const QPULL_TYPES = `struct QP{g:vec4u,r:vec4f};struct QV{p:vec3f,n:vec3f,u:vec2f,a:vec4f};`;
+const QPULL_POS_FN = `fn qPullPos(qOff:u32,gv:u32,qb:vec4f)->vec3f{let o=qOff+gv*4u;let w0=gs[o];let w1=gs[o+1u];return ${QPOS};}`;
+const QPULL_FN = `fn qPV(qOff:u32,gv:u32,qb:vec4f)->QV{let o=qOff+gv*4u;let w0=gs[o];let w1=gs[o+1u];let w2=gs[o+2u];let w3=gs[o+3u];let ex=unpack4x8unorm(w1);return QV(${QPOS},oD(w2),unpack2x16float(w3),vec4f(ex.z,ex.w,0.0,1.0));}`;
+const QPULL_PRE = `@group(0)@binding(0)var<uniform>u_frame:FrameUniforms;${gB(1, ['var<uniform>up:QP', 'var<storage,read>vc:array<vec2u>', 'var<storage,read>md:array<MD>', 'var<storage,read>gs:array<u32>', 'var<storage,read>mi:array<MI>', 'var<storage,read>ais:array<AI>'])}`;
+const QPULL_STEP = `let v=vc[up.g.w+ii];let n=mi[v.x];let m=md[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return`;
+const QPULL_LANE = `let lane=vi-tri*3u;let wL=select(lane,select(lane,3u-lane,lane!=0u),(n.w.z&32u)!=0u);`;
+const QPULL_IDX = `${QPULL_LANE}let gv=gs[up.g.y+m.vo+extractBits(gs[up.g.z+m.to+tri],wL*8u,8u)];`;
+const QPULL_POS = `${QPULL_IDX}let qp=qPullPos(up.g.x,gv,ais[n.w.w].qb);`;
+const QPULL_VERT = `${QPULL_IDX}let qv=qPV(up.g.x,gv,ais[n.w.w].qb);`;
 
-export const MESHLET_SHADOW_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}@group(0)@binding(4)var<uniform>u_cascade:vec4u;@vertex fn vs_meshlet_shadow(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{${QPULL_STEP} vec4f(0.0,0.0,2.0,1.0);}${QPULL_POS}let wp=mXPos(n,qp);var s=u_frame.shadowViewProj0;if(u_cascade.x!=0u){s=u_frame.shadowViewProj1;}return s*vec4f(wp,1.0);}`;
+export const MESHLET_SHADOW_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}@group(0)@binding(4)var<uniform>u_cascade:vec4u;@vertex fn vs_meshlet_shadow(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->@builtin(position)vec4f{${QPULL_STEP} vec4f(0.0,0.0,2.0,1.0);}${QPULL_POS}let wp=xP(n,qp);var s=u_frame.shadowViewProj0;if(u_cascade.x!=0u){s=u_frame.shadowViewProj1;}return s*vec4f(wp,1.0);}`;
 
-export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}struct MPO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32};@vertex fn vs_meshlet_pick(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MPO{var o:MPO;${QPULL_STEP} MPO(vec4f(0.0,0.0,2.0,1.0),0u);}${QPULL_POS}o.clip=u_frame.viewProj*vec4f(mXPos(n,qp),1.0);o.pid=n.mdata.w;return o;}@fragment fn fs_meshlet_pick(i:MPO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}`;
+export const MESHLET_PICK_WGSL = `${SKY_STRUCTS}${SHARED_WGSL}${QPULL_TYPES}${QPULL_PRE}${QPULL_POS_FN}struct MPO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32};@vertex fn vs_meshlet_pick(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MPO{var o:MPO;${QPULL_STEP} MPO(vec4f(0.0,0.0,2.0,1.0),0u);}${QPULL_POS}o.clip=u_frame.viewProj*vec4f(xP(n,qp),1.0);o.pid=n.d.w;return o;}@fragment fn fs_meshlet_pick(i:MPO)->@location(0)vec4u{return vec4u(i.pid,0u,0u,1u);}`;
 
-const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(u_pull.ren.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mClC(i.mdata.z);if(vz==2u){var pal=array<vec3f,8>(vec3f(0.03,0.74,0.22),vec3f(0.02,0.56,0.92),vec3f(0.95,0.44,0.02),vec3f(0.82,0.05,0.58),vec3f(0.96,0.84,0.05),vec3f(0.55,0.18,0.95),vec3f(0.95,0.22,0.22),vec3f(0.92,0.92,0.92));c=pal[min(i.mdata.w,7u)]*(0.9+0.2*f32(mPcg(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(u_pull.ren.y>0.5){m=meshletMaterials[min(i.mdata.x,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
+export const MESHLET_VIEW_UNPACK_WGSL = `${SHARED_WGSL}struct G4MeshletVert{valid:bool,worldPos:vec3f,worldNorm:vec3f,localPos:vec3f,localNorm:vec3f,uv:vec2f,attr:vec4f,materialIndex:u32,pickId:u32,clusterId:u32,lodLevel:u32,instanceIndex:u32};${gB(1, ['visibleBuf:array<vec2u>', 'descriptorsBuf:array<MD>', 'instanceBuf:array<MI>', 'quantVertsBuf:array<u32>', 'meshletVertsBuf:array<u32>', 'meshletTrisBuf:array<u32>', 'assetInfoBuf:array<AI>'].map((d) => `var<storage,read>${d}`))}fn g4UnpackMeshletVertex(vi:u32,ii:u32)->G4MeshletVert{let v=visibleBuf[ii];let n=instanceBuf[v.x];let m=descriptorsBuf[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return G4MeshletVert();}${QPULL_LANE}let gv=meshletVertsBuf[m.vo+extractBits(meshletTrisBuf[m.to+tri],wL*8u,8u)];let o=gv*4u;let w0=quantVertsBuf[o];let w1=quantVertsBuf[o+1u];let w2=quantVertsBuf[o+2u];let w3=quantVertsBuf[o+3u];let qb=assetInfoBuf[n.w.w].qb;let lp=${QPOS};let ln=oD(w2);let ex=unpack4x8unorm(w1);return G4MeshletVert(true,xP(n,lp),xN(n,ln),lp,ln,unpack2x16float(w3),vec4f(ex.z,ex.w,0.0,1.0),n.d.z,n.d.w,m.ci,(m.packed>>16u)&0xffu,v.x);}`;
 
-// Forward 1x PBR shader (auto-selected on mobile TBDR & small scenes; <= 8 storage buffers/stage: 5 in G0 + 1 in G1 F = 6 <= 8!)
-const MESHLET_RENDER_PRE = `${PBR_SHADING_CORE_WGSL}${SHARED_WGSL}${QPULL_TYPES}@group(1)@binding(0)var<uniform>u_pull:QPullCfg;@group(1)@binding(1)var<storage,read>geomSlab:array<u32>;@group(1)@binding(2)var<storage,read>md:array<MeshletDesc>;@group(1)@binding(3)var<storage,read>vc:array<vec2u>;@group(1)@binding(4)var<storage,read>mi:array<MeshletInstanceGpu>;@group(1)@binding(5)var<storage,read>ais:array<AssetInfoGpu>;@group(1)@binding(6)var<storage,read>meshletMaterials:array<MaterialGpu>;@group(1)@binding(7)var ownAlbedoTex:texture_2d_array<f32>;@group(1)@binding(8)var ownNormalTex:texture_2d_array<f32>;@group(1)@binding(9)var ownOrmTex:texture_2d_array<f32>;${QPULL_FN}struct MO{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)worldRad:vec3f,@location(5)@interpolate(flat)mdata:vec4u,@location(6)@interpolate(flat)ip:vec4u};@vertex fn vs_meshlet(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MO{var o:MO;${QPULL_STEP} MO(vec4f(0.0,0.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),vec2f(0.0),vec4f(0.0),vec3f(0.0),vec4u(0u),vec4u(0u));}${QPULL_VERT}let lr=qv.pos-qv.norm*dot(qv.pos,qv.norm);let wp=mXPos(n,qv.pos);o.clip=u_frame.viewProj*vec4f(wp,1.0);o.worldPos=wp;o.worldNorm=mXNorm(n,qv.norm);o.uv=qv.uv;o.attr=qv.attr;o.worldRad=vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr));o.mdata=vec4u(n.mdata.z,n.mdata.w,m.cid,(m.packed>>16u)&0xffu);o.ip=vec4u(n.work.x,n.work.y,n.work.z,v.x);return o;}fn mPcg(v:u32)->u32{let s=v*747796405u+2891336453u;let w=((s>>((s>>28u)+4u))^s)*277803737u;return(w>>22u)^w;}fn mClC(id:u32)->vec3f{let h=mPcg(id*2654435761u+1013904223u);let p=abs(fract(vec3f(f32(h&1023u)/1024.0)+vec3f(5.0,3.0,1.0)/6.0)*6.0-3.0);let c=(0.62+0.34*f32((h>>18u)&255u)/255.0)*mix(vec3f(1.0),clamp(p-1.0,vec3f(0.0),vec3f(1.0)),0.58+0.34*f32((h>>10u)&255u)/255.0);return c*c;}fn mUvD(d:vec2f,us:f32,mid:u32)->vec2f{if(u_pull.ren.y>0.5){return d*us;}return matUvD(d,us,mid);}fn mUv(uv:vec2f,us:f32,mid:u32,gx:vec2f,gy:vec2f)->vec2f{if(u_pull.ren.y>0.5){return uv*us;}return matUv(uv,us,mid,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));}fn mAlb(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if(u_pull.ren.z>0.5){return textureSampleGrad(ownAlbedoTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extAlbedoTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(albedoTex,texSampler,uv,l,gx,gy);}fn mNrm(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if((mf&64u)!=0u){return vec4f(0.5,0.5,1.0,1.0);}if(u_pull.ren.z>0.5){return textureSampleGrad(ownNormalTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extNormalTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(normalTex,texSampler,uv,l,gx,gy);}fn mOrm(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{if((mf&128u)!=0u){return vec4f(1.0);}if(u_pull.ren.z>0.5){return textureSampleGrad(ownOrmTex,texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(extOrmTex,texSampler,uv,l,gx,gy);}return textureSampleGrad(ormTex,texSampler,uv,l,gx,gy);}`;
+const MESHLET_VIZ = `let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);let Ng0=safeNormalize(i.worldNorm,vec3f(0.0,1.0,0.0));let vz=u32(round(up.r.x));if(vz!=0u){let Nv=select(Ng0,-Ng0,!ff);let Vv=safeNormalize(u_frame.camPosTime.xyz-i.worldPos,vec3f(0.0,0.0,1.0));let sd=safeNormalize(u_frame.sunDirPower.xyz,vec3f(0.4,0.5,0.7));var c=mC(i.mdata.z);if(vz==2u){var pal=array<u32,8>(0x38bd08u,0xeb8f05u,0x0570f2u,0x940dd1u,0x0dd6f5u,0xf22e8cu,0x3838f2u,0xebebebu);c=unpack4x8unorm(pal[min(i.mdata.w,7u)]).rgb*(0.9+0.2*f32(mP(i.mdata.z)&255u)/255.0);}return vec4f(c*(0.28+0.72*max(dot(Nv,sd),0.0)+0.22*(Nv.y*0.5+0.5))*(0.46+0.54*clamp(i.attr.y,0.08,1.0))+c*(pow(1.0-max(dot(Nv,Vv),0.0),3.0)*0.16),1.0);}var m:MaterialGpu;if(up.r.y>0.5){m=meshletMaterials[min(i.mdata.x,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mdata.x,max(arrayLength(&materials),1u)-1u)];}let Ng=select(Ng0,-Ng0,!ff&&(u32(round(max(m.windFlags.z,0.0)))&1u)!=0u);`;
+
+const MESHLET_TEX_FNS = [
+  ['A', 'A', 'Albedo', 'albedo', ''],
+  ['Nrm', 'N', 'Normal', 'normal', 'if((mf&64u)!=0u){return vec4f(0.5,0.5,1.0,1.0);}'],
+  ['O', 'O', 'Orm', 'orm', 'if((mf&128u)!=0u){return vec4f(1.0);}'],
+].map(([fn, o, up, lo, guard]) => `fn m${fn}(uv:vec2f,l:u32,gx:vec2f,gy:vec2f,mf:u32)->vec4f{${guard}if(up.r.z>0.5){return textureSampleGrad(o${o},texSampler,uv,l,gx,gy);}if((mf&16u)!=0u){return textureSampleGrad(ext${up}Tex,texSampler,uv,l,gx,gy);}return textureSampleGrad(${lo}Tex,texSampler,uv,l,gx,gy);}`).join('');
+
+const MESHLET_RENDER_PRE = `${PBR_SHADING_CORE_WGSL}${SHARED_WGSL}${QPULL_TYPES}${gB(1, ['var<uniform>up:QP', 'var<storage,read>gs:array<u32>', 'var<storage,read>md:array<MD>', 'var<storage,read>vc:array<vec2u>', 'var<storage,read>mi:array<MI>', 'var<storage,read>ais:array<AI>', 'var<storage,read>meshletMaterials:array<MaterialGpu>', 'var oA:texture_2d_array<f32>', 'var oN:texture_2d_array<f32>', 'var oO:texture_2d_array<f32>'])}${QPULL_FN}struct MO{@builtin(position)clip:vec4f,@location(0)worldPos:vec3f,@location(1)worldNorm:vec3f,@location(2)uv:vec2f,@location(3)attr:vec4f,@location(4)worldRad:vec3f,@location(5)@interpolate(flat)mdata:vec4u,@location(6)@interpolate(flat)ip:vec4u};@vertex fn vs_meshlet(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MO{var o:MO;${QPULL_STEP} MO(vec4f(0.0,0.0,2.0,1.0),vec3f(),vec3f(0.0,1.0,0.0),vec2f(),vec4f(),vec3f(),vec4u(),vec4u());}${QPULL_VERT}let lr=qv.p-qv.n*dot(qv.p,qv.n);let wp=xP(n,qv.p);o.clip=u_frame.viewProj*vec4f(wp,1.0);o.worldPos=wp;o.worldNorm=xN(n,qv.n);o.uv=qv.u;o.attr=qv.a;o.worldRad=vec3f(dot(n.m0.xyz,lr),dot(n.m1.xyz,lr),dot(n.m2.xyz,lr));o.mdata=vec4u(n.d.z,n.d.w,m.ci,(m.packed>>16u)&0xffu);o.ip=vec4u(n.w.x,n.w.y,n.w.z,v.x);return o;}fn mP(v:u32)->u32{let s=v*747796405u+2891336453u;let w=((s>>((s>>28u)+4u))^s)*277803737u;return(w>>22u)^w;}fn mC(id:u32)->vec3f{let h=mP(id*2654435761u+1013904223u);let p=abs(fract(vec3f(f32(h&1023u)/1024.0)+vec3f(5.0,3.0,1.0)/6.0)*6.0-3.0);let c=(0.62+0.34*f32((h>>18u)&255u)/255.0)*mix(vec3f(1.0),clamp(p-1.0,vec3f(),vec3f(1.0)),0.58+0.34*f32((h>>10u)&255u)/255.0);return c*c;}fn mUD(d:vec2f,us:f32,mid:u32)->vec2f{if(up.r.y>0.5){return d*us;}return matUvD(d,us,mid);}fn mU(uv:vec2f,us:f32,mid:u32,gx:vec2f,gy:vec2f)->vec2f{if(up.r.y>0.5){return uv*us;}return matUv(uv,us,mid,max(max(abs(gx.x),abs(gx.y)),max(abs(gy.x),abs(gy.y))));}fn mT(Ng:vec3f,dx:vec3f,dy:vec3f,gx:vec2f,gy:vec2f,tn:vec3f)->vec3f{return safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(tn.xy,max(tn.z,0.05)),Ng);}${MESHLET_TEX_FNS}`;
 
 const HOLES = 'if(m.optics.w>0.001&&ta.a<m.optics.w){discard;}';
 const MESHLET_FS_ENTRIES = `@fragment fn fs_meshlet(i:MO,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalMeshletShade(i,ff);}@fragment fn fs_meshlet_direct(i:MO,@builtin(front_facing)ff:bool)->@location(0)vec4f{let c=evalMeshletShade(i,ff);return vec4f(directTm(c.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
@@ -403,8 +308,8 @@ const MESHLET_TRI_AXES = [
   ['x', 'zy', 'tX.z,tX.y,tX.x'],
   ['y', 'xz', 'tY.x,tY.z,tY.y'],
   ['z', 'xy', 'tZ.xy,tZ.z'],
-].map(([ax, sw, re]) => `if(bw.${ax}>0.015){tra+=mAlb(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};tro+=mOrm(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};let n${ax}=recN(mNrm(tp.${sw},lu,px.${sw},py.${sw},mf).xy);let t${ax.toUpperCase()}=vec3f(n${ax}.xy*ns+Ng.${sw},abs(n${ax}.z)*Ng.${ax});tnS+=vec3f(${re})*bw.${ax};}`).join('');
-export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:MO,ff:bool)->vec4f{${MESHLET_VIZ}let ifl=i.ip.z;let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&((ifl&16u)==0u)&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,0.5);var N=Ng;if(ht){let gx=mUvD(ux,us,i.mdata.x);let gy=mUvD(uy,us,i.mdata.x);let uv=mUv(i.uv,us,i.mdata.x,gx,gy);if(!G4_TRIPLANAR||tw<0.01){ta=mAlb(uv,lu,gx,gy,mf);let tn=recN(mNrm(uv,lu,gx,gy,mf).xy);to=mOrm(uv,lu,gx,gy,mf);N=safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(tn.xy*ns,max(tn.z,0.05)),Ng);}else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let tp=i.worldPos*us;let px=dx*us;let py=dy*us;var tra=vec4f(0.0);var tro=vec4f(0.0);var tnS=vec3f(0.0);${MESHLET_TRI_AXES}let trN=safeNormalize(tnS,Ng);if(tw>0.99){ta=tra;to=tro;N=trN;}else{let ua=mAlb(uv,lu,gx,gy,mf);let uo=mOrm(uv,lu,gx,gy,mf);let un=recN(mNrm(uv,lu,gx,gy,mf).xy);ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(un.xy*ns,max(un.z,0.05)),Ng),trN,tw),Ng);}}if(G4_COAT&&(mf&4194304u)!=0u){let cn=recN(mNrm(uv,lu+1u,gx,gy,mf).xy);g4_cc=vec4f(safeNormalize(cotF(Ng,dx,dy,gx,gy)*vec3f(cn.xy,max(cn.z,0.05)),Ng),0.0);}}${HOLES}let icr=unpack4x8unorm(i.ip.x);let imt=unpack4x8unorm(i.ip.y);var al=select(m.baseColorRough.rgb,icr.rgb,(ifl&2u)!=0u)*ta.rgb;let rB=select(m.baseColorRough.w,icr.a,(ifl&4u)!=0u);let mB=select(m.metalClearcoat.x,imt.x,(ifl&8u)!=0u);var rg=clamp(rB*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);var mt=clamp(mB*select(select(1.0,mix(0.88,1.06,to.b),ht&&mB>0.5),to.b,ex&&ht),0.0,1.0);let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));var cc=m.metalClearcoat.y;var cr=clamp(m.metalClearcoat.z,0.02,0.95);var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if((mf&2u)!=0u&&ht){let eGx=mUvD(ux,us,i.mdata.x);let eGy=mUvD(uy,us,i.mdata.x);em*=mAlb(mUv(i.uv,us,i.mdata.x,eGx,eGy),lu+1u,eGx,eGy,mf).rgb;}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,al,rg,mt,cc,cr,ao,em);}${MESHLET_FS_ENTRIES}`;
+].map(([ax, sw, re]) => `if(bw.${ax}>0.015){tra+=mA(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};tro+=mO(tp.${sw},lu,px.${sw},py.${sw},mf)*bw.${ax};let n${ax}=recN(mNrm(tp.${sw},lu,px.${sw},py.${sw},mf).xy);let t${ax.toUpperCase()}=vec3f(n${ax}.xy*ns+Ng.${sw},abs(n${ax}.z)*Ng.${ax});tnS+=vec3f(${re})*bw.${ax};}`).join('');
+export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:MO,ff:bool)->vec4f{${MESHLET_VIZ}let ifl=i.ip.z;let mf=u32(round(max(m.windFlags.w,0.0)));let ex=(mf&1u)!=0u;let us=max(m.texMapping.y,0.001);let li=i32(round(m.texMapping.x));let ht=G4_PICTURES&&((ifl&16u)==0u)&&li>=0;let lu=u32(max(li,0));let tw=clamp(m.texMapping.z,0.0,1.0);let ns=m.texMapping.w;var ta=vec4f(1.0);var to=vec4f(1.0,1.0,1.0,0.5);var N=Ng;var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(ht){let gx=mUD(ux,us,i.mdata.x);let gy=mUD(uy,us,i.mdata.x);let uv=mU(i.uv,us,i.mdata.x,gx,gy);if(!G4_TRIPLANAR||tw<0.01){ta=mA(uv,lu,gx,gy,mf);let tn=recN(mNrm(uv,lu,gx,gy,mf).xy);to=mO(uv,lu,gx,gy,mf);N=mT(Ng,dx,dy,gx,gy,vec3f(tn.xy*ns,tn.z));}else{let w0=pow(abs(Ng),vec3f(6.0));let bw=w0/max(w0.x+w0.y+w0.z,1e-5);let tp=i.worldPos*us;let px=dx*us;let py=dy*us;var tra=vec4f();var tro=vec4f();var tnS=vec3f();${MESHLET_TRI_AXES}let trN=safeNormalize(tnS,Ng);if(tw>0.99){ta=tra;to=tro;N=trN;}else{let ua=mA(uv,lu,gx,gy,mf);let uo=mO(uv,lu,gx,gy,mf);let un=recN(mNrm(uv,lu,gx,gy,mf).xy);ta=mix(ua,tra,tw);to=mix(uo,tro,tw);N=safeNormalize(mix(mT(Ng,dx,dy,gx,gy,vec3f(un.xy*ns,un.z)),trN,tw),Ng);}}if(G4_COAT&&(mf&4194304u)!=0u){g4_cc=vec4f(mT(Ng,dx,dy,gx,gy,recN(mNrm(uv,lu+1u,gx,gy,mf).xy)),0.0);}if((mf&2u)!=0u){em*=mA(uv,lu+1u,gx,gy,mf).rgb;}}${HOLES}let icr=unpack4x8unorm(i.ip.x);let imt=unpack4x8unorm(i.ip.y);var al=select(m.baseColorRough.rgb,icr.rgb,(ifl&2u)!=0u)*ta.rgb;let rB=select(m.baseColorRough.w,icr.a,(ifl&4u)!=0u);let mB=select(m.metalClearcoat.x,imt.x,(ifl&8u)!=0u);var rg=clamp(rB*select(select(1.0,mix(0.65,1.35,to.g),ht),to.g,ex&&ht),0.03,0.98);var mt=clamp(mB*select(select(1.0,mix(0.88,1.06,to.b),ht&&mB>0.5),to.b,ex&&ht),0.0,1.0);let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity.x;if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,al,rg,mt,m.metalClearcoat.y,clamp(m.metalClearcoat.z,0.02,0.95),ao,em);}${MESHLET_FS_ENTRIES}`;
 
 // ============================================================================
 // GPU Runtime (`attachMeshletRuntime`): Multi-Slab Pools + Single-Dispatch WG BVH
@@ -414,20 +319,13 @@ export const MESHLET_RENDER_WGSL = `${MESHLET_RENDER_PRE}fn evalMeshletShade(i:M
 const VIZ_MODES = ['beauty', 'clusters', 'lod'];
 const ATTACH_SETTINGS = /* @__PURE__ */ (() => ({
   ...CUT_SETTINGS,
-  id: ANYTHING, assets: ANYTHING, instances: ANYTHING, materials: ANYTHING, useSceneMaterials: ANYTHING,
-  castShadow: ANYTHING, occlusionCulling: ANYTHING, doubleSided: ANYTHING, maxVisibleClusters: numberFrom(1),
-  visBuffer: ANYTHING, preferVisBuffer: ANYTHING, visBufferMinClusters: numberFrom(0),
-  maxSlabBytes: numberFrom(4096), enableStats: ANYTHING, streamer: ANYTHING, dagStreamer: ANYTHING, swRaster: ANYTHING,
+  ...Object.fromEntries('id assets instances materials useSceneMaterials castShadow occlusionCulling doubleSided visBuffer preferVisBuffer enableStats streamer dagStreamer swRaster'.split(' ').map((k) => [k, ANYTHING])),
+  maxVisibleClusters: numberFrom(1), visBufferMinClusters: numberFrom(0), maxSlabBytes: numberFrom(4096),
   hiZMinClusters: numberFrom(0), bvhMinClusters: numberFrom(0),
-  vizMode: [(v) => VIZ_MODES.includes(v) || VIZ_MODES[v] !== undefined, `one of ${VIZ_MODES.join(', ')}, or its place in that list`, VIZ_MODES],
+  vizMode: [(v) => VIZ_MODES.includes(v) || VIZ_MODES[v] !== undefined, `one of ${VIZ_MODES.join(', ')}`, VIZ_MODES],
 }))();
 
 let _nextMeshletRuntimeId = 1;
-const NO_STATS = {
-  visibleClusters: 0, visibleTriangles: 0, cullPercent: 0, drawCalls: 0,
-  culledFrustum: 0, culledCone: 0, culledLod: 0, culledOcclusion: 0,
-  perLodVisible: [0, 0, 0, 0], overflow: 0, droppedTiles: 0, traversalOverflowCount: 0, statsScope: 'full',
-};
 
 function sharedField(looks, id) {
   let first = null, k0 = '';
@@ -435,7 +333,7 @@ function sharedField(looks, id) {
     const g = m.fieldGraph;
     const k = g?.wgsl ? `${g.wgsl}\0${m.normalSpace ?? g.normalSpace ?? ''}\0${m.clearcoatIor ?? 1.5}` : '';
     if (!first) { first = m; k0 = k; } else if (k !== k0) {
-      warnOnce(`Meshlet runtime "${id}" mixes defineMaterial() materials with others; all are drawn as plain ones. Attach each defineMaterial() material on its own.`);
+      warnOnce(`Meshlet "${id}": mixed defineMaterial() drawn plain.`);
       return null;
     }
   }
@@ -453,12 +351,10 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const assets = asList(opts.assets);
   if (!assets.length) throw new Error('attachMeshletRuntime requires opts.assets.');
 
-  const id = String(opts.id ?? `meshlet_${_nextMeshletRuntimeId++}`);
+  const id = String(opts.id ?? `meshlet_${_nextMeshletRuntimeId++}`), pfx = `attachMeshletRuntime("${id}"): `;
   const cullId = `${id}-cull`, drawId = `${id}-draw`, pass2Id = `${id}-pass2`, shadowId = `${id}_shadow`, pickId = `${id}_pick`;
   const multiSlab = packMultiSlabAssets(assets, { maxSlabBytes: opts.maxSlabBytes });
-  if (multiSlab.slabs.length > 1) {
-    warnOnce(`attachMeshletRuntime("${id}"): ${multiSlab.slabs.length} geometry slabs (>1); drawing slab 0 until multi-slab dispatch in v1.2+. Split across attachMeshletRuntime() calls.`);
-  }
+  if (multiSlab.slabs.length > 1) warnOnce(`${pfx}${multiSlab.slabs.length} geometry slabs (>1); drawing slab 0 (slab>=1 culled until v1.2+).`);
   const own = opts.materials?.length
     ? opts.materials.map((source, i) => ({ source, look: normalizeMaterial(source), label: String(source.id ?? source.name ?? `${id}[${i}]`), textures: null, oldTextures: null, images: null }))
     : null;
@@ -497,34 +393,34 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   let disposed = false, attached = false, reading = false, depthAsked = false, shadowDirty = true, runShadowCull = true, drawPassRegistered = false, visPending = false;
   let cullMode = 'back', holes = false, field = null, traits = 0, runHiZ = false, pass2Pending = false, skipMainCull = false, device = null, queue = null;
   let batchVer = 1, lastCullKey = '', steadyCullHits = 0, lastPullKey = '';
-  let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = NO_STATS;
-  let visController = null;
+  let g = {}, textures = null, texturesProm = null, texturesDirty = false, ownMatData = null, lastStats = null;
+  let visController = null, vShared = null;
+  const views = new Set();
   const streamer = opts.streamer ?? null;
   const dagOpt = opts.dagStreamer ?? (typeof streamer?.encodeResetFeedback === 'function' ? streamer : null);
+  if (streamer || dagOpt) warnOnce(`${pfx}static slabs used.`);
   let dagStreamer = typeof dagOpt?.beginFrame === 'function' ? dagOpt : null;
   let ownsDagStreamer = false, dagStreamerProm = null;
-  const cullF32 = new Float32Array(60), cullU32 = new Uint32Array(cullF32.buffer);
-  const cull2F32 = new Float32Array(60), cull2U32 = new Uint32Array(cull2F32.buffer);
-  const shadowF32 = new Float32Array(60), shadowU32 = new Uint32Array(shadowF32.buffer);
-  const pullU32 = new Uint32Array(8), pullF32 = new Float32Array(pullU32.buffer);
+  const mkPair = (n) => { const f = new Float32Array(n); return [f, new Uint32Array(f.buffer)]; };
+  const [cullF32, cullU32] = mkPair(60), [scratchF32, scratchU32] = mkPair(60), [pullF32, pullU32] = mkPair(8);
 
   const supported = typeof renderer?.addComputePass === 'function' && (renderer.backend ?? 'webgpu') === 'webgpu' && typeof GPUShaderStage !== 'undefined';
-  if (renderer && !supported) warnOnce(`attachMeshletRuntime("${id}") needs WebGPU; this viewer draws with "${renderer.backend ?? 'unknown'}", so the meshlets are not shown. Add normal objects instead.`);
-  const core = supported ? renderer.renderer ?? renderer : null;
-  const host = core ?? renderer;
+  if (renderer && !supported) warnOnce(`${pfx}needs WebGPU (got ${renderer.backend ?? 'unknown'}).`);
+  const core = supported ? renderer.renderer ?? renderer : null, host = core ?? renderer;
+  const BU = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage : {}, SS = typeof GPUShaderStage !== 'undefined' ? GPUShaderStage : {};
 
   const useBvhTraversal = () => batch.totalWork > bvhThreshold && multiSlab.bvhNodeCount > 0 && !(batch.count === 1 && multiSlab.bvhNodeCount > GIANT_SINGLE_INSTANCE_BVH_THRESHOLD);
   const useTwoPassHiZ = () => state.occlusionCulling && (opts.occlusionCulling === true || batch.totalWork > hiZThreshold);
 
   const bufferLimit = () => Math.min(device.limits?.maxStorageBufferBindingSize ?? DEFAULT_MAX_SLAB_BYTES, device.limits?.maxBufferSize ?? 268435456);
-  const makeBuffer = (what, size, usage, data) => {
-    if (size > bufferLimit()) {
-      throw new Error(`[Gelatin] Meshlet ${what} buffer (${(size / 1048576).toFixed(1)} MiB) exceeds WebGPU device limit (${(bufferLimit() / 1048576).toFixed(1)} MiB).`);
-    }
+  const makeBuffer = (size, usage, data) => {
+    if (size > bufferLimit()) throw new Error(`${pfx}buffer (${size}B) exceeds limit ${bufferLimit()}B`);
     const b = device.createBuffer({ size: Math.max(16, size), usage });
     if (data?.byteLength) queue.writeBuffer(b, 0, data);
     return b;
   };
+  const S = BU.STORAGE, CD = BU.COPY_DST, CS = BU.COPY_SRC;
+  const mb = (d, u = S | CD) => makeBuffer(d.byteLength, u, d);
   const computePipeline = (layout, module, entryPoint, constants = null) => device.createComputePipeline({
     layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
     compute: { module, entryPoint, ...(constants ? { constants } : {}) },
@@ -540,11 +436,18 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   }));
 
   const warnRt = (code, e) => {
-    const m = `attachMeshletRuntime("${id}"): ${code}: ${e?.message ?? e}`;
+    const m = `${pfx}${code}: ${e?.message ?? e}`;
     if (host?.opts?.onWarning) host.opts.onWarning({ code, message: m, error: e }); else warnOnce(m);
     return null;
   };
-  const mkCounts = (flags) => [batch.totalWork, batch.count, g.visible.size >>> 3, flags, multiSlab.maxTris * 3, g.occluded.size >>> 3, 0, 0];
+  const mkCounts = (flags, maxV = g.visible.size >>> 3) => [batch.totalWork, batch.count, maxV, flags, multiSlab.maxTris * 3, g.occluded.size >>> 3, 0, 0];
+  const cullFlags = (isO, fLod = state.forcedLod, extra = 0) => ((state.enableLodCut && fLod < 0 ? 4 : 8 | ((Math.max(0, fLod) & 15) << 4)) | (isO ? 256 : 0) | (streamer ? 1024 : 0) | (state.enableFrustumCull ? 1 : 0) | (state.enableConeCull && cullMode === 'back' && !isO ? 2 : 0) | extra);
+  const runCull = (pass, bg) => {
+    const useBvh = useBvhTraversal(), [bvhG, dirG] = cullGrids();
+    for (const [pipe, ...sz] of [[g.pipes.bvhReset, 1, 1, 1], ...(batch.count ? [useBvh ? [g.pipes.bvhPass1, ...bvhG] : [g.pipes.direct, ...dirG], [g.pipes.bvhClamp, 1, 1, 1]] : [])]) {
+      pass.setPipeline?.(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(...sz);
+    }
+  };
   const cullGrids = () => [
     batch.count <= 65535 ? [batch.count, 1, 1] : [65535, Math.ceil(batch.count / 65535), 1],
     [Math.min(65535, Math.max(1, Math.ceil(batch.totalWork / 64))), 1, 1],
@@ -553,32 +456,21 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const markShadowDirty = () => { shadowDirty = true; host?.invalidateSunShadow?.(); };
   const askDepth = (on) => { if (on !== depthAsked) { depthAsked = on; renderer.requestDepthResolve(on); } };
 
-  const applyRteToBatch = (b, ox, oy, oz) => {
-    const f = b.f32, p64 = b.pos64;
-    for (let i = 0; i < b.count; i++) {
-      const o = i * 24, p = i * 3;
-      f[o + 3] = p64[p] - ox;
-      f[o + 7] = p64[p + 1] - oy;
-      f[o + 11] = p64[p + 2] - oz;
-    }
+  const applyRteToBatch = (b, o) => {
+    const f = b.f32, p = b.pos64;
+    for (let i = 0; i < b.count; i++) for (let k = 0; k < 3; k++) f[i * 24 + k * 4 + 3] = p[i * 3 + k] - o[k];
   };
   const setRteOrigin = (ox = 0, oy = 0, oz = 0) => {
-    const nx = Number(ox) || 0, ny = Number(oy) || 0, nz = Number(oz) || 0;
-    if (nx === rteOrigin[0] && ny === rteOrigin[1] && nz === rteOrigin[2]) return false;
-    const dx = nx - rteOrigin[0], dy = ny - rteOrigin[1], dz = nz - rteOrigin[2];
-    rteOrigin[0] = nx; rteOrigin[1] = ny; rteOrigin[2] = nz;
+    const n = [Number(ox) || 0, Number(oy) || 0, Number(oz) || 0];
+    if (n[0] === rteOrigin[0] && n[1] === rteOrigin[1] && n[2] === rteOrigin[2]) return false;
+    const d = n.map((v, k) => v - rteOrigin[k]);
+    rteOrigin.set(n);
     if (prevBatchBuf.byteLength === batch.buf.byteLength) {
       const pf = new Float32Array(prevBatchBuf.buffer, prevBatchBuf.byteOffset, batch.count * 24);
-      for (let i = 0; i < batch.count; i++) {
-        const o = i * 24;
-        pf[o + 3] -= dx; pf[o + 7] -= dy; pf[o + 11] -= dz;
-      }
+      for (let i = 0; i < batch.count; i++) for (let k = 0; k < 3; k++) pf[i * 24 + k * 4 + 3] -= d[k];
     }
-    applyRteToBatch(batch, nx, ny, nz);
-    batchVer++;
-    lastCullKey = '';
-    steadyCullHits = 0;
-    markShadowDirty();
+    applyRteToBatch(batch, rteOrigin);
+    batchVer++; lastCullKey = ''; steadyCullHits = 0; markShadowDirty();
     if (attached && g.instances) uploadInstances();
     return true;
   };
@@ -586,71 +478,41 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     if (batch.count) {
       queue.writeBuffer(g.instances, 0, batch.buf);
       if (g.dynSlab) {
-        queue.writeBuffer(g.dynSlab, g.dynOff.instByteOff, batch.buf);
-        queue.writeBuffer(g.dynSlab, g.dynOff.prevInstByteOff, prevBatchBuf.byteLength === batch.buf.byteLength ? prevBatchBuf : batch.buf);
+        queue.writeBuffer(g.dynSlab, 0, batch.buf);
+        queue.writeBuffer(g.dynSlab, g.dynB[0], prevBatchBuf.byteLength === batch.buf.byteLength ? prevBatchBuf : batch.buf);
         prevBatchBuf = new Uint8Array(batch.buf).slice();
       }
     }
   };
 
   const fitBuffers = () => {
-    const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, limit = bufferLimit();
+    const limit = bufferLimit();
     const visible = 8 * clamp(batch.maxVisibleClusters, 256, Math.max(256, Math.min(opts.maxVisibleClusters ?? MAX_VISIBLE_CLUSTERS, Math.floor(limit / 8))));
     const prevVisBytes = Math.max(256, Math.ceil(Math.max(256, batch.count * 1024) / 32) * 4);
-    const fit = (name, what, size, usage) => {
-      if (g[name]?.size >= size) return;
-      g[name]?.destroy();
-      g[name] = makeBuffer(what, size, usage);
-      g.groups = null;
-    };
-    fit('instances', 'instance', Math.max(batch.buf.byteLength, MESHLET_INSTANCE_BYTES), S | CD);
-    fit('visible', 'visible cluster', visible, S);
-    fit('occluded', 'occluded queue', visible, S);
-    fit('prevVis', 'persistent visibility bitmask', prevVisBytes, S | CD);
-
-    // Packed dynamic ByteAddressBuffer slab for VisBuffer: [instances | prevInstances | assetInfo | ownMaterials]
-    const instBytes = Math.max(batch.buf.byteLength, MESHLET_INSTANCE_BYTES);
-    const infoOff = instBytes * 2, matOff = infoOff + multiSlab.assetInfo.byteLength;
-    g.dynOff = {
-      instByteOff: 0, prevInstByteOff: instBytes, infoByteOff: infoOff, matByteOff: matOff,
-      instWordOff: 0, prevInstWordOff: instBytes >>> 2, infoWordOff: infoOff >>> 2, matWordOff: matOff >>> 2,
-    };
-    fit('dynSlab', 'dynamic slab', matOff + (own?.length ?? 1) * 160, S | CD);
+    const fit = (name, size, usage) => { if (g[name]?.size >= size) return; g[name]?.destroy(); g[name] = makeBuffer(size, usage); g.groups = null; };
+    const instBytes = Math.max(batch.buf.byteLength, MESHLET_INSTANCE_BYTES), infoOff = instBytes * 2, matOff = infoOff + multiSlab.assetInfo.byteLength;
+    fit('instances', instBytes, S | CD); fit('visible', visible, S); fit('occluded', visible, S); fit('prevVis', prevVisBytes, S | CD);
+    g.dynB = [instBytes, infoOff, matOff];
+    fit('dynSlab', matOff + (own?.length ?? 1) * 160, S | CD);
     queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
     if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
-
-    if (state.castShadow) {
-      for (const k of [0, 1]) {
-        fit(`shadowVisible${k}`, 'shadow', visible, S);
-        fit(`shadowDraw${k}`, 'shadow draw', 96, S | GPUBufferUsage.INDIRECT | CD);
-      }
-    }
+    if (state.castShadow) for (const k of [0, 1]) { fit(`shadowVisible${k}`, visible, S); fit(`shadowDraw${k}`, 96, S | BU.INDIRECT | CD); }
     uploadInstances();
   };
 
+  const mkBvhBg = (cull, vis, ind, hz) => group(g.bvhLayout, [cull, g.instances, g.info, g.bvh, g.clusters, vis, g.occluded, ind, g.prevVis], hz);
   const groups = () => {
     if (g.groups) return g.groups;
-    const hiZ = [state.occlusionCulling && g.hiZ ? g.hiZ.view : g.noHiZ];
-    const own3 = textures?.views().main ?? core.pbrBaker;
-    const slab0 = g.geomSlabs[0];
-    const cullP1 = { buffer: g.cull, offset: 0, size: 240 };
-    const cullP2 = { buffer: g.cull, offset: 256, size: 240 };
-    const pullP1 = { buffer: g.pullCfg, offset: 0, size: 32 };
-    const pullP2 = { buffer: g.pullCfg, offset: 256, size: 32 };
+    const hiZ = [state.occlusionCulling && g.hiZ ? g.hiZ.view : g.noHiZ], own3 = textures?.views().main ?? core.pbrBaker, slab0 = g.geomSlabs[0];
+    const mkPull = (lay, vis) => group(lay, [{ buffer: g.pullCfg, offset: 0, size: 32 }, vis, g.clusters, slab0, g.instances, g.info]);
+    const mkDraw = (off) => g.drawLayout ? group(g.drawLayout, [{ buffer: g.pullCfg, offset: off, size: 32 }, slab0, g.clusters, g.visible, g.instances, g.info, g.materials], [own3.albedoView, own3.normalView, own3.ormView]) : null;
     return (g.groups = {
-      bvh: group(g.bvhLayout, [cullP1, g.instances, g.info, g.bvh, g.clusters, g.visible, g.occluded, g.draw, g.prevVis], hiZ),
-      bvhPass2: group(g.bvhLayout, [cullP2, g.instances, g.info, g.bvh, g.clusters, g.visible, g.occluded, g.draw, g.prevVis], hiZ),
-      draw: g.drawLayout ? group(g.drawLayout, [pullP1, slab0, g.clusters, g.visible, g.instances, g.info, g.materials], [own3.albedoView, own3.normalView, own3.ormView]) : null,
-      drawPass2: g.drawLayout ? group(g.drawLayout, [pullP2, slab0, g.clusters, g.visible, g.instances, g.info, g.materials], [own3.albedoView, own3.normalView, own3.ormView]) : null,
-      pick: group(g.pickLayout, [pullP1, g.visible, g.clusters, slab0, g.instances, g.info]),
+      bvh: mkBvhBg({ buffer: g.cull, offset: 0, size: 240 }, g.visible, g.draw, hiZ),
+      bvhPass2: mkBvhBg({ buffer: g.cull, offset: 256, size: 240 }, g.visible, g.draw, hiZ),
+      draw: mkDraw(0), drawPass2: mkDraw(256), pick: mkPull(g.pickLayout, g.visible),
       shadows: g.shadowVisible0 ? [0, 1].map((k) => {
-        const cull = { buffer: g.shadowCull, offset: k * 256, size: 240 };
         const visible = g[`shadowVisible${k}`], indirect = g[`shadowDraw${k}`];
-        return {
-          indirect,
-          bvh: group(g.bvhLayout, [cull, g.instances, g.info, g.bvh, g.clusters, visible, g.occluded, indirect, g.prevVis], [g.noHiZ]),
-          draw: group(g.shadowLayout, [pullP1, visible, g.clusters, slab0, g.instances, g.info]),
-        };
+        return { indirect, bvh: mkBvhBg({ buffer: g.shadowCull, offset: k * 256, size: 240 }, visible, indirect, [g.noHiZ]), draw: mkPull(g.shadowLayout, visible) };
       }) : [],
     });
   };
@@ -665,13 +527,13 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     });
     ownMatData = data;
     queue.writeBuffer(g.materials, 0, data);
-    if (g.dynSlab && g.dynOff) queue.writeBuffer(g.dynSlab, g.dynOff.matByteOff, data);
+    if (g.dynSlab && g.dynB) queue.writeBuffer(g.dynSlab, g.dynB[2], data);
   };
 
   const syncSceneMaterials = () => {
     const places = batch.usedMaterials.map((i) => {
       const found = core.sceneMaterial(i);
-      if (!found && i > 0) warnOnce(`Meshlet runtime "${id}": the scene has no material ${i}.`);
+      if (!found && i > 0) warnOnce(`${pfx}no material ${i}.`);
       return found?.slot ?? 0;
     });
     if (batch.places?.every((p, i) => p === places[i])) return;
@@ -681,7 +543,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     uploadInstances();
   };
 
-  const ensureHiZ = (srcW, srcH, depth) => ensureHiZImpl(g, device, makeBuffer, computePipeline, group, srcW, srcH, depth);
+  const ensureHiZ = (srcW, srcH, depth) => ensureHiZImpl(g, device, (_w, s, u, d) => makeBuffer(s, u, d), computePipeline, group, srcW, srcH, depth);
 
   const freeAll = () => {
     visPending = false;
@@ -698,6 +560,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
     dagStreamerProm = null;
     if (g.geomSlabs) for (const sb of g.geomSlabs) sb?.destroy?.();
+    if (vShared) { for (let k = 0; k < 3; k++) vShared[k]?.destroy?.(); vShared = null; }
     for (const [k, made] of Object.entries(g)) {
       if (k !== 'geomSlabs') made?.destroy?.();
     }
@@ -709,116 +572,53 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   };
 
   const createAll = (ctx) => {
-    device = ctx.device;
-    queue = ctx.queue;
-    const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, U = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    if (disposed) return { destroy() {} };
+    device = ctx.device; queue = ctx.queue;
+    const U = BU.UNIFORM | CD;
     g.bvhLayout = ctx.bindGroupLayout;
-
-    // Multi-slab quantized geometry GPU buffers (respects mobile 128 MiB maxStorageBufferBindingSize!)
-    g.geomSlabs = multiSlab.slabs.map((slab) => makeBuffer(`geomSlab[${slab.index}]`, slab.geomSlab.byteLength, S, slab.geomSlab));
-    g.clusters = makeBuffer('meshlet descriptor', multiSlab.descriptors.byteLength, S, multiSlab.descriptors);
-    g.bvh = makeBuffer('group BVH8', multiSlab.bvhNodes.byteLength, S, multiSlab.bvhNodes);
-    g.info = makeBuffer('asset', multiSlab.assetInfo.byteLength, S, multiSlab.assetInfo);
-    g.draw = makeBuffer('draw', 96, GPUBufferUsage.INDIRECT | S | GPUBufferUsage.COPY_SRC);
-    g.pass2Ind = makeBuffer('pass2 indirect', 16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
-    g.readback = makeBuffer('readback', 96, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
-    g.cull = makeBuffer('cull', 512, U);
-    g.shadowCull = makeBuffer('shadow cull', 512, U);
-    g.pullCfg = makeBuffer('pull cfg', 512, U);
+    g.geomSlabs = multiSlab.slabs.map((slab) => mb(slab.geomSlab));
+    g.clusters = mb(multiSlab.descriptors);
+    g.bvh = mb(multiSlab.bvhNodes);
+    g.info = mb(multiSlab.assetInfo);
+    g.draw = makeBuffer(96, BU.INDIRECT | S | CS);
+    g.pass2Ind = makeBuffer(16, BU.INDIRECT | CD);
+    g.readback = makeBuffer(96, BU.MAP_READ | CD);
+    g.cull = makeBuffer(512, U); g.shadowCull = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
     g.noHiZTexture = device.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     queue.writeTexture({ texture: g.noHiZTexture }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
     g.noHiZ = g.noHiZTexture.createView();
-    g.materials = makeBuffer('material', (own?.length ?? 1) * 160, S);
+    g.materials = makeBuffer((own?.length ?? 1) * 160, S | CD);
     batch.places = null;
     fitBuffers();
     if (own) {
-      for (const m of own) { m.textures = m.oldTextures = m.images = null; }
+      for (const m of own) m.textures = m.oldTextures = m.images = null;
       placeMaterials();
       const myDev = device;
-      texturesProm = import('../gpu/material-textures.mjs').then(({ MaterialTextures }) => {
-        if (disposed || device !== myDev) return null;
-        textures = new MaterialTextures(device, core.pbrBaker, { lazyBase: true, oneSet: true, onReady: () => { texturesDirty = true; changed(); } });
-        for (const m of own) textures.attach(m, null);
-        placeMaterials();
-        return textures.ready;
-      }).catch(() => {
-        // Keep scalar own-material PBR active if optional MaterialTextures chunk fails to load.
-        return null;
-      });
+      texturesProm = loadStatsMod().then((s) => s.loadOwnTexturesImpl(own, device, core, () => !disposed && device === myDev, (t) => (textures = t), placeMaterials, () => { texturesDirty = true; }, changed));
     }
-
-    const statsConst = { G4_STATS: state.enableStats ? 1 : 0 };
-    const bvhMod = device.createShaderModule({ code: MESHLET_BVH_CULL_WGSL });
+    const statsConst = { G4_STATS: state.enableStats ? 1 : 0 }, bvhMod = device.createShaderModule({ code: MESHLET_BVH_CULL_WGSL });
     g.bvhMod = bvhMod;
-    g.pipes = {
-      bvhReset: computePipeline(g.bvhLayout, bvhMod, 'cs_reset_clod', statsConst),
-      bvhPass1: computePipeline(g.bvhLayout, bvhMod, 'cs_bvh_traverse_pass1', statsConst),
-      direct: computePipeline(g.bvhLayout, bvhMod, 'cs_cull_direct', statsConst),
-      bvhPass2: computePipeline(g.bvhLayout, bvhMod, 'cs_hiz_retest_pass2', statsConst),
-      bvhClamp: computePipeline(g.bvhLayout, bvhMod, 'cs_clamp_clod', statsConst),
-    };
+    g.pipes = Object.fromEntries([['bvhReset', 'cs_reset_clod'], ['bvhPass1', 'cs_bvh_traverse_pass1'], ['direct', 'cs_cull_direct'], ['bvhPass2', 'cs_hiz_retest_pass2'], ['bvhClamp', 'cs_clamp_clod']].map(([k, ep]) => [k, computePipeline(g.bvhLayout, bvhMod, ep, statsConst)]));
     attached = true;
     markShadowDirty();
 
-    // Lazy Desktop VisBuffer activation (skipped cleanly on Mobile/Apple TBDR, Firefox/blank-adapter without primitive-index, MSAA > 1 & small scenes unless visBuffer: true!)
     const caps = host?.capabilities?.() ?? {};
     if (dagOpt && !dagStreamer && !dagStreamerProm) {
       const myDev = device;
-      dagStreamerProm = loadDagStreamerModule().then(({ OutOfCoreDagStreamer }) => {
-        if (disposed || device !== myDev) return null;
-        const cfg = typeof dagOpt === 'object' ? dagOpt : {};
-        dagStreamer = new OutOfCoreDagStreamer(device, { isMobile: Boolean(caps.isMobileTbdr), ...cfg });
-        ownsDagStreamer = true;
-        return dagStreamer;
-      }).catch((e) => { dagStreamerProm = null; return warnRt('meshlet-dag-streamer-load-failed', e); });
+      dagStreamerProm = loadStatsMod().then((s) => s.loadDagStreamerImpl(loadDagStreamerModule, dagOpt, device, caps, () => !disposed && device === myDev, (d) => (ownsDagStreamer = true, dagStreamer = d), warnRt)).catch(() => { dagStreamerProm = null; return null; });
     }
-    const msaaNow = host?.getFrameGraphTargets?.()?.msaa ?? 1;
-    const wantVis = opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && msaaNow <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function');
-    const dropFwd = () => { if (drawPassRegistered) { renderer.removeCustomPass?.(drawId); renderer.removeCustomPass?.(pass2Id); drawPassRegistered = false; } };
+    const wantVis = opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && (host?.getFrameGraphTargets?.()?.msaa ?? 1) <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function');
     const fallFwd = () => { if (!disposed && attached && !state.visBufferActive && !drawPassRegistered) registerForwardDraw(); };
-    const mountVis = (visMod) => {
-      if (disposed || !attached || visController || !visMod.shouldUseVisBuffer(host, opts, batch.totalWork, device)) return;
-      const slab0 = multiSlab.slabs[0];
-      visController = visMod.createVisBufferController({
-        id, device, queue, renderer: host, fieldWgsl: field?.fieldGraph?.wgsl ?? null, fieldOpts: field, cullMode,
-        swRaster: opts.swRaster ?? host?.opts?.swRaster ?? false,
-        getResources: () => {
-          const own3 = textures?.views().main ?? core.pbrBaker;
-          return {
-            geomSlab: g.geomSlabs?.[0],
-            dynSlab: g.dynSlab,
-            visList: g.visible,
-            drawIndirect: g.draw,
-            maxVisClusters: g.visible ? (g.visible.size >>> 3) : 65536,
-            qVertWordOff: slab0.qVertWordOff,
-            mVertWordOff: slab0.mVertWordOff,
-            mTriWordOff: slab0.mTriWordOff,
-            descWordOff: slab0.descWordOff,
-            instWordOff: g.dynOff.instWordOff,
-            prevInstWordOff: g.dynOff.prevInstWordOff,
-            infoWordOff: g.dynOff.infoWordOff,
-            matWordOff: g.dynOff.matWordOff,
-            ownAlbedoView: own3.albedoView,
-            ownNormalView: own3.normalView,
-            ownOrmView: own3.ormView,
-          };
-        },
-        getMaterialBins: () => (useSceneMaterials ? (batch.places ?? batch.usedMaterials) : batch.usedMaterials),
-        getDrawParams: () => ({ vizMode: state.vizMode, useOwnMat: !useSceneMaterials, hasOwnTex: !useSceneMaterials, matTraits }),
-        onAfterPass1Depth: (enc, depthView, w, h) => encodePass2HiZ(enc, depthView, w, h),
-      });
-      host.registerVisBufferProvider?.(visController);
-      state.visBufferActive = true;
-      state.renderPath = visController.usePrimitiveIndex ? 'visbuffer-prim-index' : 'visbuffer-baseline';
-      dropFwd();
-      changed();
+    const mountVis = (visMod, statsMod) => {
+      if (disposed || !attached || visController) return;
+      visController = statsMod.mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, () => ({ batch, field, cullMode, g, textures, looks: looks() }), multiSlab, core, useSceneMaterials, state, TEXTURE_SLOTS, encodePass2HiZ, dropFwd, changed);
     };
     if (wantVis) {
-      if (_visBufMod) mountVis(_visBufMod);
+      if (loadVisBufferModule.s.m && loadStatsMod.s.m) mountVis(loadVisBufferModule.s.m, loadStatsMod.s.m);
       else {
         visPending = true;
-        loadVisBufferModule().then((visMod) => {
-          visPending = false; mountVis(visMod); fallFwd();
+        Promise.all([loadVisBufferModule(), loadStatsMod()]).then(([visMod, statsMod]) => {
+          visPending = false; mountVis(visMod, statsMod); fallFwd();
         }).catch((e) => {
           visPending = false; warnRt('meshlet-visbuffer-load-failed', e); fallFwd();
         });
@@ -826,6 +626,15 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     }
 
     return { destroy() { freeAll(); attached = false; } };
+  };
+
+  const writeCull = (buf, off, f, u, vp, eye, near, sc, errPx, maxD, fl, maxV, fr, hzVp) => {
+    if (fr) f.set(fr); else if (vp) extractReversedZFrustumPlanes(vp, f); else f.fill(0, 0, 24);
+    f[59] = 0;
+    if (hzVp && g.hiZ) { f.set(hzVp, 40); f.set([g.hiZ.w, g.hiZ.h, g.hiZ.mips - 1, 1], 56); }
+    f.set([...eye, sc, errPx, maxD, 0, near], 24);
+    u.set(mkCounts(fl, maxV), 32);
+    queue.writeBuffer(buf, off, f);
   };
 
   const updateUniforms = (ctx) => {
@@ -844,9 +653,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const { vp, eye, near, isOrtho, projScale } = readCamera(camIn, width, height);
     const sunDirty = host?.isSunShadowDirty?.();
     runShadowCull = state.castShadow && (shadowDirty || sunDirty !== false);
-    const opaqueVer = host?.opaqueVersion ?? -1;
-    const cullKey = [batchVer, opaqueVer, width, height, state.errorThresholdPx, +state.enableConeCull, +state.enableFrustumCull, +state.enableLodCut, state.forcedLod, state.maxDrawDist, +state.occlusionCulling, +isOrtho, projScale.toFixed(2), ...eye.map((v) => v.toFixed(4)), ...[0, 1, 2, 5, 6, 9, 10, 12, 13, 14].map((i) => vp[i].toFixed(5))].join(':');
-    const lodFlags = (state.enableLodCut ? 4 : 0) | (state.forcedLod >= 0 ? 8 | ((state.forcedLod & 15) << 4) : 0) | (isOrtho ? 256 : 0) | (streamer ? 1024 : 0);
+    const cullKey = [batchVer, host?.opaqueVersion ?? -1, width, height, ...Object.values(state), +isOrtho, projScale.toFixed(2), ...eye.map((v) => v.toFixed(4)), ...[0, 1, 2, 5, 6, 9, 10, 12, 13, 14].map((i) => vp[i].toFixed(5))].join(':');
     // Cache static camera + static instances + static opaque occluders after 2 settled Hi-Z frames (matches renderer scatterCullKey!).
     if (!streamer && !state.enableStats && cullKey === lastCullKey && steadyCullHits >= 2) {
       skipMainCull = true;
@@ -858,30 +665,23 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       else { lastCullKey = cullKey; steadyCullHits = 0; }
       runHiZ = false;
       pass2Pending = false;
-      cullF32[59] = 0;
+      let prevVp = null;
       if (state.occlusionCulling) {
         const depth = renderer.getResolvedDepthView(), before = renderer.getPrevViewProj();
         if (depth && before && renderer.hasValidPrevDepth()) {
           ensureHiZ(width, height, depth);
-          cullF32.set(before, 40);
-          cullF32.set([g.hiZ.w, g.hiZ.h, g.hiZ.mips - 1, 1], 56);
+          prevVp = before;
           runHiZ = true;
           if (before.some((v, k) => v !== Math.fround(vp[k]))) changed();
         }
       }
-      const twoPassFlag = (runHiZ && useTwoPassHiZ()) ? 2048 : 0;
-      const baseFlags = lodFlags | (state.enableFrustumCull ? 1 : 0) | (state.enableConeCull && cullMode === 'back' && !isOrtho ? 2 : 0);
-
-      if (ctx.frustumPlanes) cullF32.set(ctx.frustumPlanes);
-      else extractReversedZFrustumPlanes(vp, cullF32);
-      cullF32.set([...eye, projScale, state.errorThresholdPx, state.maxDrawDist, 0, near], 24);
-      cullU32.set(mkCounts(baseFlags | twoPassFlag), 32);
-      queue.writeBuffer(g.cull, 0, cullF32);
+      const twoPassFlag = (runHiZ && useTwoPassHiZ()) ? 2048 : 0, baseFlags = cullFlags(isOrtho);
+      writeCull(g.cull, 0, cullF32, cullU32, vp, eye, near, projScale, state.errorThresholdPx, state.maxDrawDist, baseFlags | twoPassFlag, undefined, ctx.frustumPlanes, prevVp);
       if (twoPassFlag) {
-        cull2F32.set(cullF32);
-        cull2F32.set(vp, 40);
-        cull2U32.set(mkCounts(baseFlags), 32);
-        queue.writeBuffer(g.cull, 256, cull2F32);
+        scratchF32.set(cullF32);
+        scratchF32.set(vp, 40);
+        scratchU32.set(mkCounts(baseFlags), 32);
+        queue.writeBuffer(g.cull, 256, scratchF32);
       }
     }
 
@@ -889,8 +689,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       const sh = (ctx.shadowSize ?? renderer.capabilities?.().shadowSize ?? 1536) * 0.5;
       for (let k = 0; k < 2; k++) {
         const pl = ctx[`shadowFrustumPlanes${k}`], m = ctx[`shadowViewProj${k}`];
-        if (pl) shadowF32.set(pl);
-        let se = eye, sc = projScale, fl = (lodFlags & ~2048) | 512 | (pl ? 1 : 0);
+        let se = eye, sc = projScale, fl = (cullFlags(isOrtho, state.forcedLod, 512) & ~3) | (pl ? 1 : 0);
         if (m) {
           const sx = len3(m[0], m[4], m[8]), sy = len3(m[1], m[5], m[9]), sz = len3(m[2], m[6], m[10]);
           if (sx > 1e-7 && sy > 1e-7 && sz > 1e-7) {
@@ -900,9 +699,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
             fl |= 256;
           }
         }
-        shadowF32.set([...se, sc, state.errorThresholdPx, 0, 0, near], 24);
-        shadowU32.set(mkCounts(fl), 32);
-        queue.writeBuffer(g.shadowCull, k * 256, shadowF32);
+        writeCull(g.shadowCull, k * 256, scratchF32, scratchU32, null, se, near, sc, state.errorThresholdPx, 0, fl, undefined, pl, null);
       }
     }
 
@@ -952,47 +749,38 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     buildHiZPyramid(encoder);
   };
 
-  let matTraits = { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false };
   const looks = () => (own && !useSceneMaterials ? own.map((m) => m.look) : batch.usedMaterials.map((i) => core.sceneMaterial(i)?.look).filter(Boolean));
   const readLooks = () => {
     const now = looks(), was = [cullMode, holes, field];
     cullMode = opts.cullMode ?? (opts.doubleSided || now.some((m) => m.doubleSided) ? 'none' : 'back');
     holes = now.some((m) => m.alphaCutoff > 0.001);
     field = sharedField(now, id);
-    if (now.length > 0) {
-      matTraits = {
-        hasPictures: now.some((m) => Boolean((m.texture && m.texture !== 'none') || TEXTURE_SLOTS.some((k) => Boolean(m[k])))),
-        hasCoat: now.some((m) => (m.clearcoat ?? 0) > 0.001 || Boolean(m.fieldGraph)),
-        hasAniso: now.some((m) => Math.abs(m.anisotropy ?? 0) > 0.001),
-        hasSss: now.some((m) => (m.sss ?? 0) > 0.001 || Boolean(m.fieldGraph?.wgsl?.includes('sss:'))),
-        hasTriplanar: now.some((m) => (m.triplanar ?? 0) > 0.001),
-      };
-      if (field) traits |= materialTraits([], 0, true);
-    }
+    if (field) traits |= materialTraits([], 0, true);
     return cullMode !== was[0] || holes !== was[1] || field?.fieldGraph?.wgsl !== was[2]?.fieldGraph?.wgsl || field?.normalSpace !== was[2]?.normalSpace || field?.clearcoatIor !== was[2]?.clearcoatIor;
   };
 
+  const dropFwd = () => { if (drawPassRegistered) { renderer.removeCustomPass?.(drawId); renderer.removeCustomPass?.(pass2Id); drawPassRegistered = false; } };
   let fieldWgslProm = null;
   const registerForwardDraw = (force = false) => {
     if (disposed || state.visBufferActive || (!force && drawPassRegistered)) return;
-    if (field && !_statsMod) {
+    if (field && !loadStatsMod.s.m) {
       fieldWgslProm ??= loadStatsMod().then(() => {
         fieldWgslProm = null;
         if (!disposed && !state.visBufferActive) { registerForwardDraw(true); changed(); }
       }).catch((e) => { fieldWgslProm = null; warnRt('meshlet-field-load-failed', e); });
       return;
     }
-    const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT;
+    const V = SS.VERTEX, F = SS.FRAGMENT;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
     const texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
-    const rawWgsl = field ? _statsMod.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
+    const rawWgsl = field ? loadStatsMod.s.m.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
     const dgWgsl = host?.getDdgiWgsl?.() || '';
     const fwdEntry = renderer.addRenderPass({
       id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
       wgsl: dgWgsl ? injectDdgiWgsl(rawWgsl, dgWgsl) : rawWgsl,
       vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct', traits: () => traits,
       bindGroupLayoutEntries: [...bindings([V | F, V, V, V, V, V, F], 'urrrrrr'), texture(7), texture(8), texture(9)],
-      createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; g.groups = null; g.p2P = []; return { get triangles() { return lastStats.visibleTriangles || batch.lod0Tris; } }; },
+      createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
       draw(pass) {
         const bg = groups().draw;
         if (!drawable() || state.visBufferActive || !bg) return;
@@ -1004,25 +792,17 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       id: pass2Id, stage: 'postOpaque', supportsDirect: true, bindGroupLayoutEntries: [], createResources: () => ({}),
       execute(enc, ctx) {
         if (!drawable() || state.visBufferActive || !pass2Pending) return;
-        const targets = host?.getFrameGraphTargets?.(), depthView = ctx.resolvedDepthView ?? targets?.resolvedDepthView ?? targets?.depthView;
-        if (!depthView || !encodePass2HiZ(enc, depthView, ctx.width, ctx.height)) return;
-        const isDir = Boolean(targets?.isDirectSwapchain), colorView = isDir ? targets?.colorView : (ctx.hdrColorView ?? targets?.colorView);
-        const drawDepth = (ctx.msaa ?? 1) > 1 ? depthView : (targets?.depthView ?? depthView);
-        if (!colorView || !drawDepth) return;
+        const t = host?.getFrameGraphTargets?.(), dv = ctx.resolvedDepthView ?? t?.resolvedDepthView ?? t?.depthView;
+        if (!dv || !encodePass2HiZ(enc, dv, ctx.width, ctx.height)) return;
+        const isD = Boolean(t?.isDirectSwapchain), cv = isD ? t?.colorView : (ctx.hdrColorView ?? t?.colorView);
+        const dd = (ctx.msaa ?? 1) > 1 ? dv : (t?.depthView ?? dv);
+        const bd = isD ? fwdEntry?.directDescribed : fwdEntry?.described;
+        let pipe = isD ? fwdEntry?.directPipeline : fwdEntry?.pipeline;
+        if ((ctx.msaa ?? 1) > 1 && bd && device) pipe = ((g.p2P ??= [])[+isD] ??= device.createRenderPipeline({ ...bd, multisample: { count: 1 } }));
+        if (!cv || !dd || !pipe) return;
         enc.copyBufferToBuffer?.(g.draw, 4, g.pullCfg, 268, 4);
-        const baseDesc = isDir ? fwdEntry?.directDescribed : fwdEntry?.described;
-        let pipe = isDir ? fwdEntry?.directPipeline : fwdEntry?.pipeline;
-        if ((ctx.msaa ?? 1) > 1 && baseDesc && device) pipe = ((g.p2P ??= [])[+isDir] ??= device.createRenderPipeline({ ...baseDesc, multisample: { count: 1 } }));
-        if (!pipe) return;
-        const rp = enc.beginRenderPass({
-          colorAttachments: [{ view: colorView, loadOp: 'load', storeOp: 'store' }],
-          depthStencilAttachment: { view: drawDepth, depthLoadOp: 'load', depthStoreOp: 'store' },
-        });
-        rp.setPipeline(pipe);
-        rp.setBindGroup(0, ctx.mainSceneBindGroup);
-        rp.setBindGroup(1, groups().drawPass2);
-        rp.drawIndirect(g.draw, 16);
-        rp.end();
+        const rp = enc.beginRenderPass({ colorAttachments: [{ view: cv, loadOp: 'load', storeOp: 'store' }], depthStencilAttachment: { view: dd, depthLoadOp: 'load', depthStoreOp: 'store' } });
+        rp.setPipeline(pipe); rp.setBindGroup(0, ctx.mainSceneBindGroup); rp.setBindGroup(1, groups().drawPass2); rp.drawIndirect(g.draw, 16); rp.end();
       },
     });
     drawPassRegistered = true;
@@ -1033,7 +813,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     steadyCullHits = 0;
     lastPullKey = '';
     readLooks();
-    const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, C = GPUShaderStage.COMPUTE;
+    const V = SS.VERTEX, C = SS.COMPUTE;
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
 
     renderer.addComputePass({
@@ -1042,43 +822,28 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       createResources: createAll, updateUniforms, beforeDispatch,
       shouldDispatch: () => runShadowCull || !skipMainCull,
       dispatch(pass) {
-        const useBvh = useBvhTraversal(), [bvhGrid, dirGrid] = cullGrids();
-        const runInPass = (bg, steps) => {
-          for (const [pipe, ...size] of steps) {
-            pass.setPipeline?.(pipe);
-            pass.setBindGroup(0, bg);
-            pass.dispatchWorkgroups(...size);
-          }
-        };
-        const steps = [[g.pipes.bvhReset, 1, 1, 1], ...(batch.count ? [useBvh ? [g.pipes.bvhPass1, ...bvhGrid] : [g.pipes.direct, ...dirGrid], [g.pipes.bvhClamp, 1, 1, 1]] : [])];
         if (runShadowCull) {
           const shList = groups().shadows, shCount = Math.min(shList.length, Math.max(1, host?.activeSunCascades ?? shList.length));
-          for (let k = 0; k < shCount; k++) runInPass(shList[k].bvh, steps);
+          for (let k = 0; k < shCount; k++) runCull(pass, shList[k].bvh);
           shadowDirty = false;
         }
         if (skipMainCull) return;
-        runInPass(groups().bvh, steps);
-        // Pass-2 Hi-Z retest runs AFTER Pass-1 visible clusters rasterize to depth (via VisBuffer onAfterPass1Depth or Forward pass2Id)!
+        runCull(pass, groups().bvh);
         pass2Pending = Boolean(drawable() && runHiZ && useTwoPassHiZ());
       },
     });
 
     for (const m of looks()) {
       const say = (text) => warnOnce(`Meshlet runtime "${id}": material "${m.id ?? m.name ?? 'unnamed'}" ${text}`);
-      if (m.transmission > 0.05) say('is see-through, but meshlets are drawn solid. Use scene.add() for glass.');
+      if (m.transmission > 0.05) say('drawn solid (no transmission).');
       if (TEXTURE_SLOTS.some((k) => m[k]?.texCoord === 1)) say('reads the second UV set, which meshlets do not have; they use the first.');
       if (own && !useSceneMaterials && (m.uvOffset.some(Boolean) || m.uvRotation || m.uvScale[0] !== m.uvScale[1] || m.wrapS || m.wrapT)) {
         say('moves, turns or clamps its pictures, which only a material of the scene can do here. Add it to the scene and leave out `materials`.');
       }
     }
 
-    if (!state.visBufferActive && !visPending) {
-      registerForwardDraw(true);
-    } else if (state.visBufferActive && drawPassRegistered) {
-      renderer.removeCustomPass?.(drawId);
-      renderer.removeCustomPass?.(pass2Id);
-      drawPassRegistered = false;
-    }
+    if (!state.visBufferActive && !visPending) registerForwardDraw(true);
+    else if (state.visBufferActive) dropFwd();
     renderer.addShadowPass({
       id: shadowId, wgsl: MESHLET_SHADOW_WGSL, vertexEntry: 'vs_meshlet_shadow', cullMode,
       bindGroupLayoutEntries: bindings(V, 'urrrrr'),
@@ -1103,6 +868,64 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   };
   if (supported) attach();
 
+  const ensureViewShared = () => {
+    if (vShared || !device) return;
+    const s0 = multiSlab.slabs[0];
+    vShared = [mb(s0.quantVerts), mb(s0.meshletVerts), mb(s0.meshletTris), device.createBindGroupLayout({ entries: bindings(SS.VERTEX | SS.FRAGMENT, 'rrrrrrr') })];
+  };
+
+  const createViewSelection = (vOpts = {}) => {
+    if (disposed || !attached || !device) throw new Error(`${pfx}not attached`);
+    const vId = vOpts.id ?? `${id}:v${views.size}`;
+    const maxVisible = clamp((vOpts.maxVisible ?? Math.max(256, batch.maxVisibleClusters)) | 0, 1, Math.min(opts.maxVisibleClusters ?? MAX_VISIBLE_CLUSTERS, Math.floor(bufferLimit() / 8)));
+    const indirectBuf = makeBuffer(96, BU.INDIRECT | S | CD | CS);
+    const visibleBuf = makeBuffer(maxVisible * 8, S | CS);
+    const cullUniformBuf = makeBuffer(256, BU.UNIFORM | CD);
+    const [vf, vu] = mkPair(60), same = (a, b) => a && a.every((x, i) => x === b[i]);
+    let vDis = false, cBg = null, cD = null, gBg = null, gD = null;
+    const getBindings = () => {
+      if (vDis || disposed) throw new Error(`${pfx}disposed`);
+      ensureViewShared();
+      const [quantVertsBuf, meshletVertsBuf, meshletTrisBuf, geometryBindGroupLayout] = vShared;
+      const d = [g.clusters, g.instances, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, g.info];
+      if (!gBg || !same(gD, d)) { gD = d; gBg = group(geometryBindGroupLayout, [visibleBuf, ...d]); }
+      return { indirectBuf, visibleBuf, cullUniformBuf, quantVertsBuf, meshletVertsBuf, meshletTrisBuf, descriptorsBuf: g.clusters, instanceBuf: g.instances, materialBuf: g.materials, geometryBindGroup: gBg, geometryBindGroupLayout, maxVisible };
+    };
+    const h = {
+      id: vId, maxVisible, indirectBuf, visibleBuf, cullUniformBuf, unpackWgsl: MESHLET_VIEW_UNPACK_WGSL, getBindings,
+      encodeSelect(enc, cam = {}, o = {}) {
+        if (vDis || disposed || !attached || !g.pipes) return false;
+        const { vp, eye: re, near, isOrtho: aO, projScale } = readCamera(cam, o.width ?? cam?.width ?? 1280, o.height ?? cam?.height ?? 720);
+        const isO = o.orthographic ?? cam?.orthographic ?? aO, ro = o.rteOrigin;
+        const hz = (o.useHiZ ?? !!vOpts.useHiZ) && !!g.hiZ?.view, hzV = hz ? g.hiZ.view : g.noHiZ;
+        writeCull(cullUniformBuf, 0, vf, vu, vp, ro ? re.map((v, k) => v - ro[k]) : re, near, projScale, o.errorThresholdPx ?? state.errorThresholdPx, state.maxDrawDist, cullFlags(isO, o.forcedLod ?? state.forcedLod, o.cullPass === 'shadow' ? 512 : 0), maxVisible, o.frustum ?? cam?.frustum ?? cam?.frustumPlanes, hz ? vp : null);
+        const d = [g.instances, g.info, g.bvh, g.clusters, g.occluded, g.prevVis, hzV];
+        if (!cBg || !same(cD, d)) { cD = d; cBg = mkBvhBg({ buffer: cullUniformBuf, offset: 0, size: 240 }, visibleBuf, indirectBuf, [hzV]); }
+        const ownP = typeof enc?.beginComputePass === 'function', cp = ownP ? enc.beginComputePass() : enc;
+        runCull(cp, cBg);
+        if (ownP) cp.end();
+        return true;
+      },
+      encodeDraw(pass, d = {}) {
+        if (vDis || disposed || !attached || !batch.count || !batch.totalWork) return false;
+        const b = getBindings();
+        if (d.pipeline) pass.setPipeline?.(d.pipeline);
+        if (d.bindGroups) for (const [k, bg] of Object.entries(d.bindGroups)) if (bg) pass.setBindGroup(Number(k), bg);
+        pass.setBindGroup(d.geometryGroupIndex ?? 1, b.geometryBindGroup);
+        pass.drawIndirect(indirectBuf, 0);
+        return true;
+      },
+      dispose() {
+        if (vDis) return;
+        vDis = true; views.delete(h); cBg = gBg = cD = gD = null;
+        for (const b of [indirectBuf, visibleBuf, cullUniformBuf]) b?.destroy?.();
+      },
+    };
+    views.add(h);
+    return h;
+  };
+
+  const mkFlag = (k) => (v) => { markShadowDirty(); return changed(state[k] = Boolean(v)); };
   return {
     get id() { return id; },
     get attached() { return attached; },
@@ -1116,37 +939,23 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     getDagStreamer() { return dagStreamer; },
     get rteOrigin64() { return rteOrigin; },
     setRteOrigin,
+    createViewSelection,
     async whenTexturesReady() {
-      if (fieldWgslProm) await fieldWgslProm;
-      if (visPending && _visBufProm) await _visBufProm.catch((e) => warnRt('meshlet-visbuffer-load-failed', e));
-      if (dagStreamerProm) await dagStreamerProm.catch((e) => warnRt('meshlet-dag-streamer-load-failed', e));
-      await visController?.whenSwReady?.();
-      await texturesProm;
-      await textures?.ready;
+      for (const p of [fieldWgslProm, visPending && loadVisBufferModule.s.p, dagStreamerProm, visController?.whenSwReady?.(), texturesProm, textures?.ready]) if (p) await p.catch(() => { /* optional async subsystems already report errors via warnRt/getLoadErrors */ });
     },
     getLoadErrors() { return [...(textures?.errors ?? [])]; },
-    setVizMode(mode) { return changed(set('vizMode', mode, 'setVizMode')); },
-    setErrorThreshold(px) { markShadowDirty(); return changed(set('errorThresholdPx', px, 'setErrorThreshold')); },
-    setConeCull(enabled) { markShadowDirty(); return changed(state.enableConeCull = Boolean(enabled)); },
-    setFrustumCull(enabled) { markShadowDirty(); return changed(state.enableFrustumCull = Boolean(enabled)); },
-    setLodCut(enabled) { markShadowDirty(); return changed(state.enableLodCut = Boolean(enabled)); },
-    setForcedLod(lod) { markShadowDirty(); return changed(set('forcedLod', lod ?? -1, 'setForcedLod')); },
-    setCastShadow(enabled) {
-      state.castShadow = Boolean(enabled);
-      markShadowDirty();
-      if (attached) fitBuffers();
-      return changed(state.castShadow);
-    },
-    setOcclusionCulling(enabled) {
-      state.occlusionCulling = Boolean(enabled);
-      g.groups = null;
-      if (attached) askDepth(state.occlusionCulling);
-      return changed(state.occlusionCulling);
-    },
+    setVizMode(v) { return changed(set('vizMode', v, 'setVizMode')); },
+    setErrorThreshold(v) { markShadowDirty(); return changed(set('errorThresholdPx', v, 'setErrorThreshold')); },
+    setConeCull: mkFlag('enableConeCull'),
+    setFrustumCull: mkFlag('enableFrustumCull'),
+    setLodCut: mkFlag('enableLodCut'),
+    setForcedLod(v) { markShadowDirty(); return changed(set('forcedLod', v ?? -1, 'setForcedLod')); },
+    setCastShadow(v) { state.castShadow = Boolean(v); markShadowDirty(); if (attached) fitBuffers(); return changed(state.castShadow); },
+    setOcclusionCulling(v) { state.occlusionCulling = Boolean(v); g.groups = null; if (attached) askDepth(state.occlusionCulling); return changed(state.occlusionCulling); },
     updateInstances(next) {
       if (disposed) return;
       batch = pack(next);
-      if (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]) applyRteToBatch(batch, rteOrigin[0], rteOrigin[1], rteOrigin[2]);
+      if (rteOrigin[0] || rteOrigin[1] || rteOrigin[2]) applyRteToBatch(batch, rteOrigin);
       batchVer++;
       lastCullKey = '';
       steadyCullHits = 0;
@@ -1178,15 +987,12 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       };
     },
     async readStats() {
-      const now = () => ({ totalClusters: batch.totalWork, virtualTriangles: batch.lod0Tris, ...lastStats });
+      const mod = await loadStatsMod();
+      const now = () => ({ totalClusters: batch.totalWork, virtualTriangles: batch.lod0Tris, ...(lastStats ?? mod.NO_STATS) });
       if (!attached || reading) return now();
       reading = true;
       try {
-        const { readMeshletStatsImpl } = await loadStatsMod();
-        lastStats = await readMeshletStatsImpl({
-          id, device, queue, g, batch, state, cullU32, computePipeline, useBvhTraversal, cullGrids, groups,
-          onReplay: () => { lastCullKey = ''; steadyCullHits = 0; },
-        });
+        lastStats = await mod.readMeshletStatsImpl(id, device, queue, g, batch, state, cullU32, computePipeline, useBvhTraversal, cullGrids, groups, () => { lastCullKey = ''; steadyCullHits = 0; });
       } catch {
         // Buffer freed while waiting on dispose() or device loss; keep last stats snapshot.
       } finally {
@@ -1197,9 +1003,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     dispose() {
       if (disposed) return;
       disposed = true;
+      for (const v of [...views]) v.dispose();
       if (!supported) return;
       askDepth(false);
-      if (!attached) return;
+      if (!attached && core?.deviceLost === false) return;
+      attached = false;
       renderer.unregisterShadowBounds(id);
       for (const pass of [pickId, shadowId, pass2Id, drawId, cullId]) renderer.removeCustomPass(pass);
     },
@@ -1213,63 +1021,25 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 const TILE_SETTINGS = /* @__PURE__ */ (() => ({ tiles: numberFrom(1), tilesX: numberFrom(1), tilesZ: numberFrom(1) }))();
 
 export function splitMeshIntoTiles(mesh, settings = {}) {
-  const opts = readOptions(settings, TILE_SETTINGS, 'splitMeshIntoTiles');
-  const tilesX = (opts.tilesX ?? opts.tiles ?? 4) | 0;
-  const tilesZ = (opts.tilesZ ?? opts.tiles ?? 4) | 0;
-  const pos = mesh?.positions;
+  const o = readOptions(settings, TILE_SETTINGS, 'splitMeshIntoTiles'), pos = mesh?.positions;
+  const txN = (o.tilesX ?? o.tiles ?? 4) | 0, tzN = (o.tilesZ ?? o.tiles ?? 4) | 0;
   if (!pos || pos.length < 9) throw new Error('splitMeshIntoTiles requires mesh.positions.');
-  const vCount = (pos.length / 3) | 0;
-  let indices = mesh.indices;
-  if (!indices || indices.length === 0) {
-    indices = new Uint32Array(vCount);
-    for (let i = 0; i < vCount; i++) indices[i] = i;
+  const vc = (pos.length / 3) | 0, idx = mesh.indices?.length ? mesh.indices : Uint32Array.from({ length: vc }, (_, i) => i);
+  const pick = (a, k) => (a?.length >= vc * k ? a : null), nrm = pick(mesh.normals, 3), uvs = pick(mesh.uvs, 2), attrs = pick(mesh.attrs ?? mesh.attributes, 4);
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (let v = 0; v < vc * 3; v += 3) { x0 = Math.min(x0, pos[v]); x1 = Math.max(x1, pos[v]); z0 = Math.min(z0, pos[v + 2]); z1 = Math.max(z1, pos[v + 2]); }
+  const ix = txN / Math.max(x1 - x0, 1e-6), iz = tzN / Math.max(z1 - z0, 1e-6), bks = Array.from({ length: txN * tzN }, () => []);
+  for (let i = 0; i + 2 < idx.length; i += 3) {
+    const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+    if (a < vc && b < vc && c < vc) bks[clamp((((pos[a * 3 + 2] + pos[b * 3 + 2] + pos[c * 3 + 2]) / 3 - z0) * iz) | 0, 0, tzN - 1) * txN + clamp((((pos[a * 3] + pos[b * 3] + pos[c * 3]) / 3 - x0) * ix) | 0, 0, txN - 1)].push(a, b, c);
   }
-  const nrm = mesh.normals?.length >= vCount * 3 ? mesh.normals : null;
-  const uvs = mesh.uvs?.length >= vCount * 2 ? mesh.uvs : null;
-  const attrs = mesh.attrs?.length >= vCount * 4 ? mesh.attrs : (mesh.attributes?.length >= vCount * 4 ? mesh.attributes : null);
-
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (let v = 0; v < vCount; v++) {
-    const x = pos[v * 3], z = pos[v * 3 + 2];
-    if (x < minX) minX = x; if (x > maxX) maxX = x;
-    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
-  }
-  const invX = tilesX / Math.max(maxX - minX, 1e-6);
-  const invZ = tilesZ / Math.max(maxZ - minZ, 1e-6);
-  const buckets = Array.from({ length: tilesX * tilesZ }, () => []);
-  const triCount = (indices.length / 3) | 0;
-  for (let t = 0; t < triCount; t++) {
-    const o = t * 3, a = indices[o], b = indices[o + 1], c = indices[o + 2];
-    if (a >= vCount || b >= vCount || c >= vCount) continue;
-    const cx = (pos[a * 3] + pos[b * 3] + pos[c * 3]) * (1 / 3);
-    const cz = (pos[a * 3 + 2] + pos[b * 3 + 2] + pos[c * 3 + 2]) * (1 / 3);
-    const tx = clamp(((cx - minX) * invX) | 0, 0, tilesX - 1);
-    const tz = clamp(((cz - minZ) * invZ) | 0, 0, tilesZ - 1);
-    buckets[tz * tilesX + tx].push(a, b, c);
-  }
-  const out = [];
-  for (let bi = 0; bi < buckets.length; bi++) {
-    const tris = buckets[bi];
-    if (tris.length < 3) continue;
-    const remap = new Map();
-    const localIdx = new Uint32Array(tris.length);
-    let nv = 0;
-    for (let k = 0; k < tris.length; k++) {
-      const ov = tris[k];
-      let lv = remap.get(ov);
-      if (lv === undefined) { lv = nv++; remap.set(ov, lv); }
-      localIdx[k] = lv;
-    }
-    const cp = (src, st) => {
-      if (!src) return null;
-      const a = new Float32Array(nv * st);
-      for (const [ov, lv] of remap) for (let c = 0; c < st; c++) a[lv * st + c] = src[ov * st + c];
-      return a;
-    };
-    const lp = cp(pos, 3), ln = cp(nrm, 3), lu = cp(uvs, 2), la = cp(attrs, 4);
-    out.push({ positions: lp, normals: ln ?? computeSmoothNormals(lp, localIdx, nv), uvs: lu, attrs: la, attributes: la, indices: localIdx, vertexCount: nv, indexCount: localIdx.length });
-  }
-  return out;
+  return bks.filter((t) => t.length >= 3).map((tris) => {
+    const rm = new Map(), li = new Uint32Array(tris.length);
+    for (let k = 0; k < tris.length; k++) { let l = rm.get(tris[k]); if (l === undefined) rm.set(tris[k], l = rm.size); li[k] = l; }
+    const nv = rm.size, cp = (s, st) => { if (!s) return null; const a = new Float32Array(nv * st); for (const [ov, lv] of rm) for (let c = 0; c < st; c++) a[lv * st + c] = s[ov * st + c]; return a; };
+    const lp = cp(pos, 3), la = cp(attrs, 4);
+    return { positions: lp, normals: cp(nrm, 3) ?? computeSmoothNormals(lp, li, nv), uvs: cp(uvs, 2), attrs: la, attributes: la, indices: li, vertexCount: nv, indexCount: li.length };
+  });
 }
 
 export function buildTiledMeshletAssets(mesh, opts = {}) {

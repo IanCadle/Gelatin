@@ -57,10 +57,11 @@ function regionStats(pngBuf, x0, y0, x1, y1) {
 }
 
 const PROBE_HTML = `<!doctype html><html><body style="margin:0;background:#000;overflow:hidden"><div id="stage" style="width:${WIDTH}px;height:${HEIGHT}px"></div><script type="module">
-import { createScene, defineMaterial, geom, mountViewer } from '/src/index.mjs';
+import { createScene, defineMaterial, geom, mat4, mountViewer } from '/src/index.mjs';
 import { uploadTexture } from '/src/field/compute-graph.mjs';
 import { createSkeleton } from '/src/anim/index.mjs';
-import { buildMeshletHierarchy, attachMeshletRuntime } from '/src/meshlet/public.mjs';
+import { LIGHTING_HELPERS_WGSL } from '/src/gpu/index.mjs';
+import { buildMeshletHierarchy, attachMeshletRuntime, MESHLET_VIEW_UNPACK_WGSL } from '/src/meshlet/public.mjs';
 
 let curViewer = null, curRt = null;
 const clearStage = () => {
@@ -433,6 +434,164 @@ window.__wb = {
       return { backend: v.backend, errs, warns };
     } finally { console.warn = ow; console.error = oe; }
   },
+
+  // WB-8 (Astra E-03 & E-04): live RTX 3060 GPU per-view meshlet selection + custom-pass draw (zero u_frame) + LIGHTING_HELPERS_WGSL
+  async wb8() {
+    const sc = createScene({ preset: 'night', sunIntensity: 0, ambientIntensity: 0, backgroundColor: '#000000', bloomStrength: 0, vignette: 0 });
+    const stage = clearStage();
+    const errs = [], warns = [];
+    const ow = console.warn, oe = console.error;
+    console.warn = (...a) => { warns.push(a.join(' ')); ow(...a); };
+    console.error = (...a) => { errs.push(a.join(' ')); oe(...a); };
+    const createdTex = [], createdBuf = [];
+    try {
+      const v = await mountViewer(stage, sc, { autoFrame: false, continuous: false, taa: false, msaa: 1, shadows: false, ssr: false, ssao: false });
+      curViewer = v;
+      await v.whenReady();
+      const device = v.renderer.device, queue = device.queue;
+      const asset = buildMeshletHierarchy(geom.sphere(1.2, 24, 16), { maxTrisPerMeshlet: 64 });
+      // Boulder sits at z = +6 (BEHIND main camera at z = 0 looking along -Z, IN FRONT of mirror & under sun shadow!)
+      curRt = attachMeshletRuntime(v, {
+        id: 'e03_rtx',
+        assets: asset,
+        instances: [{ id: 'wet_boulder', pos: [0, 1.2, 6.0] }],
+        visBuffer: false,
+        castShadow: false,
+      });
+      await curRt.whenTexturesReady();
+      await v.advance(1 / 60);
+      await v.getLastSubmissionPromise();
+
+      // Custom WGSL importing BOTH standalone LIGHTING_HELPERS_WGSL (E-04) & MESHLET_VIEW_UNPACK_WGSL (E-03) with ZERO u_frame!
+      const customWgsl = [
+        'struct CustomViewUniform { viewProj: mat4x4f, camPos: vec4f, lightDir: vec4f, tint: vec4f };',
+        '@group(0) @binding(0) var<uniform> u_view: CustomViewUniform;',
+        LIGHTING_HELPERS_WGSL,
+        MESHLET_VIEW_UNPACK_WGSL,
+        'struct VsOut { @builtin(position) clip: vec4f, @location(0) wp: vec3f, @location(1) wn: vec3f };',
+        '@vertex fn vs_custom(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VsOut {',
+        '  let vert = g4UnpackMeshletVertex(vi, ii);',
+        '  if (!vert.valid) { return VsOut(vec4f(0.0, 0.0, 2.0, 1.0), vec3f(), vec3f(0.0, 1.0, 0.0)); }',
+        '  return VsOut(u_view.viewProj * vec4f(vert.worldPos, 1.0), vert.worldPos, vert.worldNorm);',
+        '}',
+        '@fragment fn fs_custom(i: VsOut) -> @location(0) vec4f {',
+        '  let N = safeNormalize(i.wn, vec3f(0.0, 1.0, 0.0));',
+        '  let V = safeNormalize(u_view.camPos.xyz - i.wp, vec3f(0.0, 0.0, 1.0));',
+        '  let L = safeNormalize(u_view.lightDir.xyz, vec3f(0.0, 1.0, 0.0));',
+        '  let H = safeNormalize(V + L, N);',
+        '  let nv = max(dot(N, V), 1e-4);',
+        '  let nl = max(dot(N, L), 0.0);',
+        '  let nh = max(dot(N, H), 0.0);',
+        '  let vh = max(dot(V, H), 0.0);',
+        '  let a = 0.22;',
+        '  let F = fSch(vh, vec3f(0.04));',
+        '  let spec = dGgx(nh, a) * vGgx(nv, nl, a) * F * (1.0 + 0.0 * gSqrt(nv, a * a));',
+        '  let diff = (vec3f(1.0) - F) * u_view.tint.rgb * INV_PI;',
+        '  let col = (diff + spec) * nl * 2.5 + u_view.tint.rgb * 0.12;',
+        '  return vec4f(clamp(col, vec3f(0.0), vec3f(1.0)), 1.0);',
+        '}',
+      ].join('\\n');
+      if (customWgsl.includes('u_frame')) throw new Error('customWgsl unexpectedly contains u_frame');
+
+      const mainView = curRt.createViewSelection({ id: 'wb8_main', maxVisible: 1024 });
+      const mirrorView = curRt.createViewSelection({ id: 'wb8_mirror', maxVisible: 1024 });
+      const shadowView = curRt.createViewSelection({ id: 'wb8_shadow', maxVisible: 1024 });
+      try {
+        const mod = device.createShaderModule({ code: customWgsl });
+        const bgl0 = device.createBindGroupLayout({
+          entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }],
+        });
+        const geomBgl = mirrorView.getBindings().geometryBindGroupLayout;
+        const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl0, geomBgl] });
+        const makePipe = (depthCompare) => device.createRenderPipeline({
+          layout: pipeLayout,
+          vertex: { module: mod, entryPoint: 'vs_custom' },
+          fragment: { module: mod, entryPoint: 'fs_custom', targets: [{ format: 'rgba8unorm' }] },
+          primitive: { topology: 'triangle-list', cullMode: 'back' },
+          depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare },
+        });
+        const pipeRevZ = makePipe('greater-equal');
+        const pipeOrtho = makePipe('less');
+
+        const S = 64;
+        const mainCam = { eye: [0, 2, 0], target: [0, 1.2, -10], fovDeg: 50, near: 0.1, far: 100 };
+        const mirrorCam = { eye: [0, 2, 0], target: [0, 1.2, 6], fovDeg: 50, near: 0.1, far: 100 };
+        const mainVp = mat4.multiply(mat4.perspectiveReversedZ((50 * Math.PI) / 180, 1, 0.1, 100), mat4.lookAt(mainCam.eye, mainCam.target, [0, 1, 0]));
+        const mirrorVp = mat4.multiply(mat4.perspectiveReversedZ((50 * Math.PI) / 180, 1, 0.1, 100), mat4.lookAt(mirrorCam.eye, mirrorCam.target, [0, 1, 0]));
+        const shadowVp = mat4.multiply(mat4.ortho01(-3, 3, -3, 3, 0.1, 30), mat4.lookAt([0, 12, 6], [0, 1.2, 6], [0, 0, -1]));
+        const shadowCam = { eye: [0, 12, 6], target: [0, 1.2, 6], viewProj: shadowVp, orthographic: true };
+
+        const makeViewTarget = (vp, eye, tint) => {
+          const uBuf = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          createdBuf.push(uBuf);
+          const f = new Float32Array(28);
+          f.set(vp, 0);
+          f.set([...eye, 1], 16);
+          f.set([0.4, 0.8, -0.45, 1], 20);
+          f.set([...tint, 1], 24);
+          queue.writeBuffer(uBuf, 0, f);
+          const bg0 = device.createBindGroup({ layout: bgl0, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          const color = device.createTexture({ size: [S, S, 1], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+          const depth = device.createTexture({ size: [S, S, 1], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+          const read = device.createBuffer({ size: S * S * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          createdTex.push(color, depth);
+          createdBuf.push(read);
+          return { bg0, color, depth, read };
+        };
+
+        const tMain = makeViewTarget(mainVp, mainCam.eye, [0.9, 0.2, 0.2]);
+        const tMirror = makeViewTarget(mirrorVp, mirrorCam.eye, [0.2, 0.75, 0.95]);
+        const tShadow = makeViewTarget(shadowVp, shadowCam.eye, [0.85, 0.85, 0.25]);
+
+        const enc = device.createCommandEncoder();
+        // 1. Select all 3 views independently in one encoder
+        mainView.encodeSelect(enc, mainCam, { width: S, height: S, errorThresholdPx: 1.5 });
+        mirrorView.encodeSelect(enc, mirrorCam, { width: S, height: S, errorThresholdPx: 1.5 });
+        shadowView.encodeSelect(enc, shadowCam, { width: S, height: S, orthographic: true, cullPass: 'shadow' });
+
+        // 2. Render each view with its own pipeline & @group(0) bindings
+        const renderOne = (view, tgt, pipe, depthClear) => {
+          const rp = enc.beginRenderPass({
+            colorAttachments: [{ view: tgt.color.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+            depthStencilAttachment: { view: tgt.depth.createView(), depthClearValue: depthClear, depthLoadOp: 'clear', depthStoreOp: 'store' },
+          });
+          view.encodeDraw(rp, { pipeline: pipe, bindGroups: { 0: tgt.bg0 }, geometryGroupIndex: 1 });
+          rp.end();
+          enc.copyTextureToBuffer({ texture: tgt.color }, { buffer: tgt.read, bytesPerRow: S * 4 }, [S, S, 1]);
+        };
+        renderOne(mainView, tMain, pipeRevZ, 0.0);
+        renderOne(mirrorView, tMirror, pipeRevZ, 0.0);
+        renderOne(shadowView, tShadow, pipeOrtho, 1.0);
+        queue.submit([enc.finish()]);
+        await queue.onSubmittedWorkDone();
+
+        const countLit = async (buf) => {
+          await buf.mapAsync(GPUMapMode.READ);
+          const px = new Uint8Array(buf.getMappedRange());
+          let lit = 0, maxL = 0;
+          for (let i = 0; i < px.length; i += 4) {
+            const l = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+            if (l > 8) lit++;
+            if (l > maxL) maxL = l;
+          }
+          buf.unmap();
+          return { lit, maxL: +maxL.toFixed(1) };
+        };
+        const sMain = await countLit(tMain.read);
+        const sMirror = await countLit(tMirror.read);
+        const sShadow = await countLit(tShadow.read);
+        const tel = v.getTelemetry();
+        if (tel.uncapturedErrors > 0) errs.push('uncapturedErrors=' + tel.uncapturedErrors);
+        return { backend: v.backend, main: sMain, mirror: sMirror, shadow: sShadow, errs, warns };
+      } finally {
+        mainView.dispose();
+        mirrorView.dispose();
+        shadowView.dispose();
+        for (const t of createdTex) t.destroy();
+        for (const b of createdBuf) b.destroy();
+      }
+    } finally { console.warn = ow; console.error = oe; }
+  },
 };
 window.__ready = true;
 </script></body></html>`;
@@ -617,6 +776,17 @@ try {
       ccRoughMaxL: { reg: [cr02.regL.maxL, cr15.regL.maxL], ml: [cr02.mlL.maxL, cr15.mlL.maxL] },
       errs, warns,
     });
+  }
+
+  // WB-8 (Astra E-03 & E-04 live RTX 3060: out-of-main-view boulder visible in mirror & shadow using MESHLET_VIEW_UNPACK_WGSL + LIGHTING_HELPERS_WGSL with ZERO u_frame!)
+  {
+    const r = await chrome.evaluate('window.__wb.wb8()');
+    const ok = r.backend === 'webgpu'
+      && r.main.lit === 0
+      && r.mirror.lit > 300 && r.mirror.maxL > 80
+      && r.shadow.lit > 300 && r.shadow.maxL > 80
+      && r.errs.length === 0 && r.warns.length === 0;
+    record('WB-8 (Astra E-03 per-view meshlet & E-04 LIGHTING_HELPERS_WGSL)', ok, r);
   }
 
   const cdpLogs = chrome.logs.slice();

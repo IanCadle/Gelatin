@@ -116,7 +116,13 @@ export function verifyWalkability(worldOrScene, opts = {}) {
 
   const start = rawPoints[0];
   const targets = rawPoints.slice(1);
-  const controller = createCharacterController(world, {
+  // Avoid registering throwaway walkability probe controllers on a caller-supplied world.
+  const probeWorld = ownedWorld
+    ? world
+    : Object.create(world, {
+        _addController: { value: () => 0, enumerable: false, configurable: true },
+      });
+  const controller = createCharacterController(probeWorld, {
     pos: [start[0], start[1], start[2]],
     radius,
     height,

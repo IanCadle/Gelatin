@@ -1,7 +1,7 @@
 // Package version & runtime build metadata (`@gelatin/engine/core`).
 
 /** Current `@gelatin/engine` package SemVer string. */
-export const ENGINE_VERSION = '1.7.1';
+export const ENGINE_VERSION = '1.7.2';
 
 /** Returns a fresh build metadata snapshot for telemetry, diagnostics, and bug reports. */
 export function getBuildInfo() {

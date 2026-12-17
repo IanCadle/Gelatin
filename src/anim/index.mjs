@@ -163,21 +163,26 @@ export function createSkeleton(skinOrJoints = [], opts = null) {
   const importedParents = joints.map((j, i) =>
     (parents[i] < 0 ? toMatrix(j.parentWorldMatrix, `createSkeleton: parentWorldMatrix of joint "${names[i]}"`) : null));
 
-  function ensureDualQuats() {
+  function syncDualQuats() {
     if (!dualQuatPalette) {
       dualQuatPalette = new Float32Array(jointCount * 8);
       prevDualQuatPalette = new Float32Array(jointCount * 8);
-      for (let i = 0; i < jointCount; i++) {
-        mat4ToDualQuat(jointMatrices, dualQuatPalette, i * 16, i * 8);
-        mat4ToDualQuat(prevJointMatrices, prevDualQuatPalette, i * 16, i * 8);
-      }
     }
+    for (let i = 0; i < jointCount; i++) {
+      mat4ToDualQuat(jointMatrices, dualQuatPalette, i * 16, i * 8);
+      mat4ToDualQuat(prevJointMatrices, prevDualQuatPalette, i * 16, i * 8);
+    }
+    return dualQuatPalette;
+  }
+
+  function ensureDualQuats() {
+    if (!dualQuatPalette || skinningMode !== 'dqs') return syncDualQuats();
     return dualQuatPalette;
   }
 
   function setSkinningMode(mode) {
     skinningMode = checkSkinningMode(mode, 'setSkinningMode');
-    if (skinningMode === 'dqs') ensureDualQuats();
+    if (skinningMode === 'dqs') syncDualQuats();
   }
 
   function setRootMatrix(m) {
@@ -1322,17 +1327,22 @@ function createModelRig(model, initialSkinningMode = 'lbs') {
 
   const batch = [];
 
-  function ensureSkinDQ(entry) {
+  function syncSkinDQ(entry) {
     if (!entry.dq) {
       entry.dq = new Float32Array(entry.skin.jointCount * 8);
       entry.prevDq = new Float32Array(entry.skin.jointCount * 8);
-      for (let j = 0; j < entry.skin.jointCount; j++) {
-        mat4ToDualQuat(entry.out, entry.dq, j * 16, j * 8);
-        mat4ToDualQuat(entry.prev, entry.prevDq, j * 16, j * 8);
-      }
       entry.skin.dualQuatPalette = entry.dq;
       entry.skin.prevDualQuatPalette = entry.prevDq;
     }
+    for (let j = 0; j < entry.skin.jointCount; j++) {
+      mat4ToDualQuat(entry.out, entry.dq, j * 16, j * 8);
+      mat4ToDualQuat(entry.prev, entry.prevDq, j * 16, j * 8);
+    }
+    return entry.dq;
+  }
+
+  function ensureSkinDQ(entry) {
+    if (!entry.dq || skinningMode !== 'dqs') return syncSkinDQ(entry);
     return entry.dq;
   }
 
@@ -1388,7 +1398,7 @@ function createModelRig(model, initialSkinningMode = 'lbs') {
     setSkinningMode(mode) {
       skinningMode = checkSkinningMode(mode, 'setSkinningMode');
       if (skinningMode === 'dqs') {
-        for (let s = 0; s < skinData.length; s++) ensureSkinDQ(skinData[s]);
+        for (let s = 0; s < skinData.length; s++) syncSkinDQ(skinData[s]);
       }
     },
     getPrevJointMatrices(skinIndex = 0) { return skinData[skinIndex]?.prev ?? null; },
@@ -2125,7 +2135,7 @@ export function createAnimationMixer(target = null, opts = null) {
     const targetMode = opts.blendMode !== undefined ? checkBlendMode(opts.blendMode, 'crossFadeTo') : target.blendMode;
     for (const a of actionList) {
       if (a === target || !a.active) continue;
-      if (targetMode === 'override' && a.blendMode !== 'override') continue;
+      if (a.blendMode !== targetMode) continue;
       if (fadeDuration > 0) startFade(a, 0, fadeDuration, true);
       else stopAction(a);
     }
@@ -2848,7 +2858,7 @@ export function applyTwoBoneIK(skeleton, rootJoint, midJoint, endJoint, targetPo
 
   skeleton.setJointPose(a, { rot: upperLocalQuat });
   skeleton.setJointPose(b, { rot: lowerLocalQuat });
-  skeleton.update();
+  skeleton.update(undefined, undefined, { preservePrev: true });
 
   return { ...ik, upperLocalQuat, lowerLocalQuat };
 }
@@ -2931,6 +2941,6 @@ function applyFABRIK(skeleton, jointChain, targetPos, opts = null) {
     qAccum = qNewAccum;
   }
 
-  skeleton.update();
+  skeleton.update(undefined, undefined, { preservePrev: true });
   return { ...solved, localQuats };
 }

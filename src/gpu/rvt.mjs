@@ -469,31 +469,35 @@ function tileKey(mip, tx, ty) {
  */
 export class RuntimeVirtualTextureSystem {
   constructor(device = null, {
-    atlasSize = RVT_DEFAULT_ATLAS_SIZE,
+    atlasSize,
+    mobile = false,
     tileSize = RVT_TILE_SIZE,
     gutterPx = RVT_GUTTER_PX,
     indirectionSize = RVT_INDIRECTION_SIZE,
     mipCount = RVT_DEFAULT_MIP_COUNT,
     baseTileMeters = RVT_DEFAULT_BASE_TILE_METERS,
-    maxBakesPerFrame = RVT_MAX_BAKES_PER_FRAME,
+    maxBakesPerFrame,
     sectorSize = RVT_SECTOR_SIZE,
     fieldEvalWgsl = DEFAULT_RVT_FIELD_EVAL_WGSL,
   } = {}) {
     if (mipCount < 1 || mipCount > RVT_MAX_MIP_COUNT) {
       throw new RangeError(`RuntimeVirtualTextureSystem: mipCount must be 1..${RVT_MAX_MIP_COUNT}, got ${mipCount}`);
     }
+    this.mobile = Boolean(mobile);
+    const resolvedAtlasSize = atlasSize ?? (this.mobile ? 2048 : RVT_DEFAULT_ATLAS_SIZE);
+    const resolvedMaxBakes = maxBakesPerFrame ?? (this.mobile ? 4 : RVT_MAX_BAKES_PER_FRAME);
     this.device = device;
-    this.atlasSize = atlasSize;
+    this.atlasSize = resolvedAtlasSize;
     this.tileSize = tileSize;
     this.gutterPx = gutterPx;
     this.payloadSize = tileSize - gutterPx * 2;
-    this.tilesPerSide = Math.max(1, Math.floor(atlasSize / tileSize));
+    this.tilesPerSide = Math.max(1, Math.floor(resolvedAtlasSize / tileSize));
     this.maxPhysicalTiles = this.tilesPerSide * this.tilesPerSide;
     this.indirectionSize = indirectionSize;
     this.mipCount = mipCount;
     this.baseTileMeters = baseTileMeters;
     this.baseTexelMeters = baseTileMeters / this.payloadSize;
-    this.maxBakesPerFrame = maxBakesPerFrame;
+    this.maxBakesPerFrame = resolvedMaxBakes;
     this.sectorSize = sectorSize;
 
     // Physical tile pool + O(1) Map-insertion-order LRU
@@ -515,6 +519,7 @@ export class RuntimeVirtualTextureSystem {
     // Per-mip toroidal indirection CPU mirrors (128x128 u32 per mip)
     this._windowOriginX = new Int32Array(RVT_MAX_MIP_COUNT);
     this._windowOriginY = new Int32Array(RVT_MAX_MIP_COUNT);
+    this._feedbackWindowSnapshots = [null, null];
     this._residentTables = Array.from({ length: mipCount }, () => new Uint32Array(indirectionSize * indirectionSize));
     this._pageTables = Array.from({ length: mipCount }, () => new Uint32Array(indirectionSize * indirectionSize));
     this._pageTablesDirty = true;
@@ -776,7 +781,8 @@ export class RuntimeVirtualTextureSystem {
     const ty = Math.max(minY, Math.min(minY + n - 1, Math.floor(worldZ / tm)));
     const wx = wrapToroidal(tx, n);
     const wy = wrapToroidal(ty, n);
-    return unpackRvtPageEntry(this._pageTables[m][wy * n + wx]);
+    const entry = unpackRvtPageEntry(this._pageTables[m][wy * n + wx]);
+    return { ...entry, localX: tx - minX, localY: ty - minY };
   }
 
   _enqueueTile(mip, tx, ty, priority = 0) {
@@ -787,20 +793,37 @@ export class RuntimeVirtualTextureSystem {
     }
   }
 
+  /** Return the window-origin snapshot captured when `encodeFeedbackPass` wrote `readbackSlot`. */
+  getFeedbackSnapshot(readbackSlot = 0) {
+    return this._feedbackWindowSnapshots[readbackSlot & 1] ?? null;
+  }
+
   /**
    * Ingest feedback request keys from `RVT_FEEDBACK_WGSL` readback (or CPU simulation):
-   * touches LRU hits and queues missing tiles (coarse-to-fine priority so ancestors bake first).
+   * resolves keys against the window-origin snapshot from when feedback was encoded (`originSnapshot`
+   * or readback slot index `0|1`), touches LRU hits, and queues missing in-window tiles.
    */
-  processFeedbackKeys(keys) {
+  processFeedbackKeys(keys, originSnapshot = null) {
     let hits = 0;
     let misses = 0;
     const n = this.indirectionSize;
+    const snap = typeof originSnapshot === 'number'
+      ? this._feedbackWindowSnapshots[originSnapshot & 1]
+      : originSnapshot;
+    const srcOriginX = snap?.originX ?? this._windowOriginX;
+    const srcOriginY = snap?.originY ?? this._windowOriginY;
     for (let i = 0; i < keys.length; i++) {
       const req = unpackRvtRequestKey(keys[i]);
       if (!req || req.mip >= this.mipCount) continue;
       if (req.localX >= n || req.localY >= n) continue;
-      const tx = this._windowOriginX[req.mip] + req.localX;
-      const ty = this._windowOriginY[req.mip] + req.localY;
+      const tx = srcOriginX[req.mip] + req.localX;
+      const ty = srcOriginY[req.mip] + req.localY;
+      // If resolved against an older snapshot, ignore tiles that have already scrolled outside the live window.
+      if (snap) {
+        const curOx = this._windowOriginX[req.mip];
+        const curOy = this._windowOriginY[req.mip];
+        if (tx < curOx || tx >= curOx + n || ty < curOy || ty >= curOy + n) continue;
+      }
       const k = tileKey(req.mip, tx, ty);
       if (this._lru.has(k)) {
         const sIdx = this._lru.get(k);
@@ -874,6 +897,10 @@ export class RuntimeVirtualTextureSystem {
         mip: req.mip,
         tx: req.tx,
         ty: req.ty,
+        tileX: req.tx,
+        tileZ: req.ty,
+        worldOriginX64: worldOriginX,
+        worldOriginZ64: worldOriginZ,
         tileMeters,
         sectorX,
         sectorZ,
@@ -1098,7 +1125,12 @@ export class RuntimeVirtualTextureSystem {
     pass.dispatchWorkgroups(Math.ceil(gridW / 8), Math.ceil(gridH / 8), 1);
     pass.end();
 
-    const rb = this.gpu.feedbackReadback[readbackSlot & 1];
+    const slotIdx = readbackSlot & 1;
+    this._feedbackWindowSnapshots[slotIdx] = {
+      originX: new Int32Array(this._windowOriginX),
+      originY: new Int32Array(this._windowOriginY),
+    };
+    const rb = this.gpu.feedbackReadback[slotIdx];
     if (rb && rb.mapState === 'unmapped') {
       encoder.copyBufferToBuffer(this.gpu.feedbackBuf, 0, rb, 0, RVT_FEEDBACK_TABLE_SIZE * 4);
     }

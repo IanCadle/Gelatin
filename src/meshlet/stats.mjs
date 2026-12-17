@@ -1,8 +1,13 @@
 // Lazy async on-demand GPU stats replay & readback (`0 KB` in eager `@gelatin/engine/meshlet`).
 import { warnOnce } from '../core/index.mjs';
 
-export async function readMeshletStatsImpl(ctx) {
-  const { id, device, queue, g, batch, state, cullU32, computePipeline, useBvhTraversal, cullGrids, groups, onReplay } = ctx;
+export const NO_STATS = {
+  visibleClusters: 0, visibleTriangles: 0, cullPercent: 0, drawCalls: 0,
+  culledFrustum: 0, culledCone: 0, culledLod: 0, culledOcclusion: 0,
+  perLodVisible: [0, 0, 0, 0], overflow: 0, droppedTiles: 0, traversalOverflowCount: 0, statsScope: 'full',
+};
+
+export async function readMeshletStatsImpl(id, device, queue, g, batch, state, cullU32, computePipeline, useBvhTraversal, cullGrids, groups, onReplay) {
   const { readback, visible } = g;
   const enc = device.createCommandEncoder();
   let statsScope = 'full';
@@ -174,4 +179,71 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
 export function buildMeshletFieldRenderWgsl(fieldWgsl, renderPre, viz, fsEntries, opts = {}) {
   const ev = compileMeshletFieldEval(fieldWgsl, opts, { pos: 'i.worldPos', ng: 'Ng', uv: 'i.uv', attr: 'i.attr', mat: 'm' });
   return `${ev.patchPre(renderPre)}\n${ev.src}\nfn evalMeshletShade(i:MO,ff:bool)->vec4f{${viz}${ev.body}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${ev.attrExpr},i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0)),rgOut,clamp(fo.metallic,0.0,1.0),${ev.ccExpr},crOut,ao,${ev.emExpr});}\n${fsEntries}`;
+}
+
+/** Lazy desktop VisBuffer mount helper (`0 KB` in base `@gelatin/engine/meshlet`). */
+export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, snap, multiSlab, core, useSceneMaterials, state, textureSlots, encodePass2HiZ, dropFwd, changed) {
+  const s0 = snap();
+  if (!visMod.shouldUseVisBuffer(host, opts, s0.batch.totalWork, device)) return null;
+  const slab0 = multiSlab.slabs[0], field = s0.field;
+  const computeTraits = () => {
+    const now = snap().looks;
+    if (!now.length) return { hasPictures: true, hasCoat: true, hasAniso: true, hasSss: true, hasTriplanar: false };
+    const any = (fn) => now.some(fn);
+    return {
+      hasPictures: any((m) => Boolean((m.texture && m.texture !== 'none') || textureSlots.some((k) => Boolean(m[k])))),
+      hasCoat: any((m) => (m.clearcoat ?? 0) > 0.001 || Boolean(m.fieldGraph)),
+      hasAniso: any((m) => Math.abs(m.anisotropy ?? 0) > 0.001),
+      hasSss: any((m) => (m.sss ?? 0) > 0.001 || Boolean(m.fieldGraph?.wgsl?.includes('sss:'))),
+      hasTriplanar: any((m) => (m.triplanar ?? 0) > 0.001),
+    };
+  };
+  const vc = visMod.createVisBufferController({
+    id, device, queue, renderer: host, fieldWgsl: field?.fieldGraph?.wgsl ?? null, fieldOpts: field, cullMode: s0.cullMode,
+    swRaster: opts.swRaster ?? host?.opts?.swRaster ?? false,
+    getResources: () => {
+      const { g, textures } = snap(), b = g.dynB ?? [0, 0, 0], own3 = textures?.views().main ?? core.pbrBaker;
+      return {
+        ...slab0,
+        instByteOff: 0, prevInstByteOff: b[0], infoByteOff: b[1], matByteOff: b[2],
+        instWordOff: 0, prevInstWordOff: b[0] >>> 2, infoWordOff: b[1] >>> 2, matWordOff: b[2] >>> 2,
+        geomSlab: g.geomSlabs?.[0], dynSlab: g.dynSlab, visList: g.visible, drawIndirect: g.draw,
+        maxVisClusters: g.visible ? (g.visible.size >>> 3) : 65536,
+        ownAlbedoView: own3.albedoView, ownNormalView: own3.normalView, ownOrmView: own3.ormView,
+      };
+    },
+    getMaterialBins: () => { const b = snap().batch; return useSceneMaterials ? (b.places ?? b.usedMaterials) : b.usedMaterials; },
+    getDrawParams: () => ({ vizMode: state.vizMode, useOwnMat: !useSceneMaterials, hasOwnTex: !useSceneMaterials, matTraits: computeTraits() }),
+    onAfterPass1Depth: (enc, depthView, w, h) => encodePass2HiZ(enc, depthView, w, h),
+  });
+  host.registerVisBufferProvider?.(vc);
+  state.visBufferActive = true;
+  state.renderPath = vc.usePrimitiveIndex ? 'visbuffer-prim-index' : 'visbuffer-baseline';
+  dropFwd();
+  changed();
+  return vc;
+}
+
+export async function loadOwnTexturesImpl(own, device, core, isValid, setTextures, placeMaterials, markDirty, changed) {
+  try {
+    const { MaterialTextures } = await import('../gpu/material-textures.mjs');
+    if (!isValid()) return null;
+    const t = new MaterialTextures(device, core.pbrBaker, { lazyBase: true, oneSet: true, onReady: () => { markDirty(); changed(); } });
+    setTextures(t);
+    for (const m of own) t.attach(m, null);
+    placeMaterials();
+    return t.ready;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadDagStreamerImpl(loadDagMod, dagOpt, device, caps, isValid, setDag, warnRt) {
+  try {
+    const { OutOfCoreDagStreamer } = await loadDagMod();
+    if (!isValid()) return null;
+    return setDag(new OutOfCoreDagStreamer(device, { isMobile: Boolean(caps.isMobileTbdr), lazySlabs: true, ...(typeof dagOpt === 'object' ? dagOpt : {}) }));
+  } catch (e) {
+    return warnRt('meshlet-dag-streamer-load-failed', e);
+  }
 }

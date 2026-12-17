@@ -1148,7 +1148,7 @@ export function tubeSpline(pathPoints3D, radius = 0.05, opts = {}) {
 // ============================================================================
 export const SWEEP_OPTS = new Set([
   'closed', 'profileClosed', 'capStart', 'capEnd', 'smooth', 'subdivisions',
-  'alpha', 'miterLimit', 'scaleFn', 'twistFn', 'creaseAngleDeg', 'up', 'uvMode', 'computeDerivatives',
+  'alpha', 'miterLimit', 'scaleFn', 'twistFn', 'creaseAngleDeg', 'up', 'upHint', 'uvMode', 'computeDerivatives',
 ]);
 
 /**
@@ -1171,6 +1171,7 @@ export function sweep(profile2D, pathPoints3D, opts = {}) {
     twistFn = null,
     creaseAngleDeg = 45,
     up = null,
+    upHint = null,
     uvMode = 'unit',
     computeDerivatives = true,
   } = opts || {};
@@ -1184,7 +1185,7 @@ export function sweep(profile2D, pathPoints3D, opts = {}) {
   }
   if (profileClosed && polygonArea(prof) < 0) prof.reverse();
 
-  const frames = computePathFrames(pathPoints3D, { closed, smooth, subdivisions, alpha, up }, 'sweep');
+  const frames = computePathFrames(pathPoints3D, { closed, smooth, subdivisions, alpha, up: up ?? upHint }, 'sweep');
   const { positions: pts, normals: normalsF, binormals: binormalsF, totalLength: totalLen, segDirs, segLens, arcFull: arc } = frames;
   const n = pts.length;
   const segCount = closed ? n : n - 1;

@@ -3,7 +3,7 @@
 // - r32uint ping-pong storage textures for JFA (ZERO illegal rg16uint/r8unorm storage!)
 // - TAAU reactive mask output uses fragment r8unorm RENDER_ATTACHMENT
 // - ZERO Halton jitter crawl: JFA runs at display resolution on unjittered edge seeds.
-import { parseColorLinear } from '../core/index.mjs';
+import { parseColorLinear, warnOnce } from '../core/index.mjs';
 
 export const STYLE_PRESETS = /* @__PURE__ */ Object.freeze({
   pbr: Object.freeze({
@@ -532,14 +532,14 @@ export class StylizedOutlinePass {
     this.disposed = false;
     this.width = Math.max(16, (opts.width ?? 1280) | 0);
     this.height = Math.max(16, (opts.height ?? 720) | 0);
-    this.outlineWidth = opts.outlineWidth ?? 2.0;
+    this.mode = opts.mode ?? 'toon';
+    this.outlineWidth = opts.outlineWidth ?? (this.mode === 'lowpoly' ? 0.0 : 2.0);
     this.outlineColor = normalizeOutlineRgba(opts.outlineColor);
     this.aaSoftness = opts.aaSoftness ?? 0.65;
     this.depthThreshold = opts.depthThreshold ?? 0.045;
     this.normalThreshold = opts.normalThreshold ?? 0.35;
     this.maxRadius = Math.max(1, Math.min(64, (opts.maxRadius ?? 16) | 0));
-    this.mode = opts.mode ?? 'toon';
-    this.celBands = Number.isFinite(opts.bands ?? opts.celBands) ? Math.max(0, Number(opts.bands ?? opts.celBands)) : (opts.mode === 'toon' ? 3 : 0);
+    this.celBands = Number.isFinite(opts.bands ?? opts.celBands) ? Math.max(0, Number(opts.bands ?? opts.celBands)) : (this.mode === 'toon' ? 3 : 0);
     this.unjittered = true;
 
     // Uniform buffer: slot 0 = seed, slots 1..MAX_JFA_STEPS = step passes, slot MAX_JFA_STEPS+1 = outline composite.
@@ -639,9 +639,15 @@ export class StylizedOutlinePass {
     this.allocateTargets();
   }
 
+  get isNoOp() {
+    return this.outlineWidth <= 0.001 && this.celBands < 2;
+  }
+
   execute(encoder, inputs) {
     if (this.disposed) return null;
     const widthPx = inputs.outlineWidth ?? this.outlineWidth;
+    const bands = inputs.celBands ?? this.celBands;
+    if (widthPx <= 0.001 && bands < 2) return null;
     const steps = computeJfaSteps(Math.max(this.maxRadius, Math.ceil(widthPx * 2))).slice(0, MAX_JFA_STEPS);
 
     const su = new Uint32Array(this.uniData, 0, 8);

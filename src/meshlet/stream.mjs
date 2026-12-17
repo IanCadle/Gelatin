@@ -1888,7 +1888,8 @@ export function createDagPageStreamer(manifest, opts = {}) {
     },
   });
 
-  // Immediately install & pin root page 0 so frame 0 has a valid resident coarse mesh
+  // Immediately install & pin root page 0 when rootPageData is supplied; otherwise leave
+  // root non-resident until fetched & allocated (queued pinned below).
   let disposed = false;
   if (opts.rootPageData) {
     const rootAlloc = pool.allocate(rootPageId, opts.rootPageData, {
@@ -1898,8 +1899,8 @@ export function createDagPageStreamer(manifest, opts = {}) {
       frameIndex: 0,
     });
     writePageTableEntry(rootAlloc);
+    setResidentBit(rootPageId, true);
   }
-  setResidentBit(rootPageId, true);
   gpuTablesDirty = true;
   syncGpuTables();
 
@@ -2138,6 +2139,13 @@ export function createDagPageStreamer(manifest, opts = {}) {
     }).catch(() => {
       // Rejection is preserved on taskPromise for flushPending() and recorded in lastError
     });
+  }
+
+  // If rootPageData was omitted, queue root page fetch immediately (will be installed pinned).
+  if (!opts.rootPageData && pages[rootPageId] && (fetchRangeFn || (url && fetchFn))) {
+    pageFrameHint.set(rootPageId, 0);
+    pendingQueue.add(rootPageId);
+    pumpQueue();
   }
 
   /**

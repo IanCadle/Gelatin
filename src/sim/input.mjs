@@ -73,6 +73,7 @@ export function createInputManager(target = null, opts = {}) {
     buttons: [],
   };
   let disposed = false;
+  let lockedElement = null;
 
   const setKey = (code, on) => {
     const key = String(code);
@@ -182,29 +183,40 @@ export function createInputManager(target = null, opts = {}) {
   /** Feature-detected Pointer Lock with `{ unadjustedMovement: true }` and graceful fallback. */
   async function requestPointerLock(element = host) {
     if (!element || typeof element.requestPointerLock !== 'function') return false;
+    lockedElement = element;
+    let res;
     try {
-      const res = element.requestPointerLock({ unadjustedMovement: true });
-      if (res && typeof res.then === 'function') {
-        try {
-          await res;
-          return true;
-        } catch (err) {
-          // Retry without unadjustedMovement when the platform/browser rejects raw mouse input.
-          if (err && (err.name === 'NotSupportedError' || err.name === 'TypeError')) {
+      res = element.requestPointerLock({ unadjustedMovement: true });
+    } catch (err) {
+      // Older browsers throw synchronously (TypeError) on the options argument; retry once with zero args.
+      if (err && err.name !== 'TypeError') return false;
+      try {
+        const fallback = element.requestPointerLock();
+        if (fallback && typeof fallback.then === 'function') await fallback;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (res && typeof res.then === 'function') {
+      try {
+        await res;
+        return true;
+      } catch (err) {
+        // Retry without unadjustedMovement only when the browser rejects raw mouse input.
+        if (err && (err.name === 'NotSupportedError' || err.name === 'TypeError')) {
+          try {
             const fallback = element.requestPointerLock();
             if (fallback && typeof fallback.then === 'function') await fallback;
             return true;
+          } catch {
+            return false;
           }
-          throw err;
         }
+        return false;
       }
-      return true;
-    } catch {
-      // Older browsers throw synchronously on the options argument; retry with zero args.
-      const fallback = element.requestPointerLock();
-      if (fallback && typeof fallback.then === 'function') await fallback;
-      return true;
     }
+    return true;
   }
 
   function exitPointerLock() {
@@ -224,7 +236,11 @@ export function createInputManager(target = null, opts = {}) {
       return sensitivity;
     },
     get isPointerLocked() {
-      return typeof document !== 'undefined' && document.pointerLockElement != null && (host ? document.pointerLockElement === host : true);
+      if (typeof document === 'undefined' || document.pointerLockElement == null) return false;
+      const lockEl = document.pointerLockElement;
+      if (lockedElement && lockEl === lockedElement) return true;
+      const isGlobalHost = !host || (typeof window !== 'undefined' && host === window) || host === document;
+      return isGlobalHost ? true : lockEl === host;
     },
     setSensitivity(value) {
       sensitivity = checkNumber(value, 'setSensitivity()', 'sensitivity', 0);

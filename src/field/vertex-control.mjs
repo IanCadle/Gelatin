@@ -124,15 +124,19 @@ function asBoolCond(c) {
 }
 
 export class VarExpr extends Expr {
-  constructor(varId, type, name, scope) {
+  constructor(varId, type, name, scope, declBlock = null) {
     super('varRef', type, [], { varId, name, type });
     this.varId = varId;
     this.varName = name;
     this.key = `varRef<${type}>${varId}`;
     this._scope = scope;
+    this._declBlock = declBlock;
   }
 
   read() {
+    if (this._scope && this._declBlock && !this._scope.stack.includes(this._declBlock)) {
+      throw new Error(`FieldGraph scope error: variable '${this.varName}' read outside its declaring block`);
+    }
     return this;
   }
 
@@ -141,14 +145,22 @@ export class VarExpr extends Expr {
   subAssign(rhs) { return this._set('-=', coerceForCompound(rhs, this.type, '-=')); }
   mulAssign(rhs) { return this._set('*=', coerceForCompound(rhs, this.type, '*=')); }
   divAssign(rhs) { return this._set('/=', coerceForCompound(rhs, this.type, '/=')); }
-  _set(op, expr) { this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op, type: this.type, expr }); return this; }
+  _set(op, expr) {
+    if (this._scope && this._declBlock && !this._scope.stack.includes(this._declBlock)) {
+      throw new Error(`FieldGraph scope error: variable '${this.varName}' assigned outside its declaring block`);
+    }
+    this._scope.pushStmt({ kind: 'varAssign', varId: this.varId, op, type: this.type, expr });
+    return this;
+  }
 }
 
 export class LoopIndexExpr extends Expr {
-  constructor(indexName) {
+  constructor(indexName, scope = null, declBlock = null) {
     super('loopIndex', 'i32', [], { indexName });
     this.indexName = indexName;
     this.key = `loopIndex<i32>${indexName}`;
+    this._scope = scope;
+    this._declBlock = declBlock;
   }
 
   toFloat() { return makeToFloatExpr(this); }
@@ -165,7 +177,7 @@ export class LoopIndexExpr extends Expr {
 }
 
 class ScopeRecorder {
-  constructor({ clampIterations = false, maxLoopIterations = MAX_LOOP_ITERATIONS, textures = null } = {}) {
+  constructor({ clampLoops, clampIterations = false, maxLoopIterations = MAX_LOOP_ITERATIONS, textures = null } = {}) {
     this.rootBlock = { kind: 'block', statements: [] };
     this.stack = [this.rootBlock];
     this.controlDepth = 0; // > 0 when inside If / ElseIf / Else / Loop (non-uniform!)
@@ -175,8 +187,10 @@ class ScopeRecorder {
     this.texSampleCounter = 0;
     this.vars = new Map(); // varId -> { varId, type, name }
     this.textures = textures && typeof textures === 'object' ? textures : null;
-    this.clampIterations = Boolean(clampIterations);
-    this.maxLoopIterations = Math.min(MAX_LOOP_ITERATIONS, Math.max(1, Math.floor(maxLoopIterations)));
+    // `clampLoops` is the documented compileVertexField option; `clampIterations` stays as an alias.
+    this.clampIterations = Boolean(clampLoops ?? clampIterations);
+    const cap = Math.floor(Number(maxLoopIterations));
+    this.maxLoopIterations = Number.isNaN(cap) ? MAX_LOOP_ITERATIONS : Math.min(MAX_LOOP_ITERATIONS, Math.max(1, cap));
     this.diagnostics = [];
   }
 
@@ -198,15 +212,16 @@ class ScopeRecorder {
     else initExpr = asExpr(initVal);
     if (initExpr.type === 'i32') initExpr = makeToFloatExpr(initExpr);
     const varId = `v${this.varCounter++}`;
-    const vHandle = new VarExpr(varId, initExpr.type, name || varId, this);
+    const declBlock = this.currentBlock();
+    const vHandle = new VarExpr(varId, initExpr.type, name || varId, this, declBlock);
     this.vars.set(varId, { varId, type: initExpr.type, name: name || varId });
     this.pushStmt({ kind: 'varDecl', varId, type: initExpr.type, init: initExpr });
     return vHandle;
   }
 
-  recordBlock(fn, arg, { nonUniform = false, isLoop = false } = {}) {
-    const block = { kind: 'block', statements: [] };
-    this.stack.push(block);
+  recordBlock(fn, arg, { nonUniform = false, isLoop = false, block = null } = {}) {
+    const blk = block ?? { kind: 'block', statements: [] };
+    this.stack.push(blk);
     if (nonUniform) this.controlDepth++;
     if (isLoop) this.loopDepth++;
     try {
@@ -216,7 +231,7 @@ class ScopeRecorder {
       if (nonUniform) this.controlDepth--;
       this.stack.pop();
     }
-    return block;
+    return blk;
   }
 
   recordIf(cond, thenFn) {
@@ -267,12 +282,12 @@ class ScopeRecorder {
     const capBound = (n, kind) => {
       if (!Number.isFinite(n) || n < 0) throw new RangeError(`FieldGraph Loop ${kind} must be a non-negative finite number, got ${n}`);
       const r = Math.floor(n);
-      if (r <= MAX_LOOP_ITERATIONS) return r;
+      if (r <= capLimit) return r;
       if (allowClamp) {
-        this.diagnostics.push({ level: 'warning', code: 'TDR_LOOP_CLAMPED', message: `Loop ${kind} ${r} clamped to TDR safety ceiling ${MAX_LOOP_ITERATIONS}` });
-        return MAX_LOOP_ITERATIONS;
+        this.diagnostics.push({ level: 'warning', code: 'TDR_LOOP_CLAMPED', message: `Loop ${kind} ${r} clamped to TDR safety ceiling ${capLimit}` });
+        return capLimit;
       }
-      throw new RangeError(`TDR loop bound exceeded: ${kind} ${r} exceeds safety ceiling ${MAX_LOOP_ITERATIONS}`);
+      throw new RangeError(`TDR loop bound exceeded: ${kind} ${r} exceeds safety ceiling ${capLimit}`);
     };
     let isConstCount = false, constCount = 0, countExpr = null, maxIterations = loopOpts.maxIterations ?? capLimit;
     if (typeof countInput === 'number') {
@@ -288,14 +303,15 @@ class ScopeRecorder {
     }
 
     const indexName = `i${this.loopCounter++}`;
-    const idxExpr = new LoopIndexExpr(indexName);
+    const loopBlock = { kind: 'block', statements: [] };
+    const idxExpr = new LoopIndexExpr(indexName, this, loopBlock);
     const loopCtrl = {
       i: idxExpr,
       index: idxExpr,
       Break: () => this.recordJump('break'),
       Continue: () => this.recordJump('continue'),
     };
-    const body = this.recordBlock(bodyFn, loopCtrl, { nonUniform: true, isLoop: true });
+    const body = this.recordBlock(bodyFn, loopCtrl, { nonUniform: true, isLoop: true, block: loopBlock });
     this.pushStmt({
       kind: 'loop',
       indexName,
@@ -567,6 +583,173 @@ function exprDependsOnLocalState(expr) {
   return dep;
 }
 
+function validateExprScope(expr, activeVars, activeLoops, varNames) {
+  if (!expr) return;
+  walkExpr(expr, (n) => {
+    if (n.op === 'varRef' && !activeVars.has(n.value.varId)) {
+      throw new Error(`FieldGraph scope error: variable '${varNames.get(n.value.varId)?.name ?? n.value.name ?? n.value.varId}' used outside its declaring block`);
+    }
+    if (n.op === 'loopIndex' && !activeLoops.has(n.value.indexName)) {
+      throw new Error(`FieldGraph scope error: loop index '${n.value.indexName}' used outside its declaring Loop`);
+    }
+  });
+}
+
+function validateBlockScopes(block, activeVars, activeLoops, varNames) {
+  for (const st of block.statements) {
+    if (st.kind === 'varDecl') {
+      validateExprScope(st.init, activeVars, activeLoops, varNames);
+      activeVars.add(st.varId);
+    } else if (st.kind === 'varAssign') {
+      if (!activeVars.has(st.varId)) {
+        throw new Error(`FieldGraph scope error: variable '${varNames.get(st.varId)?.name ?? st.varId}' assigned outside its declaring block`);
+      }
+      validateExprScope(st.expr, activeVars, activeLoops, varNames);
+    } else if (st.kind === 'if') {
+      for (const br of st.branches) {
+        validateExprScope(br.cond, activeVars, activeLoops, varNames);
+        validateBlockScopes(br.body, new Set(activeVars), new Set(activeLoops), varNames);
+      }
+      if (st.elseBody) validateBlockScopes(st.elseBody, new Set(activeVars), new Set(activeLoops), varNames);
+    } else if (st.kind === 'loop') {
+      if (!st.isConstCount && st.countExpr) validateExprScope(st.countExpr, activeVars, activeLoops, varNames);
+      const childLoops = new Set(activeLoops);
+      childLoops.add(st.indexName);
+      validateBlockScopes(st.body, new Set(activeVars), childLoops, varNames);
+    }
+  }
+}
+
+const GLSL_AD_HELPERS = /* @__PURE__ */ Object.freeze({
+  dsmoothstep: `vec3 g4_dsmoothstep(float e0, vec3 de0, float e1, vec3 de1, float x, vec3 dx) {
+  float d = e1 - e0;
+  if (abs(d) <= 1e-12) return vec3(0.0);
+  float u = (x - e0) / d;
+  if (u <= 0.0 || u >= 1.0) return vec3(0.0);
+  vec3 du = ((dx - de0) - u * (de1 - de0)) / d;
+  return du * (6.0 * u * (1.0 - u));
+}`,
+  grad3_vec: `vec3 g4_grad3_vec(uint h) {
+  uint g = h & 15u;
+  float a = ((g & 1u) == 0u) ? 1.0 : -1.0;
+  float b = ((g & 2u) == 0u) ? 1.0 : -1.0;
+  if (g < 4u) return vec3(a, b, 0.0);
+  if (g < 8u) return vec3(a, 0.0, b);
+  if (g == 12u || g == 14u) return vec3(b, a, 0.0);
+  return vec3(0.0, a, b);
+}`,
+  noise2d_d: `vec3 g4_noise2d_d(vec2 p) {
+  vec2 fl = floor(p);
+  ivec2 ip = ivec2(fl);
+  vec2 f = p - fl;
+  vec2 u = f * f * f * (f * (f * 6.0 - vec2(15.0)) + vec2(10.0));
+  vec2 du = 30.0 * f * f * (f * (f - vec2(2.0)) + vec2(1.0));
+  vec2 g00 = g4_grad2_vec(g4_hash_lat2(ip + ivec2(0, 0)));
+  vec2 g10 = g4_grad2_vec(g4_hash_lat2(ip + ivec2(1, 0)));
+  vec2 g01 = g4_grad2_vec(g4_hash_lat2(ip + ivec2(0, 1)));
+  vec2 g11 = g4_grad2_vec(g4_hash_lat2(ip + ivec2(1, 1)));
+  float n00 = dot(g00, f - vec2(0.0, 0.0));
+  float n10 = dot(g10, f - vec2(1.0, 0.0));
+  float n01 = dot(g01, f - vec2(0.0, 1.0));
+  float n11 = dot(g11, f - vec2(1.0, 1.0));
+  float k1 = n10 - n00;
+  float k2 = n01 - n00;
+  float k3 = n00 - n10 - n01 + n11;
+  float raw = n00 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+  vec2 grd = mix(mix(g00, g10, u.x), mix(g01, g11, u.x), u.y) + du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+  float val = clamp(raw * 0.5 + 0.5, 0.0, 1.0);
+  vec2 drv = (raw > -1.0 && raw < 1.0) ? (grd * 0.5) : vec2(0.0);
+  return vec3(val, drv);
+}`,
+  noise3d_d: `vec4 g4_noise3d_d(vec3 p) {
+  vec3 fl = floor(p);
+  ivec3 ip = ivec3(fl);
+  vec3 f = p - fl;
+  vec3 u = f * f * f * (f * (f * 6.0 - vec3(15.0)) + vec3(10.0));
+  vec3 du = 30.0 * f * f * (f * (f - vec3(2.0)) + vec3(1.0));
+  vec3 g000 = g4_grad3_vec(g4_hash_lat(ip + ivec3(0, 0, 0)));
+  vec3 g100 = g4_grad3_vec(g4_hash_lat(ip + ivec3(1, 0, 0)));
+  vec3 g010 = g4_grad3_vec(g4_hash_lat(ip + ivec3(0, 1, 0)));
+  vec3 g110 = g4_grad3_vec(g4_hash_lat(ip + ivec3(1, 1, 0)));
+  vec3 g001 = g4_grad3_vec(g4_hash_lat(ip + ivec3(0, 0, 1)));
+  vec3 g101 = g4_grad3_vec(g4_hash_lat(ip + ivec3(1, 0, 1)));
+  vec3 g011 = g4_grad3_vec(g4_hash_lat(ip + ivec3(0, 1, 1)));
+  vec3 g111 = g4_grad3_vec(g4_hash_lat(ip + ivec3(1, 1, 1)));
+  float n000 = dot(g000, f - vec3(0.0, 0.0, 0.0));
+  float n100 = dot(g100, f - vec3(1.0, 0.0, 0.0));
+  float n010 = dot(g010, f - vec3(0.0, 1.0, 0.0));
+  float n110 = dot(g110, f - vec3(1.0, 1.0, 0.0));
+  float n001 = dot(g001, f - vec3(0.0, 0.0, 1.0));
+  float n101 = dot(g101, f - vec3(1.0, 0.0, 1.0));
+  float n011 = dot(g011, f - vec3(0.0, 1.0, 1.0));
+  float n111 = dot(g111, f - vec3(1.0, 1.0, 1.0));
+  float k1 = n100 - n000;
+  float k2 = n010 - n000;
+  float k3 = n001 - n000;
+  float k4 = n000 - n100 - n010 + n110;
+  float k5 = n000 - n010 - n001 + n011;
+  float k6 = n000 - n100 - n001 + n101;
+  float k7 = -n000 + n100 + n010 - n110 + n001 - n101 - n011 + n111;
+  float raw = n000 + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+  vec3 gx00 = mix(g000, g100, u.x);
+  vec3 gx10 = mix(g010, g110, u.x);
+  vec3 gx01 = mix(g001, g101, u.x);
+  vec3 gx11 = mix(g011, g111, u.x);
+  vec3 gxy0 = mix(gx00, gx10, u.y);
+  vec3 gxy1 = mix(gx01, gx11, u.y);
+  vec3 grd = mix(gxy0, gxy1, u.z) + du * vec3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z, k2 + k4 * u.x + k5 * u.z + k7 * u.x * u.z, k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y);
+  float val = clamp(raw * 0.5 + 0.5, 0.0, 1.0);
+  vec3 drv = (raw > -1.0 && raw < 1.0) ? (grd * 0.5) : vec3(0.0);
+  return vec4(val, drv);
+}`,
+});
+
+function buildUnrolledFractalAdGlsl(key) {
+  const m = /^(fbm2d_d|ridged2d_d|fbm_d|ridged_d)_(\d+)$/.exec(key);
+  if (!m) return null;
+  const kind = m[1], oct = Number(m[2]), is2D = kind.includes('2d'), isRidged = kind.startsWith('ridged');
+  const pType = is2D ? 'vec2' : 'vec3', retType = is2D ? 'vec3' : 'vec4', gSwiz = is2D ? 'yz' : 'yzw';
+  const shift = is2D ? 'vec2(17.13, 31.71)' : 'vec3(17.13, 31.71, 47.29)';
+  const noiseFn = is2D ? 'g4_noise2d_d' : 'g4_noise3d_d';
+  if (oct === 1) {
+    if (!isRidged) return `${retType} g4_${key}(${pType} p, float lac, float gn) {\n  return ${noiseFn}(p);\n}`;
+    return `${retType} g4_${key}(${pType} p, float lac, float gn) {\n  ${retType} d0 = ${noiseFn}(p);\n  float s0 = d0.x * 2.0 - 1.0;\n  float r0 = 1.0 - abs(s0);\n  return ${retType}(r0 * r0, (-4.0 * r0 * sign(s0)) * d0.${gSwiz});\n}`;
+  }
+  const lines = [
+    `${retType} g4_${key}(${pType} p, float lac, float gn) {`,
+    `  float acc = 0.0;`, `  ${pType} grd = ${pType}(0.0);`,
+    `  float amp = 0.5;`, `  float frq = 1.0;`, `  float nrm = 0.0;`, `  ${pType} q = p;`,
+  ];
+  for (let i = 0; i < oct; i++) {
+    lines.push(`  ${retType} d${i} = ${noiseFn}(q);`);
+    if (!isRidged) {
+      lines.push(`  acc = acc + amp * d${i}.x;`);
+      lines.push(`  grd = grd + (amp * frq) * d${i}.${gSwiz};`);
+    } else {
+      lines.push(`  float s${i} = d${i}.x * 2.0 - 1.0;`);
+      lines.push(`  float r${i} = 1.0 - abs(s${i});`);
+      lines.push(`  acc = acc + amp * r${i} * r${i};`);
+      lines.push(`  grd = grd + (amp * frq * (-4.0 * r${i} * sign(s${i}))) * d${i}.${gSwiz};`);
+    }
+    lines.push(`  nrm = nrm + amp;`);
+    if (i < oct - 1) lines.push(`  q = q * lac + ${shift};`, `  amp = amp * gn;`, `  frq = frq * lac;`);
+  }
+  lines.push(`  float invN = 1.0 / max(nrm, 1e-6);`, `  return ${retType}(acc * invN, grd * invN);`, `}`);
+  return lines.join('\n');
+}
+
+function collectGlslAdHelpers(helperSet) {
+  const blocks = [];
+  for (const key of ['dsmoothstep', 'grad3_vec', 'noise2d_d', 'noise3d_d']) {
+    if (helperSet.has(key)) blocks.push(GLSL_AD_HELPERS[key]);
+  }
+  for (const key of helperSet) {
+    const dyn = buildUnrolledFractalAdGlsl(key);
+    if (dyn) blocks.push(dyn);
+  }
+  return blocks;
+}
+
 const SIMPLE_HELPERS = /* @__PURE__ */ Object.freeze({
   voronoi: ['pcg3d', 'hash33', 'voronoi'], voronoi2D: ['pcg2d', 'hash22', 'voronoi2d'],
   voronoi3Ext: ['pcg3d', 'hash33', 'hash3', 'voronoi3_ext'], voronoi2Ext: ['pcg2d', 'hash22', 'hash2', 'voronoi2_ext'],
@@ -679,7 +862,18 @@ function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
       if (n === 'cavity' || n === 'thickness') return [[0, 1]];
       return ivUnbounded(w);
     }
-    case 'uniform': return ivConst(expr.value.defaultValue, w);
+    case 'uniform': {
+      const u = expr.value;
+      if (u && u.min !== undefined && u.max !== undefined) {
+        const toArr = (v) => (Array.isArray(v) ? v : Array.from({ length: w }, () => Number(v)));
+        const mins = toArr(u.min), maxs = toArr(u.max);
+        if (mins.every(Number.isFinite) && maxs.every(Number.isFinite)) {
+          return Array.from({ length: w }, (_, k) => [Math.min(mins[k], maxs[k]), Math.max(mins[k], maxs[k])]);
+        }
+      }
+      if (u && u.isDynamic === false) return ivConst(u.defaultValue, w);
+      return ivUnbounded(w);
+    }
     case 'splat': { const s = ev(expr.args[0])[0]; return fill(s[0], s[1]); }
     case 'construct': return expr.args.flatMap(ev);
     case 'swizzle': { const src = ev(expr.args[0]); return Array.from(expr.value, (ch) => [...src[SWIZ_IDX[ch]]]); }
@@ -764,7 +958,7 @@ function deriveMaxDisplacement(rootBlock, posOffsetExpr) {
     };
   }
   return {
-    value: 0,
+    value: Infinity,
     source: 'unbounded-fallback',
     componentBounds: iv,
   };
@@ -823,6 +1017,10 @@ function emitExprSingleTarget(node, ref, target, ctx) {
       return `inp.${node.value}`;
     case 'vinput':
       return `inp.${node.value}`;
+    case 'uniform':
+      // WGSL forbids `bool` in the uniform address space: bool uniforms are stored as u32 (see G4FieldUniforms).
+      if (isWgsl && node.type === 'bool') return `(u.u_${node.value.name} != 0u)`;
+      return isWgsl ? emitNodeExprWgsl(node, ref, 'struct', false) : emitNodeExprGlsl(node, ref, 'struct');
     case 'varRef':
       return node.value.varId;
     case 'loopIndex':
@@ -968,15 +1166,15 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
       continue;
     }
 
-    // Fused AD noise / fractal primitives (WGSL only; GLSL uses finite-diff fallback for noise inside AD)
-    if (hasD && isWgsl && /^(noise|fbm|ridged)/.test(node.op)) {
+    // Fused AD noise / fractal primitives (WGSL & GLSL)
+    if (hasD && /^(noise|fbm|ridged)/.test(node.op)) {
       const a0 = node.args[0], va0 = vName.get(a0.key), is2 = node.op.endsWith('2D');
       const baseOp = node.op.replace(/2D|3D/, '') + (is2 ? '2d' : node.op === 'noise3D' ? '3d' : '');
       const call = node.op.startsWith('noise')
         ? `g4_${baseOp}_d(${va0})`
         : `g4_${baseOp}_d_${node.value.octaves}(${va0}, ${fmtFloat(node.value.lacunarity)}, ${fmtFloat(node.value.gain)})`;
-      lines.push(decl(`_an${id}`, is2 ? 'vec3<f32>' : 'vec4<f32>', call));
-      lines.push(decl(vn, 'f32', `_an${id}.x`));
+      lines.push(decl(`_an${id}`, isWgsl ? (is2 ? 'vec3<f32>' : 'vec4<f32>') : (is2 ? 'vec3' : 'vec4'), call));
+      lines.push(decl(vn, isWgsl ? 'f32' : 'float', `_an${id}.x`));
       lines.push(decl(dn, v3T, derDotVec(is2 ? [derComp(a0, 0), derComp(a0, 1)] : [derComp(a0, 0), derComp(a0, 1), derComp(a0, 2)], `_an${id}`, is2 ? ['y', 'z'] : ['y', 'z', 'w'])));
       vName.set(node.key, vn);
       dComps.set(node.key, [dn]);
@@ -1040,11 +1238,7 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
         derExprs = mapW((k) => { const tk = Math.min(k, tw - 1), vt = vc(tk); return `(${da(k)} * (1.0 - ${vt}) + ${db(k)} * ${vt} + ${dc(tk)} * (${vb(k)} - ${va(k)}))`; });
         break;
       }
-      case 'smoothstep': derExprs = mapW((k) => {
-        if (isWgsl) return `g4_dsmoothstep(${va(k)}, ${da(k)}, ${vb(k)}, ${db(k)}, ${vc(k)}, ${dc(k)})`;
-        const dE = `(${vb(k)} - ${va(k)})`, uE = `clamp((${vc(k)} - ${va(k)}) / max(abs(${dE}), 1e-12), 0.0, 1.0)`;
-        return `((abs(${dE}) > 1e-12 && ${vc(k)} > ${va(k)} && ${vc(k)} < ${vb(k)}) ? (((${dc(k)} - ${da(k)}) - ${uE} * (${db(k)} - ${da(k)})) / ${dE} * (6.0 * ${uE} * (1.0 - ${uE}))) : ${v3Zero})`;
-      }); break;
+      case 'smoothstep': derExprs = mapW((k) => `g4_dsmoothstep(${va(k)}, ${da(k)}, ${vb(k)}, ${db(k)}, ${vc(k)}, ${dc(k)})`); break;
       case 'select': {
         const condExpr = a.type === 'bool' ? refV(a) : `(${refV(a)} > 0.0)`;
         derExprs = mapW((k) => sel(dc(k), db(k), condExpr));
@@ -1079,6 +1273,25 @@ function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = 
         break;
       }
       case 'repeat': derExprs = mapW(da); break;
+      case 'sdfSphere': {
+        // d(|p| - r) = (dp . p) / |p| - dr
+        const lenVar = `_sl${id}`;
+        lines.push(decl(lenVar, isWgsl ? 'f32' : 'float', `length(${refV(a)})`));
+        derExprs = [`(${sel(v3Zero, `${derDotVec([da(0), da(1), da(2)], refV(a))} / max(${lenVar}, 1e-8)`, `${lenVar} > 1e-8`)} - ${db(0)})`];
+        break;
+      }
+      case 'sdfBox': {
+        // q = |p| - b; outside: (dq . max(q,0)) / |max(q,0)|; inside: dq of the dominant face axis.
+        const q = `_bq${id}`, m = `_bm${id}`, l = `_bl${id}`;
+        lines.push(decl(q, v3T, `abs(${refV(a)}) - ${refV(b)}`));
+        lines.push(decl(m, v3T, `max(${q}, ${v3Zero})`));
+        lines.push(decl(l, isWgsl ? 'f32' : 'float', `length(${m})`));
+        const dq = [0, 1, 2].map((k) => `_bd${id}_${k}`);
+        for (let k = 0; k < 3; k++) lines.push(decl(dq[k], v3T, `(${da(k)} * sign(${va(k)}) - ${db(k)})`));
+        const inner = sel(sel(dq[2], dq[1], `${q}.y >= ${q}.z`), dq[0], `${q}.x >= ${q}.y && ${q}.x >= ${q}.z`);
+        derExprs = [sel(inner, `${derDotVec(dq, m)} / max(${l}, 1e-8)`, `${l} > 1e-8`)];
+        break;
+      }
       default: derExprs = new Array(w).fill(v3Zero); break;
     }
 
@@ -1434,7 +1647,25 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
       if (!is2) g = addG(g, scaleG(a0.g[2], df(2)));
       return { v, g: [g] };
     }
-    case 'voronoi': case 'voronoi2D': case 'checker': case 'sdfSphere': case 'sdfBox': case 'sdfCylinder': case 'sdfTorus': case 'sdfCapsule': case 'smoothUnion': case 'smoothSubtract': case 'smoothIntersect':
+    case 'sdfSphere': {
+      const v = rt.sdfSphere(a0.v, a1.v);
+      if (!wantAd) return { v, g: [[0, 0, 0]] };
+      const len = rt.length(a0.v);
+      let g = [0, 0, 0];
+      if (len > 1e-8) for (let k = 0; k < 3; k++) g = addG(g, scaleG(g0(k), v0(k) / len));
+      return { v, g: [subG(g, g1(0))] };
+    }
+    case 'sdfBox': {
+      const v = rt.sdfBox(a0.v, a1.v);
+      if (!wantAd) return { v, g: [[0, 0, 0]] };
+      const q = [0, 1, 2].map((k) => Math.abs(v0(k)) - v1(k)), m = q.map((x) => Math.max(x, 0));
+      const dq = [0, 1, 2].map((k) => subG(scaleG(g0(k), Math.sign(v0(k))), g1(k)));
+      const l = Math.hypot(m[0], m[1], m[2]);
+      if (l > 1e-8) return { v, g: [scaleG(addG(addG(scaleG(dq[0], m[0]), scaleG(dq[1], m[1])), scaleG(dq[2], m[2])), 1 / l)] };
+      const ax = q[0] >= q[1] && q[0] >= q[2] ? 0 : q[1] >= q[2] ? 1 : 2;
+      return { v, g: [[...dq[ax]]] };
+    }
+    case 'voronoi': case 'voronoi2D': case 'checker': case 'sdfCylinder': case 'sdfTorus': case 'sdfCapsule': case 'smoothUnion': case 'smoothSubtract': case 'smoothIntersect':
       return { v: rt[expr.op === 'voronoi2D' ? 'voronoi2d' : expr.op](...args.map((a) => a.v)), g: [[0, 0, 0]] };
     case 'voronoi3Ext': case 'voronoi2Ext': return { v: rt[expr.op](a0.v), g: makeZeroGrad(expr.op === 'voronoi3Ext' ? 4 : 3) };
     case 'repeat': return { v: rt.repeat(a0.v, a1.v), g: a0.g.map((r) => [...r]) };
@@ -1476,7 +1707,7 @@ function execBlockCpuDual(block, env, wantAd) {
       }
       if (!taken && st.elseBody) { const flow = execBlockCpuDual(st.elseBody, env, wantAd); if (flow) return flow; }
     } else if (st.kind === 'loop') {
-      const lim = st.isConstCount ? st.constCount : Math.max(0, Math.min(st.maxIterations, Math.round(evalExprCpuDual(st.countExpr, env, false).v)));
+      const lim = st.isConstCount ? st.constCount : Math.max(0, Math.min(st.maxIterations, FIELD_JS_RUNTIME.round(evalExprCpuDual(st.countExpr, env, false).v)));
       for (let i = 0; i < lim; i++) {
         env.loops.set(st.indexName, i);
         if (execBlockCpuDual(st.body, env, wantAd) === 'break') break;
@@ -1609,12 +1840,21 @@ export function compileVertexField(builderFn, opts = {}) {
   }
   const hasSurfaceChannels = Object.keys(surfaceChannels).length > 0;
 
+  // Validate lexical region-SSA scoping so Var/LoopIndex cannot escape their declaring If/Loop block
+  const rootActiveVars = new Set();
+  const rootActiveLoops = new Set();
+  validateBlockScopes(scope.rootBlock, rootActiveVars, rootActiveLoops, scope.vars);
+  validateExprScope(positionOffsetExpr, rootActiveVars, rootActiveLoops, scope.vars);
+  if (vertexNormalExpr) validateExprScope(vertexNormalExpr, rootActiveVars, rootActiveLoops, scope.vars);
+  for (const chExpr of Object.values(surfaceChannels)) validateExprScope(chExpr, rootActiveVars, rootActiveLoops, scope.vars);
+
   // Analyze inputs, uniforms, helpers, AD eligibility, texture samples/loads, and non-uniform derivatives
   const usedInputs = new Set();
   const usedUniforms = new Map();
   const wgslHelperSet = new Set();
   const wgslVertexHelperSet = new Set();
   const glslHelperSet = new Set();
+  const glslAdHelperSet = new Set();
   const nonUniformTexSamples = [];
   const allTexSamples = [];
   const texNodeByKey = new Map();
@@ -1677,6 +1917,10 @@ export function compileVertexField(builderFn, opts = {}) {
     }
     if (canAnalyticalAd && inVertexStage && n.op === 'pow') { wgslHelperSet.add('pow_f32'); wgslVertexHelperSet.add('pow_f32'); glslHelperSet.add('pow_f32'); }
     collectHelpersForOp(n, glslHelperSet, false);
+    if (canAnalyticalAd) {
+      collectHelpersForOp(n, glslHelperSet, true);
+      collectHelpersForOp(n, glslAdHelperSet, true);
+    }
   };
 
   if (needVtxBody) {
@@ -1685,6 +1929,8 @@ export function compileVertexField(builderFn, opts = {}) {
       collectHelpersForOp(n, wgslVertexHelperSet, false);
       if (canAnalyticalAd) {
         collectHelpersForOp(n, wgslVertexHelperSet, true);
+        collectHelpersForOp(n, glslHelperSet, true);
+        collectHelpersForOp(n, glslAdHelperSet, true);
         if (n.op === 'pow') { wgslHelperSet.add('pow_f32'); wgslVertexHelperSet.add('pow_f32'); glslHelperSet.add('pow_f32'); }
       }
     };
@@ -1710,6 +1956,13 @@ export function compileVertexField(builderFn, opts = {}) {
     const derived = deriveMaxDisplacement(vertexBlock, positionOffsetExpr);
     maxDisplacement = derived.value;
     maxDisplacementSource = derived.source;
+    if (derived.source === 'unbounded-fallback') {
+      scope.diagnostics.push({
+        level: 'warning',
+        code: 'UNBOUNDED_DISPLACEMENT',
+        message: 'Could not derive a finite maxDisplacement bound via interval arithmetic; supply an explicit maxDisplacement option.',
+      });
+    }
   } else {
     maxDisplacement = 0;
     maxDisplacementSource = 'zero';
@@ -1730,8 +1983,8 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(isWgsl ? FIELD_VERTEX_STRUCTS_WGSL.trim() : FIELD_VERTEX_STRUCTS_GLSL.trim());
 
     if (hasUniforms) {
-      const fields = uniformList.map((u) => (isWgsl ? `  u_${u.name} : ${WGSL_TYPE[u.type]},` : `  ${GLSL_TYPE[u.type]} u_${u.name};`)).join('\n');
-      const defs = uniformList.map((u) => (isWgsl ? fmtWgslLiteral : fmtGlslLiteral)(u.type, u.defaultValue)).join(', ');
+      const fields = uniformList.map((u) => (isWgsl ? `  u_${u.name} : ${u.type === 'bool' ? 'u32' : WGSL_TYPE[u.type]},` : `  ${GLSL_TYPE[u.type]} u_${u.name};`)).join('\n');
+      const defs = uniformList.map((u) => (isWgsl ? (u.type === 'bool' ? (u.defaultValue ? '1u' : '0u') : fmtWgslLiteral(u.type, u.defaultValue)) : fmtGlslLiteral(u.type, u.defaultValue))).join(', ');
       sections.push(`struct G4FieldUniforms {\n${fields}\n};\n${isWgsl ? 'fn g4_default_vertex_uniforms() -> G4FieldUniforms' : 'G4FieldUniforms g4_default_vertex_uniforms()'} {\n  return G4FieldUniforms(${defs});\n}`);
     }
 
@@ -1743,7 +1996,9 @@ export function compileVertexField(builderFn, opts = {}) {
     }
 
     const activeWgslHelpers = emitSurface ? wgslHelperSet : wgslVertexHelperSet;
-    const helperBlocks = isWgsl ? collectWgslHelpers(activeWgslHelpers).blocks : collectGlslHelpers(glslHelperSet).blocks;
+    const helperBlocks = isWgsl
+      ? collectWgslHelpers(activeWgslHelpers).blocks
+      : [...collectGlslHelpers(glslHelperSet).blocks, ...collectGlslAdHelpers(glslAdHelperSet)];
     if (helperBlocks.length > 0) sections.push(helperBlocks.join('\n\n'));
 
     // Vertex evaluation function `g4_eval_vertex_at(inp, evalTime [, u])`
@@ -1796,7 +2051,8 @@ export function compileVertexField(builderFn, opts = {}) {
     sections.push(`${isWgsl ? 'fn ' : 'G4VertexSample '}g4_eval_vertex_at(${pAt})${isWgsl ? ' -> G4VertexSample' : ''} {\n${vLines.join('\n')}\n}`);
     const sDecl = isWgsl ? 'let ' : 'G4VertexSample ', vDecl = isWgsl ? 'let ' : 'vec3 ';
     const prevLine = usesTime ? `  ${sDecl}prevS = g4_eval_vertex_at(${cPrev});\n  ${vDecl}prevOff = prevS.offset;` : `  ${vDecl}prevOff = currS.offset;`;
-    sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(maxDisplacement)});\n}`);
+    const shaderMaxDisp = Number.isFinite(maxDisplacement) ? maxDisplacement : 3.4028234e38;
+    sections.push(`${isWgsl ? 'fn ' : 'G4FieldVertexOut '}g4_eval_vertex(${pMain})${isWgsl ? ' -> G4FieldVertexOut' : ''} {\n  ${sDecl}currS = g4_eval_vertex_at(${cCurr});\n${prevLine}\n  return G4FieldVertexOut(currS.offset, currS.normal, prevOff, ${fmtFloat(shaderMaxDisp)});\n}`);
 
     // Optional surface function with automatic non-uniform textureSample -> hoisted dpdx/dpdy + textureSampleGrad!
     const SURF_EXTRA_TYPES = { uv1: 'vec2', localPos: 'vec3', vertexScalar: 'f32', curvature: 'f32', cavity: 'f32', thickness: 'f32', viewDir: 'vec3', cameraPos: 'vec3' };

@@ -436,8 +436,9 @@ export async function switchToWebGl2(ctx) {
     const canvas = ctx.swapCanvas();
     const gl = new (await import('./webgl2.mjs')).WebGl2FallbackRenderer(canvas, ctx.rendererOptions);
     await gl.init(canvas);
+    const pic = gl.renderToTexture ? null : (await ctx.loadSoftware()).renderSoftware;
     if (ctx.isDisposed()) { gl.dispose(); return; }
-    const { prevEnv, prevPose, size, scaled, aov, scene, liveLights, liveHdri } = ctx.swapRenderer(gl);
+    const { prevEnv, prevPose, size, scaled, aov, scene, liveLights, liveHdri } = ctx.swapRenderer(gl, pic);
     gl.resize(...scaled, size.dpr);
     gl.setAOVMode(aov);
     gl.setScene(scene);
@@ -482,9 +483,10 @@ export async function mountGelatinEl(el, st, mountViewer) {
   const ann = (t) => { if (st.lr) st.lr.textContent = t; };
   const src = el.getAttribute('src'), rm = el.hasAttribute('reduced-motion') ? ['', 'true', '1', 'reduce'].includes(el.getAttribute('reduced-motion')) : undefined;
   const startSeq = st.psSeq;
+  const srcSeq = (st.srcSeq = (st.srcSeq || 0) + 1);
   let sc = st.ps;
-  if (!sc && src) { try { sc = await loadSceneSrc(src); } catch (e) { if (tk === st.tk) emit('gelatin-error', { error: e, phase: 'load', src }); return; } }
-  if (tk !== st.tk || !el.isConnected) return;
+  if (!sc && src) { try { sc = await loadSceneSrc(src); } catch (e) { if (tk === st.tk && srcSeq === st.srcSeq) emit('gelatin-error', { error: e, phase: 'load', src }); return; } }
+  if (tk !== st.tk || srcSeq !== st.srcSeq || !el.isConnected) return;
   try {
     const h = await mountViewer(st.st, sc, {
       preferredBackend: el.getAttribute('backend') || 'auto', quality: el.getAttribute('quality') || 'auto',
@@ -516,9 +518,13 @@ export async function handleGelatinAttr(el, st, name, n, mountViewer) {
   else if (name === 'src') {
     if (!st.v) await mountGelatinEl(el, st, mountViewer);
     else {
-      const tk = st.tk;
-      try { const s = await loadSceneSrc(n); if (tk === st.tk && st.v) await st.v.setScene(s); }
-      catch (e) { el.dispatchEvent(new CustomEvent('gelatin-error', { detail: { error: e, phase: 'load', src: n }, bubbles: true, composed: true })); }
+      const tk = st.tk, seq = (st.srcSeq = (st.srcSeq || 0) + 1);
+      try { const s = await loadSceneSrc(n); if (seq === st.srcSeq && tk === st.tk && st.v) await st.v.setScene(s); }
+      catch (e) {
+        if (seq === st.srcSeq && tk === st.tk) {
+          el.dispatchEvent(new CustomEvent('gelatin-error', { detail: { error: e, phase: 'load', src: n }, bubbles: true, composed: true }));
+        }
+      }
     }
   } else if (name === 'quality' || name === 'reduced-motion' || name === 'backend') await mountGelatinEl(el, st, mountViewer);
 }
@@ -1460,14 +1466,14 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
     rendererOptions.onDeviceLostPermanent = (err) => {
       opts.onDeviceLostPermanent?.(err);
       return switchToWebGl2({
-        isDisposed: () => disposed, getBackend: () => backend, note, rendererOptions: { ...rendererOptions, ownsCanvas },
+        isDisposed: () => disposed, getBackend: () => backend, note, rendererOptions: { ...rendererOptions, ownsCanvas }, loadSoftware: loaders.software,
         swapCanvas() {
           if (ownsCanvas) { const f = makeCanvas(host, opts.ariaLabel); f.width = canvas.width; f.height = canvas.height; canvas.replaceWith(f); canvas = f; }
           return canvas;
         },
-        swapRenderer(gl) {
+        swapRenderer(gl, pic) {
           const prevEnv = renderer?.environment, prevPose = camera.getCameraState(aspect());
-          renderer?.dispose(); renderer = gl; backend = 'webgl2'; gl.setCameraLayerMask?.(camLayerMask); reattachCamera?.();
+          renderer?.dispose(); renderer = gl; backend = 'webgl2'; softwarePicture = pic; gl.setCameraLayerMask?.(camLayerMask); reattachCamera?.();
           return { prevEnv, prevPose, size, scaled: scaled(), aov, scene, liveLights, liveHdri };
         },
         finishFallback(prevPose) {
@@ -1531,7 +1537,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
   if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
   if (!renderer) { cleanupEarly(); throw new Error(`No viewer backend initialized (${failed.map((e) => `${e.backend}: ${e.error}`).join('; ')})`); }
 
-  const softwarePicture = renderer.renderToTexture ? null : (await loaders.software()).renderSoftware;
+  let softwarePicture = renderer.renderToTexture ? null : (await loaders.software()).renderSoftware;
   if (signal?.aborted) { cleanupEarly(); throw makeAbortError(signal.reason); }
   if (!earlySceneDone) {
     renderer.resize(size.backingW, size.backingH, size.dpr);

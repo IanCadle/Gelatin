@@ -121,9 +121,19 @@ test('every name in the docs exists', async () => {
       const text = read(file);
       for (const [, name] of text.matchAll(/\bviewer\.(\w+)\(/g)) assert.equal(typeof viewer[name], 'function', `${file}: viewer.${name}()`);
       // A line that starts with a module, like "- `@gelatin/engine/geom`: `sphere`, `torus`", lists its exports.
+      const rootExports = await import(moduleUrl('@gelatin/engine'));
+      const rootMirrored = new Set([
+        '@gelatin/engine/core', '@gelatin/engine/geom', '@gelatin/engine/constraints',
+        '@gelatin/engine/ir', '@gelatin/engine/viewer',
+      ]);
       for (const [, module, rest] of text.matchAll(/^- `(@gelatin\/engine[\w/]*)`: (.*)$/gm)) {
         const exports = await import(moduleUrl(module));
-        for (const [, name] of rest.matchAll(/`(\w+)(?:\([^`]*\))?`/g)) assert.ok(name in exports, `${file}: ${module} does not export ${name}`);
+        for (const [, name] of rest.matchAll(/`(\w+)(?:\([^`]*\))?`/g)) {
+          assert.ok(name in exports, `${file}: ${module} does not export ${name}`);
+          if (rootMirrored.has(module)) {
+            assert.ok(name in rootExports, `${file}: ${module} export "${name}" must also exist on root @gelatin/engine`);
+          }
+        }
       }
     }
   } finally { viewer.dispose(); }

@@ -657,7 +657,11 @@ export function parseKTX2Sync(input, opts = {}) {
   let decodedExtras = null;
   let needsTranscoder = false;
 
-  if (basisFormat !== null || supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD) {
+  if (
+    basisFormat !== null ||
+    supercompressionScheme === KTX2_SUPERCOMPRESSION.ZSTANDARD ||
+    supercompressionScheme === KTX2_SUPERCOMPRESSION.ZLIB
+  ) {
     needsTranscoder = true;
   } else if (supercompressionScheme === KTX2_SUPERCOMPRESSION.NONE && decodeKind) {
     spend?.(decodeOutputBytes(width, height, decodeKind), `KTX2 ${width}x${height} ${decodeKind}`);
@@ -756,6 +760,7 @@ export async function parseKTX2(input, opts = {}) {
       spend?.(decodeOutputBytes(parsed.width, parsed.height, decodeKind), `KTX2 ${parsed.width}x${parsed.height} ${decodeKind}`);
       Object.assign(parsed, decodeMipLevel(parsed.mipLevels[0].data, parsed.width, parsed.height, decodeKind));
     }
+    if (parsed.basisFormat === null) parsed.needsTranscoder = false;
   }
 
   // Lazy-load Zstandard / Basis Universal (UASTC & ETC1S/BasisLZ) decoder on demand

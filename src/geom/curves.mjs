@@ -2,31 +2,30 @@
 // Uniform Arc-Length LUT, Wang (2008) Double-Reflection Rotation-Minimizing Frames, and `tubeFromCurve`.
 import { clamp } from '../core/index.mjs';
 import { buildMeshData } from './derivatives.mjs';
+import { validateOpts } from './util.mjs';
+
+const SPLINE_OPTS = new Set(['type', 'points', 'controlPoints', 'closed', 'catmullRomType', 'tension', 'arcLengthDivisions', 'degree', 'knots', 'weights']);
+const TUBE_OPTS = new Set(['tubularSegments', 'radialSegments', 'radius', 'radiusFn', 'closed', 'uniform', 'uvScale', 'computeDerivatives']);
 
 function flattenPts(points) {
-  if (ArrayBuffer.isView(points)) {
+  let flat = null;
+  if (ArrayBuffer.isView(points) || (Array.isArray(points) && typeof points[0] === 'number')) {
     const n = Math.floor(points.length / 3);
-    if (n < 2) throw new RangeError('catmullRomSpline/createSpline: need at least 2 3D points');
-    return points instanceof Float32Array ? points.subarray(0, n * 3) : Float32Array.from(points.subarray(0, n * 3));
+    if (n < 2) throw new RangeError('createSpline: need at least 2 3D points');
+    flat = Float32Array.from(points.slice(0, n * 3), Number);
+  } else {
+    if (!Array.isArray(points) || points.length < 2) throw new RangeError('createSpline: need at least 2 3D points');
+    flat = new Float32Array(points.length * 3);
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      const xyz = Array.isArray(p) || ArrayBuffer.isView(p) ? [p[0], p[1], p[2]] : p && typeof p === 'object' ? [p.x, p.y, p.z] : null;
+      if (!xyz) throw new TypeError(`createSpline: invalid point at index ${i}`);
+      for (let k = 0; k < 3; k++) flat[i * 3 + k] = Number(xyz[k]);
+    }
   }
-  if (!Array.isArray(points) || points.length < 2) throw new RangeError('createSpline: need at least 2 3D points');
-  if (typeof points[0] === 'number') {
-    const n = Math.floor(points.length / 3);
-    if (n < 2) throw new RangeError('catmullRomSpline/createSpline: need at least 2 3D points');
-    const out = new Float32Array(n * 3);
-    for (let i = 0; i < n * 3; i++) out[i] = Number(points[i]) || 0;
-    return out;
-  }
-  const n = points.length, out = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    const p = points[i], o = i * 3;
-    if (Array.isArray(p) || ArrayBuffer.isView(p)) {
-      out[o] = Number(p[0]) || 0; out[o + 1] = Number(p[1]) || 0; out[o + 2] = Number(p[2]) || 0;
-    } else if (p && typeof p === 'object') {
-      out[o] = Number(p.x) || 0; out[o + 1] = Number(p.y) || 0; out[o + 2] = Number(p.z) || 0;
-    } else throw new TypeError(`createSpline: invalid point at index ${i}`);
-  }
-  return out;
+  const bad = flat.findIndex((v) => !Number.isFinite(v));
+  if (bad >= 0) throw new RangeError(`createSpline: point ${Math.floor(bad / 3)} has a non-finite coordinate (${flat[bad]})`);
+  return flat;
 }
 
 function catmullRomSeg(pts, i0, i1, i2, i3, u, alpha, tension, out) {
@@ -110,7 +109,10 @@ function findKnotSpan(n, p, u, knots) {
  * lazy uniform arc-length LUT, analytic/central tangents, and Wang (2008) Rotation-Minimizing Frames.
  */
 export function createSpline(opts = {}) {
+  validateOpts('createSpline', opts, SPLINE_OPTS);
+  opts ??= {};
   const type = String(opts.type ?? 'catmull-rom').toLowerCase();
+  if (!['catmull-rom', 'bezier', 'nurbs'].includes(type)) throw new RangeError(`createSpline: type must be 'catmull-rom', 'bezier' or 'nurbs', got ${JSON.stringify(opts.type)}`);
   const closed = Boolean(opts.closed);
   const rawPts = flattenPts(opts.points ?? opts.controlPoints);
   const count = rawPts.length / 3;
@@ -390,6 +392,8 @@ export const nurbsSpline = (controlPoints, opts = {}) => createSpline({ ...opts,
 
 /** Build a smooth, twist-free tubular `MeshData` along any `createSpline` curve using Wang (2008) RMF frames. */
 export function tubeFromCurve(spline, opts = {}) {
+  validateOpts('tubeFromCurve', opts, TUBE_OPTS);
+  opts ??= {};
   const segs = Math.max(2, (opts.tubularSegments ?? 64) | 0);
   const radSegs = Math.max(3, (opts.radialSegments ?? 8) | 0);
   const baseRadius = Math.max(1e-5, Number(opts.radius ?? 0.1));
@@ -410,7 +414,8 @@ export function tubeFromCurve(spline, opts = {}) {
     const cx = points[o], cy = points[o + 1], cz = points[o + 2];
     const nx = normals[o], ny = normals[o + 1], nz = normals[o + 2];
     const bx = binormals[o], by = binormals[o + 1], bz = binormals[o + 2];
-    const r = radiusFn ? Math.max(1e-5, Number(radiusFn(u)) || baseRadius) : baseRadius;
+    const rv = radiusFn ? Number(radiusFn(u)) : baseRadius;
+    const r = Number.isFinite(rv) ? Math.max(1e-5, rv) : baseRadius;
     for (let j = 0; j <= radSegs; j++) {
       const v = j / radSegs, ang = v * Math.PI * 2, ca = Math.cos(ang), sa = Math.sin(ang);
       const dx = nx * ca + bx * sa, dy = ny * ca + by * sa, dz = nz * ca + bz * sa;

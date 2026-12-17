@@ -11,6 +11,7 @@
 // - DDGI_BLEND_CASCADE_WGSL: 1 storage buffer, 2 sampled snapshot textures, 2 rgba16float write storage textures, <= 3.1 KiB LDS
 // - DDGI_SAMPLE_INCLUDE_WGSL: 0 storage buffers, 2 sampled texture arrays (@binding(23, 24)) + 1 uniform (@binding(25))
 
+import { warnOnce } from '../core/index.mjs';
 import { CWBVH_TRAVERSE_WGSL } from './scene-buffers.mjs';
 import { VSM_UNIFORMS_WGSL } from './vsm.mjs';
 
@@ -865,6 +866,14 @@ export class CascadedDdgiSystem {
    * }} [opts]
    */
   constructor(device = null, opts = {}) {
+    const KNOWN_DDGI_KEYS = new Set([
+      'nearSpacing', 'farSpacing', 'nearSpacingM', 'farSpacingM',
+      'nearBudget', 'farBudget', 'probesPerFrame', 'raysPerProbe',
+      'hysteresis', 'normalBias', 'viewBias', 'intensity', 'multiBounceGain',
+    ]);
+    for (const k of Object.keys(opts ?? {})) {
+      if (!KNOWN_DDGI_KEYS.has(k)) warnOnce(`CascadedDdgiSystem: unknown option "${k}" ignored.`);
+    }
     this.device = device;
     this.queue = device?.queue ?? null;
     this.enabled = true;
@@ -872,11 +881,20 @@ export class CascadedDdgiSystem {
     this.multiBounceGain = opts.multiBounceGain ?? 0.85;
     this.cascadeBlendFrac = 0.20;
     this.hysteresis = opts.hysteresis ?? 0.96;
+    this.normalBias = Number.isFinite(opts.normalBias) ? opts.normalBias : 0.20;
+    this.viewBias = Number.isFinite(opts.viewBias) ? opts.viewBias : 0.15;
+    this.raysPerProbe = Math.max(1, Math.min(DDGI_RAYS_PER_PROBE, (opts.raysPerProbe ?? DDGI_RAYS_PER_PROBE) | 0));
     this.frameIndex = 0;
 
+    const nearSpacing = opts.nearSpacing ?? opts.nearSpacingM ?? DDGI_NEAR_SPACING_M;
+    const farSpacing = opts.farSpacing ?? opts.farSpacingM ?? DDGI_FAR_SPACING_M;
+    const totalProbes = Number.isFinite(opts.probesPerFrame) ? Math.max(2, Math.min(DDGI_MAX_PROBES_PER_FRAME, opts.probesPerFrame | 0)) : null;
+    const nearBudget = opts.nearBudget ?? (totalProbes != null ? Math.max(1, Math.ceil(totalProbes * 0.6)) : DDGI_NEAR_BUDGET_PROBES);
+    const farBudget = opts.farBudget ?? (totalProbes != null ? Math.max(1, totalProbes - nearBudget) : DDGI_FAR_BUDGET_PROBES);
+
     this.cascades = [
-      this._createCascadeState(0, opts.nearSpacingM ?? DDGI_NEAR_SPACING_M, opts.nearBudget ?? DDGI_NEAR_BUDGET_PROBES),
-      this._createCascadeState(1, opts.farSpacingM ?? DDGI_FAR_SPACING_M, opts.farBudget ?? DDGI_FAR_BUDGET_PROBES),
+      this._createCascadeState(0, nearSpacing, nearBudget),
+      this._createCascadeState(1, farSpacing, farBudget),
     ];
 
     this.scheduledProbes = []; // Array<{ cascadeIdx, physIdx, resetHysteresis, packed }>
@@ -1304,8 +1322,8 @@ export class CascadedDdgiSystem {
       i32[b + 10] = c.scrollMod[2] | 0;
       i32[b + 11] = 0;
 
-      f[b + 12] = 0.20; // normalBias
-      f[b + 13] = 0.15; // viewBias
+      f[b + 12] = this.normalBias;
+      f[b + 13] = this.viewBias;
       f[b + 14] = this.hysteresis;
       f[b + 15] = c.spacing * 20.0; // maxRayDist
     }
@@ -1335,7 +1353,7 @@ export class CascadedDdgiSystem {
     f[24] = skyHorizon[0]; f[25] = skyHorizon[1]; f[26] = skyHorizon[2];
 
     u[28] = this.scheduledProbes.length >>> 0;
-    u[29] = DDGI_RAYS_PER_PROBE >>> 0;
+    u[29] = this.raysPerProbe >>> 0;
     u[30] = (envOpts.tlasInstanceCount ?? 0) >>> 0;
     u[31] = this.frameIndex >>> 0;
 

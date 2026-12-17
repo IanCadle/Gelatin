@@ -1009,6 +1009,8 @@ export interface OceanIfftSimulation {
   readonly displacementView?: GPUTextureView;
   readonly slopeView?: GPUTextureView;
   readonly foamView?: GPUTextureView;
+  readbackHeight?(x: number, z: number): Promise<{ height: number; displacement: [number, number, number]; waterLevel: number }>;
+  readbackHeights?(points: ReadonlyArray<readonly [number, number] | readonly [number, number, number] | { x: number; z: number }>): Promise<Array<{ height: number; displacement: [number, number, number]; waterLevel: number }>>;
   readonly causticView?: GPUTextureView;
   [extra: string]: unknown;
 }
@@ -1488,10 +1490,10 @@ export declare class WebGpuCinemaRenderer {
   dispose(): void;
 }
 
-/** Sample exact Gerstner ocean height at `(x, z, time)` matching `WATER_WGSL` 1:1. */
-export declare function sampleOceanHeight(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): number;
-/** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1. */
-export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): OceanState;
+/** Sample exact Gerstner ocean height at `(x, z, time)` matching `WATER_WGSL` 1:1 (pass `{ cameraPos }` for far-distance damping parity). */
+export declare function sampleOceanHeight(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number, opts?: { cameraPos?: Vec3Input | readonly [number, number] } | null): number;
+/** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1 (pass `{ cameraPos }` for far-distance damping parity). */
+export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number, opts?: { cameraPos?: Vec3Input | readonly [number, number] } | null): OceanState;
 /** Convert melanin `[0, 1]` and redness `[0, 1]` (default `0.35`) to Chiang (2016) / d'Eon (2011) absorption `sigma_a` per fibre radius. */
 export declare function computeStrandAbsorption(melanin: number, redness?: number): [number, number, number];
 /** Convert linear RGB reflectance, melanin, or explicit absorption parameters to Chiang (2016) / d'Eon (2011) `sigma_a` per fibre radius. */
@@ -1512,6 +1514,8 @@ export interface StudioHdriSettings {
 
 export declare function createProceduralStudioHDRI(width?: number, height?: number, settings?: StudioHdriSettings): { width: number; height: number; data: Float32Array };
 export declare const COMMON_WGSL: string;
+/** Standalone WGSL lighting helpers (`PI`, `INV_PI`, `TWO_PI`, `safeNormalize`, `fSch`, `gSqrt`, `dGgx`, `vGgx`, `envBrdfAB`, `specE`, `boxL`, `boxSp`) with zero `u_frame` or bind-group dependencies. */
+export declare const LIGHTING_HELPERS_WGSL: string;
 /** Public 48-byte pre-skinned vertex layout contract (`{ pos, norm, tan }`). */
 export declare const PRE_SKIN_LAYOUT: Readonly<{
   strideBytes: 48;

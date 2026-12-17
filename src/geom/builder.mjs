@@ -23,6 +23,8 @@ export class MeshBuilder {
   #hasNormals = false;
   #hasUVs = false;
   #hasAttrs = false;
+  #missingNormalRanges = [];
+  #missingUvRanges = [];
 
   constructor(initialVerts = 256, initialIndices = 512) {
     this.#vCap = Math.max(16, initialVerts | 0);
@@ -135,6 +137,7 @@ export class MeshBuilder {
 
     const pos = this.#pos, nrm = this.#nrm;
     const mNrm = mesh.normals;
+    const iStart = this.#ic;
     let flip = false;
 
     if (matrix) {
@@ -174,6 +177,9 @@ export class MeshBuilder {
     if (mesh.uvs) {
       this.#uv.set(mesh.uvs, base * 2);
       this.#hasUVs = true;
+    } else {
+      this.#uv.fill(0, base * 2, (base + mVc) * 2);
+      this.#missingUvRanges.push({ vStart: base, vCount: mVc });
     }
     if (mesh.attributes) {
       this.#attr.set(mesh.attributes, base * 4);
@@ -208,15 +214,26 @@ export class MeshBuilder {
     }
     this.#vc = base + mVc;
     this.#ic = ic;
+    if (!mNrm) {
+      nrm.fill(0, base * 3, (base + mVc) * 3);
+      this.#missingNormalRanges.push({ vStart: base, vCount: mVc, iStart, iCount: ic - iStart });
+    }
     return this;
   }
 
   clear() {
+    if (this.#vc > 0) {
+      this.#nrm.fill(0, 0, this.#vc * 3);
+      this.#uv.fill(0, 0, this.#vc * 2);
+      this.#attr.fill(0, 0, this.#vc * 4);
+    }
     this.#vc = 0;
     this.#ic = 0;
     this.#hasNormals = false;
     this.#hasUVs = false;
     this.#hasAttrs = false;
+    this.#missingNormalRanges.length = 0;
+    this.#missingUvRanges.length = 0;
     return this;
   }
 
@@ -226,13 +243,37 @@ export class MeshBuilder {
     const vc = this.#vc, ic = this.#ic;
     const positions = this.#pos.slice(0, vc * 3);
     const indices = this.#idx.slice(0, ic);
-    const normals = (wantNormals || !this.#hasNormals) && ic > 0
-      ? computeNormals(positions, indices)
-      : this.#nrm.slice(0, vc * 3);
+    let normals;
+    if ((wantNormals || !this.#hasNormals) && ic > 0) {
+      normals = computeNormals(positions, indices);
+    } else {
+      normals = this.#nrm.slice(0, vc * 3);
+      for (const rng of this.#missingNormalRanges) {
+        if (rng.iCount > 0) {
+          const subPos = positions.subarray(rng.vStart * 3, (rng.vStart + rng.vCount) * 3);
+          const localIdx = new Uint32Array(rng.iCount);
+          for (let i = 0; i < rng.iCount; i++) localIdx[i] = indices[rng.iStart + i] - rng.vStart;
+          normals.set(computeNormals(subPos, localIdx), rng.vStart * 3);
+        } else {
+          for (let v = 0; v < rng.vCount; v++) {
+            const o = (rng.vStart + v) * 3;
+            normals[o] = 0; normals[o + 1] = 1; normals[o + 2] = 0;
+          }
+        }
+      }
+    }
     const bounds = computeBounds(positions);
-    const uvs = (uvMode === 'metric' || !this.#hasUVs) && vc > 0
-      ? computeTriplanarUVs(positions, normals, bounds, uvMode === 'metric')
-      : this.#uv.slice(0, vc * 2);
+    let uvs;
+    if ((uvMode === 'metric' || !this.#hasUVs) && vc > 0) {
+      uvs = computeTriplanarUVs(positions, normals, bounds, uvMode === 'metric');
+    } else {
+      uvs = this.#uv.slice(0, vc * 2);
+      for (const rng of this.#missingUvRanges) {
+        const subPos = positions.subarray(rng.vStart * 3, (rng.vStart + rng.vCount) * 3);
+        const subNrm = normals.subarray(rng.vStart * 3, (rng.vStart + rng.vCount) * 3);
+        uvs.set(computeTriplanarUVs(subPos, subNrm, bounds, false), rng.vStart * 2);
+      }
+    }
     const rawAttr = this.#attr.slice(0, vc * 4);
     const attributes = computeDerivatives && ic > 0
       ? computeSurfaceDerivatives(positions, normals, indices, this.#hasAttrs ? rawAttr : null)

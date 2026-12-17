@@ -23,7 +23,7 @@ const box = () => geom.bevelBox(1, 1, 1, 0.05);
 
 test('colour: every accepted form of the same orange agrees', () => {
   const orange = [1, core.srgbToLinear(128 / 255), 0];
-  for (const c of ['#ff8000', 'ff8000', '0xff8000', 0xff8000, 'rgb(255,128,0)', 'rgb(255 128 0)', 'rgba(255, 128, 0, 0.5)', '#ff8000cc',
+  for (const c of ['#ff8000', '0xff8000', 0xff8000, 'rgb(255,128,0)', 'rgb(255 128 0)', 'rgba(255, 128, 0, 0.5)', '#ff8000cc',
     orange, new Float32Array(orange), new Float64Array(orange), { r: orange[0], g: orange[1], b: orange[2] }]) {
     near(core.parseColorLinear(c), orange, 1e-6, String(c));
   }

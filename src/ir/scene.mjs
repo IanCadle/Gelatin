@@ -474,37 +474,54 @@ export function solveIRIncremental(beforeIR, candidateIR, baseline, { env = {}, 
     }
   }
 
-  // Pass unchanged resolved `isGround` nodes as read-only ground context so affected `ground()` rules work without pulling in unaffected components.
-  const groundContextNodes = [];
-  const groundContextIds = new Set();
+  // Pass unchanged resolved nodes referenced by affected constraints/pins (plus read-only ground nodes when needed)
+  // as read-only context so missing-subject or target-referencing constraints see existing targets accurately.
+  const contextNodes = [];
+  const contextIds = new Set();
+  const addContextNode = (cid) => {
+    if (contextIds.has(cid) || !unaffectedSet.has(cid)) return;
+    const entry = candidateIR.base[cid];
+    const resolved = baseline.solved.resolvedNodes[cid];
+    if (!entry || !resolved) return;
+    contextIds.add(cid);
+    const mesh = baseline.meshes.get(cid);
+    contextNodes.push({
+      id: cid,
+      pos: [...resolved.pos],
+      rot: [...resolved.rot],
+      scale: [...resolved.scale],
+      mesh,
+      size: [...resolved.size],
+      params: { ...entry.params },
+      sockets: { ...entry.sockets },
+      gear: mesh?.gearMeta,
+      collidable: false,
+      allowOverlap: true,
+      isGround: isGround(entry) && entry.layer !== 'water',
+      ignorePinClearance: true,
+    });
+  };
   if (needsGroundContext) {
     for (const gid of unaffectedIds) {
       const entry = candidateIR.base[gid];
       if (!isGround(entry) || entry.layer === 'water') continue;
-      const resolved = baseline.solved.resolvedNodes[gid];
-      if (!resolved) continue;
-      groundContextIds.add(gid);
-      groundContextNodes.push({
-        id: gid,
-        pos: [...resolved.pos],
-        rot: [...resolved.rot],
-        scale: [...resolved.scale],
-        mesh: baseline.meshes.get(gid),
-        size: [...resolved.size],
-        params: { ...entry.params },
-        sockets: { ...entry.sockets },
-        collidable: false,
-        allowOverlap: true,
-        isGround: true,
-        ignorePinClearance: true,
-      });
+      addContextNode(gid);
+    }
+  }
+  for (const c of affectedConstraints) {
+    for (const cid of constraintNodeRefs(c, candIdSet)) addContextNode(cid);
+  }
+  for (const pin of affectedPins) {
+    if (pin.space === 'socket' && typeof pin.socket === 'string') {
+      const refId = resolveReference(pin.socket, candIdSet)?.nodeId;
+      if (refId) addContextNode(refId);
     }
   }
 
   // 4. Solve ONLY affected components (with checkOverlaps disabled; cross-component overlaps run incrementally below).
   const subSolved = affectedNodes.length > 0 || affectedConstraints.length > 0 || affectedPins.length > 0
     ? solveConstraints(
-        [...affectedNodes, ...groundContextNodes],
+        [...affectedNodes, ...contextNodes],
         affectedConstraints,
         affectedPins,
         { ...env, checkOverlaps: false },
@@ -571,7 +588,7 @@ export function solveIRIncremental(beforeIR, candidateIR, baseline, { env = {}, 
     if (typeof owner === 'string' && unaffectedSet.has(owner)) diagnostics.push(d);
   }
   for (const d of subSolved.diagnostics) {
-    if (d.nodeId && groundContextIds.has(d.nodeId)) continue;
+    if (d.nodeId && contextIds.has(d.nodeId)) continue;
     diagnostics.push(d);
   }
 

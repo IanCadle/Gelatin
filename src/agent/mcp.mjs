@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONSTRAINT_RULES } from '../constraints/index.mjs';
-import { didYouMean, encodePNG, entryTransform, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, wornMaterial } from '../core/index.mjs';
+import { didYouMean, encodePNG, entryTransform, ENVIRONMENT_PRESETS, MAX_CLUSTER_LIGHTS, normalizeEnvironment, packCompactScatter, wornMaterial } from '../core/index.mjs';
 import { CANONICAL_GENERATORS, GENERATOR_LIMITS } from '../ir/generators.mjs';
 import { applyPatch, IR_PATCH_OPS, IR_SCHEMA, isIRDocument, materializeIRToScene, planPatch } from '../ir/index.mjs';
 import { environmentProblems } from '../ir/material.mjs';
@@ -141,21 +141,37 @@ function checkSceneWork(scene) {
   refuseWork(triangles * TRIANGLE_COST, 'Lower the number of triangles or scattered copies.');
 }
 
+/** Pack JSON scatter record arrays into 32-byte binary buffers so software/WebGPU renderers and lint framing draw them. */
+function packJsonScatterLayers(doc) {
+  if (!doc || isIRDocument(doc) || !Array.isArray(doc.scatterLayers)) return doc;
+  if (!doc.scatterLayers.some((l) => isObject(l) && Array.isArray(l.records))) return doc;
+  return {
+    ...doc,
+    scatterLayers: doc.scatterLayers.map((l) => {
+      if (!isObject(l) || !Array.isArray(l.records)) return l;
+      if (l.records.some((r) => !isObject(r) || !Array.isArray(r.pos) || r.pos.length !== 3 || !r.pos.every(Number.isFinite))) return l;
+      return { ...l, records: packCompactScatter(l.records), count: l.count ?? l.records.length };
+    }),
+  };
+}
+
 /** A drawable scene from an IR document or a plain scene. */
 export function toScene(doc, buildContext) {
   if (isIRDocument(doc)) return materializeIRToScene(doc, buildContext);
-  if (!Array.isArray(doc.objects ?? doc.nodes) || (doc.objects ?? doc.nodes).length === 0) {
+  const objs = doc.objects ?? doc.nodes;
+  const hasScatter = Array.isArray(doc.scatterLayers) && doc.scatterLayers.length > 0;
+  if ((!Array.isArray(objs) || objs.length === 0) && !hasScatter) {
     throw new TypeError('Expected a scene with a non-empty "objects" array, or an IR document with a "base" map');
   }
   // The renderer trusts its meshes, and an empty picture would look like success.
-  for (const [what, list] of [['Object', doc.objects ?? doc.nodes], ['Scatter layer', doc.scatterLayers ?? []]]) {
-    if (!Array.isArray(list)) throw new TypeError('"scatterLayers" must be an array');
+  for (const [what, list] of [['Object', objs ?? []], ['Scatter layer', doc.scatterLayers ?? []]]) {
+    if (!Array.isArray(list)) throw new TypeError(`"${what === 'Object' ? 'objects' : 'scatterLayers'}" must be an array`);
     list.forEach((o, i) => {
       const broken = meshProblems(o?.mesh).find((p) => !isDrawable([p]));
       if (broken) throw new TypeError(`${what} "${o?.id ?? i}" ${broken.message}. ${broken.fixHint}`);
     });
   }
-  return doc;
+  return packJsonScatterLayers(doc);
 }
 
 /** Throws when a camera cannot be used, and says why. */
@@ -330,6 +346,24 @@ async function writePngAtomic(savedPath, png) {
 // ---------------------------------------------------------------------------
 const VEC3_SCHEMA = { type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } };
 const POINT_SCHEMA = { type: 'array', minItems: 2, maxItems: 3, items: { type: 'number' } };
+
+// A failed call (isError) carries `{ status: 'error', error }`, so every outputSchema accepts that shape too.
+const ERROR_RESULT = { required: ['status', 'error'], properties: { status: { const: 'error' } } };
+function withErrorResult(tool) {
+  const { required, properties, ...rest } = tool.outputSchema;
+  return {
+    ...tool,
+    outputSchema: {
+      ...rest,
+      properties: {
+        ...properties,
+        error: { type: 'string', description: 'Why the call failed; present only on isError results.' },
+        sandboxCode: { type: 'string', description: 'Machine-readable refusal code when a sandbox or input guard triggered.' },
+      },
+      anyOf: [{ required }, ERROR_RESULT],
+    },
+  };
+}
 
 const CAMERA_SCHEMA = {
   type: 'object',
@@ -557,7 +591,7 @@ export const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'gelatin_check_walkability',
-    description: 'Sweep a 3D character capsule over real scene trimesh geometry (doorways, stairs, clutter) between start/goal or waypoints and report reachability, stuck position, blocking objects, and remediations.',
+    description: 'Sweep a 3D character capsule over real scene trimesh geometry (doorways, stairs, clutter) between start/goal or waypoints and report reachability, stuck position, blocking objects, and remediations. A 2-number point [x, z] stands on the ground plane y = 0.',
     annotations: {
       title: 'Check 3D Walkability',
       readOnlyHint: true,
@@ -571,21 +605,21 @@ export const MCP_TOOLS = Object.freeze([
       properties: {
         scene: { type: 'object', description: 'Gelatin scene object or IR document.' },
         ir: { type: 'object', description: '4-layer gelatin.ir.v1 document.' },
-        from: { ...POINT_SCHEMA, description: 'Start feet position [x, y, z] or [x, z].' },
-        to: { ...POINT_SCHEMA, description: 'Goal feet position [x, y, z] or [x, z].' },
-        waypoints: { type: 'array', items: POINT_SCHEMA, description: 'Optional sequence of waypoints [x, y, z] or [x, z].' },
+        from: { ...POINT_SCHEMA, description: 'Start feet position [x, y, z], or [x, z] on the ground plane y = 0.' },
+        to: { ...POINT_SCHEMA, description: 'Goal feet position [x, y, z], or [x, z] on the ground plane y = 0.' },
+        waypoints: { type: 'array', items: POINT_SCHEMA, description: 'Optional sequence of waypoints [x, y, z], or [x, z] on the ground plane y = 0.' },
         capsule: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            radius: { type: 'number', exclusiveMinimum: 0 },
-            height: { type: 'number', exclusiveMinimum: 0 },
+            radius: { type: 'number', minimum: 0.05 },
+            height: { type: 'number', exclusiveMinimum: 0, description: 'At least 2 * radius + 0.02.' },
             stepHeight: { type: 'number', minimum: 0 },
-            maxSlopeDeg: { type: 'number', minimum: 0, maximum: 89 },
+            maxSlopeDeg: { type: 'number', minimum: 1, maximum: 89 },
           },
         },
         maxSeconds: { type: 'number', exclusiveMinimum: 0, maximum: 120, default: 20 },
-        speed: { type: 'number', exclusiveMinimum: 0, maximum: 50, default: 3.5 },
+        speed: { type: 'number', minimum: 0.05, maximum: 50, default: 3.5 },
         ignore: { type: 'array', items: { type: 'string' }, description: 'Object IDs to ignore during collision.' },
       },
     },
@@ -715,7 +749,7 @@ export const MCP_TOOLS = Object.freeze([
       },
     },
   },
-]);
+].map(withErrorResult));
 
 const TOOL_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
 
@@ -899,7 +933,7 @@ function worstOf(list) {
 
 function toolLint(args) {
   const target = targetOf(args, 'gelatin_lint');
-  const { coverage, ...result } = lintScene(target, { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
+  const { coverage, ...result } = lintScene(packJsonScatterLayers(target), { ...args.opts, buildContext: { maxWork: MCP_LIMITS.maxWork } });
   const { listed: diagnostics, truncated } = worstOf(result.diagnostics);
   return { ...result, diagnostics, truncated, coverage: coverage && coverageSummary(coverage) };
 }
@@ -965,13 +999,11 @@ function collectOmittedFeatures(backend, scene, environmentOverride) {
   const materials = new Set();
   for (const m of scene.materials ?? []) if (m) materials.add(m);
   for (const o of objects) {
-    const m = wornMaterial(scene, o);
-    if (m) materials.add(m);
+    for (const m of [wornMaterial(scene, o)].flat()) if (m) materials.add(m);
   }
   for (const layer of scene.scatterLayers ?? []) {
     if (!layer) continue;
-    const m = layer.material ?? wornMaterial(scene, layer);
-    if (m) materials.add(m);
+    for (const m of [layer.material ?? wornMaterial(scene, layer)].flat()) if (m) materials.add(m);
   }
   for (const m of materials) {
     const heightAst = m.fieldGraph?.ast?.height;
@@ -1111,8 +1143,10 @@ async function toolRenderStill(args, { root, webgpuRenderer }) {
       : await renderStillViaChrome({ ir: isIRDocument(target) ? target : null, scene, camera, width, height, aov, environment });
     const outW = rendered?.width ?? width;
     const outH = rendered?.height ?? height;
-    const png = rendered?.png
-      ? Buffer.from(rendered.png)
+    // A renderer may return the PNG bytes themselves, or { png | rgba, width?, height?, omittedFeatures?, stats?, coverage? }.
+    const pngBytes = ArrayBuffer.isView(rendered) || rendered instanceof ArrayBuffer ? rendered : rendered?.png;
+    const png = pngBytes
+      ? Buffer.from(ArrayBuffer.isView(pngBytes) ? new Uint8Array(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength) : new Uint8Array(pngBytes))
       : rendered?.rgba
         ? Buffer.from(encodePNG(rendered.rgba, outW, outH))
         : null;
@@ -1129,9 +1163,9 @@ async function toolRenderStill(args, { root, webgpuRenderer }) {
         aov,
         pngBytes: png.byteLength,
         savedPath,
-        omittedFeatures: [],
-        stats: rendered.stats ?? {},
-        coverage: rendered.coverage ?? null,
+        omittedFeatures: Array.isArray(rendered?.omittedFeatures) ? rendered.omittedFeatures.map(String) : [],
+        stats: rendered?.stats ?? {},
+        coverage: rendered?.coverage ?? null,
         conflicts: scene.conflicts ?? [],
       },
       imageBase64: args.includeBase64 ? png.toString('base64') : null,
@@ -1177,13 +1211,15 @@ async function toolCheckWalkability(args) {
   if (typeof sim.verifyWalkability !== 'function') {
     throw new Error('verifyWalkability is not exported by @gelatin/engine/sim');
   }
+  // [x, z] stands on the ground plane, as the schema says.
+  const lift = (p) => (Array.isArray(p) && p.length === 2 ? [p[0], 0, p[1]] : p);
   const result = sim.verifyWalkability(scene, {
-    from: args.from,
-    to: args.to,
-    waypoints: args.waypoints,
+    from: lift(args.from),
+    to: lift(args.to),
+    waypoints: Array.isArray(args.waypoints) ? args.waypoints.map(lift) : args.waypoints,
     capsule: args.capsule,
-    maxSeconds: args.maxSeconds,
-    speed: args.speed,
+    maxSeconds: args.maxSeconds ?? 20,
+    speed: args.speed ?? 3.5,
     ignore: args.ignore,
   });
   return {
@@ -1482,13 +1518,19 @@ export async function handleMcpRequest(rawReq, opts = {}) {
   if (!isObject(req)) return jsonRpcError(null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object');
 
   const hasId = Object.hasOwn(req, 'id');
-  const id = hasId ? req.id : null;
+  const rawId = hasId ? req.id : null;
+  const validId = !hasId || typeof rawId === 'string' || (typeof rawId === 'number' && Number.isInteger(rawId));
+  const id = validId ? rawId : null;
   if (typeof rawReq !== 'string') {
     const bytes = Buffer.byteLength(JSON.stringify(req), 'utf8');
     if (bytes > maxBytes) return tooLarge(id, bytes, maxBytes);
   }
   if (req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
     return jsonRpcError(id, -32600, 'Invalid Request: missing jsonrpc:"2.0" or method');
+  }
+  if (!hasId) return null; // a notification; never reply, even if params are unusual
+  if (!validId) {
+    return jsonRpcError(null, -32600, 'Invalid Request: id must be a string or integer');
   }
   try {
     validateUntrustedValue(req);
@@ -1497,7 +1539,6 @@ export async function handleMcpRequest(rawReq, opts = {}) {
   }
 
   const { method, params } = req;
-  if (!hasId) return null; // a notification; nothing here acts on one
   switch (method) {
     case 'initialize': {
       const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : null;
@@ -1511,7 +1552,10 @@ export async function handleMcpRequest(rawReq, opts = {}) {
     case 'tools/list':
       return jsonRpcOk(id, { tools: MCP_TOOLS });
     case 'tools/call':
-      return callTool(id, params?.name, params?.arguments ?? {}, { root: opts.root, webgpuRenderer: opts.webgpuRenderer });
+      if (!isObject(params) || (params.arguments !== undefined && !isObject(params.arguments))) {
+        return jsonRpcError(id, -32602, 'tools/call requires params to be an object with optional object arguments');
+      }
+      return callTool(id, params.name, params.arguments ?? {}, { root: opts.root, webgpuRenderer: opts.webgpuRenderer });
     default:
       return jsonRpcError(id, -32601, `Method not found: "${method}"`);
   }
@@ -1533,9 +1577,15 @@ async function callTool(id, name, args, context) {
     });
   } catch (err) {
     const sandboxCode = err.sandboxCode ?? (err.code === 'WORK_LIMIT_EXCEEDED' ? err.code : null);
-    if (sandboxCode) return jsonRpcError(id, -32602, err.message, { sandboxCode });
-    const data = { status: 'error', error: err.message };
-    return jsonRpcOk(id, { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: true });
+    const data = sandboxCode
+      ? { status: 'error', error: err.message, sandboxCode }
+      : { status: 'error', error: err.message };
+    return jsonRpcOk(id, {
+      content: [{ type: 'text', text: JSON.stringify(data) }],
+      structuredContent: data,
+      isError: true,
+      ...(sandboxCode ? { _meta: { sandboxCode } } : {}),
+    });
   }
 }
 

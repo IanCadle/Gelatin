@@ -21,7 +21,7 @@ let isStrand=raw.a>=31.5;
 let indShare=select(select(clamp(raw.a,0.0,1.0),clamp(floor(raw.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
 if(!isUnlit){
 if((u_frame.modeParams.w&(1u<<26u))!=0u){let cs=clamp(textureSampleLevel(csT,sL,dUv,0.0).r,0.0,1.0);h*=mix(cs,1.0,indShare);}
-if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,hasGi),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){h+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
+if(u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,dUv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);h*=mix(1.0,aoF,indShare);if(hasGi){h+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
 if(!isStrand&&u_frame.postParams.x>0.001&&u_frame.postParams.y<=0.001){let sr=textureSampleLevel(ssrT,sL,dUv,0.0);let sw=clamp(sr.a*u_frame.postParams.x,0.0,0.92);h=max(h*(1.0-sw*indShare*0.55)+sr.rgb*sw,vec3f(0.0));}
 }
 if(u_water.flags.x!=0u&&u_frame.camPosTime.y<u_water.waterLevel.x+0.12){
@@ -281,23 +281,25 @@ return vec4f(col,clamp(edge*distFade*awayFade*edgeGuard*curvGuard*fres*ssrW,0.0,
 // Separable depth-guided confidence-weighted bilateral filter for half-res SSR (silky smooth even with TAA off, 0 silhouette bleed, fast empty-pixel early-out!).
 export const SSR_BLUR_WGSL = `${COMMON_WGSL}${G0_F}@group(0)@binding(1)var sT:texture_2d<f32>;@group(0)@binding(2)var dT:texture_depth_2d;@group(0)@binding(3)var<uniform>uB:vec4f;@group(0)@binding(4)var sL:sampler;${POST_VS}
 @fragment fn fs_ssr_blur(i:PostOut)->@location(0)vec4f{
-let s0=textureSampleLevel(sT,sL,i.uv,0.0);
-let sL1=textureSampleLevel(sT,sL,clamp(i.uv-uB.xy*1.35,vec2f(0.001),vec2f(0.999)),0.0);
-let sR1=textureSampleLevel(sT,sL,clamp(i.uv+uB.xy*1.35,vec2f(0.001),vec2f(0.999)),0.0);
+// DRS: i.uv spans the active viewport; sample the half-res SSR target inside its DRS sub-rect (su*dSc) with texel-sized taps (uB/dSc).
+let dSc=max(u_frame.timeInfo.zw,vec2f(0.5));let oS=uB.xy/dSc;
+let s0=textureSampleLevel(sT,sL,i.uv*dSc,0.0);
+let sL1=textureSampleLevel(sT,sL,clamp(i.uv-oS*1.35,vec2f(0.001),vec2f(0.999))*dSc,0.0);
+let sR1=textureSampleLevel(sT,sL,clamp(i.uv+oS*1.35,vec2f(0.001),vec2f(0.999))*dSc,0.0);
 if(s0.a+sL1.a+sR1.a<=0.001){return vec4f(0.0);}
 let vp=u_frame.viewport.xy;let mx=vec2i(vp)-vec2i(1);let np=u_frame.camRightNear.w;let fp=u_frame.camUpFar.w;
 let d0=textureLoad(dT,clamp(vec2i(i.uv*vp),vec2i(0),mx),0);if(d0<=1e-6){return vec4f(0.0);}
 let z0=rzLin(d0,np,fp);let iz=1.0/max(z0*0.022,0.008);
 var cSum=s0.rgb*(0.32*s0.a);var cW=0.32*s0.a;var aSum=cW;var wSum=0.32;
-let sL2=textureSampleLevel(sT,sL,clamp(i.uv-uB.xy*2.7,vec2f(0.001),vec2f(0.999)),0.0);
-let sR2=textureSampleLevel(sT,sL,clamp(i.uv+uB.xy*2.7,vec2f(0.001),vec2f(0.999)),0.0);
+let sL2=textureSampleLevel(sT,sL,clamp(i.uv-oS*2.7,vec2f(0.001),vec2f(0.999))*dSc,0.0);
+let sR2=textureSampleLevel(sT,sL,clamp(i.uv+oS*2.7,vec2f(0.001),vec2f(0.999))*dSc,0.0);
 var taps=array<vec4f,4>(sL2,sL1,sR1,sR2);
 var offs=array<f32,4>(-2.7,-1.35,1.35,2.7);
 var wts=array<f32,4>(0.10,0.24,0.24,0.10);
 for(var t=0u;t<4u;t++){
   let s=taps[t];
   if(s.a<=0.001&&s0.a<=0.001){wSum+=wts[t];continue;}
-  let su=clamp(i.uv+uB.xy*offs[t],vec2f(0.001),vec2f(0.999));
+  let su=clamp(i.uv+oS*offs[t],vec2f(0.001),vec2f(0.999));
   let dS=textureLoad(dT,clamp(vec2i(su*vp),vec2i(0),mx),0);
   let zS=select(fp,rzLin(dS,np,fp),dS>1e-6);
   let w=wts[t]*exp(-abs(zS-z0)*iz);
@@ -364,7 +366,7 @@ struct TaaCompOut{@location(0)hist:vec4f,@location(1)out:vec4f};
 @fragment fn fs_taa_composite(i:PostOut)->TaaCompOut{
 let h=evalTaa(i);var col=h.rgb;let isUnlit=h.a<-0.5;let isStrand=h.a>=31.5;
 let indShare=select(select(clamp(h.a,0.0,1.0),clamp(floor(h.a*0.5)/15.0,0.0,1.0),u_frame.postParams.x>0.001),0.35,isStrand);
-if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,hasGi),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi){col+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
+if(!isUnlit&&u_frame.ssaoParams.x>0.5){let sa=textureSampleLevel(aT,sL,i.uv,0.0);let hasGi=u_frame.ssaoParams.z>0.001;let aoF=mix(1.0,clamp(select(sa.r,sa.a,u_frame.ssaoParams.x>1.5),0.0,1.0),u_frame.ssaoParams.y);col*=mix(1.0,aoF,indShare);if(hasGi){col+=max(sa.rgb,vec3f(0.0))*u_frame.ssaoParams.z;}}
 if(u_frame.renderParams.y>0.001){col+=max(textureSampleLevel(bT,sL,i.uv,0.0).rgb,vec3f(0.0))*u_frame.renderParams.y;}
 let v=i.uv*2.0-1.0;let vg=select(clamp(1.0-dot(v,v)*u_frame.renderParams.w,0.72,1.0),1.0,isUnlit);let expS=select(max(u_frame.renderParams.x,0.05),1.0,isUnlit);
 return TaaCompOut(h,vec4f(tonemap(col*expS*vg,(u_frame.modeParams.w>>24u)&3u,i.clip.xy),1.0));}`;

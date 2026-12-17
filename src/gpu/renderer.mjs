@@ -123,7 +123,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     this._lastShadowVer = -1; this._lastShadowSize = 0; this._depthInDv = false;
     this._rttDepth = null; this._rttDepthView = null;
     this._enabledFeatures = [];
-    this._depthRequests = 0; this._hasDepth = false; this._taaReset = true; this._taaIndex = 0;
+    this._depthRequests = 0; this._hasDepth = false; this._lastDepthW = 0; this._lastDepthH = 0; this._taaReset = true; this._taaIndex = 0;
     this._time = this._prevTime = this._inFlight = 0; this._benchmarking = false; this._camera = this._lastPose = this._lastSubmitDone = null;
     this._uncapturedErrors = 0; this._lastUncapturedError = null; this._detachDeviceError = null;
     this._live = { gi: null, vsm: null, rvt: null, planetAtmo: null, oceanIfft: null, shoreMap: null, preSkin: null, selection: null, ext: new Map() };
@@ -198,12 +198,14 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   get localShadowCount() { return this._localShadows; }
   get drsScale() { return this._drsScale; }
   getDrsScale() { return this._drsScale; }
-  setDrsScale(scale) {
+  setDrsScale(scale, _internal = false) {
     const next = Number.isFinite(Number(scale)) ? clamp(Number(scale), 0.5, 1.0) : 1.0;
+    if (!_internal && this._ext) this._ext._taauOwnsDrs = false;
     if (Math.abs(next - this._drsScale) < 1e-4) return this._drsScale;
     this._drsScale = next;
     this._taaReset = true;
     this._hasDepth = false;
+    this._lastDepthW = this._lastDepthH = 0;
     if (next < 0.999) this._ensureOptionalTargets(true);
     return this._drsScale;
   }
@@ -622,6 +624,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   _freeTargets() {
     destroyAll(Object.values(this._rt)); this._rt = {};
     this._rttDepth?.destroy(); this._rttDepth = this._rttDepthView = null;
+    this._lastDepthW = this._lastDepthH = 0;
   }
 
   _writePost() {
@@ -856,8 +859,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       if (w.cullDirty) { this._culler.syncBatches(lists.main, w.instances.buffer); w.cullDirty = false; }
       const cConsts = pipes.traits >= 0 ? traitConstants(pipes.traits) : null;
       if (this._culler.batches.length > 0 && this._culler.warmAndReady(direct, cConsts, pipes.traits, !wantZPrepass)) {
-        const prevDepthView = this._hasDepth ? this.getResolvedDepthView() : null;
-        this._culler.dispatch(enc, this._frustum, this._prevViewProj ?? this._steadyViewProj, prevDepthView, Boolean(prevDepthView), this.width, this.height, this._fF[63], this._fF[55], this._tsWrites('cull'), activeMask);
+        // Pass-1 Hi-Z requires Pass-2 rescue (!msaa + 1x depth); otherwise run frustum-only so revealed instances are never stranded.
+        const canPass2 = !msaa && !useDirectRtt && Boolean(rt.dDepthV ?? rt.dv);
+        const prevDepthView = canPass2 && this._hasDepth ? this.getResolvedDepthView() : null;
+        const prevW = this._lastDepthW > 0 ? Math.min(this._lastDepthW, this.width) : this.width;
+        const prevH = this._lastDepthH > 0 ? Math.min(this._lastDepthH, this.height) : this.height;
+        this._culler.dispatch(enc, this._frustum, this._prevViewProj ?? this._steadyViewProj, prevDepthView, Boolean(prevDepthView), prevW, prevH, this._fF[63], this._fF[55], this._tsWrites('cull'), activeMask);
         useGpuCull = true;
       }
     }
@@ -964,6 +971,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
             calls += opsMod.finishDirectPathOp(this, { enc, ctx, swapView, activeVis, visCtx, wantCullPass2, keepDepth, hasDirectPostOpq, worldDepth, msaa, viewport, drawCulledMain });
           } else if (!this._aside && keepDepth && !msaa) {
             this._hasDepth = !viewport;
+            if (!viewport) { this._lastDepthW = this.width; this._lastDepthH = this.height; }
           }
         } finally {
           this._currentSwapView = null;

@@ -16,7 +16,54 @@ function obbAxisBounds(obb, axisIdx) {
   return [obb.center[axisIdx] - half, obb.center[axisIdx] + half];
 }
 
-// Segment vs horizontally-expanded OBB with vertical capsule range check
+function distSqPointToRect2D(px, pz, hx, hz) {
+  const dx = Math.abs(px) - hx;
+  const dz = Math.abs(pz) - hz;
+  const cx = dx > 0 ? dx : 0;
+  const cz = dz > 0 ? dz : 0;
+  return cx * cx + cz * cz;
+}
+
+function distSqPointToSegment2D(px, pz, ax, az, bx, bz) {
+  const abx = bx - ax, abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  let t = 0;
+  if (lenSq > 1e-18) {
+    t = ((px - ax) * abx + (pz - az) * abz) / lenSq;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+  }
+  const dx = px - (ax + abx * t);
+  const dz = pz - (az + abz * t);
+  return dx * dx + dz * dz;
+}
+
+function segmentIntersectsRect2D(ax, az, bx, bz, hx, hz) {
+  let tMin = 0, tMax = 1;
+  const dx = bx - ax;
+  if (Math.abs(dx) < 1e-12) {
+    if (Math.abs(ax) > hx) return false;
+  } else {
+    let t0 = (-hx - ax) / dx, t1 = (hx - ax) / dx;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    if (t0 > tMin) tMin = t0;
+    if (t1 < tMax) tMax = t1;
+    if (tMin > tMax) return false;
+  }
+  const dz = bz - az;
+  if (Math.abs(dz) < 1e-12) {
+    if (Math.abs(az) > hz) return false;
+  } else {
+    let t0 = (-hz - az) / dz, t1 = (hz - az) / dz;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    if (t0 > tMin) tMin = t0;
+    if (t1 < tMax) tMax = t1;
+    if (tMin > tMax) return false;
+  }
+  return true;
+}
+
+// Segment vs rounded horizontal OBB (exact 2D capsule distance) with vertical capsule range check
 function segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, radius, capsuleHeight) {
   const minX = x0 < x1 ? x0 : x1;
   const maxX = x0 > x1 ? x0 : x1;
@@ -31,7 +78,27 @@ function segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, radius, capsuleHeight) 
     return false;
   }
   const obb = ob.obb;
-  // Transform segment endpoints into OBB local frame and run exact 3D slab test against expanded box
+  // Upright OBB: exact 2D segment-to-oriented-rectangle Euclidean distance <= radius (matches pointBlockedByObs)
+  if (Math.abs(obb.axes[1][1]) >= 0.9999) {
+    const a0x = obb.axes[0][0], a0z = obb.axes[0][2];
+    const a2x = obb.axes[2][0], a2z = obb.axes[2][2];
+    const hx = obb.halfExtents[0], hz = obb.halfExtents[2];
+    const r0x = x0 - obb.center[0], r0z = z0 - obb.center[2];
+    const r1x = x1 - obb.center[0], r1z = z1 - obb.center[2];
+    const lx0 = r0x * a0x + r0z * a0z, lz0 = r0x * a2x + r0z * a2z;
+    const lx1 = r1x * a0x + r1z * a0z, lz1 = r1x * a2x + r1z * a2z;
+    if (segmentIntersectsRect2D(lx0, lz0, lx1, lz1, hx, hz)) return true;
+    const lim = Math.max(0, radius - 1e-6);
+    const limSq = lim * lim;
+    if (distSqPointToRect2D(lx0, lz0, hx, hz) < limSq) return true;
+    if (distSqPointToRect2D(lx1, lz1, hx, hz) < limSq) return true;
+    if (distSqPointToSegment2D(-hx, -hz, lx0, lz0, lx1, lz1) < limSq) return true;
+    if (distSqPointToSegment2D(hx, -hz, lx0, lz0, lx1, lz1) < limSq) return true;
+    if (distSqPointToSegment2D(-hx, hz, lx0, lz0, lx1, lz1) < limSq) return true;
+    if (distSqPointToSegment2D(hx, hz, lx0, lz0, lx1, lz1) < limSq) return true;
+    return false;
+  }
+  // Tilted OBB: 3D slab quick-reject, then golden-section minimization of horizontal pin clearance
   const p0x = x0 - obb.center[0], p0y = (y0 + capsuleHeight * 0.5) - obb.center[1], p0z = z0 - obb.center[2];
   const p1x = x1 - obb.center[0], p1y = (y1 + capsuleHeight * 0.5) - obb.center[1], p1z = z1 - obb.center[2];
   let tMin = 0, tMax = 1;
@@ -54,7 +121,32 @@ function segmentHitsObstacle(x0, y0, z0, x1, y1, z1, ob, radius, capsuleHeight) 
       if (tMin > tMax) return false;
     }
   }
-  return true;
+  const evalAt = (t) => testObbPinClearance(
+    obb,
+    [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + capsuleHeight * 0.5, z0 + (z1 - z0) * t],
+    radius,
+    { horizontalOnly: true },
+  );
+  if (evalAt(tMin).violated || evalAt(tMax).violated) return true;
+  let a = tMin, b = tMax;
+  const invPhi = 0.6180339887498949;
+  let c = b - (b - a) * invPhi, d = a + (b - a) * invPhi;
+  let fc = evalAt(c), fd = evalAt(d);
+  if (fc.violated || fd.violated) return true;
+  for (let iter = 0; iter < 14; iter++) {
+    if (fc.distance < fd.distance) {
+      b = d; d = c; fd = fc;
+      c = b - (b - a) * invPhi;
+      fc = evalAt(c);
+      if (fc.violated) return true;
+    } else {
+      a = c; c = d; fc = fd;
+      d = a + (b - a) * invPhi;
+      fd = evalAt(d);
+      if (fd.violated) return true;
+    }
+  }
+  return evalAt((a + b) * 0.5).violated;
 }
 
 function normalizeWalkableBox(box, idx) {
@@ -159,7 +251,7 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     for (const endSign of [-1, 1]) {
       const deckEndX = obb.center[0] + fwdXZ[0] * (endSign * Math.max(0, halfHorizL - 0.02));
       const deckEndZ = obb.center[2] + fwdXZ[1] * (endSign * Math.max(0, halfHorizL - 0.02));
-      const deckY = obbTopYAt(obb, deckEndX, deckEndZ) ?? wb.topY;
+      const deckY = sampleWalkableBoxTopY(deckEndX, deckEndZ, wb, 0) ?? wb.topY;
 
       const ex = obb.center[0] + fwdXZ[0] * (endSign * (halfHorizL + gridStep * 0.5));
       const ez = obb.center[2] + fwdXZ[1] * (endSign * (halfHorizL + gridStep * 0.5));
@@ -183,6 +275,17 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   const maxX = bounds ? bounds.max[0] : Math.max(sX0, gX0) + pad;
   const minZ = bounds ? bounds.min[2] : Math.min(sZ0, gZ0) - pad;
   const maxZ = bounds ? bounds.max[2] : Math.max(sZ0, gZ0) + pad;
+  if (bounds) {
+    if (![minX, maxX, minZ, maxZ].every(Number.isFinite) || minX > maxX || minZ > maxZ) {
+      throw new RangeError('checkReachability: bounds must have finite min <= max');
+    }
+    if (sX0 < minX || sX0 > maxX || sZ0 < minZ || sZ0 > maxZ) {
+      throw new RangeError(`checkReachability: start [${sX0}, ${sZ0}] lies outside bounds ([${minX}, ${minZ}]..[${maxX}, ${maxZ}])`);
+    }
+    if (gX0 < minX || gX0 > maxX || gZ0 < minZ || gZ0 > maxZ) {
+      throw new RangeError(`checkReachability: goal [${gX0}, ${gZ0}] lies outside bounds ([${minX}, ${minZ}]..[${maxX}, ${maxZ}])`);
+    }
+  }
 
   const toGrid = (x, z) => [Math.round((x - minX) / gridStep), Math.round((z - minZ) / gridStep)];
   const toWorldXZ = (gx, gz) => [minX + gx * gridStep, minZ + gz * gridStep];
@@ -355,9 +458,12 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     };
   }
 
-  // Seed surface cache for start and goal grid cells
-  surfaceCache.set(sz * cols + sx, startSurfs);
-  if (gxGoal >= 0 && gxGoal < cols && gzGoal >= 0 && gzGoal < rows) {
+  // Seed surface cache for start and goal grid cells (only when inside grid bounds)
+  const nodeWorldXZ = (gx, gz) => (gx === sx && gz === sz ? [sX0, sZ0] : toWorldXZ(gx, gz));
+  if (sx >= 0 && sx < cols && sz >= 0 && sz < rows) {
+    surfaceCache.set(sz * cols + sx, startSurfs);
+  }
+  if (gxGoal >= 0 && gxGoal < cols && gzGoal >= 0 && gzGoal < rows && (gxGoal !== sx || gzGoal !== sz)) {
     surfaceCache.set(gzGoal * cols + gxGoal, goalSurfs);
   }
 
@@ -365,8 +471,10 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   const canStep = (ax, az, aY, bx, bz, layer) => {
     const bSurf = surfaceOnLayer(bx, bz, layer);
     if (!bSurf) return null;
-    const stepDist = (ax !== bx && az !== bz ? Math.SQRT2 : 1) * gridStep;
-    return canTraverse(minX + ax * gridStep, aY, minZ + az * gridStep, layer, minX + bx * gridStep, bSurf.y, minZ + bz * gridStep, layer, stepDist)
+    const [axW, azW] = nodeWorldXZ(ax, az);
+    const [bxW, bzW] = nodeWorldXZ(bx, bz);
+    const stepDist = Math.hypot(bxW - axW, bzW - azW);
+    return canTraverse(axW, aY, azW, layer, bxW, bSurf.y, bzW, layer, stepDist)
       ? bSurf : null;
   };
 
@@ -522,7 +630,8 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
   }
 
   let explored = 0;
-  let reachedKey = null;
+  let reachedParentKey = null;
+  let reachedGoalSurf = null;
 
   const relax = (nx, nz, layer, ny, tentativeG, parentKey, fromDx, fromDz, fromLayer, nonFlat) => {
     const nKey = stateKey(nx, nz, layer);
@@ -543,22 +652,17 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     explored++;
 
     const currY = elevMap.get(curr.key);
-    const [currWX, currWZ] = toWorldXZ(curr.gx, curr.gz);
+    const [currWX, currWZ] = nodeWorldXZ(curr.gx, curr.gz);
     if (Math.abs(curr.gx - gxGoal) <= 1 && Math.abs(curr.gz - gzGoal) <= 1) {
-      const [goalWX, goalWZ] = toWorldXZ(gxGoal, gzGoal);
-      const distToGoal = Math.hypot(goalWX - currWX, goalWZ - currWZ);
+      const distToExactGoal = Math.hypot(gX0 - currWX, gZ0 - currWZ);
       for (const gs of goalSurfs) {
-        if (canTraverse(currWX, currY, currWZ, curr.layer, goalWX, gs.y, goalWZ, gs.layer, distToGoal)) {
-          const gk = stateKey(gxGoal, gzGoal, gs.layer);
-          if (curr.key !== gk) {
-            cameFrom.set(gk, curr.key);
-            elevMap.set(gk, gs.y);
-          }
-          reachedKey = gk;
+        if (canTraverse(currWX, currY, currWZ, curr.layer, gX0, gs.y, gZ0, gs.layer, distToExactGoal)) {
+          reachedParentKey = curr.key;
+          reachedGoalSurf = gs;
           break;
         }
       }
-      if (reachedKey !== null) break;
+      if (reachedGoalSurf !== null) break;
     }
 
     const currG = gScore.get(curr.key);
@@ -580,8 +684,8 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
         const nx = curr.gx + dx, nz = curr.gz + dz;
         const nextSurfs = getCellSurfaces(nx, nz);
         if (nextSurfs.length === 0) continue;
-        const stepDist = dirs[d][2] * gridStep;
         const wx = minX + nx * gridStep, wz = minZ + nz * gridStep;
+        const stepDist = Math.hypot(wx - currWX, wz - currWZ);
         for (let si = 0; si < nextSurfs.length; si++) {
           const surf = nextSurfs[si];
           if (surf.layer === curr.layer) continue;
@@ -593,7 +697,7 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
     }
   }
 
-  if (reachedKey === null) {
+  if (reachedGoalSurf === null) {
     return {
       reachable: false,
       path: [],
@@ -608,7 +712,7 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
 
   // Reconstruct 3D path (interpolating grid cells along straight/diagonal JPS jumps) & exact telemetry
   const keyChain = [];
-  let k = reachedKey;
+  let k = reachedParentKey;
   while (k !== undefined) {
     const cellIdx = Math.floor(k / layerCount);
     const layer = k - cellIdx * layerCount;
@@ -631,15 +735,23 @@ export function checkReachability(startXZ, goalXZ, opts = {}) {
         for (let s = 1; s < stepCount; s++) {
           const ix = prev.gx + sdx * s;
           const iz = prev.gz + sdz * s;
-          const [wx, wz] = toWorldXZ(ix, iz);
+          const [wx, wz] = nodeWorldXZ(ix, iz);
           const surf = surfaceOnLayer(ix, iz, node.layer);
           const iy = surf ? surf.y : prev.y + ((node.y - prev.y) * s) / stepCount;
           path.push([wx, iy, wz]);
         }
       }
     }
-    const [wx, wz] = toWorldXZ(node.gx, node.gz);
+    const [wx, wz] = nodeWorldXZ(node.gx, node.gz);
     path.push([wx, node.y, wz]);
+  }
+  const lastPt = path[path.length - 1];
+  if (!lastPt || Math.hypot(gX0 - lastPt[0], gZ0 - lastPt[2]) > 1e-6) {
+    path.push([gX0, reachedGoalSurf.y, gZ0]);
+  } else {
+    lastPt[0] = gX0;
+    lastPt[1] = reachedGoalSurf.y;
+    lastPt[2] = gZ0;
   }
 
   let pathLength = 0;

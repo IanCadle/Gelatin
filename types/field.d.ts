@@ -249,7 +249,7 @@ export interface CompiledVertexField {
   hasControlFlow: boolean;
   displacementSpace: DisplacementSpace;
   maxDisplacement: number;
-  maxDisplacementSource: 'explicit' | 'interval' | 'zero' | 'fallback';
+  maxDisplacementSource: 'explicit' | 'interval-arithmetic' | 'interval' | 'zero' | 'unbounded-fallback' | 'fallback';
   autoDerivedNormal: boolean;
   usesAnalyticalAd: boolean;
   usesTime: boolean;
@@ -533,6 +533,8 @@ export interface Std140FieldLayout {
   size: number;
   align: number;
   components: number;
+  width?: number;
+  defaultValue?: number | number[] | boolean;
 }
 
 export interface FieldUniformLayoutStd140 {
@@ -630,7 +632,7 @@ export interface MaterialFieldGraph {
   hasControlFlow?: boolean;
   displacementSpace?: DisplacementSpace;
   maxDisplacement?: number;
-  maxDisplacementSource?: 'explicit' | 'interval' | 'zero' | 'fallback';
+  maxDisplacementSource?: 'explicit' | 'interval-arithmetic' | 'interval' | 'zero' | 'unbounded-fallback' | 'fallback';
   autoDerivedNormal?: boolean;
   usesAnalyticalAd?: boolean;
   evalVertexCpu?: (inputs?: VertexEvalInputs) => VertexEvalResult;

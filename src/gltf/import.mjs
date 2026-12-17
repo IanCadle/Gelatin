@@ -38,7 +38,7 @@ const SUPPORTED_EXTENSIONS = Object.freeze([
   'KHR_texture_transform',
 ]);
 
-const LOAD_OPTIONS = new Set(['buffers', 'baseUrl', 'computeDerivatives', 'environment', 'ktx2Transcoder', 'dracoDecoder', 'ignoreUnsupportedExtensions', 'maxDecodedBytes']);
+const LOAD_OPTIONS = new Set(['buffers', 'baseUrl', 'computeDerivatives', 'environment', 'ktx2Transcoder', 'dracoDecoder', 'ignoreUnsupportedExtensions', 'maxDecodedBytes', 'allowFileUris', 'maxExternalBytes']);
 
 const SUPPORTED_EXT_SET = new Set(SUPPORTED_EXTENSIONS);
 
@@ -1031,17 +1031,49 @@ function buildAsset(json, binBuffers, opts, preloaded = {}) {
         const times = reader.readFloat32(sampler.input, ['SCALAR'], `${where} input`);
         const values = reader.readFloat32(sampler.output, ['SCALAR', 'VEC2', 'VEC3', 'VEC4'], `${where} output`);
         const interpolation = String(sampler.interpolation ?? 'LINEAR').toUpperCase();
+        const validInterp = interpolation === 'LINEAR' || interpolation === 'STEP' || interpolation === 'CUBICSPLINE';
         const keys = times.length * (interpolation === 'CUBICSPLINE' ? 3 : 1);
-        const stride = keys > 0 ? Math.max(1, Math.round(values.length / keys)) : 1;
-        const segments = pointer.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
-        pointerTracks.push({ pointer, segments, path: 'pointer', interpolation, times, values, stride });
-        // Also promote standard /nodes/<idx>/(translation|rotation|scale|weights) pointers to playable tracks.
-        if (segments.length === 3 && segments[0] === 'nodes' && ['translation', 'rotation', 'scale', 'weights'].includes(segments[2])) {
-          const pNode = nodes[Number(segments[1])];
-          if (pNode) {
-            tracks.push({ target: pNode.name, targetNode: pNode.index, path: segments[2], interpolation, times, values });
+        let pointerErr = null;
+        if (!validInterp) {
+          pointerErr = `unsupported interpolation "${interpolation}"`;
+        } else if ((keys === 0 && values.length !== 0) || (keys > 0 && (values.length === 0 || values.length % keys !== 0))) {
+          pointerErr = `${values.length} output values is not an exact multiple of ${keys} keyframe slots`;
+        } else {
+          for (let k = 0; k < times.length; k++) {
+            if (!Number.isFinite(times[k]) || (k > 0 && times[k] < times[k - 1])) {
+              pointerErr = `non-finite or decreasing time (${times[k]}) at keyframe ${k}`;
+              break;
+            }
+          }
+          if (!pointerErr) {
+            for (let k = 0; k < values.length; k++) {
+              if (!Number.isFinite(values[k])) {
+                pointerErr = `non-finite value (${values[k]}) at index ${k}`;
+                break;
+              }
+            }
           }
         }
+        if (pointerErr) {
+          warnOnce(`anim_ptr_${ai}_${ci}`, `Skipping ${where} (KHR_animation_pointer "${pointer}"): ${pointerErr}.`);
+          return;
+        }
+        const stride = keys > 0 ? values.length / keys : 1;
+        const segments = pointer.split('/').slice(1).map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+        // Also promote standard /nodes/<idx>/(translation|rotation|scale|weights) pointers to playable tracks.
+        if (segments.length === 3 && segments[0] === 'nodes' && ['translation', 'rotation', 'scale', 'weights'].includes(segments[2])) {
+          const targetPath = segments[2];
+          const expectedStride = targetPath === 'rotation' ? 4 : targetPath === 'weights' ? null : 3;
+          if (expectedStride !== null && keys > 0 && stride !== expectedStride) {
+            warnOnce(`anim_ptr_${ai}_${ci}`, `Skipping ${where} (KHR_animation_pointer "${pointer}"): expected stride ${expectedStride} for "${targetPath}", got ${stride}.`);
+            return;
+          }
+          const pNode = nodes[Number(segments[1])];
+          if (pNode) {
+            tracks.push({ target: pNode.name, targetNode: pNode.index, path: targetPath, interpolation, times, values });
+          }
+        }
+        pointerTracks.push({ pointer, segments, path: 'pointer', interpolation, times, values, stride });
         return;
       }
       const node = nodes[ch.target?.node];
@@ -1401,7 +1433,25 @@ function ktx2NeedsAsync(ktx2, opts) {
   return Boolean((ktx2.needsTranscoder || ktx2.compressed) && typeof opts.ktx2Transcoder === 'function');
 }
 
-function gltfNeedsAsyncDecode(json, assetOrNull, opts) {
+function hasExternalGltfUris(json, binChunks, opts) {
+  const glBuffers = json?.buffers ?? [];
+  for (let i = 0; i < glBuffers.length; i++) {
+    if (binChunks?.[i] != null || opts?.buffers?.[i]) continue;
+    const b = glBuffers[i];
+    if (!b || typeof b.uri !== 'string' || b.uri.startsWith('data:')) continue;
+    if (b.extensions?.KHR_meshopt_compression?.fallback || b.extensions?.EXT_meshopt_compression?.fallback) continue;
+    return true;
+  }
+  for (const img of (json?.images ?? [])) {
+    if (img && img.bufferView === undefined && typeof img.uri === 'string' && !img.uri.startsWith('data:')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function gltfNeedsAsyncDecode(json, assetOrNull, opts, binChunks = null) {
+  if ((opts?.baseUrl != null || opts?.allowFileUris) && hasExternalGltfUris(json, binChunks, opts)) return true;
   if (typeof opts.dracoDecoder === 'function') {
     for (const m of (json.meshes ?? [])) {
       for (const p of (m.primitives ?? [])) {
@@ -1449,7 +1499,7 @@ function finishKtx2Images(asset) {
     }
   }
   if (dropped.length > 0) {
-    const msg = `${dropped.length} KTX2 image(s) have no decoded pixels or GPU compressed blocks: ${dropped.slice(0, 3).join(', ')}${dropped.length > 3 ? ', ...' : ''}. Load with \`await loadGLB(file)\`.`;
+    const msg = `${dropped.length} KTX2 image(s) have no decoded pixels or ready GPU compressed blocks (e.g. ZLIB/ZSTD/Basis supercompression requires async decode): ${dropped.slice(0, 3).join(', ')}${dropped.length > 3 ? ', ...' : ''}. Use \`await loadGLB(file)\` or \`await loadGLTF(json)\`.`;
     asset.warnings.push(msg);
     console.warn(`[Gelatin/gltf] ${msg}`);
   }
@@ -1481,7 +1531,7 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
     const bDesc = glBuffers[i];
     if (!bDesc || typeof bDesc.uri !== 'string' || bDesc.uri.startsWith('data:')) continue;
     if (bDesc.extensions?.KHR_meshopt_compression?.fallback || bDesc.extensions?.EXT_meshopt_compression?.fallback) continue;
-    fetchJobs.push(fetchExternalResourceBytes(bDesc.uri, baseUrl).then((fetched) => {
+    fetchJobs.push(fetchExternalResourceBytes(bDesc.uri, baseUrl, opts).then((fetched) => {
       if (fetched) inputBins[i] = fetched.bytes;
     }));
   }
@@ -1490,7 +1540,7 @@ export async function loadGLTF(json, binBuffers = [], opts = {}) {
   for (let i = 0; i < glImages.length; i++) {
     const img = glImages[i];
     if (!img || img.bufferView !== undefined || typeof img.uri !== 'string' || img.uri.startsWith('data:')) continue;
-    fetchJobs.push(fetchExternalResourceBytes(img.uri, baseUrl).then((fetched) => {
+    fetchJobs.push(fetchExternalResourceBytes(img.uri, baseUrl, opts).then((fetched) => {
       if (fetched) preloaded.images.set(i, fetched);
     }, (err) => {
       console.warn(`[Gelatin/gltf] Failed to load external image[${i}] ("${img.uri}"): ${err.message}`);
@@ -1554,7 +1604,7 @@ export function loadGLB(input, opts = {}) {
       return loadGLTF(json, [], opts);
     }
     const { json, binChunks } = extractGLB(bytes);
-    if (gltfNeedsAsyncDecode(json, null, opts)) {
+    if (gltfNeedsAsyncDecode(json, null, opts, binChunks)) {
       return loadGLTF(json, binChunks, opts);
     }
     const asset = buildAsset(json, binChunks, opts);

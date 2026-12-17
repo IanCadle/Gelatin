@@ -135,7 +135,7 @@ export interface CdlodTerrainStats {
 
 export interface CdlodStreamerHooks {
   generateChunk(ctx: { cx: number; cz: number; lod: number; signal?: AbortSignal }): Promise<{ heights: Float32Array; byteLength: number }>;
-  onCommitChunk(record: { cx: number; cz: number; lod: number }, payload: { heights?: Float32Array } | null): void;
+  onCommitChunk(record: { cx: number; cz: number; lod: number; payload?: { heights?: Float32Array } | null }, payload?: { heights?: Float32Array } | null): void;
   onEvictChunk(record: { cx: number; cz: number; lod: number }): void;
 }
 

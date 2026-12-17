@@ -473,8 +473,9 @@ test('#33: gelatin_step_sim refuses oversized bodies/triggers via maxItems and q
     },
   });
   const dtA = performance.now() - t0;
-  assert.equal(resSchema.error?.data?.sandboxCode, 'INVALID_PARAMS', `2000 bodies x 2000 triggers must fail schema maxItems: ${JSON.stringify(resSchema)}`);
-  assert.match(resSchema.error.message, /at most/i);
+  assert.equal(resSchema.result?.isError, true, `2000 bodies x 2000 triggers must fail schema maxItems: ${JSON.stringify(resSchema)}`);
+  assert.equal(resSchema.result?._meta?.sandboxCode, 'INVALID_PARAMS', `2000 bodies x 2000 triggers must fail schema maxItems: ${JSON.stringify(resSchema)}`);
+  assert.match(resSchema.result.structuredContent.error, /at most/i);
   assert.ok(dtA < 1000, `schema refusal must be fast, took ${dtA.toFixed(1)} ms`);
 
   // Case B: 250 bodies x 250 triggers x 1800 ticks (under maxItems: 512, but 112.5M pair-ticks!) -> refused by refuseWork BEFORE building world
@@ -489,8 +490,9 @@ test('#33: gelatin_step_sim refuses oversized bodies/triggers via maxItems and q
     },
   });
   const dtB = performance.now() - t1;
-  assert.equal(resWork.error?.data?.sandboxCode, 'WORK_LIMIT_EXCEEDED', `250 x 250 x 1800 quadratic sim must be refused by refuseWork: ${JSON.stringify(resWork)}`);
-  assert.match(resWork.error.message, /would take about/i);
+  assert.equal(resWork.result?.isError, true, `250 x 250 x 1800 quadratic sim must be refused by refuseWork: ${JSON.stringify(resWork)}`);
+  assert.equal(resWork.result?._meta?.sandboxCode, 'WORK_LIMIT_EXCEEDED', `250 x 250 x 1800 quadratic sim must be refused by refuseWork: ${JSON.stringify(resWork)}`);
+  assert.match(resWork.result.structuredContent.error, /would take about/i);
   assert.ok(dtB < 1000, `refuseWork must reject before building world, took ${dtB.toFixed(1)} ms`);
 
   // Case C: small valid sim still succeeds
@@ -541,7 +543,8 @@ test('#105: MCP PNG write sandbox blocks ../root escape on case-sensitive NTFS d
         arguments: { scene, width: 32, height: 32, outPath: '../root/escaped.png' },
       },
     }, { root: upperRoot });
-    assert.equal(relEscape.error?.data?.sandboxCode, 'PATH_OUTSIDE_SANDBOX', `../root/escaped.png must be rejected: ${JSON.stringify(relEscape)}`);
+    assert.equal(relEscape.result?.isError, true, `../root/escaped.png must be rejected: ${JSON.stringify(relEscape)}`);
+    assert.equal(relEscape.result?._meta?.sandboxCode, 'PATH_OUTSIDE_SANDBOX', `../root/escaped.png must be rejected: ${JSON.stringify(relEscape)}`);
     await assert.rejects(() => fs.access(path.join(lowerSibling, 'escaped.png')));
 
     // Absolute escape to case-differing sibling `<parent>/root/escaped2.png` MUST be blocked
@@ -554,7 +557,8 @@ test('#105: MCP PNG write sandbox blocks ../root escape on case-sensitive NTFS d
         arguments: { scene, width: 32, height: 32, outPath: path.join(lowerSibling, 'escaped2.png') },
       },
     }, { root: upperRoot });
-    assert.equal(absEscape.error?.data?.sandboxCode, 'PATH_OUTSIDE_SANDBOX', `absolute sibling path must be rejected: ${JSON.stringify(absEscape)}`);
+    assert.equal(absEscape.result?.isError, true, `absolute sibling path must be rejected: ${JSON.stringify(absEscape)}`);
+    assert.equal(absEscape.result?._meta?.sandboxCode, 'PATH_OUTSIDE_SANDBOX', `absolute sibling path must be rejected: ${JSON.stringify(absEscape)}`);
     await assert.rejects(() => fs.access(path.join(lowerSibling, 'escaped2.png')));
 
     // Valid write inside `Root` still succeeds

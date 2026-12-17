@@ -766,7 +766,8 @@ export class DecalManager {
           targets: [{
             format: 'rgba16float',
             blend: {
-              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              // fs_decal_overlay emits premultiplied color (colAcc = sum(color * a * (1 - alphaAcc))), so blend with srcFactor 'one'.
+              color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
               alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
             },
           }],
@@ -1048,6 +1049,7 @@ export class LtcAreaLightManager {
     this.uniU32 = new Uint32Array(4);
     this._bgl = null;
     this._pipe = null;
+    this._uploadedOrigin = [0, 0, 0];
     this.setLights(lights);
   }
 
@@ -1061,6 +1063,9 @@ export class LtcAreaLightManager {
       this.lightBuf = this.device.createBuffer({ label: 'ltc-area-lights', size: need, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     }
     if (count > 0) this.device.queue.writeBuffer(this.lightBuf, 0, f32);
+    this._uploadedOrigin[0] = Number(rteOrigin?.[0]) || 0;
+    this._uploadedOrigin[1] = Number(rteOrigin?.[1]) || 0;
+    this._uploadedOrigin[2] = Number(rteOrigin?.[2]) || 0;
     return count;
   }
 
@@ -1102,9 +1107,11 @@ export class LtcAreaLightManager {
 
   encode(encoder, { frameBuf, depthView, opaqueView, targetView, width, height, drsW = width, drsH = height, rteOrigin = null }) {
     if (this.disposed || !this.count || !frameBuf || !depthView || !opaqueView || !targetView) return 0;
-    if (rteOrigin && (rteOrigin[0] || rteOrigin[1] || rteOrigin[2])) {
+    const ox = Number(rteOrigin?.[0]) || 0, oy = Number(rteOrigin?.[1]) || 0, oz = Number(rteOrigin?.[2]) || 0;
+    if (ox !== this._uploadedOrigin[0] || oy !== this._uploadedOrigin[1] || oz !== this._uploadedOrigin[2]) {
       const { f32 } = packAreaLights(this.lights, rteOrigin);
       this.device.queue.writeBuffer(this.lightBuf, 0, f32);
+      this._uploadedOrigin[0] = ox; this._uploadedOrigin[1] = oy; this._uploadedOrigin[2] = oz;
     }
     this._ensurePass();
     this.uniU32[0] = this.count;

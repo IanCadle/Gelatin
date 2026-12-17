@@ -387,6 +387,10 @@ export interface GltfLoadOptions {
   ignoreUnsupportedExtensions?: boolean;
   /** Most memory the decoded model may take. Default: 64 MiB plus 256 times the size of the file's data. */
   maxDecodedBytes?: number;
+  /** Allow loading external `file://` URIs in Node (default `false`; enable only for trusted local assets). */
+  allowFileUris?: boolean;
+  /** Maximum byte size per fetched external buffer or image resource (default 256 MiB). */
+  maxExternalBytes?: number;
 }
 
 export interface GltfExportOptions {

@@ -26,6 +26,14 @@ export function formatCompactResult(result, opts = {}) {
       total: result.diagnostics.length,
     };
 
+    // Multi-line formatted diagnostics require at least 8 lines (wrapper + summary + array + >=1 item + optional truncated).
+    // For tighter maxLines budgets, fall back to compact single-line JSON so the <= maxLines guarantee always holds.
+    if (maxLines < 8) {
+      const compact = { status, summary, diagnostics: result.diagnostics.slice(0, 1).map((d) => ({ sev: d.severity, code: d.code, id: d.semanticId ?? null, msg: d.message, fix: d.fixHint })) };
+      if (result.diagnostics.length > 1) compact.truncated = result.diagnostics.length - 1;
+      return JSON.stringify(compact);
+    }
+
     // Reserve lines for wrapper + summary + optional truncation note; each diagnostic is rendered on 1 compact line
     const needsTruncate = result.diagnostics.length > Math.max(1, maxLines - 6);
     const budget = needsTruncate ? Math.max(1, maxLines - 7) : result.diagnostics.length;

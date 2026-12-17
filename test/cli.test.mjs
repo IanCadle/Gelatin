@@ -112,7 +112,8 @@ test('mcp serves requests until its input ends, and writes inside --root', async
   const answers = said.trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual([status, answers.map((a) => a.id)], [0, [1, 2, 3]]);
   assert.equal(answers[0].result.serverInfo.name, 'gelatin-mcp');
-  assert.equal(answers[2].error.data.sandboxCode, 'PATH_OUTSIDE_SANDBOX');
+  assert.equal(answers[2].result?.isError, true);
+  assert.equal(answers[2].result?._meta?.sandboxCode, 'PATH_OUTSIDE_SANDBOX');
   assert.ok(fs.existsSync(path.join(root, 'a.png')) && !fs.existsSync(path.join(dir, 'b.png')));
   assert.match(errorOf(run('mcp', '--root', 'nowhere')), /nowhere/);
 });

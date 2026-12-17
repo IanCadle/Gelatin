@@ -9,6 +9,8 @@
 //     vacuum outer-shell entry (r0 > R_TOP), Hillaire §4.2 horizon-split Sky-View warp, and adaptive
 //     32 km -> 1,200 km aerial perspective range.
 
+import { warnOnce } from '../core/index.mjs';
+
 export const PLANET_ATMO_DEFAULTS = /* @__PURE__ */ Object.freeze({
   transmittanceSize: [256, 64],
   multiScatSize: [32, 32],
@@ -27,10 +29,13 @@ export const PLANET_ATMO_DEFAULTS = /* @__PURE__ */ Object.freeze({
   ozoneCenterKm: 25.0,
   ozoneHalfWidthKm: 15.0,
   groundAlbedo: [0.18, 0.18, 0.18],
+  sunIlluminance: Object.freeze([1.0, 0.96, 0.90]),
   aerialMinRangeKm: 32.0,
   aerialMaxRangeKm: 1200.0,
   aerialAltSlope: 2.2,
 });
+
+const KNOWN_PLANET_ATMO_KEYS = new Set([...Object.keys(PLANET_ATMO_DEFAULTS), 'ozoneWidthKm']);
 
 // 12 vec4<f32> = 192 bytes (strictly 16-byte aligned std140 PlanetAtmoUniforms)
 export const PLANET_ATMO_UNIFORM_BYTES = 192;
@@ -562,8 +567,7 @@ fn samplePlanetAerialPerspective(
 ) -> vec4<f32> {
   let distKm = max(distMeters * 0.001, 0.0);
   let maxRangeKm = max(u.planetParams.w, 32.0);
-  let wRaw = sqrt(clamp(distKm / maxRangeKm, 0.0, 1.0));
-  let w = clamp((0.5 + wRaw * 31.0) / 32.0, 0.5 / 32.0, 31.5 / 32.0);
+  let w = clamp(sqrt(clamp(distKm / maxRangeKm, 0.0, 1.0)), 0.5 / 32.0, 31.5 / 32.0);
   let ap = textureSampleLevel(aerialTex, lutSamp, vec3<f32>(clamp(screenUv, vec2<f32>(0.0), vec2<f32>(1.0)), w), 0.0);
   // Smooth fade-in over near local fog handoff band (default 0.05..0.25 km)
   let nearFadeKm = max(u.extraParams.y, 0.001);
@@ -817,6 +821,97 @@ export function evaluateTransmittanceCpu(r0Km, mu, params = PLANET_ATMO_DEFAULTS
   return [Math.exp(-tau0), Math.exp(-tau1), Math.exp(-tau2)];
 }
 
+const _cpuMsLutCache = new Map();
+
+function sampleMultiScatterCpu(ri, sMu, p) {
+  const rGround = p.planetRadiusKm;
+  const rTop = p.atmoTopKm;
+  const atmoThick = Math.max(rTop - rGround, 1.0);
+  const key = `${rGround}:${rTop}:${p.rayleighScattering.join(',')}:${p.rayleighScaleHeightKm}:${p.mieScattering}:${p.mieExtinction}:${p.mieScaleHeightKm}:${p.ozoneAbsorption.join(',')}:${p.ozoneCenterKm}:${p.ozoneHalfWidthKm}:${p.groundAlbedo.join(',')}`;
+  const N = 12;
+  let lut = _cpuMsLutCache.get(key);
+  if (!lut) {
+    lut = new Float32Array(N * N * 3);
+    const dirs = 12;
+    const invDirs = 1 / dirs;
+    const isoPhase = 1 / (4 * Math.PI);
+    for (let gy = 0; gy < N; gy++) {
+      const r = rGround + Math.max(0.001, Math.min(0.999, (gy + 0.5) / N)) * atmoThick;
+      for (let gx = 0; gx < N; gx++) {
+        const sunCos = ((gx + 0.5) / N) * 2 - 1;
+        const sDirX = Math.sqrt(Math.max(1 - sunCos * sunCos, 0));
+        let l0 = 0, l1 = 0, l2 = 0, f0 = 0, f1 = 0, f2 = 0;
+        for (let di = 0; di < dirs; di++) {
+          const fi = di + 0.5;
+          const mu = 1 - 2 * fi * invDirs;
+          const sinT = Math.sqrt(Math.max(1 - mu * mu, 0));
+          const phi = fi * 2.39996323;
+          const rdx = Math.cos(phi) * sinT, rdy = mu, rdz = Math.sin(phi) * sinT;
+          const aHit = intersectSphereF64(r, mu, rTop);
+          const gHit = intersectSphereF64(r, mu, rGround);
+          const hitsG = gHit.hit && gHit.t0 > 0;
+          const maxD = hitsG ? gHit.t0 : Math.max(aHit.t1, 0);
+          const ds = maxD / 8;
+          let t0 = 1, t1 = 1, t2 = 1;
+          let lu0 = 0, lu1 = 0, lu2 = 0, fa0 = 0, fa1 = 0, fa2 = 0;
+          for (let s = 0; s < 8; s++) {
+            const dist = (s + 0.5) * ds;
+            const px = rdx * dist, py = r + rdy * dist, pz = rdz * dist;
+            const riS = Math.max(rGround + 0.001, Math.min(rTop, Math.hypot(px, py, pz)));
+            const hS = riS - rGround;
+            const rD = Math.exp(-hS / p.rayleighScaleHeightKm);
+            const mD = Math.exp(-hS / p.mieScaleHeightKm);
+            const sc0 = p.rayleighScattering[0] * rD + p.mieScattering * mD;
+            const sc1 = p.rayleighScattering[1] * rD + p.mieScattering * mD;
+            const sc2 = p.rayleighScattering[2] * rD + p.mieScattering * mD;
+            const ext = mediumExtCpu(hS, p);
+            const st0 = Math.exp(-ext[0] * ds), st1 = Math.exp(-ext[1] * ds), st2 = Math.exp(-ext[2] * ds);
+            const si0 = (1 - st0) / Math.max(ext[0], 1e-5);
+            const si1 = (1 - st1) / Math.max(ext[1], 1e-5);
+            const si2 = (1 - st2) / Math.max(ext[2], 1e-5);
+            const locMu = (px * sDirX + py * sunCos) / riS;
+            const ts = evaluateTransmittanceCpu(riS, locMu, p, 8);
+            lu0 += t0 * sc0 * ts[0] * isoPhase * si0;
+            lu1 += t1 * sc1 * ts[1] * isoPhase * si1;
+            lu2 += t2 * sc2 * ts[2] * isoPhase * si2;
+            fa0 += t0 * sc0 * si0; fa1 += t1 * sc1 * si1; fa2 += t2 * sc2 * si2;
+            t0 *= st0; t1 *= st1; t2 *= st2;
+          }
+          if (hitsG) {
+            const gpx = rdx * maxD, gpy = r + rdy * maxD, gpz = rdz * maxD;
+            const gl = Math.hypot(gpx, gpy, gpz) || 1;
+            const gMu = Math.max(0, (gpx * sDirX + gpy * sunCos) / gl);
+            const gTs = evaluateTransmittanceCpu(rGround + 0.01, gMu, p, 8);
+            lu0 += t0 * p.groundAlbedo[0] * (gMu / Math.PI) * gTs[0] * isoPhase;
+            lu1 += t1 * p.groundAlbedo[1] * (gMu / Math.PI) * gTs[1] * isoPhase;
+            lu2 += t2 * p.groundAlbedo[2] * (gMu / Math.PI) * gTs[2] * isoPhase;
+          }
+          l0 += lu0 * invDirs; l1 += lu1 * invDirs; l2 += lu2 * invDirs;
+          f0 += fa0 * invDirs; f1 += fa1 * invDirs; f2 += fa2 * invDirs;
+        }
+        const o = (gy * N + gx) * 3;
+        lut[o] = Math.max(0, Math.min(16, l0 / Math.max(1 - f0, 0.05)));
+        lut[o + 1] = Math.max(0, Math.min(16, l1 / Math.max(1 - f1, 0.05)));
+        lut[o + 2] = Math.max(0, Math.min(16, l2 / Math.max(1 - f2, 0.05)));
+      }
+    }
+    if (_cpuMsLutCache.size > 16) _cpuMsLutCache.clear();
+    _cpuMsLutCache.set(key, lut);
+  }
+  const u = Math.max(0, Math.min(N - 1.0001, (Math.max(-1, Math.min(1, sMu)) * 0.5 + 0.5) * N - 0.5));
+  const v = Math.max(0, Math.min(N - 1.0001, ((ri - rGround) / atmoThick) * N - 0.5));
+  const x0 = Math.floor(u), y0 = Math.floor(v);
+  const x1 = Math.min(N - 1, x0 + 1), y1 = Math.min(N - 1, y0 + 1);
+  const tx = u - x0, ty = v - y0;
+  const o00 = (y0 * N + x0) * 3, o10 = (y0 * N + x1) * 3, o01 = (y1 * N + x0) * 3, o11 = (y1 * N + x1) * 3;
+  const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+  return [
+    lut[o00] * w00 + lut[o10] * w10 + lut[o01] * w01 + lut[o11] * w11,
+    lut[o00 + 1] * w00 + lut[o10 + 1] * w10 + lut[o01 + 1] * w01 + lut[o11 + 1] * w11,
+    lut[o00 + 2] * w00 + lut[o10 + 2] * w10 + lut[o01 + 2] * w01 + lut[o11 + 2] * w11,
+  ];
+}
+
 /**
  * Float64 CPU reference orbital scattering marcher matching `PLANET_SKYVIEW_WGSL` & `PLANET_AERIAL_WGSL`.
  * Cleanly supports sea level (`0 m`), mountains (`8 km`), Karman line (`100 km`), and `500 km` LEO!
@@ -828,6 +923,8 @@ export function evaluateSkyRayCpu({
   planetUp = [0, 1, 0],
   sunColor = [1, 0.96, 0.9],
   sunPower = 1.0,
+  ambientScale = 0.25,
+  includeMultiScatter = true,
   maxDistKm = Infinity,
   steps = 32,
   params = PLANET_ATMO_DEFAULTS,
@@ -905,10 +1002,11 @@ export function evaluateSkyRayCpu({
     const uLocal = [px / ri, py / ri, pz / ri];
     const sMu = dot3(uLocal, sd);
     const tSun = evaluateTransmittanceCpu(ri, sMu, p, 16);
+    const ms = includeMultiScatter ? sampleMultiScatterCpu(ri, sMu, p) : [0, 0, 0];
 
-    rad0 += tr0 * (rS[0] * rPhase + mS * mPhase) * tSun[0] * sunRad[0] * sInt[0];
-    rad1 += tr1 * (rS[1] * rPhase + mS * mPhase) * tSun[1] * sunRad[1] * sInt[1];
-    rad2 += tr2 * (rS[2] * rPhase + mS * mPhase) * tSun[2] * sunRad[2] * sInt[2];
+    rad0 += tr0 * ((rS[0] * rPhase + mS * mPhase) * tSun[0] + (rS[0] + mS) * ms[0]) * sunRad[0] * sInt[0];
+    rad1 += tr1 * ((rS[1] * rPhase + mS * mPhase) * tSun[1] + (rS[1] + mS) * ms[1]) * sunRad[1] * sInt[1];
+    rad2 += tr2 * ((rS[2] * rPhase + mS * mPhase) * tSun[2] + (rS[2] + mS) * ms[2]) * sunRad[2] * sInt[2];
     tr0 *= sTr[0];
     tr1 *= sTr[1];
     tr2 *= sTr[2];
@@ -922,9 +1020,10 @@ export function evaluateSkyRayCpu({
     const gSunCos = dot3(nG, sd);
     const gTr = evaluateTransmittanceCpu(rGround + 0.01, gSunCos, p, 16);
     const lambert = Math.max(gSunCos, 0) / Math.PI;
-    rad0 += tr0 * (p.groundAlbedo[0] * lambert * gTr[0] * sunRad[0] + p.groundAlbedo[0] * 0.01);
-    rad1 += tr1 * (p.groundAlbedo[1] * lambert * gTr[1] * sunRad[1] + p.groundAlbedo[1] * 0.01);
-    rad2 += tr2 * (p.groundAlbedo[2] * lambert * gTr[2] * sunRad[2] + p.groundAlbedo[2] * 0.01);
+    const ambGain = 0.04 * Math.max(Number.isFinite(ambientScale) ? ambientScale : 0.25, 0.05);
+    rad0 += tr0 * (p.groundAlbedo[0] * lambert * gTr[0] * sunRad[0] + p.groundAlbedo[0] * ambGain);
+    rad1 += tr1 * (p.groundAlbedo[1] * lambert * gTr[1] * sunRad[1] + p.groundAlbedo[1] * ambGain);
+    rad2 += tr2 * (p.groundAlbedo[2] * lambert * gTr[2] * sunRad[2] + p.groundAlbedo[2] * ambGain);
     tr0 = 0; tr1 = 0; tr2 = 0;
   }
 
@@ -946,8 +1045,9 @@ export function evaluateSkyRayCpu({
 export function packPlanetAtmoUniforms(state, out = new Float32Array(PLANET_ATMO_UNIFORM_BYTES >> 2)) {
   const p = { ...PLANET_ATMO_DEFAULTS, ...(state?.params || {}) };
   const sunDir = normalize3(state?.sunDir, [0.4, 0.5, 0.7]);
-  const sunColor = state?.sunColor || [1.0, 0.96, 0.90];
-  const sunPower = Number.isFinite(state?.sunPower) ? state.sunPower : 1.0;
+  const sunColor = state?.sunColor || p.sunIlluminance || [1.0, 0.96, 0.90];
+  const rawSunPower = state?.sunPower ?? state?.sunIntensity;
+  const sunPower = Number.isFinite(rawSunPower) ? rawSunPower : 1.0;
   const ambientScale = Number.isFinite(state?.ambientScale) ? state.ambientScale : 0.25;
   const planetUp = normalize3(state?.planetUp, [0, 1, 0]);
   const rGround = p.planetRadiusKm;
@@ -959,7 +1059,7 @@ export function packPlanetAtmoUniforms(state, out = new Float32Array(PLANET_ATMO
     ? state.aerialMaxRangeKm
     : computeAerialMaxRangeKm(altitudeKm, p);
 
-  const camFwd = normalize3(state?.camFwd, [0, 0, -1]);
+  const camFwd = normalize3(state?.camForward ?? state?.camFwd, [0, 0, -1]);
   const camRight = state?.camRightSpan || state?.camRight || [1, 0, 0];
   const camUp = state?.camUpSpan || state?.camUp || [0, 1, 0];
   const tanHalfFovY = Number.isFinite(state?.tanHalfFovY) ? state.tanHalfFovY : Math.tan(Math.PI / 6);
@@ -1002,11 +1102,28 @@ export function packPlanetAtmoUniforms(state, out = new Float32Array(PLANET_ATMO
 export class PlanetaryAtmosphereSystem {
   constructor(device = null, options = {}) {
     this.device = device;
-    this.params = { ...PLANET_ATMO_DEFAULTS, ...options };
+    const opts = options && typeof options === 'object' ? { ...options } : {};
+    for (const k of Object.keys(opts)) {
+      if (!KNOWN_PLANET_ATMO_KEYS.has(k)) {
+        warnOnce(`PlanetaryAtmosphereSystem: unknown option "${k}" ignored.`);
+      }
+    }
+    if (opts.ozoneWidthKm !== undefined) {
+      warnOnce('PlanetaryAtmosphereSystem: "ozoneWidthKm" is deprecated; use "ozoneHalfWidthKm".');
+      if (opts.ozoneHalfWidthKm === undefined) opts.ozoneHalfWidthKm = opts.ozoneWidthKm;
+    }
+    this.params = { ...PLANET_ATMO_DEFAULTS, ...opts };
+    if (opts.sunIlluminance !== undefined) {
+      const si = Array.isArray(opts.sunIlluminance) || ArrayBuffer.isView(opts.sunIlluminance)
+        ? [Number(opts.sunIlluminance[0]) || 0, Number(opts.sunIlluminance[1]) || 0, Number(opts.sunIlluminance[2]) || 0]
+        : [Number(opts.sunIlluminance) || 1, Number(opts.sunIlluminance) || 1, Number(opts.sunIlluminance) || 1];
+      this.params.sunIlluminance = si;
+    }
     this.disposed = false;
     this.staticLutsDirty = true;
     this.skyViewDirty = true;
     this.aerialDirty = true;
+    this._uniformDirty = true;
     this.lastSkyKey = '';
     this.lastAerialKey = '';
     this.uniformData = new Float32Array(PLANET_ATMO_UNIFORM_BYTES >> 2);
@@ -1017,7 +1134,7 @@ export class PlanetaryAtmosphereSystem {
         atmoTopKm: this.params.atmoTopKm,
       }),
       sunDir: [0.4, 0.5, 0.7],
-      sunColor: [1.0, 0.96, 0.9],
+      sunColor: [...(this.params.sunIlluminance ?? [1.0, 0.96, 0.9])],
       sunPower: 1.0,
       ambientScale: 0.25,
       camFwd: [0, 0, -1],
@@ -1152,30 +1269,36 @@ export class PlanetaryAtmosphereSystem {
 
     const sunDir = normalize3(opts.sunDir ?? this.frameState.sunDir, [0.4, 0.5, 0.7]);
     const sunColor = opts.sunColor ?? this.frameState.sunColor;
-    const sunPower = opts.sunPower ?? this.frameState.sunPower;
+    const rawPower = opts.sunPower ?? opts.sunIntensity;
+    const sunPower = Number.isFinite(rawPower) ? Number(rawPower) : this.frameState.sunPower;
     const ambientScale = opts.ambientScale ?? this.frameState.ambientScale;
-    const camFwd = normalize3(opts.camFwd ?? this.frameState.camFwd, [0, 0, -1]);
+    const camFwd = normalize3(opts.camForward ?? opts.camFwd ?? this.frameState.camFwd, [0, 0, -1]);
     const camRightSpan = opts.camRightSpan ?? opts.camRight ?? this.frameState.camRightSpan;
     const camUpSpan = opts.camUpSpan ?? opts.camUp ?? this.frameState.camUpSpan;
+    const aerialMaxRangeKm = Number.isFinite(opts.aerialMaxRangeKm) ? Math.max(1.0, Number(opts.aerialMaxRangeKm)) : pf.aerialMaxRangeKm;
+    const tanHalfFovY = opts.tanHalfFovY ?? this.frameState.tanHalfFovY;
 
     this.frameState = {
       ...pf,
+      aerialMaxRangeKm,
       sunDir,
       sunColor,
       sunPower,
       ambientScale,
       camFwd,
+      camForward: camFwd,
       camRightSpan,
       camUpSpan,
-      tanHalfFovY: opts.tanHalfFovY ?? this.frameState.tanHalfFovY,
+      tanHalfFovY,
       nearKm: opts.nearKm ?? this.frameState.nearKm,
-      farKm: opts.farKm ?? pf.aerialMaxRangeKm,
+      farKm: opts.farKm ?? aerialMaxRangeKm,
       sunDiskIntensity: opts.sunDiskIntensity ?? this.frameState.sunDiskIntensity,
       aerialNearFadeKm: opts.aerialNearFadeKm ?? this.frameState.aerialNearFadeKm,
       params: this.params,
     };
 
     packPlanetAtmoUniforms(this.frameState, this.uniformData);
+    this._uniformDirty = true;
 
     const skyKey = [
       sunDir[0].toFixed(4), sunDir[1].toFixed(4), sunDir[2].toFixed(4),
@@ -1191,8 +1314,10 @@ export class PlanetaryAtmosphereSystem {
     const aerialKey = [
       skyKey,
       camFwd[0].toFixed(3), camFwd[1].toFixed(3), camFwd[2].toFixed(3),
-      Number(camRightSpan[0]).toFixed(3), Number(camUpSpan[1]).toFixed(3),
-      pf.aerialMaxRangeKm.toFixed(2),
+      Number(camRightSpan[0]).toFixed(3), Number(camRightSpan[1]).toFixed(3), Number(camRightSpan[2]).toFixed(3),
+      Number(camUpSpan[0]).toFixed(3), Number(camUpSpan[1]).toFixed(3), Number(camUpSpan[2]).toFixed(3),
+      Number(tanHalfFovY).toFixed(4),
+      aerialMaxRangeKm.toFixed(2),
     ].join('|');
     if (aerialKey !== this.lastAerialKey) {
       this.lastAerialKey = aerialKey;
@@ -1204,6 +1329,7 @@ export class PlanetaryAtmosphereSystem {
 
   /**
    * Encode compute LUT passes onto `encoder` only when needed.
+   * Always uploads updated camera-basis uniforms to `uniformBuf` even when LUTs stay cached.
    * Returns `{ transmittance, multiScat, skyView, aerial }` boolean dispatch flags.
    */
   encodeLutPasses(encoder, { forceStatic = false, includeAerial = true } = {}) {
@@ -1213,11 +1339,12 @@ export class PlanetaryAtmosphereSystem {
     const doStatic = forceStatic || this.staticLutsDirty;
     const doSky = doStatic || this.skyViewDirty;
     const doAerial = includeAerial && (doStatic || this.aerialDirty);
-    if (!doStatic && !doSky && !doAerial) return ran;
 
-    if (this.device && this.uniformBuf) {
+    if (this.device && this.uniformBuf && (this._uniformDirty || doStatic || doSky || doAerial)) {
       this.device.queue.writeBuffer(this.uniformBuf, 0, this.uniformData);
+      this._uniformDirty = false;
     }
+    if (!doStatic && !doSky && !doAerial) return ran;
 
     if (encoder && this.device) {
       const pass = encoder.beginComputePass({ label: 'planet-atmo-luts' });
@@ -1278,6 +1405,12 @@ export class PlanetaryAtmosphereSystem {
       horizonCos: this.frameState.horizonCos,
       inVacuum: this.frameState.inVacuum,
       aerialMaxRangeKm: this.frameState.aerialMaxRangeKm,
+      staticLutsReady: !this.staticLutsDirty,
+      skyViewDirty: this.skyViewDirty,
+      aerialDirty: this.aerialDirty,
+      staticBakeCount: this.dispatchCounts.transmittance,
+      skyViewBakeCount: this.dispatchCounts.skyView,
+      aerialBakeCount: this.dispatchCounts.aerial,
       dispatchCounts: { ...this.dispatchCounts },
       disposed: this.disposed,
     };

@@ -131,6 +131,13 @@ function shapeProblem(scene) {
   if (scene.materials !== undefined && !Array.isArray(scene.materials)) {
     return problem('INVALID_SCENE_SHAPE', null, 'Scene "materials" must be an array', 'Use materials: [{ id, color, ... }] and refer to them by materialIndex');
   }
+  if (scene.scatterLayers !== undefined && !Array.isArray(scene.scatterLayers)) {
+    return problem('INVALID_SCENE_SHAPE', null, 'Scene "scatterLayers" must be an array', 'Use scatterLayers: [{ id, mesh, records, ... }]');
+  }
+  const rawConstraints = scene.constraints ?? scene.layout?.constraints;
+  if (rawConstraints !== undefined && !Array.isArray(rawConstraints)) {
+    return problem('INVALID_SCENE_SHAPE', null, 'Scene "constraints" must be an array', 'Use constraints: [{ kind, subject, ... }]');
+  }
   return list?.length || scene.scatterLayers?.length ? null : problem('EMPTY_SCENE', null, 'Scene has no objects', 'Add at least one object with scene.add(id, mesh, material)');
 }
 
@@ -222,7 +229,10 @@ function viewOfScene(input, context, lint) {
 
     const placed = readTransform(raw, `Object "${id}"`, id, sourceTag, lint);
     const { pos, matrix } = placed ?? normalizeTransform();
-    const localBounds = raw.bounds ?? mesh?.bounds ?? (isDrawable(found) ? computeBounds(mesh.positions) : boxBounds(raw.size));
+    const validRawBounds = readBounds(raw.bounds, id, sourceTag, lint);
+    const fallbackSize = readSize(raw.size, id, sourceTag, lint);
+    const meshBounds = isValidBounds(mesh?.bounds) ? normalizeBounds(mesh.bounds) : null;
+    const localBounds = validRawBounds ?? meshBounds ?? (isDrawable(found) ? computeBounds(mesh.positions) : boxBounds(fallbackSize));
     const layer = raw.layer ?? layerOf(material);
     objects.push({
       id, mesh, material, layer, sourceTag, matrix, pos, localBounds, source: raw,
@@ -242,7 +252,7 @@ function viewOfScene(input, context, lint) {
     scene,
     solved: false,
     objects,
-    constraints: (scene.constraints ?? scene.layout?.constraints ?? []).filter(isObject),
+    constraints: (Array.isArray(scene.constraints ?? scene.layout?.constraints) ? (scene.constraints ?? scene.layout?.constraints) : []).filter(isObject),
     pins: pins.filter(isObject).map((pin) => ({ ...pin, target: pin.target ?? pin.nodeId ?? pin.id })),
     camera: lint.opts.camera ?? scene.camera,
     sampleHeight: context.env?.sampleHeight ?? scene.sampleHeight,
@@ -261,9 +271,36 @@ function readTransform(raw, name, id, sourceTag, lint) {
   }
 }
 
+function isValidBounds(b) {
+  return isObject(b) && isVec3(b.min) && isVec3(b.max);
+}
+
+function normalizeBounds(b) {
+  if (isVec3(b.center) && isVec3(b.size) && Number.isFinite(b.radius)) return b;
+  const size = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+  const center = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5];
+  return { min: b.min, max: b.max, center, size, radius: Math.hypot(size[0] * 0.5, size[1] * 0.5, size[2] * 0.5) };
+}
+
+function readBounds(b, id, sourceTag, lint) {
+  if (b === undefined || b === null) return null;
+  if (isValidBounds(b)) return normalizeBounds(b);
+  lint.add('error', 'INVALID_SCENE_SHAPE', id, `Object "${id}" has malformed "bounds" (expected { min: [x,y,z], max: [x,y,z] })`, 'Provide finite 3-vectors for bounds.min and bounds.max', sourceTag);
+  return null;
+}
+
+function readSize(size, id, sourceTag, lint) {
+  if (size === undefined || size === null) return [1, 1, 1];
+  if (typeof size === 'number' && Number.isFinite(size)) return [size, size, size];
+  if (isVec3(size)) return size;
+  lint.add('error', 'INVALID_SCENE_SHAPE', id, `Object "${id}" has malformed "size" (expected a number or [w, h, d])`, 'Use a finite number or [width, height, depth]', sourceTag);
+  return [1, 1, 1];
+}
+
 function boxBounds(size = [1, 1, 1]) {
-  const half = size.map((s) => s / 2);
-  return { min: half.map((h) => -h), max: half, center: [0, 0, 0], size: [...size], radius: Math.hypot(...half) };
+  const vec = typeof size === 'number' && Number.isFinite(size) ? [size, size, size] : (isVec3(size) ? size : [1, 1, 1]);
+  const half = vec.map((s) => s / 2);
+  return { min: half.map((h) => -h), max: half, center: [0, 0, 0], size: [...vec], radius: Math.hypot(...half) };
 }
 
 // ---------------------------------------------------------------------------
@@ -558,7 +595,7 @@ function checkPackedScatterGrounding(view, count, bounds, ground, floatThreshold
 /** Returns the layers that can be drawn. */
 function checkScatterLayers({ scene }, ground, lint) {
   const { floatThreshold = 0.08, checkGrounding } = lint.opts;
-  return (scene.scatterLayers ?? []).filter((raw, index) => {
+  return (Array.isArray(scene.scatterLayers) ? scene.scatterLayers : []).filter((raw, index) => {
     const id = String(raw?.id ?? `scatter_${index}`);
     const sourceTag = tagOf(raw?.sourceTag, id, 'scatter');
     const bad = (code, message, fixHint) => {
@@ -642,11 +679,11 @@ function checkMaterials({ scene, solved, objects }, lint) {
     check(o.material, o.id, o.sourceTag, o.layer);
     if (o.fieldGraph !== o.material?.fieldGraph) checkField(o.fieldGraph, o.id, o.sourceTag, lint);
   }
-  for (const layer of (scene.scatterLayers ?? []).filter(isObject)) {
+  for (const layer of (Array.isArray(scene.scatterLayers) ? scene.scatterLayers : []).filter(isObject)) {
     const id = String(layer.id ?? 'scatter');
     check(layer.material ?? findMaterial(scene, layer.materialIndex), id, tagOf(layer.sourceTag, id, 'scatter'));
   }
-  (scene.materials ?? []).forEach((mat, i) => check(mat, String(mat?.id ?? mat?.name ?? `material_${i}`)));
+  (Array.isArray(scene.materials) ? scene.materials : []).forEach((mat, i) => check(mat, String(mat?.id ?? mat?.name ?? `material_${i}`)));
   (Array.isArray(scene.fields) ? scene.fields : []).forEach((field, i) => checkField(field, `field_${i}`, makeSourceTag(`field_${i}`, { kind: 'field' }), lint));
 }
 

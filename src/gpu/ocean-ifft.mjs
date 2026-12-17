@@ -76,11 +76,13 @@ export function jonswapSpectrum(omega, fetch = 100000, windSpeed = 10, depth = 1
 }
 
 /**
- * CPU-synced ocean state sampling preserving exact base swell parity with sampleOceanState() in src/gpu/ocean.mjs,
- * augmented with analytical Jacobian folding foam factor (and optional high-frequency spectral ripple when detailWeight > 0).
+ * CPU analytical Gerstner swell + Jacobian folding foam sampler matching `sampleOceanState()` in
+ * `src/gpu/ocean.mjs` (and fallback Gerstner water; forwards `opts.cameraPos` for distance damping).
+ * Note: for GPU iFFT ocean surfaces (`setOceanIfft`), use `oceanIfft.readbackHeight(x, z)` / `readbackHeights(points)`
+ * to sample the live GPU displacement cascades.
  */
 export function sampleSyncedOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0, opts = {}) {
-  const base = sampleOceanState(x, z, time, windSpeed, waterLevel);
+  const base = sampleOceanState(x, z, time, windSpeed, waterLevel, opts);
   const ws = Math.max(0.15, Math.min(2.2, windSpeed / 8));
   const as = Math.pow(ws, 0.85);
   const ss = 0.7 + 0.3 * ws;
@@ -1189,6 +1191,10 @@ export class OceanIfftSimulation {
     this._waterUniDirty = true;
     this._lastWaterKey = '';
     this._lastCausticKey = '';
+    this._explicitWindSpeed = false;
+    this._explicitWindDir = false;
+    this._readbackBuf = null;
+    this._readbackBytesPerRow = 0;
     this.h0Dirty = true;
     this.foamDirty = true;
     this._resources = [];
@@ -1232,8 +1238,8 @@ export class OceanIfftSimulation {
     initTurb.fill(1.0);
     d.queue.writeBuffer(this.prevTurbBuf, 0, initTurb);
 
-    // 3-cascade rgba16float texture_2d_array (5 mips disp, 9 mips slope at 256)
-    this.dispArray = this._track(d.createTexture({ size: [N, N, C], mipLevelCount: this.dispMipCount, format: 'rgba16float', usage: STO_TEX }));
+    // 3-cascade rgba16float texture_2d_array (5 mips disp, 9 mips slope at 256); COPY_SRC allows async CPU height readback
+    this.dispArray = this._track(d.createTexture({ size: [N, N, C], mipLevelCount: this.dispMipCount, format: 'rgba16float', usage: STO_TEX | GPUTextureUsage.COPY_SRC }));
     this.slopeArray = this._track(d.createTexture({ size: [N, N, C], mipLevelCount: this.mipCount, format: 'rgba16float', usage: STO_TEX }));
     this.dispView = this.dispArray.createView({ dimension: '2d-array', baseMipLevel: 0, mipLevelCount: this.dispMipCount, baseArrayLayer: 0, arrayLayerCount: C });
     this.slopeView = this.slopeArray.createView({ dimension: '2d-array', baseMipLevel: 0, mipLevelCount: this.mipCount, baseArrayLayer: 0, arrayLayerCount: C });
@@ -1368,7 +1374,7 @@ export class OceanIfftSimulation {
   }
 
   /** Update spectrum and/or optical settings in place without reallocating GPU textures! */
-  configure(opts = {}) {
+  configure(opts = {}, _fromEnv = false) {
     if (!opts || typeof opts !== 'object') return this;
     let specChanged = false;
     const setSpec = (k, v) => { if (v !== undefined && this[k] !== v) { this[k] = v; specChanged = true; } };
@@ -1391,8 +1397,12 @@ export class OceanIfftSimulation {
       }
     }
 
-    if (opts.windSpeed != null) setSpec('windSpeed', Math.max(0.4, Number(opts.windSpeed)));
+    if (opts.windSpeed != null) {
+      if (!_fromEnv) this._explicitWindSpeed = true;
+      setSpec('windSpeed', Math.max(0.4, Number(opts.windSpeed)));
+    }
     if (opts.windDir !== undefined || opts.windDirection !== undefined) {
+      if (!_fromEnv) this._explicitWindDir = true;
       const a = dirToAngle(opts.windDir ?? opts.windDirection, this.windDir);
       if (Math.abs(a - this.windAngle) > 1e-4) { this.windAngle = a; this.windDir = angleToVec2(a); specChanged = true; }
     }
@@ -1508,9 +1518,23 @@ export class OceanIfftSimulation {
    */
   update(encoder, timeSec = 0, dtSec = null, envCtx = null) {
     if (this.disposed) return null;
+    if (envCtx) {
+      const envPatch = {};
+      let syncEnv = false;
+      if (!this._explicitWindSpeed && envCtx.windSpeed != null && Number.isFinite(Number(envCtx.windSpeed))) {
+        const ws = Math.max(0.4, Number(envCtx.windSpeed));
+        if (Math.abs(ws - this.windSpeed) > 1e-4) { envPatch.windSpeed = ws; syncEnv = true; }
+      }
+      if (!this._explicitWindDir && (envCtx.windDir !== undefined || envCtx.windDirection !== undefined)) {
+        const a = dirToAngle(envCtx.windDir ?? envCtx.windDirection, this.windDir);
+        if (Math.abs(a - this.windAngle) > 1e-4) { envPatch.windDir = envCtx.windDir ?? envCtx.windDirection; syncEnv = true; }
+      }
+      if (syncEnv) this.configure(envPatch, true);
+    }
     const dt = dtSec != null ? Math.max(0.0005, Math.min(0.05, Number(dtSec))) : Math.max(0.001, Math.min(0.05, Math.abs(timeSec - this._lastTime) || (1 / 60)));
     this._lastTime = timeSec;
-    const simTime = timeSec * this.timeScale;
+    // Wrap time in Float64 modulo LOOP_SEC so wave phases stay exact even after hours of uptime.
+    const simTime = posMod(timeSec * this.timeScale, LOOP_SEC);
 
     this.writeWaterUniforms(envCtx);
 
@@ -1656,6 +1680,75 @@ export class OceanIfftSimulation {
         outRgba[o + 3] = 255;
       }
     }
+  }
+
+  /**
+   * Async GPU readback of the live iFFT displacement cascades (`dispArray` mip 0) sampled bilinearly
+   * at one or more world-space `(x, z)` points. Returns `{ height, displacement: [dx, dy, dz], waterLevel }[]`.
+   */
+  async readbackHeights(points) {
+    if (this.disposed || !this.device || !this.dispArray || !points?.length) return [];
+    const N = this.size, C = this.cascades;
+    const bytesPerRow = Math.ceil((N * 8) / 256) * 256;
+    const totalBytes = bytesPerRow * N * C;
+    if (!this._readbackBuf || this._readbackBuf.size < totalBytes) {
+      this._readbackBytesPerRow = bytesPerRow;
+      this._readbackBuf = this._track(this.device.createBuffer({
+        label: 'ocean-ifft-disp-readback',
+        size: totalBytes,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      }));
+    }
+    const enc = this.device.createCommandEncoder({ label: 'ocean-ifft-readback' });
+    enc.copyTextureToBuffer(
+      { texture: this.dispArray, mipLevel: 0 },
+      { buffer: this._readbackBuf, bytesPerRow, rowsPerImage: N },
+      [N, N, C],
+    );
+    this.device.queue.submit([enc.finish()]);
+    await this._readbackBuf.mapAsync(GPUMapMode.READ);
+    const u16 = new Uint16Array(this._readbackBuf.getMappedRange().slice(0));
+    this._readbackBuf.unmap();
+
+    const f16 = (h) => {
+      const s = (h & 0x8000) ? -1 : 1, e = (h >>> 10) & 31, m = h & 1023;
+      if (e === 0) return s * (m / 1024) * 6.103515625e-5;
+      if (e === 31) return m ? 0 : s * 65504;
+      return s * (1 + m / 1024) * Math.pow(2, e - 15);
+    };
+    const rowU16 = bytesPerRow >>> 1;
+    const layerU16 = rowU16 * N;
+    const wl = this.waterLevelOverride != null ? this.waterLevelOverride : this.waterLevel;
+    const out = new Array(points.length);
+    for (let pi = 0; pi < points.length; pi++) {
+      const pt = points[pi];
+      const wx = Array.isArray(pt) ? Number(pt[0]) || 0 : Number(pt?.x) || 0;
+      const wz = Array.isArray(pt) ? Number(pt.length >= 3 ? pt[2] : pt[1]) || 0 : Number(pt?.z) || 0;
+      let dx = 0, dy = 0, dz = 0;
+      for (let c = 0; c < C; c++) {
+        const L = Math.max(this.cascadeLengths[c] ?? 187.0, 0.5);
+        const fx = (posMod(wx, L) / L) * N - 0.5;
+        const fz = (posMod(wz, L) / L) * N - 0.5;
+        const x0 = ((Math.floor(fx) % N) + N) % N, x1 = (x0 + 1) % N;
+        const z0 = ((Math.floor(fz) % N) + N) % N, z1 = (z0 + 1) % N;
+        const tx = fx - Math.floor(fx), tz = fz - Math.floor(fz);
+        const base = c * layerU16;
+        const i00 = base + z0 * rowU16 + x0 * 4, i10 = base + z0 * rowU16 + x1 * 4;
+        const i01 = base + z1 * rowU16 + x0 * 4, i11 = base + z1 * rowU16 + x1 * 4;
+        const w00 = (1 - tx) * (1 - tz), w10 = tx * (1 - tz), w01 = (1 - tx) * tz, w11 = tx * tz;
+        dx += f16(u16[i00]) * w00 + f16(u16[i10]) * w10 + f16(u16[i01]) * w01 + f16(u16[i11]) * w11;
+        dy += f16(u16[i00 + 1]) * w00 + f16(u16[i10 + 1]) * w10 + f16(u16[i01 + 1]) * w01 + f16(u16[i11 + 1]) * w11;
+        dz += f16(u16[i00 + 2]) * w00 + f16(u16[i10 + 2]) * w10 + f16(u16[i01 + 2]) * w01 + f16(u16[i11 + 2]) * w11;
+      }
+      out[pi] = { height: wl + dy, displacement: [dx, dy, dz], waterLevel: wl };
+    }
+    return out;
+  }
+
+  /** Async GPU readback of the live iFFT ocean height & displacement at a single world `(x, z)` coordinate. */
+  async readbackHeight(x, z) {
+    const res = await this.readbackHeights([[x, z]]);
+    return res[0] ?? { height: this.waterLevel, displacement: [0, 0, 0], waterLevel: this.waterLevel };
   }
 
   destroy() {

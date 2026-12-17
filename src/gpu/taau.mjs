@@ -318,7 +318,7 @@ fn cs_rcas(@builtin(global_invocation_id) gid: vec3u) {
   let mn4 = min(min(lb, ld), min(lf, lh));
   let mx4 = max(max(lb, ld), max(lf, lh));
   let hitMin = mn4 / max(4.0 * mx4, 1e-4);
-  let hitMax = (1.0 - mx4) / max(4.0 * mn4 - 4.0, -1e-4);
+  let hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -1e-4);
   let lobe = max(-hitMin, hitMax);
   let limit = 0.25 - 1.0 / 16.0;
   let sharpWeight = clamp(u_rcas.sharpness, 0.0, 1.0) * clamp(lobe, -limit, 0.0);
@@ -657,8 +657,8 @@ export class TaauUpscaler {
     return { width: this.displayWidth, height: this.displayHeight };
   }
 
-  getJitter(frame = this.frameIndex) {
-    return haltonJitter(frame, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+  getJitter(frame = this.frameIndex, renderW = this.renderWidth, renderH = this.renderHeight) {
+    return haltonJitter(frame, renderW, renderH, this.displayWidth, this.displayHeight);
   }
 
   resetHistory() {
@@ -691,13 +691,12 @@ export class TaauUpscaler {
   execute(encoder, inputs) {
     if (this.disposed) return null;
     const frame = inputs.frameIndex ?? this.frameIndex;
-    const jitter = inputs.jitter ?? this.getJitter(frame);
-    const prevJitter = inputs.prevJitter ?? this.getJitter(Math.max(0, frame - 1));
-    const reset = Boolean(inputs.reset) || !this.hasHistory;
-    const sharp = inputs.sharpness ?? this.sharpness;
-
     const rw = Math.max(1, Math.min(this.displayWidth, (inputs.renderWidth ?? this.renderWidth) | 0));
     const rh = Math.max(1, Math.min(this.displayHeight, (inputs.renderHeight ?? this.renderHeight) | 0));
+    const jitter = inputs.jitter ?? this.getJitter(frame, rw, rh);
+    const prevJitter = inputs.prevJitter ?? this.getJitter(Math.max(0, frame - 1), rw, rh);
+    const reset = Boolean(inputs.reset) || !this.hasHistory;
+    const sharp = inputs.sharpness ?? this.sharpness;
     const ownedPrev = this.getPrevDepthView(rw, rh);
     const explicitPrev = inputs.prevDepthView && inputs.prevDepthView !== this.fallbackDepthView ? inputs.prevDepthView : null;
     const prevDepthView = explicitPrev ?? ownedPrev ?? this.fallbackDepthView;

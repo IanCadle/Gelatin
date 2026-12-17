@@ -82,7 +82,8 @@ implementations in two distinct categories:
    - FNV-1a (32-bit Fowler–Noll–Vo, offset basis `2166136261`, prime `16777619`; public domain):
      Glenn Fowler, Landon Curt Noll, Kiem-Phong Vo
      Used in: `src/core/random.mjs`, `src/field/ast.mjs`, `src/field/index.mjs`,
-              `src/bake/format.mjs`, `src/meshlet/clod.mjs`, `src/meshlet/stream.mjs`
+              `src/bake/format.mjs`, `src/meshlet/clod.mjs`, `src/meshlet/stream.mjs`,
+              `src/sim/bvh.mjs`
    - Mulberry32 (32-bit seeded PRNG, increment `0x6d2b79f5`; public domain):
      Tommy Ettinger
      Used in: `src/core/random.mjs`, `src/fx/index.mjs`, `bench/stats.mjs`,

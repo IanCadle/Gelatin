@@ -1,6 +1,6 @@
 // @gelatin/engine/viewer/transform-gizmo — Wave 6 B7 Interactive 3D TransformGizmo (Translate / Rotate / Scale)
 // Built natively on Wave 5 `lists.overlay` (`depthTest: false`) + capsule-SDF `RibbonLineDrawer` (`0 B` in eager `/viewer`).
-import { eulerToQuat, mat4, quatNormalize, vec3 } from '../core/index.mjs';
+import { entryTransform, mat4, quatNormalize, vec3 } from '../core/index.mjs';
 import { bevelBox, cylinder, plane, sphere } from '../geom/primitives.mjs';
 
 let _gizmoSeq = 0;
@@ -106,19 +106,11 @@ function buildRingPoints(center, uAxis, vAxis, radius, segs = 36) {
 function readObjectTransform(viewer, id, getScene = null) {
   const scObj = getScene?.() ?? viewer?.renderer?.scene ?? viewer?.scene;
   const obj = scObj?.objects?.find?.((o) => o.id === id);
-  const tr = obj?.transform ?? obj ?? {};
-  const p = tr.pos ?? obj?.pos;
-  const pos = p ? [Number(p[0]) || 0, Number(p[1]) || 0, Number(p[2]) || 0] : [0, 0, 0];
-  let quat;
-  const q = tr.quat ?? obj?.quat;
-  const r = tr.rot ?? obj?.rot;
-  if (q) quat = quatNormalize([q[0], q[1], q[2], q[3]]);
-  else if (r) quat = eulerToQuat(r[0] ?? 0, r[1] ?? 0, r[2] ?? 0);
-  else quat = [0, 0, 0, 1];
-  const sc = tr.scale ?? obj?.scale;
-  const scale = typeof sc === 'number'
-    ? [sc, sc, sc]
-    : (sc ? [Number(sc[0]) || 1, Number(sc[1]) || 1, Number(sc[2]) || 1] : [1, 1, 1]);
+  // The core reads every form a scene may hold (matrix, 16 numbers, Euler or quaternion `rot`, `quat`), so the gizmo sits where the object is drawn.
+  let m = null;
+  try { m = obj ? entryTransform(obj).matrix : null; } catch { m = null; }
+  if (!m) return { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] };
+  const { pos, quat, scale } = mat4.decompose(m);
   return { pos, quat, scale };
 }
 
@@ -416,7 +408,8 @@ export function createTransformGizmo(viewer, opts = {}) {
       }
       for (const t of targets) {
         const pos = vec3.add(t.pos, delta);
-        applyTransform(t.id, { pos, quat: t.quat, scale: t.scale });
+        // Only the place changes, so the core keeps the turn, the size and any matrix (skew included) exactly as they were.
+        applyTransform(t.id, { pos });
         state.onChange?.({ id: t.id, pos, quat: t.quat, scale: t.scale, axis, mode: state.mode });
       }
     } else if (state.mode === 'rotate') {

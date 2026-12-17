@@ -1,6 +1,6 @@
 // @gelatin/engine/gpu/hdri — Radiance HDR (.hdr) RGBE Codec & Baseline WebGPU 1.0 FIS PMREM / GPU L2 SH Baker
 
-import { ANYTHING, numberFrom, readOptions } from '../core/names.mjs';
+import { ANYTHING, numberFrom, readOptions, warnOnce } from '../core/names.mjs';
 
 const TWO_PI = Math.PI * 2;
 const MAX_HDR = 65000;
@@ -1021,7 +1021,11 @@ export function prefilterCubemapTexture(device, rawCubeTex, opts = {}) {
       shReadBuf.unmap();
       kill(shReadBuf);
       return shCoefficients;
-    }).catch(() => { kill(shReadBuf); return shCoefficients; });
+    }).catch((err) => {
+      warnOnce('hdri:sh-readback', `Cubemap L2 SH readback failed (${err?.message ?? err}); returning zeroed SH coefficients.`);
+      kill(shReadBuf);
+      return shCoefficients;
+    });
   }
   device.queue.onSubmittedWorkDone?.().then(() => (ownsSrc ? kill(srcTex, uniBuf) : kill(uniBuf)))
     .catch(() => { /* device lost */ });

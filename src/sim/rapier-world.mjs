@@ -600,8 +600,11 @@ export function createPhysicsWorld(options = {}) {
           const record = movable(id, 'applyImpulse()');
           if (!record) return;
           checkVector(impulse, 'applyImpulse()', 'impulse');
-          if (point) record.rigidBody.applyImpulseAtPoint(toVector(impulse), toVector(checkVector(point, 'applyImpulse()', 'point')), true);
-          else record.rigidBody.applyImpulse(toVector(impulse), true);
+          if (point) {
+            const p = checkVector(point, 'applyImpulse()', 'point');
+            const ox = world.origin64[0], oy = world.origin64[1], oz = world.origin64[2];
+            record.rigidBody.applyImpulseAtPoint(toVector(impulse), { x: p[0] - ox, y: p[1] - oy, z: p[2] - oz }, true);
+          } else record.rigidBody.applyImpulse(toVector(impulse), true);
         },
         applyForce(id, force, point) {
           const record = movable(id, 'applyForce()');
@@ -612,9 +615,10 @@ export function createPhysicsWorld(options = {}) {
           if (point) {
             const middle = record.rigidBody.worldCom();
             const [x, y, z] = checkVector(point, 'applyForce()', 'point');
-            const ax = x - middle.x;
-            const ay = y - middle.y;
-            const az = z - middle.z;
+            const ox = world.origin64[0], oy = world.origin64[1], oz = world.origin64[2];
+            const ax = (x - ox) - middle.x;
+            const ay = (y - oy) - middle.y;
+            const az = (z - oz) - middle.z;
             sum[3] += ay * force[2] - az * force[1];
             sum[4] += az * force[0] - ax * force[2];
             sum[5] += ax * force[1] - ay * force[0];

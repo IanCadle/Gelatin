@@ -1133,13 +1133,18 @@ export function compileSdfCpu(sdfBuilderFn, opts = {}) {
   };
 
   // Multi-step SDF ambient occlusion along surface normal (1 = open, 0 = occluded cavity)
-  const ao = (x, y, z, steps = 5, stepSize = 0.08, t = 0) => {
+  // Array form ao([x, y, z], steps?, stepSize?, t?) keeps the scalar form's trailing positional meaning;
+  // defaults are applied after the shift so they never leak into the wrong slot.
+  const ao = (x, y, z, steps, stepSize, t) => {
     if (Array.isArray(x)) {
-      t = stepSize ?? 0;
-      stepSize = steps ?? 0.08;
-      steps = y ?? 5;
+      t = steps;
+      stepSize = z;
+      steps = y;
       [x, y, z] = x;
     }
+    steps ??= 5;
+    stepSize ??= 0.08;
+    t ??= 0;
     const n = normal(x, y, z, 1e-4, t);
     let occ = 0.0;
     let weight = 1.0;

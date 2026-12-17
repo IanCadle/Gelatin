@@ -172,15 +172,29 @@ export function createAnimationStateMachine(mixer, config = {}) {
     }
   }
 
-  // Track exactly which trigger indices are read inside `when(p)` with zero allocations and no bitmask aliasing/32-cap
-  const triggerKeyList = [...triggerKeys];
-  const accessedFlags = new Uint8Array(triggerKeyList.length);
-  const accessedList = new Int32Array(triggerKeyList.length);
+  // Track exactly which trigger indices are read inside `when(p)` with zero allocations and no bitmask aliasing/32-cap.
+  // Dynamic registration also exposes params/triggers added at runtime via setParam()/trigger().
+  const triggerKeyList = [];
+  let accessedFlags = new Uint8Array(0);
+  let accessedList = new Int32Array(0);
   let accessedCount = 0;
+  const definedReaderKeys = new Set();
   const paramReader = Object.create(null);
-  for (let idx = 0; idx < triggerKeyList.length; idx++) {
-    const k = triggerKeyList[idx];
+
+  function bindTriggerReader(k) {
+    let idx = triggerKeyList.indexOf(k);
+    if (idx < 0) {
+      idx = triggerKeyList.length;
+      triggerKeyList.push(k);
+      const nextFlags = new Uint8Array(triggerKeyList.length);
+      nextFlags.set(accessedFlags);
+      accessedFlags = nextFlags;
+      const nextList = new Int32Array(triggerKeyList.length);
+      nextList.set(accessedList);
+      accessedList = nextList;
+    }
     Object.defineProperty(paramReader, k, {
+      configurable: true,
       enumerable: true,
       get() {
         if (params[k] && !accessedFlags[idx]) {
@@ -190,13 +204,22 @@ export function createAnimationStateMachine(mixer, config = {}) {
         return Boolean(params[k]);
       },
     });
+    definedReaderKeys.add(k);
   }
-  for (const k of Object.keys(params)) {
-    if (triggerKeys.has(k)) continue;
+
+  function bindValueReader(k) {
+    if (definedReaderKeys.has(k)) return;
     Object.defineProperty(paramReader, k, {
+      configurable: true,
       enumerable: true,
       get() { return params[k]; },
     });
+    definedReaderKeys.add(k);
+  }
+
+  for (const k of triggerKeys) bindTriggerReader(k);
+  for (const k of Object.keys(params)) {
+    if (!triggerKeys.has(k)) bindValueReader(k);
   }
 
   // Normalize single-layer shorthand into `layers[]`
@@ -609,14 +632,21 @@ export function createAnimationStateMachine(mixer, config = {}) {
   return {
     mixer,
     setParam(name, value) {
-      if (triggerKeys.has(name)) params[name] = Boolean(value);
-      else params[name] = value;
+      if (triggerKeys.has(name)) {
+        params[name] = Boolean(value);
+      } else {
+        if (!definedReaderKeys.has(name)) bindValueReader(name);
+        params[name] = value;
+      }
     },
     getParam(name) {
       return params[name];
     },
     trigger(name) {
-      triggerKeys.add(name);
+      if (!triggerKeys.has(name)) {
+        triggerKeys.add(name);
+        bindTriggerReader(name);
+      }
       params[name] = true;
     },
     resetTrigger(name) {

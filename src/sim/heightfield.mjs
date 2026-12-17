@@ -291,18 +291,6 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
     const horizPadZ = max(negZ, posZ);
     const padStop = isRay ? 0 : hypot(horizPadX, horizPadZ);
 
-    let ix = cellIndex(localX + dirX * enter, originX, cellX, cols);
-    let iz = cellIndex(localZ + dirZ * enter, originZ, cellZ, rows);
-    const stepX = dirX > 1e-12 ? 1 : dirX < -1e-12 ? -1 : 0;
-    const stepZ = dirZ > 1e-12 ? 1 : dirZ < -1e-12 ? -1 : 0;
-    const perCol = stepX ? abs(cellX / dirX) : Infinity;
-    const perRow = stepZ ? abs(cellZ / dirZ) : Infinity;
-    let nextX = stepX ? (originX + (ix + (stepX > 0 ? 1 : 0)) * cellX - localX) / dirX : Infinity;
-    let nextZ = stepZ ? (originZ + (iz + (stepZ > 0 ? 1 : 0)) * cellZ - localZ) / dirZ : Infinity;
-    let now = enter;
-    let nearest = isRay ? maxT + 1 : maxT;
-    let hit = false;
-
     // Capsule local horizontal footprint offsets around any point along the swept center line:
     // Segment covers [x + min(0, ux), x + max(0, ux)] expanded by padR.
     const capMinOffX = (ux < 0 ? ux : 0) - padR;
@@ -312,13 +300,33 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
     const capMinOffZ = (uz < 0 ? uz : 0) - padR;
     const capMaxOffZ = (uz > 0 ? uz : 0) + padR;
 
+    // For sphere/capsule sweeps, run the DDA on the unclamped footprint-expanded grid so overhanging edge casts never drop out.
+    let ix = isRay ? cellIndex(localX + dirX * enter, originX, cellX, cols) : floor((localX + dirX * enter - originX) * invCellX);
+    let iz = isRay ? cellIndex(localZ + dirZ * enter, originZ, cellZ, rows) : floor((localZ + dirZ * enter - originZ) * invCellZ);
+    const minIx = isRay ? 0 : floor(-capMaxOffX * invCellX) - 1;
+    const maxIx = isRay ? maxCol : floor(((cols - 1) * cellX - capMinOffX) * invCellX) + 1;
+    const minIz = isRay ? 0 : floor(-capMaxOffZ * invCellZ) - 1;
+    const maxIz = isRay ? maxRow : floor(((rows - 1) * cellZ - capMinOffZ) * invCellZ) + 1;
+    const stepX = dirX > 1e-12 ? 1 : dirX < -1e-12 ? -1 : 0;
+    const stepZ = dirZ > 1e-12 ? 1 : dirZ < -1e-12 ? -1 : 0;
+    const perCol = stepX ? abs(cellX / dirX) : Infinity;
+    const perRow = stepZ ? abs(cellZ / dirZ) : Infinity;
+    let nextX = stepX ? (originX + (ix + (stepX > 0 ? 1 : 0)) * cellX - localX) / dirX : Infinity;
+    let nextZ = stepZ ? (originZ + (iz + (stepZ > 0 ? 1 : 0)) * cellZ - localZ) / dirZ : Infinity;
+    if (nextX < enter) nextX = enter;
+    if (nextZ < enter) nextZ = enter;
+    let now = enter;
+    let nearest = isRay ? maxT + 1 : maxT;
+    let hit = false;
+
     const stampRec = isRay ? null : rentStamp(cols * rows);
     const stampBuf = stampRec ? stampRec.buf : null;
     const stampVal = stampRec ? stampRec.stamp : 0;
 
     try {
-      for (let turn = 0, turns = cols + rows + 4; turn < turns; turn++) {
-        const next = min(leave, nextX, nextZ);
+      const turns = (maxIx - minIx + 1) + (maxIz - minIz + 1) + 4;
+      for (let turn = 0; turn < turns; turn++) {
+        const next = max(now, min(leave, nextX, nextZ));
         if (isRay ? now > nearest : now - padStop > nearest) break;
 
         const y0 = localY + dirY * now;
@@ -327,6 +335,7 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
         const high = (y0 > y1 ? y0 : y1) + (isRay ? 1e-4 : capMaxOffY);
 
         let r0, r1, c0, c1;
+        let skipCells = false;
         if (isRay) {
           c0 = c1 = ix;
           r0 = r1 = iz;
@@ -337,14 +346,18 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
           const maxSX = (xNow > xNxt ? xNow : xNxt) + capMaxOffX;
           const minSZ = (zNow < zNxt ? zNow : zNxt) + capMinOffZ;
           const maxSZ = (zNow > zNxt ? zNow : zNxt) + capMaxOffZ;
-          c0 = floor((minSX - originX) * invCellX); if (c0 < 0) c0 = 0; else if (c0 > maxCol) c0 = maxCol;
-          c1 = floor((maxSX - originX) * invCellX); if (c1 < 0) c1 = 0; else if (c1 > maxCol) c1 = maxCol;
-          r0 = floor((minSZ - originZ) * invCellZ); if (r0 < 0) r0 = 0; else if (r0 > maxRow) r0 = maxRow;
-          r1 = floor((maxSZ - originZ) * invCellZ); if (r1 < 0) r1 = 0; else if (r1 > maxRow) r1 = maxRow;
+          if (maxSX < bounds[0] || minSX > bounds[3] || maxSZ < bounds[2] || minSZ > bounds[5]) {
+            skipCells = true;
+          } else {
+            c0 = floor((minSX - originX) * invCellX); if (c0 < 0) c0 = 0; else if (c0 > maxCol) c0 = maxCol;
+            c1 = floor((maxSX - originX) * invCellX); if (c1 < 0) c1 = 0; else if (c1 > maxCol) c1 = maxCol;
+            r0 = floor((minSZ - originZ) * invCellZ); if (r0 < 0) r0 = 0; else if (r0 > maxRow) r0 = maxRow;
+            r1 = floor((maxSZ - originZ) * invCellZ); if (r1 < 0) r1 = 0; else if (r1 > maxRow) r1 = maxRow;
+          }
         }
 
         const triAxes = isRay ? null : axes;
-        for (let row = r0; row <= r1; row++) {
+        if (!skipCells) for (let row = r0; row <= r1; row++) {
           const rowBase = row * cols;
           const gz0 = originZ + row * cellZ;
           const gz1 = gz0 + cellZ;
@@ -402,15 +415,15 @@ export function castHeightfield(field, atX, atY, atZ, axes, axesAt, ox, oy, oz, 
 
         if ((isRay && hit && nearest <= next + 1e-5) || next >= leave) break;
         if (nextX <= nextZ) {
-          now = nextX;
+          now = max(now, nextX);
           ix += stepX;
           nextX += perCol;
-          if (ix < 0 || ix > maxCol) break;
+          if (ix < minIx || ix > maxIx) break;
         } else {
-          now = nextZ;
+          now = max(now, nextZ);
           iz += stepZ;
           nextZ += perRow;
-          if (iz < 0 || iz > maxRow) break;
+          if (iz < minIz || iz > maxIz) break;
         }
       }
     } finally {

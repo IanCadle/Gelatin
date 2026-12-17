@@ -566,7 +566,8 @@ test('mcp: gelatin_step_sim runs deterministic SpatialWorld + character + bodies
 
   // Excessive steps refused cleanly
   const tooMany = await callTool('gelatin_step_sim', { ir, seconds: 30, fixedDt: 0.005 });
-  assert.equal(tooMany.error?.data?.sandboxCode, 'WORK_LIMIT_EXCEEDED');
+  assert.equal(tooMany.result?.isError, true);
+  assert.equal(tooMany.result?._meta?.sandboxCode, 'WORK_LIMIT_EXCEEDED');
 });
 
 test('mcp: gelatin_check_walkability validates args and wires cleanly to sim.verifyWalkability', async () => {
@@ -578,7 +579,8 @@ test('mcp: gelatin_check_walkability validates args and wires cleanly to sim.ver
   };
   // Missing from/to/waypoints -> INVALID_PARAMS
   const bad = await callTool('gelatin_check_walkability', { ir });
-  assert.equal(bad.error?.data?.sandboxCode, 'INVALID_PARAMS');
+  assert.equal(bad.result?.isError, true);
+  assert.equal(bad.result?._meta?.sandboxCode, 'INVALID_PARAMS');
 
   const sim = await import('../src/sim/index.mjs');
   if (typeof sim.verifyWalkability === 'function') {

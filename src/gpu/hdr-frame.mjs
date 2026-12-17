@@ -445,8 +445,9 @@ export function renderHdrPath(r, c) {
   solid.end();
 
   // True two-pass Hi-Z rescue for normal GPU-culled instances: rebuild HZB from Pass-1 depth, rescue disoccluded instances, draw into rt.hv + rt.dv!
-  if (wantCullPass2 && rt.dv) {
-    r._culler.dispatchPass2(enc, r._steadyViewProj, rt.dv, drsW, drsH, r._fF[55], layerMask);
+  const p2DepthView = rt.dDepthV ?? rt.dv;
+  if (wantCullPass2 && p2DepthView) {
+    r._culler.dispatchPass2(enc, r._steadyViewProj, p2DepthView, drsW, drsH, r._fF[55], layerMask);
     const p2 = enc.beginRenderPass({
       label: 'hdr-opaque-pass2',
       colorAttachments: [{ view: rt.hv, loadOp: 'load', storeOp: 'store' }],
@@ -485,10 +486,10 @@ export function renderHdrPath(r, c) {
       p.end();
     } else enc.copyTextureToTexture({ texture: rt.d }, { texture: rt.od }, fullSize);
     r._depthInDv = false;
-    if (!r._aside) r._hasDepth = !viewport;
+    if (!r._aside) { r._hasDepth = !viewport; if (!viewport) { r._lastDepthW = drsW; r._lastDepthH = drsH; } }
   } else if (needsDepth) {
     r._depthInDv = !msaa && Boolean(rt.dDepthV ?? rt.dv);
-    if (!r._aside) r._hasDepth = !viewport;
+    if (!r._aside) { r._hasDepth = !viewport; if (!viewport) { r._lastDepthW = drsW; r._lastDepthH = drsH; } }
   }
   const d1xView = rt.dDepthV ?? rt.dv;
   const postDepth = !msaa && d1xView && (!rt.d || (rt.d.sampleCount ?? 1) === 1) ? d1xView : rt.odv;

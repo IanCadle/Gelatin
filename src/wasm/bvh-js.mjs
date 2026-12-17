@@ -148,6 +148,11 @@ export function buildCwbvhJs(positions, indices, opts = {}) {
   const triCount = (iCount / 3) | 0;
   const bins = Math.max(8, Math.min(32, opts.bins ?? 16));
   if (!vCount || !triCount) throw new RangeError('buildCwbvhWasm: empty mesh');
+  for (let i = 0; i < iCount; i++) {
+    if (indices[i] >= vCount) {
+      throw new RangeError(`buildCwbvhJs: index[${i}] = ${indices[i]} is out of range for ${vCount} vertices`);
+    }
+  }
 
   const triMin = new Float32Array(triCount * 3);
   const triMax = new Float32Array(triCount * 3);

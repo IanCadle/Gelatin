@@ -67,14 +67,29 @@ export interface McpWebGpuRenderRequest {
   scene: RenderSceneInput;
   width: number;
   height: number;
-  camera: Record<string, unknown>;
+  /** `null` when neither the call nor the scene gives a camera (the renderer frames the scene itself). */
+  camera: Record<string, unknown> | null;
+  /** AOV to draw, e.g. `'beauty'`, `'normal'`, `'depth'`. */
+  aov: string;
+  /** Environment preset name or environment object passed to the call, if any. */
+  environment?: string | Record<string, unknown>;
+  /** The IR document when the call was given one, else `null`. */
+  ir: Record<string, unknown> | null;
 }
 
+/** Give either `png` (encoded bytes) or `rgba` (raw pixels, `width * height * 4`). */
 export interface McpWebGpuRenderResult {
-  png: Uint8Array;
+  png?: Uint8Array;
+  /** Raw RGBA8 pixels; encoded to PNG by the server when `png` is absent. */
+  rgba?: Uint8Array | Uint8ClampedArray;
   width?: number;
   height?: number;
+  /** Features the renderer did not draw; reported unchanged in the tool result. */
   omittedFeatures?: string[];
+  /** Free-form render statistics, reported unchanged in the tool result. */
+  stats?: Record<string, unknown>;
+  /** Semantic coverage summary, reported unchanged in the tool result. */
+  coverage?: Record<string, unknown> | null;
 }
 
 export type McpWebGpuRenderer = (

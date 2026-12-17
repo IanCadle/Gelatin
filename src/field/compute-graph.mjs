@@ -8,6 +8,7 @@
 //   - Full deterministic pure-JS execution fallback (`ComputeGraphRunner.runCpu`) with bit/float-exact parity.
 
 const MAX_STORAGE_BUFFERS_PER_STAGE = 8;
+const DEFAULT_MAX_WORKGROUPS_PER_DIM = 65535;
 const DEFAULT_WG_SIZE = 64;
 const SCAN_WG_SIZE = 128;
 const SCAN_PAD_SIZE = SCAN_WG_SIZE + (SCAN_WG_SIZE >> 5);
@@ -258,9 +259,71 @@ function promoteBinary(aRaw, bRaw) {
   } else if (!b) {
     b = unwrapExpr(bRaw, a.type);
   }
+  if (a.type.startsWith('struct:') || b.type.startsWith('struct:')) {
+    throw new TypeError(`ComputeGraph binary operation does not support struct operands ('${a.type}' and '${b.type}')`);
+  }
+  const sa = scalarOfType(a.type), sb = scalarOfType(b.type);
+  if (sa !== sb) {
+    throw new TypeError(
+      `ComputeGraph type mismatch: cannot mix '${a.type}' (${sa}) and '${b.type}' (${sb}); use explicit .toF32(), .toU32(), or .toI32()`,
+    );
+  }
   const wa = widthOfType(a.type), wb = widthOfType(b.type);
+  if (wa !== wb && wa !== 1 && wb !== 1) {
+    throw new TypeError(`ComputeGraph vector width mismatch: cannot combine '${a.type}' and '${b.type}'`);
+  }
   if (wa === 1 && wb > 1) a = { op: 'splat', type: b.type, args: [a] };
   else if (wb === 1 && wa > 1) b = { op: 'splat', type: a.type, args: [b] };
+  return [a, b, a.type];
+}
+
+function promoteToMatch(raw, targetType, opName) {
+  if (targetType.startsWith('struct:')) {
+    throw new TypeError(`ComputeGraph ${opName} does not support struct type '${targetType}'`);
+  }
+  let node = unwrapExpr(raw, targetType);
+  if (node.type.startsWith('struct:')) {
+    throw new TypeError(`ComputeGraph ${opName} does not support struct operand '${node.type}'`);
+  }
+  const sa = scalarOfType(targetType), sb = scalarOfType(node.type);
+  if (sa !== sb) {
+    throw new TypeError(
+      `ComputeGraph ${opName} type mismatch: expected '${targetType}' (${sa}), got '${node.type}' (${sb}); use explicit .toF32(), .toU32(), or .toI32()`,
+    );
+  }
+  const wa = widthOfType(targetType), wb = widthOfType(node.type);
+  if (wb === 1 && wa > 1) {
+    node = { op: 'splat', type: targetType, args: [node] };
+  } else if (wb !== wa) {
+    throw new TypeError(`ComputeGraph ${opName} vector width mismatch: expected '${targetType}', got '${node.type}'`);
+  }
+  return node;
+}
+
+function promoteShift(aRaw, bRaw, opName) {
+  const a = aRaw instanceof CgExpr ? aRaw.node : (aRaw && typeof aRaw === 'object' && aRaw.op ? aRaw : unwrapExpr(aRaw, 'u32'));
+  const sa = scalarOfType(a.type);
+  if (sa !== 'u32' && sa !== 'i32') {
+    throw new TypeError(`ComputeGraph ${opName} requires integer LHS (u32/i32), got '${a.type}'`);
+  }
+  const wa = widthOfType(a.type);
+  const shiftType = vecTypeFor('u32', wa);
+  let b = bRaw instanceof CgExpr ? bRaw.node : (bRaw && typeof bRaw === 'object' && bRaw.op ? bRaw : unwrapExpr(bRaw, shiftType));
+  const sb = scalarOfType(b.type);
+  if (sb !== 'u32' && sb !== 'i32') {
+    throw new TypeError(`ComputeGraph ${opName} shift amount must be integer (u32), got '${b.type}'`);
+  }
+  const wb = widthOfType(b.type);
+  if (wb !== 1 && wb !== wa) {
+    throw new TypeError(`ComputeGraph ${opName} shift width mismatch: LHS '${a.type}', shift '${b.type}'`);
+  }
+  // WGSL requires shift count to have u32 scalar type matching LHS vector width.
+  if (sb !== 'u32') {
+    b = { op: 'cast', type: vecTypeFor('u32', wb), args: [b] };
+  }
+  if (wb === 1 && wa > 1) {
+    b = { op: 'splat', type: shiftType, args: [b] };
+  }
   return [a, b, a.type];
 }
 
@@ -305,8 +368,8 @@ class CgExpr {
   pow(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'pow', type: t, args: [a, b] }, this.structs); }
   clamp(lo, hi) {
     const a = this.node;
-    const b = unwrapExpr(lo, a.type);
-    const c = unwrapExpr(hi, a.type);
+    const b = promoteToMatch(lo, a.type, 'clamp');
+    const c = promoteToMatch(hi, a.type, 'clamp');
     return new CgExpr({ op: 'clamp', type: a.type, args: [a, b, c] }, this.structs);
   }
   dot(o) { const [a, b] = promoteBinary(this, o); return new CgExpr({ op: 'dot', type: 'f32', args: [a, b] }, this.structs); }
@@ -321,11 +384,11 @@ class CgExpr {
   bitAnd(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'bitAnd', type: t, args: [a, b] }, this.structs); }
   bitOr(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'bitOr', type: t, args: [a, b] }, this.structs); }
   bitXor(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'bitXor', type: t, args: [a, b] }, this.structs); }
-  shl(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'shl', type: t, args: [a, b] }, this.structs); }
-  shr(o) { const [a, b, t] = promoteBinary(this, o); return new CgExpr({ op: 'shr', type: t, args: [a, b] }, this.structs); }
-  toF32() { return new CgExpr({ op: 'cast', type: 'f32', args: [this.node] }, this.structs); }
-  toU32() { return new CgExpr({ op: 'cast', type: 'u32', args: [this.node] }, this.structs); }
-  toI32() { return new CgExpr({ op: 'cast', type: 'i32', args: [this.node] }, this.structs); }
+  shl(o) { const [a, b, t] = promoteShift(this, o, 'shl'); return new CgExpr({ op: 'shl', type: t, args: [a, b] }, this.structs); }
+  shr(o) { const [a, b, t] = promoteShift(this, o, 'shr'); return new CgExpr({ op: 'shr', type: t, args: [a, b] }, this.structs); }
+  toF32() { return new CgExpr({ op: 'cast', type: vecTypeFor('f32', widthOfType(this.type)), args: [this.node] }, this.structs); }
+  toU32() { return new CgExpr({ op: 'cast', type: vecTypeFor('u32', widthOfType(this.type)), args: [this.node] }, this.structs); }
+  toI32() { return new CgExpr({ op: 'cast', type: vecTypeFor('i32', widthOfType(this.type)), args: [this.node] }, this.structs); }
 }
 
 // ============================================================================
@@ -371,18 +434,29 @@ function makeExprHelpers(structs, uniforms) {
     div: (a, b) => { const [x, y, t] = promoteBinary(a, b); return wrap({ op: 'div', type: t, args: [x, y] }); },
     fma: (a, b, c) => {
       const [x, y, t] = promoteBinary(a, b);
-      const z = unwrapExpr(c, t);
+      const z = promoteToMatch(c, t, 'fma');
       return wrap({ op: 'fma', type: t, args: [x, y, z] });
     },
     min: (a, b) => { const [x, y, t] = promoteBinary(a, b); return wrap({ op: 'min', type: t, args: [x, y] }); },
     max: (a, b) => { const [x, y, t] = promoteBinary(a, b); return wrap({ op: 'max', type: t, args: [x, y] }); },
     clamp: (x, lo, hi) => {
       const xn = unwrapExpr(x, 'f32');
-      return wrap({ op: 'clamp', type: xn.type, args: [xn, unwrapExpr(lo, xn.type), unwrapExpr(hi, xn.type)] });
+      return wrap({ op: 'clamp', type: xn.type, args: [xn, promoteToMatch(lo, xn.type, 'clamp'), promoteToMatch(hi, xn.type, 'clamp')] });
     },
     mix: (a, b, t) => {
       const [x, y, ty] = promoteBinary(a, b);
-      return wrap({ op: 'mix', type: ty, args: [x, y, unwrapExpr(t, ty)] });
+      if (scalarOfType(ty) !== 'f32') {
+        throw new TypeError(`ComputeGraph mix requires float operands, got '${ty}'`);
+      }
+      const tn = unwrapExpr(t, 'f32');
+      if (scalarOfType(tn.type) !== 'f32') {
+        throw new TypeError(`ComputeGraph mix factor must be f32 or matching float vector, got '${tn.type}'`);
+      }
+      const wt = widthOfType(tn.type), wy = widthOfType(ty);
+      if (wt !== 1 && wt !== wy) {
+        throw new TypeError(`ComputeGraph mix factor width mismatch: values '${ty}', factor '${tn.type}'`);
+      }
+      return wrap({ op: 'mix', type: ty, args: [x, y, tn] });
     },
     select: (cond, whenTrue, whenFalse) => {
       const c = unwrapExpr(cond, 'bool');
@@ -705,7 +779,7 @@ function emitExprWgsl(expr, resolveParam, structs) {
       if (expr.type === 'bool') return expr.value ? 'true' : 'false';
       return fmtF32(expr.value);
     case 'index':
-      return 'gid.x';
+      return 'idx';
     case 'uniform':
       return expr.type === 'bool' ? `(uParams.u_${expr.name} != 0u)` : `uParams.u_${expr.name}`;
     case 'param':
@@ -766,8 +840,11 @@ function emitExprWgsl(expr, resolveParam, structs) {
     case 'ceil':
     case 'fract':
     case 'length':
-    case 'normalize':
       return `${expr.op}(${emitExprWgsl(expr.args[0], resolveParam, structs)})`;
+    case 'normalize': {
+      const w = widthOfType(expr.type);
+      return `g4_cg_norm_vec${w}(${emitExprWgsl(expr.args[0], resolveParam, structs)})`;
+    }
     case 'min':
     case 'max':
     case 'pow':
@@ -815,6 +892,12 @@ function emitSlabLoadWgsl(type, slabIdx, structs) {
   if (type === 'vec2') return `vec2<f32>(bitcast<f32>(packedSlab[${offExpr} + idx * 2u]), bitcast<f32>(packedSlab[${offExpr} + idx * 2u + 1u]))`;
   if (type === 'vec3') return `vec3<f32>(bitcast<f32>(packedSlab[${offExpr} + idx * 4u]), bitcast<f32>(packedSlab[${offExpr} + idx * 4u + 1u]), bitcast<f32>(packedSlab[${offExpr} + idx * 4u + 2u]))`;
   if (type === 'vec4') return `vec4<f32>(bitcast<f32>(packedSlab[${offExpr} + idx * 4u]), bitcast<f32>(packedSlab[${offExpr} + idx * 4u + 1u]), bitcast<f32>(packedSlab[${offExpr} + idx * 4u + 2u]), bitcast<f32>(packedSlab[${offExpr} + idx * 4u + 3u]))`;
+  if (type === 'vec2u') return `vec2<u32>(packedSlab[${offExpr} + idx * 2u], packedSlab[${offExpr} + idx * 2u + 1u])`;
+  if (type === 'vec3u') return `vec3<u32>(packedSlab[${offExpr} + idx * 4u], packedSlab[${offExpr} + idx * 4u + 1u], packedSlab[${offExpr} + idx * 4u + 2u])`;
+  if (type === 'vec4u') return `vec4<u32>(packedSlab[${offExpr} + idx * 4u], packedSlab[${offExpr} + idx * 4u + 1u], packedSlab[${offExpr} + idx * 4u + 2u], packedSlab[${offExpr} + idx * 4u + 3u])`;
+  if (type === 'vec2i') return `vec2<i32>(bitcast<i32>(packedSlab[${offExpr} + idx * 2u]), bitcast<i32>(packedSlab[${offExpr} + idx * 2u + 1u]))`;
+  if (type === 'vec3i') return `vec3<i32>(bitcast<i32>(packedSlab[${offExpr} + idx * 4u]), bitcast<i32>(packedSlab[${offExpr} + idx * 4u + 1u]), bitcast<i32>(packedSlab[${offExpr} + idx * 4u + 2u]))`;
+  if (type === 'vec4i') return `vec4<i32>(bitcast<i32>(packedSlab[${offExpr} + idx * 4u]), bitcast<i32>(packedSlab[${offExpr} + idx * 4u + 1u]), bitcast<i32>(packedSlab[${offExpr} + idx * 4u + 2u]), bitcast<i32>(packedSlab[${offExpr} + idx * 4u + 3u]))`;
   if (type.startsWith('struct:')) {
     const layout = structs[type.slice(7)];
     const base = `(${offExpr} + idx * ${layout.wordStride}u)`;
@@ -860,13 +943,15 @@ function reduceCombineWgsl(op, a, b) {
   return `(${a} + ${b})`;
 }
 
-function buildReduceWgsl(node, structs) {
+function buildReduceWgsl(node, structs, hasDynCount = false) {
   const tWgsl = wgslTypeName(node.type, structs);
   const idLit = reduceIdentityWgsl(node.op, node.type);
   const comb = (a, b) => reduceCombineWgsl(node.op, a, b);
+  const dynBinding = hasDynCount ? '@group(0) @binding(3) var<storage, read> dynCountBuf: array<u32>;\n' : '';
+  const effCountLine = hasDynCount ? '  let effCount = min(uRed.count, dynCountBuf[0u]);' : '  let effCount = uRed.count;';
   return `struct ReduceUniform {
   count: u32,
-  pad0: u32,
+  numBlocks: u32,
   pad1: u32,
   pad2: u32,
 };
@@ -874,17 +959,21 @@ function buildReduceWgsl(node, structs) {
 @group(0) @binding(0) var<uniform> uRed: ReduceUniform;
 @group(0) @binding(1) var<storage, read> srcBuf: array<${tWgsl}>;
 @group(0) @binding(2) var<storage, read_write> dstBuf: array<${tWgsl}>;
-
+${dynBinding}
 var<workgroup> wgData: array<${tWgsl}, ${SCAN_WG_SIZE}>;
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_reduce_blocks(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
+  let wgIdx = wid.y * nwg.x + wid.x;
+  if (wgIdx >= uRed.numBlocks) { return; }
   let l = lid.x;
-  let gid = wid.x * ${SCAN_WG_SIZE}u + l;
-  wgData[l] = select(${idLit}, srcBuf[gid], gid < uRed.count);
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + l;
+${effCountLine}
+  wgData[l] = select(${idLit}, srcBuf[gid], gid < effCount);
   workgroupBarrier();
 
   for (var s: u32 = ${SCAN_WG_SIZE >> 1}u; s > 0u; s = s >> 1u) {
@@ -894,7 +983,7 @@ fn cs_reduce_blocks(
     workgroupBarrier();
   }
   if (l == 0u) {
-    dstBuf[wid.x] = wgData[0u];
+    dstBuf[wgIdx] = wgData[0u];
   }
 }
 
@@ -921,13 +1010,15 @@ fn cs_reduce_final(@builtin(local_invocation_id) lid: vec3<u32>) {
 `;
 }
 
-function buildPrefixSumWgsl(node, structs) {
+function buildPrefixSumWgsl(node, structs, hasDynCount = false) {
   const tWgsl = wgslTypeName(node.type, structs);
   const idLit = reduceIdentityWgsl(node.op, node.type);
   const comb = (a, b) => reduceCombineWgsl(node.op, a, b);
   const inclusiveWrite = node.exclusive
     ? 'outBuf[gid] = wgScan[pl];'
     : `outBuf[gid] = ${comb('wgScan[pl]', 'orig')};`;
+  const dynBinding = hasDynCount ? '@group(0) @binding(4) var<storage, read> dynCountBuf: array<u32>;\n' : '';
+  const effCountExpr = hasDynCount ? 'min(uScan.count, dynCountBuf[0u])' : 'uScan.count';
 
   // Classic 2-pass reduce-then-scan (NO Decoupled Fallback!), with bank-conflict-free shared-memory padding.
   return `struct ScanUniform {
@@ -941,7 +1032,7 @@ function buildPrefixSumWgsl(node, structs) {
 @group(0) @binding(1) var<storage, read> srcBuf: array<${tWgsl}>;
 @group(0) @binding(2) var<storage, read_write> outBuf: array<${tWgsl}>;
 @group(0) @binding(3) var<storage, read_write> blockSums: array<${tWgsl}>;
-
+${dynBinding}
 var<workgroup> wgScan: array<${tWgsl}, ${SCAN_PAD_SIZE}>;
 
 fn scanPad(idx: u32) -> u32 {
@@ -951,12 +1042,16 @@ fn scanPad(idx: u32) -> u32 {
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_scan_blocks(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
+  let wgIdx = wid.y * nwg.x + wid.x;
+  if (wgIdx >= uScan.numBlocks) { return; }
   let l = lid.x;
   let pl = scanPad(l);
-  let gid = wid.x * ${SCAN_WG_SIZE}u + l;
-  let inBounds = gid < uScan.count;
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + l;
+  let effCount = ${effCountExpr};
+  let inBounds = gid < effCount;
   let orig = select(${idLit}, srcBuf[gid], inBounds);
   wgScan[pl] = orig;
   workgroupBarrier();
@@ -973,7 +1068,7 @@ fn cs_scan_blocks(
   }
 
   if (l == 0u) {
-    blockSums[wid.x] = wgScan[${SCAN_LAST_PAD}u];
+    blockSums[wgIdx] = wgScan[${SCAN_LAST_PAD}u];
     wgScan[${SCAN_LAST_PAD}u] = ${idLit};
   }
   workgroupBarrier();
@@ -1047,35 +1142,55 @@ fn cs_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_scan_add_spine(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
-  let gid = wid.x * ${SCAN_WG_SIZE}u + lid.x;
-  if (gid < uScan.count && wid.x > 0u) {
-    outBuf[gid] = ${comb('outBuf[gid]', 'blockSums[wid.x]')};
+  let wgIdx = wid.y * nwg.x + wid.x;
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + lid.x;
+  let effCount = ${effCountExpr};
+  if (gid < effCount && wgIdx > 0u) {
+    outBuf[gid] = ${comb('outBuf[gid]', 'blockSums[wgIdx]')};
   }
 }
 `;
 }
 
-function buildCompactWgsl(node, structs, uniforms) {
+function buildCompactWgsl(node, structs, uniforms, hasDynCount = false) {
   const tWgsl = wgslTypeName(node.type, structs);
   const structDecls = emitStructDecls(structs);
   const uniStruct = buildUniformStructWgsl(uniforms, 0);
   const predWgsl = node.predicateExpr
     ? emitExprWgsl(node.predicateExpr, () => 'srcVal', structs)
     : '(maskBuf[idx] != 0u)';
+  const predDynBinding = hasDynCount ? '@group(0) @binding(4) var<storage, read> dynCountBuf: array<u32>;\n' : '';
+  const predEffCount = hasDynCount ? 'min(uParams.count, dynCountBuf[0u])' : 'uParams.count';
+  const scatDynBinding = hasDynCount ? '@group(0) @binding(6) var<storage, read> dynCountBuf: array<u32>;\n' : '';
+  const scatEffCount = hasDynCount ? 'min(uCmp.count, dynCountBuf[0u])' : 'uCmp.count';
 
+  const predNormHelpers = [2, 3, 4]
+    .filter((w) => predWgsl.includes(`g4_cg_norm_vec${w}(`))
+    .map((w) => `fn g4_cg_norm_vec${w}(v: vec${w}<f32>) -> vec${w}<f32> {\n  let d = dot(v, v);\n  return select(vec${w}<f32>(0.0), v * inverseSqrt(max(d, 1e-20)), d > 1e-20);\n}`)
+    .join('\n');
   const predPassWgsl = `${structDecls ? `${structDecls}\n\n` : ''}${uniStruct}
 
 @group(0) @binding(0) var<uniform> uParams: CgUniforms;
 @group(0) @binding(1) var<storage, read> srcBuf: array<${tWgsl}>;
 @group(0) @binding(2) var<storage, read> maskBuf: array<u32>;
 @group(0) @binding(3) var<storage, read_write> flagsOut: array<u32>;
-
+${predDynBinding}${predNormHelpers ? `\n${predNormHelpers}\n` : ''}
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
-fn cs_compact_flags(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
+fn cs_compact_flags(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
+) {
+  let idx = (wid.y * nwg.x + wid.x) * ${SCAN_WG_SIZE}u + lid.x;
+  let effCount = ${predEffCount};
   if (idx >= uParams.count) { return; }
+  if (idx >= effCount) {
+    flagsOut[idx] = 0u;
+    return;
+  }
   let srcVal = ${node.type === 'bool' ? '(srcBuf[idx] != 0u)' : 'srcBuf[idx]'};
   let keep = ${predWgsl};
   flagsOut[idx] = select(0u, 1u, keep);
@@ -1095,17 +1210,26 @@ fn cs_compact_flags(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(3) var<storage, read> offsetsBuf: array<u32>;
 @group(0) @binding(4) var<storage, read_write> outBuf: array<${tWgsl}>;
 @group(0) @binding(5) var<storage, read_write> countOut: array<u32>;
-
+${scatDynBinding}
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
-fn cs_compact_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
-  if (idx >= uCmp.count) { return; }
+fn cs_compact_scatter(
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
+) {
+  let idx = (wid.y * nwg.x + wid.x) * ${SCAN_WG_SIZE}u + lid.x;
+  let effCount = ${scatEffCount};
+  if (effCount == 0u) {
+    if (idx == 0u) { countOut[0u] = 0u; }
+    return;
+  }
+  if (idx >= effCount) { return; }
   let flag = flagsBuf[idx];
   let dst = offsetsBuf[idx];
   if (flag != 0u) {
     outBuf[dst] = srcBuf[idx];
   }
-  if (idx + 1u == uCmp.count) {
+  if (idx + 1u == effCount) {
     countOut[0u] = dst + flag;
   }
 }
@@ -1114,16 +1238,18 @@ fn cs_compact_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   return { predPassWgsl, scatterWgsl };
 }
 
-function buildRadixSortWgsl(node, structs) {
+function buildRadixSortWgsl(node, structs, hasDynCount = false) {
   const radixBits = node.radixBits === 8 ? 8 : 4;
   const bins = 1 << radixBits;
   const mask = bins - 1;
   const hasVals = Boolean(node.values);
   const valWgsl = hasVals ? wgslTypeName(node.valuesType, structs) : 'u32';
+  const dynBinding = hasDynCount ? '@group(0) @binding(7) var<storage, read> dynCountBuf: array<u32>;\n' : '';
+  const effCountExpr = hasDynCount ? 'min(rUni.count, dynCountBuf[0u])' : 'rUni.count';
 
   // Race-free 2-pass reduce-then-scan LSD radix sort (NO Decoupled Fallback!), with padded bank-conflict-free scans.
   // Workgroup memory: wgHist (64 B or 1024 B) + wgScan (528 B) = <= 1552 B << 16 KB!
-  // Storage buffers: 6 <= 8!
+  // Storage buffers: 6 (or 7 with dynamic compact count) <= 8!
   return `struct RadixSortUniform {
   count: u32,
   shift: u32,
@@ -1138,7 +1264,7 @@ function buildRadixSortWgsl(node, structs) {
 @group(0) @binding(4) var<storage, read_write> valsOut: array<${valWgsl}>;
 @group(0) @binding(5) var<storage, read_write> blockHist: array<u32>;
 @group(0) @binding(6) var<storage, read_write> spineSums: array<u32>;
-
+${dynBinding}
 var<workgroup> wgHist: array<atomic<u32>, ${bins}>;
 var<workgroup> wgScan: array<u32, ${SCAN_PAD_SIZE}>;
 
@@ -1149,34 +1275,42 @@ fn scanPad(idx: u32) -> u32 {
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_histogram(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
+  let wgIdx = wid.y * nwg.x + wid.x;
+  if (wgIdx >= rUni.numBlocks) { return; }
   let l = lid.x;
   for (var b: u32 = l; b < ${bins}u; b = b + ${SCAN_WG_SIZE}u) {
     atomicStore(&wgHist[b], 0u);
   }
   workgroupBarrier();
 
-  let gid = wid.x * ${SCAN_WG_SIZE}u + l;
-  if (gid < rUni.count) {
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + l;
+  let effCount = ${effCountExpr};
+  if (gid < effCount) {
     let digit = (keysIn[gid] >> rUni.shift) & ${mask}u;
     atomicAdd(&wgHist[digit], 1u);
   }
   workgroupBarrier();
 
   for (var b: u32 = l; b < ${bins}u; b = b + ${SCAN_WG_SIZE}u) {
-    blockHist[b * rUni.numBlocks + wid.x] = atomicLoad(&wgHist[b]);
+    blockHist[b * rUni.numBlocks + wgIdx] = atomicLoad(&wgHist[b]);
   }
 }
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_scan_blocks(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
+  let wgIdx = wid.y * nwg.x + wid.x;
+  let histBlocks = (rUni.totalHist + ${SCAN_WG_SIZE - 1}u) / ${SCAN_WG_SIZE}u;
+  if (wgIdx >= histBlocks) { return; }
   let l = lid.x;
   let pl = scanPad(l);
-  let gid = wid.x * ${SCAN_WG_SIZE}u + l;
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + l;
   wgScan[pl] = select(0u, blockHist[gid], gid < rUni.totalHist);
   workgroupBarrier();
 
@@ -1191,7 +1325,7 @@ fn cs_radix_scan_blocks(
     workgroupBarrier();
   }
   if (l == 0u) {
-    spineSums[wid.x] = wgScan[${SCAN_LAST_PAD}u];
+    spineSums[wgIdx] = wgScan[${SCAN_LAST_PAD}u];
     wgScan[${SCAN_LAST_PAD}u] = 0u;
   }
   workgroupBarrier();
@@ -1262,22 +1396,28 @@ fn cs_radix_scan_spine(@builtin(local_invocation_id) lid: vec3<u32>) {
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_add_spine(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
-  let gid = wid.x * ${SCAN_WG_SIZE}u + lid.x;
-  if (gid < rUni.totalHist && wid.x > 0u) {
-    blockHist[gid] = blockHist[gid] + spineSums[wid.x];
+  let wgIdx = wid.y * nwg.x + wid.x;
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + lid.x;
+  if (gid < rUni.totalHist && wgIdx > 0u) {
+    blockHist[gid] = blockHist[gid] + spineSums[wgIdx];
   }
 }
 
 @compute @workgroup_size(${SCAN_WG_SIZE}, 1, 1)
 fn cs_radix_scatter(
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>
 ) {
+  let wgIdx = wid.y * nwg.x + wid.x;
+  if (wgIdx >= rUni.numBlocks) { return; }
   let l = lid.x;
-  let gid = wid.x * ${SCAN_WG_SIZE}u + l;
-  let inBounds = gid < rUni.count;
+  let gid = wgIdx * ${SCAN_WG_SIZE}u + l;
+  let effCount = ${effCountExpr};
+  let inBounds = gid < effCount;
   let key = select(0u, keysIn[gid], inBounds);
   let digit = (key >> rUni.shift) & ${mask}u;
   wgScan[l] = select(0xffffffffu, digit, inBounds);
@@ -1290,7 +1430,7 @@ fn cs_radix_scatter(
         localRank = localRank + 1u;
       }
     }
-    let dst = blockHist[digit * rUni.numBlocks + wid.x] + localRank;
+    let dst = blockHist[digit * rUni.numBlocks + wgIdx] + localRank;
     keysOut[dst] = key;
     ${hasVals ? 'valsOut[dst] = valsIn[gid];' : ''}
   }
@@ -1300,7 +1440,7 @@ fn cs_radix_scatter(
 
 const INDIRECT_DISPATCH_ARGS_WGSL = `struct IndirectCfg {
   wgSize: u32,
-  pad0: u32,
+  maxWgX: u32,
   pad1: u32,
   pad2: u32,
 };
@@ -1313,8 +1453,14 @@ const INDIRECT_DISPATCH_ARGS_WGSL = `struct IndirectCfg {
 fn cs_build_indirect_args() {
   let n = countBuf[0u];
   let groups = (n + uCfg.wgSize - 1u) / max(1u, uCfg.wgSize);
-  indirectArgs[0u] = groups;
-  indirectArgs[1u] = 1u;
+  let maxX = max(1u, uCfg.maxWgX);
+  if (groups <= maxX) {
+    indirectArgs[0u] = groups;
+    indirectArgs[1u] = 1u;
+  } else {
+    indirectArgs[0u] = maxX;
+    indirectArgs[1u] = (groups + maxX - 1u) / maxX;
+  }
   indirectArgs[2u] = 1u;
 }
 `;
@@ -1371,15 +1517,37 @@ export function compileComputeGraph(rawAst, opts = {}) {
     }
   }
 
+  // Propagate dynamic element counts from compact() outputs through downstream nodes so GPU
+  // passes never process stale tail elements beyond countBuf[0].
+  const dynCountOf = new Map(); // nodeId -> countBufferId
+  for (const n of ast.nodes) {
+    if (n.kind === 'compact') {
+      dynCountOf.set(n.id, n.countId);
+    } else if (n.kind === 'map') {
+      const inherited = n.indirectCountId ?? n.sources.map((s) => dynCountOf.get(s)).find(Boolean) ?? null;
+      if (inherited) dynCountOf.set(n.id, inherited);
+    } else if (n.kind === 'prefixSum') {
+      const inherited = dynCountOf.get(n.source) ?? null;
+      if (inherited) dynCountOf.set(n.id, inherited);
+    } else if (n.kind === 'radixSort') {
+      const inherited = dynCountOf.get(n.keys) ?? null;
+      if (inherited) {
+        dynCountOf.set(n.id, inherited);
+        if (n.valuesOutId) dynCountOf.set(n.valuesOutId, inherited);
+      }
+    }
+  }
+
   // Element-wise kernel fusion: identify single-use non-output map nodes consumed only by a downstream map
-  // sharing the same indirectCountId (domain).
+  // sharing the same effective indirect/dynamic count (domain).
   const fusedInto = new Map(); // childMapId -> parentMapId (or chain root)
+  const effCountOf = (m) => m.indirectCountId ?? dynCountOf.get(m.id) ?? null;
   const canInlineMap = (id, consumerNode) => {
     if (!enableFusion) return false;
     const m = nodeMap.get(id);
     if (!m || m.kind !== 'map' || m.noFuse) return false;
     if (outputIdSet.has(id)) return false;
-    if ((m.indirectCountId ?? null) !== (consumerNode.indirectCountId ?? null)) return false;
+    if (effCountOf(m) !== effCountOf(consumerNode)) return false;
     const consumers = consumerMap.get(id) ?? [];
     return consumers.length === 1 && consumers[0] === consumerNode.id;
   };
@@ -1411,7 +1579,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
     const consumers = consumerMap.get(n.id) ?? [];
     if (enableFusion && !n.noFuse && !outputIdSet.has(n.id) && consumers.length === 1) {
       const c = nodeMap.get(consumers[0]);
-      if (c && c.kind === 'map' && (c.indirectCountId ?? null) === (n.indirectCountId ?? null)) {
+      if (c && c.kind === 'map' && effCountOf(c) === effCountOf(n)) {
         // Will be folded into `c` when `c` is compiled
         continue;
       }
@@ -1476,9 +1644,10 @@ export function compileComputeGraph(rawAst, opts = {}) {
         }
       }
 
-      // Reserve 1 storage slot for output + optional 1 slot for indirectCount if used
-      const hasIndirect = Boolean(n.indirectCountId);
-      const indirectBufferId = hasIndirect ? ensureIndirectPass(n.indirectCountId, n.workgroupSize) : null;
+      // Reserve 1 storage slot for output + optional 1 slot for indirectCount if used (or inherited from compact)
+      const effectiveIndirectCountId = effCountOf(n);
+      const hasIndirect = Boolean(effectiveIndirectCountId);
+      const indirectBufferId = hasIndirect ? ensureIndirectPass(effectiveIndirectCountId, n.workgroupSize) : null;
       const reservedWrite = 1 + (hasIndirect ? 1 : 0);
       const directBudget = maxStorage - reservedWrite;
 
@@ -1523,17 +1692,17 @@ export function compileComputeGraph(rawAst, opts = {}) {
       if (hasIndirect) {
         const b = bindingIdx++;
         bindingLines.push(`@group(0) @binding(${b}) var<storage, read> indirectCountBuf: array<u32>;`);
-        storageBindings.push({ binding: b, id: n.indirectCountId, access: 'read', type: 'u32' });
-        countGuardExpr = 'indirectCountBuf[0u]';
+        storageBindings.push({ binding: b, id: effectiveIndirectCountId, access: 'read', type: 'u32' });
+        countGuardExpr = 'min(uParams.count, indirectCountBuf[0u])';
       }
 
       const outBinding = bindingIdx++;
       bindingLines.push(`@group(0) @binding(${outBinding}) var<storage, read_write> outBuf: array<${wgslTypeName(n.type, structs)}>;`);
       storageBindings.push({ binding: outBinding, id: n.id, access: 'read_write', type: n.type });
 
-      // Emit fused body statements
+      // Emit fused body statements with 2D-safe linearized workgroup index
       const bodyLines = [
-        '  let idx = gid.x;',
+        `  let idx = (wid.y * nwg.x + wid.x) * ${n.workgroupSize}u + lid.x;`,
         `  if (idx >= ${countGuardExpr}) { return; }`,
       ];
       const localVarByNode = new Map();
@@ -1554,7 +1723,14 @@ export function compileComputeGraph(rawAst, opts = {}) {
         }
       }
 
-      const wgsl = `${structDecls ? `${structDecls}\n\n` : ''}${uniStruct}\n\n${bindingLines.join('\n')}\n\n@compute @workgroup_size(${n.workgroupSize}, 1, 1)\nfn cs_map_${n.id}(@builtin(global_invocation_id) gid: vec3<u32>) {\n${bodyLines.join('\n')}\n}\n`;
+      const cgNormHelpers = [];
+      for (const w of [2, 3, 4]) {
+        if (bodyLines.some((l) => l.includes(`g4_cg_norm_vec${w}(`))) {
+          cgNormHelpers.push(`fn g4_cg_norm_vec${w}(v: vec${w}<f32>) -> vec${w}<f32> {\n  let d = dot(v, v);\n  return select(vec${w}<f32>(0.0), v * inverseSqrt(max(d, 1e-20)), d > 1e-20);\n}`);
+        }
+      }
+      const normHelperBlock = cgNormHelpers.length > 0 ? `${cgNormHelpers.join('\n')}\n\n` : '';
+      const wgsl = `${structDecls ? `${structDecls}\n\n` : ''}${uniStruct}\n\n${bindingLines.join('\n')}\n\n${normHelperBlock}@compute @workgroup_size(${n.workgroupSize}, 1, 1)\nfn cs_map_${n.id}(\n  @builtin(local_invocation_id) lid: vec3<u32>,\n  @builtin(workgroup_id) wid: vec3<u32>,\n  @builtin(num_workgroups) nwg: vec3<u32>\n) {\n${bodyLines.join('\n')}\n}\n`;
 
       passes.push({
         id: n.id,
@@ -1569,28 +1745,31 @@ export function compileComputeGraph(rawAst, opts = {}) {
         storageBufferCount: storageBindings.length,
         workgroupMemoryBytes: 0,
         workgroupSize: n.workgroupSize,
-        indirectDispatch: hasIndirect ? { countId: n.indirectCountId, indirectBufferId, workgroupSize: n.workgroupSize } : null,
+        indirectDispatch: hasIndirect ? { countId: effectiveIndirectCountId, indirectBufferId, workgroupSize: n.workgroupSize } : null,
         wgsl,
         entryPoint: `cs_map_${n.id}`,
       });
     } else if (n.kind === 'reduce') {
-      const wgsl = buildReduceWgsl(n, structs);
+      const dynamicCountId = dynCountOf.get(n.source) ?? null;
+      const wgsl = buildReduceWgsl(n, structs, Boolean(dynamicCountId));
       const elemBytes = normalizeTypeSpec(n.type, structs).size;
       passes.push({
         id: n.id,
         kind: 'reduce',
         op: n.op,
         sourceId: n.source,
+        dynamicCountId,
         outputId: n.id,
         outputType: n.type,
         wgsl,
         entryPoints: ['cs_reduce_blocks', 'cs_reduce_final'],
-        storageBufferCount: 2,
+        storageBufferCount: dynamicCountId ? 3 : 2,
         workgroupMemoryBytes: SCAN_WG_SIZE * elemBytes,
         workgroupSize: SCAN_WG_SIZE,
       });
     } else if (n.kind === 'prefixSum') {
-      const wgsl = buildPrefixSumWgsl(n, structs);
+      const dynamicCountId = dynCountOf.get(n.source) ?? null;
+      const wgsl = buildPrefixSumWgsl(n, structs, Boolean(dynamicCountId));
       const elemBytes = normalizeTypeSpec(n.type, structs).size;
       passes.push({
         id: n.id,
@@ -1598,21 +1777,24 @@ export function compileComputeGraph(rawAst, opts = {}) {
         op: n.op,
         exclusive: n.exclusive,
         sourceId: n.source,
+        dynamicCountId,
         outputId: n.id,
         outputType: n.type,
         wgsl,
         entryPoints: ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine'],
-        storageBufferCount: 3,
+        storageBufferCount: dynamicCountId ? 4 : 3,
         workgroupMemoryBytes: SCAN_PAD_SIZE * elemBytes,
         workgroupSize: SCAN_WG_SIZE,
       });
     } else if (n.kind === 'compact') {
-      const { predPassWgsl, scatterWgsl } = buildCompactWgsl(n, structs, ast.uniforms);
-      const scanWgsl = buildPrefixSumWgsl({ type: 'u32', op: 'sum', exclusive: true }, structs);
+      const dynamicCountId = dynCountOf.get(n.source) ?? null;
+      const { predPassWgsl, scatterWgsl } = buildCompactWgsl(n, structs, ast.uniforms, Boolean(dynamicCountId));
+      const scanWgsl = buildPrefixSumWgsl({ type: 'u32', op: 'sum', exclusive: true }, structs, false);
       passes.push({
         id: n.id,
         kind: 'compact',
         sourceId: n.source,
+        dynamicCountId,
         maskId: n.maskId,
         predicateExpr: n.predicateExpr,
         outputId: n.id,
@@ -1622,12 +1804,13 @@ export function compileComputeGraph(rawAst, opts = {}) {
         predWgsl: predPassWgsl,
         scanWgsl,
         entryPoints: ['cs_compact_flags', 'cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine', 'cs_compact_scatter'],
-        storageBufferCount: 5, // scatter stage uses 5 storage buffers <= 8
+        storageBufferCount: dynamicCountId ? 6 : 5, // scatter stage uses <= 6 storage buffers <= 8
         workgroupMemoryBytes: SCAN_PAD_SIZE * 4,
         workgroupSize: SCAN_WG_SIZE,
       });
     } else if (n.kind === 'radixSort') {
-      const wgsl = buildRadixSortWgsl(n, structs);
+      const dynamicCountId = dynCountOf.get(n.keys) ?? null;
+      const wgsl = buildRadixSortWgsl(n, structs, Boolean(dynamicCountId));
       const bins = 1 << n.radixBits;
       passes.push({
         id: n.id,
@@ -1635,6 +1818,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         keysId: n.keys,
         valuesId: n.values,
         valuesType: n.valuesType,
+        dynamicCountId,
         outputId: n.id,
         valuesOutId: n.valuesOutId,
         radixBits: n.radixBits,
@@ -1642,7 +1826,7 @@ export function compileComputeGraph(rawAst, opts = {}) {
         sortPasses: n.passes,
         wgsl,
         entryPoints: ['cs_radix_histogram', 'cs_radix_scan_blocks', 'cs_radix_scan_spine', 'cs_radix_add_spine', 'cs_radix_scatter'],
-        storageBufferCount: 6, // <= 8
+        storageBufferCount: dynamicCountId ? 7 : 6, // <= 8
         workgroupMemoryBytes: (bins + SCAN_PAD_SIZE) * 4, // <= 1552 B << 16 KB
         workgroupSize: SCAN_WG_SIZE,
       });
@@ -1717,9 +1901,9 @@ function evalExprCpu(expr, env) {
     }
     case 'cast': {
       const v = evalExprCpu(expr.args[0], env);
-      if (expr.type === 'u32') return v >>> 0;
-      if (expr.type === 'i32') return v | 0;
-      return f32r(v);
+      const sc = scalarOfType(expr.type);
+      const fn = sc === 'u32' ? (x) => (x >>> 0) : sc === 'i32' ? (x) => (x | 0) : f32r;
+      return Array.isArray(v) ? v.map(fn) : fn(v);
     }
     case 'add':
     case 'sub':
@@ -1740,7 +1924,11 @@ function evalExprCpu(expr, env) {
         if (expr.op === 'add') return sc === 'u32' ? ((x + y) >>> 0) : sc === 'i32' ? ((x + y) | 0) : f32r(x + y);
         if (expr.op === 'sub') return sc === 'u32' ? ((x - y) >>> 0) : sc === 'i32' ? ((x - y) | 0) : f32r(x - y);
         if (expr.op === 'mul') return sc === 'u32' ? (Math.imul(x, y) >>> 0) : sc === 'i32' ? Math.imul(x, y) : f32r(x * y);
-        if (expr.op === 'div') return sc === 'u32' ? ((y ? Math.trunc(x / y) : 0) >>> 0) : sc === 'i32' ? ((y ? Math.trunc(x / y) : 0) | 0) : f32r(x / y);
+        if (expr.op === 'div') {
+          if (sc === 'u32') return (y === 0 ? x : Math.trunc(x / y)) >>> 0;
+          if (sc === 'i32') return (y === 0 ? x : (x === -2147483648 && y === -1) ? -2147483648 : Math.trunc(x / y)) | 0;
+          return f32r(x / y);
+        }
         if (expr.op === 'min') return x < y ? x : y;
         if (expr.op === 'max') return x > y ? x : y;
         if (expr.op === 'pow') return f32r(Math.pow(x, y));
@@ -1774,16 +1962,22 @@ function evalExprCpu(expr, env) {
     case 'fract': { const v = evalExprCpu(expr.args[0], env); return Array.isArray(v) ? v.map((x) => f32r(x - Math.floor(x))) : f32r(v - Math.floor(v)); }
     case 'fma': {
       const a = evalExprCpu(expr.args[0], env), b = evalExprCpu(expr.args[1], env), c = evalExprCpu(expr.args[2], env);
-      return Array.isArray(a) ? a.map((x, i) => f32r(f32r(x * b[i]) + c[i])) : f32r(f32r(a * b) + c);
+      return Array.isArray(a)
+        ? a.map((x, i) => f32r(f32r(x * (Array.isArray(b) ? b[i] : b)) + (Array.isArray(c) ? c[i] : c)))
+        : f32r(f32r(a * b) + c);
     }
     case 'clamp': {
       const x = evalExprCpu(expr.args[0], env), lo = evalExprCpu(expr.args[1], env), hi = evalExprCpu(expr.args[2], env);
       const cl = (v, a, b) => (v < a ? a : v > b ? b : v);
-      return Array.isArray(x) ? x.map((v, i) => cl(v, lo[i], hi[i])) : cl(x, lo, hi);
+      return Array.isArray(x)
+        ? x.map((v, i) => cl(v, Array.isArray(lo) ? lo[i] : lo, Array.isArray(hi) ? hi[i] : hi))
+        : cl(x, lo, hi);
     }
     case 'mix': {
       const a = evalExprCpu(expr.args[0], env), b = evalExprCpu(expr.args[1], env), t = evalExprCpu(expr.args[2], env);
-      return Array.isArray(a) ? a.map((v, i) => f32r(v + (b[i] - v) * t[i])) : f32r(a + (b - a) * t);
+      return Array.isArray(a)
+        ? a.map((v, i) => f32r(v + ((Array.isArray(b) ? b[i] : b) - v) * (Array.isArray(t) ? t[i] : t)))
+        : f32r(a + (b - a) * t);
     }
     case 'dot': {
       const a = evalExprCpu(expr.args[0], env), b = evalExprCpu(expr.args[1], env);
@@ -1971,9 +2165,34 @@ function bytesEqual(a, b) {
   return true;
 }
 
-function getCachedPipeGroup(cache, device, key, code, entries, entryPoints) {
+function getMaxWorkgroupsPerDim(device) {
+  const lim = device?.limits?.maxComputeWorkgroupsPerDimension;
+  return Number.isFinite(lim) && lim >= 1 ? Math.floor(lim) : DEFAULT_MAX_WORKGROUPS_PER_DIM;
+}
+
+function dispatch1D(cp, totalGroups, maxPerDim, label = 'ComputeGraph') {
+  const n = Math.max(1, Math.ceil(totalGroups));
+  if (n <= maxPerDim) {
+    cp.dispatchWorkgroups(n, 1, 1);
+    return;
+  }
+  const gx = maxPerDim;
+  const gy = Math.ceil(n / maxPerDim);
+  if (gy > maxPerDim) {
+    throw new RangeError(
+      `${label}: dispatch of ${n} workgroups (${gx}x${gy}) exceeds maxComputeWorkgroupsPerDimension (${maxPerDim})`,
+    );
+  }
+  cp.dispatchWorkgroups(gx, gy, 1);
+}
+
+const reportedValidationKeys = new Set();
+
+function getCachedPipeGroup(cache, device, key, code, entries, entryPoints, onValidationError = null) {
   let cached = cache.get(key);
   if (cached && cached.device === device) return cached;
+  const hasScopes = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+  if (hasScopes) device.pushErrorScope('validation');
   const bgl = device.createBindGroupLayout({ entries });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
   const module = device.createShaderModule({ code });
@@ -1981,7 +2200,41 @@ function getCachedPipeGroup(cache, device, key, code, entries, entryPoints) {
   for (const ep of entryPoints) {
     pipes[ep] = device.createComputePipeline({ layout, compute: { module, entryPoint: ep } });
   }
-  cached = { device, bgl, pipes };
+  const checks = [];
+  if (typeof module?.getCompilationInfo === 'function') {
+    checks.push(
+      Promise.resolve(module.getCompilationInfo()).then((info) => {
+        const errs = (info?.messages ?? []).filter((m) => m?.type === 'error');
+        if (errs.length > 0) {
+          const msg = errs.map((e) => `${e.lineNum ?? '?'}:${e.linePos ?? '?'} ${e.message}`).join('; ');
+          return new Error(`ComputeGraph WGSL compilation error in "${key}": ${msg}`);
+        }
+        return null;
+      }).catch(() => null),
+    );
+  }
+  if (hasScopes) {
+    checks.push(
+      Promise.resolve(device.popErrorScope()).then((err) => (
+        err ? new Error(`ComputeGraph WebGPU validation error in "${key}": ${err.message ?? err}`) : null
+      )).catch(() => null),
+    );
+  }
+  const validationPromise = checks.length > 0
+    ? Promise.all(checks).then((errs) => {
+      const first = errs.find(Boolean) ?? null;
+      if (first) {
+        cached.validationError = first;
+        if (!reportedValidationKeys.has(first.message)) {
+          reportedValidationKeys.add(first.message);
+          console.error(first.message);
+        }
+        if (onValidationError) onValidationError(first);
+      }
+      return first;
+    })
+    : Promise.resolve(null);
+  cached = { device, bgl, pipes, validationError: null, validationPromise };
   cache.set(key, cached);
   return cached;
 }
@@ -1996,6 +2249,7 @@ export class ComputeGraphRunner {
     this.gpuPipelines = new Map();
     this.gpuResources = [];
     this.encodeCache = null;
+    this.lastValidationError = null;
   }
 
   /**
@@ -2056,11 +2310,29 @@ export class ComputeGraphRunner {
         lengths.set(pass.outputId, count);
       } else if (pass.kind === 'reduce') {
         const src = buffers.get(pass.sourceId);
-        let acc = reduceIdentityCpu(pass.op, pass.outputType);
-        for (let i = 0; i < src.length; i++) {
-          acc = reduceCombineCpu(pass.op, pass.outputType, acc, src[i]);
+        const n = src.length;
+        const idVal = () => reduceIdentityCpu(pass.op, pass.outputType);
+        const comb = (a, b) => reduceCombineCpu(pass.op, pass.outputType, a, b);
+        const numBlocks = Math.max(1, Math.ceil(n / SCAN_WG_SIZE));
+        const partials = new Array(numBlocks);
+        const wg = new Array(SCAN_WG_SIZE);
+        for (let b = 0; b < numBlocks; b++) {
+          const base = b * SCAN_WG_SIZE;
+          for (let l = 0; l < SCAN_WG_SIZE; l++) wg[l] = (base + l < n) ? src[base + l] : idVal();
+          for (let s = SCAN_WG_SIZE >> 1; s > 0; s >>= 1) {
+            for (let l = 0; l < s; l++) wg[l] = comb(wg[l], wg[l + s]);
+          }
+          partials[b] = wg[0];
         }
-        const encoded = encodeOutputArrayCpu([acc], pass.outputType, structs);
+        for (let l = 0; l < SCAN_WG_SIZE; l++) {
+          let laneAcc = idVal();
+          for (let i = l; i < numBlocks; i += SCAN_WG_SIZE) laneAcc = comb(laneAcc, partials[i]);
+          wg[l] = laneAcc;
+        }
+        for (let s = SCAN_WG_SIZE >> 1; s > 0; s >>= 1) {
+          for (let l = 0; l < s; l++) wg[l] = comb(wg[l], wg[l + s]);
+        }
+        const encoded = encodeOutputArrayCpu([wg[0]], pass.outputType, structs);
         buffers.set(pass.outputId, encoded);
         lengths.set(pass.outputId, 1);
       } else if (pass.kind === 'prefixSum') {
@@ -2184,9 +2456,15 @@ export class ComputeGraphRunner {
     const enc = device.createCommandEncoder();
     let dispatches = 0;
     let indirectDispatches = 0;
+    const maxWgPerDim = getMaxWorkgroupsPerDim(device);
+    const validationChecks = [];
+    const onValErr = (err) => { this.lastValidationError = err; };
 
-    const getPipeGroup = (key, code, entries, entryPoints) =>
-      getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints);
+    const getPipeGroup = (key, code, entries, entryPoints) => {
+      const grp = getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints, onValErr);
+      if (grp.validationPromise) validationChecks.push(grp.validationPromise);
+      return grp;
+    };
     const getPipe = (key, code, entryPoint, entries) => {
       const grp = getPipeGroup(`${key}:${entryPoint}`, code, entries, [entryPoint]);
       return { bgl: grp.bgl, pipe: grp.pipes[entryPoint] };
@@ -2201,7 +2479,7 @@ export class ComputeGraphRunner {
       if (pass.kind === 'indirectArgs') {
         const indBuf = mkBuf(16, B.INDIRECT | B.STORAGE | B.COPY_DST | B.COPY_SRC);
         gpuBufs.set(pass.indirectBufferId, indBuf);
-        const uBuf = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([pass.workgroupSize >>> 0, 0, 0, 0]));
+        const uBuf = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([pass.workgroupSize >>> 0, maxWgPerDim >>> 0, 0, 0]));
         const { bgl, pipe } = getPipe(pass.id, pass.wgsl, pass.entryPoint, [
           { binding: 0, visibility: C, buffer: { type: 'uniform' } },
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
@@ -2274,7 +2552,7 @@ export class ComputeGraphRunner {
           cp.dispatchWorkgroupsIndirect(gpuBufs.get(pass.indirectDispatch.indirectBufferId), 0);
           indirectDispatches++;
         } else {
-          cp.dispatchWorkgroups(Math.max(1, Math.ceil(count / pass.workgroupSize)), 1, 1);
+          dispatch1D(cp, Math.max(1, Math.ceil(count / pass.workgroupSize)), maxWgPerDim, `map(${pass.id})`);
         }
         cp.end();
         dispatches++;
@@ -2287,21 +2565,24 @@ export class ComputeGraphRunner {
         gpuBufs.set(pass.outputId, outBuf);
         elemCounts.set(pass.outputId, 1);
 
-        const u1 = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([count >>> 0, 0, 0, 0]));
-        const u2 = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([numBlocks >>> 0, 0, 0, 0]));
+        const u1 = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
+        const u2 = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([numBlocks >>> 0, 1, 0, 0]));
         const entries = [
           { binding: 0, visibility: C, buffer: { type: 'uniform' } },
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 3, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const p1 = getPipe(pass.id, pass.wgsl, 'cs_reduce_blocks', entries);
         const p2 = getPipe(pass.id, pass.wgsl, 'cs_reduce_final', entries);
+        const dynEntry = pass.dynamicCountId ? [{ binding: 3, resource: { buffer: gpuBufs.get(pass.dynamicCountId) } }] : [];
         const bg1 = device.createBindGroup({
           layout: p1.bgl,
           entries: [
             { binding: 0, resource: { buffer: u1 } },
             { binding: 1, resource: { buffer: gpuBufs.get(pass.sourceId) } },
             { binding: 2, resource: { buffer: partialsBuf } },
+            ...dynEntry,
           ],
         });
         const bg2 = device.createBindGroup({
@@ -2310,10 +2591,11 @@ export class ComputeGraphRunner {
             { binding: 0, resource: { buffer: u2 } },
             { binding: 1, resource: { buffer: partialsBuf } },
             { binding: 2, resource: { buffer: outBuf } },
+            ...dynEntry,
           ],
         });
         const cp = enc.beginComputePass();
-        cp.setPipeline(p1.pipe); cp.setBindGroup(0, bg1); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(p1.pipe); cp.setBindGroup(0, bg1); dispatch1D(cp, numBlocks, maxWgPerDim, `reduce(${pass.id})`);
         cp.setPipeline(p2.pipe); cp.setBindGroup(0, bg2); cp.dispatchWorkgroups(1, 1, 1);
         cp.end();
         dispatches += 2;
@@ -2332,6 +2614,7 @@ export class ComputeGraphRunner {
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'storage' } },
           { binding: 3, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 4, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const scanGrp = getPipeGroup(pass.id, pass.wgsl, entries, ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine']);
         const bg = device.createBindGroup({
@@ -2341,14 +2624,15 @@ export class ComputeGraphRunner {
             { binding: 1, resource: { buffer: gpuBufs.get(pass.sourceId) } },
             { binding: 2, resource: { buffer: outBuf } },
             { binding: 3, resource: { buffer: blockSumsBuf } },
+            ...(pass.dynamicCountId ? [{ binding: 4, resource: { buffer: gpuBufs.get(pass.dynamicCountId) } }] : []),
           ],
         });
         const cp = enc.beginComputePass();
         cp.setBindGroup(0, bg);
-        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); dispatch1D(cp, numBlocks, maxWgPerDim, `prefixSum(${pass.id})`);
         cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
         if (numBlocks > 1) {
-          cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); dispatch1D(cp, numBlocks, maxWgPerDim, `prefixSum(${pass.id})`);
           dispatches++;
         }
         cp.end();
@@ -2368,6 +2652,8 @@ export class ComputeGraphRunner {
         elemCounts.set(pass.outputId, count);
         elemCounts.set(pass.countId, 1);
 
+        enc.clearBuffer?.(countBuf, 0, 16);
+
         const uFlagAb = packCgUniforms(count, [], ast.uniforms, uniformValues);
         const uFlag = mkBuf(uFlagAb.byteLength, B.UNIFORM | B.COPY_DST, uFlagAb);
         const uScan = mkBuf(16, B.UNIFORM | B.COPY_DST, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
@@ -2378,6 +2664,7 @@ export class ComputeGraphRunner {
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 3, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 4, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ]);
         const bgFlags = device.createBindGroup({
           layout: pFlags.bgl,
@@ -2386,6 +2673,7 @@ export class ComputeGraphRunner {
             { binding: 1, resource: { buffer: gpuBufs.get(pass.sourceId) } },
             { binding: 2, resource: { buffer: dummyMask } },
             { binding: 3, resource: { buffer: flagsBuf } },
+            ...(pass.dynamicCountId ? [{ binding: 4, resource: { buffer: gpuBufs.get(pass.dynamicCountId) } }] : []),
           ],
         });
 
@@ -2413,6 +2701,7 @@ export class ComputeGraphRunner {
           { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 4, visibility: C, buffer: { type: 'storage' } },
           { binding: 5, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 6, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ]);
         const bgScat = device.createBindGroup({
           layout: pScat.bgl,
@@ -2423,16 +2712,17 @@ export class ComputeGraphRunner {
             { binding: 3, resource: { buffer: offsetsBuf } },
             { binding: 4, resource: { buffer: outBuf } },
             { binding: 5, resource: { buffer: countBuf } },
+            ...(pass.dynamicCountId ? [{ binding: 6, resource: { buffer: gpuBufs.get(pass.dynamicCountId) } }] : []),
           ],
         });
 
         const cp = enc.beginComputePass();
-        cp.setPipeline(pFlags.pipe); cp.setBindGroup(0, bgFlags); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(pFlags.pipe); cp.setBindGroup(0, bgFlags); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.setBindGroup(0, bgScan);
-        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
-        if (numBlocks > 1) { cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1); dispatches++; }
-        cp.setPipeline(pScat.pipe); cp.setBindGroup(0, bgScat); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        if (numBlocks > 1) { cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`); dispatches++; }
+        cp.setPipeline(pScat.pipe); cp.setBindGroup(0, bgScat); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.end();
         dispatches += 4;
       } else if (pass.kind === 'radixSort') {
@@ -2464,6 +2754,7 @@ export class ComputeGraphRunner {
           { binding: 4, visibility: C, buffer: { type: 'storage' } },
           { binding: 5, visibility: C, buffer: { type: 'storage' } },
           { binding: 6, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 7, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const radixGrp = getPipeGroup(pass.id, pass.wgsl, entries, [
           'cs_radix_histogram', 'cs_radix_scan_blocks', 'cs_radix_scan_spine', 'cs_radix_add_spine', 'cs_radix_scatter',
@@ -2482,15 +2773,16 @@ export class ComputeGraphRunner {
               { binding: 4, resource: { buffer: even ? valsB : valsA } },
               { binding: 5, resource: { buffer: histBuf } },
               { binding: 6, resource: { buffer: spineBuf } },
+              ...(pass.dynamicCountId ? [{ binding: 7, resource: { buffer: gpuBufs.get(pass.dynamicCountId) } }] : []),
             ],
           });
           const cp = enc.beginComputePass();
           cp.setBindGroup(0, bg);
-          cp.setPipeline(radixGrp.pipes.cs_radix_histogram); cp.dispatchWorkgroups(numBlocks, 1, 1);
-          cp.setPipeline(radixGrp.pipes.cs_radix_scan_blocks); cp.dispatchWorkgroups(histBlocks, 1, 1);
+          cp.setPipeline(radixGrp.pipes.cs_radix_histogram); dispatch1D(cp, numBlocks, maxWgPerDim, `radixSort(${pass.id})`);
+          cp.setPipeline(radixGrp.pipes.cs_radix_scan_blocks); dispatch1D(cp, histBlocks, maxWgPerDim, `radixSort(${pass.id})`);
           cp.setPipeline(radixGrp.pipes.cs_radix_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
-          if (histBlocks > 1) { cp.setPipeline(radixGrp.pipes.cs_radix_add_spine); cp.dispatchWorkgroups(histBlocks, 1, 1); dispatches++; }
-          cp.setPipeline(radixGrp.pipes.cs_radix_scatter); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          if (histBlocks > 1) { cp.setPipeline(radixGrp.pipes.cs_radix_add_spine); dispatch1D(cp, histBlocks, maxWgPerDim, `radixSort(${pass.id})`); dispatches++; }
+          cp.setPipeline(radixGrp.pipes.cs_radix_scatter); dispatch1D(cp, numBlocks, maxWgPerDim, `radixSort(${pass.id})`);
           cp.end();
           dispatches += 4;
         }
@@ -2515,6 +2807,7 @@ export class ComputeGraphRunner {
       buffers: gpuBufs,
       dispatches,
       indirectDispatches,
+      validation: Promise.all(validationChecks).then((errs) => errs.find(Boolean) ?? null),
       destroy() {
         for (const b of created) {
           try { b?.destroy(); } catch { /* already freed */ }
@@ -2640,8 +2933,14 @@ export class ComputeGraphRunner {
       return bg;
     };
 
-    const getPipeGroup = (key, code, entries, entryPoints) =>
-      getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints);
+    const maxWgPerDim = getMaxWorkgroupsPerDim(device);
+    const validationChecks = [];
+    const onValErr = (err) => { this.lastValidationError = err; };
+    const getPipeGroup = (key, code, entries, entryPoints) => {
+      const grp = getCachedPipeGroup(this.gpuPipelines, device, key, code, entries, entryPoints, onValErr);
+      if (grp.validationPromise) validationChecks.push(grp.validationPromise);
+      return grp;
+    };
     const getPipe = (key, code, entryPoint, entries) => {
       const grp = getPipeGroup(`${key}:${entryPoint}`, code, entries, [entryPoint]);
       return { bgl: grp.bgl, pipe: grp.pipes[entryPoint] };
@@ -2719,7 +3018,7 @@ export class ComputeGraphRunner {
       if (pass.kind === 'indirectArgs') {
         const indBuf = getScratch(`ind:${pass.indirectBufferId}`, 16, B.INDIRECT | B.STORAGE | B.COPY_DST | B.COPY_SRC);
         gpuBufs.set(pass.indirectBufferId, indBuf);
-        const uBuf = writeUniform(`u:${pass.id}`, new Uint32Array([pass.workgroupSize >>> 0, 0, 0, 0]));
+        const uBuf = writeUniform(`u:${pass.id}`, new Uint32Array([pass.workgroupSize >>> 0, maxWgPerDim >>> 0, 0, 0]));
         const { bgl, pipe } = getPipe(pass.id, pass.wgsl, pass.entryPoint, [
           { binding: 0, visibility: C, buffer: { type: 'uniform' } },
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
@@ -2788,7 +3087,7 @@ export class ComputeGraphRunner {
           cp.dispatchWorkgroupsIndirect(gpuBufs.get(pass.indirectDispatch.indirectBufferId), 0);
           indirectDispatches++;
         } else {
-          cp.dispatchWorkgroups(Math.max(1, Math.ceil(count / pass.workgroupSize)), 1, 1);
+          dispatch1D(cp, Math.max(1, Math.ceil(count / pass.workgroupSize)), maxWgPerDim, `map(${pass.id})`);
         }
         cp.end();
         dispatches++;
@@ -2801,27 +3100,31 @@ export class ComputeGraphRunner {
         gpuBufs.set(pass.outputId, outBuf);
         elemCounts.set(pass.outputId, 1);
 
-        const u1 = writeUniform(`u:${pass.id}:1`, new Uint32Array([count >>> 0, 0, 0, 0]));
-        const u2 = writeUniform(`u:${pass.id}:2`, new Uint32Array([numBlocks >>> 0, 0, 0, 0]));
+        const u1 = writeUniform(`u:${pass.id}:1`, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
+        const u2 = writeUniform(`u:${pass.id}:2`, new Uint32Array([numBlocks >>> 0, 1, 0, 0]));
         const entries = [
           { binding: 0, visibility: C, buffer: { type: 'uniform' } },
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 3, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const p1 = getPipe(pass.id, pass.wgsl, 'cs_reduce_blocks', entries);
         const p2 = getPipe(pass.id, pass.wgsl, 'cs_reduce_final', entries);
+        const dynEntry = pass.dynamicCountId ? [{ binding: 3, buffer: gpuBufs.get(pass.dynamicCountId) }] : [];
         const bg1 = getBindGroup(`bg:${pass.id}:1`, p1.bgl, [
           { binding: 0, buffer: u1 },
           { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
           { binding: 2, buffer: partialsBuf },
+          ...dynEntry,
         ]);
         const bg2 = getBindGroup(`bg:${pass.id}:2`, p2.bgl, [
           { binding: 0, buffer: u2 },
           { binding: 1, buffer: partialsBuf },
           { binding: 2, buffer: outBuf },
+          ...dynEntry,
         ]);
         const cp = commandEncoder.beginComputePass();
-        cp.setPipeline(p1.pipe); cp.setBindGroup(0, bg1); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(p1.pipe); cp.setBindGroup(0, bg1); dispatch1D(cp, numBlocks, maxWgPerDim, `reduce(${pass.id})`);
         cp.setPipeline(p2.pipe); cp.setBindGroup(0, bg2); cp.dispatchWorkgroups(1, 1, 1);
         cp.end();
         dispatches += 2;
@@ -2840,6 +3143,7 @@ export class ComputeGraphRunner {
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'storage' } },
           { binding: 3, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 4, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const scanGrp = getPipeGroup(pass.id, pass.wgsl, entries, ['cs_scan_blocks', 'cs_scan_spine', 'cs_scan_add_spine']);
         const bg = getBindGroup(`bg:${pass.id}`, scanGrp.bgl, [
@@ -2847,13 +3151,14 @@ export class ComputeGraphRunner {
           { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
           { binding: 2, buffer: outBuf },
           { binding: 3, buffer: blockSumsBuf },
+          ...(pass.dynamicCountId ? [{ binding: 4, buffer: gpuBufs.get(pass.dynamicCountId) }] : []),
         ]);
         const cp = commandEncoder.beginComputePass();
         cp.setBindGroup(0, bg);
-        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); dispatch1D(cp, numBlocks, maxWgPerDim, `prefixSum(${pass.id})`);
         cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
         if (numBlocks > 1) {
-          cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); dispatch1D(cp, numBlocks, maxWgPerDim, `prefixSum(${pass.id})`);
           dispatches++;
         }
         cp.end();
@@ -2873,6 +3178,8 @@ export class ComputeGraphRunner {
         elemCounts.set(pass.outputId, count);
         elemCounts.set(pass.countId, 1);
 
+        commandEncoder.clearBuffer?.(countBuf, 0, 16);
+
         const uFlag = writeUniform(`u:${pass.id}:f`, packCgUniforms(count, [], ast.uniforms, uniformValues));
         const uScan = writeUniform(`u:${pass.id}:s`, new Uint32Array([count >>> 0, numBlocks >>> 0, 0, 0]));
         const uCmp = writeUniform(`u:${pass.id}:c`, new Uint32Array([count >>> 0, 0, 0, 0]));
@@ -2882,12 +3189,14 @@ export class ComputeGraphRunner {
           { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 3, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 4, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ]);
         const bgFlags = getBindGroup(`bg:${pass.id}:f`, pFlags.bgl, [
           { binding: 0, buffer: uFlag },
           { binding: 1, buffer: gpuBufs.get(pass.sourceId) },
           { binding: 2, buffer: dummyMask },
           { binding: 3, buffer: flagsBuf },
+          ...(pass.dynamicCountId ? [{ binding: 4, buffer: gpuBufs.get(pass.dynamicCountId) }] : []),
         ]);
 
         const scanEntries = [
@@ -2911,6 +3220,7 @@ export class ComputeGraphRunner {
           { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
           { binding: 4, visibility: C, buffer: { type: 'storage' } },
           { binding: 5, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 6, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ]);
         const bgScat = getBindGroup(`bg:${pass.id}:c`, pScat.bgl, [
           { binding: 0, buffer: uCmp },
@@ -2919,15 +3229,16 @@ export class ComputeGraphRunner {
           { binding: 3, buffer: offsetsBuf },
           { binding: 4, buffer: outBuf },
           { binding: 5, buffer: countBuf },
+          ...(pass.dynamicCountId ? [{ binding: 6, buffer: gpuBufs.get(pass.dynamicCountId) }] : []),
         ]);
 
         const cp = commandEncoder.beginComputePass();
-        cp.setPipeline(pFlags.pipe); cp.setBindGroup(0, bgFlags); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(pFlags.pipe); cp.setBindGroup(0, bgFlags); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.setBindGroup(0, bgScan);
-        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        cp.setPipeline(scanGrp.pipes.cs_scan_blocks); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.setPipeline(scanGrp.pipes.cs_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
-        if (numBlocks > 1) { cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); cp.dispatchWorkgroups(numBlocks, 1, 1); dispatches++; }
-        cp.setPipeline(pScat.pipe); cp.setBindGroup(0, bgScat); cp.dispatchWorkgroups(numBlocks, 1, 1);
+        if (numBlocks > 1) { cp.setPipeline(scanGrp.pipes.cs_scan_add_spine); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`); dispatches++; }
+        cp.setPipeline(pScat.pipe); cp.setBindGroup(0, bgScat); dispatch1D(cp, numBlocks, maxWgPerDim, `compact(${pass.id})`);
         cp.end();
         dispatches += 4;
       } else if (pass.kind === 'radixSort') {
@@ -2975,6 +3286,7 @@ export class ComputeGraphRunner {
           { binding: 4, visibility: C, buffer: { type: 'storage' } },
           { binding: 5, visibility: C, buffer: { type: 'storage' } },
           { binding: 6, visibility: C, buffer: { type: 'storage' } },
+          ...(pass.dynamicCountId ? [{ binding: 7, visibility: C, buffer: { type: 'read-only-storage' } }] : []),
         ];
         const radixGrp = getPipeGroup(pass.id, pass.wgsl, entries, [
           'cs_radix_histogram', 'cs_radix_scan_blocks', 'cs_radix_scan_spine', 'cs_radix_add_spine', 'cs_radix_scatter',
@@ -2991,14 +3303,15 @@ export class ComputeGraphRunner {
             { binding: 4, buffer: even ? valsB : valsA },
             { binding: 5, buffer: histBuf },
             { binding: 6, buffer: spineBuf },
+            ...(pass.dynamicCountId ? [{ binding: 7, buffer: gpuBufs.get(pass.dynamicCountId) }] : []),
           ]);
           const cp = commandEncoder.beginComputePass();
           cp.setBindGroup(0, bg);
-          cp.setPipeline(radixGrp.pipes.cs_radix_histogram); cp.dispatchWorkgroups(numBlocks, 1, 1);
-          cp.setPipeline(radixGrp.pipes.cs_radix_scan_blocks); cp.dispatchWorkgroups(histBlocks, 1, 1);
+          cp.setPipeline(radixGrp.pipes.cs_radix_histogram); dispatch1D(cp, numBlocks, maxWgPerDim, `radixSort(${pass.id})`);
+          cp.setPipeline(radixGrp.pipes.cs_radix_scan_blocks); dispatch1D(cp, histBlocks, maxWgPerDim, `radixSort(${pass.id})`);
           cp.setPipeline(radixGrp.pipes.cs_radix_scan_spine); cp.dispatchWorkgroups(1, 1, 1);
-          if (histBlocks > 1) { cp.setPipeline(radixGrp.pipes.cs_radix_add_spine); cp.dispatchWorkgroups(histBlocks, 1, 1); dispatches++; }
-          cp.setPipeline(radixGrp.pipes.cs_radix_scatter); cp.dispatchWorkgroups(numBlocks, 1, 1);
+          if (histBlocks > 1) { cp.setPipeline(radixGrp.pipes.cs_radix_add_spine); dispatch1D(cp, histBlocks, maxWgPerDim, `radixSort(${pass.id})`); dispatches++; }
+          cp.setPipeline(radixGrp.pipes.cs_radix_scatter); dispatch1D(cp, numBlocks, maxWgPerDim, `radixSort(${pass.id})`);
           cp.end();
           dispatches += 4;
         }
@@ -3023,6 +3336,7 @@ export class ComputeGraphRunner {
       indirectDispatches,
       bindGroupCreations,
       bindGroupHits,
+      validation: Promise.all(validationChecks).then((errs) => errs.find(Boolean) ?? null),
     };
   }
 

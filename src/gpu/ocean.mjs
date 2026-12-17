@@ -5,8 +5,16 @@ export const OCEAN_WAVES = Object.freeze([
   [-0.25, -0.968, 0.032, 3.1, 0.18, 1.3], [0.707, -0.707, 0.018, 1.85, 0.14, 1.4],
 ].map(Object.freeze));
 
-export function sampleOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0) {
-  const ws = Math.max(0.15, Math.min(2.2, windSpeed / 8)), as = Math.pow(ws, 0.85), ss = 0.7 + 0.3 * ws;
+export function sampleOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0, opts = null) {
+  const ws = Math.max(0.15, Math.min(2.2, windSpeed / 8)), ss = 0.7 + 0.3 * ws;
+  let as = Math.pow(ws, 0.85);
+  const cam = opts?.cameraPos ?? opts?.camPos ?? null;
+  if (cam && cam.length >= 2) {
+    const cx = Number(cam[0]) || 0;
+    const cz = Number(cam.length >= 3 ? cam[2] : cam[1]) || 0;
+    const u = Math.max(0, Math.min(1, (Math.hypot(x - cx, z - cz) - 140) / 280));
+    as *= 1 - u * u * (3 - 2 * u) * 0.72;
+  }
   let dx = 0, dy = 0, dz = 0, hx = 0, hz = 0;
   for (let i = 0; i < 6; i++) {
     const [wx, wz, a0, wl, st, sm] = OCEAN_WAVES[i], k = 6.283185307179586 / wl, a = a0 * as;
@@ -16,4 +24,4 @@ export function sampleOceanState(x, z, time = 0, windSpeed = 8, waterLevel = 0) 
   const nL = Math.hypot(-hx, 1, -hz) || 1;
   return { height: waterLevel + dy, displacement: [dx, dy, dz], normal: [-hx / nL, 1 / nL, -hz / nL] };
 }
-export const sampleOceanHeight = (x, z, t = 0, ws = 8, wl = 0) => sampleOceanState(x, z, t, ws, wl).height;
+export const sampleOceanHeight = (x, z, t = 0, ws = 8, wl = 0, opts = null) => sampleOceanState(x, z, t, ws, wl, opts).height;

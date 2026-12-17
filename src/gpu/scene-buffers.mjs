@@ -802,7 +802,7 @@ fn cs_lbvh_build_internal(@builtin(global_invocation_id) gid: vec3<u32>) {
 export const LBVH_REFIT_WGSL = `${SCENE_STRUCTS_WGSL}
 struct LbvhRefitUniform {
   count: u32,
-  pad0: u32,
+  step: u32,
   pad1: u32,
   pad2: u32,
 };
@@ -816,27 +816,35 @@ struct LbvhRefitUniform {
 fn cs_lbvh_refit(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   let n = uRefit.count;
-  if (i >= n) { return; }
-
-  let leafIdx = select((n - 1u) + i, 0u, n == 1u);
-  let instIdx = tlasNodes[leafIdx].leftChild;
-  let inst = instances[instIdx];
-  tlasNodes[leafIdx].aabbMin = inst.aabbMin;
-  tlasNodes[leafIdx].aabbMax = inst.aabbMax;
-  if (n == 1u) { return; }
-
-  var cur = tlasNodes[leafIdx].parent;
-  while (cur != 0xffffffffu) {
-    let prev = atomicAdd(&visitCounters[cur], 1u);
-    if (prev == 0u) { break; }
-    let cL = tlasNodes[cur].leftChild;
-    let cR = tlasNodes[cur].rightChild;
-    let mn = min(tlasNodes[cL].aabbMin, tlasNodes[cR].aabbMin);
-    let mx = max(tlasNodes[cL].aabbMax, tlasNodes[cR].aabbMax);
-    tlasNodes[cur].aabbMin = mn;
-    tlasNodes[cur].aabbMax = mx;
-    cur = tlasNodes[cur].parent;
+  let step = uRefit.step;
+  if (step == 0u) {
+    if (i >= n) { return; }
+    let leafIdx = select((n - 1u) + i, 0u, n == 1u);
+    let instIdx = tlasNodes[leafIdx].leftChild;
+    let inst = instances[instIdx];
+    tlasNodes[leafIdx].aabbMin = inst.aabbMin;
+    tlasNodes[leafIdx].aabbMax = inst.aabbMax;
+    return;
   }
+  if (n <= 1u || i >= n - 1u) { return; }
+  if (atomicLoad(&visitCounters[i]) != 0u) { return; }
+  let leafBase = n - 1u;
+  let cL = tlasNodes[i].leftChild;
+  let cR = tlasNodes[i].rightChild;
+  var readyL = cL >= leafBase;
+  if (!readyL) {
+    let sL = atomicLoad(&visitCounters[cL]);
+    readyL = (sL != 0u && sL < step);
+  }
+  var readyR = cR >= leafBase;
+  if (!readyR) {
+    let sR = atomicLoad(&visitCounters[cR]);
+    readyR = (sR != 0u && sR < step);
+  }
+  if (!readyL || !readyR) { return; }
+  tlasNodes[i].aabbMin = min(tlasNodes[cL].aabbMin, tlasNodes[cR].aabbMin);
+  tlasNodes[i].aabbMax = max(tlasNodes[cL].aabbMax, tlasNodes[cR].aabbMax);
+  atomicStore(&visitCounters[i], step);
 }
 `;
 
@@ -1809,7 +1817,7 @@ export class GpuTlasBuilder {
     this.buildInternalPipe = device.createComputePipeline({ layout: buildLayout, compute: { module: buildMod, entryPoint: 'cs_lbvh_build_internal' } });
 
     this.refitBgl = mkBgl([
-      { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+      { binding: 0, visibility: C, buffer: { type: 'uniform', hasDynamicOffset: true } },
       { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
       { binding: 2, visibility: C, buffer: { type: 'storage' } },
       { binding: 3, visibility: C, buffer: { type: 'storage' } },
@@ -1821,6 +1829,9 @@ export class GpuTlasBuilder {
       device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
     );
     this.buildUniBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this._maxRefitSteps = 32;
+    this.refitUniData = new Uint32Array((this._maxRefitSteps + 1) * 64);
+    this.refitUniBuf = device.createBuffer({ size: this.refitUniData.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     this.keysA = this.keysB = this.valsA = this.valsB = null;
     this.blockHistBuf = this.spineSumsBuf = this.tlasNodesBuf = this.visitCountersBuf = null;
@@ -1966,20 +1977,28 @@ export class GpuTlasBuilder {
     return this.refitInto(encoder, instancesBuffer, this.tlasNodesBuf, instanceCount);
   }
 
-  /** Encode fast Apetrei bottom-up AABB refit directly into any caller-owned `tlasNodesBuf` (e.g. `packed.gpu.tlasNodesBuffer`). */
+  /** Encode race-free level-by-level bottom-up AABB refit directly into any caller-owned `tlasNodesBuf`. */
   refitInto(encoder, instancesBuffer, tlasNodesBuf, instanceCount = this.instanceCount) {
     const n = instanceCount | 0;
     if (n <= 0 || !tlasNodesBuf) return null;
     this.ensureCapacity(n);
     this.instanceCount = n;
-    this.device.queue.writeBuffer(this.buildUniBuf, 0, new Uint32Array([n >>> 0, 0, 0, 0]));
+    const levels = n <= 1 ? 0 : Math.min(this._maxRefitSteps, Math.min(n - 1, Math.max(8, Math.ceil(Math.log2(n)) * 2 + 4)));
+    for (let s = 0; s <= levels; s++) {
+      const o = s * 64;
+      this.refitUniData[o] = n >>> 0;
+      this.refitUniData[o + 1] = s >>> 0;
+      this.refitUniData[o + 2] = 0;
+      this.refitUniData[o + 3] = 0;
+    }
+    this.device.queue.writeBuffer(this.refitUniBuf, 0, this.refitUniData.buffer, 0, (levels + 1) * 256);
     if (n > 1) {
       encoder.clearBuffer(this.visitCountersBuf, 0, (n - 1) * 4);
     }
     const refitBg = this.device.createBindGroup({
       layout: this.refitBgl,
       entries: [
-        { binding: 0, resource: { buffer: this.buildUniBuf } },
+        { binding: 0, resource: { buffer: this.refitUniBuf, offset: 0, size: 16 } },
         { binding: 1, resource: { buffer: instancesBuffer } },
         { binding: 2, resource: { buffer: tlasNodesBuf } },
         { binding: 3, resource: { buffer: this.visitCountersBuf } },
@@ -1987,8 +2006,13 @@ export class GpuTlasBuilder {
     });
     const pass = encoder.beginComputePass({ label: 'lbvh-tlas-refit' });
     pass.setPipeline(this.refitPipe);
-    pass.setBindGroup(0, refitBg);
+    pass.setBindGroup(0, refitBg, [0]);
     pass.dispatchWorkgroups(Math.ceil(n / 64), 1, 1);
+    const internalWg = Math.ceil(Math.max(1, n - 1) / 64);
+    for (let s = 1; s <= levels; s++) {
+      pass.setBindGroup(0, refitBg, [s * 256]);
+      pass.dispatchWorkgroups(internalWg, 1, 1);
+    }
     pass.end();
     return tlasNodesBuf;
   }
@@ -2004,6 +2028,7 @@ export class GpuTlasBuilder {
       this.mortonUniBuf,
       ...this.radixUniBufs,
       this.buildUniBuf,
+      this.refitUniBuf,
       this.keysA, this.keysB, this.valsA, this.valsB,
       this.blockHistBuf, this.spineSumsBuf, this.tlasNodesBuf, this.visitCountersBuf,
     ];

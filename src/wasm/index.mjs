@@ -309,13 +309,23 @@ function checkHeights(where, grid, side) {
   }
 }
 
-function stage(api, ptr, source, count) {
+function stage(api, ptr, source, count, caller = 'wasm') {
+  if (count <= 0) return;
+  if (!ptr) {
+    throw new RangeError(`${caller}: input of ${count} elements exceeds the WASM kernel limit`);
+  }
   new Float32Array(api.memory.buffer, ptr, count).set(source.length === count ? source : source.slice(0, count));
 }
 
-function stageU32(api, ptr, source, count) {
+function stageU32(api, ptr, source, count, caller = 'wasm') {
+  if (count <= 0) return;
+  if (!ptr) {
+    throw new RangeError(`${caller}: input of ${count} elements exceeds the WASM kernel limit`);
+  }
   new Uint32Array(api.memory.buffer, ptr, count).set(source.length === count ? source : source.slice(0, count));
 }
+
+const MAX_F32_EXACT_INT = 16_777_216;
 
 function sampleGrid(grid, side, worldSize, x, z) {
   const maxIdx = side - 1;
@@ -601,7 +611,7 @@ export function erodeHeightfieldWasm(heightfield, side, opts = {}) {
   if (api) {
     const ptr = api.prepare_terrain(side);
     if (!ptr) throw new RangeError(`WASM prepare_terrain failed for side ${side}`);
-    stage(api, ptr, heightfield, n);
+    stage(api, ptr, heightfield, n, 'erodeHeightfieldWasm');
     if (!api.erode_terrain(side, cellSize, steps, rain, talus)) throw new RangeError('WASM erode_terrain rejected arguments');
     const planes = new Float32Array(api.memory.buffer, ptr, 3 * n);
     result = { height: planes.slice(0, n), moisture: planes.slice(n, 2 * n), curvature: planes.slice(2 * n) };
@@ -1124,7 +1134,7 @@ export function buildSdfMeshWasm(ops, opts = {}) {
   const api = forceJs ? null : loadedKernels.solid;
   let vertices, indices, thinWallMedian;
   if (api) {
-    stage(api, api.reserve_ops(packed.length), packed, packed.length);
+    stage(api, api.reserve_ops(packed.length), packed, packed.length, 'buildSdfMeshWasm');
     const count = api.sdf_grid_mesh(resolution, boundsHalf, ops.length);
     vertices = new Float32Array(api.memory.buffer, api.get_verts_ptr(), count * VERTEX_STRIDE_FLOATS).slice();
     indices = new Uint32Array(api.memory.buffer, api.get_indices_ptr(), count ? api.get_index_count() : 0).slice();
@@ -1407,10 +1417,10 @@ export function poissonScatterWasm(opts = {}) {
   const api = forceJs || countMax > 262144 ? null : loadedKernels.spatial;
   let points;
   if (api) {
-    if (mask) stage(api, api.reserve_scatter_mask(maskSide), mask, maskSide * maskSide);
+    if (mask) stage(api, api.reserve_scatter_mask(maskSide), mask, maskSide * maskSide, 'poissonScatterWasm');
     api.set_scatter_filter(mask ? maskSide : 0, minH, maxH, maxSlope);
     if (density) {
-      stage(api, api.reserve_density_grid(densitySide), density, densitySide * densitySide);
+      stage(api, api.reserve_density_grid(densitySide), density, densitySide * densitySide, 'poissonScatterWasm');
       api.set_density_grid(densitySide);
     } else {
       api.set_density_grid(0);
@@ -1441,6 +1451,12 @@ function extractMeshInputs(meshOrInputs, caller) {
   if (indices.length < 3 || indices.length % 3 !== 0) {
     throw new RangeError(`${caller}: indices must be a non-empty multiple of 3`);
   }
+  const vCount = (positions.length / 3) | 0;
+  for (let i = 0; i < indices.length; i++) {
+    if (indices[i] >= vCount) {
+      throw new RangeError(`${caller}: index[${i}] = ${indices[i]} is out of range for ${vCount} vertices`);
+    }
+  }
   const normals = src.normals ? (src.normals instanceof Float32Array ? src.normals : new Float32Array(src.normals)) : null;
   const uvs = src.uvs ? (src.uvs instanceof Float32Array ? src.uvs : new Float32Array(src.uvs)) : null;
   return { positions, normals, uvs, indices };
@@ -1457,37 +1473,48 @@ function runMeshletDagWasmOnly(meshOrInputs, opts = {}) {
   const attrWeight = opts.attrWeight ?? 0.5;
   const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
 
-  const vCount = (positions.length / 3) | 0;
-  const iCount = indices.length;
-  stage(api, api.reserve_positions(positions.length), positions, positions.length);
+  const vCount = (positions.length / 3) >>> 0;
+  const iCount = indices.length >>> 0;
+  const hasExactLens =
+    typeof api.get_quant_verts_len === 'function' &&
+    typeof api.get_meshlet_verts_len === 'function' &&
+    typeof api.get_meshlet_tris_len === 'function' &&
+    typeof api.get_bvh_nodes_len === 'function';
+  if (!hasExactLens && (vCount > MAX_F32_EXACT_INT || iCount > MAX_F32_EXACT_INT)) {
+    throw new RangeError(
+      `buildMeshletDagWasm: input (${vCount} verts, ${iCount} indices) exceeds exact f32 header limit (${MAX_F32_EXACT_INT}) on a kernel without u32 length getters`,
+    );
+  }
+  stage(api, api.reserve_positions(positions.length), positions, positions.length, 'buildMeshletDagWasm');
   if (normals && normals.length >= positions.length) {
-    stage(api, api.reserve_normals(positions.length), normals, positions.length);
+    stage(api, api.reserve_normals(positions.length), normals, positions.length, 'buildMeshletDagWasm');
   } else {
     api.reserve_normals(0);
   }
   if (uvs && uvs.length >= vCount * 2) {
-    stage(api, api.reserve_uvs(vCount * 2), uvs, vCount * 2);
+    stage(api, api.reserve_uvs(vCount * 2), uvs, vCount * 2, 'buildMeshletDagWasm');
   } else {
     api.reserve_uvs(0);
   }
-  stageU32(api, api.reserve_indices(iCount), indices, iCount);
+  stageU32(api, api.reserve_indices(iCount), indices, iCount, 'buildMeshletDagWasm');
 
   api.set_target_reduction?.(targetReduction);
-  const clusterCount = api.build_meshlet_dag(vCount, iCount, maxVerts, maxTris, coneWeight, attrWeight);
+  const clusterCount = api.build_meshlet_dag(vCount, iCount, maxVerts, maxTris, coneWeight, attrWeight) >>> 0;
   if (!clusterCount) throw new RangeError('buildMeshletDagWasm: mesh produced 0 clusters');
 
   const mem = api.memory.buffer;
   const header = new Float32Array(mem, api.get_header_ptr(), 16).slice();
-  const qVertCount = header[7] | 0;
-  const mVertCount = header[8] | 0;
-  const mTriCount = header[9] | 0;
-  const bvhNodeCount = header[6] | 0;
+  // Read exact u32 output lengths directly from the kernel so counts > 2^24 never suffer f32 rounding.
+  const qVertWords = hasExactLens ? (api.get_quant_verts_len() >>> 0) : ((header[7] >>> 0) * 4);
+  const mVertCount = hasExactLens ? (api.get_meshlet_verts_len() >>> 0) : (header[8] >>> 0);
+  const mTriCount = hasExactLens ? (api.get_meshlet_tris_len() >>> 0) : (header[9] >>> 0);
+  const bvhWords = hasExactLens ? (api.get_bvh_nodes_len() >>> 0) : ((header[6] >>> 0) * MESHLET_BVH_WORDS);
 
-  const quantVerts = new Uint32Array(mem, api.get_quant_verts_ptr(), qVertCount * 4).slice();
+  const quantVerts = new Uint32Array(mem, api.get_quant_verts_ptr(), qVertWords).slice();
   const meshletVerts = new Uint32Array(mem, api.get_meshlet_verts_ptr(), mVertCount).slice();
   const meshletTris = new Uint32Array(mem, api.get_meshlet_tris_ptr(), mTriCount).slice();
   const descriptors = new Uint32Array(mem, api.get_descriptors_ptr(), clusterCount * MESHLET_DESC_WORDS).slice();
-  const bvhNodes = new Uint32Array(mem, api.get_bvh_nodes_ptr(), bvhNodeCount * MESHLET_BVH_WORDS).slice();
+  const bvhNodes = new Uint32Array(mem, api.get_bvh_nodes_ptr(), bvhWords).slice();
 
   return formatMeshletDagResult(header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes, 'wasm');
 }
@@ -1517,17 +1544,17 @@ function runSurfaceDerivativesWasm(positions, normals, indices, existingAttrs, o
   const iCount = idx.length;
   if (vCount === 0 || iCount < 3) return new Float32Array(vCount * 4);
 
-  stage(api, api.reserve_positions(pos.length), pos, pos.length);
+  stage(api, api.reserve_positions(pos.length), pos, pos.length, 'computeSurfaceDerivativesWasm');
   if (normals && normals.length >= pos.length) {
     const nrm = normals instanceof Float32Array ? normals : new Float32Array(normals);
-    stage(api, api.reserve_normals(pos.length), nrm, pos.length);
+    stage(api, api.reserve_normals(pos.length), nrm, pos.length, 'computeSurfaceDerivativesWasm');
   } else {
     api.reserve_normals(0);
   }
-  stageU32(api, api.reserve_indices(iCount), idx, iCount);
+  stageU32(api, api.reserve_indices(iCount), idx, iCount, 'computeSurfaceDerivativesWasm');
   if (existingAttrs && existingAttrs.length >= vCount * 4) {
     const ex = existingAttrs instanceof Float32Array ? existingAttrs : new Float32Array(existingAttrs);
-    stage(api, api.reserve_existing_attrs(vCount * 4), ex, vCount * 4);
+    stage(api, api.reserve_existing_attrs(vCount * 4), ex, vCount * 4, 'computeSurfaceDerivativesWasm');
   } else {
     api.reserve_existing_attrs(0);
   }
@@ -1584,8 +1611,9 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
   const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction, forceJs: Boolean(opts.forceJs) };
 
   if (!opts.forceJs && !loadedKernels.meshlet) {
-    await loadMeshletWasm().catch(() => {
-      // Allow graceful fallback to pure-JS if kernel is absent in browser or Node.
+    await loadMeshletWasm().catch((err) => {
+      if (err instanceof RangeError && /ABI mismatch/i.test(err.message)) throw err;
+      warnOnce(`buildMeshletDagWorker: meshlet WASM failed to load (${err?.message ?? err}); falling back to pure-JS.`);
       return null;
     });
   }
@@ -1646,21 +1674,31 @@ export function buildCwbvhWasm(meshOrInputs, opts = {}) {
     return buildCwbvhJs(positions, indices, { bins });
   }
 
-  const vCount = (positions.length / 3) | 0;
-  const iCount = indices.length;
-  stage(api, api.reserve_positions(positions.length), positions, positions.length);
-  stageU32(api, api.reserve_indices(iCount), indices, iCount);
+  const vCount = (positions.length / 3) >>> 0;
+  const iCount = indices.length >>> 0;
+  const inputTriCount = (iCount / 3) >>> 0;
+  const hasExactTriLen = typeof api.get_tri_indices_len === 'function';
+  if (!hasExactTriLen && inputTriCount > MAX_F32_EXACT_INT) {
+    throw new RangeError(
+      `buildCwbvhWasm: ${inputTriCount} triangles exceeds exact f32 header count limit (${MAX_F32_EXACT_INT})`,
+    );
+  }
+  stage(api, api.reserve_positions(positions.length), positions, positions.length, 'buildCwbvhWasm');
+  stageU32(api, api.reserve_indices(iCount), indices, iCount, 'buildCwbvhWasm');
 
-  const nodeCount = api.build_cwbvh(vCount, iCount, bins);
+  const nodeCount = api.build_cwbvh(vCount, iCount, bins) >>> 0;
   if (!nodeCount) throw new RangeError('buildCwbvhWasm: failed to build CWBVH');
 
   const mem = api.memory.buffer;
   const header = new Float32Array(mem, api.get_header_ptr(), 12).slice();
-  const triCount = header[7] | 0;
+  const triCount = hasExactTriLen ? (api.get_tri_indices_len() >>> 0) : (header[7] >>> 0);
   const nodes = new Uint32Array(mem, api.get_nodes_ptr(), nodeCount * CWBVH_NODE_WORDS).slice();
   const triIndices = new Uint32Array(mem, api.get_tri_indices_ptr(), triCount).slice();
 
-  return formatCwbvhResult(header, nodes, triIndices, 'wasm');
+  const res = formatCwbvhResult(header, nodes, triIndices, 'wasm');
+  res.nodeCount = nodeCount;
+  res.triCount = triCount;
+  return res;
 }
 
 /**

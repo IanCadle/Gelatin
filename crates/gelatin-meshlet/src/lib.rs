@@ -607,6 +607,26 @@ pub extern "C" fn get_bvh_nodes_ptr() -> *const u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn get_quant_verts_len() -> u32 {
+    unsafe { STATE.get_ref().quant_verts.len() as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn get_meshlet_verts_len() -> u32 {
+    unsafe { STATE.get_ref().meshlet_verts.len() as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn get_meshlet_tris_len() -> u32 {
+    unsafe { STATE.get_ref().meshlet_tris.len() as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn get_bvh_nodes_len() -> u32 {
+    unsafe { STATE.get_ref().bvh_nodes.len() as u32 }
+}
+
+#[no_mangle]
 pub extern "C" fn shrink_meshlet_arena() {
     unsafe {
         let st = STATE.get_mut();
@@ -2927,9 +2947,16 @@ pub extern "C" fn build_meshlet_dag(
             let mut nrm = vec![0.0_f32; v_count * 3];
             let mut ii = 0usize;
             while ii < i_count {
-                let a = (st.in_indices[ii] as usize) * 3;
-                let b = (st.in_indices[ii + 1] as usize) * 3;
-                let c = (st.in_indices[ii + 2] as usize) * 3;
+                let ia = st.in_indices[ii] as usize;
+                let ib = st.in_indices[ii + 1] as usize;
+                let ic = st.in_indices[ii + 2] as usize;
+                if ia >= v_count || ib >= v_count || ic >= v_count {
+                    ii += 3;
+                    continue;
+                }
+                let a = ia * 3;
+                let b = ib * 3;
+                let c = ic * 3;
                 let e1x = positions[b] - positions[a];
                 let e1y = positions[b + 1] - positions[a + 1];
                 let e1z = positions[b + 2] - positions[a + 2];

@@ -98,6 +98,8 @@ export interface PrincipalCurvatureResult {
   k2: Float32Array;
   mean: Float32Array;
   gaussian: Float32Array;
+  meanCurvature: Float32Array;
+  gaussianCurvature: Float32Array;
   dir1: Float32Array;
   dir2: Float32Array;
 }
@@ -302,6 +304,7 @@ export interface TubeSplineOptions {
 export interface OffsetPolygonOptions {
   join?: 'miter' | 'round' | 'square' | 'bevel';
   miterLimit?: number;
+  arcSegs?: number;
   arcTolerance?: number;
   multi?: boolean;
 }
@@ -537,6 +540,10 @@ export declare function sdfMesh(sdfFn: (x: number, y: number, z: number) => numb
 /** Turn a list of shapes into one SDF, for `sdfMesh(sdfFromOps(shapes), opts)`. Throws on an unknown name, key or bad size. */
 export declare function sdfFromOps(ops: readonly SdfShape[]): (x: number, y: number, z: number) => number;
 /** Build an attribute-rich terrain mesh from a square heightfield with optional moisture, curvature, and hole cutouts. */
+export declare function terrainMesh(
+  heightfield: NumericArray,
+  opts?: TerrainMeshOptions,
+): MeshData;
 export declare function terrainMesh(
   heightfield: NumericArray,
   moisture?: TerrainAttributeInput,

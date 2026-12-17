@@ -301,8 +301,10 @@ export function layoutFieldUniformsStd140(uniforms = []) {
       name: u.name,
       type,
       offset,
+      floatOffset: offset >> 2,
       size: spec.size,
       align: spec.align,
+      components: spec.width,
       width: spec.width,
       defaultValue: Array.isArray(u.defaultValue) ? [...u.defaultValue] : u.defaultValue,
     };

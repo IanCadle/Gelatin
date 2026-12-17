@@ -971,6 +971,7 @@ function makeImpostorAsset({
   center,
   captureMode,
   mrtCalls,
+  format = 'rgba8unorm',
 }) {
   let destroyed = false;
   const asset = {
@@ -984,6 +985,7 @@ function makeImpostorAsset({
     hemi,
     radius,
     center: [...center],
+    format,
     captureMode,
     mrtCalls,
     createMaterial(matOpts = {}) {
@@ -1004,6 +1006,7 @@ function makeImpostorAsset({
         hemi,
         radius,
         center: [...center],
+        format,
         albedoAlphaBytes: albedoAlphaData ? Uint8Array.from(albedoAlphaData) : null,
         normalDepthBytes: normalDepthData ? Uint8Array.from(normalDepthData) : null,
       };
@@ -1025,16 +1028,32 @@ export function deserializeOctahedralImpostor(blob, device = null) {
   if (!blob || blob.magic !== IMPOSTOR_MAGIC) {
     throw new TypeError(`deserializeOctahedralImpostor: expected magic "${IMPOSTOR_MAGIC}"`);
   }
-  const grid = Math.max(2, blob.grid | 0);
-  const tileSize = Math.max(8, blob.tileSize | 0);
+  const rawGrid = Number(blob.grid);
+  const rawTile = Number(blob.tileSize);
+  if (!Number.isInteger(rawGrid) || rawGrid < 2 || rawGrid > 32) {
+    throw new RangeError(`deserializeOctahedralImpostor: grid must be an integer in [2, 32] (got ${blob.grid})`);
+  }
+  if (!Number.isInteger(rawTile) || rawTile < 8 || rawTile > 512) {
+    throw new RangeError(`deserializeOctahedralImpostor: tileSize must be an integer in [8, 512] (got ${blob.tileSize})`);
+  }
+  const grid = rawGrid;
+  const tileSize = rawTile;
   const atlasSize = grid * tileSize;
-  const albedoAlphaData = blob.albedoAlphaBytes ? new Uint8Array(blob.albedoAlphaBytes) : null;
-  const normalDepthData = blob.normalDepthBytes ? new Uint8Array(blob.normalDepthBytes) : null;
+  const expectedBytes = atlasSize * atlasSize * 4;
+  const albedoAlphaData = blob.albedoAlphaBytes != null ? new Uint8Array(blob.albedoAlphaBytes) : null;
+  const normalDepthData = blob.normalDepthBytes != null ? new Uint8Array(blob.normalDepthBytes) : null;
+  if (!albedoAlphaData || albedoAlphaData.byteLength !== expectedBytes) {
+    throw new RangeError(`deserializeOctahedralImpostor: albedoAlphaBytes length ${albedoAlphaData?.byteLength ?? 0} !== expected ${expectedBytes}`);
+  }
+  if (!normalDepthData || normalDepthData.byteLength !== expectedBytes) {
+    throw new RangeError(`deserializeOctahedralImpostor: normalDepthBytes length ${normalDepthData?.byteLength ?? 0} !== expected ${expectedBytes}`);
+  }
+  const format = blob.format === 'rgba8unorm-srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm';
   let albedoAlphaTex = null;
   let normalDepthTex = null;
   if (device && albedoAlphaData && normalDepthData) {
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
-    albedoAlphaTex = device.createTexture({ label: 'impostor-albedo-alpha', size: [atlasSize, atlasSize, 1], format: 'rgba8unorm', usage });
+    albedoAlphaTex = device.createTexture({ label: 'impostor-albedo-alpha', size: [atlasSize, atlasSize, 1], format, usage });
     normalDepthTex = device.createTexture({ label: 'impostor-normal-depth', size: [atlasSize, atlasSize, 1], format: 'rgba8unorm', usage });
     device.queue.writeTexture({ texture: albedoAlphaTex }, albedoAlphaData, { bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize }, [atlasSize, atlasSize, 1]);
     device.queue.writeTexture({ texture: normalDepthTex }, normalDepthData, { bytesPerRow: atlasSize * 4, rowsPerImage: atlasSize }, [atlasSize, atlasSize, 1]);
@@ -1049,6 +1068,7 @@ export function deserializeOctahedralImpostor(blob, device = null) {
     hemi: Boolean(blob.hemi),
     radius: Number(blob.radius) || 1,
     center: blob.center ?? [0, 0, 0],
+    format,
     captureMode: 'deserialized',
     mrtCalls: 0,
   });
@@ -1187,6 +1207,7 @@ export async function bakeOctahedralImpostor(rendererOrViewer, meshOrScene = nul
       hemi,
       radius,
       center,
+      format,
       captureMode: 'mrt-gpu',
       mrtCalls,
     });
@@ -1214,6 +1235,7 @@ export async function bakeOctahedralImpostor(rendererOrViewer, meshOrScene = nul
     hemi,
     radius,
     center,
+    format,
     captureMode: device ? 'cpu-uploaded' : 'cpu',
     mrtCalls: 0,
   });

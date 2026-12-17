@@ -25,12 +25,15 @@ async function ok(name, args, opts) {
   assert.deepEqual(JSON.parse(result.content[0].text), JSON.parse(JSON.stringify(result.structuredContent)));
   return result.structuredContent;
 }
-/** The error of a refused call. */
+/** The error of a refused tool call (MCP 2025-11-25 isError:true result). */
 async function refused(name, args, sandboxCode, opts) {
   const answer = await call(name, args, opts);
-  assert.equal(answer.error?.data?.sandboxCode, sandboxCode, JSON.stringify(answer).slice(0, 400));
+  assert.equal(answer.error, undefined, JSON.stringify(answer).slice(0, 400));
+  assert.equal(answer.result?.isError, true, JSON.stringify(answer).slice(0, 400));
+  assert.equal(answer.result?._meta?.sandboxCode, sandboxCode, JSON.stringify(answer).slice(0, 400));
+  assert.equal(answer.result?.structuredContent?.sandboxCode, sandboxCode, JSON.stringify(answer).slice(0, 400));
   assert.equal(answer.id, 1);
-  return answer.error.message;
+  return answer.result.structuredContent.error;
 }
 function tempFolder(t) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-mcp-')));
@@ -226,7 +229,8 @@ test('part count, nesting and prototype keys are limited', async () => {
   await refused('gelatin_lint', { ir: { base } }, 'PART_LIMIT_EXCEEDED');
   let deep = {};
   for (let i = 0; i < 40; i++) deep = { deep };
-  await refused('gelatin_lint', { ir: { base: {}, meta: deep } }, 'JSON_DEPTH_EXCEEDED');
+  const deepAnswer = await call('gelatin_lint', { ir: { base: {}, meta: deep } });
+  assert.deepEqual([deepAnswer.id, deepAnswer.error?.data?.sandboxCode], [1, 'JSON_DEPTH_EXCEEDED']);
   const answer = await handleMcpRequest('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gelatin_lint","arguments":{"ir":{"base":{},"meta":{"__proto__":{"x":1}}}}}}');
   assert.deepEqual([answer.id, answer.error.data.sandboxCode], [4, 'DISALLOWED_KEY']);
 });

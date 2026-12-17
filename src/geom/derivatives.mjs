@@ -366,7 +366,7 @@ export function computePrincipalCurvature(positionsOrMesh, normalsIn, indicesIn,
   const k2 = new Float32Array(vCount);
   const dir1 = new Float32Array(vCount * 3);
   const dir2 = new Float32Array(vCount * 3);
-  if (vCount === 0) return { meanCurvature, gaussianCurvature, k1, k2, dir1, dir2 };
+  if (vCount === 0) return { meanCurvature, gaussianCurvature, mean: meanCurvature, gaussian: gaussianCurvature, k1, k2, dir1, dir2 };
 
   const a = preAnalysis ?? analyzeSurface(positions, indices);
   const { vToWeld, wPos, wCount, wNorm, rowPtr, colIdx, meanCurv, gaussCurv } = a;
@@ -443,7 +443,7 @@ export function computePrincipalCurvature(positionsOrMesh, normalsIn, indicesIn,
     dir1[vo] = wD1[wo]; dir1[vo + 1] = wD1[wo + 1]; dir1[vo + 2] = wD1[wo + 2];
     dir2[vo] = wD2[wo]; dir2[vo + 1] = wD2[wo + 1]; dir2[vo + 2] = wD2[wo + 2];
   }
-  return { meanCurvature, gaussianCurvature, k1, k2, dir1, dir2 };
+  return { meanCurvature, gaussianCurvature, mean: meanCurvature, gaussian: gaussianCurvature, k1, k2, dir1, dir2 };
 }
 
 /**
@@ -910,9 +910,71 @@ export function mergeMeshes(meshes) {
     ...out,
     ...(morphTargets ? { morphTargets } : {}),
     ...(mergedGroups ? { groups: mergedGroups } : {}),
+    ...(valid.some(hasCsrSkin) ? mergeCsrSkin(valid) : {}),
+    ...(valid.some(hasCsrMorph) ? mergeCsrMorph(valid) : {}),
     bounds: computeBounds(out.positions),
     vertexCount,
     indexCount: end,
+  };
+}
+
+const hasCsrSkin = (m) => Boolean(m.skinOffsets && m.skinJointIds && m.skinJointWeights && m.skinOffsets.length >= m.positions.length / 3 + 1);
+const hasCsrMorph = (m) => Boolean(m.morphOffsets && m.morphTargetIds && m.morphPosDeltas && m.morphOffsets.length >= m.positions.length / 3 + 1);
+
+/** Concatenate CSR skin influences; meshes with only 4-wide joints/weights are converted, unskinned ones bind to joint 0. */
+function mergeCsrSkin(valid) {
+  const offs = [0], ids = [], wts = [];
+  for (const m of valid) {
+    const n = m.positions.length / 3, csr = hasCsrSkin(m);
+    const js = !csr && m.joints && m.weights ? m.joints.length / n : 0;
+    for (let v = 0; v < n; v++) {
+      const before = ids.length;
+      if (csr) {
+        for (let k = m.skinOffsets[v]; k < m.skinOffsets[v + 1]; k++) { ids.push(m.skinJointIds[k]); wts.push(m.skinJointWeights[k]); }
+      } else {
+        for (let k = 0; k < js; k++) if (m.weights[v * js + k] > 0) { ids.push(m.joints[v * js + k]); wts.push(m.weights[v * js + k]); }
+      }
+      if (ids.length === before) { ids.push(0); wts.push(1); }
+      offs.push(ids.length);
+    }
+  }
+  return { skinOffsets: Uint32Array.from(offs), skinJointIds: Uint32Array.from(ids), skinJointWeights: Float32Array.from(wts) };
+}
+
+/** Concatenate sparse CSR morph deltas; meshes with dense `morphTargets` are converted, others get no deltas. */
+function mergeCsrMorph(valid) {
+  const names = valid.find((m) => m.morphTargetNames?.length)?.morphTargetNames ?? null;
+  if (names && valid.some((m) => m.morphTargetNames?.length && m.morphTargetNames.some((nm, i) => nm !== names[i]))) {
+    warnOnce('mergeMeshes: meshes have different morphTargetNames, so their sparse (CSR) morph deltas are dropped. Give every merged mesh the same morph targets or keep them apart.');
+    return {};
+  }
+  const withNorm = valid.some((m) => (hasCsrMorph(m) ? Boolean(m.morphNormDeltas) : m.morphTargets?.some((t) => t?.normals)));
+  const offs = [0], tids = [], pd = [], nd = [];
+  for (const m of valid) {
+    const n = m.positions.length / 3, csr = hasCsrMorph(m);
+    for (let v = 0; v < n; v++) {
+      if (csr) {
+        for (let k = m.morphOffsets[v]; k < m.morphOffsets[v + 1]; k++) {
+          tids.push(m.morphTargetIds[k]);
+          for (let c = 0; c < 3; c++) { pd.push(m.morphPosDeltas[k * 3 + c] ?? 0); if (withNorm) nd.push(m.morphNormDeltas?.[k * 3 + c] ?? 0); }
+        }
+      } else {
+        (m.morphTargets ?? []).forEach((t, ti) => {
+          const p = t?.positions, q = t?.normals, o = v * 3;
+          if (![0, 1, 2].some((c) => (p?.[o + c] ?? 0) !== 0 || (q?.[o + c] ?? 0) !== 0)) return;
+          tids.push(ti);
+          for (let c = 0; c < 3; c++) { pd.push(p?.[o + c] ?? 0); if (withNorm) nd.push(q?.[o + c] ?? 0); }
+        });
+      }
+      offs.push(tids.length);
+    }
+  }
+  const weights = valid.find((m) => m.morphWeights?.length)?.morphWeights;
+  return {
+    morphOffsets: Uint32Array.from(offs), morphTargetIds: Uint32Array.from(tids), morphPosDeltas: Float32Array.from(pd),
+    ...(withNorm ? { morphNormDeltas: Float32Array.from(nd) } : {}),
+    ...(names ? { morphTargetNames: [...names] } : {}),
+    ...(weights ? { morphWeights: Float32Array.from(weights) } : {}),
   };
 }
 

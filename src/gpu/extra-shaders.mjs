@@ -188,9 +188,11 @@ export function buildFieldGroup2(scene, m) {
           else if (ov.texture?.createView) { resource = ov.texture.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1 }); sampler = ov.sampler ?? null; }
         }
       }
-      sampler ??= t.sampler ?? getSmp('float');
       entries.push({ binding: t.bindingTex, resource: resource ?? getFbView('2d') });
-      entries.push({ binding: t.bindingSmp, resource: sampler });
+      if (t.needsSampler !== false && t.bindingSmp >= 0) {
+        sampler ??= t.sampler ?? getSmp('float');
+        entries.push({ binding: t.bindingSmp, resource: sampler });
+      }
       continue;
     }
     if (ov) {

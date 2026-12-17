@@ -4,7 +4,43 @@ import { clamp, computeBounds } from '../core/index.mjs';
 import { pointInPolygon } from './polygon.mjs';
 import { validateOpts } from './util.mjs';
 
-export const TERRAIN_OPTS = new Set(['size', 'side', 'waterLevel', 'uvTile', 'holes']);
+export const TERRAIN_OPTS = new Set(['size', 'side', 'waterLevel', 'uvTile', 'uvMode', 'holes', 'computeDerivatives']);
+
+function normalizeHolePoint(p, holeIdx) {
+  if (Array.isArray(p) || ArrayBuffer.isView(p)) {
+    const x = Number(p[0]), z = Number(p[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      throw new RangeError(`terrainMesh: hole ${holeIdx} contains non-finite coordinates [${p[0]}, ${p[1]}]`);
+    }
+    return [x, z];
+  }
+  if (p && typeof p === 'object') {
+    const x = Number(p.x ?? p.r);
+    const z = Number(p.y ?? p.z);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      throw new RangeError(`terrainMesh: hole ${holeIdx} contains non-finite coordinates ${JSON.stringify(p)}`);
+    }
+    return [x, z];
+  }
+  throw new TypeError(`terrainMesh: hole ${holeIdx} point must be [x, z] or { x, y }, got ${p}`);
+}
+
+function buildPolygonHolePred(rawPts, holeIdx) {
+  if (!Array.isArray(rawPts) || rawPts.length < 3) {
+    throw new RangeError(`terrainMesh: polygon hole ${holeIdx} requires at least 3 points`);
+  }
+  const poly = new Array(rawPts.length);
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let j = 0; j < rawPts.length; j++) {
+    const pt = normalizeHolePoint(rawPts[j], holeIdx);
+    poly[j] = pt;
+    if (pt[0] < minX) minX = pt[0];
+    if (pt[0] > maxX) maxX = pt[0];
+    if (pt[1] < minZ) minZ = pt[1];
+    if (pt[1] > maxZ) maxZ = pt[1];
+  }
+  return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ && pointInPolygon([x, z], poly);
+}
 
 function buildHoleTester(holes) {
   if (holes == null) return null;
@@ -14,20 +50,30 @@ function buildHoleTester(holes) {
   const preds = list.map((h, i) => {
     if (typeof h === 'function') return h;
     if (Array.isArray(h)) {
-      if (h.length < 3) throw new RangeError(`terrainMesh: polygon hole ${i} requires at least 3 points`);
-      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      for (const p of h) {
-        const x = p[0], z = p[1];
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      return buildPolygonHolePred(h, i);
+    }
+    if (h && typeof h === 'object') {
+      if (Array.isArray(h.polygon)) {
+        return buildPolygonHolePred(h.polygon, i);
       }
-      return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ && pointInPolygon([x, z], h);
+      if ('minX' in h || 'maxX' in h || 'minZ' in h || 'maxZ' in h) {
+        const { minX, maxX, minZ, maxZ } = h;
+        if (![minX, maxX, minZ, maxZ].every(Number.isFinite)) {
+          throw new RangeError(`terrainMesh: box hole ${i} requires finite minX, maxX, minZ, maxZ`);
+        }
+        return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+      }
+      if ('x' in h || 'z' in h || 'width' in h || 'depth' in h) {
+        const { x: cx, z: cz, width, depth } = h;
+        if (![cx, cz, width, depth].every(Number.isFinite) || width <= 0 || depth <= 0) {
+          throw new RangeError(`terrainMesh: centered box hole ${i} requires finite x, z and positive width, depth`);
+        }
+        const minX = cx - width * 0.5, maxX = cx + width * 0.5;
+        const minZ = cz - depth * 0.5, maxZ = cz + depth * 0.5;
+        return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+      }
     }
-    if (h && typeof h === 'object' && Number.isFinite(h.minX) && Number.isFinite(h.maxX) && Number.isFinite(h.minZ) && Number.isFinite(h.maxZ)) {
-      const { minX, maxX, minZ, maxZ } = h;
-      return (x, z) => x >= minX && x <= maxX && z >= minZ && z <= maxZ;
-    }
-    throw new TypeError(`terrainMesh: hole ${i} must be a 2D polygon [[x, z], ...], a { minX, maxX, minZ, maxZ } box, or a (x, z) => boolean predicate`);
+    throw new TypeError(`terrainMesh: hole ${i} must be a 2D polygon [[x, z], ...], { polygon }, { minX, maxX, minZ, maxZ }, { x, z, width, depth }, or a (x, z) => boolean predicate`);
   });
   return (x, z) => {
     for (let i = 0; i < preds.length; i++) if (preds[i](x, z)) return true;
@@ -36,7 +82,7 @@ function buildHoleTester(holes) {
 }
 
 /**
- * terrainMesh(heightfield, moisture, curvature, opts)
+ * terrainMesh(heightfield, moisture, curvature, opts) or terrainMesh(heightfield, opts)
  * Converts a side x side heightfield into a terrain MeshData with alternating
  * quad diagonals (zero directional shading artifacts), smooth finite-difference
  * normals, optional `holes` cutouts, and standard four-channel vertex attributes:
@@ -46,18 +92,29 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
   if (!heightfield || typeof heightfield.length !== 'number') {
     throw new TypeError('terrainMesh requires a heightfield array or Float32Array');
   }
-  validateOpts('terrainMesh', opts, TERRAIN_OPTS);
+  if (
+    moisture && typeof moisture === 'object' &&
+    !Array.isArray(moisture) && !ArrayBuffer.isView(moisture) &&
+    curvature == null
+  ) {
+    opts = moisture;
+    moisture = null;
+  }
+  validateOpts('terrainMesh', opts, TERRAIN_OPTS, { uvMode: ['unit', 'metric'] });
   const {
     size = 120,
     side: explicitSide,
     waterLevel = 0,
-    uvTile = 12,
+    uvTile: rawUvTile,
+    uvMode = 'unit',
     holes = null,
+    computeDerivatives = true,
   } = opts || {};
 
   if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) {
     throw new RangeError(`terrainMesh: size must be a positive finite number, got ${size}`);
   }
+  const uvTile = rawUvTile !== undefined ? rawUvTile : (uvMode === 'metric' ? size : 12);
   const side = explicitSide ?? Math.round(Math.sqrt(heightfield.length));
   if (explicitSide === undefined && side * side !== heightfield.length) {
     throw new RangeError(`terrainMesh: heightfield length (${heightfield.length}) is not a square; pass explicit opts.side`);
@@ -83,7 +140,7 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
   }
 
   let hasNegCurv = false;
-  if (curvature && typeof curvature !== 'function') {
+  if (computeDerivatives && curvature && typeof curvature !== 'function') {
     for (let i = 0; i < vCount; i++) {
       if (curvature[i] < -1e-4) { hasNegCurv = true; break; }
     }
@@ -125,6 +182,15 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
       uvs[idx * 2] = (ix / (side - 1)) * uvTile;
       uvs[idx * 2 + 1] = (iz / (side - 1)) * uvTile;
 
+      const aOff = idx * 4;
+      if (!computeDerivatives) {
+        attributes[aOff] = 0;
+        attributes[aOff + 1] = 1;
+        attributes[aOff + 2] = 0;
+        attributes[aOff + 3] = 1;
+        continue;
+      }
+
       const lap = (hL + hR + hD + hU - 4 * y) / (step * step);
       const geomConvex = Math.max(0, -lap * step * 0.85);
       const geomConcave = Math.max(0, lap * step * 0.85);
@@ -156,7 +222,6 @@ export function terrainMesh(heightfield, moisture = null, curvature = null, opts
         1.0
       );
 
-      const aOff = idx * 4;
       attributes[aOff] = curvVal;
       attributes[aOff + 1] = cavityAO;
       attributes[aOff + 2] = 0;

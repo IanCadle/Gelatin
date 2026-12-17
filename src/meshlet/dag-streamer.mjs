@@ -411,6 +411,7 @@ export class OutOfCoreDagStreamer {
     this.device = device;
     this.queue = device?.queue ?? null;
     this.isMobile = Boolean(opts.isMobile);
+    this.lazySlabs = Boolean(opts.lazySlabs);
     this.slabBytes = opts.slabBytes ?? (this.isMobile ? DAG_SLAB_BYTES_MOBILE : DAG_SLAB_BYTES_DESKTOP);
     this.maxPages = Math.max(64, opts.maxPages ?? 65536);
     this.maxUploadBytesPerFrame = Math.max(65536, opts.maxUploadBytesPerFrame ?? DAG_DEFAULT_UPLOAD_BUDGET_BYTES);
@@ -447,14 +448,22 @@ export class OutOfCoreDagStreamer {
     }
   }
 
-  _initGpuBuffers() {
-    const dev = this.device;
-    for (let s = 0; s < DAG_MAX_SLABS; s++) {
-      this.geomSlabs[s] = dev.createBuffer({
+  _ensureGeomSlab(s) {
+    if (!this.device || s < 0 || s >= DAG_MAX_SLABS) return null;
+    if (!this.geomSlabs[s]) {
+      this.geomSlabs[s] = this.device.createBuffer({
         label: `dag-geom-slab-${s}`,
         size: this.slabBytes,
         usage: BUF_STORAGE | BUF_COPY_DST,
       });
+    }
+    return this.geomSlabs[s];
+  }
+
+  _initGpuBuffers() {
+    const dev = this.device;
+    if (!this.lazySlabs) {
+      for (let s = 0; s < DAG_MAX_SLABS; s++) this._ensureGeomSlab(s);
     }
     this.pageTableBuf = dev.createBuffer({
       label: 'dag-gpu-page-table',
@@ -620,11 +629,12 @@ export class OutOfCoreDagStreamer {
       return { ok: false, reason: 'out-of-slab-memory' };
     }
 
-    if (this.queue && this.geomSlabs[alloc.slabIdx] && payload) {
+    const targetSlab = this.queue && payload ? (this.geomSlabs[alloc.slabIdx] ?? this._ensureGeomSlab(alloc.slabIdx)) : null;
+    if (this.queue && targetSlab && payload) {
       const bytes = payload instanceof Uint8Array
         ? payload
         : new Uint8Array(payload.buffer ?? payload, payload.byteOffset ?? 0, payload.byteLength);
-      this.queue.writeBuffer(this.geomSlabs[alloc.slabIdx], alloc.byteOffset, bytes);
+      this.queue.writeBuffer(targetSlab, alloc.byteOffset, bytes);
     }
 
     rec.alloc = alloc;

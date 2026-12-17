@@ -201,7 +201,7 @@ function buildKnurledCrownMesh() {
     bevel: 0.0014,
   });
   const stem = geom.cylinder(0.010, 0.010, 0.034, 16, 0.001);
-  const cap = geom.cylinder(0.0235, 0.0255, 0.006, 28, 0.0022);
+  const cap = geom.cylinder(0.0235, 0.0255, 0.006, 28, 0.0012);
 
   // Build along Y, then rotate -90 deg around Z so crown axis points along +X!
   const yAligned = geom.mergeMeshes([
@@ -548,9 +548,9 @@ export async function createChronographWatchShowcase() {
   const secondsHandGeo = buildChronoSecondsHandMesh();
   const subHandGeo = buildDauphineHandMesh(0.031, 0.0046, 0.008);
   const sapphireGeo = buildSapphireCrystalMesh();
-  const rubyJewelGeo = geom.cylinder(0.0052, 0.0058, 0.0038, 20, 0.0012);
+  const rubyJewelGeo = geom.cylinder(0.0052, 0.0058, 0.0038, 20, 0.0008);
   const chatonGeo = geom.torus(0.0062, 0.0014, 24, 8);
-  const bluedScrewGeo = geom.cylinder(0.0042, 0.0042, 0.0024, 14, 0.0006);
+  const bluedScrewGeo = geom.cylinder(0.0042, 0.0042, 0.0024, 14, 0.0005);
 
   // 3. Studio Commercial Lighting Environment (3 architectural softboxes!)
   const env = {

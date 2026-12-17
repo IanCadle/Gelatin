@@ -296,14 +296,15 @@ fn cs_ddgi_update_irradiance(
   @builtin(local_invocation_id) lid: vec3<u32>,
   @builtin(workgroup_id) wid: vec3<u32>
 ) {
-  let slot = wid.x;
+  let slot = wid.z;
   if (slot >= uVol.atlasParams.w) { return; }
   let octSize = uVol.atlasParams.x;
-  if (lid.x >= octSize || lid.y >= octSize) { return; }
+  let localPx = wid.xy * 8u + lid.xy;
+  if (localPx.x >= octSize || localPx.y >= octSize) { return; }
 
   let probeIdx = updateProbeList[slot];
   let counts = vec3<u32>(u32(uVol.countsSpacingZ.x), u32(uVol.countsSpacingZ.y), u32(uVol.countsSpacingZ.z));
-  let texDir = ddgi_texel_dir(lid.xy, octSize);
+  let texDir = ddgi_texel_dir(localPx, octSize);
   let raysPerProbe = uVol.atlasParams.z;
   let rayBase = slot * raysPerProbe;
 
@@ -321,7 +322,7 @@ fn cs_ddgi_update_irradiance(
   }
 
   let newIrr = select(vec3<f32>(0.0), sqrt(sumRad / max(sumW, 1e-6)), sumW > 1e-6);
-  let px = ddgi_atlas_texel_origin(probeIdx, counts, octSize) + lid.xy;
+  let px = ddgi_atlas_texel_origin(probeIdx, counts, octSize) + localPx;
   let prev = textureLoad(prevIrrTex, vec2<i32>(px), 0).rgb;
   let hyst = clamp(uVol.biasHyst.z, 0.0, 0.99);
   let blended = mix(newIrr, prev, hyst);
@@ -1001,7 +1002,8 @@ export class DdgiProbeGrid {
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.updateIrrPipe);
       pass.setBindGroup(0, updateIrrBg);
-      pass.dispatchWorkgroups(count, 1, 1);
+      const irrTiles = Math.ceil(this.irradianceOctSize / 8);
+      pass.dispatchWorkgroups(irrTiles, irrTiles, count);
       if (this.updateDistPipe && this.updateDistBgl) {
         const updateDistBg = this.device.createBindGroup({
           layout: this.updateDistBgl,

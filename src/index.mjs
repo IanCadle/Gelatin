@@ -2,7 +2,7 @@
 import {
   computeNormals, computeSurfaceDerivatives, computePrincipalCurvature, raw, mergeMeshes, transformMesh, validate,
   MeshBuilder, bevelBox, sphere, cylinder, torus, plane, panel, grid, lathe, extrude2D, extrude, loftSpline, tubeSpline, sweep,
-  samplePathFrames, polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine, convexHull3D, voronoiFracture,
+  samplePathFrames, polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine, triangulateContours, convexHull3D, voronoiFracture,
   involuteGear, sdfMesh, sdfFromOps, terrainMesh, text3D, oceanClipmapGrid,
   createSpline, catmullRomSpline, cubicBezierSpline, nurbsSpline, tubeFromCurve,
 } from './geom/shapes.mjs';
@@ -12,7 +12,7 @@ export * from './geom/shapes.mjs';
 export const geom = /* @__PURE__ */ Object.freeze({
   computeNormals, computeSurfaceDerivatives, computePrincipalCurvature, raw, mergeMeshes, transformMesh, validate,
   MeshBuilder, bevelBox, sphere, cylinder, torus, plane, panel, grid, lathe, extrude2D, extrude, loftSpline, tubeSpline, sweep,
-  samplePathFrames, polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine, convexHull3D, voronoiFracture,
+  samplePathFrames, polygonArea, pointInPolygon, offsetPolygon, clipPolygonByLine, triangulateContours, convexHull3D, voronoiFracture,
   involuteGear, sdfMesh, sdfFromOps, terrainMesh, text3D, oceanClipmapGrid,
   createSpline, catmullRomSpline, cubicBezierSpline, nurbsSpline, tubeFromCurve,
 });

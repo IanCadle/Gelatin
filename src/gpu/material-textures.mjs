@@ -273,8 +273,16 @@ export class MaterialTextures {
     if (bm?.__ktx2) {
       if (wanted && !this.disposed) {
         const p = bm.parsed;
+        const compressed = Boolean(p.compressed && p.gpuFormat && p.mipLevels?.length);
+        if (!compressed && !p.rgba) {
+          // Unsupported vkFormat (no RGBA transcode, no usable compressed payload): latch the failure so load() never re-fetches/re-parses it.
+          src._failed = true;
+          const hint = `KTX2 vkFormat ${p.vkFormat ?? 'unknown'} is not supported: re-encode it as UASTC/ETC1S (BasisU), an uncompressed RGBA8 format, or a BC/ETC2/ASTC format the device enables`;
+          for (const s of this.sets) for (const [slot, key] of Object.entries(MAPS)) if (s[key]?.key === src.key) this.fail(s.label, slot, src.url ?? null, `Texture load failed for material "${s.label}" (${src.url ?? slot}): ${hint}.`);
+          return;
+        }
         src.width = p.width | 0; src.height = p.height | 0;
-        src.compressed = Boolean(p.compressed && p.gpuFormat && p.mipLevels?.length);
+        src.compressed = compressed;
         src.gpuFormat = p.gpuFormat ?? null;
         src.mipLevels = p.mipLevels ?? null;
         src.rgba = p.rgba ?? null;

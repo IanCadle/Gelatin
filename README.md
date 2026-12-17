@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.7.1"><img src="https://img.shields.io/badge/release-Gelatin%201.7.1-2563eb?style=flat-square" alt="Gelatin 1.7.1" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.7.2"><img src="https://img.shields.io/badge/release-Gelatin%201.7.2-2563eb?style=flat-square" alt="Gelatin 1.7.2" /></a>
   <a href="https://www.npmjs.com/package/@gelatin/engine"><img src="https://img.shields.io/npm/v/%40gelatin%2Fengine?style=flat-square&color=cb3837" alt="npm @gelatin/engine" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
@@ -33,9 +33,9 @@ npm install @gelatin/engine
 Prebuilt release tarballs (including all 5 `#![no_std]` WASM SIMD128 kernels) are also attached to every [GitHub Release](https://github.com/IanCadle/Gelatin/releases).
 
 ```js
-import { createScene, geom, mountViewer } from '@gelatin/engine';
+import { createScene, mountViewer, sphere } from '@gelatin/engine';
 const scene = createScene({ preset: 'studio' });
-scene.add('ball', geom.sphere(0.5), { id: 'paint', color: '#c0392b', roughness: 0.3 }, { pos: [0, 0.5, 0] });
+scene.add('ball', sphere(0.5), { id: 'paint', color: '#c0392b', roughness: 0.3 }, { pos: [0, 0.5, 0] });
 await mountViewer('#stage', scene, { autoFrame: true });
 ```
 
@@ -45,7 +45,7 @@ await mountViewer('#stage', scene, { autoFrame: true });
 - **Cinema WebGPU Render Graph (`/gpu`):** Reversed-Z PBR, Khronos glTF 2.0 material extensions (sheen, iridescence, clearcoat, anisotropy, transmission, volume), HDRI + SH IBL, up to 256 clustered lights with 2D/cube cookies and IES photometric profiles, soft shadows and 6-level Virtual Shadow Maps, bilateral SSR, 1-pass compute bloom, XeGTAO, TAA/TAAU, 3-cascade GPU iFFT ocean with caustics, lazy stencil-masked Jimenez SSSS, Marschner curve strands with 4-layer Deep Opacity Maps, planar mirrors, BPCEM reflection probes, and custom WGSL compute/render passes.
 - **Procedural Geometry, Constraints & JSON IR (`/geom`, `/constraints`, `/ir`, `/agent`):** Watertight parametric and SDF/CSG meshes with automatic per-vertex curvature, cavity, wind, and thickness channels; declarative spatial and kinematic constraint solving (`on`, `against`, `span`, `ground`, `facing`, `clearance`, `gearRatio`); diffable, undoable JSON scene IR; and a built-in **MCP `2025-11-25`** server with headless stills for visual verification without a GPU.
 - **Massive Geometry & Huge Worlds (`/meshlet`, `/world`, `/bake`):** 3-pass Direct Visibility Buffer with hybrid compute SW+HW subpixel rasterization, GPU-driven Cluster-LOD (CLOD) + Hi-Z occlusion culling, out-of-core DAG streaming, 64-bit `FloatingOrigin64` (precision at 10,000+ km), predictive `WorldStreamer`, GPU CDLOD terrain, procedural Runtime Virtual Texturing (RVT), 2-cascade toroidal DDGI, Hillaire orbital planetary atmosphere (`0 m → 500 km`), and cold-boot `.g4pack` binary snapshots.
-- **Zero Runtime Dependencies & Hardware-Verified Portability:** Strict `"sideEffects": false` ESM packaging across 25 subpath exports, full TypeScript definitions (verified on `tsc@5` and `tsc@7`), optional `#![no_std]` WASM SIMD128 acceleration with pure-JS parity, and real-hardware verification across 15 desktop and mobile platforms (NVIDIA Ampere, Apple Silicon Metal & Firefox Gecko `wgpu`/Naga, ARM Mali Valhall, Qualcomm Adreno 7xx/8xx, macOS & iOS Safari, Edge, and CPU software fallback).
+- **Zero Runtime Dependencies & Hardware-Verified Portability:** Strict `"sideEffects": false` ESM packaging across 26 subpath exports, full TypeScript definitions (verified on `tsc@5` and `tsc@7`), optional `#![no_std]` WASM SIMD128 acceleration with pure-JS parity, and real-hardware verification across 15 desktop and mobile platforms (NVIDIA Ampere, Apple Silicon Metal & Firefox Gecko `wgpu`/Naga, ARM Mali Valhall, Qualcomm Adreno 7xx/8xx, macOS & iOS Safari, Edge, and CPU software fallback).
 
 ## Ecosystem
 
@@ -84,16 +84,16 @@ WebGL 2 supports PBR normal/ORM/AO/emissive maps, multi-row joint textures (`>4`
 
 ## Bundle Footprint
 
-Single-sphere scene — everything transferred from initial bootstrap to first rendered pixel, minified and compressed with Brotli-11 (enforced automatically by `npm run build`):
+Single-sphere scene using named imports (`createScene`, `mountViewer`, `sphere`), minified and compressed with Brotli-11 (measured and gated automatically by `npm run build`):
 
 | Target | Brotli-11 Size |
 | :--- | ---: |
-| Initial bootstrap (before dynamic backend import) | ~30 KB |
-| Full minimal app — WebGL 2 backend | ~79 KB |
-| Full minimal app — WebGPU backend | ~92 KB |
-| Optional `meshlet.wasm` CLOD kernel (loaded only when used) | ~28 KB |
+| Initial bootstrap (before dynamic backend import) | ~13.4 KB |
+| Minimal WebGL 2 core render path / total cold boot (incl. lazy `viewer-io`) | ~78 KB / ~102 KB |
+| Minimal WebGPU core render path / total cold boot (incl. lazy `viewer-io` + `renderer-ops`) | ~77 KB / ~147 KB |
+| Optional `meshlet.wasm` CLOD kernel (fetched only when used) | ~27.7 KB |
 
-Named geometry imports (`import { sphere } from '@gelatin/engine'`) let Vite, Rollup, and esbuild tree-shake unused generators automatically; using the `geom.*` namespace retains all generators (~22 KB). Optional subpaths (`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/world`, `/bake`, `/react`, `/agent`, `/testing`) contribute **0 KB** unless imported.
+Named geometry imports (`import { sphere } from '@gelatin/engine'`) let Vite, Rollup, and esbuild tree-shake unused generators automatically; using the `geom.*` namespace retains all generators (~46 KB Brotli). Optional subpaths (`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/world`, `/bake`, `/react`, `/agent`, `/testing`) contribute **0 KB** unless imported.
 
 ## Bundlers & Security
 
@@ -104,7 +104,7 @@ Named geometry imports (`import { sphere } from '@gelatin/engine'`) let Vite, Ro
   ```
   Alternatively, copy `dist/kernels/*.wasm` to your static assets folder and call `setWasmBaseUrl('/kernels/')` before `loadAllWasm()`.
 - **Content Security Policy:** Materials execute as GPU shaders; when `unsafe-eval` is disallowed, CPU field evaluation automatically uses the built-in interpreter.
-- **`<gelatin-viewer src>`:** Treats `.json` URLs as scene IR data and imports other URLs as ES modules. Never pass untrusted user-supplied URLs to `src`.
+- **`<gelatin-viewer src>`:** Fetches scene JSON/IR data only (size-capped and prototype-key-checked) and refuses `.js`/`.mjs` ES module URLs. For code-authored scenes, import your scene module and pass it to `mountViewer()`. Never pass untrusted user-supplied URLs to `src`.
 
 ## Development
 
@@ -129,7 +129,7 @@ node gelatin.mjs help  # CLI commands (check, plan-patch, stills, bake, build-me
 
 `@gelatin/engine` follows [Semantic Versioning](https://semver.org/):
 - **Patch (`1.5.x`) & Minor (`1.6.0`) releases are strictly backwards-compatible** — bug fixes, performance improvements, and opt-in capabilities never break existing code.
-- Every pull request and push to `main` runs `npm run check:compat`, which mechanically locks all 24 subpath exports, runtime exports, TypeScript public contracts (`ViewerHandle`, `MountViewerOptions`, `MaterialInput`, etc.), and binary/WASM ABI versions against `scripts/api-surface.json`.
+- Every pull request and push to `main` runs `npm run check:compat`, which mechanically locks all 26 subpath exports, runtime exports, TypeScript public contracts (`ViewerHandle`, `MountViewerOptions`, `MaterialInput`, etc.), and binary/WASM ABI versions against `scripts/api-surface.json`.
 - Deprecated APIs emit a one-time warning (`warnOnce`) for at least one minor cycle before removal in a deliberate major release (`2.0.0`), accompanied by a migration guide in [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## License

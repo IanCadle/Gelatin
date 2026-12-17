@@ -3,6 +3,7 @@
 // priority queueing, AbortController cancellation, atomic LOD swaps, strict per-frame
 // upload byte (<= 3 MiB) & main-thread ms (<= 0.4 ms) commit budgets, and zero-leak eviction.
 import { FloatingOrigin64 } from '../core/floating-origin.mjs';
+import { warnOnce } from '../core/index.mjs';
 
 export const DEFAULT_MAX_COMMIT_BYTES_PER_FRAME = 3 * 1024 * 1024; // 3 MiB/frame
 export const DEFAULT_MAX_COMMIT_MS_PER_FRAME = 0.4;                // 0.4 ms/frame
@@ -448,8 +449,7 @@ export class WorldStreamer {
     for (const c of candidates) c.priority = this._computePriority(c.bounds, c.lod);
     candidates.sort((a, b) => a.priority - b.priority);
 
-    const take = Math.min(slots, candidates.length);
-    for (let i = 0; i < take; i++) {
+    for (let i = 0; i < candidates.length && this._inFlight.size < this.maxConcurrentJobs; i++) {
       const item = candidates[i];
       this._pending.delete(item.key);
       this._startChunkJob(item);
@@ -469,6 +469,9 @@ export class WorldStreamer {
       handles: null,
     };
 
+    const entry = { record, controller, promise: null };
+    this._inFlight.set(item.key, entry);
+
     const run = async () => {
       try {
         const payload = this.generateChunk
@@ -485,7 +488,11 @@ export class WorldStreamer {
           })
           : { byteLength: 0 };
 
-        if (this._disposed || controller.signal.aborted) return;
+        const isCurrent = this._inFlight.get(item.key)?.controller === controller;
+        if (this._disposed || controller.signal.aborted || !isCurrent) {
+          if (isCurrent) this._inFlight.delete(item.key);
+          return;
+        }
         this._inFlight.delete(item.key);
         this.stats.generatedCount++;
 
@@ -499,7 +506,9 @@ export class WorldStreamer {
           priority: this._computePriority(item.bounds, item.lod),
         });
       } catch (err) {
-        this._inFlight.delete(item.key);
+        if (this._inFlight.get(item.key)?.controller === controller) {
+          this._inFlight.delete(item.key);
+        }
         if (controller.signal.aborted || err?.name === 'AbortError') {
           /* cancelled chunk generation is expected during fast camera motion */
         } else {
@@ -508,8 +517,7 @@ export class WorldStreamer {
       }
     };
 
-    const promise = run();
-    this._inFlight.set(item.key, { record, controller, promise });
+    entry.promise = run();
   }
 
   _pumpCommitQueue() {
@@ -552,11 +560,19 @@ export class WorldStreamer {
 
       // Notify attached RVT & VSM systems of newly committed terrain/geometry rect
       const b = next.record.bounds;
-      if (this.rvt && typeof this.rvt.invalidateWorldRect64 === 'function') {
-        this.rvt.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+      if (this.rvt) {
+        if (typeof this.rvt.invalidateWorldRect64 === 'function') {
+          this.rvt.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+        } else {
+          warnOnce('WorldStreamer: attached rvt lacks invalidateWorldRect64(); streamed chunks will not invalidate cached virtual texture tiles.');
+        }
       }
-      if (this.vsm && typeof this.vsm.invalidateWorldRect64 === 'function') {
-        this.vsm.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+      if (this.vsm) {
+        if (typeof this.vsm.invalidateWorldRect64 === 'function') {
+          this.vsm.invalidateWorldRect64(b.min64[0], b.min64[2], b.max64[0], b.max64[2]);
+        } else {
+          warnOnce('WorldStreamer: attached vsm lacks invalidateWorldRect64(); streamed chunks will not invalidate cached shadow pages.');
+        }
       }
 
       bytesUsed += next.uploadBytes;

@@ -466,7 +466,7 @@ export function triangulateContours(contours) {
   return lawsonFlip(vertices, triangles, constrained);
 }
 
-const OFFSET_OPTS = new Set(['join', 'miterLimit', 'arcSegs', 'multi']);
+const OFFSET_OPTS = new Set(['join', 'miterLimit', 'arcSegs', 'arcTolerance', 'multi']);
 
 /** Pick a strictly interior test point inside a simple CCW polygon via its first valid ear. */
 function interiorPoint2D(poly) {
@@ -495,7 +495,10 @@ export function offsetPolygon(pts, delta, opts) {
   if (typeof delta !== 'number' || !Number.isFinite(delta)) {
     throw new RangeError(`offsetPolygon: delta must be a finite number, got ${delta}`);
   }
-  const { join = 'miter', miterLimit = 2.0, arcSegs = 6, multi = false } = opts ?? {};
+  const { join = 'miter', miterLimit = 2.0, arcSegs = 6, arcTolerance = null, multi = false } = opts ?? {};
+  if (arcTolerance !== null && arcTolerance !== undefined && (typeof arcTolerance !== 'number' || !Number.isFinite(arcTolerance) || arcTolerance <= 0)) {
+    throw new RangeError(`offsetPolygon: arcTolerance must be a positive finite number, got ${arcTolerance}`);
+  }
   const clean = cleanPolygon2D(pts);
   if (clean.length < 3) return multi ? [] : [];
   if (polygonArea(clean) < 0) clean.reverse();
@@ -571,7 +574,14 @@ export function offsetPolygon(pts, delta, opts) {
       let da = a1 - a0;
       if (d > 0 && da < 0) da += Math.PI * 2;
       if (d < 0 && da > 0) da -= Math.PI * 2;
-      const steps = Math.max(1, Math.ceil((Math.abs(da) / (Math.PI * 0.5)) * Math.max(1, Math.round(arcSegs))));
+      let steps;
+      if (arcTolerance !== null && arcTolerance !== undefined) {
+        const radius = Math.abs(delta);
+        const maxAngle = arcTolerance >= radius ? Math.PI * 0.5 : 2 * Math.acos(Math.max(-1, 1 - arcTolerance / radius));
+        steps = Math.max(1, Math.min(256, Math.ceil(Math.abs(da) / Math.max(1e-4, maxAngle))));
+      } else {
+        steps = Math.max(1, Math.ceil((Math.abs(da) / (Math.PI * 0.5)) * Math.max(1, Math.round(arcSegs))));
+      }
       for (let k = 0; k <= steps; k++) {
         const a = a0 + (da * k) / steps;
         pushSnap(p[0] + Math.cos(a) * absD, p[1] + Math.sin(a) * absD);

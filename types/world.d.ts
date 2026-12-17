@@ -292,25 +292,35 @@ export interface VsmClipmapLevel {
   level: number;
   extentM: number;
   texelSizeM: number;
+  texelWorldSize: number;
   pageSizeM: number;
+  pageWorldSize: number;
+  depthRangeM: number;
   pageOriginX: number;
   pageOriginY: number;
+  pageOriginZ?: number;
   originModX: number;
   originModY: number;
+  deltaX?: number;
+  deltaY?: number;
+  deltaZ?: number;
   snapX64: number;
   snapY64: number;
   snapZ64: number;
   viewProj: Float32Array;
+  lightViewProj: Float32Array;
 }
 
 export interface VsmClipmapResult {
   levels: VsmClipmapLevel[];
   sunDir: Vec3;
-  basis: { right: Vec3; up: Vec3; forward: Vec3 };
+  basis: { right: Vec3; up: Vec3; dir: Vec3; forward: Vec3 };
 }
 
 export interface VsmPagePoolOptions {
   levels?: number;
+  isMobile?: boolean;
+  mobile?: boolean;
   atlasDim?: number;
   pageTexels?: number;
   activePages?: number;
@@ -337,7 +347,7 @@ export declare class VsmPagePool {
   allocatePage(level: number, tx: number, ty: number, opts?: Record<string, unknown>): Record<string, unknown> | null;
   pinCoarsestCenter(levelData: VsmClipmapLevel, span?: number): number;
   markDynamicDirty(level: number, tx: number, ty: number): void;
-  reconcileDynamicPages(activeDynamicKeysThisFrame?: Set<string>): Record<string, unknown>;
+  reconcileDynamicPages(activeDynamicKeysThisFrame?: Set<number> | Set<string>): number;
   enqueueSunAngleRefresh(): number;
   stepSunAngleRefresh(maxPages?: number): number;
   processRequestBitmask(reqBitmask: Uint32Array, maxAllocationsPerFrame?: number): Record<string, unknown>;
@@ -365,6 +375,7 @@ export declare class VirtualShadowMapSystem {
   packUniforms(width?: number, height?: number): Float32Array;
   encodeMarkPass(encoder: GPUCommandEncoder, depthTexView: GPUTextureView, frameBuffer: GPUBuffer, width: number, height: number): void;
   encodeShadowPasses(encoder: GPUCommandEncoder, renderPageFn?: ((rp: unknown, op: Record<string, unknown>, level: VsmClipmapLevel) => void) | null): void;
+  invalidateWorldRect64(minX: number, minZ: number, maxX: number, maxZ: number, minY?: number, maxY?: number): number;
   getPageTableBytes(): Uint32Array;
   dispose(): void;
 }
@@ -393,29 +404,49 @@ export interface RvtPageLookup {
 }
 
 export interface RvtBakeJob {
+  slot: number;
   mip: number;
+  tx: number;
+  ty: number;
   tileX: number;
   tileZ: number;
   physX: number;
   physY: number;
   worldOriginX64: number;
   worldOriginZ64: number;
+  sectorX: number;
+  sectorZ: number;
+  localOriginX: number;
+  localOriginZ: number;
   tileMeters: number;
+}
+
+export interface RvtFeedbackResult {
+  hits: number;
+  misses: number;
+  queued: number;
+}
+
+export interface RvtFeedbackWindowSnapshot {
+  originX: Int32Array;
+  originY: Int32Array;
 }
 
 export declare function buildRvtBakeWgsl(fieldEvalWgsl?: string): string;
 
 export declare class RuntimeVirtualTextureSystem {
   device: GPUDevice | null;
+  mobile: boolean;
   atlasSize: number;
   mipCount: number;
   maxBakesPerFrame: number;
   constructor(device?: GPUDevice | null, options?: RvtOptions);
   tileMetersAt(mip: number): number;
-  updateCamera(camPos64: Vec3Input | NumericArray, rteOrigin64?: Vec3Input | NumericArray | null): Record<string, unknown>;
-  propagateAncestors(): void;
+  updateCamera(camPos64: Vec3Input | NumericArray, rteOrigin64?: Vec3Input | NumericArray | null): boolean;
+  propagateAncestors(): number;
   lookupPage(worldX: number, worldZ: number, reqMip: number): RvtPageLookup;
-  processFeedbackKeys(keys: Iterable<number>): number;
+  getFeedbackSnapshot(readbackSlot?: number): RvtFeedbackWindowSnapshot | null;
+  processFeedbackKeys(keys: Iterable<number> | ArrayLike<number>, originSnapshot?: RvtFeedbackWindowSnapshot | number | null): RvtFeedbackResult;
   invalidateWorldRect64(minX: number, minZ: number, maxX: number, maxZ: number): number;
   dequeueBakeBatch(maxTiles?: number): RvtBakeJob[];
   packWorldUniforms(outBuffer?: ArrayBuffer): ArrayBuffer;
@@ -429,7 +460,7 @@ export declare class RuntimeVirtualTextureSystem {
     fbHeight: number,
     opts?: { downsampleScale?: number; readbackSlot?: number },
   ): void;
-  encodeBakePass(encoder: GPUCommandEncoder, jobs: readonly RvtBakeJob[], opts?: { timeSec?: number; splineCount?: number }): void;
+  encodeBakePass(encoder: GPUCommandEncoder, jobs: readonly RvtBakeJob[], opts?: { timeSec?: number; splineCount?: number }): number;
   dispose(): void;
 }
 
@@ -445,14 +476,20 @@ export interface PlanetaryAtmosphereParams {
   rayleighScattering: readonly [number, number, number];
   rayleighScaleHeightKm: number;
   mieScattering: number;
+  mieAbsorption?: number;
   mieExtinction: number;
   mieAnisotropy: number;
   mieScaleHeightKm: number;
   ozoneAbsorption: readonly [number, number, number];
   ozoneCenterKm: number;
+  ozoneHalfWidthKm: number;
+  /** @deprecated Use `ozoneHalfWidthKm`. */
   ozoneWidthKm: number;
   groundAlbedo: readonly [number, number, number];
   sunIlluminance: readonly [number, number, number];
+  aerialMinRangeKm?: number;
+  aerialMaxRangeKm?: number;
+  aerialAltSlope?: number;
 }
 
 export type PlanetaryAtmosphereOptions = Partial<PlanetaryAtmosphereParams>;
@@ -469,6 +506,8 @@ export interface PlanetaryAtmosphereStats {
   staticBakeCount: number;
   skyViewBakeCount: number;
   aerialBakeCount: number;
+  dispatchCounts: { transmittance: number; multiScat: number; skyView: number; aerial: number };
+  disposed: boolean;
 }
 
 export declare const PLANET_ATMO_DEFAULTS: Readonly<PlanetaryAtmosphereParams>;
@@ -488,12 +527,22 @@ export declare class PlanetaryAtmosphereSystem {
   updatePlanetFrame(opts?: {
     eye64?: Vec3Input | NumericArray;
     sunDir?: Vec3Input | NumericArray;
+    sunColor?: Vec3Input | NumericArray;
     planetCenter64?: Vec3Input | NumericArray | null;
+    planetFrame?: OrbitalPlanetFrame;
     camForward?: Vec3Input | NumericArray;
+    camFwd?: Vec3Input | NumericArray;
     camRightSpan?: Vec3Input | NumericArray;
     camUpSpan?: Vec3Input | NumericArray;
     aerialMaxRangeKm?: number;
     sunIntensity?: number;
+    sunPower?: number;
+    ambientScale?: number;
+    tanHalfFovY?: number;
+    nearKm?: number;
+    farKm?: number;
+    sunDiskIntensity?: number;
+    aerialNearFadeKm?: number;
   }): OrbitalPlanetFrame & Record<string, unknown>;
   encodeLutPasses(encoder: GPUCommandEncoder, opts?: { forceStatic?: boolean; includeAerial?: boolean }): Record<string, boolean>;
   invalidate(opts?: { staticLuts?: boolean }): void;
@@ -511,11 +560,17 @@ export declare function createPlanetaryAtmosphereSystem(device?: GPUDevice | nul
 export interface CascadedDdgiOptions {
   nearSpacing?: number;
   farSpacing?: number;
+  nearSpacingM?: number;
+  farSpacingM?: number;
+  nearBudget?: number;
+  farBudget?: number;
   raysPerProbe?: number;
   probesPerFrame?: number;
   hysteresis?: number;
   normalBias?: number;
   viewBias?: number;
+  intensity?: number;
+  multiBounceGain?: number;
 }
 
 export declare class CascadedDdgiSystem {

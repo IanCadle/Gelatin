@@ -66,12 +66,8 @@ export function computeSmoothNormals(pos, indices, vCount) {
     const ax = pos[a], ay = pos[a + 1], az = pos[a + 2];
     const e1x = pos[b] - ax, e1y = pos[b + 1] - ay, e1z = pos[b + 2] - az;
     const e2x = pos[c] - ax, e2y = pos[c + 1] - ay, e2z = pos[c + 2] - az;
-    const nx = e1y * e2z - e1z * e2y;
-    const ny = e1z * e2x - e1x * e2z;
-    const nz = e1x * e2y - e1y * e2x;
-    out[a] += nx; out[a + 1] += ny; out[a + 2] += nz;
-    out[b] += nx; out[b + 1] += ny; out[b + 2] += nz;
-    out[c] += nx; out[c + 1] += ny; out[c + 2] += nz;
+    const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+    for (const k of [a, b, c]) { out[k] += nx; out[k + 1] += ny; out[k + 2] += nz; }
   }
   for (let v = 0; v < vCount; v++) {
     const o = v * 3;
@@ -972,19 +968,16 @@ export function packMultiSlabAssets(assets, opts = {}) {
   // [0..3] bounds(cx,cy,cz,r), [4..7] u32(lodCount, totalMeshlets, clusterBase, bvhBase),
   // [8..11] quantBounds(minX, minY, minZ, extent), [12..15] u32(bvhNodeCount, slabIndex, 0, 0),
   // [16..47] lods[0..7] (start, count, minErr, maxParentErr)
-  const assetInfo = new Float32Array(Math.max(1, assets.length) * 48);
-  const assetInfoU32 = new Uint32Array(assetInfo.buffer);
-  for (let k = 0; k < assets.length; k++) {
-    const a = assets[k];
-    const p = placements[k];
-    const o = k * 48;
-    assetInfo.set([...a.bounds.center, a.bounds.radius], o);
+  const assetInfo = new Float32Array(Math.max(1, assets.length) * 48), assetInfoU32 = new Uint32Array(assetInfo.buffer);
+  assets.forEach((a, k) => {
+    const p = placements[k], o = k * 48;
     const lods = (a.lodRanges ?? [{ start: 0, count: a.stats.totalMeshlets, minErr: 0, maxParentErr: ROOT_PARENT_ERROR }]).slice(0, 8);
+    assetInfo.set([...a.bounds.center, a.bounds.radius], o);
     assetInfoU32.set([lods.length, a.stats.totalMeshlets, p.clusterBase, p.bvhBase], o + 4);
-    assetInfo.set([p.boundsMin[0], p.boundsMin[1], p.boundsMin[2], p.boundsExtent], o + 8);
+    assetInfo.set([...p.boundsMin, p.boundsExtent], o + 8);
     assetInfoU32.set([a.bvhNodeCount, p.slabIndex, 0, 0], o + 12);
     lods.forEach((l, n) => assetInfo.set([p.clusterBase + l.start, l.count, l.minErr, l.maxParentErr], o + 16 + n * 4));
-  }
+  });
 
   return {
     slabs: materializedSlabs,

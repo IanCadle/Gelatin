@@ -1,7 +1,97 @@
 // @gelatin/engine/gpu/phase3-ext — Lazy-loaded Phase 1.5 / 3 / 4A Subsystem Orchestrator
 // Zero bytes in the minimal 1-ball WebGPU bundle; dynamically imports each feature chunk ONLY when enabled!
 
-import { normalizeStyle, parseColorLinear } from '../core/index.mjs';
+import { normalizeStyle, parseColorLinear, warnOnce } from '../core/index.mjs';
+
+const UNIMPLEMENTED_STYLE_KEYS = Object.freeze([
+  'rimStrength', 'rimPower', 'rimColor', 'shadowTint', 'flattenedGi',
+  'flatNormals', 'faceShadowMap', 'ramp', 'specularSize', 'specularSmoothness', 'specularStrength',
+]);
+
+/** Normalize a Gelatin camera for BoundedPathTracer (matches writeFrameOp: fovY ?? fov degrees->rad, target ?? lookAt, view matrix). */
+export function normalizePathTraceCamera(camera) {
+  if (!camera || typeof camera !== 'object') return { eye: [0, 1.5, 4], target: [0, 0, 0], up: [0, 1, 0], fov: (48 * Math.PI) / 180, near: 0.05, far: 1000 };
+  let eye = camera.eye ?? camera.pos ?? camera.position ?? null;
+  let target = camera.target ?? camera.lookAt ?? null;
+  let up = camera.up ?? null;
+  if (camera.view && camera.view.length >= 16 && (!eye || !target)) {
+    // Column-major rigid view matrix V = [R | t]: camera axes are rows of R, world eye = -R^T * t.
+    const v = camera.view;
+    const rx = v[0], ry = v[4], rz = v[8];
+    const ux = v[1], uy = v[5], uz = v[9];
+    const bx = v[2], by = v[6], bz = v[10]; // +Z back axis; forward = -b
+    const tx = v[12], ty = v[13], tz = v[14];
+    const ex = -(rx * tx + ux * ty + bx * tz);
+    const ey = -(ry * tx + uy * ty + by * tz);
+    const ez = -(rz * tx + uz * ty + bz * tz);
+    eye ??= [ex, ey, ez];
+    target ??= [ex - bx, ey - by, ez - bz];
+    up ??= [ux, uy, uz];
+  }
+  eye ??= [0, 1.5, 4];
+  target ??= [0, 0, 0];
+  up ??= [0, 1, 0];
+  const given = camera.fovY ?? camera.fov ?? 48;
+  const fov = given > 3.2 ? (given * Math.PI) / 180 : given;
+  return { ...camera, eye, target, up, fov, near: camera.near ?? 0.05, far: camera.far ?? 1000 };
+}
+
+/** Synthesize a 64x32 importance-sampled equirectangular HDRI matching the active scene environment (sky + sun disc + studio softboxes). */
+function synthesizeEnvHdriForPathTrace(env, w = 64, h = 32) {
+  const rgba = new Float32Array(w * h * 4);
+  const sunDir = env?.sunDir ?? [0.4, 0.72, 0.56];
+  const sl = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1;
+  const sx = sunDir[0] / sl, sy = sunDir[1] / sl, sz = sunDir[2] / sl;
+  const sunCol = env?.sunColor ?? [1, 0.95, 0.86];
+  const sunI = Math.max(0, Number(env?.sunIntensity ?? 3.5));
+  const zen = env?.skyZenith ?? [0.18, 0.34, 0.68];
+  const hor = env?.skyHorizon ?? [0.68, 0.78, 0.92];
+  const gnd = env?.groundColor ?? [0.16, 0.14, 0.12];
+  const amb = Math.max(0.05, Number(env?.ambientIntensity ?? 1.0));
+  const isStudio = env?.preset === 'studio';
+  const boxes = isStudio ? (env?.softboxes ?? []) : [];
+  for (let iy = 0; iy < h; iy++) {
+    const theta = ((iy + 0.5) / h) * Math.PI;
+    const cosT = Math.cos(theta), sinT = Math.sin(theta);
+    for (let ix = 0; ix < w; ix++) {
+      const phi = ((ix + 0.5) / w) * Math.PI * 2;
+      const dx = sinT * Math.cos(phi), dy = cosT, dz = sinT * Math.sin(phi);
+      let r, g, b;
+      if (dy >= 0) {
+        const t = Math.pow(dy, 0.55);
+        r = (hor[0] + (zen[0] - hor[0]) * t) * amb;
+        g = (hor[1] + (zen[1] - hor[1]) * t) * amb;
+        b = (hor[2] + (zen[2] - hor[2]) * t) * amb;
+      } else {
+        const t = Math.min(1, -dy * 2.5);
+        r = (hor[0] * 0.5 + (gnd[0] - hor[0] * 0.5) * t) * amb;
+        g = (hor[1] * 0.5 + (gnd[1] - hor[1] * 0.5) * t) * amb;
+        b = (hor[2] * 0.5 + (gnd[2] - hor[2] * 0.5) * t) * amb;
+      }
+      if (!isStudio && sunI > 0) {
+        const dS = dx * sx + dy * sy + dz * sz;
+        if (dS > 0.92) {
+          const lobe = Math.exp(-Math.max(0, 1 - dS) * 140) * sunI * 12.0;
+          r += sunCol[0] * lobe; g += sunCol[1] * lobe; b += sunCol[2] * lobe;
+        }
+      }
+      for (const bx of boxes) {
+        if (!bx || !(bx.intensity > 0)) continue;
+        const bd = bx.dir ?? [0, 1, 0];
+        const bl = Math.hypot(bd[0], bd[1], bd[2]) || 1;
+        const dB = (dx * bd[0] + dy * bd[1] + dz * bd[2]) / bl;
+        if (dB > 0.6) {
+          const lobe = Math.pow(Math.max(0, dB), 10) * bx.intensity * 1.5;
+          const bc = bx.color ?? [1, 1, 1];
+          r += bc[0] * lobe; g += bc[1] * lobe; b += bc[2] * lobe;
+        }
+      }
+      const o = (iy * w + ix) * 4;
+      rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 1;
+    }
+  }
+  return { rgba, width: w, height: h };
+}
 
 export class Phase3Extension {
   constructor(host) {
@@ -128,10 +218,12 @@ export class Phase3Extension {
     const off = !arg || (typeof arg === 'object' && arg.enabled === false);
 
     if (name === 'taau') {
+      const r = this.host.getRenderer?.();
       this.state.taau?.destroy?.(); this.state.taau = null;
       if (off) {
         this._setMotionReq('taau', false);
         await this._syncMotionPass(device, targets);
+        if (this._taauOwnsDrs && r?.setDrsScale) { r.setDrsScale(1.0, true); this._taauOwnsDrs = false; }
         this._updateNeedsHdr();
         this.host.onExtTargetsChanged?.(false);
         return null;
@@ -140,12 +232,18 @@ export class Phase3Extension {
       if (this.host.getDevice() !== device) return null;
       const opts = typeof arg === 'object' ? arg : { preset: typeof arg === 'string' ? arg : 'quality' };
       const mode = opts.mode ?? (caps.isMobileTbdr ? 'sgsr2' : 'taau');
-      this.state.taau = new TaauUpscaler(device, { ...opts, mode, displayWidth: targets.width, displayHeight: targets.height });
+      const tu = new TaauUpscaler(device, { ...opts, mode, displayWidth: targets.width, displayHeight: targets.height });
+      this.state.taau = tu;
+      // Drive renderer DRS scale from TAAU preset/scale unless caller explicitly pinned a custom DRS scale first.
+      if (r?.setDrsScale && (this._taauOwnsDrs || (r.getDrsScale?.() ?? 1) >= 0.999)) {
+        r.setDrsScale(tu.scale, true);
+        this._taauOwnsDrs = true;
+      }
       this._setMotionReq('taau', true);
       await this._syncMotionPass(device, targets);
       this._updateNeedsHdr();
       this.host.onExtTargetsChanged?.(true);
-      return this.state.taau;
+      return tu;
     }
 
     if (name === 'xegtao') {
@@ -297,6 +395,7 @@ export class Phase3Extension {
         pool,
         pass,
         descs,
+        lastRte: [0, 0, 0],
         get count() { return pool.count; },
         get probes() { return pool.probes; },
         listProbes: () => pool.listProbes(),
@@ -326,8 +425,16 @@ export class Phase3Extension {
       if (this.host.getDevice() !== device) return null;
       this.state.style?.destroy?.();
       const raw = typeof arg === 'object' && arg !== null ? arg : { mode };
+      if (mode === 'lowpoly') warnOnce('setStyle("lowpoly"): low-poly flat-normal surface shading is not yet wired into mesh PBR pipelines; skipping no-op post pass unless outlines/bands are requested.');
+      for (const k of UNIMPLEMENTED_STYLE_KEYS) {
+        if (raw[k] !== undefined) warnOnce(`setStyle(): option "${k}" is not yet wired into GPU mesh shading and has no visual effect.`);
+      }
       const norm = (mode === 'toon' || mode === 'lowpoly') ? normalizeStyle(raw) : raw;
       const opts = { ...raw, ...norm };
+      if (mode === 'lowpoly') {
+        if (raw.outlineWidth === undefined) opts.outlineWidth = 0;
+        if (raw.bands === undefined && raw.celBands === undefined) { opts.bands = 0; opts.celBands = 0; }
+      }
       if (raw.outlineColor != null && (Array.isArray(raw.outlineColor) || ArrayBuffer.isView(raw.outlineColor)) && raw.outlineColor.length >= 4 && Number.isFinite(Number(raw.outlineColor[3]))) {
         opts.outlineColor = [...(norm.outlineColor ?? parseColorLinear(raw.outlineColor, [0.08, 0.07, 0.11])), Number(raw.outlineColor[3])];
       } else if (opts.outlineColor != null && !Array.isArray(opts.outlineColor)) {
@@ -364,16 +471,39 @@ export class Phase3Extension {
       const { camera, opts = {} } = arg ?? {};
       const [{ sceneToBuffers }, { BoundedPathTracer }] = await Promise.all([import('./scene-buffers.mjs'), import('./pathtrace.mjs')]);
       if (this.host.getDevice() !== device) return null;
+      const r = this.host.getRenderer?.();
       const scene = opts.scene ?? this.host.getScene() ?? { objects: [] };
-      const packed = sceneToBuffers(scene, opts);
-      this.state.pathTracer?.packedScene?.destroy?.();
-      this.state.pathTracer?.destroy?.();
-      const pt = new BoundedPathTracer(device, { width: opts.width ?? targets.width, height: opts.height ?? targets.height, ...opts });
-      pt.setScene(packed);
-      this.state.pathTracer = pt;
+      const w = Math.max(1, (opts.width ?? targets.width) | 0);
+      const h = Math.max(1, (opts.height ?? targets.height) | 0);
+      const worldVer = r?._world?.shadowVersion ?? 0;
+      const env = r?._settings?.environment ?? null;
+      const envKey = env ? `${env.preset}:${env.sunDir}:${env.sunIntensity}:${env.sunColor}:${env.skyZenith}:${env.skyHorizon}:${env.ambientIntensity}:${env.hdriIntensity}:${env.hdriRotation}` : 'default';
+      let pt = this.state.pathTracer;
+      const needRebuild = !pt || Boolean(opts.reset) || pt.width !== w || pt.height !== h || this._ptSceneRef !== scene || this._ptWorldVer !== worldVer;
+      if (needRebuild) {
+        const packed = sceneToBuffers(scene, opts);
+        pt?.packedScene?.destroy?.();
+        pt?.destroy?.();
+        pt = new BoundedPathTracer(device, { width: w, height: h, ...opts });
+        pt.setScene(packed);
+        this.state.pathTracer = pt;
+        this._ptSceneRef = scene;
+        this._ptWorldVer = worldVer;
+        this._ptEnvKey = null;
+        this._ptCamKey = null;
+      }
+      if (env && this._ptEnvKey !== envKey) {
+        const envImg = opts.hdriRgba ? { rgba: opts.hdriRgba, width: opts.hdriWidth ?? 64, height: opts.hdriHeight ?? 32 } : synthesizeEnvHdriForPathTrace(env);
+        pt.setHdri(envImg.rgba, envImg.width, envImg.height);
+        this._ptEnvKey = envKey;
+      }
       if (camera) {
+        const normCam = normalizePathTraceCamera(camera);
+        const camKey = `${normCam.eye}:${normCam.target}:${normCam.up}:${normCam.fov.toFixed(6)}`;
+        if (this._ptCamKey !== null && this._ptCamKey !== camKey) pt.reset();
+        this._ptCamKey = camKey;
         const enc = device.createCommandEncoder();
-        pt.renderSlice(enc, { ...camera, eye: camera.eye ?? camera.pos ?? camera.position }, opts);
+        pt.renderSlice(enc, normCam, opts);
         device.queue.submit([enc.finish()]);
       }
       return pt;
@@ -430,22 +560,31 @@ export class Phase3Extension {
       });
       if (n > 0) { calls += n; this.stats.decals++; }
     }
+    const activeRte = r._rteActive ? r._rteOrigin : null;
     if (this.state.areaLights?.count && opaqueView) {
-      const n = this.state.areaLights.encode(enc, { frameBuf: r._frameBuffer, depthView, opaqueView, targetView, width, height, drsW, drsH, rteOrigin: r._rteOrigin });
+      const n = this.state.areaLights.encode(enc, { frameBuf: r._frameBuffer, depthView, opaqueView, targetView, width, height, drsW, drsH, rteOrigin: activeRte });
       if (n > 0) { calls += n; this.stats.areaLights++; }
     }
     if (this.state.reflectionProbes?.pool?.count && opaqueView) {
-      const n = this.state.reflectionProbes.pass.encode(enc, {
+      const rp = this.state.reflectionProbes;
+      const ox = Number(activeRte?.[0]) || 0, oy = Number(activeRte?.[1]) || 0, oz = Number(activeRte?.[2]) || 0;
+      const lr = rp.lastRte ?? (rp.lastRte = [0, 0, 0]);
+      if (rp.pool.dirty || !rp.pool.gpuBuffer || ox !== lr[0] || oy !== lr[1] || oz !== lr[2]) {
+        rp.pool.upload(d, activeRte);
+        lr[0] = ox; lr[1] = oy; lr[2] = oz;
+      }
+      const n = rp.pass.encode(enc, {
         frameBuf: r._frameBuffer,
         depthView,
         opaqueView,
         targetView,
-        probePool: this.state.reflectionProbes.pool,
+        probePool: rp.pool,
         width,
         height,
         drsW,
         drsH,
-        rteOrigin: r._rteOrigin,
+        // Pool was just synced for activeRte (including returns to [0,0,0]); pass null so pass.encode never double-uploads.
+        rteOrigin: null,
       });
       if (n > 0) { calls += n; this.stats.reflectionProbes++; }
     }
@@ -549,13 +688,17 @@ export class Phase3Extension {
       this.stats.dof++;
     }
 
-    if (this.state.style && !this.state.style.disposed && this.state.style.execute && depthView) {
+    if (this.state.style && !this.state.style.disposed && this.state.style.execute && !this.state.style.isNoOp && depthView) {
       const st = this.state.style;
-      if (st.width !== width || st.height !== height) st.resize?.(width, height);
+      const stW = Math.max(16, (postW || width) | 0);
+      const stH = Math.max(16, (postH || height) | 0);
+      if (st.width !== stW || st.height !== stH) st.resize?.(stW, stH);
       const res = st.execute(enc, { colorView: rt.hv, depthView, near, far });
-      if (res?.outputTex) enc.copyTextureToTexture({ texture: res.outputTex }, { texture: rt.h }, [width, height, 1]);
-      calls += 2;
-      this.stats.style++;
+      if (res?.outputTex) {
+        enc.copyTextureToTexture({ texture: res.outputTex }, { texture: rt.h }, [Math.min(st.width, width), Math.min(st.height, height), 1]);
+        calls += 2;
+        this.stats.style++;
+      }
     }
 
     if (this.state.gi?.scheduleFrame) {

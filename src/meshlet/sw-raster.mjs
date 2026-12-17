@@ -8,6 +8,8 @@
 // - Pass 2 (`CS_SW_RASTER_VIS_WGSL`):   6 storage buffers (<= 8), 0 textures, 0 B LDS
 // - Pass 3 (`FS_SW_VIS_MERGE_WGSL`):    3 storage buffers (<= 8), 0 textures (merges into r32uint visTex + depth32float)
 
+import { warnOnce } from '../core/index.mjs';
+
 export const SW_RASTER_DESKTOP_PX = 24;
 export const SW_RASTER_MOBILE_PX = 8;
 export const SW_RASTER_TILE_SIZE = 16;
@@ -403,8 +405,12 @@ fn cs_sw_split_clusters(@builtin(global_invocation_id) gid: vec3u, @builtin(num_
   // Clamping inCount to maxVis guarantees hwCount + swCount <= maxVis (disjoint ends, zero collision!)
   let inCount = min(u_sw.dims.x, maxVis);
   if (idx >= inCount) { return; }
+  let srcBase = u_sw.dims.y;
+  let hwBase = u_sw.dims.z;
+  let swBase = u_sw.dims.w;
+  if (srcBase + idx >= maxVis) { return; }
 
-  let pair = srcVisList[idx];
+  let pair = srcVisList[srcBase + idx];
   let instW = u_sw.dynOff.x + pair.x * 24u;
   let descW = u_sw.geomOff.w + pair.y * 20u;
   let bScale = bitcast<f32>(dynSlab[instW + 12u]);
@@ -423,17 +429,19 @@ fn cs_sw_split_clusters(@builtin(global_invocation_id) gid: vec3u, @builtin(num_
 
   if (swShouldRouteCluster(worldC, worldR, u_frame.viewProj, u_sw.screen.y, projScaleY, nearPlane, thresholdPx)) {
     let swSlot = atomicAdd(&swMeta.swClusterCount, 1u);
-    let hwNow = atomicLoad(&swMeta.hwClusterCount);
-    if (swSlot + hwNow < maxVis) {
-      dstVisList[(maxVis - 1u) - swSlot] = pair;
+    let hwNow = hwBase + atomicLoad(&swMeta.hwClusterCount);
+    let totalSw = swBase + swSlot;
+    if (totalSw + hwNow < maxVis) {
+      dstVisList[(maxVis - 1u) - totalSw] = pair;
     } else {
       atomicAdd(&swMeta.overflowCount, 1u);
     }
   } else {
     let hwSlot = atomicAdd(&swMeta.hwClusterCount, 1u);
-    let swNow = atomicLoad(&swMeta.swClusterCount);
-    if (hwSlot + swNow < maxVis) {
-      dstVisList[hwSlot] = pair;
+    let swNow = swBase + atomicLoad(&swMeta.swClusterCount);
+    let totalHw = hwBase + hwSlot;
+    if (totalHw + swNow < maxVis) {
+      dstVisList[totalHw] = pair;
     } else {
       atomicAdd(&swMeta.overflowCount, 1u);
     }
@@ -443,10 +451,14 @@ fn cs_sw_split_clusters(@builtin(global_invocation_id) gid: vec3u, @builtin(num_
 @compute @workgroup_size(1, 1, 1)
 fn cs_sw_prep_depth_dispatch() {
   let maxVis = u_sw.dynOff.w;
-  let hwCnt = min(atomicLoad(&swMeta.hwClusterCount), maxVis);
-  let swAvail = maxVis - hwCnt;
+  let hwBase = min(u_sw.dims.z, maxVis);
+  let swBase = min(u_sw.dims.w, maxVis - hwBase);
+  let hwCnt = min(atomicLoad(&swMeta.hwClusterCount), maxVis - hwBase - swBase);
+  let swAvail = maxVis - hwBase - swBase - hwCnt;
   let swCnt = min(atomicLoad(&swMeta.swClusterCount), swAvail);
+  atomicStore(&swMeta.hwClusterCount, hwCnt);
   atomicStore(&swMeta.swClusterCount, swCnt);
+  swMeta.pad0 = swBase;
   swMeta.swDispatchZ = 1u;
   if (swCnt <= 65535u) {
     swMeta.swDispatchX = swCnt;
@@ -502,9 +514,10 @@ fn cs_sw_raster_depth(
   let swSlot = wid.y * nwg.x + wid.x;
   if (lid.x == 0u) {
     let swCnt = atomicLoad(&swMeta.swClusterCount);
+    let swBase = swMeta.pad0;
     let maxVis = u_sw.dynOff.w;
-    if (swSlot < swCnt && swSlot < maxVis) {
-      let visSlot = (maxVis - 1u) - swSlot;
+    if (swSlot < swCnt && swBase + swSlot < maxVis) {
+      let visSlot = (maxVis - 1u) - (swBase + swSlot);
       let pair = visList[visSlot];
       let instW = u_sw.dynOff.x + pair.x * 24u;
       let descW = u_sw.geomOff.w + pair.y * 20u;
@@ -853,9 +866,11 @@ export class SwVisRasterizer {
 
     this.uniformBuf = null;
     this.splitUniformBuf = null;
+    this.splitUniformBuf2 = null;
     this.metaBuf = null;
     this.indirectArgsBuf = null;
     this.hwDrawIndirectBuf = null;
+    this.hwDrawIndirectBuf2 = null;
     this.splitVisListBuf = null;
     this.statsReadbackBuf = null;
     this.swDepthBuf = null;
@@ -1049,7 +1064,21 @@ export class SwVisRasterizer {
     this.tilesX = Math.max(1, (w + SW_RASTER_TILE_SIZE - 1) >> 4);
     this.tilesY = Math.max(1, (h + SW_RASTER_TILE_SIZE - 1) >> 4);
     this.maxTiles = this.tilesX * this.tilesY;
-    this.maxHits = Math.max(256, w * h * this.hitQueueMultiplier);
+    const strideBytes = SW_HIT_STRIDE_U32 * 4;
+    const rawHits = Math.max(256, w * h * this.hitQueueMultiplier);
+    const limStorage = this.device?.limits?.maxStorageBufferBindingSize ?? 134_217_728;
+    const limBuf = this.device?.limits?.maxBufferSize ?? 268_435_456;
+    const maxHitBytes = Math.max(256 * strideBytes, Math.min(limStorage, limBuf));
+    const maxAllowedHits = Math.floor(maxHitBytes / strideBytes);
+    if (rawHits > maxAllowedHits) {
+      this.maxHits = maxAllowedHits;
+      warnOnce(
+        `SwVisRasterizer hit queue for ${w}x${h} (${((rawHits * strideBytes) / 1048576).toFixed(1)} MiB) ` +
+        `exceeds device limit (${(maxHitBytes / 1048576).toFixed(1)} MiB); clamped to ${maxAllowedHits} hits.`,
+      );
+    } else {
+      this.maxHits = rawHits;
+    }
 
     if (!this.device) return;
     this._initStaticBuffers();
@@ -1057,7 +1086,7 @@ export class SwVisRasterizer {
 
     const dev = this.device;
     const pxBytes = w * h * 4;
-    const hitBytes = this.maxHits * SW_HIT_STRIDE_U32 * 4;
+    const hitBytes = this.maxHits * strideBytes;
     const tileBytes = this.maxTiles * 4;
 
     this.swDepthBuf = dev.createBuffer({ label: 'sw-vis-depth', size: pxBytes, usage: BUF_STORAGE | BUF_COPY_DST });
@@ -1155,6 +1184,7 @@ export class SwVisRasterizer {
     if (!this.swDepthBuf) return null;
     this._ensurePipelines();
 
+    const isPass2 = Boolean(params.pass2);
     const dev = this.device;
     if (!this.splitUniformBuf) {
       this.splitUniformBuf = dev.createBuffer({
@@ -1163,9 +1193,23 @@ export class SwVisRasterizer {
         usage: BUF_UNIFORM | BUF_COPY_DST,
       });
     }
+    if (isPass2 && !this.splitUniformBuf2) {
+      this.splitUniformBuf2 = dev.createBuffer({
+        label: 'sw-vis-split-uniforms-p2',
+        size: SW_UNIFORM_BYTES,
+        usage: BUF_UNIFORM | BUF_COPY_DST,
+      });
+    }
     if (!this.hwDrawIndirectBuf) {
       this.hwDrawIndirectBuf = dev.createBuffer({
         label: 'sw-vis-hw-draw-indirect',
+        size: 16,
+        usage: BUF_INDIRECT | BUF_COPY_DST,
+      });
+    }
+    if (isPass2 && !this.hwDrawIndirectBuf2) {
+      this.hwDrawIndirectBuf2 = dev.createBuffer({
+        label: 'sw-vis-hw-draw-indirect-p2',
         size: 16,
         usage: BUF_INDIRECT | BUF_COPY_DST,
       });
@@ -1180,11 +1224,29 @@ export class SwVisRasterizer {
       });
     }
 
+    const splitUni = isPass2 ? this.splitUniformBuf2 : this.splitUniformBuf;
+    const hwDrawInd = isPass2 ? this.hwDrawIndirectBuf2 : this.hwDrawIndirectBuf;
     const uBuf = this.packUniforms(params);
-    this.queue?.writeBuffer(this.splitUniformBuf, 0, uBuf);
-    // Copy full 16B drawIndirect template -> hwDrawIndirectBuf, and live visible cluster count (offset 4) -> splitUniformBuf.dims.x (offset 48)
-    encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 0, this.hwDrawIndirectBuf, 0, 16);
-    encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 4, this.splitUniformBuf, 48, 4);
+    // Clear dims.y/z/w (srcBase, hwBase, swBase) before GPU-side copies patch them.
+    this._uniformU32[13] = 0;
+    this._uniformU32[14] = 0;
+    this._uniformU32[15] = 0;
+    this.queue?.writeBuffer(splitUni, 0, uBuf);
+    if (isPass2) {
+      // Pass 2: append rescued clusters into the disjoint gap [hw1 .. maxVis-sw1-1] of splitVisListBuf!
+      encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 16, hwDrawInd, 0, 16);
+      encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 20, splitUni, 48, 4); // dims.x = ic2
+      encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 4, splitUni, 52, 4);  // dims.y = srcBase = ic1
+      encoder.copyBufferToBuffer(this.metaBuf, 52, splitUni, 56, 4);                 // dims.z = hwBase = hw1
+      encoder.copyBufferToBuffer(this.metaBuf, 12, splitUni, 60, 4);                 // dims.w = swBase = sw1
+      if (params.pass2BaseUniformBuffer) {
+        encoder.copyBufferToBuffer(this.metaBuf, 52, params.pass2BaseUniformBuffer, params.pass2BaseUniformOffset ?? 0, 4);
+      }
+    } else {
+      // Pass 1: copy 16B drawIndirect template -> hwDrawIndirectBuf, live visible count (offset 4) -> dims.x (offset 48)
+      encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 0, hwDrawInd, 0, 16);
+      encoder.copyBufferToBuffer(params.srcDrawIndirectBuffer, 4, splitUni, 48, 4);
+    }
     encoder.clearBuffer(this.metaBuf);
 
     const frameBg = dev.createBindGroup({
@@ -1196,7 +1258,7 @@ export class SwVisRasterizer {
       label: 'sw-vis-split-bg',
       layout: this._splitBgl,
       entries: [
-        { binding: 0, resource: { buffer: this.splitUniformBuf } },
+        { binding: 0, resource: { buffer: splitUni } },
         { binding: 1, resource: { buffer: params.geomSlabBuffer } },
         { binding: 2, resource: { buffer: params.dynSlabBuffer } },
         { binding: 3, resource: { buffer: params.srcVisListBuffer } },
@@ -1211,7 +1273,7 @@ export class SwVisRasterizer {
     const gx = groups <= 65535 ? groups : 65535;
     const gy = groups <= 65535 ? 1 : Math.ceil(groups / 65535);
 
-    const ps = encoder.beginComputePass({ label: 'sw-vis-split-clusters' });
+    const ps = encoder.beginComputePass({ label: isPass2 ? 'sw-vis-split-clusters-p2' : 'sw-vis-split-clusters' });
     ps.setBindGroup(0, frameBg);
     ps.setBindGroup(1, splitBg);
     ps.setPipeline(this._splitPipe);
@@ -1221,8 +1283,8 @@ export class SwVisRasterizer {
     ps.end();
 
     // Patch HW indirect draw instanceCount (offset 4) from swMeta.hwClusterCount (offset 52)
-    encoder.copyBufferToBuffer(this.metaBuf, 52, this.hwDrawIndirectBuf, 4, 4);
-    return { visListBuffer: this.splitVisListBuf, hwDrawIndirectBuffer: this.hwDrawIndirectBuf };
+    encoder.copyBufferToBuffer(this.metaBuf, 52, hwDrawInd, 4, 4);
+    return { visListBuffer: this.splitVisListBuf, hwDrawIndirectBuffer: hwDrawInd };
   }
 
   /** Async GPU readback of last frame's `SwRasterMeta` counters (`{ hwClusterCount, swClusterCount, hitCount, activeTileCount, overflowCount }`). */
@@ -1421,16 +1483,20 @@ export class SwVisRasterizer {
     this._destroyScreenBuffers();
     this.uniformBuf?.destroy?.();
     this.splitUniformBuf?.destroy?.();
+    this.splitUniformBuf2?.destroy?.();
     this.metaBuf?.destroy?.();
     this.indirectArgsBuf?.destroy?.();
     this.hwDrawIndirectBuf?.destroy?.();
+    this.hwDrawIndirectBuf2?.destroy?.();
     this.splitVisListBuf?.destroy?.();
     this.statsReadbackBuf?.destroy?.();
     this.uniformBuf = null;
     this.splitUniformBuf = null;
+    this.splitUniformBuf2 = null;
     this.metaBuf = null;
     this.indirectArgsBuf = null;
     this.hwDrawIndirectBuf = null;
+    this.hwDrawIndirectBuf2 = null;
     this.splitVisListBuf = null;
     this.statsReadbackBuf = null;
     this._visBg = null;

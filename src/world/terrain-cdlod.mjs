@@ -476,18 +476,36 @@ export class CdlodTerrain {
    * so terrain height tiles stream seamlessly alongside scatter/meshlet chunks.
    */
   createStreamerHooks() {
+    const mapTileCoords = (record) => {
+      const lod = record.lod | 0;
+      const tileSize = this.basePatchSize * Math.pow(2, lod);
+      if (record.bounds?.origin64 && (this.originX !== 0 || this.originZ !== 0 || record.bounds.sizeMeters !== tileSize)) {
+        return {
+          tx: Math.round((record.bounds.origin64[0] - this.originX) / tileSize),
+          tz: Math.round((record.bounds.origin64[2] - this.originZ) / tileSize),
+          lod,
+        };
+      }
+      return { tx: record.cx | 0, tz: record.cz | 0, lod };
+    };
     return {
-      generateChunk: async ({ cx, cz, lod, signal }) => {
-        const heights = await this._buildTileHeightsAsync(cx, cz, lod, signal);
-        return { heights, byteLength: heights.byteLength };
+      generateChunk: async (job) => {
+        const { tx, tz, lod } = mapTileCoords(job);
+        const heights = await this._buildTileHeightsAsync(tx, tz, lod, job.signal);
+        return { heights, tx, tz, lod, byteLength: heights.byteLength };
       },
-      onCommitChunk: (record, payload) => {
+      onCommitChunk: (record, legacyPayload) => {
+        const payload = legacyPayload ?? record?.payload;
         if (payload?.heights && !this._disposed) {
-          this._commitTileData(record.cx, record.cz, record.lod, payload.heights);
+          const tx = payload.tx ?? mapTileCoords(record).tx;
+          const tz = payload.tz ?? mapTileCoords(record).tz;
+          const lod = payload.lod ?? (record.lod | 0);
+          this._commitTileData(tx, tz, lod, payload.heights);
         }
       },
       onEvictChunk: (record) => {
-        const k = tileKey(record.cx, record.cz, record.lod);
+        const { tx, tz, lod } = mapTileCoords(record);
+        const k = tileKey(tx, tz, lod);
         const tile = this._tiles.get(k);
         if (tile) {
           this._tiles.delete(k);

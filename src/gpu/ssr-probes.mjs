@@ -444,9 +444,9 @@ export class LocalProbePool {
       boxMin: [boxMin[0], boxMin[1], boxMin[2]],
       boxMax: [boxMax[0], boxMax[1], boxMax[2]],
       priority: Number(priority) || 0,
-      blendDistance: Math.max(1e-4, Number(blendDistance) || 1.0),
+      blendDistance: blendDistance == null ? 1.0 : Math.max(1e-4, Number.isFinite(+blendDistance) ? +blendDistance : 1.0),
       layerIndex: Math.max(0, layerIndex | 0),
-      intensity: Math.max(0, Number(intensity) || 1.0),
+      intensity: intensity == null ? 1.0 : (Number.isFinite(+intensity) ? Math.max(0, +intensity) : 1.0),
     };
     this.probes.set(rec.id, rec);
     this.dirty = true;
