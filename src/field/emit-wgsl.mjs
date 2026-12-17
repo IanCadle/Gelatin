@@ -709,6 +709,9 @@ export function emitNodeExprWgsl(node, ref, inputMode, isConstExpr) {
     case 'atan2': return `g4_atan2_${node.type}(${a[0]}, ${a[1]})`;
     case 'exp': return `exp(${a[0]})`;
     case 'log': return isConstExpr ? `g4_log_${node.type}(${a[0]})` : `log(${a[0]})`;
+    case 'fwidth': return `fwidth(${a[0]})`;
+    case 'dpdx': return `dpdx(${a[0]})`;
+    case 'dpdy': return `dpdy(${a[0]})`;
     case 'dot': return `dot(${a[0]}, ${a[1]})`;
     case 'cross': return `cross(${a[0]}, ${a[1]})`;
     case 'normalize': return `g4_normalize_${node.type}(${a[0]})`;

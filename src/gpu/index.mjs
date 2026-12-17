@@ -3,6 +3,7 @@ export { WebGpuCinemaRenderer } from './renderer.mjs';
 export { createProceduralStudioHDRI } from './studio-hdri.mjs';
 export { COMMON_WGSL } from './pbr-include.mjs';
 export { sampleOceanHeight, sampleOceanState } from './ocean.mjs';
+export { computeStrandAbsorption } from './strand-math.mjs';
 export { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 
 /** Public 48-byte pre-skinned vertex layout contract (`{ pos, norm, tan }`). */

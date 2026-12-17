@@ -10,6 +10,7 @@ import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
 import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObjectGroups, readScatter, TONE_MODES, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
+import { sampleCpuFieldTex, loadCpuFieldTex, wrappedCoord as wrapped } from '../field/cpu-tex.mjs';
 
 // What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3).
 const STRIDE = 30, IMAGE_U = 12, CURVATURE = 14, CAVITY = 15, THICKNESS = 16, COLOR = 17, TAN = 21, UV1 = 25, LPOS = 27;
@@ -35,9 +36,9 @@ function putImage(key, image) {
   while (IMAGES.size > MAX_SOFTWARE_IMAGES) IMAGES.delete(IMAGES.keys().next().value);
 }
 
-/** The pixels of an item's colour image, or null when it has none or they are still loading. `loading` collects what to wait for. */
-function imageOf(scene, item, loading, errors) {
-  const source = openTexture('software', scene, item, errors);
+/** The pixels of an item's texture slot, or null when it has none or they are still loading. `loading` collects what to wait for. */
+function imageOf(scene, item, loading, errors, slot = 'baseColorTexture') {
+  const source = openTexture('software', scene, item, errors, slot);
   if (!source) return null;
   const { width, height, srgb } = source;
   if (source.rgba) return { rgba: source.rgba, width, height, srgb };
@@ -64,69 +65,11 @@ function imageOf(scene, item, loading, errors) {
   return image.rgba ? image : null;
 }
 
-const wrapped = (v, size, mode) => {
-  const t = mode === 1 ? clamp(v, 0, 1) : mode === 2 ? 1 - Math.abs(v - 2 * Math.floor(v / 2) - 1) : v - Math.floor(v);
-  return Math.min(size - 1, Math.floor(t * size));
-};
-
 // ponytail: nearest pixel, so a small textured object sparkles; average over the footprint if that is ever noticed
 function sample(image, m, u, v, out) {
   const at = (wrapped(v, image.height, m.wrapT) * image.width + wrapped(u, image.width, m.wrapS)) * 4, d = image.rgba;
   for (let i = 0; i < 3; i++) out[i] = image.srgb ? LINEAR[d[at + i]] : d[at + i] / 255;
   out[3] = d[at + 3] / 255;
-}
-
-function readTexel4(d, at, srgb) {
-  const isF = d instanceof Float32Array || d instanceof Float64Array;
-  if (isF) return [d[at] ?? 0, d[at + 1] ?? 0, d[at + 2] ?? 0, d[at + 3] ?? 1];
-  const r = d[at] ?? 0, g = d[at + 1] ?? 0, b = d[at + 2] ?? 0, a = d[at + 3] ?? 255;
-  return [srgb ? LINEAR[r] : r / 255, srgb ? LINEAR[g] : g / 255, srgb ? LINEAR[b] : b / 255, a / 255];
-}
-
-function sampleCpuFieldTex(texMap, name, u, v, lOrW = 0) {
-  const t = texMap?.[name];
-  const s = (t?.rgba || t?.data || t?.faces) ? t : ((t?.source?.rgba || t?.source?.data || t?.source?.faces) ? t.source : null);
-  if (!s) return [0.5, 0.5, 0.5, 1];
-  const w = s.width | 0, h = s.height | 0, srgb = Boolean(t.srgb ?? s.srgb);
-  if (!(w > 0 && h > 0)) return [0.5, 0.5, 0.5, 1];
-  const dim = t?.dimension ?? s?.dimension ?? (s.faces ? 'cube' : '2d');
-  const d = s.rgba ?? s.data;
-  if (dim === 'cube') {
-    const dx = u ?? 0, dy = v ?? 0, dz = lOrW ?? 0;
-    const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
-    let face, ma, sc, tc;
-    if (ax >= ay && ax >= az) {
-      ma = ax; tc = -dy;
-      if (dx >= 0) { face = 0; sc = -dz; } else { face = 1; sc = dz; }
-    } else if (ay >= ax && ay >= az) {
-      ma = ay; sc = dx;
-      if (dy >= 0) { face = 2; tc = dz; } else { face = 3; tc = -dz; }
-    } else {
-      ma = az; tc = -dy;
-      if (dz >= 0) { face = 4; sc = dx; } else { face = 5; sc = -dx; }
-    }
-    const inv = ma > 1e-12 ? 0.5 / ma : 0;
-    const px = wrapped(0.5 + sc * inv, w, 1), py = wrapped(0.5 + tc * inv, h, 1);
-    if (Array.isArray(s.faces) && s.faces[face]) {
-      const f = s.faces[face], fd = f?.rgba ?? f?.data ?? f;
-      if (fd?.length) return readTexel4(fd, (py * w + px) * 4, srgb);
-    }
-    if (!d?.length) return [0.5, 0.5, 0.5, 1];
-    return readTexel4(d, ((face * h + py) * w + px) * 4, srgb);
-  }
-  if (!d?.length) return [0.5, 0.5, 0.5, 1];
-  const px = wrapped(u ?? 0, w, t.wrapS ?? 0), py = wrapped(v ?? 0, h, t.wrapT ?? 0);
-  if (dim === '2d-array') {
-    const depth = Math.max(1, (s.depth ?? s.layers ?? s.depthOrArrayLayers ?? Math.floor(d.length / (w * h * 4))) | 0);
-    const layer = clamp(Math.round(lOrW ?? 0), 0, depth - 1);
-    return readTexel4(d, ((layer * h + py) * w + px) * 4, srgb);
-  }
-  if (dim === '3d') {
-    const depth = Math.max(1, (s.depth ?? s.depthOrArrayLayers ?? Math.floor(d.length / (w * h * 4))) | 0);
-    const pz = wrapped(lOrW ?? 0, depth, t.wrapR ?? t.wrapS ?? 0);
-    return readTexel4(d, ((pz * h + py) * w + px) * 4, srgb);
-  }
-  return readTexel4(d, (py * w + px) * 4, srgb);
 }
 
 // --- vertices ---
@@ -355,9 +298,10 @@ export function renderSoftware(input, camera = null, opts = {}) {
   for (const item of items) {
     if (!idMap.has(item.pickId)) idMap.set(item.pickId, { id: item.id, name: item.name, layer: item.layer, objectIndex: item.index });
     item.image = imageOf(scene, item, opts.loading, opts.errors);
+    item.ccNormImg = item.material.clearcoatNormalTexture ? imageOf(scene, item, opts.loading, opts.errors, 'clearcoatNormalTexture') : null;
   }
 
-  const P = new Float64Array(STRIDE), texel = [1, 1, 1, 1], albedo = [0, 0, 0], glowing = [0, 0, 0];
+  const P = new Float64Array(STRIDE), texel = [1, 1, 1, 1], ccTexel = [0.5, 0.5, 1, 1], albedo = [0, 0, 0], glowing = [0, 0, 0], coatNorm = [0, 0, 0];
   let backdrop = null, nearest = depth, curX = 0, curY = 0;
   const behind = (dx, dy, out) => {
     const o = (clamp(Math.floor(curY + 0.5 - dy * height), 0, height - 1) * width + clamp(Math.floor(curX + 0.5 + dx * width), 0, width - 1)) * 3;
@@ -365,9 +309,28 @@ export function renderSoftware(input, camera = null, opts = {}) {
   };
   const fieldInput = {
     pos: [0, 0, 0], normal: [0, 0, 0], uv: [0, 0], uv1: [0, 0], tangent: [0, 0, 0, 0], localPos: [0, 0, 0], vertexScalar: 0,
-    time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null,
+    time, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: cam.eye, uniforms: null, sampleTexture: null, loadTexture: null,
   };
-  const fieldExt = { coatRough: 0.05, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5 };
+  const fieldExt = { coatRough: 0.05, coatIor: 1.5, coatNormal: null, thickness: null, specular: 1, sss: 0, sheenColor: null, sheenRough: 0.5 };
+  const plainExt = { coatNormal: null };
+  const sampleCcNorm = (item, m, g0, tV, bV, out) => {
+    const slot = m.clearcoatNormalTexture;
+    const rawU = slot?.texCoord === 1 ? P[UV1] : P[10], rawV = slot?.texCoord === 1 ? P[UV1 + 1] : P[11];
+    let su, sv;
+    if (slot && (slot.uvOffset != null || slot.uvScale != null || slot.uvRotation != null)) {
+      const off = slot.uvOffset ?? [0, 0], sc = typeof slot.uvScale === 'number' ? [slot.uvScale, slot.uvScale] : (slot.uvScale ?? [1, 1]), r = slot.uvRotation ?? 0;
+      const u0 = rawU * (sc[0] ?? 1), v0 = rawV * (sc[1] ?? 1), cr = Math.cos(r), sr = Math.sin(r);
+      su = u0 * cr + v0 * sr + (off[0] || 0); sv = v0 * cr - u0 * sr + (off[1] || 0);
+    } else {
+      const u0 = rawU * m.uvScale[0], v0 = rawV * m.uvScale[1], cr = Math.cos(m.uvRotation), sr = Math.sin(m.uvRotation);
+      su = u0 * cr + v0 * sr + m.uvOffset[0]; sv = v0 * cr - u0 * sr + m.uvOffset[1];
+    }
+    sample(item.ccNormImg, m, su, sv, ccTexel);
+    const sc = slot?.scale ?? m.normalStrength, tx = (ccTexel[0] * 2 - 1) * sc, ty = (ccTexel[1] * 2 - 1) * sc, tz = Math.max(ccTexel[2] * 2 - 1, 0.05);
+    const wx = tV[0] * tx + bV[0] * ty + g0[0] * tz, wy = tV[1] * tx + bV[1] * ty + g0[1] * tz, wz = tV[2] * tx + bV[2] * ty + g0[2] * tz;
+    const wl = Math.hypot(wx, wy, wz) || 1;
+    out[0] = wx / wl; out[1] = wy / wl; out[2] = wz / wl;
+  };
 
   /** The colour of one pixel goes into `c`. Returns how much it covers what is behind, or 0 for nothing at all. */
   const shade = (item, copy, kind, isBack, x, y, distance, hasT = false) => {
@@ -398,56 +361,70 @@ export function renderSoftware(input, camera = null, opts = {}) {
       return 1;
     }
     let rough = clamp(m.roughness, 0.03, 0.98), metal = m.metallic, coat = m.clearcoat, ao, ext = null;
+    const gx = nx, gy = ny, gz = nz;
+    let hasVT = false, vt = null, vb = null;
+    if (m.fieldGraph?.cpu || item.ccNormImg) {
+      const wtx = P[TAN], wty = P[TAN + 1], wtz = P[TAN + 2], wtw = P[TAN + 3];
+      if (wtx * wtx + wty * wty + wtz * wtz > 0.25) {
+        const dn = wtx * gx + wty * gy + wtz * gz, tx = wtx - gx * dn, ty = wty - gy * dn, tz = wtz - gz * dn, tl = Math.hypot(tx, ty, tz);
+        if (tl > 1e-6) {
+          const fs = isBack && m.doubleSided ? -1 : 1, hs = wtw < 0 ? -1 : 1;
+          vt = [(tx / tl) * fs, (ty / tl) * fs, (tz / tl) * fs];
+          vb = vec3.scale(vec3.cross([gx, gy, gz], vt), hs);
+          hasVT = true;
+        }
+      }
+    }
+    const getTbn = (nRef) => {
+      const tV = hasVT ? vt : vec3.normalize(hasT ? vec3.sub(TRI_T, vec3.scale(nRef, vec3.dot(TRI_T, nRef))) : vec3.cross(Math.abs(nRef[1]) > 0.95 ? [1, 0, 0] : [0, 1, 0], nRef));
+      const bV = hasVT ? vb : (hasT ? vec3.normalize(vec3.sub(TRI_B, vec3.scale(nRef, vec3.dot(TRI_B, nRef)))) : vec3.cross(nRef, tV));
+      return [tV, bV];
+    };
     if (m.fieldGraph?.cpu) {
       const fg = m.fieldGraph, dx = ex - px, dy = ey - py, dz = ez - pz, far = Math.hypot(dx, dy, dz) || 1;
+      const isWorldN = m.normalSpace === 'world' || fg.normalSpace === 'world';
       fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz;
-      fieldInput.normal[0] = nx; fieldInput.normal[1] = ny; fieldInput.normal[2] = nz;
+      fieldInput.normal[0] = gx; fieldInput.normal[1] = gy; fieldInput.normal[2] = gz;
       fieldInput.uv[0] = P[10]; fieldInput.uv[1] = P[11];
       fieldInput.uv1[0] = P[UV1]; fieldInput.uv1[1] = P[UV1 + 1];
       fieldInput.localPos[0] = P[LPOS]; fieldInput.localPos[1] = P[LPOS + 1]; fieldInput.localPos[2] = P[LPOS + 2];
       fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
       fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
       fieldInput.uniforms = m.uniforms;
-      fieldInput.sampleTexture = fg.textures ? (nm, u, v, lOrW) => sampleCpuFieldTex(fg.textures, nm, u, v, lOrW) : null;
-      let hasVT = false, vt = null, vb = null;
-      const wtx = P[TAN], wty = P[TAN + 1], wtz = P[TAN + 2], wtw = P[TAN + 3];
-      if (wtx * wtx + wty * wty + wtz * wtz > 0.25) {
-        const dn = wtx * nx + wty * ny + wtz * nz, tx = wtx - nx * dn, ty = wty - ny * dn, tz = wtz - nz * dn, tl = Math.hypot(tx, ty, tz);
-        if (tl > 1e-6) {
-          const fs = isBack && m.doubleSided ? -1 : 1, hs = wtw < 0 ? -1 : 1;
-          vt = [(tx / tl) * fs, (ty / tl) * fs, (tz / tl) * fs];
-          vb = vec3.scale(vec3.cross(fieldInput.normal, vt), hs);
-          fieldInput.tangent[0] = vt[0]; fieldInput.tangent[1] = vt[1]; fieldInput.tangent[2] = vt[2]; fieldInput.tangent[3] = hs;
-          hasVT = true;
-        }
-      }
-      if (!hasVT) { fieldInput.tangent[0] = fieldInput.tangent[1] = fieldInput.tangent[2] = fieldInput.tangent[3] = 0; }
+      fieldInput.sampleTexture = fg.textures ? (nm, u, v, lOrW, lod) => sampleCpuFieldTex(fg.textures, nm, u, v, lOrW, lod) : null;
+      fieldInput.loadTexture = fg.textures ? (nm, x0, y0, zOrL, lv) => loadCpuFieldTex(fg.textures, nm, x0, y0, zOrL, lv) : null;
+      if (hasVT) { fieldInput.tangent[0] = vt[0]; fieldInput.tangent[1] = vt[1]; fieldInput.tangent[2] = vt[2]; fieldInput.tangent[3] = P[TAN + 3] < 0 ? -1 : 1; }
+      else { fieldInput.tangent[0] = fieldInput.tangent[1] = fieldInput.tangent[2] = fieldInput.tangent[3] = 0; }
       const f = fg.cpu(fieldInput), fn = f.normal, n0 = fieldInput.normal;
       const fl2 = fn ? fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2] : 0;
-      const hasNorm = fl2 > 1e-6 && (fn[0] || fn[1]);
+      const hasNorm = isWorldN ? Boolean(fg.hasNormal || fn != null) : (fl2 > 1e-6 && (fn[0] || fn[1]));
       const hasHeight = m.normalStrength > 0 && ((fg.ast?.height && fg.ast.height.op !== 'const') || (!fg.ast && typeof f.height === 'number' && /\bheight\b/.test(fg.glsl ?? '')));
-      let nChanged = false;
-      if (hasNorm || hasHeight) {
-        const tV = hasVT ? vt : vec3.normalize(hasT ? vec3.sub(TRI_T, vec3.scale(n0, vec3.dot(TRI_T, n0))) : vec3.cross(Math.abs(ny) > 0.95 ? [1, 0, 0] : [0, 1, 0], n0));
-        const bV = hasVT ? vb : (hasT ? vec3.normalize(vec3.sub(TRI_B, vec3.scale(n0, vec3.dot(TRI_B, n0)))) : vec3.cross(n0, tV));
-        if (hasNorm) {
-          const fl = Math.sqrt(fl2), s = m.normalStrength / fl, fz = Math.max(fn[2] / fl, 0.05);
+      let nChanged = false, cachedTbn = null;
+      const tbnG = () => (cachedTbn ??= getTbn(n0));
+      if (hasNorm) {
+        if (isWorldN) {
+          if (fl2 > 1e-8) { const inv = 1 / Math.sqrt(fl2); nx = fn[0] * inv; ny = fn[1] * inv; nz = fn[2] * inv; }
+          else { nx = gx; ny = gy; nz = gz; }
+          nChanged = true;
+        } else {
+          const [tV, bV] = tbnG(), fl = Math.sqrt(fl2), s = m.normalStrength / fl, fz = Math.max(fn[2] / fl, 0.05);
           [nx, ny, nz] = vec3.normalize([0, 1, 2].map((k) => tV[k] * fn[0] * s + bV[k] * fn[1] * s + n0[k] * fz));
           nChanged = true;
         }
-        if (hasHeight) {
-          const eps = 1e-3, tLen = hasT ? vec3.len(TRI_T) : 0, bLen = hasT ? vec3.len(TRI_B) : 0;
-          fieldInput.pos[0] = px + tV[0] * eps; fieldInput.pos[1] = py + tV[1] * eps; fieldInput.pos[2] = pz + tV[2] * eps;
-          if (tLen > 1e-6) fieldInput.uv[0] = P[10] + eps / tLen;
-          const hT = fg.cpu(fieldInput).height ?? f.height;
-          fieldInput.pos[0] = px + bV[0] * eps; fieldInput.pos[1] = py + bV[1] * eps; fieldInput.pos[2] = pz + bV[2] * eps;
-          fieldInput.uv[0] = P[10]; if (bLen > 1e-6) fieldInput.uv[1] = P[11] - eps / bLen;
-          const hB = fg.cpu(fieldInput).height ?? f.height;
-          fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz; fieldInput.uv[1] = P[11];
-          const kH = m.normalStrength * 0.35, gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
-          [nx, ny, nz] = vec3.normalize([nx - (gT * tV[0] + gB * bV[0]) * kH, ny - (gT * tV[1] + gB * bV[1]) * kH, nz - (gT * tV[2] + gB * bV[2]) * kH]);
-          nChanged = true;
-        }
+      }
+      if (hasHeight) {
+        const [tV, bV] = tbnG();
+        const eps = 1e-3, tLen = hasT ? vec3.len(TRI_T) : 0, bLen = hasT ? vec3.len(TRI_B) : 0;
+        fieldInput.pos[0] = px + tV[0] * eps; fieldInput.pos[1] = py + tV[1] * eps; fieldInput.pos[2] = pz + tV[2] * eps;
+        if (tLen > 1e-6) fieldInput.uv[0] = P[10] + eps / tLen;
+        const hT = fg.cpu(fieldInput).height ?? f.height;
+        fieldInput.pos[0] = px + bV[0] * eps; fieldInput.pos[1] = py + bV[1] * eps; fieldInput.pos[2] = pz + bV[2] * eps;
+        fieldInput.uv[0] = P[10]; if (bLen > 1e-6) fieldInput.uv[1] = P[11] - eps / bLen;
+        const hB = fg.cpu(fieldInput).height ?? f.height;
+        fieldInput.pos[0] = px; fieldInput.pos[1] = py; fieldInput.pos[2] = pz; fieldInput.uv[1] = P[11];
+        const kH = m.normalStrength * 0.35, gT = (hT - f.height) / eps, gB = (hB - f.height) / eps;
+        [nx, ny, nz] = vec3.normalize([nx - (gT * tV[0] + gB * bV[0]) * kH, ny - (gT * tV[1] + gB * bV[1]) * kH, nz - (gT * tV[2] + gB * bV[2]) * kH]);
+        nChanged = true;
       }
       if (f.normalOffset && (f.normalOffset[0] || f.normalOffset[1] || f.normalOffset[2])) {
         [nx, ny, nz] = vec3.normalize([nx + f.normalOffset[0], ny + f.normalOffset[1], nz + f.normalOffset[2]]);
@@ -460,6 +437,27 @@ export function renderSoftware(input, camera = null, opts = {}) {
       ao = clamp((1 + (cavity - 1) * clamp(m.cavityDarken * 0.45, 0, 1)) * (f.ao != null ? clamp(f.ao, 0.05, 1) : 1), 0.08, 1);
       if (f.opacity != null) alpha = clamp(alpha * f.opacity, 0, 1);
       fieldExt.coatRough = f.clearcoatRoughness ?? m.clearcoatRoughness;
+      fieldExt.coatIor = f.clearcoatIor != null ? clamp(f.clearcoatIor, 1, 3) : m.clearcoatIor;
+      fieldExt.thickness = f.thickness != null ? clamp(f.thickness, 0, 1) : null;
+      fieldExt.coatNormal = null;
+      const fcn = f.clearcoatNormal;
+      if (fg.hasClearcoatNormal || fcn != null) {
+        const cfl2 = fcn ? fcn[0] * fcn[0] + fcn[1] * fcn[1] + fcn[2] * fcn[2] : 0;
+        if (isWorldN) {
+          if (cfl2 > 1e-8) { const inv = 1 / Math.sqrt(cfl2); coatNorm[0] = fcn[0] * inv; coatNorm[1] = fcn[1] * inv; coatNorm[2] = fcn[2] * inv; }
+          else { coatNorm[0] = gx; coatNorm[1] = gy; coatNorm[2] = gz; }
+          fieldExt.coatNormal = coatNorm;
+        } else if (cfl2 > 1e-6) {
+          const [tV, bV] = tbnG(), cfl = Math.sqrt(cfl2), s = m.normalStrength / cfl, fz = Math.max(fcn[2] / cfl, 0.05);
+          const cn = vec3.normalize([0, 1, 2].map((k) => tV[k] * fcn[0] * s + bV[k] * fcn[1] * s + n0[k] * fz));
+          coatNorm[0] = cn[0]; coatNorm[1] = cn[1]; coatNorm[2] = cn[2];
+          fieldExt.coatNormal = coatNorm;
+        }
+      } else if (item.ccNormImg) {
+        const [tV, bV] = tbnG();
+        sampleCcNorm(item, m, n0, tV, bV, coatNorm);
+        fieldExt.coatNormal = coatNorm;
+      }
       fieldExt.specular = f.specular ?? 1;
       fieldExt.sss = f.sss != null ? clamp(f.sss, 0, 1) : m.sss;
       fieldExt.sheenColor = f.sheenColor ?? m.sheenColor;
@@ -472,6 +470,12 @@ export function renderSoftware(input, camera = null, opts = {}) {
       for (let i = 0; i < 3; i++) { albedo[i] = (albedo[i] + (m.edgeWearColor[i] - albedo[i]) * wMix) * dirt; glowing[i] = m.emissive[i]; }
       if (worn > 0.002) rough = clamp(rough + m.edgeWearRoughDelta * worn, 0.04, 0.98);
       ao = clamp(1 + (cavity - 1) * m.cavityDarken, 0.1, 1);
+      if (item.ccNormImg) {
+        const g0 = [gx, gy, gz], [tV, bV] = getTbn(g0);
+        sampleCcNorm(item, m, g0, tV, bV, coatNorm);
+        plainExt.coatNormal = coatNorm;
+        ext = plainExt;
+      }
     }
     if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) light.surface(px, py, pz, nx, ny, nz, m, albedo, rough, metal, coat, ao, glowing, c, ext, mode);
     else ingredient(mode, albedo, nx, ny, nz, rough, curvature, ao, distance, item.pickId, c);
@@ -531,7 +535,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
     let r2 = dx01 * (sy0 - ya) - dy01 * (sx0 - xa);
     const za = data[a + 2], zb = data[b + 2], zd = data[d + 2];
     let hasT = false;
-    if (item.material.fieldGraph?.cpu) {
+    if (item.material.fieldGraph?.cpu || item.ccNormImg) {
       const du1 = data[b + 10] - data[a + 10], dv1 = data[b + 11] - data[a + 11], du2 = data[d + 10] - data[a + 10], dv2 = data[d + 11] - data[a + 11], det = du1 * dv2 - dv1 * du2;
       if (Math.abs(det) > 1e-12) {
         for (let k = 0; k < 3; k++) {

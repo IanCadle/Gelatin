@@ -96,7 +96,16 @@ let cv=clamp(i.attr.y,0.05,1.0);let ew=clamp(i.attr.x*1.65,0.0,1.0)*m.wearCavity
 if(ew>0.002){al=mix(al,m.wearColorAniso.rgb,ew*0.72);rg=clamp(rg+m.wearCavity.z*ew,0.04,0.98);}
 let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 al*=mix(1.0,0.45+0.55*cv,clamp(m.wearCavity.y*0.55,0.0,0.85));
-let cc=m.metalClearcoat.y;let cr=clamp(m.metalClearcoat.z,0.03,0.95);
+let cc=m.metalClearcoat.y;let cr0=clamp(m.metalClearcoat.z,0.02,0.95);let cr=sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025));
+if(G4_COAT&&ht&&(mf&4194304u)!=0u){
+  let cs=select(5u,0u,(mf&1048576u)!=0u);let mid=i.materialId;
+  let cgx=matSlotUvD(slotPick(d0.xy,d1.xy,mid,8u),us,mid,cs);let cgy=matSlotUvD(slotPick(d0.zw,d1.zw,mid,8u),us,mid,cs);
+  let cuv=matSlotUv(slotPick(i.uv,i.uv1,mid,8u),us,mid,cs,max(max(abs(cgx.x),abs(cgx.y)),max(abs(cgy.x),abs(cgy.y))));
+  let cn=recN(select(textureSampleGrad(normalTex,texSampler,cuv,lu+1u,cgx,cgy).xy,textureSampleGrad(extNormalTex,texSampler,cuv,lu+1u,cgx,cgy).xy,uExt));
+  let cq=(uvMask(mid)>>17u)&127u;let cns=select(1.0,f32(cq-1u)*(2.0/126.0),cq>0u);
+  var ctbn=cotF(Ng,dx,dy,cgx,cgy);if(G4_KHR_EXT&&hasVT){ctbn=mat3x3f(vT,vB,Ng);}
+  g4_cc=vec4f(safeNormalize(ctbn*vec3f(cn.xy*cns,max(cn.z,0.05)),Ng),0.0);
+}
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(glows){var tE:TexUv;if(G4_KHR_EXT){tE=slotUv(i,us,d0,d1,4u);}else{tE=baseUv(i,us,d0,d1);}em*=mix(glowMap(uExt,lu,tE),tre,tw);}
 if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 if((xF&8u)!=0u&&ht){em+=al*(1.0-mt)*textureSampleLevel(extAlbedoTex,texSampler,i.uv1,lu,0.0).rgb*INV_PI;}

@@ -73,12 +73,14 @@ export function installGpuVramLedger(device) {
   let texturesBytes = 0, buffersBytes = 0, peakBytes = 0;
   let liveTextures = 0, liveBuffers = 0;
   let totalCreated = 0, totalDestroyed = 0;
+  let version = 0, cachedVer = -1, cachedTopN = -1, cachedByLabel = null;
   let installed = true;
 
   const track = (res, entry) => {
     if (!res) return res;
     live.set(res, entry);
     totalCreated++;
+    version++;
     if (entry.kind === 'texture') { texturesBytes += entry.bytes; liveTextures++; }
     else { buffersBytes += entry.bytes; liveBuffers++; }
     const total = texturesBytes + buffersBytes;
@@ -91,6 +93,7 @@ export function installGpuVramLedger(device) {
         if (rec) {
           live.delete(res);
           totalDestroyed++;
+          version++;
           if (rec.kind === 'texture') { texturesBytes = Math.max(0, texturesBytes - rec.bytes); liveTextures = Math.max(0, liveTextures - 1); }
           else { buffersBytes = Math.max(0, buffersBytes - rec.bytes); liveBuffers = Math.max(0, liveBuffers - 1); }
         }
@@ -120,17 +123,22 @@ export function installGpuVramLedger(device) {
   const toMB = (b) => Number((b / 1048576).toFixed(3));
   const ledger = {
     snapshot(topN = 20) {
-      const grouped = new Map();
-      for (const rec of live.values()) {
-        const key = `${rec.kind}:${rec.label}`;
-        let g = grouped.get(key);
-        if (!g) { g = { label: rec.label, kind: rec.kind, count: 0, bytes: 0 }; grouped.set(key, g); }
-        g.count++; g.bytes += rec.bytes;
+      const limit = Math.max(1, topN | 0);
+      if (version !== cachedVer || limit !== cachedTopN || !cachedByLabel) {
+        const grouped = new Map();
+        for (const rec of live.values()) {
+          const key = `${rec.kind}:${rec.label}`;
+          let g = grouped.get(key);
+          if (!g) { g = { label: rec.label, kind: rec.kind, count: 0, bytes: 0 }; grouped.set(key, g); }
+          g.count++; g.bytes += rec.bytes;
+        }
+        cachedByLabel = [...grouped.values()]
+          .sort((a, b) => b.bytes - a.bytes)
+          .slice(0, limit)
+          .map((g) => ({ ...g, mb: toMB(g.bytes) }));
+        cachedVer = version;
+        cachedTopN = limit;
       }
-      const byLabel = [...grouped.values()]
-        .sort((a, b) => b.bytes - a.bytes)
-        .slice(0, Math.max(1, topN | 0))
-        .map((g) => ({ ...g, mb: toMB(g.bytes) }));
       const liveBytes = texturesBytes + buffersBytes;
       return {
         liveBytes,
@@ -145,7 +153,7 @@ export function installGpuVramLedger(device) {
         liveBuffers,
         totalCreated,
         totalDestroyed,
-        byLabel,
+        byLabel: cachedByLabel.map((g) => ({ ...g })),
       };
     },
     resetPeak() { peakBytes = texturesBytes + buffersBytes; },

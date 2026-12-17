@@ -8,7 +8,7 @@ export const MAT_EXT_BYTES = MAT_EXT_FLOATS * 4;
 /**
  * Write the 160 bytes of `m` at `out[o]`. `images` says where its pictures are: `{ layer, flags }`, with flags 1 pictures,
  * 2 emissive picture, 16 in the separate arrays, 32 transmission map, 64 no normal picture, 128 no metal, roughness or occlusion picture,
- * 1048576 anisotropy map, 2097152 thickness map; null when it has none.
+ * 1048576 anisotropy map, 2097152 thickness map, 4194304 clearcoat normal map; null when it has none.
  */
 export function packMaterialGpu(m, out, o = 0, { images = null, customLayerMap = null, clipMask = 0 } = {}) {
   const opacity = m.opacity < 0.9999 ? 8 | (Math.round(m.opacity * 4095) << 8) : 0;
@@ -45,13 +45,17 @@ function slotXf(m, key) {
 export function packMaterialExt(m, out, o = 0, { images = null } = {}) {
   const slots = [
     'baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture',
-    m.layer === 'glass' ? (m.thicknessTexture ? 'thicknessTexture' : 'transmissionTexture') : (m.anisotropyTexture ? 'anisotropyTexture' : 'transmissionTexture'),
+    m.layer === 'glass' ? (m.thicknessTexture ? 'thicknessTexture' : 'transmissionTexture') : (m.anisotropyTexture ? 'anisotropyTexture' : (m.clearcoatNormalTexture ? 'clearcoatNormalTexture' : 'transmissionTexture')),
   ].map((k) => slotXf(m, k));
   const s0 = slots[0];
   let diff = 0;
   for (let i = 1; i < 6 && !diff; i++) for (let k = 0; k < 6; k++) if (Math.abs(slots[i][k] - s0[k]) > 1e-6) { diff = 65536; break; }
-  const uvBits = TEXTURE_SLOTS.reduce((bits, k, i) => bits | (Number(m[k]?.texCoord === 1) << i), 0) | diff;
-  out.set([...s0, m.wrapS | (m.wrapT << 2), uvBits], o);
+  const ccScRaw = m.clearcoatNormalTexture?.scale;
+  const ccScQ = ccScRaw != null && Math.abs(Number(ccScRaw) - 1) > 1e-4 ? (clamp(Math.round(clamp(Number(ccScRaw), 0, 2) * 63) + 1, 1, 127) << 17) : 0;
+  const uvBits = TEXTURE_SLOTS.reduce((bits, k, i) => bits | (Number(m[k]?.texCoord === 1) << i), 0) | diff | ccScQ;
+  const ccIor = clamp(Number(m.clearcoatIor ?? 1.5) || 1.5, 1, 3);
+  const ccIorQ = Math.abs(ccIor - 1.5) < 1e-6 ? 0 : (clamp(Math.round((ccIor - 1) * 32767) + 1, 1, 65535) << 4);
+  out.set([...s0, (m.wrapS | (m.wrapT << 2)) | ccIorQ, uvBits], o);
   if (out.length < o + MAT_EXT_FLOATS) return out;
   for (let i = 1; i < 6; i++) { const k = o + i * 8; out.set(slots[i], k); out[k + 6] = out[k + 7] = 0; }
   const lmT = m.lightmapTexture, lmOff = images?.lightmapOffset ?? (lmT ? (m.emissiveTexture ? 2 : 1) : 0);

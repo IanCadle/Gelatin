@@ -68,7 +68,7 @@ export function buildDisplacedVertexWgsl(compiledOrMat, { pass = 'pbr', includeF
       const tType = t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : t.dimension === '2d-array' ? 'texture_2d_array<f32>' : 'texture_2d<f32>';
       texBindings.push(`@group(0) @binding(${nextB++}) var ${t.texture} : ${tType};`);
     }
-    if (!boundNames.has(t.sampler)) {
+    if (t.sampler && !boundNames.has(t.sampler)) {
       boundNames.add(t.sampler);
       texBindings.push(`@group(0) @binding(${nextB++}) var ${t.sampler} : sampler;`);
     }

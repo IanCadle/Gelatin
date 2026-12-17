@@ -321,17 +321,87 @@ class ScopeRecorder {
     const is3 = dim === '3d' || dim === 'cube';
     const coordType = is3 ? 'vec3' : 'vec2';
     const uvExpr = coerceToType(raw, coordType);
-    const args = is2dArr
-      ? [uvExpr, opts.layer instanceof LoopIndexExpr ? opts.layer.toFloat() : coerceToType(opts.layer ?? 0, 'f32')]
-      : [uvExpr];
+    if (opts.grad !== undefined && opts.grad !== null && (!Array.isArray(opts.grad) || opts.grad.length !== 2)) {
+      throw new TypeError('sampleTexture: opts.grad must be a 2-element [ddx, ddy] tuple');
+    }
+    const hasGrad = Array.isArray(opts.grad) && opts.grad.length === 2;
+    const hasLevel = !hasGrad && opts.level !== undefined && opts.level !== null;
+    const args = [uvExpr];
+    let layerIdx = -1;
+    let levelIdx = -1;
+    let gradIdx = -1;
+    if (is2dArr) {
+      layerIdx = args.length;
+      args.push(opts.layer instanceof LoopIndexExpr ? opts.layer.toFloat() : coerceToType(opts.layer ?? 0, 'f32'));
+    }
+    if (hasLevel) {
+      levelIdx = args.length;
+      args.push(opts.level instanceof LoopIndexExpr ? opts.level.toFloat() : coerceToType(opts.level, 'f32'));
+    }
+    if (hasGrad) {
+      gradIdx = args.length;
+      args.push(coerceToType(opts.grad[0], coordType), coerceToType(opts.grad[1], coordType));
+    }
     const sampleId = this.texSampleCounter++;
     const sampler = String(opts.sampler ?? texSpec?.samplerName ?? (texSpec ? `${texture}_smp` : 'u_fieldSamp'));
+    const inNonUniform = this.inNonUniform();
     return makeUniqueExpr(
       'texSample',
       'vec4',
       args,
-      { sampleId, texture, sampler, dimension: is2dArr ? '2d-array' : is3 ? dim : '2d', coordType, inNonUniform: this.inNonUniform() },
+      {
+        sampleId,
+        texture,
+        sampler,
+        dimension: is2dArr ? '2d-array' : is3 ? dim : '2d',
+        coordType,
+        inNonUniform,
+        needsHoist: inNonUniform && !hasLevel && !hasGrad,
+        layerIdx,
+        levelIdx,
+        gradIdx,
+      },
       `texSample<vec4>#${sampleId}`
+    );
+  }
+
+  recordTextureLoad(coordInput, opts = {}) {
+    const raw = asExpr(coordInput);
+    const texture = String(opts.texture ?? 'u_fieldTex');
+    const texSpec = this.textures?.[texture];
+    const dim = opts.dimension ?? texSpec?.dimension ?? (opts.layer !== undefined ? '2d-array' : (raw.type === 'vec3' ? '3d' : '2d'));
+    if (dim === 'cube') {
+      throw new TypeError('loadTexture: cube textures are not supported by textureLoad/texelFetch; use sampleTexture instead');
+    }
+    const is2dArr = dim === '2d-array';
+    const is3 = dim === '3d';
+    const coordType = is3 ? 'vec3' : 'vec2';
+    const coordExpr = coerceToType(raw, coordType);
+    const args = [coordExpr];
+    let layerIdx = -1;
+    if (is2dArr) {
+      layerIdx = args.length;
+      args.push(opts.layer instanceof LoopIndexExpr ? opts.layer.toFloat() : coerceToType(opts.layer ?? 0, 'f32'));
+    }
+    const levelIdx = args.length;
+    args.push(opts.level instanceof LoopIndexExpr ? opts.level.toFloat() : coerceToType(opts.level ?? 0, 'f32'));
+    const sampleId = this.texSampleCounter++;
+    return makeUniqueExpr(
+      'texLoad',
+      'vec4',
+      args,
+      {
+        sampleId,
+        texture,
+        sampler: null,
+        dimension: is2dArr ? '2d-array' : is3 ? '3d' : '2d',
+        coordType,
+        inNonUniform: this.inNonUniform(),
+        needsHoist: false,
+        layerIdx,
+        levelIdx,
+      },
+      `texLoad<vec4>#${sampleId}`
     );
   }
 }
@@ -354,6 +424,9 @@ export function createVertexFieldContext(opts = {}) {
     uv1: base.uv1,
     localPos: base.localPos,
     vertexScalar: base.vertexScalar,
+    fwidth: base.fwidth,
+    dpdx: base.dpdx,
+    dpdy: base.dpdy,
     noise2D,
     // Additional vertex-stage inputs
     prevTime,
@@ -369,6 +442,8 @@ export function createVertexFieldContext(opts = {}) {
     // Uniformity-safe texture sampling (auto-lowers inside If/Loop -> hoisted dpdx/dpdy + textureSampleGrad!)
     sampleTexture: (uvExpr, texOpts) => scope.recordTextureSample(uvExpr, texOpts),
     textureSample: (uvExpr, texOpts) => scope.recordTextureSample(uvExpr, texOpts),
+    // Exact integer texel fetch (uniformity-free, zero extra sampler slots!)
+    loadTexture: (coordExpr, texOpts) => scope.recordTextureLoad(coordExpr, texOpts),
   };
 
   return { ctx, scope };
@@ -394,24 +469,26 @@ function walkExpr(expr, visit, seen = new Set()) {
   }
 }
 
-function walkBlockExprs(block, visitStmt, visitExpr, seen = null) {
+function walkBlockExprs(block, visitStmt, visitExpr, seen = null, nonUniformDepth = 0) {
   if (!block || !Array.isArray(block.statements)) return;
   const exprSeen = seen ?? new Set();
   for (const st of block.statements) {
-    if (visitStmt) visitStmt(st);
+    if (visitStmt) visitStmt(st, nonUniformDepth);
     if (st.kind === 'varDecl') {
-      walkExpr(st.init, visitExpr, exprSeen);
+      walkExpr(st.init, (n) => visitExpr(n, nonUniformDepth), exprSeen);
     } else if (st.kind === 'varAssign') {
-      walkExpr(st.expr, visitExpr, exprSeen);
+      walkExpr(st.expr, (n) => visitExpr(n, nonUniformDepth), exprSeen);
     } else if (st.kind === 'if') {
-      for (const br of st.branches) {
-        walkExpr(br.cond, visitExpr, exprSeen);
-        walkBlockExprs(br.body, visitStmt, visitExpr, exprSeen);
+      for (let bi = 0; bi < st.branches.length; bi++) {
+        const br = st.branches[bi];
+        const condDepth = bi === 0 ? nonUniformDepth : nonUniformDepth + 1;
+        walkExpr(br.cond, (n) => visitExpr(n, condDepth), exprSeen);
+        walkBlockExprs(br.body, visitStmt, visitExpr, exprSeen, nonUniformDepth + 1);
       }
-      if (st.elseBody) walkBlockExprs(st.elseBody, visitStmt, visitExpr, exprSeen);
+      if (st.elseBody) walkBlockExprs(st.elseBody, visitStmt, visitExpr, exprSeen, nonUniformDepth + 1);
     } else if (st.kind === 'loop') {
-      if (st.countExpr) walkExpr(st.countExpr, visitExpr, exprSeen);
-      walkBlockExprs(st.body, visitStmt, visitExpr, exprSeen);
+      if (st.countExpr) walkExpr(st.countExpr, (n) => visitExpr(n, nonUniformDepth), exprSeen);
+      walkBlockExprs(st.body, visitStmt, visitExpr, exprSeen, nonUniformDepth + 1);
     }
   }
 }
@@ -631,7 +708,7 @@ function deriveMaxDisplacement(rootBlock, posOffsetExpr) {
 // Unified Expression Emitter (WGSL & GLSL 300 es, with Primal + Forward-Mode Dual AD)
 // ---------------------------------------------------------------------------
 
-function topoSortExpr(root) {
+function topoSortExpr(root, skipKeys = null) {
   const visited = new Set();
   const topo = [];
   const stack = [{ node: root, idx: 0 }];
@@ -639,20 +716,26 @@ function topoSortExpr(root) {
     const top = stack[stack.length - 1];
     const n = top.node;
     if (top.idx === 0) {
-      if (visited.has(n.key)) { stack.pop(); continue; }
+      if (visited.has(n.key) || (skipKeys && skipKeys.has(n.key))) { stack.pop(); continue; }
     }
     if (n.args && top.idx < n.args.length) {
       const c = n.args[top.idx++];
-      if (c && !visited.has(c.key)) stack.push({ node: c, idx: 0 });
+      if (c && !visited.has(c.key) && !(skipKeys && skipKeys.has(c.key))) stack.push({ node: c, idx: 0 });
     } else {
       stack.pop();
-      if (!visited.has(n.key)) {
+      if (!visited.has(n.key) && !(skipKeys && skipKeys.has(n.key))) {
         visited.add(n.key);
         topo.push(n);
       }
     }
   }
   return topo;
+}
+
+function zeroLiteralFor(type, isWgsl) {
+  const w = TYPE_WIDTH[type] ?? 1;
+  const val = w === 1 ? 0 : new Array(w).fill(0);
+  return isWgsl ? fmtWgslLiteral(type, val) : fmtGlslLiteral(type, val);
 }
 
 function emitExprSingleTarget(node, ref, target, ctx) {
@@ -681,19 +764,42 @@ function emitExprSingleTarget(node, ref, target, ctx) {
       const a0 = ref(node.args[0]);
       return isWgsl ? `f32(${a0})` : `float(${a0})`;
     }
+    case 'fwidth':
+    case 'dpdx':
+    case 'dpdy': {
+      if (ctx.stage === 'vertex' || (ctx.nonUniformDepth ?? 0) > 0) {
+        return zeroLiteralFor(node.type, isWgsl);
+      }
+      const a0 = ref(node.args[0]);
+      if (isWgsl) return `${node.op}(${a0})`;
+      return node.op === 'dpdx' ? `dFdx(${a0})` : node.op === 'dpdy' ? `dFdy(${a0})` : `fwidth(${a0})`;
+    }
     case 'texSample': {
       const a0 = ref(node.args[0]);
-      const { sampleId, texture, sampler, dimension, inNonUniform } = node.value;
+      const { sampleId, texture, sampler, dimension, layerIdx, levelIdx, gradIdx, needsHoist } = node.value;
       const isArr = dimension === '2d-array';
-      const lyr = isArr ? (node.args[1] ? ref(node.args[1]) : '0.0') : null;
+      const lyr = isArr ? (layerIdx >= 0 && node.args[layerIdx] ? ref(node.args[layerIdx]) : '0.0') : null;
       const wgslLyr = isArr ? `, i32(round(${lyr}))` : '';
       const glslUv = isArr ? `vec3(${a0}, round(${lyr}))` : a0;
+      if (gradIdx >= 0) {
+        const ddx = ref(node.args[gradIdx]);
+        const ddy = ref(node.args[gradIdx + 1]);
+        return isWgsl
+          ? `textureSampleGrad(${texture}, ${sampler}, ${a0}${wgslLyr}, ${ddx}, ${ddy})`
+          : `textureGrad(${texture}, ${glslUv}, ${ddx}, ${ddy})`;
+      }
+      if (levelIdx >= 0) {
+        const lvl = ref(node.args[levelIdx]);
+        return isWgsl
+          ? `textureSampleLevel(${texture}, ${sampler}, ${a0}${wgslLyr}, f32(${lvl}))`
+          : `textureLod(${texture}, ${glslUv}, float(${lvl}))`;
+      }
       if (ctx.stage === 'vertex') {
         return isWgsl
           ? `textureSampleLevel(${texture}, ${sampler}, ${a0}${wgslLyr}, 0.0)`
           : `textureLod(${texture}, ${glslUv}, 0.0)`;
       }
-      if (inNonUniform) {
+      if (needsHoist || (ctx.nonUniformDepth ?? 0) > 0) {
         const hoist = ctx.hoistedGrads.get(sampleId);
         const is3 = node.value.coordType === 'vec3';
         const ddxVar = hoist ? hoist.ddxVar : (is3 ? ctx.fallbackDdx3Var : ctx.fallbackDdxVar);
@@ -706,6 +812,25 @@ function emitExprSingleTarget(node, ref, target, ctx) {
         ? `textureSample(${texture}, ${sampler}, ${a0}${wgslLyr})`
         : `texture(${texture}, ${glslUv})`;
     }
+    case 'texLoad': {
+      const a0 = ref(node.args[0]);
+      const { texture, dimension, layerIdx, levelIdx } = node.value;
+      const lvl = levelIdx >= 0 && node.args[levelIdx] ? ref(node.args[levelIdx]) : '0.0';
+      if (dimension === '2d-array') {
+        const lyr = layerIdx >= 0 && node.args[layerIdx] ? ref(node.args[layerIdx]) : '0.0';
+        return isWgsl
+          ? `textureLoad(${texture}, vec2<i32>(${a0}), i32(${lyr}), i32(${lvl}))`
+          : `texelFetch(${texture}, ivec3(ivec2(${a0}), int(${lyr})), int(${lvl}))`;
+      }
+      if (dimension === '3d') {
+        return isWgsl
+          ? `textureLoad(${texture}, vec3<i32>(${a0}), i32(${lvl}))`
+          : `texelFetch(${texture}, ivec3(${a0}), int(${lvl}))`;
+      }
+      return isWgsl
+        ? `textureLoad(${texture}, vec2<i32>(${a0}), i32(${lvl}))`
+        : `texelFetch(${texture}, ivec2(${a0}), int(${lvl}))`;
+    }
     default:
       return isWgsl ? emitNodeExprWgsl(node, ref, 'struct', false) : emitNodeExprGlsl(node, ref, 'struct');
   }
@@ -716,15 +841,18 @@ function emitExprSingleTarget(node, ref, target, ctx) {
  * into `lines` at `indent`. Returns `{ valRef, derComps }` where `derComps` is an array of `w`
  * `vec3` expressions representing `d(val[k])/dpos`.
  */
-function emitExprWithAd(expr, target, indent, lines, ctx, wantAd) {
+function emitExprWithAd(expr, target, indent, lines, ctx, wantAd, sharedVName = null) {
   const isWgsl = target === 'wgsl';
   const v3T = isWgsl ? 'vec3<f32>' : 'vec3';
   const v3Zero = `${v3T}(0.0)`;
   const decl = (name, typeStr, rhs) => (isWgsl ? `${indent}let ${name} : ${typeStr} = ${rhs};` : `${indent}${typeStr} ${name} = ${rhs};`);
   const sel = (fVal, tVal, cond) => (isWgsl ? `select(${fVal}, ${tVal}, ${cond})` : `((${cond}) ? (${tVal}) : (${fVal}))`);
 
-  const topo = topoSortExpr(expr);
-  const vName = new Map();
+  const vName = (!wantAd && sharedVName) ? sharedVName : new Map();
+  if (!wantAd && !sharedVName && ctx.preBound && ctx.preBound.size > 0) {
+    for (const [k, v] of ctx.preBound) vName.set(k, v);
+  }
+  const topo = topoSortExpr(expr, wantAd ? null : vName);
   const dComps = new Map();
   const depPos = new Set();
 
@@ -929,16 +1057,29 @@ function emitBlockTarget(block, target, indent, lines, ctx, wantAd) {
       lines.push(st.op === '=' ? `${indent}${st.varId} = ${res.valRef};` : `${indent}${st.varId} = ${st.varId} ${st.op[0]} ${res.valRef};`);
     } else if (st.kind === 'if') {
       st.branches.forEach((br, bi) => {
-        lines.push(`${indent}${bi ? 'else if' : 'if'} (${emitExprWithAd(br.cond, target, indent, lines, ctx, false).valRef}) {`);
+        if (bi > 0) ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
+        const condRef = emitExprWithAd(br.cond, target, indent, lines, ctx, false).valRef;
+        if (bi > 0) ctx.nonUniformDepth--;
+        lines.push(`${indent}${bi ? 'else if' : 'if'} (${condRef}) {`);
+        ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
         emitBlockTarget(br.body, target, indent + '  ', lines, ctx, wantAd);
+        ctx.nonUniformDepth--;
         lines.push(`${indent}}`);
       });
-      if (st.elseBody) { lines.push(`${indent}else {`); emitBlockTarget(st.elseBody, target, indent + '  ', lines, ctx, wantAd); lines.push(`${indent}}`); }
+      if (st.elseBody) {
+        lines.push(`${indent}else {`);
+        ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
+        emitBlockTarget(st.elseBody, target, indent + '  ', lines, ctx, wantAd);
+        ctx.nonUniformDepth--;
+        lines.push(`${indent}}`);
+      }
     } else if (st.kind === 'loop') {
       const idx = st.indexName;
       if (st.isConstCount) {
         lines.push(isWgsl ? `${indent}for (var ${idx} : i32 = 0; ${idx} < ${st.constCount}; ${idx} = ${idx} + 1) {` : `${indent}for (int ${idx} = 0; ${idx} < ${st.constCount}; ${idx}++) {`);
+        ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
         emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
+        ctx.nonUniformDepth--;
         lines.push(`${indent}}`);
       } else {
         const cntV = emitExprWithAd(st.countExpr, target, indent, lines, ctx, false).valRef, limVar = `_lim_${idx}`;
@@ -949,7 +1090,9 @@ function emitBlockTarget(block, target, indent, lines, ctx, wantAd) {
           lines.push(`${indent}int ${limVar} = clamp(int(roundEven(${cntV})), 0, ${st.maxIterations});`);
           lines.push(`${indent}for (int ${idx} = 0; ${idx} < ${st.maxIterations}; ${idx}++) {`, `${indent}  if (${idx} >= ${limVar}) { break; }`);
         }
+        ctx.nonUniformDepth = (ctx.nonUniformDepth ?? 0) + 1;
         emitBlockTarget(st.body, target, indent + '  ', lines, ctx, wantAd);
+        ctx.nonUniformDepth--;
         lines.push(`${indent}}`);
       }
     } else if (st.kind === 'break' || st.kind === 'continue') {
@@ -1023,16 +1166,56 @@ function evalExprCpuDualUncached(expr, env, wantAd, memo) {
     }
     case 'texSample': {
       const uvR = evalExprCpuDual(expr.args[0], env, false, memo);
-      const lyrR = expr.value.dimension === '2d-array' && expr.args[1] ? Math.round(evalExprCpuDual(expr.args[1], env, false, memo).v) : null;
+      const { dimension, coordType, texture, layerIdx, levelIdx, gradIdx } = expr.value;
+      const isArr = dimension === '2d-array';
+      const lyrR = isArr && layerIdx >= 0 && expr.args[layerIdx]
+        ? Math.round(evalExprCpuDual(expr.args[layerIdx], env, false, memo).v)
+        : null;
+      let lod;
+      if (levelIdx >= 0 && expr.args[levelIdx]) {
+        lod = evalExprCpuDual(expr.args[levelIdx], env, false, memo).v;
+      } else if (gradIdx >= 0 && expr.args[gradIdx] && expr.args[gradIdx + 1]) {
+        const ddx = evalExprCpuDual(expr.args[gradIdx], env, false, memo).v;
+        const ddy = evalExprCpuDual(expr.args[gradIdx + 1], env, false, memo).v;
+        let dx2 = 0, dy2 = 0;
+        if (Array.isArray(ddx)) { for (let k = 0; k < ddx.length; k++) dx2 += ddx[k] * ddx[k]; } else dx2 = ddx * ddx;
+        if (Array.isArray(ddy)) { for (let k = 0; k < ddy.length; k++) dy2 += ddy[k] * ddy[k]; } else dy2 = ddy * ddy;
+        lod = 0.5 * Math.log2(Math.max(1e-12, dx2, dy2));
+      }
+      const hasExplicitLod = lod !== undefined;
       const v = typeof env.sampleTexture === 'function'
-        ? (expr.value.coordType === 'vec3'
-          ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], uvR.v[2])
-          : expr.value.dimension === '2d-array'
-            ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], lyrR ?? 0)
-            : env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1]))
+        ? (coordType === 'vec3'
+          ? (hasExplicitLod ? env.sampleTexture(texture, uvR.v[0], uvR.v[1], uvR.v[2], lod) : env.sampleTexture(texture, uvR.v[0], uvR.v[1], uvR.v[2]))
+          : isArr
+            ? (hasExplicitLod ? env.sampleTexture(texture, uvR.v[0], uvR.v[1], lyrR ?? 0, lod) : env.sampleTexture(texture, uvR.v[0], uvR.v[1], lyrR ?? 0))
+            : (hasExplicitLod ? env.sampleTexture(texture, uvR.v[0], uvR.v[1], 0, lod) : env.sampleTexture(texture, uvR.v[0], uvR.v[1])))
         : [0.5, 0.5, 0.5, 1.0];
       return { v: [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 1], g: makeZeroGrad(4) };
     }
+    case 'texLoad': {
+      const cR = evalExprCpuDual(expr.args[0], env, false, memo).v;
+      const { dimension, texture, layerIdx, levelIdx } = expr.value;
+      const ix = Math.trunc(cR[0] ?? 0);
+      const iy = Math.trunc(cR[1] ?? 0);
+      const zOrLayer = dimension === '3d'
+        ? Math.trunc(cR[2] ?? 0)
+        : (dimension === '2d-array' && layerIdx >= 0 && expr.args[layerIdx]
+          ? Math.trunc(evalExprCpuDual(expr.args[layerIdx], env, false, memo).v)
+          : 0);
+      const lvl = levelIdx >= 0 && expr.args[levelIdx]
+        ? Math.trunc(evalExprCpuDual(expr.args[levelIdx], env, false, memo).v)
+        : 0;
+      const v = typeof env.loadTexture === 'function'
+        ? env.loadTexture(texture, ix, iy, zOrLayer, lvl)
+        : typeof env.sampleTexture === 'function'
+          ? env.sampleTexture(texture, ix, iy, zOrLayer, lvl)
+          : [0.5, 0.5, 0.5, 1.0];
+      return { v: [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 1], g: makeZeroGrad(4) };
+    }
+    case 'fwidth':
+    case 'dpdx':
+    case 'dpdy':
+      return { v: rt.derivFootprint(w, env.derivativeFootprint), g: makeZeroGrad(w) };
     case 'splat': {
       const a = evalExprCpuDual(expr.args[0], env, wantAd, memo);
       return {
@@ -1337,15 +1520,17 @@ export function compileVertexField(builderFn, opts = {}) {
   const hasExplicitNormal = rawOut.vertexNormal !== undefined && rawOut.vertexNormal !== null;
   const vertexNormalExpr = hasExplicitNormal ? coerceToType(rawOut.vertexNormal, 'vec3') : null;
 
+  const normalSpace = (opts?.normalSpace ?? rawOut.normalSpace) === 'world' ? 'world' : 'tangent';
   const surfaceChannelNames = [
     'color', 'roughness', 'metallic', 'emissive', 'ao', 'opacity', 'height', 'clearcoat',
-    'clearcoatRoughness', 'specular', 'sheenColor', 'sheenRoughness', 'sss', 'normalOffset', 'normal',
+    'clearcoatRoughness', 'clearcoatIor', 'clearcoatNormal', 'thickness', 'sheen', 'transmission',
+    'specular', 'sheenColor', 'sheenRoughness', 'sss', 'normalOffset', 'normal',
   ];
   const surfaceChannels = {};
   for (const ch of surfaceChannelNames) {
     if (rawOut[ch] !== undefined && rawOut[ch] !== null) {
-      surfaceChannels[ch] = ch === 'normal'
-        ? guardNormalExpr(rawOut[ch])
+      surfaceChannels[ch] = (ch === 'normal' || ch === 'clearcoatNormal')
+        ? guardNormalExpr(rawOut[ch], normalSpace)
         : (ch === 'color' || ch === 'emissive' || ch === 'sheenColor')
           ? color(rawOut[ch])
           : coerceToType(rawOut[ch], ch === 'normalOffset' ? 'vec3' : 'f32');
@@ -1353,7 +1538,7 @@ export function compileVertexField(builderFn, opts = {}) {
   }
   const hasSurfaceChannels = Object.keys(surfaceChannels).length > 0;
 
-  // Analyze inputs, uniforms, helpers, AD eligibility, and non-uniform texture samples
+  // Analyze inputs, uniforms, helpers, AD eligibility, texture samples/loads, and non-uniform derivatives
   const usedInputs = new Set();
   const usedUniforms = new Map();
   const wgslHelperSet = new Set();
@@ -1361,6 +1546,10 @@ export function compileVertexField(builderFn, opts = {}) {
   const glslHelperSet = new Set();
   const nonUniformTexSamples = [];
   const allTexSamples = [];
+  const texNodeByKey = new Map();
+  const surfTexKeys = new Set();
+  const hoistableDerivNodes = new Map();
+  const zeroedDerivKeys = new Set();
   let usesTime = false;
   let hasControlFlow = false;
 
@@ -1400,7 +1589,7 @@ export function compileVertexField(builderFn, opts = {}) {
     }
   }
 
-  const visitExpr = (n, inVertexStage) => {
+  const visitExpr = (n, inVertexStage, nonUniformDepth = 0, isSurf = false) => {
     if (n.op === 'input' || n.op === 'vinput') {
       usedInputs.add(n.value);
       if (n.value === 'time' || n.value === 'prevTime') usesTime = true;
@@ -1411,9 +1600,24 @@ export function compileVertexField(builderFn, opts = {}) {
         defaultValue: n.value.defaultValue,
         isDynamic: n.value.isDynamic,
       });
-    } else if (n.op === 'texSample') {
+    } else if (n.op === 'texSample' || n.op === 'texLoad') {
       allTexSamples.push(n);
-      if (n.value.inNonUniform) nonUniformTexSamples.push(n);
+      texNodeByKey.set(n.key, n);
+      if (isSurf) surfTexKeys.add(n.key);
+      if (n.op === 'texSample' && (n.value.needsHoist || (nonUniformDepth > 0 && n.value.levelIdx < 0 && n.value.gradIdx < 0))) {
+        if (!nonUniformTexSamples.includes(n)) nonUniformTexSamples.push(n);
+      }
+    } else if ((n.op === 'fwidth' || n.op === 'dpdx' || n.op === 'dpdy') && nonUniformDepth > 0) {
+      if (!exprDependsOnLocalState(n.args[0])) {
+        if (!hoistableDerivNodes.has(n.key)) hoistableDerivNodes.set(n.key, n);
+      } else if (!zeroedDerivKeys.has(n.key)) {
+        zeroedDerivKeys.add(n.key);
+        scope.diagnostics.push({
+          level: 'warning',
+          code: 'NON_UNIFORM_DERIVATIVE_ZEROED',
+          message: `Screen-space derivative '${n.op}' depends on mutable local state inside non-uniform control flow and was zeroed for WGSL uniformity safety; compute '${n.op}' outside If/Loop.`,
+        });
+      }
     }
     // Collect both primal helpers (for non-AD / surface / branches) and AD helpers (when AD enabled)
     collectHelpersForOp(n, wgslHelperSet, false);
@@ -1427,10 +1631,10 @@ export function compileVertexField(builderFn, opts = {}) {
   };
 
   const needVtxBody = hasPositionOffset || hasExplicitNormal;
-  walkBlockExprs(scope.rootBlock, null, (n) => visitExpr(n, needVtxBody));
-  walkExpr(positionOffsetExpr, (n) => visitExpr(n, true));
-  if (vertexNormalExpr) walkExpr(vertexNormalExpr, (n) => visitExpr(n, true));
-  for (const chExpr of Object.values(surfaceChannels)) walkExpr(chExpr, (n) => visitExpr(n, false));
+  walkBlockExprs(scope.rootBlock, null, (n, nuDepth) => visitExpr(n, needVtxBody, nuDepth, hasSurfaceChannels));
+  walkExpr(positionOffsetExpr, (n) => visitExpr(n, true, 0, false));
+  if (vertexNormalExpr) walkExpr(vertexNormalExpr, (n) => visitExpr(n, true, 0, false));
+  for (const chExpr of Object.values(surfaceChannels)) walkExpr(chExpr, (n) => visitExpr(n, false, 0, true));
 
   // Max displacement (explicit or interval arithmetic)
   let maxDisplacement;
@@ -1541,12 +1745,15 @@ export function compileVertexField(builderFn, opts = {}) {
     if (emitSurface) {
       let sTmp = 0;
       const hoistedGrads = new Map();
+      const preBound = new Map();
       const sLines = [];
       const sCtx = {
         stage: 'fragment',
         timeVar: 'inp.time',
         extraInputs: new Set(surfExtraInputs),
         hoistedGrads,
+        preBound,
+        nonUniformDepth: 0,
         fallbackDdxVar: '_g4_base_ddx',
         fallbackDdyVar: '_g4_base_ddy',
         fallbackDdx3Var: '_g4_base_ddx3',
@@ -1563,7 +1770,7 @@ export function compileVertexField(builderFn, opts = {}) {
         for (const ts of nonUniformTexSamples) {
           const uvExpr = ts.args[0], is3 = ts.value.coordType === 'vec3', gT = is3 ? v3T : v2T;
           if (!exprDependsOnLocalState(uvExpr)) {
-            const uvVal = emitExprWithAd(uvExpr, target, '  ', sLines, sCtx, false).valRef;
+            const uvVal = emitExprWithAd(uvExpr, target, '  ', sLines, sCtx, false, preBound).valRef;
             const ddxVar = `_g4_ddx_${ts.value.sampleId}`, ddyVar = `_g4_ddy_${ts.value.sampleId}`;
             emitDeriv(ddxVar, gT, `${ddxFn}(${uvVal})`); emitDeriv(ddyVar, gT, `${ddyFn}(${uvVal})`);
             hoistedGrads.set(ts.value.sampleId, { ddxVar, ddyVar });
@@ -1574,10 +1781,34 @@ export function compileVertexField(builderFn, opts = {}) {
         if (needFb3) { emitDeriv('_g4_base_ddx3', v3T, `${ddxFn}(inp.pos)`); emitDeriv('_g4_base_ddy3', v3T, `${ddyFn}(inp.pos)`); }
       }
 
+      // Hoist uniform-invariant fwidth/dpdx/dpdy used inside If/Loop to top-level uniform control flow (GE-138)
+      if (hoistableDerivNodes.size > 0) {
+        for (const dn of hoistableDerivNodes.values()) {
+          if (preBound.has(dn.key)) continue;
+          const argRef = emitExprWithAd(dn.args[0], target, '  ', sLines, sCtx, false, preBound).valRef;
+          const dVar = `_g4_dv_${sCtx.nextTmp()}`;
+          const dOp = isWgsl ? dn.op : (dn.op === 'dpdx' ? 'dFdx' : dn.op === 'dpdy' ? 'dFdy' : 'fwidth');
+          const dT = isWgsl ? WGSL_TYPE[dn.type] : GLSL_TYPE[dn.type];
+          sLines.push(isWgsl ? `  let ${dVar} : ${dT} = ${dOp}(${argRef});` : `  ${dT} ${dVar} = ${dOp}(${argRef});`);
+          preBound.set(dn.key, dVar);
+        }
+      }
+
+      // Pre-bind uniform-scope texSample/texLoad nodes referenced in surface stage when rootBlock has statements (GE-115 CSE)
+      if (scope.rootBlock.statements.length > 0 && surfTexKeys.size > 0) {
+        for (const key of surfTexKeys) {
+          if (preBound.has(key)) continue;
+          const tn = texNodeByKey.get(key);
+          if (!tn || tn.value.inNonUniform || tn.value.needsHoist || exprDependsOnLocalState(tn)) continue;
+          emitExprWithAd(tn, target, '  ', sLines, sCtx, false, preBound);
+        }
+      }
+
       emitBlockTarget(scope.rootBlock, target, '  ', sLines, sCtx, false);
       sLines.push(isWgsl ? '  var outSurf : G4SurfaceOut;' : '  G4SurfaceOut outSurf;');
+      const surfSharedVName = new Map(preBound);
       for (const [name, chExpr] of Object.entries(surfaceChannels)) {
-        sLines.push(`  outSurf.${name} = ${emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false).valRef};`);
+        sLines.push(`  outSurf.${name} = ${emitExprWithAd(chExpr, target, '  ', sLines, sCtx, false, surfSharedVName).valRef};`);
       }
       sLines.push('  return outSurf;');
       const extraParamStr = surfExtraInputs.map((k) => (isWgsl ? `, _ex_${k} : ${WGSL_TYPE[SURF_EXTRA_TYPES[k]]}` : `, ${GLSL_TYPE[SURF_EXTRA_TYPES[k]]} _ex_${k}`)).join('');
@@ -1603,6 +1834,8 @@ export function compileVertexField(builderFn, opts = {}) {
       evalTime: t,
       uniforms: c.uniforms ?? null,
       sampleTexture: c.sampleTexture ?? null,
+      loadTexture: c.loadTexture ?? null,
+      derivativeFootprint: c.derivativeFootprint ?? null,
       vars: new Map(),
       loops: new Map(),
       inputs: {
@@ -1683,8 +1916,14 @@ export function compileVertexField(builderFn, opts = {}) {
 
   const texMap = new Map();
   for (const n of allTexSamples) {
-    const k = `${n.value.texture}:${n.value.sampler}`;
-    if (!texMap.has(k)) texMap.set(k, { texture: n.value.texture, sampler: n.value.sampler, ...(n.value.dimension !== '2d' ? { dimension: n.value.dimension } : {}) });
+    const texName = n.value.texture;
+    const smpName = n.value.sampler ?? null;
+    const prev = texMap.get(texName);
+    if (!prev) {
+      texMap.set(texName, { texture: texName, sampler: smpName, ...(n.value.dimension !== '2d' ? { dimension: n.value.dimension } : {}) });
+    } else if (!prev.sampler && smpName) {
+      prev.sampler = smpName;
+    }
   }
   const texturesUsed = Array.from(texMap.values());
 

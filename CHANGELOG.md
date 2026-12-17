@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.7.0 — Real-GPU Verified PBR, Field DSL, Strands & Telemetry/Meshlet Upgrades (Wave B + G-04..G-08)
+
+- **Physical PBR, Coat Layering & Per-Pixel SSSS Thickness (`GE-111`, `GE-112`, `GE-136`, `GE-113`, `GE-028` — WebGPU, WebGL 2, Software):**
+  - Wired per-pixel `thickness` field output into `defineMaterial` and `SSSS` `packAndBack` backlit thin-tissue transmission (`GE-111`).
+  - Added `clearcoatIor` (`1.0–3.0`, default `1.5`) as both a material setting and `defineMaterial` field channel across WebGPU, WebGL 2, and CPU Software (`GE-112`).
+  - Added `clearcoatNormal` field channel and `clearcoatNormalTexture` shading across WebGPU, WebGL 2, and CPU Software (`GE-136`), and fixed non-square UV cotangent-frame (`cotF` / GLSL `frame`) aspect squashing by normalizing `T` and `B` independently to unit length.
+  - Upgraded base diffuse and layered clearcoat attenuation to Kulla-Conty directional-albedo energy conservation across WebGPU, WebGL 2, and Software (`GE-113`, white-furnace `0.989–1.015` WebGPU, `0.93–1.02` Software).
+  - Lowered `clearcoatRoughness` floor to `0.02`, upgraded `dGgx` for float32 grazing/micro-roughness numerical stability, and added clearcoat `gAa` normal-variance antialiasing (`GE-028`).
+- **Field DSL Texture Ops, Screen-Space Derivatives & World Normals (`GE-114`, `GE-145`, `GE-138`, `GE-137`, `GE-115`, `GE-116`, `GE-013`):**
+  - Added explicit LOD (`level`) and analytical gradient (`grad: [ddx, ddy]`) support to `sampleTexture` across WGSL, GLSL 300 es, and CPU JS (`GE-114`).
+  - Added zero-sampler `loadTexture(coord, { texture, layer, level })` (`textureLoad` / `texelFetch`, `0` sampler bindings consumed) (`GE-145`) and CSE deduplication across `sampleTexture` and `loadTexture` (`GE-115`).
+  - Added `fwidth`, `dpdx`, and `dpdy` screen-space derivative intrinsics (`GE-138`), `normalSpace: 'tangent' | 'world'` (`GE-137`), define-time CPU texture sampling (`GE-116`, shared `src/field/cpu-tex.mjs`), and fixed WebGL 2 `glFieldFs` normal-before-height-bump ordering + `FieldEvalInputs`/`VertexEvalInputs` type declarations (`GE-013`).
+- **GPU Strand Surface Binding & Per-Strand / Per-CV Pigment (`GE-131`, `GE-132`, `GE-144`):**
+  - Added GPU compute `surfaceBinding` (`cs_bind_strands`) attaching strand roots to deformed `preSkin` or rigid mesh triangles with zero-CPU-upload motion tracking and automatic `setPreSkin(true)` activation on skinned targets (`GE-131`).
+  - Added per-strand (`strandMelanin`, `strandRedness`, `strandSeed`) and per-CV (`cvColors`, `cvMelanin`) pigment attributes (`GE-132`) plus exported `computeStrandAbsorption` from `@gelatin/engine/gpu` and full `StrandDesc` JSDoc (`GE-144`).
+- **Telemetry, VRAM Ledger & Meshlet Hardening (`G-04`, `G-05`, `G-06`, `G-07`, `G-08`):**
+  - **`G-04`:** Retired 3-slot timestamp ring `entry.mapping` synchronously inside `.then()`'s own `try/finally` and rejection handler (`0` dropped samples at queue depth 3) and added a 32-sample history ring.
+  - **`G-05`:** Cached grouped `byLabel` snapshots in `src/gpu/vram-ledger.mjs` (version-invalidated, mutation-isolated) and added zero-VRAM-work `getTimings({ drain? })` on `WebGpuCinemaRenderer` and `ViewerHandle`.
+  - **`G-06`:** Updated `attachMeshletRuntime().readStats()` to replay Pass 2 (`cs_hiz_retest_pass2`) when 2-pass Hi-Z is active, report `statsScope: 'full' | 'pass1'`, and invalidate static-camera cull caches on replay.
+  - **`G-07` & `G-08`:** Wired `MeshletBuildOptions.targetReduction` (`0.25–0.75`, default `0.5`) end-to-end through `clod.mjs`, `meshlet-js.mjs`, `wasm/index.mjs`, `wasm/worker.mjs`, and `crates/gelatin-meshlet/src/lib.rs` (additive `set_target_reduction(f32)` preserving `WASM_ABI_VERSION = 7`; rebuilt `dist/kernels/meshlet.wasm` at `27.74 / 28 KB` Brotli), and aligned `types/meshlet.d.ts` comments with runtime limits (`maxTrisPerMeshlet` `16–124` default `64`, `maxLodLevels` cap `16` auto / `6` non-auto).
+- **Live Hardware Verification (`RTX 3060`):** All 8 Wave B & Astra hardware probes (`test/wave-b-gpu-rtx.mjs`, `8/8 PASS`, `0` Dawn/GL errors), `19/19` `verify:gpu`, full CPU test suite, `21/21` Brotli budgets (`@gelatin/engine/meshlet` `54.82 / 55 KB`, `@gelatin/engine/gpu` `72.91 / 75 KB`, `@gelatin/engine` `189.92 / 190 KB`), `check:compat` (`0` breaks), `check:rules` (`0` breaks), `check:types` (`tsc@5`, `tsc@7`, `48` recipes), and `105/105` `gelatin-three-bridge` tests PASS.
+
 ## v1.6.1 — Real-GPU Verified Bug-Fix Release (Wave A)
 
 - **Color Calibration, Tone Mapping & Unlit Parity (`GE-108` — WebGPU, WebGL 2, Software):**

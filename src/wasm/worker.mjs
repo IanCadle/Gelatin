@@ -476,60 +476,7 @@ self.onmessage = async (ev) => {
  * Persistent worker script template that runs a compiled `gelatin-meshlet` WebAssembly.Module
  * off-thread with zero re-fetching, cached WASM instance reuse, and Transferable ArrayBuffer I/O.
  */
-export const MESHLET_WASM_WORKER_CODE = `
-let cachedInstance = null;
-let cachedModule = null;
-self.onmessage = async (ev) => {
-  const { id, module, positions, normals, uvs, indices, maxVerts, maxTris, coneWeight, attrWeight } = ev.data;
-  try {
-    if (!cachedInstance || (module && module !== cachedModule)) {
-      cachedModule = module;
-      cachedInstance = await WebAssembly.instantiate(module, {});
-    }
-    const api = cachedInstance.exports;
-    const vCount = (positions.length / 3) | 0;
-    const iCount = indices.length;
-    const pPtr = api.reserve_positions(positions.length);
-    new Float32Array(api.memory.buffer, pPtr, positions.length).set(positions);
-    if (normals && normals.length >= positions.length) {
-      const nPtr = api.reserve_normals(normals.length);
-      new Float32Array(api.memory.buffer, nPtr, normals.length).set(normals);
-    } else {
-      api.reserve_normals(0);
-    }
-    if (uvs && uvs.length >= vCount * 2) {
-      const uPtr = api.reserve_uvs(uvs.length);
-      new Float32Array(api.memory.buffer, uPtr, uvs.length).set(uvs);
-    } else {
-      api.reserve_uvs(0);
-    }
-    const iPtr = api.reserve_indices(iCount);
-    new Uint32Array(api.memory.buffer, iPtr, iCount).set(indices);
-
-    const clusterCount = api.build_meshlet_dag(vCount, iCount, maxVerts, maxTris, coneWeight, attrWeight);
-    if (!clusterCount) throw new Error('WASM build_meshlet_dag returned 0 clusters');
-
-    const mem = api.memory.buffer;
-    const header = new Float32Array(mem, api.get_header_ptr(), 16).slice();
-    const qVertCount = header[7] | 0;
-    const mVertCount = header[8] | 0;
-    const mTriCount = header[9] | 0;
-    const bvhNodeCount = header[6] | 0;
-
-    const quantVerts = new Uint32Array(mem, api.get_quant_verts_ptr(), qVertCount * 4).slice();
-    const meshletVerts = new Uint32Array(mem, api.get_meshlet_verts_ptr(), mVertCount).slice();
-    const meshletTris = new Uint32Array(mem, api.get_meshlet_tris_ptr(), mTriCount).slice();
-    const descriptors = new Uint32Array(mem, api.get_descriptors_ptr(), clusterCount * 20).slice();
-    const bvhNodes = new Uint32Array(mem, api.get_bvh_nodes_ptr(), bvhNodeCount * 8).slice();
-
-    self.postMessage(
-      { id, ok: true, header, quantVerts, meshletVerts, meshletTris, descriptors, bvhNodes },
-      [header.buffer, quantVerts.buffer, meshletVerts.buffer, meshletTris.buffer, descriptors.buffer, bvhNodes.buffer],
-    );
-  } catch (err) {
-    self.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
-  }
-};`;
+export const MESHLET_WASM_WORKER_CODE = `let ci=null,cm=null;self.onmessage=async(ev)=>{const{id,module,positions,normals,uvs,indices,maxVerts,maxTris,coneWeight,attrWeight,targetReduction}=ev.data;try{if(!ci||(module&&module!==cm)){cm=module;ci=await WebAssembly.instantiate(module,{});}const a=ci.exports,vc=(positions.length/3)|0,ic=indices.length;new Float32Array(a.memory.buffer,a.reserve_positions(positions.length),positions.length).set(positions);if(normals&&normals.length>=positions.length)new Float32Array(a.memory.buffer,a.reserve_normals(normals.length),normals.length).set(normals);else a.reserve_normals(0);if(uvs&&uvs.length>=vc*2)new Float32Array(a.memory.buffer,a.reserve_uvs(uvs.length),uvs.length).set(uvs);else a.reserve_uvs(0);new Uint32Array(a.memory.buffer,a.reserve_indices(ic),ic).set(indices);a.set_target_reduction?.(targetReduction??0.5);const cc=a.build_meshlet_dag(vc,ic,maxVerts,maxTris,coneWeight,attrWeight);if(!cc)throw new Error('WASM build_meshlet_dag returned 0 clusters');const m=a.memory.buffer,header=new Float32Array(m,a.get_header_ptr(),16).slice(),quantVerts=new Uint32Array(m,a.get_quant_verts_ptr(),(header[7]|0)*4).slice(),meshletVerts=new Uint32Array(m,a.get_meshlet_verts_ptr(),header[8]|0).slice(),meshletTris=new Uint32Array(m,a.get_meshlet_tris_ptr(),header[9]|0).slice(),descriptors=new Uint32Array(m,a.get_descriptors_ptr(),cc*20).slice(),bvhNodes=new Uint32Array(m,a.get_bvh_nodes_ptr(),(header[6]|0)*8).slice();self.postMessage({id,ok:true,header,quantVerts,meshletVerts,meshletTris,descriptors,bvhNodes},[header.buffer,quantVerts.buffer,meshletVerts.buffer,meshletTris.buffer,descriptors.buffer,bvhNodes.buffer]);}catch(e){self.postMessage({id,ok:false,error:e&&e.message?e.message:String(e)});}};`;
 
 const SHARED_POOLS = /* @__PURE__ */ new Set();
 let sharedMeshletPool = null;

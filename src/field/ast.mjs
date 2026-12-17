@@ -74,6 +74,9 @@ const OP_SELF_COST = /* @__PURE__ */ Object.freeze({
   clamp: 2,
   mix: 2,
   dot: 2,
+  dpdx: 2,
+  dpdy: 2,
+  fwidth: 3,
   mod: 3,
   cross: 3,
   checker: 3,
@@ -248,6 +251,8 @@ export class Expr {
       this.isDynamic = DYNAMIC_INPUTS.has(value);
     } else if (op === 'uniform') {
       this.isDynamic = Boolean(value?.isDynamic ?? true);
+    } else if (op === 'fwidth' || op === 'dpdx' || op === 'dpdy') {
+      this.isDynamic = true;
     } else {
       let dyn = false;
       for (let i = 0; i < args.length; i++) {
@@ -348,6 +353,9 @@ export class Expr {
   atan2(x) { return atan2(this, x); }
   exp() { return exp(this); }
   log() { return log(this); }
+  fwidth() { return fwidth(this); }
+  dpdx() { return dpdx(this); }
+  dpdy() { return dpdy(this); }
 
   // --- Fluent vector ops ---
   dot(other) { return dot(this, other); }
@@ -691,6 +699,9 @@ export function atan(x) { return unarySameType('atan', x); }
 export function atan2(y, x) { return binarySameType('atan2', y, x); }
 export function exp(x) { return unarySameType('exp', x); }
 export function log(x) { return unarySameType('log', x); }
+export function fwidth(x) { return unarySameType('fwidth', x); }
+export function dpdx(x) { return unarySameType('dpdx', x); }
+export function dpdy(x) { return unarySameType('dpdy', x); }
 
 // --- Vector Ops ---
 export function dot(a, b) {
@@ -942,12 +953,22 @@ export const OPTIONAL_MATERIAL_CHANNELS = /* @__PURE__ */ Object.freeze({
   ao: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
   sheen: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
   transmission: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
+  thickness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
   clearcoatRoughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.15) },
+  clearcoatIor: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.5) },
+  clearcoatNormal: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]) },
   specular: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 1.0) },
   sheenColor: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 0.0]) },
   sheenRoughness: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.5) },
   sss: { type: 'f32', defaultExpr: () => new Expr('const', 'f32', [], 0.0) },
   normal: { type: 'vec3', defaultExpr: () => new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]) },
+});
+
+export const MATERIAL_CHANNEL_TYPES = /* @__PURE__ */ Object.freeze({
+  color: 'vec3', roughness: 'f32', metallic: 'f32', height: 'f32', emissive: 'vec3', clearcoat: 'f32',
+  ao: 'f32', sheen: 'f32', transmission: 'f32', thickness: 'f32',
+  clearcoatRoughness: 'f32', clearcoatIor: 'f32', clearcoatNormal: 'vec3',
+  specular: 'f32', sheenColor: 'vec3', sheenRoughness: 'f32', sss: 'f32', normal: 'vec3',
 });
 
 // Other words people use for a channel.
@@ -961,17 +982,26 @@ export function isMaterialOutput(obj) {
   return Boolean(obj) && typeof obj === 'object' && !Array.isArray(obj) && !(obj instanceof Expr) && !obj.__isFieldContext;
 }
 
-export function guardNormalExpr(v) {
+export function guardNormalExpr(v, normalSpace = 'tangent') {
+  if (v instanceof Expr && v._g4GuardedNormal === normalSpace) return v;
   const n = ensureVecType(v, 'vec3', 'material.normal');
+  const isWorld = normalSpace === 'world';
+  const eps = isWorld ? 1e-8 : 1e-12;
+  const fallback = isWorld ? normal : new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]);
+  let out;
   if (n.op === 'const' && Array.isArray(n.value)) {
-    return n.value[0] ** 2 + n.value[1] ** 2 + n.value[2] ** 2 > 1e-12 ? n : new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]);
+    out = n.value[0] ** 2 + n.value[1] ** 2 + n.value[2] ** 2 > eps ? n : fallback;
+  } else {
+    out = select(gt(dot(n, n), float(eps)), n, fallback);
   }
-  return select(gt(dot(n, n), float(1e-12)), n, new Expr('const', 'vec3', [], [0.0, 0.0, 1.0]));
+  out._g4GuardedNormal = normalSpace;
+  return out;
 }
 
-export function normalizeMaterialChannels(raw) {
+export function normalizeMaterialChannels(raw, opts = {}) {
+  const normalSpace = opts?.normalSpace === 'world' ? 'world' : 'tangent';
   for (const key of Object.keys(raw)) {
-    if (Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
+    if (key === 'normalSpace' || Object.hasOwn(MATERIAL_CHANNELS, key) || Object.hasOwn(OPTIONAL_MATERIAL_CHANNELS, key) || MATERIAL_KEYS.has(key)) continue;
     const old = CHANNEL_SUGGESTIONS[key] ?? REMOVED_MATERIAL_KEYS[key];
     const hint = old ? (old.includes(' ') ? ` ${old}` : ` Use "${old}".`) : didYouMean(key, [...Object.keys(MATERIAL_CHANNELS), ...Object.keys(OPTIONAL_MATERIAL_CHANNELS), ...MATERIAL_KEYS]);
     throw new TypeError(`Unknown material channel "${key}".${hint} Channels: ${Object.keys(MATERIAL_CHANNELS).join(', ')}.`);
@@ -987,7 +1017,7 @@ export function normalizeMaterialChannels(raw) {
   }
   for (const [ch, spec] of Object.entries(OPTIONAL_MATERIAL_CHANNELS)) {
     const val = raw[ch];
-    if (val != null) out[ch] = spec.type === 'vec3' ? (ch === 'normal' ? guardNormalExpr(val) : color(val)) : ensureFloat(val, `material.${ch}`);
+    if (val != null) out[ch] = spec.type === 'vec3' ? ((ch === 'normal' || ch === 'clearcoatNormal') ? guardNormalExpr(val, normalSpace) : color(val)) : ensureFloat(val, `material.${ch}`);
   }
   if (raw.opacity instanceof Expr) out.opacity = ensureFloat(raw.opacity, 'material.opacity');
   return out;
@@ -1148,7 +1178,7 @@ function uniformDefaultsEqual(a, b) {
 export function analyzeFieldGraph(exprOrMaterial, opts = {}) {
   const hoistThreshold = opts.hoistThreshold ?? 20;
   const isMaterial = isMaterialOutput(exprOrMaterial);
-  const channels = isMaterial ? normalizeMaterialChannels(exprOrMaterial) : null;
+  const channels = isMaterial ? normalizeMaterialChannels(exprOrMaterial, opts) : null;
   const rootEntries = isMaterial
     ? Object.entries(channels).map(([name, expr]) => ({ name, expr }))
     : [{ name: null, expr: asExpr(exprOrMaterial) }];
@@ -1565,6 +1595,9 @@ export function createBuilderContext() {
     uv1: { value: uv1 },
     localPos: { value: localPos },
     vertexScalar: { value: vertexScalar },
+    fwidth: { value: dual0or1(fwidth) },
+    dpdx: { value: dual0or1(dpdx) },
+    dpdy: { value: dual0or1(dpdy) },
   });
   return ctx;
 }

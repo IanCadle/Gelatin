@@ -358,9 +358,14 @@ export interface MaterialInput {
   roughness?: number;
   metallic?: number;
   clearcoat?: number;
+  /** Clearcoat microfacet roughness (clamped to `[0.02, 0.95]` with alpha floor `4e-4` in PBR shading; default `0.08`). */
   clearcoatRoughness?: number;
+  /** Clearcoat dielectric index of refraction in `[1.0, 3.0]` (default `1.5`, giving `F0 = 0.04`; e.g. `1.333` for tear film). */
+  clearcoatIor?: number;
   /** Clearcoat energy-coupling mode: `'layered'` (default, attenuates base by clearcoat Fresnel) or `'additive'` (skips base Fresnel attenuation). */
   clearcoatMode?: ClearcoatMode;
+  /** Coordinate space of `normal` and `clearcoatNormal` outputs on `defineMaterial()` graphs (`'tangent'` default or `'world'`). */
+  normalSpace?: 'tangent' | 'world';
   /** Enable screen-space geometric specular AA roughness widening (default `true`; set `false` for crisp micro-specular). */
   geometricAA?: boolean;
   emissive?: ColorInput;
@@ -530,7 +535,9 @@ export interface ResolvedMaterial {
   metallic: number;
   clearcoat: number;
   clearcoatRoughness: number;
+  clearcoatIor?: number;
   clearcoatMode?: ClearcoatMode;
+  normalSpace?: 'tangent' | 'world';
   geometricAA?: boolean;
   emissive: Vec3;
   emissiveIntensity: number;

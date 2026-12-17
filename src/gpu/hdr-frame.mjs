@@ -334,6 +334,7 @@ export function renderHdrPath(r, c) {
   const visCtx = activeVis.length ? { ...c.ctx, targets: r.getFrameGraphTargets() } : null;
   for (const vp of activeVis) vp.prepare?.(visCtx);
   if (r._strands?.hasActive) {
+    if (!r._aside) r._strands.dispatchSurfaceBinding?.(enc, r);
     r._strands.syncUniforms(enc, r);
     if (!r._aside) calls += r._strands.encodeDom(enc, r);
   }

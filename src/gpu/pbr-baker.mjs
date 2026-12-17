@@ -768,7 +768,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
   const baseCount = includeBase ? baker.layerCount : 0;
   const cache = opts.decodedCache ?? null;
 
-  const anyComp = extSpecs.some((s) => s && [s.baseColor, s.emissive, s.normal, s.mr].some((src) => src?.compressed && src?.gpuFormat));
+  const anyComp = extSpecs.some((s) => s && [s.baseColor, s.emissive, s.normal, s.ccNormal, s.mr].some((src) => src?.compressed && src?.gpuFormat));
   const size = Math.max(anyComp ? 4 : 16, Math.min(maxDim, opts.size | 0));
   const mipCount = Math.floor(Math.log2(size)) + 1;
 
@@ -782,7 +782,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
 
   // Native GPU block-compressed 2D texture array fast paths (BC7/BC5/BC3/BC1/ETC2/ASTC) when !includeBase (`P0-1`, `18.01–18.08`).
   const compAlb = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.baseColor, s.hasEmissive ? s.emissive : null], size, mipCount) : null;
-  const compNrm = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.normal], size, mipCount) : null;
+  const compNrm = !includeBase ? detectNativeCompressedArray(device, extSpecs, (s) => [s.normal, s.ccNormal], size, mipCount) : null;
   const compOrm = !includeBase && extSpecs.every((s) => !s.occ && !s.trans && !s.aniso && !s.thick)
     ? detectNativeCompressedArray(device, extSpecs, (s) => [s.mr], size, mipCount)
     : null;
@@ -832,7 +832,10 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
         writeCompressedArrayLayer(device, albedoArray, s.baseLayer + 1, s.emissive, compAlb.mipCount);
       }
     }
-    if (compNrm && s.normal) writeCompressedArrayLayer(device, normalArray, s.baseLayer, s.normal, compNrm.mipCount);
+    if (compNrm) {
+      if (s.normal) writeCompressedArrayLayer(device, normalArray, s.baseLayer, s.normal, compNrm.mipCount);
+      if (s.ccNormal && s.baseLayer + 1 < totalLayers) writeCompressedArrayLayer(device, normalArray, s.baseLayer + 1, s.ccNormal, compNrm.mipCount);
+    }
     if (compOrm && s.mr) writeCompressedArrayLayer(device, ormArray, s.baseLayer, s.mr, compOrm.mipCount);
     if (compAlb && compNrm && compOrm) return;
 
@@ -842,6 +845,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
     const normJobs = [];
     const aT = !compAlb ? upTex2D(device, s.baseColor, temps, cache) : null;
     const nT = !compNrm ? upTex2D(device, s.normal, temps, cache) : null;
+    const ccNT = (!compNrm && s.ccNormal && s.baseLayer + 1 < totalLayers) ? upTex2D(device, s.ccNormal, temps, cache) : null;
     const mT = !compOrm ? upTex2D(device, s.mr, temps, cache) : null;
     const oT = !compOrm ? upTex2D(device, s.occ, temps, cache) : null;
     const tT = !compOrm ? upTex2D(device, s.trans, temps, cache) : null;
@@ -888,7 +892,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
         }
         if ((s.aniso || s.thick) && s.baseLayer + 1 < totalLayers) {
           pk(anT && thT ? 8 : thT ? 7 : 6, anT?.view ?? ctx.wV, thT?.view ?? ctx.wV, ctx.wV, ormArray, s.baseLayer + 1, false);
-          if (!compNrm) { normJobs.push([ctx.nV, s.baseLayer + 1]); nrmM.push([normalArray, s.baseLayer + 1]); }
+          if (!compNrm && !ccNT) { normJobs.push([ctx.nV, s.baseLayer + 1]); nrmM.push([normalArray, s.baseLayer + 1]); }
           ormM.push([ormArray, normalArray, s.baseLayer + 1]);
         }
       } else if (!compNrm && nT) {
@@ -900,6 +904,7 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       normJobs.push([nT.view, s.baseLayer]);
       nrmM.push([normalArray, s.baseLayer]);
     }
+    if (ccNT) { normJobs.push([ccNT.view, s.baseLayer + 1]); nrmM.push([normalArray, s.baseLayer + 1]); }
     for (const [srcView, layer] of normJobs) {
       const rp = enc.beginRenderPass({ label: 'ext-mat-normal', colorAttachments: [{ view: v2d(normalArray, layer, 0), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0, a: 1 } }] });
       rp.setPipeline(ctx.normPipeline);
@@ -984,7 +989,8 @@ export function createExternalMaterialArrays(device, baker, extSpecs, opts = {})
       } else if (canCompress(spec.baseColor)) return false;
       if (compNrm) {
         if (spec.normal && (!spec.normal.compressed || spec.normal.gpuFormat !== compNrm.format || spec.normal.width !== size || spec.normal.height !== size)) return false;
-      } else if (canCompress(spec.normal)) return false;
+        if (spec.ccNormal && (!spec.ccNormal.compressed || spec.ccNormal.gpuFormat !== compNrm.format || spec.ccNormal.width !== size || spec.ccNormal.height !== size)) return false;
+      } else if (canCompress(spec.normal) || canCompress(spec.ccNormal)) return false;
       if (compOrm) {
         if (spec.occ || spec.trans || spec.aniso || spec.thick || (spec.mr && (!spec.mr.compressed || spec.mr.gpuFormat !== compOrm.format || spec.mr.width !== size || spec.mr.height !== size))) return false;
       } else if (canCompress(spec.mr) && !spec.occ && !spec.trans && !spec.aniso && !spec.thick) return false;

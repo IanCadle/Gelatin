@@ -76,7 +76,7 @@ implementations in two distinct categories:
      Chris Wellons (`hash-prospector`)
      Used in: `src/core/random.mjs`
    - IEEE 802.3 CRC-32 (reflected polynomial `0xedb88320`; public domain / IEEE Std 802.3):
-     Used in: `src/bake/format.mjs`, `src/core/png.mjs`, `src/meshlet/clod.mjs`
+     Used in: `src/bake/format.mjs`, `src/core/png.mjs`, `src/meshlet/clod-cache.mjs`
    - MurmurHash3 `fmix` finalizer constants (`0x85ebca6b`, `0xc2b2ae35`, `0x27d4eb2f`; public domain):
      Austin Appleby
      Used in: `src/bake/format.mjs`, `src/core/random.mjs`, `src/field/ast.mjs`,

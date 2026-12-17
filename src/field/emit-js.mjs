@@ -604,6 +604,16 @@ export const FIELD_JS_RUNTIME = /* @__PURE__ */ Object.freeze({
     return out;
   },
 
+  // Derivative footprint helper for CPU fwidth/dpdx/dpdy evaluation
+  derivFootprint: (w, fp) => {
+    if (fp == null) return w === 1 ? 0 : new Array(w).fill(0);
+    if (w === 1) return typeof fp === 'number' ? fp : (fp[0] ?? 0);
+    if (typeof fp === 'number') return new Array(w).fill(fp);
+    const out = new Array(w);
+    for (let i = 0; i < w; i++) out[i] = fp[i] ?? fp[0] ?? 0;
+    return out;
+  },
+
   // Procedural & SDF
   hash33: g4_hash33,
   hash3: g4_hash3,
@@ -720,6 +730,12 @@ function emitJsNode(node, ref, mode) {
     case 'atan2': return isScalar ? `Math.atan2(${a[0]}, ${a[1]})` : `rt.vatan2(${a[0]}, ${a[1]})`;
     case 'exp': return isScalar ? `Math.exp(${a[0]})` : `rt.vexp(${a[0]})`;
     case 'log': return isScalar ? `Math.log(${a[0]})` : `rt.vlog(${a[0]})`;
+    case 'fwidth':
+    case 'dpdx':
+    case 'dpdy':
+      return mode === 'xyz'
+        ? (isScalar ? '0' : `[${new Array(w).fill('0').join(', ')}]`)
+        : `rt.derivFootprint(${w}, c.derivativeFootprint)`;
     case 'dot': return `rt.dot(${a[0]}, ${a[1]})`;
     case 'cross': return `rt.cross(${a[0]}, ${a[1]})`;
     case 'normalize': return `rt.normalize(${a[0]})`;
@@ -984,6 +1000,11 @@ export function evalGraphCpu(graph, ctx) {
       case 'atan2': { const a0 = vals.get(args[0].key), a1 = vals.get(args[1].key); v = isScalar ? Math.atan2(a0, a1) : rt.vatan2(a0, a1); break; }
       case 'exp': { const a0 = vals.get(args[0].key); v = isScalar ? Math.exp(a0) : rt.vexp(a0); break; }
       case 'log': { const a0 = vals.get(args[0].key); v = isScalar ? Math.log(a0) : rt.vlog(a0); break; }
+      case 'fwidth':
+      case 'dpdx':
+      case 'dpdy':
+        v = rt.derivFootprint(w, c.derivativeFootprint);
+        break;
       case 'dot': v = rt.dot(vals.get(args[0].key), vals.get(args[1].key)); break;
       case 'cross': v = rt.cross(vals.get(args[0].key), vals.get(args[1].key)); break;
       case 'normalize': v = rt.normalize(vals.get(args[0].key)); break;

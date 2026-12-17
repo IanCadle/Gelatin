@@ -672,6 +672,23 @@ export interface GpuVramLedgerSnapshot {
 }
 
 /** Numbers of the last frame. Frame rate is the time between frames, and null until two were drawn. */
+export interface GpuTimestampSample {
+  frameId: number;
+  gpuFrameMs: number;
+  gpuFrameSpanMs: number;
+  passTimingsMs: Record<string, number>;
+}
+
+export interface GpuTimingsSnapshot {
+  cpuSubmitMs: number;
+  gpuFrameMs: number | null;
+  gpuFrameSpanMs: number | null;
+  gpuSampleFrameId: number | null;
+  gpuDroppedSamples: number;
+  passTimingsMs: Record<string, number> | null;
+  samples: GpuTimestampSample[];
+}
+
 export interface GpuTelemetry {
   backend: 'webgpu';
   width: number;
@@ -1134,51 +1151,141 @@ export interface RenderToTextureOptions {
   draw?: (ctx: { pass: GPURenderPassEncoder; encoder: GPUCommandEncoder; views: readonly GPUTextureView[]; depthView: GPUTextureView }) => void;
 }
 
+/** GPU compute surface-binding descriptor pinning strand roots to a target mesh's deformed or rigid triangles (GE-131). */
+export interface StrandSurfaceBinding {
+  /** Scene object ID of the target surface mesh (reads deformed `preSkin` `outCur` when skinned, or static vertex slab otherwise). */
+  targetId: string | number;
+  /** Per-strand triangle index on the target mesh (`length >= strandCount`). */
+  triangleIndices: Uint32Array | Uint16Array | ArrayLike<number>;
+  /** Per-strand barycentric coordinates: `(u, v)` with `w0 = 1 - u - v, w1 = u, w2 = v` (`length >= strandCount * 2`), or explicit `(w0, w1, w2)` (`length >= strandCount * 3`). */
+  barycentrics: Float32Array | ArrayLike<number>;
+  /** Optional rest-pose target mesh vertex positions (`3` floats/vertex, metres); defaults to the target mesh's rest positions in the scene. */
+  restPositions?: Float32Array | ArrayLike<number> | null;
+  /** Optional rest-pose target mesh vertex normals (`3` floats/vertex); used as fallback for degenerate triangles. */
+  restNormals?: Float32Array | ArrayLike<number> | null;
+  /** Optional rest-pose target mesh vertex tangents (`4` floats/vertex); used as fallback for degenerate triangles. */
+  restTangents?: Float32Array | ArrayLike<number> | null;
+}
+
+/** Options object accepted by `computeStrandAbsorption(params)`. */
+export interface StrandAbsorptionParams {
+  /** Linear or hex/CSS base reflectance converted via Chiang (2016) mapping (default `[0.18, 0.11, 0.06]`). */
+  color?: ColorInput;
+  /** Alias for `color`. */
+  baseColor?: ColorInput;
+  /** Melanin concentration in `[0, 1]` (`0` = white/blonde, `1` = jet black; overrides `color` when set). */
+  melanin?: number | null;
+  /** Pheomelanin redness ratio in `[0, 1]` (default `0.35`). */
+  melaninRedness?: number;
+  /** Explicit RGB volumetric absorption `sigma_a` per fibre radius (clamped `>= 0`; overrides `melanin` and `color`). */
+  absorption?: Vec3Input | null;
+  /** Azimuthal roughness `beta_N` in `[0.05, 1.0]` used when converting `color` to `sigma_a` (default `0.35`). */
+  azimuthalRoughness?: number;
+  /** Alias for `azimuthalRoughness` (`[0.05, 1.0]`, default `0.35`). */
+  betaN?: number;
+}
+
+/** Descriptor for a curve-expanded strand set (hair, fur, whiskers, grass, fibres) shaded with d'Eon/Chiang 3-lobe BSDF + 4-layer DOM. */
 export interface StrandDesc {
+  /** Packed control-vertex positions `[x0, y0, z0, ...]` in metres (`length = totalCvs * 3`). */
   curvePositions?: Float32Array | ArrayLike<number>;
+  /** Optional previous-frame control-vertex positions in metres (`length = totalCvs * 3`) for exact TAAU motion vectors on frame 0. */
   prevCurvePositions?: Float32Array | ArrayLike<number>;
+  /** Per-CV fibre **radius** in metres (`length = totalCvs`, clamped `>= 1e-5`), or a single uniform radius scalar in metres. */
   curveRadii?: Float32Array | ArrayLike<number> | number;
+  /** Prefix-sum CV offset per strand (`length = strandCount + 1`, starting at `0` and ending at `totalCvs`). */
   curveOffsets?: Uint32Array | ArrayLike<number>;
   /** Alias for `curveOffsets`. */
   strandOffsets?: Uint32Array | ArrayLike<number>;
+  /** Fixed number of CVs per strand (`>= 2`) when `curveOffsets` is omitted (defaults to all CVs as one strand). */
   pointsPerStrand?: number;
+  /** Zero-copy external GPU storage buffer containing packed CVs (`stride = bufferStrideFloats * 4` bytes; overrides `curvePositions`). */
   curveBuffer?: GPUBuffer | null;
+  /** Optional previous-frame external GPU storage buffer paired with `curveBuffer` for exact motion vectors. */
   prevCurveBuffer?: GPUBuffer | null;
+  /** Float stride per CV inside `curveBuffer` / `prevCurveBuffer`: `3` (`xyz`) or `4` (`xyz + radius`, default `4`). */
   bufferStrideFloats?: 3 | 4;
+  /** Total control-vertex count inside `curveBuffer` (inferred from `curveBuffer.size` when omitted). */
   vertexCount?: number;
+  /** Alias for `vertexCount`. */
   cvCount?: number;
+  /** Uniform fallback fibre **radius** in metres (clamped `>= 1e-5`, default `0.0005` = `0.5 mm`). */
   radius?: number;
+  /** Alias for `radius` (metres, clamped `>= 1e-5`, default `0.0005`). */
   defaultRadius?: number;
+  /** Root fibre **radius** in metres for automatic linear root-to-tip tapering when `curveRadii` is omitted (`>= 1e-5`). */
   rootRadius?: number;
+  /** Tip fibre **radius** in metres for automatic linear root-to-tip tapering when `curveRadii` is omitted (`>= 1e-5`, default `0.25 * rootRadius`). */
   tipRadius?: number;
+  /** Base diffuse/body reflectance color converted to Chiang `sigma_a` when `melanin` and `absorption` are omitted (default `[0.18, 0.11, 0.06]`). */
   color?: ColorInput;
+  /** Alias for `color`. */
   baseColor?: ColorInput;
+  /** Melanin pigment concentration in `[0, 1]` (`0` = pale/white, `1` = jet black; overrides `color` when non-null). */
   melanin?: number;
+  /** Pheomelanin redness ratio in `[0, 1]` controlling warm ginger/auburn hue (default `0.35`). */
   melaninRedness?: number;
+  /** Explicit RGB volumetric absorption `sigma_a` **per fibre radius** (clamped `>= 0`; overrides `melanin` and `color`). */
   absorption?: Vec3Input;
+  /** Longitudinal roughness `beta_M` along the fibre axis, clamped `[0.05, 1.0]` (default `0.28`). */
   roughness?: number;
+  /** Alias for `roughness` (`[0.05, 1.0]`, default `0.28`). */
   betaM?: number;
+  /** Azimuthal roughness `beta_N` around the fibre cross-section, clamped `[0.05, 1.0]` (default `0.35`). */
   azimuthalRoughness?: number;
+  /** Alias for `azimuthalRoughness` (`[0.05, 1.0]`, default `0.35`). */
   betaN?: number;
+  /** Cuticle scale tilt angle in **degrees** (`R` shifts `-2*alpha`, `TT` `+alpha`, `TRT` `+4*alpha`; default `2.5` deg). */
   cuticleTilt?: number;
+  /** Alias for `cuticleTilt` in **degrees** (default `2.5` deg). */
   alpha?: number;
+  /** Fibre index of refraction, clamped `>= 1.01` (default `1.55` for human keratin). */
   ior?: number;
+  /** Zinke (2008) dual-scattering multiple-scatter energy weight, clamped `[0, 1]` (default `0.85`). */
   dualScatter?: number;
+  /** Per-strand melanin/roughness variation amplitude, clamped `[0, 0.5]` (default `0.08`). */
   colorVariation?: number;
+  /** Minimum screen-space ribbon width in **pixels** for sub-pixel coverage anti-aliasing (clamped `>= 2.0`, default `2.0`). */
   minPixelWidth?: number;
+  /** Global fibre coverage/opacity multiplier, clamped `[0, 1]` (default `1.0`). */
   opacity?: number;
+  /** Enable WBOIT feathered soft tips past `tipFadeStart` (default `false`). */
   softTips?: boolean;
+  /** Normalized root-to-tip parameter `v` where `softTips` WBOIT feathering begins, clamped `[0.05, 0.99]` (default `0.78`). */
   tipFadeStart?: number;
+  /** Whether strands cast 4-layer Deep Opacity Map self- and receiver-shadows (default `true`). */
   castShadow?: boolean;
+  /** Whether strands receive scene CSM shadows and 4-layer DOM self-shadowing (default `true`). */
   receiveShadow?: boolean;
+  /** Optical density multiplier accumulated into the 4-layer Deep Opacity Map (`>= 0`, default `1.0`). */
   domDensity?: number;
+  /** Resolution in pixels of the square Deep Opacity Map atlas created on first strand init, clamped `[128, 1024]` (default `512`). */
   domSize?: number;
+  /** Toggle visibility without removing GPU buffers (default `true`). */
   visible?: boolean;
+  /** 32-bit visibility layer bitmask matched against camera `layerMask` (default `1`). */
   layerMask?: number;
+  /** Unsigned integer seed for deterministic per-strand color variation and stochastic IGN dithering (default auto-incrementing). */
   seed?: number;
+  /** Optional skinned object ID whose joint `rootJointIndex` drives the strand set's rigid root transform. */
   rootSkinId?: string | number | null;
+  /** Joint index inside `rootSkinId` used as rigid parent transform (`>= 0`, default `0`). */
   rootJointIndex?: number;
+  /** Optional GPU compute surface binding pinning strand roots to a target mesh's deformed triangles every frame (GE-131). */
+  surfaceBinding?: StrandSurfaceBinding | null;
+  /** Optional per-strand melanin array in `[0, 1]` (`length >= strandCount`; overrides uniform `melanin`/`absorption`, GE-132). */
+  strandMelanin?: Float32Array | ArrayLike<number> | null;
+  /** Optional per-strand pheomelanin redness array in `[0, 1]` (`length >= strandCount`; defaults to `melaninRedness`, GE-132). */
+  strandRedness?: Float32Array | ArrayLike<number> | null;
+  /** Optional per-strand deterministic seed array (`length >= strandCount`, float `[0, 1]` or uint32; overrides hash seed, GE-132). */
+  strandSeed?: Uint32Array | Float32Array | ArrayLike<number> | null;
+  /** Optional per-CV linear RGB (`length = totalCvs * 3`) or RGBA (`length = totalCvs * 4`, alpha modulates coverage) pigment tint (GE-132). */
+  cvColors?: Float32Array | ArrayLike<number> | null;
+  /** Optional per-CV melanin array in `[0, 1]` (`length >= totalCvs`) interpolated along each segment for root-to-tip ombré/graying (GE-132). */
+  cvMelanin?: Float32Array | ArrayLike<number> | null;
+  /** Local-to-world transform of the strand set (default identity). */
   transform?: TransformInput;
+  /** Optional explicit bounding sphere `{ center, radius }` in local metres (auto-computed from `curvePositions` when omitted). */
   bounds?: { center: Vec3Input; radius: number };
 }
 
@@ -1375,6 +1482,8 @@ export declare class WebGpuCinemaRenderer {
   getTelemetry(): GpuTelemetry;
   getTelemetry(opts: { exact: true }): Promise<GpuTelemetry>;
   getTelemetry(opts?: { exact?: boolean }): GpuTelemetry | Promise<GpuTelemetry>;
+  /** Lightweight timing-only snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to drain queued completed timestamp samples. */
+  getTimings(opts?: { drain?: boolean }): GpuTimingsSnapshot;
   runGpuBenchmark(frames?: number, camera?: RenderCameraInput | null): Promise<GpuBenchmarkResult>;
   dispose(): void;
 }
@@ -1383,6 +1492,10 @@ export declare class WebGpuCinemaRenderer {
 export declare function sampleOceanHeight(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): number;
 /** Sample exact Gerstner ocean height, 3D displacement, and surface normal matching `WATER_WGSL` 1:1. */
 export declare function sampleOceanState(x: number, z: number, time?: number, windSpeed?: number, waterLevel?: number): OceanState;
+/** Convert melanin `[0, 1]` and redness `[0, 1]` (default `0.35`) to Chiang (2016) / d'Eon (2011) absorption `sigma_a` per fibre radius. */
+export declare function computeStrandAbsorption(melanin: number, redness?: number): [number, number, number];
+/** Convert linear RGB reflectance, melanin, or explicit absorption parameters to Chiang (2016) / d'Eon (2011) `sigma_a` per fibre radius. */
+export declare function computeStrandAbsorption(params?: StrandAbsorptionParams): [number, number, number];
 /** Brightness of each lamp in the studio. */
 export interface StudioHdriSettings {
   /** Times everything (default 1). */

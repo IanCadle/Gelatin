@@ -204,16 +204,16 @@ export function injectSsssDiffWgsl(code) {
   let out = code;
   out = out.replace('fn evalBoxes(', `${SSSS_DECL}\nfn evalBoxes(`);
   out = out.replace(
-    'sm+=(bs*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
-    'sm+=(bs*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;g4_spAcc+=(sp*(1.0-fc*g4_m.x)+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
+    'sm+=(bs*cAtt+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
+    'sm+=(bs*cAtt+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;g4_spAcc+=(sp*cAtt+vec3f(cSp*g4_m.z))*sC[i].rgb*pw;}return sm;}',
   );
   out = out.replace(
-    'var o=vec3f(0.0);let nl=max(nlRaw,0.0);',
-    'var o=vec3f(0.0);var oSp=vec3f(0.0);let nl=max(nlRaw,0.0);',
+    'var o=vec3f(0.0);let nl=max(nlRaw,0.0);var ly=vec3f(0.0);',
+    'var o=vec3f(0.0);var oSp=vec3f(0.0);let nl=max(nlRaw,0.0);var ly=vec3f(0.0);var spL=vec3f(0.0);',
   );
   out = out.replace(
-    'var ly=((vec3f(1.0)-F)*bp.dA*g4_m.y+sp*g4_m.z)*nl;',
-    'var ly=((vec3f(1.0)-F)*bp.dA*g4_m.y+sp*g4_m.z)*nl;var spL=sp*g4_m.z*nl;',
+    'ly=((vec3f(1.0)-specE(bp.F0,envBrdfAB(bp.rg,nl)))*bp.dK*g4_m.y+sp*g4_m.z)*nl;',
+    'ly=((vec3f(1.0)-specE(bp.F0,envBrdfAB(bp.rg,nl)))*bp.dK*g4_m.y+sp*g4_m.z)*nl;spL=sp*g4_m.z*nl;',
   );
   out = out.replace(
     'if(G4_KHR_EXT&&bp.shM>0.001){ly=ly*(1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR)))+bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);}',
@@ -224,9 +224,10 @@ export function injectSsssDiffWgsl(code) {
     'if((G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001){let sAtt=1.0-bp.shM*max(eSh(bp.nv,bp.shR),eSh(nl,bp.shR));let sTerm=bp.shC*(dCh(bp.shR,nh)*vSh(bp.nv,nl)*nl*g4_m.z);ly=ly*sAtt+sTerm;spL=spL*sAtt+sTerm;}',
   );
   out = out.replace(
-    'if(G4_COAT&&bp.cc>0.005){let fc=fSch(vh,vec3f(0.04)).r*bp.cc;ly=ly*(1.0-fc*g4_m.x)+vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl*g4_m.z);}o+=ly;}',
-    'if(G4_COAT&&bp.cc>0.005){let fc=fSch(vh,vec3f(0.04)).r*bp.cc;let cTerm=vec3f(fc*ggxDV(nh,nl,bp.nv,bp.ca2,bp.nC)*nl*g4_m.z);ly=ly*(1.0-fc*g4_m.x)+cTerm;spL=spL*(1.0-fc*g4_m.x)+cTerm;}o+=ly;oSp+=spL;}',
+    'if(G4_COAT&&bp.cc>0.005){ly*=1.0-bp.cE*g4_m.x;let nlC=max(dot(bp.Nc,L),0.0);if(nlC>0.0){let Hc=safeNormalize(V+L,bp.Nc);ly+=vec3f(fSch(max(dot(V,Hc),0.0),vec3f(bp.ccF0)).r*bp.cc*ggxDV(max(dot(bp.Nc,Hc),0.0),nlC,bp.nvC,bp.ca,bp.ca2,bp.nC)*bp.cMs*nlC*g4_m.z);}}',
+    'if(G4_COAT&&bp.cc>0.005){let cAt=1.0-bp.cE*g4_m.x;ly*=cAt;spL*=cAt;let nlC=max(dot(bp.Nc,L),0.0);if(nlC>0.0){let Hc=safeNormalize(V+L,bp.Nc);let cTm=vec3f(fSch(max(dot(V,Hc),0.0),vec3f(bp.ccF0)).r*bp.cc*ggxDV(max(dot(bp.Nc,Hc),0.0),nlC,bp.nvC,bp.ca,bp.ca2,bp.nC)*bp.cMs*nlC*g4_m.z);ly+=cTm;spL+=cTm;}}',
   );
+  out = out.replace('o+=ly;', 'o+=ly;oSp+=spL;');
   out = out.replace(
     'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}return o;}',
     'if(G4_SSS&&bp.ss>0.005){o+=bp.al*(bp.ss*(max((nlRaw+0.55)/1.55,0.0)*0.25+pow(max(dot(V,-L),0.0),3.0)*0.65)*INV_PI*(1.0-bp.mt)*g4_m.y);}g4_lastSp=oSp;return o;}',
@@ -272,8 +273,8 @@ export function injectSsssDiffWgsl(code) {
     'if((G4_KHR_EXT||g4_fShOn)&&shM>0.001){let ev=eSh(nv,shR);let iSh=shC*(ev*aSo*g4_m.z)*envSp(R,max(shR,0.5),0.85,uE);indRd=indRd*(1.0-shM*ev)+iSh;g4_spAcc=g4_spAcc*(1.0-shM*ev)+iSh;}',
   );
   out = out.replace(
-    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF);let cb=envBrdfAB(cr,nv);indRd+=envSp(reflect(-V,N),cr,cr*cr,uE)*((0.04*cb.x+cb.y)*(1.0+0.04*(1.0/max(cb.x+cb.y,0.05)-1.0))*cc*aSo*g4_m.z);}',
-    'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let cb=envBrdfAB(cr,nv);let iCc=envSp(reflect(-V,N),cr,cr*cr,uE)*((0.04*cb.x+cb.y)*(1.0+0.04*(1.0/max(cb.x+cb.y,0.05)-1.0))*cc*aSo*g4_m.z);indRd+=iCc;g4_spAcc+=iCc;}',
+    'if(G4_COAT&&cc>0.005){let ccF=bp.cE*g4_m.x;indRd*=(1.0-ccF);indRd+=envSp(reflect(-V,Nc),cr,cr*cr,uE)*(bp.cE*aSo*g4_m.z);}',
+    'if(G4_COAT&&cc>0.005){let ccF=bp.cE*g4_m.x;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let iCc=envSp(reflect(-V,Nc),cr,cr*cr,uE)*(bp.cE*aSo*g4_m.z);indRd+=iCc;g4_spAcc+=iCc;}',
   );
   const hasFieldSss = code.includes('fo.sss');
   const hasDom = code.includes('fn evalLightVis(');

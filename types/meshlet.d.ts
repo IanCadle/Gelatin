@@ -15,15 +15,15 @@ export type MeshletVizMode = 'beauty' | 'clusters' | 'lod' | 0 | 1 | 2;
 export type MeshletRenderPath = 'forward-1x' | 'visbuffer-baseline' | 'visbuffer-prim-index';
 
 export interface MeshletBuildOptions {
-  /** Maximum triangles per meshlet cluster (`4..128`, default `124`). */
+  /** Maximum triangles per meshlet cluster (`16..124`, default `64`). */
   maxTrisPerMeshlet?: number;
   /** Maximum unique vertices per meshlet (`16..64`, default `64`). */
   maxVertsPerMeshlet?: number;
-  /** Maximum hierarchy LOD levels to construct (`1..16`, default `8`). */
+  /** Maximum cap on hierarchy LOD levels to construct (`1..16`; default cap is `16` when `autoLodLevels` is `true`, or `6` when `autoLodLevels` is `false`). Actual generated level count may be smaller than the cap. */
   maxLodLevels?: number;
-  /** Automatically compute sufficient LOD levels to collapse down to <= 2 root clusters (default `true`). */
+  /** Automatically compute sufficient LOD levels (up to `maxLodLevels`) to collapse down to <= 2 root clusters (default `true`). */
   autoLodLevels?: boolean;
-  /** Optional uniform triangle reduction ratio per LOD step (`0.25..0.75`). */
+  /** Target fraction of triangles removed per LOD step (`0.25..0.75`, default `0.5` — retains approximately `1 - targetReduction` triangles per step in both WASM and JS builders). */
   targetReduction?: number;
   coneWeight?: number;
   attrWeight?: number;
@@ -205,6 +205,9 @@ export interface MeshletStats {
   readonly perLodVisible: [number, number, number, number];
   readonly overflow: number;
   readonly droppedTiles: number;
+  readonly traversalOverflowCount?: number;
+  /** Scope covered by the reported counters: `'full'` (all active culling passes) or `'pass1'` (pass 1 only when two-pass Hi-Z depth is unavailable). */
+  readonly statsScope?: 'full' | 'pass1';
 }
 
 export interface MeshletAttachOptions {

@@ -4,6 +4,7 @@
 // bump gradients, and static-hoist Texture2DArray bake codegen.
 
 import { clamp as clampNumber, MATERIAL_KEYS, REMOVED_MATERIAL_KEYS, sourceTag as makeSourceTag, warnUnknownKeys } from '../core/index.mjs';
+import { createCpuTextureSamplers } from './cpu-tex.mjs';
 import {
   Expr,
   TYPES,
@@ -12,6 +13,7 @@ import {
   INPUT_TYPES,
   MATERIAL_CHANNELS,
   OPTIONAL_MATERIAL_CHANNELS,
+  MATERIAL_CHANNEL_TYPES,
   srgbToLinear,
   linearToSrgb,
   fmtFloat,
@@ -70,6 +72,9 @@ import {
   atan2,
   exp,
   log,
+  fwidth,
+  dpdx,
+  dpdy,
   dot,
   cross,
   normalize,
@@ -137,6 +142,7 @@ export {
   INPUT_TYPES,
   MATERIAL_CHANNELS,
   OPTIONAL_MATERIAL_CHANNELS,
+  MATERIAL_CHANNEL_TYPES,
   srgbToLinear,
   linearToSrgb,
   fmtFloat,
@@ -195,6 +201,9 @@ export {
   atan2,
   exp,
   log,
+  fwidth,
+  dpdx,
+  dpdy,
   dot,
   cross,
   normalize,
@@ -675,6 +684,9 @@ export const field = /* @__PURE__ */ (() => {
     atan2,
     exp,
     log,
+    fwidth,
+    dpdx,
+    dpdy,
     dot,
     cross,
     normalize,
@@ -728,7 +740,7 @@ const PAINT_KEYS = ['texture', 'baseColorTexture', 'normalTexture', 'metallicRou
 const REMOVED_SETTINGS = /* @__PURE__ */ (() => ({ ...REMOVED_MATERIAL_KEYS, ...Object.fromEntries(PAINT_KEYS.map((k) => [k, PAINTED])) }))();
 // Everything else a material accepts is passed on as given.
 const SETTING_KEYS = /* @__PURE__ */ (() => [...MATERIAL_KEYS].filter((k) => !Object.hasOwn(MATERIAL_CHANNELS, k) && !PAINT_KEYS.includes(k) && k !== 'sourceTag'))();
-const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures']))();
+const OPTION_KEYS = /* @__PURE__ */ (() => new Set([...SETTING_KEYS, 'sourceTag', 'file', 'line', 'fnName', 'hoistThreshold', 'textures', 'normalSpace']))();
 
 function normalizeDefineTextures(rawTex) {
   if (!rawTex || typeof rawTex !== 'object') return null;
@@ -893,11 +905,18 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     ...Object.keys(MATERIAL_CHANNELS),
     ...Object.keys(OPTIONAL_MATERIAL_CHANNELS),
     ...VERTEX_RESULT_KEYS,
+    'normalSpace',
   ]);
   const removedResultKeys = { ...REMOVED_SETTINGS };
   delete removedResultKeys.ao;
   delete removedResultKeys.sheen;
   warnUnknownKeys(raw, allowedResultKeys, 'defineMaterial result', removedResultKeys);
+
+  const normalSpaceRaw = opts.normalSpace ?? raw.normalSpace ?? 'tangent';
+  if (normalSpaceRaw !== 'tangent' && normalSpaceRaw !== 'world') {
+    throw new RangeError(`defineMaterial: normalSpace must be 'tangent' or 'world', got ${JSON.stringify(normalSpaceRaw)}`);
+  }
+  const normalSpace = normalSpaceRaw;
 
   const name = opts.name ?? raw.name ?? `material_${++materialSeq}`;
   const id = opts.id ?? raw.id ?? name;
@@ -909,12 +928,26 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const unit = (v) => clampNumber(v, 0, 1);
   const extTex = normalizeDefineTextures(opts.textures);
   const extTexSig = extTex ? Object.entries(extTex).map(([k, v]) => `${k}:${v.dimension}:${v.sampleType}:${v.samplerName ?? ''}`).join('|') : '';
+  const cpuTexSamplers = createCpuTextureSamplers(extTex);
 
-  const sampleIn = { pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1, viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0], vertexScalar: 0 };
+  const sampleIn = {
+    pos: [0, 0, 0], normal: [0, 1, 0], uv: [0.5, 0.5], time: 0, curvature: 0, cavity: 1, thickness: 1,
+    viewDir: [0, 0, 1], cameraPos: [0, 0, 2], tangent: [1, 0, 0, 1], uv1: [0.5, 0.5], localPos: [0, 0, 0], vertexScalar: 0,
+    ...(cpuTexSamplers ? cpuTexSamplers : null),
+  };
+  const chFlags = (has) => ({
+    extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter(has),
+    hasThickness: has('thickness'), hasClearcoatIor: has('clearcoatIor'), hasClearcoatNormal: has('clearcoatNormal'),
+    hasNormal: has('normal'), hasSss: has('sss'), hasClearcoatRoughness: has('clearcoatRoughness'), normalSpace,
+  });
   let sample, usedUniforms, isDynamic, estimatedCost, hash, fg;
   if (vtxPreBuilt) {
-    const cv = compileVertexField(builderFn, { ...opts, _preBuilt: vtxPreBuilt });
-    const ss = cv.evalSurfaceCpu(sampleIn), sKeys = new Set(Object.keys(ss));
+    const cv = compileVertexField(builderFn, { ...opts, normalSpace, _preBuilt: vtxPreBuilt });
+    const withCpuTex = (fn) => (cpuTexSamplers
+      ? (inp) => fn({ ...inp, sampleTexture: inp?.sampleTexture ?? cpuTexSamplers.sampleTexture, loadTexture: inp?.loadTexture ?? cpuTexSamplers.loadTexture })
+      : fn);
+    const evalSurf = withCpuTex(cv.evalSurfaceCpu), evalVtx = withCpuTex(cv.evalVertexCpu);
+    const ss = evalSurf(sampleIn), sKeys = new Set(Object.keys(ss));
     sample = {
       ...ss,
       color: Array.isArray(ss.color) ? ss.color : [0.8, 0.8, 0.8],
@@ -927,34 +960,35 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
     usedUniforms = cv.usedUniforms;
     const wgslMat = buildControlFlowMaterialCode(cv, sKeys, 'wgsl');
     const glslMat = buildControlFlowMaterialCode(cv, sKeys, 'glsl');
-    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig);
+    hash = hashWgslStr(wgslMat + cv.wgslVertex + extTexSig + normalSpace);
     isDynamic = cv.usesTime || usedUniforms.length > 0;
     estimatedCost = 1;
     fg = {
-      ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: glslMat, cpu: cv.evalSurfaceCpu,
+      ast: null, wgsl: wgslMat, wgslVertex: cv.wgslVertex, wgslVertexModule: cv.wgsl, glsl: glslMat, cpu: evalSurf,
       uniforms: usedUniforms, uniformLayout: layoutFieldUniformsStd140(usedUniforms), hasAnalyticalHeightGrad: false, heightGradFn: null,
-      extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => sKeys.has(ch)),
+      ...chFlags((ch) => sKeys.has(ch)),
       hasVertexStage: cv.hasVertexStage, hasSurfaceStage: cv.hasSurfaceStage, hasControlFlow: cv.hasControlFlow,
       displacementSpace: cv.displacementSpace, maxDisplacement: cv.maxDisplacement, maxDisplacementSource: cv.maxDisplacementSource,
-      autoDerivedNormal: cv.autoDerivedNormal, usesAnalyticalAd: cv.usesAnalyticalAd, evalVertexCpu: cv.evalVertexCpu, evalSurfaceCpu: cv.evalSurfaceCpu,
+      autoDerivedNormal: cv.autoDerivedNormal, usesAnalyticalAd: cv.usesAnalyticalAd, evalVertexCpu: evalVtx, evalSurfaceCpu: evalSurf,
       vertexCompiled: cv, texturesUsed: cv.texturesUsed, hoistedNonUniformTextureIds: cv.hoistedNonUniformTextureIds, diagnostics: cv.diagnostics,
       hoistCandidates: [], sourceTags: [], optimizationReport: null, usedInputs: cv.usedInputs, usedHelpers: [],
     };
   } else {
-    const channels = normalizeMaterialChannels(raw);
-    const graph = analyzeFieldGraph(channels, opts);
-    const compiled = compileField(channels, { ...opts, _graph: graph, fnName: opts.fnName ?? 'g4_eval_material' });
+    const optsNorm = { ...opts, normalSpace };
+    const channels = normalizeMaterialChannels(raw, optsNorm);
+    const graph = analyzeFieldGraph(channels, optsNorm);
+    const compiled = compileField(channels, { ...optsNorm, _graph: graph, fnName: opts.fnName ?? 'g4_eval_material' });
     // Sample representative PBR defaults via CSP-safe AST interpreter (avoids eager `new Function` under strict CSP)
     sample = evalGraphCpu(graph, sampleIn);
     usedUniforms = compiled.uniforms;
     isDynamic = compiled.isDynamic;
     estimatedCost = compiled.estimatedCost;
-    hash = extTexSig ? hashWgslStr(compiled.hash + extTexSig) : compiled.hash;
+    hash = (extTexSig || normalSpace !== 'tangent') ? hashWgslStr(compiled.hash + extTexSig + (normalSpace === 'world' ? '|world' : '')) : compiled.hash;
     fg = {
       ast: channels, wgsl: compiled.wgsl, glsl: compiled.glsl, cpu: compiled.cpu,
       uniforms: usedUniforms, uniformLayout: compiled.uniformLayout,
       hasAnalyticalHeightGrad: compiled.hasAnalyticalHeightGrad, heightGradFn: compiled.heightGradFn,
-      extendedChannels: Object.keys(OPTIONAL_MATERIAL_CHANNELS).filter((ch) => Object.hasOwn(channels, ch)),
+      ...chFlags((ch) => Object.hasOwn(channels, ch)),
       hoistCandidates: compiled.hoistCandidates, sourceTags: compiled.sourceTags, optimizationReport: compiled.optimizationReport,
       usedInputs: compiled.usedInputs, usedHelpers: compiled.usedHelpers,
     };
@@ -965,12 +999,16 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   const settings = {};
   for (const key of SETTING_KEYS) {
     let value = opts[key] ?? raw[key];
-    if (value instanceof Expr && key in sample) value = Array.isArray(sample[key]) ? sample[key].map(unit) : unit(sample[key]);
+    if (value instanceof Expr && key in sample) {
+      value = key === 'clearcoatIor' ? clampNumber(sample[key], 1.0, 3.0)
+        : key === 'thickness' ? Math.max(0, Number(sample[key]) || 0)
+        : Array.isArray(sample[key]) ? sample[key].map(unit) : unit(sample[key]);
+    }
     if (value != null) settings[key] = value;
   }
 
   return {
-    kind: 'MaterialDesc', ...settings, id, name,
+    kind: 'MaterialDesc', ...settings, id, name, normalSpace,
     // One sample of the graph, for whatever needs a plain colour (linting, picking a draw order, baking).
     color: sample.color.map(unit), roughness: unit(sample.roughness), metallic: unit(sample.metallic),
     height: sample.height, clearcoat: unit(sample.clearcoat), emissive: sample.emissive.map((v) => Math.max(0, v)),

@@ -9,7 +9,7 @@ import type {
   AddSpriteOptions, AOVModeName, CustomComputePassDesc, CustomComputePassHandle, CustomPickPassDesc, CustomPickPassHandle, CustomRenderPassDesc,
   CustomRenderPassHandle, CustomShadowPassDesc, CustomShadowPassHandle, DrawLinesOptions, DrawPointsOptions, ExternalTextureHandle,
   ExternalTextureOptions, ExternalTextureSource, GpuBenchmarkResult, GpuCubemapHandle, GpuLoadError, GpuPickResult, GpuRenderToTextureHandle,
-  HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, MeshVertexPatch, MrtColorAttachmentSpec, OceanDebugViews,
+  GpuTimingsSnapshot, HdriEnvironment, HdriOptions, HdriSource, LightDesc, MaterialExternalTextureBinding, MeshVertexPatch, MrtColorAttachmentSpec, OceanDebugViews,
   OceanIfftOptions, OceanIfftSimulation, PlanarMirrorHandle, PlanarMirrorOptions, ReflectionProbeDesc, RenderCameraInput, RenderObjectInput,
   RenderSceneInput, RenderToCubemapOptions, RenderToTextureOptions, SceneEdits, SelectionHighlightOptions, ShoreBathymetryOptions,
   ShoreBathymetryResult, ShoreBathymetrySource, ToneMappingMode, UpdateMeshVerticesOptions, WebGpuCinemaRenderer,
@@ -732,6 +732,8 @@ export interface ViewerHandle extends SceneEdits {
   setMsaaCount(count: 1 | 4): number;
   /** Return the shared `queue.onSubmittedWorkDone()` promise for the most recently submitted GPU frame. */
   getLastSubmissionPromise(): Promise<void>;
+  /** Lightweight GPU/CPU timing snapshot without computing a VRAM breakdown or `vramLedger.snapshot()`. Pass `{ drain: true }` to consume queued completed timestamp samples. */
+  getTimings(opts?: { drain?: boolean }): GpuTimingsSnapshot;
   dispose(): void;
 }
 

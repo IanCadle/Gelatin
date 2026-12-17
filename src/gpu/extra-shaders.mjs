@@ -48,6 +48,7 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
   const usedList = Array.isArray(texturesUsed) ? texturesUsed : [];
   const seenSamplers = new Set();
   const out = [];
+  let nextBind = 1;
   for (let i = 0; i < Math.min(entries.length, maxExt); i++) {
     const [rawName, spec] = entries[i];
     if (!rawName || !spec || typeof spec !== 'object') continue;
@@ -55,17 +56,24 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
     const dimension = spec.dimension === 'external' || spec.dimension === '3d' || spec.dimension === 'cube' || spec.dimension === '2d-array' ? spec.dimension : '2d';
     const sampleType = spec.sampleType === 'unfilterable-float' ? 'unfilterable-float' : 'float';
     const matched = usedList.find((u) => u && u.texture === wgslName && u.sampler);
-    let samplerName = String(spec.samplerName || matched?.sampler || `${wgslName}_smp`).replace(/[^A-Za-z0-9_]/g, '_');
-    if (seenSamplers.has(samplerName)) samplerName = `${wgslName}_smp`;
-    seenSamplers.add(samplerName);
+    const loadOnly = usedList.some((u) => u && u.texture === wgslName) && !matched;
+    const needsSampler = spec.sampler !== null && !loadOnly;
+    let samplerName = needsSampler ? String(spec.samplerName || matched?.sampler || `${wgslName}_smp`).replace(/[^A-Za-z0-9_]/g, '_') : null;
+    if (needsSampler) {
+      if (seenSamplers.has(samplerName)) samplerName = `${wgslName}_smp`;
+      seenSamplers.add(samplerName);
+    }
+    const bindingTex = nextBind++;
+    const bindingSmp = needsSampler ? nextBind++ : -1;
     out.push({
       name: String(rawName),
       wgslName,
       dimension,
       sampleType,
+      needsSampler,
       samplerName,
-      bindingTex: 1 + out.length * 2,
-      bindingSmp: 2 + out.length * 2,
+      bindingTex,
+      bindingSmp,
       source: spec.source ?? null,
       view: spec.view ?? null,
       texture: spec.texture ?? null,
@@ -94,7 +102,9 @@ export function buildExternalTextureBindingsWgsl(extSpecs, hasLiveUniforms = fal
   for (const t of extSpecs) {
     const wgslDim = t.dimension === 'external' ? 'texture_external' : t.dimension === '3d' ? 'texture_3d<f32>' : t.dimension === 'cube' ? 'texture_cube<f32>' : t.dimension === '2d-array' ? 'texture_2d_array<f32>' : 'texture_2d<f32>';
     lines.push(`@group(2)@binding(${t.bindingTex})var ${t.wgslName}:${wgslDim};`);
-    lines.push(`@group(2)@binding(${t.bindingSmp})var ${t.samplerName}:sampler;`);
+    if (t.needsSampler !== false && t.bindingSmp >= 0 && t.samplerName) {
+      lines.push(`@group(2)@binding(${t.bindingSmp})var ${t.samplerName}:sampler;`);
+    }
   }
   return `${lines.join('\n')}\n`;
 }
@@ -105,7 +115,7 @@ function getFieldGroup2Layout(device, layouts, extSpecs) {
   if (!extSpecs?.length) return layouts.fUni;
   let map = extG2Cache.get(layouts);
   if (!map) extG2Cache.set(layouts, (map = new Map()));
-  const key = extSpecs.map((t) => `${t.dimension}:${t.sampleType}`).join('|');
+  const key = extSpecs.map((t) => `${t.dimension}:${t.sampleType}:${t.needsSampler !== false ? 1 : 0}`).join('|');
   let bgl = map.get(key);
   if (!bgl) {
     const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
@@ -114,7 +124,9 @@ function getFieldGroup2Layout(device, layouts, extSpecs) {
         t.dimension === 'external'
           ? { binding: t.bindingTex, visibility: VF, externalTexture: {} }
           : { binding: t.bindingTex, visibility: VF, texture: { sampleType: t.sampleType, viewDimension: t.dimension } },
-        { binding: t.bindingSmp, visibility: VF, sampler: { type: t.dimension !== 'external' && t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } },
+        ...(t.needsSampler !== false && t.bindingSmp >= 0
+          ? [{ binding: t.bindingSmp, visibility: VF, sampler: { type: t.dimension !== 'external' && t.sampleType === 'unfilterable-float' ? 'non-filtering' : 'filtering' } }]
+          : []),
       ])],
     });
     map.set(key, bgl);
@@ -188,9 +200,11 @@ export function buildFieldGroup2(scene, m) {
       else resource = ov;
     } else if (t.view) resource = t.view;
     else if (t.texture && typeof t.texture.createView === 'function') resource = t.texture.createView({ dimension: t.dimension });
-    sampler ??= t.sampler ?? getSmp(t.sampleType);
     entries.push({ binding: t.bindingTex, resource: resource ?? getFbView(t.dimension) });
-    entries.push({ binding: t.bindingSmp, resource: sampler });
+    if (t.needsSampler !== false && t.bindingSmp >= 0) {
+      sampler ??= t.sampler ?? getSmp(t.sampleType);
+      entries.push({ binding: t.bindingSmp, resource: sampler });
+    }
   }
   return d.createBindGroup({ layout: getFieldGroup2Layout(d, scene.layouts, specs), entries });
 }
@@ -216,7 +230,11 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal'), hOp = hasOut('opacity');
   const hH = !hOut || hasOut('height'), hEm = !hOut || hasOut('emissive'), hCo = !hOut || hasOut('clearcoat');
   const hCcr = hasOut('clearcoatRoughness'), hSpec = hasOut('specular'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hSss = hasOut('sss');
-  const needTan = hasIn('tangent') || hasIn('worldTan') || hNrm;
+  const hTh = Boolean(opts?.hasThickness || hasOut('thickness'));
+  const hCcIor = Boolean(opts?.hasClearcoatIor || hasOut('clearcoatIor'));
+  const hCcNrm = Boolean(opts?.hasClearcoatNormal || hasOut('clearcoatNormal'));
+  const worldNrm = opts?.normalSpace === 'world';
+  const needTan = hasIn('tangent') || hasIn('worldTan') || (!worldNrm && (hNrm || hCcNrm));
   const needLocal = hasIn('localPos');
   const needVScalar = hasIn('vertexScalar');
   const gradFn = opts?.heightGradFn || (s.match(/\bfn\s+([A-Za-z0-9_]+_height_grad)\s*\(/)?.[1] ?? null);
@@ -256,7 +274,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   const vsExtra = `${needLocal ? ',@location(11)localPos:vec3f' : ''}${needVScalar ? `,@location(${needLocal ? 12 : 11})vScalar:f32` : ''}`;
   const vsOutStruct = vsExtra ? MESH_VSOUT.replace('@location(10)worldTan:vec4f};', `@location(10)worldTan:vec4f${vsExtra}};`) : MESH_VSOUT;
   const cullExtra = `${needLocal ? ',vec3f(0.0)' : ''}${needVScalar ? ',0.0' : ''}`;
-  const tanGuard = needTan ? 'true' : 'G4_KHR_EXT';
+  const tanGuard = needTan ? '(true||G4_KHR_EXT)' : 'G4_KHR_EXT';
   const displacedMeshVs = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0)${cullExtra});}let m=materials[n.ids.y];${vtxWorld
     ? `let bp=xPos(n,v.position);let bn=xNrm(n,v.normal);let bt=xTan(n,v.tangent);let fvi=G4FieldVertexIn(bp,bn,bt,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let wp=wSway(bp+fvo.positionOffset,v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=safeNormalize(fvo.vertexNormal,bn);let lpOut=v.position;`
     : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ii),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=wSway(xPos(n,dp),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let wn=xNrm(n,fvo.vertexNormal);let lpOut=dp;`}let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(${tanGuard}){wt=xTan(n,v.tangent);}${needVScalar ? 'let g4_vs=0.0;' : ''}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',g4_vs' : ''});}`;
@@ -268,7 +286,7 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
     : `let fvi=G4FieldVertexIn(v.position,v.normal,v.tangent,v.uv,u_frame.camPosTime.w,u_frame.timeInfo.x,f32(ri),v.vCol);${vtxCall}let dp=v.position+fvo.positionOffset;let wp=scWp(r,q,dp,v.attr.z,m,u_frame);let wn=safeNormalize(qRot(q,fvo.vertexNormal),vec3f(0.0,1.0,0.0));let lpOut=dp;`}var wt=vec4f(0.0);if(${tanGuard}){let rt=qRot(q,v.tangent.xyz);wt=vec4f(select(vec3f(0.0),safeNormalize(rt,vec3f(0.0)),dot(rt,rt)>1e-8),v.tangent.w);}let hasT=(r.packed.w&0x80000000u)!=0u;let isd=select(max(f32(r.packed.w&65535u)/65535.0,0.01),0.0,hasT);return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,wn,v.uv,v.attr,qRot(q,vec3f(-v.position.z,0.0,v.position.x)),mid,(r.packed.z&65535u)+1048576u+(ri&65535u),isd,vec4f(v.vCol.rgb*scTint(r.packed.w),v.vCol.a),v.uv1,wt${needLocal ? ',lpOut' : ''}${needVScalar ? ',0.0' : ''});}`;
   const patchBaseVs = (code, lpExpr, isMesh) => {
     let out = code;
-    if (needTan) out = out.replace('if(G4_KHR_EXT){', 'if(true){');
+    if (needTan) out = out.replace('if(G4_KHR_EXT){', 'if(true||G4_KHR_EXT){');
     if (needLocal || needVScalar) {
       out = out.replace('v.vCol,v.uv1,vec4f(0.0));}', `v.vCol,v.uv1,vec4f(0.0)${cullExtra});}`);
       if (needVScalar && isMesh) out = out.replace('return MeshVsOut(u_frame.viewProj', 'let g4_vs=0.0;return MeshVsOut(u_frame.viewProj');
@@ -284,8 +302,8 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   if (hSss) pbrInclude = pbrInclude.replace(/G4_SSS&&/g, 'true&&');
   if (hShC || hShR) {
     pbrInclude = `${pbrInclude}\nvar<private> g4_fShC:vec3f;var<private> g4_fShR:f32;var<private> g4_fShOn:bool;`
-      .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}}',
-        'let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}}if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
+      .replace('let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}',
+        'let ie=matExt[eB+13u];irK=ie.x;if(irK>0.001){irF=evalIrid(1.0,ie.y,nv,ie.w,F0);}}if(g4_fShOn){shC=g4_fShC;shR=clamp(g4_fShR,0.07,1.0);shM=max(shC.r,max(shC.g,shC.b));}')
       .replaceAll('G4_KHR_EXT&&bp.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&bp.shM>0.001')
       .replaceAll('G4_KHR_EXT&&q.shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&q.shM>0.001')
       .replaceAll('G4_KHR_EXT&&shM>0.001', '(G4_KHR_EXT||g4_fShOn)&&shM>0.001');
@@ -326,6 +344,10 @@ export function buildCustomFieldPbrWgsl(fieldWgsl, mode = 'mesh', opts = {}) {
   if (hSss) matMods.push('mt.absorptionSss.w=clamp(fo.sss,0.0,1.0);');
   if (hSpec) matMods.push('let spF0=clamp(0.04*max(fo.specular,0.0),0.0,0.99);let spS=sqrt(spF0);mt.metalClearcoat.w=(1.0+spS)/max(1.0-spS,1e-4);');
   if (hShC || hShR) matMods.push(`g4_fShOn=true;g4_fShC=${hShC ? 'max(fo.sheenColor,vec3f(0.0))' : 'vec3f(0.0)'};g4_fShR=${hShR ? 'clamp(fo.sheenRoughness,0.07,1.0)' : '0.5'};`);
+  if (hCcIor) matMods.push('g4_cc.w=clamp(fo.clearcoatIor,1.0,3.0);');
+  const tbnDecl = !worldNrm && (hNrm || hCcNrm) ? 'var fTbn=cotF(Ng,dx,dy,ux,uy);if(hasVT){fTbn=mat3x3f(vT,vB,Ng);}' : '';
+  const nrmCode = hNrm ? (worldNrm ? 'N=safeNormalize(fo.normal,Ng);' : 'let fN0=safeNormalize(fo.normal,vec3f(0.0,0.0,1.0));N=safeNormalize(fTbn*vec3f(fN0.xy*mt.texMapping.w,max(fN0.z,0.05)),Ng);') : '';
+  const ccNrmCode = hCcNrm ? (worldNrm ? 'g4_cc=vec4f(safeNormalize(fo.clearcoatNormal,Ng),g4_cc.w);' : 'let fCN0=safeNormalize(fo.clearcoatNormal,vec3f(0.0,0.0,1.0));g4_cc=vec4f(safeNormalize(fTbn*vec3f(fCN0.xy*mt.texMapping.w,max(fCN0.z,0.05)),Ng),g4_cc.w);') : '';
   return `${pbrInclude}${vsOutStruct}${g1}\n${extBindWgsl}${pre}${s}
 fn evalCfCore(i:MeshVsOut,ff:bool,isBlend:bool)->vec4f{
 let dx=dpdx(i.worldPos);let dy=dpdy(i.worldPos);let ux=dpdx(i.uv);let uy=dpdy(i.uv);var mt=materials[i.materialId];
@@ -335,12 +357,12 @@ var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
 ${fiDecl}
 ${uniSetup}
-var N=Ng;${hNrm ? 'var fTbn=cotF(Ng,dx,dy,ux,uy);if(hasVT){fTbn=mat3x3f(vT,vB,Ng);}let fN0=safeNormalize(fo.normal,vec3f(0.0,0.0,1.0));N=safeNormalize(fTbn*vec3f(fN0.xy*mt.texMapping.w,max(fN0.z,0.05)),Ng);' : ''}${bumpCode}
+var N=Ng;${tbnDecl}${nrmCode}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
 let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
-${matMods.join('')}
-let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
-let rg0=clamp(fo.roughness,0.03,0.98);let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},${hCcr ? 'clamp(fo.clearcoatRoughness,0.03,0.95)' : 'clamp(mt.metalClearcoat.z,0.03,0.95)'},ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
+${matMods.join('')}${ccNrmCode}
+let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${hTh ? 'vec4f(i.attr.xyz,clamp(fo.thickness,0.0,1.0))' : 'i.attr'},i.worldRad,i.materialId,i.pickId,i.instSeed);
+let rg0=clamp(fo.roughness,0.03,0.98);let cr0=${hCcr ? 'clamp(fo.clearcoatRoughness,0.02,0.95)' : 'clamp(mt.metalClearcoat.z,0.02,0.95)'};let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
 if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
@@ -525,7 +547,7 @@ let mt=clamp(m.metalClearcoat.x*select(select(1.0,mix(0.88,1.06,to.b),ht&&m.meta
 let cv=clamp(i.attr.y,0.05,1.0);let ao=clamp(mix(1.0,to.r,clamp(m.wearCavity.w,0.0,1.0))*mix(1.0,cv,clamp(m.wearCavity.y,0.0,1.0)),0.1,1.0);
 var em=m.emissiveStrength.rgb*m.emissiveStrength.w;if(useBvl){em+=al*(1.0-mt)*i.vCol.rgb*INV_PI;}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
-let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,m.metalClearcoat.y,clamp(m.metalClearcoat.z,0.03,0.95),ao,em,vT,vB,hasVT,vec3f(1.0,0.5,1.0));
+let cr0=clamp(m.metalClearcoat.z,0.02,0.95);let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,m.metalClearcoat.y,sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,em,vT,vB,hasVT,vec3f(1.0,0.5,1.0));
 return MrtOut(${vals});}
 @fragment fn fs_pbr_mrt(i:MeshVsOut,@builtin(front_facing)ff:bool)->MrtOut{return evalMrtCore(i,ff,false);}
 @fragment fn fs_pbr_mrt_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->MrtOut{return evalMrtCore(i,ff,true);}`;
@@ -720,6 +742,10 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     hasAnalyticalHeightGrad: graph.hasAnalyticalHeightGrad,
     heightGradFn: graph.heightGradFn,
     displacementSpace: graph.vertexCompiled?.displacementSpace,
+    hasThickness: graph.hasThickness,
+    hasClearcoatIor: graph.hasClearcoatIor,
+    hasClearcoatNormal: graph.hasClearcoatNormal,
+    normalSpace: graph.normalSpace,
     extTextures,
     lightExtActive,
     sunVisActive,

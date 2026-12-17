@@ -118,6 +118,8 @@ export interface BuildMeshletDagOptions {
   coneWeight?: number;
   /** Vertex-attribute QEM weight (default 0.5). */
   attrWeight?: number;
+  /** Target fraction of triangles removed per LOD step (`0.25..0.75`, default `0.5`). */
+  targetReduction?: number;
   /** Use the pure-JS fallback even when `meshlet.wasm` is loaded. */
   forceJs?: boolean;
 }

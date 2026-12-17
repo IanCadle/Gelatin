@@ -488,6 +488,7 @@ struct MeshletState {
     descriptors: Vec<u32>,
     bvh_nodes: Vec<u32>,
     header: [f32; 16],
+    target_reduction: f32,
     pools: ClusterPools,
     scratch: GlobalScratch,
 }
@@ -507,6 +508,7 @@ impl MeshletState {
             descriptors: Vec::new(),
             bvh_nodes: Vec::new(),
             header: [0.0; 16],
+            target_reduction: 0.5,
             pools: ClusterPools::new(),
             scratch: GlobalScratch::new(),
         }
@@ -514,6 +516,14 @@ impl MeshletState {
 }
 
 static STATE: WasmCell<MeshletState> = WasmCell::new(MeshletState::new());
+
+#[no_mangle]
+pub extern "C" fn set_target_reduction(ratio: f32) {
+    unsafe {
+        let r = if ratio.is_finite() { ratio.clamp(0.25, 0.75) } else { 0.5 };
+        STATE.get_mut().target_reduction = r;
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn reserve_positions(len: usize) -> *mut f32 {
@@ -1919,6 +1929,7 @@ fn simplify_group_simd(
     uvs: &[f32],
     attr_weight: f32,
     relax_open_borders: bool,
+    target_reduction: f32,
     sc: &mut GlobalScratch,
 ) -> f32 {
     sc.simp_out.clear();
@@ -1927,7 +1938,8 @@ fn simplify_group_simd(
         sc.simp_out.extend_from_slice(&sc.g_tris);
         return 0.0;
     }
-    let target_tris = ((t_cnt * 38) / 100).max(2);
+    let retain = (1.0_f32 - target_reduction.clamp(0.25, 0.75)).clamp(0.25, 0.75);
+    let target_tris = (((t_cnt as f32) * retain + 0.5) as usize).max(2).min(t_cnt.saturating_sub(1).max(2));
 
     let st = sc.next_stamp();
     sc.l2g.clear();
@@ -3088,7 +3100,7 @@ pub extern "C" fn build_meshlet_dag(
                 let group_sphere = merge_spheres(&sc.g_spheres);
                 let orig_tris = sc.g_tris.len();
 
-                let qem_err = simplify_group_simd(positions, normals, uvs, aw, relax_open, sc);
+                let qem_err = simplify_group_simd(positions, normals, uvs, aw, relax_open, st.target_reduction, sc);
                 let simp_len = sc.simp_out.len();
                 if simp_len < orig_tris {
                     level_reduced = true;

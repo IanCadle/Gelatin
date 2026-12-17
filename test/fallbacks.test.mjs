@@ -23,7 +23,7 @@ test('shader: a surface seen from close up, or scaled down to millimetres, keeps
   const step = 2 * Math.tan(25 * Math.PI / 180) * 0.1 / 1080; // metres between two pixels, 10 cm away on a 1080p screen
   assert.ok((step * step) ** 2 > smallest, 'ambient occlusion rebuilds the normal from two pixel steps');
   assert.ok((0.001 * 0.001) ** 2 > smallest, 'xNrm scales a normal by the product of two axis scales');
-  assert.ok((step * step) ** 2 > Number(PBR_SHADING_INCLUDE_WGSL.match(/fn cotF\([^}]*,([0-9.e-]+)\)\);return/)[1]), 'tangents for normal maps');
+  assert.ok((step * step) ** 2 > Number(PBR_SHADING_INCLUDE_WGSL.match(/fn cotF\([^}]*max\(t2,([0-9.e-]+)\)/)[1]), 'tangents for normal maps');
 });
 
 test('shader: contact shading starts at the surface itself, with no fixed offset', () => {
@@ -396,7 +396,7 @@ test('software: draws the same colours as WebGPU', () => {
   // Averages read back from the WebGPU backend for this scene, camera and size.
   const webgpu = {
     outdoor: { red: [192, 109, 101], gold: [142, 143, 125], coat: [102, 128, 174], unlit: [151, 174, 134], wax: [184, 167, 156], glass: [162, 169, 176] },
-    studio: { red: [216, 135, 123], gold: [165, 153, 129], coat: [146, 169, 207], unlit: [151, 174, 134], wax: [212, 196, 184], glass: [202, 206, 206] },
+    studio: { red: [216, 135, 123], gold: [165, 153, 129], coat: [144, 166, 204], unlit: [151, 174, 134], wax: [212, 196, 184], glass: [202, 206, 206] },
   };
   const balls = {
     red: { color: [0.7, 0.08, 0.05], roughness: 0.5 }, gold: { color: [1, 0.7, 0.3], metallic: 1, roughness: 0.25 },

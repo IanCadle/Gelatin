@@ -1419,7 +1419,7 @@ export function poissonScatterWasm(opts = {}) {
 // 4. Cluster LOD DAG Builder (`crates/gelatin-meshlet`, Phase 1.5 P-14 Crusher!)
 // ============================================================================
 
-const MESHLET_DAG_OPTS = /* @__PURE__ */ new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'forceJs', 'signal', 'timeoutMs', 'priority', 'pool']);
+const MESHLET_DAG_OPTS = /* @__PURE__ */ new Set(['maxVerts', 'maxTris', 'coneWeight', 'attrWeight', 'targetReduction', 'forceJs', 'signal', 'timeoutMs', 'priority', 'pool']);
 
 function extractMeshInputs(meshOrInputs, caller) {
   const src = meshOrInputs ?? {};
@@ -1447,10 +1447,11 @@ export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
   const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
+  const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
   const api = opts.forceJs ? null : loadedKernels.meshlet;
 
   if (!api) {
-    return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight });
+    return buildMeshletDagJs(positions, normals, uvs, indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction });
   }
 
   const vCount = (positions.length / 3) | 0;
@@ -1468,6 +1469,7 @@ export function buildMeshletDagWasm(meshOrInputs, opts = {}) {
   }
   stageU32(api, api.reserve_indices(iCount), indices, iCount);
 
+  api.set_target_reduction?.(targetReduction);
   const clusterCount = api.build_meshlet_dag(vCount, iCount, maxVerts, maxTris, coneWeight, attrWeight);
   if (!clusterCount) throw new RangeError('buildMeshletDagWasm: mesh produced 0 clusters');
 
@@ -1559,7 +1561,8 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
   const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
-  const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, forceJs: Boolean(opts.forceJs) };
+  const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
+  const buildOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction, forceJs: Boolean(opts.forceJs) };
 
   if (!opts.forceJs && !loadedKernels.meshlet) {
     await loadMeshletWasm().catch(() => {
@@ -1587,7 +1590,7 @@ export async function buildMeshletDagWorker(meshOrInputs, opts = {}) {
     if (uvCopy) xfer.push(uvCopy.buffer);
 
     const res = await workerPool.submit(
-      { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, maxVerts, maxTris, coneWeight, attrWeight },
+      { module: mod, positions: posCopy, normals: nrmCopy, uvs: uvCopy, indices: idxCopy, maxVerts, maxTris, coneWeight, attrWeight, targetReduction },
       {
         priority,
         signal,

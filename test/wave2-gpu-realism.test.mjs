@@ -291,7 +291,7 @@ test('4. GE-016 & GE-028: geometricAA: false & clearcoatMode: additive packing, 
   await settle(r, 2);
   assert.ok(PBR_MESH_WGSL.includes('(xF&16u)!=0u'), 'PBR_MESH_WGSL must gate geometric specular AA on bit 4 (16)');
   assert.ok(PBR_MESH_WGSL.includes('g4_m.x=f32((xF0&32u)==0u)'), 'PBR_MESH_WGSL must set g4_m.x from bit 5 (32)');
-  assert.ok(PBR_MESH_WGSL.includes('1.0-fc*g4_m.x') && PBR_MESH_WGSL.includes('let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF)'), 'direct & indirect clearcoat attenuation must scale by g4_m.x');
+  assert.ok(PBR_MESH_WGSL.includes('1.0-bp.cE*g4_m.x') && PBR_MESH_WGSL.includes('let ccF=bp.cE*g4_m.x;indRd*=(1.0-ccF)'), 'direct & indirect clearcoat attenuation must scale by g4_m.x');
   assert.deepStrictEqual(log.errors, [], 'geometricAA: false & clearcoatMode: additive must render with zero fake-GPU errors');
   r.dispose();
 });

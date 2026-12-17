@@ -3,6 +3,8 @@
 // r32float read strictly via unfilterable-float textureLoad, zero-copy external GPUBuffer support, deferred retirement & 0 leaks on destroy).
 import { clamp, entryTransform, mat4, normalizeLight, parseColorLinear, warnOnce } from '../core/index.mjs';
 import { COMMON_WGSL, PBR_GROUP0_BINDINGS_WGSL } from './shaders-core.mjs';
+import { computeStrandAbsorption } from './strand-math.mjs';
+export { computeStrandAbsorption };
 
 export const STRAND_UNIFORM_BYTES = 256; // 16 x vec4 (rootMat, prevRootMat, baseColor+melanin, absorption+ior, rough+tilt+dual, radii+flags, jitter+tip, domParams)
 export const MAX_DOM_LIGHTS = 4;         // Slot 0 = sun (-1), Slots 1..3 = up to 3 shadow-casting local lights
@@ -179,29 +181,7 @@ function fresnelDielectricCpu(cosThetaI, eta) {
   return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
-/** Convert linear RGB reflectance or melanin concentration to Chiang (2016) / d'Eon (2011) absorption sigma_a. */
-export function computeStrandAbsorption(params = {}) {
-  if (params.absorption && params.absorption.length >= 3) {
-    return [Math.max(0, Number(params.absorption[0]) || 0), Math.max(0, Number(params.absorption[1]) || 0), Math.max(0, Number(params.absorption[2]) || 0)];
-  }
-  if (params.melanin != null) {
-    const m = clamp(Number(params.melanin) || 0, 0, 1);
-    const r = clamp(Number(params.melaninRedness ?? 0.35), 0, 1);
-    const eu = [0.419, 0.697, 1.37], ph = [0.187, 0.4, 1.05];
-    const s = m * m * 8.0;
-    return [s * (eu[0] * (1 - r) + ph[0] * r), s * (eu[1] * (1 - r) + ph[1] * r), s * (eu[2] * (1 - r) + ph[2] * r)];
-  }
-  const bn = clamp(Number(params.azimuthalRoughness ?? params.betaN ?? 0.35), 0.05, 1.0);
-  const c = params.color != null || params.baseColor != null
-    ? parseColorLinear(params.color ?? params.baseColor, [0.18, 0.11, 0.06])
-    : [0.18, 0.11, 0.06];
-  const denom = 5.969 - 0.215 * bn + 2.532 * bn * bn - 10.73 * (bn ** 3) + 5.574 * (bn ** 4) + 0.245 * (bn ** 5);
-  return c.map((ch) => {
-    const cl = clamp(ch, 1e-4, 1.0);
-    const k = Math.log(cl) / Math.max(denom, 0.5);
-    return k * k;
-  });
-}
+// `computeStrandAbsorption` is imported & re-exported from `./strand-math.mjs` (tree-shakeable in `@gelatin/engine/gpu`).
 
 /**
  * Exact 1:1 CPU reference evaluator for the energy-conserving 3-lobe d'Eon/Chiang strand BSDF (R + TT + TRT).
@@ -300,7 +280,60 @@ const STRAND_UNIFORM_STRUCT = `struct StrandUniforms{
   radii:vec4f,       // x=defaultRadius, y=opacity, z=minPixelWidth, w=domDensity
   flags:vec4u,       // x=strideFloats(3|4), y=softTips(0|1), z=receiveShadow(0|1), w=seed
   extra:vec4f,       // x=jitterX, y=jitterY, z=tipFadeStart, w=isWboitPass(0|1)
+  pigment:vec4u,     // x=flags(1=sMel,2=sRed,4=sSeed,8=cvCol,16=cvMel,32=cvAlpha), y=strandCount, z=cvColOff, w=cvMelOff
+  pigExtra:vec4f,    // x=defaultRedness, yzw=reserved
 };`;
+
+// GPU compute pass binding strand roots to a deformed (preSkin outCur) or rigid target mesh surface (GE-131).
+// Uses 1 uniform + 4 storage buffers (<= 8 baseline WebGPU 1.0) reading 48 B/vert (pos at floats 0..2).
+export const STRAND_BIND_WGSL = `struct StrandBindUniforms{
+  counts:vec4u, // x=cvCount, y=relVertBase, z=vertCount, w=strandCount
+};
+struct StrandBindRoot{
+  tri:vec4u,  // x=v0, y=v1, z=v2 (local vertex indices), w=flags
+  bary:vec4f, // x=w0, y=w1, z=w2, w=0
+};
+struct StrandRestCv{
+  localPos:vec4f, // xyz=rest CV in root-local orthonormal (T,B,N) frame, w=radius
+  info:vec4u,     // x=strandIdx, yzw=0
+};
+@group(0)@binding(0)var<uniform>u_bind:StrandBindUniforms;
+@group(0)@binding(1)var<storage,read>srcVerts:array<f32>;
+@group(0)@binding(2)var<storage,read>bindRoots:array<StrandBindRoot>;
+@group(0)@binding(3)var<storage,read>restCvs:array<StrandRestCv>;
+@group(0)@binding(4)var<storage,read_write>outCur:array<f32>;
+fn sbNorm(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(d),d>1e-24);}
+fn sbReadPos(localIdx:u32)->vec3f{
+  let lim=max(u_bind.counts.z,1u)-1u;
+  let vi=u_bind.counts.y+min(localIdx,lim);
+  let b=vi*12u;
+  return vec3f(srcVerts[b],srcVerts[b+1u],srcVerts[b+2u]);
+}
+@compute @workgroup_size(64,1,1)
+fn cs_bind_strands(@builtin(global_invocation_id)gid:vec3u){
+  let ci=gid.x;
+  if(ci>=u_bind.counts.x){return;}
+  let cv=restCvs[ci];
+  let si=min(cv.info.x,max(u_bind.counts.w,1u)-1u);
+  let rt=bindRoots[si];
+  let p0=sbReadPos(rt.tri.x);
+  let p1=sbReadPos(rt.tri.y);
+  let p2=sbReadPos(rt.tri.z);
+  let rootP=p0*rt.bary.x+p1*rt.bary.y+p2*rt.bary.z;
+  let e1=p1-p0;
+  let e2=p2-p0;
+  let N=sbNorm(cross(e1,e2),vec3f(0.0,1.0,0.0));
+  let fbT=sbNorm(cross(select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(N.y)>0.94),N),vec3f(1.0,0.0,0.0));
+  let T=sbNorm(e1-N*dot(e1,N),fbT);
+  let B=cross(N,T);
+  let lp=cv.localPos.xyz;
+  let wp=rootP+T*lp.x+B*lp.y+N*lp.z;
+  let ob=ci*4u;
+  outCur[ob]=wp.x;
+  outCur[ob+1u]=wp.y;
+  outCur[ob+2u]=wp.z;
+  outCur[ob+3u]=cv.localPos.w;
+}`;
 
 const READ_CUR_CV = `fn readCurCv(idx:u32,stride:u32,defR:f32)->vec4f{
   let b=idx*stride;
@@ -433,6 +466,7 @@ struct DomAtlasUniforms{slots:array<DomSlot,4>,lightIds:vec4i};
 @group(1)@binding(4)var domOpacityTex:texture_2d_array<f32>;
 @group(1)@binding(5)var domDepthTex:texture_2d_array<f32>;
 @group(1)@binding(6)var domSampler:sampler;
+@group(1)@binding(7)var<storage,read>pigmentBuf:array<vec4f>;
 ${READ_CUR_CV}
 ${STRAND_BSDF_WGSL}
 ${STRAND_DOM_EVAL_LOCAL}
@@ -443,6 +477,8 @@ struct StrandVsOut{
   @location(2)cylNorm:vec3f,
   @location(3)uvCov:vec4f, // x=u[-1..1], y=v[0..1], z=coverage, w=strandSeed
   @location(4)@interpolate(flat)strandId:u32,
+  @location(5)pigment:vec4f, // rgb=cvColor linear tint, w=melanin(<0 unset, >=0 override)
+  @location(6)pigMeta:vec2f, // x=redness, y=cvAlpha
 };
 fn strandHash(v:u32)->u32{
   var x=v*747796405u+2891336453u;
@@ -501,9 +537,30 @@ fn strandSunSh(wp:vec3f,N:vec3f)->f32{
   let wpPhys=wp+side*(sideS*r);
   let front=safeNormalize(cross(T,side),V);
   let cylN=safeNormalize(side*sideS+front*0.65,V);
-  let strandKey=(seg.w+1u)^(u_strand.flags.w*2654435761u);
-  let sid=f32(strandKey&1023u)*(1.0/1023.0);
-  return StrandVsOut(clipPos,wpPhys,T,cylN,vec4f(sideS,vParam,cov,sid),strandKey);
+  let cvIdx=select(seg.x,seg.y,endB);
+  let pf=u_strand.pigment.x;
+  let pLen=arrayLength(&pigmentBuf);
+  var strandKey=(seg.w+1u)^(u_strand.flags.w*2654435761u);
+  var sid=f32(strandKey&1023u)*(1.0/1023.0);
+  var melOut=-1.0;
+  var redOut=u_strand.pigExtra.x;
+  if((pf&7u)!=0u&&seg.w<u_strand.pigment.y&&seg.w<pLen){
+    let sp=pigmentBuf[seg.w];
+    if((pf&1u)!=0u){melOut=clamp(sp.x,0.0,1.0);}
+    if((pf&2u)!=0u){redOut=clamp(sp.y,0.0,1.0);}
+    if((pf&4u)!=0u){sid=clamp(sp.z,0.0,1.0);strandKey=bitcast<u32>(sp.w)^(u_strand.flags.w*2654435761u);}
+  }
+  var cvRgb=vec3f(1.0);
+  var cvA=1.0;
+  if((pf&8u)!=0u){
+    let ci=u_strand.pigment.z+cvIdx;
+    if(ci<pLen){let cc=pigmentBuf[ci];cvRgb=max(cc.rgb,vec3f(0.0));if((pf&32u)!=0u){cvA=clamp(cc.a,0.0,1.0);}}
+  }
+  if((pf&16u)!=0u){
+    let mi=u_strand.pigment.w+(cvIdx>>2u);
+    if(mi<pLen){melOut=clamp(pigmentBuf[mi][cvIdx&3u],0.0,1.0);}
+  }
+  return StrandVsOut(clipPos,wpPhys,T,cylN,vec4f(sideS,vParam,cov,sid),strandKey,vec4f(cvRgb,melOut),vec2f(redOut,cvA));
 }
 fn shadeStrand(i:StrandVsOut)->vec3f{
   let wp=i.worldPos;
@@ -511,9 +568,25 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   let N=safeNormalize(i.cylNorm,vec3f(0.0,1.0,0.0));
   let V=safeNormalize(u_frame.camPosTime.xyz-wp,vec3f(0.0,0.0,1.0));
   let vVar=(i.uvCov.w-0.5)*2.0*u_strand.baseColor.w;
-  let sigA=max(u_strand.absorption.rgb*exp(vVar*1.5),vec3f(0.0));
-  let bm=clamp(u_strand.bsdfParams.x+vVar*0.08,0.05,1.0);
   let bn=clamp(u_strand.bsdfParams.y,0.05,1.0);
+  let pf=u_strand.pigment.x;
+  var baseSig=u_strand.absorption.rgb;
+  let hasMel=i.pigment.w>=0.0;
+  if(hasMel){
+    let pm=clamp(i.pigment.w,0.0,1.0);
+    let pr=clamp(i.pigMeta.x,0.0,1.0);
+    baseSig=(pm*pm*8.0)*mix(vec3f(0.419,0.697,1.37),vec3f(0.187,0.4,1.05),pr);
+  }
+  if((pf&8u)!=0u){
+    let c=clamp(i.pigment.rgb,vec3f(1e-4),vec3f(1.0));
+    let bn2=bn*bn;let bn3=bn2*bn;let bn4=bn2*bn2;
+    let dn=max(5.969-0.215*bn+2.532*bn2-10.73*bn3+5.574*bn4+0.245*bn4*bn,0.5);
+    let k=log(c)/dn;
+    let dyeSig=k*k;
+    baseSig=select(dyeSig,baseSig+dyeSig,hasMel);
+  }
+  let sigA=max(baseSig*exp(vVar*1.5),vec3f(0.0));
+  let bm=clamp(u_strand.bsdfParams.x+vVar*0.08,0.05,1.0);
   let tilt=u_strand.bsdfParams.z;
   let ior=max(u_strand.absorption.w,1.01);
   let dualK=clamp(u_strand.bsdfParams.w,0.0,1.0);
@@ -593,7 +666,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   let soft=u_strand.flags.y!=0u;
   if(soft&&i.uvCov.y>=tipStart){discard;}
-  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  let a=clamp(i.uvCov.z*u_strand.radii.y*i.pigMeta.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
   let temporal=u_strand.extra.w>0.5||u_frame.postParams.y>0.001;
   let th=strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,temporal),i.strandId);
   if(a<=0.002||a<th){discard;}
@@ -602,7 +675,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
 @fragment fn fs_strand_opaque_a2c(i:StrandVsOut)->@location(0)vec4f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
-  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  let a=clamp(i.uvCov.z*u_strand.radii.y*i.pigMeta.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
   if(a<=0.002){discard;}
   let temporal=u_strand.extra.w>0.5||u_frame.postParams.y>0.001;
   let d=(strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,temporal),i.strandId)-0.5)*0.25;
@@ -611,7 +684,7 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
 @fragment fn fs_strand_blend(i:StrandVsOut)->@location(0)vec4f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
-  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  let a=clamp(i.uvCov.z*u_strand.radii.y*i.pigMeta.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
   if(a<=0.002){discard;}
   return vec4f(shadeStrand(i),a);
 }
@@ -621,7 +694,7 @@ struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
   if(i.uvCov.y<tipStart){discard;}
   let tipFade=1.0-smoothstep(tipStart,1.0,i.uvCov.y);
   let edgeFade=1.0-smoothstep(0.55,1.0,abs(i.uvCov.x));
-  let a=clamp(i.uvCov.z*u_strand.radii.y*tipFade*edgeFade,0.0,1.0);
+  let a=clamp(i.uvCov.z*u_strand.radii.y*i.pigMeta.y*tipFade*edgeFade,0.0,1.0);
   if(a<=0.002){discard;}
   let col=shadeStrand(i);
   let lz=rzLin(i.clip.z,u_frame.camRightNear.w,u_frame.camUpFar.w);
@@ -809,6 +882,154 @@ function packCvArray(positions, radii, offsets, defaultRadius, rootRadius, tipRa
   return { data: out, totalCvs, bounds: { center: [cx, cy, cz], radius: rad } };
 }
 
+function packPigmentData(e, strandCount, totalCvs) {
+  const hasSMel = Boolean(e.strandMelanin?.length);
+  const hasSRed = Boolean(e.strandRedness?.length);
+  const hasSSeed = Boolean(e.strandSeed?.length);
+  const hasCvCol = Boolean(e.cvColors?.length >= Math.max(1, totalCvs) * 3);
+  const hasCvMel = Boolean(e.cvMelanin?.length);
+  if (!hasSMel && !hasSRed && !hasSSeed && !hasCvCol && !hasCvMel) {
+    return { flags: 0, strandLen: 0, cvColOff: 0, cvMelOff: 0, data: null };
+  }
+  const hasCvAlpha = hasCvCol && e.cvColors.length >= totalCvs * 4;
+  const flags = (hasSMel ? 1 : 0) | (hasSRed ? 2 : 0) | (hasSSeed ? 4 : 0) | (hasCvCol ? 8 : 0) | (hasCvMel ? 16 : 0) | (hasCvAlpha ? 32 : 0);
+  const strandLen = (flags & 7) !== 0 ? Math.max(1, strandCount) : 0;
+  const cvColOff = strandLen;
+  const cvColLen = hasCvCol ? Math.max(1, totalCvs) : 0;
+  const cvMelOff = cvColOff + cvColLen;
+  const cvMelVecs = hasCvMel ? Math.max(1, Math.ceil(totalCvs / 4)) : 0;
+  const totalVecs = Math.max(1, cvMelOff + cvMelVecs);
+  const ab = new ArrayBuffer(totalVecs * 16);
+  const f32 = new Float32Array(ab);
+  const u32 = new Uint32Array(ab);
+  const defRed = clamp(Number(e.melaninRedness ?? 0.35), 0, 1);
+  if (strandLen > 0) {
+    const isU32Seed = e.strandSeed instanceof Uint32Array || e.strandSeed instanceof Int32Array || e.strandSeed instanceof Uint16Array;
+    for (let s = 0; s < strandCount; s++) {
+      const o = s * 4;
+      f32[o] = hasSMel ? clamp(Number(e.strandMelanin[s] ?? 0.5) || 0, 0, 1) : -1;
+      f32[o + 1] = hasSRed ? clamp(Number(e.strandRedness[s] ?? defRed) || 0, 0, 1) : defRed;
+      if (hasSSeed) {
+        const raw = Number(e.strandSeed[s] ?? s) || 0;
+        const asInt = isU32Seed || raw > 1.0001 || raw < 0;
+        const seedU = asInt ? (Math.floor(Math.abs(raw)) >>> 0) : (Math.round(clamp(raw, 0, 1) * 16777215) >>> 0);
+        f32[o + 2] = asInt ? ((seedU & 1023) / 1023) : clamp(raw, 0, 1);
+        u32[o + 3] = seedU;
+      } else {
+        f32[o + 2] = 0;
+        u32[o + 3] = s + 1;
+      }
+    }
+  }
+  if (hasCvCol) {
+    const ch = hasCvAlpha ? 4 : 3;
+    const src = e.cvColors;
+    for (let i = 0; i < totalCvs; i++) {
+      const o = (cvColOff + i) * 4, k = i * ch;
+      f32[o] = Math.max(0, Number(src[k]) || 0);
+      f32[o + 1] = Math.max(0, Number(src[k + 1]) || 0);
+      f32[o + 2] = Math.max(0, Number(src[k + 2]) || 0);
+      f32[o + 3] = hasCvAlpha ? clamp(Number(src[k + 3] ?? 1), 0, 1) : 1;
+    }
+  }
+  if (hasCvMel) {
+    const src = e.cvMelanin;
+    for (let i = 0; i < totalCvs; i++) {
+      f32[cvMelOff * 4 + i] = clamp(Number(src[i] ?? 0.5) || 0, 0, 1);
+    }
+  }
+  return { flags, strandLen, cvColOff, cvMelOff, data: f32 };
+}
+
+function sbNorm3(x, y, z, fx, fy, fz) {
+  const l2 = x * x + y * y + z * z;
+  if (l2 > 1e-24) { const inv = 1 / Math.sqrt(l2); return [x * inv, y * inv, z * inv]; }
+  return [fx, fy, fz];
+}
+
+function evalTriFrameCpu(p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, w0, w1, w2, fbN = null, fbT = null) {
+  const rx = p0x * w0 + p1x * w1 + p2x * w2;
+  const ry = p0y * w0 + p1y * w1 + p2y * w2;
+  const rz = p0z * w0 + p1z * w1 + p2z * w2;
+  const e1x = p1x - p0x, e1y = p1y - p0y, e1z = p1z - p0z;
+  const e2x = p2x - p0x, e2y = p2y - p0y, e2z = p2z - p0z;
+  const cx = e1y * e2z - e1z * e2y, cy = e1z * e2x - e1x * e2z, cz = e1x * e2y - e1y * e2x;
+  const [nx, ny, nz] = sbNorm3(cx, cy, cz, fbN?.[0] ?? 0, fbN?.[1] ?? 1, fbN?.[2] ?? 0);
+  const ux = Math.abs(ny) > 0.94 ? 1 : 0, uy = Math.abs(ny) > 0.94 ? 0 : 1, uz = 0;
+  const ftx = uy * nz - uz * ny, fty = uz * nx - ux * nz, ftz = ux * ny - uy * nx;
+  const [ft0, ft1, ft2] = sbNorm3(ftx, fty, ftz, fbT?.[0] ?? 1, fbT?.[1] ?? 0, fbT?.[2] ?? 0);
+  const d = e1x * nx + e1y * ny + e1z * nz;
+  const [tx, ty, tz] = sbNorm3(e1x - nx * d, e1y - ny * d, e1z - nz * d, ft0, ft1, ft2);
+  const bx = ny * tz - nz * ty, by = nz * tx - nx * tz, bz = nx * ty - ny * tx;
+  return { root: [rx, ry, rz], T: [tx, ty, tz], B: [bx, by, bz], N: [nx, ny, nz] };
+}
+
+/** Build rest-pose surface-binding GPU tables (`bindRoots` + root-local `restCvs`) once per bound strand set (GE-131). */
+export function buildSurfaceBindingData(binding, restCvData, offsets, targetMesh = null) {
+  const strandCount = Math.max(0, (offsets?.length ?? 1) - 1);
+  const totalCvs = Math.floor((restCvData?.length ?? 0) / 4);
+  if (!binding || strandCount <= 0 || totalCvs <= 0) return null;
+  const pos = binding.restPositions ?? targetMesh?.source?.positions ?? targetMesh?.positions;
+  if (!pos || pos.length < 9) return null;
+  const idx = targetMesh?.source?.indices ?? targetMesh?.indices ?? null;
+  const vCount = Math.floor(pos.length / 3);
+  const triCount = idx ? Math.floor(idx.length / 3) : Math.floor(vCount / 3);
+  if (triCount <= 0) return null;
+  const tris = binding.triangleIndices ?? [];
+  const barys = binding.barycentrics ?? [];
+  const bary3 = barys.length >= strandCount * 3;
+  const restN = binding.restNormals ?? targetMesh?.source?.normals ?? null;
+  const restT = binding.restTangents ?? targetMesh?.source?.tangents ?? null;
+
+  const rootsAb = new ArrayBuffer(Math.max(1, strandCount) * 32);
+  const rootsU = new Uint32Array(rootsAb);
+  const rootsF = new Float32Array(rootsAb);
+  const cvsAb = new ArrayBuffer(Math.max(1, totalCvs) * 32);
+  const cvsF = new Float32Array(cvsAb);
+  const cvsU = new Uint32Array(cvsAb);
+
+  for (let s = 0; s < strandCount; s++) {
+    const tIdx = clamp((tris[s] ?? 0) | 0, 0, triCount - 1);
+    const v0 = clamp((idx ? idx[tIdx * 3] : tIdx * 3) | 0, 0, vCount - 1);
+    const v1 = clamp((idx ? idx[tIdx * 3 + 1] : tIdx * 3 + 1) | 0, 0, vCount - 1);
+    const v2 = clamp((idx ? idx[tIdx * 3 + 2] : tIdx * 3 + 2) | 0, 0, vCount - 1);
+    let w0, w1, w2;
+    if (bary3) {
+      w0 = Number(barys[s * 3] ?? 1); w1 = Number(barys[s * 3 + 1] ?? 0); w2 = Number(barys[s * 3 + 2] ?? 0);
+      const sum = w0 + w1 + w2;
+      if (Math.abs(sum) > 1e-6) { w0 /= sum; w1 /= sum; w2 /= sum; } else { w0 = 1; w1 = 0; w2 = 0; }
+    } else {
+      const u = Number(barys[s * 2] ?? 0), v = Number(barys[s * 2 + 1] ?? 0);
+      w0 = 1 - u - v; w1 = u; w2 = v;
+    }
+    const ro = s * 8;
+    rootsU[ro] = v0; rootsU[ro + 1] = v1; rootsU[ro + 2] = v2; rootsU[ro + 3] = 0;
+    rootsF[ro + 4] = w0; rootsF[ro + 5] = w1; rootsF[ro + 6] = w2; rootsF[ro + 7] = 0;
+
+    const fbN = restN?.length >= (v0 + 1) * 3 ? [restN[v0 * 3], restN[v0 * 3 + 1], restN[v0 * 3 + 2]] : null;
+    const fbT = restT?.length >= (v0 + 1) * 4 ? [restT[v0 * 4], restT[v0 * 4 + 1], restT[v0 * 4 + 2]] : null;
+    const fr = evalTriFrameCpu(
+      pos[v0 * 3], pos[v0 * 3 + 1], pos[v0 * 3 + 2],
+      pos[v1 * 3], pos[v1 * 3 + 1], pos[v1 * 3 + 2],
+      pos[v2 * 3], pos[v2 * 3 + 1], pos[v2 * 3 + 2],
+      w0, w1, w2, fbN, fbT,
+    );
+    const a = offsets[s] | 0, b = Math.min(totalCvs, offsets[s + 1] | 0);
+    for (let ci = a; ci < b; ci++) {
+      const dx = restCvData[ci * 4] - fr.root[0];
+      const dy = restCvData[ci * 4 + 1] - fr.root[1];
+      const dz = restCvData[ci * 4 + 2] - fr.root[2];
+      const co = ci * 8;
+      cvsF[co] = dx * fr.T[0] + dy * fr.T[1] + dz * fr.T[2];
+      cvsF[co + 1] = dx * fr.B[0] + dy * fr.B[1] + dz * fr.B[2];
+      cvsF[co + 2] = dx * fr.N[0] + dy * fr.N[1] + dz * fr.N[2];
+      cvsF[co + 3] = restCvData[ci * 4 + 3];
+      cvsU[co + 4] = s; cvsU[co + 5] = cvsU[co + 6] = cvsU[co + 7] = 0;
+    }
+  }
+  return { rootsAb, cvsAb, strandCount, totalCvs };
+}
+
 function mulMat4(a, b, out) {
   for (let c = 0; c < 4; c++) {
     const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
@@ -897,6 +1118,11 @@ export class StrandSystem {
     this.opaqueDraws = 0;
     this.wboitDraws = 0;
     this.motionDraws = 0;
+    this.surfaceBindDispatches = 0;
+    this._bindBgl = null;
+    this._bindPipe = null;
+    this._dummyPigmentBuf = device.createBuffer({ label: 'strand-pigment-dummy', size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(this._dummyPigmentBuf, 0, new Float32Array([0, 0, 0, 0]));
 
     const V = GPUShaderStage.VERTEX, F = GPUShaderStage.FRAGMENT, VF = V | F;
     this.domSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
@@ -923,6 +1149,7 @@ export class StrandSystem {
         { binding: 4, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } },
         { binding: 5, visibility: F, texture: { sampleType: 'unfilterable-float', viewDimension: '2d-array' } },
         { binding: 6, visibility: F, sampler: { type: 'filtering' } },
+        { binding: 7, visibility: V, buffer: { type: 'read-only-storage' } },
       ],
     });
     this.domDepthBgl = device.createBindGroupLayout({
@@ -1098,6 +1325,7 @@ export class StrandSystem {
         { binding: 4, resource: this.domOpacityView },
         { binding: 5, resource: this.domDepthView },
         { binding: 6, resource: this.domSampler },
+        { binding: 7, resource: { buffer: e.pigmentBuf ?? this._dummyPigmentBuf } },
       ],
     });
     e.domDepthBg = this.device.createBindGroup({
@@ -1140,7 +1368,7 @@ export class StrandSystem {
     if (patch.receiveShadow !== undefined) e.receiveShadow = patch.receiveShadow !== false;
     if (patch.softTips !== undefined) e.softTips = Boolean(patch.softTips);
     if (patch.tipFadeStart !== undefined) e.tipFadeStart = clamp(Number(patch.tipFadeStart) || 0.78, 0.05, 0.99);
-    if (patch.minPixelWidth !== undefined) e.minPixelWidth = Math.max(1.0, Number(patch.minPixelWidth) || 1.25);
+    if (patch.minPixelWidth !== undefined) e.minPixelWidth = Math.max(2.0, Number(patch.minPixelWidth) || 2.0);
     if (patch.opacity !== undefined) e.opacity = clamp(Number(patch.opacity), 0, 1);
     if (patch.domDensity !== undefined) e.domDensity = Math.max(0, Number(patch.domDensity) || 1.0);
     if (patch.roughness !== undefined || patch.betaM !== undefined) e.betaM = clamp(Number(patch.roughness ?? patch.betaM), 0.05, 1.0);
@@ -1170,12 +1398,161 @@ export class StrandSystem {
     if (patch.transform !== undefined || patch.pos !== undefined || patch.rot !== undefined || patch.scale !== undefined || patch.matrix !== undefined) {
       e.localMat.set(entryTransform(patch.transform ? { transform: patch.transform } : patch, `strands "${e.id}"`).matrix);
     }
+    if (patch.strandMelanin !== undefined) { e.strandMelanin = patch.strandMelanin; e.pigmentDirty = true; }
+    if (patch.strandRedness !== undefined) { e.strandRedness = patch.strandRedness; e.pigmentDirty = true; }
+    if (patch.strandSeed !== undefined) { e.strandSeed = patch.strandSeed; e.pigmentDirty = true; }
+    if (patch.cvColors !== undefined) { e.cvColors = patch.cvColors; e.pigmentDirty = true; }
+    if (patch.cvMelanin !== undefined) { e.cvMelanin = patch.cvMelanin; e.pigmentDirty = true; }
+    if (patch.surfaceBinding !== undefined) {
+      e.surfaceBinding = patch.surfaceBinding || null;
+      e.bindDirty = true;
+      e.bindHistoryValid = false;
+    }
     if (patch.bounds?.center && Number.isFinite(patch.bounds.radius)) {
       e.bounds = { center: [patch.bounds.center[0], patch.bounds.center[1], patch.bounds.center[2]], radius: Math.max(0.05, Number(patch.bounds.radius)) };
     }
   }
 
-  addStrands(id, desc = {}) {
+  _syncPigmentBuffer(e) {
+    const packed = packPigmentData(e, e.strandCount, e.totalCvs);
+    e.pigFlags = packed.flags;
+    e.pigStrandLen = packed.strandLen;
+    e.pigCvColOff = packed.cvColOff;
+    e.pigCvMelOff = packed.cvMelOff;
+    if (!packed.data) {
+      if (e.pigmentBuf) { this._retire(e.pigmentBuf); e.pigmentBuf = null; e.bgDirty = true; }
+      e.pigmentDirty = false;
+      return;
+    }
+    if (e.pigmentBuf && e.pigmentBuf.size === packed.data.byteLength) {
+      this.device.queue.writeBuffer(e.pigmentBuf, 0, packed.data);
+    } else {
+      this._retire(e.pigmentBuf);
+      e.pigmentBuf = this.device.createBuffer({ label: `strand-pigment:${e.id}`, size: packed.data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(e.pigmentBuf, 0, packed.data);
+      e.bgDirty = true;
+    }
+    e.pigmentDirty = false;
+  }
+
+  _ensureBindPipe() {
+    if (this._bindPipe) return this._bindPipe;
+    const C = GPUShaderStage.COMPUTE;
+    this._bindBgl = this.device.createBindGroupLayout({
+      label: 'strand-bind-bgl',
+      entries: [
+        { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: C, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: C, buffer: { type: 'storage' } },
+      ],
+    });
+    this._bindPipe = this.device.createComputePipeline({
+      label: 'strand-bind-pipe',
+      layout: this.device.createPipelineLayout({ bindGroupLayouts: [this._bindBgl] }),
+      compute: { module: this.device.createShaderModule({ label: 'strand-bind-wgsl', code: STRAND_BIND_WGSL }), entryPoint: 'cs_bind_strands' },
+    });
+    return this._bindPipe;
+  }
+
+  _ensureSurfaceBindingGpu(e, world = null) {
+    if (!e.surfaceBinding) {
+      for (const k of ['bindUniBuf', 'bindRootsBuf', 'restCvsBuf']) { if (e[k]) { this._retire(e[k]); e[k] = null; } }
+      e.bindDirty = false; e._bindMeshId = null; e._bindBgCache = null;
+      return false;
+    }
+    const rec = world?.records?.byId?.get?.(String(e.surfaceBinding.targetId)) ?? world?.records?.find?.(e.surfaceBinding.targetId) ?? null;
+    const targetMesh = rec?.mesh ?? null;
+    const meshKey = targetMesh ? `${targetMesh.id ?? ''}:${targetMesh.vertices ?? 0}` : 'inline';
+    if (!e.bindDirty && e.bindRootsBuf && e.restCvsBuf && e._bindMeshId === meshKey) return true;
+    if (!e.restCvData || !e.offsets) return false;
+    const built = buildSurfaceBindingData(e.surfaceBinding, e.restCvData, e.offsets, targetMesh);
+    if (!built) return false;
+    const d = this.device, ST = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    this._retire(e.bindRootsBuf);
+    this._retire(e.restCvsBuf);
+    e.bindRootsBuf = d.createBuffer({ label: `strand-bind-roots:${e.id}`, size: built.rootsAb.byteLength, usage: ST });
+    e.restCvsBuf = d.createBuffer({ label: `strand-bind-rest:${e.id}`, size: built.cvsAb.byteLength, usage: ST });
+    e.bindUniBuf ??= d.createBuffer({ label: `strand-bind-uni:${e.id}`, size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(e.bindRootsBuf, 0, built.rootsAb);
+    d.queue.writeBuffer(e.restCvsBuf, 0, built.cvsAb);
+    e._bindMeshId = meshKey;
+    e._bindBgCache = null;
+    e.bindDirty = false;
+    return true;
+  }
+
+  /** Dispatch GPU compute binding (`cs_bind_strands`) after preSkin / before strand DOM & opaque passes (GE-131). */
+  dispatchSurfaceBinding(enc, r) {
+    if (this.disposed || !this.entries.size || !r?._world) return 0;
+    const w = r._world;
+    const active = [];
+    for (const e of this.entries.values()) {
+      if (!e.visible || e.segCount <= 0 || !e.surfaceBinding || e.externalCurBuf || !e.curBuf || !e.prevBuf) continue;
+      if (!this._ensureSurfaceBindingGpu(e, w)) continue;
+      const rec = w.records?.byId?.get?.(String(e.surfaceBinding.targetId)) ?? w.records?.find?.(e.surfaceBinding.targetId) ?? null;
+      const slot = r._preSkinActive ? r._preSkin?.getSlot?.(rec ?? e.surfaceBinding.targetId) : null;
+      let srcBuf = null, vertBase = 0, vertCount = 0;
+      if (slot?.buffer && slot.count > 0) {
+        srcBuf = slot.buffer; vertBase = slot.offset; vertCount = slot.count;
+      } else if (rec?.mesh && w.vertexBuffer && rec.mesh.vertices > 0) {
+        srcBuf = w.vertexBuffer; vertBase = rec.mesh.baseVertex; vertCount = rec.mesh.vertices;
+      }
+      if (!srcBuf || vertCount <= 0) continue;
+      // Ping-pong curBuf <-> prevBuf once history is valid so TAAU motion vectors track exact per-CV deformation.
+      if (e.bindHistoryValid && !e.needsPrevSync) {
+        const tmp = e.prevBuf; e.prevBuf = e.curBuf; e.curBuf = tmp;
+        e.bgDirty = true;
+      }
+      const maxBind = this.device.limits?.maxStorageBufferBindingSize ?? 134217728;
+      // 48 B/vert; lcm(256, 48) = 768 B = 16 verts -> guarantees 256-byte aligned storage offset!
+      const blkStart = Math.floor(vertBase / 16) * 16;
+      const byteOff = blkStart * 48;
+      const relBase = vertBase - blkStart;
+      const bindSize = Math.min(srcBuf.size - byteOff, Math.min(maxBind, Math.max(48, (relBase + vertCount) * 48)));
+      const u = e._bindUniU ?? (e._bindUniU = new Uint32Array(4));
+      u[0] = e.totalCvs; u[1] = relBase; u[2] = vertCount; u[3] = e.strandCount;
+      this.device.queue.writeBuffer(e.bindUniBuf, 0, u);
+      active.push({ e, srcBuf, byteOff, bindSize });
+    }
+    if (!active.length) return 0;
+    const pipe = this._ensureBindPipe();
+    const pass = enc.beginComputePass({ label: 'strand-surface-bind' });
+    pass.setPipeline(pipe);
+    for (let i = 0; i < active.length; i++) {
+      const { e, srcBuf, byteOff, bindSize } = active[i];
+      const bg = this.device.createBindGroup({
+        label: `strand-bind-bg:${e.id}`,
+        layout: this._bindBgl,
+        entries: [
+          { binding: 0, resource: { buffer: e.bindUniBuf } },
+          { binding: 1, resource: { buffer: srcBuf, offset: byteOff, size: bindSize } },
+          { binding: 2, resource: { buffer: e.bindRootsBuf } },
+          { binding: 3, resource: { buffer: e.restCvsBuf } },
+          { binding: 4, resource: { buffer: e.curBuf } },
+        ],
+      });
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(Math.ceil(e.totalCvs / 64), 1, 1);
+    }
+    pass.end();
+    for (let i = 0; i < active.length; i++) {
+      const { e } = active[i];
+      if (!e.bindHistoryValid || e.needsPrevSync) {
+        enc.copyBufferToBuffer(e.curBuf, 0, e.prevBuf, 0, Math.min(e.curBuf.size, e.prevBuf.size));
+        e.bindHistoryValid = true;
+        e.needsPrevSync = false;
+      }
+      e.updatedThisFrame = true;
+      e.prevDirty = false;
+      if (e.bgDirty) this._rebuildEntryBindGroups(e);
+    }
+    this.surfaceBindDispatches += active.length;
+    return active.length;
+  }
+
+  addStrands(id, desc = {}, world = null) {
     if (this.disposed) return null;
     const key = String(id ?? `strands_${this.entries.size}`);
     if (this.entries.has(key)) this.removeStrands(key);
@@ -1190,7 +1567,7 @@ export class StrandSystem {
       receiveShadow: desc.receiveShadow !== false,
       softTips: Boolean(desc.softTips),
       tipFadeStart: clamp(Number(desc.tipFadeStart ?? 0.78), 0.05, 0.99),
-      minPixelWidth: Math.max(1.0, Number(desc.minPixelWidth ?? 1.25)),
+      minPixelWidth: Math.max(2.0, Number(desc.minPixelWidth ?? 2.0)),
       opacity: clamp(Number(desc.opacity ?? 1.0), 0, 1),
       domDensity: Math.max(0, Number(desc.domDensity ?? 1.0)),
       betaM: clamp(Number(desc.roughness ?? desc.betaM ?? 0.28), 0.05, 1.0),
@@ -1212,6 +1589,21 @@ export class StrandSystem {
       seed: (desc.seed ?? this.entries.size + 1) >>> 0,
       rootSkinId: desc.rootSkinId ?? null,
       rootJointIndex: Math.max(0, (desc.rootJointIndex ?? 0) | 0),
+      surfaceBinding: desc.surfaceBinding ?? null,
+      bindDirty: Boolean(desc.surfaceBinding),
+      bindHistoryValid: false,
+      _bindMeshId: null,
+      _bindUniU: null,
+      bindUniBuf: null, bindRootsBuf: null, restCvsBuf: null,
+      restCvData: null,
+      strandMelanin: desc.strandMelanin ?? null,
+      strandRedness: desc.strandRedness ?? null,
+      strandSeed: desc.strandSeed ?? null,
+      cvColors: desc.cvColors ?? null,
+      cvMelanin: desc.cvMelanin ?? null,
+      pigmentDirty: true,
+      pigmentBuf: null,
+      pigFlags: 0, pigStrandLen: 0, pigCvColOff: 0, pigCvMelOff: 0,
       localMat: new Float32Array(entryTransform(desc.transform ? { transform: desc.transform } : desc, `strands "${key}"`).matrix),
       rootMat: new Float32Array(16),
       prevRootMat: new Float32Array(16),
@@ -1253,6 +1645,7 @@ export class StrandSystem {
       const { segs, segCount, strandCount } = buildSegments(offs);
       const packed = packCvArray(pos, desc.curveRadii, offs, e.defaultRadius, desc.rootRadius, desc.tipRadius);
       e.totalCvs = packed.totalCvs; e.offsets = offs; e.segCount = segCount; e.strandCount = strandCount;
+      if (e.surfaceBinding) e.restCvData = packed.data;
       if (!desc.bounds?.center) e.bounds = packed.bounds;
       e.curBuf = d.createBuffer({ label: `strand-cur:${key}`, size: packed.data.byteLength, usage: STORAGE });
       e.prevBuf = d.createBuffer({ label: `strand-prev:${key}`, size: packed.data.byteLength, usage: STORAGE });
@@ -1267,6 +1660,8 @@ export class StrandSystem {
       d.queue.writeBuffer(e.segBuf, 0, segs);
     }
 
+    this._syncPigmentBuffer(e);
+    if (e.surfaceBinding) this._ensureSurfaceBindingGpu(e, world);
     this._rebuildEntryBindGroups(e);
     this.entries.set(key, e);
     this._domDirty = true;
@@ -1317,15 +1712,18 @@ export class StrandSystem {
         e.updatedThisFrame = false; e.prevDirty = false; e.needsPrevSync = false;
         e.bgDirty = true;
       }
+      if (e.surfaceBinding) { e.restCvData = packed.data; e.bindDirty = true; }
       if (patchOffs || totalCvs !== e.totalCvs) {
         const { segs, segCount, strandCount } = buildSegments(offs);
         this._retire(e.segBuf);
         e.segBuf = this.device.createBuffer({ label: `strand-segs:${e.id}`, size: segs.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         this.device.queue.writeBuffer(e.segBuf, 0, segs);
         e.totalCvs = packed.totalCvs; e.offsets = offs; e.segCount = segCount; e.strandCount = strandCount;
+        e.pigmentDirty = true;
         e.bgDirty = true;
       }
     }
+    if (e.pigmentDirty) this._syncPigmentBuffer(e);
     if (e.bgDirty) this._rebuildEntryBindGroups(e);
     this._domDirty = true;
     return true;
@@ -1342,7 +1740,9 @@ export class StrandSystem {
     if (e.externalCurBuf !== curBuf || e.externalPrevBuf !== (prevBuf ?? curBuf)) {
       e.externalCurBuf = curBuf;
       e.externalPrevBuf = prevBuf ?? curBuf;
-      this._rebuildEntryBindGroups(e);
+      this._syncPigmentBuffer(e);
+    if (e.surfaceBinding) this._ensureSurfaceBindingGpu(e, world);
+    this._rebuildEntryBindGroups(e);
     }
     this._domDirty = true;
     return true;
@@ -1357,6 +1757,10 @@ export class StrandSystem {
     this._retire(e.curBuf);
     this._retire(e.prevBuf);
     this._retire(e.segBuf);
+    this._retire(e.pigmentBuf);
+    this._retire(e.bindUniBuf);
+    this._retire(e.bindRootsBuf);
+    this._retire(e.restCvsBuf);
     this._domDirty = true;
     return true;
   }
@@ -1364,12 +1768,13 @@ export class StrandSystem {
   /** Reset temporal history for one strand set (`id`) or all strands (`id == null`) so teleports emit zero ghost velocity. */
   resetHistory(id = null) {
     if (id == null) {
-      for (const e of this.entries.values()) { e.historyValid = false; e.needsPrevSync = true; e.updatedThisFrame = false; e.prevDirty = false; }
+      for (const e of this.entries.values()) { e.historyValid = false; e.bindHistoryValid = false; e.needsPrevSync = true; e.updatedThisFrame = false; e.prevDirty = false; }
       return true;
     }
     const e = this.entries.get(String(id));
     if (!e) return false;
     e.historyValid = false;
+    e.bindHistoryValid = false;
     e.needsPrevSync = true;
     e.updatedThisFrame = false;
     e.prevDirty = false;
@@ -1394,6 +1799,14 @@ export class StrandSystem {
         } else {
           mulMat4(jMat, e.localMat, out);
         }
+        out[12] -= rte[0]; out[13] -= rte[1]; out[14] -= rte[2];
+        return out;
+      }
+    }
+    if (e.surfaceBinding && e.rootSkinId == null && r._world) {
+      const rec = r._world.records?.byId?.get?.(String(e.surfaceBinding.targetId)) ?? r._world.records?.find?.(e.surfaceBinding.targetId);
+      if (rec?.matrix) {
+        mulMat4(rec.matrix, e.localMat, out);
         out[12] -= rte[0]; out[13] -= rte[1]; out[14] -= rte[2];
         return out;
       }
@@ -1439,7 +1852,8 @@ export class StrandSystem {
       f[44] = e.defaultRadius; f[45] = e.opacity; f[46] = e.minPixelWidth; f[47] = e.domDensity;
       u[48] = e.strideFloats; u[49] = e.softTips ? 1 : 0; u[50] = e.receiveShadow ? 1 : 0; u[51] = e.seed;
       f[52] = jx; f[53] = jy; f[54] = e.tipFadeStart; f[55] = temporal ? 1 : 0;
-      f[56] = f[57] = f[58] = f[59] = 0;
+      u[56] = e.pigFlags >>> 0; u[57] = e.pigStrandLen >>> 0; u[58] = e.pigCvColOff >>> 0; u[59] = e.pigCvMelOff >>> 0;
+      f[60] = clamp(Number(e.melaninRedness ?? 0.35), 0, 1); f[61] = f[62] = f[63] = 0;
       this.device.queue.writeBuffer(e.uniBuf, 0, e.uniAb);
       if (e.bgDirty) this._rebuildEntryBindGroups(e);
     }
@@ -1646,14 +2060,14 @@ export class StrandSystem {
     if (this.disposed) return;
     this.disposed = true;
     for (const e of this.entries.values()) {
-      for (const b of [e.uniBuf, e.curBuf, e.prevBuf, e.segBuf]) { try { b?.destroy?.(); } catch { /* gone */ } }
+      for (const b of [e.uniBuf, e.curBuf, e.prevBuf, e.segBuf, e.pigmentBuf, e.bindUniBuf, e.bindRootsBuf, e.restCvsBuf]) { try { b?.destroy?.(); } catch { /* gone */ } }
     }
     this.entries.clear();
-    for (const b of [this.domUniBuf, this.domPassUniBuf, this.domDepthTex, this.domZTex, this.domOpacityTex, ...this._retired]) {
+    for (const b of [this.domUniBuf, this.domPassUniBuf, this.domDepthTex, this.domZTex, this.domOpacityTex, this._dummyPigmentBuf, ...this._retired]) {
       try { b?.destroy?.(); } catch { /* gone */ }
     }
     this._retired.length = 0;
     this._mainPipes.clear(); this._wboitPipes.clear(); this._motionPipes.clear();
-    this.domUniBuf = this.domPassUniBuf = this.domDepthTex = this.domZTex = this.domOpacityTex = null;
+    this.domUniBuf = this.domPassUniBuf = this.domDepthTex = this.domZTex = this.domOpacityTex = this._dummyPigmentBuf = null;
   }
 }

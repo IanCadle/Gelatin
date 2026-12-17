@@ -689,9 +689,10 @@ export function buildClodHierarchy(mesh, settings = {}) {
   const maxVerts = (opts.maxVertsPerMeshlet ?? 64) | 0;
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
+  const targetReduction = opts.targetReduction ?? 0.5;
   const sanitized = sanitizeMeshInputs(mesh);
 
-  const dagOpts = { maxVerts, maxTris, coneWeight, attrWeight };
+  const dagOpts = { maxVerts, maxTris, coneWeight, attrWeight, targetReduction };
   const wasmBuild = opts.forceJs
     ? null
     : (getMeshletDagWasm() ?? (_wasmMod?.isWasmLoaded?.()?.meshlet ? _wasmMod.buildMeshletDagWasm : null));
@@ -707,242 +708,19 @@ export function buildClodHierarchy(mesh, settings = {}) {
 }
 
 // ============================================================================
-// SSR-Safe OPFS / IndexedDB Content-Hash Cache + Async Blob Worker Builder
+// Lazy SSR-Safe OPFS / IndexedDB Content-Hash Cache + Async Blob Worker Builder
 // ============================================================================
 
-const MEMORY_CACHE = new Map();
-const MAX_MEM_CACHE = 16;
-const CLOD_BLOB_MAGIC = 0x4734434c; // 'G4CL'
-const CLOD_BLOB_HEADER_BYTES = 16;  // magic(4) + version(4) + metaLen(4) + crc32(4)
-const CLOD_MAX_META_BYTES = 65536;
-const CLOD_MAX_ARRAY_WORDS = 64_000_000;
-
-let _clodCrcTable = null;
-function clodCrc32WithZeroedSlot(bytes, zeroStart, zeroEnd) {
-  if (!_clodCrcTable) {
-    _clodCrcTable = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      _clodCrcTable[i] = c >>> 0;
-    }
-  }
-  const t = _clodCrcTable;
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const b = (i >= zeroStart && i < zeroEnd) ? 0 : bytes[i];
-    c = t[(c ^ b) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-export function serializeClodCacheBlob(dag) {
-  const meta = JSON.stringify({
-    v: CLOD_CACHE_SCHEMA_VERSION,
-    buildBackend: dag.buildBackend ?? (dag.backend === 'wasm' ? 'wasm' : 'js'),
-    boundsMin: dag.boundsMin,
-    boundsExtent: dag.boundsExtent,
-    clusterCount: dag.clusterCount,
-    groupCount: dag.groupCount,
-    bvhNodeCount: dag.bvhNodeCount,
-    vertexCount: dag.vertexCount,
-    lodLevels: dag.lodLevels,
-    leafCount: dag.leafCount,
-    coneCullRatio: dag.coneCullRatio,
-    qLen: dag.quantVerts.length,
-    mvLen: dag.meshletVerts.length,
-    mtLen: dag.meshletTris.length,
-    dLen: dag.descriptors.length,
-    bLen: dag.bvhNodes.length,
-  });
-  const metaBytes = new TextEncoder().encode(meta);
-  const metaPad = (metaBytes.byteLength + 3) & ~3;
-  const totalBytes = CLOD_BLOB_HEADER_BYTES + metaPad
-    + dag.quantVerts.byteLength + dag.meshletVerts.byteLength
-    + dag.meshletTris.byteLength + dag.descriptors.byteLength + dag.bvhNodes.byteLength;
-  const out = new Uint8Array(totalBytes);
-  const dv = new DataView(out.buffer);
-  dv.setUint32(0, CLOD_BLOB_MAGIC, true);
-  dv.setUint32(4, CLOD_CACHE_SCHEMA_VERSION, true);
-  dv.setUint32(8, metaBytes.byteLength, true);
-  dv.setUint32(12, 0, true);
-  out.set(metaBytes, CLOD_BLOB_HEADER_BYTES);
-  let off = CLOD_BLOB_HEADER_BYTES + metaPad;
-  for (const arr of [dag.quantVerts, dag.meshletVerts, dag.meshletTris, dag.descriptors, dag.bvhNodes]) {
-    out.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength), off);
-    off += arr.byteLength;
-  }
-  dv.setUint32(12, clodCrc32WithZeroedSlot(out, 12, 16), true);
-  return out;
-}
-
-export function deserializeClodCacheBlob(bytes) {
-  try {
-    if (!bytes || bytes.byteLength < CLOD_BLOB_HEADER_BYTES) return null;
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-    if (dv.getUint32(0, true) !== CLOD_BLOB_MAGIC) return null;
-    if (dv.getUint32(4, true) !== CLOD_CACHE_SCHEMA_VERSION) return null;
-    const metaLen = dv.getUint32(8, true);
-    const storedCrc = dv.getUint32(12, true);
-    if (metaLen === 0 || metaLen > CLOD_MAX_META_BYTES) return null;
-    const metaPad = (metaLen + 3) & ~3;
-    if (CLOD_BLOB_HEADER_BYTES + metaPad > u8.byteLength) return null;
-
-    if (clodCrc32WithZeroedSlot(u8, 12, 16) !== storedCrc) return null;
-
-    const meta = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(u8.subarray(CLOD_BLOB_HEADER_BYTES, CLOD_BLOB_HEADER_BYTES + metaLen)));
-    if (!meta || typeof meta !== 'object' || meta.v !== CLOD_CACHE_SCHEMA_VERSION) return null;
-
-    const isSafeLen = (n) => Number.isInteger(n) && n >= 0 && n <= CLOD_MAX_ARRAY_WORDS;
-    const { qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels } = meta;
-    if (![qLen, mvLen, mtLen, dLen, bLen, clusterCount, vertexCount, bvhNodeCount, groupCount, lodLevels].every(isSafeLen)) {
-      return null;
-    }
-    if (!Array.isArray(meta.boundsMin) || meta.boundsMin.length !== 3 || !meta.boundsMin.every(Number.isFinite)) return null;
-    if (!Number.isFinite(meta.boundsExtent) || meta.boundsExtent <= 0) return null;
-    if (dLen !== clusterCount * MESHLET_DESC_WORDS || bLen !== bvhNodeCount * MESHLET_BVH_WORDS || qLen !== vertexCount * 4) {
-      return null;
-    }
-
-    const payloadBytes = (qLen + mvLen + mtLen + dLen + bLen) * 4;
-    if (CLOD_BLOB_HEADER_BYTES + metaPad + payloadBytes !== u8.byteLength) return null;
-
-    let off = CLOD_BLOB_HEADER_BYTES + metaPad;
-    const take = (len) => {
-      const byteLen = len * 4;
-      const slice = u8.slice(off, off + byteLen);
-      off += byteLen;
-      return new Uint32Array(slice.buffer);
-    };
-    const quantVerts = take(qLen);
-    const meshletVerts = take(mvLen);
-    const meshletTris = take(mtLen);
-    const descriptors = take(dLen);
-    const bvhNodes = take(bLen);
-    return {
-      backend: 'cache',
-      buildBackend: meta.buildBackend ?? 'js',
-      boundsMin: meta.boundsMin,
-      boundsExtent: meta.boundsExtent,
-      clusterCount,
-      groupCount,
-      bvhNodeCount,
-      vertexCount,
-      lodLevels,
-      leafCount: meta.leafCount,
-      coneCullRatio: meta.coneCullRatio,
-      quantVerts,
-      meshletVerts,
-      meshletTris,
-      descriptors,
-      descriptorsF32: new Float32Array(descriptors.buffer, descriptors.byteOffset, descriptors.length),
-      bvhNodes,
-    };
-  } catch {
-    return null;
-  }
-}
+let _cacheModProm = null;
+const loadClodCacheMod = () => (_cacheModProm ??= import('./clod-cache.mjs').catch((e) => { _cacheModProm = null; throw e; }));
+export { serializeClodCacheBlob, deserializeClodCacheBlob } from './clod-cache.mjs';
 
 /**
  * SSR-safe feature-detected OPFS / IndexedDB / memory cache adapter for compiled CLOD DAGs.
  */
 export async function openMeshletCache(opts = {}) {
-  if (opts.storage) return opts.storage;
-  // 1. Try OPFS (Origin Private File System) when running in modern browsers
-  if (typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function') {
-    try {
-      const root = await navigator.storage.getDirectory();
-      const dir = await root.getDirectoryHandle(opts.dirName ?? CLOD_CACHE_STORAGE_NAME, { create: true });
-      return {
-        kind: 'opfs',
-        async get(key) {
-          try {
-            const fh = await dir.getFileHandle(`${key}.g4cl`);
-            const file = await fh.getFile();
-            return new Uint8Array(await file.arrayBuffer());
-          } catch {
-            // Cache miss in OPFS directory.
-            return null;
-          }
-        },
-        async set(key, bytes) {
-          const fh = await dir.getFileHandle(`${key}.g4cl`, { create: true });
-          const ws = await fh.createWritable();
-          await ws.write(bytes);
-          await ws.close();
-        },
-        async delete(key) {
-          try { await dir.removeEntry(`${key}.g4cl`); } catch { /* absent */ }
-        },
-      };
-    } catch {
-      // Fall through to IndexedDB or in-memory cache if OPFS is unavailable or restricted.
-    }
-  }
-  // 2. Try IndexedDB when available
-  if (typeof globalThis.indexedDB !== 'undefined') {
-    try {
-      const dbName = opts.dbName ?? CLOD_CACHE_STORAGE_NAME;
-      const db = await new Promise((resolve, reject) => {
-        const req = globalThis.indexedDB.open(dbName, 1);
-        req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains('dags')) req.result.createObjectStore('dags');
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      return {
-        kind: 'indexeddb',
-        get(key) {
-          return new Promise((resolve) => {
-            const tx = db.transaction('dags', 'readonly');
-            const req = tx.objectStore('dags').get(key);
-            req.onsuccess = () => resolve(req.result ? new Uint8Array(req.result) : null);
-            req.onerror = () => resolve(null);
-          });
-        },
-        set(key, bytes) {
-          return new Promise((resolve) => {
-            const tx = db.transaction('dags', 'readwrite');
-            tx.objectStore('dags').put(bytes, key);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-          });
-        },
-        delete(key) {
-          return new Promise((resolve) => {
-            const tx = db.transaction('dags', 'readwrite');
-            tx.objectStore('dags').delete(key);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-          });
-        },
-      };
-    } catch {
-      // Fall through to bounded in-memory cache on SSR or restricted contexts.
-    }
-  }
-  // 3. SSR / Node bounded in-memory LRU fallback
-  return {
-    kind: 'memory',
-    async get(key) {
-      const hit = MEMORY_CACHE.get(key);
-      if (!hit) return null;
-      MEMORY_CACHE.delete(key);
-      MEMORY_CACHE.set(key, hit);
-      return hit;
-    },
-    async set(key, bytes) {
-      if (MEMORY_CACHE.has(key)) MEMORY_CACHE.delete(key);
-      MEMORY_CACHE.set(key, bytes);
-      while (MEMORY_CACHE.size > MAX_MEM_CACHE) {
-        const oldest = MEMORY_CACHE.keys().next().value;
-        MEMORY_CACHE.delete(oldest);
-      }
-    },
-    async delete(key) { MEMORY_CACHE.delete(key); },
-  };
+  const m = await loadClodCacheMod();
+  return m.openMeshletCacheImpl(opts);
 }
 
 /**
@@ -962,6 +740,7 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   const maxVerts = (opts.maxVertsPerMeshlet ?? 64) | 0;
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
+  const targetReduction = opts.targetReduction ?? 0.5;
 
   const sanitized = sanitizeMeshInputs(mesh);
   let wasmMod = null;
@@ -977,12 +756,13 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   }
   const contentHash = computeMeshContentHash(mesh, { ...opts, backend: backendKey });
 
-  let cache = null;
+  let cache = null, cacheMod = null;
   if (useCache) {
-    cache = await openMeshletCache({ storage: cacheAdapter });
+    cacheMod = await loadClodCacheMod();
+    cache = await cacheMod.openMeshletCacheImpl({ storage: cacheAdapter });
     const cachedBytes = await cache.get(contentHash);
     if (cachedBytes) {
-      const dag = deserializeClodCacheBlob(cachedBytes);
+      const dag = cacheMod.deserializeClodCacheBlob(cachedBytes);
       if (dag) {
         const asset = finalizeClodAsset(dag, sanitized, opts, contentHash, performance.now() - t0);
         asset.fromCache = true;
@@ -993,14 +773,14 @@ export async function buildMeshletHierarchyAsync(mesh, settings = {}) {
   }
 
   const dag = (opts.forceJs || !wasmMod)
-    ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, { maxVerts, maxTris, coneWeight, attrWeight })
+    ? buildMeshletDagJs(sanitized.positions, sanitized.normals, sanitized.uvs, sanitized.indices, { maxVerts, maxTris, coneWeight, attrWeight, targetReduction })
     : await wasmMod.buildMeshletDagWorker(
         { positions: sanitized.positions, normals: sanitized.normals, uvs: sanitized.uvs, indices: sanitized.indices },
-        { maxVerts, maxTris, coneWeight, attrWeight },
+        { maxVerts, maxTris, coneWeight, attrWeight, targetReduction },
       );
-  if (cache) {
+  if (cache && cacheMod) {
     try {
-      await cache.set(contentHash, serializeClodCacheBlob(dag));
+      await cache.set(contentHash, cacheMod.serializeClodCacheBlob(dag));
     } catch {
       // Non-fatal if cache storage quota is full.
     }

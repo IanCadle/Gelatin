@@ -16,7 +16,7 @@ const loadVideoMod = () => videoModCache ? Promise.resolve(videoModCache) : (vid
 const MAPS = {
   baseColorTexture: 'baseColor', normalTexture: 'normal', metallicRoughnessTexture: 'mr',
   occlusionTexture: 'occ', emissiveTexture: 'emissive', lightmapTexture: 'lightmap', transmissionTexture: 'trans',
-  anisotropyTexture: 'aniso', thicknessTexture: 'thick',
+  anisotropyTexture: 'aniso', thicknessTexture: 'thick', clearcoatNormalTexture: 'ccNormal',
 };
 
 const sourcesOf = (set) => Object.values(MAPS).map((k) => set[k]).filter(Boolean);
@@ -73,7 +73,7 @@ export class MaterialTextures {
     if (sourcesOf(maps).length) {
       for (const s of this.sets) if (Object.values(MAPS).every((k) => sameSource(s[k], maps[k]))) { set = s; break; }
       if (!set) {
-        const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap), hasAux = Boolean(hasEm || hasLm || maps.aniso || maps.thick);
+        const hasEm = Boolean(maps.emissive), hasLm = Boolean(maps.lightmap), hasAux = Boolean(hasEm || hasLm || maps.aniso || maps.thick || maps.ccNormal);
         const lmOff = hasLm ? (hasEm ? 2 : 1) : 0;
         set = { ...maps, hasEmissive: hasEm, hasLightmap: hasLm, lightmapOffset: lmOff, hasAux, isCutout: false, alphaCutoff: 0, size: (hasEm && hasLm) ? 3 : hasAux ? 2 : 1, baseLayer: -1, users: 0, stale: true, noRoom: false, settled: false, label: id };
         this.sets.add(set);
@@ -152,7 +152,7 @@ export class MaterialTextures {
       const images = has ? {
         layer: s.baseLayer,
         lightmapOffset: s.lightmapOffset || 0,
-        flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0),
+        flags: 1 | (s.hasEmissive ? 2 : 0) | (this.separate ? 16 : 0) | (s.trans ? 32 : 0) | (s.normal ? 0 : 64) | (s.mr || s.occ ? 0 : 128) | (s.aniso ? 1048576 : 0) | (s.thick ? 2097152 : 0) | (s.ccNormal ? 4194304 : 0),
       } : null;
       if (m.images?.layer === images?.layer && m.images?.flags === images?.flags && m.images?.lightmapOffset === images?.lightmapOffset) continue;
       m.images = images; changed.push(m);

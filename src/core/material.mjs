@@ -12,11 +12,11 @@ export const TEXTURE_SLOTS = /* @__PURE__ */ 'baseColorTexture normalTexture met
 /** Every setting a material accepts. One name per setting. */
 export const MATERIAL_KEYS = /* @__PURE__ */ new Set([
   ...TEXTURE_SLOTS,
-  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness clearcoatMode geometricAA emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
+  ...'id name layer alphaMode alphaCutoff opacity doubleSided unlit shadowCatcher color roughness metallic clearcoat clearcoatRoughness clearcoatIor clearcoatMode geometricAA emissive emissiveIntensity lightmapIntensity lightmapTexCoord lightmapReplacesAmbient lightmapUvOffset lightmapUvScale lightmapUvRotation ior transmission thickness dispersion absorption sheenColor sheenRoughness iridescence iridescenceIor iridescenceThicknessRange specularFactor specularColor texture uvScale uvOffset uvRotation wrapS wrapT triplanar normalStrength aoStrength edgeWear edgeWearColor edgeWearRoughDelta cavityDarken anisotropy anisoMode anisoAngle sss ssss ssssRadius ssssStrength wind windFreq depthTest depthWrite colorWrite blending blend polygonOffset polygonOffsetFactor polygonOffsetUnits wireframe wireframeWidth wireframeLineWidth wireframeColor clipPlanes clipIntersection stencil pointSize sizeAttenuation pointShape lineWidth lineWorldUnits lineDash lineDashSize lineGapSize billboard spriteCenter spriteRotation uniforms fieldGraph sourceTag extensions extras'.split(' '),
 ]);
 
 // Only defineMaterial() writes these, next to the fieldGraph they describe.
-const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost'];
+const FIELD_KEYS = ['kind', 'height', 'hash', 'isDynamic', 'estimatedCost', 'normalSpace'];
 /** The keys `m` may have: those of a material, and for a defineMaterial() result its own as well. */
 export const materialKeysFor = (m) => (m?.fieldGraph != null ? new Set([...MATERIAL_KEYS, ...FIELD_KEYS]) : MATERIAL_KEYS);
 
@@ -208,6 +208,7 @@ export function normalizeMaterial(desc = {}, report = null) {
     lineDash: Array.isArray(ld) && fin(ld[0]) && fin(ld[1]) ? [Math.max(1e-4, ld[0]), Math.max(0, ld[1])] : (ld === true || m.lineDashSize != null ? [num('lineDashSize', 0.2, 1e-4, I), num('lineGapSize', 0.1, 0, I)] : null),
     billboard: m.billboard === 'cylindrical' ? 'cylindrical' : !!m.billboard,
     uniforms, fieldGraph: m.fieldGraph ?? null,
+    ...(m.fieldGraph != null ? { normalSpace: pick('normalSpace', ['tangent', 'world'], m.fieldGraph?.normalSpace === 'world' ? 'world' : 'tangent') } : null),
   };
   for (const [k, d] of [['emissive', m.emissiveTexture ? [1, 1, 1] : [0, 0, 0]], ['absorption', transmission > 0.1 ? [0.05, 0.025, 0.02] : [0, 0, 0]], ['specularColor', [1, 1, 1]]]) out[k] = color(k, d);
   for (const [k, d] of [['sheenColor', [0, 0, 0]], ['edgeWearColor', base.map((c) => Math.min(1, c * 1.32 + 0.1))]]) out[k] = reflectance(k, d);
@@ -217,7 +218,7 @@ export function normalizeMaterial(desc = {}, report = null) {
   for (const k of 'geometricAA depthTest colorWrite'.split(' ')) out[k] = m[k] !== false;
   for (const k of 'doubleSided unlit lightmapReplacesAmbient polygonOffset wireframe clipIntersection lineWorldUnits ssss'.split(' ')) out[k] = !!m[k];
   for (const [k, d, lo, hi] of [
-    ['roughness', glass ? 0.06 : water ? 0.08 : 0.55], ['metallic', 0], ['clearcoat', 0], ['clearcoatRoughness', 0.08],
+    ['roughness', glass ? 0.06 : water ? 0.08 : 0.55], ['metallic', 0], ['clearcoat', 0], ['clearcoatRoughness', 0.08], ['clearcoatIor', 1.5, 1, 3],
     ['emissiveIntensity', 1, 0, I], ['lightmapIntensity', 1, 0, I], ['lightmapUvRotation', 0, -I, I], ['ior', water ? 1.333 : 1.5, 1, I],
     ['thickness', 0.05, 0, I], ['dispersion', transmission > 0.1 ? 0.025 : 0, 0, I], ['sheenRoughness', 0], ['iridescence', 0],
     ['iridescenceIor', 1.3, 1, I], ['specularFactor', 1], ['uvRotation', 0, -I, I], ['normalStrength', m.normalTexture?.scale ?? 1, -I, I],

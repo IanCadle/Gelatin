@@ -704,6 +704,9 @@ export function attachViewerExtensions(handle, ctx) {
     compactMemory: (o) => (isDisposed() ? { compacted: false, freedBytes: 0, freedMB: 0 } : (getRenderer().compactMemory?.(o) ?? { compacted: false, freedBytes: 0, freedMB: 0 })),
     setMsaaCount: (count) => { if (isDisposed()) return 1; const r = getRenderer(); const n = r.setMsaaCount ? r.setMsaaCount(count) : (r.getMsaaCount?.() ?? 1); touch(); return n; },
     getLastSubmissionPromise: () => (isDisposed() ? Promise.resolve() : (getRenderer().getLastSubmissionPromise?.() ?? Promise.resolve())),
+    getTimings: (opts) => (isDisposed()
+      ? { cpuSubmitMs: 0, gpuFrameMs: null, gpuFrameSpanMs: null, gpuSampleFrameId: null, gpuDroppedSamples: 0, passTimingsMs: null, samples: [] }
+      : (getRenderer().getTimings?.(opts) ?? { cpuSubmitMs: 0, gpuFrameMs: null, gpuFrameSpanMs: null, gpuSampleFrameId: null, gpuDroppedSamples: 0, passTimingsMs: null, samples: [] })),
     createExternalTexture: call('createExternalTexture', null),
     updateTexture: (targetOrSrc, slot) => (isDisposed() || !getRenderer().updateTexture ? false : (touch(), getRenderer().updateTexture(targetOrSrc, slot))),
     createPlanarReflection: later('createPlanarReflection', null),
@@ -723,8 +726,9 @@ const vec3 wa[6]=vec3[6](${OCEAN_WAVES.map((w) => `vec3(${w.slice(0, 3).map(glf)
 for(int i=0;i<6;i++){vec2 d=wa[i].xy;float k=TAU/wb[i].x,e=wa[i].z*a,f=k*dot(d,q.xz)-sqrt(9.81*k)*wb[i].z*(.7+.3*ws)*TIME,s=sin(f),g=cos(f);o+=vec3(wb[i].y*e*d.x*g,e*s,wb[i].y*e*d.y*g);h+=k*e*d*g;c+=max(s,0.)*wb[i].y;}
 wp+=o;wn=normalize(vec3(-h.x,1.,-h.y));at.x=c;`;
 
-export const glFieldFs = (source, fields, extSpecs = null) => {
+export const glFieldFs = (source, fields, extSpecs = null, opts = null) => {
   const s = String(source || '');
+  const worldN = opts?.normalSpace === 'world';
   const inBody = /\bstruct\s+G4FieldInput\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
   const outBody = /\bstruct\s+G4MaterialOut\s*\{([^}]*)\}/.exec(s)?.[1] ?? '';
   const hasOut = (k) => new RegExp(`\\b${k}\\b`).test(outBody);
@@ -748,19 +752,29 @@ export const glFieldFs = (source, fields, extSpecs = null) => {
   }
   const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hN = hasOut('normal'), hH = !outBody || hasOut('height');
   const hEm = !outBody || hasOut('emissive'), hCo = !outBody || hasOut('clearcoat');
-  const hCr = hasOut('clearcoatRoughness'), hSp = hasOut('specular'), hSs = hasOut('sss'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hOp = hasOut('opacity');
+  const hCr = hasOut('clearcoatRoughness'), hCcIor = hasOut('clearcoatIor'), hCcN = hasOut('clearcoatNormal'), hTh = hasOut('thickness');
+  const hSp = hasOut('specular'), hSs = hasOut('sss'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hOp = hasOut('opacity');
   const extDecls = (extSpecs ?? [])
     .filter((t) => t?.name && !new RegExp(`\\buniform\\s+\\w*sampler\\w*\\s+${t.name}\\b`).test(s))
     .map((t) => `uniform ${t.dimension === 'cube' ? 'samplerCube' : t.dimension === '3d' ? 'sampler3D' : t.dimension === '2d-array' ? 'sampler2DArray' : 'sampler2D'} ${t.name};`)
     .join('\n');
-  const normPerturb = hN
-    ? 'vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);if(fnl2>1e-6){fn0*=inversesqrt(fnl2);mat3 ftbn=hasVT?mat3(vT,vB,N):frame(N,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ftbn[0],ftbn[0])<1e-6){vec3 ft=normalize(cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N));ftbn=mat3(ft,cross(N,ft),N);}vec3 nw=ftbn*vec3(fn0.xy*M[5].y,max(fn0.z,.05));float nl2=dot(nw,nw);if(nl2>1e-12)N=nw*inversesqrt(nl2);}'
+  const normPerturb = !hN ? '' : worldN
+    ? 'vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);N=fnl2>1e-8?fn0*inversesqrt(fnl2):G;'
+    : 'vec3 fn0=o.normal;float fnl2=dot(fn0,fn0);if(fnl2>1e-6){fn0*=inversesqrt(fnl2);mat3 ftbn=hasVT?mat3(vT,vB,N):frame(N,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ftbn[0],ftbn[0])<1e-6){vec3 ft=normalize(cross(abs(N.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),N));ftbn=mat3(ft,cross(N,ft),N);}vec3 nw=ftbn*vec3(fn0.xy*M[5].y,max(fn0.z,.05));float nl2=dot(nw,nw);if(nl2>1e-12)N=nw*inversesqrt(nl2);}';
+  const heightBump = hH
+    ? '{vec3 dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(N-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35));}'
     : '';
+  const ccNormCode = !hCcN ? '' : worldN
+    ? 'vec3 fc0=o.clearcoatNormal;float fcl2=dot(fc0,fc0);g4_fCcN=fcl2>1e-8?fc0*inversesqrt(fcl2):G;g4_fCcNOn=true;'
+    : 'vec3 fc0=o.clearcoatNormal;float fcl2=dot(fc0,fc0);if(fcl2>1e-6){fc0*=inversesqrt(fcl2);mat3 ctbn=hasVT?mat3(vT,vB,G):frame(G,dFdx(wp),dFdy(wp),dFdx(uv0),dFdy(uv0));if(!hasVT&&dot(ctbn[0],ctbn[0])<1e-6){vec3 ft=normalize(cross(abs(G.y)>.95?vec3(1.,0.,0.):vec3(0.,1.,0.),G));ctbn=mat3(ft,cross(G,ft),G);}vec3 cnw=ctbn*vec3(fc0.xy*M[5].y,max(fc0.z,.05));float cnl2=dot(cnw,cnw);if(cnl2>1e-12){g4_fCcN=cnw*inversesqrt(cnl2);g4_fCcNOn=true;}}';
   const extOverrides = [
-    hCr ? 'g4_fCr=clamp(o.clearcoatRoughness,.03,.95);' : '',
+    hCr ? 'g4_fCr=clamp(o.clearcoatRoughness,.02,.95);' : '',
+    hCcIor ? 'g4_fCcIor=clamp(o.clearcoatIor,1.,3.);' : '',
+    hTh ? 'g4_fTh=clamp(o.thickness,0.,1.);' : '',
     hSp ? 'g4_fSp=max(o.specular,0.);' : '',
     hSs ? 'g4_fSs=clamp(o.sss,0.,1.);' : '',
     (hShC || hShR) ? `g4_fShOn=true;g4_fShC=${hShC ? 'max(o.sheenColor,vec3(0.))' : 'vec3(0.)'};g4_fShR=${hShR ? 'clamp(o.sheenRoughness,.07,1.)' : '.5'};` : '',
+    ccNormCode,
   ].join('');
   return `uniform vec4 U[${Math.max(1, fields.length)}];${extDecls ? `\n${extDecls}` : ''}
 ${s}
@@ -768,7 +782,7 @@ void main(){vec3 n0=normalize(wn);float fs=!gl_FrontFacing&&M[5].w>.5?-1.:1.;vec
 bool hasVT=dot(wt.xyz,wt.xyz)>.25;vec3 vT=vec3(1.,0.,0.),vB=vec3(0.,0.,1.);vec4 wtF=vec4(0.);
 if(hasVT){vec3 t0=wt.xyz-n0*dot(wt.xyz,n0);float tl=dot(t0,t0);if(tl>1e-8){vT=t0*inversesqrt(tl)*fs;float hs=wt.w<0.?-1.:1.;vB=cross(n0,vT)*hs;wtF=vec4(vT,hs);}else hasVT=false;}
 G4MaterialOut o=g4_eval_material(G4FieldInput(${fiArgs.join(',')})${fields.length ? `,G4FieldUniforms(${fields.map((f, i) => `U[${i}]${{ f32: '.x', bool: '.x>.5', vec2: '.xy', vec3: '.xyz' }[f.type] ?? ''}`).join()})` : ''});
-vec3 N=G${hH ? ',dx=dFdx(wp),dy=dFdy(wp),r=cross(dy,G),q=cross(G,dx);float d=dot(dx,r);if(abs(d)>1e-30)N=normalize(G-(dFdx(o.height)*r+dFdy(o.height)*q)/d*(M[5].y*.35))' : ''};${normPerturb}${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
+vec3 N=G;${normPerturb}${heightBump}${hNo ? 'N=normalize(N+o.normalOffset);' : ''}
 vec3 al=max(o.color,vec3(0.))*vc.rgb;float rg=clamp(o.roughness,.03,.98),ao=clamp(mix(1.,clamp(at.y,.05,1.),clamp(M[3].y*.45,0.,1.))${hAo ? '*clamp(o.ao,.05,1.)' : ''},.08,1.);${extOverrides}
 fc=A!=0&&A!=8&&A!=9?vec4(aov(al,N,rg,at.x,ao),1.):show(surface(G,N,al,rg,clamp(o.metallic,0.,1.),${hCo ? 'clamp(o.clearcoat,0.,1.)' : 'M[1].y'},ao,${hEm ? 'max(o.emissive,vec3(0.))*M[2].w' : 'M[2].rgb*M[2].w'},vT,vB,hasVT),A==0?clamp(M[6].z*vc.a${hOp ? '*clamp(o.opacity,0.,1.)' : ''},0.,1.):1.);}`;
 };
@@ -828,7 +842,7 @@ export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
     free(b.own);
     Object.assign(b, { tex: mk('Texture', b.own), w, h });
     gl.activeTexture(gl.TEXTURE0 + bgUnit); s.st.u = bgUnit;
-    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex;
+    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex; s.st.tg[bgUnit] = gl.TEXTURE_2D;
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -836,7 +850,7 @@ export function copyGlBg(gl, s, width, height, bgUnit, free, mk) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   } else {
     gl.activeTexture(gl.TEXTURE0 + bgUnit); s.st.u = bgUnit;
-    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex;
+    gl.bindTexture(gl.TEXTURE_2D, b.tex); s.st.t[bgUnit] = b.tex; s.st.tg[bgUnit] = gl.TEXTURE_2D;
   }
   if (s.hasS && s.st.s[bgUnit] !== null) { gl.bindSampler(bgUnit, null); s.st.s[bgUnit] = null; }
   gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
@@ -954,7 +968,7 @@ export function packGlFrame(env, cam, time, sh, rte, out, tm = 0) {
   out.fill(0, 64, 104);
 }
 
-const GL_MAT_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture'];
+const GL_MAT_SLOTS = ['baseColorTexture', 'normalTexture', 'metallicRoughnessTexture', 'occlusionTexture', 'emissiveTexture', 'anisotropyTexture', 'thicknessTexture', 'clearcoatNormalTexture'];
 
 function slotUvXf(m, key) {
   const t = m[key];
@@ -968,13 +982,14 @@ function slotUvXf(m, key) {
 
 export function packGlMat(m, maps) {
   let tm = m.emissiveTexture ? 16 : 0, um = 0;
-  for (let i = 1; i < 7; i++) {
+  for (let i = 1; i < GL_MAT_SLOTS.length; i++) {
     if (maps[i]) tm |= 1 << (i <= 4 ? i - 1 : i);
     if (m[GL_MAT_SLOTS[i]]?.texCoord === 1) um |= 1 << (i - 1);
   }
   const s0 = slotUvXf(m, 'baseColorTexture');
   const s1 = slotUvXf(m, 'normalTexture'), s2 = slotUvXf(m, 'metallicRoughnessTexture'), s3 = slotUvXf(m, 'occlusionTexture'), s4 = slotUvXf(m, 'emissiveTexture');
   const s5 = slotUvXf(m, m.layer === 'glass' ? 'thicknessTexture' : 'anisotropyTexture');
+  const s6 = slotUvXf(m, 'clearcoatNormalTexture');
   const shC = m.sheenColor ?? [0, 0, 0], irR = m.iridescenceThicknessRange ?? [100, 400];
   return Float32Array.of(
     ...m.color, m.roughness, m.metallic, m.clearcoat, m.clearcoatRoughness, m.ior,
@@ -984,11 +999,11 @@ export function packGlMat(m, maps) {
     s0[4], s0[5], tm, um, Number(Boolean(maps[0])), m.baseColorTexture?.texCoord ?? 0, m.wind, m.anisoMode,
     shC[0], shC[1], shC[2], m.sheenRoughness ?? 0,
     m.iridescence ?? 0, m.iridescenceIor ?? 1.3, irR[0], irR[1],
-    s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], Number(m.clearcoatMode === 'additive'), 0,
-    s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], 0, 0,
-    s3[0], s3[1], s3[2], s3[3], s3[4], s3[5], 0, 0,
-    s4[0], s4[1], s4[2], s4[3], s4[4], s4[5], 0, 0,
-    s5[0], s5[1], s5[2], s5[3], s5[4], s5[5], 0, 0,
+    s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], Number(m.clearcoatMode === 'additive'), m.clearcoatIor ?? 1.5,
+    s2[0], s2[1], s2[2], s2[3], s2[4], s2[5], m.clearcoatNormalTexture?.scale ?? m.normalStrength, m.ssss ? clamp(m.ssssStrength ?? 1, 0, 1) : 0,
+    s3[0], s3[1], s3[2], s3[3], s3[4], s3[5], s6[0], s6[1],
+    s4[0], s4[1], s4[2], s4[3], s4[4], s4[5], s6[2], s6[3],
+    s5[0], s5[1], s5[2], s5[3], s5[4], s5[5], s6[4], s6[5],
   );
 }
 
@@ -1569,7 +1584,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
 
   const updateDrs = (drawMs, gapMs) => {
     if (!drsEnabled || backend === 'software') return;
-    const g = renderer.getTelemetry?.().gpuFrameMs, ms = Number.isFinite(g) && g > 0 ? Math.max(g, drawMs) : drawMs;
+    const g = renderer.getTimings ? renderer.getTimings().gpuFrameMs : renderer.getTelemetry?.().gpuFrameMs, ms = Number.isFinite(g) && g > 0 ? Math.max(g, drawMs) : drawMs;
     if (!(ms >= 0)) return;
     lowPowerLock = gapMs >= 29 && gapMs <= 38 && ms < targetFrameMs * 0.75 ? Math.min(8, lowPowerLock + 1) : Math.max(0, lowPowerLock - 1);
     drsEmaMs = drsEmaMs > 0 ? drsEmaMs * 0.85 + ms * 0.15 : ms;

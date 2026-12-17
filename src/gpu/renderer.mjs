@@ -1,7 +1,6 @@
 // WebGpuCinemaRenderer: the frame graph, lazy code-split features, direct-to-swapchain fast path,
 // RTE Float64 camera-relative transforms, GPU culling, GPURenderBundle caching, and exponential-backoff TDR recovery.
-import { aovName, applyCameraRoll, clamp, ENV_MODES, mat4, MAX_CLUSTER_LIGHTS, normalizeEnvironment, TEXTURE_SLOTS, vec3, warnOnce, warnUnknownKeys } from '../core/index.mjs';
-import { extractReversedZFrustumPlanes } from './frustum.mjs';
+import { aovName, clamp, MAX_CLUSTER_LIGHTS, normalizeEnvironment, TEXTURE_SLOTS, warnOnce, warnUnknownKeys } from '../core/index.mjs';
 import { FrameTimes } from './frame-times.mjs';
 import { GpuScene } from './gpu-scene.mjs';
 import { asScene, SceneEdits } from './live-scene.mjs';
@@ -14,9 +13,6 @@ import { AOV_MODES, CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, CULL_UNIFORM_BYTES, FRAME
 let hdrFrameMod = null, hdrFrameProm = null, opsMod = null, opsProm = null;
 const loadHdrFrame = () => hdrFrameMod ? Promise.resolve(hdrFrameMod) : (hdrFrameProm ??= import('./hdr-frame.mjs').then((m) => (hdrFrameMod = m), (e) => { hdrFrameProm = null; throw e; }));
 const ops = () => opsMod ? Promise.resolve(opsMod) : (opsProm ??= import('./renderer-ops.mjs').then((m) => (opsMod = m), (e) => { opsProm = null; throw e; }));
-
-const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
-const HALTON_Y = [0.333333, 0.666667, 0.111111, 0.444444, 0.777778, 0.222222, 0.555556, 0.888889, 0.037037, 0.37037, 0.703704, 0.148148, 0.481481, 0.814815, 0.259259, 0.592593];
 
 const LOCAL_SHADOW_SIZE = 512;
 const AOV_NAMES = /* @__PURE__ */ Object.keys(AOV_MODES);
@@ -373,34 +369,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   // --- start and device loss ---
 
-  async init(canvas, opts = {}) {
-    if (this.initialized) return this._info;
-    if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('WebGPU unavailable');
-    this.canvas = canvas;
-    this._readOptions(opts);
-    this.width = Math.max(1, opts.width ?? canvas.width ?? canvas.clientWidth ?? 1280);
-    this.height = Math.max(1, opts.height ?? canvas.height ?? canvas.clientHeight ?? 720);
-    for (let left = 3; ; left--) {
-      this.deviceLost = false;
-      try {
-        await this._boot();
-        this._stillWanted();
-        if (!this.deviceLost) break;
-        throw new Error('[Gelatin] The graphics card was lost while the renderer was starting.');
-      } catch (e) {
-        if (!this.deviceLost || this.disposed || left === 1) { this._free(); throw e; }
-        this.opts.gpu = null;
-      }
-    }
-    // No throwaway empty GpuScene allocated in init()! `setScene()` allocates the real scene once.
-    this.initialized = true;
-    opsMod?.applyInitOptions(this);
-    this._loadHdri();
-    return (this._info = {
-      backend: 'webgpu', swapFormat: this.swapFormat, bakeTimeMs: this.pbrBaker.bakeTimeMs, materialLayers: this.pbrBaker.layerCount,
-      msaa: this._settings.msaa, ssao: this._settings.ssao, ssgi: this._settings.ssgi, shadowCascades: 2, adapterInfo: this.adapter.info ?? null,
-    });
-  }
+  init(canvas, opts = {}) { return ops().then((m) => m.runInitOp(this, canvas, opts)); }
 
   _openDevice() { return ops().then((m) => m.openGpuDevice(this)); }
 
@@ -570,55 +539,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   setScene(input) {
     if (this.disposed) throw new Error('setScene after dispose');
     if (!this.initialized && !this._world && !this.deviceLost) throw new Error('setScene before init');
-    const scene = asScene(input), env = normalizeEnvironment(scene.environment ?? this.opts.environment);
-    if (!this.initialized) {
-      this._pendingScene = scene;
-      this._applyEnvironment(env); this.setLights(scene.lights);
-      return Promise.resolve(this._recovery);
-    }
-    this._world?.dispose(); this._strands?.destroy?.(); this._strands = this._strandsLoading = null; this._pipes?.setSunVisActive?.(false); this._textures.restart(); this._invalidateBundles();
-    this._resetOrigin(this.opts.floatingOrigin?.update ? this.opts.floatingOrigin : { sectorSize: this._floatingOrigin.sectorSize });
-    this._prevViewProj64 = null;
-    try { this._world = this._makeWorld(scene); } catch (e) { this._world = this._makeWorld({ objects: [] }); this._sync(); throw e; }
-    this._world.motionActive = this._motionRequests > 0 || Boolean(this._settings.taa);
-    const wantStencil = this._worldNeedsStencil();
-    this._ensureStencilFormat(wantStencil);
-    this._applyEnvironment(env); this.setLights(scene.lights);
-    const lxWait = opsMod?.prepLightExtOp?.(this) ?? null;
-    // Pass scene traits & simplicity flags BEFORE compiling pO/sky/shO so frame 0 compiles each ONCE!
-    this._world.traits = this._computeSceneTraits(this._world);
-    this._pipes.traits = this._world.traits;
-    this._pipes.simpleFlags = this._computeSimpleFlags(this._world);
-    this._scValid = this._lcValid = false; this._localShadowCache.length = 0;
-    this._taaReset = true; this._hasDepth = false; this._fullWarmed = false; this._sunShadowDirty = this._sunShadowInvalid = true; this._staticSunCount = 0; this._lastShadowVer = -1;
-    if (this._clipGrids) for (const g of this._clipGrids) g.invalidateAll();
-    const sm = typeof scene.style === 'string' ? scene.style : scene.style?.mode;
-    if (sm && sm !== 'pbr') this.setStyle(scene.style);
-    if (scene.giVolumes?.length) this.setGI({ volumes: scene.giVolumes });
-    if (scene.decals?.length) this.setDecals(scene.decals);
-    if (scene.areaLights?.length) this.setAreaLights(scene.areaLights);
-    // Avoid compiling unused HDR pO during frame-0 direct-to-swapchain boot (P-16a cold compile speed + P-12 direct scatter!).
-    const wantDirectBoot = !this._wantHdr() && !this._working('render').length
-      && this._world.scatter.every((sc) => !sc.material.look.fieldGraph?.wgsl)
-      && [...this._world.records].every((r) => !r.visible || (!r.mesh.deforms && !r.material.look.fieldGraph?.wgsl && (r.layer ?? r.material.look.layer) === 'opaque'));
-    this._preferDirect = wantDirectBoot;
-    let syncWait;
-    try { syncWait = this._sync(); } finally { this._preferDirect = false; }
-    // Kick off only the exact pipelines needed for frame 0 (single-pass trimmed compile; defer unused bloom/SSAO/shadow!).
-    const bootWaits = [];
-    opsMod.syncAutoPhase0Op(this, this._world, bootWaits);
-    const lists = this._world.lists, direct = this._canUseDirectPath(lists, this._working('render'), {}, null);
-    const { trimNeed, plainNeed } = opsMod.planBootPipesOp(this, direct, lists, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS);
-    const trimU = [...new Set(trimNeed)];
-    bootWaits.push(syncWait, lxWait ? lxWait.then(() => (!this.disposed && !this.deviceLost && this._pipes && this._world ? this._pipes.ensureTrimmed(trimU, this._world.traits) : undefined)) : this._pipes.ensureTrimmed(trimU, this._world.traits));
-    if (!direct || wantStencil) {
-      bootWaits.push(loadHdrFrame().then(() => {
-        if (!this.disposed && !this.deviceLost && this._pipes) { this._ensureOptionalTargets(!direct); this._bind(); }
-      }));
-    }
-    this._ensureOptionalTargets(!direct);
-    if (plainNeed.length) bootWaits.push(this._pipes.start([...new Set(plainNeed)]));
-    return Promise.all(bootWaits).then(() => undefined);
+    const args = { asScene, normalizeEnvironment, loadHdrFrame, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS };
+    return opsMod ? opsMod.runSetSceneOp(this, input, args) : ops().then((m) => m.runSetSceneOp(this, input, args));
   }
 
   _sync() {
@@ -735,143 +657,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   // --- a frame ---
 
-  _writeFrame(cam, time, viewport) {
-    const s = this._settings, e = s.environment, eye = cam.pos ?? cam.position ?? cam.eye ?? [0, 3, 10], target = cam.target ?? cam.lookAt ?? [0, 0, 0], rawUp = cam.up ?? [0, 1, 0];
-    const roll = Number.isFinite(cam.roll) ? cam.roll : 0;
-    const camUp = roll && !cam.view ? applyCameraRoll(eye, target, rawUp, roll) : rawUp;
-    const principalOffset = cam.principalOffset ?? null;
-    const given = cam.fovY ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given;
-    const aspect = Math.max(1, viewport?.[2] ?? this.width) / Math.max(1, viewport?.[3] ?? this.height), near = cam.near ?? 0.05, far = cam.far ?? 1500;
-    const steady = this._steadyViewProj, vp = this._viewProj, taa = this._has('taa') && !viewport;
-
-    const fo = this._floatingOrigin, sSec = fo.sectorSize, prevOx = this._rteOrigin[0], prevOy = this._rteOrigin[1], prevOz = this._rteOrigin[2];
-    const maxAbs = Math.max(Math.abs(Number(eye[0] ?? 0)), Math.abs(Number(eye[1] ?? 0)), Math.abs(Number(eye[2] ?? 0)));
-    const useRte = this._rteActive ? maxAbs >= sSec * 0.5 : maxAbs >= sSec;
-    this._rteActive = useRte;
-    const upd = fo.update(eye, useRte);
-    const ox = useRte ? upd.rteOrigin64[0] : 0, oy = useRte ? upd.rteOrigin64[1] : 0, oz = useRte ? upd.rteOrigin64[2] : 0;
-    const rteChanged = ox !== prevOx || oy !== prevOy || oz !== prevOz;
-    this._trueAltitudeY64 = Number(eye[1] ?? 0);
-    this._rteShifted = rteChanged;
-    if (rteChanged) {
-      this._world.setRteOrigin(ox, oy, oz);
-      this._world.instances.flush();
-      this._lightsDirty = true;
-      this._lightsVersion++;
-      this._scValid = false;
-      this.invalidateSunShadow();
-      fo.packParticleShiftDelta(this._particleShiftDelta);
-    } else {
-      this._particleShiftDelta.fill(0);
-    }
-    const eyeRel = useRte ? [eye[0] - ox, eye[1] - oy, eye[2] - oz] : eye;
-    const targetRel = useRte ? [target[0] - ox, target[1] - oy, target[2] - oz] : target;
-
-    if (this._prevViewProj) {
-      if (rteChanged && this._prevViewProj64) rebasePrevVp(this._prevViewProj64, [prevOx, prevOy, prevOz], [ox, oy, oz], this._prevViewProj);
-      else this._prevViewProj.set(steady);
-    }
-    const activeProj = cam.projReversedZ ?? cam.proj ?? mat4.perspectiveReversedZ(fov, aspect, near, far, this._projection, principalOffset);
-    if (useRte) {
-      mat4.lookAt(eyeRel, targetRel, camUp, this._v64);
-      mat4.multiply(activeProj, this._v64, this._vp64);
-      for (let i = 0; i < 16; i++) steady[i] = this._vp64[i];
-    } else {
-      const whole = cam.viewProjReversedZ ?? cam.viewProj;
-      if (whole) steady.set(whole);
-      else mat4.multiply(activeProj, cam.view ?? mat4.lookAt(eye, target, camUp, this._view), steady);
-      for (let i = 0; i < 16; i++) this._vp64[i] = steady[i];
-    }
-    this._prevViewProj ??= Float32Array.from(steady);
-    this._prevViewProj64 ??= new Float64Array(16);
-    this._prevViewProj64.set(this._vp64);
-    vp.set(steady);
-    const drsActive = !viewport && !this._aside && this._drsScale < 0.999;
-    const drsW = drsActive ? (this.width >= 2 ? Math.max(2, Math.round(this.width * this._drsScale) & ~1) : 1) : this.width;
-    const drsH = drsActive ? (this.height >= 2 ? Math.max(2, Math.round(this.height * this._drsScale) & ~1) : 1) : this.height;
-    let jx = 0, jy = 0;
-    const tu = !viewport ? this._ext?.state?.taau : null;
-    if (tu) { const j = tu.getJitter(this._frame); this._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
-    else {
-      this._taauJitter = null;
-      if (taa) { const k = this._frame & 15; jx = (HALTON_X[k] - 0.5) * (2 / drsW); jy = (HALTON_Y[k] - 0.5) * (2 / drsH); }
-    }
-    if (jx || jy) for (let c = 0; c < 16; c += 4) { vp[c] += jx * steady[c + 3]; vp[c + 1] += jy * steady[c + 3]; }
-    mat4.invert(vp, this._invViewProj);
-
-    const ahead = vec3.normalize(vec3.sub(targetRel, eyeRel)), right = vec3.normalize(vec3.cross(ahead, camUp)), up = vec3.cross(right, ahead), tan = Math.tan(fov / 2);
-    const offX = principalOffset ? (Number(principalOffset[0]) || 0) : (activeProj[15] === 0 ? -(activeProj[8] || 0) : 0);
-    const offY = principalOffset ? (Number(principalOffset[1]) || 0) : (activeProj[15] === 0 ? -(activeProj[9] || 0) : 0);
-    const vsmOn = Boolean(this._worldPasses?.vsmActive);
-    const sun = e.sunDir, shadow = s.shadows && !vsmOn ? e.shadowStrength : 0, distance = Math.max(0.2, vec3.dist(eyeRel, targetRel)), last = this._lastPose;
-    if (!this._aside) {
-      if (last && (vec3.dist(eye, last.eye) > distance * 0.5 || vec3.dot(ahead, last.ahead) < 0.7)) this._hasDepth = false;
-      this._lastPose = { eye: [eye[0], eye[1], eye[2]], ahead };
-    }
-
-    const [sun0, sun1] = this._sunMatrices;
-    let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, singleCascade = false, sunDirty = false;
-    if (shadow > 0.001 && opsMod) {
-      ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty } = opsMod.updateSunShadows(this, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
-    } else {
-      this._shadowArea = null;
-      this._activeSunCascades = 0;
-    }
-    this._sunShadowDirty = sunDirty;
-    extractReversedZFrustumPlanes(steady, this._frustum);
-
-    const f = this._fF, u = this._fU, smooth = s.aov === 0, hdri = this._hdri?.isActive ? this._hdri : null;
-    const skyBaked = !hdri && e.preset !== 'studio' && e.cloudCoverage > 0.01 && Boolean(this._skyBaker);
-    f.set(vp, 0); f.set(this._invViewProj, 16); f.set(sun0, 32);
-    const sx = tan * aspect, rx = right[0] * sx, ry = right[1] * sx, rz = right[2] * sx, ux = up[0] * tan, uy = up[1] * tan, uz = up[2] * tan;
-    const vpW = this._aside && viewport ? viewport[2] : drsW, vpH = this._aside && viewport ? viewport[3] : drsH;
-    const bgCol = e.backgroundColor, isStudio = e.preset === 'studio', szC = isStudio && bgCol ? bgCol : e.skyZenith;
-    f.set([
-      eyeRel[0], eyeRel[1], eyeRel[2], time, rx, ry, rz, near, ux, uy, uz, far,
-      ahead[0] - offX * rx - offY * ux, ahead[1] - offX * ry - offY * uy, ahead[2] - offX * rz - offY * uz, fov,
-      vpW, vpH, 1 / vpW, 1 / vpH, sun[0], sun[1], sun[2], e.sunIntensity,
-      e.sunColor[0], e.sunColor[1], e.sunColor[2], e.ambientIntensity,
-      szC[0], szC[1], szC[2], e.cloudCoverage,
-      e.skyHorizon[0], e.skyHorizon[1], e.skyHorizon[2], this._ext?.froxelFogActive ? 0 : e.fogDensity,
-      e.groundColor[0], e.groundColor[1], e.groundColor[2], e.fogHeightFalloff,
-      e.waterLevel - oy, e.windSpeed, e.windDir[0], e.windDir[1],
-      e.exposure, e.bloomStrength, e.bloomThreshold, e.vignette,
-    ], 48);
-    const wetH = this._oceanIfft?.shoreWetness ?? 0;
-    const wetBits = wetH > 0.001 ? ((1 << 27) | ((clamp(Math.round(wetH / 0.2), 1, 15) & 15) << 28)) : 0;
-    u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((this._frame & 0x003fffff) | (this._hdrCanvas ? (1 << 22) : 0) | (bgCol ? (1 << 23) : 0) | ((this._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
-    for (let k = 0; k < 3; k++) {
-      const b = e.softboxes[k], o = 100 + k * 8;
-      f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], o);
-    }
-    if (!isStudio && bgCol) f.set(bgCol, 120);
-    const hasSunCasters = Boolean(this._shadowArea && this._world && (this._world.lists.shadow.length + this._working('shadow').length > 0 || this._world.scatter.some((sc) => !sc.hidden && sc.castShadow)));
-    this._hasSunCasters = hasSunCasters;
-    f.set([this._shadowSize, e.shadowNormalBias ?? clamp(sharpRadius * 0.0018, 0.00012, 0.036), 0.00055, hasSunCasters ? shadow : 0], 124);
-    const ld = this._lightsDirty;
-    if (ld) { this._writeLights(); this._hadLights = s.lights.length > 0; }
-    if (ld || this._hadLights) f.set(this._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
-    if (s.lights.length > MAX_UNIFORM_LIGHTS) opsMod?.updateClusterZBounds(this, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT);
-    f.set(sun0, 256); f.set(sun1, 272);
-    const xe = this._ext?.state?.xegtao, prevT = this._aside ? time : this._prevTime;
-    f.set([
-      singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? clamp(wideRadius * 0.002, 0.00015, 0.068), 0.00075, singleCascade ? 1.0 : sharpRadius * 0.3,
-      Number((s.ssao || s.ssgi || Boolean(xe)) && smooth), xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
-    ], 288);
-    f.set(this._prevViewProj, 296);
-    f.set([
-      hdri ? e.hdriIntensity : skyBaked ? 1.0 : 0, hdri ? e.hdriRotation : 0, hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : skyBaked ? Math.max(0, this._skyBaker.mipCount - 1) : 0, hdri ? (e.hdriBackground ? 2 : 1) : skyBaked ? 0.5 : 0,
-      this._has('ssr') ? e.ssrStrength : 0, taa ? (this._taaReset ? 1 : 0.1) : 0, jx, jy,
-      prevT, Math.max(0, time - prevT), drsActive ? drsW / this.width : 1.0, drsActive ? drsH / this.height : 1.0,
-    ], 312);
-    this._packClipPlanes(ox, oy, oz, useRte);
-    this.device.queue.writeBuffer(this._frameBuffer, 0, this._frameData);
-    this._uploadBytesFrame += this._frameData.byteLength;
-
-    this._world.traits = this._computeSceneTraits(this._world, e, s, Boolean(hdri), shadow, u[324] > 0);
-    this._farTexel = (2 * wideRadius) / Math.max(this._shadowSize, 256);
-    return eyeRel;
-  }
+  _writeFrame(cam, time, viewport) { return opsMod.writeFrameOp(this, cam, time, viewport); }
 
   _packClipPlanes(ox, oy, oz, useRte) { opsMod?.packClipPlanesOp(this, ox, oy, oz, useRte); }
   _writeLights() { opsMod?.writeLightsOp(this, LOCAL_SHADOW_SIZE); }
@@ -1239,6 +1025,21 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   getTelemetry(opts) {
     if (opts?.exact) return this._readScatter(this._world).then(() => this._telemetrySnapshot());
     return this._telemetrySnapshot();
+  }
+
+  /** Lightweight timing-only snapshot (`G-04`/`G-05`, zero VRAM ledger work). Pass `{ drain: true }` to consume queued samples. */
+  getTimings(opts) {
+    const p = this._tsProf;
+    const samples = p ? (opts?.drain ? p.recentSamples.splice(0) : p.recentSamples.map((s) => ({ ...s, passTimingsMs: { ...s.passTimingsMs } }))) : [];
+    return {
+      cpuSubmitMs: Number((this._counts?.cpuSubmitMs ?? 0).toFixed(2)),
+      gpuFrameMs: p?.gpuFrameMs ?? null,
+      gpuFrameSpanMs: p?.gpuFrameSpanMs ?? null,
+      gpuSampleFrameId: p?.sampleFrameId ?? null,
+      gpuDroppedSamples: p?.droppedSamples ?? 0,
+      passTimingsMs: p ? { ...p.passTimingsMs } : null,
+      samples,
+    };
   }
 
   runGpuBenchmark(frames = 120, camera = null) { return ops().then((m) => m.runBenchmark(this, frames, camera)); }

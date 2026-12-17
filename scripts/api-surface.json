@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "major": 1,
   "sinceVersion": "1.5.0",
-  "lockedAtVersion": "1.6.1",
+  "lockedAtVersion": "1.7.0",
   "abi": {
     "WASM_ABI_VERSION": 7,
     "G4PACK_MAGIC": "G4PK",
@@ -329,6 +329,7 @@
       "WebGpuCinemaRenderer": "function",
       "alignedStorageSlice": "function",
       "buildGpuDeviceDesc": "function",
+      "computeStrandAbsorption": "function",
       "createProceduralStudioHDRI": "function",
       "sampleOceanHeight": "function",
       "sampleOceanState": "function"
@@ -2315,6 +2316,7 @@
           "blending?",
           "cavityDarken?",
           "clearcoat?",
+          "clearcoatIor?",
           "clearcoatMode?",
           "clearcoatNormalTexture?",
           "clearcoatRoughness?",
@@ -2359,6 +2361,7 @@
           "metallic?",
           "metallicRoughnessTexture?",
           "name?",
+          "normalSpace?",
           "normalStrength?",
           "normalTexture?",
           "occlusionTexture?",
@@ -2481,6 +2484,7 @@
           "baseColorTexture",
           "cavityDarken",
           "clearcoat",
+          "clearcoatIor?",
           "clearcoatMode?",
           "clearcoatNormalTexture",
           "clearcoatRoughness",
@@ -2513,6 +2517,7 @@
           "metallic",
           "metallicRoughnessTexture",
           "name",
+          "normalSpace?",
           "normalStrength",
           "normalTexture",
           "occlusionTexture",
@@ -2744,6 +2749,7 @@
         "Std140FieldLayout",
         "Std430StructFieldLayout",
         "Std430StructLayout",
+        "TextureLoadOptions",
         "TextureSampleOptions",
         "UniformOptions",
         "VarExpr",
@@ -2811,8 +2817,10 @@
           "wgslVertex"
         ],
         "DefineMaterialOptions": [
+          "clearcoatIor?",
           "file?",
           "line?",
+          "normalSpace?",
           "sourceTag?",
           "textures?"
         ],
@@ -2834,12 +2842,15 @@
           "distance",
           "div",
           "dot",
+          "dpdx",
+          "dpdy",
           "eq",
           "estimatedCost",
           "exp",
           "fbm",
           "floor",
           "fract",
+          "fwidth",
           "g",
           "gb",
           "ge",
@@ -2914,8 +2925,12 @@
           "sampleType?",
           "sampler?",
           "samplerName?",
+          "source?",
+          "srgb?",
           "texture?",
-          "view?"
+          "view?",
+          "wrapS?",
+          "wrapT?"
         ],
         "FbmOptions": [
           "gain?",
@@ -2946,12 +2961,15 @@
           "distance",
           "div",
           "dot",
+          "dpdx",
+          "dpdy",
           "eq",
           "exp",
           "fbm",
           "float",
           "floor",
           "fract",
+          "fwidth",
           "ge",
           "gt",
           "input",
@@ -2959,6 +2977,7 @@
           "le",
           "length",
           "linearToSrgb",
+          "loadTexture",
           "localPos",
           "log",
           "lt",
@@ -3030,10 +3049,13 @@
           "cameraPos?",
           "cavity?",
           "curvature?",
+          "derivativeFootprint?",
+          "loadTexture?",
           "localPos?",
           "normal?",
           "pos?",
           "position?",
+          "sampleTexture?",
           "tangent?",
           "thickness?",
           "time?",
@@ -3122,6 +3144,8 @@
         "MaterialChannelsInput": [
           "ao?",
           "clearcoat?",
+          "clearcoatIor?",
+          "clearcoatNormal?",
           "clearcoatRoughness?",
           "color?",
           "displacementSpace?",
@@ -3130,6 +3154,7 @@
           "maxDisplacement?",
           "metallic?",
           "normal?",
+          "normalSpace?",
           "positionOffset?",
           "roughness?",
           "sheen?",
@@ -3137,11 +3162,13 @@
           "sheenRoughness?",
           "specular?",
           "sss?",
+          "thickness?",
           "transmission?",
           "vertexNormal?"
         ],
         "MaterialDesc": [
           "clearcoat",
+          "clearcoatIor?",
           "color",
           "emissive",
           "estimatedCost",
@@ -3153,6 +3180,7 @@
           "kind",
           "metallic",
           "name",
+          "normalSpace?",
           "roughness",
           "sourceTag",
           "uniforms"
@@ -3169,8 +3197,14 @@
           "extendedChannels?",
           "glsl",
           "hasAnalyticalHeightGrad",
+          "hasClearcoatIor?",
+          "hasClearcoatNormal?",
+          "hasClearcoatRoughness?",
           "hasControlFlow?",
+          "hasNormal?",
+          "hasSss?",
           "hasSurfaceStage?",
+          "hasThickness?",
           "hasVertexStage?",
           "hash",
           "heightGradFn",
@@ -3179,6 +3213,7 @@
           "isDynamic",
           "maxDisplacement?",
           "maxDisplacementSource?",
+          "normalSpace?",
           "optimizationReport",
           "sourceTags",
           "textures?",
@@ -3196,6 +3231,8 @@
         "MaterialSample": [
           "ao?",
           "clearcoat",
+          "clearcoatIor?",
+          "clearcoatNormal?",
           "clearcoatRoughness?",
           "color",
           "emissive",
@@ -3208,11 +3245,14 @@
           "sheenRoughness?",
           "specular?",
           "sss?",
+          "thickness?",
           "transmission?"
         ],
         "NormalizedMaterialChannels": [
           "ao?",
           "clearcoat",
+          "clearcoatIor?",
+          "clearcoatNormal?",
           "clearcoatRoughness?",
           "color",
           "emissive",
@@ -3225,6 +3265,7 @@
           "sheenRoughness?",
           "specular?",
           "sss?",
+          "thickness?",
           "transmission?"
         ],
         "Std140FieldLayout": [
@@ -3249,8 +3290,17 @@
           "byteStride",
           "fields"
         ],
-        "TextureSampleOptions": [
+        "TextureLoadOptions": [
+          "dimension?",
           "layer?",
+          "level?",
+          "texture?"
+        ],
+        "TextureSampleOptions": [
+          "dimension?",
+          "grad?",
+          "layer?",
+          "level?",
           "sampler?",
           "texture?"
         ],
@@ -3267,6 +3317,7 @@
         ],
         "VertexEvalInputs": [
           "instanceId?",
+          "loadTexture?",
           "prevTime?",
           "sampleTexture?",
           "tangent?",
@@ -4471,6 +4522,8 @@
         "GpuPickResult",
         "GpuRenderToTextureHandle",
         "GpuTelemetry",
+        "GpuTimestampSample",
+        "GpuTimingsSnapshot",
         "GpuVramLedgerEntry",
         "GpuVramLedgerSnapshot",
         "HdriEnvironment",
@@ -4509,8 +4562,10 @@
         "ShoreBathymetryOptions",
         "ShoreBathymetryResult",
         "ShoreBathymetrySource",
+        "StrandAbsorptionParams",
         "StrandDesc",
         "StrandPatch",
+        "StrandSurfaceBinding",
         "StudioHdriSettings",
         "ToneMappingMode",
         "TransformEdit",
@@ -4522,6 +4577,7 @@
         "WebGpuCinemaRendererOptions",
         "alignedStorageSlice",
         "buildGpuDeviceDesc",
+        "computeStrandAbsorption",
         "createProceduralStudioHDRI",
         "sampleOceanHeight",
         "sampleOceanState"
@@ -4891,6 +4947,21 @@
           "vramLedger?",
           "width"
         ],
+        "GpuTimestampSample": [
+          "frameId",
+          "gpuFrameMs",
+          "gpuFrameSpanMs",
+          "passTimingsMs"
+        ],
+        "GpuTimingsSnapshot": [
+          "cpuSubmitMs",
+          "gpuDroppedSamples",
+          "gpuFrameMs",
+          "gpuFrameSpanMs",
+          "gpuSampleFrameId",
+          "passTimingsMs",
+          "samples"
+        ],
         "GpuVramLedgerEntry": [
           "bytes",
           "count",
@@ -5229,6 +5300,15 @@
           "texture",
           "view"
         ],
+        "StrandAbsorptionParams": [
+          "absorption?",
+          "azimuthalRoughness?",
+          "baseColor?",
+          "betaN?",
+          "color?",
+          "melanin?",
+          "melaninRedness?"
+        ],
         "StrandDesc": [
           "absorption?",
           "alpha?",
@@ -5246,7 +5326,9 @@
           "curvePositions?",
           "curveRadii?",
           "cuticleTilt?",
+          "cvColors?",
           "cvCount?",
+          "cvMelanin?",
           "defaultRadius?",
           "domDensity?",
           "domSize?",
@@ -5268,12 +5350,24 @@
           "roughness?",
           "seed?",
           "softTips?",
+          "strandMelanin?",
           "strandOffsets?",
+          "strandRedness?",
+          "strandSeed?",
+          "surfaceBinding?",
           "tipFadeStart?",
           "tipRadius?",
           "transform?",
           "vertexCount?",
           "visible?"
+        ],
+        "StrandSurfaceBinding": [
+          "barycentrics",
+          "restNormals?",
+          "restPositions?",
+          "restTangents?",
+          "targetId",
+          "triangleIndices"
         ],
         "StudioHdriSettings": [
           "exposure?",
@@ -5395,6 +5489,7 @@
           "getPrevViewProj",
           "getResolvedDepthView",
           "getTelemetry",
+          "getTimings",
           "getWorldSubsystems",
           "hasValidPrevDepth",
           "height",
@@ -6247,7 +6342,9 @@
           "droppedTiles",
           "overflow",
           "perLodVisible",
+          "statsScope?",
           "totalClusters",
+          "traversalOverflowCount?",
           "virtualTriangles",
           "visibleClusters",
           "visibleTriangles"
@@ -7797,6 +7894,7 @@
           "getPrevViewProj",
           "getResolvedDepthView",
           "getTelemetry",
+          "getTimings",
           "getWorldSubsystems",
           "hasValidPrevDepth",
           "inspect",
@@ -7998,7 +8096,8 @@
           "coneWeight?",
           "forceJs?",
           "maxTris?",
-          "maxVerts?"
+          "maxVerts?",
+          "targetReduction?"
         ],
         "BuildSdfMeshWasmOptions": [
           "boundsHalf?",

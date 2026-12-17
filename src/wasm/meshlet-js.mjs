@@ -493,10 +493,11 @@ function partitionClustersJs(clusters, levelIndices, vCount, targetGroupSize) {
   return groups;
 }
 
-function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight, relaxOpenBorders = false, creaseState = null) {
+function simplifyGroupJs(positions, normals, uvs, groupTris, globalLocked, attrWeight, relaxOpenBorders = false, creaseState = null, targetReduction = 0.5) {
   const tCnt = groupTris.length;
   if (tCnt <= 4) return { tris: groupTris.slice(), error: 0 };
-  const targetTris = Math.max(2, tCnt >> 1);
+  const retain = Math.max(0.25, Math.min(0.75, 1 - (Number.isFinite(targetReduction) ? targetReduction : 0.5)));
+  const targetTris = Math.max(2, Math.min(Math.max(2, tCnt - 1), Math.round(tCnt * retain)));
 
   const g2l = new Map();
   const l2g = [];
@@ -959,6 +960,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
   const maxTris = Math.max(16, Math.min(124, opts.maxTris ?? 124));
   const coneWeight = opts.coneWeight ?? 0.5;
   const attrWeight = opts.attrWeight ?? 0.5;
+  const targetReduction = Math.max(0.25, Math.min(0.75, opts.targetReduction ?? 0.5));
 
   let normals = normalsIn;
   if (!normals || normals.length < vCount * 3) {
@@ -1040,7 +1042,7 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
       }
       if (!Number.isFinite(minChildErr)) minChildErr = 0;
       const gSphere = mergeSpheres(gSpheres);
-      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState);
+      const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState, targetReduction);
       if (simpTris.length < gTris.length) levelReduced = true;
       const parentErr = Math.max(maxChildErr + extent * 1e-5, Math.hypot(maxChildErr, qemErr));
       const madeProgress = simpTris.length >= 2 && (simpTris.length * 10 <= gTris.length * 9 || (parts.length > 1 && lodLevel < 13) || (parts.length === 1 && simpTris.length < gTris.length));

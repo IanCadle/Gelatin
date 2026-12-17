@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/release-Gelatin%201.6.1-2563eb?style=flat-square" alt="Gelatin 1.6.1" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/release-Gelatin%201.7.0-2563eb?style=flat-square" alt="Gelatin 1.7.0" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/runtime%20deps-0-0f172a?style=flat-square" alt="Zero Runtime Dependencies" />

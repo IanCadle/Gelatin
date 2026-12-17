@@ -115,6 +115,12 @@ export interface Expr {
   atan2(x: ExprInput): Expr;
   exp(): Expr;
   log(): Expr;
+  /** Screen-space derivative sum `|d/dx| + |d/dy|` in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  fwidth(): Expr;
+  /** Screen-space X partial derivative in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  dpdx(): Expr;
+  /** Screen-space Y partial derivative in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  dpdy(): Expr;
 
   dot(other: ExprInput): Expr;
   cross(other: ExprInput): Expr;
@@ -175,12 +181,32 @@ export interface TextureSampleOptions {
   sampler?: string;
   /** Optional integer/float array layer index when sampling a `'2d-array'` texture. */
   layer?: ExprInput;
+  /** Optional explicit mip level (`textureSampleLevel` / `textureLod`); uniformity-free inside `If`/`Loop`. */
+  level?: ExprInput;
+  /** Optional explicit `[ddx, ddy]` screen-space coordinate derivatives (`textureSampleGrad` / `textureGrad`); uniformity-free inside `If`/`Loop`. */
+  grad?: readonly [ExprInput, ExprInput];
+  /** Optional explicit texture dimension override (`'2d' | '2d-array' | '3d' | 'cube'`). */
+  dimension?: '2d' | '2d-array' | '3d' | 'cube';
+}
+
+export interface TextureLoadOptions {
+  texture?: string;
+  /** Optional integer/float array layer index when fetching from a `'2d-array'` texture. */
+  layer?: ExprInput;
+  /** Optional explicit integer mip level (default `0`). */
+  level?: ExprInput;
+  /** Optional explicit texture dimension override (`'2d' | '2d-array' | '3d'`). */
+  dimension?: '2d' | '2d-array' | '3d';
 }
 
 /** External GPU texture binding descriptor for `defineMaterial({ textures })` bound in `@group(2)`. */
 export interface ExternalMaterialTextureDesc {
   dimension?: '2d' | '2d-array' | '3d' | 'cube';
   sampleType?: 'float' | 'unfilterable-float';
+  source?: unknown;
+  srgb?: boolean;
+  wrapS?: number;
+  wrapT?: number;
   view?: unknown;
   texture?: unknown;
   sampler?: unknown;
@@ -206,7 +232,8 @@ export interface VertexEvalInputs extends FieldEvalInputs {
   prevTime?: number;
   instanceId?: number;
   vertexColor?: readonly [number, number, number, number];
-  sampleTexture?: (uv: readonly [number, number], opts: TextureSampleOptions) => readonly [number, number, number, number];
+  sampleTexture?: (texture: string, u: number, v: number, w?: number, lod?: number) => readonly number[];
+  loadTexture?: (texture: string, x: number, y: number, zOrLayer?: number, level?: number) => readonly number[];
 }
 
 export interface VertexEvalResult {
@@ -228,7 +255,7 @@ export interface CompiledVertexField {
   usesTime: boolean;
   usedInputs: string[];
   usedUniforms: FieldUniformDesc[];
-  texturesUsed: Array<{ texture: string; sampler: string }>;
+  texturesUsed: Array<{ texture: string; sampler: string | null; dimension?: string }>;
   hoistedNonUniformTextureIds: number[];
   diagnostics: Array<{ level: string; code: string; message: string }>;
   wgsl: string;
@@ -281,9 +308,11 @@ export interface FieldBuilderContext {
   Continue(): void;
   /** Cast a loop index or scalar expression to `f32`. */
   toFloat(x: ExprInput): Expr;
-  /** Uniformity-safe texture sample (auto-hoists `dpdx`/`dpdy` + `textureSampleGrad` inside `If`/`Loop`). */
+  /** Uniformity-safe texture sample (auto-hoists `dpdx`/`dpdy` + `textureSampleGrad` inside `If`/`Loop`, or uses explicit `level`/`grad`). */
   sampleTexture(uv: ExprInput, opts?: TextureSampleOptions): Expr;
   textureSample(uv: ExprInput, opts?: TextureSampleOptions): Expr;
+  /** Exact integer texel fetch (`textureLoad` / `texelFetch`), uniformity-free with zero extra sampler slots. */
+  loadTexture(coord: ExprInput, opts?: TextureLoadOptions): Expr;
   noise2D(p: ExprInput): Expr;
   input(name: string, type?: FieldType): Expr;
   /** A value to change later with `viewer.setUniform()`. A number or array alone gives the default and the type: `uniform('tide', 0.5)`. */
@@ -334,6 +363,12 @@ export interface FieldBuilderContext {
   atan2(y: ExprInput, x: ExprInput): Expr;
   exp(x: ExprInput): Expr;
   log(x: ExprInput): Expr;
+  /** Screen-space derivative sum `|d/dx| + |d/dy|` in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  fwidth(x: ExprInput): Expr;
+  /** Screen-space X partial derivative in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  dpdx(x: ExprInput): Expr;
+  /** Screen-space Y partial derivative in fragment stage (`0` in vertex / CPU unless `derivativeFootprint` is supplied). */
+  dpdy(x: ExprInput): Expr;
   dot(a: ExprInput, b: ExprInput): Expr;
   cross(a: ExprInput, b: ExprInput): Expr;
   normalize(a: ExprInput): Expr;
@@ -385,7 +420,7 @@ export type MaterialSettings = Pick<MaterialInput,
   | 'extensions' | 'extras'>;
 
 /** What a `defineMaterial()` builder returns: expressions for surface/vertex channels, plus any plain material setting. */
-export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission' | 'clearcoatRoughness' | 'sss'> {
+export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmission' | 'thickness' | 'clearcoatRoughness' | 'sss'> {
   color?: ExprInput;
   roughness?: ExprInput;
   metallic?: ExprInput;
@@ -394,12 +429,20 @@ export interface MaterialChannelsInput extends Omit<MaterialSettings, 'transmiss
   emissive?: ExprInput;
   clearcoat?: ExprInput;
   clearcoatRoughness?: ExprInput;
+  /** Per-pixel clearcoat index of refraction (`1.0..3.0`, default `1.5`, e.g. `1.333` for water/tear film). */
+  clearcoatIor?: ExprInput;
+  /** Per-pixel clearcoat surface normal (`vec3`, in `normalSpace` — default tangent-space `(0, 0, 1)`). */
+  clearcoatNormal?: ExprInput;
+  /** Per-pixel optical/dermal thickness (`f32`, overrides vertex `attr.w` in SSSS thin-tissue transmission). */
+  thickness?: ExprInput;
   specular?: ExprInput;
   sheenColor?: ExprInput;
   sheenRoughness?: ExprInput;
   sss?: ExprInput;
-  /** Optional tangent-space normal vector (`vec3`, default `(0, 0, 1)`). */
+  /** Optional surface normal vector (`vec3`, in `normalSpace` — default tangent-space `(0, 0, 1)`). */
   normal?: ExprInput;
+  /** Coordinate space for `normal` and `clearcoatNormal` channels (`'tangent'` default, or `'world'`). */
+  normalSpace?: 'tangent' | 'world';
   ao?: ExprInput;
   sheen?: ExprInput;
   transmission?: ExprInput;
@@ -423,7 +466,10 @@ export interface NormalizedMaterialChannels {
   ao?: Expr;
   sheen?: Expr;
   transmission?: Expr;
+  thickness?: Expr;
   clearcoatRoughness?: Expr;
+  clearcoatIor?: Expr;
+  clearcoatNormal?: Expr;
   specular?: Expr;
   sheenColor?: Expr;
   sheenRoughness?: Expr;
@@ -450,6 +496,12 @@ export interface FieldEvalInputs {
   viewDir?: Vec3Input;
   cameraPos?: Vec3Input;
   uniforms?: Record<string, number | readonly number[] | boolean>;
+  /** Optional CPU texture sampler callback `(texture, u, v, wOrLayer?, lod?) => [r, g, b, a]`. */
+  sampleTexture?: (texture: string, u: number, v: number, w?: number, lod?: number) => readonly number[];
+  /** Optional CPU exact integer texel fetch callback `(texture, x, y, zOrLayer?, level?) => [r, g, b, a]`. */
+  loadTexture?: (texture: string, x: number, y: number, zOrLayer?: number, level?: number) => readonly number[];
+  /** Optional CPU footprint value returned by `fwidth`/`dpdx`/`dpdy` (default `0` / zero vector). */
+  derivativeFootprint?: number | readonly number[];
 }
 
 export interface MaterialSample {
@@ -462,7 +514,10 @@ export interface MaterialSample {
   ao?: number;
   sheen?: number;
   transmission?: number;
+  thickness?: number;
   clearcoatRoughness?: number;
+  clearcoatIor?: number;
+  clearcoatNormal?: Vec3;
   specular?: number;
   sheenColor?: Vec3;
   sheenRoughness?: number;
@@ -562,6 +617,14 @@ export interface MaterialFieldGraph {
   hasAnalyticalHeightGrad: boolean;
   heightGradFn: string | null;
   extendedChannels?: string[];
+  hasThickness?: boolean;
+  hasClearcoatIor?: boolean;
+  hasClearcoatNormal?: boolean;
+  hasNormal?: boolean;
+  hasSss?: boolean;
+  hasClearcoatRoughness?: boolean;
+  /** Coordinate space of `normal` and `clearcoatNormal` outputs (`'tangent'` default, or `'world'`). */
+  normalSpace?: 'tangent' | 'world';
   hasVertexStage?: boolean;
   hasSurfaceStage?: boolean;
   hasControlFlow?: boolean;
@@ -573,7 +636,7 @@ export interface MaterialFieldGraph {
   evalVertexCpu?: (inputs?: VertexEvalInputs) => VertexEvalResult;
   evalSurfaceCpu?: (inputs?: VertexEvalInputs) => Partial<MaterialSample> & Record<string, unknown>;
   vertexCompiled?: CompiledVertexField;
-  texturesUsed?: Array<{ texture: string; sampler: string }>;
+  texturesUsed?: Array<{ texture: string; sampler: string | null; dimension?: string }>;
   /** External `@group(2)` textures declared on `defineMaterial({ textures })`. */
   textures?: Record<string, ExternalMaterialTextureDesc>;
   hoistedNonUniformTextureIds?: number[];
@@ -592,6 +655,10 @@ export interface DefineMaterialOptions extends MaterialSettings, Pick<CompileFie
   sourceTag?: string | SourceTag;
   file?: string | null;
   line?: number | null;
+  /** Coordinate space for `normal` and `clearcoatNormal` field outputs (`'tangent'` default, or `'world'`). */
+  normalSpace?: 'tangent' | 'world';
+  /** Clearcoat index of refraction (`1.0..3.0`, default `1.5`). */
+  clearcoatIor?: number;
   /** Optional external 2D/3D/cube GPU textures bound in `@group(2)` alongside `u_g4f` uniforms (obeys WebGPU 1.0 `<= 16` sampled textures/stage). */
   textures?: Record<string, ExternalMaterialTextureDesc>;
 }
@@ -601,6 +668,10 @@ export interface MaterialDesc extends MaterialSettings {
   kind: 'MaterialDesc';
   id: string;
   name: string;
+  /** Coordinate space for `normal` and `clearcoatNormal` field outputs (`'tangent'` default, or `'world'`). */
+  normalSpace?: 'tangent' | 'world';
+  /** Clearcoat index of refraction (`1.0..3.0`, default `1.5`). */
+  clearcoatIor?: number;
   /** The channels below are one sample of the graph, for whatever needs a plain value. The shader runs the graph itself. */
   color: Vec3;
   roughness: number;

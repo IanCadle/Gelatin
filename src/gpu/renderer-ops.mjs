@@ -1,5 +1,5 @@
 // @gelatin/engine/gpu/renderer-ops — Lazy-loaded async GPU operations (picking, scatter readback, GPU benchmark, exponential-backoff TDR recovery, ocean/HDRI setup, G3 staged pass execution, G4 zero-copy GPU RTT)
-import { clamp, computeBounds, mat4, warnOnce } from '../core/index.mjs';
+import { applyCameraRoll, clamp, computeBounds, ENV_MODES, mat4, vec3, warnOnce } from '../core/index.mjs';
 import { R1_FEATURES, buildGpuDeviceDesc } from '../core/names.mjs';
 import { extractReversedZFrustumPlanes } from './frustum.mjs';
 import { shadowSphere, sunAreas, sunMatrix } from './sun-shadow.mjs';
@@ -10,6 +10,8 @@ import { CLUSTER_COUNT, CLUSTER_MAX_LIGHTS, FRAME_UNIFORM_BYTES, MAX_CLUSTER_LIG
 import { bakeReflectionProbesOp, runMrtRtt, runRenderToCubemapOp } from './cubemap-probes.mjs';
 
 const DEFAULT_BACKOFF_MS = [200, 600, 1500];
+const HALTON_X = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375, 0.03125];
+const HALTON_Y = [0.333333, 0.666667, 0.111111, 0.444444, 0.777778, 0.222222, 0.555556, 0.888889, 0.037037, 0.37037, 0.703704, 0.148148, 0.481481, 0.814815, 0.259259, 0.592593];
 
 export const RTT_MIP_WGSL = `@group(0)@binding(0)var srcTex:texture_2d<f32>;@group(0)@binding(1)var srcSmp:sampler;
 struct MOut{@builtin(position)pos:vec4f,@location(0)uv:vec2f};
@@ -1213,6 +1215,7 @@ export function initTimestampProfilerOp(r) {
       querySet, resolveBuf, ring,
       usedMask: 0, curFrameId: -1, disposed: false,
       gpuFrameMs: null, gpuFrameSpanMs: null, sampleFrameId: null, droppedSamples: 0,
+      recentSamples: [],
       passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, transparent: 0, bloom: 0, composite: 0, custom: 0 },
       beginFrame(frameId = -1) { this.usedMask = 0; this.curFrameId = frameId; },
       passWrites(name) {
@@ -1245,32 +1248,42 @@ export function initTimestampProfilerOp(r) {
           entry.pending = false;
           entry.mapping = true;
           entry.buf.mapAsync(GPUMapMode.READ).then(() => {
-            if (this.disposed) { try { entry.buf.unmap(); } catch { /* gone */ } return; }
-            const raw = new BigUint64Array(entry.buf.getMappedRange(0, TS_COUNT * 8));
-            let minB = null, maxE = null;
-            const dur = (slot) => {
-              if (!(mask & (1 << slot))) return 0;
-              const a = raw[slot * 2], b = raw[slot * 2 + 1];
-              if (b <= a) return 0;
-              if (minB === null || a < minB) minB = a;
-              if (maxE === null || b > maxE) maxE = b;
-              return Number(b - a) * 1e-6;
-            };
-            const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
-            const tCustom = dur(8) + dur(9) + dur(10) + dur(11);
-            entry.buf.unmap();
-            if (this.sampleFrameId === null || frameId < 0 || frameId >= this.sampleFrameId) {
+            try {
+              if (this.disposed) { try { entry.buf.unmap(); } catch { /* gone */ } return; }
+              const raw = new BigUint64Array(entry.buf.getMappedRange(0, TS_COUNT * 8));
+              let minB = null, maxE = null;
+              const dur = (slot) => {
+                if (!(mask & (1 << slot))) return 0;
+                const a = raw[slot * 2], b = raw[slot * 2 + 1];
+                if (b <= a) return 0;
+                if (minB === null || a < minB) minB = a;
+                if (maxE === null || b > maxE) maxE = b;
+                return Number(b - a) * 1e-6;
+              };
+              const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
+              const tCustom = dur(8) + dur(9) + dur(10) + dur(11);
+              entry.buf.unmap();
               const round = (v) => Number(v.toFixed(3));
-              this.passTimingsMs = {
+              const passTimingsMs = {
                 preSkin: round(tPre), cull: round(tCull), shadow: round(tSh),
                 opaque: round(tOpq), transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
                 custom: round(tCustom),
               };
-              this.gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp + tCustom);
-              this.gpuFrameSpanMs = minB !== null && maxE !== null && maxE > minB ? round(Number(maxE - minB) * 1e-6) : this.gpuFrameMs;
-              this.sampleFrameId = frameId >= 0 ? frameId : (this.sampleFrameId ?? 0) + 1;
+              const gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp + tCustom);
+              const gpuFrameSpanMs = minB !== null && maxE !== null && maxE > minB ? round(Number(maxE - minB) * 1e-6) : gpuFrameMs;
+              const sid = frameId >= 0 ? frameId : (this.sampleFrameId ?? 0) + 1;
+              this.recentSamples.push({ frameId: sid, gpuFrameMs, gpuFrameSpanMs, passTimingsMs });
+              if (this.recentSamples.length > 32) this.recentSamples.shift();
+              if (this.sampleFrameId === null || frameId < 0 || frameId >= this.sampleFrameId) {
+                this.passTimingsMs = passTimingsMs;
+                this.gpuFrameMs = gpuFrameMs;
+                this.gpuFrameSpanMs = gpuFrameSpanMs;
+                this.sampleFrameId = sid;
+              }
+            } finally {
+              entry.mapping = false;
             }
-          }).catch(() => { /* device lost or disposed */ }).finally(() => { entry.mapping = false; });
+          }, () => { entry.mapping = false; });
         }
       },
       destroy() {
@@ -2763,9 +2776,13 @@ async function ensureStrandsSystemOp(r, opts = {}) {
 
 export async function runAddStrands(r, id, desc = {}) {
   if (!r || r.disposed || r.deviceLost) return null;
+  if (desc?.surfaceBinding?.targetId != null && !r._preSkinActive && r._world) {
+    const rec = r._world.records?.byId?.get?.(String(desc.surfaceBinding.targetId)) ?? r._world.records?.find?.(desc.surfaceBinding.targetId);
+    if (rec?.skin) await r.setPreSkin(true);
+  }
   const sys = await ensureStrandsSystemOp(r, desc);
   if (!sys || r.disposed || r.deviceLost) return null;
-  const key = sys.addStrands(id, desc);
+  const key = sys.addStrands(id, desc, r._world);
   await syncSunVisStateOp(r);
   r._ensureOptionalTargets(true, sys.hasSoftTips);
   if (sys.hasSoftTips) r._pipes?.start?.(['wboitRes']);
@@ -2776,6 +2793,10 @@ export async function runAddStrands(r, id, desc = {}) {
 
 export async function runUpdateStrands(r, id, patch = {}) {
   if (!r || r.disposed || !r._strands) return false;
+  if (patch?.surfaceBinding?.targetId != null && !r._preSkinActive && r._world) {
+    const rec = r._world.records?.byId?.get?.(String(patch.surfaceBinding.targetId)) ?? r._world.records?.find?.(patch.surfaceBinding.targetId);
+    if (rec?.skin) await r.setPreSkin(true);
+  }
   const ok = r._strands.updateStrands(id, patch);
   if (ok) {
     await syncSunVisStateOp(r);
@@ -3307,4 +3328,219 @@ export function dropPassOp(r, kind, id, freePass) {
     freePass(entry);
     if (kind === 'shadow' || (kind === 'compute' && (entry.stage === 'preShadow' || entry.deformsShadowCasters))) r.invalidateSunShadow();
   }
+}
+
+export async function runInitOp(r, canvas, opts) {
+  if (r.initialized) return r._info;
+  if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('WebGPU unavailable');
+  r.canvas = canvas;
+  r._readOptions(opts);
+  r.width = Math.max(1, opts.width ?? canvas.width ?? canvas.clientWidth ?? 1280);
+  r.height = Math.max(1, opts.height ?? canvas.height ?? canvas.clientHeight ?? 720);
+  for (let left = 3; ; left--) {
+    r.deviceLost = false;
+    try {
+      await r._boot();
+      r._stillWanted();
+      if (!r.deviceLost) break;
+      throw new Error('[Gelatin] The graphics card was lost while the renderer was starting.');
+    } catch (e) {
+      if (!r.deviceLost || r.disposed || left === 1) { r._free(); throw e; }
+      r.opts.gpu = null;
+    }
+  }
+  r.initialized = true;
+  applyInitOptions(r);
+  r._loadHdri();
+  return (r._info = {
+    backend: 'webgpu', swapFormat: r.swapFormat, bakeTimeMs: r.pbrBaker.bakeTimeMs, materialLayers: r.pbrBaker.layerCount,
+    msaa: r._settings.msaa, ssao: r._settings.ssao, ssgi: r._settings.ssgi, shadowCascades: 2, adapterInfo: r.adapter.info ?? null,
+  });
+}
+
+export function runSetSceneOp(r, input, { asScene, normalizeEnvironment, loadHdrFrame, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS }) {
+  const scene = asScene(input), env = normalizeEnvironment(scene.environment ?? r.opts.environment);
+  if (!r.initialized) {
+    r._pendingScene = scene;
+    r._applyEnvironment(env); r.setLights(scene.lights);
+    return Promise.resolve(r._recovery);
+  }
+  r._world?.dispose(); r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._pipes?.setSunVisActive?.(false); r._textures.restart(); r._invalidateBundles();
+  r._resetOrigin(r.opts.floatingOrigin?.update ? r.opts.floatingOrigin : { sectorSize: r._floatingOrigin.sectorSize });
+  r._prevViewProj64 = null;
+  try { r._world = r._makeWorld(scene); } catch (e) { r._world = r._makeWorld({ objects: [] }); r._sync(); throw e; }
+  r._world.motionActive = r._motionRequests > 0 || Boolean(r._settings.taa);
+  const wantStencil = r._worldNeedsStencil();
+  r._ensureStencilFormat(wantStencil);
+  r._applyEnvironment(env); r.setLights(scene.lights);
+  const lxWait = prepLightExtOp(r);
+  r._world.traits = r._computeSceneTraits(r._world);
+  r._pipes.traits = r._world.traits;
+  r._pipes.simpleFlags = r._computeSimpleFlags(r._world);
+  r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
+  r._taaReset = true; r._hasDepth = false; r._fullWarmed = false; r._sunShadowDirty = r._sunShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
+  if (r._clipGrids) for (const g of r._clipGrids) g.invalidateAll();
+  const sm = typeof scene.style === 'string' ? scene.style : scene.style?.mode;
+  if (sm && sm !== 'pbr') r.setStyle(scene.style);
+  if (scene.giVolumes?.length) r.setGI({ volumes: scene.giVolumes });
+  if (scene.decals?.length) r.setDecals(scene.decals);
+  if (scene.areaLights?.length) r.setAreaLights(scene.areaLights);
+  const wantDirectBoot = !r._wantHdr() && !r._working('render').length
+    && r._world.scatter.every((sc) => !sc.material.look.fieldGraph?.wgsl)
+    && [...r._world.records].every((rec) => !rec.visible || (!rec.mesh.deforms && !rec.material.look.fieldGraph?.wgsl && (rec.layer ?? rec.material.look.layer) === 'opaque'));
+  r._preferDirect = wantDirectBoot;
+  let syncWait;
+  try { syncWait = r._sync(); } finally { r._preferDirect = false; }
+  const bootWaits = [];
+  syncAutoPhase0Op(r, r._world, bootWaits);
+  const lists = r._world.lists, direct = r._canUseDirectPath(lists, r._working('render'), {}, null);
+  const { trimNeed, plainNeed } = planBootPipesOp(r, direct, lists, DIRECT_PIPE_RE, DIRECT_SCATTER_RE, ZPRE_MAP, MAX_UNIFORM_LIGHTS);
+  const trimU = [...new Set(trimNeed)];
+  bootWaits.push(syncWait, lxWait ? lxWait.then(() => (!r.disposed && !r.deviceLost && r._pipes && r._world ? r._pipes.ensureTrimmed(trimU, r._world.traits) : undefined)) : r._pipes.ensureTrimmed(trimU, r._world.traits));
+  if (!direct || wantStencil) {
+    bootWaits.push(loadHdrFrame().then(() => {
+      if (!r.disposed && !r.deviceLost && r._pipes) { r._ensureOptionalTargets(!direct); r._bind(); }
+    }));
+  }
+  r._ensureOptionalTargets(!direct);
+  if (plainNeed.length) bootWaits.push(r._pipes.start([...new Set(plainNeed)]));
+  return Promise.all(bootWaits).then(() => undefined);
+}
+
+export function writeFrameOp(r, cam, time, viewport) {
+  const s = r._settings, e = s.environment, eye = cam.pos ?? cam.position ?? cam.eye ?? [0, 3, 10], target = cam.target ?? cam.lookAt ?? [0, 0, 0], rawUp = cam.up ?? [0, 1, 0];
+  const roll = Number.isFinite(cam.roll) ? cam.roll : 0;
+  const camUp = roll && !cam.view ? applyCameraRoll(eye, target, rawUp, roll) : rawUp;
+  const principalOffset = cam.principalOffset ?? null;
+  const given = cam.fovY ?? cam.fov ?? 48, fov = given > 3.2 ? (given * Math.PI) / 180 : given;
+  const aspect = Math.max(1, viewport?.[2] ?? r.width) / Math.max(1, viewport?.[3] ?? r.height), near = cam.near ?? 0.05, far = cam.far ?? 1500;
+  const steady = r._steadyViewProj, vp = r._viewProj, taa = r._has('taa') && !viewport;
+
+  const fo = r._floatingOrigin, sSec = fo.sectorSize, prevOx = r._rteOrigin[0], prevOy = r._rteOrigin[1], prevOz = r._rteOrigin[2];
+  const maxAbs = Math.max(Math.abs(Number(eye[0] ?? 0)), Math.abs(Number(eye[1] ?? 0)), Math.abs(Number(eye[2] ?? 0)));
+  const useRte = r._rteActive ? maxAbs >= sSec * 0.5 : maxAbs >= sSec;
+  r._rteActive = useRte;
+  const upd = fo.update(eye, useRte);
+  const ox = useRte ? upd.rteOrigin64[0] : 0, oy = useRte ? upd.rteOrigin64[1] : 0, oz = useRte ? upd.rteOrigin64[2] : 0;
+  const rteChanged = ox !== prevOx || oy !== prevOy || oz !== prevOz;
+  r._trueAltitudeY64 = Number(eye[1] ?? 0);
+  r._rteShifted = rteChanged;
+  if (rteChanged) {
+    r._world.setRteOrigin(ox, oy, oz);
+    r._world.instances.flush();
+    r._lightsDirty = true;
+    r._lightsVersion++;
+    r._scValid = false;
+    r.invalidateSunShadow();
+    fo.packParticleShiftDelta(r._particleShiftDelta);
+  } else {
+    r._particleShiftDelta.fill(0);
+  }
+  const eyeRel = useRte ? [eye[0] - ox, eye[1] - oy, eye[2] - oz] : eye;
+  const targetRel = useRte ? [target[0] - ox, target[1] - oy, target[2] - oz] : target;
+
+  if (r._prevViewProj) {
+    if (rteChanged && r._prevViewProj64) fo.rebasePrevViewProj(r._prevViewProj64, r._prevViewProj);
+    else r._prevViewProj.set(steady);
+  }
+  const activeProj = cam.projReversedZ ?? cam.proj ?? mat4.perspectiveReversedZ(fov, aspect, near, far, r._projection, principalOffset);
+  if (useRte) {
+    mat4.lookAt(eyeRel, targetRel, camUp, r._v64);
+    mat4.multiply(activeProj, r._v64, r._vp64);
+    for (let i = 0; i < 16; i++) steady[i] = r._vp64[i];
+  } else {
+    const whole = cam.viewProjReversedZ ?? cam.viewProj;
+    if (whole) steady.set(whole);
+    else mat4.multiply(activeProj, cam.view ?? mat4.lookAt(eye, target, camUp, r._view), steady);
+    for (let i = 0; i < 16; i++) r._vp64[i] = steady[i];
+  }
+  r._prevViewProj ??= Float32Array.from(steady);
+  r._prevViewProj64 ??= new Float64Array(16);
+  r._prevViewProj64.set(r._vp64);
+  vp.set(steady);
+  const drsActive = !viewport && !r._aside && r._drsScale < 0.999;
+  const drsW = drsActive ? (r.width >= 2 ? Math.max(2, Math.round(r.width * r._drsScale) & ~1) : 1) : r.width;
+  const drsH = drsActive ? (r.height >= 2 ? Math.max(2, Math.round(r.height * r._drsScale) & ~1) : 1) : r.height;
+  let jx = 0, jy = 0;
+  const tu = !viewport ? r._ext?.state?.taau : null;
+  if (tu) { const j = tu.getJitter(r._frame); r._taauJitter = j; jx = j.ndcX; jy = j.ndcY; }
+  else {
+    r._taauJitter = null;
+    if (taa) { const k = r._frame & 15; jx = (HALTON_X[k] - 0.5) * (2 / drsW); jy = (HALTON_Y[k] - 0.5) * (2 / drsH); }
+  }
+  if (jx || jy) for (let c = 0; c < 16; c += 4) { vp[c] += jx * steady[c + 3]; vp[c + 1] += jy * steady[c + 3]; }
+  mat4.invert(vp, r._invViewProj);
+
+  const ahead = vec3.normalize(vec3.sub(targetRel, eyeRel)), right = vec3.normalize(vec3.cross(ahead, camUp)), up = vec3.cross(right, ahead), tan = Math.tan(fov / 2);
+  const offX = principalOffset ? (Number(principalOffset[0]) || 0) : (activeProj[15] === 0 ? -(activeProj[8] || 0) : 0);
+  const offY = principalOffset ? (Number(principalOffset[1]) || 0) : (activeProj[15] === 0 ? -(activeProj[9] || 0) : 0);
+  const vsmOn = Boolean(r._worldPasses?.vsmActive);
+  const sun = e.sunDir, shadow = s.shadows && !vsmOn ? e.shadowStrength : 0, distance = Math.max(0.2, vec3.dist(eyeRel, targetRel)), last = r._lastPose;
+  if (!r._aside) {
+    if (last && (vec3.dist(eye, last.eye) > distance * 0.5 || vec3.dot(ahead, last.ahead) < 0.7)) r._hasDepth = false;
+    r._lastPose = { eye: [eye[0], eye[1], eye[2]], ahead };
+  }
+
+  const [sun0, sun1] = r._sunMatrices;
+  let sharpRadius = 1, sharpAhead = 1, wideRadius = 1, singleCascade = false, sunDirty = false;
+  if (shadow > 0.001) {
+    ({ singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty } = updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, oz));
+  } else {
+    r._shadowArea = null;
+    r._activeSunCascades = 0;
+  }
+  r._sunShadowDirty = sunDirty;
+  extractReversedZFrustumPlanes(steady, r._frustum);
+
+  const f = r._fF, u = r._fU, smooth = s.aov === 0, hdri = r._hdri?.isActive ? r._hdri : null;
+  const skyBaked = !hdri && e.preset !== 'studio' && e.cloudCoverage > 0.01 && Boolean(r._skyBaker);
+  f.set(vp, 0); f.set(r._invViewProj, 16); f.set(sun0, 32);
+  const sx = tan * aspect, rx = right[0] * sx, ry = right[1] * sx, rz = right[2] * sx, ux = up[0] * tan, uy = up[1] * tan, uz = up[2] * tan;
+  const vpW = r._aside && viewport ? viewport[2] : drsW, vpH = r._aside && viewport ? viewport[3] : drsH;
+  const bgCol = e.backgroundColor, isStudio = e.preset === 'studio', szC = isStudio && bgCol ? bgCol : e.skyZenith;
+  f.set([
+    eyeRel[0], eyeRel[1], eyeRel[2], time, rx, ry, rz, near, ux, uy, uz, far,
+    ahead[0] - offX * rx - offY * ux, ahead[1] - offX * ry - offY * uy, ahead[2] - offX * rz - offY * uz, fov,
+    vpW, vpH, 1 / vpW, 1 / vpH, sun[0], sun[1], sun[2], e.sunIntensity,
+    e.sunColor[0], e.sunColor[1], e.sunColor[2], e.ambientIntensity,
+    szC[0], szC[1], szC[2], e.cloudCoverage,
+    e.skyHorizon[0], e.skyHorizon[1], e.skyHorizon[2], r._ext?.froxelFogActive ? 0 : e.fogDensity,
+    e.groundColor[0], e.groundColor[1], e.groundColor[2], e.fogHeightFalloff,
+    e.waterLevel - oy, e.windSpeed, e.windDir[0], e.windDir[1],
+    e.exposure, e.bloomStrength, e.bloomThreshold, e.vignette,
+  ], 48);
+  const wetH = r._oceanIfft?.shoreWetness ?? 0;
+  const wetBits = wetH > 0.001 ? ((1 << 27) | ((clamp(Math.round(wetH / 0.2), 1, 15) & 15) << 28)) : 0;
+  u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((r._frame & 0x003fffff) | (r._hdrCanvas ? (1 << 22) : 0) | (bgCol ? (1 << 23) : 0) | ((r._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
+  for (let k = 0; k < 3; k++) {
+    const b = e.softboxes[k], o = 100 + k * 8;
+    f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], o);
+  }
+  if (!isStudio && bgCol) f.set(bgCol, 120);
+  const hasSunCasters = Boolean(r._shadowArea && r._world && (r._world.lists.shadow.length + r._working('shadow').length > 0 || r._world.scatter.some((sc) => !sc.hidden && sc.castShadow)));
+  r._hasSunCasters = hasSunCasters;
+  f.set([r._shadowSize, e.shadowNormalBias ?? clamp(sharpRadius * 0.0018, 0.00012, 0.036), 0.00055, hasSunCasters ? shadow : 0], 124);
+  const ld = r._lightsDirty;
+  if (ld) { r._writeLights(); r._hadLights = s.lights.length > 0; }
+  if (ld || r._hadLights) f.set(r._lightData.subarray(0, MAX_UNIFORM_LIGHTS * 16), 128);
+  if (s.lights.length > MAX_UNIFORM_LIGHTS) updateClusterZBounds(r, eyeRel, ahead, near, far, MAX_CLUSTER_LIGHTS, CLUSTER_COUNT);
+  f.set(sun0, 256); f.set(sun1, 272);
+  const xe = r._ext?.state?.xegtao, prevT = r._aside ? time : r._prevTime;
+  f.set([
+    singleCascade ? 1e9 : sharpAhead + sharpRadius * 0.85, e.shadowNormalBias ?? clamp(wideRadius * 0.002, 0.00015, 0.068), 0.00075, singleCascade ? 1.0 : sharpRadius * 0.3,
+    Number((s.ssao || s.ssgi || Boolean(xe)) && smooth), xe ? (e.ssaoStrength || 1.0) : (s.ssao ? e.ssaoStrength : 0), xe ? (xe.aoOnly ? 0 : (xe.giGain ?? 1.0)) : (s.ssgi ? e.ssgiStrength : 0), e.ssaoRadius,
+  ], 288);
+  f.set(r._prevViewProj, 296);
+  f.set([
+    hdri ? e.hdriIntensity : skyBaked ? 1.0 : 0, hdri ? e.hdriRotation : 0, hdri ? Math.max(0, (hdri.mipCount || 6) - 1) : skyBaked ? Math.max(0, r._skyBaker.mipCount - 1) : 0, hdri ? (e.hdriBackground ? 2 : 1) : skyBaked ? 0.5 : 0,
+    r._has('ssr') ? e.ssrStrength : 0, taa ? (r._taaReset ? 1 : 0.1) : 0, jx, jy,
+    prevT, Math.max(0, time - prevT), drsActive ? drsW / r.width : 1.0, drsActive ? drsH / r.height : 1.0,
+  ], 312);
+  r._packClipPlanes(ox, oy, oz, useRte);
+  r.device.queue.writeBuffer(r._frameBuffer, 0, r._frameData);
+  r._uploadBytesFrame += r._frameData.byteLength;
+
+  r._world.traits = r._computeSceneTraits(r._world, e, s, Boolean(hdri), shadow, u[324] > 0);
+  r._farTexel = (2 * wideRadius) / Math.max(r._shadowSize, 256);
+  return eyeRel;
 }
