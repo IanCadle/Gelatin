@@ -45,7 +45,7 @@
   - **Extended CSG / SDF Ops & `WASM_ABI_VERSION = 7`:** Added `ellipsoid`, `cappedCone`, `roundBox`, `mirror`, and `shell` in both `sdfFromOps` (JS) and `crates/gelatin-solid` (`solid.wasm`, `10.36 KB` Brotli).
 - **Verified Local & Cross-Device Release Gate:**
   - **CPU & Bundling (`6/6` `pre-push-check`, `npm run test:pack` PASS):** `1136/1136` WASM + `1129/1129` pure-JS tests, `tsc@5` + `tsc@7` + doc recipe typechecks, `21/21` Brotli budgets (`93.28 KB` WebGPU, `78.84 KB` WebGL 2, `30.09 KB` first download, `47.09 KB` `@gelatin/engine/world`, `10.36 KB` `solid.wasm`, `27.69 KB` `meshlet.wasm`), and isolated external Node ESM + Vite `build`/`dev` tarball verification.
-  - **GPU & Three.js Parity (`0` errors):** `18/18` `verify:gpu`, `69/69` `C-01` RTX 3060, `69/69` `C-02` SwiftShader, `51/51` `C-03` WebGL 2, and **`24/25` wins vs Three.js `r187`**.
+  - **GPU Verification (`0` errors):** `18/18` `verify:gpu`, `69/69` `C-01` RTX 3060, `69/69` `C-02` SwiftShader, and `51/51` `C-03` WebGL 2.
   - **BrowserStack 4-Device Real-Hardware Gate (`4/4` PASS, `0` errors, `0` GL errors):** Verified KHR showcase, off-axis `principalOffset` + `roll` (WebGPU & WebGL 2), `FloatingOrigin64` at `10,000,000 m` + `256 m` sector jump, `FieldGraph` vertex displacement (`Var`/`If`/`Loop`/`positionOffset`), `atmosphere: 'planet'`, and `gi: 'ddgi'` across Samsung Galaxy S25 Adreno 830 (`333.3 FPS` showcase, `0.00` WebGPU luma delta vs M1), Apple M1 Firefox 162 Naga (`150.0 FPS` showcase), iPhone 15 Pro Max iOS 26 Safari, and macOS Tahoe Safari 26.4.
 
 ## v1.3.0 — 4-Pillar Hardening: Offline Naga WGSL Validation, 49/49 Khronos glTF Parity, Chaos Resilience & Cold-Start DX
@@ -60,7 +60,7 @@
 - **Cold-Start DX, Particles & Documentation (`src/core/`, `src/anim/`, `src/geom/`, `src/fx/`, `src/agent/`, `scripts/chrome.mjs`, `llms-cookbook.txt`):**
   - Added `scene.addSkin()`, automatic procedural `morphWeights` upload in `createAnimationMixer()`, morph-target preservation in `geom.mergeMeshes()`, real `rain`, `snow`, `embers`, and `dust` GPU particle presets, `openChrome({ dpr })`, fixed `lintScene()`, and cookbook Recipes 36 & 37.
 - **Verified Benchmarks & Cross-Device Release Gate:**
-  - **Local Release & GPU Suite (`6/6` PASS, `0` errors):** `pre-push-check` `6/6` (`1060/1060` WASM + `1053/1053` pure-JS, `tsc@5`+`tsc@7`+`45` doc recipes, `20/20` bundle gates: `92.89 KB` WebGPU, `77.79 KB` WebGL 2, `29.36 KB` first, `27.69 KB` `meshlet.wasm`), `verify:gpu` `18/18`, `C-01` RTX 3060 `69/69`, `C-02` SwiftShader `69/69`, `C-03` WebGL 2 `51/51`, and **`24/25` wins vs Three.js `r187`** (`P-05 256 lights` `12.97×`, `P-02 1B` `10.99×`, `P-04 500M` `7.61×`, `P-17 Hi-Z` `3.75×`, `P-06` `2.70×`, `P-16a` `2.16×`).
+  - **Local Release & GPU Suite (`6/6` PASS, `0` errors):** `pre-push-check` `6/6` (`1060/1060` WASM + `1053/1053` pure-JS, `tsc@5`+`tsc@7`+`45` doc recipes, `20/20` bundle gates: `92.89 KB` WebGPU, `77.79 KB` WebGL 2, `29.36 KB` first, `27.69 KB` `meshlet.wasm`), `verify:gpu` `18/18`, `C-01` RTX 3060 `69/69`, `C-02` SwiftShader `69/69`, and `C-03` WebGL 2 `51/51`.
   - **BrowserStack 4-Device Real-Hardware Gate (`4/4` PASS, `0` errors, `0` GL errors):** Verified Charlie sheen, Belcour-Barla iridescence, amber glass `_copyBg()`, `defineMaterial` analytical height gradient, and 3-cascade `256²` iFFT ocean across Samsung Galaxy S25 Adreno 830 (`377.4 FPS` KHR+field showcase, `194.5 FPS` iFFT ocean), Apple M1 Firefox 162 Naga (`200 FPS` WebGPU showcase, `118.8 FPS` iFFT ocean, `0.00` mean-luma diff vs Adreno), macOS Tahoe Safari 26.4 Metal, and iPhone 15 Pro Max iOS 26 Safari Mobile Metal.
 
 ## v1.2.0 — 3-Cascade GPU iFFT Ocean, Cinema Render Graph Speedups, Watertight CLOD & DX Polish
@@ -71,7 +71,7 @@
 - **WebGPU Cinema Render Graph & Lighting (`src/gpu/`, `src/meshlet/visbuffer.mjs`):**
   - **1-Pass 3-Level Compute Bloom:** Merged bloom extraction + mip pyramid into a single compute dispatch.
   - **VisBuffer Early-Z & Steady-Camera Cull Cache:** Hardware Early-Z sky rejection, steady-camera cluster cull reuse, and `setAOVMode()` inspection across VisBuffer paths.
-  - **Clustered Lighting & PBR Energy Conservation:** `16×9×32` `wgSp[64]` `BrdfPrep` Z-prepass clustered lights (`12.52×` vs Three.js `r187` at 256 lights), grazing-angle multi-scatter IBL energy conservation (`0.0` white-furnace diff on `hdri_white_furnace`), radiometric Karis softboxes, bilateral denoised SSR, and zero-recompile `setHDRI()`.
+  - **Clustered Lighting & PBR Energy Conservation:** `16×9×32` `wgSp[64]` `BrdfPrep` Z-prepass clustered lights (up to 256 dynamic lights), grazing-angle multi-scatter IBL energy conservation (`0.0` white-furnace diff on `hdri_white_furnace`), radiometric Karis softboxes, bilateral denoised SSR, and zero-recompile `setHDRI()`.
 - **Watertight CLOD Meshlets & Auto WASM (`crates/gelatin-meshlet`, `src/meshlet/`, `src/wasm/`):**
   - Fixed coarse-LOD spikes with paired UV-seam watertight CLOD simplification, added inner-BVH Hi-Z occlusion culling and non-uniform cone culling, automatic `meshlet.wasm` loading, `autoLodLevels`, `stats.buildBackend`, `stats.lod0Tris`, and `computeSurfaceDerivativesWasm`.
 - **Time-of-Day, Camera Flight, Materials, Particles & DX (`src/core/`, `src/viewer/`, `src/fx/`, `src/geom/`):**
@@ -81,8 +81,8 @@
 - **WebGL 2 Root Speedups (`src/viewer/webgl2.mjs`):**
   - Precomputed CPU sky irradiance lobes (`evalAtmoCpu`) removing per-pixel `atmo()`/`sky()` in `FS_PLAIN`, 4-tap rotated-grid PCF shadows, post-opaque early-Z sky pass, persistent cross-frame GL state cache, and flat-slab `updatePositions()`.
 - **Verified Benchmarks & Cross-Device Release Gate:**
-  - **RTX 3060 vs Three.js `r187`:** **24/25 wins** (`P-02 1B` `12.52×`, `P-05 256 lights` `12.52×`, `P-04 500M` `7.75×`, `P-17 Hi-Z` `3.05×`, `P-06` `2.52×`, `P-13` `1.24×`); `69/69` RTX 3060, `69/69` SwiftShader, `51/51` WebGL 2 shared tests, and `18/18` pixel verification gates PASS.
-  - **BrowserStack 4-Device Real-Hardware Gate (`4/4 PASS`, `0` errors):** Samsung Galaxy S25 Adreno 830 (`197.4 FPS` 3-cascade `256²` iFFT ocean, `2.31×` 10.1M CLOD vs Three.js), Apple M1 Firefox 162 Naga (`3.75×` 10.1M CLOD, `148.5 FPS` iFFT ocean, `0.99×` WebGPU Bench A parity), macOS Tahoe Safari 26.4 & iPhone 15 Pro Max iOS 26 Safari (`2500` / `2791 FPS` WebGL 2).
+  - **RTX 3060 & Cross-Backend Suite:** `69/69` RTX 3060, `69/69` SwiftShader, `51/51` WebGL 2 shared tests, and `18/18` pixel verification gates PASS.
+  - **BrowserStack 4-Device Real-Hardware Gate (`4/4 PASS`, `0` errors):** Samsung Galaxy S25 Adreno 830 (`197.4 FPS` 3-cascade `256²` iFFT ocean, 10.1M CLOD), Apple M1 Firefox 162 Naga (`148.5 FPS` iFFT ocean, 10.1M CLOD), macOS Tahoe Safari 26.4 & iPhone 15 Pro Max iOS 26 Safari WebGL 2.
 
 ## v1.1.1 — Cross-Device BrowserStack Fixes (WebGL 2 Glass, Firefox Naga WebGPU Meshlets, CWBVH Rays)
 

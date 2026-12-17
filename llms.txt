@@ -1,5 +1,6 @@
-# Gelatin (@gelatin/engine)
+# Gelatin (`@gelatin/engine`) — v1.5.0
 
+Website: https://gelatin.dev | Native runtime: https://github.com/IanCadle/gelatin-native | Three.js bridge: https://github.com/IanCadle/gelatin-three-bridge
 A 3D engine with no dependencies, for Node 22+ and the browser (ES modules, types in `types/`). It draws with WebGPU, and falls back to WebGL 2, then to a software renderer.
 Metres, right-handed, Y up, counter-clockwise triangles face out. Angles are radians, except sun angles and `maxSlopeDeg`.
 Full recipes: `llms-cookbook.txt`. Every code block in both files is run by the tests. Old code that no longer works: `CHANGELOG.md`.

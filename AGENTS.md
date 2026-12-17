@@ -15,7 +15,7 @@ npm run build                                 # bundles, and their size limits
 npm run setup:hooks                           # enables local .githooks/pre-push gate for pushes to main and v* tags
 npm run test:shared                           # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
 npm run verify:gpu                            # real pixels in Chrome, on the graphics card
-npm run bench:gpu                             # speed against three.js, on the graphics card
+npm run bench:gpu                             # GPU frame-time benchmark suite, on the graphics card
 node gelatin.mjs help                         # check, plan-patch, stills, schema, bake, build-meshlets, mcp
 ```
 - `node gelatin.mjs stills scene.ir.json --out ./stills --aov beauty,pickId` draws without a graphics card, so use it to look at a scene.

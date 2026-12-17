@@ -1,12 +1,27 @@
+<p align="center">
+  <a href="https://gelatin.dev">
+    <img src="./docs/banner.jpg" alt="Gelatin — WebGPU · WebGL 2 · WASM 3D Engine" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/release-Gelatin%201.5-2563eb?style=flat-square" alt="Gelatin 1.5" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+  <img src="https://img.shields.io/badge/runtime%20deps-0-0f172a?style=flat-square" alt="Zero Runtime Dependencies" />
+  <a href="https://gelatin.dev"><img src="https://img.shields.io/badge/website-gelatin.dev-0891b2?style=flat-square" alt="gelatin.dev" /></a>
+</p>
+
 # Gelatin (`@gelatin/engine`)
 
-A 3D engine for the web that people and AI agents can both use well. You describe a scene in a few lines; it draws with WebGPU, and falls back to WebGL 2 and then to a software renderer. No dependencies, and types for everything.
+**Gelatin** is an open-source, zero-dependency 3D engine built for both developers and AI agents. Describe a scene in a few lines of TypeScript or JavaScript — Gelatin renders with **WebGPU**, automatically falls back to **WebGL 2** and a headless **CPU software renderer**, and pairs procedural geometry, unified GPU/CPU field shaders, spatial constraints, and optional `#![no_std]` WASM SIMD128 kernels into a compact, tree-shakeable ESM package.
 
-- **AI agents:** read [llms.txt](./llms.txt) first. It is short, and it is enough to build a scene.
-- **Recipes to copy:** [llms-cookbook.txt](./llms-cookbook.txt).
-- **Old code that no longer works:** [CHANGELOG.md](./CHANGELOG.md), as tables of old and new names.
+- **Website:** [gelatin.dev](https://gelatin.dev)
+- **AI agents & LLMs:** read [`llms.txt`](./llms.txt) first — concise, complete, and enough to build full scenes.
+- **Copy-paste recipes:** [`llms-cookbook.txt`](./llms-cookbook.txt)
+- **Migration & release notes:** [`CHANGELOG.md`](./CHANGELOG.md)
 
-Every code block in this file, `llms.txt` and the cookbook is run by the tests.
+Every code block in this README, `llms.txt`, and `llms-cookbook.txt` is automatically executed and type-checked by the test suite.
 
 ```js
 import { createScene, geom, mountViewer } from '@gelatin/engine';
@@ -15,80 +30,91 @@ scene.add('ball', geom.sphere(0.5), { id: 'paint', color: '#c0392b', roughness: 
 await mountViewer('#stage', scene, { autoFrame: true });
 ```
 
-## What is in it
+## Why Gelatin 1.5
 
-| Import | What it does |
+- **Write Once, Compile Everywhere (`/field`):** Author procedural materials and vertex displacement as composable math graphs (`Var`, `If`/`Else`, bounded `Loop`, automatic analytical normals, tangent-space `normal`, and per-pixel `sss`). One graph compiles cleanly to **WGSL**, **GLSL 300 es**, and **CPU JavaScript** — running identically on static meshes, skinned rigs, and instanced scatter.
+- **Cinema WebGPU Render Graph (`/gpu`):** Reversed-Z PBR, Khronos glTF 2.0 material extensions (sheen, iridescence, clearcoat, anisotropy, transmission, volume), HDRI + SH IBL, up to 256 clustered lights with 2D/cube cookies and IES photometric profiles, soft shadows and 6-level Virtual Shadow Maps, bilateral SSR, 1-pass compute bloom, XeGTAO, TAA/TAAU, 3-cascade GPU iFFT ocean with caustics, lazy stencil-masked Jimenez SSSS, Marschner curve strands with 4-layer Deep Opacity Maps, planar mirrors, BPCEM reflection probes, and custom WGSL compute/render passes.
+- **Procedural Geometry, Constraints & JSON IR (`/geom`, `/constraints`, `/ir`, `/agent`):** Watertight parametric and SDF/CSG meshes with automatic per-vertex curvature, cavity, wind, and thickness channels; declarative spatial and kinematic constraint solving (`on`, `against`, `span`, `ground`, `facing`, `clearance`, `gearRatio`); diffable, undoable JSON scene IR; and a built-in **MCP `2025-11-25`** server with headless stills for visual verification without a GPU.
+- **Massive Geometry & Huge Worlds (`/meshlet`, `/world`, `/bake`):** 3-pass Direct Visibility Buffer with hybrid compute SW+HW subpixel rasterization, GPU-driven Cluster-LOD (CLOD) + Hi-Z occlusion culling, out-of-core DAG streaming, 64-bit `FloatingOrigin64` (precision at 10,000+ km), predictive `WorldStreamer`, GPU CDLOD terrain, procedural Runtime Virtual Texturing (RVT), 2-cascade toroidal DDGI, Hillaire orbital planetary atmosphere (`0 m → 500 km`), and cold-boot `.g4pack` binary snapshots.
+- **Zero Runtime Dependencies & Hardware-Verified Portability:** Strict `"sideEffects": false` ESM packaging across 23 subpath exports, full TypeScript definitions (verified on `tsc@5` and `tsc@7`), optional `#![no_std]` WASM SIMD128 acceleration with pure-JS parity, and real-hardware verification across 15 desktop and mobile platforms (NVIDIA Ampere, Apple Silicon Metal & Firefox Gecko `wgpu`/Naga, ARM Mali Valhall, Qualcomm Adreno 7xx/8xx, macOS & iOS Safari, Edge, and CPU software fallback).
+
+## Ecosystem
+
+| Repository | Role |
 | :--- | :--- |
-| `@gelatin/engine` | The main names of everything below down to `/wasm`. |
-| `/core` | Scenes, colours, vectors and matrices, repeatable random numbers. |
-| `/field` | Write a material or a shape once, as maths. It becomes WGSL, GLSL and JavaScript, and works on plain meshes, skinned models and scattered grass. |
-| `/geom` | Boxes, spheres, lathes, extrusions, tubes, gears, terrain, 3D text, and closed meshes from blended shapes. |
-| `/constraints` | Place things by rule: on, against, facing, spanning, meshing gears. It says what went wrong and by how much. |
-| `/ir` | A scene as JSON. Try an edit first, see what it would break, undo it exactly. |
-| `/gpu` | The WebGPU renderer: HDR photos as light, soft shadows, up to 256 clustered lights, bilateral SSR, 1-pass compute bloom, glass, 3-cascade GPU iFFT ocean + caustics + shore bathymetry, and custom compute/draw passes. |
-| `/viewer` | `mountViewer()`, and `<gelatin-viewer>` once you call `defineGelatinElement()`: camera, live edits, and ways to check what is on screen. |
-| `/wasm` | Faster erosion, scattering, shape meshing, CLOD meshlets, and 8-wide CWBVH (`#![no_std]` SIMD128). Optional: JavaScript does the same without it. |
-| `/gltf` | Load and save glTF models, including Meshopt, quantized, HDR KTX2, and built-in BasisU (UASTC/ETC1S) textures. Draco needs a decoder you pass in. |
-| `/anim` | Play, blend, inertialize, and fade animations; additive layers, bone masks, root motion, DQS, 2-bone IK, and FABRIK. |
-| `/sim` | Ray casts, triggers, `verifyWalkability`, XPBD `drapeCloth`/`dropToRest`, and a walking character. With [Rapier](https://rapier.rs) also falling, bouncing bodies. |
-| `/fx` | Particles on the graphics card (WebGPU only) and spatial audio with HRTF budgets, occlusion, and procedural room reverb. |
-| `/meshlet` | Meshes of millions to a billion triangles via 3-pass Direct VisBuffer, hybrid compute SW+HW raster (`swRaster`), out-of-core DAG streaming, & GPU-driven CLOD + Hi-Z culling (WebGPU only). |
-| `/world` | Huge Worlds coordinators: 64-bit `256 m` `FloatingOrigin64`, `createWorldStreamer`, 6-level `VSM`, procedural `RVT`, Hillaire orbital `PlanetaryAtmosphereSystem` (`0 m -> 500 km`), and 2-cascade toroidal `DDGI`. |
-| `/bake` | Cold-boot binary `.g4pack` scene snapshots with pre-solved transforms, textures, CLOD DAGs, and 8-wide CWBVH BLAS. |
+| [**`IanCadle/Gelatin`**](https://github.com/IanCadle/Gelatin) | Core WebGPU / WebGL 2 / Software / WASM 3D engine (`@gelatin/engine`) |
+| [**`IanCadle/gelatin-native`**](https://github.com/IanCadle/gelatin-native) | Native Rust + `wgpu` + embedded V8 desktop & mobile runtime (Vulkan, Direct3D 12, Metal, Android ARM64, iOS ARM64) sharing Gelatin's canonical WGSL shaders |
+| [**`IanCadle/gelatin-three-bridge`**](https://github.com/IanCadle/gelatin-three-bridge) | Drop-in runtime adapter and source-to-source migration toolkit for bringing Three.js / R3F projects onto Gelatin |
+
+## Modules
+
+| Import | What it provides |
+| :--- | :--- |
+| `@gelatin/engine` | Core scene, field, geometry, constraints, IR, viewer, and WASM exports from a single entry point. |
+| `/core` | Scenes, CSS Color 4 / linear colour math, vectors, matrices, quaternions, deterministic hashing, repeatable PRNGs, and 24-hour physical solar presets. |
+| `/field` | Unified GPU/CPU material and vertex-displacement graph compiler (`defineMaterial`, Region-SSA control flow, WGSL / GLSL 300 es / JS). |
+| `/compute` | Serializable typed GPU compute graphs (`map`, `reduce`, `prefixSum`, `compact`, `radixSort`), zero-stall `createReadbackRing`, and full-mip 2D / array / 3D / cube / BC `uploadTexture`. |
+| `/geom` | Boxes, spheres, lathes, extrusions, RMF splines & tubes, sweeps, gears, Voronoi fracture, terrain, 3D text, SDF/CSG meshing, and zero-copy `raw()` buffers. |
+| `/constraints` | Declarative placement and kinematic constraint solver with exact error diagnostics (`errorMeters`, `errorDegrees`). |
+| `/ir` | Extensible JSON scene representation: plan edits before applying, inspect conflicts, undo cleanly, and register custom generators. |
+| `/gpu` | WebGPU cinema render graph: HDRI/IBL, clustered lights, cookies/IES, soft shadows, bilateral SSR, compute bloom, XeGTAO, TAA/TAAU, 3-cascade iFFT ocean, pre-skinning, SSSS, curve strands + 4-layer DOM, and custom passes. |
+| `/viewer` | `mountViewer()` and `<gelatin-viewer>` Web Component: orbit camera, live scene/vertex edits, picking, AOV inspection, point clouds, sprites, wide lines, MSDF text, gizmos, selection outlines, and planar mirrors. |
+| `/wasm` | Optional `#![no_std]` SIMD128 kernels for erosion, Poisson scatter, SDF meshing, CLOD meshlets, and 8-wide CWBVH (each with a pure-JS twin and worker pool support). |
+| `/gltf` | glTF / GLB loader and exporter supporting `KHR_materials_*`, `KHR_animation_pointer`, `KHR_node_visibility`, Meshopt, quantization, HDR, and native GPU block-compressed KTX2 BasisU (UASTC/ETC1S). |
+| `/anim` & `/anim/graph` | Animation mixer, inertialization, additive layers, bone masks, root motion, DQS, 2-bone IK, FABRIK, 1D/2D blend-tree state machines, and cross-skeleton humanoid retargeting. |
+| `/sim` | Spatial world, refittable trimesh BVH, ray/sphere casts, `verifyWalkability`, XPBD `drapeCloth` / `dropToRest`, character controller, and optional [Rapier](https://rapier.rs) physics integration with 64-bit sector rebasing. |
+| `/fx` & `/fx/trail` | GPU particle systems (11 presets, frustum culling, depth/near fade), spatial HRTF audio with procedural room reverb, and zero-GC dynamic ribbon trails. |
+| `/meshlet` | Millions-to-billion-triangle rendering via 3-pass Direct VisBuffer, hybrid compute SW+HW subpixel raster, out-of-core DAG streaming, and GPU-driven CLOD + Hi-Z culling (WebGPU). |
+| `/world` & `/world/terrain` | Huge Worlds suite: 64-bit `FloatingOrigin64`, `WorldStreamer`, GPU CDLOD morphing terrain, 6-level VSM, procedural RVT, Hillaire orbital atmosphere, and 2-cascade toroidal DDGI. |
+| `/bake` | Cold-boot binary `.g4pack` scene snapshots and single-pass MRT octahedral impostor baking. |
 | `/react` | SSR-safe React 18/19 StrictMode viewer hook (`useGelatinViewer`) and `<GelatinCanvas>` (pass your React module; zero runtime dependency). |
-| `/agent` | A scene checker and MCP `2025-11-25` server, also as `node gelatin.mjs`. |
-| `/testing` | Headless Chrome launcher and cross-process GPU mutex for automated visual/GPU verification. |
+| `/agent` | Automated scene linter and stdio MCP `2025-11-25` server (`node gelatin.mjs mcp`). |
+| `/testing` | Headless Chrome launcher and cross-process GPU mutex for automated visual and GPU verification. |
 
-WebGL 2 supports PBR normal/ORM/AO/emissive maps, up to 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews`, while skipping built-in `texture` patterns, `triplanar`, clouds, bloom, vignette, ambient occlusion, bounced light, SSR, and TAA. The software renderer also skips shadows, bumps, skinning, morphs, anisotropy, dispersion, HDRI, and added lights. Both warn once for each omitted feature; `llms.txt` has the full list.
+WebGL 2 supports PBR normal/ORM/AO/emissive maps, multi-row joint textures (`>4` weights and sparse morphs), up to 64 forward lights, HDRI + L2 SH IBL, auto-instancing, orthographic cameras, and `setViews`, while omitting built-in procedural `texture` patterns, `triplanar`, clouds, bloom, vignette, ambient occlusion, bounced light, SSR, and TAA. The CPU software renderer also evaluates morphs, skinning, and `defineMaterial` graphs while omitting shadows, bumps, anisotropy, dispersion, HDRI, and dynamic lights. Both fallbacks warn once per omitted feature; see [`llms.txt`](./llms.txt) for full details.
 
-## What's new in v1.4.0
+## Bundle Footprint
 
-- **Huge Worlds & Bleeding-Edge Rendering (`@gelatin/engine/world`, `src/gpu/`, `src/meshlet/`, `src/field/`):** Lazy opt-in hybrid compute SW+HW VisBuffer (`swRaster: 'auto'`, `< 24 px` desktop / `< 8 px` mobile TBDR), `OutOfCoreDagStreamer`, 6-level clipmap Virtual Shadow Maps (`shadows: 'vsm'`), procedural Runtime Virtual Texturing (`rvt: true`), 64-bit `256 m` sector-quantized `FloatingOrigin64` + `createWorldStreamer` + Hillaire (2020) `atmosphere: 'planet'` (`0 m → 500 km`), 2-cascade toroidal `gi: 'ddgi'`, and programmable `FieldGraph` vertex control flow (`Var`/`If`/`Loop`/`positionOffset`/auto-AD `vertexNormal`).
-- **Photographic Camera, IR Generator Parity & SDF Primitives:** Off-axis photographic cameras (`principalOffset` + right-handed `roll`) across WebGPU, WebGL 2, `renderSoftware`, and IR; IR generator parity (`sweep`, `panel`, `convexHull3D`, `bevelBox` `omitFaces`/`uvMode`, `maxSdfResolution: 192`); and extended `sdfFromOps` + `solid.wasm` (`WASM_ABI_VERSION = 7`: `ellipsoid`, `cappedCone`, `roundBox`, `mirror`, `shell`).
-- **Verified Release Gate (`0` errors):** `1136/1136` WASM + `1129/1129` pure-JS tests, `21/21` Brotli budgets, `18/18` `verify:gpu`, `69/69` `C-01`/`C-02`, `51/51` `C-03`, `24/25` wins vs Three.js `r187`, and `4/4` real-device BrowserStack PASS (Galaxy S25 Adreno 830, M1 Firefox Naga, iPhone 15 Pro Max, macOS Safari 26.4).
+Single-sphere scene — everything transferred from initial bootstrap to first rendered pixel, minified and compressed with Brotli-11 (enforced automatically by `npm run build`):
 
-## Download size
-
-One ball on screen, everything that is loaded until it shows, minified and compressed with Brotli-11:
-
-| Engine | Size |
+| Target | Brotli-11 Size |
 | :--- | ---: |
-| Gelatin, drawing with WebGPU | ~93 KB |
-| Gelatin, drawing with WebGL 2 | ~79 KB |
-| three.js r187, WebGL 2 only | 108 KB |
-| three.js r187, WebGPU and WebGL 2 | 177 KB |
+| Initial bootstrap (before dynamic backend import) | ~30 KB |
+| Full minimal app — WebGL 2 backend | ~79 KB |
+| Full minimal app — WebGPU backend | ~92 KB |
+| Optional `meshlet.wasm` CLOD kernel (loaded only when used) | ~28 KB |
 
-These use `import { sphere }`. With `geom.sphere` the bundler may keep every shape, which adds ~22 KB.
+Named geometry imports (`import { sphere } from '@gelatin/engine'`) let Vite, Rollup, and esbuild tree-shake unused generators automatically; using the `geom.*` namespace retains all generators (~22 KB). Optional subpaths (`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/world`, `/bake`, `/react`, `/agent`, `/testing`) contribute **0 KB** unless imported.
 
-The first download is ~30 KB of that; the renderer follows when the page knows which one it needs (`meshlet.wasm` adds ~28 KB only when CLOD meshlets are used). The bundler has to split code at `import()`, as Vite and Rollup do.
-
-`/gltf`, `/anim`, `/sim`, `/fx`, `/meshlet`, `/world`, `/bake`, `/react`, `/agent`, and `/testing` add nothing until you import them. `npm run build` prints every size.
-
-## Bundlers and security
+## Bundlers & Security
 
 - **Vite (`vite build` & `vite dev`):** Production `vite build` emits all 5 `.wasm` kernels into `dist/assets/` automatically with zero config. In **`vite dev`**, exclude `@gelatin/engine` from dependency pre-bundling so Vite serves `dist/kernels/*.wasm` directly:
   ```js
   // vite.config.js
   export default { optimizeDeps: { exclude: ['@gelatin/engine'] } };
   ```
-  Or copy `dist/kernels/*.wasm` to your site and call `setWasmBaseUrl('/kernels/')` before `loadAllWasm()`.
-- **Content Security Policy:** materials run as shaders. Where `unsafe-eval` is blocked, graphs that run in JavaScript use an interpreter instead.
-- **`<gelatin-viewer src>`** reads a `.json` address as data and runs any other address as a module. Never give it an address from a user.
+  Alternatively, copy `dist/kernels/*.wasm` to your static assets folder and call `setWasmBaseUrl('/kernels/')` before `loadAllWasm()`.
+- **Content Security Policy:** Materials execute as GPU shaders; when `unsafe-eval` is disallowed, CPU field evaluation automatically uses the built-in interpreter.
+- **`<gelatin-viewer src>`:** Treats `.json` URLs as scene IR data and imports other URLs as ES modules. Never pass untrusted user-supplied URLs to `src`.
 
-## Work on the engine
+## Development
 
 ```bash
 npm install
-npm test               # all tests, without a graphics card
-npm run check:types    # the type declarations, and the code in these docs against them
-npm run check:rules    # unused public names, silent catches and the like
-npm run build          # bundles, and their size limits
+npm test               # full CPU test suite (WASM + pure-JS parity, no GPU required)
+npm run check:types    # TypeScript 5 & 7 declarations plus every code block in the docs
+npm run check:rules    # public API hygiene, no silent catches, module boundary enforcement
+npm run build          # production bundles and Brotli-11 size gates
 npm run test:pack      # packs .tgz and verifies external Node ESM + Vite build/dev + WASM loading
-npm run setup:hooks    # enables local .githooks/pre-push release gate for main and v* tags
-npm run test:shared    # the same small scenes and checks on WebGPU and WebGL 2, in Chrome, drawn on the processor
-npm run verify:gpu     # checks real pixels in Chrome, on your graphics card
-npm run bench          # building a scene, against three.js
-npm run bench:gpu      # drawing it, against three.js
-npm run serve          # the examples, at http://127.0.0.1:4174/
-node gelatin.mjs help  # the command line
+npm run setup:hooks    # enables local .githooks/pre-push verification gate
+npm run test:shared    # shared WebGPU & WebGL 2 scene suite in headless Chrome
+npm run verify:gpu     # live GPU pixel verification in Chrome
+npm run bench          # scene construction & geometry benchmarks
+npm run bench:gpu      # GPU frame-time benchmark suite
+npm run serve          # browse local examples at http://127.0.0.1:4174/
+node gelatin.mjs help  # CLI commands (check, plan-patch, stills, bake, build-meshlets, mcp)
 ```
+
+## License
+
+Released under the [MIT License](./LICENSE). Third-party algorithm and specification attributions are listed in [`NOTICE`](./NOTICE).

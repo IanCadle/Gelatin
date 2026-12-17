@@ -5,6 +5,25 @@
   "type": "module",
   "sideEffects": false,
   "license": "MIT",
+  "homepage": "https://gelatin.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IanCadle/Gelatin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/IanCadle/Gelatin/issues"
+  },
+  "keywords": [
+    "webgpu",
+    "webgl2",
+    "3d",
+    "engine",
+    "procedural",
+    "wasm",
+    "meshlets",
+    "gltf",
+    "mcp"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
