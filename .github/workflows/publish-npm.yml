@@ -64,4 +64,4 @@ jobs:
 
       - name: Publish @gelatin/engine to npm with provenance (OIDC Trusted Publishing)
         if: steps.meta.outputs.already_published == 'false'
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --loglevel verbose

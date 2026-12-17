@@ -686,9 +686,8 @@ export function castBVH(bvh, atX, atY, atZ, axes, axesAt, ox, oy, oz, dx, dy, dz
  * to run with zero heap allocations in hot simulation loops.
  * Returns `{ point, normal, distance, triIndex, barycentric }` (or `out` / `null` for an empty mesh).
  */
-// Dedicated module-level scratch stack for non-reentrant closestPoint() hot path (0 heap allocs).
+// Dedicated module-level scratch stack for non-reentrant closestPoint() hot path (0 heap allocs, no try/finally float64 boxing).
 const CP_STACK = { nodes: new Int32Array(64), dists: new Float64Array(64) };
-let cpInUse = false;
 
 export function closestPoint(meshOrBvh, point, out = null) {
   if (!meshOrBvh || typeof meshOrBvh !== 'object') {
@@ -718,72 +717,65 @@ export function closestPoint(meshOrBvh, point, out = null) {
   let bestPx = 0, bestPy = 0, bestPz = 0;
   let bestW = 1, bestU = 0, bestV = 0;
 
-  const useFast = !cpInUse;
-  const st = useFast ? CP_STACK : rentStacks();
-  if (useFast) cpInUse = true;
-  try {
-    const rdx = px < boxMin[0] ? boxMin[0] - px : px > boxMax[0] ? px - boxMax[0] : 0;
-    const rdy = py < boxMin[1] ? boxMin[1] - py : py > boxMax[1] ? py - boxMax[1] : 0;
-    const rdz = pz < boxMin[2] ? boxMin[2] - pz : pz > boxMax[2] ? pz - boxMax[2] : 0;
-    st.nodes[0] = 0;
-    st.dists[0] = rdx * rdx + rdy * rdy + rdz * rdz;
-    let top = 1;
-    while (top > 0) {
-      top--;
-      if (st.dists[top] >= bestDistSq) continue;
-      const node = st.nodes[top];
-      const l = left[node];
-      if (l < 0) {
-        const start = -l - 1;
-        const end = start + right[node];
-        for (let k = start; k < end; k++) {
-          const triIdx = order[k];
-          const ti = triIdx * 3;
-          closestOnTriangleIndexed(points, corners[ti] * 3, corners[ti + 1] * 3, corners[ti + 2] * 3);
-          const dSq = TRI_Q[3];
-          if (dSq < bestDistSq) {
-            bestDistSq = dSq;
-            bestTri = triIdx;
-            bestPx = TRI_POINT[0]; bestPy = TRI_POINT[1]; bestPz = TRI_POINT[2];
-            bestW = TRI_BARY[0]; bestU = TRI_BARY[1]; bestV = TRI_BARY[2];
-            if (bestDistSq === 0) break;
-          }
+  const st = CP_STACK;
+  const rdx = px < boxMin[0] ? boxMin[0] - px : px > boxMax[0] ? px - boxMax[0] : 0;
+  const rdy = py < boxMin[1] ? boxMin[1] - py : py > boxMax[1] ? py - boxMax[1] : 0;
+  const rdz = pz < boxMin[2] ? boxMin[2] - pz : pz > boxMax[2] ? pz - boxMax[2] : 0;
+  st.nodes[0] = 0;
+  st.dists[0] = rdx * rdx + rdy * rdy + rdz * rdz;
+  let top = 1;
+  while (top > 0) {
+    top--;
+    if (st.dists[top] >= bestDistSq) continue;
+    const node = st.nodes[top];
+    const l = left[node];
+    if (l < 0) {
+      const start = -l - 1;
+      const end = start + right[node];
+      for (let k = start; k < end; k++) {
+        const triIdx = order[k];
+        const ti = triIdx * 3;
+        closestOnTriangleIndexed(points, corners[ti] * 3, corners[ti + 1] * 3, corners[ti + 2] * 3);
+        const dSq = TRI_Q[3];
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestTri = triIdx;
+          bestPx = TRI_POINT[0]; bestPy = TRI_POINT[1]; bestPz = TRI_POINT[2];
+          bestW = TRI_BARY[0]; bestU = TRI_BARY[1]; bestV = TRI_BARY[2];
+          if (bestDistSq === 0) break;
         }
-        if (bestDistSq === 0) break;
-      } else {
-        const r = right[node];
-        const la = l * 3, ra = r * 3;
-        const ldx = px < boxMin[la] ? boxMin[la] - px : px > boxMax[la] ? px - boxMax[la] : 0;
-        const ldy = py < boxMin[la + 1] ? boxMin[la + 1] - py : py > boxMax[la + 1] ? py - boxMax[la + 1] : 0;
-        const ldz = pz < boxMin[la + 2] ? boxMin[la + 2] - pz : pz > boxMax[la + 2] ? pz - boxMax[la + 2] : 0;
-        const lD = ldx * ldx + ldy * ldy + ldz * ldz;
-        const rdx2 = px < boxMin[ra] ? boxMin[ra] - px : px > boxMax[ra] ? px - boxMax[ra] : 0;
-        const rdy2 = py < boxMin[ra + 1] ? boxMin[ra + 1] - py : py > boxMax[ra + 1] ? py - boxMax[ra + 1] : 0;
-        const rdz2 = pz < boxMin[ra + 2] ? boxMin[ra + 2] - pz : pz > boxMax[ra + 2] ? pz - boxMax[ra + 2] : 0;
-        const rD = rdx2 * rdx2 + rdy2 * rdy2 + rdz2 * rdz2;
-        const lOk = lD < bestDistSq;
-        const rOk = rD < bestDistSq;
-        if (lOk || rOk) {
-          ensureStackCap(st, top + 2);
-          if (lOk && rOk) {
-            if (lD < rD) {
-              st.nodes[top] = r; st.dists[top++] = rD;
-              st.nodes[top] = l; st.dists[top++] = lD;
-            } else {
-              st.nodes[top] = l; st.dists[top++] = lD;
-              st.nodes[top] = r; st.dists[top++] = rD;
-            }
-          } else if (lOk) {
+      }
+      if (bestDistSq === 0) break;
+    } else {
+      const r = right[node];
+      const la = l * 3, ra = r * 3;
+      const ldx = px < boxMin[la] ? boxMin[la] - px : px > boxMax[la] ? px - boxMax[la] : 0;
+      const ldy = py < boxMin[la + 1] ? boxMin[la + 1] - py : py > boxMax[la + 1] ? py - boxMax[la + 1] : 0;
+      const ldz = pz < boxMin[la + 2] ? boxMin[la + 2] - pz : pz > boxMax[la + 2] ? pz - boxMax[la + 2] : 0;
+      const lD = ldx * ldx + ldy * ldy + ldz * ldz;
+      const rdx2 = px < boxMin[ra] ? boxMin[ra] - px : px > boxMax[ra] ? px - boxMax[ra] : 0;
+      const rdy2 = py < boxMin[ra + 1] ? boxMin[ra + 1] - py : py > boxMax[ra + 1] ? py - boxMax[ra + 1] : 0;
+      const rdz2 = pz < boxMin[ra + 2] ? boxMin[ra + 2] - pz : pz > boxMax[ra + 2] ? pz - boxMax[ra + 2] : 0;
+      const rD = rdx2 * rdx2 + rdy2 * rdy2 + rdz2 * rdz2;
+      const lOk = lD < bestDistSq;
+      const rOk = rD < bestDistSq;
+      if (lOk || rOk) {
+        ensureStackCap(st, top + 2);
+        if (lOk && rOk) {
+          if (lD < rD) {
+            st.nodes[top] = r; st.dists[top++] = rD;
             st.nodes[top] = l; st.dists[top++] = lD;
           } else {
+            st.nodes[top] = l; st.dists[top++] = lD;
             st.nodes[top] = r; st.dists[top++] = rD;
           }
+        } else if (lOk) {
+          st.nodes[top] = l; st.dists[top++] = lD;
+        } else {
+          st.nodes[top] = r; st.dists[top++] = rD;
         }
       }
     }
-  } finally {
-    if (useFast) cpInUse = false;
-    else releaseStacks(st);
   }
 
   if (bestTri < 0) return null;
