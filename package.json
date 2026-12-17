@@ -195,7 +195,7 @@
   },
   "devDependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",
-    "esbuild": "^0.25.12",
+    "esbuild": "^0.28.2",
     "three": "^0.187.0"
   }
 }
