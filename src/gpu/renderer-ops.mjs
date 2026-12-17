@@ -1595,6 +1595,8 @@ export async function runWhenLoaded(r) {
     if (r._motionPassLoading) await r._motionPassLoading;
     if (r._ssssLoading) await r._ssssLoading;
     if (r._strandsLoading) await r._strandsLoading;
+    if (r._ribbonsLoading) await r._ribbonsLoading;
+    if (r._pointCloudLoading) await r._pointCloudLoading;
     if (r.disposed || r.deviceLost || !r._world || !r._pipes) return;
     r._world.traits = r._computeSceneTraits(r._world);
     if (r._pipes.traits !== r._world.traits) {

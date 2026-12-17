@@ -121,21 +121,22 @@ export function runPrePushChecks() {
     ? ['scripts/build-bundle.mjs', '--require-wasm']
     : ['scripts/build-bundle.mjs'];
 
-  runStep('1/6 Static hygiene rules (check-rules.mjs)', process.execPath, ['scripts/check-rules.mjs']);
+  runStep('1/7 Static hygiene rules (check-rules.mjs)', process.execPath, ['scripts/check-rules.mjs']);
+  runStep('2/7 SemVer & API backwards-compatibility lock (check-compat.mjs)', process.execPath, ['scripts/check-compat.mjs']);
   runStep(
-    '2/6 TypeScript & doc recipes (npm run check:types)',
+    '3/7 TypeScript & doc recipes (npm run check:types)',
     NPM,
     ['run', 'check:types'],
     { npm_config_prefer_offline: process.env.npm_config_prefer_offline ?? 'true' },
   );
   runStep(
-    `3/6 Bundle & WASM size budgets (build-bundle.mjs${wasmPresent ? ' --require-wasm' : ''})`,
+    `4/7 Bundle & WASM size budgets (build-bundle.mjs${wasmPresent ? ' --require-wasm' : ''})`,
     process.execPath,
     bundleArgs,
   );
-  runStep('4/6 Full test suite (CI=1 npm test)', NPM, ['test'], { CI: '1' });
+  runStep('5/7 Full test suite (CI=1 npm test)', NPM, ['test'], { CI: '1' });
 
-  // 5/6 & 6/6: Zero-mutation fresh-clone pure-JS CI simulation (hides dist/kernels/*.wasm via NODE_OPTIONS --import)
+  // 6/7 & 7/7: Zero-mutation fresh-clone pure-JS CI simulation (hides dist/kernels/*.wasm via NODE_OPTIONS --import)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gelatin-prepush-'));
   try {
     const preloadPath = createPureJsWasmMaskPreload(tmpDir);
@@ -143,9 +144,9 @@ export function runPrePushChecks() {
     const mergedNodeOptions = [process.env.NODE_OPTIONS, importFlag].filter(Boolean).join(' ');
     const pureJsEnv = { CI: '1', NODE_OPTIONS: mergedNodeOptions };
 
-    runStep('5/6 Fresh-clone pure-JS tests (CI=1, dist/kernels masked)', NPM, ['test'], pureJsEnv);
+    runStep('6/7 Fresh-clone pure-JS tests (CI=1, dist/kernels masked)', NPM, ['test'], pureJsEnv);
     runStep(
-      '6/6 Fresh-clone pure-JS bundle check (dist/kernels masked)',
+      '7/7 Fresh-clone pure-JS bundle check (dist/kernels masked)',
       process.execPath,
       ['scripts/build-bundle.mjs'],
       pureJsEnv,
@@ -159,7 +160,7 @@ export function runPrePushChecks() {
     }
   }
 
-  console.log('\n[pre-push] PASS — all 6 release gates green.');
+  console.log('\n[pre-push] PASS — all 7 release gates green.');
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';

@@ -247,7 +247,7 @@ test('drawLines() draws, replaces and takes away lines', async () => {
   const v = await mount('webgpu');
   const lineDraws = async () => {
     await v.advance(0);
-    await new Promise((r) => setTimeout(r, 15));
+    await v.whenReady();
     log.calls.length = 0;
     await v.advance(0);
     return log.calls.filter((c) => c.pipeline?.d.vertex?.entryPoint === 'vs_ribbon_line' || c.pipeline?.d.primitive?.topology === 'line-list');

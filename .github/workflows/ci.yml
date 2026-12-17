@@ -34,6 +34,9 @@ jobs:
       - name: Check the rules of the code base
         run: npm run check:rules
 
+      - name: Verify SemVer & public API backwards compatibility
+        run: npm run check:compat
+
       - name: Run full test suite (pure JS / without Rust)
         run: npm test
 

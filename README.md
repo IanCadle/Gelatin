@@ -103,7 +103,8 @@ Named geometry imports (`import { sphere } from '@gelatin/engine'`) let Vite, Ro
 npm install
 npm test               # full CPU test suite (WASM + pure-JS parity, no GPU required)
 npm run check:types    # TypeScript 5 & 7 declarations plus every code block in the docs
-npm run check:rules    # public API hygiene, no silent catches, module boundary enforcement
+npm run check:rules    # public API hygiene, no silent catches, worker-safe imports, doc paths
+npm run check:compat   # SemVer public API & ABI backwards-compatibility lock
 npm run build          # production bundles and Brotli-11 size gates
 npm run test:pack      # packs .tgz and verifies external Node ESM + Vite build/dev + WASM loading
 npm run setup:hooks    # enables local .githooks/pre-push verification gate
@@ -114,6 +115,13 @@ npm run bench:gpu      # GPU frame-time benchmark suite
 npm run serve          # browse local examples at http://127.0.0.1:4174/
 node gelatin.mjs help  # CLI commands (check, plan-patch, stills, bake, build-meshlets, mcp)
 ```
+
+## Versioning & Stability
+
+`@gelatin/engine` follows [Semantic Versioning](https://semver.org/):
+- **Patch (`1.5.x`) & Minor (`1.6.0`) releases are strictly backwards-compatible** — bug fixes, performance improvements, and opt-in capabilities never break existing code.
+- Every pull request and push to `main` runs `npm run check:compat`, which mechanically locks all 24 subpath exports, runtime exports, TypeScript public contracts (`ViewerHandle`, `MountViewerOptions`, `MaterialInput`, etc.), and binary/WASM ABI versions against `scripts/api-surface.json`.
+- Deprecated APIs emit a one-time warning (`warnOnce`) for at least one minor cycle before removal in a deliberate major release (`2.0.0`), accompanied by a migration guide in [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## License
 

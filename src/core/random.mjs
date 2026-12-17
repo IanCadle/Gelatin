@@ -114,13 +114,14 @@ export function canonicalBinaryHash(bytes) {
 
 let hexLut = null;
 function bytesToHex(bytes) {
+  if (typeof bytes.toHex === 'function') return bytes.toHex();
+  if (typeof Buffer === 'function') return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('hex');
   if (!hexLut) {
     hexLut = new Array(256);
     for (let i = 0; i < 256; i++) hexLut[i] = i.toString(16).padStart(2, '0');
   }
   const n = bytes.length;
   let out = '';
-  // Chunk string concatenation to stay O(N) without huge intermediate arrays.
   for (let i = 0; i < n; i++) out += hexLut[bytes[i]];
   return out;
 }

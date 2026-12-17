@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **WebGPU Device VRAM Ledger & Slab Compaction (`src/gpu/vram-ledger.mjs`, `src/gpu/renderer-ops.mjs`, `src/viewer/viewer-io.mjs`, `scripts/chrome.mjs`):**
+  - Added opt-in device-level WebGPU allocation ledger (`trackVram: true`, `vramLedger` on `getTelemetry()`, and `installGpuVramLedger` / `getGpuVramLedger` / `estimateTextureBytes` on `@gelatin/engine/testing`).
+  - Added explicit `viewer.compactMemory()` / `renderer.compactMemory()` and automatic hysteresis compaction after `viewer.remove()` when `>= 2 MB` geometry slabs drop below `25%` occupancy, verified with a live RTX 3060 VRAM ceiling & leak canary (`Test 13` in `verify:gpu`).
+- **Automated SemVer Backwards-Compatibility & Hygiene Guardrails (`scripts/check-compat.mjs`, `scripts/api-surface.json`, `scripts/check-rules.mjs`):**
+  - Added `npm run check:compat` (enforced in `.githooks/pre-push` and GitHub Actions CI) locking all `24` `package.json` subpaths, runtime exports (`+ typeof`), public TypeScript declaration symbols & interface/class member contracts (including optional-to-required and new-required-input-property breaks), `WASM_ABI_VERSION`, `G4PACK_MAGIC`/`G4PACK_VERSION`, `IMPOSTOR_MAGIC`, and `CHANGELOG.md` coverage.
+  - Added `workerSafe` (worker-safe packages cannot import `gpu`/`viewer`) and `docPaths` (cited repo paths in root docs must exist) checks to `scripts/check-rules.mjs`, plus `.github/dependabot.yml` and `.github/PULL_REQUEST_TEMPLATE.md`.
+
 ## v1.5.0 — Dynamic Primitives, Render States, Media/Cookies/Mirrors, Pro Tier & Pre-Skin/SSSS Character Pipeline
 
 - **Strand Rendering, 4-Layer Deep Opacity Maps & Zero-Workaround Cross-Backend Polish (`src/gpu/strands.mjs`, `src/gpu/`, `src/field/`, `src/sim/bvh.mjs`, `src/viewer/`, `NOTICE`):**

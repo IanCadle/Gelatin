@@ -171,6 +171,7 @@
     "test": "node --test \"test/*.test.mjs\" \"test/shared/*.test.mjs\"",
     "test:pack": "node scripts/test-consumer-pack.mjs",
     "check:rules": "node scripts/check-rules.mjs",
+    "check:compat": "node scripts/check-compat.mjs",
     "test:shared": "node test/shared/run.mjs",
     "check:types": "npx --yes --package=typescript@5 tsc --project tsconfig.json && npx --yes --package=typescript@7 tsc --project tsconfig.json && node scripts/check-doc-types.mjs",
     "bench": "node bench/vs-three.mjs",
@@ -180,7 +181,7 @@
     "serve": "node scripts/serve.mjs",
     "verify:gpu": "node scripts/verify-gpu-pixels.mjs",
     "setup:hooks": "git config core.hooksPath .githooks",
-    "check": "npm run build:wasm && npm run check:rules && npm test && npm run build"
+    "check": "npm run build:wasm && npm run check:rules && npm run check:compat && npm test && npm run build"
   },
   "devDependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",
