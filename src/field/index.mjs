@@ -372,8 +372,7 @@ export function packFieldUniformsStd140(uniforms, values = null, outBuf = null) 
 
 // --- Unified Triple-Target Field Compiler (WGSL + GLSL 300 es + CPU JS) ---
 export function compileField(builderFn, opts = {}) {
-  const built = invokeBuilder(builderFn);
-  const graph = analyzeFieldGraph(built, opts);
+  const graph = opts._graph ?? analyzeFieldGraph(invokeBuilder(builderFn), opts);
   const ast = graph.isMaterial ? graph.channels : graph.rootEntries[0].expr;
 
   const wgslRes = emitWGSL(ast, { ...opts, _graph: graph });
@@ -859,7 +858,13 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   if (typeof builderFn === 'function') {
     const built = createVertexFieldContext(opts);
     raw = builderFn(built.ctx);
-    const hasVInput = (e) => e instanceof Expr && (e.op === 'vinput' || e.args.some(hasVInput));
+    const seenV = new WeakSet();
+    const hasVInput = (e) => {
+      if (!e || typeof e !== 'object' || seenV.has(e)) return false;
+      seenV.add(e);
+      if (Array.isArray(e)) return e.some(hasVInput);
+      return e instanceof Expr && (e.op === 'vinput' || e.args.some(hasVInput));
+    };
     const hasVertexOrControl = Boolean(
       built.scope.rootBlock.statements.length > 0 ||
       built.scope.texSampleCounter > 0 ||
@@ -938,7 +943,7 @@ export function defineMaterial(builderOrName, maybeBuilderOrOpts = {}, maybeOpts
   } else {
     const channels = normalizeMaterialChannels(raw);
     const graph = analyzeFieldGraph(channels, opts);
-    const compiled = compileField(channels, { ...opts, fnName: opts.fnName ?? 'g4_eval_material' });
+    const compiled = compileField(channels, { ...opts, _graph: graph, fnName: opts.fnName ?? 'g4_eval_material' });
     // Sample representative PBR defaults via CSP-safe AST interpreter (avoids eager `new Function` under strict CSP)
     sample = evalGraphCpu(graph, sampleIn);
     usedUniforms = compiled.uniforms;

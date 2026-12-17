@@ -213,6 +213,14 @@ export class LiveScene {
     for (const s of this.scatter) if (s.material === m) yield s;
   }
 
+  findRecordOrSub(ref) {
+    if (typeof ref !== 'string') return undefined;
+    const r = this.records.byId.get(ref);
+    if (r) return r;
+    for (const rec of this.records) if (rec.subRecords) for (const sub of rec.subRecords) if (sub.id === ref) return sub;
+    return this.scatter.find((s) => s.id === ref);
+  }
+
   /** A frozen description cannot take an edit, so the scene gets a copy of its own. */
   thaw(m) {
     const old = m.source, mats = this.scene.materials ?? [];
@@ -220,7 +228,7 @@ export class LiveScene {
     m.source = { ...old };
     this.bySource.delete(old); this.bySource.set(m.source, m);
     mats.forEach((x, i) => { if (x === old) mats[i] = m.source; });
-    for (const x of this.wearers(m)) x.obj.material = m.source;
+    for (const x of this.wearers(m)) if (!x.parent) x.obj.material = m.source;
   }
 
   /** Give an object or a scatter layer a copy of the material it shares. The scene's list does not get it, so it goes with its wearer. */
@@ -229,8 +237,17 @@ export class LiveScene {
     let id = wanted;
     for (let n = 2; this.materialIds.has(id); n++) id = `${wanted}_${n}`;
     const own = this.materialOf({ ...shared.source, id }), at = this.declared.indexOf(shared);
-    obj.material = own.source; delete obj.materialIndex;
-    if (!x.isScatter) { own.users++; shared.users--; x.material = own; this.listsDirty = true; this.reworn(x); this.freeMaterial(shared); return own; }
+    if (shared.extTexViews) own.extTexViews = { ...shared.extTexViews };
+    if (x.parent) {
+      const g = x.parent.obj.groups?.[x.subIndex];
+      if (g) { g.material = own.source; delete g.materialIndex; }
+    } else { obj.material = own.source; delete obj.materialIndex; }
+    if (!x.isScatter) {
+      const subs = x.subRecords?.length ? x.subRecords.filter((s) => s.material === shared) : null;
+      own.users++; shared.users--; x.material = own;
+      if (subs?.length) for (const s of subs) { own.users++; shared.users--; s.material = own; this.reworn(s); }
+      this.listsDirty = true; this.reworn(x); this.freeMaterial(shared); return own;
+    }
     if (at > 0) {
       // Records name their material in the top half of the seventh word; 0 is the layer's own.
       const words = new Uint32Array(recordBytes(obj.records));
@@ -249,8 +266,10 @@ export class LiveScene {
    * for moves to the layer the changed material asks for.
    */
   updateMaterial(ref, patch, call = 'updateMaterial') {
-    const x = typeof ref === 'string' ? this.records.byId.get(ref) ?? this.scatter.find((s) => s.id === ref) : undefined, found = x ? x.material : this.findMaterial(ref);
+    const x = this.findRecordOrSub(ref), found = x ? x.material : this.findMaterial(ref);
     if (!found) return refuse(`Unknown material or object "${ref}" in ${call}.${didYouMean(ref, [...this.knownMaterials(), ...this.records.byId.keys()])}`);
+    const subs = x && !x.isScatter && x.subRecords?.length ? x.subRecords.filter((s) => s.material === found) : null;
+    if (subs && !subs.length) return refuse(`${call}("${ref}"): object "${x.id}" draws per-group materials and does not wear its base material; target a material id/name or group id instead.`);
     if (!patch || typeof patch !== 'object') return refuse(`${call}("${ref}") needs an object with the settings to change.`);
     const bad = patch.uniforms && !patch.fieldGraph && uniformProblem(found.look.fieldGraph, patch.uniforms);
     if (bad) return refuse(`${call}, material "${found.label}": ${bad} Nothing was changed.`);
@@ -265,7 +284,8 @@ export class LiveScene {
       if (set.length) warnOnce(`${call}: "${found.label}" comes from defineMaterial(), which works out ${set.join(', ')}, so setting it here changes nothing. Use uniform() in the material and setUniform(), or pass a new defineMaterial().`);
     }
 
-    const m = x && found.users - Number(found.declared) > 1 ? this.ownMaterial(x) : found, before = m.look;
+    const selfUsers = subs ? 1 + subs.length : 1;
+    const m = x && found.users - Number(found.declared) > selfUsers ? this.ownMaterial(x) : found, before = m.look;
     this.thaw(m);
     Object.assign(m.source, rest);
     if (uniforms) m.source.uniforms = { ...m.source.uniforms, ...uniforms };

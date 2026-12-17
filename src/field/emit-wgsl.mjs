@@ -766,6 +766,13 @@ const AD_SUPPORTED_OPS = /* @__PURE__ */ new Set([
   'repeat', 'sdfSphere', 'sdfBox',
 ]);
 
+// Inputs whose surface gradient d(input)/d(pos) is identically zero.
+// Any other non-`pos` input (`uv`, `uv1`, `localPos`, `normal`, `curvature`, `cavity`,
+// `thickness`, `tangent`, `vertexScalar`, `viewDir`) varies across the mesh surface, so
+// differentiating only w.r.t. `pos` would silently drop its bump contribution; fall back
+// cleanly to screen-space surface gradients (`dpdx/dpdy(fo.height)`) instead.
+const AD_CONST_INPUTS = /* @__PURE__ */ new Set(['time', 'cameraPos']);
+
 function collectHeightSubgraph(heightExpr) {
   if (!heightExpr || heightExpr.op === 'const' || heightExpr.type !== 'f32') return null;
   const visited = new Set();
@@ -778,6 +785,7 @@ function collectHeightSubgraph(heightExpr) {
     if (top.idx === 0) {
       if (visited.has(n.key)) { stack.pop(); continue; }
       if (!AD_SUPPORTED_OPS.has(n.op) || n.type === 'bool') return null;
+      if (n.op === 'input' && n.value !== 'pos' && !AD_CONST_INPUTS.has(n.value)) return null;
       inStack.add(n.key);
     }
     if (top.idx < n.args.length) {

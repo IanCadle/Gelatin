@@ -455,16 +455,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     return this._loadHdri();
   }
 
-  _activeTrimPipes(forceHdr = false) {
-    const l = this._world?.lists, p = this._pipes;
-    if (!l || !p) return [];
-    const dr = !forceHdr && this._canUseDirectPath(l, this._working('render'), {}, null), o = [dr ? 'skyDirect' : 'sky'];
-    const add = (k) => { if (k && p.isTrimmable(k)) o.push(k); };
-    for (const it of l.main) add(dr && PBR_BASE_RE.test(it.pipe) ? `${it.pipe}Direct` : it.pipe);
-    for (const sc of this._world.scatter) add(dr && DIRECT_SCATTER_RE.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe);
-    for (const g of l.glass) { add(g.back); add(g.pipe); }
-    return [...new Set(o)];
-  }
+  _activeTrimPipes(forceHdr = false) { return opsMod ? opsMod.activeTrimPipesOp(this, forceHdr, PBR_BASE_RE, DIRECT_SCATTER_RE) : []; }
 
   _loadHdri() {
     const source = this._settings.environment.hdri, turn = ++this._hdriLoad, device = this.device;
@@ -530,22 +521,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     if (this.lightCount > MAX_UNIFORM_LIGHTS) this._pipes?.start(['cl', 'zPreO', 'zPreOCW', 'zPreD']);
   }
 
-  setAOVMode(mode) {
-    const name = aovName(mode);
-    if (name) {
-      const next = AOV_MODES[name];
-      this._settings.aov = next;
-      const wantMv = next === AOV_MODES.motion;
-      if (wantMv !== Boolean(this._aovNeedsMotion)) {
-        this._aovNeedsMotion = wantMv;
-        this.requestMotionVectors(wantMv);
-      }
-      if (this._pipes && this._world) this._pipes.traits = (this._world.traits = this._computeSceneTraits(this._world));
-      this._invalidateBundles();
-      if (next !== 0) this._ensureOptionalTargets(true);
-    }
-    return Boolean(name);
-  }
+  setAOVMode(mode) { return opsMod ? opsMod.setAOVModeOp(this, mode, aovName, AOV_MODES) : false; }
 
   // --- lazy GPU helper chunks (sky cubemap, instance culler, ribbon lines) ---
 
@@ -713,55 +689,12 @@ export class WebGpuCinemaRenderer extends SceneEdits {
 
   /** Lazily allocate only the render targets enabled by active settings/passes (saves VRAM on direct/minimal scenes). */
   _ensureOptionalTargets(needHdr = false, needSeeThrough = false, needTransDepth = false) {
-    if (!this._pipes || this.deviceLost || this.disposed || !this._halves) return false;
-    const rt = this._rt, s = this._settings, w = this.width, h = this.height, msaa = s.msaa;
-    const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
-    const wantHdr = needHdr || needSeeThrough || this._wantHdr(this._world != null || this.opts.environment != null);
-    let added = false;
-
-    if (!rt.d) {
-      this._target('d', w, h, this._depthFormat, DRAW | READ | (msaa === 1 && !this._stencilActive ? SRC : 0), msaa);
-      rt.dDepthV = this._stencilActive ? rt.d.createView({ aspect: 'depth-only' }) : rt.dv;
-      rt.dStencilV = this._stencilActive ? rt.d.createView({ aspect: 'stencil-only' }) : null;
-      added = true;
-    }
-    if (wantHdr) {
-      const hadH = Boolean(rt.h);
-      if (hdrFrameMod) {
-        added ||= hdrFrameMod.ensureHdrTargets(this, needTransDepth);
-        if (!hadH && rt.h) this._kickHdr(needSeeThrough, needTransDepth, true);
-      } else {
-        this._kickHdr(needSeeThrough, needTransDepth, true);
-      }
-      if (rt.h && rt.sm && this._pipes?.described?.comp) { rt.sm.destroy(); rt.sm = rt.smv = null; }
-    } else if (msaa > 1 && !rt.sm) {
-      this._target('sm', w, h, this.swapFormat, DRAW, msaa);
-      added = true;
-    }
-    if (this._depthRequests > 0 && msaa > 1 && !rt.od) {
-      this._target('od', w, h, 'depth32float', DRAW | READ | SRC | DST);
-      if (!this._pipes.described.dRes) this._pipes.start(['dRes']);
-      added = true;
-    }
-    if (added) { this._writePost(); this._bind(); }
-    return added;
+    return opsMod ? opsMod.ensureOptionalTargetsOp(this, needHdr, needSeeThrough, needTransDepth, hdrFrameMod) : false;
   }
 
   resize(width, height) {
-    const most = this.device?.limits?.maxTextureDimension2D ?? 8192, [w, h] = [width, height].map((v) => clamp(Math.floor(v) || 1, 1, most));
-    if (Math.max(width, height) > most) warnOnce(`A picture of ${width} x ${height} pixels is more than this graphics card can draw; ${w} x ${h} is used.`);
-    if (w === this.width && h === this.height && this._rt.d) return;
-    this.width = w; this.height = h;
-    if (this.canvas) { if (this.canvas.width !== w) this.canvas.width = w; if (this.canvas.height !== h) this.canvas.height = h; }
-    if (!this._pipes || this.deviceLost || this.disposed) return;
-    this._freeTargets();
-    this._invalidateBundles();
-    this._halves = [1, 2, 3].map((k) => [Math.max(1, w >> k), Math.max(1, h >> k)]);
-    this._taaReset = true; this._hasDepth = false; this.invalidateSunShadow();
-    this._ensureOptionalTargets();
-    this._ext?.resize?.(w, h);
-    this._selectionPass?.resize?.(w, h);
-    this._writePost(); this._bind();
+    if (opsMod) opsMod.resizeOp(this, width, height);
+    else { this.width = Math.max(1, Math.floor(width) || 1); this.height = Math.max(1, Math.floor(height) || 1); }
   }
 
   _freeTargets() {
@@ -788,16 +721,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
   sceneMaterial(index) { const m = this._world?.findMaterial(index); return m ? { slot: m.slot, look: m.look } : null; }
   addPickPass(idOrDesc, opts) { return this._addPass('pick', idOrDesc, opts); }
 
-  _dropPass(kind, id) {
-    const entry = this._passes[kind].get(id);
-    if (entry) {
-      this._passes[kind].delete(id);
-      if (entry.needsVelocity) this.requestMotionVectors(false);
-      if (entry.needsDepth) this.requestDepthResolve(false);
-      freePass(entry);
-      if (kind === 'shadow') this.invalidateSunShadow();
-    }
-  }
+  _dropPass(kind, id) { opsMod?.dropPassOp(this, kind, id, freePass); }
   removePickPass(id) { this._dropPass('pick', id); }
   removeCustomPass(id) { for (const kind of KINDS) this._dropPass(kind, id); }
   clearCustomPasses() { for (const kind of KINDS) for (const id of [...this._passes[kind].keys()]) this._dropPass(kind, id); }
@@ -915,7 +839,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     ], 48);
     const wetH = this._oceanIfft?.shoreWetness ?? 0;
     const wetBits = wetH > 0.001 ? ((1 << 27) | ((clamp(Math.round(wetH / 0.2), 1, 15) & 15) << 28)) : 0;
-    u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((this._frame & 0x007fffff) | (bgCol ? (1 << 23) : 0) | ((this._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
+    u[96] = ENV_MODES[e.preset]; u[97] = s.aov; u[98] = s.lights.length; u[99] = ((this._frame & 0x003fffff) | (this._hdrCanvas ? (1 << 22) : 0) | (bgCol ? (1 << 23) : 0) | ((this._toneMode & 3) << 24) | ((s.contactShadows || vsmOn) && smooth ? (1 << 26) : 0) | wetBits) >>> 0;
     for (let k = 0; k < 3; k++) {
       const b = e.softboxes[k], o = 100 + k * 8;
       f.set(b ? [...b.dir, b.intensity, ...b.color, b.width] : [0, 1, 0, 0, 0, 0, 0, 0.28], o);
@@ -1063,7 +987,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const activeMask = (opts.layerMask ?? camera?.layerMask ?? this._camLayerMask ?? 1) >>> 0;
     const prevMask = this._activeLayerMask;
     this._activeLayerMask = activeMask;
-    const s = this._settings, e = s.environment, w = this._world, lists = w.lists;
+    const s = this._settings, e = s.environment, w = this._world; let lists = w.lists;
     const custom = this._working('render'), computes = this._working('compute');
     const viewport = opts.viewport?.length >= 4 ? opts.viewport : null;
     const smooth = s.aov === 0, msaa = s.msaa > 1;
@@ -1128,6 +1052,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     }
     for (const c of custom) w.traits |= c.desc.traits?.() ?? 0;
     if (pipes.traits !== w.traits) { pipes.traits = w.traits; this._invalidateBundles(); }
+    if (w.hasExtFieldTextures && opsMod?.syncFieldExtGroupsOp(this)) lists = w.lists;
     let calls = 0, triangles = w.triangles;
 
     if (this._preSkinActive && this._preSkin && w.skinned?.length > 0 && !this._aside) {

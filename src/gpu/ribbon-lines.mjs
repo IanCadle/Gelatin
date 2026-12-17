@@ -160,7 +160,8 @@ ${pick ? `@fragment fn fs_ribbon_pick(i:RibbonVsOut)->@location(0)u32{
   let col=max(al+m.emissiveStrength.rgb*m.emissiveStrength.w,vec3f(0.0));
   if(u_frame.modeParams.y!=0u){return evalAov(u_frame.modeParams.y,al,vec3f(0.0,1.0,0.0),m.baseColorRough.w,0.0,1.0,i.clip.z,i.pickId,u_frame);}
   if((u_rib.hdr.w&2u)!=0u){
-    return vec4f(directTm(col,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),alpha);
+    let ul=(mf&4u)!=0u;
+    return vec4f(directTm(col,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),alpha);
   }
   return vec4f(col,alpha);
 }`}`;

@@ -147,6 +147,12 @@ export interface LightDesc {
   enabled?: boolean;
   /** Point and spot lights. Twelve shadow maps are shared: a spot takes one, a point light six. */
   castShadow?: boolean;
+  /** World-space normal offset in metres for local shadow lookup (default `0.004`, range `[0, 0.255]`). */
+  shadowNormalBias?: number;
+  /** NDC depth bias for local shadow lookup (default `0.0003`, range `[0, 0.02]`). */
+  shadowBias?: number;
+  /** Near clip plane in metres for local shadow map projection (default `clamp(range * 0.004, 0.02, 0.25)`). */
+  shadowNear?: number;
   /** The glTF node an imported light came from. */
   nodeIndex?: number;
   /** 32-bit lighting/shadow visibility layer bitmask (default `1`; intersects object `layerMask`). */
@@ -368,7 +374,11 @@ export interface CustomPassUpdateContext {
   getPreSkinSlot?: (id: string | number) => PreSkinSlotInfo | null;
   /** Typed pre-skin buffer layout + multi-slab-safe slot lookup descriptor. */
   preSkinOut?: PreSkinOutView | null;
-  /** Mark sun & local shadow caches dirty (e.g. after a `preShadow` pass deforms vertices on a held pose). */
+  /**
+   * Mark sun & local shadow caches dirty (e.g. after a `preShadow` pass deforms vertices on a held pose).
+   * Calling this during `updateUniforms` or a `preShadow` compute pass refreshes shadows on the **current** frame;
+   * calling it during `preOpaque`, `postOpaque`, or `postProcess` (after shadow maps have already rendered) takes effect on the **next** frame.
+   */
   invalidateShadows?: () => void;
   /** Acquire WebGPU `timestampWrites` for a single custom pass in this stage when `timestampQueries: true` (else `null`). */
   acquireTimestampWrites?: () => { querySet: unknown; beginningOfPassWriteIndex: number; endOfPassWriteIndex: number } | null;

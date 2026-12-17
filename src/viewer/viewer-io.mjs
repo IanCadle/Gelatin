@@ -80,8 +80,8 @@ export function readAsyncOption(call, obj, note) {
 
 export function checkSceneKeys(scene, note) {
   const checkMat = (m, where) => { if (m && typeof m === 'object' && !m.fieldGraph) warnUnknownKeys(m, MATERIAL_KEYS, (_c, t, k) => note(`${where}: "${k}" ${t}`), REMOVED_MATERIAL_KEYS); };
-  for (const m of [...(scene.materials ?? []), ...(scene.objects ?? []).map((o) => o.material)]) {
-    if (m && typeof m === 'object') checkMat(m, `material "${m.id ?? m.name ?? 'unnamed'}"`);
+  for (const m of [...(scene.materials ?? []), ...(scene.objects ?? []).flatMap((o) => (Array.isArray(o?.material) ? o.material : [o?.material]))]) {
+    if (m && typeof m === 'object' && !Array.isArray(m)) checkMat(m, `material "${m.id ?? m.name ?? 'unnamed'}"`);
   }
   if (scene.environment && typeof scene.environment === 'object') {
     warnUnknownKeys(scene.environment, ENVIRONMENT_KEYS, (_c, t, k) => note(`environment: "${k}" ${t}`), REMOVED_ENVIRONMENT_KEYS);
@@ -552,7 +552,8 @@ const worldBounds = (o) => {
 export function findSolidContainingCamera(scene, eye, worldBoundsFn = worldBounds) {
   for (const o of scene.objects ?? []) {
     if (o.visible === false || o.id === '__gelatin_grid__') continue;
-    const mat = typeof o.material === 'object' ? o.material : scene.materials?.find((m) => m?.id === o.material);
+    const rawMat = Array.isArray(o.material) ? o.material[0] : o.material;
+    const mat = typeof rawMat === 'object' ? rawMat : scene.materials?.find((m) => m?.id === rawMat);
     if ((o.layer ?? mat?.layer ?? 'opaque') !== 'opaque' || mat?.doubleSided || (mat?.transmission ?? 0) > 0.05 || (mat?.opacity ?? 1) < 0.99 || (o.topology ?? o.mesh?.topology ?? 'triangle-list') !== 'triangle-list') continue;
     const b = worldBoundsFn(o);
     if (b && [0, 1, 2].every((i) => b.max[i] - b.min[i] >= 0.05 && eye[i] > b.min[i] + 1e-3 && eye[i] < b.max[i] - 1e-3)) return o;
@@ -914,7 +915,7 @@ function evalAtmoCpu(env, dx, dy, dz, out, off) {
   out[off] = Math.max(r, 0); out[off + 1] = Math.max(g, 0); out[off + 2] = Math.max(b, 0); out[off + 3] = 0;
 }
 
-export function packGlFrame(env, cam, time, sh, rte, out) {
+export function packGlFrame(env, cam, time, sh, rte, out, tm = 0) {
   const v = cam.view, oy = rte ? rte[1] : 0, sd = env.sunDir, sc = env.sunColor, sz = env.skyZenith, shz = env.skyHorizon, gc = env.groundColor, wd = env.windDir;
   const mode = ENV_MODES[env.preset] ?? 0;
   out[0] = rte ? 0 : cam.eye[0]; out[1] = rte ? 0 : cam.eye[1]; out[2] = rte ? 0 : cam.eye[2]; out[3] = time;
@@ -949,7 +950,7 @@ export function packGlFrame(env, cam, time, sh, rte, out) {
     out[52] = out[53] = out[54] = out[55] = 0;
   }
   out[56] = v[0]; out[57] = v[4]; out[58] = v[8]; out[59] = Number(cam.projGL?.[15] === 1 || Boolean(cam.ortho));
-  out[60] = v[1]; out[61] = v[5]; out[62] = v[9]; out[63] = 0;
+  out[60] = v[1]; out[61] = v[5]; out[62] = v[9]; out[63] = tm;
   out.fill(0, 64, 104);
 }
 
@@ -1430,7 +1431,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
   let drsScale = 1.0, drsEmaMs = 0, drsCooldown = 0, lowPowerLock = 0;
   const targetFrameMs = Math.max(4, Number(opts.targetFrameMs) || 16.7);
 
-  let taaOn = Boolean(rendererOptions.taa), taaSettle = 0;
+  let taaOn = Boolean(rendererOptions.taa), taauOn = false, taaSettle = 0;
   let touch = () => { dirty = true; };
   rendererOptions.onDeviceLost = (info) => { note(`The graphics card was lost: ${info?.reason ?? 'unknown reason'}.`); opts.onDeviceLost?.(info); };
   rendererOptions.onDeviceRestored = (info) => { touch(); opts.onDeviceRestored?.(info); };
@@ -1701,7 +1702,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
     setTAA(on) { taaOn = Boolean(on); return later('setTAA')(on); },
     setTAAU(on, o) {
       const payload = o && typeof o === 'object' ? { enabled: Boolean(on), ...o } : on;
-      taaOn = Boolean(payload && (typeof payload !== 'object' || payload.enabled !== false));
+      taauOn = Boolean(payload && (typeof payload !== 'object' || payload.enabled !== false));
       return later('setTAAU', null)(payload);
     },
     setShadows(enabled, strength) {
@@ -1895,7 +1896,7 @@ export async function mountViewerImpl(host, sceneOrFactory, opts, loaders) {
   };
   const schedule = () => { if (!disposed && !mounting && autoRender && !raf && onScreen && pageShown && typeof requestAnimationFrame === 'function') raf = requestAnimationFrame(tick); };
   const wake = () => { if (!mounting && autoRender && onScreen && pageShown && !raf) { lastTick = 0; dirty = true; schedule(); } };
-  touch = () => { dirty = true; if (taaOn) taaSettle = 8; if (!mounting) wake(); };
+  touch = () => { dirty = true; if (taaOn || taauOn) taaSettle = 8; if (!mounting) wake(); };
 
   const onPageShown = () => { pageShown = !document.hidden; if (pageShown) wake(); };
   let resizes = null, visibility = null, dprMq = null;

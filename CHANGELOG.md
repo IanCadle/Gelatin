@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.6.1 — Real-GPU Verified Bug-Fix Release (Wave A)
+
+- **Color Calibration, Tone Mapping & Unlit Parity (`GE-108` — WebGPU, WebGL 2, Software):**
+  - Applied exact sRGB OETF (`linToSrgb`) on SDR swapchains for `toneMapping: 'none'` and `'pbr-neutral'` while keeping `'agx'` bit-identical and `'extended'` HDR linear (`u[99]` bit 22).
+  - Bypassed camera exposure and vignette for `unlit: true` across direct, HDR, TAA, blended PBR/field, point-cloud, ribbon-line, WebGL 2, and CPU Software paths (via `-1.0` alpha sentinel in `rgba16float`), matching exact calibrated sRGB targets (`0.18` linear → `~118/255` under `'none'`, `~104/255` under `'pbr-neutral'`, `~127/255` under `'agx'`, exposure-invariant).
+- **Multi-Group Materials, Custom Field Blending & Texture Budget Safety (`GE-109`, `GE-153`, `GE-135`, `GE-026`, `GE-054`):**
+  - Fixed `scene.add(id, mesh, [matA, matB])` multi-material registration, `checkSceneKeys`, `findSolidContainingCamera`, and `scanScene` array material handling.
+  - Fixed post-mount `setMaterialTextures`, `setUniform`, and `updateMaterial` across single-material and multi-group `MeshData.groups` sub-records (patching every wearer + scatter uniform group, migrating inheriting sub-records and external texture views on copy-on-write clone, and warning + returning `false` on undrawn base materials).
+  - Routed `defineMaterial` meshes using custom `blending` (`'additive'`, `'premultiplied'`, `'multiply'`, `'subtractive'`, `'custom'`) or `depthTest: false` through their compiled field pipelines and `@group(2)` uniforms instead of falling back to generic flat pipelines.
+  - Raised `buildGpuDeviceDesc` `maxSampledTexturesPerShaderStage` up to `32` when `!forceBaseline` (preserving strict `{}` under `forceBaseline: true`), unified external texture slot allocation (`resolveExtTexSpecs`) between pipeline and bind-group creation, cleanly rebuilt/evicted `@group(2)` on `LightExt`/Strand DOM toggles in any order, and added clear over-budget diagnostics.
+- **Shadow Calibration, SSSS Accuracy & Crease Hygiene (`GE-117`, `GE-100`, `GE-048`, `GE-110`, `GE-146`, `GE-088`):**
+  - Calibrated local shadow bias defaults (`4 mm` normal offset, `0.0003` NDC depth bias, tight `near = clamp(range * 0.004, 0.02, 0.25)`) eliminating centimeter-scale peter-panning, and added per-light `shadowNormalBias`, `shadowBias`, and `shadowNear` options on `LightDesc`.
+  - Fixed `ssss: true` materials so legacy thickness-blind `G4_SSS` back-scatter is disabled on both plain and `defineMaterial({ sss, ssss: true })` surfaces (`windFlags.z` bit 6); occluded `g4_thinBack` by entry-side sun shadow, slot-0 DOM, LightExt, and up to 8 local lights while gating thick default meshes off thin transmission; upgraded `SSSS_BLUR_WGSL` with 2-sided `depthCreaseDot` + bilinear neighbor gating to eliminate 90° ridge bleed streaks.
+  - Dirtied sun and local shadow caches on `preShadow` compute pass add/remove/clear; normalized `{ enabled: false }` options identically to `false` in `taau`/`xegtao`/`froxelFog` and separated `taaOn` vs `taauOn` in `viewer-io.mjs`.
+- **Sub-Pixel Strand Coverage, Depth & MSAA Stability (`GE-129`, `GE-141`, `GE-142`, `GE-130`, `GE-143`):**
+  - Preserved `curveRadii`/`rootRadius`/`tipRadius` across `updateStrands({ curvePositions })` updates without radii.
+  - Added per-strand PCG hash + golden-ratio temporal stratification, un-widened centerline `wp` clip depth across strand/DOM/motion passes, hardware 4× MSAA `alphaToCoverageEnabled`, 1× non-temporal smooth blend, partition-of-unity 2-px triangle hat coverage kernel (`minW = max(radii.z, 2.0)`), `160.0` temporal TTL sentinel with non-ringing bilinear history in TAA/TAAU/SGSR2, and retained `r._strands` across `setMsaaCount` rebuilds.
+- **WebGL 2 / Software Sampling, Field DAG Memoization, Geometry, Sim & Core Parity (`GE-101`, `GE-102`, `GE-134`, `GE-014`, `GE-120`, `GE-104`, `GE-149`, `GE-084`, `GE-099`, `GE-075`):**
+  - Added `sampler2DArray` / `sampler3D` / `samplerCube` upload, binding, and budget checks in WebGL 2 (`GE-101`) and 4th layer/slice/cube coordinate forwarding in CPU Software (`GE-102`).
+  - Added `WeakSet`/per-eval `Map` memoization to `hasVInput`, `evalExprCpuDual`, and `evalExprInterval` (`GE-134`, 30-deep DAGs in `~22 ms` vs exponential explosion) and guarded analytical `pos` height gradients against spatially varying non-`pos` inputs (`GE-014`).
+  - Preserved `tangents` (with MikkTSpace/Lengyel fallback) and `groups` in `mergeMeshes` (`GE-120`).
+  - Fixed `Float64` refit signature mismatch and pre-indexed `BVH_PSEUDO_CACHE` + zero-boxing `closestOnTriangleIndexed` (`GE-104`/`GE-149`, `201 → 8 B/call`), and switched XPBD TrimeshBVH collider sign/push-out to angle-weighted `pseudoNormal` (`GE-084`).
+  - Preserved v1.6 non-negative integer and v1.5 string `sampleKeyed` streams bit-identically while fixing negative integer hash collisions via distinct domain tag (`0x1d`) and exporting `SAMPLE_KEYED_STREAM = 2` and `sampleKeyedPrehashed` (`GE-099`, pass `String(id)` for v1.5 string stream compatibility); added total cold-boot rows to `scripts/build-bundle.mjs` (`GE-075`).
+- **Live Hardware Verification (`RTX 3060`):** All 9 dedicated Wave A real-GPU pixel probes (`test/wave-a-gpu-rtx.mjs`, `9/9 PASS`, `0` Dawn/GL errors), `19/19` `verify:gpu`, `1,400/1,400` CPU tests, `21/21` Brotli budgets, and `105/105` `gelatin-three-bridge` tests PASS.
+
 ## v1.6.0 — Per-Light Strand DOM, Cross-Backend Portrait Parity, VRAM Ledger & SemVer Guardrails
 
 - **Per-Light 4-Layer Strand DOM, `vertexScalar`, SSSS & Pre-Skin Hardening (`src/gpu/`, `src/field/`, `types/gpu.d.ts`):**

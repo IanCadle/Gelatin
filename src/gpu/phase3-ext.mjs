@@ -123,9 +123,11 @@ export class Phase3Extension {
     const caps = this.host.getCaps();
     const targets = this.host.getTargets();
 
+    const off = !arg || (typeof arg === 'object' && arg.enabled === false);
+
     if (name === 'taau') {
       this.state.taau?.destroy?.(); this.state.taau = null;
-      if (!arg) {
+      if (off) {
         this._setMotionReq('taau', false);
         await this._syncMotionPass(device, targets);
         this._updateNeedsHdr();
@@ -146,7 +148,7 @@ export class Phase3Extension {
 
     if (name === 'xegtao') {
       this.state.xegtao?.destroy?.(); this.state.xegtao = null;
-      if (!arg) {
+      if (off) {
         this._updateNeedsHdr();
         this.host.onExtTargetsChanged?.(false);
         return null;
@@ -162,7 +164,7 @@ export class Phase3Extension {
 
     if (name === 'froxelFog') {
       this.state.froxelFog?.destroy?.(); this.state.froxelFog = null;
-      if (!arg) {
+      if (off) {
         this._updateNeedsHdr();
         this.host.onExtTargetsChanged?.(false);
         return null;

@@ -75,13 +75,14 @@ test('1. NOTICE distinguishes algorithm/format-compatible vs clean-room sections
 // 2. Core Hashing & Public @gelatin/engine/core Exports
 // ============================================================================
 test('2. @gelatin/engine/core exports hashing helpers; sampleKeyed is order-independent; canonicalBinaryHash handles views/offsets', () => {
-  for (const fn of ['canonicalJsonHash', 'canonicalBinaryHash', 'hashString', 'hashKeyId', 'stableStringify', 'sampleKeyed']) {
+  for (const fn of ['canonicalJsonHash', 'canonicalBinaryHash', 'hashString', 'hashKeyId', 'stableStringify', 'sampleKeyed', 'sampleKeyedPrehashed']) {
     assert.equal(typeof corePublic[fn], 'function', `@gelatin/engine/core exports ${fn}`);
   }
+  assert.equal(corePublic.SAMPLE_KEYED_STREAM, 2);
 
-  const { sampleKeyed, hashKeyId, canonicalBinaryHash, canonicalJsonHash, hashString, stableStringify } = corePublic;
+  const { sampleKeyed, sampleKeyedPrehashed, hashKeyId, canonicalBinaryHash, canonicalJsonHash, hashString, stableStringify } = corePublic;
 
-  // Known-answer test vectors (GE-009): bit-exact regression lock across Node/browsers/versions.
+  // Known-answer test vectors (GE-009 / GE-099): bit-exact regression lock across Node/browsers/versions.
   assert.equal(sampleKeyed(42, 'scatter', 'tree_07', 0), 0.7140580944251269);
   assert.equal(sampleKeyed(42, 'scatter', 'tree_07', 1), 0.15384344989433885);
   assert.equal(sampleKeyed('gelatin-v1', 'pores', 'cheek_L', 3), 0.19773830217309296);
@@ -89,6 +90,9 @@ test('2. @gelatin/engine/core exports hashing helpers; sampleKeyed is order-inde
   assert.equal(hashKeyId('pores'), 3845324782);
   assert.equal(hashKeyId(123456), 3173061056);
   assert.equal(sampleKeyed(42, hashKeyId('pores'), 123456, 2), 0.013412964530289173);
+  assert.equal(sampleKeyedPrehashed(42, hashKeyId('pores'), 123456, 2), 0.013412964530289173);
+  assert.notEqual(sampleKeyed(42, 'texel', -1, 0), sampleKeyed(42, 'texel', 0xffffffff, 0), 'negative i32 must never collide with u32');
+  assert.notEqual(hashKeyId(-1), hashKeyId(0xffffffff), 'hashKeyId(-1) must not collide with hashKeyId(0xffffffff)');
 
   // sampleKeyed: deterministic, [0, 1), order-independent, prefix-separator safe
   const a1 = sampleKeyed(42, 'scatter', 'tree_07', 0);

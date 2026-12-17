@@ -32,15 +32,19 @@ function compileCollider(col, caller) {
     };
   }
 
-  // TrimeshBVH directly
+  // TrimeshBVH directly (uses angle-weighted pseudoNormal for exact inside/outside sign near sharp edges, 0 per-call allocs)
   if (col.bvhMin && col.triCount >= 0) {
     const bvh = col;
+    const cpPt = new Float32Array(3);
+    const cpOut = { point: new Float32Array(3), normal: new Float32Array(3), pseudoNormal: new Float32Array(3), distance: 0, dist: 0, triIndex: -1, u: 0, v: 0 };
     return (px, py, pz, out) => {
-      const cp = closestPoint(bvh, [px, py, pz]);
+      cpPt[0] = px; cpPt[1] = py; cpPt[2] = pz;
+      const cp = closestPoint(bvh, cpPt, cpOut);
       if (!cp) return Infinity;
+      const pn = cp.pseudoNormal ?? cp.normal;
       const vx = px - cp.point[0], vy = py - cp.point[1], vz = pz - cp.point[2];
-      const dotN = vx * cp.normal[0] + vy * cp.normal[1] + vz * cp.normal[2];
-      out[0] = cp.normal[0]; out[1] = cp.normal[1]; out[2] = cp.normal[2];
+      const dotN = vx * pn[0] + vy * pn[1] + vz * pn[2];
+      out[0] = pn[0]; out[1] = pn[1]; out[2] = pn[2];
       return dotN >= 0 ? cp.distance : -cp.distance;
     };
   }
@@ -95,10 +99,10 @@ function compileCollider(col, caller) {
       }
     }
     const compiled = bvhs.map((b) => compileCollider(b, caller));
+    const tmp = new Float32Array(3);
     return (px, py, pz, out) => {
       let best = Infinity;
       let bnx = 0, bny = 1, bnz = 0;
-      const tmp = [0, 1, 0];
       for (let i = 0; i < compiled.length; i++) {
         const d = compiled[i](px, py, pz, tmp);
         if (d < best) {

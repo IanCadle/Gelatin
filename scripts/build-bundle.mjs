@@ -69,6 +69,8 @@ for (const [backend, files, limit] of [['WebGPU', /gpu/, 95], ['WebGL 2', /webgl
   console.log(`      then, to draw with ${backend.padEnd(40)} brotli=${(all.kb - first.kb).toFixed(2).padStart(6)} KB`);
   row(`gelatin, all of it until the ${backend} picture`, all, limit);
 }
+row('total cold boot WebGPU (incl. viewer-io + renderer-ops)', await measure(gelatinBall, /gpu|viewer-io|renderer-ops/));
+row('total cold boot WebGL 2 (incl. viewer-io)', await measure(gelatinBall, /webgl2|software|viewer-io/));
 row('P-24 gelatin WebGPU + meshlets (named)', await measure(gelatinWebgpuMeshlet, /gpu/), 130);
 for (const [name, from, renderer] of [['WebGL 2 only', 'three', 'WebGLRenderer'], ['WebGPU and WebGL 2', 'three/webgpu', 'WebGPURenderer']]) {
   const all = await measure(threeBall(from, renderer), /./);

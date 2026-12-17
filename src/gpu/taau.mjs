@@ -251,11 +251,19 @@ fn cs_taau_resolve(@builtin(global_invocation_id) gid: vec3u) {
   let curYc = toYCoCg(karisMap(upsampled));
   let motionMag = length(mv * u_taau.displaySize);
   let velFactor = clamp(motionMag * 0.08, 0.0, 0.35);
+  let prevDispPx = clamp(vec2i(prevUv * u_taau.displaySize), vec2i(0), max(vec2i(i32(dw) - 1, i32(dh) - 1), vec2i(0)));
+  let histA = textureLoad(historyTex, prevDispPx, 0).a;
+  let curStrand = upsampledAlpha >= 31.5;
+  let histStrand = histA >= 32.5;
+  let strandHold = (curStrand || histStrand) && motionMag < 1.5;
   let blendFactor = clamp(max(u_taau.blendMin + velFactor, max(disocc * 0.85, reactive * 0.9)), u_taau.blendMin, u_taau.blendMax);
   let resolvedYc = mix(clippedHistYc, curYc, blendFactor);
-  let resolvedRgb = karisUnmap(fromYCoCg(resolvedYc));
+  let strandBlend = clamp(u_taau.blendMin + velFactor, 0.06, 0.12);
+  let histBil = max(textureSampleLevel(historyTex, linSamp, prevUv, 0.0).rgb, vec3f(0.0));
+  let resolvedRgb = select(karisUnmap(fromYCoCg(resolvedYc)), mix(histBil, centerCol, strandBlend), strandHold);
+  let outAlpha = select(select(upsampledAlpha, histA - 1.0, histStrand && motionMag < 1.5), 160.0, curStrand);
 
-  textureStore(dstTex, vec2i(gid.xy), vec4f(max(resolvedRgb, vec3f(0.0)), upsampledAlpha));
+  textureStore(dstTex, vec2i(gid.xy), vec4f(max(resolvedRgb, vec3f(0.0)), outAlpha));
 }
 `;
 
@@ -424,6 +432,8 @@ fn cs_sgsr2_upscale(@builtin(global_invocation_id) gid: vec3u) {
 
   let dispUv = (vec2f(gid.xy) + 0.5) * u_sg.invDisplaySize;
   let invLow = u_sg.invRenderSize;
+  let lowPx = clamp(vec2i(dispUv * u_sg.renderSize), vec2i(0), max(vec2i(u_sg.renderSize) - vec2i(1), vec2i(0)));
+  let c0Full = textureLoad(colorTex, lowPx, 0);
   let c0 = max(textureSampleLevel(colorTex, linSamp, dispUv, 0.0).rgb, vec3f(0.0));
   let cL = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(-invLow.x, 0.0), 0.0).rgb, vec3f(0.0));
   let cR = max(textureSampleLevel(colorTex, linSamp, dispUv + vec2f(invLow.x, 0.0), 0.0).rgb, vec3f(0.0));
@@ -436,24 +446,31 @@ fn cs_sgsr2_upscale(@builtin(global_invocation_id) gid: vec3u) {
   let sharpenedCur = clamp(c0 + detail * (u_sg.sharpness * 0.65), mn, mx);
 
   if ((u_sg.flags & 1u) != 0u) {
-    textureStore(dstTex, vec2i(gid.xy), vec4f(sharpenedCur, 1.0));
+    textureStore(dstTex, vec2i(gid.xy), vec4f(sharpenedCur, c0Full.a));
     return;
   }
 
   let packed = textureSampleLevel(convertTex, linSamp, dispUv, 0.0);
   let prevUv = dispUv + packed.xy;
   if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
-    textureStore(dstTex, vec2i(gid.xy), vec4f(sharpenedCur, 1.0));
+    textureStore(dstTex, vec2i(gid.xy), vec4f(sharpenedCur, c0Full.a));
     return;
   }
 
+  let prevPx = clamp(vec2i(prevUv * u_sg.displaySize), vec2i(0), max(vec2i(i32(dw) - 1, i32(dh) - 1), vec2i(0)));
+  let histA = textureLoad(historyTex, prevPx, 0).a;
+  let curStrand = c0Full.a >= 31.5;
+  let histStrand = histA >= 32.5;
+  let sgMove = length(packed.xy * u_sg.displaySize);
+  let strandHold = (curStrand || histStrand) && sgMove < 1.5;
   let hist = max(textureSampleLevel(historyTex, linSamp, prevUv, 0.0).rgb, vec3f(0.0));
   let clippedHist = clamp(hist, mn, mx);
   let alpha = clamp(max(u_sg.blendMin, packed.z * 0.9), u_sg.blendMin, u_sg.blendMax);
-  let res = mix(clippedHist, sharpenedCur, alpha);
+  let res = select(mix(clippedHist, sharpenedCur, alpha), mix(hist, max(c0Full.rgb, vec3f(0.0)), clamp(u_sg.blendMin, 0.06, 0.16)), strandHold);
   let clampedLum = min(sgLuma(res), 64.0);
   let lumScale = select(1.0, clampedLum / max(sgLuma(res), 1e-4), sgLuma(res) > 64.0);
-  textureStore(dstTex, vec2i(gid.xy), vec4f(max(res * lumScale, vec3f(0.0)), 1.0));
+  let outA = select(select(c0Full.a, histA - 1.0, histStrand && sgMove < 1.5), 160.0, curStrand);
+  textureStore(dstTex, vec2i(gid.xy), vec4f(max(res * lumScale, vec3f(0.0)), outA));
 }
 `;
 

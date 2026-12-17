@@ -57,28 +57,52 @@ const mixU32 = (h, v) => {
   return Math.imul((h ^ ((v >>> 24) & 0xff)) >>> 0, 16777619) >>> 0;
 };
 
-/** Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyed()` loops. */
+/** Counter-based stream version for `sampleKeyed` / `sampleKeyedPrehashed` key-space reproducibility. */
+export const SAMPLE_KEYED_STREAM = 2;
+const TAG_NEG_INT = 0x1f - SAMPLE_KEYED_STREAM; // 0x1d: distinct domain tag so negative i32 keys never collide with u32 (0x1e) or strings (0x1f)
+
+/** Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyedPrehashed()` / `sampleKeyed()` loops. */
 export function hashKeyId(id) {
   if (typeof id === 'number') {
     if (!Number.isFinite(id)) throw new TypeError('[Gelatin] hashKeyId: numeric key must be finite.');
-    return lowbias32((id >>> 0));
+    return lowbias32(id < 0 ? ((id >>> 0) ^ 0x9e3779b9) >>> 0 : (id >>> 0));
   }
   return hashString(String(id ?? ''));
 }
 
 /**
+ * Fast zero-allocation `sampleKeyed` variant for pre-hashed unsigned 32-bit `featureHash` and `idHash`
+ * (e.g. from `hashKeyId()`). Produces the exact same stream as `sampleKeyed(seed, featureHash >>> 0, idHash >>> 0, component)`.
+ */
+export function sampleKeyedPrehashed(seed, featureHash, idHash, component = 0) {
+  if (typeof component !== 'number' || !Number.isFinite(component)) throw new TypeError('[Gelatin] sampleKeyedPrehashed: component must be a finite number.');
+  let h = Math.imul((2166136261 ^ seedToU32(seed)) >>> 0, 16777619) >>> 0;
+  h = Math.imul((mixU32(h, featureHash >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0;
+  h = Math.imul((mixU32(h, idHash >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0;
+  return lowbias32(mixU32(h, component | 0)) / 4294967296;
+}
+
+const mixKey = (h, v) => {
+  if (typeof v === 'number') {
+    if ((v >>> 0) === v) return Math.imul((mixU32(h, v >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0;
+    if ((v | 0) === v) return Math.imul((mixU32(h, v >>> 0) ^ TAG_NEG_INT) >>> 0, 16777619) >>> 0;
+  }
+  return Math.imul((hashString(String(v ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+};
+
+/**
  * Order-independent, counter-based deterministic sample in `[0, 1)` using FNV-1a mixing + Wellons `lowbias32`.
- * 32-bit integer `feature` / `id` keys (including pre-hashed `hashKeyId()` values) take a zero-allocation integer fast path.
+ * Non-negative u32 (`0..0xffffffff`, including `hashKeyId()` outputs) and negative i32 keys take a zero-allocation
+ * integer fast path with distinct domain tags (`0x1e` u32, `0x1d` negative i32, `0x1f` string/other).
  */
 export function sampleKeyed(seed, feature, id, component = 0) {
+  if (typeof feature === 'number' && typeof id === 'number' && (feature >>> 0) === feature && (id >>> 0) === id) {
+    return sampleKeyedPrehashed(seed, feature, id, component);
+  }
   if (typeof component !== 'number' || !Number.isFinite(component)) throw new TypeError('[Gelatin] sampleKeyed: component must be a finite number.');
   let h = Math.imul((2166136261 ^ seedToU32(seed)) >>> 0, 16777619) >>> 0;
-  h = typeof feature === 'number' && ((feature | 0) === feature || (feature >>> 0) === feature)
-    ? Math.imul((mixU32(h, feature >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0
-    : Math.imul((hashString(String(feature ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
-  h = typeof id === 'number' && ((id | 0) === id || (id >>> 0) === id)
-    ? Math.imul((mixU32(h, id >>> 0) ^ 0x1e) >>> 0, 16777619) >>> 0
-    : Math.imul((hashString(String(id ?? ''), h) ^ 0x1f) >>> 0, 16777619) >>> 0;
+  h = mixKey(h, feature);
+  h = mixKey(h, id);
   return lowbias32(mixU32(h, component | 0)) / 4294967296;
 }
 

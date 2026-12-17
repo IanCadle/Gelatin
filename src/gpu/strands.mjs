@@ -442,10 +442,19 @@ struct StrandVsOut{
   @location(1)tangent:vec3f,
   @location(2)cylNorm:vec3f,
   @location(3)uvCov:vec4f, // x=u[-1..1], y=v[0..1], z=coverage, w=strandSeed
+  @location(4)@interpolate(flat)strandId:u32,
 };
-fn strandIgn(p:vec2f,f:u32)->f32{
-  let o=vec2f(f32(f&63u)*5.588238,f32((f*3u)&63u)*1.718281);
-  return fract(52.9829189*fract(dot(p+o,vec2f(0.06711056,0.00583715))));
+fn strandHash(v:u32)->u32{
+  var x=v*747796405u+2891336453u;
+  x=((x>>((x>>28u)+4u))^x)*277803737u;
+  return (x>>22u)^x;
+}
+fn strandIgn(p:vec2f,f:u32,sid:u32)->f32{
+  let h=strandHash(sid);
+  let o=vec2f(f32(h&63u)*5.588238,f32((h>>6u)&63u)*1.718281);
+  let sOff=f32((h>>12u)&65535u)*(1.0/65536.0);
+  let base=fract(52.9829189*fract(dot(p+o,vec2f(0.06711056,0.00583715)))+sOff);
+  return fract(base+f32(f&255u)*0.61803399);
 }
 fn strandEnv(d:vec3f,lod:f32)->vec3f{
   if(u_frame.hdriParams.w>0.25){return textureSampleLevel(hdriEnvTex,hdriSampler,hdriUv(d,u_frame.hdriParams.y),clamp(lod,0.0,u_frame.hdriParams.z)).rgb*u_frame.hdriParams.x;}
@@ -482,15 +491,19 @@ fn strandSunSh(wp:vec3f,N:vec3f)->f32{
   let nMid=cMid.xy/max(abs(cMid.w),1e-5);
   let nEdg=cEdg.xy/max(abs(cEdg.w),1e-5);
   let trueW=length((nEdg-nMid)*u_frame.viewport.xy);
-  let minW=max(u_strand.radii.z,1.0);
+  let minW=max(u_strand.radii.z,2.0);
   let clampW=max(trueW,minW);
   let effR=r*(clampW/max(trueW,1e-4));
   let cov=clamp(trueW/clampW,0.002,1.0);
   let wpExp=wp+side*(sideS*effR);
+  let cExp=u_frame.viewProj*vec4f(wpExp,1.0);
+  let clipPos=select(cExp,vec4f((cExp.xy/cExp.w)*cMid.w,cMid.z,cMid.w),cMid.w>1e-5&&cExp.w>1e-5);
+  let wpPhys=wp+side*(sideS*r);
   let front=safeNormalize(cross(T,side),V);
   let cylN=safeNormalize(side*sideS+front*0.65,V);
-  let sid=f32((seg.w+u_strand.flags.w*2654435761u)&1023u)*(1.0/1023.0);
-  return StrandVsOut(u_frame.viewProj*vec4f(wpExp,1.0),wpExp,T,cylN,vec4f(sideS,vParam,cov,sid));
+  let strandKey=(seg.w+1u)^(u_strand.flags.w*2654435761u);
+  let sid=f32(strandKey&1023u)*(1.0/1023.0);
+  return StrandVsOut(clipPos,wpPhys,T,cylN,vec4f(sideS,vParam,cov,sid),strandKey);
 }
 fn shadeStrand(i:StrandVsOut)->vec3f{
   let wp=i.worldPos;
@@ -580,11 +593,27 @@ fn shadeStrand(i:StrandVsOut)->vec3f{
   let tipStart=clamp(u_strand.extra.z,0.05,0.99);
   let soft=u_strand.flags.y!=0u;
   if(soft&&i.uvCov.y>=tipStart){discard;}
-  let edgeFade=1.0-smoothstep(0.75,1.0,abs(i.uvCov.x));
-  let a=clamp(i.uvCov.z*u_strand.radii.y*edgeFade,0.0,1.0);
-  let th=strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,u_frame.postParams.y>0.001));
-  if(a<=0.01||a<th){discard;}
-  return vec4f(shadeStrand(i),1.0);
+  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  let temporal=u_strand.extra.w>0.5||u_frame.postParams.y>0.001;
+  let th=strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,temporal),i.strandId);
+  if(a<=0.002||a<th){discard;}
+  return vec4f(shadeStrand(i),160.0);
+}
+@fragment fn fs_strand_opaque_a2c(i:StrandVsOut)->@location(0)vec4f{
+  let tipStart=clamp(u_strand.extra.z,0.05,0.99);
+  if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
+  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  if(a<=0.002){discard;}
+  let temporal=u_strand.extra.w>0.5||u_frame.postParams.y>0.001;
+  let d=(strandIgn(i.clip.xy,select(0u,u_frame.modeParams.w&255u,temporal),i.strandId)-0.5)*0.25;
+  return vec4f(shadeStrand(i),clamp(a+d,0.0,1.0));
+}
+@fragment fn fs_strand_blend(i:StrandVsOut)->@location(0)vec4f{
+  let tipStart=clamp(u_strand.extra.z,0.05,0.99);
+  if(u_strand.flags.y!=0u&&i.uvCov.y>=tipStart){discard;}
+  let a=clamp(i.uvCov.z*u_strand.radii.y*2.0*max(1.0-abs(i.uvCov.x),0.0),0.0,1.0);
+  if(a<=0.002){discard;}
+  return vec4f(shadeStrand(i),a);
 }
 struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_strand_wboit(i:StrandVsOut)->WboitOut{
@@ -631,7 +660,9 @@ fn safeN(v:vec3f,fb:vec3f)->vec3f{let d=dot(v,v);return select(fb,v*inverseSqrt(
   let effR=r*(clampTx/max(trueTx,1e-4));
   let cov=clamp(trueTx/clampTx,0.002,1.0);
   let wpExp=wp+side*(sideS*effR);
-  return DomVsOut(u_dom.viewProj*vec4f(wpExp,1.0),cov);
+  let cExp=u_dom.viewProj*vec4f(wpExp,1.0);
+  let clipDom=select(cExp,vec4f((cExp.xy/cExp.w)*cMid.w,cMid.z,cMid.w),cMid.w>1e-5&&cExp.w>1e-5);
+  return DomVsOut(clipDom,cov);
 }
 @fragment fn fs_dom_depth(i:DomVsOut)->@location(0)f32{return i.clip.z;}`;
 
@@ -687,11 +718,14 @@ struct StrandMvOut{@builtin(position)clip:vec4f,@location(0)curClip:vec4f,@locat
   let cMid=u_frame.viewProj*vec4f(wp,1.0);
   let cEdg=u_frame.viewProj*vec4f(wp+side*r,1.0);
   let trueW=length(((cEdg.xy/max(abs(cEdg.w),1e-5))-(cMid.xy/max(abs(cMid.w),1e-5)))*u_frame.viewport.xy);
-  let clampW=max(trueW,max(u_strand.radii.z,1.0));
+  let clampW=max(trueW,max(u_strand.radii.z,2.0));
   let effR=r*(clampW/max(trueW,1e-4));
   let off=side*(sideS*effR);
-  let cc=u_frame.viewProj*vec4f(wp+off,1.0);
-  let pc=u_frame.prevViewProj*vec4f(pwp+off,1.0);
+  let cExp=u_frame.viewProj*vec4f(wp+off,1.0);
+  let cc=select(cExp,vec4f((cExp.xy/cExp.w)*cMid.w,cMid.z,cMid.w),cMid.w>1e-5&&cExp.w>1e-5);
+  let pMid=u_frame.prevViewProj*vec4f(pwp,1.0);
+  let pExp=u_frame.prevViewProj*vec4f(pwp+off,1.0);
+  let pc=select(pExp,vec4f((pExp.xy/pExp.w)*pMid.w,pMid.z,pMid.w),pMid.w>1e-5&&pExp.w>1e-5);
   return StrandMvOut(cc,cc,pc);
 }
 @fragment fn fs_strand_motion(i:StrandMvOut)->@location(0)vec2f{
@@ -985,18 +1019,30 @@ export class StrandSystem {
     });
   }
 
-  _getMainPipe(msaa, depthFormat) {
-    const k = `${msaa}:${depthFormat}`;
+  _getMainPipe(msaa, depthFormat, temporal = false) {
+    const mode = msaa > 1 ? 'a2c' : (temporal ? 'taa' : 'blend');
+    const k = `${msaa}:${depthFormat}:${mode}`;
     let p = this._mainPipes.get(k);
     if (!p) {
+      const isBlend = mode === 'blend';
+      const ep = mode === 'a2c' ? 'fs_strand_opaque_a2c' : (isBlend ? 'fs_strand_blend' : 'fs_strand_opaque');
+      const target = isBlend
+        ? {
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+          },
+        }
+        : { format: 'rgba16float' };
       p = this.device.createRenderPipeline({
         label: `strand-opaque-${k}`,
         layout: this._mainPl,
         vertex: { module: this._mainMod, entryPoint: 'vs_strand' },
-        fragment: { module: this._mainMod, entryPoint: 'fs_strand_opaque', targets: [{ format: 'rgba16float' }] },
+        fragment: { module: this._mainMod, entryPoint: ep, targets: [target] },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'greater-equal' },
-        multisample: { count: msaa },
+        depthStencil: { format: depthFormat, depthWriteEnabled: !isBlend, depthCompare: 'greater-equal' },
+        multisample: mode === 'a2c' ? { count: msaa, alphaToCoverageEnabled: true } : { count: msaa },
       });
       this._mainPipes.set(k, p);
     }
@@ -1108,6 +1154,9 @@ export class StrandSystem {
     if (patch.rootSkinId !== undefined) e.rootSkinId = patch.rootSkinId;
     if (patch.rootJointIndex !== undefined) e.rootJointIndex = Math.max(0, patch.rootJointIndex | 0);
     if (patch.radius !== undefined || patch.defaultRadius !== undefined) e.defaultRadius = Math.max(1e-5, Number(patch.radius ?? patch.defaultRadius) || 0.0005);
+    if (patch.curveRadii !== undefined) e.curveRadii = patch.curveRadii == null ? null : (typeof patch.curveRadii === 'number' ? patch.curveRadii : Float32Array.from(patch.curveRadii));
+    if (patch.rootRadius !== undefined) e.rootRadius = patch.rootRadius == null ? null : Math.max(1e-5, Number(patch.rootRadius));
+    if (patch.tipRadius !== undefined) e.tipRadius = patch.tipRadius == null ? null : Math.max(1e-5, Number(patch.tipRadius));
     if (patch.color !== undefined || patch.baseColor !== undefined || patch.melanin !== undefined || patch.melaninRedness !== undefined || patch.absorption !== undefined) {
       if (patch.color !== undefined || patch.baseColor !== undefined) e.baseColor = parseColorLinear(patch.color ?? patch.baseColor, e.baseColor);
       if (patch.melanin !== undefined) e.melanin = patch.melanin;
@@ -1156,6 +1205,9 @@ export class StrandSystem {
       absorption: computeStrandAbsorption({ color: baseColor, melanin: desc.melanin, melaninRedness: desc.melaninRedness, absorption: desc.absorption, betaN }),
       colorVariation: clamp(Number(desc.colorVariation ?? 0.08), 0, 0.5),
       defaultRadius: Math.max(1e-5, Number(desc.radius ?? desc.defaultRadius ?? 0.0005)),
+      curveRadii: desc.curveRadii != null ? (typeof desc.curveRadii === 'number' ? desc.curveRadii : Float32Array.from(desc.curveRadii)) : null,
+      rootRadius: desc.rootRadius != null ? Math.max(1e-5, Number(desc.rootRadius)) : null,
+      tipRadius: desc.tipRadius != null ? Math.max(1e-5, Number(desc.tipRadius)) : null,
       layerMask: desc.layerMask != null ? (desc.layerMask >>> 0) : 1,
       seed: (desc.seed ?? this.entries.size + 1) >>> 0,
       rootSkinId: desc.rootSkinId ?? null,
@@ -1235,7 +1287,9 @@ export class StrandSystem {
       const totalCvs = Math.floor(pos.length / 3);
       const patchOffs = patch.curveOffsets ?? patch.strandOffsets;
       const offs = patchOffs ? packCurveOffsets(patch, totalCvs) : (totalCvs === e.totalCvs && e.offsets ? e.offsets : packCurveOffsets(patch, totalCvs));
-      const packed = packCvArray(pos, patch.curveRadii, offs, e.defaultRadius, patch.rootRadius, patch.tipRadius);
+      const radii = typeof e.curveRadii === 'number' ? e.curveRadii
+        : (e.curveRadii && e.curveRadii.length >= totalCvs ? e.curveRadii : null);
+      const packed = packCvArray(pos, radii, offs, e.defaultRadius, e.rootRadius, e.tipRadius);
       if (!patch.bounds?.center) e.bounds = packed.bounds;
       const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
       e.externalCurBuf = e.externalPrevBuf = null;
@@ -1243,7 +1297,7 @@ export class StrandSystem {
       if (e.curBuf && e.prevBuf && e.curBuf.size === packed.data.byteLength) {
         // Copy previous frame positions via CPU/buffer swap by retiring or copying on next encode; swap curBuf <-> prevBuf!
         if (patch.prevCurvePositions) {
-          const pp = packCvArray(patch.prevCurvePositions, patch.curveRadii, offs, e.defaultRadius, patch.rootRadius, patch.tipRadius);
+          const pp = packCvArray(patch.prevCurvePositions, radii, offs, e.defaultRadius, e.rootRadius, e.tipRadius);
           this.device.queue.writeBuffer(e.prevBuf, 0, pp.data);
           this.device.queue.writeBuffer(e.curBuf, 0, packed.data);
           e.updatedThisFrame = true; e.prevDirty = true; e.needsPrevSync = false;
@@ -1359,6 +1413,7 @@ export class StrandSystem {
   _syncEntryUniforms(enc, r, isAside = false) {
     const jx = r._taauJitter?.ndcX ?? r._fF?.[318] ?? 0;
     const jy = r._taauJitter?.ndcY ?? r._fF?.[319] ?? 0;
+    const temporal = Boolean((r._settings?.taa && r._settings?.aov === 0) || r._ext?.state?.taau);
     for (const e of this.entries.values()) {
       if (!e.visible || e.segCount <= 0) continue;
       let curMat = e.rootMat;
@@ -1383,7 +1438,7 @@ export class StrandSystem {
       f[40] = e.betaM; f[41] = e.betaN; f[42] = e.cuticleTiltRad; f[43] = e.dualScatter;
       f[44] = e.defaultRadius; f[45] = e.opacity; f[46] = e.minPixelWidth; f[47] = e.domDensity;
       u[48] = e.strideFloats; u[49] = e.softTips ? 1 : 0; u[50] = e.receiveShadow ? 1 : 0; u[51] = e.seed;
-      f[52] = jx; f[53] = jy; f[54] = e.tipFadeStart; f[55] = 0;
+      f[52] = jx; f[53] = jy; f[54] = e.tipFadeStart; f[55] = temporal ? 1 : 0;
       f[56] = f[57] = f[58] = f[59] = 0;
       this.device.queue.writeBuffer(e.uniBuf, 0, e.uniAb);
       if (e.bgDirty) this._rebuildEntryBindGroups(e);
@@ -1529,7 +1584,8 @@ export class StrandSystem {
   /** Draw opaque / IGN stochastic-alpha strand cores inside `hdr-opaque`. */
   encodeOpaque(pass, r, layerMask = 1) {
     if (this.disposed || !this.entries.size || !r._bg?.mainScene) return 0;
-    const pipe = this._getMainPipe(r._settings.msaa, r._depthFormat);
+    const temporal = Boolean((r._settings?.taa && r._settings?.aov === 0) || r._ext?.state?.taau);
+    const pipe = this._getMainPipe(r._settings.msaa, r._depthFormat, temporal);
     let calls = 0;
     for (const e of this.entries.values()) {
       if (!e.visible || e.segCount <= 0 || ((e.layerMask & layerMask) === 0)) continue;

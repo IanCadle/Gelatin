@@ -384,6 +384,7 @@ export function createScene(environment = {}, opts = null) {
    */
   function addMaterial(desc, opts = null) {
     needObject(desc, 'addMaterial');
+    if (Array.isArray(desc)) fail('addMaterial: expected a single material object, got an array.');
     if (desc.id == null) {
       if (materials.length !== matSyncLen) syncMatMapIfMutated();
       return push(desc, null);
@@ -437,14 +438,24 @@ export function createScene(environment = {}, opts = null) {
         transform = kept(parseTransform(o, null, `scene.add("${id}")`, fm), fm);
       }
     }
-    const materialIndex = materialAt(material, id), desc = materials[materialIndex];
+    let materialIndex, entryMat, desc;
+    if (Array.isArray(material)) {
+      if (!material.length) fail(`scene.add("${id}"): material array must not be empty.`);
+      const indices = material.map((m) => materialAt(m, id));
+      materialIndex = indices[0];
+      entryMat = indices.map((idx) => materials[idx]);
+      desc = entryMat[0];
+    } else {
+      materialIndex = materialAt(material, id);
+      desc = entryMat = materials[materialIndex];
+    }
     let layer = o?.layer ?? materialLayer(desc);
     if (!RENDER_LAYER_SET.has(layer)) {
       warnOnce(`scene.add("${id}"): unknown layer "${layer}" (valid: ${RENDER_LAYERS.join(', ')}).${didYouMean(layer, RENDER_LAYERS)}`);
       layer = materialLayer(desc);
     }
     const entry = {
-      id, name: o?.name ?? id, pickId: resolveUniquePickId(id, usedPickIds, o?.pickId ?? null), mesh, material: desc, materialIndex, transform, layer,
+      id, name: o?.name ?? id, pickId: resolveUniquePickId(id, usedPickIds, o?.pickId ?? null), mesh, material: entryMat, materialIndex, transform, layer,
       castShadow: o?.castShadow ?? (layer !== 'water' && layer !== 'wboit'), receiveShadow: o?.receiveShadow ?? true, visible: o?.visible ?? true,
       sourceTag: o?.sourceTag ?? { semanticId: id, file: null, line: null, kind: 'mesh' },
     };

@@ -4,7 +4,7 @@
 import { HIT, KEPT, castOne, noHit, rayBox, rayTriangle, setHit, setRay, sweepCapsuleTriangle } from './casts.mjs';
 import { checkNumber, checkVector, reject } from './checks.mjs';
 import { VEC_A, VEC_B, hypot, max, min, sqrt, toLocal } from './math.mjs';
-import { TRI_BARY, TRI_POINT, closestOnTrianglePoints, loadTriangle } from './shapes.mjs';
+import { TRI_BARY, TRI_POINT, TRI_Q, closestOnTriangleIndexed, loadTriangle } from './shapes.mjs';
 
 const SAH_BINS = 16;
 
@@ -42,7 +42,7 @@ function writePosSig(points, dst) {
 }
 function recordBvhSig(bvh, srcPositions, srcIndices) {
   let rec = BVH_SIG_CACHE.get(bvh);
-  if (!rec) BVH_SIG_CACHE.set(bvh, (rec = { srcPositions, srcIndices, sig: new Float32Array(SIG_SAMPLES), count: 0, len: 0 }));
+  if (!rec) BVH_SIG_CACHE.set(bvh, (rec = { srcPositions, srcIndices, sig: new Float64Array(SIG_SAMPLES), count: 0, len: 0 }));
   rec.srcPositions = srcPositions;
   rec.srcIndices = srcIndices;
   rec.len = srcPositions.length;
@@ -56,11 +56,12 @@ function isBvhStale(bvh, mesh) {
   for (let i = 0; i < count; i++) {
     if (pos[Math.floor(i * stride)] !== rec.sig[i]) return true;
   }
-  // Also verify root bounds still contain sampled positions (extra guard for small edits near extremes).
+  // Verify root bounds still contain sampled positions with relative float32-safe tolerance.
   const mn = bvh.bvhMin, mx = bvh.bvhMax;
   for (let i = 0; i < count; i++) {
     const idx = Math.floor(i * stride), ax = idx % 3, v = pos[idx];
-    if (v < mn[ax] - 1e-6 || v > mx[ax] + 1e-6) return true;
+    const tol = 1e-5 * (1 + (v < 0 ? -v : v));
+    if (v < mn[ax] - tol || v > mx[ax] + tol) return true;
   }
   return false;
 }
@@ -70,7 +71,7 @@ function buildOrRefreshPseudo(bvh) {
   if (pn && !pn.dirty) return pn;
   const { positions: pts, indices: corners, triCount } = bvh;
   const vertCount = (pts.length / 3) | 0;
-  // Weld coincident geometric vertices so hard-edge / UV-seam meshes (e.g. 24-vert cube) get exact shared edge/vertex pseudo-normals.
+  // Weld coincident geometric vertices + index unique edges once so refits refresh pseudo-normals with 0 allocations.
   if (!pn) {
     const gv = new Uint32Array(vertCount);
     const posMap = new Map();
@@ -82,15 +83,35 @@ function buildOrRefreshPseudo(bvh) {
       if (id === undefined) { id = gvCount++; posMap.set(key, id); }
       gv[v] = id;
     }
-    pn = { gv, gvCount, vertPseudo: new Float32Array(gvCount * 3), edgePseudo: new Float32Array(triCount * 9), dirty: true };
+    const edgeIdx = new Int32Array(triCount * 3);
+    const edgeMap = new Map();
+    const strideK = gvCount + 1;
+    let edgeCount = 0;
+    for (let t = 0; t < triCount; t++) {
+      const ti = t * 3;
+      const g0 = gv[corners[ti]], g1 = gv[corners[ti + 1]], g2 = gv[corners[ti + 2]];
+      const k0 = (g0 < g1 ? g0 : g1) * strideK + (g0 < g1 ? g1 : g0);
+      const k1 = (g1 < g2 ? g1 : g2) * strideK + (g1 < g2 ? g2 : g1);
+      const k2 = (g2 < g0 ? g2 : g0) * strideK + (g2 < g0 ? g0 : g2);
+      let e0 = edgeMap.get(k0); if (e0 === undefined) { e0 = edgeCount++; edgeMap.set(k0, e0); }
+      let e1 = edgeMap.get(k1); if (e1 === undefined) { e1 = edgeCount++; edgeMap.set(k1, e1); }
+      let e2 = edgeMap.get(k2); if (e2 === undefined) { e2 = edgeCount++; edgeMap.set(k2, e2); }
+      edgeIdx[ti] = e0; edgeIdx[ti + 1] = e1; edgeIdx[ti + 2] = e2;
+    }
+    pn = {
+      gv, gvCount, edgeIdx, edgeCount,
+      vertPseudo: new Float32Array(gvCount * 3),
+      edgePseudo: new Float32Array(triCount * 9),
+      edgeSum: new Float32Array(edgeCount * 3),
+      faceN: new Float32Array(triCount * 3),
+      dirty: true,
+    };
     BVH_PSEUDO_CACHE.set(bvh, pn);
   }
-  const { gv, gvCount, vertPseudo, edgePseudo } = pn;
+  const { gv, gvCount, edgeIdx, vertPseudo, edgePseudo, edgeSum, faceN } = pn;
   vertPseudo.fill(0);
-  const edgeAcc = new Map();
-  const faceN = new Float32Array(triCount * 3);
-  const edgeKeys = new Float64Array(triCount * 3);
-  const strideK = gvCount + 1;
+  edgeSum.fill(0);
+  faceN.fill(0);
 
   for (let t = 0; t < triCount; t++) {
     const ti = t * 3;
@@ -116,22 +137,15 @@ function buildOrRefreshPseudo(bvh) {
     const a1 = Math.acos(c1 < -1 ? -1 : c1 > 1 ? 1 : c1);
     const a2 = Math.acos(c2 < -1 ? -1 : c2 > 1 ? 1 : c2);
 
-    const g0 = gv[v0], g1 = gv[v1], g2 = gv[v2];
-    const o0 = g0 * 3, o1 = g1 * 3, o2 = g2 * 3;
+    const o0 = gv[v0] * 3, o1 = gv[v1] * 3, o2 = gv[v2] * 3;
     vertPseudo[o0] += fnx * a0; vertPseudo[o0 + 1] += fny * a0; vertPseudo[o0 + 2] += fnz * a0;
     vertPseudo[o1] += fnx * a1; vertPseudo[o1 + 1] += fny * a1; vertPseudo[o1 + 2] += fnz * a1;
     vertPseudo[o2] += fnx * a2; vertPseudo[o2 + 1] += fny * a2; vertPseudo[o2 + 2] += fnz * a2;
 
-    const k0 = (g0 < g1 ? g0 : g1) * strideK + (g0 < g1 ? g1 : g0);
-    const k1 = (g1 < g2 ? g1 : g2) * strideK + (g1 < g2 ? g2 : g1);
-    const k2 = (g2 < g0 ? g2 : g0) * strideK + (g2 < g0 ? g0 : g2);
-    edgeKeys[ti] = k0; edgeKeys[ti + 1] = k1; edgeKeys[ti + 2] = k2;
-    for (let e = 0; e < 3; e++) {
-      const ek = edgeKeys[ti + e];
-      let sum = edgeAcc.get(ek);
-      if (!sum) edgeAcc.set(ek, (sum = [0, 0, 0]));
-      sum[0] += fnx; sum[1] += fny; sum[2] += fnz;
-    }
+    const eo0 = edgeIdx[ti] * 3, eo1 = edgeIdx[ti + 1] * 3, eo2 = edgeIdx[ti + 2] * 3;
+    edgeSum[eo0] += fnx; edgeSum[eo0 + 1] += fny; edgeSum[eo0 + 2] += fnz;
+    edgeSum[eo1] += fnx; edgeSum[eo1 + 1] += fny; edgeSum[eo1 + 2] += fnz;
+    edgeSum[eo2] += fnx; edgeSum[eo2 + 1] += fny; edgeSum[eo2 + 2] += fnz;
   }
   for (let g = 0; g < gvCount; g++) {
     const o = g * 3, len = hypot(vertPseudo[o], vertPseudo[o + 1], vertPseudo[o + 2]);
@@ -141,8 +155,8 @@ function buildOrRefreshPseudo(bvh) {
   for (let t = 0; t < triCount; t++) {
     const ti = t * 3, eo = t * 9;
     for (let e = 0; e < 3; e++) {
-      const sum = edgeAcc.get(edgeKeys[ti + e]);
-      const sx = sum ? sum[0] : faceN[ti], sy = sum ? sum[1] : faceN[ti + 1], sz = sum ? sum[2] : faceN[ti + 2];
+      const es = edgeIdx[ti + e] * 3;
+      const sx = edgeSum[es], sy = edgeSum[es + 1], sz = edgeSum[es + 2];
       const len = hypot(sx, sy, sz);
       if (len > 1e-12) { edgePseudo[eo + e * 3] = sx / len; edgePseudo[eo + e * 3 + 1] = sy / len; edgePseudo[eo + e * 3 + 2] = sz / len; }
       else { edgePseudo[eo + e * 3] = faceN[ti]; edgePseudo[eo + e * 3 + 1] = faceN[ti + 1]; edgePseudo[eo + e * 3 + 2] = faceN[ti + 2]; }
@@ -194,7 +208,9 @@ export function refitTrimeshBVH(meshOrBvh, positions = null) {
     if (!positions.length || positions.length < expected || positions.length % 3) {
       reject('refitTrimeshBVH()', 'positions', `a coordinate array of at least ${expected} numbers`, positions);
     }
-    bvh.positions = positions instanceof Float32Array ? positions : new Float32Array(positions);
+    if (positions instanceof Float32Array) bvh.positions = positions;
+    else if (bvh.positions.length === positions.length) bvh.positions.set(positions);
+    else bvh.positions = new Float32Array(positions);
   }
   const { positions: points, indices: corners, bvhMin, bvhMax, bvhLeft, bvhRight, triOrder, nodeCount, triCount } = bvh;
   const pn = BVH_PSEUDO_CACHE.get(bvh);
@@ -666,19 +682,16 @@ export function castBVH(bvh, atX, atY, atZ, axes, axesAt, ox, oy, oz, dx, dy, dz
   }
 }
 
-function boxDistSq(boxMin, boxMax, at, px, py, pz) {
-  const dx = px < boxMin[at] ? boxMin[at] - px : px > boxMax[at] ? px - boxMax[at] : 0;
-  const dy = py < boxMin[at + 1] ? boxMin[at + 1] - py : py > boxMax[at + 1] ? py - boxMax[at + 1] : 0;
-  const dz = pz < boxMin[at + 2] ? boxMin[at + 2] - pz : pz > boxMax[at + 2] ? pz - boxMax[at + 2] : 0;
-  return dx * dx + dy * dy + dz * dz;
-}
-
 /**
  * Best-first closest-point query on a `TrimeshBVH` or raw `MeshData` (`{ positions, indices }`).
  * Pass an optional reusable `out` object (e.g. `{ point: new Float32Array(3), normal: new Float32Array(3) }`)
  * to run with zero heap allocations in hot simulation loops.
  * Returns `{ point, normal, distance, triIndex, barycentric }` (or `out` / `null` for an empty mesh).
  */
+// Dedicated module-level scratch stack for non-reentrant closestPoint() hot path (0 heap allocs).
+const CP_STACK = { nodes: new Int32Array(64), dists: new Float64Array(64) };
+let cpInUse = false;
+
 export function closestPoint(meshOrBvh, point, out = null) {
   if (!meshOrBvh || typeof meshOrBvh !== 'object') {
     throw new TypeError('closestPoint(): expected a TrimeshBVH or MeshData object.');
@@ -699,6 +712,7 @@ export function closestPoint(meshOrBvh, point, out = null) {
   if (!bvh.triCount) return null;
 
   const px = point[0], py = point[1], pz = point[2];
+  TRI_Q[0] = px; TRI_Q[1] = py; TRI_Q[2] = pz;
   const { positions: points, indices: corners, bvhMin: boxMin, bvhMax: boxMax, bvhLeft: left, bvhRight: right, triOrder: order } = bvh;
 
   let bestDistSq = Infinity;
@@ -706,10 +720,15 @@ export function closestPoint(meshOrBvh, point, out = null) {
   let bestPx = 0, bestPy = 0, bestPz = 0;
   let bestW = 1, bestU = 0, bestV = 0;
 
-  const st = rentStacks();
+  const useFast = !cpInUse;
+  const st = useFast ? CP_STACK : rentStacks();
+  if (useFast) cpInUse = true;
   try {
+    const rdx = px < boxMin[0] ? boxMin[0] - px : px > boxMax[0] ? px - boxMax[0] : 0;
+    const rdy = py < boxMin[1] ? boxMin[1] - py : py > boxMax[1] ? py - boxMax[1] : 0;
+    const rdz = pz < boxMin[2] ? boxMin[2] - pz : pz > boxMax[2] ? pz - boxMax[2] : 0;
     st.nodes[0] = 0;
-    st.dists[0] = boxDistSq(boxMin, boxMax, 0, px, py, pz);
+    st.dists[0] = rdx * rdx + rdy * rdy + rdz * rdz;
     let top = 1;
     while (top > 0) {
       top--;
@@ -722,13 +741,8 @@ export function closestPoint(meshOrBvh, point, out = null) {
         for (let k = start; k < end; k++) {
           const triIdx = order[k];
           const ti = triIdx * 3;
-          const i0 = corners[ti] * 3, i1 = corners[ti + 1] * 3, i2 = corners[ti + 2] * 3;
-          const dSq = closestOnTrianglePoints(
-            px, py, pz,
-            points[i0], points[i0 + 1], points[i0 + 2],
-            points[i1], points[i1 + 1], points[i1 + 2],
-            points[i2], points[i2 + 1], points[i2 + 2],
-          );
+          closestOnTriangleIndexed(points, corners[ti] * 3, corners[ti + 1] * 3, corners[ti + 2] * 3);
+          const dSq = TRI_Q[3];
           if (dSq < bestDistSq) {
             bestDistSq = dSq;
             bestTri = triIdx;
@@ -740,8 +754,15 @@ export function closestPoint(meshOrBvh, point, out = null) {
         if (bestDistSq === 0) break;
       } else {
         const r = right[node];
-        const lD = boxDistSq(boxMin, boxMax, l * 3, px, py, pz);
-        const rD = boxDistSq(boxMin, boxMax, r * 3, px, py, pz);
+        const la = l * 3, ra = r * 3;
+        const ldx = px < boxMin[la] ? boxMin[la] - px : px > boxMax[la] ? px - boxMax[la] : 0;
+        const ldy = py < boxMin[la + 1] ? boxMin[la + 1] - py : py > boxMax[la + 1] ? py - boxMax[la + 1] : 0;
+        const ldz = pz < boxMin[la + 2] ? boxMin[la + 2] - pz : pz > boxMax[la + 2] ? pz - boxMax[la + 2] : 0;
+        const lD = ldx * ldx + ldy * ldy + ldz * ldz;
+        const rdx2 = px < boxMin[ra] ? boxMin[ra] - px : px > boxMax[ra] ? px - boxMax[ra] : 0;
+        const rdy2 = py < boxMin[ra + 1] ? boxMin[ra + 1] - py : py > boxMax[ra + 1] ? py - boxMax[ra + 1] : 0;
+        const rdz2 = pz < boxMin[ra + 2] ? boxMin[ra + 2] - pz : pz > boxMax[ra + 2] ? pz - boxMax[ra + 2] : 0;
+        const rD = rdx2 * rdx2 + rdy2 * rdy2 + rdz2 * rdz2;
         const lOk = lD < bestDistSq;
         const rOk = rD < bestDistSq;
         if (lOk || rOk) {
@@ -763,7 +784,8 @@ export function closestPoint(meshOrBvh, point, out = null) {
       }
     }
   } finally {
-    releaseStacks(st);
+    if (useFast) cpInUse = false;
+    else releaseStacks(st);
   }
 
   if (bestTri < 0) return null;
@@ -772,7 +794,7 @@ export function closestPoint(meshOrBvh, point, out = null) {
   const e1x = points[i1] - points[i0], e1y = points[i1 + 1] - points[i0 + 1], e1z = points[i1 + 2] - points[i0 + 2];
   const e2x = points[i2] - points[i0], e2y = points[i2 + 1] - points[i0 + 1], e2z = points[i2 + 2] - points[i0 + 2];
   const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
-  const nLen = hypot(nx, ny, nz);
+  const nLen = sqrt(nx * nx + ny * ny + nz * nz);
   const ux = nLen > 1e-12 ? nx / nLen : 0;
   const uy = nLen > 1e-12 ? ny / nLen : 1;
   const uz = nLen > 1e-12 ? nz / nLen : 0;

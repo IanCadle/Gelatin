@@ -9,6 +9,7 @@ export const TRI = new Float32Array(9); // the triangle at hand: three corners
 export const TRI_NORMAL = new Float32Array(3);
 export const TRI_POINT = new Float32Array(3); // its point nearest to the one asked about
 export const TRI_BARY = new Float64Array(3); // [w, u, v] barycentric weights of TRI_POINT
+export const TRI_Q = new Float64Array(4); // [px, py, pz, dSq] zero-box scratch for closestOnTriangleIndexed
 export const SEG_PAIR = new Float64Array(6); // closest points [c1x, c1y, c1z, c2x, c2y, c2z] for closestSegmentSegment
 const TURN_B = new Float32Array(9);
 const OFFSET = new Float32Array(3);
@@ -191,6 +192,75 @@ export function closestOnTrianglePoints(px, py, pz, ax, ay, az, bx, by, bz, cx, 
   TRI_BARY[2] = v;
   const dx = px - qx, dy = py - qy, dz = pz - qz;
   return dx * dx + dy * dy + dz * dz;
+}
+
+/**
+ * Zero-boxing indexed triangle closest-point query: reads query point from `TRI_Q[0..2]`,
+ * writes closest point to `TRI_POINT`, barycentrics to `TRI_BARY`, and squared distance to `TRI_Q[3]`.
+ * Takes only typed-array + integer Smi arguments so V8 allocates zero HeapNumbers across call boundaries.
+ */
+export function closestOnTriangleIndexed(points, i0, i1, i2) {
+  const px = TRI_Q[0], py = TRI_Q[1], pz = TRI_Q[2];
+  const ax = points[i0], ay = points[i0 + 1], az = points[i0 + 2];
+  const bx = points[i1], by = points[i1 + 1], bz = points[i1 + 2];
+  const cx = points[i2], cy = points[i2 + 1], cz = points[i2 + 2];
+  const abx = bx - ax, aby = by - ay, abz = bz - az;
+  const acx = cx - ax, acy = cy - ay, acz = cz - az;
+  const apx = px - ax, apy = py - ay, apz = pz - az;
+  const d1 = abx * apx + aby * apy + abz * apz;
+  const d2 = acx * apx + acy * apy + acz * apz;
+  let u = 0;
+  let v = 0;
+  if (d1 > 0 || d2 > 0) {
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) {
+      u = 1;
+    } else {
+      const vc = d1 * d4 - d3 * d2;
+      if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        u = d1 / (d1 - d3);
+      } else {
+        const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+        const d5 = abx * cpx + aby * cpy + abz * cpz;
+        const d6 = acx * cpx + acy * cpy + acz * cpz;
+        if (d6 >= 0 && d5 <= d6) {
+          v = 1;
+        } else {
+          const vb = d5 * d2 - d1 * d6;
+          if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+            v = d2 / (d2 - d6);
+          } else {
+            const va = d3 * d6 - d5 * d4;
+            if (va <= 0 && d4 >= d3 && d5 >= d6) {
+              const denom = d4 - d3 + (d5 - d6);
+              v = denom > 0 ? (d4 - d3) / denom : 0;
+              u = 1 - v;
+            } else {
+              const denom = va + vb + vc;
+              if (denom > 0) {
+                const k = 1 / denom;
+                u = vb * k;
+                v = vc * k;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  const qx = ax + abx * u + acx * v;
+  const qy = ay + aby * u + acy * v;
+  const qz = az + abz * u + acz * v;
+  TRI_POINT[0] = qx;
+  TRI_POINT[1] = qy;
+  TRI_POINT[2] = qz;
+  TRI_BARY[0] = 1 - u - v;
+  TRI_BARY[1] = u;
+  TRI_BARY[2] = v;
+  const dx = px - qx, dy = py - qy, dz = pz - qz;
+  TRI_Q[3] = dx * dx + dy * dy + dz * dz;
 }
 
 /** Write the point of `TRI` nearest to `p` into `TRI_POINT` (and barycentrics into `TRI_BARY`). */

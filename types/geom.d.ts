@@ -454,6 +454,13 @@ export declare function computePrincipalCurvature(
   indices: NumericArray,
 ): PrincipalCurvatureResult;
 export declare function validate(mesh: MeshData, opts?: ValidateMeshOptions): ValidateMeshResult;
+/**
+ * Join triangle meshes into one `MeshData`. Preserves `uvs1`, `colors`, `joints`/`weights`,
+ * 4-wide `tangents` (generating fallback UV tangents for tangent-less siblings), and `groups`
+ * (offsetting `start`/`firstIndex` by the accumulated index offset, preserving `count`,
+ * `materialIndex`, `material`, `id`, `name`, `pickId`, and creating default single groups for
+ * ungrouped siblings when mixed). Matching `morphTargets` are merged across all inputs.
+ */
 export declare function mergeMeshes(meshes: readonly (MeshData | null | undefined)[]): MeshData;
 export declare function transformMesh(mesh: MeshData, matrix: NumericArray): MeshData;
 

@@ -33,14 +33,17 @@ const PBR_SC_VS = `${V_COL}${SC_TINT_WGSL}@vertex fn vs_pbr_scatter(v:VertexInCo
 // Group 0 (`mainScene`) binds 12 sampled textures in fragment stage; WebGPU 1.0 baseline maxSampledTexturesPerShaderStage is 16.
 const GROUP0_SAMPLED_TEXTURES = 12;
 
-/** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying WebGPU 1.0 texture limits. */
+/** Normalize `defineMaterial({ textures })` descriptors into deterministic `@group(2)` binding slots obeying device per-stage texture limits. */
 export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampledTexturesPerStage = 16, lightExtActive = false, sunVisActive = false) {
   if (!textures || typeof textures !== 'object') return [];
   const entries = Array.isArray(textures) ? textures.map((t) => [t.name, t]) : Object.entries(textures);
+  const maxTex = Math.max(16, maxSampledTexturesPerStage | 0);
   const reserved = GROUP0_SAMPLED_TEXTURES + (lightExtActive ? 1 : 0) + (sunVisActive ? 2 : 0);
-  const maxExt = Math.max(0, (maxSampledTexturesPerStage | 0) - reserved);
-  if (entries.length > maxExt) {
-    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 per-stage budget (${maxExt} remaining after ${reserved} engine textures); clamping to ${maxExt}.`);
+  const maxExt = Math.max(0, maxTex - reserved);
+  const reserving = [`${GROUP0_SAMPLED_TEXTURES} core PBR`, lightExtActive && '1 light-cookie', sunVisActive && '2 strand-DOM'].filter(Boolean).join(' + ');
+  const dropped = entries.length > maxExt ? entries.slice(maxExt).map(([n]) => String(n)) : null;
+  if (dropped) {
+    console.warn(`[Gelatin] defineMaterial() external textures (${entries.length}) exceed WebGPU 1.0 device per-stage budget (${maxExt} remaining of ${maxTex} after ${reserved} engine textures: ${reserving}); dropped: ${dropped.join(', ')}.`);
   }
   const usedList = Array.isArray(texturesUsed) ? texturesUsed : [];
   const seenSamplers = new Set();
@@ -69,7 +72,18 @@ export function normalizeExtTextureSpecs(textures, texturesUsed = null, maxSampl
       sampler: spec.sampler ?? null,
     });
   }
+  if (dropped) Object.defineProperty(out, '_overflow', { value: { dropped, required: entries.length, maxExt, maxTex, reserved, reserving } });
   return out;
+}
+
+const LIGHT_EXT_BIT_EX = /* @__PURE__ */ traitBits({ LIGHT_EXT: true });
+/** Single shared `extTexSpecs` resolver used by BOTH pipeline creation (`buildFieldPipelines`) and `@group(2)` bind-group creation (`readFields`/`runSetMaterialTextures`). */
+export function resolveExtTexSpecs(ctx, graph, _label = '') {
+  if (!graph?.textures) return [];
+  const maxTex = ctx?.device?.limits?.maxSampledTexturesPerShaderStage ?? 16;
+  const lx = Boolean(ctx?._lightExtActive ?? (ctx?.traits >= 0 && (ctx.traits & LIGHT_EXT_BIT_EX)));
+  const sv = Boolean(ctx?._sunVisActive);
+  return normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, maxTex, lx, sv);
 }
 
 /** Emit `@group(2)` WGSL bindings for external material textures (`@binding(0)` uniform buffer, `@binding(1+)` textures & samplers). */
@@ -327,7 +341,7 @@ let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0
 ${matMods.join('')}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let rg0=clamp(fo.roughness,0.03,0.98);let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},${hCcr ? 'clamp(fo.clearcoatRoughness,0.03,0.95)' : 'clamp(mt.metalClearcoat.z,0.03,0.95)'},ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
-if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};return vec4f(res.rgb,select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
+if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}
@@ -681,9 +695,22 @@ export function buildFieldPipelines(pipes, graph, mode, made, BLEND, injectDdgiW
     ['wboit', 'fs_wboit_accum', [{ format: 'rgba16float', blend: addB }, { format: 'r8unorm', blend: revB }], false, 'none', 1],
   ];
   const fields = extractFieldUniforms(graph);
-  const lightExtActive = Boolean(pipes.traits >= 0 && (pipes.traits & traitBits({ LIGHT_EXT: true })));
+  const lightExtActive = Boolean(pipes.traits >= 0 && (pipes.traits & LIGHT_EXT_BIT_EX));
   const sunVisActive = Boolean(pipes._sunVisActive);
-  const extTextures = normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, d.limits?.maxSampledTexturesPerShaderStage ?? 16, lightExtActive, sunVisActive);
+  const extTextures = resolveExtTexSpecs(pipes, graph);
+  made.hasExtTextures = Boolean(graph.textures && (Array.isArray(graph.textures) ? graph.textures.length : Object.keys(graph.textures).length));
+  const ov = extTextures._overflow;
+  if (ov) {
+    const sampledDropped = ov.dropped.filter((raw) => {
+      const wn = String(raw).replace(/[^A-Za-z0-9_]/g, '_');
+      return (Array.isArray(graph.texturesUsed) && graph.texturesUsed.some((u) => u?.texture === wn))
+        || new RegExp(`\\b${wn}\\b`).test(graph.wgsl || '');
+    });
+    if (sampledDropped.length) {
+      made.fail(`external texture(s) [${sampledDropped.join(', ')}] exceed device maxSampledTexturesPerShaderStage=${ov.maxTex} (${ov.maxExt} slot(s) remaining after ${ov.reserved} engine textures: ${ov.reserving}); reduce defineMaterial({ textures }) or disable forceBaseline/light-cookies/strand-DOM.`);
+      return Promise.resolve();
+    }
+  }
   const group2Layout = fields.length || extTextures.length ? getFieldGroup2Layout(d, l, extTextures) : null;
   made.group2Layout = group2Layout;
   made.extTextures = extTextures;

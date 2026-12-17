@@ -8,7 +8,7 @@ const loadSwIo = () => swIoMod ? Promise.resolve(swIoMod) : import('./viewer-io.
 import { OCEAN_WAVES } from '../gpu/ocean.mjs';
 import { pictureSize } from '../gpu/texture-source.mjs';
 import { OrbitCameraController } from './camera.mjs';
-import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObjectGroups, readScatter, warnScene } from './fallback.mjs';
+import { FallbackRenderer, indicesOf, isFilled, isMirrored, isSolid, isTwoSided, normalMatrix, openTexture, readObjectGroups, readScatter, TONE_MODES, warnScene } from './fallback.mjs';
 import { createLight, toneMap } from './software-light.mjs';
 
 // What a vertex carries: clip (4), world pos (3), normal (3), uv (2), image uv (2), curvature, cavity, thickness, colour (4), tangent (4), uv1 (2), localPos (3).
@@ -76,15 +76,57 @@ function sample(image, m, u, v, out) {
   out[3] = d[at + 3] / 255;
 }
 
-function sampleCpuFieldTex(texMap, name, u, v) {
-  const t = texMap?.[name], s = t?.rgba ? t : t?.source?.rgba ? t.source : (t?.data && t.width && t.height ? t : null);
+function readTexel4(d, at, srgb) {
+  const isF = d instanceof Float32Array || d instanceof Float64Array;
+  if (isF) return [d[at] ?? 0, d[at + 1] ?? 0, d[at + 2] ?? 0, d[at + 3] ?? 1];
+  const r = d[at] ?? 0, g = d[at + 1] ?? 0, b = d[at + 2] ?? 0, a = d[at + 3] ?? 255;
+  return [srgb ? LINEAR[r] : r / 255, srgb ? LINEAR[g] : g / 255, srgb ? LINEAR[b] : b / 255, a / 255];
+}
+
+function sampleCpuFieldTex(texMap, name, u, v, lOrW = 0) {
+  const t = texMap?.[name];
+  const s = (t?.rgba || t?.data || t?.faces) ? t : ((t?.source?.rgba || t?.source?.data || t?.source?.faces) ? t.source : null);
   if (!s) return [0.5, 0.5, 0.5, 1];
-  const d = s.rgba ?? s.data, w = s.width | 0, h = s.height | 0;
-  if (!(w > 0 && h > 0) || !d?.length) return [0.5, 0.5, 0.5, 1];
-  const at = (wrapped(v, h, t.wrapT ?? 0) * w + wrapped(u, w, t.wrapS ?? 0)) * 4;
-  const isF = d instanceof Float32Array || d instanceof Float64Array, srgb = Boolean(t.srgb ?? s.srgb);
-  const rd = (i) => (isF ? d[at + i] : (srgb ? LINEAR[d[at + i]] : d[at + i] / 255));
-  return [rd(0), rd(1), rd(2), isF ? (d[at + 3] ?? 1) : ((d[at + 3] ?? 255) / 255)];
+  const w = s.width | 0, h = s.height | 0, srgb = Boolean(t.srgb ?? s.srgb);
+  if (!(w > 0 && h > 0)) return [0.5, 0.5, 0.5, 1];
+  const dim = t?.dimension ?? s?.dimension ?? (s.faces ? 'cube' : '2d');
+  const d = s.rgba ?? s.data;
+  if (dim === 'cube') {
+    const dx = u ?? 0, dy = v ?? 0, dz = lOrW ?? 0;
+    const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
+    let face, ma, sc, tc;
+    if (ax >= ay && ax >= az) {
+      ma = ax; tc = -dy;
+      if (dx >= 0) { face = 0; sc = -dz; } else { face = 1; sc = dz; }
+    } else if (ay >= ax && ay >= az) {
+      ma = ay; sc = dx;
+      if (dy >= 0) { face = 2; tc = dz; } else { face = 3; tc = -dz; }
+    } else {
+      ma = az; tc = -dy;
+      if (dz >= 0) { face = 4; sc = dx; } else { face = 5; sc = -dx; }
+    }
+    const inv = ma > 1e-12 ? 0.5 / ma : 0;
+    const px = wrapped(0.5 + sc * inv, w, 1), py = wrapped(0.5 + tc * inv, h, 1);
+    if (Array.isArray(s.faces) && s.faces[face]) {
+      const f = s.faces[face], fd = f?.rgba ?? f?.data ?? f;
+      if (fd?.length) return readTexel4(fd, (py * w + px) * 4, srgb);
+    }
+    if (!d?.length) return [0.5, 0.5, 0.5, 1];
+    return readTexel4(d, ((face * h + py) * w + px) * 4, srgb);
+  }
+  if (!d?.length) return [0.5, 0.5, 0.5, 1];
+  const px = wrapped(u ?? 0, w, t.wrapS ?? 0), py = wrapped(v ?? 0, h, t.wrapT ?? 0);
+  if (dim === '2d-array') {
+    const depth = Math.max(1, (s.depth ?? s.layers ?? s.depthOrArrayLayers ?? Math.floor(d.length / (w * h * 4))) | 0);
+    const layer = clamp(Math.round(lOrW ?? 0), 0, depth - 1);
+    return readTexel4(d, ((layer * h + py) * w + px) * 4, srgb);
+  }
+  if (dim === '3d') {
+    const depth = Math.max(1, (s.depth ?? s.depthOrArrayLayers ?? Math.floor(d.length / (w * h * 4))) | 0);
+    const pz = wrapped(lOrW ?? 0, depth, t.wrapR ?? t.wrapS ?? 0);
+    return readTexel4(d, ((pz * h + py) * w + px) * 4, srgb);
+  }
+  return readTexel4(d, (py * w + px) * 4, srgb);
 }
 
 // --- vertices ---
@@ -278,7 +320,8 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const cam = cameraState(scene, camera, width / height), own = normalizeEnvironment(scene.environment), env = opts.environment ? normalizeEnvironment(opts.environment, own) : own;
   if (mode === 0) warnScene('software', scene);
 
-  const picture = new Float32Array(pixels * 3), depth = new Float32Array(pixels).fill(cam.far), pickIds = Object.assign(new Uint32Array(pixels), { width, height }), normals = new Float32Array(pixels * 3), idMap = new Map();
+  const picture = new Float32Array(pixels * 3), depth = new Float32Array(pixels).fill(cam.far), pickIds = Object.assign(new Uint32Array(pixels), { width, height }), normals = new Float32Array(pixels * 3), unlitMask = new Uint8Array(pixels), idMap = new Map();
+  const tmMode = TONE_MODES[opts.toneMapping] ?? 0;
   const stats = { width, height, aov, trianglesSubmitted: 0, trianglesCulled: 0, trianglesRasterized: 0, pixelsShaded: 0, renderTimeMs: 0 };
   const light = createLight(env, cam, time), v = cam.view, right = [v[0], v[4], v[8]], up = [v[1], v[5], v[9]], [ex, ey, ez] = cam.eye, c = [0, 0, 0];
   const isOrtho = cam.projGL?.[15] === 1;
@@ -338,6 +381,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       nearest[pixel] = distance;
       pickIds[pixel] = item.pickId;
       normals[pixel * 3] = nx; normals[pixel * 3 + 1] = ny; normals[pixel * 3 + 2] = nz;
+      unlitMask[pixel] = m.unlit ? 1 : 0;
     }
     stats.pixelsShaded++;
     albedo[0] = m.color[0] * t[0] * P[COLOR]; albedo[1] = m.color[1] * t[1] * P[COLOR + 1]; albedo[2] = m.color[2] * t[2] * P[COLOR + 2];
@@ -364,7 +408,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
       fieldInput.curvature = curvature; fieldInput.cavity = P[CAVITY]; fieldInput.thickness = P[THICKNESS];
       fieldInput.viewDir[0] = dx / far; fieldInput.viewDir[1] = dy / far; fieldInput.viewDir[2] = dz / far;
       fieldInput.uniforms = m.uniforms;
-      fieldInput.sampleTexture = fg.textures ? (nm, u, v) => sampleCpuFieldTex(fg.textures, nm, u, v) : null;
+      fieldInput.sampleTexture = fg.textures ? (nm, u, v, lOrW) => sampleCpuFieldTex(fg.textures, nm, u, v, lOrW) : null;
       let hasVT = false, vt = null, vb = null;
       const wtx = P[TAN], wty = P[TAN + 1], wtz = P[TAN + 2], wtw = P[TAN + 3];
       if (wtx * wtx + wty * wty + wtz * wtz > 0.25) {
@@ -550,7 +594,7 @@ export function renderSoftware(input, camera = null, opts = {}) {
   const rgba = new Uint8ClampedArray(pixels * 4).fill(255);
   for (let i = 0; i < pixels; i++) {
     for (let k = 0; k < 3; k++) c[k] = picture[i * 3 + k];
-    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) toneMap(c, Math.max(env.exposure, 0.05));
+    if (mode === 0 || mode === AOV_MODES.diffuse || mode === AOV_MODES.specular) toneMap(c, Math.max(env.exposure, 0.05), tmMode, unlitMask[i] === 1);
     for (let k = 0; k < 3; k++) rgba[i * 4 + k] = c[k] * 255;
   }
   if (opts.selectionIds?.size > 0 && mode === 0) swIoMod?.applySoftwareSelectionOutline(rgba, pickIds, idMap, width, height, opts.selectionIds, opts.selectionOpts);
@@ -663,6 +707,7 @@ export class SoftwareRenderer extends FallbackRenderer {
     this._lastCam = camera; this._lastTime = time;
     this.frame = renderSoftware(this.scene, camera, {
       width: this.renderWidth, height: this.renderHeight, aov: this.aovMode, environment: this.environment, time, errors: this._errors,
+      toneMapping: this._toneName,
       layerMask: opts?.layerMask ?? camera?.layerMask ?? this._camMask, selectionIds: this._sel, selectionOpts: this._selOpts,
     });
     this._drawn(started, 1, this.frame.stats.trianglesRasterized);

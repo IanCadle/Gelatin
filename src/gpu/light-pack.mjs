@@ -13,7 +13,7 @@ const CUBE_FACES = [
   [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]],
 ];
 
-const FAST_LIGHT_KEYS = /* @__PURE__ */ new Set('id name type pos dir color intensity range radius innerCone outerCone castShadow enabled nodeIndex layerMask cookie cookieIntensity cookieSize cookieMatrix cookieRepeat ies iesIntensityScale useRawCandela'.split(' '));
+const FAST_LIGHT_KEYS = /* @__PURE__ */ new Set('id name type pos dir color intensity range radius innerCone outerCone castShadow enabled nodeIndex layerMask cookie cookieIntensity cookieSize cookieMatrix cookieRepeat ies iesIntensityScale useRawCandela shadowNormalBias shadowBias shadowNear'.split(' '));
 export const hasLightExt = (lights, env) => Boolean((env && ((env.sunLayerMask ?? 1) >>> 0 !== 1 || env.sunCookie != null)) || lights?.some?.((l) => l && l.enabled !== false && ((l.layerMask ?? 1) >>> 0 !== 1 || l.cookie != null || l.ies != null)));
 
 const _lastPackedCounts = /* @__PURE__ */ new WeakMap();
@@ -103,7 +103,10 @@ export function packLights(lights, withShadows, out, matrices, rteOrigin = null,
 
     // Slow/full validation path (strings, hex, unknown keys, area lights, local shadow casters).
     out.fill(0, o, o + 16);
-    const l = normalizeLight(light, i);
+    const hasShOpt = light.shadowNormalBias !== undefined || light.shadowBias !== undefined || light.shadowNear !== undefined;
+    let cleanLight = light;
+    if (hasShOpt) { cleanLight = { ...light }; delete cleanLight.shadowNormalBias; delete cleanLight.shadowBias; delete cleanLight.shadowNear; }
+    const l = normalizeLight(cleanLight, i);
     if (!l) continue;
     const { type, pos, intensity: power } = l, d = type === 'point' ? [0, -1, 0] : l.dir;
     const px = pos[0] - ox, py = pos[1] - oy, pz = pos[2] - oz;
@@ -115,7 +118,17 @@ export function packLights(lights, withShadows, out, matrices, rteOrigin = null,
 
     const range = l.range ?? clamp(Math.sqrt(Math.max(power, 0.1) / 0.002), 45, 5000);
     out[o] = px; out[o + 1] = py; out[o + 2] = pz; out[o + 3] = range;
-    const near = clamp(range * 0.01, 0.1, 0.5), wantsShadow = l.castShadow && withShadows;
+    const rawNear = Number(light.shadowNear);
+    const near = Number.isFinite(rawNear) && rawNear > 0 ? clamp(rawNear, 0.005, Math.max(0.01, range * 0.5)) : clamp(range * 0.004, 0.02, 0.25);
+    const wantsShadow = l.castShadow && withShadows;
+    const rawNb = light.shadowNormalBias, rawDb = light.shadowBias;
+    const hasCustomBias = (rawNb !== undefined && Number.isFinite(Number(rawNb))) || (rawDb !== undefined && Number.isFinite(Number(rawDb)));
+    const encSh = (sl1) => {
+      if (!hasCustomBias) return sl1;
+      const nb = rawNb !== undefined && Number.isFinite(Number(rawNb)) ? clamp(Number(rawNb), 0, 0.255) : 0.004;
+      const db = rawDb !== undefined && Number.isFinite(Number(rawDb)) ? clamp(Number(rawDb), 0, 0.0204) : 0.0003;
+      return (sl1 & 15) | (clamp(Math.round(nb * 2000), 0, 511) << 4) | (clamp(Math.round(db * 25000), 0, 511) << 13) | 4194304;
+    };
     const look = (projection, towards, up) => {
       if (sliceMasks) sliceMasks[slices] = l.layerMask;
       matrices.set(mat4.multiply(projection, mat4.lookAt([px, py, pz], [px + towards[0], py + towards[1], pz + towards[2]], up)), slices++ * 16);
@@ -125,10 +138,10 @@ export function packLights(lights, withShadows, out, matrices, rteOrigin = null,
     if (type === 'spot') {
       out[o + 11] = Math.cos(l.outerCone); out[o + 12] = Math.cos(l.innerCone);
       if (!wantsShadow || !room) continue;
-      out[o + 14] = slices + 1;
+      out[o + 14] = encSh(slices + 1);
       look(perspective01(clamp(l.outerCone * 2 + 0.08, 0.2, 2.95), near, range), d, Math.abs(d[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0]);
     } else if (wantsShadow && room) {
-      out[o + 14] = -(slices + 1);
+      out[o + 14] = -encSh(slices + 1);
       const projection = perspective01(Math.PI * 0.5, near, range);
       for (const [towards, up] of CUBE_FACES) look(projection, towards, up);
     }

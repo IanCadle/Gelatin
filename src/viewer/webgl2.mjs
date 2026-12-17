@@ -16,7 +16,7 @@ const SUNITS = [0, 4, 5, 6, 7, 10, 11];
 const TOPO = { 'point-list': 0, 'line-list': 1, 'line-strip': 3 };
 
 const head = (ubo, lt) => `#version 300 es
-precision highp float;precision highp int;precision highp sampler2DShadow;
+precision highp float;precision highp int;precision highp sampler2DShadow;precision highp sampler2DArray;precision highp sampler3D;
 ${ubo ? `layout(std140) uniform FrameBlock{vec4 E[16];vec4 H[10];};${lt ? `layout(std140) uniform LightBlock{vec4 LC;vec4 LT[${MAX_LT * 4}];};` : ''}`
     : `uniform vec4 E[16],H[10];${lt ? `uniform vec4 LC;uniform vec4 LT[${MAX_LT * 4}];` : ''}`}
 uniform vec4 M[23];uniform uint pid;
@@ -36,7 +36,11 @@ const SKY = `uniform sampler2D uHdriMap;
 const mat3 AGX_A=mat3(.84248,.04233,.04238,.07843,.87847,.07843,.07922,.07917,.87914),AGX_B=mat3(1.19688,-.0529,-.05297,-.09802,1.1519,-.09804,-.09903,-.09896,1.15107);
 vec3 agxP(vec3 v){vec3 v2=v*v,v4=v2*v2;return 15.5*v4*v2-40.14*v4*v+31.96*v4-6.868*v2*v+.4298*v2+.1191*v-.00232;}
 vec3 agx(vec3 c){return clamp(AGX_B*agxP((clamp(log2(max(AGX_A*max(c,vec3(0.)),vec3(1e-6))),-12.47393,4.026069)+12.47393)/16.5),0.,1.);}
-vec4 show(vec3 c,float a){return vec4(agx(c*max(E[7].z,.05)),a);}
+vec3 linSrgb(vec3 c){vec3 v=clamp(c,0.,1.);return mix(1.055*pow(max(v,vec3(1e-6)),vec3(1./2.4))-.055,v*12.92,lessThanEqual(v,vec3(.0031308)));}
+vec3 pbrN(vec3 ci){vec3 c=max(ci,vec3(0.));float x=min(c.r,min(c.g,c.b)),o=x<.08?x-6.25*x*x:.04;c-=o;float pk=max(c.r,max(c.g,c.b));if(pk<.76)return clamp(c,0.,1.);float d=.24,np=1.-d*d/(pk+d-.76);c*=np/pk;return clamp(mix(c,vec3(np),1.-1./(.15*(pk-np)+1.)),0.,1.);}
+vec3 tm(vec3 c){float m=E[15].w;return m>1.5?linSrgb(max(c,vec3(0.))):m>.5?linSrgb(pbrN(c)):agx(c);}
+vec4 show(vec3 c,float a){return vec4(tm(c*(M[5].z>.5?1.:max(E[7].z,.05))),a);}
+vec4 showSky(vec3 c,float a){return vec4(tm(c*max(E[7].z,.05)),a);}
 vec3 hSmp(vec3 d,float l){vec3 s=normalize(d);vec4 t=textureLod(uHdriMap,vec2(fract((atan(s.z,s.x)+H[0].y)/TAU+.5),acos(clamp(s.y,-1.,1.))/PI),clamp(l,0.,abs(H[0].z)));return(H[0].z<0.?t.rgb*exp2(t.a*255.-128.):t.rgb)*H[0].x;}
 vec3 shIrr(vec3 n){float c=cos(H[0].y),s=sin(H[0].y);vec3 r=vec3(n.x*c-n.z*s,n.y,n.x*s+n.z*c);return max(H[1].rgb+H[2].rgb*r.y+H[3].rgb*r.z+H[4].rgb*r.x+H[5].rgb*(r.x*r.y)+H[6].rgb*(r.y*r.z)+H[7].rgb*(3.*r.z*r.z-1.)+H[8].rgb*(r.x*r.z)+H[9].rgb*(r.x*r.x-r.y*r.y),vec3(0.))*H[0].x;}
 vec3 studio(vec3 d,bool cards){float y=clamp(d.y,-1.,1.);vec3 c=mix(vec3(.045,.052,.068),vec3(.018,.022,.03),pow(max(y,0.),.55));c=mix(c,vec3(.014,.016,.021),1.-smoothstep(-.35,.04,y))+vec3(.028,.034,.046)*pow(max(1.-abs(y-.06)*2.1,0.),3.);
@@ -176,7 +180,7 @@ const FS_SKY = `in vec2 n;out vec4 fc;uniform int A;uniform vec2 px;uniform mat4
 void main(){if(A!=0){fc=vec4(A==6||A==8||A==9?vec3(0.):A==10?vec3(.5,.5,0.):A==7?vec3(.03,.04,.06):A==1?vec3(.151,.172,.205):vec3(.02,.025,.035),1.);return;}
 vec4 q=IVP*vec4(n,0.,1.);
 vec3 d=E[14].w>.5?cross(E[15].xyz,E[14].xyz):(q.xyz/max(q.w,1e-12));
-fc=show(H[0].w>1.5?max(hSmp(d,0.),vec3(0.)):sky(d,true),1.);}`;
+fc=showSky(H[0].w>1.5?max(hSmp(d,0.),vec3(0.)):sky(d,true),1.);}`;
 
 const vsShadow = (mode, ubo) => `${head(ubo, false)}uniform mat4 VP;uniform vec4 far;
 layout(location=0)in vec3 ap;layout(location=2)in vec2 au;layout(location=3)in vec4 aa;layout(location=9)in vec2 ab;
@@ -292,10 +296,10 @@ const growLoHi = (lo, hi, c, q) => {
 
 // --- GL state cache helpers (module-level so esbuild mangles them) ---
 
-const freshState = () => ({ p: null, v: undefined, c: null, cf: null, ff: null, bl: null, dt: null, dm: null, df: null, u: -1, t: Array(16), s: Array(16) });
+const freshState = (n = 32) => ({ p: null, v: undefined, c: null, cf: null, ff: null, bl: null, dt: null, dm: null, df: null, u: -1, t: Array(n), tg: Array(n), s: Array(n) });
 const resetState = (st) => {
   st.p = null; st.v = undefined; st.c = null; st.cf = null; st.ff = null; st.bl = null; st.dt = null; st.dm = null; st.df = null; st.u = -1;
-  st.t.fill(undefined); st.s.fill(undefined);
+  st.t.fill(undefined); st.tg.fill(undefined); st.s.fill(undefined);
   return st;
 };
 const useProg = (gl, st, id) => { if (st.p !== id) { gl.useProgram(id); st.p = id; } };
@@ -311,10 +315,11 @@ const setDepth = (gl, st, dt, dm, df) => {
   if (st.dm !== dm) { gl.depthMask(dm); st.dm = dm; }
   if (df !== undefined && st.df !== df) { gl.depthFunc(df); st.df = df; }
 };
-const bindTex = (gl, st, hasS, u, tex, samp) => {
-  if (st.t[u] !== tex) {
+const glTargetFor = (gl, dim) => (dim === '2d-array' ? gl.TEXTURE_2D_ARRAY : dim === '3d' ? gl.TEXTURE_3D : dim === 'cube' ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D);
+const bindTex = (gl, st, hasS, u, tex, samp, target = gl.TEXTURE_2D) => {
+  if (st.t[u] !== tex || st.tg[u] !== target) {
     if (st.u !== u) { gl.activeTexture(gl.TEXTURE0 + u); st.u = u; }
-    gl.bindTexture(gl.TEXTURE_2D, tex); st.t[u] = tex;
+    gl.bindTexture(target, tex); st.t[u] = tex; st.tg[u] = target;
   }
   if (hasS && samp !== undefined && st.s[u] !== samp) { gl.bindSampler(u, samp); st.s[u] = samp; }
 };
@@ -370,7 +375,9 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
 
   _boot() {
     const gl = this.gl, s = this._s;
-    s.st = freshState();
+    s.maxUnits = Math.max(16, Math.min(32, Number(gl.getParameter?.(gl.MAX_TEXTURE_IMAGE_UNITS)) || 16));
+    s.st = freshState(s.maxUnits);
+    s.blanks = {};
     s.ubo = typeof gl.UNIFORM_BUFFER === 'number' && typeof gl.getUniformBlockIndex === 'function' && typeof gl.uniformBlockBinding === 'function' && typeof gl.bindBufferBase === 'function';
     const ps = typeof gl.createSampler === 'function' && typeof gl.bindSampler === 'function' ? gl.createSampler() : null;
     if (ps) { gl.deleteSampler?.(ps); s.hasS = true; }
@@ -381,7 +388,8 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, s.blank);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    s.st.u = 0; s.st.t[0] = s.blank;
+    s.st.u = 0; s.st.t[0] = s.blank; s.st.tg[0] = gl.TEXTURE_2D;
+    s.blanks['2d'] = s.blank;
     // 1x1 depth-compare dummy keeps sampler2DShadow units (sm, uLocSm) valid even when shadows are disabled.
     s.dBlank = this._depthTarget(1, 1);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -423,6 +431,11 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     if (graph && !glIoMod) return null;
     const extList = graph ? [...new Set([...(graph.textures ? Object.keys(graph.textures) : []), ...(graph.texturesUsed?.map((t) => t.texture) ?? [])])] : [];
     const extSpecs = extList.map((nm) => ({ name: nm, dimension: graph.textures?.[nm]?.dimension ?? graph.texturesUsed?.find((t) => t.texture === nm)?.dimension ?? '2d' }));
+    const extBudget = Math.max(4, (s.maxUnits ?? 16) - 12);
+    if (extSpecs.length > extBudget) {
+      warnOnce(`WebGL 2 field material uses ${extSpecs.length} external textures (${extSpecs.slice(extBudget).map((t) => `"${t.name}"`).join(', ')} exceed the ${extBudget} available external texture units); drawing plain colour instead of aliasing texture unit 0.`);
+      s.prog.set(key, null); return null;
+    }
     const frag = graph ? TEX + SKY + LIGHT + SURFACE + glIoMod.glFieldFs(graph.glsl, fields, extSpecs) : FRAGS[name]?.() ?? SKY + FS_SKY;
     const id = this._mk('Program'), sh = [[gl.VERTEX_SHADER, name === 'sky' ? VS_SKY : name === 'shadow' ? vsShadow(mode, s.ubo) : vs(mode, name === 'water', s.ubo)], [gl.FRAGMENT_SHADER, head(s.ubo, lt) + frag]].map(([t, src]) => {
       const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); gl.attachShader(id, o); return o;
@@ -447,7 +460,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     useProg(gl, s.st, id);
     for (const [u, n] of Object.entries(UNITS)) if (p.at[u]) gl.uniform1i(p.at[u], n);
-    if (extList.length) { p.extTex = extList.slice(0, 4); for (let i = 0; i < p.extTex.length; i++) if (p.at[p.extTex[i]]) gl.uniform1i(p.at[p.extTex[i]], 12 + i); }
+    if (extSpecs.length) { p.extTex = extSpecs; for (let i = 0; i < p.extTex.length; i++) if (p.at[p.extTex[i].name]) gl.uniform1i(p.at[p.extTex[i].name], 12 + i); }
     s.prog.set(key, p);
     return p;
   }
@@ -667,10 +680,67 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     for (const it of this._s.items) {
       if (it.id !== String(ref) && it.rec?.id !== String(ref) && it.raw?.id !== String(ref) && it.raw?.name !== String(ref)) continue;
       it.extMaps ??= {};
-      for (const [nm, b] of Object.entries(viewsMap)) it.extMaps[nm] = b ? this._tex(it, nm, b.source ?? b) : null;
+      for (const [nm, b] of Object.entries(viewsMap)) {
+        const dim = b?.dimension ?? it.graph?.textures?.[nm]?.dimension ?? it.graph?.texturesUsed?.find((t) => t.texture === nm)?.dimension ?? '2d';
+        it.extMaps[nm] = b ? this._extTex(it, nm, b.source ?? b, dim) : null;
+      }
       hit = true;
     }
     return hit;
+  }
+
+  _blankFor(dim) {
+    const gl = this.gl, s = this._s, d = dim || '2d';
+    if (s.blanks?.[d]) return s.blanks[d];
+    const target = glTargetFor(gl, d), tex = this._mk('Texture'), px = new Uint8Array([255, 255, 255, 255]);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(target, tex); s.st.u = 0; s.st.t[0] = tex; s.st.tg[0] = target;
+    if (d === 'cube') {
+      for (let f = 0; f < 6; f++) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    } else if (d === '2d-array' || d === '3d') {
+      gl.texImage3D?.(target, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    }
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (d === '3d') gl.texParameteri(target, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    return ((s.blanks ??= {})[d] = tex);
+  }
+
+  _extTex(item, nm, spec, dim = '2d') {
+    if (!spec) return null;
+    if (dim === '2d') return this._tex(item, nm, spec);
+    const gl = this.gl, s = this._s, target = glTargetFor(gl, dim);
+    const src = (spec.rgba || spec.data || spec.faces) ? spec : (spec.source ?? spec);
+    const w = (src.width ?? 0) | 0, h = (src.height ?? 0) | 0;
+    if (!(w > 0 && h > 0)) return null;
+    const isF = (src.rgba ?? src.data) instanceof Float32Array;
+    const fmt = isF ? gl.RGBA32F : (src.srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8);
+    const type = isF ? gl.FLOAT : gl.UNSIGNED_BYTE;
+    const img = { own: [], ready: false, dim, target };
+    img.tex = this._mk('Texture', img.own);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(target, img.tex); s.st.u = 0; s.st.t[0] = img.tex; s.st.tg[0] = target;
+    if (dim === 'cube') {
+      const faces = Array.isArray(src.faces) ? src.faces : null, packed = src.rgba ?? src.data;
+      const faceStride = w * h * 4;
+      for (let f = 0; f < 6; f++) {
+        const fd = faces ? (faces[f]?.rgba ?? faces[f]?.data ?? faces[f]) : (packed?.subarray ? packed.subarray(f * faceStride, (f + 1) * faceStride) : null);
+        if (fd && ArrayBuffer.isView(fd)) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, fmt, w, h, 0, gl.RGBA, type, fd);
+        else if (fd) gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, fmt, gl.RGBA, type, fd);
+      }
+    } else {
+      const d = src.rgba ?? src.data;
+      const depth = Math.max(1, (src.depth ?? src.layers ?? src.depthOrArrayLayers ?? (d ? Math.floor(d.length / (w * h * 4)) : 1)) | 0);
+      if (!d || d.length < w * h * depth * 4) return null;
+      gl.texImage3D?.(target, 0, fmt, w, h, depth, 0, gl.RGBA, type, d);
+    }
+    const filt = isF ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filt); gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filt);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (dim === '3d') gl.texParameteri(target, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    img.ready = true;
+    s.tex[0].set(`ext:${dim}:${++s.uid}`, img);
+    return img;
   }
 
   _dress(item) {
@@ -681,7 +751,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     item.image = item.maps[0];
     item.graph = item.material.fieldGraph?.glsl ? item.material.fieldGraph : null;
     item.extMaps = item.graph?.textures
-      ? Object.fromEntries(Object.entries(item.graph.textures).map(([nm, sp]) => [nm, this._tex(item, nm, sp.source ?? sp)]))
+      ? Object.fromEntries(Object.entries(item.graph.textures).map(([nm, sp]) => [nm, this._extTex(item, nm, sp.source ?? sp, sp.dimension ?? '2d')]))
       : null;
     item.look = null;
     this._s.planDirty = true;
@@ -830,9 +900,10 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     }
     if (p.extTex?.length) {
       for (let i = 0; i < p.extTex.length; i++) {
-        const img = item.extMaps?.[p.extTex[i]]?.ready ? item.extMaps[p.extTex[i]] : null;
-        if (img && !samp) samp = this._samp(m.wrapS, m.wrapT, true);
-        bindTex(gl, s.st, s.hasS, 12 + i, img ? img.tex : s.blank, img ? samp : null);
+        const spec = p.extTex[i], dim = spec.dimension || '2d', target = glTargetFor(gl, dim);
+        const img = item.extMaps?.[spec.name]?.ready ? item.extMaps[spec.name] : null;
+        const useSamp = img && dim === '2d' ? (samp ??= this._samp(m.wrapS, m.wrapT, true)) : null;
+        bindTex(gl, s.st, s.hasS, 12 + i, img ? img.tex : this._blankFor(dim), useSamp, target);
       }
     }
     if (at.uHdriMap) bindTex(gl, s.st, s.hasS, UNITS.uHdriMap, this._h.env?.tex ?? s.blank, this._h.env && !this._h.env.isRgbe ? this._samp(0, 1, true) : null);
@@ -1045,7 +1116,7 @@ export class WebGl2FallbackRenderer extends FallbackRenderer {
     const shOn = sh > 0 && aov === 0 && plan.anyCaster;
     const sun = shOn ? this._sunView(camera, rte) : null;
     if (!shOn) this._shadowArea = null;
-    glIoMod.packGlFrame(this.environment, camera, time, shOn ? sh : 0, rte, B.fb);
+    glIoMod.packGlFrame(this.environment, camera, time, shOn ? sh : 0, rte, B.fb, this._toneMode ?? 0);
     const hv = B.fb.subarray(64, 104), hd = this._h.env;
     if (hd?.isActive) {
       const mm = Math.max(0, (hd.mipCount || 1) - 1);

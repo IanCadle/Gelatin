@@ -775,7 +775,7 @@ test('Phase 1.5: Analytical forward-mode AD height gradients match finite differ
     ['sdfBox_var_b', ({ pos, sdfBox, vec3 }) => sdfBox(pos, vec3(0.4, pos.x.abs().mul(0.2).add(0.3), 0.5)), [0.8, 0.7, 0.1]],
     ['vec_smoothstep_mix_pow', ({ pos, smoothstep, mix, clamp, pow, dot }) => dot(mix(smoothstep([0.0, -0.5, 0.1], [1.0, 0.8, 0.9], pos), clamp(pos.abs(), 0.1, 0.9), pos.yzx.saturate()), pow(pos.abs().add(0.4), [1.3, 2.0, 3.0])), [0.45, 0.25, 0.55]],
     ['oct1_fbm_ridged_2d_3d', ({ pos, fbm, ridged }) => fbm(pos.mul(1.9), 1).add(fbm(pos.xy.mul(2.1), 1)).add(ridged(pos.mul(1.7), 1)).add(ridged(pos.xz.mul(2.2), 1)), [0.42, -0.33, 0.61]],
-    ['with_uniform_and_other_inputs', ({ pos, uv, time, uniform, fbm, sin }) => fbm(pos.mul(uniform('freq', 2.0)), 3).mul(uniform('amp', 0.4)).add(sin(pos.x.mul(3.0).add(time)).mul(uv.x)), [0.41, -0.62, 0.27]],
+    ['with_uniform_and_const_inputs', ({ pos, time, cameraPos, uniform, fbm, sin }) => fbm(pos.mul(uniform('freq', 2.0)), 3).mul(uniform('amp', 0.4)).add(sin(pos.x.mul(3.0).add(time)).mul(cameraPos.z.mul(0.25))), [0.41, -0.62, 0.27]],
   ];
 
   const eps = 1e-4;
@@ -799,7 +799,7 @@ test('Phase 1.5: Analytical forward-mode AD height gradients match finite differ
     const gradWgsl = mod.runFn('g4_eval_material_height_grad', args);
 
     // Compare with central finite differences from CPU evaluator
-    const evalH = (q) => mat.fieldGraph.cpu({ pos: q, uv: [0.25, 0.75], time: 0.5 }).height;
+    const evalH = (q) => mat.fieldGraph.cpu({ pos: q, uv: [0.25, 0.75], time: 0.5, cameraPos: [0, 0, 2] }).height;
     const fd = [
       (evalH([p[0] + eps, p[1], p[2]]) - evalH([p[0] - eps, p[1], p[2]])) / (2 * eps),
       (evalH([p[0], p[1] + eps, p[2]]) - evalH([p[0], p[1] - eps, p[2]])) / (2 * eps),
@@ -819,6 +819,8 @@ test('Phase 1.5: Analytical forward-mode AD height gradients match finite differ
     defineMaterial(() => ({ color: [0.5, 0.5, 0.5] })),
     defineMaterial(() => ({ color: [0.5, 0.5, 0.5], height: 0.25 })),
     defineMaterial(({ uv }) => ({ color: [0.5, 0.5, 0.5], height: uv.x.sin() })),
+    defineMaterial(({ pos, uv, sin, fbm }) => ({ color: [0.5, 0.5, 0.5], height: fbm(pos.mul(2.0), 3).mul(0.02).add(sin(uv.x.mul(40.0)).mul(0.01)) })),
+    defineMaterial(({ pos, localPos, sin }) => ({ color: [0.5, 0.5, 0.5], height: sin(pos.x).add(sin(localPos.y.mul(8.0))) })),
     defineMaterial(({ pos, voronoi: v }) => ({ color: [0.5, 0.5, 0.5], height: v(pos) })),
     defineMaterial(({ pos, checker }) => ({ color: [0.5, 0.5, 0.5], height: checker(pos) })),
     defineMaterial(({ pos, step }) => ({ color: [0.5, 0.5, 0.5], height: step(0.5, pos.x) })),

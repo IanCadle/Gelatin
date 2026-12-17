@@ -186,9 +186,22 @@ export interface CompactScatterFlatOptions {
 export declare function createPRNG(seed?: number | string): PRNG;
 /** 32-bit FNV-1a hash of a string (unsigned 32-bit integer). */
 export declare function hashString(str: string, seed?: number): number;
-/** Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyed()` loops. */
+/** Counter-based stream version for `sampleKeyed` / `sampleKeyedPrehashed` key-space reproducibility (`2` separates negative i32 keys from u32). */
+export declare const SAMPLE_KEYED_STREAM: 2;
+/**
+ * Pre-hash a string or numeric key to an unsigned 32-bit integer once outside hot `sampleKeyedPrehashed()` / `sampleKeyed()` loops.
+ * Note: `hashKeyId('foo')` hashes to a u32 (`0x1e` domain in `sampleKeyed`), which is a distinct key space from passing `'foo'` directly (`0x1f` string domain).
+ */
 export declare function hashKeyId(id: string | number): number;
-/** Order-independent, counter-based deterministic sample in `[0, 1)` (FNV-1a mixing + Wellons `lowbias32`). */
+/**
+ * Zero-allocation `sampleKeyed` variant for pre-hashed unsigned 32-bit `featureHash` and `idHash` (e.g. from `hashKeyId()`).
+ * Bit-identical to `sampleKeyed(seed, featureHash >>> 0, idHash >>> 0, component)`.
+ */
+export declare function sampleKeyedPrehashed(seed: number | string, featureHash: number, idHash: number, component?: number): number;
+/**
+ * Order-independent, counter-based deterministic sample in `[0, 1)` (FNV-1a mixing + Wellons `lowbias32`).
+ * Non-negative u32 (`0..0xffffffff`), negative i32 (`-2147483648..-1`), and string/other keys use distinct domain tags so they never collide.
+ */
 export declare function sampleKeyed(seed: number | string, feature: string | number, id: string | number, component?: number): number;
 /** Canonical deterministic JSON stringifier with sorted keys and O(N) TypedArray/ArrayBuffer/Map/Set support. */
 export declare function stableStringify(val: unknown, tagSpecial?: boolean): string;

@@ -754,9 +754,70 @@ export function buildMeshData(parts) {
 
 const complete = (mesh) => (mesh.normals && mesh.uvs && mesh.attributes && mesh.indices ? mesh : buildMeshData(mesh));
 
+/** Compute 4-wide Lengyel/MikkTSpace-style fallback tangents (`[tx, ty, tz, w]` with `B = cross(N, T) * w`). */
+function computeFallbackTangents(m) {
+  const P = m.positions, N = m.normals, UV = m.uvs, I = m.indices;
+  const vCount = (P.length / 3) | 0;
+  const tan1 = new Float64Array(vCount * 3);
+  const tan2 = new Float64Array(vCount * 3);
+
+  for (let i = 0; i < I.length; i += 3) {
+    const i0 = I[i], i1 = I[i + 1], i2 = I[i + 2];
+    const p0 = i0 * 3, p1 = i1 * 3, p2 = i2 * 3;
+    const u0 = i0 * 2, u1 = i1 * 2, u2 = i2 * 2;
+    const x1 = P[p1] - P[p0], y1 = P[p1 + 1] - P[p0 + 1], z1 = P[p1 + 2] - P[p0 + 2];
+    const x2 = P[p2] - P[p0], y2 = P[p2 + 1] - P[p0 + 1], z2 = P[p2 + 2] - P[p0 + 2];
+    const s1 = UV[u1] - UV[u0], t1 = UV[u1 + 1] - UV[u0 + 1];
+    const s2 = UV[u2] - UV[u0], t2 = UV[u2 + 1] - UV[u0 + 1];
+    const det = s1 * t2 - s2 * t1;
+    if (Math.abs(det) <= 1e-12) continue;
+    const cx = y1 * z2 - z1 * y2, cy = z1 * x2 - x1 * z2, cz = x1 * y2 - y1 * x2;
+    const areaW = Math.hypot(cx, cy, cz);
+    if (!(areaW > 1e-20)) continue;
+    const scale = areaW / det;
+    const tx = (t2 * x1 - t1 * x2) * scale, ty = (t2 * y1 - t1 * y2) * scale, tz = (t2 * z1 - t1 * z2) * scale;
+    const bx = (s1 * x2 - s2 * x1) * scale, by = (s1 * y2 - s2 * y1) * scale, bz = (s1 * z2 - s2 * z1) * scale;
+    tan1[p0] += tx; tan1[p0 + 1] += ty; tan1[p0 + 2] += tz;
+    tan1[p1] += tx; tan1[p1 + 1] += ty; tan1[p1 + 2] += tz;
+    tan1[p2] += tx; tan1[p2 + 1] += ty; tan1[p2 + 2] += tz;
+    tan2[p0] += bx; tan2[p0 + 1] += by; tan2[p0 + 2] += bz;
+    tan2[p1] += bx; tan2[p1 + 1] += by; tan2[p1 + 2] += bz;
+    tan2[p2] += bx; tan2[p2 + 1] += by; tan2[p2 + 2] += bz;
+  }
+
+  const out = new Float32Array(vCount * 4);
+  for (let v = 0; v < vCount; v++) {
+    const p = v * 3, o = v * 4;
+    const nx = N[p], ny = N[p + 1], nz = N[p + 2];
+    const t1x = tan1[p], t1y = tan1[p + 1], t1z = tan1[p + 2];
+    const ndt = nx * t1x + ny * t1y + nz * t1z;
+    let tx = t1x - nx * ndt, ty = t1y - ny * ndt, tz = t1z - nz * ndt;
+    const len = Math.hypot(tx, ty, tz);
+    if (len > 1e-8) {
+      const inv = 1 / len;
+      tx *= inv; ty *= inv; tz *= inv;
+      const cx = ny * tz - nz * ty, cy = nz * tx - nx * tz, cz = nx * ty - ny * tx;
+      out[o] = tx; out[o + 1] = ty; out[o + 2] = tz;
+      out[o + 3] = (cx * tan2[p] + cy * tan2[p + 1] + cz * tan2[p + 2]) < 0 ? -1 : 1;
+    } else {
+      if (Math.abs(ny) < 0.9) {
+        const l = Math.hypot(nz, nx) || 1;
+        out[o] = nz / l; out[o + 1] = 0; out[o + 2] = -nx / l;
+      } else {
+        const l = Math.hypot(nz, ny) || 1;
+        out[o] = 0; out[o + 1] = -nz / l; out[o + 2] = ny / l;
+      }
+      out[o + 3] = 1;
+    }
+  }
+  return out;
+}
+
 /**
- * Join meshes into one. A second UV set, vertex colours and joints are kept when any of them has
- * them; morph targets are merged when every input mesh has matching morph target counts and names.
+ * Join meshes into one. A second UV set, vertex colours, joints, 4-wide tangents (with fallback
+ * UV tangents for tangent-less siblings), and multi-material `groups` (offsetting `start`/`firstIndex`
+ * and creating default single groups for ungrouped siblings when mixed) are kept whenever any input
+ * mesh has them; morph targets are merged when every input mesh has matching morph target counts and names.
  * @param {Array<object>} meshes
  */
 export function mergeMeshes(meshes) {
@@ -764,10 +825,14 @@ export function mergeMeshes(meshes) {
   const lists = { positions: 3, normals: 3, uvs: 2, attributes: 4 };
   if (valid.some((m) => m.uvs1)) lists.uvs1 = 2;
   if (valid.some((m) => m.colors)) lists.colors = valid.some((m) => m.colors?.length === (m.positions.length / 3) * 4) ? 4 : 3;
+  if (valid.some((m) => m.tangents)) lists.tangents = 4;
   if (valid.some((m) => m.joints)) lists.joints = lists.weights = 4;
   if (valid.some((m) => (m.topology ?? 'triangle-list') !== 'triangle-list')) {
     throw new TypeError('mergeMeshes: only meshes made of triangles can be merged, not points or lines');
   }
+
+  const anyGroups = valid.some((m) => Array.isArray(m.groups) && m.groups.length > 0);
+  const mergedGroups = anyGroups ? [] : null;
 
   const anyMorph = valid.some((m) => m.morphTargets?.length > 0);
   const targetCount = valid[0]?.morphTargets?.length ?? 0;
@@ -806,10 +871,13 @@ export function mergeMeshes(meshes) {
   for (const m of valid) {
     const count = m.positions.length / 3;
     for (const [name, size] of Object.entries(lists)) {
-      const list = m[name] ?? (name === 'uvs1' ? m.uvs : null), from = list ? list.length / count : 0;
+      const list = name === 'tangents'
+        ? (m.tangents ?? computeFallbackTangents(m))
+        : (m[name] ?? (name === 'uvs1' ? m.uvs : null));
+      const from = list ? list.length / count : 0;
       if (from === size) out[name].set(list, first * size);
       else for (let v = 0; v < count; v++) for (let k = 0; k < size; k++) {
-        out[name][(first + v) * size + k] = k < from ? list[v * from + k] : Number(name === 'colors' || (name === 'weights' && k === 0));
+        out[name][(first + v) * size + k] = k < from ? list[v * from + k] : Number(name === 'colors' || name === 'tangents' || (name === 'weights' && k === 0));
       }
     }
     if (morphTargets) {
@@ -820,10 +888,32 @@ export function mergeMeshes(meshes) {
         if (dst.tangents && src?.tangents) dst.tangents.set(src.tangents.subarray ? src.tangents.subarray(0, count * 3) : src.tangents.slice(0, count * 3), first * 3);
       }
     }
+    if (mergedGroups) {
+      if (Array.isArray(m.groups) && m.groups.length > 0) {
+        for (const g of m.groups) {
+          if (!g) continue;
+          const baseStart = (g.firstIndex ?? g.start ?? 0) | 0;
+          const shifted = baseStart + end;
+          const gCount = g.count != null ? g.count : Math.max(0, m.indices.length - baseStart);
+          const mg = { ...g, start: shifted, count: gCount };
+          if ('firstIndex' in mg) mg.firstIndex = shifted;
+          mergedGroups.push(mg);
+        }
+      } else if (m.indices.length > 0) {
+        mergedGroups.push({ start: end, count: m.indices.length });
+      }
+    }
     for (let i = 0; i < m.indices.length; i++) out.indices[end++] = m.indices[i] + first;
     first += count;
   }
-  return { ...out, ...(morphTargets ? { morphTargets } : {}), bounds: computeBounds(out.positions), vertexCount, indexCount: end };
+  return {
+    ...out,
+    ...(morphTargets ? { morphTargets } : {}),
+    ...(mergedGroups ? { groups: mergedGroups } : {}),
+    bounds: computeBounds(out.positions),
+    vertexCount,
+    indexCount: end,
+  };
 }
 
 const lengthAt = (list, o) => Math.hypot(list[o], list[o + 1], list[o + 2]);

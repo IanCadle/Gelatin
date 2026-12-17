@@ -80,7 +80,7 @@ const scanScene = (backend, scene, opts, hit) => {
     if (mesh?.morphTargets?.length || mesh?.morphOffsets?.length) hit({ morphWeights: w?.some?.((v) => v !== 0) });
     if (!isFilled(topology)) hit({ topology });
   }
-  for (const m of new Set([...(scene?.materials ?? []), ...(scene?.objects ?? []).map((o) => o && wornMaterial(scene, o))])) {
+  for (const m of new Set([...(scene?.materials ?? []), ...(scene?.objects ?? []).flatMap((o) => { const w = o && wornMaterial(scene, o); return Array.isArray(w) ? w : [w]; })])) {
     const h = m?.fieldGraph?.ast?.height;
     hit(h ? { ...m, height: h.op !== 'const' } : m);
   }
@@ -236,6 +236,8 @@ class FallbackScene extends LiveScene {
   }
 }
 
+export const TONE_MODES = /* @__PURE__ */ Object.freeze({ agx: 0, 'pbr-neutral': 1, pbrNeutral: 1, none: 2, extended: 2 });
+
 /**
  * The parts of a renderer that both fallbacks share. The calls that edit a scene are those of SceneEdits. What one changes is in the
  * scene itself, so it survives a new frame, a lost context and a capture. A backend with a copy of the scene of its own overrides
@@ -248,6 +250,8 @@ export class FallbackRenderer extends SceneEdits {
     this.opts = opts;
     this.width = this.height = this.dpr = 1;
     this.aovMode = 'beauty';
+    this._toneName = opts.toneMapping in TONE_MODES ? opts.toneMapping : 'agx';
+    this._toneMode = TONE_MODES[this._toneName] ?? 0;
     this._settings = { lights: [] };
     this._times = new FrameTimes();
     this._counts = { cpuSubmitMs: 0, drawCalls: 0, triangles: 0 };
@@ -313,6 +317,13 @@ export class FallbackRenderer extends SceneEdits {
     const name = aovName(mode);
     this.aovMode = name ?? this.aovMode;
     return name !== null;
+  }
+
+  setToneMapping(mode = 'agx') {
+    if (!(mode in TONE_MODES)) return false;
+    this._toneName = mode;
+    this._toneMode = TONE_MODES[mode];
+    return true;
   }
 
   resize(width, height, dpr = 1) {

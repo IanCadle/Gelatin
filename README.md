@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/release-Gelatin%201.6-2563eb?style=flat-square" alt="Gelatin 1.6" /></a>
+  <a href="https://github.com/IanCadle/Gelatin/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/release-Gelatin%201.6.1-2563eb?style=flat-square" alt="Gelatin 1.6.1" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/IanCadle/Gelatin/actions"><img src="https://img.shields.io/github/actions/workflow/status/IanCadle/Gelatin/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/runtime%20deps-0-0f172a?style=flat-square" alt="Zero Runtime Dependencies" />
@@ -30,7 +30,7 @@ scene.add('ball', geom.sphere(0.5), { id: 'paint', color: '#c0392b', roughness: 
 await mountViewer('#stage', scene, { autoFrame: true });
 ```
 
-## Why Gelatin 1.5
+## Why Gelatin
 
 - **Write Once, Compile Everywhere (`/field`):** Author procedural materials and vertex displacement as composable math graphs (`Var`, `If`/`Else`, bounded `Loop`, automatic analytical normals, tangent-space `normal`, and per-pixel `sss`). One graph compiles cleanly to **WGSL**, **GLSL 300 es**, and **CPU JavaScript** — running identically on static meshes, skinned rigs, and instanced scatter.
 - **Cinema WebGPU Render Graph (`/gpu`):** Reversed-Z PBR, Khronos glTF 2.0 material extensions (sheen, iridescence, clearcoat, anisotropy, transmission, volume), HDRI + SH IBL, up to 256 clustered lights with 2D/cube cookies and IES photometric profiles, soft shadows and 6-level Virtual Shadow Maps, bilateral SSR, 1-pass compute bloom, XeGTAO, TAA/TAAU, 3-cascade GPU iFFT ocean with caustics, lazy stencil-masked Jimenez SSSS, Marschner curve strands with 4-layer Deep Opacity Maps, planar mirrors, BPCEM reflection probes, and custom WGSL compute/render passes.

@@ -753,6 +753,7 @@ export interface RenderSoftwareOptions {
   environment?: EnvironmentInput | PresetName | null;
   time?: number;
   layerMask?: number;
+  toneMapping?: ToneMappingMode;
 }
 
 export interface SoftwareRenderStats {
@@ -855,6 +856,7 @@ export interface WebGl2FallbackRenderer extends SceneEdits {
   isInShadowRange(point: Vec3Input): boolean | null;
   setEnvironment(env: EnvironmentInput | PresetName): void;
   setAOVMode(mode: AOVModeName | number): boolean;
+  setToneMapping?(mode?: ToneMappingMode): boolean;
   setRenderOrder(ref: string | number, renderOrder: number): boolean;
   setLayerMask(ref: string | number, layerMask: number): boolean;
   setCameraLayerMask(layerMask: number): number;

@@ -523,18 +523,25 @@ export class Pipelines {
     return p;
   }
 
+  _evictFieldKey(k) {
+    const entry = this.fields.get(k);
+    this.fields.delete(k);
+    for (const vk of entry?.variantKeys ?? []) {
+      delete this.described[vk]; this.ready.delete(vk); this.ownerOf.delete(vk); this._lastTrimmed.delete(vk);
+      const nid = this._nameIds.get(vk);
+      if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * 33554432 && sk < (nid + 1) * 33554432) this.small.delete(sk);
+    }
+  }
+  evictFieldExtPipelines() {
+    for (const [k, e] of [...this.fields]) if (e?.hasExtTextures) this._evictFieldKey(k);
+    this._stateVariants.clear();
+  }
   _evictLruField() {
     while (this.fields.size >= this.maxFieldPipelines) {
       let vk0;
       for (const [k, e] of this.fields) if (this.currentFrame <= 0 || (e.lastUsedFrame ?? -1) < this.currentFrame) { vk0 = k; break; }
       if (vk0 === undefined) return false;
-      const entry = this.fields.get(vk0);
-      this.fields.delete(vk0);
-      for (const vk of entry?.variantKeys ?? []) {
-        delete this.described[vk]; this.ready.delete(vk); this.ownerOf.delete(vk); this._lastTrimmed.delete(vk);
-        const nid = this._nameIds.get(vk);
-        if (nid !== undefined) for (const sk of [...this.small.keys()]) if (sk >= nid * 33554432 && sk < (nid + 1) * 33554432) this.small.delete(sk);
-      }
+      this._evictFieldKey(vk0);
     }
     return true;
   }

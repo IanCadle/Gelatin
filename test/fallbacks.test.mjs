@@ -395,8 +395,8 @@ function average({ rgba, pickIds, width }, pickId) {
 test('software: draws the same colours as WebGPU', () => {
   // Averages read back from the WebGPU backend for this scene, camera and size.
   const webgpu = {
-    outdoor: { red: [192, 109, 101], gold: [142, 143, 125], coat: [102, 128, 174], unlit: [153, 176, 136], wax: [184, 167, 156], glass: [162, 169, 176] },
-    studio: { red: [216, 135, 123], gold: [165, 153, 129], coat: [146, 169, 207], unlit: [157, 180, 140], wax: [212, 196, 184], glass: [202, 206, 206] },
+    outdoor: { red: [192, 109, 101], gold: [142, 143, 125], coat: [102, 128, 174], unlit: [151, 174, 134], wax: [184, 167, 156], glass: [162, 169, 176] },
+    studio: { red: [216, 135, 123], gold: [165, 153, 129], coat: [146, 169, 207], unlit: [151, 174, 134], wax: [212, 196, 184], glass: [202, 206, 206] },
   };
   const balls = {
     red: { color: [0.7, 0.08, 0.05], roughness: 0.5 }, gold: { color: [1, 0.7, 0.3], metallic: 1, roughness: 0.25 },

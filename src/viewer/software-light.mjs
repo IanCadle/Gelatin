@@ -1,6 +1,6 @@
 // The sky, air and surfaces of the software backend: the formulas of src/gpu/pbr-include.mjs in JavaScript.
 // Functions write a colour into `out` instead of returning a new array, because they run several times for each pixel.
-import { clamp, ENV_MODES, vec3 } from '../core/index.mjs';
+import { clamp, ENV_MODES, linearToSrgb, vec3 } from '../core/index.mjs';
 
 const { PI, abs, exp, max, min, sqrt } = Math;
 const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -33,9 +33,31 @@ function valueNoise(x, y) {
   return top * (1 - v) + low * v;
 }
 
-/** AgX tone curve; `c` is replaced by display colours in 0..1. */
-export function toneMap(c, exposure) {
-  const r = max(c[0] * exposure, 0), g = max(c[1] * exposure, 0), b = max(c[2] * exposure, 0);
+/** Display tone curve (`0` AgX, `1` Khronos PBR Neutral + sRGB OETF, `2` linear none + sRGB OETF). `unlit` skips camera exposure. */
+export function toneMap(c, exposure, mode = 0, unlit = false) {
+  const scale = unlit ? 1 : max(exposure, 0.05);
+  let r = max(c[0] * scale, 0), g = max(c[1] * scale, 0), b = max(c[2] * scale, 0);
+  if (mode === 2) {
+    c[0] = linearToSrgb(clamp(r, 0, 1));
+    c[1] = linearToSrgb(clamp(g, 0, 1));
+    c[2] = linearToSrgb(clamp(b, 0, 1));
+    return;
+  }
+  if (mode === 1) {
+    const x = min(r, min(g, b)), ofs = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    r -= ofs; g -= ofs; b -= ofs;
+    const pk = max(r, max(g, b));
+    if (pk >= 0.76) {
+      const d = 0.24, np = 1 - (d * d) / (pk + d - 0.76), f = np / pk, desat = 1 - 1 / (0.15 * (pk - np) + 1);
+      r = r * f + (np - r * f) * desat;
+      g = g * f + (np - g * f) * desat;
+      b = b * f + (np - b * f) * desat;
+    }
+    c[0] = linearToSrgb(clamp(r, 0, 1));
+    c[1] = linearToSrgb(clamp(g, 0, 1));
+    c[2] = linearToSrgb(clamp(b, 0, 1));
+    return;
+  }
   const curve = (x) => {
     const v = (clamp(Math.log2(max(x, 1e-6)), -12.47393, 4.026069) + 12.47393) / 16.5, v2 = v * v, v4 = v2 * v2;
     return 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;

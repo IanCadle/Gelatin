@@ -378,9 +378,8 @@ export function createVertexFieldContext(opts = {}) {
 // Graph Analysis: Inputs, Uniforms, Helpers, Texture Samples, AD Eligibility, Interval Bounds
 // ---------------------------------------------------------------------------
 
-function walkExpr(expr, visit) {
+function walkExpr(expr, visit, seen = new Set()) {
   if (!expr || typeof expr !== 'object') return;
-  const seen = new Set();
   const stack = [expr];
   while (stack.length > 0) {
     const n = stack.pop();
@@ -395,23 +394,24 @@ function walkExpr(expr, visit) {
   }
 }
 
-function walkBlockExprs(block, visitStmt, visitExpr) {
+function walkBlockExprs(block, visitStmt, visitExpr, seen = null) {
   if (!block || !Array.isArray(block.statements)) return;
+  const exprSeen = seen ?? new Set();
   for (const st of block.statements) {
     if (visitStmt) visitStmt(st);
     if (st.kind === 'varDecl') {
-      walkExpr(st.init, visitExpr);
+      walkExpr(st.init, visitExpr, exprSeen);
     } else if (st.kind === 'varAssign') {
-      walkExpr(st.expr, visitExpr);
+      walkExpr(st.expr, visitExpr, exprSeen);
     } else if (st.kind === 'if') {
       for (const br of st.branches) {
-        walkExpr(br.cond, visitExpr);
-        walkBlockExprs(br.body, visitStmt, visitExpr);
+        walkExpr(br.cond, visitExpr, exprSeen);
+        walkBlockExprs(br.body, visitStmt, visitExpr, exprSeen);
       }
-      if (st.elseBody) walkBlockExprs(st.elseBody, visitStmt, visitExpr);
+      if (st.elseBody) walkBlockExprs(st.elseBody, visitStmt, visitExpr, exprSeen);
     } else if (st.kind === 'loop') {
-      if (st.countExpr) walkExpr(st.countExpr, visitExpr);
-      walkBlockExprs(st.body, visitStmt, visitExpr);
+      if (st.countExpr) walkExpr(st.countExpr, visitExpr, exprSeen);
+      walkBlockExprs(st.body, visitStmt, visitExpr, exprSeen);
     }
   }
 }
@@ -508,9 +508,18 @@ function ivJoin(a, b) {
   return a.map((ia, i) => [Math.min(ia[0], b[i][0]), Math.max(ia[1], b[i][1])]);
 }
 
-function evalExprInterval(expr, varIntervals, loopIntervals) {
+function evalExprInterval(expr, varIntervals, loopIntervals, memo = new Map()) {
+  const key = expr.key;
+  const hit = memo.get(key);
+  if (hit) return hit;
+  const res = evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo);
+  memo.set(key, res);
+  return res;
+}
+
+function evalExprIntervalUncached(expr, varIntervals, loopIntervals, memo) {
   const w = TYPE_WIDTH[expr.type] ?? 1;
-  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals);
+  const ev = (x) => evalExprInterval(x, varIntervals, loopIntervals, memo);
   const fill = (lo, hi, n = w) => Array.from({ length: n }, () => [lo, hi]);
   switch (expr.op) {
     case 'const': return expr.type === 'bool' ? [[0, 1]] : ivConst(expr.value, w);
@@ -961,7 +970,24 @@ function addG(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
 function subG(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
 function scaleG(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
 
-function evalExprCpuDual(expr, env, wantAd) {
+function cloneDual(r) {
+  return {
+    v: Array.isArray(r.v) ? [...r.v] : r.v,
+    g: r.g.map((row) => [...row]),
+  };
+}
+
+function evalExprCpuDual(expr, env, wantAd, memo = new Map()) {
+  const key = expr.key;
+  const hit = memo.get(key);
+  if (hit && (!wantAd || hit.hasAd)) return hit;
+  const res = evalExprCpuDualUncached(expr, env, wantAd, memo);
+  res.hasAd = Boolean(wantAd);
+  memo.set(key, res);
+  return res;
+}
+
+function evalExprCpuDualUncached(expr, env, wantAd, memo) {
   const rt = FIELD_JS_RUNTIME;
   const w = TYPE_WIDTH[expr.type] ?? 1;
   const isScalar = w === 1;
@@ -987,20 +1013,17 @@ function evalExprCpuDual(expr, env, wantAd) {
     }
     case 'varRef': {
       const rec = env.vars.get(expr.value.varId);
-      return {
-        v: Array.isArray(rec.v) ? [...rec.v] : rec.v,
-        g: rec.g.map((row) => [...row]),
-      };
+      return cloneDual(rec);
     }
     case 'loopIndex':
       return { v: env.loops.get(expr.value.indexName) ?? 0, g: [[0, 0, 0]] };
     case 'toFloat': {
-      const a = evalExprCpuDual(expr.args[0], env, false);
+      const a = evalExprCpuDual(expr.args[0], env, false, memo);
       return { v: typeof a.v === 'boolean' ? (a.v ? 1 : 0) : Number(a.v), g: [[0, 0, 0]] };
     }
     case 'texSample': {
-      const uvR = evalExprCpuDual(expr.args[0], env, false);
-      const lyrR = expr.value.dimension === '2d-array' && expr.args[1] ? Math.round(evalExprCpuDual(expr.args[1], env, false).v) : null;
+      const uvR = evalExprCpuDual(expr.args[0], env, false, memo);
+      const lyrR = expr.value.dimension === '2d-array' && expr.args[1] ? Math.round(evalExprCpuDual(expr.args[1], env, false, memo).v) : null;
       const v = typeof env.sampleTexture === 'function'
         ? (expr.value.coordType === 'vec3'
           ? env.sampleTexture(expr.value.texture, uvR.v[0], uvR.v[1], uvR.v[2])
@@ -1011,7 +1034,7 @@ function evalExprCpuDual(expr, env, wantAd) {
       return { v: [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0, v[3] ?? 1], g: makeZeroGrad(4) };
     }
     case 'splat': {
-      const a = evalExprCpuDual(expr.args[0], env, wantAd);
+      const a = evalExprCpuDual(expr.args[0], env, wantAd, memo);
       return {
         v: Array.from({ length: w }, () => a.v),
         g: Array.from({ length: w }, () => [...a.g[0]]),
@@ -1021,14 +1044,14 @@ function evalExprCpuDual(expr, env, wantAd) {
       const v = [];
       const g = [];
       for (const arg of expr.args) {
-        const r = evalExprCpuDual(arg, env, wantAd);
+        const r = evalExprCpuDual(arg, env, wantAd, memo);
         if (arg.type === 'f32') { v.push(r.v); g.push(r.g[0]); }
         else { v.push(...r.v); g.push(...r.g); }
       }
       return { v, g };
     }
     case 'swizzle': {
-      const r = evalExprCpuDual(expr.args[0], env, wantAd);
+      const r = evalExprCpuDual(expr.args[0], env, wantAd, memo);
       const mask = expr.value;
       if (mask.length === 1) {
         const idx = SWIZ_IDX[mask[0]];
@@ -1042,7 +1065,7 @@ function evalExprCpuDual(expr, env, wantAd) {
     default: break;
   }
 
-  const args = expr.args.map((a) => evalExprCpuDual(a, env, wantAd));
+  const args = expr.args.map((a) => evalExprCpuDual(a, env, wantAd, memo));
   const [a0, a1, a2] = args;
   const vAt = (arg, k) => (Array.isArray(arg.v) ? arg.v[Math.min(k, arg.v.length - 1)] : arg.v);
   const gAt = (arg, k) => arg.g[Math.min(k, arg.g.length - 1)];
@@ -1169,10 +1192,10 @@ function evalExprCpuDual(expr, env, wantAd) {
 function execBlockCpuDual(block, env, wantAd) {
   for (const st of block.statements) {
     if (st.kind === 'varDecl') {
-      env.vars.set(st.varId, evalExprCpuDual(st.init, env, wantAd));
+      env.vars.set(st.varId, cloneDual(evalExprCpuDual(st.init, env, wantAd)));
     } else if (st.kind === 'varAssign') {
       const cur = env.vars.get(st.varId), rhs = evalExprCpuDual(st.expr, env, wantAd);
-      if (st.op === '=') { env.vars.set(st.varId, rhs); continue; }
+      if (st.op === '=') { env.vars.set(st.varId, cloneDual(rhs)); continue; }
       const w = TYPE_WIDTH[st.type] ?? 1, rhsW = TYPE_WIDTH[st.expr.type] ?? 1;
       const nextV = w === 1 ? 0 : new Array(w), nextG = new Array(w);
       for (let k = 0; k < w; k++) {
@@ -1359,6 +1382,7 @@ export function compileVertexField(builderFn, opts = {}) {
   let canAnalyticalAd = !hasExplicitNormal && hasPositionOffset;
   if (canAnalyticalAd) {
     const visitedVars = new Set();
+    const adSeen = new Set();
     const exprQueue = [positionOffsetExpr];
     while (exprQueue.length > 0 && canAnalyticalAd) {
       const ex = exprQueue.pop();
@@ -1372,7 +1396,7 @@ export function compileVertexField(builderFn, opts = {}) {
           const writes = varWriters.get(n.value.varId) ?? [];
           for (const wExpr of writes) exprQueue.push(wExpr);
         }
-      });
+      }, adSeen);
     }
   }
 
@@ -1607,16 +1631,22 @@ export function compileVertexField(builderFn, opts = {}) {
     const env = buildCpuEnv(inputCtx, evalTimeOverride);
     if (!needVtxBody) return { offset: [0, 0, 0], normal: [...env.inputs.normal], jacobianOffsetRows: makeZeroGrad(3) };
     execBlockCpuDual(scope.rootBlock, env, wantAd && autoDerivedNormal && canAnalyticalAd);
-    const offRes = evalExprCpuDual(positionOffsetExpr, env, wantAd && autoDerivedNormal && canAnalyticalAd);
+    const vtxMemo = new Map();
+    const offRes = evalExprCpuDual(positionOffsetExpr, env, wantAd && autoDerivedNormal && canAnalyticalAd, vtxMemo);
     let norm;
     if (hasExplicitNormal) {
-      norm = evalExprCpuDual(vertexNormalExpr, env, false).v;
+      const nr = evalExprCpuDual(vertexNormalExpr, env, false, vtxMemo).v;
+      norm = Array.isArray(nr) ? [...nr] : nr;
     } else if (autoDerivedNormal && canAnalyticalAd && wantAd) {
       norm = cofactorNormalCpu(offRes.g, env.inputs.normal);
     } else {
       norm = [...env.inputs.normal];
     }
-    return { offset: offRes.v, normal: norm, jacobianOffsetRows: offRes.g };
+    return {
+      offset: Array.isArray(offRes.v) ? [...offRes.v] : offRes.v,
+      normal: norm,
+      jacobianOffsetRows: offRes.g.map((row) => [...row]),
+    };
   };
 
   const evalVertexCpu = (inputCtx = {}) => {
@@ -1642,9 +1672,11 @@ export function compileVertexField(builderFn, opts = {}) {
   const evalSurfaceCpu = (inputCtx = {}) => {
     const env = buildCpuEnv(inputCtx, inputCtx.time ?? 0);
     execBlockCpuDual(scope.rootBlock, env, false);
+    const surfMemo = new Map();
     const out = {};
     for (const [name, chExpr] of Object.entries(surfaceChannels)) {
-      out[name] = evalExprCpuDual(chExpr, env, false).v;
+      const v = evalExprCpuDual(chExpr, env, false, surfMemo).v;
+      out[name] = Array.isArray(v) ? [...v] : v;
     }
     return out;
   };

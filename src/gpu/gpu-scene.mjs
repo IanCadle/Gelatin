@@ -210,7 +210,7 @@ export class GpuScene extends LiveScene {
     this.groups = new Map(); this.skinned = []; this.crowdSkinGroup = null; this.lists = null; this.triangles = 0; this.opaqueInstanceCount = 0; this._nextSlot = 0; this._freeGroups = [];
     this._layoutVer = 0; this._posPlans = new WeakMap(); this._dirtyPosPlans = new Set(); this.scatterVersion = 0;
     this.texturesDirty = true; this.skinGroupsStale = false;
-    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.motionActive = false; this.hasCsrDeform = false; this.hasManyMorphs = false;
+    this.bundlesDirty = true; this.cullDirty = true; this.hasLines = false; this.hasPoints = false; this.hasOverlay = false; this.hasStencil = false; this.hasWind = false; this.hasExtFieldTextures = false; this._lightExtActive = false; this._sunVisActive = false; this.motionActive = false; this.hasCsrDeform = false; this.hasManyMorphs = false;
     this._pickMasks = null; this._pickMasksVer = 0; this._iScratch = null; this._i16Scratch = null;
     this.traits = 0;
     this.waits = new Set();
@@ -439,7 +439,8 @@ export class GpuScene extends LiveScene {
       this._fieldMod = mod;
       if (m.look.fieldGraph !== graph || this.disposed) return;
       m.fields = mod.extractFieldUniforms(graph);
-      m.extTexSpecs = mod.normalizeExtTextureSpecs(graph.textures, graph.texturesUsed, this.device.limits?.maxSampledTexturesPerShaderStage ?? 16);
+      if (graph.textures && (Array.isArray(graph.textures) ? graph.textures.length : Object.keys(graph.textures).length)) this.hasExtFieldTextures = true;
+      m.extTexSpecs = mod.resolveExtTexSpecs(this, graph, m.label);
       if (!m.fields.length && !m.extTexSpecs.length) return;
       if (m.fields.length) {
         const data = mod.packUniforms(m.fields, m.look.uniforms);
@@ -965,11 +966,20 @@ export class GpuScene extends LiveScene {
       this.hasPoints = true; const pp = this.onPointsNeeded?.(); if (pp) this.waits.add(pp);
     } else if (!depthTest) {
       g.list = 'overlay'; g.single = true;
-      if (kind === 'blend' || kind === 'wboit' || customBlend) g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`;
+      const bv = (kind === 'blend' || kind === 'wboit' || customBlend) ? (twoSided ? 'blendDS' : 'blend') : (variant === 'both' ? 'cutout' : variant);
+      const own = l.fieldGraph?.wgsl && kind !== 'water' && kind !== 'glass' ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
+      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      else if (kind === 'blend' || kind === 'wboit' || customBlend) g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`;
     } else if (kind === 'water' && !sk) { g.list = 'water'; g.pipe = key = 'w'; }
     else if (kind === 'glass') { g.list = 'glass'; g.single = true; g.back = `g${S}B${cw}`; g.pipe = `g${S}F${cw}`; }
     else if (kind === 'shadow-catcher' && !sk) { g.list = 'blend'; g.pipe = key = twoSided ? 'shCatchDS' : `shCatch${cw}`; g.shadow = null; }
-    else if (customBlend) { g.list = 'blend'; g.single = true; g.pipe = `p${S}${SHORT[twoSided ? 'blendDS' : 'blend']}${cw}`; }
+    else if (customBlend) {
+      g.list = 'blend'; g.single = true;
+      const bv = twoSided ? 'blendDS' : 'blend';
+      const own = l.fieldGraph?.wgsl ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;
+      if (own) { g.pipe = own.name(bv + cw); g.uniforms = m.uniformGroup; key = `${g.pipe}${g.uniforms ? m.slot : ''}`; }
+      else g.pipe = `p${S}${SHORT[bv]}${cw}`;
+    }
     else if (kind === 'wboit' && (this.useWboit || r.layer === 'wboit' || m.source?.layer === 'wboit' || r.obj.wboit || m.source?.wboit)) {
       g.list = 'wboit';
       const own = l.fieldGraph?.wgsl ? this.ownPipes(m, sk ? 'skinned' : 'mesh') : null;

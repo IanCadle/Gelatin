@@ -419,9 +419,11 @@ export function renderHdrPath(r, c) {
     solid.drawIndexedIndirect(sc.draw, 0); triangles += Math.round((sc.mesh.count / 3) * sc.visible);
   });
   calls += drawCustom(solid, 'postOpaque', true);
-  if (r._strands?.hasActive) calls += r._strands.encodeOpaque(solid, r, layerMask);
+  const strandAfterSky = Boolean(r._strands?.hasActive && s.msaa <= 1 && !((s.taa && s.aov === 0) || ext?.state?.taau));
+  if (r._strands?.hasActive && !strandAfterSky) calls += r._strands.encodeOpaque(solid, r, layerMask);
   const skyP = pipes.use('sky') ?? pipes.get('sky');
   if (skyP) { solid.setPipeline(skyP); solid.setBindGroup(0, bg.sky); solid.draw(3); calls++; }
+  if (strandAfterSky) calls += r._strands.encodeOpaque(solid, r, layerMask);
   calls += drawCustom(solid, 'postOpaque', false);
   solid.end();
 

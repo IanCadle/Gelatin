@@ -104,14 +104,14 @@ var anMap=vec3f(1.0,0.5,1.0);
 if(G4_KHR_EXT&&G4_ANISO&&ht&&(mf&1048576u)!=0u){let tA=slotUv(i,us,d0,d1,6u);if(uExt){anMap=textureSampleGrad(extOrmTex,texSampler,tA.uv,lu+1u,tA.gx,tA.gy).rgb;}else{anMap=textureSampleGrad(ormTex,texSampler,tA.uv,lu+1u,tA.gx,tA.gy).rgb;}}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,i.attr,i.worldRad,i.materialId,i.pickId,i.instSeed);
 let res=shadePbrSurfaceEx(pv,m,Ng,N,dx,dy,ux,uy,al,sqrt(clamp(rg*rg+gAa,0.0009,0.9604)),mt,cc,cr,ao,em,vT,vB,hasVT,anMap);
-if(isBlend){return vec4f(res.rgb,select(alpha,1.0,u_frame.modeParams.y!=0u));}
+if(isBlend){return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(alpha,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 `;
 export const PBR_FS = `${PBR_FS_CORE}@fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,false);}
 @fragment fn fs_pbr_cutout(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,false,true);}
 @fragment fn fs_pbr_blend(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalPbrCore(i,ff,true,false);}`;
-export const PBR_FS_DIRECT = `${PBR_FS_CORE}@fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,false);return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}
-@fragment fn fs_pbr_cutout_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,true);return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,u_frame.renderParams.x,u_frame.renderParams.w,(u_frame.modeParams.w>>24u)&3u),1.0);}`;
+export const PBR_FS_DIRECT = `${PBR_FS_CORE}@fragment fn fs_pbr_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,false);let ul=r.a<-0.5;return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),1.0);}
+@fragment fn fs_pbr_cutout_direct(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{let r=evalPbrCore(i,ff,false,true);let ul=r.a<-0.5;return vec4f(directTm(r.rgb,i.clip.xy,u_frame.viewport.zw,select(u_frame.renderParams.x,1.0,ul),select(u_frame.renderParams.w,0.0,ul),(u_frame.modeParams.w>>24u)&3u),1.0);}`;
 
 export const PBR_M_VS = `${V_COL}@vertex fn vs_pbr_mesh(v:VertexInCol,@builtin(instance_index)ii:u32)->MeshVsOut{let n=instances[ii];if((n.ids.z&1u)==0u){return MeshVsOut(vec4f(2.0,2.0,2.0,1.0),vec3f(0.0),vec3f(0.0,1.0,0.0),v.uv,v.attr,vec3f(0.0),0u,0u,0.0,v.vCol,v.uv1,vec4f(0.0));}let m=materials[n.ids.y];let wp=wSway(xPos(n,v.position),v.attr.z,m.windFlags.x,m.windFlags.y,f32(n.ids.w&1023u)*0.0009765625,u_frame);let lc=vec3f(-v.position.z,0.0,v.position.x);let isd=select(-2.0,0.0,(n.ids.z&4u)!=0u);var wt=vec4f(0.0);if(G4_KHR_EXT){wt=xTan(n,v.tangent);}return MeshVsOut(u_frame.viewProj*vec4f(wp,1.0),wp,xNrm(n,v.normal),v.uv,v.attr,vec3f(dot(n.m0.xyz,lc),dot(n.m1.xyz,lc),dot(n.m2.xyz,lc)),n.ids.y,n.ids.w,isd,v.vCol,v.uv1,wt);}`;
 

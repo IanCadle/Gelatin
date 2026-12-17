@@ -558,6 +558,7 @@ export interface MaterialFieldGraph {
   cpu: (inputs?: FieldEvalInputs) => MaterialSample | (Partial<MaterialSample> & Record<string, unknown>);
   uniforms: FieldUniformDesc[];
   uniformLayout: FieldUniformLayoutStd140;
+  /** True when `height` is analytically differentiable w.r.t. `pos` (only `pos` plus spatially-constant inputs/uniforms); mixed `uv`/`localPos` heights fall back to screen-space surface gradients so detail is never dropped. */
   hasAnalyticalHeightGrad: boolean;
   heightGradFn: string | null;
   extendedChannels?: string[];

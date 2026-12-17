@@ -53,18 +53,57 @@ fn viewPosAt(uv:vec2f,d:f32)->vec3f{
   let th=1.0/max(u_ssss.projParams.z,1e-4);
   return vec3f(ndc.x*u_ssss.projParams.w*th*d,ndc.y*th*d,-d);
 }
+fn orientN(c:vec3f,vC:vec3f)->vec3f{
+  let l2=dot(c,c);
+  var n=select(vec3f(0.0,0.0,1.0),c*inverseSqrt(max(l2,1e-12)),l2>1e-12);
+  if(dot(n,-vC)<0.0){n=-n;}
+  return n;
+}
 fn depthNormalAt(px:vec2i,dim:vec2f)->vec3f{
   let mx=vec2i(dim)-vec2i(1);
   let pC=clamp(px,vec2i(0),mx);
+  let pL=clamp(px-vec2i(1,0),vec2i(0),mx);
   let pR=clamp(px+vec2i(1,0),vec2i(0),mx);
+  let pU=clamp(px-vec2i(0,1),vec2i(0),mx);
   let pD=clamp(px+vec2i(0,1),vec2i(0),mx);
   let invD=vec2f(1.0)/max(dim,vec2f(1.0));
-  let vC=viewPosAt((vec2f(pC)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pC,0)));
-  let vR=viewPosAt((vec2f(pR)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pR,0)));
-  let vD=viewPosAt((vec2f(pD)+vec2f(0.5))*invD,linDepth(textureLoad(depthTex,pD,0)));
-  let c=cross(vD-vC,vR-vC);
-  let l2=dot(c,c);
-  return select(vec3f(0.0,0.0,1.0),c*inverseSqrt(max(l2,1e-12)),l2>1e-12);
+  let zC=linDepth(textureLoad(depthTex,pC,0));
+  let zL=linDepth(textureLoad(depthTex,pL,0));
+  let zR=linDepth(textureLoad(depthTex,pR,0));
+  let zU=linDepth(textureLoad(depthTex,pU,0));
+  let zD=linDepth(textureLoad(depthTex,pD,0));
+  let vC=viewPosAt((vec2f(pC)+vec2f(0.5))*invD,zC);
+  let dX=select(vC-viewPosAt((vec2f(pL)+vec2f(0.5))*invD,zL),viewPosAt((vec2f(pR)+vec2f(0.5))*invD,zR)-vC,abs(zR-zC)<abs(zL-zC));
+  let dY=select(vC-viewPosAt((vec2f(pU)+vec2f(0.5))*invD,zU),viewPosAt((vec2f(pD)+vec2f(0.5))*invD,zD)-vC,abs(zD-zC)<abs(zU-zC));
+  return orientN(cross(dY,dX),vC);
+}
+fn depthCreaseDot(px:vec2i,dim:vec2f,nRef:vec3f)->f32{
+  let mx=vec2i(dim)-vec2i(1);
+  let pC=clamp(px,vec2i(0),mx);
+  let pL=clamp(px-vec2i(1,0),vec2i(0),mx);
+  let pR=clamp(px+vec2i(1,0),vec2i(0),mx);
+  let pU=clamp(px-vec2i(0,1),vec2i(0),mx);
+  let pD=clamp(px+vec2i(0,1),vec2i(0),mx);
+  let invD=vec2f(1.0)/max(dim,vec2f(1.0));
+  let zC=linDepth(textureLoad(depthTex,pC,0));
+  let zL=linDepth(textureLoad(depthTex,pL,0));
+  let zR=linDepth(textureLoad(depthTex,pR,0));
+  let zU=linDepth(textureLoad(depthTex,pU,0));
+  let zD=linDepth(textureLoad(depthTex,pD,0));
+  let vC=viewPosAt((vec2f(pC)+vec2f(0.5))*invD,zC);
+  let dXL=vC-viewPosAt((vec2f(pL)+vec2f(0.5))*invD,zL);
+  let dXR=viewPosAt((vec2f(pR)+vec2f(0.5))*invD,zR)-vC;
+  let dYU=vC-viewPosAt((vec2f(pU)+vec2f(0.5))*invD,zU);
+  let dYD=viewPosAt((vec2f(pD)+vec2f(0.5))*invD,zD)-vC;
+  let dX=select(dXL,dXR,abs(zR-zC)<abs(zL-zC));
+  let dY=select(dYU,dYD,abs(zD-zC)<abs(zU-zC));
+  let zTol=max(zC*0.08,0.02);
+  var md=max(dot(nRef,orientN(cross(dY,dX),vC)),0.0);
+  if(textureLoad(srcTex,pL,0).a>=1.5&&abs(zL-zC)<zTol){md=min(md,max(dot(nRef,orientN(cross(dY,dXL),vC)),0.0));}
+  if(textureLoad(srcTex,pR,0).a>=1.5&&abs(zR-zC)<zTol){md=min(md,max(dot(nRef,orientN(cross(dY,dXR),vC)),0.0));}
+  if(textureLoad(srcTex,pU,0).a>=1.5&&abs(zU-zC)<zTol){md=min(md,max(dot(nRef,orientN(cross(dYU,dX),vC)),0.0));}
+  if(textureLoad(srcTex,pD,0).a>=1.5&&abs(zD-zC)<zTol){md=min(md,max(dot(nRef,orientN(cross(dYD,dX),vC)),0.0));}
+  return md;
 }
 fn decodeSsss(a:f32)->vec2f{
   if(a<1.5){return vec2f(0.0,0.0);}
@@ -89,7 +128,7 @@ fn evalJimenez(uv:vec2f)->vec4f{
   let nRaw=cross(dpdy(vp0),dpdx(vp0));
   let nLen2=dot(nRaw,nRaw);
   let hasN0=nLen2>1e-12;
-  let n0=select(vec3f(0.0,0.0,1.0),nRaw*inverseSqrt(max(nLen2,1e-12)),hasN0);
+  let n0=depthNormalAt(px0,dim);
   let c0=textureLoad(srcTex,px0,0);
   if(c0.a<1.5){return c0;}
   let dec=decodeSsss(c0.a);
@@ -109,14 +148,26 @@ fn evalJimenez(uv:vec2f)->vec4f{
       let spx=vec2i(clamp(suv*dim,vec2f(0.0),dim-vec2f(1.0)));
       let sLoad=textureLoad(srcTex,spx,0);
       if(sLoad.a>=1.5){
-        let sLin=textureSampleLevel(srcTex,ssssSmp,suv,0.0);
-        let sRgb=select(sLoad.rgb,sLin.rgb,abs(sLin.a-sLoad.a)<1.0);
         let ds=linDepth(textureLoad(depthTex,spx,0));
         let dz=abs(d0-ds);
         let bwD=exp(-dz*dz*falloff);
         let ns=depthNormalAt(spx,dim);
-        let bwN=select(1.0,smoothstep(0.15,0.85,max(dot(n0,ns),0.0)),hasN0);
-        let tw=wk*(bwD*bwN);
+        let mdS=depthCreaseDot(spx,dim,n0);
+        let bwN=select(1.0,smoothstep(0.45,0.92,mdS),hasN0);
+        let dirPx=vec2i(round(u_ssss.dirRadius.xy));
+        let fracAx=dot(suv*dim-(vec2f(spx)+vec2f(0.5)),u_ssss.dirRadius.xy);
+        let spx2=clamp(spx+select(-dirPx,dirPx,fracAx>=0.0),vec2i(0),vec2i(dim)-vec2i(1));
+        let md2=select(0.0,depthCreaseDot(spx2,dim,n0),mdS>0.90);
+        let sLin=textureSampleLevel(srcTex,ssssSmp,suv,0.0);
+        let sRgb=select(sLoad.rgb,sLin.rgb,abs(sLin.a-sLoad.a)<1.0&&mdS>0.90&&md2>0.90);
+        let vps=viewPosAt(suv,ds);
+        let pErr=max(abs(dot(vps-vp0,n0)),abs(dot(vps-vp0,ns)));
+        let bwP=exp(-pErr*pErr*(falloff*4.0));
+        let midPx=(px0+spx)/vec2i(2);
+        let dMid=linDepth(textureLoad(depthTex,midPx,0));
+        let cGap=abs(dMid-0.5*(d0+ds));
+        let bwC=exp(-cGap*cGap*(falloff*16.0));
+        let tw=wk*(bwD*bwN*bwP*bwC);
         sum+=sRgb*tw;
         wSum+=tw;
       }else{
@@ -225,8 +276,14 @@ export function injectSsssDiffWgsl(code) {
     'if(G4_COAT&&cc>0.005){let ccF=fSch(nv,vec3f(0.04)).r*cc*g4_m.x;indRd*=(1.0-ccF);g4_spAcc*=(1.0-ccF);let cb=envBrdfAB(cr,nv);let iCc=envSp(reflect(-V,N),cr,cr*cr,uE)*((0.04*cb.x+cb.y)*(1.0+0.04*(1.0/max(cb.x+cb.y,0.05)-1.0))*cc*aSo*g4_m.z);indRd+=iCc;g4_spAcc+=iCc;}',
   );
   const hasFieldSss = code.includes('fo.sss');
+  const hasDom = code.includes('fn evalLightVis(');
+  const hasLightExt = code.includes('fn evalLightExtMod(');
   const sssScaleExpr = hasFieldSss ? 'clamp(ss,0.0,4.0)' : 'select(1.0,clamp(ss,0.0,4.0),ss>0.001)';
-  const packAndBack = `let ssssEb=i.materialId*14u;var matSsss=vec2f(0.015,1.0);if(ssssEb+5u<arrayLength(&matExt)){matSsss=matExt[ssssEb+5u].zw;}let sssScale=${sssScaleExpr};let effRad=max(matSsss.x,0.0)*sssScale;let effStr=clamp(matSsss.y,0.0,1.0)*min(sssScale,1.0);var packA=1.0;if(effRad>1e-5&&effStr>1e-4){let rT=clamp(log2(clamp(effRad,0.0005,0.5)*2000.0)*0.10034333,0.0,1.0);packA=2.0+f32(u32(round(rT*62.0))*32u+clamp(u32(round(effStr*31.0)),1u,31u));}let vTh=clamp(i.attr.w,0.02,1.0);let matTh=select(1.0,max(m.optics.y,0.02),m.optics.y>0.001);let effTh=vTh*matTh;let thinMask=clamp((1.0-effTh)*1.35,0.0,1.0);if(thinMask>0.001&&effStr>1e-4){let backL=safeNormalize(sd+N*0.35,sd);let backPhase=pow(clamp(dot(V,-backL),0.0,1.0),3.0)*0.85+max(dot(-N,sd),0.0)*0.25;let sigT=select(vec3f(0.55,2.6,4.2),max(m.absorptionSss.rgb,vec3f(0.05)),dot(m.absorptionSss.rgb,m.absorptionSss.rgb)>0.001);let transRgb=exp(-sigT*max(effTh*2.5,0.05));g4_thinBack=al*(1.0-mt)*transRgb*(backPhase*thinMask*effStr*INV_PI)*(u_frame.sunColorAmb.rgb*u_frame.sunDirPower.w);}let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),packA);}`;
+  const sunDomMul = hasDom ? '*evalLightVis(-1,wpBack,-Ng)' : '';
+  const sunLexCode = hasLightExt ? 'if(G4_LIGHT_EXT){let sMb=evalLightExtMod(u_frame.modeParams.z,wpBack,sd,g4ObjMask(i.pickId),-sd);sunBackCol*=sMb.rgb*sMb.w;}' : '';
+  const locDomMul = hasDom ? 'bAt*=evalLightVis(i32(bli),wpBack,-Ng);' : '';
+  const locLexCode = hasLightExt ? 'if(G4_LIGHT_EXT){let bEm=evalLightExtMod(bli,wpBack,bL,g4ObjMask(i.pickId),blt.dirCos.xyz);bCol*=bEm.rgb;bAt*=bEm.w;}' : '';
+  const packAndBack = `let ssssEb=i.materialId*14u;var matSsss=vec2f(0.015,1.0);if(ssssEb+5u<arrayLength(&matExt)){matSsss=matExt[ssssEb+5u].zw;}let sssScale=${sssScaleExpr};let effRad=max(matSsss.x,0.0)*sssScale;let effStr=clamp(matSsss.y,0.0,1.0)*min(sssScale,1.0);var packA=1.0;if(effRad>1e-5&&effStr>1e-4){let rT=clamp(log2(clamp(effRad,0.0005,0.5)*2000.0)*0.10034333,0.0,1.0);packA=2.0+f32(u32(round(rT*62.0))*32u+clamp(u32(round(effStr*31.0)),1u,31u));}let vTh=clamp(i.attr.w,0.02,1.0);let hasThinMat=m.optics.x>0.001&&m.optics.y>0.001;let matTh=select(1.0,clamp(m.optics.y,0.02,1.0),hasThinMat);let effTh=vTh*matTh;let thinMask=select(0.0,clamp((0.95-effTh)*1.4,0.0,1.0),vTh<0.95||hasThinMat);if(thinMask>0.001&&effStr>1e-4){let wpBack=wp-Ng*max(effTh*0.02,0.004);let sigT=select(vec3f(0.55,2.6,4.2),max(m.absorptionSss.rgb,vec3f(0.05)),dot(m.absorptionSss.rgb,m.absorptionSss.rgb)>0.001);let transRgb=exp(-sigT*max(effTh*2.5,0.05));let backL=safeNormalize(sd+N*0.35,sd);let sunPh=pow(clamp(dot(V,-backL),0.0,1.0),3.0)*0.85+max(dot(-N,sd),0.0)*0.25;var sunBackVis=1.0;if(rS&&G4_SHADOW&&sunPh>0.001){sunBackVis=evSh(wpBack,-Ng,i.clip.xy,dx,dy);}sunBackVis=sunBackVis${sunDomMul};var sunBackCol=u_frame.sunColorAmb.rgb*(u_frame.sunDirPower.w*sunBackVis);${sunLexCode}var backIrr=sunBackCol*sunPh;if(G4_LAMPS){let bLim=min(tl,8u);for(var bli=0u;bli<bLim;bli=bli+1u){let blt=u_frame.lights[bli];if(blt.spotExtra.w<0.5){continue;}var bL:vec3f;var bAt=blt.colorPower.w;if(blt.spotExtra.w>1.5){bL=safeNormalize(-blt.dirCos.xyz,vec3f(0.0,1.0,0.0));}else{let bTl=blt.posRange.xyz-wpBack;let bD2=dot(bTl,bTl);let bRn=max(blt.posRange.w,0.25);let bRn2=bRn*bRn;if(bD2>=bRn2){continue;}bL=bTl*inverseSqrt(max(bD2,1e-4));let bRr=bD2/bRn2;let bWn=max(1.0-bRr*bRr,0.0);bAt=(bAt*bWn*bWn)/(bD2+max(blt.spotExtra.y*blt.spotExtra.y,0.08));if(blt.dirCos.w>-1.5){bAt*=smoothstep(blt.dirCos.w,max(blt.spotExtra.x,blt.dirCos.w+0.001),dot(-bL,safeNormalize(blt.dirCos.xyz,vec3f(0.0,-1.0,0.0))));}if(bAt<=1e-4){continue;}if(G4_LAMP_SHADOWS&&rS&&abs(blt.spotExtra.z)>0.5){bAt*=evLocSh(wpBack,-Ng,blt.spotExtra.z,blt.posRange.xyz);}}let bPh=pow(clamp(dot(V,-safeNormalize(bL+N*0.35,bL)),0.0,1.0),3.0)*0.85+max(dot(-N,bL),0.0)*0.25;if(bPh>0.001){${locDomMul}var bCol=blt.colorPower.rgb;${locLexCode}backIrr+=bCol*(bAt*bPh);}}}g4_thinBack=al*(1.0-mt)*transRgb*(thinMask*effStr*INV_PI)*backIrr;}let totOut=max(rd,vec3f(0.0));g4_spAcc=clamp(g4_spAcc,vec3f(0.0),totOut);return vec4f(max(totOut-g4_spAcc,vec3f(0.0)),packA);}`;
   out = out.replace(
     'return vec4f(max(rd,vec3f(0.0)),select(indShare,floor(indShare*15.0+0.5)*2.0+sW,u_frame.postParams.x>0.001));}',
     packAndBack,

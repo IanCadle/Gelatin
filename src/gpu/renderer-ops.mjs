@@ -831,7 +831,7 @@ export function runAddPass(r, kind, idOrDesc, opts, BLEND, shaderProblem) {
   if (entry.needsDepth) r.requestDepthResolve(true);
   problem?.then((why) => { if (why) { entry.broken = true; console.error(`[Gelatin] Custom ${kind} pass "${desc.id}" does not compile and is skipped: ${why}`); } });
   r._passes[kind].set(desc.id, entry);
-  if (kind === 'shadow') r.invalidateSunShadow();
+  if (kind === 'shadow' || (kind === 'compute' && (stage === 'preShadow' || entry.deformsShadowCasters))) r.invalidateSunShadow();
   if (kind === 'compute' && r._world) syncAutoPhase0Op(r, r._world);
   return entry;
 }
@@ -868,16 +868,26 @@ export function runUpdateScatter(w, id, packedSubArray, recordOffset = 0, warn =
 /** G5-Mat: bind or hot-swap external 2D/3D/cube `GPUTextureView`s in `@group(2)` for a `defineMaterial({ textures })` material. */
 export function runSetMaterialTextures(w, ref, viewsMap, warn = console.warn) {
   if (!w || !viewsMap || typeof viewsMap !== 'object') return false;
-  const x = typeof ref === 'string' ? w.records.byId.get(ref) ?? w.scatter.find((s) => s.id === ref) : undefined;
-  const m = x ? x.material : w.findMaterial(ref);
+  const x = w.findRecordOrSub ? w.findRecordOrSub(ref) : (typeof ref === 'string' ? w.records.byId.get(ref) ?? w.scatter.find((s) => s.id === ref) : undefined);
+  let m = x ? x.material : w.findMaterial(ref);
+  if (x?.subRecords?.length && !m?.look?.fieldGraph?.textures) {
+    const fgSubs = [...new Set(x.subRecords.map((s) => s.material).filter((sm) => sm?.look?.fieldGraph?.textures))];
+    if (fgSubs.length === 1) m = fgSubs[0];
+  }
   if (!m?.look?.fieldGraph?.textures) { warn(`setMaterialTextures("${ref}"): material has no defineMaterial({ textures }) bindings.`); return false; }
   m.extTexViews = { ...(m.extTexViews ?? {}), ...viewsMap };
   const apply = (mod) => {
     if (w.disposed) return;
-    if (!m.extTexSpecs?.length) m.extTexSpecs = mod.normalizeExtTextureSpecs(m.look.fieldGraph.textures, m.look.fieldGraph.texturesUsed, w.device.limits?.maxSampledTexturesPerShaderStage ?? 16);
+    m.extTexSpecs = mod.resolveExtTexSpecs(w, m.look.fieldGraph, m.label);
     m.uniformGroup = mod.buildFieldGroup2(w, m);
-    for (const r of w.records) if (r.material === m && r.group) { r.group.uniforms = m.uniformGroup; if (r.group.items) for (const it of r.group.items) it.uniforms = m.uniformGroup; }
-    for (const s of w.scatter) if (s.material === m) s.uniformGroup = m.uniformGroup;
+    for (const u of w.wearers(m)) {
+      if (u.isScatter) u.uniformGroup = m.uniformGroup;
+      else if (u.group) {
+        u.group.uniforms = m.uniformGroup;
+        if (u.group.items) for (const it of u.group.items) if (it.pipe === u.group.pipe) it.uniforms = m.uniformGroup;
+      }
+    }
+    w.listsDirty = true;
     w.bundlesDirty = true;
   };
   if (w._fieldMod) apply(w._fieldMod);
@@ -1771,7 +1781,10 @@ export async function runExtOp(r, name, arg) {
           ? arg.items.length > 0
           : Boolean(arg && !(typeof arg === 'object' && arg.enabled === false))));
     if (active) r._live.ext.set(name, arg);
-    else r._live.ext.delete(name);
+    else {
+      r._live.ext.delete(name);
+      if (name !== 'cameraExposure' && !r._ext && !r._extLoading) return null;
+    }
   }
   r._extLoading ??= import('./phase3-ext.mjs').then(({ Phase3Extension }) => {
     if (r.disposed) return null;
@@ -2692,12 +2705,38 @@ export function getGroup3BgOp(r, lightExtBit) {
   return bg.lxDomVis;
 }
 
+export function syncFieldExtGroupsOp(r) {
+  const w = r?._world, pipes = r?._pipes;
+  if (!w || !pipes || !w.hasExtFieldTextures) return false;
+  const lx = Boolean((pipes.traits >= 0 && (pipes.traits & traitBits({ LIGHT_EXT: true }))) || r._lightCookies?.active);
+  const sv = Boolean(pipes._sunVisActive);
+  if (w._lightExtActive === lx && w._sunVisActive === sv) return false;
+  w._lightExtActive = lx;
+  w._sunVisActive = sv;
+  pipes.evictFieldExtPipelines();
+  const apply = (mod) => {
+    if (w.disposed) return;
+    for (const m of w.bySource.values()) {
+      if (!m?.look?.fieldGraph?.textures) continue;
+      m.extTexSpecs = mod.resolveExtTexSpecs(w, m.look.fieldGraph, m.label);
+      m.uniformGroup = mod.buildFieldGroup2(w, m);
+    }
+    for (const s of w.scatter) if (s.material?.look?.fieldGraph?.textures) s.uniformGroup = s.material.uniformGroup;
+    w.regroup((y) => Boolean(y.material?.look?.fieldGraph?.textures));
+    r._invalidateBundles();
+  };
+  if (w._fieldMod) { apply(w._fieldMod); w.sync(); }
+  else w.waits.add(import('./extra-shaders.mjs').then((mod) => { w._fieldMod = mod; apply(mod); }));
+  return true;
+}
+
 async function syncSunVisStateOp(r) {
   const wantDom = Boolean(r._strands && !r._strands.disposed && r._strands.hasDomCasters);
   if (!r._pipes || Boolean(r._pipes._sunVisActive) === wantDom) return;
   if (wantDom) ensureDomLayoutsOp(r);
   r._pipes.setSunVisActive(wantDom);
   if (r._bg) r._bg.domVis = r._bg.lxDomVis = null;
+  syncFieldExtGroupsOp(r);
   r._invalidateBundles();
   if (r._world?.lists) {
     const active = r._activeTrimPipes(true);
@@ -2716,7 +2755,7 @@ async function ensureStrandsSystemOp(r, opts = {}) {
     if (r.disposed || r.deviceLost || r.device !== d || !r._pipes) return null;
     r._strandsMod = mod;
     r._pipes.setSunVisInjector(mod.injectSunVisWgsl);
-    r._strands = r._registerCache(new mod.StrandSystem(d, r._pipes.layouts, opts));
+    r._strands = new mod.StrandSystem(d, r._pipes.layouts, opts);
     return r._strands;
   }, (e) => { r._strandsLoading = null; r._reportWarning('strands-load-failed', e?.message ?? String(e), e); throw e; });
   return r._strandsLoading;
@@ -2896,7 +2935,7 @@ export async function bootRendererOp(r, loadHdrFrame, textureSlots) {
   r._destroyCaches();
   r._liveTex?.destroy?.(); r._liveTex = null;
   r._planarMirrors?.destroy?.(); r._planarMirrors = null;
-  r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
+  r._strands?.destroy?.(); r._strands = r._strandsLoading = null; r._freeTargets(); r._inFlight = 0; r._fullWarmed = false; r._scValid = r._lcValid = false; r._localShadowCache.length = 0;
   r._sunShadowDirty = r._sunShadowInvalid = true; r._staticSunCount = 0; r._lastShadowVer = -1;
   await r._openDevice();
   r._stillWanted();
@@ -2949,7 +2988,7 @@ export function freeRendererOp(r, destroyAll) {
   r._destroyCaches();
   r._liveTex?.destroy?.(); r._liveTex = null;
   r._planarMirrors?.destroy?.(); r._planarMirrors = null;
-  r._strands = r._strandsLoading = null;
+  r._strands?.destroy?.(); r._strands = r._strandsLoading = null;
   r._world?.dispose(); r._textures?.dispose(); r._freeTargets();
   destroyAll([
     r.pbrBaker, r._hdri, r._hdriFallback, r._oceanIfft, r._shoreMap, r._oceanFallback, r._sunShadow, r._localShadow, r._frameBuffer, r._cascadeBuffer, r._blurBuffer, r._bloomBuffer,
@@ -3176,4 +3215,96 @@ export function unregisterVisBufferProviderOp(r, id) {
   if (!p) return;
   r._visProviders.delete(id);
   try { (p.dispose ?? p.destroy)?.(); } catch { /* provider gone */ }
+}
+
+/** Cold renderer helpers offloaded from eager renderer.mjs for `/gpu` Brotli budget headroom. */
+export function activeTrimPipesOp(r, forceHdr, pbrBaseRe, directScatterRe) {
+  const l = r._world?.lists, p = r._pipes;
+  if (!l || !p) return [];
+  const dr = !forceHdr && r._canUseDirectPath(l, r._working('render'), {}, null), o = [dr ? 'skyDirect' : 'sky'];
+  const add = (k) => { if (k && p.isTrimmable(k)) o.push(k); };
+  for (const it of l.main) add(dr && pbrBaseRe.test(it.pipe) ? `${it.pipe}Direct` : it.pipe);
+  for (const sc of r._world.scatter) add(dr && directScatterRe.test(sc.pipe) ? `${sc.pipe}Direct` : sc.pipe);
+  for (const g of l.glass) { add(g.back); add(g.pipe); }
+  return [...new Set(o)];
+}
+
+export function setAOVModeOp(r, mode, aovNameFn, aovModes) {
+  const name = aovNameFn(mode);
+  if (name) {
+    const next = aovModes[name];
+    r._settings.aov = next;
+    const wantMv = next === aovModes.motion;
+    if (wantMv !== Boolean(r._aovNeedsMotion)) {
+      r._aovNeedsMotion = wantMv;
+      r.requestMotionVectors(wantMv);
+    }
+    if (r._pipes && r._world) r._pipes.traits = (r._world.traits = r._computeSceneTraits(r._world));
+    r._invalidateBundles();
+    if (next !== 0) r._ensureOptionalTargets(true);
+  }
+  return Boolean(name);
+}
+
+export function ensureOptionalTargetsOp(r, needHdr, needSeeThrough, needTransDepth, hdrFrameMod) {
+  if (!r._pipes || r.deviceLost || r.disposed || !r._halves) return false;
+  const rt = r._rt, s = r._settings, w = r.width, h = r.height, msaa = s.msaa;
+  const DRAW = GPUTextureUsage.RENDER_ATTACHMENT, READ = GPUTextureUsage.TEXTURE_BINDING, SRC = GPUTextureUsage.COPY_SRC, DST = GPUTextureUsage.COPY_DST;
+  const wantHdr = needHdr || needSeeThrough || r._wantHdr(r._world != null || r.opts.environment != null);
+  let added = false;
+
+  if (!rt.d) {
+    r._target('d', w, h, r._depthFormat, DRAW | READ | (msaa === 1 && !r._stencilActive ? SRC : 0), msaa);
+    rt.dDepthV = r._stencilActive ? rt.d.createView({ aspect: 'depth-only' }) : rt.dv;
+    rt.dStencilV = r._stencilActive ? rt.d.createView({ aspect: 'stencil-only' }) : null;
+    added = true;
+  }
+  if (wantHdr) {
+    const hadH = Boolean(rt.h);
+    if (hdrFrameMod) {
+      added ||= hdrFrameMod.ensureHdrTargets(r, needTransDepth);
+      if (!hadH && rt.h) r._kickHdr(needSeeThrough, needTransDepth, true);
+    } else {
+      r._kickHdr(needSeeThrough, needTransDepth, true);
+    }
+    if (rt.h && rt.sm && r._pipes?.described?.comp) { rt.sm.destroy(); rt.sm = rt.smv = null; }
+  } else if (msaa > 1 && !rt.sm) {
+    r._target('sm', w, h, r.swapFormat, DRAW, msaa);
+    added = true;
+  }
+  if (r._depthRequests > 0 && msaa > 1 && !rt.od) {
+    r._target('od', w, h, 'depth32float', DRAW | READ | SRC | DST);
+    if (!r._pipes.described.dRes) r._pipes.start(['dRes']);
+    added = true;
+  }
+  if (added) { r._writePost(); r._bind(); }
+  return added;
+}
+
+export function resizeOp(r, width, height) {
+  const most = r.device?.limits?.maxTextureDimension2D ?? 8192, [w, h] = [width, height].map((v) => clamp(Math.floor(v) || 1, 1, most));
+  if (Math.max(width, height) > most) warnOnce(`A picture of ${width} x ${height} pixels is more than this graphics card can draw; ${w} x ${h} is used.`);
+  if (w === r.width && h === r.height && r._rt.d) return;
+  r.width = w; r.height = h;
+  if (r.canvas) { if (r.canvas.width !== w) r.canvas.width = w; if (r.canvas.height !== h) r.canvas.height = h; }
+  if (!r._pipes || r.deviceLost || r.disposed) return;
+  r._freeTargets();
+  r._invalidateBundles();
+  r._halves = [1, 2, 3].map((k) => [Math.max(1, w >> k), Math.max(1, h >> k)]);
+  r._taaReset = true; r._hasDepth = false; r.invalidateSunShadow();
+  r._ensureOptionalTargets();
+  r._ext?.resize?.(w, h);
+  r._selectionPass?.resize?.(w, h);
+  r._writePost(); r._bind();
+}
+
+export function dropPassOp(r, kind, id, freePass) {
+  const entry = r._passes[kind].get(id);
+  if (entry) {
+    r._passes[kind].delete(id);
+    if (entry.needsVelocity) r.requestMotionVectors(false);
+    if (entry.needsDepth) r.requestDepthResolve(false);
+    freePass(entry);
+    if (kind === 'shadow' || (kind === 'compute' && (entry.stage === 'preShadow' || entry.deformsShadowCasters))) r.invalidateSunShadow();
+  }
 }

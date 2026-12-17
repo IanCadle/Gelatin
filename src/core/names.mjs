@@ -14,6 +14,7 @@ export const R1_FEATURES = /* @__PURE__ */ Object.freeze([
 ]);
 const GPU_LIMITS = /* @__PURE__ */ Object.freeze([
   ['maxTextureArrayLayers', 256, 2048],
+  ['maxSampledTexturesPerShaderStage', 16, 32],
   ['maxStorageBufferBindingSize', 134217728, 1073741824], ['maxBufferSize', 268435456, 2147483648],
 ]);
 
