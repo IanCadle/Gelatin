@@ -8,7 +8,7 @@
   "homepage": "https://gelatin.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/IanCadle/Gelatin.git"
+    "url": "git+https://github.com/IanCadle/Gelatin.git"
   },
   "bugs": {
     "url": "https://github.com/IanCadle/Gelatin/issues"
