@@ -197,7 +197,11 @@ struct MrtOut { ${fields.join(', ')} };
   let alpha = beauty.a;
   let nearP = u_frame.camRightNear.w;
   let farP = u_frame.camUpFar.w;
-  let linDepth = (nearP * farP) / max(nearP + i.clip.z * (farP - nearP), 1e-6);
+  let wRow = vec3f(u_frame.viewProj[0].w, u_frame.viewProj[1].w, u_frame.viewProj[2].w);
+  let isOrtho = dot(wRow, wRow) < 1e-8;
+  let perspDepth = (nearP * farP) / max(nearP + i.clip.z * (farP - nearP), 1e-6);
+  let orthoDepth = mix(farP, nearP, i.clip.z);
+  let linDepth = select(perspDepth, orthoDepth, isOrtho);
   var out: MrtOut;
   ${assigns.join('\n  ')}
   return out;

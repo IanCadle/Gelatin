@@ -118,7 +118,7 @@ export function testSphereHzbCpu(hzb, vp, near, center, radius) {
     lv.data[ay * lv.w + ax], lv.data[ay * lv.w + bx],
     lv.data[by * lv.w + ax], lv.data[by * lv.w + bx],
   );
-  return { occluded: nearZ < occMin - 1e-4, mip, nearZ, occMin };
+  return { occluded: nearZ < occMin * 0.999 - 1e-7, mip, nearZ, occMin };
 }
 
 // 2-Pass `var<workgroup>` Conservative Reversed-Z Min-Depth HZB Pyramid Builder (4 mips/dispatch, <= 4 r32float storage tex, 1 KB workgroup mem)
@@ -210,7 +210,7 @@ fn isInstHiZOccluded(c:vec3f,r:f32)->bool{
   let a=clamp(vec2i(floor(mn*mf)),vec2i(0),md);
   let b=clamp(vec2i(floor(mx*mf)),vec2i(0),md);
   let occMin=min(min(textureLoad(hiZTex,a,mI).x,textureLoad(hiZTex,vec2i(b.x,a.y),mI).x),min(textureLoad(hiZTex,vec2i(a.x,b.y),mI).x,textureLoad(hiZTex,b,mI).x));
-  return nearZ<occMin-1e-4;
+  return nearZ<occMin*0.999-1e-7;
 }
 @compute @workgroup_size(64,1,1)fn cs_cull_instances(@builtin(global_invocation_id)g:vec3u){
   let idx=g.x;if(idx>=u.params.x){return;}

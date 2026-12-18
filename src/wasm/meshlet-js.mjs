@@ -1032,20 +1032,24 @@ export function buildMeshletDagJs(positions, normalsIn, uvsIn, indices, opts = {
     for (const grp of parts) {
       const gid = groupsMeta.length;
       const gTris = [], gSpheres = [];
-      let minChildErr = Infinity, maxChildErr = 0;
+      let minChildErr = Infinity, maxChildErr = 0, hasSharedSeam = false;
       for (const ci of grp) {
         const c = allClusters[ci];
         gTris.push(...c.tris);
         gSpheres.push(c.selfSphere);
         if (c.selfError < minChildErr) minChildErr = c.selfError;
         if (c.selfError > maxChildErr) maxChildErr = c.selfError;
+        if (!hasSharedSeam) {
+          for (const v of c.uniqueVerts) { if (globalLocked[v]) { hasSharedSeam = true; break; } }
+        }
       }
       if (!Number.isFinite(minChildErr)) minChildErr = 0;
       const gSphere = mergeSpheres(gSpheres);
       const { tris: simpTris, error: qemErr } = simplifyGroupJs(positions, normals, uvs, gTris, globalLocked, attrWeight, relaxOpen, creaseState, targetReduction);
       if (simpTris.length < gTris.length) levelReduced = true;
       const parentErr = Math.max(maxChildErr + extent * 1e-5, Math.hypot(maxChildErr, qemErr));
-      const madeProgress = simpTris.length >= 2 && (simpTris.length * 10 <= gTris.length * 9 || (parts.length > 1 && lodLevel < 13) || (parts.length === 1 && simpTris.length < gTris.length));
+      const madeProgress = (simpTris.length >= 2 && simpTris.length < gTris.length && (simpTris.length * 10 <= gTris.length * 9 || parts.length === 1))
+        || (hasSharedSeam && parts.length > 1 && lodLevel < 13);
       if (!madeProgress) {
         for (const ci of grp) {
           allClusters[ci].groupId = gid;

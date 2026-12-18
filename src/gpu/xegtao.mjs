@@ -608,7 +608,9 @@ export class XeGtaoPass {
     this.device.queue.writeBuffer(this.uniBuf, 0, this.uniData);
 
     // 1. Build 5-level linear depth + HDR color MIP pyramid.
-    const pfPass = encoder.beginComputePass();
+    const tsW = inputs.tsWrites;
+    const pfTs = this.aoOnly ? tsW?.prefilter : (tsW?.main ?? tsW?.prefilter);
+    const pfPass = encoder.beginComputePass(pfTs ? { label: 'xegtao-prefilter', ...pfTs } : undefined);
     pfPass.setPipeline(this.pPf0);
     pfPass.setBindGroup(0, this.device.createBindGroup({
       layout: this.bglPf0,
@@ -641,6 +643,7 @@ export class XeGtaoPass {
       pfPass.end();
       // 2a. AO-only fragment pass targeting r8unorm RENDER_ATTACHMENT.
       const rp1 = encoder.beginRenderPass({
+        ...(tsW?.main ? { label: 'xegtao-main', ...tsW.main } : {}),
         colorAttachments: [{ view: this.rawView, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
       });
       rp1.setPipeline(this.pMainFs);
@@ -657,6 +660,7 @@ export class XeGtaoPass {
 
       // 3a. Bilateral denoise + upsample fragment pass targeting r8unorm RENDER_ATTACHMENT.
       const rp2 = encoder.beginRenderPass({
+        ...(tsW?.denoise ? { label: 'xegtao-denoise', ...tsW.denoise } : {}),
         colorAttachments: [{ view: this.outputView, clearValue: { r: 1, g: 1, b: 1, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
       });
       rp2.setPipeline(this.pDnFs);

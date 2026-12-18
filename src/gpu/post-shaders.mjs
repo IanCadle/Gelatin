@@ -105,9 +105,11 @@ for(var s=1u;s<=8u;s++){
   let hc=u_frame.viewProj*vec4f(p,1.0);if(hc.w<=1e-5){break;}
   let suv=vec2f((hc.x/hc.w)*0.5+0.5,0.5-(hc.y/hc.w)*0.5);
   if(suv.x<=0.002||suv.x>=0.998||suv.y<=0.002||suv.y>=0.998){break;}
-  let ds=textureLoad(dT,clamp(vec2i(suv*vp),vec2i(0),mx),0);
+  let sp=clamp(vec2i(suv*vp),vec2i(0),mx);
+  if(sp.x==fp.x&&sp.y==fp.y){continue;}
+  let ds=textureLoad(dT,sp,0);
   if(ds>1e-6){let rz=rzLin(hc.z/hc.w,np,fpl);let gz=rzLin(ds,np,fpl);let df=rz-gz;
-  if(df>0.006&&df<max(0.08,z0*0.018)){return 0.15;}}
+  if(df>max(0.006,z0*0.0025)&&df<max(0.08,z0*0.018)){return 0.15;}}
 }
 return 1.0;}`;
 

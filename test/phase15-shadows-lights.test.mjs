@@ -490,7 +490,11 @@ test('Round-3 blowouts: lean cold WGSL, direct-swapchain VisBuffer (#102), direc
   assert.equal(Boolean(rS._rt.h), false, 'P-12 direct-swapchain scatter skips HDR rt.h even with vignette:0.1');
   assert.ok(rS._pipes.small.has(rS._pipes._key('pScDDirect', rS._world.traits)), 'pScDDirect compiled on direct scatter boot');
   for (let f = 0; f < 10; f++) rS.render(CAMERA, f / 60, { force: true });
-  assert.equal(rS.isSunShadowDirty(), false, 'static sun shadows settle cleanly even when scatter grass windSpeed > 0');
+  assert.equal(rS.isSunShadowDirty(), true, 'C1.11: swaying wind scatter keeps sun shadows live while time advances');
+  rS.setEnvironment({ shadowAutoUpdate: false });
+  rS.render(CAMERA, 11 / 60, { force: true });
+  rS.render(CAMERA, 12 / 60, { force: true });
+  assert.equal(rS.isSunShadowDirty(), false, 'shadowAutoUpdate:false freezes static sun shadows cleanly even when windSpeed > 0');
   rS.dispose();
 
   // 5. P-23 single-function GpuScene.move + Float64Array center + in-place shadowBox expansion + updateTransformXYZ / updatePositions

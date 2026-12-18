@@ -22,7 +22,7 @@ export function hasPrimitiveIndexFeature(device, renderer = null) {
   return feats.has('primitive-index') || feats.has('chromium-experimental-primitive-id');
 }
 
-export const isVisBufferMaterialEligible = (l) => !l || typeof l !== 'object' || !(l.wireframe || l.stencil || l.polygonOffset || l.billboard || l.depthTest === false || l.colorWrite === false || (l.blending && l.blending !== 'normal') || l.blend || l.clipPlanes?.length);
+export const isVisBufferMaterialEligible = (l) => !l || typeof l !== 'object' || !(l.wireframe || l.stencil || l.polygonOffset || l.billboard || l.depthTest === false || l.colorWrite === false || (l.alphaCutoff ?? 0) > 0.001 || (l.blending && l.blending !== 'normal') || l.blend || l.clipPlanes?.length);
 const okSceneDepth = (t) => (t.msaa ?? 1) <= 1 && (t.depthFormat ?? 'depth32float') === 'depth32float' && Boolean(t.depthView);
 
 /**

@@ -359,13 +359,15 @@ var hasVT=false;var vT=vec3f(1.0,0.0,0.0);var vB=vec3f(0.0,0.0,1.0);var wtF=vec4
 if(dot(i.worldTan.xyz,i.worldTan.xyz)>0.25){hasVT=true;vT=safeNormalize(i.worldTan.xyz-n0*dot(i.worldTan.xyz,n0),vec3f(1.0,0.0,0.0))*fs;vB=cross(n0,vT)*select(1.0,-1.0,i.worldTan.w<0.0);wtF=vec4f(vT,select(1.0,-1.0,i.worldTan.w<0.0));}
 ${fiDecl}
 ${uniSetup}
+let mf=u32(round(max(mt.windFlags.w,0.0)));let cfOp=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};
+if(!isBlend){let cfA=cfOp*i.vCol.a;if((xF&2u)!=0u){let hA=fract(52.982919*fract(dot(i.clip.xy,vec2f(0.06711056,0.00583715))+f32(u_frame.modeParams.w&63u)*0.618034));if(cfA<max(hA,0.01)){discard;}}else if(mt.optics.w>0.001&&cfA<mt.optics.w){discard;}}
 var N=Ng;${tbnDecl}${nrmCode}${bumpCode}
 ${hNo ? 'N=safeNormalize(N+fo.normalOffset,Ng);' : ''}
 let ao=clamp(mix(1.0,clamp(i.attr.y,0.05,1.0),clamp(mt.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);
 ${matMods.join('')}${ccNrmCode}
 let pv=PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${hTh ? 'vec4f(i.attr.xyz,clamp(fo.thickness,0.0,1.0))' : 'i.attr'},i.worldRad,i.materialId,i.pickId,i.instSeed);
 let rg0=clamp(fo.roughness,0.03,0.98);let cr0=${hCcr ? 'clamp(fo.clearcoatRoughness,0.02,0.95)' : 'clamp(mt.metalClearcoat.z,0.02,0.95)'};let res=${needTan || hShC || hShR ? 'shadePbrSurfaceEx' : 'shadePbrSurface'}(pv,mt,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0))*i.vCol.rgb,sqrt(clamp(rg0*rg0+gAa,0.0009,0.9604)),clamp(fo.metallic,0.0,1.0),${hCo ? 'clamp(fo.clearcoat,0.0,1.0)' : 'mt.metalClearcoat.y'},sqrt(clamp(cr0*cr0+gAa,0.0004,0.9025)),ao,${hEm ? 'max(fo.emissive,vec3f(0.0))*mt.emissiveStrength.w' : '(mt.emissiveStrength.rgb*mt.emissiveStrength.w)'}${needTan || hShC || hShR ? ',vT,vB,hasVT,vec3f(1.0,0.5,1.0)' : ''});
-if(isBlend){let mf=u32(round(max(mt.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u)${hOp ? '*clamp(fo.opacity,0.0,1.0)' : ''};return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(op*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
+if(isBlend){return vec4f(select(res.rgb,res.rgb/max(u_frame.renderParams.x,0.05),res.a<-0.5),select(cfOp*i.vCol.a,1.0,u_frame.modeParams.y!=0u));}
 return res;}
 struct WboitOut{@location(0)accum:vec4f,@location(1)reveal:vec4f};
 @fragment fn fs_pbr(i:MeshVsOut,@builtin(front_facing)ff:bool)->@location(0)vec4f{return evalCfCore(i,ff,false);}

@@ -246,14 +246,14 @@ const SHARED_WGSL = `struct MD{b:vec4f,pb:vec4f,cn:vec4f,er:vec2f,vo:u32,to:u32,
 
 const CULL_HDR = `override G4_STATS:bool=false;${SHARED_WGSL}struct MCU{pl:array<vec4f,6>,cam:vec4f,cp:vec4f,cnt:vec4u,ex:vec4u,pvp:mat4x4f,hz:vec4f};struct MIS{vc:atomic<u32>,ic:atomic<u32>,fv:u32,fi:u32,vc2:atomic<u32>,ic2:atomic<u32>,fv2:u32,fi2:u32,oc:atomic<u32>,pad0:u32,p1:u32,p2:u32,st:array<atomic<u32>,12>};@group(0)@binding(0)var<uniform>uc:MCU;fn mF(c:vec3f,r:f32)->bool{if((uc.cnt.w&1u)!=0u){for(var p=0u;p<6u;p++){let q=uc.pl[p];if(dot(q.xyz,c)+q.w<-r){return true;}}}return false;}fn mPE(e:f32,c:vec3f,r:f32,es:f32,isO:bool)->f32{if(e>=5e8){return 1e30;}return(e*es/select(max(length(c-uc.cam.xyz)+r,0.05),1.0,isO))*uc.cam.w;}`;
 
-const HIZ_TEST_WGSL = `fn isHiZOccluded(c:vec3f,r:f32)->bool{if(uc.hz.w<0.5){return false;}let vp=uc.pvp;let cc=vp*vec4f(c,1.0);let wR=vec3f(vp[0].w,vp[1].w,vp[2].w);let isO=dot(wR,wR)<1e-8;if(!isO&&cc.w-r<=max(uc.cp.w,0.05)*1.15){return false;}let fw=select(mN(wR,vec3f(0.0,0.0,-1.0)),-mN(vec3f(vp[0].z,vp[1].z,vp[2].z),vec3f(0.0,0.0,1.0)),isO);let nc=vp*vec4f(c-fw*r,1.0);if(nc.w<=1e-4||nc.z/nc.w>=1.0){return false;}let nz=nc.z/nc.w;let rx=mN(cross(fw,select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(fw.y)>0.95)),vec3f(1.0,0.0,0.0));let dR=vp*vec4f(rx*r,0.0);let dU=vp*vec4f(cross(rx,fw)*r,0.0);let dF=vp*vec4f(fw*r,0.0);var mn=vec2f(2.0);var mx=vec2f(-1.0);for(var i=0u;i<8u;i++){let p=cc+dR*select(-1.0,1.0,(i&1u)!=0u)+dU*select(-1.0,1.0,(i&2u)!=0u)+dF*select(-1.0,1.0,(i&4u)!=0u);if(p.w<=1e-4){return false;}let nd=p.xy/p.w;let u=vec2f(nd.x*0.5+0.5,0.5-nd.y*0.5);mn=min(mn,u);mx=max(mx,u);}if(mx.x<=0.0||mn.x>=1.0||mx.y<=0.0||mn.y>=1.0){return false;}mn=clamp(mn,vec2f(0.0),vec2f(0.999999));mx=clamp(mx,vec2f(0.0),vec2f(0.999999));let hw=uc.hz.x;let hh=uc.hz.y;let mU=u32(clamp(ceil(log2(max(max((mx.x-mn.x)*hw,(mx.y-mn.y)*hh)*1.001,1.0))),0.0,uc.hz.z));let mI=i32(mU);let mw=max(1,i32(hw)>>mU);let mh=max(1,i32(hh)>>mU);let md=vec2i(mw,mh)-vec2i(1);let mf=vec2f(f32(mw),f32(mh));let a=clamp(vec2i(floor(mn*mf)),vec2i(),md);let b=clamp(vec2i(floor(mx*mf)),vec2i(),md);return nz<min(min(textureLoad(hz,a,mI).x,textureLoad(hz,vec2i(b.x,a.y),mI).x),min(textureLoad(hz,vec2i(a.x,b.y),mI).x,textureLoad(hz,b,mI).x))-1e-4;}`;
+const HIZ_TEST_WGSL = `fn isHiZOccluded(c:vec3f,r:f32)->bool{if(uc.hz.w<0.5){return false;}let vp=uc.pvp;let cc=vp*vec4f(c,1.0);let wR=vec3f(vp[0].w,vp[1].w,vp[2].w);let isO=dot(wR,wR)<1e-8;if(!isO&&cc.w-r<=max(uc.cp.w,0.05)*1.15){return false;}let fw=select(mN(wR,vec3f(0.0,0.0,-1.0)),-mN(vec3f(vp[0].z,vp[1].z,vp[2].z),vec3f(0.0,0.0,1.0)),isO);let nc=vp*vec4f(c-fw*r,1.0);if(nc.w<=1e-4||nc.z/nc.w>=1.0){return false;}let nz=nc.z/nc.w;let rx=mN(cross(fw,select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(fw.y)>0.95)),vec3f(1.0,0.0,0.0));let dR=vp*vec4f(rx*r,0.0);let dU=vp*vec4f(cross(rx,fw)*r,0.0);let dF=vp*vec4f(fw*r,0.0);var mn=vec2f(2.0);var mx=vec2f(-1.0);for(var i=0u;i<8u;i++){let p=cc+dR*select(-1.0,1.0,(i&1u)!=0u)+dU*select(-1.0,1.0,(i&2u)!=0u)+dF*select(-1.0,1.0,(i&4u)!=0u);if(p.w<=1e-4){return false;}let nd=p.xy/p.w;let u=vec2f(nd.x*0.5+0.5,0.5-nd.y*0.5);mn=min(mn,u);mx=max(mx,u);}if(mx.x<=0.0||mn.x>=1.0||mx.y<=0.0||mn.y>=1.0){return false;}mn=clamp(mn,vec2f(0.0),vec2f(0.999999));mx=clamp(mx,vec2f(0.0),vec2f(0.999999));let hw=uc.hz.x;let hh=uc.hz.y;let mU=u32(clamp(ceil(log2(max(max((mx.x-mn.x)*hw,(mx.y-mn.y)*hh)*1.001,1.0))),0.0,uc.hz.z));let mI=i32(mU);let mw=max(1,i32(hw)>>mU);let mh=max(1,i32(hh)>>mU);let md=vec2i(mw,mh)-vec2i(1);let mf=vec2f(f32(mw),f32(mh));let a=clamp(vec2i(floor(mn*mf)),vec2i(),md);let b=clamp(vec2i(floor(mx*mf)),vec2i(),md);let hm=min(min(textureLoad(hz,a,mI).x,textureLoad(hz,vec2i(b.x,a.y),mI).x),min(textureLoad(hz,vec2i(a.x,b.y),mI).x,textureLoad(hz,b,mI).x));return nz<hm*0.999-1e-7;}`;
 
 // Legacy single-mip Hi-Z & two-stage cull shaders (exported for compat/tests; @__PURE__ so tree-shaken from @gelatin/engine/meshlet)
 const HIZ_HDR = `struct HZ{sw:u32,sh:u32,dw:u32,dh:u32};@group(0)@binding(0)var<uniform>u:HZ;@group(0)@binding(2)var dst:texture_storage_2d<r32float,write>;`;
 export const HIZ_COPY_WGSL = /* @__PURE__ */ (() => `${HIZ_HDR}@group(0)@binding(1)var src:texture_depth_2d;@compute @workgroup_size(8,8,1)fn cs_hiz_copy(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.dw||g.y>=u.dh){return;}let dw=max(u.dw,1u);let dh=max(u.dh,1u);let x0=(g.x*u.sw)/dw;let x1=min(max(x0+1u,((g.x+1u)*u.sw+dw-1u)/dw),u.sw);let y0=(g.y*u.sh)/dh;let y1=min(max(y0+1u,((g.y+1u)*u.sh+dh-1u)/dh),u.sh);var d=1.0;for(var y=y0;y<y1;y++){for(var x=x0;x<x1;x++){d=min(d,textureLoad(src,vec2i(i32(x),i32(y)),0));}}textureStore(dst,vec2i(g.xy),vec4f(d,0.0,0.0,1.0));}`)();
 export const HIZ_DOWN_WGSL = /* @__PURE__ */ (() => `${HIZ_HDR}@group(0)@binding(1)var src:texture_2d<f32>;@compute @workgroup_size(8,8,1)fn cs_hiz_down(@builtin(global_invocation_id)g:vec3u){if(g.x>=u.dw||g.y>=u.dh){return;}let b=vec2i(g.xy)*2;let m=vec2i(max(i32(u.sw)-1,0),max(i32(u.sh)-1,0));textureStore(dst,vec2i(g.xy),vec4f(min(min(textureLoad(src,min(b,m),0).x,textureLoad(src,min(b+vec2i(1,0),m),0).x),min(textureLoad(src,min(b+vec2i(0,1),m),0).x,textureLoad(src,min(b+vec2i(1,1),m),0).x)),0.0,0.0,1.0));}`)();
 
-export const MESHLET_BVH_CULL_WGSL = `${CULL_HDR}${gB(0, ['var<storage,read>ins:array<MI>', 'var<storage,read>ais:array<AI>', 'var<storage,read>bN:array<BN>', 'var<storage,read>ms:array<MD>', 'var<storage,read_write>vl:array<vec2u>', 'var<storage,read_write>oQ:array<vec2u>', 'var<storage,read_write>da:MIS', 'var<storage,read_write>pV:array<atomic<u32>>', 'var hz:texture_2d<f32>'], 1)}${HIZ_TEST_WGSL}var<workgroup>ws:array<u32,1024>;var<workgroup>wn:array<u32,512>;var<workgroup>wh:u32;var<workgroup>wx:u32;var<workgroup>wnh:atomic<u32>;var<workgroup>wvc:atomic<u32>;var<workgroup>wvb:u32;var<workgroup>wvo:u32;var<workgroup>wv:array<vec2u,128>;var<workgroup>woc:atomic<u32>;var<workgroup>wob:u32;var<workgroup>woo:u32;var<workgroup>wo:array<vec2u,64>;var<workgroup>wgMaxT:atomic<u32>;var<workgroup>wst:array<atomic<u32>,12>;var<workgroup>wtx:u32;var<workgroup>wty:u32;fn aS(k:u32,v:u32){if(G4_STATS){atomicAdd(&wst[k],v);}}fn fS(l:u32){if(G4_STATS&&l<11u){let s=atomicLoad(&wst[l]);if(s>0u){atomicAdd(&da.st[l],s);}}}fn iW(l:u32){if(l==0u){wh=0u;wx=0u;wvo=0u;woo=0u;atomicStore(&wnh,0u);atomicStore(&wvc,0u);atomicStore(&woc,0u);atomicStore(&wgMaxT,0u);}if(G4_STATS&&l<11u){atomicStore(&wst[l],0u);}workgroupBarrier();}fn vB(i:u32,m:u32,n:u32)->vec2u{let b=i*1024u+(m&1023u);return vec2u((b>>5u)%max(n,1u),1u<<(b&31u));}fn pOc(it:vec2u){let s=atomicAdd(&woc,1u);if(s<64u){wo[s]=it;}else{let g=atomicAdd(&da.oc,1u);if(g<uc.ex.y){oQ[g]=it;}}}fn flW(l:u32,p2:bool){let mV=uc.cnt.z;let mO=uc.ex.y;workgroupBarrier();if(l==0u){let vc=min(atomicLoad(&wvc),128u);let oc=select(min(atomicLoad(&woc),64u),0u,p2);let mt=atomicLoad(&wgMaxT);wvo=vc;woo=oc;if(vc>0u){wvb=select(atomicAdd(&da.ic,vc),min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,vc),p2);}if(mt>0u){if(p2){atomicMax(&da.vc2,mt*3u);}else{atomicMax(&da.vc,mt*3u);}atomicStore(&wgMaxT,0u);}if(oc>0u){wob=atomicAdd(&da.oc,oc);}atomicStore(&wvc,0u);if(!p2){atomicStore(&woc,0u);}}workgroupBarrier();let vc=wvo;let oc=woo;for(var k=l;k<vc;k+=64u){let s=wvb+k;if(s<mV){vl[s]=wv[k];}else{aS(10u,1u);}}if(!p2&&l<oc){let s=wob+l;if(s<mO){oQ[s]=wo[l];}}workgroupBarrier();}fn tC(ii:u32,mi:u32,tP:bool,p2:bool){let n=ins[ii];let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let bS=n.p.x;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;let mV=uc.cnt.z;let m=ms[mi];if((m.packed>>24u)!=0u){return;}let cP=xP(n,m.b.xyz);let cR=m.b.w*bS;let ld=(m.packed>>16u)&0xffu;if((fl&8u)!=0u){let ml=max(ais[n.w.w].i.x,1u)-1u;if(ld!=min((fl>>4u)&15u,ml)){aS(3u,1u);return;}}else if((fl&4u)!=0u){if(!(mPE(m.er.x,cP,-cR,es,isO)<=th&&mPE(m.er.y,xP(n,m.pb.xyz),-m.pb.w*bS,es,isO)>th)){aS(3u,1u);return;}}else if(ld!=0u){aS(3u,1u);return;}if(mF(cP,cR)){aS(1u,1u);return;}let toC=cP-uc.cam.xyz;let ds=length(toC);if((fl&512u)==0u&&uc.cp.y>0.0&&ds-cR>uc.cp.y){aS(1u,1u);return;}if((fl&2u)!=0u&&(n.w.z&1u)==0u&&m.cn.w<1.5){let kp=max(n.p.w,1.0);let cw=select(m.cn.w,(kp*m.cn.w)*inverseSqrt(max(1.0+(kp*kp-1.0)*m.cn.w*m.cn.w,1e-6)),kp>1.005);if(cw<0.99&&dot(toC,xN(n,m.cn.xyz))>cw*ds+cR){aS(2u,1u);return;}}if(isHiZOccluded(cP,cR)){if(tP&&!p2){pOc(vec2u(ii,mi));}else if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicAnd(&pV[vb.x],~vb.y);}aS(8u,1u);return;}if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicOr(&pV[vb.x],vb.y);}let tc=(m.packed>>8u)&0xffu;atomicMax(&wgMaxT,tc);let vs=atomicAdd(&wvc,1u);if(vs<128u){wv[vs]=vec2u(ii,mi);}else{let gV=select(atomicAdd(&da.ic,1u),min(atomicLoad(&da.ic),mV)+atomicAdd(&da.ic2,1u),p2);if(gV<mV){vl[gV]=vec2u(ii,mi);}else{aS(10u,1u);}}aS(0u,tc);aS(4u+min(ld,3u),1u);}fn nO(n:MI,nd:BN)->bool{let fl=uc.cnt.w;let bS=n.p.x;let nC=xP(n,nd.s.xyz);let nR=nd.s.w*bS;if(mF(nC,nR)){return false;}if((fl&4u)==0u||(fl&8u)!=0u){return true;}let isO=(fl&256u)!=0u;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;return mPE(nd.mn,nC,nR,es,isO)<=th&&mPE(nd.mx,nC,-nR,es,isO)>th;}fn nV(ii:u32,ni:u32,n:MI,nd:BN,tP:bool,p2:bool)->bool{if(!nO(n,nd)){return false;}if(isHiZOccluded(xP(n,nd.s.xyz),nd.s.w*n.p.x)){if(tP&&!p2){pOc(vec2u(ii,0x80000000u|ni));}aS(8u,1u);return false;}return true;}fn fB(ii:u32,sN:u32,tP:bool,p2:bool){atomicAdd(&da.st[11],1u);let n=ins[ii];var lS:array<u32,64>;var lH=1u;lS[0]=sN;for(var st=0u;st<4096u;st++){if(lH==0u){break;}lH-=1u;let ni=lS[lH];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)!=0u){for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}else{for(var c=0u;c<cnt;c++){if(lH<64u){lS[lH]=nd.c+c;lH+=1u;}else{atomicAdd(&da.st[11],1u);}}}}}}fn tB(ii:u32,tP:bool,p2:bool,l:u32){let n=ins[ii];for(var it=0u;it<2048u;it++){let cC=workgroupUniformLoad(&wh);if(cC==0u){break;}let wC=select(1u,min(cC,64u),cC<=512u);let rem=cC-wC;if(l<wC){let ni=ws[rem+l];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)==0u){let db=atomicAdd(&wnh,cnt);for(var c=0u;c<cnt;c++){if(db+c<512u){wn[db+c]=nd.c+c;}else{fB(ii,nd.c+c,tP,p2);}}}else{for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}}}workgroupBarrier();if(l==0u){wx=min(atomicLoad(&wnh),512u);atomicStore(&wnh,0u);wvo=select(0u,1u,atomicLoad(&wvc)>=64u||(!p2&&atomicLoad(&woc)>=32u));}let nxt=workgroupUniformLoad(&wx);if(workgroupUniformLoad(&wvo)!=0u){flW(l,p2);}for(var k=l;k<nxt;k+=64u){if(rem+k<1024u){ws[rem+k]=wn[k];}else{fB(ii,wn[k],tP,p2);}}if(l==0u){wh=min(rem+nxt,1024u);}}let lH=workgroupUniformLoad(&wh);for(var k=l;k<lH;k+=64u){fB(ii,ws[k],tP,p2);}flW(l,p2);}@compute @workgroup_size(1)fn cs_reset_clod(){atomicStore(&da.vc,3u);atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;atomicStore(&da.vc2,3u);atomicStore(&da.ic2,0u);da.fv2=0u;da.fi2=0u;atomicStore(&da.oc,0u);da.pad0=0u;da.p1=1u;da.p2=1u;atomicStore(&da.st[11],0u);if(G4_STATS){for(var k=0u;k<11u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_bvh_traverse_pass1(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=wid.y*nwg.x+wid.x;let l=lv.x;if(ii>=uc.cnt.y){return;}iW(l);let n=ins[ii];let am=ais[n.w.w];let fl=uc.cnt.w;let tP=(fl&2048u)!=0u;if(am.bvhInfo.y!=0u){return;}if(l==0u){let wC=xP(n,am.b.xyz);let wR=am.b.w*n.p.x;let ds=length(wC-uc.cam.xyz);let pxR=select((wR/max(ds,0.05))*uc.cam.w,wR*uc.cam.w,(fl&256u)!=0u);if(mF(wC,wR)||((fl&512u)==0u&&((uc.cp.y>0.0&&ds-wR>uc.cp.y)||((fl&1u)!=0u&&pxR<0.45)))){aS(1u,am.i.y);}else if(isHiZOccluded(wC,wR)){if(tP){pOc(vec2u(ii,select(0x40000000u,0x80000000u|am.i.w,am.bvhInfo.x>0u)));}aS(8u,am.i.y);}else if(am.bvhInfo.x>0u){ws[0]=am.i.w;wh=1u;}}tB(ii,tP,false,l);fS(l);}@compute @workgroup_size(64)fn cs_cull_direct(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lv:vec3u){let l=lv.x;iW(l);let wi=gid.x;if(wi<uc.cnt.x){var acc=0u;for(var ii=0u;ii<uc.cnt.y;ii++){let n=ins[ii];let cn=n.d.y;if(wi<acc+cn){tC(ii,n.d.x+(wi-acc),(uc.cnt.w&2048u)!=0u,false);break;}acc+=cn;}}flW(l,false);fS(l);}@compute @workgroup_size(64)fn cs_hiz_retest_pass2(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let l=lv.x;let idx=(wid.y*nwg.x+wid.x)*64u+l;iW(l);let ocTot=min(atomicLoad(&da.oc),uc.ex.y);if(idx<ocTot){let p=oQ[idx];if((p.y&0xc0000000u)==0u){tC(p.x,p.y,false,true);}else{let ts=atomicAdd(&woc,1u);if(ts<64u){wo[ts]=p;}}}flW(l,true);if(l==0u){woo=min(atomicLoad(&woc),64u);atomicStore(&woc,0u);}let nT=workgroupUniformLoad(&woo);for(var ti=0u;ti<nT;ti++){workgroupBarrier();if(l==0u){let tk=wo[ti];wtx=tk.x;wty=tk.y;wh=0u;wx=0u;atomicStore(&wnh,0u);}let ii=workgroupUniformLoad(&wtx);let ty=workgroupUniformLoad(&wty);if((ty&0x40000000u)!=0u){let n=ins[ii];for(var k=l;k<n.d.y;k+=64u){tC(ii,n.d.x+k,false,true);}flW(l,true);}else{if(l==0u){ws[0]=ty&0x3fffffffu;wh=1u;}tB(ii,false,true,l);}}fS(l);}@compute @workgroup_size(1)fn cs_clamp_clod(){let oc=min(atomicLoad(&da.oc),uc.ex.y);da.pad0=(oc+63u)>>6u;da.p1=1u;if(da.pad0>65535u){da.p1=(da.pad0+65534u)/65535u;da.pad0=65535u;}da.p2=1u;let c1=min(atomicLoad(&da.ic),uc.cnt.z);atomicStore(&da.ic,c1);let r2=uc.cnt.z-c1;if(atomicLoad(&da.ic2)>r2){atomicStore(&da.ic2,r2);}}`;
+export const MESHLET_BVH_CULL_WGSL = `${CULL_HDR}${gB(0, ['var<storage,read>ins:array<MI>', 'var<storage,read>ais:array<AI>', 'var<storage,read>bN:array<BN>', 'var<storage,read>ms:array<MD>', 'var<storage,read_write>vl:array<vec2u>', 'var<storage,read_write>oQ:array<vec2u>', 'var<storage,read_write>da:MIS', 'var<storage,read_write>pV:array<atomic<u32>>', 'var hz:texture_2d<f32>'], 1)}${HIZ_TEST_WGSL}var<workgroup>ws:array<u32,1024>;var<workgroup>wn:array<u32,512>;var<workgroup>wh:u32;var<workgroup>wx:u32;var<workgroup>wnh:atomic<u32>;var<workgroup>wvc:atomic<u32>;var<workgroup>wvb:u32;var<workgroup>wvo:u32;var<workgroup>wv:array<vec2u,128>;var<workgroup>woc:atomic<u32>;var<workgroup>wob:u32;var<workgroup>woo:u32;var<workgroup>wo:array<vec2u,64>;var<workgroup>wgMaxT:atomic<u32>;var<workgroup>wst:array<atomic<u32>,12>;var<workgroup>wtx:u32;var<workgroup>wty:u32;fn aS(k:u32,v:u32){if(G4_STATS){atomicAdd(&wst[k],v);}}fn fS(l:u32){if(G4_STATS&&l<10u){let s=atomicLoad(&wst[l]);if(s>0u){atomicAdd(&da.st[l],s);}}}fn iW(l:u32){if(l==0u){wh=0u;wx=0u;wvo=0u;woo=0u;atomicStore(&wnh,0u);atomicStore(&wvc,0u);atomicStore(&woc,0u);atomicStore(&wgMaxT,0u);}if(G4_STATS&&l<10u){atomicStore(&wst[l],0u);}workgroupBarrier();}fn vB(i:u32,m:u32,n:u32)->vec2u{let b=i*1024u+(m&1023u);return vec2u((b>>5u)%max(n,1u),1u<<(b&31u));}fn pOc(it:vec2u){let s=atomicAdd(&woc,1u);if(s<64u){wo[s]=it;}else{let g=atomicAdd(&da.oc,1u);if(g<uc.ex.y){oQ[g]=it;}}}fn aV(n:u32,p2:bool)->u32{if(p2){return min(atomicLoad(&da.ic),uc.cnt.z)+atomicAdd(&da.ic2,n);}return atomicAdd(&da.ic,n);}fn flW(l:u32,p2:bool){let mV=uc.cnt.z;let mO=uc.ex.y;workgroupBarrier();if(l==0u){let vc=min(atomicLoad(&wvc),128u);let oc=select(min(atomicLoad(&woc),64u),0u,p2);let mt=atomicLoad(&wgMaxT);wvo=vc;woo=oc;if(vc>0u){wvb=aV(vc,p2);}if(mt>0u){if(p2){atomicMax(&da.vc2,mt*3u);}else{atomicMax(&da.vc,mt*3u);}atomicStore(&wgMaxT,0u);}if(oc>0u){wob=atomicAdd(&da.oc,oc);}atomicStore(&wvc,0u);if(!p2){atomicStore(&woc,0u);}}workgroupBarrier();let vc=wvo;let oc=woo;for(var k=l;k<vc;k+=64u){let s=wvb+k;if(s<mV){vl[s]=wv[k];}}if(!p2&&l<oc){let s=wob+l;if(s<mO){oQ[s]=wo[l];}}workgroupBarrier();}fn tC(ii:u32,mi:u32,tP:bool,p2:bool){let n=ins[ii];let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let bS=n.p.x;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;let mV=uc.cnt.z;let m=ms[mi];if((m.packed>>24u)!=0u){return;}let cP=xP(n,m.b.xyz);let cR=m.b.w*bS;let ld=(m.packed>>16u)&0xffu;if((fl&8u)!=0u){let ml=max(ais[n.w.w].i.x,1u)-1u;if(ld!=min((fl>>4u)&15u,ml)){aS(3u,1u);return;}}else if((fl&4u)!=0u){if(!(mPE(m.er.x,cP,-cR,es,isO)<=th&&mPE(m.er.y,xP(n,m.pb.xyz),-m.pb.w*bS,es,isO)>th)){aS(3u,1u);return;}}else if(ld!=0u){aS(3u,1u);return;}if(mF(cP,cR)){aS(1u,1u);return;}let toC=cP-uc.cam.xyz;let ds=length(toC);if((fl&512u)==0u&&uc.cp.y>0.0&&ds-cR>uc.cp.y){aS(1u,1u);return;}if((fl&2u)!=0u&&(n.w.z&1u)==0u&&m.cn.w<1.5){let kp=max(n.p.w,1.0);let cw=select(m.cn.w,(kp*m.cn.w)*inverseSqrt(max(1.0+(kp*kp-1.0)*m.cn.w*m.cn.w,1e-6)),kp>1.005);if(cw<0.99&&dot(toC,xN(n,m.cn.xyz))>cw*ds+cR){aS(2u,1u);return;}}if(isHiZOccluded(cP,cR)){if(tP&&!p2){pOc(vec2u(ii,mi));}else{if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicAnd(&pV[vb.x],~vb.y);}aS(8u,1u);}return;}if(p2){let vb=vB(ii,mi,arrayLength(&pV));atomicOr(&pV[vb.x],vb.y);}let tc=(m.packed>>8u)&0xffu;atomicMax(&wgMaxT,tc);let vs=atomicAdd(&wvc,1u);var kept=true;if(vs<128u){wv[vs]=vec2u(ii,mi);}else{let gV=aV(1u,p2);if(gV<mV){vl[gV]=vec2u(ii,mi);}else{kept=false;}}if(kept){aS(0u,tc);aS(4u+min(ld,3u),1u);}}fn nO(n:MI,nd:BN)->bool{let fl=uc.cnt.w;let bS=n.p.x;let nC=xP(n,nd.s.xyz);let nR=nd.s.w*bS;if(mF(nC,nR)){return false;}if((fl&4u)==0u||(fl&8u)!=0u){return true;}let isO=(fl&256u)!=0u;let es=bS*n.p.y*exp2(-n.p.z);let th=uc.cp.x;return mPE(nd.mn,nC,nR,es,isO)<=th&&mPE(nd.mx,nC,-nR,es,isO)>th;}fn nV(ii:u32,ni:u32,n:MI,nd:BN,tP:bool,p2:bool)->bool{if(!nO(n,nd)){return false;}if(isHiZOccluded(xP(n,nd.s.xyz),nd.s.w*n.p.x)){if(tP&&!p2){pOc(vec2u(ii,0x80000000u|ni));}else{aS(8u,select(1u,nd.t&0x7fffffffu,(nd.t&0x80000000u)!=0u));}return false;}return true;}fn fB(ii:u32,sN:u32,tP:bool,p2:bool){atomicAdd(&da.st[11],1u);let n=ins[ii];var lS:array<u32,64>;var lH=1u;lS[0]=sN;for(var st=0u;st<4096u;st++){if(lH==0u){break;}lH-=1u;let ni=lS[lH];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)!=0u){for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}else{for(var c=0u;c<cnt;c++){if(lH<64u){lS[lH]=nd.c+c;lH+=1u;}else{atomicAdd(&da.st[11],1u);}}}}}}fn tB(ii:u32,tP:bool,p2:bool,l:u32){let n=ins[ii];for(var it=0u;it<2048u;it++){let cC=workgroupUniformLoad(&wh);if(cC==0u){break;}let wC=select(1u,min(cC,64u),cC<=512u);let rem=cC-wC;if(l<wC){let ni=ws[rem+l];let nd=bN[ni];if(nV(ii,ni,n,nd,tP,p2)){let cnt=nd.t&0x7fffffffu;if((nd.t&0x80000000u)==0u){let db=atomicAdd(&wnh,cnt);for(var c=0u;c<cnt;c++){if(db+c<512u){wn[db+c]=nd.c+c;}else{fB(ii,nd.c+c,tP,p2);}}}else{for(var c=0u;c<cnt;c++){tC(ii,nd.c+c,tP,p2);}}}}workgroupBarrier();if(l==0u){wx=min(atomicLoad(&wnh),512u);atomicStore(&wnh,0u);wvo=select(0u,1u,atomicLoad(&wvc)>=64u||(!p2&&atomicLoad(&woc)>=32u));}let nxt=workgroupUniformLoad(&wx);if(workgroupUniformLoad(&wvo)!=0u){flW(l,p2);}for(var k=l;k<nxt;k+=64u){if(rem+k<1024u){ws[rem+k]=wn[k];}else{fB(ii,wn[k],tP,p2);}}if(l==0u){wh=min(rem+nxt,1024u);}}let lH=workgroupUniformLoad(&wh);for(var k=l;k<lH;k+=64u){fB(ii,ws[k],tP,p2);}flW(l,p2);}@compute @workgroup_size(1)fn cs_reset_clod(){atomicStore(&da.vc,3u);atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;atomicStore(&da.vc2,3u);atomicStore(&da.ic2,0u);da.fv2=0u;da.fi2=0u;atomicStore(&da.oc,0u);da.pad0=0u;da.p1=1u;da.p2=1u;for(var k=0u;k<12u;k++){if(G4_STATS||k>9u){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_bvh_traverse_pass1(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=wid.y*nwg.x+wid.x;let l=lv.x;if(ii>=uc.cnt.y){return;}iW(l);let n=ins[ii];let am=ais[n.w.w];let fl=uc.cnt.w;let tP=(fl&2048u)!=0u;if(am.bvhInfo.y!=0u){return;}if(l==0u){let wC=xP(n,am.b.xyz);let wR=am.b.w*n.p.x;let ds=length(wC-uc.cam.xyz);let pxR=select((wR/max(ds,0.05))*uc.cam.w,wR*uc.cam.w,(fl&256u)!=0u);if(mF(wC,wR)||((fl&512u)==0u&&((uc.cp.y>0.0&&ds-wR>uc.cp.y)||((fl&1u)!=0u&&pxR<0.45)))){aS(1u,am.i.y);}else if(isHiZOccluded(wC,wR)){if(tP){pOc(vec2u(ii,select(0x40000000u,0x80000000u|am.i.w,am.bvhInfo.x>0u)));}else{aS(8u,am.i.y);}}else if(am.bvhInfo.x>0u){ws[0]=am.i.w;wh=1u;}}tB(ii,tP,false,l);fS(l);}@compute @workgroup_size(64)fn cs_cull_direct(@builtin(global_invocation_id)gid:vec3u,@builtin(local_invocation_id)lv:vec3u){let l=lv.x;iW(l);let wi=gid.x;if(wi<uc.cnt.x){var acc=0u;for(var ii=0u;ii<uc.cnt.y;ii++){let n=ins[ii];let cn=n.d.y;if(wi<acc+cn){tC(ii,n.d.x+(wi-acc),(uc.cnt.w&2048u)!=0u,false);break;}acc+=cn;}}flW(l,false);fS(l);}@compute @workgroup_size(64)fn cs_hiz_retest_pass2(@builtin(workgroup_id)wid:vec3u,@builtin(local_invocation_id)lv:vec3u,@builtin(num_workgroups)nwg:vec3u){let l=lv.x;let idx=(wid.y*nwg.x+wid.x)*64u+l;iW(l);let ocTot=min(atomicLoad(&da.oc),uc.ex.y);if(idx<ocTot){let p=oQ[idx];if((p.y&0xc0000000u)==0u){tC(p.x,p.y,false,true);}else{let ts=atomicAdd(&woc,1u);if(ts<64u){wo[ts]=p;}}}flW(l,true);if(l==0u){woo=min(atomicLoad(&woc),64u);atomicStore(&woc,0u);}let nT=workgroupUniformLoad(&woo);for(var ti=0u;ti<nT;ti++){workgroupBarrier();if(l==0u){let tk=wo[ti];wtx=tk.x;wty=tk.y;wh=0u;wx=0u;atomicStore(&wnh,0u);}let ii=workgroupUniformLoad(&wtx);let ty=workgroupUniformLoad(&wty);if((ty&0x40000000u)!=0u){let n=ins[ii];for(var k=l;k<n.d.y;k+=64u){tC(ii,n.d.x+k,false,true);}flW(l,true);}else{if(l==0u){ws[0]=ty&0x3fffffffu;wh=1u;}tB(ii,false,true,l);}}fS(l);}@compute @workgroup_size(1)fn cs_clamp_clod(){let oc=min(atomicLoad(&da.oc),uc.ex.y);da.pad0=(oc+63u)>>6u;da.p1=1u;if(da.pad0>65535u){da.p1=(da.pad0+65534u)/65535u;da.pad0=65535u;}da.p2=1u;let r1=atomicLoad(&da.ic);let c1=min(r1,uc.cnt.z);atomicStore(&da.ic,c1);let r2=atomicLoad(&da.ic2);let c2=min(r2,uc.cnt.z-c1);atomicStore(&da.ic2,c2);let ov=(r1-c1)+(r2-c2);if(ov>0u){atomicAdd(&da.st[10],ov);}}`;
 
 export const MESHLET_OBJECT_CULL_WGSL = /* @__PURE__ */ (() => `${CULL_HDR}struct DC{x:u32,y:u32,z:u32,tt:atomic<u32>};@group(0)@binding(1)var<storage,read>ins:array<MI>;@group(0)@binding(2)var<storage,read>ais:array<AI>;@group(0)@binding(3)var<storage,read_write>wq:array<vec4u>;@group(0)@binding(4)var<storage,read_write>cd:DC;@group(0)@binding(5)var<storage,read_write>da:MIS;@group(0)@binding(6)var hz:texture_2d<f32>;${HIZ_TEST_WGSL}@compute @workgroup_size(1)fn cs_reset_meshlets(){atomicStore(&da.vc,max(uc.ex.x,3u));atomicStore(&da.ic,0u);da.fv=0u;da.fi=0u;cd.x=0u;cd.y=1u;cd.z=1u;atomicStore(&cd.tt,0u);if(G4_STATS){for(var k=0u;k<12u;k++){atomicStore(&da.st[k],0u);}}}@compute @workgroup_size(64)fn cs_cull_objects(@builtin(global_invocation_id)id:vec3u,@builtin(num_workgroups)nwg:vec3u){let ii=id.y*(nwg.x*64u)+id.x;if(ii>=uc.cnt.y){return;}let i=ins[ii];let am=ais[i.w.w];let bS=i.p.x;let fl=uc.cnt.w;let isO=(fl&256u)!=0u;let isSh=(fl&512u)!=0u;let wC=xP(i,am.b.xyz);let wR=am.b.w*bS;if(mF(wC,wR)){if(G4_STATS){atomicAdd(&da.st[1],am.i.y);}return;}let ds=length(wC-uc.cam.xyz);let ps=uc.cam.w;let pxR=select((wR/max(ds,0.05))*ps,wR*ps,isO);if(!isSh&&((uc.cp.y>0.0&&ds-wR>uc.cp.y)||((fl&1u)!=0u&&pxR<0.45))){if(G4_STATS){atomicAdd(&da.st[1],am.i.y);}return;}if(isHiZOccluded(wC,wR)){if(G4_STATS){atomicAdd(&da.st[8],am.i.y);}return;}let cn=am.i.y;let qc=uc.ex.y;let nT=(cn+63u)>>6u;let bs=atomicAdd(&cd.tt,nT);let gs=am.i.z;for(var t=0u;t<nT;t++){let sl=bs+t;if(sl<qc){wq[sl]=vec4u(ii,gs+t*64u,min(64u,cn-t*64u),0u);}else if(G4_STATS){atomicAdd(&da.st[9],1u);}}}@compute @workgroup_size(1)fn cs_prep_dispatch(){let tot=min(atomicLoad(&cd.tt),uc.ex.y);cd.z=1u;if(tot<=65535u){cd.x=tot;cd.y=1u;}else{cd.x=65535u;cd.y=(tot+65534u)/65535u;}}`)();
 
@@ -484,7 +484,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       queue.writeBuffer(g.dynSlab, infoOff, multiSlab.assetInfo);
       if (ownMatData) queue.writeBuffer(g.dynSlab, matOff, ownMatData);
     }
-    if (state.castShadow) for (const k of [0, 1]) { fit(`shadowVisible${k}`, visible, S); fit(`shadowDraw${k}`, 96, S | BU.INDIRECT | CD); }
+    if (state.castShadow) for (const k of [0, 1]) { fit(`sv${k}`, visible, S); fit(`sd${k}`, 96, S | BU.INDIRECT | CD); }
     uploadInstances();
   };
 
@@ -492,15 +492,16 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
   const groups = () => {
     if (g.groups) return g.groups;
     const hiZ = [state.occlusionCulling && g.hiZ ? g.hiZ.view : g.noHiZ], own3 = textures?.views().main ?? core.pbrBaker, slab0 = g.geomSlabs[0];
-    const mkPull = (lay, vis) => group(lay, [{ buffer: g.pullCfg, offset: 0, size: 32 }, vis, g.clusters, slab0, g.instances, g.info]);
-    const mkDraw = (off) => g.drawLayout ? group(g.drawLayout, [{ buffer: g.pullCfg, offset: off, size: 32 }, slab0, g.clusters, g.visible, g.instances, g.info, g.materials], [own3.albedoView, own3.normalView, own3.ormView]) : null;
+    const mkPull = (lay, vis, cut) => group(lay, [{ buffer: g.pullCfg, offset: 0, size: 32 }, vis, g.clusters, slab0, g.instances, g.info, ...(cut ? [g.materials] : [])], cut ? [own3.albedoView] : []);
+    const mkDraw = (off) => g.dL ? group(g.dL, [{ buffer: g.pullCfg, offset: off, size: 32 }, slab0, g.clusters, g.visible, g.instances, g.info, g.materials], [own3.albedoView, own3.normalView, own3.ormView]) : null;
+    const cutBg = holes && Boolean(loadStatsMod.s.m);
     return (g.groups = {
       bvh: mkBvhBg({ buffer: g.cull, offset: 0, size: 240 }, g.visible, g.draw, hiZ),
       bvhPass2: mkBvhBg({ buffer: g.cull, offset: 256, size: 240 }, g.visible, g.draw, hiZ),
-      draw: mkDraw(0), drawPass2: mkDraw(256), pick: mkPull(g.pickLayout, g.visible),
-      shadows: g.shadowVisible0 ? [0, 1].map((k) => {
-        const visible = g[`shadowVisible${k}`], indirect = g[`shadowDraw${k}`];
-        return { indirect, bvh: mkBvhBg({ buffer: g.shadowCull, offset: k * 256, size: 240 }, visible, indirect, [g.noHiZ]), draw: mkPull(g.shadowLayout, visible) };
+      draw: mkDraw(0), drawPass2: mkDraw(256), pick: mkPull(g.pL, g.visible, cutBg),
+      shadows: g.sv0 ? [0, 1].map((k) => {
+        const visible = g[`sv${k}`], indirect = g[`sd${k}`];
+        return { indirect, bvh: mkBvhBg({ buffer: g.sc, offset: k * 256, size: 240 }, visible, indirect, [g.noHiZ]), draw: mkPull(g.sL, visible, cutBg) };
       }) : [],
     });
   };
@@ -572,11 +573,11 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       g.draw = makeBuffer(96, BU.INDIRECT | S | CS);
       g.pass2Ind = makeBuffer(16, BU.INDIRECT | CD);
       g.readback = makeBuffer(96, BU.MAP_READ | CD);
-      g.cull = makeBuffer(512, U); g.shadowCull = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
+      g.cull = makeBuffer(512, U); g.sc = makeBuffer(512, U); g.pullCfg = makeBuffer(512, U);
     }
-    g.noHiZTexture = device.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-    queue.writeTexture({ texture: g.noHiZTexture }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
-    g.noHiZ = g.noHiZTexture.createView();
+    g.nhT = device.createTexture({ size: [1, 1, 1], dimension: '2d', format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    queue.writeTexture({ texture: g.nhT }, new Float32Array([0]), { bytesPerRow: 4 }, [1, 1, 1]);
+    g.noHiZ = g.nhT.createView();
     g.materials = makeBuffer((own?.length ?? 1) * 160, S | CD);
     batch.places = null;
     fitBuffers();
@@ -598,7 +599,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
       const myDev = device;
       dagStreamerProm = loadStatsMod().then((s) => s.loadDagStreamerImpl(loadDagStreamerModule, dagOpt, device, caps, () => !disposed && device === myDev, (d) => (ownsDagStreamer = true, dagStreamer = d), warnRt)).catch(() => { dagStreamerProm = null; return null; });
     }
-    const wantVis = opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && (host?.getFrameGraphTargets?.()?.msaa ?? 1) <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function');
+    const wantVis = !holes && (opts.visBuffer === true || (opts.visBuffer !== false && !caps.isMobileTbdr && !caps.isTbdr && (host?.getFrameGraphTargets?.()?.msaa ?? 1) <= 1 && batch.totalWork >= (opts.visBufferMinClusters ?? 256) && typeof host?.registerVisBufferProvider === 'function'));
     const fallFwd = () => { if (!disposed && attached && !state.visBufferActive && !drawPassRegistered) registerForwardDraw(); };
     const mountVis = (visMod, statsMod) => {
       if (disposed || !attached || visController) return;
@@ -649,27 +650,30 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
     const sunDirty = host?.isSunShadowDirty?.();
     runShadowCull = state.castShadow && (shadowDirty || sunDirty !== false);
     const cullKey = [batchVer, host?.opaqueVersion ?? -1, width, height, ...Object.values(state), +isOrtho, projScale.toFixed(2), ...eye.map((v) => v.toFixed(4)), ...[0, 1, 2, 5, 6, 9, 10, 12, 13, 14].map((i) => vp[i].toFixed(5))].join(':');
-    // Cache static camera + static instances + static opaque occluders after 2 settled Hi-Z frames (matches renderer scatterCullKey!).
+    // Cache static camera + static instances + static opaque occluders ONLY after 2 settled matched-Hi-Z frames (C1.3).
     if (!streamer && !state.enableStats && cullKey === lastCullKey && steadyCullHits >= 2) {
       skipMainCull = true;
       runHiZ = false;
       pass2Pending = false;
     } else {
       skipMainCull = false;
-      if (cullKey === lastCullKey) steadyCullHits++;
-      else { lastCullKey = cullKey; steadyCullHits = 0; }
       runHiZ = false;
       pass2Pending = false;
-      let prevVp = null;
+      let prevVp = null, prevMatch = true;
       if (state.occlusionCulling) {
         const depth = renderer.getResolvedDepthView(), before = renderer.getPrevViewProj();
         if (depth && before && renderer.hasValidPrevDepth()) {
           ensureHiZ(width, height, depth);
           prevVp = before;
           runHiZ = true;
-          if (before.some((v, k) => v !== Math.fround(vp[k]))) changed();
+          prevMatch = !before.some((v, k) => v !== Math.fround(vp[k]));
+          if (!prevMatch) changed();
+        } else {
+          prevMatch = false;
         }
       }
+      if (cullKey === lastCullKey && prevMatch) steadyCullHits++;
+      else { lastCullKey = cullKey; steadyCullHits = 0; }
       const twoPassFlag = (runHiZ && useTwoPassHiZ()) ? 2048 : 0, baseFlags = cullFlags(isOrtho);
       writeCull(g.cull, 0, cullF32, cullU32, vp, eye, near, projScale, state.errorThresholdPx, state.maxDrawDist, baseFlags | twoPassFlag, undefined, ctx.frustumPlanes, prevVp);
       if (twoPassFlag) {
@@ -694,7 +698,7 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
             fl |= 256;
           }
         }
-        writeCull(g.shadowCull, k * 256, scratchF32, scratchU32, null, se, near, sc, state.errorThresholdPx, 0, fl, undefined, pl, null);
+        writeCull(g.sc, k * 256, scratchF32, scratchU32, null, se, near, sc, state.errorThresholdPx, 0, fl, undefined, pl, null);
       }
     }
 
@@ -757,26 +761,24 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
   const dropFwd = () => { if (drawPassRegistered) { renderer.removeCustomPass?.(drawId); renderer.removeCustomPass?.(pass2Id); drawPassRegistered = false; } };
   let fieldWgslProm = null;
+  const needStats = (cb) => {
+    fieldWgslProm ??= loadStatsMod().then(() => { fieldWgslProm = null; if (!disposed) { cb(); changed(); } }).catch((e) => { fieldWgslProm = null; warnRt('meshlet-stats-load', e); });
+  };
+  const tex2d = (binding) => ({ binding, visibility: SS.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } });
+  const fwdLay = () => bindings([SS.VERTEX | SS.FRAGMENT, SS.VERTEX, SS.VERTEX, SS.VERTEX, SS.VERTEX, SS.VERTEX, SS.FRAGMENT], 'urrrrrr');
+  const regLay = (k) => ({ bindGroupLayout }) => { g[k] = bindGroupLayout; g.groups = null; return {}; };
   const registerForwardDraw = (force = false) => {
     if (disposed || state.visBufferActive || (!force && drawPassRegistered)) return;
-    if (field && !loadStatsMod.s.m) {
-      fieldWgslProm ??= loadStatsMod().then(() => {
-        fieldWgslProm = null;
-        if (!disposed && !state.visBufferActive) { registerForwardDraw(true); changed(); }
-      }).catch((e) => { fieldWgslProm = null; warnRt('meshlet-field-load-failed', e); });
-      return;
-    }
-    const V = SS.VERTEX, F = SS.FRAGMENT;
+    if (field && !loadStatsMod.s.m) { needStats(() => { if (!state.visBufferActive) registerForwardDraw(true); }); return; }
     const drawable = () => batch.count > 0 && batch.totalWork > 0;
-    const texture = (binding) => ({ binding, visibility: F, texture: { sampleType: 'float', viewDimension: '2d-array' } });
     const rawWgsl = field ? loadStatsMod.s.m.buildMeshletFieldRenderWgsl(field.fieldGraph.wgsl, MESHLET_RENDER_PRE, MESHLET_VIZ, MESHLET_FS_ENTRIES, field) : holes ? MESHLET_RENDER_WGSL : MESHLET_RENDER_WGSL.replace(HOLES, '');
     const dgWgsl = host?.getDdgiWgsl?.() || '';
     const fwdEntry = renderer.addRenderPass({
       id: drawId, stage: 'postOpaque', includeMainSceneBindGroup: true, depthWrite: true, depthCompare: 'greater-equal', cullMode,
       wgsl: dgWgsl ? injectDdgiWgsl(rawWgsl, dgWgsl) : rawWgsl,
       vertexEntry: 'vs_meshlet', fragmentEntry: 'fs_meshlet', directFragmentEntry: 'fs_meshlet_direct', traits: () => traits,
-      bindGroupLayoutEntries: [...bindings([V | F, V, V, V, V, V, F], 'urrrrrr'), texture(7), texture(8), texture(9)],
-      createResources({ bindGroupLayout }) { g.drawLayout = bindGroupLayout; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
+      bindGroupLayoutEntries: [...fwdLay(), tex2d(7), tex2d(8), tex2d(9)],
+      createResources({ bindGroupLayout }) { g.dL = bindGroupLayout; g.groups = null; g.p2P = []; return { get triangles() { return lastStats?.visibleTriangles || batch.lod0Tris; } }; },
       draw(pass) {
         const bg = groups().draw;
         if (!drawable() || state.visBufferActive || !bg) return;
@@ -833,28 +835,31 @@ export function attachMeshletRuntime(renderer, assetOrOpts = {}, maybeOpts = nul
 
     for (const m of looks()) {
       const say = (text) => warnOnce(`Meshlet runtime "${id}": material "${m.id ?? m.name ?? 'unnamed'}" ${text}`);
-      if (m.transmission > 0.05) say('drawn solid (no transmission).');
-      if (TEXTURE_SLOTS.some((k) => m[k]?.texCoord === 1)) say('reads the second UV set, which meshlets do not have; they use the first.');
+      if (m.transmission > 0.05) say('drawn solid.');
+      if (TEXTURE_SLOTS.some((k) => m[k]?.texCoord === 1)) say('reads the second UV set (using UV0).');
       if (own && !useSceneMaterials && (m.uvOffset.some(Boolean) || m.uvRotation || m.uvScale[0] !== m.uvScale[1] || m.wrapS || m.wrapT)) {
-        say('moves, turns or clamps its pictures, which only a material of the scene can do here. Add it to the scene and leave out `materials`.');
+        say('moves, turns or clamps UVs (use a scene material).');
       }
     }
 
     if (!state.visBufferActive && !visPending) registerForwardDraw(true);
     else if (state.visBufferActive) dropFwd();
+    if (holes && !loadStatsMod.s.m) needStats(() => { if (attached) attach(); });
+    const sm = holes ? loadStatsMod.s.m : null;
+    const cutLay = sm ? [...fwdLay(), tex2d(7)] : bindings(V, 'urrrrr');
     renderer.addShadowPass({
-      id: shadowId, wgsl: MESHLET_SHADOW_WGSL, vertexEntry: 'vs_meshlet_shadow', cullMode,
-      bindGroupLayoutEntries: bindings(V, 'urrrrr'),
-      createResources({ bindGroupLayout }) { g.shadowLayout = bindGroupLayout; return {}; },
+      id: shadowId, wgsl: sm ? sm.cutoutWgsl(0) : MESHLET_SHADOW_WGSL,
+      vertexEntry: 'vs_meshlet_shadow', ...(sm ? { fragmentEntry: 'fs_meshlet_shadow' } : null), cullMode,
+      bindGroupLayoutEntries: cutLay, createResources: regLay('sL'),
       draw(pass, { cascadeIndex }) {
         const s = state.castShadow && drawable() && groups().shadows[cascadeIndex];
         if (s) { pass.setBindGroup(1, s.draw); pass.drawIndirect(s.indirect, 0); }
       },
     });
     renderer.addPickPass({
-      id: pickId, wgsl: MESHLET_PICK_WGSL, vertexEntry: 'vs_meshlet_pick', fragmentEntry: 'fs_meshlet_pick', cullMode,
-      bindGroupLayoutEntries: bindings(V, 'urrrrr'),
-      createResources({ bindGroupLayout }) { g.pickLayout = bindGroupLayout; return {}; },
+      id: pickId, wgsl: sm ? sm.cutoutWgsl(1) : MESHLET_PICK_WGSL,
+      vertexEntry: 'vs_meshlet_pick', fragmentEntry: 'fs_meshlet_pick', ...(sm ? { includeMainSceneBindGroup: true } : null), cullMode,
+      bindGroupLayoutEntries: cutLay, createResources: regLay('pL'),
       draw(pass) { if (drawable()) { pass.setBindGroup(1, groups().pick); pass.drawIndirect(g.draw, 0); } },
       resolvePick(pid) {
         const hit = batch.picks.get(pid);
@@ -1050,7 +1055,7 @@ export function splitMeshIntoTiles(mesh, settings = {}) {
 
 export function buildTiledMeshletAssets(mesh, opts = {}) {
   const { tiles, tilesX, tilesZ, ...buildOpts } = opts ?? {};
-  const assets = splitMeshIntoTiles(mesh, { tiles, tilesX, tilesZ }).map((tile) => buildMeshletHierarchy(tile, buildOpts));
+  const assets = splitMeshIntoTiles(mesh, { tiles, tilesX, tilesZ }).map((tile) => buildClodHierarchy(tile, buildOpts));
   const instances = assets.map((_, assetIndex) => ({ assetIndex }));
   return { assets, instances, tileCount: assets.length };
 }

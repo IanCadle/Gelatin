@@ -480,15 +480,15 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
           lodLevel: l,
           clusterStart: writeC,
           clusterCount: 0,
-          spheres: [],
+          sp: [],
           minError: Infinity,
           maxParentError: 0,
         };
         groupsMap.set(gKey, grp);
       }
       grp.clusterCount++;
-      grp.spheres.push([rawF[ob], rawF[ob + 1], rawF[ob + 2], rawF[ob + 3]]);
-      if (rawF[ob + 7] > 0) grp.spheres.push([rawF[ob + 4], rawF[ob + 5], rawF[ob + 6], rawF[ob + 7]]);
+      grp.sp.push([rawF[ob], rawF[ob + 1], rawF[ob + 2], rawF[ob + 3]]);
+      if (rawF[ob + 7] > 0) grp.sp.push([rawF[ob + 4], rawF[ob + 5], rawF[ob + 6], rawF[ob + 7]]);
       if (selfErr < grp.minError) grp.minError = selfErr;
       if (parentErr > grp.maxParentError) grp.maxParentError = parentErr;
       clodU32[nb + 17] = grp.groupId;
@@ -515,7 +515,7 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
       lodLevel: grp.lodLevel,
       clusterStart: grp.clusterStart,
       clusterCount: grp.clusterCount,
-      sphere: mergeSpheres(grp.spheres),
+      sphere: mergeSpheres(grp.sp),
       minError: Number.isFinite(grp.minError) ? grp.minError : 0,
       maxParentError: grp.maxParentError,
     });
@@ -608,68 +608,39 @@ export function finalizeClodAsset(dag, sanitized, opts, contentHash, buildMs) {
      * (Nanite fallback proxy principle -> avoids building RT BVH over millions of leaf tris).
      */
     getBlasProxy(proxyOpts = {}) {
-      const targetRatio = clamp(proxyOpts.targetRatio ?? 0.03, 0.005, 0.25);
-      if (cachedBlasProxy && Math.abs(cachedBlasProxy.targetRatio - targetRatio) < 1e-6) {
-        return cachedBlasProxy.proxy;
-      }
+      const tr = clamp(proxyOpts.targetRatio ?? 0.03, 0.005, 0.25);
+      if (cachedBlasProxy && Math.abs(cachedBlasProxy.r - tr) < 1e-6) return cachedBlasProxy.p;
       const lod0Tris = Math.max(1, perLodTriangles[0] ?? 1);
-      const targetTris = Math.max(proxyOpts.minTriangles ?? 24, Math.round(lod0Tris * targetRatio));
-      // Choose coarsest level whose triangle count is closest to [1%, 5%] of LOD 0 (never empty)
-      let bestLod = lodCount - 1;
-      let bestScore = Infinity;
+      const targetTris = Math.max(proxyOpts.minTriangles ?? 24, Math.round(lod0Tris * tr));
+      let bestLod = lodCount - 1, bestScore = Infinity;
       for (let l = 0; l < lodCount; l++) {
         const tc = perLodTriangles[l];
         if (tc < 4) continue;
-        const r = tc / lod0Tris;
-        // Prefer levels inside [0.008, 0.08] or closest in log-ratio space to targetRatio
-        const logDist = Math.abs(Math.log(Math.max(r, 1e-4) / targetRatio));
-        const inBand = r >= 0.008 && r <= 0.08 ? 0 : 1.0;
-        const score = inBand + logDist;
-        if (score < bestScore) { bestScore = score; bestLod = l; }
+        const r = tc / lod0Tris, sc = (r >= 0.008 && r <= 0.08 ? 0 : 1) + Math.abs(Math.log(Math.max(r, 1e-4) / tr));
+        if (sc < bestScore) { bestScore = sc; bestLod = l; }
       }
-      const lr = lodRanges[bestLod];
-      const remap = new Map();
-      const posArr = [];
-      const nrmArr = [];
-      const uvArr = [];
-      const idxArr = [];
+      const lr = lodRanges[bestLod], remap = new Map(), pA = [], nA = [], uA = [], iA = [];
       for (let c = lr.start; c < lr.start + lr.count; c++) {
-        const cb = c * MESHLET_DESC_WORDS;
-        const vOff = clodU32[cb + 14];
-        const tOff = clodU32[cb + 15];
-        const tCnt = (clodU32[cb + 16] >>> 8) & 0xff;
+        const cb = c * MESHLET_DESC_WORDS, vOff = clodU32[cb + 14], tOff = clodU32[cb + 15], tCnt = (clodU32[cb + 16] >>> 8) & 0xff;
         for (let ti = 0; ti < tCnt; ti++) {
-          const [i0, i1, i2] = unpackMeshletTriangle(dag.meshletTris[tOff + ti]);
-          const gTri = [dag.meshletVerts[vOff + i0], dag.meshletVerts[vOff + i1], dag.meshletVerts[vOff + i2]];
-          for (let k = 0; k < 3; k++) {
-            const gv = gTri[k];
+          for (const li of unpackMeshletTriangle(dag.meshletTris[tOff + ti])) {
+            const gv = dag.meshletVerts[vOff + li];
             let lv = remap.get(gv);
             if (lv === undefined) {
-              lv = remap.size;
-              remap.set(gv, lv);
+              remap.set(gv, lv = remap.size);
               const u = unpackQuantizedMeshletVertex(quantVerts, gv, dag.boundsMin, dag.boundsExtent);
-              posArr.push(...u.position);
-              nrmArr.push(...u.normal);
-              uvArr.push(...u.uv);
+              pA.push(...u.position); nA.push(...u.normal); uA.push(...u.uv);
             }
-            idxArr.push(lv);
+            iA.push(lv);
           }
         }
       }
-      const ratio = +((idxArr.length / 3) / lod0Tris).toFixed(4);
+      const ratio = +((iA.length / 3) / lod0Tris).toFixed(4);
       const proxy = {
-        positions: Float32Array.from(posArr),
-        normals: Float32Array.from(nrmArr),
-        uvs: Float32Array.from(uvArr),
-        indices: Uint32Array.from(idxArr),
-        vertexCount: remap.size,
-        triangleCount: (idxArr.length / 3) | 0,
-        lodLevel: bestLod,
-        ratio,
-        reductionRatio: ratio,
-        targetTris,
+        positions: Float32Array.from(pA), normals: Float32Array.from(nA), uvs: Float32Array.from(uA), indices: Uint32Array.from(iA),
+        vertexCount: remap.size, triangleCount: (iA.length / 3) | 0, lodLevel: bestLod, ratio, reductionRatio: ratio, targetTris,
       };
-      cachedBlasProxy = { targetRatio, proxy };
+      cachedBlasProxy = { r: tr, p: proxy };
       return proxy;
     },
   };
@@ -793,14 +764,7 @@ export function packMultiSlabAssets(assets, opts = {}) {
   const slabs = [];
   const placements = [];
 
-  const createSlab = () => ({
-    index: slabs.length,
-    qVertChunks: [], qVertCount: 0,
-    mVertChunks: [], mVertCount: 0,
-    mTriChunks: [], mTriCount: 0,
-    descChunks: [], clusterCount: 0, slabBytes: 0,
-    bvhChunks: [], bvhNodeCount: 0, bvhBytes: 0,
-  });
+  const createSlab = () => ({ i: slabs.length, q: [], qn: 0, v: [], vn: 0, t: [], tn: 0, d: [], dn: 0, sb: 0, b: [], bn: 0, bb: 0 });
 
   let cur = createSlab(), globalClusterCursor = 0, globalBvhCursor = 0;
   slabs.push(cur);
@@ -809,23 +773,23 @@ export function packMultiSlabAssets(assets, opts = {}) {
   assets.forEach((a, aIdx) => {
     const q = a.quantized, qB = q.quantVerts.byteLength, mvB = q.meshletVerts.byteLength, mtB = q.meshletTris.byteLength, dB = a.clodDescriptors.byteLength, bB = a.bvhNodes.byteLength;
     const assetSlabBytes = qB + mvB + mtB + dB, maxPart = Math.max(qB, mvB, mtB, dB, bB);
-    if (cur.clusterCount > 0 && (cur.slabBytes + assetSlabBytes > maxSlabBytes || cur.bvhBytes + bB > maxSlabBytes)) slabs.push(cur = createSlab());
+    if (cur.dn > 0 && (cur.sb + assetSlabBytes > maxSlabBytes || cur.bb + bB > maxSlabBytes)) slabs.push(cur = createSlab());
 
-    const vertBase = cur.qVertCount, mVertBase = cur.mVertCount, mTriBase = cur.mTriCount, localClusterBase = cur.clusterCount, localBvhBase = cur.bvhNodeCount;
+    const vertBase = cur.qn, mVertBase = cur.vn, mTriBase = cur.tn, localClusterBase = cur.dn, localBvhBase = cur.bn;
     assetStarts[aIdx] = globalClusterCursor;
     assetBvhStarts[aIdx] = globalBvhCursor;
-    assetSlabIds[aIdx] = cur.index;
+    assetSlabIds[aIdx] = cur.i;
 
-    cur.qVertChunks.push(q.quantVerts); cur.qVertCount += q.vertexCount;
-    cur.mVertChunks.push({ data: q.meshletVerts, vertBase }); cur.mVertCount += q.meshletVerts.length;
-    cur.mTriChunks.push(q.meshletTris); cur.mTriCount += q.meshletTris.length;
-    cur.descChunks.push({ data: a.clodDescriptors, mVertBase, mTriBase, clusterBase: globalClusterCursor, slabIndex: cur.index, count: a.stats.totalMeshlets });
-    cur.clusterCount += a.stats.totalMeshlets; cur.slabBytes += assetSlabBytes;
-    cur.bvhChunks.push({ data: a.bvhNodes, nodeBase: globalBvhCursor, clusterBase: globalClusterCursor, nodeCount: a.bvhNodeCount });
-    cur.bvhNodeCount += a.bvhNodeCount; cur.bvhBytes += bB;
+    cur.q.push(q.quantVerts); cur.qn += q.vertexCount;
+    cur.v.push([q.meshletVerts, vertBase]); cur.vn += q.meshletVerts.length;
+    cur.t.push(q.meshletTris); cur.tn += q.meshletTris.length;
+    cur.d.push([a.clodDescriptors, mVertBase, mTriBase, globalClusterCursor, cur.i, a.stats.totalMeshlets]);
+    cur.dn += a.stats.totalMeshlets; cur.sb += assetSlabBytes;
+    cur.b.push([a.bvhNodes, globalBvhCursor, globalClusterCursor, a.bvhNodeCount]);
+    cur.bn += a.bvhNodeCount; cur.bb += bB;
 
     placements.push({
-      assetIndex: aIdx, slabIndex: cur.index, vertBase, mVertBase, mTriBase,
+      assetIndex: aIdx, slabIndex: cur.i, vertBase, mVertBase, mTriBase,
       clusterBase: globalClusterCursor, localClusterBase, bvhBase: globalBvhCursor, localBvhBase,
       boundsMin: q.boundsMin, boundsExtent: q.boundsExtent, oversizedSingleBuffer: maxPart > maxSlabBytes,
     });
@@ -833,14 +797,13 @@ export function packMultiSlabAssets(assets, opts = {}) {
     globalBvhCursor += a.bvhNodeCount;
   });
 
-  const patchDesc = (dst, base, ch) => {
-    dst.set(ch.data, base);
-    for (let m = 0; m < ch.count; m++) {
+  const patchDesc = (dst, base, [data, mv, mt, cb, si, cnt]) => {
+    dst.set(data, base);
+    for (let m = 0; m < cnt; m++) {
       const o = base + m * MESHLET_DESC_WORDS;
-      dst[o + 14] += ch.mVertBase;
-      dst[o + 15] += ch.mTriBase;
-      dst[o + 16] = ((dst[o + 16] & 0x00ffffff) | ((ch.slabIndex & 0xff) << 24)) >>> 0;
-      dst[o + 19] = (ch.clusterBase + m) >>> 0;
+      dst[o + 14] += mv; dst[o + 15] += mt;
+      dst[o + 16] = ((dst[o + 16] & 0x00ffffff) | ((si & 0xff) << 24)) >>> 0;
+      dst[o + 19] = (cb + m) >>> 0;
     }
   };
 
@@ -848,50 +811,39 @@ export function packMultiSlabAssets(assets, opts = {}) {
   const descriptors = new Uint32Array(Math.max(1, globalClusterCursor) * MESHLET_DESC_WORDS);
   const descriptorsF32 = new Float32Array(descriptors.buffer);
   const materializedSlabs = slabs.map((s) => {
-    const qVertWordOff = 0;
-    const qLen = Math.max(4, s.qVertCount * 4);
-    const mvLen = Math.max(1, s.mVertCount);
-    const mtLen = Math.max(1, s.mTriCount);
-    const dLen = Math.max(1, s.clusterCount) * MESHLET_DESC_WORDS;
-    const mVertWordOff = qLen;
-    const mTriWordOff = mVertWordOff + mvLen;
-    const descWordOff = mTriWordOff + mtLen;
+    const qVertWordOff = 0, qLen = Math.max(4, s.qn * 4), mvLen = Math.max(1, s.vn), mtLen = Math.max(1, s.tn), dLen = Math.max(1, s.dn) * MESHLET_DESC_WORDS;
+    const mVertWordOff = qLen, mTriWordOff = mVertWordOff + mvLen, descWordOff = mTriWordOff + mtLen;
     const geomSlab = new Uint32Array(descWordOff + dLen);
-    const quantVerts = geomSlab.subarray(qVertWordOff, qVertWordOff + qLen);
-    const meshletVerts = geomSlab.subarray(mVertWordOff, mVertWordOff + mvLen);
-    const meshletTris = geomSlab.subarray(mTriWordOff, mTriWordOff + mtLen);
+    const quantVerts = geomSlab.subarray(0, qLen), meshletVerts = geomSlab.subarray(mVertWordOff, mVertWordOff + mvLen), meshletTris = geomSlab.subarray(mTriWordOff, mTriWordOff + mtLen);
 
     let off = 0;
-    for (const chunk of s.qVertChunks) { quantVerts.set(chunk, off); off += chunk.length; }
+    for (const chunk of s.q) { quantVerts.set(chunk, off); off += chunk.length; }
     off = 0;
-    for (const { data, vertBase } of s.mVertChunks) {
-      for (let i = 0; i < data.length; i++) meshletVerts[off++] = data[i] + vertBase;
-    }
+    for (const [data, vb] of s.v) for (let i = 0; i < data.length; i++) meshletVerts[off++] = data[i] + vb;
     off = 0;
-    for (const chunk of s.mTriChunks) { meshletTris.set(chunk, off); off += chunk.length; }
+    for (const chunk of s.t) { meshletTris.set(chunk, off); off += chunk.length; }
     let dOff = descWordOff;
-    for (const ch of s.descChunks) {
+    for (const ch of s.d) {
       patchDesc(geomSlab, dOff, ch);
-      patchDesc(descriptors, ch.clusterBase * MESHLET_DESC_WORDS, ch);
-      dOff += ch.count * MESHLET_DESC_WORDS;
+      patchDesc(descriptors, ch[3] * MESHLET_DESC_WORDS, ch);
+      dOff += ch[5] * MESHLET_DESC_WORDS;
     }
 
     return {
-      index: s.index, quantVerts, meshletVerts, meshletTris, geomSlab,
+      index: s.i, quantVerts, meshletVerts, meshletTris, geomSlab,
       qVertWordOff, mVertWordOff, mTriWordOff, descWordOff,
-      vertexCount: s.qVertCount, clusterCount: s.clusterCount, totalBytes: geomSlab.byteLength,
+      vertexCount: s.qn, clusterCount: s.dn, totalBytes: geomSlab.byteLength,
     };
   });
 
   const bvhNodes = new Uint32Array(Math.max(1, globalBvhCursor) * MESHLET_BVH_WORDS);
   for (const s of slabs) {
-    for (const ch of s.bvhChunks) {
-      const baseU = ch.nodeBase * MESHLET_BVH_WORDS;
-      bvhNodes.set(ch.data, baseU);
-      for (let n = 0; n < ch.nodeCount; n++) {
+    for (const [data, nb, cb, nc] of s.b) {
+      const baseU = nb * MESHLET_BVH_WORDS;
+      bvhNodes.set(data, baseU);
+      for (let n = 0; n < nc; n++) {
         const o = baseU + n * MESHLET_BVH_WORDS;
-        const isLeaf = (bvhNodes[o + 7] & 0x80000000) !== 0;
-        bvhNodes[o + 6] = (bvhNodes[o + 6] + (isLeaf ? ch.clusterBase : ch.nodeBase)) >>> 0;
+        bvhNodes[o + 6] = (bvhNodes[o + 6] + ((bvhNodes[o + 7] & 0x80000000) !== 0 ? cb : nb)) >>> 0;
       }
     }
   }

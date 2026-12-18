@@ -798,8 +798,11 @@ export class WebGpuCinemaRenderer extends SceneEdits {
       return false;
     }
 
-    // Trigger lazy dynamic sky/clouds cubemap + L2 SH baker when procedural clouds are active and no user HDRI is bound.
-    if (!this._hdri?.isActive && e.preset !== 'studio' && e.cloudCoverage > 0.01) this._ensureSkyBaker();
+    // Trigger lazy dynamic sky/clouds cubemap + L2 SH baker only when procedural clouds are active, no user HDRI is bound, and at least one PBR consumer reads sky IBL.
+    const hasSkyConsumer = lists.main.length > 0 || w.scatter.length > 0 || lists.water.length > 0 || lists.glass.length > 0
+      || lists.blend.length > 0 || (lists.wboit?.length ?? 0) > 0 || Boolean(this._strands?.hasActive)
+      || this._visProviders.size > 0 || custom.some((c) => c.includeMainSceneBindGroup);
+    if (!this._hdri?.isActive && e.preset !== 'studio' && e.cloudCoverage > 0.01 && hasSkyConsumer) this._ensureSkyBaker();
     // Trigger lazy ribbon line drawer & point/sprite drawer when needed.
     const hasPt = (arr) => arr?.some((it) => it.pipe === 'pPoint' || it.pipe === 'pSprite' || it.r?.material?.look?.billboard);
     if (w.hasLines || lists.lines?.length || lists.main.some((it) => it.r?.material?.look?.wireframe)) this._ensureRibbons();
@@ -820,7 +823,7 @@ export class WebGpuCinemaRenderer extends SceneEdits {
     const rt = this._rt, bg = this._bg, d = this.device, pipes = this._pipes;
     const enc = d.createCommandEncoder({ label: 'frame-encoder' });
     if (this._oceanIfft && !this._aside && hdrFrameMod) hdrFrameMod.updateOceanIfft(this, enc, time, dt);
-    if (!this._hdri?.isActive && e.preset !== 'studio' && e.cloudCoverage > 0.01 && this._skyBaker) {
+    if (!this._hdri?.isActive && e.preset !== 'studio' && e.cloudCoverage > 0.01 && hasSkyConsumer && this._skyBaker) {
       this._skyBaker.bakeIfNeeded(enc, e, time, this._trueAltitudeY64);
     }
 
@@ -879,6 +882,8 @@ export class WebGpuCinemaRenderer extends SceneEdits {
         this._lastSunDir.set(e.sunDir);
         this._lastShadowVer = w.shadowVersion;
         this._lastShadowSize = this._shadowSize;
+        this._lastShadowTime = this._time;
+        this._lastShadowWind = e.windSpeed ?? 0;
         this._sunShadowInvalid = false;
         this._staticSunCount++;
       }

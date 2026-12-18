@@ -3106,6 +3106,7 @@ pub extern "C" fn build_meshlet_dag(
                 sc.g_spheres.clear();
                 let mut min_child_err = f32::INFINITY;
                 let mut max_child_err = 0.0_f32;
+                let mut has_shared_seam = false;
 
                 for pi in ps..pe {
                     let ci = sc.part_grp_cls[pi];
@@ -3114,6 +3115,16 @@ pub extern "C" fn build_meshlet_dag(
                     let te = ts + (c.tri_len as usize);
                     sc.g_tris.extend_from_slice(&pools.tris[ts..te]);
                     sc.g_spheres.push(c.self_sphere);
+                    if !has_shared_seam {
+                        let vs = c.vert_start as usize;
+                        let ve = vs + (c.vert_len as usize);
+                        for &v in &pools.verts[vs..ve] {
+                            if sc.global_locked[v as usize] != 0 {
+                                has_shared_seam = true;
+                                break;
+                            }
+                        }
+                    }
                     if c.self_error < min_child_err {
                         min_child_err = c.self_error;
                     }
@@ -3135,10 +3146,10 @@ pub extern "C" fn build_meshlet_dag(
                 let min_step = extent * 1e-5;
                 // L2 quadrature combination avoids linear worst-case inflation across deep LOD hierarchies
                 let parent_err = (max_child_err + min_step).max(sqrt_f32(max_child_err * max_child_err + qem_err * qem_err));
-                let made_progress = simp_len >= 2
-                    && (simp_len * 10 <= orig_tris * 9
-                        || (n_parts > 1 && lod_level < 13)
-                        || (n_parts == 1 && simp_len < orig_tris));
+                let made_progress = (simp_len >= 2
+                    && simp_len < orig_tris
+                    && (simp_len * 10 <= orig_tris * 9 || n_parts == 1))
+                    || (has_shared_seam && n_parts > 1 && lod_level < 13);
 
                 let (gsp, perr) = if !made_progress {
                     (group_sphere, ROOT_PARENT_ERROR)

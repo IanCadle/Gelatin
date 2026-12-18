@@ -134,7 +134,7 @@ test('G-01: 3-slot timestamp profiler ring tracks custom passes, frame span, fra
       entry.buf.mapAsync = () => new Promise((resolve) => {
         const finish = () => {
           frameTick++;
-          const arr = new BigUint64Array(24);
+          const arr = new BigUint64Array(32);
           // customPreShadow (slot 8 -> indices 16, 17): 1.0 ms -> 2.5 ms (1.5 ms duration)
           arr[16] = 1_000_000n; arr[17] = 2_500_000n;
           // opaque (slot 4 -> indices 8, 9): 3.0 ms -> 5.0 ms (2.0 ms duration; total span = 4.0 ms!)

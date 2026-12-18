@@ -294,7 +294,13 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
   const [sun0, sun1] = r._sunMatrices;
   const sunMoved = Math.abs(sun[0] - r._lastSunDir[0]) > 1e-6 || Math.abs(sun[1] - r._lastSunDir[1]) > 1e-6 || Math.abs(sun[2] - r._lastSunDir[2]) > 1e-6;
   const cfgChanged = r._lastShadowBounds !== e.shadowBounds || r._lastShadowRange !== e.shadowRange;
-  if (r._aside && r._staticSunCount > 0 && !r._sunShadowInvalid && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
+  const windSpd = e.windSpeed ?? 0;
+  const hasWindCasters = windSpd > 0.001 && (
+    (r._world?.lists?.shadow?.some((it) => it.n > 0 && (it.hasWind || (it.r?.material?.look?.wind ?? 0) > 0.001)) ?? false)
+    || (r._world?.scatter?.some((sc) => !sc.hidden && sc.castShadow && (sc.material?.look?.wind ?? 0) > 0.001) ?? false)
+  );
+  const windMoved = hasWindCasters && (Math.abs((r._time ?? 0) - (r._lastShadowTime ?? -1e9)) > 1e-4 || Math.abs(windSpd - (r._lastShadowWind ?? -1)) > 1e-4);
+  if (r._aside && r._staticSunCount > 0 && !r._sunShadowInvalid && !windMoved && r._lastShadowVer === r._world.shadowVersion && r._lastShadowSize === r._shadowSize && !sunMoved) {
     sun0.set(r._lastSunMat0); sun1.set(r._lastSunMat1);
     return { singleCascade: r._activeSunCascades === 1, sharpRadius: r._lastSharpR || 1, sharpAhead: r._lastSharpA || 1, wideRadius: r._lastWideR || 1, sunDirty: false };
   }
@@ -345,7 +351,7 @@ export function updateSunShadows(r, e, sun, eyeRel, targetRel, useRte, ox, oy, o
       if (Math.abs(sun0[i] - r._lastSunMat0[i]) > 1e-6 || (!singleCascade && Math.abs(sun1[i] - r._lastSunMat1[i]) > 1e-6)) { changed = true; break; }
     }
   }
-  const hasDynShadow = Boolean(hasDeformer);
+  const hasDynShadow = Boolean(hasDeformer || windMoved);
   const latch = (e.shadowAutoUpdate === false || Boolean(e.shadowBounds)) ? 1 : 8;
   const sunDirty = (changed || hasDynShadow) ? (r._staticSunCount = 0, true) : r._staticSunCount < latch;
   return { singleCascade, sharpRadius, sharpAhead, wideRadius, sunDirty };
@@ -1234,8 +1240,9 @@ export async function openGpuDevice(r) {
 const TS_SLOTS = {
   preSkin: 0, cull: 1, shadow0: 2, shadow1: 3, opaque: 4, transparent: 5, bloom: 6, composite: 7,
   customPreShadow: 8, customPreOpaque: 9, customPostOpaque: 10, customPostProcess: 11,
+  contactShadow: 12, aoPrefilter: 13, aoMain: 14, aoDenoise: 15,
 };
-const TS_SLOT_COUNT = 12;
+const TS_SLOT_COUNT = 16;
 const TS_COUNT = TS_SLOT_COUNT * 2;
 const TS_RING = 3;
 
@@ -1257,7 +1264,7 @@ export function initTimestampProfilerOp(r) {
       usedMask: 0, curFrameId: -1, disposed: false,
       gpuFrameMs: null, gpuFrameSpanMs: null, sampleFrameId: null, droppedSamples: 0,
       recentSamples: [],
-      passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, transparent: 0, bloom: 0, composite: 0, custom: 0 },
+      passTimingsMs: { preSkin: 0, cull: 0, shadow: 0, opaque: 0, contactShadow: 0, ao: 0, transparent: 0, bloom: 0, composite: 0, custom: 0 },
       beginFrame(frameId = -1) { this.usedMask = 0; this.curFrameId = frameId; },
       passWrites(name) {
         const slot = TS_SLOTS[name];
@@ -1294,7 +1301,7 @@ export function initTimestampProfilerOp(r) {
               const raw = new BigUint64Array(entry.buf.getMappedRange(0, TS_COUNT * 8));
               let minB = null, maxE = null;
               const dur = (slot) => {
-                if (!(mask & (1 << slot))) return 0;
+                if (!(mask & (1 << slot)) || slot * 2 + 1 >= raw.length) return 0;
                 const a = raw[slot * 2], b = raw[slot * 2 + 1];
                 if (b <= a) return 0;
                 if (minB === null || a < minB) minB = a;
@@ -1303,14 +1310,16 @@ export function initTimestampProfilerOp(r) {
               };
               const tPre = dur(0), tCull = dur(1), tSh = dur(2) + dur(3), tOpq = dur(4), tTr = dur(5), tBl = dur(6), tCp = dur(7);
               const tCustom = dur(8) + dur(9) + dur(10) + dur(11);
+              const tCs = dur(12), tAo = dur(13) + dur(14) + dur(15);
               entry.buf.unmap();
               const round = (v) => Number(v.toFixed(3));
               const passTimingsMs = {
                 preSkin: round(tPre), cull: round(tCull), shadow: round(tSh),
-                opaque: round(tOpq), transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
+                opaque: round(tOpq), contactShadow: round(tCs), ao: round(tAo),
+                transparent: round(tTr), bloom: round(tBl), composite: round(tCp),
                 custom: round(tCustom),
               };
-              const gpuFrameMs = round(tPre + tCull + tSh + tOpq + tTr + tBl + tCp + tCustom);
+              const gpuFrameMs = round(tPre + tCull + tSh + tOpq + tCs + tAo + tTr + tBl + tCp + tCustom);
               const gpuFrameSpanMs = minB !== null && maxE !== null && maxE > minB ? round(Number(maxE - minB) * 1e-6) : gpuFrameMs;
               const sid = frameId >= 0 ? frameId : (this.sampleFrameId ?? 0) + 1;
               this.recentSamples.push({ frameId: sid, gpuFrameMs, gpuFrameSpanMs, passTimingsMs });

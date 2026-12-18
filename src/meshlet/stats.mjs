@@ -1,5 +1,6 @@
-// Lazy async on-demand GPU stats replay & readback (`0 KB` in eager `@gelatin/engine/meshlet`).
+// Lazy async on-demand GPU stats replay, custom field WGSL, cutout shadow/pick & VisBuffer mount (`0 KB` in eager `@gelatin/engine/meshlet`).
 import { warnOnce } from '../core/index.mjs';
+import { SKY_STRUCTS } from '../gpu/pbr-include.mjs';
 
 export const NO_STATS = {
   visibleClusters: 0, visibleTriangles: 0, cullPercent: 0, drawCalls: 0,
@@ -76,7 +77,7 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const pre = (!hIn ? 'struct G4FieldInput{pos:vec3f,normal:vec3f,uv:vec2f,time:f32,curvature:f32,cavity:f32,thickness:f32,viewDir:vec3f,cameraPos:vec3f};\n' : '')
     + (!hOut ? 'struct G4MaterialOut{color:vec3f,roughness:f32,metallic:f32,height:f32,emissive:vec3f,clearcoat:f32};\n' : '');
   const hU = /\bstruct\s+G4FieldUniforms\b/.test(s);
-  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal');
+  const hAo = hasOut('ao'), hNo = hasOut('normalOffset'), hNrm = hasOut('normal'), hOp = hasOut('opacity');
   const hH = !hOut || hasOut('height'), hEm = !hOut || hasOut('emissive'), hCo = !hOut || hasOut('clearcoat');
   const hCcr = hasOut('clearcoatRoughness'), hSpec = hasOut('specular'), hShC = hasOut('sheenColor'), hShR = hasOut('sheenRoughness'), hSss = hasOut('sss');
   const hTh = Boolean(graph?.hasThickness || opts?.hasThickness || hasOut('thickness'));
@@ -145,6 +146,7 @@ export function compileMeshletFieldEval(fieldOrGraph, opts = {}, vars = {}) {
   const body = `let xF=u32(round(max(${mat}.windFlags.z,0.0)));let dnx=dpdx(${ng});let dny=dpdy(${ng});let gAa=select(min(0.25*max(dot(dnx,dnx),dot(dny,dny)),0.18),0.0,(xF&16u)!=0u);`
     + `let Vf=safeNormalize(u_frame.camPosTime.xyz-${pos},vec3f(0.0,0.0,1.0));`
     + `let fi=G4FieldInput(${fiArgs.join(',')});${uniSetup}`
+    + (hOp ? `if(${mat}.optics.w>0.001&&clamp(fo.opacity,0.0,1.0)<${mat}.optics.w){discard;}` : '')
     + `var N=${ng};${tbnDecl}${nrmCode}${bumpCode}${noCode}`
     + `let ao=clamp(mix(1.0,clamp(${attr}.y,0.05,1.0),clamp(${mat}.wearCavity.y*0.45,0.0,1.0))${hAo ? '*clamp(fo.ao,0.05,1.0)' : ''},0.08,1.0);`
     + `${matMods.join('')}${ccNrmCode}`
@@ -181,9 +183,25 @@ export function buildMeshletFieldRenderWgsl(fieldWgsl, renderPre, viz, fsEntries
   return `${ev.patchPre(renderPre)}\n${ev.src}\nfn evalMeshletShade(i:MO,ff:bool)->vec4f{${viz}${ev.body}return shadePbrSurface(PbrVsOut(i.clip,i.worldPos,i.worldNorm,i.uv,${ev.attrExpr},i.worldRad,i.mdata.x,i.mdata.y,0.0),m,Ng,N,dx,dy,ux,uy,max(fo.color,vec3f(0.0)),rgOut,clamp(fo.metallic,0.0,1.0),${ev.ccExpr},crOut,ao,${ev.emExpr});}\n${fsEntries}`;
 }
 
+/** Lazy alpha-tested cutout meshlet shadow & pick shaders (`C1.6`, `0 KB` in eager `@gelatin/engine/meshlet`). */
+const CUT_HDR = `${SKY_STRUCTS}struct MD{b:vec4f,pb:vec4f,cn:vec4f,er:vec2f,vo:u32,to:u32,packed:u32,gi:u32,pi:u32,ci:u32};struct MI{m0:vec4f,m1:vec4f,m2:vec4f,p:vec4f,d:vec4u,w:vec4u};struct AI{b:vec4f,i:vec4u,qb:vec4f,bvhInfo:vec4u,l:array<vec4f,8>};struct QP{g:vec4u,r:vec4f};struct QPV{p:vec3f,u:vec2f};fn xP(i:MI,p:vec3f)->vec3f{let q=vec4f(p,1.0);return vec3f(dot(i.m0,q),dot(i.m1,q),dot(i.m2,q));}@group(0)@binding(0)var<uniform>u_frame:FrameUniforms;@group(0)@binding(1)var<storage,read>materials:array<MaterialGpu>;@group(0)@binding(2)var albedoTex:texture_2d_array<f32>;@group(1)@binding(0)var<uniform>up:QP;@group(1)@binding(1)var<storage,read>vc:array<vec2u>;@group(1)@binding(2)var<storage,read>md:array<MD>;@group(1)@binding(3)var<storage,read>gs:array<u32>;@group(1)@binding(4)var<storage,read>mi:array<MI>;@group(1)@binding(5)var<storage,read>ais:array<AI>;@group(1)@binding(6)var<storage,read>meshletMaterials:array<MaterialGpu>;@group(1)@binding(7)var oA:texture_2d_array<f32>;fn qPU(qOff:u32,gv:u32,qb:vec4f)->QPV{let o=qOff+gv*4u;let w0=gs[o];let w1=gs[o+1u];let w3=gs[o+3u];return QPV(qb.xyz+vec3f(f32(w0&0xffffu),f32(w0>>16u),f32(w1&0xffffu))*(qb.w*(1.0/65535.0)),unpack2x16float(w3));}`;
+const CUT_STEP = `let v=vc[up.g.w+ii];let n=mi[v.x];let m=md[v.y];let tc=(m.packed>>8u)&0xffu;let tri=vi/3u;if(tri>=tc){return`;
+const CUT_PULL = `let lane=vi-tri*3u;let wL=select(lane,select(lane,3u-lane,lane!=0u),(n.w.z&32u)!=0u);let gv=gs[up.g.y+m.vo+extractBits(gs[up.g.z+m.to+tri],wL*8u,8u)];let qv=qPU(up.g.x,gv,ais[n.w.w].qb);`;
+const CUTOUT_TEST_BODY = `var m:MaterialGpu;if(up.r.y>0.5){m=meshletMaterials[min(i.mid,max(arrayLength(&meshletMaterials),1u)-1u)];}else{m=materials[min(i.mid,max(arrayLength(&materials),1u)-1u)];}let cut=m.optics.w;if(cut>0.001){let mf=u32(round(max(m.windFlags.w,0.0)));let op=select(1.0,f32((mf>>8u)&4095u)/4095.0,(mf&8u)!=0u);let li=i32(round(m.texMapping.x));var ta=1.0;if(li>=0){let uv=i.uv*max(m.texMapping.y,0.001);let lu=u32(li);if(up.r.z>0.5){ta=textureSampleLevel(oA,texSampler,uv,lu,0.0).a;}else if((mf&16u)!=0u){ta=textureSampleLevel(extAlbedoTex,texSampler,uv,lu,0.0).a;}else{ta=textureSampleLevel(albedoTex,texSampler,uv,lu,0.0).a;}}if(ta*op<cut){discard;}}`;
+
+export function buildMeshletCutoutShadowWgsl() {
+  return `${CUT_HDR}@group(0)@binding(3)var texSampler:sampler;@group(0)@binding(4)var<uniform>u_cascade:vec4u;@group(0)@binding(6)var extAlbedoTex:texture_2d_array<f32>;struct MSO{@builtin(position)clip:vec4f,@location(0)uv:vec2f,@location(1)@interpolate(flat)mid:u32};@vertex fn vs_meshlet_shadow(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MSO{var o:MSO;${CUT_STEP} MSO(vec4f(0.0,0.0,2.0,1.0),vec2f(),0u);}${CUT_PULL}let wp=xP(n,qv.p);var s=u_frame.shadowViewProj0;if(u_cascade.x!=0u){s=u_frame.shadowViewProj1;}o.clip=s*vec4f(wp,1.0);o.uv=qv.u;o.mid=n.d.z;return o;}@fragment fn fs_meshlet_shadow(i:MSO){${CUTOUT_TEST_BODY}}`;
+}
+
+export function buildMeshletCutoutPickWgsl() {
+  return `${CUT_HDR}@group(0)@binding(5)var texSampler:sampler;@group(0)@binding(14)var extAlbedoTex:texture_2d_array<f32>;struct MPO{@builtin(position)clip:vec4f,@location(0)@interpolate(flat)pid:u32,@location(1)uv:vec2f,@location(2)@interpolate(flat)mid:u32};@vertex fn vs_meshlet_pick(@builtin(vertex_index)vi:u32,@builtin(instance_index)ii:u32)->MPO{var o:MPO;${CUT_STEP} MPO(vec4f(0.0,0.0,2.0,1.0),0u,vec2f(),0u);}${CUT_PULL}o.clip=u_frame.viewProj*vec4f(xP(n,qv.p),1.0);o.pid=n.d.w;o.uv=qv.u;o.mid=n.d.z;return o;}@fragment fn fs_meshlet_pick(i:MPO)->@location(0)vec4u{${CUTOUT_TEST_BODY}return vec4u(i.pid,0u,0u,1u);}`;
+}
+export const cutoutWgsl = (pick) => (pick ? buildMeshletCutoutPickWgsl() : buildMeshletCutoutShadowWgsl());
+
 /** Lazy desktop VisBuffer mount helper (`0 KB` in base `@gelatin/engine/meshlet`). */
 export function mountMeshletVisBufferImpl(visMod, id, device, queue, host, opts, snap, multiSlab, core, useSceneMaterials, state, textureSlots, encodePass2HiZ, dropFwd, changed) {
   const s0 = snap();
+  if (s0.looks?.some((m) => (m.alphaCutoff ?? 0) > 0.001)) return null;
   if (!visMod.shouldUseVisBuffer(host, opts, s0.batch.totalWork, device)) return null;
   const slab0 = multiSlab.slabs[0], field = s0.field;
   const computeTraits = () => {

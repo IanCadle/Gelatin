@@ -156,7 +156,8 @@ function compositePipe(pipes, format) {
 function fullscreenPass(r, enc, view, pipe, group, loadOp = 'clear', viewport = null, targetW = r.width, targetH = r.height, label = null, tsWrites = null) {
   const made = typeof pipe === 'string' ? (r._pipes.use(pipe) ?? r._pipes.get(pipe)) : pipe;
   if (!made || !group) return 0;
-  const p = enc.beginRenderPass({ ...(label ? { label } : {}), ...(tsWrites ?? {}), colorAttachments: [{ view, loadOp, storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+  const tw = typeof tsWrites === 'string' ? r._tsWrites?.(tsWrites) : tsWrites;
+  const p = enc.beginRenderPass({ ...(label ? { label } : {}), ...(tw ?? {}), colorAttachments: [{ view, loadOp, storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
   if (viewport) {
     const tw = Math.max(1, targetW | 0), th = Math.max(1, targetH | 0);
     const sx = Math.min(tw - 1, Math.max(0, Math.floor(viewport[0])));
@@ -577,7 +578,7 @@ export function renderHdrPath(r, c) {
     if (mc > 0 && ext) ext.stats.motion++;
   }
   if (s.aov === 10 && rt.mvv && rt.hv) calls += runMotionAovPass(r, enc, rt.mvv, rt.hv, drsVp, width, height);
-  if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height);
+  if (s.contactShadows && rt.csv && bg.ssContact) calls += fullscreenPass(r, enc, rt.csv, 'ssContact', bg.ssContact, 'clear', drsVp, width, height, 'contact-shadow', 'contactShadow');
   if (vsmOn && rt.csv && !r._aside) {
     calls += r._worldPasses.encodeVsmShadow(enc, { depthView: aoDepth, targetView: rt.csv, blendMul: Boolean(s.contactShadows), width, height, drsW, drsH });
   }
@@ -588,9 +589,9 @@ export function renderHdrPath(r, c) {
     const aoR8 = !s.ssgi && rt.sA?.format === 'r8unorm';
     const sGenPipe = aoR8 ? 'sGenR8' : 'sGen', sBlrPipe = aoR8 ? 'sBlrR8' : 'sBlr';
     const [hw, hh] = r._halves[0];
-    calls += fullscreenPass(r, enc, rt.sAv, sGenPipe, (seeThrough && s.ssgi && rt.ocv) ? bg.occlusion.behind : bg.occlusion.all, 'clear', drsHalfVp, hw, hh)
-      + fullscreenPass(r, enc, rt.sBv, sBlrPipe, bg.blur[0], 'clear', drsHalfVp, hw, hh)
-      + fullscreenPass(r, enc, rt.sAv, sBlrPipe, bg.blur[1], 'clear', drsHalfVp, hw, hh);
+    calls += fullscreenPass(r, enc, rt.sAv, sGenPipe, (seeThrough && s.ssgi && rt.ocv) ? bg.occlusion.behind : bg.occlusion.all, 'clear', drsHalfVp, hw, hh, 'ssao-gen', 'aoMain')
+      + fullscreenPass(r, enc, rt.sBv, sBlrPipe, bg.blur[0], 'clear', drsHalfVp, hw, hh, 'ssao-blur-0', 'aoPrefilter')
+      + fullscreenPass(r, enc, rt.sAv, sBlrPipe, bg.blur[1], 'clear', drsHalfVp, hw, hh, 'ssao-blur-1', 'aoDenoise');
   }
   const hasStrandWboit = Boolean(r._strands?.hasSoftTips);
   const hasWboit = (lists.wboit?.length > 0) || hasStrandWboit;

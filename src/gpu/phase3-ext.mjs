@@ -601,6 +601,9 @@ export class Phase3Extension {
     }
     const fovY = r._camera?.fovY ?? r._camera?.fov ?? (48 * Math.PI) / 180;
     const radFov = fovY > 3.2 ? (fovY * Math.PI) / 180 : fovY;
+    const tsWrites = xe.aoOnly
+      ? { prefilter: r._tsWrites?.('aoPrefilter'), main: r._tsWrites?.('aoMain'), denoise: r._tsWrites?.('aoDenoise') }
+      : { main: r._tsWrites?.('aoMain') };
     xe.execute(enc, {
       depthView,
       colorView,
@@ -608,6 +611,7 @@ export class Phase3Extension {
       far: r._fF[59] || 1000.0,
       fovY: radFov,
       frameIndex: r._frame,
+      tsWrites,
     });
     this.stats.xegtao++;
     return xe.aoOnly ? 3 : 2;
